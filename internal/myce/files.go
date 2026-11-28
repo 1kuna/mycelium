@@ -1567,6 +1567,21 @@ func (c Client) UploadJobInput(ctx context.Context, path string, ref FileRef) er
 	return c.uploadFile(ctx, path, ref, jobInputUploadPurpose)
 }
 
+// JobInputUploadProgress distinguishes local reads for PATCH from the latest
+// durable offset acknowledged by the store. A nil offset means none was observed.
+type JobInputUploadProgress struct {
+	ReadThrough     int64
+	ConfirmedOffset *int64
+}
+
+type jobInputUploadProgressKey struct{}
+
+// WithJobInputUploadProgress reports each transfer attempt synchronously when
+// it returns, after the HTTP transport has stopped reading the upload body.
+func WithJobInputUploadProgress(ctx context.Context, report func(JobInputUploadProgress)) context.Context {
+	return context.WithValue(ctx, jobInputUploadProgressKey{}, report)
+}
+
 // UploadJobInputFile uploads from an open handle without reopening a pathname.
 // The caller owns the handle. Its bytes must still match the identified ref.
 func (c Client) UploadJobInputFile(ctx context.Context, f *os.File, ref FileRef) error {
@@ -1626,6 +1641,10 @@ func (c Client) uploadFileReader(ctx context.Context, f io.ReadSeeker, ref FileR
 // replay a PATCH whose acknowledgement was lost, even if socket writes succeeded.
 func (c Client) uploadFileAttempt(ctx context.Context, f io.ReadSeeker, ref FileRef, purpose string) (result error) {
 	source := &uploadSource{ctx: ctx, reader: f, digest: sha256.New(), expected: ref.SizeBytes}
+	var progress JobInputUploadProgress
+	if report, ok := ctx.Value(jobInputUploadProgressKey{}).(func(JobInputUploadProgress)); ok && report != nil {
+		defer func() { report(progress) }()
+	}
 	if s, ok := ctx.Value(fileStoreSubmissionKey{}).(Spec); ok && ctx.Value(fileStoreAttemptKey{}) == nil {
 		var claim FileInputClaim
 		err := c.Call(ctx, "POST", "/api/files/input-claims", map[string]any{"project": s.Project, "class": s.Class, "file": ref}, &claim)
@@ -1637,6 +1656,13 @@ func (c Client) uploadFileAttempt(ctx context.Context, f io.ReadSeeker, ref File
 	headPurpose := purpose
 	if headPurpose == "" {
 		headPurpose = fileImportUploadPurpose
+	}
+	hasFile := func() error {
+		err := c.hasFile(ctx, ref, headPurpose)
+		if err == nil {
+			progress.ConfirmedOffset = &ref.SizeBytes
+		}
+		return err
 	}
 	defer func() {
 		if result == nil || missingUpload(result) || retryTransient(result) {
@@ -1652,13 +1678,13 @@ func (c Client) uploadFileAttempt(ctx context.Context, f io.ReadSeeker, ref File
 		}
 		// A duplicate final PATCH or late HEAD may find that publication removed
 		// the session. Only the hash-verified blob proves completion.
-		if err := c.hasFile(ctx, ref, headPurpose); missingUpload(err) {
+		if err := hasFile(); missingUpload(err) {
 			result = &uploadPendingError{result}
 		} else {
 			result = err
 		}
 	}()
-	if err := c.hasFile(ctx, ref, headPurpose); err == nil {
+	if err := hasFile(); err == nil {
 		return nil
 	} else {
 		var he *HTTPError
@@ -1677,7 +1703,7 @@ func (c Client) uploadFileAttempt(ctx context.Context, f io.ReadSeeker, ref File
 	if err = fileResponse(res, 201, c.clock().Now()); err != nil {
 		return err
 	}
-	if err = c.hasFile(ctx, ref, headPurpose); err == nil {
+	if err = hasFile(); err == nil {
 		return nil
 	} else {
 		var he *HTTPError
@@ -1690,6 +1716,8 @@ func (c Client) uploadFileAttempt(ctx context.Context, f io.ReadSeeker, ref File
 	if err != nil {
 		return err
 	}
+	confirmed := offset
+	progress.ConfirmedOffset = &confirmed
 	if err = source.start(offset); err != nil {
 		return err
 	}
@@ -1714,6 +1742,9 @@ func (c Client) uploadFileAttempt(ctx context.Context, f io.ReadSeeker, ref File
 		}
 		res, err = c.fileRequest(ctx, "PATCH", endpoint, body, map[string]string{"Tus-Resumable": "1.0.0", "Upload-Offset": strconv.FormatInt(offset, 10), "Content-Type": "application/offset+octet-stream"}, ref.SizeBytes)
 		body.Close()
+		if source.size > offset {
+			progress.ReadThrough = source.size
+		}
 		if err != nil {
 			return err
 		}
@@ -1725,12 +1756,13 @@ func (c Client) uploadFileAttempt(ctx context.Context, f io.ReadSeeker, ref File
 			return errors.New("invalid upload acknowledgement")
 		}
 		offset = next
+		confirmed = next
 		if offset == ref.SizeBytes {
 			break
 		}
 	}
 
-	return c.hasFile(ctx, ref, headPurpose)
+	return hasFile()
 }
 
 // One attempt hashes its resumed prefix and the exact bytes read by HTTP. After

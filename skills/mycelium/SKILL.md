@@ -146,6 +146,8 @@ myce run --entry report --wait --out accepted
   holds a whole card or a full memory charge until its own run finishes.
 - For a job spec built in code, use `myce submit FILE` or Python
   `client.submit(spec)`.
+- For large reusable shared inputs, declare an immutable NAS copy so workers
+  stage it directly. See [shared inputs and import recovery](references/submit.md#inputs-checkpoints-and-pieces).
 
 [Runnable examples](references/quickstart.md) walk the path from one command
 to an entry and Python. [Submit](references/submit.md) covers needs and

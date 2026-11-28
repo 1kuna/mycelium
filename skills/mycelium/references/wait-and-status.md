@@ -116,7 +116,9 @@ queue's own p99 request periods with no release while callers wait (at least
 - Resolve, file preflight and identical extension registration also retry
   429/503 after `Retry-After`.
 - `submission unconfirmed` names its cause (`queue_stalled`, overload or
-  transport); rerun the same command with the same key.
+  transport). The profile receipt saves the cause in `submission_unconfirmed`.
+  Rerun the same command with the same key. For a failed preflight or upload,
+  read [import recovery](submit.md#inputs-checkpoints-and-pieces).
 - For a `client_rate_limited` 429, honor `Retry-After`. The response and queue
   log include the route class, client kind, queued lock wait, learned lock
   baseline and observations in flight at rejection.
