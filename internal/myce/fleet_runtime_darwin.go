@@ -3,6 +3,8 @@ package myce
 import (
 	"context"
 	"debug/macho"
+	"errors"
+	"log"
 	"os"
 	"os/exec"
 	"strconv"
@@ -47,8 +49,26 @@ func verifyInstallServiceImage(ctx context.Context, pid int, file *os.File, comm
 	// cost; missing evidence withholds fleet support while join can proceed.
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
+	started := time.Now()
 	output, err := command(ctx, "/usr/sbin/lsof", "-b", "-a", "-p", strconv.Itoa(pid), "-d", "txt", "-F", "fDi")
+	elapsed := time.Since(started)
+	outcome, exitCode := "mapping_mismatch", 0
+	defer func() {
+		// Only fixed outcomes and numbers belong here. Observer output and
+		// errors can include executable paths and other host details.
+		log.Printf("event=fleet_mapped_image outcome=%s elapsed_ms=%d exit_code=%d", outcome, elapsed.Milliseconds(), exitCode)
+	}()
 	if err != nil {
+		outcome, exitCode = "command_error", -1
+		var exit *exec.ExitError
+		switch {
+		case ctx.Err() == context.DeadlineExceeded || errors.Is(err, context.DeadlineExceeded):
+			outcome = "timeout"
+		case ctx.Err() == context.Canceled || errors.Is(err, context.Canceled):
+			outcome = "canceled"
+		case errors.As(err, &exit):
+			outcome, exitCode = "command_exit", exit.ExitCode()
+		}
 		return fleetProofImageMapping
 	}
 	var device uint64
@@ -65,6 +85,7 @@ func verifyInstallServiceImage(ctx context.Context, pid int, file *os.File, comm
 		case 'i':
 			inode, err := strconv.ParseUint(line[1:], 10, 64)
 			if err == nil && text && device == uint64(uint32(stat.Dev)) && inode == stat.Ino {
+				outcome = "matched"
 				return nil
 			}
 		}
