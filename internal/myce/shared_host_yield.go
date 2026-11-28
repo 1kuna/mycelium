@@ -54,8 +54,16 @@ func (q *Queue) observeSharedCPU(j *Job, r *AttemptResources) {
 	}
 }
 
+func frozenCPUCharge(j *Job) int {
+	cores := j.Spec.Needs.cores()
+	if e := j.CPUDemand; e != nil {
+		cores = max(cores, e.ChargeCores)
+	}
+	return cores
+}
+
 func jobCPUCharge(j *Job, m *Machine) int {
-	declared := j.Spec.Needs.cores()
+	declared := frozenCPUCharge(j)
 	if m.SharedHost == nil || j.CPUObservation == nil || !validMemoryValue(j.CPUObservation.PeakCores) {
 		return declared
 	}

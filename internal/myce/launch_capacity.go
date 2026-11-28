@@ -39,7 +39,7 @@ func (q *Queue) launchCapacityEvidence(j *Job, m *Machine) string {
 	if m == nil {
 		return ""
 	}
-	parts := []string{fmt.Sprintf("demand/%g/%g/%d", j.Spec.Needs.MemoryGB, j.Spec.Needs.HostMemoryGB, j.Spec.Needs.cores()), fmt.Sprintf("%s/%s/%t/%g/%t/%g/%g/%g/%d/%d/%g", m.ID, m.Session,
+	parts := []string{fmt.Sprintf("demand/%g/%g/%d", j.Spec.Needs.MemoryGB, j.Spec.Needs.HostMemoryGB, jobCPUCharge(j, m)), fmt.Sprintf("%s/%s/%t/%g/%t/%g/%g/%g/%d/%d/%g", m.ID, m.Session,
 		m.HostMemoryMeasured, m.HostAvailableMemoryGB, m.HostMemoryError != "", m.HostMemoryBudgetGB,
 		m.MemoryUsedGB, m.TotalMemoryGB, m.CPUBudgetCores, m.CPUReserveCores, m.ReservedMemoryGB)}
 	if m.CapabilityProfile != nil {
@@ -54,7 +54,7 @@ func (q *Queue) launchCapacityEvidence(j *Job, m *Machine) string {
 		}
 		part := obligationKey(o)
 		if other := q.s.Jobs[o.Result.ID]; other != nil && other.Machine == o.Result.Machine && other.Session == o.Result.Session && other.Attempt == o.Result.Attempt {
-			part += fmt.Sprintf("/%g/%d", q.hostJobCharge(other), other.Spec.Needs.cores())
+			part += fmt.Sprintf("/%g/%d", q.hostJobCharge(other), jobCPUCharge(other, m))
 		}
 		parts = append(parts, part)
 	}
@@ -242,7 +242,7 @@ func (q *Queue) launchCapacityProjection(j *Job, m *Machine) *Machine {
 		return withHostRoom(m, hostNeed(m, j.Spec.Needs.MemoryGB, j.Spec.Needs.HostMemoryGB)-deficit)
 	case "aggregate_cpu_allowance":
 		copy := *m
-		copy.EffectiveCPUCores -= max(0, copy.FreeCPUCores-j.Spec.Needs.cores()+int(deficit))
+		copy.EffectiveCPUCores -= max(0, copy.FreeCPUCores-jobCPUCharge(j, m)+int(deficit))
 		return &copy
 	}
 	return m

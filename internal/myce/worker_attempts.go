@@ -921,7 +921,7 @@ func localEnvironmentPreparationFits(w Worker, jobs []Job, models []ModelSlot, c
 		if !j.Spec.Needs.cpuOnly() && !cpuOnly {
 			return false
 		}
-		used += j.Spec.Needs.cores()
+		used += frozenCPUCharge(&j)
 	}
 	for _, s := range models {
 		if s.State == "loading" || s.InFlight > 0 {

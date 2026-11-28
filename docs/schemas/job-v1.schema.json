@@ -1018,6 +1018,9 @@
         "cpu": {
           "$ref": "#/$defs/AttemptCPUTime"
         },
+        "cpu_final_window": {
+          "type": "boolean"
+        },
         "elapsed_seconds": {
           "type": "number"
         },
@@ -1243,6 +1246,52 @@
         "parent",
         "pieces",
         "concurrency"
+      ],
+      "type": "object"
+    },
+    "CPUDemandEvidence": {
+      "properties": {
+        "complete_cores": {
+          "type": "number"
+        },
+        "complete_samples": {
+          "type": "integer"
+        },
+        "elapsed_seconds": {
+          "type": "number"
+        },
+        "lower_bound_cores": {
+          "type": "number"
+        },
+        "lower_bound_samples": {
+          "type": "integer"
+        },
+        "usage_seconds": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "complete_samples",
+        "lower_bound_samples",
+        "complete_cores",
+        "lower_bound_cores",
+        "elapsed_seconds",
+        "usage_seconds"
+      ],
+      "type": "object"
+    },
+    "CPUDemandSample": {
+      "properties": {
+        "basis": {
+          "type": "string"
+        },
+        "cores": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "cores",
+        "basis"
       ],
       "type": "object"
     },
@@ -1543,6 +1592,9 @@
         },
         "attempt": {
           "type": "integer"
+        },
+        "cpu_demand": {
+          "$ref": "#/$defs/JobCPUDemand"
         },
         "extension": {
           "$ref": "#/$defs/ExtensionSelection"
@@ -3659,6 +3711,10 @@
           ],
           "x-contract": "diagnostic"
         },
+        "cpu_demand": {
+          "$ref": "#/$defs/JobCPUDemand",
+          "x-contract": "diagnostic"
+        },
         "cpu_fallback_from": {
           "$ref": "#/$defs/ResourceNeeds",
           "description": "Authored GPU needs kept while an attempt of opted-in work (advanced.allow_cpu_fallback) runs on a CPU target; spec.needs then shows the CPU reservation. A requeue restores them.",
@@ -4335,6 +4391,37 @@
         "queued",
         "front",
         "checkpoint"
+      ],
+      "type": "object"
+    },
+    "JobCPUDemand": {
+      "properties": {
+        "charge_cores": {
+          "type": "integer"
+        },
+        "key": {
+          "type": "string"
+        },
+        "learned": {
+          "$ref": "#/$defs/CPUDemandEvidence"
+        },
+        "observed": {
+          "$ref": "#/$defs/CPUDemandSample"
+        },
+        "recorded_at": {
+          "format": "date-time",
+          "type": "string"
+        },
+        "samples": {
+          "type": "integer"
+        },
+        "shared_host": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "key",
+        "charge_cores"
       ],
       "type": "object"
     },

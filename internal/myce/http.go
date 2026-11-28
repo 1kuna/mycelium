@@ -515,6 +515,9 @@ func (a API) handler(joiningPin string, observationClocks ...Clock) http.Handler
 		if !decode(w, r, &c) {
 			return
 		}
+		if c.Resources != nil {
+			c.Resources.CPUFinalWindow = r.Header.Get(cpuFinalWindowHeader) == "1"
+		}
 		timings := parsePublicationTimings(r.Header.Get(publicationTimingsHeader))
 		respondOperation(w, map[string]bool{"ok": true}, a.Queue.completeContext(r.Context(), c, timings), "worker_complete_invalid")
 	})
@@ -931,9 +934,30 @@ func (c Client) callOnceShared(ctx context.Context, method, path string, in, out
 		checkin.Machine.EphemeralRefusal = ""
 		in = checkin
 	}
+	// Optional completion evidence travels beside the strict Result body,
+	// so earlier queues can still accept the exact completion and cleanup.
+	bodyInput := in
+	cpuFinalWindow := false
+	if path == "/api/workers/complete" {
+		var result Result
+		switch v := in.(type) {
+		case Result:
+			result = v
+		case *Result:
+			if v != nil {
+				result = *v
+			}
+		}
+		if result.Resources != nil && result.Resources.CPUFinalWindow {
+			resources := *result.Resources
+			resources.CPUFinalWindow = false
+			result.Resources = &resources
+			bodyInput, cpuFinalWindow = result, true
+		}
+	}
 	var body io.Reader
-	if in != nil {
-		data, err := json.Marshal(in)
+	if bodyInput != nil {
+		data, err := json.Marshal(bodyInput)
 		if err != nil {
 			return err
 		}
@@ -954,6 +978,9 @@ func (c Client) callOnceShared(ctx context.Context, method, path string, in, out
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("User-Agent", "myce/"+BuildVersion)
 	if path == "/api/workers/complete" {
+		if cpuFinalWindow {
+			req.Header.Set(cpuFinalWindowHeader, "1")
+		}
 		if value := c.publication.timingHeader(); value != "" {
 			req.Header.Set(publicationTimingsHeader, value)
 		}

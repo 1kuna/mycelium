@@ -274,7 +274,7 @@ func (q *Queue) roomPlanWithBatch(j *Job, m *Machine, batch, releaseBatch bool, 
 	for _, s := range p.slots {
 		releasedSlots[s] = true
 	}
-	hostJobs, hostSlots, ok := q.hostReleasesWithVictims(&projected, need, host, j.Spec, releasedJobs, releasedSlots, p.preparationCores > 0, pooledReclaim, func(v *Job) bool { return q.batchPreemptible(v, j.Spec) || p.yields[v.ID] != nil })
+	hostJobs, hostSlots, ok := q.hostReleasesWithVictims(&projected, need, host, cpuAdmissionSpec(j, m), releasedJobs, releasedSlots, p.preparationCores > 0, pooledReclaim, func(v *Job) bool { return q.batchPreemptible(v, j.Spec) || p.yields[v.ID] != nil })
 	if !ok {
 		return nil
 	}

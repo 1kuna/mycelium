@@ -1056,6 +1056,7 @@ func (w Worker) startContext(ctx context.Context, s *workerStore, j Job) (starte
 		return nil, err
 	}
 	s.nativeLaunchRetry = nil
+	resourceLaunch := w.Clock.Now()
 	if err = cmd.Start(); err != nil {
 		output.Close()
 		return nil, s.startFailure(j, launchFailed, err)
@@ -1236,7 +1237,7 @@ func (w Worker) startContext(ctx context.Context, s *workerStore, j Job) (starte
 	if memoryAttempt != nil {
 		memoryAttempt.payloadStartedAt = payloadStartedAt
 	}
-	p.resources = w.observeResources(p, memoryAttempt)
+	p.resources = w.observeResources(p, memoryAttempt, resourceLaunch)
 	finishMemory := w.observeAttemptMemory(memoryAttempt, j, func() []int { return []int{cmd.Process.Pid} }, p)
 	go func() {
 		if extensionRelease != nil {

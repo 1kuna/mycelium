@@ -1400,6 +1400,13 @@ func (q *Queue) submitContext(ctx context.Context, s Spec, committed func()) (_ 
 		if j.EntryCoverage != nil && q.entryCoverageProduction(j) {
 			return rejectFieldRule("job_placement_invalid", errors.New("production entries declare explicit targets (MY-19 parity); only non-production entries may omit them"))
 		}
+		var copy Job
+		_ = q.withoutQueueMutex(queueWriteJournaled, &timing, true, func() error {
+			copy = cloneJob(j)
+			copy.preparePlanningIdentities()
+			return nil
+		})
+		j = &copy
 		if s.RequireTarget || nativeNetworkRequired(j) {
 			if ok, reason := q.qualifiedTarget(j); !ok {
 				refusedHealthDemand = j
@@ -1414,13 +1421,6 @@ func (q *Queue) submitContext(ctx context.Context, s Spec, committed func()) (_ 
 				return rejectFieldRule("job_capacity_invalid", e)
 			}
 		}
-		var copy Job
-		_ = q.withoutQueueMutex(queueWriteJournaled, &timing, true, func() error {
-			copy = cloneJob(j)
-			copy.preparePlanningMemoryIdentity()
-			return nil
-		})
-		j = &copy
 		if s.FanOut != nil {
 			j.FanOut = &FanOutProgress{Results: map[string]PieceResult{}}
 			if s.warmPieces() {
@@ -1579,6 +1579,7 @@ func (q *Queue) requeue(j *Job, why string, chargeInfrastructure bool) {
 		}
 	}
 	j.Machine = ""
+	j.CPUDemand = nil
 	j.StorageEnvelope = nil
 	if pooledMemory(j) && j.MemoryFallback != nil {
 		j.Spec.Needs.HostMemoryGB, j.Spec.Needs.MemoryGB = j.MemoryFallback.HostMemoryGB, j.MemoryFallback.MemoryGB
@@ -2842,7 +2843,7 @@ func (q *Queue) complete(r Result, filesVerified bool, checkFailure NativeCheckF
 		// contain the original worker-supplied diagnostic name or private text.
 		r.Error = r.ExecutionCause.String()
 	}
-	q.retainAttemptResources(j, r.Resources)
+	r.Resources = q.retainAttemptResources(j, r.Resources)
 	retainInputsStagedAt(j, r.InputsStagedAt)
 	retainStagingTimings(j, r.StagingTimings)
 	retainLaunchTimings(j, r.LaunchTimings)
@@ -3479,6 +3480,7 @@ func cloneJob(j *Job) Job {
 		out.Spec.Files = maps.Clone(j.Spec.Files)
 	}
 	out.LedgerEntries = j.LedgerEntries
+	out.planningCPUWork = j.planningCPUWork
 	out.gpuSharingRun = j.gpuSharingRun // Immutable and replaced on every change.
 	return out
 }
@@ -3669,6 +3671,7 @@ func (q *Queue) reconcileAttemptReport(m *Machine, report *AttemptReport, progre
 				j.Session = m.Session
 				j.AllocatedDevices = slices.Clone(copy.AllocatedDevices)
 				j.restorePoolCustody(copy)
+				j.CPUDemand = copy.CPUDemand
 				j.State = "running"
 				j.ReleaseConfirmed = false
 				j.StopAt = nil
@@ -3810,6 +3813,7 @@ func (q *Queue) assign(j *Job, m *Machine, scans ...*placementScan) Job {
 		j.PreemptionPlacement = nil // The original target was lost or no longer fit.
 	}
 	j.Spec.Needs = selected.Spec.Needs
+	j.CPUDemand = selected.CPUDemand
 	j.CPUFallbackFrom = selected.CPUFallbackFrom
 	j.MemoryEnvelope, j.MemoryFallback = selected.MemoryEnvelope, selected.MemoryFallback
 	j.Memory = selected.Memory
@@ -3894,7 +3898,7 @@ func (q *Queue) assign(j *Job, m *Machine, scans ...*placementScan) Job {
 	if m.Devices != nil && !j.Spec.Needs.cpuOnly() {
 		j.AllocatedDevices = slices.Clone(targetDevices(m))
 	}
-	j.Copies = append(j.Copies, Copy{AllocatedDevices: slices.Clone(j.AllocatedDevices), Machine: m.ID, Session: m.Session, Attempt: j.Attempt, Extension: j.Extension, Memory: j.Memory, ReleaseReason: "awaiting_release"})
+	j.Copies = append(j.Copies, Copy{AllocatedDevices: slices.Clone(j.AllocatedDevices), Machine: m.ID, Session: m.Session, Attempt: j.Attempt, Extension: j.Extension, Memory: j.Memory, CPUDemand: j.CPUDemand, ReleaseReason: "awaiting_release"})
 	j.Session = m.Session
 	if j.Spec.ephemeral() {
 		j.WorkerDataCleanup = &WorkerDataCleanup{Execution: Execution{ID: j.ID, Attempt: j.Attempt}, Machine: j.Machine, Session: j.Session, State: "pending", CheckedAt: q.clock.Now()}

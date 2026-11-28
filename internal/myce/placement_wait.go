@@ -51,6 +51,12 @@ func (q *Queue) targetWait(j *Job, scans ...*placementScan) *Hold {
 					// These are actionable blockers to explain below. All other
 					// failures at permanent capacity exclude this target, including
 					// undersized CPUs/devices and unsupported execution runtimes.
+				case "cores":
+					// A learned demand still needs to fit the admission allowance.
+					// Keep compatible CPU targets so the shortfall is visible.
+					if candidate.CPUDemand == nil || candidate.CPUDemand.Learned == nil {
+						unrelated = true
+					}
 				case "GPU memory", "hardware capacity", "memory_capacity":
 					// A pool that cannot fit even when empty is actionable
 					// evidence. Keep only otherwise compatible targets.
@@ -137,7 +143,7 @@ func (q *Queue) targetWait(j *Job, scans ...*placementScan) *Hold {
 					_, why = cpuCapacity(m)
 				}
 				if why == "" {
-					why = fmt.Sprintf("%d cores needed; %d cores unreserved of %d admitted (%d reserved; CPU utilization unknown)", candidate.Spec.Needs.cores(), m.FreeCPUCores, m.EffectiveCPUCores, m.CPUInUseCores)
+					why = fmt.Sprintf("%d cores needed; %d cores unreserved of %d admitted (%d reserved; CPU utilization unknown)", jobCPUCharge(candidate, m), m.FreeCPUCores, m.EffectiveCPUCores, m.CPUInUseCores)
 				}
 				block("capacity", "CPU capacity: "+why)
 			}

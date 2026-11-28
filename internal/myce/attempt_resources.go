@@ -52,7 +52,13 @@ type AttemptIO struct {
 	Pressure    *IOPressure `json:"pressure,omitempty"`
 	Unavailable string      `json:"unavailable,omitempty"`
 }
+
+const cpuFinalWindowHeader = "X-Myce-CPU-Final-Window"
+
 type AttemptResources struct {
+	// True when the final single-command read covers the lifecycle from
+	// before process launch through exact process-group cleanup.
+	CPUFinalWindow bool           `json:"cpu_final_window,omitempty"`
 	CPU            AttemptCPUTime `json:"cpu"`
 	IO             AttemptIO      `json:"io"`
 	SampledAt      time.Time      `json:"sampled_at"`
@@ -304,14 +310,15 @@ func localResourceCPU(ctx context.Context, roots map[int]string, seen map[string
 }
 
 type resourceObserver struct {
-	mu     sync.Mutex
-	clock  Clock
-	start  time.Time
-	read   func() *AttemptResources
-	value  *AttemptResources
-	cancel context.CancelFunc
-	done   chan struct{}
-	once   sync.Once
+	mu         sync.Mutex
+	clock      Clock
+	start      time.Time
+	fromLaunch bool
+	read       func() *AttemptResources
+	value      *AttemptResources
+	cancel     context.CancelFunc
+	done       chan struct{}
+	once       sync.Once
 }
 
 func (o *resourceObserver) sample() {
@@ -364,15 +371,22 @@ func (o *resourceObserver) finish() *AttemptResources {
 		return nil
 	}
 	o.once.Do(func() { o.cancel(); <-o.done; o.sample() })
-	return o.snapshot()
+	r := o.snapshot()
+	if r != nil {
+		r.CPUFinalWindow = o.fromLaunch
+	}
+	return r
 }
 
-func (w Worker) observeResources(p *process, memory *memoryAttempt) *resourceObserver {
+func (w Worker) observeResources(p *process, memory *memoryAttempt, launch time.Time) *resourceObserver {
 	clock := w.Clock
 	if clock == nil {
 		clock = RealClock{}
 	}
-	o := &resourceObserver{clock: clock, start: clock.Now()}
+	o := &resourceObserver{clock: clock, start: launch, fromLaunch: !launch.IsZero()}
+	if launch.IsZero() {
+		o.start = clock.Now()
+	}
 	period := attemptMemorySamplePeriod
 	seen := map[string]float64{}
 	o.read = func() *AttemptResources { return cgroupResources(memory, clock.Now()) }
@@ -433,28 +447,38 @@ func (w Worker) observeResources(p *process, memory *memoryAttempt) *resourceObs
 	return o
 }
 
-func (q *Queue) retainAttemptResources(j *Job, r *AttemptResources) {
+func (q *Queue) retainAttemptResources(j *Job, r *AttemptResources) *AttemptResources {
 	if j != nil && q.s.Jobs[j.ID] == j {
 		q.touchJob(j.ID)
 	}
 	if r == nil {
-		return
+		return nil
 	}
 	r = safeAttemptResources(r)
 	if r == nil {
-		return
+		return nil
 	}
 	r.ReceivedAt = q.clock.Now()
-	q.observeSharedCPU(j, r)
 	facts := AttemptResourceFacts{Attempt: j.Attempt, Machine: j.Machine, Session: j.Session, Resources: r}
 	for i, old := range j.ResourceAttempts {
 		if old.Attempt == facts.Attempt && old.Machine == facts.Machine && old.Session == facts.Session {
+			if r.CPUFinalWindow && old.Resources != nil {
+				previous := old.Resources
+				// A cached or reset counter cannot serve as the final window.
+				if r.SampledAt.Before(previous.SampledAt) || r.ElapsedSeconds < previous.ElapsedSeconds ||
+					r.CPU.Source == previous.CPU.Source && r.CPU.UsageSeconds != nil && previous.CPU.UsageSeconds != nil &&
+						*r.CPU.UsageSeconds < *previous.CPU.UsageSeconds {
+					r.CPUFinalWindow = false
+				}
+			}
+			q.observeSharedCPU(j, r)
 			j.ResourceAttempts[i] = facts
-			return
+			return r
 		}
 	}
+	q.observeSharedCPU(j, r)
 	j.ResourceAttempts = append(j.ResourceAttempts, facts)
-
+	return r
 }
 
 // Root rusage catches short commands between process-tree samples. The sampled

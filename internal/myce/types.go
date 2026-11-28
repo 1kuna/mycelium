@@ -427,6 +427,7 @@ func legacyRank(p string) int {
 }
 
 type Copy struct {
+	CPUDemand        *JobCPUDemand       `json:"cpu_demand,omitempty"`
 	Memory           *MemoryPools        `json:"memory,omitempty"`
 	Liveness         *AttemptLiveness    `json:"liveness,omitempty"`
 	StartedAt        *time.Time          `json:"started_at,omitempty"`
@@ -480,6 +481,7 @@ type Job struct {
 	ExecutionEvidence  *ExecutionEvidence            `json:"execution_evidence,omitempty"`
 	HealthRecovery     *AlertRecovery                `json:"health_recovery,omitempty"`
 
+	CPUDemand               *JobCPUDemand          `json:"cpu_demand,omitempty"`
 	CPUObservation          *SharedCPUObservation  `json:"cpu_observation,omitempty"`
 	ResourceAttempts        []AttemptResourceFacts `json:"resource_attempts,omitempty"`
 	ResourceAttemptsDropped int                    `json:"resource_attempts_dropped,omitempty"`
@@ -497,6 +499,7 @@ type Job struct {
 	FaultEvidence    []*FaultEvidence  `json:"fault_evidence,omitempty"`
 	// Derived from a plain, non-fan-out job's immutable execution inputs.
 	// Assignment can change resource needs, so reuse requires the same configuration.
+	planningCPUWork             string
 	planningMemoryIdentity      string
 	planningMemoryConfiguration string
 	// Set only on a worker's launch copy: the attempt directory holding staged

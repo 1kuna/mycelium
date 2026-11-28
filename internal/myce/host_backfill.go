@@ -253,16 +253,16 @@ func fleetProbeBackfillFits(j *Job, m *Machine, probe, production *hostBackfillD
 
 func hostBackfillRoom(j *Job, m, room *Machine, fence, extra *hostBackfillDemand) bool {
 	need := fence.job.Spec.Needs
-	memory, cores := hostNeed(fence.machine, need.MemoryGB, need.HostMemoryGB), need.cores()
+	memory, cores := hostNeed(fence.machine, need.MemoryGB, need.HostMemoryGB), jobCPUCharge(fence.job, fence.machine)
 	if extra != nil {
 		need = extra.job.Spec.Needs
 		memory += hostNeed(extra.machine, need.MemoryGB, need.HostMemoryGB)
-		cores += need.cores()
+		cores += jobCPUCharge(extra.job, extra.machine)
 	}
 	// Backfill can use only capacity in excess of the demand. While a dimension
 	// is short, new work cannot deepen that deficit; other hosts remain free.
 	return hostNeed(m, j.Spec.Needs.MemoryGB, j.Spec.Needs.HostMemoryGB) <= max(0, room.FreeHostMemoryGB-room.hostReservationDebtGB-memory) &&
-		j.Spec.Needs.cores() <= max(0, room.FreeCPUCores-cores)
+		jobCPUCharge(j, m) <= max(0, room.FreeCPUCores-cores)
 }
 
 func (q *Queue) hostBackfillFits(j *Job, m *Machine, fence *hostBackfillDemand) bool {

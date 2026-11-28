@@ -1037,7 +1037,7 @@ func (rt *modelRuntime) checkHostAdmissionLocked(hostFree float64, hostMeasured 
 		if j.ReleaseConfirmed {
 			continue
 		}
-		cores += j.Spec.Needs.cores()
+		cores += frozenCPUCharge(&j)
 		owner := allocationMachine(&rt.memoryMachine, j.AllocatedDevices)
 		held, growth := pooledHostCharge(&j, owner, samples[jobKey(j)], now, localJobHostNeed(Worker{Machine: rt.memoryMachine}, j))
 		charge += held
@@ -1091,7 +1091,7 @@ func (rt *modelRuntime) publishHostLedgerLocked() {
 		}
 		owner := allocationMachine(&rt.memoryMachine, j.AllocatedDevices)
 		c, p := pooledHostCharge(&j, owner, rt.batchHostMemorySamples[jobKey(j)], now, hostNeed(owner, j.Spec.Needs.MemoryGB, j.Spec.Needs.HostMemoryGB))
-		l.cores += j.Spec.Needs.cores()
+		l.cores += frozenCPUCharge(&j)
 		l.charge, l.pending, l.attempts[jobKey(j)] = l.charge+c, l.pending+p, [2]float64{c, p}
 	}
 	for _, other := range rt.models {

@@ -671,6 +671,24 @@ environment: portable-tools
 portable: true             # verified complete environment/payload coverage
 ```
 
+`cpu_cores` is a reservation floor. Omitted CPU demand starts at one logical
+core. Later submissions of comparable native CPU commands can reserve more
+based on accepted attempt CPU divided by elapsed time, rounded up to a whole
+core. The comparison requires matching command, frozen source and inputs,
+environment, CPU target, runtime fingerprint and configured allowance on the
+same host. The scheduler uses one allowance per physical host, including its
+accelerator workers, and keeps the assigned charge through exact cleanup.
+
+Complete Linux evidence comes from final delegated cgroup counters with CPU,
+I/O and memory pressure coverage. Throttled, contended or partial counters can
+supply a lower bound when the measurement window is known. macOS process-tree
+sampling plus exit usage also supplies a lower bound because it can miss
+short-lived descendants. Older workers without a verified window, stale or
+interrupted attempts, resumed work, commands with dynamic inputs or network
+access, sidecars and wave work leave comparable demand unknown. The estimate
+sizes admission and fairness accounting. Any Linux shared-host CPU quota
+continues to apply at the aggregate host level.
+
 Job targets require `os`. To omit `arch`, declare `portable: true` after verifying
 that the complete payload runs on every matching architecture. This includes
 plain commands (such as worker-built `go test`), scripts, environments, uploaded
