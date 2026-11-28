@@ -1115,7 +1115,7 @@ func (q *Queue) submitContext(ctx context.Context, s Spec, committed func()) (_ 
 	var frozenLock *EnvironmentLock
 	var sidecarRecipes map[string]map[string]EnvironmentRecipe
 	var recipeErr error
-	requiresStore := len(files) > 0 || s.OutputDelivery == asyncNAS
+	requiresStore := len(files) > 0 || s.OutputDelivery == asyncNAS || s.RetryPin != ""
 	var discovery *CommandDiscovery
 	var entryCoverage *EntryCoverage
 	var lockTargets []ExecutionTarget
@@ -1200,6 +1200,9 @@ func (q *Queue) submitContext(ctx context.Context, s Spec, committed func()) (_ 
 		if requiresStore && (!ready || !q.sharedFilesReady()) {
 			return sharedFileStoreUnready()
 		}
+		if s.RetryPin != "" && store == nil {
+			return fileHoldingsUnavailable()
+		}
 		if q.files != store || q.environmentRevision != environmentRevision {
 			return ErrStale
 		}
@@ -1221,6 +1224,9 @@ func (q *Queue) submitContext(ctx context.Context, s Spec, committed func()) (_ 
 		// Resolution must not hide forbidden overrides or bypass deadline rules.
 		submitted.Class = s.Class
 		q.maintainFileExpiry()
+		if err := q.validateRetryPinUse(submitted); err != nil {
+			return err
+		}
 		if err := q.validatePieceSource(submitted); err != nil {
 			if isResultExpired(err) {
 				return err
@@ -1450,6 +1456,11 @@ func (q *Queue) submitContext(ctx context.Context, s Spec, committed func()) (_ 
 			}
 		}
 		q.maintain()
+		if s.RetryPin != "" {
+			if err := q.transferRetryPin(j); err != nil {
+				return err
+			}
+		}
 		return q.withoutQueueMutex(queueWriteJournaled, &timing, true, func() error {
 			out = cloneJob(j)
 			return nil
@@ -1920,6 +1931,7 @@ func (q *Queue) TickContext(requestContexts ...context.Context) error {
 		q.maintain()
 		q.maintainDeadEndWaits()
 		q.settleMaintenance()
+		q.expireRetryPins()
 		return nil
 	}, nil); err != nil {
 		return err

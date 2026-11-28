@@ -116,14 +116,19 @@ func (q *Queue) pruneJobHistory(requestContexts ...context.Context) error {
 	}
 	var candidates []candidate
 	var unstamped []string
-	for _, id := range q.records.history.dueN(now, jobExpiryBatch) {
+	due := q.records.history.dueN(now, jobExpiryBatch)
+	var pinned map[string]bool
+	if len(due) > 0 {
+		pinned = q.heldRetryPinSources(now)
+	}
+	for _, id := range due {
 		j := q.s.Jobs[id]
 		if j != nil && terminal(j.State) && j.FinishedAt == nil && !mutableJob(j) {
 			// Its window starts now; a restart must not restart it again.
 			unstamped = append(unstamped, id)
 			continue
 		}
-		if q.expiryBlocked(id, j, now) {
+		if pinned[id] || q.expiryBlocked(id, j, now) {
 			if j != nil && terminal(j.State) {
 				q.records.history.set(id, now.Add(jobExpiryRecheck))
 			}
@@ -181,10 +186,11 @@ func (q *Queue) pruneJobHistory(requestContexts ...context.Context) error {
 	var expired []expiredJobRow
 	err = q.updateTransaction(ctx, func() error {
 		now := q.clock.Now()
+		pinned := q.heldRetryPinSources(now)
 		expired = expired[:0]
 		for _, c := range candidates {
 			id := c.row.id
-			if q.s.Jobs[id] != c.job || q.expiryBlocked(id, c.job, now) {
+			if q.s.Jobs[id] != c.job || pinned[id] || q.expiryBlocked(id, c.job, now) {
 				continue
 			}
 			if c.job.FileReclamation != nil {

@@ -108,7 +108,7 @@ func (q *Queue) validatePieceSource(s Spec) error {
 			if piece.After == nil {
 				continue
 			}
-			p, err := q.validateProducer(s.Project, piece.After)
+			p, err := q.validateProducer(s, piece.After)
 			if err != nil {
 				return err
 			}
@@ -121,7 +121,7 @@ func (q *Queue) validatePieceSource(s Spec) error {
 	if s.After == nil {
 		return nil
 	}
-	p, err := q.validateProducer(s.Project, s.After)
+	p, err := q.validateProducer(s, s.After)
 	if err != nil {
 		return err
 	}
@@ -132,9 +132,9 @@ func (q *Queue) validatePieceSource(s Spec) error {
 	return nil
 }
 
-func (q *Queue) validateProducer(project string, a *PieceDependency) (*Job, error) {
+func (q *Queue) validateProducer(s Spec, a *PieceDependency) (*Job, error) {
 	p := q.retainedJob(a.Job)
-	if p == nil || p.Spec.Project != project || p.Batch != nil || p.Spec.ExtensionCheck != nil || p.Spec.Program != nil {
+	if p == nil || p.Spec.Project != s.Project || p.Batch != nil || p.Spec.ExtensionCheck != nil || p.Spec.Program != nil {
 		return nil, errors.New("after.job must be a full producer job ID in the same project, not an internal piece, check or program")
 	}
 	declared := map[string]bool{}
@@ -161,7 +161,7 @@ func (q *Queue) validateProducer(project string, a *PieceDependency) (*Job, erro
 			return nil, errors.New("after output is not declared by the parent")
 		}
 	}
-	if p.FilesExpired && (p.State == "succeeded" || !cancelled(p)) {
+	if p.FilesExpired && (p.State == "succeeded" || !cancelled(p)) && q.bindRetryPieceDependency(p, a, s) == nil {
 		return nil, resultExpired()
 	}
 	return p, nil
@@ -193,7 +193,7 @@ func (q *Queue) maintainPieceDependency(j *Job) {
 		q.touchJob(j.ID)
 		j.Dependency = &PieceBinding{Job: a.Job, Piece: a.Piece, State: "blocked"}
 	}
-	if b := bindPieceDependency(p, a); b != nil {
+	if b := q.bindRetryPieceDependency(p, a, j.Spec); b != nil {
 		q.touchJob(j.ID)
 		now := q.clock.Now()
 		b.ReadyAt = &now

@@ -193,6 +193,7 @@ production stages you cannot submit yet.
 - **Results:** `myce result JOB_ID --out DIR` fetches accepted output. Fetch
   before files expire (72 hours by default). For failed attempts, kept files
   and storage release, see [results](references/results.md).
+  Use a [retry pin](references/results.md#hold-files-for-a-retry) to keep exact accepted files until the retry binds them.
 - **Control:** `myce pause JOB_ID --reason TEXT`, `myce resume JOB_ID` and
   `myce cancel --wait JOB_ID` keep the job ID; see
   [job control](references/control.md) for yield, fenced automation and

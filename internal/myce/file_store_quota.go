@@ -211,6 +211,11 @@ func (q *Queue) captureProjectFileLedger(project string, jobs map[string]*Job) *
 			facts.retain(ref, owner)
 		}
 	}, jobs)
+	q.visitRetryPinKeepers(func(ref FileRef, owner FileKeepingReference) {
+		if owner.Project == project {
+			facts.retain(ref, owner)
+		}
+	})
 	q.noteProjectFileAdditions(&facts, jobs)
 	q.noteInputClaimFacts(&facts, project)
 	return facts.ledgers()[project]

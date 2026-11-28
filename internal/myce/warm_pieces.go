@@ -380,7 +380,7 @@ func (q *Queue) maintainWarmPieceDependencies(j *Job) {
 		}
 		p := q.retainedJob(a.Job)
 		code := ""
-		b := bindPieceDependency(p, a)
+		b := q.bindRetryPieceDependency(p, a, j.Spec)
 		switch {
 		// A later cancellation intent does not invalidate a succeeded producer.
 		case p != nil && p.State != "succeeded" && cancelled(p):

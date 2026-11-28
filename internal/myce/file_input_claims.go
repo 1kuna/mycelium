@@ -17,15 +17,16 @@ import (
 // A queue-issued claim binds a pre-submission transfer to its project and exact
 // bytes. The fleet still authenticates one operator, not separate project users.
 type FileInputClaim struct {
-	ID           string    `json:"id"`
-	Project      string    `json:"project"`
-	Class        string    `json:"class,omitempty"`
-	File         FileRef   `json:"file"`
-	At           time.Time `json:"at"`
-	LastIssuedAt time.Time `json:"last_issued_at,omitzero"`
-	Allocated    bool      `json:"allocated,omitempty"`
-	SettledAt    time.Time `json:"settled_at,omitempty"`
-	Released     bool      `json:"released,omitempty"`
+	ID           string              `json:"id"`
+	Project      string              `json:"project"`
+	Class        string              `json:"class,omitempty"`
+	File         FileRef             `json:"file"`
+	At           time.Time           `json:"at"`
+	LastIssuedAt time.Time           `json:"last_issued_at,omitzero"`
+	Allocated    bool                `json:"allocated,omitempty"`
+	SettledAt    time.Time           `json:"settled_at,omitempty"`
+	Released     bool                `json:"released,omitempty"`
+	RetryPin     *fileRetryPinRecord `json:"retry_pin,omitempty"`
 }
 
 // Rollback and reopen round-trip timestamps through JSON. Compare instants,
@@ -212,7 +213,7 @@ func (q *Queue) editInputClaims(id string) map[string]FileInputClaim {
 
 func (q *Queue) forgetFileInputClaims(hash string, before time.Time) {
 	for id, claim := range q.s.FileInputClaims {
-		if !claim.Released && claim.File.SHA256 == hash && !claim.lastIssuance().After(before) {
+		if !retryPinClaim(id) && !claim.Released && claim.File.SHA256 == hash && !claim.lastIssuance().After(before) {
 			delete(q.editInputClaims(id), id)
 		}
 	}
@@ -223,7 +224,7 @@ func (q *Queue) forgetFileInputClaims(hash string, before time.Time) {
 func (q *Queue) unsettledInputClaims() map[string][]FileInputClaim {
 	claims := map[string][]FileInputClaim{}
 	for _, claim := range q.s.FileInputClaims {
-		if claim.SettledAt.IsZero() {
+		if claim.SettledAt.IsZero() && !retryPinClaim(claim.ID) {
 			hash := claim.File.SHA256
 			claims[hash] = append(claims[hash], claim)
 		}
@@ -252,7 +253,7 @@ func (q *Queue) inputClaimContext(ctx context.Context, ref FileRef, allocate boo
 	if _, ok := ctx.Value(fileStoreAttemptKey{}).(fileStoreAttempt); ok {
 		required = false
 	}
-	valid := found && !claim.Released && (ref.SHA256 == "" || claim.File == ref || ref.SizeBytes == -1 && claim.File.SHA256 == ref.SHA256)
+	valid := found && !retryPinClaim(id) && !claim.Released && (ref.SHA256 == "" || claim.File == ref || ref.SizeBytes == -1 && claim.File.SHA256 == ref.SHA256)
 	declaredOutput := false
 	if ctx.Value(fileStoreOrdinaryKey{}) != nil {
 		required = false
@@ -310,7 +311,7 @@ func (q *Queue) inputClaimContext(ctx context.Context, ref FileRef, allocate boo
 // q.mu held.
 func (q *Queue) visitFileInputClaimKeepers(visit func(FileInputClaim, FileKeepingReference)) {
 	for _, claim := range q.s.FileInputClaims {
-		if claim.SettledAt.IsZero() {
+		if claim.SettledAt.IsZero() && !retryPinClaim(claim.ID) {
 			visit(claim, FileKeepingReference{Kind: "input_claim", Name: claim.ID, Project: claim.Project})
 		}
 	}
@@ -318,7 +319,7 @@ func (q *Queue) visitFileInputClaimKeepers(visit func(FileInputClaim, FileKeepin
 
 func (q *Queue) noteInputClaimFacts(f *projectFileFacts, project string) {
 	for _, claim := range q.s.FileInputClaims {
-		if project != "" && claim.Project != project {
+		if retryPinClaim(claim.ID) || project != "" && claim.Project != project {
 			continue
 		}
 		if claim.SettledAt.IsZero() || claim.Released {
