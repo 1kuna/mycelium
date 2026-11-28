@@ -966,33 +966,66 @@ entries:
 from mycelium import Checkpoint, StopSignal
 checkpoint = Checkpoint()
 n = checkpoint.load(0)
-print(f"loaded {n}; attempt {os.environ['MYCE_ATTEMPT']}", flush=True)
+attempt = os.environ["MYCE_ATTEMPT"]
 with StopSignal() as stop:
+    print(f"loaded {n}; attempt {attempt}", flush=True)
+    if attempt == "1":
+        # A startup log says nothing about saved progress. Tell the test to
+        # preempt only after this attempt has a positive checkpoint to reload.
+        n += 1
+        checkpoint.save(n)
+        print("checkpoint ready for preemption", flush=True)
+        while not stop.requested:
+            time.sleep(.01)
     while n < 40 and not stop.requested:
         time.sleep(.1)
         n += 1
         checkpoint.save(n)
     checkpoint.save(n)
-print(f"saved {n}", flush=True)
+print(f"saved {n}; attempt {attempt}; stop_requested={stop.requested}", flush=True)
 ''')
         spec = self.spec([sys.executable, str(script)], resumable=True)
         spec["needs"]["memory_gb"] = 64
         spec["run"]["env"] = {"PYTHONPATH": str(ROOT / "clients/python/src")}
         job = self.client.submit(spec)
-        end = time.monotonic() + 10
-        while not list(self.client.logs(job["id"])):
-            if time.monotonic() > end:
-                self.fail("resumable job did not start")
-            time.sleep(.05)
-        urgent = self.spec([sys.executable, "-c", "print('production')"], priority="production")
-        urgent["needs"]["memory_gb"] = 64
-        production = self.client.submit(urgent)
-        self.assertEqual(self.client.wait(production["id"], timeout=20)["state"], "succeeded")
-        result = self.client.wait(job["id"], timeout=20)
-        self.assertEqual(result["state"], "succeeded")
-        self.assertGreaterEqual(result["attempt"], 2)
-        logs = "".join(c["text"] for c in self.client.logs(job["id"]))
-        self.assertRegex(logs, r"loaded [1-9][0-9]*; attempt 2")
+        production = None
+        try:
+            end = time.monotonic() + 10
+            while True:
+                logs = "".join(c["text"] for c in self.client.logs(job["id"]))
+                if "checkpoint ready for preemption" in logs:
+                    break
+                if time.monotonic() > end:
+                    self.fail("resumable job did not announce a positive checkpoint")
+                time.sleep(.05)
+            urgent = self.spec([sys.executable, "-c", "print('production')"], priority="production")
+            urgent["needs"]["memory_gb"] = 64
+            production = self.client.submit(urgent)
+            self.assertEqual(self.client.wait(production["id"], timeout=20)["state"], "succeeded")
+            result = self.client.wait(job["id"], timeout=20)
+            self.assertEqual(result["state"], "succeeded")
+            self.assertGreaterEqual(result["attempt"], 2)
+            logs = "".join(c["text"] for c in self.client.logs(job["id"]))
+            self.assertRegex(logs, r"loaded [1-9][0-9]*; attempt 2")
+        except (AssertionError, TimeoutError, APIError) as error:
+            # Read the durable history before the dev fixture tears down.
+            evidence = Client(self.client.url, "dev-token", timeout=2)
+            for label, submitted in (("resumable", job), ("production", production)):
+                if submitted is None:
+                    continue
+                try:
+                    current = evidence.get(submitted["id"])
+                    summary = {key: current[key] for key in (
+                        "state", "attempt", "losses", "reason", "copies", "attempt_history"
+                    ) if key in current}
+                    ledger = evidence.ledger(submitted["id"], limit=64)
+                    chunks = list(evidence.logs(submitted["id"]))
+                    error.add_note(f"{label} {submitted['id']}: {summary}\n"
+                                   f"ledger: {ledger}\n"
+                                   f"fixture log tail: {''.join(c['text'] for c in chunks)[-4000:]}")
+                except (APIError, OSError) as read_error:
+                    error.add_note(f"{label} evidence read failed: {read_error}")
+            raise
 
 
 

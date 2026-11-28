@@ -84,6 +84,8 @@ SUPPLEMENTAL_CONSUMERS['internal/myce/pci_inventory.go'] = (
 
 # Contact/loss and outage decisions have fake-clock coverage in the clock tests.
 SUPPLEMENTAL_CONSUMERS['internal/myce/queue_contact.go'] = ('control_clock_test.go',)
+# The dev-only control recorder is exercised through the real worker and API.
+SUPPLEMENTAL_CONSUMERS['internal/myce/dev_worker_trace.go'] = ('environments_cpu_test.go',)
 SUPPLEMENTAL_CONSUMERS['internal/myce/history_persistence.go'] = (
     'control_clock_test.go', 'efficiency_test.go', 'queue_write_test.go')
 
