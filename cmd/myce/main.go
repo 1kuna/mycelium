@@ -935,8 +935,8 @@ func runWithProbe(args []string, probe myce.MachineProbe) error {
 		fmt.Printf("Joining as %s\n", w)
 		w.Custodian = *custodian
 		if w.ServiceConfig == nil && w.Custodian == "" {
-			// Ctrl-C is the planned leave. SIGTERM restarts, as an installed
-			// worker's does: no wait for result uploads, custody kept (#2166).
+			// Ctrl-C requests planned leave. SIGTERM or a leave that loses queue
+			// contact stops locally and keeps unpublished custody for restart.
 			leave, stopLeave := signal.NotifyContext(context.Background(), os.Interrupt)
 			defer stopLeave()
 			restart, stopRestart := signal.NotifyContext(context.Background(), syscall.SIGTERM)

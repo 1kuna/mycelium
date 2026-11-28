@@ -606,8 +606,11 @@ separate refusal requiring the correct signed OS/architecture artifact.
 
 `myce join` runs a worker against the configured queue. `myce service --config
 CONFIG` uses the installed settings. Stop through the owning service manager or
-foreground interrupt, preserving spool/custody. An unavailable queue cannot
-authorize a new payload. `myce detect --config CONFIG` reports GPU inventory.
+foreground interrupt. Ctrl-C drains through a responsive queue. If queue
+contact times out during that drain, the foreground worker stops locally and
+keeps unpublished attempt custody in its spool for the next worker start.
+An unavailable queue cannot authorize a new payload.
+`myce detect --config CONFIG` reports GPU inventory.
 
 ## Uninstall without deleting data
 

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log"
 	"net/url"
+	"sync/atomic"
 	"time"
 )
 
@@ -22,6 +23,44 @@ type workerRestart struct {
 }
 
 const workerRestartPath = "/restart"
+
+// A planned leave may last as long as the queue keeps acknowledging it. If
+// contact stops, reuse local shutdown and spool recovery. Watch independently
+// of the check-in loop so even an in-flight request can be canceled.
+func (w Worker) watchForegroundLeave(ctx, leave context.Context, contact *atomic.Pointer[time.Time], stopLocally context.CancelFunc) {
+	select {
+	case <-ctx.Done():
+		return
+	case <-w.serviceStop.Done():
+		return
+	case <-leave.Done():
+	}
+	// Allow one missed heartbeat and the same cold quiet window as the
+	// client progress watcher. Honor a longer configured heartbeat.
+	bound := max(2*checkinPeriod(w.Interval), 4*clientRecoveryPeriod)
+	last := w.Clock.Now()
+	timer := time.NewTimer(bound)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-w.serviceStop.Done():
+			return
+		case <-timer.C:
+			if ack := contact.Load(); ack != nil && ack.After(last) {
+				last = *ack
+			}
+			remaining := last.Add(bound).Sub(w.Clock.Now())
+			if remaining <= 0 {
+				log.Print("foreground leave lost queue contact; stopping locally with attempt custody retained")
+				stopLocally()
+				return
+			}
+			timer.Reset(remaining)
+		}
+	}
+}
 
 // AnnounceRestart records that the named worker session is restarting. A
 // machine already declared gone, or a different session, gets nothing.

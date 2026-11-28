@@ -983,13 +983,23 @@ func firstDevice(j Job, m Machine) string {
 	return ""
 }
 
-func (w Worker) runAttempts(stop context.Context, root *workerStore, stores []*workerStore, rt *modelRuntime, environments *environmentRuntime, rawMemory MemorySource, requestRetention func(string, time.Time)) error {
+func (w Worker) runAttempts(stop context.Context, stopLocally context.CancelFunc, root *workerStore, stores []*workerStore, rt *modelRuntime, environments *environmentRuntime, rawMemory MemorySource, requestRetention func(string, time.Time)) error {
 	w.batchAdmission = rt.checkBatchLaunchMemory
 	w.hostChargesExcept = rt.hostChargesExcept
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	// Interactive leave can finish work. Installed TERM must not depend on a
-	// queue reply to exit once local custody is durably released.
+	// Interactive leave can finish work while the queue answers. Local
+	// shutdown exits once custody is durable without waiting for a leave reply.
+	var leaveContact atomic.Pointer[time.Time]
+	if stopLocally != nil {
+		done := make(chan struct{})
+		watchLeave := w.watchForegroundLeave // Capture before the attempt loop updates w.
+		go func() {
+			defer close(done)
+			watchLeave(ctx, stop, &leaveContact, stopLocally)
+		}()
+		defer func() { cancel(); <-done }()
+	}
 	observeCtx, cancelObservations := context.WithCancel(ctx)
 	defer cancelObservations()
 	if w.serviceStop != nil {
@@ -1102,6 +1112,11 @@ func (w Worker) runAttempts(stop context.Context, root *workerStore, stores []*w
 	var nextRetention time.Time
 	leaving, leaveSent := stop.Err() != nil, false
 	stopCh := stop.Done()
+	startLeave := func() {
+		leaving = true
+		stopCh = nil
+		retry = workerRetry{} // Try a leaving check-in even during reconnect backoff.
+	}
 	base := w.Machine.FreeMemoryGB
 	fresh := root.state.Fresh && !recovering
 	persistIndex := func() error {
@@ -1123,8 +1138,7 @@ func (w Worker) runAttempts(stop context.Context, root *workerStore, stores []*w
 		}
 		select {
 		case <-stopCh:
-			leaving = true
-			stopCh = nil
+			startLeave()
 		default:
 		}
 		jobs := []Job{}
@@ -1460,6 +1474,11 @@ func (w Worker) runAttempts(stop context.Context, root *workerStore, stores []*w
 			reply, err := w.checkin(observeCtx, Checkin{NASPathReports: w.nasPathReports(), Machine: m, fleetProofIssue: w.fleet.proofIssue(), ephemeralRefusal: refusal, Attempts: reports, Recovering: recovering, Fresh: fresh, PreviousSession: root.state.PreviousSession, ModelReports: modelReports})
 			received := w.Clock.Now()
 			health.noteHeartbeat(received.Sub(heartbeatStarted))
+			select {
+			case <-stopCh:
+				startLeave() // Persist an in-flight offer without starting it after Ctrl-C.
+			default:
+			}
 			if err == nil {
 				if settings := reply.MemoryShadowSettings; settings != nil {
 					shadow.keepGB = settings.KeepGB
@@ -1633,6 +1652,10 @@ func (w Worker) runAttempts(stop context.Context, root *workerStore, stores []*w
 					err = w.Client.Call(observeCtx, "POST", "/api/workers/"+m.ID+"/leave", map[string]bool{"now": false}, nil)
 					leaveSent = err == nil
 				}
+				if err == nil && stopLocally != nil && leaving && leaveSent {
+					contact := w.Clock.Now()
+					leaveContact.Store(&contact)
+				}
 				modelCleanupPending := reply.FilePlansDeferred && slices.ContainsFunc(modelReports, func(m ModelReport) bool {
 					return m.State != "unloaded" && m.State != "failed"
 				})
@@ -1657,8 +1680,7 @@ func (w Worker) runAttempts(stop context.Context, root *workerStore, stores []*w
 		}
 		select {
 		case <-stopCh:
-			leaving = true
-			stopCh = nil
+			startLeave()
 		case <-w.control.wake:
 			retry = workerRetry{}
 		case <-tick.C:
