@@ -397,6 +397,117 @@ func TestMemoryPoolReplayBackfill(t *testing.T) {
 	}
 }
 
+func TestMemoryPoolMeasuredBackfill(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		seconds       float64
+		ram           float64
+		cores         int
+		unknownHolder bool
+		overrun       bool
+		admit         bool
+	}{
+		{name: "short", seconds: 5, ram: 8, cores: 1, admit: true},
+		{name: "ends at the head's start", seconds: 28, ram: 8, cores: 1, admit: true},
+		{name: "long", seconds: 35, ram: 8, cores: 1},
+		{name: "unknown candidate", ram: 8, cores: 1},
+		{name: "unknown holder", seconds: 5, ram: 8, cores: 1, unknownHolder: true},
+		{name: "RAM shortfall", seconds: 5, ram: 40, cores: 1},
+		{name: "uses CPU room until RAM releases", seconds: 5, ram: 8, cores: 5, admit: true},
+		{name: "CPU shortfall", seconds: 5, ram: 8, cores: 6},
+		{name: "backfill overrun", seconds: 5, ram: 8, cores: 1, overrun: true, admit: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			q, clock := fixture(t)
+			m := backfillMachine("pooled", 96)
+			m.Capabilities = append(m.Capabilities, pooledMemoryCapability)
+			machineCheck(t, q, m)
+			cpu := cpuMachineView(q.s.Machines[m.ID])
+			start := func(s Spec, seconds float64, others ...*Job) *Job {
+				t.Helper()
+				j := submit(t, q, s)
+				if seconds > 0 {
+					seedCompletion(t, q, q.memoryCandidate(q.s.Jobs[j.ID], cpu), cpu, seconds)
+				}
+				run := assignedJob(machineCheck(t, q, m, others...))
+				if run == nil || run.ID != j.ID {
+					t.Fatalf("holder %s not assigned: %s", s.Name, job(t, q, j.ID).Reason)
+				}
+				if err := q.Started(result(run, false)); err != nil {
+					t.Fatal(err)
+				}
+				return run
+			}
+			holderSpec, earlySpec, tailSpec := cpuSpec(1, 50), cpuSpec(1, 5), cpuSpec(1, 5)
+			holderSpec.Name, earlySpec.Name, tailSpec.Name = "required holder", "early holder", "later holder"
+			holderSeconds := 30.0
+			if tc.unknownHolder {
+				holderSeconds = 0
+			}
+			holderStart := clock.Now()
+			holder := start(holderSpec, holderSeconds)
+			early := start(earlySpec, 10, holder)
+			tail := start(tailSpec, 60, holder, early)
+
+			clock.Advance(time.Second)
+			headSpec := cpuSpec(1, 90)
+			headSpec.Name = "head"
+			head := submit(t, q, headSpec)
+			if got := assignedJob(machineCheck(t, q, m, holder, early, tail)); got != nil {
+				t.Fatal("head started before acquiring RAM", got.ID)
+			}
+
+			clock.Advance(time.Second)
+			shortSpec := cpuSpec(tc.cores, tc.ram)
+			shortSpec.Name = "backfill"
+			small := submit(t, q, shortSpec)
+			if tc.seconds > 0 {
+				seedCompletion(t, q, q.memoryCandidate(q.s.Jobs[small.ID], cpu), cpu, tc.seconds)
+			}
+			backfill := assignedJob(machineCheck(t, q, m, holder, early, tail))
+			if tc.admit {
+				if backfill == nil || backfill.ID != small.ID {
+					t.Fatalf("backfill was not assigned: %s", job(t, q, small.ID).Reason)
+				}
+				if err := q.Started(result(backfill, false)); err != nil {
+					t.Fatal(err)
+				}
+			} else if backfill != nil {
+				t.Fatal("backfill was assigned", backfill.ID)
+			}
+
+			until := func(at time.Time) {
+				clock.Advance(at.Sub(clock.Now()))
+			}
+			earlyEnd := holderStart.Add(10 * time.Second)
+			backfillEnd := clock.Now().Add(time.Duration(tc.seconds) * time.Second)
+			if backfill != nil && !tc.overrun && backfillEnd.Before(earlyEnd) {
+				until(backfillEnd)
+				finish(t, q, backfill, true)
+			}
+			until(earlyEnd)
+			finish(t, q, early, true)
+			if backfill != nil && !tc.overrun && !backfillEnd.Before(earlyEnd) {
+				until(backfillEnd)
+				finish(t, q, backfill, true)
+			}
+			until(holderStart.Add(30 * time.Second))
+			if tc.overrun {
+				next := submit(t, q, shortSpec)
+				if got := assignedJob(machineCheck(t, q, m, holder, tail, backfill)); got != nil {
+					t.Fatal("late holder or backfill extended the original window", got.ID)
+				}
+				requireState(t, q, next.ID, "queued")
+				finish(t, q, backfill, true)
+			}
+			finish(t, q, holder, true)
+			if got := assignedJob(machineCheck(t, q, m, tail)); got == nil || got.ID != head.ID {
+				t.Fatalf("head lost the original release turn: %+v, %s", got, job(t, q, head.ID).Reason)
+			}
+		})
+	}
+}
+
 func TestMemoryPoolBackfillSkipsHeadAboveLiveHostCapacity(t *testing.T) {
 	q, clock := fixture(t)
 	tight := m3Machine()
