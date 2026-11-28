@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io/fs"
 	"net"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -75,13 +76,12 @@ func TestDevCommandQuickstart(t *testing.T) {
 	}
 	env := append(os.Environ(), "GOMAXPROCS=2")
 	run(origin, env, "git", "init", "-q")
-	// The local clone copies loose objects: commit-triggered background repack
-	// must not remove them while this immutable fixture origin is being cloned.
-	run(origin, env, "git", "config", "maintenance.auto", "false")
-	run(origin, env, "git", "config", "gc.auto", "0")
 	run(origin, env, "git", "add", ".")
 	run(origin, env, "git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "fixture")
-	env = append(env, "GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=url."+origin+".insteadOf", "GIT_CONFIG_VALUE_0=https://github.com/1kuna/mycelium.git",
+	// A file URL uses upload-pack, like the published HTTPS clone. A bare
+	// path selects Git's local object-copy optimization on the symlinked origin.
+	originURL := (&url.URL{Scheme: "file", Path: origin}).String()
+	env = append(env, "GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=url."+originURL+".insteadOf", "GIT_CONFIG_VALUE_0=https://github.com/1kuna/mycelium.git",
 		"MYCE_TOKEN=ambient-fixture-secret", "MYCE_QUEUE=http://127.0.0.1:1", "MYCE_JOINING_FILE=/nonexistent-fixture-authority", "TMPDIR="+root, "PWD="+root)
 	commands, err := os.ReadFile(filepath.Join(source, "examples/quickstart-commands.sh"))
 	if err != nil {
