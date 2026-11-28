@@ -205,6 +205,41 @@ func ResolveJoining(ctx context.Context, i Invitation, explicit string, d Discov
 	return Client{}, fmt.Errorf("cannot find your mycelium: %s; supply its saved HTTPS address", strings.Join(failures, "; "))
 }
 
+// ResolveJoiningWorker gives all copies of a worker's client one live routing
+// choice. A saved address also anchors its existing spool and output receipts.
+// An explicit --queue keeps the existing fixed-origin behavior.
+func ResolveJoiningWorker(ctx context.Context, i Invitation, explicit string, d Discovery) (Client, error) {
+	c, err := ResolveJoining(ctx, i, explicit, d)
+	if err != nil || explicit != "" {
+		return c, err
+	}
+	if i.Address == "" {
+		i.Address = c.URL
+	}
+	c.joining = &joiningEndpoints{invitation: i, discovery: d}
+	c.joining.origin.Store(c.URL)
+	c.URL = i.Address
+	return c, nil
+}
+
+func (c Client) rediscoverJoining(ctx context.Context) (bool, error) {
+	e := c.joining
+	// Keep outages and discovery probes under the same budget as startup.
+	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	verified, err := ResolveJoining(ctx, e.invitation, "", e.discovery)
+	if err != nil {
+		return false, err
+	}
+	defer verified.HTTP.CloseIdleConnections()
+	if verified.URL == e.origin.Load() {
+		return false, nil
+	}
+	e.origin.Store(verified.URL)
+	c.HTTP.CloseIdleConnections()
+	return true, nil
+}
+
 func localNetworkUnavailable(err error) bool {
 	return errors.Is(err, syscall.EHOSTUNREACH) || errors.Is(err, syscall.ENETUNREACH)
 }

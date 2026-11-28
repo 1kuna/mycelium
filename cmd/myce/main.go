@@ -900,7 +900,7 @@ func runWithProbe(args []string, probe myce.MachineProbe) error {
 			resolve := func(ctx context.Context) (myce.Client, error) {
 				resolveCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 				defer cancel()
-				return myce.ResolveJoining(resolveCtx, *invitation, explicit, myce.MDNSDiscovery{})
+				return myce.ResolveJoiningWorker(resolveCtx, *invitation, explicit, myce.MDNSDiscovery{})
 			}
 			if runtime.GOOS == "darwin" {
 				client, err = resolveWorkerJoining(ctx, resolve, waitPause)
@@ -910,9 +910,11 @@ func runWithProbe(args []string, probe myce.MachineProbe) error {
 			if err != nil {
 				return err
 			}
-			invitation.Address = client.URL
-			if err = myce.WriteInvitation(*joiningFile, *invitation); err != nil {
-				return err
+			if invitation.Address != client.URL {
+				invitation.Address = client.URL
+				if err = myce.WriteInvitation(*joiningFile, *invitation); err != nil {
+					return err
+				}
 			}
 		}
 		var deviceConfig []myce.DeviceInstall

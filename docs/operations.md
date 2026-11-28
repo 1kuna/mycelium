@@ -612,6 +612,12 @@ keeps unpublished attempt custody in its spool for the next worker start.
 An unavailable queue cannot authorize a new payload.
 `myce detect --config CONFIG` reports GPU inventory.
 
+A worker using a joining file rediscovers the queue after consecutive check-in
+connection failures. It keeps its running attempts and verifies the invitation's
+certificate pin and credential before switching to a reachable member. The saved
+joining address remains the fallback and anchors the existing local state. An
+explicit `myce join --queue` selects a fixed endpoint.
+
 ## Uninstall without deleting data
 
 Drain or disable and verify exact release before an authorized uninstall. Inspect
@@ -1656,9 +1662,9 @@ myce install worker --config WORKER_CONFIG --queue NEW_QUEUE_ORIGIN
 ```
 
 For pinned workers, changing saved `queue` alone is insufficient: their service
-uses `--joining-file`. On restart, discovery can locate the preserved identity
-and refresh the authenticated address in that file. Rehearse with discovery
-unavailable too: export a mode-0600 private invitation from the preserved identity
+uses `--joining-file`. Discovery can locate the preserved identity during a
+running worker's reconnect or on restart. Rehearse with discovery unavailable
+too: export a mode-0600 private invitation from the preserved identity
 using `myce invite --private-file --identity-dir IDENTITY_DIR --queue NEW_TLS_ORIGIN
 --out NEW_AUTHORITY`, transfer it privately to a persistent worker-local path,
 and verify before installation:

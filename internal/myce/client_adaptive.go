@@ -368,7 +368,7 @@ func (c Client) callWatched(ctx context.Context, method, path string, in, out an
 	// out at the same instant. Never replace success or an actual refusal
 	// with an inference about queue liveness.
 	var refusal *HTTPError
-	if err == nil || errors.As(err, &refusal) {
+	if err == nil || errors.As(err, &refusal) || IsTLSIdentityError(err) || errors.Is(err, http.ErrSchemeMismatch) {
 		return err
 	}
 	var stall *QueueStalledError

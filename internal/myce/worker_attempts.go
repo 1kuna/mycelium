@@ -1108,6 +1108,7 @@ func (w Worker) runAttempts(stop context.Context, stopLocally context.CancelFunc
 	w.Machine.CPUIsolation = cpuIsolationUnavailable
 	shadow := workerMemoryShadow{reactionGrace: defaultPreemptionGrace}
 	var retry workerRetry
+	joiningFailures := 0
 	var extensionLibrary extensionReportLibrary
 	var nextRetention time.Time
 	leaving, leaveSent := stop.Err() != nil, false
@@ -1472,6 +1473,12 @@ func (w Worker) runAttempts(stop context.Context, stopLocally context.CancelFunc
 			w.Machine.SharedHostPressure = m.SharedHostPressure
 			heartbeatStarted := w.Clock.Now()
 			reply, err := w.checkin(observeCtx, Checkin{NASPathReports: w.nasPathReports(), Machine: m, fleetProofIssue: w.fleet.proofIssue(), ephemeralRefusal: refusal, Attempts: reports, Recovering: recovering, Fresh: fresh, PreviousSession: root.state.PreviousSession, ModelReports: modelReports})
+			var disconnected *checkinConnectionLost
+			if !errors.As(err, &disconnected) {
+				joiningFailures = 0
+			} else {
+				joiningFailures++
+			}
 			received := w.Clock.Now()
 			health.noteHeartbeat(received.Sub(heartbeatStarted))
 			select {
@@ -1673,6 +1680,21 @@ func (w Worker) runAttempts(stop context.Context, stopLocally context.CancelFunc
 					return err
 				}
 				log.Printf("worker %s reconnecting: %v", m.ID, err)
+				// One dropped exchange may recover on the ordinary next check-in.
+				if joiningFailures >= 2 && observeCtx.Err() == nil {
+					switched, discoveryErr := w.Client.rediscoverJoining(observeCtx)
+					if switched {
+						log.Printf("worker %s found another endpoint for its pinned queue", m.ID)
+						joiningFailures = 0
+						retry = workerRetry{}
+						eventCancel()
+						eventCancel = startEvents()
+						continue
+					}
+					if discoveryErr != nil && observeCtx.Err() == nil {
+						log.Printf("worker %s queue rediscovery: %v", m.ID, discoveryErr)
+					}
+				}
 				retry.failed(w.Clock.Now(), w.Interval)
 			} else {
 				retry.succeeded(w.Clock.Now(), w.Interval)
