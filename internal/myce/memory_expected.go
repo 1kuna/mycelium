@@ -519,7 +519,10 @@ func (q *Queue) recordPoolEvidence(j *Job, r Result) bool {
 			q.stagedMemoryEvidence().observeExpected(key, *peak)
 			retainPoolPeaks(j, *peak, 0)
 		}
-		if peak := p.Learned.Card.acceptedGB(); pools.Card != nil && pools.Card.Learned && peak != nil {
+		// A run that never exercised the XPU can have complete zero coverage.
+		// It cannot establish how much card memory this work needs.
+		if peak := p.Learned.Card.acceptedGB(); pools.Card != nil && pools.Card.Learned && peak != nil &&
+			(key.Platform != "linux/xpu/discrete" || *peak > 0) {
 			cardKey := key
 			cardKey.Pool = "card"
 			input := ""

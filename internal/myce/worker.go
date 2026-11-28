@@ -1164,6 +1164,7 @@ func (w Worker) startContext(ctx context.Context, s *workerStore, j Job) (starte
 	}
 	timing.enter(launchPayload)
 	commandStartedAt := w.Clock.Now()
+	payloadStartedAt := commandStartedAt
 	payloadPossible = true
 	if readyReader == nil {
 		j.ExecutionEvidence.Main = executionMayHaveRun
@@ -1199,6 +1200,7 @@ func (w Worker) startContext(ctx context.Context, s *workerStore, j Job) (starte
 			// Queue waiting must not consume the local exec-receipt I/O budget.
 			_ = readyReader.SetReadDeadline(time.Now().Add(2 * time.Second))
 			j.ExecutionEvidence.Main = executionMayHaveRun
+			payloadStartedAt = w.Clock.Now()
 			_, err = approvalWriter.Write([]byte("S"))
 		}
 		approvalWriter.Close()
@@ -1231,6 +1233,9 @@ func (w Worker) startContext(ctx context.Context, s *workerStore, j Job) (starte
 	extensionStarted = true
 	sharedStarted = true
 	started = true
+	if memoryAttempt != nil {
+		memoryAttempt.payloadStartedAt = payloadStartedAt
+	}
 	p.resources = w.observeResources(p, memoryAttempt)
 	finishMemory := w.observeAttemptMemory(memoryAttempt, j, func() []int { return []int{cmd.Process.Pid} }, p)
 	go func() {

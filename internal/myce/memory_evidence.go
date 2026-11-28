@@ -78,7 +78,10 @@ func appendProjectedMemoryPeaks(out []memoryEvidencePoint, key memoryEvidenceKey
 		p.Key = key
 		out = append(out, p)
 	}
-	if strings.HasSuffix(key.Platform, "/discrete") {
+	incompleteXPU := key.Platform == "linux/xpu/discrete" && peak.DeviceSampling != nil && !peak.DeviceSampling.Complete
+	// Known incomplete coverage can establish a lower bound after a stop,
+	// but cannot teach a clean peak, even through the legacy estimator.
+	if strings.HasSuffix(key.Platform, "/discrete") && (p.Limited || !incompleteXPU) {
 		key.Pool, p.Peak = "card", memoryValue(peak.DeviceGB)
 		if validRate(p.Peak) {
 			p.Key = key

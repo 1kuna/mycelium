@@ -1731,6 +1731,9 @@
         "complete": {
           "type": "boolean"
         },
+        "coverage_error": {
+          "type": "string"
+        },
         "elapsed_seconds": {
           "type": "number"
         },
@@ -1743,10 +1746,16 @@
         "last_step_gb": {
           "type": "number"
         },
+        "max_drm_read_seconds": {
+          "type": "number"
+        },
         "max_gb": {
           "type": "number"
         },
         "max_interval_seconds": {
+          "type": "number"
+        },
+        "max_inventory_seconds": {
           "type": "number"
         },
         "max_step_gb": {

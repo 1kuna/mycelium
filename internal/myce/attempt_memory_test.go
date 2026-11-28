@@ -102,8 +102,8 @@ func TestAttemptMemoryDeviceAccounting(t *testing.T) {
 	if err != nil || peak != 2 || host != .25 || client != "0000:03:00.0/7" {
 		t.Fatal("bad DRM client memory", client, peak, host, err)
 	}
-	if _, _, _, err := drmAttemptMemory([]byte("drm-client-id: 7\ndrm-pdev: 0000:03:00.0\n"), "0000:03:00.0"); err != errAttemptMemoryPending {
-		t.Fatal("uninitialised DRM counters disabled sampling", err)
+	if _, _, _, err := drmAttemptMemory([]byte("drm-client-id: 7\ndrm-pdev: 0000:03:00.0\n"), "0000:03:00.0"); err != errDeviceMemoryNotReported {
+		t.Fatal("a matching DRM client without a counter cannot establish zero", err)
 	}
 }
 
