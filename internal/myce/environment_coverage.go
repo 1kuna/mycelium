@@ -2,6 +2,7 @@ package myce
 
 import (
 	"bytes"
+	"encoding/json"
 	"path"
 	"regexp"
 	"slices"
@@ -24,18 +25,33 @@ var (
 	uvPlatformMarker   = regexp.MustCompile(`^(sys_platform|platform_machine) == '([A-Za-z0-9_]+)'$`)
 )
 
+// platform_machine has OS-specific spellings. A Go architecture label or a
+// spelling from another OS can name a platform that native uv will refuse.
+var uvPlatformTargets = map[[2]string]ExecutionTarget{
+	{"darwin", "arm64"}:  {OS: "darwin", Arch: "arm64"},
+	{"darwin", "x86_64"}: {OS: "darwin", Arch: "amd64"},
+	{"linux", "aarch64"}: {OS: "linux", Arch: "arm64"},
+	{"linux", "x86_64"}:  {OS: "linux", Arch: "amd64"},
+	{"win32", "AMD64"}:   {OS: "windows", Arch: "amd64"},
+	{"win32", "ARM64"}:   {OS: "windows", Arch: "arm64"},
+}
+
 // Read the platform-only supported markers emitted by uv lock for explicit
 // tool.uv.environments. Resolution markers partition dependencies and do not
 // establish a coverage boundary. Leave other marker expressions to native uv.
 func uvPortabilityCoverage(data []byte, platform string) EnvironmentLockCoverage {
 	unknown := EnvironmentLockCoverage{State: "unknown: native frozen install required"}
 	header, _, _ := bytes.Cut(data, []byte("\n["))
-	match := uvSupportedMarkers.FindSubmatch(header)
-	if match == nil {
+	matches := uvSupportedMarkers.FindAllSubmatch(header, 2)
+	if len(matches) != 1 {
 		return unknown
 	}
+	// uv emits double-quoted strings, optionally with a trailing array comma.
+	array := matches[0][1]
+	items := bytes.TrimSpace(array[1 : len(array)-1])
+	items = bytes.TrimSuffix(items, []byte(","))
 	var markers []string
-	if yaml.Unmarshal(match[1], &markers) != nil || len(markers) == 0 {
+	if json.Unmarshal(append(append([]byte{'['}, items...), ']'), &markers) != nil || len(markers) == 0 {
 		return unknown
 	}
 	var targets []ExecutionTarget
@@ -48,17 +64,12 @@ func uvPortabilityCoverage(data []byte, platform string) EnvironmentLockCoverage
 		if a[1] == "platform_machine" {
 			a, b = b, a
 		}
-		os, arch := a[2], b[2]
-		switch arch {
-		case "x86_64", "AMD64":
-			arch = "amd64"
-		case "aarch64":
-			arch = "arm64"
+		target, ok := uvPlatformTargets[[2]string{a[2], b[2]}]
+		if !ok {
+			return unknown
 		}
-		if os == "win32" {
-			os = "windows"
-		}
-		targets = append(targets, ExecutionTarget{OS: os, Arch: arch, Platform: platform})
+		target.Platform = platform
+		targets = append(targets, target)
 	}
 	return EnvironmentLockCoverage{State: "declared: native frozen install required", Targets: targets}
 }
@@ -71,6 +82,14 @@ func environmentInput(r EnvironmentRecipe, files map[string][]byte, name string)
 		return b
 	}
 	return files[path.Join(path.Dir(r.LockFile), name)]
+}
+
+// Select lock coverage for opt-in CPU discovery from each frozen member recipe.
+func commandDiscoveryLockCoverage(r EnvironmentRecipe) EnvironmentLockCoverage {
+	if (r.Backend == "uv" || r.Backend == "") && len(environmentInput(r, nil, "pyproject.toml")) > 0 {
+		return uvPortabilityCoverage(environmentInput(r, nil, "uv.lock"), "cpu")
+	}
+	return environmentLockCoverage(r, nil, "cpu")
 }
 
 func environmentLockCoverage(r EnvironmentRecipe, files map[string][]byte, platform string) EnvironmentLockCoverage {

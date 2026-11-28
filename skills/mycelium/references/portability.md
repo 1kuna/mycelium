@@ -31,9 +31,12 @@ program works there; the first real run on a new machine type is.
 
 ## CPU work
 
-A CPU entry with no `targets` runs on every machine type whose platform,
-lock and `needs.tools` fit, accelerator hosts included. Restrictions usually
-come from one of these, in rough order of frequency:
+For a non-production CPU entry with a project uv or Pixi lock, set
+`advanced: {portable: true}` and omit `targets` to discover the machine types the lock
+covers, accelerator hosts included. The declaration covers the full payload.
+Every managed sidecar must cover a target too. If a member's lock coverage
+is unknown, use explicit verified targets. Restrictions usually come from
+one of these, in rough order of frequency:
 
 - **Authored targets or host lists.** Delete `targets`, `allowed_machines` and
   `excluded_machines` unless they record a [hard requirement](#hard-requirements).
@@ -43,6 +46,20 @@ come from one of these, in rough order of frequency:
   ```toml
   [workspace]
   platforms = ["linux-64", "linux-aarch64", "osx-arm64"]
+  ```
+
+- **A uv lock without explicit platform pairs.** Put the pairs in
+  `pyproject.toml`, run `uv lock` and commit both files. The resulting
+  `supported-markers` determine discovery coverage. Check it with
+  `myce spec check --resolve --entry NAME .mycelium/adapter.yaml`.
+
+  ```toml
+  [tool.uv]
+  environments = [
+    "sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "sys_platform == 'linux' and platform_machine == 'aarch64'",
+    "sys_platform == 'darwin' and platform_machine == 'arm64'",
+  ]
   ```
 
 - **System Python or host-installed tools.** The resolve preview flags a bare
