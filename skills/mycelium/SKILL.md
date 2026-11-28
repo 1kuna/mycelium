@@ -29,9 +29,10 @@ and Mycelium takes on as much of the porting as it can (MY-26, MY-27).
 A job runs on every machine its `needs`, environment and `targets` allow.
 Widen all three:
 
-- **CPU work:** leave `needs.platform` at its default (`cpu`) and omit
-  `targets`. It then runs on any OS and architecture its lock and tools fit,
-  accelerator hosts included.
+- **CPU work:** omit `targets`, and keep the platform `cpu` (the default;
+  a `needs` block you write must say `platform: cpu`). The job then runs on
+  any OS and architecture its lock and `needs.tools` fit, accelerator hosts
+  included.
 - **Accelerator work:** accept every backend the code supports, with
   `needs: {platform: any}` or `{platform: {required: [cuda, metal]}}`, and
   read the device from `MYCE_DEVICE` (`cuda:0`, `xpu:0`, `mps`, or `cpu`).
@@ -41,7 +42,8 @@ Widen all three:
   `environment: {lock_file: uv.lock, python: "3.12"}` with `[tool.uv]
   environments` listing linux x86_64, linux aarch64 and darwin arm64, or a
   `pixi.lock` whose `platforms` include `linux-64`, `linux-aarch64` and
-  `osx-arm64`. A bare `python3` or host-installed tool varies by machine.
+  `osx-arm64`. Regenerate with `uv lock` or `pixi lock` and commit the lock
+  and its manifest. A bare `python3` or host-installed tool varies by machine.
 - **Code:** use portable paths and tools. Relative paths inside the job
   directory, no `brew` or `/opt/homebrew`, no BSD-only flags.
 - **Different implementations per backend** (CUDA kernels, MLX, an XPU
@@ -59,12 +61,15 @@ myce portability --adapter .mycelium/adapter.yaml --entry NAME
 myce spec check --resolve --entry NAME .mycelium/adapter.yaml
 ```
 
-The first lists every machine kind the fleet has (`os/arch/platform`),
-whether your entry covers it (`declared=`), and the fix for each gap. The
+The first prints one block per machine kind in the fleet (`os/arch/platform`).
+In each, `authored=` says whether your targets admit that kind
+(`unrestricted targets` is the goal), `environment coverage=` whether your
+lock is proven there, and the bullets under it name the fix for each gap. The
 second lists the workers that could take the entry now and anything missing,
-with which side must supply it. Both are read-only. Act on every gap your
-software could reasonably cover before you submit; plain `myce portability`
-shows the fleet's kinds without an entry.
+with which side must supply it; trust it for eligibility. Both are read-only.
+Close every gap your software could reasonably cover before you submit.
+[Read the portability report](references/portability.md#read-the-portability-report)
+explains each field.
 
 ## Fix one-kind jobs
 
@@ -117,8 +122,9 @@ myce run --entry report --wait --out accepted
 ```
 
 - `myce init` writes `.mycelium/adapter.yaml` and picks up a `pixi.lock` or
-  `uv.lock`. Commit the source it runs; ignore `.mycelium/receipts/` and your
-  output folder.
+  `uv.lock`. The entry sends committed `HEAD`, and untracked files that are
+  not ignored refuse the run, so commit the source and ignore
+  `.mycelium/receipts/`, your output folder and any local logs.
 - `--out DIR` waits, then downloads every declared output and verifies its
   size and SHA-256. Exit 0 means verified delivery; still check the content
   against your task.

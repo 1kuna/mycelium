@@ -12,16 +12,22 @@ myce spec check --resolve --entry NAME .mycelium/adapter.yaml   # which machines
 ```
 
 The entry report prints one block per observed `os/arch/platform` target.
-Read three things in each block:
+Read these fields:
 
-- `declared=`: `false` means your entry's `targets`, platform or lock leave
-  this target out. That is the gap to close.
+- `authored=`: `unrestricted targets` means the entry has no `targets`, which
+  is what you want; `declared=false` beside it only says no target lists this
+  kind explicitly. `included` means an authored target lists it. A kind your
+  targets leave out is a gap to close.
 - `environment coverage=`: `unknown` means no lock has proven this target.
   The bullet lines under the block name the lock file and package target to add
-  (for example `linux-aarch64`).
-- `Requirement backend:...: unknown reason`: the entry restricts a backend or
-  host without an authored reason. Remove the restriction, or record the hard
-  requirement (see [Hard requirements](#hard-requirements)).
+  (for example `linux-aarch64`). The report cannot inspect every lock format,
+  so it can show `unknown` or `admission=blocked: environment` for a uv lock
+  that the resolve preview accepts.
+- `Requirement backend:...: unknown reason`: the entry restricts placement to
+  that backend or a host without an authored reason. Remove the restriction, or
+  record the hard requirement (see [Hard requirements](#hard-requirements)).
+  Every CPU entry shows `backend:cpu`, which only means it needs no
+  accelerator.
 
 The resolve preview lists each eligible worker and names any missing input or
 environment, with the side that must fix it. Both commands are read-only:
@@ -31,7 +37,9 @@ program works there; the first real run on a new machine type is.
 ## CPU work
 
 A CPU entry with no `targets` runs on every machine type whose platform, Pixi
-lock and `needs.tools` fit, accelerator hosts included. Restrictions usually
+lock and `needs.tools` fit, accelerator hosts included. Leaving out `needs`
+selects CPU; a `needs` block you write must include `platform: cpu`, or the
+entry is refused. Restrictions usually
 come from one of these, in rough order of frequency:
 
 - **Authored targets or host lists.** Delete `targets`, `allowed_machines` and
@@ -48,8 +56,9 @@ come from one of these, in rough order of frequency:
   `python3` because its version and packages differ by host. Declare a lock so
   every machine gets the same interpreter and packages:
   `environment: {lock_file: uv.lock, python: "3.12"}` (with `pyproject.toml`
-  beside it). List any remaining PATH executables in `needs.tools` so placement
-  skips machines without them.
+  beside it). Regenerate the lock with `uv lock` after changing
+  `pyproject.toml`, and commit both. List any remaining PATH executables in
+  `needs.tools` so placement skips machines without them.
 - **OS-specific commands and paths.** Replace `brew`, `open`, BSD-only flags
   such as `sed -i ''`, and absolute paths like `/opt/homebrew` or `/Users/...`
   with portable code or tools from the lock. Read inputs and write outputs
