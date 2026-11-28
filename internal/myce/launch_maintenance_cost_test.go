@@ -251,8 +251,10 @@ func runLaunchWorkload(t *testing.T, q *Queue, workers []Machine) []string {
 		if h == nil {
 			t.Fatal("no started attempt to probe")
 		}
+		q.mu.Lock()
 		j := q.s.Jobs[h.execution.ID]
 		base := HostLaunch{Machine: j.Machine, Session: h.session, Kind: "batch", Key: j.ID, Attempt: strconv.Itoa(j.Attempt)}
+		q.mu.Unlock()
 		probes := []struct {
 			name string
 			l    HostLaunch
@@ -394,6 +396,10 @@ func TestLaunchGateDecisionEquivalence(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	// Use the production background publisher to coalesce diagnostic evidence.
+	// The digest records control decisions and does not read that evidence.
+	asynchronousAdmissionWait(t, q)
+	defer drainAdmissionWait(t, q)
 	transcript := runLaunchWorkload(t, q, workers)
 	got, data := launchWorkloadDigest(t, q, transcript)
 	counts := map[string]int{}
