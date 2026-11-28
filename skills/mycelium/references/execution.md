@@ -76,7 +76,14 @@ continues. Plan the full attempt reservation for CPU or one device. See the
 ## Accelerator card sharing
 
 Measured single-card attempts may share an accelerator card. On discrete
-XPU, the queue learns a card charge from complete device peaks on clean runs.
+XPU, the queue learns a card charge from complete device peaks on clean runs
+of the same work family. An entry's family is its project, name, command,
+environment and shared inputs. Per-item arguments and inputs are left out
+unless the entry sets `memory_class: per_item`. Separately named jobs never merge,
+even with the same command, because they can read different data. Submit a
+batch of comparable runs as items of one entry, each with its own
+`submission_key` (`--key`), so the first clean run lets the rest share
+cards.
 One-shot extension jobs can share after a clean run of the same immutable
 staged inputs. For a variant with a matching `audio-seconds` work reference,
 declare decoded seconds in `workload.units` so new inputs can share inside
