@@ -223,9 +223,7 @@ func (q *Queue) nativeQualificationRefusal(candidate *Job, m *Machine) string {
 	if candidate.Spec.Resumable && !candidate.Extensions[0].Resumable {
 		return "the variant does not support the job's resumability requirement"
 	}
-	probe := *candidate
-	probe.Spec.ExtensionCheck = &ExtensionCheckRequest{Work: candidate.Spec.workType()}
-	probe.Spec.FanOut, probe.FanOut = nil, nil
+	probe := nativeQualificationProbe(candidate)
 	check := q.memoryCandidate(&probe, m)
 	var fit targetFit
 	fitsResourcesChecked(check, m, m.TotalMemoryGB, &fit)

@@ -491,6 +491,7 @@ func durableMachine(m *Machine) *Machine {
 	d.EffectiveCPUCores, d.CPUInUseCores, d.FreeCPUCores, d.CPUCapacityReason = 0, 0, 0, ""
 	d.ControlPlaneCPUCores = 0
 	d.SharedHostReason, d.ToolInventory, d.ExternalMemory = "", nil, nil
+	d.DarwinDeveloperTools = ""
 	d.CapabilityProfile = withoutAvailability(d.CapabilityProfile)
 	if d.Devices != nil {
 		d.Devices = slices.Clone(d.Devices)
