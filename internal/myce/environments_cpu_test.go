@@ -4,10 +4,12 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -82,9 +84,13 @@ func TestEnvironmentCPURecipes(t *testing.T) {
 }
 
 func TestEnvironmentCPUWorkerBuildAndExecute(t *testing.T) {
-	fakePixi(t) // Existing offline installer fixture, no package downloads.
+	builds := fakePixi(t) // Existing offline installer fixture, no package downloads.
 	for _, kind := range []string{"inline-uv", "catalog-pixi", "inline-pixi"} {
 		t.Run(kind, func(t *testing.T) {
+			var buildsStart int64
+			if info, err := os.Stat(builds); err == nil {
+				buildsStart = info.Size()
+			}
 			q, _ := fixture(t)
 			s := cpuSpec(1, .1)
 			s.Run.Command = []string{"env-check"}
@@ -119,9 +125,17 @@ func TestEnvironmentCPUWorkerBuildAndExecute(t *testing.T) {
 			}
 			ctx, cancel := context.WithCancel(context.Background())
 			m := m3Machine() // GPU host serving CPU work through its CPU target.
-			w := Worker{EnvironmentLimit: 1 << 30, StateDir: newTestStateRoot(t), Client: Client{URL: testServerForEnvironments(t, q), Token: "test"}, Machine: m, Interval: time.Millisecond,
+			trace := &DevWorkerTrace{}
+			server := httptest.NewServer(trace.wrap(API{Queue: q, Token: "test"}.Handler()))
+			t.Cleanup(server.Close)
+			var probeStarts, probeFinishes atomic.Uint64
+			w := Worker{EnvironmentLimit: 1 << 30, StateDir: newTestStateRoot(t), Client: Client{URL: server.URL, Token: "test", devWorkerTrace: trace}, Machine: m, Interval: time.Millisecond,
 				CPUIsolationProbe: func(context.Context) error { return nil },
-				InventoryProbe:    func(context.Context) ([]MachineDevice, error) { return slices.Clone(m.Devices), nil },
+				InventoryProbe: func(context.Context) ([]MachineDevice, error) {
+					probeStarts.Add(1)
+					defer probeFinishes.Add(1)
+					return slices.Clone(m.Devices), nil
+				},
 			}
 			if kind == "inline-uv" {
 				w.environmentRun = func(_ context.Context, argv []string, dir string, _ []string, _, _ io.Writer) error {
@@ -146,15 +160,22 @@ func TestEnvironmentCPUWorkerBuildAndExecute(t *testing.T) {
 					t.Error(err)
 				}
 			}()
+			defer func() {
+				if !t.Failed() {
+					return
+				}
+				t.Logf("probe starts=%d finishes=%d\nworker control spans:\n%s", probeStarts.Load(), probeFinishes.Load(), trace)
+				logCPUEnvironmentFailure(t, q, j.ID, m.ID)
+				buildLog := filepath.Join(w.StateDir, "environment-cache", j.EnvironmentRecipes["cpu"].Key+".build.log")
+				t.Logf("worker build log tail: %q", readEnvironmentLogTail(buildLog, 0))
+				if kind != "inline-uv" {
+					t.Logf("fake Pixi install markers: %q", readEnvironmentLogTail(builds, buildsStart))
+				}
+			}()
 			waitCtx, stopWait := context.WithTimeout(ctx, 10*time.Second)
 			defer stopWait()
 			got, err := w.Client.Wait(waitCtx, j.ID)
 			if err != nil || got.State != "succeeded" || !got.ReleaseConfirmed || len(got.AllocatedDevices) != 0 {
-				q.mu.Lock()
-				for _, machine := range q.s.Machines {
-					t.Logf("worker inventory: %+v", machine.InventoryProbe)
-				}
-				q.mu.Unlock()
 				t.Fatalf("CPU environment job: %+v, %v", got, err)
 			}
 			logs, err := q.Logs(j.ID, 0)
@@ -167,4 +188,23 @@ func TestEnvironmentCPUWorkerBuildAndExecute(t *testing.T) {
 			}
 		})
 	}
+}
+
+func logCPUEnvironmentFailure(t *testing.T, q *Queue, jobID, machineID string) {
+	t.Helper()
+	q.mu.Lock()
+	now := q.clock.Now()
+	j := q.s.Jobs[jobID]
+	state, reason, attempt := j.State, j.Reason, j.Attempt
+	var inventory *InventoryObservation
+	var reports []EnvironmentReport
+	if machine := q.s.Machines[machineID]; machine != nil {
+		inventory = safeInventoryObservation(machine.InventoryProbe)
+		reports = slices.Clone(machine.EnvironmentReports)
+	}
+	q.mu.Unlock()
+	t.Logf("queue time=%s state=%s reason=%q attempt=%d inventory=%+v fresh=%t environment reports=%+v",
+		now, state, reason, attempt, inventory, inventoryObservationFresh(inventory, now), reports)
+	ledger, err := q.JobLedger(jobID, 0, -1, 64)
+	t.Logf("attempt ledger: %+v, error=%v", ledger, err)
 }

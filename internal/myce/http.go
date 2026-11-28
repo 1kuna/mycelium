@@ -461,9 +461,21 @@ func (a API) handler(joiningPin string, observationClocks ...Clock) http.Handler
 		}
 		accepted := false
 		contact, settle := a.Queue.trackWorkerCheckin(c.Machine.ID, c.Machine.Session, c.period, true, r.Context())
+		if request, ok := r.Context().Value(devWorkerRequestKey{}).(devWorkerRequest); ok {
+			probe := safeInventoryObservation(c.Machine.InventoryProbe)
+			if probe != nil {
+				request.trace.record(request.id, fmt.Sprintf("checkin registered worker_scan=%s queue_received=%s inventory=%s age_s=%g pending_s=%g profile=%+v",
+					probe.ScanAt, contact.arrived, probe.State, probe.AgeSeconds, probe.PendingSeconds, probe.Probe))
+			} else {
+				request.trace.record(request.id, "checkin registered without inventory")
+			}
+		}
 		c.contact = contact
 		defer func() { settle(accepted) }()
 		_, _ = a.Queue.checkinResponseContext(r.Context(), c, func(v Reply, err error) {
+			if request, ok := r.Context().Value(devWorkerRequestKey{}).(devWorkerRequest); ok {
+				request.trace.record(request.id, fmt.Sprintf("checkin reply accepted=%t builders=%d assigned=%t", err == nil, len(v.EnvironmentPlan), v.Job != nil))
+			}
 			accepted = err == nil
 			if err == nil {
 				a.Queue.recordCheckinService(r.Context())
@@ -826,16 +838,22 @@ type Client struct {
 	endpoints        *queueEndpoints
 	HTTP             *http.Client // Its Timeout bounds API calls; file transfers use progress budgets.
 	// Tests shorten the file transfer budgets; zero uses the defaults.
-	transferIdle  time.Duration
-	uploadTiming  *uploadTiming
-	Clock         Clock // Optional observation clock.
-	Pause         func(context.Context, time.Duration) error
-	Jitter        func() float64
-	singleAttempt bool
-	watch         bool // see WithProgressWatch
+	transferIdle   time.Duration
+	uploadTiming   *uploadTiming
+	Clock          Clock // Optional observation clock.
+	Pause          func(context.Context, time.Duration) error
+	Jitter         func() float64
+	singleAttempt  bool
+	watch          bool // see WithProgressWatch
+	devWorkerTrace *DevWorkerTrace
 }
 
 func (c Client) Call(ctx context.Context, method, path string, in, out any) error {
+	if c.devWorkerTrace != nil {
+		var done func()
+		ctx, done = c.devWorkerTrace.begin(ctx, path, in)
+		defer done()
+	}
 	done := c.publication.request(c.clock(), method, path)
 	defer done()
 	ctx, cancel := c.apiContext(ctx)
@@ -946,6 +964,11 @@ func (c Client) callOnceShared(ctx context.Context, method, path string, in, out
 		req.Header.Set(logRequestIDHeader, evidence.RequestID)
 	}
 	req.Header.Set("Authorization", "Bearer "+c.Token)
+	if c.devWorkerTrace != nil {
+		if request, ok := ctx.Value(devWorkerRequestKey{}).(devWorkerRequest); ok {
+			req.Header.Set(devWorkerTraceHeader, strconv.FormatUint(request.id, 10))
+		}
+	}
 	fileStoreSubmissionHeaders(ctx, req)
 	if wait, ok := in.(WaitRequest); ok && wait.Collect {
 		req.Header.Set(completionCollectHeader, "1")
@@ -995,6 +1018,13 @@ func (c Client) callOnceShared(ctx context.Context, method, path string, in, out
 	replaySafe := method == http.MethodGet || method == http.MethodHead ||
 		method == http.MethodPost && (replaySafePost[path] || path == "/api/wait" || path == "/api/jobs" && submit && spec.SubmissionKey != "")
 	res, err := c.doQueueRequest(hc, req, replaySafe)
+	if c.devWorkerTrace != nil {
+		if err != nil {
+			devWorkerStage(ctx, "transport failed")
+		} else {
+			devWorkerStage(ctx, "response status "+strconv.Itoa(res.StatusCode))
+		}
+	}
 	if err != nil {
 		return err
 	}

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -58,15 +59,35 @@ echo ready > "$TEST_READY"
 while :; do read line <&3; done
 `)
 	state := t.TempDir()
-	d, err := myce.StartDev(myce.DevConfig{EnvironmentCacheLimit: 1 << 30, Address: "127.0.0.1:0", Database: filepath.Join(state, "queue.db"), Checkpoints: filepath.Join(state, "checkpoints"), NASCheckpoints: true, Token: "adapter-stop-fixture", GPU: platform, MemoryGB: 2, CPUBudgetCores: 1, Workers: 1, Interval: 5 * time.Millisecond})
+	trace := &myce.DevWorkerTrace{}
+	d, err := myce.StartDev(myce.DevConfig{WorkerTrace: trace, EnvironmentCacheLimit: 1 << 30, Address: "127.0.0.1:0", Database: filepath.Join(state, "queue.db"), Checkpoints: filepath.Join(state, "checkpoints"), NASCheckpoints: true, Token: "adapter-stop-fixture", GPU: platform, MemoryGB: 2, CPUBudgetCores: 1, Workers: 1, Interval: 5 * time.Millisecond})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer d.Close()
+	gatePath, stopPath, readyPath := filepath.Join(root, "gate"), filepath.Join(root, "term"), filepath.Join(root, "ready")
+	var receipt profileReceipt
+	var gate *os.File
+	defer func() {
+		if t.Failed() {
+			marker, err := os.ReadFile(stopPath)
+			t.Logf("TERM marker=%q read_error=%v\nworker control spans:\n%s", marker, err, trace)
+			if receipt.JobID != "" {
+				ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+				defer cancel()
+				ledger, err := d.Client().JobLedger(ctx, receipt.JobID, 0, -1, 64)
+				t.Logf("attempt and custody ledger: %+v, error=%v", ledger, err)
+			}
+		}
+		if gate != nil {
+			_, _ = gate.WriteString("save\n")
+			_ = gate.Close()
+			_ = d.Queue.Cancel(receipt.JobID)
+		}
+	}()
 	ctx, cancel := context.WithTimeout(context.Background(), devTestTimeout)
 	defer cancel()
 	wait(t, ctx, func() bool { s, e := status(ctx, d.Client()); return e == nil && len(s.Machines) == 1 })
-	gatePath, stopPath, readyPath := filepath.Join(root, "gate"), filepath.Join(root, "term"), filepath.Join(root, "ready")
 	data := fmt.Sprintf(`schema: 1
 project: adapter-stop-fixture
 default: work
@@ -102,7 +123,6 @@ entries:
 	if exitCode(err) != 74 {
 		t.Fatalf("submit: %v %s %s", err, &out, &diagnostics)
 	}
-	var receipt profileReceipt
 	if err := json.Unmarshal(out.Bytes(), &receipt); err != nil {
 		t.Fatal(err)
 	}
@@ -115,11 +135,10 @@ entries:
 		return *j
 	}
 	wait(t, ctx, func() bool { _, e := os.Stat(readyPath); return e == nil })
-	gate, err := os.OpenFile(gatePath, os.O_RDWR, 0600)
+	gate, err = os.OpenFile(gatePath, os.O_RDWR, 0600)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _, _ = gate.WriteString("save\n"); _ = gate.Close(); _ = d.Queue.Cancel(receipt.JobID) }()
 	before := get()
 	switch stop {
 	case "leave":
@@ -169,7 +188,17 @@ entries:
 	if _, err := gate.WriteString("save\n"); err != nil {
 		t.Fatal(err)
 	}
-	wait(t, ctx, func() bool { return get().ReleaseConfirmed })
+	var released myce.Job
+	wait(t, ctx, func() bool {
+		released = get()
+		return released.ReleaseConfirmed
+	})
+	if !slices.ContainsFunc(released.Copies, func(copy myce.Copy) bool {
+		return copy.Attempt == before.Attempt && copy.Machine == before.Machine &&
+			copy.Session == before.Session && copy.ReleaseConfirmed
+	}) {
+		t.Fatalf("release missing for attempt %d on %s session %s: %+v", before.Attempt, before.Machine, before.Session, released.Copies)
+	}
 	checkpoint, err := os.ReadFile(filepath.Join(root, "checkpoint"))
 	if err != nil {
 		t.Fatal(err)

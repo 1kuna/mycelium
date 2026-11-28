@@ -36,6 +36,7 @@ func (a API) workerEvent(w http.ResponseWriter, r *http.Request) {
 	query := r.URL.Query()
 	session, after := query.Get("session"), query.Get("after")
 	defer q.trackWorkerPoll(r.Context(), machine, session)()
+	devWorkerStage(r.Context(), "poll registered")
 	timer := time.NewTimer(5 * time.Second)
 	defer timer.Stop()
 	for {
@@ -102,6 +103,9 @@ func (a API) workerEvent(w http.ResponseWriter, r *http.Request) {
 		}
 		requestUnlock1()
 		if event.Cursor != "" && event.Cursor != after {
+			if request, ok := r.Context().Value(devWorkerRequestKey{}).(devWorkerRequest); ok {
+				request.trace.record(request.id, fmt.Sprintf("poll returning stop attempt=%d deadline=%s kill=%t", event.Attempt, event.StopAt, event.Kill))
+			}
 			respond(w, event, nil)
 			return
 		}
