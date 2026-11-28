@@ -9,12 +9,15 @@ import (
 )
 
 func TestHeldJobPortabilityCPU(t *testing.T) {
-	for _, scenario := range []string{"fits", "too_small", "stale", "maintenance", "hard_requirement", "production"} {
+	for _, scenario := range []string{"fits", "fits_legacy_cuda", "too_small", "stale", "maintenance", "hard_requirement", "production"} {
 		t.Run(scenario, func(t *testing.T) {
 			q, clock := fixture(t)
 			source := valueMachine("source", "cpu", 32)
 			source.CapabilityProfile.OS, source.CapabilityProfile.Arch = "darwin", "arm64"
 			peer := valueMachine("alternative", "cpu", 32)
+			if scenario == "fits_legacy_cuda" {
+				peer = valueMachine("alternative", "cuda", 32)
+			}
 			if scenario == "too_small" {
 				peer.CapabilityProfile.LogicalCPUs = 1
 			}
@@ -53,7 +56,7 @@ func TestHeldJobPortabilityCPU(t *testing.T) {
 				t.Fatalf("maintenance kind or action changed: %+v", h)
 			}
 			hint := got.Hold.Portability
-			if scenario != "fits" {
+			if scenario != "fits" && scenario != "fits_legacy_cuda" {
 				if hint != nil {
 					t.Fatalf("unusable peer advertised: %+v", hint)
 				}
@@ -66,6 +69,9 @@ func TestHeldJobPortabilityCPU(t *testing.T) {
 			if reason := JobReason(got); !strings.Contains(reason, "idle linux/amd64/cpu") ||
 				!strings.Contains(reason, "Add and qualify a target") || strings.Contains(reason, peer.ID) {
 				t.Fatalf("status is missing portability evidence or exposes an identifier: %q", reason)
+			}
+			if scenario == "fits_legacy_cuda" && hint.Accelerators != "cuda" {
+				t.Fatalf("CPU route should identify accelerator inventory: %+v", hint)
 			}
 			submit(t, q, s)
 			if err := q.updateEfficiencyDiagnostics(context.Background()); err != nil {

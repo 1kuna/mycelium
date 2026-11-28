@@ -96,6 +96,9 @@ func (q *Queue) portabilityProbe(j *Job) (*Job, bool) {
 		n.HostMemoryGB = max(n.HostMemoryGB, side.MemoryGB)
 	}
 	n.MemoryGB = max(n.MemoryGB, v.Needs.MemoryGB, s.SizeHint.MemoryGB)
+	if n.cpuOnly() {
+		n.HostMemoryGB, n.MemoryGB = max(n.HostMemoryGB, n.MemoryGB), 0
+	}
 	n.Tools = append(slices.Clone(n.Tools), v.Needs.Tools...)
 	n.Network = n.Network || v.Needs.Network
 	return probe, true
@@ -147,13 +150,16 @@ func (q *Queue) holdPortability(j *Job, scan *placementScan) *PortabilityHint {
 	var best *PortabilityHint
 	for _, idle := range q.idlePortabilityTargets(scan) {
 		m := idle.machine
-		if cpu != (m.GPU == "cpu") {
+		// Plain CPU work can also use a select-none legacy worker whose
+		// inventory predates separate CPU and accelerator target views.
+		legacyCPU := cpu && !extension && m.Devices == nil && m.Device == ""
+		if cpu != (m.GPU == "cpu") && !legacyCPU {
 			continue
 		}
 		if fence := idle.fence; fence != nil && j.ID != fence.ID && q.comparePriority(j.Spec, fence.Spec) >= 0 {
 			continue
 		}
-		target := machineTarget(m)
+		target := jobTargetOn(probe, m)
 		if portabilityRuntime(target) != "supported" || !validGPU(target.Platform) {
 			continue
 		}
@@ -173,7 +179,7 @@ func (q *Queue) holdPortability(j *Job, scan *placementScan) *PortabilityHint {
 		}
 		candidate := *probe
 		candidate.Spec.Targets = nil
-		candidate.Spec.Needs.Platform = Platform{Required: []string{m.GPU}}
+		candidate.Spec.Needs.Platform = Platform{Required: []string{target.Platform}}
 		if !q.checkpointReady(j, m) || !q.placementAllowed(&candidate, m) || q.launchCapacityBlocked(j, m) ||
 			q.environmentFailureBlocked(&candidate, m) {
 			continue
