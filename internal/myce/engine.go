@@ -571,6 +571,7 @@ func startModels(w Worker, dir string) (*modelRuntime, error) {
 	rt.cache.beforeChunk = w.beforeModelCopy
 	rt.cache.Parallel = max(1, w.CopyParallel)
 	rt.cache.Protected = rt.cacheProtected
+	rt.cache.references = w.Client.residentModelReferenced
 	if e = rt.cache.init(); e != nil {
 		ln.Close()
 		return nil, e

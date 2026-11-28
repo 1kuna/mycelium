@@ -244,6 +244,75 @@ func TestWorkerDiskBudgetModelLRUSourceLossAndPins(t *testing.T) {
 	}
 }
 
+func TestWorkerCacheFloorReclaimsOnlyUnreferencedResidentModels(t *testing.T) {
+	q, clock := fixture(t)
+	c, model := cacheFixture(t)
+	c.Clock = clock
+	c.Limit = 1 << 20
+	c.Free = func(string) (int64, error) { return 1 << 30, nil }
+	ctx := context.Background()
+	var catalog ModelConfig
+	for _, name := range []string{"queued-call", "queued-job", "in-use", "unused"} {
+		m := model(name, strings.Repeat("weights", 1024))
+		m.MemoryGB = 1
+		m.Platforms = []string{"fake"}
+		catalog.Models = append(catalog.Models, m)
+		if _, err := c.Prepare(ctx, m); err != nil {
+			t.Fatal(err)
+		}
+		clock.Advance(time.Second)
+	}
+	if err := q.ConfigureModels(catalog); err != nil {
+		t.Fatal(err)
+	}
+	if err := q.addCall(&ModelCall{Model: "queued-call", Project: "test", Priority: "experiment"}); err != nil {
+		t.Fatal(err)
+	}
+	s := spec("experiment")
+	s.Needs.Model = "queued-job"
+	if j := submit(t, q, s); j.State != "queued" {
+		t.Fatalf("job is %q, want queued", j.State)
+	}
+
+	before, err := collectionAllocatedBytes(ctx, c.Root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const total = 228 << 30
+	const block = 4096
+	budget := newWorkerDiskBudget(clock, func(string) (DiskReading, error) {
+		n, err := collectionAllocatedBytes(ctx, c.Root)
+		return DiskReading{Volume: "local", TotalBytes: total, FreeBytes: cacheFreeFloor(total) + uint64(max(0, before-n)), BlockBytes: block}, err
+	})
+	rt, err := startModels(Worker{
+		Clock: clock, Client: retentionClient(t, q), ModelRoot: c.NASRoot,
+		ModelConfig: catalog, CacheRoot: c.Root, diskBudget: budget,
+	}, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := rt.close(); err != nil {
+			t.Error(err)
+		}
+	})
+	rt.mu.Lock()
+	rt.models["in-use"] = &workerModel{model: catalog.Models[2], state: "loading"}
+	rt.mu.Unlock()
+
+	budget.reclaimPressure(ctx)
+	for _, m := range catalog.Models {
+		_, err := os.Stat(filepath.Join(c.Root, cacheKey(m)))
+		if m.Name == "unused" {
+			if !os.IsNotExist(err) {
+				t.Errorf("unreferenced model still present: %v", err)
+			}
+		} else if err != nil {
+			t.Errorf("referenced model %q was lost: %v", m.Name, err)
+		}
+	}
+}
+
 func TestWorkerDiskBudgetDetachedBuilderKeepsReservation(t *testing.T) {
 	_, clock := fixture(t)
 	nas := t.TempDir()

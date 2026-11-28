@@ -407,6 +407,15 @@ func (c *ModelCache) budgetCandidates(ctx context.Context) (diskBudgetCandidateS
 			if !os.SameFile(info, current) || !current.ModTime().Equal(info.ModTime()) {
 				return false, nil
 			}
+			if c.references != nil {
+				referenced, err := c.references(ctx, model.Name)
+				if err != nil || referenced {
+					return false, err
+				}
+			}
+			if err := ctx.Err(); err != nil {
+				return false, err
+			}
 			if err = os.RemoveAll(path); err != nil {
 				return true, err // Removal may have freed part of the tree.
 			}
