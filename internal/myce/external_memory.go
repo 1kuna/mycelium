@@ -39,6 +39,8 @@ type externalMemoryBucket struct {
 	PeakAt  time.Time         `json:"peak_at"`
 }
 type externalMemoryRing struct {
+	Rebase       *hostMemoryRebase             `json:"rebase,omitempty"`
+	RebasedFrom  time.Time                     `json:"rebased_from,omitzero"`
 	WasQuiescent bool                          `json:"was_quiescent,omitempty"`
 	Slots        int                           `json:"slots,omitempty"`
 	LastAt       time.Time                     `json:"last_at,omitempty"`
@@ -67,9 +69,11 @@ func (w ExternalMemoryWindow) Summary() string {
 
 type ExternalMemoryHistory struct {
 	// This separately qualified history never consumes legacy RSS residuals.
-	Quiescent *ExternalMemoryHistory `json:"quiescent_v1,omitempty"`
-	Day       ExternalMemoryWindow   `json:"24h"`
-	Week      ExternalMemoryWindow   `json:"7d"`
+	Quiescent         *ExternalMemoryHistory `json:"quiescent_v1,omitempty"`
+	RebaseRequestedAt time.Time              `json:"rebase_requested_at,omitzero"`
+	RebasedFrom       time.Time              `json:"rebased_from,omitzero"`
+	Day               ExternalMemoryWindow   `json:"24h"`
+	Week              ExternalMemoryWindow   `json:"7d"`
 }
 
 func externalBinUpper(i int) float64 {
@@ -105,7 +109,7 @@ func (q *Queue) recordExternalMemory(m *Machine) {
 	r.LastAt = now
 	width := externalBucketSpan(r.Slots)
 	start := now.Truncate(width)
-	index := int(start.UnixNano() / int64(width) % int64(max(1, r.Slots)+1))
+	index := externalBucketIndex(now, r.Slots)
 	b := r.Buckets[index]
 	if b == nil || !b.Start.Equal(start) {
 		b = &externalMemoryBucket{Start: start}
@@ -137,29 +141,32 @@ func (q *Queue) recordExternalMemory(m *Machine) {
 		if b.Quiescent != nil {
 			*idle = *b.Quiescent
 		}
-		idle.ByteCounts, idle.ByteMax = maps.Clone(idle.ByteCounts), maps.Clone(idle.ByteMax)
-		idle.ByteMin = maps.Clone(idle.ByteMin)
-		if idle.ByteCounts == nil {
-			idle.ByteCounts, idle.ByteMax = map[uint8]uint64{}, map[uint8]float64{}
-		}
 		if !wasQuiescent {
 			idle.Windows++
 		}
-		idle.End = now
-		v := o.UsedGB
-		bin := uint8(bits.Len64(uint64(min(float64(^uint64(0)>>1), math.Ceil(v*(1<<30))))))
-		if idle.ByteMin == nil {
-			idle.ByteMin = map[uint8]float64{}
-		}
-		if prior, ok := idle.ByteMin[bin]; !ok || v < prior {
-			idle.ByteMin[bin] = v
-		}
-		idle.ByteCounts[bin]++
-		idle.ByteMax[bin] = max(idle.ByteMax[bin], v)
-		if idle.PeakAt.IsZero() || v > idle.MaxGB {
-			idle.MaxGB, idle.PeakAt = v, now
-		}
+		idle.observeIdle(now, o.UsedGB)
 		b.Quiescent = idle
+	}
+}
+
+// observeIdle mutates only this generation, including the histogram.
+func (b *externalMemoryBucket) observeIdle(at time.Time, used float64) {
+	b.ByteCounts, b.ByteMax, b.ByteMin = maps.Clone(b.ByteCounts), maps.Clone(b.ByteMax), maps.Clone(b.ByteMin)
+	if b.ByteCounts == nil {
+		b.ByteCounts, b.ByteMax = map[uint8]uint64{}, map[uint8]float64{}
+	}
+	if b.ByteMin == nil {
+		b.ByteMin = map[uint8]float64{}
+	}
+	b.End = at
+	bin := uint8(bits.Len64(uint64(min(float64(^uint64(0)>>1), math.Ceil(used*(1<<30))))))
+	if prior, ok := b.ByteMin[bin]; !ok || used < prior {
+		b.ByteMin[bin] = used
+	}
+	b.ByteCounts[bin]++
+	b.ByteMax[bin] = max(b.ByteMax[bin], used)
+	if b.PeakAt.IsZero() || used > b.MaxGB {
+		b.MaxGB, b.PeakAt = used, at
 	}
 }
 func (r *externalMemoryRing) window(now time.Time, duration time.Duration) ExternalMemoryWindow {
@@ -227,6 +234,12 @@ func (q *Queue) externalMemoryStatus(host string) *ExternalMemoryHistory {
 	}
 	now := q.clock.Now()
 	h := &ExternalMemoryHistory{Day: r.window(now, 24*time.Hour), Week: r.window(now, 7*24*time.Hour)}
+	if r.Rebase != nil {
+		h.RebaseRequestedAt = r.Rebase.RequestedAt
+	}
+	if now.Sub(r.RebasedFrom) < 7*24*time.Hour {
+		h.RebasedFrom = r.RebasedFrom
+	}
 	idle := externalMemoryRing{Buckets: map[int]*externalMemoryBucket{}}
 	for key, b := range r.Buckets {
 		if b.Quiescent != nil {
@@ -243,4 +256,9 @@ func (q *Queue) externalMemoryStatus(host string) *ExternalMemoryHistory {
 // of subdivisions is measured from storage/memory and serialization cost.
 func externalBucketSpan(slots int) time.Duration {
 	return max(time.Nanosecond, 7*24*time.Hour/time.Duration(max(1, slots)))
+}
+
+func externalBucketIndex(at time.Time, slots int) int {
+	width := externalBucketSpan(slots)
+	return int(at.Truncate(width).UnixNano() / int64(width) % int64(max(1, slots)+1))
 }

@@ -1302,6 +1302,7 @@ myce host disable HOST --stop --wait --timeout 30s
 myce host status HOST
 myce host budget HOST --dry-run
 myce host budget HOST --memory-budget-gb GiB
+myce host rebase-memory HOST
 myce host placement HOST --last-resort=true
 myce host placement HOST --last-resort=false
 myce host role HOST --role node|services|interactive
@@ -1325,6 +1326,22 @@ worker. The command reads queue status without changing policy or requiring a
 drain. Live RAM and worker acknowledgements can further limit admission.
 The former preview-only flags `--headroom-gb` and `--queue-overhead-gb` have
 been removed. The preview uses the same configured reserve as measured mode.
+
+After a lasting change to a measured host's idle RAM footprint, use the
+owner-authorized `myce host rebase-memory HOST` while the host is drained or
+disabled. Keep the worker checked in and the host drained for one continuous
+hour of qualified idle readings. The earlier evidence remains in the allowance
+and RAM owners' hold while samples accumulate. Busy samples, a lapse in fresh
+check-ins or a worker-session change restart the fresh window. Resuming early
+cancels the pending rebase.
+
+Use `myce host status HOST` to verify that `external_memory.rebase_requested_at`
+has cleared and `host_memory_derivation.baseline_window` is `post_rebase` with
+the new `baseline_since`. Then use `myce host resume HOST` to resume admission.
+The budget preview shows the same baseline and its reason. The new
+window retains the measured idle peak, and an existing RAM owners' hold uses
+the peak from the fresh evidence. Any later higher idle reading counts
+immediately. A reserve change is already reflected on check-in.
 
 ### Set a queued job's host RAM charge and limit
 

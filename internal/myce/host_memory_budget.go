@@ -3,6 +3,7 @@ package myce
 import (
 	"errors"
 	"fmt"
+	"time"
 )
 
 // HostMemoryBudget is the one host allowance, always UNQUALIFIED until a
@@ -19,6 +20,8 @@ type HostMemoryBudget struct {
 type HostMemoryDerivation struct {
 	Source             string               `json:"source"`
 	Reason             string               `json:"reason,omitempty"`
+	BaselineWindow     string               `json:"baseline_window,omitempty"`
+	BaselineSince      time.Time            `json:"baseline_since,omitzero"`
 	FallbackGB         float64              `json:"fallback_gb"`
 	TotalGB            float64              `json:"total_gb,omitempty"`
 	BaselineMaxGB      float64              `json:"baseline_max_gb,omitempty"`

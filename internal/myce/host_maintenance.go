@@ -497,8 +497,14 @@ func (q *Queue) changeHostMaintenance(host string, request HostMaintenanceReques
 				return errors.New("worker model config does not match queue; install the active catalog before resuming this host")
 			}
 		}
+		q.cancelHostMemoryRebase(host)
 		policy.Mode = "enabled"
 	case "budget":
+	case "rebase-memory":
+		if request.Stop || request.SharedHost != nil || request.LastResort != nil || request.Role != nil || request.MemoryBudgetGB != nil || request.MemoryBudgetMeasured != nil || request.CPUBudgetCores != nil {
+			return errors.New("rebase-memory cannot be combined with policy edits")
+		}
+		return q.requestHostMemoryRebase(host)
 	case "profile":
 		if request.SharedHost == nil || request.LastResort != nil || request.MemoryBudgetGB != nil || request.MemoryBudgetMeasured != nil || request.CPUBudgetCores != nil {
 			return errors.New("profile requires shared_host and no other policy edits")
@@ -548,7 +554,7 @@ func (q *Queue) changeHostMaintenance(host string, request HostMaintenanceReques
 		}
 		policy.Role = *request.Role
 	default:
-		return errors.New("expected drain, disable, resume, budget, placement, profile or role")
+		return errors.New("expected drain, disable, resume, budget, rebase-memory, placement, profile or role")
 	}
 	if request.Role != nil && request.Action != "role" {
 		return errors.New("role requires the role action")
@@ -604,6 +610,9 @@ func (q *Queue) changeHostMaintenance(host string, request HostMaintenanceReques
 		budget := *policy.MemoryBudget
 		budget.Measured = *request.MemoryBudgetMeasured
 		policy.MemoryBudget = &budget
+	}
+	if policy.MemoryBudget != nil && !policy.MemoryBudget.Measured {
+		q.cancelHostMemoryRebase(host)
 	}
 	if request.Action == "resume" || request.Action == "drain" {
 		policy.StopAt = nil
