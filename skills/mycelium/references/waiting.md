@@ -241,9 +241,10 @@ lists what outside Mycelium holds a host's memory: each foreign process's
 per service or container. They are context for the host's owner, never yours to
 stop. `host_disk_exhaustion_forecast` wakes the owner when something outside
 Mycelium has filled a volume for as long as its remaining space would last; it
-is context, not a drain. A normal fleet
-update keeps busy hosts available until a natural idle moment, so keep using the
-queue; don't cancel experiments to finish a drain. See
+is context, not a drain. Normal fleet upgrades use live takeover or wait for
+natural drain. If the release operator requests checkpoint and requeue during
+that drain, keep waiting on the same job ID and key. The queue preserves saved
+progress and resumes the job when an eligible host is ready. See
 [host health](https://github.com/1kuna/mycelium/blob/main/docs/status.md) and [operations](https://github.com/1kuna/mycelium/blob/main/docs/operations.md).
 
 ## Shared interactive host

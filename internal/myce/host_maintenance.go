@@ -420,6 +420,29 @@ func (q *Queue) maintainHostObligationGrace(p HostObligation, deadline *time.Tim
 	}
 }
 
+// Checkpoint-only maintenance selects live batch attempts with an existing
+// resume contract. Other work keeps its natural drain and exact custody.
+func (q *Queue) checkpointMaintenanceAttempt(p HostObligation, now time.Time) *Job {
+	if p.Call != nil || p.Engine != nil || p.Launch != nil || p.Preparation {
+		return nil
+	}
+	r := p.Result
+	j := q.s.Jobs[r.ID]
+	if j == nil || j.State != "running" || j.StartedAt == nil || j.ReleaseConfirmed || cancelled(j) || wallTimeExpired(j, now) ||
+		j.Attempt != r.Attempt || j.Machine != r.Machine || j.Session != r.Session {
+		return nil
+	}
+	if !j.Spec.Resumable || !needsCheckpoint(j) || automaticExtensionCheck(j) != nil ||
+		(j.Spec.Priority != "experiment" && j.Spec.Priority != "deadline") {
+		return nil
+	}
+	m := q.s.Machines[r.Machine]
+	if m == nil || m.Session != r.Session || m.Replacement != nil || m.Leaving || q.unreported[m.ID] || !q.workerFresh(m, now) || !q.checkpointReady(j, m) {
+		return nil
+	}
+	return j
+}
+
 func (q *Queue) stopBatchForMaintenance(j *Job, cause string, deadline *time.Time, plannedLeave bool) {
 	q.touchJob(j.ID)
 	if j.State == "running" {

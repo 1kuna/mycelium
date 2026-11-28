@@ -12,13 +12,17 @@ import (
 	"mycelium/internal/myce"
 )
 
-const fleetUsage = "usage: myce fleet upgrade [--release VERSION] [--urgency normal|critical] [--host HOST]\n       " + fleetLeaseUsage
+const fleetCheckpointUsage = "myce fleet checkpoint --operation OPERATION --host HOST"
+const fleetUsage = "usage: myce fleet upgrade [--release VERSION] [--urgency normal|critical] [--host HOST]\n       " + fleetCheckpointUsage + "\n       " + fleetLeaseUsage
 
 const fleetLeaseUsage = "myce fleet lease open --project P --key K --for DURATION [--platform LIST] [--memory-gb N] [--stages JSON]\n       myce fleet lease close --project P --key K\n       myce fleet lease list"
 
 func fleetCommand(ctx context.Context, args []string, out io.Writer) error {
 	if len(args) > 0 && args[0] == "lease" {
 		return fleetLeaseCommand(ctx, args[1:], out)
+	}
+	if len(args) > 0 && args[0] == "checkpoint" {
+		return fleetCheckpointCommand(ctx, args[1:], out)
 	}
 	if len(args) == 0 || args[0] != "upgrade" {
 		return errors.New(fleetUsage)
@@ -40,6 +44,29 @@ func fleetCommand(ctx context.Context, args []string, out io.Writer) error {
 	}
 	var status myce.FleetUpgradeStatus
 	if err = client.Call(ctx, "POST", "/api/fleet/upgrade", myce.FleetUpgradeRequest{Urgency: *urgency, Release: *release, Host: *host}, &status); err != nil {
+		return err
+	}
+	return json.NewEncoder(out).Encode(status)
+}
+
+func fleetCheckpointCommand(ctx context.Context, args []string, out io.Writer) error {
+	f := flag.NewFlagSet("fleet checkpoint", flag.ContinueOnError)
+	authority := installedClientFlags(f)
+	operation := f.String("operation", "", "ID of the running normal fleet upgrade")
+	host := f.String("host", "", "host in the upgrade's natural drain")
+	if err := f.Parse(args); err != nil {
+		return err
+	}
+	if f.NArg() != 0 || *operation == "" || *host == "" {
+		return errors.New("usage: " + fleetCheckpointUsage)
+	}
+	client, err := authority.client()
+	if err != nil {
+		return err
+	}
+	var status myce.FleetUpgradeStatus
+	request := myce.FleetCheckpointRequest{Operation: *operation, Host: *host}
+	if err := client.Call(ctx, "POST", "/api/fleet/upgrade/checkpoint", request, &status); err != nil {
 		return err
 	}
 	return json.NewEncoder(out).Encode(status)
