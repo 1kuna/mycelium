@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -10,7 +11,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -18,6 +18,63 @@ import (
 
 	"golang.org/x/sys/unix"
 )
+
+type observerFixtureProcess struct {
+	PID                           int
+	Birth, State, PPID, PGID, SID string
+	ExitStatus, Probe             string
+	Absent                        bool
+}
+
+// Linux starttime is measured in ticks since boot and survives exec. Parse past
+// comm's closing parenthesis because comm can contain spaces and parentheses.
+func sampleObserverFixtureProcess(pid int) observerFixtureProcess {
+	p := observerFixtureProcess{PID: pid}
+	if err := syscall.Kill(pid, 0); err != nil {
+		p.Probe = err.Error()
+		p.Absent = errors.Is(err, syscall.ESRCH)
+	} else {
+		p.Probe = "ok"
+	}
+	if runtime.GOOS != "linux" {
+		return p
+	}
+	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	if err != nil {
+		return p
+	}
+	end := strings.LastIndexByte(string(data), ')')
+	if end < 0 {
+		return p
+	}
+	fields := strings.Fields(string(data[end+1:]))
+	if len(fields) >= 20 {
+		p.State, p.PPID, p.PGID, p.SID, p.Birth = fields[0], fields[1], fields[2], fields[3], fields[19]
+	}
+	if len(fields) >= 50 && p.State == "Z" {
+		p.ExitStatus = fields[49] // Linux wait status, including signal bits.
+	}
+	return p
+}
+
+type observerFixtureReport struct {
+	Observer, Supervisor observerFixtureProcess
+}
+
+func observerFixtureExitEvidence(before, after observerFixtureProcess) string {
+	switch {
+	case after.Absent:
+		return "PID absent"
+	case before.Birth == "" || after.Birth == "":
+		return "process identity unavailable"
+	case before.Birth != after.Birth:
+		return "PID reused"
+	case after.State == "Z":
+		return "original observer is a zombie"
+	default:
+		return "original process still present"
+	}
+}
 
 func TestObserverFixtureLifecycle(t *testing.T) {
 	if mode := os.Getenv("MYCE_OBSERVER_LIFECYCLE_HELPER"); mode != "" {
@@ -51,7 +108,13 @@ func TestObserverFixtureLifecycle(t *testing.T) {
 		wait(t, ctx, func() bool {
 			return readProfileJSON(filepath.Join(registry, "observer.status"), &status) == nil && status.PID > 0
 		})
-		if err = saveProfileJSON(os.Getenv("MYCE_OBSERVER_TEST_REPORT"), status.PID); err != nil {
+		var supervision observerSupervision
+		_ = readProfileJSON(filepath.Join(registry, "observer.supervision"), &supervision)
+		report := observerFixtureReport{Observer: sampleObserverFixtureProcess(status.PID)}
+		if supervision.PID > 0 {
+			report.Supervisor = sampleObserverFixtureProcess(supervision.PID)
+		}
+		if err = saveProfileJSON(os.Getenv("MYCE_OBSERVER_TEST_REPORT"), report); err != nil {
 			t.Fatal(err)
 		}
 		if mode == "managed" {
@@ -105,9 +168,41 @@ func TestObserverFixtureLifecycle(t *testing.T) {
 			t.Cleanup(func() { _ = cmd.Process.Kill() })
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
-			var pid int
-			wait(t, ctx, func() bool { return readProfileJSON(report, &pid) == nil && pid > 0 })
-			t.Cleanup(func() { _ = syscall.Kill(pid, syscall.SIGKILL) })
+			var initial observerFixtureReport
+			var lastProbe observerFixtureProcess
+			defer func() {
+				if !t.Failed() {
+					return
+				}
+				t.Logf("fixture-owner pid=%d exit=%v; observer at publication: %+v; supervisor: %+v", cmd.Process.Pid, cmd.ProcessState, initial.Observer, initial.Supervisor)
+				if lastProbe.PID > 0 {
+					t.Logf("last exit probe: %s: %+v", observerFixtureExitEvidence(initial.Observer, lastProbe), lastProbe)
+				}
+				for _, before := range []observerFixtureProcess{initial.Observer, initial.Supervisor} {
+					if before.PID > 0 {
+						after := sampleObserverFixtureProcess(before.PID)
+						t.Logf("at failure: %s: %+v", observerFixtureExitEvidence(before, after), after)
+					}
+				}
+				var cleanup map[int][]string
+				if err := readProfileJSON(report+".cleanup", &cleanup); err == nil {
+					t.Logf("fixture cleanup matches: %v", cleanup)
+				} else if mode == "fixture" {
+					t.Log("fixture cleanup matches unavailable")
+				}
+			}()
+			wait(t, ctx, func() bool { return readProfileJSON(report, &initial) == nil && initial.Observer.PID > 0 })
+			pid := initial.Observer.PID
+			t.Cleanup(func() {
+				// Never signal a reused PID during failure cleanup.
+				if runtime.GOOS == "linux" {
+					current := sampleObserverFixtureProcess(pid)
+					if current.Birth == "" || current.Birth != initial.Observer.Birth {
+						return
+					}
+				}
+				_ = syscall.Kill(pid, syscall.SIGKILL)
+			})
 			if mode == "managed" {
 				sid, err := unix.Getsid(pid)
 				if err != nil {
@@ -128,11 +223,19 @@ func TestObserverFixtureLifecycle(t *testing.T) {
 			} else if err := cmd.Wait(); err != nil {
 				t.Fatal("fixture owner failed teardown", err)
 			}
-			wait(t, ctx, func() bool { return errors.Is(syscall.Kill(pid, 0), syscall.ESRCH) })
+			for {
+				lastProbe = sampleObserverFixtureProcess(pid)
+				if lastProbe.Absent {
+					break
+				}
+				if err := waitPause(ctx, 30*time.Millisecond); err != nil {
+					t.Fatalf("observer exit not confirmed within the 30s fixture deadline: %v", err)
+				}
+			}
 			if mode == "fixture" {
 				dirs, _ := filepath.Glob(filepath.Join(fixtureTmp, "myce-cli-tests-*"))
 				if len(dirs) != 0 {
-					t.Fatal("fixture retained after observer stopped", strconv.Itoa(pid))
+					t.Fatal("fixture retained after observer stopped", pid)
 				}
 			}
 		})

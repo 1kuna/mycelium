@@ -31,6 +31,25 @@ func stopCLIObserverFixtures(root string) error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
 	defer cancel()
+	// The lifecycle helper alone publishes this report outside the owned root
+	// so its parent can read the decisions after suite teardown deletes it.
+	var trace map[int][]string
+	if reportPath := os.Getenv("MYCE_OBSERVER_TEST_REPORT"); os.Getenv("MYCE_OBSERVER_LIFECYCLE_HELPER") == "fixture" && reportPath != "" {
+		var report observerFixtureReport
+		if readProfileJSON(reportPath, &report) == nil {
+			trace = map[int][]string{report.Observer.PID: nil}
+			if report.Supervisor.PID > 0 {
+				trace[report.Supervisor.PID] = nil
+			}
+			defer func() { _ = saveProfileJSON(reportPath+".cleanup", trace) }()
+		}
+	}
+	note := func(pid int, decision string) {
+		if events, ok := trace[pid]; ok && (len(events) == 0 || events[len(events)-1] != decision) {
+			trace[pid] = append(events, decision)
+		}
+	}
+
 	type identity struct{ executable, birth string }
 	inventory := func() (map[int]identity, error) {
 		out, err := exec.CommandContext(ctx, "ps", "-ax", "-o", "pid=,lstart=,comm=").Output()
@@ -57,6 +76,7 @@ func stopCLIObserverFixtures(root string) error {
 				// Exited, or another user's suite on a shared host (EACCES): this
 				// suite's observers run as this user under root, so neither is ours.
 				if os.IsNotExist(err) || os.IsPermission(err) {
+					note(pid, "executable absent or inaccessible")
 					continue
 				}
 				if err != nil {
@@ -64,6 +84,7 @@ func stopCLIObserverFixtures(root string) error {
 				}
 			}
 			if !strings.HasPrefix(executable, root+string(os.PathSeparator)) {
+				note(pid, "executable outside fixture root")
 				continue
 			}
 			if name := filepath.Base(executable); name != "myce-dev-test" && name != "myce-dev" {
@@ -71,10 +92,13 @@ func stopCLIObserverFixtures(root string) error {
 			}
 			args, err := exec.CommandContext(ctx, "ps", "-p", strconv.Itoa(pid), "-o", "command=").Output()
 			if err != nil {
+				note(pid, "command unavailable")
 				continue
 			} // The owned helper may have exited since inventory.
 			if strings.Contains(string(args), " wait --observer-dir ") && strings.Contains(string(args), " --detached") || strings.Contains(string(args), " wait --receipt ") {
 				found[pid] = identity{executable, strings.Join(fields[1:6], " ")}
+			} else {
+				note(pid, "command did not match observer")
 			}
 		}
 		return found, nil
@@ -87,11 +111,24 @@ func stopCLIObserverFixtures(root string) error {
 	if err != nil {
 		return err
 	}
+	for pid := range trace {
+		if _, ok := owned[pid]; !ok {
+			note(pid, "no first inventory match")
+		}
+	}
 	for pid, saved := range owned {
 		if confirmed[pid] != saved {
+			note(pid, "identity no longer matched before signal")
 			continue
 		}
-		if err := syscall.Kill(pid, syscall.SIGTERM); err != nil && !errors.Is(err, syscall.ESRCH) {
+		err := syscall.Kill(pid, syscall.SIGTERM)
+		switch {
+		case err == nil:
+			note(pid, "identity matched; SIGTERM sent")
+		case errors.Is(err, syscall.ESRCH):
+			note(pid, "identity matched; exited before SIGTERM")
+		default:
+			note(pid, "identity matched; SIGTERM failed")
 			return err
 		}
 	}
@@ -105,6 +142,7 @@ func stopCLIObserverFixtures(root string) error {
 		}
 		for pid, executable := range owned {
 			if current[pid] != executable {
+				note(pid, "original identity absent from cleanup inventory")
 				delete(owned, pid)
 			}
 		}
@@ -112,6 +150,9 @@ func stopCLIObserverFixtures(root string) error {
 			return nil
 		}
 		if err := waitPause(ctx, 10*time.Millisecond); err != nil {
+			for pid := range owned {
+				note(pid, "original identity still matched at cleanup deadline")
+			}
 			return fmt.Errorf("test observers still own fixture: %w", err)
 		}
 	}
