@@ -455,12 +455,14 @@ Exit codes with `--wait` or `--out` match the Python client's `run_entry`:
 | the command's own | The job failed with the command's exit code (`1`–`255`) |
 | `1` | The job failed or was cancelled without a command exit code (lost machine, signal, cancelled elsewhere) |
 | `126` | Detached (Ctrl-C, SIGTERM or parent exit); the job continues |
-| `64`, `65`, `69`, `74`, `75`, `78` | Submission refused, with the typed codes in [project profiles](#project-profiles); `64` also covers flag misuse |
+| `64`, `65`, `69`, `74`, `75`, `78` | Submission or setup failed, with the typed codes in [project profiles](#project-profiles); `64` also covers flag misuse |
 | `125` | The job was accepted but `myce run` could not finish the trip: waiting or transport failure, output download/verification failure |
 
 The stderr reason names the cause. Killing a waiter never cancels the job.
 Ctrl-C, SIGTERM or parent exit detaches with code `126`, printing the job ID,
-project and submission key. Rerun the same command with the same `--key` to
+project and submission key. If a profile's preflight or upload was interrupted
+before it submitted, the CLI reports `input_import_failed` and returns `69`.
+Rerun the same command with the same `--key` to
 re-attach and fetch outputs; entries also retain their generated key for the
 same intent. For inline commands, supply an explicit `--key` to reuse the job
 (the default creates a fresh key per invocation). To cancel explicitly, use
@@ -753,7 +755,11 @@ disappear. Exit codes are `64` invalid profile/source, `65` intent conflict or
 queue rejection, `69` queue/upload/authority unavailable, `74` observer/notifier
 arming failed, `75` file-store capacity refusal or another local submission is
 preparing, and `78` no qualified target. Failures after intent persistence print the receipt as well as a typed
-stderr reason. An uncertain submit retains the key for safe recovery.
+stderr reason. The receipt saves a stopped preflight or upload as
+`input_import_failed`, including the affected input, cause, elapsed time and
+any observed transfer progress. `submission_unconfirmed` records a separate
+queue submission whose outcome is unknown. Rerun the same command with the
+saved key to recover either case.
 
 `no_qualified_target` names the closest eligible machine and its first failed
 fit check, including exact resource needs and allowances (host RAM includes
