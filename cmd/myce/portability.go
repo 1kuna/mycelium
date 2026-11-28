@@ -69,6 +69,9 @@ func portabilityCommand(ctx context.Context, args []string, out io.Writer) error
 			}
 			request.SourceUnverified = !bundleNativeMetadata(p.Native, p.Source, root)
 		} else {
+			// Plain commands submit these project-root lock bytes independently
+			// of the source archive. Diagnose missing bytes in the report.
+			_ = attachEnvironmentLock(&p.Spec, root)
 			request.Spec = &p.Spec
 		}
 	}

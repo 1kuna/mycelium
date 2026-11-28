@@ -9,11 +9,180 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"mycelium/internal/myce"
 )
+
+func TestPortabilityCLIUntargetedCPU(t *testing.T) {
+	root := t.TempDir()
+	t.Chdir(root)
+	path := filepath.Join(root, "adapter.yaml")
+	const data = `schema: 1
+project: adapter-fixture
+entries:
+  work:
+    source: {directory: source}
+    run: {command: [sh, run.sh]}
+    needs: {tools: [sh]}
+    outputs: {result: results}
+`
+	write := func(path, data string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Mkdir("source", 0700); err != nil {
+		t.Fatal(err)
+	}
+	write("source/run.sh", "test -z \"${MYCE_TOKEN:-}\" || exit 1\nprintf accepted > result\n")
+	write(path, data)
+	state := t.TempDir()
+	d, err := myce.StartDev(myce.DevConfig{EnvironmentCacheLimit: 1 << 30, Address: "127.0.0.1:0", Database: filepath.Join(state, "queue.db"), Checkpoints: filepath.Join(state, "checkpoints"), FileStore: filepath.Join(state, "files"), Token: "portability-fixture", GPU: "cpu", MemoryGB: 4, Workers: 1, Interval: 100 * time.Millisecond})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), devTestTimeout)
+	defer cancel()
+	if err := d.WaitReady(ctx); err != nil {
+		t.Fatal(err)
+	}
+	authority := []string{"--queue", d.URL, "--token", "portability-fixture"}
+	resolve := func() myce.ResolveReport {
+		t.Helper()
+		args := append([]string{"check", "--resolve", "--json", "--entry", "work"}, authority...)
+		var out bytes.Buffer
+		var report myce.ResolveReport
+		if err := specCommand(append(args, path), &out, io.Discard); err != nil || json.Unmarshal(out.Bytes(), &report) != nil {
+			t.Fatalf("resolve: %v\n%s", err, &out)
+		}
+		return report
+	}
+	resolved := resolve()
+	if len(resolved.Targets) != 1 || resolved.Targets[0].Target.Platform != "cpu" || !resolved.Targets[0].Eligible {
+		t.Fatalf("omitted platform did not resolve to CPU: %+v", resolved.Targets)
+	}
+	var out, diagnostics bytes.Buffer
+	args := append([]string{"--adapter", path, "--entry", "work", "--out", filepath.Join(state, "accepted")}, authority...)
+	if err := runCommand(ctx, args, &out, &diagnostics); err != nil {
+		t.Fatalf("run with omitted platform: %v\n%s\n%s", err, &out, &diagnostics)
+	}
+	if result, err := os.ReadFile(filepath.Join(state, "accepted", "result")); err != nil || string(result) != "accepted" {
+		t.Fatalf("accepted result: %q %v", result, err)
+	}
+
+	write(path, data+"    environment: {lock_file: uv.lock, python: '3.12'}\n")
+	write("pyproject.toml", `[project]
+name = "portable-fixture"
+version = "0.1.0"
+requires-python = ">=3.12"
+[tool.uv]
+environments = [
+    "sys_platform == 'darwin' and platform_machine == 'arm64'",
+    "sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "sys_platform == 'linux' and platform_machine == 'aarch64'",
+]
+`)
+	write("uv.lock", `version = 1
+revision = 3
+requires-python = ">=3.12"
+resolution-markers = [
+    "platform_machine == 'arm64' and sys_platform == 'darwin'",
+    "platform_machine == 'x86_64' and sys_platform == 'linux'",
+    "platform_machine == 'aarch64' and sys_platform == 'linux'",
+]
+supported-markers = [
+    "platform_machine == 'arm64' and sys_platform == 'darwin'",
+    "platform_machine == 'x86_64' and sys_platform == 'linux'",
+    "platform_machine == 'aarch64' and sys_platform == 'linux'",
+]
+
+[[package]]
+name = "portable-fixture"
+version = "0.1.0"
+source = { virtual = "." }
+`)
+	snapshot, err := status(ctx, d.Client())
+	if err != nil || len(snapshot.Machines) != 1 {
+		t.Fatalf("dev worker: %v %+v", err, snapshot.Machines)
+	}
+	targets := []myce.ExecutionTarget{
+		{OS: "darwin", Arch: "arm64", Platform: "cpu"},
+		{OS: "linux", Arch: "amd64", Platform: "cpu"},
+		{OS: "linux", Arch: "arm64", Platform: "cpu"},
+	}
+	// Synthetic CPU inventories exercise all architectures without executing
+	// a payload outside the one real laptop worker.
+	for _, target := range targets {
+		m := *snapshot.Machines[0]
+		m.ID = "fixture-" + target.OS + "-" + target.Arch
+		m.HostID, m.Session = "host-"+m.ID, "session-"+m.ID
+		profile := *m.CapabilityProfile
+		profile.OS, profile.Arch = target.OS, target.Arch
+		m.CapabilityProfile = &profile
+		m.EnvironmentBuilder = true
+		m.ToolInventory = map[string][]string{"": {"sh"}}
+		body, err := json.Marshal(myce.Checkin{Machine: m, AttemptProtocol: "keyed-attempt-v1"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		req, err := http.NewRequestWithContext(ctx, "POST", d.URL+"/api/workers/checkin", bytes.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer portability-fixture")
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Myce-Start-Gate", "host-launch-v3")
+		req.Header.Set("X-Myce-Checkin-Period", "30s")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		reply, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil || resp.StatusCode != http.StatusOK {
+			t.Fatalf("fake %v check-in: %s %s %v", target, resp.Status, reply, err)
+		}
+	}
+	args = append([]string{"--adapter", path, "--entry", "work"}, authority...)
+	out.Reset()
+	if err := portabilityCommand(ctx, args, &out); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(out.String(), "declared=false") || strings.Contains(out.String(), "Requirement backend:cpu") || strings.Contains(out.String(), "admission=blocked: environment") {
+		t.Fatalf("misleading portability report:\n%s", &out)
+	}
+	out.Reset()
+	if err := portabilityCommand(ctx, append(args, "--json"), &out); err != nil {
+		t.Fatal(err)
+	}
+	var report myce.PortabilityReport
+	if err := json.Unmarshal(out.Bytes(), &report); err != nil {
+		t.Fatal(err)
+	}
+	resolved = resolve()
+	for _, target := range targets {
+		index := slices.IndexFunc(report.Targets, func(row myce.PortabilityTarget) bool { return row.Target == target })
+		if index < 0 {
+			t.Fatalf("missing portability row for %+v", target)
+		}
+		row := report.Targets[index]
+		if !row.Declared || row.AuthoredEligibility != "unrestricted targets" || !strings.HasPrefix(row.EnvironmentCoverage, "declared:") ||
+			!slices.ContainsFunc(row.Hosts, func(host myce.PortabilityHost) bool {
+				return host.Admission == "can admit after environment preparation"
+			}) {
+			t.Errorf("unexpected portability row: %+v", row)
+		}
+		if !slices.ContainsFunc(resolved.Targets, func(row myce.ResolveTarget) bool { return row.Target == target && row.Eligible }) {
+			t.Errorf("resolve did not find eligible worker for %+v: %+v", target, resolved.Targets)
+		}
+	}
+}
 
 func TestPortabilityCLIAdapterReadOnly(t *testing.T) {
 	root := t.TempDir()

@@ -1,7 +1,9 @@
 package myce
 
 import (
+	"bytes"
 	"path"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -15,6 +17,50 @@ type EnvironmentLockCoverage struct {
 	Environment       string            `json:"environment,omitempty"`
 	Targets           []ExecutionTarget `json:"targets"`
 	UnmappedPlatforms bool              `json:"unmapped_platforms,omitempty"`
+}
+
+var (
+	uvSupportedMarkers = regexp.MustCompile(`(?m)^supported-markers[ \t]*=[ \t]*(\[[^\]]*\])[ \t]*$`)
+	uvPlatformMarker   = regexp.MustCompile(`^(sys_platform|platform_machine) == '([A-Za-z0-9_]+)'$`)
+)
+
+// Read the platform-only supported markers emitted by uv lock for explicit
+// tool.uv.environments. Resolution markers partition dependencies and do not
+// establish a coverage boundary. Leave other marker expressions to native uv.
+func uvPortabilityCoverage(data []byte, platform string) EnvironmentLockCoverage {
+	unknown := EnvironmentLockCoverage{State: "unknown: native frozen install required"}
+	header, _, _ := bytes.Cut(data, []byte("\n["))
+	match := uvSupportedMarkers.FindSubmatch(header)
+	if match == nil {
+		return unknown
+	}
+	var markers []string
+	if yaml.Unmarshal(match[1], &markers) != nil || len(markers) == 0 {
+		return unknown
+	}
+	var targets []ExecutionTarget
+	for _, marker := range markers {
+		left, right, _ := strings.Cut(marker, " and ")
+		a, b := uvPlatformMarker.FindStringSubmatch(left), uvPlatformMarker.FindStringSubmatch(right)
+		if a == nil || b == nil || a[1] == b[1] {
+			return unknown
+		}
+		if a[1] == "platform_machine" {
+			a, b = b, a
+		}
+		os, arch := a[2], b[2]
+		switch arch {
+		case "x86_64", "AMD64":
+			arch = "amd64"
+		case "aarch64":
+			arch = "arm64"
+		}
+		if os == "win32" {
+			os = "windows"
+		}
+		targets = append(targets, ExecutionTarget{OS: os, Arch: arch, Platform: platform})
+	}
+	return EnvironmentLockCoverage{State: "declared: native frozen install required", Targets: targets}
 }
 
 func environmentInput(r EnvironmentRecipe, files map[string][]byte, name string) []byte {

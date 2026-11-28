@@ -298,6 +298,8 @@ func adapterProfile(a projectAdapter, name string, platform ...string) (executio
 		p.Needs = myce.ResourceNeeds{}
 		p.Environment = myce.Environment{}
 		p.Check = nil
+	} else if n := &p.Needs; reflect.ValueOf(n.Platform).IsZero() && n.GPU == nil && n.Model == "" {
+		n.Platform = defaultEntryNeeds().Platform
 	}
 	if err := lowerAdapterPieces(&p, e.Pieces); err != nil {
 		return p, nil, err

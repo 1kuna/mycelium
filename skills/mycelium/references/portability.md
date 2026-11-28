@@ -15,19 +15,14 @@ The entry report prints one block per observed `os/arch/platform` target.
 Read these fields:
 
 - `authored=`: `unrestricted targets` means the entry has no `targets`, which
-  is what you want; `declared=false` beside it only says no target lists this
-  kind explicitly. `included` means an authored target lists it. A kind your
+  is what you want. `included` means an authored target lists it. A kind your
   targets leave out is a gap to close.
 - `environment coverage=`: `unknown` means no lock has proven this target.
   The bullet lines under the block name the lock file and package target to add
-  (for example `linux-aarch64`). The report cannot inspect every lock format,
-  so it can show `unknown` or `admission=blocked: environment` for a uv lock
-  that the resolve preview accepts.
+  (for example `linux-aarch64`).
 - `Requirement backend:...: unknown reason`: the entry restricts placement to
   that backend or a host without an authored reason. Remove the restriction, or
   record the hard requirement (see [Hard requirements](#hard-requirements)).
-  Every CPU entry shows `backend:cpu`, which only means it needs no
-  accelerator.
 
 The resolve preview lists each eligible worker and names any missing input or
 environment, with the side that must fix it. Both commands are read-only:
@@ -36,10 +31,8 @@ program works there; the first real run on a new machine type is.
 
 ## CPU work
 
-A CPU entry with no `targets` runs on every machine type whose platform, Pixi
-lock and `needs.tools` fit, accelerator hosts included. Leaving out `needs`
-selects CPU; a `needs` block you write must include `platform: cpu`, or the
-entry is refused. Restrictions usually
+A CPU entry with no `targets` runs on every machine type whose platform,
+lock and `needs.tools` fit, accelerator hosts included. Restrictions usually
 come from one of these, in rough order of frequency:
 
 - **Authored targets or host lists.** Delete `targets`, `allowed_machines` and

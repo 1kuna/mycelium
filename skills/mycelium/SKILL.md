@@ -29,10 +29,9 @@ and Mycelium takes on as much of the porting as it can (MY-26, MY-27).
 A job runs on every machine its `needs`, environment and `targets` allow.
 Widen all three:
 
-- **CPU work:** omit `targets`, and keep the platform `cpu` (the default;
-  a `needs` block you write must say `platform: cpu`). The job then runs on
-  any OS and architecture its lock and `needs.tools` fit, accelerator hosts
-  included.
+- **CPU work:** omit `targets`, and keep the platform `cpu` (the default).
+  The job then runs on any OS and architecture its lock and `needs.tools` fit,
+  accelerator hosts included.
 - **Accelerator work:** accept every backend the code supports, with
   `needs: {platform: any}` or `{platform: {required: [cuda, metal]}}`, and
   read the device from `MYCE_DEVICE` (`cuda:0`, `xpu:0`, `mps`, or `cpu`).
@@ -66,7 +65,7 @@ In each, `authored=` says whether your targets admit that kind
 (`unrestricted targets` is the goal), `environment coverage=` whether your
 lock is proven there, and the bullets under it name the fix for each gap. The
 second lists the workers that could take the entry now and anything missing,
-with which side must supply it; trust it for eligibility. Both are read-only.
+with which side must supply it. Both are read-only.
 Resolve checks top-level `after` edges against accepted producer outputs, and submission revalidates the dependency.
 Close every gap your software could reasonably cover before you submit.
 [Read the portability report](references/portability.md#read-the-portability-report)

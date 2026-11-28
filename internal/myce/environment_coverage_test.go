@@ -63,3 +63,23 @@ func TestEnvironmentLockCoverageFrozenSelectedEnvironment(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
+func TestUVPortabilityCoverageUsesSupportedMarkers(t *testing.T) {
+	const darwinOnly = `supported-markers = ["platform_machine == 'arm64' and sys_platform == 'darwin'"]`
+	r := EnvironmentRecipe{Backend: "uv", LockFile: "uv.lock", Files: map[string][]byte{
+		"uv.lock":        []byte("version = 1\n" + darwinOnly),
+		"pyproject.toml": []byte("[project]\n"),
+	}}
+	if env := portabilityEnvironment("main", r, nil, ExecutionTarget{"linux", "arm64", "cpu"}); env.LockCoverage != "missing target" {
+		t.Fatal(env)
+	}
+	for _, lock := range []string{
+		strings.Replace(darwinOnly, "supported-markers", "resolution-markers", 1),
+		strings.Replace(darwinOnly, "'darwin'", "'darwin' and python_version >= '3.12'", 1),
+	} {
+		r.Files["uv.lock"] = []byte("version = 1\n" + lock)
+		if env := portabilityEnvironment("main", r, nil, ExecutionTarget{"linux", "arm64", "cpu"}); !strings.HasPrefix(env.LockCoverage, "unknown:") {
+			t.Fatal(env)
+		}
+	}
+}

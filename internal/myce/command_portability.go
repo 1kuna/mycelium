@@ -14,6 +14,11 @@ func commandPortabilityTarget(r *PortabilityTarget, s Spec, sets map[string]map[
 	} else if !slices.ContainsFunc(s.Targets, func(t ExecutionTarget) bool { return t.matches(r.Target) }) {
 		r.AuthoredEligibility = "excluded by targets"
 	}
+	r.Declared = r.AuthoredEligibility != "excluded by targets"
+	if r.Declared {
+		needs := portabilityResources(s.Needs)
+		r.Needs = &needs
+	}
 	n := s.Needs
 	_ = normalizeResources(&s)
 	if s.Needs.cpuOnly() && r.Target.Platform != "cpu" || !s.Needs.cpuOnly() && (r.Target.Platform == "cpu" || len(n.Platform.Required) > 0 && !slices.Contains(n.Platform.Required, r.Target.Platform)) {

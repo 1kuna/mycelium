@@ -182,7 +182,12 @@ func (q *Queue) portability(req PortabilityRequest) PortabilityReport {
 		if normalizeResources(&s) == nil && lowerExecution(&s) == nil {
 			req.Spec = &s
 			if s.Environment.Key() != "" {
-				sets["main"], _ = portabilityCatalog(q.environments, s.Environment)
+				// Advice may use supplied lock bytes, never queue-local paths.
+				if s.Environment.Name == "" && s.Environment.LockFile != "" && len(s.Environment.Files) > 0 {
+					sets["main"], _ = snapshotInlineEnvironment(s.Environment)
+				} else {
+					sets["main"], _ = portabilityCatalog(q.environments, s.Environment)
+				}
 			}
 			for _, side := range s.Run.Sidecars {
 				if side.Environment != "" {
@@ -271,7 +276,9 @@ func (q *Queue) portabilityWithRecipes(req PortabilityRequest, sets map[string]m
 	}
 	if req.Spec != nil {
 		for _, p := range req.Spec.Needs.Platform.Required {
-			constraints["backend:"+p] = true
+			if p != "cpu" {
+				constraints["backend:"+p] = true
+			}
 		}
 	}
 	for _, c := range sortedPortabilityKeys(constraints) {
@@ -463,12 +470,20 @@ func (q *Queue) portabilityWithRecipes(req PortabilityRequest, sets map[string]m
 							h.Admission = "blocked: host memory"
 							continue
 						}
-						if q.immediateCandidate(candidate, target) == nil {
-							h.Admission = "blocked: preparation or environment not ready"
-							continue
-						}
 						if !q.placementAllowed(candidate, target) || !q.hostLaunchAllowed(target, target.Session) || !q.workerIdle(target, candidate) || !q.checkpointReady(candidate, target) {
 							h.Admission = "blocked by current capacity, maintenance, policy or release"
+							continue
+						}
+						needsPreparation := e == nil && environmentKey(candidate, target) != "" && !environmentReady(candidate, target)
+						if needsPreparation {
+							h.Admission = "can admit after environment preparation"
+							if !q.preparationAvailable(target, false) {
+								h.Admission = "blocked: environment preparation unavailable"
+							}
+							continue
+						}
+						if q.immediateCandidate(candidate, target) == nil {
+							h.Admission = "blocked by immediate launch conditions"
 							continue
 						}
 						h.Admission = "can admit now"
@@ -533,7 +548,9 @@ func (q *Queue) portabilityWithRecipes(req PortabilityRequest, sets map[string]m
 		if platform == "" {
 			platform = r.Target.OS + "/" + r.Target.Arch + " (verify package-manager target name)"
 		}
-		r.Actions = append(r.Actions, "Cover "+platform+" with uv.lock + pyproject.toml or pixi.lock + pixi.toml; reuse a multi-target lock when valid, otherwise split recipes. Verify frozen installation on this target; never solve on workers.")
+		if !strings.HasPrefix(r.EnvironmentCoverage, "declared:") {
+			r.Actions = append(r.Actions, "Cover "+platform+" with uv.lock + pyproject.toml or pixi.lock + pixi.toml; reuse a multi-target lock when valid, otherwise split recipes. Verify frozen installation on this target; never solve on workers.")
+		}
 		for _, env := range r.Environments {
 			if env.Inputs == "unknown: selected source not inspected" {
 				r.Actions = append(r.Actions, "Inspect the selected Git/snapshot source or query a registered frozen extension; working-tree lock files do not establish selected-source coverage.")
@@ -636,8 +653,13 @@ func portabilityEnvironment(name string, r EnvironmentRecipe, files map[string][
 		out.LockCoverage = "not applicable: binary build"
 		out.MissingInputs = nil
 	}
-	if backend == "pixi" && out.Inputs == "present" {
-		coverage := environmentLockCoverage(r, files, t.Platform)
+	if (backend == "pixi" || backend == "uv") && out.Inputs == "present" {
+		var coverage EnvironmentLockCoverage
+		if backend == "uv" {
+			coverage = uvPortabilityCoverage(environmentInput(r, files, "uv.lock"), t.Platform)
+		} else {
+			coverage = environmentLockCoverage(r, files, t.Platform)
+		}
 		out.LockCoverage = coverage.State
 		if strings.HasPrefix(coverage.State, "declared:") && !slices.Contains(coverage.Targets, t) {
 			out.LockCoverage = "missing target"
