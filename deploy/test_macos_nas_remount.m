@@ -1,17 +1,28 @@
 // Replace OS calls with fixtures. No SMB or mount syscall runs in these tests.
+#include <sys/attr.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 @class NSString;
 static NSString *root;
 time_t fixtureTime(time_t *result);
 static int fixtureFsync(int fd);
+static int fixtureFstat(int fd, struct stat *info);
+static int fixtureLstat(const char *path, struct stat *info);
+static int fixtureFgetattrlist(int fd, void *request, void *buffer, size_t size, unsigned long options);
 #define NETFS_MOUNT_PARENT root
 #define main remountMain
 #define getmntinfo fixtureMountInventory
 #define NetFSMountURLSync fixtureNetFSMount
 #define fsync fixtureFsync
 #define time fixtureTime
+#define fstat fixtureFstat
+#define lstat fixtureLstat
+#define fgetattrlist fixtureFgetattrlist
 #include "macos-nas-remount.m"
+#undef fgetattrlist
+#undef lstat
+#undef fstat
 #undef time
 #undef fsync
 #undef main
@@ -28,7 +39,12 @@ static BOOL holdPresentAtCall;
 static int syncCalls;
 static int failSyncAt;
 static time_t now;
-static char stateIdentity[64];
+static char stateIdentity[recoveryIdentitySize];
+static BOOL changedDevice;
+static BOOL pathCrossesMount;
+static BOOL wrongOwner;
+static BOOL changedVolume;
+static BOOL missingVolumeUUID;
 static const char *expectedURL = "smb://operator@nas.example.test/disposable";
 static const char *expectedSource = "//operator@nas.example.test/disposable";
 static const char *mountedSource;
@@ -89,6 +105,38 @@ static int fixtureFsync(int fd) {
     return fsync(fd);
 }
 
+static int fixtureFstat(int fd, struct stat *info) {
+    int result = fstat(fd, info);
+    if (result == 0 && S_ISDIR(info->st_mode)) {
+        info->st_dev += changedDevice;
+        info->st_uid += wrongOwner;
+    }
+    return result;
+}
+
+static int fixtureLstat(const char *path, struct stat *info) {
+    int result = lstat(path, info);
+    if (result == 0 && S_ISDIR(info->st_mode)) {
+        info->st_dev += changedDevice + pathCrossesMount;
+        info->st_uid += wrongOwner;
+    }
+    return result;
+}
+
+static int fixtureFgetattrlist(int fd, void *request, void *buffer, size_t size, unsigned long options) {
+    int result = fgetattrlist(fd, request, buffer, size, options);
+    if (result == 0) {
+        if (changedVolume) {
+            ((unsigned char *)buffer)[sizeof(uint32_t) + sizeof(attribute_set_t)] ^= 1;
+        }
+        if (missingVolumeUUID) {
+            attribute_set_t *returned = (attribute_set_t *)((unsigned char *)buffer + sizeof(uint32_t));
+            returned->volattr &= ~ATTR_VOL_UUID;
+        }
+    }
+    return result;
+}
+
 int fixtureNetFSMount(CFURLRef url, CFURLRef mountpath, CFStringRef user, CFStringRef password,
                       CFMutableDictionaryRef session, CFMutableDictionaryRef options,
                       CFArrayRef *mounted) {
@@ -142,11 +190,11 @@ static void resetFixture(void) {
     retryState = [stateDirectory stringByAppendingPathComponent:@"network-retry"];
     assert(mkdir(point.fileSystemRepresentation, 0700) == 0);
     assert(mkdir(stateDirectory.fileSystemRepresentation, 0700) == 0);
+    changedDevice = pathCrossesMount = wrongOwner = changedVolume = missingVolumeUUID = NO;
+    int directory = openLocalDirectory(stateDirectory.fileSystemRepresentation);
     struct stat state;
-    assert(stat(stateDirectory.fileSystemRepresentation, &state) == 0);
-    int length = snprintf(stateIdentity, sizeof(stateIdentity), "%u:%llu",
-                          (unsigned int)state.st_dev, (unsigned long long)state.st_ino);
-    assert(length > 0 && (size_t)length < sizeof(stateIdentity));
+    assert(directory >= 0 && readRecoveryIdentity(directory, &state, stateIdentity));
+    assert(close(directory) == 0);
     const char *remountArgs[] = {"remount", expectedURL, point.fileSystemRepresentation,
                                  expectedSource, stateDirectory.fileSystemRepresentation, stateIdentity};
     memcpy(args, remountArgs, sizeof(args));
@@ -253,6 +301,47 @@ static void missingStatePreventsAuthentication(void) {
     assert(runRemount() == 80);
     assert(runCheck() == 80);
     assert(mountCalls == 0);
+}
+
+static void acceptsRemountWhenDeviceNumberChanges(void) {
+    struct stat state;
+    assert(lstat(args[4], &state) == 0);
+    char legacy[recoveryIdentitySize];
+    snprintf(legacy, sizeof(legacy), "%u:%llu", (unsigned int)state.st_dev, (unsigned long long)state.st_ino);
+    args[5] = legacy;
+    assert(runCheck() == EX_UNAVAILABLE);
+    changedDevice = YES;
+    assert(runRemount() == exitStateMismatch && mountCalls == 0);
+    args[5] = stateIdentity;
+    publishMount = YES;
+    assert(runRemount() == EX_OK && mountCalls == 1);
+    assert(runCheck() == EX_OK);
+    assertNoHold();
+}
+
+static void refusesTamperedRecoveryDirectory(void) {
+    changedVolume = YES;
+    assert(runRemount() == exitStateMismatch);
+    changedVolume = NO;
+    pathCrossesMount = YES;
+    assert(runRemount() == exitStateMismatch);
+    pathCrossesMount = NO;
+    missingVolumeUUID = YES;
+    assert(runRemount() == exitStateMismatch);
+    missingVolumeUUID = NO;
+    wrongOwner = YES;
+    assert(runRemount() == exitStateMismatch);
+    wrongOwner = NO;
+    assert(chmod(args[4], 0750) == 0);
+    assert(runRemount() == exitStateMismatch);
+    assert(chmod(args[4], 0700) == 0);
+
+    assert(rename(args[4], movedPoint.fileSystemRepresentation) == 0);
+    assert(symlink(movedPoint.fileSystemRepresentation, args[4]) == 0);
+    assert(runRemount() == exitStateMismatch);
+    assert(unlink(args[4]) == 0);
+    assert(rename(movedPoint.fileSystemRepresentation, args[4]) == 0);
+    assert(runCheck() == EX_UNAVAILABLE && mountCalls == 0);
 }
 
 static void assertSyncFailurePreventsAuthentication(int failedSync) {
@@ -526,6 +615,8 @@ int main(int argc, const char *argv[]) {
             {"inventoryAndCredentialOptions", inventoryAndCredentialOptions},
             {"rejectsMismatchedSourceURL", rejectsMismatchedSourceURL},
             {"missingStatePreventsAuthentication", missingStatePreventsAuthentication},
+            {"acceptsRemountWhenDeviceNumberChanges", acceptsRemountWhenDeviceNumberChanges},
+            {"refusesTamperedRecoveryDirectory", refusesTamperedRecoveryDirectory},
             {"firstSyncFailurePreventsAuthentication", firstSyncFailurePreventsAuthentication},
             {"directorySyncFailurePreventsAuthentication", directorySyncFailurePreventsAuthentication},
             {"retriesDisconnectsWithinBudget", retriesDisconnectsWithinBudget},

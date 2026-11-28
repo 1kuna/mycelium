@@ -41,11 +41,11 @@ outside the supported configuration.
    umask 077
    install -d -m 0700 "$recovery_dir"
    recovery_dir=$(cd -P "$recovery_dir" && pwd -P)
-   state_identity=$(/usr/bin/stat -f '%Ud:%Ui' "$recovery_dir")
    mkdir -p "$HOME/Library/LaunchAgents"
    helper="$recovery_dir/remount"
    xcrun clang -fobjc-arc -Wall -Wextra -Werror \
      -framework Foundation -framework NetFS deploy/macos-nas-remount.m -o "$helper"
+   state_identity=$("$helper" --pin "$recovery_dir")
    "$helper" --check "$smb_url" "$mountpoint" "$smb_source" "$recovery_dir" "$state_identity"
    ```
 
@@ -54,7 +54,8 @@ outside the supported configuration.
    helper passes a null mount path to NetFS to use its system-chosen mountpoint.
    Leave an absent target for NetFS to create. If an empty, console-user-owned
    local target survives, the helper requests that directory explicitly. The
-   plist pins the recovery directory's device and inode. Follow the stop
+   plist pins the recovery directory's volume UUID and inode across reboots.
+   The owner must be the console user and the mode must be 0700. Follow the stop
    procedure below before moving or replacing the target, its ancestors or
    the recovery directory.
 3. With the timer still unloaded, confirm `--check` returns 0 or 69. If the
@@ -91,6 +92,26 @@ outside the supported configuration.
    plutil -lint "$plist"
    launchctl bootstrap "$domain" "$plist"
    ```
+
+## Upgrade the LaunchAgent
+
+The SMB recovery LaunchAgent is installed separately from the Mycelium worker.
+When upgrading the LaunchAgent, follow the stop procedure below, then run
+this from the new checkout as the console user:
+
+```sh
+deploy/upgrade-macos-nas-remount.sh "$plist"
+launchctl bootstrap "$domain" "$plist"
+```
+
+The upgrade command checks the old pin before replacing the helper and
+converts a matching legacy device-and-inode pin in the plist automatically.
+The recovery directory and its hold and retry records stay in place. If an
+earlier reboot has already invalidated the legacy device number, the upgrade
+leaves the installation intact. The old pin has no volume UUID to verify.
+Inspect the original directory and any outstanding hold or mount outcome
+under the stop procedure before re-establishing the pin through the install
+procedure.
 
 ### Helper exit codes
 
@@ -169,7 +190,7 @@ can lengthen the retry wait.
    clearing state or re-arming. Verify the exact source and path, and
    inspect the underlying target once any conflicting mount has been
    safely resolved. Verify the recovery directory still matches the
-   device and inode in the plist. For exit 73, repair the local state
+   volume UUID and inode in the plist. For exit 73, repair the local state
    storage and inspect the remaining records. For exit 80, recover the
    original directory and its records where possible. Before pinning a
    replacement during a deliberate reinstall, investigate the old hold
@@ -207,6 +228,9 @@ can lengthen the retry wait.
    Require recovery at the original path, fresh successful worker probes and
    a representative NAS-dependent job before returning the worker to normal
    service. Use the stop procedure above for rollback.
+4. After upgrading the LaunchAgent on a drained Mac, reboot and confirm
+   the GUI LaunchAgent restores the configured share after login and the
+   worker reports healthy storage roots without a manual mount.
 
 For local fixture verification, build and run
 [`deploy/test_macos_nas_remount.m`](../../deploy/test_macos_nas_remount.m)
