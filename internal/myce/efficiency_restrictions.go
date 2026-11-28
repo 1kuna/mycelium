@@ -241,7 +241,31 @@ func (r *EfficiencyReport) ProjectLines(project string) []string {
 	if !found {
 		lines = append(lines, "  no retained jobs for this project")
 	}
+	for _, p := range r.Portability {
+		if p.Project == project {
+			lines = append(lines, p.line())
+		}
+	}
 	return lines
+}
+
+// ProjectPortability counts jobs that could use an idle target after a port.
+// Room describes one host, since competing jobs cannot each claim it in full.
+type ProjectPortability struct {
+	Project     string          `json:"project"`
+	WaitingJobs int             `json:"waiting_jobs"`
+	Room        PortabilityHint `json:"room"`
+}
+
+type projectPortabilityKey struct {
+	project string
+	target  ExecutionTarget
+	change  string
+}
+
+func (p ProjectPortability) line() string {
+	return fmt.Sprintf("  project %s: %d waiting jobs could use idle %s with a qualified %s (%s on one host)",
+		p.Project, p.WaitingJobs, p.Room.idlePlatform(), p.Room.Change, p.Room.room())
 }
 
 // A platform label for advice: operating system, architecture and

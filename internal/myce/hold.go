@@ -14,14 +14,15 @@ import (
 // the producing mechanism's evidence. A Hold is an observation; admission
 // decisions stay with the placement predicates that produce it.
 type Hold struct {
-	Kind    string     `json:"kind"`
-	Scope   string     `json:"scope,omitempty"`
-	Owner   string     `json:"owner"`
-	Reason  string     `json:"reason"`
-	Clears  string     `json:"clears"`
-	Expires *time.Time `json:"expires,omitempty"`
-	Next    string     `json:"next"`
-	Detail  string     `json:"detail,omitempty"`
+	Kind        string           `json:"kind"`
+	Scope       string           `json:"scope,omitempty"`
+	Owner       string           `json:"owner"`
+	Reason      string           `json:"reason"`
+	Clears      string           `json:"clears"`
+	Expires     *time.Time       `json:"expires,omitempty"`
+	Next        string           `json:"next"`
+	Detail      string           `json:"detail,omitempty"`
+	Portability *PortabilityHint `json:"portability,omitempty"`
 	// Legacy wire field. Candidate platforms are described in Reason and Next
 	// because permanent resource fit alone cannot prove launch eligibility.
 	RunsNowOn string `json:"runs_now_on,omitempty"`
@@ -35,6 +36,9 @@ func (h *Hold) Text() string {
 	text := h.Reason
 	if h.Next != "" {
 		text += "; next: " + h.Next
+	}
+	if h.Portability != nil {
+		text += "; " + h.Portability.text()
 	}
 	return text
 }
