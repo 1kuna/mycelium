@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -13,6 +14,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -93,6 +95,158 @@ func testWorkerShutdownCancelsSilentCheckin(t *testing.T, foreground bool) {
 	if probes.Load() != 2 {
 		t.Fatal("inventory restarted after cancellation")
 	}
+}
+
+func TestWorkerForegroundLeaveQuietWindow(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		leave, interrupt := context.WithCancel(t.Context())
+		defer interrupt()
+		local, stopLocally := context.WithCancel(t.Context())
+		defer stopLocally()
+		w := Worker{Clock: RealClock{}, Interval: time.Second, serviceStop: local}
+		var lastContact atomic.Pointer[time.Time]
+		go w.watchForegroundLeave(t.Context(), leave, &lastContact, stopLocally)
+
+		time.Sleep(5 * time.Second) // Ordinary running can outlast the leave window.
+		if local.Err() != nil {
+			t.Fatal("worker stopped before Ctrl-C")
+		}
+		interrupt()
+		synctest.Wait()
+		time.Sleep(3 * time.Second)
+		contact := w.Clock.Now()
+		lastContact.Store(&contact)
+		time.Sleep(4*time.Second - time.Nanosecond)
+		if local.Err() != nil {
+			t.Fatal("acknowledged leave stopped before a full quiet window")
+		}
+		time.Sleep(time.Nanosecond)
+		synctest.Wait()
+		if local.Err() == nil {
+			t.Fatal("worker kept waiting after the queue went silent")
+		}
+	})
+}
+
+func TestWorkerForegroundLeaveWithUnavailableQueue(t *testing.T) {
+	t.Run("idle-silent-checkin", func(t *testing.T) {
+		q, _ := fixture(t)
+		api := API{Queue: q, Token: "test"}.Handler()
+		var block atomic.Bool
+		entered := make(chan struct{}, 1)
+		server := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/api/workers/checkin" && block.Load() {
+				// Let net/http observe disconnects while the handler is blocked.
+				_, _ = io.Copy(io.Discard, r.Body)
+				select {
+				case entered <- struct{}{}:
+				default:
+				}
+				<-r.Context().Done()
+				return
+			}
+			api.ServeHTTP(rw, r)
+		}))
+		t.Cleanup(server.Close)
+		w := Worker{EnvironmentLimit: 1 << 20, StateDir: t.TempDir(), Interval: 20 * time.Millisecond,
+			Machine: machine("foreground", "fake"), Client: Client{URL: server.URL, Token: "test"}}
+		leave, stopped := startTestForegroundWorker(t, w)
+		await(t, func() bool {
+			snapshot, _ := q.Snapshot()
+			return len(snapshot.Machines) == 1
+		})
+		block.Store(true)
+		select {
+		case <-entered:
+		case <-time.After(testWaitTimeout):
+			t.Fatal("check-in did not block")
+		}
+		leave() // The foreground SIGINT context; the in-flight check-in stays silent.
+		await(t, stopped)
+	})
+
+	t.Run("active-connection-loss-and-replay", func(t *testing.T) {
+		q, _ := fixture(t)
+		spec := cpuSpec(1, 1)
+		spec.Resumable = false // A responsive planned leave would let this finish.
+		spec.Run.Command = []string{"sh", "-c", `trap 'exit 0' TERM; echo ready; while :; do sleep .01; done`}
+		j := submit(t, q, spec)
+		api := API{Queue: q, Token: "test"}.Handler()
+		server := httptest.NewServer(api)
+		t.Cleanup(server.Close)
+		w := Worker{EnvironmentLimit: 1 << 20, StateDir: t.TempDir(), Interval: 20 * time.Millisecond,
+			Machine: machine("foreground", "fake"), Client: Client{URL: server.URL, Token: "test"}}
+		leave, stopped := startTestForegroundWorker(t, w)
+		await(t, func() bool {
+			logs, _ := q.Logs(j.ID, 0)
+			for _, l := range logs {
+				if strings.Contains(l.Text, "ready") {
+					return true
+				}
+			}
+			return false
+		})
+		key := jobKey(*job(t, q, j.ID))
+		server.Close()
+		leave()
+		await(t, stopped)
+
+		root, err := w.openStore()
+		if err != nil {
+			t.Fatal(err)
+		}
+		stores, err := root.attemptStores()
+		root.close()
+		if err != nil || len(stores) != 1 || root.state.Session != key.session {
+			t.Fatalf("lost exact spool custody: session %q stores %d err %v", root.state.Session, len(stores), err)
+		}
+		state := stores[0].state
+		if state.Job == nil || jobKey(*state.Job) != key || state.Result == nil ||
+			!key.matches(state.Result.Execution) || state.Result.Session != key.session ||
+			!state.Result.Interrupted || state.Result.ReleasePending {
+			t.Fatalf("spool lost the released interruption for %v: result %+v", key, state.Result)
+		}
+
+		restored := httptest.NewServer(api)
+		t.Cleanup(restored.Close)
+		w.Client.URL = restored.URL
+		startTestForegroundWorker(t, w)
+		await(t, func() bool {
+			for _, attempt := range job(t, q, j.ID).AttemptHistory {
+				if attempt.Attempt == key.attempt && attempt.Session == key.session && attempt.Interrupted {
+					return true
+				}
+			}
+			return false
+		})
+	})
+}
+
+func startTestForegroundWorker(t *testing.T, w Worker) (context.CancelFunc, func() bool) {
+	t.Helper()
+	ctx, leave := context.WithCancel(context.Background())
+	restart, term := context.WithCancel(context.Background())
+	w.Restart = restart
+	done := make(chan struct{})
+	var err error
+	go func() { err = w.Run(ctx); close(done) }()
+	stopped := func() bool {
+		select {
+		case <-done:
+			return true
+		default:
+			return false
+		}
+	}
+	t.Cleanup(func() {
+		defer leave()
+		term()
+		await(t, stopped)
+		if err != nil {
+			t.Error(err)
+		}
+	})
+	return leave, stopped
 }
 
 func TestWorkerServiceShutdownDuringStagingRetainsInterruption(t *testing.T) {
@@ -236,6 +390,9 @@ func TestWorkerInteractiveLeaveKeepsAvailabilitySampling(t *testing.T) {
 			return OwnerSignals{Power: "desktop"}
 		}}
 	ctx, leave := context.WithCancel(context.Background())
+	restart, term := context.WithCancel(context.Background())
+	defer term()
+	w.Restart = restart
 	done := make(chan struct{})
 	var runErr error
 	go func() { runErr = w.Run(ctx); close(done) }()

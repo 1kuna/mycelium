@@ -126,7 +126,7 @@ type Worker struct {
 	// Restart ends a foreground worker the way an installed service stop does:
 	// commands stop, result publication stops, and unpublished results stay in
 	// the attempt spool for the restarted worker's same session (#2166). Run's
-	// stop context remains the planned leave (Ctrl-C).
+	// stop context requests planned leave while the queue remains responsive.
 	Restart context.Context
 
 	checkpointPrepare func(Job) (string, error) // Filesystem fault seam.
@@ -135,7 +135,7 @@ type Worker struct {
 	cancelStart       context.CancelFunc
 	controlLatency    *workerControlLatency
 	launchCtx         context.Context // Exact attempt/preparation owner; cancels handshake waits.
-	serviceStop       context.Context // Installed TERM cancels observation/I/O, not durable cleanup.
+	serviceStop       context.Context // Local shutdown cancels observation/I/O, not durable cleanup.
 	batchAdmission    func(context.Context, HostLaunch) error
 	// The worker ledger without one attempt: others' charges and pending growth.
 	hostChargesExcept     func(attemptKey) (charge, pending float64)
@@ -1460,15 +1460,17 @@ func (w Worker) Run(stop context.Context) error {
 	w.Client.memoryShadowWire = &atomic.Bool{}
 	w.Client.memoryStopWire = &atomic.Bool{}
 	w.Client.sharedWire = &atomic.Bool{}
+	var stopLocally context.CancelFunc
 	if w.ServiceConfig != nil {
 		w.serviceStop = stop
 	} else if w.Restart != nil {
+		w.serviceStop, stopLocally = context.WithCancel(w.Restart)
+		defer stopLocally()
 		// serviceStop is done before the merged stop is, so the attempt loop
 		// never mistakes a restart for a leave and sends a leaving check-in.
-		w.serviceStop = w.Restart
 		merged, cancel := context.WithCancel(stop)
 		defer cancel()
-		defer context.AfterFunc(w.Restart, cancel)()
+		defer context.AfterFunc(w.serviceStop, cancel)()
 		stop = merged
 	}
 	w.launchCtx = stop
@@ -1731,7 +1733,7 @@ func (w Worker) Run(stop context.Context) error {
 	probeCtx, cancel = context.WithTimeout(stop, 15*time.Second)
 	w.Machine.CPUExtensionFingerprint, _ = ExtensionFingerprint(probeCtx, "cpu", "")
 	cancel()
-	return w.runAttempts(stop, s, stores, rt, environments, rawMemory, requestRetention)
+	return w.runAttempts(stop, stopLocally, s, stores, rt, environments, rawMemory, requestRetention)
 }
 
 func (w Worker) String() string {
