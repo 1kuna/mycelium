@@ -659,11 +659,12 @@ func (q *Queue) waitHolder(o HostObligation, demand *Job, now time.Time) Admissi
 			}
 			return h
 		}
-		h.Kind, h.Cores, h.Devices = "batch", j.Spec.Needs.cores(), slices.Clone(j.AllocatedDevices)
+		h.Kind, h.Cores, h.Devices = "batch", frozenCPUCharge(j), slices.Clone(j.AllocatedDevices)
 		owner := allocationMachine(q.s.Machines[j.Machine], j.AllocatedDevices)
 		if owner == nil {
 			return h
 		}
+		h.Cores = jobCPUCharge(j, owner)
 		n := hostNeed(owner, j.Spec.Needs.MemoryGB, j.Spec.Needs.HostMemoryGB)
 		sample := q.hostMemorySamples[j.Machine][jobKey(*j)]
 		charge, growth := q.hostJobChargeGrowth(j)

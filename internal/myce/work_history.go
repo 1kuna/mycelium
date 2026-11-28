@@ -63,6 +63,7 @@ type MemoryEscalationPrior struct {
 // memory learning, its accepted peak. Persisted as its own SQLite row.
 // Last execution is provenance, not the duplicate fence: Queue.complete owns it.
 type WorkObservation struct {
+	CPU                 *CPUDemandEvidence     `json:"cpu_demand,omitempty"`
 	MemoryEscalation    *MemoryEscalationPrior `json:"memory_escalation,omitempty"`
 	GPUHostRange        *MemoryPeakRange       `json:"gpu_host_range,omitempty"`
 	DeviceRange         *MemoryPeakRange       `json:"device_range,omitempty"`
@@ -222,7 +223,8 @@ func profileMemoryIdentityForConfiguration(j *Job, configuration string) string 
 
 // Scheduling can size the same job repeatedly in one writer turn. Freeze its
 // identity outside that mutex, preserving the existing keys for learned work.
-func (j *Job) preparePlanningMemoryIdentity() {
+func (j *Job) preparePlanningIdentities() {
+	j.planningCPUWork = cpuWorkIdentity(j)
 	if j.Spec.extensionJob() || j.Spec.FanOut != nil || len(j.Spec.Files) == 0 || j.Spec.ProfileMemory != "" {
 		return
 	}
@@ -381,6 +383,10 @@ func (q *Queue) recordWorkObservation(j *Job, r Result, _ ...any) {
 
 func JobTiming(j *Job) string {
 	envelope := ""
+	if j.CPUDemand != nil {
+		cpu := jobCPUResources(j)
+		envelope += fmt.Sprintf("; CPU charge %.0f cores (%s), %s", *cpu.Used, cpu.Basis, cpu.Note)
+	}
 	if j.StorageEnvelope != nil {
 		envelope += "; " + j.StorageEnvelope.Summary()
 	}

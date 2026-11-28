@@ -356,7 +356,7 @@ func (w Worker) startNativeGroup(s *workerStore, j Job, reservation nativeLaunch
 	// The supervisor is now registered with process control. Group stops cancel
 	// later member handshakes without depending on the preparation actor.
 	g.worker.launchCtx = g.ctx
-	p.resources = w.observeResources(p, memory)
+	p.resources = w.observeResources(p, memory, time.Time{})
 	// A port-collision retry replaces the supervisor and its process group.
 	finishMemory := w.observeAttemptMemory(memory, j, func() []int {
 		p.mu.Lock()

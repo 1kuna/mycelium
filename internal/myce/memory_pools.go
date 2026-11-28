@@ -288,6 +288,7 @@ func (q *Queue) applyPooledSize(j *Job, m *Machine, size pooledCandidateSize) *J
 	j.Memory, j.Spec.Needs = &pools, n
 	j.MemoryEnvelope = &JobMemoryEnvelope{Machine: m.ID, Device: m.Device, Basis: pooledMemoryCapability,
 		Source: "memory pool estimate", HostGB: pools.RAM.ChargeGB, DeviceGB: n.MemoryGB, LimitHostGB: pools.LimitGB}
+	j.CPUDemand = q.cpuDemandFor(j, m)
 	q.observeMemoryAdmission(j, m)
 	return j
 }
@@ -932,7 +933,7 @@ func checkMemoryPool(typical, available, keep, pending float64, known bool) erro
 
 func localPooledAdmission(w Worker, jobs []Job, next Job, models []ModelReport, preparationCores []int) error {
 	pools := memoryPools(&next)
-	cores := next.Spec.Needs.cores()
+	cores := frozenCPUCharge(&next)
 	for _, n := range preparationCores {
 		cores += n
 	}
@@ -941,7 +942,7 @@ func localPooledAdmission(w Worker, jobs []Job, next Job, models []ModelReport, 
 		if j.ReleaseConfirmed {
 			continue
 		}
-		cores += j.Spec.Needs.cores()
+		cores += frozenCPUCharge(&j)
 		owner := allocationMachine(&w.Machine, j.AllocatedDevices)
 		charge, growth := pooledHostCharge(&j, owner, w.hostMemorySamples[jobKey(j)], w.Clock.Now(), localJobHostNeed(w, j))
 		held += charge

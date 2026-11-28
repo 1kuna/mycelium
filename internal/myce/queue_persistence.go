@@ -441,7 +441,7 @@ func (q *Queue) loadPersistedState() error {
 	}
 	for _, j := range q.s.Jobs {
 		if mutableJob(j) {
-			j.preparePlanningMemoryIdentity()
+			j.preparePlanningIdentities()
 		}
 	}
 	q.rebuildRecords()

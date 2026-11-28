@@ -225,14 +225,14 @@ func (q *Queue) batchCPUCeilingFits(j *Job, m *Machine, scans ...*placementScan)
 				continue
 			}
 			if owner := q.s.Machines[r.Machine]; owner != nil && hostID(owner) == key.host {
-				blocked += r.Spec.Needs.cores()
+				blocked += jobCPUCharge(r, m)
 			}
 		}
 		if cache != nil {
 			cache[key] = blocked
 		}
 	}
-	return j.Spec.Needs.cores() <= max(0, m.EffectiveCPUCores-blocked)
+	return jobCPUCharge(j, m) <= max(0, m.EffectiveCPUCores-blocked)
 }
 
 // Planning may credit only the exact releases chosen by the existing planner.

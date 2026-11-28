@@ -220,6 +220,22 @@ func TestCPUDevGPUlessAndMixedWorkerRunRealCommand(t *testing.T) {
 			if j.State != "succeeded" || !j.ReleaseConfirmed {
 				t.Fatal("real CPU command", j.State, j.Reason)
 			}
+			if runtime.GOOS == "darwin" {
+				if j.CPUDemand == nil || j.CPUDemand.Observed == nil || j.CPUDemand.Observed.Basis != "sampled_process_tree_lower_bound" {
+					t.Fatalf("native macOS CPU coverage = %+v", j.CPUDemand)
+				}
+				s.SubmissionKey += "-repeat"
+				repeat, err := d.Client().SubmitAndWait(ctx, s)
+				if err != nil {
+					t.Fatal(err)
+				}
+				e := repeat.CPUDemand
+				if repeat.State != "succeeded" || e == nil || e.Learned == nil ||
+					e.Learned.CompleteSamples != 0 || e.Learned.LowerBoundSamples != 1 {
+					t.Fatalf("repeat native macOS CPU evidence = %+v, result %s", e, repeat.State)
+				}
+			}
+
 			snap, err := d.Queue.Snapshot()
 			if err != nil {
 				t.Fatal(err)

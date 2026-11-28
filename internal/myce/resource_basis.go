@@ -2,6 +2,7 @@ package myce
 
 import (
 	"cmp"
+	"math"
 	"slices"
 	"strings"
 )
@@ -60,15 +61,7 @@ func jobResources(j *Job) []ResourceBasis {
 			}
 		}
 	}
-	cpu := ResourceBasis{Dimension: "cpu_cores", Used: value(float64(n.cores())), Basis: "default", Note: "CPU demand is not learned yet"}
-	if n.CPUCores > 0 {
-		cpu.Declared, cpu.Basis = value(float64(n.CPUCores)), "declared"
-	}
-	if o := j.CPUObservation; o != nil && o.PeakCores > 0 {
-		cpu.Learned = value(o.PeakCores)
-		cpu.Note = "observed logical-job peak CPU need; shared-host admission rounds up and never charges below declaration"
-		cpu.Evidence = 1
-	}
+	cpu := jobCPUResources(j)
 	storage := ResourceBasis{Dimension: "storage_bytes", Used: value(float64(projectedDiskNeed(j))), Basis: "manifest", Note: "scratch admission uses this work's accepted peaks, else its family's peaks plus spread, else the declared hint"}
 	if d := j.Spec.Disk; d != nil {
 		storage.Declared = value(float64(addDiskBytes(addDiskBytes(d.InputBytes, d.OutputBytes), d.CheckpointBytes)))
@@ -85,6 +78,29 @@ func jobResources(j *Job) []ResourceBasis {
 		out = append(out, device)
 	}
 	return append(out, cpu, storage)
+}
+
+func jobCPUResources(j *Job) ResourceBasis {
+	n := j.Spec.Needs
+	cpuValue := func(v float64) *float64 { return &v }
+	cpu := ResourceBasis{Dimension: "cpu_cores", Used: cpuValue(float64(n.cores())), Basis: "default", Note: "no comparable CPU measurement for this admission"}
+	if n.CPUCores > 0 {
+		cpu.Declared, cpu.Basis = cpuValue(float64(n.CPUCores)), "declared"
+	}
+	cpuBasis(j, &cpu)
+	if o := j.CPUObservation; o != nil && o.PeakCores > 0 {
+		if j.CPUDemand != nil && j.CPUDemand.SharedHost {
+			used := math.Ceil(o.PeakCores)
+			if used > *cpu.Used {
+				cpu.Used, cpu.Basis = cpuValue(used), "lower_bound"
+			}
+		}
+		if cpu.Learned == nil || o.PeakCores > *cpu.Learned {
+			cpu.Learned = cpuValue(o.PeakCores)
+		}
+		cpu.Note += ". The observed logical-job peak is a lower bound"
+	}
+	return cpu
 }
 
 func (q *Queue) hostAdmissions() []HostAdmissions {

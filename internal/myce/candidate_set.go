@@ -245,7 +245,7 @@ func (s *candidateSet) batchPlan(j *Job) *placementPlan {
 	if len(s.q.s.PreparationPlans) != 0 {
 		return s.q.fleetStartPlan(j, s.q.roomPlan(j, s.m, true))
 	}
-	key := resourceKey(j)
+	key := resourceKey(j, s.m)
 	key.sharingRestriction = s.q.gpuSharingRestriction(j, s.m)
 	if room, ok := s.resources[key]; ok {
 		return s.q.fleetStartPlan(j, room.plan)

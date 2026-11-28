@@ -128,23 +128,32 @@ func TestHostBackfillExtensionCheckRespectsRetainedCardCustody(t *testing.T) {
 // the preceding demand clears (#1701).
 
 func TestHostBackfillAccumulatesCoresForXPU(t *testing.T) {
-	t.Run("ordinary stream", func(t *testing.T) { replayXPUCoreBackfill(t, false) })
-	t.Run("CPU maintenance resume", func(t *testing.T) { replayXPUCoreBackfill(t, true) })
+	t.Run("ordinary stream", func(t *testing.T) { replayXPUCoreBackfill(t, false, 1) })
+	t.Run("CPU maintenance resume", func(t *testing.T) { replayXPUCoreBackfill(t, true, 1) })
+	t.Run("learned charge with maintenance resume", func(t *testing.T) { replayXPUCoreBackfill(t, true, 2) })
 }
 
-func replayXPUCoreBackfill(t *testing.T, withResume bool) {
+func replayXPUCoreBackfill(t *testing.T, withResume bool, reservation int) {
 	t.Helper()
 	q, clock, m, _ := gpuHostFixture(t)
 	m.CapabilityProfile.LogicalCPUs = 6
+	m.CPUExtensionFingerprint = "cpu-backfill-fixture"
 	machineCheck(t, q, m)
 
 	small := cpuSpec(1, 0.5)
 	small.WallTime = "1h"
+	if reservation > 1 {
+		initial := startCPUDemand(t, q, m, small)
+		clock.Advance(10 * time.Second)
+		if err := q.Complete(cpuDemandResult(clock, initial, float64(reservation)*10)); err != nil {
+			t.Fatal(err)
+		}
+	}
 	var running []*Job
-	for i := 0; i < 6; i++ {
+	for i := 0; i < 6/reservation; i++ {
 		queued := submit(t, q, small)
 		got := assignedJob(machineCheck(t, q, m, running...))
-		if got == nil || got.ID != queued.ID {
+		if got == nil || got.ID != queued.ID || frozenCPUCharge(got) != reservation {
 			t.Fatalf("filling core %d: %v", i, job(t, q, queued.ID).Reason)
 		}
 		running = append(running, got)
@@ -169,12 +178,12 @@ func replayXPUCoreBackfill(t *testing.T, withResume bool) {
 	xpu.Needs = ResourceNeeds{CPUCores: 4, HostMemoryGB: 1, MemoryGB: 2,
 		Platform: Platform{Required: []string{"xpu"}}, GPU: &GPUSelection{Devices: []string{"1"}}}
 	head := submit(t, q, xpu)
-	for release := 1; release <= 4; release++ {
+	for release := reservation; release <= 4; release += reservation {
 		clock.Advance(time.Second)
 		submit(t, q, small)
 		finish(t, q, running[0], true)
 		running = running[1:]
-		if release == 1 {
+		if release == reservation {
 			// A higher tier may use the same partial release. Once that
 			// attempt finishes, the core still accumulates for the XPU head.
 			urgent := small

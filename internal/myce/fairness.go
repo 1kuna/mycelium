@@ -349,19 +349,23 @@ type batchResourceRoom struct {
 	tryYield bool
 }
 
-func resourceKey(j *Job) batchResourceKey {
+func resourceKey(j *Job, target ...*Machine) batchResourceKey {
 	id := ""
 	if len(j.LaunchCapacityWait) > 0 || len(j.Spec.RequirementReasons) > 0 || len(j.Extensions) > 0 {
 		id = j.ID
 	}
-	return batchResourceKey{j.Spec.Project, j.Spec.Class, j.Spec.Priority, id, j.Spec.Needs.MemoryGB, j.Spec.Needs.HostMemoryGB, j.Spec.Needs.cores(), sharesDevice(j), pooledMemory(j) && memoryPools(j).RAM.Alone, gpuSharingKey{}}
+	cores := frozenCPUCharge(j)
+	if len(target) > 0 {
+		cores = jobCPUCharge(j, target[0])
+	}
+	return batchResourceKey{j.Spec.Project, j.Spec.Class, j.Spec.Priority, id, j.Spec.Needs.MemoryGB, j.Spec.Needs.HostMemoryGB, cores, sharesDevice(j), pooledMemory(j) && memoryPools(j).RAM.Alone, gpuSharingKey{}}
 }
 
 func (q *Queue) batchResourcesFitWithScan(j *Job, m *Machine, resources map[batchResourceKey]batchResourceRoom) bool {
 	if !q.admissionHold(j, m, q.variantParityHold(j, m), predicateVariantParity) {
 		return false
 	}
-	key := resourceKey(j)
+	key := resourceKey(j, m)
 	key.sharingRestriction = q.gpuSharingRestriction(j, m)
 	room, found := resources[key]
 	if !found {
@@ -406,7 +410,7 @@ func (q *Queue) batchResourceProjectionWithPlan(j *Job, m *Machine, plan *placem
 	} else {
 		// Future queue order still includes work behind an occupied command
 		// slot. Only roomPlan authorizes stops; this estimate cannot admit it.
-		jobs, slots, ok := q.hostReleases(m, j.Spec.Needs.MemoryGB, j.Spec.Needs.HostMemoryGB, j.Spec.Priority, j.Spec)
+		jobs, slots, ok := q.hostReleases(m, j.Spec.Needs.MemoryGB, j.Spec.Needs.HostMemoryGB, j.Spec.Priority, cpuAdmissionSpec(j, m))
 		if !ok {
 			return batchResourceRoom{}
 		}
