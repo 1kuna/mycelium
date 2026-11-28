@@ -249,20 +249,14 @@ func TestHostHygieneMountRecoveryReadBackoffAndHumanAlert(t *testing.T) {
 			clock.Advance(time.Nanosecond)
 			sample()
 			await(t, func() bool { return len(p.pending) == 1 })
-			setFailure(os.ErrPermission, false)
-			complete() // consumes failed read; next retry requires human action
+			setFailure(nil, false) // The path still exists on the local fallback.
+			complete()             // consumes failed read; next retry sees the absent mount
 			if p.nextProbe.Sub(clock.Now()) <= firstDelay {
 				t.Fatal("retry did not back off")
 			}
 			clock.Advance(p.nextProbe.Sub(clock.Now()))
 			sample()
-			human := complete()
-			if human.Reason != string(mountHumanReason(osname)) {
-				t.Fatal(human)
-			}
-			if fallbackWrites.Load() != 0 {
-				t.Fatal("checkpoint write probe ran while the share was absent")
-			}
+			missing := complete()
 			m := cpuMachine("worker", "host", "cpu", 2, 8)
 			publish := func(mount HostMountHealth) {
 				m.UnavailableRoots = nil
@@ -274,6 +268,23 @@ func TestHostHygieneMountRecoveryReadBackoffAndHumanAlert(t *testing.T) {
 				check(t, q, m, nil)
 			}
 			publish(dropped)
+			publish(missing)
+			if missing.Reason != "mount_not_mounted" || firings(q, "host_mount_action_required") != 0 {
+				t.Fatal("an absent mount requested operator action", missing)
+			}
+			if !q.s.Health.Conditions["hygiene-mount-hold/"+m.ID+"/checkpoint"].Active {
+				t.Fatal("absent mount cleared the hold alert")
+			}
+			setFailure(&os.PathError{Op: "stat", Path: "/storage/checkpoints", Err: os.ErrPermission}, false)
+			clock.Advance(p.nextProbe.Sub(clock.Now()))
+			sample()
+			human := complete()
+			if human.Reason != string(mountHumanReason(osname)) {
+				t.Fatal(human)
+			}
+			if fallbackWrites.Load() != 0 {
+				t.Fatal("checkpoint write probe ran while the share was absent")
+			}
 			publish(human)
 			publish(human)
 			alerts := alertsOf(q, "host_mount_action_required")
@@ -311,6 +322,62 @@ func TestHostHygieneMountRecoveryReadBackoffAndHumanAlert(t *testing.T) {
 			await(t, func() bool { return len(p.pending) == 1 })
 		})
 	}
+}
+
+func TestHostHygieneMountRemountAfterLongProbe(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		q, clock, baseline, publish := mountAdmissionFixture(t, "checkpoint")
+		release := make(chan struct{})
+		remount := sync.OnceFunc(func() { close(release) })
+		defer remount()
+		var reads int
+		p := &hostMountProbe{root: "checkpoint", clock: clock, period: checkpointMetadataInterval,
+			last: HostMountHealth{Root: "checkpoint", LatencySeconds: .001}}
+		p.measure = func(string, func()) hostMountResult {
+			start := clock.Now()
+			reads++
+			if reads == 1 {
+				<-release // A remount frees the blocked metadata call with an I/O error.
+				return hostMountResult{latency: clock.Now().Sub(start), err: errors.New("I/O error")}
+			}
+			return hostMountResult{latency: time.Millisecond}
+		}
+		tick := func(d time.Duration) HostMountHealth {
+			clock.Advance(d)
+			mount := p.sample(clock.Now(), baseline)
+			synctest.Wait()
+			return mount
+		}
+		tick(0)
+		var stalled HostMountHealth
+		for range hostHealthConfirmation {
+			stalled = tick(checkpointAvailabilityStallBudget)
+		}
+		if stalled.Reason != "mount_probe_stalled" || publish(stalled) == "" || reads != 1 {
+			t.Fatal("blocked metadata read did not hold dependent work with one request", stalled, reads)
+		}
+		remount()
+		synctest.Wait()
+		failed := tick(time.Second)
+		if failed.Reason != "mount_probe_failed" || publish(failed) == "" {
+			t.Fatal("the old probe's failure released the hold", failed)
+		}
+		// A fresh read should be underway by the next control tick. The
+		// remount must not leave the prior blocked call's latency as backoff.
+		tick(time.Second)
+		if reads != 2 {
+			t.Fatal("remounted share did not get a prompt fresh probe", reads)
+		}
+		for i := 1; i <= hostHealthConfirmation; i++ {
+			result := tick(time.Second)
+			if held := publish(result) != ""; held != (i < hostHealthConfirmation) {
+				t.Fatal("admission did not follow consecutive fresh successes", i, result)
+			}
+		}
+		if alerts := alertsOf(q, "host_mount_action_required"); len(alerts) != 0 {
+			t.Fatal("stalled or failed metadata requested operator action", alerts)
+		}
+	})
 }
 
 func TestHostHygieneMountPendingReadCannotConfirmRecovery(t *testing.T) {

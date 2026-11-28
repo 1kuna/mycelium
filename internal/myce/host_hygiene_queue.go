@@ -74,7 +74,7 @@ func (q *Queue) detectHostHygiene() {
 			cause := ""
 			var evidence *HostMountHealth
 			for _, mount := range s.Mounts {
-				if mount.Root == role && slices.Contains([]string{"mount_probe_failed", "mount_probe_slow", "mount_probe_stalled", "mount_macos_approval_required", "mount_linux_operator_required", "mount_inventory_unavailable", "mount_automount_pending"}, mount.Reason) {
+				if mount.Root == role && slices.Contains([]string{"mount_probe_failed", "mount_probe_slow", "mount_probe_stalled", mountNotMounted, "mount_macos_approval_required", "mount_linux_operator_required", "mount_inventory_unavailable", "mount_automount_pending"}, mount.Reason) {
 					cause = mount.Reason
 					copy := mount
 					evidence = &copy
