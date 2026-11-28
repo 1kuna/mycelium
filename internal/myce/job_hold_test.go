@@ -121,6 +121,18 @@ func TestNativeQualificationHoldDispatchability(t *testing.T) {
 			}
 			s := variantSpec(e, "ci")
 			if scenario == "ready" {
+				absent := m
+				absent.ID, absent.HostID, absent.Session = "no-variant", "no-variant", "no-variant-session"
+				profile := *m.CapabilityProfile
+				profile.Arch = "arm64"
+				absent.CapabilityProfile = &profile
+				absent.ExtensionReports = nil
+				check(t, q, absent, nil)
+				strict := s
+				strict.RequireTarget = true
+				if _, err := q.Submit(strict); err == nil || !strings.Contains(err.Error(), "no qualified extension variant") {
+					t.Fatalf("require_target accepted an unqualified variant: %v", err)
+				}
 				report, err := q.Resolve(ResolveRequest{Spec: s})
 				if err != nil || report.Hold == nil || report.Hold.Owner != ownerConsumer ||
 					report.Hold.Next != "submit the job without require_target to request native qualification" ||
@@ -128,6 +140,27 @@ func TestNativeQualificationHoldDispatchability(t *testing.T) {
 					strings.Contains(report.Hold.Reason, "next check-in") ||
 					len(q.extensionQualificationPlan(q.s.Machines[m.ID])) != 0 {
 					t.Fatalf("resolve promised work with no submitted demand: %+v (%v)", report.Hold, err)
+				}
+				for _, row := range report.Targets {
+					switch row.Machine {
+					case m.ID:
+						if row.Eligible || row.Qualification != "submit_to_qualify" || !strings.Contains(row.Reason, submitToQualify) {
+							t.Fatalf("prepared target lost its submit action: %+v", row)
+						}
+					case absent.ID:
+						if row.Eligible || row.Qualification != "unavailable" || !strings.Contains(row.Reason, "no compatible variant") {
+							t.Fatalf("uncovered target looks viable: %+v", row)
+						}
+					}
+				}
+				if len(report.Targets) != 2 || len(q.liveJobs()) != 0 {
+					t.Fatalf("wanted two rows and no queued work: %+v", report.Targets)
+				}
+			}
+			if scenario == "shared" || scenario == "failed" {
+				report, err := q.Resolve(ResolveRequest{Spec: s})
+				if err != nil || len(report.Targets) != 1 || report.Targets[0].Eligible || report.Targets[0].Qualification != "unavailable" {
+					t.Fatalf("blocked compatible target looks viable: %+v (%v)", report.Targets, err)
 				}
 			}
 			j := submit(t, q, s)
@@ -151,6 +184,22 @@ func TestNativeQualificationHoldDispatchability(t *testing.T) {
 			case "ready":
 				if !strings.Contains(got.Hold.Reason, "next check-in") {
 					t.Fatal(got.Hold)
+				}
+				report, err := q.Resolve(ResolveRequest{Spec: s})
+				if err != nil || report.Targets[0].Qualification != "qualifying" || !strings.Contains(report.Targets[0].Reason, "next check-in") {
+					t.Fatalf("resolve lost the offer after enqueue: %+v (%v)", report.Targets, err)
+				}
+				offer := check(t, q, m, nil).ExtensionQualificationPlan
+				if len(offer) != 1 || offer[0].Report.Work != s.workType() {
+					t.Fatalf("expected the exact work offer: %+v", offer)
+				}
+				r := offer[0].Report
+				native := submit(t, q, Spec{Name: "extension-check", Project: "extension-check", Class: "experiment",
+					SubmissionKey: r.CheckID, Extension: extensionKey(e), ExtensionDigest: e.Digest, AllowedMachines: []string{m.ID},
+					ExtensionCheck: &ExtensionCheckRequest{Work: r.Work, Directory: t.TempDir(), Automatic: &r}})
+				report, err = q.Resolve(ResolveRequest{Spec: s})
+				if err != nil || report.Targets[0].Qualification != "qualifying" || !strings.Contains(report.Targets[0].Reason, "its native check "+ShortID(native.ID)) {
+					t.Fatalf("resolve lost the exact queued invocation: %+v (%v)", report.Targets, err)
 				}
 			case "unprepared":
 				if strings.Contains(got.Hold.Reason, "next check-in") || !strings.Contains(got.Hold.Reason, "preparation") {

@@ -279,7 +279,7 @@ func (q *Queue) jobHold(j *Job, resolving bool, scans ...*placementScan) (blocke
 					staleCompatible = true
 					continue
 				}
-				progress, terminal, active := q.nativeCheckProgress(candidate.Extensions[0], candidate.Spec.workType(), t.m, resolving)
+				progress, terminal, active := q.nativeCheckProgress(candidate, t.m, resolving)
 				switch {
 				case active:
 					return progress
@@ -384,7 +384,8 @@ func (q *Queue) maintenanceJobHold(hosts map[string]bool) *Hold {
 
 // Classify the check on this exact native target. Active work and dispatchable
 // offers outrank pending work and retained terminal reports on other targets.
-func (q *Queue) nativeCheckProgress(e Extension, work string, m *Machine, resolving bool) (hold *Hold, terminalReport, active bool) {
+func (q *Queue) nativeCheckProgress(candidate *Job, m *Machine, resolving bool) (hold *Hold, terminalReport, active bool) {
+	e, work := candidate.Extensions[0], candidate.Spec.workType()
 	host := hostID(m)
 	view, _ := e.forMachine(m)
 	_, baseline := view.baseline(work, m.GPU)
@@ -446,6 +447,13 @@ func (q *Queue) nativeCheckProgress(e Extension, work string, m *Machine, resolv
 		h.Reason = "no eligible host can currently receive a native check; " + reason
 		return holdSource(h, nativeFailureSource), true, false
 	}
+	if resolving {
+		if reason := q.nativeQualificationRefusal(candidate, m); reason != "" {
+			h := newHold("no_eligible_host", reason)
+			h.Reason = reason
+			return holdSource(h, "registered variant and worker admission"), true, false
+		}
+	}
 	reason, source := "native qualification on "+host+" is waiting for preparation or dispatch eligibility; no check has been submitted", "worker preparation and check admission"
 	if releasedWithoutVerdict {
 		reason, source = "the native check released its resources before its main command started; qualification remains pending", "accepted release and exact-attempt execution evidence"
@@ -463,7 +471,7 @@ func (q *Queue) nativeCheckProgress(e Extension, work string, m *Machine, resolv
 		if !releasedWithoutVerdict {
 			reason, source = "automatic native qualification requires submitted demand; resolve creates no check", "registered variant and queue qualification demand"
 		}
-		h := progress(reason, source, "submit the job without require_target to request native qualification")
+		h := progress(reason, source, submitToQualify)
 		h.Owner = ownerConsumer
 		return h, false, false
 	}

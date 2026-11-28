@@ -52,6 +52,7 @@ type ResolveTarget struct {
 	Target        ExecutionTarget     `json:"target"`
 	Freshness     string              `json:"freshness"`
 	Eligible      bool                `json:"eligible"`
+	Qualification string              `json:"qualification,omitempty"`
 	Reason        string              `json:"reason"`
 }
 
@@ -390,6 +391,18 @@ func (q *Queue) resolveTargets(j *Job) []ResolveTarget {
 		}
 		if row.Freshness != "fresh" && row.Eligible {
 			row.Eligible, row.Reason = false, "unknown: worker inventory "+row.Freshness
+		}
+		if j.Spec.extensionJob() {
+			switch {
+			case row.Freshness != "fresh":
+				row.Qualification = "unknown"
+			case row.Eligible:
+				row.Qualification = "ready"
+			case fit.first == "extension":
+				row.Qualification, row.Reason = q.resolveQualification(j, m)
+			default:
+				row.Qualification = "unavailable"
+			}
 		}
 		if row.Environment != nil {
 			if row.Freshness != "fresh" {
