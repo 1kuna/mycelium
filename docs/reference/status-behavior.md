@@ -89,6 +89,14 @@ forecast losses and trigger. For a discrete device pool stop, `device_pool`
 in the same stop record contains the budget, measured usage, available memory,
 victim overage and trigger. `stop_observation` is the later outcome reading.
 
+`attempt_history[].stop_timeline` records the exact attempt's queue-observed
+`requested_at` and `backoff_until`, and worker-observed `signal_sent_at`,
+`exited_at` and `exit_code`. The exit code is the recorded command status
+(including 128 plus the signal number for a signalled exit). A missing field
+means the transition was unobserved or did not apply. The queue's `ended_at`
+records settlement. The queue and worker timestamps can come from different
+clocks.
+
 ## Automatic host health (#834)
 
 Machine `host_health` contains a typed `drain_reason`, recent `history`, the

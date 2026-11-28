@@ -612,6 +612,7 @@ func (a API) handler(joiningPin string, observationClocks ...Clock) http.Handler
 			w.Header().Set(resourceProtocolHeader, resourceProtocol)
 			w.Header().Set(cpuPressureProtocolHeader, cpuPressureProtocol)
 			w.Header().Set(faultEvidenceHeader, faultEvidenceProtocol)
+			w.Header().Set(stopTimelineHeader, stopTimelineProtocol)
 			w.Header().Set(stagingPhasesHeader, stagingPhasesProtocol)
 			w.Header().Set(launchTimingsHeader, launchTimingsWire)
 			w.Header().Set(hostRAMGateHeader, hostRAMGateProtocol)
@@ -834,6 +835,7 @@ type Client struct {
 	stagingWire      *atomic.Bool
 	launchTimingWire *atomic.Bool
 	faultWire        *atomic.Bool
+	stopTimelineWire *atomic.Bool
 	hostRAMGateWire  *atomic.Bool
 	memoryShadowWire *atomic.Bool
 	memoryStopWire   *atomic.Bool
@@ -872,7 +874,12 @@ func (c Client) Call(ctx context.Context, method, path string, in, out any) erro
 		prepared, launchFields := launchTimingWireInput(prepared, c.launchTimingWire != nil && c.launchTimingWire.Load())
 		prepared, ramFields := hostRAMGateWireInput(prepared, c.hostRAMGateWire != nil && c.hostRAMGateWire.Load())
 		wireIn, faultFields := faultWireInput(prepared, c.faultWire != nil && c.faultWire.Load())
+		wireIn, stopFields := stopTimelineWireInput(wireIn, c.stopTimelineWire != nil && c.stopTimelineWire.Load())
 		err := c.callWatched(ctx, method, path, wireIn, out)
+		if stopFields && requestDecodeRefused(err) && !c.stopTimelineWire.Load() {
+			wireIn, _ = stopTimelineWireInput(wireIn, false)
+			err = c.callWatched(ctx, method, path, wireIn, out)
+		}
 		if method == http.MethodPost && path == "/api/workers/complete" && requestDecodeRefused(err) {
 			if legacy, changed := legacyCompletionInput(wireIn); changed {
 				wireIn = legacy
@@ -1081,6 +1088,9 @@ func (c Client) callOnceShared(ctx context.Context, method, path string, in, out
 	}
 	if c.faultWire != nil && advertisesWorkerProtocol {
 		c.faultWire.Store(res.Header.Get(faultEvidenceHeader) == faultEvidenceProtocol)
+	}
+	if c.stopTimelineWire != nil && advertisesWorkerProtocol {
+		c.stopTimelineWire.Store(res.Header.Get(stopTimelineHeader) == stopTimelineProtocol)
 	}
 	if c.memoryShadowWire != nil && advertisesWorkerProtocol {
 		c.memoryShadowWire.Store(res.Header.Get(memoryShadowHeader) == memoryShadowProtocol)

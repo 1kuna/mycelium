@@ -1636,16 +1636,28 @@ func (q *Queue) stop(j *Job, why string) {
 		return
 	}
 	now := q.clock.Now()
-	for i := range j.Copies {
-		c := &j.Copies[i]
-		if c.Attempt == j.Attempt && c.Machine == j.Machine && c.Session == j.Session && c.StoppedAt == nil {
+	if c := currentAttemptCopy(j); c != nil {
+		if c.StoppedAt == nil {
 			c.StoppedAt = &now
+		}
+		if c.StopRequestedAt == nil {
+			c.StopRequestedAt = &now
 		}
 	}
 	t := now.Add(StopGrace)
 	j.StopAt = &t
 	j.State = "stopping"
 	j.Reason = why
+}
+
+func currentAttemptCopy(j *Job) *Copy {
+	for i := range j.Copies {
+		c := &j.Copies[i]
+		if c.Attempt == j.Attempt && c.Machine == j.Machine && c.Session == j.Session {
+			return c
+		}
+	}
+	return nil
 }
 func (q *Queue) fleetQuiet(now time.Time, includePending bool) bool {
 	active, healthy := 0, 0
@@ -2745,6 +2757,7 @@ func (q *Queue) complete(r Result, filesVerified bool, checkFailure NativeCheckF
 		}
 		q.settleRelease(r, true)
 		if j := q.touchJob(r.ID); j != nil && j.Attempt == r.Attempt && j.Machine == r.Machine && j.Session == r.Session {
+			timeline := stopTimeline(j, r)
 			if cause := safeAttemptRuntimeCause(j, r.ExecutionCause); !terminal(j.State) && cause != nil && cause.Finalization != nil {
 				j.ExecutionCause = cause
 				j.CleanupCause = safeAttemptRuntimeCause(j, r.CleanupCause)
@@ -2783,6 +2796,7 @@ func (q *Queue) complete(r Result, filesVerified bool, checkFailure NativeCheckF
 					}
 				}
 			}
+			retainAttemptStopTimeline(j, r, timeline)
 		}
 		if j := q.s.Jobs[r.ID]; j != nil && j.storedFileResults() && j.State == "running" && j.Attempt == r.Attempt && j.Machine == r.Machine && j.Session == r.Session && r.Success && !r.Interrupted {
 			// Stored outputs can follow a release in either checkpoint mode.
@@ -2840,6 +2854,7 @@ func (q *Queue) complete(r Result, filesVerified bool, checkFailure NativeCheckF
 	}
 	// A retransmitted acknowledgement must not turn a completed job into stale work.
 	if j := q.touchJob(r.ID); j != nil && terminal(j.State) && j.Attempt == r.Attempt && j.Machine == r.Machine && j.Session == r.Session {
+		retainAttemptStopTimeline(j, r, stopTimeline(j, r))
 		if filesVerified && wallTimeDiagnosticsAllowed(j, r) {
 			for i := range j.AttemptHistory {
 				h := &j.AttemptHistory[i]

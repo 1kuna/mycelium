@@ -418,6 +418,7 @@ func (q *Queue) authorizeYieldStop(ctx context.Context, r Result) (bool, error) 
 					c.PriorityStop = nil
 					c.StopCause = ""
 					c.StoppedAt = nil
+					c.StopRequestedAt = nil
 				}
 			}
 			v.ScarceHostYield = nil

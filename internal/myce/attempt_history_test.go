@@ -7,6 +7,8 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -164,6 +166,7 @@ func TestAttemptHistoryQueueStopWithoutResult(t *testing.T) {
 			}); err != nil {
 				t.Fatal(err)
 			}
+			requested := clock.Now()
 			if tc.path == "release-only" || tc.path == "priority-preemption" {
 				r := result(first, false)
 				r.ReleaseOnly = true
@@ -191,6 +194,110 @@ func TestAttemptHistoryQueueStopWithoutResult(t *testing.T) {
 			if priority && (a.PriorityStop == nil || a.PriorityStop.Cause != priorityPreemptionCause || a.PriorityStop.Demand != "demand" || a.PriorityStop.Victim != first.ID) {
 				t.Fatalf("priority preemption provenance lost: %+v", a)
 			}
+			if s := a.StopTimeline; s == nil || s.RequestedAt == nil || !s.RequestedAt.Equal(requested) || s.SignalSentAt != nil || s.ExitedAt != nil || s.ExitCode != nil || s.BackoffUntil != nil {
+				t.Fatalf("queue-only request invented a worker observation or backoff: %+v", s)
+			}
 		})
+	}
+}
+
+func TestAttemptStopTimelineSurvivesLaterPreemptionAndBackoff(t *testing.T) {
+	path, root := filepath.Join(t.TempDir(), "queue.db"), t.TempDir()
+	clock := &fakeClock{now: time.Date(2026, 11, 1, 12, 0, 0, 0, time.UTC)}
+	q, err := Open(path, root, clock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { q.Close() })
+	fakeCheckpointAvailability(t, q, true)
+	m := machine("one", "fake", "host")
+	server := httptest.NewServer((API{Queue: q, Token: "test"}).Handler())
+	defer server.Close()
+	wire := &atomic.Bool{}
+	wire.Store(true)
+	client := Client{URL: server.URL, Token: "test", stopTimelineWire: wire}
+	ctx := context.Background()
+	submitted := submit(t, q, spec("experiment"))
+	var second Result
+	var requestAt, signalAt, exitAt, until time.Time
+	for n := 1; n <= 3; n++ {
+		j := check(t, q, m, nil).Job
+		if j == nil || j.Attempt != n {
+			t.Fatalf("missing attempt %d: %+v", n, j)
+		}
+		if err := q.Started(result(j, false)); err != nil {
+			t.Fatal(err)
+		}
+		if n == 3 {
+			clock.Advance(q.preemptionGrace())
+		}
+		requested := clock.Now()
+		if err := q.update(func() error {
+			q.stopBatchFor(q.touchJob(j.ID), &Job{ID: "demand", Spec: spec("production")})
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		r := result(j, false)
+		if n == 2 {
+			requestAt, until = requested, requested.Add(ProductionStartTimeout)
+			clock.Advance(time.Second)
+			signalAt = clock.Now()
+			p := process{clock: clock, saveOutcome: func(memberOutcome) error { return nil }}
+			p.signalLockedUsing(syscall.SIGTERM, func(delivered func()) error {
+				delivered()
+				return nil
+			})
+			clock.Advance(time.Second)
+			exitAt = clock.Now()
+			facts := p.outcome
+			facts.Exit = nativeWaitExit(syscall.WaitStatus(0), exitAt)
+			r = classifyAttemptOutcome(r, attemptCause{memberOutcome: facts})
+			r.StopTimeline = commandStopTimeline(facts.Signals, facts.Exit)
+			// Only the queue's copy can establish its phases.
+			r.StopTimeline.RequestedAt = &exitAt
+			r.StopTimeline.BackoffUntil = &exitAt
+			second = r
+		} else {
+			r.ReleaseOnly = true
+		}
+		clock.Advance(time.Second)
+		if err := client.Call(ctx, "POST", "/api/workers/complete", &r, nil); err != nil {
+			t.Fatal(err)
+		}
+		if n == 2 {
+			clock.Advance(until.Sub(clock.Now()))
+		}
+	}
+	changed := *second.StopTimeline
+	changed.ExitedAt = timePointer(clock.Now())
+	second.StopTimeline = &changed
+	if err := q.Complete(second); !errors.Is(err, ErrStale) {
+		t.Fatal("superseded result was accepted", err)
+	}
+	server.Close()
+	if err := q.Close(); err != nil {
+		t.Fatal(err)
+	}
+	q, err = Open(path, root, clock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reopened := httptest.NewServer((API{Queue: q, Token: "test"}).Handler())
+	defer reopened.Close()
+	client.URL = reopened.URL
+	got, err := client.GetJob(ctx, submitted.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.AttemptHistory) != 3 {
+		t.Fatal("missing attempt history", got.AttemptHistory)
+	}
+	first, stopped, last := got.AttemptHistory[0], got.AttemptHistory[1], got.AttemptHistory[2]
+	if first.StopTimeline == nil || first.StopTimeline.BackoffUntil != nil || last.StopTimeline == nil || last.StopTimeline.BackoffUntil == nil || !last.StopTimeline.BackoffUntil.After(until) || last.StopTimeline.ExitedAt != nil {
+		t.Fatalf("backoff or exit leaked across attempts: first=%+v last=%+v", first.StopTimeline, last.StopTimeline)
+	}
+	if s := stopped.StopTimeline; s == nil || s.RequestedAt == nil || !s.RequestedAt.Equal(requestAt) || s.SignalSentAt == nil || !s.SignalSentAt.Equal(signalAt) || s.ExitedAt == nil || !s.ExitedAt.Equal(exitAt) || s.ExitCode == nil || *s.ExitCode != 0 || s.BackoffUntil == nil || !s.BackoffUntil.Equal(until) || !stopped.EndedAt.After(exitAt) {
+		t.Fatalf("wrong attempt timeline: %+v", s)
 	}
 }

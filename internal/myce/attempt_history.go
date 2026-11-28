@@ -17,6 +17,7 @@ type AttemptOutcome struct {
 	DeviceFault        *DeviceFaultLoss        `json:"device_fault,omitempty"`
 	ExecutionEvidence  *ExecutionEvidence      `json:"execution_evidence,omitempty"`
 	StopObservation    *AttemptStopObservation `json:"stop_observation,omitempty"`
+	StopTimeline       *AttemptStopTimeline    `json:"stop_timeline,omitempty"`
 	StagingTimings     *StagingTimings         `json:"staging_timings,omitempty"`
 	LaunchTimings      *LaunchTimings          `json:"launch_timings,omitempty"`
 	PublicationTimings *PublicationTimings     `json:"publication_timings,omitempty"`
@@ -55,6 +56,7 @@ func attemptOutcome(j *Job, r Result) AttemptOutcome {
 		WorkerDataCleanup: r.WorkerDataCleanup,
 		FaultEvidence:     j.FaultEvidence, SignalEvidence: r.SignalEvidence,
 		ExecutionEvidence: safeExecutionEvidence(r.ExecutionEvidence, j.Attempt),
+		StopTimeline:      stopTimeline(j, r),
 		inputsStaged:      r.Success || j.StartedAt != nil || j.InputsStagedAt != nil || r.InputsStagedAt != nil,
 		StagingTimings:    j.StagingTimings,
 		LaunchTimings:     j.LaunchTimings,
@@ -95,6 +97,7 @@ func (q *Queue) recordAttemptOutcome(j *Job, outcome AttemptOutcome) {
 				outcome.WorkerDataCleanup = old.WorkerDataCleanup
 			}
 			outcome.StopObservation = old.StopObservation
+			outcome.StopTimeline = mergeStopTimeline(old.StopTimeline, outcome.StopTimeline)
 			outcome.DeviceFault = old.DeviceFault
 			if outcome.LaunchTimings == nil {
 				outcome.LaunchTimings = old.LaunchTimings

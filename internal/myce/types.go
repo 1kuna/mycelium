@@ -428,12 +428,15 @@ func legacyRank(p string) int {
 }
 
 type Copy struct {
-	CPUDemand        *JobCPUDemand       `json:"cpu_demand,omitempty"`
-	Memory           *MemoryPools        `json:"memory,omitempty"`
-	Liveness         *AttemptLiveness    `json:"liveness,omitempty"`
-	StartedAt        *time.Time          `json:"started_at,omitempty"`
-	StoppedAt        *time.Time          `json:"stopped_at,omitempty"`
-	ReleasedAt       *time.Time          `json:"released_at,omitempty"`
+	CPUDemand  *JobCPUDemand    `json:"cpu_demand,omitempty"`
+	Memory     *MemoryPools     `json:"memory,omitempty"`
+	Liveness   *AttemptLiveness `json:"liveness,omitempty"`
+	StartedAt  *time.Time       `json:"started_at,omitempty"`
+	StoppedAt  *time.Time       `json:"stopped_at,omitempty"`
+	ReleasedAt *time.Time       `json:"released_at,omitempty"`
+	// StoppedAt can also be set on release. These fields capture only queue stop decisions.
+	StopRequestedAt  *time.Time          `json:"stop_requested_at,omitempty"`
+	StopBackoffUntil *time.Time          `json:"stop_backoff_until,omitempty"`
 	ProcessID        string              `json:"process_id,omitempty"`
 	AllocatedDevices []string            `json:"allocated_devices,omitempty"`
 	PriorityStop     *PriorityPreemption `json:"priority_stop,omitempty"`
@@ -943,6 +946,7 @@ type AttemptDirective struct {
 }
 type Result struct {
 	CheckpointFloorMissing *CheckpointFloorMissing `json:"checkpoint_floor_missing,omitempty"`
+	StopTimeline           *AttemptStopTimeline    `json:"stop_timeline,omitempty"`
 
 	WorkerDataCleanup         *WorkerDataCleanup  `json:"worker_data_cleanup,omitempty"`
 	ExecutionEvidence         *ExecutionEvidence  `json:"execution_evidence,omitempty"`
