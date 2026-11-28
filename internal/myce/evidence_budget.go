@@ -171,11 +171,8 @@ func (q *Queue) evidencePressure() (bool, time.Duration) {
 	if p == nil {
 		return false, 0
 	}
-	busy, _, _ := p.measurement()
-	p.mu.Lock()
-	service := time.Duration(p.baseline)
-	p.mu.Unlock()
-	return busy, service
+	m := p.measurement()
+	return m.busy, m.baseline
 }
 
 func (q *Queue) maintainEvidence(ctx context.Context) error {

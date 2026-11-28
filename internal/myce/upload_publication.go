@@ -152,8 +152,7 @@ func (q *Queue) reportUploadQueueService(w http.ResponseWriter, r *http.Request)
 	// unrelated transfers can wait by design, and do not estimate that turn.
 	service := max(q.checkinService.peak(q.clock), q.uploadServiceFor(r.Method).peak(q.clock))
 	if p := q.mu.pressure.Load(); p != nil && q.mu.waiting.Load() > 0 {
-		_, wait, _ := p.measurement()
-		service = max(service, wait)
+		service = max(service, p.measurement().wait)
 	}
 	if service <= period {
 		return // Already covered by the client's current response window.

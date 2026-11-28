@@ -378,11 +378,20 @@ subject to measured sink cost and one in-flight summary. Each row has `kind` (`c
 `wait` counts requests with `?view=wait`, including terminal replies that return
 full Jobs; other views count as `full`. Counts include failed job lookups.
 Each row's optional `rate_limited` map also counts refused observations by
-finite route class: `job_full`, `job_wait`, `batch_wait`, `status`, `inspection`,
-`usage`, `portability` or `page`. Rejected reads do not increment admitted
-`full`/`wait` counts. Rejections trigger the periodic summary even when no job
-GET is admitted. Authentication failures remain excluded. Restarting resets totals;
+finite route class: `job_full`, `job_wait`, `status`, `efficiency`, `inspection`,
+`usage`, `portability` or `page`. Refusals aggregate by client kind in the
+`unknown` version bucket (or `other` when diagnostic capacity is reached).
+They do not increment admitted `full`/`wait` counts. Rejections trigger the
+periodic summary even when no job GET is admitted. Authentication failures
+remain excluded. Restarting resets totals;
 compare consecutive summaries for rates. No traffic means no summary.
+
+Each `client_rate_limited` rejection also logs its route class, client kind,
+oldest queued lock wait (`lock_wait_ns`), learned control-turn baseline
+(`lock_baseline_ns`), and admitted observations still running
+(`observations_in_flight`). The authenticated 429 JSON response includes the
+same fields. Client kind comes from the declared User-Agent product and
+describes the client software.
 
 ### Variant eligibility (#499)
 

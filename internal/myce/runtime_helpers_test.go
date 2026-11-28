@@ -192,8 +192,8 @@ func (q *Queue) finishCall(id string, requestContexts ...context.Context) error 
 }
 
 func (p *queuePressure) pressure() (bool, time.Duration) {
-	pressure, delay, _ := p.measurement()
-	return pressure, delay
+	m := p.measurement()
+	return m.busy, m.wait
 }
 
 func probeNASDirectory(dir string) error {

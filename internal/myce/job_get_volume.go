@@ -54,17 +54,17 @@ func jobGetClient(agent string) jobGetIdentity {
 // Called before job observation, outside q.mu. Summaries follow traffic
 // magnitude and measured sink cost; totals last for this handler, not in SQLite.
 func (v *jobGetVolume) record(agent string, wait bool) {
-	v.recordObservation(agent, wait, "")
+	v.recordObservation(jobGetClient(agent), wait, "")
 }
 
 func (v *jobGetVolume) recordRejection(r *http.Request) {
 	if route := observationRouteClass(r); route != "" {
-		v.recordObservation(r.UserAgent(), false, route)
+		// A rejected request can put a credential in its claimed version.
+		v.recordObservation(jobGetIdentity{jobGetClient(r.UserAgent()).Kind, "unknown"}, false, route)
 	}
 }
 
-func (v *jobGetVolume) recordObservation(agent string, wait bool, rejectedRoute string) {
-	id := jobGetClient(agent)
+func (v *jobGetVolume) recordObservation(id jobGetIdentity, wait bool, rejectedRoute string) {
 	v.mu.Lock()
 	if _, ok := v.totals[id]; !ok && len(v.totals) >= v.identityLimit {
 		id.Version = "other"

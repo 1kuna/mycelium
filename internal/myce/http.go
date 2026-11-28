@@ -716,6 +716,7 @@ func respond(w http.ResponseWriter, v any, err error) {
 			body["cause"] = safeRuntimeCause(&RuntimeCause{Operation: "start_authorization", Class: "admission_changed", Predicate: "launch_authorization", LaunchRefusal: launchConflict.boundary})
 		}
 		var apiError *HTTPError
+		var observation *observationRefusal
 		if errors.As(err, &apiError) && publicErrorCode(apiError.Code) && (apiError.Status < 500 || knownServerRefusal(apiError.Code)) {
 			if apiError.RetryAfter > 0 {
 				w.Header().Set("Retry-After", strconv.FormatInt(max(1, int64(math.Ceil(apiError.RetryAfter.Seconds()))), 10))
@@ -737,6 +738,13 @@ func respond(w http.ResponseWriter, v any, err error) {
 			}
 			if apiError.Code == "client_rate_limited" {
 				body["code_alias"] = "observation_shed_control_pressure"
+				if observation = apiError.observation; observation != nil {
+					body["route"] = observation.route
+					body["client_kind"] = observation.clientKind
+					body["lock_wait_ns"] = observation.lockWait.Nanoseconds()
+					body["lock_baseline_ns"] = observation.lockBaseline.Nanoseconds()
+					body["observations_in_flight"] = observation.inFlight
+				}
 			}
 			if apiError.PathDiagnostic != nil {
 				body["path_diagnostic"] = apiError.PathDiagnostic
@@ -750,7 +758,11 @@ func respond(w http.ResponseWriter, v any, err error) {
 				body["state"], body["release"], body["acknowledged_at"] = "unknown", nil, nil
 			}
 		}
-		if apiError != nil && apiError.reason != "" {
+		if observation != nil {
+			log.Printf("API rejection status=%d code=%s route=%s client_kind=%s lock_wait_ns=%d lock_baseline_ns=%d observations_in_flight=%d",
+				status, body["code"], observation.route, observation.clientKind,
+				observation.lockWait.Nanoseconds(), observation.lockBaseline.Nanoseconds(), observation.inFlight)
+		} else if apiError != nil && apiError.reason != "" {
 			log.Printf("API rejection status=%d code=%s reason=%s", status, body["code"], apiError.reason)
 		} else {
 			log.Printf("API rejection status=%d code=%s", status, body["code"])
@@ -1162,6 +1174,7 @@ type HTTPError struct {
 	Code            string
 	Status          int
 	Message         string
+	observation     *observationRefusal
 	reason          string // Server-side only: logged with the rejection, never sent.
 }
 
