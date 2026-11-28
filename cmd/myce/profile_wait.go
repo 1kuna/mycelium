@@ -138,7 +138,7 @@ func armProfileObserver(ctx context.Context, dir string, r *profileReceipt, cfg 
 	}
 	r.Observation, r.ObservationError = "armed", ""
 	r.ArmNonce = rand.Text()
-	r.DeliveryStatus = ""
+	r.DeliveryStatus, r.DeliveryID = "", ""
 	r.Delivery = "not_configured"
 	if cfg.Notify != "" {
 		r.Delivery = "armed"
@@ -167,6 +167,24 @@ type profileNotification struct {
 	Key              string            `json:"key"`
 	Status           string            `json:"status"`
 	ResultReference  myce.FileManifest `json:"result_reference"`
+}
+
+func sameProfileArm(a, b profileReceipt) bool {
+	return a.JobID == b.JobID && a.Nonce == b.Nonce && a.ArmNonce == b.ArmNonce
+}
+
+func profileObservationSettled(r profileReceipt, hasNotifier bool) bool {
+	if r.Observation != "not_armed" || r.PendingNotification != nil {
+		return false
+	}
+	if !hasNotifier {
+		return r.DeliveryStatus == ""
+	}
+	switch r.DeliveryStatus {
+	case "delivered", "failed", "suppressed":
+		return true
+	}
+	return false
 }
 
 // This is the detached myce wait process. The inherited flock survives caller
@@ -273,6 +291,7 @@ func finishProfileObservationUsing(ctx context.Context, c *myce.Client, dir stri
 		if suppressed {
 			r.Observation, r.ObservationError, r.Delivery = "not_armed", "", "suppressed"
 			r.PendingNotification, r.DeliveryStatus = nil, "suppressed"
+			r.DeliveryID = notification.DeliveryID
 			return saveProfileJSON(filepath.Join(dir, "receipt.json"), r)
 		}
 	}
@@ -310,6 +329,7 @@ func finishProfileObservationUsing(ctx context.Context, c *myce.Client, dir stri
 		}
 		r.PendingNotification = nil
 		r.DeliveryStatus = "delivered"
+		r.DeliveryID = notification.DeliveryID
 		if deliveryErr != nil {
 			r.DeliveryStatus = "failed"
 		}

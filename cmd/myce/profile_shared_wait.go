@@ -310,38 +310,47 @@ func runSharedProfileLoopStarted(ctx context.Context, root string, lock *os.File
 			bindings[binding] = pace
 		}
 		stale := binding != "" && j != nil && j.FinishedAt != nil && j.FinishedAt.Before(diagnostics.state.StartedAt)
-		if stale && !pace.ready(clock.Now(), pass) {
-			return false
-		}
 		started := clock.Now()
-		_ = diagnostics.record("notifier", watch.receipt.JobID, nil, false)
 		// A failed registration unlink must not invoke a completed notifier again.
 		var previous profileReceipt
-		alreadyFinished := readProfileJSON(filepath.Join(watch.registration.Directory, "receipt.json"), &previous) == nil && previous.ArmNonce == watch.receipt.ArmNonce && previous.Observation == "not_armed" && (binding == "" || previous.DeliveryStatus == "delivered" || previous.DeliveryStatus == "failed" || previous.DeliveryStatus == "suppressed")
+		previousErr := readProfileJSON(filepath.Join(watch.registration.Directory, "receipt.json"), &previous)
+		if previousErr == nil && !sameProfileArm(previous, watch.receipt) {
+			_ = diagnostics.record("receipt_identity_changed", watch.receipt.JobID, nil, true)
+			return false
+		}
+		alreadyFinished := previousErr == nil && profileObservationSettled(previous, binding != "")
 		var finishErr error
 		if !alreadyFinished {
+			if stale && !pace.ready(clock.Now(), pass) {
+				return false
+			}
+			_ = diagnostics.record("notifier", watch.receipt.JobID, nil, false)
 			cfg := watch.registration.Observer
 			var client *myce.Client
 			// Observation-only expiry must settle even when queue authority is
 			// unavailable. Only a terminal notification needs a delivery claim.
-			if cfg.Notify != "" && (cause == nil || watch.receipt.PendingNotification != nil) {
+			receipt := watch.receipt
+			if previousErr == nil && previous.PendingNotification != nil {
+				receipt = previous
+			}
+			if cfg.Notify != "" && (cause == nil || receipt.PendingNotification != nil) {
 				resolved, clientErr := runClient(cfg.Config, cfg.Joining, cfg.Queue, watch.registration.Token)
 				if clientErr != nil {
 					return false
 				}
 				client = &resolved
 			}
-			finishErr = finishProfileObservationUsing(ctx, client, watch.registration.Directory, watch.receipt, cfg, j, cause, watch.registration.NotifyEnv)
+			finishErr = finishProfileObservationUsing(ctx, client, watch.registration.Directory, receipt, cfg, j, cause, watch.registration.NotifyEnv)
 			if client != nil && client.HTTP != nil {
 				client.HTTP.CloseIdleConnections()
 			}
 		}
 		var saved profileReceipt
-		if readProfileJSON(filepath.Join(watch.registration.Directory, "receipt.json"), &saved) != nil || saved.ArmNonce != watch.receipt.ArmNonce || saved.Observation != "not_armed" {
+		if readProfileJSON(filepath.Join(watch.registration.Directory, "receipt.json"), &saved) != nil || !sameProfileArm(saved, watch.receipt) || saved.Observation != "not_armed" {
 			_ = diagnostics.record("receipt_persistence_failed", watch.receipt.JobID, finishErr, true)
 			return false
 		}
-		if watch.registration.Observer.Notify != "" && saved.DeliveryStatus != "delivered" && saved.DeliveryStatus != "failed" && saved.DeliveryStatus != "suppressed" {
+		if !profileObservationSettled(saved, binding != "") {
 			return false
 		}
 		// Keep ownership until both receipt persistence and registration retirement
@@ -489,6 +498,12 @@ func runSharedProfileLoopStarted(ctx context.Context, root string, lock *os.File
 				if os.IsNotExist(e) {
 					_ = os.Remove(entry)
 				}
+				receiptLock.Close()
+				continue
+			}
+			// A pending status without its payload is ambiguous. Preserve
+			// the registration for diagnosis instead of inventing a delivery.
+			if receipt.DeliveryStatus == "pending" && receipt.PendingNotification == nil {
 				receiptLock.Close()
 				continue
 			}

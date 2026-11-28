@@ -158,6 +158,22 @@ Local receipt `delivery_status: delivered` records notifier success; transport
 acceptance, receiving-thread arrival and owner disposition are separate evidence
 that a receipt or PID alone cannot show.
 
+### Retire a settled observer arm
+
+Run `myce wait --observer-arms` to list job IDs, arm nonces, saved receipt
+states, and delivery IDs when recorded. The inventory is local. Use
+`myce status JOB_ID` when you need current queue state. `unreadable` counts
+registrations the inventory could not resolve to a receipt.
+
+Run `myce wait --observer-retire SNAPSHOT_ID` with the matching row's
+`snapshot_id` to remove that registration. The command acquires the arm's
+watch lock, rechecks the snapshot, and requires a terminal receipt with settled
+delivery. It preserves the receipt, including a recorded delivery failure, and
+the other arms keep observing. Active ownership, pending delivery, or a legacy
+notifier receipt with no recorded delivery ID cause exit 2. Refresh the
+inventory after a snapshot mismatch, since the owner may already have retired
+the arm. A terminal queue state alone cannot settle an outstanding delivery.
+
 For a long detached job, set one stall check at about twice its expected
 duration (`runtime.last_accepted_seconds` when known), bound to your thread, verifying one thing (state or log growth), and
 delete it when done. If duration is unknown, record that and a next owner rather

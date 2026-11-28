@@ -48,6 +48,7 @@ type profileReceipt struct {
 	Delivery            string               `json:"delivery"`
 	ObservationError    string               `json:"observation_error,omitempty"`
 	DeliveryStatus      string               `json:"delivery_status,omitempty"`
+	DeliveryID          string               `json:"delivery_id,omitempty"`
 	FilesExpired        bool                 `json:"files_expired,omitempty"`
 	RefusalCode         string               `json:"refusal_code,omitempty"`
 	RefusalReason       string               `json:"refusal_reason,omitempty"`

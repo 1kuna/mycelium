@@ -43,6 +43,8 @@ func waitCommand(ctx context.Context, args []string, out, errOut io.Writer) erro
 	f.SetOutput(errOut)
 	authority := installedClientFlags(f)
 	observerStatus := f.Bool("observer-status", false, "show private local completion-observer diagnostics")
+	observerArms := f.Bool("observer-arms", false, "list private local observer arms and their saved receipt states")
+	observerRetire := f.Bool("observer-retire", false, "retire one unlocked, settled terminal observer arm by snapshot ID")
 	observerDir := f.String("observer-dir", "", "private shared profile observer registry")
 	detached := f.Bool("detached", false, "continue after parent exit (explicit managed use only)")
 	receipt := f.String("receipt", "", "private profile receipt directory (managed detached observer)")
@@ -79,7 +81,12 @@ func waitCommand(ctx context.Context, args []string, out, errOut io.Writer) erro
 		}
 		return &exitError{2, err}
 	}
-	if *observerStatus {
+	if *observerArms || *observerRetire {
+		if *observerStatus || (*observerArms && *observerRetire) || (*observerArms && len(ids) != 0) || (*observerRetire && len(ids) != 1) || *receipt != "" || *detached {
+			return waitError(2, "usage: myce wait --observer-arms or myce wait --observer-retire <snapshot-id>")
+		}
+	}
+	if *observerStatus || *observerArms || *observerRetire {
 		root := *observerDir
 		if root == "" {
 			var err error
@@ -88,7 +95,14 @@ func waitCommand(ctx context.Context, args []string, out, errOut io.Writer) erro
 				return err
 			}
 		}
-		return observerStatusCommand(root, out)
+		switch {
+		case *observerArms:
+			return observerArmsCommand(root, out)
+		case *observerRetire:
+			return retireObserverArm(root, ids[0], out)
+		default:
+			return observerStatusCommand(root, out)
+		}
 	}
 	if !*detached {
 		var cancel context.CancelFunc

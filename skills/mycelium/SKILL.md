@@ -175,6 +175,9 @@ production stages you cannot submit yet.
   `--wait` and use the [T3 wake binding](t3-binding.md) or the receipt's
   `wake:` line, with one wait per batch
   ([waiting and observers](references/wait-and-status.md)).
+- **Observer cleanup:** inspect the receipt's arm before retiring a finished
+  worktree. Use [selective retirement](references/wait-and-status.md#retire-a-settled-observer-arm)
+  for an unlocked, settled arm in the shared registry.
 - **Holds:** read `myce status JOB_ID` once and follow `hold.next` or
   `finding.action`. Keep the job and its key through capacity, maintenance,
   preparation and recovery waits; a new submission only duplicates the work.
