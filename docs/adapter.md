@@ -27,14 +27,13 @@ tools fit, and Mycelium learns its coverage
 ([entries without targets](#entries-without-targets)). Production entries keep
 explicit targets (MY-19).
 
-A flat non-production native CPU entry or compatibility
-profile may instead set `portable: true` and omit targets when all member environments
-have selected immutable Pixi lock coverage. The main environment may use a
-named recipe or a project-carried `environment: {backend: pixi, lock_file: pixi.lock}`
-with `pixi.toml` alongside it. Mycelium derives candidates
-from those locks, supported runtimes and fresh inventory; see
-[managed CPU discovery](environments.md#cpu-tools-with-pixi). `portable: true`
-asserts the entire payload. Unknown coverage requires explicit verified targets.
+A flat non-production native CPU entry or compatibility profile can set
+`advanced: {portable: true}` and omit targets to derive candidates from frozen locks. Use
+a named managed recipe, a project Pixi lock with `pixi.toml`, or a project
+`uv.lock` with `pyproject.toml`. Each member needs declared lock coverage.
+See [CPU target discovery](environments.md#discover-cpu-targets-from-locks)
+for the lock declarations. `portable: true` asserts the entire payload.
+Unknown coverage requires explicit verified targets.
 Nonempty explicit targets always bind. Production widening still uses exact
 MY-19 acceptance through native variants/baselines or an explicit owner-accepted
 target list; automatic plain-command production discovery remains held.

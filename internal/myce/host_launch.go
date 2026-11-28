@@ -270,8 +270,13 @@ func (q *Queue) authorizeLaunchWithCustody(ctx context.Context, request workerLa
 			reject("preparation_custody")
 			return nil
 		}
+		target := allocationMachine(m, []string{p.Device})
 		if j := q.s.Jobs[p.Demand]; p.Kind == "environment" && j != nil && j.CommandDiscovery != nil {
-			target := allocationMachine(m, []string{p.Device})
+			// Device-less discovery offers from accelerator hosts use the CPU
+			// target that the planner used to derive the recipe key.
+			if m.Devices != nil && p.Device == "" {
+				target = cpuMachineView(m)
+			}
 			var allowed bool
 			if p.Started {
 				allowed = q.placementDemandAllowed(j, target)
@@ -288,7 +293,7 @@ func (q *Queue) authorizeLaunchWithCustody(ctx context.Context, request workerLa
 			}
 		}
 		if !p.Started {
-			if j := q.s.Jobs[p.Demand]; j != nil && q.productionAdmissionHold(j, allocationMachine(m, []string{p.Device})) != nil {
+			if j := q.s.Jobs[p.Demand]; j != nil && q.productionAdmissionHold(j, target) != nil {
 				reject("production_admission")
 				return nil
 			}
@@ -304,12 +309,12 @@ func (q *Queue) authorizeLaunchWithCustody(ctx context.Context, request workerLa
 				}
 			}
 		}
-		if !p.Started && !q.reservationAllows(q.s.Jobs[p.Demand], allocationMachine(m, []string{p.Device})) {
+		if !p.Started && !q.reservationAllows(q.s.Jobs[p.Demand], target) {
 			reject("reservation")
 			return nil
 		}
 		// A model-cache copy writes shared host storage, not the selected GPU.
-		if !p.Started && p.Kind != "copy" && p.Device != "" && q.deviceAdmissionBlocked(allocationMachine(m, []string{p.Device})) {
+		if !p.Started && p.Kind != "copy" && p.Device != "" && q.deviceAdmissionBlocked(target) {
 			reject("device_admission")
 			return nil
 		}

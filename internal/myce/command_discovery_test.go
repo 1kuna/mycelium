@@ -1,8 +1,11 @@
 package myce
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -140,14 +143,24 @@ func TestCommandDiscoveryFailureIsolationReplayAndChangedRecipe(t *testing.T) {
 }
 
 func TestCommandDiscoveryStartedPreparationSurvivesSuspicion(t *testing.T) {
+	t.Run("cpu", func(t *testing.T) {
+		testCommandDiscoveryStartedPreparationSurvivesSuspicion(t, cpuMachine("worker", "linux", "cpu", 8, 32))
+	})
+	t.Run("cpu_on_accelerator", func(t *testing.T) {
+		testCommandDiscoveryStartedPreparationSurvivesSuspicion(t, m3Machine())
+	})
+}
+
+func testCommandDiscoveryStartedPreparationSurvivesSuspicion(t *testing.T, m Machine) {
+	t.Helper()
 	q, clock := fixture(t)
 	discoveryCatalog(t, q, breadthRecipe("linux-64"))
-	m := cpuMachine("worker", "linux", "cpu", 8, 32)
 	m.EnvironmentBuilder = true
-	check(t, q, m, nil)
+	machineCheck(t, q, m)
 	j := submit(t, q, discoverySpec())
-	plan := check(t, q, m, nil).EnvironmentPlan
-	if len(plan) != 1 || plan[0].Launch == nil || plan[0].Launch.Demand != j.ID {
+	plan := machineCheck(t, q, m).EnvironmentPlan
+	if len(plan) != 1 || plan[0].Target == nil || plan[0].Target.Platform != "cpu" ||
+		plan[0].Launch == nil || plan[0].Launch.Demand != j.ID || plan[0].Launch.Device != "" {
 		t.Fatal("missing discovery preparation", plan)
 	}
 	launch := *plan[0].Launch
@@ -270,6 +283,48 @@ func projectDiscoveryEnvironment(platforms ...string) Environment {
 
 func TestCommandDiscoveryProjectPixiTargets(t *testing.T) {
 	fakeWorkerPixi(t, workerPixiVersion())
+	platforms := []string{"osx-arm64", "linux-64", "linux-aarch64"}
+	unknown := projectDiscoveryEnvironment(platforms...)
+	// Another lock environment cannot stand in for the missing default one.
+	unknown.Files = breadthRecipe(platforms...).Files
+	testCommandDiscoveryProjectTargets(t, projectDiscoveryEnvironment(platforms...), projectDiscoveryEnvironment(platforms[:2]...), unknown)
+}
+
+func TestCommandDiscoveryProjectUVTargets(t *testing.T) {
+	load := func(dir string) Environment {
+		t.Helper()
+		files := map[string][]byte{}
+		for _, name := range []string{"uv.lock", "pyproject.toml"} {
+			data, err := os.ReadFile(filepath.Join("testdata", "uv-discovery", dir, name))
+			if err != nil {
+				t.Fatal(err)
+			}
+			files[name] = data
+		}
+		return Environment{Backend: "uv", LockFile: "uv.lock", Python: "3.12", Platforms: []string{"cpu"}, Files: files}
+	}
+	full, limited := load("three-targets"), load("two-targets")
+	// Preserve the real uv resolution markers in every unknown case.
+	lock := string(full.Files["uv.lock"])
+	header, supported, _ := strings.Cut(lock, "supported-markers = [")
+	_, packages, _ := strings.Cut(supported, "]")
+	var unknowns []Environment
+	for _, evidence := range []string{
+		"",
+		`supported-markers = ["unterminated]`,
+		`supported-markers = [platform_machine == 'arm64' and sys_platform == 'darwin']`,
+		`supported-markers = ["platform_machine == 'arm64' and sys_platform == 'darwin' and python_version >= '3.12'"]`,
+		`supported-markers = ["platform_machine == 'aarch64' and sys_platform == 'darwin'"]`,
+	} {
+		unknown := full
+		unknown.Files = map[string][]byte{"uv.lock": []byte(header + evidence + packages), "pyproject.toml": full.Files["pyproject.toml"]}
+		unknowns = append(unknowns, unknown)
+	}
+	testCommandDiscoveryProjectTargets(t, full, limited, unknowns...)
+}
+
+func testCommandDiscoveryProjectTargets(t *testing.T, projectEnv, limitedEnv Environment, unknownEnvs ...Environment) {
+	t.Helper()
 	q, clock := fixture(t)
 	want := []ExecutionTarget{{"darwin", "arm64", "cpu"}, {"linux", "amd64", "cpu"}, {"linux", "arm64", "cpu"}}
 	outside := ExecutionTarget{"darwin", "amd64", "cpu"}
@@ -283,12 +338,18 @@ func TestCommandDiscoveryProjectPixiTargets(t *testing.T) {
 	}
 	platforms := []string{"linux-64", "linux-aarch64", "osx-arm64"}
 	discoveryCatalog(t, q, breadthRecipe(platforms...))
-	projectEnv := projectDiscoveryEnvironment(platforms...)
 	report := func(s Spec, expected []ExecutionTarget) ResolveReport {
 		t.Helper()
+		before, err := marshalQueueState(t, q)
+		if err != nil {
+			t.Fatal(err)
+		}
 		r, err := q.Resolve(ResolveRequest{Spec: s})
 		if err != nil || len(r.Targets) != 4 || len(r.Findings) != 0 {
 			t.Fatalf("resolve targets: %+v, findings: %+v, err: %v", r.Targets, r.Findings, err)
+		}
+		if after, err := marshalQueueState(t, q); err != nil || !bytes.Equal(before, after) {
+			t.Fatal("resolve mutated queue state", err)
 		}
 		for _, row := range r.Targets {
 			if row.Eligible != slices.Contains(expected, row.Target) {
@@ -315,43 +376,138 @@ func TestCommandDiscoveryProjectPixiTargets(t *testing.T) {
 		}
 	}
 	j := submit(t, q, s)
-	if j.CommandDiscovery == nil || !slices.Equal(j.CommandDiscovery.Targets, want) || len(j.Spec.Targets) != 0 || j.EnvironmentLock == nil || len(j.EnvironmentLock.SHA256["pixi.lock"]) != 64 {
+	if j.CommandDiscovery == nil || !slices.Equal(j.CommandDiscovery.Targets, want) || len(j.Spec.Targets) != 0 ||
+		j.EnvironmentLock == nil || j.EnvironmentLock.Backend != projectEnv.Backend || len(j.EnvironmentLock.SHA256) != len(projectEnv.Files) {
 		t.Fatalf("bad frozen discovery or lock: %+v, %+v", j.CommandDiscovery, j.EnvironmentLock)
+	}
+	q.mu.Lock()
+	stored := q.s.Jobs[j.ID]
+	frozen := stored.EnvironmentRecipes["cpu"]
+	persistedDiscovery := stored.CommandDiscovery
+	q.mu.Unlock()
+	if persistedDiscovery == nil || !slices.Equal(persistedDiscovery.Targets, want) {
+		t.Fatalf("queue did not retain discovery candidates: %+v", persistedDiscovery)
+	}
+	if frozen.FilesRef == nil || len(frozen.Files) != 0 {
+		t.Fatal("recipe was not frozen to the file store")
+	}
+	if err := q.files.hydrateFiles(&frozen.Files, frozen.FilesRef); err != nil {
+		t.Fatal(err)
+	}
+	for name, data := range projectEnv.Files {
+		if !bytes.Equal(frozen.Files[name], data) || j.EnvironmentLock.SHA256[name] != fmt.Sprintf("%x", sha256.Sum256(data)) {
+			t.Fatalf("frozen %s does not match submitted bytes", name)
+		}
+	}
+	if err := q.Cancel(j.ID); err != nil {
+		t.Fatal(err)
+	}
+	s.Environment = limitedEnv
+	r = report(s, want[:2])
+	if !slices.ContainsFunc(r.Targets, func(row ResolveTarget) bool {
+		return row.Target == want[2] && strings.Contains(row.Reason, "selected immutable lock")
+	}) {
+		t.Fatalf("resolve did not explain the restricted project lock: %+v", r.Targets)
+	}
+	j = submit(t, q, s)
+	if j.CommandDiscovery == nil || !slices.Equal(j.CommandDiscovery.Targets, want[:2]) {
+		t.Fatalf("bad restricted discovery: %+v", j.CommandDiscovery)
+	}
+	if reply := check(t, q, machines[want[2]], nil); len(reply.EnvironmentPlan) != 0 || reply.Job != nil {
+		t.Fatalf("uncovered target received preparation or execution: %+v", reply)
 	}
 	if err := q.Cancel(j.ID); err != nil {
 		t.Fatal(err)
 	}
 	s.Targets = []ExecutionTarget{want[1]}
 	report(s, s.Targets)
+	explicit := submit(t, q, s)
+	if explicit.CommandDiscovery != nil || !slices.Equal(explicit.Spec.Targets, s.Targets) {
+		t.Fatalf("explicit targets were reinterpreted: %+v", explicit.Spec.Targets)
+	}
+	if err := q.Cancel(explicit.ID); err != nil {
+		t.Fatal(err)
+	}
 	s.Targets = nil
+	if limitedEnv.Backend == "uv" {
+		s.Environment.Backend = ""
+		report(s, want[:2])
+		s.Portable = false
+		report(s, append(slices.Clone(want), outside))
+		ordinary := submit(t, q, s)
+		if ordinary.CommandDiscovery != nil {
+			t.Fatal("ordinary untargeted submission opted into uv discovery")
+		}
+		if err := q.Cancel(ordinary.ID); err != nil {
+			t.Fatal(err)
+		}
+		s.Portable = true
+	}
 
 	// A separately managed sidecar narrows the project's main lock.
+	s.Environment = projectEnv
 	s.Run.MemoryGB = 0.25
 	s.Run.Sidecars = []NativeSidecar{{Name: "helper", Environment: "tools", Command: []string{"helper"}, MemoryGB: 0.25}}
 	discoveryCatalog(t, q, breadthRecipe("linux-64", "linux-aarch64"))
 	report(s, want[1:])
-
-	// Another lock environment cannot stand in for the missing default one.
-	unknown := s
-	unknown.Environment.Files = breadthRecipe(platforms...).Files
-	r, err := q.Resolve(ResolveRequest{Spec: unknown})
-	if err != nil || len(r.Findings) != 1 || r.Findings[0].Field != "portable" || !strings.Contains(r.Findings[0].Problem, "unknown member lock coverage") {
-		t.Fatalf("unknown coverage: %+v, %v", r.Findings, err)
+	withSidecar := submit(t, q, s)
+	if withSidecar.CommandDiscovery == nil || !slices.Equal(withSidecar.CommandDiscovery.Targets, want[1:]) {
+		t.Fatalf("sidecar lock did not narrow submitted discovery: %+v", withSidecar.CommandDiscovery)
 	}
-	if _, err := q.Submit(unknown); err == nil || !strings.Contains(err.Error(), "declare explicit targets") {
-		t.Fatalf("unknown coverage did not require explicit targets: %v", err)
+	if reply := check(t, q, machines[want[0]], nil); reply.Job != nil || len(reply.EnvironmentPlan) != 0 {
+		t.Fatalf("target missing sidecar coverage received work: %+v", reply)
+	}
+	if err := q.Cancel(withSidecar.ID); err != nil {
+		t.Fatal(err)
 	}
 
+	for _, env := range unknownEnvs {
+		unknown := s
+		unknown.Environment = env
+		r, err := q.Resolve(ResolveRequest{Spec: unknown})
+		if err != nil || len(r.Findings) != 1 || r.Findings[0].Field != "portable" || !strings.Contains(r.Findings[0].Problem, "unknown member lock coverage") {
+			t.Fatalf("unknown coverage: %+v, %v", r.Findings, err)
+		}
+		if _, err := q.Submit(unknown); err == nil || !strings.Contains(err.Error(), "declare explicit targets") {
+			t.Fatalf("unknown coverage did not require explicit targets: %v", err)
+		}
+	}
+
+	// Ready target-specific environments still do not grant production parity.
+	ready := machines[want[1]]
+	for _, recipe := range commandEnvironmentRecipes(withSidecar, &ready) {
+		ready.Environments = append(ready.Environments, recipe.Key)
+	}
+	if len(ready.Environments) != 2 || !environmentReady(withSidecar, &ready) {
+		t.Fatal("fixture is missing member readiness")
+	}
+	check(t, q, ready, nil)
+	requiresParity := func(production Spec) {
+		t.Helper()
+		r := report(production, nil)
+		if !slices.ContainsFunc(r.Targets, func(row ResolveTarget) bool {
+			return row.Target == want[1] && strings.Contains(row.Reason, "MY-19")
+		}) {
+			t.Fatalf("production resolve lost parity reason: %+v", r.Targets)
+		}
+		if _, err := q.Submit(production); err == nil || !strings.Contains(err.Error(), "MY-19") {
+			t.Fatalf("production crossed the discovery parity boundary: %v", err)
+		}
+	}
 	s.Class, s.Priority = "production", ""
-	r = report(s, nil)
-	if !slices.ContainsFunc(r.Targets, func(row ResolveTarget) bool {
-		return row.Target == want[1] && strings.Contains(row.Reason, "MY-19")
-	}) {
-		t.Fatalf("production resolve lost parity reason: %+v", r.Targets)
+	requiresParity(s)
+
+	policy := q.PriorityPolicy()
+	policy.Policy.Tiers = []PriorityTier{
+		{Name: "production", Selectors: []string{"promoted/experiment", "*/production"}},
+		{Name: "experiment", Selectors: []string{"*/*"}},
 	}
-	if _, err := q.Submit(s); err == nil || !strings.Contains(err.Error(), "MY-19") {
-		t.Fatalf("production crossed the discovery parity boundary: %v", err)
+	if _, err := q.SetPriorityPolicy(policy.Revision, policy.Policy); err != nil {
+		t.Fatal(err)
 	}
+	promoted := s
+	promoted.Project, promoted.Class = "promoted", "experiment"
+	requiresParity(promoted)
 
 	s.Class = "experiment"
 	s.Run.MemoryGB, s.Run.Sidecars = 0, nil

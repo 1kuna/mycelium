@@ -30,8 +30,9 @@ func validateCommandDiscovery(s Spec) error {
 		return err
 	}
 	e := s.Environment
-	if !s.Needs.cpuOnly() || (e.Name == "" && (e.Backend != "pixi" || e.LockFile == "")) {
-		return errors.New("omitted-target portable discovery requires native CPU commands with a named managed environment or a Pixi lock_file, and known selected immutable lock coverage; otherwise declare explicit targets")
+	projectLock := e.LockFile != "" && (e.Backend == "pixi" || e.Backend == "uv" || e.Backend == "")
+	if !s.Needs.cpuOnly() || (e.Name == "" && !projectLock) {
+		return errors.New("omitted-target portable discovery requires native CPU commands with a named managed environment or a Pixi or uv project lock, and known selected immutable lock coverage; otherwise declare explicit targets")
 	}
 	return nil
 }
@@ -52,7 +53,7 @@ func deriveCommandDiscovery(s Spec, main map[string]EnvironmentRecipe, sidecars 
 	var targets []ExecutionTarget
 	for i, recipes := range sets {
 		r, ok := recipes["cpu"]
-		coverage := environmentLockCoverage(r, nil, "cpu")
+		coverage := commandDiscoveryLockCoverage(r)
 		if !ok || r.Key == "" || !strings.HasPrefix(coverage.State, "declared:") {
 			return nil, errors.New("portable discovery has unknown member lock coverage; use CPU member locks that declare their selected environment's targets, or declare explicit targets")
 		}

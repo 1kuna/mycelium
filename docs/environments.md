@@ -131,17 +131,27 @@ Add the usual `name`, `project`, `priority`, and `resumable` fields. This exampl
 can run only on CUDA despite `platform: any`, because `torch-cuda` has no other
 recipe. Status describes missing platform/environment capacity.
 
-## CPU tools with pixi
+## Discover CPU targets from locks
 
-Non-production native CPU commands can use `portable: true` with omitted targets
-and a named managed recipe or a project-carried Pixi lock. For a project lock,
-use `environment: {backend: pixi, lock_file: pixi.lock}` and keep `pixi.toml`
-alongside the lock. Coverage comes from the `default` environment in the project
-lock or the selected environment in a named recipe, intersected with every
-member environment, supported runtime and fresh worker inventory. `portable`
-asserts the entire payload, including native binaries, downloads and shell code;
-lock coverage alone proves dependencies only. Unknown uv/binary/installed-tool
-coverage needs explicit verified targets. Explicit lists always bind.
+Set `advanced: {portable: true}` and omit `targets` on a non-production native
+CPU command to discover candidates from a named managed environment or a
+project lock:
+
+- **Pixi.** Use `environment: {backend: pixi, lock_file: pixi.lock}` and keep
+  `pixi.toml` alongside it. Coverage comes from the `default` environment in a
+  project lock or the selected environment in a named recipe.
+- **uv.** Use `environment: {backend: uv, lock_file: uv.lock, python: "3.12", platforms: [cpu]}`
+  and keep `pyproject.toml` alongside the lock. Set `tool.uv.environments` to the
+  platforms you support and run `uv lock`. Mycelium reads the resulting
+  `supported-markers` when every marker pairs a single `sys_platform` with a
+  single `platform_machine` using equality and `and`. Resolution markers
+  partition dependencies and provide no supported-platform boundary.
+
+Mycelium intersects all member locks, including managed sidecars, and checks
+the supported runtime and fresh worker inventory. `portable` asserts the
+entire payload, including native binaries, downloads and shell code. Unknown
+lock coverage, including unsupported uv marker expressions, requires explicit
+verified targets. Explicit target lists always bind.
 
 Discovery preparation uses a cache identity containing the exact target and
 frozen recipe. A failed candidate is excluded without failing other useful
@@ -150,6 +160,8 @@ Read-only resolve/portability never builds or reserves. Plain-command automatic
 production discovery is held: use existing native variants and exact MY-19
 parity acceptance, or explicit owner-accepted targets. Neither a prepared cache
 nor a successful smoke check is semantic parity.
+
+## CPU tools with pixi
 
 A `cpu` recipe supports CPU work on Linux and Darwin, including the CPU target
 of a GPU host. Python (`requirements.txt` or `uv.lock`), pixi, and binary/build
