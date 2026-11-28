@@ -284,6 +284,9 @@ uses the declared NAS source even when an ordinary shared-input cache holds a co
 - For a failing or stalled queue call, consult [queue recovery](references/wait-and-status.md#slow-or-stalled-queue).
   Repeat safe reads or the same keyed write within the caller's budget. Keep
   permanent TLS, authority and integrity refusals with their original reason.
+  For a `client_rate_limited` 429, honor `Retry-After`. The response and queue log
+  include the route class, client kind, queued lock wait, learned lock baseline
+  and observations in flight at rejection.
 - For fleet startup, upgrade, containment migration or host-level recovery,
   give the installation owner the typed evidence and keep existing job IDs.
   A preflight refusal can leave a host `skipped` with `outcome: deferred` on

@@ -138,8 +138,9 @@ func TestJobGetVolumeRejectedObservations(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := []jobGetTotal{
-		{Kind: "cli", Version: "s073", Full: 101, Wait: 1, RateLimited: map[string]uint64{"job_wait": 1, "portability": 1, "page": 1}},
-		{Kind: "python", Version: "development", RateLimited: map[string]uint64{"inspection": 1}},
+		{Kind: "cli", Version: "s073", Full: 101, Wait: 1},
+		{Kind: "cli", Version: "unknown", RateLimited: map[string]uint64{"job_wait": 1, "portability": 1, "page": 1}},
+		{Kind: "python", Version: "unknown", RateLimited: map[string]uint64{"inspection": 1}},
 		{Kind: "unknown", Version: "unknown", RateLimited: map[string]uint64{"inspection": 1}},
 	}
 	gotJSON, _ := json.Marshal(totals)

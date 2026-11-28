@@ -32,6 +32,13 @@ type observationRead struct {
 	epoch       uint64
 }
 
+// Only finite labels and measurements are safe to publish with a refusal.
+type observationRefusal struct {
+	route, clientKind      string
+	lockWait, lockBaseline time.Duration
+	inFlight               int
+}
+
 func newObservationLimit(clock Clock, q *Queue) *observationLimit {
 	return &observationLimit{clock: clock, pressure: q.mu.enablePressure(clock),
 		index: q.waitIndex(), active: make(map[*observationRead]struct{}), costs: make(map[string]observationCost)}
@@ -134,7 +141,7 @@ func (l *observationLimit) acquire(r *http.Request) (func(), error) {
 	}
 	read := &observationRead{route: route, tier: tier, scope: observationScope(route), started: l.clock.Now()}
 	l.mu.Lock()
-	pressure, delay, epoch := l.pressure.measurement()
+	pressure := l.pressure.measurement()
 	var best *observationRead
 	for active := range l.active {
 		if best == nil || l.better(active, best) {
@@ -144,22 +151,31 @@ func (l *observationLimit) acquire(r *http.Request) (func(), error) {
 	// Under pressure permit a higher-value read through the in-flight frontier.
 	// Equal/lower-value reads wait for actual work to finish. With no observation
 	// in flight allow a probe: progress, not a fixed timer, restores admission.
-	if pressure && best != nil && !l.better(read, best) {
+	if pressure.busy && best != nil && !l.better(read, best) {
+		inFlight := len(l.active)
 		l.mu.Unlock()
 		// Retry-After is integer seconds; round the measured live wait up to
 		// the protocol's smallest positive unit, rather than a refill schedule.
-		return nil, &HTTPError{Status: 429, Code: "client_rate_limited", RetryAfter: max(time.Nanosecond, delay), Message: "fleet-wide control pressure; retry observation after Retry-After"}
+		return nil, &HTTPError{
+			Status: http.StatusTooManyRequests, Code: "client_rate_limited",
+			RetryAfter: max(time.Nanosecond, pressure.wait),
+			Message:    "fleet-wide control pressure; retry observation after Retry-After",
+			observation: &observationRefusal{
+				route: route, clientKind: jobGetClient(r.UserAgent()).Kind,
+				lockWait: pressure.wait, lockBaseline: pressure.baseline, inFlight: inFlight,
+			},
+		}
 	}
-	read.healthy = !pressure
-	read.epoch = epoch
+	read.healthy = !pressure.busy
+	read.epoch = pressure.epoch
 	l.active[read] = struct{}{}
 	l.mu.Unlock()
 	return func() {
 		l.mu.Lock()
 		defer l.mu.Unlock()
 		delete(l.active, read)
-		pressure, _, epoch := l.pressure.measurement()
-		if d := l.clock.Now().Sub(read.started); read.healthy && !pressure && read.epoch == epoch && d > 0 {
+		pressure := l.pressure.measurement()
+		if d := l.clock.Now().Sub(read.started); read.healthy && !pressure.busy && read.epoch == pressure.epoch && d > 0 {
 			cost := l.costs[route]
 			cost.samples++
 			cost.mean += (float64(d) - cost.mean) / float64(cost.samples)

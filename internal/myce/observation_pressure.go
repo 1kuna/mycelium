@@ -27,6 +27,12 @@ type queuePressure struct {
 
 type queuePressureWait struct{ contended bool }
 
+type queuePressureMeasurement struct {
+	busy           bool
+	wait, baseline time.Duration
+	epoch          uint64
+}
+
 func (p *queuePressure) wait() *queuePressureWait {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -67,7 +73,7 @@ func (p *queuePressure) release() {
 	}
 }
 
-func (p *queuePressure) measurement() (bool, time.Duration, uint64) {
+func (p *queuePressure) measurement() queuePressureMeasurement {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	var wait time.Duration
@@ -75,5 +81,8 @@ func (p *queuePressure) measurement() (bool, time.Duration, uint64) {
 	for _, started := range p.waiting {
 		wait = max(wait, now.Sub(started))
 	}
-	return p.samples != 0 && float64(wait) > p.baseline, wait, p.epoch
+	return queuePressureMeasurement{
+		busy: p.samples != 0 && float64(wait) > p.baseline,
+		wait: wait, baseline: time.Duration(p.baseline), epoch: p.epoch,
+	}
 }

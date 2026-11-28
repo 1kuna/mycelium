@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -228,16 +230,53 @@ func TestMachinesStatusDuringWriterPressure(t *testing.T) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 
+	var journal testLogBuffer
+	oldLog := log.Writer()
+	log.SetOutput(&journal)
+	defer log.SetOutput(oldLog)
 	read := func(query string, want int) *httptest.ResponseRecorder {
 		t.Helper()
 		ctx, cancel := context.WithTimeout(context.Background(), testWaitTimeout)
 		defer cancel()
 		r := httptest.NewRequestWithContext(ctx, "GET", "/api/status"+query, nil)
 		r.Header.Set("Authorization", "Bearer fixture")
+		r.Header.Set("User-Agent", "myce/fixture")
+		before := len(journal.String())
 		w := httptest.NewRecorder()
 		handler.ServeHTTP(w, r)
 		if w.Code != want {
 			t.Fatalf("status%s: got HTTP %d, want %d", query, w.Code, want)
+		}
+		if want == http.StatusTooManyRequests {
+			var body map[string]any
+			if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+				t.Fatal("invalid 429 JSON", err)
+			}
+			logged := journal.String()[before:]
+			if body["code"] != "client_rate_limited" || w.Header().Get("Retry-After") != "1" {
+				t.Error("429 changed the retry contract")
+			}
+			for key, value := range map[string]any{
+				"route":                  "status",
+				"client_kind":            "cli",
+				"lock_wait_ns":           float64(1000001),
+				"lock_baseline_ns":       float64(1000000),
+				"observations_in_flight": float64(1),
+			} {
+				if body[key] != value {
+					t.Errorf("429 body has wrong %s", key)
+				}
+			}
+			const rejection = "API rejection status=429 code=client_rate_limited"
+			const attribution = " route=status client_kind=cli lock_wait_ns=1000001 lock_baseline_ns=1000000 observations_in_flight=1\n"
+			if strings.Count(logged, rejection) != 1 || !strings.Contains(logged, rejection+attribution) {
+				t.Error("expected one rejection log with its full attribution")
+			}
+			for _, private := range []string{"Bearer", "fixture", "query-fixture"} {
+				if strings.Contains(logged, private) || strings.Contains(w.Body.String(), private) {
+					t.Error("private request data escaped")
+				}
+			}
 		}
 		return w
 	}
@@ -248,7 +287,7 @@ func TestMachinesStatusDuringWriterPressure(t *testing.T) {
 		t.Fatalf("committed machine missing: %v, %s", err, w.Body)
 	}
 	read("?detail=full", http.StatusOK)
-	read("?sections=machines&jobs=all", http.StatusTooManyRequests)
+	read("?sections=machines&jobs=all&secret=query-fixture", http.StatusTooManyRequests)
 
 	previous := q.publishedReads.Swap(nil)
 	defer q.publishedReads.Store(previous)
