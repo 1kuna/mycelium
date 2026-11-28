@@ -77,6 +77,9 @@ type sharedQueueMember struct {
 	fileSetup sync.Mutex // One outstanding setup even if the mount hangs across turns.
 	mu        sync.Mutex // Protects local handler admission, never held for I/O.
 	leader    *sharedQueueLeader
+	// Fixtures join turn work after Run returns, before removing its roots.
+	// Production retirement never waits on work that a hung mount can block.
+	turnWork sync.WaitGroup
 }
 
 type sharedQueueLeader struct {
@@ -416,10 +419,10 @@ func (m *sharedQueueMember) promote(ctx context.Context, turn sharedQueueTurn) s
 	m.mu.Lock()
 	m.leader = l
 	m.mu.Unlock()
-	go m.prepareStorage(tickCtx, q)
-	go m.compact(tickCtx, writer)
+	m.turnWork.Go(func() { m.prepareStorage(tickCtx, q) })
+	m.turnWork.Go(func() { m.compact(tickCtx, writer) })
 	// Best effort: every publication registers again before it checks (#2148).
-	go func() { _ = q.registerDeliveryDestinations() }()
+	m.turnWork.Go(func() { _ = q.registerDeliveryDestinations() })
 	go func() {
 		defer close(l.tickDone)
 		// The same maintenance loop as a single queue. A failed tick ends
@@ -542,6 +545,9 @@ func (m *sharedQueueMember) prepareStorageOnce(ctx context.Context, q *Queue) *F
 // Health sampling stays independent of both turn renewal and bulk
 // maintenance. A stuck reclaim or delivery cannot hide a backing-store fault.
 func (m *sharedQueueMember) watchStorage(ctx context.Context, q *Queue, store *FileStore) {
+	// The observation budget can return while the probe still owns a write.
+	// Join it here so the storage worker's lifetime includes that write.
+	defer q.healthStoreProbe.waitPending()
 	tick := time.NewTicker(m.cfg.interval)
 	defer tick.Stop()
 	for {
@@ -577,11 +583,11 @@ func (m *sharedQueueMember) retire() {
 	// Drop authority before waiting for old file handlers or maintenance.
 	// A kernel-blocked mount must not prevent a new turn on this member.
 	m.release(l.writer.turn)
-	go func() {
+	m.turnWork.Go(func() {
 		<-l.tickDone
 		l.requests.Wait()
 		_ = l.queue.Close()
-	}()
+	})
 
 	m.readCursor()
 }
