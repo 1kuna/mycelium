@@ -101,6 +101,12 @@ func BenchmarkLaunchWaitingScale(b *testing.B) {
 func runLaunchWorkload(t *testing.T, q *Queue, workers []Machine) []string {
 	t.Helper()
 	clock := q.clock.(*fakeClock)
+	advance := func(d time.Duration) {
+		// The replay advances through idle control time. A background writer
+		// holding the mutex would subtract that interval from the loss clock.
+		drainAdmissionWait(t, q)
+		clock.Advance(d)
+	}
 	type held struct {
 		execution Execution
 		session   string
@@ -163,14 +169,14 @@ func runLaunchWorkload(t *testing.T, q *Queue, workers []Machine) []string {
 	}
 	start := func(round, i int, pending []HostLaunch) {
 		for _, l := range pending {
-			clock.Advance(150 * time.Millisecond)
+			advance(150 * time.Millisecond)
 			err := launch(l)
 			note("r%d w%d launch %s/%s %s", round, i, l.Key, l.Attempt, outcome(err))
 			if err != nil {
 				delete(holding[i], l.Key)
 				continue
 			}
-			clock.Advance(50 * time.Millisecond)
+			advance(50 * time.Millisecond)
 			h := holding[i][l.Key]
 			err = q.Started(Result{Machine: l.Machine, Session: l.Session, Execution: h.execution})
 			note("r%d w%d started %s/%s %s", round, i, l.Key, l.Attempt, outcome(err))
@@ -276,7 +282,7 @@ func runLaunchWorkload(t *testing.T, q *Queue, workers []Machine) []string {
 		if quiet != nil {
 			break
 		}
-		clock.Advance(time.Second)
+		advance(time.Second)
 		tick(round)
 		pending := make([][]HostLaunch, len(workers))
 		for i := range workers {
@@ -315,12 +321,12 @@ func runLaunchWorkload(t *testing.T, q *Queue, workers []Machine) []string {
 	note("loss timeout %s", timeout)
 	lost := contact[4].Add(timeout)
 	for clock.Now().Add(time.Second).Before(lost.Add(-100 * time.Millisecond)) {
-		clock.Advance(time.Second)
+		advance(time.Second)
 		for i := range 4 {
 			checkin(99, i)
 		}
 	}
-	clock.Advance(lost.Sub(clock.Now()) + 50*time.Millisecond)
+	advance(lost.Sub(clock.Now()) + 50*time.Millisecond)
 	if quiet == nil {
 		t.Logf("%s", strings.Join(transcript, "\n"))
 		t.Fatal("worker 4 had no offer to launch late")
