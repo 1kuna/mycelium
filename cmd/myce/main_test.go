@@ -355,91 +355,210 @@ func readLogs(t *testing.T, ctx context.Context, c myce.Client, id string) strin
 }
 
 func TestDevModelEndToEnd(t *testing.T) {
-	dir := currentTestStateRoot(t)
-	binary := devTestBinary(t)
-	// Model loading and idle release still run for real; only check-ins are faster.
-	cmd := exec.Command(binary, "dev", "--heartbeat", "50ms", "--environment-cache-bytes", "1073741824", "--listen", "127.0.0.1:0", "--db", filepath.Join(dir, "db"), "--checkpoints", filepath.Join(dir, "checkpoints"), "--workers", "1", "--model-idle", "1s")
-	cmd.Env = append(os.Environ(), "MYCE_TOKEN=model-test-token")
-	stdout, e := cmd.StdoutPipe()
-	if e != nil {
-		t.Fatal(e)
-	}
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	if e = cmd.Start(); e != nil {
-		t.Fatal(e)
-	}
-	done := make(chan error, 1)
-	go func() { done <- cmd.Wait() }()
-	t.Cleanup(func() {
-		_ = cmd.Process.Signal(os.Interrupt)
-		select {
-		case e := <-done:
-			if e != nil {
-				t.Errorf("dev: %v %s", e, stderr.String())
-			}
-		case <-time.After(devTestTimeout):
-			_ = cmd.Process.Kill()
-			<-done
-			t.Error("dev shutdown timeout")
-		}
-	})
-	lines := make(chan string, 1)
-	go func() { s := bufio.NewScanner(stdout); s.Scan(); lines <- s.Text() }()
-	var url string
-	select {
-	case line := <-lines:
-		parts := strings.Fields(line)
-		if len(parts) < 3 {
-			t.Fatalf("startup %q", line)
-		}
-		url = parts[2]
-	case <-time.After(devTestTimeout):
-		t.Fatal("dev startup timeout")
-	}
+	c := startDevModelFixture(t, currentTestStateRoot(t))
 	ctx, cancel := context.WithTimeout(context.Background(), devTestTimeout)
 	defer cancel()
-	c := myce.Client{URL: url, Token: "model-test-token", HTTP: &http.Client{Timeout: devTestTimeout}}
-	call := func() {
-		req, _ := http.NewRequestWithContext(ctx, "POST", url+"/v1/chat/completions", strings.NewReader(`{"model":"dev-model","messages":[{"role":"user","content":"hello"}]}`))
-		req.Header.Set("Authorization", "Bearer model-test-token")
-		req.Header.Set("X-Myce-Project", "test")
-		req.Header.Set("X-Myce-Priority", "production")
-		res, e := http.DefaultClient.Do(req)
-		if e != nil {
-			t.Fatal(e)
-		}
-		data, _ := io.ReadAll(res.Body)
-		res.Body.Close()
-		if res.StatusCode != 200 || !strings.Contains(string(data), "fake answer") {
-			t.Fatalf("call: %d %s", res.StatusCode, data)
+	call := func(phase string) {
+		status, body, err := callDevModelFixture(ctx, c)
+		if err != nil || status != http.StatusOK || !strings.Contains(string(body), "fake answer") {
+			t.Fatalf("%s: %s", phase, devModelFixtureDiagnostic(t.Context(), c, status, body, err))
 		}
 	}
 	var s myce.Snapshot
-	if e = c.Call(ctx, "GET", "/api/status", nil, &s); e != nil {
+	if e := c.Call(ctx, "GET", "/api/status", nil, &s); e != nil {
 		t.Fatal(e)
 	}
 	if len(s.LoadedModels) != 0 {
 		t.Fatal("model was already loaded")
 	}
-	call()
-	if e = c.Call(ctx, "GET", "/api/status", nil, &s); e != nil {
+	call("first model call")
+	if e := c.Call(ctx, "GET", "/api/status", nil, &s); e != nil {
 		t.Fatal(e)
 	}
 	// A successful answer requires a ready engine. Do not race its one-second
 	// idle expiry with a second HTTP request; exact ready/idle status is covered
 	// by TestModelReadyIdleReloadStatusFakeClock.
 	wait(t, ctx, func() bool {
-		if e = c.Call(ctx, "GET", "/api/status", nil, &s); e != nil {
+		if e := c.Call(ctx, "GET", "/api/status", nil, &s); e != nil {
 			t.Fatal(e)
 		}
 		return len(s.LoadedModels) == 0
 	})
-	call()
-	if e = c.Call(ctx, "GET", "/api/status", nil, &s); e != nil {
+	call("model call after idle unload")
+	if e := c.Call(ctx, "GET", "/api/status", nil, &s); e != nil {
 		t.Fatal(e)
 	}
 	// The previous unloaded status followed by another successful answer proves
 	// the real CLI worker reloaded; no transient post-call status window needed.
 	t.Log("real myce dev: unloaded model loaded on first OpenAI call, answered, unloaded after idle, and loaded again for second call")
+}
+
+func TestDevModelEndToEndLoadDiagnostic(t *testing.T) {
+	dir := currentTestStateRoot(t)
+	const marker = "private-fixture-model-path"
+	// Force the real worker's fake model load to fail when preparation
+	// opens the deliberately absent weights. The worker's raw error
+	// contains the private path. The test diagnostic uses the safe status report.
+	model := filepath.Join(dir, marker)
+	config := filepath.Join(dir, "models.yaml")
+	catalog := fmt.Sprintf("models:\n- name: dev-model\n  engine: fake\n  path: %q\n  memory_gb: 1\n  platforms: [fake]\n  size_bytes: 1\n  sha256: %q\n", model, strings.Repeat("0", 64))
+	if err := os.WriteFile(config, []byte(catalog), 0600); err != nil {
+		t.Fatal(err)
+	}
+	c := startDevModelFixture(t, dir, "--model-config", config)
+	ctx, cancel := context.WithTimeout(t.Context(), devTestTimeout)
+	defer cancel()
+	status, body, err := callDevModelFixture(ctx, c)
+	diagnostic := devModelFixtureDiagnostic(ctx, c, status, body, err)
+	// The queue can retire a failed slot by the time status is read. The
+	// call outcome and the worker's copy report survive that boundary.
+	for _, want := range []string{"HTTP 503", "queue rejected the pending call: model load failed", "worker model server advertised=true", "preparation copy=paused", "model copy failed"} {
+		if !strings.Contains(diagnostic, want) {
+			t.Fatalf("model load diagnostic missing %q: %s", want, diagnostic)
+		}
+	}
+	for _, private := range []string{dir, marker, c.Token} {
+		if strings.Contains(diagnostic, private) {
+			t.Fatal("model load diagnostic disclosed private fixture data")
+		}
+	}
+}
+
+func startDevModelFixture(t *testing.T, dir string, extra ...string) myce.Client {
+	t.Helper()
+	const token = "model-test-token"
+	// Model loading and idle release still run for real; only check-ins are faster.
+	args := []string{"dev", "--heartbeat", "50ms", "--environment-cache-bytes", "1073741824", "--listen", "127.0.0.1:0", "--db", filepath.Join(dir, "db"), "--checkpoints", filepath.Join(dir, "checkpoints"), "--workers", "1", "--model-idle", "1s"}
+	cmd := exec.Command(devTestBinary(t), append(args, extra...)...)
+	cmd.Env = append(os.Environ(), "MYCE_TOKEN="+token)
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal("dev model startup pipe:", err)
+	}
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		t.Fatal("dev model startup:", sanitizeSmokeEvidence(err.Error(), dir, token))
+	}
+	lines := make(chan string, 1)
+	drained := make(chan struct{})
+	go func() {
+		defer close(drained)
+		scan := bufio.NewScanner(stdout)
+		scan.Scan()
+		lines <- scan.Text()
+		_, _ = io.Copy(io.Discard, stdout)
+	}()
+	done := make(chan error, 1)
+	go func() {
+		<-drained
+		done <- cmd.Wait()
+	}()
+	t.Cleanup(func() {
+		_ = cmd.Process.Signal(os.Interrupt)
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Errorf("dev model process: %v", err)
+			}
+		case <-time.After(devTestTimeout):
+			_ = cmd.Process.Kill()
+			<-done
+			t.Error("dev model shutdown timeout")
+		}
+		if t.Failed() {
+			// Extract fixed event outcomes to keep paths, credentials, and
+			// arbitrary upstream errors out of the failure log.
+			for _, line := range strings.Split(stderr.String(), "\n") {
+				if strings.Contains(line, "event=slow_launch_authorization path=/api/workers/launch ") {
+					switch {
+					case strings.HasSuffix(line, " ok=true"):
+						t.Log("sampled worker launch authorization: accepted")
+					case strings.HasSuffix(line, " ok=false"):
+						t.Log("sampled worker launch authorization: refused")
+					}
+				}
+				if strings.Contains(line, "worker model server: ") {
+					t.Log("worker model server reported a startup or serving error")
+				}
+			}
+		}
+	})
+	select {
+	case line := <-lines:
+		parts := strings.Fields(line)
+		if len(parts) < 3 || !strings.HasPrefix(line, "Mycelium dev: http://127.0.0.1:") {
+			t.Fatal("dev model startup: missing loopback queue announcement")
+		}
+		return myce.Client{URL: parts[2], Token: token, HTTP: &http.Client{Timeout: devTestTimeout}}
+	case <-time.After(devTestTimeout):
+		t.Fatal("dev model startup timeout")
+	}
+	return myce.Client{}
+}
+
+func callDevModelFixture(ctx context.Context, c myce.Client) (int, []byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.URL+"/v1/chat/completions", strings.NewReader(`{"model":"dev-model","messages":[{"role":"user","content":"hello"}]}`))
+	if err != nil {
+		return 0, nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+c.Token)
+	req.Header.Set("X-Myce-Project", "test")
+	req.Header.Set("X-Myce-Priority", "production")
+	res, err := c.HTTP.Do(req)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer res.Body.Close()
+	body, err := io.ReadAll(res.Body)
+	return res.StatusCode, body, err
+}
+
+func devModelFixtureDiagnostic(ctx context.Context, c myce.Client, status int, body []byte, callErr error) string {
+	var diagnostic strings.Builder
+	var problem struct {
+		Error struct{ Message string }
+	}
+	_ = json.Unmarshal(body, &problem)
+	fmt.Fprintf(&diagnostic, "HTTP %d", status)
+	switch {
+	case callErr != nil:
+		fmt.Fprintf(&diagnostic, " call transport/body error (%T)", callErr)
+	case problem.Error.Message == "model load failed":
+		diagnostic.WriteString(" queue rejected the pending call: model load failed")
+	case problem.Error.Message == "model call failed", problem.Error.Message == "model call failed; retry unavailable or exhausted",
+		problem.Error.Message == "upstream model request failed", problem.Error.Message == "maximum model wait exceeded":
+		fmt.Fprintf(&diagnostic, " %s", problem.Error.Message)
+	default:
+		diagnostic.WriteString(" unexpected call response")
+	}
+	// A short, fresh context gives the status read time even after the call
+	// times out and bounds the delay if the queue is unresponsive.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+	defer cancel()
+	var s myce.Snapshot
+	if err := c.Call(ctx, "GET", "/api/status?detail=full&sections=machines", nil, &s); err != nil {
+		fmt.Fprintf(&diagnostic, "; queue model status unavailable (%T)", err)
+		return diagnostic.String()
+	}
+	if len(s.LoadedModels) == 0 {
+		diagnostic.WriteString("; no queue model slot")
+	}
+	for _, model := range s.LoadedModels {
+		if model.Model == "dev-model" {
+			fmt.Fprintf(&diagnostic, "; queue slot=%s in_flight=%d runtime_failed=%t error=%q", model.State, model.InFlight, model.RuntimeFailed, model.Error)
+		}
+	}
+	if len(s.Machines) == 0 {
+		diagnostic.WriteString("; no worker check-in")
+	}
+	for _, worker := range s.Machines {
+		fmt.Fprintf(&diagnostic, "; worker model server advertised=%t gone=%t", worker.ModelURL != "", worker.Gone)
+		for _, report := range worker.CopyReports {
+			if report.Model == "dev-model" {
+				fmt.Fprintf(&diagnostic, "; preparation copy=%s bytes=%d/%d error=%q", report.State, report.Bytes, report.Total, report.Error)
+			}
+		}
+	}
+	return diagnostic.String()
 }
