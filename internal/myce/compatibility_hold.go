@@ -14,6 +14,39 @@ const (
 	darwinToolsAction   = "qualify the required SDK on a Darwin target"
 )
 
+type darwinDeveloperToolIssue string
+
+const (
+	darwinCommandLineTools          darwinDeveloperToolIssue = "command_line_tools_only"
+	darwinInvalidDeveloperDirectory darwinDeveloperToolIssue = "invalid_developer_directory"
+	darwinToolInstallationOwner                              = "installation owner"
+	darwinToolInstallationAction                             = "install or select full Xcode with the required SDK, rerun the exact local native check, then refresh the worker's inventory and qualification report"
+)
+
+func (e darwinDeveloperToolIssue) reason() string {
+	switch e {
+	case darwinCommandLineTools:
+		return "the worker selected Command Line Tools; xcodebuild requires full Xcode"
+	case darwinInvalidDeveloperDirectory:
+		return "the worker's selected Xcode developer directory is missing or invalid"
+	default:
+		return ""
+	}
+}
+
+// Use the check's frozen recipe to look up the same inventory that gates
+// launch. A native PATH observation explains the host toolchain only.
+func darwinQualificationTools(candidate *Job, m *Machine) (reason, observed string) {
+	if machineTarget(m).OS != "darwin" || !slices.Contains(candidate.Spec.Needs.Tools, "xcodebuild") {
+		return "", ""
+	}
+	probe := nativeQualificationProbe(candidate)
+	if !slices.Contains(missingTools(&probe, m), "xcodebuild") {
+		return "", ""
+	}
+	return "tools_missing: the worker does not report usable xcodebuild", m.DarwinDeveloperTools.reason()
+}
+
 // The existing hold reason reaches resolve, job receipts and compact status,
 // including their JSON views. Keep the source with the one next action there.
 func holdSource(h *Hold, source string) *Hold {

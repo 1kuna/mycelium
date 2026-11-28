@@ -1991,6 +1991,9 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 		return Reply{}, err
 	}
 	c.Machine.ToolInventory, c.Machine.toolInventory = nil, nil
+	if machineTarget(&c.Machine).OS != "darwin" || c.Machine.DarwinDeveloperTools.reason() == "" {
+		c.Machine.DarwinDeveloperTools = ""
+	}
 	c = receivedDeviceTelemetry(c, q.clock.Now())
 	preparedMachine := cloneMachine(&c.Machine)
 	preparedMachine.EphemeralRefusal = c.ephemeralRefusal

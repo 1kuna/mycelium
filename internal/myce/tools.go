@@ -67,12 +67,6 @@ func toolMissingError(host string, missing []string) error {
 	return &runtimeError{diagnostic: RuntimeCause{Operation: "launch", Class: "tools_missing", Host: host, MissingTools: missing}}
 }
 
-func executableTools(path string) []string {
-	env := jobBaseEnvironment()
-	env["PATH"] = path
-	return environmentTools(env)
-}
-
 // Presence is insufficient for launcher shims: Apple's xcodebuild remains
 // executable under Command Line Tools even though it cannot run a build.
 // Probe only worker-owned inventory environments. Authored run.env/PATH must
@@ -83,10 +77,10 @@ var toolUsabilityProbes = map[string][]string{
 	"xcrun":      {"--version"},
 }
 
-func usableExecutable(tool, path string, env map[string]string) bool {
+func usableExecutable(tool, path string, env map[string]string) (bool, darwinDeveloperToolIssue) {
 	args, probe := toolUsabilityProbes[tool]
 	if !probe {
-		return true
+		return true, ""
 	}
 	// A broken tool must not stall worker registration or attempt preparation.
 	// These version queries do no build work; a hung query is not usable.
@@ -95,11 +89,38 @@ func usableExecutable(tool, path string, env map[string]string) bool {
 	cmd := exec.CommandContext(ctx, path, args...)
 	cmd.Env = environmentList(env) // Never inherit the worker's fleet credentials.
 	cmd.WaitDelay = time.Second
-	return cmd.Run() == nil
+	var stderr boundedTail
+	if tool == "xcodebuild" {
+		stderr.limit = 1024
+		cmd.Stderr = &stderr
+	}
+	err := cmd.Run()
+	if exit, ok := err.(*exec.ExitError); tool == "xcodebuild" && ok && exit.ExitCode() > 0 && ctx.Err() == nil {
+		return false, xcodeDeveloperToolIssue(string(stderr.data))
+	}
+	return err == nil, ""
 }
 
-func environmentTools(env map[string]string) []string {
+// Map known Apple launcher errors to fixed evidence. The selected directory
+// and every other part of stderr stay on the worker, even in status JSON.
+func xcodeDeveloperToolIssue(stderr string) darwinDeveloperToolIssue {
+	for line := range strings.SplitSeq(stderr, "\n") {
+		line = strings.TrimSpace(line)
+		switch {
+		case strings.HasPrefix(line, "xcode-select: error: tool 'xcodebuild' requires Xcode, but active developer directory ") &&
+			strings.HasSuffix(line, " is a command line tools instance"):
+			return darwinCommandLineTools
+		case strings.HasPrefix(line, "xcode-select: error: invalid developer directory "),
+			strings.HasPrefix(line, "xcrun: error: invalid DEVELOPER_DIR path "):
+			return darwinInvalidDeveloperDirectory
+		}
+	}
+	return ""
+}
+
+func environmentTools(env map[string]string) ([]string, darwinDeveloperToolIssue) {
 	var names []string
+	var xcodeIssue darwinDeveloperToolIssue
 	seen := map[string]bool{}
 	for _, dir := range filepath.SplitList(env["PATH"]) {
 		// Relative PATH entries depend on the eventual job workdir and cannot be
@@ -117,14 +138,18 @@ func environmentTools(env map[string]string) []string {
 				// The first executable wins PATH resolution, even when its probe
 				// fails. A healthy later executable cannot hide a broken shim.
 				seen[entry.Name()] = true
-				if usableExecutable(entry.Name(), filepath.Join(dir, entry.Name()), env) {
+				usable, issue := usableExecutable(entry.Name(), filepath.Join(dir, entry.Name()), env)
+				if usable {
 					names = append(names, entry.Name())
+				}
+				if entry.Name() == "xcodebuild" {
+					xcodeIssue = issue
 				}
 			}
 		}
 	}
 	slices.Sort(names)
-	return slices.Compact(names)
+	return slices.Compact(names), xcodeIssue
 }
 func missingExecutableTools(tools []string, path string) []string {
 	if len(tools) == 0 {
@@ -156,7 +181,7 @@ func preparedToolInventory(cache map[string][]string, ready []string, root strin
 		if !ok {
 			env := jobBaseEnvironment()
 			bindEnvironment(env, filepath.Join(root, key))
-			names = environmentTools(env)
+			names, _ = environmentTools(env)
 			cache[key] = names
 		}
 		out[key] = names

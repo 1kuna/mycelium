@@ -71,6 +71,8 @@ Resolve checks top-level `after` edges against accepted producer outputs, and su
 Close every gap your software could reasonably cover before you submit.
 [Read the portability report](references/portability.md#read-the-portability-report)
 explains each field.
+For native qualification blockers, follow the owner and action in
+[the hold](references/waiting.md#coverage-versus-capacity).
 
 ## Fix one-kind jobs
 

@@ -678,6 +678,9 @@ type Machine struct {
 	HygieneCollection *WorkerHygieneCollection `json:"hygiene_collection,omitempty"`
 	HostHealth        *HostHealth              `json:"host_health,omitempty"`
 	toolInventory     *toolInventory           // Immutable queue-owned inventory; never serialized.
+	// DarwinDeveloperTools is the worker-owned native PATH probe's fixed diagnostic.
+	DarwinDeveloperTools darwinDeveloperToolIssue `json:"darwin_developer_tools,omitempty"`
+
 	// ToolInventory maps the native PATH (empty key) and prepared environment keys to executable names.
 	ToolInventory          map[string][]string    `json:"tool_inventory,omitempty"`
 	OutputDestinationIDs   []string               `json:"output_destination_ids,omitempty"`

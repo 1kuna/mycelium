@@ -38,12 +38,19 @@ the JSON `qualification` field. Resolve creates no demand. Submit without
 `require_target` when a target can qualify through submission. Keep
 `require_target` for work that needs a qualified target at submission. Status
 names the next check-in when the queue can offer the check, then the exact
-check and its hold once the worker submits it. A failed check fails the job
-with its action. When a recorded priority stop, maintenance, or validation
+check and its hold once the worker submits it. A terminal check verdict can
+fail the dependent job with a repair action. When a recorded priority stop, maintenance, or validation
 reservation interrupts a check before main-command authorization, the queue
 keeps qualification pending and retries after exact release and restored
 eligibility. Keep the original submission key. An explicit cancellation ends
-the check and requires an explicit check to resume qualification.
+the check and requires an explicit check to resume qualification. If a Darwin
+worker reports Command Line Tools or an invalid Xcode developer directory,
+status shows the tool blocker alongside the retained check verdict. The
+installation owner selects full Xcode with the required SDK and reruns the
+exact local native check, for example
+`myce extension check --gpu cpu --digest SHA256 NAME@VERSION`. Then refresh
+the worker so it reports both the tool inventory and the passing check. The
+missing tool keeps the original job queued while the worker is repaired.
 `production_parity` or `production_parity_kind` (formerly
 `production_parity_hosts`) needs reference-output evidence on a machine of a
 kind that can run it, then `myce parity add`. Detailed status also explains a

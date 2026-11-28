@@ -17,6 +17,13 @@ type ExtensionQualificationPlan struct {
 	Report  ExtensionReport `json:"report"`
 }
 
+func nativeQualificationProbe(candidate *Job) Job {
+	probe := *candidate
+	probe.Spec.ExtensionCheck = &ExtensionCheckRequest{Work: candidate.Spec.workType()}
+	probe.Spec.FanOut, probe.FanOut = nil, nil
+	return probe
+}
+
 func automaticExtensionCheck(j *Job) *ExtensionReport {
 	if j.Spec.ExtensionCheck == nil {
 		return nil
@@ -135,6 +142,9 @@ func (q *Queue) qualificationReportInputs() map[string]*submissionRecord {
 				if j.State == "cancelled" {
 					proof.Reason = j.Reason
 				}
+				if j.ExecutionCause != nil && j.ExecutionCause.Class == "command_exit" {
+					proof.ExecutionCause = &RuntimeCause{Class: "command_exit"}
+				}
 				if q.automaticCheckRetryable(m.ID, r) {
 					proof.ExecutionEvidence = safeExecutionEvidence(j.ExecutionEvidence, j.Attempt)
 					if c := j.ExecutionCause; c != nil {
@@ -178,12 +188,17 @@ func (q *Queue) qualificationCheckFailure(machine string, r ExtensionReport) *Na
 	if check := automaticExtensionCheck(j); check == nil || extensionReportIdentity(*check) != extensionReportIdentity(r) {
 		return nil
 	}
+	failure := NativeCheckFailure{JobID: j.ID, Attempt: j.Attempt}
 	for _, f := range j.NativeCheckFailures {
 		if f.JobID == j.ID && f.Attempt == j.Attempt {
-			return &f
+			failure = f
+			break
 		}
 	}
-	return &NativeCheckFailure{JobID: j.ID, Attempt: j.Attempt}
+	if failure.Code == "" && j.ExecutionCause != nil && j.ExecutionCause.Class == "command_exit" {
+		failure.Code = "command_exit"
+	}
+	return &failure
 }
 
 // The base key, or a successor whose every predecessor has no native verdict.
@@ -698,9 +713,7 @@ func (q *Queue) qualificationDeadEnd(j *Job, e Extension, m, owner *Machine) (st
 	// Compare permanent capacity, never another job's current reservations.
 	if m.CapabilityProfile.LogicalCPUs > 0 && m.CapabilityProfile.SystemMemoryBytes > 0 && inventoryWaitingReason(m) == "" && m.MemoryError == "" {
 		capacity := q.qualificationCapacity(m)
-		probe := *j
-		probe.Spec.ExtensionCheck = &ExtensionCheckRequest{Work: work}
-		probe.Spec.FanOut, probe.FanOut = nil, nil
+		probe := nativeQualificationProbe(j)
 		capable := false
 		for _, candidate := range q.memoryCandidates(&probe, &capacity) {
 			if cpuFits(candidate, &capacity) && hostFits(&capacity, candidate.Spec.Needs.MemoryGB, candidate.Spec.Needs.HostMemoryGB) && candidate.Spec.Needs.MemoryGB <= capacity.TotalMemoryGB {
@@ -718,6 +731,13 @@ func (q *Queue) qualificationDeadEnd(j *Job, e Extension, m, owner *Machine) (st
 		}
 		auto := strings.HasPrefix(r.CheckID, "auto-")
 		if auto && r.CheckState == "failed" && !q.automaticCheckRetryable(m.ID, r) || !auto && r.CheckID != "" && strings.HasPrefix(r.Reason, "check failed") {
+			// An observed tool absence can be repaired on this same target.
+			// Keep the dependent job queued while the recorded verdict stands.
+			if m.toolInventory != nil || m.ToolInventory != nil {
+				if tools, _ := darwinQualificationTools(j, m); tools != "" {
+					return "", nil
+				}
+			}
 			return fmt.Sprintf("dead end: the native check for %s failed on %s (%s); action: fix the implementation or its check, register a new version and resubmit", label, hostID(m), r.Reason), q.qualificationCheckFailure(m.ID, r)
 		}
 		return "", nil

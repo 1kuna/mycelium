@@ -1104,7 +1104,8 @@ func (w Worker) runAttempts(stop context.Context, stopLocally context.CancelFunc
 	tick := time.NewTicker(min(w.Interval, 100*time.Millisecond))
 	defer tick.Stop()
 	var cpuQualification checkpointIO[string]
-	toolInventory := map[string][]string{"": executableTools(jobBaseEnvironment()["PATH"])}
+	baseTools, xcodeIssue := environmentTools(jobBaseEnvironment())
+	toolInventory := map[string][]string{"": baseTools}
 	w.Machine.CPUIsolation = cpuIsolationUnavailable
 	shadow := workerMemoryShadow{reactionGrace: defaultPreemptionGrace}
 	var retry workerRetry
@@ -1374,6 +1375,7 @@ func (w Worker) runAttempts(stop context.Context, stopLocally context.CancelFunc
 			ready, envReports, envTimes, envBytes := environments.report()
 			m.Environments = append(slices.Clone(w.Machine.Environments), ready...)
 			m.ToolInventory = preparedToolInventory(toolInventory, m.Environments, w.EnvironmentRoot)
+			m.DarwinDeveloperTools = xcodeIssue
 			m.EnvironmentBuilder = true
 			m.EnvironmentReports, m.EnvironmentBuildSeconds, m.EnvironmentBytes = envReports, envTimes, envBytes
 			if !recovering {

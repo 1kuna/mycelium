@@ -75,7 +75,7 @@ func TestToolsInventoryAndValidation(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(root, "not-executable"), nil, 0600); err != nil {
 		t.Fatal(err)
 	}
-	names := executableTools(root)
+	names, _ := environmentTools(map[string]string{"PATH": root})
 	if !slices.Equal(names, []string{"node", "python3.12"}) {
 		t.Fatal(names)
 	}
@@ -103,16 +103,30 @@ func TestToolsUsabilityProbes(t *testing.T) {
 	}
 	// A later healthy executable must not hide the first, broken PATH shim.
 	write(later, "xcodebuild", "exit 0\n")
-	write(root, "xcodebuild", "[ \"$1\" = -version ] || exit 9\n[ \"${MYCE_TOKEN+x}\" != x ] || exit 10\n[ \"$DEVELOPER_DIR\" = full ] || exit 1\nprintf 'Xcode test\\n'\n")
+	write(root, "xcodebuild", `[ "$1" = -version ] || exit 9
+[ "${MYCE_TOKEN+x}" != x ] || exit 10
+case "$DEVELOPER_DIR" in
+  full) printf 'Xcode test\n'; exit 0 ;;
+  clt) printf "%s\n" "xcode-select: error: tool 'xcodebuild' requires Xcode, but active developer directory '/synthetic/private/CLT' is a command line tools instance" >&2 ;;
+  invalid) printf "%s\n" "xcrun: error: invalid DEVELOPER_DIR path (/synthetic/private/Developer)" >&2 ;;
+  *) printf "%s\n" "unexpected tool failure at /synthetic/private" >&2 ;;
+esac
+exit 1
+`)
 	write(root, "xcrun", "[ \"$1\" = --version ] || exit 9\nexit 0\n")
 	write(root, "custom-tool", "exit 1\n") // Unknown CLIs have no generic safe health command.
 	t.Setenv("MYCE_TOKEN", "test-only-not-a-fleet-credential")
 	t.Setenv("PATH", root+string(os.PathListSeparator)+later)
-	for _, developer := range []string{"clt", "full"} {
+	for developer, wantIssue := range map[string]darwinDeveloperToolIssue{
+		"clt": darwinCommandLineTools, "invalid": darwinInvalidDeveloperDirectory, "unknown": "", "full": "",
+	} {
 		t.Run(developer, func(t *testing.T) {
 			env := jobBaseEnvironment()
 			env["DEVELOPER_DIR"] = developer
-			inventory := environmentTools(env)
+			inventory, issue := environmentTools(env)
+			if issue != wantIssue || strings.Contains(issue.reason(), "/synthetic/private") {
+				t.Fatalf("expected a sanitized %q observation, got %q", wantIssue, issue)
+			}
 			m := machine("worker", "cpu")
 			m.ToolInventory = map[string][]string{"": inventory}
 			j := &Job{Spec: cpuSpec(1, 1)}
@@ -123,19 +137,16 @@ func TestToolsUsabilityProbes(t *testing.T) {
 			if !slices.Contains(inventory, "xcrun") || !slices.Contains(inventory, "custom-tool") {
 				t.Fatal("unrelated tools lost", inventory)
 			}
-			if developer == "clt" {
-				if slices.Contains(inventory, "xcodebuild") {
-					t.Fatal("CLT-only shim qualified", inventory)
-				}
-			} else if !slices.Contains(inventory, "xcodebuild") {
-				t.Fatal("usable Xcode refused", inventory)
+			if slices.Contains(inventory, "xcodebuild") != (developer == "full") {
+				t.Fatal("inventory disagrees with launcher usability", inventory)
 			}
 		})
 	}
 	// Native inventory uses the same filtered environment as jobs; an inherited
-	// DEVELOPER_DIR cannot qualify a tool whose payload would select CLT.
+	// DEVELOPER_DIR cannot qualify a tool whose normal launcher probe fails.
 	t.Setenv("DEVELOPER_DIR", "full")
-	if slices.Contains(executableTools(os.Getenv("PATH")), "xcodebuild") {
+	names, issue := environmentTools(jobBaseEnvironment())
+	if issue != "" || slices.Contains(names, "xcodebuild") {
 		t.Fatal("worker-only developer selection qualified payload tools")
 	}
 }

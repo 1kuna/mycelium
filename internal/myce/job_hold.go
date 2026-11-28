@@ -283,7 +283,7 @@ func (q *Queue) jobHold(j *Job, resolving bool, scans ...*placementScan) (blocke
 				switch {
 				case active:
 					return progress
-				case terminal && verdict == nil:
+				case terminal && (verdict == nil || verdict.Owner != darwinToolInstallationOwner && progress.Owner == darwinToolInstallationOwner):
 					verdict = progress
 				case !terminal && pending == nil:
 					pending = progress
@@ -424,6 +424,7 @@ func (q *Queue) nativeCheckProgress(candidate *Job, m *Machine, resolving bool) 
 		return progress(reason, "queued native check job", "wait; nothing to do"), false, true
 	}
 
+	tools, toolObservation := darwinQualificationTools(candidate, m)
 	releasedWithoutVerdict := false
 	for _, r := range m.ExtensionReports {
 		if r.Work != work || !matchingExtensionReport(e, m, r) || r.Qualified || r.CheckID == "" || !terminal(r.CheckState) {
@@ -445,7 +446,21 @@ func (q *Queue) nativeCheckProgress(candidate *Job, m *Machine, resolving bool) 
 		}
 		h := withAction(newHold("no_eligible_host", ""), ownerConsumer, action)
 		h.Reason = "no eligible host can currently receive a native check; " + reason
-		return holdSource(h, nativeFailureSource), true, false
+		source := nativeFailureSource
+		if tools != "" {
+			h.Reason += "; " + tools
+		}
+		if toolObservation != "" {
+			h.Reason += "; " + toolObservation
+			h.Owner, h.Next = darwinToolInstallationOwner, darwinToolInstallationAction
+			source += " and worker tool inventory"
+		}
+		return holdSource(h, source), true, false
+	}
+	if toolObservation != "" {
+		h := withAction(newHold("no_eligible_host", ""), darwinToolInstallationOwner, darwinToolInstallationAction)
+		h.Reason = tools + "; " + toolObservation
+		return holdSource(h, "worker tool inventory"), true, false
 	}
 	if resolving {
 		if reason := q.nativeQualificationRefusal(candidate, m); reason != "" {

@@ -210,6 +210,109 @@ func TestNativeQualificationHoldDispatchability(t *testing.T) {
 	}
 }
 
+func TestDarwinNativeQualificationToolHold(t *testing.T) {
+	for _, tc := range []struct {
+		name, observation string
+		issue             darwinDeveloperToolIssue
+		usable            bool
+	}{
+		{name: "full Xcode", usable: true},
+		{name: "Command Line Tools", issue: darwinCommandLineTools, observation: "worker selected Command Line Tools"},
+		{name: "invalid directory", issue: darwinInvalidDeveloperDirectory, observation: "selected Xcode developer directory is missing or invalid"},
+		{name: "unknown", issue: "/synthetic/private/not-an-observation"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			q, clock := fixture(t)
+			e, _, m := variantsFixture(t, true)
+			e.Variants = e.Variants[1:]
+			e.Variants[0].Target = ExecutionTarget{"darwin", "arm64", "cpu"}
+			e.Variants[0].Needs.Tools = []string{"xcodebuild"}
+			e = freezeComposition(t, e)
+			if err := q.AddExtension(e); err != nil {
+				t.Fatal(err)
+			}
+			m.CapabilityProfile.OS, m.CapabilityProfile.Arch = "darwin", "arm64"
+			m.ToolInventory = map[string][]string{"": {"xcodebuild", "xcrun"}}
+			s := variantSpec(e, "experiment")
+			r := newExtensionReport(e, &m, s.workType())
+			r.Setup = true
+			m.ExtensionReports = []ExtensionReport{r}
+			check(t, q, m, nil)
+			demand := submit(t, q, s)
+			offer := check(t, q, m, nil).ExtensionQualificationPlan
+			if len(offer) != 1 {
+				t.Fatalf("expected one exact check offer: %+v", offer)
+			}
+			r = offer[0].Report
+			native := submit(t, q, Spec{Name: "extension-check", Project: "extension-check", Class: "experiment",
+				SubmissionKey: r.CheckID, Extension: extensionKey(e), ExtensionDigest: e.Digest, AllowedMachines: []string{m.ID},
+				ExtensionCheck: &ExtensionCheckRequest{Work: r.Work, Directory: t.TempDir(), Automatic: &r}})
+			assigned := check(t, q, m, nil).Job
+			if assigned == nil || assigned.ID != native.ID {
+				t.Fatalf("expected check %s: %+v", native.ID, assigned)
+			}
+			if err := q.Started(result(assigned, false)); err != nil {
+				t.Fatal(err)
+			}
+			clock.Advance(time.Second)
+			failed := result(assigned, false)
+			failed.Error = "command failed: /synthetic/private/Developer"
+			exit := 1
+			failed.ExecutionCause = &RuntimeCause{Operation: "command", Class: "command_exit", ExitCode: &exit}
+			if err := q.Complete(failed); err != nil {
+				t.Fatal(err)
+			}
+			r.CheckState = "failed"
+			m.ExtensionReports = []ExtensionReport{r}
+			if !tc.usable {
+				m.ToolInventory[""] = []string{"xcrun"}
+			}
+			m.DarwinDeveloperTools = tc.issue
+			check(t, q, m, nil)
+			if !tc.usable {
+				if err := q.Tick(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			got, err := q.jobSnapshot(demand.ID)
+			if err != nil || got.ID != demand.ID || got.State != "queued" || got.Hold == nil {
+				t.Fatalf("missing original job hold: %+v (%v)", got, err)
+			}
+			report, err := q.Resolve(ResolveRequest{Spec: s})
+			if err != nil || len(report.Targets) != 1 || report.Hold == nil {
+				t.Fatalf("missing resolve hold: %+v (%v)", report, err)
+			}
+			for _, text := range []string{got.Hold.FullText(), report.Hold.FullText(), report.Targets[0].Reason} {
+				if !strings.Contains(text, native.ID+" (attempt 1, command_exit)") ||
+					strings.Contains(text, "/synthetic/private") ||
+					strings.Contains(text, "tools_missing") == tc.usable ||
+					tc.observation != "" && !strings.Contains(text, tc.observation) {
+					t.Fatalf("lost or exposed qualification evidence: %s", text)
+				}
+			}
+			if tc.observation == "" {
+				if got.Hold.Owner != ownerConsumer || !strings.Contains(got.Hold.Next, "myce logs "+native.ID) {
+					t.Fatal(got.Hold)
+				}
+			} else if got.Hold.Owner != darwinToolInstallationOwner || got.Hold.Next != darwinToolInstallationAction {
+				t.Fatal(got.Hold)
+			}
+			if tc.name == "unknown" && q.s.Machines[m.ID].DarwinDeveloperTools != "" {
+				t.Fatal("unrecognized worker tool evidence was retained")
+			}
+			if !tc.usable {
+				m.ToolInventory[""] = []string{"xcodebuild", "xcrun"}
+				m.DarwinDeveloperTools = ""
+				r.CheckID, r.CheckState, r.Qualified = "manual-xcode-qualification", "succeeded", true
+				m.ExtensionReports = []ExtensionReport{r}
+				if assigned := check(t, q, m, nil).Job; assigned == nil || assigned.ID != demand.ID {
+					t.Fatalf("passing local check and repaired tools did not unblock %s: %+v", demand.ID, assigned)
+				}
+			}
+		})
+	}
+}
+
 // Replays the no-builder observations in #710/#727 and retained failure in
 // #717 without changing the already-fixed scheduling/admission contracts.
 func TestActionableBlockerPreparationObservationsAgree(t *testing.T) {
