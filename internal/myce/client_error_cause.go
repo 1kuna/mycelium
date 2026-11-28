@@ -12,6 +12,10 @@ func ClientErrorCause(err error) string {
 	if errors.As(err, &stopped) {
 		return ClientErrorCause(stopped.last)
 	}
+	var stalled *QueueStalledError
+	if errors.As(err, &stalled) {
+		return "queue_stalled"
+	}
 	var h *HTTPError
 	if errors.As(err, &h) {
 		code := "request_failed"

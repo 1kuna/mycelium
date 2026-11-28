@@ -36,6 +36,8 @@ type executionProfile struct {
 type profileReceipt struct {
 	PendingNotification *profileNotification `json:"pending_notification,omitempty"`
 	PathDiagnostic      *myce.PathDiagnostic `json:"path_diagnostic,omitempty"`
+	ImportFailure       *profileInputFailure `json:"input_import_failure,omitempty"`
+	SubmitUnconfirmed   string               `json:"submission_unconfirmed,omitempty"`
 	SubmissionReused    bool                 `json:"submission_reused"`
 	Nonce               string               `json:"nonce"`
 	ArmNonce            string               `json:"arm_nonce,omitempty"`
@@ -705,26 +707,19 @@ func runPreparedProfile(ctx context.Context, root string, p executionProfile, da
 		defer c.HTTP.CloseIdleConnections()
 	}
 	if r.JobID == "" {
-		capacityFailure := func(operation, input string, cause error) error {
-			var h *myce.HTTPError
-			if errors.As(cause, &h) && (h.Code == "file_store_capacity" || h.Code == "project_file_store_quota") {
-				r.RefusalCode, r.RefusalReason = h.Code, h.Message
-				if err := saveProfileJSON(filepath.Join(dir, "receipt.json"), r); err != nil {
-					return err
-				}
-				return profileFailure(out, &r, 75, h.Code+": "+h.Message)
-			}
-			if c.Token != "" {
-				input = strings.ReplaceAll(input, c.Token, "[redacted]")
-			}
-			detail := fmt.Sprintf("operation=%s input=%q %s", operation, input, myce.ClientErrorCause(cause))
-			if c.Token != "" {
-				detail = strings.ReplaceAll(detail, c.Token, "[redacted]")
-			}
-			return profileFailure(out, &r, 69, "queue_unavailable: input storage unconfirmed; "+detail+"; intent retained; rerunning the same command resumes from the receipt without duplicating anything")
-		}
+		receiptPath := filepath.Join(dir, "receipt.json")
 		ctx = myce.WithFileStoreSubmission(ctx, r.Spec)
 		operation, input := "preflight", profileInputNames(r, p, itemInputs)
+		started := time.Now()
+		var transfer *profileImportTransfer
+		var uploadName string
+		shared := false
+		for name := range r.Uploads {
+			if strings.HasPrefix(name, "shared/") {
+				shared = true
+				break
+			}
+		}
 		preflightDone := false
 		uploaded := map[string]bool{}
 		err = c.RetryTransient(ctx, func(attempt context.Context, one myce.Client) error {
@@ -739,22 +734,35 @@ func runPreparedProfile(ctx context.Context, root string, p executionProfile, da
 				if uploaded[name] {
 					continue
 				}
-				operation, input = "upload", profileStorageInputName(name, p, itemInputs)
+				ref := profileUploadRef(r.Spec, name)
+				if uploadName != name || transfer == nil {
+					uploadName = name
+					operation, input = "upload", profileStorageInputName(name, p, itemInputs)
+					started = time.Now()
+					shared = strings.HasPrefix(name, "shared/")
+					transfer = &profileImportTransfer{SizeBytes: ref.SizeBytes}
+				}
 				// Each retry rechecks the content hash and durable server offset.
-				if e := one.UploadJobInput(attempt, filepath.Join(dir, file), profileUploadRef(r.Spec, name)); e != nil {
+				attemptWithProgress := myce.WithJobInputUploadProgress(attempt, transfer.observe)
+				if e := one.UploadJobInput(attemptWithProgress, filepath.Join(dir, file), ref); e != nil {
 					return e
 				}
 				uploaded[name] = true
 			}
 			return nil
 		}, func(cause error, delay time.Duration) {
-			if c.Token != "" {
-				input = strings.ReplaceAll(input, c.Token, "[redacted]")
-			}
-			fmt.Fprintf(errOut, "run: retrying input storage operation=%s input=%q %s; next attempt in %s; same intent retained\n", operation, input, myce.ClientErrorCause(cause), delay)
+			fmt.Fprintf(errOut, "run: retrying input storage operation=%s input=%q %s; next attempt in %s; same intent retained\n", operation, redactProfileToken(input, c.Token), myce.ClientErrorCause(cause), delay)
 		})
 		if err != nil {
-			return capacityFailure(operation, input, err)
+			return failProfileImport(out, &r, receiptPath, c.Token, operation, input, started, transfer, shared, err)
+		}
+		if r.ImportFailure != nil {
+			// An earlier import failure is no longer current. Persist that
+			// before any queue submission can leave an uncertain outcome.
+			r.ImportFailure = nil
+			if err = saveProfileJSON(receiptPath, r); err != nil {
+				return err
+			}
 		}
 		if r.Spec.Extension != "" {
 			var e myce.Extension
@@ -773,7 +781,11 @@ func runPreparedProfile(ctx context.Context, root string, p executionProfile, da
 		if e != nil {
 			var h *myce.HTTPError
 			if errors.As(e, &h) && h.Code == "project_file_store_quota" {
-				return capacityFailure("submit", profileInputNames(r, p, itemInputs), e)
+				r.RefusalCode, r.RefusalReason = h.Code, redactProfileToken(h.Message, c.Token)
+				if err = saveProfileJSON(receiptPath, r); err != nil {
+					return err
+				}
+				return profileFailure(out, &r, 75, r.RefusalCode+": "+r.RefusalReason)
 			}
 			overloaded := errors.As(e, &h) && (h.Status == 429 || h.Status >= 500)
 			if errors.As(e, &h) && !overloaded {
@@ -791,13 +803,18 @@ func runPreparedProfile(ctx context.Context, root string, p executionProfile, da
 				return profileFailure(out, &r, 65, "submission_rejected: "+r.RefusalCode+": "+r.RefusalReason)
 			}
 			// Name the cause (overload, stall, transport) so a timeout is not mistaken for an outage (#1016).
-			return profileFailure(out, &r, 69, "queue_unavailable: submission unconfirmed; retry the saved key (cause: "+e.Error()+")")
+			r.SubmitUnconfirmed = myce.ClientErrorCause(e)
+			if err = saveProfileJSON(receiptPath, r); err != nil {
+				return err
+			}
+			return profileFailure(out, &r, 69, "queue_unavailable: submission unconfirmed; retry the saved key (cause: "+r.SubmitUnconfirmed+")")
 		}
 		r.JobID, r.Status = j.ID, j.State
 		for _, warning := range myce.CheckpointInputAdvisories(j) {
 			fmt.Fprintln(errOut, "checkpoint input advisory: "+warning)
 		}
 		r.SubmissionReused = j.SubmissionReused
+		r.SubmitUnconfirmed = ""
 		r.RefusalCode, r.RefusalReason = "", ""
 		r.PathDiagnostic = nil
 		if err = saveProfileJSON(filepath.Join(dir, "receipt.json"), r); err != nil {

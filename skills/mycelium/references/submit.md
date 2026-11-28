@@ -105,10 +105,10 @@ ignored.
 
 The default key derives from the entry, source and arguments, so the same run
 twice is one job. Pass `--key NAME` for an intentional repeat, and keep it when
-replaying the same operation. After a lost reply, `submission unconfirmed` or
-exit 69 `input storage unconfirmed`, rerun the original command with the same
-key and frozen inputs; a failed observation or delivery doesn't create a new
-job. A new key alone can't fix a deterministic environment failure: correct the
+replaying the same operation. After `submission unconfirmed` or an interrupted
+`input_import_failed`, rerun the original command with the same key and frozen
+inputs. A failed observation or delivery doesn't create a new job.
+A new key alone can't fix a deterministic environment failure: correct the
 recipe. `deadline_guidance.details_deferred: true` on a production receipt means
 read the accepted job for full blockers, not resubmit.
 
@@ -262,10 +262,23 @@ base64 `image_url` parts. See [image-chat example](https://github.com/1kuna/myce
 project root; they are frozen and verified with the job. Inside a job, read
 paths relative to its working folder.
 
-NAS data is declared in `shared_inputs` with a path relative to the NAS root,
-its SHA-256 and size. The worker stages it on local disk at every size (MY-36),
-verifies it and gives the command `$MYCE_INPUT_<NAME>`. Archives add
-`archive: tar.gz` and `unpacked_bytes`; a large tree uses `manifest_file`.
+For large reusable data, put an immutable copy on the NAS and declare
+`shared_inputs.NAME.nas`, `sha256` and `size_bytes` to bypass the queue upload.
+Use the path relative to the worker's checkpoint root. Verify the copy's
+SHA-256 and byte count before submitting. The worker verifies and stages it
+on local disk at every size (MY-36) and gives the command `$MYCE_INPUT_<NAME>`.
+Archives add `archive: tar.gz` and `unpacked_bytes`; a large tree uses
+`manifest_file`.
+
+A profile or entry whose queue-backed preflight or upload stops prints and
+saves `input_import_failed` with the phase, cause and elapsed time. Upload
+failures also include the input's total size, the furthest byte read for upload
+by the client, and the last offset the queue acknowledged, when known. The
+queue can have more bytes if its reply was lost. This invocation stopped before
+job submission. If the receipt also has `submission_unconfirmed`, an earlier
+attempt may have reached the queue. Reconcile it using the same command and
+key before switching to a NAS declaration with a new key.
+
 `myce spec check --resolve --inspect-nas` reports cached worker existence (not
 byte) evidence. A missing NAS source fails before launch with
 `input_staging: not_found`. Keep integrity and capacity refusals: re-uploading
