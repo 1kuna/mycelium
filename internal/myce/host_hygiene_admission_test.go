@@ -159,6 +159,19 @@ func TestHostHygieneMountAdvisoryEscalatesAndNeedsFreshRecovery(t *testing.T) {
 	if len(alerts) != 1 || alerts[0].Reason != "mount_probe_stalled" || alerts[0].Mount == nil || alerts[0].Mount.StallAllowanceSeconds != checkpointAvailabilityStallBudget.Seconds() {
 		t.Fatal("advisory hid stall escalation evidence", alerts)
 	}
+	assertMountLine := func(want string) {
+		t.Helper()
+		view := NewCompactStatus(readStatusOptions(t, q, ""))
+		for _, line := range view.Lines(false) {
+			if strings.HasPrefix(line, "hypha worker:") && strings.Contains(line, "available for work") &&
+				!strings.Contains(line, "availability is unknown") &&
+				(want != "" && strings.Contains(line, want) || want == "" && !strings.Contains(line, "checkpoint mount")) {
+				return
+			}
+		}
+		t.Fatalf("hypha line should show mount status %q: %v", want, view.Hyphas)
+	}
+	assertMountLine("checkpoint mount stalled")
 	returns <- os.ErrPermission
 	await(t, func() bool { return len(p.pending) == 1 })
 	failed := p.sample(clock.Now(), baseline)
@@ -193,6 +206,8 @@ func TestHostHygieneMountAdvisoryEscalatesAndNeedsFreshRecovery(t *testing.T) {
 			t.Fatal("fresh successful outliers did not restore admission", recovered, reason)
 		}
 	}
+	q.statusCache.data, q.statusCache.compact = "", ""
+	assertMountLine("")
 }
 
 func TestHostHygieneMountCachedPreFailureSuccessCannotRecover(t *testing.T) {

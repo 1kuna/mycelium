@@ -143,6 +143,9 @@ func NewCompactStatus(s Snapshot) CompactStatus {
 	}
 	for _, m := range s.Machines {
 		h := CompactHypha{ID: m.ID, GPU: m.GPU, FreeMemoryGB: m.FreeMemoryGB, Availability: HyphaAvailability(m), Running: running[m.ID], ModelConfigHash: m.ModelConfigHash, FleetProofIssue: m.FleetProofIssue}
+		if !m.Gone && !m.Suspect {
+			h.Availability += compactMountStatus(m)
+		}
 		h.MemoryContainment = m.MemoryContainment
 		h.MemoryShadow = m.MemoryShadow
 		h.ResultPublications = m.ResultPublications

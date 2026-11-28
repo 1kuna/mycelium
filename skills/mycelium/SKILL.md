@@ -181,6 +181,7 @@ production stages you cannot submit yet.
   Missing fields are unknown. [Holds](references/waiting.md) explains each
   kind; route owner actions with the job ID, attempt and typed reason.
   A portability hint names an idle platform with room if you add and qualify a target or variant.
+  The compact `myce status` hypha line names missing or stalled mounts while compatible work can still run. Keep storage-held jobs queued for recovery and route permission alerts to the host operator.
 - **Results:** `myce result JOB_ID --out DIR` fetches accepted output. Fetch
   before files expire (72 hours by default). For failed attempts, kept files
   and storage release, see [results](references/results.md).

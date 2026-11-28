@@ -41,6 +41,8 @@ type mountRecoveryError string
 
 func (e mountRecoveryError) Error() string { return string(e) }
 
+const mountNotMounted = "mount_not_mounted"
+
 func mountHumanReason(osname string) mountRecoveryError {
 	if osname == "darwin" {
 		return "mount_macos_approval_required"
@@ -74,6 +76,9 @@ func probeRecoveryMount(path, required, osname string, probe, trigger func(strin
 	if required == "" {
 		return err
 	} // Explicit local checkpoint roots stay local.
+	if errors.Is(err, os.ErrPermission) {
+		return mountHumanReason(osname)
+	}
 	// Re-read after access: an automount can have become a real network mount.
 	mounts, invErr := inventory()
 	if invErr != nil {
@@ -89,8 +94,8 @@ func probeRecoveryMount(path, required, osname string, probe, trigger func(strin
 			}
 		}
 	}
-	if !mounted && !automount || errors.Is(err, os.ErrPermission) {
-		return mountHumanReason(osname)
+	if !mounted && !automount {
+		return mountRecoveryError(mountNotMounted)
 	}
 	if (!mounted || triggerOnly) && err == nil {
 		return mountRecoveryError("mount_automount_pending")
@@ -158,6 +163,7 @@ type hostMountProbe struct {
 	measure     func(string, func()) hostMountResult
 	pending     chan hostMountResult
 	started     time.Time
+	stalled     bool // The outstanding operation exceeded its no-progress allowance.
 	last        HostMountHealth
 	failure     *CheckpointStorageEvidence
 	candidate   string
@@ -241,6 +247,7 @@ func (p *hostMountProbe) sample(now time.Time, baseline []HostHealthSample) Host
 		}
 		result.OperationAgeSeconds = max(0, now.Sub(progressed).Seconds())
 		if result.OperationAgeSeconds >= result.StallAllowanceSeconds {
+			p.stalled = true
 			result.Reason = "mount_probe_stalled"
 			return p.confirm(result, false)
 		}
@@ -278,6 +285,7 @@ func (p *hostMountProbe) sample(now time.Time, baseline []HostHealthSample) Host
 	}
 	if !now.Before(p.nextProbe) {
 		p.pending, p.started = make(chan hostMountResult, 1), now
+		p.stalled = false
 		p.progressed.Store(&now)
 		done, path, probe, measure := p.pending, p.path, p.probe, p.measure
 		generation, data := p.faultGeneration(), false
@@ -331,9 +339,15 @@ func (p *hostMountProbe) sample(now time.Time, baseline []HostHealthSample) Host
 // logarithmically many failed attempts. The doubling stops at the per-operation
 // stall allowance, which already bounds how long a NAS operation may go
 // without progress (#234). Storage that has returned is therefore retried
-// within one allowance, or one failed attempt's own cost if that is longer.
+// within one allowance, or one progressing attempt's own cost if that is
+// longer. A blocked operation's elapsed time describes the old stall, so once
+// it returns, restart the fast cadence without inheriting that delay.
 func (p *hostMountProbe) schedule(now time.Time, r hostMountResult, limit time.Duration) {
 	cost := max(limit, r.latency)
+	if p.stalled {
+		cost = min(limit, checkpointAvailabilityStallBudget)
+		p.retryDelay = 0
+	}
 	if r.err != nil {
 		p.retryDelay = max(cost, min(2*p.retryDelay, checkpointAvailabilityStallBudget))
 		p.nextProbe = now.Add(p.retryDelay)

@@ -95,6 +95,60 @@ func admissionWords(reason string) string {
 	return availabilityWords(reason)
 }
 
+// A mount can withhold storage-dependent work while the hypha still takes
+// compatible jobs. Show its current evidence alongside general availability.
+func compactMountStatus(m *Machine) string {
+	var mounts []HostMountHealth
+	if h := m.HostHealth; h != nil && len(h.History) > 0 {
+		mounts = h.History[len(h.History)-1].Mounts
+	}
+	var status string
+	for _, root := range []struct{ role, label string }{
+		{"nas", "NAS mount"}, {"checkpoint", "checkpoint mount"}, {"job-files", "job-files mount"},
+	} {
+		cause := ""
+		for _, mount := range mounts {
+			if mount.Root == root.role {
+				cause = mountStatusWords(mount.Reason)
+				break
+			}
+		}
+		if cause == "" {
+			for _, unavailable := range m.UnavailableRoots {
+				if unavailable.Root == root.role {
+					cause = mountStatusWords(unavailable.Reason)
+					break
+				}
+			}
+		}
+		if cause != "" {
+			status += "; " + root.label + " " + cause
+		}
+	}
+	return status
+}
+
+func mountStatusWords(reason string) string {
+	switch reason {
+	case "mount_probe_stalled":
+		return "stalled"
+	case "mount_probe_failed":
+		return "unreachable"
+	case mountNotMounted, "configured NAS mount missing":
+		return "missing"
+	case "mount_macos_approval_required":
+		return "needs macOS approval"
+	case "mount_linux_operator_required":
+		return "access denied; operator action required"
+	case "mount_inventory_unavailable", "configured NAS mount inventory unavailable":
+		return "inventory unavailable"
+	case "mount_automount_pending":
+		return "waiting for automount confirmation"
+	default:
+		return ""
+	}
+}
+
 func resourceWords(platform string) string {
 	if name := backendFor(platform).resourceName; name != "" {
 		return name
