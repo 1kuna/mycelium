@@ -37,8 +37,10 @@ They do not require a victim HEAD, so queue expiry or an unavailable victim
 does not wedge admission. Unknown files remain protected.
 Model/snapshot copies require a verified
 recoverable source; source loss, unknown provenance, loaded models, queue pins,
-queued snapshot/shared-input references, reader/build locks and durable
-exact-attempt pins preserve them. New local recovery records contain source
+queued catalog model calls and jobs, snapshot/shared-input references,
+reader/build locks and durable exact-attempt pins preserve them. Resident model
+reclamation checks the queue while holding the worker's model-cache lock.
+New local recovery records contain source
 paths and never enter public status. Older snapshots gain provenance on a
 successful acquisition; unknown old copies remain protected. Failed reference
 or source checks retain data. Catalog masters and arbitrary acquisition/model

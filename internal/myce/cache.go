@@ -28,6 +28,7 @@ type ModelCache struct {
 	Clock         Clock
 	Free          func(string) (int64, error)
 	Protected     func(string) bool
+	references    func(context.Context, string) (bool, error)
 	Parallel      int
 	active        map[string]chan struct{}
 	reservations  sync.Map

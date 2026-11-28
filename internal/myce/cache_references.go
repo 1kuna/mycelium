@@ -8,8 +8,9 @@ import (
 )
 
 type cacheReferenceRequest struct {
-	Key   string         `json:"key"`
-	Model *ModelSnapshot `json:"model,omitempty"`
+	Key           string         `json:"key,omitempty"`
+	Model         *ModelSnapshot `json:"model,omitempty"`
+	ResidentModel string         `json:"resident_model,omitempty"`
 }
 
 type workerDiskDemandRequest struct {
@@ -42,7 +43,12 @@ func (a API) registerCacheReferences(mux *requestMux) {
 		if !decode(w, r, &request) {
 			return
 		}
-		if (FileRef{SHA256: request.Key}).validate() != nil {
+		if request.ResidentModel != "" {
+			if request.Key != "" || request.Model != nil {
+				respond(w, nil, errors.New("resident model reference cannot include a shared cache key or snapshot"))
+				return
+			}
+		} else if (FileRef{SHA256: request.Key}).validate() != nil {
 			respond(w, nil, errors.New("invalid cache key"))
 			return
 		}
@@ -163,10 +169,26 @@ func (q *Queue) cacheReferenced(ctx context.Context, r cacheReferenceRequest) bo
 		held[release.Job] = true
 	}
 	for _, plan := range q.s.PreparationPlans {
+		if r.ResidentModel != "" && plan.Kind == "copy" && plan.Key == r.ResidentModel {
+			return true
+		}
 		held[plan.Demand] = true
+	}
+	if r.ResidentModel != "" {
+		for _, call := range q.calls {
+			if call.Model == r.ResidentModel {
+				return true
+			}
+		}
 	}
 	for _, job := range q.s.Jobs {
 		if !mutableJob(job) && !held[job.ID] {
+			continue
+		}
+		if r.ResidentModel != "" {
+			if job.Spec.Needs.Model == r.ResidentModel {
+				return true
+			}
 			continue
 		}
 		for _, input := range job.Spec.SharedInputs {
@@ -183,6 +205,20 @@ func (q *Queue) cacheReferenced(ctx context.Context, r cacheReferenceRequest) bo
 		}
 	}
 	return false
+}
+
+func (c Client) residentModelReferenced(ctx context.Context, name string) (bool, error) {
+	var state struct {
+		Referenced *bool `json:"referenced"`
+	}
+	// Older queues reject the new field. Preserve the copy on any refusal.
+	if err := c.Call(ctx, "POST", "/api/workers/cache-reference", cacheReferenceRequest{ResidentModel: name}, &state); err != nil {
+		return false, err
+	}
+	if state.Referenced == nil {
+		return false, errors.New("resident model references unavailable")
+	}
+	return *state.Referenced, nil
 }
 
 func (c *SharedInputCache) queueReferenced(ctx context.Context, key string, recovery *sharedRecoverySource) (bool, error) {
