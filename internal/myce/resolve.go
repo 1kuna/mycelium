@@ -170,6 +170,7 @@ func (q *Queue) ResolveContext(ctx context.Context, req ResolveRequest) (Resolve
 		return j
 	}
 	j := job(s)
+	dependencyHold := view.resolvePieceDependency(j, r.ObservedAt)
 	if targets, known := frozenCommandLockCoverage(j.Spec, recipes, sidecars); known {
 		j.PlacementIntent = &PlacementIntent{Environment: PlacementCoverage{State: commandLockTargets, Targets: targets}}
 	}
@@ -191,7 +192,10 @@ func (q *Queue) ResolveContext(ctx context.Context, req ResolveRequest) (Resolve
 		p := view.portabilityWithRecipes(PortabilityRequest{Spec: &s, RequirementReasons: req.RequirementReasons}, sets)
 		r.Portability = &p
 	}
-	r.Hold = view.jobHold(j, true)
+	r.Hold = dependencyHold
+	if r.Hold == nil {
+		r.Hold = view.jobHold(j, true)
+	}
 	if r.Hold != nil && r.Hold.Kind == "waiting_for_worker" {
 		r.Hold = nil
 	}
@@ -205,8 +209,10 @@ func (q *Queue) ResolveContext(ctx context.Context, req ResolveRequest) (Resolve
 	if len(s.AllowedMachines) > 0 && strings.TrimSpace(req.RequirementReasons["host"]) == "" {
 		unpinned := s
 		unpinned.AllowedMachines = nil
+		candidate := job(unpinned)
+		candidate.Dependency = j.Dependency
 		var extra []string
-		for _, t := range view.resolveTargets(job(unpinned)) {
+		for _, t := range view.resolveTargets(candidate) {
 			if t.Eligible && !slices.Contains(s.AllowedMachines, t.Machine) {
 				extra = append(extra, t.Machine)
 			}
@@ -222,6 +228,40 @@ func (q *Queue) ResolveContext(ctx context.Context, req ResolveRequest) (Resolve
 		r.Hold = finding
 	}
 	return r, nil
+}
+
+// The source was validated on this detached view, including expiry. Bind only
+// the transient job so resolve uses accepted metadata without claiming files.
+func (q *Queue) resolvePieceDependency(j *Job, observedAt time.Time) *Hold {
+	a := j.Spec.After
+	if a == nil {
+		return nil
+	}
+	p := q.retainedJob(a.Job)
+	var reason string
+	switch {
+	case p.State != "succeeded" && cancelled(p):
+		reason = "upstream producer was cancelled"
+	default:
+		if b := bindPieceDependency(p, a); b != nil {
+			b.ReadyAt = &observedAt
+			j.Dependency = b
+			return nil
+		}
+		switch {
+		case p.State == "succeeded":
+			reason = "upstream producer has no accepted output for the mapping"
+		case terminal(p.State):
+			reason = "upstream producer did not succeed"
+		default:
+			return nil // jobHold supplies the ordinary dependency wait.
+		}
+	}
+	h := newHold("upstream", "upstream job "+p.ID)
+	h.Reason = reason
+	h.Clears = "the dependency points to a producer with the required accepted output"
+	h.Next = "fix or rerun the producer and update after.job"
+	return h
 }
 
 // resolveRecipes reads catalog or inline recipes exactly as submit does,

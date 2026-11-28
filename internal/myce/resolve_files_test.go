@@ -1,13 +1,122 @@
 package myce
 
 import (
+	"bytes"
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
 )
+
+func TestResolveAcceptedProducerDependency(t *testing.T) {
+	q, clock, m, producer := fanOutFixture(t, 2)
+	if err := q.ConfigureFileStore(q.files.root, 1<<20, true); err != nil {
+		t.Fatal(err)
+	}
+	producer.Outputs = map[string]string{"out": "results"}
+	parent := submit(t, q, producer)
+	consumer := wholeParentConsumer(producer, parent.ID, false)
+	consumer.ExtensionDigest = q.s.Extensions[producer.Extension].Digest
+	consumer.Extension = ""
+
+	preview := func(s Spec, detail string) {
+		t.Helper()
+		before, err := marshalQueueState(t, q)
+		if err != nil {
+			t.Fatal(err)
+		}
+		report, resolveErr := q.Resolve(ResolveRequest{Spec: s})
+		after, err := marshalQueueState(t, q)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(before, after) {
+			t.Fatal("resolve changed jobs, retained refs, or custody")
+		}
+		if detail == "result_expired" {
+			if !isResultExpired(resolveErr) {
+				t.Fatalf("expected expired result error, got %+v, %v", report, resolveErr)
+			}
+			return
+		}
+		if resolveErr != nil || !report.ObservedAt.Equal(clock.Now()) || len(report.Findings) != 0 ||
+			len(report.Targets) != 1 || !report.Targets[0].Eligible {
+			t.Fatalf("unexpected resolve report: %+v, %v", report, resolveErr)
+		}
+		if detail == "" {
+			if report.Hold != nil {
+				t.Fatalf("accepted output retained a hold: %+v", report.Hold)
+			}
+		} else if report.Hold == nil || report.Hold.Kind != "upstream" || !strings.Contains(report.Hold.FullText(), detail) {
+			t.Fatalf("expected upstream hold mentioning %q, got %+v", detail, report.Hold)
+		}
+	}
+
+	preview(consumer, "waiting for upstream producer success")
+	ref := putPieceTestFile(t, q, "accepted producer output")
+	completePiece := func() {
+		t.Helper()
+		run := check(t, q, m, nil).Job
+		if run == nil || run.Batch == nil || run.Batch.Parent != parent.ID {
+			t.Fatalf("expected producer piece, got %+v", run)
+		}
+		clock.Advance(time.Second)
+		r := result(run, true)
+		r.OutputRefs = FileManifest{"out": ref}
+		if err := q.Complete(r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	completePiece()
+	preview(consumer, "waiting for upstream producer success")
+	preview(pieceConsumer(consumer, parent.ID, "item-0"), "")
+	completePiece()
+	preview(consumer, "")
+
+	// Model a retained success missing the exact mapped result. The other
+	// accepted piece still exists, so it cannot satisfy this edge by itself.
+	if err := q.update(func() error {
+		delete(q.touchJob(parent.ID).FanOut.Results, "item-0")
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	preview(consumer, "no accepted output for the mapping")
+	if err := q.ConfigureFileRetention(time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	clock.Advance(time.Hour)
+	if err := q.update(func() error {
+		q.expireJobFiles(parent.ID, clock.Now())
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	preview(consumer, "result_expired")
+
+	check(t, q, m, nil)
+	parent = submit(t, q, producer)
+	consumer.After.Job = parent.ID
+	if err := q.update(func() error {
+		p := q.touchJob(parent.ID)
+		now := clock.Now()
+		p.State, p.FinishedAt = "failed", &now
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	preview(consumer, "did not succeed")
+
+	parent = submit(t, q, producer)
+	consumer.After.Job = parent.ID
+	if err := q.Cancel(parent.ID); err != nil {
+		t.Fatal(err)
+	}
+	preview(consumer, "cancelled")
+}
 
 func TestResolveStoredInputBytesAndStaging(t *testing.T) {
 	q, _ := fixture(t)

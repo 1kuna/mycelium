@@ -67,6 +67,7 @@ In each, `authored=` says whether your targets admit that kind
 lock is proven there, and the bullets under it name the fix for each gap. The
 second lists the workers that could take the entry now and anything missing,
 with which side must supply it; trust it for eligibility. Both are read-only.
+Resolve checks top-level `after` edges against accepted producer outputs, and submission revalidates the dependency.
 Close every gap your software could reasonably cover before you submit.
 [Read the portability report](references/portability.md#read-the-portability-report)
 explains each field.
