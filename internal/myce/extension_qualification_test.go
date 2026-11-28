@@ -163,6 +163,10 @@ func TestExtensionFirstDemandQualification(t *testing.T) {
 		if warm.Job == nil || warm.Job.ID != demand.ID || len(warm.ExtensionQualificationPlan) != 0 {
 			t.Fatal("warm demand failed to reuse evidence", warm)
 		}
+		report, err := q.Resolve(ResolveRequest{Spec: variantSpec(e, "experiment")})
+		if err != nil || len(report.Targets) != 1 || !report.Targets[0].Eligible || report.Targets[0].Qualification != "ready" {
+			t.Fatalf("qualified target was not ready: %+v (%v)", report.Targets, err)
+		}
 		finish(t, q, warm.Job, true)
 		submit(t, q, Spec{Name: "warm-repeat", Project: "test", Extension: extensionKey(e)})
 		if repeat := check(t, q, w.Machine, nil); repeat.Job == nil || repeat.Job.Spec.ExtensionCheck != nil || len(repeat.ExtensionQualificationPlan) != 0 {

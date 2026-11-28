@@ -32,9 +32,13 @@ reopen when a builder is repaired.
 Placement coverage reasons differ from occupied capacity or environment
 preparation: `missing_extension` needs a registered implementation;
 `execution_coverage` needs a compatible variant; `native_qualification` waits
-for the exact native check the queue runs itself. Before submission, the reason
-can name the accelerator attempt that must release before extension preparation.
-After submission it names the check and its hold. A failed check fails the job
+for the exact native check the queue runs itself. Resolve marks extension targets
+`ready`, `submit_to_qualify`, `qualifying`, `unavailable` or `unknown` in
+the JSON `qualification` field. Resolve creates no demand. Submit without
+`require_target` when a target can qualify through submission. Keep
+`require_target` for work that needs a qualified target at submission. Status
+names the next check-in when the queue can offer the check, then the exact
+check and its hold once the worker submits it. A failed check fails the job
 with its action. When a recorded priority stop, maintenance, or validation
 reservation interrupts a check before main-command authorization, the queue
 keeps qualification pending and retries after exact release and restored

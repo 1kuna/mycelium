@@ -209,6 +209,69 @@ func targetFitReason(dimension string, j *Job, m *Machine) string {
 	}
 }
 
+// Use the normal demand policy and the check's resource fit on the detached
+// capacity view. Preparation may still be needed before an offer is possible.
+func (q *Queue) nativeQualificationRefusal(candidate *Job, m *Machine) string {
+	live := q.s.Machines[m.ID]
+	if m.Replacement != nil || !q.hostLaunchAllowed(live, m.Session) || q.deviceAdmissionBlocked(m) ||
+		!q.reservationAllows(nil, m) {
+		return "worker or device admission is closed for native qualification"
+	}
+	if !memorySizingTargetFits(candidate, m) || !q.structuralDemandPolicy(candidate, m) || q.diskHeadroomReason(candidate, m) != "" {
+		return "job requirements or admission policy prevent native qualification on this target"
+	}
+	if candidate.Spec.Resumable && !candidate.Extensions[0].Resumable {
+		return "the variant does not support the job's resumability requirement"
+	}
+	probe := *candidate
+	probe.Spec.ExtensionCheck = &ExtensionCheckRequest{Work: candidate.Spec.workType()}
+	probe.Spec.FanOut, probe.FanOut = nil, nil
+	check := q.memoryCandidate(&probe, m)
+	var fit targetFit
+	fitsResourcesChecked(check, m, m.TotalMemoryGB, &fit)
+	failure := hostFitFailure(m, check.Spec.Needs.MemoryGB, check.Spec.Needs.HostMemoryGB)
+	fit.check(failure == "", failure)
+	if fit.first != "" {
+		return "native qualification blocked: " + targetFitReason(fit.first, check, m)
+	}
+	if !environmentReady(check, m) && (!m.EnvironmentBuilder || q.environmentFailureBlocked(check, m)) {
+		return "extension preparation is unavailable on this target"
+	}
+	return ""
+}
+
+const submitToQualify = "submit the job without require_target to request native qualification"
+
+func (q *Queue) resolveQualification(j *Job, m *Machine) (state, reason string) {
+	state, reason = "unavailable", "no compatible variant for "+targetLabel(portabilityTarget(jobTargetOn(j, m)))
+	if len(m.groupMembers) != 0 {
+		return "unavailable", "card groups require a qualified variant on every card; see the individual device targets"
+	}
+	for _, candidate := range extensionJobs(j, m, false) {
+		if len(candidate.Extensions) != 1 {
+			continue
+		}
+		if !memorySizingTargetFits(candidate, m) || !q.structuralDemandPolicyIgnoringMaintenance(candidate, m) {
+			if state == "unavailable" {
+				reason = "job requirements or admission policy prevent native qualification on this target"
+			}
+			continue
+		}
+		h, blocked, active := q.nativeCheckProgress(candidate, m, true)
+		switch {
+		case active:
+			return "qualifying", h.Reason
+		case !blocked && h.Next == submitToQualify:
+			state, reason = "submit_to_qualify", h.Reason+"; "+h.Next
+		case !blocked:
+			return "qualifying", h.Reason
+		case state == "unavailable":
+			reason = h.Reason
+		}
+	}
+	return state, reason
+}
+
 func logicalCPUs(m *Machine) int {
 	if m.CapabilityProfile != nil {
 		return m.CapabilityProfile.LogicalCPUs
