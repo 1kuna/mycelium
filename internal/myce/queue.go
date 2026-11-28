@@ -2268,6 +2268,13 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 		if old != nil && (old.Gone || q.unreported[m.ID] || q.networkQuiet || !q.s.NetworkRecoveryAt.IsZero() && old.LastSeen.Before(q.s.NetworkRecoveryAt)) {
 			q.discontinueContactCadence(m.ID)
 		}
+		var rebaseGap time.Duration
+		if r := q.s.ExternalMemory[hostID(&m)]; r != nil && r.Rebase != nil {
+			// Use the delivered cadence learned before this arrival. A gap
+			// must not qualify itself. Silence past the fleet liveness
+			// ceiling cannot establish continuity at any delivered cadence.
+			rebaseGap = min(q.workerArrivalAllowanceFrom(&m, 2*checkinPeriod(c.period)), fleetProofMaxAge)
+		}
 		q.acceptContactPeriod(&m, c.period, c.contact)
 		if catalogStale {
 			// Keep installer custody evidence current. A drained worker with the
@@ -2288,6 +2295,9 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 		q.recordExternalMemory(&m)
 		if m.memoryShadowOrder == healthReportOrder {
 			q.observeMemoryOwners(&m, old, memoryReceivedAt, c.period)
+			if rebaseGap > 0 {
+				q.observeHostMemoryRebase(&m, memoryReceivedAt, rebaseGap)
+			}
 		}
 		q.observePoolAvailability(&m, c.period, memoryReceivedAt)
 		if sample := q.poolAvailability[m.ID]; sample.session == m.Session && sample.at.Equal(memoryReceivedAt) {

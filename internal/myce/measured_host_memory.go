@@ -81,11 +81,23 @@ func (q *Queue) measuredHostMemoryBudget(m *Machine, policy HostMemoryBudget) (H
 
 func deriveMeasuredHostMemoryBudget(m *Machine, policy HostMemoryBudget, role string, h *ExternalMemoryHistory) (HostMemoryBudget, *HostMemoryDerivation) {
 	d := &HostMemoryDerivation{Source: "authored_fallback", FallbackGB: policy.GiB, AllowanceGB: policy.GiB, Reason: "no qualified quiescent memory history", Role: role}
+	rebasePending := h != nil && !h.RebaseRequestedAt.IsZero()
 	o := m.MemoryObservation
 	if h == nil || h.Quiescent == nil || h.Quiescent.Week.Samples == 0 || !validHostMemoryObservation(o) || o.BaselineVersion != 1 {
+		if rebasePending {
+			d.Reason = "using authored fallback while operator rebase awaits one continuous hour of quiescent samples"
+		}
 		return policy, d
 	}
-	d.Source, d.Reason = "quiescent_v1", ""
+	d.Source, d.BaselineWindow = "quiescent_v1", "7d"
+	d.Reason = "using retained seven-day quiescent history"
+	if !h.RebasedFrom.IsZero() {
+		d.BaselineWindow, d.BaselineSince = "post_rebase", h.RebasedFrom
+		d.Reason = "operator rebase qualified by one continuous hour of quiescent samples"
+	}
+	if rebasePending {
+		d.Reason = "keeping current baseline while operator rebase awaits one continuous hour of quiescent samples"
+	}
 	d.History = h.Quiescent.Week
 	d.TotalGB, d.BaselineMaxGB = o.TotalGB, d.History.MaxGB
 	if m.CapabilityProfile != nil && m.CapabilityProfile.SystemMemoryBytes > 0 {

@@ -460,7 +460,7 @@ func compactExternalEvidence(r *externalMemoryRing, now time.Time, budget uint64
 			continue
 		}
 		start := b.Start.Truncate(width)
-		index := int(start.UnixNano() / int64(width) % int64(slots+1))
+		index := externalBucketIndex(start, slots)
 		buckets[index] = mergeExternalMemoryBucket(buckets[index], b)
 		buckets[index].Start = start
 	}

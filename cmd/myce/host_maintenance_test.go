@@ -191,11 +191,16 @@ func TestHostMaintenanceInstalledAuthority(t *testing.T) {
 			return len(s.DeviceMaintenance) == 1 && !s.DeviceMaintenance[0].Disabled
 		}},
 		{[]string{"drain", "host"}, func(s myce.HostMaintenanceStatus) bool { return s.Policy.Mode == "drained" }},
-		{[]string{"budget", "host", "--memory-budget-gb", "4"}, func(s myce.HostMaintenanceStatus) bool {
-			return s.Policy.MemoryBudget != nil && s.Policy.MemoryBudget.Bytes == 4<<30
+		{[]string{"budget", "host", "--memory-budget-gb", "4", "--memory-budget-measured"}, func(s myce.HostMaintenanceStatus) bool {
+			return s.Policy.MemoryBudget != nil && s.Policy.MemoryBudget.Bytes == 4<<30 && s.Policy.MemoryBudget.Measured
+		}},
+		{[]string{"rebase-memory", "host"}, func(s myce.HostMaintenanceStatus) bool {
+			return s.Policy.Mode == "drained" && s.ExternalMemory != nil && !s.ExternalMemory.RebaseRequestedAt.IsZero()
 		}},
 		{[]string{"placement", "host", "--last-resort=true"}, func(s myce.HostMaintenanceStatus) bool { return s.Policy.LastResort }},
-		{[]string{"resume", "host"}, func(s myce.HostMaintenanceStatus) bool { return s.Policy.Mode == "enabled" }},
+		{[]string{"resume", "host"}, func(s myce.HostMaintenanceStatus) bool {
+			return s.Policy.Mode == "enabled" && s.ExternalMemory != nil && s.ExternalMemory.RebaseRequestedAt.IsZero()
+		}},
 	} {
 		var out bytes.Buffer
 		var status myce.HostMaintenanceStatus
