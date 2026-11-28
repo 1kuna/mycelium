@@ -325,6 +325,21 @@ func (c EnvironmentCatalog) resolveEnvironment(e Environment) (map[string]Enviro
 		}
 		return out, nil
 	}
+	out, err := snapshotInlineEnvironment(e)
+	if err != nil {
+		return nil, err
+	}
+	// Every platform recipe freezes the same lock; check it once.
+	for _, r := range out {
+		if err := checkInlinePixiLock(context.Background(), r); err != nil {
+			return nil, rejectFieldRule("job_environment_invalid", err)
+		}
+		break
+	}
+	return out, nil
+}
+
+func snapshotInlineEnvironment(e Environment) (map[string]EnvironmentRecipe, error) {
 	out := map[string]EnvironmentRecipe{}
 	for _, backend := range acceleratorBackends {
 		p := backend.platform
@@ -340,13 +355,6 @@ func (c EnvironmentCatalog) resolveEnvironment(e Environment) (map[string]Enviro
 			return nil, err
 		}
 		out[p] = r
-	}
-	// Every platform recipe freezes the same lock; check it once.
-	for _, r := range out {
-		if err := checkInlinePixiLock(context.Background(), r); err != nil {
-			return nil, rejectFieldRule("job_environment_invalid", err)
-		}
-		break
 	}
 	return out, nil
 }
