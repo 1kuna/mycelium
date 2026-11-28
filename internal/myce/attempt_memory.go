@@ -451,12 +451,15 @@ var (
 	errAttemptMemoryPending     = errors.New("attempt GPU memory not available yet")
 	errAttemptMemoryUnsupported = errors.New("attempt GPU memory accounting unsupported")
 	errDeviceMemoryNotReported  = errors.New("attempt GPU processes listed without per-process memory")
+	errAttemptDRMRead           = errors.New("attempt DRM fdinfo unreadable")
 )
 
 const (
 	deviceMemoryNoSample    = "no usable per-process sample"
 	deviceMemoryUnsupported = "per-process accounting unsupported or invalid"
 	deviceMemoryInventory   = "attempt process inventory unavailable"
+	deviceMemoryDRMRead     = "attempt DRM fdinfo unreadable"
+	deviceMemoryDRMCounter  = "attempt DRM client missing card counter or identity"
 	deviceMemoryTimeout     = "device sampler did not finish"
 	deviceMemoryNoCgroup    = "attempt cgroup unavailable"
 	deviceMemoryNotReported = "per-process memory not reported; host delta unavailable"
@@ -544,12 +547,13 @@ func drmAttemptMemory(b []byte, pci string) (string, float64, float64, error) {
 	var invalid bool
 	var total float64
 	host := -1.0
-	found := false
+	found, drm := false, false
 	for _, line := range strings.Split(string(b), "\n") {
 		key, val, ok := strings.Cut(line, ":")
 		if !ok {
 			continue
 		}
+		drm = drm || strings.HasPrefix(key, "drm-")
 		val = strings.TrimSpace(val)
 		switch key {
 		case "drm-client-id":
@@ -570,11 +574,14 @@ func drmAttemptMemory(b []byte, pci string) (string, float64, float64, error) {
 		}
 	}
 	pdev = normalizePCIAddress(pdev)
-	if !found || client == "" || pci == "" || pdev != pci {
+	if !drm || pdev != "" && pdev != pci {
 		return "", 0, 0, errAttemptMemoryPending
 	}
 	if invalid {
 		return "", 0, 0, errAttemptMemoryUnsupported
+	}
+	if !found || client == "" || pdev == "" {
+		return "", 0, 0, errDeviceMemoryNotReported
 	}
 	return pdev + "/" + client, total, host, nil
 }
@@ -638,6 +645,9 @@ func (w Worker) observeDeviceMemoryWith(ctx context.Context, inventory func() (m
 	result := make(chan deviceMemoryResult, 1)
 	started := clock.Now()
 	discreteXPU := w.Machine.GPU == "xpu" && !w.Machine.UnifiedMemory && len(w.selectedDevices) <= 1
+	if discreteXPU && a != nil && !a.payloadStartedAt.IsZero() {
+		started = a.payloadStartedAt
+	}
 	go func() {
 		peak := &AttemptMemoryPeak{DeviceUnavailable: deviceMemoryNoSample}
 		unreported := false
@@ -649,6 +659,9 @@ func (w Worker) observeDeviceMemoryWith(ctx context.Context, inventory func() (m
 			sampling.jitter = 5 * time.Millisecond
 		}
 		defer func() {
+			if discreteXPU && sampling.Samples == 0 && sampling.CoverageError == "" {
+				sampling.fail(deviceMemoryNoSample)
+			}
 			peak.DeviceSampling = sampling.finish(clock.Now(), period)
 			result <- deviceMemoryResult{peak: peak, unreported: unreported}
 		}()
@@ -666,20 +679,30 @@ func (w Worker) observeDeviceMemoryWith(ctx context.Context, inventory func() (m
 			case <-ctx.Done():
 				return
 			case <-sampleTick:
-				started := clock.Now()
+				if ctx.Err() != nil {
+					return
+				}
+				tickStart := clock.Now()
 				report := func(sample *AttemptMemoryPeak) {
 					if sink != nil && ctx.Err() == nil {
-						sink(started, clock.Now(), sample, period, true)
+						sink(tickStart, clock.Now(), sample, period, true)
 					}
 				}
 				ids, known, err := inventory()
+				inventoryEnd := clock.Now()
+				if ctx.Err() != nil {
+					return
+				}
+				if discreteXPU {
+					sampling.MaxInventorySeconds = max(sampling.MaxInventorySeconds, inventoryEnd.Sub(tickStart).Seconds())
+				}
 				if err != nil {
-					sampling.incomplete = true
+					sampling.fail(deviceMemoryInventory)
 					report(&AttemptMemoryPeak{DeviceUnavailable: deviceMemoryInventory})
 					peak = sampledMemoryPeak(peak, &AttemptMemoryPeak{DeviceUnavailable: deviceMemoryInventory})
 					continue
 				}
-				if len(ids) == 0 {
+				if len(ids) == 0 && !discreteXPU {
 					continue
 				}
 
@@ -690,28 +713,43 @@ func (w Worker) observeDeviceMemoryWith(ctx context.Context, inventory func() (m
 				} else {
 					gb, _, err = w.attemptDeviceMemoryReading(ctx, ids, fs, nil, known)
 				}
+				now := clock.Now()
+				if discreteXPU {
+					sampling.MaxDRMReadSeconds = max(sampling.MaxDRMReadSeconds, now.Sub(inventoryEnd).Seconds())
+					if ctx.Err() != nil {
+						return
+					}
+				}
+				if discreteXPU && (errors.Is(err, errAttemptDRMRead) || errors.Is(err, errDeviceMemoryNotReported)) {
+					reason := deviceMemoryDRMRead
+					if errors.Is(err, errDeviceMemoryNotReported) {
+						reason = deviceMemoryDRMCounter
+					}
+					sampling.fail(reason)
+					failure := &AttemptMemoryPeak{DeviceUnavailable: reason}
+					report(failure)
+					peak = sampledMemoryPeak(peak, failure)
+					continue
+				}
 				if errors.Is(err, errDeviceMemoryNotReported) {
 					unreported = true
-					sampling.incomplete = true
+					sampling.fail(deviceMemoryNotReported)
 					report(&AttemptMemoryPeak{DeviceUnavailable: deviceMemoryNotReported})
 					continue
 				}
 				if err != nil {
 					if !errors.Is(err, errAttemptMemoryPending) {
-						sampling.incomplete = true
+						sampling.fail(deviceMemoryUnsupported)
 						report(&AttemptMemoryPeak{DeviceUnavailable: deviceMemoryUnsupported})
 						peak = sampledMemoryPeak(peak, &AttemptMemoryPeak{DeviceUnavailable: deviceMemoryUnsupported})
 						return
 					}
-					// XPU can poll before a matching DRM client exists.
-					// Count pending reads as missed cycles in its coverage.
-					sampling.incomplete = sampling.incomplete || !discreteXPU
+					sampling.fail(deviceMemoryNoSample)
 					report(&AttemptMemoryPeak{DeviceUnavailable: deviceMemoryNoSample})
 					continue
 				}
 
 				report(&AttemptMemoryPeak{DeviceGB: &gb})
-				now := clock.Now()
 				sampling.observe(now, gb, period)
 				margin := growth.observe(now, gb)
 				peak = sampledMemoryPeak(peak, &AttemptMemoryPeak{DeviceGB: &gb, DeviceGrowthGB: &margin})
@@ -774,24 +812,26 @@ func xpuAttemptDeviceSample(w Worker, ids map[int]bool, fs memoryFS) (device, ho
 	clients := map[string]float64{}
 	system := map[string]float64{}
 	for pid := range ids {
-		entries, err := fs.ReadDir(filepath.Join("/proc", strconv.Itoa(pid), "fdinfo"))
+		dir := filepath.Join("/proc", strconv.Itoa(pid), "fdinfo")
+		entries, err := fs.ReadDir(dir)
 		if err != nil {
-			continue
+			return 0, 0, false, errAttemptDRMRead
 		}
 		for _, entry := range entries {
-			b, err := fs.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "fdinfo", entry.Name()))
+			b, err := fs.ReadFile(filepath.Join(dir, entry.Name()))
 			if err != nil {
-				continue
+				return 0, 0, false, errAttemptDRMRead
 			}
 			key, gb, pinned, err := drmAttemptMemory(b, w.selectedDevice.pciAddress)
-			if errors.Is(err, errAttemptMemoryUnsupported) {
+			if err == errAttemptMemoryPending {
+				continue
+			}
+			if err != nil {
 				return 0, 0, false, err
 			}
-			if err == nil {
-				clients[key] = max(clients[key], gb)
-				if pinned >= 0 {
-					system[key] = max(system[key], pinned)
-				}
+			clients[key] = max(clients[key], gb)
+			if pinned >= 0 {
+				system[key] = max(system[key], pinned)
 			}
 		}
 	}
@@ -801,9 +841,8 @@ func xpuAttemptDeviceSample(w Worker, ids map[int]bool, fs memoryFS) (device, ho
 	for _, gb := range system {
 		host += gb
 	}
-	if len(clients) == 0 {
-		return 0, 0, false, errAttemptMemoryPending
-	}
+	// A readable inventory with no client on the assigned card measures zero.
+	// A partial inventory returns above and cannot become a zero or partial sum.
 	return device, host, len(system) == len(clients), nil
 }
 

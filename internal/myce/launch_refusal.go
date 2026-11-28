@@ -50,6 +50,15 @@ func legacyCompletionInput(in any) (any, bool) {
 	changed := execution != result.ExecutionCause || cleanup != result.CleanupCause || result.CheckpointFloorMissing != nil
 	result.ExecutionCause, result.CleanupCause = execution, cleanup
 	result.CheckpointFloorMissing = nil
+	if peak := result.MemoryPeak; peak != nil && peak.DeviceSampling != nil {
+		sampling := *peak.DeviceSampling
+		if sampling.CoverageError != "" || sampling.MaxInventorySeconds != 0 || sampling.MaxDRMReadSeconds != 0 {
+			sampling.CoverageError, sampling.MaxInventorySeconds, sampling.MaxDRMReadSeconds = "", 0, 0
+			copy := *peak
+			copy.DeviceSampling = &sampling
+			result.MemoryPeak, changed = &copy, true
+		}
+	}
 	return result, changed
 }
 

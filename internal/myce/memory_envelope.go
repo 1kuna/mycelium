@@ -303,7 +303,7 @@ func mergeMemoryPeaks(old, next *AttemptMemoryPeak) *AttemptMemoryPeak {
 	} else {
 		// Publish only worker-owned labels, never raw command errors or output.
 		switch next.DeviceUnavailable {
-		case deviceMemoryNoSample, deviceMemoryUnsupported, deviceMemoryInventory, deviceMemoryTimeout, deviceMemoryNoCgroup, deviceMemoryNotReported, deviceMemoryShared, deviceUnifiedUncertain:
+		case deviceMemoryNoSample, deviceMemoryUnsupported, deviceMemoryInventory, deviceMemoryDRMRead, deviceMemoryDRMCounter, deviceMemoryTimeout, deviceMemoryNoCgroup, deviceMemoryNotReported, deviceMemoryShared, deviceUnifiedUncertain:
 			out.DeviceUnavailable = next.DeviceUnavailable
 		}
 	}

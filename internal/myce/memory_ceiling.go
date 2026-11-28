@@ -61,6 +61,7 @@ type memoryAttempt struct {
 	bytes             int64
 	pageSize          int
 	clock             Clock
+	payloadStartedAt  time.Time // Plain command's release boundary, before observer setup.
 	// Latest per-process device sample, for live planning credit (#596).
 	device atomic.Pointer[hostMemorySample]
 }

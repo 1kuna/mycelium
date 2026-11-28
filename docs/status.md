@@ -86,6 +86,15 @@ stage when known. Compact JSON reports `hyphas[].fleet_proof_issue` and machine
 detail reports `machines[].fleet_proof_issue`. The worker log also records
 changes to failure codes, including while the queue is still on an older release.
 
+For a completed XPU job, check the matching attempt in
+`myce status --json JOB_ID`. Under `memory_attempts[].memory_peak.device_sampling`,
+`coverage_error` identifies the first detected coverage failure and the maximum
+inventory and DRM read durations help distinguish slow reads from samples
+that never ran. A readable poll with no DRM client on the assigned card counts
+as zero. An unreadable inventory, missing client counter or excessive sampling
+gap prevents that attempt from teaching a card peak. An entirely zero run
+also does not establish a card charge.
+
 For a refused worker start, use `myce status --history JOB_ID` or read the
 exact attempt's `execution_cause.launch_refusal` in `myce status --json JOB_ID`.
 The worker journal records the same boundary and class as
@@ -317,7 +326,7 @@ maps link to their element types; timestamps are JSON time strings.
 | <a id="fields-devicefaultstartwait"></a>**DeviceFaultStartWait** | `since`: timestamp; `remaining`: number |
 | <a id="fields-devicehealthfailure"></a>**DeviceHealthFailure** | `code`: string; `component?`: string; `exit_status?`: number; `observed_at?`: timestamp |
 | <a id="fields-devicemaintenance"></a>**DeviceMaintenance** | `host`: string; `platform`: string; `identity`: string; `disabled`: boolean; `reason?`: string; `updated_at`: timestamp; `revision`: number |
-| <a id="fields-devicememorysampling"></a>**DeviceMemorySampling** | `samples`: number; `complete`: boolean; `min_gb`: number; `max_gb`: number; `last_gb`: number; `max_step_gb`: number; `last_step_gb`: number; `first_at_seconds`: number; `peak_at_seconds`: number; `elapsed_seconds`: number; `max_interval_seconds`: number |
+| <a id="fields-devicememorysampling"></a>**DeviceMemorySampling** | `samples`: number; `complete`: boolean; `min_gb`: number; `max_gb`: number; `last_gb`: number; `max_step_gb`: number; `last_step_gb`: number; `first_at_seconds`: number; `peak_at_seconds`: number; `elapsed_seconds`: number; `max_interval_seconds`: number; `coverage_error?`: string; `max_inventory_seconds?`: number; `max_drm_read_seconds?`: number |
 | <a id="fields-devicepoolstop"></a>**DevicePoolStop** | `observed_at`: timestamp; `budget_gb`: number; `used_gb`: number; `free_gb`: number; `memory_measured`: boolean; `overage_gb`: number; `trigger`: string |
 | <a id="fields-devicerecovery"></a>**DeviceRecovery** | `observed_at?`: timestamp; `fault_event`: string; `healthy_since`: timestamp; `cleared_at`: timestamp; `observation_seconds`: number; `probe`: string |
 | <a id="fields-devicetelemetry"></a>**DeviceTelemetry** | `at`: timestamp; `age_seconds`: number; `free_gb?`: number; `active_percent?`: number; `source`: string |

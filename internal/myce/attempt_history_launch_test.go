@@ -103,6 +103,48 @@ func TestMissingCheckpointFloorCompletionWireCompatibility(t *testing.T) {
 	}
 }
 
+func TestDeviceCoverageCompletionWireCompatibility(t *testing.T) {
+	result := Result{
+		Machine: "worker", Session: "session", Execution: Execution{ID: "job", Attempt: 3}, Success: true,
+		MemoryPeak: &AttemptMemoryPeak{
+			DeviceGB: shadowGB(8),
+			DeviceSampling: &DeviceMemorySampling{
+				Samples: 15, MaxGB: 8, CoverageError: deviceMemoryDRMRead,
+				MaxInventorySeconds: .001, MaxDRMReadSeconds: .002,
+			},
+		},
+	}
+	calls := make(chan bool, 2)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var previous struct {
+			Result
+			MemoryPeak struct {
+				AttemptMemoryPeak
+				DeviceSampling *struct {
+					DeviceMemorySampling
+					CoverageError       struct{} `json:"coverage_error"`
+					MaxInventorySeconds struct{} `json:"max_inventory_seconds"`
+					MaxDRMReadSeconds   struct{} `json:"max_drm_read_seconds"`
+				} `json:"device_sampling"`
+			} `json:"memory_peak"`
+		}
+		accepted := decode(w, r, &previous)
+		calls <- accepted
+		if accepted && (previous.Execution != result.Execution || previous.Session != result.Session ||
+			previous.MemoryPeak.DeviceSampling == nil || previous.MemoryPeak.DeviceSampling.Complete ||
+			previous.MemoryPeak.DeviceSampling.MaxGB != 8) {
+			t.Error("previous queue lost exact-attempt measurements or accepted a coverage gap")
+		}
+	}))
+	defer server.Close()
+	if err := (Client{URL: server.URL}).Call(t.Context(), http.MethodPost, "/api/workers/complete", &result, nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(calls) != 2 || <-calls || !<-calls || result.MemoryPeak.DeviceSampling.CoverageError != deviceMemoryDRMRead {
+		t.Fatal("expected one downgrade preserving the worker's diagnostics")
+	}
+}
+
 // #379: run the real native preparation path, never start a payload, then
 // acknowledge all three exact refusals and reopen the durable queue.
 func TestAttemptHistoryLaunchRefusal(t *testing.T) {
