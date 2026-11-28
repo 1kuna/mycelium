@@ -1,6 +1,6 @@
 # Wait and status
 
-Detail for [wait and recovery](../SKILL.md#wait-inspect-and-recover). A field your installed
+Detail for [while it runs](../SKILL.md#while-it-runs). A field your installed
 queue or worker doesn't return is unknown, not false.
 
 ## Waiting
@@ -117,6 +117,9 @@ queue's own p99 request periods with no release while callers wait (at least
   429/503 after `Retry-After`.
 - `submission unconfirmed` names its cause (`queue_stalled`, overload or
   transport); rerun the same command with the same key.
+- For a `client_rate_limited` 429, honor `Retry-After`. The response and queue
+  log include the route class, client kind, queued lock wait, learned lock
+  baseline and observations in flight at rejection.
 - Held batch waits (`myce wait`, `wait_many`) are paced by the wait protocol and
   not watched. File transfers use their own byte-progress windows.
 
