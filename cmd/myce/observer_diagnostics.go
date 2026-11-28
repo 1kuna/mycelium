@@ -187,6 +187,145 @@ func observerStatusCommand(root string, out io.Writer) error {
 	}{state, locked, supervision})
 }
 
+// Only receipt identity and local lifecycle state leave the registry. This is
+// a snapshot of persisted state, with no queue read or notifier invocation.
+type observerArmDiagnostic struct {
+	SnapshotID       string `json:"snapshot_id"`
+	JobID            string `json:"job_id,omitempty"`
+	ArmNonce         string `json:"arm_nonce,omitempty"`
+	ReceiptState     string `json:"receipt_state"`
+	Observation      string `json:"observation"`
+	ObservationError string `json:"observation_error,omitempty"`
+	DeliveryStatus   string `json:"delivery_status,omitempty"`
+	DeliveryID       string `json:"delivery_id,omitempty"`
+	PendingDelivery  bool   `json:"pending_delivery"`
+}
+
+// The observer registry also holds queue authority and wake environments. Read
+// only the registration fields needed to find and classify its receipt.
+type observerArmRegistration struct {
+	Directory string `json:"directory"`
+	Observer  struct {
+		Notify string `json:"notify"`
+	} `json:"observer"`
+}
+
+func loadObserverArm(entry string) (reg observerArmRegistration, receipt profileReceipt, snapshot observerArmDiagnostic, err error) {
+	if err = readProfileJSON(entry, &reg); err != nil {
+		return
+	}
+	if !filepath.IsAbs(reg.Directory) || filepath.Base(entry) != profileHash(reg.Directory)+".json" {
+		err = errors.New("invalid observer registration")
+		return
+	}
+	if err = readProfileJSON(filepath.Join(reg.Directory, "receipt.json"), &receipt); err != nil {
+		return
+	}
+	snapshot = observerArmDiagnostic{
+		JobID: receipt.JobID, ArmNonce: receipt.ArmNonce, ReceiptState: receipt.Status,
+		Observation: receipt.Observation, ObservationError: receipt.ObservationError,
+		DeliveryStatus: receipt.DeliveryStatus, DeliveryID: receipt.DeliveryID,
+		PendingDelivery: receipt.PendingNotification != nil || receipt.DeliveryStatus == "pending",
+	}
+	if receipt.PendingNotification != nil {
+		snapshot.DeliveryID = receipt.PendingNotification.DeliveryID
+	}
+	snapshot.SnapshotID = profileHash(struct {
+		Entry, ReceiptNonce, Delivery string
+		HasNotifier                   bool
+		Arm                           observerArmDiagnostic
+	}{entry, receipt.Nonce, receipt.Delivery, reg.Observer.Notify != "", snapshot})
+	return
+}
+
+func observerRegistrationPaths(root string) ([]string, error) {
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return nil, waitError(2, "observer registry could not be listed")
+	}
+	var paths []string
+	for _, entry := range entries {
+		if !entry.IsDir() && filepath.Ext(entry.Name()) == ".json" {
+			paths = append(paths, filepath.Join(root, entry.Name()))
+		}
+	}
+	return paths, nil
+}
+
+func observerArmsCommand(root string, out io.Writer) error {
+	entries, err := observerRegistrationPaths(root)
+	if err != nil {
+		return err
+	}
+	inventory := struct {
+		Arms       []observerArmDiagnostic `json:"arms"`
+		Unreadable int                     `json:"unreadable"`
+	}{Arms: []observerArmDiagnostic{}}
+	for _, entry := range entries {
+		_, _, arm, err := loadObserverArm(entry)
+		if err != nil {
+			inventory.Unreadable++
+			continue
+		}
+		inventory.Arms = append(inventory.Arms, arm)
+	}
+	return json.NewEncoder(out).Encode(inventory)
+}
+
+func retireObserverArm(root, snapshotID string, out io.Writer) error {
+	entries, err := observerRegistrationPaths(root)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		reg, _, arm, err := loadObserverArm(entry)
+		if err == nil && arm.SnapshotID == snapshotID {
+			retired, err := retireObserverArmLocked(entry, reg.Directory, snapshotID)
+			if err != nil {
+				return err
+			}
+			return json.NewEncoder(out).Encode(retired)
+		}
+	}
+	return waitError(2, "observer arm snapshot no longer matches; refresh --observer-arms")
+}
+
+func retireObserverArmLocked(entry, dir, snapshotID string) (observerArmDiagnostic, error) {
+	lock, err := profileLock(filepath.Join(dir, "watch.lock"))
+	if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
+		return observerArmDiagnostic{}, waitError(2, "observer arm has an active watch owner")
+	}
+	if err != nil {
+		return observerArmDiagnostic{}, waitError(2, "observer arm watch lock is unavailable")
+	}
+	defer lock.Close()
+	// Registration and receipt may have changed since inventory or before we
+	// took the lock. Rearming and discovery hold the same lock.
+	reg, receipt, arm, err := loadObserverArm(entry)
+	if err != nil || reg.Directory != dir || arm.SnapshotID != snapshotID {
+		return observerArmDiagnostic{}, waitError(2, "observer arm snapshot no longer matches; refresh --observer-arms")
+	}
+	if arm.PendingDelivery {
+		return observerArmDiagnostic{}, waitError(2, "observer arm delivery is pending or ambiguous")
+	}
+	switch receipt.Status {
+	case "succeeded", "failed", "cancelled":
+	default:
+		return observerArmDiagnostic{}, waitError(2, "observer arm receipt does not prove a terminal job")
+	}
+	hasNotifier := reg.Observer.Notify != ""
+	if receipt.JobID == "" || receipt.ArmNonce == "" || receipt.ObservationError != "" ||
+		!profileObservationSettled(receipt, hasNotifier) ||
+		(hasNotifier && receipt.DeliveryID == "") ||
+		(!hasNotifier && (receipt.Delivery != "not_configured" || receipt.DeliveryID != "")) {
+		return observerArmDiagnostic{}, waitError(2, "observer arm receipt does not prove settled delivery for this arm")
+	}
+	if err := os.Remove(entry); err != nil {
+		return observerArmDiagnostic{}, waitError(2, "observer arm registration could not be retired; refresh --observer-arms")
+	}
+	return arm, nil
+}
+
 // Network operations report independently of the coordinator, so a parked
 // authority retains its own last boundary while other authorities make progress.
 type observerReadDiagnostic struct {
