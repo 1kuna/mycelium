@@ -7,11 +7,13 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/attr.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <sysexits.h>
 #include <time.h>
 #include <unistd.h>
+#include <uuid/uuid.h>
 
 #ifndef NETFS_MOUNT_PARENT
 #define NETFS_MOUNT_PARENT @"/Volumes"
@@ -20,6 +22,7 @@
 enum {
     exitRefusedMount = 79,
     exitStateMismatch = 80,
+    recoveryIdentitySize = 64, // version, UUID, uint64 inode
     retryLimit = 2,
     retryWindow = 15 * 60,
     retryBackoff = 2 * 60,
@@ -136,7 +139,7 @@ static BOOL holdAtPath(int directory, int hold) {
 
 static BOOL recoveryDirectoryAtPath(int directory, const char *path) {
     struct stat info;
-    return fstat(directory, &info) == 0 && (info.st_mode & 0777) == 0700 && directoryAtPath(directory, path);
+    return fstat(directory, &info) == 0 && (info.st_mode & 07777) == 0700 && directoryAtPath(directory, path);
 }
 
 static int checkHold(int directory, const char *path) {
@@ -352,22 +355,75 @@ static int mountWithHold(NSURL *url, NSString *point, const char *source, DIR *t
     return status;
 }
 
+static BOOL readRecoveryIdentity(int directory, struct stat *info, char *identity) {
+    if (fstat(directory, info) != 0 || (info->st_mode & 07777) != 0700 || info->st_uid != geteuid()) {
+        return NO;
+    }
+    struct attrlist request = {
+        .bitmapcount = ATTR_BIT_MAP_COUNT,
+        .commonattr = ATTR_CMN_RETURNED_ATTRS,
+        .volattr = ATTR_VOL_INFO | ATTR_VOL_UUID,
+    };
+    struct {
+        uint32_t length;
+        attribute_set_t returned;
+        uuid_t uuid;
+    } attributes = {0};
+    // Read the UUID from the opened volume, without resolving the path again.
+    if (fgetattrlist(directory, &request, &attributes, sizeof(attributes), 0) != 0 ||
+        attributes.length != sizeof(attributes) || !(attributes.returned.volattr & ATTR_VOL_UUID) ||
+        uuid_is_null(attributes.uuid)) {
+        return NO;
+    }
+    uuid_string_t uuid;
+    uuid_unparse_lower(attributes.uuid, uuid);
+    snprintf(identity, recoveryIdentitySize, "v2:%s:%llu", uuid, (unsigned long long)info->st_ino);
+    return YES;
+}
+
+static BOOL matchesRecoveryIdentity(const char *previous, const char *identity, struct stat info) {
+    if (strcmp(previous, identity) == 0) {
+        return YES;
+    }
+    // A legacy pin still works on the recorded device during an upgrade.
+    // Without its volume UUID, a changed device cannot be verified.
+    char legacy[recoveryIdentitySize];
+    snprintf(legacy, sizeof(legacy), "%u:%llu", (unsigned int)info.st_dev, (unsigned long long)info.st_ino);
+    return strcmp(previous, legacy) == 0;
+}
+
 static int openRecoveryDirectory(const char *path, const char *identity) {
     int directory = openLocalDirectory(path);
     if (directory < 0) {
         return -1;
     }
     struct stat info;
-    if (fstat(directory, &info) == 0 && (info.st_mode & 0777) == 0700) {
-        char actualIdentity[64];
-        snprintf(actualIdentity, sizeof(actualIdentity), "%u:%llu",
-                 (unsigned int)info.st_dev, (unsigned long long)info.st_ino);
-        if (strcmp(actualIdentity, identity) == 0) {
-            return directory;
-        }
+    char actualIdentity[recoveryIdentitySize];
+    if (readRecoveryIdentity(directory, &info, actualIdentity) && matchesRecoveryIdentity(identity, actualIdentity, info)) {
+        return directory;
     }
     close(directory);
     return -1;
+}
+
+static int printRecoveryIdentity(NSString *path, const char *previous) {
+    if (!validAbsolutePath(path)) {
+        return EX_USAGE;
+    }
+    int directory = openLocalDirectory(path.fileSystemRepresentation);
+    if (directory < 0) {
+        return exitStateMismatch;
+    }
+    char identity[recoveryIdentitySize];
+    struct stat info;
+    BOOL valid = readRecoveryIdentity(directory, &info, identity) &&
+                 (previous == NULL || matchesRecoveryIdentity(previous, identity, info)) &&
+                 recoveryDirectoryAtPath(directory, path.fileSystemRepresentation);
+    close(directory);
+    if (!valid) {
+        return exitStateMismatch;
+    }
+    return puts(identity) == EOF ? EX_IOERR : EX_OK;
 }
 
 static int checkOrMount(NSURL *url, NSString *point, const char *source, const char *directoryPath,
@@ -404,6 +460,12 @@ static int checkOrMount(NSURL *url, NSString *point, const char *source, const c
 
 int main(int argc, const char *argv[]) {
     @autoreleasepool {
+        if (argc > 1 && strcmp(argv[1], "--pin") == 0) {
+            if (argc != 3 && argc != 4) {
+                return EX_USAGE;
+            }
+            return printRecoveryIdentity(@(argv[2]), argc == 4 ? argv[3] : NULL);
+        }
         BOOL checkOnly = argc > 1 && strcmp(argv[1], "--check") == 0;
         int first = checkOnly ? 2 : 1;
         if (argc != first + 5) {

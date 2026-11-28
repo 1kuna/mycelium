@@ -891,6 +891,10 @@ processes and identity. When takeover cannot be proved it waits for natural
 completion, with a visible reason. No SSH, and nothing changes on a host except Mycelium's own
 binary, restarted under its existing service unit.
 
+For a release that changes the separately installed macOS SMB recovery
+helper, also follow the [LaunchAgent upgrade procedure](reference/macos-smb-recovery.md#upgrade-the-launchagent)
+on workers that use it.
+
 Tested fixes deploy without a separate task, bundled one release at a time; roll
 back if the queue is not healthy. Critical updates may deploy during a production
 consumer's run (MY-39); patch time is weighed and is being made quick, but it is
