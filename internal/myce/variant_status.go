@@ -297,7 +297,7 @@ func (q *Queue) variantAdmissionReasons(j *Job, m *Machine) []string {
 }
 
 func (q *Queue) missingVariantAdvice(j *Job) []string {
-	if j.State != "queued" || !dependencyReady(j) || cancelled(j) || j.Pause != nil || len(j.Spec.AllowedMachines) > 0 || len(q.s.Policies[j.Spec.Project].AllowedMachines) > 0 {
+	if j.State != "queued" || !dependencyReady(j) || cancelled(j) || j.Pause != nil || !q.portabilityGapAllowed(j) {
 		return nil
 	}
 	for _, r := range j.VariantEligibility {

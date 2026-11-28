@@ -208,7 +208,7 @@ func TestM3DevModelEnginesPerDevice(t *testing.T) {
 			d.Queue.mu.Lock()
 			defer d.Queue.mu.Unlock()
 			if ctx.Err() != nil {
-				t.Fatalf("call %d placement timed out: %s; slots=%v", i+1, d.Queue.callWait(call), d.Queue.s.ModelSlots)
+				t.Fatalf("call %d placement timed out: %s; slots=%v", i+1, d.Queue.callWait(call).FullText(), d.Queue.s.ModelSlots)
 			}
 			return call.Machine != "" && len(d.Queue.s.ModelSlots) == i+1
 		})

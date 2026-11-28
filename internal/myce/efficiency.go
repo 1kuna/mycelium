@@ -1,6 +1,7 @@
 package myce
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -272,6 +273,7 @@ type EfficiencyReport struct {
 	Jobs                    []EfficiencyWait       `json:"jobs"`
 	Projects                []EfficiencyWait       `json:"projects"`
 	Stranded                []StrandedDemand       `json:"stranded"`
+	Portability             []ProjectPortability   `json:"portability,omitempty"`
 	Restrictions            []ProjectRestrictions  `json:"restrictions"`
 	Predictions             []PredictionError      `json:"predictions"`
 	Wasted                  []WastedAttempt        `json:"wasted_attempts"`
@@ -717,10 +719,29 @@ func (q *Queue) prepareEfficiencyDiagnostics(ctx context.Context) (*efficiencyDi
 	// strandedDemand keeps a separate scan because it relaxes project policy.
 	scan := v.placementScan()
 	categories, kinds := map[string]string{}, map[string]string{}
+	portability := map[projectPortabilityKey]ProjectPortability{}
 	for _, j := range v.liveJobs() {
 		if j.State == "queued" && !cancelled(j) {
 			stranded := v.strandedDemand(j)
 			hold := v.waitHold(j, scan)
+			if portabilityWait(hold.Kind) || hold.Kind == "waiting_for_worker" || hold.Kind == "no_eligible_host" {
+				if hint := v.holdPortability(j, scan); hint != nil {
+					// The raw wait can also mean an idle eligible worker will
+					// pull the job. Use status's diagnosis before counting it.
+					copy := *j
+					copy.wait = hold
+					if observed := v.jobHold(&copy, true, scan); observed != nil && portabilityWait(observed.Kind) {
+						key := projectPortabilityKey{j.Spec.Project, hint.Target, hint.Change}
+						row := portability[key]
+						row.Project = j.Spec.Project
+						row.WaitingJobs++
+						if row.WaitingJobs == 1 || comparePortabilityRoom(*hint, row.Room) > 0 {
+							row.Room = *hint
+						}
+						portability[key] = row
+					}
+				}
+			}
 			categories[j.ID], kinds[j.ID] = hold.efficiencyCategory(), hold.Kind
 			d.blockers[j.ID] = efficiencyBlockerObservation{Category: categories[j.ID], Stranded: len(stranded) > 0, Attempt: j.Attempt, Session: j.Session, Queued: j.Queued}
 			if j.Efficiency != nil {
@@ -734,6 +755,11 @@ func (q *Queue) prepareEfficiencyDiagnostics(ctx context.Context) (*efficiencyDi
 	d.utilization = v.observeUtilization(categories, kinds)
 	v.s.Utilization = v.s.Utilization.observe(d.utilization)
 	d.report = v.efficiencyReport()
+	d.report.Portability = slices.Collect(maps.Values(portability))
+	slices.SortFunc(d.report.Portability, func(a, b ProjectPortability) int {
+		return cmp.Or(cmp.Compare(a.Project, b.Project), cmp.Compare(targetLabel(a.Room.Target), targetLabel(b.Room.Target)),
+			cmp.Compare(a.Room.Change, b.Room.Change))
+	})
 	if week := q.memoryShadow.week(d.report.At); week != nil {
 		v.observeCurrentMemoryStops(week)
 		d.report.ShadowWeek = week
@@ -1319,6 +1345,9 @@ func (r *EfficiencyReport) Lines() []string {
 	}
 	for _, p := range r.Restrictions {
 		lines = append(lines, p.lines("  ")...)
+	}
+	for _, p := range r.Portability {
+		lines = append(lines, p.line())
 	}
 	strandedGroups := map[string]int{}
 	for _, s := range r.Stranded {

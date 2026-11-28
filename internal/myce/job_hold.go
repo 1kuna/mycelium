@@ -49,7 +49,7 @@ func (q *Queue) inventoryFresh(m *Machine) bool {
 
 // Called only on detached observation copies. Sort by the shared closest-fit
 // ordering so targeted GET, aggregate status and resolve choose the same cause.
-func (q *Queue) jobHold(j *Job, resolving bool) (blocker *Hold) {
+func (q *Queue) jobHold(j *Job, resolving bool, scans ...*placementScan) (blocker *Hold) {
 	if j.State != "queued" {
 		return nil
 	}
@@ -65,7 +65,7 @@ func (q *Queue) jobHold(j *Job, resolving bool) (blocker *Hold) {
 	// The scheduler's wait, as its projection computed it when one did.
 	wait := j.wait
 	if wait == nil {
-		wait = q.waitHold(j)
+		wait = q.waitHold(j, scans...)
 	}
 	if wait.Kind == checkpointInputExpiryDue || wait.Kind == "fan_out_dispatched" {
 		return wait
@@ -120,6 +120,13 @@ func (q *Queue) jobHold(j *Job, resolving bool) (blocker *Hold) {
 	defer func() {
 		if blocker == nil {
 			return
+		}
+		if !resolving && portabilityWait(blocker.Kind) {
+			if hint := q.holdPortability(j, q.placementScan(scans...)); hint != nil {
+				copy := *blocker
+				copy.Portability = hint
+				blocker = &copy
+			}
 		}
 		if (j.Spec.Priority == "production" || jobClass(j.Spec) == "production") && j.Spec.ExtensionCheck == nil {
 			if approvals, configured := q.parityApprovals(j.Spec.Project, j.Spec.workType()); configured {
@@ -198,7 +205,7 @@ func (q *Queue) jobHold(j *Job, resolving bool) (blocker *Hold) {
 		return b
 	}
 	if wait.Kind == "no_eligible_host" && q.calls[j.ID] == nil && j.Spec.Needs.Model == "" {
-		scan := q.placementScan()
+		scan := q.placementScan(scans...)
 		for _, t := range targets {
 			if t.fit.failures != 0 || t.m.GPU == "cpu" || t.job.Spec.Needs.cpuOnly() || !q.inventoryFresh(q.s.Machines[t.m.ID]) {
 				continue

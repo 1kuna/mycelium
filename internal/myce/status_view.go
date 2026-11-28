@@ -302,7 +302,7 @@ func JobWork(j *Job) string {
 	return "program"
 }
 
-// Called under the queue lock on a detached status copy. The scheduler's reason
+// Called on a detached status copy. The scheduler's reason
 // is authoritative; status only words it for readers.
 func (q *Queue) statusWaitingReason(j *Job) string {
 	j.Hold = q.jobHold(j, false)

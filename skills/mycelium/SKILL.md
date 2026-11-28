@@ -175,6 +175,7 @@ production stages you cannot submit yet.
   preparation and recovery waits; a new submission only duplicates the work.
   Missing fields are unknown. [Holds](references/waiting.md) explains each
   kind; route owner actions with the job ID, attempt and typed reason.
+  A portability hint names an idle platform with room if you add and qualify a target or variant.
 - **Results:** `myce result JOB_ID --out DIR` fetches accepted output. Fetch
   before files expire (72 hours by default). For failed attempts, kept files
   and storage release, see [results](references/results.md).
