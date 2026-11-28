@@ -139,7 +139,11 @@ myce run --entry report --wait --out accepted
   would otherwise replay the failed job.
 - `--detach` returns a job ID. `--cpu N`, `--mem 8G` and `--gpu
   cuda|xpu|metal` cover one-offs; entries declare `needs` instead. Omit
-  memory to let Mycelium learn it.
+  memory to let Mycelium learn it. It learns per work family: an entry's
+  name, command and shared inputs, with each item's own arguments left out.
+  Submit comparable runs as items of one entry (or as `pieces:`), each with
+  its own key. A separately named one-off job per item starts unmeasured and
+  holds a whole card or a full memory charge until its own run finishes.
 - For a job spec built in code, use `myce submit FILE` or Python
   `client.submit(spec)`.
 
