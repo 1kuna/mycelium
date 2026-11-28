@@ -1306,6 +1306,7 @@ func (c Client) fileRequest(ctx context.Context, method, path string, body io.Re
 }
 
 func (c Client) fileRequestOnce(ctx context.Context, method, path string, body io.Reader, headers map[string]string, sizes ...int64) (*http.Response, error) {
+	c = c.queueRequestClient()
 	var size int64
 	if len(sizes) != 0 {
 		size = sizes[0]

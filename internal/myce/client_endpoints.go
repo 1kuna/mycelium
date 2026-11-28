@@ -16,6 +16,30 @@ type queueEndpoints struct {
 	preferred atomic.Uint32
 }
 
+type joiningEndpoints struct {
+	invitation Invitation
+	discovery  Discovery
+	origin     atomic.Value // Verified HTTPS origin, stored as a string.
+}
+
+// Snapshot the current origin for an entire HTTP operation, including both
+// legs of a shared-queue control exchange. Leave Client.URL unchanged on the
+// owning worker so changing routes cannot change durable custody.
+func (c Client) queueRequestClient() Client {
+	if c.joining != nil {
+		c.URL = c.joining.origin.Load().(string)
+	}
+	return c
+}
+
+func joiningConnectionLost(ctx context.Context, err error) bool {
+	var response *HTTPError
+	var network *url.Error
+	return ctx.Err() == nil && !errors.Is(err, context.Canceled) &&
+		!IsTLSIdentityError(err) && !errors.Is(err, http.ErrSchemeMismatch) &&
+		!errors.As(err, &response) && errors.As(err, &network)
+}
+
 type queueEndpointDialBudget struct{}
 
 // NewMultiEndpointClient uses one fleet credential for every origin. HTTPS

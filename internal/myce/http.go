@@ -824,6 +824,7 @@ type Client struct {
 	URL              string
 	Token            string
 	endpoints        *queueEndpoints
+	joining          *joiningEndpoints
 	HTTP             *http.Client // Its Timeout bounds API calls; file transfers use progress budgets.
 	// Tests shorten the file transfer budgets; zero uses the defaults.
 	transferIdle  time.Duration
@@ -919,7 +920,7 @@ func requestDecodeRefused(err error) bool {
 var replaySafePost = map[string]bool{"/api/resolve": true, "/api/files/preflight": true, "/api/extensions": true}
 
 func (c Client) callOnce(ctx context.Context, method, path string, in, out any) error {
-	return c.callOnceShared(ctx, method, path, in, out, "")
+	return c.queueRequestClient().callOnceShared(ctx, method, path, in, out, "")
 }
 
 func (c Client) callOnceShared(ctx context.Context, method, path string, in, out any, handover string) error {

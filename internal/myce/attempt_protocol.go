@@ -7,6 +7,10 @@ import (
 
 const keyedAttemptProtocol = "keyed-attempt-v1"
 
+type checkinConnectionLost struct{ error }
+
+func (e *checkinConnectionLost) Unwrap() error { return e.error }
+
 // Every supported release addresses reports and controls by exact attempt key.
 func normalizeAttemptCheckin(c Checkin) (Checkin, error) {
 	if c.AttemptProtocol != keyedAttemptProtocol || c.Running != nil || c.Started {
@@ -27,6 +31,9 @@ func normalizeAttemptCheckin(c Checkin) (Checkin, error) {
 }
 
 func (w Worker) checkin(ctx context.Context, c Checkin) (Reply, error) {
+	if w.Client.joining != nil {
+		w.Client = w.Client.WithProgressWatch()
+	}
 	if w.Client.Clock == nil {
 		w.Client.Clock = w.Clock
 	}
@@ -87,6 +94,9 @@ func (w Worker) checkin(ctx context.Context, c Checkin) (Reply, error) {
 		err = w.Client.Call(ctx, "POST", "/api/workers/checkin", c, &reply)
 	}
 	if err != nil {
+		if w.Client.joining != nil && joiningConnectionLost(ctx, err) {
+			return Reply{}, &checkinConnectionLost{err}
+		}
 		var he *HTTPError
 		if errors.As(err, &he) && (he.Status == 400 && he.Code == "request_invalid" || he.Status == 426) {
 			return Reply{}, currentProtocolError("queue rejected keyed-attempt-v1: upgrade the queue before this worker; saved attempt custody is retained")
