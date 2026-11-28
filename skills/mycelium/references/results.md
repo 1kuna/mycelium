@@ -1,14 +1,35 @@
 # Results
 
-Detail for "Files back" in [the guide](../SKILL.md).
+Detail for "Run a job" and "While it runs" in [the guide](../SKILL.md).
 
 ## Accepted output
 
 `myce result JOB_ID --out DIR` retrieves accepted output and verifies manifest
-sizes and hashes; apply the project's own output acceptance too. Failed jobs have
+sizes and hashes; apply the project's own output acceptance too. See
+[exit codes](https://github.com/1kuna/mycelium/blob/main/docs/adapter.md#run-wait-and-fetch-in-one-command)
+for `myce run --out`. Failed jobs have
 no accepted outputs. `myce result JOB_ID --attempt N --out DIR` requests
 diagnostic artifacts, which may be unavailable. A recovered result is a separately
 identified artifact and does not change the original execution verdict.
+
+Write results and job ledgers to relative files in the worker's local job
+directory, declare them as outputs and fetch the verified copies with `--out`.
+Outputs are collected at attempt exit. Put progress needed to resume an
+interrupted job in a checkpoint, not an output.
+
+## Copy outputs to the NAS
+
+When a NAS copy is required, first check `queue_capabilities` in
+`myce status --json` for `async_nas_output_delivery_configured`. If the entry or
+list is absent, omit `output_delivery` and fetch ordinary `output_refs` with
+`--out`. When the entry is present, set `output_delivery: async_nas` in the job
+spec, declare `outputs` and estimate their total size with `disk.output_bytes`.
+The worker publishes to the queue file store and the queue delivers to the NAS
+in the background. Fetch from the queue as soon as the job succeeds. Before
+consuming the NAS copy, check `delivery.state: verified` for the accepted
+attempt. Keep NAS writes out of payload code, including final copies, so a
+brief NAS stall delays delivery instead of failing the command. See the
+[async delivery contract](https://github.com/1kuna/mycelium/blob/main/docs/files.md#complete-from-queue-storage-deliver-to-nas-later-349).
 
 ## Output-contract failures
 
@@ -44,6 +65,18 @@ An HTTP 500 is not evidence of a capacity refusal: the queue's `file_upload`
 events identify method, digest, attempt, requested/accepted offsets, length,
 publication operation and error class, without private paths or credentials.
 Ask the queue owner for that evidence; preserve the receipt, key and local bytes.
+
+Use [attempt publication timings](https://github.com/1kuna/mycelium/blob/main/docs/status.md#attempt-publication-timings)
+to split release-to-accept latency into worker upload and queue processing.
+Current Go and Python job-input clients stream the remaining bytes in one
+resumable request and reconcile the queue's accepted offset after interruption.
+Supporting clients can hear from the queue during final upload sync and
+verification. Wait for the final verified acknowledgement before using the
+file. For a retryable publication failure, keep the same bytes and receipt and
+inspect the queue's `file_upload` data sync, verification and commit times. If
+an idle job-input upload session expired, upload the original input again: the
+queue can reclaim the session after its idle window even when it received the
+entire body and publication did not finish.
 
 Startup replay of released results does not withhold otherwise available host
 capacity. The worker keeps the original session until pending publication and

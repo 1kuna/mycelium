@@ -13,10 +13,16 @@ placement restrictions.
 - One-off: `myce run -- CMD` runs an installed command; `--out DIR --output NAME`
   returns its files. `--gpu cuda|xpu|metal` requests an accelerator, and `--mem`
   then means device memory and `--host-mem` host memory. Inline commands
-  use a fresh key unless you pass `--key NAME`. Entries carry project source,
+  use a fresh key unless you pass `--key NAME`. `--cpu N` reserves logical
+  cores; on an installed Linux queue host, CPU admission leaves room for the
+  measured queue, worker and attempt custodian load, which machine status
+  reports as `control_plane_cpu_cores` when sampled. Entries carry project source,
   staged input files and notifier configuration.
 - Job file: `myce submit FILE`, or Python `client.submit(spec)`. Use it for
   `after:` stages and specs you build in code.
+
+Put requirements, class, commands and I/O up front in an entry or spec, and
+opt-ins under [`advanced`](https://github.com/1kuna/mycelium/blob/main/docs/jobs.md#advanced-settings).
 
 `myce spec check --resolve --entry NAME .mycelium/adapter.yaml` asks the queue,
 read-only, where the entry can run and names anything missing. It submits,

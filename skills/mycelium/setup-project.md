@@ -22,6 +22,12 @@ owner supplies that binary's path. If none exists, keep the missing-CLI hold for
 the installation owner. Do not inspect credential files or start a local queue
 as a substitute for authorized fleet work.
 
+With a shared queue, installed `myce` and `Client.from_installed()` read the
+member list from the installation and fail over on their own. For a list
+provisioned another way, use the
+[external client failover settings](https://github.com/1kuna/mycelium/blob/main/docs/development.md#external-client-failover)
+with the fleet credential.
+
 ## New project
 
 From the project root, `myce init` writes one entry and picks up `pixi.lock` or

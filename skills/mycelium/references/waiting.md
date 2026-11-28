@@ -1,7 +1,6 @@
 # Waiting
 
-Detail for "Classes and tiers" and "When a job fails or waits" in
-[the guide](../SKILL.md). Read the waiting reason once, then fix your authored needs, input or recipe, or name the next
+Detail for "Classes" and "While it runs" in [the guide](../SKILL.md). Read the waiting reason once, then fix your authored needs, input or recipe, or name the next
 owner and action on the existing work record. Unknown telemetry, unconfirmed
 cleanup, build offers and prepared environments are different states; only fresh
 reports prove progress. Don't erase custody, raise shared budgets, repeat
@@ -56,6 +55,48 @@ Unknown coverage calls for target-native environment verification. A missing
 member lock target requires authoring that coverage. Use `myce portability`
 for the full per-target report. Hard requirements such as Darwin developer
 tools stay binding.
+
+## Memory holds and stops
+
+CPU work blocked by live RAM can report `memory_wait` with the current room
+and the attempts that hold RAM. A `memory_wait` or occupied-card `capacity`
+hold clears as room or custody becomes available. A `memory_capacity` hold
+gives the estimate and the allowance of each eligible pool that is too small
+even when empty; it shows the peak and reach and clears when a pool can fit
+the retry.
+
+For a memory-pool stop, use `myce status --history --json JOB_ID`. In
+`attempt_history[].priority_stop`, `memory_pool` shows the RAM forecast and
+`device_pool` shows the card comparison. The `attempt_forecast` trigger
+projects each attempt's growth and caps it at its hold while within its
+expected peak. `stop_observation` gives the later outcome reading.
+
+On qualified platforms a worker can kill an attempt without checkpoint grace
+when its footprint exceeds its expected peak below the pool's keep, including
+a production attempt. The `memory_pressure` execution cause carries the
+footprint and expected peak in `rss_limit` for this immediate stop. Where the
+pool learns expected memory from clean runs, a stop over the expected peak
+raises the retry's estimate up to the eligible pool's reach. A stop within
+that peak keeps the estimate and can reserve room for the pool's other owners.
+Pools on the compatibility path still retry alone and can pause after another
+pressure stop.
+
+On supporting unified-memory workers, ready production can reclaim lower-tier
+attempts when the pool allowance can hold the production charge. The queue
+checks for released attempts and fresh RAM headroom before continuing reclaim
+or offering the production job.
+
+## Other typed holds
+
+- `checkpoint_floor_missing`: restore a complete NAS checkpoint at or above
+  the generation in the hold and run `myce resume JOB_ID`. To start from
+  scratch, submit with a new submission key.
+- Staging operation `model_snapshot` with capacity `disk_free_floor`:
+  `required_bytes` is the write size, `available_bytes` is measured free disk
+  space (zero if omitted), and `limit_bytes` is the configured disk floor.
+  After repair, pause and resume the same job to retry on the affected host.
+- `fan_out_dispatched`: inspect the piece's status for any remaining wait.
+- `staging_storage_full`: see [storage and disk holds](#storage-and-disk-holds).
 
 ## Admission evidence
 
@@ -214,6 +255,14 @@ eligibility and qualification. Usage balancing does not interrupt equal-tier
 work. [Scarce-host yield](https://github.com/1kuna/mycelium/blob/main/docs/design-proposal.md#scarce-host-yield)
 can move eligible finite work for a hard requirement with only one capable host.
 
+A card-ready accelerator job can accumulate released host cores ahead of
+same-tier CPU backfill, including CPU maintenance resumes. Higher tiers keep
+their turn. A CPU hold may show charges above the current allowance when
+measured control-plane CPU use lowers it or measured shared-host job use raises
+the charge. Keep the job and key while the queue waits for room. Within a
+project and tier, stages with verified upstream outputs get first use of
+shared host capacity before the project's new root jobs.
+
 Read `copies[].priority_stop.cause` (or the retained attempt's `stop_cause`)
 to distinguish scheduling from memory safety. `priority_preemption` names a
 waiting higher-tier demand. `shared_gpu_pressure` names a device safety stop;
@@ -281,8 +330,7 @@ Use `myce reserve list --history` to include all retained released reservations.
 
 A queued pause keeps the job's key and queue age. A running yield pause uses the
 planned maintenance stop and waits for exact release. It keeps saved progress
-and spends no infrastructure loss. Use the CLI commands in [Pause, resume and
-cancel](../SKILL.md#pause-resume-and-cancel). For the HTTP attempt and pause
+and spends no infrastructure loss. Use the CLI commands in [job control](control.md). For the HTTP attempt and pause
 revision fences, Python arguments, and fan-out behavior see
 [Pause queued work](https://github.com/1kuna/mycelium/blob/main/docs/jobs.md#pause-queued-work).
 Shared policy belongs to the queue owner.
