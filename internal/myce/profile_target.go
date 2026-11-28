@@ -251,6 +251,12 @@ func (q *Queue) resolveQualification(j *Job, m *Machine) (state, reason string) 
 		if len(candidate.Extensions) != 1 {
 			continue
 		}
+		if !memorySizingTargetFits(candidate, m) || !q.structuralDemandPolicyIgnoringMaintenance(candidate, m) {
+			if state == "unavailable" {
+				reason = "job requirements or admission policy prevent native qualification on this target"
+			}
+			continue
+		}
 		h, blocked, active := q.nativeCheckProgress(candidate, m, true)
 		switch {
 		case active:
