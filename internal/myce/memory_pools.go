@@ -424,8 +424,19 @@ func (q *Queue) addPoolBackfillHeads(scan *placementScan, demands []*Job, live m
 
 func (q *Queue) poolBackfillFits(j *Job, m *Machine, head *hostBackfillDemand) bool {
 	pool := memoryPools(head.job).RAM
-	if pool.Alone || jobCPUCharge(j, m) > max(0, m.FreeCPUCores-jobCPUCharge(head.job, head.machine)) {
+	if pool.Alone {
 		return false
+	}
+	need := hostNeed(m, j.Spec.Needs.MemoryGB, j.Spec.Needs.HostMemoryGB)
+	if pooledMemory(j) {
+		pool := memoryPools(j).RAM
+		if pool.Alone {
+			return false
+		}
+		need = pool.ChargeGB
+	}
+	if jobCPUCharge(j, m) > max(0, m.FreeCPUCores-jobCPUCharge(head.job, head.machine)) {
+		return q.finishesBeforePoolStart(j, m, head)
 	}
 	capacity := *m
 	budget := q.sharedHostRoom(&capacity, q.poolAllowance(m), 0) - pool.ChargeGB
@@ -443,10 +454,107 @@ func (q *Queue) poolBackfillFits(j *Job, m *Machine, head *hostBackfillDemand) b
 			budget -= holder.ChargeGB
 		}
 	}
-	if pooledMemory(j) {
-		return !memoryPools(j).RAM.Alone && memoryPools(j).RAM.ChargeGB <= budget
+	return need <= budget || q.finishesBeforePoolStart(j, m, head)
+}
+
+func (q *Queue) finishesBeforePoolStart(j *Job, m *Machine, head *hostBackfillDemand) bool {
+	if len(q.s.WorkObservations) == 0 || !backfillFiniteExecution(j) || j.Spec.Resumable && j.Attempt > 0 {
+		return false
 	}
-	return hostNeed(m, j.Spec.Needs.MemoryGB, j.Spec.Needs.HostMemoryGB) <= budget
+	now := q.clock.Now()
+	if !head.poolStartChecked {
+		head.poolStart = q.poolRAMStart(head, now)
+		head.poolStartChecked = true
+	}
+	if !head.poolStart.After(now) {
+		return false
+	}
+	// Key the estimate on the resolved candidate and its actual target, like
+	// beginWorkTiming. A different variant or card cannot lend its duration.
+	candidate := *j
+	candidate.Machine, candidate.Session = m.ID, m.Session
+	candidate.AllocatedDevices = nil
+	if !j.Spec.Needs.cpuOnly() && m.Devices != nil {
+		candidate.AllocatedDevices = targetDevices(m)
+	}
+	key, reason := q.workObservationKey(&candidate)
+	if key == nil || reason != "" {
+		return false
+	}
+	seconds, known := q.lastAcceptedSeconds(key)
+	return known && seconds <= head.poolStart.Sub(now).Seconds() &&
+		fits(j, m, m.FreeMemoryGB) && q.batchSlotFree(m, j) && q.poolCustodyAllows(j, m)
+}
+
+// Forecast when the head's RAM can fit from the signed live ledger. Other
+// admission gates still decide whether it can actually start at that time.
+func (q *Queue) poolRAMStart(head *hostBackfillDemand, now time.Time) time.Time {
+	ledger := q.hostMemoryLedgers[head.machine.ID]
+	if ledger == nil || !ledger.AvailableKnown {
+		return time.Time{}
+	}
+	type release struct {
+		at time.Time
+		gb float64
+	}
+	var releases []release
+	room := ledger.SignedRoomGB
+	for _, holder := range ledger.Owners {
+		if holder.Execution == nil {
+			continue
+		}
+		j := q.s.Jobs[holder.Execution.ID]
+		if j == nil || j.Attempt != holder.Execution.Attempt || j.Machine != holder.Machine || j.Session != holder.Session || j.AssignedAt == nil {
+			// A retained release without a matching assignment could be a
+			// backfill. Its unknown age cannot establish a later window.
+			return time.Time{}
+		}
+		if !j.AssignedAt.Before(head.job.WaitingSince) {
+			// Measure the original window with later admissions removed.
+			// An overrun must not make room for another timed backfill.
+			room += holder.ChargeGB
+			continue
+		}
+		if end := q.poolHolderEnd(j, now); !end.IsZero() {
+			releases = append(releases, release{end, holder.ChargeGB})
+		}
+	}
+	need := head.job.Spec.Needs.HostMemoryGB
+	if room >= need {
+		return now
+	}
+	slices.SortFunc(releases, func(a, b release) int { return a.at.Compare(b.at) })
+	for _, r := range releases {
+		room += r.gb
+		if room >= need {
+			if r.at.Before(now) {
+				return now
+			}
+			return r.at
+		}
+	}
+	return time.Time{}
+}
+
+// Credit only a started, current attempt's recorded duration. Invalidation
+// of its observation or loss of its owning session leaves the charge held.
+func (q *Queue) poolHolderEnd(j *Job, now time.Time) time.Time {
+	t := j.Timing
+	if j.State != "running" || cancelled(j) || j.ReleaseConfirmed || j.StartedAt == nil || now.Before(*j.StartedAt) ||
+		t == nil || t.Reason != "" || t.Key == nil || t.LastAcceptedSeconds == nil || !validRate(*t.LastAcceptedSeconds) ||
+		t.Execution != (Execution{ID: j.ID, Attempt: j.Attempt}) || t.Machine != j.Machine || t.Session != j.Session ||
+		!q.workerFresh(q.s.Machines[j.Machine], now) {
+		return time.Time{}
+	}
+	key, reason := q.workObservationKey(j)
+	if key == nil || reason != "" || *key != *t.Key {
+		return time.Time{}
+	}
+	duration := time.Duration(*t.LastAcceptedSeconds * float64(time.Second))
+	if _, ok := q.lastAcceptedSeconds(key); !ok || duration <= 0 {
+		return time.Time{}
+	}
+	return j.StartedAt.Add(duration)
 }
 
 func (q *Queue) poolCapacityFailure(j *Job, m *Machine) string {

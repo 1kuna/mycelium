@@ -16,6 +16,9 @@ type hostBackfillDemand struct {
 	pooled  bool
 	// A promoted stage keeps the project's original position against other projects.
 	fairHead *hostBackfillDemand
+	// Cache the RAM release forecast for this head within the placement scan.
+	poolStartChecked bool
+	poolStart        time.Time
 	// A card-ready head can use the CPU maintenance resume's turn. Work
 	// behind the head still respects the original drain.
 	cpuDrain *hostBackfillDemand
