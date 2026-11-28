@@ -7037,6 +7037,10 @@
           "$ref": "#/$defs/ResumeCompatibility",
           "x-contract": "diagnostic"
         },
+        "retry_pin": {
+          "type": "string",
+          "x-contract": "diagnostic"
+        },
         "run": {
           "$ref": "#/$defs/RunSpec",
           "x-contract": "diagnostic"

@@ -297,6 +297,13 @@ func (q *Queue) ConfigureFileStore(root string, limit int64, checkpoints bool) e
 		return errors.New("bundle storage already bound; select the file store with WithFileStore when opening the queue")
 	}
 	if q.files != nil && q.files.root != root {
+		var pinned bool
+		q.visitActiveRetryPins(q.clock.Now(), func(_ *fileRetryPinRecord) {
+			pinned = true
+		})
+		if pinned {
+			return errors.New("retry pin custody binds the file store; keep its root unchanged")
+		}
 		for _, j := range q.s.Jobs {
 			if deliveryPending(j) || j.Spec.OutputDelivery == asyncNAS && !terminal(j.State) {
 				return errors.New("asynchronous output custody binds the file store; keep its root unchanged")

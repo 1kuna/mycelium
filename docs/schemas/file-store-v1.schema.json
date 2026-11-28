@@ -60,6 +60,34 @@
         "pending_candidates"
       ]
     },
+    "FileRetryPinStatus": {
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "project": {
+          "type": "string"
+        },
+        "expires_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "state": {
+          "type": "string"
+        },
+        "file_count": {
+          "type": "integer"
+        }
+      },
+      "type": "object",
+      "required": [
+        "id",
+        "project",
+        "expires_at",
+        "state",
+        "file_count"
+      ]
+    },
     "FileStoreStatus": {
       "properties": {
         "physical": {
@@ -80,6 +108,12 @@
         "projects": {
           "items": {
             "$ref": "#/$defs/ProjectFileStoreUsage"
+          },
+          "type": "array"
+        },
+        "retry_pins": {
+          "items": {
+            "$ref": "#/$defs/FileRetryPinStatus"
           },
           "type": "array"
         },

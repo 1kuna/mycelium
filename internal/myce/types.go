@@ -182,6 +182,7 @@ type Spec struct {
 	FanOut        *FanOut           `json:"fan_out,omitempty" yaml:"fan_out,omitempty"`
 	Workload      *Workload         `json:"workload,omitempty" yaml:"workload,omitempty"`
 	SubmissionKey string            `json:"submission_key,omitempty" yaml:"submission_key,omitempty"`
+	RetryPin      string            `json:"retry_pin,omitempty" yaml:"retry_pin,omitempty"`
 
 	Files            FileManifest           `json:"files,omitempty" yaml:"files,omitempty"`
 	Kind             string                 `json:"kind,omitempty" yaml:"kind,omitempty"`

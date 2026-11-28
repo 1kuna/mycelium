@@ -442,6 +442,9 @@ func (q *Queue) visitDurableFileReferences(pendingOnly bool, releasing map[strin
 		for hash := range q.s.RetiredJobFiles {
 			note(FileRef{SHA256: hash}, fileExpired|fileReferenced, FileKeepingReference{})
 		}
+		q.visitRetryPinKeepers(func(ref FileRef, owner FileKeepingReference) {
+			note(ref, fileKept|fileReferenced, owner)
+		})
 	}
 	owner := FileKeepingReference{}
 	keep := func(kind, name string, ref FileRef) {

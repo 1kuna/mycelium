@@ -105,6 +105,53 @@ in its diagnostics, retrieved with `myce result JOB_ID --attempt N --out DIR`;
 the job stays failed. See
 [keep files from a failed attempt](https://github.com/1kuna/mycelium/blob/main/docs/files.md#keep-files-from-a-failed-attempt-1341).
 
+## Hold files for a retry
+
+Check `myce status --json` for the `retry_file_pins` queue capability. Before
+ordinary result expiry, create a pin for the exact SHA-256 and byte count of
+each stored file the retry needs. Use full source job IDs in the same project.
+Pin accepted outputs, managed inputs and any frozen request staged as a
+managed input file. Keep the request JSON and use the same project, key,
+selection and absolute expiry if the reply is lost.
+
+```json
+{
+  "project": "example",
+  "key": "retry-batch-17",
+  "expires_at": "2026-11-30T00:00:00Z",
+  "sources": {
+    "FULL_SOURCE_JOB_ID": [
+      {"sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", "size_bytes": 123}
+    ]
+  }
+}
+```
+
+Set `expires_at` to a future time within 72 hours. Run
+`myce file pin create REQUEST.json` and put the returned `id` in the retry job
+spec's `retry_pin` field. Bind the outputs through `after:` or stage the exact
+refs in `files:` or stored `shared_inputs:`. For an expired producer, include
+every output mapped by its `after:` edge in the pin. Submit with a stable
+`submission_key` and keep it on replay.
+
+A committed binding hands each used digest to the retry job's ordinary
+custody. Unused files stay pinned for later stages until release or the
+deadline. The job's own files follow ordinary retention, and the source's
+result API can return `result_expired` after its original deadline. Pin bytes
+count once per project and digest under the existing quota.
+
+Use `myce file pin status --project PROJECT PIN_ID` for the receipt,
+`myce file holdings --project PROJECT` to see per-file `retry_pin` holders,
+and `myce file pin release --project PROJECT PIN_ID` to give up unused files.
+Creation and release replay safely through the original deadline. After it,
+the pin returns `retry_pin_unavailable`.
+
+The equivalent API uses `POST /api/files/pins` with the request JSON and
+`GET` or `DELETE /api/files/pins/PIN_ID?project=PROJECT` for status or release.
+It uses the queue's installed bearer authority.
+`myce status --sections storage --json` or `GET /api/status?sections=storage`
+shows active pins in `file_store.retry_pins`.
+
 ## Large outputs and release
 
 Start with `myce file holdings --project NAME` to identify each payload's
