@@ -3408,6 +3408,9 @@
         "native_startup": {
           "type": "string"
         },
+        "preparation_memory_gb": {
+          "type": "number"
+        },
         "priority_stop": {
           "$ref": "#/$defs/PriorityPreemption"
         },
