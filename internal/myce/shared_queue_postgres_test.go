@@ -69,7 +69,9 @@ func startProofPostgres(t *testing.T) *proofPostgres {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	// This private socket is inside a mode-0700 directory. TCP is disabled.
-	out, err := exec.CommandContext(ctx, initdb, "-D", pg.data(), "-U", "proof", "-A", "trust", "--no-locale", "-E", "UTF8").CombinedOutput()
+	// The disposable cluster stays within one OS boot, so skip the initial
+	// tree sync. PostgreSQL still syncs commits during the crash proofs.
+	out, err := exec.CommandContext(ctx, initdb, "-D", pg.data(), "-U", "proof", "-A", "trust", "--no-locale", "-E", "UTF8", "--no-sync").CombinedOutput()
 	if err != nil {
 		t.Fatalf("initdb: %v\n%s", err, out)
 	}
