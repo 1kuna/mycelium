@@ -1008,6 +1008,7 @@ type Snapshot struct {
 
 	HealthAlerts      []HealthAlert       `json:"health_alerts,omitempty"`
 	QueueRelease      RunningRelease      `json:"queue_release"`
+	QueueRuntime      *QueueRuntimeStatus `json:"queue_runtime,omitempty"`
 	QueueCapabilities []string            `json:"queue_capabilities,omitempty"`
 	FleetUpgrade      *FleetUpgradeStatus `json:"fleet_upgrade,omitempty"`
 	FileStore         *FileStoreStatus    `json:"file_store,omitempty"`

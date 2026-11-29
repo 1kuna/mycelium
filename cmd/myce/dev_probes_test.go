@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -148,6 +149,19 @@ func devStandaloneSmoke(t *testing.T, backend string) {
 		}
 		return false
 	})
+	status := exec.CommandContext(ctx, binary, "status", "--json", "--queue", client.URL)
+	status.Dir, status.Env = root, env
+	data, err := status.Output()
+	if err != nil {
+		t.Fatal("dev status CLI:", err)
+	}
+	var compact myce.CompactStatus
+	if err := json.Unmarshal(data, &compact); err != nil {
+		t.Fatal(err)
+	}
+	if row := compact.QueueRuntime; row == nil || row.State != "unmanaged" || row.Session != "" || row.Failure != "" || row.AgeSeconds != nil {
+		t.Fatalf("dev queue runtime row = %+v", row)
+	}
 	unauthorized := client
 	unauthorized.Token = "wrong-fixture-token"
 	var apiError *myce.HTTPError

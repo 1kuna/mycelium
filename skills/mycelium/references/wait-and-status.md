@@ -79,6 +79,14 @@ samples are unknown, not zero.
 and one advice line per item. An observed wait alone cannot establish the cost of a restriction. See
 [queue efficiency](https://github.com/1kuna/mycelium/blob/main/docs/status.md).
 
+### Queue runtime
+
+After an installed queue restart or configuration change, read
+`myce status --json`. Look for `queue_runtime.state: fresh` and no
+`queue_runtime.failure`. Compare `session` to the pre-restart reading if
+available, or check `observed_at` after a config change without restart.
+`myce dev` shows `unmanaged`. See [queue runtime status](https://github.com/1kuna/mycelium/blob/main/docs/status.md#queue-runtime).
+
 ### Stop timeline
 
 Read `attempt_history[].stop_timeline` in `myce status JOB_ID --json`. It

@@ -15,6 +15,7 @@ import (
 type CompactStatus struct {
 	Now           time.Time            `json:"now"`
 	QueueRelease  RunningRelease       `json:"queue_release"`
+	QueueRuntime  *QueueRuntimeStatus  `json:"queue_runtime,omitempty"`
 	RestartGrace  *RestartGraceStatus  `json:"restart_grace,omitempty"`
 	RetainedJobs  int                  `json:"retained_jobs"`
 	Counts        map[string]int       `json:"counts"`
@@ -100,6 +101,7 @@ func compactJobGroup(j *Job) string {
 func NewCompactStatus(s Snapshot) CompactStatus {
 	c := CompactStatus{Now: s.Now, QueueRelease: s.QueueRelease, RestartGrace: s.RestartGrace, Counts: map[string]int{}, Hyphas: []CompactHypha{}, Detail: compactStatusDetail, Freshness: s.Freshness}
 	c.QueueCapabilities = s.QueueCapabilities
+	c.QueueRuntime = s.QueueRuntime
 	if s.Summary != nil {
 		c.RetainedJobs, c.Alerts, c.Leases, c.NotQuiescent = s.Summary.RetainedJobs, s.Summary.Alerts, s.Summary.Leases, s.Summary.NotQuiescent
 	}
@@ -215,6 +217,19 @@ func (c CompactStatus) Lines(full bool) []string {
 		}
 	}
 	out = append(out, header+"; "+c.Detail)
+	if runtime := c.QueueRuntime; runtime != nil {
+		line := "queue runtime: " + runtime.State
+		if runtime.Session != "" {
+			line += " session=" + runtime.Session
+		}
+		if runtime.AgeSeconds != nil {
+			line += fmt.Sprintf(" age=%.1fs", *runtime.AgeSeconds)
+		}
+		if runtime.Failure != "" {
+			line += " failure=" + runtime.Failure
+		}
+		out = append(out, line)
+	}
 	for _, host := range slices.Sorted(maps.Keys(c.HostStates)) {
 		out = append(out, fmt.Sprintf("host %s: %s", host, c.HostStates[host]))
 	}

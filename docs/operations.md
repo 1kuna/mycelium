@@ -824,11 +824,23 @@ hostname SAN and cannot serve as ordinary HTTPS publisher certificates; provisio
 a separate publisher certificate with the correct SAN. A static HTTPS directory
 can serve the signed release without changing the queue's joining identity.
 
+## Check queue activation
+
+After restarting the installed queue or activating a queue configuration
+change, run `myce status --json` against that queue. Confirm
+`queue_runtime.state` is `fresh` and `queue_runtime.failure` is absent.
+If you captured the session before a restart, verify the current
+`queue_runtime.session` differs. For a config change without a restart, wait
+for a proof whose `observed_at` follows activation. This read works outside
+fleet upgrades. A pending, late, failed, unmanaged or missing row leaves
+activation unverified. See [queue runtime status](status.md#queue-runtime).
+
 ## Advance the default after a signed update
 
 Installing signed runtime bytes on the queue or workers does **not** change the
 queue's persisted default onboarding release. After publishing the artifacts and
-installing/verifying the new queue runtime, advance that default as a deployment
+installing the new runtime and [checking queue activation](#check-queue-activation),
+advance that default as a deployment
 step, before issuing fresh invites or using one-command onboarding:
 
 ```sh
