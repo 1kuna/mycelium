@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -59,8 +60,15 @@ func sharedEnvironmentRuntime(t *testing.T, q *Queue, m Machine, limit int64, fr
 	cache.budget = newWorkerDiskBudget(q.clock, func(string) (DiskReading, error) {
 		return DiskReading{Volume: "fixture", TotalBytes: 200 << 30, FreeBytes: free}, nil
 	})
-	w := &Worker{Machine: m, Clock: q.clock, environmentCache: cache, sharedCPUDev: true, processMemory: localProcessMemory(),
+	w := &Worker{Machine: m, Clock: q.clock, environmentCache: cache, processMemory: workerDevProcessMemory(),
 		HostMemorySource: func(context.Context) (float64, error) { return 12, nil }}
+	if runtime.GOOS == "linux" {
+		ceilings, err := sharedCPUCeilings(fakeCeilings(t), m.CPUBudgetCores)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w.sharedExecutionCeilings = ceilings
+	}
 	return &environmentRuntime{dir: t.TempDir(), cache: cache, shared: w, reports: map[string]EnvironmentReport{},
 		authorize: func(_ context.Context, launch HostLaunch) error { return q.AuthorizeLaunch(launch) }}
 }

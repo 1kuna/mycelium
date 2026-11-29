@@ -1535,6 +1535,9 @@ func (c *EnvironmentCache) runBuild(ctx context.Context, argv []string, dir stri
 		probe = func(ctx context.Context, name string, args ...string) ([]byte, error) {
 			out := boundedProbeOutput{limit: 4096}
 			err := shared.run(ctx, append([]string{name}, args...), dir, env, &out, scope)
+			if err != nil && stderr != nil {
+				fmt.Fprintf(stderr, "shared host %s version probe failed: %v\n", filepath.Base(name), err)
+			}
 			return out.Bytes(), err
 		}
 	}
