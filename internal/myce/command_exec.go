@@ -1,12 +1,33 @@
 package myce
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"strings"
 	"syscall"
 )
+
+// Await the actual pipe event. Cancellation closes the worker's read end so a
+// stalled helper cannot keep its attempt after the launch owner withdraws it.
+func readCommandReady(ctx context.Context, ready *os.File) error {
+	stop := context.AfterFunc(ctx, func() { _ = ready.Close() })
+	defer stop()
+	var marker [1]byte
+	_, err := io.ReadFull(ready, marker[:])
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if err != nil {
+		return err
+	}
+	if marker[0] != 'R' {
+		return fmt.Errorf("unexpected command-ready marker %q", marker[0])
+	}
+	return nil
+}
 
 // Private pipes fence execution behind a durable queue hand-off and report exec errors.
 func CommandExec(args []string) error {

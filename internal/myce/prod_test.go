@@ -130,52 +130,42 @@ func devProductionStart(t testing.TB) time.Duration {
 	if e != nil {
 		t.Fatal(e)
 	}
-	until := time.Now().Add(testWaitTimeout)
-	for {
-		ls, e := d.Queue.Logs(j.ID, 0)
+	ctx, cancel := context.WithTimeout(t.Context(), testWaitTimeout)
+	defer cancel()
+	await(t, func() bool {
+		logs, e := d.Queue.Logs(j.ID, 0, ctx)
 		if e != nil {
 			t.Fatal(e)
 		}
-		if len(ls) > 0 {
-			break
+		if got := storedTestJob(t, d.Queue, j.ID); terminal(got.State) {
+			t.Fatalf("experiment exited before preemption: %s: %s", got.State, got.Reason)
 		}
-		if time.Now().After(until) {
-			t.Fatal("experiment never started")
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
+		return len(logs) > 0
+	})
 	p, e := d.Queue.Submit(spec("production"))
 	if e != nil {
 		t.Fatal(e)
 	}
-	until = time.Now().Add(testWaitTimeout)
-	for {
-		snap, e := d.Queue.Snapshot()
-		if e != nil {
-			t.Fatal(e)
-		}
-		for _, got := range snap.Jobs {
-			if got.ID == p.ID && got.StartedAt != nil {
-				logs, err := d.Queue.Logs(p.ID, 0)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if len(logs) == 0 {
-					continue
-				}
-				elapsed := got.StartedAt.Sub(got.Queued)
-				t.Logf("queue-measured production submitted-to-start %.3fs (no model load)", elapsed.Seconds())
-				if got.StartLatencySeconds != elapsed.Seconds() {
-					t.Fatal("recorded start latency disagrees with queue timestamps", got)
-				}
-				return elapsed
-			}
-		}
-		if time.Now().After(until) {
-			t.Fatalf("production start/logs not observed within %s; snapshot=%+v", testWaitTimeout, snap)
-		}
-		time.Sleep(20 * time.Millisecond)
+	waitCtx, cancelWait := context.WithTimeout(t.Context(), testWaitTimeout)
+	defer cancelWait()
+	if _, err := d.Client().WaitSubmitted(waitCtx, p); err != nil {
+		got := storedTestJob(t, d.Queue, p.ID)
+		t.Fatalf("production completion: %v, state=%s reason=%s", err, got.State, got.Reason)
 	}
+	got := storedTestJob(t, d.Queue, p.ID)
+	if got.State != "succeeded" || got.StartedAt == nil {
+		t.Fatalf("production did not start and complete: %s: %s; cause=%+v", got.State, got.Reason, got.ExecutionCause)
+	}
+	logs, err := d.Queue.Logs(p.ID, 0, waitCtx)
+	if err != nil || len(logs) == 0 {
+		t.Fatalf("production logs missing: %v", err)
+	}
+	elapsed := got.StartedAt.Sub(got.Queued)
+	t.Logf("queue-measured production submitted-to-start %.3fs (no model load)", elapsed.Seconds())
+	if got.StartLatencySeconds != elapsed.Seconds() {
+		t.Fatal("recorded start latency disagrees with queue timestamps", got)
+	}
+	return elapsed
 }
 
 func TestProductionShorteningPreservesCancellation(t *testing.T) {

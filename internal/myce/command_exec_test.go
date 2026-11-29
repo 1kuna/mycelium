@@ -1,15 +1,58 @@
 package myce
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 )
+
+func TestCommandExecReadiness(t *testing.T) {
+	for _, outcome := range []string{"ready", "helper-exit", "cancelled"} {
+		t.Run(outcome, func(t *testing.T) {
+			reader, writer, err := os.Pipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer reader.Close()
+			defer writer.Close()
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			result := make(chan error, 1)
+			go func() { result <- readCommandReady(ctx, reader) }()
+			var want error
+			switch outcome {
+			case "ready":
+				if _, err := writer.WriteString("R"); err != nil {
+					t.Fatal(err)
+				}
+			case "helper-exit":
+				want = io.EOF
+				if err := writer.Close(); err != nil {
+					t.Fatal(err)
+				}
+			case "cancelled":
+				want = context.Canceled
+				cancel() // Keep the writer open until cancellation joins the read.
+			}
+			select {
+			case got := <-result:
+				if !errors.Is(got, want) {
+					t.Fatalf("ready read returned %v, want %v", got, want)
+				}
+			case <-time.After(testWaitTimeout):
+				t.Fatal("command readiness did not observe its event")
+			}
+		})
+	}
+}
 
 func TestCommandExecFormatIsOrdinaryFailure(t *testing.T) {
 	for _, priority := range []string{"experiment", "production"} {

@@ -1188,11 +1188,18 @@ func (w Worker) startContext(ctx context.Context, s *workerStore, j Job) (starte
 		}
 	}
 	if readyReader != nil {
-		// Bound receipt I/O; queue startup decisions still use its injected Clock.
-		_ = readyReader.SetReadDeadline(time.Now().Add(2 * time.Second))
-		var ready [1]byte
-		if _, e := io.ReadFull(readyReader, ready[:]); e != nil || ready[0] != 'R' {
-			return nil, abort(fmt.Errorf("command start gate unavailable: %v", e))
+		// Before Started, the owner can cancel the attempt and the queue
+		// fences its absolute start deadline. Use the existing startup
+		// budget to bound a hung local helper even during a disconnect.
+		budget := ProductionStartTimeout
+		if window := startCapacityBudget(&j); window > 0 {
+			budget = min(budget, window)
+		}
+		readyContext, cancelReady := context.WithTimeout(launchCtx, budget)
+		readyErr := readCommandReady(readyContext, readyReader)
+		cancelReady()
+		if readyErr != nil {
+			return nil, abort(fmt.Errorf("command start gate unavailable: %w", readyErr))
 		}
 		err = w.authorizeStartWithCustody(j, s.state.Session, startCustody, s.dir)
 		if err == nil {
