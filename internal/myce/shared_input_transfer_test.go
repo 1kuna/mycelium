@@ -2,6 +2,7 @@ package myce
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -51,23 +52,48 @@ func TestSharedInputTransferRenewsProgressAndIgnoresWholeRequestCap(t *testing.T
 	a, b := net.Pipe()
 	defer a.Close()
 	defer b.Close()
-	conn := &fileTransferConn{Conn: a, idle: 100 * time.Millisecond}
+	// Use virtual progress times for renewal, with the real pipe deadline
+	// safely in the future. The fourth read starts after the initial deadline.
+	const idle = 100 * time.Millisecond
+	clock := &fakeClock{now: time.Now().Add(time.Hour)}
+	pipe := &transferDeadlinePipe{Conn: a}
+	conn := &fileTransferConn{Conn: pipe, idle: idle, clock: clock}
+	writerDone := make(chan error, 1)
 	go func() {
-		for i := 0; i < 4; i++ {
-			time.Sleep(40 * time.Millisecond)
-			_, _ = b.Write([]byte("x"))
-		}
+		_, err := b.Write([]byte("xxxx"))
+		writerDone <- err
 	}()
 	buf := make([]byte, 1)
 	for i := 0; i < 4; i++ {
-		if _, err := conn.Read(buf); err != nil {
-			t.Fatal("progress did not renew idle budget", err)
+		if n, err := conn.Read(buf); err != nil || n != 1 || buf[0] != 'x' {
+			t.Fatalf("read %d: bytes=%d, body=%q, error=%v", i, n, buf, err)
 		}
+		if want := clock.Now().Add(idle); !pipe.deadline.Equal(want) {
+			t.Fatalf("read %d: idle deadline %s, want %s", i, pipe.deadline, want)
+		}
+		clock.Advance(40 * time.Millisecond)
 	}
-	if _, err := conn.Read(buf); err == nil {
-		t.Fatal("stalled input did not time out")
+	if err := <-writerDone; err != nil {
+		t.Fatal(err)
+	}
+
+	// Keep exercising a real idle expiry with a peer that sends no more bytes.
+	conn.clock = nil
+	if _, err := conn.Read(buf); !errors.Is(err, errFileTransferStalled) {
+		t.Fatalf("stalled input: %v", err)
 	}
 }
+
+type transferDeadlinePipe struct {
+	net.Conn
+	deadline time.Time
+}
+
+func (c *transferDeadlinePipe) SetDeadline(end time.Time) error {
+	c.deadline = end
+	return c.Conn.SetDeadline(end)
+}
+
 func TestSharedInputsStoredReferencesHaveRetentionAndAdmission(t *testing.T) {
 	q, clock := fixture(t)
 	input := SharedInput{SHA256: "0000000000000000000000000000000000000000000000000000000000000000", SizeBytes: 10}
