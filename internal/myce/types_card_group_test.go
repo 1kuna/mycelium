@@ -12,11 +12,16 @@ import (
 	"time"
 )
 
-// MY-30 (#105): memory_gb alone decides the cards. Two 8 GiB fake cards hold
-// a 12 GiB job only together; an 8 GiB job keeps one card.
 func bigSpec(priority string, gb float64) Spec {
 	s := spec(priority)
 	s.Needs.MemoryGB, s.Needs.HostMemoryGB = gb, 1
+	return s
+}
+
+// Two 8 GiB fake cards can meet a 12 GiB minimum only together.
+func multiCardMinimumSpec(priority string, gb float64) Spec {
+	s := bigSpec(priority, gb)
+	s.Needs.MinDeviceMemoryGB = gb
 	return s
 }
 
@@ -112,7 +117,7 @@ func TestMultiCardProductionPreemptsBothExperimentsAndWaitsForBothReleases(t *te
 	if a == nil || b == nil || !slices.Equal(append(a.AllocatedDevices, b.AllocatedDevices...), []string{"0", "1"}) {
 		t.Fatal("experiments did not fill both cards", a, b)
 	}
-	production := submit(t, q, bigSpec("production", 12))
+	production := submit(t, q, multiCardMinimumSpec("production", 12))
 	for _, victim := range []*Job{a, b} {
 		got := job(t, q, victim.ID)
 		if got.State != "stopping" || priorityStop(got) == nil || priorityStop(got).Demand != production.ID {
@@ -146,7 +151,7 @@ func TestMultiCardPlacementFollowsMemory(t *testing.T) {
 	machineCheck(t, q, single)
 	machineCheck(t, q, dual)
 
-	big := submit(t, q, bigSpec("experiment", 12))
+	big := submit(t, q, multiCardMinimumSpec("experiment", 12))
 	if got := assignedJob(machineCheck(t, q, single)); got != nil {
 		t.Fatal("single-card host took a job no single card holds", got.ID)
 	}
@@ -162,7 +167,7 @@ func TestMultiCardPlacementFollowsMemory(t *testing.T) {
 		t.Fatal("a job that fits one card did not get exactly one card", got)
 	}
 
-	tooBig := bigSpec("experiment", 20)
+	tooBig := multiCardMinimumSpec("experiment", 20)
 	tooBig.RequireTarget = true
 	_, err := q.Submit(tooBig)
 	var refusal *HTTPError
@@ -180,7 +185,7 @@ func TestMultiCardNoPartialReservationAcrossRaceOrRestart(t *testing.T) {
 	if h == nil || h.ID != holder.ID {
 		t.Fatal("holder", h)
 	}
-	big := submit(t, q, bigSpec("experiment", 12))
+	big := submit(t, q, multiCardMinimumSpec("experiment", 12))
 	clock.Advance(time.Second)
 	small := submit(t, q, bigSpec("experiment", 8))
 	got := assignedJob(machineCheck(t, q, m, h))
@@ -273,7 +278,7 @@ func TestMultiCardHoldEndsWhenHostCanNoLongerHoldDemand(t *testing.T) {
 			clock.Advance(time.Second)
 			submit(t, q, bigSpec("experiment", 8))
 			b := assignedJob(machineCheck(t, q, m, a))
-			demand := submit(t, q, bigSpec("deadline", 12))
+			demand := submit(t, q, multiCardMinimumSpec("deadline", 12))
 			if got := job(t, q, b.ID); got.State != "stopping" || priorityStop(got).Demand != demand.ID {
 				t.Fatal("deadline demand did not stop both cards", got)
 			}

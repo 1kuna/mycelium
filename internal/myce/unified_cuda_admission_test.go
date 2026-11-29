@@ -75,9 +75,9 @@ func TestUnifiedCUDAAdmissionImpossibleProductionDoesNotStarve(t *testing.T) {
 	m := unifiedCUDAAdmissionMachine()
 	check(t, q, m, nil)
 	production := spec("production")
-	production.Needs.MemoryGB, production.Needs.HostMemoryGB = 24, 80
+	production.Needs.MinDeviceMemoryGB, production.Needs.MinHostMemoryGB = 24, 80
 	production.AllowedMachines = []string{m.ID}
-	demand := submit(t, q, production) // 104.125 GiB can never fit the 96 GiB allowance.
+	demand := submit(t, q, production) // The 104 GiB minimum exceeds the 96 GiB allowance.
 	experiment := spec("experiment")
 	experiment.Needs.MemoryGB, experiment.Needs.HostMemoryGB = 2, 1
 	experiment.AllowedMachines = []string{m.ID}

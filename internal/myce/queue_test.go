@@ -246,7 +246,7 @@ func TestMakingRoom(t *testing.T) {
 		m := machine("one", "fake")
 		r := check(t, q, m, nil).Job
 		s := spec("production")
-		s.Needs.MemoryGB = 9
+		s.Needs.MinDeviceMemoryGB = 9
 		submit(t, q, s)
 		if check(t, q, m, r).Stop {
 			t.Fatal("machine cannot fit even after stopping")
