@@ -63,6 +63,10 @@ func TestNativeManagedInputBindings(t *testing.T) {
 				if err := w.initFileTransfers(context.Background(), root); err != nil {
 					t.Fatal(err)
 				}
+				// This worker runs one attempt without sending capacity reports.
+				// Avoid rescanning the same cache on each of the 771 alias
+				// acquires and releases; staging and durable pins still run.
+				w.sharedInputs.capacity = nil
 				t.Cleanup(func() { _ = RemoveOwnedTree(w.sharedInputs.cache.Root) })
 				ref := sharedFixtureFile(t, w.CheckpointRoot, "binding.dat", "synthetic binding data")
 				bindings, _ := syntheticInputBindings(771)
