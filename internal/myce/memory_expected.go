@@ -160,7 +160,7 @@ func (e *memoryEvidence) expectedXPUCard(j *Job, key memoryEvidenceKey, ref Work
 			return card
 		}
 		if peak, runs := exact.cardSizeBand(cardAudioSeconds(j, ref)); runs > 0 {
-			charge := max(peak, j.Spec.SizeHint.MemoryGB)
+			charge := peak
 			if exact.Raise != nil {
 				charge = max(charge, card.ChargeGB)
 			} else {
@@ -255,6 +255,9 @@ func (e *memoryEvidence) expected(key memoryEvidenceKey, hint, reach float64, kn
 		p.ChargeGB, p.Evidence.Level = hint, "hint"
 	case len(first) > 0:
 		p.ChargeGB, p.Evidence = memoryMedian(first), memoryEstimateEvidence{Level: "platform", Runs: len(first)}
+	case exact.Raise != nil:
+		// With no comparable run, the stopped attempt supplies the
+		// estimate below. Do not replace it with the whole reachable pool.
 	default:
 		p.ChargeGB, p.Evidence.Level = reach, "unknown"
 	}

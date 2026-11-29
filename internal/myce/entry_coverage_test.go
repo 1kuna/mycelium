@@ -249,16 +249,30 @@ func TestEntryCoverageLegacyRecordSurvivesConcurrentRecipeAndRestart(t *testing.
 func TestEntryCoverageProductionRequiresTargets(t *testing.T) {
 	q, _ := fixture(t)
 	coverageStore(t, q, t.TempDir())
-	preferred, _ := coverageMachines()
-	check(t, q, preferred, nil)
+	preferred, other := coverageMachines()
+	other.HostAvailableMemoryGB = 128
+	check(t, q, other, nil)
 	s := coverageEntrySpec("prod", "recipe", "prod")
 	s.Priority = "production"
+	s.Needs.HostMemoryGB = 80
+	s.Disk = &DiskNeeds{ScratchBytes: 90 << 30}
 	if _, err := q.Submit(s); err == nil || !strings.Contains(err.Error(), "job_placement_invalid") || !strings.Contains(err.Error(), "explicit targets") {
 		t.Fatal("production entry without targets accepted", err)
 	}
 	s.Targets = []ExecutionTarget{{"darwin", "arm64", "cpu"}}
-	if j := submit(t, q, s); j.EntryCoverage != nil {
+	if _, err := q.Submit(s); err == nil || !strings.Contains(err.Error(), "no_qualified_target") {
+		t.Fatalf("require_target accepted a larger host of an unspecified type: %v", err)
+	}
+	check(t, q, preferred, nil)
+	j := submit(t, q, s)
+	if j.EntryCoverage != nil {
 		t.Fatal("explicit targets got a coverage stamp")
+	}
+	if got := check(t, q, other, nil).Job; got != nil {
+		t.Fatal("production escaped its explicit target", got.ID)
+	}
+	if got := check(t, q, preferred, nil).Job; got == nil || got.ID != j.ID {
+		t.Fatal("production target with room for the baseline did not start", got)
 	}
 }
 

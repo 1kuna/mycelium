@@ -359,6 +359,10 @@ func TestMemoryPoolReplayBackfill(t *testing.T) {
 			if tc.accelerator {
 				s = gpuSpec(tc.head)
 			}
+			s.Needs.MinHostMemoryGB = tc.head
+			if tc.accelerator && !tc.sameCard {
+				s.Needs.MinDeviceMemoryGB = s.Needs.MemoryGB
+			}
 			head := submit(t, q, s)
 			if got := assignedJob(machineCheck(t, q, m, first)); got != nil {
 				t.Fatal("head bypassed its current blocker", got.ID)
@@ -409,6 +413,7 @@ func TestMemoryPoolBackfillBehindLateOversizedHolder(t *testing.T) {
 	headSpec := spec("experiment")
 	headSpec.Needs.Platform = Platform{Required: []string{"cuda"}}
 	headSpec.Needs.MemoryGB, headSpec.Needs.HostMemoryGB = 78, 10
+	headSpec.Needs.MinDeviceMemoryGB, headSpec.Needs.MinHostMemoryGB = 78, 10
 	head := submit(t, q, headSpec)
 	clock.Advance(time.Second)
 	holder := submit(t, q, cpuSpec(2, 31))
@@ -555,6 +560,7 @@ func TestMemoryPoolMeasuredBackfill(t *testing.T) {
 			clock.Advance(time.Second)
 			headSpec := cpuSpec(1, 90)
 			headSpec.Name = "head"
+			headSpec.Needs.MinHostMemoryGB = 90
 			head := submit(t, q, headSpec)
 			if got := assignedJob(machineCheck(t, q, m, holder, early, tail)); got != nil {
 				t.Fatal("head started before acquiring RAM", got.ID)
@@ -563,6 +569,7 @@ func TestMemoryPoolMeasuredBackfill(t *testing.T) {
 			clock.Advance(time.Second)
 			shortSpec := cpuSpec(tc.cores, tc.ram)
 			shortSpec.Name = "backfill"
+			shortSpec.Needs.MinHostMemoryGB = tc.ram
 			small := submit(t, q, shortSpec)
 			if tc.seconds > 0 {
 				seedCompletion(t, q, q.memoryCandidate(q.s.Jobs[small.ID], cpu), cpu, tc.seconds)
@@ -641,11 +648,13 @@ func TestMemoryPoolBackfillSkipsHeadAboveLiveHostCapacity(t *testing.T) {
 	s.Name = "larger head"
 	s.AllowedMachines = []string{tight.ID, wide.ID}
 	s.Needs.HostMemoryGB, s.Needs.MemoryGB = 18, 4
+	s.Needs.MinHostMemoryGB = 18
 	head := submit(t, q, s)
 	clock.Advance(time.Second)
 	s.Name = "smaller job"
 	s.AllowedMachines = []string{tight.ID}
 	s.Needs.HostMemoryGB = 8
+	s.Needs.MinHostMemoryGB = 8
 	small := submit(t, q, s)
 	if got := assignedJob(machineCheck(t, q, tight)); got == nil || got.ID != small.ID {
 		t.Fatalf("unfit head blocked the smaller job on the free card: %+v, %s", got, job(t, q, small.ID).Reason)

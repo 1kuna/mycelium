@@ -289,7 +289,8 @@ func (q *Queue) batchCandidateWithResources(j *Job, m *Machine, resources map[ba
 		}
 		routes[m][j.ID] = true
 	}
-	if start := q.fleetStartReservation(j); start != nil && (!q.fleetStartReserves(start, m) || !q.fleetProofFresh(m.Fleet) || !q.batchSlotFree(m, j) || !q.fits(j, m, m.FreeMemoryGB)) {
+	start := q.fleetStartReservation(j)
+	if start != nil && (!q.fleetStartReserves(start, m) || !q.fleetProofFresh(m.Fleet) || !q.batchSlotFree(m, j)) {
 		return nil
 	}
 	// Opted-in GPU work takes a CPU target only while no GPU target fits it (MY-54).
@@ -306,6 +307,9 @@ func (q *Queue) batchCandidateWithResources(j *Job, m *Machine, resources map[ba
 			continue
 		}
 		candidate = q.sizeQualifiedCandidate(j, candidate, m, i)
+		if start != nil && !q.fits(candidate, m, m.FreeMemoryGB) {
+			continue
+		}
 		if q.admissionPass(j, m, q.capReasonFor(candidate, m) == "", predicateProjectCapacity) && q.batchResourcesFitWithScan(candidate, m, resources) {
 			return candidate
 		}
@@ -319,7 +323,10 @@ func (q *Queue) batchCandidateWithResources(j *Job, m *Machine, resources map[ba
 // extension needs are resolved for this target first.
 func (q *Queue) mayNeedCards(j *Job, m *Machine) bool {
 	if !j.Spec.extensionJob() && j.Spec.Needs.Memory != "auto" {
-		return groupFits(j, m)
+		_, hint := admissionMemoryHints(j)
+		if j.Spec.Needs.MinDeviceMemoryGB <= m.groupFloorGB && (hint <= m.groupFloorGB || hint > m.TotalMemoryGB) {
+			return false
+		}
 	}
 	for _, c := range q.memoryCandidates(j, m) {
 		if groupFits(c, m) && (c.MemoryEnvelope == nil || c.MemoryEnvelope.Refusal == "") {
@@ -883,6 +890,12 @@ func (q *Queue) validateProjectCapacity(j *Job) error {
 			possible := false
 			for _, candidate := range extensionJobs(j, &copy, false) {
 				value := *candidate
+				if candidate.Spec.Needs.Model == "" {
+					// These are intent checks over the project's allowed
+					// machines. Only hard job minimums can reject a route.
+					value.Spec.Needs.HostMemoryGB = candidate.Spec.Needs.MinHostMemoryGB
+					value.Spec.Needs.MemoryGB = candidate.Spec.Needs.MinDeviceMemoryGB
+				}
 				// Preserve this candidate's frozen policy before suppressing extension
 				// qualification. Public isolation text and other alternatives grant nothing.
 				value.Spec.Isolation, value.Spec.Reason = "sandboxed", ""

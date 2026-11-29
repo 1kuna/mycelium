@@ -53,6 +53,20 @@ func (q *Queue) jobHold(j *Job, resolving bool, scans ...*placementScan) (blocke
 	if j.State != "queued" {
 		return nil
 	}
+	hostHint, deviceHint := admissionMemoryHints(j)
+	if hostHint > 0 || deviceHint > 0 || hasDiskHints(j.Spec.Disk) {
+		defer func() {
+			if blocker == nil {
+				return
+			}
+			copy := *blocker
+			if copy.Detail != "" {
+				copy.Detail += ". "
+			}
+			copy.Detail += "Declared RAM, device memory and disk figures are placement hints. Admission checks measured room, known writes and explicit minimums."
+			blocker = &copy
+		}()
+	}
 	if q.startCapacityPaused(j) {
 		// Every blocker owns its diagnosis, including environment and stale
 		// inventory returns below. Keep the suspended budget visible with it.

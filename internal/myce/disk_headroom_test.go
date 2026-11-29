@@ -19,10 +19,7 @@ func TestDiskHeadroomHoldsAndRecovers(t *testing.T) {
 	setFree(2 << 30)
 	check(t, q, m, nil)
 	s := spec("experiment")
-	// A hint is optional; this one makes the job need 2 GiB beyond the floor.
-	if err := json.Unmarshal([]byte(`{"disk":{"output_bytes":2147483648}}`), &s); err != nil {
-		t.Fatal(err)
-	}
+	s.Disk = &DiskNeeds{MinScratchBytes: 2 << 30}
 	j := submit(t, q, s)
 	if got := check(t, q, m, nil).Job; got != nil {
 		t.Fatalf("low-space host admitted job: %s", got.ID)
@@ -38,7 +35,7 @@ func TestDiskHeadroomHoldsAndRecovers(t *testing.T) {
 	if held.State != "queued" || held.DiagnosticCode != "disk_headroom" {
 		t.Fatalf("not a temporary typed hold: %+v", held)
 	}
-	if held.Hold == nil || !strings.Contains(held.Hold.Detail, "outputs (manifest or disk.output_bytes)=2147483648 bytes") {
+	if held.Hold == nil || !strings.Contains(held.Hold.Detail, "hard disk.min_scratch_bytes=2147483648 bytes") {
 		t.Fatalf("hold did not report the source of the estimate: %+v", held.Hold)
 	}
 	for _, part := range []string{"disk-host", "free=2147483648", "floor=1073741824", "need=2147483648"} {

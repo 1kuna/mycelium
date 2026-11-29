@@ -103,9 +103,7 @@ Mycelium creates no work; agents keep it busy (MY-52).
   pipeline and starts each stage as its inputs are accepted.
 - Order work with `after:` and the right class. Pausing, local locks or
   holding back submissions hide work from the queue and leave machines idle.
-- Ask for the least valuable machine that fits (MY-18). Use CPU when CPU is
-  enough. Omit CPU, RAM, accelerator memory and disk sizes so Mycelium can size
-  the work. Declare a hard minimum only when the work requires it, and say why.
+- Just submit. Give a size only as a hard minimum, with a reason.
 - Make long work resumable, so the queue can stop and move it cheaply
   ([checkpoints](references/execution.md#checkpoints)).
 

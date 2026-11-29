@@ -434,6 +434,53 @@ func TestMemoryExpectedFirstRunFallbacks(t *testing.T) {
 	}
 }
 
+func TestMemoryExpectedFirstRunHintRequeuesOnPressure(t *testing.T) {
+	q, clock := fixture(t)
+	small := r5Machine(32)
+	sample := r5RAM(32, 32)
+	r5Check(t, q, small, sample)
+	prior := submit(t, q, cpuSpec(1, 2))
+	seed := r5Start(t, q, r5Check(t, q, small, sample), prior.ID)
+	r5Clean(t, q, seed, memoryRunPool{PeakGB: 2, Complete: true}, memoryRunPool{})
+
+	s := cpuSpec(1, 80)
+	s.Name = "new-work"
+	j := submit(t, q, s)
+	tight := small
+	tight.HostAvailableMemoryGB = 1
+	if got := assignedJob(r5Check(t, q, tight, r5RAM(32, 1))); got != nil {
+		t.Fatal("first run crossed the measured RAM admission margin", got.ID)
+	}
+	first := r5Start(t, q, r5Check(t, q, small, sample), j.ID)
+	if p := first.Memory.RAM; p.ChargeGB != 2 || p.Evidence.Level != "platform" {
+		t.Fatalf("first-run reservation did not use the measured default: %+v", p)
+	}
+	status, err := q.jobSnapshot(j.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ram := status.Resources[0]
+	if ram.Declared == nil || *ram.Declared != 80 || !strings.Contains(ram.Note, "placement hint") {
+		t.Fatalf("status lost the submitted figure or its meaning: %+v", ram)
+	}
+	r5Stop(t, q, clock, small, first, r5RAM(32, 0), 2, 32, false)
+	if got := assignedJob(r5Check(t, q, small, sample)); got != nil {
+		t.Fatalf("retry ignored the stopped peak on the small pool: %+v", got.Memory)
+	}
+	large := r5Machine(72)
+	large.ID, large.HostID = "larger", "larger-host"
+	retry := r5Start(t, q, r5Check(t, q, large, r5RAM(72, 72)), j.ID)
+	if retry.Attempt != 2 || retry.Memory.RAM.ChargeGB != 64 || retry.Memory.RAM.Evidence.Level != "raised" {
+		t.Fatalf("retry was sized by the hint instead of pressure evidence: %+v", retry.Memory)
+	}
+	r5Clean(t, q, retry, memoryRunPool{PeakGB: 36, Complete: true}, memoryRunPool{})
+	repeat := submit(t, q, s)
+	next := r5Start(t, q, r5Check(t, q, large, r5RAM(72, 72)), repeat.ID)
+	if next.Memory.RAM.ChargeGB != 36 || next.Memory.RAM.Evidence.Level != "exact" {
+		t.Fatalf("repeat did not use the accepted peak: %+v", next.Memory)
+	}
+}
+
 func TestMemoryExpectedXPUCardSharing(t *testing.T) {
 	q, clock := fixture(t)
 	const budget, peak = 30.046, 9.506

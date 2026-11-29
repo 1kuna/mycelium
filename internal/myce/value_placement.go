@@ -342,7 +342,7 @@ func (q *Queue) readyPipelineStage(root *Job, selected *candidateSet, sets []*ca
 			if excluded[stage.ID] || !q.pipelineStagePrecedes(stage, root) || !q.immediateProjectionFits(stage, set.m, scan) || q.immediateCandidate(stage, set.m) == nil {
 				continue
 			}
-			if best == nil || stage.ID != best.ID && set.before(stage, best) || stage.ID == best.ID && q.projectionTargetBetter(stage, set.m, target.m, scan, true) {
+			if best == nil || stage.ID != best.ID && set.before(stage, best) || stage.ID == best.ID && q.projectionTargetBetter(stage, best, set.m, target.m, scan, true) {
 				best, target = stage, set
 			}
 		}
@@ -375,7 +375,7 @@ func (q *Queue) nextProjection(sets []*candidateSet, excluded map[string]bool, s
 		if immediate && len(q.s.WorkObservations) != 0 {
 			peers = append(peers, completionPeer{winner, set})
 		}
-		if best == nil || winner.ID != best.ID && set.before(winner, best) || winner.ID == best.ID && q.projectionTargetBetter(winner, set.m, selected.m, scan, immediate) {
+		if best == nil || winner.ID != best.ID && set.before(winner, best) || winner.ID == best.ID && q.projectionTargetBetter(winner, best, set.m, selected.m, scan, immediate) {
 			best, selected = winner, set
 		}
 	}
@@ -400,7 +400,14 @@ func (q *Queue) immediateProjectionFits(j *Job, m *Machine, scan *placementScan)
 // Immediate capacity wins over an unready host's value or identity. Keep the
 // existing strict completion/affinity choice within an equal-value band (for
 // example preparing software beside an already resident model).
-func (q *Queue) projectionTargetBetter(j *Job, a, b *Machine, scan *placementScan, immediate bool) bool {
+func (q *Queue) projectionTargetBetter(j, peer *Job, a, b *Machine, scan *placementScan, immediate bool) bool {
+	if immediate && environmentReady(j, a) && environmentReady(peer, b) &&
+		q.s.HostMaintenance[hostID(a)].LastResort == q.s.HostMaintenance[hostID(b)].LastResort {
+		af, bf := q.resourceHintsFit(j, a), q.resourceHintsFit(peer, b)
+		if af != bf {
+			return af
+		}
+	}
 	if !immediate || environmentReady(j, a) && environmentReady(j, b) {
 		return q.targetPlacementBetter(j, a, b, scan)
 	}
@@ -427,6 +434,10 @@ func (q *Queue) projectionTargetBetter(j *Job, a, b *Machine, scan *placementSca
 		return ar
 	}
 	return q.targetPlacementBetter(j, a, b, scan)
+}
+
+func (q *Queue) resourceHintsFit(j *Job, m *Machine) bool {
+	return memoryHintsFit(j, m) && q.diskHintsFit(j, m)
 }
 
 func valueReason(h *hostValue, m *Machine) string {
