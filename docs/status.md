@@ -9,8 +9,10 @@ The job summaries use committed reasons. Add `jobs` to the sections to
 calculate current placement diagnostics.
 For one job use `myce status JOB_ID`, `myce wait JOB_ID` and `myce logs JOB_ID`.
 
-For a CPU command, `myce status JOB_ID --json` exposes the authored floor,
-learned cores and admitted charge in the `cpu_cores` row of `resources`.
+For a CPU command, `myce status JOB_ID --json` exposes declared cores,
+learned cores and the admission charge in the `cpu_cores` row of `resources`.
+When complete comparable runs justify a charge below the declaration, the
+row's note explains the reduction. The declaration still sizes runtime threads.
 `cpu_demand` includes the selected charge, the evidence used at assignment,
 counts of complete and lower-bound observations, and any classified measurement
 from the accepted attempt. Whole-core admission can be higher than the measured

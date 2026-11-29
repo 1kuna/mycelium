@@ -253,7 +253,7 @@ The fields an agent states up front:
 | `run.command` | Required, nonempty argv | Executable and arguments; resolved from its environment, then worker PATH |
 | `run.workdir` | Absent: managed `{work}` | Native cwd must resolve within the private attempt directory; stage source/data as inputs or a profile |
 | `run.env` | Empty map | String overrides over the worker's safe environment allowlist; attempt/device/temp controls remain worker-owned |
-| `needs.cpu_cores` | Default one | Admitted logical cores for the whole attempt, including sidecars; omit GPU selectors for CPU-only work |
+| `needs.cpu_cores` | Default one | Runtime thread count for the attempt and its sidecars. The queue uses comparable measured demand for CPU admission when available. Omit GPU selectors for CPU-only work. |
 | `needs.memory_gb` | Omit for automatic sizing | Starting estimate in GiB for CPU RAM or GPU memory |
 | `needs.host_memory_gb` | Omit for automatic sizing | Starting estimate in GiB for additional GPU host RAM |
 | `needs.memory` | Omitted uses the same estimator | `auto` uses available evidence, with authored figures as starting hints |
