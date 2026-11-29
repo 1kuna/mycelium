@@ -14,9 +14,10 @@ import (
 // Times are wall-clock evidence (not scheduling deadlines). A signal is added
 // only after successful delivery and persistence; exit observation is immutable.
 type deliveredSignal struct {
-	Signal   string    `json:"signal"`
-	At       time.Time `json:"at"`
-	Shutdown bool      `json:"shutdown,omitempty"`
+	OwnerStop string    `json:"owner_stop,omitempty"`
+	Signal    string    `json:"signal"`
+	At        time.Time `json:"at"`
+	Shutdown  bool      `json:"shutdown,omitempty"`
 	// Native observation and delivery share a lock, proving this ordering even
 	// when wall-clock timestamps tie. Older and daemon receipts use timestamps.
 	BeforeExit bool `json:"before_exit,omitempty"`
@@ -265,14 +266,19 @@ func classifyAttemptOutcome(result Result, facts attemptCause) Result {
 	// stops interrupt that partial attempt; intent or a signal after observed exit
 	// cannot override an already completed payload.
 	shutdownDelivered := false
+	ownerStop := ""
 	if facts.Exit != nil {
 		for _, signal := range facts.Signals {
-			if signal.Shutdown && signal.before(facts.Exit) {
-				shutdownDelivered = true
+			if !signal.before(facts.Exit) {
+				continue
+			}
+			shutdownDelivered = shutdownDelivered || signal.Shutdown
+			if signal.OwnerStop == ownerCheckpointStop || signal.OwnerStop == ownerPressureStop {
+				ownerStop = signal.OwnerStop
 			}
 		}
 	}
-	if (facts.PriorityStop != nil && facts.deliveredBeforeExit() || shutdownDelivered) && !result.OutOfMemory && !diskFailure {
+	if (facts.PriorityStop != nil && facts.deliveredBeforeExit() || shutdownDelivered || ownerStop != "") && !result.OutOfMemory && !diskFailure {
 		result.Success = false
 	}
 	if !result.Success && !result.OutOfMemory && !diskFailure {
@@ -345,6 +351,9 @@ func classifyAttemptOutcome(result Result, facts attemptCause) Result {
 				break
 			}
 		}
+	}
+	if result.Interrupted && ownerStop != "" && !checkpointStorageInterruption(result.ExecutionCause) {
+		result.PoliteStop, result.Error = true, ownerStop
 	}
 	return withStopProvenance(result, facts.PriorityStop)
 }

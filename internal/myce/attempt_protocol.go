@@ -45,6 +45,17 @@ func (w Worker) checkin(ctx context.Context, c Checkin) (Reply, error) {
 	}
 	c.period = checkinPeriod(w.Interval)
 	c.AttemptProtocol = keyedAttemptProtocol
+	ownerFreezeSent := false
+	for i, report := range c.Attempts {
+		if !report.OwnerFrozen {
+			continue
+		}
+		if w.ownerFreezeWire != nil && w.ownerFreezeWire.Load() {
+			ownerFreezeSent = true
+		} else {
+			c.Attempts[i].OwnerFrozen = false
+		}
+	}
 	c = w.deviceTelemetryCheckin(c)
 	if w.toolReport != nil {
 		c = w.toolReport.checkin(c)
@@ -63,6 +74,13 @@ func (w Worker) checkin(ctx context.Context, c Checkin) (Reply, error) {
 		// The immediately preceding queue may know the RAM gate and inventory.
 		// Keep its legacy admission inputs when only the shadow field is new.
 		c.Machine.MemoryShadow, shadowSent = nil, false
+		err = w.Client.Call(ctx, "POST", "/api/workers/checkin", c, &reply)
+	}
+	if ownerFreezeSent && requestDecodeRefused(err) {
+		w.ownerFreezeWire.Store(false)
+		for i := range c.Attempts {
+			c.Attempts[i].OwnerFrozen = false
+		}
 		err = w.Client.Call(ctx, "POST", "/api/workers/checkin", c, &reply)
 	}
 	var refusal *HTTPError
@@ -117,6 +135,9 @@ func (w Worker) checkin(ctx context.Context, c Checkin) (Reply, error) {
 		w.toolReport.accept(c, reply)
 	}
 	w.acceptCheckpointExpiryReply(expirySent, reply)
+	if w.ownerFreezeWire != nil {
+		w.ownerFreezeWire.Store(reply.OwnerFreeze)
+	}
 	// A lost/discarded assignment leaves no local custody to stop. Validate
 	// the whole reply first, then explicitly release only unheld own-session
 	// keys; omission alone is never the queue's release evidence.

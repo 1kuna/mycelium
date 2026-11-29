@@ -4151,6 +4151,10 @@
           "type": "integer",
           "x-contract": "diagnostic"
         },
+        "owner_frozen": {
+          "type": "boolean",
+          "x-contract": "diagnostic"
+        },
         "pause": {
           "$ref": "#/$defs/JobPause",
           "x-contract": "stable"

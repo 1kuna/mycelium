@@ -255,8 +255,14 @@ func TestPoliteWorkerCheckpointResumesElsewhere(t *testing.T) {
 	})
 	lossesBeforeStop := job(t, q, j.ID).Losses
 	active.Store(true)
-	clock.Advance(signalRefresh)
-	wait(func() bool { return job(t, q, j.ID).State == "queued" })
+	wait(func() bool { return storedTestJob(t, q, j.ID).OwnerFrozen })
+	wait(func() bool {
+		got := storedTestJob(t, q, j.ID)
+		if terminal(got.State) {
+			t.Fatalf("owner move terminated the job: %s %s", got.State, got.Reason)
+		}
+		return got.State == "queued"
+	})
 	data, err := os.ReadFile(filepath.Join(j.Checkpoint, fmt.Sprintf("attempt-%d", readyAttempt), "saved"))
 	if err != nil || strings.TrimSpace(string(data)) != "saved" {
 		t.Fatal("checkpoint not saved", err)

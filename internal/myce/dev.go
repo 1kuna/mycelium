@@ -14,6 +14,7 @@ import (
 )
 
 type DevConfig struct {
+	configureWorker                 func(*Worker)               // Test fixture for local worker inputs.
 	WorkerTrace                     *DevWorkerTrace             // Optional in-memory fixture diagnostics.
 	EnvironmentCacheLimit           int64                       // Optional explicit limit for isolated dev workers.
 	environmentSizeLimit            func(string) (int64, error) // Test seam for worker cache headroom.
@@ -221,6 +222,9 @@ func startDev(c DevConfig, configureQueue func(*Queue)) (*Dev, error) {
 			}
 			w.Machine.Devices = devices
 			w.InventoryProbe = func(context.Context) ([]MachineDevice, error) { return append([]MachineDevice(nil), devices...), nil }
+		}
+		if c.configureWorker != nil {
+			c.configureWorker(&w)
 		}
 		q.mu.Lock()
 		var previous time.Time
