@@ -29,6 +29,12 @@ environment, with the side that must fix it. Both commands are read-only:
 nothing is submitted, built or reserved. An eligible target is not proof your
 program works there; the first real run on a new machine type is.
 
+Resolve and submission with `require_target` check whether the sized job fits
+the host RAM and device allowances with the pools empty. Current memory room
+can delay dispatch of an eligible job. If every eligible pool is too small,
+resolve shows the capacity mismatch and submission refuses with
+`no_qualified_target`.
+
 ## CPU work
 
 For a non-production CPU entry with a project uv or Pixi lock, set

@@ -202,6 +202,8 @@ func targetFitReason(dimension string, j *Job, m *Machine) string {
 		return fmt.Sprintf("hardware capacity insufficient or unqualified: need %g GiB GPU and %g GiB host, capacity %g GiB GPU and %g GiB host", n.MemoryGB, systemNeed, accelerator, system)
 	case "memory envelope":
 		return "memory envelope unavailable within target allowance: " + j.MemoryEnvelope.Refusal
+	case "memory_capacity":
+		return "memory_capacity: estimated memory exceeds the target's pool capacity"
 	case "extension":
 		return "no qualified extension variant for " + formatTarget(target)
 	default:
@@ -329,7 +331,7 @@ func (q *Queue) qualifiedTargetMemory(j *Job, sizeMemory bool) (bool, string) {
 	if reason == "" {
 		return true, ""
 	}
-	if best != nil && (best.first == "host memory" || best.first == "GPU memory" || best.first == "memory envelope") {
+	if best != nil && (best.first == "host memory" || best.first == "GPU memory" || best.first == "memory envelope" || best.first == "memory_capacity") {
 		reason += "; " + "Choose another machine or check the requested memory."
 	}
 	return false, reason
@@ -344,8 +346,11 @@ func (q *Queue) evaluateTargets(j *Job, visit func(fit targetFit, candidate *Job
 
 func (q *Queue) evaluateTargetsMemory(j *Job, sizeMemory bool, visit func(fit targetFit, candidate *Job, m *Machine) bool) {
 	// Resolve envelopes with the planner's code, but without temporary
-	// occupancy or release holds. Retain observations for learned needs.
-	capacity := Queue{clock: q.clock, s: q.s, memoryEvidence: q.memoryEvidence, memoryPlanning: newMemoryPlanningCache()}
+	// occupancy or release holds. Retain learned job needs without the
+	// outside-owner forecast, which constrains current admission room.
+	evidence := *q.currentMemoryEvidence()
+	evidence.owners = nil
+	capacity := Queue{clock: q.clock, s: q.s, memoryEvidence: &evidence, memoryPlanning: newMemoryPlanningCache()}
 	capacity.s.Jobs, capacity.s.ModelSlots, capacity.s.HostReleases = nil, nil, nil
 	for _, m := range q.s.Machines {
 		if !q.jobAllowsMachine(j, m.ID) {
@@ -364,6 +369,17 @@ func (q *Queue) evaluateTargetsMemory(j *Job, sizeMemory bool, visit func(fit ta
 		}
 		for _, target := range q.placementTargets(m) {
 			copy := q.qualificationCapacity(target)
+			if copy.MemoryShadow != nil {
+				// Keep the sizing protocol, without today's sampled pool reach.
+				copy.MemoryShadow = &MemoryShadowReport{stopForecast: copy.MemoryShadow.stopForecast}
+				// Group reach reads each member's pool report independently.
+				copy.groupMembers = slices.Clone(copy.groupMembers)
+				for i, member := range copy.groupMembers {
+					card := *member
+					card.MemoryShadow = copy.MemoryShadow
+					copy.groupMembers[i] = &card
+				}
+			}
 			// Observation identity must see the same available target copy,
 			// including when the live owner is temporarily unavailable.
 			capacity.s.Machines = map[string]*Machine{copy.ID: &copy}
