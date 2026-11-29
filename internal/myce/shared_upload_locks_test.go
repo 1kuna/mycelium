@@ -66,9 +66,6 @@ func proofUploadRequest(ctx context.Context, member *proofProcess, method, id st
 // work, that concurrent PATCHes have one writer, and that a coordinator
 // suspended mid-PATCH cannot corrupt the upload its successor published.
 func TestSharedQueueMemberUploadLocks(t *testing.T) {
-	// The two subprocesses model different hosts. Do not let their
-	// same-host probe filenames collide while testing upload custody (#2182).
-	t.Setenv("MYCE_SHARED_PROOF_DISTINCT_PROBE_HOSTS", "1")
 	pg := startProofPostgres(t)
 	a := pg.authority(t)
 	dir := t.TempDir()

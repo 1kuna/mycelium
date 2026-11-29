@@ -2,6 +2,7 @@ package myce
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"io"
@@ -52,6 +53,13 @@ var storageProbeHost = sync.OnceValue(func() string {
 // install) from truncating each other's file mid-check.
 func storageProbePath(dir, prefix, purpose string) string {
 	return filepath.Join(dir, prefix+storageProbeHost()+"-"+purpose)
+}
+
+// Members on the same host can still probe simultaneously during handover.
+// The resolved replica filename identifies a member across turns and restarts.
+func sharedMemberFileProbePurpose(replicaPath string) string {
+	digest := sha256.Sum256([]byte(replicaPath))
+	return "queue-files-" + hex.EncodeToString(digest[:16])
 }
 
 // storageProbeOps lets bounded callers wrap each filesystem call.
