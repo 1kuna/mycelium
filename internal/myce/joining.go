@@ -358,7 +358,13 @@ func probeJoiningOrigin(ctx context.Context, c Client) (Client, error) {
 		return c, err
 	}
 	if origin := direct.Load(); origin != nil {
-		c.URL = origin.String()
+		// Some frontends require the original HTTP host or TLS SNI. Verify
+		// the numeric origin independently before preferring it.
+		numeric := c
+		numeric.URL = origin.String()
+		if err := numeric.probeJoining(ctx); err == nil {
+			c = numeric
+		}
 		c.HTTP.CloseIdleConnections()
 	}
 	return c, nil

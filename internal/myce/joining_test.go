@@ -332,21 +332,31 @@ func TestJoiningWorkerRejectsChangedIdentityAtSavedAddress(t *testing.T) {
 }
 
 func TestJoiningSavesDirectAddressForVerifiedLocalName(t *testing.T) {
-	server, invitation := joiningTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Authorization") != "Bearer throwaway-test-only" {
-			w.WriteHeader(http.StatusUnauthorized)
-		}
-	}))
-	unresolved := strings.Replace(server.URL, "127.0.0.1", "queue-fixture.local", 1)
-	c, err := invitation.Client(unresolved)
-	if err != nil {
-		t.Fatal(err)
-	}
-	c.HTTP.Transport.(*http.Transport).DialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
-		return (&net.Dialer{}).DialContext(ctx, network, server.Listener.Addr().String())
-	}
-	verified, err := probeJoiningOrigin(t.Context(), c)
-	if err != nil || verified.URL != server.URL {
-		t.Fatalf("authenticated .local probe did not retain the peer origin: %s %v", verified.URL, err)
+	for _, requireHost := range []bool{false, true} {
+		t.Run(fmt.Sprintf("require-host=%t", requireHost), func(t *testing.T) {
+			server, invitation := joiningTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("Authorization") != "Bearer throwaway-test-only" {
+					w.WriteHeader(http.StatusUnauthorized)
+				} else if requireHost && !strings.HasPrefix(r.Host, "queue-fixture.local:") {
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			name := strings.Replace(server.URL, "127.0.0.1", "queue-fixture.local", 1)
+			c, err := invitation.Client(name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			c.HTTP.Transport.(*http.Transport).DialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
+				return (&net.Dialer{}).DialContext(ctx, network, server.Listener.Addr().String())
+			}
+			verified, err := probeJoiningOrigin(t.Context(), c)
+			want := server.URL
+			if requireHost {
+				want = name
+			}
+			if err != nil || verified.URL != want {
+				t.Fatalf("authenticated .local probe selected %s, want %s: %v", verified.URL, want, err)
+			}
+		})
 	}
 }

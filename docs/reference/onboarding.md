@@ -132,9 +132,9 @@ the invitation. A supplied address bypasses discovery but still checks the pin.
 Use a fixed TLS port for a saved address that must survive queue restarts.
 The hypha retries its selected endpoint and runs discovery again after repeated
 connection failures. A successful check-in saves the working HTTPS address for
-the next restart. When a `.local` hostname works, the worker saves its verified
-IP so the fallback can connect without Bonjour. The same pin and credential
-verify every address.
+the next restart. For a `.local` hostname, the worker also tries the connecting
+IP directly so it can save a verified address that needs no Bonjour. The same
+pin and credential verify every address.
 
 macOS uses the system mDNSResponder through `/usr/bin/dns-sd` for proxy
 registration, browsing and address resolution. Linux uses the running Avahi
