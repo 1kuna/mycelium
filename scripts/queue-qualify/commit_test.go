@@ -92,7 +92,10 @@ func TestCommitAgainstDisposablePostgres(t *testing.T) {
 	pg := startPostgres(t)
 	tg := pg.target(t)
 	watched := t.TempDir()
-	opt := commitOptions{duration: 3 * time.Second, warmup: 500 * time.Millisecond, lease: 600 * time.Millisecond,
+	// A loaded host took 742 ms for an append and 1.194 s for its slowest
+	// response. Use the existing coordinator lease to leave room for that
+	// latency. Keep the fast tick so this short run observes ten renewals.
+	opt := commitOptions{duration: 3 * time.Second, warmup: 500 * time.Millisecond, lease: defaultLease,
 		interval: 200 * time.Millisecond, opTimeout: 5 * time.Second, rate: 40, seed: 3,
 		watch: &mountWatcher{probe: dirProbe(watched), interval: 100 * time.Millisecond, timeout: time.Second}}
 	opt.profile, _ = parseProfile("queue")
@@ -141,4 +144,72 @@ func TestCommitAgainstDisposablePostgres(t *testing.T) {
 		t.Fatal("concurrent run accepted")
 	}
 	_ = os.Remove(watched)
+}
+
+func TestCommitTurnSurvivesDelayedRowLock(t *testing.T) {
+	pg := startPostgres(t)
+	tg := pg.target(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	holder, err := tg.connect(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer holder.Close(ctx)
+	if err := prepare(ctx, holder); err != nil {
+		t.Fatal(err)
+	}
+	renewer, err := tg.connect(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer renewer.Close(ctx)
+	renewPID := int32(renewer.PgConn().PID())
+	current, err := acquireTurn(ctx, holder, "original", defaultLease)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx, err := beginDurable(ctx, holder)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := lockedTurn(ctx, tx); err != nil {
+		_ = tx.Rollback(ctx)
+		t.Fatal(err)
+	}
+	renewed := make(chan error, 1)
+	go func() {
+		defer close(renewed)
+		renewed <- renewTurn(ctx, renewer, current, defaultLease)
+	}()
+	defer func() {
+		_ = tx.Rollback(ctx)
+		<-renewed
+	}()
+	for {
+		var blocked bool
+		if err := tx.QueryRow(ctx, `SELECT cardinality(pg_blocking_pids($1)) > 0`, renewPID).Scan(&blocked); err != nil {
+			t.Fatal(err)
+		}
+		if blocked {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	// Model an append that holds the coordinator row through a slow commit.
+	if _, err := tx.Exec(ctx, `SELECT pg_sleep(0.8)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-renewed; err != nil {
+		t.Fatalf("renewal after row lock: %v", err)
+	}
+	if _, err := acquireTurn(ctx, holder, "competing", defaultLease); err != errTurn {
+		t.Fatalf("competing owner acquired a live turn: %v", err)
+	}
+	if _, err := appendChange(ctx, holder, current, 1, "current-append", []byte(`{}`)); err != nil {
+		t.Fatalf("renewed owner lost its append fence: %v", err)
+	}
 }
