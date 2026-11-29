@@ -342,6 +342,11 @@ func publishOutputDelivery(j Job, store *FileStore, path string, callbacks ...fu
 		return err
 	}
 	defer root.Close()
+	anchor, err := root.Open(".")
+	if err != nil {
+		return err
+	}
+	defer anchor.Close()
 	if err = checkDeliveryDestination(root, path, j.Delivery.DestinationID); err != nil {
 		return err
 	}
@@ -382,7 +387,7 @@ func publishOutputDelivery(j Job, store *FileStore, path string, callbacks ...fu
 		// Deterministic stage is queue-owned and reusable after a crash. Nothing is
 		// deleted until a fresh complete directory has been durably exposed.
 		stage := filepath.Join(parent, ".delivery-"+strconv.Itoa(j.Attempt))
-		if err = root.RemoveAll(stage); err != nil {
+		if err = removeOwnedTreeAt(anchor, stage); err != nil {
 			return err
 		}
 		progress()
@@ -390,7 +395,7 @@ func publishOutputDelivery(j Job, store *FileStore, path string, callbacks ...fu
 			return err
 		}
 		progress()
-		defer root.RemoveAll(stage) // Copies have joined before return; crash leftovers are retried.
+		defer removeOwnedTreeAt(anchor, stage) // Copies have joined before return; crash leftovers are retried.
 		names := map[string]string{}
 		for name := range files {
 			names[name] = name

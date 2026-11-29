@@ -5,13 +5,14 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"io/fs"
 	"maps"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 const DefaultLogRetention time.Duration = 0
@@ -206,41 +207,69 @@ func pruneAttemptFilesAt(dir, folder string, now time.Time, collectors ...*attem
 	if len(collectors) > 0 {
 		collector = collectors[0]
 	}
-	root := filepath.Join(dir, folder)
-	info, err := os.Lstat(root)
+	worker, err := os.Open(dir)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
 	if err != nil {
 		return err
 	}
-	if !info.IsDir() {
-		return fmt.Errorf("attempt files: %s is not a real directory; refusing to clean it", root)
-	}
-	files, err := os.OpenRoot(root)
+	defer worker.Close()
+	anchor, err := cleanupAnchor(worker)
 	if err != nil {
 		return err
+	}
+	readMounts := cleanupMountPoints
+	if collector != nil && collector.mountPoints != nil {
+		readMounts = collector.mountPoints
+	}
+	mounts, err := readMounts()
+	if err != nil {
+		return fmt.Errorf("read attempt cleanup mount table: %w", err)
+	}
+	mountRefused := func(err error) error {
+		if collector != nil && errors.Is(err, errMountBoundary) {
+			collector.report.Reasons["mount_boundary"] += 0
+		}
+		return err
+	}
+	if err := anchor.checkMounts(folder, mounts, false); err != nil {
+		return mountRefused(err)
+	}
+	files, err := anchor.openChild(folder)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return mountRefused(err)
 	}
 	defer files.Close()
-	opened, err := files.Stat(".")
-	if err != nil {
-		return err
-	}
-	if !os.SameFile(info, opened) {
-		return errors.New("attempt files root changed during collection")
-	}
-	jobs, err := os.ReadDir(root)
+	jobs, err := files.ReadDir(-1)
 	if err != nil {
 		return err
 	}
 	listed := map[string][]string{}
+	var result error
 	for _, job := range jobs {
 		if !job.IsDir() {
 			continue
 		}
-		entries, err := os.ReadDir(filepath.Join(root, job.Name()))
+		if err := files.checkMounts(job.Name(), mounts, false); err != nil {
+			result = errors.Join(result, mountRefused(err))
+			continue
+		}
+		jobDir, err := files.openChild(job.Name())
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
 		if err != nil {
-			return err
+			result = errors.Join(result, mountRefused(err))
+			continue
+		}
+		entries, err := jobDir.ReadDir(-1)
+		jobDir.Close()
+		if err != nil {
+			return errors.Join(result, err)
 		}
 		listed[job.Name()] = []string{}
 		for _, e := range entries {
@@ -308,17 +337,28 @@ func pruneAttemptFilesAt(dir, folder string, now time.Time, collectors ...*attem
 			}
 		}
 	}
-	result := collector.prefetch(queries)
+	result = errors.Join(result, collector.prefetch(queries))
 	for _, job := range jobs {
 		names, ok := listed[job.Name()]
 		if !ok {
 			continue
 		}
+		jobDir, err := files.openChild(job.Name())
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			result = errors.Join(result, mountRefused(err))
+			continue
+		}
 		for _, name := range names {
-			path := filepath.Join(root, job.Name(), name)
+			if err := jobDir.checkMounts(name, mounts, true); err != nil {
+				result = errors.Join(result, mountRefused(err))
+				continue
+			}
 			if local(job.Name(), name) {
-				_, err := collector.record(path, "local_custody")
-				result = errors.Join(result, err)
+				_, err := collector.record(jobDir, name, "local_custody")
+				result = errors.Join(result, mountRefused(err))
 				continue
 			}
 			d := AttemptFilesDisposition{Reclaim: accepted(job.Name(), name), Reason: "accepted_result"}
@@ -334,110 +374,58 @@ func pruneAttemptFilesAt(dir, folder string, now time.Time, collectors ...*attem
 			if d.Reclaim {
 				reason = "removal_pending"
 			}
-			bytes, err := collector.record(path, reason)
-			result = errors.Join(result, err)
-			if expired, err := attemptFilesExpired(path, now, d.Reclaim); !expired {
-				result = errors.Join(result, err)
+			bytes, err := collector.record(jobDir, name, reason)
+			result = errors.Join(result, mountRefused(err))
+			if errors.Is(err, errMountBoundary) {
 				continue
 			}
-			if err := removeAttemptFiles(files, filepath.Join(job.Name(), name)); err != nil {
-				result = errors.Join(result, err)
-				// A partial removal can take the marker; restore its diagnostic.
-				_, markErr := attemptFilesExpired(path, now, false)
-				result = errors.Join(result, markErr)
+			if !d.Reclaim {
+				result = errors.Join(result, mountRefused(jobDir.markUnclaimed(name, now)))
+				continue
+			}
+			// Only exact custody and release authority reach the remover.
+			if err := jobDir.removeChild(name); err != nil {
+				result = errors.Join(result, mountRefused(err))
+				if collector != nil {
+					collector.report.Reasons[reason] -= bytes
+					failure := "collection_failed"
+					if errors.Is(err, errMountBoundary) {
+						failure = "mount_boundary"
+					}
+					collector.report.Reasons[failure] += bytes
+				}
 			} else if collector != nil {
 				collector.report.RetainedBytes -= bytes
 				collector.report.Reasons[reason] -= bytes
 				collector.report.ReclaimedBytes += bytes
 			}
 		}
+		jobDir.Close()
 		if custody[job.Name()] == nil {
 			// Only an empty folder goes; a new attempt may have just created one.
-			_ = os.Remove(filepath.Join(root, job.Name()))
+			_ = files.removeEmptyChild(job.Name())
 		}
 	}
 	return result
 }
 
-// Called only after local custody and exact-attempt collection authority pass.
-// Confine traversal to this tree and chmod open directory descriptors: staged
-// inputs can be read-only, while symlink targets and hardlinked files stay intact.
-func removeAttemptFiles(files *os.Root, name string) error {
-	info, err := files.Lstat(name)
-	if errors.Is(err, os.ErrNotExist) {
+// A marker records first observation. It is not a source of release authority.
+func (dir cleanupDir) markUnclaimed(name string, now time.Time) error {
+	attempt, err := dir.openChild(name)
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, unix.ENOTDIR) || errors.Is(err, unix.ELOOP) {
 		return nil
 	}
 	if err != nil {
 		return err
 	}
-	if !info.IsDir() {
-		return files.Remove(name)
+	defer attempt.Close()
+	fd, err := unix.Openat(int(attempt.Fd()), unclaimedMarker, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_CLOEXEC, 0600)
+	if errors.Is(err, os.ErrExist) {
+		return nil
 	}
-	tree, err := files.OpenRoot(name)
 	if err != nil {
 		return err
 	}
-	defer tree.Close()
-	opened, err := tree.Stat(".")
-	if err != nil {
-		return err
-	}
-	if !os.SameFile(info, opened) {
-		return errors.New("attempt files changed during collection")
-	}
-	if err := fs.WalkDir(tree.FS(), ".", func(path string, entry fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if !entry.IsDir() {
-			return nil
-		}
-		dir, err := tree.Open(path)
-		if err != nil {
-			return err
-		}
-		info, err := dir.Stat()
-		if err == nil && !info.IsDir() {
-			err = errors.New("attempt directory changed during collection")
-		}
-		if err == nil && info.Mode().Perm()&0200 == 0 {
-			err = dir.Chmod(info.Mode() | 0200)
-		}
-		return errors.Join(err, dir.Close())
-	}); err != nil {
-		return err
-	}
-	return files.RemoveAll(name)
-}
-
-// attemptFilesExpired records first observation, and collects only with exact
-// authority. Existing markers, however old, cannot pin accepted/released data
-// forever or grant authority to destroy unique data.
-func attemptFilesExpired(path string, now time.Time, published bool) (bool, error) {
-	info, err := os.Lstat(path)
-	if err != nil {
-		return false, err
-	}
-	if !info.IsDir() {
-		return published, nil
-	}
-	marker := filepath.Join(path, unclaimedMarker)
-	if info, err = os.Lstat(marker); err == nil {
-		return published, nil
-	}
-	if !errors.Is(err, os.ErrNotExist) {
-		return false, err
-	}
-	if published {
-		return true, nil
-	}
-	// O_EXCL never follows a planted link.
-	f, err := os.OpenFile(marker, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
-	if err != nil {
-		return false, err
-	}
-	if err = f.Close(); err != nil {
-		return false, err
-	}
-	return false, os.Chtimes(marker, now, now)
+	at := unix.NsecToTimeval(now.UnixNano())
+	return errors.Join(unix.Futimes(fd, []unix.Timeval{at, at}), unix.Close(fd))
 }

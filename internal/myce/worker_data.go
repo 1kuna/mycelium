@@ -216,7 +216,7 @@ func (w Worker) acquireEphemeralInputs(ctx context.Context, j Job) (map[string]s
 		}
 		// No detached writer or payload owns this private stage yet. Reset an
 		// interrupted extraction rather than copying over a read-only partial tree.
-		if err := removeSharedEntry(stage); err != nil {
+		if err := removeOwnedTreeBelow(owner.dir, stage); err != nil {
 			return nil, err
 		}
 		if err := os.MkdirAll(stage, 0700); err != nil {
@@ -267,12 +267,17 @@ type workerDataFS interface {
 	RemoveAll(string) error
 	SyncDir(string) error
 }
-type osWorkerDataFS struct{}
+type osWorkerDataFS struct{ root string }
 
 func (osWorkerDataFS) Lstat(p string) (fs.FileInfo, error)      { return os.Lstat(p) }
 func (osWorkerDataFS) WalkDir(p string, f fs.WalkDirFunc) error { return filepath.WalkDir(p, f) }
-func (osWorkerDataFS) RemoveAll(p string) error                 { return removeSharedEntry(p) }
-func (osWorkerDataFS) SyncDir(p string) error                   { return syncWorkerDir(p) }
+func (f osWorkerDataFS) RemoveAll(p string) error {
+	if f.root == "" {
+		return RemoveOwnedTree(p)
+	}
+	return removeOwnedTreeBelow(f.root, p)
+}
+func (osWorkerDataFS) SyncDir(p string) error { return syncWorkerDir(p) }
 
 func (w Worker) removeEphemeralPaths(s *workerStore, logs bool) error {
 	j := *s.state.Job
@@ -290,7 +295,7 @@ func (w Worker) removeEphemeralPaths(s *workerStore, logs bool) error {
 	}
 	fsys := w.cleanupFS
 	if fsys == nil {
-		fsys = osWorkerDataFS{}
+		fsys = osWorkerDataFS{root: s.dir}
 	}
 	var failure error
 	for _, path := range paths {

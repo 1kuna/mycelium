@@ -114,7 +114,7 @@ func (w Worker) prepareExtensionFilesContext(ctx context.Context, j *Job, stateD
 	if err != nil {
 		return err
 	}
-	defer os.RemoveAll(staged)
+	defer RemoveOwnedTree(staged)
 	inputRoot := staged
 	operation = "extension_write"
 	if j.Extension != nil {
@@ -366,7 +366,7 @@ func publishDirectoryJobOutputs(j Job, root string, renameDirectory, copyFile fu
 		if err == nil {
 			err = renameDirectory(staged, dest)
 		}
-		_ = os.RemoveAll(staged)
+		_ = RemoveOwnedTree(staged)
 		if err != nil {
 			cause := runtimeDiagnostic(finalizationErrorFor("output_publication", "", err))
 			cause.Finalization.Destination = prefix

@@ -214,7 +214,7 @@ func captureCheckpointContext(ctx context.Context, root, parent string, boundedJ
 			observer.sample()
 		}
 		if err != nil {
-			_ = os.RemoveAll(stage)
+			_ = RemoveOwnedTree(stage)
 		}
 	}()
 	manifest := FileManifest{}
@@ -331,7 +331,7 @@ func (w Worker) publishFileCheckpointContext(ctx context.Context, j Job, parent 
 	}
 	defer func() {
 		w.storageObserver.sample()
-		_ = os.RemoveAll(stage)
+		_ = RemoveOwnedTree(stage)
 	}()
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
@@ -377,7 +377,7 @@ func (w Worker) prepareFileCheckpoint(j Job, stateDir string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	defer os.RemoveAll(stage)
+	defer RemoveOwnedTree(stage)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	if j.ResumeFiles != nil {

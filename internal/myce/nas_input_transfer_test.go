@@ -206,7 +206,7 @@ func TestNASInputCompletedArchiveNeedsNoTransferSpace(t *testing.T) {
 	_, clock := fixture(t)
 	nas, root := t.TempDir(), t.TempDir()
 	t.Cleanup(func() {
-		if err := removeSharedEntry(root); err != nil {
+		if err := RemoveOwnedTree(root); err != nil {
 			t.Error(err)
 		}
 	})
@@ -247,7 +247,7 @@ func TestNASInputTornCompletionRecordRecovers(t *testing.T) {
 			_, clock := fixture(t)
 			nas, root := t.TempDir(), t.TempDir()
 			t.Cleanup(func() {
-				if err := removeSharedEntry(root); err != nil {
+				if err := RemoveOwnedTree(root); err != nil {
 					t.Error(err)
 				}
 			})
@@ -323,7 +323,7 @@ func TestNASInputArchiveResetCannotDoubleCreditConcurrentAdmission(t *testing.T)
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		if err := removeSharedEntry(root); err != nil {
+		if err := RemoveOwnedTree(root); err != nil {
 			t.Error(err)
 		}
 	})

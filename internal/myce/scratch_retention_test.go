@@ -147,9 +147,7 @@ func TestScratchRetentionQueueAuthority(t *testing.T) {
 			if err := os.WriteFile(payload, []byte("unique unless explicitly accepted or released"), 0600); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := attemptFilesExpired(path, clock.Now().Add(-40*24*time.Hour), false); err != nil {
-				t.Fatal(err)
-			}
+			writeUnclaimedMarker(t, path, clock.Now().Add(-40*24*time.Hour))
 			if tc.pending {
 				// Even an already accepted completion must keep its exact local
 				// replay owner, including legacy result-only custody.

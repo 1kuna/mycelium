@@ -326,7 +326,7 @@ func TestWorkerDiskBudgetDetachedBuilderKeepsReservation(t *testing.T) {
 	var once sync.Once
 	defer once.Do(func() { close(unblock) })
 	c := &SharedInputCache{cache: EnvironmentCache{Root: t.TempDir(), Clock: clock, Limit: 1 << 20}, budget: b, beforeStage: func(context.Context) { close(entered); <-unblock }}
-	t.Cleanup(func() { _ = removeSharedEntry(c.cache.Root) })
+	t.Cleanup(func() { _ = RemoveOwnedTree(c.cache.Root) })
 	b.add(diskBudgetRoot{name: "shared_inputs", path: c.cache.Root, candidates: c.budgetCandidates})
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -415,7 +415,7 @@ func TestWorkerDiskBudgetSlowReclaimDoesNotStallSharedInput(t *testing.T) {
 		}}}}, nil
 	}})
 	c := &SharedInputCache{cache: EnvironmentCache{Root: t.TempDir(), Clock: clock, Limit: 1 << 20}, budget: b}
-	t.Cleanup(func() { _ = removeSharedEntry(c.cache.Root) })
+	t.Cleanup(func() { _ = RemoveOwnedTree(c.cache.Root) })
 	b.add(diskBudgetRoot{name: "shared_inputs", path: c.cache.Root, candidates: c.budgetCandidates})
 	path, done, err := c.Acquire(context.Background(), input, nas)
 	if done != nil {
@@ -443,7 +443,7 @@ func TestWorkerDiskBudgetSnapshotReaderQueuePinAndCustody(t *testing.T) {
 	}
 	input.model = &m
 	c := &SharedInputCache{cache: EnvironmentCache{Root: t.TempDir(), Limit: 1 << 20, Clock: clock}, Client: Client{URL: server.URL, Token: "test"}}
-	t.Cleanup(func() { _ = removeSharedEntry(c.cache.Root) })
+	t.Cleanup(func() { _ = RemoveOwnedTree(c.cache.Root) })
 	path, done, err := c.Acquire(context.Background(), input, repo)
 	if err != nil {
 		t.Fatal(err)

@@ -63,7 +63,7 @@ func TestNativeManagedInputBindings(t *testing.T) {
 				if err := w.initFileTransfers(context.Background(), root); err != nil {
 					t.Fatal(err)
 				}
-				t.Cleanup(func() { _ = removeSharedEntry(w.sharedInputs.cache.Root) })
+				t.Cleanup(func() { _ = RemoveOwnedTree(w.sharedInputs.cache.Root) })
 				ref := sharedFixtureFile(t, w.CheckpointRoot, "binding.dat", "synthetic binding data")
 				bindings, _ := syntheticInputBindings(771)
 				j.Spec.SharedInputs = bindings.Spec.SharedInputs
@@ -138,7 +138,7 @@ func TestNativeIsolationSharedInputs(t *testing.T) {
 			if err := w.initFileTransfers(context.Background(), root); err != nil {
 				t.Fatal(err)
 			}
-			t.Cleanup(func() { _ = removeSharedEntry(w.sharedInputs.cache.Root) })
+			t.Cleanup(func() { _ = RemoveOwnedTree(w.sharedInputs.cache.Root) })
 			const script = "#!/bin/sh\nprintf 'shared executable works\\n'\n"
 			var archive bytes.Buffer
 			tw := tar.NewWriter(&archive)

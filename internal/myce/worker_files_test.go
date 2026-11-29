@@ -29,7 +29,7 @@ func TestSharedInputsRemainProtectedUntilCleanupRetrySucceeds(t *testing.T) {
 			nas := t.TempDir()
 			input := sharedArchive(t, nas)
 			cache := &SharedInputCache{cache: EnvironmentCache{Root: t.TempDir(), Limit: 1 << 20}}
-			t.Cleanup(func() { _ = removeSharedEntry(cache.cache.Root) })
+			t.Cleanup(func() { _ = RemoveOwnedTree(cache.cache.Root) })
 			w := recoveryWorker(t)
 			w.CheckpointRoot, w.sharedInputs = nas, cache
 			w.memoryCeilings = fakeCeilings(t)
@@ -99,7 +99,7 @@ func TestSharedInputsDevReusesTreeWithStoredSource(t *testing.T) {
 	// can skip it, so testing's TempDir cleanup can also remove the state tree.
 	cacheRoot := filepath.Join(state, "workers", "fake-1", "file-cache", "shared-inputs")
 	t.Cleanup(func() {
-		if err := removeSharedEntry(cacheRoot); err != nil {
+		if err := RemoveOwnedTree(cacheRoot); err != nil {
 			t.Error(err)
 		}
 	})

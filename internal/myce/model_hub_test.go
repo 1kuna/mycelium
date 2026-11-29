@@ -130,7 +130,7 @@ func hubWorker(t *testing.T, cache, hub string) *Worker {
 	if err := w.initFileTransfers(context.Background(), &workerStore{dir: t.TempDir()}); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = removeSharedEntry(w.modelSnapshots.cache.Root) })
+	t.Cleanup(func() { _ = RemoveOwnedTree(w.modelSnapshots.cache.Root) })
 	return w
 }
 

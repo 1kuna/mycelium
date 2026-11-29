@@ -196,7 +196,7 @@ func checkExtension(ctx context.Context, root string, e Extension, platform, dev
 	if err != nil {
 		return reports, err
 	}
-	defer os.RemoveAll(scratch)
+	defer RemoveOwnedTree(scratch)
 	for i := range reports {
 		r := &reports[i]
 		b, hasBaseline := view.baseline(r.Work, platform)

@@ -488,11 +488,19 @@ func (g *nativeGroup) retireWarmItem(j Job, delivery WarmPieceDelivery, item war
 	// Receipt acknowledgement is the authority to retire only this item,
 	// including its staged inputs. Any unremoved files are still covered by
 	// ordinary attempt retention.
-	_ = os.RemoveAll(warmItemInputDir(j, delivery.Key))
-	_ = os.Remove(filepath.Join(root, "warm-checkpoint.json"))
-	if item.CheckpointDir != "" {
-		_ = os.RemoveAll(item.CheckpointDir)
+	workAnchor := g.dir
+	if relative, err := filepath.Rel(g.dir, warmWork(j)); err != nil || !filepath.IsLocal(relative) {
+		workAnchor = filepath.Dir(warmWork(j))
 	}
-	_ = os.RemoveAll(item.OutputDir)
-	_ = os.RemoveAll(filepath.Join(root, "warm-"+strconv.Itoa(delivery.Sequence)))
+	_ = removeOwnedTreeBelow(workAnchor, warmItemInputDir(j, delivery.Key))
+	_ = removeOwnedTreeBelow(g.dir, filepath.Join(root, "warm-checkpoint.json"))
+	if item.CheckpointDir != "" {
+		checkpointAnchor := g.dir
+		if relative, err := filepath.Rel(g.dir, item.CheckpointDir); err != nil || !filepath.IsLocal(relative) {
+			checkpointAnchor = filepath.Dir(j.Checkpoint)
+		}
+		_ = removeOwnedTreeBelow(checkpointAnchor, item.CheckpointDir)
+	}
+	_ = removeOwnedTreeBelow(workAnchor, item.OutputDir)
+	_ = removeOwnedTreeBelow(g.dir, filepath.Join(root, "warm-"+strconv.Itoa(delivery.Sequence)))
 }

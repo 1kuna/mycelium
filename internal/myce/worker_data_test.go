@@ -296,7 +296,7 @@ func TestEphemeralStoredSharedArchiveAndWarmCacheBypass(t *testing.T) {
 	w.ModelRoot, w.modelSnapshots, w.modelIndex = modelRoot, modelWorker.modelSnapshots, modelWorker.modelIndex
 	modelJob := snapshotJob("org/tiny")
 	j.Spec.ModelSnapshots, j.ModelLimits = modelJob.Spec.ModelSnapshots, modelJob.ModelLimits
-	t.Cleanup(func() { _ = removeSharedEntry(w.sharedInputs.cache.Root) })
+	t.Cleanup(func() { _ = RemoveOwnedTree(w.sharedInputs.cache.Root) })
 	evidence := w.sharedInputs.evidence()
 	ctx := context.WithValue(context.Background(), sharedInputOwnerKey{}, s)
 	env, release, err := w.acquireSharedInputs(ctx, j)

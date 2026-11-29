@@ -204,7 +204,7 @@ func (c *SharedInputCache) budgetCandidates(ctx context.Context) (diskBudgetCand
 					return false, err
 				}
 				defer unlockEnvironment(gate)
-				return true, removeSharedEntry(path)
+				return true, RemoveOwnedTree(path)
 			}})
 			continue
 		}
@@ -269,7 +269,7 @@ func (c *SharedInputCache) budgetCandidates(ctx context.Context) (diskBudgetCand
 				return false, err
 			}
 			defer unlockEnvironment(gate)
-			if err = removeSharedEntry(path); err != nil {
+			if err = RemoveOwnedTree(path); err != nil {
 				return true, err // Removal may have freed part of the tree.
 			}
 			c.mu.Lock()
@@ -416,7 +416,7 @@ func (c *ModelCache) budgetCandidates(ctx context.Context) (diskBudgetCandidateS
 			if err := ctx.Err(); err != nil {
 				return false, err
 			}
-			if err = os.RemoveAll(path); err != nil {
+			if err = RemoveOwnedTree(path); err != nil {
 				return true, err // Removal may have freed part of the tree.
 			}
 			c.verified.Delete(key)

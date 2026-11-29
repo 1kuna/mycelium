@@ -155,7 +155,7 @@ func TestNPMEnvironmentPreparedOnceWithDev(t *testing.T) {
 	state := t.TempDir()
 	project := t.TempDir()
 	counter := filepath.Join(t.TempDir(), "installs")
-	t.Cleanup(func() { _ = removeEnvironmentTree(state) })
+	t.Cleanup(func() { _ = RemoveOwnedTree(state) })
 	write := func(version string) string {
 		postinstall := strings.Join([]string{
 			"echo run >> " + counter,
@@ -229,7 +229,7 @@ func TestNPMEnvironmentNodeIdentity(t *testing.T) {
 			node, installs := "v20.0.0", 0
 			clock := &fakeClock{now: time.Now()}
 			root := t.TempDir()
-			t.Cleanup(func() { _ = removeEnvironmentTree(root) })
+			t.Cleanup(func() { _ = RemoveOwnedTree(root) })
 			c := &EnvironmentCache{Root: root, Limit: 1 << 30, Clock: clock}
 			c.Run = func(_ context.Context, argv []string, dir string, env []string, stdout, _ io.Writer) error {
 				vars := map[string]string{}

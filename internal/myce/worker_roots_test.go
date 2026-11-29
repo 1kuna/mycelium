@@ -240,7 +240,7 @@ func TestWorkerRootsDiscoveredCachesReachActorAndModelLaunch(t *testing.T) {
 	} else {
 		release()
 	}
-	t.Cleanup(func() { _ = removeSharedEntry(shared.cache.Root) })
+	t.Cleanup(func() { _ = RemoveOwnedTree(shared.cache.Root) })
 	recipe := binaryRecipe(t, "fake")
 	envCache := &EnvironmentCache{Root: t.TempDir(), Limit: 1 << 20, Clock: clock}
 	if _, release, err := envCache.Acquire(ctx, recipe); err != nil {

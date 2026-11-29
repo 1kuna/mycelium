@@ -70,10 +70,10 @@ func pruneUnusedExtensions(root string, now time.Time, window time.Duration, loa
 		if !ok {
 			continue
 		}
-		libraryErr := os.RemoveAll(extensionFolder(root, e))
+		libraryErr := removeOwnedTreeBelow(root, extensionFolder(root, e))
 		if libraryErr == nil {
 			removed = append(removed, extensionKey(e))
-			_ = os.RemoveAll(cache)
+			_ = removeOwnedTreeBelow(root, cache)
 		}
 		release()
 		if libraryErr == nil {

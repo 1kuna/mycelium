@@ -49,7 +49,7 @@ func TestSharedInputsReuseTamperAndEviction(t *testing.T) {
 	s := sharedArchive(t, nas)
 	cache := &SharedInputCache{cache: EnvironmentCache{Root: t.TempDir(), Limit: 1 << 20}}
 	t.Cleanup(func() {
-		if err := removeSharedEntry(cache.cache.Root); err != nil {
+		if err := RemoveOwnedTree(cache.cache.Root); err != nil {
 			t.Error(err)
 		}
 	})
@@ -121,7 +121,7 @@ func TestSharedInputsNASTreeAndArchiveConfinement(t *testing.T) {
 	nas := t.TempDir()
 	ref := sharedFixtureFile(t, nas, "tree/bin/tool", "tool")
 	cache := &SharedInputCache{cache: EnvironmentCache{Root: t.TempDir(), Limit: 1 << 20}}
-	t.Cleanup(func() { _ = removeSharedEntry(cache.cache.Root) })
+	t.Cleanup(func() { _ = RemoveOwnedTree(cache.cache.Root) })
 	s := SharedInput{NAS: "tree", Manifest: FileManifest{"bin/tool": ref}}
 	path, done, err := cache.Acquire(context.Background(), s, nas)
 	if err != nil {
@@ -181,7 +181,7 @@ func TestSharedInputsInterruptedStagingAndNASSizeGuard(t *testing.T) {
 	data := strings.Repeat("x", 64<<10)
 	ref := sharedFixtureFile(t, nas, "input", data)
 	cache := &SharedInputCache{cache: EnvironmentCache{Root: t.TempDir(), Limit: 100 << 10}}
-	t.Cleanup(func() { _ = removeSharedEntry(cache.cache.Root) })
+	t.Cleanup(func() { _ = RemoveOwnedTree(cache.cache.Root) })
 	if err := cache.cache.init(); err != nil {
 		t.Fatal(err)
 	}

@@ -163,8 +163,9 @@ type AttemptFilesCollection struct {
 }
 
 type attemptFilesCollector struct {
-	ctx     context.Context
-	resolve func(string, int) (AttemptFilesDisposition, error)
+	ctx         context.Context
+	mountPoints func() ([]string, error)
+	resolve     func(string, int) (AttemptFilesDisposition, error)
 	// batch answers a whole pass at once; prefetch fills known from it so
 	// disposition needs no request per folder.
 	batch  func([]Execution) ([]AttemptFilesDisposition, error)
@@ -198,11 +199,11 @@ func (c *attemptFilesCollector) prefetch(queries []Execution) error {
 	return err
 }
 
-func (c *attemptFilesCollector) record(path, reason string) (int64, error) {
+func (c *attemptFilesCollector) record(dir cleanupDir, name, reason string) (int64, error) {
 	if c == nil {
 		return 0, nil
 	}
-	bytes, err := collectionAllocatedBytes(c.ctx, path)
+	bytes, err := dir.allocatedBytes(c.ctx, name)
 	c.report.RetainedBytes += bytes
 	c.report.Reasons[reason] += bytes
 	return bytes, err

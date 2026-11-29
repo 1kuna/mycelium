@@ -102,7 +102,7 @@ func captureDeliverySpool(j Job, workerRoot string, observers ...*storageObserve
 		for _, observer := range observers {
 			observer.sample()
 		}
-		_ = os.RemoveAll(stage)
+		_ = RemoveOwnedTree(stage)
 	}()
 	files := FileManifest{}
 	for name, src := range sources {

@@ -161,7 +161,7 @@ func TestWorkerStagingCancellationAndPreemption(t *testing.T) {
 				if pending != nil {
 					<-pending.done
 				}
-				if err := removeSharedEntry(cache.cache.Root); err != nil {
+				if err := RemoveOwnedTree(cache.cache.Root); err != nil {
 					t.Error(err)
 				}
 			}()

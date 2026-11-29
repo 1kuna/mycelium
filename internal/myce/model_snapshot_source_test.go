@@ -105,7 +105,7 @@ func TestModelSnapshotEmulatedSymlinkRestartCustody(t *testing.T) {
 		os.Exit(0) // No release: process locks disappear, durable attempt custody stays.
 	}
 	root := t.TempDir()
-	t.Cleanup(func() { _ = removeSharedEntry(root) })
+	t.Cleanup(func() { _ = RemoveOwnedTree(root) })
 	repo := tinyModel(t, filepath.Join(root, "models"))
 	for _, name := range []string{"model.safetensors", "config.json"} {
 		emulateModelSymlink(t, filepath.Join(repo, "snapshots", tinyRevision, name))
@@ -167,7 +167,7 @@ func TestModelSnapshotEmulatedSymlinkJob(t *testing.T) {
 	}
 	defer d.Close()
 	t.Cleanup(func() {
-		_ = removeSharedEntry(filepath.Join(state, "workers", "fake-1", "file-cache", "model-snapshots"))
+		_ = RemoveOwnedTree(filepath.Join(state, "workers", "fake-1", "file-cache", "model-snapshots"))
 	})
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()

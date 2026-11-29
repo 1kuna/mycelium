@@ -477,13 +477,13 @@ func (c *SharedInputCache) withHubLock(ctx context.Context, id string, run func(
 	defer unlockEnvironment(lock)
 	// Scratch is owned by this lock; anything left there crashed with its writer.
 	scratch := filepath.Join(c.cache.Root, "hub-fetch-"+id)
-	if err := os.RemoveAll(scratch); err != nil {
+	if err := RemoveOwnedTree(scratch); err != nil {
 		return modelHubHostFault(diskClass(err), err)
 	}
 	if err := os.MkdirAll(scratch, 0700); err != nil {
 		return modelHubHostFault(diskClass(err), err)
 	}
-	defer os.RemoveAll(scratch)
+	defer RemoveOwnedTree(scratch)
 	return run(scratch)
 }
 

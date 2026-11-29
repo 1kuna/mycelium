@@ -293,20 +293,6 @@ func readOnlyTree(root string) error {
 	})
 }
 
-// removeEnvironmentTree removes a prefix, restoring owner write bits on
-// directories a read-only npm tree carries so their entries can be unlinked.
-func removeEnvironmentTree(root string) error {
-	_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
-		if err == nil && d.IsDir() {
-			if info, e := d.Info(); e == nil && info.Mode().Perm()&0200 == 0 {
-				_ = os.Chmod(p, info.Mode().Perm()|0700)
-			}
-		}
-		return nil
-	})
-	return os.RemoveAll(root)
-}
-
 // linkNodeModules gives a job's workdir the prepared tree, because Node's ESM
 // resolution ignores NODE_PATH. A job's own node_modules is left alone.
 func linkNodeModules(workdir, root string) error {

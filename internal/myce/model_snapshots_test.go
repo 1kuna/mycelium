@@ -274,7 +274,7 @@ func TestModelSnapshotsNativeDevJourney(t *testing.T) {
 	}
 	defer d.Close()
 	t.Cleanup(func() {
-		_ = removeSharedEntry(filepath.Join(state, "workers", "fake-1", "file-cache", "model-snapshots"))
+		_ = RemoveOwnedTree(filepath.Join(state, "workers", "fake-1", "file-cache", "model-snapshots"))
 	})
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -503,7 +503,7 @@ func snapshotWorker(t *testing.T, modelRoot string, clock Clock) *Worker {
 	if err := w.initFileTransfers(context.Background(), &workerStore{dir: t.TempDir()}); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = removeSharedEntry(w.modelSnapshots.cache.Root) })
+	t.Cleanup(func() { _ = RemoveOwnedTree(w.modelSnapshots.cache.Root) })
 	return w
 }
 
@@ -645,7 +645,7 @@ func TestModelSnapshotActiveCustodySurvivesRestart(t *testing.T) {
 		os.Exit(0)
 	}
 	root := t.TempDir()
-	t.Cleanup(func() { _ = removeSharedEntry(root) })
+	t.Cleanup(func() { _ = RemoveOwnedTree(root) })
 	modelRoot := filepath.Join(root, "models")
 	tinyModel(t, modelRoot)
 	if err := os.Mkdir(filepath.Join(root, "attempt"), 0700); err != nil {
