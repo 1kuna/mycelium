@@ -156,7 +156,7 @@ func (q *Queue) waitingHold(j *Job, machines map[string]*Machine, jobs map[strin
 				memory += r.Spec.Needs.MemoryGB
 			}
 		}
-		if q.fits(j, m, memory) {
+		if q.fits(j, m, memory) && q.placementAllowed(j, m) {
 			if memory == m.FreeMemoryGB {
 				if !environmentReady(j, m) {
 					return newHold("unprepared", environmentWaitingReason(j, m))
@@ -235,7 +235,12 @@ func (q *Queue) waitingHold(j *Job, machines map[string]*Machine, jobs map[strin
 // or an eligible worker simply has not taken it yet (idle is true). Sizing
 // reuses placement's fitting at each host's reported capacity without making
 // a dispatch choice.
-func (q *Queue) noFitDetail(j *Job, idle bool) string {
+func (q *Queue) noFitDetail(j *Job, idle bool, scans ...*placementScan) string {
+	if !idle {
+		if details := q.noFitTargetDetails(j, q.planningMachines(scans...)); details != "" {
+			return "no hypha can run this job right now; " + details
+		}
+	}
 	blocked := []string{}
 	sizedNeeds := []string{}
 	possible := 0
@@ -258,31 +263,7 @@ func (q *Queue) noFitDetail(j *Job, idle bool) string {
 			n := candidate.Spec.Needs
 			resourceFit := q.fitsResources(candidate, &copy, max(m.TotalMemoryGB, m.FreeMemoryGB))
 			if pooledMemory(candidate) {
-				pools := memoryPools(candidate)
-				var needs []string
-				if n.cpuOnly() {
-					needs = append(needs, fmt.Sprintf("%d logical cores", n.cores()))
-				}
-				if pools.Card != nil {
-					if pools.Card.Alone {
-						needs = append(needs, "exclusive access to a card with no memory estimate")
-					} else {
-						needs = append(needs, fmt.Sprintf("%.1f GiB free accelerator memory", n.MemoryGB))
-					}
-				}
-				if pools.RAM.Alone {
-					needs = append(needs, "exclusive access to the RAM pool while its estimate is unknown")
-				} else if pools.RAM.Evidence.Level == "unknown" && pools.RAM.ChargeGB == minimumHostMemoryGB {
-					needs = append(needs, fmt.Sprintf("at least %.0f KiB host RAM to start while its estimate is unknown", pools.RAM.ChargeGB*(1<<20)))
-				} else {
-					needs = append(needs, fmt.Sprintf("%.1f GiB host RAM", pools.RAM.ChargeGB))
-				}
-				detail := m.ID + " needs " + strings.Join(needs, " and ")
-				detail += " (" + candidate.MemoryEnvelope.Origin() + ")"
-				if candidate.MemoryEnvelope.Refusal != "" {
-					detail = m.ID + ": " + candidate.MemoryEnvelope.Refusal
-				}
-				sizedNeeds = append(sizedNeeds, detail)
+				sizedNeeds = append(sizedNeeds, m.ID+" "+sizedMemoryExplanation(candidate))
 			}
 			fit = fit || hostFits(&copy, n.MemoryGB, n.HostMemoryGB) && resourceFit
 		}
@@ -349,6 +330,117 @@ func (q *Queue) noFitDetail(j *Job, idle bool) string {
 	}
 	return fmt.Sprintf("no %shypha%s can run this job right now; it needs %.1f GiB free accelerator memory and %.1f GiB free system memory", qualifier, required, j.Spec.Needs.MemoryGB, j.Spec.Needs.HostMemoryGB) + limits
 }
+
+func sizedMemoryExplanation(candidate *Job) string {
+	if candidate.MemoryEnvelope.Refusal != "" {
+		return candidate.MemoryEnvelope.Refusal
+	}
+	n := candidate.Spec.Needs
+	pools := memoryPools(candidate)
+	var needs []string
+	if n.cpuOnly() {
+		needs = append(needs, fmt.Sprintf("%d logical cores", n.cores()))
+	}
+	if pools.Card != nil {
+		if pools.Card.Alone {
+			needs = append(needs, "exclusive access to a card with no memory estimate")
+		} else {
+			needs = append(needs, fmt.Sprintf("%.1f GiB free accelerator memory", n.MemoryGB))
+		}
+	}
+	if pools.RAM.Alone {
+		needs = append(needs, "exclusive access to the RAM pool while its estimate is unknown")
+	} else if pools.RAM.Evidence.Level == "unknown" && pools.RAM.ChargeGB == minimumHostMemoryGB {
+		needs = append(needs, fmt.Sprintf("at least %.0f KiB host RAM to start while its estimate is unknown", pools.RAM.ChargeGB*(1<<20)))
+	} else {
+		needs = append(needs, fmt.Sprintf("%.1f GiB host RAM", pools.RAM.ChargeGB))
+	}
+	return "needs " + strings.Join(needs, " and ") + " (" + candidate.MemoryEnvelope.Origin() + ")"
+}
+
+// Explain the live predicates on the same target views used by placement.
+// Group views that could never be selected add no information about a host.
+func (q *Queue) noFitTargetDetails(j *Job, machines []*Machine) string {
+	var details []string
+	for _, m := range machines {
+		if j.Spec.Needs.cpuOnly() && m.Device != "" || len(m.groupMembers) != 0 && !q.mayNeedCards(j, m) {
+			continue
+		}
+		label := m.ID
+		if m.Device != "" {
+			label += "/" + m.Device
+		}
+		var reasons []string
+		if why := q.placementRefusal(j, m); why != "" {
+			reasons = append(reasons, why)
+		}
+		best := targetFit{failures: -1}
+		var chosen *Job
+		for _, candidate := range q.memoryCandidates(j, m) {
+			var fit targetFit
+			q.fitsResourcesChecked(candidate, m, m.FreeMemoryGB, &fit)
+			if why := hostFitFailure(m, candidate.Spec.Needs.MemoryGB, candidate.Spec.Needs.HostMemoryGB); why != "" {
+				fit.check(false, why)
+			}
+			if best.failures < 0 || fit.better(best) {
+				best, chosen = fit, candidate
+			}
+		}
+		if chosen == nil {
+			reasons = append(reasons, q.targetFitReason("extension", j, m))
+			details = append(details, label+": "+strings.Join(reasons, ", "))
+			continue
+		}
+		for _, dimension := range best.failed {
+			why := q.targetFitReason(dimension, chosen, m)
+			switch dimension {
+			case "gone", "leaving", "recovering", "availability":
+				why = HyphaAvailability(m)
+			case "host memory capacity unavailable", "host memory declaration is 0 GiB; allowance or enforced ceilings require a positive declaration":
+				why = dimension
+			case "GPU memory":
+				why = fmt.Sprintf("GPU memory need %g GiB exceeds %g GiB available", chosen.Spec.Needs.MemoryGB, m.FreeMemoryGB)
+			case "cores":
+				if m.CPUCapacityReason != "" {
+					why = m.CPUCapacityReason
+				} else if m.cpuLedger {
+					why = fmt.Sprintf("CPU need %d cores exceeds %d unreserved cores", jobCPUCharge(chosen, m), m.FreeCPUCores)
+				}
+			case "platform":
+				for _, p := range chosen.Spec.Needs.Platform.Required {
+					why += "; requires " + resourceWords(p)
+				}
+			}
+			reasons = append(reasons, why)
+		}
+		if len(reasons) == 0 && pooledMemory(chosen) {
+			if why := q.poolCustodyWaitingReason(chosen, m); why != "" {
+				reasons = append(reasons, why)
+			}
+		}
+		if len(reasons) == 0 {
+			if why := q.cardWaitingReason(chosen, m); why != "" {
+				reasons = append(reasons, why)
+
+			} else if !environmentReady(chosen, m) {
+				reasons = append(reasons, "required environment is not ready")
+			} else {
+				reasons = append(reasons, "no current refusal identified on this target")
+			}
+		}
+		if pooledMemory(chosen) && chosen.MemoryEnvelope.Refusal == "" && memorySizingTargetFits(chosen, m) {
+			reasons = append(reasons, sizedMemoryExplanation(chosen))
+		}
+		details = append(details, label+": "+strings.Join(slices.Compact(reasons), ", "))
+	}
+	if len(machines) == 0 || !slices.ContainsFunc(machines, func(m *Machine) bool { return q.jobAllowsMachine(j, m.ID) }) {
+		// Preserve the unsized explanation when there is no allowed inventory.
+		return ""
+	}
+	slices.Sort(details)
+	return strings.Join(slices.Compact(details), "; ")
+}
+
 func expired(t *time.Time, now time.Time) bool { return t != nil && !now.Before(*t) }
 
 func modelLoaded(j *Job, m *Machine) bool {
@@ -429,12 +521,19 @@ func (q *Queue) preparationWaitingReason(j *Job, machines map[string]*Machine) s
 			}
 			state := "offered; waiting for builder report"
 			if l.Started {
-				state = "building"
+				state = "waiting for exact preparation report or release"
+				if slices.ContainsFunc(m.EnvironmentReports, func(r EnvironmentReport) bool {
+					return r.Key == l.Key && r.Attempt == l.Attempt && r.State == "building"
+				}) {
+					state = "worker reports building"
+				}
+				if demand := q.s.Jobs[l.Demand]; demand == nil || demand.State != "queued" || cancelled(demand) || demand.Pause != nil || l.PriorityStop != nil {
+					state = "waiting for exact preparation release"
+				}
+				blocked = append(blocked, fmt.Sprintf("software preparation attempt %s holds %s (environment %s; %s)", l.Attempt, m.ID, l.Key, state))
+			} else {
+				blocked = append(blocked, fmt.Sprintf("waiting for software preparation for job %s on %s (environment %s; %s)", l.Demand, m.ID, l.Key, state))
 			}
-			if l.PriorityStop != nil {
-				state = "stopping; waiting for exact release"
-			}
-			blocked = append(blocked, fmt.Sprintf("waiting for software preparation for job %s on %s (environment %s; %s)", l.Demand, m.ID, l.Key, state))
 			found = true
 		}
 		if !found && fence != nil {

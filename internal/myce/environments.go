@@ -570,35 +570,21 @@ func (q *Queue) environmentPlan(m *Machine) []EnvironmentRecipe {
 	if !q.preparationAvailable(m, false) {
 		return nil
 	}
+	// The worker runs one build across all its targets. Keep offering only
+	// its exact started attempt until the worker reports release. A sibling
+	// target must not overwrite the worker's report for the same cache key.
+	for _, l := range q.s.PreparationPlans {
+		if l.Kind != "environment" || l.Machine != m.ID || l.Session != m.Session || !l.Started {
+			continue
+		}
+		if l.Device != targetDevice(m) {
+			return nil
+		}
+		return q.startedEnvironmentPlan(m, l)
+	}
 	if !q.environmentPreparationAvailable(m) {
 		// Device work holds this target; a plain build can still go ahead.
 		return q.aheadPreparationPlan(m)
-	}
-	// Preserve a started same-tier/protected build even if another queued job
-	// wins admission. Only a planned stop may interrupt its preparation.
-	for _, l := range q.s.PreparationPlans {
-		if l.Kind != "environment" || l.Machine != m.ID || l.Session != m.Session || l.Device != targetDevice(m) || !l.Started {
-			continue
-		}
-		if j := q.s.Jobs[l.Demand]; j != nil && j.State == "queued" && !cancelled(j) {
-			if e := qualifiedExtension(j, m); e != nil {
-				return q.extensionPreparationOffer(*e, m, j)
-			}
-			r := j.EnvironmentRecipes[m.GPU]
-			if j.CommandDiscovery != nil {
-				for _, recipe := range commandEnvironmentRecipes(j, m) {
-					if recipe.Key == l.Key {
-						r = recipe
-						break
-					}
-				}
-			}
-			if r.Key == l.Key {
-				copy := l
-				r.Launch = &copy
-				return []EnvironmentRecipe{r}
-			}
-		}
 	}
 	scan := q.placementScan()
 	j := q.candidate(m, nil, scan)
@@ -632,6 +618,36 @@ func (q *Queue) environmentPlan(m *Machine) []EnvironmentRecipe {
 	return []EnvironmentRecipe{r}
 }
 
+func (q *Queue) startedEnvironmentPlan(m *Machine, l HostLaunch) []EnvironmentRecipe {
+	j := q.s.Jobs[l.Demand]
+	if j == nil || j.State != "queued" || cancelled(j) || j.Pause != nil {
+		return nil // Withdraw the offer; exact worker release settles custody.
+	}
+	for _, e := range j.Extensions {
+		if extensionPreparationKey(e, m) != l.Key {
+			continue
+		}
+		if !q.environmentPreparationAvailable(m) {
+			return nil
+		}
+		return q.extensionPreparationOffer(e, m, j)
+	}
+	r := j.EnvironmentRecipes[m.GPU]
+	if j.CommandDiscovery != nil {
+		for _, recipe := range commandEnvironmentRecipes(j, m) {
+			if recipe.Key == l.Key {
+				r = recipe
+				break
+			}
+		}
+	}
+	if r.Key != l.Key {
+		return nil
+	}
+	r.Launch = &l
+	return []EnvironmentRecipe{r}
+}
+
 // Builds the environment of queued work that could use this host once it has
 // room. Preparation used to be offered only for the job that would be admitted
 // right now, so on a host whose memory was charged to other work nothing was
@@ -643,23 +659,6 @@ func (q *Queue) environmentPlan(m *Machine) []EnvironmentRecipe {
 // Extension setup keeps its device exclusion; locked command discovery uses
 // the same background builder and target-specific recipe identities.
 func (q *Queue) aheadPreparationPlan(m *Machine) []EnvironmentRecipe {
-	for _, l := range q.s.PreparationPlans {
-		if l.Kind != "environment" || l.Machine != m.ID || l.Session != m.Session || l.Device != targetDevice(m) || !l.Started {
-			continue
-		}
-		if j := q.s.Jobs[l.Demand]; j != nil && j.State == "queued" && !cancelled(j) {
-			r := j.EnvironmentRecipes[m.GPU]
-			if j.CommandDiscovery != nil {
-				r = commandPreparationRecipe(j, m)
-			}
-			if r.Key == l.Key && r.Preparation == nil {
-				copy := l
-				r.Launch = &copy
-				return []EnvironmentRecipe{r}
-			}
-		}
-		return nil // another started build keeps this worker's single slot
-	}
 	var best *Job
 	for _, j := range q.liveJobs() {
 		if !q.buildsAhead(j, m) || best != nil && !q.before(j, best, m) {
@@ -1609,7 +1608,7 @@ func (rt *environmentRuntime) sync(plan []EnvironmentRecipe, busy bool, keepActi
 	if wanted == "" {
 		return
 	}
-	if r := rt.reports[wanted]; (r.State == "failed" && (r.Attempt == launchAttempt(plan[0].Launch) || environmentFailureKind(r) != "transient" && rt.authorize == nil)) || (r.State == "ready" && r.Attempt == launchAttempt(plan[0].Launch)) {
+	if r := rt.reports[wanted]; (r.State == "failed" && (r.Attempt == launchAttempt(plan[0].Launch) || environmentFailureKind(r) != "transient" && rt.authorize == nil)) || ((r.State == "ready" || r.State == "paused") && r.Attempt != "" && r.Attempt == launchAttempt(plan[0].Launch)) {
 		// Keep an exact completion visible until the queue withdraws its offer.
 		// A stale heartbeat response must not restart completed preparation.
 		return

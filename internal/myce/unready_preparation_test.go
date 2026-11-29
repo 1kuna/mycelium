@@ -140,6 +140,7 @@ func TestBlockedPreparationDemandDoesNotWithholdReadyCPU(t *testing.T) {
 				t.Fatal("missing initial experiment", run)
 			}
 			highSpec := cpuSpec(2, 6)
+			highSpec.Needs.MinHostMemoryGB = 6 // A hint can be resized into the remaining room.
 			due := clock.Now().Add(time.Hour)
 			highSpec.Project, highSpec.Priority, highSpec.Deadline = "urgent", "deadline", &due
 			highSpec.Environment.Name, highSpec.AllowedMachines = "tools", []string{m.ID}

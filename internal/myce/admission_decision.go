@@ -195,6 +195,9 @@ func (q *Queue) admissionRefused(j *Job, m *Machine, reason AdmissionPredicate, 
 		t.active.Predicate, t.active.Hold = reason, nil
 		if h != nil {
 			t.active.Hold = &Hold{Kind: h.Kind, Owner: h.Owner, Reason: h.Reason, Clears: h.Clears, Next: h.Next}
+			if !t.selecting {
+				t.active.Hold.Detail = h.Detail
+			}
 		}
 	}
 }
@@ -350,3 +353,42 @@ const (
 	predicateWorkerSuspect        AdmissionPredicate = "worker_suspect"
 	predicateYieldPlacement       AdmissionPredicate = "yield_placement"
 )
+
+// Explain placement using the same policy predicates without adding a
+// synthetic event to the check-in admission history.
+func (q *Queue) placementRefusal(j *Job, m *Machine) string {
+	previous := q.admissionTrace
+	decision := AdmissionDecision{Predicate: predicateCandidateUnavailable, Device: m.Device}
+	q.admissionTrace = &admissionTrace{machine: m.ID, activeJob: j.ID, active: &decision}
+	allowed := q.placementAllowed(j, m)
+	q.admissionTrace = previous
+	if allowed {
+		return ""
+	}
+	if decision.Hold != nil {
+		if decision.Hold.Detail != "" {
+			return decision.Hold.Detail
+		}
+		return decision.Hold.Reason
+	}
+	switch decision.Predicate {
+	case predicateDeviceAdmission:
+		return "device admission is closed by maintenance or component policy"
+	case predicateAllowedMachine:
+		return "excluded by job placement, project policy or recorded entry coverage"
+	case predicateAvailability:
+		return HyphaAvailability(m)
+	case predicateMachineCapacity:
+		return q.machineCapacityReason(m)
+	case predicateReservation:
+		return "target is reserved for other work"
+	case predicateDependency:
+		return "waiting for accepted upstream output"
+	case predicateWorkerSuspect:
+		return "worker contact is stale"
+	case predicateMaintenance:
+		return "planned host maintenance"
+	default:
+		return strings.ReplaceAll(string(decision.Predicate), "_", " ") + " prevents placement"
+	}
+}

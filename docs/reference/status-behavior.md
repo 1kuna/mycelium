@@ -465,11 +465,13 @@ and wait print the reason and next action. History, resolve and JSON expose
 details. Follow `owner` and `next` for an unfamiliar hold.
 
 - `capacity` can mean an allowed target fits but is occupied. Keep the job and
-  wait. `no_eligible_host` can mean it exceeds every allowed target's rated
-  capacity. Check authored needs and allowed machines.
+  wait. `no_eligible_host` lists the unmet checks on observed targets. Check
+  the cited policy, capability or capacity conditions.
 - `unprepared` means no environment builder has started, `waiting_for_builder`
-  means a builder offer or core is pending, and `building` requires a fresh
-  builder report. `deterministically_failed` retains the recipe error.
+  can name an offered or started preparation holding the worker. A started
+  preparation has its own attempt ID. Its build or release report must match
+  that ID, regardless of whether the requesting job can run. `building`
+  requires a fresh builder report. `deterministically_failed` retains the recipe error.
   `unknown_observation` means the queue owner must restore evidence.
 - `missing_extension` asks for implementation registration.
   `execution_coverage` means no compatible implementation is observed.
