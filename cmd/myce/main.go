@@ -78,6 +78,10 @@ func run(args []string) error {
 const topLevelUsage = "usage: myce install|uninstall|invite|doctor|queue|join|leave|host|device|exclude|reserve|init|run|profile|submit|spec|policy|parity|status|efficiency|logs|ledger|wait|result|cancel|pause|resume|credential|resolve-native|resolve-custodian-startup|dev|version|release|skill|file|extension|env|worker|portability|detect|service|model|telemetry|gpu-telemetry-client|usage\n       myce host drain|disable|resume|status|budget|placement HOST\n       myce host device disable|enable HOST DEVICE\n       myce queue cutover|rollback --db DB --checkpoints DIR --file-store DIR\nRun myce COMMAND --help for command options."
 
 func runWithProbe(args []string, probe myce.MachineProbe) error {
+	return runWithJoiningDiscovery(args, probe, myce.MDNSDiscovery{})
+}
+
+func runWithJoiningDiscovery(args []string, probe myce.MachineProbe, joiningDiscovery myce.Discovery) error {
 	if len(args) > 0 && args[0] == "_inspect-custodian-handles" {
 		return inspectCustodianHandlesCommand(args[1:])
 	}
@@ -546,6 +550,9 @@ func runWithProbe(args []string, probe myce.MachineProbe) error {
 		var err error
 		authority = runAuthority{Config: clientConfig, Joining: *joiningFile}
 		client, err = authority.client(endpoint, *token)
+		if args[0] == "status" && runtime.GOOS == "darwin" && myce.JoiningLocalNetworkBlocked(authority.Joining) {
+			fmt.Fprintln(os.Stderr, myce.JoiningLocalNetworkHint)
+		}
 		if err != nil {
 			return err
 		}
@@ -901,7 +908,9 @@ func runWithProbe(args []string, probe myce.MachineProbe) error {
 		if unified {
 			ramReserve = max(ramReserve, *reserve)
 		}
+		var joiningNetwork *myce.JoiningNetworkStatus
 		if invitation != nil {
+			path := *joiningFile
 			explicit := ""
 			f.Visit(func(v *flag.Flag) {
 				if v.Name == "queue" {
@@ -911,21 +920,21 @@ func runWithProbe(args []string, probe myce.MachineProbe) error {
 			resolve := func(ctx context.Context) (myce.Client, error) {
 				resolveCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 				defer cancel()
-				return myce.ResolveJoiningWorker(resolveCtx, *invitation, explicit, myce.MDNSDiscovery{})
+				client, err := myce.ResolveJoiningWorker(resolveCtx, *invitation, path, explicit, joiningDiscovery)
+				joiningNetwork.Observe(err)
+				return client, err
 			}
 			if runtime.GOOS == "darwin" {
+				if *custodian == "" {
+					joiningNetwork = myce.NewJoiningNetworkStatus(path)
+					defer joiningNetwork.Observe(nil)
+				}
 				client, err = resolveWorkerJoining(ctx, resolve, waitPause)
 			} else {
 				client, err = resolve(ctx)
 			}
 			if err != nil {
 				return err
-			}
-			if invitation.Address != client.URL {
-				invitation.Address = client.URL
-				if err = myce.WriteInvitation(*joiningFile, *invitation); err != nil {
-					return err
-				}
 			}
 		}
 		var deviceConfig []myce.DeviceInstall
@@ -934,7 +943,7 @@ func runWithProbe(args []string, probe myce.MachineProbe) error {
 				return err
 			}
 		}
-		w := myce.Worker{NativeReadRoots: []string(nativeReadRoots), NativeExecuteRoots: []string(nativeExecuteRoots), AcceleratorStopGrace: *productionGrace, Enrollment: *enrollment, DeviceSettings: deviceConfig, FileCacheRoot: *fileCache, FileCacheLimit: *fileCacheLimit, DailyUse: *dailyUse, Laptop: *laptop, Desktop: *desktop, ExtensionRoot: *extensionRoot, JobFileRoot: *jobFileRoot, RequireMemoryCeilings: *requireCeilings, MemorySwapMaxBytes: *memorySwap, GPUTelemetryHelper: *gpuTelemetryHelper, LogRetention: *logRetention, Unit: workerUnit, SuperviseProcess: true, HostMemoryReserveGB: ramReserve, DeviceBinding: binding, EnvironmentSourceRoot: *environmentSourceRoot, EnvironmentRoot: *environmentRoot, EnvironmentLimit: *environmentLimit, SecretRoot: *secretRoot, CopyParallel: *copyParallel, CacheRoot: *cacheRoot, ModelRoot: *modelRoot, CacheLimit: *cacheLimit, MemorySource: source, FixedAcceleratorMemory: *memoryMode == "fixed", MemoryMeasured: myce.AcceleratorMemoryMeasured(*gpu, *memoryMode), CheckpointRoot: *workerCheckpoint, Interval: *heartbeat, ModelConfig: mc, ModelListen: *modelListen, ModelAdvertise: *modelAdvertise, StateDir: *stateDir, Client: client, Machine: myce.Machine{CPUReserveCores: *cpuReserve, CPUBudgetCores: *cpuBudget, MaxJobs: *maxJobs, HostMemoryBudgetGB: *hostBudget, HostMemoryBudgetMeasured: *hostBudgetMeasured, MemoryCeilingSlackGB: *memorySlack, HostID: *hostID, UnifiedMemory: unified, HostMemoryMeasured: true, ID: *name, GPU: *gpu, Device: *device, FreeMemoryGB: *memory, ReservedMemoryGB: *reserve, Environments: split(*environments), Models: split(*models)}}
+		w := myce.Worker{JoiningNetwork: joiningNetwork, NativeReadRoots: []string(nativeReadRoots), NativeExecuteRoots: []string(nativeExecuteRoots), AcceleratorStopGrace: *productionGrace, Enrollment: *enrollment, DeviceSettings: deviceConfig, FileCacheRoot: *fileCache, FileCacheLimit: *fileCacheLimit, DailyUse: *dailyUse, Laptop: *laptop, Desktop: *desktop, ExtensionRoot: *extensionRoot, JobFileRoot: *jobFileRoot, RequireMemoryCeilings: *requireCeilings, MemorySwapMaxBytes: *memorySwap, GPUTelemetryHelper: *gpuTelemetryHelper, LogRetention: *logRetention, Unit: workerUnit, SuperviseProcess: true, HostMemoryReserveGB: ramReserve, DeviceBinding: binding, EnvironmentSourceRoot: *environmentSourceRoot, EnvironmentRoot: *environmentRoot, EnvironmentLimit: *environmentLimit, SecretRoot: *secretRoot, CopyParallel: *copyParallel, CacheRoot: *cacheRoot, ModelRoot: *modelRoot, CacheLimit: *cacheLimit, MemorySource: source, FixedAcceleratorMemory: *memoryMode == "fixed", MemoryMeasured: myce.AcceleratorMemoryMeasured(*gpu, *memoryMode), CheckpointRoot: *workerCheckpoint, Interval: *heartbeat, ModelConfig: mc, ModelListen: *modelListen, ModelAdvertise: *modelAdvertise, StateDir: *stateDir, Client: client, Machine: myce.Machine{CPUReserveCores: *cpuReserve, CPUBudgetCores: *cpuBudget, MaxJobs: *maxJobs, HostMemoryBudgetGB: *hostBudget, HostMemoryBudgetMeasured: *hostBudgetMeasured, MemoryCeilingSlackGB: *memorySlack, HostID: *hostID, UnifiedMemory: unified, HostMemoryMeasured: true, ID: *name, GPU: *gpu, Device: *device, FreeMemoryGB: *memory, ReservedMemoryGB: *reserve, Environments: split(*environments), Models: split(*models)}}
 		if *serviceConfigPath != "" {
 			c, e := myce.ReadServiceConfig(*serviceConfigPath)
 			if e != nil {

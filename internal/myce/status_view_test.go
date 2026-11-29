@@ -237,6 +237,9 @@ func TestStatusViewDisabledAndResourceConstraints(t *testing.T) {
 			}
 			s := spec("experiment")
 			s.Needs.Platform = Platform{Required: []string{"cuda"}}
+			if tc.name == "memory" {
+				s.Needs.MinDeviceMemoryGB = s.Needs.MemoryGB
+			}
 			submit(t, q, s)
 			snap, err := q.publicSnapshot()
 			if err != nil {

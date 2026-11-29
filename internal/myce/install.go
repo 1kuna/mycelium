@@ -918,7 +918,7 @@ func LocalDoctorProbeWithMachine(token string, machine MachineProbe) DoctorProbe
 			if err != nil {
 				return err
 			}
-			client, err = i.Client(i.Address)
+			client, err = i.Client(i.SavedJoiningAddress(c.JoiningFile))
 			if err != nil {
 				return err
 			}

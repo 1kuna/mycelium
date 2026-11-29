@@ -307,6 +307,7 @@ func (authority *runAuthority) resolve(address, token string) (myce.Client, erro
 		return myce.Client{URL: address, Token: token}.WithProgressWatch(), nil
 	}
 	config, joining := authority.Config, authority.Joining
+	explicitAddress := address != ""
 	if strings.Contains(address, ",") {
 		if _, _, dev := devSessionQueue(); joining != "" || dev {
 			return myce.Client{}, errors.New("a queue endpoint list requires fleet credentials outside joining or dev authority")
@@ -387,8 +388,11 @@ func (authority *runAuthority) resolve(address, token string) (myce.Client, erro
 		if err != nil {
 			return myce.Client{}, errors.New("cannot read private joining authority")
 		}
-		if address == "" {
-			address = invitation.Address
+		if !explicitAddress {
+			saved := invitation.SavedJoiningAddress(authority.Joining)
+			if address == "" || saved != invitation.Address {
+				address = saved
+			}
 		}
 		client, err := invitation.Client(address)
 		return client.WithProgressWatch(), err

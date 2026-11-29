@@ -48,7 +48,7 @@ func TestJoiningWorkerRediscoversStoppedSharedMember(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c, err := ResolveJoiningWorker(t.Context(), saved, "", discovery)
+	c, err := ResolveJoiningWorker(t.Context(), saved, path, "", discovery)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -91,9 +91,11 @@ func TestJoiningWorkerRediscoversStoppedSharedMember(t *testing.T) {
 	if stillSaved, err := ReadInvitation(path); err != nil || stillSaved != saved {
 		t.Fatalf("rediscovery changed the saved joining file: %v", err)
 	}
-	// A future worker start may reach the survivor immediately. Keeping the
-	// saved URL as its custody identity still opens the original local spool.
-	reopened, err := ResolveJoiningWorker(t.Context(), saved, "", &fakeDiscovery{addresses: []string{nextTLS.URL}})
+	proofEventually(t, "worker saves the replacement endpoint after check-in", func() bool {
+		return saved.SavedJoiningAddress(path) == nextTLS.URL
+	})
+	// The original custody address still opens the same spool on restart.
+	reopened, err := ResolveJoiningWorker(t.Context(), saved, path, "", &fakeDiscovery{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -135,7 +137,7 @@ func TestJoiningWorkerKeepsEndpointOnCheckinRefusal(t *testing.T) {
 		discoveryCalls.Add(1)
 		return nil, errors.New("discovery must not run")
 	})
-	c, err := ResolveJoiningWorker(t.Context(), invitation, "", discovery)
+	c, err := ResolveJoiningWorker(t.Context(), invitation, "", "", discovery)
 	if err != nil {
 		t.Fatal(err)
 	}

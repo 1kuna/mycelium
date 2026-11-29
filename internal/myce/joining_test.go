@@ -186,9 +186,12 @@ func TestJoiningFallbackExplicitAndWrongCredential(t *testing.T) {
 			w.WriteHeader(401)
 		}
 	}))
+	// A DNS hostname exercises the normal parallel path, rather than the
+	// special preference for this machine's own loopback member.
+	i.Address = strings.Replace(i.Address, "127.0.0.1", "localhost", 1)
 	for _, d := range []*fakeDiscovery{{}, {err: errors.New("multicast blocked")}, {addresses: []string{"http://untrusted.invalid"}}} {
 		c, err := ResolveJoining(context.Background(), i, "", d)
-		if err != nil || c.URL != server.URL {
+		if err != nil || c.URL != i.Address {
 			t.Fatal(c.URL, err)
 		}
 		c.HTTP.CloseIdleConnections()
@@ -274,5 +277,86 @@ func TestProfileCheckinAndPersistence(t *testing.T) {
 	}
 	if len(snapshot.Machines) != 1 || snapshot.Machines[0].CapabilityProfile == nil || !strings.Contains(snapshot.Machines[0].CapabilityProfile.Summary(), "unified") {
 		t.Fatal("profile missing from status")
+	}
+}
+
+func TestJoiningSavedAddressBypassesStalledDiscovery(t *testing.T) {
+	_, invitation := joiningTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer throwaway-test-only" {
+			w.WriteHeader(http.StatusUnauthorized)
+		}
+	}))
+	invitation.Address = strings.Replace(invitation.Address, "127.0.0.1", "localhost", 1)
+	browsed := make(chan struct{})
+	discovery := workerJoiningDiscoveryFunc(func(ctx context.Context) ([]string, error) {
+		close(browsed)
+		<-ctx.Done()
+		return nil, ctx.Err()
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	c, err := ResolveJoining(ctx, invitation, "", discovery)
+	if err != nil {
+		t.Fatalf("saved address waited for discovery: %v", err)
+	}
+	defer c.HTTP.CloseIdleConnections()
+	if c.URL != invitation.Address {
+		t.Fatal("worker did not select the verified saved address")
+	}
+	select {
+	case <-browsed:
+	case <-ctx.Done():
+		t.Fatal("saved address suppressed the independent mDNS path")
+	}
+}
+
+func TestJoiningWorkerRejectsChangedIdentityAtSavedAddress(t *testing.T) {
+	var requests atomic.Int32
+	foreign, _ := joiningTestServer(t, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		requests.Add(1)
+	}))
+	_, invitation := joiningTestServer(t, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	invitation.Address = strings.Replace(foreign.URL, "127.0.0.1", "localhost", 1)
+	path := filepath.Join(t.TempDir(), "joining.json")
+	if err := WriteInvitation(path, invitation); err != nil {
+		t.Fatal(err)
+	}
+	_, err := ResolveJoiningWorker(t.Context(), invitation, path, "", &fakeDiscovery{})
+	if err == nil || !strings.Contains(err.Error(), "identity verification rejected") || requests.Load() != 0 {
+		t.Fatalf("saved address did not enforce its pin, requests=%d error=%v", requests.Load(), err)
+	}
+	got, err := ReadInvitation(path)
+	if err != nil || got != invitation {
+		t.Fatal("identity refusal changed the saved authority", err)
+	}
+}
+
+func TestJoiningSavesDirectAddressForVerifiedLocalName(t *testing.T) {
+	for _, requireHost := range []bool{false, true} {
+		t.Run(fmt.Sprintf("require-host=%t", requireHost), func(t *testing.T) {
+			server, invitation := joiningTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("Authorization") != "Bearer throwaway-test-only" {
+					w.WriteHeader(http.StatusUnauthorized)
+				} else if requireHost && !strings.HasPrefix(r.Host, "queue-fixture.local:") {
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			name := strings.Replace(server.URL, "127.0.0.1", "queue-fixture.local", 1)
+			c, err := invitation.Client(name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			c.HTTP.Transport.(*http.Transport).DialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
+				return (&net.Dialer{}).DialContext(ctx, network, server.Listener.Addr().String())
+			}
+			verified, err := probeJoiningOrigin(t.Context(), c)
+			want := server.URL
+			if requireHost {
+				want = name
+			}
+			if err != nil || verified.URL != want {
+				t.Fatalf("authenticated .local probe selected %s, want %s: %v", verified.URL, want, err)
+			}
+		})
 	}
 }

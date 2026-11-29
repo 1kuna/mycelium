@@ -8,11 +8,14 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/http/httputil"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -325,6 +328,9 @@ cat expected > effect`}
 		}
 		return current.State == "succeeded" && current.Hold == nil && current.ReleaseConfirmed
 	})
+	if backend == "fake" {
+		proveDevJoiningWorkerReconnect(t, ctx, root, env, client)
+	}
 	t.Log("PASS: standalone binary, authenticated API, command effect/exact release, consumer maintenance hold and resume; child and listener joined")
 }
 
@@ -332,4 +338,122 @@ cat expected > effect`}
 // temporary root even if a failing child accidentally writes them to stderr.
 func sanitizeSmokeEvidence(text, root, token string) string {
 	return strings.NewReplacer(token, "[fixture token]", root, "[fixture root]").Replace(text)
+}
+
+// The subprocess runs the real join command with only its Bonjour browse
+// replaced. The TLS front forwards requests to the running myce dev queue.
+func TestDevJoiningWorkerFixture(t *testing.T) {
+	if os.Getenv("MYCE_TEST_DEV_JOINING_WORKER") != "1" {
+		return
+	}
+	at := 1
+	for at < len(os.Args) && os.Args[at] != "--" {
+		at++
+	}
+	if at == len(os.Args) {
+		t.Fatal("missing worker arguments")
+	}
+	err := runWithJoiningDiscovery(os.Args[at+1:], myce.LocalMachineProbe(), unavailableJoiningDiscovery{})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+type unavailableJoiningDiscovery struct{}
+
+func (unavailableJoiningDiscovery) Browse(context.Context) ([]string, error) {
+	return nil, errors.New("Bonjour blocked by fixture")
+}
+
+func proveDevJoiningWorkerReconnect(t *testing.T, ctx context.Context, root string, env []string, dev myce.Client) {
+	t.Helper()
+	identity, err := myce.LoadJoiningIdentity(filepath.Join(root, "joining-identity"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	origin, err := url.Parse(dev.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	front, _, err := myce.ServeJoining(listener, httputil.NewSingleHostReverseProxy(origin), identity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer front.Close()
+	// Use a hostname to exercise the parallel saved-address and Bonjour paths.
+	address := "https://localhost:" + fmt.Sprint(listener.Addr().(*net.TCPAddr).Port)
+	path := filepath.Join(root, "worker-invitation.json")
+	i := myce.Invitation{Version: 1, Fingerprint: identity.Fingerprint(), Token: dev.Token}
+	if err := myce.WriteInvitation(path, i); err != nil {
+		t.Fatal(err)
+	}
+
+	// The ordinary worker must report the same catalog identity as dev's
+	// built-in fake model to be admitted by the real queue.
+	catalog := filepath.Join(root, "dev-models.yaml")
+	models := []byte("models:\n- name: dev-model\n  engine: fake\n  path: fake\n  memory_gb: 1\n  platforms: [fake]\n")
+	if err := os.WriteFile(catalog, models, 0600); err != nil {
+		t.Fatal(err)
+	}
+	const name = "joined-dev-worker"
+	var firstSession string
+	for _, extra := range [][]string{{"--queue", address}, nil} {
+		func() {
+			args := []string{"-test.run=^TestDevJoiningWorkerFixture$", "--", "join", "--name", name, "--joining-file", path,
+				"--state-dir", filepath.Join(root, "w"), "--gpu", "fake", "--memory-mode", "fixed",
+				"--memory-gb", "8", "--heartbeat", "50ms", "--model-config", catalog,
+				"--environment-cache-bytes", "1073741824"}
+			cmd := exec.CommandContext(ctx, os.Args[0], append(args, extra...)...)
+			cmd.Dir, cmd.Env = root, append(env, "MYCE_TEST_DEV_JOINING_WORKER=1", "MYCE_TEST_ROOT="+os.Getenv("MYCE_TEST_ROOT"))
+			var output strings.Builder
+			cmd.Stdout, cmd.Stderr = &output, &output
+			if err := cmd.Start(); err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan error, 1)
+			go func() { done <- cmd.Wait() }()
+			joined := false
+			defer func() {
+				if !joined {
+					_ = cmd.Process.Signal(syscall.SIGTERM)
+					if err := <-done; err != nil {
+						t.Errorf("joining worker exit: %v\n%s", err, sanitizeSmokeEvidence(output.String(), root, dev.Token))
+					}
+				}
+			}()
+			var firstSeen time.Time
+			for {
+				select {
+				case err := <-done:
+					joined = true
+					t.Fatalf("worker exited before checking in: %v\n%s", err, sanitizeSmokeEvidence(output.String(), root, dev.Token))
+				default:
+				}
+				var snapshot myce.Snapshot
+				err := dev.Call(ctx, "GET", "/api/status?view=snapshot", nil, &snapshot)
+				if err != nil && !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatal(err)
+				}
+				for _, m := range snapshot.Machines {
+					if m.ID == name && !m.Gone && !m.Leaving && m.Session != "" && m.Session != firstSession {
+						if firstSeen.IsZero() {
+							firstSeen = m.LastSeen
+						} else if m.LastSeen.After(firstSeen) {
+							firstSession = m.Session
+							return
+						}
+					}
+				}
+				if err := waitPause(ctx, 25*time.Millisecond); err != nil {
+					t.Fatal("worker did not rejoin the dev queue", err)
+				}
+			}
+		}()
+	}
+	t.Log("PASS: a joined worker restarted and checked in over pinned HTTPS with Bonjour unavailable")
 }

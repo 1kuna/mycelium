@@ -16,10 +16,13 @@ import (
 	"math/big"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -134,6 +137,10 @@ type Discovery interface {
 }
 
 func ResolveJoining(ctx context.Context, i Invitation, explicit string, d Discovery) (Client, error) {
+	return resolveJoining(ctx, i, explicit, i.Address, d)
+}
+
+func resolveJoining(ctx context.Context, i Invitation, explicit, saved string, d Discovery) (Client, error) {
 	if err := i.Validate(); err != nil {
 		return Client{}, err
 	}
@@ -144,81 +151,159 @@ func ResolveJoining(ctx context.Context, i Invitation, explicit string, d Discov
 		}
 		return c, err
 	}
-	if u, err := url.Parse(i.Address); err == nil && net.ParseIP(u.Hostname()).IsLoopback() {
-		// A saved loopback address names this host's own shared-queue member,
-		// which forwards to whichever member coordinates. Prefer it.
-		attempt, cancel := context.WithTimeout(ctx, 5*time.Second)
-		c, err := verifiedJoining(attempt, i, i.Address)
-		cancel()
+	if u, err := url.Parse(saved); err == nil && net.ParseIP(u.Hostname()).IsLoopback() {
+		// Prefer this host's own member, which forwards to the coordinator.
+		c, err := probeJoiningAddress(ctx, i, saved)
 		if err == nil {
 			return c, nil
 		}
+		return resolveJoiningRoutes(ctx, i, saved, d, []string{joiningFailure(err)})
 	}
-	addresses, browseErr := d.Browse(ctx)
-	failures := []string{}
-	if browseErr != nil {
-		failures = append(failures, "mDNS browse failed")
+	return resolveJoiningRoutes(ctx, i, saved, d, nil)
+}
+
+type joiningProbe struct {
+	client   Client
+	failures []string
+	blocked  bool
+}
+
+// A slow browse or an unreachable advertised address cannot spend the
+// saved address's probe budget. The first authenticated route wins.
+func resolveJoiningRoutes(ctx context.Context, i Invitation, saved string, d Discovery, failures []string) (Client, error) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	probes := make(chan joiningProbe)
+	start := func(probe func() joiningProbe) {
+		go func() {
+			result := probe()
+			select {
+			case probes <- result:
+			case <-ctx.Done():
+				if result.client.HTTP != nil {
+					result.client.HTTP.CloseIdleConnections()
+				}
+			}
+		}()
+	}
+
+	start(func() joiningProbe { return browseJoiningRoutes(ctx, i, saved, d) })
+	pending := 1
+	if saved != "" && len(failures) == 0 {
+		pending++
+		start(func() joiningProbe {
+			c, err := probeJoiningAddress(ctx, i, saved)
+			if err == nil {
+				return joiningProbe{client: c}
+			}
+			return joiningProbe{failures: []string{joiningFailure(err)}, blocked: localNetworkUnavailable(err)}
+		})
+	}
+
+	blocked := false
+	for ; pending > 0; pending-- {
+		select {
+		case <-ctx.Done():
+			if blocked && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				return Client{}, ErrLocalNetworkAccess
+			}
+			return Client{}, ctx.Err()
+		case result := <-probes:
+			if result.client.HTTP != nil {
+				return result.client, nil
+			}
+			blocked = blocked || result.blocked
+			for _, failure := range result.failures {
+				if !slices.Contains(failures, failure) {
+					failures = append(failures, failure)
+				}
+			}
+		}
+	}
+	if blocked {
+		return Client{}, ErrLocalNetworkAccess
+	}
+	return Client{}, fmt.Errorf("cannot find your mycelium: %s; check its saved HTTPS address", strings.Join(failures, "; "))
+}
+
+func browseJoiningRoutes(ctx context.Context, i Invitation, saved string, d Discovery) joiningProbe {
+	var result joiningProbe
+	if d == nil {
+		result.failures = []string{"mDNS discovery unavailable"}
+		return result
+	}
+	addresses, err := d.Browse(ctx)
+	if err != nil {
+		result.failures = append(result.failures, "mDNS browse failed")
 	} else if len(addresses) == 0 {
-		failures = append(failures, "mDNS browse returned no compatible addresses")
+		result.failures = append(result.failures, "mDNS browse returned no compatible addresses")
 	}
-	if i.Address != "" {
-		addresses = append(addresses, i.Address)
-	}
-	seen := map[string]bool{}
-	localNetworkBlocked := false
+	seen := map[string]bool{saved: true}
 	for _, address := range addresses {
+		if ctx.Err() != nil {
+			break
+		}
 		if seen[address] {
 			continue
 		}
 		seen[address] = true
-		// Allow TLS and an older queue's status headers to arrive under load.
-		// The incident's healthy status request took 2.55s; no body is drained.
-		attempt, cancel := context.WithTimeout(ctx, 5*time.Second)
-		c, err := verifiedJoining(attempt, i, address)
-		cancel()
+		c, err := probeJoiningAddress(ctx, i, address)
 		if err == nil {
-			return c, nil
+			return joiningProbe{client: c}
 		}
-		if localNetworkUnavailable(err) && (address == i.Address || i.Address == "") {
-			localNetworkBlocked = true
-		}
-		stage := "connection failed"
-		var response *HTTPError
-		if errors.Is(err, errJoiningIdentity) {
-			stage = "identity verification rejected a candidate"
-		} else if errors.As(err, &response) {
-			if response.Status == http.StatusUnauthorized || response.Status == http.StatusForbidden {
-				stage = "credential rejected"
-			} else {
-				stage = "queue probe request failed"
-			}
-		}
-		if !seen[stage] {
-			failures = append(failures, stage)
-			seen[stage] = true
-		}
+		result.blocked = result.blocked || saved == "" && localNetworkUnavailable(err)
+		result.failures = append(result.failures, joiningFailure(err))
 	}
-	// Fixed stage labels disclose neither candidate addresses nor credentials.
-	if localNetworkBlocked {
-		return Client{}, ErrLocalNetworkAccess
+	return result
+}
+
+func probeJoiningAddress(ctx context.Context, i Invitation, address string) (Client, error) {
+	// Allow TLS and an older queue's status headers to arrive under load.
+	// The incident's healthy status request took 2.55s; no body is drained.
+	attempt, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	return verifiedJoining(attempt, i, address)
+}
+
+// Fixed labels disclose neither candidate addresses nor credentials.
+func joiningFailure(err error) string {
+	if IsTLSIdentityError(err) {
+		return "identity verification rejected a candidate"
 	}
-	return Client{}, fmt.Errorf("cannot find your mycelium: %s; supply its saved HTTPS address", strings.Join(failures, "; "))
+	var response *HTTPError
+	if errors.As(err, &response) {
+		if response.Status == http.StatusUnauthorized || response.Status == http.StatusForbidden {
+			return "credential rejected"
+		}
+		return "queue probe request failed"
+	}
+	return "connection failed"
 }
 
 // ResolveJoiningWorker gives all copies of a worker's client one live routing
-// choice. A saved address also anchors its existing spool and output receipts.
-// An explicit --queue keeps the existing fixed-origin behavior.
-func ResolveJoiningWorker(ctx context.Context, i Invitation, explicit string, d Discovery) (Client, error) {
-	c, err := ResolveJoining(ctx, i, explicit, d)
-	if err != nil || explicit != "" {
+// choice. Its original address anchors the existing spool and output receipts.
+func ResolveJoiningWorker(ctx context.Context, i Invitation, path, explicit string, d Discovery) (Client, error) {
+	saved := i.SavedJoiningAddress(path)
+	c, err := resolveJoining(ctx, i, explicit, saved, d)
+	if err != nil {
 		return c, err
 	}
 	if i.Address == "" {
 		i.Address = c.URL
+		if path != "" {
+			if err := WriteInvitation(path, i); err != nil {
+				c.HTTP.CloseIdleConnections()
+				return Client{}, fmt.Errorf("save initial joining address: %w", err)
+			}
+		}
+		saved = c.URL
 	}
-	c.joining = &joiningEndpoints{invitation: i, discovery: d}
+	c.joining = &joiningEndpoints{invitation: i, discovery: d, path: path, saved: saved, fixed: explicit != ""}
 	c.joining.origin.Store(c.URL)
 	c.URL = i.Address
+	if explicit != "" || saved == i.Address && isMDNSName(i.Address) {
+		c.saveJoiningAddress() // Save the verified direct route at first join.
+	}
 	return c, nil
 }
 
@@ -227,7 +312,7 @@ func (c Client) rediscoverJoining(ctx context.Context) (bool, error) {
 	// Keep outages and discovery probes under the same budget as startup.
 	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
-	verified, err := ResolveJoining(ctx, e.invitation, "", e.discovery)
+	verified, err := resolveJoining(ctx, e.invitation, "", e.saved, e.discovery)
 	if err != nil {
 		return false, err
 	}
@@ -248,11 +333,41 @@ func verifiedJoining(ctx context.Context, i Invitation, address string) (Client,
 	if err != nil {
 		return c, err
 	}
-	err = c.probeJoining(ctx)
-	if err != nil {
+	return probeJoiningOrigin(ctx, c)
+}
+
+func isMDNSName(address string) bool {
+	u, err := url.Parse(address)
+	return err == nil && strings.HasSuffix(strings.TrimSuffix(strings.ToLower(u.Hostname()), "."), ".local")
+}
+
+func probeJoiningOrigin(ctx context.Context, c Client) (Client, error) {
+	var direct atomic.Pointer[url.URL]
+	if isMDNSName(c.URL) {
+		// A .local hostname would require mDNS to resolve again after restart.
+		// The pinned transport dials directly, so remember its actual peer IP.
+		ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{GotConn: func(info httptrace.GotConnInfo) {
+			if addr, ok := info.Conn.RemoteAddr().(*net.TCPAddr); ok {
+				origin := url.URL{Scheme: "https", Host: addr.String()}
+				direct.Store(&origin)
+			}
+		}})
+	}
+	if err := c.probeJoining(ctx); err != nil {
+		c.HTTP.CloseIdleConnections()
+		return c, err
+	}
+	if origin := direct.Load(); origin != nil {
+		// Some frontends require the original HTTP host or TLS SNI. Verify
+		// the numeric origin independently before preferring it.
+		numeric := c
+		numeric.URL = origin.String()
+		if err := numeric.probeJoining(ctx); err == nil {
+			c = numeric
+		}
 		c.HTTP.CloseIdleConnections()
 	}
-	return c, err
+	return c, nil
 }
 
 // probeJoining authenticates via pinned TLS and the normal bearer credential.

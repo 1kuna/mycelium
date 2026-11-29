@@ -1483,6 +1483,10 @@ func (w Worker) runAttempts(stop context.Context, stopLocally context.CancelFunc
 			w.Machine.SharedHostPressure = m.SharedHostPressure
 			heartbeatStarted := w.Clock.Now()
 			reply, err := w.checkin(observeCtx, Checkin{NASPathReports: w.nasPathReports(), Machine: m, fleetProofIssue: w.fleet.proofIssue(), ephemeralRefusal: refusal, Attempts: reports, Recovering: recovering, Fresh: fresh, PreviousSession: root.state.PreviousSession, ModelReports: modelReports})
+			w.JoiningNetwork.Observe(err)
+			if err == nil {
+				w.Client.saveJoiningAddress()
+			}
 			var disconnected *checkinConnectionLost
 			if !errors.As(err, &disconnected) {
 				joiningFailures = 0

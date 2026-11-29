@@ -8,6 +8,11 @@ The machines section shows machine telemetry and current job summaries with
 committed reasons. Add `jobs` to calculate current placement diagnostics.
 For one job use `myce status JOB_ID`, `myce wait JOB_ID` and `myce logs JOB_ID`.
 
+On a joined Mac, `myce status` prints a local worker route failure on stderr
+even when the queue is down. If macOS is blocking the worker, approve Mycelium
+in **System Settings > Privacy & Security > Local Network**. The worker retries
+automatically.
+
 Single-job JSON keeps the first and latest admission observations. Add
 `--history` for the retained `admission_wait.transitions`. Sectioned JSON
 keeps fleet rollups and the latest host health sample. Add `--section-detail`

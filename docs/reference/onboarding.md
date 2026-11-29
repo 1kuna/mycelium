@@ -114,9 +114,10 @@ port; `--discovery=false` disables both advertising and the joining endpoint.
 These queue flags are available for foreground queue runs; the existing
 installer uses the default discovery settings.
 
-Joining first browses for two seconds, authenticates candidates against the
-privately provisioned pin, then tries the saved HTTPS address. The whole CLI
-resolution has a bounded deadline. A wrong certificate receives no credential;
+Joining starts a two-second mDNS browse and probes a saved HTTPS address in
+parallel when one is available. A saved loopback member gets first preference.
+Every route must authenticate against the privately provisioned pin within the
+CLI's bounded deadline. A wrong certificate receives no credential;
 a wrong credential cannot join; redirects are never followed. Several discovered
 mycelia are safe to encounter: only the one matching the invitation can admit
 the hypha. Failure never creates another mycelium or changes the pin. Errors identify a
@@ -129,8 +130,11 @@ For a network that blocks multicast, supply a reachable HTTPS queue origin
 with `invite --queue HTTPS_ORIGIN`, or `join --queue HTTPS_ORIGIN` together with
 the invitation. A supplied address bypasses discovery but still checks the pin.
 Use a fixed TLS port for a saved address that must survive queue restarts.
-The hypha retries its selected endpoint while running; rediscovery happens at
-its next join/start, rather than migrating an active worker between URLs.
+The hypha retries its selected endpoint and runs discovery again after repeated
+connection failures. A successful check-in saves the working HTTPS address for
+the next restart. For a `.local` hostname, the worker also tries the connecting
+IP directly so it can save a verified address that needs no Bonjour. The same
+pin and credential verify every address.
 
 macOS uses the system mDNSResponder through `/usr/bin/dns-sd` for proxy
 registration, browsing and address resolution. Linux uses the running Avahi
@@ -158,7 +162,8 @@ does not require a Local Network permission grant. App-launched helpers and
 launch agents can instead require user approval for the responsible app in
 System Settings > Privacy & Security > Local Network. Allow Mycelium in its normal
 consent alert or that panel. The signed agent stays alive and retries blocked
-routes after approval; it does not grant or reset the permission itself.
+routes after approval. When a worker sees a route error consistent with blocked
+access, its log and local `myce status` show where to approve Mycelium.
 The foreground installer can reach its readiness deadline while consent is
 pending; rerun the same command to wait again without reinstalling or spending
 another ticket. It prints enrollment success only after readiness passes.

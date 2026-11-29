@@ -92,7 +92,11 @@ func fleetClient(c ServiceConfig) (Client, error) {
 		if err != nil {
 			return Client{}, err
 		}
-		client, err := i.Client(c.Queue)
+		address := c.Queue
+		if address == i.Address {
+			address = i.SavedJoiningAddress(c.JoiningFile)
+		}
+		client, err := i.Client(address)
 		return client.WithProgressWatch(), err
 	}
 	token, err := ReadServiceToken(c)

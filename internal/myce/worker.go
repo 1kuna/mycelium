@@ -27,6 +27,7 @@ var workerCheckpointPrepare = prepareCheckpoint
 // StateDir holds the worker lock, execution identity, logs and pending results.
 // An empty StateDir uses the current user's cache, keyed by queue and machine.
 type Worker struct {
+	JoiningNetwork       *JoiningNetworkStatus
 	custodianMemoryStop  bool
 	compactNativeLaunch  bool            // Queue capability from check-in, inherited by the attempt owner.
 	launchTiming         *launchRecorder // Set only on the attempt runner copy.

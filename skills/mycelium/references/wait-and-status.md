@@ -43,6 +43,11 @@ keeps the first and latest admission observations, attempt outcomes and holds.
 Use `myce status JOB_ID --json --history` for `admission_wait.transitions`.
 Job selectors and flags can go in either order. Use `--` to end flag parsing.
 
+On a joined Mac, `myce status` can report a local worker route failure on stderr
+even while the queue is unreachable. If macOS is blocking the worker, approve
+Mycelium in **System Settings > Privacy & Security > Local Network**. The worker
+retries automatically.
+
 - `myce status --sections machines,work,efficiency --json` keeps current
   machine state, the latest host health sample and efficiency rollups. Add
   `--section-detail` for work curves, per-job and per-program efficiency,

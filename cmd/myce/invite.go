@@ -41,6 +41,7 @@ func inviteCommand(args []string) error {
 	var err error
 	if *source != "" && !explicitIdentity {
 		invitation, err = myce.ReadInvitation(*source)
+		invitation.Address = invitation.SavedJoiningAddress(*source)
 	} else {
 		// An installed worker's private joining file is already the authority. Never
 		// read a fleet EnvironmentFile or create an identity merely to issue an invite.
@@ -51,6 +52,7 @@ func inviteCommand(args []string) error {
 		saved, e := myce.ReadServiceConfig(filepath.Join(home, ".local", "share", "mycelium", "worker", "config.json"))
 		if !explicitIdentity && e == nil && saved.JoiningFile != "" {
 			invitation, err = myce.ReadInvitation(saved.JoiningFile)
+			invitation.Address = invitation.SavedJoiningAddress(saved.JoiningFile)
 		} else {
 			if _, err = os.Stat(filepath.Join(*identityDir, "identity.json")); err == nil {
 				var identity myce.JoiningIdentity
