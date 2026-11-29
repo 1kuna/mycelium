@@ -113,6 +113,9 @@ func TestProductionPauseFencesBackfill(t *testing.T) {
 			low := cpuSpec(1, 16)
 			high := spec("production")
 			high.Needs.HostMemoryGB = 10.6
+			if dimension == "memory" {
+				high.Needs.MinHostMemoryGB = high.Needs.HostMemoryGB
+			}
 			if dimension == "cpu" {
 				low.Needs.CPUCores, low.Needs.MemoryGB = 7, 1
 				high.Needs.CPUCores = 2
