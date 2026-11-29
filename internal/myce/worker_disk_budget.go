@@ -19,6 +19,7 @@ import (
 // No method is called under q.mu or from a heartbeat. Candidate callbacks use
 // nonblocking cache locks, so admission never waits for another budget owner.
 type workerDiskBudget struct {
+	pruneMu         sync.Mutex
 	mu              sync.Mutex
 	clock           Clock
 	probe           func(string) (DiskReading, error)
@@ -83,8 +84,9 @@ func (b *workerDiskBudget) foreignHeadroomFor(volume string) uint64 {
 type diskBudgetFloorKey struct{}
 
 type diskBudgetRoot struct {
-	name, path string
-	candidates func(context.Context) (diskBudgetCandidateSet, error)
+	name, path      string
+	candidates      func(context.Context) (diskBudgetCandidateSet, error)
+	pruneCandidates func(context.Context) (diskBudgetCandidateSet, error)
 	// Rebuildable entries that participate in the cache floor.
 	cacheFloor bool
 }
@@ -98,7 +100,7 @@ type diskBudgetCandidate struct {
 	path  string
 	used  time.Time
 	class diskCacheClass
-	evict func(context.Context) (bool, error)
+	evict func(context.Context, diskCacheEviction) (bool, error)
 	// Files have a cheap allocation estimate, trees are measured on demand.
 	bytes uint64
 	tree  bool
@@ -340,7 +342,7 @@ func evictDiskCandidates(ctx context.Context, candidates []diskBudgetCandidate, 
 				continue
 			}
 		}
-		removed, _ := candidate.evict(ctx)
+		removed, _ := candidate.evict(ctx, pressureEviction)
 		if bounded && removed {
 			limit -= min(bytes, limit)
 			if limit == 0 {
