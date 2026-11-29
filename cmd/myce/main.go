@@ -983,7 +983,7 @@ func runWithJoiningDiscovery(args []string, probe myce.MachineProbe, joiningDisc
 			*dailyUse, *desktop = *laptop, !*laptop
 		}
 		w := myce.Worker{JoiningNetwork: joiningNetwork, NativeReadRoots: []string(nativeReadRoots), NativeExecuteRoots: []string(nativeExecuteRoots), AcceleratorStopGrace: *productionGrace, Enrollment: *enrollment, DeviceSettings: deviceConfig, FileCacheRoot: *fileCache, FileCacheLimit: *fileCacheLimit, DailyUse: *dailyUse, Laptop: *laptop, Desktop: *desktop, ExtensionRoot: *extensionRoot, JobFileRoot: *jobFileRoot, RequireMemoryCeilings: *requireCeilings, MemorySwapMaxBytes: *memorySwap, GPUTelemetryHelper: *gpuTelemetryHelper, LogRetention: *logRetention, Unit: workerUnit, SuperviseProcess: true, HostMemoryReserveGB: ramReserve, DeviceBinding: binding, EnvironmentSourceRoot: *environmentSourceRoot, EnvironmentRoot: *environmentRoot, EnvironmentLimit: *environmentLimit, SecretRoot: *secretRoot, CopyParallel: *copyParallel, CacheRoot: *cacheRoot, ModelRoot: *modelRoot, CacheLimit: *cacheLimit, MemorySource: source, FixedAcceleratorMemory: *memoryMode == "fixed", MemoryMeasured: myce.AcceleratorMemoryMeasured(*gpu, *memoryMode), CheckpointRoot: *workerCheckpoint, Interval: *heartbeat, ModelConfig: mc, ModelListen: *modelListen, ModelAdvertise: *modelAdvertise, StateDir: *stateDir, Client: client, Machine: myce.Machine{CPUReserveCores: *cpuReserve, CPUBudgetCores: *cpuBudget, MaxJobs: *maxJobs, HostMemoryBudgetGB: *hostBudget, HostMemoryBudgetMeasured: *hostBudgetMeasured, MemoryCeilingSlackGB: *memorySlack, HostID: *hostID, UnifiedMemory: unified, HostMemoryMeasured: true, ID: *name, GPU: *gpu, Device: *device, FreeMemoryGB: *memory, ReservedMemoryGB: *reserve, Environments: split(*environments), Models: split(*models)}}
-		w.Machine.NoNAS = w.JobFileRoot == "" && w.CheckpointRoot == ""
+		nasFree := w.JobFileRoot == "" && w.CheckpointRoot == ""
 		if *serviceConfigPath != "" {
 			c, e := myce.ReadServiceConfig(*serviceConfigPath)
 			if e != nil {
@@ -993,11 +993,10 @@ func runWithJoiningDiscovery(args []string, probe myce.MachineProbe, joiningDisc
 				return errors.New("installed worker identity mismatch")
 			}
 			w.ServiceConfig = &c
-			w.Machine.NoNAS = c.NAS == "" && w.CheckpointRoot == ""
+			nasFree = c.NAS == "" && w.CheckpointRoot == ""
 		}
-		if w.Machine.NoNAS {
-			w.Machine.ModelSourceConfigured = w.ModelRoot != ""
-			w.Machine.EnvironmentSourceConfigured = w.EnvironmentSourceRoot != ""
+		if nasFree {
+			w.ReportNASFree()
 		}
 		fmt.Printf("Joining as %s\n", w)
 		w.Custodian = *custodian

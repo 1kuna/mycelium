@@ -1581,7 +1581,7 @@ func (w Worker) runAttempts(stop context.Context, stopLocally context.CancelFunc
 						return err
 					}
 				}
-				if !w.fileCheckpoints && !w.Machine.NoNAS && w.CheckpointRoot == "" && reply.CheckpointRoot != "" {
+				if !w.fileCheckpoints && !w.Machine.nasFree() && w.CheckpointRoot == "" && reply.CheckpointRoot != "" {
 					root.state.CheckpointRoot = reply.CheckpointRoot
 					w.publishCheckpointRoot(reply.CheckpointRoot)
 				}

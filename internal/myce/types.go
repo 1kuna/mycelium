@@ -790,9 +790,6 @@ type Machine struct {
 	MemoryMeasured              bool                `json:"memory_measured,omitempty"`
 	ModelConfigHash             string              `json:"model_config_hash,omitempty"`
 	ModelURL                    string              `json:"model_url,omitempty"`
-	NoNAS                       bool                `json:"no_nas,omitempty"`
-	ModelSourceConfigured       bool                `json:"model_source_configured,omitempty"`
-	EnvironmentSourceConfigured bool                `json:"environment_source_configured,omitempty"`
 	UnavailableRoots            []UnavailableRoot   `json:"unavailable_roots,omitempty"`
 	CheckpointUnavailable       bool                `json:"checkpoint_unavailable,omitempty"`
 	ID                          string              `json:"id"`

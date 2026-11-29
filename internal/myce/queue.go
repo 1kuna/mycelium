@@ -735,7 +735,7 @@ func (q *Queue) checkpointReady(j *Job, m *Machine) bool {
 	if j.Spec.localFirst() {
 		return contains(m.Capabilities, localFirstProtocol)
 	}
-	return !needsNASCheckpoint(j) || (!m.CheckpointUnavailable && (!m.NoNAS || j.FileTransport) && q.checkpointsAvailable())
+	return !needsNASCheckpoint(j) || (!m.CheckpointUnavailable && (!m.nasFree() || j.FileTransport) && q.checkpointsAvailable())
 }
 
 // checkpointAvailable proves root is a directory whose fixed per-host probe
