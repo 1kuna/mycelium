@@ -1407,10 +1407,14 @@ func (w Worker) runAttempts(stop context.Context, stopLocally context.CancelFunc
 			m.DarwinDeveloperTools = xcodeIssue
 			m.EnvironmentBuilder = true
 			m.EnvironmentReports, m.EnvironmentBuildSeconds, m.EnvironmentBytes = envReports, envTimes, envBytes
-			if !recovering {
-				m.ModelURL = rt.url
+			// A command worker can join a queue that also serves models.
+			// Advertise a proxy and catalog identity only for configured models.
+			if len(w.ModelConfig.Models) != 0 {
+				if !recovering {
+					m.ModelURL = rt.url
+				}
+				m.ModelConfigHash = modelConfigHash(w.ModelConfig)
 			}
-			m.ModelConfigHash = modelConfigHash(w.ModelConfig)
 			m.Capabilities = append(slices.Clone(w.Machine.Capabilities), "logs_none", "shared_inputs_v1", "extension_shared_inputs_v1", "nas_inspection_v1", scarceHostYieldCapability, localFirstProtocol)
 			if runtime.GOOS == "darwin" || runtime.GOOS == "linux" {
 				m.Capabilities = append(m.Capabilities, warmPiecesCapability, warmPiecesExtensionCapability, warmPiecesDependenciesCapability, ownerFreezeCapability)
@@ -1577,7 +1581,7 @@ func (w Worker) runAttempts(stop context.Context, stopLocally context.CancelFunc
 						return err
 					}
 				}
-				if !w.fileCheckpoints && w.CheckpointRoot == "" && reply.CheckpointRoot != "" {
+				if !w.fileCheckpoints && !w.Machine.NoNAS && w.CheckpointRoot == "" && reply.CheckpointRoot != "" {
 					root.state.CheckpointRoot = reply.CheckpointRoot
 					w.publishCheckpointRoot(reply.CheckpointRoot)
 				}

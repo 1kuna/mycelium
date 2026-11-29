@@ -91,13 +91,24 @@ func setupCommandWithInstallerTimeout(args []string, probe myce.MachineProbe, ho
 	role := "worker"
 	flags := args[1:]
 	if action == "install" {
+		if len(flags) == 1 && (flags[0] == "--help" || flags[0] == "-h") {
+			fmt.Fprintln(os.Stderr, "Usage: myce install worker|queue [flags]\nRun myce install worker --help or myce install queue --help for options.")
+			return flag.ErrHelp
+		}
 		if len(flags) == 0 {
-			return errors.New("usage: myce install worker|queue --nas DIR [--dry-run]")
+			return errors.New("usage: myce install worker|queue [flags]")
 		}
 		role = flags[0]
+		if role != "worker" && role != "queue" {
+			return errors.New("usage: myce install worker|queue [flags]")
+		}
 		flags = flags[1:]
 	}
-	f := flag.NewFlagSet(action, flag.ContinueOnError)
+	command := action
+	if action == "install" {
+		command += " " + role
+	}
+	f := flag.NewFlagSet(command, flag.ContinueOnError)
 	if action == "doctor" {
 		f.Usage = func() {
 			fmt.Fprintln(f.Output(), "Usage of doctor:")
@@ -106,16 +117,21 @@ func setupCommandWithInstallerTimeout(args []string, probe myce.MachineProbe, ho
 			f.PrintDefaults()
 		}
 	}
-	instance := f.String("instance", "", "Linux worker instance")
 	root := f.String("root", "", "installation root")
-	dry := f.Bool("dry-run", false, "print plan without installing")
-	var installedReleaseManifest string
-	if action == "install" && role == "worker" {
-		f.StringVar(&installedReleaseManifest, "installed-release-manifest", "", "signed manifest for the installed release when its executable mapping is private")
+	var instance, installedReleaseManifest string
+	var dry, redetect bool
+	if action != "doctor" {
+		f.BoolVar(&dry, "dry-run", false, "print the plan without applying it")
 	}
-	redetect := f.Bool("redetect", false, "re-detect hardware without changing saved selectors or per-device budgets")
-	f.Bool("force", false, "deprecated compatibility option; explicit flags authorize changes")
-	f.BoolFunc("local-disable-receipts", "retired; reinstall without this option", func(string) error { return myce.ErrLegacyLocalDisableReceipts })
+	if action == "install" {
+		if role == "worker" {
+			f.StringVar(&instance, "instance", "", "Linux worker instance")
+			f.StringVar(&installedReleaseManifest, "installed-release-manifest", "", "signed manifest for the installed release when its executable mapping is private")
+			f.BoolVar(&redetect, "redetect", false, "re-detect hardware without changing saved selectors or per-device budgets")
+		}
+		f.Bool("force", false, "deprecated compatibility option; explicit flags authorize changes")
+		f.BoolFunc("local-disable-receipts", "retired; reinstall without this option", func(string) error { return myce.ErrLegacyLocalDisableReceipts })
+	}
 	// Parsed values are separate from the effective config. These defaults are
 	// used only for a fresh plan, after saved-config discovery has failed.
 	nasDefault := "/mnt/nas"
@@ -128,7 +144,26 @@ func setupCommandWithInstallerTimeout(args []string, probe myce.MachineProbe, ho
 		EnvironmentFile: filepath.Join(home, ".config", "myce", "fleet.env"), RequireMountedNAS: probe.OS == "linux",
 		Detection: myce.Detection{MemoryMode: "auto"}}
 	defaults := values
-	myce.RegisterInstallFlags(f, &values)
+	if action == "install" {
+		myce.RegisterInstallFlags(f, &values)
+		hidden := []string{"force", "local-disable-receipts", "enrollment"}
+		if role == "worker" {
+			hidden = append(hidden, "db", "listen", "discovery-listen", "checkpoints", "project-config",
+				"host-config", "file-retention", "file-store", "file-store-bytes", "file-store-production-reserve",
+				"output-delivery-root", "upload-spool-dir", "upload-spool-bytes", "shared-authority",
+				"shared-authority-password-file", "save-settings-only", "restart-grace", "production-infrastructure-retries",
+				"production-loss-timeout", "deadline-loss-timeout", "experiment-loss-timeout",
+				"private-devices", "no-new-privileges", "nice", "cpu-quota", "memory-max", "tasks-max")
+		} else {
+			hidden = append(hidden, "allow-deviceless", "checkpoint-root", "device", "environment-cache",
+				"environment-cache-bytes", "environment-root", "file-cache-bytes", "gpu", "gpu-telemetry-helper",
+				"heartbeat", "host-id", "joining-file", "memory-swap-max-bytes", "model-advertise",
+				"model-listen", "model-cache", "model-cache-bytes", "model-root", "native-read-root", "native-exec-root", "secret-root")
+		}
+		hideFlags(f, hidden...)
+	} else {
+		f.StringVar(&values.Config, "config", "", "installed config path")
+	}
 	config := &values.Config
 	if e = f.Parse(flags); e != nil {
 		return e
@@ -157,7 +192,7 @@ func setupCommandWithInstallerTimeout(args []string, probe myce.MachineProbe, ho
 		}
 		if action == "uninstall" {
 			fmt.Printf("Uninstall %s: stop boot service, move %s and %s to recoverable Trash\n", c.Role, c.Service, filepath.Dir(c.Config))
-			return myce.Uninstall(ctx, c, *dry, probe.Command)
+			return myce.Uninstall(ctx, c, dry, probe.Command)
 		}
 		token := os.Getenv("MYCE_TOKEN")
 		if token == "" {
@@ -182,6 +217,9 @@ func setupCommandWithInstallerTimeout(args []string, probe myce.MachineProbe, ho
 	}
 	// Locate the saved configuration before detection or applying fresh-install
 	// defaults. Flag presence, rather than its value, defines the upgrade overlay.
+	if err := checkDetectedMachineFlags(f, values.AllowDeviceless || values.Detection.Platform == "fake"); err != nil {
+		return err
+	}
 	explicit := map[string]bool{}
 	f.Visit(func(v *flag.Flag) { explicit[v.Name] = true })
 	if explicit["config"] && *config == "" {
@@ -197,8 +235,8 @@ func setupCommandWithInstallerTimeout(args []string, probe myce.MachineProbe, ho
 			base = filepath.Join(home, ".local", "share", "mycelium")
 		}
 		directory := role
-		if *instance != "" {
-			directory = "worker-" + *instance
+		if instance != "" {
+			directory = "worker-" + instance
 		}
 		configPath = filepath.Join(base, directory, "config.json")
 	}
@@ -227,7 +265,7 @@ func setupCommandWithInstallerTimeout(args []string, probe myce.MachineProbe, ho
 	} else {
 		d := myce.Detection{OS: probe.OS, Arch: probe.Arch}
 		if role == "worker" {
-			if values.Detection.Platform != "" {
+			if values.Detection.Platform == "fake" {
 				d.Platform, d.MemoryMode, d.MemoryGB, d.ReserveGB = values.Detection.Platform, values.Detection.MemoryMode, values.Detection.MemoryGB, values.Detection.ReserveGB
 			} else {
 				var detected myce.HardwarePreflight
@@ -259,15 +297,21 @@ func setupCommandWithInstallerTimeout(args []string, probe myce.MachineProbe, ho
 		if hardware != nil && e == nil {
 			c = myce.ApplyHardwarePreflight(c, *hardware)
 		}
-		if *instance != "" {
+		if instance != "" {
 			if !explicit["name"] {
-				c.Name += "-" + *instance
+				c.Name += "-" + instance
 			}
-			if e = c.WorkerInstance(*instance); e != nil {
+			if e = c.WorkerInstance(instance); e != nil {
 				return e
 			}
 		}
 		c.EnvironmentFile, c.RequireMountedNAS = defaults.EnvironmentFile, defaults.RequireMountedNAS
+		if role == "worker" && d.Platform != "fake" {
+			kindCtx, cancel := myce.SetupTimeout(ctx)
+			c.Laptop = probe.IsLaptop(kindCtx)
+			cancel()
+			c.DailyUse, c.Desktop = c.Laptop, !c.Laptop
+		}
 		if path := os.Getenv("PATH"); path != "" {
 			c.Path = path
 		}
@@ -305,7 +349,7 @@ func setupCommandWithInstallerTimeout(args []string, probe myce.MachineProbe, ho
 	if err := myce.ResolveEnvironmentCacheSizing(&c, explicit["environment-cache-bytes"]); err != nil {
 		return err
 	}
-	if role == "worker" && *redetect {
+	if role == "worker" && redetect {
 		probeConfig := c
 		if !explicit["gpu"] {
 			probeConfig.Detection.Platform = ""
@@ -332,7 +376,10 @@ func setupCommandWithInstallerTimeout(args []string, probe myce.MachineProbe, ho
 	if err := c.ValidateInstallPolicies(); err != nil {
 		return err
 	}
-	if role == "worker" && c.Detection.Platform != "fake" {
+	discoverNAS := role == "worker" && installed == nil && !explicit["nas"]
+	allowNoNAS := discoverNAS && !(explicit["require-mounted-nas"] && values.RequireMountedNAS)
+	omitDefaultNAS := allowNoNAS && c.Detection.Platform == "fake"
+	if role == "worker" && c.Detection.Platform != "fake" && c.NAS != "" {
 		var identity myce.NASIdentity
 		if c.JoiningFile != "" {
 			invitation, err := myce.ReadInvitation(c.JoiningFile)
@@ -342,7 +389,13 @@ func setupCommandWithInstallerTimeout(args []string, probe myce.MachineProbe, ho
 			identity = invitation.NASIdentity
 		}
 		beforeStorage := c
-		c, e = myce.ResolveOnboardingStorage(ctx, c, installed == nil && !explicit["nas"], probe.Command, identity)
+		c, e = myce.ResolveOnboardingStorage(ctx, c, discoverNAS, probe.Command, identity)
+		var missing *myce.PreflightError
+		omitDefaultNAS = allowNoNAS && errors.As(e, &missing) &&
+			(missing.Code == "nas_not_configured" || missing.Code == "nas_identity_not_found")
+		if e != nil && !omitDefaultNAS {
+			return e
+		}
 		if explicit["checkpoint-root"] {
 			c.Checkpoints = beforeStorage.Checkpoints
 		}
@@ -352,10 +405,20 @@ func setupCommandWithInstallerTimeout(args []string, probe myce.MachineProbe, ho
 		if explicit["environment-root"] {
 			c.EnvironmentRoot = beforeStorage.EnvironmentRoot
 		}
-		if e != nil {
-			return e
-		}
 		c.RequireMountedNAS = true
+	}
+	if omitDefaultNAS {
+		c.NAS = ""
+		c.RequireMountedNAS = false
+		if !explicit["checkpoint-root"] {
+			c.Checkpoints = ""
+		}
+		if !explicit["model-root"] {
+			c.ModelRoot = ""
+		}
+		if !explicit["environment-root"] && !explicit["environment-config"] {
+			c.EnvironmentRoot = ""
+		}
 	}
 	d := c.Detection
 	c.InstalledReleaseManifest = installedReleaseManifest
@@ -406,7 +469,7 @@ func setupCommandWithInstallerTimeout(args []string, probe myce.MachineProbe, ho
 			}
 		}
 	}
-	if role == "worker" && *dry {
+	if role == "worker" && dry {
 		if d.OS == "linux" {
 			fmt.Println("Install will enable and verify user lingering, or report the required administrator action.")
 		} else {
@@ -424,7 +487,7 @@ func setupCommandWithInstallerTimeout(args []string, probe myce.MachineProbe, ho
 			return e
 		}
 	}
-	if *dry {
+	if dry {
 		if e = myce.PreflightInstall(ctx, c, executable, env("MYCE_TOKEN", ""), probe.Command); e != nil {
 			return e
 		}
@@ -437,7 +500,7 @@ func setupCommandWithInstallerTimeout(args []string, probe myce.MachineProbe, ho
 			return e
 		}
 	}
-	if role == "worker" && c.Detection.Platform != "fake" && !c.Enrollment &&
+	if role == "worker" && c.Detection.Platform != "fake" && c.NAS != "" && !c.Enrollment &&
 		(installed == nil || !c.PreservesWorkerStorage(*installed)) {
 		c, e = myce.PrepareOnboardingStorage(ctx, c, installed == nil && !explicit["nas"], probe.Command)
 		if e != nil {

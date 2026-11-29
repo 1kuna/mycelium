@@ -22,14 +22,24 @@ import (
 )
 
 func TestCLIHelp(t *testing.T) {
-	_, _, err := captureUsageOutput(t, nil)
-	for _, command := range []string{"install", "uninstall", "invite", "doctor", "host", "resume", "version", "release", "file", "extension", "detect", "service", "model", "gpu-telemetry-client", "usage"} {
-		if err == nil || !strings.Contains(err.Error(), command) {
-			t.Fatalf("usage omits %s: %v", command, err)
+	help, _, err := captureUsageOutput(t, []string{"help"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var commands []string
+	for _, line := range strings.Split(help, "\n") {
+		if strings.HasPrefix(line, "  ") {
+			commands = append(commands, strings.Fields(line)[0])
 		}
 	}
-	if strings.Contains(err.Error(), "|measure|") {
-		t.Fatalf("usage advertises retired measure command: %v", err)
+	if got := strings.Join(commands, " "); got != "join leave run status wait result cancel" {
+		t.Fatalf("unexpected command list: %s", got)
+	}
+	for _, args := range [][]string{{"resolve-native", "--help"}, {"resolve-custodian-startup", "--help"}, {"gpu-telemetry-client", "--help"}, {"detect", "--help"}} {
+		_, help, err := captureUsageOutput(t, args)
+		if !strings.Contains(help, "Usage") {
+			t.Fatalf("%s is no longer callable: %v", args[0], err)
+		}
 	}
 	for _, command := range []string{"status", "logs"} {
 		_, help, _ := captureUsageOutput(t, []string{command, "--help"})

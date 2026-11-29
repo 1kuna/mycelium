@@ -24,6 +24,13 @@ to keep that from happening:
 Agents may run any software on any machine except under a hard requirement,
 and Mycelium takes on as much of the porting as it can (MY-26, MY-27).
 
+## Add a machine
+
+Run `myce invite` on a fleet machine and paste the printed line into a terminal
+on the new machine. Laptops lend when idle, plugged in and cool. Workers can
+join without a NAS and run jobs that use queue-managed files.
+See the [joining guide](https://github.com/1kuna/mycelium/blob/main/docs/operations.md#4-add-each-other-machine).
+
 ## Make every job portable
 
 A job runs on every machine its `needs`, environment and `targets` allow.

@@ -6,27 +6,17 @@ profile, including how to measure and configure it. See also
 
 ## Polite part-time hyphae
 
-Dedicated hyphae keep the existing default: offer resources whenever awake.
-For a daily-use machine, add `--daily-use` to its usual `myce join` command.
-No GPU, power, fan, sleep or screen settings are changed. No input is recorded.
+Run `myce invite` on a fleet machine and paste the printed line on the new
+machine. A battery or laptop chassis selects personal mode. A desktop or server
+lends whenever awake. Mycelium observes aggregate signals without recording
+input or changing device settings.
 
-```sh
-myce join --daily-use --max-jobs 1
-```
-
-Daily-use hyphae take work after **locally measured owner idle recovery**, on confirmed external
-power when battery-equipped, with a known safe heat signal. Batteryless desktops
-need a confirmed batteryless power report. Plugging in never overrides owner
-activity. An unknown required signal means waiting with a reason in CLI/HTML
-status and `capability_profile.availability` in the status API. Aggregate idle
-seconds, power source and thermal state are reported; input contents aren't.
-
-A detected laptop needs external power even in dedicated mode. `--laptop`
-explicitly enforces that rule when automatic battery detection is unavailable.
-Use dedicated mode for batteryless servers; daily-use mode for personal machines.
-The battery-equipped classification is retained throughout a worker session
-if a subsequent power read fails. Daily-use flags are available on foreground `join`; installed services can
-pass them through `service ... -- join`. Installation alone is not an opt-in.
+Personal machines take work after locally measured owner idle recovery, on
+confirmed external power and with a known safe heat signal. Plugging in never
+overrides owner activity. An unknown required signal keeps the worker waiting.
+The CLI and web status show the reason, and the status API reports it in
+`capability_profile.availability`. Once a session detects a battery, that
+classification survives a failed power reading.
 
 Signals refresh independently of queue connectivity using the host's measured
 probe cost and signal-change cadence. Required readings expire at their frozen
@@ -79,18 +69,11 @@ concurrency, not watts, GPU percentage, fan speed or noise.
   host**, never the Linux guest. The Windows host bridge that supplied them was
   removed (MY-49) until a Windows machine joins, so a WSL2 worker reports owner
   idle, power and heat as **unknown** and never falls back to guest signals.
-  An externally powered desktop explicitly joined with `--daily-use --desktop` may use nominal measured GPU
-  heat, with status **CPU thermal coverage waived for desktop**. A detected
-  battery vetoes the waiver; without `--desktop`, CPU coverage stays required.
-  Use `--daily-use --laptop` for a laptop; the flags are mutually exclusive.
   Native session, logon, networking and install behavior require the separate acceptance plan.
 
-Thresholds follow #25's research where compatible with #43. Unlike the research
-note's proposed missing-heat exception, missing required heat **withholds** daily
-work, with the explicit-desktop CPU waiver described above. These OS observations
-aren't a
-promise that a machine is silent, that a motionless owner is absent, or that all
-physical components have thermal coverage. No quietness claim is made.
+Missing required thermal coverage keeps personal machines waiting. An existing
+personal-mode desktop installation can retain its saved GPU-only thermal
+policy. A detected battery always requires CPU thermal coverage.
 
 Laptop fixtures prove signal policy and fake-clock decisions. Actual OS owner,
 power and thermal signals require native qualification; see

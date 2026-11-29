@@ -424,7 +424,7 @@ func TestInstallExplicitQueueNASName(t *testing.T) {
 				}
 				if role == "queue" && field == "queue" {
 					c = got
-					args := []string{"install", "queue", "--config", c.Config, "--nice=0", "--restart-grace=0", "--production-infrastructure-retries=0", "--reserve-host-memory-gb=0", "--memory-ceiling-slack-gb=0", "--memory-swap-max-bytes=0", "--no-new-privileges=false"}
+					args := []string{"install", "queue", "--config", c.Config, "--nice=0", "--restart-grace=0", "--production-infrastructure-retries=0", "--reserve-host-memory-gb=0", "--memory-swap-max-bytes=0", "--no-new-privileges=false"}
 					if err := setupCommandWithProbe(args, p, c.NAS); err != nil {
 						t.Fatal(err)
 					}
@@ -432,7 +432,7 @@ func TestInstallExplicitQueueNASName(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					if got.Nice != 0 || got.RestartGrace != 0 || got.ProductionInfrastructureRetries != 0 || got.ReserveHostMemoryGB != 0 || got.MemoryCeilingSlackGB != 0 || got.MemorySwapMaxBytes != 0 || got.NoNewPrivileges {
+					if got.Nice != 0 || got.RestartGrace != 0 || got.ProductionInfrastructureRetries != 0 || got.ReserveHostMemoryGB != 0 || got.MemoryCeilingSlackGB != c.MemoryCeilingSlackGB || got.MemorySwapMaxBytes != 0 || got.NoNewPrivileges {
 						t.Fatal("explicit zero/false was ignored")
 					}
 					if got.DB != c.DB || got.Path != c.Path || got.ModelCache != c.ModelCache {
@@ -454,7 +454,7 @@ func TestInstallExplicitQueueNASName(t *testing.T) {
 func TestInstallWorkerExplicitOverlayAndIdentity(t *testing.T) {
 	c, p := savedInstallFixture(t, "worker")
 	checkpoint := filepath.Join(c.NAS, "new-checkpoints")
-	args := []string{"install", "worker", "--config", c.Config, "--memory-gb=7", "--reserve-memory-gb=0", "--require-memory-ceilings=false", "--checkpoint-root", checkpoint}
+	args := []string{"install", "worker", "--config", c.Config, "--reserve-memory-gb=0", "--checkpoint-root", checkpoint}
 	if err := setupCommandWithProbe(args, p, c.NAS); err != nil {
 		t.Fatal(err)
 	}
@@ -462,7 +462,7 @@ func TestInstallWorkerExplicitOverlayAndIdentity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.Detection.MemoryGB != 7 || got.Detection.ReserveGB != 0 || got.RequireMemoryCeilings || got.Checkpoints != checkpoint {
+	if got.Detection.MemoryGB != c.Detection.MemoryGB || got.Detection.ReserveGB != 0 || got.RequireMemoryCeilings != c.RequireMemoryCeilings || got.Checkpoints != checkpoint {
 		t.Fatal("worker explicit overlay ignored")
 	}
 	for _, flag := range []string{"--state-dir", "--host-id", "--device"} {

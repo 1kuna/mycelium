@@ -275,7 +275,7 @@ func TestOneCommandEnrollmentEndToEnd(t *testing.T) {
 	}
 	runCommand := func(command, host string, expectSuccess bool, extra ...string) string {
 		t.Helper()
-		script := command + " --gpu fake --memory-mode fixed --memory-gb 8 --allow-deviceless --nas " + shellQuote(nas) + " --require-mounted-nas=false --enrollment-timeout 80s" +
+		script := command + " --gpu fake --memory-mode fixed --memory-gb 8 --allow-deviceless --enrollment-timeout 80s" +
 			// A fixture limit keeps installed-worker sizing off this host's disk (#1540).
 			" --environment-cache-bytes 1073741824 " + strings.Join(extra, " ")
 		cmd := exec.CommandContext(ctx, "sh", "-c", script)
@@ -322,6 +322,9 @@ func TestOneCommandEnrollmentEndToEnd(t *testing.T) {
 	c, err := myce.ReadServiceConfig(filepath.Join(host, ".local", "share", "mycelium", "worker", "config.json"))
 	if err != nil {
 		t.Fatal(err)
+	}
+	if c.NAS != "" || c.Checkpoints != "" || c.RequireMountedNAS {
+		t.Fatal("signed enrollment added a NAS the host did not select")
 	}
 	if !strings.Contains(output, c.Name+" · ") {
 		t.Fatal("capability summary omitted the installed hypha name")

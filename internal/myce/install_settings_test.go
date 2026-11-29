@@ -326,9 +326,10 @@ func TestInstallSettingsOverlayMatrix(t *testing.T) {
 							t.Fatalf("overlay changed omitted/unrelated fields or ignored explicit input (%s)", kind)
 						}
 						validationErr := want.ValidateInstall()
-						// Empty saved references are valid, but explicitly clearing
-						// this flag must fail before credential provisioning.
-						invalidExplicitEmpty := setting.Flag == "environment-file" && kind == "empty-zero-false"
+						// An install can omit NAS and credential references. An
+						// explicit empty selection still fails before provisioning.
+						invalidExplicitEmpty := (setting.Flag == "environment-file" || setting.Flag == "nas") &&
+							kind == "empty-zero-false"
 						if (overlayErr != nil) != (validationErr != nil || invalidExplicitEmpty) {
 							t.Fatalf("validation did not run after overlay: overlay=%v validation=%v", overlayErr, validationErr)
 						}

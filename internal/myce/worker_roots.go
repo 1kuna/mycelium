@@ -168,9 +168,37 @@ func (r UnavailableRoot) description() string {
 	return fmt.Sprintf("%s: %s unavailable", r.Reason, r.Root)
 }
 
+const noNASReason = "worker joined without a NAS"
+
 func storageRootBlock(j *Job, m *Machine) UnavailableRoot {
 	if m == nil {
 		return UnavailableRoot{}
+	}
+	if m.NoNAS {
+		if len(jobInputPaths(j)) > 0 || j.publishesNASOutputs() {
+			return UnavailableRoot{Root: "job-files", Reason: noNASReason}
+		}
+		if needsNASCheckpoint(j) && !j.FileTransport {
+			return UnavailableRoot{Root: "checkpoint", Reason: noNASReason}
+		}
+		for _, input := range j.Spec.SharedInputs {
+			if input.NAS != "" && (j.Spec.ephemeral() || !slices.Contains(m.CachedSharedInputs, input.key())) {
+				return UnavailableRoot{Root: "checkpoint", Reason: noNASReason}
+			}
+		}
+		if !m.EnvironmentSourceConfigured {
+			missingRelativeSource := func(recipe EnvironmentRecipe) bool {
+				return recipe.BinaryRelative != "" && !slices.Contains(m.Environments, recipe.Key)
+			}
+			missing := missingRelativeSource(j.EnvironmentRecipes[m.GPU]) ||
+				slices.ContainsFunc(extensionEnvironmentRecipes(j, m), missingRelativeSource)
+			for _, recipes := range j.SidecarEnvironmentRecipes {
+				missing = missing || missingRelativeSource(recipes[m.GPU])
+			}
+			if missing {
+				return UnavailableRoot{Root: "environment-source", Reason: noNASReason}
+			}
+		}
 	}
 	var pending UnavailableRoot
 	for _, root := range m.UnavailableRoots {
@@ -226,6 +254,9 @@ func storageRootReasonForModel(j *Job, m *Machine, model Model, recipe *Environm
 	copy := *m
 	copy.UnavailableRoots = nil
 	localModel := !model.DirectNAS && (model.FileStore || slices.Contains(m.CachedModels, model.Name) || slices.Contains(m.Models, model.Name))
+	if m.NoNAS && !m.ModelSourceConfigured && !localModel && (model.DirectNAS || !filepath.IsAbs(model.Path)) {
+		return (UnavailableRoot{Root: "model", Reason: noNASReason}).description()
+	}
 	for _, root := range m.UnavailableRoots {
 		if root.Root == "model" && localModel && len(j.Spec.ModelSnapshots) == 0 {
 			continue
@@ -245,6 +276,9 @@ func storageRootReasonForModel(j *Job, m *Machine, model Model, recipe *Environm
 	if recipe != nil {
 		key = recipe.Key
 		needsSource = needsSource || recipe.Binary != "" || recipe.BinaryRelative != ""
+	}
+	if m.NoNAS && !m.EnvironmentSourceConfigured && needsSource && !slices.Contains(m.Environments, key) {
+		return (UnavailableRoot{Root: "environment-source", Reason: noNASReason}).description()
 	}
 	for _, root := range copy.UnavailableRoots {
 		if root.Root == "environment" || root.Root == "environment-source" && needsSource && !slices.Contains(m.Environments, key) {

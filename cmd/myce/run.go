@@ -253,7 +253,10 @@ func runClient(config, joining, address, token string) (myce.Client, error) {
 
 // Retain only private authority references for detached observers, never credentials.
 // Both foreground and detached clients resolve through this same implementation.
-type runAuthority struct{ Config, Joining string }
+type runAuthority struct {
+	Config, Joining string
+	workerName      string
+}
 
 func (authority *runAuthority) client(address, token string) (myce.Client, error) {
 	client, err := authority.resolve(address, token)
@@ -340,6 +343,9 @@ func (authority *runAuthority) resolve(address, token string) (myce.Client, erro
 			c, err := myce.ReadServiceConfig(path)
 			if err == nil {
 				saved = c
+				if c.Role == "worker" {
+					authority.workerName = c.Name
+				}
 				authority.Config, err = filepath.Abs(path)
 				if err != nil {
 					return myce.Client{}, err

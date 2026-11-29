@@ -283,7 +283,7 @@ func TestInstallWorkerDeploymentFlags(t *testing.T) {
 	saved := os.Stdout
 	os.Stdout = out
 	defer func() { os.Stdout = saved; out.Close() }()
-	args := []string{"install", "worker", "--nas", home, "--dry-run", "--name", "b70-gpu1", "--host-id", "b70", "--device", "1", "--gpu", "xpu", "--memory-mode", "fixed", "--memory-gb", "16", "--reserve-memory-gb", "2", "--reserve-host-memory-gb", "4", "--host-memory-budget-gb", "5", "--memory-ceiling-slack-gb", "0", "--memory-swap-max-bytes", "0", "--state-dir", home + "/spool", "--checkpoint-root", home + "/cp", "--model-root", home + "/models", "--environment-root", home + "/envs", "--model-cache", home + "/mc", "--model-cache-bytes", "1111", "--environment-cache", home + "/ec", "--environment-cache-bytes", "2222", "--heartbeat", "2s", "--log-retention", "24h", "--require-memory-ceilings", "--require-mounted-nas=false"}
+	args := []string{"install", "worker", "--nas", home, "--dry-run", "--name", "fixture-gpu1", "--host-id", "fixture-host", "--device", "1", "--gpu", "xpu", "--reserve-memory-gb", "2", "--reserve-host-memory-gb", "4", "--host-memory-budget-gb", "5", "--memory-swap-max-bytes", "0", "--state-dir", home + "/spool", "--checkpoint-root", home + "/cp", "--model-root", home + "/models", "--environment-root", home + "/envs", "--model-cache", home + "/mc", "--model-cache-bytes", "1111", "--environment-cache", home + "/ec", "--environment-cache-bytes", "2222", "--heartbeat", "2s", "--log-retention", "24h", "--require-mounted-nas=false"}
 	args = append(args, "--queue", "http://queue.example:7331", "--model-listen", ":7332", "--model-advertise", "http://localhost:7332")
 	probe := integratedPCIFixture(myce.MachineProbe{OS: "linux", Arch: "amd64",
 		CommandEnv: func(_ context.Context, _ map[string]string, name string, _ ...string) ([]byte, error) {
@@ -323,7 +323,7 @@ func TestInstallWorkerDeploymentFlags(t *testing.T) {
 			t.Errorf("dry run missing %q", want)
 		}
 	}
-	for _, want := range []string{"b70-gpu1", "--host-id", `"b70"`, "myce-worker.service", "--device", `"1"`, "--gpu", `"xpu"`, "--memory-mode", `"fixed"`, "--memory-gb", `"16"`, "--reserve-memory-gb", `"2"`, "--reserve-host-memory-gb", `"4"`, "--host-memory-budget-gb", `"5"`, "--memory-ceiling-slack-gb", `"0"`, "--memory-swap-max-bytes", "--state-dir", home + "/spool", "--checkpoint-root", home + "/cp", "--model-root", home + "/models", "--environment-root", home + "/envs", "--model-cache", home + "/mc", "--model-cache-bytes", "1111", "--environment-cache", home + "/ec", "--environment-cache-bytes", "2222", "--heartbeat", "2s", "--log-retention", "24h0m0s", "--require-memory-ceilings", "RestartPreventExitStatus=78"} {
+	for _, want := range []string{"fixture-gpu1", "--host-id", `"fixture-host"`, "myce-worker.service", "--device", `"1"`, "--gpu", `"xpu"`, "--memory-mode", `"fixed"`, "--memory-gb", `"16"`, "--reserve-memory-gb", `"2"`, "--reserve-host-memory-gb", `"4"`, "--host-memory-budget-gb", `"5"`, "--memory-ceiling-slack-gb", `"0"`, "--memory-swap-max-bytes", "--state-dir", home + "/spool", "--checkpoint-root", home + "/cp", "--model-root", home + "/models", "--environment-root", home + "/envs", "--model-cache", home + "/mc", "--model-cache-bytes", "1111", "--environment-cache", home + "/ec", "--environment-cache-bytes", "2222", "--heartbeat", "2s", "--log-retention", "24h0m0s"} {
 		if !strings.Contains(string(b), want) {
 			t.Errorf("missing %q", want)
 		}

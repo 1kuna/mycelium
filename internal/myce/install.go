@@ -39,6 +39,9 @@ type MachineProbe struct {
 	OS, Arch  string
 	Info      func(string) // Optional informational diagnostics; never inventory output.
 	Command   func(context.Context, string, ...string) ([]byte, error)
+	// ChassisCommand is the macOS battery and model inventory reader.
+	ChassisCommand func(context.Context, string, ...string) ([]byte, error)
+
 	// CommandEnv runs a probe with per-process overrides; nil keeps injected Command fixtures.
 	CommandEnv func(context.Context, map[string]string, string, ...string) ([]byte, error)
 	Glob       func(string) ([]string, error)
@@ -109,7 +112,9 @@ func LocalMachineProbe() MachineProbe {
 		}
 		return stdout.Bytes(), err
 	}
-	return MachineProbe{infoState: &localProbeInfo, XeActivity: nativeXeActivity, XeFreeMemory: nativeXeFreeMemory, Info: func(line string) { fmt.Fprintln(os.Stderr, line) }, OS: runtime.GOOS, Arch: runtime.GOARCH, Files: guardedProbeFS{os.DirFS("/")}, CommandEnv: run, Command: func(ctx context.Context, n string, args ...string) ([]byte, error) {
+	return MachineProbe{infoState: &localProbeInfo, XeActivity: nativeXeActivity, XeFreeMemory: nativeXeFreeMemory, Info: func(line string) { fmt.Fprintln(os.Stderr, line) }, OS: runtime.GOOS, Arch: runtime.GOARCH, Files: guardedProbeFS{os.DirFS("/")}, CommandEnv: run, ChassisCommand: func(ctx context.Context, name string, args ...string) ([]byte, error) {
+		return run(ctx, nil, name, args...)
+	}, Command: func(ctx context.Context, n string, args ...string) ([]byte, error) {
 		return run(ctx, nil, n, args...)
 	}}
 }
@@ -951,10 +956,12 @@ func Doctor(ctx context.Context, c ServiceConfig, p DoctorProbe) []DoctorCheck {
 			add("GPU visible", e, d.Platform)
 		}
 	}
-	if p.NAS == nil {
-		add("NAS mounted and writable", errors.New("NAS probe missing"), "")
-	} else {
-		add("NAS mounted and writable", p.NAS(ctx, c.NAS), c.NAS)
+	if c.NAS != "" {
+		if p.NAS == nil {
+			add("NAS mounted and writable", errors.New("NAS probe missing"), "")
+		} else {
+			add("NAS mounted and writable", p.NAS(ctx, c.NAS), c.NAS)
+		}
 	}
 	if p.Queue == nil {
 		add("queue reachable", errors.New("queue probe missing"), "")

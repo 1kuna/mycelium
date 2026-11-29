@@ -135,10 +135,22 @@ func TestJoinCLIUsesDetectedOrExplicitGPU(t *testing.T) {
 	}
 }
 
-func TestJoinRejectsConflictingChassisDeclarations(t *testing.T) {
-	err := run([]string{"join", "--desktop", "--laptop"})
-	if err == nil || !strings.Contains(err.Error(), "--desktop and --laptop are mutually exclusive") {
-		t.Fatal(err)
+func TestJoinRejectsRetiredAndUnrelatedFlags(t *testing.T) {
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"join", "--laptop"}, "detects battery and chassis"},
+		{[]string{"join", "--memory-gb", "8"}, "measures available CPU and memory"},
+		{[]string{"join", "--curve-max-concurrency", "2"}, "placement learns from accepted job runs"},
+		{[]string{"join", "--db", "db"}, "flag provided but not defined: -db"},
+		{[]string{"leave", "--gpu", "metal"}, "flag provided but not defined: -gpu"},
+		{[]string{"uninstall", "--gpu", "metal"}, "flag provided but not defined: -gpu"},
+		{[]string{"install", "worker", "--desktop"}, "detects battery and chassis"},
+	} {
+		if err := run(tc.args); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%v: %v", tc.args, err)
+		}
 	}
 }
 

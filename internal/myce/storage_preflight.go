@@ -189,6 +189,9 @@ type installStorageReceipt struct {
 }
 
 func prepareInstallStorage(ctx context.Context, c ServiceConfig, command func(context.Context, string, ...string) ([]byte, error), mode installStorageMode, fs *onboardingStorageFS) (*StoragePreflightFailure, error) {
+	if c.Role == "worker" && c.NAS == "" {
+		return nil, ctx.Err()
+	}
 	var err error
 	if fs != nil {
 		err = prepareInstallNASFS(ctx, c, command, mode, *fs, true)
