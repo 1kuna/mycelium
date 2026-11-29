@@ -94,7 +94,7 @@ func (w Worker) checkin(ctx context.Context, c Checkin) (Reply, error) {
 		err = w.Client.Call(ctx, "POST", "/api/workers/checkin", c, &reply)
 	}
 	if err != nil {
-		if w.Client.joining != nil && joiningConnectionLost(ctx, err) {
+		if w.Client.joining != nil && !w.Client.joining.fixed && joiningConnectionLost(ctx, err) {
 			return Reply{}, &checkinConnectionLost{err}
 		}
 		var he *HTTPError

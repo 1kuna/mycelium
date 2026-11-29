@@ -19,7 +19,13 @@ type queueEndpoints struct {
 type joiningEndpoints struct {
 	invitation Invitation
 	discovery  Discovery
+	path       string
+	fixed      bool
 	origin     atomic.Value // Verified HTTPS origin, stored as a string.
+
+	// The worker check-in loop owns the durable route and its write error.
+	saved      string
+	saveFailed bool
 }
 
 // Snapshot the current origin for an entire HTTP operation, including both

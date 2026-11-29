@@ -614,9 +614,10 @@ An unavailable queue cannot authorize a new payload.
 
 A worker using a joining file rediscovers the queue after consecutive check-in
 connection failures. It keeps its running attempts and verifies the invitation's
-certificate pin and credential before switching to a reachable member. The saved
-joining address remains the fallback and anchors the existing local state. An
-explicit `myce join --queue` selects a fixed endpoint.
+certificate pin and credential before switching to a reachable member. The last
+successful check-in address stays available alongside discovery at startup and
+during reconnects. The original joining address still identifies local attempt
+state. An explicit `myce join --queue` selects a fixed endpoint for that run.
 
 ## Uninstall without deleting data
 
