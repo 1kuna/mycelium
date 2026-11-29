@@ -198,7 +198,7 @@ func (q *Queue) queuedCapacityStatus(j *Job, scans ...*placementScan) (waiting, 
 		}
 		room.FreeCPUCores, room.CPUInUseCores = room.EffectiveCPUCores, 0
 		for _, c := range q.memoryCandidates(j, m) {
-			if !fitsResources(c, &room, room.TotalMemoryGB) {
+			if !q.fitsResources(c, &room, room.TotalMemoryGB) {
 				continue
 			}
 			if drained || !hostFits(m, c.Spec.Needs.MemoryGB, c.Spec.Needs.HostMemoryGB) || !cpuFits(c, m) || !q.batchSlotFree(m, c) || m.FreeMemoryGB < c.Spec.Needs.MemoryGB || !q.poolCustodyAllows(c, m) || q.workerRAMGate(c, m) != nil {

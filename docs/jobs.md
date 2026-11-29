@@ -256,6 +256,9 @@ The fields an agent states up front:
 | `needs.cpu_cores` | Default one | Runtime thread count for the attempt and its sidecars. The queue uses comparable measured demand for CPU admission when available. Omit GPU selectors for CPU-only work. |
 | `needs.memory_gb` | Omit for automatic sizing | Starting estimate in GiB for CPU RAM or GPU memory |
 | `needs.host_memory_gb` | Omit for automatic sizing | Starting estimate in GiB for additional GPU host RAM |
+| `needs.min_host_memory_gb` | No hard minimum | Required host RAM in GiB, even when comparable runs use less |
+| `needs.min_device_memory_gb` | No hard minimum | Required accelerator memory in GiB, included in the RAM pool on unified targets |
+| `needs.min_cpu_cores` | No hard minimum | Required logical CPU cores even when comparable CPU use is lower |
 | `needs.memory` | Omitted uses the same estimator | `auto` uses available evidence, with authored figures as starting hints |
 | `needs.platform` | GPU work: required; CPU input: omitted or `cpu` | `[cuda]` shorthand, `{required: [cuda, xpu]}`, `{preferred: [metal]}`, or `any` / `{any: true}`; exactly one mode |
 | `needs.model` | Absent | Batch affinity hint; does not load a model |

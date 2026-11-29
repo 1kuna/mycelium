@@ -358,7 +358,7 @@ func (q *Queue) findStartEligibleHosts(j *Job) []string {
 		if memory == 0 {
 			memory = j.Spec.Needs.MemoryGB
 		}
-		if !fitsWithoutHostMemory(j, m, memory) {
+		if !q.fitsWithoutHostMemory(j, m, memory) {
 			continue
 		}
 		if host := hostID(m); !slices.Contains(hosts, host) {

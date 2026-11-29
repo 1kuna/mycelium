@@ -228,7 +228,7 @@ func (q *Queue) nativeQualificationRefusal(candidate *Job, m *Machine) string {
 	probe := nativeQualificationProbe(candidate)
 	check := q.memoryCandidate(&probe, m)
 	var fit targetFit
-	fitsResourcesChecked(check, m, m.TotalMemoryGB, &fit)
+	q.fitsResourcesChecked(check, m, m.TotalMemoryGB, &fit)
 	failure := hostFitFailure(m, check.Spec.Needs.MemoryGB, check.Spec.Needs.HostMemoryGB)
 	fit.check(failure == "", failure)
 	if fit.first != "" {
@@ -407,7 +407,7 @@ func (q *Queue) evaluateTargetsMemory(j *Job, sizeMemory bool, visit func(fit ta
 				}
 				fit := targetFit{key: targetKey(&copy)}
 				fit.check(q.variantParityReason(candidate, &copy) == "", "production parity")
-				fitsResourcesChecked(candidate, &copy, copy.TotalMemoryGB, &fit)
+				q.fitsResourcesChecked(candidate, &copy, copy.TotalMemoryGB, &fit)
 				hostFailure := hostFitFailure(&copy, candidate.Spec.Needs.MemoryGB, candidate.Spec.Needs.HostMemoryGB)
 				fit.check(hostFailure == "", hostFailure)
 				fit.shortfall = resourceShortfall(hostNeed(&copy, candidate.Spec.Needs.MemoryGB, candidate.Spec.Needs.HostMemoryGB), copy.FreeHostMemoryGB) + resourceShortfall(candidate.Spec.Needs.MemoryGB, copy.TotalMemoryGB) + resourceShortfall(float64(jobCPUCharge(candidate, &copy)), float64(copy.EffectiveCPUCores))

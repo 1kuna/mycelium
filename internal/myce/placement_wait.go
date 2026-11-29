@@ -43,7 +43,7 @@ func (q *Queue) targetWait(j *Job, scans ...*placementScan) *Hold {
 				poolFailure = q.poolCapacityFailure(candidate, m)
 			}
 			var fit targetFit
-			fitsResourcesChecked(candidate, &capacity, capacity.TotalMemoryGB, &fit)
+			q.fitsResourcesChecked(candidate, &capacity, capacity.TotalMemoryGB, &fit)
 			unrelated := false
 			for _, dimension := range fit.failed {
 				switch dimension {

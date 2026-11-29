@@ -32,7 +32,7 @@ func TestFixedAcceleratorMemorySizesUnprobedDevice(t *testing.T) {
 	j := &Job{Spec: Spec{Project: "p", Priority: "production", AllowedMachines: []string{"w"}}}
 	j.Spec.Needs.MemoryGB = 1
 	j.Spec.Needs.Platform = Platform{Required: []string{"xpu"}}
-	if !fitsWithoutHostMemory(j, &m, m.TotalMemoryGB) {
+	if !(*Queue)(nil).fitsWithoutHostMemory(j, &m, m.TotalMemoryGB) {
 		t.Fatal("pinned xpu job must structurally fit the fixed-budget worker")
 	}
 }

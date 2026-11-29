@@ -114,7 +114,7 @@ func (q *Queue) hostRetryStorageWait(j *Job) *Hold {
 		if rootReason != "" {
 			candidate.DiskVolumes = diskCapacityVolumes(m.DiskVolumes)
 		}
-		if !fits(j, &candidate, max(m.TotalMemoryGB, m.FreeMemoryGB)) {
+		if !q.fits(j, &candidate, max(m.TotalMemoryGB, m.FreeMemoryGB)) {
 			continue
 		}
 		reason := q.sharedHostBackoffReason(j, m)

@@ -60,7 +60,7 @@ func profileCommand(args []string, out, errOut io.Writer) error {
 		"source":      profileSource{Git: *source},
 		"targets":     []myce.ExecutionTarget{{OS: parts[0], Arch: parts[1], Platform: "cpu"}},
 		"environment": *environment,
-		"needs":       map[string]any{"cpu_cores": 1, "memory": "auto", "platform": "cpu"},
+		"needs":       map[string]any{"platform": "cpu"},
 		"run":         map[string]any{"command": []string{"sh", "-ec", script, "myce-profile"}, "env": map[string]string{"GOMAXPROCS": "1", "GOFLAGS": "-p=1", "OMP_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1", "POLARS_MAX_THREADS": "1"}},
 		"outputs":     map[string]string{marker: "results"},
 		"check":       []string{"grep", "-qx", "passed", marker},

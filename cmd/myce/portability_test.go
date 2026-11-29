@@ -202,7 +202,7 @@ func TestPortabilityCLIAdapterReadOnly(t *testing.T) {
 		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
 			t.Error(err)
 		}
-		if request.Spec == nil || request.Spec.Needs.CPUCores != 1 || request.Recipe != nil || request.RequirementReasons["backend:cpu"] == "" {
+		if request.Spec == nil || request.Spec.Needs.CPUCores != 0 || request.Recipe != nil || request.RequirementReasons["backend:cpu"] == "" {
 			t.Errorf("metadata: %+v", request)
 		}
 		json.NewEncoder(w).Encode(myce.PortabilityReport{Inventory: "unknown", Targets: []myce.PortabilityTarget{}, Requirements: []myce.PortabilityRequirement{}, Notes: []string{"read-only"}})

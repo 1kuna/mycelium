@@ -291,7 +291,7 @@ func (q *Queue) environmentFailureWaitingReason(j *Job, machines map[string]*Mac
 		capacity := q.qualificationCapacity(m)
 		compatible := false
 		for _, candidate := range q.memoryCandidates(j, m) {
-			if hostFits(&capacity, candidate.Spec.Needs.MemoryGB, candidate.Spec.Needs.HostMemoryGB) && fitsResources(candidate, &capacity, capacity.TotalMemoryGB) {
+			if hostFits(&capacity, candidate.Spec.Needs.MemoryGB, candidate.Spec.Needs.HostMemoryGB) && q.fitsResources(candidate, &capacity, capacity.TotalMemoryGB) {
 				compatible = true
 				break
 			}

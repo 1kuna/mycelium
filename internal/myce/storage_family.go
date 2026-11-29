@@ -1,5 +1,7 @@
 package myce
 
+import "strings"
+
 // An entry that runs once per item rarely repeats an exact StorageKey: each
 // item has its own inputs, args and often a newer source. Its runs share a
 // family instead: the same project, entry/profile or program name, workload
@@ -23,11 +25,17 @@ func (q *Queue) hasStorageProgram(j *Job) bool {
 			c.storagePrograms[p.Key.Program] = true
 		}
 	}
-	program := j.Spec.workType()
-	if !j.Spec.extensionJob() {
-		program = "profile:" + j.Spec.Name
+	return c.storagePrograms[storageProgram(j.Spec)]
+}
+
+func storageProgram(s Spec) string {
+	if s.extensionJob() {
+		return s.workType()
 	}
-	return c.storagePrograms[program]
+	if _, ok := s.Files[".myce-source.tar"]; ok {
+		return "profile:" + s.Name
+	}
+	return "command:" + s.Name
 }
 
 func storageFamily(project string, k StorageKey) string {
@@ -60,6 +68,9 @@ func (q *Queue) learnedStorage(j *Job, key *StorageKey) (StorageObservation, str
 	exact, ok := q.s.StorageObservations[identityHash(key)]
 	if ok && exact.Managed.Samples > 0 && !now.Before(exact.RecordedAt) {
 		return exact, "exact", true
+	}
+	if strings.HasPrefix(key.Program, "command:") {
+		return StorageObservation{}, "", false
 	}
 	var family StorageObservation
 	for _, p := range q.storageFamilyMembers(storageFamily(j.Spec.Project, *key)) {

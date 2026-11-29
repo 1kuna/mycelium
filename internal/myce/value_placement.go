@@ -394,7 +394,7 @@ func (q *Queue) immediateProjectionFits(j *Job, m *Machine, scan *placementScan)
 		q.admissionGate(j, m, !q.preparationActive(m), predicatePreparationActive) &&
 		q.admissionGate(j, m, !q.preparationStopping(m), predicatePreparationStopping) &&
 		q.admissionGate(j, m, q.calls[j.ID] == nil, predicateModelCall) &&
-		q.admissionGate(j, m, fits(j, m, m.FreeMemoryGB), predicateResources)
+		q.admissionGate(j, m, q.fits(j, m, m.FreeMemoryGB), predicateResources)
 }
 
 // Immediate capacity wins over an unready host's value or identity. Keep the

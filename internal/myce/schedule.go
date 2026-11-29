@@ -7,24 +7,24 @@ import (
 	"time"
 )
 
-func fits(j *Job, m *Machine, memory float64) bool {
+func (q *Queue) fits(j *Job, m *Machine, memory float64) bool {
 	for _, candidate := range extensionJobs(j, m, true) {
-		if hostFits(m, candidate.Spec.Needs.MemoryGB, candidate.Spec.Needs.HostMemoryGB) && fitsResources(candidate, m, memory) {
+		if hostFits(m, candidate.Spec.Needs.MemoryGB, candidate.Spec.Needs.HostMemoryGB) && q.fitsResources(candidate, m, memory) {
 			return true
 		}
 	}
 	return false
 }
-func fitsWithoutHostMemory(j *Job, m *Machine, memory float64) bool {
+func (q *Queue) fitsWithoutHostMemory(j *Job, m *Machine, memory float64) bool {
 	for _, candidate := range extensionJobs(j, m, true) {
-		if fitsResources(candidate, m, memory) {
+		if q.fitsResources(candidate, m, memory) {
 			return true
 		}
 	}
 	return false
 }
-func fitsResources(j *Job, m *Machine, memory float64) bool {
-	return fitsResourcesChecked(j, m, memory, nil)
+func (q *Queue) fitsResources(j *Job, m *Machine, memory float64) bool {
+	return q.fitsResourcesChecked(j, m, memory, nil)
 }
 
 // Memory sizing changes only the memory vector/envelope. These structural
@@ -36,10 +36,10 @@ func memorySizingTargetFits(j *Job, m *Machine) bool {
 
 // A nil report retains short-circuit dispatch/launch evaluation. Qualification
 // collects failures from these very same checks, without a second fit path.
-func fitsResourcesChecked(j *Job, m *Machine, memory float64, report *targetFit) bool {
+func (q *Queue) fitsResourcesChecked(j *Job, m *Machine, memory float64, report *targetFit) bool {
 	return report.check(sharedHostJobFits(j, m), "shared host profile") &&
 		report.check(sharedInputCacheReason(j.Spec, m, j.State != "queued") == "", "shared input cache") &&
-		report.check(diskHeadroomReason(j, m) == "", "disk headroom") &&
+		report.check(q.diskHeadroomReason(j, m) == "", "disk headroom") &&
 		fitsTargetResourcesChecked(j, m, memory, report)
 }
 
@@ -136,7 +136,7 @@ func beforeWithinTier(a, b *Job, m *Machine) bool {
 }
 
 // The generic wait, when no specific mechanism holds the job.
-func waitingHold(j *Job, machines map[string]*Machine, jobs map[string]*Job) *Hold {
+func (q *Queue) waitingHold(j *Job, machines map[string]*Machine, jobs map[string]*Job) *Hold {
 	if h := sharedInputWait(j, machines); h != nil {
 		return h
 	}
@@ -156,7 +156,7 @@ func waitingHold(j *Job, machines map[string]*Machine, jobs map[string]*Job) *Ho
 				memory += r.Spec.Needs.MemoryGB
 			}
 		}
-		if fits(j, m, memory) {
+		if q.fits(j, m, memory) {
 			if memory == m.FreeMemoryGB {
 				if !environmentReady(j, m) {
 					return newHold("unprepared", environmentWaitingReason(j, m))
@@ -170,8 +170,8 @@ func waitingHold(j *Job, machines map[string]*Machine, jobs map[string]*Job) *Ho
 	for _, m := range machines {
 		copy := *m
 		copy.DiskVolumes = nil
-		if fits(j, &copy, max(m.TotalMemoryGB, m.FreeMemoryGB)) {
-			if reason := diskHeadroomReason(j, m); reason != "" {
+		if q.fits(j, &copy, max(m.TotalMemoryGB, m.FreeMemoryGB)) {
+			if reason := q.diskHeadroomReason(j, m); reason != "" {
 				diskReasons = append(diskReasons, reason)
 			} else {
 				diskReasons = nil
@@ -256,7 +256,7 @@ func (q *Queue) noFitDetail(j *Job, idle bool) string {
 				continue
 			}
 			n := candidate.Spec.Needs
-			resourceFit := fitsResources(candidate, &copy, max(m.TotalMemoryGB, m.FreeMemoryGB))
+			resourceFit := q.fitsResources(candidate, &copy, max(m.TotalMemoryGB, m.FreeMemoryGB))
 			if n.Memory == "auto" {
 				pools := memoryPools(candidate)
 				var needs []string
@@ -414,7 +414,7 @@ func (q *Queue) preparationWaitingReason(j *Job, machines map[string]*Machine) s
 		}
 		fit := false
 		for _, candidate := range q.memoryCandidates(j, &copy) {
-			fit = fit || fits(candidate, &copy, copy.FreeMemoryGB)
+			fit = fit || q.fits(candidate, &copy, copy.FreeMemoryGB)
 		}
 		if !fit {
 			continue

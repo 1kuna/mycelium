@@ -1946,6 +1946,9 @@
         "input_bytes": {
           "type": "integer"
         },
+        "min_scratch_bytes": {
+          "type": "integer"
+        },
         "output_bytes": {
           "type": "integer"
         },
@@ -4144,6 +4147,10 @@
           "type": "integer",
           "x-contract": "stable"
         },
+        "payload_disk_wait": {
+          "$ref": "#/$defs/payloadDiskWait",
+          "x-contract": "diagnostic"
+        },
         "pending_output_refs": {
           "$ref": "#/$defs/FileManifest",
           "x-contract": "diagnostic"
@@ -4779,6 +4786,9 @@
         "scratch_bytes": {
           "type": "integer"
         },
+        "scratch_charge_bytes": {
+          "type": "integer"
+        },
         "source": {
           "type": "string"
         },
@@ -5166,6 +5176,9 @@
           "type": "number"
         },
         "limit_gb": {
+          "type": "number"
+        },
+        "minimum_gb": {
           "type": "number"
         },
         "ram": {
@@ -6393,6 +6406,15 @@
           "type": "string"
         },
         "memory_gb": {
+          "type": "number"
+        },
+        "min_cpu_cores": {
+          "type": "integer"
+        },
+        "min_device_memory_gb": {
+          "type": "number"
+        },
+        "min_host_memory_gb": {
           "type": "number"
         },
         "model": {
@@ -8077,6 +8099,41 @@
         "peak_gb",
         "owners_gb",
         "owners_peak_gb"
+      ],
+      "type": "object"
+    },
+    "payloadDiskWait": {
+      "properties": {
+        "allocation_unit": {
+          "type": "integer"
+        },
+        "free_bytes": {
+          "type": "integer"
+        },
+        "sampled_at": {
+          "format": "date-time",
+          "type": "string"
+        },
+        "scratch": {
+          "type": "integer"
+        },
+        "session": {
+          "type": "string"
+        },
+        "total_bytes": {
+          "type": "integer"
+        },
+        "volume": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "volume",
+        "free_bytes",
+        "total_bytes",
+        "allocation_unit",
+        "session",
+        "sampled_at"
       ],
       "type": "object"
     },

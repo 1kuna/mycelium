@@ -112,6 +112,7 @@ func (q *Queue) cpuDemandFor(j *Job, m *Machine) *JobCPUDemand {
 			} else {
 				admission.ChargeCores = max(admission.ChargeCores, measured)
 			}
+			admission.ChargeCores = max(admission.ChargeCores, j.Spec.Needs.MinCPUCores)
 			admission.Learned, admission.RecordedAt, admission.Samples = p.CPU, &p.RecordedAt, p.Samples
 		}
 	}

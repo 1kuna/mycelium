@@ -111,15 +111,15 @@ func (q *Queue) hostBackfillFences(scan *placementScan) map[string]*hostBackfill
 			}
 			projected := drains[key]
 			for _, candidate := range q.backfillCandidates(j, m, projected, resourceRoom(projected)) {
-				if !environmentReady(candidate, m) || q.capReasonFor(candidate, m) != "" || !fits(candidate, projected, projected.FreeMemoryGB) {
+				if !environmentReady(candidate, m) || q.capReasonFor(candidate, m) != "" || !q.fits(candidate, projected, projected.FreeMemoryGB) {
 					continue
 				}
-				ready := fits(candidate, m, m.FreeMemoryGB)
+				ready := q.fits(candidate, m, m.FreeMemoryGB)
 				if orders[key] == nil {
 					orders[key] = &candidateSet{q: q, scores: map[string]float64{}, actives: map[string]float64{}}
 				}
 				orders[key].jobs = append(orders[key].jobs, candidate)
-				bestReady := best != nil && fits(best.job, best.machine, best.machine.FreeMemoryGB)
+				bestReady := best != nil && q.fits(best.job, best.machine, best.machine.FreeMemoryGB)
 				if best == nil || ready && !bestReady || ready == bestReady && q.targetPlacementBetter(candidate, m, best.machine, scan) {
 					best = &hostBackfillDemand{job: candidate, machine: m, drain: drain}
 				}
@@ -128,7 +128,7 @@ func (q *Queue) hostBackfillFences(scan *placementScan) map[string]*hostBackfill
 		if best != nil {
 			if start != nil {
 				best.fleetProbe = true
-				best.probeReady = q.fleetProofFresh(best.machine.Fleet) && fits(best.job, best.machine, best.machine.FreeMemoryGB)
+				best.probeReady = q.fleetProofFresh(best.machine.Fleet) && q.fits(best.job, best.machine, best.machine.FreeMemoryGB)
 				probes[hostID(best.machine)] = best
 				continue
 			}
@@ -287,7 +287,7 @@ func (q *Queue) hostBackfillWaitingReason(j *Job, scan *placementScan) string {
 			continue
 		}
 		for _, candidate := range q.memoryCandidates(j, m) {
-			if !q.batchSlotFree(m, candidate) || !fits(candidate, m, m.FreeMemoryGB) {
+			if !q.batchSlotFree(m, candidate) || !q.fits(candidate, m, m.FreeMemoryGB) {
 				continue
 			}
 			// No fitting target means capacity accumulation cannot be this job's

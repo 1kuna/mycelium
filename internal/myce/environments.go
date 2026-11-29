@@ -614,7 +614,7 @@ func (q *Queue) environmentPlan(m *Machine) []EnvironmentRecipe {
 		return q.aheadPreparationPlan(m)
 	}
 	for _, other := range q.plannerMachines() {
-		if sameTarget(other, m) || !q.environmentPreparationAvailable(other) || !q.workerIdle(other, j) || !q.placementAllowed(j, other) || !fits(j, other, other.FreeMemoryGB) {
+		if sameTarget(other, m) || !q.environmentPreparationAvailable(other) || !q.workerIdle(other, j) || !q.placementAllowed(j, other) || !q.fits(j, other, other.FreeMemoryGB) {
 			continue
 		}
 		// workerIdle permits a shared started build. Preserve a strict
@@ -696,7 +696,7 @@ func (q *Queue) buildsAhead(j *Job, m *Machine) bool {
 			return false
 		}
 	}
-	return executionTargetMatches(j.Spec, m) && fitsWithoutHostMemory(j, m, m.TotalMemoryGB) && deviceAllowed(j, m) &&
+	return executionTargetMatches(j.Spec, m) && q.fitsWithoutHostMemory(j, m, m.TotalMemoryGB) && deviceAllowed(j, m) &&
 		q.reservationAllows(j, m) && q.structuralDemandPolicy(j, m) && q.productionAdmissionHold(j, m) == nil
 }
 

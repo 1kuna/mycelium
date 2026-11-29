@@ -303,3 +303,10 @@ func (e *memoryEvidence) estimateWithFloor(k memoryEvidenceKey, hint, confidence
 	}
 	return finish("unknown", 0, true)
 }
+
+// A hard admission minimum survives learned estimates. Keep the measurement
+// basis as evidence for the estimate above that minimum.
+func (p *memoryPoolEstimate) applyMinimum(gb float64) {
+	p.TypicalGB = max(p.TypicalGB, gb)
+	p.ChargeGB = max(p.ChargeGB, gb)
+}

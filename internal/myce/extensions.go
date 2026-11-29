@@ -164,8 +164,8 @@ func (e Extension) validate() error {
 	if !extensionName.MatchString(e.Name) || !extensionName.MatchString(e.Version) || e.Purpose == "" || len(e.Platforms) == 0 || len(e.Kinds)+len(e.ProgramTypes) == 0 || len(e.Run) == 0 || e.Run[0] == "" {
 		return errors.New("extension requires name, version, purpose, platforms, work types and run argv")
 	}
-	if !validMemoryValue(e.MemoryGB) || e.MemoryGB <= 0 || !validMemoryValue(e.HostMemoryGB) {
-		return errors.New("extension memory reservations must be finite; GPU memory must be positive")
+	if !validMemoryValue(e.MemoryGB) || !validMemoryValue(e.HostMemoryGB) {
+		return errors.New("extension memory hints must be finite and nonnegative")
 	}
 	for _, p := range e.Platforms {
 		if !validGPU(p) {
@@ -545,6 +545,9 @@ func extensionCandidates(j *Job, m *Machine, qualified, piece bool) ([]*Job, str
 				}
 			}
 			copy.Spec.Needs.Network = v.Needs.Network || j.Spec.Needs.Network
+			copy.Spec.Needs.MinCPUCores = max(v.Needs.MinCPUCores, j.Spec.Needs.MinCPUCores)
+			copy.Spec.Needs.MinHostMemoryGB = max(v.Needs.MinHostMemoryGB, j.Spec.Needs.MinHostMemoryGB)
+			copy.Spec.Needs.MinDeviceMemoryGB = max(v.Needs.MinDeviceMemoryGB, j.Spec.Needs.MinDeviceMemoryGB)
 			if j.Spec.Needs.Memory != "" {
 				copy.Spec.Needs.Memory = j.Spec.Needs.Memory
 			}

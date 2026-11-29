@@ -10,7 +10,7 @@ import (
 func (n ResourceNeeds) cpuOnly() bool {
 	return len(n.Platform.Required) == 1 && n.Platform.Required[0] == "cpu"
 }
-func (n ResourceNeeds) cores() int { return max(1, n.CPUCores) }
+func (n ResourceNeeds) cores() int { return max(1, n.CPUCores, n.MinCPUCores) }
 
 // Lower the convenient CPU input to the existing GPU/RAM reservation vector.
 // Stored CPU jobs have zero accelerator memory and an explicit cpu target;
@@ -46,10 +46,23 @@ func normalizeResources(s *Spec) error {
 	if n.CPUCores < 0 {
 		return reject("job_capacity_invalid", errors.New("needs.cpu_cores must be nonnegative (omitted defaults to one)"))
 	}
-	if n.CPUCores > 0 && !n.Platform.Any && len(n.Platform.Required)+len(n.Platform.Preferred) == 0 {
-		n.Platform = Platform{Required: []string{"cpu"}}
+	if !validMemoryValue(n.MinHostMemoryGB) || !validMemoryValue(n.MinDeviceMemoryGB) {
+		return reject("job_memory_invalid", errors.New("memory minimums must be finite and nonnegative"))
+	}
+	if n.MinCPUCores < 0 {
+		return reject("job_capacity_invalid", errors.New("needs.min_cpu_cores must be nonnegative"))
+	}
+	if !s.extensionJob() && !n.Platform.Any && len(n.Platform.Required)+len(n.Platform.Preferred) == 0 {
+		if n.GPU != nil || n.Model != "" || n.MinDeviceMemoryGB > 0 {
+			n.Platform = Platform{Any: true}
+		} else {
+			n.Platform = Platform{Required: []string{"cpu"}}
+		}
 	}
 	if n.cpuOnly() {
+		if n.MinDeviceMemoryGB > 0 {
+			return reject("job_memory_invalid", errors.New("CPU work cannot require device memory"))
+		}
 		if n.GPU != nil {
 			return reject("gpu_selector_invalid", errors.New("CPU work cannot select a GPU"))
 		}

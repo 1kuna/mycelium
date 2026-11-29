@@ -31,16 +31,31 @@ native output parity.
 
 ## Needs, targets and variants
 
-Describe needs and class. For a plain CPU spec or entry, set
-`needs.memory_gb` to host RAM in GiB (the queue normalizes it to
-`host_memory_gb`). You can also set `needs.host_memory_gb` directly. For GPU work, `needs.memory_gb` is device memory and
-`needs.host_memory_gb` is additional host RAM. Leaving memory unspecified
-allows automatic sizing. Typed figures seed Mycelium's estimate. It
-updates the charge as it learns from runs. Set `advanced.memory_limit_gb`
-only when the payload needs an explicit RAM cap. Extension jobs can also
-supply `advanced.size_hint`. To inspect target-specific admission, use
-`myce spec check --resolve FILE`. During `memory_wait`, keep the existing
-job and key. [Memory admission](https://github.com/1kuna/mycelium/blob/main/docs/reference/memory-mechanisms.md)
+Describe needs and class. Omit resource sizes by default. A plain command
+with no `needs` runs on CPU. An accelerator command names the platforms it can
+use. A first run uses the host's measured room and available evidence. Status
+shows the charge and its basis. Use `myce status JOB_ID --json` for comparable
+CPU demand, memory estimates and the scratch charge.
+
+Set a hard minimum only when the job genuinely requires the capacity. Record
+the reason beside the spec in `advanced.requirement_reasons`.
+
+```yaml
+needs:
+  min_host_memory_gb: 80
+advanced:
+  requirement_reasons:
+    min_host_memory_gb: "The in-memory index requires 80 GiB before serving its first request."
+```
+
+`needs.min_cpu_cores` and `needs.min_device_memory_gb` likewise keep a floor
+after learning. Device memory counts in the RAM pool on unified-memory hosts.
+For existing specs, `cpu_cores` is a runtime thread hint, and `memory_gb`,
+`host_memory_gb` and `advanced.size_hint` seed the estimates. On CPU,
+`memory_gb` is host RAM. On accelerators it is device memory, with
+`host_memory_gb` for the additional RAM. `advanced.memory_limit_gb` and member
+memory caps are upper limits. During `memory_wait`, keep the existing job and
+key. [Memory admission](https://github.com/1kuna/mycelium/blob/main/docs/reference/memory-mechanisms.md)
 
 A non-production entry without `targets` runs on any machine type its platform,
 lock and `needs.tools` fit. A first failure on a type the recipe never succeeded
@@ -65,33 +80,47 @@ baseline, and a failed check holds that extension. See the
 
 ### Disk needs
 
-A job placed on a host without room for its working files fails inside the job
-and wastes the placement. Disk admission charges each host volume for what the
-job writes there and holds the job until a host has that much free above its
-floor. Nothing has to be declared; these optional `advanced.disk` hints help the
-first runs of large work:
+Omit `advanced.disk` for ordinary work. The first run charges known writes
+such as staged inputs, verified copies and known environment builds. When
+scratch is unknown, the charge starts at one measured allocation block on the
+workspace volume. The worker checks physical free space while the command
+runs. At the protected local floor (about 40 GiB on large disks, scaled on
+smaller ones), it stops the command through normal process control. The queue
+retries when a host reports room beyond the observed scratch lower bound.
+A pressure stop does not teach the sizing model a successful peak.
 
-```yaml
-advanced:
-  disk:
-    scratch_bytes: 64424509440   # peak work dir + TMPDIR, outputs written there included
-    input_bytes: 10737418240     # only when input manifests carry no sizes
-    output_bytes: 2147483648     # only when output sizes are unknown
-    checkpoint_bytes: 1073741824 # declares checkpoint storage use, even without resumability
-```
+An exact repeat uses accepted allocated-block peaks and measured margin.
+Profiles that run once per item can learn from two or more accepted runs of
+their work family on the same target and environment. Those peaks replace
+the `scratch_bytes` hint, even if it was much larger. Kept input manifests,
+output sizes, checkpoint manifests and verified cache observations account for
+their own writes. A truly required scratch minimum goes in
+`advanced.disk.min_scratch_bytes`, with its reason next to the spec.
 
-After one accepted run, the measured work dir and `TMPDIR` peak for the same kind of
-work (program, source, configuration, input shape and machine type), plus its
-measured margin, replaces `scratch_bytes`. Work that runs once per item (new
-inputs or source each run) learns from its entry instead: after two accepted
-runs of the same project and name on that machine type, their peak plus the
-spread between items replaces `scratch_bytes`, and status shows storage basis
-`family`. A measured value always beats a hint.
-An environment that a host has not built yet is charged to that host's
-environment volume at the size another host reported for the same key. A job
-that fits nowhere right now waits with `disk_headroom` and a reason such as
-`disk: 60.0 GiB needed, 48.5 GiB free on HOST`. When no reporting host could
-hold it even with its disk empty, submission is refused with the same code.
+If no eligible host currently fits, `disk_headroom` lists the needed and free
+bytes and the basis of each charge. `storage_envelope.scratch_charge_bytes`
+and `storage_envelope.basis` show the assigned scratch charge and its source.
+
+### Resource sizing audit
+
+This is the pre-change behavior relevant to declaration-free submission.
+
+| Field | With no number on a first run | What was already measured |
+| --- | --- | --- |
+| `needs.memory_gb` on CPU, `needs.host_memory_gb` | Plain commands use auto sizing, from a local prior or available RAM when no related sample exists. An omitted plain-spec platform could fail validation when `cpu_cores` was also absent. | Memory v2 uses clean exact or family peaks. Warm estimates and retry floors depend on the target's memory evidence. |
+| `needs.memory_gb` on an accelerator | An unmeasured single-card run generally occupies a whole card. Unified-memory targets charge the joint RAM pool. Variants required a positive number or `memory: auto`. | Per-device learning needs attributable telemetry. A missing device sample keeps conservative occupancy. |
+| `needs.cpu_cores` | One core and a one-thread runtime hint. The CLI and generated profiles authored that default. | A complete comparable CPU average can replace the admission charge. Sampled process trees provide lower bounds. The thread hint stays authored. |
+| `advanced.disk.scratch_bytes` | Zero additional scratch, plus known writes such as staged data. Active payloads had no stop based on physical free space. | Accepted managed peaks by exact work or family. A second placement check still applied the old declaration and could strand a measured job. |
+| `advanced.disk.input_bytes` | Staged manifest sizes and known cache copies. Shared inputs and model snapshots have independent verified sizes. | Input and environment sizes come from verified files and built caches. Uncached environment size is unknown until a host reports a build. |
+| `advanced.disk.output_bytes` | Zero without a manifest or a hint. File-store and publication paths enforce their own capacity. | Accepted logical output and spool peaks were recorded, separately from scratch. |
+| `advanced.disk.checkpoint_bytes` | Zero until the worker has an accepted resume manifest or a hint. | Managed local checkpoint observations are measured. External checkpoint paths are outside that observation. |
+| `advanced.size_hint` and extension/variant sizing | No submitter hint uses the variant or legacy recipe and target policy. Before this change, extension registration required a device-memory declaration in legacy manifests. | Qualified targets use their measured RAM/device evidence where available. |
+| `advanced.memory_limit_gb`, `execution.main.memory_gb`, sidecar memory and `run.memory_gb` | No explicit upper limit. Host policy and existing containment still apply. | Peak measurements inform admission. They do not invent member caps. |
+| GPU count/device selectors and whole-card exclusivity | No physical pin. Choose a compatible device or group; CPU work needs neither. | Hardware inventory and qualified placement determine what fits. A physical pin and model identity are requirements rather than footprint estimates. |
+
+File manifest `size_bytes` describes verified content, not a requested
+reservation. A separately registered resident model describes a service with
+its own admission contract. A job calling that service can omit sizes.
 
 ## Source, keys and recovery
 

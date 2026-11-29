@@ -298,7 +298,7 @@ func (q *Queue) fleetStartAdmissionReason(m *Machine, j *Job) string {
 		copy.SharedHostReason = ""
 	}
 	var fit targetFit
-	fitsResourcesChecked(j, &copy, copy.FreeMemoryGB, &fit)
+	q.fitsResourcesChecked(j, &copy, copy.FreeMemoryGB, &fit)
 	for _, failed := range fit.failed {
 		if failed != "cores" || !m.cpuLedger || m.EffectiveCPUCores <= 0 || m.FreeCPUCores >= j.Spec.Needs.cores() {
 			return ""

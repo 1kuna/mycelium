@@ -239,7 +239,7 @@ func (q *Queue) variantAdmissionReasons(j *Job, m *Machine) []string {
 	var best []string
 	for _, candidate := range q.memoryCandidates(j, m) {
 		var fit targetFit
-		fitsResourcesChecked(candidate, m, m.FreeMemoryGB, &fit)
+		q.fitsResourcesChecked(candidate, m, m.FreeMemoryGB, &fit)
 		fit.check(hostFits(m, candidate.Spec.Needs.MemoryGB, candidate.Spec.Needs.HostMemoryGB), "host memory")
 		reasons := slices.Clone(fit.failed)
 		// These are fixed dimension names, not raw worker errors or recipe paths.
@@ -333,7 +333,7 @@ func (q *Queue) missingVariantAdvice(j *Job) []string {
 			capacity := q.qualificationCapacity(scarce)
 			fitsEmpty := false
 			for _, c := range extensionJobs(&copy, &capacity, true) {
-				fitsEmpty = fitsEmpty || fits(c, &capacity, capacity.TotalMemoryGB) && hostFits(&capacity, c.Spec.Needs.MemoryGB, c.Spec.Needs.HostMemoryGB)
+				fitsEmpty = fitsEmpty || q.fits(c, &capacity, capacity.TotalMemoryGB) && hostFits(&capacity, c.Spec.Needs.MemoryGB, c.Spec.Needs.HostMemoryGB)
 			}
 			if !fitsEmpty {
 				continue

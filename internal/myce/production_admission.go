@@ -213,7 +213,7 @@ func (q *Queue) productionAdmissionHold(j *Job, m *Machine) *Hold {
 		// Parity-held demand must not withhold another project's preparation.
 		eligible := false
 		for _, candidate := range extensionJobs(demand, m, true) {
-			if q.variantParityReason(candidate, m) == "" && fitsResources(candidate, m, m.TotalMemoryGB) {
+			if q.variantParityReason(candidate, m) == "" && q.fitsResources(candidate, m, m.TotalMemoryGB) {
 				eligible = true
 				break
 			}

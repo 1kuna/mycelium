@@ -196,7 +196,7 @@ func (q *Queue) deviceFaultRetryWaitingReason(j *Job, scans ...*placementScan) s
 		}
 		capacity := q.qualificationCapacity(m)
 		for _, candidate := range q.memoryCandidates(j, m) {
-			if !fits(candidate, &capacity, capacity.TotalMemoryGB) {
+			if !q.fits(candidate, &capacity, capacity.TotalMemoryGB) {
 				continue // An undersized card is not an alternative to a held group.
 			}
 			if !q.deviceFaultRetryBlocked(candidate, m) {

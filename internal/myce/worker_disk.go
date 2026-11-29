@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"syscall"
 	"time"
 
@@ -19,6 +20,8 @@ type DiskVolume struct {
 	Roots                 []string  `json:"roots"`
 	TotalBytes            uint64    `json:"total_bytes"`
 	FreeBytes             uint64    `json:"free_bytes"`
+	AllocationUnit        uint64    `json:"allocation_unit,omitempty"`
+	PayloadFloorBytes     uint64    `json:"payload_floor_bytes,omitempty"`
 	ChangeBytesPerHour    *float64  `json:"change_bytes_per_hour,omitempty"`
 	SampledAt             time.Time `json:"sampled_at" jsonschema:"description=Worker-clock sample timestamp; freshness uses reported age plus queue time since receipt."`
 	SampleIntervalSeconds float64   `json:"sample_interval_seconds,omitempty"`
@@ -179,7 +182,7 @@ func (w *Worker) sampleDisks(data, checkpoint string) []DiskVolume {
 		observation, err := state.sample(w.Clock, probe, root.name == "checkpoint" && networkCheckpoint, reportLag)
 		r := observation.reading
 		sampleInterval := max(interval, state.refreshAt.Sub(observation.at).Seconds())
-		v := DiskVolume{Roots: []string{root.name}, TotalBytes: r.TotalBytes, FreeBytes: r.FreeBytes, SampledAt: observation.at, SampleIntervalSeconds: sampleInterval}
+		v := DiskVolume{Roots: []string{root.name}, TotalBytes: r.TotalBytes, FreeBytes: r.FreeBytes, AllocationUnit: r.BlockBytes, SampledAt: observation.at, SampleIntervalSeconds: sampleInterval}
 		if !observation.at.IsZero() {
 			v.ID = diskVolumeID(hostID(&w.Machine), r.Volume)
 			v.AgeSeconds = max(0, w.Clock.Now().Sub(observation.at).Seconds())
@@ -227,6 +230,11 @@ func (w *Worker) sampleDisks(data, checkpoint string) []DiskVolume {
 			seen[v.ID] = len(out)
 		}
 		out = append(out, v)
+	}
+	for i := range out {
+		if out[i].TotalBytes > 0 && slices.Contains(out[i].Roots, "data") {
+			out[i].PayloadFloorBytes = cacheFreeFloor(out[i].TotalBytes)
+		}
 	}
 	sampler.previous = next
 	return out

@@ -2387,7 +2387,7 @@ func (q *Queue) complete(r Result, filesVerified bool, checkFailure NativeCheckF
 			q.pauseJob(j, JobPause{Reason: floor.Error(), CheckpointFloor: floor})
 			admissionRequeueOutcome(&outcome)
 		}
-	} else if cancelled(j) || j.State == "stopping" && (!r.Success || !plannedPriorityStop(j) || warmTail) && !oomFailure && !stageFailure && !diskFailure && !wallFailure && !wallTimeStopped(j) && !launchCapacityRefusal(r) && !poolPressure {
+	} else if cancelled(j) || j.State == "stopping" && (!r.Success || !plannedPriorityStop(j) || warmTail) && !oomFailure && !stageFailure && !diskFailure && !wallFailure && !wallTimeStopped(j) && !launchCapacityRefusal(r) && !poolPressure && !payloadDiskInterrupted(r) {
 		if cancelled(j) {
 			q.finishCancellation(j)
 		} else {
@@ -2398,6 +2398,16 @@ func (q *Queue) complete(r Result, filesVerified bool, checkFailure NativeCheckF
 		j.State, j.Reason = "failed", "execution failed: "+j.ExecutionCause.String()
 	} else if diskFailure {
 		j.State, j.Reason = "failed", "execution failed: "+j.ExecutionCause.String()
+	} else if payloadDiskInterrupted(r) {
+		q.recordPayloadDiskWait(j, r.PayloadDiskPressure, r.StoragePeak)
+		q.requeue(j, "requeued: measured payload disk pressure", false)
+		if j.State == "queued" {
+			if j.Starts > 0 {
+				j.Starts--
+				j.AdmissionRequeues++
+			}
+			admissionRequeueOutcome(&outcome)
+		}
 	} else if launchCapacityRefusal(r) {
 		q.waitLaunchCapacity(j, r)
 		if j.State == "queued" && j.Reason == memoryWaitReason {

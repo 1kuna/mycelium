@@ -330,7 +330,7 @@ func entryProduction(s myce.Spec) bool { return s.Class == "production" || s.Pri
 
 // An entry without needs is a one-core CPU command whose memory the queue learns.
 func defaultEntryNeeds() myce.ResourceNeeds {
-	return myce.ResourceNeeds{CPUCores: 1, Memory: "auto", Platform: myce.Platform{Required: []string{"cpu"}}}
+	return myce.ResourceNeeds{Platform: myce.Platform{Required: []string{"cpu"}}}
 }
 
 // Check argv occupies fixed positional parameters; the main argv and later CLI

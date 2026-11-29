@@ -100,21 +100,22 @@ type JobStorageEnvelope struct {
 	Key      *StorageKey         `json:"key,omitempty"`
 	Evidence *StorageObservation `json:"evidence,omitempty"`
 	Source   string              `json:"source"`
-	// Basis of the scratch figure admission used: exact, family, declared or manifest.
-	Basis           string  `json:"basis,omitempty"`
-	Samples         uint64  `json:"samples"`
-	OutputBytes     *uint64 `json:"output_bytes,omitempty"`
-	ScratchBytes    *uint64 `json:"scratch_bytes,omitempty"`
-	SpoolBytes      *uint64 `json:"spool_bytes,omitempty"`
-	CheckpointBytes *uint64 `json:"checkpoint_bytes,omitempty"`
-	MetadataBytes   *uint64 `json:"metadata_bytes,omitempty"`
-	ManagedBytes    *uint64 `json:"managed_bytes,omitempty"`
-	Files           *uint64 `json:"files,omitempty"`
-	InputBytes      uint64  `json:"input_bytes"`
-	PredictedNeed   *uint64 `json:"predicted_need,omitempty"`
-	Margin          uint64  `json:"margin"`
-	PositiveError   uint64  `json:"positive_error"`
-	Multiplier      float64 `json:"multiplier"`
+	// Basis of the scratch figure admission used.
+	ScratchChargeBytes *uint64 `json:"scratch_charge_bytes,omitempty"`
+	Basis              string  `json:"basis,omitempty"`
+	Samples            uint64  `json:"samples"`
+	OutputBytes        *uint64 `json:"output_bytes,omitempty"`
+	ScratchBytes       *uint64 `json:"scratch_bytes,omitempty"`
+	SpoolBytes         *uint64 `json:"spool_bytes,omitempty"`
+	CheckpointBytes    *uint64 `json:"checkpoint_bytes,omitempty"`
+	MetadataBytes      *uint64 `json:"metadata_bytes,omitempty"`
+	ManagedBytes       *uint64 `json:"managed_bytes,omitempty"`
+	Files              *uint64 `json:"files,omitempty"`
+	InputBytes         uint64  `json:"input_bytes"`
+	PredictedNeed      *uint64 `json:"predicted_need,omitempty"`
+	Margin             uint64  `json:"margin"`
+	PositiveError      uint64  `json:"positive_error"`
+	Multiplier         float64 `json:"multiplier"`
 	// #506/#507 install limits. A prediction is never an installed hard limit.
 	HardLimit   *uint64 `json:"hard_limit,omitempty"`
 	Enforcement string  `json:"enforcement"`
@@ -152,10 +153,11 @@ func (q *Queue) storageKey(j *Job, m *Machine) *StorageKey {
 		key.Environment = extensionEnvironmentIdentity(*e, m)
 	} else {
 		source, ok := s.Files[".myce-source.tar"]
-		if !ok || source.validate() != nil || s.Name == "" || s.Project == "" {
+		if s.Name == "" || s.Project == "" || ok && source.validate() != nil ||
+			!ok && (!plainCommandWork(s) || s.Run.Workdir != "") {
 			return nil
 		}
-		key.Program = "profile:" + s.Name
+		key.Program = storageProgram(s)
 		key.Environment = environmentKey(j, m)
 		key.Source = source.SHA256
 		run := s.Run
@@ -165,6 +167,11 @@ func (q *Queue) storageKey(j *Job, m *Machine) *StorageKey {
 			Environment Environment
 			Recipes     map[string]EnvironmentRecipe
 		}{run, s.Environment, j.EnvironmentRecipes})
+		if !ok {
+			// An inline name often identifies only its interpreter. Compare exact
+			// commands and verified inputs, without grouping unrelated scripts.
+			key.Source = identityHash(jobInputFiles(j))
+		}
 	}
 	// Program bytes must not be confused with similarly sized input data.
 	programSource := FileRef{}
@@ -211,10 +218,8 @@ func (q *Queue) storageEnvelope(j *Job, m *Machine) *JobStorageEnvelope {
 	if j.Spec.Disk != nil {
 		e.InputBytes = max(e.InputBytes, j.Spec.Disk.InputBytes)
 	}
-	e.Basis = "manifest"
-	if j.Spec.Disk != nil && j.Spec.Disk.ScratchBytes > 0 {
-		e.Basis = "declared"
-	}
+	work := q.diskWork(j, m)
+	e.Basis, e.ScratchChargeBytes = work.scratchSource, storageValue(work.scratch)
 	if e.Key != nil {
 		if point, ok := q.s.StorageObservations[identityHash(e.Key)]; ok {
 			e.Evidence = &point
@@ -226,7 +231,7 @@ func (q *Queue) storageEnvelope(j *Job, m *Machine) *JobStorageEnvelope {
 			}
 		}
 		if point, basis, ok := q.learnedStorage(j, e.Key); ok {
-			e.Source, e.Samples, e.Basis = "accepted managed storage peaks", point.Managed.Samples, basis
+			e.Source, e.Samples = "accepted managed storage peaks", point.Managed.Samples
 			if basis == "family" {
 				// Other items' staged inputs say nothing about this item's.
 				e.Source = "accepted family storage peaks + measured spread"
@@ -268,7 +273,7 @@ func storageLearningReason(sample *eligibleStorageSample, reason string, j *Job,
 	if sample.storageKey == nil || j.StorageEnvelope == nil || j.StorageEnvelope.Key == nil || *j.StorageEnvelope.Key != *sample.storageKey {
 		return "storage_identity_changed"
 	}
-	if !j.storedFileResults() {
+	if !j.storedFileResults() && (len(j.Spec.Outputs) > 0 || len(r.OutputRefs) > 0) {
 		return "storage_manifest_unverified"
 	}
 	if r.StoragePeak == nil {

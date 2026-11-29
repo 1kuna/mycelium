@@ -171,7 +171,7 @@ func (q *Queue) observeMemoryAdmission(j *Job, m *Machine) {
 	// Do not attribute an incompatible OS, device, runtime or recipe to RAM.
 	capacity := q.qualificationCapacity(m)
 	var fit targetFit
-	fitsResourcesChecked(j, &capacity, capacity.TotalMemoryGB, &fit)
+	q.fitsResourcesChecked(j, &capacity, capacity.TotalMemoryGB, &fit)
 	for _, failed := range fit.failed {
 		if failed != "memory envelope" {
 			return
