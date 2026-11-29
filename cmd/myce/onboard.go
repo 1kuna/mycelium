@@ -379,9 +379,10 @@ func enrollmentCommandWithTiming(args []string, probe myce.MachineProbe, home st
 	// This dispatch is the existing installer, with B2/B3/B4 options unchanged.
 	installArgs := append([]string{"install", "worker"}, o.forward...)
 	installArgs = append(installArgs, "--enrollment")
-	install := func(_ context.Context, c myce.ServiceConfig, executable, token string, command func(context.Context, string, ...string) ([]byte, error)) error {
-		// The existing installer calls us only after hardware, storage, policy,
-		// session and candidate service-environment preflights have succeeded.
+	install := func(setupCtx context.Context, c myce.ServiceConfig, executable, token string, command func(context.Context, string, ...string) ([]byte, error)) error {
+		if err := myce.ProbeEnrollmentCandidate(setupCtx, c, old, executable, command); err != nil {
+			return err
+		}
 		if old != nil {
 			drainCtx, cancelDrain := context.WithTimeout(signals, o.timeout)
 			status, e := myce.PrepareEnrollmentUpgrade(drainCtx, *old, client, clock, o.timeout, wait)

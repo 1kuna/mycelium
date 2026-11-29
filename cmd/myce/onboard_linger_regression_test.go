@@ -103,11 +103,16 @@ func TestEnrollmentPreflightRefusalLeavesHostUnchanged(t *testing.T) {
 					}
 					return nil, nil
 				case "systemctl":
-					if failure == "manager" && strings.Contains(strings.Join(args, " "), "show-environment") {
-						return nil, errors.New("missing user manager")
-					}
-					if strings.Contains(strings.Join(args, " "), "DropInPaths") || strings.Contains(strings.Join(args, " "), "show-environment") {
+					switch args[1] {
+					case "show-environment":
+						if failure == "manager" {
+							return nil, errors.New("missing user manager")
+						}
 						return nil, nil
+					case "show":
+						return nil, nil
+					case "is-active":
+						return nil, installFixtureExit(3)
 					}
 					t.Fatalf("preflight changed service: %v", args)
 				case "systemd-run":

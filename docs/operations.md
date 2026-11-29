@@ -429,10 +429,9 @@ path cannot replace the authority or rotate its pin. Changing an address require
 the new queue endpoint to be reachable. `--dry-run` verifies the saved pin and
 credential against that endpoint and shows the proposed config change.
 
-`--dry-run` runs read-only install checks, including current service-manager
-state, release-slot custody, rollback artifact readability and storage metadata.
-It can fail on the same read-only refusal as a real install. The real installer
-rechecks those conditions and verifies NAS writes, directory creation, lingering
+Preview and apply run the same read-only install preflight, including current
+service-manager state, release-slot custody, rollback artifact readability and
+storage metadata. Apply also verifies NAS writes, directory creation, lingering
 changes, GPU access provisioning, service-context hardware and manager activation.
 After reloading the unit, it checks the resulting effective drop-ins again.
 
