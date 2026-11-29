@@ -157,8 +157,10 @@ func (p *process) deliverOwnerStopLocked(now time.Time) {
 // group. In particular a finished attempt cannot signal a recycled group ID.
 func (p *process) ownerGroupLocked() (int, bool) {
 	cmd, birth := p.cmd, p.birth
-	if g := p.native; g != nil && g.custodyStart != nil {
-		cmd, birth = g.supervisor, g.custodyStart.SupervisorBirth
+	if g := p.native; g != nil && g.supervisor != nil && g.supervisor.Process != nil {
+		cmd = g.supervisor
+		pid := cmd.Process.Pid
+		birth = g.custody.Groups[pid][pid]
 	}
 	if cmd == nil || cmd.Process == nil || birth == "" {
 		return 0, false

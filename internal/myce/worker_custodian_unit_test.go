@@ -191,6 +191,26 @@ func testCustodianStarted(t *testing.T, device, kind string) {
 	if data, err := os.ReadFile(path); err != nil || string(data) != device {
 		t.Fatalf("selected device: %q, %v", data, err)
 	}
+	// Exercise the durable coordinator/custodian handoff while the
+	// installed command is live. The same exact process must resume.
+	g.control, g.controlSaved = attemptControl(dir, w.Custodian, jobKey(*assigned))
+	g.observe(snapshot)
+	pid := snapshot.State.PID
+	if !g.setOwnerAction(ownerFreeze) {
+		t.Fatal("could not send exact custodian freeze")
+	}
+	await(t, func() bool {
+		return readCustodianJSON(dir, custodianName(w.Custodian, "snapshot"), &snapshot) == nil &&
+			snapshot.OwnerFrozen && snapshot.State.PID == pid && stoppedOwnerProcess(pid)
+	})
+	if !g.setOwnerAction(ownerThaw) {
+		t.Fatal("could not send exact custodian thaw")
+	}
+	await(t, func() bool {
+		var thawed custodianSnapshot
+		return readCustodianJSON(dir, custodianName(w.Custodian, "snapshot"), &thawed) == nil &&
+			!thawed.OwnerFrozen && thawed.State.PID == pid && !stoppedOwnerProcess(pid)
+	})
 	if err := os.WriteFile(filepath.Join(proof, "finish"), nil, 0600); err != nil {
 		t.Fatal(err)
 	}
