@@ -226,7 +226,6 @@ func (q *Queue) maintainStartDeadlines() {
 		}
 		q.touchJob(j.ID)
 		reason := q.startWaitingReason(j)
-		outcome := attemptOutcome(j, Result{Interrupted: true})
 		if j.State == "queued" && expired(j.Spec.GiveUpAt, now) && j.Spec.GiveUpAt.Before(*j.Spec.StartBy) {
 			j.State = "failed"
 			j.Reason = "give-up time reached"
@@ -234,6 +233,9 @@ func (q *Queue) maintainStartDeadlines() {
 			continue
 		}
 		if j.State == "running" || j.State == "stopping" {
+			if c := currentAttemptCopy(j); c != nil && c.StopRequestedAt == nil {
+				c.StopRequestedAt = &now
+			}
 			j.StopAt = &now
 			j.LastStopOutcome = "release pending"
 			q.retainRelease(j)
@@ -243,6 +245,7 @@ func (q *Queue) maintainStartDeadlines() {
 				q.s.HostReleases[key] = r
 			}
 		}
+		outcome := attemptOutcome(j, Result{Interrupted: true})
 		j.State = "failed"
 		j.Reason = "production start deadline exceeded: " + reason
 		if j.Spec.ExtensionCheck != nil {

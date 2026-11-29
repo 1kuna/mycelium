@@ -203,7 +203,8 @@ production stages you cannot submit yet.
   refusals with their original reason
   ([slow queue](references/wait-and-status.md#slow-or-stalled-queue)).
 - **Sizing evidence:** `myce efficiency --project NAME` shows waits caused by
-  restrictions and sizing against measured peaks.
+  restrictions and sizing against measured peaks. For a stopped attempt, see its
+  [stop timeline](references/wait-and-status.md#stop-timeline) in job status.
 
 ## Protections
 

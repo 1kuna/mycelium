@@ -226,7 +226,11 @@ func (g *nativeGroup) signalLockedUsing(member *nativeMember, signal syscall.Sig
 }
 
 func (g *nativeGroup) recordSignalLocked(member *nativeMember, signal syscall.Signal) {
-	at := time.Now().UTC()
+	clock := g.worker.Clock
+	if clock == nil {
+		clock = RealClock{}
+	}
+	at := clock.Now().UTC()
 	name := "TERM"
 	if signal == syscall.SIGKILL {
 		name = "KILL"
@@ -474,6 +478,13 @@ func (w Worker) startNativeGroup(s *workerStore, j Job, reservation nativeLaunch
 		// group. Retain that provenance, but keep the selected member facts from
 		// before cleanup so its signals cannot rewrite an independent exit.
 		p.mu.Lock()
+		if main := g.main; main != nil {
+			var commandExit *memberExit
+			if main.execReleased && main.Exit != nil && main.cmd.ProcessState != nil {
+				commandExit = main.Exit
+			}
+			r.StopTimeline = commandStopTimeline(main.Signals, commandExit)
+		}
 		r = classifyAttemptOutcome(r, attemptCause{PriorityStop: p.priorityStop, memberOutcome: facts, OutOfMemory: r.OutOfMemory || oom != nil && strings.Contains(oom.Error(), "exceeded its ")})
 		p.mu.Unlock()
 		if r.Success && g.warmUnsettled.Load() {
@@ -916,7 +927,7 @@ func (g *nativeGroup) launch(m *nativeMember, argv []string, env map[string]stri
 	commandStartedAt := m.PayloadStartedAt
 	go func() {
 		waitErr := cmd.Wait()
-		observed := m.exitObservation.observe(cmd)
+		observed := m.exitObservation.observe(cmd, g.worker.Clock)
 		var checkpointStorage *CheckpointStorageEvidence
 		if observed.Status != 0 {
 			checkpointStorage = g.worker.checkpointFailure(env["MYCE_CHECKPOINT_DIR"], commandStartedAt, g.worker.Clock.Now())

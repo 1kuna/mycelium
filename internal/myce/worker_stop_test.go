@@ -160,6 +160,7 @@ func testWorkerBlockedNetworkStop(t *testing.T, blockCheckin bool) {
 	if deadline == nil || !clock.Now().Before(*deadline) {
 		t.Fatal("TERM not observed before the original stop deadline")
 	}
+	termAt := clock.Now()
 	clock.Advance(deadline.Sub(clock.Now()) - time.Second)
 	resultPath := filepath.Join(stateDir, state.Identity+".result.json")
 	if _, err := os.Stat(resultPath); err == nil {
@@ -170,6 +171,17 @@ func testWorkerBlockedNetworkStop(t *testing.T, blockCheckin bool) {
 	// forced result is durably published. Blocking stop behind upload/check-in
 	// can never satisfy this fence, regardless of real scheduling latency.
 	awaitPhase("forced result at grace deadline", func() bool { _, err := os.Stat(resultPath); return err == nil })
+	data, err = os.ReadFile(resultPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var saved Result
+	if err := json.Unmarshal(data, &saved); err != nil {
+		t.Fatal(err)
+	}
+	if s := saved.StopTimeline; s == nil || s.SignalSentAt == nil || !s.SignalSentAt.Equal(termAt) || s.ExitedAt == nil || !s.ExitedAt.Equal(*deadline) || s.ExitCode == nil || *s.ExitCode == 0 {
+		t.Fatalf("durable result is missing observed delivery or exit: %+v", s)
+	}
 }
 
 func TestWorkerStopEventPreservesQueueDeadline(t *testing.T) {

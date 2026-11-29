@@ -186,6 +186,7 @@ type workerFinish struct {
 	err    error
 }
 type process struct {
+	clock            Clock
 	shadowMemory     shadowFootprintSampler
 	custodian        *attemptCustodian
 	cancelStart      context.CancelFunc // Immutable; cancel before taking a launch-held mutex.
@@ -420,7 +421,11 @@ func (p *process) signalLockedUsing(signal syscall.Signal, deliver func(func()) 
 }
 
 func (p *process) recordSignalLocked(signal syscall.Signal) {
-	at := time.Now().UTC()
+	clock := p.clock
+	if clock == nil {
+		clock = RealClock{}
+	}
+	at := clock.Now().UTC()
 	name := "TERM"
 	if signal == syscall.SIGKILL {
 		name = "KILL"
@@ -1115,7 +1120,7 @@ func (w Worker) startContext(ctx context.Context, s *workerStore, j Job) (starte
 	} else if err = w.reportNativeCustody(j, s.state.Session, identity, identity, "started", cmd.Process.Pid); err != nil {
 		return nil, abort(s.startFailure(j, launchRefused, err))
 	}
-	p := &process{cancelStart: w.cancelStart, job: j, stopAdmission: w.stopAdmission, stopGrace: w.AcceleratorStopGrace, cmd: cmd, birth: custody.Groups[cmd.Process.Pid][cmd.Process.Pid], done: make(chan workerFinish, 1), savePriorityStop: s.priorityStopRecorder(), memory: memoryAttempt}
+	p := &process{clock: w.Clock, cancelStart: w.cancelStart, job: j, stopAdmission: w.stopAdmission, stopGrace: w.AcceleratorStopGrace, cmd: cmd, birth: custody.Groups[cmd.Process.Pid][cmd.Process.Pid], done: make(chan workerFinish, 1), savePriorityStop: s.priorityStopRecorder(), memory: memoryAttempt}
 	var savedStopAt *time.Time
 	var savedUserCancel bool
 	p.saveStopIntent = func(deadline *time.Time, userCancel bool) error {
@@ -1247,7 +1252,7 @@ func (w Worker) startContext(ctx context.Context, s *workerStore, j Job) (starte
 			defer release()
 		}
 		waitErr := cmd.Wait()
-		observed := p.exitObservation.observe(cmd)
+		observed := p.exitObservation.observe(cmd, w.Clock)
 		var checkpointStorage *CheckpointStorageEvidence
 		if observed.Status != 0 {
 			checkpointStorage = w.checkpointFailure(checkpoint, commandStartedAt, w.Clock.Now())
@@ -1335,6 +1340,11 @@ func (w Worker) startContext(ctx context.Context, s *workerStore, j Job) (starte
 		p.mu.Lock()
 		result.PoliteStop = p.polite
 		facts := p.outcome
+		var commandExit *memberExit
+		if launchErr == nil && cmd.ProcessState != nil {
+			commandExit = observed
+		}
+		result.StopTimeline = commandStopTimeline(facts.Signals, commandExit)
 		if launchErr != nil {
 			facts.Exit = &memberExit{Status: 1, ObservedAt: observed.ObservedAt}
 			facts.Signals = nil
@@ -1455,6 +1465,7 @@ func (w Worker) Run(stop context.Context) error {
 	w.Client.publicationWire = &atomic.Bool{}
 	w.Client.publicationWire.Store(true)
 	w.Client.faultWire = &atomic.Bool{}
+	w.Client.stopTimelineWire = &atomic.Bool{}
 	w.Client.stagingWire = &atomic.Bool{}
 	w.Client.launchTimingWire = &atomic.Bool{}
 	w.Client.hostRAMGateWire = &atomic.Bool{}

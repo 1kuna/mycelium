@@ -79,6 +79,14 @@ samples are unknown, not zero.
 and one advice line per item. An observed wait alone cannot establish the cost of a restriction. See
 [queue efficiency](https://github.com/1kuna/mycelium/blob/main/docs/status.md).
 
+### Stop timeline
+
+Read `attempt_history[].stop_timeline` in `myce status JOB_ID --json`. It
+records the queue's stop request and any preemption backoff set by that attempt,
+plus the worker's first recorded signal to the command and its observed exit
+time and status when available. Missing fields mean unknown or inapplicable.
+The queue and worker clocks can differ.
+
 ## Host status
 
 `myce host status HOST` always prints its full JSON on stdout; parse that, not

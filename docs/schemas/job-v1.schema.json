@@ -974,6 +974,9 @@
         "stop_observation": {
           "$ref": "#/$defs/AttemptStopObservation"
         },
+        "stop_timeline": {
+          "$ref": "#/$defs/AttemptStopTimeline"
+        },
         "worker_data_cleanup": {
           "$ref": "#/$defs/WorkerDataCleanup"
         }
@@ -1129,6 +1132,30 @@
         "pressure_age_seconds",
         "swap_growth_bytes_per_second"
       ],
+      "type": "object"
+    },
+    "AttemptStopTimeline": {
+      "properties": {
+        "backoff_until": {
+          "format": "date-time",
+          "type": "string"
+        },
+        "exit_code": {
+          "type": "integer"
+        },
+        "exited_at": {
+          "format": "date-time",
+          "type": "string"
+        },
+        "requested_at": {
+          "format": "date-time",
+          "type": "string"
+        },
+        "signal_sent_at": {
+          "format": "date-time",
+          "type": "string"
+        }
+      },
       "type": "object"
     },
     "AttemptStorageFacts": {
@@ -1640,7 +1667,15 @@
           "format": "date-time",
           "type": "string"
         },
+        "stop_backoff_until": {
+          "format": "date-time",
+          "type": "string"
+        },
         "stop_cause": {
+          "type": "string"
+        },
+        "stop_requested_at": {
+          "format": "date-time",
           "type": "string"
         },
         "stopped_at": {

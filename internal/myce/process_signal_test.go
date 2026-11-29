@@ -114,7 +114,7 @@ func TestNativeStopPreservesPendingExitObservation(t *testing.T) {
 				if grouped {
 					observation = m.exitObservation
 				}
-				observation.observe(cmd) // Waiter has not yet obtained p.mu.
+				observation.observe(cmd, RealClock{}) // Waiter has not yet obtained p.mu.
 				killCalled := false
 				deliver := func(delivered func()) error {
 					return signalWorkerGroupUsing(42, syscall.SIGTERM, func(int, syscall.Signal) error {

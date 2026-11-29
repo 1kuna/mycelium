@@ -59,6 +59,9 @@ func (q *Queue) recordProductionBackoff(j *Job, m *Machine, demand *Job) {
 	b := j.ProductionBackoff[host]
 	if !b.LastAt.IsZero() && !now.Before(b.LastAt) && now.Sub(b.LastAt) <= 2*interval {
 		b.Until = now.Add(interval)
+		if c := currentAttemptCopy(j); c != nil {
+			c.StopBackoffUntil = &b.Until
+		}
 	}
 	b.LastAt = now
 	j.ProductionBackoff[host] = b

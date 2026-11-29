@@ -31,11 +31,11 @@ type nativeExitObservation struct {
 	exit *memberExit
 }
 
-func (o *nativeExitObservation) observe(cmd *exec.Cmd) *memberExit {
+func (o *nativeExitObservation) observe(cmd *exec.Cmd, clock Clock) *memberExit {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	if o.exit == nil {
-		o.exit = observedNativeExit(cmd, time.Now().UTC())
+		o.exit = observedNativeExit(cmd, clock.Now().UTC())
 	}
 	return o.exit
 }

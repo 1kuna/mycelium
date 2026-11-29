@@ -95,6 +95,7 @@ func testGPUStopNative(t *testing.T, cooperative bool, stopPath string, directiv
 		control.pendingEvents = nil
 		control.leaving = true
 	}
+	signalAt := clock.Now()
 	if stopPath == "infrastructure" {
 		p.stop(clock.Now(), 0, true)
 	} else {
@@ -107,8 +108,12 @@ func testGPUStopNative(t *testing.T, cooperative bool, stopPath string, directiv
 		}
 	}
 	p.mu.Unlock()
+	var r Result
+	var exitedAt time.Time
+	wantExitCode := 0
 	if cooperative {
-		r := d5Finish(t, p)
+		r = d5Finish(t, p)
+		exitedAt = clock.Now()
 		// Shutdown keeps the existing outcome rules: helper-first exits can
 		// interrupt the attempt. Both orders must release without KILL.
 		if r.Forced || r.ReleasePending || (stopPath != "shutdown" && !r.Interrupted) {
@@ -142,10 +147,15 @@ func testGPUStopNative(t *testing.T, cooperative bool, stopPath string, directiv
 		} else {
 			control.apply()
 		}
-		r := d5Finish(t, p)
+		r = d5Finish(t, p)
+		exitedAt = clock.Now()
+		wantExitCode = 128 + int(syscall.SIGKILL)
 		if !r.Forced || !r.Interrupted || r.ReleasePending {
 			t.Fatal("native deadline escalation", r)
 		}
+	}
+	if s := r.StopTimeline; s == nil || s.SignalSentAt == nil || !s.SignalSentAt.Equal(signalAt) || s.ExitedAt == nil || !s.ExitedAt.Equal(exitedAt) || s.ExitCode == nil || *s.ExitCode != wantExitCode {
+		t.Fatalf("native main timeline: %+v", s)
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
