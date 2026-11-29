@@ -93,18 +93,41 @@ func TestRunDevEndToEnd(t *testing.T) {
 		c.Dir, c.Env = root, environment
 		return c
 	}
-	cancelAndWait := func(t *testing.T, ctx context.Context, jobID string) {
+	cancelAndWait := func(t *testing.T, ctx context.Context, jobID, release string) time.Duration {
 		t.Helper()
 		c := exec.CommandContext(ctx, binary, "cancel", "--wait", "--queue", client.URL, jobID)
-		c.Env = environment
+		// Measure CLI exit without the race runtime's artificial one-second sleep.
+		c.Env = append(environment, "GORACE=atexit_sleep_ms=0")
 		started := time.Now()
 		output, err := c.CombinedOutput()
 		elapsed := time.Since(started)
 		if err != nil {
 			t.Fatalf("explicit cancel after %s (context: %v): %v %s", elapsed, ctx.Err(), err, output)
 		}
-		t.Logf("cancel --wait took %s", elapsed)
+		var ack myce.Cancellation
+		if err := json.Unmarshal(output, &ack); err != nil || ack.JobID == nil || *ack.JobID != jobID ||
+			ack.State != "cancelled" || !ack.WillNotRun || ack.Release == nil || *ack.Release != release {
+			t.Fatalf("cancel --wait expected release=%s for %s: %v %s", release, jobID, err, output)
+		}
+		t.Logf("cancel --wait release=%s took %s", release, elapsed)
+		return elapsed
 	}
+	t.Run("cancel-queued", func(t *testing.T) {
+		ctx, stop := context.WithTimeout(context.Background(), cancelBudget)
+		defer stop()
+		// The CPU-only dev worker cannot claim a CUDA job.
+		queued, err := client.Submit(ctx, myce.Spec{
+			Name: "cancel-queued", Project: "demo",
+			Run:   myce.RunSpec{Command: []string{"false"}},
+			Needs: myce.ResourceNeeds{MemoryGB: 1, Platform: myce.Platform{Required: []string{"cuda"}}},
+		})
+		if err != nil || queued.State != "queued" {
+			t.Fatalf("queued cancellation fixture: %+v %v", queued, err)
+		}
+		if elapsed := cancelAndWait(t, ctx, queued.ID, "not_applicable"); elapsed >= 500*time.Millisecond {
+			t.Fatalf("queued cancellation took %s, want under 500ms", elapsed)
+		}
+	})
 	ctx, stopRun := context.WithTimeout(context.Background(), devTestTimeout)
 	defer stopRun()
 	output, err := command(ctx, "--project", "demo", "--cpu", "1", "--mem", "1G", "--", "sh", "-c", `test -z "$MYCE_TOKEN" && printf 'hello cluster\n' && printf done > effect && printf 'effect=%s\n' "$(cat effect)"`).CombinedOutput()
@@ -268,7 +291,7 @@ check: [test, -s, result]
 	stopRun()
 	cancel, stopCancel := context.WithTimeout(context.Background(), cancelBudget)
 	defer stopCancel()
-	cancelAndWait(t, cancel, interruptedID)
+	cancelAndWait(t, cancel, interruptedID, "confirmed")
 	stopped, err := client.GetJob(cancel, interruptedID)
 	if err != nil || stopped.State != "cancelled" || !stopped.ReleaseConfirmed {
 		t.Fatalf("explicit release: %+v %v", stopped, err)
@@ -397,7 +420,7 @@ entries:
 		stopRun()
 		cancel, stopCancel := context.WithTimeout(context.Background(), cancelBudget)
 		defer stopCancel()
-		cancelAndWait(t, cancel, interruptedID)
+		cancelAndWait(t, cancel, interruptedID, "confirmed")
 
 	})
 	t.Log("real dev: CPU command effect/logs, NAS-mode profile source/input upload and verified output, no inherited token, exit 7, detach, Ctrl-C detach and explicit cancellation/release, --wait/--out entry and inline outputs, exit 9 and typed refusal 64, SIGTERM detach; owned dev joined and listener closed")

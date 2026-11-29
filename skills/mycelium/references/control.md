@@ -58,7 +58,10 @@ active or unreleased attempt is refused. See
 
 ## Cancel
 
-`myce cancel --wait JOB_ID` waits for exclusion and release. A timeout before
+`myce cancel --wait JOB_ID` returns immediately when the queue acknowledges
+exclusion and reports release as `confirmed` or `not_applicable`. For a
+pending release, it checks immediately and then backs off while waiting for
+proof that the attempt released its resources. A timeout before
 acknowledgement leaves the outcome uncertain. A pending release at the deadline
 exits 75 with the last acknowledgement. Retry by the same ID or project/key.
 For fan-out, cancel the parent and read its aggregate release. See
