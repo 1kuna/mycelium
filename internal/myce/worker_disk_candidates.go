@@ -100,6 +100,9 @@ func (c *SharedInputCache) recoverable(ctx context.Context, source *sharedRecove
 		if err != nil {
 			return err
 		}
+		if !independentCacheSource(path, victims...) {
+			return errors.New("manifest source is the cache copy")
+		}
 		if err = verifyFile(ctx, path, s.ref()); err != nil {
 			return err
 		}
@@ -264,20 +267,12 @@ func (c *SharedInputCache) budgetCandidates(ctx context.Context) (diskBudgetCand
 			if err = json.Unmarshal(data, &record); err != nil {
 				return false, err
 			}
-			if record.Recovery == nil {
-				data, err = os.ReadFile(filepath.Join(path, "recovery.json"))
-				if err != nil {
-					return false, err
-				}
-				if err = json.Unmarshal(data, &record.Recovery); err != nil {
-					return false, err
-				}
-			}
-			if err = c.recoverable(ctx, record.Recovery, path); err != nil {
+			recovery, err := c.verifySharedRecovery(ctx, path, key, record, mode)
+			if err != nil {
 				return false, err
 			}
 			if c.budget != nil || mode != pressureEviction {
-				referenced, err := c.queueReferenced(ctx, key, record.Recovery)
+				referenced, err := c.queueReferenced(ctx, key, recovery)
 				if err != nil || referenced {
 					return false, err
 				}
@@ -328,7 +323,11 @@ func (c *EnvironmentCache) budgetCandidates(ctx context.Context) (diskBudgetCand
 					gate()
 				}
 			}()
-			removed, err := c.evictWithMode(key, "filesystem_pressure", mode, func() (bool, error) {
+			reason := "filesystem_pressure"
+			if mode == budgetEviction {
+				reason = "automatic_budget"
+			}
+			removed, err := c.evictWithMode(key, reason, mode, func() (bool, error) {
 				referenced, err := c.references(ctx, key)
 				if err != nil || referenced {
 					return false, err

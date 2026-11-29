@@ -25,6 +25,7 @@ type workerDiskDemand struct {
 }
 
 func (a API) registerCacheReferences(mux *requestMux) {
+	a.registerSharedInputRecovery(mux)
 	mux.HandleFunc("POST /api/workers/disk-demand", func(w http.ResponseWriter, r *http.Request) {
 		var request workerDiskDemandRequest
 		if !decode(w, r, &request) {
@@ -237,10 +238,15 @@ func (c *SharedInputCache) queueReferenced(ctx context.Context, key string, reco
 		request.Model = recovery.Model
 	}
 	var state struct {
-		Referenced bool `json:"referenced"`
+		Referenced *bool `json:"referenced"`
 	}
-	err := c.Client.Call(ctx, "POST", "/api/workers/cache-reference", request, &state)
-	return state.Referenced, err
+	if err := c.Client.Call(ctx, "POST", "/api/workers/cache-reference", request, &state); err != nil {
+		return false, err
+	}
+	if state.Referenced == nil {
+		return false, errors.New("shared input references unavailable")
+	}
+	return *state.Referenced, nil
 }
 
 func (q *Queue) workerFileCacheReferenced(ctx context.Context, hash string) (bool, error) {

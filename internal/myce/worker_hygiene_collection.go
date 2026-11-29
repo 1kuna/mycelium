@@ -58,7 +58,7 @@ func (c *workerHygieneCollector) snapshot() *WorkerHygieneCollection {
 // Called only by the existing serialized retention lane, never a heartbeat or
 // queue transaction. Releases can request retention more often than a minute;
 // expensive inventory uses at most the existing minute cadence and 10% duty.
-func (c *workerHygieneCollector) collect(ctx context.Context) {
+func (c *workerHygieneCollector) collect(ctx context.Context, cacheShare workerCacheShare) {
 	started := c.w.Clock.Now()
 	c.mu.Lock()
 	due := !started.Before(c.report.NextAt)
@@ -75,6 +75,7 @@ func (c *workerHygieneCollector) collect(ctx context.Context) {
 	r := WorkerHygieneCollection{At: started}
 	c.w.reclaimPendingDisk(ctx)
 	r.DiskBudget = c.w.diskBudget.collect(ctx)
+	c.w.diskBudget.collectCacheBudget(c.w.storageIOContext(ctx), cacheShare)
 	if c.w.compilerCache != nil && c.w.compilerCache.external.Load() {
 		r.CompilerWarning = "external_compiler_cache_unmanaged"
 	}
@@ -252,6 +253,17 @@ func (c *FileCache) collect(ctx context.Context) (r CacheCollection) {
 		if err != nil || !os.SameFile(v.info, info) || !info.Mode().IsRegular() {
 			r.Error = "file_cache_collect_changed"
 			return r
+		}
+		if c.budget != nil {
+			referenced, err := c.Client.fileCacheReferenced(ctx, v.name)
+			if err != nil {
+				r.Error = "file_cache_references_unavailable"
+				return r
+			}
+			if referenced {
+				r.Protected = true
+				continue
+			}
 		}
 		// As in admission/pressure reclaim, this is a disposable private-file
 		// cache copy. Queue expiry cannot turn it into result custody.
@@ -553,7 +565,7 @@ func publicWorkerCollection(m *Machine) {
 		}
 		return fallback
 	}
-	r.FileCache.Error = code(r.FileCache.Error, "file_cache_collect_failed", "file_cache_collect_failed", "file_cache_collect_interrupted", "file_cache_collect_changed")
+	r.FileCache.Error = code(r.FileCache.Error, "file_cache_collect_failed", "file_cache_collect_failed", "file_cache_collect_interrupted", "file_cache_collect_changed", "file_cache_references_unavailable")
 	r.Environments.Error = code(r.Environments.Error, "environment_collect_failed", "environment_collect_failed", "environment_collect_interrupted", "environment_references_unavailable")
 	r.StagingError = code(r.StagingError, "installer_staging_retained", "installer_staging_retained")
 	r.CompilerWarning = code(r.CompilerWarning, "external_compiler_cache_unmanaged", "external_compiler_cache_unmanaged")
@@ -574,7 +586,7 @@ func publicWorkerCollection(m *Machine) {
 		s := *r.Scratch
 		s.Reasons = map[string]int64{}
 		for reason, bytes := range r.Scratch.Reasons {
-			name := code(reason, "unknown", "unknown_job", "unresolved_custody", "parked_storage_custody", "pending_delivery", "unique_unreleased", "file_retention", "unknown_folder", "active", "pending_replay", "queue_unavailable", "local_custody", "collection_failed", "mount_boundary")
+			name := code(reason, "unknown", "unknown_job", "unresolved_custody", "parked_storage_custody", "pending_delivery", "unique_unreleased", "file_retention", "recoverable_attempt", "unknown_folder", "active", "pending_replay", "queue_unavailable", "local_custody", "collection_failed", "mount_boundary")
 			s.Reasons[name] += bytes
 		}
 		r.Scratch = &s

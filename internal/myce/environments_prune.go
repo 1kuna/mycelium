@@ -90,7 +90,7 @@ func (c *EnvironmentCache) evictWithMode(key, reason string, mode diskCacheEvict
 	if mode == previewPrune {
 		return true, nil
 	}
-	if mode == applyPrune {
+	if mode == applyPrune || mode == budgetEviction {
 		// Retire the ready marker atomically while both locks are held. A
 		// failed purge leaves the prefix out of the ready cache.
 		if err := checkOwnedTreeMounts(path); err != nil {
@@ -102,6 +102,9 @@ func (c *EnvironmentCache) evictWithMode(key, reason string, mode diskCacheEvict
 		}
 		if retired == "" {
 			return false, nil
+		}
+		if mode == budgetEviction {
+			log.Printf("environment eviction key=%s reason=%s", key, reason)
 		}
 		return true, removeOwnedTreeBelow(c.Root, retired)
 	}

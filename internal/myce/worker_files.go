@@ -25,6 +25,11 @@ func (w *Worker) initFileTransfers(ctx context.Context, s *workerStore) error {
 	w.sharedInputs = &SharedInputCache{cache: EnvironmentCache{Root: filepath.Join(root, "shared-inputs"), Limit: max(1, limit), Clock: w.Clock}, automatic: limit == 0, Client: w.Client}
 	w.sharedInputs.budget = w.diskBudget
 	w.sharedInputs.diskProbe = w.DiskProbe
+	nasRoot := w.CheckpointRoot
+	if nasRoot == "" && !w.fileCheckpoints {
+		nasRoot = s.state.CheckpointRoot
+	}
+	w.sharedInputs.legacyRecoveryRoot = func() string { return nasRoot }
 	w.sharedInputs.refreshCapacity()
 	// Model snapshots are tens of gigabytes, so they share the model cache's
 	// size setting rather than the small file cache's.

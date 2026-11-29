@@ -28,6 +28,7 @@ type SharedInputCache struct {
 	automatic              bool
 	readNAS                func(*os.File, []byte) (int, error)
 	diskProbe              func(string) (DiskReading, error)
+	legacyRecoveryRoot     func() string
 	Client                 Client
 	mu                     sync.Mutex
 	verified               map[string]string
