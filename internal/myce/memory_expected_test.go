@@ -354,6 +354,80 @@ func TestMemoryExpectedOverECoTenant(t *testing.T) {
 	}
 }
 
+func TestMemoryExpectedOwnersLapseWithIncompleteFootprint(t *testing.T) {
+	q, clock := fixture(t)
+	const total, available, allowance, peak = 62.65922546386719, 43.34990310668945, 47.77881622314453, 38.81218491489365
+	const charge, pending = 4.137798309326172, .0230560302734375
+	m := r5Machine(allowance)
+	m.HostAvailableMemoryGB = available
+	m.MemoryObservation = &HostMemoryObservation{TotalGB: total, UsedGB: total - available - 4, ReserveGB: 4}
+	var holder *Job
+
+	check := func(physicalKnown bool) Reply {
+		t.Helper()
+		p := r5RAM(allowance, available)
+		p.KeepGB = 4
+		c := Checkin{Machine: m, period: 6 * time.Hour, AttemptProtocol: keyedAttemptProtocol}
+		if holder != nil {
+			execution := Execution{ID: holder.ID, Attempt: holder.Attempt}
+			p.Attempts = []MemoryShadowAttempt{{ID: holder.ID, Attempt: holder.Attempt, ExpectedGB: charge}}
+			c.Attempts = []AttemptReport{{
+				Execution: execution, Session: holder.Session, Started: true,
+				CurrentHostMemory: &CurrentHostMemory{NonreclaimableGB: charge - pending},
+			}}
+		}
+		p.sum()
+		if !physicalKnown {
+			c.Machine.MemoryObservation = nil
+		}
+		c.Machine.MemoryShadow = &MemoryShadowReport{Pools: []MemoryShadowPool{p}, stopForecast: true}
+		reply, err := q.Checkin(c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return reply
+	}
+	check(true)
+	first := submit(t, q, cpuSpec(1, charge))
+	holder = r5Start(t, q, check(true), first.ID)
+	key := ownersKey(&m, "ram")
+	if err := q.update(func() error {
+		q.stagedMemoryEvidence().writeOwners(key, memoryOwnersHold{PeakGB: peak, Window: firstOwnersWindow})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	j := submit(t, q, cpuSpec(1, 8))
+	if got := assignedJob(check(true)); got != nil {
+		t.Fatalf("job offered before the owners' hold lapsed: %s", got.ID)
+	}
+	snapshot, err := q.snapshot(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	terms := snapshot.Machines[0].HostMemory
+	if terms == nil || terms.AvailableGB != available || terms.OwnersPeakGB != peak ||
+		terms.OwnersHoldGB != peak || math.Abs(terms.PendingGB-pending) > .001 ||
+		math.Abs(terms.RoomGB-4.514662161262301) > .001 {
+		t.Fatalf("incident admission terms: %+v", terms)
+	}
+
+	// A sample lacking both forms of proof breaks the first window.
+	clock.Advance(6 * time.Hour)
+	check(false)
+	for range 4 {
+		clock.Advance(6 * time.Hour)
+		if got := assignedJob(check(true)); got != nil {
+			t.Fatalf("job offered before a full proven window: %s", got.ID)
+		}
+	}
+	clock.Advance(6 * time.Hour)
+	r5Start(t, q, check(true), j.ID)
+	if h := q.currentMemoryEvidence().owners[key]; h.PeakGB != 0 || !h.LapsedAt.Equal(clock.Now()) {
+		t.Fatalf("owners' hold did not lapse after 24 hours of bounded use: %+v", h)
+	}
+}
+
 func TestMemoryExpectedDRMUnitsAndPCI(t *testing.T) {
 	const sample = "drm-pdev:\t00000000:03:00.0\ndrm-client-id:\t7\ndrm-resident-vram0:\t65116 KiB\ndrm-resident-vram1:\t1 GiB\ndrm-resident-system:\t1048576 B\n"
 	key, card, host, err := drmAttemptMemory([]byte(sample), "03:00.0")

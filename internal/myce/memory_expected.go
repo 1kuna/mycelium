@@ -338,20 +338,45 @@ func (q *Queue) observeMemoryOwners(m, old *Machine, received time.Time, period 
 		}
 		key := ownersKey(m, p.Name)
 		h := q.currentMemoryEvidence().owners[key]
-		if h.PeakGB == 0 || p.ReachGB == nil || !validMemoryValue(p.OwnersGB) {
+		if h.PeakGB == 0 {
+			continue
+		}
+		owners, known := ownersUseUpperBound(m, &p)
+		if !known {
 			continue
 		}
 		continuous := false
 		if old != nil && old.Session == m.Session && old.MemoryShadow != nil {
 			priorAt := old.memoryShadowAt
-			previous := memoryPoolReading(old, p.Name)
+			previous, known := ownersUseUpperBound(old, memoryPoolReading(old, p.Name))
 			continuous = now.After(priorAt) && now.Sub(priorAt) < 2*checkinPeriod(period) &&
-				previous != nil && previous.ReachGB != nil && previous.OwnersGB < h.PeakGB
+				known && previous < h.PeakGB
 		}
-		if next := h.observe(now, p.OwnersGB, continuous); next != h {
+		if next := h.observe(now, owners, continuous); next != h {
 			q.stagedMemoryEvidence().writeOwners(key, next)
 		}
 	}
+}
+
+// Total physical use upper-bounds the owners' share. It can prove use
+// stayed below a peak even while an attempt's footprint is unavailable.
+// Use this only for expiry, never to credit RAM or learn a new peak.
+func ownersUseUpperBound(m *Machine, p *MemoryShadowPool) (float64, bool) {
+	if p == nil {
+		return 0, false
+	}
+	if p.ReachGB != nil && validMemoryValue(p.OwnersGB) {
+		return p.OwnersGB, true
+	}
+	o := m.MemoryObservation
+	if p.FreeGB == nil || !validHostMemoryObservation(o) || !validMemoryValue(p.KeepGB) {
+		return 0, false
+	}
+	raw := *p.FreeGB + p.KeepGB
+	if !validMemoryValue(raw) || raw > o.TotalGB {
+		return 0, false
+	}
+	return max(o.UsedGB, o.TotalGB-raw), true
 }
 
 func memoryPoolReading(m *Machine, pool string) *MemoryShadowPool {

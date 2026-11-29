@@ -820,9 +820,15 @@ type Machine struct {
 // (which that reading already excludes), or the enforced allowance. Room is
 // signed; below zero is debt. Status-only and recomputed on every read.
 type HostMemoryTerms struct {
-	CapacityGB float64 `json:"capacity_gb"`
-	ChargedGB  float64 `json:"charged_gb"`
-	RoomGB     float64 `json:"room_gb"`
+	CapacityGB   float64 `json:"capacity_gb"`
+	ChargedGB    float64 `json:"charged_gb"`
+	RoomGB       float64 `json:"room_gb"`
+	AvailableGB  float64 `json:"available_gb"` // Reported worker availability after its explicit reserve.
+	LiveGB       float64 `json:"live_gb"`      // Physical arm after the effective keep and before holds.
+	PendingGB    float64 `json:"pending_gb"`   // Unused growth of current charges.
+	AllowanceGB  float64 `json:"allowance_gb,omitempty"`
+	OwnersHoldGB float64 `json:"owners_hold_gb,omitempty"`
+	OwnersPeakGB float64 `json:"owners_peak_gb,omitempty"`
 }
 
 type Execution struct {

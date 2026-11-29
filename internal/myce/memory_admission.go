@@ -44,6 +44,8 @@ type HostMemoryLedger struct {
 	AllowanceGB    float64           `json:"allowance_gb"`
 	ReservedGB     float64           `json:"reserved_gb"`
 	GrowthGB       float64           `json:"growth_gb"`
+	OwnersHoldGB   float64           `json:"owners_hold_gb,omitempty"`
+	OwnersPeakGB   float64           `json:"owners_peak_gb,omitempty"`
 	SignedRoomGB   float64           `json:"signed_room_gb"`
 	DebtGB         float64           `json:"debt_gb"`
 	FreeGB         float64           `json:"free_gb"`
