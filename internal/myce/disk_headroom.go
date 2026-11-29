@@ -295,9 +295,9 @@ func diskVolumeDemand(j *Job, v DiskVolume, work diskWork, machines ...*Machine)
 	if j.Spec.OutputDelivery == asyncNAS {
 		spool = max(output, work.spool) // Immutable unaccepted spool beside the work files.
 	}
-	// Keep existing disk admission on NAS-present workers. While NAS is
-	// unavailable, charge local_first checkpoint bytes to worker state.
-	localCheckpoint := j.Spec.localFirst() && len(machines) > 0 && machines[0] != nil && storageRootUnavailable(machines[0], "nas")
+	// File generations always live on the worker data volume. The legacy
+	// local-first estimate switches volumes only during a NAS outage.
+	localCheckpoint := j.Spec.localFiles() || j.Spec.localFirst() && len(machines) > 0 && machines[0] != nil && storageRootUnavailable(machines[0], "nas")
 	var demand diskDemand
 	relevant := false
 	for _, root := range v.Roots {

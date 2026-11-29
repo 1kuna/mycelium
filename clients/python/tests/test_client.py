@@ -362,6 +362,22 @@ class ClientTests(unittest.TestCase):
 
 
 class LocalFirstCheckpointTests(unittest.TestCase):
+    def test_file_generation_respects_worker_disk_floor(self):
+        from mycelium import CheckpointError
+        unit = 4096
+        total = (200 << 30) // unit
+        available = ((40 << 30) + (1 << 20)) // unit
+        volume = os.statvfs_result((unit, unit, total, available, available, 0, 0, 0, 0, 255))
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {"MYCE_CHECKPOINT_PROTOCOL": "checkpoint-local-files-v1"}):
+            checkpoint = Checkpoint(folder)
+            with patch("mycelium.checkpoint.os.statvfs", return_value=volume):
+                with self.assertRaises(CheckpointError) as refused:
+                    with checkpoint.save_files(expected_bytes=2 << 20):
+                        self.fail("writes were allowed below the worker disk floor")
+            self.assertEqual(refused.exception.code, "checkpoint_local_capacity")
+            self.assertIsNone(checkpoint.load_files())
+            self.assertFalse(Path(folder, "generation-1").exists())
+
     def test_local_generation_sync_failure_keeps_previous_manifest(self):
         from mycelium import CheckpointError
         with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {"MYCE_CHECKPOINT_PROTOCOL": "checkpoint-local-first-v1"}):
@@ -544,6 +560,60 @@ def process_alive(pid):
 
 
 class DevTests(unittest.TestCase):
+    def test_local_files_stop_and_resume(self):
+        source = """import os
+import time
+from mycelium import Checkpoint, StopSignal
+assert 'MYCE_TOKEN' not in os.environ
+c = Checkpoint()
+assert 'local-checkpoints' in c.directory.parts
+previous = c.load_files()
+if previous:
+    assert previous.name == 'generation-2', previous
+    assert (previous / 'model.bin').read_bytes() == bytes([2, 255]) * (2 << 20)
+    assert (previous / 'optimizer' / 'state.pt').read_bytes() == b'final'
+    print('restored final file generation', flush=True)
+else:
+    def save(step, state):
+        with c.save_files(expected_bytes=5 << 20) as path:
+            (path / 'model.bin').write_bytes(bytes([step, 255]) * (2 << 20))
+            (path / 'optimizer').mkdir()
+            (path / 'optimizer' / 'state.pt').write_bytes(state)
+    with StopSignal() as stop:
+        save(1, b'periodic')
+        while not stop.requested:
+            time.sleep(0.02)
+        save(2, b'final')
+    raise SystemExit(1)
+"""
+        # The sole production-class fixture stays eligible under host memory
+        # pressure, so the test's explicit yield supplies the stop.
+        spec = self.spec([sys.executable, "-c", source], priority="production",
+                         advanced={"resumable": True, "checkpoint": "local_files"})
+        spec["run"]["env"] = {"PYTHONPATH": str(ROOT / "clients/python/src"), "PYTHONDONTWRITEBYTECODE": "1"}
+        job_id = self.client.submit(spec)["id"]
+
+        def observe(predicate):
+            end = time.monotonic() + 40
+            while time.monotonic() < end:
+                job = self.client.get(job_id)
+                if predicate(job):
+                    return job
+                if job["state"] in {"failed", "succeeded", "cancelled", "lost"}:
+                    self.fail(f"unexpected terminal state: {job}")
+                time.sleep(0.05)
+            self.fail(f"job did not reach expected state: {self.client.get(job_id)}")
+
+        observe(lambda job: job["state"] == "running" and job.get("progress") == 1)
+        self.client.pause(job_id, project="test", reason="verify checkpoint stop", yield_=True)
+        stopped = observe(lambda job: job["state"] == "paused")
+        self.assertEqual(stopped["file_checkpoints"]["1"]["generation"], 2, stopped)
+        self.assertEqual(stopped["checkpoint_mirrors"]["1-2"]["delivery"]["state"], "verified", stopped)
+        self.client.resume(job_id)
+        resumed = self.client.wait(job_id, timeout=40)
+        self.assertEqual(resumed["state"], "succeeded", resumed)
+        self.assertEqual(resumed["attempt"], 2, resumed)
+
     def test_local_first_worker_queue_and_mirror(self):
         source = """import os
 from pathlib import Path

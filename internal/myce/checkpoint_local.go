@@ -10,13 +10,22 @@ import (
 	"path/filepath"
 	"reflect"
 	"strconv"
+	"syscall"
 )
 
 const localFirstProtocol = "checkpoint-local-first-v1"
+const localFilesProtocol = "checkpoint-local-files-v1"
 const generationMarker = "generation.json"
 const checkpointAck = ".myce-accepted.json"
 
-func (s Spec) localFirst() bool { return s.CheckpointPolicy == "local_first" }
+func (s Spec) localFiles() bool { return s.CheckpointPolicy == "local_files" }
+func (s Spec) localFirst() bool { return s.CheckpointPolicy == "local_first" || s.localFiles() }
+func (s Spec) checkpointProtocol() string {
+	if s.localFiles() {
+		return localFilesProtocol
+	}
+	return localFirstProtocol
+}
 func checkpointRefusal(code, message string) error {
 	return &HTTPError{Status: 400, Code: code, Message: message}
 }
@@ -25,7 +34,7 @@ func validateLocalFirst(s Spec) error {
 		return nil
 	}
 	if !s.localFirst() || !s.Resumable || s.extensionJob() || s.FanOut != nil || s.After != nil || s.WorkerData != "" {
-		return rejectFieldRule("checkpoint_policy_unsupported", errors.New("local_first v1 requires an individual resumable plain command and the cooperative JSON generation protocol"))
+		return rejectFieldRule("checkpoint_policy_unsupported", errors.New("local checkpoint policies require an individual resumable plain command"))
 	}
 	return nil
 }
@@ -168,12 +177,15 @@ func captureLocalFirst(root, parent string, observers ...*storageObserver) (stag
 }
 
 func writeLocalFirstAck(j Job, save FileCheckpoint) error {
+	return writeCheckpointAck(attemptCheckpoint(j), j.Spec.checkpointProtocol(), save)
+}
+
+func writeCheckpointAck(root, protocol string, save FileCheckpoint) error {
 	data, _ := json.Marshal(struct {
 		Protocol   string  `json:"protocol"`
 		Generation int64   `json:"generation"`
 		Marker     FileRef `json:"marker"`
-	}{localFirstProtocol, save.Generation, save.Files[generationMarker]})
-	root := attemptCheckpoint(j)
+	}{protocol, save.Generation, save.Files[generationMarker]})
 	f, err := os.CreateTemp(root, ".accepted-*.tmp")
 	if err != nil {
 		return err
@@ -202,7 +214,7 @@ func (q *Queue) acceptCheckpointMirror(j *Job, p checkpointPublication) error {
 	if q.fileCheckpoints {
 		return nil
 	} // No configured NAS: queue is authoritative.
-	key := strconv.Itoa(p.Attempt) + "-" + strconv.FormatInt(p.Checkpoint.Generation, 10)
+	key := checkpointMirrorKey(p.Attempt, p.Checkpoint.Generation)
 	if prior := j.CheckpointMirrors[key]; prior != nil {
 		if !reflect.DeepEqual(prior.Checkpoint, p.Checkpoint) || prior.Delivery.Machine != p.Machine || prior.Delivery.Session != p.Session {
 			return ErrStale
@@ -217,11 +229,20 @@ func (q *Queue) acceptCheckpointMirror(j *Job, p checkpointPublication) error {
 	if j.CheckpointMirrors == nil {
 		j.CheckpointMirrors = map[string]*CheckpointMirror{}
 	}
-	m := &CheckpointMirror{Checkpoint: p.Checkpoint, Prefix: prefix, Delivery: &OutputDelivery{Kind: localFirstProtocol, Generation: p.Checkpoint.Generation, DestinationID: deliveryRootID(q.root), Execution: p.Execution, Machine: p.Machine, Session: p.Session, State: "pending", PendingAt: q.clock.Now()}}
+	m := &CheckpointMirror{Checkpoint: p.Checkpoint, Prefix: prefix, Delivery: &OutputDelivery{Kind: j.Spec.checkpointProtocol(), Generation: p.Checkpoint.Generation, DestinationID: deliveryRootID(q.root), Execution: p.Execution, Machine: p.Machine, Session: p.Session, State: "pending", PendingAt: q.clock.Now()}}
+	if j.Spec.localFiles() {
+		m.Delivery.Bytes = manifestDiskBytes(p.Checkpoint.Files)
+	}
 	view := checkpointMirrorJob(j, m)
 	m.Delivery.ManifestSHA256 = deliveryDigest(*view)
 	j.CheckpointMirrors[key] = m
 	return nil
+}
+func checkpointMirrorKey(attempt int, generation int64) string {
+	return strconv.Itoa(attempt) + "-" + strconv.FormatInt(generation, 10)
+}
+func isCheckpointMirror(d *OutputDelivery) bool {
+	return d != nil && (d.Kind == localFirstProtocol || d.Kind == localFilesProtocol)
 }
 func checkpointMirrorJob(j *Job, m *CheckpointMirror) *Job {
 	outputs := map[string]string{}
@@ -258,10 +279,10 @@ func (q *Queue) deliveryView(snapshot *Job, touch bool) *Job {
 	if touch {
 		j = q.touchJob(snapshot.ID)
 	}
-	if j == nil || snapshot.Delivery == nil || snapshot.Delivery.Kind != localFirstProtocol {
+	if j == nil || !isCheckpointMirror(snapshot.Delivery) {
 		return j
 	}
-	key := strconv.Itoa(snapshot.Attempt) + "-" + strconv.FormatInt(snapshot.Delivery.Generation, 10)
+	key := checkpointMirrorKey(snapshot.Attempt, snapshot.Delivery.Generation)
 	m := j.CheckpointMirrors[key]
 	if m == nil {
 		return nil
@@ -269,7 +290,7 @@ func (q *Queue) deliveryView(snapshot *Job, touch bool) *Job {
 	return checkpointMirrorJob(j, m)
 }
 func (q *Queue) deliveryPath(j *Job) string {
-	if j.Delivery != nil && j.Delivery.Kind == localFirstProtocol {
+	if isCheckpointMirror(j.Delivery) {
 		return q.root
 	}
 	return q.deliveryRoot
@@ -299,6 +320,10 @@ func readLocalGeneration(root, name string, limit int64) ([]byte, error) {
 		return nil, err
 	}
 	defer r.Close()
+	return readGenerationRecord(r, name, limit)
+}
+
+func readGenerationRecord(r *os.Root, name string, limit int64) ([]byte, error) {
 	st, err := r.Lstat(name)
 	if err != nil {
 		return nil, err
@@ -306,7 +331,7 @@ func readLocalGeneration(root, name string, limit int64) ([]byte, error) {
 	if !st.Mode().IsRegular() || st.Size() > limit {
 		return nil, checkpointRefusal("checkpoint_generation_invalid", "generation file must be regular and fit its manifest")
 	}
-	f, err := r.Open(name)
+	f, err := r.OpenFile(name, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, err
 	}

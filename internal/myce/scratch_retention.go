@@ -5,6 +5,8 @@ import (
 	"errors"
 	"log"
 	"net/http"
+	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -15,7 +17,8 @@ import (
 // whose cleared actor no longer records the session. Attempt numbers are unique
 // within a job; neither a job prefix nor a status-page omission is authority.
 type AttemptFilesRequest struct {
-	Checkpoint bool `json:"checkpoint,omitempty"`
+	Checkpoint       bool     `json:"checkpoint,omitempty"`
+	CheckpointMarker *FileRef `json:"checkpoint_marker,omitempty"`
 	Execution
 	Machine string `json:"machine"`
 }
@@ -110,6 +113,14 @@ func (q *Queue) attemptFilesDisposition(r AttemptFilesRequest) AttemptFilesDispo
 		return keep("unresolved_custody")
 	}
 	if r.Checkpoint {
+		if j.Spec.localFiles() && r.CheckpointMarker != nil && r.Attempt < j.Attempt &&
+			!j.FilesExpired && !parkedStorageCustody(j) {
+			for _, save := range j.FileCheckpoints {
+				if marker, ok := save.Files[generationMarker]; ok && marker == *r.CheckpointMarker {
+					return AttemptFilesDisposition{Reclaim: true, Reason: "superseded_file_generation"}
+				}
+			}
+		}
 		if !j.Spec.localFirst() || !terminal(j.State) || q.jobReleasePending(j) || checkpointMirrorsPending(j) || j.FinishedAt == nil {
 			return keep("checkpoint_custody")
 		}
@@ -217,12 +228,29 @@ func (w Worker) retainWorkerFiles(ctx context.Context, dir string, now time.Time
 		return reply.Dispositions, err
 	}
 	err := errors.Join(pruneWorkerLogs(dir, "", now, w.LogRetention), pruneAttemptFiles(dir, now, c), pruneAttemptState(dir, now, w.LogRetention))
-	// Same confined collector, separate authority: checkpoint folders retain the
-	// terminal 72-hour grace and never inherit early scratch/result disposal.
+	// Checkpoint folders need their own positively identified durable copy
+	// before early disposal. Otherwise use the terminal retention window.
 	c.batch, c.known = nil, nil
 	c.resolve = func(id string, attempt int) (AttemptFilesDisposition, error) {
+		parent := filepath.Join(dir, "local-checkpoints", id, strconv.Itoa(attempt))
+		path := attemptCheckpoint(Job{Checkpoint: parent, Attempt: attempt})
+		save, _ := readFileGeneration(path)
+		request := AttemptFilesRequest{Execution: Execution{ID: id, Attempt: attempt}, Machine: w.Machine.ID, Checkpoint: true}
+		if marker, ok := save.Files[generationMarker]; ok {
+			request.CheckpointMarker = &marker
+		}
 		var d AttemptFilesDisposition
-		err := w.Client.Call(ctx, "POST", "/api/workers/attempt-files", AttemptFilesRequest{Execution: Execution{ID: id, Attempt: attempt}, Machine: w.Machine.ID, Checkpoint: true}, &d)
+		err := w.Client.Call(ctx, "POST", "/api/workers/attempt-files", request, &d)
+		if err == nil && d.Reclaim && d.Reason == "superseded_file_generation" {
+			entries, readErr := os.ReadDir(parent)
+			entries = slices.DeleteFunc(entries, func(e os.DirEntry) bool {
+				return e.Name() == unclaimedMarker && e.Type().IsRegular()
+			})
+			if readErr != nil || len(entries) != 1 || !entries[0].IsDir() ||
+				entries[0].Name() != filepath.Base(path) || !disposableFileGeneration(ctx, path, save) {
+				return AttemptFilesDisposition{Reason: "checkpoint_custody"}, nil
+			}
+		}
 		return d, err
 	}
 	err = errors.Join(err, pruneAttemptFilesAt(dir, "local-checkpoints", now, c))

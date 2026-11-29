@@ -79,14 +79,18 @@ func (q *Queue) publishCheckpoint(ctx context.Context, p checkpointPublication) 
 	if p.Checkpoint.Generation < 0 || len(p.Checkpoint.Files) == 0 {
 		return errors.New("checkpoint requires a complete save")
 	}
-	if err := q.verifyManifest(ctx, p.Checkpoint.Files); err != nil {
-		return err
-	}
-	// Resolve the policy without retaining a mutable job across bulk verification.
 	q.mu.RLock()
 	j := q.s.Jobs[p.ID]
 	local := j != nil && j.Spec.localFirst()
+	localFiles := j != nil && j.Spec.localFiles()
+	store := q.files
 	q.mu.RUnlock()
+	if localFiles {
+		return q.publishFileGeneration(ctx, store, p)
+	}
+	if err := q.verifyManifest(ctx, p.Checkpoint.Files); err != nil {
+		return err
+	}
 	if local {
 		if err := verifyLocalFirstStore(q.files, p.Checkpoint); err != nil {
 			return err
@@ -298,6 +302,9 @@ func (w Worker) publishFileCheckpointContext(ctx context.Context, j Job, parent 
 	if !j.FileTransport || !j.Spec.Resumable {
 		return 0, nil
 	}
+	if j.Spec.localFiles() {
+		return w.publishFileGeneration(ctx, j)
+	}
 	// Publication is attempt-owned allocation, outside payload write grants.
 	// Scan the entire root, including temporary copies, rather than named files.
 	stagingRoot := attemptPublicationRoot(j, parent)
@@ -378,9 +385,23 @@ func (w Worker) prepareFileCheckpoint(j Job, stateDir string) (string, error) {
 		return "", err
 	}
 	defer RemoveOwnedTree(stage)
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	if j.ResumeFiles != nil {
+	ctx := w.launchCtx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if !j.Spec.localFiles() {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+	}
+	if j.ResumeFiles != nil && j.Spec.localFiles() {
+		if err = w.restoreFileGeneration(ctx, j, stage); err != nil {
+			return "", err
+		}
+		if err = writeCheckpointAck(stage, localFilesProtocol, *j.ResumeFiles); err != nil {
+			return "", err
+		}
+	} else if j.ResumeFiles != nil {
 		if err = j.ResumeFiles.Files.validate(); err != nil {
 			return "", err
 		}
@@ -410,7 +431,7 @@ func (w Worker) prepareFileCheckpoint(j Job, stateDir string) (string, error) {
 	if err = syncWorkerDir(j.Checkpoint); err != nil {
 		return "", err
 	}
-	if j.Spec.localFirst() && j.ResumeFiles != nil {
+	if j.Spec.localFirst() && !j.Spec.localFiles() && j.ResumeFiles != nil {
 		if err = writeLocalFirstAck(j, *j.ResumeFiles); err != nil {
 			return "", err
 		}

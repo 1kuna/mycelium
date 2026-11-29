@@ -295,7 +295,7 @@ advanced:
 | `allow_cpu_fallback` | `false`: GPU work waits for a GPU | `true` lets GPU work run on a CPU target when no GPU target fits it at placement time. The attempt then reserves host RAM (its `memory_gb` becomes host memory), gets `MYCE_DEVICE=cpu` and `MYCE_GPU_COUNT=0`, and a requeue tries a GPU again. Plain commands only: extension work runs on CPU through a declared `cpu` variant; refused with `needs.model` or a `needs.gpu.devices` pin |
 | `exclusive_device` | `false`: measured single-card work may share a card | `true` keeps each attempt's whole accelerator card on any platform: no other attempt joins its card, and it never joins a card another attempt holds or is still releasing. Use it while you qualify output on an exclusive card and have not yet measured co-residency parity. It overrides `fan_out.share_xpu`. Model-server, multi-card and unmeasured work already keeps its card |
 | `worker_data` | Omitted: ordinary retention | `ephemeral` removes attempt-private worker payload and delivered logs synchronously after durable result acceptance and before release; supports offline non-resumable commands, extensions, environments, sidecars, `after` and fan-out on v2-capable Linux namespace workers. Shared software caches stay read-only. Unsupported combinations return `job_worker_data_unsupported`. Check `worker_data_cleanup` and its attempt-history receipt; unlink is not SSD secure erasure. Queue/NAS retention stays unchanged ([contract](files.md#ephemeral-worker-data)) |
-| `checkpoint` | Existing configured checkpoint mode | `local_first` opts resumable plain commands into the versioned cooperative [JSON generation protocol](files.md#local-first-checkpoints-1600); no implicit NAS substitution |
+| `checkpoint` | Existing configured checkpoint mode | Use `local_files` for the [worker-local file checkpoint helper](files.md#local-file-checkpoint-generations) in resumable plain commands. Existing `local_first` entries use the [JSON generation protocol](files.md#local-first-checkpoints-1600). |
 | `memory_limit_gb` | Absent: estimate-based admission with physical containment | Explicit host RAM limit. Set it when the job must respect an authored bound. |
 | `resumable` | `false` | Set true only for a command implementing the checkpoint/stop contract |
 | `start_by` | Production: submission + effective start window (readiness for dependents); absent for other priorities | Absolute RFC3339 first-start deadline, production batch only; takes precedence over `start_window`; a started infrastructure interruption renews its original-length window, while waits and unstarted retries cannot extend it |
@@ -341,9 +341,9 @@ is writable for every job. Non-resumable jobs without declared checkpoint bytes 
 do not wait for NAS checkpoint storage, regardless of priority. Writes there
 are not restored or published as portable progress. Declare `resumable: true`
 (or `advanced.resumable: true` in an entry) when the job depends on saved progress.
-Resumable jobs use the configured NAS, or verified file-store generations when
-no NAS is configured; `advanced.checkpoint: local_first` is an explicit opt-in
-to local saves with verified publication. NAS-backed resumable jobs keep the
+For new resumable plain commands use `advanced.checkpoint: local_files` with
+the [checkpoint helper](files.md#local-file-checkpoint-generations).
+Existing direct NAS checkpoint jobs keep the
 saved-progress-storage hold while the queue or worker checkpoint root is unavailable.
 Declaring `disk.checkpoint_bytes` greater than zero also retains checkpoint
 storage preparation and that hold, even without resumability; it does not enable

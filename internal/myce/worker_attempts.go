@@ -575,7 +575,8 @@ func (a *attemptSupervisor) run(ctx context.Context) {
 			warmResult := a.job.Spec.warmPieces() && !d.UserCancel
 			warmSave := warmResult && a.job.Spec.Resumable
 			move := resultReady && s.state.Result.ownerStopReason() != ""
-			stopWithoutPublication := d.Stop && d.Kill && !scarceYieldStop(s.state.PriorityStop) && !warmResult && !move
+			finalFileGeneration := a.job.Spec.localFiles() && !d.UserCancel
+			stopWithoutPublication := d.Stop && d.Kill && !scarceYieldStop(s.state.PriorityStop) && !warmResult && !move && !finalFileGeneration
 			var resultAcknowledged, discarded bool
 			if stopWithoutPublication {
 				if canRelease {
@@ -600,7 +601,7 @@ func (a *attemptSupervisor) run(ctx context.Context) {
 			if err == nil && !floorRefusal && (!stopWithoutPublication || !resultReady) && (a.job.storedFileResults() || resultReady && scarceYieldStop(s.state.Result.PriorityStop)) {
 				w.storageObserver = s.storageObserver
 				if resultReady {
-					if canRelease && !releaseSent && !warmResult && !move {
+					if canRelease && !releaseSent && !warmResult && !move && !finalFileGeneration {
 						err = w.ackAttemptRelease(ioCtx, *s.state.Result)
 						releaseSent = err == nil
 						if releaseSent {
@@ -639,7 +640,7 @@ func (a *attemptSupervisor) run(ctx context.Context) {
 							s.fileError = "file publication pending; local results retained"
 							// Warm checkpoints are fenced by exact release. Preserve the
 							// saved result and let this actor retry before releasing.
-							if !warmSave && !move && record.ownsResult(&finished) && finished.ExecutionCause != nil && finished.ExecutionCause.Finalization != nil {
+							if !warmSave && !move && !finalFileGeneration && record.ownsResult(&finished) && finished.ExecutionCause != nil && finished.ExecutionCause.Finalization != nil {
 								s.state.Result = &finished
 								if saveErr := s.save(); saveErr != nil {
 									finish(saveErr)
@@ -654,7 +655,9 @@ func (a *attemptSupervisor) run(ctx context.Context) {
 					}
 				} else if a.job.FileTransport && !a.job.Spec.warmPieces() && report.Progress > s.fileGeneration {
 					value := *s.state.Job
-					published, e := s.fileProgress.run(attemptCheckpoint(value), func() (int64, error) { return w.publishFileCheckpoint(value, s.dir) })
+					published, e := s.fileProgress.run(attemptCheckpoint(value), func() (int64, error) {
+						return w.publishFileCheckpointContext(ioCtx, value, s.dir)
+					})
 					if e == nil {
 						s.fileGeneration, s.fileError = published, ""
 					} else {
@@ -1415,7 +1418,7 @@ func (w Worker) runAttempts(stop context.Context, stopLocally context.CancelFunc
 				}
 				m.ModelConfigHash = modelConfigHash(w.ModelConfig)
 			}
-			m.Capabilities = append(slices.Clone(w.Machine.Capabilities), "logs_none", "shared_inputs_v1", "extension_shared_inputs_v1", "nas_inspection_v1", scarceHostYieldCapability, localFirstProtocol)
+			m.Capabilities = append(slices.Clone(w.Machine.Capabilities), "logs_none", "shared_inputs_v1", "extension_shared_inputs_v1", "nas_inspection_v1", scarceHostYieldCapability, localFirstProtocol, localFilesProtocol)
 			if runtime.GOOS == "darwin" || runtime.GOOS == "linux" {
 				m.Capabilities = append(m.Capabilities, warmPiecesCapability, warmPiecesExtensionCapability, warmPiecesDependenciesCapability, ownerFreezeCapability)
 			}

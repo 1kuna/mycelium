@@ -244,6 +244,13 @@ func (q *Queue) advanceOutputDelivery(ctx context.Context) error {
 					j.Delivery.State, j.Delivery.Cause = "verified", ""
 					j.Delivery.VerifiedAt = &now
 					j.Delivery.NextAttemptAt = time.Time{}
+					if j.Delivery.Kind == localFilesProtocol {
+						p := checkpointPublication{
+							Result:     Result{Execution: j.Delivery.Execution, Machine: j.Machine, Session: j.Session},
+							Checkpoint: FileCheckpoint{Generation: j.Delivery.Generation, Files: j.OutputRefs},
+						}
+						q.recordFileGeneration(q.s.Jobs[j.ID], p)
+					}
 				}
 				return nil
 			}, nil)
@@ -334,6 +341,9 @@ func (q *Queue) advanceOutputDelivery(ctx context.Context) error {
 // receipt identity AND destination content, never just the existence of a file.
 func publishOutputDelivery(j Job, store *FileStore, path string, callbacks ...func()) error {
 	progress := outputDeliveryProgress(callbacks)
+	if j.Delivery != nil && j.Delivery.Kind == localFilesProtocol {
+		return publishFileGenerationMirror(j, store, path, progress)
+	}
 	if store == nil || j.Delivery == nil || deliveryDigest(j) != j.Delivery.ManifestSHA256 {
 		return ErrStale
 	}

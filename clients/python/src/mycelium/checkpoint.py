@@ -1,15 +1,18 @@
-"""Atomic JSON checkpoints and cooperative stop signals for plain commands."""
+"""Local checkpoint generations and cooperative stop signals for plain commands."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 import hashlib
 import json
 import os
 from pathlib import Path
 import signal
+import stat
 import sys
 import tempfile
 import time
 from types import FrameType
+from collections.abc import Iterator
 from typing import Any
 
 
@@ -46,6 +49,7 @@ class CheckpointError(RuntimeError):
 
 
 _PROTOCOL = "checkpoint-local-first-v1"
+_FILES_PROTOCOL = "checkpoint-local-files-v1"
 
 
 def _atomic_local(path: Path, data: bytes) -> None:
@@ -76,7 +80,7 @@ class Checkpoint:
         self.directory.mkdir(parents=True, exist_ok=True)
         self._last_generation: int | None = None
         self.protocol = os.environ.get("MYCE_CHECKPOINT_PROTOCOL", "")
-        if self.protocol and self.protocol != _PROTOCOL:
+        if self.protocol not in {"", _PROTOCOL, _FILES_PROTOCOL}:
             raise CheckpointError("checkpoint_protocol_unsupported", "unknown checkpoint protocol")
 
     def _notify(self, name: str, generation: int) -> None:
@@ -91,6 +95,13 @@ class Checkpoint:
         """Fsync temp, atomically replace, then sync directory except Linux CIFS."""
         if Path(name).name != name or name in {"", ".", ".."} or not name.endswith(".json"):
             raise ValueError("checkpoint name must be a plain .json filename")
+        if self.protocol == _FILES_PROTOCOL:
+            if name != "checkpoint.json":
+                raise ValueError("use save_files for named checkpoints")
+            data = json.dumps(value, allow_nan=False).encode("utf-8")
+            with self.save_files(expected_bytes=len(data)) as directory:
+                _atomic_local(directory / name, data)
+            return directory / name
         if self.protocol:
             return self._save_local(value, name)
         # Discover restored saves once. A single writer owns this attempt;
@@ -149,7 +160,7 @@ class Checkpoint:
         while True:
             try:
                 ack = json.loads((self.directory / ".myce-accepted.json").read_bytes())
-                if ack.get("protocol") == _PROTOCOL and ack.get("generation") == generation and ack.get("marker") == expected:
+                if ack.get("protocol") == self.protocol and ack.get("generation") == generation and ack.get("marker") == expected:
                     return
             except FileNotFoundError:
                 pass
@@ -157,14 +168,119 @@ class Checkpoint:
             # spin. Worker cancellation/stop grace remains independent.
             time.sleep(0.05)
 
-    def _save_local(self, value: Any, name: str) -> Path:
+    @contextmanager
+    def _writer(self) -> Iterator[None]:
         import fcntl  # Worker platforms: Linux and macOS; leave other clients importable.
         with (self.directory / ".myce-writer.lock").open("a+b") as lock:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as error:
                 raise CheckpointError("checkpoint_protocol_unsupported", "concurrent checkpoint writers are unsupported") from error
+            yield
+
+    def _save_local(self, value: Any, name: str) -> Path:
+        with self._writer():
             return self._save_local_locked(value, name)
+
+    def _file_generation(self) -> tuple[int, bytes] | None:
+        path = self.directory / "generation.json"
+        try:
+            if path.is_symlink():
+                raise CheckpointError("checkpoint_generation_invalid", "checkpoint marker symlink refused")
+            with path.open("rb") as stream:
+                marker = stream.read((1 << 20) + 1)
+        except FileNotFoundError:
+            return None
+        if len(marker) > 1 << 20:
+            raise CheckpointError("checkpoint_generation_invalid", "checkpoint manifest exceeds 1 MiB")
+        saved = json.loads(marker)
+        generation = saved.get("myce_checkpoint", {}).get("generation")
+        if saved.get("protocol") != _FILES_PROTOCOL or type(generation) is not int or not 0 < generation < 2**63:
+            raise CheckpointError("checkpoint_generation_invalid", "invalid file checkpoint generation")
+        return generation, marker
+
+    def _file_capacity(self, needed: int) -> None:
+        fs = os.statvfs(self.directory)
+        total = fs.f_blocks * fs.f_frsize
+        free = fs.f_bavail * fs.f_frsize
+        # Match the worker cache floor (MY-58), including small volumes.
+        floor = max(min(40 << 30, total // 4), total // 100, 256 << 20)
+        needed += 4 * fs.f_frsize
+        if free < floor + needed:
+            raise CheckpointError("checkpoint_local_capacity", f"checkpoint needs {needed} bytes above the worker disk floor; {max(0, free-floor)} available")
+
+    def load_files(self) -> Path | None:
+        """Return the current file generation directory, or None on a fresh job."""
+        if self.protocol != _FILES_PROTOCOL:
+            raise CheckpointError("checkpoint_protocol_unsupported", "load_files requires the local_files policy")
+        saved = self._file_generation()
+        return self.directory / f"generation-{saved[0]}" if saved else None
+
+    @contextmanager
+    def save_files(self, *, expected_bytes: int) -> Iterator[Path]:
+        """Write files in the yielded directory, then publish a local completion marker."""
+        if self.protocol != _FILES_PROTOCOL:
+            raise CheckpointError("checkpoint_protocol_unsupported", "save_files requires the local_files policy")
+        if type(expected_bytes) is not int or expected_bytes < 0:
+            raise ValueError("expected_bytes must be a nonnegative integer")
+        with self._writer():
+            prior = self._file_generation()
+            if prior:
+                self._wait_accepted(*prior)
+            generation = (prior[0] if prior else 0) + 1
+            if generation >= 2**63:
+                raise OverflowError("checkpoint generation exhausted")
+            self._file_capacity(expected_bytes)
+            directory = self.directory / f"generation-{generation}"
+            try:
+                directory.mkdir(mode=0o700)
+            except FileExistsError as error:
+                raise CheckpointError("checkpoint_generation_conflict", "unpublished generation exists; preserve it for recovery") from error
+            yield directory
+            self._publish_files(directory, generation)
+
+    def _publish_files(self, directory: Path, generation: int) -> None:
+        files = {}
+
+        def fail(error: OSError) -> None:
+            raise error
+
+        for root, subdirs, names in os.walk(directory, topdown=False, onerror=fail):
+            for subdir in subdirs:
+                if (Path(root) / subdir).is_symlink():
+                    raise CheckpointError("checkpoint_generation_invalid", "checkpoint directory symlink refused")
+            for name in names:
+                path = Path(root) / name
+                ref_name = path.relative_to(self.directory).as_posix()
+                if "\\" in ref_name or ":" in ref_name:
+                    raise CheckpointError("checkpoint_generation_invalid", "invalid checkpoint path")
+                fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                with os.fdopen(fd, "rb") as stream:
+                    before = os.fstat(stream.fileno())
+                    if not stat.S_ISREG(before.st_mode):
+                        raise CheckpointError("checkpoint_generation_invalid", "checkpoint payload must be a regular file")
+                    digest = hashlib.sha256()
+                    size = 0
+                    for chunk in iter(lambda: stream.read(1 << 20), b""):
+                        digest.update(chunk)
+                        size += len(chunk)
+                    os.fsync(stream.fileno())
+                    after = os.fstat(stream.fileno())
+                    if size != before.st_size or size != after.st_size or before.st_mtime_ns != after.st_mtime_ns:
+                        raise CheckpointError("checkpoint_generation_invalid", "checkpoint file changed during save")
+                files[ref_name] = {"sha256": digest.hexdigest(), "size_bytes": size}
+            fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        if not files:
+            raise CheckpointError("checkpoint_generation_invalid", "file generation is empty")
+        marker = json.dumps({"protocol": _FILES_PROTOCOL, "myce_checkpoint": {"generation": generation, "files": files}}, sort_keys=True).encode("utf-8")
+        if len(marker) > 1 << 20:
+            raise CheckpointError("checkpoint_generation_invalid", "checkpoint manifest exceeds 1 MiB")
+        self._file_capacity(len(marker))
+        _atomic_local(self.directory / "generation.json", marker)
 
     def _save_local_locked(self, value: Any, name: str) -> Path:
         if name != "checkpoint.json":
@@ -214,6 +330,9 @@ class Checkpoint:
 
     def load(self, default: Any = None) -> Any:
         """Highest generation wins; legacy/tied saves use greatest filename."""
+        if self.protocol == _FILES_PROTOCOL:
+            directory = self.load_files()
+            return json.loads((directory / "checkpoint.json").read_bytes()) if directory else default
         if self.protocol:
             saved = self._generation()
             return saved[2] if saved else default
