@@ -22,6 +22,16 @@ owner_authority_unavailable requires the installation owner to restore access;
 owner_authority_unpinned requires provisioned HTTPS trust. Retain either refusal;
 credential extraction and TLS overrides are not recovery.
 
+## Idle memory rebase
+
+Use `myce host status HOST` to read `external_memory.rebase_progress`
+while an authorized rebase is pending. A delivery gap can pause qualified time.
+Confirmed activity resets it. Use `last_reset` and `last_delivery_issue` to
+match the reason and queue receipt time to the worker check-in. Settlement
+clears `rebase_requested_at` and sets `rebased_from`. Follow the
+[host maintenance runbook](https://github.com/1kuna/mycelium/blob/main/docs/operations.md)
+for the drain, rebase and return to service.
+
 ## Release work
 
 Read [operations](https://github.com/1kuna/mycelium/blob/main/docs/operations.md), [current rulings](https://github.com/1kuna/mycelium/blob/main/docs/DECISIONS.md#current-rulings)

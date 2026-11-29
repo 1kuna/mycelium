@@ -1395,11 +1395,13 @@ admission alone. Shared hosts retain a positive allowance.
 
 After a lasting change to a host's idle RAM footprint, use the
 owner-authorized `myce host rebase-memory HOST` while the host is drained or
-disabled. Keep the worker checked in and the host drained for one continuous
-hour of qualified idle readings. The prior idle margin and RAM owners' hold
-remain in force while samples accumulate. Busy samples, a lapse in fresh
-check-ins or a worker-session change restart the fresh window. Resuming early
-cancels the pending rebase.
+disabled. Keep the worker checked in and the host drained for an hour of
+qualified idle readings. The prior idle margin and RAM owners' hold remain in
+force while samples accumulate. Brief delivery delays and worker-session
+changes preserve progress. A gap longer than the fleet freshness limit pauses
+the count until qualified samples return. Confirmed activity restarts the hour
+and retains the highest qualified reading so far. Resuming early cancels the
+pending rebase.
 
 Run isolated probes and operator test commands through `myce dev` or
 `myce dev -- COMMAND`. While that runtime runs beside the managed worker,
@@ -1407,8 +1409,11 @@ its host RAM readings stay available for live pressure checks and are excluded
 from external memory history and idle rebase qualification. Close the dev
 runtime before starting a continuous rebase window.
 
-Use `myce host status HOST` to verify that `external_memory.rebase_requested_at`
-has cleared and `external_memory.rebased_from` identifies the new baseline.
+Use `myce host status HOST` to read `external_memory.rebase_progress`
+while the request is pending. It reports qualified time and the last reset and
+delivery issue, with the worker, receipt and processing times, prior qualified
+sample, and gap limit. Settlement clears `external_memory.rebase_requested_at`
+and sets `external_memory.rebased_from` to the start of the new baseline.
 Then use `myce host resume HOST` to resume admission. The new
 window retains the measured idle peak, and an existing RAM owners' hold uses
 the peak from the fresh evidence. Any later higher idle reading counts

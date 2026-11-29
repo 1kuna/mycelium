@@ -365,13 +365,6 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 		if old != nil && (old.Gone || q.unreported[m.ID] || q.networkQuiet || !q.s.NetworkRecoveryAt.IsZero() && old.LastSeen.Before(q.s.NetworkRecoveryAt)) {
 			q.discontinueContactCadence(m.ID)
 		}
-		var rebaseGap time.Duration
-		if r := q.s.ExternalMemory[hostID(&m)]; r != nil && r.Rebase != nil {
-			// Use the delivered cadence learned before this arrival. A gap
-			// must not qualify itself. Silence past the fleet liveness
-			// ceiling cannot establish continuity at any delivered cadence.
-			rebaseGap = min(q.workerArrivalAllowanceFrom(&m, 2*checkinPeriod(c.period)), fleetProofMaxAge)
-		}
 		ownersAge := 2 * checkinPeriod(c.period)
 		if m.memoryShadowOrder == healthReportOrder {
 			// The preceding delivered cadence accounts for time spent serving
@@ -395,12 +388,13 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 			return nil
 		}
 		body.next("checkin_memory")
-		q.recordExternalMemory(&m)
+		idleQualification := q.recordExternalMemory(&m)
 		if m.memoryShadowOrder == healthReportOrder {
 			q.observeMemoryOwners(&m, old, memoryReceivedAt, ownersAge)
-			if rebaseGap > 0 {
-				q.observeHostMemoryRebase(&m, memoryReceivedAt, rebaseGap)
+			if idleQualification == memoryWorkerLeaving && len(reports) != 0 {
+				idleQualification = memoryWorkerBusy
 			}
+			q.observeHostMemoryRebase(&m, memoryReceivedAt, idleQualification)
 		}
 		q.observePoolAvailability(&m, c.period, memoryReceivedAt)
 		if sample := q.poolAvailability[m.ID]; sample.session == m.Session && sample.at.Equal(memoryReceivedAt) {

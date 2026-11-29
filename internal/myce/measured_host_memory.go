@@ -84,16 +84,48 @@ func modelReportsQuiescent(reports []ModelReport) bool {
 // asserts local zero custody; the queue excludes every outstanding owner and
 // legacy sibling. Never infer idle from a reservation or an absent RSS sample.
 func (q *Queue) hostMemoryQuiescent(m *Machine) bool {
+	return q.hostMemoryQuiescence(m) == memoryIdle
+}
+
+type hostMemoryQuiescence string
+
+const (
+	memoryIdle          hostMemoryQuiescence = "idle"
+	memoryUnavailable   hostMemoryQuiescence = "memory_observation_unavailable"
+	memoryDevWorkload   hostMemoryQuiescence = "local_dev_workload"
+	memoryWorkerBusy    hostMemoryQuiescence = "worker_not_quiescent"
+	memoryWorkerLeaving hostMemoryQuiescence = "worker_leaving"
+	memoryHostBusy      hostMemoryQuiescence = "outstanding_host_custody"
+	memorySibling       hostMemoryQuiescence = "other_worker_on_host"
+)
+
+func (q *Queue) hostMemoryQuiescence(m *Machine) hostMemoryQuiescence {
 	o := m.MemoryObservation
-	if !validHostMemoryObservation(o) || o.AttributionUnknown || o.BaselineVersion != 1 || !o.Quiescent || !m.HostMemoryMeasured || m.HostMemoryError != "" || hostPreparing(m) {
-		return false
+	switch {
+	case !validHostMemoryObservation(o):
+		return memoryUnavailable
+	case o.AttributionUnknown:
+		return memoryDevWorkload
+	case m.Recovering, hostPreparing(m):
+		return memoryWorkerBusy
+	case o.BaselineVersion == 1 && !o.Quiescent:
+		// The worker clears its idle assertion merely by entering leave.
+		// Its attempt reports and the queue's custody still prove activity.
+		if m.Leaving {
+			return memoryWorkerLeaving
+		}
+		return memoryWorkerBusy
+	case o.BaselineVersion != 1 || !m.HostMemoryMeasured || m.HostMemoryError != "":
+		return memoryUnavailable
+	case len(q.hostObligations(hostID(m))) != 0:
+		return memoryHostBusy
 	}
 	for _, other := range q.s.Machines {
 		if other.ID != m.ID && hostID(other) == hostID(m) && !other.Gone && other.Replacement == nil {
-			return false
+			return memorySibling
 		}
 	}
-	return len(q.hostObligations(hostID(m))) == 0
+	return memoryIdle
 }
 
 // GiB remains the authored fallback, not a learned value written back to policy.
@@ -112,7 +144,7 @@ func deriveMeasuredHostMemoryBudget(m *Machine, policy HostMemoryBudget, role st
 	o := m.MemoryObservation
 	if h == nil || h.Quiescent == nil || h.Quiescent.Week.Samples == 0 || !validHostMemoryObservation(o) || o.BaselineVersion != 1 {
 		if rebasePending {
-			d.Reason = "using authored fallback while operator rebase awaits one continuous hour of quiescent samples"
+			d.Reason = "using authored fallback while operator rebase awaits an hour of qualified idle readings"
 		}
 		return policy, d
 	}
@@ -120,10 +152,10 @@ func deriveMeasuredHostMemoryBudget(m *Machine, policy HostMemoryBudget, role st
 	d.Reason = "using retained seven-day quiescent history"
 	if !h.RebasedFrom.IsZero() {
 		d.BaselineWindow, d.BaselineSince = "post_rebase", h.RebasedFrom
-		d.Reason = "operator rebase qualified by one continuous hour of quiescent samples"
+		d.Reason = "operator rebase qualified by an hour of idle readings"
 	}
 	if rebasePending {
-		d.Reason = "keeping current baseline while operator rebase awaits one continuous hour of quiescent samples"
+		d.Reason = "keeping current baseline while operator rebase awaits an hour of qualified idle readings"
 	}
 	d.History = h.Quiescent.Week
 	d.TotalGB, d.BaselineMaxGB = o.TotalGB, d.History.MaxGB
