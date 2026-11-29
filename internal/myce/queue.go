@@ -2073,7 +2073,7 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 				return checkpointProgress(progress.path)
 			})
 			if errors.Is(progress.err, os.ErrNotExist) {
-				progress.err = nil
+				progress.durable, progress.err = 0, nil
 			}
 		}
 	}
