@@ -3481,6 +3481,12 @@
             "null"
           ]
         },
+        "owners_hold_gb": {
+          "type": "number"
+        },
+        "owners_peak_gb": {
+          "type": "number"
+        },
         "reserved_gb": {
           "type": "number"
         },

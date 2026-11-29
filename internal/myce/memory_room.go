@@ -136,7 +136,11 @@ func (q *Queue) hostMemoryTerms(m *Machine) *HostMemoryTerms {
 	if l == nil || !m.HostMemoryMeasured || m.HostMemoryError != "" {
 		return nil
 	}
-	return &HostMemoryTerms{CapacityGB: l.SignedRoomGB + l.ReservedGB, ChargedGB: l.ReservedGB, RoomGB: l.SignedRoomGB}
+	return &HostMemoryTerms{
+		CapacityGB: l.SignedRoomGB + l.ReservedGB, ChargedGB: l.ReservedGB, RoomGB: l.SignedRoomGB,
+		AvailableGB: l.AvailableGB, LiveGB: l.CapacityGB, PendingGB: l.GrowthGB, AllowanceGB: q.poolAllowance(m),
+		OwnersHoldGB: l.OwnersHoldGB, OwnersPeakGB: l.OwnersPeakGB,
+	}
 }
 
 // hostRoomAfter is target m's signed room once jobs and slots release.

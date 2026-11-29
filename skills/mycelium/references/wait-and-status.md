@@ -46,8 +46,11 @@ project and reason with their `ids`. Full job objects need
   job summaries with committed reasons. Add `jobs` for placement diagnostics.
   `--sections work,storage,alerts,efficiency,usage,diagnostics` selects retained
   collections. Python: `client.status(sections="work,storage")`. A machine's
-  host RAM is `host_memory`: `capacity_gb`, `charged_gb`, `room_gb` (room =
-  capacity − charged; negative is debt). `free_host_memory_gb`,
+  host RAM is `host_memory`. Compare `available_gb` with `live_gb` after
+  the effective keep, `pending_gb` for outstanding growth, `allowance_gb`
+  for the RAM allowance, and `owners_hold_gb` for the retained deduction
+  against `owners_peak_gb`. `room_gb` is admissible RAM
+  (`capacity_gb` minus `charged_gb`; negative is debt). `free_host_memory_gb`,
   `host_memory_in_use_gb`, `host_available_memory_gb`,
   `effective_host_memory_budget_gb` and `memory_allowance_bytes` are legacy fields. Replaced worker identities appear only in
   `--history`.

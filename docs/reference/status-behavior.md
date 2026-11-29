@@ -176,8 +176,12 @@ local-exclusion verdict.
 Use the `host_memory_ledger` attached to the same admission decision.
 `capacity_gb - growth_gb` is remaining physical room and
 `allowance_gb - reserved_gb` is remaining allowance room. Admission uses the
-smaller amount and applies any shared-interactive cap. `available_gb` already
+smaller amount, applies any shared-interactive cap and deducts
+`owners_hold_gb` when an owners' peak is retained. `available_gb` already
 excludes the explicit reserve and owner charges include launch slack.
+A machine's `host_memory` shows the same deduction and peak, along with the
+reported availability, live RAM after the effective keep, pending growth,
+allowance and resulting admission room.
 A later machine reading may describe different occupancy. Linux
 `MemAvailable` includes reclaimable cache. Missing evidence stays unknown.
 
