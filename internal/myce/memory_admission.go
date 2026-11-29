@@ -42,7 +42,7 @@ type HostMemoryLedger struct {
 	AvailableGB    float64           `json:"available_gb"`
 	PhysicalGB     float64           `json:"physical_gb,omitempty"`
 	RawAvailableGB *float64          `json:"raw_available_gb,omitempty"`
-	MarginGB       float64           `json:"margin_gb"`
+	MarginGB       float64           `json:"margin_gb,omitempty"`
 	CapacityGB     float64           `json:"capacity_gb"`
 	AllowanceGB    float64           `json:"allowance_gb"`
 	ReservedGB     float64           `json:"reserved_gb"`
