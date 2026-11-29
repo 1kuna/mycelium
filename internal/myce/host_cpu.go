@@ -53,9 +53,14 @@ func normalizeResources(s *Spec) error {
 		return reject("job_capacity_invalid", errors.New("needs.min_cpu_cores must be nonnegative"))
 	}
 	if !s.extensionJob() && !n.Platform.Any && len(n.Platform.Required)+len(n.Platform.Preferred) == 0 {
-		if n.GPU != nil || n.Model != "" || n.MinDeviceMemoryGB > 0 {
+		switch {
+		case n.CPUCores > 0:
+			// An authored legacy core count without a platform denotes CPU
+			// work. Keep validation of conflicting GPU fields on that path.
+			n.Platform = Platform{Required: []string{"cpu"}}
+		case n.GPU != nil || n.Model != "" || n.MinDeviceMemoryGB > 0:
 			n.Platform = Platform{Any: true}
-		} else if n.CPUCores > 0 || n.MinCPUCores > 0 || n.MemoryGB == 0 {
+		case n.MinCPUCores > 0 || n.MemoryGB == 0:
 			// An authored memory_gb alone can mean RAM or VRAM. Preserve the
 			// platform check for that ambiguous legacy form.
 			n.Platform = Platform{Required: []string{"cpu"}}
