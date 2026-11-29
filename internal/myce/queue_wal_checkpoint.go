@@ -101,10 +101,12 @@ func checkpointQueueWAL(ctx context.Context, db *sql.DB) (pending bool) {
 	started := holdNow(nil)
 	var busy, frames, copied int
 	err := db.QueryRowContext(ctx, "PRAGMA wal_checkpoint(PASSIVE)").Scan(&busy, &frames, &copied)
-	duration := holdNow(nil).Sub(started)
+	ended := holdNow(nil)
+	duration := ended.Sub(started)
 	budget := holdTelemetry("queue_wal_checkpoint")
-	if ctx.Err() == nil && (err != nil || budget.admit(duration)) {
-		log.Printf("event=queue_wal_checkpoint duration_ms=%.3f busy=%d wal_frames=%d checkpointed_frames=%d failed=%t", holdMS(duration), busy, frames, copied, err != nil)
+	slow := budget.admit(duration)
+	if ctx.Err() == nil && (err != nil || slow || duration >= slowQueueAttribution) {
+		log.Printf("event=queue_wal_checkpoint duration_ms=%.3f busy=%d wal_frames=%d checkpointed_frames=%d failed=%t started_unix_ns=%d ended_unix_ns=%d", holdMS(duration), busy, frames, copied, err != nil, started.UnixNano(), ended.UnixNano())
 	}
 	// SQLite returns -1/-1 when no WAL has been opened. Another writer can
 	// have been active when this connection tried to open the database.

@@ -285,3 +285,23 @@ The unchanged ten-second check-in deadline must hold under representative
 production bursts, without false quiet losses. Collect every workload failure,
 retain a compact receipt and remove disposable payloads after process release.
 Native Linux proof and #527's measured-protection acceptance remain open.
+
+## Joining slow requests to queue owners (#2257)
+
+Within one queue process, join the inclusive ranges in a request's
+`blocking_writer_turns` to `queue_writer_turn.writer_turn`. A request can have
+several ranges and can have its own `acquired_writer_turns`. The turn event
+records its operation, start and end, dispatch delay, physical acquisition wait,
+physical mutex hold, off-lock preparation and write time, and synchronous
+commit time. Commit is included in the write phase. Join a physical waiter to
+`queue_reader_release.blocking_writer_turn` for readers that release while its
+writer is trying to acquire the physical mutex.
+
+Use the checkpoint event's start and end to check for concurrent device work.
+A passive checkpoint runs independently of the writer. Check-in request
+durations or mutex waits at or above 2 s are emitted regardless of adaptive
+sampling. The request count still comes from the latency summary or request
+health counters. For live acceptance, record a full natural busy hour from one
+serving process and include submit and claim traffic. If one synchronous commit
+alone consumes the latency budget, use the storage measurements in #2245 to
+qualify isolation while keeping FULL durability.

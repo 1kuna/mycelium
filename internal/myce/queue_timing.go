@@ -63,7 +63,7 @@ func logQueueHold(duration time.Duration, operation string, fn func() error, pha
 	detail := ""
 	if len(phases) != 0 {
 		p := phases[0]
-		detail = fmt.Sprintf(" mutex_hold_ms=%.3f off_lock_write_ms=%.3f", holdMS(p.mutexHold()), holdMS(p.offLock))
+		detail = fmt.Sprintf(" writer_turn=%d mutex_hold_ms=%.3f off_lock_write_ms=%.3f", p.turn, holdMS(p.mutexHold()), holdMS(p.offLock))
 		if p.offLockPrep != 0 {
 			detail += fmt.Sprintf(" off_lock_prepare_ms=%.3f", holdMS(p.offLockPrep))
 		}
@@ -86,6 +86,7 @@ type queueUpdateTiming struct {
 	started   time.Time
 	lockedAt  time.Time
 	mutexWait time.Duration
+	turn      queueTurnWait
 	offLock   time.Duration
 	sqlCommit time.Duration
 	// Instruction polls opt in to distinguish pool acquisition from work.
@@ -116,28 +117,44 @@ func newQueueUpdateTiming() *queueUpdateTiming {
 	return &queueUpdateTiming{started: time.Now()}
 }
 
+type tracedWriter interface {
+	lockTraced(uintptr) queueTurnWait
+}
+
+func lockQueueWriter(mu sync.Locker, pc uintptr) queueTurnWait {
+	if writer, ok := mu.(tracedWriter); ok {
+		return writer.lockTraced(pc)
+	}
+	mu.Lock()
+	return queueTurnWait{}
+}
+
 func (t *queueUpdateTiming) lock(mu sync.Locker) {
+	pc, _, _, _ := runtime.Caller(1)
 	if t == nil {
-		mu.Lock()
+		lockQueueWriter(mu, pc)
 		return
 	}
 	started := holdNow(t.clock)
-	mu.Lock()
+	t.turn = lockQueueWriter(mu, pc)
 	t.lockedAt = holdNow(t.clock)
 	t.mutexWait = t.lockedAt.Sub(started)
 }
 
-// The detached cancellation waiter may touch only the mutex, never caller
-// timing state: callers can log that state as soon as cancellation returns.
+// A cancelled waiter never writes to caller timing. Its local trace is read
+// only after lockUploadContext has handed over ownership through the channel.
 func (t *queueUpdateTiming) lockContext(ctx context.Context, mu sync.Locker) error {
 	var started time.Time
 	if t != nil {
 		started = holdNow(t.clock)
 	}
-	if err := lockUploadContext(ctx, mu.Lock, mu.Unlock); err != nil {
+	pc, _, _, _ := runtime.Caller(1)
+	var turn queueTurnWait
+	if err := lockUploadContext(ctx, func() { turn = lockQueueWriter(mu, pc) }, mu.Unlock); err != nil {
 		return err
 	}
 	if t != nil {
+		t.turn = turn
 		t.lockedAt = holdNow(t.clock)
 		t.mutexWait = t.lockedAt.Sub(started)
 	}
@@ -176,6 +193,7 @@ func (t *queueUpdateTiming) observe(fn func(time.Duration, time.Duration)) {
 // Sampled timestamps only; queue decisions always use q.clock. The optional
 // telemetry clock permits deterministic slow-update tests without sleeping.
 type queueHoldPhases struct {
+	turn          uint64
 	persistence   queuePersistenceTiming
 	clock         Clock
 	started, last time.Time
@@ -344,4 +362,41 @@ func (t *queueBodyTimer) next(name string) {
 func (t *queueBodyTimer) finish() {
 	t.q.bodyPhaseFinish(t.name, t.started)
 	t.started = time.Time{}
+}
+
+// Wall-clock evidence only. Turn numbers refer to this queue process's
+// writer, including turns that drop the physical mutex to commit.
+const slowQueueAttribution = 2 * time.Second
+
+type queueTurnWait struct {
+	first, last, turn                uint64 // The blocking writer range is inclusive.
+	writer, dispatch, physical, read time.Duration
+}
+
+type queueTurnHold struct {
+	id                         uint64
+	pc                         uintptr
+	started, locked, ended     time.Time
+	physicalWait, physicalHold time.Duration
+	prepare, write             time.Duration
+	dispatch, commit           time.Duration
+}
+
+func (h queueTurnHold) log() {
+	name := "unknown"
+	if fn := runtime.FuncForPC(h.pc); fn != nil {
+		name = fn.Name()
+	}
+	// Every contended owner is emitted, including short turns which add up
+	// under sustained load. Resolve names and print only after both releases.
+	log.Printf("event=queue_writer_turn writer_turn=%d operation=%q started_unix_ns=%d ended_unix_ns=%d duration_ms=%.3f dispatch_ms=%.3f physical_wait_ms=%.3f mutex_hold_ms=%.3f off_lock_prepare_ms=%.3f off_lock_write_ms=%.3f persist_sync_commit_ms=%.3f",
+		h.id, name, h.started.UnixNano(), h.ended.UnixNano(), holdMS(h.ended.Sub(h.started)), holdMS(h.dispatch), holdMS(h.physicalWait), holdMS(h.physicalHold), holdMS(h.prepare), holdMS(h.write), holdMS(h.commit))
+}
+
+func logQueueReaderRelease(writer uint64, pc uintptr) {
+	name := "unknown"
+	if fn := runtime.FuncForPC(pc); fn != nil {
+		name = fn.Name()
+	}
+	log.Printf("event=queue_reader_release blocking_writer_turn=%d operation=%q ended_unix_ns=%d", writer, name, time.Now().UnixNano())
 }

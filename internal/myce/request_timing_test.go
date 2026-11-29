@@ -38,6 +38,7 @@ func TestRequestTimingSlowHandler(t *testing.T) {
 		w.WriteHeader(http.StatusAccepted)
 	})
 	q.mu.Lock()
+	blocker := q.mu.turn.id
 	go func() {
 		defer close(done)
 		r := httptest.NewRequest("POST", "/test/private-id?token=private-query", strings.NewReader("private-body"))
@@ -45,6 +46,7 @@ func TestRequestTimingSlowHandler(t *testing.T) {
 		q.measureRequests(mux, mux.patterns).ServeHTTP(httptest.NewRecorder(), r)
 	}()
 	<-waiting
+	await(t, func() bool { return q.mu.progress().Waiting == 1 })
 	<-time.After(25 * time.Millisecond)
 	q.mu.Unlock()
 	<-done
@@ -61,7 +63,15 @@ func TestRequestTimingSlowHandler(t *testing.T) {
 		}
 	}
 	var total, wait, hold, after float64
+	owner := testLogEvent(t, line, "queue_writer_turn")
+	if !strings.Contains(owner, fmt.Sprintf("writer_turn=%d ", blocker)) || !strings.Contains(owner, "TestRequestTimingSlowHandler") {
+		t.Fatalf("missing owner for turn %d: %s", blocker, owner)
+	}
 	line = testLogEvent(t, line, "slow_request")
+	if !strings.Contains(line, fmt.Sprintf("blocking_writer_turns=%q", fmt.Sprintf("%d-%d", blocker, blocker))) ||
+		!strings.Contains(line, fmt.Sprintf("acquired_writer_turns=%q", fmt.Sprint(blocker+1))) {
+		t.Fatalf("missing join to blocked and acquired turns: %s", line)
+	}
 	i := strings.Index(line, "duration_ms=")
 	if _, err := fmt.Sscanf(line[i:], "duration_ms=%f mutex_measured=true mutex_wait_ms=%f mutex_hold_ms=%f after_unlock_ms=%f", &total, &wait, &hold, &after); err != nil {
 		t.Fatal(err, line)

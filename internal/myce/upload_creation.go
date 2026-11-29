@@ -59,7 +59,8 @@ func lockUploadContext(ctx context.Context, lock, unlock func()) error {
 
 func (q *Queue) lockUploadRead(ctx context.Context) (func(), error) {
 	started := time.Now()
-	if err := lockUploadContext(ctx, q.mu.RLock, q.mu.RUnlock); err != nil {
+	var turn queueTurnWait
+	if err := lockUploadContext(ctx, func() { turn = q.mu.rlockTraced() }, q.mu.RUnlock); err != nil {
 		return nil, err
 	}
 	locked := time.Now()
@@ -67,7 +68,7 @@ func (q *Queue) lockUploadRead(ctx context.Context) (func(), error) {
 		done := time.Now()
 		q.mu.RUnlock()
 		if span := spanFrom(ctx); span != nil {
-			span.observe(locked.Sub(started), done.Sub(locked), done)
+			span.observeTurn(locked.Sub(started), done.Sub(locked), done, turn)
 		}
 	}, nil
 }

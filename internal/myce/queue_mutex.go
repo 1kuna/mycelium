@@ -1,6 +1,7 @@
 package myce
 
 import (
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -8,7 +9,7 @@ import (
 
 // queueMutex keeps observation at the mutex boundary, including direct locks
 // and requestLock sections outside updateRequest. Writer turns are always fair;
-// without a pressure sensor or hold callback, telemetry needs no wall-clock reads.
+// lightweight fixture mutexes can omit telemetry wall-clock reads.
 type queueMutex struct {
 	mu       sync.RWMutex
 	writers  queueWriters
@@ -17,6 +18,12 @@ type queueMutex struct {
 	// Protected by mu. Raw readers wait for the writer's journal to be
 	// published or undone. Immutable committed views bypass this barrier.
 	committing chan struct{}
+
+	// The writer owns this trace across physical unlock and reacquisition.
+	traceTurns     bool // Set before publication.
+	turn           queueTurnHold
+	readerWaiters  atomic.Int64
+	physicalWriter atomic.Uint64
 
 	// Configure only while the queue is idle. The callback must not reenter
 	// the queue. Concurrent readers count as one occupied interval, since a
@@ -46,23 +53,50 @@ func (m *queueMutex) progress() QueueProgress {
 }
 
 func (m *queueMutex) Lock() {
-	m.lock(false)
+	var pc uintptr
+	if m.traceTurns {
+		pc, _, _, _ = runtime.Caller(1)
+	}
+	m.lock(false, pc)
 }
 
-func (m *queueMutex) lock(submission bool) {
+func (m *queueMutex) lock(submission bool, pc uintptr) queueTurnWait {
 	m.waiting.Add(1)
 	p, w := m.waitPressure()
-	m.writers.acquire(submission)
-	m.mu.Lock()
+	var started time.Time
+	if m.traceTurns {
+		started = time.Now()
+	}
+	id, first, granted := m.writers.acquire(submission, started)
+	trace := m.lockPhysical(started, granted, id, first, pc)
 	m.waiting.Add(-1)
 	if m.control != nil {
 		m.control.begin()
 	}
 	m.acquirePressure(p, w)
 	m.enter()
+	return trace
+}
+
+func (m *queueMutex) lockPhysical(started, granted time.Time, id, first uint64, pc uintptr) queueTurnWait {
+	if !m.traceTurns {
+		m.mu.Lock()
+		return queueTurnWait{}
+	}
+	locking := time.Now()
+	m.lockPhysicalFor(id)
+	locked := time.Now()
+	m.turn = queueTurnHold{id: id, pc: pc, started: granted, locked: locked, dispatch: locking.Sub(granted), physicalWait: locked.Sub(locking)}
+	return queueTurnWait{first: first, last: id - 1, turn: id, writer: granted.Sub(started), dispatch: locking.Sub(granted), physical: locked.Sub(locking)}
 }
 
 func (m *queueMutex) Unlock() {
+	turn := m.turn
+	readersWaiting := m.readerWaiters.Load() > 0
+	if m.traceTurns {
+		turn.ended = time.Now()
+		turn.physicalHold += turn.ended.Sub(turn.locked)
+	}
 	m.releases.Add(1)
 	m.leave()
 	if p := m.pressure.Load(); p != nil {
@@ -73,10 +107,31 @@ func (m *queueMutex) Unlock() {
 	} else {
 		m.mu.Unlock()
 	}
-	m.writers.release()
+	contended := m.writers.release()
+	if m.traceTurns && (contended || readersWaiting || turn.ended.Sub(turn.started) >= slowQueueAttribution) {
+		turn.log()
+	}
 }
 
 func (m *queueMutex) RLock() {
+	m.rlockTraced()
+}
+
+func (m *queueMutex) rlockTraced() (trace queueTurnWait) {
+	if m.traceTurns {
+		m.readerWaiters.Add(1)
+		state := m.writers.owner.Load()
+		trace.first = (state >> 1) + 1 - (state & 1)
+		started := time.Now()
+		defer func() {
+			trace.last = m.writers.owner.Load() >> 1
+			if trace.first > trace.last {
+				trace.first = 0
+			}
+			trace.read = time.Since(started)
+			m.readerWaiters.Add(-1)
+		}()
+	}
 	m.waiting.Add(1)
 	p, w := m.waitPressure()
 	m.mu.RLock()
@@ -92,29 +147,55 @@ func (m *queueMutex) RLock() {
 	}
 	m.acquirePressure(p, w)
 	m.enter()
+	return trace
+}
+
+func (m *queueMutex) lockPhysicalFor(turn uint64) {
+	m.physicalWriter.Store(turn)
+	m.mu.Lock()
+	m.physicalWriter.Store(0)
 }
 
 // Drop the physical lock, keeping the writer turn and its control-service
 // accounting. No later writer can invalidate the prepared row batch. A
 // reader of mutable state must wait while the transaction journal is live.
-func (m *queueMutex) commitOutsideLock(speculative bool, write func() error) error {
+func (m *queueMutex) commitOutsideLock(speculative, preparing bool, work func() error) error {
 	if speculative {
 		m.committing = make(chan struct{})
+	}
+	var released time.Time
+	if m.traceTurns {
+		released = time.Now()
+		m.turn.physicalHold += released.Sub(m.turn.locked)
 	}
 	m.leave()
 	m.mu.Unlock()
 	defer func() {
-		m.mu.Lock()
+		var relocking time.Time
+		if m.traceTurns {
+			relocking = time.Now()
+			m.lockPhysicalFor(m.turn.id)
+			m.turn.locked = time.Now()
+			m.turn.physicalWait += m.turn.locked.Sub(relocking)
+			if preparing {
+				m.turn.prepare += relocking.Sub(released)
+			} else {
+				m.turn.write += relocking.Sub(released)
+			}
+		} else {
+			m.mu.Lock()
+		}
 		if m.committing != nil {
 			close(m.committing)
 			m.committing = nil
 		}
 		m.enter()
 	}()
-	return write()
+	return work()
 }
 
 func (m *queueMutex) RUnlock() {
+	writer := m.physicalWriter.Load()
 	m.releases.Add(1)
 	m.leave()
 	if p := m.pressure.Load(); p != nil {
@@ -125,15 +206,21 @@ func (m *queueMutex) RUnlock() {
 	} else {
 		m.mu.RUnlock()
 	}
+	if writer != 0 {
+		pc, _, _, _ := runtime.Caller(1)
+		logQueueReaderRelease(writer, pc)
+	}
 }
 
 func (m *queueMutex) TryLock() bool {
-	if !m.writers.tryAcquire() {
+	id := m.writers.tryAcquire(m.mu.TryLock)
+	if id == 0 {
 		return false
 	}
-	if !m.mu.TryLock() {
-		m.writers.release()
-		return false
+	if m.traceTurns {
+		now := time.Now()
+		pc, _, _, _ := runtime.Caller(1)
+		m.turn = queueTurnHold{id: id, pc: pc, started: now, locked: now}
 	}
 	if m.control != nil {
 		m.control.begin()
@@ -152,26 +239,36 @@ type queueWriters struct {
 	mu         sync.Mutex
 	active     bool
 	submission bool
+	turn       uint64
+	owner      atomic.Uint64 // High bits: most recent grant; low bit: active.
 	head, tail [2]*queueWriter
 }
 
 type queueWriter struct {
-	ready chan struct{}
-	next  *queueWriter
+	ready    chan struct{}
+	turn     uint64
+	granted  time.Time
+	measured bool
+	next     *queueWriter
 }
 
-func (w *queueWriters) acquire(submission bool) {
+func (w *queueWriters) acquire(submission bool, started time.Time) (turn, first uint64, granted time.Time) {
 	w.mu.Lock()
 	if !w.active {
 		w.active, w.submission = true, submission
+		turn = w.grant()
+		if !started.IsZero() {
+			granted = time.Now()
+		}
 		w.mu.Unlock()
-		return
+		return turn, 0, granted
 	}
+	first = w.turn
 	class := 0
 	if submission {
 		class = 1
 	}
-	waiter := &queueWriter{ready: make(chan struct{})}
+	waiter := &queueWriter{ready: make(chan struct{}), measured: !started.IsZero()}
 	if w.tail[class] == nil {
 		w.head[class] = waiter
 	} else {
@@ -180,19 +277,27 @@ func (w *queueWriters) acquire(submission bool) {
 	w.tail[class] = waiter
 	w.mu.Unlock()
 	<-waiter.ready
+	return waiter.turn, first, waiter.granted
 }
 
-func (w *queueWriters) tryAcquire() bool {
+func (w *queueWriters) tryAcquire(tryPhysical func() bool) uint64 {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if w.active {
-		return false
+	if w.active || !tryPhysical() {
+		return 0
 	}
 	w.active, w.submission = true, false
-	return true
+	return w.grant()
 }
 
-func (w *queueWriters) release() {
+// Called with w.mu. Grant order is the join order for diagnostic owners.
+func (w *queueWriters) grant() uint64 {
+	w.turn++
+	w.owner.Store(w.turn<<1 | 1)
+	return w.turn
+}
+
+func (w *queueWriters) release() bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	class := 1
@@ -208,15 +313,27 @@ func (w *queueWriters) release() {
 			w.tail[class] = nil
 		}
 		w.submission = class == 1
+		next.turn = w.grant()
+		if next.measured {
+			next.granted = time.Now()
+		}
 		close(next.ready)
-	} else {
-		w.active = false
+		return true
 	}
+	w.active = false
+	w.owner.Store(w.turn << 1)
+	return false
 }
 
 type submissionMutex struct{ *queueMutex }
 
-func (m submissionMutex) Lock() { m.queueMutex.lock(true) }
+func (m submissionMutex) Lock() {
+	pc, _, _, _ := runtime.Caller(1)
+	m.queueMutex.lock(true, pc)
+}
+
+func (m *queueMutex) lockTraced(pc uintptr) queueTurnWait     { return m.lock(false, pc) }
+func (m submissionMutex) lockTraced(pc uintptr) queueTurnWait { return m.queueMutex.lock(true, pc) }
 
 type submissionTurnKey struct{}
 
