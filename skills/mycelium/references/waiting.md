@@ -197,8 +197,12 @@ task; agents never change limits, core patterns or drivers. See
 `disk_headroom` means no eligible host currently has the free space the job
 writes: inputs, outputs, work dir and `TMPDIR` scratch (learned or
 `disk.scratch_bytes`), checkpoints, and an environment build or declared model
-snapshot the host has not cached. The reason names the volume, `disk: N GiB needed, M GiB free on HOST`.
-Keep the same job; it starts when a host frees space or a larger one joins.
+snapshot the host has not cached. The reason names the volume, the bytes
+available above its floor, and the estimated bytes by source. A scratch charge
+identifies the declared `disk.scratch_bytes` or exact or family measurements.
+For a capacity wait, keep the same job while space becomes available.
+If the declaration caused the hold, check `disk.scratch_bytes` in the source
+spec against the expected peak before using a revised spec.
 Lowering the hint below a measured peak changes nothing, because the measured peak wins.
 
 `staging_storage_full` means a worker refused an input before the command

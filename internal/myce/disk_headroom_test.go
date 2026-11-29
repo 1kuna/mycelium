@@ -38,6 +38,9 @@ func TestDiskHeadroomHoldsAndRecovers(t *testing.T) {
 	if held.State != "queued" || held.DiagnosticCode != "disk_headroom" {
 		t.Fatalf("not a temporary typed hold: %+v", held)
 	}
+	if held.Hold == nil || !strings.Contains(held.Hold.Detail, "outputs (manifest or disk.output_bytes)=2147483648 bytes") {
+		t.Fatalf("hold did not report the source of the estimate: %+v", held.Hold)
+	}
 	for _, part := range []string{"disk-host", "free=2147483648", "floor=1073741824", "need=2147483648"} {
 		if !strings.Contains(held.Reason, part) {
 			t.Fatalf("missing %q: %s", part, held.Reason)

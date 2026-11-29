@@ -21,13 +21,16 @@ type DiskNeeds struct {
 // diskWork is disk demand beyond manifests: work dir/TMPDIR scratch (learned
 // or declared), an environment build and model snapshots this host has not
 // cached yet.
-type diskWork struct{ scratch, environment, modelSnapshots uint64 }
+type diskWork struct {
+	scratch, environment, modelSnapshots uint64
+	scratchSource                        string
+}
 
 func declaredDiskWork(j *Job) diskWork {
 	if j.Spec.Disk == nil {
 		return diskWork{}
 	}
-	return diskWork{scratch: j.Spec.Disk.ScratchBytes}
+	return diskWork{scratch: j.Spec.Disk.ScratchBytes, scratchSource: "declared disk.scratch_bytes"}
 }
 
 // A measured peak (this exact work's, else its family's) beats the hint
@@ -38,8 +41,9 @@ func (q *Queue) diskWork(j *Job, m *Machine) diskWork {
 		return w
 	}
 	if q.hasStorageProgram(j) {
-		if p, _, ok := q.learnedStorage(j, q.storageKey(j, m)); ok {
+		if p, basis, ok := q.learnedStorage(j, q.storageKey(j, m)); ok {
 			w.scratch = p.Scratch.need(p.AllocationUnit)
+			w.scratchSource = basis
 		}
 	}
 	if q.environmentSizesKnown() {
@@ -136,10 +140,12 @@ func projectedDiskNeed(j *Job) uint64 {
 	return addDiskBytes(addDiskBytes(input, output), diskInputCacheBytes(j))
 }
 func diskVolumeNeed(j *Job, v DiskVolume, machines ...*Machine) (uint64, bool) {
-	return diskVolumeNeedWith(j, v, declaredDiskWork(j), machines...)
+	demand, relevant := diskVolumeDemand(j, v, declaredDiskWork(j), machines...)
+	return demand.total(), relevant
 }
 func (q *Queue) diskVolumeNeed(j *Job, v DiskVolume, m *Machine) (uint64, bool) {
-	return diskVolumeNeedWith(j, v, q.diskWork(j, m), m)
+	demand, relevant := diskVolumeDemand(j, v, q.diskWork(j, m), m)
+	return demand.total(), relevant
 }
 
 func checkpointDiskBytes(j *Job) uint64 {
@@ -154,36 +160,103 @@ func checkpointDiskBytes(j *Job) uint64 {
 	return 0
 }
 
-func diskVolumeNeedWith(j *Job, v DiskVolume, work diskWork, machines ...*Machine) (uint64, bool) {
+type diskCharge int
+
+const (
+	diskStagedFiles diskCharge = iota
+	diskCachedFiles
+	diskSharedInputs
+	diskOutput
+	diskScratch
+	diskSpool
+	diskCheckpoint
+	diskEnvironment
+	diskSnapshots
+	diskChargeCount
+)
+
+// Keep the arithmetic and its attribution together. Format only failed
+// admissions, since the scheduler also evaluates this on passing routes.
+type diskDemand [diskChargeCount]uint64
+
+func (d *diskDemand) add(charge diskCharge, bytes uint64) {
+	d[charge] = addDiskBytes(d[charge], bytes)
+}
+
+func (d diskDemand) total() uint64 {
+	var total uint64
+	for _, bytes := range d {
+		total = addDiskBytes(total, bytes)
+	}
+	return total
+}
+
+func (d diskDemand) detail(work diskWork) string {
+	scratch := work.scratchSource
+	switch scratch {
+	case "exact":
+		scratch = "scratch from exact accepted peaks and measured margin"
+	case "family":
+		scratch = "scratch from accepted family peaks and measured margin"
+	}
+	labels := [diskChargeCount]string{
+		diskStagedFiles:  "staged inputs (manifest or disk.input_bytes)",
+		diskCachedFiles:  "file-cache input copies",
+		diskSharedInputs: "uncached shared inputs",
+		diskOutput:       "outputs (manifest or disk.output_bytes)",
+		diskScratch:      scratch,
+		diskSpool:        "output spool copy",
+		diskCheckpoint:   "checkpoints (manifest or disk.checkpoint_bytes)",
+		diskEnvironment:  "measured uncached environment",
+		diskSnapshots:    "measured uncached model snapshots",
+	}
+	var parts []string
+	for charge, bytes := range d {
+		if bytes > 0 {
+			parts = append(parts, fmt.Sprintf("%s=%d bytes", labels[charge], bytes))
+		}
+	}
+	if len(parts) == 0 {
+		return "; no estimated job writes on this volume"
+	}
+	return "; estimate: " + strings.Join(parts, ", ")
+}
+
+func diskVolumeDemand(j *Job, v DiskVolume, work diskWork, machines ...*Machine) (diskDemand, bool) {
 	input, output := diskInputOutput(j)
 	spool := uint64(0)
 	if j.Spec.OutputDelivery == asyncNAS {
 		spool = output // Immutable unaccepted spool beside the work files.
 	}
-	// Outputs are written inside the work dir, so scratch covers them.
-	output = addDiskBytes(max(output, work.scratch), spool)
 	// Keep existing disk admission on NAS-present workers. While NAS is
 	// unavailable, charge local_first checkpoint bytes to worker state.
 	localCheckpoint := j.Spec.localFirst() && len(machines) > 0 && machines[0] != nil && storageRootUnavailable(machines[0], "nas")
-	var need uint64
+	var demand diskDemand
 	relevant := false
 	for _, root := range v.Roots {
 		switch root {
 		case "data":
 			relevant = true
-			need = addDiskBytes(need, addDiskBytes(input, output))
+			demand.add(diskStagedFiles, input)
+			// Outputs are written inside the work dir, so scratch covers them.
+			if work.scratch >= output && work.scratch > 0 {
+				demand.add(diskScratch, work.scratch)
+			} else {
+				demand.add(diskOutput, output)
+			}
+			demand.add(diskSpool, spool)
 			if localCheckpoint {
-				need = addDiskBytes(need, checkpointDiskBytes(j))
+				demand.add(diskCheckpoint, checkpointDiskBytes(j))
 			}
 			if j.Spec.ephemeral() {
 				for _, private := range j.Spec.SharedInputs {
-					need = addDiskBytes(need, uint64(private.bytes()))
+					demand.add(diskSharedInputs, uint64(private.bytes()))
 					if private.Archive != "" {
-						need = addDiskBytes(need, uint64(private.SizeBytes))
+						demand.add(diskSharedInputs, uint64(private.SizeBytes))
 					}
 				}
 				if j.Spec.Disk != nil {
-					need = addDiskBytes(need, j.Spec.Disk.CheckpointBytes)
+					demand.add(diskCheckpoint, j.Spec.Disk.CheckpointBytes)
 				}
 			}
 		case "file-cache":
@@ -192,16 +265,17 @@ func diskVolumeNeedWith(j *Job, v DiskVolume, work diskWork, machines ...*Machin
 			}
 			cache := diskInputCacheBytes(j)
 			relevant = relevant || cache > 0 || len(j.Spec.SharedInputs) > 0 || work.modelSnapshots > 0
-			need = addDiskBytes(addDiskBytes(need, cache), work.modelSnapshots)
+			demand.add(diskCachedFiles, cache)
+			demand.add(diskSnapshots, work.modelSnapshots)
 			for _, input := range j.Spec.SharedInputs {
 				if len(machines) > 0 && machines[0] != nil && slices.Contains(machines[0].CachedSharedInputs, input.key()) {
 					continue
 				}
 				if input.bytes() > 0 {
-					need = addDiskBytes(need, uint64(input.bytes()))
+					demand.add(diskSharedInputs, uint64(input.bytes()))
 				}
 				if input.Archive != "" && input.SizeBytes > 0 {
-					need = addDiskBytes(need, uint64(input.SizeBytes))
+					demand.add(diskSharedInputs, uint64(input.SizeBytes))
 				}
 			}
 		case "checkpoint":
@@ -210,16 +284,16 @@ func diskVolumeNeedWith(j *Job, v DiskVolume, work diskWork, machines ...*Machin
 			}
 			if needsCheckpoint(j) || j.ResumeFiles != nil {
 				relevant = true
-				need = addDiskBytes(need, checkpointDiskBytes(j))
+				demand.add(diskCheckpoint, checkpointDiskBytes(j))
 			}
 		case "environment":
 			relevant = relevant || j.Spec.Environment.Key() != "" || j.Spec.extensionJob() || work.environment > 0
-			need = addDiskBytes(need, work.environment)
+			demand.add(diskEnvironment, work.environment)
 		case "model-cache":
 			relevant = relevant || j.Spec.Needs.Model != ""
 		}
 	}
-	return need, relevant
+	return demand, relevant
 }
 func diskFreeFloor(total uint64) uint64 {
 	// Leave 1% for filesystem metadata and other writers; on small volumes keep
@@ -249,9 +323,9 @@ func diskHeadroomReasonWith(j *Job, m *Machine, work diskWork) string {
 		return ""
 	}
 	for _, v := range m.DiskVolumes {
-		if need, relevant := diskVolumeNeedWith(j, v, work, m); relevant {
-			if reason := diskVolumeReason(m, v, need); reason != "" {
-				return reason
+		if demand, relevant := diskVolumeDemand(j, v, work, m); relevant {
+			if reason := diskVolumeReason(m, v, demand.total()); reason != "" {
+				return reason + demand.detail(work)
 			}
 		}
 	}
@@ -295,13 +369,13 @@ func (q *Queue) diskHeadroomReason(j *Job, m *Machine) string {
 	}
 	work := q.diskWork(j, m)
 	for _, v := range m.DiskVolumes {
-		need, relevant := diskVolumeNeedWith(j, v, work, m)
+		demand, relevant := diskVolumeDemand(j, v, work, m)
 		if !relevant {
 			continue
 		}
 		v = q.currentDiskVolume(v, m.DiskReceivedAt)
-		if reason := diskVolumeReason(m, v, need); reason != "" {
-			return reason
+		if reason := diskVolumeReason(m, v, demand.total()); reason != "" {
+			return reason + demand.detail(work)
 		}
 	}
 	return ""
