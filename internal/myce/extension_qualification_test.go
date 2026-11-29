@@ -1059,7 +1059,7 @@ func TestExtensionQualificationNoCapableHostFailsFast(t *testing.T) {
 			case "baseline":
 				e.Variants[0].Baselines = nil
 			case "capacity":
-				e.Variants[0].Needs.HostMemoryGB = 1e6
+				e.Variants[0].Needs.MinHostMemoryGB = 1e6
 			}
 			e = freezeComposition(t, e)
 			q, w := prepareTestWorker(t, e)

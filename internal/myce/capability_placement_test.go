@@ -39,7 +39,7 @@ func placementSpec(program bool) Spec {
 	return s
 }
 
-func TestCapabilityMemoryLayoutAndHints(t *testing.T) {
+func TestCapabilityMemoryLayoutAndMinimums(t *testing.T) {
 	for _, tc := range []struct {
 		name, layout                               string
 		ram, accelerator, needRAM, needAccelerator float64
@@ -66,7 +66,8 @@ func TestCapabilityMemoryLayoutAndHints(t *testing.T) {
 				t.Fatal(err)
 			}
 			s := placementSpec(false)
-			s.SizeHint = SizeHint{MemoryGB: tc.needAccelerator, HostMemoryGB: tc.needRAM}
+			s.Needs.MinDeviceMemoryGB = tc.needAccelerator
+			s.Needs.MinHostMemoryGB = tc.needRAM
 			submit(t, q, s)
 			m := placementMachine("hypha", tc.layout, tc.ram, tc.accelerator, e)
 			m.GPU = "cuda"

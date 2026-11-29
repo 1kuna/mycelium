@@ -22,11 +22,11 @@ func TestDeviceFaultRetryCapacity(t *testing.T) {
 	if !q.deviceFaultRetryBlocked(&j, allocationMachine(&m, []string{"1", "2"})) {
 		t.Fatal("group retry would consume all surviving devices")
 	}
-	j.Spec.Needs.MemoryGB = 16
+	j.Spec.Needs.MinDeviceMemoryGB = 16
 	if h := q.waitHold(&j); h.Kind != deviceFaultRetryHold {
 		t.Fatal("undersized single cards hid a held group's typed blocker", h)
 	}
-	j.Spec.Needs.MemoryGB = s.Needs.MemoryGB
+	j.Spec.Needs.MinDeviceMemoryGB = s.Needs.MinDeviceMemoryGB
 	m.Devices = slices.Clone(m.Devices[:2])
 	machineCheck(t, q, m)
 	if !q.deviceFaultRetryBlocked(&j, allocationMachine(&m, []string{"1"})) {

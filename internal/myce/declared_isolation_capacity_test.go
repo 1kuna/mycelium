@@ -80,7 +80,7 @@ func TestDeclaredIsolationProjectCapacity(t *testing.T) {
 				t.Fatal("capacity admission bypassed dispatch qualification", reply.Job)
 			}
 			// The exception waives kernel confinement only, never capacity.
-			s.SizeHint.MemoryGB = m.TotalMemoryGB + 1
+			s.Needs.MinDeviceMemoryGB = m.TotalMemoryGB + 1
 			requireIsolationCapacityRefusal(t, q, s)
 		})
 	}
@@ -97,7 +97,7 @@ func TestDeclaredIsolationProjectCapacityKeepsCandidateAuthority(t *testing.T) {
 	// This alternative has an exception, but cannot fit the allowed host.
 	declared := compositionExtension(t, false)
 	declared.Version, declared.Isolation, declared.Reason = "2", "unsandboxed", "native helper needs host IPC"
-	declared.Variants[0].Needs.MemoryGB = m.TotalMemoryGB + 1
+	declared.Variants[0].Needs.MinDeviceMemoryGB = m.TotalMemoryGB + 1
 	declared = freezeComposition(t, declared)
 	if err := q.AddExtension(declared); err != nil {
 		t.Fatal(err)

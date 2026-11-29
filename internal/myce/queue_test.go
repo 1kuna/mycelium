@@ -519,7 +519,13 @@ func TestValidationAndYAML(t *testing.T) {
 	}
 }
 
-func observer() Machine { m := machine("observer", "metal"); m.FreeMemoryGB = 1; return m }
+func observer() Machine {
+	m := machine("observer", "metal")
+	// Report contact without taking work. An undersized accelerator can
+	// still take a first attempt when the requested size is only a hint.
+	m.FreeMemoryGB, m.HostAvailableMemoryGB, m.FreeHostMemoryGB = 0, 0, 0
+	return m
+}
 
 // Operator-authored publication window used only by lifecycle fixtures.
 const filePublicationGrace = 6 * time.Hour
