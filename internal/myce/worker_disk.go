@@ -64,16 +64,71 @@ func localDiskReading(path string) (DiskReading, error) {
 type diskObservation struct {
 	reading DiskReading
 	at      time.Time
+	cost    time.Duration
 }
 type diskRootSample struct {
-	probe  checkpointIO[diskObservation]
-	path   string
-	last   diskObservation
-	failed bool
+	probe     checkpointIO[diskObservation]
+	path      string
+	last      diskObservation
+	failed    bool
+	cost      probeEstimate
+	refreshAt time.Time
 }
 type workerDiskSampler struct {
 	roots    [5]diskRootSample
 	previous map[string]diskObservation
+	checkin  probeTiming
+}
+
+func (s *diskRootSample) setPath(path string) {
+	if s.path == path {
+		return
+	}
+	s.probe.mu.Lock()
+	if s.probe.pending != nil {
+		s.probe.pending.discard = true
+	}
+	s.probe.mu.Unlock()
+	s.path, s.last, s.failed = path, diskObservation{}, false
+	s.cost, s.refreshAt = probeEstimate{}, time.Time{}
+}
+
+func (s *diskRootSample) sample(clock Clock, probe func(string) (DiskReading, error), network bool, reportLag time.Duration) (diskObservation, error) {
+	if network && clock.Now().Before(s.refreshAt) {
+		return s.last, nil
+	}
+	// Map I/O completion onto the injected clock without reading a mutable
+	// fake clock from the probe goroutine.
+	path := s.path
+	startedAt, started := clock.Now(), time.Now()
+	observation, err := s.probe.run(path, func() (diskObservation, error) {
+		r, err := probe(path)
+		cost := time.Since(started)
+		return diskObservation{reading: r, at: startedAt.Add(cost), cost: cost}, err
+	})
+	if err != nil {
+		if !errors.Is(err, errCheckpointIOPending) {
+			s.failed = true
+		}
+		return s.last, err
+	}
+	if now := clock.Now(); observation.at.After(now) {
+		observation.at = now
+	}
+	s.refreshAt = time.Time{}
+	if network {
+		s.cost.observe(max(time.Nanosecond, observation.cost).Seconds())
+		r := observation.reading
+		if !s.failed && r == s.last.reading && r.FreeBytes > diskFreeFloor(r.TotalBytes) {
+			// Stable headroom is still useful for the queue's existing freshness
+			// window. Leave time to reach the next check-in, run the operation,
+			// and report it. Changing capacity and errors keep the fast path.
+			nextCost := max(observation.cost, time.Duration(s.cost.upper()*float64(time.Second)))
+			s.refreshAt = observation.at.Add(checkpointAvailabilityStallBudget - nextCost - 2*reportLag)
+		}
+	}
+	s.last, s.failed = observation, false
+	return observation, nil
 }
 
 func (w *Worker) sampleDisks(data, checkpoint string) []DiskVolume {
@@ -85,9 +140,18 @@ func (w *Worker) sampleDisks(data, checkpoint string) []DiskVolume {
 	if probe == nil {
 		probe = workerDiskProbe
 	}
-	interval := w.Interval.Seconds()
-	if interval <= 0 {
-		interval = 1
+	period := w.Interval
+	if period <= 0 {
+		period = time.Second
+	}
+	interval := period.Seconds()
+	sampler.checkin.noteReport(w.Clock.Now())
+	reportLag := max(period, time.Duration(sampler.checkin.delivery.upper()*float64(time.Second)))
+	networkCheckpoint := false
+	if checkpoint != "" && w.rootMonitor != nil {
+		w.rootMonitor.mu.Lock()
+		networkCheckpoint = w.rootMonitor.expected["checkpoint"] != ""
+		w.rootMonitor.mu.Unlock()
 	}
 	fileCache, modelCache := w.FileCacheRoot, w.CacheRoot
 	if fileCache == "" {
@@ -100,13 +164,10 @@ func (w *Worker) sampleDisks(data, checkpoint string) []DiskVolume {
 	seen := map[string]int{}
 	next := map[string]diskObservation{}
 	for i, root := range []struct{ name, path string }{{"data", data}, {"environment", w.EnvironmentRoot}, {"checkpoint", checkpoint}, {"file-cache", fileCache}, {"model-cache", modelCache}} {
+		state := &sampler.roots[i]
+		state.setPath(root.path)
 		if root.path == "" {
 			continue
-		}
-		state := &sampler.roots[i]
-		if state.path != root.path {
-			state.path, state.last = root.path, diskObservation{}
-			state.failed = false
 		}
 		// Keep one outstanding syscall per root. Local roots cost at most 4*25ms;
 		// NAS uses the shared 750ms heartbeat budget, so network metadata latency
@@ -115,27 +176,10 @@ func (w *Worker) sampleDisks(data, checkpoint string) []DiskVolume {
 		if root.name == "checkpoint" {
 			state.probe.timeout = heartbeatFilesystemBudget
 		}
-		// Map I/O completion onto the injected clock without reading a mutable
-		// fake clock from the probe goroutine.
-		startedAt, started := w.Clock.Now(), time.Now()
-		observation, err := state.probe.run(root.path, func() (diskObservation, error) {
-			r, err := probe(root.path)
-			return diskObservation{reading: r, at: startedAt.Add(time.Since(started))}, err
-		})
-		if err == nil {
-			if now := w.Clock.Now(); observation.at.After(now) {
-				observation.at = now
-			}
-			state.last = observation
-			state.failed = false
-		} else {
-			observation = state.last
-			if !errors.Is(err, errCheckpointIOPending) {
-				state.failed = true
-			}
-		}
+		observation, err := state.sample(w.Clock, probe, root.name == "checkpoint" && networkCheckpoint, reportLag)
 		r := observation.reading
-		v := DiskVolume{Roots: []string{root.name}, TotalBytes: r.TotalBytes, FreeBytes: r.FreeBytes, SampledAt: observation.at, SampleIntervalSeconds: interval}
+		sampleInterval := max(interval, state.refreshAt.Sub(observation.at).Seconds())
+		v := DiskVolume{Roots: []string{root.name}, TotalBytes: r.TotalBytes, FreeBytes: r.FreeBytes, SampledAt: observation.at, SampleIntervalSeconds: sampleInterval}
 		if !observation.at.IsZero() {
 			v.ID = diskVolumeID(hostID(&w.Machine), r.Volume)
 			v.AgeSeconds = max(0, w.Clock.Now().Sub(observation.at).Seconds())
@@ -150,7 +194,7 @@ func (w *Worker) sampleDisks(data, checkpoint string) []DiskVolume {
 				v.Retained = false
 				if errors.Is(err, errCheckpointIOPending) && !state.failed && !observation.at.IsZero() {
 					state.probe.mu.Lock()
-					if state.probe.pending != nil && state.probe.key == root.path {
+					if state.probe.pending != nil && state.probe.key == root.path && !state.probe.pending.discard {
 						age := time.Since(state.probe.pending.progressed).Seconds()
 						v.ProbeAgeSeconds = &age
 						v.Retained = age < checkpointAvailabilityStallBudget.Seconds()
@@ -168,6 +212,7 @@ func (w *Worker) sampleDisks(data, checkpoint string) []DiskVolume {
 			v.ChangeBytesPerHour = &rate
 		}
 		if !observation.at.IsZero() {
+			// Reusing a sample never advances its timestamp or the rate baseline.
 			if previous, ok := next[r.Volume]; !ok || observation.at.After(previous.at) {
 				next[r.Volume] = observation
 			}
