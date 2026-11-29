@@ -294,7 +294,8 @@ func (q *Queue) cachedStatus(compact bool, contexts ...context.Context) (string,
 	if s.Freshness != nil {
 		captured = s.Freshness.CapturedAt
 	}
-	s.Freshness = nil // Age/served time belong to each response, not the cache.
+	// Freshness and queue runtime belong to each response, not the cache.
+	s.Freshness, s.QueueRuntime = nil, nil
 	data, err := json.Marshal(s)
 	if err != nil {
 		return "", err
@@ -320,13 +321,17 @@ func (q *Queue) snapshotFreshness(captured time.Time, cached bool) *SnapshotFres
 }
 
 func (q *Queue) statusJSONFreshness(data string, captured time.Time, cached bool) (string, error) {
-	freshness, err := json.Marshal(q.snapshotFreshness(captured, cached))
+	freshness := q.snapshotFreshness(captured, cached)
+	metadata, err := json.Marshal(struct {
+		Freshness    *SnapshotFreshness  `json:"freshness"`
+		QueueRuntime *QueueRuntimeStatus `json:"queue_runtime"`
+	}{freshness, q.queueRuntimeStatus()})
 	if err != nil {
 		return "", err
 	}
-	// Splice one additive field into immutable JSON, without decoding/projecting
+	// Splice current read metadata into immutable JSON without decoding/projecting
 	// the cached generation or retaining an old age as if it were current.
-	return data[:len(data)-1] + `,"freshness":` + string(freshness) + `}`, nil
+	return data[:len(data)-1] + "," + string(metadata[1:]), nil
 }
 
 type observationClock struct{ at time.Time }

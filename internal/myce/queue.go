@@ -205,7 +205,8 @@ type Queue struct {
 	healthNotifier                  string
 	healthStorageDelay              time.Duration
 	fleetQueue                      *fleetQueueRuntime
-	fleetCadence                    map[string]*fleetProofCadence // proof session -> measured proof cadence
+	queueRuntimeRead                atomic.Pointer[queueRuntimeReading] // Immutable observer status, published under q.mu.
+	fleetCadence                    map[string]*fleetProofCadence       // proof session -> measured proof cadence
 	fleetService                    *ServiceConfig
 	onboardingNAS                   NASIdentity
 	productionInfrastructureRetries int

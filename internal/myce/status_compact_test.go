@@ -66,7 +66,7 @@ func BenchmarkStatusRetained(b *testing.B) {
 				if err != nil {
 					return "", err
 				}
-				s.Freshness = nil
+				s.Freshness, s.QueueRuntime = nil, nil
 				data, err := json.Marshal(s)
 				if err != nil {
 					return "", err

@@ -403,6 +403,7 @@ func TestFleetQueueRuntimeFetchesInstructionOnlyInItsUpdate(t *testing.T) {
 	}))
 	defer server.Close()
 	session := q.fleetQueue.Proof.Session
+	q.fleetQueue.Session = session
 	observer := &workerFleetRuntime{config: config, client: Client{URL: server.URL}, clock: c, collect: func(context.Context, ServiceConfig, string) (*FleetRuntimeProof, error) {
 		return fleetTestProof(c, session, 100, false), nil
 	}, launch: func(context.Context, ServiceConfig, FleetUpdateInstruction) error { t.Error("launched"); return nil }}

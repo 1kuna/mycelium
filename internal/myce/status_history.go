@@ -110,6 +110,7 @@ func (q *Queue) serveStatusHistory(w http.ResponseWriter, r *http.Request, optio
 	}
 	out.FileStore = files.status(ctx)
 	out.Freshness = q.snapshotFreshness(readCommitted(v.clock), false)
+	out.QueueRuntime = q.queueRuntimeStatus()
 	out = publicStatusValue(out)
 	if err = chargeProjectionValue(ctx, out); err != nil {
 		respond(w, nil, err)

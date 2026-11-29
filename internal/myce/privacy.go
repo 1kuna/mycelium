@@ -45,6 +45,9 @@ func (q *Queue) publicSnapshot(contexts ...context.Context) (Snapshot, error) {
 
 func (q *Queue) publicStatusSnapshot(options *statusOptions, contexts ...context.Context) (Snapshot, error) {
 	s, err := q.statusSnapshotOptions(options, contexts...)
+	if s.Freshness != nil {
+		s.QueueRuntime = q.queueRuntimeStatus()
+	}
 	return publicStatusValue(s), err
 }
 
