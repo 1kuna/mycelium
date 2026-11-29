@@ -23,7 +23,7 @@ func TestSharedInputCapacityCurrentHeadroom(t *testing.T) {
 	clock.Advance(time.Minute)
 	disk.FreeBytes = 113 << 30 // Reproduce disk reclamation without worker restart.
 	collector := workerHygieneCollector{w: Worker{Clock: clock, sharedInputs: cache}}
-	collector.collect(context.Background())
+	collector.collect(context.Background(), workerCacheShare{allowed: 1, total: 1})
 	after := cache.capacityReport()
 	if after.CapacityBytes <= before.CapacityBytes || after.FreeBytes < uint64(need) {
 		t.Fatalf("stale allowance: before=%+v after=%+v", before, after)
@@ -44,7 +44,7 @@ func TestSharedInputCapacityCurrentHeadroom(t *testing.T) {
 	defer release()
 	disk.FreeBytes = diskFreeFloor(disk.TotalBytes)
 	clock.Advance(time.Minute)
-	collector.collect(context.Background())
+	collector.collect(context.Background(), workerCacheShare{allowed: 1, total: 1})
 	if got := cache.capacityReport(); got.FreeBytes != 0 || got.Protected[input.key()] == 0 {
 		t.Fatalf("custody/headroom lost: %+v", got)
 	}

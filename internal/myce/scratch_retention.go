@@ -145,14 +145,14 @@ func (q *Queue) attemptFilesDisposition(r AttemptFilesRequest) AttemptFilesDispo
 		}
 		return AttemptFilesDisposition{Reclaim: true, Reason: "superseded_attempt"}
 	}
+	if deliveryPending(j) {
+		return keep("pending_delivery")
+	}
 	if j.Attempt == r.Attempt && j.Machine == r.Machine && j.State == "succeeded" {
 		return AttemptFilesDisposition{Reclaim: true, Reason: "accepted_result"}
 	}
 	if !terminal(j.State) || q.jobReleasePending(j) {
 		return keep("unresolved_custody")
-	}
-	if deliveryPending(j) {
-		return keep("pending_delivery")
 	}
 	if j.FilesExpired {
 		return AttemptFilesDisposition{Reclaim: true, Reason: "files_released"}

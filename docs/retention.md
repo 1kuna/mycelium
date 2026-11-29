@@ -57,10 +57,11 @@ sample adds to their retained counts.
   the longest observed claim-to-submission delay supplies additional publication
   protection. There is no universal six-hour promise. Unknown imports and
   unclaimed attempt directories have no age-based collection authority. From
-  #1227, worker scratch checks exact-attempt acceptance/release with the queue;
-  terminal scratch follows the queue's positive file-retention policy (`72h` by
-  default, MY-47) or owner
-  file release. Marker age alone never authorizes collection. See
+  #1227, worker scratch checks exact-attempt acceptance/release with the queue.
+  Duplicate scratch from an accepted result can be collected once custody and
+  delivery settle. Queue copies and eligible terminal scratch still needed for
+  recovery follow the positive file-retention policy (`72h` by default, MY-47)
+  or owner file release. Marker age alone never authorizes collection. See
   [worker scratch retention](reference/worker-caches.md#worker-scratch-retention).
 - External RAM telemetry's readers request 24-hour and seven-day windows. These
   existing public query horizons explain their coverage; they are not job-data

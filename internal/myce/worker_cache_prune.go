@@ -17,6 +17,7 @@ type diskCacheEviction uint8
 
 const (
 	pressureEviction diskCacheEviction = iota
+	budgetEviction
 	previewPrune
 	applyPrune
 )

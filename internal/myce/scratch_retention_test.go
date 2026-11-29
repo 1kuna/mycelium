@@ -91,6 +91,7 @@ func TestScratchRetentionQueueAuthority(t *testing.T) {
 		foreign      bool
 		parked       bool
 		pending      bool
+		delivery     bool
 		unknown      bool
 		ownerRelease bool
 		wantRemoved  bool
@@ -109,6 +110,7 @@ func TestScratchRetentionQueueAuthority(t *testing.T) {
 		{name: "wrong worker", state: "succeeded", foreign: true},
 		{name: "parked custody", state: "succeeded", parked: true, expired: true},
 		{name: "pending upload replay", state: "succeeded", pending: true},
+		{name: "verified delivery", state: "succeeded", delivery: true, wantRemoved: true},
 		{name: "legacy orphan", unknown: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -129,6 +131,11 @@ func TestScratchRetentionQueueAuthority(t *testing.T) {
 				}
 				if tc.parked {
 					current.Spec.StorageProtocol = "retained-protected-protocol"
+				}
+				if tc.delivery {
+					current.Delivery = &OutputDelivery{State: "pending"}
+					// The settled job can retain its pre-publication manifest.
+					current.PendingOutputRefs = FileManifest{"pending": {SHA256: digestBytes([]byte("pending")), SizeBytes: 7}}
 				}
 				return nil
 			}); err != nil {
@@ -184,6 +191,17 @@ func TestScratchRetentionQueueAuthority(t *testing.T) {
 				if _, err := q.ApplyFileRelease(context.Background(), FileReleaseApply{Selection: plan.Selection, PlanID: plan.ID, AcceptExpiry: true}); err != nil {
 					t.Fatal(err)
 				}
+			}
+			if tc.delivery {
+				pass(false)
+				if err := q.update(func() error {
+					q.touchJob(j.ID).Delivery.State = "verified"
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+				pass(true) // Queue verification can clear scratch at the same clock time.
+				return
 			}
 			if tc.policy > 0 {
 				clock.Advance(tc.policy - time.Nanosecond)

@@ -1645,8 +1645,8 @@ func (w Worker) Run(stop context.Context) error {
 	}
 	retentionCtx, retentionCancel := context.WithCancel(stop)
 	type retentionRequest struct {
-		active string
-		now    time.Time
+		now   time.Time
+		share workerCacheShare
 	}
 	retentionRequests := make(chan retentionRequest, 1)
 	retentionDone := make(chan struct{})
@@ -1659,7 +1659,7 @@ func (w Worker) Run(stop context.Context) error {
 			case <-retentionCtx.Done():
 				return
 			case request := <-retentionRequests:
-				w.hygieneCollector.collect(retentionCtx)
+				w.hygieneCollector.collect(retentionCtx, request.share)
 				// Repeat a persistent error only when it changes, not every minute.
 				if e := w.retainWorkerFiles(retentionCtx, s.dir, request.now); e == nil {
 					lastRetentionErr = ""
@@ -1671,9 +1671,9 @@ func (w Worker) Run(stop context.Context) error {
 		}
 	}()
 	defer func() { retentionCancel(); <-retentionDone }()
-	requestRetention := func(active string, now time.Time) {
+	requestRetention := func(now time.Time, share workerCacheShare) {
 		select {
-		case retentionRequests <- retentionRequest{active: active, now: now}:
+		case retentionRequests <- retentionRequest{now: now, share: share}:
 		default:
 		}
 	}

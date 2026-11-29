@@ -188,8 +188,8 @@ func (c *workerCompilerCache) compilerObjects(ctx context.Context, root *os.Root
 			rel := filepath.Join(name, file)
 			objects = append(objects, diskBudgetCandidate{
 				path: filepath.Join(root.Name(), rel), used: info.ModTime(), bytes: uint64(stat.Blocks) * 512,
-				evict: func(context.Context, diskCacheEviction) (bool, error) {
-					return c.evictCompilerObject(root, key, rel, info)
+				evict: func(_ context.Context, mode diskCacheEviction) (bool, error) {
+					return c.evictCompilerObject(root, key, rel, info, mode)
 				},
 			})
 		}
@@ -197,12 +197,20 @@ func (c *workerCompilerCache) compilerObjects(ctx context.Context, root *os.Root
 	return objects, nil
 }
 
-func (c *workerCompilerCache) evictCompilerObject(root *os.Root, key, path string, info fs.FileInfo) (bool, error) {
+func (c *workerCompilerCache) evictCompilerObject(root *os.Root, key, path string, info fs.FileInfo, mode diskCacheEviction) (bool, error) {
 	lock, err := c.cache.tryLock(key + ".use")
 	if err != nil {
 		return false, err
 	}
 	defer unlockEnvironment(lock)
+	if mode == budgetEviction {
+		if lock == nil {
+			return false, nil
+		}
+		if pinned, err := sharedInputPinned(c.cache.Root, key); err != nil || pinned {
+			return false, err
+		}
+	}
 	cutoff, err := compilerTrimCutoff(c.cache.Root, key, c.cache.Clock.Now(), lock == nil)
 	if err != nil || !info.ModTime().Before(cutoff) {
 		return false, err

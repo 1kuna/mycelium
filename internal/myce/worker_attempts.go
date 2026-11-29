@@ -1013,7 +1013,7 @@ func firstDevice(j Job, m Machine) string {
 	return ""
 }
 
-func (w Worker) runAttempts(stop context.Context, stopLocally context.CancelFunc, root *workerStore, stores []*workerStore, rt *modelRuntime, environments *environmentRuntime, rawMemory MemorySource, requestRetention func(string, time.Time)) error {
+func (w Worker) runAttempts(stop context.Context, stopLocally context.CancelFunc, root *workerStore, stores []*workerStore, rt *modelRuntime, environments *environmentRuntime, rawMemory MemorySource, requestRetention func(time.Time, workerCacheShare)) error {
 	w.batchAdmission = rt.checkBatchLaunchMemory
 	w.hostChargesExcept = rt.hostChargesExcept
 	ctx, cancel := context.WithCancel(context.Background())
@@ -1166,7 +1166,7 @@ func (w Worker) runAttempts(stop context.Context, stopLocally context.CancelFunc
 	for {
 		now := w.Clock.Now()
 		if !now.Before(nextRetention) {
-			requestRetention("", now)
+			requestRetention(now, w.cacheShare())
 			nextRetention = now.Add(time.Minute)
 		}
 		select {
@@ -1191,7 +1191,7 @@ func (w Worker) runAttempts(stop context.Context, stopLocally context.CancelFunc
 				}
 				// Use the existing serialized collector immediately after release;
 				// bulk deletion never blocks a command actor or machine heartbeat.
-				requestRetention("", now)
+				requestRetention(now, w.cacheShare())
 				retry = workerRetry{}
 				continue
 			}

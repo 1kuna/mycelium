@@ -47,7 +47,8 @@ or source checks retain data. Catalog masters and arbitrary acquisition/model
 folders are source data, never automatic deletion candidates.
 
 Environment reclamation reuses supported prune and its live queue references,
-use/build locks and existing recent-use protection. Shared downloads use uv's
+use/build locks and, under filesystem pressure, existing recent-use protection.
+Shared downloads use uv's
 `cache prune --ci` or Pixi's `clean cache --yes` with the exclusive download
 lock; workers never unlink a package manager's live objects manually. Retained
 shared/model partial stages count toward occupancy and are reclaimable only
@@ -179,6 +180,47 @@ and requires its owner's recovery/release; the worker cannot safely delete it.
 The laptop fake-clock/race tests do not establish a deployed idle-worker
 before/after allocated-byte receipt. That receipt belongs to the later rollout.
 
+### Routine cache size budget
+
+On each filesystem, the worker budgets private-file blobs, shared inputs,
+prepared environment prefixes and its owned Go cache together. A dedicated
+worker can keep one cache-floor's worth of these files, the same storage
+allowance as one install or update. A shared worker with a positive
+`--file-cache-bytes` uses that existing allowance for the combined budget, up to
+the cache floor. Otherwise it gets the fraction of the cache-floor allowance
+that its admitted CPU cores represent of the host's logical cores. Explicit
+per-cache limits also apply. Model caches and package downloads keep their own
+rules.
+
+The worker measures allocated blocks during its background retention sweep and
+evicts the least recently used eligible entries until it accounts for the
+excess. This bounds retained cache growth even when the volume has ample free
+space. The cost is a new transfer or build when older data is needed again.
+Queued references, active use and builds, and durable custody take precedence
+over the budget. Go objects retain their existing recent-write grace, and the
+routine budget waits for the Go cache to become idle. Ready environments can be
+evicted before 24 hours if the combined budget needs room and they have no
+references or active custody. Large pinned working sets can temporarily exceed
+the budget. MY-58's free-space backstop still applies.
+
+The worker records the measured budget, remaining allocation and allocation
+reclaimed in its state directory's `cache-budget.json`. Hardlinks and concurrent
+writes can leave excess for the next sweep. The report also counts candidate
+bytes skipped because recovery could not be verified or because the entry
+could not be retired.
+
+Completed legacy shared inputs can be evicted through the budget or operator
+prune when the worker verifies an independent copy. For entries without usable
+local provenance, the worker checks the queue's hash-addressed blob for an
+exact single-file identity or checks the sources named in retained job
+declarations for that cache key. It verifies size and digest at the source and
+checks references, readers and custody before reclaiming the local copy.
+Unknown or unreadable sources leave the entry in place, with
+`recovery_unverified_bytes` reported when the budget attempted it. To clear
+that hold, the source owner restores the matching original or stages the input
+again with a verified replacement location so the worker records the new
+provenance. Incomplete transfers still require their own recovery record.
+
 ## Worker scratch retention
 
 Each worker runs retention in its existing background lane, normally once a
@@ -193,7 +235,9 @@ attempt number and worker identity. It also honors the existing durable local
 publication receipt, including after restart. Scratch goes automatically when:
 
 - The queue accepted that exact attempt's successful result and confirmed its
-  release, or the worker saved that publication confirmation before clearing custody.
+  release, with all required delivery settled, or the worker saved that
+  publication confirmation before clearing custody. The accepted queue files
+  retain their own MY-47 window.
 - The queue authorized file expiry through `myce file release apply`, or the
   terminal job passed the queue's positive `--file-retention` duration (default
   `72h`, so scratch held for a finished job goes after 3 days; an explicit `0`
@@ -373,8 +417,10 @@ up to the existing 10-second network allowance, accommodating the measured slow
 share without delaying heartbeats. Cold observations, completed failures and
 probes still pending after that allowance fence checkpoint-dependent work.
 
-Workers retain prepared environments for at least 24 hours after preparation or
-last use (including qualification checks and completion of long-running jobs).
+The per-environment limit and filesystem-pressure trim protect prepared
+environments for 24 hours after preparation or last use (including
+qualification checks and completion of long-running jobs). The routine
+combined cache budget can retire an unused, unreferenced prefix earlier.
 Active attempt/build locks also protect them. If protected entries fill the
 configured limit, preparation refuses capacity rather than evicting them.
 Evictions record the environment key and cache-limit reason in the worker log.

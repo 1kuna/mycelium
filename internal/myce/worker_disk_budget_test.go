@@ -565,13 +565,13 @@ func TestWorkerCompilerCacheCustodyAndPublicBudget(t *testing.T) {
 	}})
 	collector := workerHygieneCollector{w: Worker{Clock: clock, diskBudget: b}, report: WorkerHygieneCollection{NextAt: clock.Now().Add(time.Hour)}}
 	ctx := context.Background()
-	collector.collect(ctx)
+	collector.collect(ctx, workerCacheShare{allowed: 1, total: 1})
 	if expensiveTried {
 		t.Fatal("considered eviction with sufficient free disk")
 	}
 	clock.Advance(time.Minute)
 	free--
-	collector.collect(ctx)
+	collector.collect(ctx, workerCacheShare{allowed: 1, total: 1})
 	assertPresent(old)
 	done()
 	unpin, err := owner.pinSharedInput(c.cache.Root, identityHash("go-build"))
@@ -579,12 +579,12 @@ func TestWorkerCompilerCacheCustodyAndPublicBudget(t *testing.T) {
 		t.Fatal(err)
 	}
 	clock.Advance(time.Minute)
-	collector.collect(ctx)
+	collector.collect(ctx, workerCacheShare{allowed: 1, total: 1})
 	assertPresent(old)
 	unpin()
 	expensiveTried = false
 	clock.Advance(time.Minute)
-	collector.collect(ctx)
+	collector.collect(ctx, workerCacheShare{allowed: 1, total: 1})
 	if _, err := os.Stat(old); !os.IsNotExist(err) || expensiveTried {
 		t.Fatalf("old cheap object did not satisfy pressure before costly eviction: stat=%v costly=%t", err, expensiveTried)
 	}
