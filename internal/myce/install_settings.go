@@ -559,7 +559,20 @@ func validateInstallDirective(c ServiceConfig, path string, workerOnly bool) err
 }
 
 func installNASSetting() InstallSetting {
-	s := installPath("nas", "NAS", "local NAS mount root", func(c *ServiceConfig) *string { return &c.NAS }, true)
+	s := installPath("nas", "NAS", "local NAS mount root", func(c *ServiceConfig) *string { return &c.NAS }, false)
+	s = installContext(s, func(c ServiceConfig) error {
+		if c.NAS == "" && (c.Role == "queue" || c.RequireMountedNAS) {
+			return errors.New("path must not be empty")
+		}
+		return nil
+	})
+	normalize := s.normalize
+	s.normalize = func(c *ServiceConfig) error {
+		if c.NAS == "" {
+			return errors.New("path must not be empty")
+		}
+		return normalize(c)
+	}
 	s.fresh = func(c *ServiceConfig, v ServiceConfig) error {
 		nas, err := installAbsolute(v.NAS)
 		if err != nil {

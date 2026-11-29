@@ -11,7 +11,7 @@ import (
 	"mycelium/internal/myce"
 )
 
-func TestJoinExplicitAutoRestoresUnifiedProbe(t *testing.T) {
+func TestJoinExplicitGPUUsesAutomaticUnifiedProbe(t *testing.T) {
 	t.Setenv("MYCE_TOKEN", "test-only-token")
 	dir := t.TempDir()
 	marker := filepath.Join(dir, "probe")
@@ -31,7 +31,7 @@ printf 'N/A\n'
 		}
 		return exec.CommandContext(ctx, filepath.Join(dir, name), args...).Output()
 	}}
-	err := runWithProbe([]string{"join", "--gpu", "cuda", "--device", "0,1", "--memory-mode", "auto", "--heartbeat", "0"}, probe)
+	err := runWithProbe([]string{"join", "--gpu", "cuda", "--device", "0,1", "--heartbeat", "0"}, probe)
 	if err == nil || err.Error() != "heartbeat must be positive" {
 		t.Fatalf("startup setup: %v", err)
 	}

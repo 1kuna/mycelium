@@ -96,7 +96,7 @@ func prepareInstallNASFS(ctx context.Context, c ServiceConfig, command func(cont
 	mode &^= installStoragePreserveNAS
 	fs.removeCreated = mode == installStorageProbe
 	fs.readOnly = mode == installStoragePreview
-	if useMountedStorage || c.RequireMountedNAS || c.Role == "worker" && c.Detection.Platform != "fake" {
+	if useMountedStorage || fs.allowMissingNAS || c.RequireMountedNAS || c.Role == "worker" && c.Detection.Platform != "fake" {
 		_, err := prepareOnboardingStorageFS(ctx, c, false, command, fs)
 		return err
 	}

@@ -77,8 +77,9 @@ print or commit the secret token.
 
 The agent installs the hub, adds each machine with one command, checks that
 each one shows up, and runs a test job. You need Linux or Apple Silicon Mac
-computers on one local network, a shared network drive (NAS) mounted on each
-for this automated route, and working GPU drivers where there's a GPU.
+computers on one local network and working GPU drivers where there's a GPU.
+The installed hub uses a shared network drive. A worker can join without
+mounting it.
 
 <a id="how-ready-it-is"></a>
 

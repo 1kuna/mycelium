@@ -77,13 +77,9 @@ func TestOnboardingSelectsOnlyClusterNAS(t *testing.T) {
 			}
 			var result error
 			output := captureJoiningOutput(t, func() error { result = setupCommandWithProbe(args, p, home); return nil })
-			if mode == "none" || mode == "two" {
-				code := "nas_identity_not_found"
-				if mode == "two" {
-					code = "nas_identity_ambiguous"
-				}
-				if result == nil || !strings.Contains(result.Error(), code) || !strings.Contains(result.Error(), "--nas") {
-					t.Fatalf("expected %s refusal with override hint: %v", code, result)
+			if mode == "two" {
+				if result == nil || !strings.Contains(result.Error(), "nas_identity_ambiguous") || !strings.Contains(result.Error(), "--nas") {
+					t.Fatalf("expected ambiguous selection with override hint: %v", result)
 				}
 				if strings.Contains(result.Error(), password) {
 					t.Fatal("mount credentials disclosed")
@@ -92,6 +88,12 @@ func TestOnboardingSelectsOnlyClusterNAS(t *testing.T) {
 			}
 			if result != nil {
 				t.Fatal(result)
+			}
+			if mode == "none" {
+				if !strings.Contains(output, "NAS: \nCheckpoint root: \n") || strings.Contains(output, first) {
+					t.Fatal("worker without a matching mount must use no NAS")
+				}
+				return
 			}
 			want := first
 			if mode == "override" {

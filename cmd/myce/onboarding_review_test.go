@@ -4,13 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/fstest"
 
 	"mycelium/internal/myce"
 )
@@ -62,51 +62,57 @@ func TestReviewOfflineInstallDoesNotDownloadTools(t *testing.T) {
 	}
 }
 
-func TestReviewNASSelectionBeforeEitherPlan(t *testing.T) {
-	for _, dry := range []bool{true, false} {
-		t.Run(map[bool]string{true: "dry", false: "real"}[dry], func(t *testing.T) {
+func TestInstallDetectsPersonalMachineWithoutNAS(t *testing.T) {
+	for _, tc := range []struct {
+		name, battery, chassis string
+		personal               bool
+	}{
+		{name: "battery", battery: "Battery", personal: true},
+		{name: "laptop chassis", chassis: "10", personal: true},
+		{name: "desktop", chassis: "3"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			home := t.TempDir()
-			candidate := filepath.Join(home, "other-share")
-			p := myce.MachineProbe{OS: "linux", Arch: "arm64", Glob: func(string) ([]string, error) { return nil, nil }, Command: func(_ context.Context, n string, args ...string) ([]byte, error) {
-				if n == "cat" {
-					return []byte("fixture " + candidate + " nfs rw 0 0\n"), nil
-				}
-				return nil, exec.ErrNotFound
-			}}
-			args := []string{"install", "worker", "--gpu", "cpu"}
-			if dry {
-				args = append(args, "--dry-run")
+			probe := myce.MachineProbe{
+				OS: "linux", Arch: "arm64",
+				Files: fstest.MapFS{
+					"sys/class/dmi/id/chassis_type":    {Data: []byte(tc.chassis)},
+					"sys/class/power_supply/BAT0/type": {Data: []byte(tc.battery)},
+				},
+				Command: func(ctx context.Context, name string, args ...string) ([]byte, error) {
+					switch name {
+					case "cat":
+						// An unrelated share must never be selected or written.
+						return []byte("fixture " + filepath.Join(home, "unrelated") + " nfs rw 0 0\n"), nil
+					case "nvidia-smi", "sycl-ls":
+						return nil, exec.ErrNotFound
+					case "loginctl":
+						return []byte("yes"), nil
+					case "systemctl":
+						return fakeSetupManager(ctx, name, args...)
+					}
+					t.Fatalf("unexpected probe %s %v", name, args)
+					return nil, nil
+				},
 			}
-			var err error
-			// Capture ourselves: captureJoiningOutput requires command success.
-			read, write, e := os.Pipe()
-			if e != nil {
-				t.Fatal(e)
+			var plan myce.ServiceConfig
+			install := func(_ context.Context, c myce.ServiceConfig, _, _ string, _ func(context.Context, string, ...string) ([]byte, error)) error {
+				plan = c
+				return nil
 			}
-			original := os.Stdout
-			os.Stdout = write
-			err = setupCommandWithProbe(args, p, home)
-			os.Stdout = original
-			write.Close()
-			var output strings.Builder
-			_, e = io.Copy(&output, read)
-			read.Close()
-			if e != nil {
-				t.Fatal(e)
+			lookup := func(string) (myce.WorkerAccount, error) { return myce.WorkerAccount{}, myce.ErrHostIdentity }
+			err := setupCommandWithInstallerTimeout([]string{"install", "worker"}, probe, home, lookup, install, myce.SetupTimeout)
+			if err != nil {
+				t.Fatal(err)
 			}
-			var typed *myce.PreflightError
-			if !errors.As(err, &typed) || typed.Code != "nas_not_configured" {
-				t.Fatalf("selection error: %v", err)
+			if plan.DailyUse != tc.personal || plan.Laptop != tc.personal || plan.Desktop == tc.personal {
+				t.Fatalf("profile: daily=%v laptop=%v desktop=%v", plan.DailyUse, plan.Laptop, plan.Desktop)
 			}
-			if strings.Contains(output.String(), "NAS:") || strings.Contains(output.String(), "Command:") {
-				t.Fatal("printed an unresolved plan")
+			if plan.NAS != "" || plan.Checkpoints != "" || plan.ModelRoot != "" || plan.EnvironmentRoot != "" || plan.RequireMountedNAS {
+				t.Fatal("install selected storage without a matching mount")
 			}
-			if !strings.Contains(err.Error(), candidate) || !strings.Contains(err.Error(), "--nas") {
-				t.Fatal("missing mount selection hint", err)
-			}
-			entries, e := os.ReadDir(home)
-			if e != nil || len(entries) != 0 {
-				t.Fatal("refusal wrote files", entries, e)
+			if _, err := os.Stat(filepath.Join(home, "unrelated")); !errors.Is(err, os.ErrNotExist) {
+				t.Fatal("installer touched an unrelated mount", err)
 			}
 		})
 	}

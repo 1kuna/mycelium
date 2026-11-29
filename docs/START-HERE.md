@@ -43,8 +43,8 @@ routes:
 - **Try it in terminals** (below): no installation and no shared drive. Jobs run
   while the terminals stay open.
 - **Install it for good:** the queue and workers run as background services,
-  start at boot and recover on their own. This route needs a shared network
-  drive (NAS) mounted on every machine. The README's
+  start automatically and recover on their own. Workers can join without a
+  shared drive. The README's
   [setup prompt](../README.md#set-it-up-on-your-computers) has your coding agent
   follow [operations](operations.md) steps 0 to 7. Use
   [`myce invite`](operations.md#4-add-each-other-machine) to join more machines.
@@ -77,11 +77,12 @@ it out of Git and chat. Then, in that folder:
 
 ```sh
 set -a; . ./mycelium.env; set +a
-./myce join --name second-machine
+./myce join
 ```
 
-`join` connects to the queue named in `MYCE_QUEUE` and waits for work. Add
-`--daily-use` on a computer someone uses, so it only takes work after measured owner idle recovery on external power and with safe heat. To have the hub run jobs too, start another
+`join` connects to the queue named in `MYCE_QUEUE` and waits for work.
+Mycelium detects laptops automatically and lends them when idle, plugged in
+and cool. To have the hub run jobs too, start another
 `./myce join --name hub` there, in a second terminal and its own folder, after
 loading `mycelium.env` the same way.
 

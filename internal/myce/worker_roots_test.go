@@ -415,3 +415,42 @@ func TestWorkerRootsQueueBackedOutputs(t *testing.T) {
 		}
 	}
 }
+
+func TestNASFreeWorkerPlacement(t *testing.T) {
+	q, _ := fixture(t)
+	m := cpuMachine("worker", "worker", "cpu", 4, 16)
+	m.Capabilities = append(m.Capabilities, nasFreeCapability)
+	check(t, q, m, nil)
+
+	nas := cpuSpec(1, 1)
+	nas.Resumable = true
+	nasJob := submit(t, q, nas)
+	if check(t, q, m, nil).Job != nil {
+		t.Fatal("NAS-backed checkpoints were offered to a worker without a NAS")
+	}
+
+	plain := cpuSpec(1, 1)
+	plain.Resumable = false
+	plainJob := submit(t, q, plain)
+	reply := check(t, q, m, nil)
+	if reply.Job == nil || reply.Job.ID != plainJob.ID {
+		t.Fatal("worker without a NAS could not take an ordinary job")
+	}
+	finish(t, q, reply.Job, true)
+
+	m.Capabilities = slices.DeleteFunc(m.Capabilities, func(c string) bool { return c == nasFreeCapability })
+	if got := check(t, q, m, nil).Job; got == nil || got.ID != nasJob.ID {
+		t.Fatal("NAS-backed job was not offered to an eligible worker")
+	}
+
+	m.Capabilities = append(m.Capabilities, nasFreeCapability)
+	queueFiles := Job{Spec: nas, FileTransport: true}
+	if !q.checkpointReady(&queueFiles, &m) || storageRootReason(&queueFiles, &m) != "" {
+		t.Fatal("worker without a NAS must support queue-managed checkpoints")
+	}
+	shared := Job{Spec: plain}
+	shared.Spec.SharedInputs = map[string]SharedInput{"in": {NAS: "assets/input.bin"}}
+	if storageRootReason(&shared, &m) == "" {
+		t.Fatal("worker without a NAS accepted an uncached direct shared input")
+	}
+}

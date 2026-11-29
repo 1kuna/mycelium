@@ -51,7 +51,7 @@ func main() {
 	if len(os.Args) > 1 && os.Args[1] != "release" && !versionProbe && !strings.HasPrefix(os.Args[1], "_") && os.Args[1] != "skill" && os.Args[1] != "resident" {
 		localSkillInstaller(os.Stderr).refresh(localSkillDirs())
 	}
-	if err := run(os.Args[1:]); err != nil {
+	if err := run(os.Args[1:]); err != nil && !errors.Is(err, flag.ErrHelp) {
 		var resultErr *ResultError
 		if errors.As(err, &resultErr) {
 			fmt.Fprintln(os.Stderr, err)
@@ -75,7 +75,18 @@ func run(args []string) error {
 	return runWithProbe(args, probe)
 }
 
-const topLevelUsage = "usage: myce install|uninstall|invite|doctor|queue|join|leave|host|device|exclude|reserve|init|run|profile|submit|spec|policy|parity|status|efficiency|logs|ledger|wait|result|cancel|pause|resume|credential|resolve-native|resolve-custodian-startup|dev|version|release|skill|file|extension|env|worker|portability|detect|service|model|telemetry|gpu-telemetry-client|usage\n       myce host drain|disable|resume|status|budget|placement HOST\n       myce host device disable|enable HOST DEVICE\n       myce queue cutover|rollback --db DB --checkpoints DIR --file-store DIR\nRun myce COMMAND --help for command options."
+const topLevelUsage = `Usage: myce COMMAND [options]
+
+  join     Lend this machine
+  leave    Stop lending this machine
+  run      Run a job
+  status   See jobs and machines
+  wait     Wait for a job
+  result   Get job outputs
+  cancel   Cancel a job
+
+To add a machine, run myce invite and paste its output there.
+Run myce COMMAND --help for command options.`
 
 func runWithProbe(args []string, probe myce.MachineProbe) error {
 	return runWithJoiningDiscovery(args, probe, myce.MDNSDiscovery{})
@@ -95,7 +106,7 @@ func runWithJoiningDiscovery(args []string, probe myce.MachineProbe, joiningDisc
 		return myce.CommandExec(args[1:])
 	}
 
-	const usage = topLevelUsage + "\n       myce job resize [flags] JOB_ID..."
+	const usage = topLevelUsage
 	if len(args) == 0 {
 		return errors.New(usage)
 	}
@@ -289,7 +300,7 @@ func runWithJoiningDiscovery(args []string, probe myce.MachineProbe, joiningDisc
 	}
 	// Consumer commands resolve the installed authority; the consumer skill forbids
 	// exporting MYCE_TOKEN, so no read may require it.
-	installedClient := slices.Contains([]string{"status", "logs", "ledger", "cancel", "submit", "efficiency", "usage"}, args[0])
+	installedClient := slices.Contains([]string{"status", "logs", "ledger", "cancel", "submit", "efficiency", "usage", "leave"}, args[0])
 	if installedClient {
 		f.StringVar(&clientConfig, "config", "", "installed config (default: installed worker, then queue)")
 	}
@@ -381,9 +392,8 @@ func runWithJoiningDiscovery(args []string, probe myce.MachineProbe, joiningDisc
 	modelListen := f.String("model-listen", "127.0.0.1:0", "worker model proxy listen address")
 	modelAdvertise := f.String("model-advertise", "", "worker model proxy URL reachable by queue")
 	enrollment := f.Bool("enrollment", false, "record small runner smoke and exact-session enrollment")
-	// Retired with the onboarding benchmark (MY-49); accepted and ignored so
-	// service units written by the previous release still start.
-	f.Int("curve-max-concurrency", 0, "retired; ignored")
+	// The installed argv still renders onboarding-benchmark for older configs.
+	f.String("curve-max-concurrency", "", "retired")
 	f.Bool("onboarding-benchmark", false, "retired; ignored")
 	dailyUse := f.Bool("daily-use", false, "take work only after 5 idle minutes, on external power, with known safe heat signals")
 	laptop := f.Bool("laptop", false, "require external power even in dedicated mode")
@@ -452,6 +462,7 @@ func runWithJoiningDiscovery(args []string, probe myce.MachineProbe, joiningDisc
 			help.PrintDefaults()
 		}
 	}
+	f = membershipFlags(f)
 	parse := f.Parse
 	switch args[0] {
 	case "status", "logs", "ledger", "submit", "cancel":
@@ -460,16 +471,31 @@ func runWithJoiningDiscovery(args []string, probe myce.MachineProbe, joiningDisc
 	if err := parse(args[1:]); err != nil {
 		return err
 	}
-	var retiredModelFlag error
+	if (args[0] == "join" || args[0] == "leave") && f.NArg() != 0 {
+		return fmt.Errorf("%s accepts flags only", args[0])
+	}
+	if args[0] == "leave" && clientConfig == "" && (*token != "" || *joiningFile != "") {
+		// Keep explicit foreground authority independent of the installed worker.
+		installedClient = false
+	}
+	var retiredFlag error
 	f.Visit(func(option *flag.Flag) {
+		if option.Name == "curve-max-concurrency" {
+			retiredFlag = errors.New("--curve-max-concurrency is retired: placement learns from accepted job runs automatically")
+		}
 		if option.Name == "model-approval-root" {
-			retiredModelFlag = &myce.HTTPError{Code: "model_local_source_retired", Message: "stage verified weights under the configured model root (docs/services.md)"}
+			retiredFlag = &myce.HTTPError{Code: "model_local_source_retired", Message: "stage verified weights under the configured model root (docs/services.md)"}
 		}
 	})
-	if retiredModelFlag != nil {
-		return retiredModelFlag
+	if retiredFlag != nil {
+		return retiredFlag
 	}
-	if *desktop && *laptop {
+	if args[0] == "join" && *serviceConfigPath == "" {
+		if err := checkDetectedMachineFlags(f, *gpu == "fake"); err != nil {
+			return err
+		}
+	}
+	if *serviceConfigPath != "" && *desktop && *laptop {
 		return errors.New("--desktop and --laptop are mutually exclusive")
 	}
 	if args[0] == "dev" && *token == "" {
@@ -558,6 +584,13 @@ func runWithJoiningDiscovery(args []string, probe myce.MachineProbe, joiningDisc
 		}
 		if client.HTTP != nil {
 			defer client.HTTP.CloseIdleConnections()
+		}
+		if args[0] == "leave" && authority.workerName != "" {
+			explicitName := false
+			f.Visit(func(v *flag.Flag) { explicitName = explicitName || v.Name == "name" })
+			if !explicitName {
+				*name = authority.workerName
+			}
 		}
 	} else {
 		if *joiningFile != "" {
@@ -943,7 +976,14 @@ func runWithJoiningDiscovery(args []string, probe myce.MachineProbe, joiningDisc
 				return err
 			}
 		}
+		if *serviceConfigPath == "" {
+			kindCtx, cancel := myce.SetupTimeout(ctx)
+			*laptop = probe.IsLaptop(kindCtx)
+			cancel()
+			*dailyUse, *desktop = *laptop, !*laptop
+		}
 		w := myce.Worker{JoiningNetwork: joiningNetwork, NativeReadRoots: []string(nativeReadRoots), NativeExecuteRoots: []string(nativeExecuteRoots), AcceleratorStopGrace: *productionGrace, Enrollment: *enrollment, DeviceSettings: deviceConfig, FileCacheRoot: *fileCache, FileCacheLimit: *fileCacheLimit, DailyUse: *dailyUse, Laptop: *laptop, Desktop: *desktop, ExtensionRoot: *extensionRoot, JobFileRoot: *jobFileRoot, RequireMemoryCeilings: *requireCeilings, MemorySwapMaxBytes: *memorySwap, GPUTelemetryHelper: *gpuTelemetryHelper, LogRetention: *logRetention, Unit: workerUnit, SuperviseProcess: true, HostMemoryReserveGB: ramReserve, DeviceBinding: binding, EnvironmentSourceRoot: *environmentSourceRoot, EnvironmentRoot: *environmentRoot, EnvironmentLimit: *environmentLimit, SecretRoot: *secretRoot, CopyParallel: *copyParallel, CacheRoot: *cacheRoot, ModelRoot: *modelRoot, CacheLimit: *cacheLimit, MemorySource: source, FixedAcceleratorMemory: *memoryMode == "fixed", MemoryMeasured: myce.AcceleratorMemoryMeasured(*gpu, *memoryMode), CheckpointRoot: *workerCheckpoint, Interval: *heartbeat, ModelConfig: mc, ModelListen: *modelListen, ModelAdvertise: *modelAdvertise, StateDir: *stateDir, Client: client, Machine: myce.Machine{CPUReserveCores: *cpuReserve, CPUBudgetCores: *cpuBudget, MaxJobs: *maxJobs, HostMemoryBudgetGB: *hostBudget, HostMemoryBudgetMeasured: *hostBudgetMeasured, MemoryCeilingSlackGB: *memorySlack, HostID: *hostID, UnifiedMemory: unified, HostMemoryMeasured: true, ID: *name, GPU: *gpu, Device: *device, FreeMemoryGB: *memory, ReservedMemoryGB: *reserve, Environments: split(*environments), Models: split(*models)}}
+		nasFree := w.JobFileRoot == "" && w.CheckpointRoot == ""
 		if *serviceConfigPath != "" {
 			c, e := myce.ReadServiceConfig(*serviceConfigPath)
 			if e != nil {
@@ -953,6 +993,10 @@ func runWithJoiningDiscovery(args []string, probe myce.MachineProbe, joiningDisc
 				return errors.New("installed worker identity mismatch")
 			}
 			w.ServiceConfig = &c
+			nasFree = c.NAS == "" && w.CheckpointRoot == ""
+		}
+		if nasFree {
+			w.ReportNASFree()
 		}
 		fmt.Printf("Joining as %s\n", w)
 		w.Custodian = *custodian

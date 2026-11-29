@@ -35,9 +35,8 @@ identity, settings and operator-disabled policy persist. Failure leaves custody
 and maintenance in place for repair. Printed commands freeze a release; a newer
 release needs a newly printed line, whose ticket an installed host does not use.
 
-NAS mode is required by [#109](https://github.com/1kuna/mycelium/issues/109).
-Hardware preflight, NAS/tool setup and saved participation/service policy use the
-normal installer options; those slices are integrated separately under #108.
+Paste the invite line as printed. A battery or laptop chassis selects personal
+mode automatically. A worker can join without a NAS.
 Automatic legacy conversion, installed extension qualification and native MacBook
 sleep/travel acceptance remain separate slices. No onboarding command grants
 permission to operate other hyphae or bypass storage/device prerequisites.
@@ -67,18 +66,17 @@ state; replacing the identity invalidates existing certificate pins.
 
 ## Onboarding storage and tools
 
-The NAS selection is saved configuration, `--nas PATH`, or the default
-`/mnt/nas` (Linux) / `/Volumes/NAS` (macOS). The installer never selects an
-unrelated mounted share. When the default is absent, `nas_not_configured` lists
-candidate mounts with an explicit selection hint before either install plan.
-Dry-run resolves the same selection without creating roots or running write
-probes. Real installation requires a visible network/automount and validates
-all NAS filesystem operations in a single 250 ms I/O budget; `nas_unresponsive`
-means the mount did not answer within that budget (#63). A kernel call may
-remain blocked, but retries cannot duplicate the outstanding validation.
-NFS/SMB, autofs (including autofs-managed NFS) and the known network FUSE types
-`fuse.sshfs`, `fuse.rclone`, `fuse.smbnetfs` are eligible; generic/local FUSE is
-not. Mycelium does not mount a share or fall back to local storage.
+The installer uses the saved NAS selection on upgrades. For a new worker it
+uses `--nas PATH` when given, otherwise it looks for the share identified by
+the invitation or the default mount (`/mnt/nas` on Linux, `/Volumes/NAS` on
+macOS). If the share is absent, the worker joins without it. It can run plain
+commands and use queue-managed files. Work that needs a NAS mount, such as
+legacy NAS checkpoints or direct shared inputs, needs an eligible worker.
+
+An explicitly selected share must be mounted through the OS. If several
+mounted shares match the invitation, select the intended path explicitly.
+Dry-run resolves selection without creating directories or running write
+probes. NFS, SMB, autofs and known network FUSE mounts are eligible.
 
 ### Accelerator runtimes and build tools
 
@@ -205,9 +203,8 @@ kept for the adjacent release). Facts refresh when the hypha starts again.
 Joining runs no benchmark: placement uses declared resources, hardware profiles
 and each kind of work's last accepted duration on each target (MY-49). The
 onboarding benchmark, `myce benchmark` and reference curves are retired;
-`--onboarding-benchmark`, `--curve-max-concurrency` and the installed
-`"onboarding_benchmark"` setting are accepted and ignored so existing service
-units keep starting.
+Existing service units can still pass `--onboarding-benchmark`. The retired
+`--curve-max-concurrency` flag is rejected.
 
 Discovery, pinned authority and profile checks are covered by laptop fixtures.
 Native cross-machine evidence and outstanding boundaries are owned by

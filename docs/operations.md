@@ -5,8 +5,8 @@ recover. Explanations, field semantics and tuning live in
 [reference pages](reference/README.md); finished one-time migrations live in the
 [migration archive](reference/migrations.md).
 
-The automated install/onboarding route requires a configured OS NAS mount. Standalone
-`myce dev` and file-store execution work without a NAS; see [start here](START-HERE.md)
+Workers can join without a NAS and run jobs that use local or queue-managed files.
+See [start here](START-HERE.md)
 and [files](files.md). No installer mounts storage, changes drivers or opens firewalls.
 Agent skill/harness installation lives [beside the skill](../skills/mycelium/setup-project.md).
 
@@ -206,8 +206,8 @@ unsupported route.
    Apple Silicon Mac. It keeps the job list and can also run jobs.
 2. Which other computers should join, and how can you reach each one (a terminal
    on it, SSH, or the user pasting commands)?
-3. Where is the shared network drive (NAS) mounted on each machine?
-4. Which machines does someone use every day, and which are laptops?
+3. Where is the shared network drive (NAS) mounted on the hub for the queue
+   installation below?
 
 ## Shared orchestration hosts
 
@@ -222,12 +222,11 @@ the separate qualification described there.
 
 - **OS:** Linux on x86-64 or ARM64, or macOS on Apple Silicon.
 - **Network:** the same local network, with the hub reachable from the others.
-- **Shared drive:** the same NAS share (NFS, SMB or autofs) mounted on every
-  machine. The defaults are `/mnt/nas` on Linux and `/Volumes/NAS` on macOS;
-  otherwise pass `--nas PATH`. Mycelium never mounts a drive or falls back to
-  local disk, so a missing mount stops the install with `nas_not_configured`.
-  The dry run checks required mount inventory and existing path metadata.
-  Installation verifies that it can write, sync and rename on the shared drive.
+- **Shared drive:** mount the NAS on the hub if using the installed queue below.
+  Workers automatically use a matching mount when available. A worker without
+  one can still join and take jobs that can run without it. For a worker that
+  needs direct access to the drive, mount it through the OS and use `--nas PATH`
+  if automatic discovery cannot select it.
 - **GPU drivers already working:** for Nvidia, `nvidia-smi` lists the card. For
   Intel GPUs on Linux, the Level Zero/oneAPI runtime is installed. Apple GPUs
   need nothing. CPU-only machines are fine.
@@ -280,8 +279,7 @@ The identity directory is the hub database path (shown in the
 token: keep it mode `0600`, move it only by private means such as `scp`, and
 delete every copy once installs are done.
 
-Install a worker on the hub with it, so the hub also runs jobs. Add
-`--daily-use` if someone uses this computer, so jobs wait until they step away.
+Install a worker on the hub with it, so the hub also runs jobs.
 
 ```sh
 ./myce install worker --joining-file invitation.json --nas NAS_PATH --dry-run
@@ -301,7 +299,9 @@ example, across subnets), see [address and network behavior](reference/onboardin
 
 It prints one line. Run that exact line in a terminal on the new machine. It
 downloads and verifies `myce`, installs the worker and waits until the hub sees
-it. The line has a one-time ticket that expires after 15 minutes
+it. Paste it as printed. A battery or laptop chassis enables personal-machine
+mode, which lends when the machine is idle, plugged in and cool. A worker
+without a NAS can take regular jobs and use the queue's file store. The line has a one-time ticket that expires after 15 minutes
 (`--expires` allows up to 1h). It needs no Go or Git on the new machine, and it
 never contains the fleet token. If it fails with `release_unavailable`, the hub
 has no approved signed release. Either set one up with the user
@@ -314,15 +314,10 @@ binary on that machine, or cross-build it on the hub, for example
 Mac. On the new machine:
 
 ```sh
-./myce install worker --joining-file invitation.json --nas NAS_PATH --dry-run
-./myce install worker --joining-file invitation.json --nas NAS_PATH
+./myce install worker --joining-file invitation.json --dry-run
+./myce install worker --joining-file invitation.json
 rm invitation.json   # the installer keeps its own private copy
 ```
-
-With either option, add `--daily-use` for computers someone uses, and
-`--laptop` for laptops. With `--laptop`, the machine only works while plugged in.
-with option A, append these flags to the end of the pasted line only
-if `myce install worker --help` on that machine lists them.
 
 ## 5. Verify
 
@@ -455,9 +450,10 @@ contention tail, #289) limits waiting for one probe operation, not installation
 eligibility. Completed operations renew the observation window. A syscall may
 outlive the warning; the process retains single-sequence ownership until it
 returns; no second sequence starts in that process while it is pending.
-An in-place worker update can retain its saved NAS selection when the
-checkpoint and environment paths are within that selection and the mount is
-absent. It records a warning and defers NAS write probes. Fresh or changed NAS
+An enrolled worker can repair its pinned queue address, change its reserve, or
+upgrade in place with its saved NAS unmounted when its checkpoint and environment
+paths are within that selection. The installer records a warning and defers NAS
+write probes. Fresh or changed NAS
 selections still require the mounted share. Invalid directories or symlinks,
 completed permission errors and local state/cache format errors remain fatal.
 

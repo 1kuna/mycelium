@@ -168,9 +168,56 @@ func (r UnavailableRoot) description() string {
 	return fmt.Sprintf("%s: %s unavailable", r.Reason, r.Root)
 }
 
+const (
+	nasFreeCapability           = "nas_free_v1"
+	modelSourceCapability       = "model_source_configured_v1"
+	environmentSourceCapability = "environment_source_configured_v1"
+	noNASReason                 = "worker joined without a NAS"
+)
+
+// ReportNASFree uses the existing capabilities list so adjacent queues can
+// still decode a worker report. The local launch checks use the same evidence.
+func (w *Worker) ReportNASFree() {
+	w.Machine.Capabilities = append(w.Machine.Capabilities, nasFreeCapability)
+	if w.ModelRoot != "" {
+		w.Machine.Capabilities = append(w.Machine.Capabilities, modelSourceCapability)
+	}
+	if w.EnvironmentSourceRoot != "" {
+		w.Machine.Capabilities = append(w.Machine.Capabilities, environmentSourceCapability)
+	}
+}
+
+func (m *Machine) nasFree() bool { return slices.Contains(m.Capabilities, nasFreeCapability) }
+
 func storageRootBlock(j *Job, m *Machine) UnavailableRoot {
 	if m == nil {
 		return UnavailableRoot{}
+	}
+	if m.nasFree() {
+		if len(jobInputPaths(j)) > 0 || j.publishesNASOutputs() {
+			return UnavailableRoot{Root: "job-files", Reason: noNASReason}
+		}
+		if needsNASCheckpoint(j) && !j.FileTransport {
+			return UnavailableRoot{Root: "checkpoint", Reason: noNASReason}
+		}
+		for _, input := range j.Spec.SharedInputs {
+			if input.NAS != "" && (j.Spec.ephemeral() || !slices.Contains(m.CachedSharedInputs, input.key())) {
+				return UnavailableRoot{Root: "checkpoint", Reason: noNASReason}
+			}
+		}
+		if !slices.Contains(m.Capabilities, environmentSourceCapability) {
+			missingRelativeSource := func(recipe EnvironmentRecipe) bool {
+				return recipe.BinaryRelative != "" && !slices.Contains(m.Environments, recipe.Key)
+			}
+			missing := missingRelativeSource(j.EnvironmentRecipes[m.GPU]) ||
+				slices.ContainsFunc(extensionEnvironmentRecipes(j, m), missingRelativeSource)
+			for _, recipes := range j.SidecarEnvironmentRecipes {
+				missing = missing || missingRelativeSource(recipes[m.GPU])
+			}
+			if missing {
+				return UnavailableRoot{Root: "environment-source", Reason: noNASReason}
+			}
+		}
 	}
 	var pending UnavailableRoot
 	for _, root := range m.UnavailableRoots {
@@ -226,6 +273,9 @@ func storageRootReasonForModel(j *Job, m *Machine, model Model, recipe *Environm
 	copy := *m
 	copy.UnavailableRoots = nil
 	localModel := !model.DirectNAS && (model.FileStore || slices.Contains(m.CachedModels, model.Name) || slices.Contains(m.Models, model.Name))
+	if m.nasFree() && !slices.Contains(m.Capabilities, modelSourceCapability) && !localModel && (model.DirectNAS || !filepath.IsAbs(model.Path)) {
+		return (UnavailableRoot{Root: "model", Reason: noNASReason}).description()
+	}
 	for _, root := range m.UnavailableRoots {
 		if root.Root == "model" && localModel && len(j.Spec.ModelSnapshots) == 0 {
 			continue
@@ -245,6 +295,9 @@ func storageRootReasonForModel(j *Job, m *Machine, model Model, recipe *Environm
 	if recipe != nil {
 		key = recipe.Key
 		needsSource = needsSource || recipe.Binary != "" || recipe.BinaryRelative != ""
+	}
+	if m.nasFree() && !slices.Contains(m.Capabilities, environmentSourceCapability) && needsSource && !slices.Contains(m.Environments, key) {
+		return (UnavailableRoot{Root: "environment-source", Reason: noNASReason}).description()
 	}
 	for _, root := range copy.UnavailableRoots {
 		if root.Root == "environment" || root.Root == "environment-source" && needsSource && !slices.Contains(m.Environments, key) {

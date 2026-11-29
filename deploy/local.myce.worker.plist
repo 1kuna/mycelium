@@ -26,10 +26,6 @@
 		<string>REPLACE_WORKER_NAME</string>
 		<string>--gpu</string>
 		<string>metal</string>
-		<string>--memory-gb</string>
-		<string>REPLACE_BUDGET_GB</string>
-		<string>--reserve-memory-gb</string>
-		<string>REPLACE_RESERVE_GB</string>
 		<string>--heartbeat</string>
 		<string>1s</string>
 		<string>--checkpoint-root</string>
