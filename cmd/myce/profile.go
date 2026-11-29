@@ -435,7 +435,7 @@ func runPreparedProfile(ctx context.Context, root string, p executionProfile, da
 		return err
 	}
 	for _, stage := range stages {
-		if err = os.RemoveAll(stage); err != nil {
+		if err = myce.RemoveOwnedTree(stage); err != nil {
 			return err
 		}
 	}
@@ -543,7 +543,7 @@ func runPreparedProfile(ctx context.Context, root string, p executionProfile, da
 		if err != nil {
 			return err
 		}
-		defer os.RemoveAll(stage)
+		defer myce.RemoveOwnedTree(stage)
 		source := filepath.Join(stage, "source.tar")
 		ref, err := freezeProfileSource(ctx, root, p.Source, source)
 		if err != nil {

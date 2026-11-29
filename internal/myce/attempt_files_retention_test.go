@@ -87,9 +87,7 @@ func TestPublishedAttemptFilesRequiresAcceptedResult(t *testing.T) {
 	if err := os.MkdirAll(path, 0700); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := attemptFilesExpired(path, clock.Now().Add(-48*time.Hour), false); err != nil {
-		t.Fatal(err)
-	}
+	writeUnclaimedMarker(t, path, clock.Now().Add(-48*time.Hour))
 	// Legacy scratch has no saved publication receipt. Uploaded-but-unaccepted
 	// bytes must stay; a later exact acceptance must retire even an old marker.
 	if err := w.retainWorkerFiles(context.Background(), dir, clock.Now()); err != nil {
@@ -315,5 +313,16 @@ func TestAttemptFilesRetentionReadOnlyDirectories(t *testing.T) {
 	}
 	if data, err := os.ReadFile(file); err != nil || string(data) != "unique" {
 		t.Fatal("outside data changed", err)
+	}
+}
+
+func writeUnclaimedMarker(t *testing.T, path string, at time.Time) {
+	t.Helper()
+	marker := filepath.Join(path, unclaimedMarker)
+	if err := os.WriteFile(marker, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(marker, at, at); err != nil {
+		t.Fatal(err)
 	}
 }

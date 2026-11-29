@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -92,7 +91,7 @@ func (c *ModelCache) discardContext(ctx context.Context, path string) error {
 			if err = verifyModelContext(ctx, source, model); err != nil {
 				return err
 			}
-			return os.RemoveAll(path)
+			return RemoveOwnedTree(path)
 		}
 	}
 	if model, ok := c.storedModels.Load(strings.TrimSuffix(filepath.Base(path), ".partial")); ok && c.FileClient != nil {
@@ -108,7 +107,7 @@ func (c *ModelCache) discardContext(ctx context.Context, path string) error {
 				}
 			}
 		}
-		return os.RemoveAll(path) // Disposable, hash-verified authoritative bytes remain in the store.
+		return RemoveOwnedTree(path) // Disposable, hash-verified authoritative bytes remain in the store.
 	}
 	home, e := os.UserHomeDir()
 	if e != nil {
@@ -127,14 +126,14 @@ func (c *ModelCache) discardContext(ctx context.Context, path string) error {
 	} else if !errors.Is(e, syscall.EXDEV) {
 		return e
 	}
-	// Save and verify a recovery copy before asking mv to finish the Trash move.
+	// Save and verify the recovery copy before confined local removal.
 	if st, err := os.Lstat(path); err != nil {
 		return err
 	} else if st.IsDir() {
 		if err = c.recoverModelDirectory(ctx, path, dest); err != nil {
 			return err
 		}
-		return exec.CommandContext(ctx, "mv", path, dest+"-original").Run()
+		return RemoveOwnedTree(path)
 	}
 	in, e := os.Open(path)
 	if e != nil {
@@ -157,8 +156,7 @@ func (c *ModelCache) discardContext(ctx context.Context, path string) error {
 	if e = verifyModelContext(ctx, dest, Model{Name: "evicted cache copy", SizeBytes: n, SHA256: hex.EncodeToString(hash.Sum(nil))}); e != nil {
 		return e
 	}
-	// mv performs a recoverable cross-filesystem move; keep the verified backup.
-	return exec.CommandContext(ctx, "mv", path, dest+"-original").Run()
+	return os.Remove(path)
 }
 func cacheKey(m Model) string {
 	h := sha256.Sum256([]byte(m.Name))

@@ -907,7 +907,7 @@ func (c *EnvironmentCache) purgeRetiredKey(onlyKey string) (int64, error) {
 			// Old interrupted builds may still have a recorded child to reap.
 			if !c.recent(path) {
 				if err = c.cleanupBuild(path); err == nil {
-					err = removeEnvironmentTree(path)
+					err = removeOwnedTreeBelow(c.Root, path)
 				}
 			}
 		}
@@ -1198,7 +1198,7 @@ func (c *EnvironmentCache) ensure(ctx context.Context, r EnvironmentRecipe) (ens
 				}
 				return
 			}
-			if err := os.RemoveAll(filepath.Join(partial, ".compiler-cache")); err != nil {
+			if err := removeOwnedTreeBelow(c.Root, filepath.Join(partial, ".compiler-cache")); err != nil {
 				ensureErr = errors.Join(ensureErr, err)
 				return
 			}
@@ -1206,7 +1206,7 @@ func (c *EnvironmentCache) ensure(ctx context.Context, r EnvironmentRecipe) (ens
 				// Only this just-created, never-published build is disposable.
 				// Its recorded process has been reaped and .build is still held;
 				// retain download objects, not a duplicate prefix charged to retry.
-				_ = removeEnvironmentTree(partial)
+				ensureErr = errors.Join(ensureErr, removeOwnedTreeBelow(c.Root, partial))
 			} else {
 				_ = c.trash(partial)
 			}
@@ -1443,7 +1443,7 @@ func (c *EnvironmentCache) ensure(ctx context.Context, r EnvironmentRecipe) (ens
 	if err := c.cleanupBuild(partial); err != nil {
 		return err
 	}
-	if err := os.RemoveAll(filepath.Join(partial, ".compiler-cache")); err != nil {
+	if err := removeOwnedTreeBelow(c.Root, filepath.Join(partial, ".compiler-cache")); err != nil {
 		return err
 	}
 	// Reserve one filesystem block for ready.json before publishing readiness.

@@ -97,7 +97,7 @@ func (c *EnvironmentCache) pruneDownloads(ctx context.Context, env []string, out
 	fmt.Fprintf(out, "download cache: %d bytes exceeds separate %d-byte limit; pruning\n", size, limit)
 	// npm's content-addressed cache has no partial prune; clearing it under the
 	// exclusive downloads lock is `npm cache clean --force` without needing npm.
-	if err = os.RemoveAll(c.downloadCache("npm")); err != nil {
+	if err = removeOwnedTreeBelow(c.Root, c.downloadCache("npm")); err != nil {
 		return fmt.Errorf("npm cache prune: %w", err)
 	}
 	for _, tool := range []string{"uv", "pixi"} {

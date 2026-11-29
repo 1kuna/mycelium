@@ -131,7 +131,7 @@ func captureLocalFirst(root, parent string, observers ...*storageObserver) (stag
 			o.sample()
 		}
 		if err != nil {
-			_ = os.RemoveAll(stage)
+			_ = RemoveOwnedTree(stage)
 		}
 	}()
 	save = g.Checkpoint

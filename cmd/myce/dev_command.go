@@ -33,14 +33,14 @@ func devCommandSession(ctx context.Context, args []string, in io.Reader, out, er
 		Checkpoints: filepath.Join(root, "checkpoints"), FileStore: filepath.Join(root, "files"),
 		Token: token, GPU: "fake", Workers: 2, MemoryGB: 8})
 	if err != nil {
-		return errors.Join(err, os.RemoveAll(root))
+		return errors.Join(err, myce.RemoveOwnedTree(root))
 	}
 	defer func() {
 		// Do not remove state unless all workers and the queue have joined.
 		closeErr := d.Close()
 		result = errors.Join(result, closeErr)
 		if closeErr == nil {
-			result = errors.Join(result, os.RemoveAll(root))
+			result = errors.Join(result, myce.RemoveOwnedTree(root))
 		}
 	}()
 	commandCtx, cancel := waitParentContext(ctx, os.Getppid(), time.Second, os.Getppid)

@@ -235,7 +235,7 @@ func (w Worker) finishFailureDiagnostics(j Job, result Result, parent, logPath s
 	if err != nil {
 		return result, err
 	}
-	defer os.RemoveAll(stage)
+	defer RemoveOwnedTree(stage)
 	summary := FailureSummary{Execution: result.Execution, Machine: result.Machine, Session: result.Session, Error: result.Error,
 		ExecutionCause: result.ExecutionCause, CleanupCause: result.CleanupCause, FailedTests: []FailedTest{}}
 	if result.ExecutionCause != nil && result.ExecutionCause.Finalization != nil {

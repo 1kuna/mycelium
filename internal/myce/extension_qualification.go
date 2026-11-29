@@ -576,7 +576,7 @@ func (w Worker) reconcileExtensionQualification(ctx context.Context, plan Extens
 			report.Qualified = report.Reason == ""
 		}
 		// Only accepted terminal release proves the directory has no active user.
-		err = os.RemoveAll(scratch)
+		err = RemoveOwnedTree(scratch)
 	} else if terminal(j.State) {
 		report.CheckState = "releasing"
 	}

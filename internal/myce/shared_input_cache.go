@@ -110,24 +110,6 @@ func (c *SharedInputCache) evidence() SharedInputEvidence {
 	return SharedInputEvidence{Hits: c.hits, Misses: c.misses, NASDeclaredBytes: c.nasBytes}
 }
 
-func removeSharedEntry(path string) error {
-	err := filepath.WalkDir(path, func(p string, d os.DirEntry, err error) error {
-		if os.IsNotExist(err) {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		if d.IsDir() {
-			return os.Chmod(p, 0700)
-		}
-		return nil
-	})
-	if err != nil {
-		return err
-	}
-	return os.RemoveAll(path)
-}
 func (c *SharedInputCache) Acquire(ctx context.Context, s SharedInput, nasRoot string) (string, func(), error) {
 	defer c.refreshCapacityIfTracked()
 	if err := ctx.Err(); err != nil {
@@ -299,13 +281,13 @@ func (c *SharedInputCache) ensure(ctx context.Context, s SharedInput, nasRoot st
 			e = nil
 		}
 		if e == nil {
-			e = removeSharedEntry(root + ".partial")
+			e = RemoveOwnedTree(root + ".partial")
 		}
 		if e == nil && !complete && s.Archive != "" {
 			// Rebuilding an extracted tree shrinks staged bytes. Serialize that
 			// reset with all accounting, then reserve its full expansion again.
 			// Once admission is unlocked, this stage must only grow.
-			e = removeSharedEntry(filepath.Join(stage, "data"))
+			e = removeOwnedTreeBelow(c.cache.Root, filepath.Join(stage, "data"))
 			if e == nil && c.afterArchiveReset != nil {
 				c.afterArchiveReset()
 			}
@@ -803,7 +785,7 @@ func (c *SharedInputCache) admit(ctx context.Context, key string, need int64) er
 				if info, resumeErr := os.Lstat(filepath.Join(partial, "resume")); resumeErr == nil && info.Mode().IsRegular() {
 					victims = append(victims, victim{d.Name(), info.ModTime().UnixNano()})
 				} else {
-					e = removeSharedEntry(partial)
+					e = RemoveOwnedTree(partial)
 				}
 				unlockEnvironment(lock)
 				if e != nil {
@@ -902,7 +884,7 @@ func (c *SharedInputCache) admit(ctx context.Context, key string, need int64) er
 				continue
 			}
 		}
-		e = removeSharedEntry(filepath.Join(c.cache.Root, v.name))
+		e = RemoveOwnedTree(filepath.Join(c.cache.Root, v.name))
 		unlockEnvironment(use)
 		if e != nil {
 			return e

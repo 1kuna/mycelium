@@ -225,7 +225,10 @@ Keep the same job while pending demand triggers cleanup; active readers, queued
 references, exact-attempt custody and last unique sources stay protected.
 Machine `hygiene_collection.disk_budget` reports physical headroom, reservations
 and `foreign_disk_growth`; `scratch.retained_bytes_by_reason` explains preserved
-attempt storage. Foreign or external compiler caches are warned about, never
+attempt storage. The `mount_boundary` reason means a mount blocked scratch
+cleanup. Its bytes may be uncounted. After the mount owner removes it, the
+worker retries on a later collection pass. Foreign or external compiler
+caches are warned about, never
 deleted. Installation owners can select verified local snapshot acquisition with
 `myce install worker --config CONFIG --model-root PATH`; NAS checkpoints,
 environment sources and immutable masters keep their existing contracts. See

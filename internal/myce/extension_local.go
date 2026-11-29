@@ -194,7 +194,7 @@ func InstallExtension(root string, e Extension) error {
 	if err != nil {
 		return err
 	}
-	defer os.RemoveAll(tmp)
+	defer RemoveOwnedTree(tmp)
 	for n, b := range checked.Files {
 		p := filepath.Join(tmp, n)
 		if err := os.MkdirAll(filepath.Dir(p), 0700); err != nil {
@@ -733,7 +733,7 @@ func PrepareExtension(ctx context.Context, root string, e Extension, platform, d
 			} else {
 				limit, e3 := extensionByteLimit()
 				if e3 != nil {
-					_ = os.RemoveAll(tmp)
+					_ = RemoveOwnedTree(tmp)
 					return reports, e3
 				}
 				output, e3 := readCapacityFile(env["MYCE_CHECK_OUTPUT"], int64(limit))
@@ -747,7 +747,7 @@ func PrepareExtension(ctx context.Context, root string, e Extension, platform, d
 					r.Qualified = r.Reason == ""
 				}
 			}
-			_ = os.RemoveAll(tmp) // Only this invocation's reproducible check output.
+			_ = RemoveOwnedTree(tmp) // Only this invocation's reproducible check output.
 			if !r.Qualified {
 				err = errors.Join(err, errors.New(r.Reason), e2)
 			}

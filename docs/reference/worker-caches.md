@@ -254,6 +254,10 @@ queue locks and heartbeat work. Hardlinks across attempt folders can overstate
 physical savings; a partially failed deletion is conservatively counted as
 retained until the next pass. Measurement errors accompany the sweep error.
 The pass refuses a symlinked `job-files` root and never follows attempt symlinks.
+A mount inside the collection path or attempt, including a same-device Linux bind
+mount, leaves the attempt in place. Status shows `mount_boundary` and the worker
+log identifies the mounted path. Mounted data is excluded from scratch
+accounting, so the reported bytes for that reason can be zero.
 After collection authority and custody checks pass, the collector restores owner
 write permission on directories inside the disposable attempt tree. It leaves
 file permissions and external symlink targets unchanged, including hardlinked
