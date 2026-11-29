@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -19,25 +20,68 @@ import (
 // otherwise CPU pieces wait behind the host's CPU allowance.
 func checkinWaitingScaleFixture(t testing.TB, waiting int, alone, gpu bool) (*Queue, []Machine) {
 	t.Helper()
-	q, workers := largeRetainedHistoryFixture(t, 12000)
-	for id, j := range q.s.Jobs {
-		if j.State == "queued" {
-			delete(q.s.Jobs, id)
-		}
+	q, workers := checkinWaitingHistoryFixture(t)
+	if err := q.update(func() error {
+		clearCheckinWaitingJobs(q)
+		return addCheckinWaitingWork(q, workers, waiting, alone, gpu)
+	}); err != nil {
+		t.Fatal(err)
 	}
+	return q, workers
+}
+
+func checkinWaitingHistoryFixture(t testing.TB) (*Queue, []Machine) {
+	t.Helper()
+	q, workers := largeRetainedHistoryFixture(t, 12000)
 	for i := range workers {
 		m := q.s.Machines[workers[i].ID]
 		m.Capabilities = append(m.Capabilities, pooledMemoryCapability, sampledMemoryCapability)
 		workers[i].Capabilities = m.Capabilities
 	}
+	// Production retained 13,600 storage observations. A fifth share the
+	// pieces' program, so their disk need derives storage identities.
+	q.s.StorageObservations = map[string]StorageObservation{}
+	for i := range 13600 {
+		program := fmt.Sprintf("profile:program-%d", i%97)
+		if i%5 == 0 {
+			program = "profile:heldout-candidate"
+		}
+		key := StorageKey{Program: program, Configuration: fmt.Sprint(i), Shape: "synthetic"}
+		used := StorageRange{Samples: 2, Min: 1 << 20, Peak: 2 << 20}
+		q.s.StorageObservations[identityHash(key)] = StorageObservation{Key: key, Family: fmt.Sprintf("family-%d", i%97),
+			Managed: used, Output: used, RecordedAt: q.clock.Now().Add(-time.Hour)}
+	}
+	q.s.Submissions = map[string]*submissionRecord{}
+	for _, j := range q.s.Jobs {
+		if terminal(j.State) {
+			j.Spec.SubmissionKey = j.ID
+			q.s.Submissions[submissionDigest(j.Spec.Project, j.ID)] = checkinWaitingBinding(j)
+		}
+	}
+	return q, workers
+}
+
+func clearCheckinWaitingJobs(q *Queue) {
+	for id, j := range q.liveJobs() {
+		if j.State == "queued" {
+			q.deleteJob(id)
+		}
+	}
+}
+
+func checkinWaitingBinding(j *Job) *submissionRecord {
+	return &submissionRecord{Kind: submissionBinding, Project: j.Spec.Project, Key: j.ID, JobID: j.ID, Job: j}
+}
+
+func addCheckinWaitingWork(q *Queue, workers []Machine, waiting int, alone, gpu bool) error {
 	one := 1
-	pinned, holder := workers[1], q.s.Jobs["running-1"]
+	pinned, holder := workers[1], q.touchJob("running-1")
 	holder.Spec.Needs.CPUCores, holder.Spec.Needs.HostMemoryGB = 4, 8
 	if !alone && !gpu {
 		holder.Spec.Needs.CPUCores = 16 // The baseline waits on ordinary CPU capacity.
 	}
 	if gpu {
-		pinned, holder = workers[0], q.s.Jobs["running-0"]
+		pinned, holder = workers[0], q.touchJob("running-0")
 		holder.Spec = Spec{Name: "holder", Project: "holder", Priority: "experiment", Run: RunSpec{Command: []string{"echo", "holder"}},
 			Needs: ResourceNeeds{CPUCores: 4, HostMemoryGB: 8, MemoryGB: 20, GPU: &GPUSelection{Count: &one}, Platform: Platform{Required: []string{"cuda"}}}}
 		holder.AllocatedDevices = []string{"0"}
@@ -45,8 +89,10 @@ func checkinWaitingScaleFixture(t testing.TB, waiting int, alone, gpu bool) (*Qu
 	holder.Memory = &MemoryPools{RAM: memoryPoolEstimate{TypicalGB: 8, ChargeGB: 8, Alone: alone}}
 	// Running attempts hold exact host custody, as live executions do.
 	for i := range workers {
-		j := q.s.Jobs[fmt.Sprintf("running-%d", i)]
+		j := q.touchJob(fmt.Sprintf("running-%d", i))
 		j.Copies = []Copy{{Machine: j.Machine, Session: j.Session, Attempt: j.Attempt, StartedAt: j.StartedAt, Memory: j.Memory, AllocatedDevices: j.AllocatedDevices}}
+		j.Spec.SubmissionKey = j.ID
+		q.putSubmission(submissionDigest(j.Spec.Project, j.ID), checkinWaitingBinding(j))
 	}
 	clock := q.clock.(*fakeClock)
 	parentSpec := cpuSpec(4, 0)
@@ -60,7 +106,7 @@ func checkinWaitingScaleFixture(t testing.TB, waiting int, alone, gpu bool) (*Qu
 	}
 	parentSpec.AllowedMachines = []string{pinned.ID}
 	if err := parentSpec.Validate(); err != nil {
-		t.Fatal(err)
+		return err
 	}
 	parentSpec.FanOut = &FanOut{}
 	parent := &Job{ID: "heldout", Spec: parentSpec, State: "queued", Queued: clock.Now(), FanOut: &FanOutProgress{Next: waiting}}
@@ -71,32 +117,15 @@ func checkinWaitingScaleFixture(t testing.TB, waiting int, alone, gpu bool) (*Qu
 		child.ID, child.FanOut, child.Spec.FanOut = fmt.Sprintf("piece-%04d", i), nil, nil
 		child.Queued = clock.Now().Add(time.Duration(i) * time.Millisecond)
 		child.Batch = &BatchWork{Parent: parent.ID, Pieces: []FanOutPiece{piece}, Concurrency: 1}
-		q.s.Jobs[child.ID] = &child
+		child.Spec.SubmissionKey = child.ID
+		q.putJob(child.ID, &child)
+		q.putSubmission(submissionDigest(child.Spec.Project, child.ID), checkinWaitingBinding(&child))
 		parent.FanOut.Children = append(parent.FanOut.Children, child.ID)
 	}
-	q.s.Jobs[parent.ID] = parent
-	// Production retained 13,600 storage observations. A fifth share the
-	// pieces' program, so their disk need derives storage identities.
-	q.s.StorageObservations = map[string]StorageObservation{}
-	for i := range 13600 {
-		program := fmt.Sprintf("profile:program-%d", i%97)
-		if i%5 == 0 {
-			program = "profile:" + parentSpec.Name
-		}
-		key := StorageKey{Program: program, Configuration: fmt.Sprint(i), Shape: "synthetic"}
-		used := StorageRange{Samples: 2, Min: 1 << 20, Peak: 2 << 20}
-		q.s.StorageObservations[identityHash(key)] = StorageObservation{Key: key, Family: fmt.Sprintf("family-%d", i%97),
-			Managed: used, Output: used, RecordedAt: clock.Now().Add(-time.Hour)}
-	}
-	q.s.Submissions = map[string]*submissionRecord{}
-	for id, j := range q.s.Jobs {
-		j.Spec.SubmissionKey = id
-		q.s.Submissions[submissionDigest(j.Spec.Project, id)] = &submissionRecord{Kind: submissionBinding, Project: j.Spec.Project, Key: id, JobID: id, Job: j}
-	}
-	if err := q.update(func() error { return nil }); err != nil {
-		t.Fatal(err)
-	}
-	return q, workers
+	parent.Spec.SubmissionKey = parent.ID
+	q.putJob(parent.ID, parent)
+	q.putSubmission(submissionDigest(parent.Spec.Project, parent.ID), checkinWaitingBinding(parent))
+	return nil
 }
 
 type checkinWaitingSample struct {
@@ -164,6 +193,20 @@ func BenchmarkCheckinWaitingScale(b *testing.B) {
 // and planned pick across the waiting-set shapes: CPU and accelerator pieces
 // behind an alone pool holder, and behind ordinary capacity.
 func TestCheckinWaitingPlacementEquivalence(t *testing.T) {
+	// Persist the common retained history once. Each shape opens its own copy
+	// and builds its own live work, so no mutable planner state crosses cases.
+	seed, workers := checkinWaitingHistoryFixture(t)
+	if err := seed.update(func() error {
+		clearCheckinWaitingJobs(seed)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	snapshot := filepath.Join(t.TempDir(), "history.db")
+	if _, err := seed.db.Exec("VACUUM INTO ?", snapshot); err != nil {
+		t.Fatal(err)
+	}
+	start := seed.clock.Now()
 	for _, shape := range []struct {
 		alone, gpu bool
 		want       string
@@ -173,7 +216,25 @@ func TestCheckinWaitingPlacementEquivalence(t *testing.T) {
 		{true, true, "fd1b2d1c9558066cdb244e457644c7e74eb05b3cbf991b31fd49b2a5f745f273"},
 	} {
 		t.Run(fmt.Sprintf("gpu=%t/alone=%t", shape.gpu, shape.alone), func(t *testing.T) {
-			q, workers := checkinWaitingScaleFixture(t, 40, shape.alone, shape.gpu)
+			dir := t.TempDir()
+			if err := PrepareStateRoots(dir); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(dir, "queue.db")
+			if err := copyJobFile(snapshot, path); err != nil {
+				t.Fatal(err)
+			}
+			q, err := Open(path, t.TempDir(), &fakeClock{now: start})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { q.Close() })
+			fakeCheckpointAvailability(t, q, true)
+			if err = q.update(func() error {
+				return addCheckinWaitingWork(q, workers, 40, shape.alone, shape.gpu)
+			}); err != nil {
+				t.Fatal(err)
+			}
 			// Production pieces may plan releases of the experiment holder.
 			for i := 0; i < 40; i += 8 {
 				q.s.Jobs[fmt.Sprintf("piece-%04d", i)].Spec.Priority = "production"
