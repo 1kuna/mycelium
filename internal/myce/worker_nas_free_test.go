@@ -102,8 +102,17 @@ func TestWorkerNASFreeLocalFirstDiskAdmission(t *testing.T) {
 			s := cpuSpec(1, 1)
 			s.Resumable = true
 			s.Advanced = &Advanced{CheckpointPolicy: "local_first"}
-			s.Disk = &DiskNeeds{CheckpointBytes: 1 << 20}
 			queued := submit(t, q, s)
+			// An accepted manifest gives admission a known checkpoint size.
+			// A declared checkpoint size alone is only a placement hint.
+			if err := q.update(func() error {
+				q.touchJob(queued.ID).ResumeFiles = &FileCheckpoint{Files: FileManifest{
+					"checkpoint": {SizeBytes: 1 << 20, SHA256: strings.Repeat("a", 64)},
+				}}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
 			assigned := check(t, q, m, nil).Job
 			held, err := q.jobSnapshot(queued.ID)
 			if err != nil {

@@ -31,7 +31,7 @@ func TestWorkerStartHandoffCapacity(t *testing.T) {
 	m.CapabilityProfile.SystemMemoryBytes = 128 << 30
 	m.HostMemoryMeasured, m.HostAvailableMemoryGB = true, 96
 	s := spec("production")
-	s.Needs.HostMemoryGB = requiredGB
+	s.Needs.HostMemoryGB, s.Needs.MinHostMemoryGB = requiredGB, requiredGB
 	s.Run.Command = []string{"sh", "-c", `printf x > "$MARKER"`}
 	s.Run.Env = map[string]string{"MARKER": "{work}/main-ran"}
 	submit(t, q, s)

@@ -177,7 +177,7 @@ func TestWorkerDiskBudgetQueuedDemandReclaimsAndAdmits(t *testing.T) {
 	worker.DiskVolumes = []DiskVolume{{Roots: []string{"data"}, TotalBytes: total, FreeBytes: floor, SampledAt: clock.Now()}}
 	check(t, q, worker, nil)
 	s := spec("experiment")
-	s.Disk = &DiskNeeds{OutputBytes: 8192}
+	s.Disk = &DiskNeeds{MinScratchBytes: 8192}
 	j := submit(t, q, s)
 	if got := check(t, q, worker, nil).Job; got != nil {
 		t.Fatal("job not held for disk", got)
