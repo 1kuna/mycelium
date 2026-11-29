@@ -533,6 +533,7 @@ func runWithProbe(args []string, probe myce.MachineProbe) error {
 		}
 	}
 	var client myce.Client
+	var authority runAuthority
 	var invitation *myce.Invitation
 	if installedClient {
 		// An omitted endpoint must not mask the installed queue address.
@@ -543,7 +544,8 @@ func runWithProbe(args []string, probe myce.MachineProbe) error {
 			}
 		})
 		var err error
-		client, err = runClient(clientConfig, *joiningFile, endpoint, *token)
+		authority = runAuthority{Config: clientConfig, Joining: *joiningFile}
+		client, err = authority.client(endpoint, *token)
 		if err != nil {
 			return err
 		}
@@ -1159,6 +1161,7 @@ func runWithProbe(args []string, probe myce.MachineProbe) error {
 				return err
 			}
 			if *statusJSON {
+				view.Local = localStatus(authority, client)
 				return json.NewEncoder(os.Stdout).Encode(view)
 			}
 			for _, line := range view.Lines(*full) {
@@ -1172,7 +1175,9 @@ func runWithProbe(args []string, probe myce.MachineProbe) error {
 		if *statusJSON {
 			if s.Summary != nil {
 				// The default is the compact fleet projection.
-				return json.NewEncoder(os.Stdout).Encode(myce.NewCompactStatus(s))
+				view := myce.NewCompactStatus(s)
+				view.Local = localStatus(authority, client)
+				return json.NewEncoder(os.Stdout).Encode(view)
 			}
 			if compactEvidence {
 				// Older queues ignore compact_evidence. Keep stdout bounded
@@ -1277,6 +1282,23 @@ func split(v string) []string {
 	}
 	return out
 }
+
+// localStatus tells a local reader, such as the macOS menu-bar app, which queue
+// serves the status page at its root and which host this machine's installed
+// worker reports as. The CLI fills it; the queue never does. No credential.
+func localStatus(authority runAuthority, client myce.Client) *myce.CompactLocal {
+	local := &myce.CompactLocal{}
+	if !strings.Contains(client.URL, ",") {
+		local.Queue = strings.TrimRight(client.URL, "/")
+	}
+	if authority.Config != "" {
+		if c, err := myce.ReadServiceConfig(authority.Config); err == nil && c.Role == "worker" {
+			local.Host = c.HostID
+		}
+	}
+	return local
+}
+
 func status(ctx context.Context, c myce.Client) (myce.Snapshot, error) {
 	var s myce.Snapshot
 	err := c.Call(ctx, "GET", "/api/status?view=snapshot", nil, &s)

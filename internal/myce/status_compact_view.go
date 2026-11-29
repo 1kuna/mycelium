@@ -35,6 +35,15 @@ type CompactStatus struct {
 	Freshness     *SnapshotFreshness   `json:"freshness,omitempty"`
 
 	QueueCapabilities []string `json:"queue_capabilities,omitempty"`
+	// Local is filled by the CLI on this machine, never by the queue.
+	Local *CompactLocal `json:"local,omitempty"`
+}
+
+// CompactLocal names the queue address whose root serves the status page, and
+// the host this machine's installed worker reports as (empty without one).
+type CompactLocal struct {
+	Queue string `json:"queue,omitempty"`
+	Host  string `json:"host,omitempty"`
 }
 type CompactHypha struct {
 	MemoryShadow      *MemoryShadowReport `json:"memory_shadow,omitempty"`

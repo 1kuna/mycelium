@@ -233,6 +233,11 @@ func TestAPIJobReplyRedactsExecutionPayload(t *testing.T) {
 	if strings.Contains(string(compact), "private-token") || strings.Contains(string(compact), "private-input") {
 		t.Fatal("default compact status disclosed execution payload")
 	}
+	// Only the CLI on a machine knows its own installed host; the queue
+	// must never answer for it.
+	if compactStatus.Local != (*CompactLocal)(nil) {
+		t.Fatalf("queue filled the CLI's local field: %+v", compactStatus.Local)
+	}
 	var status Snapshot
 	if err := c.Call(context.Background(), "GET", "/api/status?view=snapshot", nil, &status); err != nil {
 		t.Fatal(err)
