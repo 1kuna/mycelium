@@ -91,7 +91,8 @@ type ramOwnersSample struct {
 
 func ramOwnersReading(m *Machine, pool *MemoryShadowPool) ramOwnersSample {
 	var s ramOwnersSample
-	if pool != nil && pool.ReachGB != nil && validRate(pool.OwnersGB) {
+	o := m.MemoryObservation
+	if (o == nil || !o.AttributionUnknown) && pool != nil && pool.ReachGB != nil && validRate(pool.OwnersGB) {
 		s.exact, s.owners = true, pool.OwnersGB
 	}
 	if !m.HostMemoryMeasured || m.HostMemoryError != "" {
@@ -101,7 +102,7 @@ func ramOwnersReading(m *Machine, pool *MemoryShadowPool) ramOwnersSample {
 	if m.CapabilityProfile != nil {
 		s.total = float64(m.CapabilityProfile.SystemMemoryBytes) / (1 << 30)
 	}
-	if o := m.MemoryObservation; validHostMemoryObservation(o) {
+	if validHostMemoryObservation(o) {
 		s.total, s.keep, raw = o.TotalGB, o.ReserveGB, o.TotalGB-o.UsedGB
 	}
 	if p := pool; p != nil && p.FreeGB != nil && validMemoryValue(p.KeepGB) {

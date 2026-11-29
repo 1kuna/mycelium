@@ -90,7 +90,7 @@ func currentWorkerRSS(ctx context.Context) (float64, error) {
 	return workerTreeRSS(data, os.Getpid())
 }
 
-func (w Worker) hostMemoryObservation(ctx context.Context, m Machine, available float64, probeErr error) *HostMemoryObservation {
+func (w Worker) hostMemoryObservation(ctx context.Context, m Machine, available float64, probeErr error, attributionUnknown bool) *HostMemoryObservation {
 	if probeErr != nil || m.CapabilityProfile == nil || m.CapabilityProfile.SystemMemoryBytes == 0 {
 		return nil
 	}
@@ -103,6 +103,11 @@ func (w Worker) hostMemoryObservation(ctx context.Context, m Machine, available 
 	if !validMemoryValue(used) {
 		return nil
 	}
+	o := &HostMemoryObservation{TotalGB: total, UsedGB: used, ReserveGB: w.HostMemoryReserveGB, BaselineVersion: 1}
+	if attributionUnknown {
+		o.AttributionUnknown = true
+		return o
+	}
 	if workerMemoryRSS == nil {
 		return nil
 	}
@@ -110,7 +115,8 @@ func (w Worker) hostMemoryObservation(ctx context.Context, m Machine, available 
 	if err != nil || rss > used {
 		return nil
 	}
-	return &HostMemoryObservation{TotalGB: total, UsedGB: used, MyceliumGB: rss, ReserveGB: w.HostMemoryReserveGB, BaselineVersion: 1}
+	o.MyceliumGB = rss
+	return o
 }
 
 // Preserve raw reclaimable RAM before the admission-only reserve/clamp. Explicit
