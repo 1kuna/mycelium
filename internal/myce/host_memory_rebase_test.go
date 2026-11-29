@@ -1,6 +1,10 @@
 package myce
 
 import (
+	"context"
+	"math"
+	"path/filepath"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -139,5 +143,74 @@ func TestMeasuredHostMemoryRebaseRejectsThinEvidence(t *testing.T) {
 	if status, err = q.ChangeHostMaintenance(m.HostID, HostMaintenanceRequest{Action: "resume"}); err != nil ||
 		!status.ExternalMemory.RebaseRequestedAt.IsZero() || !status.ExternalMemory.RebasedFrom.Equal(first) {
 		t.Fatalf("resume failed to cancel only the pending rebase: %+v %v", status.ExternalMemory, err)
+	}
+}
+
+func TestDrainedHostMemoryHistoryDistinguishesDevAndOwnerPeak(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		dev  bool
+		peak float64
+	}{{"dev process tree", true, 9}, {"external owner", false, 12.411}} {
+		t.Run(tc.name, func(t *testing.T) {
+			var m Machine
+			q, clock := rebaseHostFixture(t, &m)
+			key := ownersKey(&m, "ram")
+			prior := memoryOwnersHold{LapsedPeakGB: 10, LapsedAt: clock.Now(), Window: firstOwnersWindow}
+			if err := q.update(func() error {
+				q.stagedMemoryEvidence().writeOwners(key, prior)
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			clock.Advance(rebaseTestPeriod)
+			m.MemoryObservation.UsedGB, m.HostAvailableMemoryGB = 4, 28
+			rebaseHostCheckin(t, q, m)
+			clock.Advance(rebaseTestPeriod)
+			guardPath := filepath.Join(t.TempDir(), "guard")
+			if tc.dev {
+				guard, err := lockDevMemory(guardPath, syscall.LOCK_SH)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer guard.Close()
+			}
+			const spike = 3.411 + 9 // Host use after the process tree touches 9 GiB.
+			const free = 32 - spike
+			m.CapabilityProfile.SystemMemoryBytes = 32 << 30
+			oldRSS := workerMemoryRSS
+			t.Cleanup(func() { workerMemoryRSS = oldRSS })
+			workerMemoryRSS = func(context.Context) (float64, error) { return .093, nil }
+			w := Worker{hostRawMemorySource: func(context.Context) (float64, error) { return free, nil }}
+			gate := w.sampleHeartbeatHostMemory(t.Context(), &m, guardPath)
+			if gate.Unavailable || gate.RawGB != free || m.MemoryObservation == nil {
+				t.Fatalf("physical reading lost: gate %+v, observation %+v", gate, m.MemoryObservation)
+			}
+			m.MemoryObservation.Quiescent = true // The managed worker owns no work.
+			m.MemoryShadow = &MemoryShadowReport{
+				Pools:        []MemoryShadowPool{{Name: "ram", OwnersGB: 12.411, ReachGB: shadowGB(26)}},
+				stopForecast: true,
+			}
+			rebaseHostCheckin(t, q, m)
+
+			h := q.externalMemoryStatus(m.HostID)
+			if math.Abs(h.Quiescent.Week.MaxGB-tc.peak) > 1e-9 || math.Abs(h.Quiescent.Day.MaxGB-tc.peak) > 1e-9 {
+				t.Fatalf("idle history peak: %+v", h.Quiescent)
+			}
+			r := q.s.ExternalMemory[m.HostID]
+			hold := q.currentMemoryEvidence().owners[key]
+			if tc.dev {
+				if r.WasQuiescent || h.Week.MaxGB != 8 || !r.Rebase.ContinuousFrom.IsZero() || r.Rebase.Idle.MaxGB != 4 || hold.PeakGB != 0 {
+					t.Fatalf("dev sample affected owners' evidence: history %+v, rebase %+v, hold %+v", h, r.Rebase, hold)
+				}
+			} else if !r.WasQuiescent || math.Abs(h.Week.MaxGB-(spike-.093)) > 1e-9 || math.Abs(r.Rebase.Idle.MaxGB-tc.peak) > 1e-9 || hold.PeakGB != 10 {
+				t.Fatalf("owner peak lost: history %+v, rebase %+v, hold %+v", h, r.Rebase, hold)
+			}
+			s := q.s.Machines[m.ID].ramOwners
+			if !s.physical || math.Abs(s.used-spike) > 1e-9 {
+				t.Fatalf("physical pressure lost: %+v", s)
+			}
+		})
 	}
 }

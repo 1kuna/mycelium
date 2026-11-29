@@ -85,7 +85,7 @@ func modelReportsQuiescent(reports []ModelReport) bool {
 // legacy sibling. Never infer idle from a reservation or an absent RSS sample.
 func (q *Queue) hostMemoryQuiescent(m *Machine) bool {
 	o := m.MemoryObservation
-	if !validHostMemoryObservation(o) || o.BaselineVersion != 1 || !o.Quiescent || !m.HostMemoryMeasured || m.HostMemoryError != "" || hostPreparing(m) {
+	if !validHostMemoryObservation(o) || o.AttributionUnknown || o.BaselineVersion != 1 || !o.Quiescent || !m.HostMemoryMeasured || m.HostMemoryError != "" || hostPreparing(m) {
 		return false
 	}
 	for _, other := range q.s.Machines {

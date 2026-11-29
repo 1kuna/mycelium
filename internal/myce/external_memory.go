@@ -17,8 +17,10 @@ type HostMemoryObservation struct {
 	BaselineVersion int `json:"baseline_version,omitempty"`
 	// Quiescent is a worker-local zero-custody assertion. The queue must also
 	// reconcile whole-host custody before using UsedGB as a baseline.
-	Quiescent          bool    `json:"quiescent_v1,omitempty"`
-	ReserveGB          float64 `json:"reserve_gb,omitempty"`
+	Quiescent bool    `json:"quiescent_v1,omitempty"`
+	ReserveGB float64 `json:"reserve_gb,omitempty"`
+	// AttributionUnknown excludes a physical sample from owners' history
+	// when an overlapping local dev runtime prevents qualification.
 	AttributionUnknown bool    `json:"attribution_unknown,omitempty"`
 	TotalGB            float64 `json:"total_gb"`
 	UsedGB             float64 `json:"used_gb"`
@@ -84,13 +86,24 @@ func externalBinUpper(i int) float64 {
 }
 func (q *Queue) recordExternalMemory(m *Machine) {
 	o := m.MemoryObservation
-	if !validHostMemoryObservation(o) || o.AttributionUnknown {
+	if !validHostMemoryObservation(o) {
+		return
+	}
+	host := hostID(m)
+	if o.AttributionUnknown {
+		// The physical reading remains usable for pressure. A local dev
+		// workload can neither contribute a peak nor extend an idle window.
+		if r := q.s.ExternalMemory[host]; r != nil && r.WasQuiescent {
+			next := *r
+			next.WasQuiescent = false
+			q.touchCatalog("external_memory/" + host)
+			q.s.ExternalMemory[host] = &next
+		}
 		return
 	}
 	if q.s.ExternalMemory == nil {
 		q.s.ExternalMemory = map[string]*externalMemoryRing{}
 	}
-	host := hostID(m)
 	q.touchCatalog("external_memory/" + host)
 	r := q.s.ExternalMemory[host]
 	if r == nil {

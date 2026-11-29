@@ -11,6 +11,8 @@ import (
 	"runtime"
 	"sync"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 type DevConfig struct {
@@ -154,8 +156,16 @@ func startDev(c DevConfig, configureQueue func(*Queue)) (*Dev, error) {
 		q.Close()
 		return nil, err
 	}
+	// Mark the whole runtime before any worker can start a payload, including
+	// jobs submitted to an isolated queue from a different process.
+	memoryGuard, err := lockDevMemory(devMemoryGuardPath, unix.LOCK_SH)
+	if err != nil {
+		q.Close()
+		return nil, err
+	}
 	listener, err := net.Listen("tcp", c.Address)
 	if err != nil {
+		memoryGuard.Close()
 		q.Close()
 		return nil, err
 	}
@@ -167,6 +177,7 @@ func startDev(c DevConfig, configureQueue func(*Queue)) (*Dev, error) {
 		cache, err := filepath.Abs(filepath.Join(filepath.Dir(c.Database), "workers", fmt.Sprintf("fake-%d", i+1), "environment-cache"))
 		if err != nil {
 			listener.Close()
+			memoryGuard.Close()
 			q.Close()
 			cancel()
 			return nil, err
@@ -182,7 +193,12 @@ func startDev(c DevConfig, configureQueue func(*Queue)) (*Dev, error) {
 	}
 	d.server = &http.Server{Handler: handler, ReadHeaderTimeout: 5 * time.Second}
 	queueCtx, stopQueue := context.WithCancel(context.Background())
-	d.stopQueue = stopQueue
+	d.stopQueue = func() {
+		// Close calls this only after the dev workers have released their
+		// payloads. Keep the marker through the whole workload lifetime.
+		stopQueue()
+		memoryGuard.Close()
+	}
 	d.wg.Add(2)
 	go func() {
 		defer d.wg.Done()

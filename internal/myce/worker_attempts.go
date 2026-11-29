@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 )
 
@@ -115,18 +116,34 @@ func (w Worker) sampleHeartbeatMemory(ctx context.Context, m *Machine, reports [
 	}
 	// Sample physical headroom after the attempt counters. Crediting newer
 	// resident memory against older availability would spend its growth twice.
-	hostFree, rawAvailable, err := w.sampleHostMemory(ctx)
-	m.HostAvailableMemoryGB = hostFree
-	if err != nil || !validMemoryValue(hostFree) {
-		m.HostAvailableMemoryGB = 0
-		m.HostMemoryError = "host RAM probe failed"
-	}
-	m.MemoryObservation = w.hostMemoryObservation(ctx, *m, rawAvailable, err)
+	gate := w.sampleHeartbeatHostMemory(ctx, m, devMemoryGuardPath)
 	for i := range reports {
 		reports[i].Liveness = reports[i].Liveness.aged(w.Clock.Now())
 		reports[i].ApplicationProgress = reports[i].ApplicationProgress.aged(w.Clock.Now())
 		reports[i].CurrentHostMemory = reports[i].CurrentHostMemory.aged(w.Clock.Now())
 	}
+	return gate
+}
+
+func (w Worker) sampleHeartbeatHostMemory(ctx context.Context, m *Machine, guardPath string) HostRAMGate {
+	// An exclusive read fence pairs the qualification with the physical
+	// reading. Dev startup cannot cross it, and an active dev runtime never
+	// delays physical pressure sampling.
+	var guard *os.File
+	var guardErr error
+	if m.CapabilityProfile != nil && m.CapabilityProfile.SystemMemoryBytes > 0 {
+		guard, guardErr = lockDevMemory(guardPath, syscall.LOCK_EX|syscall.LOCK_NB)
+	}
+	hostFree, rawAvailable, err := w.sampleHostMemory(ctx)
+	if guard != nil {
+		guard.Close()
+	}
+	m.HostAvailableMemoryGB = hostFree
+	if err != nil || !validMemoryValue(hostFree) {
+		m.HostAvailableMemoryGB = 0
+		m.HostMemoryError = "host RAM probe failed"
+	}
+	m.MemoryObservation = w.hostMemoryObservation(ctx, *m, rawAvailable, err, guardErr != nil)
 	gate := HostRAMGate{}
 	if m.HostMemoryError != "" || !validMemoryValue(rawAvailable) {
 		gate.Unavailable = true
@@ -1444,7 +1461,7 @@ func (w Worker) runAttempts(stop context.Context, stopLocally context.CancelFunc
 			ramGate := w.sampleHeartbeatMemory(ctx, &m, reports, actors)
 			shadowAt := w.Clock.Now()
 			if m.MemoryObservation != nil {
-				m.MemoryObservation.Quiescent = !recovering && !leaving && len(actors) == 0 && modelReportsQuiescent(modelReports) && environments.cores() == 0 && !hostPreparing(&m)
+				m.MemoryObservation.Quiescent = !m.MemoryObservation.AttributionUnknown && !recovering && !leaving && len(actors) == 0 && modelReportsQuiescent(modelReports) && environments.cores() == 0 && !hostPreparing(&m)
 			}
 			rt.mu.Lock()
 			w.hostMemorySamples = updateHostMemorySamples(reports, w.Clock.Now(), rt.batchHostMemorySamples)

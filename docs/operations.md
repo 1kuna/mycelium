@@ -1406,6 +1406,12 @@ remain in force while samples accumulate. Busy samples, a lapse in fresh
 check-ins or a worker-session change restart the fresh window. Resuming early
 cancels the pending rebase.
 
+Run isolated probes and operator test commands through `myce dev` or
+`myce dev -- COMMAND`. While that runtime runs beside the managed worker,
+its host RAM readings stay available for live pressure checks and are excluded
+from external memory history and idle rebase qualification. Close the dev
+runtime before starting a continuous rebase window.
+
 Use `myce host status HOST` to verify that `external_memory.rebase_requested_at`
 has cleared and `external_memory.rebased_from` identifies the new baseline.
 Then use `myce host resume HOST` to resume admission. The new
