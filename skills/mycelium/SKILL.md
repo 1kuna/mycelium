@@ -168,7 +168,8 @@ ordered tiers; the default order is production, deadline, then experiment.
 | `production` | User-facing work your project defines as production. Explicit targets and approved machine kinds after output parity (MY-19/MY-51). |
 | `deadline` | Work with a real owner-set deadline: `--class deadline --deadline RFC3339`. |
 | `experiment` | Default for research, previews and sweeps. A higher tier can stop and requeue it; work that cannot resume starts over. |
-| `ci`, `test`, `batch`, `rollout`, `eval` | Bulk work. The shared interactive host refuses these classes, so they go to dedicated machines. |
+| `ci`, `test` | Builds and test suites. Fitting native CPU jobs can use shared interactive hosts as a last resort. |
+| `batch`, `rollout`, `eval` | Bulk work for dedicated machines. |
 
 [Classes and preemption](references/waiting.md#classes-and-preemption) covers
 start windows, retries and memory-safety stops. Use a

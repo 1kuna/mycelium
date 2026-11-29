@@ -89,7 +89,7 @@ func TestSharedHostAdmissionUsesHistoryLiveReserveAndAcknowledgement(t *testing.
 	}
 }
 
-func TestSharedHostExcludesBulkClassesWhenFleetFull(t *testing.T) {
+func TestSharedHostClassAdmissionWhenFleetFull(t *testing.T) {
 	for _, os := range []string{"linux", "darwin"} {
 		for _, class := range []string{"batch", "test", "ci", "rollout", "eval"} {
 			for _, tier := range []bool{false, true} {
@@ -123,20 +123,44 @@ func TestSharedHostExcludesBulkClassesWhenFleetFull(t *testing.T) {
 						}
 						s.Class = "bulk"
 					}
-					bulk := submit(t, q, s)
+					job := submit(t, q, s)
 					clock.Advance(time.Millisecond)
-					if r := check(t, q, m, nil); assignedJob(r) != nil {
-						t.Fatal("interactive host accepted bulk work", r.Job)
+					got := assignedJob(check(t, q, m, nil))
+					if class == "test" || class == "ci" {
+						if got == nil || got.ID != job.ID {
+							t.Fatal("test work was not admitted on the last-resort host", got)
+						}
+						if err := q.Started(result(got, false)); err != nil {
+							t.Fatal(err)
+						}
+						clock.Advance(time.Second)
+						m.SharedHostPressure = &SharedHostPressure{MemoryKnown: true, WakeKnown: true, MemoryLevel: 2}
+						r := check(t, q, m, got)
+						if !r.Stop || !r.Kill || r.PriorityStop == nil || r.PriorityStop.Cause != sharedHostPressureCause {
+							t.Fatalf("non-resumable test work did not yield immediately to owner pressure: stop=%t kill=%t cause=%+v", r.Stop, r.Kill, r.PriorityStop)
+						}
+						finishInterrupted(t, q, got)
+						requireState(t, q, job.ID, "queued")
+						if next := assignedJob(check(t, q, m, nil)); next != nil {
+							t.Fatal("test work readmitted under owner pressure", next)
+						}
+						return
 					}
-					status, err := q.jobSnapshot(bulk.ID, context.Background())
-					if err != nil || !strings.Contains(status.Reason, "shared interactive host excludes") {
-						t.Fatal("missing interactive exclusion explanation", status, err)
+					if got != nil {
+						t.Fatal("interactive host accepted bulk work", got)
+					}
+					status, err := q.jobSnapshot(job.ID, context.Background())
+					if err != nil {
+						t.Fatal(err)
+					}
+					if !strings.Contains(status.Reason, "shared interactive host excludes batch, rollout and eval") {
+						t.Fatal("missing interactive exclusion explanation", status.Reason)
 					}
 					light := submit(t, q, cpuSpec(1, 1))
 					if got := assignedJob(check(t, q, m, nil)); got == nil || got.ID != light.ID {
 						t.Fatal("fitting light work refused", got)
 					}
-					requireState(t, q, bulk.ID, "queued")
+					requireState(t, q, job.ID, "queued")
 				})
 			}
 		}
@@ -487,6 +511,7 @@ func TestSharedHostDevCommandPriority(t *testing.T) {
 	change(HostMaintenanceRequest{Action: "resume"})
 	s := cpuSpec(1, .01)
 	s.Name = "shared-priority-command"
+	s.Class, s.Priority = "test", ""
 	s.Run.Env = map[string]string{"GOMAXPROCS": "64"}
 	priorityCheck := backgroundCheck + `n=$(ps -o nice= -p $$); test "$n" -ge 10 && test "$GOMAXPROCS" = 1 && test "${MYCE_TOKEN+x}" != x || { printf 'priority check: nice=%s GOMAXPROCS=%s token-present=%s\n' "$n" "$GOMAXPROCS" "${MYCE_TOKEN+x}" >&2; exit 42; }; `
 	s.Run.Command = []string{"sh", "-c", priorityCheck + `printf shared-host-ok`}

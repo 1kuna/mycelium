@@ -33,7 +33,7 @@ func sharedHostJobFits(j *Job, m *Machine) bool { return sharedHostRefusal(j, m)
 
 func interactiveExcludedClass(class string) bool {
 	switch strings.ToLower(class) {
-	case "batch", "test", "ci", "rollout", "eval":
+	case "batch", "rollout", "eval":
 		return true
 	}
 	return false
@@ -46,7 +46,7 @@ func (q *Queue) sharedHostAdmissionRefusal(j *Job, m *Machine) string {
 		return why
 	}
 	if m.SharedHost != nil && interactiveExcludedClass(q.priorityMatch(j.Spec).Tier) {
-		return "shared interactive host excludes batch, test, CI, rollout and eval tiers regardless of fleet pressure"
+		return "shared interactive host excludes batch, rollout and eval tiers regardless of fleet pressure"
 	}
 	return ""
 }
@@ -61,7 +61,7 @@ func sharedHostRefusal(j *Job, m *Machine) string {
 		return ""
 	}
 	if interactiveExcludedClass(jobClass(j.Spec)) {
-		return "shared interactive host excludes batch, test, CI, rollout and eval classes regardless of fleet pressure"
+		return "shared interactive host excludes batch, rollout and eval classes regardless of fleet pressure"
 	}
 	// Admission and launch also receive the physical worker's accelerator
 	// view. CPU payloads use their prepared CPU recipes on either kind of host.
