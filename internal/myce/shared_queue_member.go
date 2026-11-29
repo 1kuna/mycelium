@@ -677,18 +677,17 @@ func (m *sharedQueueMember) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			respond(w, nil, queueAuthenticationRequired())
 			return
 		}
+		if err := m.authenticateScopedCoordinator(token); err != nil {
+			respond(w, nil, err)
+			return
+		}
 		if r.URL.Path == sharedReplicaPath || r.URL.Path == sharedTurnPath ||
-			(r.Header.Get(sharedProxyHeader) != "" || r.Header.Get(sharedTurnHeader) != "") {
+			r.Header.Get(sharedProxyHeader) != "" || r.Header.Get(sharedTurnHeader) != "" {
 			respond(w, nil, queueScopeForbidden())
 			return
 		}
 		closeCancelledConnection(w, r)
-		turn, err = m.scopedTurn(r.Context(), token)
-		var refusal *HTTPError
-		if errors.As(err, &refusal) {
-			respond(w, nil, refusal)
-			return
-		}
+		turn, err = m.current(r.Context())
 	}
 	if err != nil || !turn.ready {
 		reason := "turn_not_ready"
@@ -778,24 +777,24 @@ func (m *sharedQueueMember) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	l.api.ServeHTTP(w, r)
 }
 
-func (m *sharedQueueMember) scopedTurn(ctx context.Context, token string) (sharedQueueTurn, error) {
+func (m *sharedQueueMember) authenticateScopedCoordinator(token string) error {
 	m.mu.Lock()
 	leader := m.leader
 	m.mu.Unlock()
 	// Followers have no live credential store. They can reject without
 	// borrowing an authority connection or forwarding the credential.
 	if leader == nil || leader.writer.disabled.Load() {
-		return sharedQueueTurn{}, scopedCoordinatorRequired()
+		return scopedCoordinatorRequired()
 	}
 	scope := leader.queue.scopedCredentials.authenticate(token)
 	if scope == nil {
-		return sharedQueueTurn{}, queueAuthenticationRequired()
+		return queueAuthenticationRequired()
 	}
 	select {
 	case <-scope.revoked:
-		return sharedQueueTurn{}, queueAuthenticationRequired()
+		return queueAuthenticationRequired()
 	default:
-		return m.current(ctx)
+		return nil
 	}
 }
 

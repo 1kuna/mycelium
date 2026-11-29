@@ -268,13 +268,9 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 		s, err := a.Queue.publicSnapshot(r.Context())
 		respondOperation(w, s, err, "status_unavailable")
 	})
-	a.handleScopedJob(mux, "GET /api/jobs/{id}", queueRead, func(w http.ResponseWriter, r *http.Request) {
-		scoped := requestScope(r.Context()) != nil
-		if scoped && r.URL.Query().Get("view") == "wait" {
-			respond(w, nil, queueScopeForbidden())
-			return
-		}
-		if !scoped {
+	const jobDetailPattern = "GET /api/jobs/{id}"
+	a.handleScopedJob(mux, jobDetailPattern, queueRead, func(w http.ResponseWriter, r *http.Request) {
+		if requestScope(r.Context()) == nil {
 			w.Header().Set("X-Myce-Wait", "batch-v1")
 		}
 		var j *Job
@@ -615,8 +611,13 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 			a.redeemInvite(w, r, joiningPin)
 			return
 		}
+		grant := mux.scoped[r.Pattern]
+		// Refuse the fleet-only wait view before admission consults job priority.
+		if r.Pattern == jobDetailPattern && r.URL.Query().Get("view") == "wait" {
+			grant = 0
+		}
 		var authErr error
-		r, authErr = a.authenticateQueueRequest(r, mux.scoped[r.Pattern])
+		r, authErr = a.authenticateQueueRequest(r, grant)
 		if authErr != nil {
 			if _, scoped := scopedBearer(r); scoped {
 				w.Header().Set("Cache-Control", "no-store")

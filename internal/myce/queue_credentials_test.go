@@ -167,9 +167,17 @@ func TestSharedQueueScopedRoutingRejectsBeforeBorrowingCoordinatorPool(t *testin
 	}
 	// No authority handle is configured in this fixture. Unknown credentials
 	// must be decided from the active coordinator's committed in-memory store.
-	_, err := member.scopedTurn(t.Context(), scopedCredentialPrefix+strings.Repeat("A", scopedCredentialEncodedLength))
-	requireScopeStatus(t, err, http.StatusUnauthorized)
+	req := httptest.NewRequest(http.MethodGet, "/api/status", nil).WithContext(t.Context())
+	req.Header.Set("Authorization", "Bearer "+scopedCredentialPrefix+strings.Repeat("A", scopedCredentialEncodedLength))
+	w := httptest.NewRecorder()
+	member.ServeHTTP(w, req)
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("coordinator returned HTTP %d for an unknown credential", w.Code)
+	}
 	member.leader = nil
-	_, err = member.scopedTurn(t.Context(), scopedCredentialPrefix+strings.Repeat("A", scopedCredentialEncodedLength))
-	releaseCode(t, err, scopedCoordinatorRequiredCode)
+	w = httptest.NewRecorder()
+	member.ServeHTTP(w, req.Clone(t.Context()))
+	if w.Code != http.StatusServiceUnavailable || w.Header().Get("X-Myce-Error-Code") != scopedCoordinatorRequiredCode {
+		t.Fatalf("follower returned HTTP %d for a scoped request", w.Code)
+	}
 }
