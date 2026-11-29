@@ -94,6 +94,8 @@ SUPPLEMENTAL_CONSUMERS['internal/myce/admission_decision.go'] = ('admission_wait
 # The Linux owner probe and its constructor are exercised by the owner-signal tests.
 for source in ('owner_signals_linux', 'owner_signals_linux_probe'):
     SUPPLEMENTAL_CONSUMERS[f'internal/myce/{source}.go'] = ('owner_signals_test.go',)
+# The worker runtime also runs through helpers that hide the receiver type.
+SUPPLEMENTAL_CONSUMERS['internal/myce/worker.go'] = ('machine_worker_test.go',)
 # The platform assertion implementations share the worker power-policy tests.
 for source in ('worker_awake_darwin', 'worker_awake_other'):
     SUPPLEMENTAL_CONSUMERS[f'internal/myce/{source}.go'] = ('worker_awake_test.go',)
@@ -221,7 +223,8 @@ def changed_symbols(diff):
         # to every unrelated reader/closer in the package. Match the concrete
         # receiver instead; conventional tests still cover helper-only callers.
         types = re.findall(r'[A-Za-z_]\w*', receiver)
-        if types and types[-1][0].islower():
+        if types and (types[-1][0].islower() or (types[-1], method) == ('Worker', 'Run')):
+            # Worker.Run otherwise picks up every testing.T.Run subtest.
             symbols.add(types[-1])
         else:
             symbols.add(method)
