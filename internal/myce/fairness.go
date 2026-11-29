@@ -302,7 +302,7 @@ func (q *Queue) batchCandidateWithResources(j *Job, m *Machine, resources map[ba
 		// These final eligibility predicates cannot be changed by memory
 		// sizing. Reject incompatible routes before reducing their evidence;
 		// live room, reclaim, fairness and all remaining checks still follow.
-		if !q.admissionPass(j, m, memorySizingTargetFits(candidate, m), predicateMemoryTarget) || !q.admissionPass(j, m, toolsFit(candidate, m), predicateTools) || !q.admissionPass(j, m, nativeNetworkFits(candidate, m), predicateNativeNetwork) || !q.admissionPass(j, m, q.batchCPUCeilingFits(candidate, m, scans...), predicateCPUCeiling) {
+		if !q.admissionPass(j, m, memorySizingTargetFits(candidate, m), predicateTargetMismatch) || !q.admissionPass(j, m, toolsFit(candidate, m), predicateTools) || !q.admissionPass(j, m, nativeNetworkFits(candidate, m), predicateNativeNetwork) || !q.admissionPass(j, m, q.batchCPUCeilingFits(candidate, m, scans...), predicateCPUCeiling) {
 			continue
 		}
 		candidate = q.sizeQualifiedCandidate(j, candidate, m, i)

@@ -41,7 +41,8 @@ func (h PortabilityHint) text() string {
 func portabilityWait(kind string) bool {
 	switch kind {
 	case "capacity", "memory", memoryWaitReason, "memory_capacity", "host_memory_headroom",
-		"host_backfill", "shared_host_backoff", hostMaintenanceJobHold, "disk_headroom":
+		"host_backfill", "shared_host_backoff", hostMaintenanceJobHold, "disk_headroom",
+		"no_eligible_host", "waiting_for_worker", "unprepared", "capability", "execution_coverage", "unknown_observation":
 		return true
 	default:
 		return false
@@ -106,7 +107,7 @@ func (q *Queue) portabilityProbe(j *Job) (*Job, bool) {
 
 func (q *Queue) portabilityGapAllowed(j *Job) bool {
 	s := j.Spec
-	return !s.RequireTarget && len(s.RequirementReasons) == 0 && len(s.AllowedMachines) == 0 &&
+	return len(s.RequirementReasons) == 0 && len(s.AllowedMachines) == 0 &&
 		len(s.ExcludedMachines) == 0 && len(q.s.Policies[s.Project].AllowedMachines) == 0 &&
 		(s.Needs.GPU == nil || len(s.Needs.GPU.Devices) == 0) &&
 		jobClass(s) != "production" && s.Priority != "production"

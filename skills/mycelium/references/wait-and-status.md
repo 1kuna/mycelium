@@ -38,22 +38,26 @@ is terminal.
 Default `myce status --json`, `GET /api/status` and Python `client.status()`
 return that compact view (a few KB): `counts`, `alert_groups`, `hyphas`,
 running/waiting `jobs` with full IDs and reasons, and `paused` grouped by
-project and reason with their `ids`. Full job objects need
-`myce status JOB_ID --json`, `--sections jobs --json` or
-`client.status(snapshot=True)`.
+project and reason with their `ids`. For a job, `myce status JOB_ID --json`
+keeps the first and latest admission observations, attempt outcomes and holds.
+Use `myce status JOB_ID --json --history` for `admission_wait.transitions`.
+Job selectors and flags can go in either order. Use `--` to end flag parsing.
 
-- `myce status --sections machines` returns full machine telemetry and current
-  job summaries with committed reasons. Add `jobs` for placement diagnostics.
-  `--sections work,storage,alerts,efficiency,usage,diagnostics` selects retained
-  collections. Python: `client.status(sections="work,storage")`. A machine's
-  host RAM is `host_memory`. Compare `available_gb` with `live_gb` after
-  the effective keep, `pending_gb` for outstanding growth, `allowance_gb`
-  for the RAM allowance, and `owners_hold_gb` for the retained deduction
-  against `owners_peak_gb`. `room_gb` is admissible RAM
-  (`capacity_gb` minus `charged_gb`; negative is debt). `free_host_memory_gb`,
-  `host_memory_in_use_gb`, `host_available_memory_gb`,
-  `effective_host_memory_budget_gb` and `memory_allowance_bytes` are legacy fields. Replaced worker identities appear only in
-  `--history`.
+- `myce status --sections machines,work,efficiency --json` keeps current
+  machine state, the latest host health sample and efficiency rollups. Add
+  `--section-detail` for work curves, per-job and per-program efficiency,
+  predictions, wasted attempts, device fault evidence and host health history.
+  HTTP and Python section reads keep their full detail by default. For example,
+  `client.status(sections="work,storage")` returns those retained collections.
+- The machines section includes current jobs with committed reasons. Add
+  `jobs` for placement diagnostics. Read `host_memory.available_gb` alongside
+  `live_gb` after the effective keep, `pending_gb` for outstanding growth,
+  `allowance_gb` for the RAM allowance and `owners_hold_gb` for the retained
+  deduction against `owners_peak_gb`. `room_gb` is admissible RAM
+  (`capacity_gb` minus `charged_gb`, with negative values showing debt).
+  `free_host_memory_gb`, `host_memory_in_use_gb`, `host_available_memory_gb`,
+  `effective_host_memory_budget_gb` and `memory_allowance_bytes` are legacy
+  fields. Replaced worker identities appear only in `--history`.
 - `myce status --jobs all --limit N --before CURSOR --json` pages history;
   Python `client.list()` walks the pages.
 - `myce status --history`, `GET /api/status?detail=full` or

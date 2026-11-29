@@ -23,12 +23,21 @@ type Hold struct {
 	Next        string           `json:"next"`
 	Detail      string           `json:"detail,omitempty"`
 	Portability *PortabilityHint `json:"portability,omitempty"`
+	TargetLimit *HoldTargetLimit `json:"target_limit,omitempty"`
 	// Legacy wire field. Candidate platforms are described in Reason and Next
 	// because permanent resource fit alone cannot prove launch eligibility.
 	RunsNowOn string `json:"runs_now_on,omitempty"`
 }
 
-// One reason and one next action, as default status shows them.
+// HoldTargetLimit records the consumer action alongside the eligible route's
+// existing wait and action.
+type HoldTargetLimit struct {
+	Reason string `json:"reason"`
+	Owner  string `json:"owner"`
+	Next   string `json:"next"`
+}
+
+// Current hold and any consumer-owned target restriction.
 func (h *Hold) Text() string {
 	if h == nil {
 		return ""
@@ -36,6 +45,9 @@ func (h *Hold) Text() string {
 	text := h.Reason
 	if h.Next != "" {
 		text += "; next: " + h.Next
+	}
+	if limit := h.TargetLimit; limit != nil {
+		text = limit.Reason + "; " + limit.Owner + ": " + limit.Next + "; " + text
 	}
 	if h.Portability != nil {
 		text += "; " + h.Portability.text()

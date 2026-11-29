@@ -316,7 +316,7 @@ const (
 	predicateLogPolicy            AdmissionPredicate = "log_policy"
 	predicateMachineCapacity      AdmissionPredicate = "machine_capacity"
 	predicateMaintenance          AdmissionPredicate = "maintenance"
-	predicateMemoryTarget         AdmissionPredicate = "memory_target"
+	predicateTargetMismatch       AdmissionPredicate = "target_mismatch"
 	predicateModelCall            AdmissionPredicate = "model_call"
 	predicateModelFence           AdmissionPredicate = "model_fence"
 	predicateModelLogPolicy       AdmissionPredicate = "model_log_policy"

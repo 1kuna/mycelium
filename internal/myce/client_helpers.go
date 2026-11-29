@@ -67,6 +67,16 @@ func (c Client) GetJob(ctx context.Context, id string) (*Job, error) {
 	return c.getJob(ctx, id, "")
 }
 
+// GetJobForStatus omits retained admission transitions, including when an
+// older queue ignores the view selector.
+func (c Client) GetJobForStatus(ctx context.Context, id string) (*Job, error) {
+	j, err := c.getJob(ctx, id, "?view=status")
+	if err != nil {
+		return nil, err
+	}
+	return statusJobSummary(j), nil
+}
+
 // GetJobForWait returns only identity, state and stored reason while pending,
 // and the ordinary full Job at completion. Older queues ignore the query and
 // return full replies. Use GetJob for live placement and deadline diagnostics.

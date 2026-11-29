@@ -288,6 +288,12 @@ func TestStatusCompactSectionsAndFull(t *testing.T) {
 			t.Fatal("unrequested work evidence returned", section)
 		}
 	}
+	compact := readStatusOptions(t, q, "?sections=machines,work,efficiency&compact_evidence=true")
+	if len(compact.WorkCurves) != 0 || compact.Efficiency == nil || compact.Efficiency.Coverage != "measured" ||
+		len(compact.Efficiency.Jobs) != 0 || len(compact.Machines[0].HostHealth.History) != 1 ||
+		len(compact.Machines[0].HostHealth.Baseline) != 0 || len(compact.Jobs) != 8 {
+		t.Fatal("compact sections lost live state or included retained evidence")
+	}
 	legacy, err := q.publicSnapshot()
 	if err != nil {
 		t.Fatal(err)

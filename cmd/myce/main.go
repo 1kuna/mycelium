@@ -390,6 +390,7 @@ func runWithProbe(args []string, probe myce.MachineProbe) error {
 	full := f.Bool("full", false, "show full job IDs in status")
 	statusJSON := f.Bool("json", false, "show status as JSON")
 	statusHistory := f.Bool("history", false, "include all retained status detail (jobs, diagnostics and evidence)")
+	statusSectionDetail := f.Bool("section-detail", false, "include all retained evidence for the selected sections")
 	statusSections := f.String("sections", "", "status detail sections: jobs,machines,storage,work,alerts,health,efficiency,usage,diagnostics,idle")
 	idleSince := f.String("idle-since", "", "start of idle history window (RFC3339, defaults to seven days ago)")
 	idleIntervals := f.Bool("idle-intervals", false, "include per-host idle interval evidence")
@@ -427,7 +428,7 @@ func runWithProbe(args []string, probe myce.MachineProbe) error {
 				names = append(names, "after")
 			}
 			if args[0] == "status" {
-				names = append(names, "history", "json", "sections", "idle-since", "idle-intervals")
+				names = append(names, "history", "json", "sections", "section-detail", "idle-since", "idle-intervals")
 			}
 			for _, name := range names {
 				v := f.Lookup(name)
@@ -442,12 +443,12 @@ func runWithProbe(args []string, probe myce.MachineProbe) error {
 			help.PrintDefaults()
 		}
 	}
-	// Accept conventional 'logs ID --follow' and 'leave --now'.
-	flags := args[1:]
-	if (args[0] == "logs" || args[0] == "ledger" || args[0] == "submit" || args[0] == "cancel") && len(flags) > 0 && !strings.HasPrefix(flags[0], "-") {
-		flags = append(append([]string{}, flags[1:]...), flags[0])
+	parse := f.Parse
+	switch args[0] {
+	case "status", "logs", "ledger", "submit", "cancel":
+		parse = func(args []string) error { return parseJobFlags(f, args) }
 	}
-	if err := f.Parse(flags); err != nil {
+	if err := parse(args[1:]); err != nil {
 		return err
 	}
 	var retiredModelFlag error
@@ -1019,9 +1020,16 @@ func runWithProbe(args []string, probe myce.MachineProbe) error {
 		if f.NArg() > 1 {
 			return errors.New("usage: myce status [job]")
 		}
+		if *statusSectionDetail && (*statusSections == "" || f.NArg() != 0 || *statusHistory) {
+			return errors.New("--section-detail requires --sections without a job ID or --history")
+		}
 		var s myce.Snapshot
 		if f.NArg() == 1 {
-			j, err := client.GetJob(ctx, f.Arg(0))
+			get := client.GetJob
+			if !*statusHistory {
+				get = client.GetJobForStatus
+			}
+			j, err := get(ctx, f.Arg(0))
 			if err != nil {
 				return err
 			}
@@ -1097,6 +1105,10 @@ func runWithProbe(args []string, probe myce.MachineProbe) error {
 		}
 		var err error
 		query := neturl.Values{}
+		compactEvidence := *statusJSON && *statusSections != "" && !*statusHistory && !*statusSectionDetail
+		if compactEvidence {
+			query.Set("compact_evidence", "true")
+		}
 		if *statusHistory {
 			query.Set("detail", "full")
 		}
@@ -1154,9 +1166,13 @@ func runWithProbe(args []string, probe myce.MachineProbe) error {
 		}
 		if *statusJSON {
 			if s.Summary != nil {
-				// The default is the compact projection; --sections, --jobs and
-				// --history return full objects.
+				// The default is the compact fleet projection.
 				return json.NewEncoder(os.Stdout).Encode(myce.NewCompactStatus(s))
+			}
+			if compactEvidence {
+				// Older queues ignore compact_evidence. Keep stdout bounded
+				// while the client and queue are on different releases.
+				myce.SummarizeStatusEvidence(&s)
 			}
 			return json.NewEncoder(os.Stdout).Encode(s)
 		}

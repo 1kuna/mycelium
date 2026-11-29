@@ -85,7 +85,7 @@ func (q *Queue) jobHold(j *Job, resolving bool, scans ...*placementScan) (blocke
 	compatibleHosts := map[string]bool{}
 	freshTargets := false
 	var maintainedHosts map[string]bool
-	openRoute := false
+	openRoute, availableTarget := false, false
 	explainMaintenance := !specificWaitKind(wait.Kind) || wait.Kind == "no_matching_device" ||
 		wait.Kind == "unprepared" || wait.Kind == "waiting_for_builder"
 	q.evaluateTargets(j, func(f targetFit, candidate *Job, m *Machine) bool {
@@ -103,7 +103,11 @@ func (q *Queue) jobHold(j *Job, resolving bool, scans ...*placementScan) (blocke
 		fresh := !f.excluded && q.inventoryFresh(q.s.Machines[m.ID]) && m.Replacement == nil
 		freshTargets = freshTargets || fresh
 		if fresh && f.failures == 0 {
-			compatibleHosts[hostID(m)] = true
+			host := hostID(m)
+			compatibleHosts[host] = true
+			live := q.s.Machines[m.ID]
+			availableTarget = availableTarget || !q.maintenanceBlocked(host) && !availabilityBlocked(live) &&
+				live.Disabled == "" && !live.Recovering && q.sharedHostAdmissionRefusal(candidate, live) == ""
 		}
 		if explainMaintenance && !f.excluded && f.failures == 0 && m.Replacement == nil {
 			host := hostID(m)
@@ -145,10 +149,28 @@ func (q *Queue) jobHold(j *Job, resolving bool, scans ...*placementScan) (blocke
 			blocker = &copy
 		}
 		if !resolving && portabilityWait(blocker.Kind) {
-			if hint := q.holdPortability(j, q.placementScan(scans...)); hint != nil {
+			hint := q.holdPortability(j, q.placementScan(scans...))
+			limited := len(j.Spec.Targets) != 0 && q.portabilityGapAllowed(j) &&
+				(!availableTarget || hint != nil && hint.Change == "target")
+			if hint != nil || limited {
 				copy := *blocker
 				copy.Portability = hint
 				blocker = &copy
+			}
+			if limited {
+				labels := make([]string, 0, len(j.Spec.Targets))
+				for _, target := range j.Spec.Targets {
+					labels = append(labels, targetLabel(target))
+				}
+				reason := "declared targets admit only " + strings.Join(labels, ", ")
+				if hint != nil && hint.Change == "target" {
+					reason += " and exclude idle " + hint.idlePlatform() + " with " + hint.room()
+				}
+				blocker.TargetLimit = &HoldTargetLimit{
+					Reason: reason,
+					Owner:  ownerConsumer,
+					Next:   "widen targets where the software works, or split platform-specific steps from portable work",
+				}
 			}
 		}
 		if (j.Spec.Priority == "production" || jobClass(j.Spec) == "production") && j.Spec.ExtensionCheck == nil {
@@ -160,7 +182,7 @@ func (q *Queue) jobHold(j *Job, resolving bool, scans ...*placementScan) (blocke
 				blocker.Detail += fmt.Sprintf("; the project approves these machine kinds for this work's production: %s; Mycelium places it on any host of those kinds without a job host pin; the project approves another kind with myce parity add after a passing output comparison", cmp.Or(strings.Join(labels, ", "), "none"))
 			}
 		}
-		if len(compatibleHosts) == 1 && len(j.Spec.AllowedMachines) == 0 && len(j.Spec.ExcludedMachines) == 0 && len(q.s.Policies[j.Spec.Project].AllowedMachines) == 0 {
+		if blocker.TargetLimit == nil && len(compatibleHosts) == 1 && len(j.Spec.AllowedMachines) == 0 && len(j.Spec.ExcludedMachines) == 0 && len(q.s.Policies[j.Spec.Project].AllowedMachines) == 0 {
 			blocker.Detail += "; only one freshly observed physical host meets the declared software, resource, qualification and parity requirements; this is observed coverage, not a required host pin; keep the job unpinned unless an explicit restriction is intended"
 		}
 	}()

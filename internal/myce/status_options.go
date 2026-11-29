@@ -23,6 +23,7 @@ type statusOptions struct {
 	since                 time.Time
 	limit                 int
 	full                  bool
+	compactEvidence       bool
 	stream                bool // Borrow immutable history; copy only the row being encoded.
 	sections              []string
 	idleSince             time.Time
@@ -103,6 +104,12 @@ func parseStatusOptions(v url.Values) (statusOptions, error) {
 		if v.Get("jobs") == "" {
 			o.jobs = "all"
 		}
+	}
+	if s := v.Get("compact_evidence"); s != "" {
+		if s != "true" || o.full || len(o.sections) == 0 {
+			return o, reject("status_query_invalid", nil)
+		}
+		o.compactEvidence = true
 	}
 	return o, nil
 }
