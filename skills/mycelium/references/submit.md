@@ -50,8 +50,12 @@ advanced:
 
 `needs.min_cpu_cores` and `needs.min_device_memory_gb` likewise keep a floor
 after learning. Device memory counts in the RAM pool on unified-memory hosts.
-For existing specs, `cpu_cores` is a runtime thread hint, and `memory_gb`,
-`host_memory_gb` and `advanced.size_hint` seed the estimates. On CPU,
+For existing specs, `cpu_cores` sets the runtime threads and the initial CPU
+charge (MY-61). `memory_gb`, `host_memory_gb` and `advanced.size_hint`
+are first-run memory hints. Mycelium prefers ready hosts with room for the
+hint and can start on another eligible host using measured room or a platform
+estimate. Comparable memory peaks and pressure-stop evidence set later
+charges. On CPU,
 `memory_gb` is host RAM. On accelerators it is device memory, with
 `host_memory_gb` for the additional RAM. `advanced.memory_limit_gb` and member
 memory caps are upper limits. During `memory_wait`, keep the existing job and
@@ -92,7 +96,9 @@ A pressure stop does not teach the sizing model a successful peak.
 An exact repeat uses accepted allocated-block peaks and measured margin.
 Profiles that run once per item can learn from two or more accepted runs of
 their work family on the same target and environment. Those peaks replace
-the `scratch_bytes` hint, even if it was much larger. Kept input manifests,
+the `scratch_bytes` hint, even if it was much larger. On a first run,
+`scratch_bytes` and the other optional disk figures only help choose among
+ready hosts. Kept input manifests,
 output sizes, checkpoint manifests and verified cache observations account for
 their own writes. A truly required scratch minimum goes in
 `advanced.disk.min_scratch_bytes`, with its reason next to the spec.

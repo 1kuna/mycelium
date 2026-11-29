@@ -215,9 +215,6 @@ func (q *Queue) storageKey(j *Job, m *Machine) *StorageKey {
 func (q *Queue) storageEnvelope(j *Job, m *Machine) *JobStorageEnvelope {
 	e := &JobStorageEnvelope{Key: q.storageKey(j, m), Source: "unknown", Enforcement: "unenforced; observation only", Exploration: "bounded exploration required; fresh storage admission required"}
 	e.InputBytes = manifestDiskBytes(jobInputFiles(j))
-	if j.Spec.Disk != nil {
-		e.InputBytes = max(e.InputBytes, j.Spec.Disk.InputBytes)
-	}
 	work := q.diskWork(j, m)
 	e.Basis, e.ScratchChargeBytes = work.scratchSource, storageValue(work.scratch)
 	if e.Key != nil {

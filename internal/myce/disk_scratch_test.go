@@ -6,7 +6,7 @@ import (
 	"time"
 )
 
-func TestDiskHeadroomAttributesLargeDeclaredScratch(t *testing.T) {
+func TestDiskHeadroomAttributesScratchMinimum(t *testing.T) {
 	q, clock := fixture(t)
 	m := reportDisk(t, machine("worker", "fake", "host"), clock, "volume",
 		[]string{"data", "environment", "file-cache", "model-cache"}, 994610155520, 75639463936)
@@ -20,11 +20,18 @@ func TestDiskHeadroomAttributesLargeDeclaredScratch(t *testing.T) {
 	j := &Job{Spec: s}
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	if reason := q.diskHeadroomReason(j, q.s.Machines[m.ID]); reason != "" {
+		t.Fatalf("scratch hint blocked the baseline: %s", reason)
+	}
+	if q.diskHintsFit(j, q.s.Machines[m.ID]) {
+		t.Fatal("host preferred despite lacking enough room for the hint")
+	}
+	j.Spec.Disk.MinScratchBytes = j.Spec.Disk.ScratchBytes
 	reason := q.diskHeadroomReason(j, q.s.Machines[m.ID])
 	for _, part := range []string{
 		"91.3 GiB needed, 61.2 GiB free",
 		"floor=9946101555 bytes need=98064852119 bytes",
-		"declared disk.scratch_bytes=96636764160 bytes",
+		"hard disk.min_scratch_bytes=96636764160 bytes",
 		"staged inputs (manifest or disk.input_bytes)=857358 bytes",
 		"file-cache input copies=857358 bytes",
 		"uncached shared inputs=1426373243 bytes",
@@ -33,10 +40,9 @@ func TestDiskHeadroomAttributesLargeDeclaredScratch(t *testing.T) {
 			t.Errorf("missing %q in %q", part, reason)
 		}
 	}
-	// A separately authored, smaller estimate fits with the same inputs and
-	// host reading. The scheduler honors the estimate supplied by each job.
+	// A smaller explicit minimum fits with the same inputs and host reading.
 	smaller := *j
-	smaller.Spec.Disk = &DiskNeeds{ScratchBytes: 1_700_000}
+	smaller.Spec.Disk = &DiskNeeds{MinScratchBytes: 1_700_000}
 	if reason := q.diskHeadroomReason(&smaller, q.s.Machines[m.ID]); reason != "" {
 		t.Fatalf("smaller declaration should fit: %s", reason)
 	}
@@ -121,10 +127,12 @@ func TestDiskScratchOptionalFirstRunAndHighHintRepeat(t *testing.T) {
 	if err := q.Complete(storageResult(&first, out, measured)); err != nil {
 		t.Fatal(err)
 	}
-	s.Disk = &DiskNeeds{ScratchBytes: 90 << 30}
+	s.Disk = &DiskNeeds{ScratchBytes: 90 << 30, InputBytes: 90 << 30}
 	repeat := startObservation(t, q, m, s)
 	if e := repeat.StorageEnvelope; e == nil || e.Basis != "exact" || e.ScratchChargeBytes == nil || *e.ScratchChargeBytes != measured {
 		t.Fatalf("repeat scratch = %+v", e)
+	} else if e.InputBytes >= s.Disk.InputBytes {
+		t.Fatalf("repeat storage prediction still included the input hint: %+v", e)
 	}
 	if err := q.Complete(storageResult(&repeat, out, measured)); err != nil {
 		t.Fatal(err)
@@ -151,6 +159,7 @@ func TestResourceMinimumFirstRun(t *testing.T) {
 	s := cpuSpec(0, 0)
 	s.Needs.MinHostMemoryGB = 80
 	s.Needs.MinCPUCores = 2
+	s.RequirementReasons = map[string]string{"min_host_memory_gb": "The payload builds an 80 GiB index", "min_cpu_cores": "The worker starts two cooperating processes"}
 	j := submit(t, q, s)
 	if got := check(t, q, small, nil).Job; got != nil {
 		t.Fatalf("32 GiB host took an 80 GiB minimum: %+v", got)
@@ -159,5 +168,31 @@ func TestResourceMinimumFirstRun(t *testing.T) {
 	got := check(t, q, large, nil).Job
 	if got == nil || got.ID != j.ID || got.Memory == nil || got.Memory.launchRAMGB() < 80 || frozenCPUCharge(got) < 2 {
 		t.Fatalf("hard minimums not enforced on the matching host: %+v", got)
+	}
+}
+
+func TestFirstRunResourceHintsPreferAvailableRoom(t *testing.T) {
+	q, c := fixture(t)
+	small := r5Machine(32)
+	large := r5Machine(96)
+	small.ID, small.HostID = "a-small", "small-host"
+	large.ID, large.HostID = "z-large", "large-host"
+	small = reportDisk(t, small, c, "small", []string{"data"}, 240<<30, 61<<30)
+	large = reportDisk(t, large, c, "large", []string{"data"}, 240<<30, 150<<30)
+	for _, m := range []*Machine{&small, &large} {
+		m.DiskVolumes[0].AllocationUnit = 4096
+		m.DiskVolumes[0].PayloadFloorBytes = cacheFreeFloor(240 << 30)
+	}
+	r5Check(t, q, small, r5RAM(32, 32))
+	r5Check(t, q, large, r5RAM(96, 96))
+	s := cpuSpec(1, 80)
+	s.Disk = &DiskNeeds{ScratchBytes: 90 << 30}
+	j := submit(t, q, s)
+	if got := assignedJob(r5Check(t, q, small, r5RAM(32, 32))); got != nil {
+		t.Fatal("smaller host took a job while a host had room for both hints")
+	}
+	got := r5Start(t, q, r5Check(t, q, large, r5RAM(96, 96)), j.ID)
+	if got.StorageEnvelope == nil || *got.StorageEnvelope.ScratchChargeBytes != 4096 {
+		t.Fatalf("preferred worker reserved the hint: %+v", got.StorageEnvelope)
 	}
 }

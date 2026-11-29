@@ -194,22 +194,61 @@ func (q *Queue) pooledSize(source, candidate *Job, m *Machine, variant int) pool
 func (q *Queue) resolvePooledSize(j *Job, m *Machine) pooledCandidateSize {
 	n := j.Spec.Needs
 	key, ref := pooledEvidenceReference(j, m)
-	hostHint, deviceHint := n.HostMemoryGB, n.MemoryGB
-	hostHint = max(hostHint, j.Spec.SizeHint.HostMemoryGB)
-	deviceHint = max(deviceHint, j.Spec.SizeHint.MemoryGB)
+	hostHint, deviceHint := admissionMemoryHints(j)
 	if !n.cpuOnly() && m.UnifiedMemory {
 		hostHint += deviceHint
 	}
 	evidence := q.currentMemoryEvidence()
 	ramReach, _, ramKnown := q.memoryReach(m, "ram")
-	pools := MemoryPools{KeepGB: q.pooledKeep(m)}
+	pools := MemoryPools{KeepGB: q.pooledKeep(m), MinimumGB: n.MinHostMemoryGB}
+	if m.UnifiedMemory {
+		pools.MinimumGB += n.MinDeviceMemoryGB
+	}
 	learn := m.MemoryShadow != nil && m.MemoryShadow.stopForecast
 	if learn && learnsExpectedRAM(key) {
 		reach, known := q.raiseReach(j, m, key, ramReach, ramKnown)
-		pools.RAM = evidence.expected(key, hostHint, reach, known, xpuAutoRAM(j, key, max(1, len(m.groupMembers))))
+		// A cold start without a platform sample holds live room. Keep a
+		// smaller estimate when there is no sample to replace it, but never
+		// make the declaration a prerequisite for starting exploration.
+		cold := reach
+		if ramKnown && m.HostMemoryMeasured && m.HostMemoryError == "" {
+			cold = min(cold, m.FreeHostMemoryGB)
+		}
+		seed := 0.0
+		if hostHint <= cold && len(evidence.first[key.v2().platformKey()]) == 0 {
+			seed = hostHint
+		}
+		for _, c := range j.Copies {
+			stop := c.PriorityStop
+			if c.Attempt == j.Attempt && c.Machine == m.ID && stop != nil && stop.MemoryPool != nil &&
+				stop.MemorySample != nil && stop.MemorySample.PeakGB <= stop.MemorySample.ExpectedGB {
+				// A within-estimate stop measured the other owners on this
+				// host. Recomputing a smaller cold charge would undo that hold.
+				seed = max(seed, stop.MemorySample.ExpectedGB)
+			}
+		}
+		if evidence.exact[key.v2()].Raise != nil {
+			seed = 0
+		}
+		pools.RAM = evidence.expected(key, seed, reach, known, xpuAutoRAM(j, key, max(1, len(m.groupMembers))))
+		if pools.RAM.Evidence.Level == "unknown" {
+			pools.RAM.TypicalGB, pools.RAM.ChargeGB = cold, cold
+		}
 		pools.RAM.Alone = legacyPoolPressureRetry(j, m)
 	} else {
-		pools.RAM = q.legacyRAMSize(j, m, evidence, key, hostHint)
+		seed := max(hostHint, pools.MinimumGB)
+		if m.HostMemoryMeasured && m.HostMemoryError == "" && seed > m.FreeHostMemoryGB {
+			seed = pools.MinimumGB
+		}
+		pools.RAM = q.legacyRAMSize(j, m, evidence, key, seed)
+		if seed == 0 && hostHint > 0 && pools.RAM.Evidence.Level == "unknown" {
+			// Unsampled workers use the existing cold custody path. Reserve
+			// the measured room while probing instead of installing a cap
+			// based on a guess that was already above it.
+			room := max(0, m.FreeHostMemoryGB)
+			pools.RAM.TypicalGB = max(pools.RAM.TypicalGB, room)
+			pools.RAM.ChargeGB = max(pools.RAM.ChargeGB, room)
+		}
 	}
 	if j.Spec.MemoryLimitGB != nil {
 		pools.LimitGB = *j.Spec.MemoryLimitGB
@@ -222,10 +261,6 @@ func (q *Queue) resolvePooledSize(j *Job, m *Machine) pooledCandidateSize {
 		pools.LimitGB = gb
 		pools.RAM = memoryPoolEstimate{TypicalGB: gb, ChargeGB: gb, Learned: pools.RAM.Learned}
 	}
-	pools.MinimumGB = n.MinHostMemoryGB
-	if m.UnifiedMemory {
-		pools.MinimumGB += n.MinDeviceMemoryGB
-	}
 	pools.RAM.applyMinimum(pools.MinimumGB)
 	pools.RAM.capacityAt(ramReach, ramKnown)
 	size := pooledCandidateSize{pools: pools}
@@ -236,7 +271,11 @@ func (q *Queue) resolvePooledSize(j *Job, m *Machine) pooledCandidateSize {
 		var card memoryPoolEstimate
 		switch {
 		case !learn || count > 1:
-			card = evidence.estimate(key, deviceHint/float64(count), evidence.confidence())
+			seed := deviceHint / float64(count)
+			if known && seed > min(reach, m.FreeMemoryGB/float64(count)) {
+				seed = min(reach, m.FreeMemoryGB/float64(count))
+			}
+			card = evidence.estimate(key, max(seed, n.MinDeviceMemoryGB/float64(count)), evidence.confidence())
 			fitPoolCharge(&card, m.TotalMemoryGB/float64(count), evidence.exact[key].Lower)
 		default:
 			raiseReach, raiseKnown := q.raiseReach(j, m, key, reach, known)
@@ -246,17 +285,50 @@ func (q *Queue) resolvePooledSize(j *Job, m *Machine) pooledCandidateSize {
 				card = evidence.expected(key, 0, raiseReach, raiseKnown, false)
 			}
 		}
-		if card.Alone && card.Evidence.Level == "unknown" && deviceHint > m.TotalMemoryGB {
-			// A cold estimate occupies a whole card, but a typed multi-card
-			// demand must first reach a group that can fit that total.
-			card.TypicalGB = deviceHint / float64(count)
-			card.ChargeGB = card.TypicalGB
-		}
 		card.applyMinimum(n.MinDeviceMemoryGB / float64(count))
 		card.capacityAt(reach, known)
 		size.card, size.cardGB, size.hasCard = card, card.ChargeGB*float64(count), true
 	}
 	return size
+}
+
+func admissionMemoryHints(j *Job) (host, device float64) {
+	n := j.Spec.Needs
+	host, device = n.HostMemoryGB, n.MemoryGB
+	if j.Memory != nil && j.MemoryFallback != nil {
+		host, device = j.MemoryFallback.HostMemoryGB, j.MemoryFallback.MemoryGB
+	}
+	host = max(host, j.Spec.SizeHint.HostMemoryGB)
+	device = max(device, j.Spec.SizeHint.MemoryGB)
+	if n.cpuOnly() {
+		return max(host, device), 0
+	}
+	return host, device
+}
+
+func memoryHintApplies(p memoryPoolEstimate) bool {
+	switch p.Evidence.Level {
+	case "hint", "unknown", "platform":
+		return true
+	}
+	return false
+}
+
+func memoryHintsFit(j *Job, m *Machine) bool {
+	host, device := admissionMemoryHints(j)
+	if !pooledMemory(j) || host == 0 && device == 0 {
+		return true
+	}
+	p := memoryPools(j)
+	if memoryHintApplies(p.RAM) {
+		if m.UnifiedMemory {
+			host += device
+		}
+		if host > 0 && (!m.HostMemoryMeasured || m.HostMemoryError != "" || host > m.FreeHostMemoryGB) {
+			return false
+		}
+	}
+	return p.Card == nil || !memoryHintApplies(*p.Card) || device <= m.FreeMemoryGB
 }
 
 // Preserve legacy sizing and its retry floor for assignments without

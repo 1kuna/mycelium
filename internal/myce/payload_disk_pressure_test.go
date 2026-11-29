@@ -21,7 +21,14 @@ func TestPayloadDiskPressureRequeuesWithFreshDiskFence(t *testing.T) {
 	}
 	update(61 << 30)
 	check(t, q, m, nil)
-	first := startObservation(t, q, m, cpuSpec(0, 0))
+	s := cpuSpec(1, 80)
+	s.Disk = &DiskNeeds{ScratchBytes: 90 << 30}
+	first := startObservation(t, q, m, s)
+	if first.Memory == nil || first.Memory.RAM.ChargeGB > 32 ||
+		first.StorageEnvelope == nil || first.StorageEnvelope.Basis != "exploratory" ||
+		*first.StorageEnvelope.ScratchChargeBytes != block {
+		t.Fatalf("first run charged the declared hints: RAM %+v, disk %+v", first.Memory, first.StorageEnvelope)
+	}
 	clock.Advance(time.Second)
 	floor := cacheFreeFloor(total)
 	r := withPayloadDiskPressure(Result{Execution: Execution{ID: first.ID, Attempt: first.Attempt}, Machine: first.Machine, Session: first.Session,

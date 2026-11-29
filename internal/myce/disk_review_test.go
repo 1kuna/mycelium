@@ -39,7 +39,7 @@ func TestDiskHeadroomProductionRepins(t *testing.T) {
 	s.Needs.MemoryGB = 1
 	s.Disk = &DiskNeeds{OutputBytes: 30 << 30}
 	prod := submit(t, q, s)
-	a = reportDisk(t, a, c, "a-volume", []string{"data"}, 100<<30, 2<<30)
+	a = reportDisk(t, a, c, "a-volume", []string{"data"}, 100<<30, 512<<20)
 	check(t, q, a, busy)
 	held := job(t, q, prod.ID)
 	if held.DiagnosticCode != "disk_headroom" || !strings.Contains(held.Reason, "disk_headroom:") || !strings.Contains(held.Reason, "hold-host") {
@@ -127,13 +127,13 @@ func TestDiskHeadroomCapacityRefusesImpossibleSubmission(t *testing.T) {
 	m := reportDisk(t, machine("a", "fake"), c, "volume", []string{"data"}, 100<<30, 2<<30)
 	check(t, q, m, nil)
 	s := spec("experiment")
-	s.Disk = &DiskNeeds{OutputBytes: 100 << 30}
+	s.Disk = &DiskNeeds{MinScratchBytes: 100 << 30}
 	_, err := q.Submit(s)
 	var httpErr *HTTPError
 	if !errors.As(err, &httpErr) || httpErr.Code != "disk_headroom" {
 		t.Fatalf("impossible size wasn't refused with disk reason: %v", err)
 	}
-	s.Disk.OutputBytes = 30 << 30
+	s.Disk.MinScratchBytes = 30 << 30
 	s.RequireTarget = true
 	if _, err := q.Submit(s); err != nil {
 		t.Fatal("temporary free-space shortage became refusal", err)
@@ -145,7 +145,7 @@ func TestDiskHeadroomHTTPRefusesImpossibleSubmission(t *testing.T) {
 	m := reportDisk(t, machine("a", "fake"), c, "private-volume-id", []string{"data"}, 100<<30, 2<<30)
 	check(t, q, m, nil)
 	s := spec("experiment")
-	s.Disk = &DiskNeeds{OutputBytes: 100 << 30}
+	s.Disk = &DiskNeeds{MinScratchBytes: 100 << 30}
 	data, err := json.Marshal(s)
 	if err != nil {
 		t.Fatal(err)
@@ -159,7 +159,7 @@ func TestDiskHeadroomHTTPRefusesImpossibleSubmission(t *testing.T) {
 	if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil {
 		t.Fatal(err)
 	}
-	const reason = "disk_headroom: host a data disk: 100.0 GiB needed, 99.0 GiB free on a; free=107374182400 bytes floor=1073741824 bytes need=107374182400 bytes total=107374182400 bytes; estimate: outputs (manifest or disk.output_bytes)=107374182400 bytes"
+	const reason = "disk_headroom: host a data disk: 100.0 GiB needed, 99.0 GiB free on a; free=107374182400 bytes floor=1073741824 bytes need=107374182400 bytes total=107374182400 bytes; estimate: hard disk.min_scratch_bytes=107374182400 bytes"
 	if response.Code != http.StatusConflict || body.Code != "disk_headroom" || body.Error != reason {
 		t.Errorf("expected sanitized disk capacity refusal, got HTTP %d: %s", response.Code, response.Body.String())
 	}
@@ -238,10 +238,13 @@ func TestDiskHeadroomUnavailableAndStaleReadings(t *testing.T) {
 	}
 }
 
-func TestDiskHeadroomUnknownManifestUsesHint(t *testing.T) {
+func TestDiskHeadroomUnknownManifestUsesHintOnlyForPreference(t *testing.T) {
 	j := Job{Spec: Spec{Files: FileManifest{"input": {}}, Disk: &DiskNeeds{InputBytes: 100, OutputBytes: 20}}}
-	if got := projectedDiskNeed(&j); got != 220 {
-		t.Fatalf("unknown manifest suppressed input hint: %d", got)
+	if got := projectedDiskNeed(&j); got != 0 {
+		t.Fatalf("unknown manifest acquired an admission charge: %d", got)
+	}
+	if got, _ := diskVolumeNeed(&j, DiskVolume{Roots: []string{"data", "file-cache"}}); got != 220 {
+		t.Fatalf("unknown manifest suppressed the preference: %d", got)
 	}
 }
 
@@ -299,7 +302,7 @@ func TestDiskHeadroomCheckpointFreshnessWithoutPendingMetadata(t *testing.T) {
 		t.Fatalf("incorrect capacity status: %+v", v)
 	}
 	// Retention never invents free space: admission still uses the last value.
-	j.Spec.Disk.CheckpointBytes = v.FreeBytes
+	j.ResumeFiles = &FileCheckpoint{Files: FileManifest{"checkpoint": {SizeBytes: int64(v.FreeBytes)}}}
 	if reason := q.diskHeadroomReason(j, q.s.Machines[m.ID]); !strings.Contains(reason, "free=") || strings.Contains(reason, "unavailable") {
 		t.Fatalf("retained capacity did not enforce headroom: %s", reason)
 	}
@@ -583,11 +586,11 @@ func TestDiskHeadroomLocalFreshnessUntilStall(t *testing.T) {
 		t.Fatalf("healthy local capacity expired between reports: %s", reason)
 	}
 	// The retained reading must still enforce actual free space.
-	j.Spec.Disk.OutputBytes = 55 << 30
+	j.Spec.Disk.MinScratchBytes = 55 << 30
 	if reason := q.diskHeadroomReason(j, q.s.Machines[m.ID]); !strings.Contains(reason, "free=") || strings.Contains(reason, "unavailable") {
 		t.Fatalf("last good local capacity did not enforce headroom: %s", reason)
 	}
-	j.Spec.Disk.OutputBytes = 1 << 30
+	j.Spec.Disk.MinScratchBytes = 1 << 30
 	c.Advance(21790 * time.Millisecond)
 	m.DiskVolumes[0].AgeSeconds = 29.99
 	// Neither re-reporting nor a long nominal cadence renews the observation.

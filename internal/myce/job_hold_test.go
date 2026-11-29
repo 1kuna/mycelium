@@ -446,6 +446,7 @@ func TestActionableBlockerResolveCurrentMemory(t *testing.T) {
 	m := cpuMachine("worker", "worker", "cpu", 8, 0.5)
 	check(t, q, m, nil)
 	s := cpuSpec(1, 4)
+	s.Needs.MinHostMemoryGB = 4
 	j := submit(t, q, s)
 	got, err := q.jobSnapshot(j.ID)
 	if err != nil {
@@ -692,6 +693,7 @@ func TestDeviceCapacityHoldUsesAdvertisedCapacity(t *testing.T) {
 			}
 
 			s.Needs.MemoryGB = tc.needGB
+			s.Needs.MinDeviceMemoryGB = tc.needGB
 			if tc.auto {
 				s.Needs.Memory = "auto"
 			}

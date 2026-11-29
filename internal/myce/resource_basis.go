@@ -39,20 +39,22 @@ func jobResources(j *Job) []ResourceBasis {
 	value := func(v float64) *float64 { return &v }
 	host := ResourceBasis{Dimension: "host_memory_gb", Basis: "unknown"}
 	device := ResourceBasis{Dimension: "device_memory_gb", Basis: "unknown"}
-	if n.Memory != "auto" {
-		if n.HostMemoryGB > 0 {
-			host.Declared = value(n.HostMemoryGB)
-		} else if n.cpuOnly() && n.MemoryGB > 0 {
-			host.Declared = value(n.MemoryGB)
-		}
-		if !n.cpuOnly() && n.MemoryGB > 0 {
-			device.Declared = value(n.MemoryGB)
-		}
+	hostHint, deviceHint := admissionMemoryHints(j)
+	if hostHint > 0 {
+		host.Declared = value(hostHint)
+		host.Note = "declared RAM is a placement hint; admission uses measured room and workload evidence"
+	}
+	if deviceHint > 0 {
+		device.Declared = value(deviceHint)
+		device.Note = "declared device memory is a placement hint; admission uses measured room and workload evidence"
 	}
 	if e != nil {
 		basis := cmp.Or(e.Basis, "unknown")
 		host.Used, host.Basis = value(e.HostGB), basis
-		host.Note = "used is the RAM estimate, including the device share on unified hosts"
+		if host.Note != "" {
+			host.Note += ". "
+		}
+		host.Note += "used is the RAM estimate, including the device share on unified hosts"
 		device.Used, device.Basis = value(e.DeviceGB), basis
 		if l := e.Learned; l != nil {
 			host.Learned, host.Evidence = value(l.HostGB), l.Evidence
@@ -66,6 +68,9 @@ func jobResources(j *Job) []ResourceBasis {
 	if d := j.Spec.Disk; d != nil {
 		storage.Declared = value(float64(addDiskBytes(addDiskBytes(addDiskBytes(d.InputBytes, d.OutputBytes), d.CheckpointBytes), max(d.ScratchBytes, d.MinScratchBytes))))
 		storage.Basis = "declared"
+		if hasDiskHints(d) {
+			storage.Note += ". Declared disk sizes are placement hints; admission charges known writes, measured scratch or a hard minimum"
+		}
 	}
 	if s := j.StorageEnvelope; s != nil && s.PredictedNeed != nil {
 		storage.Learned, storage.Evidence = value(float64(*s.PredictedNeed)), int(min(s.Samples, 1<<31-1))

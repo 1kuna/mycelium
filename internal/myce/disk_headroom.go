@@ -14,7 +14,7 @@ type DiskNeeds struct {
 	OutputBytes     uint64 `json:"output_bytes,omitempty" yaml:"output_bytes,omitempty"`
 	CheckpointBytes uint64 `json:"checkpoint_bytes,omitempty" yaml:"checkpoint_bytes,omitempty"`
 	// Peak work dir plus TMPDIR bytes, including outputs written there. A
-	// learned accepted-attempt peak for the same kind of work replaces it.
+	// Placement preference until there is a comparable accepted peak.
 	ScratchBytes uint64 `json:"scratch_bytes,omitempty" yaml:"scratch_bytes,omitempty"`
 	// Hard minimum workspace headroom even when comparable peaks are smaller.
 	MinScratchBytes uint64 `json:"min_scratch_bytes,omitempty" yaml:"min_scratch_bytes,omitempty"`
@@ -26,10 +26,12 @@ type DiskNeeds struct {
 type diskWork struct {
 	scratch, output, spool, checkpoint, environment, modelSnapshots uint64
 	scratchSource                                                   string
+	useHints                                                        bool
+	measured                                                        bool
 }
 
 func declaredDiskWork(j *Job) diskWork {
-	w := diskWork{scratchSource: "manifest"}
+	w := diskWork{scratchSource: "manifest", useHints: true}
 	if j.Spec.Disk != nil && j.Spec.Disk.ScratchBytes > 0 {
 		w.scratch, w.scratchSource = j.Spec.Disk.ScratchBytes, "declared"
 	}
@@ -46,12 +48,14 @@ func (w *diskWork) applyScratchMinimum(j *Job) {
 // A measured peak (this exact work's, else its family's) beats the hint
 // (MY-34). Lookups read queue memory only.
 func (q *Queue) diskWork(j *Job, m *Machine) diskWork {
-	w := declaredDiskWork(j)
+	w := diskWork{scratchSource: "manifest"}
 	if m == nil {
+		w.applyScratchMinimum(j)
 		return w
 	}
 	if q.hasStorageProgram(j) {
 		if p, basis, ok := q.learnedStorage(j, q.storageKey(j, m)); ok {
+			w.measured = true
 			w.scratch = p.Scratch.need(p.AllocationUnit)
 			w.scratchSource = basis
 			w.output = p.Output.need(1)
@@ -78,6 +82,33 @@ func (q *Queue) diskWork(j *Job, m *Machine) diskWork {
 	}
 	w.modelSnapshots = q.uncachedSnapshotBytes(j, m)
 	return w
+}
+
+// Compare only live disk room. A hint never participates in a hold or
+// release plan. Keep known writes and the admission floor in this comparison.
+func (q *Queue) diskHintsFit(j *Job, m *Machine) bool {
+	if !hasDiskHints(j.Spec.Disk) || j.PayloadDiskWait != nil {
+		return true
+	}
+	work := q.diskWork(j, m)
+	if work.measured {
+		return true
+	}
+	work.useHints = true
+	work.scratch = max(work.scratch, j.Spec.Disk.ScratchBytes)
+	workspace := false
+	for _, v := range m.DiskVolumes {
+		demand, relevant := diskVolumeDemand(j, v, work, m)
+		if relevant && diskVolumeReason(m, q.currentDiskVolume(v, m.DiskReceivedAt), demand.total()) != "" {
+			return false
+		}
+		workspace = workspace || slices.Contains(v.Roots, "data")
+	}
+	return workspace // Unknown workspace room cannot establish a preference.
+}
+
+func hasDiskHints(d *DiskNeeds) bool {
+	return d != nil && (d.ScratchBytes > 0 || d.InputBytes > 0 || d.OutputBytes > 0 || d.CheckpointBytes > 0)
 }
 
 // Declared snapshots this host does not hold charge its file-cache volume
@@ -132,37 +163,36 @@ func manifestDiskBytes(files FileManifest) uint64 {
 	}
 	return size
 }
-func diskInputOutput(j *Job) (input, output uint64) {
+func diskInputOutput(j *Job, useHints bool) (input, output uint64) {
 	files := jobInputFiles(j)
 	input, output = manifestDiskBytes(files), manifestDiskBytes(j.OutputRefs)
+	if !useHints || j.Spec.Disk == nil {
+		return
+	}
 	unknownInput := len(files) == 0
 	for _, f := range files {
 		unknownInput = unknownInput || f.SizeBytes <= 0
 	}
-	if j.Spec.Disk != nil {
-		// Zero/unknown sizes cannot suppress an explicit fallback hint. Actual
-		// positive manifest sizes remain authoritative, including smaller sizes.
-		if unknownInput {
-			input = max(input, j.Spec.Disk.InputBytes)
-		}
-		if output == 0 {
-			output = j.Spec.Disk.OutputBytes
-		}
+	// Only the preference considers hints for unknown sizes.
+	if unknownInput {
+		input = max(input, j.Spec.Disk.InputBytes)
+	}
+	if output == 0 {
+		output = j.Spec.Disk.OutputBytes
 	}
 	return
 }
-func diskInputCacheBytes(j *Job) uint64 {
+func diskInputCacheBytes(j *Job, input uint64) uint64 {
 	// NAS/path inputs are staged directly. Only immutable manifest inputs use
 	// the file cache; a hint alone does not create a second physical copy.
 	if j.Spec.ephemeral() || len(jobInputFiles(j)) == 0 {
 		return 0
 	}
-	input, _ := diskInputOutput(j)
 	return input
 }
 func projectedDiskNeed(j *Job) uint64 {
-	input, output := diskInputOutput(j)
-	return addDiskBytes(addDiskBytes(input, output), diskInputCacheBytes(j))
+	input, output := diskInputOutput(j, false)
+	return addDiskBytes(addDiskBytes(input, output), diskInputCacheBytes(j, input))
 }
 func diskVolumeNeed(j *Job, v DiskVolume, machines ...*Machine) (uint64, bool) {
 	demand, relevant := diskVolumeDemand(j, v, declaredDiskWork(j), machines...)
@@ -173,13 +203,13 @@ func (q *Queue) diskVolumeNeed(j *Job, v DiskVolume, m *Machine) (uint64, bool) 
 	return demand.total(), relevant
 }
 
-func checkpointDiskBytes(j *Job) uint64 {
+func checkpointDiskBytes(j *Job, useHints bool) uint64 {
 	if j.ResumeFiles != nil {
 		if bytes := manifestDiskBytes(j.ResumeFiles.Files); bytes > 0 {
 			return bytes
 		}
 	}
-	if j.Spec.Disk != nil {
+	if useHints && j.Spec.Disk != nil {
 		return j.Spec.Disk.CheckpointBytes
 	}
 	return 0
@@ -259,10 +289,8 @@ func (d diskDemand) detail(work diskWork) string {
 }
 
 func diskVolumeDemand(j *Job, v DiskVolume, work diskWork, machines ...*Machine) (diskDemand, bool) {
-	input, output := diskInputOutput(j)
-	if work.output > 0 && len(j.OutputRefs) == 0 {
-		output = work.output
-	}
+	input, output := diskInputOutput(j, work.useHints)
+	output = max(output, work.output)
 	spool := uint64(0)
 	if j.Spec.OutputDelivery == asyncNAS {
 		spool = max(output, work.spool) // Immutable unaccepted spool beside the work files.
@@ -285,7 +313,7 @@ func diskVolumeDemand(j *Job, v DiskVolume, work diskWork, machines ...*Machine)
 			}
 			demand.add(diskSpool, spool)
 			if localCheckpoint {
-				demand.add(diskCheckpoint, max(checkpointDiskBytes(j), work.checkpoint))
+				demand.add(diskCheckpoint, max(checkpointDiskBytes(j, work.useHints), work.checkpoint))
 			}
 			if j.Spec.ephemeral() {
 				for _, private := range j.Spec.SharedInputs {
@@ -294,15 +322,15 @@ func diskVolumeDemand(j *Job, v DiskVolume, work diskWork, machines ...*Machine)
 						demand.add(diskSharedInputs, uint64(private.SizeBytes))
 					}
 				}
-				if j.Spec.Disk != nil {
-					demand.add(diskCheckpoint, j.Spec.Disk.CheckpointBytes)
+				if work.useHints {
+					demand.add(diskCheckpoint, checkpointDiskBytes(j, true))
 				}
 			}
 		case "file-cache":
 			if j.Spec.ephemeral() {
 				continue
 			}
-			cache := diskInputCacheBytes(j)
+			cache := diskInputCacheBytes(j, input)
 			relevant = relevant || cache > 0 || len(j.Spec.SharedInputs) > 0 || work.modelSnapshots > 0
 			demand.add(diskCachedFiles, cache)
 			demand.add(diskSnapshots, work.modelSnapshots)
@@ -323,7 +351,7 @@ func diskVolumeDemand(j *Job, v DiskVolume, work diskWork, machines ...*Machine)
 			}
 			if needsCheckpoint(j) || j.ResumeFiles != nil {
 				relevant = true
-				demand.add(diskCheckpoint, max(checkpointDiskBytes(j), work.checkpoint))
+				demand.add(diskCheckpoint, max(checkpointDiskBytes(j, work.useHints), work.checkpoint))
 			}
 		case "environment":
 			relevant = relevant || j.Spec.Environment.Key() != "" || j.Spec.extensionJob() || work.environment > 0
@@ -436,8 +464,9 @@ func (q *Queue) startDiskFloorReason(j *Job, m *Machine) string {
 	if m == nil {
 		return ""
 	}
+	work := q.diskWork(j, m)
 	for _, v := range m.DiskVolumes {
-		if _, relevant := diskVolumeNeed(j, v); !relevant {
+		if _, relevant := diskVolumeDemand(j, v, work, m); !relevant {
 			continue
 		}
 		v = q.currentDiskVolume(v, m.DiskReceivedAt)

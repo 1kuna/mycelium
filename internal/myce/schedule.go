@@ -200,8 +200,8 @@ func (q *Queue) waitingHold(j *Job, machines map[string]*Machine, jobs map[strin
 		return newHold("unknown_observation", "waiting for hardware capacity readings: "+strings.Join(unknownCapacity, "; "))
 	}
 	needs := []string{}
-	if j.Spec.Needs.HostMemoryGB > 0 {
-		needs = append(needs, fmt.Sprintf("waiting for RAM: %.1f GiB host memory (or telemetry unavailable)", j.Spec.Needs.HostMemoryGB))
+	if j.Spec.Needs.MinHostMemoryGB > 0 {
+		needs = append(needs, fmt.Sprintf("waiting for RAM: %.1f GiB hard minimum (or telemetry unavailable)", j.Spec.Needs.MinHostMemoryGB))
 	}
 	if len(j.Spec.Needs.Platform.Required) > 0 {
 		needs = append(needs, "needs "+strings.Join(j.Spec.Needs.Platform.Required, " or "))
@@ -224,8 +224,8 @@ func (q *Queue) waitingHold(j *Job, machines map[string]*Machine, jobs map[strin
 			needs = append(needs, "needs "+j.Spec.Environment.Key()+"; no eligible "+strings.Join(platforms, " or ")+" machine online")
 		}
 	}
-	if !j.Spec.Needs.cpuOnly() {
-		needs = append(needs, fmt.Sprintf("%.1f GB free GPU memory on one host (one card, or several cards of one host)", j.Spec.Needs.MemoryGB))
+	if j.Spec.Needs.MinDeviceMemoryGB > 0 {
+		needs = append(needs, fmt.Sprintf("%.1f GiB hard minimum for device memory on one host", j.Spec.Needs.MinDeviceMemoryGB))
 	}
 	return newHold("no_eligible_host", "no machine in the fleet can run this right now ("+strings.Join(needs, "; ")+")")
 }
@@ -257,7 +257,7 @@ func (q *Queue) noFitDetail(j *Job, idle bool) string {
 			}
 			n := candidate.Spec.Needs
 			resourceFit := q.fitsResources(candidate, &copy, max(m.TotalMemoryGB, m.FreeMemoryGB))
-			if n.Memory == "auto" {
+			if pooledMemory(candidate) {
 				pools := memoryPools(candidate)
 				var needs []string
 				if n.cpuOnly() {

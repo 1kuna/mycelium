@@ -176,6 +176,45 @@ func TestRunDevEndToEnd(t *testing.T) {
 			}
 		}
 	})
+	t.Run("overdeclared-first-run", func(t *testing.T) {
+		path := filepath.Join(root, "overdeclared.yaml")
+		spec := `name: overdeclared
+project: demo
+run:
+  command: [sh, -c, 'dd if=/dev/zero of=scratch bs=1048576 count=1']
+needs:
+  host_memory_gb: 1024
+advanced:
+  disk:
+    scratch_bytes: 1099511627776
+`
+		if err := os.WriteFile(path, []byte(spec), 0600); err != nil {
+			t.Fatal(err)
+		}
+		startCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		submit := exec.CommandContext(startCtx, binary, "submit", "--queue", client.URL, path)
+		submit.Dir, submit.Env = root, environment
+		id, err := submit.Output()
+		if err != nil {
+			if failure, ok := err.(*exec.ExitError); ok {
+				t.Fatalf("overdeclared submit: %v %s", failure, failure.Stderr)
+			}
+			t.Fatal(err)
+		}
+		jobID := strings.TrimSpace(string(id))
+		if finished, err := client.Wait(startCtx, jobID); err != nil || finished.State != "succeeded" {
+			t.Fatalf("overdeclared first attempt: %+v %v", finished, err)
+		}
+		got, err := client.GetJob(startCtx, jobID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Attempt != 1 || got.Memory == nil || got.Memory.RAM.ChargeGB >= 1024 ||
+			got.StorageEnvelope == nil || got.StorageEnvelope.Basis != "exploratory" {
+			t.Fatalf("overdeclared attempt did not use baseline sizing: RAM %+v, disk %+v", got.Memory, got.StorageEnvelope)
+		}
+	})
 	// Profiles upload a frozen source and explicit inputs even with NAS checkpoints.
 	profileDir := filepath.Join(root, ".mycelium", "profiles")
 	if err := os.MkdirAll(profileDir, 0700); err != nil {
