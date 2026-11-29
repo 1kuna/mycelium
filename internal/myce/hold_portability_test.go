@@ -67,12 +67,15 @@ func TestHeldJobPortabilityCPU(t *testing.T) {
 			hint, limit := got.Hold.Portability, got.Hold.TargetLimit
 			alternativeFits := scenario == "fits" || scenario == "require_target" ||
 				scenario == "refusing_target" || scenario == "fits_legacy_cuda"
-			if scenario == "production" || scenario == "hard_requirement" {
-				if limit != nil {
-					t.Fatalf("suggested relaxing a hard constraint: %+v", limit)
-				}
-			} else if limit == nil || limit.Owner != ownerConsumer ||
-				!strings.Contains(limit.Reason, "darwin/arm64/cpu") || !strings.Contains(limit.Next, "widen targets") ||
+			action := "widen targets"
+			switch scenario {
+			case "production":
+				action = "use an approved machine kind"
+			case "hard_requirement":
+				action = "keep declared requirements"
+			}
+			if limit == nil || limit.Owner != ownerConsumer ||
+				!strings.Contains(limit.Reason, "darwin/arm64/cpu") || !strings.Contains(limit.Next, action) ||
 				!strings.HasPrefix(got.Hold.Text(), limit.Reason) {
 				t.Fatalf("consumer target limit missing: %+v", got.Hold)
 			}
@@ -128,7 +131,7 @@ func TestHeldJobPortabilityXPUVariant(t *testing.T) {
 	report := newExtensionReport(e, &source, "extension:"+e.Name)
 	report.Setup, report.Qualified, report.CheckID = true, true, "native-reference-check"
 	source.ExtensionReports = []ExtensionReport{report}
-	peer := valueMachine("idle-peer-private", "cuda", 32)
+	peer := valueMachine("alternative", "cuda", 32)
 	peer.CapabilityProfile.Arch = "arm64"
 	check(t, q, source, nil)
 	check(t, q, peer, nil)
@@ -156,7 +159,7 @@ func TestHeldJobPortabilityDiskAndBackoff(t *testing.T) {
 			q, clock := fixture(t)
 			source := valueMachine("source", "cpu", 32)
 			source.CapabilityProfile.OS, source.CapabilityProfile.Arch = "darwin", "arm64"
-			peer := valueMachine("idle-peer-private", "cpu", 32)
+			peer := valueMachine("alternative", "cpu", 32)
 			s := cpuSpec(2, 7)
 			s.Targets = []ExecutionTarget{{"darwin", "arm64", "cpu"}}
 			if kind == "disk_headroom" {

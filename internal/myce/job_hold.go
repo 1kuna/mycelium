@@ -148,9 +148,10 @@ func (q *Queue) jobHold(j *Job, resolving bool, scans ...*placementScan) (blocke
 			}
 			blocker = &copy
 		}
+		production := j.Spec.Priority == "production" || jobClass(j.Spec) == "production"
 		if !resolving && portabilityWait(blocker.Kind) {
 			hint := q.holdPortability(j, q.placementScan(scans...))
-			limited := len(j.Spec.Targets) != 0 && q.portabilityGapAllowed(j) &&
+			limited := len(j.Spec.Targets) != 0 &&
 				(!availableTarget || hint != nil && hint.Change == "target")
 			if hint != nil || limited {
 				copy := *blocker
@@ -166,14 +167,17 @@ func (q *Queue) jobHold(j *Job, resolving bool, scans ...*placementScan) (blocke
 				if hint != nil && hint.Change == "target" {
 					reason += " and exclude idle " + hint.idlePlatform() + " with " + hint.room()
 				}
-				blocker.TargetLimit = &HoldTargetLimit{
-					Reason: reason,
-					Owner:  ownerConsumer,
-					Next:   "widen targets where the software works, or split platform-specific steps from portable work",
+				next := "widen targets where the software works, or split platform-specific steps from portable work"
+				switch {
+				case production:
+					next = "use an approved machine kind; any new kind needs a passing output comparison and project approval"
+				case !q.portabilityGapAllowed(j) || darwinDeveloperToolsRequired(j):
+					next = "keep declared requirements and split portable steps into a separate job where possible"
 				}
+				blocker.TargetLimit = &HoldTargetLimit{Reason: reason, Owner: ownerConsumer, Next: next}
 			}
 		}
-		if (j.Spec.Priority == "production" || jobClass(j.Spec) == "production") && j.Spec.ExtensionCheck == nil {
+		if production && j.Spec.ExtensionCheck == nil {
 			if approvals, configured := q.parityApprovals(j.Spec.Project, j.Spec.workType()); configured {
 				labels := []string{}
 				for _, a := range approvals {
