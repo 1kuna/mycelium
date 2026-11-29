@@ -101,7 +101,11 @@ func TestQueuedReasonNetworkPreparationAndMemory(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, reason := range []string{job(t, q, j.ID).Reason, queuedStatusReason(t, q, j.ID)} {
-		for _, want := range []string{"partial: needs.network: true requires native_network", "interactive: environment not prepared on this shared host", "full: RAM needs", "available 0.500 GiB", "memory pool estimate"} {
+		for _, want := range []string{
+			"partial: needs.network: true requires native_network",
+			"interactive: shared host can only prepare a plain CPU command's locked pixi or uv environment",
+			"full: RAM needs", "available 0.500 GiB", "memory pool estimate",
+		} {
 			if !strings.Contains(reason, want) {
 				t.Errorf("missing %q: %s", want, reason)
 			}
