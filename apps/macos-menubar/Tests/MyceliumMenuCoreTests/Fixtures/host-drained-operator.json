@@ -1,0 +1,81 @@
+{
+  "host": "dev-host",
+  "policy": {
+    "last_resort": false,
+    "reason": "x",
+    "cpu_budget_cores": 0,
+    "mode": "drained",
+    "memory_budget": {
+      "gib": 0,
+      "memory_allowance_bytes": 0,
+      "qualification": "UNQUALIFIED"
+    },
+    "updated_at": "2026-11-29T12:25:48.134467-05:00"
+  },
+  "attempts": [
+    {
+      "id": "5ed35e2790a9a35ca4438d4187400d47",
+      "attempt": 1,
+      "machine": "fake-1",
+      "state": "running",
+      "started": true
+    }
+  ],
+  "workers": [
+    {
+      "fresh": true,
+      "machine": {
+        "id": "fake-1",
+        "host_id": "dev-host",
+        "gpu": "fake",
+        "last_seen": "2026-11-29T12:25:47.17969-05:00",
+        "capability_profile": {
+          "os": "darwin",
+          "arch": "arm64",
+          "availability": {
+            "mode": "dedicated",
+            "available": true,
+            "reason": null,
+            "checked_at": "2026-11-29T12:25:46.826988-05:00",
+            "signals": {
+              "idle_seconds": 80370.585006416,
+              "idle_known": true,
+              "laptop": false,
+              "power": "desktop",
+              "heat": "nominal"
+            }
+          }
+        }
+      }
+    },
+    {
+      "fresh": true,
+      "machine": {
+        "id": "fake-2",
+        "host_id": "dev-host",
+        "gpu": "fake",
+        "last_seen": "2026-11-29T12:25:47.169346-05:00",
+        "capability_profile": {
+          "os": "darwin",
+          "arch": "arm64",
+          "availability": {
+            "mode": "dedicated",
+            "available": true,
+            "reason": null,
+            "checked_at": "2026-11-29T12:25:46.825298-05:00",
+            "signals": {
+              "idle_seconds": 80370.583282708,
+              "idle_known": true,
+              "laptop": false,
+              "power": "desktop",
+              "heat": "nominal"
+            }
+          }
+        }
+      }
+    }
+  ],
+  "healthy": true,
+  "state": "healthy",
+  "quiescent": false
+}

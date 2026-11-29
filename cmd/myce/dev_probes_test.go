@@ -162,6 +162,11 @@ func devStandaloneSmoke(t *testing.T, backend string) {
 	if row := compact.QueueRuntime; row == nil || row.State != "unmanaged" || row.Session != "" || row.Failure != "" || row.AgeSeconds != nil {
 		t.Fatalf("dev queue runtime row = %+v", row)
 	}
+	// The menu-bar app opens the status page at this queue address; a dev
+	// session has no installed worker, so no local host is named.
+	if local := compact.Local; local == nil || local.Queue != strings.TrimRight(client.URL, "/") || local.Host != "" {
+		t.Fatalf("dev status local = %+v", local)
+	}
 	unauthorized := client
 	unauthorized.Token = "wrong-fixture-token"
 	var apiError *myce.HTTPError
