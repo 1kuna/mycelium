@@ -80,8 +80,10 @@ one of these, in rough order of frequency:
   with portable code or tools from the lock. Read inputs and write outputs
   relative to the job's working directory.
 
-Give builds and test suites `class: test` (or `ci`): the shared interactive
-host refuses those classes, so they go to the dedicated machines.
+Give builds and test suites `class: test` (or `ci`). A shared interactive
+host can run a plain CPU command if its environment is already prepared, it
+fits the host's allowance, and no ordinary host can take it. Owner pressure
+pauses admission and can stop and requeue running work.
 
 ## Accelerator work
 
