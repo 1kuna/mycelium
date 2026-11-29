@@ -32,20 +32,20 @@ func (c *FileCache) budgetCandidates(ctx context.Context) (diskBudgetCandidateSe
 		if stat.Nlink == 1 && stat.Blocks > 0 {
 			bytes = uint64(stat.Blocks) * 512
 		}
-		out = append(out, diskBudgetCandidate{path: path, used: info.ModTime(), bytes: bytes, evict: func(context.Context) (bool, error) {
+		out = append(out, diskBudgetCandidate{path: path, used: info.ModTime(), bytes: bytes, evict: func(ctx context.Context, mode diskCacheEviction) (bool, error) {
 			if !c.mu.TryLock() {
 				return false, nil
 			}
 			defer c.mu.Unlock()
-			cache, key, err := c.collectionLockStorage()
+			cache, key, err := c.collectionLockPath(mode != previewPrune)
 			if err != nil {
 				return false, err
 			}
-			lock, err := cache.tryLock(key)
+			lock, err := mode.lock(cache, key)
 			if err != nil || lock == nil {
 				return false, err
 			}
-			defer unlockEnvironment(lock)
+			defer lock()
 			current, err := os.Lstat(path)
 			if err != nil {
 				return false, err
@@ -58,6 +58,18 @@ func (c *FileCache) budgetCandidates(ctx context.Context) (diskBudgetCandidateSe
 			// active readers and downloaders, including partial writers in another
 			// process. Queue expiry or a failed victim HEAD cannot make these
 			// copies unique or prevent reclaim (#720).
+			if mode != pressureEviction {
+				referenced, err := c.Client.fileCacheReferenced(ctx, hash)
+				if err != nil || referenced {
+					return false, err
+				}
+			}
+			if err := ctx.Err(); err != nil {
+				return false, err
+			}
+			if mode == previewPrune {
+				return true, nil
+			}
 			return true, os.Remove(path)
 		}})
 	}
@@ -155,12 +167,12 @@ func (c *SharedInputCache) budgetCandidates(ctx context.Context) (diskBudgetCand
 			if err != nil {
 				continue
 			}
-			out = append(out, diskBudgetCandidate{path: path, used: info.ModTime(), tree: true, evict: func(ctx context.Context) (bool, error) {
-				build, err := c.cache.tryLock(stageKey + ".build")
+			out = append(out, diskBudgetCandidate{path: path, used: info.ModTime(), tree: true, evict: func(ctx context.Context, mode diskCacheEviction) (bool, error) {
+				build, err := mode.lock(&c.cache, stageKey+".build")
 				if err != nil || build == nil {
 					return false, err
 				}
-				defer unlockEnvironment(build)
+				defer build()
 				current, err := os.Lstat(filepath.Join(path, "resume"))
 				if err != nil || !os.SameFile(info, current) || !info.ModTime().Equal(current.ModTime()) {
 					return false, err
@@ -173,11 +185,11 @@ func (c *SharedInputCache) budgetCandidates(ctx context.Context) (diskBudgetCand
 				if (FileRef{SHA256: key}).validate() != nil {
 					return false, errors.New("unknown partial owner")
 				}
-				use, err := c.cache.tryLock(key + ".use")
+				use, err := mode.lock(&c.cache, key+".use")
 				if err != nil || use == nil {
 					return false, err
 				}
-				defer unlockEnvironment(use)
+				defer use()
 				pinned, err := sharedInputPinned(c.cache.Root, key)
 				if err != nil || pinned {
 					return false, err
@@ -193,17 +205,23 @@ func (c *SharedInputCache) budgetCandidates(ctx context.Context) (diskBudgetCand
 				if err = c.recoverable(ctx, &recovery, path); err != nil {
 					return false, err
 				}
-				if c.budget != nil {
+				if c.budget != nil || mode != pressureEviction {
 					referenced, err := c.queueReferenced(ctx, key, &recovery)
 					if err != nil || referenced {
 						return false, err
 					}
 				}
-				gate, err := c.cache.tryLock("admission")
+				gate, err := mode.lock(&c.cache, "admission")
 				if err != nil || gate == nil {
 					return false, err
 				}
-				defer unlockEnvironment(gate)
+				defer gate()
+				if err := ctx.Err(); err != nil {
+					return false, err
+				}
+				if mode == previewPrune {
+					return true, nil
+				}
 				return true, RemoveOwnedTree(path)
 			}})
 			continue
@@ -216,17 +234,17 @@ func (c *SharedInputCache) budgetCandidates(ctx context.Context) (diskBudgetCand
 		if err != nil {
 			continue
 		}
-		out = append(out, diskBudgetCandidate{path: path, used: info.ModTime(), class: transferDiskCache, tree: true, evict: func(ctx context.Context) (bool, error) {
-			use, err := c.cache.tryLock(key + ".use")
+		out = append(out, diskBudgetCandidate{path: path, used: info.ModTime(), class: transferDiskCache, tree: true, evict: func(ctx context.Context, mode diskCacheEviction) (bool, error) {
+			use, err := mode.lock(&c.cache, key+".use")
 			if err != nil || use == nil {
 				return false, err
 			}
-			defer unlockEnvironment(use)
-			build, err := c.cache.tryLock(key + ".build")
+			defer use()
+			build, err := mode.lock(&c.cache, key+".build")
 			if err != nil || build == nil {
 				return false, err
 			}
-			defer unlockEnvironment(build)
+			defer build()
 			pinned, err := sharedInputPinned(c.cache.Root, key)
 			if err != nil || pinned {
 				return false, err
@@ -258,17 +276,23 @@ func (c *SharedInputCache) budgetCandidates(ctx context.Context) (diskBudgetCand
 			if err = c.recoverable(ctx, record.Recovery, path); err != nil {
 				return false, err
 			}
-			if c.budget != nil {
+			if c.budget != nil || mode != pressureEviction {
 				referenced, err := c.queueReferenced(ctx, key, record.Recovery)
 				if err != nil || referenced {
 					return false, err
 				}
 			}
-			gate, err := c.cache.tryLock("admission")
+			gate, err := mode.lock(&c.cache, "admission")
 			if err != nil || gate == nil {
 				return false, err
 			}
-			defer unlockEnvironment(gate)
+			defer gate()
+			if mode == previewPrune {
+				return true, nil
+			}
+			if err := ctx.Err(); err != nil {
+				return false, err
+			}
 			if err = RemoveOwnedTree(path); err != nil {
 				return true, err // Removal may have freed part of the tree.
 			}
@@ -294,25 +318,29 @@ func (c *EnvironmentCache) budgetCandidates(ctx context.Context) (diskBudgetCand
 		if err != nil || !info.Mode().IsRegular() {
 			continue
 		}
-		out = append(out, diskBudgetCandidate{path: filepath.Join(c.Root, key), used: info.ModTime(), class: preparedDiskCache, tree: true, evict: func(ctx context.Context) (bool, error) {
+		out = append(out, diskBudgetCandidate{path: filepath.Join(c.Root, key), used: info.ModTime(), class: preparedDiskCache, tree: true, evict: func(ctx context.Context, mode diskCacheEviction) (bool, error) {
 			if c.references == nil {
 				return false, errors.New("environment references unavailable")
 			}
-			var gate *os.File
-			defer func() { unlockEnvironment(gate) }()
-			removed, err := c.evict(key, "filesystem_pressure", func() (bool, error) {
+			var gate func()
+			defer func() {
+				if gate != nil {
+					gate()
+				}
+			}()
+			removed, err := c.evictWithMode(key, "filesystem_pressure", mode, func() (bool, error) {
 				referenced, err := c.references(ctx, key)
 				if err != nil || referenced {
 					return false, err
 				}
-				gate, err = c.tryLock("admission")
+				gate, err = mode.lock(c, "admission")
 				if err != nil || gate == nil {
 					return false, err
 				}
 				current, err := os.Lstat(ready)
-				return err == nil && os.SameFile(info, current) && info.ModTime().Equal(current.ModTime()), err
+				return err == nil && os.SameFile(info, current) && info.ModTime().Equal(current.ModTime()), errors.Join(err, ctx.Err())
 			})
-			if removed && err == nil {
+			if mode == pressureEviction && removed && err == nil {
 				_, err = c.purgeRetiredKey(key)
 			}
 			return removed, err
@@ -320,12 +348,12 @@ func (c *EnvironmentCache) budgetCandidates(ctx context.Context) (diskBudgetCand
 	}
 	// Use package managers' supported pruning, under their existing exclusive
 	// download lock. Never unlink shared wheels behind active builders.
-	out = append(out, diskBudgetCandidate{path: filepath.Join(c.Root, ".downloads"), bulk: true, evict: func(ctx context.Context) (bool, error) {
-		lock, err := c.tryLock("downloads")
+	out = append(out, diskBudgetCandidate{path: filepath.Join(c.Root, ".downloads"), bulk: true, evict: func(ctx context.Context, mode diskCacheEviction) (bool, error) {
+		lock, err := mode.lock(c, "downloads")
 		if err != nil || lock == nil {
 			return false, err
 		}
-		defer unlockEnvironment(lock)
+		defer lock()
 		run := c.Run
 		if run == nil {
 			run = c.runBuild
@@ -365,13 +393,16 @@ func (c *ModelCache) budgetCandidates(ctx context.Context) (diskBudgetCandidateS
 			continue
 		}
 		path := filepath.Join(c.Root, entry.Name())
-		out = append(out, diskBudgetCandidate{path: path, used: info.ModTime(), class: transferDiskCache, tree: true, evict: func(ctx context.Context) (bool, error) {
+		out = append(out, diskBudgetCandidate{path: path, used: info.ModTime(), class: transferDiskCache, tree: true, evict: func(ctx context.Context, mode diskCacheEviction) (bool, error) {
 			if !c.mu.TryLock() {
 				return false, nil
 			}
 			defer c.mu.Unlock()
 			if c.active[key] != nil || c.Protected != nil && c.Protected(key) {
 				return false, nil
+			}
+			if mode != pressureEviction && c.references == nil {
+				return false, errors.New("model references unavailable")
 			}
 			model := m.(Model)
 			if model.FileStore {
@@ -415,6 +446,9 @@ func (c *ModelCache) budgetCandidates(ctx context.Context) (diskBudgetCandidateS
 			}
 			if err := ctx.Err(); err != nil {
 				return false, err
+			}
+			if mode == previewPrune {
+				return true, nil
 			}
 			if err = RemoveOwnedTree(path); err != nil {
 				return true, err // Removal may have freed part of the tree.

@@ -58,18 +58,22 @@ func (c *EnvironmentCache) evictionCandidates(exclude string) ([]EnvironmentPrun
 // and build locks held, immediately before retirement. It must fail closed if
 // reference state cannot be read. Filesystem work never holds the queue mutex.
 func (c *EnvironmentCache) evict(key, reason string, check func() (bool, error)) (bool, error) {
-	use, err := c.tryLock(key + ".use")
+	return c.evictWithMode(key, reason, pressureEviction, check)
+}
+
+func (c *EnvironmentCache) evictWithMode(key, reason string, mode diskCacheEviction, check func() (bool, error)) (bool, error) {
+	use, err := mode.lock(c, key+".use")
 	if err != nil || use == nil {
 		return false, err
 	}
-	defer unlockEnvironment(use)
-	build, err := c.tryLock(key + ".build")
+	defer use()
+	build, err := mode.lock(c, key+".build")
 	if err != nil || build == nil {
 		return false, err
 	}
-	defer unlockEnvironment(build)
+	defer build()
 	path := filepath.Join(c.Root, key)
-	if c.recent(path) {
+	if mode == pressureEviction && c.recent(path) {
 		return false, nil
 	}
 	if check != nil {
@@ -77,6 +81,29 @@ func (c *EnvironmentCache) evict(key, reason string, check func() (bool, error))
 		if err != nil || !allowed {
 			return false, err
 		}
+	}
+	if mode != pressureEviction {
+		if pinned, err := sharedInputPinned(c.Root, key); err != nil || pinned {
+			return false, err
+		}
+	}
+	if mode == previewPrune {
+		return true, nil
+	}
+	if mode == applyPrune {
+		// Retire the ready marker atomically while both locks are held. A
+		// failed purge leaves the prefix out of the ready cache.
+		if err := checkOwnedTreeMounts(path); err != nil {
+			return false, err
+		}
+		retired, err := c.retire(path)
+		if err != nil {
+			return false, err
+		}
+		if retired == "" {
+			return false, nil
+		}
+		return true, removeOwnedTreeBelow(c.Root, retired)
 	}
 	if err = c.trash(path); err != nil {
 		return false, err

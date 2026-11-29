@@ -188,7 +188,7 @@ func (c *workerCompilerCache) compilerObjects(ctx context.Context, root *os.Root
 			rel := filepath.Join(name, file)
 			objects = append(objects, diskBudgetCandidate{
 				path: filepath.Join(root.Name(), rel), used: info.ModTime(), bytes: uint64(stat.Blocks) * 512,
-				evict: func(context.Context) (bool, error) {
+				evict: func(context.Context, diskCacheEviction) (bool, error) {
 					return c.evictCompilerObject(root, key, rel, info)
 				},
 			})
@@ -224,4 +224,46 @@ func (c *workerCompilerCache) evictCompilerObject(root *os.Root, key, path strin
 		return false, err
 	}
 	return true, nil
+}
+
+// Operator prune can remove the whole Go cache while it has no readers or
+// durable attempt pins. Pressure collection uses the per-object LRU instead.
+func (c *workerCompilerCache) pruneCandidates(_ context.Context) (diskBudgetCandidateSet, error) {
+	key := identityHash("go-build")
+	path := filepath.Join(c.cache.Root, key)
+	info, err := os.Lstat(path)
+	if os.IsNotExist(err) {
+		return diskBudgetCandidateSet{}, nil
+	}
+	if err != nil {
+		return diskBudgetCandidateSet{}, err
+	}
+	if !info.IsDir() {
+		return diskBudgetCandidateSet{}, nil
+	}
+	return diskBudgetCandidateSet{entries: []diskBudgetCandidate{{
+		path: path, used: info.ModTime(), tree: true,
+		evict: func(ctx context.Context, mode diskCacheEviction) (bool, error) {
+			release, err := mode.lock(&c.cache, key+".use")
+			if err != nil || release == nil {
+				return false, err
+			}
+			defer release()
+			pinned, err := sharedInputPinned(c.cache.Root, key)
+			if err != nil || pinned {
+				return false, err
+			}
+			current, err := os.Lstat(path)
+			if err != nil || !os.SameFile(info, current) || !info.ModTime().Equal(current.ModTime()) {
+				return false, err
+			}
+			if err := ctx.Err(); err != nil {
+				return false, err
+			}
+			if mode == previewPrune {
+				return true, nil
+			}
+			return true, RemoveOwnedTree(path)
+		},
+	}}}, nil
 }

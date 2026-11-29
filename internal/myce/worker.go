@@ -1712,6 +1712,14 @@ func (w Worker) Run(stop context.Context) error {
 			log.Printf("model engine cleanup: %v", e)
 		}
 	}()
+	if w.SuperviseProcess {
+		closePrune, err := w.diskBudget.serveCachePrune(stop, s.dir)
+		if err != nil {
+			log.Printf("worker cache prune endpoint: %v", err)
+		} else {
+			defer closePrune()
+		}
+	}
 	rawMemory := w.MemorySource
 	// Native reports already include loaded allocations. Configured budgets need
 	// our own resident-model reservations deducted immediately before a start.

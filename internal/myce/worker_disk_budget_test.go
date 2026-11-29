@@ -399,7 +399,7 @@ func TestWorkerDiskBudgetSlowReclaimDoesNotStallSharedInput(t *testing.T) {
 	})
 	evicted := false
 	b.add(diskBudgetRoot{name: "environments", path: t.TempDir(), candidates: func(context.Context) (diskBudgetCandidateSet, error) {
-		return diskBudgetCandidateSet{entries: []diskBudgetCandidate{{path: "slow-environment", evict: func(ctx context.Context) (bool, error) {
+		return diskBudgetCandidateSet{entries: []diskBudgetCandidate{{path: "slow-environment", evict: func(ctx context.Context, _ diskCacheEviction) (bool, error) {
 			// A long local tree delete: more than the stall budget passes.
 			for step := time.Duration(0); step < checkpointAvailabilityStallBudget+15*time.Second; step += time.Second {
 				if err := ctx.Err(); err != nil {
@@ -558,7 +558,7 @@ func TestWorkerCompilerCacheCustodyAndPublicBudget(t *testing.T) {
 	b.add(diskBudgetRoot{name: "compiler", path: c.cache.Root, candidates: c.budgetCandidates})
 	var expensiveTried bool
 	b.add(diskBudgetRoot{name: "models", path: t.TempDir(), candidates: func(context.Context) (diskBudgetCandidateSet, error) {
-		return diskBudgetCandidateSet{entries: []diskBudgetCandidate{{class: transferDiskCache, evict: func(context.Context) (bool, error) {
+		return diskBudgetCandidateSet{entries: []diskBudgetCandidate{{class: transferDiskCache, evict: func(context.Context, diskCacheEviction) (bool, error) {
 			expensiveTried = true
 			return false, nil
 		}}}}, nil
@@ -638,7 +638,7 @@ func TestWorkerDiskBudgetForeignHeadroom(t *testing.T) {
 		var out []diskBudgetCandidate
 		for i, path := range files {
 			if _, err := os.Stat(path); err == nil {
-				out = append(out, diskBudgetCandidate{path: path, used: clock.Now().Add(time.Duration(i) * time.Second), evict: func(context.Context) (bool, error) { return true, os.Remove(path) }})
+				out = append(out, diskBudgetCandidate{path: path, used: clock.Now().Add(time.Duration(i) * time.Second), evict: func(context.Context, diskCacheEviction) (bool, error) { return true, os.Remove(path) }})
 			}
 		}
 		return diskBudgetCandidateSet{entries: out}, nil

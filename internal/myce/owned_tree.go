@@ -106,6 +106,23 @@ func removeOwnedTreeAt(parent *os.File, name string) error {
 	return dir.removeTree(name, mounts)
 }
 
+// checkOwnedTreeMounts previews the same mount-table check used by removal.
+func checkOwnedTreeMounts(path string) error {
+	parent, err := filepath.Abs(filepath.Dir(path))
+	if err != nil {
+		return err
+	}
+	parent, err = filepath.EvalSymlinks(parent)
+	if err != nil {
+		return err
+	}
+	mounts, err := cleanupMountPoints()
+	if err != nil {
+		return err
+	}
+	return (cleanupDir{path: parent}).checkMounts(filepath.Base(path), mounts, true)
+}
+
 // The preflight keeps the whole tree when a mount already exists, including
 // file mounts and same-device binds. The descriptor checks remain necessary
 // because a mount can appear after the snapshot.

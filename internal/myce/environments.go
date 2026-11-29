@@ -846,20 +846,29 @@ func unlockEnvironment(f *os.File) {
 	}
 }
 func (c *EnvironmentCache) trash(path string) error {
+	_, err := c.retire(path)
+	return err
+}
+
+func (c *EnvironmentCache) retire(path string) (string, error) {
 	if _, e := os.Stat(path); errors.Is(e, os.ErrNotExist) {
-		return nil
+		return "", nil
 	}
 	dst := filepath.Join(c.Root, ".Trash", ID()+"-"+filepath.Base(path))
 	if e := renameStoragePath(context.Background(), path, dst); e != nil {
-		return e
+		return "", e
 	}
 	_, e := os.Stat(dst)
-	return e
+	return dst, e
 }
 
 // tryLock skips live attempts/preparations without waiting for them to finish.
 func (c *EnvironmentCache) tryLock(key string) (*os.File, error) {
-	f, err := os.OpenFile(filepath.Join(c.Root, "locks", key), os.O_CREATE|os.O_RDWR, 0600)
+	return c.tryLockFile(key, os.O_CREATE|os.O_RDWR)
+}
+
+func (c *EnvironmentCache) tryLockFile(key string, flags int) (*os.File, error) {
+	f, err := os.OpenFile(filepath.Join(c.Root, "locks", key), flags, 0600)
 	if err != nil {
 		return nil, err
 	}

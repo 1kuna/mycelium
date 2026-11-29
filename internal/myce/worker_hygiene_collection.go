@@ -141,8 +141,14 @@ func (c *FileCache) collectionLock(ctx context.Context) (*os.File, error) {
 }
 
 func (c *FileCache) collectionLockStorage() (*EnvironmentCache, string, error) {
-	if err := PrepareStateRoots(c.Root); err != nil {
-		return nil, "", err
+	return c.collectionLockPath(true)
+}
+
+func (c *FileCache) collectionLockPath(create bool) (*EnvironmentCache, string, error) {
+	if create {
+		if err := PrepareStateRoots(c.Root); err != nil {
+			return nil, "", err
+		}
 	}
 	root, err := filepath.EvalSymlinks(c.Root)
 	if err != nil {
@@ -154,15 +160,17 @@ func (c *FileCache) collectionLockStorage() (*EnvironmentCache, string, error) {
 	}
 	parent := filepath.Dir(root)
 	locks := filepath.Join(parent, "locks")
-	if err := os.MkdirAll(locks, 0700); err != nil {
-		return nil, "", err
+	if create {
+		if err := os.MkdirAll(locks, 0700); err != nil {
+			return nil, "", err
+		}
 	}
 	info, err := os.Lstat(locks)
-	if err != nil {
-		return nil, "", err
-	}
-	if !info.IsDir() {
+	if err == nil && !info.IsDir() {
 		return nil, "", errors.New("cache lock root is not a real directory")
+	}
+	if err != nil && (create || !os.IsNotExist(err)) {
+		return nil, "", err
 	}
 	return &EnvironmentCache{Root: parent}, "file-cache-" + identityHash(root), nil
 }

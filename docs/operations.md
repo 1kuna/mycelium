@@ -1332,6 +1332,36 @@ The status wire name `work_curves` remains for adjacent-release compatibility
 (MY-42); it contains accepted history rather than fitted predictions. Learning
 and memory-invalidation ledger entries remain part of evidence retention.
 
+## Reclaim a live worker's caches
+
+Run on the worker host under the service account. Use the running worker's
+state directory, which defaults to `~/.local/share/mycelium/worker/state`
+for an installed worker.
+
+```sh
+myce worker cache prune --state-dir ~/.local/share/mycelium/worker/state
+myce worker cache prune --state-dir ~/.local/share/mycelium/worker/state --apply
+```
+
+The first command previews eligible entries and their allocated bytes in JSON.
+`--apply` rechecks eligibility and reclaims all entries that pass, even when the
+worker has free space and its caches are within budget. The worker keeps running.
+Use the command once per worker state directory on hosts with multiple workers.
+
+The pass covers cached file blobs, shared inputs, model snapshots, recoverable
+resident models, prepared environments, and the worker-owned Go compiler cache.
+It keeps referenced or pinned entries, entries with active readers or builders,
+and model and shared-input copies whose recovery source cannot be confirmed.
+Package-manager downloads stay under their package managers' own pruning policy.
+Control state, checkpoints, attempts, and the queue's file store are outside
+the worker cache prune.
+
+Check `warnings` for entries the worker could not inspect or remove.
+`reclaimed_bytes` is the observed increase in free space on the affected volumes.
+Hard links and concurrent writes can make it differ from the entry estimates.
+If the queue is unavailable or too old to answer a reference check, the worker
+keeps the affected entry.
+
 ## Queue maintenance
 
 All commands use the authenticated queue and run as an ordinary account.

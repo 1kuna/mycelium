@@ -8,6 +8,7 @@ import (
 )
 
 type cacheReferenceRequest struct {
+	FileSHA       string         `json:"file_sha256,omitempty"`
 	Key           string         `json:"key,omitempty"`
 	Model         *ModelSnapshot `json:"model,omitempty"`
 	ResidentModel string         `json:"resident_model,omitempty"`
@@ -41,6 +42,15 @@ func (a API) registerCacheReferences(mux *requestMux) {
 	mux.HandleFunc("POST /api/workers/cache-reference", func(w http.ResponseWriter, r *http.Request) {
 		var request cacheReferenceRequest
 		if !decode(w, r, &request) {
+			return
+		}
+		if request.FileSHA != "" {
+			if request.Key != "" || request.Model != nil || request.ResidentModel != "" || (FileRef{SHA256: request.FileSHA}).validate() != nil {
+				respond(w, nil, errors.New("invalid file cache reference"))
+				return
+			}
+			referenced, err := a.Queue.workerFileCacheReferenced(r.Context(), request.FileSHA)
+			respond(w, map[string]bool{"referenced": referenced}, err)
 			return
 		}
 		if request.ResidentModel != "" {
@@ -231,4 +241,48 @@ func (c *SharedInputCache) queueReferenced(ctx context.Context, key string, reco
 	}
 	err := c.Client.Call(ctx, "POST", "/api/workers/cache-reference", request, &state)
 	return state.Referenced, err
+}
+
+func (q *Queue) workerFileCacheReferenced(ctx context.Context, hash string) (bool, error) {
+	index := q.publishedReads.Load()
+	if index == nil {
+		return false, errors.New("file cache references unavailable")
+	}
+	capture := index.capture
+	state, _, err := capture.generation.inputs(ctx)
+	if err != nil {
+		return false, err
+	}
+	view := Queue{
+		s: state, models: *capture.models, environments: *capture.environments,
+		clock: observationClock{q.clock.Now()}, fileRetention: capture.source.fileRetention,
+	}
+	var referenced bool
+	view.visitFileReferences(false, nil, func(ref FileRef, flags fileReferenceFlags, _ FileKeepingReference) {
+		referenced = referenced || ref.SHA256 == hash && flags&fileKept != 0
+	})
+	if referenced {
+		return true, nil
+	}
+	// The manifest walk is outside q.mu. Fence an unreferenced verdict
+	// against commits and wait for any in-progress mutation to settle.
+	unlock := requestReadLock(ctx, &q.mu)
+	defer unlock()
+	if q.publishedReads.Load().capture.generation != capture.generation {
+		return false, &HTTPError{Status: http.StatusConflict, Code: "file_cache_references_changed", Message: "file cache references changed during the check"}
+	}
+	return false, ctx.Err()
+}
+
+func (c Client) fileCacheReferenced(ctx context.Context, hash string) (bool, error) {
+	var state struct {
+		Referenced *bool `json:"referenced"`
+	}
+	if err := c.Call(ctx, "POST", "/api/workers/cache-reference", cacheReferenceRequest{FileSHA: hash}, &state); err != nil {
+		return false, err
+	}
+	if state.Referenced == nil {
+		return false, errors.New("file cache references unavailable")
+	}
+	return *state.Referenced, nil
 }
