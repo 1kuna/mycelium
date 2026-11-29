@@ -80,6 +80,8 @@ type sharedQueueMember struct {
 	// Fixtures join turn work after Run returns, before removing its roots.
 	// Production retirement never waits on work that a hung mount can block.
 	turnWork sync.WaitGroup
+
+	fileProbePurpose string
 }
 
 type sharedQueueLeader struct {
@@ -205,6 +207,12 @@ func OpenSharedQueueMember(ctx context.Context, cfg SharedQueueMemberConfig) (*S
 		m.Close()
 		return nil, err
 	}
+	replicaPath, err := queueCheckpointDatabasePath(replica)
+	if err != nil {
+		m.Close()
+		return nil, err
+	}
+	m.fileProbePurpose = sharedMemberFileProbePurpose(replicaPath)
 	return m, nil
 }
 
@@ -556,7 +564,7 @@ func (m *sharedQueueMember) watchStorage(ctx context.Context, q *Queue, store *F
 			return
 		case <-tick.C:
 			available, _ := q.healthStoreProbe.runProgress(store.root, func(progress func()) (bool, error) {
-				return checkpointAvailable(store.root, "queue-files", progress), nil
+				return checkpointAvailable(store.root, m.fileProbePurpose, progress), nil
 			})
 			q.sharedWriter.storageFault.Store(!available)
 		}

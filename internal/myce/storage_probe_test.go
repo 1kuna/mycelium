@@ -1,17 +1,24 @@
 package myce
 
 import (
+	"bufio"
 	"bytes"
+	"context"
 	"errors"
+	"fmt"
+	"io"
 	"io/fs"
 	"log"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"time"
 )
 
 func probeEntries(t *testing.T, dir string) []string {
@@ -316,5 +323,89 @@ func TestStorageProbeFailureDetails(t *testing.T) {
 		if op != tc.want || errno != int(syscall.EIO) {
 			t.Fatalf("failure details = %q/%d, want %q/%d", op, errno, tc.want, syscall.EIO)
 		}
+	}
+}
+
+// Pause one same-host process after its durable write, run a second
+// member's complete probe, then release the first process for readback.
+func TestStorageProbeSharedMembersWriteIndependently(t *testing.T) {
+	probePath := func(root, member string) string {
+		replica := filepath.Join(root, member, "queue.db")
+		return storageProbePath(root, ".myce-probe-", sharedMemberFileProbePurpose(replica))
+	}
+	const rootEnv = "MYCE_TEST_SHARED_STORAGE_PROBE_ROOT"
+	if root := os.Getenv(rootEnv); root != "" {
+		path := probePath(root, "first")
+		ops := plainStorageProbeOps(nil)
+		ops.run = func(operation string, fn func() error) error {
+			if operation == "read" {
+				if _, err := fmt.Fprintln(os.Stdout, "synced"); err != nil {
+					return err
+				}
+				if _, err := io.Copy(io.Discard, os.Stdin); err != nil {
+					return err
+				}
+			}
+			return fn()
+		}
+		if err := probeStorageFile(path, ops); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+
+	root := t.TempDir()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	first := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestStorageProbeSharedMembersWriteIndependently$")
+	first.Env = append(os.Environ(), rootEnv+"="+root)
+	resume, err := first.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdout, err := first.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	first.Stderr = first.Stdout
+	if err := first.Start(); err != nil {
+		t.Fatal(err)
+	}
+	waited := false
+	defer func() {
+		if !waited {
+			cancel()
+			_ = first.Wait()
+		}
+	}()
+	output := bufio.NewReader(stdout)
+	if line, err := output.ReadString('\n'); line != "synced\n" || err != nil {
+		t.Fatalf("first probe did not reach readback: %q, %v", line, err)
+	}
+	secondPath := probePath(root, "second")
+	if err := probeStorageFile(secondPath, plainStorageProbeOps(nil)); err != nil {
+		t.Fatalf("second member's probe: %v", err)
+	}
+	if err := resume.Close(); err != nil {
+		t.Fatal(err)
+	}
+	report, readErr := io.ReadAll(output)
+	firstErr := first.Wait()
+	waited = true
+	if firstErr != nil || readErr != nil {
+		t.Fatalf("first member's probe after second member wrote: %v (%v)\n%s", firstErr, readErr, report)
+	}
+
+	firstEntries := probeEntries(t, root)
+	if len(firstEntries) != 2 {
+		t.Fatalf("two members wrote %v, want two probe files", firstEntries)
+	}
+	for _, path := range []string{probePath(root, "first"), secondPath} {
+		if err := probeStorageFile(path, plainStorageProbeOps(nil)); err != nil {
+			t.Fatalf("repeat probe: %v", err)
+		}
+	}
+	if got := probeEntries(t, root); !slices.Equal(got, firstEntries) {
+		t.Fatalf("repeated probes changed directory entries: %v then %v", firstEntries, got)
 	}
 }
