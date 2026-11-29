@@ -93,7 +93,7 @@ The [approved design](design-proposal.md) is the product spec. Current maintaine
 </details>
 
 ### 4. Automatic and smart: measured limits, no approval gates
-<a id="my-34"></a><a id="my-44"></a><a id="my-58"></a><a id="my-59"></a><a id="my-60"></a><a id="my-61"></a><a id="my-62"></a>
+<a id="my-34"></a><a id="my-44"></a><a id="my-58"></a><a id="my-59"></a><a id="my-60"></a><a id="my-61"></a><a id="my-62"></a><a id="my-63"></a>
 
 **Mycelium runs whatever the hosts can run, automatically. There are no approval gates and no arbitrary limits; the limits that remain are measured or physical.**
 
@@ -105,6 +105,7 @@ The [approved design](design-proposal.md) is the product spec. Current maintaine
 - Memory admission is replaced by the memory v2 design ([design-memory-v2.md](design-memory-v2.md)): admit on measured free memory, learn each job's size from its own clean runs, one counting rule per platform, delivered in five shippable stages. It supersedes the 2026-11-23 memory admission design. (MY-60)
 - CPU work is charged the cores it actually uses, learned from its comparable clean runs, even when that is fewer than it declared, so more jobs fit on each machine. A job that bursts above its learned use shares cores and runs slower for that moment; nothing is stopped for it. A job with no measured history is charged what it declared. (MY-61)
 - The agents' workstation, a shared interactive host, accepts test jobs (including CI) inside its existing small Mycelium allowance, with its owner-pressure backoff unchanged. Other classes it already excluded stay excluded. (MY-62)
+- Mycelium uses the memory a machine actually has free, as any app would, with no fixed or authored per-machine ceiling. Admission works from live available memory minus a small measured safety margin and the measured use of programs outside Mycelium, with MY-59's stop as the safety net. Two limits stay because the maintainer ruled them: the agents' workstation's small slice (MY-45, MY-62) and the CUDA node's 4 GB owner reserve (MY-48). (MY-63)
 
 <details><summary>Sources</summary>
 
@@ -116,6 +117,7 @@ The [approved design](design-proposal.md) is the product spec. Current maintaine
 - MY-60, 2026-11-27, maintainer, after reading the plain-English walkthrough of the memory v2 design (#2191), which followed his direction “the redesign should possibly be a full redesign instead of constant patching”: “yea i approve. we have a production run tomorrow but i'd want this fixed soon so we can actually get verso to run fast”.
 - MY-61, 2026-11-28, maintainer, after the orchestrator explained that CPU jobs were charged their declared cores even when they used fewer (a job declaring 4 that keeps 1 busy blocks 3 idle cores), proposed charging measured use, and named the cost (brief slowdowns when a job bursts, nothing crashes): “i’ll go with your recommendation”.
 - MY-62, 2026-11-28, maintainer, asked whether the agents' workstation should accept test jobs while the other Macs were offline or drained (the existing class exclusion was an implementation default from #1665, not his ruling): “uhh if we can allocate some small amount of space i guess the agents mac can accept test jobs”. Agent note: its existing shared-host allowance (a few cores and a few GiB, with interactive reserve and pressure backoff) is the small allocation.
+- MY-63, 2026-11-29, maintainer, after the orchestrator explained that the CUDA node runs on an authored 96 GiB ceiling (121 GiB physical) and the XPU host on a derived 47 GiB allowance: “i dont like this fixed ceiling that we keep assigning to machines icl. like why cant mycelium use what the machine supports just as any app would be able to? its pretty annoying”.
 
 </details>
 
