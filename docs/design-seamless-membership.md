@@ -1,6 +1,6 @@
 # Seamless membership: lend a machine, take it back, lose nothing
 
-**Draft for the maintainer's decision. Not approved, and it contains no code.**
+**Approved by the maintainer on 2026-11-29 (MY-65), with the answers recorded under "Decisions" below. This is a design, not code.**
 Direction: MY-11, reaffirmed 2026-11-29: "use my laptop for compute when i'm not
 on it ... if i got on my laptop and a job had been running for 15 hours and i
 just made the macbook unavailable, i want it to be able to seamlessly stop,
@@ -86,7 +86,7 @@ Not on this path: fenced consumer pause and resume (#2042). Moves already use th
 
 ## 5. The bloat cut
 
-On 2026-11-24 the maintainer said: "i've never manually used any features but it doesn't mean i don't want it." So this cut removes **duplicates and knobs that can be derived**, not capabilities. Ranked by simplicity gained for users and agents:
+MY-64 (2026-11-29) clarifies the 2026-11-24 "doesn't mean i don't want it" answer. It protects features that exist in one form, mainly the web status page. Duplicate ways of doing the same thing, plus bloat and tech debt that don't serve the product, get removed. Ranked by simplicity gained for users and agents:
 
 | Rank | Cut | Evidence | Becomes |
 | --- | --- | --- | --- |
@@ -107,15 +107,17 @@ On 2026-11-24 the maintainer said: "i've never manually used any features but it
 2. **Close the lid and the work moves (small to medium).** Sleep notice. Upload after exit. Stay awake on AC while lending, if you say yes. Clean `uninstall`. Placement that knows how often each machine gets interrupted. *You see:* a job resumes on another machine seconds after the lid closes, and long work that can't save stops landing on the laptop.
 3. **Saving is the default (medium).** One helper for any files, the measured save schedule, framework recipes, the skill rewrite, resume on another platform for the helper's format, and the NAS as a mirror only. *You see:* a 15-hour PyTorch job moves off the laptop having lost at most one save interval.
 4. **One way to move work (medium to large).** Leave, preemption, scarce-host yield, upgrade drain and shared-host pressure all use the freeze, save, move path. Delete the old stop paths and graces. Hide the operator commands. Trim status. *You see:* fewer flags, fewer holds and one story in the docs.
-5. **One click (optional).** A menu-bar item showing *Lending · 1 job / Yours / Not now*. It's built on phases 1–4.
+5. **One click.** A menu-bar item (approved, MY-65) showing *Lending · 1 job / Yours / Not now*. It's built on phases 1–4.
 
 Each phase is tested on a laptop with `myce dev`, a fake clock and simulated owner input, as AGENTS.md requires. The acceptance check is the maintainer's own scenario, run natively on the MacBook: a long job is running, the owner takes the laptop back, the job finishes on another machine, and the lost work is no more than one save interval.
 
-## Decisions for the maintainer
+## Decisions (answered 2026-11-29, MY-65)
 
-1. Yes or no to this direction and its order.
-2. Freeze-and-park long work that can't save on the laptop, instead of killing it. It holds memory until you step away or macOS needs that memory.
-3. Keep the MacBook awake while it's plugged in and lending, as a download does. Closing the lid and unplugging still win.
-4. Menu-bar item (phase 5): build it, or keep the CLI only.
+The maintainer: "yes for all but 4. i think menu bar icon should be something we add for mycelium definitely."
+
+1. Direction and order: **yes.**
+2. Freeze and park long work that can't save on the laptop, instead of killing it: **yes.**
+3. Keep the MacBook awake while it's plugged in and lending: **yes.** Closing the lid and unplugging still win.
+4. Menu-bar item: **build it.** It's part of the plan, not optional.
 
 Unchanged: MY-19 output parity for production, MY-23 token isolation, the MY-40 shared queue, the ruled slices in MY-45, MY-48 and MY-62, MY-57's off-limits desktop, the MY-58 disk floor, the web status page and npm environments.
