@@ -55,7 +55,9 @@ func normalizeResources(s *Spec) error {
 	if !s.extensionJob() && !n.Platform.Any && len(n.Platform.Required)+len(n.Platform.Preferred) == 0 {
 		if n.GPU != nil || n.Model != "" || n.MinDeviceMemoryGB > 0 {
 			n.Platform = Platform{Any: true}
-		} else {
+		} else if n.CPUCores > 0 || n.MinCPUCores > 0 || n.MemoryGB == 0 {
+			// An authored memory_gb alone can mean RAM or VRAM. Preserve the
+			// platform check for that ambiguous legacy form.
 			n.Platform = Platform{Required: []string{"cpu"}}
 		}
 	}
