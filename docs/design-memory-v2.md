@@ -6,6 +6,12 @@ and the parked draft [#2114](https://github.com/1kuna/mycelium/pull/2114). It
 contains no code. Direction: the maintainer, 2026-11-26, "the redesign should
 possibly be a full redesign instead of constant patching" (#2086).
 
+[MY-63](DECISIONS.md#my-63) replaces the dedicated host allowance in this
+design with live physical RAM after one margin. The margin is the largest
+of the measured idle burst, explicit reserve and qualified RAM stop term.
+The shared workstation keeps its small allowance. The examples below
+retain the figures from their original replays.
+
 ## Summary
 
 1. Today a job's memory is a prediction (the "charge"), and four separate parts of Mycelium each turn that prediction into a different answer.

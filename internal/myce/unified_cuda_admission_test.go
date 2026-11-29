@@ -108,8 +108,7 @@ func TestUnifiedCUDAAdmissionAdaptiveObservation(t *testing.T) {
 		}
 	}
 	live := func(m *Machine) float64 {
-		capacity, _, _, _ := q.hostLiveCapacity(m)
-		return capacity
+		return q.hostLiveCapacity(m).capacity
 	}
 	report(0)
 	clock.Advance(10700 * time.Millisecond)

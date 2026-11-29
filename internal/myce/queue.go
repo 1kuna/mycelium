@@ -555,7 +555,9 @@ func openQueue(path, root string, clock Clock, shared *sharedQueueWriter, lock *
 			}
 		}
 	}
+	var migratedMemoryBudgets []string
 	if err = q.update(func() error {
+		migratedMemoryBudgets = q.migrateDedicatedMemoryBudgets()
 		q.migrateParityKinds()
 		q.mirrorProjectParity()
 		q.convertJobRecords()
@@ -564,6 +566,9 @@ func openQueue(path, root string, clock Clock, shared *sharedQueueWriter, lock *
 	}); err != nil {
 		db.Close()
 		return nil, err
+	}
+	for _, host := range migratedMemoryBudgets {
+		log.Printf("event=host_memory_budget_migrated host=%q policy=live", host)
 	}
 	q.traceStartup("load_initial_commit")
 	if err = q.ConfigureModels(ModelConfig{Idle: 10 * time.Minute, Wait: 5 * time.Minute}); err != nil {

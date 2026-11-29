@@ -311,9 +311,9 @@ func fitPoolCharge(estimate *memoryPoolEstimate, allowance, lower float64) {
 }
 
 func (q *Queue) pooledBaseKeep(m *Machine) float64 {
-	keep := 0.0
+	keep := m.hostMemoryIdleBurstGB
 	if o := m.MemoryObservation; o != nil {
-		keep = o.ReserveGB
+		keep = max(keep, o.ReserveGB)
 	}
 	if d := m.HostMemoryDerivation; d != nil {
 		keep = max(keep, d.ReserveGB)
@@ -327,13 +327,15 @@ func (q *Queue) pooledBaseKeep(m *Machine) float64 {
 func (q *Queue) pooledKeep(m *Machine) float64 {
 	keep := q.pooledBaseKeep(m)
 	if m.CapabilityProfile != nil && usesAttemptStopForecast(m, "ram") {
-		keep += ramStopKeep(m, m.CapabilityProfile.OS)
+		keep = max(keep, ramStopKeep(m, m.CapabilityProfile.OS))
 	}
 	return keep
 }
 
+// poolAllowance is an upper bound for qualification and release planning.
+// The physical-total fallback does not constrain the live admission ledger.
 func (q *Queue) poolAllowance(m *Machine) float64 {
-	if m.HostMemoryDerivation != nil || m.EffectiveHostMemoryBudgetGB > 0 {
+	if m.hostMemoryAllowanceActive || m.HostMemoryDerivation != nil || m.EffectiveHostMemoryBudgetGB > 0 {
 		return m.EffectiveHostMemoryBudgetGB
 	}
 	if m.HostMemoryBudgetGB > 0 {

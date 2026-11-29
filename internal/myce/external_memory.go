@@ -240,16 +240,21 @@ func (q *Queue) externalMemoryStatus(host string) *ExternalMemoryHistory {
 	if now.Sub(r.RebasedFrom) < 7*24*time.Hour {
 		h.RebasedFrom = r.RebasedFrom
 	}
+	idle := r.quiescentRing()
+	if len(idle.Buckets) > 0 {
+		h.Quiescent = &ExternalMemoryHistory{Day: idle.window(now, 24*time.Hour), Week: idle.window(now, 7*24*time.Hour)}
+	}
+	return h
+}
+
+func (r *externalMemoryRing) quiescentRing() externalMemoryRing {
 	idle := externalMemoryRing{Buckets: map[int]*externalMemoryBucket{}}
 	for key, b := range r.Buckets {
 		if b.Quiescent != nil {
 			idle.Buckets[key] = b.Quiescent
 		}
 	}
-	if len(idle.Buckets) > 0 {
-		h.Quiescent = &ExternalMemoryHistory{Day: idle.window(now, 24*time.Hour), Week: idle.window(now, 7*24*time.Hour)}
-	}
-	return h
+	return idle
 }
 
 // The public longest query window supplies the coverage horizon. The number

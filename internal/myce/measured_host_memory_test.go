@@ -109,6 +109,9 @@ func TestMeasuredHostMemoryPolicyAcknowledgement(t *testing.T) {
 	q, _ := fixture(t)
 	m := measuredMemoryMachine()
 	m.HostMemoryBudgetMeasured = false
+	m.CapabilityProfile.OS = "darwin"
+	m.SharedHost = &SharedHostProfile{InteractiveReserveGB: 2}
+	q.s.HostMaintenance = map[string]HostMaintenance{m.HostID: {SharedHost: m.SharedHost}}
 	check(t, q, m, nil)
 	maintenanceChange(t, q, "drain", false)
 	on := true

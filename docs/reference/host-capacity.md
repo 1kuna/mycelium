@@ -232,98 +232,43 @@ including child cgroups; an elapsed stop deadline cannot release memory.
 
 `join` and `install worker` accept:
 
-- `--host-memory-budget-gb`: initial queue allowance input, default `0` for
-  uncapped admission-only operation. The first report bootstraps queue policy;
-  subsequent worker reports cannot change it. Configure a positive allowance
-  with `host budget HOST --memory-budget-gb GiB` while drained/disabled.
-  Both cards receive it through checkin; until both acknowledge it, admission
-  stays within the lower of the policy and their acknowledged values.
-  Retain all attempt/model charges, slack and unconfirmed releases.
+- `--host-memory-budget-gb` sets an explicit initial cap on a newly
+  registered host. It defaults to zero. Later reports follow queue policy.
+  On a drained dedicated host, `myce host budget HOST --memory-budget-gb GiB`
+  sets a manual cap and `--memory-budget-gb 0` clears it. Use
+  `--memory-budget-measured=true` only for a configured shared host with a
+  positive fallback. The shared host keeps its small RAM and CPU slices and
+  owner-pressure backoff.
 
-- `--host-memory-budget-measured`: opt in to a measured allowance (next
-  supporting queue and worker release). Keep a positive `--host-memory-budget-gb`
-  as the authored fallback. Zero keeps its legacy uncapped meaning when this
-  mode is off. On an existing host, queue policy remains authoritative: drain
-  and confirm idle custody, then use
-  `myce host budget HOST --memory-budget-measured=true` to retain the existing
-  positive budget as fallback. `--memory-budget-measured=false` restores that
-  fixed fallback. A numeric `--memory-budget-gb` sets a fixed budget unless
-  measured mode is also explicitly selected in the same command.
+  Dedicated hosts admit against current physical availability (MY-63).
+  The worker's availability already accounts for resident programs and
+  unreclaimable OS pages. Mycelium keeps the largest of the explicit reserve,
+  measured idle burst and qualified RAM stop-reaction margin. The dedicated
+  unified CUDA host keeps its explicit 4 GiB owner reserve. The idle burst is
+  the qualified seven-day idle maximum above typical use. The default `node`
+  role uses idle p50. The `services` role uses idle p95. The `interactive`
+  role comes from the shared-host profile.
 
-  Update saved configuration only through the supported installer overlay:
-  `myce install worker --config WORKER_CONFIG --host-memory-budget-gb FALLBACK_GIB --host-memory-budget-measured=true --dry-run`,
-  inspect the plan, then repeat without `--dry-run` during an authorized idle
-  restart. Preserve version pins, reserves, device maintenance and quarantine.
-  Changing saved configuration alone never overrides existing queue policy.
+  The live ledger deducts pending growth from Mycelium work and the owners'
+  forecast increase. The measured footprint of current work and owners is
+  already reflected in physical availability. Check `host_memory` in machine
+  status for the operands and signed result. A manual cap is labelled
+  `manual_override`. Legacy caps on dedicated hosts migrate to live policy
+  at queue startup, with a log entry for each migrated host. Admission
+  continues to respect an older worker's cap until its check-in acknowledges
+  the new policy. Status labels that temporary constraint
+  `worker_acknowledgement`.
 
-  The measured allowance is detected physical RAM minus the seven-day maximum
-  qualified idle physical usage minus a reserve. The reserve is the larger of
-  the worker's existing host reserve and observed idle peak-to-typical variation.
-
-  Each host has a role (MY-45), set with `myce host role HOST --role ROLE`
-  while enabled; it is kept with the queue's host policy and defaults to `node`:
-
-  - `node`: a managed on-demand machine with nothing persistent on it.
-    Capacity is live availability minus one margin. The allowance is physical
-    RAM minus the idle p50 minus that margin, the larger of the worker's host
-    reserve and the observed idle burst above p50. That never leaves less than
-    the observed idle maximum and counts neither the burst nor the reserve
-    twice; the live bound subtracts the same margin from current availability.
-  - `services`: the host running every project's always-on services, with its
-    accelerators still schedulable. Those services are persistent measured
-    external demand, so the baseline is their idle p95 instead of p50, with the
-    same single margin.
-  - `interactive`: the agents' host. It requires the shared-interactive profile
-    (`profile --shared=true` sets this role; `--shared=false` returns the host
-    to `node`) and keeps the rule above plus the profile's limits.
-
-  A worker that runs with `--daily-use` or is a laptop keeps the rule above
-  whatever its role. The idle baseline already contains the OS, drivers, other
-  resident services and the idle worker, so their measured use is kept back
-  without a separate estimate. The explicit reserve stays an operator override
-  for overshoot that is not yet measured, such as GPU allocations on unified
-  memory or the Darwin sampling interval; lower it in the worker's saved
-  configuration once that overshoot is measured. `host_memory_derivation`
-  reports `role`, `dedicated`, `baseline_quantile_gb` and `reserve_source`
-  (`explicit_reserve` or `idle_burst`).
-  Raw availability already excludes unavailable OS pages: Linux `MemAvailable`
-  preserves kernel low watermarks; Darwin excludes active, wired and compressed
-  pages. Idle usage includes Mycelium control overhead, so RSS subtraction cannot
-  double-credit shared pages. This deliberately leaves observed burst room
-  unused, while preserving the operator's protection floor and live pressure,
-  growth, execution-ceiling and release-custody guards. It does not bound unseen
-  future external demand or make sampled Darwin containment a kernel guarantee.
-  Idle histogram quantiles use each bin's minimum as a conservative lower bound;
-  exact observed maxima remain intact. Quantization may enlarge the variation
-  reserve, but cannot erase variation within one bin, including after compaction.
-
-  Only new `external_memory.quiescent_v1` history qualifies. The worker must
+  Idle measurements come from `external_memory.quiescent_v1`. The worker must
   report no local attempts (including cleanup), models or preparation, and the
   queue must reconcile zero whole-host obligations and no live sibling worker.
-  Existing RSS-residual history cannot establish ownership of GPU/driver pages,
-  detached processes or multiply counted shared pages; it remains diagnostic.
-  Its old peaks and histograms cannot reconstruct historical idle-window counts.
-  The new `24h`/`7d` summaries report qualified sample and observed window counts;
-  a window starts on an observed idle transition or after lost contact, not at
-  every heartbeat. Their absence means unknown coverage, not no historical idle.
-
-  While qualified history or the current versioned physical observation is
-  unavailable (including history expiry), the existing authored budget remains
-  active; learning never requires stopping admission to force an idle window.
-  `host_memory_derivation` in machine JSON names `authored_fallback` and its
-  reason, or `quiescent_v1` with baseline, reserve, allowance and coverage.
-  A genuinely derived zero means exhausted capacity, never uncapped. Each
-  worker enforces the allowance it last acknowledged, so until every worker
-  acknowledges a change the queue admits within the lower of the new allowance
-  and the acknowledged ones: a rise applies after acknowledgement, a fall at
-  once, and admission never pauses. `host_memory_policy_mismatch` reports a
-  pending acknowledgement of an authored value or of the measured mode (not of
-  each measured value) by a live worker, for host readiness (`myce host status`
-  and `--wait`); it is not an admission gate. Existing work retains
-  custody if a new observation tightens the allowance.
+  The seven-day maximum uses exact observed values. Percentiles use each
+  histogram bin's minimum, preserving measured bursts through compaction.
+  When qualified history is absent, the live policy still uses the explicit
+  reserve and any qualified stop-reaction margin.
 
 - `--memory-ceiling-slack-gb`: extra memory per declared allocation; default
-  `0.125` GiB (128 MiB). Slack counts against the aggregate budget. Unified
+  `0.125` GiB (128 MiB). Slack counts against an aggregate cap when configured. Unified
   machines enforce `memory_gb + host_memory_gb + slack` once; dedicated cards
   enforce `host_memory_gb + slack`.
 - `--memory-swap-max-bytes`: swap allowance per attempt; default `0`. Swap is

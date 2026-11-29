@@ -182,6 +182,13 @@ func (q *Queue) registerMaintenanceHost(m *Machine) error {
 		if budget.Measured && budget.GiB <= 0 {
 			return errors.New("measured host allowance requires a positive authored fallback")
 		}
+		if policy.SharedHost == nil {
+			if budget.Measured {
+				budget, _ = hostMemoryAllowance(0)
+			} else {
+				budget.ManualOverride = budget.GiB > 0
+			}
+		}
 		policy.MemoryBudget = &budget
 		policy.UpdatedAt = q.clock.Now()
 	}
@@ -555,6 +562,9 @@ func (q *Queue) changeHostMaintenance(host string, request HostMaintenanceReques
 		policy.Role = ""
 		if policy.SharedHost != nil {
 			policy.Role = hostRoleInteractive
+		} else if policy.MemoryBudget != nil && !policy.MemoryBudget.ManualOverride {
+			live, _ := hostMemoryAllowance(0)
+			policy.MemoryBudget = &live
 		}
 	case "placement":
 		if request.LastResort == nil {
@@ -618,14 +628,18 @@ func (q *Queue) changeHostMaintenance(host string, request HostMaintenanceReques
 			return errors.New("drain or disable the host before changing its memory allowance")
 		}
 		budget, err := hostMemoryAllowance(*request.MemoryBudgetGB)
-		if err != nil || budget.Bytes <= 0 {
-			return errors.New("host allowance must be positive finite GiB")
+		if err != nil || policy.SharedHost != nil && budget.Bytes <= 0 {
+			return errors.New("RAM cap must be finite and nonnegative (shared hosts require a positive allowance)")
 		}
+		budget.ManualOverride = policy.SharedHost == nil && budget.Bytes > 0
 		policy.MemoryBudget = &budget
 	}
 	if request.MemoryBudgetMeasured != nil {
 		if request.Action != "budget" || policy.Mode == "enabled" {
 			return errors.New("measured memory mode requires a drained or disabled host budget action")
+		}
+		if policy.SharedHost == nil && *request.MemoryBudgetMeasured {
+			return errors.New("dedicated hosts use live RAM; use --memory-budget-gb 0 to clear a manual cap")
 		}
 		if policy.MemoryBudget == nil || policy.MemoryBudget.GiB <= 0 {
 			return errors.New("measured memory mode requires a positive authored fallback")
@@ -634,7 +648,7 @@ func (q *Queue) changeHostMaintenance(host string, request HostMaintenanceReques
 		budget.Measured = *request.MemoryBudgetMeasured
 		policy.MemoryBudget = &budget
 	}
-	if policy.MemoryBudget != nil && !policy.MemoryBudget.Measured {
+	if policy.SharedHost != nil && policy.MemoryBudget != nil && !policy.MemoryBudget.Measured {
 		q.cancelHostMemoryRebase(host)
 	}
 	if request.Action == "resume" || request.Action == "drain" {

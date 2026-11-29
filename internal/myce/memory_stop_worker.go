@@ -114,7 +114,7 @@ func (w Worker) immediateRAMStop(j Job) immediateMemoryStop {
 	if w.Machine.SharedHost != nil {
 		keep = max(keep, w.Machine.SharedHost.InteractiveReserveGB)
 	}
-	keep = max(keep+term, memoryPools(&j).KeepGB)
+	keep = max(keep, term, memoryPools(&j).KeepGB)
 	return immediateMemoryStop{pool: "ram", keep: keep, expected: stopExpectedRAM(j, &w.Machine), free: w.hostRawMemorySource}
 }
 

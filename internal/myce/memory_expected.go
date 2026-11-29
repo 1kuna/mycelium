@@ -285,6 +285,11 @@ func memoryPoolReading(m *Machine, pool string) *MemoryShadowPool {
 }
 
 func (q *Queue) memoryReach(m *Machine, pool string) (reach, ownersPeak float64, known bool) {
+	if pool == "ram" && !m.hostMemoryAllowanceActive {
+		if l := q.hostMemoryLedgers[m.ID]; l != nil && l.AvailableKnown && l.RawAvailableGB != nil {
+			return max(0, l.SignedRoomGB+l.ReservedGB), l.OwnersPeakGB, true
+		}
+	}
 	reach, known = q.poolAllowance(m), q.poolAllowance(m) > 0 || m.HostMemoryBudgetMeasured
 	if pool != "ram" {
 		reach = m.TotalMemoryGB

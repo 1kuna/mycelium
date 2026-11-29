@@ -39,7 +39,7 @@ func TestHostMemorySharedWorkers(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, m := range snapshot.Machines {
-		if m.HostMemory == nil || *m.HostMemory != (HostMemoryTerms{CapacityGB: 12, ChargedGB: 10, RoomGB: 2, AvailableGB: 12, LiveGB: 12, PendingGB: 10, AllowanceGB: 64}) {
+		if m.HostMemory == nil || *m.HostMemory != (HostMemoryTerms{CapacityGB: 12, ChargedGB: 10, RoomGB: 2, AvailableGB: 12, LiveGB: 12, PendingGB: 10, PhysicalGB: 64}) {
 			t.Fatalf("%s host memory terms: %+v", m.ID, m.HostMemory)
 		}
 	}
@@ -424,7 +424,7 @@ func TestHostMemoryPressureStatusAdmissionAgreement(t *testing.T) {
 		t.Fatal(snapshot.Machines)
 	}
 	observed := snapshot.Machines[0]
-	if observed.HostAvailableMemoryGB != 3 || observed.HostMemory == nil || *observed.HostMemory != (HostMemoryTerms{CapacityGB: 3, RoomGB: 3, AvailableGB: 3, LiveGB: 3, AllowanceGB: 64}) {
+	if observed.HostAvailableMemoryGB != 3 || observed.HostMemory == nil || *observed.HostMemory != (HostMemoryTerms{CapacityGB: 3, RoomGB: 3, AvailableGB: 3, LiveGB: 3, PhysicalGB: 64}) {
 		t.Fatalf("live/reserved projection: %+v", observed)
 	}
 	var held *Job
