@@ -755,6 +755,9 @@ func installWithFiles(ctx context.Context, c ServiceConfig, executable, token st
 		if err == nil {
 			err = tx.manager.waitActivity(ctx, tx.units[0], true)
 		}
+		if err == nil {
+			err = tx.retireInterimKeepAwake(ctx)
+		}
 	}
 	if err == nil && files.retain != nil {
 		files.retain(tx)

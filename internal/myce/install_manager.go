@@ -219,6 +219,9 @@ func installUnitPaths(c ServiceConfig) []string {
 	}
 	return paths
 }
+
+const interimKeepAwakeLabel = "com.mycelium.keepawake"
+
 func snapshotInstall(ctx context.Context, c ServiceConfig, files installFiles, command func(context.Context, string, ...string) ([]byte, error), extraPaths ...string) (*installTransaction, error) {
 	tx := &installTransaction{files: files, manager: installManager{c.Detection.OS, command}, originals: map[string]installedFile{}}
 	paths := []string{c.Binary, c.Config, c.Credentials}
@@ -229,11 +232,22 @@ func snapshotInstall(ctx context.Context, c ServiceConfig, files installFiles, c
 	if c.Detection.OS == "linux" && c.Role == "worker" {
 		paths = append(paths, c.GPUEnvironmentFile())
 	}
-	for _, path := range installUnitPaths(c) {
+	unitPaths := installUnitPaths(c)
+	if c.Detection.OS == "darwin" && c.Role == "worker" {
+		interim := filepath.Join(filepath.Dir(c.Service), interimKeepAwakeLabel+".plist")
+		// Keep the old definition in the rollback snapshot until the new
+		// worker service has started.
+		if _, err := os.Lstat(interim); err == nil {
+			unitPaths = append(unitPaths, interim)
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return nil, err
+		}
+	}
+	for i, path := range unitPaths {
 		u := installUnit{path: path}
-		if c.Detection.OS == "darwin" {
+		if c.Detection.OS == "darwin" && i == 0 {
 			u.label = "local.mycelium." + c.Role
-		} // ServiceText fixes Label independently of the plist filename.
+		} // ServiceText fixes the primary label independently of its filename.
 		state, err := tx.manager.inspect(ctx, u)
 		if err != nil {
 			return nil, fmt.Errorf("snapshot %s: %w", u.name(), err)
@@ -466,6 +480,20 @@ func obsoleteStartDropIns(ctx context.Context, c ServiceConfig, command func(con
 	}
 	return retired, nil
 }
+func (tx *installTransaction) retireInterimKeepAwake(ctx context.Context) error {
+	for _, u := range tx.units[1:] {
+		if u.state.loaded {
+			if err := tx.manager.stop(ctx, u); err != nil {
+				return err
+			}
+		}
+		if err := tx.retire(u.path); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (tx *installTransaction) retireObsolete(ctx context.Context) error {
 	for _, u := range tx.units[1:] {
 		if u.state.enabled == "not-found" && !u.state.active && !tx.originals[u.path].existed {

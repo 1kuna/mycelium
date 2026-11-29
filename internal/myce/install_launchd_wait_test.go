@@ -3,6 +3,7 @@ package myce
 import (
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -303,4 +304,53 @@ func TestLaunchdExitedActivationRollsBack(t *testing.T) {
 		t.Fatalf("exited service not rolled back: %v", err)
 	}
 	f.assertRestored(t)
+}
+
+func TestInstallLaunchdRetiresInterimKeepAwake(t *testing.T) {
+	for _, rollback := range []bool{false, true} {
+		t.Run(map[bool]string{false: "retire", true: "rollback"}[rollback], func(t *testing.T) {
+			f := newInstallMatrixFixture(t, "darwin", "worker", 2)
+			unit := interimKeepAwakeLabel + ".plist"
+			path := filepath.Join(filepath.Dir(f.c.Service), unit)
+			data := []byte("interim keepawake fixture")
+			if err := os.WriteFile(path, data, 0600); err != nil {
+				t.Fatal(err)
+			}
+			state := installUnitState{loaded: true, active: true}
+			f.manager.states[unit], f.manager.cached[unit] = state, data
+			f.states[unit], f.cached[unit] = state, data
+			f.files[path], f.modes[path] = data, 0600
+			activated := false
+			f.manager.event = func(call string) error {
+				if strings.HasPrefix(call, "launchctl bootstrap ") && strings.HasSuffix(call, f.c.Service) {
+					activated = true
+				}
+				if strings.HasPrefix(call, "launchctl bootout ") && strings.HasSuffix(call, interimKeepAwakeLabel) && !activated {
+					t.Fatal("interim assertion stopped before worker activation")
+				}
+				return nil
+			}
+			injected := errors.New("keepawake retirement refused")
+			files := installFiles{publication: func(p string, _ []byte, _ os.FileMode, retire bool) error {
+				if rollback && p == path && retire {
+					return injected
+				}
+				return nil
+			}}
+			err := installWithFiles(t.Context(), f.c, f.source, "fixture", f.manager.run, files)
+			if rollback {
+				if !errors.Is(err, injected) || strings.Contains(err.Error(), "rollback incomplete") {
+					t.Fatalf("expected clean rollback after retirement failure: %v", err)
+				}
+				f.assertRestored(t)
+			} else {
+				if err != nil {
+					t.Fatal(err)
+				}
+				if f.manager.states[unit].loaded || f.manager.read(path) != nil {
+					t.Fatal("interim service is still installed")
+				}
+			}
+		})
+	}
 }

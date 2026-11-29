@@ -95,6 +95,10 @@ class RelatedTests(unittest.TestCase):
             finally:
                 os.chdir(previous)
 
+    def test_worker_run_matches_worker_instead_of_subtests(self):
+        diff = '@@ -9 +9 @@ func (w Worker) Run(ctx context.Context) error {'
+        self.assertEqual(related.changed_symbols(diff), {'Worker'})
+
     def test_example_only_changes_select_direct_readers(self):
         previous = os.getcwd()
         with tempfile.TemporaryDirectory() as directory:

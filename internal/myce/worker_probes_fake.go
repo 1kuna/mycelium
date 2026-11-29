@@ -53,6 +53,7 @@ func init() {
 		return func(context.Context) (float64, error) { return max(0, 128-reserve), nil }, nil
 	}
 	queueHostMemorySource = workerHostMemorySource
+	workerAwakeSource = nil
 	workerOwnerSignals = func(context.Context) OwnerSignals { return OwnerSignals{Power: "desktop"} }
 	workerProcessMemory = nil
 	workerDevProcessMemory = func() *processMemoryProbe {

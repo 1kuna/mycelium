@@ -457,6 +457,7 @@ func (q *Queue) loadPersistedState() error {
 func durableMachine(m *Machine) *Machine {
 	d := *m
 	d.LastSeen = time.Time{} // Contact evidence keeps it (restoreLastSeen).
+	d.AwakeAssertion = nil
 	d.DiskReceivedAt, d.DiskVolumes = time.Time{}, nil
 	if d.InventoryProbe != nil {
 		d.InventoryProbe = &InventoryObservation{State: "stale"}

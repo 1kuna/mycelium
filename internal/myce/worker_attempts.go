@@ -1124,6 +1124,7 @@ func (w Worker) runAttempts(stop context.Context, stopLocally context.CancelFunc
 	stopCh := stop.Done()
 	startLeave := func() {
 		leaving = true
+		w.awake.permit(false)
 		stopCh = nil
 		retry = workerRetry{} // Try a leaving check-in even during reconnect backoff.
 	}
@@ -1218,6 +1219,7 @@ func (w Worker) runAttempts(stop context.Context, stopLocally context.CancelFunc
 		if recoverySession && len(actors) == 0 {
 			recovering = false
 			recoverySession = false
+			w.awake.permit(false)
 			if w.sharedInputs != nil {
 				w.sharedInputs.refreshCapacity()
 			}
@@ -1481,6 +1483,7 @@ func (w Worker) runAttempts(stop context.Context, stopLocally context.CancelFunc
 			w.Machine.UnavailableRoots = slices.Clone(m.UnavailableRoots)
 			m.SharedHostPressure = pressureProbe.snapshot(w.Machine.SharedHost != nil)
 			w.Machine.SharedHostPressure = m.SharedHostPressure
+			m.AwakeAssertion = w.awake.report()
 			heartbeatStarted := w.Clock.Now()
 			reply, err := w.checkin(observeCtx, Checkin{NASPathReports: w.nasPathReports(), Machine: m, fleetProofIssue: w.fleet.proofIssue(), ephemeralRefusal: refusal, Attempts: reports, Recovering: recovering, Fresh: fresh, PreviousSession: root.state.PreviousSession, ModelReports: modelReports})
 			w.JoiningNetwork.Observe(err)
@@ -1501,6 +1504,8 @@ func (w Worker) runAttempts(stop context.Context, stopLocally context.CancelFunc
 			default:
 			}
 			if err == nil {
+				// A validated check-in enrolls the session, including legacy and dev workers.
+				w.awake.permit(!leaving && !reply.Leave && !recovering && reply.HostMaintenance != "drained" && reply.HostMaintenance != "disabled")
 				if settings := reply.MemoryShadowSettings; settings != nil {
 					shadow.keepGB = settings.KeepGB
 					shadow.reactionGrace = time.Duration(settings.GraceSeconds * float64(time.Second))

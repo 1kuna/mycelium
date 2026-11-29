@@ -472,6 +472,13 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 		if !decode(w, r, &c) {
 			return
 		}
+		// Optional status evidence is outside the strict rolling-upgrade body.
+		c.Machine.AwakeAssertion = nil
+		switch value := r.Header.Get(workerAwakeHeader); value {
+		case "held", "released":
+			held := value == "held"
+			c.Machine.AwakeAssertion = &held
+		}
 		acceptPayloadDiskAllocation(&c, r.Header.Get(payloadDiskAllocationHeader))
 		if value := r.Header.Get(checkinPeriodHeader); value != "" {
 			period, err := time.ParseDuration(value)
@@ -1012,13 +1019,17 @@ func (c Client) callOnce(ctx context.Context, method, path string, in, out any) 
 	return c.queueRequestClient().callOnceShared(ctx, method, path, in, out, "")
 }
 
+const workerAwakeHeader = "X-Myce-Worker-Awake"
+
 func (c Client) callOnceShared(ctx context.Context, method, path string, in, out any, handover string) error {
 	checkin, workerCheckin := in.(Checkin)
 	workerCheckin = workerCheckin && path == "/api/workers/checkin"
 	var payloadDiskUnit uint64
+	var awake *bool
 	if workerCheckin {
 		// The queue's status fields are not part of the strict check-in body.
 		checkin.Machine.EphemeralRefusal = ""
+		awake, checkin.Machine.AwakeAssertion = checkin.Machine.AwakeAssertion, nil
 		checkin, payloadDiskUnit = payloadDiskCheckinWire(checkin)
 		in = checkin
 	}
@@ -1088,6 +1099,13 @@ func (c Client) callOnceShared(ctx context.Context, method, path string, in, out
 		}
 	}
 	if workerCheckin {
+		if awake != nil {
+			value := "released"
+			if *awake {
+				value = "held"
+			}
+			req.Header.Set(workerAwakeHeader, value)
+		}
 		if payloadDiskUnit > 0 {
 			req.Header.Set(payloadDiskAllocationHeader, strconv.FormatUint(payloadDiskUnit, 10))
 		}

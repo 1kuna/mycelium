@@ -236,15 +236,12 @@ func (m *availabilityMonitor) refresh(ctx context.Context, source OwnerSignalSou
 	}
 }
 
-func (m *availabilityMonitor) run(ctx context.Context, source OwnerSignalSource, wake chan<- struct{}) {
+func (m *availabilityMonitor) run(ctx context.Context, source OwnerSignalSource, observe func()) {
 	m.lane.clock = m.policy.clock
 	for {
 		m.refresh(ctx, source)
 		m.snapshot() // stale facts cancel offline work even while a probe is stuck
-		select {
-		case wake <- struct{}{}:
-		default:
-		}
+		observe()
 		timer := time.NewTimer(m.lane.waitDuration())
 		select {
 		case <-ctx.Done():

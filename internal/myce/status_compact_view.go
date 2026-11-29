@@ -46,6 +46,7 @@ type CompactLocal struct {
 	Host  string `json:"host,omitempty"`
 }
 type CompactHypha struct {
+	AwakeAssertion    *bool               `json:"awake_assertion,omitempty"`
 	MemoryShadow      *MemoryShadowReport `json:"memory_shadow,omitempty"`
 	ModelConfigHash   string              `json:"model_config_hash,omitempty"`
 	MemoryContainment *MemoryContainment  `json:"memory_containment,omitempty"`
@@ -155,6 +156,7 @@ func NewCompactStatus(s Snapshot) CompactStatus {
 	for _, m := range s.Machines {
 		h := CompactHypha{ID: m.ID, GPU: m.GPU, FreeMemoryGB: m.FreeMemoryGB, Availability: HyphaAvailability(m), Running: running[m.ID], ModelConfigHash: m.ModelConfigHash, FleetProofIssue: m.FleetProofIssue}
 		if !m.Gone && !m.Suspect {
+			h.AwakeAssertion = m.AwakeAssertion
 			h.Availability += compactMountStatus(m)
 		}
 		h.MemoryContainment = m.MemoryContainment
