@@ -175,23 +175,28 @@ func (w Worker) watchStops(ctx context.Context, events chan<- WorkerEvent) {
 // Its small stop receipt is independent of the actor's mutable state.
 // A stop received before command startup is retained for that exact attempt.
 type processControl struct {
-	availability  *availabilityMonitor
-	mu            sync.Mutex
-	clock         Clock
-	processes     map[attemptKey]*process
-	pendingEvents map[attemptKey]WorkerEvent
-	retired       []teardownMark // Released accelerator attempts' teardown evidence.
-	leaving       bool
-	service       bool            // Installed shutdown must release even non-resumable CPU work.
-	serviceStop   context.Context // A foreground restart releases it the same way.
-	wake          chan struct{}
+	availability    *availabilityMonitor
+	mu              sync.Mutex
+	clock           Clock
+	processes       map[attemptKey]*process
+	pendingEvents   map[attemptKey]WorkerEvent
+	retired         []teardownMark // Released accelerator attempts' teardown evidence.
+	leaving         bool
+	service         bool            // Installed shutdown must release even non-resumable CPU work.
+	serviceStop     context.Context // A foreground restart releases it the same way.
+	wake            chan struct{}
+	ownerPressureAt time.Time
 }
 
 func eventKey(e WorkerEvent) attemptKey { return attemptKey{e.ID, e.Attempt, e.Session} }
 func (c *processControl) apply() {
 	now := c.clock.Now()
+	availability := Availability{Available: true}
+	if c.availability != nil {
+		availability = c.availability.snapshot()
+	}
 	for key, p := range c.processes {
-		if c.availability != nil && !c.availability.snapshot().Available {
+		if !p.controlOwner(now, availability) && !availability.Available {
 			p.cancelStarting()
 			if p.stopAdmission != nil {
 				p.stopAdmission()
@@ -230,6 +235,7 @@ func (c *processControl) apply() {
 		}
 		p.enforceGrace(now)
 	}
+	c.relieveOwnerMemory(now, availability)
 }
 func (c *processControl) set(p *process) {
 	c.mu.Lock()

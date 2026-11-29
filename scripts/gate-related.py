@@ -92,6 +92,7 @@ SUPPLEMENTAL_CONSUMERS['internal/myce/history_persistence.go'] = (
 # Actual check-in admission decisions are exercised by the admission wait tests.
 SUPPLEMENTAL_CONSUMERS['internal/myce/admission_decision.go'] = ('admission_wait_test.go',)
 # The Linux owner probe and its constructor are exercised by the owner-signal tests.
+SUPPLEMENTAL_CONSUMERS['internal/myce/owner_signals_darwin.go'] = ('owner_freeze_test.go',)
 for source in ('owner_signals_linux', 'owner_signals_linux_probe'):
     SUPPLEMENTAL_CONSUMERS[f'internal/myce/{source}.go'] = ('owner_signals_test.go',)
 # The worker runtime also runs through helpers that hide the receiver type.

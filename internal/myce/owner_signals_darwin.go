@@ -7,8 +7,13 @@ package myce
 void myce_owner_signals(double *idle, int *power, int *laptop, int *heat);
 */
 import "C"
-import "context"
-import "mycelium/internal/probeguard"
+import (
+	"context"
+
+	"golang.org/x/sys/unix"
+
+	"mycelium/internal/probeguard"
+)
 
 const NativeOwnerSignals = true
 
@@ -36,5 +41,7 @@ func LocalOwnerSignals(context.Context) OwnerSignals {
 	case 3:
 		s.Heat = "critical"
 	}
+	level, err := unix.SysctlUint32("kern.memorystatus_vm_pressure_level")
+	s.memoryCritical = err == nil && level == 4
 	return s
 }

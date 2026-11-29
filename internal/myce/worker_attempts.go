@@ -473,6 +473,7 @@ func (a *attemptSupervisor) run(ctx context.Context) {
 		report := AttemptReport{Execution: Execution{ID: a.job.ID, Attempt: a.job.Attempt}, Session: a.job.Session, Started: p != nil && p.started()}
 
 		if report.Started {
+			report.OwnerFrozen = p.frozenForOwner()
 			a.mu.Lock()
 			if a.liveness == nil {
 				a.liveness = startAttemptLiveness(ctx, w.Clock, w.Interval, p, s.dir)
@@ -573,7 +574,8 @@ func (a *attemptSupervisor) run(ctx context.Context) {
 			// would requeue before the queue can classify pressure or completion.
 			warmResult := a.job.Spec.warmPieces() && !d.UserCancel
 			warmSave := warmResult && a.job.Spec.Resumable
-			stopWithoutPublication := d.Stop && d.Kill && !scarceYieldStop(s.state.PriorityStop) && !warmResult
+			move := resultReady && s.state.Result.ownerStopReason() != ""
+			stopWithoutPublication := d.Stop && d.Kill && !scarceYieldStop(s.state.PriorityStop) && !warmResult && !move
 			var resultAcknowledged, discarded bool
 			if stopWithoutPublication {
 				if canRelease {
@@ -598,7 +600,7 @@ func (a *attemptSupervisor) run(ctx context.Context) {
 			if err == nil && !floorRefusal && (!stopWithoutPublication || !resultReady) && (a.job.storedFileResults() || resultReady && scarceYieldStop(s.state.Result.PriorityStop)) {
 				w.storageObserver = s.storageObserver
 				if resultReady {
-					if canRelease && !releaseSent && !warmResult {
+					if canRelease && !releaseSent && !warmResult && !move {
 						err = w.ackAttemptRelease(ioCtx, *s.state.Result)
 						releaseSent = err == nil
 						if releaseSent {
@@ -637,7 +639,7 @@ func (a *attemptSupervisor) run(ctx context.Context) {
 							s.fileError = "file publication pending; local results retained"
 							// Warm checkpoints are fenced by exact release. Preserve the
 							// saved result and let this actor retry before releasing.
-							if !warmSave && record.ownsResult(&finished) && finished.ExecutionCause != nil && finished.ExecutionCause.Finalization != nil {
+							if !warmSave && !move && record.ownsResult(&finished) && finished.ExecutionCause != nil && finished.ExecutionCause.Finalization != nil {
 								s.state.Result = &finished
 								if saveErr := s.save(); saveErr != nil {
 									finish(saveErr)
@@ -663,7 +665,7 @@ func (a *attemptSupervisor) run(ctx context.Context) {
 					}
 				}
 			}
-			if !stopWithoutPublication && err == nil && resultReady {
+			if !stopWithoutPublication && err == nil && resultReady && (!move || canRelease) {
 				if !record.ownsResult(s.state.Result) {
 					finish(errors.New("mismatched publication result; custody retained"))
 					return
@@ -1411,7 +1413,7 @@ func (w Worker) runAttempts(stop context.Context, stopLocally context.CancelFunc
 			m.ModelConfigHash = modelConfigHash(w.ModelConfig)
 			m.Capabilities = append(slices.Clone(w.Machine.Capabilities), "logs_none", "shared_inputs_v1", "extension_shared_inputs_v1", "nas_inspection_v1", scarceHostYieldCapability, localFirstProtocol)
 			if runtime.GOOS == "darwin" || runtime.GOOS == "linux" {
-				m.Capabilities = append(m.Capabilities, warmPiecesCapability, warmPiecesExtensionCapability, warmPiecesDependenciesCapability)
+				m.Capabilities = append(m.Capabilities, warmPiecesCapability, warmPiecesExtensionCapability, warmPiecesDependenciesCapability, ownerFreezeCapability)
 			}
 			m.Capabilities = append(m.Capabilities, pooledMemoryCapability)
 			if workerSyntheticMemoryHost || w.devEnvironmentSizing || w.Machine.GPU == "fake" && w.ServiceConfig == nil || runtime.GOOS == "darwin" && w.processMemory != nil && w.processMemory.OwnedFootprint != nil {

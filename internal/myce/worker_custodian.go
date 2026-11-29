@@ -112,6 +112,7 @@ type custodianSnapshot struct {
 	Cgroup         string                `json:"cgroup,omitempty"`
 	At             time.Time             `json:"at"`
 	Started        bool                  `json:"started"`
+	OwnerFrozen    bool                  `json:"owner_frozen,omitempty"`
 	Finished       bool                  `json:"finished"`
 	State          workerState           `json:"state"`
 	Memory         *CurrentHostMemory    `json:"memory,omitempty"`
@@ -125,6 +126,7 @@ func (v custodianSnapshot) belongsTo(id string, a attemptRecord) bool {
 }
 
 type custodianControl struct {
+	OwnerAction  ownerAction         `json:"owner_action,omitempty"`
 	ID           string              `json:"id"`
 	Execution    Execution           `json:"execution"`
 	Session      string              `json:"session"`
@@ -549,6 +551,30 @@ func (g *attemptCustodian) stopLocked(p *process, now time.Time, grace time.Dura
 	}
 }
 
+// The parent may reconnect while the custodian and its stopped payload
+// survive. Read and write desired action through the same exact control record
+// as cancellation. Once a move is requested the matching result owns it.
+func (g *attemptCustodian) setOwnerAction(action ownerAction) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.control.StopAt != nil || g.last.Finished {
+		return false
+	}
+	if g.control.OwnerAction == ownerSave || g.control.OwnerAction == ownerShed {
+		return g.control.OwnerAction == action
+	}
+	if g.controlSaved && g.control.OwnerAction == action || action == ownerThaw && g.control.OwnerAction == ownerThaw {
+		return true
+	}
+	next := g.control
+	next.OwnerAction = action
+	if err := saveWorkerJSON(g.dir, custodianName(g.id, "control"), next); err != nil {
+		return false
+	}
+	g.control, g.controlSaved = next, true
+	return true
+}
+
 func (p *process) started() bool {
 	if p.custodian != nil {
 		return p.custodian.snapshot().Started
@@ -707,6 +733,7 @@ func (w Worker) runCustodian(stop context.Context) error {
 		}
 		if p != nil {
 			v.Started, v.Resources = p.started(), p.resourceSnapshot()
+			v.OwnerFrozen = p.frozenForOwner()
 			v.MemoryShadow = p.shadowMemoryReading()
 			v.Memory = p.currentProcessHostMemory()
 			if p.memory != nil {
@@ -769,6 +796,10 @@ func (w Worker) runCustodian(stop context.Context) error {
 				}
 				if stop.Err() != nil {
 					p.stopService(now, StopGrace)
+				} else if c.StopAt == nil {
+					p.mu.Lock()
+					p.applyOwnerActionLocked(now, c.OwnerAction)
+					p.mu.Unlock()
 				}
 				p.enforceGrace(now)
 				p.refreshEscapers(now)

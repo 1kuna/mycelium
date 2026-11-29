@@ -62,6 +62,9 @@ func frozenCPUCharge(j *Job) int {
 }
 
 func jobCPUCharge(j *Job, m *Machine) int {
+	if j.OwnerFrozen {
+		return 0
+	}
 	charge := frozenCPUCharge(j)
 	if m.SharedHost == nil || j.CPUObservation == nil || !validMemoryValue(j.CPUObservation.PeakCores) {
 		return charge

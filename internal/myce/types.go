@@ -471,6 +471,7 @@ type SpecProjection struct {
 }
 
 type Job struct {
+	OwnerFrozen       bool                   `json:"owner_frozen,omitempty"`
 	Completion        *CompletionState       `json:"completion,omitempty"`
 	WorkerDataCleanup *WorkerDataCleanup     `json:"worker_data_cleanup,omitempty"`
 	AdmissionWait     *AdmissionWaitEvidence `json:"admission_wait,omitempty"`
@@ -878,6 +879,7 @@ type Checkin struct {
 	Running                  *Execution               `json:"running,omitempty"`
 }
 type Reply struct {
+	OwnerFreeze                bool                         `json:"owner_freeze,omitempty"`
 	MemoryShadowSettings       *memoryShadowSettings        `json:"memory_shadow_settings,omitempty"`
 	NativeLaunchProtocol       string                       `json:"native_launch_protocol,omitempty"`
 	DeviceRecoveryProtocol     string                       `json:"device_recovery_protocol,omitempty"`
@@ -938,6 +940,7 @@ type Reply struct {
 // AttemptReport binds heartbeat, progress and Started to an exact execution.
 // Collections have no wire cardinality limit; admission remains in the planner.
 type AttemptReport struct {
+	OwnerFrozen               bool `json:"owner_frozen,omitempty"`
 	memoryShadow              *shadowAttemptReading
 	LocalCheckpointGeneration int64             `json:"local_checkpoint_generation,omitempty"`
 	Resources                 *AttemptResources `json:"resources,omitempty"`

@@ -26,6 +26,12 @@ Use `myce status JOB_ID` and `myce logs JOB_ID` for a real blocker; keep full or
 history status out of loops. Default fleet status is compact current work,
 unhealthy hosts and holds, with one trailing alert count; absence is not proof of completion or loss.
 Job reasons there are last committed facts, not a new placement plan.
+`frozen: owner active` means the exact attempt is still on the personal
+machine with its processes suspended and memory retained. It can resume there
+when the owner steps away. During sustained activity, a resumable attempt saves
+and moves using its existing checkpoint contract. If the attempt cannot save,
+it stays parked unless macOS reports critical memory pressure. A restart for
+that reason is recorded in attempt history.
 Single-job text shows one hold reason and its next action; `--history` adds
 supporting evidence and variants. Priority advice prints only for deadline-class
 jobs. The queue offers native checks and environment preparation before useful

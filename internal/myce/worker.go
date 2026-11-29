@@ -38,6 +38,7 @@ type Worker struct {
 	HostHealthSource     func(context.Context) (HostHealthReading, error)
 	diskBudgetWire       *workerDiskBudgetWire
 	checkpointExpiry     *workerCheckpointExpiry
+	ownerFreezeWire      *atomic.Bool
 	toolReport           *workerToolReport // Serial check-in negotiation, shared by value copies.
 	nasInspection        *workerNASInspection
 	storageObserver      *storageObserver
@@ -204,23 +205,27 @@ type process struct {
 	refreshCustody   func() error
 	custodyAt        time.Time
 
-	machine    string
-	native     *nativeGroup
-	memory     *memoryAttempt // Plain command cgroup; carries live device samples.
-	rssMemory  atomic.Pointer[processResidentSample]
-	mu         sync.Mutex
-	job        Job
-	cmd        *exec.Cmd
-	birth      string // Recorded at launch; never adopt a subsequently reused PID.
-	done       chan workerFinish
-	stopAt     *time.Time
-	stopped    bool
-	polite     bool
-	stopGroup  bool
-	userCancel bool
-	shutdown   bool // Tags delivered service stops, including checkpoint handlers exiting zero.
-	stopGrace  time.Duration
-	killed     bool
+	machine            string
+	native             *nativeGroup
+	memory             *memoryAttempt // Plain command cgroup; carries live device samples.
+	rssMemory          atomic.Pointer[processResidentSample]
+	mu                 sync.Mutex
+	job                Job
+	cmd                *exec.Cmd
+	birth              string // Recorded at launch; never adopt a subsequently reused PID.
+	done               chan workerFinish
+	stopAt             *time.Time
+	stopped            bool
+	polite             bool
+	ownerFreezePending bool
+	ownerActiveSince   time.Time
+	ownerFrozen        bool
+	ownerStop          string
+	stopGroup          bool
+	userCancel         bool
+	shutdown           bool // Tags delivered service stops, including checkpoint handlers exiting zero.
+	stopGrace          time.Duration
+	killed             bool
 	// Injected-clock time of the first stop request: teardown evidence (#595).
 	stopRequested time.Time
 }
@@ -320,7 +325,7 @@ func (p *process) stopLocked(now time.Time, grace time.Duration, kill bool) {
 	if p.stopRequested.IsZero() {
 		p.stopRequested = now
 	}
-	immediateMemoryKill := kill && p.outcome.RSSLimit.pool() != ""
+	immediateMemoryKill := kill && (p.outcome.RSSLimit.pool() != "" || p.ownerStop == ownerPressureStop)
 	if !immediateMemoryKill && (p.stopGroup || p.native != nil && !p.job.Spec.Needs.cpuOnly()) {
 		if kill {
 			grace = p.stopGrace
@@ -340,6 +345,9 @@ func (p *process) stopLocked(now time.Time, grace time.Duration, kill bool) {
 			deadline = *p.stopAt
 		}
 		_ = p.saveStopIntent(&deadline, p.userCancel)
+	}
+	if !kill && !p.resumeOwnerLocked() {
+		return // Keep the stop pending until the owned tree can receive TERM.
 	}
 	if p.native != nil {
 		p.native.stopLocked(now, grace, kill)
@@ -433,7 +441,7 @@ func (p *process) recordSignalLocked(signal syscall.Signal) {
 		name = "KILL"
 	}
 	next := p.outcome
-	next.Signals = append(append([]deliveredSignal(nil), next.Signals...), deliveredSignal{Signal: name, At: at, Shutdown: p.shutdown, BeforeExit: true})
+	next.Signals = append(append([]deliveredSignal(nil), next.Signals...), deliveredSignal{Signal: name, At: at, Shutdown: p.shutdown, OwnerStop: p.ownerStop, BeforeExit: true})
 	if p.saveOutcome != nil && p.saveOutcome(next) == nil {
 		p.outcome = next
 	}
@@ -1493,6 +1501,7 @@ func (w Worker) Run(stop context.Context) error {
 	w.launchCtx = stop
 	w.controlLatency = &workerControlLatency{}
 	w.toolReport = &workerToolReport{}
+	w.ownerFreezeWire = &atomic.Bool{}
 	w.diskBudgetWire = &workerDiskBudgetWire{}
 	w.checkpointExpiry = newWorkerCheckpointExpiry()
 	if w.rootMonitor == nil {

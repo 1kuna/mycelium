@@ -1627,6 +1627,7 @@ func (q *Queue) requeue(j *Job, why string, chargeInfrastructure bool) {
 	j.MemoryEnvelope = nil // Re-resolve variants and live sizing for every retry.
 	j.Session = ""
 	j.StopAt = nil
+	j.OwnerFrozen = false
 	j.StartedAt = nil
 	j.StagingTimings = nil
 	j.LaunchTimings = nil
@@ -1674,6 +1675,7 @@ func (q *Queue) stop(j *Job, why string) {
 	}
 	t := now.Add(StopGrace)
 	j.StopAt = &t
+	j.OwnerFrozen = false
 	j.State = "stopping"
 	j.Reason = why
 }
@@ -1790,7 +1792,7 @@ func (q *Queue) maintainPass(plan, refreshStartReasons bool) {
 		if a := machineAvailability(m); a != nil && a.Available && (a.Mode == "daily" || a.Signals.Laptop) && !hostAvailabilityFresh(m, now) {
 			q.touchMachine(m.ID)
 			a.Available = false
-			a.Reason = "owner signals stale"
+			a.Reason = ownerSignalsStale
 		}
 		q.withdrawUnavailable(m)
 	}
@@ -2211,7 +2213,10 @@ func (q *Queue) complete(r Result, filesVerified bool, checkFailure NativeCheckF
 			}
 			q.recordAttemptMemory(j, r)
 			q.retainAttemptResources(j, r.Resources)
-			j.ReleaseConfirmed = true
+			j.ReleaseConfirmed, j.OwnerFrozen = true, false
+			if j.Reason == ownerFrozenReason || j.Reason == ownerSignalsFrozen {
+				j.Reason = ""
+			}
 			if r.Forced {
 				j.LastStopOutcome = "forced"
 			} else if j.LastStopOutcome == "release pending" {
@@ -2269,7 +2274,10 @@ func (q *Queue) complete(r Result, filesVerified bool, checkFailure NativeCheckF
 	if !r.ReleasePending {
 		settled = q.settleRelease(r, true)
 		if j := q.touchJob(r.ID); j != nil && j.Attempt == r.Attempt && j.Machine == r.Machine && j.Session == r.Session {
-			j.ReleaseConfirmed = true
+			j.ReleaseConfirmed, j.OwnerFrozen = true, false
+			if j.Reason == ownerFrozenReason || j.Reason == ownerSignalsFrozen {
+				j.Reason = ""
+			}
 			if j.LastStopOutcome == "release pending" {
 				j.LastStopOutcome = "released"
 			}
@@ -2492,6 +2500,11 @@ func (q *Queue) complete(r Result, filesVerified bool, checkFailure NativeCheckF
 		q.retry(j, "requeued: "+j.ExecutionCause.String())
 	} else if r.Interrupted && !oomFailure && checkpointStorageInterruption(j.ExecutionCause) {
 		q.requeue(j, "requeued: storage infrastructure interrupted command: "+j.ExecutionCause.String(), false)
+	} else if reason := r.ownerStopReason(); reason != "" && j.State == "running" &&
+		(j.Spec.Resumable && reason == ownerCheckpointStop || !j.Spec.Resumable && reason == ownerPressureStop) {
+		// The sender waits for physical release and publishes the final save
+		// through the existing checkpoint path before sending completion.
+		q.requeue(j, reason, false)
 	} else if r.Interrupted && r.PoliteStop {
 		q.retry(j, "requeued: hypha availability withdrawn")
 	} else if r.Interrupted && r.OperatorStop {
@@ -3185,6 +3198,7 @@ func (q *Queue) reconcileAttemptReport(m *Machine, report *AttemptReport, progre
 				j.State = "running"
 				j.ReleaseConfirmed = false
 				j.StopAt = nil
+				j.OwnerFrozen = false
 				j.Reason = ""
 				j.Progress = report.Progress
 				break
@@ -3215,6 +3229,19 @@ func (q *Queue) reconcileAttemptReport(m *Machine, report *AttemptReport, progre
 	retainInputsStagedAt(j, report.InputsStagedAt)
 	retainStagingTimings(j, report.StagingTimings)
 	retainLaunchTimings(j, report.LaunchTimings)
+	if j.State == "running" && !j.ReleaseConfirmed && slices.Contains(m.Capabilities, ownerFreezeCapability) {
+		j.OwnerFrozen = report.Started && report.OwnerFrozen
+		if j.OwnerFrozen {
+			a := machineAvailability(m)
+			if a != nil && a.Reason == ownerIdleReason || j.Reason == ownerFrozenReason {
+				j.Reason = ownerFrozenReason
+			} else {
+				j.Reason = ownerSignalsFrozen
+			}
+		} else if j.Reason == ownerFrozenReason || j.Reason == ownerSignalsFrozen {
+			j.Reason = ""
+		}
+	}
 	if report.Started && j.State == "running" && !j.ReleaseConfirmed {
 		j.PreemptionPlacement = nil
 	}
@@ -3351,6 +3378,7 @@ func (q *Queue) assign(j *Job, m *Machine, scans ...*placementScan) Job {
 	j.StartCapacityWaiting = false
 	q.closeAdmissionWait(j, "assigned")
 	j.State = "running"
+	j.OwnerFrozen = false
 	j.ExecutionCause, j.CleanupCause = nil, nil
 	j.ExecutionEvidence = nil
 	j.ReleaseConfirmed = false

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"sync"
 	"time"
 )
@@ -17,17 +18,21 @@ const signalMaxAge = 15 * time.Second
 // Power is desktop (no battery), ac, battery, or unknown. Heat is nominal, fair,
 // serious, critical, or unknown. Laptop stays true even if its power read fails.
 type OwnerSignals struct {
-	GPUHeat      string  `json:"gpu_heat,omitempty"`
-	HeatCoverage string  `json:"heat_coverage,omitempty"`
-	IdleSeconds  float64 `json:"idle_seconds"`
-	IdleKnown    bool    `json:"idle_known"`
-	Laptop       bool    `json:"laptop"`
-	Power        string  `json:"power"`
-	Heat         string  `json:"heat"`
+	memoryCritical bool    // Darwin kernel pressure level, consumed locally.
+	GPUHeat        string  `json:"gpu_heat,omitempty"`
+	HeatCoverage   string  `json:"heat_coverage,omitempty"`
+	IdleSeconds    float64 `json:"idle_seconds"`
+	IdleKnown      bool    `json:"idle_known"`
+	Laptop         bool    `json:"laptop"`
+	Power          string  `json:"power"`
+	Heat           string  `json:"heat"`
 }
 type OwnerSignalSource func(context.Context) OwnerSignals
 
 type Availability struct {
+	ownerInput time.Time
+	ownerPause time.Duration
+	safeToSave bool
 	AgeSeconds float64           `json:"age_seconds,omitempty"`
 	Probe      *ProbeObservation `json:"probe,omitempty"`
 	Mode       string            `json:"mode"`
@@ -142,7 +147,7 @@ func (p *availabilityPolicy) evaluate(s OwnerSignals) Availability {
 		return a
 	}
 	if !s.IdleKnown || math.IsNaN(s.IdleSeconds) || math.IsInf(s.IdleSeconds, 0) || s.IdleSeconds < 0 {
-		return wait("owner activity unavailable")
+		return wait(ownerInputUnavailable)
 	}
 	// Input timestamps reveal pauses in this owner's active session. Do not
 	// teach an overnight idle interval as the next within-session pause.
@@ -156,7 +161,8 @@ func (p *availabilityPolicy) evaluate(s OwnerSignals) Availability {
 	}
 	idleWait = max(resolution, time.Duration(p.inputPauses.upper()*float64(time.Second)))
 	if s.IdleSeconds < idleWait.Seconds() || !p.awakeSince.IsZero() && now.Sub(p.awakeSince) < idleWait {
-		return wait("waiting for owner idle recovery")
+		a.ownerInput, a.ownerPause, a.safeToSave = inputAt, idleWait, heatReason == ""
+		return wait(ownerIdleReason)
 	}
 	if heatReason != "" {
 		return wait(heatReason)
@@ -195,7 +201,7 @@ func (m *availabilityMonitor) snapshot() Availability {
 		now := m.policy.clock.Now()
 		if !validMemoryValue(a.AgeSeconds) || now.Before(a.CheckedAt) || now.UnixNano()-a.CheckedAt.UnixNano() >= int64(a.Probe.freshness()) {
 			a.Available = false
-			a.Reason = "owner signals stale"
+			a.Reason = ownerSignalsStale
 		}
 	}
 	if !a.Available {
@@ -221,6 +227,10 @@ func (m *availabilityMonitor) refresh(ctx context.Context, source OwnerSignalSou
 		return source(ctx), ctx.Err()
 	})
 	if completed {
+		// Allow replacement of a fast sample to cross one delivered probe
+		// interval before treating it as missing. A late timer wake by itself
+		// is not evidence of owner input.
+		m.lane.timing.noteReport(m.lane.at)
 		m.policy.probe = m.lane.observation
 		signals := m.lane.value
 		if err != nil {
@@ -345,6 +355,12 @@ func (q *Queue) withdrawUnavailable(m *Machine) {
 			reason := "capacity unavailable"
 			if a := machineAvailability(m); a != nil {
 				reason = a.Reason
+				// New workers own presence control independently of check-ins. Leave
+				// battery and thermal withdrawal in force for unfrozen attempts.
+				if slices.Contains(m.Capabilities, ownerFreezeCapability) &&
+					(a.freezeForOwner() || j.OwnerFrozen) {
+					continue
+				}
 			}
 			q.stop(j, "hypha waiting: "+reason)
 			deadline := q.clock.Now().Add(10 * time.Second)
@@ -386,7 +402,7 @@ func acceptHostAvailability(m *Machine, now time.Time) {
 	} // Legacy worker protocol.
 	if !a.Probe.valid() || !validMemoryValue(a.AgeSeconds) || a.AgeSeconds >= a.Probe.freshness().Seconds() {
 		a.Available = false
-		a.Reason = "owner signals stale"
+		a.Reason = ownerSignalsStale
 		return
 	}
 	a.CheckedAt = now.Add(-time.Duration(a.AgeSeconds * float64(time.Second)))
