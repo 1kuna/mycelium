@@ -166,8 +166,7 @@ func (q *Queue) scopedStatus(w http.ResponseWriter, r *http.Request, options sta
 		jobs = make([]*Job, 0, len(selection.ids))
 		for id := range selection.ids {
 			j := q.s.Jobs[id]
-			value := statusJobValue(j)
-			jobs = append(jobs, &Job{ID: id, State: j.State, Reason: value.Reason, Queued: j.Queued,
+			jobs = append(jobs, &Job{ID: id, State: j.State, Queued: j.Queued,
 				Spec: Spec{Project: j.Spec.Project, Name: j.Spec.Name}})
 		}
 	}

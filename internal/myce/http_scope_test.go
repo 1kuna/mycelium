@@ -124,6 +124,9 @@ func TestScopedQueueCredentialsRouteInventory(t *testing.T) {
 				if w.Code != http.StatusForbidden {
 					t.Fatalf("scoped %s %s got %d, want 403", method, p, w.Code)
 				}
+				if p == "/api/invites/redeem" && w.Header().Get("Cache-Control") != "no-store" {
+					t.Fatal("scoped invite refusal allowed caching")
+				}
 			}
 		})
 	}
@@ -144,6 +147,33 @@ func TestScopedQueueCredentialsProjectAndCapabilities(t *testing.T) {
 	first, second := submit(t, q, a), submit(t, q, b)
 	jobPath := "/api/jobs/" + first.ID
 	foreignPath := "/api/jobs/" + second.ID
+	if err := q.update(func() error {
+		j := q.touchJob(first.ID)
+		j.Reason = "waiting for " + second.ID
+		q.appendJobLedger(j, JobLedgerEntry{Kind: "fixture", Reason: j.Reason})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, route := range []struct {
+		method string
+		path   string
+		body   any
+	}{
+		{http.MethodGet, "/api/status", nil},
+		{http.MethodGet, jobPath, nil},
+		{http.MethodGet, jobPath + "?view=wait", nil},
+		{http.MethodGet, jobPath + "/ledger", nil},
+		{http.MethodPost, "/api/wait", WaitRequest{IDs: []string{first.ID}}},
+	} {
+		var result json.RawMessage
+		if err := read.Call(ctx, route.method, route.path, route.body, &result); err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(result), second.ID) {
+			t.Fatalf("scoped route %s returned another project's job ID", route.path)
+		}
+	}
 	for _, path := range []string{"/api/ping", jobPath, jobPath + "?view=wait", jobPath + "/logs", jobPath + "/ledger"} {
 		if err := read.Call(ctx, http.MethodGet, path, nil, nil); err != nil {
 			t.Fatalf("own-project %s: %v", path, err)

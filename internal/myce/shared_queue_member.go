@@ -667,9 +667,15 @@ func sharedWorkerControl(path string) (proposal, mutation bool) {
 
 func (m *sharedQueueMember) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	owner := fleetQueueAuthorized(r, m.cfg.Token)
+	watching := r.URL.Path == sharedCredentialWatchPath
 	var turn sharedQueueTurn
 	var err error
 	if owner {
+		if watching {
+			w.Header().Set("Cache-Control", "no-store")
+			respond(w, nil, queueScopeForbidden())
+			return
+		}
 		if r.Method == http.MethodGet && r.URL.Path == sharedReplicaPath {
 			m.serveReplica(w, r)
 			return
@@ -683,7 +689,8 @@ func (m *sharedQueueMember) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			respond(w, nil, queueAuthenticationRequired())
 			return
 		}
-		if r.URL.Path == sharedReplicaPath || r.URL.Path == sharedTurnPath {
+		if r.URL.Path == sharedReplicaPath || r.URL.Path == sharedTurnPath ||
+			watching && (r.Method != http.MethodGet || r.Header.Get(sharedProxyHeader) == "") {
 			respond(w, nil, queueScopeForbidden())
 			return
 		}
@@ -731,7 +738,7 @@ func (m *sharedQueueMember) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if turn.owner != m.owner {
-		m.forward(w, r, turn)
+		m.forward(w, r, turn, owner)
 		return
 	}
 	expected := r.Header.Get(sharedProxyHeader)
@@ -752,6 +759,10 @@ func (m *sharedQueueMember) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer l.requests.Done()
+	if watching {
+		l.serveCredentialWatch(w, r, number)
+		return
+	}
 	if r.Method == http.MethodGet && r.URL.Path == sharedTurnPath {
 		// The retired verification protocol can never authorize an effect.
 		respond(w, nil, queueStoppingBecause("retired_turn_protocol"))
@@ -806,17 +817,27 @@ func (m *sharedQueueMember) scopedTurn(ctx context.Context, token string) (share
 	return currentSharedQueueTurn(call, m.scopedRouting)
 }
 
-func (m *sharedQueueMember) forward(w http.ResponseWriter, r *http.Request, turn sharedQueueTurn) {
+func (m *sharedQueueMember) forward(w http.ResponseWriter, r *http.Request, turn sharedQueueTurn, owner bool) {
 	target, err := url.Parse(turn.endpoint)
 	if err != nil || !validSharedEndpoint(turn.endpoint) || turn.endpoint == m.endpoint || r.Header.Get(sharedProxyHeader) != "" {
 		respond(w, nil, queueStoppingBecause("forward_target_invalid"))
 		return
 	}
+	handover := strconv.FormatInt(turn.number, 10)
+	if !owner {
+		var finish func()
+		w, r, finish, err = m.guardScopedForward(w, r, target, handover)
+		if err != nil {
+			respond(w, nil, err)
+			return
+		}
+		defer finish()
+	}
 	proxy := httputil.ReverseProxy{
 		Transport: m.cfg.peerTransport,
 		Rewrite: func(p *httputil.ProxyRequest) {
 			p.SetURL(target)
-			p.Out.Header.Set(sharedProxyHeader, strconv.FormatInt(turn.number, 10))
+			p.Out.Header.Set(sharedProxyHeader, handover)
 		},
 		ErrorHandler: func(w http.ResponseWriter, _ *http.Request, _ error) {
 			respond(w, nil, queueStoppingBecause("forward_failed"))

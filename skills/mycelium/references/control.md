@@ -84,7 +84,9 @@ environment and the existing `status`, `wait`, `cancel` and
 
 - `read` observes that project's job summaries, job detail, ledger, logs
   and waits, reads its retry pins, and fetches files the project holds.
-  Status supports the jobs section and bounded job history pages. Waiting
+  Status supports the jobs section and bounded job history pages. Job
+  detail, waits and ledger entries report lifecycle and results. Use
+  fleet-owner authority for scheduling and placement diagnostics. Waiting
   and fetching under a scoped credential leave completion delivery untouched.
 - `control` cancels by job ID or by project and submission key, pauses,
   and resumes the project's jobs. Also grant `read` for CLI/Python controls

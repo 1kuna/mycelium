@@ -255,7 +255,7 @@ func (s *waitStateIndex) waitFor(ctx context.Context, request WaitRequest, durat
 			return WaitReply{}, err
 		}
 		if changed || duration == 0 {
-			return publicWaitReply(jobs), nil
+			return publicWaitReply(ctx, jobs), nil
 		}
 		select {
 		case <-ctx.Done():
@@ -263,14 +263,19 @@ func (s *waitStateIndex) waitFor(ctx context.Context, request WaitRequest, durat
 		case <-requestScope(ctx).revocation():
 			return WaitReply{}, queueAuthenticationRequired()
 		case <-timer.C:
-			return publicWaitReply(jobs), nil
+			return publicWaitReply(ctx, jobs), nil
 		case <-wake:
 		}
 	}
 }
-func publicWaitReply(jobs []WaitState) WaitReply {
+func publicWaitReply(ctx context.Context, jobs []WaitState) WaitReply {
+	scoped := requestScope(ctx) != nil
 	for i := range jobs {
-		jobs[i].Reason = statusJobValue(&Job{State: jobs[i].State, Reason: jobs[i].Reason}).Reason
+		if scoped {
+			jobs[i].Reason, jobs[i].Finding = "", nil
+		} else {
+			jobs[i].Reason = statusJobValue(&Job{State: jobs[i].State, Reason: jobs[i].Reason}).Reason
+		}
 	}
 	return WaitReply{Jobs: jobs}
 }

@@ -278,7 +278,7 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 			states, _, _, readErr := waitStates.readContext(r.Context(), WaitRequest{IDs: []string{r.PathValue("id")}})
 			err = readErr
 			if err == nil {
-				state := publicWaitReply(states).Jobs[0]
+				state := publicWaitReply(r.Context(), states).Jobs[0]
 				j = &Job{ID: state.ID, State: state.State, Reason: state.Reason}
 				if terminal(j.State) {
 					j, freshness, err = a.Queue.jobSnapshotRead(j.ID, r.Context())
@@ -600,6 +600,7 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 		_, r.Pattern = mux.Handler(r)
 		if r.URL.Path == "/api/invites/redeem" {
 			if _, candidate := scopedBearer(r); candidate && !fleetQueueAuthorized(r, a.Token) {
+				w.Header().Set("Cache-Control", "no-store")
 				_, err := a.authenticateQueueRequest(r, 0)
 				respond(w, nil, err)
 				return

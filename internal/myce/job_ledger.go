@@ -171,6 +171,12 @@ func (q *Queue) JobLedger(id string, after, highWater, limit int, requestContext
 	end = after + count
 	entries := make([]JobLedgerEntry, count)
 	copy(entries, source[:count])
+	if requestScope(requestCtx) != nil {
+		for i, entry := range entries {
+			entries[i] = JobLedgerEntry{Sequence: entry.Sequence, At: entry.At, Attempt: entry.Attempt,
+				ExecutionID: fmt.Sprintf("%s/%d", id, entry.Attempt), Kind: entry.Kind, State: entry.State, Release: entry.Release}
+		}
+	}
 	// Timestamp pointers belong to immutable entries and are copied for callers.
 	for i := range entries {
 		if entries[i].Resize != nil {
