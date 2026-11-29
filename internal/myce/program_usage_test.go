@@ -3,6 +3,7 @@ package myce
 import (
 	"context"
 	"encoding/json"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -25,7 +26,24 @@ func programUsageMemoryProbe() *processMemoryProbe {
 
 func TestProgramUsageRealRunnerLearnsWithoutHardware(t *testing.T) {
 	q, _ := fixture(t)
-	server := httptest.NewServer(API{Queue: q, Token: "throwaway"}.Handler())
+	const worker = "fake-hypha"
+	ready := make(chan struct{}, 1)
+	api := API{Queue: q, Token: "throwaway"}.Handler()
+	server := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
+		api.ServeHTTP(rw, req)
+		if req.URL.Path == "/api/workers/checkin" {
+			q.mu.RLock()
+			m := q.s.Machines[worker]
+			negotiated := m != nil && m.MemoryShadow != nil && m.MemoryShadow.stopForecast
+			q.mu.RUnlock()
+			if negotiated {
+				select {
+				case ready <- struct{}{}:
+				default:
+				}
+			}
+		}
+	}))
 	t.Cleanup(server.Close)
 	e := fakeExtension(t)
 	root, shared := t.TempDir(), t.TempDir()
@@ -44,9 +62,8 @@ printf useful-result > output
 	s.Inputs["script"] = "script"
 	s.Outputs = map[string]string{"output": "results"}
 	s.Run.Env = map[string]string{"MYCE_USAGE_FILE": "payload-must-not-choose-report"}
-	j := submit(t, q, s)
 	ctx, cancel := context.WithCancel(context.Background())
-	w := Worker{EnvironmentLimit: 1 << 30, Client: Client{URL: server.URL, Token: "throwaway"}, Machine: machine("fake-hypha", "fake"), ExtensionRoot: root, JobFileRoot: shared, StateDir: newTestStateRoot(t), Interval: 5 * time.Millisecond, devEnvironmentSizing: true}
+	w := Worker{EnvironmentLimit: 1 << 30, Client: Client{URL: server.URL, Token: "throwaway"}, Machine: machine(worker, "fake"), ExtensionRoot: root, JobFileRoot: shared, StateDir: newTestStateRoot(t), Interval: 5 * time.Millisecond, devEnvironmentSizing: true}
 	w.processMemory = programUsageMemoryProbe()
 	// R5 learns the complete worker footprint, including on a hardware-free
 	// dev worker. The script's self-reported 2 GiB is a separate diagnostic.
@@ -66,9 +83,17 @@ printf useful-result > output
 			t.Error("worker did not exit")
 		}
 	})
+	// The first check-in negotiates the sampled-memory protocol. A job
+	// assigned on that check-in still uses legacy sizing for its attempt.
+	select {
+	case <-ready:
+	case <-time.After(testWaitTimeout):
+		t.Fatal("worker did not report negotiated memory telemetry")
+	}
+	j := submit(t, q, s)
 	await(t, func() bool { return terminal(job(t, q, j.ID).State) })
 	completed := job(t, q, j.ID)
-	if completed.State != "succeeded" || completed.Memory == nil || completed.Memory.RAM.PeakGB < .5 {
+	if completed.State != "succeeded" || completed.Memory == nil || !completed.Memory.RAM.Learned || completed.Memory.RAM.PeakGB < .5 {
 		t.Fatal("real runner did not measure", completed)
 	}
 	if len(completed.MemoryAttempts) != 1 || completed.MemoryAttempts[0].LearningReason != "eligible" {
