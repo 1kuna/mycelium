@@ -58,9 +58,21 @@ func outputResponse(r *http.Request, status int, headers http.Header, body strin
 
 func (s *outputTestTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	var body []byte
+	var bodySize int64
+	var bodyHash string
 	if r.Body != nil {
 		var err error
-		body, err = io.ReadAll(r.Body)
+		switch {
+		case r.URL.Path == "/api/files/preflight":
+			body, err = io.ReadAll(r.Body)
+			bodySize = int64(len(body))
+		case r.Method == "POST" && r.Header.Get("Content-Type") == "application/offset+octet-stream":
+			sum := sha256.New()
+			bodySize, err = io.Copy(sum, r.Body)
+			bodyHash = hex.EncodeToString(sum.Sum(nil))
+		default:
+			bodySize, err = io.Copy(io.Discard, r.Body)
+		}
 		r.Body.Close()
 		if err != nil {
 			return nil, err
@@ -79,7 +91,7 @@ func (s *outputTestTransport) RoundTrip(r *http.Request) (*http.Response, error)
 	}
 	s.active++
 	s.peak = max(s.peak, s.active)
-	end := maxTime(time.Now(), s.linkFree).Add(time.Duration(int64(len(body)) * int64(time.Second) / s.linkBytesPerSecond))
+	end := maxTime(time.Now(), s.linkFree).Add(time.Duration(bodySize * int64(time.Second) / s.linkBytesPerSecond))
 	s.linkFree = end
 	end = end.Add(s.latency)
 	s.mu.Unlock()
@@ -128,8 +140,7 @@ func (s *outputTestTransport) RoundTrip(r *http.Request) (*http.Response, error)
 		if r.Header.Get("Content-Type") != "application/offset+octet-stream" || s.legacy {
 			return outputResponse(r, 201, nil, ""), nil
 		}
-		got := sha256.Sum256(body)
-		if int64(len(body)) != size || hex.EncodeToString(got[:]) != hash {
+		if bodySize != size || bodyHash != hash {
 			return outputResponse(r, 400, nil, "invalid content"), nil
 		}
 		s.blobs[hash], s.offsets[hash] = ref, size
@@ -148,7 +159,7 @@ func (s *outputTestTransport) RoundTrip(r *http.Request) (*http.Response, error)
 		if offset != s.offsets[hash] {
 			return outputResponse(r, 409, nil, "offset conflict"), nil
 		}
-		s.offsets[hash] += int64(len(body))
+		s.offsets[hash] += bodySize
 		if s.offsets[hash] == ref.SizeBytes {
 			s.blobs[hash] = ref
 		}
@@ -164,12 +175,13 @@ func outputFixture(t *testing.T, count int, bytes int64) (Job, FileManifest) {
 		t.Fatal(err)
 	}
 	files := FileManifest{}
+	payload := make([]byte, (bytes+int64(count)-1)/int64(count))
 	for i := range count {
 		size := bytes / int64(count)
 		if int64(i) < bytes%int64(count) {
 			size++
 		}
-		data := make([]byte, size)
+		data := payload[:size]
 		copy(data, fmt.Sprintf("unique-output-%08d", i))
 		name := fmt.Sprintf("out/%04d.bin", i)
 		path := filepath.Join(j.Spec.Run.Workdir, name)
