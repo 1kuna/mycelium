@@ -190,7 +190,9 @@ production stages you cannot submit yet.
   when present, otherwise `hold.next` or `finding.action`. Keep the job and
   its key through capacity, maintenance,
   preparation and recovery waits; a new submission only duplicates the work.
-  Missing fields are unknown. [Holds](references/waiting.md) explains each
+  Missing fields are unknown. For a RAM hold, check the reported owners' deduction
+  and window in [machine status](references/wait-and-status.md).
+  [Holds](references/waiting.md) explains each
   kind; route owner actions with the job ID, attempt and typed reason.
   A shared host's refusal names the worker and the condition blocking it.
   A portability hint names an idle platform with room if you add and qualify a target or variant.

@@ -4,25 +4,16 @@ import (
 	"fmt"
 	"slices"
 	"strings"
-	"time"
 )
 
 const memoryV2Prefix = "v2/"
 const ownersRowPrefix = "owners-v2/"
-const firstOwnersWindow = 24 * time.Hour
 
 // A raise retains both stopping thresholds so a pool that cannot improve on
 // the old attempt can explain the wait and recover if its reach grows.
 type memoryRaise struct {
 	PeakGB     float64
 	ExpectedGB float64
-}
-
-type memoryOwnersHold struct {
-	PeakGB     float64
-	Window     time.Duration
-	BelowSince time.Time
-	LapsedAt   time.Time
 }
 
 type memoryStopSample struct {
@@ -281,104 +272,6 @@ func (e *memoryEvidence) expected(key memoryEvidenceKey, hint, reach float64, kn
 	return p
 }
 
-func ownersKey(m *Machine, pool string) memoryEvidenceKey {
-	return memoryEvidenceKey{Family: identityHash(hostID(m)), Pool: pool}
-}
-
-func (e *memoryEvidence) writeOwners(key memoryEvidenceKey, hold memoryOwnersHold) {
-	e.owners[key] = hold
-	e.write(memoryEvidenceRowKey{kind: "projection", key: key}, hold)
-}
-
-func (h memoryOwnersHold) stopped(now time.Time, s *memoryStopSample) memoryOwnersHold {
-	if h.PeakGB == 0 {
-		if h.Window > 0 && !h.LapsedAt.IsZero() && now.Sub(h.LapsedAt) < h.Window {
-			h.Window *= 2
-		} else {
-			h.Window = firstOwnersWindow
-		}
-	}
-	if s.OwnersPeakGB > h.PeakGB || s.OwnersGB >= h.PeakGB {
-		h.BelowSince = time.Time{}
-	}
-	h.PeakGB = max(h.PeakGB, s.OwnersPeakGB)
-	if s.OwnersGB < h.PeakGB && h.BelowSince.IsZero() {
-		h.BelowSince = now
-	}
-	return h
-}
-
-func (h memoryOwnersHold) observe(now time.Time, owners float64, continuous bool) memoryOwnersHold {
-	if h.PeakGB == 0 {
-		return h
-	}
-	switch {
-	case owners >= h.PeakGB:
-		h.BelowSince = time.Time{}
-	case !continuous || h.BelowSince.IsZero():
-		h.BelowSince = now
-	case now.Sub(h.BelowSince) >= h.Window:
-		h.PeakGB, h.BelowSince, h.LapsedAt = 0, time.Time{}, now
-	}
-	return h
-}
-
-// Hold expiry is driven by complete, ordered worker samples. No gap in
-// observations is counted as time spent below the owners' peak.
-func (q *Queue) observeMemoryOwners(m, old *Machine, received time.Time, period time.Duration) {
-	report := m.MemoryShadow
-	if report == nil || !report.stopForecast || report.sampleAge < 0 || report.sampleAge >= 2*checkinPeriod(period) {
-		return
-	}
-	now := received.Add(-report.sampleAge)
-	m.memoryShadowAt = now
-	for _, p := range report.Pools {
-		if p.Name != "ram" {
-			continue
-		}
-		key := ownersKey(m, p.Name)
-		h := q.currentMemoryEvidence().owners[key]
-		if h.PeakGB == 0 {
-			continue
-		}
-		owners, known := ownersUseUpperBound(m, &p)
-		if !known {
-			continue
-		}
-		continuous := false
-		if old != nil && old.Session == m.Session && old.MemoryShadow != nil {
-			priorAt := old.memoryShadowAt
-			previous, known := ownersUseUpperBound(old, memoryPoolReading(old, p.Name))
-			continuous = now.After(priorAt) && now.Sub(priorAt) < 2*checkinPeriod(period) &&
-				known && previous < h.PeakGB
-		}
-		if next := h.observe(now, owners, continuous); next != h {
-			q.stagedMemoryEvidence().writeOwners(key, next)
-		}
-	}
-}
-
-// Total physical use upper-bounds the owners' share. It can prove use
-// stayed below a peak even while an attempt's footprint is unavailable.
-// Use this only for expiry, never to credit RAM or learn a new peak.
-func ownersUseUpperBound(m *Machine, p *MemoryShadowPool) (float64, bool) {
-	if p == nil {
-		return 0, false
-	}
-	if p.ReachGB != nil && validMemoryValue(p.OwnersGB) {
-		return p.OwnersGB, true
-	}
-	o := m.MemoryObservation
-	if p.FreeGB == nil || !validHostMemoryObservation(o) || !validMemoryValue(p.KeepGB) {
-		return 0, false
-	}
-	raw := *p.FreeGB + p.KeepGB
-	if !validMemoryValue(raw) || raw > o.TotalGB {
-		return 0, false
-	}
-	return max(o.UsedGB, o.TotalGB-raw), true
-}
-
 func memoryPoolReading(m *Machine, pool string) *MemoryShadowPool {
 	if m.MemoryShadow != nil {
 		for i := range m.MemoryShadow.Pools {
@@ -389,24 +282,6 @@ func memoryPoolReading(m *Machine, pool string) *MemoryShadowPool {
 		}
 	}
 	return nil
-}
-
-func (q *Queue) ownersMemory(m *Machine, pool string) (hold, peak float64) {
-	// Older queues persisted card residual forecasts in the RAM hold format.
-	// Card capacity uses the driver free reading and exact attempt commitments.
-	if pool != "ram" {
-		return 0, 0
-	}
-	holds := q.currentMemoryEvidence().owners
-	if len(holds) == 0 {
-		return 0, 0
-	}
-	h := holds[ownersKey(m, pool)]
-	owners := 0.0
-	if p := memoryPoolReading(m, pool); p != nil && p.ReachGB != nil && validMemoryValue(p.OwnersGB) {
-		owners = p.OwnersGB
-	}
-	return max(0, h.PeakGB-owners), h.PeakGB
 }
 
 func (q *Queue) memoryReach(m *Machine, pool string) (reach, ownersPeak float64, known bool) {
@@ -423,7 +298,10 @@ func (q *Queue) memoryReach(m *Machine, pool string) (reach, ownersPeak float64,
 		}
 		known = true
 	}
-	hold, ownersPeak := q.ownersMemory(m, pool)
+	if pool != "ram" {
+		return max(0, reach), 0, known
+	}
+	hold, ownersPeak, _ := q.ramOwnersDeduction(m, reach, 0)
 	return max(0, reach-hold), ownersPeak, known
 }
 

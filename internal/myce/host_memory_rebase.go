@@ -126,7 +126,8 @@ func (q *Queue) observeHostMemoryRebase(m *Machine, received time.Time, gap time
 	// forward, and subsequent within-peak stops still raise its forecast.
 	key := ownersKey(m, "ram")
 	if hold := q.currentMemoryEvidence().owners[key]; hold.PeakGB > 0 && hold.PeakGB != idle.MaxGB {
-		hold.PeakGB, hold.BelowSince = idle.MaxGB, time.Time{}
+		hold = hold.clearProof()
+		hold.PeakGB = idle.MaxGB
 		q.stagedMemoryEvidence().writeOwners(key, hold)
 	}
 }

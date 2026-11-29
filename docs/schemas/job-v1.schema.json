@@ -3512,6 +3512,9 @@
         "owners_peak_gb": {
           "type": "number"
         },
+        "owners_window": {
+          "$ref": "#/$defs/RAMOwnersStatus"
+        },
         "reserved_gb": {
           "type": "number"
         },
@@ -6199,6 +6202,28 @@
         "value",
         "reference_value",
         "margin_of_error"
+      ],
+      "type": "object"
+    },
+    "RAMOwnersStatus": {
+      "properties": {
+        "below_peak_seconds": {
+          "type": "number"
+        },
+        "source": {
+          "type": "string"
+        },
+        "state": {
+          "type": "string"
+        },
+        "window_seconds": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "state",
+        "window_seconds",
+        "below_peak_seconds"
       ],
       "type": "object"
     },

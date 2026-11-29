@@ -192,7 +192,7 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 		old := q.s.Machines[m.ID]
 		m.memoryShadowOrder = healthReportOrder
 		if old != nil && old.Session == m.Session && old.memoryShadowOrder > healthReportOrder {
-			m.MemoryShadow, m.memoryShadowOrder, m.memoryShadowAt = old.MemoryShadow, old.memoryShadowOrder, old.memoryShadowAt
+			m.MemoryShadow, m.memoryShadowOrder, m.ramOwners = old.MemoryShadow, old.memoryShadowOrder, old.ramOwners
 		} else if m.MemoryShadow != nil {
 			defer func() {
 				reply.MemoryShadowSettings = &memoryShadowSettings{KeepGB: q.pooledBaseKeep(&m), GraceSeconds: q.preemptionGrace().Seconds()}
@@ -366,6 +366,12 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 			// ceiling cannot establish continuity at any delivered cadence.
 			rebaseGap = min(q.workerArrivalAllowanceFrom(&m, 2*checkinPeriod(c.period)), fleetProofMaxAge)
 		}
+		ownersAge := 2 * checkinPeriod(c.period)
+		if m.memoryShadowOrder == healthReportOrder {
+			// The preceding delivered cadence accounts for time spent serving
+			// check-ins. An outage cannot qualify itself as a longer cadence.
+			ownersAge = max(ownersAge, min(q.workerArrivalAllowanceFrom(&m, ownersAge), fleetProofMaxAge))
+		}
 		q.acceptContactPeriod(&m, c.period, c.contact)
 		if catalogStale {
 			// Keep installer custody evidence current. A drained worker with the
@@ -385,7 +391,7 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 		body.next("checkin_memory")
 		q.recordExternalMemory(&m)
 		if m.memoryShadowOrder == healthReportOrder {
-			q.observeMemoryOwners(&m, old, memoryReceivedAt, c.period)
+			q.observeMemoryOwners(&m, old, memoryReceivedAt, ownersAge)
 			if rebaseGap > 0 {
 				q.observeHostMemoryRebase(&m, memoryReceivedAt, rebaseGap)
 			}

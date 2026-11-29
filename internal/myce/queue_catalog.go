@@ -112,7 +112,7 @@ func (q *Queue) touchMachine(id string) *Machine {
 func undoMachine(m *Machine) Machine {
 	out := copyObservationValue(reflect.ValueOf(*m)).Interface().(Machine)
 	out.toolInventory = m.toolInventory
-	out.MemoryShadow, out.memoryShadowOrder, out.memoryShadowAt = m.MemoryShadow, m.memoryShadowOrder, m.memoryShadowAt
+	out.MemoryShadow, out.memoryShadowOrder, out.ramOwners = m.MemoryShadow, m.memoryShadowOrder, m.ramOwners
 	if out.HostHealth != nil {
 		out.HostHealth.delivery = m.HostHealth.delivery
 	}

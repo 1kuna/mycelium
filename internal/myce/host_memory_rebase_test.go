@@ -67,7 +67,8 @@ func TestMeasuredHostMemoryRebaseAdoptsFreshPeak(t *testing.T) {
 		t.Fatal(err)
 	}
 	d := status.Workers[0].Machine.HostMemoryDerivation
-	if d.BaselineWindow != "7d" || !strings.Contains(d.Reason, "awaits") || q.currentMemoryEvidence().owners[key] != prior {
+	if d.BaselineWindow != "7d" || !strings.Contains(d.Reason, "awaits") ||
+		q.currentMemoryEvidence().owners[key].PeakGB != prior.PeakGB || q.currentMemoryEvidence().owners[key].Window != prior.Window {
 		t.Fatalf("pending allowance or owners changed early: %+v %+v", d, q.currentMemoryEvidence().owners[key])
 	}
 	if got := rebaseHostCheckin(t, q, m).HostMemoryBudget.GiB; got != 26 {
@@ -83,8 +84,9 @@ func TestMeasuredHostMemoryRebaseAdoptsFreshPeak(t *testing.T) {
 		t.Fatalf("rebase status lost the fresh idle or retained residual evidence: %+v %+v", d, status.ExternalMemory)
 	}
 	reading := m
-	reading.MemoryShadow = &MemoryShadowReport{Pools: []MemoryShadowPool{{Name: "ram", OwnersGB: 4, ReachGB: shadowGB(26)}}}
-	hold, peak := q.ownersMemory(&reading, "ram")
+	reading.MemoryShadow = &MemoryShadowReport{Pools: []MemoryShadowPool{{Name: "ram", OwnersGB: 4, ReachGB: shadowGB(26)}}, stopForecast: true}
+	rebaseHostCheckin(t, q, reading)
+	hold, peak, _ := q.ramOwnersDeduction(q.s.Machines[reading.ID], 26, 0)
 	if hold != 2 || peak != 6 || q.currentMemoryEvidence().owners[key].Window != prior.Window {
 		t.Fatalf("owners hold = %g, peak = %g, retained window = %v", hold, peak, q.currentMemoryEvidence().owners[key].Window)
 	}

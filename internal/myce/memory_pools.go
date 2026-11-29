@@ -579,8 +579,7 @@ func (q *Queue) poolCapacityFailure(j *Job, m *Machine) string {
 	if p := pools.Card; p != nil {
 		reach, known := q.cardMemoryReach(m)
 		if p.Learned && known && (p.ChargeGB > reach || p.RetryFloorGB > 0 && p.RetryFloorGB >= reach) {
-			_, owners := q.ownersMemory(m, "card/"+m.Device)
-			return memoryCapacityReason("card", *p, reach, owners)
+			return memoryCapacityReason("card", *p, reach, 0)
 		}
 		if m.TotalMemoryGB > 0 && j.Spec.Needs.MemoryGB > m.TotalMemoryGB {
 			return fmt.Sprintf("card needs %.3f GiB (typical %.3f GiB); card allowance %.3f GiB", p.ChargeGB, p.TypicalGB, reach)

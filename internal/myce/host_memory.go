@@ -80,12 +80,14 @@ func (q *Queue) refreshHostMemory() {
 		m.HostMemoryInUseGB = reserved
 		// Full charges consume the allowance; only unused growth consumes live RAM.
 		capacity, available, availableKnown, observedAt := q.hostLiveCapacity(m)
-		ownersHold, ownersPeak := q.ownersMemory(m, "ram")
-		room := q.hostMemoryRoom(m, capacity, reserved, growth) - ownersHold
+		room := q.hostMemoryRoom(m, capacity, reserved, growth)
+		ownersHold, ownersPeak, source := q.ramOwnersDeduction(m, room, reserved)
+		room -= ownersHold
 		m.hostReservationDebtGB = max(0, -room)
 		m.FreeHostMemoryGB = max(0, room)
 		ledger.AvailableGB, ledger.CapacityGB, ledger.AllowanceGB = available, capacity, m.EffectiveHostMemoryBudgetGB
 		ledger.OwnersHoldGB, ledger.OwnersPeakGB = ownersHold, ownersPeak
+		ledger.OwnersWindow = q.ramOwnersStatus(m, source)
 		ledger.ObservedAt, ledger.AvailableKnown = observedAt, availableKnown
 		ledger.SignedRoomGB, ledger.DebtGB, ledger.FreeGB = room, m.hostReservationDebtGB, m.FreeHostMemoryGB
 		q.hostMemoryLedgers[m.ID] = ledger
