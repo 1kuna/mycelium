@@ -208,20 +208,20 @@ func TestSharedQueuePostgresRemoteAuthority(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
 	for name, file := range map[string]string{"missing file": "", "wrong file": filepath.Join(t.TempDir(), "absent")} {
-		if _, err := openSharedQueueAuthority(ctx, pg.dsn, file); err == nil {
+		if _, err := openSharedQueueAuthority(ctx, pg.dsn, file, 0); err == nil {
 			t.Fatalf("%s: authority opened without the password", name)
 		}
 	}
 	if err := os.Chmod(pg.passwordFile, 0640); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := openSharedQueueAuthority(ctx, pg.dsn, pg.passwordFile); err == nil || !strings.Contains(err.Error(), "chmod 600") {
+	if _, err := openSharedQueueAuthority(ctx, pg.dsn, pg.passwordFile, 0); err == nil || !strings.Contains(err.Error(), "chmod 600") {
 		t.Fatalf("a group-readable password file was accepted: %v", err)
 	}
 	if err := os.Chmod(pg.passwordFile, 0600); err != nil {
 		t.Fatal(err)
 	}
-	a, err := openSharedQueueAuthority(ctx, pg.dsn, pg.passwordFile)
+	a, err := openSharedQueueAuthority(ctx, pg.dsn, pg.passwordFile, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -238,7 +238,7 @@ func TestSharedQueuePostgresRemoteAuthority(t *testing.T) {
 		t.Fatal(err)
 	}
 	a.db.Close()
-	plain, err := openSharedQueueAuthority(ctx, pg.dsn+" sslmode=disable", pg.passwordFile)
+	plain, err := openSharedQueueAuthority(ctx, pg.dsn+" sslmode=disable", pg.passwordFile, 0)
 	if err != nil {
 		t.Fatalf("plaintext LAN connection: %v", err)
 	}
@@ -246,14 +246,14 @@ func TestSharedQueuePostgresRemoteAuthority(t *testing.T) {
 	pg.stop()
 	pg.options += " -c fsync=off"
 	pg.start()
-	if _, err := openSharedQueueAuthority(ctx, pg.dsn, pg.passwordFile); !errors.Is(err, errSharedPostgresDurability) {
+	if _, err := openSharedQueueAuthority(ctx, pg.dsn, pg.passwordFile, 0); !errors.Is(err, errSharedPostgresDurability) {
 		t.Fatalf("remote authority without fsync = %v", err)
 	}
 }
 
 func (pg *proofPostgres) authority(t *testing.T) *sharedQueueAuthority {
 	t.Helper()
-	a, err := openSharedQueueAuthority(t.Context(), pg.dsn, "")
+	a, err := openSharedQueueAuthority(t.Context(), pg.dsn, "", 0)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -82,7 +83,7 @@ CREATE TABLE IF NOT EXISTS myce_snapshot_chunks_v1 (
 // The password comes only from passwordFile, a private regular file, so it is
 // never in argv, the environment or a log. Without an sslmode in the DSN, pgx
 // uses TLS when the server offers it and plaintext otherwise ("prefer").
-func openSharedQueueAuthority(ctx context.Context, dsn, passwordFile string) (*sharedQueueAuthority, error) {
+func openSharedQueueAuthority(ctx context.Context, dsn, passwordFile string, idleTxTimeout time.Duration) (*sharedQueueAuthority, error) {
 	if sharedQueueDSNHasPassword(dsn) {
 		return nil, errSharedPostgresDSNPassword
 	}
@@ -94,6 +95,13 @@ func openSharedQueueAuthority(ctx context.Context, dsn, passwordFile string) (*s
 		if cfg.Password, err = readSharedQueuePassword(passwordFile); err != nil {
 			return nil, err
 		}
+	}
+	if idleTxTimeout > 0 {
+		// A stopped member cannot run its context cancellation or deferred
+		// rollback. PostgreSQL must release its locks even if the socket
+		// stays open. Apply the member's call budget to idle transactions
+		// on every pooled connection, including during initialization.
+		cfg.RuntimeParams["idle_in_transaction_session_timeout"] = strconv.FormatInt(max(1, idleTxTimeout.Milliseconds()), 10)
 	}
 	db := stdlib.OpenDB(*cfg)
 	a := &sharedQueueAuthority{db: db, commit: (*sql.Tx).Commit}

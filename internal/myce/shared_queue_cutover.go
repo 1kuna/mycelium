@@ -115,7 +115,7 @@ func SharedQueueCutover(ctx context.Context, cfg SharedQueueMigration) (SharedQu
 		out.Files, err = verifySharedFileReferences(ctx, cfg, lock)
 		return out, err
 	}
-	authority, err := openSharedQueueAuthority(ctx, cfg.Postgres, cfg.PostgresPasswordFile)
+	authority, err := openSharedQueueAuthority(ctx, cfg.Postgres, cfg.PostgresPasswordFile, 0)
 	if err != nil {
 		return out, err
 	}
@@ -327,7 +327,7 @@ func SharedQueueRollback(ctx context.Context, cfg SharedQueueMigration) (SharedQ
 				"Never start an older pre-cutover database or backup: it would lose acknowledged shared work", path)
 		}
 	}
-	authority, err := openSharedQueueAuthority(ctx, cfg.Postgres, cfg.PostgresPasswordFile)
+	authority, err := openSharedQueueAuthority(ctx, cfg.Postgres, cfg.PostgresPasswordFile, 0)
 	if err != nil {
 		return out, err
 	}

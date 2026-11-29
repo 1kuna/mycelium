@@ -187,7 +187,8 @@ func OpenSharedQueueMember(ctx context.Context, cfg SharedQueueMemberConfig) (*S
 		return nil, err
 	}
 	initCtx, cancel := context.WithTimeout(ctx, cfg.lease)
-	authority, err := openSharedQueueAuthority(initCtx, cfg.Postgres, cfg.PostgresPasswordFile)
+	authorityTimeout := cfg.lease / 3
+	authority, err := openSharedQueueAuthority(initCtx, cfg.Postgres, cfg.PostgresPasswordFile, authorityTimeout)
 	cancel()
 	if err != nil {
 		lock.Close()
@@ -201,7 +202,7 @@ func OpenSharedQueueMember(ctx context.Context, cfg SharedQueueMemberConfig) (*S
 	}
 	m := &sharedQueueMember{
 		cfg: cfg, authority: authority, replica: replica, lock: lock, owner: ID(), uploads: memorylocker.New(),
-		endpoint: strings.TrimRight(cfg.Endpoint, "/"), timeout: cfg.lease / 3, closeIdle: closeIdle,
+		endpoint: strings.TrimRight(cfg.Endpoint, "/"), timeout: authorityTimeout, closeIdle: closeIdle,
 	}
 	if err := m.bindReplica(ctx); err != nil {
 		m.Close()
