@@ -104,7 +104,21 @@ func runLaunchWorkload(t *testing.T, q *Queue, workers []Machine) []string {
 	advance := func(d time.Duration) {
 		// The replay advances through idle control time. A background writer
 		// holding the mutex would subtract that interval from the loss clock.
-		drainAdmissionWait(t, q)
+		// Allow pending diagnostics to coalesce through their normal cooldown.
+		// Only a running build must finish before moving the clock.
+		b := &q.admissionWaitBuild
+		b.mu.Lock()
+		if b.running {
+			done := b.done
+			b.mu.Unlock()
+			select {
+			case <-done:
+			case <-t.Context().Done():
+				t.Fatal("admission wait build did not finish")
+			}
+		} else {
+			b.mu.Unlock()
+		}
 		clock.Advance(d)
 	}
 	type held struct {
