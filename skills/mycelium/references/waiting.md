@@ -1,9 +1,8 @@
 # Waiting
 
-When `hold.target_limit` is present, its consumer action names the targets
-that restrict placement. Widen them where the software works, or split
-platform-specific steps from portable work. The underlying hold still reports
-what would restore admission on the declared targets.
+When `hold.target_limit` is present, its reason names the targets that restrict
+placement. Follow its consumer action. The underlying hold explains how
+admission resumes on the declared targets.
 
 Detail for "Classes" and "While it runs" in [the guide](../SKILL.md). Read the waiting reason once, then fix your authored needs, input or recipe, or name the next
 owner and action on the existing work record. Unknown telemetry, unconfirmed
