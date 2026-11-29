@@ -103,6 +103,22 @@ func (q *Queue) yieldSharedOwnerPressure() {
 			reasons[hostID(m)] = reason
 		}
 	}
+	for id, p := range q.s.PreparationPlans {
+		owner := q.s.Machines[p.Machine]
+		if p.PreparationMemoryGB <= 0 || p.StartedAt == nil || p.PriorityStop != nil || owner == nil || owner.Session != p.Session {
+			continue
+		}
+		host := hostID(owner)
+		if reason := reasons[host]; reason != "" {
+			now := q.clock.Now()
+			p.StopAt = &now
+			p.PriorityStop = &PriorityPreemption{Cause: sharedHostPressureCause, Demand: "owner/" + host, Victim: p.Demand}
+			q.s.PreparationPlans[id] = p
+			if j := q.s.Jobs[p.Demand]; j != nil && reason == "shared host owner scheduling latency" {
+				q.recordSharedHostLatencyBackoff(j, owner, *p.StartedAt)
+			}
+		}
+	}
 	for _, j := range q.liveJobs() {
 		owner := q.s.Machines[j.Machine]
 		if owner == nil || !shared[hostID(owner)] || j.State != "running" || cancelled(j) || plannedStop(j) {

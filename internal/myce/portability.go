@@ -712,7 +712,7 @@ func WritePortability(dest io.Writer, r PortabilityReport, asJSON bool) error {
 			}
 			fmt.Fprintf(&out, "%s; %s; admission=%s\n", h.Prepared, h.Qualification, h.Admission)
 			if h.SharedHost != nil {
-				fmt.Fprintf(&out, "    shared interactive fallback: reserve=%g GiB; native CPU commands in prepared environments; nice>=10; inspect worker CPU enforcement and pressure status\n", h.SharedHost.InteractiveReserveGB)
+				fmt.Fprintf(&out, "    shared interactive fallback: reserve=%g GiB; native CPU commands with cached or preparable locked environments; nice>=10; inspect worker CPU enforcement and pressure status\n", h.SharedHost.InteractiveReserveGB)
 			}
 			fmt.Fprintf(&out, "    inventory last seen: %s; hardware observed: %s\n", h.LastSeen.Format(time.RFC3339), h.HardwareObservedAt.Format(time.RFC3339))
 			if h.Work != "" {

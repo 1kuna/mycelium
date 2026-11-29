@@ -18,6 +18,8 @@ const defaultWorkerInterval = time.Second
 type HostLaunch struct {
 	NativeStartup    string   `json:"native_startup,omitempty"`
 	NativeResidentGB *float64 `json:"native_resident_gb,omitempty"`
+	// Positive only for a shared-host environment build, which owns its host turn.
+	PreparationMemoryGB float64 `json:"preparation_memory_gb,omitempty"`
 	// Zero preserves legacy preparation sharing with an execution reservation.
 	CPUCores     int                 `json:"cpu_cores,omitempty"`
 	Device       string              `json:"device,omitempty"`
@@ -220,7 +222,7 @@ func (q *Queue) authorizeLaunchWithCustody(ctx context.Context, request workerLa
 			reject("host_launch")
 			return nil
 		}
-		if q.s.HostMaintenance[hostID(q.s.Machines[l.Machine])].SharedHost != nil && l.Kind != "batch" {
+		if q.s.HostMaintenance[hostID(q.s.Machines[l.Machine])].SharedHost != nil && l.Kind != "batch" && l.Kind != "environment" {
 			reject("shared_host_preparation")
 			return nil
 		}
@@ -271,7 +273,16 @@ func (q *Queue) authorizeLaunchWithCustody(ctx context.Context, request workerLa
 			return nil
 		}
 		target := allocationMachine(m, []string{p.Device})
-		if j := q.s.Jobs[p.Demand]; p.Kind == "environment" && j != nil && j.CommandDiscovery != nil {
+		if p.PreparationMemoryGB > 0 || q.s.HostMaintenance[hostID(m)].SharedHost != nil {
+			target = cpuMachineView(m)
+			if p.Kind != "environment" || p.PreparationMemoryGB <= 0 || target.SharedHost == nil ||
+				target.SharedHostReason != "" || p.CPUCores != target.EffectiveCPUCores ||
+				!p.Started && p.PreparationMemoryGB > target.FreeHostMemoryGB ||
+				q.sharedHostPreparationRecipe(target, p).Key == "" {
+				reject("shared_host_preparation")
+				return nil
+			}
+		} else if j := q.s.Jobs[p.Demand]; p.Kind == "environment" && j != nil && j.CommandDiscovery != nil {
 			// Device-less discovery offers from accelerator hosts use the CPU
 			// target that the planner used to derive the recipe key.
 			if m.Devices != nil && p.Device == "" {

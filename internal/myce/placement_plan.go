@@ -225,10 +225,10 @@ func (q *Queue) roomPlanWithBatch(j *Job, m *Machine, batch, releaseBatch bool, 
 		if q.preparationShared(m, j, l) {
 			// The winning execution covers this machine's preparation core.
 			// Hand it back in the projection without stopping the shared build.
-			p.preparationCores = 1
+			p.preparationCores = max(1, l.CPUCores)
 			continue
 		}
-		p.preparationCores = 1
+		p.preparationCores = max(1, l.CPUCores)
 		if l.PriorityStop == nil {
 			if l.Spec == nil || q.comparePriority(*l.Spec, j.Spec) <= 0 {
 				return nil

@@ -565,7 +565,7 @@ func (q *Queue) checkinEnvironmentPlan(m *Machine) []EnvironmentRecipe {
 func (q *Queue) environmentPlan(m *Machine) []EnvironmentRecipe {
 	defer q.bodyPhaseFinish("environment_plan", q.bodyPhaseStart())
 	if q.s.HostMaintenance[hostID(m)].SharedHost != nil {
-		return nil
+		return q.sharedHostEnvironmentPlan(m)
 	}
 	if !q.preparationAvailable(m, false) {
 		return nil
@@ -1173,7 +1173,21 @@ func (c *EnvironmentCache) ensure(ctx context.Context, r EnvironmentRecipe) (ens
 	if c.ready(r.Key) {
 		return nil
 	}
-	releaseBudget, err := c.budget.reserve(ctx, c.Root, 0, 0)
+	shared, _ := ctx.Value(sharedEnvironmentKey{}).(sharedEnvironment)
+	var initialBytes uint64
+	if shared.worker != nil {
+		initialBytes = 1 // Free space must be above the floor before any installer writes.
+		gate, err := c.lock(ctx, "admission", syscall.LOCK_EX)
+		if err != nil {
+			return err
+		}
+		err = c.admit(r.Key, 1, ctx)
+		unlockEnvironment(gate)
+		if err != nil {
+			return err
+		}
+	}
+	releaseBudget, err := c.budget.reserve(ctx, c.Root, initialBytes, 0)
 	if err != nil {
 		return err
 	}
@@ -1231,6 +1245,13 @@ func (c *EnvironmentCache) ensure(ctx context.Context, r EnvironmentRecipe) (ens
 	// interpreter without its -dev package fails there (vLLM on Ubuntu).
 	env = append(env, "UV_PYTHON_PREFERENCE=only-managed")
 	env = append(env, "GOCACHE="+filepath.Join(partial, ".compiler-cache", "go-build"))
+	if shared.worker != nil {
+		tmp := filepath.Join(partial, ".tmp")
+		if e = os.Mkdir(tmp, 0700); e != nil {
+			return e
+		}
+		env = append(env, "TMPDIR="+tmp, "TMP="+tmp, "TEMP="+tmp)
+	}
 	run := c.Run
 	if run == nil {
 		run = c.runBuild
@@ -1446,6 +1467,11 @@ func (c *EnvironmentCache) ensure(ctx context.Context, r EnvironmentRecipe) (ens
 	if err := removeOwnedTreeBelow(c.Root, filepath.Join(partial, ".compiler-cache")); err != nil {
 		return err
 	}
+	if shared.worker != nil {
+		if err := removeOwnedTreeBelow(c.Root, filepath.Join(partial, ".tmp")); err != nil {
+			return err
+		}
+	}
 	// Reserve one filesystem block for ready.json before publishing readiness.
 	var fs syscall.Statfs_t
 	if e = syscall.Statfs(partial, &fs); e != nil {
@@ -1459,6 +1485,13 @@ func (c *EnvironmentCache) ensure(ctx context.Context, r EnvironmentRecipe) (ens
 	defer unlockEnvironment(gate)
 	if e = c.admit(r.Key, size, ctx); e != nil {
 		return e
+	}
+	if shared.worker != nil {
+		release, err := c.budget.reserve(ctx, c.Root, uint64(size), 0)
+		if err != nil {
+			return err
+		}
+		defer release()
 	}
 	if e = syncEnvironmentFiles(partial); e != nil {
 		return e
@@ -1495,24 +1528,41 @@ func (c *EnvironmentCache) cleanupBuild(path string) error {
 	return store.cleanupOrphanCustody(c.Clock, true)
 }
 func (c *EnvironmentCache) runBuild(ctx context.Context, argv []string, dir string, env []string, stdout, stderr io.Writer) error {
+	scope := commandScope{StateDir: dir, Clock: c.Clock, Stderr: stderr}
+	shared, isShared := ctx.Value(sharedEnvironmentKey{}).(sharedEnvironment)
+	var probe func(context.Context, string, ...string) ([]byte, error)
+	if isShared {
+		probe = func(ctx context.Context, name string, args ...string) ([]byte, error) {
+			out := boundedProbeOutput{limit: 4096}
+			err := shared.run(ctx, append([]string{name}, args...), dir, env, &out, scope)
+			if err != nil && stderr != nil {
+				fmt.Fprintf(stderr, "shared host %s version probe failed: %v\n", filepath.Base(name), err)
+			}
+			return out.Bytes(), err
+		}
+	}
 	if len(argv) > 0 && (argv[0] == "uv" || argv[0] == "pixi") {
 		if err := checkLaunchGate(ctx); err != nil {
 			return err
 		}
-		tool, err := c.acquireEnvironmentTool(ctx, argv[0])
+		tool, err := c.acquireEnvironmentTool(ctx, argv[0], probe)
 		if err != nil {
 			return err
 		}
 		argv = append([]string(nil), argv...)
 		argv[0] = tool
 	}
-	return runRecordedCommand(ctx, argv, dir, env, stdout, commandScope{StateDir: dir, Clock: c.Clock, Stderr: stderr}, "build-state.json")
+	if isShared {
+		return shared.run(ctx, argv, dir, env, stdout, scope)
+	}
+	return runRecordedCommand(ctx, argv, dir, env, stdout, scope, "build-state.json")
 }
 
 type environmentRuntime struct {
 	authorize func(context.Context, HostLaunch) error
 	dir       string
 	cache     *EnvironmentCache
+	shared    *Worker
 	prepare   func(context.Context, EnvironmentRecipe) error
 	mu        sync.Mutex
 	reports   map[string]EnvironmentReport
@@ -1566,6 +1616,9 @@ func (rt *environmentRuntime) sync(plan []EnvironmentRecipe, busy bool, keepActi
 			return rt.authorize(ctx, *r.Launch)
 		})
 	}
+	if rt.shared != nil {
+		ctx = context.WithValue(ctx, sharedEnvironmentKey{}, sharedEnvironment{worker: rt.shared, launch: r.Launch})
+	}
 	rt.cancel = cancel
 	rt.done = make(chan struct{})
 	rt.key = r.Key
@@ -1584,7 +1637,15 @@ func (rt *environmentRuntime) sync(plan []EnvironmentRecipe, busy bool, keepActi
 			logStart = st.Size()
 		}
 		var release func()
-		e := checkLaunchGate(ctx)
+		var e error
+		if shared, ok := ctx.Value(sharedEnvironmentKey{}).(sharedEnvironment); ok {
+			e = shared.check(ctx, r)
+		} else if r.Launch != nil && r.Launch.PreparationMemoryGB > 0 {
+			e = errWorkerStartAuthorization
+		}
+		if e == nil {
+			e = checkLaunchGate(ctx)
+		}
 		if e == nil {
 			if r.Preparation != nil {
 				if prepare == nil {

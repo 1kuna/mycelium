@@ -137,18 +137,25 @@ to already running processes. It sets the existing `last_resort` policy; that
 flag cannot be cleared while the profile is active. Profile removal leaves
 placement, budgets, independent exclusions and drain/disable in place.
 
-The profile admits light native CPU commands with already prepared environments,
-including `test` and `ci` jobs (MY-62). All admitted work must fit the measured
+The profile admits light native CPU commands, including `test` and `ci` jobs
+(MY-62). It can prepare a plain command's locked Pixi or uv environment if
+ordinary hosts cannot take the job. All admitted work must fit the measured
 CPU/RAM allowances and interactive reserve, and admission uses measured CPU
 occupancy and owner pressure. The profile refuses the `batch`, `rollout` and
 `eval` classes and owner policy tiers with those names on Linux and macOS,
 even when every ordinary host is full. It withholds accelerator work through the
 existing `kind=gpu` exclusion matching path, including future devices, without
 creating or editing an operator's selector. Explicit selector exclusions remain
-independent. Extension execution, new environment/extension preparation,
-and model loading/copying are withheld on this profile
-until their execution budgets and priority are covered. A job's own shell can
-still compile code: that work inherits its command's priority.
+independent. Extension execution and preparation, and model loading and
+copying, are withheld. Sidecar environments must already be prepared.
+
+A build holds the existing CPU allowance exclusively and is bounded by the
+available RAM admission room. It uses background priority and the ordinary
+worker environment cache, cache limit and free-space floor. The installer
+must already be available to the worker. On Linux the
+builder uses the shared CPU controller and a per-command memory cgroup.
+On macOS it limits supported installer concurrency and stops the owned process
+tree if sampled memory exceeds its allowance.
 
 Commands and native sidecars receive nice >= 10 before their execution gates
 open. macOS additionally applies
@@ -298,9 +305,8 @@ The response can cost one sampling interval plus checkpoint grace, and pressure
 can stop useful progress. PSI's averaged recovery may withhold capacity after
 stalls end. Larger RAM reserves and a smaller CPU allowance reduce interference
 but admit less work; a Linux hard quota also costs throughput while the owner is
-idle. Keep existing operator drains authoritative. Extension execution,
-new environment/extension preparation and models remain withheld; this change
-does not broaden execution eligibility or qualify their pressure handling.
+idle. Keep existing operator drains authoritative. Owner pressure also stops
+an active locked environment build and defers its next attempt until recovery.
 
 ## Qualification and laptop checks
 

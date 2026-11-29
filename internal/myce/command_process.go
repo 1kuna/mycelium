@@ -14,9 +14,10 @@ import (
 )
 
 type commandScope struct {
-	StateDir string
-	Clock    Clock
-	Stderr   io.Writer // nil combines diagnostics with stdout
+	StateDir    string
+	Clock       Clock
+	Stderr      io.Writer       // nil combines diagnostics with stdout
+	beforeStart func(int) error // Runs with the supervisor still behind its gate.
 }
 
 func (s *commandScope) prepare() error {
@@ -100,6 +101,9 @@ func runRecordedCommand(ctx context.Context, argv []string, dir string, env []st
 		return e
 	}
 	e = checkLaunchGate(ctx)
+	if e == nil && scope.beforeStart != nil {
+		e = scope.beforeStart(state.PID)
+	}
 	if e == nil {
 		_, e = writer.Write([]byte("start\n"))
 	}

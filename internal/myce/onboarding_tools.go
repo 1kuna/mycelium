@@ -81,7 +81,7 @@ func bootstrapEnvironmentTools(ctx context.Context, c ServiceConfig, p ToolBoots
 		if suitableEnvironmentTool(ctx, c.Path, r.Name, p.Command) != "" {
 			continue
 		}
-		dir := filepath.Join(c.WorkerHome, ".local", "share", "mycelium", "tools", r.Name+"-"+r.Version+"-"+c.Detection.OS+"-"+c.Detection.Arch)
+		dir := environmentToolDir(c, r)
 		path := filepath.Join(dir, r.Name)
 		if err := checkToolTree(c.WorkerHome, dir); err != nil {
 			return c, err
@@ -135,6 +135,10 @@ func bootstrapEnvironmentTools(ctx context.Context, c ServiceConfig, p ToolBoots
 	c.Path = strings.Join(dirs, string(os.PathListSeparator))
 	return c, nil
 }
+func environmentToolDir(c ServiceConfig, r ToolRelease) string {
+	return filepath.Join(c.WorkerHome, ".local", "share", "mycelium", "tools", r.Name+"-"+r.Version+"-"+c.Detection.OS+"-"+c.Detection.Arch)
+}
+
 func verifiedTool(ctx context.Context, path string, r ToolRelease, command func(context.Context, string, ...string) ([]byte, error)) bool {
 	st, err := os.Lstat(path)
 	if err != nil || !st.Mode().IsRegular() || st.Mode().Perm()&0111 == 0 {
@@ -248,7 +252,7 @@ type EnvironmentToolSource struct {
 	Releases func(string, string) ([]ToolRelease, error)
 }
 
-func (cache *EnvironmentCache) acquireEnvironmentTool(ctx context.Context, name string) (string, error) {
+func (cache *EnvironmentCache) acquireEnvironmentTool(ctx context.Context, name string, sharedProbe func(context.Context, string, ...string) ([]byte, error)) (string, error) {
 	source := EnvironmentToolSource{}
 	if cache.Tools != nil {
 		source = *cache.Tools
@@ -266,6 +270,9 @@ func (cache *EnvironmentCache) acquireEnvironmentTool(ctx context.Context, name 
 		source.Releases = PinnedEnvironmentTools
 	}
 	p := source.Probe
+	if sharedProbe != nil {
+		p.Command = sharedProbe
+	}
 	if path := suitableEnvironmentTool(ctx, os.Getenv("PATH"), name, p.Command); path != "" {
 		return path, nil
 	}
@@ -280,6 +287,16 @@ func (cache *EnvironmentCache) acquireEnvironmentTool(ctx context.Context, name 
 	}
 	for _, r := range releases {
 		if r.Name == name {
+			if sharedProbe != nil {
+				// The user-local tool directory is outside the worker cache budget.
+				// Shared builders reuse operator-installed or previously verified tools.
+				dir := environmentToolDir(c, r)
+				path := filepath.Join(dir, r.Name)
+				if checkToolTree(c.WorkerHome, dir) == nil && verifiedTool(ctx, path, r, p.Command) {
+					return path, nil
+				}
+				return "", fmt.Errorf("shared host environment builder requires an installed %s executable", name)
+			}
 			c, err = bootstrapEnvironmentTools(ctx, c, p, []ToolRelease{r})
 			if err != nil {
 				return "", err

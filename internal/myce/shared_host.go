@@ -27,8 +27,8 @@ func cloneSharedHost(p *SharedHostProfile) *SharedHostProfile {
 	return &copy
 }
 
-// Profile admission is deliberately limited to native CPU commands with already
-// prepared environments. Daemon children do not inherit native process priority.
+// Placement can include a cold locked environment. Launch still requires a
+// prepared cache entry.
 func sharedHostJobFits(j *Job, m *Machine) bool { return sharedHostRefusal(j, m) == "" }
 
 func interactiveExcludedClass(class string) bool {
@@ -65,27 +65,132 @@ func sharedHostRefusal(j *Job, m *Machine) string {
 	}
 	// Admission and launch also receive the physical worker's accelerator
 	// view. CPU payloads use their prepared CPU recipes on either kind of host.
-	if j.Spec.Needs.cpuOnly() {
-		m = cpuMachineView(m)
-	}
-	const unprepared = " not prepared on this shared host; shared hosts never build environments. Run without a managed environment, or let a dedicated host prepare and run it"
+	m = cpuMachineView(m)
 	switch {
 	case !j.Spec.Needs.cpuOnly():
 		return "shared host admits CPU-only work; this job requests an accelerator"
 	case j.Spec.extensionJob():
 		return "shared host admits plain commands only, not extension work"
 	case !environmentReady(j, m):
-		return "environment" + unprepared
+		if r := sharedHostEnvironmentRecipe(j, m); r.Key == "" {
+			return "shared host can only prepare a plain CPU command's locked pixi or uv environment"
+		}
+		if !m.EnvironmentBuilder {
+			return "locked environment is unprepared and this shared host has no environment builder"
+		}
 	}
 	for _, side := range j.Spec.Run.Sidecars {
 		if side.Environment != "" {
 			r, ok := commandEnvironmentRecipe(j, j.SidecarEnvironmentRecipes[side.Name], m)
 			if !ok || !slices.Contains(m.Environments, r.Key) {
-				return "sidecar " + side.Name + " environment" + unprepared
+				return "sidecar " + side.Name + " environment must already be prepared on this shared host"
 			}
 		}
 	}
 	return ""
+}
+
+func sharedHostEnvironmentRecipe(j *Job, m *Machine) EnvironmentRecipe {
+	r := j.EnvironmentRecipes["cpu"]
+	if j.CommandDiscovery != nil {
+		r = commandPreparationRecipe(j, m)
+	}
+	if !sharedEnvironmentRecipeFits(r) {
+		return EnvironmentRecipe{}
+	}
+	return r
+}
+
+func sharedEnvironmentRecipeFits(r EnvironmentRecipe) bool {
+	return r.Key != "" && r.Platform == "cpu" && r.Preparation == nil && r.Binary == "" && r.BinaryRelative == "" &&
+		r.LockFile != "" && (r.Backend == "pixi" || r.Backend == "uv" || r.Backend == "")
+}
+
+// Use live pressure and retry evidence rather than the permanent-capacity
+// projection, which intentionally clears temporary pressure.
+func (q *Queue) sharedHostWaitReason(j *Job, target *Machine) string {
+	m := q.s.Machines[target.ID]
+	if why := q.sharedHostAdmissionRefusal(j, m); why != "" {
+		return why
+	}
+	if why := q.sharedHostBackoffReason(j, m); why != "" {
+		return why
+	}
+	if !environmentReady(j, target) {
+		if why := q.diskHeadroomReason(j, m); why != "" {
+			return why
+		}
+		if q.environmentFailureBlocked(j, target) {
+			if report := q.environmentHold(j, target); report != nil {
+				return report.Detail
+			}
+		}
+	}
+	return ""
+}
+
+// Hold the existing host CPU allowance exclusively while building. The build
+// and payload use separate turns, so their RAM charges cannot overlap.
+func (q *Queue) sharedHostEnvironmentPlan(m *Machine) []EnvironmentRecipe {
+	if m.GPU != "cpu" || m.SharedHost == nil || m.SharedHostReason != "" ||
+		!q.hostLaunchAllowed(m, m.Session) || !m.EnvironmentBuilder || q.preparationStopping(m) ||
+		q.hostPressureReason(m) != "" || q.sharedOwnerPressure(m) != "" {
+		return nil
+	}
+	for _, p := range q.s.PreparationPlans {
+		if owner := q.s.Machines[p.Machine]; !p.Started || owner == nil || hostID(owner) != hostID(m) {
+			continue
+		}
+		if p.Machine == m.ID && p.Session == m.Session && p.Kind == "environment" && p.PreparationMemoryGB > 0 {
+			if r := q.sharedHostPreparationRecipe(m, p); r.Key != "" {
+				r.Launch = &p
+				return []EnvironmentRecipe{r}
+			}
+		}
+		return nil
+	}
+	if m.EffectiveCPUCores <= 0 || !cpuAllocationFits(m, m.EffectiveCPUCores) || m.FreeHostMemoryGB <= 0 {
+		return nil
+	}
+	scan := q.placementScan()
+	j := q.candidate(m, nil, scan)
+	if j == nil || environmentReady(j, m) {
+		return nil
+	}
+	r := sharedHostEnvironmentRecipe(j, m)
+	if r.Key == "" {
+		return nil
+	}
+	for _, other := range scan.machines {
+		if other.SharedHost != nil || q.s.HostMaintenance[hostID(other)].LastResort ||
+			!q.workerIdle(other, j) || !q.placementAllowed(j, other) || !fits(j, other, other.FreeMemoryGB) ||
+			(!environmentReady(j, other) && !q.preparationAvailable(other, false)) {
+			continue
+		}
+		if winner := q.candidate(other, nil, scan); winner != nil && winner.ID == j.ID {
+			return nil
+		}
+	}
+	launch := q.issuePreparationFor(m, "environment", r.Key, j)
+	launch.CPUCores = m.EffectiveCPUCores
+	launch.PreparationMemoryGB = m.FreeHostMemoryGB
+	q.s.PreparationPlans[launch.Attempt] = launch
+	r.Launch = &launch
+	return []EnvironmentRecipe{r}
+}
+
+func (q *Queue) sharedHostPreparationRecipe(m *Machine, p HostLaunch) EnvironmentRecipe {
+	j := q.s.Jobs[p.Demand]
+	if j == nil || j.State != "queued" || j.Pause != nil || p.PriorityStop != nil ||
+		!q.placementDemandAllowed(j, m) || !memorySizingTargetFits(j, m) || environmentReady(j, m) ||
+		q.sharedHostAdmissionRefusal(j, m) != "" || q.hostPressureReason(m) != "" || q.sharedOwnerPressure(m) != "" {
+		return EnvironmentRecipe{}
+	}
+	r := sharedHostEnvironmentRecipe(j, m)
+	if r.Key != p.Key {
+		return EnvironmentRecipe{}
+	}
+	return r
 }
 
 // Only bounded in-memory history is read here. Existing live reserves and static
