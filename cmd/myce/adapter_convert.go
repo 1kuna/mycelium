@@ -300,7 +300,10 @@ func convertAdapterProfile(root, path string, keepTargets bool) (string, string,
 	if p.Class == "experiment" && p.Priority == "" {
 		delete(entry, "class")
 	}
-	if _, ok := entry["needs"]; ok && reflect.DeepEqual(p.Needs, defaultEntryNeeds()) {
+	defaultNeeds := defaultEntryNeeds()
+	legacyDefaultNeeds := defaultNeeds
+	legacyDefaultNeeds.CPUCores, legacyDefaultNeeds.Memory = 1, "auto"
+	if reflect.DeepEqual(p.Needs, defaultNeeds) || reflect.DeepEqual(p.Needs, legacyDefaultNeeds) {
 		delete(entry, "needs")
 	}
 	if reflect.DeepEqual(p.Source, profileSource{Git: "HEAD"}) {

@@ -39,7 +39,7 @@ func init() {
 		free = v
 	}
 	workerDiskProbe = func(string) (DiskReading, error) {
-		return DiskReading{Volume: "synthetic", TotalBytes: 1 << 40, FreeBytes: free}, nil
+		return DiskReading{Volume: "synthetic", TotalBytes: 1 << 40, FreeBytes: free, BlockBytes: 4096}, nil
 	}
 	workerProfileProbe = func() ProfileProbe {
 		return ProfileProbe{Machine: MachineProbe{OS: runtime.GOOS, Arch: runtime.GOARCH, Files: fstest.MapFS{}, Command: func(_ context.Context, name string, _ ...string) ([]byte, error) {
