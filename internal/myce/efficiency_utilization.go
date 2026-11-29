@@ -199,8 +199,8 @@ func (q *Queue) measuredFitBlocker(j *Job, t *Machine, category, kind string) st
 		return ""
 	}
 	c := candidates[0]
-	if t.EffectiveCPUCores > 0 && c.Spec.Needs.cores() > t.FreeCPUCores {
-		return "" // Cores are measured exactly; no counterfactual frees them.
+	if t.EffectiveCPUCores > 0 && jobCPUCharge(c, t) > t.FreeCPUCores {
+		return "" // The memory counterfactual does not free any cores.
 	}
 	l := q.hostMemoryLedgers[t.ID]
 	if l == nil || !l.AvailableKnown {

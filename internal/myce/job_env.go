@@ -34,12 +34,10 @@ var buildUVVariables = strings.Fields("UV_LINK_MODE UV_CONCURRENT_BUILDS UV_CONC
 // itself to every core on the host, oversubscribing it.
 var jobThreadVariables = strings.Fields("OMP_NUM_THREADS MKL_NUM_THREADS OPENBLAS_NUM_THREADS VECLIB_MAXIMUM_THREADS NUMEXPR_NUM_THREADS RAYON_NUM_THREADS GOMAXPROCS")
 
-// jobCPUEnvironment tells a native job its CPU allotment, the cores the host
-// ledger charged it, as MYCE_CPUS, and sizes each thread pool the job left
-// unset to it. A value from run.env or recipe activation wins; only a shared
-// interactive host still lowers one above the allotment. The worker's own
-// thread settings never reach env (jobBaseVariables), so a value present here
-// is the job's.
+// jobCPUEnvironment sets MYCE_CPUS and default thread pools from the declared
+// core count. A value from run.env or recipe activation wins unless a shared
+// interactive host caps it at the declaration. The worker's own thread
+// settings never reach env (jobBaseVariables).
 func jobCPUEnvironment(env map[string]string, p *SharedHostProfile, cores int) {
 	cores = max(1, cores)
 	env["MYCE_CPUS"] = strconv.Itoa(cores)

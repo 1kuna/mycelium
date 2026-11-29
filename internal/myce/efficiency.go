@@ -577,7 +577,7 @@ func (q *Queue) refreshJobEfficiency(j *Job, releases []HostRelease, now time.Ti
 	if m == nil {
 		return
 	}
-	e.Rate = efficiencyRate{Host: hostID(m), Basis: efficiencyBasis(j), ReservedMemoryGB: q.hostJobCharge(j), ReservedCPUCores: float64(j.Spec.Needs.cores()), ReservedDeviceGB: j.Spec.Needs.MemoryGB}
+	e.Rate = efficiencyRate{Host: hostID(m), Basis: efficiencyBasis(j), ReservedMemoryGB: q.hostJobCharge(j), ReservedCPUCores: float64(jobCPUCharge(j, m)), ReservedDeviceGB: j.Spec.Needs.MemoryGB}
 	q.efficiencySample(&e.Rate, j.Machine, jobKey(*j), now)
 }
 
@@ -671,7 +671,7 @@ func (q *Queue) strandedDemand(j *Job) []StrandedDemand {
 			continue
 		}
 		seenHosts[hostID(m)] = true
-		rows = append(rows, StrandedDemand{JobID: j.ID, Project: j.Spec.Project, Host: hostID(m), Platform: machinePlatformLabel(m), Fields: fields, MemoryGB: hostNeed(m, candidate.Spec.Needs.MemoryGB, candidate.Spec.Needs.HostMemoryGB), CPUCores: candidate.Spec.Needs.cores()})
+		rows = append(rows, StrandedDemand{JobID: j.ID, Project: j.Spec.Project, Host: hostID(m), Platform: machinePlatformLabel(m), Fields: fields, MemoryGB: hostNeed(m, candidate.Spec.Needs.MemoryGB, candidate.Spec.Needs.HostMemoryGB), CPUCores: jobCPUCharge(candidate, m)})
 	}
 	slices.SortFunc(rows, func(a, b StrandedDemand) int { return strings.Compare(a.JobID+a.Host, b.JobID+b.Host) })
 	return rows

@@ -369,7 +369,7 @@ func TestEfficiencyReservationUsesLiveAdmissionCharge(t *testing.T) {
 	}
 	s.Needs.Memory = "auto"
 	j := &Job{ID: "work", State: "running", Spec: s, Machine: m.ID, Session: m.Session, Attempt: 1,
-		Memory: &MemoryPools{RAM: memoryPoolEstimate{TypicalGB: 1, ChargeGB: 1}}}
+		Memory: &MemoryPools{RAM: memoryPoolEstimate{TypicalGB: 1, ChargeGB: 1}}, CPUDemand: &JobCPUDemand{ChargeCores: 1}}
 	if err := q.update(func() error {
 		q.putJob(j.ID, j)
 		q.hostMemorySamples = map[string]map[attemptKey]hostMemorySample{m.ID: {jobKey(*j): {at: c.Now(), gb: 2, footprintGB: 2, growthObserved: true}}}
@@ -382,6 +382,9 @@ func TestEfficiencyReservationUsesLiveAdmissionCharge(t *testing.T) {
 	if charge != 2 || j.Efficiency.Rate.ReservedMemoryGB != charge || q.s.Machines[m.ID].HostMemoryInUseGB != charge {
 		t.Fatalf("diagnostics disagree with admission: charge=%g rate=%g host=%g", charge, j.Efficiency.Rate.ReservedMemoryGB, q.s.Machines[m.ID].HostMemoryInUseGB)
 	}
+	if rate, ledger := j.Efficiency.Rate.ReservedCPUCores, q.s.Machines[m.ID].CPUInUseCores; rate != 1 || ledger != 1 {
+		t.Fatalf("CPU diagnostics disagree with one-core admission: rate=%g host=%d", rate, ledger)
+	}
 	c.Advance(time.Second)
 	if err := q.update(func() error { q.refreshHostMemory(); return nil }); err != nil {
 		t.Fatal(err)
@@ -390,6 +393,9 @@ func TestEfficiencyReservationUsesLiveAdmissionCharge(t *testing.T) {
 	q.projectEfficiency(&view)
 	if got := view.Efficiency.Allocations[0].ReservedMemoryGBSeconds; got != charge {
 		t.Fatalf("integrated ceiling instead of admission charge: got %g want %g", got, charge)
+	}
+	if got := view.Efficiency.Allocations[0].ReservedCPUSeconds; got != 1 {
+		t.Fatalf("CPU seconds = %g, want one admitted core for one second", got)
 	}
 }
 

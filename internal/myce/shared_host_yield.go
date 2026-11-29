@@ -55,21 +55,20 @@ func (q *Queue) observeSharedCPU(j *Job, r *AttemptResources) {
 }
 
 func frozenCPUCharge(j *Job) int {
-	cores := j.Spec.Needs.cores()
-	if e := j.CPUDemand; e != nil {
-		cores = max(cores, e.ChargeCores)
+	if e := j.CPUDemand; e != nil && e.ChargeCores > 0 {
+		return e.ChargeCores
 	}
-	return cores
+	return j.Spec.Needs.cores()
 }
 
 func jobCPUCharge(j *Job, m *Machine) int {
-	declared := frozenCPUCharge(j)
+	charge := frozenCPUCharge(j)
 	if m.SharedHost == nil || j.CPUObservation == nil || !validMemoryValue(j.CPUObservation.PeakCores) {
-		return declared
+		return charge
 	}
 	// The existing ledger is in whole logical cores; rounding up avoids
 	// admitting a whole additional core against a fractional occupied core.
-	return max(declared, int(math.Ceil(j.CPUObservation.PeakCores)))
+	return max(charge, int(math.Ceil(j.CPUObservation.PeakCores)))
 }
 
 // Reuse confirmed host-relative health evidence, including swap growth with

@@ -208,9 +208,9 @@ func TestCPUDevGPUlessAndMixedWorkerRunRealCommand(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer d.Close()
-			s := cpuSpec(1, .1)
+			s := cpuSpec(2, .1)
 			s.SubmissionKey = "cpu-dev-" + backend
-			s.Run.Command = []string{"sh", "-c", `test "$MYCE_PLATFORM" = cpu && test "$MYCE_DEVICE" = cpu && test -z "$CUDA_VISIBLE_DEVICES" && test "$ONEAPI_DEVICE_SELECTOR" = "!*:*" && test "$ZE_AFFINITY_MASK" = 2147483647 && test "$ZE_ENABLE_PCI_ID_DEVICE_ORDER" = 1 && test -z "$MYCE_TOKEN"`}
+			s.Run.Command = []string{"sh", "-c", `test "$MYCE_PLATFORM" = cpu && test "$MYCE_DEVICE" = cpu && test -z "$CUDA_VISIBLE_DEVICES" && test "$ONEAPI_DEVICE_SELECTOR" = "!*:*" && test "$ZE_AFFINITY_MASK" = 2147483647 && test "$ZE_ENABLE_PCI_ID_DEVICE_ORDER" = 1 && test -z "$MYCE_TOKEN" && test "$MYCE_CPUS" = 2 && test "$OMP_NUM_THREADS" = 2`}
 			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cancel()
 			j, err := d.Client().SubmitAndWait(ctx, s)
@@ -230,9 +230,30 @@ func TestCPUDevGPUlessAndMixedWorkerRunRealCommand(t *testing.T) {
 					t.Fatal(err)
 				}
 				e := repeat.CPUDemand
-				if repeat.State != "succeeded" || e == nil || e.Learned == nil ||
+				if repeat.State != "succeeded" || e == nil || e.ChargeCores != 2 || e.Learned == nil ||
 					e.Learned.CompleteSamples != 0 || e.Learned.LowerBoundSamples != 1 {
 					t.Fatalf("repeat native macOS CPU evidence = %+v, result %s", e, repeat.State)
+				}
+
+				// macOS only reports lower bounds. Seed a complete comparator
+				// to exercise admission through the actual worker and shell.
+				if err := d.Queue.update(func() error {
+					observation := d.Queue.s.WorkObservations[e.Key]
+					observation.CPU = &CPUDemandEvidence{CompleteSamples: 1, CompleteCores: 0.98, UsageSeconds: 9.8, ElapsedSeconds: 10}
+					observation.Samples = 1
+					d.Queue.putWorkObservation(e.Key, observation)
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+				s.SubmissionKey += "-measured"
+				measured, err := d.Client().SubmitAndWait(ctx, s)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if measured.State != "succeeded" || measured.CPUDemand == nil || measured.CPUDemand.ChargeCores != 1 {
+					t.Fatalf("native command with one-core charge and two threads: state=%s reason=%s evidence=%+v",
+						measured.State, measured.Reason, measured.CPUDemand)
 				}
 			}
 

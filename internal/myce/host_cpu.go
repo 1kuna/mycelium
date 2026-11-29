@@ -232,7 +232,23 @@ func (q *Queue) batchCPUCeilingFits(j *Job, m *Machine, scans ...*placementScan)
 			cache[key] = blocked
 		}
 	}
-	return jobCPUCharge(j, m) <= max(0, m.EffectiveCPUCores-blocked)
+	room := m.EffectiveCPUCores - blocked
+	if room <= 0 {
+		return false
+	}
+	if jobCPUCharge(j, m) <= room {
+		return true
+	}
+	// The declared count can rule out a target only after checking whether
+	// comparable CPU evidence lets it fit. Keep the cheap pass for jobs
+	// already within the ceiling and the normal sizing checks after it.
+	charge := q.cpuDemandFor(j, m)
+	if charge == nil {
+		return false
+	}
+	candidate := *j
+	candidate.CPUDemand = charge
+	return jobCPUCharge(&candidate, m) <= room
 }
 
 // Planning may credit only the exact releases chosen by the existing planner.

@@ -104,7 +104,14 @@ func (q *Queue) cpuDemandFor(j *Job, m *Machine) *JobCPUDemand {
 	if ok && p.Key == *key && p.CPU != nil && !p.Forbidden && p.StaleReason == "" && !p.RecordedAt.After(q.clock.Now()) {
 		cores := max(p.CPU.CompleteCores, p.CPU.LowerBoundCores)
 		if validMemoryValue(cores) && cores <= float64(m.CapabilityProfile.LogicalCPUs) {
-			admission.ChargeCores = max(admission.ChargeCores, int(math.Ceil(cores)))
+			measured := max(1, int(math.Ceil(cores)))
+			// Only a complete average can justify a reduction. A higher lower
+			// bound means that the complete averages do not cover observed use.
+			if p.CPU.CompleteSamples > 0 && p.CPU.CompleteCores >= p.CPU.LowerBoundCores {
+				admission.ChargeCores = measured
+			} else {
+				admission.ChargeCores = max(admission.ChargeCores, measured)
+			}
 			admission.Learned, admission.RecordedAt, admission.Samples = p.CPU, &p.RecordedAt, p.Samples
 		}
 	}
@@ -227,13 +234,15 @@ func cpuBasis(j *Job, cpu *ResourceBasis) {
 		cpu.Learned = &learned
 		cpu.Evidence = e.Samples
 		cpu.Note = fmt.Sprintf("%d complete averages, %d lower-bound observations, %.3fs CPU over %.3fs elapsed", p.CompleteSamples, p.LowerBoundSamples, p.UsageSeconds, p.ElapsedSeconds)
-		if e.ChargeCores > j.Spec.Needs.cores() {
+		declared := j.Spec.Needs.cores()
+		if e.ChargeCores < declared {
+			cpu.Basis = "learned"
+			cpu.Note += fmt.Sprintf(". Admission charged %d of %d declared cores based on complete comparable runs", e.ChargeCores, declared)
+		} else if e.ChargeCores > declared {
 			cpu.Basis = "learned"
 			if p.LowerBoundCores > p.CompleteCores {
 				cpu.Basis = "lower_bound"
 			}
-		} else if p.CompleteSamples > 0 && *cpu.Learned < float64(j.Spec.Needs.CPUCores) {
-			cpu.Note += ". The authored floor still applies"
 		}
 	}
 	if p := e.Observed; p != nil {

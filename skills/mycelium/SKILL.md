@@ -32,7 +32,7 @@ Widen all three:
 - **CPU work:** omit `targets`, and keep the platform `cpu` (the default).
   The job then runs on any OS and architecture its lock and `needs.tools` fit,
   accelerator hosts included.
-  Omit `cpu_cores` when you have no minimum reservation. Use `myce status JOB_ID --json` to see measured comparable CPU demand and the admission charge.
+  Set `cpu_cores` to the threads you want. Mycelium uses comparable measurements for admission and shows the charge in `myce status JOB_ID --json`.
 - **Accelerator work:** accept every backend the code supports, with
   `needs: {platform: any}` or `{platform: {required: [cuda, metal]}}`, and
   read the device from `MYCE_DEVICE` (`cuda:0`, `xpu:0`, `mps`, or `cpu`).

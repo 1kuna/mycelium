@@ -128,21 +128,22 @@ func TestHostBackfillExtensionCheckRespectsRetainedCardCustody(t *testing.T) {
 // the preceding demand clears (#1701).
 
 func TestHostBackfillAccumulatesCoresForXPU(t *testing.T) {
-	t.Run("ordinary stream", func(t *testing.T) { replayXPUCoreBackfill(t, false, 1) })
-	t.Run("CPU maintenance resume", func(t *testing.T) { replayXPUCoreBackfill(t, true, 1) })
-	t.Run("learned charge with maintenance resume", func(t *testing.T) { replayXPUCoreBackfill(t, true, 2) })
+	t.Run("ordinary stream", func(t *testing.T) { replayXPUCoreBackfill(t, false, 1, 1) })
+	t.Run("CPU maintenance resume", func(t *testing.T) { replayXPUCoreBackfill(t, true, 1, 1) })
+	t.Run("learned increase with maintenance resume", func(t *testing.T) { replayXPUCoreBackfill(t, true, 1, 2) })
+	t.Run("learned reduction with maintenance resume", func(t *testing.T) { replayXPUCoreBackfill(t, true, 4, 2) })
 }
 
-func replayXPUCoreBackfill(t *testing.T, withResume bool, reservation int) {
+func replayXPUCoreBackfill(t *testing.T, withResume bool, declared, reservation int) {
 	t.Helper()
 	q, clock, m, _ := gpuHostFixture(t)
 	m.CapabilityProfile.LogicalCPUs = 6
 	m.CPUExtensionFingerprint = "cpu-backfill-fixture"
 	machineCheck(t, q, m)
 
-	small := cpuSpec(1, 0.5)
+	small := cpuSpec(declared, 0.5)
 	small.WallTime = "1h"
-	if reservation > 1 {
+	if reservation != declared {
 		initial := startCPUDemand(t, q, m, small)
 		clock.Advance(10 * time.Second)
 		if err := q.Complete(cpuDemandResult(clock, initial, float64(reservation)*10)); err != nil {

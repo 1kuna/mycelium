@@ -13,9 +13,9 @@ placement restrictions.
 - One-off: `myce run -- CMD` runs an installed command; `--out DIR --output NAME`
   returns its files. `--gpu cuda|xpu|metal` requests an accelerator, and `--mem`
   then means device memory and `--host-mem` host memory. Inline commands
-  use a fresh key unless you pass `--key NAME`. `--cpu N` reserves logical
-  cores; on an installed Linux queue host, CPU admission leaves room for the
-  measured queue, worker and attempt custodian load, which machine status
+  use a fresh key unless you pass `--key NAME`. On an installed Linux queue
+  host, CPU admission leaves room for the measured queue, worker and attempt
+  custodian load, which machine status
   reports as `control_plane_cpu_cores` when sampled. Entries carry project source,
   staged input files and notifier configuration.
 - Job file: `myce submit FILE`, or Python `client.submit(spec)`. Use it for
@@ -185,7 +185,9 @@ prepared once per lock on each worker and reused read-only; see
 with `shasum -a 256 env/pixi.lock env/pixi.toml`. See
 [project lock files](https://github.com/1kuna/mycelium/blob/main/docs/environments.md#project-lock-files).
 
-Every native job is told its share: `MYCE_CPUS`, thread defaults
+Declare the threads you want with `--cpu` or `needs.cpu_cores`. Mycelium charges measured use for comparable CPU runs and uses the declaration when history is unavailable.
+
+Every native job gets its declared core count as `MYCE_CPUS` and thread defaults
 (`OMP_NUM_THREADS`, `MKL_NUM_THREADS`, `OPENBLAS_NUM_THREADS`,
 `VECLIB_MAXIMUM_THREADS`, `NUMEXPR_NUM_THREADS`, `RAYON_NUM_THREADS`,
 `GOMAXPROCS`), and `TMPDIR` plus `MYCE_SCRATCH_DIR` in attempt scratch. A value

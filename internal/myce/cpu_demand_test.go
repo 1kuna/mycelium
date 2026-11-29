@@ -120,13 +120,102 @@ func TestCPUDemandRepeatPlacementAndExactRelease(t *testing.T) {
 	}
 }
 
-func TestCPUDemandCoverageAndFloors(t *testing.T) {
+func TestCPUDemandPacksComparableJobsAndAllowsBurst(t *testing.T) {
+	q, clock, m, s := cpuDemandFixture(t)
+	s.Needs.CPUCores = 4
+	first := startCPUDemand(t, q, m, s)
+	if cpu := jobCPUResources(first); cpu.Basis != "declared" || *cpu.Used != 4 || q.s.Machines[m.ID].FreeCPUCores != 0 {
+		t.Fatalf("CPU status without history = %+v", cpu)
+	}
+	clock.Advance(10 * time.Second)
+	if err := q.Complete(cpuDemandResult(clock, first, 9.8)); err != nil {
+		t.Fatal(err)
+	}
+
+	var running []*Job
+	for i := 0; i < 4; i++ {
+		j := startCPUDemand(t, q, m, s, running...)
+		cpu := jobCPUResources(j)
+		if j.Spec.Needs.CPUCores != 4 || *cpu.Used != 1 || *cpu.Declared != 4 || cpu.Basis != "learned" ||
+			!strings.Contains(cpu.Note, "complete comparable") {
+			t.Fatalf("assignment %d: declared cores=%d, CPU status=%+v", i, j.Spec.Needs.CPUCores, cpu)
+		}
+		running = append(running, j)
+	}
+	if host := q.s.Machines[m.ID]; host.CPUInUseCores != 4 || host.FreeCPUCores != 0 {
+		t.Fatalf("packed host charges %d cores and has %d unreserved", host.CPUInUseCores, host.FreeCPUCores)
+	}
+	for _, row := range q.deviceUsage(cpuMachineView(q.s.Machines[m.ID])) {
+		if row.Fair != 1 {
+			t.Fatalf("packed CPU fairness row = %+v", row)
+		}
+	}
+	server := httptest.NewServer(API{Queue: q, Token: "test"}.Handler())
+	defer server.Close()
+	status, err := (Client{URL: server.URL, Token: "test"}).GetJob(t.Context(), running[0].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cpu := status.Resources[1]; cpu.Dimension != "cpu_cores" || *cpu.Used != 1 || *cpu.Declared != 4 ||
+		cpu.Basis != "learned" || !strings.Contains(cpu.Note, "complete comparable") {
+		t.Fatalf("JSON status does not explain reduced admission: %+v", cpu)
+	}
+
+	waiting := submit(t, q, s)
+	clock.Advance(time.Second)
+	checkin := Checkin{Machine: m, period: time.Second, AttemptProtocol: keyedAttemptProtocol}
+	for _, j := range running {
+		checkin.Attempts = append(checkin.Attempts, AttemptReport{
+			Execution: Execution{ID: j.ID, Attempt: j.Attempt}, Session: j.Session, Started: true,
+		})
+	}
+	burst := cpuDemandResult(clock, running[0], 3).Resources
+	burst.CPUFinalWindow, burst.ElapsedSeconds = false, 1
+	checkin.Attempts[0].Resources = burst
+	reply, err := q.Checkin(checkin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reply.Stop || reply.Kill || assignedJob(reply) != nil {
+		t.Fatalf("unexpected decision at full capacity during burst: %+v", reply)
+	}
+	for _, directive := range reply.Attempts {
+		if directive.Stop || directive.Kill {
+			t.Fatalf("CPU burst stopped an attempt: %+v", directive)
+		}
+	}
+	requireState(t, q, running[0].ID, "running")
+	requireState(t, q, waiting.ID, "queued")
+	if samples := job(t, q, running[0].ID).ResourceAttempts; len(samples) != 1 || *samples[0].Resources.CPU.UsageSeconds != 3 {
+		t.Fatalf("CPU burst was not recorded: %+v", samples)
+	}
+
+	pending := cpuDemandResult(clock, running[0], 3)
+	pending.ReleasePending = true
+	if err := q.Complete(pending); err != nil {
+		t.Fatal(err)
+	}
+	if got := assignedJob(machineCheck(t, q, m, running[1:]...)); got != nil {
+		t.Fatalf("assignment before exact CPU release: %s", got.ID)
+	}
+	release := Result{Execution: pending.Execution, Machine: pending.Machine, Session: pending.Session, ReleaseOnly: true}
+	if err := q.Complete(release); err != nil {
+		t.Fatal(err)
+	}
+	if got := assignedJob(machineCheck(t, q, m, running[1:]...)); got == nil || got.ID != waiting.ID {
+		t.Fatal("exact release did not free the one-core charge")
+	}
+}
+
+func TestCPUDemandCoverageAndCharges(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		change func(*Result)
 		basis  string
+		charge int
 	}{
-		{name: "complete below declaration", change: func(*Result) {}, basis: "complete"},
+		{name: "complete fractional average", change: func(r *Result) { *r.Resources.CPU.UsageSeconds = 10.5 }, basis: "complete", charge: 2},
+		{name: "complete zero average", change: func(r *Result) { *r.Resources.CPU.UsageSeconds = 0 }, basis: "complete", charge: 1},
 		{name: "throttled", change: func(r *Result) {
 			one := uint64(1)
 			r.Resources.CPU.ThrottledPeriods = &one
@@ -183,8 +272,12 @@ func TestCPUDemandCoverageAndFloors(t *testing.T) {
 				t.Fatalf("coverage = %+v", p.CPU)
 			}
 			next := startCPUDemand(t, q, m, s)
-			if frozenCPUCharge(next) != 3 || jobResources(next)[1].Basis != "declared" {
-				t.Fatal("evidence lowered the authored reservation")
+			wantCharge, wantBasis := 3, "declared"
+			if tc.charge > 0 {
+				wantCharge, wantBasis = tc.charge, "learned"
+			}
+			if cpu := jobCPUResources(next); frozenCPUCharge(next) != wantCharge || cpu.Basis != wantBasis {
+				t.Fatalf("CPU status = %+v, want charge %d from %s", cpu, wantCharge, wantBasis)
 			}
 		})
 	}
@@ -252,25 +345,40 @@ func TestCPUDemandCompletionSupportsStrictOlderQueue(t *testing.T) {
 }
 
 func TestCPUDemandSeparatesSharedIntervalFromCompleteAverage(t *testing.T) {
-	q, clock, m, s := cpuDemandFixture(t)
-	j := startCPUDemand(t, q, m, s)
-	clock.Advance(10 * time.Second)
-	if err := q.update(func() error {
-		stored := q.touchJob(j.ID)
-		stored.CPUObservation = &SharedCPUObservation{Attempt: j.Attempt, Machine: j.Machine, Session: j.Session, PeakCores: 4}
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if err := q.Complete(cpuDemandResult(clock, j, 10)); err != nil {
-		t.Fatal(err)
-	}
-	p := q.s.WorkObservations[j.CPUDemand.Key]
-	if p.CPU == nil || p.CPU.CompleteCores != 1 || p.CPU.LowerBoundCores != 4 || p.Samples != 1 {
-		t.Fatalf("complete average and interval lower bound = %+v, samples = %d", p.CPU, p.Samples)
-	}
-	repeat := startCPUDemand(t, q, m, s)
-	if cpu := jobResources(repeat)[1]; *cpu.Used != 4 || cpu.Basis != "lower_bound" || cpu.Evidence != 1 {
-		t.Fatalf("lower-bound status = %+v", cpu)
+	for _, tc := range []struct {
+		name     string
+		peak     float64
+		declared int
+		charge   float64
+		basis    string
+	}{
+		{"raises charge", 4, 1, 4, "lower_bound"},
+		{"prevails over lower complete sample", 2, 4, 4, "declared"},
+		{"complete sample covers lower bound", 0.9, 4, 1, "learned"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			q, clock, m, s := cpuDemandFixture(t)
+			s.Needs.CPUCores = tc.declared
+			j := startCPUDemand(t, q, m, s)
+			clock.Advance(10 * time.Second)
+			if err := q.update(func() error {
+				stored := q.touchJob(j.ID)
+				stored.CPUObservation = &SharedCPUObservation{Attempt: j.Attempt, Machine: j.Machine, Session: j.Session, PeakCores: tc.peak}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := q.Complete(cpuDemandResult(clock, j, 10)); err != nil {
+				t.Fatal(err)
+			}
+			p := q.s.WorkObservations[j.CPUDemand.Key]
+			if p.CPU == nil || p.CPU.CompleteCores != 1 || p.CPU.LowerBoundCores != tc.peak || p.Samples != 1 {
+				t.Fatalf("complete average and interval lower bound = %+v, samples = %d", p.CPU, p.Samples)
+			}
+			repeat := startCPUDemand(t, q, m, s)
+			if cpu := jobCPUResources(repeat); *cpu.Used != tc.charge || cpu.Basis != tc.basis || cpu.Evidence != 1 {
+				t.Fatalf("mixed-evidence status = %+v, want %g cores from %s", cpu, tc.charge, tc.basis)
+			}
+		})
 	}
 }

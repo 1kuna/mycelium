@@ -14,8 +14,9 @@ existing frozen bundle identities intact.
 Every native command and sidecar, on every host, is told what it was given;
 jobs need not set these themselves:
 
-- `MYCE_CPUS`: the job's CPU allotment, the `needs.cpu_cores` the host ledger
-  charged it (at least 1). The worker always sets it.
+- `MYCE_CPUS`: the job's declared thread count from `needs.cpu_cores` (at
+  least 1). The worker always sets it. The queue can use a different count
+  for CPU admission when it has comparable measurements.
 - `OMP_NUM_THREADS`, `MKL_NUM_THREADS`, `OPENBLAS_NUM_THREADS`,
   `VECLIB_MAXIMUM_THREADS`, `NUMEXPR_NUM_THREADS`, `RAYON_NUM_THREADS` and
   `GOMAXPROCS` default to `MYCE_CPUS` (OpenMP and PyTorch, MKL, OpenBLAS, Apple
