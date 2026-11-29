@@ -969,12 +969,12 @@ n = checkpoint.load(0)
 attempt = os.environ["MYCE_ATTEMPT"]
 with StopSignal() as stop:
     print(f"loaded {n}; attempt {attempt}", flush=True)
-    if attempt == "1":
+    if n == 0:
         # A startup log says nothing about saved progress. Tell the test to
         # preempt only after this attempt has a positive checkpoint to reload.
         n += 1
         checkpoint.save(n)
-        print("checkpoint ready for preemption", flush=True)
+        print(f"checkpoint ready for preemption; attempt {attempt}", flush=True)
         while not stop.requested:
             time.sleep(.01)
     while n < 40 and not stop.requested:
@@ -993,7 +993,8 @@ print(f"saved {n}; attempt {attempt}; stop_requested={stop.requested}", flush=Tr
             end = time.monotonic() + 10
             while True:
                 logs = "".join(c["text"] for c in self.client.logs(job["id"]))
-                if "checkpoint ready for preemption" in logs:
+                ready = re.search(r"^checkpoint ready for preemption; attempt ([1-9][0-9]*)$", logs, re.M)
+                if ready:
                     break
                 if time.monotonic() > end:
                     self.fail("resumable job did not announce a positive checkpoint")
@@ -1004,9 +1005,28 @@ print(f"saved {n}; attempt {attempt}; stop_requested={stop.requested}", flush=Tr
             self.assertEqual(self.client.wait(production["id"], timeout=20)["state"], "succeeded")
             result = self.client.wait(job["id"], timeout=20)
             self.assertEqual(result["state"], "succeeded")
-            self.assertGreaterEqual(result["attempt"], 2)
+            stopped_attempt = int(ready[1])
+            resumed_attempt = stopped_attempt + 1
+            self.assertEqual(result["attempt"], resumed_attempt)
             logs = "".join(c["text"] for c in self.client.logs(job["id"]))
-            self.assertRegex(logs, r"loaded [1-9][0-9]*; attempt 2")
+            self.assertRegex(logs, rf"(?m)^saved [1-9][0-9]*; attempt {stopped_attempt}; stop_requested=True$")
+            self.assertRegex(logs, rf"(?m)^loaded [1-9][0-9]*; attempt {resumed_attempt}$")
+            current = self.client.get(job["id"])
+            history = {entry["attempt"]: entry for entry in current["attempt_history"]}
+            released = {(copy["attempt"], copy["machine"], copy["session"])
+                        for copy in current["copies"] if copy.get("release_confirmed")}
+            # A refusal before any job work may spend an attempt number. The
+            # checkpointed payload must still reload on the immediate successor.
+            for attempt in range(1, stopped_attempt):
+                previous = history[attempt]
+                self.assertTrue(previous.get("admission_requeue"), previous)
+                proof = previous["execution_evidence"]
+                self.assertEqual(proof["attempt"], attempt)
+                for phase in ("main", "sidecars", "environment_preparation"):
+                    self.assertEqual(proof[phase], "not_started", previous)
+                self.assertIn((attempt, previous["machine"], previous["session"]), released)
+            stopped = history[stopped_attempt]
+            self.assertIn((stopped_attempt, stopped["machine"], stopped["session"]), released)
         except (AssertionError, TimeoutError, APIError) as error:
             # Read the durable history before the dev fixture tears down.
             evidence = Client(self.client.url, "dev-token", timeout=2)
@@ -1019,6 +1039,10 @@ print(f"saved {n}; attempt {attempt}; stop_requested={stop.requested}", flush=Tr
                         "state", "attempt", "losses", "reason", "copies", "attempt_history"
                     ) if key in current}
                     ledger = evidence.ledger(submitted["id"], limit=64)
+                    for entry in ledger["entries"]:
+                        entry.pop("placement", None)
+                    for outcome in summary.get("attempt_history", []):
+                        outcome.pop("placement", None)
                     chunks = list(evidence.logs(submitted["id"]))
                     error.add_note(f"{label} {submitted['id']}: {summary}\n"
                                    f"ledger: {ledger}\n"
