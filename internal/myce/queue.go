@@ -2895,8 +2895,7 @@ type Log struct {
 func (q *Queue) Logs(id string, after int64, requestContexts ...context.Context) ([]Log, error) {
 	requestCtx := requestContext(requestContexts)
 
-	requestUnlock1 := requestLock(requestCtx, &q.mu)
-	defer requestUnlock1()
+	unlock := requestReadLock(requestCtx, &q.mu)
 	if q.s.Jobs[id] == nil {
 		jobs := []*Job{}
 		for _, j := range q.s.Jobs {
@@ -2904,14 +2903,28 @@ func (q *Queue) Logs(id string, after int64, requestContexts ...context.Context)
 		}
 		j, err := FindJob(jobs, id)
 		if err != nil {
+			unlock()
 			return nil, err
 		}
 		id = j.ID
 	}
-	if q.s.Jobs[id].Spec.Logs == "none" {
+	job := q.s.Jobs[id]
+	if job.Spec.Logs == "none" {
+		unlock()
 		return []Log{}, nil
 	}
-	rows, err := q.db.Query("SELECT seq,attempt,text FROM logs WHERE job=? AND seq>? ORDER BY seq LIMIT 256", id, after)
+	text := job.EnvironmentFailureLog
+	unlock()
+
+	// The existing read-only WAL connection leaves the writer available
+	// while reading log payloads. Keep the page and any synthetic sequence
+	// in the same SQLite read snapshot.
+	tx, err := q.usageReader.BeginTx(requestCtx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	rows, err := tx.QueryContext(requestCtx, "SELECT seq,attempt,text FROM logs WHERE job=? AND seq>? ORDER BY seq LIMIT 256", id, after)
 	if err != nil {
 		return nil, err
 	}
@@ -2927,9 +2940,9 @@ func (q *Queue) Logs(id string, after int64, requestContexts ...context.Context)
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	if text := q.s.Jobs[id].EnvironmentFailureLog; text != "" && len(out) < 256 {
+	if text != "" && len(out) < 256 {
 		var seq int64
-		if err := q.db.QueryRow("SELECT COALESCE(MAX(seq),0)+1 FROM logs WHERE job=?", id).Scan(&seq); err != nil {
+		if err := tx.QueryRowContext(requestCtx, "SELECT COALESCE(MAX(seq),0)+1 FROM logs WHERE job=?", id).Scan(&seq); err != nil {
 			return nil, err
 		}
 		if seq > after {
