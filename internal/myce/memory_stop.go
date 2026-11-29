@@ -10,9 +10,9 @@ const memoryStopHeader = "X-Myce-Memory-Stop"
 const memoryStopProtocol = "memory-stop-v1"
 const memoryStopSampleAgeHeader = "X-Myce-Memory-Stop-Sample-Age"
 
-// Unified CUDA needs a qualified attribution rule before R4 can split
-// available RAM changes into attempts and other owners (probe 0b-1).
-const unifiedStopAttributionQualified = false
+// MY-60 probe 0b-1 (#2204) qualified the unified CUDA footprint across
+// device, pinned, managed, malloc and shared CUDA IPC allocations.
+const unifiedStopAttributionQualified = true
 
 func usesAttemptStopForecast(m *Machine, pool string) bool {
 	return m.MemoryShadow != nil && m.MemoryShadow.stopForecast &&

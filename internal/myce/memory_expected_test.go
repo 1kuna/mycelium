@@ -150,6 +150,42 @@ func TestMemoryExpectedWindowAnd2086(t *testing.T) {
 	}
 }
 
+func TestMemoryExpectedQualifiedUnifiedCUDA(t *testing.T) {
+	q, clock := fixture(t)
+	m := sharedUnifiedMachine()
+	m.HostMemoryBudgetGB = 96
+	m.Capabilities = append(m.Capabilities, pooledMemoryCapability, sampledMemoryCapability)
+	pool := r5RAM(96, 96)
+	r5Check(t, q, m, pool)
+	s := sharedSpec("experiment", 8)
+	first := submit(t, q, s)
+	a := r5Start(t, q, r5Check(t, q, m, pool), first.ID)
+	if a.Memory == nil || !a.Memory.RAM.Learned || a.Memory.RAM.ChargeGB != 9 || a.Memory.Card != nil {
+		t.Fatalf("first unified assignment should seed one RAM pool from both hints: %+v", a.Memory)
+	}
+	r := result(a, true)
+	r.MemoryPeak = &AttemptMemoryPeak{
+		HostGB: shadowGB(.5), DeviceGB: shadowGB(3), CombinedHostGB: shadowGB(10),
+		Learned: &memoryRunPeaks{RAM: memoryRunPool{PeakGB: 3.5, Complete: true}},
+	}
+	if err := q.Complete(r); err != nil {
+		t.Fatal(err)
+	}
+	clock.Advance(time.Second)
+	second := submit(t, q, s)
+	b := r5Start(t, q, r5Check(t, q, m, pool), second.ID)
+	if ram := b.Memory.RAM; ram.ChargeGB != 3.5 || ram.Evidence.Level != "exact" || ram.Evidence.Runs != 1 {
+		t.Fatalf("next assignment should use the clean combined footprint: %+v", ram)
+	}
+	m.MemoryShadow = &MemoryShadowReport{stopForecast: true}
+	if !usesAttemptStopForecast(&m, "ram") {
+		t.Fatal("qualified unified RAM did not use the per-attempt queue forecast")
+	}
+	if got := ramStopKeep(&m, "linux"); got != 0 {
+		t.Fatalf("attribution enabled an immediate stop term without a timing record: %g", got)
+	}
+}
+
 func TestMemoryExpectedReachAndKernelKill(t *testing.T) {
 	q, clock := fixture(t)
 	m := r5Machine(96)
