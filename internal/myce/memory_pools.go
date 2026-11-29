@@ -252,8 +252,8 @@ func (q *Queue) resolvePooledSize(j *Job, m *Machine) pooledCandidateSize {
 	return size
 }
 
-// Unified CUDA keeps its current sizing path while attribution probe 0b-1
-// is outstanding. This is also the source of its old retry floor.
+// Preserve legacy sizing and its retry floor for assignments without
+// negotiated memory v2 sampling.
 func (q *Queue) legacyRAMSize(j *Job, m *Machine, e *memoryEvidence, key memoryEvidenceKey, hint float64) memoryPoolEstimate {
 	p := e.estimate(key, hint, e.confidence())
 	if !j.Spec.Needs.cpuOnly() && p.Alone {
