@@ -754,49 +754,51 @@ type Machine struct {
 	HostMemoryInUseGB           float64               `json:"host_memory_in_use_gb,omitempty"`           // Deprecated in status (host_memory.charged_gb).
 	modelReservationDebtGB      float64               // Reservation deficit hidden by clamping scheduler free GPU memory to zero.
 	hostReservationDebtGB       float64               // Same deficit for the shared host allowance.
-	MemoryContainment           *MemoryContainment    `json:"memory_containment,omitempty"`
-	MemoryEnforcement           string                `json:"memory_enforcement,omitempty"`
-	HostMemoryBudgetGB          float64               `json:"host_memory_budget_gb,omitempty"`
-	MemoryCeilingSlackGB        float64               `json:"memory_ceiling_slack_gb,omitempty"`
-	DockerCleanup               retiredField          `json:"docker_cleanup,omitzero"` // Previous release only (MY-49).
-	Disabled                    string                `json:"disabled,omitempty"`      // Status-only queue maintenance projection.
-	LastResort                  bool                  `json:"last_resort,omitempty"`   // Status-only queue placement policy.
-	HostID                      string                `json:"host_id,omitempty"`
-	HostAvailableMemoryGB       float64               `json:"host_available_memory_gb"`      // Check-in reading; deprecated in status (host_memory).
-	FreeHostMemoryGB            float64               `json:"free_host_memory_gb,omitempty"` // Deprecated in status (host_memory.room_gb).
-	HostMemoryMeasured          bool                  `json:"host_memory_measured,omitempty"`
-	HostMemoryError             string                `json:"host_memory_error,omitempty"`
-	UnifiedMemory               bool                  `json:"unified_memory,omitempty"`
-	MemoryUsedGB                float64               `json:"memory_used_gb,omitempty"` // Worker-reported accelerator use; status omits it (total − free).
-	TotalMemoryGB               float64               `json:"total_memory_gb"`
-	ReservedMemoryGB            float64               `json:"reserved_memory_gb,omitempty"`
-	Device                      string                `json:"device,omitempty"`
-	EnvironmentBuilder          bool                  `json:"environment_builder,omitempty"`
-	EnvironmentReports          []EnvironmentReport   `json:"environment_reports,omitempty"`
-	EnvironmentBuildSeconds     map[string]float64    `json:"environment_build_seconds,omitempty"`
-	EnvironmentBytes            map[string]uint64     `json:"environment_bytes,omitempty" jsonschema:"description=Allocated bytes of each ready environment at the end of its build; uncached builds of the same key charge the environment volume."`
-	ModelCopySeconds            map[string]float64    `json:"model_copy_seconds,omitempty"`
-	CopyReports                 []CopyReport          `json:"copy_reports,omitempty"`
-	CopyBytesPerSecond          float64               `json:"copy_bytes_per_second,omitempty"`
-	ApprovedModels              retiredField          `json:"approved_models,omitzero"`
-	CachedModels                []string              `json:"cached_models,omitempty"`
-	CacheFreeBytes              int64                 `json:"cache_free_bytes"`
-	CacheError                  string                `json:"cache_error,omitempty"`
-	MemoryError                 string                `json:"memory_error,omitempty"`
-	MemoryMeasured              bool                  `json:"memory_measured,omitempty"`
-	ModelConfigHash             string                `json:"model_config_hash,omitempty"`
-	ModelURL                    string                `json:"model_url,omitempty"`
-	UnavailableRoots            []UnavailableRoot     `json:"unavailable_roots,omitempty"`
-	CheckpointUnavailable       bool                  `json:"checkpoint_unavailable,omitempty"`
-	ID                          string                `json:"id"`
-	Session                     string                `json:"session"`
-	GPU                         string                `json:"gpu"`
-	FreeMemoryGB                float64               `json:"free_memory_gb"`
-	Models                      []string              `json:"models,omitempty"`
-	Environments                []string              `json:"environments,omitempty"`
-	LastSeen                    time.Time             `json:"last_seen"`
-	Leaving                     bool                  `json:"leaving,omitempty"`
-	Gone                        bool                  `json:"gone,omitempty"`
+	hostMemoryIdleBurstGB       float64
+	hostMemoryAllowanceActive   bool
+	MemoryContainment           *MemoryContainment  `json:"memory_containment,omitempty"`
+	MemoryEnforcement           string              `json:"memory_enforcement,omitempty"`
+	HostMemoryBudgetGB          float64             `json:"host_memory_budget_gb,omitempty"`
+	MemoryCeilingSlackGB        float64             `json:"memory_ceiling_slack_gb,omitempty"`
+	DockerCleanup               retiredField        `json:"docker_cleanup,omitzero"` // Previous release only (MY-49).
+	Disabled                    string              `json:"disabled,omitempty"`      // Status-only queue maintenance projection.
+	LastResort                  bool                `json:"last_resort,omitempty"`   // Status-only queue placement policy.
+	HostID                      string              `json:"host_id,omitempty"`
+	HostAvailableMemoryGB       float64             `json:"host_available_memory_gb"`      // Check-in reading; deprecated in status (host_memory).
+	FreeHostMemoryGB            float64             `json:"free_host_memory_gb,omitempty"` // Deprecated in status (host_memory.room_gb).
+	HostMemoryMeasured          bool                `json:"host_memory_measured,omitempty"`
+	HostMemoryError             string              `json:"host_memory_error,omitempty"`
+	UnifiedMemory               bool                `json:"unified_memory,omitempty"`
+	MemoryUsedGB                float64             `json:"memory_used_gb,omitempty"` // Worker-reported accelerator use; status omits it (total − free).
+	TotalMemoryGB               float64             `json:"total_memory_gb"`
+	ReservedMemoryGB            float64             `json:"reserved_memory_gb,omitempty"`
+	Device                      string              `json:"device,omitempty"`
+	EnvironmentBuilder          bool                `json:"environment_builder,omitempty"`
+	EnvironmentReports          []EnvironmentReport `json:"environment_reports,omitempty"`
+	EnvironmentBuildSeconds     map[string]float64  `json:"environment_build_seconds,omitempty"`
+	EnvironmentBytes            map[string]uint64   `json:"environment_bytes,omitempty" jsonschema:"description=Allocated bytes of each ready environment at the end of its build; uncached builds of the same key charge the environment volume."`
+	ModelCopySeconds            map[string]float64  `json:"model_copy_seconds,omitempty"`
+	CopyReports                 []CopyReport        `json:"copy_reports,omitempty"`
+	CopyBytesPerSecond          float64             `json:"copy_bytes_per_second,omitempty"`
+	ApprovedModels              retiredField        `json:"approved_models,omitzero"`
+	CachedModels                []string            `json:"cached_models,omitempty"`
+	CacheFreeBytes              int64               `json:"cache_free_bytes"`
+	CacheError                  string              `json:"cache_error,omitempty"`
+	MemoryError                 string              `json:"memory_error,omitempty"`
+	MemoryMeasured              bool                `json:"memory_measured,omitempty"`
+	ModelConfigHash             string              `json:"model_config_hash,omitempty"`
+	ModelURL                    string              `json:"model_url,omitempty"`
+	UnavailableRoots            []UnavailableRoot   `json:"unavailable_roots,omitempty"`
+	CheckpointUnavailable       bool                `json:"checkpoint_unavailable,omitempty"`
+	ID                          string              `json:"id"`
+	Session                     string              `json:"session"`
+	GPU                         string              `json:"gpu"`
+	FreeMemoryGB                float64             `json:"free_memory_gb"`
+	Models                      []string            `json:"models,omitempty"`
+	Environments                []string            `json:"environments,omitempty"`
+	LastSeen                    time.Time           `json:"last_seen"`
+	Leaving                     bool                `json:"leaving,omitempty"`
+	Gone                        bool                `json:"gone,omitempty"`
 
 	ModelApprovalStates retiredField `json:"model_approval_states,omitzero"`
 
@@ -821,16 +823,20 @@ type Machine struct {
 // (which that reading already excludes), or the enforced allowance. Room is
 // signed; below zero is debt. Status-only and recomputed on every read.
 type HostMemoryTerms struct {
-	CapacityGB   float64          `json:"capacity_gb"`
-	ChargedGB    float64          `json:"charged_gb"`
-	RoomGB       float64          `json:"room_gb"`
-	AvailableGB  float64          `json:"available_gb"` // Reported worker availability after its explicit reserve.
-	LiveGB       float64          `json:"live_gb"`      // Physical arm after the effective keep and before holds.
-	PendingGB    float64          `json:"pending_gb"`   // Unused growth of current charges.
-	AllowanceGB  float64          `json:"allowance_gb,omitempty"`
-	OwnersHoldGB float64          `json:"owners_hold_gb,omitempty"`
-	OwnersPeakGB float64          `json:"owners_peak_gb,omitempty"`
-	OwnersWindow *RAMOwnersStatus `json:"owners_window,omitempty"`
+	PhysicalGB      float64          `json:"physical_gb,omitempty"`
+	RawAvailableGB  *float64         `json:"raw_available_gb,omitempty"` // Before keep, from the limiting worker.
+	MarginGB        float64          `json:"margin_gb"`
+	CapacityGB      float64          `json:"capacity_gb"`
+	ChargedGB       float64          `json:"charged_gb"`
+	RoomGB          float64          `json:"room_gb"`
+	AvailableGB     float64          `json:"available_gb"` // Reported worker availability after its explicit reserve.
+	LiveGB          float64          `json:"live_gb"`      // Physical arm after the effective keep and before holds.
+	PendingGB       float64          `json:"pending_gb"`   // Unused growth of current charges.
+	AllowanceGB     float64          `json:"allowance_gb,omitempty"`
+	AllowanceSource string           `json:"allowance_source,omitempty"`
+	OwnersHoldGB    float64          `json:"owners_hold_gb,omitempty"`
+	OwnersPeakGB    float64          `json:"owners_peak_gb,omitempty"`
+	OwnersWindow    *RAMOwnersStatus `json:"owners_window,omitempty"`
 }
 
 // RAMOwnersStatus explains how the R5 deduction was computed and how much

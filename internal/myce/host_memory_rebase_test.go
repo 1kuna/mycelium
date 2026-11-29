@@ -1,7 +1,6 @@
 package myce
 
 import (
-	"strings"
 	"testing"
 	"time"
 )
@@ -21,6 +20,7 @@ func rebaseHostFixture(t *testing.T, m *Machine) (*Queue, *fakeClock) {
 	t.Helper()
 	q, clock := fixture(t)
 	*m = measuredMemoryMachine()
+	m.HostMemoryBudgetGB, m.HostMemoryBudgetMeasured = 0, false
 	m.CapabilityProfile.OS = "darwin"
 	m.MemoryObservation.Quiescent, m.MemoryObservation.ReserveGB = true, 0
 	m.MemoryObservation.UsedGB, m.HostAvailableMemoryGB = 9, 23
@@ -57,31 +57,30 @@ func TestMeasuredHostMemoryRebaseAdoptsFreshPeak(t *testing.T) {
 			used = 6
 		}
 		m.MemoryObservation.UsedGB, m.HostAvailableMemoryGB = used, 32-used
-		if got := rebaseHostCheckin(t, q, m).HostMemoryBudget.GiB; got != 23 {
-			t.Fatalf("pending rebase admitted %g GiB, want 23", got)
-		}
+		rebaseHostCheckin(t, q, m)
 		clock.Advance(rebaseTestPeriod)
 	}
 	status, err := q.HostMaintenanceStatus(m.HostID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	d := status.Workers[0].Machine.HostMemoryDerivation
-	if d.BaselineWindow != "7d" || !strings.Contains(d.Reason, "awaits") ||
-		q.currentMemoryEvidence().owners[key].PeakGB != prior.PeakGB || q.currentMemoryEvidence().owners[key].Window != prior.Window {
-		t.Fatalf("pending allowance or owners changed early: %+v %+v", d, q.currentMemoryEvidence().owners[key])
+	h := status.ExternalMemory
+	if hold := q.currentMemoryEvidence().owners[key]; h.RebaseRequestedAt.IsZero() || h.Quiescent.Week.MaxGB != 9 ||
+		hold.PeakGB != prior.PeakGB || hold.Window != prior.Window {
+		t.Fatalf("pending rebase changed the idle or owners peak: %+v %+v", h, hold)
 	}
-	if got := rebaseHostCheckin(t, q, m).HostMemoryBudget.GiB; got != 26 {
-		t.Fatalf("one hour of idle readings gives %g GiB, want 26", got)
+	if reply := rebaseHostCheckin(t, q, m); reply.HostMemoryBudget.GiB != 0 || reply.HostMemoryBudget.Measured {
+		t.Fatalf("rebase reinstated a fixed allowance: %+v", reply.HostMemoryBudget)
 	}
 	status, err = q.HostMaintenanceStatus(m.HostID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	d = status.Workers[0].Machine.HostMemoryDerivation
-	if d.BaselineWindow != "post_rebase" || !d.BaselineSince.Equal(start) || d.History.P50GB != 4 || d.History.MaxGB != 6 ||
-		!status.ExternalMemory.RebaseRequestedAt.IsZero() || status.ExternalMemory.Week.MaxGB != 8 {
-		t.Fatalf("rebase status lost the fresh idle or retained residual evidence: %+v %+v", d, status.ExternalMemory)
+	h = status.ExternalMemory
+	terms := status.Workers[0].Machine.HostMemory
+	if !h.RebasedFrom.Equal(start) || h.Quiescent.Week.P50GB != 4 || h.Quiescent.Week.MaxGB != 6 ||
+		!h.RebaseRequestedAt.IsZero() || h.Week.MaxGB != 8 || terms.MarginGB != 2 || terms.LiveGB != 26 {
+		t.Fatalf("rebase lost physical room or retained evidence: %+v %+v", h, terms)
 	}
 	reading := m
 	reading.MemoryShadow = &MemoryShadowReport{Pools: []MemoryShadowPool{{Name: "ram", OwnersGB: 4, ReachGB: shadowGB(26)}}, stopForecast: true}
@@ -95,18 +94,15 @@ func TestMeasuredHostMemoryRebaseAdoptsFreshPeak(t *testing.T) {
 		t.Fatalf("rebase and owners peak did not survive restart: %+v %+v", h, q.currentMemoryEvidence().owners[key])
 	}
 	clock.Advance(rebaseTestPeriod)
-	m.HostMemoryBudgetGB = 26 // The worker acknowledges the increased allowance.
 	rebaseHostCheckin(t, q, m)
-	if got := q.s.Machines[m.ID].EffectiveHostMemoryBudgetGB; got != 26 {
-		t.Fatalf("acknowledged rebase did not increase the queue allowance: %g GiB", got)
+	if got := q.s.Machines[m.ID].HostMemory; got.LiveGB != 26 || got.AllowanceSource != "" {
+		t.Fatalf("restart lost the rebased margin: %+v", got)
 	}
 	clock.Advance(rebaseTestPeriod)
 	m.MemoryObservation.UsedGB, m.HostAvailableMemoryGB = 9, 23
-	if got := rebaseHostCheckin(t, q, m).HostMemoryBudget.GiB; got != 23 {
-		t.Fatalf("returning peak did not lower the allowance at once: %g GiB", got)
-	}
-	if got := q.s.Machines[m.ID].EffectiveHostMemoryBudgetGB; got != 23 {
-		t.Fatalf("queue waited for the worker to acknowledge the lower allowance: %g GiB", got)
+	rebaseHostCheckin(t, q, m)
+	if got := q.s.Machines[m.ID].HostMemory; got.MarginGB != 5 || got.LiveGB != 18 || got.AllowanceSource != "" {
+		t.Fatalf("a returning peak did not widen the live margin immediately: %+v", got)
 	}
 }
 
@@ -118,8 +114,9 @@ func TestMeasuredHostMemoryRebaseRejectsThinEvidence(t *testing.T) {
 	rebaseHostCheckin(t, q, m)
 	clock.Advance(time.Hour) // A long silence and a low sample are insufficient.
 	m.MemoryObservation.UsedGB, m.HostAvailableMemoryGB = 4, 28
-	if got := rebaseHostCheckin(t, q, m).HostMemoryBudget.GiB; got != 23 {
-		t.Fatalf("rebase credited an unobserved hour: %g GiB", got)
+	rebaseHostCheckin(t, q, m)
+	if h := q.externalMemoryStatus(m.HostID); h.RebaseRequestedAt.IsZero() || h.Quiescent.Week.MaxGB != 9 {
+		t.Fatalf("rebase credited an unobserved hour: %+v", h)
 	}
 	start := clock.Now()
 	for clock.Now().Sub(start) < time.Hour {
@@ -127,8 +124,9 @@ func TestMeasuredHostMemoryRebaseRejectsThinEvidence(t *testing.T) {
 		if clock.Now().Sub(start) >= time.Minute {
 			m.MemoryObservation.UsedGB, m.HostAvailableMemoryGB = 8, 24
 		}
-		if got := rebaseHostCheckin(t, q, m).HostMemoryBudget.GiB; got != 23 {
-			t.Fatalf("brief dip increased the allowance: %g GiB", got)
+		rebaseHostCheckin(t, q, m)
+		if h := q.externalMemoryStatus(m.HostID); h.Quiescent.Week.MaxGB != 9 {
+			t.Fatalf("brief dip erased the peak: %+v", h)
 		}
 	}
 	status, err := q.HostMaintenanceStatus(m.HostID)

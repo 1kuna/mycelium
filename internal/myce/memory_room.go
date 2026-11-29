@@ -4,20 +4,17 @@ import (
 	"time"
 )
 
-// resolveHostAllowance picks the host's one allowance: the queue's host policy
-// (measured from idle history, else its authored fallback), lowered to any live
-// worker's own acknowledged allowance. Workers adopt the policy from every
-// check-in reply and enforce what they acknowledged, so until they acknowledge
-// a change the queue admits within the lower value: a fall applies at once, a
-// rise after acknowledgement, and admission never pauses. A pending
-// acknowledgement of the authored value or of the measured mode (a measured
-// value moves with history) is HostMemoryPolicyMismatch: host readiness only.
+// Resolve the optional configured limit and retain any stricter worker limit
+// until the worker acknowledges the change. A pending acknowledgement affects
+// readiness, while admission can still spend room within both limits.
 func (q *Queue) resolveHostAllowance(m *Machine) {
 	m.EffectiveHostMemoryBudgetGB, m.HostMemoryDerivation, m.HostMemoryPolicyMismatch = 0, nil, false
 	policy := q.s.HostMaintenance[hostID(m)].MemoryBudget
+	m.hostMemoryAllowanceActive = false
 	if policy != nil {
 		budget, derivation := q.measuredHostMemoryBudget(m, *policy)
 		m.EffectiveHostMemoryBudgetGB, m.HostMemoryDerivation = budget.GiB, derivation
+		m.hostMemoryAllowanceActive = budget.GiB > 0 || budget.Measured
 	}
 	for _, w := range q.s.Machines {
 		if hostID(w) != hostID(m) || w.Gone || w.Replacement != nil {
@@ -26,8 +23,9 @@ func (q *Queue) resolveHostAllowance(m *Machine) {
 		if policy != nil && (w.HostMemoryBudgetMeasured != policy.Measured || !policy.Measured && w.HostMemoryBudgetGB != policy.GiB) {
 			m.HostMemoryPolicyMismatch = true
 		}
-		if (w.HostMemoryBudgetGB > 0 || w.HostMemoryBudgetMeasured) && (m.EffectiveHostMemoryBudgetGB <= 0 && m.HostMemoryDerivation == nil || w.HostMemoryBudgetGB < m.EffectiveHostMemoryBudgetGB) {
+		if (w.HostMemoryBudgetGB > 0 || w.HostMemoryBudgetMeasured) && (!m.hostMemoryAllowanceActive || w.HostMemoryBudgetGB < m.EffectiveHostMemoryBudgetGB) {
 			m.EffectiveHostMemoryBudgetGB = w.HostMemoryBudgetGB
+			m.hostMemoryAllowanceActive = true
 		}
 	}
 	allowance, _ := hostMemoryAllowance(m.EffectiveHostMemoryBudgetGB)
@@ -38,75 +36,74 @@ func (q *Queue) resolveHostAllowance(m *Machine) {
 	}
 }
 
-// hostMemoryMargin is the one RAM margin kept free on worker's physical
-// reading for target m: the largest named protection, never stacked. The
-// worker's explicit reserve; the measured idle burst (MY-45, which already
-// takes the explicit reserve as its floor); a unified CUDA worker's physical
-// floor (its GPU reserve, or physical RAM minus an authored or interactive
-// allowance, which cgroups cannot enforce for device allocations); and the
-// interactive host's owner reserve.
-func (q *Queue) hostMemoryMargin(m, worker *Machine) float64 {
-	margin := 0.0
-	if o := worker.MemoryObservation; o != nil {
-		margin = o.ReserveGB
-	}
-	if d := m.HostMemoryDerivation; d != nil && d.Source == "quiescent_v1" {
-		margin = max(margin, d.ReserveGB)
-	}
-	if p := q.s.HostMaintenance[hostID(m)].SharedHost; p != nil {
-		margin = max(margin, p.InteractiveReserveGB)
-	}
-	return margin
+type hostLiveReading struct {
+	capacity, available, physical, margin float64
+	raw                                   *float64
+	known                                 bool
+	at                                    time.Time
 }
 
-// hostLiveCapacity reads the host's live RAM for target m. Capacity is the
-// smallest worker reading, each less its margin; available is the smallest
-// admission reading as reported. Unknown readings count as zero.
-func (q *Queue) hostLiveCapacity(m *Machine) (capacity, available float64, known bool, observedAt time.Time) {
-	capacity, available, known, observedAt = m.HostAvailableMemoryGB, m.HostAvailableMemoryGB, true, m.LastSeen
+// hostLiveCapacity takes the limiting sibling's physical arm, preserving
+// its raw reading and margin as a pair. Available is the lowest legacy
+// admission reading across the siblings.
+func (q *Queue) hostLiveCapacity(m *Machine) hostLiveReading {
+	limiting := q.workerLiveReading(m, m)
 	for _, w := range q.s.Machines {
-		if hostID(w) != hostID(m) || w.Gone && w != m {
+		if w == m || hostID(w) != hostID(m) || w.Gone || w.Replacement != nil {
 			continue
 		}
-		reported := w.HostAvailableMemoryGB
-		if !w.HostMemoryMeasured || w.HostMemoryError != "" {
-			reported, known = 0, false
+		r := q.workerLiveReading(m, w)
+		available, known, at := min(limiting.available, r.available), limiting.known && r.known, minTime(limiting.at, r.at)
+		if r.capacity < limiting.capacity {
+			limiting = r
 		}
-		available, observedAt = min(available, reported), minTime(observedAt, w.LastSeen)
-		capacity = min(capacity, q.workerLiveMemory(m, w))
+		limiting.available, limiting.known, limiting.at = available, known, at
 	}
-	return capacity, available, known, observedAt
-}
-
-// workerLiveMemory is one worker's live reading less its margin. Admission
-// availability already has the explicit reserve removed; the raw reading
-// carries the rest of the margin and any debt below zero. Unified CUDA
-// allocations are visible only in the physical reading, so a unified host
-// also needs that reading fresh from a live worker session.
-func (q *Queue) workerLiveMemory(m, w *Machine) float64 {
-	live, _ := q.workerLiveMemoryReading(m, w)
-	return live
+	return limiting
 }
 
 // Unknown capacity is zero room for admission, but is not measured pressure
 // that authorizes interrupting an execution.
 func (q *Queue) workerLiveMemoryReading(m, w *Machine) (live float64, known bool) {
-	live, known = w.HostAvailableMemoryGB, w.HostMemoryMeasured && w.HostMemoryError == ""
-	if !known {
-		live = 0
+	r := q.workerLiveReading(m, w)
+	return r.capacity, r.known
+}
+
+func (q *Queue) workerLiveReading(m, w *Machine) hostLiveReading {
+	r := hostLiveReading{known: w.HostMemoryMeasured && w.HostMemoryError == "", at: w.LastSeen}
+	if w.CapabilityProfile != nil {
+		r.physical = float64(w.CapabilityProfile.SystemMemoryBytes) / (1 << 30)
 	}
+	r.margin = q.pooledKeep(m)
 	o := w.MemoryObservation
 	if validHostMemoryObservation(o) {
-		live = min(live, o.TotalGB-o.UsedGB-q.hostMemoryMargin(m, w))
+		r.physical = o.TotalGB
+		r.margin = max(r.margin, o.ReserveGB)
+	}
+	if !r.known {
+		return r
+	}
+	r.available = w.HostAvailableMemoryGB
+	r.capacity = r.available
+	if validHostMemoryObservation(o) {
+		raw := o.TotalGB - o.UsedGB
+		r.raw, r.capacity = &raw, min(r.available, raw-r.margin)
+	} else if gate := w.HostRAMGate; gate != nil && !gate.Unavailable {
+		raw := gate.RawGB
+		r.margin = max(r.margin, raw-r.available)
+		r.raw, r.capacity = &raw, min(r.available, raw-r.margin)
+	} else {
+		// An older worker's reading already deducts its reserve. When
+		// the raw sample is absent, the launch gate still checks keep.
+		r.margin = 0
 	}
 	if hostHasUnifiedCUDA(m) {
 		now := q.clock.Now()
-		if !validHostMemoryObservation(o) || w.CapabilityProfile == nil || w.CapabilityProfile.SystemMemoryBytes == 0 || !q.workerFresh(w, now) || !q.hostHealthEvidenceValid(w, now) {
-			live = min(live, 0)
-			known = false
+		if !validHostMemoryObservation(o) || r.physical <= 0 || w.CapabilityProfile == nil || w.CapabilityProfile.SystemMemoryBytes == 0 || !q.workerFresh(w, now) || !q.hostHealthEvidenceValid(w, now) {
+			r.capacity, r.known, r.raw = min(r.capacity, 0), false, nil
 		}
 	}
-	return live, known
+	return r
 }
 
 func (s hostMemorySample) freshAt(now time.Time) bool {
@@ -114,15 +111,13 @@ func (s hostMemorySample) freshAt(now time.Time) bool {
 	return fresh
 }
 
-// Room.
-
 // hostMemoryRoom is the rule itself for target m: live capacity (less its one
 // margin) less outstanding growth, within the enforced arm, which is the
 // allowance workers enforce at launch less every charge, lowered to the
 // interactive host's measured owner cap.
-
 func (q *Queue) hostMemoryRoom(m *Machine, capacity, reserved, growth float64) float64 {
-	if allowance := q.poolAllowance(m); allowance > 0 {
+	if m.hostMemoryAllowanceActive {
+		allowance := m.EffectiveHostMemoryBudgetGB
 		capacity = min(capacity, allowance-max(0, reserved-growth))
 	}
 	return q.sharedHostRoom(m, capacity-growth, reserved)
@@ -137,10 +132,26 @@ func (q *Queue) hostMemoryTerms(m *Machine) *HostMemoryTerms {
 		return nil
 	}
 	return &HostMemoryTerms{
+		PhysicalGB: l.PhysicalGB, RawAvailableGB: l.RawAvailableGB, MarginGB: l.MarginGB,
 		CapacityGB: l.SignedRoomGB + l.ReservedGB, ChargedGB: l.ReservedGB, RoomGB: l.SignedRoomGB,
-		AvailableGB: l.AvailableGB, LiveGB: l.CapacityGB, PendingGB: l.GrowthGB, AllowanceGB: q.poolAllowance(m),
+		AvailableGB: l.AvailableGB, LiveGB: l.CapacityGB, PendingGB: l.GrowthGB, AllowanceGB: l.AllowanceGB, AllowanceSource: q.hostMemoryAllowanceSource(m),
 		OwnersHoldGB: l.OwnersHoldGB, OwnersPeakGB: l.OwnersPeakGB, OwnersWindow: l.OwnersWindow,
 	}
+}
+
+func (q *Queue) hostMemoryAllowanceSource(m *Machine) string {
+	if !m.hostMemoryAllowanceActive {
+		return ""
+	}
+	policy := q.s.HostMaintenance[hostID(m)]
+	if policy.SharedHost != nil {
+		return "shared_host"
+	}
+	if policy.MemoryBudget != nil && policy.MemoryBudget.ManualOverride &&
+		m.EffectiveHostMemoryBudgetGB == policy.MemoryBudget.GiB {
+		return "manual_override"
+	}
+	return "worker_acknowledgement"
 }
 
 // hostRoomAfter is target m's signed room once jobs and slots release.

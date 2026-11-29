@@ -107,7 +107,7 @@ func (s *workerMemoryShadow) sample(w Worker, m *Machine, raw float64, jobs []Jo
 		ram.KeepGB = max(ram.KeepGB, m.SharedHost.InteractiveReserveGB)
 	}
 	if w.supportsMemoryStops() {
-		ram.KeepGB += ramStopKeep(m, runtime.GOOS)
+		ram.KeepGB = max(ram.KeepGB, ramStopKeep(m, runtime.GOOS))
 	}
 	if ram.CapacityGB == 0 && !m.HostMemoryBudgetMeasured {
 		total := 0.0

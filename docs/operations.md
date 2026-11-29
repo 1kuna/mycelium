@@ -1390,32 +1390,24 @@ The role (MY-45) selects how host RAM capacity is measured; see
 [host roles](reference/host-capacity.md#host-ram-admission-and-ceilings). It
 defaults to `node`, applies while the host stays enabled, and keeps any drain.
 
-Use `myce host budget HOST --dry-run` before draining to preview the RAM
-allowance that `--memory-budget-measured=true` would send to a worker with the
-same evidence. The JSON reports `suggested_gb` and its derivation, including the
-role, physical RAM, qualified seven-day idle percentiles and maximum, and
-reserve. A dedicated services host uses idle p95, and a dedicated node uses idle
-p50. Idle physical usage includes any queue running on the host, so its
-overhead is already accounted for in the baseline. Without qualified evidence,
-the preview reports the existing positive authored fallback and the reason.
-With multiple fresh workers, it shows the lowest suggestion and identifies its
-worker. The command reads queue status without changing policy or requiring a
-drain. Live RAM and worker acknowledgements can further limit admission.
-The former preview-only flags `--headroom-gb` and `--queue-overhead-gb` have
-been removed. The preview uses the same configured reserve as measured mode.
+Use `myce host budget HOST --dry-run` to see the current room and its
+operands on a dedicated host, or the measured-basis preview of a shared-host
+allowance. It reads queue status without changing policy or requiring a
+drain. A positive `--memory-budget-gb` sets a manual cap on a dedicated host.
+Use `--memory-budget-gb 0` while drained or disabled to return to live
+admission alone. Shared hosts retain a positive allowance.
 
-After a lasting change to a measured host's idle RAM footprint, use the
+After a lasting change to a host's idle RAM footprint, use the
 owner-authorized `myce host rebase-memory HOST` while the host is drained or
 disabled. Keep the worker checked in and the host drained for one continuous
-hour of qualified idle readings. The earlier evidence remains in the allowance
-and RAM owners' hold while samples accumulate. Busy samples, a lapse in fresh
+hour of qualified idle readings. The prior idle margin and RAM owners' hold
+remain in force while samples accumulate. Busy samples, a lapse in fresh
 check-ins or a worker-session change restart the fresh window. Resuming early
 cancels the pending rebase.
 
 Use `myce host status HOST` to verify that `external_memory.rebase_requested_at`
-has cleared and `host_memory_derivation.baseline_window` is `post_rebase` with
-the new `baseline_since`. Then use `myce host resume HOST` to resume admission.
-The budget preview shows the same baseline and its reason. The new
+has cleared and `external_memory.rebased_from` identifies the new baseline.
+Then use `myce host resume HOST` to resume admission. The new
 window retains the measured idle peak, and an existing RAM owners' hold uses
 the peak from the fresh evidence. Any later higher idle reading counts
 immediately. A reserve change is already reflected on check-in.
@@ -1428,8 +1420,7 @@ myce job resize --project NAME --host-memory-gb 11 --by REQUESTER --reason 'meas
 
 Use full job IDs and the owning project. The value in GiB becomes both the
 scheduling charge and the hard limit for subsequent attempts. Placement still
-requires the charge to fit alongside existing reservations within both the host
-allowance and live room. IDs, submission keys, priority and dependencies are
+requires the charge to fit in live room and within any configured cap. IDs, submission keys, priority and dependencies are
 preserved. Submitting the original spec again with its key adopts the resized job.
 
 All IDs are checked and updated in one transaction. An assigned, active or

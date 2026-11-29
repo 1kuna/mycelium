@@ -192,8 +192,8 @@ production stages you cannot submit yet.
   preparation and recovery waits; a new submission only duplicates the work.
   A pool reservation can leave room for smaller work while holders release.
   Read the hold for the waiting job and its RAM requirement.
-  Missing fields are unknown. For a RAM hold, check the reported owners' deduction
-  and window in [machine status](references/wait-and-status.md).
+  Missing fields are unknown. For a RAM hold, check live room, the margin
+  and the owners' hold window in [machine status](references/wait-and-status.md).
   [Holds](references/waiting.md) explains each
   kind; route owner actions with the job ID, attempt and typed reason.
   A shared host's refusal names the worker and the condition blocking it.

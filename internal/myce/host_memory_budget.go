@@ -10,10 +10,28 @@ import (
 // separately authorized native measurement. GiB is a configuration convenience;
 // Bytes is the validated effective limit used at launch and in status.
 type HostMemoryBudget struct {
-	Measured      bool    `json:"measured,omitempty"`
-	GiB           float64 `json:"gib"`
-	Bytes         int64   `json:"memory_allowance_bytes"`
-	Qualification string  `json:"qualification"`
+	Measured       bool    `json:"measured,omitempty"`
+	ManualOverride bool    `json:"manual_override,omitempty"`
+	GiB            float64 `json:"gib"`
+	Bytes          int64   `json:"memory_allowance_bytes"`
+	Qualification  string  `json:"qualification"`
+}
+
+// migrateDedicatedMemoryBudgets runs in the startup commit. Keep an explicit
+// zero policy so check-ins from older workers cannot seed the old cap again.
+func (q *Queue) migrateDedicatedMemoryBudgets() []string {
+	var migrated []string
+	for host, policy := range q.s.HostMaintenance {
+		budget := policy.MemoryBudget
+		if policy.SharedHost != nil || budget == nil || budget.ManualOverride || budget.GiB == 0 && !budget.Measured {
+			continue
+		}
+		live, _ := hostMemoryAllowance(0)
+		policy.MemoryBudget = &live
+		q.s.HostMaintenance[host] = policy
+		migrated = append(migrated, host)
+	}
+	return migrated
 }
 
 // HostMemoryDerivation exposes the authority and its evidence, including fallback.
@@ -54,7 +72,7 @@ func (w Worker) checkHostMemoryBudget(gpu, host float64) error {
 }
 
 func (m Machine) HostMemoryBudgetStatus() string {
-	if (m.EffectiveHostMemoryBudgetGB > 0 || m.HostMemoryDerivation != nil) && m.HostMemoryInUseGB > m.EffectiveHostMemoryBudgetGB {
+	if (m.hostMemoryAllowanceActive || m.EffectiveHostMemoryBudgetGB > 0 || m.HostMemoryDerivation != nil) && m.HostMemoryInUseGB > m.EffectiveHostMemoryBudgetGB {
 		return fmt.Sprintf("over budget: %g GiB in use > %g GiB", m.HostMemoryInUseGB, m.EffectiveHostMemoryBudgetGB)
 	}
 	return ""

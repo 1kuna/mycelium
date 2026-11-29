@@ -65,12 +65,24 @@ func (q *Queue) refreshHostMemory() {
 	q.memoryLedgerGeneration++
 	q.hostMemoryLedgers = make(map[string]*HostMemoryLedger, len(q.s.Machines))
 	charges := map[string]*HostMemoryLedger{}
+	idleBursts := map[string]float64{}
 	for _, m := range q.s.Machines {
+		host := hostID(m)
+		burst, cached := idleBursts[host]
+		if !cached {
+			policy := q.s.HostMaintenance[host]
+			if history := q.s.ExternalMemory[host]; history != nil && policy.SharedHost == nil {
+				idle := history.quiescentRing()
+				burst = idleMemoryBurst(idle.window(q.clock.Now(), 7*24*time.Hour), policy.role())
+			}
+			idleBursts[host] = burst
+		}
+		m.hostMemoryIdleBurstGB = burst
 		q.resolveHostAllowance(m)
-		owners := charges[hostID(m)]
+		owners := charges[host]
 		if owners == nil {
 			owners = q.hostMemoryLedger(m)
-			charges[hostID(m)] = owners
+			charges[host] = owners
 		}
 		// Sibling targets share immutable owner facts; each target retains its
 		// own physical/unified-memory admission calculation below.
@@ -79,16 +91,17 @@ func (q *Queue) refreshHostMemory() {
 		reserved, growth := ledger.ReservedGB, ledger.GrowthGB
 		m.HostMemoryInUseGB = reserved
 		// Full charges consume the allowance; only unused growth consumes live RAM.
-		capacity, available, availableKnown, observedAt := q.hostLiveCapacity(m)
-		room := q.hostMemoryRoom(m, capacity, reserved, growth)
+		live := q.hostLiveCapacity(m)
+		room := q.hostMemoryRoom(m, live.capacity, reserved, growth)
 		ownersHold, ownersPeak, source := q.ramOwnersDeduction(m, room, reserved)
 		room -= ownersHold
 		m.hostReservationDebtGB = max(0, -room)
 		m.FreeHostMemoryGB = max(0, room)
-		ledger.AvailableGB, ledger.CapacityGB, ledger.AllowanceGB = available, capacity, m.EffectiveHostMemoryBudgetGB
+		ledger.AvailableGB, ledger.CapacityGB, ledger.AllowanceGB = live.available, live.capacity, m.EffectiveHostMemoryBudgetGB
+		ledger.PhysicalGB, ledger.RawAvailableGB, ledger.MarginGB = live.physical, live.raw, live.margin
 		ledger.OwnersHoldGB, ledger.OwnersPeakGB = ownersHold, ownersPeak
 		ledger.OwnersWindow = q.ramOwnersStatus(m, source)
-		ledger.ObservedAt, ledger.AvailableKnown = observedAt, availableKnown
+		ledger.ObservedAt, ledger.AvailableKnown = live.at, live.known
 		ledger.SignedRoomGB, ledger.DebtGB, ledger.FreeGB = room, m.hostReservationDebtGB, m.FreeHostMemoryGB
 		q.hostMemoryLedgers[m.ID] = ledger
 		m.HostMemory = q.hostMemoryTerms(m)

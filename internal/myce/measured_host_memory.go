@@ -2,17 +2,44 @@ package myce
 
 import "errors"
 
+// idleMemoryBurst measures only variation above typical idle use. The live
+// physical reading already excludes the OS, services and other resident owners.
+func idleMemoryBurst(w ExternalMemoryWindow, role string) float64 {
+	baseline := w.P50GB
+	if role == hostRoleServices {
+		baseline = w.P95GB
+	}
+	return max(0, w.MaxGB-baseline)
+}
+
 type HostBudgetSuggestion struct {
 	HostMemoryDerivation
-	SuggestedGB   float64 `json:"suggested_gb"`
-	Worker        string  `json:"worker"`
-	QueueOverhead string  `json:"queue_overhead,omitempty"`
-	DryRun        bool    `json:"dry_run"`
+	SuggestedGB   float64          `json:"suggested_gb"`
+	Worker        string           `json:"worker"`
+	QueueOverhead string           `json:"queue_overhead,omitempty"`
+	DryRun        bool             `json:"dry_run"`
+	Live          *HostMemoryTerms `json:"live,omitempty"`
 }
 
 // MeasuredBudgetSuggestion previews the lowest allowance the queue would
 // send to any fresh worker, before worker acknowledgement and live RAM limits.
 func (s HostMaintenanceStatus) MeasuredBudgetSuggestion() (HostBudgetSuggestion, error) {
+	if s.Policy.SharedHost == nil {
+		var suggestion HostBudgetSuggestion
+		for _, worker := range s.Workers {
+			if live := worker.Machine.HostMemory; worker.Fresh && live != nil &&
+				(!suggestion.DryRun || live.RoomGB < suggestion.Live.RoomGB) {
+				suggestion = HostBudgetSuggestion{
+					HostMemoryDerivation: HostMemoryDerivation{Source: "live", Role: s.Policy.role()},
+					SuggestedGB:          max(0, live.RoomGB), Worker: worker.Machine.ID, DryRun: true, Live: live,
+				}
+			}
+		}
+		if !suggestion.DryRun {
+			return suggestion, errors.New("no fresh worker reports with measured RAM")
+		}
+		return suggestion, nil
+	}
 	if s.Policy.MemoryBudget == nil || s.Policy.MemoryBudget.GiB <= 0 {
 		return HostBudgetSuggestion{}, errors.New("measured memory mode requires a positive authored fallback")
 	}
@@ -121,7 +148,7 @@ func deriveMeasuredHostMemoryBudget(m *Machine, policy HostMemoryBudget, role st
 		if d.Role == hostRoleServices {
 			d.BaselineQuantileGB = d.History.P95GB
 		}
-		burst := d.History.MaxGB - d.BaselineQuantileGB
+		burst := idleMemoryBurst(d.History, d.Role)
 		d.ReserveSource = "explicit_reserve"
 		if burst > d.ReserveGB {
 			d.ReserveGB, d.ReserveSource = burst, "idle_burst"

@@ -23,7 +23,7 @@ func TestHostMemoryLedgerFleetShapes(t *testing.T) {
 	for _, s := range []shape{
 		{name: "unified-authored", total: 121.06, p50: 4, p95: 4.5, max: 5, reserve: 16, allowance: 96, unified: true, want: 96},
 		{name: "unified-measured", total: 121.06, p50: 4, p95: 4.5, max: 5, reserve: 16, allowance: 96, unified: true, measured: true, want: 101.06},
-		{name: "services-authored", total: 31.21, p50: 8.2, p95: 12, max: 14.6, reserve: 4, allowance: 24, role: hostRoleServices, want: 19.01},
+		{name: "services-authored", total: 31.21, p50: 8.2, p95: 12, max: 14.6, reserve: 4, allowance: 24, role: hostRoleServices, want: 16.61},
 		{name: "services-measured", total: 31.21, p50: 8.2, p95: 12, max: 14.6, reserve: 4, allowance: 24, role: hostRoleServices, measured: true, want: 16.61},
 		{name: "node16-authored", total: 16, p50: 6.6, p95: 8, max: 8.6, reserve: 4, allowance: 5.25, darwin: true, want: 5.25},
 		{name: "node16-measured", total: 16, p50: 6.6, p95: 8, max: 8.6, reserve: 4, allowance: 5.25, darwin: true, measured: true, want: 5.4},
@@ -138,5 +138,148 @@ func TestHostMemoryLedgerMeasuredShiftNeverPauses(t *testing.T) {
 	check(t, q, m, nil)
 	if got := stored().EffectiveHostMemoryBudgetGB; got >= 28 || got != stored().HostMemoryDerivation.AllowanceGB {
 		t.Fatal("falling allowance waited for acknowledgement", got, stored().HostMemoryDerivation)
+	}
+}
+
+// Reopen the old queue database, then check both sides of the worker
+// acknowledgement. The raw sample, owner reserve and charge admission must
+// all agree after the old 96 GiB ceiling clears.
+func TestHostMemoryLiveCUDAMigration(t *testing.T) {
+	q, clock := fixture(t)
+	m := unifiedCUDAAdmissionMachine()
+	m.MemoryObservation = &HostMemoryObservation{TotalGB: 121, UsedGB: 4, ReserveGB: 4, BaselineVersion: 1}
+	m.ReservedMemoryGB, m.FreeMemoryGB, m.TotalMemoryGB = 4, 113, 117
+	m.HostAvailableMemoryGB = 113
+	report := func() Reply {
+		t.Helper()
+		m.HostHealth = &HostHealth{History: []HostHealthSample{{At: clock.Now()}}}
+		return check(t, q, m, nil)
+	}
+	report()
+	// Persist the exact pre-upgrade policy form without the new override marker.
+	if err := q.update(func() error {
+		policy := q.s.HostMaintenance[m.HostID]
+		legacy, _ := hostMemoryAllowance(96)
+		policy.MemoryBudget = &legacy
+		q.s.HostMaintenance[m.HostID] = policy
+		measured, _ := hostMemoryAllowance(48)
+		measured.Measured = true
+		q.s.HostMaintenance["legacy-measured"] = HostMaintenance{MemoryBudget: &measured}
+		shared, _ := hostMemoryAllowance(4)
+		q.s.HostMaintenance["shared"] = HostMaintenance{
+			MemoryBudget: &shared, SharedHost: &SharedHostProfile{InteractiveReserveGB: 4},
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	q = reopenQueue(t, q, clock)
+	if budget := q.s.HostMaintenance["legacy-measured"].MemoryBudget; budget == nil || budget.Measured || budget.GiB != 0 {
+		t.Fatalf("legacy measured allowance was retained: %+v", budget)
+	}
+	if budget := q.s.HostMaintenance["shared"].MemoryBudget; budget == nil || budget.GiB != 4 {
+		t.Fatalf("shared host lost its 4 GiB slice: %+v", budget)
+	}
+
+	terms := func() *HostMemoryTerms {
+		t.Helper()
+		status, err := q.HostMaintenanceStatus(m.HostID)
+		if err != nil || len(status.Workers) != 1 || status.Workers[0].Machine.HostMemory == nil {
+			t.Fatalf("host status: %+v, %v", status, err)
+		}
+		return status.Workers[0].Machine.HostMemory
+	}
+	if reply := report(); reply.HostMemoryBudget.GiB != 0 || reply.HostMemoryBudget.Measured {
+		t.Fatalf("legacy worker revived its old cap: %+v", reply.HostMemoryBudget)
+	}
+	if got := terms(); got.RoomGB != 96 || got.AllowanceGB != 96 || got.AllowanceSource != "worker_acknowledgement" {
+		t.Fatalf("queue spent a cap removal before worker acknowledgement: %+v", got)
+	}
+	m.HostMemoryBudgetGB = 0
+	clock.Advance(time.Second)
+	report()
+	if got := terms(); got.PhysicalGB != 121 || got.RawAvailableGB == nil || *got.RawAvailableGB != 117 ||
+		got.MarginGB != 4 || got.RoomGB != 113 || got.AllowanceSource != "" {
+		t.Fatalf("wrong idle physical room after migration: %+v", got)
+	}
+
+	tooBig := spec("experiment")
+	tooBig.Needs.MemoryGB, tooBig.Needs.HostMemoryGB = 24, 90
+	large := submit(t, q, tooBig)
+	if reply := report(); reply.Job != nil {
+		t.Fatalf("admitted beyond physical room: %+v", reply.Job)
+	}
+	fits := spec("experiment")
+	fits.Needs.MemoryGB, fits.Needs.HostMemoryGB = 24, 88.75
+	want := submit(t, q, fits)
+	got := assignedJob(report())
+	if got == nil || got.ID != want.ID {
+		t.Fatalf("fitting 112.75 GiB request still blocked: large %s, fitting %s", job(t, q, large.ID).Reason, job(t, q, want.ID).Reason)
+	}
+	finish(t, q, got, true)
+
+	if _, err := q.ChangeHostMaintenance(m.HostID, HostMaintenanceRequest{Action: "drain"}); err != nil {
+		t.Fatal(err)
+	}
+	manual := 100.0
+	if _, err := q.ChangeHostMaintenance(m.HostID, HostMaintenanceRequest{Action: "budget", MemoryBudgetGB: &manual}); err != nil {
+		t.Fatal(err)
+	}
+	m.HostMemoryBudgetGB = manual
+	report()
+	q = reopenQueue(t, q, clock)
+	report()
+	if got := terms(); got.RoomGB != 100 || got.AllowanceSource != "manual_override" {
+		t.Fatalf("operator override did not survive a restart: %+v", got)
+	}
+}
+
+// The owners' current resident use is already in the raw sample. Only the
+// projected increase from the independently maintained R5 hold is deducted.
+func TestHostMemoryLiveDiscreteOwners(t *testing.T) {
+	q, clock := fixture(t)
+	m := r5Machine(0)
+	m.HostMemoryBudgetMeasured = false
+	m.GPU, m.CapabilityProfile.SystemMemoryBytes = "xpu", 63<<30
+	m.MemoryObservation = &HostMemoryObservation{TotalGB: 63, ReserveGB: 2, BaselineVersion: 1, Quiescent: true}
+	q.s.HostMaintenance = map[string]HostMaintenance{m.HostID: {Role: hostRoleServices}}
+	for i := range 20 {
+		used := 10.0
+		if i == 19 {
+			used = 15
+		}
+		m.MemoryObservation.UsedGB, m.HostAvailableMemoryGB = used, 63-used-2
+		q.recordExternalMemory(&m)
+		clock.Advance(time.Second)
+	}
+	if err := q.update(func() error {
+		q.stagedMemoryEvidence().writeOwners(ownersKey(&m, "ram"), memoryOwnersHold{PeakGB: 16, Window: firstOwnersWindow})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	m.MemoryObservation.Quiescent = false
+	m.MemoryObservation.UsedGB, m.HostAvailableMemoryGB = 12, 49
+	pool := r5RAM(58, 46)
+	pool.KeepGB, pool.OwnersGB, pool.ReachGB = 5, 12, shadowGB(46)
+	r5Check(t, q, m, pool)
+	status, err := q.HostMaintenanceStatus(m.HostID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := status.Workers[0].Machine.HostMemory
+	if got == nil || got.RawAvailableGB == nil || *got.RawAvailableGB != 51 || got.MarginGB != 5 ||
+		got.OwnersHoldGB != 4 || got.RoomGB != 42 || got.AllowanceSource != "" {
+		t.Fatalf("live room must be 51 raw - 5 margin - 4 owners: %+v", got)
+	}
+	over := submit(t, q, cpuSpec(1, 43))
+	if got := assignedJob(r5Check(t, q, m, pool)); got != nil {
+		t.Fatalf("admitted over the owners' hold: %+v", got)
+	}
+	fit := submit(t, q, cpuSpec(1, 42))
+	gotJob := assignedJob(r5Check(t, q, m, pool))
+	if gotJob == nil || gotJob.ID != fit.ID {
+		t.Fatalf("42 GiB did not fit: large %s, fitting %s", job(t, q, over.ID).Reason, job(t, q, fit.ID).Reason)
 	}
 }

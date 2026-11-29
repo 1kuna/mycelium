@@ -50,14 +50,15 @@ Job selectors and flags can go in either order. Use `--` to end flag parsing.
   HTTP and Python section reads keep their full detail by default. For example,
   `client.status(sections="work,storage")` returns those retained collections.
 - The machines section includes current jobs with committed reasons. Add
-  `jobs` for placement diagnostics. Read `host_memory.available_gb` alongside
-  `live_gb` after the effective keep, `pending_gb` for outstanding growth,
-  `allowance_gb` for the RAM allowance and `owners_hold_gb` for the retained
-  deduction against `owners_peak_gb`. `owners_window.source` distinguishes
-  current attribution, a physical bound that reserves room for the full peak,
-  and unavailable evidence. Its state and below-peak seconds show whether the
-  hold is progressing, paused, waiting for proof or lapsed. `room_gb` is admissible RAM
-  (`capacity_gb` minus `charged_gb`, with negative values showing debt).
+  `jobs` for placement diagnostics. For dedicated hosts, compare
+  `host_memory.physical_gb` with `raw_available_gb` before the single
+  `margin_gb`. Read `live_gb` for the live limit after the margin,
+  `pending_gb` for outstanding Mycelium growth, and `owners_hold_gb` for
+  forecast growth outside Mycelium. Resident use is already reflected in
+  availability. `room_gb` is live room after both deductions, with negative
+  values showing debt. If `allowance_source` is present, `allowance_gb` gives
+  the shared-host slice, manual cap or a worker cap awaiting acknowledgement.
+  `capacity_gb` equals `room_gb` plus `charged_gb`.
   `free_host_memory_gb`, `host_memory_in_use_gb`, `host_available_memory_gb`,
   `effective_host_memory_budget_gb` and `memory_allowance_bytes` are legacy
   fields. Replaced worker identities appear only in `--history`.

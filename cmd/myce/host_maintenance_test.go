@@ -191,8 +191,8 @@ func TestHostMaintenanceInstalledAuthority(t *testing.T) {
 			return len(s.DeviceMaintenance) == 1 && !s.DeviceMaintenance[0].Disabled
 		}},
 		{[]string{"drain", "host"}, func(s myce.HostMaintenanceStatus) bool { return s.Policy.Mode == "drained" }},
-		{[]string{"budget", "host", "--memory-budget-gb", "4", "--memory-budget-measured"}, func(s myce.HostMaintenanceStatus) bool {
-			return s.Policy.MemoryBudget != nil && s.Policy.MemoryBudget.Bytes == 4<<30 && s.Policy.MemoryBudget.Measured
+		{[]string{"budget", "host", "--memory-budget-gb", "4"}, func(s myce.HostMaintenanceStatus) bool {
+			return s.Policy.MemoryBudget != nil && s.Policy.MemoryBudget.Bytes == 4<<30 && s.Policy.MemoryBudget.ManualOverride
 		}},
 		{[]string{"rebase-memory", "host"}, func(s myce.HostMaintenanceStatus) bool {
 			return s.Policy.Mode == "drained" && s.ExternalMemory != nil && !s.ExternalMemory.RebaseRequestedAt.IsZero()
@@ -226,21 +226,21 @@ func TestHostMaintenanceInstalledAuthority(t *testing.T) {
 
 func TestHostMaintenanceBudgetDryRun(t *testing.T) {
 	for _, tc := range []struct {
-		role                string
-		baseline, allowance float64
+		role string
+		room float64
 	}{
-		{role: "node", baseline: 4, allowance: 22},
-		{role: "services", baseline: 8, allowance: 18},
+		{role: "node", room: 18},
+		{role: "services", room: 18},
 	} {
 		t.Run(tc.role, func(t *testing.T) {
 			q, clock, _, _ := waitQueue(t)
 			m := maintenanceCLIWorker("worker")
-			m.HostMemoryBudgetGB = 6.5
 			m.MemoryObservation = &myce.HostMemoryObservation{
 				TotalGB: 32, UsedGB: 4, MyceliumGB: 2, ReserveGB: 6,
 				BaselineVersion: 1, Quiescent: true,
 			}
 			checkin := func() myce.Reply {
+				m.HostMemoryMeasured, m.HostAvailableMemoryGB = true, 32-m.MemoryObservation.UsedGB-6
 				t.Helper()
 				reply, err := currentCLICheckin(q, clock, myce.Checkin{Machine: m})
 				if err != nil {
@@ -277,20 +277,14 @@ func TestHostMaintenanceBudgetDryRun(t *testing.T) {
 				t.Fatal("host status missing legacy history", before.ExternalMemory)
 			}
 			out := run("budget", "host", "--dry-run")
-			var preview struct {
-				myce.HostMemoryDerivation
-				SuggestedGB   float64 `json:"suggested_gb"`
-				QueueOverhead string  `json:"queue_overhead"`
-				DryRun        bool    `json:"dry_run"`
-			}
+			var preview myce.HostBudgetSuggestion
 			if err := json.Unmarshal(out.Bytes(), &preview); err != nil {
 				t.Fatal(out.String(), err)
 			}
-			if !preview.DryRun || preview.SuggestedGB != tc.allowance || preview.Role != tc.role ||
-				preview.Source != "quiescent_v1" || preview.TotalGB != 32 || preview.BaselineQuantileGB != tc.baseline ||
-				preview.ReserveGB != 6 || preview.ReserveSource != "explicit_reserve" ||
-				preview.QueueOverhead != "included_in_idle_baseline" ||
-				preview.History.P50GB != 4 || preview.History.P95GB != 8 || preview.History.MaxGB != 8 {
+			if !preview.DryRun || preview.SuggestedGB != tc.room || preview.Role != tc.role ||
+				preview.Source != "live" || preview.Live == nil || preview.Live.PhysicalGB != 32 ||
+				preview.Live.RawAvailableGB == nil || *preview.Live.RawAvailableGB != 24 ||
+				preview.Live.MarginGB != 6 || preview.Live.RoomGB != tc.room || preview.Live.AllowanceSource != "" {
 				t.Fatal(out.String())
 			}
 			after, err := q.HostMaintenanceStatus("host")
@@ -299,14 +293,6 @@ func TestHostMaintenanceBudgetDryRun(t *testing.T) {
 			}
 			if !reflect.DeepEqual(after.Policy, before.Policy) || !reflect.DeepEqual(after.ExternalMemory, before.ExternalMemory) {
 				t.Fatal("dry-run changed policy or history", before, after)
-			}
-
-			run("drain", "host")
-			run("budget", "host", "--memory-budget-measured=true")
-			m.MemoryObservation.Quiescent = false // Compare against the same idle history.
-			measured := checkin().HostMemoryBudget
-			if measured == nil || !measured.Measured || measured.GiB != preview.SuggestedGB {
-				t.Fatalf("measured check-in allowance %+v differs from dry run %g", measured, preview.SuggestedGB)
 			}
 
 			output, _, err := captureUsageOutput(t, []string{"status", "--history", "--queue", server.URL, "--token", "test-only"})
@@ -357,7 +343,7 @@ func TestHostMaintenanceSharedProfileCLI(t *testing.T) {
 	}
 }
 
-func TestHostMaintenanceMeasuredMemoryCLI(t *testing.T) {
+func TestHostMaintenanceManualMemoryCLI(t *testing.T) {
 	q, clock, _, _ := waitQueue(t)
 	m := maintenanceCLIWorker("worker")
 	m.HostMemoryBudgetGB = 12
@@ -372,16 +358,16 @@ func TestHostMaintenanceMeasuredMemoryCLI(t *testing.T) {
 		t.Fatal(err)
 	}
 	var preview myce.HostBudgetSuggestion
-	if err := json.Unmarshal(out.Bytes(), &preview); err != nil || preview.Source != "authored_fallback" || preview.Reason == "" || preview.SuggestedGB != 12 {
+	if err := json.Unmarshal(out.Bytes(), &preview); err != nil || preview.Source != "live" || preview.Live == nil || preview.Live.AllowanceSource != "manual_override" || preview.SuggestedGB != 12 {
 		t.Fatal(out.String(), err)
 	}
-	for _, args := range [][]string{{"drain", "host"}, {"budget", "host", "--memory-budget-measured=true"}} {
+	for _, args := range [][]string{{"drain", "host"}, {"budget", "host", "--memory-budget-gb", "0"}} {
 		if err := hostMaintenanceCommand(t.Context(), append(args, "--queue", server.URL), &bytes.Buffer{}); err != nil {
 			t.Fatal(err)
 		}
 	}
 	status, err := q.HostMaintenanceStatus("host")
-	if err != nil || !status.Policy.MemoryBudget.Measured || status.Policy.MemoryBudget.GiB != 12 {
+	if err != nil || status.Policy.MemoryBudget.Measured || status.Policy.MemoryBudget.ManualOverride || status.Policy.MemoryBudget.GiB != 0 {
 		t.Fatal(status, err)
 	}
 	if err := hostMaintenanceCommand(t.Context(), []string{"status", "host", "--memory-budget-measured=true"}, &bytes.Buffer{}); err == nil {

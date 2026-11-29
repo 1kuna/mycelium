@@ -160,11 +160,11 @@ func TestMemoryStopImmediateKillsProductionThroughLimitResult(t *testing.T) {
 	p.mu.Unlock()
 
 	probe := memoryStopProbe{fastestGBPerSecond: 8, detection: 500 * time.Millisecond, killToFree: 250 * time.Millisecond}
-	keep := 4 + probe.keepGB()
+	keep := max(4, probe.keepGB())
 	free := keep
 	stop := immediateMemoryStop{pool: "ram", keep: keep, expected: 8, free: func(context.Context) (float64, error) { return free, nil }}
 	// Without a qualified stop-time record there is no stop term.
-	if keep != 10 || (memoryStopProbe{fastestGBPerSecond: 8, detection: time.Second}).keepGB() != 0 ||
+	if keep != 6 || (memoryStopProbe{fastestGBPerSecond: 8, detection: time.Second}).keepGB() != 0 ||
 		w.immediateRAMStop(j).free != nil {
 		t.Fatalf("invalid keep or probe gate: %v", keep)
 	}

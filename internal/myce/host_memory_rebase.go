@@ -20,8 +20,8 @@ type hostMemoryRebase struct {
 }
 
 func (q *Queue) requestHostMemoryRebase(host string) error {
-	policy := q.s.HostMaintenance[host].MemoryBudget
-	if policy == nil || !policy.Measured {
+	policy := q.s.HostMaintenance[host]
+	if policy.SharedHost != nil && (policy.MemoryBudget == nil || !policy.MemoryBudget.Measured) {
 		return errors.New("memory baseline rebase requires measured host memory mode")
 	}
 	if !q.maintenanceBlocked(host) {

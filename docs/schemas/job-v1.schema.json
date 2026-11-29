@@ -3493,6 +3493,9 @@
         "growth_gb": {
           "type": "number"
         },
+        "margin_gb": {
+          "type": "number"
+        },
         "observed_at": {
           "format": "date-time",
           "type": "string"
@@ -3514,6 +3517,12 @@
         },
         "owners_window": {
           "$ref": "#/$defs/RAMOwnersStatus"
+        },
+        "physical_gb": {
+          "type": "number"
+        },
+        "raw_available_gb": {
+          "type": "number"
         },
         "reserved_gb": {
           "type": "number"
