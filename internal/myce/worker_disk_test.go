@@ -53,6 +53,71 @@ func TestWorkerDiskSamplesDistinctVolumesAndRate(t *testing.T) {
 	}
 }
 
+func TestWorkerDiskStableNASCapacityReusesFreshSamples(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		q, clock := fixture(t)
+		var calls, localCalls atomic.Int32
+		free := 40 << 30
+		w := Worker{
+			Clock: RealClock{}, Interval: time.Second, Machine: machine("disk-worker", "fake"),
+			rootMonitor: &workerRootMonitor{expected: map[string]string{"checkpoint": "nas"}},
+			DiskProbe: func(path string) (DiskReading, error) {
+				if path != "nas" {
+					if path == "data" {
+						localCalls.Add(1)
+					}
+					return DiskReading{Volume: "local", TotalBytes: 100 << 30, FreeBytes: 40 << 30}, nil
+				}
+				calls.Add(1)
+				time.Sleep(time.Millisecond)
+				return DiskReading{Volume: "nas", TotalBytes: 100 << 30, FreeBytes: uint64(free)}, nil
+			},
+		}
+		j := &Job{Spec: spec("experiment")}
+		j.Spec.Resumable = true
+		m := w.Machine
+		var sampledAt time.Time
+		for heartbeat := range 60 {
+			m.DiskVolumes = w.sampleDisks("data", "nas")
+			clock.now = time.Now()
+			m.DiskReceivedAt = clock.Now()
+			v := m.DiskVolumes[1]
+			if got := q.diskHeadroomReason(j, &m); got != "" {
+				t.Fatalf("healthy sample withheld at heartbeat %d: %s", heartbeat, got)
+			}
+			if heartbeat == 1 {
+				sampledAt = v.SampledAt
+			}
+			if heartbeat == 2 && (!v.SampledAt.Equal(sampledAt) || v.AgeSeconds < 1 || calls.Load() != 2) {
+				t.Fatalf("cached result looked like a new observation: %+v calls=%d", v, calls.Load())
+			}
+			time.Sleep(time.Second)
+		}
+		// Before reuse there was one checkpoint Statfs per heartbeat, just
+		// like the local sample. The exact schedule follows the measured cost.
+		if got := calls.Load(); got < 3 || got >= localCalls.Load()/4 || localCalls.Load() != 60 {
+			t.Fatalf("checkpoint/local calls: %d/%d in 60 heartbeats", got, localCalls.Load())
+		}
+		t.Logf("checkpoint reads: %d with reuse, %d at the previous heartbeat cadence", calls.Load(), localCalls.Load())
+
+		// Even an otherwise fresh cached value cannot survive an observed
+		// disappearance. Sample immediately when the same path is mounted again.
+		w.sampleDisks("data", "")
+		free = 0
+		before := calls.Load()
+		m.DiskVolumes = w.sampleDisks("data", "nas")
+		clock.now, m.DiskReceivedAt = time.Now(), time.Now()
+		if calls.Load() != before+1 || !strings.Contains(q.diskHeadroomReason(j, &m), "free=0") {
+			t.Fatalf("remount reused headroom: %+v calls=%d", m.DiskVolumes, calls.Load()-before)
+		}
+		w.sampleDisks("data", "nas")
+		w.sampleDisks("data", "nas")
+		if calls.Load() != before+3 {
+			t.Fatal("checkpoint capacity at the floor should still be checked on every heartbeat")
+		}
+	})
+}
+
 func TestDiskHeadroomMeasuredSizesPrecedeHints(t *testing.T) {
 	j := Job{Spec: Spec{Disk: &DiskNeeds{InputBytes: 100, OutputBytes: 200}, Files: FileManifest{"input": {SizeBytes: 10}}}, OutputRefs: FileManifest{"output": {SizeBytes: 20}}}
 	if got := projectedDiskNeed(&j); got != 40 {
