@@ -22,7 +22,7 @@ func TestEnrollmentPreflightsBeforeDrain(t *testing.T) {
 	previousVersion := myce.BuildVersion
 	myce.BuildVersion = "v1.0.1"
 	defer func() { myce.BuildVersion = previousVersion }()
-	for _, failure := range []string{"hardware", "storage", "session", "service-environment", "state-root", "none"} {
+	for _, failure := range []string{"hardware", "storage", "session", "service-environment", "state-root", "none", "saved-nas-unmounted"} {
 		t.Run(failure, func(t *testing.T) {
 			home := t.TempDir()
 			var operations []string
@@ -93,6 +93,9 @@ func TestEnrollmentPreflightsBeforeDrain(t *testing.T) {
 					if failure == "storage" {
 						return nil, errors.New("missing mount")
 					}
+					if failure == "saved-nas-unmounted" {
+						return nil, nil
+					}
 					return []byte("fixture " + home + " nfs rw 0 0\n"), nil
 				case "loginctl":
 					if failure == "session" {
@@ -100,8 +103,11 @@ func TestEnrollmentPreflightsBeforeDrain(t *testing.T) {
 					}
 					return []byte("yes"), nil
 				case "systemctl":
-					if strings.Contains(strings.Join(args, " "), "DropInPaths") || strings.Contains(strings.Join(args, " "), "show-environment") {
+					switch args[1] {
+					case "show", "show-environment":
 						return nil, nil
+					case "is-active":
+						return nil, installFixtureExit(3)
 					}
 					t.Fatalf("preflight changed service: %v", args)
 				case "systemd-run":
@@ -125,10 +131,10 @@ func TestEnrollmentPreflightsBeforeDrain(t *testing.T) {
 				}
 				queueReached = queueReached || operation == "GET queue"
 			}
-			if queueReached != (failure == "none") {
+			if queueReached != (failure == "none" || failure == "saved-nas-unmounted") {
 				t.Fatalf("preflight ordering: operations=%v err=%v", operations, err)
 			}
-			if failure == "none" && !strings.Contains(strings.Join(operations, ","), "systemd-run,GET queue") {
+			if queueReached && !strings.Contains(strings.Join(operations, ","), "systemd-run,GET queue") {
 				t.Fatalf("service hardware not checked before drain preparation: %v", operations)
 			}
 			after, e := os.ReadFile(c.Config)

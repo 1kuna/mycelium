@@ -349,6 +349,10 @@ func setupCommandWithInstallerTimeout(args []string, probe myce.MachineProbe, ho
 	if err := myce.ResolveEnvironmentCacheSizing(&c, explicit["environment-cache-bytes"]); err != nil {
 		return err
 	}
+	if role == "worker" {
+		// Hardware preflight prefers per-device settings over the scalar fields.
+		c = myce.OverlayHardwareSettings(c, explicit)
+	}
 	if role == "worker" && redetect {
 		probeConfig := c
 		if !explicit["gpu"] {
@@ -366,9 +370,6 @@ func setupCommandWithInstallerTimeout(args []string, probe myce.MachineProbe, ho
 			return err
 		}
 		c = myce.ApplyHardwarePreflight(c, found)
-	}
-	if role == "worker" {
-		c = myce.OverlayHardwareSettings(c, explicit)
 	}
 	if err := myce.CheckMachineInstallGate(c); err != nil {
 		return err
@@ -488,18 +489,14 @@ func setupCommandWithInstallerTimeout(args []string, probe myce.MachineProbe, ho
 			return e
 		}
 	}
+	token := env("MYCE_TOKEN", "")
+	if e = myce.PreflightInstall(ctx, c, executable, token, probe.Command); e != nil {
+		return e
+	}
 	if dry {
-		if e = myce.PreflightInstall(ctx, c, executable, env("MYCE_TOKEN", ""), probe.Command); e != nil {
-			return e
-		}
 		fmt.Println("Dry run: read-only checks passed. Deferred to install: directory creation and storage write/sync/rename probes, service-session changes, GPU access provisioning, transient service hardware checks, publication and activation.")
 		fmt.Print(c.ServiceText())
 		return nil
-	}
-	if c.Enrollment {
-		if e = myce.PreflightEnrollmentInstall(ctx, c, executable, probe.Command); e != nil {
-			return e
-		}
 	}
 	if role == "worker" && c.Detection.Platform != "fake" && c.NAS != "" && !c.Enrollment && !preservesWorkerStorage {
 		c, e = myce.PrepareOnboardingStorage(ctx, c, installed == nil && !explicit["nas"], probe.Command)
@@ -507,7 +504,7 @@ func setupCommandWithInstallerTimeout(args []string, probe myce.MachineProbe, ho
 			return e
 		}
 	}
-	if e = install(ctx, c, executable, env("MYCE_TOKEN", ""), probe.Command); e != nil {
+	if e = install(ctx, c, executable, token, probe.Command); e != nil {
 		return e
 	}
 	if role == "worker" {

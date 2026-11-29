@@ -397,17 +397,14 @@ func InstallWithRollback(ctx context.Context, c ServiceConfig, executable, token
 	return rollback, err
 }
 
-// PreflightInstall checks the ordinary install's read-only prerequisites. The
+// PreflightInstall checks the installer’s shared read-only prerequisites. The
 // transaction repeats them at install time and keeps its own rollback snapshot.
 func PreflightInstall(ctx context.Context, c ServiceConfig, executable, token string, command func(context.Context, string, ...string) ([]byte, error)) error {
 	plan, err := prepareInstall(ctx, c, executable, token, command, installFiles{}, nil)
 	if err != nil || c.SaveSettingsOnly {
 		return err
 	}
-	mode := installStoragePreview
-	if plan.existing && plan.config.PreservesWorkerStorage(plan.slotConfig) {
-		mode |= installStoragePreserveNAS
-	}
+	mode := plan.config.installStorageMode(installStoragePreview, plan.slotConfig)
 	_, err = prepareInstallStorage(ctx, plan.config, command, mode, nil)
 	return err
 }
@@ -623,10 +620,7 @@ func installWithFiles(ctx context.Context, c ServiceConfig, executable, token st
 			}
 		}
 	}()
-	mode := installStorageWrite
-	if existing && c.PreservesWorkerStorage(plan.slotConfig) {
-		mode |= installStoragePreserveNAS
-	}
+	mode := c.installStorageMode(installStorageWrite, plan.slotConfig)
 	warning, err := prepareInstallStorage(ctx, c, command, mode, files.storageFS)
 	if err != nil {
 		return err

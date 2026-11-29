@@ -18,7 +18,7 @@ func TestEnrollmentPreflightStorageWarningAndMisconfiguration(t *testing.T) {
 			}
 			return []byte("source " + c.NAS + " ext4 rw 0 0\n"), nil
 		}
-		err := PreflightEnrollmentInstall(context.Background(), c, "unused", command)
+		err := ProbeEnrollmentCandidate(context.Background(), c, nil, "unused", command)
 		if unavailable {
 			if err != nil {
 				t.Fatal("transient NAS failure blocked enrollment preflight", err)

@@ -86,6 +86,13 @@ const (
 	installStoragePreserveNAS installStorageMode = 4
 )
 
+func (c ServiceConfig) installStorageMode(mode installStorageMode, previous ServiceConfig) installStorageMode {
+	if c.PreservesWorkerStorage(previous) {
+		mode |= installStoragePreserveNAS
+	}
+	return mode
+}
+
 func prepareInstallNASMode(ctx context.Context, c ServiceConfig, command func(context.Context, string, ...string) ([]byte, error), mode installStorageMode) (result error) {
 	fs := onboardingStorageFS{lstat: os.Lstat, mkdir: os.Mkdir, probeContext: probeNASDirectoryContext}
 	return prepareInstallNASFS(ctx, c, command, mode, fs, false)

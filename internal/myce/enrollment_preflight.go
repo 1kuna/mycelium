@@ -9,28 +9,17 @@ import (
 	"strings"
 )
 
-// PreflightEnrollmentInstall runs the installer's prerequisite and service
-// hardware checks before enrollment acquires a drain. The existing service and
-// its files stay in place; the manager detects with the candidate binary and a
-// private config. Environment tools remain lazy until a recipe requires them.
-func PreflightEnrollmentInstall(ctx context.Context, c ServiceConfig, executable string, command func(context.Context, string, ...string) ([]byte, error)) (result error) {
-	if err := c.ValidateInstall(); err != nil {
-		return err
+// ProbeEnrollmentCandidate checks storage writes and service hardware before
+// explicit enrollment acquires a drain. Run it after the read-only install
+// preflight. The manager detects with the candidate binary and a private config
+// while the existing service and its files stay in place.
+func ProbeEnrollmentCandidate(ctx context.Context, c ServiceConfig, previous *ServiceConfig, executable string, command func(context.Context, string, ...string) ([]byte, error)) (result error) {
+	mode := installStorageProbe
+	if previous != nil {
+		mode = c.installStorageMode(mode, *previous)
 	}
-	roots, err := c.StateRoots()
-	if err != nil {
+	if _, err := prepareInstallStorage(ctx, c, command, mode, nil); err != nil {
 		return err
-	}
-	if err := CheckStateRoots(roots...); err != nil {
-		return err
-	}
-	if _, err := prepareInstallStorage(ctx, c, command, installStorageProbe, nil); err != nil {
-		return err
-	}
-	if c.Detection.OS == "linux" {
-		if err := validateInstallDropIns(ctx, c, command); err != nil {
-			return err
-		}
 	}
 	if c.AllowDeviceless {
 		return nil

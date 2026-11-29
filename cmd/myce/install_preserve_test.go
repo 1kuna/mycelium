@@ -122,6 +122,7 @@ func TestInstallEnrolledWorkerWithoutNAS(t *testing.T) {
 				t.Fatal(err)
 			}
 			c.HostID = "fixture-host"
+			c.Enrollment = true
 			c.RequireMountedNAS = layout == "saved mount"
 			if layout == "no NAS configured" {
 				c.NAS, c.Checkpoints, c.ModelRoot, c.EnvironmentRoot = "", "", "", ""
@@ -167,14 +168,21 @@ func TestInstallEnrolledWorkerWithoutNAS(t *testing.T) {
 			defer server.Close()
 			address := "https://" + listener.Addr().String()
 
-			loaded, activations := true, 0
-			probe := myce.MachineProbe{OS: "darwin", Arch: "arm64", Command: func(_ context.Context, name string, args ...string) ([]byte, error) {
+			loaded, activations, serviceProbes := true, 0, 0
+			var refuseSignature bool
+			probe := myce.MachineProbe{OS: "darwin", Arch: "arm64"}
+			probe.Command = func(ctx context.Context, name string, args ...string) ([]byte, error) {
 				switch name {
+				case "/usr/sbin/system_profiler":
+					return []byte("Metal: Supported"), nil
 				case "myce:mounts-nowait":
 					return nil, nil
 				case "codesign":
 					switch args[0] {
 					case "--verify":
+						if refuseSignature {
+							return nil, installFixtureExit(1)
+						}
 						return nil, nil
 					case "-dv":
 						return []byte("Identifier=io.github.1kuna.mycelium\nAuthority=Developer ID Application: Fixture\n(runtime)"), nil
@@ -198,11 +206,21 @@ func TestInstallEnrolledWorkerWithoutNAS(t *testing.T) {
 						return nil, nil
 					case "bootstrap":
 						if filepath.Base(args[2]) == "probe.plist" {
-							result, err := json.Marshal(myce.HardwarePreflight{Detection: c.Detection})
+							serviceProbes++
+							dir := filepath.Dir(args[2])
+							config, err := myce.ReadServiceConfig(filepath.Join(filepath.Dir(dir), "config.json"))
 							if err != nil {
 								return nil, err
 							}
-							return nil, os.WriteFile(filepath.Join(filepath.Dir(args[2]), "result.json"), result, 0600)
+							hardware, err := myce.PreflightHardware(ctx, config, probe)
+							if err != nil {
+								return nil, err
+							}
+							result, err := json.Marshal(hardware)
+							if err != nil {
+								return nil, err
+							}
+							return nil, os.WriteFile(filepath.Join(dir, "result.json"), result, 0600)
 						}
 						loaded = true
 						activations++
@@ -210,27 +228,59 @@ func TestInstallEnrolledWorkerWithoutNAS(t *testing.T) {
 					}
 				}
 				return nil, fmt.Errorf("unexpected fixture command %s %v", name, args)
-			}}
+			}
 
 			base := []string{"install", "worker", "--config", c.Config}
 			if layout == "legacy mount" {
 				base = append(base, "--require-mounted-nas=false")
 			}
-			if err := setupCommandWithProbe(append(base, "--queue", address, "--dry-run"), probe, home); err != nil {
-				t.Errorf("repair preview: %v", err)
+			for _, mode := range []string{"preview", "apply"} {
+				signatureArgs := append(append([]string(nil), base...), "--queue", address)
+				args := append(append([]string(nil), base...), "--nas", filepath.Join(home, "different-unmounted-nas"))
+				if mode == "preview" {
+					signatureArgs = append(signatureArgs, "--dry-run")
+					args = append(args, "--dry-run")
+				}
+				refuseSignature = true
+				err := setupCommandWithProbe(signatureArgs, probe, home)
+				refuseSignature = false
+				if err == nil || !strings.Contains(err.Error(), "Mac update would change privacy identity") {
+					t.Fatalf("%s did not enforce the saved signing identity: %v", mode, err)
+				}
+				var refusal *myce.PreflightError
+				if err := setupCommandWithProbe(args, probe, home); !errors.As(err, &refusal) || refusal.Code != "nas_not_mounted" {
+					t.Fatalf("%s accepted a changed unmounted NAS: %v", mode, err)
+				}
 			}
-			if activations != 0 {
-				t.Fatal("preview activated the worker")
+			if activations != 0 || serviceProbes != 0 {
+				t.Fatal("refused install changed service state")
+			}
+			executable, err := os.Executable()
+			if err != nil {
+				t.Fatal(err)
+			}
+			candidateHash, err := myce.FileSHA256(executable)
+			if err != nil {
+				t.Fatal(err)
 			}
 			for _, step := range []struct {
-				name string
-				args []string
+				name, queue string
+				reserve     float64
+				args        []string
 			}{
-				{"repair", []string{"--queue", address}},
-				{"reserve", []string{"--reserve-memory-gb", "0"}},
-				{"upgrade", nil},
+				{name: "upgrade", queue: c.Queue, reserve: 4},
+				{name: "repair", queue: address, reserve: 4, args: []string{"--queue", address}},
+				{name: "reserve", queue: address, reserve: 0, args: []string{"--reserve-memory-gb", "0"}},
 			} {
-				if err := setupCommandWithProbe(append(base, step.args...), probe, home); err != nil {
+				args := append(append([]string(nil), base...), step.args...)
+				beforeActivations, beforeProbes := activations, serviceProbes
+				if err := setupCommandWithProbe(append(args, "--dry-run"), probe, home); err != nil {
+					t.Fatalf("%s preview: %v", step.name, err)
+				}
+				if activations != beforeActivations || serviceProbes != beforeProbes {
+					t.Fatalf("%s preview changed service state", step.name)
+				}
+				if err := setupCommandWithProbe(args, probe, home); err != nil {
 					t.Fatalf("%s: %v", step.name, err)
 				}
 				saved, err := myce.ReadServiceConfig(c.Config)
@@ -238,32 +288,31 @@ func TestInstallEnrolledWorkerWithoutNAS(t *testing.T) {
 					t.Fatal(err)
 				}
 				if err := myce.ValidateInstallIdentity(c, saved); err != nil || saved.Name != c.Name ||
-					saved.JoiningFile != c.JoiningFile || saved.Queue != address || saved.NAS != c.NAS ||
+					!saved.Enrollment || saved.JoiningFile != c.JoiningFile || saved.Queue != step.queue || saved.NAS != c.NAS ||
 					saved.Checkpoints != c.Checkpoints || saved.ModelRoot != c.ModelRoot || saved.EnvironmentRoot != c.EnvironmentRoot ||
 					saved.RequireMountedNAS != c.RequireMountedNAS {
 					t.Fatalf("%s changed worker identity or saved storage, or lost the new address: %v", step.name, err)
 				}
-				wantReserve := c.Detection.ReserveGB
-				if step.name != "repair" {
-					wantReserve = 0
+				if saved.Detection.ReserveGB != step.reserve {
+					t.Fatalf("%s: reserve %g, want %g", step.name, saved.Detection.ReserveGB, step.reserve)
 				}
-				if saved.Detection.ReserveGB != wantReserve {
-					t.Fatalf("%s: reserve %g, want %g", step.name, saved.Detection.ReserveGB, wantReserve)
+				if len(saved.MachineDevices) != 1 || saved.MachineDevices[0].Detection.ReserveGB != step.reserve {
+					t.Fatalf("%s did not save the selected Metal device's reserve", step.name)
 				}
 				got, err := myce.ReadInvitation(saved.JoiningFile)
-				invitation.Address = address
+				invitation.Address = step.queue
 				if err != nil || got != invitation {
 					t.Fatalf("%s changed joining authority or lost its address: %v", step.name, err)
 				}
 				if data, err := os.ReadFile(c.Credentials); err != nil || !bytes.Equal(data, credential) {
 					t.Fatalf("%s changed the installed credential: %v", step.name, err)
 				}
+				if installedHash, err := myce.FileSHA256(c.Binary); err != nil || installedHash != candidateHash {
+					t.Fatalf("%s did not publish the candidate binary: %v", step.name, err)
+				}
 			}
 			if activations != 3 {
 				t.Fatalf("activated %d times, want 3", activations)
-			}
-			if installed, err := os.Stat(c.Binary); err != nil || installed.Size() <= int64(len(incumbent)) {
-				t.Fatalf("replacement binary was not published: %v", err)
 			}
 			if _, err := os.Stat(nas); !errors.Is(err, os.ErrNotExist) {
 				t.Fatalf("install touched the unmounted NAS path: %v", err)
