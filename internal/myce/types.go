@@ -676,7 +676,7 @@ type Job struct {
 type Machine struct {
 	MemoryShadow      *MemoryShadowReport `json:"memory_shadow,omitempty"`
 	memoryShadowOrder uint64
-	memoryShadowAt    time.Time
+	ramOwners         ramOwnersSample
 	qualificationMemo map[extensionQualificationKey]string // One scheduling/observation pass; never persisted.
 	InventoryProbe    *InventoryObservation                `json:"inventory_probe,omitempty"`
 	// Durable identity, enrolment, settings and session fence, plus the
@@ -821,15 +821,25 @@ type Machine struct {
 // (which that reading already excludes), or the enforced allowance. Room is
 // signed; below zero is debt. Status-only and recomputed on every read.
 type HostMemoryTerms struct {
-	CapacityGB   float64 `json:"capacity_gb"`
-	ChargedGB    float64 `json:"charged_gb"`
-	RoomGB       float64 `json:"room_gb"`
-	AvailableGB  float64 `json:"available_gb"` // Reported worker availability after its explicit reserve.
-	LiveGB       float64 `json:"live_gb"`      // Physical arm after the effective keep and before holds.
-	PendingGB    float64 `json:"pending_gb"`   // Unused growth of current charges.
-	AllowanceGB  float64 `json:"allowance_gb,omitempty"`
-	OwnersHoldGB float64 `json:"owners_hold_gb,omitempty"`
-	OwnersPeakGB float64 `json:"owners_peak_gb,omitempty"`
+	CapacityGB   float64          `json:"capacity_gb"`
+	ChargedGB    float64          `json:"charged_gb"`
+	RoomGB       float64          `json:"room_gb"`
+	AvailableGB  float64          `json:"available_gb"` // Reported worker availability after its explicit reserve.
+	LiveGB       float64          `json:"live_gb"`      // Physical arm after the effective keep and before holds.
+	PendingGB    float64          `json:"pending_gb"`   // Unused growth of current charges.
+	AllowanceGB  float64          `json:"allowance_gb,omitempty"`
+	OwnersHoldGB float64          `json:"owners_hold_gb,omitempty"`
+	OwnersPeakGB float64          `json:"owners_peak_gb,omitempty"`
+	OwnersWindow *RAMOwnersStatus `json:"owners_window,omitempty"`
+}
+
+// RAMOwnersStatus explains how the R5 deduction was computed and how much
+// below-peak observation time has accrued towards lapsing the retained peak.
+type RAMOwnersStatus struct {
+	Source           string  `json:"source,omitempty"`
+	WindowState      string  `json:"state"`
+	WindowSeconds    float64 `json:"window_seconds"`
+	BelowPeakSeconds float64 `json:"below_peak_seconds"`
 }
 
 type Execution struct {

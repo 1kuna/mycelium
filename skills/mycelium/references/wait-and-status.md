@@ -53,7 +53,10 @@ Job selectors and flags can go in either order. Use `--` to end flag parsing.
   `jobs` for placement diagnostics. Read `host_memory.available_gb` alongside
   `live_gb` after the effective keep, `pending_gb` for outstanding growth,
   `allowance_gb` for the RAM allowance and `owners_hold_gb` for the retained
-  deduction against `owners_peak_gb`. `room_gb` is admissible RAM
+  deduction against `owners_peak_gb`. `owners_window.source` distinguishes
+  current attribution, a physical bound that reserves room for the full peak,
+  and unavailable evidence. Its state and below-peak seconds show whether the
+  hold is progressing, paused, waiting for proof or lapsed. `room_gb` is admissible RAM
   (`capacity_gb` minus `charged_gb`, with negative values showing debt).
   `free_host_memory_gb`, `host_memory_in_use_gb`, `host_available_memory_gb`,
   `effective_host_memory_budget_gb` and `memory_allowance_bytes` are legacy

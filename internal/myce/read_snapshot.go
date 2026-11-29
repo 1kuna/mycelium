@@ -922,7 +922,7 @@ func (q *Queue) freezeReadCapture() *committedReadCapture {
 	for key, m := range q.s.Machines {
 		ledgers[key] = observationMachineLedger{healthDelivery: q.freezeHostHealthDelivery(m),
 			toolInventory: m.toolInventory, cpuLedger: m.cpuLedger, cpuCapacityBeforeControl: m.cpuCapacityBeforeControl,
-			memoryShadow:           m.MemoryShadow,
+			memoryShadow: m.MemoryShadow, ramOwners: m.ramOwners,
 			modelReservationDebtGB: m.modelReservationDebtGB, hostReservationDebtGB: m.hostReservationDebtGB}
 		fresh[key] = readFreshness{m.LastSeen, q.unreported[key]}
 	}
@@ -1113,7 +1113,7 @@ func (capture *committedReadCapture) detachedQueue(ctx context.Context, readAt t
 		copy.toolInventory = l.toolInventory
 		copy.cpuLedger = l.cpuLedger
 		copy.cpuCapacityBeforeControl = l.cpuCapacityBeforeControl
-		copy.MemoryShadow = l.memoryShadow
+		copy.MemoryShadow, copy.ramOwners = l.memoryShadow, l.ramOwners
 		copy.modelReservationDebtGB = l.modelReservationDebtGB
 		copy.hostReservationDebtGB = l.hostReservationDebtGB
 		source.s.Machines[key] = &copy

@@ -93,7 +93,9 @@ A run is **clean** only when every counter in its row was read for the whole run
     - x is their use now: the pool's used memory less the attempts' footprints;
     - X is the use the stop's forecast took them to.
 
-    S subtracts it like any other hold, so R1 waits until a job fits beside the owners' peak, not just their current use. A later stop within E only raises X. The hold lapses once their use has stayed below X for its window, 24 h at first. A stop within E that sets an owners' hold on a pool whose last one lapsed less than one window ago reinstates it with twice that window: 48 h, then 96 h. The window returns to 24 h once a full window passes after a lapse with no reinstatement.
+    S subtracts the hold, so R1 waits until a job fits beside the owners' peak. When positive attribution is unavailable, a fresh physical reading bounds S by the RAM that would remain with X, keep and all Mycelium commitments resident. A later stop within E only raises X.
+    The hold lapses after 24 h of below-peak evidence at first. Total physical use below X can prove that the owners are below X. Gaps pause the window and a confirmed return to X resets it.
+    Within one window of a lapse, either a new within-E stop with owners' evidence or a confirmed return to the old peak reinstates the hold with twice that window: 48 h, then 96 h. The window returns to 24 h once a full window passes after a lapse without reinstatement.
     On a discrete card, the driver free counter and the attempt counters have separate cadences.
     The difference between them cannot attribute growth to another owner.
     Card stops use driver free and the current attempts' growth.

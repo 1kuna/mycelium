@@ -139,7 +139,7 @@ func (q *Queue) hostMemoryTerms(m *Machine) *HostMemoryTerms {
 	return &HostMemoryTerms{
 		CapacityGB: l.SignedRoomGB + l.ReservedGB, ChargedGB: l.ReservedGB, RoomGB: l.SignedRoomGB,
 		AvailableGB: l.AvailableGB, LiveGB: l.CapacityGB, PendingGB: l.GrowthGB, AllowanceGB: q.poolAllowance(m),
-		OwnersHoldGB: l.OwnersHoldGB, OwnersPeakGB: l.OwnersPeakGB,
+		OwnersHoldGB: l.OwnersHoldGB, OwnersPeakGB: l.OwnersPeakGB, OwnersWindow: l.OwnersWindow,
 	}
 }
 

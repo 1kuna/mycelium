@@ -182,6 +182,17 @@ excludes the explicit reserve and owner charges include launch slack.
 A machine's `host_memory` shows the same deduction and peak, along with the
 reported availability, live RAM after the effective keep, pending growth,
 allowance and resulting admission room.
+
+`owners_window.source` names the deduction's input. `attributed` uses the
+current owners' use. `physical_peak_bound` uses fresh physical evidence to
+cap room at the amount that would remain with the full retained peak,
+effective keep and Mycelium commitments resident. `unavailable` deducts the
+full peak while the queue lacks either kind of evidence. The window reports
+seconds proven below peak and the seconds required to lapse. Missing or
+ambiguous evidence pauses progress. A confirmed return to the peak clears
+that progress. A return within one window of a lapse reinstates the hold
+with the existing doubled window.
+
 A later machine reading may describe different occupancy. Linux
 `MemAvailable` includes reclaimable cache. Missing evidence stays unknown.
 
