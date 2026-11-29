@@ -46,7 +46,18 @@ func TestStartedPreparationKeepsExactWorkerSlot(t *testing.T) {
 	// owns the worker. A second job needs the same key on the sibling card.
 	changeDevice(t, q, m.HostID, "1", "disable")
 	need.Needs.GPU = &GPUSelection{Devices: []string{"0"}}
-	submit(t, q, need)
+	sibling := submit(t, q, need)
+	var delayed HostLaunch
+	if err := q.update(func() error {
+		view := allocationMachine(q.s.Machines[m.ID], []string{"0"})
+		delayed = q.issuePreparationFor(view, "environment", recipe.Key, sibling)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := q.AuthorizeLaunch(delayed); err == nil {
+		t.Fatal("delayed sibling offer acquired an already started worker slot")
+	}
 	ready := need
 	ready.Environment.Name = ""
 	waiting := submit(t, q, ready)

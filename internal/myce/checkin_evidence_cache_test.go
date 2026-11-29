@@ -142,10 +142,10 @@ func TestCheckinPlanningOutcomeEquivalence(t *testing.T) {
 				t.Fatal(err)
 			}
 			got := fmt.Sprintf("%x", sha256.Sum256(data))
-			// The unoccupied case includes the cold accelerator diagnostic
-			// with its positive RAM bootstrap floor. Keep every job and pick
-			// in the snapshot.
-			want := map[bool]string{true: "a77a8cc52a630c2f00d1dfabbaf7c11d289cddf7dfa2b9358edf717d0cae2455", false: "1da036d216cf72d0a910369c59db1ef4a1c26b25fb77a32652b76ccc5a9ebb3f"}[occupied]
+			// The unoccupied case reports waiting for a worker on fitting
+			// auto-sized targets. Its job records and picks match the earlier
+			// snapshot apart from those corrected reasons.
+			want := map[bool]string{true: "a77a8cc52a630c2f00d1dfabbaf7c11d289cddf7dfa2b9358edf717d0cae2455", false: "58da4d26d2d553ece59b04f41d8640bf201597527b1f497b965af5e97e73fbaf"}[occupied]
 			t.Logf("occupied=%v jobs=%d picks=%d digest=%s", occupied, len(jobs), len(picks), got)
 			if got != want {
 				t.Logf("planning records: %s", data)

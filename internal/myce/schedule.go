@@ -156,14 +156,18 @@ func (q *Queue) waitingHold(j *Job, machines map[string]*Machine, jobs map[strin
 				memory += r.Spec.Needs.MemoryGB
 			}
 		}
-		if q.fits(j, m, memory) && q.placementAllowed(j, m) {
-			if memory == m.FreeMemoryGB {
-				if !environmentReady(j, m) {
-					return newHold("unprepared", environmentWaitingReason(j, m))
-				}
-				return newHold("waiting_for_worker", "waiting for a worker to pull this job")
+		for _, candidate := range q.memoryCandidates(j, m) {
+			needs := candidate.Spec.Needs
+			if !q.placementAllowed(candidate, m) || !hostFits(m, needs.MemoryGB, needs.HostMemoryGB) || !q.fitsResources(candidate, m, memory) {
+				continue
 			}
-			return newHold("capacity", reservationWaitReason(m, false, 0))
+			if !q.workerIdle(m, candidate) || !q.poolCustodyAllows(candidate, m) || needs.MemoryGB > m.FreeMemoryGB {
+				return newHold("capacity", reservationWaitReason(m, !needs.cpuOnly(), 0))
+			}
+			if !environmentReady(candidate, m) {
+				return newHold("unprepared", environmentWaitingReason(candidate, m))
+			}
+			return newHold("waiting_for_worker", "waiting for a worker to pull this job")
 		}
 	}
 	diskReasons := []string{}
@@ -396,6 +400,8 @@ func (q *Queue) noFitTargetDetails(j *Job, machines []*Machine) string {
 			switch dimension {
 			case "gone", "leaving", "recovering", "availability":
 				why = HyphaAvailability(m)
+			case "checkpoint":
+				why = "waiting for saved progress storage"
 			case "host memory capacity unavailable", "host memory declaration is 0 GiB; allowance or enforced ceilings require a positive declaration":
 				why = dimension
 			case "GPU memory":
@@ -411,7 +417,9 @@ func (q *Queue) noFitTargetDetails(j *Job, machines []*Machine) string {
 					why += "; requires " + resourceWords(p)
 				}
 			}
-			reasons = append(reasons, why)
+			if !slices.Contains(reasons, why) {
+				reasons = append(reasons, why)
+			}
 		}
 		if len(reasons) == 0 && pooledMemory(chosen) {
 			if why := q.poolCustodyWaitingReason(chosen, m); why != "" {
