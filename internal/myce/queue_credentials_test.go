@@ -88,6 +88,7 @@ func TestSharedQueueMemberScopedCredentialHandover(t *testing.T) {
 		t.Fatal("scoped request did not reach the coordinator:", err)
 	}
 	requireScopeStatus(t, reader.Call(t.Context(), http.MethodGet, sharedReplicaPath, nil, nil), http.StatusForbidden)
+	requireScopeStatus(t, reader.Call(t.Context(), http.MethodPost, sharedTurnPath, nil, nil), http.StatusForbidden)
 	first.stop(t, syscall.SIGTERM)
 	proofLeader(t, a, second, turn.number)
 	if _, err := reader.GetJob(t.Context(), job.ID); err != nil {

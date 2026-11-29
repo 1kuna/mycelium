@@ -945,7 +945,7 @@ entries:
 
             issue = cli(["credential", "issue", "--project", "alpha",
                          "--capabilities", "read,control,submit", "--out", str(path)], owner)
-            self.assertEqual(issue.returncode, 0, issue.stderr)
+            self.assertEqual(issue.returncode, 0, "credential issuance failed")
             self.assertEqual(path.stat().st_mode & 0o777, 0o600)
             token = path.read_text().strip()
             self.assertTrue(token and token not in issue.stdout + issue.stderr,
@@ -969,6 +969,19 @@ entries:
             result = cli(["cancel", "--wait", own["id"]], service)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(scoped.wait(own["id"], timeout=5)["state"], "cancelled")
+            seed = home / "input"
+            seed.write_bytes(b"project-owned input")
+            ref = self.client.upload_file(seed, project="alpha")
+            output = scoped.submit(self.spec(
+                [sys.executable, "-c", "open('empty.txt', 'w').close()"],
+                project="alpha", files={"input": ref}, outputs={"empty.txt": "results"}))
+            finished = scoped.wait(output["id"], timeout=15)
+            self.assertEqual(finished["state"], "succeeded", finished.get("reason"))
+            files = scoped.download_results(finished, home / "python-output")
+            self.assertEqual(files["empty.txt"].read_bytes(), b"")
+            download = cli(["result", output["id"], "--out", str(home / "cli-output")], service)
+            self.assertEqual(download.returncode, 0, download.stderr)
+            self.assertEqual((home / "cli-output" / "empty.txt").read_bytes(), b"")
             revoked = cli(["credential", "revoke", receipt["id"]], owner)
             self.assertEqual(revoked.returncode, 0, revoked.stderr)
             with self.assertRaises(APIError) as caught:

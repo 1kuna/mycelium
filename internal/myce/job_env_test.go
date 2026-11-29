@@ -71,7 +71,7 @@ func TestJobEnvironmentAllowlistBatchCommand(t *testing.T) {
 	s.Run.Sidecars = nil
 	s.Run.Command = []string{"sh", "-c", `env > "$NATIVE_TEST_DIR/plain.env" && cd "$TMPDIR" && pwd -P > "$NATIVE_TEST_DIR/tmp.real"`}
 	s.Run.Env["RUN_ENV"] = "kept"
-	s.Run.Env["AUTHORED_QUEUE_CREDENTIAL"] = workerSessionEnv["LC_SCOPED_CREDENTIAL"]
+	s.Run.Env["AUTHORED_QUEUE_CREDENTIAL"] = "Bearer " + workerSessionEnv["LC_SCOPED_CREDENTIAL"]
 	// The job's own thread setting wins, even above its allotment off a shared host.
 	s.Run.Env["OMP_NUM_THREADS"] = "3"
 	s.Needs.CPUCores = 2
@@ -100,13 +100,13 @@ func TestJobEnvironmentAllowlistNativeGroup(t *testing.T) {
 	// Shell members report exactly what the worker passed; the Go helper re-isolates HOME.
 	s.Run.Command = []string{"sh", "-c", `while [ ! -e "$NATIVE_TEST_DIR/side.env" ]; do sleep 0.05; done; env > "$NATIVE_TEST_DIR/main.env"`}
 	s.Run.Env["RUN_ENV"] = "kept"
-	s.Run.Env["AUTHORED_QUEUE_CREDENTIAL"] = workerSessionEnv["LC_SCOPED_CREDENTIAL"]
+	s.Run.Env["AUTHORED_QUEUE_CREDENTIAL"] = "Bearer " + workerSessionEnv["LC_SCOPED_CREDENTIAL"]
 	// An authored name on main must not let helpers fall back to the worker's value.
 	s.Run.Env["DISPLAY"] = ":authored"
 	s.Run.Sidecars[0].Command = []string{"sh", "-c", `env > "$NATIVE_TEST_DIR/side.env.partial" && mv "$NATIVE_TEST_DIR/side.env.partial" "$NATIVE_TEST_DIR/side.env"; exec sleep 60`}
 	s.Run.Sidecars[0].Readiness = nil
 	s.Run.Sidecars[0].Env["RAYON_NUM_THREADS"] = "5"
-	s.Run.Sidecars[0].Env["AUTHORED_QUEUE_CREDENTIAL"] = workerSessionEnv["LC_SCOPED_CREDENTIAL"]
+	s.Run.Sidecars[0].Env["AUTHORED_QUEUE_CREDENTIAL"] = "Bearer " + workerSessionEnv["LC_SCOPED_CREDENTIAL"]
 	r := nativeStart(t, s, "fake")
 	if result := nativeFinish(t, r); !result.Success {
 		t.Fatal(result)

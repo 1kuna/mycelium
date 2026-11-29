@@ -336,8 +336,9 @@ class Client:
                     raise ValueError("queue endpoints must be HTTP(S) origins without credentials, paths or queries")
         if len(self._origins) > 1 and os.environ.get("MYCE_DEV_SESSION_ROOT"):
             raise ValueError("a queue endpoint list requires explicit fleet credentials outside dev authority")
-        if credential_file:
-            token = _read_scoped_credential(credential_file)
+        self._credential_file = os.path.abspath(credential_file) if credential_file else None
+        if self._credential_file:
+            token = _read_scoped_credential(self._credential_file)
         self.token = os.environ.get("MYCE_TOKEN", "") if token is None else token
         self._scoped = _SCOPED_TOKEN.fullmatch(self.token) is not None
         # run_entry hands the CLI the same authority without passing the token:
@@ -732,7 +733,16 @@ class Client:
         adapter = root / ".mycelium" / "adapter.yaml" if adapter is None else Path(adapter).absolute()
         command = [binary, "run", "--queue", ",".join(self._origins), "--adapter", str(adapter)]
         environment = dict(os.environ)
-        if self._authority != "environment":
+        if self._authority == "environment" and self._scoped:
+            # Keep the same authority even if the service environment changed
+            # since construction. The child prefers a scoped file over MYCE_TOKEN.
+            environment.pop("MYCE_PROJECT_TOKEN_FILE", None)
+            environment.pop("MYCE_TOKEN", None)
+            if self._credential_file:
+                environment["MYCE_PROJECT_TOKEN_FILE"] = self._credential_file
+            else:
+                environment["MYCE_TOKEN"] = self.token
+        elif self._authority != "environment":
             # Installed authority only: an exported credential must not override it.
             for variable in ("MYCE_TOKEN", "MYCE_QUEUE", "MYCE_JOINING_FILE", "MYCE_PROJECT_TOKEN_FILE"):
                 environment.pop(variable, None)

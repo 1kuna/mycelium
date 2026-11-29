@@ -12,7 +12,10 @@ import (
 	"sync"
 )
 
-const scopedCredentialPrefix = "myce_project_"
+const (
+	scopedCredentialPrefix        = "myce_project_"
+	scopedCredentialEncodedLength = 43 // Raw base64url encoding of 32 random bytes.
+)
 
 const scopedCredentialsSchema = `CREATE TABLE IF NOT EXISTS scoped_credentials (
 	id TEXT PRIMARY KEY, digest BLOB NOT NULL UNIQUE, project TEXT NOT NULL, capabilities INTEGER NOT NULL
@@ -53,7 +56,7 @@ type scopedCredentialStore struct {
 
 func IsScopedQueueCredential(token string) bool {
 	encoded, ok := strings.CutPrefix(token, scopedCredentialPrefix)
-	if !ok || len(encoded) != base64.RawURLEncoding.EncodedLen(32) {
+	if !ok || len(encoded) != scopedCredentialEncodedLength {
 		return false
 	}
 	var secret [33]byte

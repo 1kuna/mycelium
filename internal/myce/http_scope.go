@@ -4,6 +4,8 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/json"
+	"fmt"
 	"net/http"
 	"reflect"
 	"sort"
@@ -151,6 +153,10 @@ func (q *Queue) scopedStatus(w http.ResponseWriter, r *http.Request, options sta
 		respond(w, nil, queueScopeForbidden())
 		return
 	}
+	if err := admitObservationProjection(ctx); err != nil {
+		respond(w, nil, err)
+		return
+	}
 	options.project = scope.project
 	// Full history still uses the bounded history page, with normal cursors.
 	options.full = false
@@ -187,11 +193,28 @@ func (q *Queue) scopedStatus(w http.ResponseWriter, r *http.Request, options sta
 		return
 	}
 	sort.Slice(jobs, func(i, j int) bool { return historyBefore(jobs[i], jobs[j]) })
-	respond(w, struct {
+	reply := struct {
 		Now      time.Time       `json:"now"`
 		Jobs     []*Job          `json:"jobs"`
 		JobsPage *StatusJobsPage `json:"jobs_page"`
-	}{now, jobs, &selection.page}, credentialStillActive(ctx))
+	}{now, jobs, &selection.page}
+	if err := chargeProjectionValue(ctx, reply); err != nil {
+		respond(w, nil, err)
+		return
+	}
+	data, err := json.Marshal(reply)
+	if err == nil {
+		err = credentialStillActive(ctx)
+	}
+	if peer, ok := ctx.Value(peerResponseBudgetKey{}).(int64); ok && err == nil && int64(len(data)) > peer {
+		err = &HTTPError{Status: 503, Code: "projection_capacity_exceeded", Message: fmt.Sprintf("status response requires %d bytes; fitting bytes=%d", len(data), peer)}
+	}
+	if err != nil {
+		respond(w, nil, err)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_, _ = w.Write(data)
 }
 
 func (q *Queue) authorizeScopedResolve(ctx context.Context, request ResolveRequest) error {

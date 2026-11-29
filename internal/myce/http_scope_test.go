@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -248,6 +249,32 @@ func TestScopedQueueCredentialsRetryPinAndFileCustody(t *testing.T) {
 		if err := c.Call(ctx, http.MethodGet, path, nil, nil); err != nil {
 			t.Fatal(err)
 		}
+	}
+	blobPath := q.files.blob(input)
+	before, err := os.Stat(blobPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Call(ctx, http.MethodHead, blob, nil, nil); err != nil {
+		t.Fatal("read credential could not verify its own blob:", err)
+	}
+	after, err := os.Stat(blobPath)
+	if err != nil || !after.ModTime().Equal(before.ModTime()) {
+		t.Fatal("a scoped HEAD refreshed upload custody")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodHead, c.URL+blob, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+c.Token)
+	req.Header.Set("X-Myce-Upload-Purpose", fileImportUploadPurpose)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("upload purpose through scoped HEAD returned %d", resp.StatusCode)
 	}
 	retry := spec("experiment")
 	retry.Project, retry.SubmissionKey, retry.RetryPin = "foreign", "scoped-retry", pin.ID

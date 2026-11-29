@@ -71,7 +71,7 @@ func issueCredentialFile(ctx context.Context, client myce.Client, request myce.Q
 	}
 	_, err = io.WriteString(file, issue.Token+"\n")
 	if err = errors.Join(err, file.Sync(), file.Close()); err != nil {
-		return errors.Join(fmt.Errorf("cannot save credential; revoke ID %s", issue.ID), os.Remove(path))
+		return errors.Join(fmt.Errorf("cannot save credential. Revoke ID %s", issue.ID), os.Remove(path))
 	}
 	return json.NewEncoder(out).Encode(struct {
 		ID string `json:"id"`

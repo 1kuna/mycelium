@@ -777,7 +777,13 @@ func (w *uploadResponse) finish() {
 	_, _ = w.ResponseWriter.Write(body)
 }
 func (s *FileStore) serveBlob(w http.ResponseWriter, r *http.Request, metadata bool) {
-	if r.Method == http.MethodHead && (r.Header.Get("X-Myce-Input-Claim") != "" || r.Header.Get("X-Myce-File-Attempt") != "") {
+	ownerUploadProbe := r.Method == http.MethodHead && requestScope(r.Context()) == nil
+	if r.Method == http.MethodHead && !ownerUploadProbe &&
+		(r.Header.Get("X-Myce-Input-Claim") != "" || r.Header.Get("X-Myce-File-Attempt") != "" || r.Header.Get("X-Myce-Upload-Purpose") != "") {
+		respond(w, nil, queueScopeForbidden())
+		return
+	}
+	if ownerUploadProbe && (r.Header.Get("X-Myce-Input-Claim") != "" || r.Header.Get("X-Myce-File-Attempt") != "") {
 		parsed, err := fileStoreSubmissionRequest(r)
 		if err != nil {
 			respond(w, nil, err)
@@ -795,7 +801,7 @@ func (s *FileStore) serveBlob(w http.ResponseWriter, r *http.Request, metadata b
 		}
 		r = r.WithContext(claimCtx)
 	}
-	if r.Method == http.MethodHead {
+	if ownerUploadProbe {
 		// HEAD is upload deduplication authority. Fence verification and refresh
 		// together; GET needs only its open descriptor to survive collection.
 		s.lifecycle.RLock()
@@ -866,7 +872,7 @@ func (s *FileStore) serveBlob(w http.ResponseWriter, r *http.Request, metadata b
 		failure("store_verify", verifyErr)
 		return
 	}
-	if r.Method == http.MethodHead {
+	if ownerUploadProbe {
 		if err := s.checkAttempt(r.Context()); err != nil {
 			respond(w, nil, err)
 			return
@@ -889,7 +895,7 @@ func (s *FileStore) serveBlob(w http.ResponseWriter, r *http.Request, metadata b
 	// An explicit import HEAD promotes an eligible input to an unmarked import.
 	// Ordinary HasFile/HEAD probes never change its purpose. This avoids POST's
 	// global upload-creation lock for duplicate checkpoints and other imports.
-	if r.Method == http.MethodHead && r.Header.Get("X-Myce-Upload-Purpose") == fileImportUploadPurpose {
+	if ownerUploadProbe && r.Header.Get("X-Myce-Upload-Purpose") == fileImportUploadPurpose {
 		if err = s.recordUpload(hash, fileImportUploadPurpose, false, r.Context()); err != nil {
 			http.Error(w, "upload purpose persistence unavailable", 503)
 			return
