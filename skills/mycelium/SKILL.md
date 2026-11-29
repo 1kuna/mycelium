@@ -69,6 +69,8 @@ second lists ready targets and blockers, with which side must act. For
 extensions it also identifies targets that ordinary submission can activate
 through native qualification. Both checks are read-only.
 Resolve checks top-level `after` edges against accepted producer outputs, and submission revalidates the dependency.
+Resolve and submission use the same memory capacity for target eligibility.
+When the target fits but room is tight, submit and let the job queue.
 Close every gap your software could reasonably cover before you submit.
 [Read the portability report](references/portability.md#read-the-portability-report)
 explains each field.

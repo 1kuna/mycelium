@@ -201,6 +201,11 @@ func (q *Queue) jobHold(j *Job, resolving bool, scans ...*placementScan) (blocke
 	if wait.Kind == ephemeralIsolationHold {
 		b.Reason = wait.Reason
 	}
+	if wait.Kind == "memory_capacity" && j.Attempt == 0 && len(compatibleHosts) != 0 {
+		// A first attempt with an eligible pool is waiting on live room.
+		// Retries still report the reach needed to improve on a measured stop.
+		return newHold(memoryWaitReason, reason)
+	}
 	if specificWaitKind(wait.Kind) {
 		return b
 	}

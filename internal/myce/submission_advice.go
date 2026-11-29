@@ -77,6 +77,7 @@ func (q *Queue) captureSubmissionAdvice() *submissionAdviceSnapshot {
 	for key, m := range q.s.Machines {
 		snapshot.ledgers[key] = observationMachineLedger{healthDelivery: q.freezeHostHealthDelivery(m),
 			toolInventory: m.toolInventory, cpuLedger: m.cpuLedger,
+			memoryShadow:           m.MemoryShadow,
 			modelReservationDebtGB: m.modelReservationDebtGB, hostReservationDebtGB: m.hostReservationDebtGB}
 	}
 	q.freezeContactView(v)
@@ -144,6 +145,7 @@ func (s *submissionAdviceSnapshot) planner(ctx context.Context) (*Queue, error) 
 			m.HostHealth.delivery = l.healthDelivery
 		}
 		m.toolInventory, m.cpuLedger = l.toolInventory, l.cpuLedger
+		m.MemoryShadow = l.memoryShadow // Preserve the negotiated sizing protocol, as status does.
 		m.modelReservationDebtGB, m.hostReservationDebtGB = l.modelReservationDebtGB, l.hostReservationDebtGB
 	}
 	// Catalog construction copies each curve and builds private lookup maps
