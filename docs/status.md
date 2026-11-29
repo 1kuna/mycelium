@@ -2,12 +2,21 @@
 
 `myce status` shows current work, machines, holds and health conditions.
 `--json` returns the compact view (`CompactStatus`). Use `--sections jobs,machines`
-for full job and machine diagnostics, `--jobs all` for a history page
+for current job and machine diagnostics, `--jobs all` for a history page
 (`StatusJobsPage`), or `--history` for retained state (`Snapshot`).
-Use `--sections machines` for full machine telemetry and current job summaries.
-The job summaries use committed reasons. Add `jobs` to the sections to
-calculate current placement diagnostics.
+The machines section shows machine telemetry and current job summaries with
+committed reasons. Add `jobs` to calculate current placement diagnostics.
 For one job use `myce status JOB_ID`, `myce wait JOB_ID` and `myce logs JOB_ID`.
+
+Single-job JSON keeps the first and latest admission observations. Add
+`--history` for the retained `admission_wait.transitions`. Sectioned JSON
+keeps fleet rollups and the latest host health sample. Add `--section-detail`
+to retrieve the previous full section payload, including work curves, job
+and program efficiency rows, predictions, wasted attempts, fault evidence,
+and host health history and baselines. Non-JSON section output retains its
+detail. Existing API and SDK reads retain their detail by default. HTTP
+callers can opt into the job summary with `GET /api/jobs/JOB_ID?view=status`
+or sectioned summaries with `compact_evidence=true` on `GET /api/status`.
 
 For a CPU command, `myce status JOB_ID --json` exposes declared cores,
 learned cores and the admission charge in the `cpu_cores` row of `resources`.
@@ -421,7 +430,8 @@ maps link to their element types; timestamps are JSON time strings.
 | <a id="fields-gpuselection"></a>**GPUSelection** | `devices?`: array of string; `count?`: number |
 | <a id="fields-healthalert"></a>**HealthAlert** | `recovery?`: [AlertRecovery](#fields-alertrecovery); `machine?`: string; `client_kind?`: string; `project?`: string; `reason?`: string; `recipients?`: array of string; `delivery_id`: string; `kind`: string; `store?`: string; `host?`: string; `device?`: string; `reservation?`: string; `job_id?`: string; `attempt?`: number; `at`: timestamp; `delivered`: boolean; `mount?`: [HostMountHealth](#fields-hostmounthealth); `state?`: string; `first_at?`: string; `last_at?`: string; `closed_at?`: string; `count?`: number; `closed_delivered?`: boolean; `opening_attempted?`: boolean; `closing_attempted?`: boolean |
 | <a id="fields-healthalertdelivery"></a>**HealthAlertDelivery** | `configured`: boolean; `pending`: number |
-| <a id="fields-hold"></a>**Hold** | `kind`: string; `scope?`: string; `owner`: string; `reason`: string; `clears`: string; `expires?`: string; `next`: string; `detail?`: string; `portability?`: [PortabilityHint](#fields-portabilityhint); `runs_now_on?`: string |
+| <a id="fields-hold"></a>**Hold** | `kind`: string; `scope?`: string; `owner`: string; `reason`: string; `clears`: string; `expires?`: string; `next`: string; `detail?`: string; `portability?`: [PortabilityHint](#fields-portabilityhint); `target_limit?`: [HoldTargetLimit](#fields-holdtargetlimit); `runs_now_on?`: string |
+| <a id="fields-holdtargetlimit"></a>**HoldTargetLimit** | `reason`: string; `owner`: string; `next`: string |
 | <a id="fields-hostadmissions"></a>**HostAdmissions** | `host`: string; `current?`: map of number; `recent`: map of number; `declared_with_evidence?`: number |
 | <a id="fields-hostcallexecution"></a>**HostCallExecution** | `device?`: string; `machine`: string; `session`: string; `model`: string; `attempt`: string; `id`: string |
 | <a id="fields-hostengineexecution"></a>**HostEngineExecution** | `device?`: string; `machine`: string; `session`: string; `model`: string; `attempt`: string |

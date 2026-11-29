@@ -576,3 +576,44 @@ func trimStatusSections(s *Snapshot, o *statusOptions) {
 		s.Admissions = nil
 	}
 }
+
+// statusJobSummary keeps the two admission observations and their capture
+// accounting. The full job endpoint and status --history retain transitions.
+func statusJobSummary(j *Job) *Job {
+	if j.AdmissionWait == nil || len(j.AdmissionWait.Transitions) == 0 {
+		return j
+	}
+	job, evidence := *j, *j.AdmissionWait
+	evidence.Transitions = nil
+	job.AdmissionWait = &evidence
+	return &job
+}
+
+// SummarizeStatusEvidence keeps current machine state and the efficiency
+// rollups. Full section reads retain the underlying diagnostic collections.
+// Copy each edited layer because published status can share its evidence.
+func SummarizeStatusEvidence(s *Snapshot) {
+	s.WorkCurves = nil
+	if s.Efficiency != nil {
+		report := *s.Efficiency
+		report.Programs, report.Jobs, report.Predictions, report.Wasted = nil, nil, nil, nil
+		s.Efficiency = &report
+	}
+	s.Machines = slices.Clone(s.Machines)
+	for i, machine := range s.Machines {
+		m := *machine
+		if health := m.HostHealth; health != nil {
+			h := *health
+			h.Baseline = nil
+			if len(h.History) > 1 {
+				h.History = h.History[len(h.History)-1:]
+			}
+			m.HostHealth = &h
+		}
+		m.Devices = slices.Clone(m.Devices)
+		for i := range m.Devices {
+			m.Devices[i].FaultEvidence = nil
+		}
+		s.Machines[i] = &m
+	}
+}

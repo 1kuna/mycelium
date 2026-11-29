@@ -31,7 +31,7 @@ func jobCommand(ctx context.Context, args []string, out io.Writer) error {
 	gb := f.Float64("host-memory-gb", 0, "host memory charge and hard limit in GiB")
 	by := f.String("by", "", "operator-asserted requester label")
 	reason := f.String("reason", "", "reason for the resize")
-	if err := f.Parse(args[1:]); err != nil {
+	if err := parseJobFlags(f, args[1:]); err != nil {
 		return err
 	}
 	if f.NArg() == 0 || *gb <= 0 || math.IsNaN(*gb) || math.IsInf(*gb, 0) ||

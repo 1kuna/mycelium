@@ -44,7 +44,7 @@ func resultCommand(ctx context.Context, args []string, errOut io.Writer) error {
 	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
 		args = append(append([]string{}, args[1:]...), args[0])
 	}
-	if err := f.Parse(args); err != nil {
+	if err := parseJobFlags(f, args); err != nil {
 		return err
 	}
 	if f.NArg() != 1 || *out == "" || (*attempt != 0 && *recovered != "") {

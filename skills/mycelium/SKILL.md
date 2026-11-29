@@ -188,8 +188,9 @@ production stages you cannot submit yet.
   for an unlocked, settled arm in the shared registry.
 - **Queue health:** after restarting or reconfiguring the queue, check the
   [queue runtime row](references/wait-and-status.md#queue-runtime).
-- **Holds:** read `myce status JOB_ID` once and follow `hold.next` or
-  `finding.action`. Keep the job and its key through capacity, maintenance,
+- **Holds:** read `myce status JOB_ID` once. Follow `hold.target_limit.next`
+  when present, otherwise `hold.next` or `finding.action`. Keep the job and
+  its key through capacity, maintenance,
   preparation and recovery waits; a new submission only duplicates the work.
   Missing fields are unknown. [Holds](references/waiting.md) explains each
   kind; route owner actions with the job ID, attempt and typed reason.

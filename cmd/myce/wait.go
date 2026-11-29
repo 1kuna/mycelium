@@ -9,7 +9,6 @@ import (
 	"io"
 	"net"
 	"os"
-	"strings"
 	"time"
 
 	"mycelium/internal/myce"
@@ -56,31 +55,13 @@ func waitCommand(ctx context.Context, args []string, out, errOut io.Writer) erro
 		fmt.Fprintln(errOut, "Exit codes: 0 all succeeded (or help); 1 any failed/cancelled; 2 usage/auth/API error; 3 timeout (jobs continue); 4 interrupted.")
 		f.PrintDefaults()
 	}
-	// flag stops at the first positional argument; accept flags on either side.
-	var flags, ids []string
-	for i := 0; i < len(args); i++ {
-		a := args[i]
-		if a == "--" {
-			ids = append(ids, args[i+1:]...)
-			break
-		}
-		if strings.HasPrefix(a, "-") {
-			flags = append(flags, a)
-			key := strings.TrimLeft(a, "-")
-			if (key == "queue" || key == "token" || key == "config" || key == "joining-file" || key == "timeout" || key == "receipt" || key == "observer-dir") && i+1 < len(args) {
-				i++
-				flags = append(flags, args[i])
-			}
-		} else {
-			ids = append(ids, a)
-		}
-	}
-	if err := f.Parse(flags); err != nil {
+	if err := parseJobFlags(f, args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
 		}
 		return &exitError{2, err}
 	}
+	ids := f.Args()
 	if *observerArms || *observerRetire {
 		if *observerStatus || (*observerArms && *observerRetire) || (*observerArms && len(ids) != 0) || (*observerRetire && len(ids) != 1) || *receipt != "" || *detached {
 			return waitError(2, "usage: myce wait --observer-arms or myce wait --observer-retire <snapshot-id>")

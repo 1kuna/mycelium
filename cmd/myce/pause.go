@@ -29,10 +29,7 @@ func pauseCommand(ctx context.Context, action string, args []string, out io.Writ
 		f.BoolVar(&yield, "yield", false, "checkpoint-stop this project's running attempt, then pause after release")
 		f.BoolVar(&confirmRestart, "confirm-restart", false, "allow --yield to discard non-resumable progress")
 	}
-	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
-		args = append(append([]string{}, args[1:]...), args[0])
-	}
-	if err := f.Parse(args); err != nil {
+	if err := parseJobFlags(f, args); err != nil {
 		return err
 	}
 	if f.NArg() != 1 {

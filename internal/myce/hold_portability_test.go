@@ -9,22 +9,24 @@ import (
 )
 
 func TestHeldJobPortabilityCPU(t *testing.T) {
-	for _, scenario := range []string{"fits", "fits_legacy_cuda", "too_small", "stale", "maintenance", "hard_requirement", "production"} {
+	for _, scenario := range []string{"fits", "require_target", "refusing_target", "fits_legacy_cuda", "too_small", "stale", "maintenance", "hard_requirement", "production"} {
 		t.Run(scenario, func(t *testing.T) {
 			q, clock := fixture(t)
 			source := valueMachine("source", "cpu", 32)
 			source.CapabilityProfile.OS, source.CapabilityProfile.Arch = "darwin", "arm64"
-			peer := valueMachine("alternative", "cpu", 32)
+			peer := valueMachine("idle-peer-private", "cpu", 32)
 			if scenario == "fits_legacy_cuda" {
-				peer = valueMachine("alternative", "cuda", 32)
+				peer = valueMachine("idle-peer-private", "cuda", 32)
 			}
 			if scenario == "too_small" {
 				peer.CapabilityProfile.LogicalCPUs = 1
 			}
 			check(t, q, source, nil)
 			check(t, q, peer, nil)
-			if err := setMaintenance(t, q, source.HostID, "drain"); err != nil {
-				t.Fatal(err)
+			if scenario != "refusing_target" {
+				if err := setMaintenance(t, q, source.HostID, "drain"); err != nil {
+					t.Fatal(err)
+				}
 			}
 			if scenario == "maintenance" {
 				if err := setMaintenance(t, q, peer.HostID, "drain"); err != nil {
@@ -33,6 +35,7 @@ func TestHeldJobPortabilityCPU(t *testing.T) {
 			}
 			s := cpuSpec(2, 7)
 			s.Targets = []ExecutionTarget{{"darwin", "arm64", "cpu"}}
+			s.RequireTarget = scenario == "require_target" || scenario == "refusing_target" || scenario == "production"
 			if scenario == "hard_requirement" {
 				s.RequirementReasons = map[string]string{"other": "requires a Darwin API"}
 			}
@@ -41,6 +44,11 @@ func TestHeldJobPortabilityCPU(t *testing.T) {
 				setParityKinds(t, q, s.Project, s.workType(), "darwin/arm64/cpu")
 			}
 			j := submit(t, q, s)
+			if scenario == "refusing_target" {
+				source.SharedHost = &SharedHostProfile{InteractiveReserveGB: 4}
+				source.SharedHostPressure = &SharedHostPressure{MemoryKnown: true, WakeKnown: true, MemoryLevel: 2}
+				check(t, q, source, nil)
+			}
 			if scenario == "stale" {
 				clock.Advance(LossAfter + time.Minute)
 				check(t, q, source, nil)
@@ -52,11 +60,26 @@ func TestHeldJobPortabilityCPU(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if h := got.Hold; h == nil || h.Kind != hostMaintenanceJobHold || !strings.Contains(h.Next, "myce host resume source") {
-				t.Fatalf("maintenance kind or action changed: %+v", h)
+			if h := got.Hold; h == nil || scenario != "refusing_target" &&
+				(h.Kind != hostMaintenanceJobHold || !strings.Contains(h.Next, "myce host resume source")) {
+				t.Fatalf("missing original hold or maintenance action: %+v", h)
 			}
-			hint := got.Hold.Portability
-			if scenario != "fits" && scenario != "fits_legacy_cuda" {
+			hint, limit := got.Hold.Portability, got.Hold.TargetLimit
+			alternativeFits := scenario == "fits" || scenario == "require_target" ||
+				scenario == "refusing_target" || scenario == "fits_legacy_cuda"
+			action := "widen targets"
+			switch scenario {
+			case "production":
+				action = "use an approved machine kind"
+			case "hard_requirement":
+				action = "keep declared requirements"
+			}
+			if limit == nil || limit.Owner != ownerConsumer ||
+				!strings.Contains(limit.Reason, "darwin/arm64/cpu") || !strings.Contains(limit.Next, action) ||
+				!strings.HasPrefix(got.Hold.Text(), limit.Reason) {
+				t.Fatalf("consumer target limit missing: %+v", got.Hold)
+			}
+			if !alternativeFits {
 				if hint != nil {
 					t.Fatalf("unusable peer advertised: %+v", hint)
 				}
@@ -72,6 +95,9 @@ func TestHeldJobPortabilityCPU(t *testing.T) {
 			}
 			if scenario == "fits_legacy_cuda" && hint.Accelerators != "cuda" {
 				t.Fatalf("CPU route should identify accelerator inventory: %+v", hint)
+			}
+			if scenario == "refusing_target" {
+				return // The live refusal does not erase the idle peer.
 			}
 			submit(t, q, s)
 			if err := q.updateEfficiencyDiagnostics(context.Background()); err != nil {

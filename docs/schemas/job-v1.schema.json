@@ -3330,6 +3330,9 @@
         },
         "scope": {
           "type": "string"
+        },
+        "target_limit": {
+          "$ref": "#/$defs/HoldTargetLimit"
         }
       },
       "required": [
@@ -3337,6 +3340,25 @@
         "owner",
         "reason",
         "clears",
+        "next"
+      ],
+      "type": "object"
+    },
+    "HoldTargetLimit": {
+      "properties": {
+        "next": {
+          "type": "string"
+        },
+        "owner": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "reason",
+        "owner",
         "next"
       ],
       "type": "object"

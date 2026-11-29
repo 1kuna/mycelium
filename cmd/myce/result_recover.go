@@ -29,7 +29,7 @@ func recoverResultCommand(ctx context.Context, args []string, errOut io.Writer) 
 	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
 		args = append(append([]string{}, args[1:]...), args[0])
 	}
-	if err := f.Parse(args); err != nil {
+	if err := parseJobFlags(f, args); err != nil {
 		return err
 	}
 	kind, location, ok := strings.Cut(*source, ":")

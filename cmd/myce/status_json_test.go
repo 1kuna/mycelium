@@ -31,6 +31,12 @@ func TestStatusJSONPressureView(t *testing.T) {
 		}},
 		{ID: "unrelated-job", State: "queued", Spec: myce.Spec{Name: "unrelated"}},
 	}}
+	history.Jobs[0].AdmissionWait = &myce.AdmissionWaitEvidence{
+		First:        &myce.AdmissionWaitSnapshot{Predicate: "first"},
+		Latest:       &myce.AdmissionWaitSnapshot{Predicate: "latest"},
+		Transitions:  []*myce.AdmissionWaitSnapshot{{Predicate: "transition"}},
+		HistoryBytes: 123,
+	}
 	history.Jobs[0].AttemptHistory[0].StagingTimings = &myce.StagingTimings{StartedAt: time.Date(2026, 11, 13, 12, 0, 0, 0, time.UTC), CacheHits: 1}
 	history.Jobs[0].AttemptHistory[0].LaunchTimings = &myce.LaunchTimings{
 		AssignmentReceivedAt: history.Jobs[0].AttemptHistory[0].StagingTimings.StartedAt,
@@ -85,7 +91,7 @@ func TestStatusJSONPressureView(t *testing.T) {
 	if len(got.Machines) != 1 || got.Machines[0].HostAvailableMemoryGB != 3 || got.Machines[0].HostMemoryInUseGB != 1 || got.Jobs[0].DiagnosticCode != "host_memory_headroom" {
 		t.Fatal(out)
 	}
-	out = captureJoiningOutput(t, func() error { return run([]string{"status", "--queue", server.URL, "--json", "12345678"}) })
+	out = captureJoiningOutput(t, func() error { return run([]string{"status", "--queue", server.URL, "12345678", "--json"}) })
 	var job myce.Job
 	if err := json.Unmarshal([]byte(out), &job); err != nil || job.ID != snapshot.Jobs[0].ID {
 		t.Fatal(err, out)
@@ -98,6 +104,14 @@ func TestStatusJSONPressureView(t *testing.T) {
 		t.Fatal(text)
 	}
 	historyMode.Store(true)
+	compactJSON := captureJoiningOutput(t, func() error {
+		return run([]string{"status", "12345678", "--json", "--queue", server.URL})
+	})
+	if err := json.Unmarshal([]byte(compactJSON), &job); err != nil || job.AdmissionWait == nil ||
+		job.AdmissionWait.First == nil || job.AdmissionWait.Latest == nil || job.AdmissionWait.HistoryBytes != 123 ||
+		len(job.AdmissionWait.Transitions) != 0 || len(job.AttemptHistory) != 2 {
+		t.Fatalf("unexpected current job evidence: %v %s", err, compactJSON)
+	}
 	out = captureJoiningOutput(t, func() error { return run([]string{"status", "--history", "--queue", server.URL, "12345678"}) })
 	for _, want := range []string{"attempt 1", "state=queued", "operator=true", "attempt 2", "command_exit (exit 1)", "native_workdir_containment", "workdir beneath {work}", "staging worker_started=2026-11-13T12:00:00Z", "cache_hits=1", "launch received=2026-11-13T12:00:00Z", "custodian_setup=1.250s"} {
 		if !strings.Contains(out, want) {
@@ -108,6 +122,9 @@ func TestStatusJSONPressureView(t *testing.T) {
 	var historyJob myce.Job
 	if err := json.Unmarshal([]byte(historyJSON), &historyJob); err != nil || historyJob.AttemptHistory[0].StagingTimings == nil || historyJob.AttemptHistory[0].StagingTimings.CacheHits != 1 {
 		t.Fatal("status history JSON lost staging evidence", err, historyJSON)
+	}
+	if e := historyJob.AdmissionWait; e == nil || len(e.Transitions) != 1 || e.Transitions[0].Predicate != "transition" {
+		t.Fatal("status --history lost admission transitions", historyJSON)
 	}
 	if launch := historyJob.AttemptHistory[0].LaunchTimings; launch == nil || len(launch.Phases) != 1 ||
 		launch.Phases[0].Phase != "custodian_setup" || launch.Phases[0].Seconds != 1.25 {
@@ -161,22 +178,33 @@ func TestStatusSectionsAndHistoryFlags(t *testing.T) {
 	var queries []string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		queries = append(queries, r.URL.RawQuery)
-		io.WriteString(w, `{"jobs":[],"machines":[]}`)
+		io.WriteString(w, `{"jobs":[],"machines":[{"host_health":{"history":[{},{}],"baseline":[{}]},"devices":[{"fault_evidence":[{}]}]}],"work_curves":[{}],"efficiency":{"jobs":[{}],"projects":[{}],"programs":[{}],"predictions":[{}],"wasted_attempts":[{}]}}`)
 	}))
 	defer server.Close()
-	for _, flags := range [][]string{{"--sections", "work,storage", "--jobs", "all", "--limit", "3", "--before", "cursor"}, {"--history"}, {"--full"}} {
+	for i, flags := range [][]string{{"--sections", "work,storage", "--jobs", "all", "--limit", "3", "--before", "cursor"}, {"--history"}, {"--full"}, {"--sections", "work", "--section-detail"}} {
 		args := append([]string{"status", "--queue", server.URL, "--token", "synthetic", "--json"}, flags...)
 		out, _, err := captureUsageOutput(t, args)
 		var got myce.Snapshot
 		if err != nil || json.Unmarshal([]byte(out), &got) != nil {
 			t.Fatal("status flags lost stdout JSON", err, out)
 		}
+		health := got.Machines[0].HostHealth
+		if i == 0 {
+			if len(got.WorkCurves) != 0 || len(got.Efficiency.Jobs) != 0 || len(got.Efficiency.Programs) != 0 ||
+				len(got.Efficiency.Predictions) != 0 || len(got.Efficiency.Wasted) != 0 || len(got.Efficiency.Projects) != 1 ||
+				len(health.History) != 1 || len(health.Baseline) != 0 || len(got.Machines[0].Devices[0].FaultEvidence) != 0 {
+				t.Fatal("section summary lost current state or included retained evidence", out)
+			}
+		} else if len(got.WorkCurves) != 1 || len(got.Efficiency.Jobs) != 1 || len(health.History) != 2 ||
+			len(got.Machines[0].Devices[0].FaultEvidence) != 1 {
+			t.Fatal("explicit section detail lost retained evidence", out)
+		}
 	}
 	first, _ := url.ParseQuery(queries[0])
-	if first.Get("sections") != "work,storage" || first.Get("jobs") != "all" || first.Get("limit") != "3" || first.Get("before") != "cursor" {
+	if first.Get("compact_evidence") != "true" || first.Get("sections") != "work,storage" || first.Get("jobs") != "all" || first.Get("limit") != "3" || first.Get("before") != "cursor" {
 		t.Fatal(queries)
 	}
-	if queries[1] != "detail=full" || queries[2] != "" {
+	if queries[1] != "detail=full" || queries[2] != "" || queries[3] != "sections=work" {
 		t.Fatal("history/full-ID semantics", queries)
 	}
 }
