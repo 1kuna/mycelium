@@ -127,17 +127,20 @@ func TestResolveLockedCPUJobWithStagedInputOnTwoRoots(t *testing.T) {
 	}
 }
 
-// The field case: a shared interactive host refused an unprepared environment
-// with only "shared host profile prevents execution".
+// A shared interactive host without a builder must explain why it cannot
+// prepare an otherwise eligible locked environment.
 func TestResolveExplainsSharedHostRefusal(t *testing.T) {
 	q, _ := fixture(t)
-	key := strings.Repeat("b", 64)
-	q.environments = EnvironmentCatalog{Environments: map[string]map[string]EnvironmentRecipe{"tools": {"cpu": {Key: key, Backend: "uv", LockFile: "requirements.txt", Files: map[string][]byte{"requirements.txt": []byte("# pinned\n")}}}}}
+	recipe := EnvironmentRecipe{
+		Key: strings.Repeat("b", 64), Platform: "cpu", Backend: "uv", Python: "3.12",
+		LockFile: "requirements.txt", Files: map[string][]byte{"requirements.txt": []byte("# pinned\n")},
+	}
+	q.environments = EnvironmentCatalog{Environments: map[string]map[string]EnvironmentRecipe{"tools": {"cpu": recipe}}}
 	m := sharedHostFixture(t, q)
 	// A shared profile must be configured and acknowledged before testing
 	// environment readiness; directly editing inventory leaves a profile hold.
 	m.SharedHost = &SharedHostProfile{InteractiveReserveGB: 4}
-	m.EnvironmentBuilder = true
+	m.EnvironmentBuilder = false
 	if _, err := q.ChangeHostMaintenance(m.ID, HostMaintenanceRequest{Action: "resume"}); err != nil {
 		t.Fatal(err)
 	}
@@ -148,19 +151,31 @@ func TestResolveExplainsSharedHostRefusal(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(r.Targets) != 1 || r.Targets[0].Eligible || !strings.Contains(r.Targets[0].Reason, "environment not prepared on this shared host") || !strings.Contains(r.Targets[0].Reason, "Run without a managed environment") {
+	const missingBuilder = "locked environment is unprepared and this shared host has no environment builder"
+	if len(r.Targets) != 1 || r.Targets[0].Eligible || !strings.Contains(r.Targets[0].Reason, missingBuilder) {
 		t.Fatalf("shared host refusal not explained: %+v", r.Targets)
 	}
 	s.RequireTarget = true
 	_, err = q.Submit(s)
-	if err == nil || !strings.Contains(err.Error(), "shared hosts never build environments") {
+	if err == nil || !strings.Contains(err.Error(), missingBuilder) {
 		t.Fatalf("submit refusal lacks the shared-host condition: %v", err)
 	}
-	s.Environment = Environment{}
-	s.RequireTarget = false
+	plain := s
+	plain.Environment = Environment{}
+	plain.RequireTarget = false
+	r, err = q.Resolve(ResolveRequest{Spec: plain})
+	if err != nil || len(r.Targets) != 1 || !r.Targets[0].Eligible {
+		t.Fatalf("plain command is not eligible without a builder: %+v %v", r, err)
+	}
+
+	m.EnvironmentBuilder = true
+	check(t, q, m, nil)
 	r, err = q.Resolve(ResolveRequest{Spec: s})
-	if err != nil || !r.Targets[0].Eligible {
-		t.Fatalf("the suggested fix does not resolve: %+v %v", r, err)
+	if err != nil || len(r.Targets) != 1 || !r.Targets[0].Eligible {
+		t.Fatalf("locked environment is not eligible with a builder: %+v %v", r, err)
+	}
+	if _, err := q.Submit(s); err != nil {
+		t.Fatalf("submit rejected an eligible shared builder: %v", err)
 	}
 }
 
