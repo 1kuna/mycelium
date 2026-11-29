@@ -674,6 +674,7 @@ type Job struct {
 	CheckpointInputExpiries []CheckpointInputExpiry `json:"checkpoint_input_expiries,omitempty"`
 }
 type Machine struct {
+	AwakeAssertion    *bool               `json:"awake_assertion,omitempty"` // Last reported macOS lending assertion.
 	MemoryShadow      *MemoryShadowReport `json:"memory_shadow,omitempty"`
 	memoryShadowOrder uint64
 	ramOwners         ramOwnersSample

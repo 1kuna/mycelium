@@ -12,6 +12,17 @@ const recoveryAttentionDelay = 2 * time.Minute
 // Status presentation consumes measured facts and the existing queue projection.
 // It never selects a hypha or changes an admission decision.
 func HyphaAvailability(m *Machine) string {
+	state := hyphaAvailability(m)
+	if m.AwakeAssertion == nil || m.Gone || m.Suspect {
+		return state
+	}
+	if *m.AwakeAssertion {
+		return state + "; awake assertion held"
+	}
+	return state + "; awake assertion released"
+}
+
+func hyphaAvailability(m *Machine) string {
 	switch {
 	case m.Disabled != "":
 		return "disabled by operator"
@@ -546,6 +557,7 @@ func (q *Queue) projectStatusMachine(m *Machine, compact bool) Machine {
 	copy.Suspect = q.workerSuspect(m, now)
 	if m.Gone || copy.Suspect || q.unreported[m.ID] {
 		copy.MemoryShadow = nil
+		copy.AwakeAssertion = nil
 	}
 	copy.ExternalMemory = q.externalMemoryStatus(hostID(m))
 	if copy.IOPressure != nil {

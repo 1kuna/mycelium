@@ -121,6 +121,13 @@ device clear-quarantine` on that host after repair, or a reboot). A degraded
 host is valid evidence for that clear. Exit 1 means missing, stale or
 inconsistent worker evidence; do not act on device state from it.
 
+On macOS, the worker's `awake_assertion` in status JSON reports whether it
+held a sleep assertion at its last fresh check-in. Text status shows
+`awake assertion held` or `awake assertion released`. A lending worker on
+external power keeps the Mac awake. Owner activity on a personal worker,
+battery power, a host drain or disable, and leaving release the assertion.
+The lid can still put the Mac to sleep.
+
 ## Recovery and trust
 
 Clients recover interrupted transfers and queue restarts within the caller's

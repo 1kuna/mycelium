@@ -90,6 +90,7 @@ type Worker struct {
 	Laptop         bool
 	Desktop        bool
 	OwnerSignals   OwnerSignalSource
+	awake          *workerAwake
 	availability   *availabilityMonitor
 	FileCacheRoot  string
 	FileCacheLimit int64
@@ -1674,17 +1675,20 @@ func (w Worker) Run(stop context.Context) error {
 		defer stopAvailability()
 	}
 	availabilityDone := make(chan struct{})
-	availabilityWake := make(chan struct{}, 1)
 	w.availability = newAvailabilityMonitor(w.Clock, w.DailyUse, w.Laptop, w.Desktop)
 	if w.OwnerSignals == nil {
 		w.OwnerSignals = workerOwnerSignals
 	}
+	w.awake = &workerAwake{stop: stop, availability: w.availability}
+	if workerAwakeSource != nil {
+		w.awake.set = workerAwakeSource()
+	}
 	w.availability.lane.timing = probeTiming{base: hostProbeControlPeriod(w.Interval), cores: w.Machine.EffectiveCPUCores}
 	go func() {
 		defer close(availabilityDone)
-		w.availability.run(availabilityCtx, w.OwnerSignals, availabilityWake)
+		w.availability.run(availabilityCtx, w.OwnerSignals, w.awake.refresh)
 	}()
-	defer func() { availabilityCancel(); <-availabilityDone }()
+	defer func() { availabilityCancel(); <-availabilityDone; w.awake.permit(false) }()
 	// All worker copies, including the model runtime and launch closures, must
 	// capture the same live health owner before any model plan can be accepted.
 	health, err := startWorkerHealth(availabilityCtx, w, s)
