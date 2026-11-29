@@ -194,7 +194,8 @@ production stages you cannot submit yet.
   and the owners' hold window in [machine status](references/wait-and-status.md).
   [Holds](references/waiting.md) explains each
   kind; route owner actions with the job ID, attempt and typed reason.
-  A shared host's refusal names the worker and the condition blocking it.
+  Read the per-target refusals in `no_eligible_host`. When preparation holds a
+  worker, follow the preparation attempt and its exact worker report.
   A portability hint names an idle platform with room if you add and qualify a target or variant.
   The compact `myce status` hypha line names missing or stalled mounts while compatible work can still run. Keep storage-held jobs queued for recovery and route permission alerts to the host operator.
 - **Results:** `myce result JOB_ID --out DIR` fetches accepted output. Fetch

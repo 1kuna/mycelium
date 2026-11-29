@@ -303,6 +303,10 @@ func (q *Queue) authorizeLaunchWithCustody(ctx context.Context, request workerLa
 				return nil
 			}
 		}
+		if !p.Started && p.Kind == "environment" && q.preparationActive(m) {
+			reject("preparation_custody")
+			return nil
+		}
 		if !p.Started {
 			if j := q.s.Jobs[p.Demand]; j != nil && q.productionAdmissionHold(j, target) != nil {
 				reject("production_admission")

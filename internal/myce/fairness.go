@@ -729,7 +729,10 @@ func (q *Queue) waitHold(j *Job, scans ...*placementScan) *Hold {
 		return newHold("waiting_for_builder", reason)
 	}
 	if reason := q.preparationWaitingReason(j, machines); reason != "" {
-		return newHold("waiting_for_builder", reason)
+		h := newHold("waiting_for_builder", reason)
+		h.Reason = reason
+		h.Clears = "the worker reports completion or release of the preparation"
+		return h
 	}
 	if reason := q.hostBackfillWaitingReason(j, q.placementScan(scans...)); reason != "" {
 		if strings.HasPrefix(reason, memoryWaitReason+":") {
@@ -739,7 +742,7 @@ func (q *Queue) waitHold(j *Job, scans ...*placementScan) *Hold {
 	}
 	h := q.waitingHold(j, machines, q.s.Jobs)
 	if h.Kind == "waiting_for_worker" || h.Kind == "no_eligible_host" {
-		h.Detail = q.noFitDetail(authored, h.Kind == "waiting_for_worker")
+		h.Detail = q.noFitDetail(authored, h.Kind == "waiting_for_worker", scans...)
 	}
 	return h
 }

@@ -23,6 +23,11 @@ retrying an unchanged deterministic failure. See [diagnostics](https://github.co
 
 Single-job text prints the hold's reason and `next` action. `--history` adds
 evidence and variants; priority advice appears only for deadline-class jobs.
+`no_eligible_host` lists the unmet conditions by individual host or device.
+A `waiting_for_builder` hold can name a preparation attempt that holds the
+worker independently of the job that requested it. `Worker reports building`
+requires a report for that exact attempt. If status calls for an exact report
+or release, the queue owner checks the worker's preparation receipt.
 The queue schedules native checks and environment preparation ahead of useful
 work. If no known host can perform that prerequisite, the job fails with a
 `dead_end_wait` finding and one action. Busy hosts and unknown/offline inventory

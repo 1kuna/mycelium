@@ -261,6 +261,15 @@ func (q *Queue) jobHold(j *Job, resolving bool, scans ...*placementScan) (blocke
 		reason = strings.ReplaceAll(reason, key, "required software")
 	}
 	b := newHold(wait.Kind, reason)
+	if wait.Kind == "waiting_for_builder" {
+		b.Clears = wait.Clears
+		if wait.Reason == wait.Detail {
+			b.Reason = reason
+		}
+	}
+	if wait.Kind == "no_eligible_host" {
+		b.Reason = reason
+	}
 	if wait.Kind == ephemeralIsolationHold {
 		b.Reason = wait.Reason
 	}
@@ -636,23 +645,30 @@ func (q *Queue) environmentHold(j *Job, m *Machine) *Hold {
 	if !q.environmentPreparationAvailable(builder) {
 		b.retag("waiting_for_builder", "queue owner", "wait for an eligible builder with a free preparation core, or restore builder availability")
 	}
+	startedAttempt := ""
 	for _, p := range q.s.PreparationPlans {
-		if p.Machine == live.ID && p.Session == live.Session && p.Key == key {
-			b.retag("waiting_for_builder", "queue", "wait for the offered builder to start; ask the queue owner if the offer makes no progress")
-			if p.Started {
-				b.retag("unknown_observation", "queue owner", "inspect the exact preparation attempt and restore its report")
-				b.Detail = "launch authorized; no matching builder report observed"
-			}
+		if p.Kind != "environment" || p.Machine != live.ID || p.Session != live.Session || p.Key != key {
+			continue
+		}
+		b.retag("waiting_for_builder", "queue", "wait for the offered builder to start; ask the queue owner if the offer makes no progress")
+		if p.Started {
+			startedAttempt = p.Attempt
+			b.retag("unknown_observation", "queue owner", "inspect the exact preparation attempt and restore its report")
+			b.Detail = "preparation attempt " + startedAttempt + " authorized; no matching builder report observed"
+			break
 		}
 	}
 	for _, r := range live.EnvironmentReports {
-		if r.Key != key || !environmentReportMatches(r, m) {
+		if r.Key != key || startedAttempt != "" && r.Attempt != startedAttempt || !environmentReportMatches(r, m) {
 			continue
 		}
 		switch r.State {
 		case "building":
 			b.retag("building", "builder", "wait for preparation to finish; inspect environment logs if progress stalls")
 			b.Detail = "builder reports " + r.State
+			if r.Attempt != "" {
+				b.Detail += " for preparation attempt " + r.Attempt
+			}
 		case "failed", "uploading":
 			b.retag("deterministically_failed", ownerConsumer, "inspect the recorded failure for the frozen environment build")
 			b.Detail = environmentFailureReason(r, j.Spec.Logs != "none")
