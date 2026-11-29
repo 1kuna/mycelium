@@ -29,6 +29,9 @@ func TestProductionPauseHostResourcesAndResume(t *testing.T) {
 			low.Resumable = true
 			high := spec("production")
 			high.Needs.HostMemoryGB = 10.6
+			if dimension == "memory" {
+				high.Needs.MinHostMemoryGB = high.Needs.HostMemoryGB
+			}
 			if dimension == "cpu" {
 				low.Needs.CPUCores, low.Needs.MemoryGB = 8, 1
 			} else if dimension == "device" {

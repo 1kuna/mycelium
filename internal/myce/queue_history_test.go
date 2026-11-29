@@ -185,7 +185,7 @@ func queueHistoryBurst(t *testing.T, count int, seed string, clock *fakeClock, w
 			if i%5 == 0 {
 				s := spec("experiment")
 				s.SubmissionKey = fmt.Sprintf("burst-%d", i)
-				s.Needs.MemoryGB = 100
+				s.Needs.MinDeviceMemoryGB = 100
 				_, err := q.Submit(s)
 				errs <- err
 			} else {

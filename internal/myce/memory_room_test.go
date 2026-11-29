@@ -204,13 +204,13 @@ func TestHostMemoryLiveCUDAMigration(t *testing.T) {
 	}
 
 	tooBig := spec("experiment")
-	tooBig.Needs.MemoryGB, tooBig.Needs.HostMemoryGB = 24, 90
+	tooBig.Needs.MinDeviceMemoryGB, tooBig.Needs.MinHostMemoryGB = 24, 90
 	large := submit(t, q, tooBig)
 	if reply := report(); reply.Job != nil {
 		t.Fatalf("admitted beyond physical room: %+v", reply.Job)
 	}
 	fits := spec("experiment")
-	fits.Needs.MemoryGB, fits.Needs.HostMemoryGB = 24, 88.75
+	fits.Needs.MinDeviceMemoryGB, fits.Needs.MinHostMemoryGB = 24, 88.75
 	want := submit(t, q, fits)
 	got := assignedJob(report())
 	if got == nil || got.ID != want.ID {
@@ -273,11 +273,14 @@ func TestHostMemoryLiveDiscreteOwners(t *testing.T) {
 		got.OwnersHoldGB != 4 || got.RoomGB != 42 || got.AllowanceSource != "" {
 		t.Fatalf("live room must be 51 raw - 5 margin - 4 owners: %+v", got)
 	}
-	over := submit(t, q, cpuSpec(1, 43))
+	need := cpuSpec(1, 43)
+	need.Needs.MinHostMemoryGB = 43
+	over := submit(t, q, need)
 	if got := assignedJob(r5Check(t, q, m, pool)); got != nil {
 		t.Fatalf("admitted over the owners' hold: %+v", got)
 	}
-	fit := submit(t, q, cpuSpec(1, 42))
+	need.Needs.HostMemoryGB, need.Needs.MinHostMemoryGB = 42, 42
+	fit := submit(t, q, need)
 	gotJob := assignedJob(r5Check(t, q, m, pool))
 	if gotJob == nil || gotJob.ID != fit.ID {
 		t.Fatalf("42 GiB did not fit: large %s, fitting %s", job(t, q, over.ID).Reason, job(t, q, fit.ID).Reason)

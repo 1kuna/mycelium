@@ -135,7 +135,9 @@ func TestRAMOwnersLapseWithIncompleteFootprint(t *testing.T) {
 
 	// Wait for both sustained evidence and a fresh sample to complete the
 	// original window. An above-capacity job remains queued until it lapses.
-	j := submit(t, q, cpuSpec(1, 24))
+	s := cpuSpec(1, 24)
+	s.Needs.MinHostMemoryGB = 24
+	j := submit(t, q, s)
 	for range 2 {
 		clock.Advance(6 * time.Hour)
 		if got := assignedJob(check(raw, 0, true, true, 0)); got != nil {
