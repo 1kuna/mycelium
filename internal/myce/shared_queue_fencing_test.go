@@ -323,11 +323,11 @@ func TestSharedQueuePostgresStartupErrorSanitized(t *testing.T) {
 	}
 	// The password belongs only in the private file.
 	for _, inline := range []string{dsn + " password=" + password, "postgres://" + role + ":" + password + "@db.invalid/" + database, "postgres://" + role + "@db.invalid/" + database + "?password=" + password} {
-		if _, err := openSharedQueueAuthority(ctx, inline, ""); !errors.Is(err, errSharedPostgresDSNPassword) {
+		if _, err := openSharedQueueAuthority(ctx, inline, "", 0); !errors.Is(err, errSharedPostgresDSNPassword) {
 			t.Fatalf("inline password accepted: %v", err)
 		}
 	}
-	_, err := openSharedQueueAuthority(ctx, dsn, secret)
+	_, err := openSharedQueueAuthority(ctx, dsn, secret, 0)
 	for _, detail := range []string{target, database, role, password} {
 		if strings.Contains(fmt.Sprint(err), detail) {
 			t.Fatal("PostgreSQL startup error contains connection details")

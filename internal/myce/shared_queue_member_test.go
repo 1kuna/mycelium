@@ -802,7 +802,7 @@ func TestSharedQueueMemberSuspendedCoordinator(t *testing.T) {
 	pg := startProofPostgres(t)
 	a := pg.authority(t)
 	dir := t.TempDir()
-	old := startProofMember(t, dir, "old", "127.0.0.1:0", pg.dsn)
+	old := startProofMember(t, dir, "old", "127.0.0.1:0", pg.dsn+" application_name=suspended-coordinator")
 	first := proofLeader(t, a, old, 0)
 	next := startProofMember(t, dir, "next", "127.0.0.1:0", pg.dsn)
 	// Buffer the old coordinator's successful control reply as if delayed in
@@ -840,9 +840,7 @@ func TestSharedQueueMemberSuspendedCoordinator(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("worker control reply did not arrive")
 	}
-	if err := old.cmd.Process.Signal(syscall.SIGSTOP); err != nil {
-		t.Fatal(err)
-	}
+	suspendProofCoordinatorInRenewal(t, a, old)
 	proofLeader(t, a, next, first.number)
 	job := proofSubmit(t, next.client, proofSpec("new-authority"))
 	if err := old.cmd.Process.Signal(syscall.SIGCONT); err != nil {
@@ -855,6 +853,48 @@ func TestSharedQueueMemberSuspendedCoordinator(t *testing.T) {
 	got := proofSubmit(t, old.client, proofSpec("new-authority"))
 	if got.ID != job.ID {
 		t.Fatalf("keyed replay after old member returns returned %q, want %q", got.ID, job.ID)
+	}
+}
+
+func suspendProofCoordinatorInRenewal(t *testing.T, a *sharedQueueAuthority, old *proofProcess) {
+	t.Helper()
+	// Stop the old process once its renewal owns the coordinator row. An
+	// advisory lock in the trigger keeps the UPDATE from returning until the
+	// process is stopped, so it cannot send COMMIT before the suspension.
+	ctx := t.Context()
+	gate, err := a.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gate.Rollback()
+	if _, err := gate.ExecContext(ctx, "SELECT pg_advisory_xact_lock(2324)"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.db.ExecContext(ctx, `
+		CREATE FUNCTION proof_pause_renewal() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN
+			IF current_setting('application_name') = 'suspended-coordinator' AND NEW.ready THEN
+				PERFORM pg_advisory_xact_lock(2324);
+			END IF;
+			RETURN NEW;
+		END $$;
+		CREATE TRIGGER proof_pause_renewal BEFORE UPDATE OF expires ON myce_coordinator_v1
+			FOR EACH ROW EXECUTE FUNCTION proof_pause_renewal()`); err != nil {
+		t.Fatal(err)
+	}
+	proofEventuallyContext(t, ctx, "old renewal holding the coordinator row", func(ctx context.Context) bool {
+		var waiting bool
+		err := a.db.QueryRowContext(ctx, `SELECT EXISTS (
+			SELECT 1 FROM pg_stat_activity WHERE application_name='suspended-coordinator'
+			AND wait_event_type='Lock' AND wait_event='advisory'
+			AND query LIKE 'UPDATE myce_coordinator_v1 SET expires=%')`).Scan(&waiting)
+		return err == nil && waiting
+	})
+	if err := old.cmd.Process.Signal(syscall.SIGSTOP); err != nil {
+		t.Fatal(err)
+	}
+	if err := gate.Commit(); err != nil {
+		t.Fatal(err)
 	}
 }
 
