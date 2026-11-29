@@ -8,10 +8,13 @@ import (
 	"time"
 )
 
-const fleetStartProbeName = "fleet-start-probe"
+const (
+	fleetStartProbeName = "fleet-start-probe"
+	fleetStartProbeRAM  = 0.125 // GiB
+)
 
 func fleetStartProbeSpec(machine string) Spec {
-	return Spec{Name: fleetStartProbeName, Project: "mycelium", Class: "maintenance", AllowedMachines: []string{machine}, Needs: ResourceNeeds{Platform: Platform{Required: []string{"cpu"}}, CPUCores: 1, HostMemoryGB: 0.125}, Run: RunSpec{Command: []string{"sh", "-c", `test "${MYCE_TOKEN+x}" != x`}}}
+	return Spec{Name: fleetStartProbeName, Project: "mycelium", Class: "maintenance", AllowedMachines: []string{machine}, Needs: ResourceNeeds{Platform: Platform{Required: []string{"cpu"}}, CPUCores: 1, HostMemoryGB: fleetStartProbeRAM, MinHostMemoryGB: fleetStartProbeRAM}, Run: RunSpec{Command: []string{"sh", "-c", `test "${MYCE_TOKEN+x}" != x`}}}
 }
 
 // Even an owner policy that ranks maintenance highly cannot make an upgrade

@@ -290,7 +290,7 @@ func TestMaintenanceBudgetMismatchAndStarted(t *testing.T) {
 		t.Fatal("pending acknowledgement refused a start within both allowances", err)
 	}
 	big := spec("experiment")
-	big.Needs.HostMemoryGB = 1.5 // 2.125 + 1.625 > 3 acknowledged, < 4 policy.
+	big.Needs.MinHostMemoryGB = 1.5 // The required room exceeds the remaining acknowledged allowance.
 	submit(t, q, big)
 	owner, other := a, b
 	if j.Machine == b.ID {

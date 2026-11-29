@@ -20,6 +20,7 @@ func TestExtensionRecheckWithoutVerdictKeepsQualification(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			q, clock := fixture(t)
 			e := compositionExtension(t, false)
+			e.Variants[0].Needs.MinHostMemoryGB = e.Variants[0].Needs.HostMemoryGB
 			e.Kinds = nil
 			delete(e.Variants[0].Baselines, "kind:sample")
 			e = freezeComposition(t, e)

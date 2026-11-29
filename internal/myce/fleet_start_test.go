@@ -246,7 +246,7 @@ func TestFleetUpgradeStartProbeDefersAndReturns(t *testing.T) {
 }
 
 func TestFleetUpgradeDeferredProbeAccumulatesCapacity(t *testing.T) {
-	for _, mode := range []string{"experiment", "stale proof", "production"} {
+	for _, mode := range []string{"experiment", "legacy probe", "stale proof", "production"} {
 		t.Run(mode, func(t *testing.T) {
 			q, c, _ := fleetFixture(t, "upgrade-host")
 			if mode == "production" {
@@ -304,6 +304,20 @@ func TestFleetUpgradeDeferredProbeAccumulatesCapacity(t *testing.T) {
 				t.Fatal("saturation did not defer the probe", h)
 			}
 			probe, deadline := h.StartProbe, h.startCapacityDeadline()
+			if mode == "legacy probe" {
+				if err := q.update(func() error {
+					q.touchJob(probe).Spec.Needs.MinHostMemoryGB = 0
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			q.mu.Lock()
+			sized := q.memoryCandidate(q.s.Jobs[probe], cpuMachineView(q.s.Machines[m.ID]))
+			q.mu.Unlock()
+			if got := memoryPools(sized).RAM.ChargeGB; got != fleetStartProbeRAM {
+				t.Fatalf("deferred probe reserves %g GiB, want %g GiB", got, fleetStartProbeRAM)
+			}
 			s := cpuSpec(1, 0.06)
 			s.AllowedMachines = []string{m.ID}
 			experiment := submit(t, q, s)
@@ -326,6 +340,7 @@ func TestFleetUpgradeDeferredProbeAccumulatesCapacity(t *testing.T) {
 				// Production's full 0.2 GiB would fit on the final release,
 				// but a probe taking its 0.125 GiB first would block it.
 				s = cpuSpec(1, 0.2)
+				s.Needs.MinHostMemoryGB = 0.2
 				s.Priority, s.AllowedMachines = "production", []string{m.ID}
 				want = submit(t, q, s).ID
 			} else if mode == "stale proof" {

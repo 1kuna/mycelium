@@ -200,7 +200,7 @@ func TestCandidateCostPlacementEquivalence(t *testing.T) {
 		candidates, placements string
 	}{
 		{false, "ec2f1257c699478f8e177dfb621db36c0f742f9ec095d7bc5c16cf448c92b66a", "628382dc13958f2f4fd0e0171d2394282f1df11490e511aed371ca8da1f6d7c1"},
-		{true, "0bde2e852e966ef304d1f11a388de059aa250efb8e1533900aece67315eed91c", "224d4c213e0ed327c092b9c64a5f4d07119c2e8899a2e8c915c5f0acbfd383cc"},
+		{true, "af5650447ed5514196140a02f6f009407caf7cf6dab609033ba595c314581706", "066899513b676899ca0446ddc045a1df2bbe2daee4231ba7db86c6b386992f15"},
 	} {
 		t.Run(fmt.Sprintf("grouped=%v", fixture.grouped), func(t *testing.T) {
 			q, _ := candidateCostFixture(t)
@@ -218,6 +218,8 @@ func TestCandidateCostPlacementEquivalence(t *testing.T) {
 				demand := *q.s.Jobs["queued-000"]
 				demand.ID = "group-demand"
 				demand.Spec.Needs.MemoryGB = 80
+				// Keep the candidate multi-card under advisory sizing.
+				demand.Spec.Needs.MinDeviceMemoryGB = 80
 				demand.MemoryFallback = &SizeHint{MemoryGB: 80, HostMemoryGB: 4}
 				q.s.Jobs[demand.ID] = &demand
 			}

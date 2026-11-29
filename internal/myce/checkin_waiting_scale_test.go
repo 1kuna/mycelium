@@ -192,6 +192,8 @@ func BenchmarkCheckinWaitingScale(b *testing.B) {
 // Frozen on the pre-#2179 planner. Every check-in reply, final job outcome
 // and planned pick across the waiting-set shapes: CPU and accelerator pieces
 // behind an alone pool holder, and behind ordinary capacity.
+// Dedicated CUDA admission now reports 120 GiB of live headroom for the
+// five production pieces: 128 GiB available minus the holder's 8 GiB charge.
 func TestCheckinWaitingPlacementEquivalence(t *testing.T) {
 	// Persist the common retained history once. Each shape opens its own copy
 	// and builds its own live work, so no mutable planner state crosses cases.
@@ -213,7 +215,7 @@ func TestCheckinWaitingPlacementEquivalence(t *testing.T) {
 	}{
 		{false, false, "5a038c4b4bcde8f16c0bf65991bea558479bb7fde42bbaeb8df4c2a4855dd515"},
 		{true, false, "fcfb5a6696cba769d24c9e80ea39a335536ee9e1734695e6fee1c158fcf024ea"},
-		{true, true, "fd1b2d1c9558066cdb244e457644c7e74eb05b3cbf991b31fd49b2a5f745f273"},
+		{true, true, "e864d69825c0be58dab06ceda57fb0b668b3bd78ead451cdc0a206f3f3ba9340"},
 	} {
 		t.Run(fmt.Sprintf("gpu=%t/alone=%t", shape.gpu, shape.alone), func(t *testing.T) {
 			dir := t.TempDir()

@@ -18,7 +18,7 @@ func TestHostMemorySharedWorkers(t *testing.T) {
 	check(t, q, a, nil)
 	check(t, q, b, nil)
 	s := spec("experiment")
-	s.Needs.HostMemoryGB = 10
+	s.Needs.MinHostMemoryGB = 10
 	first := submit(t, q, s)
 	c.Advance(time.Second)
 	second := submit(t, q, s)
@@ -59,7 +59,7 @@ func TestHostMemoryProductionReclaimsOtherCard(t *testing.T) {
 	check(t, q, a, nil)
 	check(t, q, b, nil)
 	s := spec("experiment")
-	s.Needs.HostMemoryGB = 10
+	s.Needs.MinHostMemoryGB = 10
 	s.AllowedMachines = []string{a.ID}
 	submit(t, q, s)
 	running := check(t, q, a, nil).Job
@@ -91,8 +91,8 @@ func TestHostMemoryUnifiedPool(t *testing.T) {
 	m.HostAvailableMemoryGB = 12
 	check(t, q, m, nil)
 	s := spec("experiment")
-	s.Needs.MemoryGB = 8
-	s.Needs.HostMemoryGB = 5
+	s.Needs.MinDeviceMemoryGB = 8
+	s.Needs.MinHostMemoryGB = 5
 	j := submit(t, q, s)
 	if r := check(t, q, m, nil); r.Job != nil {
 		t.Fatal("GPU and CPU allocations exceed common pool")
@@ -132,7 +132,7 @@ func TestHostMemoryModelReservations(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := spec("experiment")
-	s.Needs.HostMemoryGB = 4
+	s.Needs.MinHostMemoryGB = 4
 	s.AllowedMachines = []string{b.ID}
 	submit(t, q, s)
 	if r := check(t, q, b, nil); r.Job != nil {
@@ -180,7 +180,7 @@ func TestHostMemoryRestartReconciliation(t *testing.T) {
 	check(t, q, a, nil)
 	check(t, q, b, nil)
 	s := spec("experiment")
-	s.Needs.HostMemoryGB = 10
+	s.Needs.MinHostMemoryGB = 10
 	s.AllowedMachines = []string{"a"}
 	submit(t, q, s)
 	running := check(t, q, a, nil).Job
@@ -269,7 +269,7 @@ func TestHostMemoryLossRetainsReservationUntilExactRelease(t *testing.T) {
 	check(t, q, b, nil)
 	check(t, q, other, nil)
 	s := spec("experiment")
-	s.Needs.HostMemoryGB = 10
+	s.Needs.MinHostMemoryGB = 10
 	s.AllowedMachines = []string{"a"}
 	submit(t, q, s)
 	running := check(t, q, a, nil).Job
@@ -333,7 +333,7 @@ func TestHostMemoryAllowanceAggregatePreparationsAndSidecars(t *testing.T) {
 	check(t, q, a, nil)
 	check(t, q, b, nil)
 	first := spec("experiment")
-	first.Needs.HostMemoryGB = 6.25
+	first.Needs.MinHostMemoryGB = 6.25
 	first.AllowedMachines = []string{a.ID}
 	submitted := submit(t, q, first)
 	preparing := check(t, q, a, nil).Job
@@ -357,7 +357,7 @@ func TestHostMemoryAllowanceAggregatePreparationsAndSidecars(t *testing.T) {
 		t.Fatal("missing accepted preparation", preparing)
 	}
 	second := spec("experiment")
-	second.Needs.HostMemoryGB = 1
+	second.Needs.MinHostMemoryGB = 1
 	second.AllowedMachines = []string{b.ID}
 	submit(t, q, second)
 	if check(t, q, b, nil).Job != nil {
@@ -410,7 +410,7 @@ func TestHostMemoryPressureStatusAdmissionAgreement(t *testing.T) {
 	m.HostAvailableMemoryGB = 12
 	check(t, q, m, nil)
 	s := spec("experiment")
-	s.Needs.HostMemoryGB = 4
+	s.Needs.HostMemoryGB, s.Needs.MinHostMemoryGB = 4, 4
 	j := submit(t, q, s)
 	m.HostAvailableMemoryGB = 3
 	if r := check(t, q, m, nil); r.Job != nil {
