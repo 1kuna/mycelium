@@ -31,50 +31,6 @@ func (b *boundedTail) Write(p []byte) (int, error) {
 	return n, nil
 }
 
-// Streams reserve bytes as they arrive. Reserving all measured headroom for an
-// idle event subscription would starve the same attempt's exit/stderr capture.
-type diagnosticTail struct {
-	boundedTail
-	dir      string
-	reserve  func(uint64) (int64, func())
-	releases []func()
-}
-
-func (b *diagnosticTail) reserveBytes(n uint64) (int64, func()) {
-	if b.reserve != nil {
-		return b.reserve(n)
-	}
-	dir := b.dir
-	if dir == "" {
-		dir = "." // Transient observers without a spool use their working volume.
-	}
-	return reserveDiagnosticBytes(dir, n)
-}
-
-func (b *diagnosticTail) Write(p []byte) (int, error) {
-	needed := len(b.data) + len(p) - b.limit
-	if needed > 0 {
-		grant, release := b.reserveBytes(uint64(needed))
-		if grant > 0 {
-			b.releases = append(b.releases, release)
-		} else {
-			release()
-		}
-		b.limit += int(grant)
-	}
-	return b.boundedTail.Write(p)
-}
-
-// A progress parser retains only its incomplete line. Exhaustion suppresses that
-// optional observation until the delimiter; output still reaches its sink. A
-// truncated suffix must never masquerade as a complete progress record.
-func (b *diagnosticTail) release() {
-	for _, release := range b.releases {
-		release()
-	}
-	b.releases = nil
-}
-
 // A process-wide reservation includes concurrent progress and failure
 // captures. Available RAM excludes live allocations; outstanding grants cover
 // their not-yet-allocated peak too. Unknown measurements withhold optional copies.

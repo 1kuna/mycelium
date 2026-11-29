@@ -679,16 +679,3 @@ func (c *ModelCache) CopyReports() ([]CopyReport, float64) {
 	c.speedMu.Unlock()
 	return out, speed
 }
-
-func (c *ModelCache) noteCopyError(m Model, err error) {
-	key := cacheKey(m)
-	r := CopyReport{Model: m.Name, State: "failed", Total: m.SizeBytes}
-	if v, ok := c.progress.Load(key); ok {
-		r = v.(CopyReport)
-	}
-	r.Error = err.Error()
-	c.progress.Store(key, r)
-}
-
-// Initialize prepares a standalone cache, as used by local measurement.
-func (c *ModelCache) Initialize() error { return c.init() }
