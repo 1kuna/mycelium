@@ -37,7 +37,13 @@ func TestCancelExitsZeroOnlyWhenConfirmed(t *testing.T) {
 	defer server.Close()
 	client := myce.Client{URL: server.URL, Token: "test-only"}
 	pauses := 0
-	pause := func(context.Context, time.Duration) error { pauses++; return nil }
+	pause := func(_ context.Context, delay time.Duration) error {
+		if delay != 100*time.Millisecond {
+			t.Fatalf("first pending retry delayed by %s", delay)
+		}
+		pauses++
+		return nil
+	}
 	send := func(release *string) func(context.Context) (myce.Cancellation, error) {
 		return func(context.Context) (myce.Cancellation, error) { return ack(release), nil }
 	}
@@ -55,11 +61,11 @@ func TestCancelExitsZeroOnlyWhenConfirmed(t *testing.T) {
 	if _, code, out := run(&pending, false); code != cancelUnconfirmedExit || out == "" || reads != 0 {
 		t.Fatalf("release pending: exit %d %q reads=%d", code, out, reads)
 	}
-	if a, code, _ := run(&pending, true); code != 0 || *a.Release != "confirmed" || reads != 2 || pauses != 2 {
+	if a, code, _ := run(&pending, true); code != 0 || *a.Release != "confirmed" || reads != 2 || pauses != 1 {
 		t.Fatalf("--wait: %+v exit %d reads=%d pauses=%d", a, code, reads, pauses)
 	}
 	// Expired coverage can never be confirmed: --wait returns at once.
-	if _, code, _ := run(nil, true); code != cancelUnconfirmedExit || pauses != 2 {
+	if _, code, _ := run(nil, true); code != cancelUnconfirmedExit || pauses != 1 {
 		t.Fatalf("unknown release: exit %d pauses=%d", code, pauses)
 	}
 	ctx, stop := context.WithCancel(context.Background())

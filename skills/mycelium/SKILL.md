@@ -200,9 +200,9 @@ production stages you cannot submit yet.
   and storage release, see [results](references/results.md).
   Use a [retry pin](references/results.md#hold-files-for-a-retry) to keep exact accepted files until the retry binds them.
 - **Control:** `myce pause JOB_ID --reason TEXT`, `myce resume JOB_ID` and
-  `myce cancel --wait JOB_ID` keep the job ID; see
-  [job control](references/control.md) for yield, fenced automation and
-  resize.
+  `myce cancel --wait JOB_ID` keep the job ID. Cancellation returns on
+  confirmation, including release for jobs that started. See
+  [job control](references/control.md) for yield, fenced automation and resize.
 - **Stalled queue calls:** repeat safe reads, or the same keyed write,
   within your budget. Honor `Retry-After`. Keep TLS, authority and integrity
   refusals with their original reason

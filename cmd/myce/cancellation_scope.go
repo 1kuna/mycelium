@@ -31,9 +31,10 @@ func printCancellationScope(w io.Writer, j *myce.Job) {
 // 75 is EX_TEMPFAIL: run again or pass --wait.
 const cancelUnconfirmedExit = 75
 
-// cancelPollInterval matches myce wait's status poll; release proof arrives on
-// the worker's next control exchange, so faster polling only adds queue load.
-const cancelPollInterval = 3 * time.Second
+const (
+	cancelInitialPoll = 100 * time.Millisecond
+	cancelMaxPoll     = 3 * time.Second
+)
 
 // cancelConfirmed is the one resubmission answer: the job will not run and no
 // attempt still holds resources.
@@ -46,10 +47,19 @@ func cancelConfirmed(a myce.Cancellation) bool {
 // confirmed. A null release (expired coverage) can never become confirmed.
 func cancelAndConfirm(ctx context.Context, c myce.Client, send func(context.Context) (myce.Cancellation, error), wait bool, pause func(context.Context, time.Duration) error) (myce.Cancellation, error) {
 	ack, err := send(ctx)
+	var delay time.Duration
 	for err == nil && wait && !cancelConfirmed(ack) && ack.Release != nil {
-		if err = pause(ctx, cancelPollInterval); err != nil {
+		if err = ctx.Err(); err != nil {
 			break
 		}
+		// Read immediately in case release raced the acknowledgement, then
+		// back off to the ordinary status cadence for slow releases.
+		if delay > 0 {
+			if err = pause(ctx, delay); err != nil {
+				break
+			}
+		}
+		delay = min(cancelMaxPoll, max(cancelInitialPoll, 2*delay))
 		// The read is preferred: a cancel retry is a queue write.
 		if ack.JobID != nil {
 			if j, getErr := c.GetJob(ctx, *ack.JobID); getErr == nil && j.Cancellation != nil {
