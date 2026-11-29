@@ -193,6 +193,11 @@ func (q *Queue) pooledSize(source, candidate *Job, m *Machine, variant int) pool
 
 func (q *Queue) resolvePooledSize(j *Job, m *Machine) pooledCandidateSize {
 	n := j.Spec.Needs
+	// Deferred probes persisted by an older queue still reserve the RAM
+	// used by the rollout's capacity check.
+	if n.MinHostMemoryGB < fleetStartProbeRAM && q.fleetStartReservation(j) != nil {
+		n.MinHostMemoryGB = fleetStartProbeRAM
+	}
 	key, ref := pooledEvidenceReference(j, m)
 	hostHint, deviceHint := admissionMemoryHints(j)
 	if !n.cpuOnly() && m.UnifiedMemory {
