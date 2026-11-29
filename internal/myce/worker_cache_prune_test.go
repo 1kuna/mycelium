@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -15,12 +16,7 @@ func TestWorkerCachePruneLivePreviewAndApply(t *testing.T) {
 	q, clock := fixture(t)
 	ctx := context.Background()
 	client := retentionClient(t, q)
-	// Use a short root for the Unix socket address on Darwin.
-	stateDir, err := os.MkdirTemp("/tmp", "myce-prune-")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = RemoveOwnedTree(stateDir) })
+	stateDir := shortPruneStateDir(t)
 	const total = 200 << 30
 	cache, model := cacheFixture(t)
 	cache.Clock = clock
@@ -230,5 +226,74 @@ func TestWorkerCachePruneLivePreviewAndApply(t *testing.T) {
 	report, err = PruneWorkerCache(ctx, stateDir, true)
 	if err != nil || len(report.Entries) != 1 || report.Entries[0].Entry != compilerKey || report.ReclaimedBytes == 0 {
 		t.Fatalf("unlocked compiler cache was not reclaimed: %+v, %v", report, err)
+	}
+}
+
+func shortPruneStateDir(t *testing.T) string {
+	t.Helper()
+	// The socket address must fit the smaller Darwin Unix path limit.
+	dir, err := os.MkdirTemp("/tmp", "myce-prune-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = RemoveOwnedTree(dir) })
+	return dir
+}
+
+func TestWorkerCachePruneShutdownJoinsEviction(t *testing.T) {
+	_, clock := fixture(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	stateDir := shortPruneStateDir(t)
+	budget := newWorkerDiskBudget(clock, nil)
+	entered, cancelled, released := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	budget.add(diskBudgetRoot{
+		name: "models", path: stateDir, cacheFloor: true,
+		candidates: func(context.Context) (diskBudgetCandidateSet, error) {
+			return diskBudgetCandidateSet{entries: []diskBudgetCandidate{{
+				path: filepath.Join(stateDir, "entry"),
+				evict: func(ctx context.Context, _ diskCacheEviction) (bool, error) {
+					close(entered)
+					<-ctx.Done()
+					close(cancelled)
+					<-released
+					return false, ctx.Err()
+				},
+			}}}, nil
+		},
+	})
+	closeEndpoint, err := budget.serveCachePrune(ctx, stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result := make(chan error, 1)
+	go func() { _, err := PruneWorkerCache(ctx, stateDir, true); result <- err }()
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(released) }) }
+	t.Cleanup(func() { release(); closeEndpoint() })
+	select {
+	case <-entered:
+	case err := <-result:
+		t.Fatalf("prune ended before eviction: %v", err)
+	case <-time.After(testWaitTimeout):
+		t.Fatal("eviction did not start")
+	}
+	shutdown := make(chan struct{})
+	go func() { closeEndpoint(); close(shutdown) }()
+	select {
+	case <-cancelled:
+	case <-time.After(testWaitTimeout):
+		t.Fatal("shutdown did not cancel eviction")
+	}
+	select {
+	case <-shutdown:
+		t.Fatal("shutdown returned while eviction was active")
+	case <-time.After(20 * time.Millisecond):
+	}
+	release()
+	select {
+	case <-shutdown:
+	case <-time.After(testWaitTimeout):
+		t.Fatal("shutdown did not join a released eviction")
 	}
 }

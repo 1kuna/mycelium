@@ -61,6 +61,10 @@ func (b *workerDiskBudget) prune(ctx context.Context, apply bool) (report Worker
 		return report
 	}
 	defer b.pruneMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		report.Error = err.Error()
+		return report
+	}
 
 	mode := previewPrune
 	if apply {
@@ -214,12 +218,20 @@ func (b *workerDiskBudget) serveCachePrune(ctx context.Context, stateDir string)
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(b.prune(r.Context(), apply == "true"))
 	})
+	ctx, cancel := context.WithCancel(ctx)
 	server := &http.Server{
 		Handler: mux, BaseContext: func(net.Listener) context.Context { return ctx },
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 	go func() { _ = server.Serve(listener) }()
-	return func() { _ = server.Close() }, nil
+	return func() {
+		cancel()
+		_ = server.Close()
+		// Keep worker.lock until any active eviction has released its cache
+		// locks, including the in-process model cache lock.
+		b.pruneMu.Lock()
+		b.pruneMu.Unlock()
+	}, nil
 }
 
 func PruneWorkerCache(ctx context.Context, stateDir string, apply bool) (WorkerCachePruneReport, error) {
