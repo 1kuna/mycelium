@@ -127,8 +127,11 @@ func preflightFleetStorageResult(ctx context.Context, c ServiceConfig, command f
 
 // PreservesWorkerStorage covers a saved NAS selection whose checkpoint and
 // environment paths the worker can fence from that selection at cold start.
+// Older enrolled workers can have a saved NAS without RequireMountedNAS.
 func (c ServiceConfig) PreservesWorkerStorage(previous ServiceConfig) bool {
-	return c.Role == "worker" && previous.Role == "worker" && previous.RequireMountedNAS &&
+	enrolled := previous.JoiningFile != "" && c.JoiningFile == previous.JoiningFile &&
+		previous.Detection.Platform != "fake" && c.Detection.Platform != "fake"
+	return c.Role == "worker" && previous.Role == "worker" && (previous.RequireMountedNAS || enrolled) &&
 		filepath.IsAbs(c.NAS) && filepath.Dir(c.NAS) != filepath.Clean(c.NAS) &&
 		c.NAS == previous.NAS && c.Checkpoints == previous.Checkpoints &&
 		c.ModelRoot == previous.ModelRoot && c.EnvironmentRoot == previous.EnvironmentRoot &&

@@ -376,10 +376,11 @@ func setupCommandWithInstallerTimeout(args []string, probe myce.MachineProbe, ho
 	if err := c.ValidateInstallPolicies(); err != nil {
 		return err
 	}
+	preservesWorkerStorage := installed != nil && c.PreservesWorkerStorage(*installed)
 	discoverNAS := role == "worker" && installed == nil && !explicit["nas"]
 	allowNoNAS := discoverNAS && !(explicit["require-mounted-nas"] && values.RequireMountedNAS)
 	omitDefaultNAS := allowNoNAS && c.Detection.Platform == "fake"
-	if role == "worker" && c.Detection.Platform != "fake" && c.NAS != "" {
+	if role == "worker" && c.Detection.Platform != "fake" && c.NAS != "" && !preservesWorkerStorage {
 		var identity myce.NASIdentity
 		if c.JoiningFile != "" {
 			invitation, err := myce.ReadInvitation(c.JoiningFile)
@@ -424,7 +425,7 @@ func setupCommandWithInstallerTimeout(args []string, probe myce.MachineProbe, ho
 	c.InstalledReleaseManifest = installedReleaseManifest
 	// Preserved installations validate storage in the install preflight, which
 	// handles an absent saved NAS without inferring local model backing.
-	if role == "worker" && (installed == nil || !c.PreservesWorkerStorage(*installed)) {
+	if role == "worker" && !preservesWorkerStorage {
 		if err := myce.ValidateOnboardingModelSelection(ctx, c, probe.Command); err != nil {
 			return err
 		}
@@ -500,8 +501,7 @@ func setupCommandWithInstallerTimeout(args []string, probe myce.MachineProbe, ho
 			return e
 		}
 	}
-	if role == "worker" && c.Detection.Platform != "fake" && c.NAS != "" && !c.Enrollment &&
-		(installed == nil || !c.PreservesWorkerStorage(*installed)) {
+	if role == "worker" && c.Detection.Platform != "fake" && c.NAS != "" && !c.Enrollment && !preservesWorkerStorage {
 		c, e = myce.PrepareOnboardingStorage(ctx, c, installed == nil && !explicit["nas"], probe.Command)
 		if e != nil {
 			return e

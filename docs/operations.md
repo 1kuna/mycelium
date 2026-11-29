@@ -450,9 +450,10 @@ contention tail, #289) limits waiting for one probe operation, not installation
 eligibility. Completed operations renew the observation window. A syscall may
 outlive the warning; the process retains single-sequence ownership until it
 returns; no second sequence starts in that process while it is pending.
-An in-place worker update can retain its saved NAS selection when the
-checkpoint and environment paths are within that selection and the mount is
-absent. It records a warning and defers NAS write probes. Fresh or changed NAS
+An enrolled worker can repair its pinned queue address, change its reserve, or
+upgrade in place with its saved NAS unmounted when its checkpoint and environment
+paths are within that selection. The installer records a warning and defers NAS
+write probes. Fresh or changed NAS
 selections still require the mounted share. Invalid directories or symlinks,
 completed permission errors and local state/cache format errors remain fatal.
 
