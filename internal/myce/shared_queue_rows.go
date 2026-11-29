@@ -67,6 +67,7 @@ func sharedTable(keys, rest string) sharedQueueTable {
 var sharedQueueTables = map[string]sharedQueueTable{
 	"queue":                   sharedTable("id", "data"),
 	"queue_state":             sharedTable("key", "data"),
+	"scoped_credentials":      sharedTable("id", "digest project capabilities"),
 	"enrollment_tickets":      sharedTable("digest", "pin expires used"),
 	"logs":                    sharedTable("seq", "job attempt text"),
 	"log_offsets":             sharedTable("job attempt offset", ""),

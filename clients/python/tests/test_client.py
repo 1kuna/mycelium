@@ -929,6 +929,56 @@ entries:
             Client(self.client.url, "wrong").status()
         self.assertEqual(caught.exception.status, 401)
 
+    def test_scoped_credential_file_cli_and_python(self):
+        with tempfile.TemporaryDirectory(dir=self.root) as directory:
+            home = Path(directory)
+            path = home / "credential"
+            binary = self.root / "myce"
+            owner = {**os.environ, "HOME": directory, "MYCE_QUEUE": self.client.url,
+                     "MYCE_TOKEN": "dev-token"}
+            for name in ("MYCE_PROJECT_TOKEN_FILE", "MYCE_JOINING_FILE", "MYCE_DEV_SESSION_ROOT"):
+                owner.pop(name, None)
+
+            def cli(args, authority):
+                return subprocess.run([str(binary), *args], capture_output=True,
+                                      text=True, timeout=15, env=authority)
+
+            issue = cli(["credential", "issue", "--project", "alpha",
+                         "--capabilities", "read,control,submit", "--out", str(path)], owner)
+            self.assertEqual(issue.returncode, 0, issue.stderr)
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            token = path.read_text().strip()
+            self.assertTrue(token and token not in issue.stdout + issue.stderr,
+                            "credential leaked in issuance output")
+            receipt = json.loads(issue.stdout)
+            self.assertEqual(set(receipt), {"id"})
+            service = {**owner, "MYCE_PROJECT_TOKEN_FILE": str(path)}
+            service.pop("MYCE_TOKEN")
+            with patch.dict(os.environ, service, clear=True):
+                scoped = Client(poll_interval=0.05)
+            command = [sys.executable, "-c", "print('never')"]
+            own = scoped.submit(self.spec(command, project="alpha", allowed_machines=["absent"]))
+            other = self.client.submit(self.spec(command, project="bravo", allowed_machines=["absent"]))
+            self.addCleanup(self.client.cancel, other["id"])
+            status = cli(["status", "--json"], service)
+            self.assertEqual(status.returncode, 0, status.stderr)
+            self.assertEqual([job["id"] for job in json.loads(status.stdout)["jobs"]], [own["id"]])
+            with self.assertRaises(APIError) as caught:
+                scoped.cancel(other["id"])
+            self.assertEqual(caught.exception.status, 403)
+            result = cli(["cancel", "--wait", own["id"]], service)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(scoped.wait(own["id"], timeout=5)["state"], "cancelled")
+            revoked = cli(["credential", "revoke", receipt["id"]], owner)
+            self.assertEqual(revoked.returncode, 0, revoked.stderr)
+            with self.assertRaises(APIError) as caught:
+                scoped.status()
+            self.assertEqual(caught.exception.status, 401)
+            self.assertEqual(self.client.get(other["id"])["state"], "queued")
+            path.chmod(0o644)
+            with patch.dict(os.environ, service, clear=True), self.assertRaises(ValueError):
+                Client()
+
     def test_yaml(self):
         try:
             import yaml

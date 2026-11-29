@@ -59,7 +59,7 @@ func jobEnvironmentFrom(environ []string) map[string]string {
 	env := map[string]string{}
 	for _, entry := range environ {
 		k, v, ok := strings.Cut(entry, "=")
-		if !ok {
+		if !ok || !jobEnvironmentValueAllowed(k, v) {
 			continue
 		}
 		if slices.Contains(jobNetworkVariables, k) {
@@ -75,7 +75,7 @@ func jobEnvironmentFrom(environ []string) map[string]string {
 func buildEnvironmentFrom(environ []string) map[string]string {
 	env := jobEnvironmentFrom(environ)
 	for _, entry := range environ {
-		if k, v, ok := strings.Cut(entry, "="); ok && slices.Contains(buildUVVariables, k) {
+		if k, v, ok := strings.Cut(entry, "="); ok && jobEnvironmentValueAllowed(k, v) && slices.Contains(buildUVVariables, k) {
 			keepWithoutCredentials(env, k, v)
 		}
 	}
@@ -93,4 +93,9 @@ func keepWithoutCredentials(env map[string]string, k, v string) {
 	if _, seen := droppedCredentialLogged.LoadOrStore(k, true); !seen {
 		log.Printf("job environment: dropping worker %s because its URL contains credentials; pass it through run.env if a job needs it", k)
 	}
+}
+
+// Apply after authored and activation layers as well as to the worker's base.
+func jobEnvironmentValueAllowed(key, value string) bool {
+	return key != "MYCE_TOKEN" && key != "MYCE_PROJECT_TOKEN_FILE" && !IsScopedQueueCredential(value)
 }

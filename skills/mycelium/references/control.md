@@ -63,3 +63,42 @@ acknowledgement leaves the outcome uncertain. A pending release at the deadline
 exits 75 with the last acknowledgement. Retry by the same ID or project/key.
 For fan-out, cancel the parent and read its aggregate release. See
 [abort and wait for release](https://github.com/1kuna/mycelium/blob/main/docs/jobs.md#abort-and-wait-for-release).
+
+
+## Scoped queue credentials
+
+Give an always-on service only the permissions it needs in one project. The
+fleet owner issues the credential using their installed authority. The CLI
+writes it to a new private file and prints the independent revocation ID.
+
+```sh
+myce credential issue --project PROJECT --capabilities read,control --out PRIVATE_FILE
+```
+
+Give the service read access to that file and configure `MYCE_QUEUE` and
+`MYCE_PROJECT_TOKEN_FILE` in its private environment. Use a trusted HTTPS
+queue URL or a local endpoint. `myce status --json`, `myce wait` and
+`myce cancel` then use that authority. In Python use `Client()` with the same
+environment and the existing `status`, `wait`, `cancel` and
+`cancel_submission` methods. Use full job IDs.
+
+- `read` observes that project's job summaries, job detail, ledger, logs
+  and waits, reads its retry pins, and fetches files the project holds.
+  Status supports the jobs section and bounded job history pages. Waiting
+  and fetching under a scoped credential leave completion delivery untouched.
+- `control` cancels by job ID or by project and submission key, pauses,
+  and resumes the project's jobs. Also grant `read` for CLI/Python controls
+  that first read the current attempt or revision, and for `cancel --wait`.
+- `submit` resolves and submits the project's job specs. Stored inputs
+  must already be attributed to the project, including through an active
+  retry pin. The fleet owner provisions uploads, shared NAS access and
+  extension registrations. The project can use registered extensions.
+- `file-custody` creates and releases the project's retry pins. Grant
+  `read` to inspect them and `submit` to use them on a retry.
+
+The fleet owner revokes by ID with `myce credential revoke ID`. Subsequent
+requests using that credential return HTTP 401. A valid credential denied a
+route or project returns HTTP 403. For rotation, issue to a new file, switch
+the service to it, then revoke the old ID. Keep credentials out of job specs,
+logs and shell arguments. Restart a long-running Python client to load the
+new file.

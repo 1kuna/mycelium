@@ -164,7 +164,7 @@ func (c Client) ChangeCompletion(ctx context.Context, id string, request Complet
 // Older queues omit completion. Current queues advertise even an empty state
 // on Job replies, so failures to persist collection never silently lose a wake.
 func (c Client) CollectCompletion(ctx context.Context, j *Job) error {
-	if j == nil || j.Completion == nil || !terminal(j.State) {
+	if IsScopedQueueCredential(c.Token) || j == nil || j.Completion == nil || !terminal(j.State) {
 		return nil
 	}
 	_, err := c.ChangeCompletion(ctx, j.ID, CompletionRequest{Operation: "collect"})

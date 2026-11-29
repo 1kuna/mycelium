@@ -313,12 +313,7 @@ func cleanExtensionEnv(extra map[string]string) []string {
 			env[k] = v
 		}
 	}
-	out := []string{}
-	for k, v := range env {
-		out = append(out, k+"="+v)
-	}
-	slices.Sort(out)
-	return out
+	return environmentList(env)
 }
 func ExtensionDevice(platform string) string {
 	return backendFor(platform).extensionDevice

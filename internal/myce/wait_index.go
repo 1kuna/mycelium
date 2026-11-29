@@ -260,6 +260,8 @@ func (s *waitStateIndex) waitFor(ctx context.Context, request WaitRequest, durat
 		select {
 		case <-ctx.Done():
 			return WaitReply{}, ctx.Err()
+		case <-requestScope(ctx).revocation():
+			return WaitReply{}, queueAuthenticationRequired()
 		case <-timer.C:
 			return publicWaitReply(jobs), nil
 		case <-wake:
@@ -275,13 +277,17 @@ func publicWaitReply(jobs []WaitState) WaitReply {
 func (a API) registerWait(mux *requestMux) {
 	// Initialize once, before any request. All subsequent reads avoid q.mu.
 	index := a.Queue.waitIndex()
-	mux.HandleFunc("POST /api/wait", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleScopedFunc("POST /api/wait", queueRead, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Myce-Wait", "batch-v1")
 		var request WaitRequest
 		if !decode(w, r, &request) {
 			return
 		}
 		request.Collect = r.Header.Get(completionCollectHeader) == "1"
+		if request.Collect && requestScope(r.Context()) != nil {
+			respond(w, nil, queueScopeForbidden())
+			return
+		}
 		duration, err := a.Queue.requestBudgets.waitDuration(r, request.Seconds, a.Queue.clock.Now())
 		if err != nil {
 			respond(w, nil, err)
@@ -297,7 +303,14 @@ func (a API) registerWait(mux *requestMux) {
 			respond(w, nil, &HTTPError{Status: 413, Code: "wait_capacity_exceeded", Message: fmt.Sprintf("wait requires 1..%d IDs at current queue capacity", limit)})
 			return
 		}
+		if err := a.Queue.authorizeScopedJobs(r.Context(), request.IDs); err != nil {
+			respond(w, nil, err)
+			return
+		}
 		result, err := index.waitFor(r.Context(), request, duration)
+		if err == nil {
+			err = credentialStillActive(r.Context())
+		}
 		if err == nil && request.Collect {
 			err = a.Queue.collectCompletions(r.Context(), result.Jobs)
 		}

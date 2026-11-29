@@ -407,10 +407,11 @@ func appendTurnID(b *strings.Builder, id uint64) {
 type requestMux struct {
 	*http.ServeMux
 	patterns map[string]struct{}
+	scoped   map[string]queueCapability
 }
 
 func newRequestMux() *requestMux {
-	return &requestMux{ServeMux: http.NewServeMux(), patterns: make(map[string]struct{})}
+	return &requestMux{ServeMux: http.NewServeMux(), patterns: make(map[string]struct{}), scoped: make(map[string]queueCapability)}
 }
 func (m *requestMux) HandleFunc(pattern string, handler func(http.ResponseWriter, *http.Request)) {
 	m.ServeMux.HandleFunc(pattern, handler)

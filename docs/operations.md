@@ -1992,6 +1992,14 @@ Do this before taking the original host down for maintenance.
    `event=shared_queue_maintenance_failed reason=...`. To return
    to the single queue, use [Roll back](#roll-back).
 
+Before issuing project-scoped credentials on a shared queue, update every
+member to a release that recognizes the credential replication records.
+If reverting to an older release after issuance, use the current binary to
+restore the single-queue database via the rollback below. Older binaries
+can open that database and leave the credential rows intact. Scoped clients
+can authenticate again when a supporting binary returns.
+
+
 ### Roll back
 
 1. Run `myce queue rollback --db NEW_DB --checkpoints CHECKPOINT_ROOT

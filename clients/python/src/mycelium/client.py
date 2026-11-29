@@ -13,6 +13,7 @@ import datetime as dt
 import json
 import os
 import ssl
+import stat
 import shutil
 import signal
 import sys
@@ -29,7 +30,7 @@ from urllib.parse import quote, urlencode, urlsplit
 from urllib.request import Request, urlopen
 
 from .adaptive import RECOVERY_PERIOD, Backoff, Pace, retry_after
-from .transfer import EndpointConnectError
+from .transfer import EndpointConnectError, file_opener
 
 try:
     CLIENT_VERSION = version("mycelium-client")
@@ -40,6 +41,25 @@ USER_AGENT = "mycelium-python/" + CLIENT_VERSION
 TERMINAL = {"succeeded", "failed", "cancelled"}
 # Labels the client's own readers send; any other mapping is labelled python.
 _READER_ORIGINS = {"job_spec", "extension"}
+_SCOPED_TOKEN = re.compile(r"myce_project_[A-Za-z0-9_-]{43}")
+
+
+def _read_scoped_credential(path: str | Path) -> str:
+    message = "cannot read scoped queue credential from a private regular file"
+    try:
+        # Opening only nonblocking also keeps a misconfigured FIFO from waiting
+        # for an unrelated producer before we can check the file type.
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as secret:
+            info = os.fstat(secret.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077 or info.st_size > 256:
+                raise ValueError(message)
+            token = secret.read(256).strip().decode("ascii")
+    except (OSError, UnicodeError):
+        raise ValueError(message) from None
+    if not _SCOPED_TOKEN.fullmatch(token):
+        raise ValueError(message)
+    return token
 
 
 class UnsupportedTLSRuntimeError(RuntimeError):
@@ -293,12 +313,15 @@ def _openai_http_client(opener: Any) -> Any:
 
 
 class Client:
-    """Connect using explicit settings or MYCE_QUEUE and MYCE_TOKEN."""
+    """Connect using explicit settings or MYCE_QUEUE and MYCE_PROJECT_TOKEN_FILE/MYCE_TOKEN."""
 
     def __init__(self, url: str | None = None, token: str | None = None,
                  *, timeout: float | None = None, poll_interval: float | None = None,
                  transfer_timeout: float | None = None):
+        credential_file = os.environ.get("MYCE_PROJECT_TOKEN_FILE") if token is None else None
         address = url or os.environ.get("MYCE_QUEUE", "http://127.0.0.1:7331")
+        if credential_file and not (url or os.environ.get("MYCE_QUEUE")):
+            raise ValueError("set MYCE_QUEUE when using MYCE_PROJECT_TOKEN_FILE")
         self._origins = ([part.strip().rstrip("/") for part in address.split(",")]
                          if "," in address else [address.rstrip("/")])
         self.url = self._origins[0]
@@ -313,10 +336,13 @@ class Client:
                     raise ValueError("queue endpoints must be HTTP(S) origins without credentials, paths or queries")
         if len(self._origins) > 1 and os.environ.get("MYCE_DEV_SESSION_ROOT"):
             raise ValueError("a queue endpoint list requires explicit fleet credentials outside dev authority")
+        if credential_file:
+            token = _read_scoped_credential(credential_file)
         self.token = os.environ.get("MYCE_TOKEN", "") if token is None else token
+        self._scoped = _SCOPED_TOKEN.fullmatch(self.token) is not None
         # run_entry hands the CLI the same authority without passing the token:
         # "environment" (MYCE_TOKEN), ("installed", config) or None (explicit).
-        self._authority: Any = "environment" if token is None else None
+        self._authority: Any = "environment" if token is None or credential_file else None
         if not self.token:
             raise ValueError("set MYCE_TOKEN or pass token explicitly")
         if (timeout is not None and timeout <= 0) or (poll_interval is not None and poll_interval <= 0):
@@ -328,7 +354,7 @@ class Client:
         self.poll_interval = poll_interval
         self._clock = time
         self._jitter = None
-        self._urlopen = urlopen
+        self._urlopen = file_opener() if self._scoped else urlopen
         # Waits for an in-flight call; tests substitute their clock.
         self._await = lambda event, seconds: event.wait(seconds)
         # Tests shorten the file transfer budgets; None uses the defaults.
@@ -443,7 +469,6 @@ class Client:
         if len(self._origins) == 1:
             return opener(request, timeout=timeout)
         if opener is urlopen:
-            from .transfer import file_opener
             opener = file_opener()  # Never forward fleet credentials via redirects.
         preferred = self._preferred
         end = None if timeout is None else time.monotonic() + timeout
@@ -505,7 +530,7 @@ class Client:
         request = Request(self.url + path, data=data, method=method, headers={
             "Authorization": "Bearer " + self.token, "Content-Type": "application/json",
             "User-Agent": USER_AGENT})
-        if collect_completion:
+        if collect_completion and not self._scoped:
             request.add_header("X-Myce-Collect-Completion", "1")
         budget = self.timeout if timeout is None else timeout
         end = None if budget is None else self._clock.monotonic() + budget
@@ -693,7 +718,7 @@ class Client:
         failed or cancelled job raises EntryFailedError unless check=False. A
         timeout raises TimeoutError and leaves the job running. Ctrl-C or SIGTERM
         detaches and raises EntryInterrupted (exit_code=126); the job continues.
-        The CLI (myce on PATH, or myce=) uses this client's authority: from_installed() or MYCE_TOKEN.
+        The CLI (myce on PATH, or myce=) uses this client's installed or environment authority.
         """
         if wait and out is None:
             raise ValueError("run_entry needs out=DIR when wait=True")
@@ -702,14 +727,14 @@ class Client:
             raise FileNotFoundError("run_entry needs the installed myce CLI on PATH (or pass myce=)")
         if self._authority is None:
             raise ValueError("run_entry uses installed authority: construct with Client.from_installed() "
-                             "or set MYCE_TOKEN in the environment")
+                             "or configure MYCE_PROJECT_TOKEN_FILE or MYCE_TOKEN in the environment")
         root = Path.cwd() if root is None else Path(root).absolute()
         adapter = root / ".mycelium" / "adapter.yaml" if adapter is None else Path(adapter).absolute()
         command = [binary, "run", "--queue", ",".join(self._origins), "--adapter", str(adapter)]
         environment = dict(os.environ)
         if self._authority != "environment":
             # Installed authority only: an exported credential must not override it.
-            for variable in ("MYCE_TOKEN", "MYCE_QUEUE", "MYCE_JOINING_FILE"):
+            for variable in ("MYCE_TOKEN", "MYCE_QUEUE", "MYCE_JOINING_FILE", "MYCE_PROJECT_TOKEN_FILE"):
                 environment.pop(variable, None)
             if self._authority[1] is not None:
                 command += ["--config", str(Path(self._authority[1]).absolute())]
@@ -974,7 +999,7 @@ class Client:
         if ref is None:
             raise APIError(404, json.dumps({"code": "artifact_unknown", "error": "accepted artifact not found"}))
         result = self._download_ref(ref, destination)
-        if recovered_result_id is None and "completion" in job:
+        if not self._scoped and recovered_result_id is None and "completion" in job:
             self._call("POST", f"/api/jobs/{quote(job['id'], safe='')}/completion", {"operation": "collect"})
         return result
 
@@ -1005,7 +1030,7 @@ class Client:
                 if parent.is_symlink():
                     raise ValueError("result parent must be a directory, not a symlink")
             files[name] = self._download_ref(ref, target)
-        if "completion" in job:
+        if not self._scoped and "completion" in job:
             self._call("POST", f"/api/jobs/{quote(job['id'], safe='')}/completion", {"operation": "collect"})
         return files
 

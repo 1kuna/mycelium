@@ -964,14 +964,7 @@ func (w Worker) startContext(ctx context.Context, s *workerStore, j Job) (starte
 		return p, e
 	}
 	env[processSessionVariable] = "1"
-	keys := make([]string, 0, len(env))
-	for k := range env {
-		keys = append(keys, k)
-	}
-	slices.Sort(keys)
-	for _, k := range keys {
-		cmd.Env = append(cmd.Env, k+"="+env[k])
-	}
+	cmd.Env = environmentList(env)
 	cmd.Args = append(slices.Clone(cmd.Args[:4]), sharedHostCommand(environmentCommand(cmd.Args[4:], cmd.Env), w.Machine.SharedHost)...)
 	finishSandbox := timing.within(launchSandbox)
 	isolateErr := w.isolateNativeAttempt(&j, nil, cmd, s.dir, executionWork, env, nil, true)

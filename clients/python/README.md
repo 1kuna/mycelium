@@ -37,6 +37,12 @@ reads the same list from the installation's fleet environment file. See
 [endpoint failover](../../docs/development.md#external-client-failover) for
 credential, TLS and retry behavior.
 
+For a project service, set `MYCE_QUEUE` and `MYCE_PROJECT_TOKEN_FILE` and use
+`Client()`. It reads the private file at construction and uses the granted
+project and capabilities for its ordinary methods. See
+[scoped credentials](../../skills/mycelium/references/control.md#scoped-queue-credentials)
+for issuance, permission selection, and revocation.
+
 Hold queued work with `client.pause(job_id, reason="review inputs")`.
 To checkpoint-stop your own running job and then hold it, call
 `client.pause(job_id, project="example", reason="free capacity", yield_=True)`.
@@ -46,7 +52,7 @@ intent; `client.get(job_id)["state"] == "paused"` proves release and the hold.
 Then `client.resume(job_id)` restores placement with the current pause revision.
 Non-resumable work additionally requires `confirm_restart=True`, acknowledging
 lost progress. `until="2027-01-01T00:00:00Z"` sets an absolute auto-resume time.
-Project attribution must match; shared fleet credentials authenticate requests.
+Project attribution must match the job and any scoped credential.
 
 `Client.get(id)` includes optional `memory_attempts`: each recorded ended
 attempt's `attempt`/`machine`/`session`, `memory_envelope`, and observed

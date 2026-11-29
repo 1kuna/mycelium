@@ -108,7 +108,8 @@ func NativeExec(args []string) error {
 	}
 	env := make([]string, 0, len(payloadEnv))
 	for _, value := range payloadEnv {
-		if !strings.HasPrefix(value, "MYCE_TOKEN=") {
+		key, entry, ok := strings.Cut(value, "=")
+		if ok && jobEnvironmentValueAllowed(key, entry) {
 			env = append(env, value)
 		}
 	}

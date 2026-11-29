@@ -904,7 +904,7 @@ func (s *FileStore) serveBlob(w http.ResponseWriter, r *http.Request, metadata b
 	http.ServeContent(w, r, hash, time.Time{}, f)
 }
 func (a API) registerFiles(mux *requestMux) {
-	mux.HandleFunc("GET /api/files/config", func(w http.ResponseWriter, r *http.Request) { respond(w, FileConfig{a.Queue.fileCheckpoints}, nil) })
+	mux.HandleScopedFunc("GET /api/files/config", queueSubmit, func(w http.ResponseWriter, r *http.Request) { respond(w, FileConfig{a.Queue.fileCheckpoints}, nil) })
 	if a.Queue.files == nil && a.Queue.sharedWriter == nil {
 		return
 	}
@@ -939,8 +939,18 @@ func (a API) registerFiles(mux *requestMux) {
 		a.Queue.files.serveUpload(w, r)
 		a.Queue.recordUploadService(r.Method, a.Queue.clock.Now().Sub(started))
 	})
-	mux.HandleFunc("GET /api/files/blobs/{hash}", func(w http.ResponseWriter, r *http.Request) { a.Queue.files.serveBlob(w, r, false) })
-	mux.HandleFunc("GET /api/files/blobs/{hash}/metadata", func(w http.ResponseWriter, r *http.Request) { a.Queue.files.serveBlob(w, r, true) })
+	for pattern, metadata := range map[string]bool{
+		"GET /api/files/blobs/{hash}":          false,
+		"GET /api/files/blobs/{hash}/metadata": true,
+	} {
+		mux.HandleScopedFunc(pattern, queueRead, func(w http.ResponseWriter, r *http.Request) {
+			if err := a.Queue.authorizeScopedBlob(r.Context(), r.PathValue("hash")); err != nil {
+				respond(w, nil, err)
+				return
+			}
+			a.Queue.files.serveBlob(w, r, metadata)
+		})
+	}
 	mux.HandleFunc("POST /api/files/checkpoint", a.checkpointHandler)
 }
 

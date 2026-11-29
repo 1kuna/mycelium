@@ -2,7 +2,6 @@ package myce
 
 import (
 	"context"
-	"crypto/subtle"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -652,15 +651,18 @@ func sharedWorkerControl(path string) (proposal, mutation bool) {
 }
 
 func (m *sharedQueueMember) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	credential := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-	if r.Method == http.MethodGet && (r.URL.Path == "/" || r.URL.Path == "/api/status") {
-		if user, password, ok := r.BasicAuth(); ok && user == "myce" {
-			credential = password
+	owner := fleetQueueAuthorized(r, m.cfg.Token)
+	if !owner {
+		if _, scoped := scopedBearer(r); !scoped {
+			respond(w, nil, queueAuthenticationRequired())
+			return
 		}
-	}
-	if subtle.ConstantTimeCompare([]byte(credential), []byte(m.cfg.Token)) != 1 {
-		respond(w, nil, &HTTPError{Status: 401, Code: "authentication_required"})
-		return
+		// Only the coordinator's committed credential store authorizes
+		// scoped requests. Member-only routes always require the owner.
+		if r.URL.Path == sharedReplicaPath || r.URL.Path == sharedTurnPath {
+			respond(w, nil, queueScopeForbidden())
+			return
+		}
 	}
 	if r.Method == http.MethodGet && r.URL.Path == sharedReplicaPath {
 		m.serveReplica(w, r)
@@ -679,6 +681,7 @@ func (m *sharedQueueMember) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	proposal, mutation := sharedWorkerControl(r.URL.Path)
+	proposal, mutation = owner && proposal, owner && mutation
 	confirm := r.Method == http.MethodPost && r.URL.Path == sharedTurnPath
 	if (proposal || mutation || confirm) && r.Header.Get(sharedVerifyHeader) != sharedControlProtocol {
 		// Advertise the protocol so a worker can switch after a cutover.
@@ -739,7 +742,7 @@ func (m *sharedQueueMember) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	files := strings.HasPrefix(r.URL.Path, "/api/files/") && r.URL.Path != "/api/files/config"
 	extensions := r.URL.Path == "/api/extensions" && r.Method == http.MethodPost || strings.HasPrefix(r.URL.Path, "/api/extensions/")
-	if files || extensions {
+	if owner && (files || extensions) {
 		l.queue.mu.RLock()
 		ready := l.queue.sharedFilesReady()
 		l.queue.mu.RUnlock()

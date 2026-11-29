@@ -135,6 +135,7 @@ type state struct {
 	Front        int64                   `json:"front"`
 }
 type Queue struct {
+	scopedCredentials       scopedCredentialStore
 	sharedWriter            *sharedQueueWriter // Set only for an active shared-queue proof turn.
 	uploadLocks             tus.Locker         // A shared member's in-memory tus locks; nil uses lock files.
 	configureUploads        func(*tus.Config)  // Tests shorten tusd's socket timeouts; nil keeps its defaults.
@@ -394,6 +395,11 @@ func openQueueSQLite(path string) (*sql.DB, error) {
 		db.Close()
 		return nil, err
 	}
+	if _, err := db.Exec(scopedCredentialsSchema); err != nil {
+		db.Close()
+		return nil, err
+	}
+
 	return db, nil
 }
 
@@ -471,6 +477,10 @@ func openQueue(path, root string, clock Clock, shared *sharedQueueWriter, lock *
 	if err = db.QueryRow("PRAGMA page_size").Scan(&q.persistencePageBytes); err != nil {
 		db.Close()
 		return nil, err
+	}
+	if err := q.scopedCredentials.load(q); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("load queue credentials: %w", err)
 	}
 	q.traceStartup("load_schema")
 	var data []byte
@@ -881,6 +891,11 @@ func (q *Queue) updateTransactionMode(ctx context.Context, fn func() error, timi
 	if q.stopping.Load() {
 		return queueStopping()
 	}
+	// Revocation uses this same writer turn. A scoped operation queued before
+	// revocation cannot commit after it if it has yet to acquire the turn.
+	if err := credentialStillActive(ctx); err != nil {
+		return err
+	}
 	// All qualification consumers in this writer share the same frozen
 	// extension/report predicates, including projection and persistence tails.
 	// The complete inventory/report key fences changes during maintenance.
@@ -1084,6 +1099,12 @@ func (q *Queue) submitContext(ctx context.Context, s Spec, committed func()) (_ 
 	catalog := q.environments
 	environmentRevision := q.environmentRevision
 	replay := s.SubmissionKey != "" && q.s.Submissions[submissionDigest(s.Project, s.SubmissionKey)] != nil
+	if !replay {
+		if err := q.authorizeScopedFiles(ctx, files); err != nil {
+			unlockRequest()
+			return nil, err
+		}
+	}
 	if len(files) > 0 && !replay && ready && q.submitVerificationSlot == nil {
 		q.submitVerificationSlot = make(chan struct{}, 1)
 	}
@@ -1185,6 +1206,9 @@ func (q *Queue) submitContext(ctx context.Context, s Spec, committed func()) (_ 
 			out = *existing
 			out.SubmissionReused = true
 			return nil
+		}
+		if err := q.authorizeScopedFiles(ctx, files); err != nil {
+			return err
 		}
 		if s.StartBy != nil && s.StartBy.Before(q.clock.Now()) {
 			return rejectFieldRule("job_deadline_invalid", errors.New("start_by is already past"))
