@@ -258,7 +258,10 @@ production included: memory warnings or PSI, Linux CPU PSI, owner scheduling
 latency, or swap growth with latency. Resumable jobs checkpoint and requeue;
 non-resumable jobs stop and requeue; neither is charged an infrastructure retry.
 Keep waiting on the same job and key, with no manual resume and no pressure
-polling. Dedicated hosts are unaffected. See
+polling. An interrupted environment build keeps the job queued and resumes
+preparation when the host admits it again. The hold names a refusing shared
+worker and its reason alongside other workers' blockers. Dedicated hosts are
+unaffected. See
 [shared hosts](https://github.com/1kuna/mycelium/blob/main/docs/shared-hosts.md#measured-cpu-and-owner-yield).
 
 ## Classes and preemption

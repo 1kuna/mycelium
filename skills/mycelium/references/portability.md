@@ -81,9 +81,9 @@ one of these, in rough order of frequency:
   relative to the job's working directory.
 
 Give builds and test suites `class: test` (or `ci`). A shared interactive
-host can run a plain CPU command if its environment is already prepared, it
-fits the host's allowance, and no ordinary host can take it. Owner pressure
-pauses admission and can stop and requeue running work.
+host can prepare a locked Pixi or uv environment and run a fitting plain CPU
+command when no ordinary host can take it. Owner pressure defers or pauses
+preparation and can stop and requeue running work.
 
 ## Accelerator work
 

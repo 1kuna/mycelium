@@ -912,7 +912,7 @@ func newAttemptStore(root *workerStore, j Job) (*workerStore, error) {
 }
 
 func localEnvironmentPreparationFits(w Worker, jobs []Job, models []ModelSlot, cpuOnly bool) bool {
-	if w.Machine.SharedHost != nil {
+	if w.Machine.SharedHost != nil && (!cpuOnly || len(jobs) != 0 || runtime.GOOS == "linux" && !w.sharedCPUDev && w.sharedExecutionCeilings == nil) {
 		return false
 	}
 	cores, why := cpuCapacity(&w.Machine)
@@ -942,8 +942,16 @@ func localAttemptAdmission(w Worker, jobs []Job, next Job, models []ModelReport,
 	if w.Machine.SharedHost != nil && runtime.GOOS == "linux" && !w.sharedCPUDev && w.sharedExecutionCeilings == nil {
 		return refuseAdmission("shared_cpu_controller", "controllers", 1, 0, true)
 	}
-	if w.Machine.SharedHost != nil && !sharedHostJobFits(&next, &w.Machine) {
-		return fmt.Errorf("shared host requires a native CPU command with a prepared environment")
+	if w.Machine.SharedHost != nil {
+		if why := sharedHostRefusal(&next, &w.Machine); why != "" {
+			return errors.New(why)
+		}
+		if !environmentReady(&next, cpuMachineView(&w.Machine)) {
+			return errors.New("shared host launch requires a prepared environment")
+		}
+		if len(preparationCores) > 0 && preparationCores[0] > 0 {
+			return errors.New("shared host environment builder still holds the host allowance")
+		}
 	}
 	return localPooledAdmission(w, jobs, next, models, preparationCores)
 }
@@ -1643,8 +1651,12 @@ func (w Worker) runAttempts(stop context.Context, stopLocally context.CancelFunc
 				prepareWorker := w
 				environments.mu.Lock()
 				environments.prepare = prepareWorker.prepareRegisteredExtension
+				environments.shared = nil
+				if w.Machine.SharedHost != nil {
+					environments.shared = &prepareWorker
+				}
 				environments.mu.Unlock()
-				environments.sync(reply.EnvironmentPlan, environmentBusy, keep)
+				environments.sync(reply.EnvironmentPlan, environmentBusy, keep && w.Machine.SharedHost == nil)
 				// A result can finish while check-in is in flight. Refresh the
 				// same exact local reservations before applying a new engine load.
 				currentJobs := activeJobs()

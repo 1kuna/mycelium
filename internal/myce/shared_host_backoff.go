@@ -24,15 +24,19 @@ func (q *Queue) recordSharedHostLatencyStop(j *Job, r Result) {
 	if stop == nil || stop.Cause != sharedHostPressureCause || m == nil {
 		return
 	}
-	host, now := hostID(m), q.clock.Now()
-	b := j.SharedHostBackoff[host]
-	// A stopped execution already proves interference. Require a quiet span
-	// covering its measured time to interference, rather than permitting two
-	// more disruptive restarts before an arbitrary fifteen-minute timer.
-	span := now.Sub(j.Queued)
+	started := j.Queued
 	if j.StartedAt != nil {
-		span = now.Sub(*j.StartedAt)
+		started = *j.StartedAt
 	}
+	q.recordSharedHostLatencyBackoff(j, m, started)
+}
+
+func (q *Queue) recordSharedHostLatencyBackoff(j *Job, m *Machine, started time.Time) {
+	q.touchJob(j.ID)
+	host := hostID(m)
+	b := j.SharedHostBackoff[host]
+	// Require quiet evidence for at least the time it took to interfere.
+	span := q.clock.Now().Sub(started)
 	if m.SharedHostPressure != nil {
 		span = max(span, m.SharedHostPressure.Probe.freshness())
 	}

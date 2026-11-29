@@ -347,7 +347,7 @@ func (q *Queue) preparationShared(m *Machine, demand *Job, l *HostLaunch) bool {
 	if e := qualifiedExtension(demand, m); e != nil {
 		key = extensionPreparationKey(*e, m)
 	}
-	return l.Kind == "environment" && l.Key == key
+	return l.Kind == "environment" && l.PreparationMemoryGB == 0 && l.Key == key
 }
 
 func (q *Queue) SetProductionGrace(d time.Duration) error {

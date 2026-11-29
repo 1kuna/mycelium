@@ -81,6 +81,7 @@ func (q *Queue) jobHold(j *Job, resolving bool, scans ...*placementScan) (blocke
 		m   *Machine
 	}
 	var targets []observation
+	var sharedRefusals []string
 	compatibleHosts := map[string]bool{}
 	freshTargets := false
 	var maintainedHosts map[string]bool
@@ -92,6 +93,13 @@ func (q *Queue) jobHold(j *Job, resolving bool, scans ...*placementScan) (blocke
 			return true
 		}
 		targets = append(targets, observation{f, candidate, m})
+		sharedRefusal := ""
+		if !f.excluded && m.SharedHost != nil && memorySizingTargetFits(candidate, m) {
+			sharedRefusal = q.sharedHostWaitReason(candidate, m)
+			if sharedRefusal != "" {
+				sharedRefusals = append(sharedRefusals, m.ID+": "+sharedRefusal)
+			}
+		}
 		fresh := !f.excluded && q.inventoryFresh(q.s.Machines[m.ID]) && m.Replacement == nil
 		freshTargets = freshTargets || fresh
 		if fresh && f.failures == 0 {
@@ -104,7 +112,7 @@ func (q *Queue) jobHold(j *Job, resolving bool, scans ...*placementScan) (blocke
 			// last known fit. An otherwise eligible undrained route, even a stale
 			// one, has its own diagnosis and prevents maintenance attribution.
 			if !q.maintenanceBlocked(host) {
-				openRoute = true
+				openRoute = openRoute || sharedRefusal == ""
 			} else if live.Disabled != "" || live.LastSeen.IsZero() || live.HostMemoryError != "" ||
 				!candidate.Spec.Needs.cpuOnly() && (q.deviceAdmissionBlocked(m) || inventoryWaitingReason(live) != "" || live.MemoryError != "") {
 				openRoute = true
@@ -120,6 +128,21 @@ func (q *Queue) jobHold(j *Job, resolving bool, scans ...*placementScan) (blocke
 	defer func() {
 		if blocker == nil {
 			return
+		}
+		if len(sharedRefusals) > 0 {
+			slices.Sort(sharedRefusals)
+			copy := *blocker
+			for _, reason := range slices.Compact(sharedRefusals) {
+				if !strings.Contains(copy.Reason, reason) {
+					copy.Reason += "; " + reason
+				}
+				// If targetWait supplied just this reason, the main line now
+				// carries all of that detail.
+				if copy.Detail == reason {
+					copy.Detail = ""
+				}
+			}
+			blocker = &copy
 		}
 		if !resolving && portabilityWait(blocker.Kind) {
 			if hint := q.holdPortability(j, q.placementScan(scans...)); hint != nil {
