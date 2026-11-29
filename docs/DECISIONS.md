@@ -19,10 +19,12 @@ The [approved design](design-proposal.md) is the product spec. Current maintaine
 - Installation and normal operation work without Docker. Native processes, environments and sidecars are the one runtime. Managed Docker, which MY-13 kept as an explicit option for a concrete need, was retired on 2026-11-12 under [MY-49](#my-49) (an agent decision) after the last consumer moved its model jobs to native execution ([#1456](https://github.com/1kuna/mycelium/issues/1456)). (MY-13, MY-49)
 
 - Keep the web status page.
+- Keep one version of each feature: the single, latest or best one. Remove duplicate ways of doing the same thing, plus bloat and tech debt that don't serve the product, even when each copy works. The 2026-11-24 "doesn't mean i don't want it" answer protects features that exist in only one form (mainly the web status page), not duplicates. (MY-64)
 
 <details><summary>Sources</summary>
 
 - 2026-11-24, maintainer answer to the #2001 cut list, relayed on #1971: “no i've never manually used any features but it doesn't mean i don't want it.”
+- MY-64, 2026-11-29, maintainer, clarifying that answer after the orchestrator cited it as a reason to cut only duplicates: “the thing i said on nov 24 about not dropping unused features meant when there's a single version or a latest version or best version of it. if there's duplicate ways of doing things and we just have a ton of bloat and tech debt that's not serving us then get rid of it. the thing i said was mostly for the visualization feature i had i think.”
 - MY-06 terminology ruling, 2026-10-21.
 - MY-11 scope ruling, 2026-10-19 (#16, #17, #22, #69). Reaffirmed 2026-11-29, to the orchestrator: “i want mycelium to feel like a natural and very magical experience. i just want to be able to put my machines into a compute cluster and take them out whenever i want to. that's the main reason i haven't added my macbook pro, because it doesn't feel natural and seamless enough especially as a user. use my laptop for compute when i'm not on it, take it out of the fleet when you're not using it, have it use whatever is available whenever it's available, move work around at will. if i got on my laptop and a job had been running for 15 hours and i just made the macbook unavailable, i want it to be able to seamlessly stop, save, move it to another machine, then continue there rather than me having interrupted and wasted the work. mycelium seems to just be getting more and more bloated rather than more and more seamless.”
 - MY-01 general-not-consumer-specific ruling, 2026-10-23. Destination confirmation, 2026-11-12, to the advisory thread's restatement: “yes that's exactly what i want. you've got the idea right.” In his words: “if any of my agents wants to run a job then they should be able to just throw it in the queue and mycelium takes it, puts it on the machine that makes the most sense for it, and runs it” and “i just don't want there to need to be a ton of pre-configuration by the user and i want it to just be possible that the agent does some light preconfig with the job before they throw it out to make it fully fleet compatible unless it's literally impossible”.
@@ -93,7 +95,7 @@ The [approved design](design-proposal.md) is the product spec. Current maintaine
 </details>
 
 ### 4. Automatic and smart: measured limits, no approval gates
-<a id="my-34"></a><a id="my-44"></a><a id="my-58"></a><a id="my-59"></a><a id="my-60"></a><a id="my-61"></a><a id="my-62"></a><a id="my-63"></a>
+<a id="my-34"></a><a id="my-44"></a><a id="my-58"></a><a id="my-59"></a><a id="my-60"></a><a id="my-61"></a><a id="my-62"></a><a id="my-63"></a><a id="my-65"></a>
 
 **Mycelium runs whatever the hosts can run, automatically. There are no approval gates and no arbitrary limits; the limits that remain are measured or physical.**
 
@@ -106,6 +108,7 @@ The [approved design](design-proposal.md) is the product spec. Current maintaine
 - CPU work is charged the cores it actually uses, learned from its comparable clean runs, even when that is fewer than it declared, so more jobs fit on each machine. A job that bursts above its learned use shares cores and runs slower for that moment; nothing is stopped for it. A job with no measured history is charged what it declared. (MY-61)
 - The agents' workstation, a shared interactive host, accepts test jobs (including CI) inside its existing small Mycelium allowance, with its owner-pressure backoff unchanged. Other classes it already excluded stay excluded. (MY-62)
 - Mycelium uses the memory a machine actually has free, as any app would, with no fixed or authored per-machine ceiling. Admission works from live available memory minus a small measured safety margin and the measured use of programs outside Mycelium, with MY-59's stop as the safety net. Two limits stay because the maintainer ruled them: the agents' workstation's small slice (MY-45, MY-62) and the CUDA node's 4 GB owner reserve (MY-48). (MY-63)
+- A machine can join and leave the fleet seamlessly, per the approved seamless-membership design ([design-seamless-membership.md](design-seamless-membership.md)). When the owner returns to a lent machine, its jobs are frozen, not killed. Jobs that can save their progress move to another machine and continue. Jobs that can't stay frozen until the owner steps away. A plugged-in machine that is lending stays awake. Mycelium gets a menu-bar icon. (MY-65)
 
 <details><summary>Sources</summary>
 
@@ -118,6 +121,7 @@ The [approved design](design-proposal.md) is the product spec. Current maintaine
 - MY-61, 2026-11-28, maintainer, after the orchestrator explained that CPU jobs were charged their declared cores even when they used fewer (a job declaring 4 that keeps 1 busy blocks 3 idle cores), proposed charging measured use, and named the cost (brief slowdowns when a job bursts, nothing crashes): “i’ll go with your recommendation”.
 - MY-62, 2026-11-28, maintainer, asked whether the agents' workstation should accept test jobs while the other Macs were offline or drained (the existing class exclusion was an implementation default from #1665, not his ruling): “uhh if we can allocate some small amount of space i guess the agents mac can accept test jobs”. Agent note: its existing shared-host allowance (a few cores and a few GiB, with interactive reserve and pressure backoff) is the small allocation.
 - MY-63, 2026-11-29, maintainer, after the orchestrator explained that the CUDA node runs on an authored 96 GiB ceiling (121 GiB physical) and the XPU host on a derived 47 GiB allowance: “i dont like this fixed ceiling that we keep assigning to machines icl. like why cant mycelium use what the machine supports just as any app would be able to? its pretty annoying”.
+- MY-65, 2026-11-29, maintainer, answering the seamless-membership design's four questions (direction and order; park non-saving jobs frozen; keep a plugged-in lending Mac awake; optional menu-bar icon): “yes for all but 4. i think menu bar icon should be something we add for mycelium definitely.”
 
 </details>
 
