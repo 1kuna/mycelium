@@ -94,6 +94,9 @@ SUPPLEMENTAL_CONSUMERS['internal/myce/admission_decision.go'] = ('admission_wait
 # The Linux owner probe and its constructor are exercised by the owner-signal tests.
 for source in ('owner_signals_linux', 'owner_signals_linux_probe'):
     SUPPLEMENTAL_CONSUMERS[f'internal/myce/{source}.go'] = ('owner_signals_test.go',)
+# The platform assertion implementations share the worker power-policy tests.
+for source in ('worker_awake_darwin', 'worker_awake_other'):
+    SUPPLEMENTAL_CONSUMERS[f'internal/myce/{source}.go'] = ('worker_awake_test.go',)
 # Cold-load readiness alerts are reviewed through the readiness regressions.
 SUPPLEMENTAL_CONSUMERS['internal/myce/readiness_health.go'] = ('readiness_review_test.go',)
 # The one memory rule's charge, room and release regressions (#990).
