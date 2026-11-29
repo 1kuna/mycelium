@@ -147,7 +147,7 @@ The [approved design](design-proposal.md) is the product spec. Current maintaine
 </details>
 
 ### 6. Tested fixes deploy without asking; binary updates preserve running work
-<a id="my-28"></a><a id="my-33"></a><a id="my-39"></a><a id="my-35"></a><a id="my-21"></a><a id="my-32"></a>
+<a id="my-66"></a><a id="my-28"></a><a id="my-33"></a><a id="my-39"></a><a id="my-35"></a><a id="my-21"></a><a id="my-32"></a>
 
 **Tested fixes ship without asking, one release at a time, with rollback if the queue is unhealthy. Binary updates preserve running work (MY-55); explicit critical updates retain interruption authority (MY-35/MY-39).**
 
@@ -157,6 +157,7 @@ The [approved design](design-proposal.md) is the product spec. Current maintaine
 - Updates roll out automatically with minimal downtime, for example between jobs; a critical update may stop work to apply immediately. “Automatic” means a release already signed and approved with `myce release approve` is applied without an operator stepping through each host. It is never silent: the rollout reports each step. It adds no automatic rollback machinery (MY-03): an unhealthy rollout stops advancing, and the operator rolls back if the queue is unhealthy, otherwise fix forward. (MY-35)
 - Mycelium updates itself without emptying machines: replacing its own binary on a host must not stop or wait for that host's running work, which keeps running and is taken over by the new release. (MY-55)
 - `myce fleet upgrade` is an explicit operator command that replaces only Mycelium's own binary and restarts only its existing service unit on enrolled hosts, for a signed, approved release. Workers fetch and verify the bytes themselves through the authenticated control path; no SSH. No silent updates or downgrades, and no GPU driver, OS, package or other host changes. #183's downgrade credential scope is separate. This is a scoped exception to the design's M4 service/host-change prohibition; its native acceptance still needs separate authorization. (MY-21)
+- At most one release a day. Merged fixes wait for the next daily release; only an urgent fix (production broken, a machine stranded, data or a secret at risk) ships as an extra release. (MY-66)
 - Agent procedure: follow [rolling fleet upgrades](operations.md#rolling-fleet-upgrades) and announce rollouts to consumer orchestrators.
 
 <details><summary>Sources</summary>
@@ -168,6 +169,7 @@ The [approved design](design-proposal.md) is the product spec. Current maintaine
 - MY-55, 2026-11-16, maintainer, answering the orchestrator's offer to start "upgrading machines without emptying them first": “im saying mycelium should be able to update without emptying them”. Tracked in #900.
 - MY-35, 2026-11-06: “we need a way to do automatic update deployments that run without needing to take an entire system down i think. or for it to have minimal downtime like between jobs unless it’s critical and needs immediate deployment (stopping everything and applying the update)”.
 - MY-21, 2026-10-27: “make a fast and easy way to update the version on all hyphae seamlessly” (#244).
+- MY-66, 2026-11-29, maintainer, after the orchestrator reported about 24 releases since 2026-11-24 (roughly five a day, each costing a full gate and a fleet rollout) and suggested at most one release a day with urgent fixes as the only exception: “sure yeah”. The examples of urgent are an agent interpretation.
 
 </details>
 
