@@ -328,7 +328,7 @@ const productionTargetsRequired = "production entries declare explicit targets (
 
 func entryProduction(s myce.Spec) bool { return s.Class == "production" || s.Priority == "production" }
 
-// An entry without needs is a one-core CPU command whose memory the queue learns.
+// An entry without needs is a CPU command whose resource sizes the queue learns.
 func defaultEntryNeeds() myce.ResourceNeeds {
 	return myce.ResourceNeeds{Platform: myce.Platform{Required: []string{"cpu"}}}
 }

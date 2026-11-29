@@ -25,7 +25,9 @@ func TestSmallestAdapterEntryDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := myce.ResourceNeeds{CPUCores: 1, Memory: "auto", Platform: myce.Platform{Required: []string{"cpu"}}}
+	// The CPU platform is the default. No size is authored, so admission can
+	// use comparable evidence for both CPU and memory.
+	want := myce.ResourceNeeds{Platform: myce.Platform{Required: []string{"cpu"}}}
 	if a.Schema != 1 || a.Default != "test" || p.Class != "experiment" || p.Source.Git != "HEAD" || len(p.Targets) != 0 || len(p.Check) != 0 || p.Environment.Key() != "" || !reflect.DeepEqual(p.Needs, want) {
 		t.Fatalf("defaults: schema=%d default=%q class=%q source=%+v targets=%v needs=%+v", a.Schema, a.Default, p.Class, p.Source, p.Targets, p.Needs)
 	}
