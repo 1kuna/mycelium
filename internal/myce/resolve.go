@@ -378,7 +378,7 @@ func (q *Queue) resolveTargets(j *Job) []ResolveTarget {
 				}
 			}
 		} else {
-			row.Reason = targetFitReason(fit.first, candidate, m)
+			row.Reason = q.targetFitReason(fit.first, candidate, m)
 		}
 		row.nasInspection = slices.Contains(m.Capabilities, "nas_inspection_v1") && !storageRootUnavailable(m, "checkpoint")
 		row.cachedInputs = map[string]bool{}

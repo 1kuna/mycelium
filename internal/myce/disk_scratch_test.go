@@ -59,8 +59,12 @@ func TestDiskScratchLearnedPeakDrivesAdmission(t *testing.T) {
 	next := submit(t, q, s)
 	q.mu.Lock()
 	reason := q.diskHeadroomReason(q.s.Jobs[next.ID], q.s.Machines[m.ID])
+	targetReason := q.targetFitReason("disk headroom", q.s.Jobs[next.ID], q.s.Machines[m.ID])
 	roomy := *q.s.Machines[m.ID]
 	q.mu.Unlock()
+	if targetReason != reason {
+		t.Fatalf("target diagnostics used a different charge: %q versus %q", targetReason, reason)
+	}
 	if !strings.Contains(reason, "disk: 60.0 GiB needed") || !strings.Contains(reason, "scratch from exact accepted peaks and measured margin=64424509440 bytes") {
 		t.Fatalf("learned peak did not drive admission: %q", reason)
 	}

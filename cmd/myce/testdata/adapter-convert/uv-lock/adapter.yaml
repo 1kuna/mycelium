@@ -8,6 +8,10 @@ entries:
         environment:
             lock_file: uv.lock
             python: "3.12"
+        needs:
+            cpu_cores: 1
+            memory: auto
+            platform: cpu
         run:
             command:
                 - python

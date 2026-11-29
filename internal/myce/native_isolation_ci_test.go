@@ -113,7 +113,7 @@ func TestNativeCIPlacementRequiresCapability(t *testing.T) {
 	if nativeNetworkFits(&job, old) || !nativeNetworkFits(&job, current) {
 		t.Fatal("ci jobs must place only on workers advertising native_isolation_ci")
 	}
-	if reason := targetFitReason("native network isolation", &job, old); !strings.Contains(reason, nativeCICapability) {
+	if reason := (*Queue)(nil).targetFitReason("native network isolation", &job, old); !strings.Contains(reason, nativeCICapability) {
 		t.Fatalf("reason %q", reason)
 	}
 	if err := ValidateNativeIsolation(nativeIsolationCI, ""); err != nil {
