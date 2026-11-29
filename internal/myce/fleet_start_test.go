@@ -429,8 +429,14 @@ func TestFleetUpgradeStartProbeAdmissionReasons(t *testing.T) {
 		if why := q.fleetStartAdmissionReason(q.s.Machines[m.ID], probe); !strings.HasPrefix(why, "shared_host_owner_pressure:") {
 			t.Fatal("measured owner pressure not deferrable", why)
 		}
-		// A policy refusal cannot borrow a simultaneous owner-pressure reason.
+		// Test jobs are admissible on shared hosts (MY-62), so measured owner
+		// pressure defers them like any other admitted class.
 		probe.Spec.Class = "test"
+		if why := q.fleetStartAdmissionReason(q.s.Machines[m.ID], probe); !strings.HasPrefix(why, "shared_host_owner_pressure:") {
+			t.Fatal("measured owner pressure not deferrable for test class", why)
+		}
+		// A policy refusal cannot borrow a simultaneous owner-pressure reason.
+		probe.Spec.Class = "batch"
 		if why := q.fleetStartAdmissionReason(q.s.Machines[m.ID], probe); why != "" {
 			t.Fatal("structural refusal became admission deferral", why)
 		}
