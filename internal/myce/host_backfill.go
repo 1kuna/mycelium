@@ -305,7 +305,11 @@ func (q *Queue) hostBackfillWaitingReason(j *Job, scan *placementScan) string {
 	}
 	if demand != nil {
 		if poolFence {
-			return fmt.Sprintf("memory_wait: waiting for job %s to acquire its reserved pool capacity", demand.ID)
+			pool := memoryPools(demand).RAM
+			if pool.Alone {
+				return fmt.Sprintf("memory_wait: waiting for job %s to acquire exclusive RAM pool custody", demand.ID)
+			}
+			return fmt.Sprintf("memory_wait: waiting for job %s to acquire its reserved pool capacity of %.3f GiB RAM. Backfill can use surplus RAM and cores or finish before the estimated start", demand.ID, pool.ChargeGB)
 		}
 		return fmt.Sprintf("host_capacity_accumulation: waiting for job %s to acquire host RAM/cores; running attempts finish normally", demand.ID)
 	}

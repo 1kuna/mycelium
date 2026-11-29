@@ -190,6 +190,8 @@ production stages you cannot submit yet.
   when present, otherwise `hold.next` or `finding.action`. Keep the job and
   its key through capacity, maintenance,
   preparation and recovery waits; a new submission only duplicates the work.
+  A pool reservation can leave room for smaller work while holders release.
+  Read the hold for the waiting job and its RAM requirement.
   Missing fields are unknown. For a RAM hold, check the reported owners' deduction
   and window in [machine status](references/wait-and-status.md).
   [Holds](references/waiting.md) explains each

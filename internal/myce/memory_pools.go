@@ -447,20 +447,38 @@ func (q *Queue) poolBackfillFits(j *Job, m *Machine, head *hostBackfillDemand) b
 		return q.finishesBeforePoolStart(j, m, head)
 	}
 	capacity := *m
+	allowance := q.poolAllowance(head.machine)
+	surplus := allowance - pool.ChargeGB
 	budget := q.sharedHostRoom(&capacity, q.poolAllowance(m), 0) - pool.ChargeGB
 	ledger := q.hostMemoryLedgers[m.ID]
 	if ledger == nil {
 		return false
 	}
+	projected := ledger.SignedRoomGB - pool.ChargeGB
+	lateOversized := false
 	for _, holder := range ledger.Owners {
-		if holder.Execution == nil {
-			budget -= holder.ChargeGB
-			continue
+		if holder.Execution != nil {
+			running := q.s.Jobs[holder.Execution.ID]
+			if running != nil && running.AssignedAt != nil && running.Attempt == holder.Execution.Attempt &&
+				running.Machine == holder.Machine && running.Session == holder.Session {
+				// A holder whose admission charge alone exceeds the head's
+				// surplus must release even if it started after the head queued.
+				// Use the frozen charge so growth by a backfiller never earns
+				// a fresh budget for the next backfiller.
+				beforeHead := running.AssignedAt.Before(head.job.WaitingSince)
+				oversized := !beforeHead && holder.Kind == "attempt" && ledger.AvailableKnown && allowance > 0 &&
+					pooledMemory(running) && memoryPools(running).RAM.ChargeGB > surplus
+				if beforeHead || oversized {
+					lateOversized = lateOversized || oversized
+					projected += holder.ChargeGB
+					continue
+				}
+			}
 		}
-		running := q.s.Jobs[holder.Execution.ID]
-		if running == nil || running.AssignedAt == nil || running.Attempt != holder.Execution.Attempt || !running.AssignedAt.Before(head.job.WaitingSince) {
-			budget -= holder.ChargeGB
-		}
+		budget -= holder.ChargeGB
+	}
+	if lateOversized {
+		budget = min(budget, surplus, projected)
 	}
 	return need <= budget || q.finishesBeforePoolStart(j, m, head)
 }
