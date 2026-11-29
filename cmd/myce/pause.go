@@ -78,6 +78,13 @@ func pauseCommand(ctx context.Context, action string, args []string, out io.Writ
 		body = myce.ResumeJobRequest{IfRevision: j.PauseRevision}
 	}
 	id := j.ID
+	if myce.IsScopedQueueCredential(client.Token) {
+		var receipt myce.JobControlReceipt
+		if err := client.Call(ctx, "POST", "/api/jobs/"+id+"/"+action, body, &receipt); err != nil {
+			return err
+		}
+		return json.NewEncoder(out).Encode(receipt)
+	}
 	j = myce.Job{}
 	if err = client.Call(ctx, "POST", "/api/jobs/"+id+"/"+action, body, &j); err != nil {
 		return err

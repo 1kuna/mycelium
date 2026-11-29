@@ -65,17 +65,19 @@ func sharedTable(keys, rest string) sharedQueueTable {
 }
 
 var sharedQueueTables = map[string]sharedQueueTable{
-	"queue":                   sharedTable("id", "data"),
-	"queue_state":             sharedTable("key", "data"),
-	"enrollment_tickets":      sharedTable("digest", "pin expires used"),
-	"logs":                    sharedTable("seq", "job attempt text"),
-	"log_offsets":             sharedTable("job attempt offset", ""),
-	"environment_log_offsets": sharedTable("job machine session key offset", ""),
-	"environment_build_logs":  sharedTable("machine session key offset", "text"),
-	"job_summaries":           sharedTable("id", "finished summary learned"),
-	"usage_samples":           sharedTable("at span machine device project job model", "busy idle pinned memory_seconds observed"),
-	"memory_evidence":         sharedTable("kind key", "data"),
-	"gpu_sharing_evidence":    sharedTable("key", "data"),
+	"queue":                    sharedTable("id", "data"),
+	"queue_state":              sharedTable("key", "data"),
+	"scoped_credentials":       sharedTable("id", "digest project capabilities"),
+	"scoped_credential_format": sharedTable("id", ""),
+	"enrollment_tickets":       sharedTable("digest", "pin expires used"),
+	"logs":                     sharedTable("seq", "job attempt text"),
+	"log_offsets":              sharedTable("job attempt offset", ""),
+	"environment_log_offsets":  sharedTable("job machine session key offset", ""),
+	"environment_build_logs":   sharedTable("machine session key offset", "text"),
+	"job_summaries":            sharedTable("id", "finished summary learned"),
+	"usage_samples":            sharedTable("at span machine device project job model", "busy idle pinned memory_seconds observed"),
+	"memory_evidence":          sharedTable("kind key", "data"),
+	"gpu_sharing_evidence":     sharedTable("key", "data"),
 }
 
 func captureSharedRows(ctx context.Context, tx *sql.Tx, batch *queueWriteBatch, observe func(string, []any)) (sharedQueueRows, error) {
@@ -282,6 +284,9 @@ func (w *sharedQueueWriter) apply(ctx context.Context, db *sql.DB, batch *queueW
 		return err
 	}
 	change := sharedQueueChange{sequence: w.sequence + 1, handover: w.turn.number, operation: ID(), payload: payload}
+	for _, row := range rows.Rows {
+		change.credentialFormat = change.credentialFormat || row.Table == "scoped_credential_format"
+	}
 	if err := setSharedQueueCursor(ctx, tx, change.sequence); err != nil {
 		w.disabled.Store(true)
 		return err

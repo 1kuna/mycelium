@@ -135,6 +135,7 @@ type state struct {
 	Front        int64                   `json:"front"`
 }
 type Queue struct {
+	scopedCredentials       scopedCredentialStore
 	sharedWriter            *sharedQueueWriter // Set only for an active shared-queue proof turn.
 	uploadLocks             tus.Locker         // A shared member's in-memory tus locks; nil uses lock files.
 	configureUploads        func(*tus.Config)  // Tests shorten tusd's socket timeouts; nil keeps its defaults.
@@ -394,6 +395,11 @@ func openQueueSQLite(path string) (*sql.DB, error) {
 		db.Close()
 		return nil, err
 	}
+	if _, err := db.Exec(scopedCredentialsSchema); err != nil {
+		db.Close()
+		return nil, err
+	}
+
 	return db, nil
 }
 
@@ -471,6 +477,10 @@ func openQueue(path, root string, clock Clock, shared *sharedQueueWriter, lock *
 	if err = db.QueryRow("PRAGMA page_size").Scan(&q.persistencePageBytes); err != nil {
 		db.Close()
 		return nil, err
+	}
+	if err := q.scopedCredentials.load(q); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("load queue credentials: %w", err)
 	}
 	q.traceStartup("load_schema")
 	var data []byte
@@ -881,6 +891,11 @@ func (q *Queue) updateTransactionMode(ctx context.Context, fn func() error, timi
 	if q.stopping.Load() {
 		return queueStopping()
 	}
+	// Revocation uses this same writer turn. A scoped operation queued before
+	// revocation cannot commit after it if it has yet to acquire the turn.
+	if err := credentialStillActive(ctx); err != nil {
+		return err
+	}
 	// All qualification consumers in this writer share the same frozen
 	// extension/report predicates, including projection and persistence tails.
 	// The complete inventory/report key fences changes during maintenance.
@@ -1024,6 +1039,9 @@ func (q *Queue) SubmitContext(ctx context.Context, s Spec) (*Job, error) {
 
 // committed pins immutable advice inputs before releasing the commit lock.
 func (q *Queue) submitContext(ctx context.Context, s Spec, committed func()) (_ *Job, err error) {
+	if err := authorizeScopedSpec(ctx, s); err != nil {
+		return nil, err
+	}
 	ctx = context.WithValue(ctx, submissionTurnKey{}, true)
 	q.fileLifecycle.RLock()
 	defer q.fileLifecycle.RUnlock()

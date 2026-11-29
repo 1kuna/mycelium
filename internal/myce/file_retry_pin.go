@@ -382,20 +382,34 @@ func (q *Queue) transferRetryPin(j *Job) error {
 }
 
 func (a API) registerFileRetryPins(mux *requestMux) {
-	mux.HandleFunc("POST /api/files/pins", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleScopedFunc("POST /api/files/pins", queueFileCustody, func(w http.ResponseWriter, r *http.Request) {
 		var request FileRetryPinRequest
 		if !decode(w, r, &request) {
+			return
+		}
+		if err := authorizeScopedProject(r.Context(), request.Project); err != nil {
+			respond(w, nil, err)
 			return
 		}
 		out, err := a.Queue.CreateFileRetryPin(r.Context(), request)
 		respondOperation(w, out, err, "retry_pin_invalid")
 	})
-	mux.HandleFunc("GET /api/files/pins/{pin}", func(w http.ResponseWriter, r *http.Request) {
-		out, err := a.Queue.FileRetryPin(r.Context(), r.URL.Query().Get("project"), r.PathValue("pin"))
+	mux.HandleScopedFunc("GET /api/files/pins/{pin}", queueRead, func(w http.ResponseWriter, r *http.Request) {
+		project := r.URL.Query().Get("project")
+		if err := authorizeScopedProject(r.Context(), project); err != nil {
+			respond(w, nil, err)
+			return
+		}
+		out, err := a.Queue.FileRetryPin(r.Context(), project, r.PathValue("pin"))
 		respond(w, out, err)
 	})
-	mux.HandleFunc("DELETE /api/files/pins/{pin}", func(w http.ResponseWriter, r *http.Request) {
-		out, err := a.Queue.ReleaseFileRetryPin(r.Context(), r.URL.Query().Get("project"), r.PathValue("pin"))
+	mux.HandleScopedFunc("DELETE /api/files/pins/{pin}", queueFileCustody, func(w http.ResponseWriter, r *http.Request) {
+		project := r.URL.Query().Get("project")
+		if err := authorizeScopedProject(r.Context(), project); err != nil {
+			respond(w, nil, err)
+			return
+		}
+		out, err := a.Queue.ReleaseFileRetryPin(r.Context(), project, r.PathValue("pin"))
 		respondOperation(w, out, err, "retry_pin_invalid")
 	})
 }

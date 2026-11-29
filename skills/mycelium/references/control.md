@@ -63,3 +63,52 @@ acknowledgement leaves the outcome uncertain. A pending release at the deadline
 exits 75 with the last acknowledgement. Retry by the same ID or project/key.
 For fan-out, cancel the parent and read its aggregate release. See
 [abort and wait for release](https://github.com/1kuna/mycelium/blob/main/docs/jobs.md#abort-and-wait-for-release).
+
+
+## Scoped queue credentials
+
+Give an always-on service only the permissions it needs in one project. The
+fleet owner issues the credential using their installed authority. The CLI
+writes it to a new private file and prints the independent revocation ID.
+
+```sh
+myce credential issue --project PROJECT --capabilities read,control --out PRIVATE_FILE
+```
+
+Give the service read access to that file and configure `MYCE_QUEUE` and
+`MYCE_PROJECT_TOKEN_FILE` in its private environment. Use a trusted HTTPS
+queue URL or a local endpoint. For a shared queue, point `MYCE_QUEUE`
+directly at the current coordinator. Followers return HTTP 503
+(`scoped_coordinator_required`). Update the endpoint after a handover.
+
+The available permissions apply to one project:
+
+- `read` lists job summaries with `myce status --json`, reads lifecycle detail
+  with `myce status JOB_ID --json`, downloads accepted shared result files
+  with `myce result JOB_ID --out DIRECTORY`, and reads retry pins. Use full
+  job IDs. The jobs section supports bounded history pages with a
+  `next_before` cursor. In Python, use `Client()` with the same environment
+  and call `status()`, `get(job_id)` or `download_results(job_id, directory)`.
+  Poll exact job detail under a caller timeout when you need to observe a
+  state change.
+- `control` holds, pauses, resumes and cancels jobs. Cancellation accepts
+  an exact job ID or the project and submission key. Pause and resume
+  return job ID, state and pause revision. Also grant `read` to clients
+  that check the current attempt or revision, and for `myce cancel --wait`.
+- `file-custody` creates and releases retry pins. Grant `read` to inspect
+  them. Pins can keep staged inputs for a retry. They grant no download
+  rights for those inputs.
+
+All other queue operations require fleet-owner authority. This includes
+resolution and submission (including retries that bind a pin), uploads,
+logs and log cursors, batch waits (`myce wait` and Python `wait()`), job
+ledgers, fleet status and aggregate counters, recovered and diagnostic
+files, completion collection, and administrative operations.
+
+The fleet owner revokes by ID with `myce credential revoke ID`. The coordinator
+interrupts active transfers and returns HTTP 401 for subsequent requests with
+the revoked credential. A valid credential denied a route or project returns
+HTTP 403. For rotation, issue to a new file, switch
+the service to it, then revoke the old ID. Keep credentials out of job specs,
+logs and shell arguments. Restart a long-running Python client to load the
+new file.

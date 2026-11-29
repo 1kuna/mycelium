@@ -29,7 +29,8 @@ type sharedQueueTurn struct {
 	ready           bool
 	// Changes at or below floor may be pruned. A copy behind it rebuilds
 	// from a verified snapshot (shared_queue_snapshot.go).
-	floor int64
+	floor              int64
+	credentialFormatAt int64 // First sequence requiring scoped credential format.
 }
 
 type sharedQueueAuthority struct {
@@ -61,6 +62,28 @@ DO $$ BEGIN
 	IF NOT EXISTS (SELECT 1 FROM information_schema.columns
 		WHERE table_schema = current_schema() AND table_name = 'myce_coordinator_v1' AND column_name = 'floor') THEN
 		ALTER TABLE myce_coordinator_v1 ADD COLUMN floor bigint NOT NULL DEFAULT 0;
+	END IF;
+END $$;
+DO $$ BEGIN
+	IF NOT EXISTS (SELECT 1 FROM information_schema.columns
+		WHERE table_schema = current_schema() AND table_name = 'myce_coordinator_v1' AND column_name = 'credential_format_at') THEN
+		ALTER TABLE myce_coordinator_v1 ADD COLUMN credential_format_at bigint NOT NULL DEFAULT 0;
+	END IF;
+END $$;
+CREATE OR REPLACE FUNCTION myce_require_credential_format_v1() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+	IF OLD.credential_format_at > 0 AND NEW.credential_format_at <> OLD.credential_format_at THEN
+		RAISE EXCEPTION 'shared queue credential format is permanent';
+	END IF;
+	IF NEW.credential_format_at > 0 AND current_setting('myce.credential_format', true) IS DISTINCT FROM '1' THEN
+		RAISE EXCEPTION 'shared queue credential format is required';
+	END IF;
+	RETURN NEW;
+END $$;
+DO $$ BEGIN
+	IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid = 'myce_coordinator_v1'::regclass AND tgname = 'myce_credential_format_v1') THEN
+		CREATE TRIGGER myce_credential_format_v1 BEFORE UPDATE ON myce_coordinator_v1
+		FOR EACH ROW EXECUTE FUNCTION myce_require_credential_format_v1();
 	END IF;
 END $$;
 CREATE TABLE IF NOT EXISTS myce_snapshots_v1 (
@@ -189,24 +212,24 @@ func (a *sharedQueueAuthority) begin(ctx context.Context) (*sql.Tx, error) {
 	if err != nil {
 		return nil, err
 	}
-	if _, err := tx.ExecContext(ctx, "SET LOCAL synchronous_commit = on"); err != nil {
+	if _, err := tx.ExecContext(ctx, "SET LOCAL synchronous_commit = on; SET LOCAL myce.credential_format = '1'"); err != nil {
 		tx.Rollback()
 		return nil, err
 	}
 	return tx, nil
 }
 
-const sharedTurnColumns = "owner,endpoint,handover,head,expires,ready,floor"
+const sharedTurnColumns = "owner,endpoint,handover,head,expires,ready,floor,credential_format_at"
 
 func scanSharedTurn(row *sql.Row) (sharedQueueTurn, error) {
 	var t sharedQueueTurn
-	err := row.Scan(&t.owner, &t.endpoint, &t.number, &t.head, &t.expires, &t.ready, &t.floor)
+	err := row.Scan(&t.owner, &t.endpoint, &t.number, &t.head, &t.expires, &t.ready, &t.floor, &t.credentialFormatAt)
 	return t, err
 }
 
 func (a *sharedQueueAuthority) current(ctx context.Context) (sharedQueueTurn, error) {
 	return scanSharedTurn(a.db.QueryRowContext(ctx, `SELECT owner,endpoint,handover,head,expires,
-		ready AND expires > clock_timestamp(),floor FROM myce_coordinator_v1 WHERE id=1`))
+		ready AND expires > clock_timestamp(),floor,credential_format_at FROM myce_coordinator_v1 WHERE id=1`))
 }
 
 func lockedSharedTurn(ctx context.Context, tx *sql.Tx) (sharedQueueTurn, time.Time, error) {
@@ -273,10 +296,11 @@ func (a *sharedQueueAuthority) renew(ctx context.Context, want sharedQueueTurn, 
 }
 
 type sharedQueueChange struct {
-	sequence  int64
-	handover  int64
-	operation string
-	payload   []byte
+	sequence         int64
+	handover         int64
+	operation        string
+	payload          []byte
+	credentialFormat bool
 }
 
 func (a *sharedQueueAuthority) append(ctx context.Context, want sharedQueueTurn, change sharedQueueChange) (uncertain bool, err error) {
@@ -299,7 +323,8 @@ func (a *sharedQueueAuthority) append(ctx context.Context, want sharedQueueTurn,
 		change.sequence, change.handover, change.operation, change.payload); err != nil {
 		return false, err
 	}
-	if _, err := tx.ExecContext(ctx, "UPDATE myce_coordinator_v1 SET head=$1 WHERE id=1", change.sequence); err != nil {
+	if _, err := tx.ExecContext(ctx, `UPDATE myce_coordinator_v1 SET head=$1, credential_format_at=CASE
+		WHEN credential_format_at=0 AND $2::boolean THEN $1 ELSE credential_format_at END WHERE id=1`, change.sequence, change.credentialFormat); err != nil {
 		return false, err
 	}
 	err = a.commit(tx)

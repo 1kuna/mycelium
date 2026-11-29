@@ -785,7 +785,7 @@ func environmentList(env map[string]string) []string {
 	keys := slices.Sorted(maps.Keys(env))
 	out := make([]string, 0, len(keys))
 	for _, k := range keys {
-		if k != "MYCE_TOKEN" {
+		if jobEnvironmentValueAllowed(k, env[k]) {
 			out = append(out, k+"="+env[k])
 		}
 	}

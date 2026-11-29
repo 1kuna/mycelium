@@ -236,9 +236,18 @@ func (a *sharedQueueAuthority) importSnapshot(ctx context.Context, db *sql.DB) (
 	if err != nil || already {
 		return sequence, already, err
 	}
+	var formatAt int64
+	var formatted bool
+	if err := read.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM scoped_credential_format WHERE id=1)").Scan(&formatted); err != nil {
+		return 0, false, err
+	}
+	if formatted {
+		formatAt = sequence
+	}
 	// Leave the turn expired and unready, so the first member takes it at once.
-	if _, err := tx.ExecContext(ctx, `UPDATE myce_coordinator_v1 SET owner=$1,endpoint='',handover=$2,head=$3,expires=$4,ready=false WHERE id=1`,
-		sharedCutoverOwner, number, sequence, now); err != nil {
+	if _, err := tx.ExecContext(ctx, `UPDATE myce_coordinator_v1
+		SET owner=$1,endpoint='',handover=$2,head=$3,expires=$4,ready=false,credential_format_at=$5 WHERE id=1`,
+		sharedCutoverOwner, number, sequence, now, formatAt); err != nil {
 		return 0, false, err
 	}
 	return sequence, false, tx.Commit()

@@ -309,16 +309,9 @@ func extensionFingerprintWithInventory(ctx context.Context, platform, device str
 func cleanExtensionEnv(extra map[string]string) []string {
 	env := jobBaseEnvironment()
 	for k, v := range extra {
-		if k != "MYCE_TOKEN" {
-			env[k] = v
-		}
+		env[k] = v
 	}
-	out := []string{}
-	for k, v := range env {
-		out = append(out, k+"="+v)
-	}
-	slices.Sort(out)
-	return out
+	return environmentList(env)
 }
 func ExtensionDevice(platform string) string {
 	return backendFor(platform).extensionDevice

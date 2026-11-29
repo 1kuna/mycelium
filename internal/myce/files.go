@@ -777,7 +777,13 @@ func (w *uploadResponse) finish() {
 	_, _ = w.ResponseWriter.Write(body)
 }
 func (s *FileStore) serveBlob(w http.ResponseWriter, r *http.Request, metadata bool) {
-	if r.Method == http.MethodHead && (r.Header.Get("X-Myce-Input-Claim") != "" || r.Header.Get("X-Myce-File-Attempt") != "") {
+	ownerUploadProbe := r.Method == http.MethodHead && requestScope(r.Context()) == nil
+	if r.Method == http.MethodHead && !ownerUploadProbe &&
+		(r.Header.Get("X-Myce-Input-Claim") != "" || r.Header.Get("X-Myce-File-Attempt") != "" || r.Header.Get("X-Myce-Upload-Purpose") != "") {
+		respond(w, nil, queueScopeForbidden())
+		return
+	}
+	if ownerUploadProbe && (r.Header.Get("X-Myce-Input-Claim") != "" || r.Header.Get("X-Myce-File-Attempt") != "") {
 		parsed, err := fileStoreSubmissionRequest(r)
 		if err != nil {
 			respond(w, nil, err)
@@ -795,7 +801,7 @@ func (s *FileStore) serveBlob(w http.ResponseWriter, r *http.Request, metadata b
 		}
 		r = r.WithContext(claimCtx)
 	}
-	if r.Method == http.MethodHead {
+	if ownerUploadProbe {
 		// HEAD is upload deduplication authority. Fence verification and refresh
 		// together; GET needs only its open descriptor to survive collection.
 		s.lifecycle.RLock()
@@ -866,7 +872,7 @@ func (s *FileStore) serveBlob(w http.ResponseWriter, r *http.Request, metadata b
 		failure("store_verify", verifyErr)
 		return
 	}
-	if r.Method == http.MethodHead {
+	if ownerUploadProbe {
 		if err := s.checkAttempt(r.Context()); err != nil {
 			respond(w, nil, err)
 			return
@@ -889,7 +895,7 @@ func (s *FileStore) serveBlob(w http.ResponseWriter, r *http.Request, metadata b
 	// An explicit import HEAD promotes an eligible input to an unmarked import.
 	// Ordinary HasFile/HEAD probes never change its purpose. This avoids POST's
 	// global upload-creation lock for duplicate checkpoints and other imports.
-	if r.Method == http.MethodHead && r.Header.Get("X-Myce-Upload-Purpose") == fileImportUploadPurpose {
+	if ownerUploadProbe && r.Header.Get("X-Myce-Upload-Purpose") == fileImportUploadPurpose {
 		if err = s.recordUpload(hash, fileImportUploadPurpose, false, r.Context()); err != nil {
 			http.Error(w, "upload purpose persistence unavailable", 503)
 			return
@@ -900,7 +906,9 @@ func (s *FileStore) serveBlob(w http.ResponseWriter, r *http.Request, metadata b
 		return
 	}
 	w.Header().Set("ETag", `"`+hash+`"`)
-	w.Header().Set("Cache-Control", "private, immutable")
+	if requestScope(r.Context()) == nil {
+		w.Header().Set("Cache-Control", "private, immutable")
+	}
 	http.ServeContent(w, r, hash, time.Time{}, f)
 }
 func (a API) registerFiles(mux *requestMux) {
@@ -939,8 +947,16 @@ func (a API) registerFiles(mux *requestMux) {
 		a.Queue.files.serveUpload(w, r)
 		a.Queue.recordUploadService(r.Method, a.Queue.clock.Now().Sub(started))
 	})
-	mux.HandleFunc("GET /api/files/blobs/{hash}", func(w http.ResponseWriter, r *http.Request) { a.Queue.files.serveBlob(w, r, false) })
-	mux.HandleFunc("GET /api/files/blobs/{hash}/metadata", func(w http.ResponseWriter, r *http.Request) { a.Queue.files.serveBlob(w, r, true) })
+	mux.HandleScopedFunc("GET /api/files/blobs/{hash}", queueRead, func(w http.ResponseWriter, r *http.Request) {
+		if err := a.Queue.authorizeScopedBlob(r.Context(), r.PathValue("hash")); err != nil {
+			respond(w, nil, err)
+			return
+		}
+		a.Queue.files.serveBlob(w, r, false)
+	})
+	mux.HandleFunc("GET /api/files/blobs/{hash}/metadata", func(w http.ResponseWriter, r *http.Request) {
+		a.Queue.files.serveBlob(w, r, true)
+	})
 	mux.HandleFunc("POST /api/files/checkpoint", a.checkpointHandler)
 }
 
@@ -2018,7 +2034,10 @@ func fileTransferError(res *http.Response, message string, observed ...time.Time
 		now = observed[0]
 	}
 	delay := retryAfter(res.Header.Get("Retry-After"), now)
-	if res.Header.Get("X-Myce-Error-Code") == "file_blob_unavailable" {
+	switch res.Header.Get("X-Myce-Error-Code") {
+	case scopedCoordinatorRequiredCode:
+		return scopedCoordinatorRequired()
+	case "file_blob_unavailable":
 		d := safeStagingCause(&StagingCause{Operation: res.Header.Get("X-Myce-Storage-Operation"), Error: res.Header.Get("X-Myce-Storage-Error"), Status: res.StatusCode})
 		if d != nil {
 			return &stagingError{*d, &HTTPError{Status: res.StatusCode, Code: "file_blob_unavailable", Message: "queue blob read failed", RetryAfter: delay}}

@@ -280,6 +280,30 @@ func devSessionQueue() (queue, token string, ok bool) {
 }
 
 func (authority *runAuthority) resolve(address, token string) (myce.Client, error) {
+	if path := os.Getenv("MYCE_PROJECT_TOKEN_FILE"); path != "" {
+		var err error
+		token, err = readScopedCredentialFile(path)
+		if err != nil {
+			return myce.Client{}, err
+		}
+	}
+	if myce.IsScopedQueueCredential(token) {
+		// An explicitly scoped client must never fall back to an installed
+		// joining file, which carries fleet authority.
+		if address == "" {
+			return myce.Client{}, errors.New("set MYCE_QUEUE when using a scoped queue credential")
+		}
+		if strings.Contains(address, ",") {
+			client, err := myce.NewMultiEndpointClient(address, token)
+			return client.WithProgressWatch(), err
+		}
+		u, err := url.Parse(address)
+		if err != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") ||
+			u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+			return myce.Client{}, errors.New("queue must be an HTTP(S) URL without credentials, query or fragment")
+		}
+		return myce.Client{URL: address, Token: token}.WithProgressWatch(), nil
+	}
 	config, joining := authority.Config, authority.Joining
 	if strings.Contains(address, ",") {
 		if _, _, dev := devSessionQueue(); joining != "" || dev {

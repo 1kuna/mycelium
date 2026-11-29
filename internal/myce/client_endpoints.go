@@ -78,11 +78,14 @@ func NewMultiEndpointClient(addresses, token string) (Client, error) {
 // whose operation already supports replay.
 func (c Client) doQueueRequest(hc *http.Client, req *http.Request, replaySafe bool) (*http.Response, error) {
 	e := c.endpoints
-	if e == nil {
+	if e == nil && !IsScopedQueueCredential(c.Token) && !strings.HasPrefix(req.URL.Path, "/api/credentials") {
 		return hc.Do(req)
 	}
 	local := *hc
 	local.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	if e == nil {
+		return local.Do(req)
+	}
 	start := int(e.preferred.Load())
 	for offset := 0; ; offset++ {
 		index := (start + offset) % len(e.origins)
