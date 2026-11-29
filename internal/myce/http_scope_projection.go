@@ -45,13 +45,16 @@ func (q *Queue) scopedJobReceipt(ctx context.Context, id string) (*Job, error) {
 		StartedAt: waitTimestamp(j.StartedAt), FinishedAt: waitTimestamp(j.FinishedAt),
 		CancelledAt: waitTimestamp(j.CancelledAt), ReleaseConfirmed: j.ReleaseConfirmed,
 		PauseRevision: j.PauseRevision, Progress: j.Progress,
-		OutputRefs: maps.Clone(j.OutputRefs), FilesExpired: j.FilesExpired,
+		FilesExpired: j.FilesExpired,
 		Spec: Spec{
 			Name: j.Spec.Name, Project: j.Spec.Project, Class: j.Spec.Class, Priority: j.Spec.Priority,
 			SubmissionKey: j.Spec.SubmissionKey, Logs: j.Spec.Logs, Resumable: j.Spec.Resumable,
 			Deadline: waitTimestamp(j.Spec.Deadline), StartBy: waitTimestamp(j.Spec.StartBy),
 			ExpectedMinutes: j.Spec.ExpectedMinutes,
 		},
+	}
+	if q.scopedResultRetained(j, q.clock.Now()) {
+		out.OutputRefs = maps.Clone(j.OutputRefs)
 	}
 	if j.Control != nil {
 		control := *j.Control
@@ -73,11 +76,7 @@ func (q *Queue) scopedJobReceipt(ctx context.Context, id string) (*Job, error) {
 		out.ExecutionCause = &RuntimeCause{Class: "command_exit", ExitCode: &code}
 	}
 	for _, attempt := range j.AttemptHistory {
-		entry := AttemptOutcome{Attempt: attempt.Attempt, EndedAt: attempt.EndedAt, State: attempt.State}
-		if attempt.Diagnostics != nil {
-			entry.Diagnostics = &AttemptDiagnostics{Files: maps.Clone(attempt.Diagnostics.Files)}
-		}
-		out.AttemptHistory = append(out.AttemptHistory, entry)
+		out.AttemptHistory = append(out.AttemptHistory, AttemptOutcome{Attempt: attempt.Attempt, EndedAt: attempt.EndedAt, State: attempt.State})
 	}
 	return out, nil
 }

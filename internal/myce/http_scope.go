@@ -52,7 +52,7 @@ func (a API) authenticateQueueRequest(r *http.Request, grant queueCapability) (*
 	if err := credentialStillActive(r.Context()); err != nil {
 		return r, err
 	}
-	if grant == 0 || grant != queueAnyCapability && scope.grants&grant != grant {
+	if grant == 0 || scope.grants&grant != grant {
 		return r, queueScopeForbidden()
 	}
 	return r, nil
@@ -150,7 +150,9 @@ func (q *Queue) scopedStatus(w http.ResponseWriter, r *http.Request, options sta
 			respond(w, nil, err)
 			return
 		}
-		options.limit = limit
+		if options.limit == 0 || options.limit > limit {
+			options.limit = limit
+		}
 	}
 	unlock, err := requestObservationLock(ctx, &q.mu)
 	if err != nil {
@@ -176,11 +178,14 @@ func (q *Queue) scopedStatus(w http.ResponseWriter, r *http.Request, options sta
 		return
 	}
 	sort.Slice(jobs, func(i, j int) bool { return historyBefore(jobs[i], jobs[j]) })
+	type projectJobsPage struct {
+		NextBefore string `json:"next_before,omitempty"`
+	}
 	reply := struct {
 		Now      time.Time       `json:"now"`
 		Jobs     []*Job          `json:"jobs"`
-		JobsPage *StatusJobsPage `json:"jobs_page"`
-	}{now, jobs, &selection.page}
+		JobsPage projectJobsPage `json:"jobs_page"`
+	}{now, jobs, projectJobsPage{NextBefore: selection.page.NextBefore}}
 	if err := chargeProjectionValue(ctx, reply); err != nil {
 		respond(w, nil, err)
 		return
@@ -210,15 +215,44 @@ func (q *Queue) authorizeScopedBlob(ctx context.Context, hash string) error {
 		return err
 	}
 	defer unlock()
+	now := q.clock.Now()
+	ownsResult := func(j *Job) bool {
+		if j == nil || j.Spec.Project != scope.project || !q.scopedResultRetained(j, now) {
+			return false
+		}
+		for _, ref := range j.OutputRefs {
+			if ref.SHA256 == hash {
+				return true
+			}
+		}
+		return false
+	}
+	for _, j := range q.s.Jobs {
+		if ownsResult(j) {
+			return q.scopedBlobReady(ctx)
+		}
+	}
+	for _, record := range q.s.Submissions {
+		if record.Kind == submissionBinding && !record.FileCustodyPruned && q.s.Jobs[record.JobID] == nil && ownsResult(record.Job) {
+			return q.scopedBlobReady(ctx)
+		}
+	}
+	return queueScopeForbidden()
+}
+
+// q.mu held after finding an accepted ref in the credential's project.
+func (q *Queue) scopedBlobReady(ctx context.Context) error {
 	if !q.sharedFilesReady() {
 		return sharedFileStoreUnready()
 	}
-	owned := false
-	q.visitFileReferences(true, nil, func(ref FileRef, flags fileReferenceFlags, owner FileKeepingReference) {
-		owned = owned || ref.SHA256 == hash && flags&fileKept != 0 && owner.Project == scope.project && owner.Kind != "worker_local_custody"
-	})
-	if !owned {
-		return queueScopeForbidden()
-	}
 	return credentialStillActive(ctx)
+}
+
+// q.mu held. Accepted shared outputs also include completed warm fan-out pieces.
+func (q *Queue) scopedResultRetained(j *Job, now time.Time) bool {
+	if j.FilesExpired || len(j.OutputRefs) == 0 || j.State != "succeeded" && (j.FanOut == nil || j.FanOut.Warm == nil) {
+		return false
+	}
+	deadline := q.fileExpiryDeadline(j)
+	return deadline.IsZero() || now.Before(deadline)
 }

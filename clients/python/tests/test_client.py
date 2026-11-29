@@ -206,6 +206,21 @@ class ClientTests(unittest.TestCase):
             with self.assertRaises(http.client.IncompleteRead):
                 client.wait("job")
 
+    def test_scoped_coordinator_refusal_is_not_retried(self):
+        client = Client(token="fixture")
+        code = "scoped_coordinator_required"
+        for method in ("GET", "HEAD"):
+            with self.subTest(method=method):
+                body = json.dumps({"code": code, "error": "use the coordinator"}).encode() if method == "GET" else b""
+                response = HTTPError("http://queue/api/status", 503, "Service Unavailable",
+                                     {"X-Myce-Error-Code": code}, Reply(body))
+                with patch.object(client, "_urlopen", side_effect=response) as opened, patch(
+                        "mycelium.client.time.sleep", side_effect=AssertionError("follower refusal was retried")):
+                    with self.assertRaises(APIError) as caught:
+                        client._call(method, "/api/status")
+                self.assertEqual((caught.exception.status, caught.exception.code), (503, code))
+                opened.assert_called_once()
+
     def test_installed_libressl_requires_openssl(self):
         with patch("ssl.OPENSSL_VERSION", "LibreSSL 2.8.3"):
             with patch("mycelium.installed.installed_authority") as authority:
@@ -966,7 +981,10 @@ entries:
             self.addCleanup(self.client.cancel, other["id"])
             status = cli(["status", "--json"], service)
             self.assertEqual(status.returncode, 0, status.stderr)
-            self.assertEqual([job["id"] for job in json.loads(status.stdout)["jobs"]], [own["id"]])
+            snapshot = json.loads(status.stdout)
+            self.assertEqual(set(snapshot), {"now", "jobs", "jobs_page"})
+            self.assertEqual(snapshot["jobs_page"], {})
+            self.assertEqual([job["id"] for job in snapshot["jobs"]], [own["id"]])
             with self.assertRaises(APIError) as caught:
                 scoped.cancel(other["id"])
             self.assertEqual(caught.exception.status, 403)
@@ -983,14 +1001,18 @@ entries:
             self.assertEqual(resumed["state"], "queued")
             result = cli(["cancel", "--wait", own["id"]], service)
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(scoped.wait(own["id"], timeout=5)["state"], "cancelled")
+            self.assertEqual(scoped.get(own["id"])["state"], "cancelled")
+            with self.assertRaises(APIError) as caught:
+                scoped.wait(own["id"], timeout=5)
+            self.assertEqual((caught.exception.status, caught.exception.code), (403, "credential_scope_forbidden"))
             seed = home / "input"
             seed.write_bytes(b"project-owned input")
             ref = self.client.upload_file(seed, project="alpha")
             output = self.client.submit(self.spec(
                 [sys.executable, "-c", "open('empty.txt', 'w').close()"],
                 project="alpha", files={"input": ref}, outputs={"empty.txt": "results"}))
-            finished = scoped.wait(output["id"], timeout=15)
+            self.assertEqual(self.client.wait(output["id"], timeout=15)["state"], "succeeded")
+            finished = scoped.get(output["id"])
             self.assertEqual(finished["state"], "succeeded", finished.get("reason"))
             files = scoped.download_results(finished, home / "python-output")
             self.assertEqual(files["empty.txt"].read_bytes(), b"")

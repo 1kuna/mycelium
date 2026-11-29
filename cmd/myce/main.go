@@ -1124,7 +1124,7 @@ func runWithProbe(args []string, probe myce.MachineProbe) error {
 		if len(query) > 0 {
 			path += "?" + query.Encode()
 		}
-		if *statusHistory && *statusJSON {
+		if *statusJSON && (*statusHistory || myce.IsScopedQueueCredential(client.Token)) {
 			return client.Call(ctx, "GET", path, nil, os.Stdout)
 		}
 		var raw json.RawMessage
@@ -1272,7 +1272,11 @@ func printStatusDetail(s myce.Snapshot, full, detail bool) {
 		return
 	}
 	if page := s.JobsPage; page != nil && page.NextBefore != "" {
-		fmt.Printf("jobs: %d of %d retained jobs shown; use status JOB_ID for a known job or status --history for all history\n", page.Returned, page.Total)
+		if page.Total == 0 {
+			fmt.Printf("more jobs available. Pass --before %s with the same history options\n", page.NextBefore)
+		} else {
+			fmt.Printf("jobs: %d of %d retained jobs shown; use status JOB_ID for a known job or status --history for all history\n", page.Returned, page.Total)
+		}
 	}
 	if s.HealthAlertDelivery != nil {
 		fmt.Println(s.HealthAlertDelivery.Summary())

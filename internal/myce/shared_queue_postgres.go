@@ -3,7 +3,6 @@ package myce
 import (
 	"context"
 	"database/sql"
-	"database/sql/driver"
 	"errors"
 	"net/url"
 	"os"
@@ -35,9 +34,8 @@ type sharedQueueTurn struct {
 }
 
 type sharedQueueAuthority struct {
-	db        *sql.DB
-	connector driver.Connector
-	identity  string
+	db       *sql.DB
+	identity string
 	// A fixture can discard the response after PostgreSQL acknowledges COMMIT.
 	commit func(*sql.Tx) error
 }
@@ -128,9 +126,8 @@ func openSharedQueueAuthority(ctx context.Context, dsn, passwordFile string, idl
 		// on every pooled connection, including during initialization.
 		cfg.RuntimeParams["idle_in_transaction_session_timeout"] = strconv.FormatInt(max(1, idleTxTimeout.Milliseconds()), 10)
 	}
-	connector := stdlib.GetConnector(*cfg)
-	db := sql.OpenDB(connector)
-	a := &sharedQueueAuthority{db: db, connector: connector, commit: (*sql.Tx).Commit}
+	db := stdlib.OpenDB(*cfg)
+	a := &sharedQueueAuthority{db: db, commit: (*sql.Tx).Commit}
 	if err := a.initialize(ctx); err != nil {
 		db.Close()
 		if errors.Is(err, errSharedPostgresDurability) {
@@ -231,11 +228,7 @@ func scanSharedTurn(row *sql.Row) (sharedQueueTurn, error) {
 }
 
 func (a *sharedQueueAuthority) current(ctx context.Context) (sharedQueueTurn, error) {
-	return currentSharedQueueTurn(ctx, a.db)
-}
-
-func currentSharedQueueTurn(ctx context.Context, db *sql.DB) (sharedQueueTurn, error) {
-	return scanSharedTurn(db.QueryRowContext(ctx, `SELECT owner,endpoint,handover,head,expires,
+	return scanSharedTurn(a.db.QueryRowContext(ctx, `SELECT owner,endpoint,handover,head,expires,
 		ready AND expires > clock_timestamp(),floor,credential_format_at FROM myce_coordinator_v1 WHERE id=1`))
 }
 

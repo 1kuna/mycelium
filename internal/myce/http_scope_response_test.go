@@ -29,6 +29,25 @@ func TestScopedResponseRevocationBeforePublication(t *testing.T) {
 	}
 }
 
+func TestScopedResponseOmitsSharedAdmissionMetrics(t *testing.T) {
+	for _, refusal := range []*HTTPError{
+		{Status: http.StatusTooManyRequests, Code: "client_rate_limited", observation: &observationRefusal{inFlight: 123}},
+		{Status: http.StatusRequestEntityTooLarge, Code: "request_too_large", Message: "fitting bytes=123"},
+		{Status: http.StatusServiceUnavailable, Code: "projection_capacity_exceeded", Message: "fitting bytes=123"},
+	} {
+		raw := httptest.NewRecorder()
+		r := httptest.NewRequest(http.MethodGet, "/api/status", nil).WithContext(t.Context())
+		scope := &scopedCredential{revoked: make(chan struct{})}
+		w, _, finish := fenceScopedResponse(raw, r, scope)
+		respond(w, nil, refusal)
+		finish()
+		if raw.Code != refusal.Status || !strings.Contains(raw.Body.String(), refusal.Code) ||
+			strings.Contains(raw.Body.String(), "123") || strings.Contains(raw.Body.String(), "observations_in_flight") {
+			t.Fatalf("scoped refusal published shared admission metrics or lost its typed code: %s", refusal.Code)
+		}
+	}
+}
+
 type blockedScopedWrite struct {
 	http.ResponseWriter
 	entered, deadline chan struct{}

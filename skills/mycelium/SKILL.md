@@ -216,8 +216,9 @@ production stages you cannot submit yet.
 
 - Keep the fleet credential private and use the installed authority. For an
   always-on project service, use a [scoped queue credential](references/control.md#scoped-queue-credentials)
-  for project lifecycle status, control and retry pins. Submit jobs using fleet-owner
-  authority. Jobs never inherit queue credentials.
+  for job status, accepted results, job control and retry pins in one project.
+  Use fleet-owner authority to submit jobs, batch-wait or read logs. Jobs never
+  inherit queue credentials.
 - Send authority refusals to the installation owner with the typed reason.
 - A hold is the queue protecting capacity, data or a device. Fix your own
   needs, inputs or recipe; leave shared budgets, other owners' jobs and

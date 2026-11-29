@@ -20,7 +20,7 @@ func (c Client) WaitBatch(ctx context.Context, ids []string, after map[string]ui
 
 // WaitBatchCollected durably collects terminal results for a foreground waiter.
 func (c Client) WaitBatchCollected(ctx context.Context, ids []string, after map[string]uint64, seconds int) (WaitReply, error) {
-	return c.waitBatch(ctx, ids, after, seconds, !IsScopedQueueCredential(c.Token))
+	return c.waitBatch(ctx, ids, after, seconds, true)
 }
 
 func (c Client) waitBatch(ctx context.Context, ids []string, after map[string]uint64, seconds int, collect bool) (WaitReply, error) {

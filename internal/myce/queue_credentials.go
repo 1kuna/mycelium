@@ -45,7 +45,6 @@ const (
 	queueControl
 	queueSubmit // Former wire bit. Issuance and route selection never grant it.
 	queueFileCustody
-	queueAnyCapability // Authenticated transport liveness only.
 )
 
 type QueueCredentialRequest struct {

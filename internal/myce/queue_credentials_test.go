@@ -85,12 +85,19 @@ func TestSharedQueueMemberScopedCredentialHandover(t *testing.T) {
 	s.Project = "alpha"
 	job := proofSubmit(t, first.client, s)
 	reader, id := issueTestCredential(t, first.client, "alpha", "read")
-	reader.URL = second.client.URL
 	if _, err := reader.GetJob(t.Context(), job.ID); err != nil {
-		t.Fatal("scoped request did not reach the coordinator:", err)
+		t.Fatal("scoped request failed on the coordinator:", err)
 	}
 	requireScopeStatus(t, reader.Call(t.Context(), http.MethodGet, sharedReplicaPath, nil, nil), http.StatusForbidden)
 	requireScopeStatus(t, reader.Call(t.Context(), http.MethodPost, sharedTurnPath, nil, nil), http.StatusForbidden)
+	reader.URL = second.client.URL
+	ctx, cancel := context.WithTimeout(t.Context(), testWaitTimeout)
+	defer cancel()
+	_, err := reader.GetJob(ctx, job.ID)
+	if ctx.Err() != nil {
+		t.Fatal("scoped client retried the follower refusal")
+	}
+	releaseCode(t, err, scopedCoordinatorRequiredCode)
 	first.stop(t, syscall.SIGTERM)
 	proofLeader(t, a, second, turn.number)
 	if _, err := reader.GetJob(t.Context(), job.ID); err != nil {
@@ -156,15 +163,13 @@ func TestSharedQueueCredentialFormatSurvivesEmptySnapshot(t *testing.T) {
 
 func TestSharedQueueScopedRoutingRejectsBeforeBorrowingCoordinatorPool(t *testing.T) {
 	member := &sharedQueueMember{
-		leader:          &sharedQueueLeader{writer: &sharedQueueWriter{}, queue: &Queue{}},
-		scopedRouteSlot: make(chan struct{}, 1),
+		leader: &sharedQueueLeader{writer: &sharedQueueWriter{}, queue: &Queue{}},
 	}
 	// No authority handle is configured in this fixture. Unknown credentials
 	// must be decided from the active coordinator's committed in-memory store.
 	_, err := member.scopedTurn(t.Context(), scopedCredentialPrefix+strings.Repeat("A", scopedCredentialEncodedLength))
 	requireScopeStatus(t, err, http.StatusUnauthorized)
 	member.leader = nil
-	member.scopedRouteSlot <- struct{}{}
 	_, err = member.scopedTurn(t.Context(), scopedCredentialPrefix+strings.Repeat("A", scopedCredentialEncodedLength))
-	releaseCode(t, err, "queue_stopping")
+	releaseCode(t, err, scopedCoordinatorRequiredCode)
 }

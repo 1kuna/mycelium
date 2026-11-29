@@ -405,6 +405,8 @@ class Client:
         if policy == "none":
             return False
         if isinstance(error, APIError):
+            if error.code == "scoped_coordinator_required":
+                return False
             if policy == "upload":
                 return error.status in {408, 429, 500, 502, 503, 504} and error.code in {
                     None, "", "request_failed", "queue_stopping", "client_rate_limited",
@@ -513,8 +515,11 @@ class Client:
         except HTTPError as error:
             with error:
                 body = error.read(4096).decode("utf-8", errors="replace")
+            code = error.headers.get("X-Myce-Error-Code")
+            if not body and code == "scoped_coordinator_required":
+                body = '{"code":"scoped_coordinator_required","error":"send scoped credential requests directly to the current queue coordinator"}'
             failure = APIError(error.code, body, retry_after(error.headers.get("Retry-After"), self._clock.time()))
-            failure.code = failure.code or error.headers.get("X-Myce-Error-Code")
+            failure.code = failure.code or code
             path = request.selector
             if (error.code == 404 and not failure.code and request.method == "GET"
                     and path.startswith("/api/jobs/") and "/" not in path[len("/api/jobs/"):]):
@@ -531,7 +536,7 @@ class Client:
         request = Request(self.url + path, data=data, method=method, headers={
             "Authorization": "Bearer " + self.token, "Content-Type": "application/json",
             "User-Agent": USER_AGENT})
-        if collect_completion and not self._scoped:
+        if collect_completion:
             request.add_header("X-Myce-Collect-Completion", "1")
         budget = self.timeout if timeout is None else timeout
         end = None if budget is None else self._clock.monotonic() + budget
@@ -556,7 +561,7 @@ class Client:
         long. A queue without progress evidence leaves the call to the caller's
         timeout. Held batch waits read the wait index and are not watched.
         """
-        if path.split("?", 1)[0] in {"/api/ping", "/api/wait"}:
+        if self._scoped or path.split("?", 1)[0] in {"/api/ping", "/api/wait"}:
             return run()
         outcome: dict[str, Any] = {}
         done = threading.Event()

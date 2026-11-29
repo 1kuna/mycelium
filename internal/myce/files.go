@@ -947,18 +947,16 @@ func (a API) registerFiles(mux *requestMux) {
 		a.Queue.files.serveUpload(w, r)
 		a.Queue.recordUploadService(r.Method, a.Queue.clock.Now().Sub(started))
 	})
-	for pattern, metadata := range map[string]bool{
-		"GET /api/files/blobs/{hash}":          false,
-		"GET /api/files/blobs/{hash}/metadata": true,
-	} {
-		mux.HandleScopedFunc(pattern, queueRead, func(w http.ResponseWriter, r *http.Request) {
-			if err := a.Queue.authorizeScopedBlob(r.Context(), r.PathValue("hash")); err != nil {
-				respond(w, nil, err)
-				return
-			}
-			a.Queue.files.serveBlob(w, r, metadata)
-		})
-	}
+	mux.HandleScopedFunc("GET /api/files/blobs/{hash}", queueRead, func(w http.ResponseWriter, r *http.Request) {
+		if err := a.Queue.authorizeScopedBlob(r.Context(), r.PathValue("hash")); err != nil {
+			respond(w, nil, err)
+			return
+		}
+		a.Queue.files.serveBlob(w, r, false)
+	})
+	mux.HandleFunc("GET /api/files/blobs/{hash}/metadata", func(w http.ResponseWriter, r *http.Request) {
+		a.Queue.files.serveBlob(w, r, true)
+	})
 	mux.HandleFunc("POST /api/files/checkpoint", a.checkpointHandler)
 }
 
@@ -2036,7 +2034,10 @@ func fileTransferError(res *http.Response, message string, observed ...time.Time
 		now = observed[0]
 	}
 	delay := retryAfter(res.Header.Get("Retry-After"), now)
-	if res.Header.Get("X-Myce-Error-Code") == "file_blob_unavailable" {
+	switch res.Header.Get("X-Myce-Error-Code") {
+	case scopedCoordinatorRequiredCode:
+		return scopedCoordinatorRequired()
+	case "file_blob_unavailable":
 		d := safeStagingCause(&StagingCause{Operation: res.Header.Get("X-Myce-Storage-Operation"), Error: res.Header.Get("X-Myce-Storage-Error"), Status: res.StatusCode})
 		if d != nil {
 			return &stagingError{*d, &HTTPError{Status: res.StatusCode, Code: "file_blob_unavailable", Message: "queue blob read failed", RetryAfter: delay}}

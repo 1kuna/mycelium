@@ -65,10 +65,6 @@ type sharedQueueMember struct {
 	timeout   time.Duration
 	closeIdle func()
 
-	// One bounded read-only turn lookup for a candidate arriving on a follower.
-	// It uses its own pool and never queues ahead of coordinator or worker RPCs.
-	scopedRouting            *sql.DB
-	scopedRouteSlot          chan struct{}
 	credentialFormatVerified bool // Member loop only.
 
 	spool *uploadSpool // Owned by the member across all coordinator turns.
@@ -205,10 +201,7 @@ func OpenSharedQueueMember(ctx context.Context, cfg SharedQueueMemberConfig) (*S
 		lock.Close()
 		return nil, err
 	}
-	scopedRouting := sql.OpenDB(authority.connector)
-	scopedRouting.SetMaxOpenConns(1)
 	m := &sharedQueueMember{
-		scopedRouting: scopedRouting, scopedRouteSlot: make(chan struct{}, 1),
 		cfg: cfg, authority: authority, replica: replica, lock: lock, owner: ID(), uploads: memorylocker.New(),
 		endpoint: strings.TrimRight(cfg.Endpoint, "/"), timeout: authorityTimeout, closeIdle: closeIdle,
 	}
@@ -234,7 +227,7 @@ func (m *sharedQueueMember) Close() error {
 	if m.spool != nil {
 		_ = m.spool.lock.Close()
 	}
-	return errors.Join(m.replica.Close(), m.scopedRouting.Close(), m.authority.db.Close(), m.lock.Close())
+	return errors.Join(m.replica.Close(), m.authority.db.Close(), m.lock.Close())
 }
 
 func (m *sharedQueueMember) bindReplica(ctx context.Context) error {
@@ -632,12 +625,13 @@ func (m *sharedQueueMember) release(turn sharedQueueTurn) {
 }
 
 const (
-	sharedTurnPath        = "/api/shared-queue/turn"
-	sharedReplicaPath     = "/api/shared-queue/status"
-	sharedTurnHeader      = "X-Myce-Shared-Turn"
-	sharedVerifyHeader    = "X-Myce-Shared-Turn-Protocol"
-	sharedControlProtocol = "3"
-	sharedProxyHeader     = "X-Myce-Shared-Forward"
+	sharedTurnPath                = "/api/shared-queue/turn"
+	sharedReplicaPath             = "/api/shared-queue/status"
+	sharedTurnHeader              = "X-Myce-Shared-Turn"
+	sharedVerifyHeader            = "X-Myce-Shared-Turn-Protocol"
+	sharedControlProtocol         = "3"
+	sharedProxyHeader             = "X-Myce-Shared-Forward"
+	scopedCoordinatorRequiredCode = "scoped_coordinator_required"
 )
 
 func sharedQueueControlRetry() error {
@@ -667,15 +661,9 @@ func sharedWorkerControl(path string) (proposal, mutation bool) {
 
 func (m *sharedQueueMember) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	owner := fleetQueueAuthorized(r, m.cfg.Token)
-	watching := r.URL.Path == sharedCredentialWatchPath
 	var turn sharedQueueTurn
 	var err error
 	if owner {
-		if watching {
-			w.Header().Set("Cache-Control", "no-store")
-			respond(w, nil, queueScopeForbidden())
-			return
-		}
 		if r.Method == http.MethodGet && r.URL.Path == sharedReplicaPath {
 			m.serveReplica(w, r)
 			return
@@ -690,7 +678,7 @@ func (m *sharedQueueMember) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if r.URL.Path == sharedReplicaPath || r.URL.Path == sharedTurnPath ||
-			watching && (r.Method != http.MethodGet || r.Header.Get(sharedProxyHeader) == "") {
+			(r.Header.Get(sharedProxyHeader) != "" || r.Header.Get(sharedTurnHeader) != "") {
 			respond(w, nil, queueScopeForbidden())
 			return
 		}
@@ -738,7 +726,11 @@ func (m *sharedQueueMember) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if turn.owner != m.owner {
-		m.forward(w, r, turn, owner)
+		if !owner {
+			respond(w, nil, scopedCoordinatorRequired())
+			return
+		}
+		m.forward(w, r, turn)
 		return
 	}
 	expected := r.Header.Get(sharedProxyHeader)
@@ -759,10 +751,6 @@ func (m *sharedQueueMember) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer l.requests.Done()
-	if watching {
-		l.serveCredentialWatch(w, r, number)
-		return
-	}
 	if r.Method == http.MethodGet && r.URL.Path == sharedTurnPath {
 		// The retired verification protocol can never authorize an effect.
 		respond(w, nil, queueStoppingBecause("retired_turn_protocol"))
@@ -794,45 +782,34 @@ func (m *sharedQueueMember) scopedTurn(ctx context.Context, token string) (share
 	m.mu.Lock()
 	leader := m.leader
 	m.mu.Unlock()
-	if leader != nil && !leader.writer.disabled.Load() {
-		scope := leader.queue.scopedCredentials.authenticate(token)
-		if scope == nil {
-			return sharedQueueTurn{}, queueAuthenticationRequired()
-		}
-		select {
-		case <-scope.revoked:
-			return sharedQueueTurn{}, queueAuthenticationRequired()
-		default:
-			return m.current(ctx)
-		}
+	// Followers have no live credential store. They can reject without
+	// borrowing an authority connection or forwarding the credential.
+	if leader == nil || leader.writer.disabled.Load() {
+		return sharedQueueTurn{}, scopedCoordinatorRequired()
+	}
+	scope := leader.queue.scopedCredentials.authenticate(token)
+	if scope == nil {
+		return sharedQueueTurn{}, queueAuthenticationRequired()
 	}
 	select {
-	case m.scopedRouteSlot <- struct{}{}:
-		defer func() { <-m.scopedRouteSlot }()
+	case <-scope.revoked:
+		return sharedQueueTurn{}, queueAuthenticationRequired()
 	default:
-		return sharedQueueTurn{}, queueStoppingBecause("scoped_routing_busy")
+		return m.current(ctx)
 	}
-	call, cancel := context.WithTimeout(ctx, m.timeout)
-	defer cancel()
-	return currentSharedQueueTurn(call, m.scopedRouting)
 }
 
-func (m *sharedQueueMember) forward(w http.ResponseWriter, r *http.Request, turn sharedQueueTurn, owner bool) {
+func scopedCoordinatorRequired() *HTTPError {
+	return &HTTPError{Status: http.StatusServiceUnavailable, Code: scopedCoordinatorRequiredCode, Message: rejectionMessages[scopedCoordinatorRequiredCode]}
+}
+
+func (m *sharedQueueMember) forward(w http.ResponseWriter, r *http.Request, turn sharedQueueTurn) {
 	target, err := url.Parse(turn.endpoint)
 	if err != nil || !validSharedEndpoint(turn.endpoint) || turn.endpoint == m.endpoint || r.Header.Get(sharedProxyHeader) != "" {
 		respond(w, nil, queueStoppingBecause("forward_target_invalid"))
 		return
 	}
 	handover := strconv.FormatInt(turn.number, 10)
-	if !owner {
-		var finish func()
-		w, r, finish, err = m.guardScopedForward(w, r, target, handover)
-		if err != nil {
-			respond(w, nil, err)
-			return
-		}
-		defer finish()
-	}
 	proxy := httputil.ReverseProxy{
 		Transport: m.cfg.peerTransport,
 		Rewrite: func(p *httputil.ProxyRequest) {

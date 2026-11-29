@@ -349,7 +349,7 @@ func (c Client) callWatched(ctx context.Context, method, path string, in, out an
 	evidence.RequestID = ID()
 	ctx = context.WithValue(ctx, stalledRequestKey{}, evidence)
 	// A batch wait is held on purpose and reads the wait index, never the lock.
-	if !c.watch || path == "/api/ping" || path == "/api/wait" {
+	if !c.watch || IsScopedQueueCredential(c.Token) || path == "/api/ping" || path == "/api/wait" {
 		return c.callOnce(ctx, method, path, in, out)
 	}
 	ctx, cancel := context.WithCancelCause(ctx)

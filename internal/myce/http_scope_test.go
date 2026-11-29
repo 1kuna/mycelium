@@ -57,15 +57,13 @@ func TestScopedQueueCredentialsRouteInventory(t *testing.T) {
 	// New routes are owner-only by default. Every intentional exception must
 	// appear here so a route addition cannot silently expand delegated access.
 	allowed := map[string]queueCapability{
-		"GET /api/ping": queueAnyCapability, "GET /api/status": queueRead,
-		"GET /api/jobs/{id}": queueRead, "GET /api/jobs/{id}/logs": queueRead,
-		"GET /api/jobs/{id}/ledger": queueRead, "POST /api/wait": queueRead,
+		"GET /api/status": queueRead, "GET /api/jobs/{id}": queueRead,
 		"POST /api/jobs/{id}/cancel": queueControl, "POST /api/jobs/cancel": queueControl,
 		"POST /api/jobs/control/cancel-by-key": queueControl,
 		"POST /api/jobs/{id}/pause":            queueControl, "POST /api/jobs/{id}/resume": queueControl,
 		"POST /api/jobs/{id}/control/pause": queueControl, "POST /api/jobs/{id}/control/resume": queueControl,
-		"GET /api/files/blobs/{hash}": queueRead, "GET /api/files/blobs/{hash}/metadata": queueRead,
-		"POST /api/files/pins": queueFileCustody, "GET /api/files/pins/{pin}": queueRead,
+		"GET /api/files/blobs/{hash}": queueRead,
+		"POST /api/files/pins":        queueFileCustody, "GET /api/files/pins/{pin}": queueRead,
 		"DELETE /api/files/pins/{pin}": queueFileCustody,
 	}
 	methodless := map[string][]string{
@@ -162,9 +160,6 @@ func TestScopedQueueCredentialsProjectAndCapabilities(t *testing.T) {
 	}{
 		{http.MethodGet, "/api/status", nil},
 		{http.MethodGet, jobPath, nil},
-		{http.MethodGet, jobPath + "?view=wait", nil},
-		{http.MethodGet, jobPath + "/ledger", nil},
-		{http.MethodPost, "/api/wait", WaitRequest{IDs: []string{first.ID}}},
 	} {
 		var result json.RawMessage
 		if err := read.Call(ctx, route.method, route.path, route.body, &result); err != nil {
@@ -174,13 +169,26 @@ func TestScopedQueueCredentialsProjectAndCapabilities(t *testing.T) {
 			t.Fatalf("scoped route %s returned another project's job ID", route.path)
 		}
 	}
-	for _, path := range []string{"/api/ping", jobPath, jobPath + "?view=wait", jobPath + "/logs", jobPath + "/ledger"} {
-		if err := read.Call(ctx, http.MethodGet, path, nil, nil); err != nil {
-			t.Fatalf("own-project %s: %v", path, err)
-		}
-	}
-	for _, path := range []string{foreignPath, foreignPath + "?view=wait", foreignPath + "/logs", foreignPath + "/ledger", jobPath[:len(jobPath)-1], "/api/status?project=bravo", "/api/status?sections=storage"} {
+	for _, path := range []string{
+		"/api/ping", jobPath + "?view=wait", jobPath + "/logs", jobPath + "/logs?after=1", jobPath + "/ledger",
+		foreignPath, foreignPath + "?view=wait", foreignPath + "/logs", foreignPath + "/ledger",
+		jobPath[:len(jobPath)-1], "/api/status?project=bravo", "/api/status?sections=storage",
+	} {
 		requireScopeStatus(t, read.Call(ctx, http.MethodGet, path, nil, nil), http.StatusForbidden)
+	}
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, read.URL+jobPath, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Header.Set("Authorization", "Bearer "+read.Token)
+	reply, err := http.DefaultClient.Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reply.Body.Close()
+	if reply.StatusCode != http.StatusOK || reply.Header.Get("X-Myce-Wait") != "" ||
+		reply.Header.Get("X-Myce-Max-Body-Bytes") != "" {
+		t.Fatal("scoped job detail did not serve the non-wait projection")
 	}
 	for _, query := range []string{"", "?view=snapshot", "?sections=jobs", "?detail=full", "?jobs=all&limit=1"} {
 		var status map[string]json.RawMessage
@@ -191,10 +199,39 @@ func TestScopedQueueCredentialsProjectAndCapabilities(t *testing.T) {
 		if err := json.Unmarshal(status["jobs"], &jobs); err != nil || len(jobs) != 1 || jobs[0].ID != first.ID || len(status) != 3 {
 			t.Fatalf("status leaked data or dropped own job for %q", query)
 		}
+		var page map[string]json.RawMessage
+		if err := json.Unmarshal(status["jobs_page"], &page); err != nil || len(page) != 0 {
+			t.Fatalf("scoped one-job page included counts or unexpected fields for %q", query)
+		}
 	}
-	if _, err := read.WaitBatchCollected(ctx, []string{first.ID}, nil, 0); err != nil {
+	requireScopeStatus(t, read.Call(ctx, http.MethodPost, "/api/wait", WaitRequest{IDs: []string{first.ID}}, nil), http.StatusForbidden)
+	another := a
+	another.Name, another.SubmissionKey = "second-own-job", "second-own-job"
+	newest := submit(t, q, another)
+	if newest.ID == first.ID {
+		t.Fatal("pagination fixture did not create a second own-project job")
+	}
+	var page struct {
+		Jobs []*Job
+		Page map[string]string `json:"jobs_page"`
+	}
+	if err := read.Call(ctx, http.MethodGet, "/api/status?jobs=all&limit=1", nil, &page); err != nil {
 		t.Fatal(err)
 	}
+	if len(page.Jobs) != 1 || len(page.Page) != 1 || page.Page["next_before"] != page.Jobs[0].ID {
+		t.Fatal("scoped status omitted the own-project cursor or included an aggregate")
+	}
+	cursor := page.Page["next_before"]
+	page.Page = nil
+	if err := read.Call(ctx, http.MethodGet, "/api/status?jobs=all&limit=1&before="+cursor, nil, &page); err != nil {
+		t.Fatal(err)
+	}
+	if len(page.Jobs) != 1 || len(page.Page) != 0 || page.Jobs[0].ID == cursor ||
+		page.Jobs[0].ID != first.ID && page.Jobs[0].ID != newest.ID {
+		t.Fatal("scoped status cursor skipped or crossed the project boundary")
+	}
+	_, err = read.WaitBatchCollected(ctx, []string{first.ID}, nil, 0)
+	requireScopeStatus(t, err, http.StatusForbidden)
 	requireScopeStatus(t, read.Call(ctx, http.MethodPost, "/api/wait", WaitRequest{IDs: []string{first.ID}, Collect: true}, nil), http.StatusForbidden)
 	requireScopeStatus(t, read.Call(ctx, http.MethodPost, "/api/wait", WaitRequest{IDs: []string{first.ID, second.ID}}, nil), http.StatusForbidden)
 	requireScopeStatus(t, read.Call(ctx, http.MethodPost, jobPath+"/cancel", nil, nil), http.StatusForbidden)
@@ -228,7 +265,7 @@ func TestScopedQueueCredentialsProjectAndCapabilities(t *testing.T) {
 		}
 	}
 	var ack Cancellation
-	err := control.Call(ctx, http.MethodPost, jobPath+"/cancel", nil, &ack)
+	err = control.Call(ctx, http.MethodPost, jobPath+"/cancel", nil, &ack)
 	if err != nil || ack.Project != "alpha" || !ack.WillNotRun {
 		t.Fatalf("own cancellation did not exclude execution: %v", err)
 	}
@@ -277,14 +314,21 @@ func TestScopedQueueCredentialsRetryPinAndFileCustody(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	blob := "/api/files/blobs/" + input.SHA256
-	for _, path := range []string{blob, blob + "/metadata"} {
-		requireScopeStatus(t, foreign.Call(ctx, http.MethodGet, path, nil, nil), http.StatusForbidden)
-		if err := c.Call(ctx, http.MethodGet, path, nil, nil); err != nil {
-			t.Fatal(err)
-		}
+	inputBlob := "/api/files/blobs/" + input.SHA256
+	for _, path := range []string{inputBlob, inputBlob + "/metadata"} {
+		requireScopeStatus(t, c.Call(ctx, http.MethodGet, path, nil, nil), http.StatusForbidden)
 	}
-	blobPath := q.files.blob(input)
+	var refusal *HTTPError
+	if err := c.Call(ctx, http.MethodHead, inputBlob, nil, nil); !errors.As(err, &refusal) || refusal.Status != http.StatusForbidden {
+		t.Fatal("scoped HEAD did not refuse a job input")
+	}
+	blob := "/api/files/blobs/" + output.SHA256
+	requireScopeStatus(t, foreign.Call(ctx, http.MethodGet, blob, nil, nil), http.StatusForbidden)
+	requireScopeStatus(t, c.Call(ctx, http.MethodGet, blob+"/metadata", nil, nil), http.StatusForbidden)
+	if err := c.Call(ctx, http.MethodGet, blob, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	blobPath := q.files.blob(output)
 	before, err := os.Stat(blobPath)
 	if err != nil {
 		t.Fatal(err)
@@ -340,5 +384,10 @@ func TestScopedQueueCredentialsRetryPinAndFileCustody(t *testing.T) {
 	}
 	if _, err := owner.GetJob(ctx, source.ID); err != nil || q.files == nil {
 		t.Fatalf("fleet owner lost access: %v", err)
+	}
+	clock.Advance(DefaultFileRetention)
+	requireScopeStatus(t, c.Call(ctx, http.MethodGet, blob, nil, nil), http.StatusForbidden)
+	if err := owner.Call(ctx, http.MethodGet, blob, nil, nil); err != nil {
+		t.Fatal("fixture must still hold the expired output bytes:", err)
 	}
 }

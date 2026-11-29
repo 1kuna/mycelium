@@ -50,7 +50,7 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 	// Joining needs authenticated identity/version only, never the growing status
 	// snapshot. Transport pinning authenticates this identity to joining clients.
 	// Clients waiting on a slow call read queue progress here. No queue mutex.
-	mux.HandleScopedFunc("GET /api/ping", queueAnyCapability, func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("GET /api/ping", func(w http.ResponseWriter, r *http.Request) {
 		progress := a.Queue.mu.progress()
 		progress.P99MS = float64(a.Queue.requestLatencies.p99("GET /api/ping")) / float64(time.Millisecond)
 		respond(w, map[string]any{"version": 1, "fingerprint": joiningPin, "queue_progress": progress}, nil)
@@ -269,7 +269,14 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 		respondOperation(w, s, err, "status_unavailable")
 	})
 	a.handleScopedJob(mux, "GET /api/jobs/{id}", queueRead, func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("X-Myce-Wait", "batch-v1")
+		scoped := requestScope(r.Context()) != nil
+		if scoped && r.URL.Query().Get("view") == "wait" {
+			respond(w, nil, queueScopeForbidden())
+			return
+		}
+		if !scoped {
+			w.Header().Set("X-Myce-Wait", "batch-v1")
+		}
 		var j *Job
 		var freshness *SnapshotFreshness
 		var err error
@@ -278,7 +285,7 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 			states, _, _, readErr := waitStates.readContext(r.Context(), WaitRequest{IDs: []string{r.PathValue("id")}})
 			err = readErr
 			if err == nil {
-				state := publicWaitReply(r.Context(), states).Jobs[0]
+				state := publicWaitReply(states).Jobs[0]
 				j = &Job{ID: state.ID, State: state.State, Reason: state.Reason}
 				if terminal(j.State) {
 					j, freshness, err = a.Queue.jobSnapshotRead(j.ID, r.Context())
@@ -325,7 +332,7 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 	mux.HandleFunc("GET /api/models/intervals", func(w http.ResponseWriter, r *http.Request) {
 		respond(w, nil, &HTTPError{Status: http.StatusGone, Code: "model_intervals_retired", Message: "read loaded_models from /api/status for current model state"})
 	})
-	a.handleScopedJob(mux, "GET /api/jobs/{id}/ledger", queueRead, func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("GET /api/jobs/{id}/ledger", func(w http.ResponseWriter, r *http.Request) {
 		query := r.URL.Query()
 		values := []int{0, -1, 0}
 		for i, key := range []string{"after", "high_water", "limit"} {
@@ -441,7 +448,7 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 	}
 	mux.HandleScopedFunc("POST /api/jobs/cancel", queueControl, cancelSubmission)
 	mux.HandleScopedFunc("POST /api/jobs/control/cancel-by-key", queueControl, cancelSubmission)
-	a.handleScopedJob(mux, "GET /api/jobs/{id}/logs", queueRead, func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("GET /api/jobs/{id}/logs", func(w http.ResponseWriter, r *http.Request) {
 		after, err := strconv.ParseInt(r.URL.Query().Get("after"), 10, 64)
 		if r.URL.Query().Get("after") == "" {
 			after = 0
@@ -764,7 +771,11 @@ func respond(w http.ResponseWriter, v any, err error) {
 		}
 		var apiError *HTTPError
 		var observation *observationRefusal
+		_, scoped := w.(*scopedResponse)
 		if errors.As(err, &apiError) && publicErrorCode(apiError.Code) && (apiError.Status < 500 || knownServerRefusal(apiError.Code)) {
+			if apiError.Code == scopedCoordinatorRequiredCode {
+				w.Header().Set("X-Myce-Error-Code", apiError.Code)
+			}
 			if apiError.RetryAfter > 0 {
 				w.Header().Set("Retry-After", strconv.FormatInt(max(1, int64(math.Ceil(apiError.RetryAfter.Seconds()))), 10))
 			}
@@ -774,6 +785,14 @@ func respond(w http.ResponseWriter, v any, err error) {
 			message := apiError.Message
 			if message == "" {
 				message = rejectionMessages[apiError.Code]
+			}
+			if scoped {
+				switch apiError.Code {
+				case "request_too_large":
+					message = "request exceeds current queue capacity"
+				case "request_capacity_unavailable", "projection_capacity_exceeded":
+					message = "current queue capacity could not serve the request"
+				}
 			}
 			body = map[string]any{"error": message, "code": apiError.Code}
 			if apiError.Code == "file_store_capacity" {
@@ -785,7 +804,7 @@ func respond(w http.ResponseWriter, v any, err error) {
 			}
 			if apiError.Code == "client_rate_limited" {
 				body["code_alias"] = "observation_shed_control_pressure"
-				if observation = apiError.observation; observation != nil {
+				if observation = apiError.observation; observation != nil && !scoped {
 					body["route"] = observation.route
 					body["client_kind"] = observation.clientKind
 					body["lock_wait_ns"] = observation.lockWait.Nanoseconds()
@@ -954,7 +973,7 @@ func (c Client) Call(ctx context.Context, method, path string, in, out any) erro
 		_, streaming := out.(io.Writer)
 		// Never replay a response whose bytes have already reached a caller.
 		broken := !streaming && !errors.As(err, &stalled) && !IsTLSIdentityError(err) && (errors.As(err, &transport) || errors.Is(err, io.ErrUnexpectedEOF))
-		overload := errors.As(err, &api) && (api.Status == 429 || api.Status == 503)
+		overload := errors.As(err, &api) && api.Code != scopedCoordinatorRequiredCode && (api.Status == 429 || api.Status == 503)
 		if c.singleAttempt || !safe || (!broken && !overload) {
 			if last != nil && ctx.Err() != nil {
 				return &clientRetryStopped{last, ctx.Err()}
@@ -1133,6 +1152,9 @@ func (c Client) callOnceShared(ctx context.Context, method, path string, in, out
 	}
 	if res.StatusCode >= 300 {
 		e := &HTTPError{Status: res.StatusCode, RetryAfter: retryAfter(res.Header.Get("Retry-After"), c.clock().Now()), Message: "request failed"}
+		if code := res.Header.Get("X-Myce-Error-Code"); code == scopedCoordinatorRequiredCode {
+			e.Code, e.Message = code, rejectionMessages[code]
+		}
 		var body struct {
 			Cause           *RuntimeCause   `json:"cause"`
 			PathDiagnostic  *PathDiagnostic `json:"path_diagnostic"`

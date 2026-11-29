@@ -77,30 +77,38 @@ myce credential issue --project PROJECT --capabilities read,control --out PRIVAT
 
 Give the service read access to that file and configure `MYCE_QUEUE` and
 `MYCE_PROJECT_TOKEN_FILE` in its private environment. Use a trusted HTTPS
-queue URL or a local endpoint. `myce status --json`, `myce wait` and
-`myce cancel` then use that authority. In Python use `Client()` with the same
-environment and the existing `status`, `wait`, `cancel` and
-`cancel_submission` methods. Use full job IDs.
+queue URL or a local endpoint. For a shared queue, point `MYCE_QUEUE`
+directly at the current coordinator. Followers return HTTP 503
+(`scoped_coordinator_required`). Update the endpoint after a handover.
 
-- `read` observes that project's job summaries, job detail, ledger, logs
-  and waits, reads its retry pins, and fetches files the project holds.
-  Status supports the jobs section and bounded job history pages. Job
-  detail, waits and ledger entries report lifecycle and results. Use
-  fleet-owner authority for scheduling and placement diagnostics. Waiting
-  and fetching under a scoped credential leave completion delivery untouched.
-- `control` cancels by job ID or by project and submission key, pauses,
-  and resumes the project's jobs. Also grant `read` for CLI/Python controls
-  that first read the current attempt or revision, and for `cancel --wait`.
-- `file-custody` creates and releases the project's retry pins. Grant
-  `read` to inspect them.
+The available permissions apply to one project:
 
-Use fleet-owner authority to resolve and submit jobs, including retries
-that bind a pin. Scoped pause and resume responses carry the job ID, state
-and pause revision. Use `read` to fetch job detail.
+- `read` lists job summaries with `myce status --json`, reads lifecycle detail
+  with `myce status JOB_ID --json`, downloads accepted shared result files
+  with `myce result JOB_ID --out DIRECTORY`, and reads retry pins. Use full
+  job IDs. The jobs section supports bounded history pages with a
+  `next_before` cursor. In Python, use `Client()` with the same environment
+  and call `status()`, `get(job_id)` or `download_results(job_id, directory)`.
+  Poll exact job detail under a caller timeout when you need to observe a
+  state change.
+- `control` holds, pauses, resumes and cancels jobs. Cancellation accepts
+  an exact job ID or the project and submission key. Pause and resume
+  return job ID, state and pause revision. Also grant `read` to clients
+  that check the current attempt or revision, and for `myce cancel --wait`.
+- `file-custody` creates and releases retry pins. Grant `read` to inspect
+  them. Pins can keep staged inputs for a retry. They grant no download
+  rights for those inputs.
 
-The fleet owner revokes by ID with `myce credential revoke ID`. Subsequent
-requests to that project's routes using the revoked credential return HTTP 401. A valid credential denied a
-route or project returns HTTP 403. For rotation, issue to a new file, switch
+All other queue operations require fleet-owner authority. This includes
+resolution and submission (including retries that bind a pin), uploads,
+logs and log cursors, batch waits (`myce wait` and Python `wait()`), job
+ledgers, fleet status and aggregate counters, recovered and diagnostic
+files, completion collection, and administrative operations.
+
+The fleet owner revokes by ID with `myce credential revoke ID`. The coordinator
+interrupts active transfers and returns HTTP 401 for subsequent requests with
+the revoked credential. A valid credential denied a route or project returns
+HTTP 403. For rotation, issue to a new file, switch
 the service to it, then revoke the old ID. Keep credentials out of job specs,
 logs and shell arguments. Restart a long-running Python client to load the
 new file.
