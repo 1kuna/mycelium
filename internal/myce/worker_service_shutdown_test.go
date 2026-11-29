@@ -455,12 +455,18 @@ func TestWorkerServiceShutdownRequeuesNative(t *testing.T) {
 			name = "native-group"
 		}
 		t.Run(fmt.Sprintf("%s/exit-%d", name, tc.exit), func(t *testing.T) {
-			q, _ := fixture(t)
-			clock := &workerFakeClock{now: q.clock.Now()}
-			q.clock = clock
+			q, clock := fixture(t)
 			s := cpuSpec(1, 1)
 			s.Resumable = false
-			s.Run.Command = []string{"sh", "-c", `trap 'exit "$EXIT_STATUS"' TERM; echo ready; while :; do sleep .01; done`}
+			// Keep the real shell TERM handler, with a blocking built-in
+			// read instead of repeatedly forking short-lived sleep children.
+			s.Run.Command = []string{"sh", "-ec", `
+trap 'exit "$EXIT_STATUS"' TERM
+mkfifo shutdown-hold
+exec 3<>shutdown-hold
+echo ready
+read -r line <&3
+`}
 			s.Run.Env = map[string]string{"EXIT_STATUS": fmt.Sprint(tc.exit)}
 			if grouped {
 				s.Run.MemoryGB = .5
