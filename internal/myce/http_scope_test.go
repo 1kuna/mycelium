@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -39,7 +40,12 @@ func requireScopeStatus(t *testing.T, err error, status int) {
 }
 
 func TestScopedQueueCredentialsRouteInventory(t *testing.T) {
-	q, _ := fixture(t)
+	// Register optional dev and file routes in the same inventory.
+	q, err := Open(filepath.Join(t.TempDir(), "queue.db"), t.TempDir(), &devClock{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { q.Close() })
 	mux := newRequestMux()
 	api := API{Queue: q, Token: "test"}
 	handler := api.serveMux(mux, "")

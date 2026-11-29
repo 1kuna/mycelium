@@ -97,7 +97,7 @@ environment and the existing `status`, `wait`, `cancel` and
   `read` to inspect them and `submit` to use them on a retry.
 
 The fleet owner revokes by ID with `myce credential revoke ID`. Subsequent
-requests using that credential return HTTP 401. A valid credential denied a
+requests to that project's routes using the revoked credential return HTTP 401. A valid credential denied a
 route or project returns HTTP 403. For rotation, issue to a new file, switch
 the service to it, then revoke the old ID. Keep credentials out of job specs,
 logs and shell arguments. Restart a long-running Python client to load the
