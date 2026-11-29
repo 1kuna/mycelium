@@ -376,7 +376,6 @@ type queueTurnWait struct {
 type queueTurnHold struct {
 	id                         uint64
 	pc                         uintptr
-	operation                  func() error
 	started, locked, ended     time.Time
 	physicalWait, physicalHold time.Duration
 	prepare, write             time.Duration
@@ -384,12 +383,8 @@ type queueTurnHold struct {
 }
 
 func (h queueTurnHold) log() {
-	pc := h.pc
-	if h.operation != nil {
-		pc = reflect.ValueOf(h.operation).Pointer()
-	}
 	name := "unknown"
-	if fn := runtime.FuncForPC(pc); fn != nil {
+	if fn := runtime.FuncForPC(h.pc); fn != nil {
 		name = fn.Name()
 	}
 	// Every contended owner is emitted, including short turns which add up

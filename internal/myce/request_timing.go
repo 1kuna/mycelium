@@ -274,7 +274,7 @@ func (q *Queue) measureRequests(next http.Handler, registered ...map[string]stru
 			}
 			logStarted := time.Now()
 			phases += s.writerTurnFields()
-			log.Printf("event=slow_request route=%q status=%d duration_ms=%.3f mutex_measured=%t mutex_wait_ms=%.3f mutex_hold_ms=%.3f after_unlock_ms=%.3f off_lock_turn_ms=%.3f%s", route, status, holdMS(duration), measured, holdMS(wait), holdMS(hold), holdMS(after), holdMS(offLock), phases)
+			log.Printf("event=slow_request route=%q status=%d duration_ms=%.3f mutex_measured=%t mutex_wait_ms=%.3f mutex_hold_ms=%.3f after_unlock_ms=%.3f off_lock_turn_ms=%.3f started_unix_ns=%d ended_unix_ns=%d%s", route, status, holdMS(duration), measured, holdMS(wait), holdMS(hold), holdMS(after), holdMS(offLock), s.started.UnixNano(), ended.UnixNano(), phases)
 			q.requestLatencies.mu.Lock()
 			budget := q.requestLatencies.routes[route].telemetry
 			q.requestLatencies.mu.Unlock()

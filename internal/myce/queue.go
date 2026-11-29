@@ -865,7 +865,7 @@ func (q *Queue) updateTransactionMode(ctx context.Context, fn func() error, timi
 		}
 		hold.persistence = timing.persistence
 		if q.mu.traceTurns {
-			q.mu.turn.operation = fn
+			q.mu.turn.pc = reflect.ValueOf(fn).Pointer()
 		}
 		timing.observe(q.observeUpdate)
 		q.activeHold = nil
