@@ -21,9 +21,9 @@ import (
 func TestRunDevEndToEnd(t *testing.T) {
 	root := t.TempDir()
 	binary := devTestBinary(t)
-	ctx, cancel := context.WithTimeout(context.Background(), devTestTimeout)
-	defer cancel()
 	const token = "run-dev-fixture-token"
+	const cancelBudget = 15 * time.Second
+	const teardownBudget = 15 * time.Second
 	environment := []string{"PATH=/usr/bin:/bin", "HOME=" + root, "TMPDIR=" + root, "MYCE_TOKEN=" + token}
 	// This journey checks commands and receipts, not the default health cadence.
 	dev := exec.Command(binary, "dev", "--heartbeat", "50ms", "--environment-cache-bytes", "1073741824", "--listen", "127.0.0.1:0", "--db", filepath.Join(root, "queue.db"), "--checkpoints", filepath.Join(root, "checkpoints"), "--file-store", filepath.Join(root, "files"), "--workers", "1", "--gpu", "cpu")
@@ -41,17 +41,21 @@ func TestRunDevEndToEnd(t *testing.T) {
 	go func() { done <- dev.Wait() }()
 	var client myce.Client
 	defer func() {
+		teardown, stop := context.WithTimeout(context.Background(), teardownBudget)
+		defer stop()
+		started := time.Now()
 		_ = dev.Process.Signal(os.Interrupt)
 		select {
 		case err := <-done:
 			if err != nil {
 				t.Errorf("dev exit: %v %s", err, diagnostics.String())
 			}
-		case <-ctx.Done():
+		case <-teardown.Done():
 			_ = dev.Process.Kill()
 			<-done
-			t.Error("dev teardown deadline")
+			t.Errorf("dev teardown deadline: %s", diagnostics.String())
 		}
+		t.Logf("dev teardown took %s", time.Since(started))
 		if client.URL != "" {
 			conn, err := net.DialTimeout("tcp", strings.TrimPrefix(client.URL, "http://"), time.Second)
 			if err == nil {
@@ -60,6 +64,8 @@ func TestRunDevEndToEnd(t *testing.T) {
 			}
 		}
 	}()
+	startup, stopStartup := context.WithTimeout(context.Background(), devTestTimeout)
+	defer stopStartup()
 	endpoint := make(chan string, 1)
 	go func() {
 		scanner := bufio.NewScanner(stdout)
@@ -78,15 +84,30 @@ func TestRunDevEndToEnd(t *testing.T) {
 			t.Fatal("no dev address")
 		}
 		client = myce.Client{URL: address, Token: token}
-	case <-ctx.Done():
+	case <-startup.Done():
 		t.Fatal("dev startup deadline")
 	}
-	command := func(args ...string) *exec.Cmd {
+	stopStartup()
+	command := func(ctx context.Context, args ...string) *exec.Cmd {
 		c := exec.CommandContext(ctx, binary, append([]string{"run", "--queue", client.URL}, args...)...)
 		c.Dir, c.Env = root, environment
 		return c
 	}
-	output, err := command("--project", "demo", "--cpu", "1", "--mem", "1G", "--", "sh", "-c", `test -z "$MYCE_TOKEN" && printf 'hello cluster\n' && printf done > effect && printf 'effect=%s\n' "$(cat effect)"`).CombinedOutput()
+	cancelAndWait := func(t *testing.T, ctx context.Context, jobID string) {
+		t.Helper()
+		c := exec.CommandContext(ctx, binary, "cancel", "--wait", "--queue", client.URL, jobID)
+		c.Env = environment
+		started := time.Now()
+		output, err := c.CombinedOutput()
+		elapsed := time.Since(started)
+		if err != nil {
+			t.Fatalf("explicit cancel after %s (context: %v): %v %s", elapsed, ctx.Err(), err, output)
+		}
+		t.Logf("cancel --wait took %s", elapsed)
+	}
+	ctx, stopRun := context.WithTimeout(context.Background(), devTestTimeout)
+	defer stopRun()
+	output, err := command(ctx, "--project", "demo", "--cpu", "1", "--mem", "1G", "--", "sh", "-c", `test -z "$MYCE_TOKEN" && printf 'hello cluster\n' && printf done > effect && printf 'effect=%s\n' "$(cat effect)"`).CombinedOutput()
 	if err != nil || !strings.Contains(string(output), "hello cluster\n") || strings.Contains(string(output), token) {
 		t.Fatalf("run: %v %s", err, output)
 	}
@@ -162,7 +183,7 @@ check: [test, -s, result]
 	if err := os.WriteFile(profilePath, []byte(profile), 0600); err != nil {
 		t.Fatal(err)
 	}
-	profileCommand := command("--profile", profilePath, "--key", "nas-profile")
+	profileCommand := command(ctx, "--profile", profilePath, "--key", "nas-profile")
 	var profileDiagnostics enrollmentLogBuffer
 	profileCommand.Stderr = &profileDiagnostics
 	output, err = profileCommand.Output()
@@ -198,12 +219,12 @@ check: [test, -s, result]
 		var observed profileReceipt
 		return readProfileJSON(receiptPath, &observed) == nil && observed.Status == "succeeded" && observed.Observation == "not_armed"
 	})
-	output, err = command("--", "sh", "-c", "echo failure >&2; exit 7").CombinedOutput()
+	output, err = command(ctx, "--", "sh", "-c", "echo failure >&2; exit 7").CombinedOutput()
 	var exit *exec.ExitError
 	if !errors.As(err, &exit) || exit.ExitCode() != 7 || !strings.Contains(string(output), "failure") {
 		t.Fatalf("exit propagation: %v %s", err, output)
 	}
-	output, err = command("--detach", "--", "echo", "detached").Output()
+	output, err = command(ctx, "--detach", "--", "echo", "detached").Output()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -211,7 +232,7 @@ check: [test, -s, result]
 	if j, err := client.Wait(ctx, id); err != nil || j.State != "succeeded" {
 		t.Fatalf("detached job: %+v %v", j, err)
 	}
-	running := command("--", "sh", "-c", "echo cancel-ready; sleep 30")
+	running := command(ctx, "--", "sh", "-c", "echo cancel-ready; sleep 30")
 	var logs enrollmentLogBuffer
 	running.Stdout, running.Stderr = &logs, &logs
 	if err = running.Start(); err != nil {
@@ -244,16 +265,18 @@ check: [test, -s, result]
 	if err != nil || j.State != "running" || j.CancelledAt != nil {
 		t.Fatalf("interrupt cancelled: %+v %v", j, err)
 	}
-	c := exec.CommandContext(ctx, binary, "cancel", "--wait", "--queue", client.URL, interruptedID)
-	c.Env = environment
-	if output, err := c.CombinedOutput(); err != nil {
-		t.Fatalf("explicit cancel: %v %s", err, output)
-	}
-	stopped, err := client.GetJob(ctx, interruptedID)
+	stopRun()
+	cancel, stopCancel := context.WithTimeout(context.Background(), cancelBudget)
+	defer stopCancel()
+	cancelAndWait(t, cancel, interruptedID)
+	stopped, err := client.GetJob(cancel, interruptedID)
 	if err != nil || stopped.State != "cancelled" || !stopped.ReleaseConfirmed {
 		t.Fatalf("explicit release: %+v %v", stopped, err)
 	}
+	stopCancel()
 	t.Run("wait-out", func(t *testing.T) {
+		ctx, stopRun := context.WithTimeout(context.Background(), devTestTimeout)
+		defer stopRun()
 		exitOf := func(err error) int {
 			var exit *exec.ExitError
 			if err == nil {
@@ -266,7 +289,7 @@ check: [test, -s, result]
 		}
 		// Inline --out returns declared files, verified against output_refs.
 		inlineOut := filepath.Join(root, "inline-out")
-		output, err := command("--out", inlineOut, "--output", "nested/inline.txt", "--", "sh", "-c", "mkdir -p nested && printf inline-ok > nested/inline.txt").CombinedOutput()
+		output, err := command(ctx, "--out", inlineOut, "--output", "nested/inline.txt", "--", "sh", "-c", "mkdir -p nested && printf inline-ok > nested/inline.txt").CombinedOutput()
 		if b, e := os.ReadFile(filepath.Join(inlineOut, "nested", "inline.txt")); err != nil || e != nil || string(b) != "inline-ok" {
 			t.Fatalf("inline --out: %v %s %q %v", err, output, b, e)
 		}
@@ -302,7 +325,7 @@ entries:
 			t.Fatal(err)
 		}
 		entry := func(args ...string) (string, string, int) {
-			c := command(append([]string{"--entry", "work"}, args...)...)
+			c := command(ctx, append([]string{"--entry", "work"}, args...)...)
 			var stdout, stderr enrollmentLogBuffer
 			c.Stdout, c.Stderr = &stdout, &stderr
 			code := exitOf(c.Run())
@@ -318,7 +341,7 @@ entries:
 		}
 		// Folder and glob outputs resolve on adapter entries and download every file (#1341).
 		treeOut := filepath.Join(root, "tree-out")
-		if output, err := command("--entry", "tree", "--wait", "--out", treeOut).CombinedOutput(); err != nil {
+		if output, err := command(ctx, "--entry", "tree", "--wait", "--out", treeOut).CombinedOutput(); err != nil {
 			t.Fatalf("pattern entry: %v %s", err, output)
 		}
 		for name, want := range map[string]string{"tree/a": "a", "tree/sub/b": "b", "logs/x.log": "x", "logs/y.log": "y"} {
@@ -332,11 +355,11 @@ entries:
 		if stdout, stderr, code = entry("--wait", "--out", entryOut, "--", "fail"); code != 9 || !strings.Contains(stdout+stderr, "adapter-failing") {
 			t.Fatalf("entry command exit: code=%d %s %s", code, stdout, stderr)
 		}
-		if output, err := command("--entry", "absent", "--wait").CombinedOutput(); exitOf(err) != 64 || !strings.Contains(string(output), "adapter_invalid") {
+		if output, err := command(ctx, "--entry", "absent", "--wait").CombinedOutput(); exitOf(err) != 64 || !strings.Contains(string(output), "adapter_invalid") {
 			t.Fatalf("typed refusal exit: %v %s", err, output)
 		}
 		// SIGTERM detaches the entry waiter; explicit cancel stops the job.
-		running := command("--entry", "work", "--wait", "--", "sleep")
+		running := command(ctx, "--entry", "work", "--wait", "--", "sleep")
 		var logs enrollmentLogBuffer
 		running.Stdout, running.Stderr = &logs, &logs
 		if err := running.Start(); err != nil {
@@ -371,11 +394,10 @@ entries:
 		if err != nil || j.State != "running" || j.CancelledAt != nil {
 			t.Fatalf("entry interrupt cancelled: %+v %v", j, err)
 		}
-		c := exec.CommandContext(ctx, binary, "cancel", "--wait", "--queue", client.URL, interruptedID)
-		c.Env = environment
-		if output, err := c.CombinedOutput(); err != nil {
-			t.Fatalf("explicit entry cancel: %v %s", err, output)
-		}
+		stopRun()
+		cancel, stopCancel := context.WithTimeout(context.Background(), cancelBudget)
+		defer stopCancel()
+		cancelAndWait(t, cancel, interruptedID)
 
 	})
 	t.Log("real dev: CPU command effect/logs, NAS-mode profile source/input upload and verified output, no inherited token, exit 7, detach, Ctrl-C detach and explicit cancellation/release, --wait/--out entry and inline outputs, exit 9 and typed refusal 64, SIGTERM detach; owned dev joined and listener closed")
