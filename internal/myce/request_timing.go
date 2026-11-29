@@ -8,7 +8,10 @@ import (
 	"math"
 	"math/bits"
 	"net/http"
+	"runtime"
 	"sort"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -27,6 +30,10 @@ type requestSpan struct {
 	lastUnlock time.Time
 	measured   bool
 	logRequest stalledRequest
+	// Most requests acquire at most two turns. Keep the common case inline.
+	turns      [4]queueTurnWait
+	otherTurns []queueTurnWait
+	turnCount  int
 }
 
 func spanFrom(ctx context.Context) *requestSpan {
@@ -46,17 +53,18 @@ func setLogRequestEvidence(r *http.Request, chunks []LogChunk) {
 
 func requestLock(ctx context.Context, mu sync.Locker) func() {
 	s := spanFrom(ctx)
+	pc, _, _, _ := runtime.Caller(1)
 	if s == nil {
-		mu.Lock()
+		lockQueueWriter(mu, pc)
 		return mu.Unlock
 	}
 	started := time.Now()
-	mu.Lock()
+	turn := lockQueueWriter(mu, pc)
 	locked := time.Now()
 	return func() {
 		end := time.Now()
 		mu.Unlock()
-		s.observe(locked.Sub(started), end.Sub(locked), end)
+		s.observeTurn(locked.Sub(started), end.Sub(locked), end, turn)
 	}
 }
 
@@ -244,7 +252,7 @@ func (q *Queue) measureRequests(next http.Handler, registered ...map[string]stru
 			}
 			slow := q.requestLatencies.record(route, duration)
 			q.requestHealth.recordRequest(q.clock.Now(), route, duration, wait)
-			if !slow {
+			if !slow && wait < slowQueueAttribution && (route != "POST /api/workers/checkin" || duration < slowQueueAttribution) {
 				return
 			}
 			status := response.status
@@ -265,6 +273,7 @@ func (q *Queue) measureRequests(next http.Handler, registered ...map[string]stru
 				phases = fmt.Sprintf(" request_id=%q job=%q attempt=%d offset=%d length=%d", logRequest.RequestID, logRequest.Job, logRequest.Attempt, logRequest.Offset, logRequest.Length)
 			}
 			logStarted := time.Now()
+			phases += s.writerTurnFields()
 			log.Printf("event=slow_request route=%q status=%d duration_ms=%.3f mutex_measured=%t mutex_wait_ms=%.3f mutex_hold_ms=%.3f after_unlock_ms=%.3f off_lock_turn_ms=%.3f%s", route, status, holdMS(duration), measured, holdMS(wait), holdMS(hold), holdMS(after), holdMS(offLock), phases)
 			q.requestLatencies.mu.Lock()
 			budget := q.requestLatencies.routes[route].telemetry
@@ -287,7 +296,7 @@ func unlockTimedRequest(ctx context.Context, mu sync.Locker, timing *queueUpdate
 		held = timing.clock.Now().Sub(timing.lockedAt)
 	}
 	mu.Unlock()
-	s.observe(timing.mutexWait, max(0, held-timing.offLock), end)
+	s.observeTurn(timing.mutexWait, max(0, held-timing.offLock), end, timing.turn)
 	if timing.measureWriter || timing.offLock != 0 {
 		s.mu.Lock()
 		if !s.finished {
@@ -315,22 +324,35 @@ func requestReadLock(ctx context.Context, mu interface {
 		return mu.RUnlock
 	}
 	started := time.Now()
-	mu.RLock()
+	var turn queueTurnWait
+	if qmu, ok := mu.(*queueMutex); ok {
+		turn = qmu.rlockTraced()
+	} else {
+		mu.RLock()
+	}
 	locked := time.Now()
 	return func() {
 		end := time.Now()
 		mu.RUnlock()
-		s.observe(locked.Sub(started), end.Sub(locked), end)
+		s.observeTurn(locked.Sub(started), end.Sub(locked), end, turn)
 	}
 }
 
 // Model forwarding can observe queue state concurrently with the handler.
 // Aggregate after releasing q.mu and ignore work that outlives the response.
-func (s *requestSpan) observe(wait, hold time.Duration, unlocked time.Time) {
+func (s *requestSpan) observeTurn(wait, hold time.Duration, unlocked time.Time, turn queueTurnWait) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.finished {
 		return
+	}
+	if turn.turn != 0 || turn.first != 0 || turn.read != 0 {
+		if s.turnCount < len(s.turns) {
+			s.turns[s.turnCount] = turn
+		} else {
+			s.otherTurns = append(s.otherTurns, turn)
+		}
+		s.turnCount++
 	}
 	s.wait += wait
 	s.hold += hold
@@ -338,6 +360,44 @@ func (s *requestSpan) observe(wait, hold time.Duration, unlocked time.Time) {
 		s.lastUnlock = unlocked
 	}
 	s.measured = true
+}
+
+// Each range lists the writer turns that overlapped an acquisition in
+// observation order. The acquired turns follow in a separate field.
+func (s *requestSpan) writerTurnFields() string {
+	var acquired, blocked strings.Builder
+	var writerWait, dispatch, physicalWait, readWait time.Duration
+	for i := range s.turnCount {
+		var w queueTurnWait
+		if i < len(s.turns) {
+			w = s.turns[i]
+		} else {
+			w = s.otherTurns[i-len(s.turns)]
+		}
+		writerWait += w.writer
+		dispatch += w.dispatch
+		physicalWait += w.physical
+		readWait += w.read
+		if w.turn != 0 {
+			appendTurnID(&acquired, w.turn)
+		}
+		if w.first != 0 && w.first <= w.last {
+			appendTurnID(&blocked, w.first)
+			blocked.WriteByte('-')
+			blocked.WriteString(strconv.FormatUint(w.last, 10))
+		}
+	}
+	if s.turnCount == 0 {
+		return ""
+	}
+	return fmt.Sprintf(" acquired_writer_turns=%q blocking_writer_turns=%q writer_turn_wait_ms=%.3f writer_dispatch_ms=%.3f physical_wait_ms=%.3f read_lock_wait_ms=%.3f", acquired.String(), blocked.String(), holdMS(writerWait), holdMS(dispatch), holdMS(physicalWait), holdMS(readWait))
+}
+
+func appendTurnID(b *strings.Builder, id uint64) {
+	if b.Len() != 0 {
+		b.WriteByte(',')
+	}
+	b.WriteString(strconv.FormatUint(id, 10))
 }
 
 // ServeMux can return a concrete redirect path as its pattern (notably for

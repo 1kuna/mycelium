@@ -78,7 +78,13 @@ func (q *Queue) applyQueueWrite(ctx context.Context, batch *queueWriteBatch, tim
 	}
 	write := func() error {
 		writer := queueSQLiteWriter{db: q.db, clock: q.clock, holdClock: q.holdClock, observe: q.observeQueueRow, shared: q.sharedWriter}
+		if measured == nil && q.mu.traceTurns {
+			measured = &queuePersistenceTiming{}
+		}
 		err := writer.apply(ctx, batch, timing, measured)
+		if measured != nil && q.mu.traceTurns {
+			q.mu.turn.commit += measured.Commit
+		}
 		if err == nil && q.sharedWriter == nil && q.persistencePageBytes > 0 {
 			// Pace checkpoints on a reused WAL by logical work. SQLite can
 			// dirty more pages than this estimate, so growth also triggers.
@@ -107,7 +113,7 @@ func (q *Queue) withoutQueueMutex(mode queueWriteMode, timing *queueUpdateTiming
 		started := holdNow(timing.clock)
 		defer func() { timing.offLock += holdNow(timing.clock).Sub(started) }()
 	}
-	return q.mu.commitOutsideLock(mode == queueWriteJournaled, work)
+	return q.mu.commitOutsideLock(mode == queueWriteJournaled, preparing, work)
 }
 
 // Startup evidence migrations also use this writer, without a live queue turn.

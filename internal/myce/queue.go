@@ -452,6 +452,7 @@ func openQueue(path, root string, clock Clock, shared *sharedQueueWriter, lock *
 	}
 	q := &Queue{sharedWriter: shared, startupReadWorkers: startupQueueReadWorkers, slimJobRecords: slimJobRecordsDefault, inputClaimRows: inputClaimRowsDefault, fileRetention: DefaultFileRetention, logRetention: DefaultLogRetention, uploadSpool: uploadSpool{limit: DefaultUploadSpoolBytes, defaultDir: path + ".uploads"}, productionGrace: 10 * time.Second, productionInfrastructureRetries: DefaultProductionInfrastructureRetries, wake: make(chan struct{}), lock: lock, borrowedLock: borrowed, db: db, clock: clock, root: abs, s: state{Schema: persistedSchema, FairUsageVersion: 1, Jobs: map[string]*Job{}, Machines: map[string]*Machine{}}}
 	q.diskHost, _ = os.Hostname()
+	q.mu.traceTurns = true
 	q.mu.control = &controlClock{clock: func() time.Time { return q.clock.Now() }, at: clock.Now()}
 	q.admissionWaitBuild.synchronous = synchronousAdmissionWaitDefault
 	q.healthStoreProbe.timeout = heartbeatFilesystemBudget
@@ -849,6 +850,7 @@ func (q *Queue) updateTransactionMode(ctx context.Context, fn func() error, timi
 		timing.lock(writer)
 	}
 	hold := newQueueHoldPhases(q.updateHolds.startClock(q.holdClock), q.holdClock)
+	hold.turn = timing.turn.turn
 	q.activeHold = &hold
 	if !observationOnly {
 		q.nasAvailable = available
@@ -862,6 +864,9 @@ func (q *Queue) updateTransactionMode(ctx context.Context, fn func() error, timi
 			q.observeUpdatePhases(hold.phases)
 		}
 		hold.persistence = timing.persistence
+		if q.mu.traceTurns {
+			q.mu.turn.operation = fn
+		}
 		timing.observe(q.observeUpdate)
 		q.activeHold = nil
 		unlockTimedRequest(ctx, &q.mu, timing)
@@ -2028,39 +2033,47 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 	q.kickCheckpointShards()
 	reports := c.Attempts
 	progresses := make([]attemptProgress, len(reports))
-	for i := range reports {
-		report, progress := &reports[i], &progresses[i]
-		var event string
-		unlockRequest := requestLock(ctx, &q.mu)
-		if j := q.s.Jobs[report.ID]; j != nil && j.FileTransport {
-			report.Progress = 0
-			if save, ok := j.FileCheckpoints[report.Attempt]; ok {
-				report.Progress = save.Generation
-			}
-			if save, ok := j.FileCheckpoints[j.Attempt]; ok {
-				progress.durable = save.Generation
-			}
-		} else if j != nil && (j.State == "queued" || j.State == "running" || j.State == "stopping") && j.Spec.Resumable && j.Attempt != report.Attempt && !knownBelowCheckpointFloor(j, report.Progress) {
-			// Only a known recoverable execution can open a resume decision.
-			// Ordinary or already rejected stale heartbeats do no share I/O.
-			for _, copy := range j.Copies {
-				if copy.Recoverable && copy.Attempt == report.Attempt && copy.Machine == c.Machine.ID && copy.Session == c.Machine.Session {
-					progress.path = attemptCheckpoint(*j)
-					event = fmt.Sprintf("recovery:%d:%d:%s:%d", j.Attempt, report.Attempt, report.Session, report.Progress)
-					break
+	if len(reports) != 0 {
+		// Take one consistent snapshot for the whole worker report. A writer
+		// turn per attempt can interleave with a separate durable commit each
+		// time and make an otherwise short check-in wait through the backlog.
+		unlock := requestLock(ctx, &q.mu)
+		for i := range reports {
+			report, progress := &reports[i], &progresses[i]
+			if j := q.s.Jobs[report.ID]; j != nil && j.FileTransport {
+				report.Progress = 0
+				if save, ok := j.FileCheckpoints[report.Attempt]; ok {
+					report.Progress = save.Generation
+				}
+				if save, ok := j.FileCheckpoints[j.Attempt]; ok {
+					progress.durable = save.Generation
+				}
+			} else if j != nil && (j.State == "queued" || j.State == "running" || j.State == "stopping") && j.Spec.Resumable && j.Attempt != report.Attempt && !knownBelowCheckpointFloor(j, report.Progress) {
+				// Only a known recoverable execution can open a resume decision.
+				// Ordinary or already rejected stale heartbeats do no share I/O.
+				for _, copy := range j.Copies {
+					if copy.Recoverable && copy.Attempt == report.Attempt && copy.Machine == c.Machine.ID && copy.Session == c.Machine.Session {
+						progress.path = attemptCheckpoint(*j)
+						progress.event = fmt.Sprintf("recovery:%d:%d:%s:%d", j.Attempt, report.Attempt, report.Session, report.Progress)
+						break
+					}
 				}
 			}
 		}
-		unlockRequest()
+		unlock()
+	}
+	for i := range progresses {
+		progress := &progresses[i]
 		if progress.path != "" {
-			progress.durable, progress.err = q.nasProgress.event(q.clock, event, progress.path, func() (int64, error) {
+			// Preserve the event key's current-attempt fence from the snapshot.
+			progress.durable, progress.err = q.nasProgress.event(q.clock, progress.event, progress.path, func() (int64, error) {
 				if q.nasProgress.scan != nil {
 					return q.nasProgress.scan(progress.path)
 				}
 				return checkpointProgress(progress.path)
 			})
 			if errors.Is(progress.err, os.ErrNotExist) {
-				progress.durable, progress.err = 0, nil
+				progress.err = nil
 			}
 		}
 	}
@@ -3681,6 +3694,7 @@ func (q *Queue) renewRecoveryStartWindow(j *Job) {
 type attemptProgress struct {
 	durable int64
 	path    string
+	event   string
 	err     error
 }
 
