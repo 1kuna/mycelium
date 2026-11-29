@@ -906,11 +906,13 @@ func (s *FileStore) serveBlob(w http.ResponseWriter, r *http.Request, metadata b
 		return
 	}
 	w.Header().Set("ETag", `"`+hash+`"`)
-	w.Header().Set("Cache-Control", "private, immutable")
+	if requestScope(r.Context()) == nil {
+		w.Header().Set("Cache-Control", "private, immutable")
+	}
 	http.ServeContent(w, r, hash, time.Time{}, f)
 }
 func (a API) registerFiles(mux *requestMux) {
-	mux.HandleScopedFunc("GET /api/files/config", queueSubmit, func(w http.ResponseWriter, r *http.Request) { respond(w, FileConfig{a.Queue.fileCheckpoints}, nil) })
+	mux.HandleFunc("GET /api/files/config", func(w http.ResponseWriter, r *http.Request) { respond(w, FileConfig{a.Queue.fileCheckpoints}, nil) })
 	if a.Queue.files == nil && a.Queue.sharedWriter == nil {
 		return
 	}

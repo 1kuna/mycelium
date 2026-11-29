@@ -34,10 +34,11 @@ import (
 var errSharedSnapshot = errors.New("shared queue snapshot does not match its digest")
 
 type sharedSnapshot struct {
-	sequence, bytes int64
-	chunks          int
-	logSequence     sql.NullInt64
-	digest          []byte
+	sequence, bytes    int64
+	chunks             int
+	logSequence        sql.NullInt64
+	digest             []byte
+	credentialFormatAt int64
 }
 
 type sharedSnapshotHash struct{ hash.Hash }
@@ -134,9 +135,10 @@ func (a *sharedQueueAuthority) writeSnapshot(ctx context.Context, replica *sql.D
 // latestSnapshot is the newest snapshot at or above the floor, or zero.
 func (a *sharedQueueAuthority) latestSnapshot(ctx context.Context) (sharedSnapshot, error) {
 	var s sharedSnapshot
-	err := a.db.QueryRowContext(ctx, `SELECT sequence,chunks,bytes,log_sequence,digest FROM myce_snapshots_v1
-		WHERE sequence >= (SELECT floor FROM myce_coordinator_v1 WHERE id=1) ORDER BY sequence DESC LIMIT 1`).
-		Scan(&s.sequence, &s.chunks, &s.bytes, &s.logSequence, &s.digest)
+	err := a.db.QueryRowContext(ctx, `SELECT sequence,chunks,bytes,log_sequence,digest,credential_format_at
+		FROM myce_snapshots_v1 CROSS JOIN myce_coordinator_v1
+		WHERE id=1 AND sequence >= floor ORDER BY sequence DESC LIMIT 1`).
+		Scan(&s.sequence, &s.chunks, &s.bytes, &s.logSequence, &s.digest, &s.credentialFormatAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return sharedSnapshot{}, nil
 	}
@@ -255,6 +257,11 @@ func (a *sharedQueueAuthority) rebuild(ctx context.Context, db *sql.DB, timeout 
 	}
 	if size != s.bytes || string(h.Sum(nil)) != string(s.digest) {
 		return 0, errSharedSnapshot
+	}
+	if s.credentialFormatAt > 0 && s.sequence >= s.credentialFormatAt {
+		if err := requireScopedCredentialFormat(ctx, tx); err != nil {
+			return 0, err
+		}
 	}
 	if _, err := tx.ExecContext(ctx, "DELETE FROM sqlite_sequence WHERE name='logs'"); err != nil {
 		return 0, err

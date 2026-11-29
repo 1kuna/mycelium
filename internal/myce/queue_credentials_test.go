@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 )
 
 func TestScopedQueueCredentialsPersistOnlyDigest(t *testing.T) {
@@ -98,4 +100,71 @@ func TestSharedQueueMemberScopedCredentialHandover(t *testing.T) {
 		t.Fatal(err)
 	}
 	requireScopeStatus(t, reader.Call(t.Context(), http.MethodGet, "/api/status", nil, nil), http.StatusUnauthorized)
+}
+
+func TestSharedQueueCredentialFormatSurvivesEmptySnapshot(t *testing.T) {
+	pg := startProofPostgres(t)
+	a := pg.authority(t)
+	q, turn := proofOpenSharedQueue(t, a, t.TempDir(), "credential-format", RealClock{})
+	ctx := t.Context()
+	issue, err := q.issueScopedCredential(ctx, QueueCredentialRequest{"alpha", []string{"read"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := q.revokeScopedCredential(ctx, issue.ID); err != nil {
+		t.Fatal(err)
+	}
+	current, err := a.current(ctx)
+	if err != nil || current.credentialFormatAt <= 0 || current.credentialFormatAt >= current.head {
+		t.Fatalf("credential format was not committed at issuance: %v", err)
+	}
+	if snapshot, err := a.writeSnapshot(ctx, q.db); err != nil || snapshot.sequence != current.head {
+		t.Fatalf("could not snapshot the empty credential store: %v", err)
+	}
+
+	// An older member cannot take a turn even when its cursor is at head.
+	// Execute its coordinator update without the new transaction format.
+	if _, err := a.db.ExecContext(ctx, "UPDATE myce_coordinator_v1 SET handover=handover+1,ready=false WHERE id=1"); err == nil {
+		t.Fatal("legacy coordinator update crossed the credential format fence")
+	}
+	if err := a.renew(ctx, turn, time.Minute, true); err != nil {
+		t.Fatal("supporting coordinator could not renew:", err)
+	}
+
+	copy, _ := proofCopy(t, a)
+	digest := sha256.Sum256([]byte(issue.Token))
+	if _, err := copy.replica.ExecContext(ctx, "INSERT INTO scoped_credentials VALUES(?,?,?,?)", issue.ID, digest[:], "alpha", queueRead); err != nil {
+		t.Fatal(err)
+	}
+	copy.sequence = current.head
+	if err := copy.pull(ctx, current); !errors.Is(err, errScopedCredentialFormat) {
+		t.Fatalf("promotion replay accepted a copy at head without the format: %v", err)
+	}
+	copy.sequence = 0
+	sequence, err := a.rebuild(ctx, copy.replica, copy.timeout)
+	if err != nil || sequence != current.head {
+		t.Fatalf("could not rebuild stale credential copy: %v", err)
+	}
+	if err := requireScopedCredentialFormat(ctx, copy.replica); err != nil {
+		t.Fatal("empty snapshot omitted the durable credential marker:", err)
+	}
+	var count int
+	if err := copy.replica.QueryRow("SELECT count(*) FROM scoped_credentials").Scan(&count); err != nil || count != 0 {
+		t.Fatal("rebuilt replica retained a revoked credential")
+	}
+}
+
+func TestSharedQueueScopedRoutingRejectsBeforeBorrowingCoordinatorPool(t *testing.T) {
+	member := &sharedQueueMember{
+		leader:          &sharedQueueLeader{writer: &sharedQueueWriter{}, queue: &Queue{}},
+		scopedRouteSlot: make(chan struct{}, 1),
+	}
+	// No authority handle is configured in this fixture. Unknown credentials
+	// must be decided from the active coordinator's committed in-memory store.
+	_, err := member.scopedTurn(t.Context(), scopedCredentialPrefix+strings.Repeat("A", scopedCredentialEncodedLength))
+	requireScopeStatus(t, err, http.StatusUnauthorized)
+	member.leader = nil
+	member.scopedRouteSlot <- struct{}{}
+	_, err = member.scopedTurn(t.Context(), scopedCredentialPrefix+strings.Repeat("A", scopedCredentialEncodedLength))
+	releaseCode(t, err, "queue_stopping")
 }

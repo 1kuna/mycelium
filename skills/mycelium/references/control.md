@@ -89,12 +89,12 @@ environment and the existing `status`, `wait`, `cancel` and
 - `control` cancels by job ID or by project and submission key, pauses,
   and resumes the project's jobs. Also grant `read` for CLI/Python controls
   that first read the current attempt or revision, and for `cancel --wait`.
-- `submit` resolves and submits the project's job specs. Stored inputs
-  must already be attributed to the project, including through an active
-  retry pin. The fleet owner provisions uploads, shared NAS access and
-  extension registrations. The project can use registered extensions.
 - `file-custody` creates and releases the project's retry pins. Grant
-  `read` to inspect them and `submit` to use them on a retry.
+  `read` to inspect them.
+
+Use fleet-owner authority to resolve and submit jobs, including retries
+that bind a pin. Scoped pause and resume responses carry the job ID, state
+and pause revision. Use `read` to fetch job detail.
 
 The fleet owner revokes by ID with `myce credential revoke ID`. Subsequent
 requests to that project's routes using the revoked credential return HTTP 401. A valid credential denied a

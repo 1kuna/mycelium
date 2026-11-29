@@ -2,7 +2,6 @@ package myce
 
 import (
 	"context"
-	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/json"
 	"fmt"
@@ -45,11 +44,10 @@ func (a API) authenticateQueueRequest(r *http.Request, grant queueCapability) (*
 	if !ok {
 		return r, queueAuthenticationRequired()
 	}
-	value, found := a.Queue.scopedCredentials.byDigest.Load(sha256.Sum256([]byte(token)))
-	if !found {
+	scope := a.Queue.scopedCredentials.authenticate(token)
+	if scope == nil {
 		return r, queueAuthenticationRequired()
 	}
-	scope := value.(*scopedCredential)
 	r = r.WithContext(context.WithValue(r.Context(), scopedCredentialKey{}, scope))
 	if err := credentialStillActive(r.Context()); err != nil {
 		return r, err
@@ -84,6 +82,9 @@ func (q *Queue) authorizeScopedJobs(ctx context.Context, ids []string) error {
 			return err
 		}
 		defer unlock()
+		if err := credentialStillActive(ctx); err != nil {
+			return err
+		}
 		for _, id := range ids {
 			j := q.retainedJob(id)
 			if j == nil || j.Spec.Project != scope.project {
@@ -101,46 +102,29 @@ func authorizeScopedProject(ctx context.Context, project string) error {
 	return nil
 }
 
-// The content-addressed store shares hashes across projects. Authorize by
-// durable custody before resolving or verifying supplied refs, so a guessed
-// digest alone cannot transfer bytes from another project to a new job.
-// q.mu is held; file and NAS I/O stay outside this check.
-func (q *Queue) authorizeScopedFiles(ctx context.Context, files FileManifest) error {
-	scope := requestScope(ctx)
-	if scope == nil || len(files) == 0 {
-		return nil
-	}
-	needed := make(map[FileRef]bool, len(files))
-	for _, ref := range files {
-		needed[ref] = true
-	}
-	q.visitFileReferences(true, nil, func(ref FileRef, flags fileReferenceFlags, owner FileKeepingReference) {
-		if flags&fileKept != 0 && owner.Project == scope.project && owner.Kind != "worker_local_custody" {
-			delete(needed, ref)
-		}
-	})
-	if len(needed) > 0 {
+// Authored specs can reach host paths during resolution and staging before
+// payload isolation. Keep both entry points fleet-only until that boundary
+// can enforce project custody throughout execution.
+func authorizeScopedSpec(ctx context.Context, _ Spec) error {
+	if requestScope(ctx) != nil {
 		return queueScopeForbidden()
 	}
 	return nil
 }
 
-func authorizeScopedSpec(ctx context.Context, spec Spec) error {
-	if err := authorizeScopedProject(ctx, spec.Project); err != nil {
-		return err
+type JobControlReceipt struct {
+	ID            string      `json:"id"`
+	State         string      `json:"state"`
+	PauseRevision uint64      `json:"pause_revision"`
+	Control       *JobControl `json:"control,omitempty"`
+}
+
+func respondJobControl(w http.ResponseWriter, r *http.Request, job *Job, err error, code string) {
+	if job != nil && err == nil && requestScope(r.Context()) != nil {
+		respond(w, JobControlReceipt{job.ID, job.State, job.PauseRevision, job.Control}, nil)
+		return
 	}
-	if requestScope(ctx) == nil {
-		return nil
-	}
-	if spec.ExtensionCheck != nil || spec.Name == fleetStartProbeName {
-		return queueScopeForbidden()
-	}
-	for _, input := range spec.SharedInputs {
-		if input.NAS != "" {
-			return queueScopeForbidden()
-		}
-	}
-	return nil
+	respondOperation(w, job, err, code)
 }
 
 // Scoped status has no fleet sections or fleet-derived counts. The retained
@@ -215,28 +199,6 @@ func (q *Queue) scopedStatus(w http.ResponseWriter, r *http.Request, options sta
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_, _ = w.Write(data)
-}
-
-func (q *Queue) authorizeScopedResolve(ctx context.Context, request ResolveRequest) error {
-	if requestScope(ctx) == nil {
-		return nil
-	}
-	if err := authorizeScopedSpec(ctx, request.Spec); err != nil {
-		return err
-	}
-	if request.InspectNAS || request.Recipe != nil {
-		return queueScopeForbidden()
-	}
-	files := submissionFiles(request.Spec)
-	if len(files) == 0 {
-		return nil
-	}
-	unlock, err := requestObservationLock(ctx, &q.mu)
-	if err != nil {
-		return err
-	}
-	defer unlock()
-	return q.authorizeScopedFiles(ctx, files)
 }
 
 func (q *Queue) authorizeScopedBlob(ctx context.Context, hash string) error {

@@ -25,7 +25,7 @@ func credentialCommand(ctx context.Context, args []string, out io.Writer) error 
 	switch args[0] {
 	case "issue":
 		project := f.String("project", "", "project to authorize")
-		capabilities := f.String("capabilities", "", "comma-separated read, control, submit, file-custody")
+		capabilities := f.String("capabilities", "", "comma-separated read, control, file-custody")
 		path := f.String("out", "", "new private file for the credential")
 		if err := f.Parse(args[1:]); err != nil {
 			return err

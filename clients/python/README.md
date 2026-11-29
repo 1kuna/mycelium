@@ -39,7 +39,8 @@ credential, TLS and retry behavior.
 
 For a project service, set `MYCE_QUEUE` and `MYCE_PROJECT_TOKEN_FILE` and use
 `Client()`. It reads the private file at construction and uses the granted
-project and capabilities for its ordinary methods. See
+project and capabilities for status, waiting, result reads and job control.
+Use fleet-owner authority to resolve or submit jobs. See
 [scoped credentials](../../skills/mycelium/references/control.md#scoped-queue-credentials)
 for issuance, permission selection, and revocation.
 

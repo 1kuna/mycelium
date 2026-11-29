@@ -1039,6 +1039,9 @@ func (q *Queue) SubmitContext(ctx context.Context, s Spec) (*Job, error) {
 
 // committed pins immutable advice inputs before releasing the commit lock.
 func (q *Queue) submitContext(ctx context.Context, s Spec, committed func()) (_ *Job, err error) {
+	if err := authorizeScopedSpec(ctx, s); err != nil {
+		return nil, err
+	}
 	ctx = context.WithValue(ctx, submissionTurnKey{}, true)
 	q.fileLifecycle.RLock()
 	defer q.fileLifecycle.RUnlock()
@@ -1099,12 +1102,6 @@ func (q *Queue) submitContext(ctx context.Context, s Spec, committed func()) (_ 
 	catalog := q.environments
 	environmentRevision := q.environmentRevision
 	replay := s.SubmissionKey != "" && q.s.Submissions[submissionDigest(s.Project, s.SubmissionKey)] != nil
-	if !replay {
-		if err := q.authorizeScopedFiles(ctx, files); err != nil {
-			unlockRequest()
-			return nil, err
-		}
-	}
 	if len(files) > 0 && !replay && ready && q.submitVerificationSlot == nil {
 		q.submitVerificationSlot = make(chan struct{}, 1)
 	}
@@ -1206,9 +1203,6 @@ func (q *Queue) submitContext(ctx context.Context, s Spec, committed func()) (_ 
 			out = *existing
 			out.SubmissionReused = true
 			return nil
-		}
-		if err := q.authorizeScopedFiles(ctx, files); err != nil {
-			return err
 		}
 		if s.StartBy != nil && s.StartBy.Before(q.clock.Now()) {
 			return rejectFieldRule("job_deadline_invalid", errors.New("start_by is already past"))

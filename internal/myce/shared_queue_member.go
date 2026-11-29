@@ -65,6 +65,12 @@ type sharedQueueMember struct {
 	timeout   time.Duration
 	closeIdle func()
 
+	// One bounded read-only turn lookup for a candidate arriving on a follower.
+	// It uses its own pool and never queues ahead of coordinator or worker RPCs.
+	scopedRouting            *sql.DB
+	scopedRouteSlot          chan struct{}
+	credentialFormatVerified bool // Member loop only.
+
 	spool *uploadSpool // Owned by the member across all coordinator turns.
 	// tus upload locks, in memory and also held across this member's turns
 	// (#2152). tusd's file lock needs hard links that keep one identity,
@@ -199,7 +205,10 @@ func OpenSharedQueueMember(ctx context.Context, cfg SharedQueueMemberConfig) (*S
 		lock.Close()
 		return nil, err
 	}
+	scopedRouting := sql.OpenDB(authority.connector)
+	scopedRouting.SetMaxOpenConns(1)
 	m := &sharedQueueMember{
+		scopedRouting: scopedRouting, scopedRouteSlot: make(chan struct{}, 1),
 		cfg: cfg, authority: authority, replica: replica, lock: lock, owner: ID(), uploads: memorylocker.New(),
 		endpoint: strings.TrimRight(cfg.Endpoint, "/"), timeout: authorityTimeout, closeIdle: closeIdle,
 	}
@@ -225,7 +234,7 @@ func (m *sharedQueueMember) Close() error {
 	if m.spool != nil {
 		_ = m.spool.lock.Close()
 	}
-	return errors.Join(m.replica.Close(), m.authority.db.Close(), m.lock.Close())
+	return errors.Join(m.replica.Close(), m.scopedRouting.Close(), m.authority.db.Close(), m.lock.Close())
 }
 
 func (m *sharedQueueMember) bindReplica(ctx context.Context) error {
@@ -346,6 +355,12 @@ func (m *sharedQueueMember) pull(ctx context.Context, t sharedQueueTurn) error {
 			m.readCursor()
 			return err
 		}
+	}
+	if t.credentialFormatAt > 0 && !m.credentialFormatVerified {
+		if err := requireScopedCredentialFormat(ctx, m.replica); err != nil {
+			return err
+		}
+		m.credentialFormatVerified = true
 	}
 	return nil
 }
@@ -652,24 +667,34 @@ func sharedWorkerControl(path string) (proposal, mutation bool) {
 
 func (m *sharedQueueMember) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	owner := fleetQueueAuthorized(r, m.cfg.Token)
-	if !owner {
-		if _, scoped := scopedBearer(r); !scoped {
+	var turn sharedQueueTurn
+	var err error
+	if owner {
+		if r.Method == http.MethodGet && r.URL.Path == sharedReplicaPath {
+			m.serveReplica(w, r)
+			return
+		}
+		closeCancelledConnection(w, r)
+		turn, err = m.current(r.Context())
+	} else {
+		w.Header().Set("Cache-Control", "no-store")
+		token, scoped := scopedBearer(r)
+		if !scoped {
 			respond(w, nil, queueAuthenticationRequired())
 			return
 		}
-		// Only the coordinator's committed credential store authorizes
-		// scoped requests. Member-only routes always require the owner.
 		if r.URL.Path == sharedReplicaPath || r.URL.Path == sharedTurnPath {
 			respond(w, nil, queueScopeForbidden())
 			return
 		}
+		closeCancelledConnection(w, r)
+		turn, err = m.scopedTurn(r.Context(), token)
+		var refusal *HTTPError
+		if errors.As(err, &refusal) {
+			respond(w, nil, refusal)
+			return
+		}
 	}
-	if r.Method == http.MethodGet && r.URL.Path == sharedReplicaPath {
-		m.serveReplica(w, r)
-		return
-	}
-	closeCancelledConnection(w, r)
-	turn, err := m.current(r.Context())
 	if err != nil || !turn.ready {
 		reason := "turn_not_ready"
 		if r.Context().Err() != nil {
@@ -752,6 +777,33 @@ func (m *sharedQueueMember) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	l.api.ServeHTTP(w, r)
+}
+
+func (m *sharedQueueMember) scopedTurn(ctx context.Context, token string) (sharedQueueTurn, error) {
+	m.mu.Lock()
+	leader := m.leader
+	m.mu.Unlock()
+	if leader != nil && !leader.writer.disabled.Load() {
+		scope := leader.queue.scopedCredentials.authenticate(token)
+		if scope == nil {
+			return sharedQueueTurn{}, queueAuthenticationRequired()
+		}
+		select {
+		case <-scope.revoked:
+			return sharedQueueTurn{}, queueAuthenticationRequired()
+		default:
+			return m.current(ctx)
+		}
+	}
+	select {
+	case m.scopedRouteSlot <- struct{}{}:
+		defer func() { <-m.scopedRouteSlot }()
+	default:
+		return sharedQueueTurn{}, queueStoppingBecause("scoped_routing_busy")
+	}
+	call, cancel := context.WithTimeout(ctx, m.timeout)
+	defer cancel()
+	return currentSharedQueueTurn(call, m.scopedRouting)
 }
 
 func (m *sharedQueueMember) forward(w http.ResponseWriter, r *http.Request, turn sharedQueueTurn) {

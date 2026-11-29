@@ -1993,7 +1993,10 @@ Do this before taking the original host down for maintenance.
    to the single queue, use [Roll back](#roll-back).
 
 Before issuing project-scoped credentials on a shared queue, update every
-member to a release that recognizes the credential replication records.
+member to a release that recognizes the credential replication format. The
+first issuance activates that format permanently for the shared authority,
+including when every credential has been revoked. Older members cannot
+rebuild from a snapshot in the new format or take the coordinator turn.
 If reverting to an older release after issuance, use the current binary to
 restore the single-queue database via the rollback below. Older binaries
 can open that database and leave the credential rows intact. Scoped clients

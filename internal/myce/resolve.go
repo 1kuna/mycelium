@@ -77,6 +77,9 @@ func (q *Queue) Resolve(req ResolveRequest) (ResolveReport, error) {
 }
 
 func (q *Queue) ResolveContext(ctx context.Context, req ResolveRequest) (ResolveReport, error) {
+	if err := authorizeScopedSpec(ctx, req.Spec); err != nil {
+		return ResolveReport{}, err
+	}
 	if req.RequirementReasons == nil {
 		req.RequirementReasons = req.Spec.RequirementReasons
 	}

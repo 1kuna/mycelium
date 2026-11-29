@@ -944,7 +944,7 @@ entries:
                                       text=True, timeout=15, env=authority)
 
             issue = cli(["credential", "issue", "--project", "alpha",
-                         "--capabilities", "read,control,submit", "--out", str(path)], owner)
+                         "--capabilities", "read,control", "--out", str(path)], owner)
             self.assertEqual(issue.returncode, 0, "credential issuance failed")
             self.assertEqual(path.stat().st_mode & 0o777, 0o600)
             token = path.read_text().strip()
@@ -957,7 +957,11 @@ entries:
             with patch.dict(os.environ, service, clear=True):
                 scoped = Client(poll_interval=0.05)
             command = [sys.executable, "-c", "print('never')"]
-            own = scoped.submit(self.spec(command, project="alpha", allowed_machines=["absent"]))
+            own_spec = self.spec(command, project="alpha", allowed_machines=["absent"])
+            with self.assertRaises(APIError) as caught:
+                scoped.submit(own_spec)
+            self.assertEqual(caught.exception.status, 403)
+            own = self.client.submit(own_spec)
             other = self.client.submit(self.spec(command, project="bravo", allowed_machines=["absent"]))
             self.addCleanup(self.client.cancel, other["id"])
             status = cli(["status", "--json"], service)
@@ -966,13 +970,24 @@ entries:
             with self.assertRaises(APIError) as caught:
                 scoped.cancel(other["id"])
             self.assertEqual(caught.exception.status, 403)
+            pause = cli(["pause", own["id"], "--reason", "fixture hold"], service)
+            self.assertEqual(pause.returncode, 0, pause.stderr)
+            receipt_fields = {"id", "state", "pause_revision"}
+            paused = json.loads(pause.stdout)
+            self.assertEqual(set(paused), receipt_fields)
+            self.assertEqual(paused["state"], "paused")
+            resume = cli(["resume", own["id"]], service)
+            self.assertEqual(resume.returncode, 0, resume.stderr)
+            resumed = json.loads(resume.stdout)
+            self.assertEqual(set(resumed), receipt_fields)
+            self.assertEqual(resumed["state"], "queued")
             result = cli(["cancel", "--wait", own["id"]], service)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(scoped.wait(own["id"], timeout=5)["state"], "cancelled")
             seed = home / "input"
             seed.write_bytes(b"project-owned input")
             ref = self.client.upload_file(seed, project="alpha")
-            output = scoped.submit(self.spec(
+            output = self.client.submit(self.spec(
                 [sys.executable, "-c", "open('empty.txt', 'w').close()"],
                 project="alpha", files={"input": ref}, outputs={"empty.txt": "results"}))
             finished = scoped.wait(output["id"], timeout=15)

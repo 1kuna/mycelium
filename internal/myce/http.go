@@ -98,13 +98,9 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 		report, err := a.Queue.Portability(request, r.Context())
 		respondOperation(w, report, err, "portability_invalid")
 	})
-	mux.HandleScopedFunc("POST /api/resolve", queueSubmit, func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("POST /api/resolve", func(w http.ResponseWriter, r *http.Request) {
 		var request ResolveRequest
 		if !decode(w, r, &request) {
-			return
-		}
-		if err := a.Queue.authorizeScopedResolve(r.Context(), request); err != nil {
-			respond(w, nil, err)
 			return
 		}
 		report, err := a.Queue.ResolveContext(r.Context(), request)
@@ -345,16 +341,12 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 		page, err := a.Queue.JobLedger(r.PathValue("id"), values[0], values[1], values[2], r.Context())
 		respondOperation(w, page, err, "job_ledger_unavailable")
 	})
-	mux.HandleScopedFunc("POST /api/jobs", queueSubmit, func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("POST /api/jobs", func(w http.ResponseWriter, r *http.Request) {
 		var request struct {
 			Spec
 			SubmissionKey json.RawMessage `json:"submission_key"`
 		}
 		if !decode(w, r, &request) {
-			return
-		}
-		if err := authorizeScopedSpec(r.Context(), request.Spec); err != nil {
-			respond(w, nil, err)
 			return
 		}
 		if request.SubmissionKey != nil {
@@ -385,7 +377,7 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 			}
 		}
 		j, err := a.Queue.PauseJob(r.PathValue("id"), request, r.Context())
-		respondOperation(w, j, err, "job_pause_invalid")
+		respondJobControl(w, r, j, err, "job_pause_invalid")
 	})
 	a.handleScopedJob(mux, "POST /api/jobs/{id}/resume", queueControl, func(w http.ResponseWriter, r *http.Request) {
 		var request ResumeJobRequest
@@ -393,7 +385,7 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 			return
 		}
 		j, err := a.Queue.ResumeJob(r.PathValue("id"), request.IfRevision, r.Context())
-		respondOperation(w, j, err, "job_resume_invalid")
+		respondJobControl(w, r, j, err, "job_resume_invalid")
 	})
 	a.handleScopedJob(mux, "POST /api/jobs/{id}/control/pause", queueControl, func(w http.ResponseWriter, r *http.Request) {
 		var request FencedPauseRequest
@@ -405,7 +397,7 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 			return
 		}
 		j, err := a.Queue.FencedPause(r.Context(), r.PathValue("id"), request)
-		respondOperation(w, j, err, "job_pause_invalid")
+		respondJobControl(w, r, j, err, "job_pause_invalid")
 	})
 	a.handleScopedJob(mux, "POST /api/jobs/{id}/control/resume", queueControl, func(w http.ResponseWriter, r *http.Request) {
 		var request FencedResumeRequest
@@ -413,7 +405,7 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 			return
 		}
 		j, err := a.Queue.FencedResume(r.Context(), r.PathValue("id"), request)
-		respondOperation(w, j, err, "job_resume_invalid")
+		respondJobControl(w, r, j, err, "job_resume_invalid")
 	})
 	mux.HandleFunc("POST /api/jobs/resize", func(w http.ResponseWriter, r *http.Request) {
 		var request ResizeJobsRequest
@@ -618,6 +610,9 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 		var authErr error
 		r, authErr = a.authenticateQueueRequest(r, mux.scoped[r.Pattern])
 		if authErr != nil {
+			if _, scoped := scopedBearer(r); scoped {
+				w.Header().Set("Cache-Control", "no-store")
+			}
 			if r.URL.Path == "/" && requestScope(r.Context()) == nil {
 				w.Header().Set("WWW-Authenticate", `Basic realm="Mycelium", charset="UTF-8"`)
 			}
@@ -625,8 +620,10 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 			respond(w, nil, authErr)
 			return
 		}
-		if requestScope(r.Context()) != nil {
-			w.Header().Set("Cache-Control", "no-store")
+		if scope := requestScope(r.Context()); scope != nil {
+			var finish func()
+			w, r, finish = fenceScopedResponse(w, r, scope)
+			defer finish()
 		}
 		if workerProtocolEndpoint(r.URL.Path) && (r.Method == http.MethodPost || r.Method == http.MethodGet) && r.Header.Get("X-Myce-Start-Gate") != startGateProtocol {
 			w.Header().Set("Content-Type", "application/json")

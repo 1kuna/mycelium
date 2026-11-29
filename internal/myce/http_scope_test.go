@@ -52,7 +52,7 @@ func TestScopedQueueCredentialsRouteInventory(t *testing.T) {
 	server := httptest.NewServer(handler)
 	t.Cleanup(server.Close)
 	owner := Client{URL: server.URL, Token: api.Token}
-	all, _ := issueTestCredential(t, owner, "alpha", "read", "control", "submit", "file-custody")
+	all, _ := issueTestCredential(t, owner, "alpha", "read", "control", "file-custody")
 
 	// New routes are owner-only by default. Every intentional exception must
 	// appear here so a route addition cannot silently expand delegated access.
@@ -64,7 +64,6 @@ func TestScopedQueueCredentialsRouteInventory(t *testing.T) {
 		"POST /api/jobs/control/cancel-by-key": queueControl,
 		"POST /api/jobs/{id}/pause":            queueControl, "POST /api/jobs/{id}/resume": queueControl,
 		"POST /api/jobs/{id}/control/pause": queueControl, "POST /api/jobs/{id}/control/resume": queueControl,
-		"POST /api/jobs": queueSubmit, "POST /api/resolve": queueSubmit, "GET /api/files/config": queueSubmit,
 		"GET /api/files/blobs/{hash}": queueRead, "GET /api/files/blobs/{hash}/metadata": queueRead,
 		"POST /api/files/pins": queueFileCustody, "GET /api/files/pins/{pin}": queueRead,
 		"DELETE /api/files/pins/{pin}": queueFileCustody,
@@ -138,7 +137,6 @@ func TestScopedQueueCredentialsProjectAndCapabilities(t *testing.T) {
 	ctx := t.Context()
 	read, _ := issueTestCredential(t, owner, "alpha", "read")
 	control, controlID := issueTestCredential(t, owner, "alpha", "control")
-	submitter, _ := issueTestCredential(t, owner, "alpha", "submit")
 	a := spec("experiment")
 	a.Project = "alpha"
 	b := spec("experiment")
@@ -177,16 +175,16 @@ func TestScopedQueueCredentialsProjectAndCapabilities(t *testing.T) {
 	for _, route := range []string{"/pause", "/resume", "/control/pause", "/control/resume", "/cancel"} {
 		requireScopeStatus(t, control.Call(ctx, http.MethodPost, foreignPath+route, struct{}{}, nil), http.StatusForbidden)
 	}
-	var paused Job
-	if err := control.Call(ctx, http.MethodPost, jobPath+"/pause", PauseJobRequest{Reason: "test hold"}, &paused); err != nil || paused.Pause == nil {
+	var paused JobControlReceipt
+	if err := control.Call(ctx, http.MethodPost, jobPath+"/pause", PauseJobRequest{Reason: "test hold"}, &paused); err != nil || paused.State != "paused" || paused.PauseRevision == 0 {
 		t.Fatalf("own pause did not succeed: %v", err)
 	}
 	if err := control.Call(ctx, http.MethodPost, jobPath+"/resume", ResumeJobRequest{IfRevision: paused.PauseRevision}, nil); err != nil {
 		t.Fatal(err)
 	}
-	var fenced Job
+	var fenced JobControlReceipt
 	attempt := 0
-	if err := control.Call(ctx, http.MethodPost, jobPath+"/control/pause", FencedPauseRequest{Project: a.Project, Reason: "test hold", IfAttempt: &attempt, ControlGeneration: 1}, &fenced); err != nil || fenced.Pause == nil {
+	if err := control.Call(ctx, http.MethodPost, jobPath+"/control/pause", FencedPauseRequest{Project: a.Project, Reason: "test hold", IfAttempt: &attempt, ControlGeneration: 1}, &fenced); err != nil || fenced.State != "paused" || fenced.Control == nil {
 		t.Fatalf("own fenced pause did not succeed: %v", err)
 	}
 	revision := fenced.PauseRevision
@@ -207,19 +205,19 @@ func TestScopedQueueCredentialsProjectAndCapabilities(t *testing.T) {
 	if other, err := owner.GetJob(ctx, second.ID); err != nil || other.State == "cancelled" {
 		t.Fatalf("owner could not read untouched foreign job: %v", err)
 	}
-	requireScopeStatus(t, submitter.Call(ctx, http.MethodPost, "/api/jobs", b, nil), http.StatusForbidden)
-	requireScopeStatus(t, submitter.Call(ctx, http.MethodPost, "/api/resolve", ResolveRequest{Spec: b}, nil), http.StatusForbidden)
-	requireScopeStatus(t, submitter.Call(ctx, http.MethodPost, "/api/resolve", ResolveRequest{Spec: a, InspectNAS: true}, nil), http.StatusForbidden)
-	if err := submitter.Call(ctx, http.MethodGet, "/api/files/config", nil, nil); err != nil {
+	for _, capability := range [][]string{{"submit"}, {"read", "submit"}} {
+		releaseCode(t, owner.Call(ctx, http.MethodPost, "/api/credentials", QueueCredentialRequest{"alpha", capability}, nil), "credential_scope_invalid")
+	}
+	for _, caller := range []Client{read, control} {
+		requireScopeStatus(t, caller.Call(ctx, http.MethodPost, "/api/jobs", a, nil), http.StatusForbidden)
+		requireScopeStatus(t, caller.Call(ctx, http.MethodPost, "/api/resolve", ResolveRequest{Spec: a}, nil), http.StatusForbidden)
+	}
+	if err := owner.Call(ctx, http.MethodPost, "/api/resolve", ResolveRequest{Spec: a}, nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := submitter.Call(ctx, http.MethodPost, "/api/resolve", ResolveRequest{Spec: a}, nil); err != nil {
+	if err := owner.Call(ctx, http.MethodPost, "/api/jobs", a, nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := submitter.Call(ctx, http.MethodPost, "/api/jobs", a, nil); err != nil {
-		t.Fatal(err)
-	}
-	requireScopeStatus(t, submitter.Call(ctx, http.MethodPost, jobPath+"/cancel", nil, nil), http.StatusForbidden)
 	if err := owner.Call(ctx, http.MethodDelete, "/api/credentials/"+controlID, nil, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -229,10 +227,10 @@ func TestScopedQueueCredentialsProjectAndCapabilities(t *testing.T) {
 func TestScopedQueueCredentialsRetryPinAndFileCustody(t *testing.T) {
 	q, clock, owner, source, input, output := retryPinFixture(t)
 	ctx := t.Context()
-	c, _ := issueTestCredential(t, owner, "owner", "read", "submit", "file-custody")
+	c, _ := issueTestCredential(t, owner, "owner", "read", "file-custody")
 	read, _ := issueTestCredential(t, owner, "owner", "read")
-	submitter, _ := issueTestCredential(t, owner, "owner", "submit")
-	foreign, _ := issueTestCredential(t, owner, "foreign", "read", "file-custody", "submit")
+	custodian, _ := issueTestCredential(t, owner, "owner", "file-custody")
+	foreign, _ := issueTestCredential(t, owner, "foreign", "read", "file-custody")
 	request := FileRetryPinRequest{Project: "owner", Key: "scoped-retry", ExpiresAt: clock.Now().Add(time.Hour), Sources: map[string][]FileRef{source.ID: {input, output}}}
 	requireScopeStatus(t, read.Call(ctx, http.MethodPost, "/api/files/pins", request, nil), http.StatusForbidden)
 	requireScopeStatus(t, foreign.Call(ctx, http.MethodPost, "/api/files/pins", request, nil), http.StatusForbidden)
@@ -241,7 +239,7 @@ func TestScopedQueueCredentialsRetryPinAndFileCustody(t *testing.T) {
 		t.Fatal(err)
 	}
 	path := "/api/files/pins/" + pin.ID
-	requireScopeStatus(t, submitter.Call(ctx, http.MethodGet, path+"?project=owner", nil, nil), http.StatusForbidden)
+	requireScopeStatus(t, custodian.Call(ctx, http.MethodGet, path+"?project=owner", nil, nil), http.StatusForbidden)
 	requireScopeStatus(t, foreign.Call(ctx, http.MethodGet, path+"?project=owner", nil, nil), http.StatusForbidden)
 	requireScopeStatus(t, foreign.Call(ctx, http.MethodDelete, path+"?project=owner", nil, nil), http.StatusForbidden)
 	requireScopeStatus(t, read.Call(ctx, http.MethodDelete, path+"?project=owner", nil, nil), http.StatusForbidden)
@@ -293,13 +291,14 @@ func TestScopedQueueCredentialsRetryPinAndFileCustody(t *testing.T) {
 		if endpoint == "/api/resolve" {
 			body = ResolveRequest{Spec: retry}
 		}
-		releaseCode(t, foreign.Call(ctx, http.MethodPost, endpoint, body, nil), "retry_pin_unavailable")
+		requireScopeStatus(t, c.Call(ctx, http.MethodPost, endpoint, body, nil), http.StatusForbidden)
+		releaseCode(t, owner.Call(ctx, http.MethodPost, endpoint, body, nil), "retry_pin_unavailable")
 	}
 	retry.Project, retry.Files = "owner", FileManifest{"request.json": input}
-	if err := c.Call(ctx, http.MethodPost, "/api/resolve", ResolveRequest{Spec: retry}, nil); err != nil {
+	if err := owner.Call(ctx, http.MethodPost, "/api/resolve", ResolveRequest{Spec: retry}, nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := c.Call(ctx, http.MethodPost, "/api/jobs", retry, nil); err != nil {
+	if err := owner.Call(ctx, http.MethodPost, "/api/jobs", retry, nil); err != nil {
 		t.Fatal(err)
 	}
 	request.Key = "release-scoped-pin"

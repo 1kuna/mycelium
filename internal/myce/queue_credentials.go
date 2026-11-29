@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
@@ -19,14 +20,30 @@ const (
 
 const scopedCredentialsSchema = `CREATE TABLE IF NOT EXISTS scoped_credentials (
 	id TEXT PRIMARY KEY, digest BLOB NOT NULL UNIQUE, project TEXT NOT NULL, capabilities INTEGER NOT NULL
-)`
+);
+CREATE TABLE IF NOT EXISTS scoped_credential_format (id INTEGER PRIMARY KEY CHECK(id=1))`
+
+var errScopedCredentialFormat = errors.New("shared queue copy lacks the committed credential format")
+
+func requireScopedCredentialFormat(ctx context.Context, reader interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}) error {
+	var exists bool
+	if err := reader.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM scoped_credential_format WHERE id=1)").Scan(&exists); err != nil {
+		return err
+	}
+	if !exists {
+		return errScopedCredentialFormat
+	}
+	return nil
+}
 
 type queueCapability uint8
 
 const (
 	queueRead queueCapability = 1 << iota
 	queueControl
-	queueSubmit
+	queueSubmit // Former wire bit. Issuance and route selection never grant it.
 	queueFileCustody
 	queueAnyCapability // Authenticated transport liveness only.
 )
@@ -74,7 +91,8 @@ func ValidQueueCredentialID(id string) bool {
 }
 
 func (s *scopedCredentialStore) load(q *Queue) error {
-	rows, err := q.db.Query("SELECT id,digest,project,capabilities FROM scoped_credentials")
+	rows, err := q.db.Query(`SELECT id,digest,project,capabilities FROM scoped_credentials
+		WHERE EXISTS(SELECT 1 FROM scoped_credential_format WHERE id=1)`)
 	if err != nil {
 		return err
 	}
@@ -94,6 +112,14 @@ func (s *scopedCredentialStore) load(q *Queue) error {
 	return rows.Err()
 }
 
+func (s *scopedCredentialStore) authenticate(token string) *scopedCredential {
+	value, found := s.byDigest.Load(sha256.Sum256([]byte(token)))
+	if !found {
+		return nil
+	}
+	return value.(*scopedCredential)
+}
+
 func (s *scopedCredentialStore) publish(id string, digest [sha256.Size]byte, credential *scopedCredential) {
 	if s.byID == nil {
 		s.byID = make(map[string][sha256.Size]byte)
@@ -103,7 +129,7 @@ func (s *scopedCredentialStore) publish(id string, digest [sha256.Size]byte, cre
 }
 
 func (q *Queue) issueScopedCredential(ctx context.Context, request QueueCredentialRequest) (QueueCredentialIssue, error) {
-	invalid := &HTTPError{Status: http.StatusBadRequest, Code: "credential_scope_invalid", Message: "a project and one or more of read, control, submit, file-custody are required"}
+	invalid := &HTTPError{Status: http.StatusBadRequest, Code: "credential_scope_invalid", Message: "a project and one or more of read, control, file-custody are required"}
 	if !validFileProject(request.Project) || validateProjectIdentifier(request.Project) != nil {
 		return QueueCredentialIssue{}, invalid
 	}
@@ -114,8 +140,6 @@ func (q *Queue) issueScopedCredential(ctx context.Context, request QueueCredenti
 			grants |= queueRead
 		case "control":
 			grants |= queueControl
-		case "submit":
-			grants |= queueSubmit
 		case "file-custody":
 			grants |= queueFileCustody
 		default:
@@ -136,6 +160,8 @@ func (q *Queue) issueScopedCredential(ctx context.Context, request QueueCredenti
 	}
 	defer q.mu.Unlock()
 	var batch queueWriteBatch
+	batch.add("DELETE FROM scoped_credentials WHERE NOT EXISTS(SELECT 1 FROM scoped_credential_format WHERE id=1)")
+	batch.add("INSERT INTO scoped_credential_format(id) VALUES(1) ON CONFLICT DO NOTHING")
 	batch.add("INSERT INTO scoped_credentials(id,digest,project,capabilities) VALUES(?,?,?,?)", out.ID, digest[:], request.Project, grants)
 	if err := q.applyQueueWrite(ctx, &batch, nil, nil, queueWriteDetached); err != nil {
 		return QueueCredentialIssue{}, err
@@ -159,8 +185,9 @@ func (q *Queue) revokeScopedCredential(ctx context.Context, id string) error {
 	if err := q.applyQueueWrite(ctx, &batch, nil, nil, queueWriteDetached); err != nil {
 		return err
 	}
-	value, _ := s.byDigest.LoadAndDelete(digest)
+	value, _ := s.byDigest.Load(digest)
 	close(value.(*scopedCredential).revoked)
+	s.byDigest.Delete(digest)
 	delete(s.byID, id)
 	return nil
 }
