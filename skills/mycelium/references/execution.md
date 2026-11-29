@@ -7,32 +7,24 @@ isolation, see [submit](submit.md).
 
 ## Checkpoints
 
-Make work checkpointable or otherwise resumable. When higher-priority work
-needs its memory, Mycelium can stop and requeue the attempt. Work that cannot
-resume starts from scratch.
+Make a plain command resumable with
+`advanced: {resumable: true, checkpoint: local_files}`. Use Python
+`Checkpoint().load_files()` at startup to open the restored generation.
+Write a complete save inside `with checkpoint.save_files(expected_bytes=N) as path:`.
+Point your framework at that path for binary or multi-file state. For JSON state
+use `save(value)` and `load()`.
 
-For a resumable plain command with one self-contained JSON save of at most
-1 MiB, use `advanced: {resumable: true, checkpoint: local_first}`. With the
-current Python `mycelium.Checkpoint`, call `save(value)` with the default name.
-It saves atomically under the worker's local `MYCE_CHECKPOINT_DIR` and returns
-after the queue accepts the generation. A compatible worker can resume that
-generation while the NAS mirror is pending. Check `checkpoint_mirrors` for
-verified delivery if NAS durability is required. Keep the job and key through
-storage holds. A prolonged outage can consume queue storage and backpressure
-later saves. See the [local-first checkpoint contract](https://github.com/1kuna/mycelium/blob/main/docs/files.md#local-first-checkpoints-1600).
-
-Save periodically, reopen the last verified generation at startup and handle
-TERM within the stop grace. Python `StopSignal` implements the signal pattern.
-Keep saving children alive until they finish and keep checkpoint files outside
-the output tree. Binary, named and multi-file checkpoints still use the
-configured [checkpoint policy](https://github.com/1kuna/mycelium/blob/main/docs/files.md#resumable-jobs),
-whose writes can depend on NAS availability. Status comes from the running
-worker. The atomic-save rules, retention and cross-target resume are in
-[submit: inputs, checkpoints and pieces](submit.md#inputs-checkpoints-and-pieces).
+Save periodically and use `StopSignal` to save and exit on TERM. Close all
+saving children before leaving the save block. The block writes locally.
+Mycelium verifies and transfers the save after publication, and moves it to a
+compatible worker on resume. Job `progress` counts durable generations. On a
+NAS-backed queue, pending mirrors keep the previous generation as the resume
+point. The next save waits for durable acceptance. Keep the job and key through
+storage holds. See the [file checkpoint contract](https://github.com/1kuna/mycelium/blob/main/docs/files.md#local-file-checkpoint-generations).
 
 During a worker NAS outage, compatible production, deadline, experiment and
-test jobs can still run. Queue-backed inputs and explicit `local_first`
-checkpoints can use the queue file store. A `storage_root` hold names the
+test jobs can still run. Workers transfer file generations through the queue.
+A `storage_root` hold names the
 unavailable role. During the outage, work that needs an unverified model
 source also waits with `storage_root` for the model role. Ephemeral staging
 uses the declared NAS source even when an ordinary shared-input cache holds a

@@ -192,6 +192,28 @@ engines. The dev server exposes `dev-model` through its fake engine.
 
 ## Resumable commands
 
+Set `advanced: {resumable: true, checkpoint: local_files}` on the job. For
+binary and multi-file saves, open the restored generation with `load_files()`
+and write the next generation inside a save block.
+
+```python
+from mycelium import Checkpoint
+
+checkpoint = Checkpoint()
+restored = checkpoint.load_files()
+if restored is not None:
+    restore_training_state(restored)
+
+with checkpoint.save_files(expected_bytes=estimated_checkpoint_bytes) as path:
+    save_training_state(path)
+```
+
+Close the files before leaving the block. It syncs and publishes the
+generation on worker disk. Mycelium transfers it to durable storage in the
+background. The next save waits for that transfer to finish.
+
+Use `save(value)` and `load(default)` for JSON state.
+
 ```python
 from mycelium import Checkpoint, StopSignal
 
@@ -205,22 +227,10 @@ with StopSignal() as stop:
     checkpoint.save(step)  # final save before exit
 ```
 
-The helper uses the worker's current attempt directory. Workers copy the highest-generation
-previous attempt's saves there. `save(value, name="checkpoint.json")` writes one
-JSON value to a unique same-directory `.tmp`, flushes and fsyncs it, atomically
-replaces the target, then fsyncs the directory except on positively identified
-Linux CIFS mounts, where directory fsync is a kernel no-op. Unknown mounts retain
-directory fsync; file fsync and atomic rename always remain. NAS/server durability
-and mount options still require qualification. `load(default=None)` selects the
-highest-generation complete `.json` (legacy files rank at zero; ties use the
-lexicographically greatest filename), ignoring temporary
-files. Do not mix unrelated JSON files into this directory. Invalid complete
-JSON fails loudly. I/O failures propagate: log and retry failed NAS saves in
-your command; do not claim progress was saved. Failed temp files remain for
-inspection. Periodic saves protect against abrupt loss; signals only help with
-planned pauses. `StopSignal` sets `requested` on SIGTERM/SIGINT and restores
-previous handlers on exit. Use it on the main thread and save outside the signal
-handler. See `docs/files.md` for NAS and retry requirements.
+`StopSignal` sets `requested` on SIGTERM/SIGINT and restores previous handlers
+on exit. Use it on the main thread and save outside the signal handler. See
+the [checkpoint contract](../../docs/files.md#local-file-checkpoint-generations)
+for durability, disk capacity and compatible targets.
 
 ## Tests (no GPU)
 

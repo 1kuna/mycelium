@@ -677,6 +677,54 @@ unsafe paths, overlapping/case-colliding names and changed snapshots are refused
 The initial manifest limit is 1024 files; JSON checkpoint metadata is at most
 1 MiB. Larger binary payloads can be referenced by that metadata.
 
+## Local file checkpoint generations
+
+For a resumable plain command, set `advanced: {resumable: true, checkpoint: local_files}`
+and use `mycelium.Checkpoint` with the worker-local `MYCE_CHECKPOINT_DIR`:
+
+```python
+from mycelium import Checkpoint
+
+checkpoint = Checkpoint()
+restored = checkpoint.load_files()
+if restored is not None:
+    restore_training_state(restored)
+
+with checkpoint.save_files(expected_bytes=estimated_checkpoint_bytes) as folder:
+    save_training_state(folder)
+```
+
+The framework writes its own file formats and closes every file before
+leaving the block. The block syncs and marks a complete generation on local
+disk. It returns before transfer completes. A subsequent save waits for the
+previous generation's durable acknowledgement. Size the estimate for the
+whole save. The helper checks that it fits above the worker disk floor (MY-58)
+and checks remaining headroom again before publication. Mycelium retires the
+previous local generation after the new one is durable. Worker cleanup can
+reclaim superseded, released folders that contain only an accepted generation.
+Work outside the helper's save block is subject to ordinary worker disk controls.
+
+Mycelium hashes and checks sizes, then stages files through resumable queue
+transport. A NAS-backed queue mirrors the checked byte stream and records a
+receipt after syncing it. An interrupted mirror continues from the last synced
+offset. A queue without a NAS keeps the generation in its file store. The
+resume floor advances only when the durable copy is complete and the execution
+fence still holds. A compatible worker restores the newest accepted generation
+before the command starts, with the same [resume compatibility rules](#resumable-jobs).
+The running worker's `local_checkpoint_generation` can be ahead of durable
+`progress`. Check `checkpoint_mirrors` for delivery status when a NAS is configured.
+
+The payload contract is `MYCE_CHECKPOINT_PROTOCOL=checkpoint-local-files-v1`.
+A custom writer syncs regular files inside `generation-N/`, then publishes
+`generation.json` atomically with protocol `checkpoint-local-files-v1`, the
+positive increasing `myce_checkpoint.generation`, and
+`myce_checkpoint.files` mapping paths relative to `MYCE_CHECKPOINT_DIR` to
+`{"sha256":"…","size_bytes":123}`. The manifest is capped at 1 MiB. Files
+can be binary and have nested paths. Keep the directory and manifest immutable
+until `.myce-accepted.json` matches the exact protocol, generation and marker
+identity. Only then begin the next save. Keep checkpoint directories outside the
+output tree and save on TERM within the stop grace.
+
 ## Local-first checkpoints (#1600)
 
 Opt in explicitly on an individual resumable plain command:

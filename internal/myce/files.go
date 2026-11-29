@@ -958,6 +958,8 @@ func (a API) registerFiles(mux *requestMux) {
 		a.Queue.files.serveBlob(w, r, true)
 	})
 	mux.HandleFunc("POST /api/files/checkpoint", a.checkpointHandler)
+	mux.HandleFunc("POST /api/files/checkpoint/status", a.checkpointGenerationStatus)
+	mux.HandleFunc("GET /api/files/checkpoint/resume/{hash}", a.checkpointGenerationDownload)
 }
 
 // File transfers have no whole-request deadline. Each direction learns its
@@ -1896,6 +1898,10 @@ func (c Client) uploadOffset(ctx context.Context, endpoint string, size int64) (
 }
 
 func (c Client) DownloadFile(ctx context.Context, ref FileRef, dest string) (stageErr error) {
+	return c.downloadFile(ctx, ref, dest, "/api/files/blobs/"+ref.SHA256)
+}
+
+func (c Client) downloadFile(ctx context.Context, ref FileRef, dest, endpoint string) (stageErr error) {
 	traceSharedFile(ctx, ref)
 	defer func() { stageErr = tracedSharedError(ctx, stageErr) }()
 	traceSharedInput(ctx, "prepare", "cache")
@@ -1935,12 +1941,7 @@ func (c Client) DownloadFile(ctx context.Context, ref FileRef, dest string) (sta
 	if offset > ref.SizeBytes {
 		return errors.New("file partial exceeds declared size")
 	}
-	if offset == ref.SizeBytes {
-		if ref.SizeBytes == 0 {
-			if err := c.HasFile(ctx, ref); err != nil {
-				return err
-			}
-		}
+	if offset == ref.SizeBytes && ref.SizeBytes != 0 {
 		traceSharedInput(ctx, "verify", "cache")
 		return verifyFile(ctx, dest, ref)
 	}
@@ -1950,7 +1951,7 @@ func (c Client) DownloadFile(ctx context.Context, ref FileRef, dest string) (sta
 	}
 	traceSharedInput(ctx, "headers", "store")
 	headersDone := stagingMeasure(ctx, stageBlobHeaders)
-	res, err := c.fileRequest(ctx, "GET", "/api/files/blobs/"+ref.SHA256, nil, headers, ref.SizeBytes)
+	res, err := c.fileRequest(ctx, "GET", endpoint, nil, headers, ref.SizeBytes)
 	headerErr := err
 	if headerErr == nil && res.StatusCode != 200 && res.StatusCode != 206 {
 		headerErr = &HTTPError{Status: res.StatusCode}

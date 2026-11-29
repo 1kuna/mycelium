@@ -1363,7 +1363,7 @@ func stale(err error) bool {
 // Checkpoint publication is a worker report too; GET event streams also bind
 // to the current worker protocol. Authentication always runs before this gate.
 func workerProtocolEndpoint(path string) bool {
-	return strings.HasPrefix(path, "/api/workers/") || path == "/api/files/checkpoint"
+	return strings.HasPrefix(path, "/api/workers/") || path == "/api/files/checkpoint" || path == "/api/files/checkpoint/status"
 }
 
 func respondOperation(w http.ResponseWriter, v any, err error, code string) {

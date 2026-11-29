@@ -111,8 +111,8 @@ Mycelium creates no work; agents keep it busy (MY-52).
 - Order work with `after:` and the right class. Pausing, local locks or
   holding back submissions hide work from the queue and leave machines idle.
 - Just submit. Give a size only as a hard minimum, with a reason.
-- Make long work resumable, so the queue can stop and move it cheaply
-  ([checkpoints](references/execution.md#checkpoints)).
+- Make long work resumable with the worker-local checkpoint helper, so the
+  queue can stop and move it ([checkpoints](references/execution.md#checkpoints)).
 
 ## Run a job
 

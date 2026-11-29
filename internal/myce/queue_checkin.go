@@ -97,6 +97,12 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 				if save, ok := j.FileCheckpoints[j.Attempt]; ok {
 					progress.durable = save.Generation
 				}
+				if j.Spec.localFiles() && j.ResumeFiles != nil {
+					progress.durable = max(progress.durable, j.ResumeFiles.Generation)
+					if j.Attempt == report.Attempt {
+						report.Progress = max(report.Progress, j.ResumeFiles.Generation)
+					}
+				}
 			} else if j != nil && (j.State == "queued" || j.State == "running" || j.State == "stopping") && j.Spec.Resumable && j.Attempt != report.Attempt && !knownBelowCheckpointFloor(j, report.Progress) {
 				// Only a known recoverable execution can open a resume decision.
 				// Ordinary or already rejected stale heartbeats do no share I/O.

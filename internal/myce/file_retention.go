@@ -581,11 +581,20 @@ func (q *Queue) visitDurableFileReferences(pendingOnly bool, releasing map[strin
 			})
 		}
 		checkpointsExpired := j.Spec.localFirst() && j.FilesExpired || legacyCheckpointsExpired
+		if j.Spec.localFiles() {
+			for _, mirror := range j.CheckpointMirrors {
+				if mirror.Delivery.State == "verified" {
+					add(fileReferenced|fileExpired, mirror.Checkpoint.Files)
+				}
+			}
+		}
 		if !checkpointsExpired {
 			for _, save := range j.FileCheckpoints {
-				keepFiles("checkpoint", save.Files)
+				if !j.Spec.localFiles() || verifiedFileGenerationMirror(j, save) == nil {
+					keepFiles("checkpoint", save.Files)
+				}
 			}
-			if j.ResumeFiles != nil {
+			if j.ResumeFiles != nil && (!j.Spec.localFiles() || verifiedFileGenerationMirror(j, *j.ResumeFiles) == nil) {
 				keepFiles("resume_checkpoint", j.ResumeFiles.Files)
 			}
 		}

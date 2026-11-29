@@ -733,7 +733,7 @@ func (q *Queue) checkpointReady(j *Job, m *Machine) bool {
 		return false
 	}
 	if j.Spec.localFirst() {
-		return contains(m.Capabilities, localFirstProtocol)
+		return contains(m.Capabilities, j.Spec.checkpointProtocol())
 	}
 	return !needsNASCheckpoint(j) || (!m.CheckpointUnavailable && (!m.nasFree() || j.FileTransport) && q.checkpointsAvailable())
 }
@@ -3170,10 +3170,15 @@ type attemptProgress struct {
 func (q *Queue) reconcileAttemptReport(m *Machine, report *AttemptReport, progress attemptProgress) AttemptDirective {
 	reply := AttemptDirective{Execution: Execution{ID: report.ID, Attempt: report.Attempt}, Session: report.Session}
 	j := q.touchJob(report.ID)
+	if j != nil && j.Spec.localFiles() && j.Attempt == report.Attempt {
+		// Mirror acceptance may commit after check-in snapshots file progress.
+		report.Progress = max(report.Progress, j.Progress)
+	}
 	if j != nil && j.Spec.localFirst() && j.Attempt == report.Attempt && j.Machine == m.ID && j.Session == report.Session && report.Session == m.Session {
 		j.LocalCheckpointGeneration = max(j.LocalCheckpointGeneration, report.LocalCheckpointGeneration)
 	}
 	if j != nil && (j.State == "queued" || j.State == "running" || j.State == "stopping") && !cancelled(j) &&
+		(!j.Spec.localFiles() || j.Attempt == report.Attempt) &&
 		!knownBelowCheckpointFloor(j, report.Progress) && (j.State == "queued" || j.Attempt != report.Attempt || j.Machine != m.ID || j.Session != m.Session) {
 		for _, copy := range j.Copies {
 			canRecover := q.machineRecoveryFits(m, j, copy)
@@ -3427,6 +3432,9 @@ func (q *Queue) assign(j *Job, m *Machine, scans ...*placementScan) Job {
 		}
 	}
 	j.Progress = 0
+	if j.Spec.localFiles() && j.ResumeFiles != nil {
+		j.Progress = j.ResumeFiles.Generation
+	}
 	j.YieldGeneration = 0
 	if y := j.ScarceHostYield; y != nil {
 		y.Destination, y.DestinationDevice, y.DestinationTarget = m.ID, m.Device, machineTarget(m)

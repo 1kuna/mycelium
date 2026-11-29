@@ -321,10 +321,14 @@ func visitJobFileManifests(j *Job, visit func(string, FileManifest)) {
 	visit("result", j.OutputRefs)
 	if j.Spec.localFirst() || j.Spec.warmPieces() {
 		for _, save := range j.FileCheckpoints {
-			visit("checkpoint", save.Files)
+			if !j.Spec.localFiles() || verifiedFileGenerationMirror(j, save) == nil {
+				visit("checkpoint", save.Files)
+			}
 		}
 		for _, m := range j.CheckpointMirrors {
-			visit("checkpoint_mirror", m.Checkpoint.Files)
+			if !j.Spec.localFiles() || m.Delivery.State != "verified" {
+				visit("checkpoint_mirror", m.Checkpoint.Files)
+			}
 		}
 	}
 	for _, a := range j.AttemptHistory {

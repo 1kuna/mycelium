@@ -913,7 +913,7 @@ func (w Worker) startContext(ctx context.Context, s *workerStore, j Job) (starte
 	env["MYCE_CHECKPOINT_NOTIFY"] = checkpointSignalFile(s.dir, j)
 	delete(env, "MYCE_CHECKPOINT_PROTOCOL")
 	if j.Spec.localFirst() {
-		env["MYCE_CHECKPOINT_PROTOCOL"] = localFirstProtocol
+		env["MYCE_CHECKPOINT_PROTOCOL"] = j.Spec.checkpointProtocol()
 	}
 	env["MYCE_PROGRESS_FILE"] = applicationProgressFile(s.dir, j)
 	if j.Spec.Program != nil {
