@@ -338,7 +338,7 @@ func serveUpgradeQueue(t *testing.T, ctx context.Context, root string, q *Queue)
 		if err := os.Rename(tmp, filepath.Join(root, "receipts.json")); err != nil {
 			t.Error(err)
 		}
-	}), ReadHeaderTimeout: 5 * time.Second}
+	}), ReadHeaderTimeout: 5 * time.Second, ConnContext: QueueConnectionContext}
 	address := os.Getenv("UPGRADE_LISTEN")
 	if address == "" {
 		address = "127.0.0.1:0"
@@ -355,8 +355,9 @@ func serveUpgradeQueue(t *testing.T, ctx context.Context, root string, q *Queue)
 	<-ctx.Done()
 	stop, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if err := server.Shutdown(stop); err != nil {
-		server.Close()
+	// Fence and cancel active polls before waiting for the HTTP server, as
+	// the installed queue does. HTTP shutdown alone waits for their timer.
+	if err := q.ShutdownServers(stop, server); err != nil {
 		t.Error(err)
 	}
 	if err := <-done; err != http.ErrServerClosed {
@@ -420,7 +421,10 @@ func upgradeWorker(t *testing.T, ctx context.Context, root string) {
 		w.Machine.ID = c.Name
 		w.Machine.HostID = c.HostID
 	}
-	if err := w.Run(ctx); err != nil {
+	// The supervisor sends SIGTERM, which the worker CLI treats as local
+	// restart. A graceful leave waits for an unavailable queue to reply.
+	w.Restart = ctx
+	if err := w.Run(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 }
