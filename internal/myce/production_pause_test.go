@@ -114,7 +114,7 @@ func TestProductionPauseFencesBackfill(t *testing.T) {
 			high := spec("production")
 			high.Needs.HostMemoryGB = 10.6
 			if dimension == "memory" {
-				high.Needs.MinHostMemoryGB = high.Needs.HostMemoryGB
+				high.Needs.HostMemoryGB, high.Needs.MinHostMemoryGB = 20, 20
 			}
 			if dimension == "cpu" {
 				low.Needs.CPUCores, low.Needs.MemoryGB = 7, 1
@@ -147,7 +147,12 @@ func TestProductionPauseFencesBackfill(t *testing.T) {
 				t.Fatal("protected holder not explained", holder)
 			}
 			later := cpuSpec(1, 1)
-			if dimension == "device" {
+			if dimension == "memory" {
+				// The 16 GiB holder leaves 8 GiB free now, but the
+				// 20 GiB demand leaves only 4 GiB for safe backfill.
+				later = cpuSpec(1, 6)
+				later.Needs.MinHostMemoryGB = 6
+			} else if dimension == "device" {
 				later = spec("experiment")
 				later.Needs.HostMemoryGB = 1
 			}
