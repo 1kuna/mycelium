@@ -290,16 +290,21 @@ a host has a head, jobs ranked behind it share one **backfill budget**:
 budget = capacity − keep − (held by attempts that never finish) − head's charge
 ```
 
-A job behind the head is admitted when it fits `room` now and the attempts
-admitted behind the head, including it, together hold no more than the
-budget. Loaded catalog engines count against the budget until they unload.
+A job behind the head is admitted when it fits `room` now and fits inside
+the budget after accounting for other backfill and loaded catalog engines.
+An exact active attempt admitted after the head queued can already be an
+unavoidable blocker, for example if the head was waiting for a device probe.
+When its original RAM charge plus the head's exceeds the host allowance,
+it counts with the releases the head waits for. The queue caps the surplus
+by the projected physical room after those releases. A backfill's current
+charge, including measured growth, still counts against the budget (#2384).
 
-The attempts that were running before the head arrived will finish, and
-everything admitted since fits inside the budget, so the head starts as soon
-as they do: a stream of small jobs cannot starve it (#787, #1717). Small jobs
-still use the memory the head can never use, including the surplus beside a
-GPU chain (#1966). The rule needs no duration estimates. It is conservative
-backfilling without the time dimension (Mu'alem and Feitelson, see Sources).
+Once those holders release, the backfill can fit beside the head. A stream
+of small jobs cannot use up its reservation (#787, #1717). This includes
+surplus beside a GPU chain (#1966). A job with an accepted duration can
+also use room when it is expected to finish before the head's estimated
+RAM release (#2186), using EASY backfill (Mu'alem and Feitelson, see Sources).
+An exclusive RAM attempt still needs the pool to itself.
 It replaces the device-pending, release-room and probe variants of the host
 backfill fence. Maintenance-drain and fleet-start fences concern host
 maintenance and are not touched.

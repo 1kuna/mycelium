@@ -397,6 +397,109 @@ func TestMemoryPoolReplayBackfill(t *testing.T) {
 	}
 }
 
+func TestMemoryPoolBackfillBehindLateOversizedHolder(t *testing.T) {
+	q, clock := fixture(t)
+	m := backfillMachine("pooled", 114)
+	m.CapabilityProfile.LogicalCPUs = 12
+	m.Capabilities = append(m.Capabilities, pooledMemoryCapability)
+	// A device probe can briefly let a newer CPU job claim room while the
+	// older accelerator demand is queued and cannot reserve the pool yet.
+	m.InventoryProbe = &InventoryObservation{State: "pending"}
+	machineCheck(t, q, m)
+	headSpec := spec("experiment")
+	headSpec.Needs.Platform = Platform{Required: []string{"cuda"}}
+	headSpec.Needs.MemoryGB, headSpec.Needs.HostMemoryGB = 78, 10
+	head := submit(t, q, headSpec)
+	clock.Advance(time.Second)
+	holder := submit(t, q, cpuSpec(2, 31))
+	run := assignedJob(machineCheck(t, q, m))
+	if run == nil || run.ID != holder.ID {
+		t.Fatal("pending device probe did not let the holder start", run)
+	}
+	m.InventoryProbe = &InventoryObservation{State: "ready", At: clock.Now(), Probe: &ProbeObservation{PeriodSeconds: 1, CostSeconds: .1, ValidSeconds: 60}}
+	machineCheck(t, q, m, run)
+	if got, err := q.jobSnapshot(head.ID); err != nil || got.Hold == nil || got.Hold.Kind != memoryWaitReason ||
+		!strings.Contains(got.Hold.Detail, "admission room 83.000 GiB") {
+		t.Fatalf("head should be waiting for physical RAM: %+v, %v", got.Hold, err)
+	}
+
+	// No job has an accepted duration or a wall-time limit. There is room
+	// for four 6 GiB jobs beside the head when the 31 GiB holder releases.
+	smallSpec := cpuSpec(1, 6)
+	for i := 0; i < 8; i++ {
+		submit(t, q, smallSpec)
+	}
+	running := []*Job{run}
+	for i := 0; i < 4; i++ {
+		next := assignedJob(machineCheck(t, q, m, running...))
+		if next == nil || !next.Spec.Needs.cpuOnly() || next.Memory.RAM.ChargeGB != 6 {
+			t.Fatalf("backfill %d did not use the head's surplus: %+v", i+1, next)
+		}
+		running = append(running, next)
+	}
+	blocked := submit(t, q, smallSpec)
+	if got := assignedJob(machineCheck(t, q, m, running...)); got != nil {
+		t.Fatal("backfill spent RAM needed by the head", got.ID)
+	}
+	if got, err := q.jobSnapshot(blocked.ID); err != nil || got.Hold == nil || got.Hold.Kind != memoryWaitReason ||
+		!strings.Contains(got.Hold.Detail, head.ID) || !strings.Contains(got.Hold.Detail, "88.000 GiB") {
+		t.Fatalf("backfill hold should explain the head's reservation: %+v, %v", got.Hold, err)
+	}
+
+	// A higher tier keeps its turn even beyond the experiment head's budget.
+	higherSpec := cpuSpec(1, 6)
+	higherSpec.Priority = "deadline"
+	due := clock.Now().Add(time.Hour)
+	higherSpec.Deadline = &due
+	higher := submit(t, q, higherSpec)
+	if next := assignedJob(machineCheck(t, q, m, running...)); next == nil || next.ID != higher.ID {
+		t.Fatal("experiment head blocked higher-tier work", next)
+	} else {
+		finish(t, q, next, true)
+	}
+
+	for i := 0; i < 10; i++ {
+		clock.Advance(time.Second)
+		submit(t, q, smallSpec)
+		finish(t, q, running[1], true)
+		running = append(running[:1], running[2:]...)
+		next := assignedJob(machineCheck(t, q, m, running...))
+		if next == nil || !next.Spec.Needs.cpuOnly() {
+			t.Fatalf("stream stopped before the holder released: %+v", next)
+		}
+		running = append(running, next)
+	}
+	// A job admitted at 6 GiB must keep counting against the budget if its
+	// measured peak grows. Otherwise every overrun could open another slot.
+	grown := running[1]
+	if err := q.update(func() error {
+		retainPoolPeaks(q.touchJob(grown.ID), 27, 0)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	finish(t, q, running[2], true)
+	running = append(running[:2], running[3:]...)
+	if got := assignedJob(machineCheck(t, q, m, running...)); got != nil {
+		t.Fatal("backfill growth created a new admission allowance", got.ID)
+	}
+	finish(t, q, grown, true)
+	running = append(running[:1], running[2:]...)
+	for len(running) < 5 {
+		next := assignedJob(machineCheck(t, q, m, running...))
+		if next == nil || !next.Spec.Needs.cpuOnly() {
+			t.Fatalf("backfill did not resume after the grown attempt released: %+v", next)
+		}
+		running = append(running, next)
+	}
+	// The same check-in that can see the release must give the accelerator
+	// its turn even with a nonempty backlog and 24 GiB still backfilling.
+	finish(t, q, run, true)
+	if next := assignedJob(machineCheck(t, q, m, running[1:]...)); next == nil || next.ID != head.ID {
+		t.Fatalf("head missed the holder's release: %+v, %s", next, job(t, q, head.ID).Reason)
+	}
+}
+
 func TestMemoryPoolMeasuredBackfill(t *testing.T) {
 	for _, tc := range []struct {
 		name          string

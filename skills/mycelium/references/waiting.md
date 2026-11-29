@@ -283,7 +283,11 @@ can move eligible finite work for a hard requirement with only one capable host.
 
 A card-ready accelerator job can accumulate released host cores ahead of
 same-tier CPU backfill, including CPU maintenance resumes. Higher tiers keep
-their turn. A CPU hold may show charges above the current allowance when
+their turn. A pooled-memory hold may name the queued job and the RAM it needs.
+Small jobs can use the surplus while a holder that cannot coexist with the
+waiting job releases. They can also backfill when their measured duration
+fits before the estimated start. An exclusive RAM retry waits for the whole
+pool. A CPU hold may show charges above the current allowance when
 measured control-plane CPU use lowers it or measured shared-host job use raises
 the charge. Keep the job and key while the queue waits for room. Within a
 project and tier, stages with verified upstream outputs get first use of
