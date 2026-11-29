@@ -49,15 +49,18 @@ type GPUSelection struct {
 }
 
 type ResourceNeeds struct {
-	Tools        []string      `json:"tools,omitempty" yaml:"tools,omitempty"`
-	Network      bool          `json:"network,omitempty" yaml:"network,omitempty"`
-	Memory       string        `json:"memory,omitempty" yaml:"memory,omitempty"`
-	GPU          *GPUSelection `json:"gpu,omitempty" yaml:"gpu,omitempty"`
-	CPUCores     int           `json:"cpu_cores,omitempty" yaml:"cpu_cores,omitempty"`
-	MemoryGB     float64       `json:"memory_gb" yaml:"memory_gb"`
-	HostMemoryGB float64       `json:"host_memory_gb,omitempty" yaml:"host_memory_gb,omitempty"`
-	Platform     Platform      `json:"platform" yaml:"platform"`
-	Model        string        `json:"model,omitempty" yaml:"model,omitempty"`
+	Tools             []string      `json:"tools,omitempty" yaml:"tools,omitempty"`
+	Network           bool          `json:"network,omitempty" yaml:"network,omitempty"`
+	Memory            string        `json:"memory,omitempty" yaml:"memory,omitempty"`
+	GPU               *GPUSelection `json:"gpu,omitempty" yaml:"gpu,omitempty"`
+	CPUCores          int           `json:"cpu_cores,omitempty" yaml:"cpu_cores,omitempty"`
+	MemoryGB          float64       `json:"memory_gb" yaml:"memory_gb"`
+	HostMemoryGB      float64       `json:"host_memory_gb,omitempty" yaml:"host_memory_gb,omitempty"`
+	MinHostMemoryGB   float64       `json:"min_host_memory_gb,omitempty" yaml:"min_host_memory_gb,omitempty"`
+	MinDeviceMemoryGB float64       `json:"min_device_memory_gb,omitempty" yaml:"min_device_memory_gb,omitempty"`
+	MinCPUCores       int           `json:"min_cpu_cores,omitempty" yaml:"min_cpu_cores,omitempty"`
+	Platform          Platform      `json:"platform" yaml:"platform"`
+	Model             string        `json:"model,omitempty" yaml:"model,omitempty"`
 }
 
 type ExecutionSpec struct {

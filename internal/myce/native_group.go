@@ -367,6 +367,7 @@ func (w Worker) startNativeGroup(s *workerStore, j Job, reservation nativeLaunch
 		defer p.mu.Unlock()
 		return []int{g.supervisor.Process.Pid}
 	}, p)
+	finishDisk := w.watchPayloadDisk(p, s.dir)
 	go func() {
 		defer cancel()
 		for _, release := range releases {
@@ -398,6 +399,7 @@ func (w Worker) startNativeGroup(s *workerStore, j Job, reservation nativeLaunch
 				break
 			}
 		}
+		diskStop := finishDisk()
 		w.launchTiming.finish("")
 		defer func() {
 			for _, release := range g.releases {
@@ -494,6 +496,7 @@ func (w Worker) startNativeGroup(s *workerStore, j Job, reservation nativeLaunch
 			r.Error = r.ExecutionCause.String()
 		}
 		r.StoragePeak = w.storageObserver.finish()
+		r = withPayloadDiskPressure(r, diskStop)
 		if r.Success {
 			if e := w.publishExtensionFiles(j, attemptStorageRoot(j, g.dir)); e != nil {
 				r = finalizationResult(r, "output_publication", "", e, true)

@@ -169,7 +169,7 @@ func (q *Queue) learnedEnvelopeOversized(j *Job) bool {
 		if len(m.groupMembers) > 0 {
 			probe.Spec.Needs.MemoryGB = m.groupFloorGB + minimumHostMemoryGB
 		}
-		if !fitsResources(&probe, m, m.TotalMemoryGB) || !hostFits(m, 0, minimumHostMemoryGB) {
+		if !q.fitsResources(&probe, m, m.TotalMemoryGB) || !hostFits(m, 0, minimumHostMemoryGB) {
 			return true
 		}
 		eligible = true

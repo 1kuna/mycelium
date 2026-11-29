@@ -289,7 +289,7 @@ func (q *Queue) batchCandidateWithResources(j *Job, m *Machine, resources map[ba
 		}
 		routes[m][j.ID] = true
 	}
-	if start := q.fleetStartReservation(j); start != nil && (!q.fleetStartReserves(start, m) || !q.fleetProofFresh(m.Fleet) || !q.batchSlotFree(m, j) || !fits(j, m, m.FreeMemoryGB)) {
+	if start := q.fleetStartReservation(j); start != nil && (!q.fleetStartReserves(start, m) || !q.fleetProofFresh(m.Fleet) || !q.batchSlotFree(m, j) || !q.fits(j, m, m.FreeMemoryGB)) {
 		return nil
 	}
 	// Opted-in GPU work takes a CPU target only while no GPU target fits it (MY-54).
@@ -394,7 +394,7 @@ func (q *Queue) batchResourcesFitWithScan(j *Job, m *Machine, resources map[batc
 			resources[key] = room
 		}
 	}
-	return q.admissionPass(j, m, room.ok, predicateReleasePlan) && q.admissionPass(j, m, fitsResources(j, &room.machine, room.memory), predicateResources)
+	return q.admissionPass(j, m, room.ok, predicateReleasePlan) && q.admissionPass(j, m, q.fitsResources(j, &room.machine, room.memory), predicateResources)
 }
 func (q *Queue) batchResourceProjection(j *Job, m *Machine) batchResourceRoom {
 	plan, yield := q.ordinaryRoomPlan(j, m, true)
@@ -476,7 +476,7 @@ func (q *Queue) immediateCandidate(best *Job, m *Machine) *Job {
 		if !q.admissionGate(best, m, q.workerRAMGate(best, m) == nil, predicateLaunchCapacity) {
 			return nil
 		}
-		if !q.admissionGate(best, m, !q.preemptionReleasesPending(best), predicateReleasePending) || !q.admissionGate(best, m, !q.preparationActive(m), predicatePreparationActive) || !q.admissionGate(best, m, !q.preparationStopping(m), predicatePreparationStopping) || !q.admissionGate(best, m, q.calls[best.ID] == nil, predicateModelCall) || !q.admissionGate(best, m, fits(best, m, m.FreeMemoryGB) && q.poolCustodyAllows(best, m), predicateResources) {
+		if !q.admissionGate(best, m, !q.preemptionReleasesPending(best), predicateReleasePending) || !q.admissionGate(best, m, !q.preparationActive(m), predicatePreparationActive) || !q.admissionGate(best, m, !q.preparationStopping(m), predicatePreparationStopping) || !q.admissionGate(best, m, q.calls[best.ID] == nil, predicateModelCall) || !q.admissionGate(best, m, q.fits(best, m, m.FreeMemoryGB) && q.poolCustodyAllows(best, m), predicateResources) {
 			return nil
 		}
 		if !q.admissionGate(best, m, environmentReady(best, m), predicateEnvironment) {
@@ -573,7 +573,7 @@ func (q *Queue) queueProjection() (map[string]int, map[string]string, map[string
 		if call := q.calls[best.ID]; call != nil {
 			busy = !q.callCanUse(live, call)
 		}
-		if busy || !fits(best, live, live.FreeMemoryGB) {
+		if busy || !q.fits(best, live, live.FreeMemoryGB) {
 			base = reservationWaitReason(live, batchSlotAllocated && sharedWith == 0, sharedWith)
 			if why := q.cardWaitingReason(best, live); why != "" {
 				base = why
@@ -730,7 +730,7 @@ func (q *Queue) waitHold(j *Job, scans ...*placementScan) *Hold {
 		}
 		return newHold("host_backfill", reason)
 	}
-	h := waitingHold(j, machines, q.s.Jobs)
+	h := q.waitingHold(j, machines, q.s.Jobs)
 	if h.Kind == "waiting_for_worker" || h.Kind == "no_eligible_host" {
 		h.Detail = q.noFitDetail(authored, h.Kind == "waiting_for_worker")
 	}
@@ -895,7 +895,7 @@ func (q *Queue) validateProjectCapacity(j *Job) error {
 				value.Spec.Kind, value.Spec.Program = "", nil
 				value.Spec.Extension, value.Spec.ExtensionDigest, value.Spec.ExtensionCheck = "", "", nil
 				var fit targetFit
-				fitsResourcesChecked(&value, &copy, copy.TotalMemoryGB, &fit)
+				q.fitsResourcesChecked(&value, &copy, copy.TotalMemoryGB, &fit)
 				unknownCacheOnly := copy.SharedInputCache == nil && fit.failures == 1 && fit.first == "shared input cache"
 				if fit.failures == 0 || unknownCacheOnly {
 					possible = true

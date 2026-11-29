@@ -16,21 +16,31 @@ type DiskNeeds struct {
 	// Peak work dir plus TMPDIR bytes, including outputs written there. A
 	// learned accepted-attempt peak for the same kind of work replaces it.
 	ScratchBytes uint64 `json:"scratch_bytes,omitempty" yaml:"scratch_bytes,omitempty"`
+	// Hard minimum workspace headroom even when comparable peaks are smaller.
+	MinScratchBytes uint64 `json:"min_scratch_bytes,omitempty" yaml:"min_scratch_bytes,omitempty"`
 }
 
 // diskWork is disk demand beyond manifests: work dir/TMPDIR scratch (learned
 // or declared), an environment build and model snapshots this host has not
 // cached yet.
 type diskWork struct {
-	scratch, environment, modelSnapshots uint64
-	scratchSource                        string
+	scratch, output, spool, checkpoint, environment, modelSnapshots uint64
+	scratchSource                                                   string
 }
 
 func declaredDiskWork(j *Job) diskWork {
-	if j.Spec.Disk == nil {
-		return diskWork{}
+	w := diskWork{scratchSource: "manifest"}
+	if j.Spec.Disk != nil && j.Spec.Disk.ScratchBytes > 0 {
+		w.scratch, w.scratchSource = j.Spec.Disk.ScratchBytes, "declared"
 	}
-	return diskWork{scratch: j.Spec.Disk.ScratchBytes, scratchSource: "declared disk.scratch_bytes"}
+	w.applyScratchMinimum(j)
+	return w
+}
+
+func (w *diskWork) applyScratchMinimum(j *Job) {
+	if d := j.Spec.Disk; d != nil && d.MinScratchBytes > 0 && d.MinScratchBytes >= w.scratch {
+		w.scratch, w.scratchSource = d.MinScratchBytes, "minimum"
+	}
 }
 
 // A measured peak (this exact work's, else its family's) beats the hint
@@ -44,7 +54,22 @@ func (q *Queue) diskWork(j *Job, m *Machine) diskWork {
 		if p, basis, ok := q.learnedStorage(j, q.storageKey(j, m)); ok {
 			w.scratch = p.Scratch.need(p.AllocationUnit)
 			w.scratchSource = basis
+			w.output = p.Output.need(1)
+			w.spool = p.Spool.need(p.AllocationUnit)
+			w.checkpoint = p.Checkpoint.need(p.AllocationUnit)
 		}
+	}
+	if w.scratchSource == "manifest" {
+		for _, v := range m.DiskVolumes {
+			if slices.Contains(v.Roots, "data") && v.AllocationUnit > 0 {
+				w.scratch, w.scratchSource = v.AllocationUnit, "exploratory"
+				break
+			}
+		}
+	}
+	w.applyScratchMinimum(j)
+	if wait := j.PayloadDiskWait; wait != nil && wait.Scratch > w.scratch {
+		w.scratch, w.scratchSource = wait.Scratch, "pressure_lower_bound"
 	}
 	if q.environmentSizesKnown() {
 		if key := environmentKey(j, m); key != "" && !slices.Contains(m.Environments, key) {
@@ -194,6 +219,14 @@ func (d diskDemand) total() uint64 {
 func (d diskDemand) detail(work diskWork) string {
 	scratch := work.scratchSource
 	switch scratch {
+	case "exploratory":
+		scratch = "first-run scratch (one measured filesystem block)"
+	case "declared":
+		scratch = "declared disk.scratch_bytes"
+	case "minimum":
+		scratch = "hard disk.min_scratch_bytes"
+	case "pressure_lower_bound":
+		scratch = "this job's measured scratch at a disk-pressure stop plus one block"
 	case "exact":
 		scratch = "scratch from exact accepted peaks and measured margin"
 	case "family":
@@ -216,6 +249,9 @@ func (d diskDemand) detail(work diskWork) string {
 			parts = append(parts, fmt.Sprintf("%s=%d bytes", labels[charge], bytes))
 		}
 	}
+	if d[diskScratch] == 0 && work.scratchSource == "exploratory" {
+		parts = append(parts, scratch)
+	}
 	if len(parts) == 0 {
 		return "; no estimated job writes on this volume"
 	}
@@ -224,9 +260,12 @@ func (d diskDemand) detail(work diskWork) string {
 
 func diskVolumeDemand(j *Job, v DiskVolume, work diskWork, machines ...*Machine) (diskDemand, bool) {
 	input, output := diskInputOutput(j)
+	if work.output > 0 && len(j.OutputRefs) == 0 {
+		output = work.output
+	}
 	spool := uint64(0)
 	if j.Spec.OutputDelivery == asyncNAS {
-		spool = output // Immutable unaccepted spool beside the work files.
+		spool = max(output, work.spool) // Immutable unaccepted spool beside the work files.
 	}
 	// Keep existing disk admission on NAS-present workers. While NAS is
 	// unavailable, charge local_first checkpoint bytes to worker state.
@@ -246,7 +285,7 @@ func diskVolumeDemand(j *Job, v DiskVolume, work diskWork, machines ...*Machine)
 			}
 			demand.add(diskSpool, spool)
 			if localCheckpoint {
-				demand.add(diskCheckpoint, checkpointDiskBytes(j))
+				demand.add(diskCheckpoint, max(checkpointDiskBytes(j), work.checkpoint))
 			}
 			if j.Spec.ephemeral() {
 				for _, private := range j.Spec.SharedInputs {
@@ -284,7 +323,7 @@ func diskVolumeDemand(j *Job, v DiskVolume, work diskWork, machines ...*Machine)
 			}
 			if needsCheckpoint(j) || j.ResumeFiles != nil {
 				relevant = true
-				demand.add(diskCheckpoint, checkpointDiskBytes(j))
+				demand.add(diskCheckpoint, max(checkpointDiskBytes(j), work.checkpoint))
 			}
 		case "environment":
 			relevant = relevant || j.Spec.Environment.Key() != "" || j.Spec.extensionJob() || work.environment > 0
@@ -305,7 +344,7 @@ func diskVolumeReason(m *Machine, v DiskVolume, need uint64) string {
 	if v.Error != "" && !v.Retained || v.TotalBytes == 0 {
 		return fmt.Sprintf("%s disk reading unavailable (last sample age %.1fs); need=%d bytes", label, v.AgeSeconds, need)
 	}
-	floor := diskFreeFloor(v.TotalBytes)
+	floor := max(diskFreeFloor(v.TotalBytes), v.PayloadFloorBytes)
 	if v.FreeBytes < floor || need > v.FreeBytes-floor {
 		usable := v.FreeBytes - min(v.FreeBytes, floor)
 		return fmt.Sprintf("%s disk: %.1f GiB needed, %.1f GiB free on %s; free=%d bytes floor=%d bytes need=%d bytes total=%d bytes", label, float64(need)/(1<<30), float64(usable)/(1<<30), hostID(m), v.FreeBytes, floor, need, v.TotalBytes)
@@ -358,13 +397,16 @@ func (q *Queue) currentDiskVolume(v DiskVolume, receivedAt time.Time) DiskVolume
 	return v
 }
 func (q *Queue) diskHeadroomReason(j *Job, m *Machine) string {
+	if q == nil {
+		return diskHeadroomReason(j, m)
+	}
 	if parkedStorage(j) {
 		return parkedStorageReason
 	}
 	if j.OutputAdmissionPending {
 		return outputRetryHold
 	}
-	if m == nil {
+	if m == nil || len(m.DiskVolumes) == 0 {
 		return ""
 	}
 	work := q.diskWork(j, m)
@@ -374,6 +416,9 @@ func (q *Queue) diskHeadroomReason(j *Job, m *Machine) string {
 			continue
 		}
 		v = q.currentDiskVolume(v, m.DiskReceivedAt)
+		if reason := payloadDiskWaitReason(j, m, v); reason != "" {
+			return reason + demand.detail(work)
+		}
 		if reason := diskVolumeReason(m, v, demand.total()); reason != "" {
 			return reason + demand.detail(work)
 		}

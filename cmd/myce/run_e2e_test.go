@@ -100,6 +100,38 @@ func TestRunDevEndToEnd(t *testing.T) {
 	t.Run("tagged-synthetic-resource-probes", func(t *testing.T) {
 		assertSyntheticResourceTelemetry(t, ctx, client, strings.Fields(string(output))[0])
 	})
+	t.Run("declaration-free-repeat", func(t *testing.T) {
+		path := filepath.Join(root, "declaration-free.yaml")
+		spec := "name: declaration-free\nproject: demo\nrun:\n  command: [sh, -c, 'dd if=/dev/zero of=scratch bs=1048576 count=1']\n"
+		if err := os.WriteFile(path, []byte(spec), 0600); err != nil {
+			t.Fatal(err)
+		}
+		for _, basis := range []string{"exploratory", "exact"} {
+			submit := exec.CommandContext(ctx, binary, "submit", "--queue", client.URL, path)
+			submit.Dir, submit.Env = root, environment
+			id, err := submit.Output()
+			if err != nil {
+				if failure, ok := err.(*exec.ExitError); ok {
+					t.Fatalf("submit without resources: %v %s", failure, failure.Stderr)
+				}
+				t.Fatal(err)
+			}
+			jobID := strings.TrimSpace(string(id))
+			finished, err := client.Wait(ctx, jobID)
+			if err != nil || finished.State != "succeeded" {
+				t.Fatalf("declaration-free attempt: %+v %v", finished, err)
+			}
+			got, err := client.GetJob(ctx, jobID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			envelope := got.StorageEnvelope
+			if envelope == nil || envelope.Basis != basis || envelope.ScratchChargeBytes == nil ||
+				basis == "exact" && (*envelope.ScratchChargeBytes < 1<<20 || envelope.Samples != 1) {
+				t.Fatalf("want %s scratch charge: envelope %+v, observations %+v", basis, envelope, got.StorageAttempts)
+			}
+		}
+	})
 	// Profiles upload a frozen source and explicit inputs even with NAS checkpoints.
 	profileDir := filepath.Join(root, ".mycelium", "profiles")
 	if err := os.MkdirAll(profileDir, 0700); err != nil {

@@ -170,6 +170,8 @@ func validateCPUFallback(s Spec) error {
 		return errors.New("advanced.allow_cpu_fallback applies to plain commands; extension work runs on CPU through a declared cpu variant")
 	case s.Needs.Model != "":
 		return errors.New("advanced.allow_cpu_fallback cannot accompany needs.model, which runs on a GPU model server")
+	case s.Needs.MinDeviceMemoryGB > 0:
+		return errors.New("advanced.allow_cpu_fallback cannot accompany a hard device memory minimum")
 	case s.Needs.GPU != nil && s.Needs.GPU.Devices != nil:
 		return errors.New("advanced.allow_cpu_fallback cannot accompany a needs.gpu.devices pin")
 	}
@@ -182,7 +184,8 @@ func cpuFallbackCandidate(j *Job, m *Machine) *Job {
 	copy := *j
 	authored := j.Spec.Needs
 	copy.CPUFallbackFrom = &authored
-	copy.Spec.Needs = ResourceNeeds{Tools: slices.Clone(authored.Tools), Network: authored.Network, Memory: authored.Memory, CPUCores: authored.CPUCores, MemoryGB: authored.MemoryGB, HostMemoryGB: authored.HostMemoryGB, Platform: Platform{Required: []string{"cpu"}}}
+	copy.Spec.Needs.Model, copy.Spec.Needs.GPU = "", nil
+	copy.Spec.Needs.Platform = Platform{Required: []string{"cpu"}}
 	if normalizeResources(&copy.Spec) != nil {
 		return nil
 	}
@@ -203,7 +206,7 @@ func (q *Queue) gpuTargetFits(j *Job, scans ...*placementScan) bool {
 		if m.GPU == "cpu" || m.Gone || m.Leaving || !q.jobAllowsMachine(j, m.ID) {
 			continue
 		}
-		if fitsResources(j, m, m.FreeMemoryGB) {
+		if q.fitsResources(j, m, m.FreeMemoryGB) {
 			return true
 		}
 	}

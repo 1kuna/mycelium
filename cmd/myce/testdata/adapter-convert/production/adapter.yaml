@@ -6,6 +6,10 @@ entries:
                 - -s
                 - out.txt
         class: production
+        needs:
+            cpu_cores: 1
+            memory: auto
+            platform: cpu
         outputs:
             out.txt: results
         run:

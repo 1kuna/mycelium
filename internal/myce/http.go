@@ -472,6 +472,7 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 		if !decode(w, r, &c) {
 			return
 		}
+		acceptPayloadDiskAllocation(&c, r.Header.Get(payloadDiskAllocationHeader))
 		if value := r.Header.Get(checkinPeriodHeader); value != "" {
 			period, err := time.ParseDuration(value)
 			if err != nil || period <= 0 || period > time.Duration(1<<63-1)/2 {
@@ -557,6 +558,9 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 		var c Result
 		if !decode(w, r, &c) {
 			return
+		}
+		if c.PayloadDiskPressure == nil {
+			c.PayloadDiskPressure = decodePayloadDiskPressure(r.Header.Get(payloadDiskPressureHeader))
 		}
 		if c.Resources != nil {
 			c.Resources.CPUFinalWindow = r.Header.Get(cpuFinalWindowHeader) == "1"
@@ -1011,15 +1015,18 @@ func (c Client) callOnce(ctx context.Context, method, path string, in, out any) 
 func (c Client) callOnceShared(ctx context.Context, method, path string, in, out any, handover string) error {
 	checkin, workerCheckin := in.(Checkin)
 	workerCheckin = workerCheckin && path == "/api/workers/checkin"
-	if workerCheckin && checkin.Machine.EphemeralRefusal != "" {
-		// The queue's status field is never part of the strict check-in body.
+	var payloadDiskUnit uint64
+	if workerCheckin {
+		// The queue's status fields are not part of the strict check-in body.
 		checkin.Machine.EphemeralRefusal = ""
+		checkin, payloadDiskUnit = payloadDiskCheckinWire(checkin)
 		in = checkin
 	}
 	// Optional completion evidence travels beside the strict Result body,
 	// so earlier queues can still accept the exact completion and cleanup.
 	bodyInput := in
 	cpuFinalWindow := false
+	var diskPressure []byte
 	if path == "/api/workers/complete" {
 		var result Result
 		switch v := in.(type) {
@@ -1029,6 +1036,11 @@ func (c Client) callOnceShared(ctx context.Context, method, path string, in, out
 			if v != nil {
 				result = *v
 			}
+		}
+		if result.PayloadDiskPressure != nil {
+			diskPressure, _ = json.Marshal(result.PayloadDiskPressure)
+			result.PayloadDiskPressure = nil
+			bodyInput = result
 		}
 		if result.Resources != nil && result.Resources.CPUFinalWindow {
 			resources := *result.Resources
@@ -1068,11 +1080,17 @@ func (c Client) callOnceShared(ctx context.Context, method, path string, in, out
 		if cpuFinalWindow {
 			req.Header.Set(cpuFinalWindowHeader, "1")
 		}
+		if len(diskPressure) > 0 {
+			req.Header.Set(payloadDiskPressureHeader, string(diskPressure))
+		}
 		if value := c.publication.timingHeader(); value != "" {
 			req.Header.Set(publicationTimingsHeader, value)
 		}
 	}
 	if workerCheckin {
+		if payloadDiskUnit > 0 {
+			req.Header.Set(payloadDiskAllocationHeader, strconv.FormatUint(payloadDiskUnit, 10))
+		}
 		if checkin.Machine.MemoryShadow != nil && c.memoryStopWire != nil && c.memoryStopWire.Load() {
 			req.Header.Set(memoryStopHeader, memoryStopProtocol)
 			if at := checkin.Machine.MemoryShadow.sampledAt; !at.IsZero() && c.Clock != nil {

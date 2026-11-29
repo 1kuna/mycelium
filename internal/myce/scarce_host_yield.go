@@ -254,7 +254,7 @@ func (q *Queue) yieldAlternative(v *Job, scarce string, loads map[string][]*Job)
 			if fence != nil && fence.ID != v.ID && q.comparePriority(candidate.Spec, fence.Spec) >= 0 {
 				continue
 			}
-			if !q.yieldContractMatches(candidate, &projected) || !q.placementAllowed(candidate, &projected) || !q.checkpointReady(candidate, &projected) || !q.workerIdle(&projected, candidate) || !environmentReady(candidate, &projected) || q.environmentFailureBlocked(candidate, &projected) || !fits(candidate, &projected, projected.FreeMemoryGB) || q.capReasonFor(candidate, &projected) != "" {
+			if !q.yieldContractMatches(candidate, &projected) || !q.placementAllowed(candidate, &projected) || !q.checkpointReady(candidate, &projected) || !q.workerIdle(&projected, candidate) || !environmentReady(candidate, &projected) || q.environmentFailureBlocked(candidate, &projected) || !q.fits(candidate, &projected, projected.FreeMemoryGB) || q.capReasonFor(candidate, &projected) != "" {
 				continue
 			}
 			set := &candidateSet{q: q, m: &projected, jobs: []*Job{candidate}, scores: map[string]float64{}, actives: map[string]float64{}}
@@ -263,7 +263,7 @@ func (q *Queue) yieldAlternative(v *Job, scarce string, loads map[string][]*Job)
 					continue
 				}
 				for _, c := range q.memoryCandidates(other, &projected) {
-					if q.capReasonFor(c, &projected) == "" && fits(c, &projected, projected.FreeMemoryGB) && environmentReady(c, &projected) {
+					if q.capReasonFor(c, &projected) == "" && q.fits(c, &projected, projected.FreeMemoryGB) && environmentReady(c, &projected) {
 						set.jobs = append(set.jobs, c)
 						break
 					}
@@ -549,7 +549,7 @@ func (q *Queue) yieldProjection(j *Job) *ScarceYieldProjection {
 		}
 		for _, candidate := range q.memoryCandidates(j, m) {
 			capacity := q.qualificationCapacity(m)
-			if !fitsResources(candidate, &capacity, m.TotalMemoryGB) {
+			if !q.fitsResources(candidate, &capacity, m.TotalMemoryGB) {
 				continue
 			}
 			p, reason := q.scarceYieldPlan(candidate, m)

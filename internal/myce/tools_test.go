@@ -24,7 +24,7 @@ func TestToolsPreparedEnvironmentInventory(t *testing.T) {
 		t.Fatal("prepared environment tools ignored")
 	}
 	m.ToolInventory["runtime-key"] = []string{"python3.12"}
-	if toolsFit(j, &m) || !strings.Contains(targetFitReason("tools", j, &m), "node") {
+	if toolsFit(j, &m) || !strings.Contains((*Queue)(nil).targetFitReason("tools", j, &m), "node") {
 		t.Fatal("missing prepared tool admitted")
 	}
 	// Cold recipes can prepare, then the very same placement predicate rechecks.
@@ -212,7 +212,7 @@ func TestToolsVariantValidationAndCallerRequirements(t *testing.T) {
 	if len(candidates) != 1 || !slices.Equal(candidates[0].Spec.Needs.Tools, []string{"git", "node"}) {
 		t.Fatalf("caller tools lost: %+v", candidates)
 	}
-	if toolsFit(candidates[0], &m) || !strings.Contains(targetFitReason("tools", candidates[0], &m), "node") {
+	if toolsFit(candidates[0], &m) || !strings.Contains((*Queue)(nil).targetFitReason("tools", candidates[0], &m), "node") {
 		t.Fatal("missing caller prerequisite admitted")
 	}
 	m.ToolInventory[""] = []string{"git", "node"}

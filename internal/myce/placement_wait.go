@@ -43,7 +43,7 @@ func (q *Queue) targetWait(j *Job, scans ...*placementScan) *Hold {
 				poolFailure = q.poolCapacityFailure(candidate, m)
 			}
 			var fit targetFit
-			fitsResourcesChecked(candidate, &capacity, capacity.TotalMemoryGB, &fit)
+			q.fitsResourcesChecked(candidate, &capacity, capacity.TotalMemoryGB, &fit)
 			unrelated := false
 			for _, dimension := range fit.failed {
 				switch dimension {
@@ -82,10 +82,10 @@ func (q *Queue) targetWait(j *Job, scans ...*placementScan) *Hold {
 				block("unknown_observation", why)
 			}
 			if !toolsFit(candidate, m) {
-				block("capability", targetFitReason("tools", candidate, m))
+				block("capability", q.targetFitReason("tools", candidate, m))
 			}
 			if !nativeNetworkFits(candidate, m) {
-				reason := targetFitReason("native network isolation", candidate, m)
+				reason := q.targetFitReason("native network isolation", candidate, m)
 				block("capability", reason)
 				if candidate.Spec.ephemeral() {
 					ephemeralRefusals = append(ephemeralRefusals, reason)
@@ -94,10 +94,10 @@ func (q *Queue) targetWait(j *Job, scans ...*placementScan) *Hold {
 			if why := q.sharedHostAdmissionRefusal(candidate, m); why != "" {
 				block("capability", why)
 			} else if !environmentCanRun(candidate, m) {
-				block("capability", targetFitReason("environment", candidate, m))
+				block("capability", q.targetFitReason("environment", candidate, m))
 			}
 			if candidate.MemoryEnvelope != nil && candidate.MemoryEnvelope.Refusal != "" {
-				block("memory", targetFitReason("memory envelope", candidate, m))
+				block("memory", q.targetFitReason("memory envelope", candidate, m))
 			}
 			if len(blocked) == 0 && poolFailure != "" {
 				targets--

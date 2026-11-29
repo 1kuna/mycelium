@@ -158,7 +158,7 @@ func TestProfileTargetQualificationAndReplay(t *testing.T) {
 	if executionTargetMatches(s, &m) {
 		t.Fatal("wrong OS matched")
 	}
-	if fitsResources(second, &m, 64) {
+	if (*Queue)(nil).fitsResources(second, &m, 64) {
 		t.Fatal("wrong OS passed dispatch/launch predicate")
 	}
 	clock.Advance(time.Minute + time.Second)

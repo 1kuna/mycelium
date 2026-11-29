@@ -320,7 +320,7 @@ func (q *Queue) holdWait(j *Job, scans ...*placementScan) *Hold {
 		return h
 	}
 	for _, m := range scan.machines {
-		if q.jobAllowsMachine(j, m.ID) && fitsWithoutHostMemory(j, m, m.TotalMemoryGB) {
+		if q.jobAllowsMachine(j, m.ID) && q.fitsWithoutHostMemory(j, m, m.TotalMemoryGB) {
 			if h := q.productionAdmissionHold(j, m); h != nil {
 				return h
 			}

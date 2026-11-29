@@ -59,8 +59,12 @@ func TestDiskScratchLearnedPeakDrivesAdmission(t *testing.T) {
 	next := submit(t, q, s)
 	q.mu.Lock()
 	reason := q.diskHeadroomReason(q.s.Jobs[next.ID], q.s.Machines[m.ID])
+	targetReason := q.targetFitReason("disk headroom", q.s.Jobs[next.ID], q.s.Machines[m.ID])
 	roomy := *q.s.Machines[m.ID]
 	q.mu.Unlock()
+	if targetReason != reason {
+		t.Fatalf("target diagnostics used a different charge: %q versus %q", targetReason, reason)
+	}
 	if !strings.Contains(reason, "disk: 60.0 GiB needed") || !strings.Contains(reason, "scratch from exact accepted peaks and measured margin=64424509440 bytes") {
 		t.Fatalf("learned peak did not drive admission: %q", reason)
 	}
@@ -96,5 +100,64 @@ func TestDiskScratchUncachedEnvironmentBuild(t *testing.T) {
 	q.s.Machines[cold.ID].Environments = []string{key}
 	if reason := q.diskHeadroomReason(j, q.s.Machines[cold.ID]); reason != "" {
 		t.Fatalf("cached environment charged again: %s", reason)
+	}
+}
+
+func TestDiskScratchOptionalFirstRunAndHighHintRepeat(t *testing.T) {
+	q, clock, m, s, out := storageFixture(t)
+	const total = 240 << 30
+	const volume = "synthetic"
+	m = reportDisk(t, m, clock, volume, []string{"data"}, total, 61<<30)
+	m.DiskVolumes[0].AllocationUnit = 4096
+	m.DiskVolumes[0].PayloadFloorBytes = cacheFreeFloor(total)
+	check(t, q, m, nil)
+	s.Needs = ResourceNeeds{}
+	first := startObservation(t, q, m, s)
+	if e := first.StorageEnvelope; e == nil || e.Basis != "exploratory" || e.ScratchChargeBytes == nil || *e.ScratchChargeBytes != 4096 {
+		t.Fatalf("cold scratch = %+v", e)
+	}
+	clock.Advance(time.Second)
+	const measured = 2 << 20
+	if err := q.Complete(storageResult(&first, out, measured)); err != nil {
+		t.Fatal(err)
+	}
+	s.Disk = &DiskNeeds{ScratchBytes: 90 << 30}
+	repeat := startObservation(t, q, m, s)
+	if e := repeat.StorageEnvelope; e == nil || e.Basis != "exact" || e.ScratchChargeBytes == nil || *e.ScratchChargeBytes != measured {
+		t.Fatalf("repeat scratch = %+v", e)
+	}
+	if err := q.Complete(storageResult(&repeat, out, measured)); err != nil {
+		t.Fatal(err)
+	}
+
+	s.Disk.MinScratchBytes = 25 << 30 // Above the host's available 21 GiB.
+	hard := submit(t, q, s)
+	if got := check(t, q, m, nil).Job; got != nil {
+		t.Fatalf("learned scratch bypassed a hard minimum: %+v", got)
+	}
+	if held := job(t, q, hard.ID); held.DiagnosticCode != "disk_headroom" || !strings.Contains(held.Reason, "hard disk.min_scratch_bytes") {
+		t.Fatalf("hard scratch hold = %s %q", held.DiagnosticCode, held.Reason)
+	}
+}
+
+func TestResourceMinimumFirstRun(t *testing.T) {
+	q, clock := fixture(t)
+	small := cpuMachine("small", "small-host", "cpu", 8, 32)
+	large := cpuMachine("large", "large-host", "cpu", 8, 96)
+	large.CapabilityProfile.SystemMemoryBytes = 128 << 30
+	small.HostMemoryBudgetGB, large.HostMemoryBudgetGB = 32, 96
+	check(t, q, small, nil)
+	check(t, q, large, nil)
+	s := cpuSpec(0, 0)
+	s.Needs.MinHostMemoryGB = 80
+	s.Needs.MinCPUCores = 2
+	j := submit(t, q, s)
+	if got := check(t, q, small, nil).Job; got != nil {
+		t.Fatalf("32 GiB host took an 80 GiB minimum: %+v", got)
+	}
+	clock.Advance(time.Second)
+	got := check(t, q, large, nil).Job
+	if got == nil || got.ID != j.ID || got.Memory == nil || got.Memory.launchRAMGB() < 80 || frozenCPUCharge(got) < 2 {
+		t.Fatalf("hard minimums not enforced on the matching host: %+v", got)
 	}
 }

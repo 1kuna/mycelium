@@ -28,9 +28,9 @@ func runCommand(ctx context.Context, args []string, out, errOut io.Writer) (resu
 	joining := f.String("joining-file", os.Getenv("MYCE_JOINING_FILE"), "private pinned joining authority")
 	entryPlatform := f.String("platform", "", "narrow an adapter entry to one allowed platform")
 	gpu := f.String("gpu", "", "required accelerator: cuda, xpu or metal (default: CPU only)")
-	cpu := f.Int("cpu", 1, "logical CPU cores to reserve")
+	cpu := f.Int("cpu", 0, "runtime thread hint; omit to use the default")
 	mem := f.String("mem", "", "host RAM for CPU jobs; accelerator RAM with --gpu (G/GiB or M/MiB); omit to let Mycelium learn it")
-	hostMem := f.String("host-mem", "1G", "additional host RAM for GPU jobs")
+	hostMem := f.String("host-mem", "", "additional host RAM hint for GPU jobs")
 	project := f.String("project", "default", "project")
 	class := f.String("class", "", "job class (default: experiment)")
 	priority := f.String("priority", "", "legacy priority: production, deadline or experiment")
@@ -121,12 +121,12 @@ func runCommand(ctx context.Context, args []string, out, errOut io.Writer) (resu
 		}
 		return submit(out)
 	}
-	explicitNotify, explicitHostMem := false, false
+	explicitNotify, explicitCPU := false, false
 	var explicitPlatform bool
 	f.Visit(func(v *flag.Flag) {
 		explicitPlatform = explicitPlatform || v.Name == "platform"
 		explicitNotify = explicitNotify || v.Name == "notify"
-		explicitHostMem = explicitHostMem || v.Name == "host-mem"
+		explicitCPU = explicitCPU || v.Name == "cpu"
 	})
 	if explicitPlatform {
 		return errors.New("--platform requires an adapter entry")
@@ -140,7 +140,7 @@ func runCommand(ctx context.Context, args []string, out, errOut io.Writer) (resu
 	if (*outDir == "") != (len(outputs) == 0) {
 		return waitError(64, "--out and --output go together: myce run --out DIR --output NAME -- <command>")
 	}
-	if *cpu <= 0 {
+	if explicitCPU && *cpu <= 0 {
 		return errors.New("cpu must be positive")
 	}
 	memory, err := 0.0, error(nil) // Omitted: the queue learns it (memory: auto).
@@ -149,9 +149,11 @@ func runCommand(ctx context.Context, args []string, out, errOut io.Writer) (resu
 			return err
 		}
 	}
-	hostMemory, err := runMemory(*hostMem)
-	if err != nil {
-		return err
+	var hostMemory float64
+	if *hostMem != "" {
+		if hostMemory, err = runMemory(*hostMem); err != nil {
+			return err
+		}
 	}
 	platform := "cpu"
 	if *gpu != "" {
@@ -177,7 +179,7 @@ func runCommand(ctx context.Context, args []string, out, errOut io.Writer) (resu
 		}
 		defer cleanup()
 	}
-	if *gpu != "" && (*mem != "" || explicitHostMem) {
+	if *gpu != "" {
 		s.Needs.HostMemoryGB = hostMemory
 	}
 	if *deadline != "" {

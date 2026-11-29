@@ -19,6 +19,12 @@
         "free_bytes": {
           "type": "integer"
         },
+        "allocation_unit": {
+          "type": "integer"
+        },
+        "payload_floor_bytes": {
+          "type": "integer"
+        },
         "change_bytes_per_hour": {
           "type": "number"
         },

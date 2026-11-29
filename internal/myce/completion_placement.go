@@ -191,7 +191,7 @@ func (q *Queue) fasterMeasuredLane(j *Job, m *Machine, scan *placementScan) *Mac
 		}
 		room := fast
 		slotFree := q.batchSlotFree(fast, candidate)
-		if !slotFree || !fits(candidate, fast, fast.FreeMemoryGB) {
+		if !slotFree || !q.fits(candidate, fast, fast.FreeMemoryGB) {
 			release := p.releases[fast.ID]
 			end += release.in
 			if release.job == nil || end >= bestEnd {
@@ -210,7 +210,7 @@ func (q *Queue) fasterMeasuredLane(j *Job, m *Machine, scan *placementScan) *Mac
 			projected := q.drainProjection(fast, []*Job{release.job})
 			room = &projected
 		}
-		if fits(candidate, room, room.FreeMemoryGB) &&
+		if q.fits(candidate, room, room.FreeMemoryGB) &&
 			q.hostBackfillAllows(candidate, room, q.hostBackfillFences(scan)[hostID(fast)]) {
 			best, bestEnd = fast, end
 		}

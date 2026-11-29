@@ -163,7 +163,7 @@ func (q *Queue) sharedHostEnvironmentPlan(m *Machine) []EnvironmentRecipe {
 	}
 	for _, other := range scan.machines {
 		if other.SharedHost != nil || q.s.HostMaintenance[hostID(other)].LastResort ||
-			!q.workerIdle(other, j) || !q.placementAllowed(j, other) || !fits(j, other, other.FreeMemoryGB) ||
+			!q.workerIdle(other, j) || !q.placementAllowed(j, other) || !q.fits(j, other, other.FreeMemoryGB) ||
 			(!environmentReady(j, other) && !q.preparationAvailable(other, false)) {
 			continue
 		}

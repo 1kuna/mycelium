@@ -192,7 +192,7 @@ func (q *Queue) holdPortability(j *Job, scan *placementScan) *PortabilityHint {
 		if !extension {
 			sized = q.memoryCandidate(sized, m)
 		}
-		if !fits(sized, m, m.FreeMemoryGB) || q.capReasonFor(sized, m) != "" || q.workerRAMGate(sized, m) != nil ||
+		if !q.fits(sized, m, m.FreeMemoryGB) || q.capReasonFor(sized, m) != "" || q.workerRAMGate(sized, m) != nil ||
 			!q.poolCustodyAllows(sized, m) ||
 			!q.hostBackfillAllows(sized, m, q.hostBackfillFences(scan)[hostID(m)]) {
 			continue

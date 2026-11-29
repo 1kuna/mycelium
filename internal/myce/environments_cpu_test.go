@@ -47,7 +47,7 @@ func TestEnvironmentCPURecipes(t *testing.T) {
 			m.CapabilityProfile.OS = hostOS
 			m.FreeHostMemoryGB = 8
 			m.EnvironmentBuilder = true
-			if !fits(j, &m, 0) || environmentKey(j, &m) != catalog.Environments["tools"]["cpu"].Key {
+			if !(*Queue)(nil).fits(j, &m, 0) || environmentKey(j, &m) != catalog.Environments["tools"]["cpu"].Key {
 				t.Fatalf("CPU recipe unavailable on %s: %s", hostOS, recipe)
 			}
 		}
@@ -58,13 +58,13 @@ func TestEnvironmentCPURecipes(t *testing.T) {
 		gpu := cpuMachine("gpu", "gpu", "fake", 4, 8)
 		gpu.FreeHostMemoryGB = 8
 		gpu.EnvironmentBuilder = true
-		if fits(&anyJob, &gpu, 8) {
+		if (*Queue)(nil).fits(&anyJob, &gpu, 8) {
 			t.Fatal("any borrowed a CPU recipe for GPU work")
 		}
 		cpu := cpuMachineView(&gpu)
 		gpuOnly := *j
 		gpuOnly.EnvironmentRecipes = map[string]EnvironmentRecipe{"fake": binaryRecipe(t, "fake")}
-		if fits(&gpuOnly, cpu, 0) {
+		if (*Queue)(nil).fits(&gpuOnly, cpu, 0) {
 			t.Fatal("CPU work borrowed a GPU recipe")
 		}
 	}

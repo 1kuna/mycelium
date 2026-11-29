@@ -68,7 +68,7 @@ func (q *Queue) deadlineGuidance(j *Job) *DeadlineGuidance {
 		if !q.jobAllowsMachine(j, m.ID) {
 			continue
 		}
-		fitsCurrent := fits(j, m, max(m.TotalMemoryGB, m.FreeMemoryGB))
+		fitsCurrent := q.fits(j, m, max(m.TotalMemoryGB, m.FreeMemoryGB))
 		for _, r := range q.s.Jobs {
 			if r.ID == j.ID || !batchReservesCapacity(r) || !batchOnTarget(r, m) || r.Spec.Resumable {
 				continue
@@ -78,7 +78,7 @@ func (q *Queue) deadlineGuidance(j *Job) *DeadlineGuidance {
 			// rather than hiding the blocker when current capacity is full.
 			if !fitsCurrent {
 				projected := q.afterReleases(m, []*Job{r}, nil)
-				if !fits(j, &projected, max(m.TotalMemoryGB, m.FreeMemoryGB+r.Spec.Needs.MemoryGB)) {
+				if !q.fits(j, &projected, max(m.TotalMemoryGB, m.FreeMemoryGB+r.Spec.Needs.MemoryGB)) {
 					continue
 				}
 			}

@@ -75,7 +75,7 @@ func (q *Queue) expectedEnd(j *Job, m *Machine) *time.Time {
 // demand fits, and returns that time. Unknown ends sort last.
 func (q *Queue) drainStart(demand *Job, m *Machine, running []*Job) *time.Time {
 	now := q.clock.Now()
-	if fits(demand, m, m.FreeMemoryGB) && q.batchSlotFree(m, demand) {
+	if q.fits(demand, m, m.FreeMemoryGB) && q.batchSlotFree(m, demand) {
 		return &now
 	}
 	type end struct {
@@ -103,7 +103,7 @@ func (q *Queue) drainStart(demand *Job, m *Machine, running []*Job) *time.Time {
 			return nil
 		}
 		released = append(released, e.j)
-		if projected := q.drainProjection(m, released); fits(demand, &projected, projected.FreeMemoryGB) {
+		if projected := q.drainProjection(m, released); q.fits(demand, &projected, projected.FreeMemoryGB) {
 			at := *e.at
 			if at.Before(now) {
 				at = now

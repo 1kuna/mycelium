@@ -844,7 +844,7 @@ func (q *Queue) buildAdmissionWaits(scan *placementScan, service time.Duration, 
 					target.HostMemoryLedger = l
 				}
 				var fit targetFit
-				fitsResourcesChecked(candidate, m, m.FreeMemoryGB, &fit)
+				q.fitsResourcesChecked(candidate, m, m.FreeMemoryGB, &fit)
 				for _, p := range fit.failed {
 					target.Predicates = append(target.Predicates, strings.ReplaceAll(strings.ToLower(p), " ", "_"))
 				}

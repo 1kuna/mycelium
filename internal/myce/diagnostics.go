@@ -346,6 +346,7 @@ func safeRuntimeCause(c *RuntimeCause) *RuntimeCause {
 	classes[errNativeNamespaceAnchor.Error()] = c.Operation == "launch"
 	classes[machoLibraryMissing] = true
 	classes[diskLimitExceeded] = true
+	classes[payloadDiskPressure] = c.Operation == "command"
 	classes[rssLimitExceeded] = true
 	classes["input_unavailable"], classes["invalid_input"] = true, true
 	classes["control_unreachable"] = c.Operation == "start_authorization" || c.Operation == "start_handoff" || c.Operation == "warm_settle"

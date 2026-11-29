@@ -14,10 +14,11 @@ const sampledMemoryCapability = "sampled_memory_pool_v1"
 // MemoryPools is the resolved memory contract for one assignment. A unified
 // machine accounts for accelerator allocations in RAM and has no Card pool.
 type MemoryPools struct {
-	RAM     memoryPoolEstimate  `json:"ram"`
-	Card    *memoryPoolEstimate `json:"card,omitempty"`
-	KeepGB  float64             `json:"keep_gb"`
-	LimitGB float64             `json:"limit_gb,omitempty"`
+	RAM       memoryPoolEstimate  `json:"ram"`
+	Card      *memoryPoolEstimate `json:"card,omitempty"`
+	KeepGB    float64             `json:"keep_gb"`
+	LimitGB   float64             `json:"limit_gb,omitempty"`
+	MinimumGB float64             `json:"minimum_gb,omitempty"`
 }
 
 func (p MemoryPools) capacityWait() bool {
@@ -29,7 +30,7 @@ func (p MemoryPools) launchRAMGB() float64 {
 		// R6 reserves the entire sampled reach for the first run. With no
 		// measured or typed demand, the hand-off only needs startup room
 		// above keep and pending growth. The ledger still holds the reach.
-		return min(p.RAM.TypicalGB, minimumHostMemoryGB)
+		return max(p.MinimumGB, min(p.RAM.TypicalGB, minimumHostMemoryGB))
 	}
 	return p.RAM.TypicalGB
 }
@@ -221,6 +222,11 @@ func (q *Queue) resolvePooledSize(j *Job, m *Machine) pooledCandidateSize {
 		pools.LimitGB = gb
 		pools.RAM = memoryPoolEstimate{TypicalGB: gb, ChargeGB: gb, Learned: pools.RAM.Learned}
 	}
+	pools.MinimumGB = n.MinHostMemoryGB
+	if m.UnifiedMemory {
+		pools.MinimumGB += n.MinDeviceMemoryGB
+	}
+	pools.RAM.applyMinimum(pools.MinimumGB)
 	pools.RAM.capacityAt(ramReach, ramKnown)
 	size := pooledCandidateSize{pools: pools}
 	if !n.cpuOnly() && !m.UnifiedMemory {
@@ -246,6 +252,7 @@ func (q *Queue) resolvePooledSize(j *Job, m *Machine) pooledCandidateSize {
 			card.TypicalGB = deviceHint / float64(count)
 			card.ChargeGB = card.TypicalGB
 		}
+		card.applyMinimum(n.MinDeviceMemoryGB / float64(count))
 		card.capacityAt(reach, known)
 		size.card, size.cardGB, size.hasCard = card, card.ChargeGB*float64(count), true
 	}
@@ -362,7 +369,7 @@ func (q *Queue) addPoolBackfillHeads(scan *placementScan, demands []*Job, live m
 				continue
 			}
 			for _, candidate := range q.memoryCandidates(j, m) {
-				if !pooledMemory(candidate) || !environmentReady(candidate, m) || q.capReasonFor(candidate, m) != "" || !fits(candidate, &capacity, capacity.FreeMemoryGB) {
+				if !pooledMemory(candidate) || !environmentReady(candidate, m) || q.capReasonFor(candidate, m) != "" || !q.fits(candidate, &capacity, capacity.FreeMemoryGB) {
 					continue
 				}
 				if cpuDrain {
@@ -376,7 +383,7 @@ func (q *Queue) addPoolBackfillHeads(scan *placementScan, demands []*Job, live m
 						continue
 					}
 				}
-				if !cpuDrain && fits(candidate, m, m.FreeMemoryGB) && q.batchSlotFree(m, candidate) && q.poolCustodyAllows(candidate, m) && q.workerRAMGate(candidate, m) == nil {
+				if !cpuDrain && q.fits(candidate, m, m.FreeMemoryGB) && q.batchSlotFree(m, candidate) && q.poolCustodyAllows(candidate, m) && q.workerRAMGate(candidate, m) == nil {
 					ready[j.ID] = true
 					continue
 				}
@@ -484,7 +491,7 @@ func (q *Queue) finishesBeforePoolStart(j *Job, m *Machine, head *hostBackfillDe
 	}
 	seconds, known := q.lastAcceptedSeconds(key)
 	return known && seconds <= head.poolStart.Sub(now).Seconds() &&
-		fits(j, m, m.FreeMemoryGB) && q.batchSlotFree(m, j) && q.poolCustodyAllows(j, m)
+		q.fits(j, m, m.FreeMemoryGB) && q.batchSlotFree(m, j) && q.poolCustodyAllows(j, m)
 }
 
 // Forecast when the head's RAM can fit from the signed live ledger. Other

@@ -59,7 +59,7 @@ func resourceShortfall(need, capacity float64) float64 {
 	return max(0, need-capacity) / need
 }
 
-func targetFitReason(dimension string, j *Job, m *Machine) string {
+func (q *Queue) targetFitReason(dimension string, j *Job, m *Machine) string {
 	n := j.Spec.Needs
 	target := machineTarget(m)
 	if n.cpuOnly() {
@@ -105,7 +105,7 @@ func targetFitReason(dimension string, j *Job, m *Machine) string {
 	case "shared input cache":
 		return sharedInputCacheReason(j.Spec, m, false)
 	case "disk headroom":
-		return diskHeadroomReason(j, m)
+		return q.diskHeadroomReason(j, m)
 	case "shared host profile":
 		return sharedHostRefusal(j, m)
 	case "target":
@@ -228,11 +228,11 @@ func (q *Queue) nativeQualificationRefusal(candidate *Job, m *Machine) string {
 	probe := nativeQualificationProbe(candidate)
 	check := q.memoryCandidate(&probe, m)
 	var fit targetFit
-	fitsResourcesChecked(check, m, m.TotalMemoryGB, &fit)
+	q.fitsResourcesChecked(check, m, m.TotalMemoryGB, &fit)
 	failure := hostFitFailure(m, check.Spec.Needs.MemoryGB, check.Spec.Needs.HostMemoryGB)
 	fit.check(failure == "", failure)
 	if fit.first != "" {
-		return "native qualification blocked: " + targetFitReason(fit.first, check, m)
+		return "native qualification blocked: " + q.targetFitReason(fit.first, check, m)
 	}
 	if !environmentReady(check, m) && (!m.EnvironmentBuilder || q.environmentFailureBlocked(check, m)) {
 		return "extension preparation is unavailable on this target"
@@ -316,7 +316,7 @@ func (q *Queue) qualifiedTargetMemory(j *Job, sizeMemory bool) (bool, string) {
 		}
 		if best == nil || fit.better(*best) {
 			best = &fit
-			reason = targetFitReason(fit.first, candidate, m)
+			reason = q.targetFitReason(fit.first, candidate, m)
 			if fit.first == "allow-list" {
 				jobAllowed := slices.Clone(j.Spec.AllowedMachines)
 				projectAllowed := slices.Clone(q.s.Policies[j.Spec.Project].AllowedMachines)
@@ -407,7 +407,7 @@ func (q *Queue) evaluateTargetsMemory(j *Job, sizeMemory bool, visit func(fit ta
 				}
 				fit := targetFit{key: targetKey(&copy)}
 				fit.check(q.variantParityReason(candidate, &copy) == "", "production parity")
-				fitsResourcesChecked(candidate, &copy, copy.TotalMemoryGB, &fit)
+				q.fitsResourcesChecked(candidate, &copy, copy.TotalMemoryGB, &fit)
 				hostFailure := hostFitFailure(&copy, candidate.Spec.Needs.MemoryGB, candidate.Spec.Needs.HostMemoryGB)
 				fit.check(hostFailure == "", hostFailure)
 				fit.shortfall = resourceShortfall(hostNeed(&copy, candidate.Spec.Needs.MemoryGB, candidate.Spec.Needs.HostMemoryGB), copy.FreeHostMemoryGB) + resourceShortfall(candidate.Spec.Needs.MemoryGB, copy.TotalMemoryGB) + resourceShortfall(float64(jobCPUCharge(candidate, &copy)), float64(copy.EffectiveCPUCores))

@@ -234,7 +234,7 @@ func TestRunGPUAndInstalledQueueConfig(t *testing.T) {
 		t.Fatalf("jobs: %+v %v", snapshot.Jobs, err)
 	}
 	j := snapshot.Jobs[0]
-	if j.Spec.Needs.MemoryGB != 8 || j.Spec.Needs.HostMemoryGB != 4 || j.Spec.Needs.CPUCores != 1 || !reflect.DeepEqual(j.Spec.Needs.Platform.Required, []string{"cuda"}) || out.String() != j.ID+"\n" {
+	if j.Spec.Needs.MemoryGB != 8 || j.Spec.Needs.HostMemoryGB != 4 || j.Spec.Needs.CPUCores != 0 || !reflect.DeepEqual(j.Spec.Needs.Platform.Required, []string{"cuda"}) || out.String() != j.ID+"\n" {
 		t.Fatalf("GPU declaration: %+v", j.Spec.Needs)
 	}
 }

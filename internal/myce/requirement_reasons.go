@@ -20,7 +20,8 @@ func (r RequirementReasonStatus) Summary() string {
 
 func requirementConstraint(key string) string {
 	switch key {
-	case "host", "device", "backend:cpu", "backend:cuda", "backend:xpu", "backend:metal", "backend:fake":
+	case "host", "device", "backend:cpu", "backend:cuda", "backend:xpu", "backend:metal", "backend:fake",
+		"min_host_memory_gb", "min_device_memory_gb", "min_cpu_cores", "min_scratch_bytes":
 		return key
 	default:
 		return "other"
@@ -61,10 +62,23 @@ func requirementReasonStatus(j *Job) []RequirementReasonStatus {
 	} else if j.Spec.Needs.GPU != nil && len(j.Spec.Needs.GPU.Devices) > 0 {
 		required = append(required, "device")
 	}
+	var resourceMinimums []string
+	if j.Spec.Needs.MinHostMemoryGB > 0 {
+		resourceMinimums = append(resourceMinimums, "min_host_memory_gb")
+	}
+	if j.Spec.Needs.MinDeviceMemoryGB > 0 {
+		resourceMinimums = append(resourceMinimums, "min_device_memory_gb")
+	}
+	if j.Spec.Needs.MinCPUCores > 0 {
+		resourceMinimums = append(resourceMinimums, "min_cpu_cores")
+	}
+	if d := j.Spec.Disk; d != nil && d.MinScratchBytes > 0 {
+		resourceMinimums = append(resourceMinimums, "min_scratch_bytes")
+	}
 	if len(j.Extensions) == 0 {
-		add("spec.requirement_reasons", j.Spec.RequirementReasons, required)
+		add("spec.requirement_reasons", j.Spec.RequirementReasons, append(required, resourceMinimums...))
 	} else {
-		add("spec.requirement_reasons", j.Spec.RequirementReasons, nil)
+		add("spec.requirement_reasons", j.Spec.RequirementReasons, resourceMinimums)
 		for _, e := range j.Extensions {
 			constraints := slices.Clone(required)
 			for _, v := range e.Variants {

@@ -1237,6 +1237,7 @@ func (w Worker) startContext(ctx context.Context, s *workerStore, j Job) (starte
 	}
 	p.resources = w.observeResources(p, memoryAttempt, resourceLaunch)
 	finishMemory := w.observeAttemptMemory(memoryAttempt, j, func() []int { return []int{cmd.Process.Pid} }, p)
+	finishDisk := w.watchPayloadDisk(p, s.dir)
 	go func() {
 		if extensionRelease != nil {
 			defer extensionRelease()
@@ -1246,6 +1247,7 @@ func (w Worker) startContext(ctx context.Context, s *workerStore, j Job) (starte
 		}
 		waitErr := cmd.Wait()
 		observed := p.exitObservation.observe(cmd, w.Clock)
+		diskStop := finishDisk()
 		var checkpointStorage *CheckpointStorageEvidence
 		if observed.Status != 0 {
 			checkpointStorage = w.checkpointFailure(checkpoint, commandStartedAt, w.Clock.Now())
@@ -1354,6 +1356,7 @@ func (w Worker) startContext(ctx context.Context, s *workerStore, j Job) (starte
 			}
 		}
 		result.StoragePeak = w.storageObserver.finish()
+		result = withPayloadDiskPressure(result, diskStop)
 		// Persist independently of the reconnect loop, which may be in a network
 		// request when the command finishes. Restart replays this exact session.
 		saveErr := errors.Join(observationErr, saveWorkerJSON(s.dir, identity+".result.json", result))

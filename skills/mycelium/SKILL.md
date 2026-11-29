@@ -103,8 +103,9 @@ Mycelium creates no work; agents keep it busy (MY-52).
   pipeline and starts each stage as its inputs are accepted.
 - Order work with `after:` and the right class. Pausing, local locks or
   holding back submissions hide work from the queue and leave machines idle.
-- Ask for the least valuable machine that fits (MY-18): CPU when CPU is
-  enough; memory left for Mycelium to size unless you know better.
+- Ask for the least valuable machine that fits (MY-18). Use CPU when CPU is
+  enough. Omit CPU, RAM, accelerator memory and disk sizes so Mycelium can size
+  the work. Declare a hard minimum only when the work requires it, and say why.
 - Make long work resumable, so the queue can stop and move it cheaply
   ([checkpoints](references/execution.md#checkpoints)).
 
@@ -142,13 +143,10 @@ myce run --entry report --wait --out accepted
   inline command, or to repeat unchanged work on purpose. After a terminal
   failure, fix the cause, and pass a new key if the corrected submission
   would otherwise replay the failed job.
-- `--detach` returns a job ID. `--cpu N`, `--mem 8G` and `--gpu
-  cuda|xpu|metal` cover one-offs; entries declare `needs` instead. Omit
-  memory to let Mycelium learn it. It learns per work family: an entry's
-  name, command and shared inputs, with each item's own arguments left out.
-  Submit comparable runs as items of one entry (or as `pieces:`), each with
-  its own key. A separately named one-off job per item starts unmeasured and
-  holds a whole card or a full memory charge until its own run finishes.
+- `--detach` returns a job ID. Submit comparable runs as items of one entry or
+  as `pieces:`, with each run's own key. For an inline command, repeat the same
+  command and inputs under a new key. Mycelium can reuse the measurements when
+  the work matches.
 - For a job spec built in code, use `myce submit FILE` or Python
   `client.submit(spec)`.
 - For large reusable shared inputs, declare an immutable NAS copy so workers

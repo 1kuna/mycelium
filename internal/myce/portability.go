@@ -458,7 +458,7 @@ func (q *Queue) portabilityWithRecipes(req PortabilityRequest, sets map[string]m
 					}
 					for _, candidate := range candidates {
 						fit := targetFit{}
-						fitsResourcesChecked(candidate, target, target.FreeMemoryGB, &fit)
+						q.fitsResourcesChecked(candidate, target, target.FreeMemoryGB, &fit)
 						if fit.failures > 0 {
 							h.Admission = "blocked: " + fit.first
 							if fit.first == "shared host profile" && target.SharedHostReason != "" && target.SharedHostReason == q.hostPressureReason(target) {

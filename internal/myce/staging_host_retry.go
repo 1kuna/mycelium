@@ -57,7 +57,7 @@ func (q *Queue) stagingStorageWait(j *Job, machines []*Machine) *Hold {
 	var hold *Hold
 	for _, m := range machines {
 		if q.maintenanceBlocked(hostID(m)) || !q.structuralDemandPolicyIgnoringMaintenance(j, m) ||
-			!fitsWithoutHostMemory(j, m, max(m.TotalMemoryGB, m.FreeMemoryGB)) {
+			!q.fitsWithoutHostMemory(j, m, max(m.TotalMemoryGB, m.FreeMemoryGB)) {
 			continue
 		}
 		h := q.stagingStorageHostHold(j, m)
@@ -116,7 +116,7 @@ func (q *Queue) stagingHostRetryReason(j *Job, m *Machine) string {
 		if other.Leaving || !q.contactFresh(other, now, false) || q.maintenanceBlocked(hostID(other)) || slices.Contains(failed, hostID(other)) || !q.jobAllowsMachine(j, other.ID) {
 			continue
 		}
-		if fits(j, other, max(other.TotalMemoryGB, other.FreeMemoryGB)) {
+		if q.fits(j, other, max(other.TotalMemoryGB, other.FreeMemoryGB)) {
 			return "storage or input staging failed on this host; retrying on another eligible host"
 		}
 	}
