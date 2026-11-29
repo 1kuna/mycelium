@@ -906,6 +906,11 @@ func TestSharedQueueMemberReplacesItsOrphanedTurn(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			t.Cleanup(func() {
+				if err := m.Close(); err != nil {
+					t.Errorf("close member: %v", err)
+				}
+			})
 			orphan, err := a.acquire(t.Context(), m.owner, m.endpoint, time.Hour)
 			if err != nil {
 				t.Fatal(err)
@@ -918,11 +923,11 @@ func TestSharedQueueMemberReplacesItsOrphanedTurn(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			done := make(chan struct{})
 			go func() { defer close(done); m.Run(ctx) }()
-			defer func() {
+			t.Cleanup(func() {
 				cancel()
 				<-done
-				_ = m.Close()
-			}()
+				m.turnWork.Wait()
+			})
 			var turn sharedQueueTurn
 			proofEventually(t, "member replaces its orphaned turn", func() bool {
 				turn, err = a.current(t.Context())

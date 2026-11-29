@@ -43,6 +43,16 @@ type checkpointIOResult[T any] struct {
 	err        error
 }
 
+// waitPending joins the remaining I/O after the operation's caller has stopped.
+func (n *checkpointIO[T]) waitPending() {
+	n.mu.Lock()
+	pending := n.pending
+	n.mu.Unlock()
+	if pending != nil {
+		<-pending.done
+	}
+}
+
 // Final result publication must not overtake a still-writing live checkpoint
 // publication. Its allocation sample and cleanup precede attempt completion.
 func (n *checkpointIO[T]) inFlight() bool {
