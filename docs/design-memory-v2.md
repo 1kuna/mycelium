@@ -1,7 +1,7 @@
 # Memory v2: admit on what is free, learn what jobs use
 
 **Approved by the maintainer on 2026-11-27 (MY-60).** This
-replaces the [approved memory admission design](design-memory-admission.md)
+replaces the [approved memory admission design](https://github.com/1kuna/mycelium/blob/fd74bf1b5e0c74feaabef92541a4f80e2164496d/docs/design-memory-admission.md)
 and the parked draft [#2114](https://github.com/1kuna/mycelium/pull/2114). It
 contains no code. Direction: the maintainer, 2026-11-26, "the redesign should
 possibly be a full redesign instead of constant patching" (#2086).
@@ -470,7 +470,7 @@ On the unified host, the current pool estimate charges 24.2× the host-only peak
 
 ## Sources
 
-- The approved [memory admission design](design-memory-admission.md) and its sources (Linux cgroup v2, PSI and `/proc` documentation; Kubernetes node-pressure eviction; systemd-oomd; Verma et al., Borg, EuroSys 2015, section 6.2). Borg's section 5.5 on resource reclamation is cited from memory, not re-read.
+- The approved [memory admission design](https://github.com/1kuna/mycelium/blob/fd74bf1b5e0c74feaabef92541a4f80e2164496d/docs/design-memory-admission.md) and its sources (Linux cgroup v2, PSI and `/proc` documentation; Kubernetes node-pressure eviction; systemd-oomd; Verma et al., Borg, EuroSys 2015, section 6.2). Borg's section 5.5 on resource reclamation is cited from memory, not re-read.
 - Linux `oom_badness()` in `mm/oom_kill.c`: a process's score is its resident pages, swap and page tables, plus `oom_score_adj` thousandths of RAM and swap. Cited from memory, not re-read.
 - Lifka, "The ANL/IBM SP scheduling system", JSSPP 1995 (EASY backfilling). Cited from memory, not re-read.
 - Mu'alem and Feitelson, IEEE TPDS 12(6), 2001 (conservative backfilling). Cited from memory, not re-read.

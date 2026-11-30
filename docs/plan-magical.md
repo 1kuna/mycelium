@@ -171,6 +171,8 @@ line count, before and after.
 
 ### 1. Clear the ground: cuts that need no redesign
 
+[Tracking issue #2464](https://github.com/1kuna/mycelium/issues/2464)
+
 **Problem.** Old-version support, unused features and one shared flag set
 sit in every path the later items must rewrite.
 
@@ -208,10 +210,12 @@ unchanged.
 
 ### 2. Every wait has a clock, and its owner is told
 
+[Tracking issue #2465](https://github.com/1kuna/mycelium/issues/2465)
+
 **Problem.** Root cause 2: nine jobs at up to 13 attempts on one host; a
 healthy worker refused by a zero budget; 24 jobs paused by hand.
 
-**Change and method.** Tracked by [#2456](https://github.com/1kuna/mycelium/issues/2456).
+**Change and method.**
 
 - Delete the budget test in `workerMemoryHold`. A worker reporting live
   free memory takes work.
@@ -240,6 +244,8 @@ cause. Jobs paused by agents to work around the queue fall from 24 toward 0.
 **Size** S–M. **Depends on** nothing.
 
 ### 3. The two checks: scenario fixture and production replay
+
+[Tracking issue #2466](https://github.com/1kuna/mycelium/issues/2466)
 
 **Problem.** Root causes 4 and 5. Nothing lets a worker delete a path and
 know within minutes that the product still works. So tests accumulate (more
@@ -287,6 +293,8 @@ closed issue under one day.
 
 ### 4. One placement function: hard facts veto, everything else orders
 
+[Tracking issue #2467](https://github.com/1kuna/mycelium/issues/2467)
+
 **Problem.** Root cause 1. This is the main move.
 
 **Change and method.**
@@ -330,6 +338,8 @@ scheduler can't disagree, because there is one source.
 
 ### 5. Memory: cut over to measured free and delete the charge model
 
+[Tracking issue #2468](https://github.com/1kuna/mycelium/issues/2468)
+
 **Problem.** Root causes 3 and 4. The approved design exists; the old model
 still decides.
 
@@ -364,6 +374,8 @@ have fit at measured size" waits. Lending on for the Macs.
 
 ### 6. Control plane: plan off the lock, fill in one pass, load only live work
 
+[Tracking issue #2469](https://github.com/1kuna/mycelium/issues/2469)
+
 **Problem.** Check-ins and submits queue behind one lock that also does
 bookkeeping; one job per check-in; all history in memory; 41% of stopped
 attempts never started.
@@ -396,6 +408,8 @@ stopped attempts.
 **Size** L. **Depends on** 4 and 3.
 
 ### 7. One way to move work, one way to move files
+
+[Tracking issue #2470](https://github.com/1kuna/mycelium/issues/2470)
 
 **Problem.** Six stop paths with their own graces, seven ways to take a
 machine out, three checkpoint contracts, and files that travel by NAS
@@ -433,6 +447,8 @@ interruption-aware ordering.
 
 ### 8. Finish the test cut
 
+[Tracking issue #2471](https://github.com/1kuna/mycelium/issues/2471)
+
 **Problem.** Items 4–7 delete tests with their mechanisms. Subsystems they
 don't rewrite keep the old ones.
 
@@ -451,6 +467,8 @@ files. No full-gate failure traced to a fixture in a release.
 **Size** M–L. **Depends on** 3.
 
 ### 9. Nothing to know: consumer and operator surface
+
+[Tracking issue #2472](https://github.com/1kuna/mycelium/issues/2472)
 
 **Problem.** 19,800 words of skill, 63 spec fields, 43 top-level commands,
 a 2,276-line operations runbook, and status that prints internals.
@@ -474,6 +492,8 @@ opening a reference. `myce join` is one pasted line.
 **Size** M. **Depends on** 1, and 2, 4, 5 and 7 for the deletions.
 
 ### 10. Repository, docs and backlog diet
+
+[Tracking issue #2473](https://github.com/1kuna/mycelium/issues/2473)
 
 **Problem.** Root cause 5.
 

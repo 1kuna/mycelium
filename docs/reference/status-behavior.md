@@ -231,7 +231,7 @@ learning opportunities; legacy history has no such provenance, so cannot tell
 how many idle windows occurred. Missing qualified history remains unknown.
 Machine `host_memory_derivation` names the opt-in allowance's evidence or authored
 fallback. Preview that same derivation before a drain with the command below.
-See [queue maintenance](../operations.md#queue-maintenance) for the output and
+See [queue maintenance](queue-maintenance.md#queue-maintenance) for the output and
 [measured host allowances](../reference/host-capacity.md#host-ram-admission-and-ceilings)
 for the role-specific calculation.
 

@@ -833,7 +833,7 @@ Extension `add`, `check`, `list` and `setup` accept the same authority flags;
 `add` and non-static `check` resolve installed authority when contacting the queue.
 Local listing, setup, `add --local` and `check --static` need no credentials.
 Operator host maintenance (`myce host drain|disable|resume|status|budget|placement`, see
-[operations](operations.md#queue-maintenance)) uses the same installed authority.
+[operations](reference/queue-maintenance.md#queue-maintenance)) uses the same installed authority.
 
 ```sh
 myce status
@@ -1166,7 +1166,7 @@ Use pinned environments and the variant's native baseline.
 `myce extension check` submits `needs.memory: auto` for this variant.
 Checks and workload runs each contribute to their own evidence families.
 A successful check must still match its native baseline before the variant can
-serve production. See [memory admission](reference/memory-mechanisms.md)
+serve production. See [memory admission](scheduling.md#unified-host-ram-admission-and-pressure)
 for estimate levels, limits and waits.
 
 ## Bundle a native baseline, then replay it

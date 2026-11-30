@@ -47,7 +47,7 @@ older workers without native custody receipts report incomplete coverage; missin
 historical custody cannot be reconstructed. See the
 [ledger contract](../jobs.md#retained-per-job-ledger) for fields and commands.
 
-SQLite reuses deleted pages. For physical compaction, follow the [offline procedure](../operations.md#queue-history-retention).
+SQLite reuses deleted pages. For physical compaction, follow the [offline procedure](queue-io.md#queue-history-retention).
 
 A key's acknowledged `will_not_run: true` remains true permanently, including after expiry. While a consumer operation is open, recover a lost response by retrying its stored identical spec/key. Once closed, cancel by key only, never resubmit. An expired/unknown answer leaves consumer coverage unresolved and blocks its reopen. Consumers own key generation, stored specs, operation intent and acknowledgement persistence. This promises no exactly-once external effects; keep output writes safe to repeat.
 

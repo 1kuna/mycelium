@@ -65,7 +65,7 @@ charges. On CPU,
 `memory_gb` is host RAM. On accelerators it is device memory, with
 `host_memory_gb` for the additional RAM. `advanced.memory_limit_gb` and member
 memory caps are upper limits. During `memory_wait`, keep the existing job and
-key. [Memory admission](https://github.com/1kuna/mycelium/blob/main/docs/reference/memory-mechanisms.md)
+key. [Memory admission](https://github.com/1kuna/mycelium/blob/main/docs/scheduling.md#unified-host-ram-admission-and-pressure)
 
 A non-production entry without `targets` runs on any machine type its platform,
 lock and `needs.tools` fit. A first failure on a type the recipe never succeeded

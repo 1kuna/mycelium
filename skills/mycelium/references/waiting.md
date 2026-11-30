@@ -383,7 +383,7 @@ assigned check during sidecar startup and waits for its exact release.
 After an unconfirmed write or to verify release, use `myce reserve list --id ID`
 with the original reservation ID. An empty array supplies no release receipt.
 Use `myce reserve list --history` to include all retained released reservations. See
-[validation reservations](https://github.com/1kuna/mycelium/blob/main/docs/operations.md#reserve-a-host-or-its-devices-for-an-existing-validation-job).
+[validation reservations](https://github.com/1kuna/mycelium/blob/main/docs/reference/queue-maintenance.md#reserve-a-host-or-its-devices-for-an-existing-validation-job).
 
 A queued pause keeps the job's key and queue age. A running yield pause uses the
 planned maintenance stop and waits for exact release. It keeps saved progress
@@ -416,7 +416,7 @@ covers the pipeline, reopen the same key to renew, and close it when the last
 undeclared stage is submitted. It expires on its own, grants no priority and reserves no
 capacity. A critical Mycelium update may still checkpoint and requeue production
 work (MY-39); requeued or newly submitted stages wait for the host to return.
-See [production leases](https://github.com/1kuna/mycelium/blob/main/docs/operations.md#production-leases).
+See [production leases](https://github.com/1kuna/mycelium/blob/main/docs/jobs.md#production-leases).
 
 Estimates need comparable complete work and stay uncertain; they are not
 deadlines. Distinguish queue wait, preparation, execution, output acceptance and

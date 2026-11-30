@@ -48,7 +48,7 @@ mixed backlogs can use slower capacity under the normal placement rules. See
 work for a hard requirement that only one physical host can satisfy. General
 workflow orchestration remains outside that mechanism. A job no single card holds
 gets several cards of one host from its `memory_gb`
-([cards per job](reference/worker-mechanisms.md#inventory-and-resource-ownership)); cross-machine
+([cards per job](scheduling.md)); cross-machine
 gang execution remains deferred. Portability advice does not implement migration
 or qualify new variants.
 
@@ -237,7 +237,7 @@ Each entry has `production_hold` and `production_hold_scope`; a hold requires
 `production_hold_scope: device` (MY-50: no machine is reserved), and the
 removed whole-machine form is refused.
 `queue --host-config` seeds host policy once; see
-[changing host policy](operations.md#change-live-project-policy).
+[changing host policy](reference/queue-maintenance.md#change-live-project-policy).
 
 **Production approval by kind of machine (project-owned, MY-51).** Each project
 approves, for an exact work identity, the kinds of machine whose outputs it has

@@ -74,7 +74,7 @@ host able to start them through maintenance. For production stages you can't
 submit ahead, declare them: `client.open_production_lease(project, run_key, "4h",
 [{"needs": {...}}])`, renew by reopening the same key, and
 `client.close_production_lease(project, run_key)` when done. It expires on its own
-([production leases](../../docs/operations.md#production-leases)).
+([production leases](../../docs/jobs.md#production-leases)).
 
 For a fan-out abort, cancel the parent by ID or `cancel_submission(project, key)`.
 Read `client.get(parent_id)["cancellation"]["release"]` until it is `confirmed`

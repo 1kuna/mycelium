@@ -133,7 +133,7 @@ attribution, capped samples, swap and OOM never train a lower forecast.
 Gather sparse evidence with a fully charged fixed run or an isolated probe
 on the affected pool. Include budgeted staging and measured overshoot in
 the appropriate phase. [MY-34](DECISIONS.md#my-34) and
-[pool evidence](design-memory-admission.md#23-estimating).
+[pool evidence](https://github.com/1kuna/mycelium/blob/fd74bf1b5e0c74feaabef92541a4f80e2164496d/docs/design-memory-admission.md#23-estimating).
 
 For each pool, every cold admission, grow, shrink, requeue and recovery
 uses the same calculation:
@@ -306,7 +306,7 @@ future submissions. The catalog's `idle_timeout` still governs catalog
 servers. Report current item, accepted/failed counts, grants and evidence,
 wait/victim/release reason, and measured load, item and idle durations in
 ordinary job status. [Approved scheduling](design-proposal.md#how-the-queue-decides)
-and [pool backfill](design-memory-admission.md#211-waiting-fairly-one-reservation-rule).
+and [pool backfill](https://github.com/1kuna/mycelium/blob/fd74bf1b5e0c74feaabef92541a4f80e2164496d/docs/design-memory-admission.md#211-waiting-fairly-one-reservation-rule).
 
 ## Expected gains
 

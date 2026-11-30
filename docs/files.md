@@ -329,7 +329,7 @@ qualified router instead matches the dumping PID's cgroup to exact attempt
 custody and discards ephemeral cores unread, retaining only signal/time/attempt
 metadata in the journal. Other piped handlers (including apport and
 systemd-coredump) and older Mycelium routers remain refused. See the
-[operator switch and rollback](operations.md#linux-core-routing-for-ephemeral-attempts).
+[operator switch and rollback](native-isolation.md#linux-core-routing-for-ephemeral-attempts).
 V1 workers cannot receive the expanded scope; upgrade workers before submitting
 to a v2 queue. Do not downgrade queue or workers while ephemeral attempts retain custody.
 
@@ -1261,7 +1261,7 @@ models:                                    # optional
 
 Custom restrictions and limits can be set with `myce policy get --yaml`, then
 `myce policy set FILE --if-revision N`. They are deployment settings stored in
-the queue database. See [deployment policy](operations.md#change-live-project-policy)
+the queue database. See [deployment policy](reference/queue-maintenance.md#change-live-project-policy)
 and [production eligibility](scheduling.md#owner-priority-policy) for the
 controls that affect placement.
 
@@ -1484,7 +1484,7 @@ picks due jobs from its in-memory records and gives a worker that advertises
 renames each complete folder into the checkpoint root's purge directory so
 expiry creates no recycle-bin entries on mounted shares. The durable job field
 `checkpoint_expired` confirms the original path is gone. For reclamation and
-rollout, see [checkpoint purge](operations.md#shared-checkpoint-purge).
+rollout, see [checkpoint purge](#shared-checkpoint-purge).
 The worker requires the queue's root marker and the job's own flat or sharded
 path. Failed or unfinished handoffs are retried after 30 minutes, or sooner if
 that worker restarts or leaves. Jobs never assigned an attempt and file-store
@@ -1741,3 +1741,20 @@ CI submitter. Each attempt resolves accepted custody and verifies size/SHA-256
 before publishing the local result. CI still requires each platform's exact
 accepted gate marker; transient recovery adds neither submissions nor a second
 backoff loop. These changes require the supporting client release.
+
+## Shared checkpoint purge
+
+Schedule recurring storage-local reclamation of the children of
+`.myce-expired-checkpoints` under the shared checkpoint root. Workers place a
+job folder there only after the existing [settled expiry](files.md#resumable-jobs)
+check passes. Keep the purge directory itself in place and dedicated to Mycelium
+handoffs. On a NAS, use the storage server's local filesystem for the purge.
+Deleting through the SMB mount sends the files to the share's recycle bin.
+
+The storage operator verifies that the service can create entries there and that
+each scheduled purge reclaims storage. If reclamation stops, the purge directory
+grows even though the queue reports `checkpoint_expired`. Diagnose a handoff
+failure in the worker log or a growing `checkpoint_expiry.waiting` in the
+queue's storage status. During a mixed rollout, the updated queue gives expiry
+tasks only to workers that support the handoff. Until the queue updates, older
+queue and worker pairs can still perform direct mounted-share expiry.

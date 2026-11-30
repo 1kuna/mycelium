@@ -62,7 +62,10 @@ successful worker check-ins. Before the first successful check-in, only idle
 control opportunity counts. `accrued_seconds` gives the configured grace minus
 that remaining budget, capped at the configured grace. Both are zero if no
 restart window was configured. A cached response retains the value at the
-response's `now`. See [how the queue measures the window](reference/scheduling-mechanisms.md#queue-restart-recovery).
+response's `now`. The allowance follows worker cadence and measured arrival
+variation. Slow queue request processing does not count as silence. A
+suspect worker receives no new attempts until contact is restored or loss is
+confirmed.
 
 The restart warning concerns only unreported workers outside planned host
 maintenance. Grace can be active after the warning disappears. Maintenance

@@ -2,7 +2,7 @@
 
 How host RAM is admitted and enforced, the optional privileged GPU telemetry
 source, and CPU allowances. Change allowances with the
-[queue maintenance commands](../operations.md#queue-maintenance).
+[queue maintenance commands](queue-maintenance.md#queue-maintenance).
 
 ## Host RAM admission and ceilings
 

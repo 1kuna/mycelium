@@ -54,7 +54,7 @@ An operator can set a queued job's RAM charge and hard limit in place with
 `myce job resize --project NAME --host-memory-gb GIB --by REQUESTER --reason TEXT JOB_ID...`.
 Keep the same job IDs and submission keys. A batch containing an assigned,
 active or unreleased attempt is refused. See
-[queue maintenance](https://github.com/1kuna/mycelium/blob/main/docs/operations.md#set-a-queued-jobs-host-ram-charge-and-limit).
+[queue maintenance](https://github.com/1kuna/mycelium/blob/main/docs/reference/queue-maintenance.md#set-a-queued-jobs-host-ram-charge-and-limit).
 
 ## Cancel
 

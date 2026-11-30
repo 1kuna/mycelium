@@ -30,5 +30,5 @@ probe alone cannot establish it.
   root system service with an unprivileged client.
 - [Optional xe preemption timeout](xe-preempt-timeout/README.md) has its own
   authorization, verification and rollback procedure.
-- [Ephemeral core routing](../docs/operations.md#linux-core-routing-for-ephemeral-attempts)
+- [Ephemeral core routing](../docs/native-isolation.md#linux-core-routing-for-ephemeral-attempts)
   covers the crash router and its custody requirements.
