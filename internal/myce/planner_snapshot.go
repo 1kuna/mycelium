@@ -143,9 +143,6 @@ func (q *Queue) plannerMachine(m *Machine) planner.Machine {
 	for _, disk := range disks {
 		d := q.currentDiskVolume(disk, m.DiskReceivedAt)
 		floor := max(diskFreeFloor(d.TotalBytes), d.PayloadFloorBytes)
-		if slices.Contains(d.Roots, "data") {
-			floor = max(floor, 40<<30)
-		}
 		pm.Disks = append(pm.Disks, planner.Disk{ID: d.ID, Free: int64(min(d.FreeBytes, math.MaxInt64)),
 			Floor: int64(min(floor, math.MaxInt64)), Measured: d.TotalBytes > 0 && (d.Error == "" || d.Retained)})
 	}
@@ -309,6 +306,10 @@ func (q *Queue) plannerJob(j *Job, reports []*Machine, targets map[string][]*Mac
 }
 
 func (q *Queue) enrolledRouteWait(j *Job) planner.Reason {
+	if len(q.s.Machines) == 0 && !j.Spec.ephemeral() && len(j.Spec.SharedInputs) > 0 {
+		return planner.Reason{Kind: planner.StartingSoon, Code: "shared_input_cache_unreported",
+			Detail: fmt.Sprintf("waiting for worker cache capacity reports for %d bytes of shared inputs", sharedInputRequired(j.Spec, nil))}
+	}
 	var unavailable string
 	var pending planner.Reason
 	for _, m := range q.s.Machines {

@@ -129,7 +129,7 @@ func (r machineRoom) diskFits(v Variant) bool {
 	}
 	for i, d := range r.disks {
 		need, required := v.DiskBytes[d.ID]
-		if (i == 0 || required) && (!d.Measured || d.Free < d.Floor || need > d.Free-d.Floor) {
+		if (required || i == 0 && !r.StorageChecked) && (!d.Measured || d.Free < d.Floor || need > d.Free-d.Floor) {
 			return false
 		}
 	}

@@ -247,6 +247,9 @@ func (q *Queue) offerPolicyHold(j *Job, m *Machine) *Hold {
 		return newHold(hostMaintenanceJobHold, "device admission is closed")
 	}
 	if why := q.diskHeadroomReason(j, m); why != "" {
+		if root := q.storageRootReason(j, m); root != "" {
+			return newHold("storage_root", root)
+		}
 		return newHold("disk_headroom", why)
 	}
 	return q.executionPolicyHold(j, m)

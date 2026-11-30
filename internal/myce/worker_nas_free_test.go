@@ -120,7 +120,7 @@ func TestWorkerNASFreeLocalFirstDiskAdmission(t *testing.T) {
 				t.Fatal(err)
 			}
 			if missing {
-				if assigned != nil || held.Hold == nil || held.Hold.Kind != "disk_headroom" {
+				if assigned != nil || held.Hold == nil || held.Hold.Kind != "needs_owner" || held.DiagnosticCode != "disk_headroom" {
 					t.Fatalf("degraded worker should check local space: job=%v hold=%+v", assigned != nil, held.Hold)
 				}
 			} else if assigned == nil || assigned.ID != queued.ID {
@@ -170,7 +170,11 @@ func TestWorkerNASFreeDirectModelNeedsRoot(t *testing.T) {
 	m.UnavailableRoots = []UnavailableRoot{{Root: "model", Reason: "configured NAS mount missing"}}
 	check(t, q, m, nil)
 	call := addModelCall(t, q, "experiment")
-	expectWorkerStorageHold(t, q, call.ID, "model")
+	held, err := q.jobSnapshot(call.ID)
+	if err != nil || held.State != "queued" || held.Hold == nil || held.Hold.Kind != "storage_root" ||
+		!strings.Contains(held.Hold.Detail, "model unavailable") {
+		t.Fatalf("expected direct model call to wait for model storage: %+v, %v", held, err)
+	}
 	s := spec("production")
 	s.Resumable = false
 	s.Needs.Model = "test"

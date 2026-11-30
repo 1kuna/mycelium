@@ -109,8 +109,8 @@ func TestStatusViewReadOnlyAndTokenProtected(t *testing.T) {
 				t.Errorf("%s exposed %s", path, bad)
 			}
 		}
-		if !strings.Contains(body, "run anywhere") {
-			t.Errorf("%s missing the planner's unavailable-route explanation", path)
+		if !strings.Contains(body, "planned host maintenance") {
+			t.Errorf("%s missing the maintenance explanation", path)
 		}
 	}
 	var snap Snapshot

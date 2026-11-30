@@ -141,7 +141,7 @@ func TestPlannedStopResumesOnCheckpointTarget(t *testing.T) {
 			if got := check(t, q, b, nil).Job; got != nil {
 				t.Fatal("resumed across targets during maintenance", got.ID)
 			}
-			if h := waitFor(t, q, j.ID); h == nil || h.Kind != checkpointTargetHold {
+			if h := waitFor(t, q, j.ID); h == nil || h.Kind != "waiting_for_worker" || h.code != checkpointTargetHold {
 				t.Fatal("status does not explain the checkpoint-target wait", h)
 			}
 			filler := spec("deadline")
@@ -157,7 +157,7 @@ func TestPlannedStopResumesOnCheckpointTarget(t *testing.T) {
 			if got := check(t, q, b, nil).Job; got != nil {
 				t.Fatal("resumed across targets while A was busy", got.ID)
 			}
-			if h := waitFor(t, q, j.ID); h == nil || h.Kind != checkpointTargetHold {
+			if h := waitFor(t, q, j.ID); h == nil || h.Kind != "waiting_for_worker" || h.code != checkpointTargetHold {
 				t.Fatal("busy wait not explained", h)
 			}
 			finish(t, q, busy, true)
