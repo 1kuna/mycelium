@@ -1,0 +1,159 @@
+#!/usr/bin/env bash
+# See docs/development.md#reuse-the-ci-listener.
+set -euo pipefail
+
+# Full-history entry point on the worker. The bundle contains only the event
+# commit and its ancestors. Install it in the staged source with no remote.
+if [[ ${1:-} == restore ]]; then
+  shift
+  git init --quiet --template=
+  git -c fetch.fsckObjects=true fetch --quiet --no-tags "$PWD/.myce-ci.bundle" HEAD
+  git checkout --quiet --detach --force FETCH_HEAD
+  rm -- .myce-ci.bundle .myce-ci.sh
+  exec "$@"
+fi
+
+die() { printf '%s\n' "$*" >&2; exit 64; }
+usage() {
+  die 'usage: myce-ci.sh [--dev] run source-only|full-history SHA PROJECT RUN_ID:RUN_ATTEMPT ENTRY... | myce-ci.sh [--dev] cancel SHA PROJECT RUN_ID:RUN_ATTEMPT ENTRY...'
+}
+
+umask 077
+scratch=${RUNNER_TEMP:-${TMPDIR:-/tmp}}
+client=(env -i HOME="$HOME" PATH="$PATH" TMPDIR="$scratch")
+if [[ ${1:-} == --dev ]]; then
+  shift
+  [[ -n ${MYCE_DEV_SESSION_ROOT:-} && ${MYCE_QUEUE:-} =~ ^http://127\.0\.0\.1:[0-9]+$ ]] ||
+    die '--dev requires a local myce dev command session'
+  client+=(MYCE_DEV_SESSION_ROOT="$MYCE_DEV_SESSION_ROOT" MYCE_QUEUE="$MYCE_QUEUE" MYCE_TOKEN="${MYCE_TOKEN:?}")
+fi
+client+=(myce)
+
+operation=${1:-}
+case $operation in
+  run)
+    [[ $# -ge 6 ]] || usage
+    mode=$2
+    [[ $mode == source-only || $mode == full-history ]] || usage
+    shift 2
+    ;;
+  cancel) shift ;;
+  *) usage ;;
+esac
+[[ $# -ge 4 ]] || usage
+sha=$1 project=$2 attempt=$3
+shift 3
+[[ $sha =~ ^[0-9a-f]{40}$ && $project =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]*$ &&
+   $attempt =~ ^[0-9]+:[0-9]+$ ]] || usage
+job_key() { printf 'main-ci:%s:%s:%s' "$sha" "$1" "$attempt"; }
+seen=' '
+for entry in "$@"; do
+  [[ $entry =~ ^[a-z0-9][a-z0-9._-]{0,63}$ ]] || usage
+  [[ $seen != *" $entry "* ]] || die 'List each CI entry once.'
+  seen+="$entry "
+  key=$(job_key "$entry")
+  [[ ${#key} -le 128 ]] || die 'The CI submission key exceeds 128 characters. Shorten the entry name.'
+done
+if [[ $operation == cancel ]]; then
+  failed=0
+  for entry in "$@"; do
+    if "${client[@]}" cancel --wait --project "$project" --key "$(job_key "$entry")" >/dev/null 2>&1; then
+      printf '%s: cleanup confirmed\n' "$entry"
+    else
+      printf '%s: cleanup unconfirmed\n' "$entry"
+      failed=1
+    fi
+  done
+  exit "$failed"
+fi
+
+[[ $(git rev-parse --show-prefix 2>/dev/null) == "" &&
+   $(git rev-parse --verify HEAD 2>/dev/null) == "$sha" ]] ||
+  die 'Check out the exact event SHA and run from the repository root.'
+
+if [[ $mode == full-history ]]; then
+  [[ $(git rev-parse --is-shallow-repository 2>/dev/null) == false ]] ||
+    die 'full-history requires a complete Git checkout. Set actions/checkout fetch-depth: 0, or choose source-only.'
+fi
+git cat-file -e "$sha:.mycelium/adapter.yaml" 2>/dev/null &&
+  git diff --quiet "$sha" -- .mycelium/adapter.yaml 2>/dev/null ||
+  die 'Commit .mycelium/adapter.yaml in the event SHA and use its checked-out contents.'
+
+private=$(mktemp -d "$scratch/myce-ci.XXXXXXXX")
+inputs=()
+if [[ $mode == full-history ]]; then
+  bundle=$private/source.bundle
+  trap 'rm -f -- "$bundle"' EXIT
+  # Include the ancestry of the checked-out SHA, without unrelated refs,
+  # configuration, hooks, or credentials from the listener checkout.
+  git --no-replace-objects bundle create "$bundle" HEAD >"$private/bundle.log" 2>&1 &&
+    [[ $(git bundle list-heads "$bundle" HEAD 2>>"$private/bundle.log") == "$sha HEAD" ]] ||
+    die 'Could not bundle the complete history of the event SHA. Inspect the private bundle log.'
+  inputs=(--input ".myce-ci.bundle=$bundle" --input ".myce-ci.sh=$0")
+fi
+
+report() {
+  printf '%s\n' "$1"
+  if [[ -n ${GITHUB_STEP_SUMMARY:-} ]]; then
+    printf '%s\n' "$1" >>"$GITHUB_STEP_SUMMARY"
+  fi
+}
+
+pids=()
+entries=("$@")
+stopped=0
+stop_runs() {
+  stopped=1
+  kill -TERM ${pids[@]+"${pids[@]}"} 2>/dev/null || :
+}
+trap stop_runs INT TERM
+report "Main CI source: $sha ($mode)"
+for i in "${!entries[@]}"; do
+  entry=${entries[i]}
+  # Bash 3.2 on macOS treats empty arrays as unset under nounset.
+  "${client[@]}" run --entry "$entry" --key "$(job_key "$entry")" --out "$private/$i-results" \
+    ${inputs[@]+"${inputs[@]}"} >"$private/$i.stdout" 2>"$private/$i.stderr" &
+  pids[i]=$!
+  if [[ $stopped == 1 ]]; then
+    kill -TERM "${pids[i]}" 2>/dev/null || :
+  fi
+done
+
+failed=0
+for i in "${!entries[@]}"; do
+  pid=${pids[i]}
+  # An interrupted shell wait resumes only to collect the same child.
+  while :; do
+    code=0
+    wait "$pid" || code=$?
+    [[ $code -gt 128 ]] && kill -0 "$pid" 2>/dev/null || break
+  done
+  unset 'pids[i]'
+  # The CLI emits the receipt on stderr and payload logs on stdout.
+  job=$(awk -v key="$(job_key "${entries[i]}")" -v project="$project" '
+    $1 ~ /^[A-Za-z0-9_-]+$/ {
+      tail = ": project " project ", key " key
+      if ($0 == $1 " submitted" tail || $0 == $1 " submitted (reused)" tail) {
+        print $1
+        exit
+      }
+    }
+  ' "$private/$i.stderr")
+  case $code in
+    0)
+      if [[ -n $job ]]; then
+        state=succeeded
+      else
+        state='infrastructure failure (missing receipt)'
+        code=125
+      fi
+      ;;
+    126) state=detached ;;
+    2|125) state='infrastructure failure' ;;
+    64|65|69|74|75|78) state="submission refused (exit $code)" ;;
+    *) state="failed (exit $code)" ;;
+  esac
+  [[ $code == 0 ]] || failed=1
+  report "$sha ${entries[i]}: $state; job ${job:-none}"
+done
+exit "$((failed || stopped))"
