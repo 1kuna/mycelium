@@ -4803,6 +4803,9 @@
         "checkpoint_floor_missing": {
           "$ref": "#/$defs/CheckpointFloorMissing"
         },
+        "memory_pressure": {
+          "type": "boolean"
+        },
         "model_snapshot_resume_missing": {
           "$ref": "#/$defs/ModelSnapshotResumeMissing"
         },

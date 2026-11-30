@@ -716,6 +716,48 @@ func TestMemoryPoolReplay1813(t *testing.T) {
 	}
 }
 
+func TestMemoryPoolLiveRAMAdmitsOnConfirmedLinuxWorker(t *testing.T) {
+	q, _ := fixture(t)
+	m := m3Machine()
+	m.GPU = "xpu"
+	m.Capabilities = append(m.Capabilities, pooledMemoryCapability, jointMemoryCapability)
+	m.Release = &RunningRelease{Version: "candidate"}
+	m.MemoryEnforcement = "memory ceilings enforced (cgroup v2)"
+	m.CapabilityProfile.Accelerators = []AcceleratorProfile{{Type: "xpu", MemoryBytes: 32 << 30}}
+	for i := range m.Devices {
+		m.Devices[i].Platform = "xpu"
+		m.Devices[i].TotalMemoryGB, m.Devices[i].BudgetGB, m.Devices[i].FreeMemoryGB = 30, 30, 30
+	}
+	s := spec("experiment")
+	s.Needs.Platform = Platform{Required: []string{"xpu"}}
+	s.Needs.GPU = &GPUSelection{Devices: []string{"1"}}
+	s.Needs.MemoryGB, s.Needs.HostMemoryGB = 24, 16
+	demand := submit(t, q, s)
+	if next := assignedJob(machineCheck(t, q, m)); next != nil {
+		t.Fatal("offered work before containment was confirmed")
+	}
+	m.MemoryContainment = &MemoryContainment{State: "available"}
+	next := assignedJob(machineCheck(t, q, m))
+	if next == nil || next.ID != demand.ID || !slices.Equal(next.AllocatedDevices, []string{"1"}) {
+		t.Fatalf("confirmed live-RAM worker did not get its card-1 job: %s", job(t, q, demand.ID).Reason)
+	}
+
+	// Zero is valid only for a dedicated worker with acknowledged live RAM
+	// and delegated per-attempt controls.
+	for _, change := range []func(*Machine){
+		func(m *Machine) { m.SharedHost = &SharedHostProfile{InteractiveReserveGB: 1} },
+		func(m *Machine) { m.HostMemoryBudgetMeasured = true },
+		func(m *Machine) { m.hostMemoryAllowanceActive = true },
+		func(m *Machine) { m.Capabilities = []string{pooledMemoryCapability} },
+	} {
+		blocked := m
+		change(&blocked)
+		if hold := workerMemoryHold(&blocked); hold == nil || hold.Kind != workerMemoryContainmentReason {
+			t.Fatalf("invalid zero allowance should fail closed: %+v", hold)
+		}
+	}
+}
+
 func TestMemoryPoolMixedFleetKeepsRunningEnvelope(t *testing.T) {
 	path, root := filepath.Join(t.TempDir(), "queue.db"), t.TempDir()
 	clock := &fakeClock{now: time.Date(2026, 10, 8, 0, 0, 0, 0, time.UTC)}

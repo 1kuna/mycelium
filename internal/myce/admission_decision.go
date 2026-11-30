@@ -344,6 +344,7 @@ const (
 	predicateSharedHostBackoff    AdmissionPredicate = "shared_host_backoff"
 	predicateWorkerMemoryContract AdmissionPredicate = "worker_memory_contract"
 	predicateSharedHostProfile    AdmissionPredicate = "shared_host_profile"
+	predicateSharedHostPressure   AdmissionPredicate = "shared_host_pressure"
 	predicateStagingHostRetry     AdmissionPredicate = "staging_host_retry"
 	predicateStagingStorageFull   AdmissionPredicate = stagingStorageHold
 	predicateStartupRelease       AdmissionPredicate = "startup_release"

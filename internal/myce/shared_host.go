@@ -51,6 +51,14 @@ func (q *Queue) sharedHostAdmissionRefusal(j *Job, m *Machine) string {
 	return ""
 }
 
+func (q *Queue) sharedHostAdmissionHold(j *Job, m *Machine) (*Hold, AdmissionPredicate) {
+	why := q.sharedHostAdmissionRefusal(j, m)
+	if m.SharedHostReason != "" && m.SharedHostReason == q.hostPressureReason(m) {
+		return newHold("shared_host_pressure", why), predicateSharedHostPressure
+	}
+	return reasonHold("capability", why), predicateSharedHostProfile
+}
+
 // sharedHostRefusal names the failed shared-host condition and its fix, so a
 // refusal and resolve explain the same rule (#548). Empty means admitted.
 func sharedHostRefusal(j *Job, m *Machine) string {

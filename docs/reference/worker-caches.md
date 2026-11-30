@@ -421,12 +421,14 @@ up to the existing 10-second network allowance, accommodating the measured slow
 share without delaying heartbeats. Cold observations, completed failures and
 probes still pending after that allowance fence checkpoint-dependent work.
 
-The per-environment limit and filesystem-pressure trim protect prepared
-environments for 24 hours after preparation or last use (including
-qualification checks and completion of long-running jobs). The routine
-combined cache budget can retire an unused, unreferenced prefix earlier.
-Active attempt/build locks also protect them. If protected entries fill the
-configured limit, preparation refuses capacity rather than evicting them.
+Filesystem-pressure trim protects prepared environments for 24 hours after
+preparation or last use (including qualification checks and completion of
+long-running jobs). If a new build exceeds the environment-cache allowance,
+admission can retire an older prefix even within those 24 hours once the use
+and build locks are free and the queue confirms no job references it. The
+routine combined cache budget can also retire unused, unreferenced prefixes
+earlier. If protected entries fill the configured limit, preparation refuses
+capacity.
 Evictions record the environment key and cache-limit reason in the worker log.
 
 To reclaim unused prepared environments without admitting a new preparation,

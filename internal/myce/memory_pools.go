@@ -82,11 +82,18 @@ func workerMemoryHold(m *Machine) *Hold {
 	if !workerUsesMemoryPools(m) {
 		return newHold(workerMemoryReleaseReason, "worker must upgrade before receiving new work")
 	}
-	if !slices.Contains(m.Capabilities, sampledMemoryCapability) &&
-		(m.MemoryContainment == nil || m.MemoryContainment.State != "available" || m.HostMemoryBudgetGB <= 0) {
-		return newHold(workerMemoryContainmentReason, "worker must confirm its memory slice ceiling before receiving new work")
+	if slices.Contains(m.Capabilities, sampledMemoryCapability) {
+		return nil
 	}
-	return nil
+	// A dedicated worker can confirm delegation and the parent slice's
+	// uncapped state. The live RAM gate and per-attempt cgroups still apply.
+	liveRAM := m.HostMemoryBudgetGB == 0 && !m.HostMemoryBudgetMeasured &&
+		m.SharedHost == nil && !m.hostMemoryAllowanceActive &&
+		slices.Contains(m.Capabilities, jointMemoryCapability)
+	if m.MemoryContainment != nil && m.MemoryContainment.State == "available" && (m.HostMemoryBudgetGB > 0 || liveRAM) {
+		return nil
+	}
+	return newHold(workerMemoryContainmentReason, "worker must confirm its memory slice policy before receiving new work")
 }
 
 // The r6.35 queue supplies an envelope. Keep its figures as estimates for
