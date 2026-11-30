@@ -1,0 +1,184 @@
+// This test is overlaid onto both source revisions by gate-release-perf.py.
+package myce
+
+import (
+	"encoding/json"
+	"errors"
+	"io"
+	"log"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+)
+
+type releaseReplayReport struct {
+	LoadNS    int64             `json:"load_ns"`
+	Phases    map[string]int64  `json:"phases_ns"`
+	CheckinNS []int64           `json:"checkin_ns"`
+	Jobs      map[string]string `json:"jobs"` // Empty destination means no start offer.
+	Workers   int               `json:"workers"`
+}
+
+type releaseReplayTransport struct{ handler http.Handler }
+
+func (r releaseReplayTransport) RoundTrip(request *http.Request) (*http.Response, error) {
+	defer request.Body.Close()
+	response := httptest.NewRecorder()
+	r.handler.ServeHTTP(response, request)
+	return response.Result(), nil
+}
+
+func TestReleaseQueueReplay(t *testing.T) {
+	dir := os.Getenv("MYCE_REPLAY_DIR")
+	at, err := time.Parse(time.RFC3339Nano, os.Getenv("MYCE_REPLAY_AT"))
+	if dir == "" || err != nil {
+		t.Fatal("replay sandbox and snapshot time required")
+	}
+	// Runtime logging can contain deploy-specific data. Emit only timings and
+	// the comparison keys to a private report, never the queue's own logs.
+	log.SetOutput(io.Discard)
+	proof := releaseReplayReport{Phases: map[string]int64{}, Jobs: map[string]string{}}
+	clock := &fakeClock{now: at}
+	started := time.Now()
+	previous := started
+	q, err := Open(filepath.Join(dir, "queue.db"), filepath.Join(dir, "checkpoints"), clock,
+		WithFileStore(filepath.Join(dir, "files"), 100<<30, false),
+		WithStartupTrace(func(phase string) {
+			now := time.Now()
+			proof.Phases[phase] = now.Sub(previous).Nanoseconds()
+			previous = now
+		}))
+	proof.LoadNS = time.Since(started).Nanoseconds()
+	if err != nil {
+		t.Logf("startup elapsed %.3fs", float64(proof.LoadNS)/1e9)
+		if strings.Contains(err.Error(), "verify frozen bundle") {
+			t.Fatal("startup could not verify frozen bundles in the private file store")
+		}
+		t.Fatal("could not open the private queue state")
+	}
+	defer func() {
+		if q.Close() != nil {
+			t.Error("could not close the private queue")
+		}
+	}()
+	reports, err := replayWorkerReports(q, proof.Jobs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proof.Workers = len(reports)
+	if proof.Workers == 0 {
+		t.Fatal("snapshot has no reporting workers")
+	}
+
+	const token = "offline-queue-replay"
+	handler := API{Queue: q, Token: token}.Handler()
+	client := Client{URL: "http://replay.invalid", Token: token, Clock: clock,
+		HTTP: &http.Client{Transport: releaseReplayTransport{handler}}}
+	// Measure three full sweeps: reconciliation and two ordinary rounds.
+	// Keep going while offers make progress, within the waiting-job count.
+	// No job, model or preparation is ever executed.
+	for round := range 3 + len(proof.Jobs) {
+		newOffers := 0
+		for i := range reports {
+			report := &reports[i]
+			var reply Reply
+			begin := time.Now()
+			err := client.Call(t.Context(), http.MethodPost, "/api/workers/checkin", *report, &reply)
+			if err != nil {
+				var refusal *HTTPError
+				if errors.As(err, &refusal) {
+					t.Fatalf("check-in %d in sweep %d refused (HTTP %d)", i+1, round+1, refusal.Status)
+				}
+				t.Fatalf("check-in %d in sweep %d refused", i+1, round+1)
+			}
+			if round < 3 {
+				proof.CheckinNS = append(proof.CheckinNS, time.Since(begin).Nanoseconds())
+			}
+			for _, offer := range reply.Attempts {
+				if offer.Job == nil {
+					continue
+				}
+				j := offer.Job
+				if dest, waiting := proof.Jobs[j.ID]; waiting && dest == "" {
+					proof.Jobs[j.ID] = report.Machine.ID
+					newOffers++
+				}
+				// Acknowledge assignments as staged. Never claim a payload
+				// started or released just to make space for the next job.
+				if !slices.ContainsFunc(report.Attempts, func(a AttemptReport) bool {
+					return a.ID == offer.ID && a.Attempt == offer.Attempt
+				}) {
+					report.Attempts = append(report.Attempts, AttemptReport{
+						Execution: offer.Execution, Session: report.Machine.Session,
+					})
+				}
+			}
+		}
+		if round >= 2 && newOffers == 0 {
+			break
+		}
+	}
+	data, err := json.Marshal(proof)
+	if err != nil || os.WriteFile(filepath.Join(dir, "report.json"), data, 0600) != nil {
+		t.Fatal("could not write the private comparison report")
+	}
+}
+
+// Startup restores the durable inventories and custody. Use that evidence for
+// both legs and replay the same workers in stable order. No live probes, owner
+// presence changes or fresh measurements are inferred from the snapshot.
+func replayWorkerReports(q *Queue, waiting map[string]string) ([]Checkin, error) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	var reports []Checkin
+	var catalog string
+	for _, m := range q.s.Machines {
+		if m.Gone || m.Session == "" {
+			continue
+		}
+		if m.ModelConfigHash != "" {
+			if catalog != "" && catalog != m.ModelConfigHash {
+				return nil, errors.New("snapshot workers disagree on the model catalog")
+			}
+			catalog = m.ModelConfigHash
+		}
+		reports = append(reports, Checkin{Machine: cloneMachine(m), AttemptProtocol: keyedAttemptProtocol, period: time.Second})
+	}
+	// Restore the catalog fingerprint agreed by the saved inventory.
+	// The sandbox never loads the installed model catalog or runs a model.
+	q.models.legacyHash = catalog
+	slices.SortFunc(reports, func(a, b Checkin) int { return strings.Compare(a.Machine.ID, b.Machine.ID) })
+	byMachine := make(map[string]*Checkin, len(reports))
+	for i := range reports {
+		byMachine[reports[i].Machine.ID] = &reports[i]
+	}
+	for _, j := range q.s.Jobs {
+		if j.State == "queued" || j.State == "paused" {
+			waiting[j.ID] = ""
+		}
+		for _, copy := range j.Copies {
+			report := byMachine[copy.Machine]
+			if report == nil || copy.Session != report.Machine.Session || copy.ReleaseConfirmed || copy.ReleasedAt != nil {
+				continue
+			}
+			report.Attempts = append(report.Attempts, AttemptReport{
+				Execution: Execution{ID: j.ID, Attempt: copy.Attempt, Progress: copy.Progress},
+				Session:   copy.Session, Started: copy.StartedAt != nil,
+			})
+		}
+	}
+	for i := range reports {
+		slices.SortFunc(reports[i].Attempts, func(a, b AttemptReport) int {
+			if a.ID != b.ID {
+				return strings.Compare(a.ID, b.ID)
+			}
+			return a.Attempt - b.Attempt
+		})
+	}
+	return reports, nil
+}

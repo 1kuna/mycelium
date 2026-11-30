@@ -1,161 +1,244 @@
 #!/usr/bin/env python3
-"""Run and report the release performance gate inside one worker assignment."""
+"""Qualify two queue builds against a private SQLite backup on this host."""
 
 import argparse
-from decimal import Decimal
+import datetime
+import json
+import math
+import os
 from pathlib import Path
 import re
+import shutil
+import stat
 import subprocess
+import sys
 import tempfile
 
 
-CHECKIN = "BenchmarkStatusReadCheckinContention"
-CHECKIN_LIMIT_MS = 500
-OTHER_BENCHMARKS = (
-    "BenchmarkCheckinRetainedHistoryContention",
-    "BenchmarkDevFanOutBurst62",
-    "BenchmarkDevProductionStart",
-)
+REPO = Path(__file__).resolve().parents[1]
+PROBE = Path(__file__).with_name("release-replay.go.txt").resolve()
 PUBLIC_REPO = "https://github.com/1kuna/mycelium.git"
 
 
-def logged_run(log, label, args, cwd):
-    print(f"=== {label} ===", file=log, flush=True)
-    result = subprocess.run(args, cwd=cwd, stdout=subprocess.PIPE,
-                            stderr=subprocess.STDOUT, text=True, errors="replace")
-    print(result.stdout, end="", file=log)
-    print(f"exit={result.returncode}", file=log, flush=True)
-    return result
+def private_copy(path, directory=False):
+    path = path.resolve(strict=True)
+    for parent in (path, *path.parents):
+        if (parent / ".git").exists():
+            raise ValueError("replay inputs must be outside Git checkouts")
+    info = path.stat()
+    expected = stat.S_ISDIR if directory else stat.S_ISREG
+    if not expected(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise ValueError("replay inputs must be owned by you and private (0700 directory or 0600 file)")
+    if not directory:
+        if any(Path(str(path) + suffix).exists() for suffix in ("-wal", "-shm", "-journal", ".lock")):
+            raise ValueError("use a completed SQLite backup without database sidecars or a queue lock")
+        with path.open("rb") as source:
+            if source.read(16) != b"SQLite format 3\0":
+                raise ValueError("expected a SQLite backup")
+    return path
 
 
-def prepare_baseline(log, revision, source):
-    source.mkdir()
-    for args in (
-        ["git", "init", "-q"],
-        ["git", "fetch", "--depth=1", "--no-tags", PUBLIC_REPO, revision],
-        ["git", "checkout", "-q", "--detach", "FETCH_HEAD"],
-    ):
-        if logged_run(log, "deployed baseline source", args, source).returncode:
-            raise RuntimeError("could not fetch or check out the deployed baseline")
-    actual = logged_run(log, "deployed baseline identity", ["git", "rev-parse", "HEAD"], source)
-    if actual.returncode or actual.stdout.strip() != revision:
-        raise RuntimeError("deployed baseline source identity mismatch")
-
-
-def build(log, label, source, binary):
-    result = logged_run(log, label, ["go", "test", "-c", "-o", str(binary), "./internal/myce"], source)
-    if result.returncode:
-        raise RuntimeError(f"{label} failed (exit {result.returncode})")
-
-
-def bench(log, label, source, binary, names):
-    pattern = "^(" + "|".join(names) + ")$"
-    # Go's default benchmark output groups diagnostics under the FAIL header.
-    return logged_run(log, label, [str(binary), "-test.run=^$", f"-test.bench={pattern}",
-                                  "-test.benchtime=1x", "-test.count=1",
-                                  "-test.timeout=30m"], source / "internal/myce")
-
-
-def benchmark_row(name, output):
-    return re.search(rf"^{name}(?:-\d+)?[ \t]+1[ \t]+\S", output, re.MULTILINE)
-
-
-def duration_ms(value):
-    # Go durations can combine units, e.g. 1m1.2s, and preserve nanoseconds.
-    units = {"ns": Decimal("0.000001"), "µs": Decimal("0.001"), "ms": 1,
-             "s": 1000, "m": 60000, "h": 3600000}
-    pattern = r"(\d+(?:\.\d+)?)(ns|µs|ms|s|m|h)"
-    if not re.fullmatch(rf"(?:{pattern})+", value):
-        raise ValueError(f"invalid check-in p99 duration {value!r}")
-    return sum(Decimal(amount) * units[unit] for amount, unit in re.findall(pattern, value))
-
-
-def checkin_ms(result):
-    # Go omits the benchmark metric row on failure. The fixture logs the exact
-    # duration on both outcomes, including at the 500 ms boundary.
-    output = result.stdout
-    measurement = r"status_read_contention_test\.go:\d+: 100 check-ins with 62 concurrent observation readers: p99=(\S+) max=\S+"
-    values = re.findall(rf"^\s+{measurement}$", output, re.MULTILINE)
-    if len(values) != 1:
-        raise ValueError(f"expected one check-in p99 measurement (exit {result.returncode})")
-    value, = values
-    ms = duration_ms(value)
-    if result.returncode == 0 and output.rstrip().endswith("\nPASS") and benchmark_row(CHECKIN, output):
-        return ms
-
-    # A baseline miss is usable. Only accept the benchmark's explicit latency
-    # error and reject other fixture, process or cleanup failures.
-    failure = rf"status_read_contention_test\.go:\d+: check-in p99 {re.escape(value)} exceeds half the 1s heartbeat interval"
-    bound_only = rf"^--- FAIL: {CHECKIN}\n[ \t]+{measurement}\n[ \t]+{failure}\nFAIL\s*\Z"
-    if result.returncode == 1 and ms >= CHECKIN_LIMIT_MS and re.search(bound_only, output, re.MULTILINE):
-        return ms
-    raise ValueError(f"check-in benchmark errored (exit {result.returncode}); see release-perf.log")
-
-
-def checkin_leg(log, label, source, binary):
-    try:
-        value = checkin_ms(bench(log, label, source, binary, (CHECKIN,)))
-    except (OSError, ValueError) as exc:
-        return None, f"ERROR ({exc})"
-    return value, f"{value:f} ms"
-
-
-def run_gate(report, log, candidate, scratch, revision):
+def checkout(revision, target, scratch):
     if not re.fullmatch("[0-9a-f]{40}", revision):
-        print("Paired check-in FAIL (missing or invalid deployed baseline; supply its full commit SHA)", file=report)
-        return False
-    print(f"Deployed baseline: {revision}", file=report)
-    baseline = scratch / "baseline"
-    baseline_binary = scratch / "baseline.test"
-    candidate_binary = scratch / "candidate.test"
-    try:
-        prepare_baseline(log, revision, baseline)
-        build(log, "deployed baseline build", baseline, baseline_binary)
-        build(log, "candidate build", candidate, candidate_binary)
-    except (OSError, RuntimeError) as exc:
-        print(f"Paired check-in FAIL (setup failed: {exc}); see release-perf.log", file=report)
-        return False
+        raise ValueError("supply the full commit SHA")
+    archive = scratch / (target.name + ".tar")
+    exists = subprocess.run(["git", "cat-file", "-e", revision + "^{commit}"], cwd=REPO,
+                            stderr=subprocess.DEVNULL).returncode == 0
+    args = ["git"]
+    if exists:
+        args.extend(["-C", str(REPO)])
+    else:
+        fetched = scratch / (target.name + "-fetch")
+        fetched.mkdir()
+        args.extend(["-C", str(fetched)])
+        subprocess.run([*args, "init", "-q"], check=True)
+        subprocess.run([*args, "fetch", "--depth=1", "--no-tags", PUBLIC_REPO, revision], check=True)
+        actual = subprocess.check_output([*args, "rev-parse", "FETCH_HEAD"], text=True).strip()
+        if actual != revision:
+            raise ValueError("deployed commit identity mismatch")
+    subprocess.run([*args, "archive", "--format=tar", "-o", str(archive), revision], check=True)
+    target.mkdir()
+    subprocess.run(["tar", "-xf", str(archive), "-C", str(target)], check=True)
+    archive.unlink()
+    return target
 
-    standalone, standalone_detail = checkin_leg(
-        log, "candidate standalone (informational)", candidate, candidate_binary)
-    if standalone is not None:
-        status = "PASS" if standalone < CHECKIN_LIMIT_MS else "FAIL"
-        standalone_detail = f"{status} ({standalone_detail})"
-    print(f"Standalone check-in (informational): {standalone_detail}", file=report)
 
-    deployed, deployed_detail = checkin_leg(log, "paired deployed baseline", baseline, baseline_binary)
-    paired, paired_detail = checkin_leg(log, "paired candidate", candidate, candidate_binary)
-    paired_pass = deployed is not None and paired is not None and paired < CHECKIN_LIMIT_MS
-    print(f"Paired check-in {'PASS' if paired_pass else 'FAIL'} (candidate < {CHECKIN_LIMIT_MS} ms): "
-          f"candidate {paired_detail}, deployed baseline {deployed_detail}", file=report)
+def build(source, binary):
+    overlay = binary.with_suffix(".json")
+    overlay.write_text(json.dumps({"Replace": {
+        str(source / "internal/myce/zz_release_replay_test.go"): str(PROBE),
+    }}))
+    env = {key: os.environ[key] for key in os.environ if not key.startswith("MYCE_")}
+    env.update(CGO_ENABLED="0", GOWORK="off")
+    # Build without opening or passing paths to either private input.
+    subprocess.run(["go", "test", "-c", "-overlay", str(overlay), "-o", str(binary),
+                    "./internal/myce"], cwd=source, env=env, check=True)
 
-    # These remain the candidate's standalone benchmarks, with their Go
-    # assertions (including the production start bound) deciding the result.
-    result = bench(log, "candidate release benchmarks", candidate, candidate_binary, OTHER_BENCHMARKS)
-    others_pass = result.returncode == 0
-    for name in OTHER_BENCHMARKS:
-        passed = benchmark_row(name, result.stdout) and not re.search(rf"^--- FAIL: {name}\b", result.stdout, re.MULTILINE)
-        print(f"{name} {'PASS' if passed else 'FAIL'}", file=report)
-        others_pass = others_pass and bool(passed)
+
+def copy_backup(source, dest):
+    if sys.platform == "darwin":
+        if subprocess.run(["cp", "-c", str(source), str(dest)], stderr=subprocess.DEVNULL).returncode == 0:
+            return
+    shutil.copyfile(source, dest)
+
+
+def prepare_run(state, files, work):
+    work.mkdir(mode=0o700)
+    backup = work / "queue.db"
+    # The exported database is v3 state. Match the format marker written
+    # by a v3 install before opening a directory that already has data.
+    (work / ".myce-format").write_text("v3\n")
+    copy_backup(state, backup)
+    # Evict only this leg's copy, when supported. The live DB and host cache
+    # settings are untouched. APFS uses a clone instead of warming by copying.
+    if hasattr(os, "posix_fadvise"):
+        with backup.open("rb") as data:
+            os.fsync(data.fileno())
+            os.posix_fadvise(data.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+    if files:
+        blobs = work / "files" / "blobs"
+        blobs.mkdir(parents=True)
+        (blobs.parent / ".myce-format").write_text("v3\n")
+        if (files / "blobs").is_symlink():
+            raise ValueError("private file-store blobs directory must be local")
+        for blob in (files / "blobs").iterdir():
+            if not re.fullmatch("[0-9a-f]{64}", blob.name) or blob.is_symlink() or not blob.is_file():
+                raise ValueError("private file-store blobs must be regular SHA-256 named files")
+            copy_backup(blob, blobs / blob.name)
+
+
+def sandbox_command(work, binary):
+    run = [str(binary), "-test.run=^TestReleaseQueueReplay$", "-test.timeout=5m"]
+    if sys.platform == "darwin":
+        profile = ("(version 1)(allow default)(deny network*)(deny file-write*)"
+                   f"(allow file-write* (subpath {json.dumps(str(work))}))"
+                   '(deny file-read-data (subpath "/Users") (subpath "/Volumes")'
+                   ' (subpath "/Network") (subpath "/mnt") (subpath "/private/tmp")'
+                   ' (subpath "/private/var/folders"))'
+                   f"(allow file-read-data (literal {json.dumps(str(binary))})"
+                   f" (subpath {json.dumps(str(work))}))")
+        return ["/usr/bin/sandbox-exec", "-p", profile, *run]
+    if sys.platform == "linux" and shutil.which("bwrap"):
+        return ["bwrap", "--unshare-all", "--die-with-parent",
+                "--dev", "/dev", "--proc", "/proc",
+                "--ro-bind", "/sys/fs/cgroup", "/sys/fs/cgroup",
+                "--ro-bind", str(binary), "/replay",
+                "--bind", str(work), str(work), "--chdir", str(work), "/replay", *run[1:]]
+    raise ValueError("replay requires macOS sandbox-exec or Linux bubblewrap with namespaces enabled")
+
+
+def run_leg(binary, work, at):
+    env = {"PATH": os.defpath, "HOME": str(work), "TMPDIR": str(work),
+           "GOMAXPROCS": os.environ.get("GOMAXPROCS", "4"),
+           "MYCE_REPLAY_DIR": str(work), "MYCE_REPLAY_AT": at}
+    result = subprocess.run(sandbox_command(work, binary), cwd=work, env=env,
+                            text=True, capture_output=True, timeout=330)
     if result.returncode:
-        print(f"Candidate release benchmarks exited {result.returncode}; see release-perf.log", file=report)
-    return paired_pass and others_pass
+        # The queue's raw error stream stays out of the report. Allow only the
+        # fixed probe diagnostics, never panic output or arbitrary log lines.
+        diagnostics = re.findall(
+            r"release_replay_test\.go:\d+: (startup elapsed [0-9.]+s|"
+            r"startup could not verify frozen bundles in the private file store|"
+            r"could not (?:open|close) the private queue(?: state)?|"
+            r"snapshot has no reporting workers|snapshot workers disagree on the model catalog|"
+            r"check-in \d+ in sweep \d+ refused(?: \(HTTP \d+\))?)",
+            result.stdout)
+        raise ValueError("isolated replay failed" + (" (" + ", ".join(diagnostics) + ")" if diagnostics else
+                         " (check sandbox availability and private state inputs)"))
+    return json.loads((work / "report.json").read_text())
+
+
+def percentile(values, fraction):
+    if not values or any(v <= 0 for v in values):
+        raise ValueError("replay produced no valid check-in latencies")
+    return sorted(values)[math.ceil(fraction * len(values)) - 1]
+
+
+def compare(deployed, candidate, report):
+    passed = True
+
+    def metric(label, old, new, unit, threshold):
+        nonlocal passed
+        if old <= 0 or new <= 0:
+            raise ValueError(f"invalid {label} measurement")
+        regressed = new > threshold
+        passed &= not regressed
+        print(f"{label}: {old / unit:.3f} -> {new / unit:.3f} ({new / old:.2f}x)"
+              + (" REGRESSION" if regressed else ""), file=report)
+
+    metric("load (s)", deployed["load_ns"], candidate["load_ns"], 1e9, deployed["load_ns"] * 1.5)
+    for phase in sorted(deployed["phases_ns"].keys() | candidate["phases_ns"].keys()):
+        old = deployed["phases_ns"].get(phase)
+        new = candidate["phases_ns"].get(phase)
+        print(f"  {phase} (s): "
+              + " -> ".join(f"{x / 1e9:.3f}" if x is not None else "-" for x in (old, new)), file=report)
+
+    old_samples, new_samples = deployed["checkin_ns"], candidate["checkin_ns"]
+    print(f"check-in samples: {len(old_samples)} -> {len(new_samples)}", file=report)
+    print(f"replayed workers: {deployed['workers']} -> {candidate['workers']}", file=report)
+    passed &= deployed["workers"] == candidate["workers"]
+    for name, p in (("p50", 0.5), ("p99", 0.99)):
+        old, new = percentile(old_samples, p), percentile(new_samples, p)
+        # Millisecond-scale fsync jitter on the private host is not a
+        # regression. Keep a 10 ms margin below the relative decision bound.
+        metric(f"check-in {name} (ms)", old, new, 1e6, max(old * 1.5, old + 10_000_000))
+
+    old, new = deployed["jobs"], candidate["jobs"]
+    print("waiting job                          deployed -> candidate", file=report)
+    for job in sorted(old.keys() | new.keys()):
+        before, after = old.get(job), new.get(job)
+        label = ""
+        if before is None or after is None:
+            label = " SNAPSHOT DIFFERENCE"
+        elif before and not after:
+            label = " REGRESSION"
+        elif before and after and before != after:
+            label = " REVIEW PLACEMENT"
+        elif after and not before:
+            print(f"{job}  waiting -> {after} NEW OFFER", file=report)
+            continue
+        passed &= not label
+        print(f"{job}  {before or 'waiting'} -> {after or 'waiting'}{label}", file=report)
+    print("PASS" if passed else "FAIL", file=report)
+    return passed
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--baseline", default="", help="full commit SHA of the deployed release")
+    parser.add_argument("--state", type=Path, required=True, help="path to the completed private SQLite backup")
+    parser.add_argument("--baseline", required=True, help="full commit SHA of the deployed release")
+    parser.add_argument("--candidate", help="full candidate commit SHA (default: current checkout)")
+    parser.add_argument("--files", type=Path, help="private directory containing copied blobs/ for frozen bundles")
+    parser.add_argument("--at", required=True, help="UTC RFC3339 time when the SQLite snapshot was taken")
     args = parser.parse_args()
-    with tempfile.TemporaryDirectory(prefix="release-perf-") as scratch, \
-            open("release-perf.txt", "w") as report, open("release-perf.log", "w") as log:
-        try:
-            passed = run_gate(report, log, Path.cwd(), Path(scratch), args.baseline)
-        except OSError as exc:
-            print(f"Release performance gate errored: {exc}", file=report)
-            passed = False
-        print("PASS" if passed else "FAIL", file=report)
-    print(Path("release-perf.txt").read_text(), end="")
-    return 0 if passed else 1
+    try:
+        state = private_copy(args.state)
+        files = private_copy(args.files, directory=True) if args.files else None
+        at = datetime.datetime.fromisoformat(args.at.replace("Z", "+00:00"))
+        if at.utcoffset() != datetime.timedelta(0):
+            raise ValueError("snapshot time must be in UTC")
+        at = at.isoformat().replace("+00:00", "Z")
+        os.umask(0o077)
+        with tempfile.TemporaryDirectory(prefix="myce-release-replay-") as temp:
+            scratch = Path(temp).resolve()
+            baseline = checkout(args.baseline, scratch / "deployed-source", scratch)
+            candidate = checkout(args.candidate, scratch / "candidate-source", scratch) if args.candidate else REPO
+            print(f"deployed {args.baseline}\ncandidate {args.candidate or 'current checkout'}\nsnapshot {at}", flush=True)
+            legs = []
+            for label, source in (("deployed", baseline), ("candidate", candidate)):
+                binary = scratch / (label + ".test")
+                build(source, binary)
+                legs.append((label, binary))
+            results = []
+            for label, binary in legs:
+                print(f"replaying {label}", flush=True)
+                work = scratch / label
+                prepare_run(state, files, work)
+                results.append(run_leg(binary, work, at))
+            return 0 if compare(*results, sys.stdout) else 1
+    except (ValueError, OSError, subprocess.SubprocessError) as exc:
+        print(f"Replay FAIL: {exc}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":
