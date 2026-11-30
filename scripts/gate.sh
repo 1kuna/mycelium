@@ -102,6 +102,7 @@ if [[ -x $scratch/myce ]]; then
 fi
 step vet go vet ./...
 if [[ $mode == full ]]; then
+  step ci-listener-regressions python3 scripts/test-myce-ci.py --dev "$scratch/myce"
   step go-tests-core go_core_tests
   step go-tests go_other_tests
   while IFS= read -r module; do

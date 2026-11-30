@@ -307,7 +307,8 @@ The summary's tested SHA matches the event commit carrying the workflow check.
 The workflow's own check reports success/failure. No commit-status writer or
 personal access token is needed.
 
-The [`main-full` workflow](../.github/workflows/main-full.yml) runs one
+The [`main-full` workflow](../.github/workflows/main-full.yml) uses the
+[shared CI listener](#reuse-the-ci-listener) in `source-only` mode. It runs one
 `myce run --entry NAME --key KEY --out DIR` per platform (#1341): the
 `mycelium-gate-full-darwin` adapter entry for Darwin arm64 and
 `mycelium-gate-full` for Linux, eligible on either amd64 or arm64. The adapter
@@ -336,7 +337,7 @@ run log. It does not retry an impossible allowance
 or weaken the learned memory envelope. Darwin proves the native CGO target; Linux
 proves its native builds and full race/dev suite.
 
-The deterministic `main-ci:SHA:OS:RUN_ID:RUN_ATTEMPT` keys identify this
+The deterministic `main-ci:SHA:ENTRY:RUN_ID:RUN_ATTEMPT` keys identify this
 workflow attempt's two jobs for the event SHA. Repeating a submission within
 that attempt adopts the same job, including after an uncertain submit. A workflow rerun uses fresh
 attempt keys: an older attempt's cleanup cannot cancel its replacement, and a
@@ -361,11 +362,11 @@ it is not a new general gate watchdog. Cleanup reports only fixed confirmation
 states; unconfirmed cancellation fails CI and requires private reconciliation
 with that attempt's exact keys. An unavailable queue or abruptly lost runner can
 prevent confirmation; repeat `myce cancel --wait --project mycelium --key
-main-ci:SHA:OS:RUN_ID:RUN_ATTEMPT` for both platforms after authority is restored.
+main-ci:SHA:ENTRY:RUN_ID:RUN_ATTEMPT` for both entries after authority is restored.
 Only never-started concurrency-pending workflows are replaced. Both steps use the
 event SHA for this attempt's keys.
 
-Each `myce run`'s output goes to a private file in the runner's temporary
+Each `myce run`'s output goes to private files in the runner's temporary
 folder, which is emptied after the job. Inspect failures privately with `myce
 logs JOB_ID`; public logs and the summary contain only job IDs, fixed states and
 exit codes, never raw CLI receipts, remote reasons or host paths. A failed suite
@@ -374,8 +375,9 @@ shows the command's exit code, `failed (exit N)`.
 A submission refusal or outage is an **infrastructure failure**, distinct from a
 submitted suite reporting `failed`. Its platform row says `submission refused (exit N)`, or
 `infrastructure failure` for exit 125 (wait, download or cancel failure after
-acceptance) and exit 2 (an installed CLI without `--out`): that platform has no
-verified suite result. Submission may have been accepted despite
+acceptance) and exit 2 without a receipt (for example, a CLI without `--out`): that platform has no
+verified suite result. A successful exit without a matching submission receipt is also an
+infrastructure failure. Submission may have been accepted despite
 a lost reply. Resolve the infrastructure problem privately, then
 repeat cleanup for the original attempt. Optional CI failures are reported on
 that run; later pushes test their own event commits rather than retrying historical failures.
@@ -449,11 +451,75 @@ cleans old workspace state. Source-upload staging is removed by the CLI after
 confirmed submission. Runner diagnostic logs stay private; do not upload them
 as public artifacts. Use normal queue artifact retention for fleet outputs.
 
-Validate workflow changes with the quick gate and a targeted run of the step
-against a stub `myce` (pass, failure and SIGINT/SIGTERM forwarding). After merge, verify the push-to-main run
+Validate workflow changes with the quick gate and
+`python3 scripts/test-myce-ci.py --dev /path/to/myce` using a locally built CLI.
+This checks pass, failure, signal forwarding, scoped cleanup and both history
+modes with a sample repository on the local worker. After merge, verify the push-to-main run
 uses the registered self-hosted runner and reports both accepted platform
 results and the tested event SHA before calling activation complete. No full
 suite runs on a PR push.
+
+### Reuse the CI listener
+
+Install [`myce-ci.sh`](../scripts/myce-ci.sh) from a pinned Mycelium commit
+on the control listener's PATH, outside the consumer checkout. It needs Bash,
+Git and an installed `myce` with `run --out`. Follow
+[Runner operation](#runner-operation) for installed authority and use a
+repository-scoped listener for trusted main pushes.
+
+Commit a [Mycelium adapter](adapter.md) at `.mycelium/adapter.yaml`. Give each
+CI entry `class: ci`, a command that exits nonzero on failure, declared
+`needs` and any outputs or result checks. Use committed `source: {git: HEAD}`
+(the default) and keep the checkout stable during submission. Linux-only
+entries can declare both Linux `cpu` targets (`amd64` and `arm64`).
+For a native macOS requirement, declare
+`targets: [{os: darwin, arch: arm64, platform: cpu}]` on its own entry.
+Target selection is part of the entry.
+
+In the consumer's push-to-main workflow, use the event SHA and match the
+project name and entries to the adapter. For example, for one source-only
+entry on a repository-scoped listener:
+
+```yaml
+steps:
+  - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+    with:
+      ref: ${{ github.sha }}
+      persist-credentials: false
+      fetch-depth: 1
+  - name: Test the event commit
+    timeout-minutes: 345
+    shell: bash
+    run: |
+      exec myce-ci.sh run source-only "$GITHUB_SHA" sample "$GITHUB_RUN_ID:$GITHUB_RUN_ATTEMPT" full
+  - name: Cancel unfinished gates owned by this attempt
+    if: failure() || cancelled()
+    timeout-minutes: 5
+    shell: bash
+    run: |
+      exec myce-ci.sh cancel "$GITHUB_SHA" sample "$GITHUB_RUN_ID:$GITHUB_RUN_ATTEMPT" full
+```
+
+Set the job's deadline to allow time for both steps. Pass more entry names
+to run them concurrently. Each entry gets one `myce run --out` call, which
+waits and verifies declared outputs. The workflow fails if any entry fails.
+Each public result line includes the event SHA, entry, result and job ID.
+CLI diagnostics and verified files live in private `myce-ci.*` directories
+under `RUNNER_TEMP` (or `TMPDIR` outside Actions).
+
+Choose the source mode for each invocation:
+
+- **`source-only`** uses the entry's ordinary archive of committed HEAD
+  without `.git`. A shallow checkout is enough.
+- **`full-history`** requires `fetch-depth: 0` and refuses a shallow checkout
+  before submission. Set the entry's command to
+  `[bash, .myce-ci.sh, restore, bash, scripts/ci.sh]` and include Bash and Git
+  in its worker environment. The listener provides the reserved
+  `.myce-ci.sh` and `.myce-ci.bundle` inputs. The wrapper restores the event
+  commit and its ancestors, then runs the suite from a detached checkout.
+  The bundle carries the event's reachable Git objects. Listener
+  credentials, configuration, and unrelated refs are outside the bundle.
+  Use this mode only when the suite needs Git ancestry.
 
 ## Native acceptance checklist
 
