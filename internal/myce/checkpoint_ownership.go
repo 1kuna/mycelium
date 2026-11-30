@@ -142,7 +142,7 @@ func probeHostSuffix(value, suffix string) bool {
 
 const checkpointPurgeDirectory = ".myce-expired-checkpoints"
 
-// DefaultCheckpointExpiryGrace is the retention window for a settled save.
+// DefaultCheckpointExpiryGrace is the grace used in legacy ownership reports.
 const DefaultCheckpointExpiryGrace = DefaultFileRetention
 
 func WithCheckpointExpiryGrace(grace time.Duration) QueueOption {

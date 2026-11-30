@@ -214,7 +214,7 @@ work and must survive their own restarts, see
 | Model calls, model servers and helper processes | [Services](services.md) |
 | Priority, fairness and placement | [Scheduling](scheduling.md) |
 | Install as services, add machines, upgrade, recover | [Operations](operations.md) |
-| Checkpoint expiry and storage-local purge | [Checkpoint retention](files.md#resumable-jobs) and [purge runbook](files.md#shared-checkpoint-purge) |
+| Checkpoint retention | [Resumable jobs](files.md#resumable-jobs) |
 | What status fields mean | [Status](status.md) |
 | What a job can and can't reach on a machine | [Native isolation](native-isolation.md) |
 | Building and testing Mycelium itself | [Development](development.md) |
