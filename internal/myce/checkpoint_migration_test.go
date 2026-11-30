@@ -172,19 +172,20 @@ else:
 				}
 			}
 			paused := pauseAfterSave("saved-progress:7")
-			if paused.Spec.localFiles() {
+			if legacy := storedTestJob(t, dev.Queue, receipt.ID); legacy.Spec.localFiles() {
 				t.Fatal("job had already left the legacy writer before it was paused")
 			}
 			resume(paused)
 
 			migrated := pauseAfterSave("saved-progress:8")
-			if !migrated.Spec.localFiles() || migrated.LegacyCheckpointLayout != policy || migrated.Attempt <= paused.Attempt {
-				t.Fatalf("no migrated attempt: policy %q, layout %q, attempt %d", migrated.Spec.CheckpointPolicy, migrated.LegacyCheckpointLayout, migrated.Attempt)
+			storedMigration := storedTestJob(t, dev.Queue, receipt.ID)
+			if !storedMigration.Spec.localFiles() || storedMigration.LegacyCheckpointLayout != policy || migrated.Attempt <= paused.Attempt {
+				t.Fatalf("no migrated attempt: policy %q, layout %q, attempt %d", storedMigration.Spec.CheckpointPolicy, storedMigration.LegacyCheckpointLayout, migrated.Attempt)
 			}
 			predecessor := machine("previous-worker", "fake")
 			predecessor.Capabilities = []string{localFilesProtocol}
 			dev.Queue.mu.RLock()
-			canRestore := dev.Queue.checkpointReady(&migrated, &predecessor)
+			canRestore := dev.Queue.checkpointReady(&storedMigration, &predecessor)
 			dev.Queue.mu.RUnlock()
 			if canRestore {
 				t.Fatal("a worker without the legacy layout adapter was eligible for the migrated job")
