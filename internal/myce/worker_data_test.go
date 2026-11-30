@@ -575,7 +575,12 @@ func TestEphemeralPlacementRefusalAndWaitReason(t *testing.T) {
 			assertReason("resolve", report.Targets[0].Reason)
 
 			got, err := client.GetJob(context.Background(), j.ID)
-			if err != nil || got.Hold == nil || got.Hold.Kind != ephemeralIsolationHold || got.State != "queued" {
+			code := ephemeralIsolationHold
+			if contains(tc.caps, ephemeralCapability) {
+				code = "native_isolation_unavailable"
+			}
+			if err != nil || got.Hold == nil || got.Hold.Kind != "needs_owner" || got.DiagnosticCode != code ||
+				got.State != "queued" || got.Attempt != 0 {
 				t.Fatalf("expected queued job with a hold, got %+v, %v", got, err)
 			}
 			assertReason("job GET", got.Reason)

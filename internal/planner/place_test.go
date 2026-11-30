@@ -81,6 +81,23 @@ func TestPlaceAvoidanceOrdersAndExpires(t *testing.T) {
 	}
 }
 
+func TestPlacePreferredDeviceAndFallback(t *testing.T) {
+	m := testHost("worker")
+	m.Devices = []Device{testDevice("card-a", 8), testDevice("card-b", 8)}
+	j := testJob("preferred", 1)
+	j.Variants = []Variant{
+		{ID: "a", Backend: "accelerator", DeviceIDs: []string{"card-a"}, DeviceRAM: Size{Peak: 1}, RAM: Size{Peak: 1}, PreferenceMisses: 1, HintsFit: true},
+		{ID: "b", Backend: "accelerator", DeviceIDs: []string{"card-b"}, DeviceRAM: Size{Peak: 1}, RAM: Size{Peak: 1}},
+	}
+	for _, want := range []string{"card-b", "card-a"} {
+		p := Place(Snapshot{Machines: []Machine{m}, Jobs: []Job{j}}, &testClock{})
+		if len(p.Starts) != 1 || !reflect.DeepEqual(p.Starts[0].Devices, []string{want}) {
+			t.Fatalf("want offer on %s, got %+v", want, p)
+		}
+		m.Devices[1].OffLimits = true
+	}
+}
+
 func TestPlaceSharesRAMAcrossWorkerViews(t *testing.T) {
 	a, b := testHost("a"), testHost("b")
 	a.Host, b.Host = "shared", "shared"

@@ -44,7 +44,11 @@ func TestHostMemorySharedWorkers(t *testing.T) {
 		}
 	}
 	finish(t, q, r.Job, true)
-	if r := check(t, q, b, nil); r.Job == nil {
+	next := check(t, q, b, nil).Job
+	if next == nil {
+		next = check(t, q, a, nil).Job
+	}
+	if next == nil || next.ID != second.ID {
 		t.Fatal("completed reservation not released")
 	}
 }
@@ -435,7 +439,7 @@ func TestHostMemoryPressureStatusAdmissionAgreement(t *testing.T) {
 			held = candidate
 		}
 	}
-	if held == nil || held.State != "queued" || held.DiagnosticCode != memoryWaitReason || !strings.Contains(held.Reason, "available 3.000 GiB") {
+	if held == nil || held.State != "queued" || held.DiagnosticCode != memoryWaitReason || !strings.Contains(held.Reason, "3.00 GiB available") {
 		t.Fatalf("typed pressure status: %+v", held)
 	}
 	w := Worker{Machine: m, HostMemorySource: func(context.Context) (float64, error) { return 3, nil }}

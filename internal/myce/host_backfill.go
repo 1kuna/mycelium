@@ -14,6 +14,8 @@ type hostBackfillDemand struct {
 	machine *Machine
 	order   *candidateSet
 	pooled  bool
+	// A ready accelerator keeps its first offer against competing CPU work.
+	readyCard bool
 	// A promoted stage keeps the project's original position against other projects.
 	fairHead *hostBackfillDemand
 	// Cache the RAM release forecast for this head within the placement scan.
@@ -205,6 +207,9 @@ func (q *Queue) hostBackfillBlocker(j *Job, m *Machine, fence *hostBackfillDeman
 		return nil
 	}
 	if fence.pooled {
+		if fence.readyCard && !j.Spec.Needs.cpuOnly() {
+			return nil
+		}
 		order := fence
 		if fence.fairHead != nil && j.Spec.Project != fence.job.Spec.Project {
 			order = fence.fairHead

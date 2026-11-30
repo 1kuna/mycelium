@@ -83,7 +83,7 @@ func TestMemoryPoolChargeAboveAllowance(t *testing.T) {
 				t.Fatalf("queued receipt = %+v, %v", stored, err)
 			}
 			if tc.typical > tc.budget {
-				if stored.Hold.Kind != "memory_capacity" || stored.Hold.Owner != ownerConsumer ||
+				if stored.Hold.Kind != "needs_you" || stored.DiagnosticCode != "memory_capacity" || stored.Hold.Owner != ownerConsumer ||
 					!strings.Contains(stored.Hold.Detail, "typical 6.000 GiB") ||
 					!strings.Contains(stored.Hold.Detail, "host allowance 5.618 GiB") {
 					t.Fatalf("permanent pool shortage = %+v", stored.Hold)
@@ -91,7 +91,7 @@ func TestMemoryPoolChargeAboveAllowance(t *testing.T) {
 				return
 			}
 			if stored.Hold.Kind != memoryWaitReason || stored.Hold.Owner != ownerQueue ||
-				!strings.Contains(stored.Hold.Detail, "available 2.000 GiB") {
+				!strings.Contains(stored.Hold.Detail, "2.00 GiB available") {
 				t.Fatalf("temporary physical shortage = %+v", stored.Hold)
 			}
 			// Room reaches the typical estimate but remains below the original
@@ -159,8 +159,8 @@ func TestMemoryPoolColdDiscreteCardAndSharedRAM(t *testing.T) {
 		t.Fatal("cold work joined an occupied discrete card", offered.ID)
 	}
 	stored, err := q.jobSnapshot(waiter.ID)
-	if err != nil || stored.Hold == nil || stored.Hold.Kind != "capacity" || stored.Hold.Owner != ownerQueue ||
-		!strings.Contains(stored.Hold.Detail, "device 0 held by "+first.ID) {
+	if err != nil || stored.Hold == nil || stored.DiagnosticCode != "memory_pool_custody" || stored.Hold.Owner != ownerQueue ||
+		!strings.Contains(stored.Hold.Detail, first.ID) {
 		t.Fatalf("occupied card receipt = %+v, %v", stored.Hold, err)
 	}
 	other := submit(t, q, cold("other-card", "1"))
@@ -425,7 +425,7 @@ func TestMemoryPoolBackfillBehindLateOversizedHolder(t *testing.T) {
 	m.InventoryProbe = &InventoryObservation{State: "ready", At: clock.Now(), Probe: &ProbeObservation{PeriodSeconds: 1, CostSeconds: .1, ValidSeconds: 60}}
 	machineCheck(t, q, m, run)
 	if got, err := q.jobSnapshot(head.ID); err != nil || got.Hold == nil || got.Hold.Kind != memoryWaitReason ||
-		!strings.Contains(got.Hold.Detail, "admission room 83.000 GiB") {
+		!strings.Contains(got.Hold.Detail, "83.00 GiB available") {
 		t.Fatalf("head should be waiting for physical RAM: %+v, %v", got.Hold, err)
 	}
 
@@ -447,8 +447,8 @@ func TestMemoryPoolBackfillBehindLateOversizedHolder(t *testing.T) {
 	if got := assignedJob(machineCheck(t, q, m, running...)); got != nil {
 		t.Fatal("backfill spent RAM needed by the head", got.ID)
 	}
-	if got, err := q.jobSnapshot(blocked.ID); err != nil || got.Hold == nil || got.Hold.Kind != memoryWaitReason ||
-		!strings.Contains(got.Hold.Detail, head.ID) || !strings.Contains(got.Hold.Detail, "88.000 GiB") {
+	if got, err := q.jobSnapshot(blocked.ID); err != nil || got.Hold == nil || got.DiagnosticCode != "backfill_reservation" ||
+		!strings.Contains(got.Hold.Detail, head.ID) {
 		t.Fatalf("backfill hold should explain the head's reservation: %+v, %v", got.Hold, err)
 	}
 

@@ -61,6 +61,9 @@ func plannerHold(r planner.Reason) *Hold {
 		}
 		if r.Measured && r.Need > 0 {
 			h.Detail = fmt.Sprintf("%.2f GiB needed, %.2f GiB available", float64(r.Need)/(1<<30), float64(r.Available)/(1<<30))
+			if r.Pool == "ram" {
+				h.Detail = "RAM: " + h.Detail
+			}
 		}
 	case planner.Preparing:
 		h.Kind, h.Clears = "unprepared", "the worker finishes preparing software"
@@ -72,7 +75,7 @@ func plannerHold(r planner.Reason) *Hold {
 		h.Kind, h.Owner, h.Clears, h.Next = "needs_you", ownerConsumer, "the job requirements or inputs are corrected", "review the job inputs and requirements"
 	case planner.NeedsOwner:
 		h.Kind, h.Owner, h.Clears, h.Next = "needs_owner", ownerOperator, "the worker or its storage returns", "check worker health and storage"
-		if r.Pool == "disk" {
+		if r.Pool == "disk" && r.Detail == "" {
 			h.Detail = "the worker must have space above its disk floor"
 		}
 	case planner.CannotRun:

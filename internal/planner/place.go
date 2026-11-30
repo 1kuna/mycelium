@@ -263,7 +263,8 @@ func (p *placement) bestVariant(j Job, r machineRoom) (choice, Reason) {
 }
 
 func compareVariants(a, b choice) int {
-	return cmp.Or(prefer(!a.variant.Fallback, !b.variant.Fallback), prefer(a.variant.HintsFit, b.variant.HintsFit),
+	return cmp.Or(prefer(!a.variant.Fallback, !b.variant.Fallback),
+		cmp.Compare(a.variant.PreferenceMisses, b.variant.PreferenceMisses), prefer(a.variant.HintsFit, b.variant.HintsFit),
 		cmp.Compare(len(a.devices), len(b.devices)), cmp.Compare(a.start.Variant, b.start.Variant),
 		slices.Compare(a.start.Devices, b.start.Devices))
 }
