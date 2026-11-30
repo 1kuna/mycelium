@@ -530,11 +530,16 @@ consume fair usage. Running work is accounted before each scheduling decision.
 This is admission fairness: same-tier work is not interrupted to rebalance
 projects, and an indefinite allocation has no bounded-wait guarantee.
 
-On a host that also runs the queue, measured control-plane CPU use can lower
-the current admission allowance. Existing charges can temporarily exceed the
-new allowance. The queue keeps those attempt reservations and withholds new
-CPU charges until the candidate fits the current allowance. On a shared host,
-measured job CPU overuse can also raise a running attempt's charge.
+On an installed Linux queue host, measured CPU use by the queue, workers and
+attempt custodians can lower the current admission allowance. The queue uses
+cgroup counter deltas over a rolling window. A delayed tick can still use the
+average across a longer interval if the counters are readable. If a reading
+fails, the last measurement applies until it expires, then admission uses the
+configured allowance. Existing charges can temporarily exceed a reduced
+allowance. The queue keeps those attempt reservations and withholds new CPU
+charges until the candidate fits. `myce status` shows the measured control CPU
+when it is positive. On a shared host, measured job CPU overuse can also raise
+a running attempt's charge.
 
 Set weights and caps in the revision-CAS [owner policy](scheduling.md).
 The legacy `--project-config projects.yaml` option (also supported by `myce dev`)

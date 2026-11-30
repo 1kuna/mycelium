@@ -40,17 +40,17 @@ func (s *controlCPUSampler) sample(clock Clock) controlCPUObservation {
 	defer s.mu.Unlock()
 	counters, err := s.read()
 	now := clock.Now()
-	if err != nil || !s.at.IsZero() && now.Sub(s.at) > controlCPUWindow {
-		s.previous, s.window = nil, nil
-	}
 	if err != nil {
-		s.at = time.Time{}
+		s.at, s.previous, s.window = time.Time{}, nil, nil
 		return controlCPUObservation{}
 	}
 	if s.previous != nil && !now.After(s.at) {
 		return controlCPUObservation{}
 	}
 	if s.previous != nil {
+		// A delayed tick still has measured CPU usage over the full elapsed
+		// interval. The rolling average below uses that interval's rate for
+		// the portion of the window it covers.
 		var delta uint64
 		for path, current := range counters {
 			if old, ok := s.previous[path]; ok && os.SameFile(old.file, current.file) && current.usecs >= old.usecs {

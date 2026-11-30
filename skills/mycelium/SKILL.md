@@ -191,6 +191,9 @@ production stages you cannot submit yet.
   for an unlocked, settled arm in the shared registry.
 - **Queue health:** after restarting or reconfiguring the queue, check the
   [queue runtime row](references/wait-and-status.md#queue-runtime).
+  On an installed Linux queue host, the `myce status` hypha row shows measured
+  control-plane CPU use alongside the cores available for admission. In JSON,
+  check `hyphas[].control_plane_cpu_cores`.
 - For a shared-host pressure hold, read `myce host status HOST`.
   `workers[].machine.shared_host_pressure` shows the probe validity and the
   queue's measured cadence and delivery allowances. Host health and admission
