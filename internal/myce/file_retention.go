@@ -97,24 +97,52 @@ func (q *Queue) recordFileUpload(hash, purpose string, created bool, requestCont
 	}, nil)
 }
 
-func (q *Queue) publishFileUpload(hash string, requestContexts ...context.Context) error {
-	requestCtx := requestContext(requestContexts)
-	unlockRequest, err := q.lockUploadRead(requestCtx)
+// Check purpose and publication in one queue read. Unmarked worker blobs
+// have no bookkeeping to commit, and creating a job input already marked it.
+func (q *Queue) publishFileUpload(ctx context.Context, hash, purpose string) error {
+	unlockRequest, err := q.lockUploadRead(ctx)
 	if err != nil {
 		return err
 	}
 	published, marked := q.jobUploadMarker(hash)
-	unchanged := !marked || published.Equal(q.clock.Now())
+	_, input := q.s.JobInputUploads[hash]
+	_, output := q.s.AttemptOutputUploads[hash]
+	_, bundle := q.s.BundleUploads[hash]
+	keep := purpose == jobInputUploadPurpose || purpose == attemptOutputUploadPurpose
+	change := marked && !published.Equal(q.clock.Now())
+	if !keep {
+		change = marked || bundle
+	} else if purpose == attemptOutputUploadPurpose && input && !output {
+		change = true
+	}
 	unlockRequest()
-	if unchanged {
+	if !change {
 		return nil
 	}
-	return q.updateUploadRequest(requestCtx, func() error {
+	return q.updateUploadRequest(ctx, func() error {
+		if !keep {
+			delete(q.s.JobInputUploads, hash)
+			delete(q.s.AttemptOutputUploads, hash)
+			delete(q.s.BundleUploads, hash)
+			return nil
+		}
+		now := q.clock.Now()
+		if purpose == attemptOutputUploadPurpose {
+			_, input := q.s.JobInputUploads[hash]
+			_, output := q.s.AttemptOutputUploads[hash]
+			if input && !output {
+				if q.s.AttemptOutputUploads == nil {
+					q.s.AttemptOutputUploads = map[string]time.Time{}
+				}
+				q.s.AttemptOutputUploads[hash] = now
+				delete(q.s.JobInputUploads, hash)
+			}
+		}
 		if _, marked := q.s.JobInputUploads[hash]; marked {
-			q.s.JobInputUploads[hash] = q.clock.Now()
+			q.s.JobInputUploads[hash] = now
 		}
 		if _, marked := q.s.AttemptOutputUploads[hash]; marked {
-			q.s.AttemptOutputUploads[hash] = q.clock.Now()
+			q.s.AttemptOutputUploads[hash] = now
 		}
 		return nil
 	}, nil)

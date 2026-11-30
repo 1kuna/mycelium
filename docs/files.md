@@ -494,10 +494,16 @@ the caller's transfer deadline still applies. Older peers use the existing
 offset reconciliation. An interrupted finalization is retryable storage
 unavailability (503). A body transfer can still be interrupted with 408.
 
+A final job-input PATCH can include `X-Myce-Verified-Upload` with the SHA-256
+of a newly published blob after its durability and custody checks. Go and
+Python confirm the digest and final offset and still verify the input source.
+For older queues, deduplicated transfers or lost replies, clients use the
+verified blob HEAD and accepted-offset reconciliation.
+
 From the release containing #1170, every `/api/files/uploads/` error uses the
 standard JSON `{"code":"…","error":"…"}` envelope, including errors from the
 resumable-upload handler. HEAD errors expose the code in `X-Myce-Error-Code`
-because HTTP HEAD has no response body. Successful tus responses are unchanged.
+because HTTP HEAD has no response body.
 A concurrent duplicate final PATCH or late HEAD can return 404
 `file_upload_not_found` after publication has removed the upload session.
 Go/CLI and Python check the content-addressed blob, whose HEAD verifies stored

@@ -21,15 +21,17 @@ type requestSpanKey struct{}
 // Wall time here is strictly observational, never used for queue decisions.
 // A span belongs to one synchronous handler, not the queue or a goroutine ID.
 type requestSpan struct {
-	mu         sync.Mutex
-	finished   bool
-	started    time.Time
-	wait, hold time.Duration
-	offLock    time.Duration
-	writerWait time.Duration
-	lastUnlock time.Time
-	measured   bool
-	logRequest stalledRequest
+	mu          sync.Mutex
+	finished    bool
+	started     time.Time
+	wait, hold  time.Duration
+	offLock     time.Duration
+	writerWait  time.Duration
+	lastUnlock  time.Time
+	measured    bool
+	logRequest  stalledRequest
+	completion  Execution
+	releaseOnly bool
 	// Most requests acquire at most two turns. Keep the common case inline.
 	turns      [4]queueTurnWait
 	otherTurns []queueTurnWait
@@ -230,6 +232,7 @@ func (q *Queue) measureRequests(next http.Handler, registered ...map[string]stru
 			wait, hold, lastUnlock, measured := s.wait, s.hold, s.lastUnlock, s.measured
 			writerWait, offLock := s.writerWait, s.offLock
 			logRequest := s.logRequest
+			completion, releaseOnly := s.completion, s.releaseOnly
 			s.mu.Unlock()
 			duration := ended.Sub(s.started)
 			route := "unmatched"
@@ -271,6 +274,9 @@ func (q *Queue) measureRequests(next http.Handler, registered ...map[string]stru
 			}
 			if route == "POST /api/workers/log" || route == "POST /api/workers/log-batch" {
 				phases = fmt.Sprintf(" request_id=%q job=%q attempt=%d offset=%d length=%d", logRequest.RequestID, logRequest.Job, logRequest.Attempt, logRequest.Offset, logRequest.Length)
+			}
+			if route == "POST /api/workers/complete" {
+				phases = fmt.Sprintf(" job=%q attempt=%d release_only=%t", completion.ID, completion.Attempt, releaseOnly)
 			}
 			logStarted := time.Now()
 			phases += s.writerTurnFields()

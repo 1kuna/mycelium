@@ -22,6 +22,10 @@ const uploadQueueServiceHeader = "X-Myce-Upload-Queue-Service"
 
 const uploadFinalizingHeader = "X-Myce-Upload-Finalizing"
 
+// A final response certifies the digest only when this request placed the
+// verified bytes under the authoritative name and committed file custody.
+const verifiedUploadHeader = "X-Myce-Verified-Upload"
+
 type uploadFinalizationKey struct{}
 
 // Opted-in clients distinguish a live finalization from a silent transport.
@@ -344,26 +348,29 @@ func uploadFinalizationError(ctx context.Context, err error) error {
 
 // Both ordinary completion and an accepted-end retry run the same durability
 // and purpose/custody barriers. No queue mutex is held during file I/O.
-func (s *FileStore) finishUpload(ctx context.Context, info tus.FileInfo) error {
+func (s *FileStore) finishUpload(ctx context.Context, info tus.FileInfo) (tus.HTTPResponse, error) {
 	d, _ := ctx.Value(uploadDiagnosticKey{}).(*uploadDiagnostic)
 	if d != nil {
 		d.length, d.accepted = info.Size, info.Offset
 	}
 	ref := FileRef{info.MetaData["sha256"], info.Size}
-	if err := s.publish(ctx, ref); err != nil {
-		return err
+	fresh, err := s.publish(ctx, ref)
+	if err != nil {
+		return tus.HTTPResponse{}, err
 	}
 	if d != nil {
 		started := time.Now()
 		defer func() { d.publicationCommit = time.Since(started) }()
 	}
-	// An internal writer may have created the same blob after POST. Honor the
-	// import's custody even when publication deduplicates it.
-	if err := s.recordUpload(ref.SHA256, info.MetaData["purpose"], false, ctx); err != nil {
-		return uploadFailure(ctx, "upload_purpose_commit", err)
+	purpose := info.MetaData["purpose"]
+	if err := s.publishUpload(ctx, ref.SHA256, purpose); err != nil {
+		return tus.HTTPResponse{}, uploadFailure(ctx, "upload_publication_commit", err)
 	}
 	reportPublicationStep(ctx)
-	return uploadFailure(ctx, "upload_publication_commit", s.publishUpload(ref.SHA256, ctx))
+	if fresh && purpose == jobInputUploadPurpose && ctx.Value(fileStoreAttemptKey{}) == nil {
+		return tus.HTTPResponse{Header: tus.HTTPHeader{verifiedUploadHeader: ref.SHA256}}, nil
+	}
+	return tus.HTTPResponse{}, nil
 }
 
 // tus deliberately skips PreFinishResponseCallback when offset==length. A
@@ -413,7 +420,10 @@ func (s *FileStore) resumeUploadPublication(w http.ResponseWriter, r *http.Reque
 		if err := uploadFailure(ctx, "upload_finish", upload.FinishUpload(ctx)); err != nil {
 			return err
 		}
-		return s.finishUpload(ctx, info)
+		// Recovery still obtains a verified HEAD. The client did not receive
+		// the acknowledgement that accepted the final bytes.
+		_, err := s.finishUpload(ctx, info)
+		return err
 	})
 	var refusal tus.Error
 	if errors.As(uploadFinalizationError(ctx, err), &refusal) {

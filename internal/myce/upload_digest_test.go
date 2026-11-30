@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -121,6 +123,50 @@ func TestUploadPublicationReadsNothingBack(t *testing.T) {
 				t.Fatal("blob is not the uploaded file itself (copied?)", err)
 			}
 			digestPublished(t, s, ref, data)
+		})
+	}
+}
+
+func TestVerifiedInputUploadAcknowledgement(t *testing.T) {
+	for _, mode := range []string{"fresh", "existing corrupt blob", "invalid input", "failed durability"} {
+		t.Run(mode, func(t *testing.T) {
+			q, s := creationStore(t, 1<<20)
+			data, ref := digestContent(64 << 10)
+			create := creationRequest(context.Background(), ref)
+			create.Header.Set("Upload-Metadata", create.Header.Get("Upload-Metadata")+",purpose "+base64.StdEncoding.EncodeToString([]byte(jobInputUploadPurpose)))
+			w := httptest.NewRecorder()
+			s.serveUpload(w, create)
+			if w.Code != 201 {
+				t.Fatal(w.Code, w.Body.String())
+			}
+			switch mode {
+			case "existing corrupt blob":
+				if err := os.WriteFile(s.blob(ref), bytes.Repeat([]byte{0xff}, len(data)), 0600); err != nil {
+					t.Fatal(err)
+				}
+			case "invalid input":
+				data[0] ^= 1
+			case "failed durability":
+				s.syncDir = func(string) error { return errors.New("injected directory sync failure") }
+			}
+			w, _ = digestPatch(t, s, ref, 0, data)
+			wantStatus, wantDigest := 204, ""
+			switch mode {
+			case "fresh":
+				wantDigest = ref.SHA256
+				digestPublished(t, s, ref, data)
+				q.mu.RLock()
+				at, marked := q.jobUploadMarker(ref.SHA256)
+				q.mu.RUnlock()
+				if !marked || at.IsZero() {
+					t.Fatal("final response preceded published custody")
+				}
+			case "invalid input", "failed durability":
+				wantStatus = 500
+			}
+			if got := w.Header().Get(verifiedUploadHeader); w.Code != wantStatus || got != wantDigest {
+				t.Fatalf("status=%d, verified digest=%q; want %d, %q", w.Code, got, wantStatus, wantDigest)
+			}
 		})
 	}
 }
