@@ -199,8 +199,11 @@ func (q *Queue) plannerJob(j *Job, reports []*Machine, targets map[string][]*Mac
 	family := "cpu"
 	if j.State == "paused" || j.Pause != nil && (j.Pause.Until == nil || q.clock.Now().Before(*j.Pause.Until)) {
 		pj.Wait = planner.PausedByYou
-	} else if !dependencyReady(j) || j.simGatherWait {
-		pj.Wait = planner.WaitingUpstream
+	} else if !dependencyReady(j) {
+		pj.Blocker.Kind = planner.WaitingUpstream
+		if j.Spec.After != nil {
+			pj.Blocker.Summary = producerWaitReason(j.Spec.After)
+		}
 	} else if h := q.checkpointInputHold(j); h != nil {
 		pj.Blocker = plannerPolicyReason(h)
 	} else if h := q.fanOutCapHold(j); h != nil {
@@ -370,6 +373,13 @@ func (q *Queue) plannerCandidate(j *Job, m *Machine, scan *placementScan) (*Job,
 		return nil, planner.Reason{}
 	}
 	policy := q.offerPolicyHold(j, m)
+	if policy != nil && policy.Kind == "reservation" && j.ScarceHostYield != nil && !q.yieldPlacementAllows(j, m) {
+		reason := q.yieldWaitReason(j)
+		if reason == "" {
+			reason = "scarce_host_yield: waiting for a target matching the saved compatibility contract"
+		}
+		return j, planner.Reason{Kind: planner.CannotRun, Code: scarceHostYieldCause, Summary: reason}
+	}
 	if start := q.fleetStartReservation(j); start != nil && (!q.fleetStartReserves(start, m) || !q.fleetProofFresh(m.Fleet)) {
 		return nil, planner.Reason{}
 	}
