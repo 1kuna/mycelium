@@ -439,7 +439,7 @@ func (a *attemptSupervisor) run(ctx context.Context) {
 					finish(err)
 					return
 				}
-				p.stopDirective(now, time.Duration(max(0, d.GraceSeconds)*float64(time.Second)), d.Kill, d.UserCancel)
+				p.applyStop(now, time.Duration(max(0, d.GraceSeconds)*float64(time.Second)), d.Kill, d.UserCancel, d.SaveAndExit)
 			}
 		}
 		if err := enforceWorkerWallTime(s.dir, a.job, p, now); err != nil {
@@ -611,6 +611,9 @@ func (a *attemptSupervisor) run(ctx context.Context) {
 							err = nil
 						}
 					}
+					if err == nil && finalFileGeneration && (move || d.SaveAndExit) && !canRelease {
+						err = errCheckpointIOPending
+					}
 					if err == nil && s.fileProgress.inFlight() {
 						err = errCheckpointIOPending
 						s.fileError = "checkpoint publication pending; local results retained"
@@ -656,10 +659,10 @@ func (a *attemptSupervisor) run(ctx context.Context) {
 				} else if a.job.FileTransport && !a.job.Spec.warmPieces() && report.Progress > s.fileGeneration {
 					value := *s.state.Job
 					published, e := s.fileProgress.run(attemptCheckpoint(value), func() (int64, error) {
-						return w.publishFileCheckpointContext(ioCtx, value, s.dir)
+						return w.publishRunningFileCheckpoint(ioCtx, value, s.dir)
 					})
 					if e == nil {
-						s.fileGeneration, s.fileError = published, ""
+						s.fileGeneration, s.fileError = max(s.fileGeneration, published), ""
 					} else {
 						s.fileError = "checkpoint transfer pending; only published progress can resume elsewhere"
 						if a.job.Spec.localFirst() && !errors.Is(e, errCheckpointIOPending) {
@@ -707,6 +710,9 @@ func (a *attemptSupervisor) run(ctx context.Context) {
 						continue
 					}
 					s.state.PublishedAttempt = published
+				}
+				if a.job.Spec.localFiles() {
+					_ = os.Remove(filepath.Join(s.dir, checkpointStopName(a.job)))
 				}
 				preparation := s.state.Preparation
 				custodian := s.state.Custodian
@@ -1418,7 +1424,7 @@ func (w Worker) runAttempts(stop context.Context, stopLocally context.CancelFunc
 				}
 				m.ModelConfigHash = modelConfigHash(w.ModelConfig)
 			}
-			m.Capabilities = append(slices.Clone(w.Machine.Capabilities), "logs_none", "shared_inputs_v1", "extension_shared_inputs_v1", "nas_inspection_v1", scarceHostYieldCapability, localFirstProtocol, localFilesProtocol)
+			m.Capabilities = append(slices.Clone(w.Machine.Capabilities), "logs_none", "shared_inputs_v1", "extension_shared_inputs_v1", "nas_inspection_v1", scarceHostYieldCapability, localFirstProtocol, localFilesProtocol, saveAndExitCapability)
 			if runtime.GOOS == "darwin" || runtime.GOOS == "linux" {
 				m.Capabilities = append(m.Capabilities, warmPiecesCapability, warmPiecesExtensionCapability, warmPiecesDependenciesCapability, ownerFreezeCapability)
 			}

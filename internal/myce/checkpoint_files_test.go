@@ -2,6 +2,7 @@ package myce
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"os/exec"
@@ -16,7 +17,7 @@ func fileGenerationAssignment(t *testing.T, q *Queue) (Job, string) {
 	s := spec("experiment")
 	s.Advanced = &Advanced{Resumable: true, CheckpointPolicy: "local_files"}
 	m := machine("file-writer", "fake")
-	m.Capabilities = append(m.Capabilities, localFilesProtocol)
+	m.Capabilities = append(m.Capabilities, localFilesProtocol, saveAndExitCapability)
 	check(t, q, m, nil)
 	queued := submit(t, q, s)
 	j := check(t, q, m, nil).Job
@@ -270,4 +271,74 @@ func TestLocalFilesQueueStoreAndLateMirrorFence(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestLocalFilesExpiredStopRetainsPublicationFence(t *testing.T) {
+	q, clock := fixture(t)
+	j, _ := fileGenerationAssignment(t, q)
+	if err := q.Leave(j.Machine, false); err != nil {
+		t.Fatal(err)
+	}
+	clock.Advance(StopGrace + time.Second)
+	// The worker stays connected. Cross the legacy queue deadline without
+	// introducing simultaneous worker loss.
+	if err := q.update(func() error {
+		q.touchMachine(j.Machine).LastSeen = clock.Now()
+		q.maintain()
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	stopping := job(t, q, j.ID)
+	if stopping.State != "stopping" || stopping.Attempt != j.Attempt || stopping.ReleaseConfirmed {
+		t.Fatalf("old stop deadline abandoned the save: %+v", stopping)
+	}
+	q.mu.RLock()
+	d := q.stoppingAttemptDirective(stopping)
+	q.mu.RUnlock()
+	if !d.SaveAndExit || d.Kill {
+		t.Fatalf("expired cooperative stop forced a kill: %+v", d)
+	}
+
+	writeFileGeneration(t, j, 1)
+	w := localWorker(t, q, j)
+	if _, err := w.publishFileCheckpoint(j, t.TempDir()); !errors.Is(err, errCheckpointMirrorPending) {
+		t.Fatal("stopping attempt lost its publication fence", err)
+	}
+	await(t, func() bool {
+		advanceDelivery(t, q)
+		return !checkpointMirrorsPending(job(t, q, j.ID))
+	})
+	if got, err := w.publishFileCheckpoint(j, t.TempDir()); err != nil || got != 1 {
+		t.Fatal("save past the old deadline was not accepted", got, err)
+	}
+}
+
+func TestLocalFilesStopPublishesOnlyAcknowledgementRequestedByWriter(t *testing.T) {
+	root, spool := t.TempDir(), t.TempDir()
+	receipt := filepath.Join(spool, "stop.json")
+	if err := saveWorkerJSON(spool, "stop.json", int64(1)); err != nil {
+		t.Fatal(err)
+	}
+	marker := FileRef{SHA256: "marker", SizeBytes: 123}
+	save := FileCheckpoint{Generation: 2, Files: FileManifest{generationMarker: marker}}
+	check := func(want bool) {
+		t.Helper()
+		got, err := mayPublishRunningGeneration(root, receipt, save)
+		if err != nil || got != want {
+			t.Fatal("running publication decision:", got, err)
+		}
+	}
+	check(false)
+	request := checkpointAcknowledgement{localFilesProtocol, save.Generation, marker}
+	data, err := json.Marshal(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(filepath.Join(root, checkpointAwait), data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	check(true)
+	save.Generation++
+	check(false)
 }

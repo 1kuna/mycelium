@@ -21,6 +21,7 @@ type WorkerEvent struct {
 	Execution
 	StopAt       *time.Time `json:"stop_at,omitempty"`
 	deadline     time.Time
+	SaveAndExit  bool    `json:"save_and_exit,omitempty"`
 	UserCancel   bool    `json:"user_cancel,omitempty"`
 	GraceSeconds float64 `json:"grace_seconds"`
 	Kill         bool    `json:"kill"`
@@ -52,6 +53,13 @@ func (a API) workerEvent(w http.ResponseWriter, r *http.Request) {
 			e := WorkerEvent{Session: session, StopAt: &deadline, Cursor: fmt.Sprintf("%s:%s:%d:%s:%t", session, id, attempt, deadline.Format(time.RFC3339Nano), !now.Before(deadline)), Execution: Execution{ID: id, Attempt: attempt}, GraceSeconds: max(0, deadline.Sub(now).Seconds()), Kill: !now.Before(deadline)}
 			if j := q.s.Jobs[id]; j != nil {
 				e.UserCancel = cancelled(j)
+				if e.UserCancel {
+					e.Cursor += ":cancel"
+				}
+				if j.Attempt == attempt && j.Machine == machine && j.Session == session && q.saveAndExit(j) {
+					e.SaveAndExit, e.Kill = true, false
+					e.Cursor += ":save"
+				}
 				for _, copy := range j.Copies {
 					if copy.Machine == machine && copy.Session == session && copy.Attempt == attempt {
 						e.PriorityStop = copy.PriorityStop
@@ -208,7 +216,11 @@ func (c *processControl) apply() {
 			if !p.job.Spec.Resumable {
 				grace = 0
 			}
-			p.stop(now, grace, false)
+			if availability.freezeForOwner() && availability.safeToSave {
+				p.stopForMove(now, grace)
+			} else {
+				p.stop(now, grace, false)
+			}
 		}
 		service := c.service || c.serviceStop != nil && c.serviceStop.Err() != nil
 		if c.leaving && (service || p.job.Spec.Resumable || !p.job.Spec.Needs.cpuOnly()) {
@@ -219,7 +231,7 @@ func (c *processControl) apply() {
 			if service {
 				p.stopService(now, grace)
 			} else {
-				p.stop(now, grace, false)
+				p.stopForMove(now, grace)
 			}
 		}
 		if event, ok := c.pendingEvents[key]; ok {
@@ -231,7 +243,7 @@ func (c *processControl) apply() {
 			if err := p.recordPriorityStop(nil, event.PriorityStop); err != nil {
 				continue // Retry persistence before delivering the priority stop.
 			}
-			p.stopDirective(now, max(0, event.deadline.Sub(now)), event.Kill || !now.Before(event.deadline), event.UserCancel)
+			p.applyStop(now, max(0, event.deadline.Sub(now)), event.Kill || !now.Before(event.deadline), event.UserCancel, event.SaveAndExit)
 		}
 		p.enforceGrace(now)
 	}
@@ -278,7 +290,7 @@ func (c *processControl) run(ctx, stop context.Context, events <-chan WorkerEven
 				c.pendingEvents = map[attemptKey]WorkerEvent{}
 			}
 			key := eventKey(event)
-			if old, ok := c.pendingEvents[key]; !ok || event.deadline.Before(old.deadline) || old.PriorityStop == nil && event.PriorityStop != nil {
+			if old, ok := c.pendingEvents[key]; !ok || event.deadline.Before(old.deadline) || old.SaveAndExit && !event.SaveAndExit || !old.UserCancel && event.UserCancel || old.PriorityStop == nil && event.PriorityStop != nil {
 				c.pendingEvents[key] = event
 			}
 			if p := c.processes[key]; p != nil && p.stopAdmission != nil {

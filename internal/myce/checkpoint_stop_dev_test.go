@@ -1,0 +1,189 @@
+package myce
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
+	"sync/atomic"
+	"syscall"
+	"testing"
+	"time"
+)
+
+func TestDevLocalFilesStopExitsBeforeUploadAndResumesOnPeer(t *testing.T) {
+	root := t.TempDir()
+	nas := filepath.Join(root, "checkpoints")
+	var clock Clock
+	var publicationObserved, uploadedWhileAlive atomic.Bool
+	d, err := startTestDev(t, DevConfig{
+		Address: "127.0.0.1:0", Database: filepath.Join(root, "queue.db"),
+		Checkpoints: nas, FileStore: filepath.Join(root, "file-store"), NASCheckpoints: true,
+		Token: "dev-fixture", GPU: "fake", MemoryGB: 8, Workers: 2, Interval: 50 * time.Millisecond,
+		EnvironmentCacheLimit: 1 << 30,
+		configureWorker: func(w *Worker) {
+			w.Clock = clock
+			w.AcceleratorStopGrace = time.Second
+			w.Client.HTTP = &http.Client{Transport: clientTestTransport(func(r *http.Request) (*http.Response, error) {
+				if r.URL.Path == "/api/files/checkpoint/status" {
+					publicationObserved.Store(true)
+					data, err := os.ReadFile(filepath.Join(root, "ready"))
+					pid, parseErr := strconv.Atoi(string(data))
+					if err == nil && parseErr == nil && syscall.Kill(pid, 0) == nil {
+						uploadedWhileAlive.Store(true)
+					}
+				}
+				return http.DefaultTransport.RoundTrip(r)
+			})}
+		},
+	}, func(q *Queue) {
+		clock = q.clock
+		// Fast-forward the mirror retry timer without simulating worker
+		// loss. The fault under test is the NAS link, not queue contact.
+		q.lossTimeouts = [3]time.Duration{StopGrace, StopGrace, StopGrace}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := d.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	permitSave := filepath.Join(root, "permit-save")
+	permitExit := filepath.Join(root, "permit-exit")
+	t.Cleanup(func() {
+		_ = os.WriteFile(permitSave, nil, 0600)
+		_ = os.WriteFile(permitExit, nil, 0600)
+		if _, err := os.Stat(nas + "-offline"); err == nil {
+			_ = os.Rename(nas+"-offline", nas)
+		}
+	})
+
+	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+	defer cancel()
+	if err = d.WaitReady(ctx); err != nil {
+		t.Fatal(err)
+	}
+	client := d.Client()
+	call := func(method, path string, in, out any) {
+		t.Helper()
+		if err := client.Call(ctx, method, path, in, out); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeGate := func(path string) {
+		t.Helper()
+		if err := os.WriteFile(path, nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exists := func(name string) bool {
+		_, err := os.Stat(filepath.Join(root, name))
+		return err == nil
+	}
+	pythonPath, err := filepath.Abs("../../clients/python/src")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := spec("experiment")
+	s.Advanced = &Advanced{Resumable: true, CheckpointPolicy: "local_files"}
+	s.Needs.MemoryGB = 1
+	s.Run.Env = map[string]string{"PYTHONPATH": pythonPath, "PYTHONDONTWRITEBYTECODE": "1"}
+	s.Run.Command = []string{"python3", "-c", `
+import os
+import sys
+import time
+from pathlib import Path
+from mycelium import Checkpoint, StopSignal
+
+root = Path(sys.argv[1])
+checkpoint = Checkpoint()
+assert "MYCE_TOKEN" not in os.environ
+saved = checkpoint.load_files()
+if int(os.environ["MYCE_ATTEMPT"]) > 1:
+    assert saved is not None
+if saved is not None:
+    assert (saved / "state.bin").read_bytes() == b"final-save" * 250000
+    (root / "resumed").touch()
+else:
+    with StopSignal() as stop:
+        (root / "ready").write_text(str(os.getpid()))
+        while not stop.requested:
+            time.sleep(.01)
+        (root / "stopping").touch()
+        while not (root / "permit-save").exists():
+            time.sleep(.01)
+        with checkpoint.save_files(expected_bytes=3 << 20) as folder:
+            (folder / "state.bin").write_bytes(b"final-save" * 250000)
+        while not (root / "permit-exit").exists():
+            time.sleep(.01)
+`, root}
+	var submitted Job
+	call("POST", "/api/jobs", s, &submitted)
+	read := func() *Job {
+		t.Helper()
+		current, err := client.GetJob(ctx, submitted.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if current.State == "failed" {
+			t.Fatalf("checkpoint journey failed: %s", current.Reason)
+		}
+		return current
+	}
+	await(t, func() bool { return exists("ready") && read().StartedAt != nil })
+	first := read()
+	call("POST", "/api/workers/"+first.Machine+"/leave", map[string]bool{"now": false}, nil)
+	await(t, func() bool { return exists("stopping") })
+	call("POST", "/api/dev/clock/advance", map[string]float64{"seconds": 2}, nil)
+	if err = os.Rename(nas, nas+"-offline"); err != nil {
+		t.Fatal(err)
+	}
+
+	writeGate(permitSave)
+	await(t, func() bool {
+		j := read()
+		return j.State == "stopping" && j.LocalCheckpointGeneration == 1
+	})
+	if j := read(); len(j.CheckpointMirrors) != 0 || j.Progress > 0 || j.ReleaseConfirmed || j.Attempt != first.Attempt {
+		t.Fatalf("publication or replacement before exit: %+v", j)
+	}
+	writeGate(permitExit)
+
+	await(t, func() bool {
+		j := read()
+		return j.State == "stopping" && checkpointMirrorsPending(j)
+	})
+	if j := read(); j.Attempt != first.Attempt || j.Progress > 0 || j.InfrastructureRetries != 0 || exists("resumed") {
+		t.Fatalf("stall changed attempt or advanced durable progress: %+v", j)
+	}
+	if err = os.Rename(nas+"-offline", nas); err != nil {
+		t.Fatal(err)
+	}
+	call("POST", "/api/dev/clock/advance", map[string]float64{"seconds": deliveryRetryDelay.Seconds()}, nil)
+
+	completed, err := client.Wait(ctx, submitted.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if completed.State != "succeeded" || completed.Attempt != first.Attempt+1 || completed.Machine == first.Machine ||
+		completed.Progress != 1 || completed.Losses != 0 || completed.InfrastructureRetries != 0 || !exists("resumed") {
+		t.Fatalf("peer did not consume the final checkpoint: %+v", completed)
+	}
+	if !publicationObserved.Load() || uploadedWhileAlive.Load() {
+		t.Fatal("did not observe final checkpoint publication strictly after writer exit")
+	}
+	// The old writer must still be rejected, even if it retries bytes that
+	// successfully landed after the graceful exit.
+	final := bestFileCheckpoint(completed)
+	if final == nil {
+		t.Fatal("accepted checkpoint missing")
+	}
+	late := checkpointPublication{Result: Result{Execution: Execution{ID: first.ID, Attempt: first.Attempt}, Machine: first.Machine, Session: first.Session}, Checkpoint: *final}
+	if err = d.Queue.publishCheckpoint(ctx, late); !errors.Is(err, ErrStale) {
+		t.Fatal("replaced generation replay was accepted", err)
+	}
+}

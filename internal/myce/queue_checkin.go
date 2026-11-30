@@ -524,7 +524,7 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 						q.retry(j, j.Reason)
 						continue
 					}
-					reply.Attempts = append(reply.Attempts, AttemptDirective{Execution: Execution{ID: j.ID, Attempt: j.Attempt}, Session: j.Session, Stop: true, Kill: expired(j.StopAt, q.clock.Now()), GraceSeconds: j.StopAt.Sub(q.clock.Now()).Seconds(), PriorityStop: priorityStop(j), UserCancel: cancelled(j)})
+					reply.Attempts = append(reply.Attempts, q.stoppingAttemptDirective(j))
 				}
 			}
 			return nil
@@ -539,7 +539,7 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 				if j.State == "stopping" {
 					// Omission only finishes a keyed stop after an exact release ack.
 					if !j.ReleaseConfirmed {
-						reply.Attempts = []AttemptDirective{{Execution: Execution{ID: j.ID, Attempt: j.Attempt}, Session: j.Session, Stop: true, Kill: expired(j.StopAt, q.clock.Now()), GraceSeconds: j.StopAt.Sub(q.clock.Now()).Seconds(), PriorityStop: priorityStop(j), UserCancel: cancelled(j)}}
+						reply.Attempts = []AttemptDirective{q.stoppingAttemptDirective(j)}
 						return nil
 					}
 					if cancelled(j) {

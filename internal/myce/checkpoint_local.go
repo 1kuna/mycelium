@@ -180,12 +180,14 @@ func writeLocalFirstAck(j Job, save FileCheckpoint) error {
 	return writeCheckpointAck(attemptCheckpoint(j), j.Spec.checkpointProtocol(), save)
 }
 
+type checkpointAcknowledgement struct {
+	Protocol   string  `json:"protocol"`
+	Generation int64   `json:"generation"`
+	Marker     FileRef `json:"marker"`
+}
+
 func writeCheckpointAck(root, protocol string, save FileCheckpoint) error {
-	data, _ := json.Marshal(struct {
-		Protocol   string  `json:"protocol"`
-		Generation int64   `json:"generation"`
-		Marker     FileRef `json:"marker"`
-	}{protocol, save.Generation, save.Files[generationMarker]})
+	data, _ := json.Marshal(checkpointAcknowledgement{protocol, save.Generation, save.Files[generationMarker]})
 	f, err := os.CreateTemp(root, ".accepted-*.tmp")
 	if err != nil {
 		return err

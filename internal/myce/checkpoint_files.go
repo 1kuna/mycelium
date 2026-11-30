@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -190,9 +191,16 @@ func (a API) checkpointGenerationStatus(w http.ResponseWriter, r *http.Request) 
 var errCheckpointMirrorPending = &HTTPError{Status: http.StatusServiceUnavailable, Code: "checkpoint_mirror_pending", Message: "file generation is waiting for durable NAS delivery"}
 
 func (w Worker) publishFileGeneration(ctx context.Context, j Job) (int64, error) {
+	return w.publishFileGenerationWithStopReceipt(ctx, j, "")
+}
+
+func (w Worker) publishFileGenerationWithStopReceipt(ctx context.Context, j Job, receipt string) (int64, error) {
 	path := attemptCheckpoint(j)
 	save, err := readFileGeneration(path)
 	if err != nil || save.Generation <= 0 {
+		return 0, err
+	}
+	if allowed, err := mayPublishRunningGeneration(path, receipt, save); err != nil || !allowed {
 		return 0, err
 	}
 	p := checkpointPublication{Result: Result{Machine: w.Machine.ID, Session: j.Session, Execution: Execution{ID: j.ID, Attempt: j.Attempt}}, Checkpoint: save}
@@ -322,7 +330,7 @@ func disposableFileGeneration(ctx context.Context, path string, save FileCheckpo
 		if entry.IsDir() && (name == "." || name == dir || strings.HasPrefix(name, dir+"/")) {
 			return nil
 		}
-		if entry.Type().IsRegular() && (name == checkpointAck || name == ".myce-writer.lock") {
+		if entry.Type().IsRegular() && (name == checkpointAck || name == checkpointAwait || name == ".myce-writer.lock") {
 			return nil
 		}
 		ref, ok := save.Files[name]
@@ -450,4 +458,96 @@ func serveFileGenerationMirror(w http.ResponseWriter, r *http.Request, path, nam
 	// the generation. Serving a range does not require rereading the NAS.
 	http.ServeContent(w, r, ref.SHA256, time.Time{}, f)
 	return nil
+}
+
+// A cooperative move budgets neither the local save nor its later transfer
+// against the legacy TERM-to-KILL interval. Hard stops can still supersede it.
+const checkpointExitGrace time.Duration = -1
+const saveAndExitCapability = "checkpoint_save_and_exit_v1"
+
+func (q *Queue) saveAndExit(j *Job) bool {
+	if j.State != "stopping" || !j.Spec.localFiles() || cancelled(j) || wallTimeStopped(j) {
+		return false
+	}
+	m := q.s.Machines[j.Machine]
+	if m == nil || m.Session != j.Session || !slices.Contains(m.Capabilities, saveAndExitCapability) {
+		return false
+	}
+	stop := priorityStop(j)
+	return m.Leaving && j.Reason == maintenanceStopCause || j.YieldPause != nil ||
+		stop != nil && stop.Cause != sharedHostPressureCause ||
+		j.Reason == "machine leaving" || j.Reason == "hypha waiting: "+ownerIdleReason
+}
+
+const checkpointAwait = ".myce-awaiting.json"
+
+func checkpointStopName(j Job) string {
+	return "checkpoint-stop-" + j.ID + "-" + strconv.Itoa(j.Attempt) + ".json"
+}
+
+// The stop receipt is written before signaling. Running publication can still
+// finish the prior save, so a final save waiting on its ack can make progress.
+// The receipt lives outside the payload's writable checkpoint directory.
+func (p *process) recordCheckpointStop() error {
+	if p.checkpointStopDir == "" {
+		return nil
+	}
+	name := checkpointStopName(p.job)
+	if _, err := os.Stat(filepath.Join(p.checkpointStopDir, name)); !os.IsNotExist(err) {
+		return err
+	}
+	save, _ := readFileGeneration(attemptCheckpoint(p.job))
+	return saveWorkerJSON(p.checkpointStopDir, name, save.Generation)
+}
+
+func (w Worker) publishRunningFileCheckpoint(ctx context.Context, j Job, spool string) (int64, error) {
+	if !j.Spec.localFiles() {
+		return w.publishFileCheckpointContext(ctx, j, spool)
+	}
+	return w.publishFileGenerationWithStopReceipt(ctx, j, filepath.Join(spool, checkpointStopName(j)))
+}
+
+func mayPublishRunningGeneration(root, receipt string, save FileCheckpoint) (bool, error) {
+	if receipt == "" {
+		return true, nil // Exit and cleanup have already been observed.
+	}
+	data, err := os.ReadFile(receipt)
+	if os.IsNotExist(err) {
+		return true, nil // The marker was read before the stop receipt appeared.
+	}
+	if err != nil {
+		return false, err
+	}
+	var beforeStop int64
+	if err = json.Unmarshal(data, &beforeStop); err != nil {
+		return false, err
+	}
+	if save.Generation <= beforeStop {
+		return true, nil
+	}
+	// A periodic save can finish between the stop sample and TERM. The helper
+	// can explicitly request its ack when it starts a subsequent save.
+	data, err = readLocalGeneration(root, checkpointAwait, 1024)
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	var request checkpointAcknowledgement
+	if err = json.Unmarshal(data, &request); err != nil {
+		return false, err
+	}
+	return request == (checkpointAcknowledgement{localFilesProtocol, save.Generation, save.Files[generationMarker]}), nil
+}
+
+func (q *Queue) stoppingAttemptDirective(j *Job) AttemptDirective {
+	saveAndExit := q.saveAndExit(j)
+	now := q.clock.Now()
+	return AttemptDirective{
+		Execution: Execution{ID: j.ID, Attempt: j.Attempt},
+		Session:   j.Session, Stop: true, UserCancel: cancelled(j), PriorityStop: priorityStop(j),
+		SaveAndExit: saveAndExit, Kill: !saveAndExit && expired(j.StopAt, now),
+		GraceSeconds: max(0, j.StopAt.Sub(now).Seconds()),
+	}
 }
