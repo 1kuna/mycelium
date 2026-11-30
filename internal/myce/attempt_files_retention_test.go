@@ -36,12 +36,19 @@ func TestWorkerRetentionRemovesPublishedAttemptFiles(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	checkpoint := filepath.Join(dir, "local-checkpoints", "published", "1")
+	if err := os.MkdirAll(checkpoint, 0700); err != nil {
+		t.Fatal(err)
+	}
 	// Reading saved records simulates a restart between acknowledgement and cleanup.
 	if err := workerRetention(dir, now, testLogRetention); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(filepath.Join(dir, "job-files", "published")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("published attempt retained", err)
+	}
+	if _, err := os.Stat(checkpoint); err != nil {
+		t.Fatal("output acceptance removed a checkpoint without checkpoint custody evidence", err)
 	}
 	if _, err := os.Stat(filepath.Join(dir, "state-attempt-published.json")); err != nil {
 		t.Fatal("small diagnostic record removed", err)
