@@ -14,6 +14,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"mycelium/internal/filestore"
 )
 
 // The immutable manifest and append-only acknowledgements share the existing
@@ -236,6 +238,7 @@ func (w Worker) publishOutputFilesAt(ctx context.Context, j Job, parent, root st
 		return nil, false, err
 	}
 	defer journal.Close()
+	store := filestore.Store{Dir: filepath.Join(root, "blobs")}
 	var pending []string
 	seen := map[string]bool{}
 	for _, name := range slices.Sorted(maps.Keys(p.Files)) {
@@ -260,6 +263,14 @@ func (w Worker) publishOutputFilesAt(ctx context.Context, j Job, parent, root st
 			return nil, false, err
 		}
 	}
+	if len(pending) > 0 {
+		if err := os.MkdirAll(store.Dir, 0700); err != nil {
+			return nil, false, err
+		}
+		if err := syncWorkerDir(root); err != nil {
+			return nil, false, err
+		}
+	}
 	*step, *outputName = "output_upload", ""
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -278,7 +289,7 @@ func (w Worker) publishOutputFilesAt(ctx context.Context, j Job, parent, root st
 			active++
 			go func() {
 				started := w.Client.clock().Now()
-				err := w.Client.uploadOutputFile(ctx, filepath.Join(p.Workdir, name), p.Files[name])
+				err := w.uploadStagedOutput(ctx, store, p.Workdir, name, p.Files[name])
 				completed <- completion{name, w.Client.clock().Now().Sub(started), err}
 			}()
 		}
@@ -291,6 +302,11 @@ func (w Worker) publishOutputFilesAt(ctx context.Context, j Job, parent, root st
 			_, writeErr := journal.WriteString(p.Files[got.name].SHA256 + "\n")
 			if writeErr == nil {
 				writeErr = journal.Sync()
+			}
+			if writeErr == nil {
+				// The queue and the exact-attempt journal now carry custody.
+				// Retention can also remove a leftover after an interrupted attempt.
+				_ = os.Remove(filepath.Join(store.Dir, p.Files[got.name].SHA256))
 			}
 			got.err = writeErr
 			window.observe(w.Client.clock().Now(), got.service)
@@ -309,4 +325,29 @@ func (w Worker) publishOutputFilesAt(ctx context.Context, j Job, parent, root st
 		return nil, ctx.Err() == nil, err
 	}
 	return p.Files, false, nil
+}
+
+func (w Worker) uploadStagedOutput(ctx context.Context, store filestore.Store, workdir, name string, ref FileRef) error {
+	identity := filestore.Ref(ref)
+	blob, err := store.Open(ctx, identity)
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, filestore.ErrIntegrity) {
+		root, openErr := os.OpenRoot(workdir)
+		if openErr != nil {
+			return openErr
+		}
+		defer root.Close()
+		source, openErr := filestore.OpenRegular(root, name)
+		if openErr != nil {
+			return openErr
+		}
+		defer source.Close()
+		blob, err = store.Import(ctx, identity, source, func() (func(), error) {
+			return w.diskBudget.reserve(ctx, store.Dir, uint64(ref.SizeBytes), 0)
+		})
+	}
+	if err != nil {
+		return err
+	}
+	defer blob.Close()
+	return w.Client.uploadOutputFileReader(ctx, blob, ref)
 }

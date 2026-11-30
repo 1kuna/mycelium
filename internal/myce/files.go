@@ -27,6 +27,8 @@ import (
 	"syscall"
 	"time"
 
+	"mycelium/internal/filestore"
+
 	"github.com/tus/tusd/v2/pkg/filelocker"
 	tus "github.com/tus/tusd/v2/pkg/handler"
 	"golang.org/x/exp/slog"
@@ -40,11 +42,7 @@ type FileRef struct {
 type FileManifest map[string]FileRef
 
 func (f FileRef) validate() error {
-	hash, err := hex.DecodeString(f.SHA256)
-	if err != nil || len(hash) != sha256.Size || f.SHA256 != strings.ToLower(f.SHA256) || f.SizeBytes < 0 {
-		return errors.New("file requires lowercase SHA-256 and nonnegative size")
-	}
-	return nil
+	return filestore.Ref(f).Validate()
 }
 func (m FileManifest) validate() error {
 	files := make([]ModelFile, 0, len(m))
@@ -101,15 +99,8 @@ func IdentifyOpenFile(ctx context.Context, f *os.File) (FileRef, error) {
 	if !st.Mode().IsRegular() {
 		return FileRef{}, errors.New("file must be regular")
 	}
-	h := sha256.New()
-	n, err := io.Copy(h, contextReader{ctx, f})
-	if err != nil {
-		return FileRef{}, err
-	}
-	if n != st.Size() {
-		return FileRef{}, errors.New("file changed during identification")
-	}
-	return FileRef{hex.EncodeToString(h.Sum(nil)), n}, nil
+	ref, err := filestore.Copy(ctx, io.Discard, contextReader{ctx, f}, st.Size())
+	return FileRef(ref), err
 }
 func verifyFile(ctx context.Context, path string, ref FileRef) (verifyErr error) {
 	done := stagingMeasure(ctx, stageVerify)
@@ -125,7 +116,26 @@ func verifyFile(ctx context.Context, path string, ref FileRef) (verifyErr error)
 	if err := noModelSymlinks(path, false); err != nil {
 		return err
 	}
-	return verifyModelContext(ctx, path, Model{Name: "file", SHA256: ref.SHA256, SizeBytes: ref.SizeBytes})
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if !st.Mode().IsRegular() {
+		return errors.New("file must be regular")
+	}
+	if st.Size() != ref.SizeBytes {
+		return filestore.ErrIntegrity
+	}
+	actual, err := filestore.Copy(ctx, io.Discard, contextReader{ctx, f}, ref.SizeBytes)
+	if err == nil && FileRef(actual) != ref {
+		err = filestore.ErrIntegrity
+	}
+	return err
 }
 
 type FileStore struct {

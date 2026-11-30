@@ -53,6 +53,7 @@ func Run(t *testing.T, open Open) {
 		{"Production", s.production}, {"SaveAndMove", s.saveAndMove},
 		{"Pipeline", s.pipeline}, {"Restart", s.restart},
 		{"Placement", s.placement}, {"Waits", s.waits}, {"Memory", s.memory},
+		{"Files", s.files},
 	} {
 		t.Run(method.name, method.run)
 	}
@@ -374,6 +375,18 @@ func (f *scenarioFleet) leave(role fleetRole, now bool) {
 
 func (f *scenarioFleet) checkpoint(j *Job, generation int64, data string) FileRef {
 	f.t.Helper()
+	p, ref := f.checkpointPublication(j, generation, data)
+	f.call("/api/files/checkpoint", p, nil)
+	var state string
+	f.call("/api/files/checkpoint/status", p, &state)
+	if state != generationAccepted {
+		f.t.Fatalf("generation %d did not become durable: %s", generation, state)
+	}
+	return ref
+}
+
+func (f *scenarioFleet) checkpointPublication(j *Job, generation int64, data string) (checkpointPublication, FileRef) {
+	f.t.Helper()
 	ref := f.upload(data)
 	save := FileCheckpoint{Generation: generation,
 		Files: FileManifest{generationDirectory(generation) + "/state.bin": ref}}
@@ -385,14 +398,7 @@ func (f *scenarioFleet) checkpoint(j *Job, generation int64, data string) FileRe
 		f.t.Fatal(err)
 	}
 	save.Files[generationMarker] = f.upload(string(body))
-	publication := checkpointPublication{Result: scenarioResult(j), Checkpoint: save}
-	f.call("/api/files/checkpoint", publication, nil)
-	var state string
-	f.call("/api/files/checkpoint/status", publication, &state)
-	if state != generationAccepted {
-		f.t.Fatalf("generation %d did not become durable: %s", generation, state)
-	}
-	return ref
+	return checkpointPublication{Result: scenarioResult(j), Checkpoint: save}, ref
 }
 
 func (f *scenarioFleet) resume(role fleetRole, id string, generation int64, want FileRef, data string) *Job {
@@ -403,7 +409,7 @@ func (f *scenarioFleet) resume(role fleetRole, id string, generation int64, want
 		f.t.Fatalf("%s did not receive accepted generation %d for %s", role, generation, id)
 	}
 	path := filepath.Join(f.t.TempDir(), "checkpoint")
-	if err := f.client.DownloadFile(f.ctx, j.ResumeFiles.Files[key], path); err != nil {
+	if err := f.client.downloadCheckpoint(f.ctx, j, j.ResumeFiles.Files[key], path); err != nil {
 		f.t.Fatal(err)
 	}
 	if got, err := os.ReadFile(path); err != nil || string(got) != data {

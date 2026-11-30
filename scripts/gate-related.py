@@ -77,6 +77,9 @@ SUPPLEMENTAL_CONSUMERS['cmd/myce/result_recover.go'] = ('result_test.go',)
 for source in ('file_retention', 'file_release', 'file_capacity'):
     SUPPLEMENTAL_CONSUMERS[f'internal/myce/{source}.go'] = ('blob_gc_test.go',)
 
+for platform in ('darwin', 'linux', 'other'):
+    SUPPLEMENTAL_CONSUMERS[f'internal/filestore/clone_{platform}.go'] = ('store_test.go',)
+
 # PCI facts feed onboarding, worker inventory and backend descriptor dispatch.
 SUPPLEMENTAL_CONSUMERS['internal/myce/pci_inventory.go'] = (
     'device_detection_test.go', 'device_inventory_family_test.go',
