@@ -18,7 +18,8 @@ import (
 // form only; replies, status and the wire keep the ordinary job JSON.
 //
 // MY-42: every release since r6.11 expands this form, so with r6.12 as the
-// previous release the writer is on. Open converts retained records once.
+// previous release the writer is on. Existing records are compressed when
+// a normal transaction changes them.
 const slimJobRecordsDefault = true
 
 var (
@@ -411,19 +412,4 @@ func skipJSONValue(data []byte, i int) (int, bool) {
 		}
 	}
 	return 0, false
-}
-
-// convertJobRecords rewrites settled rows still in the ordinary form, once,
-// in the opening transaction. Live rows convert when they settle; rows with
-// nothing repeated stay ordinary.
-func (q *Queue) convertJobRecords() {
-	if !q.slimJobRecords {
-		return
-	}
-	for id, j := range q.s.Jobs {
-		data := q.persisted["jobs/"+id]
-		if len(data) > 0 && !bytes.HasPrefix(data, jobRecordRefsPrefix) && !mutableJob(j) && len(slimJobRecord(data)) < len(data) {
-			q.touchJob(id)
-		}
-	}
 }

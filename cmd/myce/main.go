@@ -811,11 +811,6 @@ func runWithJoiningDiscovery(args []string, probe myce.MachineProbe, joiningDisc
 			return err
 		}
 
-		if err = q.Tick(); err != nil {
-			listener.Close()
-			return err
-		}
-		startupPhase("initial_maintenance")
 		defer listener.Close()
 		var queueServers []*http.Server
 		if *discovery {
@@ -860,6 +855,8 @@ func runWithJoiningDiscovery(args []string, probe myce.MachineProbe, joiningDisc
 			fmt.Printf("Mycelium queue debug: http://%s\n", debugListener.Addr())
 		}
 		go func() { errs <- server.Serve(listener) }()
+		// Open has already restored restart custody. Periodic diagnostics and
+		// retention can run alongside requests as in steady state.
 		go func() { errs <- q.Run(ctx) }()
 		fmt.Printf("Mycelium queue: http://%s\n", listener.Addr())
 		startupPhase("listener_ready")

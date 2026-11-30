@@ -163,8 +163,9 @@ SUPPLEMENTAL_CONSUMERS['internal/myce/checkin_persistence_benchmark_test.go'] = 
     'queue_persistence_test.go',)
 # Startup's private parallel reader shares the durable-state equivalence,
 # corruption, rollback and adjacent-release regressions with the writer.
-SUPPLEMENTAL_CONSUMERS['internal/myce/queue_persistence_read.go'] = (
-    'queue_persistence_test.go',)
+for source in ('queue_persistence_read', 'queue_startup_readahead_linux',
+               'queue_startup_readahead_other'):
+    SUPPLEMENTAL_CONSUMERS[f'internal/myce/{source}.go'] = ('queue_persistence_test.go',)
 # The host-load benchmark expands the shared candidate-cost planner fixture.
 SUPPLEMENTAL_CONSUMERS['internal/myce/host_backfill_cost_test.go'] = (
     'checkin_candidate_cost_test.go',)
