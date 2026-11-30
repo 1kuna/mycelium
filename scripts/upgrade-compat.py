@@ -438,10 +438,7 @@ def running_checkpoint_upgrade(candidate, previous, scratch, tools):
         request = urllib.request.Request(url + "/api/jobs/" + job_id, headers={"Authorization": "Bearer upgrade-fixture"})
 
         def checkpoint_file(job):
-            checkpoint = Path(job["checkpoint"])
-            if not checkpoint.is_absolute():
-                checkpoint = queue_root / "checkpoints" / checkpoint
-            return checkpoint / f"attempt-{job['attempt']}" / "checkpoint.json"
+            return queue_root / "checkpoints" / job_id / f"attempt-{job['attempt']}" / "checkpoint.json"
 
         with process(previous[0], "worker", root / "worker", queue=url, tools=worker_tools) as worker:
             before = wait_job(request, lambda job: job["state"] == "running" and job.get("started_at") and checkpoint_file(job).is_file())
