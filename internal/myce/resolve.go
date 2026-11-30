@@ -207,6 +207,12 @@ func (q *Queue) ResolveContext(ctx context.Context, req ResolveRequest) (Resolve
 	if r.Hold != nil && r.Hold.code == "native_qualification" {
 		r.Hold.Kind = r.Hold.code
 	}
+	// Resolve names missing observations explicitly when every reported
+	// target is stale. The scheduler's host-unavailable hold is broader.
+	if r.Hold != nil && r.Hold.code == "host_unavailable" && len(r.Targets) != 0 &&
+		!slices.ContainsFunc(r.Targets, func(target ResolveTarget) bool { return target.Freshness != "stale" }) {
+		r.Hold = staleInventoryHold()
+	}
 	if r.Hold != nil && r.Hold.Kind == "waiting_for_worker" {
 		r.Hold = nil
 	}
