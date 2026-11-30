@@ -1039,7 +1039,7 @@ func (rt *modelRuntime) checkHostAdmissionLocked(hostFree float64, hostMeasured 
 		}
 		cores += frozenCPUCharge(&j)
 		owner := allocationMachine(&rt.memoryMachine, j.AllocatedDevices)
-		held, growth := pooledHostCharge(&j, owner, samples[jobKey(j)], now, localJobHostNeed(Worker{Machine: rt.memoryMachine}, j))
+		held, growth := attemptRAMCommitment(&j, owner, samples[jobKey(j)], now, localJobHostNeed(Worker{Machine: rt.memoryMachine}, j))
 		charge += held
 		pending += growth
 	}
@@ -1092,12 +1092,7 @@ func (rt *modelRuntime) publishHostLedgerLocked() {
 		}
 		owner := allocationMachine(&rt.memoryMachine, j.AllocatedDevices)
 		sample := rt.batchHostMemorySamples[jobKey(j)]
-		var c, p float64
-		if pooledMemory(&j) && memoryPools(&j).MeasuredRAM {
-			c, p = measuredRAMCommitment(&j, owner, sample, now)
-		} else {
-			c, p = pooledHostCharge(&j, owner, sample, now, hostNeed(owner, j.Spec.Needs.MemoryGB, j.Spec.Needs.HostMemoryGB))
-		}
+		c, p := attemptRAMCommitment(&j, owner, sample, now, hostNeed(owner, j.Spec.Needs.MemoryGB, j.Spec.Needs.HostMemoryGB))
 		l.cores += frozenCPUCharge(&j)
 		l.charge, l.pending, l.attempts[jobKey(j)] = l.charge+c, l.pending+p, [2]float64{c, p}
 	}

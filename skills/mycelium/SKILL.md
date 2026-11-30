@@ -47,7 +47,8 @@ myce run --entry report --out accepted
 - Use `--class` (default `experiment`) and, for a real deadline,
   `--deadline RFC3339`.
 - Leave sizes out. Mycelium learns memory and cores from each job's own
-  runs. Declare a minimum only when it is a hard requirement.
+  runs. On measured-memory routes a first run starts at its minimum.
+  Declare a minimum only when it is a hard requirement.
 - Submit everything you know about now: `pieces:` for many items of one
   command, `after:` for later stages.
 

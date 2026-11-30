@@ -289,7 +289,7 @@ func memoryPoolReading(m *Machine, pool string) *MemoryShadowPool {
 }
 
 func (q *Queue) memoryReach(m *Machine, pool string) (reach, ownersPeak float64, known bool) {
-	if pool == "ram" && measuredDarwinMemory(m) {
+	if pool == "ram" && usesMeasuredRAM(m) {
 		if terms := m.HostMemory; terms != nil {
 			return max(0, terms.RoomGB+terms.ChargedGB), 0, true
 		}

@@ -137,7 +137,7 @@ func (q *Queue) launchCapacityBlocked(j *Job, m *Machine) bool {
 	if !ok {
 		return false
 	}
-	if measuredDarwinMemory(m) && h.Admission != nil && h.Admission.Subcheck == memoryWaitReason {
+	if measuredRAMOffer(m, j.Spec.Needs) && h.Admission != nil && h.Admission.Subcheck == memoryWaitReason {
 		return false
 	}
 	if worker := q.s.Machines[m.ID]; worker != nil && worker.HostRAMGate != nil && h.Admission != nil &&

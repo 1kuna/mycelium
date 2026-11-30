@@ -71,7 +71,7 @@ func (q *Queue) measuredFitBlocker(j *Job, t *Machine, kind string) string {
 		return "" // The memory counterfactual does not free any cores.
 	}
 	var room, releasable float64
-	if measuredDarwinMemory(t) {
+	if usesMeasuredRAM(t) {
 		if t.HostMemory == nil {
 			return ""
 		}

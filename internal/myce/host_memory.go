@@ -79,8 +79,8 @@ func (q *Queue) refreshHostMemory() {
 		}
 		m.hostMemoryIdleBurstGB = burst
 		q.resolveHostAllowance(m)
-		if measuredDarwinMemory(m) {
-			q.applyMeasuredDarwinRoom(m)
+		if usesMeasuredRAM(m) {
+			q.applyMeasuredRAMRoom(m)
 			continue
 		}
 		owners := charges[host]
@@ -622,7 +622,7 @@ func (q *Queue) retainHostMemoryCharges(machine string, now time.Time) {
 		return
 	}
 	for _, j := range q.liveJobs() {
-		if j.Machine != machine || !batchReservesCapacity(j) || j.Memory == nil {
+		if j.Machine != machine || !batchReservesCapacity(j) || j.Memory == nil || j.Memory.MeasuredRAM {
 			continue
 		}
 		sample := q.hostMemorySamples[machine][jobKey(*j)]
@@ -644,10 +644,7 @@ func (q *Queue) hostJobCharge(j *Job) float64 {
 func (q *Queue) hostJobChargeGrowth(j *Job) (charge, growth float64) {
 	m := q.planningAllocationMachine(q.s.Machines[j.Machine], j.AllocatedDevices)
 	sample, now := q.hostMemorySamples[j.Machine][jobKey(*j)], q.clock.Now()
-	if pooledMemory(j) && memoryPools(j).MeasuredRAM {
-		return measuredRAMCommitment(j, m, sample, now)
-	}
-	return pooledHostCharge(j, m, sample, now, hostNeed(m, j.Spec.Needs.MemoryGB, j.Spec.Needs.HostMemoryGB))
+	return attemptRAMCommitment(j, m, sample, now, hostNeed(m, j.Spec.Needs.MemoryGB, j.Spec.Needs.HostMemoryGB))
 }
 func (q *Queue) poolPressureBefore(a, b *Job) bool {
 	if tier := q.comparePriority(a.Spec, b.Spec); tier != 0 {
