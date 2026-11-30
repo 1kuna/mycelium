@@ -4,12 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 )
@@ -23,6 +25,7 @@ type scenarioFleet struct {
 	client  Client
 	workers map[fleetRole]Machine
 	advance func(time.Duration)
+	restart func()
 }
 
 type fleetRole string
@@ -39,19 +42,24 @@ func newScenarioFleet(t *testing.T, roles ...fleetRole) *scenarioFleet {
 	t.Helper()
 	root := t.TempDir()
 	clock := &fakeClock{now: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
-	queue, err := Open(filepath.Join(root, "state", "queue.db"), filepath.Join(root, "checkpoints"), clock,
-		WithCheckpointAvailability(func() bool { return true }),
-		WithFileStore(filepath.Join(root, "files"), 1<<30, true))
-	if err != nil {
-		t.Fatal(err)
+	open := func() (*Queue, *httptest.Server) {
+		t.Helper()
+		queue, err := Open(filepath.Join(root, "state", "queue.db"), filepath.Join(root, "checkpoints"), clock,
+			WithCheckpointAvailability(func() bool { return true }),
+			WithFileStore(filepath.Join(root, "files"), 1<<30, true))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return queue, httptest.NewServer(API{Queue: queue, Token: "scenario"}.Handler())
 	}
-	t.Cleanup(func() {
+	queue, server := open()
+	closeQueue := func() {
+		server.Close()
 		if err := queue.Close(); err != nil {
 			t.Error(err)
 		}
-	})
-	server := httptest.NewServer(API{Queue: queue, Token: "scenario"}.Handler())
-	t.Cleanup(server.Close)
+	}
+	t.Cleanup(closeQueue)
 	// Bound real I/O if a broken route would otherwise keep retrying.
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	t.Cleanup(cancel)
@@ -65,6 +73,11 @@ func newScenarioFleet(t *testing.T, roles ...fleetRole) *scenarioFleet {
 				t.Fatal(err)
 			}
 		},
+	}
+	f.restart = func() {
+		closeQueue()
+		queue, server = open()
+		f.client.URL, f.client.HTTP = server.URL, server.Client()
 	}
 	for _, role := range roles {
 		f.join(role)
@@ -179,11 +192,11 @@ func (f *scenarioFleet) offer(role fleetRole, id string) *Job {
 	reply := f.check(role)
 	j := reply.Job
 	for _, directive := range reply.Attempts {
-		if directive.Job != nil && directive.ID == id {
+		if directive.Job != nil && (id == "" || directive.ID == id) {
 			j = directive.Job
 		}
 	}
-	if j == nil || j.ID != id || j.Machine != string(role) {
+	if j == nil || id != "" && j.ID != id || j.Machine != string(role) {
 		f.t.Fatalf("%s did not receive job %s", role, id)
 	}
 	return j
@@ -301,7 +314,7 @@ func (f *scenarioFleet) control(id, action string, in any) {
 func (f *scenarioFleet) stop(j *Job, role fleetRole) AttemptDirective {
 	f.t.Helper()
 	for _, directive := range f.noOffer(role, j).Attempts {
-		if directive.ID == j.ID && (directive.Stop || directive.Kill || directive.SaveAndExit) {
+		if directive.ID == j.ID && (directive.Stop || directive.Kill || directive.SaveAndExit || directive.PriorityStop != nil) {
 			return directive
 		}
 	}
@@ -651,6 +664,35 @@ func TestScenarioProduction(t *testing.T) {
 		f.succeed(f.start(peerGPU, b.ID), peerGPU)
 		f.succeed(a, smallGPU)
 	})
+	t.Run("preemption waits for release and keeps saved progress", func(t *testing.T) {
+		f := newScenarioFleet(t, smallGPU)
+		worker := f.workers[smallGPU]
+		worker.MaxJobs = 0 // Let measured capacity, not a slot limit, decide admission.
+		f.workers[smallGPU] = worker
+		f.check(smallGPU)
+		low := scenarioAccelerator()
+		low.Needs.MemoryGB = f.workers[smallGPU].TotalMemoryGB
+		low.Advanced = &Advanced{Resumable: true, CheckpointPolicy: "local_files"}
+		a := f.start(smallGPU, f.submit(low).ID)
+		const progress = "saved before preemption"
+		saved := f.checkpoint(a, 1, progress)
+		high := production()
+		high.Needs.MemoryGB = low.Needs.MemoryGB
+		b := f.submit(high)
+		f.advance(time.Second)
+		f.stop(a, smallGPU)
+		f.expectResult(a.ID, "stopping", smallGPU, nil)
+		f.expectResult(b.ID, "queued", "", nil)
+		release := scenarioResult(a)
+		generation := int64(1)
+		release.PoliteStop, release.Interrupted = true, true
+		release.FinalCheckpointGeneration = &generation
+		f.call("/api/workers/complete", release, nil)
+		f.succeed(f.start(smallGPU, b.ID), smallGPU)
+		f.join(peerGPU)
+		f.leave(smallGPU, false)
+		f.succeed(f.resume(peerGPU, a.ID, generation, saved, progress), peerGPU)
+	})
 	t.Run("lower class waits while production runs", func(t *testing.T) {
 		f := newScenarioFleet(t, smallGPU)
 		b := f.start(smallGPU, f.submit(production()).ID)
@@ -700,6 +742,30 @@ func TestScenarioSaveAndMove(t *testing.T) {
 			f.succeed(b, peerGPU)
 		})
 	}
+	t.Run("sleep resumes the last accepted save on another worker", func(t *testing.T) {
+		f := newScenarioFleet(t, smallGPU)
+		s := scenarioAccelerator()
+		s.Advanced = &Advanced{Resumable: true, CheckpointPolicy: "local_files"}
+		a := f.start(smallGPU, f.submit(s).ID)
+		const progress = "last accepted periodic save"
+		saved := f.checkpoint(a, 1, progress)
+		f.join(peerGPU)
+		f.advance(time.Second)
+		f.call(workerSleepPath, workerSleepNotice{
+			Machine: a.Machine, Session: a.Session,
+			Epoch: workerPowerEpoch{Incarnation: 1, Transition: 1},
+		}, nil)
+		f.expectResult(a.ID, "queued", "", nil)
+		b := f.resume(peerGPU, a.ID, 1, saved, progress)
+		if b.Attempt == a.Attempt {
+			t.Fatal("sleep reused the former attempt")
+		}
+		stale := scenarioResult(a)
+		stale.Success = true
+		stale.OutputRefs = FileManifest{"result.txt": f.upload("old attempt")}
+		f.expectRefusal(f.client.Call(f.ctx, http.MethodPost, "/api/workers/complete", stale, nil), http.StatusConflict)
+		f.succeed(b, peerGPU)
+	})
 	t.Run("late result from former worker cannot replace accepted files", func(t *testing.T) {
 		f := newScenarioFleet(t, smallGPU)
 		a := f.start(smallGPU, f.submit(scenarioAccelerator()).ID)
@@ -716,4 +782,104 @@ func TestScenarioSaveAndMove(t *testing.T) {
 		_ = f.client.Call(f.ctx, http.MethodPost, "/api/workers/complete", old, nil)
 		f.expectResult(a.ID, "succeeded", peerGPU, files)
 	})
+}
+
+// A transport can simulate corruption after the queue has accepted the result.
+type scenarioTransport func(*http.Request) (*http.Response, error)
+
+func (r scenarioTransport) RoundTrip(req *http.Request) (*http.Response, error) { return r(req) }
+
+func TestScenarioPipeline(t *testing.T) {
+	t.Run("consumer gets the accepted producer bytes on another worker", func(t *testing.T) {
+		f := newScenarioFleet(t, cpuNode, largeGPU)
+		a := f.start(cpuNode, f.submit(scenarioJob()).ID)
+		next := scenarioAccelerator()
+		next.After = &PieceDependency{Job: a.ID, Outputs: map[string]string{"upstream.txt": "result.txt"}}
+		b := f.submit(next)
+		f.noOffer(largeGPU)
+		f.expectResult(b.ID, "queued", "", nil)
+
+		const data = "accepted upstream content"
+		files := map[string]string{"result.txt": data}
+		f.finish(a, files)
+		f.expectResult(a.ID, "succeeded", cpuNode, files)
+		run := f.offer(largeGPU, b.ID)
+		if run.Dependency == nil || run.Dependency.Execution.ID != a.ID {
+			t.Fatal("consumer did not bind the accepted producer execution")
+		}
+		ref, present := run.Dependency.Files["upstream.txt"]
+		if !present {
+			t.Fatal("consumer received no bound producer file")
+		}
+		path := filepath.Join(t.TempDir(), "upstream.txt")
+		if err := f.client.DownloadFile(f.ctx, ref, path); err != nil {
+			t.Fatal(err)
+		}
+		got, err := os.ReadFile(path)
+		if err != nil || string(got) != data {
+			t.Fatal("consumer did not get accepted producer bytes", err)
+		}
+		f.finish(f.launch(largeGPU, run), map[string]string{"result.txt": string(got) + " processed"})
+		f.expectResult(b.ID, "succeeded", largeGPU, map[string]string{"result.txt": data + " processed"})
+	})
+	t.Run("pieces on different workers return one keyed result", func(t *testing.T) {
+		f := newScenarioFleet(t, smallGPU, peerGPU)
+		s := scenarioAccelerator()
+		s.FanOut = &FanOut{Pieces: []FanOutPiece{{Key: "left"}, {Key: "right"}}}
+		parent := f.submit(s)
+		first, second := f.offer(smallGPU, ""), f.offer(peerGPU, "")
+		if first.ID == second.ID || first.Batch == nil || second.Batch == nil ||
+			first.Batch.Parent != parent.ID || second.Batch.Parent != parent.ID ||
+			len(first.Batch.Pieces) != 1 || len(second.Batch.Pieces) != 1 ||
+			first.Batch.Pieces[0].Key == second.Batch.Pieces[0].Key {
+			t.Fatal("parallel offers do not cover distinct pieces of the submitted job")
+		}
+		a, b := f.launch(smallGPU, first), f.launch(peerGPU, second)
+		f.finish(a, map[string]string{"result.txt": a.ID})
+		if f.waitStates(parent.ID)[0].State == "succeeded" {
+			t.Fatal("wait finished before all pieces were accepted")
+		}
+		f.finish(b, map[string]string{"result.txt": b.ID})
+		f.expectResult(parent.ID, "succeeded", "", map[string]string{
+			first.Batch.Pieces[0].Key + "/result.txt": a.ID, second.Batch.Pieces[0].Key + "/result.txt": b.ID,
+		})
+	})
+}
+
+func TestScenarioVerifiedDownload(t *testing.T) {
+	f := newScenarioFleet(t, cpuNode)
+	j := f.start(cpuNode, f.submit(scenarioJob()).ID)
+	f.succeed(j, cpuNode)
+	client := f.client
+	actual := client.HTTP.Transport
+	client.HTTP = &http.Client{Transport: scenarioTransport(func(req *http.Request) (*http.Response, error) {
+		res, err := actual.RoundTrip(req)
+		if err == nil && req.Method == http.MethodGet && strings.HasPrefix(req.URL.Path, "/api/files/blobs/") {
+			res.Body.Close()
+			res.Body = io.NopCloser(strings.NewReader("wrong!\n")) // Same length, different SHA-256.
+		}
+		return res, err
+	})}
+	path := filepath.Join(t.TempDir(), "result.txt")
+	if err := client.DownloadResult(f.ctx, j.ID, "result.txt", path); err == nil {
+		t.Fatal("download accepted bytes with a different SHA-256")
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatal("download installed corrupt result", err)
+	}
+}
+
+func TestScenarioRestart(t *testing.T) {
+	f := newScenarioFleet(t, cpuNode)
+	s := scenarioJob()
+	s.SubmissionKey = "durable-receipt"
+	j := f.start(cpuNode, f.submit(s).ID)
+	f.restart()
+	retry := f.submit(s)
+	if retry.ID != j.ID || retry.Attempt != j.Attempt || retry.State != "running" {
+		t.Fatal("restart lost the running attempt or keyed receipt")
+	}
+	f.noOffer(cpuNode, j)
+	f.succeed(j, cpuNode)
+	f.noOffer(cpuNode)
 }
