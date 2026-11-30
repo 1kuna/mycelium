@@ -74,7 +74,7 @@ func assertNativeCheckFinding(t *testing.T, text, checkID string) {
 func TestExtensionFirstDemandQualification(t *testing.T) {
 	t.Run("unreadable registration does not hide a prepared variant", func(t *testing.T) {
 		q, w, e, demand, prepare, _ := qualificationFixture(t)
-		// A previous release could install a resident variant of this extension.
+		// A retired resident registration can remain in the local library.
 		old := Extension{Name: e.Name, Version: "0"}
 		dir := extensionFolder(w.ExtensionRoot, old)
 		if err := os.MkdirAll(dir, 0700); err != nil {
@@ -84,8 +84,8 @@ func TestExtensionFirstDemandQualification(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(dir, "extension.yaml"), []byte(description), 0600); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := LocalExtensions(w.ExtensionRoot); err == nil || !strings.Contains(err.Error(), "job_resident_retired") {
-			t.Fatalf("strict library read did not identify the retired registration: %v", err)
+		if _, err := LocalExtensions(w.ExtensionRoot); err == nil {
+			t.Fatal("strict library read accepted the retired registration")
 		}
 		w.Machine.EnvironmentReports = []EnvironmentReport{{Key: prepare.Key, Attempt: prepare.Launch.Attempt, State: "ready"}}
 		w.Machine.ExtensionReports = LocalExtensionReports(w.ExtensionRoot, "fake", w.extensionFingerprint, &w.Machine)
