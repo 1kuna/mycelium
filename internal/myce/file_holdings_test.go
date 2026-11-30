@@ -592,9 +592,6 @@ func TestFileReleaseInputClaimProtectsUploadAndSubmitGaps(t *testing.T) {
 				return &http.Response{StatusCode: http.StatusServiceUnavailable, Header: make(http.Header),
 					Body: io.NopCloser(strings.NewReader(`{"code":"queue_stopping"}`))}, nil
 			}
-		case r.Method == http.MethodHead && strings.HasPrefix(r.URL.Path, "/api/files/blobs/") &&
-			reply.StatusCode == http.StatusOK && patches == 2:
-			protect("after verification before submission")
 		}
 		return reply, nil
 	})}
@@ -602,6 +599,12 @@ func TestFileReleaseInputClaimProtectsUploadAndSubmitGaps(t *testing.T) {
 	if err := c.UploadJobInput(ctx, path, ref); err != nil {
 		t.Fatal(err)
 	}
+	if patches != 2 {
+		t.Fatalf("expected a partial PATCH and its resumed completion, got %d PATCHes", patches)
+	}
+	// A verified upload may finish in the last PATCH response. Returning from
+	// UploadJobInput is the handoff even when the client needs no blob HEAD.
+	protect("after verification before submission")
 	if got := strings.Join(checked, ", "); got != "claim reissued before transfer, between PATCH requests, after verification before submission" {
 		t.Fatal("did not exercise every handoff gap", got)
 	}
