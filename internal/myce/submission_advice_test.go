@@ -88,11 +88,15 @@ func BenchmarkSubmissionAdvice(b *testing.B) {
 // This also fences advice to the accepted commit when policy changes meanwhile.
 func TestSubmissionAdviceDoesNotHoldQueueAfterCommit(t *testing.T) {
 	q, clock := fixture(t)
-	q.s.Jobs["retained"] = &Job{ID: "retained", State: "succeeded", ReleaseConfirmed: true, Queued: clock.Now(), Spec: spec("experiment")}
+	disableIdleCaptureForReadTest(q)
+	q.s.Jobs["retained"] = &Job{ID: "retained", State: "paused", Queued: clock.Now(), Spec: spec("experiment")}
 	if err := q.update(func() error { return nil }); err != nil {
 		t.Fatal(err)
 	}
 	record := readGet(q.readRoot, "jobs/retained")
+	if record.decoded.Load() {
+		t.Fatal("fixture needs a lazy job publication")
+	}
 	decoding, resume := make(chan struct{}), make(chan struct{})
 	var release sync.Once
 	defer release.Do(func() { close(resume) })
@@ -152,7 +156,7 @@ func TestSubmissionAdviceDoesNotHoldQueueAfterCommit(t *testing.T) {
 	}
 }
 
-// A cold retained record can take arbitrarily long to decode. Production's
+// A published record can take arbitrarily long to decode. Production's
 // accepted receipt must finish while that decode is still blocked, including
 // keyed replay, and must keep the committed policy and frozen spec.
 func TestProductionSubmitReceiptDoesNotDecodeHistory(t *testing.T) {
@@ -161,13 +165,17 @@ func TestProductionSubmitReceiptDoesNotDecodeHistory(t *testing.T) {
 	// the held history record; that independence exists only in production's
 	// asynchronous mode.
 	asynchronousAdmissionWait(t, q)
+	disableIdleCaptureForReadTest(q)
 	budgetHost(q, 64<<20, 1)
-	q.s.Jobs["retained"] = &Job{ID: "retained", State: "succeeded", ReleaseConfirmed: true, Queued: clock.Now(), Spec: spec("experiment")}
+	q.s.Jobs["retained"] = &Job{ID: "retained", State: "paused", Queued: clock.Now(), Spec: spec("experiment")}
 	if err := q.update(func() error { return nil }); err != nil {
 		t.Fatal(err)
 	}
 	admissionWaitBenchmarkSettle(q)
 	record := readGet(q.readRoot, "jobs/retained")
+	if record.decoded.Load() {
+		t.Fatal("fixture needs a lazy job publication")
+	}
 	decoding, resume, decoded := make(chan struct{}), make(chan struct{}), make(chan struct{})
 	go record.once.Do(func() {
 		close(decoding)
@@ -233,18 +241,23 @@ func TestSubmissionAdviceCapacityPreservesAcceptance(t *testing.T) {
 		t.Run(fmt.Sprintf("warm=%t", warm), func(t *testing.T) {
 			q, clock := fixture(t)
 			retained := &Job{ID: "retained", State: "succeeded", ReleaseConfirmed: true, Queued: clock.Now(), Spec: spec("experiment")}
-			retained.Spec.Run.Command = []string{"echo", strings.Repeat("payload", 400)}
-			for i := 1; i < 1024; i++ {
+			for i := range 1024 {
 				j := *retained
 				j.ID = fmt.Sprintf("retained-%04d", i)
-				j.Spec = spec("experiment")
 				q.s.Jobs[j.ID] = &j
 			}
-			q.s.Jobs[retained.ID] = retained
-			if err := q.update(func() error { return nil }); err != nil {
+			if err := q.update(func() error {
+				// Settled jobs already have shared immutable inputs. A health
+				// record still exercises cold decoding in wide advice reads.
+				q.appendHealthAlert(HealthAlert{Kind: "retained", Reason: strings.Repeat("payload", 40000)})
+				return nil
+			}); err != nil {
 				t.Fatal(err)
 			}
-			record := readGet(q.readRoot, "jobs/retained")
+			record := readGet(q.readRoot, "health_events/0")
+			if record == nil || record.decoded.Load() {
+				t.Fatal("fixture needs a lazy retained health record")
+			}
 			if warm {
 				if _, _, err := q.readGeneration.inputs(context.Background()); err != nil {
 					t.Fatal(err)

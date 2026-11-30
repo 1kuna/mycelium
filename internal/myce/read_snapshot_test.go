@@ -85,15 +85,19 @@ func TestReadSnapshotBulkWorkDoesNotHoldQueue(t *testing.T) {
 	for _, id := range []string{"", "retained-000"} {
 		t.Run(fmt.Sprintf("job=%s", id), func(t *testing.T) {
 			q, clock := fixture(t)
+			disableIdleCaptureForReadTest(q)
 			// One blocked record proves exclusion; extra records add no interleaving.
 			for i := range 4 {
 				key := fmt.Sprintf("retained-%03d", i)
-				q.s.Jobs[key] = &Job{ID: key, State: "succeeded", ReleaseConfirmed: true, Queued: clock.Now(), Spec: spec("experiment")}
+				q.s.Jobs[key] = &Job{ID: key, State: "paused", Queued: clock.Now(), Spec: spec("experiment")}
 			}
 			if err := q.update(func() error { return nil }); err != nil {
 				t.Fatal(err)
 			}
 			record := readGet(q.readRoot, "jobs/retained-000")
+			if record.decoded.Load() {
+				t.Fatalf("fixture needs a lazy job publication, state=%s mutable=%v", q.s.Jobs["retained-000"].State, record.mutable)
+			}
 			decoding, resume := make(chan struct{}), make(chan struct{})
 			// Own sync.Once until the writer commits; the reader must wait outside q.mu.
 			go record.once.Do(func() { close(decoding); <-resume; record.value, _ = decodeReadJob(record.data) })
@@ -112,7 +116,7 @@ func TestReadSnapshotBulkWorkDoesNotHoldQueue(t *testing.T) {
 					writeDone <- err
 					return
 				}
-				writeDone <- q.update(func() error { q.touchJob("retained-000").Reason = "committed"; return nil })
+				writeDone <- q.update(func() error { q.touchJob("retained-000").Spec.Name = "committed"; return nil })
 			}()
 			select {
 			case err := <-writeDone:
@@ -128,11 +132,19 @@ func TestReadSnapshotBulkWorkDoesNotHoldQueue(t *testing.T) {
 			}
 			q.observeRead = nil
 			got, err := q.jobSnapshot("retained-000")
-			if err != nil || got.Reason != "committed" {
+			if err != nil || got.Spec.Name != "committed" {
 				t.Fatal("new root did not expose the commit", got, err)
 			}
 		})
 	}
+}
+
+// Idle diagnostics normally warm active records after commits. These tests
+// own the initial decode so they can block it or verify its request budget.
+func disableIdleCaptureForReadTest(q *Queue) {
+	q.idleHistory.captureMu.Lock()
+	q.idleHistory.stopped = true
+	q.idleHistory.captureMu.Unlock()
 }
 
 // Retain the constrained execution evidence from the #1030 incident fixture.

@@ -106,11 +106,7 @@ func TestMachineStatusBoundedDuringWriterTurn(t *testing.T) {
 	if err := q.update(func() error { return nil }); err != nil {
 		t.Fatal(err)
 	}
-	publication := q.publishedReads.Load()
-	history := readGet(publication.root, "jobs/history-00000")
-	if history.decoded.Load() {
-		t.Fatal("fixture must start with cold settled jobs")
-	}
+	generation := q.readGeneration
 	handler := (API{Queue: q, Token: "test"}).Handler()
 	q.mu.Lock()
 	defer q.mu.Unlock()
@@ -126,8 +122,8 @@ func TestMachineStatusBoundedDuringWriterTurn(t *testing.T) {
 	if res.Code != 200 || elapsed >= 2*time.Second {
 		t.Fatalf("machine status returned HTTP %d in %s: %s", res.Code, elapsed, res.Body.String())
 	}
-	if history.decoded.Load() {
-		t.Error("machine status decoded an unrelated retained job")
+	if generation.state.Jobs != nil || generation.liveState.Jobs != nil {
+		t.Error("machine status materialized a planning generation")
 	}
 	var s Snapshot
 	if err := json.Unmarshal(res.Body.Bytes(), &s); err != nil {

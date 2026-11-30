@@ -221,7 +221,7 @@ func (q *Queue) prepareStateWrite(batch *queueWriteBatch, measured *queuePersist
 		}
 		// Ordinary records fit one page and retain the original compact row.
 		// No fragment preparation or extra B-tree keys are needed for them.
-		compact := len(data) <= q.persistencePageBytes && len(old) <= q.persistencePageBytes && !wasCold
+		compact := len(data) <= q.persistencePageBytes && max(len(old), cold.size) <= q.persistencePageBytes
 		if splitPersistenceKey(key) && !compact {
 			return q.writeFields(key, old, data, measured, batch, nil)
 		}

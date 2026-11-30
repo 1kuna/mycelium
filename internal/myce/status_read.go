@@ -376,14 +376,21 @@ type statusHistoryEntry struct {
 }
 
 func (q *Queue) indexStatusHistory(id string, j *Job) {
+	// After rollback the writer may own a different pointer to the last
+	// committed job. Rebind it to the same immutable projection.
+	if published := readGet(q.readRoot, "jobs/"+id); published != nil && published.decoded.Load() && published.history.inputs != nil {
+		q.storeStatusHistory(id, j, published.history)
+	} else {
+		delete(q.records.statusHistory, id)
+	}
+}
+
+func (q *Queue) storeStatusHistory(id string, source *Job, entry statusHistoryEntry) {
 	if q.records.statusHistory == nil {
 		q.records.statusHistory = map[string]statusHistoryEntry{}
 	}
-	inputs := statusJobInputs(j)
-	inputs.AdmissionWait = nil
-	frozen := copyObservationValue(reflect.ValueOf(&inputs)).Interface().(*Job)
-	frozen.AdmissionWait = j.AdmissionWait // An immutable generation, like the committed read record.
-	q.records.statusHistory[id] = statusHistoryEntry{source: j, inputs: frozen}
+	entry.source = source
+	q.records.statusHistory[id] = entry
 }
 
 // Copy while protected, then encode and project outside q.mu. No mutable
@@ -434,7 +441,10 @@ func (q *Queue) captureObservationInputs(id string, options *statusOptions, borr
 	healthEvents, externalMemory := s.Health.Events, maps.Clone(s.ExternalMemory)
 	s.Health.Events, s.ExternalMemory = nil, nil
 	s.Jobs, s.Submissions = map[string]*Job{}, map[string]*submissionRecord{}
-	frozen := map[string]*Job{}
+	var frozen map[string]*Job
+	if id == "" && q.records != nil && len(q.records.statusHistory) > 0 {
+		frozen = make(map[string]*Job, len(q.records.statusHistory))
+	}
 	var selected *Job
 	var err error
 	if options != nil {
@@ -497,7 +507,7 @@ func (q *Queue) captureObservationInputs(id string, options *statusOptions, borr
 									view := statusJobInputs(j)
 									input = &view
 								}
-								s.Jobs[key], frozen[key] = input, input
+								frozen[key] = input
 								continue
 							}
 						}
@@ -549,10 +559,24 @@ func (q *Queue) captureObservationInputs(id string, options *statusOptions, borr
 	cancellations := map[string]cancellationObservationInput{}
 	cancellationSubmissions := map[string]cancellationSubmissionInput{}
 	fullCancellation := false
-	for key := range s.Jobs {
-		if original := q.s.Jobs[key]; original != nil && (original.CancelledAt != nil || original.FanOut != nil) && (v.observationSelection == nil || v.observationSelection.ids[key]) {
+	noteCancellation := func(key string) {
+		if original := q.s.Jobs[key]; original != nil && (original.CancelledAt != nil || original.FanOut != nil) {
 			cancellations[key] = cancellationInputs(original)
 			fullCancellation = fullCancellation || original.FanOut != nil
+		}
+	}
+	if v.observationSelection != nil {
+		for key := range v.observationSelection.ids {
+			if s.Jobs[key] != nil || frozen[key] != nil {
+				noteCancellation(key)
+			}
+		}
+	} else {
+		for key := range s.Jobs {
+			noteCancellation(key)
+		}
+		for key := range frozen {
+			noteCancellation(key)
 		}
 	}
 	if selected != nil && q.calls[id] == nil {
@@ -615,9 +639,6 @@ func (q *Queue) captureObservationInputs(id string, options *statusOptions, borr
 	cancellationReleases := maps.Clone(q.s.HostReleases)
 	var detached observationState
 	if err == nil {
-		for key := range frozen {
-			delete(inputs.State.Jobs, key)
-		}
 		err = chargeProjectionValue(requestContext(contexts), inputs)
 		if err == nil {
 			detached = copyObservation(inputs)
@@ -656,13 +677,24 @@ func (q *Queue) captureObservationInputs(id string, options *statusOptions, borr
 		// work to every paged read, which refused pages with
 		// projection_capacity_exceeded once history outgrew a request's share.
 		if borrowSettled || options != nil && options.stream || v.observationSelection != nil && !v.observationSelection.ids[key] {
-			detached.State.Jobs[key] = input
 			continue
 		}
 		if err = chargeProjectionValue(requestContext(contexts), input); err != nil {
 			return nil, files, err
 		}
-		detached.State.Jobs[key] = copyObservationValue(reflect.ValueOf(input)).Interface().(*Job)
+		frozen[key] = copyObservationValue(reflect.ValueOf(input)).Interface().(*Job)
+	}
+	// The borrowed jobs are already settled. Index live work before adding
+	// them to the detached map, which still feeds history and dependency reads.
+	v.observationLive = map[string]*Job{}
+	for key, job := range detached.State.Jobs {
+		if mutableJob(job) {
+			v.observationLive[key] = job
+		}
+	}
+	if len(frozen) != 0 {
+		maps.Copy(frozen, detached.State.Jobs)
+		detached.State.Jobs = frozen
 	}
 	custody := &Queue{s: state{Jobs: map[string]*Job{}, Submissions: map[string]*submissionRecord{}, HostReleases: cancellationReleases}}
 	for key, input := range cancellations {
@@ -715,16 +747,6 @@ func (q *Queue) captureObservationInputs(id string, options *statusOptions, borr
 		detached.State.Jobs[key].simGatherWait = true
 	}
 	v.s, v.models, v.environments, v.calls, v.unreported = detached.State, detached.Models, detached.Environments, detached.Calls, detached.Unreported
-	// Diagnostics need the same active/custody set as writer-side planning.
-	// Keep full retained history in s.Jobs for evidence and public history rows;
-	// scanning it as live work constructs a device view for each cold execution
-	// on every exploratory-memory target comparison.
-	v.observationLive = map[string]*Job{}
-	for key, job := range v.s.Jobs {
-		if mutableJob(job) {
-			v.observationLive[key] = job
-		}
-	}
 	return v, files, nil
 }
 

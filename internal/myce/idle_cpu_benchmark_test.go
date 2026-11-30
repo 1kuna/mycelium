@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"runtime/pprof"
 	"slices"
 	"strings"
@@ -23,6 +24,8 @@ import (
 // Run with -benchtime=1x. One iteration is a fixed traffic window, so the
 // rates remain comparable when an endpoint starts responding faster.
 // MYCE_BENCH_COMMIT_UNDER_LOCK=true measures the rollback path.
+// MYCE_BENCH_RETAINED_HEAP=/absolute/path adds retained receipts, reopens the
+// SQLite database before traffic, and writes a post-GC heap profile.
 func BenchmarkQueueIdleTraffic(b *testing.B) {
 	source, workers := candidateCostFixture(b)
 	dir := b.TempDir()
@@ -31,7 +34,7 @@ func BenchmarkQueueIdleTraffic(b *testing.B) {
 	if err != nil {
 		b.Fatal(err)
 	}
-	defer q.Close()
+	defer func() { q.Close() }()
 	q.admissionWaitBuild.synchronous = false
 	q.checkpointProbe = func() bool { return true }
 	for _, m := range workers {
@@ -41,6 +44,7 @@ func BenchmarkQueueIdleTraffic(b *testing.B) {
 	}
 	admissionWaitBenchmarkSettle(source)
 	now := q.clock.Now()
+	heapProfile := os.Getenv("MYCE_BENCH_RETAINED_HEAP")
 	err = q.update(func() error {
 		source.mu.Lock()
 		defer source.mu.Unlock()
@@ -50,6 +54,9 @@ func BenchmarkQueueIdleTraffic(b *testing.B) {
 			j.Queued = now.Add(-time.Duration(i+60) * time.Second)
 			j.StartedAt, j.FinishedAt = &j.Queued, &j.Queued
 			j.Timing.Execution.ID = j.ID
+			if heapProfile != "" {
+				seedIdleTrafficReceipt(&j)
+			}
 			q.putJob(j.ID, &j)
 		}
 		for i := range 29 {
@@ -76,6 +83,17 @@ func BenchmarkQueueIdleTraffic(b *testing.B) {
 	})
 	if err != nil {
 		b.Fatal(err)
+	}
+	if heapProfile != "" {
+		if err := q.Close(); err != nil {
+			b.Fatal(err)
+		}
+		q, err = Open(db, filepath.Join(dir, "checkpoints"), RealClock{}, WithQueueCommitUnderLock(os.Getenv("MYCE_BENCH_COMMIT_UNDER_LOCK") == "true"))
+		if err != nil {
+			b.Fatal(err)
+		}
+		q.admissionWaitBuild.synchronous = false
+		q.checkpointProbe = func() bool { return true }
 	}
 	budgetHost(q, 8<<30, 4)
 	admissionWaitBenchmarkSettle(q)
@@ -199,6 +217,25 @@ func BenchmarkQueueIdleTraffic(b *testing.B) {
 	used := benchmarkCPU() - cpu
 	b.StopTimer()
 	stopProfile()
+	if heapProfile != "" {
+		q.readWarm.idle.Wait()
+		runtime.GC()
+		var mem runtime.MemStats
+		runtime.ReadMemStats(&mem)
+		b.ReportMetric(float64(mem.HeapAlloc)/(1<<20), "live-heap-MiB")
+		b.ReportMetric(float64(mem.HeapInuse)/(1<<20), "heap-inuse-MiB")
+		f, err := os.Create(heapProfile)
+		if err != nil {
+			b.Fatal(err)
+		}
+		err = pprof.WriteHeapProfile(f)
+		if closeErr := f.Close(); closeErr != nil {
+			b.Error(closeErr)
+		}
+		if err != nil {
+			b.Fatal(err)
+		}
+	}
 	b.ReportMetric(float64(used)*float64(time.Minute)/float64(elapsed)/1e9, "CPU-s/min")
 	wal, err := os.Stat(db + "-wal")
 	if err != nil {
@@ -228,6 +265,57 @@ func BenchmarkQueueIdleTraffic(b *testing.B) {
 			b.ReportMetric(float64(durations[index])/float64(time.Millisecond), fmt.Sprintf("%s-p%d-ms", name, pct))
 		}
 	}
+}
+
+// Approximate the retained ledger length and diagnostic payload seen in
+// production. The existing lightweight fixture remains available for prior
+// CPU comparisons.
+func seedIdleTrafficReceipt(j *Job) {
+	j.Placement = &PlacementDecision{
+		Origin: "scheduler", Attempt: 1, AssignedAt: j.Queued, Host: j.Machine,
+		HostChoice: "selected", DeviceChoice: "selected",
+		Reason: "matched requested resources and execution target", LimitedBy: []string{"capacity", "policy"},
+	}
+	j.AttemptHistory = []AttemptOutcome{{Attempt: 1, Machine: j.Machine, Session: j.Session, EndedAt: j.Queued, State: j.State, Placement: j.Placement}}
+	kinds := []string{"assigned", "custody_reserved", "started", "custody_started", "resources_reported", "result", "custody_released", "release_confirmed"}
+	j.LedgerEntries = make([]JobLedgerEntry, 0, len(kinds))
+	for i, kind := range kinds {
+		e := JobLedgerEntry{
+			Sequence: i + 1, At: j.Queued, Attempt: 1, ExecutionID: j.ID + "/1",
+			Machine: j.Machine, Session: j.Session, Kind: kind, State: j.State, Release: "confirmed",
+		}
+		if i == 0 {
+			e.Placement = j.Placement
+		}
+		j.LedgerEntries = append(j.LedgerEntries, e)
+	}
+	j.Ledger = &JobLedgerInfo{Complete: true, HighWater: len(kinds)}
+	// Retain the last placement refusal alongside the completed attempt.
+	j.AdmissionWait = &AdmissionWaitEvidence{Latest: &AdmissionWaitSnapshot{Predicate: "capacity"}}
+}
+
+func BenchmarkQueueIdleMaintenance(b *testing.B) {
+	q := readMutexFixture(b, 11500)
+	ctx := context.Background()
+	if err := q.reclaimInterruptedUploads(ctx, true); err != nil {
+		b.Fatal(err)
+	}
+	b.Run("efficiency_capture", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			if _, _, err := q.captureObservationInputs("", nil, true, ctx); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("no_interrupted_uploads", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			if err := q.reclaimInterruptedUploads(ctx, true); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
 }
 
 type idleWriteRate struct{ bytes, commits int }

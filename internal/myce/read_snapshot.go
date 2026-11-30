@@ -344,8 +344,9 @@ func (q *Queue) publishReadRecordChanges(next map[string][]byte, observationOnly
 
 		// An already cold record appears here only for a derived view change.
 		// A durable change first removes its old comparison in persistUsage.
+		// Hash the durable bytes, since next may carry a view-only marker.
 		_, cold := q.coldRecords[key]
-		if cold || q.compactColdRecord(key, data) {
+		if cold || q.compactColdRecord(key, q.persisted[key]) {
 			if id, ok := strings.CutPrefix(key, "jobs/"); ok {
 				q.invalidateJobSnapshot(id)
 			}
@@ -384,7 +385,7 @@ func (q *Queue) publishReadRecordChanges(next map[string][]byte, observationOnly
 		old := readGet(q.readRoot, key)
 		// Reference bytes need not change when their job's custody clears.
 		// Liveness belongs to this generation, just like its committed bytes.
-		if old != nil && old.mutable == mutable && bytes.Equal(old.data, data) {
+		if len(data) > 0 && old != nil && old.mutable == mutable && bytes.Equal(old.data, data) {
 			continue
 		}
 		var record *readRecord
@@ -637,7 +638,7 @@ func (g *readGeneration) inputs(ctx context.Context) (state, *queueRecords, erro
 		s.WorkObservations = map[string]WorkObservation{}
 		s.StorageObservations = map[string]StorageObservation{}
 		s.ExternalMemory = map[string]*externalMemoryRing{}
-		g.records = &queueRecords{statusHistory: map[string]statusHistoryEntry{}}
+		g.records = &queueRecords{statusHistory: map[string]statusHistoryEntry{}, live: map[string]*Job{}}
 		readWalk(g.root, false, func(key string, record *readRecord) {
 			if g.err != nil {
 				return
@@ -650,7 +651,11 @@ func (g *readGeneration) inputs(ctx context.Context) (state, *queueRecords, erro
 			group, name, _ := strings.Cut(key, "/")
 			switch group {
 			case "jobs":
-				s.Jobs[name] = value.(*Job)
+				job := value.(*Job)
+				s.Jobs[name] = job
+				if record.mutable {
+					g.records.live[name] = job
+				}
 				if record.history.source != nil {
 					g.records.statusHistory[name] = record.history
 				}
@@ -677,6 +682,7 @@ func (g *readGeneration) inputs(ctx context.Context) (state, *queueRecords, erro
 			}
 		})
 		resolveReadSubmissionJobs(s)
+		g.records.jobCount, g.records.submissionCount = len(s.Jobs), len(s.Submissions)
 	})
 	if g.err != nil {
 		return state{}, nil, g.err
