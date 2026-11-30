@@ -18,6 +18,7 @@ import (
 	"syscall"
 	"time"
 
+	"mycelium/internal/authoring"
 	"mycelium/internal/myce"
 )
 
@@ -64,7 +65,7 @@ func registerSharedObserver(ctx context.Context, dir string, cfg profileObserver
 	}
 	defer start.Close()
 	registration := sharedProfileRegistration{NotifyEnv: notifierEnvironment(), Directory: dir, Observer: cfg, Token: token, Expires: time.Time{}}
-	if err = saveProfileJSON(filepath.Join(root, profileHash(dir)+".json"), registration); err != nil {
+	if err = saveProfileJSON(filepath.Join(root, authoring.Digest(dir)+".json"), registration); err != nil {
 		return err
 	}
 	// Wake an existing observer immediately; registrations remain durable if
@@ -258,7 +259,7 @@ type sharedProfileRead struct {
 }
 
 func sharedProfileAuthority(reg sharedProfileRegistration) string {
-	return profileHash(struct{ Queue, Config, Joining, Token string }{reg.Observer.Queue, reg.Observer.Config, reg.Observer.Joining, reg.Token})
+	return authoring.Digest(struct{ Queue, Config, Joining, Token string }{reg.Observer.Queue, reg.Observer.Config, reg.Observer.Joining, reg.Token})
 }
 
 func runSharedProfileLoopStarted(ctx context.Context, root string, lock *os.File, clock myce.Clock, pause func(context.Context, time.Duration) error, startup func() error, events ...<-chan struct{}) error {
@@ -1019,5 +1020,5 @@ func sharedProfileSocket(root string) (string, error) {
 	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 || info.Mode().Perm() != 0700 || !ok || stat.Uid != uint32(os.Getuid()) {
 		return "", errors.New("observer socket directory is not private")
 	}
-	return filepath.Join(directory, profileHash(root)+".sock"), nil
+	return filepath.Join(directory, authoring.Digest(root)+".sock"), nil
 }

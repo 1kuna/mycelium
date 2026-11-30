@@ -4,17 +4,19 @@ import (
 	"archive/tar"
 	"context"
 	"io"
-	"mycelium/internal/filestore"
 	"os"
 	"path/filepath"
 	"testing"
+
+	"mycelium/internal/authoring"
+	"mycelium/internal/filestore"
 )
 
 func TestProfileScopedSourceRefusesInputStagingAlias(t *testing.T) {
 	root := t.TempDir()
 	// This aliases a verified item's staging path on a macOS worker, even
 	// when the source was frozen on a case-sensitive submitter.
-	name := filepath.Join(".MYCE-INPUTS", profileHash("item"))
+	name := filepath.Join(".MYCE-INPUTS", authoring.Digest("item"))
 	if err := os.MkdirAll(filepath.Join(root, filepath.Dir(name)), 0755); err != nil {
 		t.Fatal(err)
 	}

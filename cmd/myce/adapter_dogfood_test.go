@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"gopkg.in/yaml.v3"
+	"mycelium/internal/authoring"
 	"mycelium/internal/myce"
 )
 
@@ -25,7 +26,7 @@ func TestAdapterDogfoodCommandDev(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	a, err := decodeAdapter(adapterDogfoodRead(t, filepath.Join(repo, ".mycelium/adapter.yaml")))
+	a, err := authoring.DecodeAdapter(adapterDogfoodRead(t, filepath.Join(repo, ".mycelium/adapter.yaml")))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -46,7 +47,7 @@ printf 'go test: exit=0\n' > go-test-result.txt
 	entry.Run.Command = []string{"sh", "fixture.sh"}
 	entry.Outputs = map[string]string{"go-test-result.txt": "results"}
 	adapter := filepath.Join(root, ".mycelium/adapter.yaml")
-	adapterDogfoodYAML(t, adapter, projectAdapter{Schema: a.Schema, Project: a.Project, Default: "smoke", Entries: map[string]adapterEntry{"smoke": entry}})
+	adapterDogfoodYAML(t, adapter, authoring.Adapter{Schema: a.Schema, Project: a.Project, Default: "smoke", Entries: map[string]authoring.Entry{"smoke": entry}})
 	d, ctx, _ := adapterDogfoodDev(t, "cpu")
 	job := adapterDogfoodRun(t, ctx, d, devTestBinary(t), root, "--adapter", adapter, "--entry", "smoke", "--key", "smoke", "--", "dogfood argument with spaces")
 	if got := adapterDogfoodResult(t, ctx, d, job.ID, "go-test-result.txt"); string(got) != "go test: exit=0\n" {
@@ -255,7 +256,7 @@ func adapterDogfoodRun(t *testing.T, ctx context.Context, d *myce.Dev, binary, r
 	}
 	j := adapterDogfoodWait(t, ctx, d, receipt.JobID)
 	// Let the real receipt observer finish before its temporary state is removed.
-	dir := filepath.Join(root, ".mycelium/receipts", profileHash([]string{receipt.Project, receipt.Key}))
+	dir := filepath.Join(root, ".mycelium/receipts", authoring.Digest([]string{receipt.Project, receipt.Key}))
 	wait(t, ctx, func() bool {
 		lock, err := profileLock(filepath.Join(dir, "watch.lock"))
 		if err != nil {

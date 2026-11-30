@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"mycelium/internal/authoring"
 	"mycelium/internal/myce"
 )
 
@@ -276,7 +277,7 @@ check: [test, -s, result]
 	if data, err := os.ReadFile(dest); err != nil || string(data) != "profile on NAS" {
 		t.Fatalf("profile result: %s %v", data, err)
 	}
-	receiptPath := filepath.Join(root, ".mycelium", "receipts", profileHash([]string{"demo", receipt.Key}), "receipt.json")
+	receiptPath := filepath.Join(root, ".mycelium", "receipts", authoring.Digest([]string{"demo", receipt.Key}), "receipt.json")
 	wait(t, ctx, func() bool {
 		var observed profileReceipt
 		return readProfileJSON(receiptPath, &observed) == nil && observed.Status == "succeeded" && observed.Observation == "not_armed"

@@ -5,7 +5,6 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"io"
-	"mycelium/internal/myce"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -15,6 +14,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"mycelium/internal/authoring"
+	"mycelium/internal/myce"
 )
 
 // Two threads replay the same saved submission while the first owns the watcher.
@@ -29,7 +31,7 @@ func TestProfileAdoptedObserverNotifier(t *testing.T) {
 	if err := os.WriteFile(path, []byte(profile), 0600); err != nil {
 		t.Fatal(err)
 	}
-	dir := filepath.Join(root, ".mycelium", "receipts", profileHash([]string{"test", "shared"}))
+	dir := filepath.Join(root, ".mycelium", "receipts", authoring.Digest([]string{"test", "shared"}))
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -40,7 +42,7 @@ func TestProfileAdoptedObserverNotifier(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	receipt := profileReceipt{Key: "shared", Project: "test", JobID: "existing-job", Status: "queued", Observation: "armed", Delivery: "armed", Intent: profileHash(struct {
+	receipt := profileReceipt{Key: "shared", Project: "test", JobID: "existing-job", Status: "queued", Observation: "armed", Delivery: "armed", Intent: authoring.Digest(struct {
 		Profile string
 		Args    []string
 	}{profile, nil})}
@@ -129,7 +131,7 @@ func TestProfileObserverTimeoutAndTransport(t *testing.T) {
 			if err := readProfileJSON(payload, &notification); err != nil || notification.Status != "observation_failed" || notification.ObservationError != mode || notification.DeliveryID == "" {
 				t.Fatal("abnormal end not notified", notification, err)
 			}
-			terminalID := profileHash([]string{r.Nonce, r.Project, r.Key, r.JobID, "succeeded", ""})
+			terminalID := authoring.Digest([]string{r.Nonce, r.Project, r.Key, r.JobID, "succeeded", ""})
 			if notification.DeliveryID == terminalID {
 				t.Fatal("failure reused terminal delivery identity")
 			}
@@ -157,11 +159,11 @@ check: [true]
 		t.Fatal(err)
 	}
 	key := "rearm"
-	dir := filepath.Join(root, ".mycelium", "receipts", profileHash([]string{"test", key}))
+	dir := filepath.Join(root, ".mycelium", "receipts", authoring.Digest([]string{"test", key}))
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		t.Fatal(err)
 	}
-	receipt := profileReceipt{Key: key, Project: "test", JobID: "fixture", Status: "queued", Nonce: rand.Text(), Intent: profileHash(struct {
+	receipt := profileReceipt{Key: key, Project: "test", JobID: "fixture", Status: "queued", Nonce: rand.Text(), Intent: authoring.Digest(struct {
 		Profile string
 		Args    []string
 	}{profile, []string{"literal"}})}
@@ -264,7 +266,7 @@ printf '\n' >> ` + shellArg(payload) + "\n"
 		}
 		return receipt
 	}
-	dir := filepath.Join(root, ".mycelium", "receipts", profileHash([]string{"demo", "installed-observer"}))
+	dir := filepath.Join(root, ".mycelium", "receipts", authoring.Digest([]string{"demo", "installed-observer"}))
 	submitted := invoke()
 	receiptPath := filepath.Join(dir, "receipt.json")
 	settled := func(expected string) profileReceipt {

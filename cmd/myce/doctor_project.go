@@ -9,12 +9,13 @@ import (
 	"fmt"
 	"io"
 	"maps"
-	"mycelium/internal/filestore"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 
+	"mycelium/internal/authoring"
+	"mycelium/internal/filestore"
 	"mycelium/internal/myce"
 )
 
@@ -148,12 +149,12 @@ func projectDoctorWithAuthority(ctx context.Context, args []string, out, errOut 
 		add("adapter", "blocked", "consumer", "create a readable .mycelium/adapter.yaml, or select it with --adapter")
 		return finish()
 	}
-	a, err := decodeAdapter(data)
+	a, err := authoring.DecodeAdapter(data)
 	if err != nil {
 		add("adapter", "blocked", "consumer", "fix adapter YAML/schema and field types; run.command requires a list of strings; raw YAML values are withheld")
 		return finish()
 	}
-	p, _, err := adapterProfile(a, *entry)
+	p, _, err := authoring.SelectEntry(a, *entry)
 	if err != nil {
 		add("adapter", "blocked", "consumer", "select an existing entry and fix its declaration: "+err.Error())
 		return finish()

@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"mycelium/internal/authoring"
 	"mycelium/internal/myce"
 )
 
@@ -94,7 +95,7 @@ func TestSharedObserverCLIAdoptsPreexistingArms(t *testing.T) {
 		wait(t, ctx, func() bool {
 			for _, a := range arms {
 				var r profileReceipt
-				path := filepath.Join(a.root, ".mycelium", "receipts", profileHash([]string{"recovery", a.key}), "receipt.json")
+				path := filepath.Join(a.root, ".mycelium", "receipts", authoring.Digest([]string{"recovery", a.key}), "receipt.json")
 				if readProfileJSON(path, &r) != nil || r.DeliveryStatus != "delivered" || r.Observation != "not_armed" || r.Status != "succeeded" {
 					return false
 				}

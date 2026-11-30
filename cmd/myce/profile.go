@@ -4,16 +4,12 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"mycelium/internal/filestore"
 	"os"
 	"path/filepath"
-	"reflect"
 	"regexp"
 	"slices"
 	"strconv"
@@ -21,18 +17,10 @@ import (
 	"syscall"
 	"time"
 
-	"gopkg.in/yaml.v3"
+	"mycelium/internal/authoring"
+	"mycelium/internal/filestore"
 	"mycelium/internal/myce"
 )
-
-type executionProfile struct {
-	myce.Spec   `yaml:",inline"`
-	Source      profileSource   `yaml:"source"`
-	Check       []string        `yaml:"check"`
-	MemoryClass string          `yaml:"memory_class,omitempty"`
-	Adapter     bool            `yaml:"-"`
-	Native      *myce.Extension `yaml:"-"`
-}
 
 type profileReceipt struct {
 	PendingNotification     *profileNotification `json:"pending_notification,omitempty"`
@@ -66,12 +54,6 @@ type profileObserver struct {
 	Config  string `json:"config,omitempty"`
 	Joining string `json:"joining,omitempty"`
 	Notify  string `json:"notify,omitempty"`
-}
-
-func profileHash(value any) string {
-	b, _ := json.Marshal(value)
-	h := sha256.Sum256(b)
-	return hex.EncodeToString(h[:])
 }
 
 var profileJSONSync = (*os.File).Sync
@@ -152,7 +134,7 @@ const submitLockWait = 30 * time.Minute
 // has no cancellable blocking form.
 const submitLockPoll = 50 * time.Millisecond
 
-func profileHolderLabel(p executionProfile, key string) string {
+func profileHolderLabel(p authoring.Profile, key string) string {
 	label := "myce run pid " + strconv.Itoa(os.Getpid())
 	if p.Name != "" {
 		label += " (" + p.Name
@@ -242,64 +224,13 @@ func runProfile(ctx context.Context, name string, args []string, itemInputs map[
 
 // readProfile locates, strictly decodes and validates a profile; run and
 // spec check --resolve share it.
-func readProfile(name string) (executionProfile, string, []byte, error) {
-	var p executionProfile
-	cwd, err := os.Getwd()
-	if err != nil {
-		return p, "", nil, err
+func readProfile(name string) (authoring.Profile, string, []byte, error) {
+	profile, root, data, err := authoring.ReadProfile(name)
+	var invalid *authoring.InvalidProfile
+	if errors.As(err, &invalid) {
+		err = &exitError{64, err}
 	}
-	path := name
-	if !strings.ContainsAny(name, "/\\") && !strings.HasSuffix(name, ".yaml") && !strings.HasSuffix(name, ".yml") {
-		path = filepath.Join(".mycelium", "profiles", name+".yaml")
-	}
-	path, err = filepath.Abs(path)
-	if err != nil {
-		return p, "", nil, err
-	}
-	root := filepath.Dir(path)
-	if filepath.Base(root) == "profiles" && filepath.Base(filepath.Dir(root)) == ".mycelium" {
-		root = filepath.Dir(filepath.Dir(root))
-	} else {
-		root = cwd
-	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return p, "", nil, waitError(64, "profile_invalid: "+myce.PathReadError("profile", "submitter", name, "submitter-working-directory", "", err).Error())
-	}
-	if len(data) > 1<<20 {
-		return p, "", nil, waitError(64, "profile_invalid: profile exceeds 1 MiB")
-	}
-	d := yaml.NewDecoder(bytes.NewReader(data))
-	d.KnownFields(true)
-	if err = d.Decode(&p); err != nil {
-		return p, "", nil, waitError(64, "profile_invalid: invalid profile YAML")
-	}
-	var extra any
-	if d.Decode(&extra) != io.EOF {
-		return p, "", nil, waitError(64, "profile_invalid: expected one YAML profile")
-	}
-	if err = foldAuthoredAdvanced(path, &p.Spec); err != nil {
-		return p, "", nil, waitError(64, "profile_invalid: "+err.Error())
-	}
-	if len(p.Check) > 0 && p.Check[0] == "" || len(p.Run.Command) == 0 || p.Project == "" {
-		return p, "", nil, waitError(64, "profile_invalid: declare run.command and project; check, class, needs and targets are optional")
-	}
-	if p.Class == "" && p.Priority == "" {
-		p.Class = "experiment"
-	}
-	if reflect.ValueOf(p.Needs).IsZero() {
-		p.Needs = defaultEntryNeeds()
-	}
-	if p.Run.AsksForDocker() {
-		return p, "", nil, waitError(64, "profile_invalid: "+myce.ErrDockerRetired.Error())
-	}
-	if p.Extension != "" || p.Kind != "" || p.Program != nil || p.Execution != nil || p.Run.Workdir != "" || len(p.Run.Sidecars) > 0 || len(p.Files) > 0 || p.SubmissionKey != "" {
-		return p, "", nil, waitError(64, "profile_invalid: profile uses plain commands in an isolated source folder")
-	}
-	if p.MemoryClass != "" && p.MemoryClass != "per_item" {
-		return p, "", nil, waitError(64, "profile_invalid: memory_class must be per_item or omitted")
-	}
-	return p, root, data, nil
+	return profile, root, data, err
 }
 
 // attachEnvironmentLock uploads a relative inline lock and its companions,
@@ -317,15 +248,7 @@ func attachEnvironmentLock(s *myce.Spec, root string) error {
 	return nil
 }
 
-func (p executionProfile) placementAdvisories() []string {
-	var variants []myce.ExtensionVariant
-	if p.Native != nil {
-		variants = p.Native.Variants
-	}
-	return myce.PlacementAdvisories(p.Spec, p.RequirementReasons, variants...)
-}
-
-func runPreparedProfile(ctx context.Context, root string, p executionProfile, data []byte, args []string, itemInputs map[string]string, key, notify, config, joining, address, token string, out, errOut io.Writer, overrides ...profileOverrides) error {
+func runPreparedProfile(ctx context.Context, root string, p authoring.Profile, data []byte, args []string, itemInputs map[string]string, key, notify, config, joining, address, token string, out, errOut io.Writer, overrides ...profileOverrides) error {
 	var override profileOverrides
 	if len(overrides) > 0 {
 		override = overrides[0]
@@ -356,10 +279,10 @@ func runPreparedProfile(ctx context.Context, root string, p executionProfile, da
 		}
 		p.Deadline = &d
 	}
-	if p.Native == nil && len(p.Targets) == 0 && !myce.WantsCommandDiscovery(p.Spec) && entryProduction(p.Spec) {
-		return waitError(64, "profile_invalid: "+productionTargetsRequired)
+	if p.Native == nil && len(p.Targets) == 0 && !myce.WantsCommandDiscovery(p.Spec) && authoring.IsProduction(p.Spec) {
+		return waitError(64, "profile_invalid: "+authoring.ProductionTargetsRequired)
 	}
-	for _, advice := range p.placementAdvisories() {
+	for _, advice := range p.PlacementAdvisories() {
 		fmt.Fprintln(errOut, "placement advisory: "+advice)
 	}
 	var err error
@@ -382,18 +305,18 @@ func runPreparedProfile(ctx context.Context, root string, p executionProfile, da
 	}
 	// A profile declares its inputs as local file mappings; they lower to the
 	// existing immutable files manifest. Outputs retain their ordinary job names.
-	intent := profileHash(struct {
+	intent := authoring.Digest(struct {
 		Profile string
 		Args    []string
 	}{string(data), args})
 	if override.Class != nil || override.Deadline != nil {
-		intent = profileHash(struct {
+		intent = authoring.Digest(struct {
 			Intent, Class string
 			Deadline      *time.Time
 		}{intent, p.Class, p.Deadline})
 	}
 	if p.Supersedes != "" {
-		intent = profileHash([]string{intent, p.Supersedes})
+		intent = authoring.Digest([]string{intent, p.Supersedes})
 	}
 	// Uploaded lock bytes are intent: an in-place edit is a new submission, and
 	// reusing an explicit key with changed bytes conflicts.
@@ -401,14 +324,14 @@ func runPreparedProfile(ctx context.Context, root string, p executionProfile, da
 		return waitError(64, "profile_input_invalid: "+err.Error())
 	}
 	if len(p.Environment.Files) > 0 {
-		intent = profileHash(struct {
+		intent = authoring.Digest(struct {
 			Intent      string
 			Environment map[string][]byte
 		}{intent, p.Environment.Files})
 	}
 	if len(itemRefs) > 0 {
 		// Local filenames are not identity: identical bytes at another path adopt.
-		intent = profileHash(struct {
+		intent = authoring.Digest(struct {
 			Intent string
 			Inputs myce.FileManifest
 		}{intent, itemRefs})
@@ -444,7 +367,7 @@ func runPreparedProfile(ctx context.Context, root string, p executionProfile, da
 		if !regexp.MustCompile(`^[A-Za-z0-9._:-]{1,128}$`).MatchString(key) {
 			return waitError(64, "profile_invalid: invalid submission key")
 		}
-		dir = filepath.Join(receipts, profileHash([]string{p.Project, key}))
+		dir = filepath.Join(receipts, authoring.Digest([]string{p.Project, key}))
 		err = readProfileJSON(filepath.Join(dir, "receipt.json"), &r)
 		if err == nil && r.Intent != intent {
 			return waitError(65, "submission_key_conflict: local intent differs; use a new key")
@@ -520,18 +443,18 @@ func runPreparedProfile(ctx context.Context, root string, p executionProfile, da
 			}
 		}
 		if key == "" {
-			key = "profile-" + profileHash(struct {
+			key = "profile-" + authoring.Digest(struct {
 				Intent, Source string
 				Inputs         myce.FileManifest
 			}{intent, sourceIdentity, inputRefs})
 			if len(p.SharedInputs) > 0 {
-				key = "profile-" + profileHash(struct {
+				key = "profile-" + authoring.Digest(struct {
 					Base   string
 					Shared map[string]myce.SharedInput
 				}{key, p.SharedInputs})
 			}
 		}
-		dir = filepath.Join(receipts, profileHash([]string{p.Project, key}))
+		dir = filepath.Join(receipts, authoring.Digest([]string{p.Project, key}))
 		err = readProfileJSON(filepath.Join(dir, "receipt.json"), &r)
 		if err != nil && !os.IsNotExist(err) {
 			return err
@@ -573,7 +496,7 @@ func runPreparedProfile(ctx context.Context, root string, p executionProfile, da
 			}
 			inputRef := inputRefs[dest]
 			var e error
-			frozen := filepath.Join(stage, "input-"+profileHash(dest))
+			frozen := filepath.Join(stage, "input-"+authoring.Digest(dest))
 			if e = copyProfileInput(local, frozen); e != nil {
 				return e
 			}
@@ -581,7 +504,7 @@ func runPreparedProfile(ctx context.Context, root string, p executionProfile, da
 			if e != nil || actual != inputRef {
 				return waitError(65, "profile_input_changed: input changed while freezing")
 			}
-			stored := ".myce-inputs/" + profileHash(dest)
+			stored := ".myce-inputs/" + authoring.Digest(dest)
 			uploads[uploadPrefix+stored] = filepath.Base(frozen)
 			s.Files[stored] = inputRef
 		}
@@ -593,7 +516,7 @@ func runPreparedProfile(ctx context.Context, root string, p executionProfile, da
 			if !filepath.IsAbs(local) {
 				local = filepath.Join(root, local)
 			}
-			frozen := filepath.Join(stage, "shared-"+profileHash(name))
+			frozen := filepath.Join(stage, "shared-"+authoring.Digest(name))
 			if e := copyProfileInput(local, frozen); e != nil {
 				return e
 			}
@@ -606,7 +529,7 @@ func runPreparedProfile(ctx context.Context, root string, p executionProfile, da
 			uploads["shared/"+name] = filepath.Base(frozen)
 		}
 		if p.Native != nil {
-			e, err := freezeAdapterExtension(*p.Native, source)
+			e, err := authoring.FreezeExtension(*p.Native, source)
 			if err != nil {
 				return waitError(64, "adapter_invalid: "+err.Error())
 			}
@@ -616,7 +539,7 @@ func runPreparedProfile(ctx context.Context, root string, p executionProfile, da
 				return err
 			}
 		}
-		s.ProfileMemory = profileHash(struct {
+		s.ProfileMemory = authoring.Digest(struct {
 			Run    myce.RunSpec
 			Check  []string
 			Inputs myce.FileManifest
@@ -625,19 +548,19 @@ func runPreparedProfile(ctx context.Context, root string, p executionProfile, da
 		// Shared read-only data is common to every item. Keep its identity separate
 		// from private destinations and include it in measured memory comparability.
 		if len(s.SharedInputs) > 0 {
-			s.ProfileMemory = profileHash(struct {
+			s.ProfileMemory = authoring.Digest(struct {
 				Base   string
 				Shared map[string]myce.SharedInput
 			}{s.ProfileMemory, s.SharedInputs})
 		}
 		if p.Execution != nil {
-			s.ProfileMemory = profileHash(struct {
+			s.ProfileMemory = authoring.Digest(struct {
 				Base      string
 				Execution *myce.ExecutionSpec
 			}{s.ProfileMemory, p.Execution})
 		}
 		if p.MemoryClass == "per_item" {
-			s.ProfileMemory = profileHash(struct {
+			s.ProfileMemory = authoring.Digest(struct {
 				Base   string
 				Args   []string
 				Inputs myce.FileManifest
@@ -649,7 +572,7 @@ func runPreparedProfile(ctx context.Context, root string, p executionProfile, da
 		// explicit inputs before linkage checks and before any member launches.
 		s.PrepareSource = true
 		for dest := range p.Inputs {
-			stored := ".myce-inputs/" + profileHash(dest)
+			stored := ".myce-inputs/" + authoring.Digest(dest)
 			s.Files[dest], uploads["files/"+dest] = s.Files[stored], uploads["files/"+stored]
 			delete(s.Files, stored)
 			delete(uploads, "files/"+stored)
@@ -659,9 +582,9 @@ func runPreparedProfile(ctx context.Context, root string, p executionProfile, da
 			s.Args = append(s.Args, args...)
 			s.Run = myce.RunSpec{}
 		} else if s.Execution != nil {
-			s.Execution.Main.Command = checkedAdapterCommand(append(s.Execution.Main.Command, args...), p.Check)
+			s.Execution.Main.Command = authoring.CheckedCommand(append(s.Execution.Main.Command, args...), p.Check)
 		} else {
-			s.Run.Command = checkedAdapterCommand(command, p.Check)
+			s.Run.Command = authoring.CheckedCommand(command, p.Check)
 		}
 
 		s.SubmissionKey = key
@@ -671,7 +594,7 @@ func runPreparedProfile(ctx context.Context, root string, p executionProfile, da
 		if err = s.Validate(); err != nil {
 			return waitError(64, "profile_invalid: "+err.Error())
 		}
-		dir = filepath.Join(receipts, profileHash([]string{p.Project, key}))
+		dir = filepath.Join(receipts, authoring.Digest([]string{p.Project, key}))
 		err = readProfileJSON(filepath.Join(dir, "receipt.json"), &r)
 		if err != nil && !os.IsNotExist(err) {
 			return err
@@ -860,21 +783,21 @@ func profileUploadRef(s myce.Spec, name string) myce.FileRef {
 
 // Receipt keys use hashed destinations for legacy profiles; report the authored
 // input name rather than its frozen local filename or opaque storage key.
-func profileStorageInputName(name string, p executionProfile, itemInputs map[string]string) string {
+func profileStorageInputName(name string, p authoring.Profile, itemInputs map[string]string) string {
 	name = strings.TrimPrefix(name, "files/")
 	if name == ".myce-source.tar" {
 		return "source"
 	}
 	for _, inputs := range []map[string]string{p.Inputs, itemInputs} {
 		for dest := range inputs {
-			if name == ".myce-inputs/"+profileHash(dest) {
+			if name == ".myce-inputs/"+authoring.Digest(dest) {
 				return dest
 			}
 		}
 	}
 	return name
 }
-func profileInputNames(r profileReceipt, p executionProfile, itemInputs map[string]string) string {
+func profileInputNames(r profileReceipt, p authoring.Profile, itemInputs map[string]string) string {
 	names := make([]string, 0, len(r.Spec.StoredInputFiles()))
 	for name := range r.Spec.StoredInputFiles() {
 		names = append(names, profileStorageInputName(name, p, itemInputs))

@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"mycelium/internal/authoring"
 	"mycelium/internal/myce"
 )
 
@@ -54,7 +55,7 @@ func TestObserverNewerCLIHandoff(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(profiles, "recovery.yaml"), []byte(profile), 0600); err != nil {
 		t.Fatal(err)
 	}
-	dir := filepath.Join(root, ".mycelium", "receipts", profileHash([]string{"upgrade", "key"}))
+	dir := filepath.Join(root, ".mycelium", "receipts", authoring.Digest([]string{"upgrade", "key"}))
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -63,7 +64,7 @@ func TestObserverNewerCLIHandoff(t *testing.T) {
 	if err := os.WriteFile(hook, []byte("#!/bin/sh\nif [ \"${1:-}\" = --check ]; then exit 0; fi\ncat >> "+shellArg(events)+"\nprintf '\\n' >> "+shellArg(events)+"\n"), 0700); err != nil {
 		t.Fatal(err)
 	}
-	r := profileReceipt{Project: "upgrade", Key: "key", JobID: "upgrade-job", Status: "queued", Observation: "armed", ArmNonce: "arm", Nonce: "nonce", Intent: profileHash(struct {
+	r := profileReceipt{Project: "upgrade", Key: "key", JobID: "upgrade-job", Status: "queued", Observation: "armed", ArmNonce: "arm", Nonce: "nonce", Intent: authoring.Digest(struct {
 		Profile string
 		Args    []string
 	}{profile, []string{}})}

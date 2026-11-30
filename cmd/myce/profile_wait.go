@@ -14,6 +14,7 @@ import (
 	"syscall"
 	"time"
 
+	"mycelium/internal/authoring"
 	"mycelium/internal/myce"
 )
 
@@ -211,7 +212,7 @@ func notifyObservedPlacement(ctx context.Context, c myce.Client, dir string, r *
 	}
 	deliveryCtx, cancel := context.WithTimeout(ctx, observerNotifierBudget)
 	defer cancel()
-	id := profileHash([]string{r.Nonce, j.ID, "placement_blocked"})
+	id := authoring.Digest([]string{r.Nonce, j.ID, "placement_blocked"})
 	claim, err := c.ChangeCompletion(deliveryCtx, j.ID, myce.CompletionRequest{Operation: "claim_placement", DeliveryID: id})
 	if err != nil {
 		return err
@@ -274,9 +275,9 @@ func finishProfileObservationUsing(ctx context.Context, c *myce.Client, dir stri
 			r.FilesExpired = j.FilesExpired
 			notification.Status, notification.ResultReference = r.Status, r.ResultReference
 		}
-		notification.DeliveryID = profileHash([]string{r.Nonce, r.Project, r.Key, r.JobID, notification.Status, notification.ObservationError})
+		notification.DeliveryID = authoring.Digest([]string{r.Nonce, r.Project, r.Key, r.JobID, notification.Status, notification.ObservationError})
 		if waitErr != nil {
-			notification.DeliveryID = profileHash([]string{notification.DeliveryID, r.ArmNonce})
+			notification.DeliveryID = authoring.Digest([]string{notification.DeliveryID, r.ArmNonce})
 		}
 	}
 	// The queue serializes this claim against cancellation, supersession and

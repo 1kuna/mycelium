@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"mycelium/internal/authoring"
 	"mycelium/internal/myce"
 )
 
@@ -68,7 +69,7 @@ func TestRequirementReasonsAdapterAndProfileSubmission(t *testing.T) {
 				t.Fatal("receipt lost authored map", err)
 			}
 			var saved profileReceipt
-			path := filepath.Join(root, ".mycelium", "receipts", profileHash([]string{receipt.Project, receipt.Key}), "receipt.json")
+			path := filepath.Join(root, ".mycelium", "receipts", authoring.Digest([]string{receipt.Project, receipt.Key}), "receipt.json")
 			if err := readProfileJSON(path, &saved); err != nil || saved.Spec.RequirementReasons["host"] != receipt.Spec.RequirementReasons["host"] {
 				t.Fatal("durable receipt lost map", err)
 			}

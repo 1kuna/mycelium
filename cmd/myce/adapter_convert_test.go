@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"gopkg.in/yaml.v3"
+	"mycelium/internal/authoring"
 	"mycelium/internal/myce"
 )
 
@@ -56,15 +57,15 @@ func TestAdapterConvertProfilePreservesFieldsAndApply(t *testing.T) {
 	if _, err := os.Stat("new.yaml"); !os.IsNotExist(err) {
 		t.Fatal("planning wrote output")
 	}
-	a, err := decodeAdapter(out.Bytes())
+	a, err := authoring.DecodeAdapter(out.Bytes())
 	if err != nil {
 		t.Fatal(err)
 	}
-	p, _, err := adapterProfile(a, "example-test")
+	p, _, err := authoring.SelectEntry(a, "example-test")
 	if err != nil {
 		t.Fatal(err)
 	}
-	var old executionProfile
+	var old authoring.Profile
 	if err := yaml.Unmarshal([]byte(conversionProfile), &old); err != nil {
 		t.Fatal(err)
 	}
@@ -113,11 +114,11 @@ func TestAdapterConvertNativeStarterAndDogfood(t *testing.T) {
 	if err := adapterCommand(context.Background(), args, &out, &report); err != nil {
 		t.Fatalf("%v\n%s", err, report.String())
 	}
-	a, err := decodeAdapter(out.Bytes())
+	a, err := authoring.DecodeAdapter(out.Bytes())
 	if err != nil {
 		t.Fatal(err)
 	}
-	p, _, err := adapterProfile(a, "http-stage")
+	p, _, err := authoring.SelectEntry(a, "http-stage")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -213,11 +214,11 @@ func TestAdapterConvertLegacyRequiresTargetsAndRetainsBaselines(t *testing.T) {
 	if err := adapterCommand(context.Background(), args, &out, &report); err != nil {
 		t.Fatalf("%v\n%s", err, report.String())
 	}
-	a, err := decodeAdapter(out.Bytes())
+	a, err := authoring.DecodeAdapter(out.Bytes())
 	if err != nil {
 		t.Fatal(err)
 	}
-	p, _, err := adapterProfile(a, "legacy-stage")
+	p, _, err := authoring.SelectEntry(a, "legacy-stage")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -304,11 +305,11 @@ variants:
 	if err := adapterCommand(context.Background(), []string{"convert", "--extension", "native", "--project", "example"}, &out, &report); err != nil {
 		t.Fatalf("%v\n%s", err, report.String())
 	}
-	a, err := decodeAdapter(out.Bytes())
+	a, err := authoring.DecodeAdapter(out.Bytes())
 	if err != nil {
 		t.Fatal(err)
 	}
-	p, _, err := adapterProfile(a, "composed")
+	p, _, err := authoring.SelectEntry(a, "composed")
 	if err != nil {
 		t.Fatal(err)
 	}

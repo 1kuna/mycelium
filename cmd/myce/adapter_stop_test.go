@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"mycelium/internal/authoring"
 	"mycelium/internal/myce"
 )
 
@@ -110,11 +111,11 @@ entries:
 		data += `    checks: {result: [sh, -ec, 'test -s "$MYCE_CHECKPOINT_DIR/saved"']}
 `
 	}
-	a, err := decodeAdapter([]byte(data))
+	a, err := authoring.DecodeAdapter([]byte(data))
 	if err != nil {
 		t.Fatal(err)
 	}
-	p, selected, err := adapterProfile(a, "")
+	p, selected, err := authoring.SelectEntry(a, "")
 	if err != nil {
 		t.Fatal(err)
 	}

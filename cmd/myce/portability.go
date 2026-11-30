@@ -5,13 +5,14 @@ import (
 	"errors"
 	"flag"
 	"io"
-	"mycelium/internal/filestore"
 	"os"
 	"path"
 	"path/filepath"
 	"slices"
 	"strings"
 
+	"mycelium/internal/authoring"
+	"mycelium/internal/filestore"
 	"mycelium/internal/myce"
 )
 
@@ -42,7 +43,7 @@ func portabilityCommand(ctx context.Context, args []string, out io.Writer) error
 		if err != nil {
 			return errors.New("cannot read adapter")
 		}
-		a, err := decodeAdapter(data)
+		a, err := authoring.DecodeAdapter(data)
 		if err != nil {
 			return errors.New("invalid adapter; run myce adapter check for local diagnostics")
 		}
@@ -50,13 +51,13 @@ func portabilityCommand(ctx context.Context, args []string, out io.Writer) error
 		if name == "" {
 			name = a.Default
 		}
-		p, _, err := adapterProfile(a, name)
+		p, _, err := authoring.SelectEntry(a, name)
 		if err != nil {
 			return errors.New("cannot select adapter entry")
 		}
 		request.Project = p.Project
 		request.RequirementReasons = a.Entries[name].RequirementReasons
-		placementAdvice = p.placementAdvisories()
+		placementAdvice = p.PlacementAdvisories()
 		root, err := os.Getwd()
 		if err != nil {
 			return err

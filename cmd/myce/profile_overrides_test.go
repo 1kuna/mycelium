@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"mycelium/internal/authoring"
 )
 
 func TestProfileUrgencyOverridesFrozenReceipt(t *testing.T) {
@@ -64,7 +66,7 @@ check: [true]
 		t.Fatalf("custom class: %+v %v", custom.Spec, err)
 	}
 	var saved profileReceipt
-	if err := readProfileJSON(filepath.Join(root, ".mycelium", "receipts", profileHash([]string{"test", "override"}), "receipt.json"), &saved); err != nil || saved.Spec.Class != got.Spec.Class || !saved.Spec.Deadline.Equal(*got.Spec.Deadline) {
+	if err := readProfileJSON(filepath.Join(root, ".mycelium", "receipts", authoring.Digest([]string{"test", "override"}), "receipt.json"), &saved); err != nil || saved.Spec.Class != got.Spec.Class || !saved.Spec.Deadline.Equal(*got.Spec.Deadline) {
 		t.Fatalf("saved receipt: %+v %v", saved.Spec, err)
 	}
 	_, err = invoke("--key", "override", "--class", "production")

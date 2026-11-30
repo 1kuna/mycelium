@@ -12,6 +12,7 @@ import (
 	"syscall"
 	"time"
 
+	"mycelium/internal/authoring"
 	"mycelium/internal/myce"
 )
 
@@ -214,7 +215,7 @@ func loadObserverArm(entry string) (reg observerArmRegistration, receipt profile
 	if err = readProfileJSON(entry, &reg); err != nil {
 		return
 	}
-	if !filepath.IsAbs(reg.Directory) || filepath.Base(entry) != profileHash(reg.Directory)+".json" {
+	if !filepath.IsAbs(reg.Directory) || filepath.Base(entry) != authoring.Digest(reg.Directory)+".json" {
 		err = errors.New("invalid observer registration")
 		return
 	}
@@ -230,7 +231,7 @@ func loadObserverArm(entry string) (reg observerArmRegistration, receipt profile
 	if receipt.PendingNotification != nil {
 		snapshot.DeliveryID = receipt.PendingNotification.DeliveryID
 	}
-	snapshot.SnapshotID = profileHash(struct {
+	snapshot.SnapshotID = authoring.Digest(struct {
 		Entry, ReceiptNonce, Delivery string
 		HasNotifier                   bool
 		Arm                           observerArmDiagnostic

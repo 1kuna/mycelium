@@ -11,17 +11,18 @@ import (
 	"strings"
 	"testing"
 
+	"mycelium/internal/authoring"
 	"mycelium/internal/myce"
 )
 
 // #1341: the smallest entry is a project and a command; everything else has a
 // documented default, and only production must name targets.
 func TestSmallestAdapterEntryDefaults(t *testing.T) {
-	a, err := decodeAdapter([]byte("project: tiny\nentries:\n  test:\n    run: {command: [python3, -m, pytest]}\n"))
+	a, err := authoring.DecodeAdapter([]byte("project: tiny\nentries:\n  test:\n    run: {command: [python3, -m, pytest]}\n"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	p, _, err := adapterProfile(a, "")
+	p, _, err := authoring.SelectEntry(a, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -31,17 +32,17 @@ func TestSmallestAdapterEntryDefaults(t *testing.T) {
 	if a.Schema != 1 || a.Default != "test" || p.Class != "experiment" || p.Source.Git != "HEAD" || len(p.Targets) != 0 || len(p.Check) != 0 || p.Environment.Key() != "" || !reflect.DeepEqual(p.Needs, want) {
 		t.Fatalf("defaults: schema=%d default=%q class=%q source=%+v targets=%v needs=%+v", a.Schema, a.Default, p.Class, p.Source, p.Targets, p.Needs)
 	}
-	several, err := decodeAdapter([]byte("project: tiny\nentries:\n  a: {run: {command: [true]}}\n  b: {run: {command: [true]}}\n"))
+	several, err := authoring.DecodeAdapter([]byte("project: tiny\nentries:\n  a: {run: {command: [true]}}\n  b: {run: {command: [true]}}\n"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := adapterProfile(several, ""); err == nil || !strings.Contains(err.Error(), "--entry") {
+	if _, _, err := authoring.SelectEntry(several, ""); err == nil || !strings.Contains(err.Error(), "--entry") {
 		t.Fatal("several entries without a default picked one silently", err)
 	}
-	if _, err := decodeAdapter([]byte("project: tiny\nentries:\n  test:\n    class: production\n    run: {command: [true]}\n")); err == nil || !strings.Contains(err.Error(), "explicit targets") {
+	if _, err := authoring.DecodeAdapter([]byte("project: tiny\nentries:\n  test:\n    class: production\n    run: {command: [true]}\n")); err == nil || !strings.Contains(err.Error(), "explicit targets") {
 		t.Fatal("production entry without targets accepted", err)
 	}
-	if _, err := decodeAdapter([]byte("project: tiny\nentries:\n  test:\n    class: production\n    run: {command: [true]}\n    targets: [{os: linux, arch: amd64, platform: cpu}]\n")); err != nil {
+	if _, err := authoring.DecodeAdapter([]byte("project: tiny\nentries:\n  test:\n    class: production\n    run: {command: [true]}\n    targets: [{os: linux, arch: amd64, platform: cpu}]\n")); err != nil {
 		t.Fatal("production entry with targets refused", err)
 	}
 }
@@ -56,11 +57,11 @@ func TestInitResumableTemplate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	a, err := decodeAdapter(data)
+	a, err := authoring.DecodeAdapter(data)
 	if err != nil {
 		t.Fatal(err)
 	}
-	p, _, err := adapterProfile(a, "train")
+	p, _, err := authoring.SelectEntry(a, "train")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -108,7 +109,7 @@ func TestInitWritesOneEntryFromTheLock(t *testing.T) {
 					t.Fatalf("starter contains %s:\n%s", absent, data)
 				}
 			}
-			a, err := decodeAdapter(data)
+			a, err := authoring.DecodeAdapter(data)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -170,11 +171,11 @@ func TestCommandOnlyEntrySubmitsWithoutTargets(t *testing.T) {
 	}
 	server := httptest.NewServer(myce.API{Queue: q, Token: "entry-fixture"}.Handler())
 	defer server.Close()
-	a, err := decodeAdapter([]byte("project: tiny\nentries:\n  test:\n    source: {directory: source}\n    run: {command: [sh, run.sh]}\n"))
+	a, err := authoring.DecodeAdapter([]byte("project: tiny\nentries:\n  test:\n    source: {directory: source}\n    run: {command: [sh, run.sh]}\n"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	p, data, err := adapterProfile(a, "")
+	p, data, err := authoring.SelectEntry(a, "")
 	if err != nil {
 		t.Fatal(err)
 	}

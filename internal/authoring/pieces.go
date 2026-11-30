@@ -1,4 +1,4 @@
-package main
+package authoring
 
 import (
 	"errors"
@@ -10,9 +10,9 @@ import (
 	"mycelium/internal/myce"
 )
 
-// adapterPiece is one keyed input of a plain entry. Args follow the base
+// Piece is one keyed input of a plain entry. Args follow the base
 // command and any CLI arguments; inputs are staged only for this piece.
-type adapterPiece struct {
+type Piece struct {
 	Key    string            `yaml:"key"`
 	Args   []string          `yaml:"args,omitempty"`
 	Inputs map[string]string `yaml:"inputs,omitempty"`
@@ -21,7 +21,7 @@ type adapterPiece struct {
 // lowerAdapterPieces maps plain-entry pieces onto the queue's fan-out record.
 // Per-piece inputs become ordinary profile inputs under the reserved piece
 // prefix, so they are identified, frozen and uploaded with the entry's inputs.
-func lowerAdapterPieces(p *executionProfile, pieces []adapterPiece) error {
+func lowerAdapterPieces(p *Profile, pieces []Piece) error {
 	if len(pieces) == 0 {
 		return nil
 	}
