@@ -266,8 +266,9 @@ func TestCommandDiscoveryPreparesEveryMemberAndIsolatesSidecarFailure(t *testing
 		t.Fatal("failed helper retried or launched", got)
 	}
 	requireState(t, q, j.ID, "queued")
-	if reason := q.environmentFailureWaitingReason(q.s.Jobs[j.ID], map[string]*Machine{m.ID: &m}); !strings.Contains(reason, "No solution found") {
-		t.Fatal("sidecar failure hidden", reason)
+	waiting, err := q.jobSnapshot(j.ID)
+	if err != nil || waiting.Hold == nil || waiting.Hold.Kind != "needs_you" || !strings.Contains(waiting.Hold.Detail, "No solution found") {
+		t.Fatal("sidecar failure hidden", waiting, err)
 	}
 	m.Environments = nil // Main eviction must not hide the known failed helper.
 	if got := check(t, q, m, nil); got.Job != nil || len(got.EnvironmentPlan) != 0 {

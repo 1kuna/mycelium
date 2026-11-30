@@ -77,7 +77,8 @@ func expectWorkerStorageHold(t *testing.T, q *Queue, id, role string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.State != "queued" || got.Hold == nil || got.Hold.Kind != "storage_root" || !strings.Contains(got.Hold.Detail, role+" unavailable") {
+	if got.State != "queued" || got.Hold == nil || got.Hold.Kind != "needs_owner" ||
+		got.DiagnosticCode != "storage_root" || !strings.Contains(got.Hold.Detail, role+" unavailable") {
 		t.Fatalf("expected %s storage hold, got state=%s hold=%+v", role, got.State, got.Hold)
 	}
 }

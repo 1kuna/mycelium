@@ -84,7 +84,7 @@ func plannerHold(r planner.Reason) *Hold {
 	if r.Summary != "" {
 		h.Reason = r.Summary
 	}
-	if r.Detail != "" && h.Detail == "" {
+	if r.Detail != "" && (h.Detail == "" || r.Pool == "cores") {
 		h.Detail = r.Detail
 	}
 	if !r.Until.IsZero() {

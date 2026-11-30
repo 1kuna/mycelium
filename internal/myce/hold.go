@@ -181,7 +181,7 @@ func newHold(kind, detail string) *Hold {
 
 func (h *Hold) efficiencyCategory() string {
 	switch h.code {
-	case "project_cap":
+	case string(predicateProjectCapacity):
 		return "priority_fairness"
 	case hostAvoidanceHold, checkpointTargetHold, hostMaintenanceJobHold:
 		return "holds"

@@ -409,6 +409,14 @@ func (q *Queue) statusWaitingReason(j *Job) string {
 		j.Hold = q.jobHold(j, false)
 	}
 	if j.Hold != nil {
+		if q.startCapacityPaused(j) {
+			hold := *j.Hold
+			if hold.Detail != "" {
+				hold.Detail += ". "
+			}
+			hold.Detail += pausedStartBudget(j)
+			j.Hold = &hold
+		}
 		return holdReason(j.Hold)
 	}
 	return statusWaitingText(j, j.Reason)

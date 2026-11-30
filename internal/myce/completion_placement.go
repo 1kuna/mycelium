@@ -48,41 +48,6 @@ func (q *Queue) estimateCompletion(j *Job, m *Machine) (completionEstimate, bool
 	return completionEstimate{}, false
 }
 
-type completionPeer struct {
-	job *Job
-	set *candidateSet
-}
-
-// Pick the legacy winner first so a missing or incomparable duration cannot
-// reorder hosts. Only ready targets offering that same fair winner compete on
-// measured speed, and last-resort policy still applies.
-func (q *Queue) fasterReadyTarget(j *Job, selected *candidateSet, peers []completionPeer) (*Job, *candidateSet) {
-	if j.PreemptionPlacement != nil || !environmentReady(j, selected.m) {
-		return j, selected
-	}
-	best, ok := q.estimateCompletion(j, selected.m)
-	if !ok {
-		return j, selected
-	}
-	bestCost := q.interruptionAdjustedSeconds(j, selected.m, best.seconds)
-	lastResort := q.s.HostMaintenance[hostID(selected.m)].LastResort
-	for _, peer := range peers {
-		m := peer.set.m
-		if peer.job.ID != j.ID || peer.set == selected || repeatedHostStop(j, selected.m) != repeatedHostStop(peer.job, m) || lastResort != q.s.HostMaintenance[hostID(m)].LastResort || !environmentReady(peer.job, m) {
-			continue
-		}
-		if q.comparePlacementPreferences(j, m, selected.m) != 0 {
-			continue
-		}
-		if e, ok := q.estimateCompletion(peer.job, m); ok && e.group == best.group {
-			if cost := q.interruptionAdjustedSeconds(peer.job, m, e.seconds); cost < bestCost {
-				j, selected, bestCost = peer.job, peer.set, cost
-			}
-		}
-	}
-	return j, selected
-}
-
 type completionRelease struct {
 	job *Job
 	in  float64

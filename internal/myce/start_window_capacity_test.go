@@ -262,11 +262,11 @@ func TestStartWindowCapacityPreparationDisplay(t *testing.T) {
 			if !frozen.inventoryFresh(frozen.s.Machines[m.ID]) {
 				t.Fatal("later time changed the detached preparation observation")
 			}
-			want := "unknown_observation"
+			want := "needs_owner"
 			if observation == "building" {
 				m.EnvironmentReports = []EnvironmentReport{{Key: r.Key, State: "building"}}
 				check(t, q, m, nil)
-				want = "building"
+				want = "unprepared"
 			}
 			got, err := q.jobSnapshot(j.ID)
 			if err != nil {

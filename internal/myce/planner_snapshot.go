@@ -2,6 +2,7 @@ package myce
 
 import (
 	"cmp"
+	"fmt"
 	"math"
 	"slices"
 	"strings"
@@ -116,8 +117,8 @@ func (q *Queue) plannerMachine(m *Machine) planner.Machine {
 		physical = o.TotalGB
 	}
 	pm := planner.Machine{ID: m.ID, OS: target.OS, Arch: target.Arch,
-		Departed: m.Gone || m.Leaving, OffLimits: p.Mode == "disabled" || m.Replacement != nil,
-		OwnerUnavailable: p.Mode == "drained" || workerMemoryHold(m) != nil || availabilityBlocked(m),
+		Departed: m.Gone || m.Leaving, OffLimits: m.Replacement != nil,
+		OwnerUnavailable: p.Mode == "disabled" || p.Mode == "drained" || workerMemoryHold(m) != nil || availabilityBlocked(m),
 		LastResort:       p.LastResort, SingleBatch: m.Devices == nil,
 		Preparing: m.Recovering, OwnerPresent: ownerGated(m),
 		Cores: max(0, m.FreeCPUCores), StorageChecked: true,
@@ -159,7 +160,8 @@ func (q *Queue) plannerDevice(m *Machine) planner.Device {
 	return planner.Device{ID: m.Device, Backend: m.GPU, Unified: m.UnifiedMemory,
 		OffLimits: q.deviceAdmissionBlocked(m),
 		Memory: planner.Memory{Total: plannerBytes(max(m.TotalMemoryGB, m.FreeMemoryGB)),
-			Free: plannerBytes(m.FreeMemoryGB), Measured: m.MemoryError == "" && m.FreeMemoryGB > 0}}
+			Free: plannerBytes(m.FreeMemoryGB), Measured: m.MemoryError == "" && (m.MemoryMeasured || m.FreeMemoryGB > 0),
+			Fixed: m.Devices == nil && m.MemoryError == "" && !m.MemoryMeasured && m.TotalMemoryGB > 0}}
 }
 
 func plannerDiskOrder(d DiskVolume) int {
@@ -255,11 +257,17 @@ func (q *Queue) plannerJob(j *Job, reports []*Machine, targets map[string][]*Mac
 			}
 			v := plannerVariant(q, candidate, target)
 			v.Wait = wait
+			if wait.Kind == "" {
+				q.admissionTrace.record(j.ID, target, AdmissionNotSelected, predicateSelectionOrder)
+			} else if wait.Code != "" {
+				q.admissionTrace.record(j.ID, target, AdmissionRejected, AdmissionPredicate(wait.Code))
+			}
 			if target.GPU != "cpu" && !target.UnifiedMemory {
 				family = "gpu"
 			}
 			pj.Variants = append(pj.Variants, v)
-			if scan != nil && scan.measuredRoutes != nil && target.GPU == "cpu" && plainCommandWork(j.Spec) && wait.Code == "" {
+			if scan.measuredRoutes != nil && target.GPU == "cpu" && plainCommandWork(j.Spec) &&
+				(wait.Code == "" || wait.Code == "cpu_allowance" || wait.Kind == planner.WaitingForMemory) {
 				if scan.measuredRoutes[target] == nil {
 					scan.measuredRoutes[target] = make(map[string]bool)
 				}
@@ -270,8 +278,13 @@ func (q *Queue) plannerJob(j *Job, reports []*Machine, targets map[string][]*Mac
 			}
 			e := pj.Estimates[m.ID]
 			e.Cached = e.Cached || affinity(candidate, target) > 0
-			if estimate, ok := q.estimateCompletion(j, target); ok && estimate.seconds < float64(math.MaxInt64)/float64(time.Second) {
-				runtime := time.Duration(estimate.seconds * float64(time.Second))
+			seconds := j.Spec.ExpectedMinutes * 60
+			if estimate, ok := q.estimateCompletion(j, target); ok {
+				seconds = estimate.seconds
+			}
+			seconds = q.interruptionAdjustedSeconds(j, target, seconds)
+			if seconds > 0 && seconds < float64(math.MaxInt64)/float64(time.Second) {
+				runtime := time.Duration(seconds * float64(time.Second))
 				if e.Runtime == 0 || runtime < e.Runtime {
 					e.Runtime = runtime
 				}
@@ -387,8 +400,7 @@ func plannerPolicyReason(h *Hold) planner.Reason {
 
 func (q *Queue) plannerLaunchWait(j *Job, m *Machine, scan *placementScan) planner.Reason {
 	if why := q.capReasonFor(j, m); why != "" {
-		q.admissionTrace.record(j.ID, m, AdmissionRejected, predicateProjectCapacity)
-		return planner.Reason{Kind: planner.StartingSoon, Code: "project_cap", Detail: why}
+		return planner.Reason{Kind: planner.StartingSoon, Code: string(predicateProjectCapacity), Detail: why}
 	}
 	if !j.Spec.Needs.cpuOnly() {
 		if why := inventoryWaitingReason(m); why != "" {
@@ -405,7 +417,8 @@ func (q *Queue) plannerLaunchWait(j *Job, m *Machine, scan *placementScan) plann
 		return planner.Reason{Kind: planner.Preparing}
 	}
 	if q.preparationActive(m) || q.preparationStopping(m) {
-		return planner.Reason{Kind: planner.Preparing}
+		return planner.Reason{Kind: planner.Preparing, Code: "preparation_active",
+			Detail: "waiting for exact preparation release"}
 	}
 	if !capabilityFits(j, m) || !environmentCanRun(j, m) || !extensionCanRun(j, m) {
 		return planner.Reason{Kind: planner.CannotRun}
@@ -420,7 +433,8 @@ func (q *Queue) plannerLaunchWait(j *Job, m *Machine, scan *placementScan) plann
 	}
 	if !cpuFits(j, m) || !q.batchCPUCeilingFits(j, m, scan) {
 		return planner.Reason{Kind: planner.StartingSoon, Pool: "cores", Code: "cpu_allowance",
-			Need: int64(jobCPUCharge(j, m)), Free: int64(m.FreeCPUCores)}
+			Detail: fmt.Sprintf("CPU capacity: %d cores needed, %d cores unreserved of %d admitted",
+				jobCPUCharge(j, m), m.FreeCPUCores, m.EffectiveCPUCores)}
 	}
 	if q.preemptionReleasesPending(j) || q.launchCapacityBlocked(j, m) || q.calls[j.ID] != nil || !q.batchSlotFree(m, j) {
 		return planner.Reason{Kind: planner.StartingSoon}
@@ -465,6 +479,7 @@ func plannerVariant(q *Queue, j *Job, m *Machine) planner.Variant {
 	if pools.Card != nil {
 		v.DeviceRAM.Commitment = plannerBytes(max(pools.Card.ChargeGB, pools.Card.TypicalGB))
 		v.DeviceRAM.Minimum = plannerBytes(j.Spec.Needs.MinDeviceMemoryGB / float64(v.Devices))
+		v.DeviceRAM.CommitmentKnown = m.Devices == nil && m.TotalMemoryGB > 0
 	}
 	work := q.diskWork(j, m)
 	for _, disk := range m.DiskVolumes {

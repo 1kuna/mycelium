@@ -309,7 +309,12 @@ func (q *Queue) demandPolicyHold(j *Job, m *Machine) *Hold {
 	if !dependencyReady(j) {
 		return newHold("upstream", "")
 	}
-	if m.Recovering || q.maintenanceBlocked(hostID(m)) {
+	if q.maintenanceBlocked(hostID(m)) {
+		h := q.maintenanceHold(hostID(m))
+		h.Kind = hostMaintenanceJobHold
+		return h
+	}
+	if m.Recovering {
 		return newHold(hostMaintenanceJobHold, "")
 	}
 	if cancelled(j) || !q.jobAllowsMachine(j, m.ID) {

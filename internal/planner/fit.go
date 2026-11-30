@@ -66,7 +66,8 @@ func (r machineRoom) fits(j Job, v Variant, unified bool) (choice, Reason) {
 				continue
 			}
 			need := d.size(v.DeviceRAM)
-			if !(d.measured || d.Memory.Fixed) || d.slack() < need || need == 0 || v.DeviceRAM.Raised > 0 && need <= v.DeviceRAM.RetryFloor {
+			if !(d.measured || d.Memory.Fixed) || d.slack() < need || need == 0 && !v.DeviceRAM.CommitmentKnown ||
+				v.DeviceRAM.Raised > 0 && need <= v.DeviceRAM.RetryFloor {
 				deviceWait = betterReason(deviceWait, memoryReason(r.ID, d.ID, d.pool, need, d.slack()))
 				continue
 			}

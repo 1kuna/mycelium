@@ -135,6 +135,7 @@ type Size struct {
 	Peak, FamilyPeak, Hint, Prior int64
 	Minimum                       int64 // A declared hard requirement, independent of learned size.
 	Commitment                    int64 // Reservation supplied by the current admission contract.
+	CommitmentKnown               bool  // The adjacent scalar worker may admit an explicit zero card charge.
 	// Raised is a learned retry estimate after a measured stop. On unified
 	// machines provide combined measurements in RAM, with DeviceRAM zero.
 	Raised     int64

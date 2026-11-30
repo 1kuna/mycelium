@@ -110,12 +110,10 @@ func TestNoEligibleHostNamesPlacementRefusals(t *testing.T) {
 	j := submit(t, q, need)
 	clock.Advance(time.Second)
 	got, err := q.jobSnapshot(j.ID)
-	if err != nil || got.Hold == nil || got.Hold.Kind != "no_eligible_host" {
-		t.Fatalf("expected no eligible host: %+v, %v", got.Hold, err)
+	if err != nil || got.Hold == nil || got.Hold.Kind != "needs_owner" || got.DiagnosticCode != hostMaintenanceJobHold {
+		t.Fatalf("expected the device maintenance reason: %+v, %v", got.Hold, err)
 	}
-	for _, want := range []string{"machine/0: device admission is closed", "machine/1: device admission is closed", "cpu-peer: platform"} {
-		if !strings.Contains(got.Hold.Detail, want) {
-			t.Errorf("missing %q in %q", want, got.Hold.Detail)
-		}
+	if !strings.Contains(got.Hold.Detail, "device admission is closed") {
+		t.Fatal(got.Hold)
 	}
 }

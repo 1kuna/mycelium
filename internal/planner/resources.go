@@ -58,7 +58,7 @@ type deviceRoom struct {
 }
 
 func (d deviceRoom) size(s Size) int64 {
-	if s.Commitment > 0 {
+	if s.CommitmentKnown || s.Commitment > 0 {
 		return max(s.Minimum, s.Commitment)
 	}
 	if s == (Size{}) || s.Raised <= 0 && s.Peak <= 0 && s.FamilyPeak <= 0 {
