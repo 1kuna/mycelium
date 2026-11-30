@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
@@ -71,10 +72,27 @@ type Model struct {
 	Args      []string `yaml:"args,omitempty" json:"args,omitempty"`
 }
 type ModelConfig struct {
-	legacyHash string
-	Models     []Model       `yaml:"models"`
-	Idle       time.Duration `yaml:"idle_timeout"`
-	Wait       time.Duration `yaml:"max_wait"`
+	legacyHash   string
+	registration *modelRegistration
+	Models       []Model       `yaml:"models"`
+	Idle         time.Duration `yaml:"idle_timeout"`
+	Wait         time.Duration `yaml:"max_wait"`
+}
+
+// The queue replaces its catalog as a unit. Worker configurations can remain
+// plain slices because they use the same wire fingerprint without this index.
+type modelRegistration struct {
+	models []Model
+	byName map[string]int
+	hash   string
+}
+
+func (c ModelConfig) registered() *modelRegistration {
+	r := c.registration
+	if r == nil || len(c.Models) != len(r.models) || len(c.Models) > 0 && &c.Models[0] != &r.models[0] {
+		return nil
+	}
+	return r
 }
 
 func ReadModels(path string) (ModelConfig, error) {
@@ -313,11 +331,20 @@ func slotMachine(m *Machine, s *ModelSlot) *Machine {
 }
 
 func (q *Queue) ConfigureModels(c ModelConfig) error {
-	q.fileLifecycle.RLock()
-	defer q.fileLifecycle.RUnlock()
 	if e := validateModels(c); e != nil {
 		return e
 	}
+	// Copy and index the immutable registration before acquiring a queue turn.
+	// The observation copy drops fields that only a local launcher can use.
+	hash := modelConfigHash(c)
+	c = copyObservationValue(reflect.ValueOf(c)).Interface().(ModelConfig)
+	registration := &modelRegistration{models: c.Models, byName: make(map[string]int, len(c.Models)), hash: hash}
+	for i, m := range c.Models {
+		registration.byName[m.Name] = i
+	}
+	c.registration = registration
+	q.fileLifecycle.RLock()
+	defer q.fileLifecycle.RUnlock()
 	return q.update(func() error {
 		for _, m := range c.Models {
 			if err := q.validateMachineNames(m.AllowedMachines); err != nil {
@@ -357,6 +384,12 @@ func (q *Queue) ConfigureModels(c ModelConfig) error {
 	})
 }
 func (q *Queue) model(name string) (Model, bool) {
+	if registration := q.models.registered(); registration != nil {
+		if i, ok := registration.byName[name]; ok {
+			return q.models.Models[i], true
+		}
+		return Model{}, false
+	}
 	for _, m := range q.models.Models {
 		if m.Name == name {
 			return m, true
@@ -1273,6 +1306,9 @@ func (q *Queue) retryCall(id string, requestContexts ...context.Context) error {
 func modelConfigHash(c ModelConfig) string {
 	if c.legacyHash != "" {
 		return c.legacyHash
+	}
+	if registration := c.registered(); registration != nil {
+		return registration.hash
 	}
 	models := append([]Model(nil), c.Models...)
 	sort.Slice(models, func(i, j int) bool { return models[i].Name < models[j].Name })
