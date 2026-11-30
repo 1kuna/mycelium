@@ -9,8 +9,9 @@ func (suite suite) placement(t *testing.T) {
 	t.Run("unfitting work leaves room to backfill", func(t *testing.T) {
 		f := suite.newScenarioFleet(t, smallGPU)
 		s := scenarioAccelerator()
-		s.Needs.MemoryGB = 2 * f.workers[smallGPU].TotalMemoryGB
+		s.Needs.MinDeviceMemoryGB = 2 * f.workers[smallGPU].TotalMemoryGB
 		big := f.submit(s)
+		f.advance(time.Second)
 		fit := f.submit(scenarioAccelerator())
 		f.succeed(f.start(smallGPU, fit.ID), smallGPU)
 		f.expectResult(big.ID, "queued", "", nil)
@@ -18,14 +19,16 @@ func (suite suite) placement(t *testing.T) {
 		f.succeed(f.start(largeGPU, big.ID), largeGPU)
 	})
 	t.Run("scarce accelerator remains available for constrained work", func(t *testing.T) {
-		f := suite.newScenarioFleet(t, smallGPU, largeGPU)
+		f := suite.newScenarioFleet(t, smallGPU, largeCUDA)
 		ordinary := f.submit(scenarioAccelerator())
+		// Keep the ordinary job first in FIFO order for this project.
+		f.advance(time.Second)
 		bigger := scenarioAccelerator()
-		bigger.Needs.MemoryGB = 2 * f.workers[smallGPU].TotalMemoryGB
+		bigger.Needs.MinDeviceMemoryGB = 2 * f.workers[smallGPU].TotalMemoryGB
 		constrained := f.submit(bigger)
-		a := f.start(largeGPU, constrained.ID)
+		a := f.start(largeCUDA, constrained.ID)
 		b := f.start(smallGPU, ordinary.ID)
-		f.succeed(a, largeGPU)
+		f.succeed(a, largeCUDA)
 		f.succeed(b, smallGPU)
 	})
 	t.Run("idle fleet creates no work", func(t *testing.T) {

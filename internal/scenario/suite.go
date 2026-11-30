@@ -88,6 +88,7 @@ const (
 	cpuNode    fleetRole = "cpu"
 	smallGPU   fleetRole = "small-accelerator"
 	largeGPU   fleetRole = "large-accelerator"
+	largeCUDA  fleetRole = "large-cuda"
 	unifiedGPU fleetRole = "unified-accelerator"
 	peerGPU    fleetRole = "peer-accelerator"
 )
@@ -149,6 +150,8 @@ func (f *scenarioFleet) join(role fleetRole) {
 		gpu = "cpu"
 	case largeGPU:
 		gpu, size = "xpu", 4*unit
+	case largeCUDA:
+		size = 4 * unit
 	case unifiedGPU:
 		gpu, osName, arch, layout = "metal", "darwin", "arm64", "unified"
 	}
