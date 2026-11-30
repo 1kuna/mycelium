@@ -595,12 +595,13 @@ func (q *Queue) visitDurableFileReferences(pendingOnly bool, releasing map[strin
 			}
 		}
 		if !checkpointsExpired {
-			for _, save := range j.FileCheckpoints {
-				if !j.Spec.localFiles() || verifiedFileGenerationMirror(j, save) == nil {
+			bestAttempt, _ := bestFileCheckpointAttempt(j)
+			for attempt, save := range j.FileCheckpoints {
+				if attempt == bestAttempt || !j.Spec.localFiles() || verifiedFileGenerationMirror(j, save) == nil {
 					keepFiles("checkpoint", save.Files)
 				}
 			}
-			if j.ResumeFiles != nil && (!j.Spec.localFiles() || verifiedFileGenerationMirror(j, *j.ResumeFiles) == nil) {
+			if j.ResumeFiles != nil {
 				keepFiles("resume_checkpoint", j.ResumeFiles.Files)
 			}
 		}
