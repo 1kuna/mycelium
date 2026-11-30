@@ -37,6 +37,7 @@ func retainedJobRecordFixture(t *testing.T, jobs int) (path string, files string
 			t.Fatal(err)
 		}
 		if live := q.s.Jobs[j.ID]; live != nil && !terminal(live.State) {
+			advanceHostCooldown(t, q, clock, j.ID, &m)
 			again := check(t, q, m, nil)
 			if again.Job == nil || again.Job.ID != j.ID {
 				t.Fatalf("retry not assigned: %s %s", live.State, live.Reason)
