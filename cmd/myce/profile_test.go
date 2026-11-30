@@ -20,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"mycelium/internal/authoring"
 	"mycelium/internal/myce"
 )
 
@@ -60,7 +61,7 @@ check: [true]
 			}
 			p, _, _, err := readProfile(path)
 			adapter := strings.Replace(cpuAdapterYAML("source"), "    source:", "    requirement_reasons: "+tc.value+"\n    source:", 1)
-			_, adapterErr := decodeAdapter([]byte(adapter))
+			_, adapterErr := authoring.DecodeAdapter([]byte(adapter))
 			if (err == nil) != tc.valid || (adapterErr == nil) != tc.valid {
 				t.Fatalf("profile: %v; adapter: %v", err, adapterErr)
 			}
@@ -227,7 +228,7 @@ printf '\n' >> "$notification"
 	for _, upload := range missing.Uploads {
 		t.Fatal("accepted upload retained in receipt", upload)
 	}
-	dir := filepath.Join(root, ".mycelium", "receipts", profileHash([]string{"test", missing.Key}))
+	dir := filepath.Join(root, ".mycelium", "receipts", authoring.Digest([]string{"test", missing.Key}))
 	if _, e := os.Stat(filepath.Join(dir, "source.tar")); !os.IsNotExist(e) {
 		t.Fatal("accepted upload copy retained", e)
 	}
@@ -240,7 +241,7 @@ printf '\n' >> "$notification"
 	if err != nil || recovered.JobID != r.JobID {
 		t.Fatal("duplicate submit", recovered, err)
 	}
-	receiptPath := filepath.Join(root, ".mycelium", "receipts", profileHash([]string{"test", r.Key}), "receipt.json")
+	receiptPath := filepath.Join(root, ".mycelium", "receipts", authoring.Digest([]string{"test", r.Key}), "receipt.json")
 	wait(t, ctx, func() bool {
 		var current profileReceipt
 		return readProfileJSON(receiptPath, &current) == nil && current.DeliveryStatus == "delivered"
@@ -317,7 +318,7 @@ printf '\n' >> "$notification"
 	if err != nil || !adopted.SubmissionReused || adopted.JobID != r.JobID || adopted.Nonce == r.Nonce {
 		t.Fatal("cross-root terminal adoption", adopted, err)
 	}
-	adoptedReceipt := filepath.Join(other, ".mycelium", "receipts", profileHash([]string{"test", "missing"}), "receipt.json")
+	adoptedReceipt := filepath.Join(other, ".mycelium", "receipts", authoring.Digest([]string{"test", "missing"}), "receipt.json")
 	wait(t, ctx, func() bool {
 		var saved profileReceipt
 		return readProfileJSON(adoptedReceipt, &saved) == nil && saved.DeliveryStatus == "suppressed" && saved.SubmissionReused
@@ -345,7 +346,7 @@ printf '\n' >> "$notification"
 	}
 	wait(t, ctx, func() bool {
 		var current profileReceipt
-		return readProfileJSON(filepath.Join(root, ".mycelium", "receipts", profileHash([]string{"test", unconfigured.Key}), "receipt.json"), &current) == nil && current.Status == "succeeded"
+		return readProfileJSON(filepath.Join(root, ".mycelium", "receipts", authoring.Digest([]string{"test", unconfigured.Key}), "receipt.json"), &current) == nil && current.Status == "succeeded"
 	})
 	// A result check failure must become a failed job and failed notification.
 	if err = os.WriteFile(path, []byte(strings.Replace(profile, "check: [test, -s, result]", "check: [false]", 1)), 0600); err != nil {
@@ -357,7 +358,7 @@ printf '\n' >> "$notification"
 	}
 	wait(t, ctx, func() bool {
 		var current profileReceipt
-		return readProfileJSON(filepath.Join(root, ".mycelium", "receipts", profileHash([]string{"test", failed.Key}), "receipt.json"), &current) == nil && current.DeliveryStatus == "delivered" && current.Status == "failed"
+		return readProfileJSON(filepath.Join(root, ".mycelium", "receipts", authoring.Digest([]string{"test", failed.Key}), "receipt.json"), &current) == nil && current.DeliveryStatus == "delivered" && current.Status == "failed"
 	})
 	if err = os.WriteFile(path, []byte(strings.Replace(profile, "os: "+runtime.GOOS, "os: plan9", 1)), 0600); err != nil {
 		t.Fatal(err)
@@ -508,7 +509,7 @@ check: [true]
 		t.Fatal("lost intent", receipt)
 	}
 	var saved profileReceipt
-	if err = readProfileJSON(filepath.Join(root, ".mycelium", "receipts", profileHash([]string{"test", "stable"}), "receipt.json"), &saved); err != nil || len(saved.Spec.Run.Command) == 0 {
+	if err = readProfileJSON(filepath.Join(root, ".mycelium", "receipts", authoring.Digest([]string{"test", "stable"}), "receipt.json"), &saved); err != nil || len(saved.Spec.Run.Command) == 0 {
 		t.Fatal("intent not persisted", err)
 	}
 	if _, err = os.Stat(abandoned); !os.IsNotExist(err) {
@@ -552,7 +553,7 @@ func TestProfileOSOnlyPrebuiltError(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(root, "source", "program"), data, 0700); err != nil {
 		t.Fatal(err)
 	}
-	p := executionProfile{Spec: myce.Spec{Name: "binary", Project: "test", Class: "experiment", Targets: []myce.ExecutionTarget{{OS: "linux"}}, Run: myce.RunSpec{Command: []string{"./program"}}}, Source: profileSource{Directory: "source"}, Check: []string{"true"}}
+	p := authoring.Profile{Spec: myce.Spec{Name: "binary", Project: "test", Class: "experiment", Targets: []myce.ExecutionTarget{{OS: "linux"}}, Run: myce.RunSpec{Command: []string{"./program"}}}, Source: profileSource{Directory: "source"}, Check: []string{"true"}}
 	err := runPreparedProfile(context.Background(), root, p, []byte("binary-fixture"), nil, nil, "", "", "", "", "", "", io.Discard, io.Discard)
 	if err == nil || !strings.Contains(err.Error(), "declare portable: true if this runs on any arch, or name the arch") || strings.Contains(err.Error(), root) {
 		t.Fatalf("CLI lost actionable/sanitized reason: %v", err)
@@ -563,11 +564,11 @@ func TestProfileSubmissionRejectionCause(t *testing.T) {
 	root := t.TempDir()
 	conversionWrite(t, filepath.Join(root, "source", "run.sh"), "true\n")
 	data := strings.Replace(cpuAdapterYAML("source"), "    checks: {result: [test, -s, result]}\n", "    after: {job: missing-producer, outputs: {input: result}}\n", 1)
-	a, err := decodeAdapter([]byte(data))
+	a, err := authoring.DecodeAdapter([]byte(data))
 	if err != nil {
 		t.Fatal(err)
 	}
-	p, frozen, err := adapterProfile(a, "work")
+	p, frozen, err := authoring.SelectEntry(a, "work")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -594,7 +595,7 @@ func TestProfileSubmissionRejectionCause(t *testing.T) {
 	if err := json.Unmarshal(out.Bytes(), &printed); err != nil {
 		t.Fatal(err)
 	}
-	if err := readProfileJSON(filepath.Join(root, ".mycelium", "receipts", profileHash([]string{p.Project, "rejected"}), "receipt.json"), &saved); err != nil {
+	if err := readProfileJSON(filepath.Join(root, ".mycelium", "receipts", authoring.Digest([]string{p.Project, "rejected"}), "receipt.json"), &saved); err != nil {
 		t.Fatal(err)
 	}
 	if printed.RefusalCode != "job_files_invalid" || !strings.Contains(printed.RefusalReason, want) || saved.RefusalReason != printed.RefusalReason || saved.RefusalCode != printed.RefusalCode || printed.JobID != "" {
@@ -669,7 +670,7 @@ check: [true]
 		t.Fatal(err)
 	}
 	var saved profileReceipt
-	receiptPath := filepath.Join(root, ".mycelium", "receipts", profileHash([]string{"test", "refused"}), "receipt.json")
+	receiptPath := filepath.Join(root, ".mycelium", "receipts", authoring.Digest([]string{"test", "refused"}), "receipt.json")
 	if err := readProfileJSON(receiptPath, &saved); err != nil {
 		t.Fatal(err)
 	}

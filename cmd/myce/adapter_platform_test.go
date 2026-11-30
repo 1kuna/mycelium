@@ -14,11 +14,12 @@ import (
 	"testing"
 	"time"
 
+	"mycelium/internal/authoring"
 	"mycelium/internal/myce"
 )
 
 func TestAdapterPlatformNarrowing(t *testing.T) {
-	a, err := decodeAdapter([]byte(`project: platform-test
+	a, err := authoring.DecodeAdapter([]byte(`project: platform-test
 entries:
   work:
     run: {command: [true]}
@@ -28,12 +29,12 @@ entries:
 	if err != nil {
 		t.Fatal(err)
 	}
-	p, original, err := adapterProfile(a, "work")
+	p, original, err := authoring.SelectEntry(a, "work")
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, platform := range []string{"metal", "cuda", "xpu", "cpu"} {
-		narrowed, data, err := adapterProfile(a, "work", platform)
+		narrowed, data, err := authoring.SelectEntry(a, "work", platform)
 		if err != nil || !slices.Equal(narrowed.Needs.Platform.Required, []string{platform}) || narrowed.AllowCPUFallback || bytes.Equal(original, data) {
 			t.Fatalf("%s: %+v %s %v", platform, narrowed.Needs, data, err)
 		}
@@ -44,47 +45,47 @@ entries:
 	e := a.Entries["work"]
 	e.AllowCPUFallback = false
 	a.Entries["work"] = e
-	_, _, err = adapterProfile(a, "work", "cpu")
-	var typed *entryPlatformError
+	_, _, err = authoring.SelectEntry(a, "work", "cpu")
+	var typed *authoring.PlatformError
 	if !errors.As(err, &typed) || slices.Contains(typed.Allowed, "cpu") || !slices.Contains(typed.Allowed, "metal") {
 		t.Fatalf("CPU without advanced opt-in: %v", err)
 	}
 	e.Needs.Platform = myce.Platform{Required: []string{"cuda"}}
 	a.Entries["work"] = e
-	_, _, err = adapterProfile(a, "work", "metal")
+	_, _, err = authoring.SelectEntry(a, "work", "metal")
 	if !errors.As(err, &typed) || !slices.Equal(typed.Allowed, []string{"cuda"}) {
 		t.Fatalf("required platform widened: %v", err)
 	}
-	e.Needs = defaultEntryNeeds()
+	e.Needs = authoring.DefaultNeeds()
 	e.Targets = []myce.ExecutionTarget{{OS: "linux", Arch: "amd64", Platform: "cpu"}}
 	a.Entries["work"] = e
-	cpu, _, err := adapterProfile(a, "work", "cpu")
+	cpu, _, err := authoring.SelectEntry(a, "work", "cpu")
 	if err != nil || !slices.Equal(cpu.Needs.Platform.Required, []string{"cpu"}) || !slices.Equal(cpu.Targets, e.Targets) {
 		t.Fatalf("explicit CPU entry: %+v %v", cpu, err)
 	}
-	_, _, err = adapterProfile(a, "work", "metal")
+	_, _, err = authoring.SelectEntry(a, "work", "metal")
 	if !errors.As(err, &typed) || !slices.Equal(typed.Allowed, []string{"cpu"}) {
 		t.Fatalf("CPU entry widened to GPU: %v", err)
 	}
 	e.Needs.Platform = myce.Platform{Any: true}
 	e.Targets[0].Platform = "cuda"
 	a.Entries["work"] = e
-	_, _, err = adapterProfile(a, "work", "metal")
+	_, _, err = authoring.SelectEntry(a, "work", "metal")
 	if !errors.As(err, &typed) || !slices.Equal(typed.Allowed, []string{"cuda"}) {
 		t.Fatalf("explicit target widened: %v", err)
 	}
 	// Native entries are narrowed by their complete variants, retaining the
 	// selected variant's exact OS/architecture and authored execution.
-	e = adapterEntry{Variants: []adapterVariant{}}
+	e = authoring.Entry{Variants: []authoring.Variant{}}
 	for _, platform := range []string{"cpu", "metal"} {
-		e.Variants = append(e.Variants, adapterVariant{Target: myce.ExecutionTarget{OS: "darwin", Arch: "arm64", Platform: platform}, Execution: myce.ExecutionSpec{Main: myce.ExecutionMember{Command: []string{"true"}}}, Baselines: map[string]myce.ExtensionBaseline{"extension:work": {}}})
+		e.Variants = append(e.Variants, authoring.Variant{Target: myce.ExecutionTarget{OS: "darwin", Arch: "arm64", Platform: platform}, Execution: myce.ExecutionSpec{Main: myce.ExecutionMember{Command: []string{"true"}}}, Baselines: map[string]myce.ExtensionBaseline{"extension:work": {}}})
 	}
 	a.Entries["work"] = e
-	native, _, err := adapterProfile(a, "work", "metal")
+	native, _, err := authoring.SelectEntry(a, "work", "metal")
 	if err != nil || len(native.Native.Variants) != 1 || native.Native.Variants[0].Target.Platform != "metal" || len(native.Targets) != 1 {
 		t.Fatalf("native narrowing: %+v %v", native, err)
 	}
-	_, _, err = adapterProfile(a, "work", "cuda")
+	_, _, err = authoring.SelectEntry(a, "work", "cuda")
 	if !errors.As(err, &typed) || !slices.Equal(typed.Allowed, []string{"cpu", "metal"}) {
 		t.Fatalf("native widened: %v", err)
 	}
@@ -100,13 +101,13 @@ func TestAdapterPlatformCommandBoundaries(t *testing.T) {
 		{"--entry", "work", "--adapter", path, "--platform="},
 	} {
 		err := runCommand(t.Context(), args, &bytes.Buffer{}, &bytes.Buffer{})
-		var typed *entryPlatformError
+		var typed *authoring.PlatformError
 		if !errors.As(err, &typed) || exitCode(err) != 64 || !slices.Equal(typed.Allowed, []string{"cpu"}) {
 			t.Fatalf("run refusal: %v", err)
 		}
 	}
 	err := specCommand([]string{"check", "--resolve", "--entry", "work", "--platform", "metal", path}, &bytes.Buffer{}, &bytes.Buffer{})
-	var typed *entryPlatformError
+	var typed *authoring.PlatformError
 	if !errors.As(err, &typed) || !slices.Equal(typed.Allowed, []string{"cpu"}) {
 		t.Fatalf("resolve refusal: %v", err)
 	}

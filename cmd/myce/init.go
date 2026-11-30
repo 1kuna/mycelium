@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"gopkg.in/yaml.v3"
+	"mycelium/internal/authoring"
 	"mycelium/internal/myce"
 )
 
@@ -37,7 +38,7 @@ func initCommand(args []string, out, errOut io.Writer) error {
 	if err := f.Parse(args); err != nil {
 		return err
 	}
-	if !adapterName.MatchString(*entry) {
+	if !authoring.ValidName(*entry) {
 		return errors.New("init: entry names use lowercase letters, digits, '.', '_' and '-'")
 	}
 	root, err := os.Getwd()
@@ -90,15 +91,15 @@ func initCommand(args []string, out, errOut io.Writer) error {
 		return err
 	}
 	data := buffer.Bytes()
-	a, err := decodeAdapter(data)
+	a, err := authoring.DecodeAdapter(data)
 	if err != nil {
 		return fmt.Errorf("adapter_invalid: %w", err)
 	}
-	p, _, err := adapterProfile(a, *entry)
+	p, _, err := authoring.SelectEntry(a, *entry)
 	if err != nil {
 		return fmt.Errorf("adapter_invalid: %w", err)
 	}
-	// decodeAdapter already validates output declarations, so
+	// authoring.DecodeAdapter already validates output declarations, so
 	// transport validation waits until run attaches the source file manifest.
 	validation := p.Spec
 	validation.Outputs = nil

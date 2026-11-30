@@ -1,4 +1,4 @@
-package main
+package authoring
 
 import (
 	"fmt"
@@ -8,19 +8,19 @@ import (
 	"mycelium/internal/myce"
 )
 
-// entryPlatformError preserves the allowed set for callers of run and resolve.
-type entryPlatformError struct {
+// PlatformError preserves the allowed set for callers of run and resolve.
+type PlatformError struct {
 	Platform string
 	Allowed  []string
 }
 
-func (e *entryPlatformError) Error() string {
+func (e *PlatformError) Error() string {
 	return fmt.Sprintf("entry_platform_not_allowed: platform %q is not allowed; allowed: [%s]", e.Platform, strings.Join(e.Allowed, ", "))
 }
 
 // Narrow the lowered recipe so native variants and plain commands share the
 // same boundary. Explicit targets remain constraints, including their OS/arch.
-func narrowEntryPlatform(p *executionProfile, platform string) error {
+func narrowEntryPlatform(p *Profile, platform string) error {
 	allows := func(candidate string) bool {
 		if p.Native != nil {
 			return slices.ContainsFunc(p.Native.Variants, func(v myce.ExtensionVariant) bool { return v.Target.Platform == candidate })
@@ -43,7 +43,7 @@ func narrowEntryPlatform(p *executionProfile, platform string) error {
 		}
 	}
 	if !slices.Contains(allowed, platform) {
-		return &entryPlatformError{platform, allowed}
+		return &PlatformError{platform, allowed}
 	}
 	p.Targets = slices.DeleteFunc(slices.Clone(p.Targets), func(t myce.ExecutionTarget) bool { return t.Platform != "" && t.Platform != platform })
 	if p.Native != nil {

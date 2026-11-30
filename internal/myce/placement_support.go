@@ -167,12 +167,16 @@ func (q *Queue) nativeCheckProgress(candidate *Job, m *Machine, resolving bool) 
 	return progress(reason, source, next), false, false
 }
 
+func staleInventoryHold() *Hold {
+	return withAction(newHold("unknown_observation", "inventory is missing or stale"), "queue owner", "restore fresh worker observations")
+}
+
 // Kinds whose mechanism already says exactly why and who acts. Generic
 // capacity kinds may still be refined by target coverage.
 func (q *Queue) environmentHold(j *Job, m *Machine) *Hold {
 	live := q.s.Machines[m.ID]
 	if !q.inventoryFresh(live) {
-		return withAction(newHold("unknown_observation", "inventory is missing or stale"), "queue owner", "restore fresh worker observations")
+		return staleInventoryHold()
 	}
 	if environmentReady(j, m) {
 		return nil

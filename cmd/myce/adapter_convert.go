@@ -7,7 +7,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"mycelium/internal/filestore"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -15,6 +14,8 @@ import (
 	"strings"
 
 	"gopkg.in/yaml.v3"
+	"mycelium/internal/authoring"
+	"mycelium/internal/filestore"
 	"mycelium/internal/myce"
 )
 
@@ -46,7 +47,7 @@ func adapterCommand(ctx context.Context, args []string, out, errOut io.Writer) e
 	var targets []myce.ExecutionTarget
 	f.Func("target", "explicit legacy target OS/ARCH/PLATFORM (repeatable)", func(value string) error {
 		parts := strings.Split(value, "/")
-		if len(parts) != 3 || !adapterName.MatchString(parts[0]) || !adapterName.MatchString(parts[1]) || !myce.ValidPlatform(parts[2]) {
+		if len(parts) != 3 || !authoring.ValidName(parts[0]) || !authoring.ValidName(parts[1]) || !myce.ValidPlatform(parts[2]) {
 			return errors.New("target must be exact OS/ARCH/PLATFORM")
 		}
 		t := myce.ExecutionTarget{OS: parts[0], Arch: parts[1], Platform: parts[2]}
@@ -156,7 +157,7 @@ func adapterCommand(ctx context.Context, args []string, out, errOut io.Writer) e
 	if err != nil {
 		return err
 	}
-	if _, err = decodeAdapter(data); err != nil {
+	if _, err = authoring.DecodeAdapter(data); err != nil {
 		return conversionFailure(errOut, []error{fmt.Errorf("converted adapter cannot represent these sources: %w", err)})
 	}
 	for _, line := range report {
@@ -235,14 +236,14 @@ func readConversionYAML(path string, value any) (map[string]any, error) {
 // defaults (name, class experiment, default needs, source git HEAD, no check)
 // are omitted, and non-production targets are dropped unless keepTargets.
 func convertAdapterProfile(root, path string, keepTargets bool) (string, string, map[string]any, []string, []error) {
-	var p executionProfile
+	var p authoring.Profile
 	entry, err := readConversionYAML(path, &p)
 	if err != nil {
 		return "", "", nil, nil, []error{err}
 	}
 	var problems []error
 	var notes []string
-	if !adapterName.MatchString(p.Name) {
+	if !authoring.ValidName(p.Name) {
 		problems = append(problems, errors.New("profile name must be a valid entry name; no filename-derived name is guessed"))
 	}
 	if p.Project == "" || len(p.Run.Command) == 0 || p.Run.Command[0] == "" || len(p.Check) > 0 && p.Check[0] == "" {
@@ -301,7 +302,7 @@ func convertAdapterProfile(root, path string, keepTargets bool) (string, string,
 	if p.Class == "experiment" && p.Priority == "" {
 		delete(entry, "class")
 	}
-	if _, ok := entry["needs"]; ok && reflect.DeepEqual(p.Needs, defaultEntryNeeds()) {
+	if _, ok := entry["needs"]; ok && reflect.DeepEqual(p.Needs, authoring.DefaultNeeds()) {
 		delete(entry, "needs")
 	}
 	if reflect.DeepEqual(p.Source, profileSource{Git: "HEAD"}) {
@@ -309,7 +310,7 @@ func convertAdapterProfile(root, path string, keepTargets bool) (string, string,
 	} else if modes == 0 {
 		notes = append(notes, "no source -> git HEAD (adapter default)")
 	}
-	if len(p.Targets) > 0 && !keepTargets && !entryProduction(p.Spec) {
+	if len(p.Targets) > 0 && !keepTargets && !authoring.IsProduction(p.Spec) {
 		delete(entry, "targets")
 		var dropped []string
 		for _, t := range p.Targets {
@@ -321,11 +322,11 @@ func convertAdapterProfile(root, path string, keepTargets bool) (string, string,
 	if err := validateConvertedEntry(entry); err != nil {
 		problems = append(problems, err)
 	}
-	if entryProduction(p.Spec) && len(p.Targets) == 0 && !myce.WantsCommandDiscovery(p.Spec) {
-		problems = append(problems, errors.New(productionTargetsRequired))
+	if authoring.IsProduction(p.Spec) && len(p.Targets) == 0 && !myce.WantsCommandDiscovery(p.Spec) {
+		problems = append(problems, errors.New(authoring.ProductionTargetsRequired))
 	}
 	for _, target := range p.Targets {
-		if !adapterName.MatchString(target.OS) || !adapterName.MatchString(target.Arch) || !myce.ValidPlatform(target.Platform) {
+		if !authoring.ValidName(target.OS) || !authoring.ValidName(target.Arch) || !myce.ValidPlatform(target.Platform) {
 			problems = append(problems, errors.New("profile targets require exact OS/arch/platform; no targets are guessed"))
 		}
 	}
@@ -442,7 +443,7 @@ func validateConvertedEntry(entry map[string]any) error {
 	if err != nil {
 		return err
 	}
-	var converted adapterEntry
+	var converted authoring.Entry
 	d := yaml.NewDecoder(bytes.NewReader(data))
 	d.KnownFields(true)
 	if err := d.Decode(&converted); err != nil {
@@ -451,10 +452,10 @@ func validateConvertedEntry(entry map[string]any) error {
 	if _, err := converted.FoldAdvanced(); err != nil {
 		return err
 	}
-	if err := validateAdapterEntry(converted); err != nil {
+	if err := authoring.ValidateEntry(converted); err != nil {
 		return err
 	}
-	_, _, err = adapterProfile(projectAdapter{Project: "conversion", Entries: map[string]adapterEntry{"converted": converted}}, "converted")
+	_, _, err = authoring.SelectEntry(authoring.Adapter{Project: "conversion", Entries: map[string]authoring.Entry{"converted": converted}}, "converted")
 	return err
 }
 

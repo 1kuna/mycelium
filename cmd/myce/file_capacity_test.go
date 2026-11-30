@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"mycelium/internal/authoring"
 	"mycelium/internal/myce"
 )
 
@@ -75,7 +76,7 @@ targets: [{os: ` + runtime.GOOS + `, arch: ` + runtime.GOARCH + `, platform: cpu
 	if receipt.RefusalCode != "file_store_capacity" || receipt.JobID != "" || uploads != 0 {
 		t.Fatalf("preflight failed: receipt=%+v uploads=%d", receipt, uploads)
 	}
-	saved := filepath.Join(root, ".mycelium", "receipts", profileHash([]string{"test", "capacity-refusal"}), "receipt.json")
+	saved := filepath.Join(root, ".mycelium", "receipts", authoring.Digest([]string{"test", "capacity-refusal"}), "receipt.json")
 	if err := readProfileJSON(saved, &receipt); err != nil || receipt.RefusalCode != "file_store_capacity" || receipt.RefusalReason == "" {
 		t.Fatal("saved actionable refusal missing", err)
 	}

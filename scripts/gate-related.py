@@ -304,6 +304,13 @@ def select(base):
                 'TestOneCommandEnrollmentEndToEnd', 'TestEnrollmentDrainHasSeparateInstallBudget',
                 'TestInstalledServiceArgv'))
             continue
+        if path.parent == pathlib.Path('internal/authoring'):
+            packages.setdefault(pathlib.Path('internal/authoring'), set()).add('TestAdapterQuality')
+            packages.setdefault(pathlib.Path('cmd/myce'), set()).update((
+                'TestAdapterStrictSelectedEntryAndLiteralArgs', 'TestAdapterNativeRecipeBeforeResultWrapping',
+                'TestProfileRequirementReasonsResolveAndAdapterSchema', 'TestRequirementReasonsRawJobStaleInventory',
+                'TestScenarioWorker'))
+            continue
         if path.parent == pathlib.Path('internal/scenario'):
             packages.setdefault(pathlib.Path('internal/myce'), set()).add('TestScenario')
             if path.name in ('client.go', 'wire.go'):

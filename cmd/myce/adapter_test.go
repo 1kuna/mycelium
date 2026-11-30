@@ -19,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"mycelium/internal/authoring"
 	"mycelium/internal/myce"
 )
 
@@ -39,16 +40,16 @@ entries:
 
 func TestAdapterStrictSelectedEntryAndLiteralArgs(t *testing.T) {
 	data := cpuAdapterYAML("source")
-	a, err := decodeAdapter([]byte(data))
+	a, err := authoring.DecodeAdapter([]byte(data))
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, one, err := adapterProfile(a, "")
+	_, one, err := authoring.SelectEntry(a, "")
 	if err != nil {
 		t.Fatal(err)
 	}
 	a.Entries["other"] = a.Entries["work"]
-	_, two, err := adapterProfile(a, "")
+	_, two, err := authoring.SelectEntry(a, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -66,13 +67,13 @@ func TestAdapterStrictSelectedEntryAndLiteralArgs(t *testing.T) {
 		strings.Replace(data, "    checks:", "    after: {job: parent, piece: item, outputs: {input: result}}\n    checks:", 1),
 	}
 	for i, bad := range cases {
-		if _, e := decodeAdapter([]byte(bad)); e == nil {
+		if _, e := authoring.DecodeAdapter([]byte(bad)); e == nil {
 			t.Errorf("case %d accepted invalid recipe", i)
 		}
 	}
 	root := t.TempDir()
 	value := "literal ' ; $(touch should-not-exist)"
-	cmd := checkedAdapterCommand([]string{"sh", "-c", `printf '%s' "$1" > result`, "fixture"}, []string{"test", "-s", "result"})
+	cmd := authoring.CheckedCommand([]string{"sh", "-c", `printf '%s' "$1" > result`, "fixture"}, []string{"test", "-s", "result"})
 	cmd = append(cmd, value)
 	run := exec.Command(cmd[0], cmd[1:]...)
 	run.Dir = root
@@ -88,7 +89,7 @@ func TestAdapterStrictSelectedEntryAndLiteralArgs(t *testing.T) {
 	}
 	// Catching TERM must retain stdin, the failing command exit code, and
 	// the rule that checks run only after command success.
-	cmd = checkedAdapterCommand([]string{"sh", "-c", `read value; [ "$value" = input ]; exit 7`}, []string{"touch", "checked"})
+	cmd = authoring.CheckedCommand([]string{"sh", "-c", `read value; [ "$value" = input ]; exit 7`}, []string{"touch", "checked"})
 	run = exec.Command(cmd[0], cmd[1:]...)
 	run.Dir, run.Stdin = root, strings.NewReader("input\n")
 	if b, err := run.CombinedOutput(); exitCodeForTest(err) != 7 {
@@ -97,7 +98,7 @@ func TestAdapterStrictSelectedEntryAndLiteralArgs(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(root, "checked")); !os.IsNotExist(err) {
 		t.Fatal("checks ran after command failure")
 	}
-	cmd = checkedAdapterCommand([]string{"cat"}, []string{"true"})
+	cmd = authoring.CheckedCommand([]string{"cat"}, []string{"true"})
 	run = exec.Command(cmd[0], cmd[1:]...)
 	run.Stdin = strings.NewReader("input\n")
 	if b, err := run.CombinedOutput(); err != nil || string(b) != "input\n" {
@@ -383,10 +384,10 @@ func TestAdapterDevNativeColdAndWarmQualification(t *testing.T) {
 		}
 	}
 	deadline := time.Now().Add(time.Hour)
-	a := projectAdapter{Schema: 1, Project: "native-fixture", Default: "native-fixture", Entries: map[string]adapterEntry{"native-fixture": {
+	a := authoring.Adapter{Schema: 1, Project: "native-fixture", Default: "native-fixture", Entries: map[string]authoring.Entry{"native-fixture": {
 		Version: strings.Repeat("v", 64),
 		Source:  profileSource{Directory: source}, Spec: myce.Spec{Class: "deadline", Deadline: &deadline, Outputs: map[string]string{"result": "results"}},
-		Variants: []adapterVariant{{Target: myce.ExecutionTarget{OS: runtime.GOOS, Arch: runtime.GOARCH, Platform: "fake"}, Needs: myce.ResourceNeeds{MemoryGB: 0.25, HostMemoryGB: 0.25}, Execution: myce.ExecutionSpec{Main: myce.ExecutionMember{Command: []string{"sh", "{extension}/run.sh"}, Env: map[string]string{"LIBGL_ALWAYS_SOFTWARE": "1", "EGL_PLATFORM": "surfaceless"}}}, Checks: adapterChecks{Result: []string{"test", "-s", "result"}, Qualification: []string{"sh", "{extension}/check.sh"}}, Baselines: map[string]myce.ExtensionBaseline{"extension:native-fixture": {Input: "input", Output: "native", Measure: "exact", Native: "fixture shell copy", Variation: "exact deterministic bytes"}}}},
+		Variants: []authoring.Variant{{Target: myce.ExecutionTarget{OS: runtime.GOOS, Arch: runtime.GOARCH, Platform: "fake"}, Needs: myce.ResourceNeeds{MemoryGB: 0.25, HostMemoryGB: 0.25}, Execution: myce.ExecutionSpec{Main: myce.ExecutionMember{Command: []string{"sh", "{extension}/run.sh"}, Env: map[string]string{"LIBGL_ALWAYS_SOFTWARE": "1", "EGL_PLATFORM": "surfaceless"}}}, Checks: authoring.Checks{Result: []string{"test", "-s", "result"}, Qualification: []string{"sh", "{extension}/check.sh"}}, Baselines: map[string]myce.ExtensionBaseline{"extension:native-fixture": {Input: "input", Output: "native", Measure: "exact", Native: "fixture shell copy", Variation: "exact deterministic bytes"}}}},
 	}}}
 	data, err := yaml.Marshal(a)
 	if err != nil {
@@ -504,7 +505,7 @@ func TestAdapterComposedMemoryIdentity(t *testing.T) {
 	}
 	server := httptest.NewServer(http.HandlerFunc(refuseProfilePreparation))
 	defer server.Close()
-	base := executionProfile{Adapter: true, Source: profileSource{Directory: source}, Spec: myce.Spec{Name: "composed", Project: "fixture", Class: "test", Needs: myce.ResourceNeeds{CPUCores: 1, Memory: "auto", Platform: myce.Platform{Required: []string{"cpu"}}}, Targets: []myce.ExecutionTarget{{OS: runtime.GOOS, Arch: runtime.GOARCH, Platform: "cpu"}}}}
+	base := authoring.Profile{Adapter: true, Source: profileSource{Directory: source}, Spec: myce.Spec{Name: "composed", Project: "fixture", Class: "test", Needs: myce.ResourceNeeds{CPUCores: 1, Memory: "auto", Platform: myce.Platform{Required: []string{"cpu"}}}, Targets: []myce.ExecutionTarget{{OS: runtime.GOOS, Arch: runtime.GOARCH, Platform: "cpu"}}}}
 	var previous string
 	for i, member := range []myce.ExecutionMember{{Command: []string{"echo", "first"}}, {Command: []string{"echo", "second"}}, {Command: []string{"echo", "second"}, Env: map[string]string{"MODE": "other"}}} {
 		p := base
@@ -526,9 +527,9 @@ func TestAdapterComposedMemoryIdentity(t *testing.T) {
 }
 
 func TestAdapterNativeRecipeBeforeResultWrapping(t *testing.T) {
-	e := adapterEntry{Spec: myce.Spec{Run: myce.RunSpec{Command: []string{"echo", "work"}}, Needs: myce.ResourceNeeds{MemoryGB: 1, Platform: myce.Platform{Required: []string{"cuda"}}}, Targets: []myce.ExecutionTarget{{OS: "linux", Arch: "amd64", Platform: "cuda"}}}, Checks: adapterChecks{Result: []string{"true"}, Qualification: []string{"echo", "qualification"}}, Baselines: map[string]myce.ExtensionBaseline{"extension:work": {}}}
-	lower := func(entry adapterEntry) (executionProfile, error) {
-		p, _, err := adapterProfile(projectAdapter{Project: "fixture", Default: "work", Entries: map[string]adapterEntry{"work": entry}}, "")
+	e := authoring.Entry{Spec: myce.Spec{Run: myce.RunSpec{Command: []string{"echo", "work"}}, Needs: myce.ResourceNeeds{MemoryGB: 1, Platform: myce.Platform{Required: []string{"cuda"}}}, Targets: []myce.ExecutionTarget{{OS: "linux", Arch: "amd64", Platform: "cuda"}}}, Checks: authoring.Checks{Result: []string{"true"}, Qualification: []string{"echo", "qualification"}}, Baselines: map[string]myce.ExtensionBaseline{"extension:work": {}}}
+	lower := func(entry authoring.Entry) (authoring.Profile, error) {
+		p, _, err := authoring.SelectEntry(authoring.Adapter{Project: "fixture", Default: "work", Entries: map[string]authoring.Entry{"work": entry}}, "")
 		return p, err
 	}
 	e.Needs.GPU = &myce.GPUSelection{Devices: []string{"0"}}
@@ -536,14 +537,14 @@ func TestAdapterNativeRecipeBeforeResultWrapping(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if advice := p.placementAdvisories(); len(advice) != 1 || !strings.HasPrefix(advice[0], "Device pin") {
+	if advice := p.PlacementAdvisories(); len(advice) != 1 || !strings.HasPrefix(advice[0], "Device pin") {
 		t.Fatal("lowered native device pin bypassed advice", advice)
 	}
 	if got := p.Native.Variants[0].Needs.GPU.Devices; len(got) != 1 || got[0] != "0" {
 		t.Fatal("advice changed native device restriction", got)
 	}
 	p.RequirementReasons = map[string]string{"device": "architecture: diagnostic requires this physical device"}
-	if advice := p.placementAdvisories(); len(advice) != 0 {
+	if advice := p.PlacementAdvisories(); len(advice) != 0 {
 		t.Fatal("native device exception ignored", advice)
 	}
 	conflict := e
@@ -551,13 +552,13 @@ func TestAdapterNativeRecipeBeforeResultWrapping(t *testing.T) {
 	if _, err := lower(conflict); err == nil {
 		t.Fatal("native lowering widened required platforms")
 	}
-	v := adapterEntry{Variants: []adapterVariant{{Target: e.Targets[0], Needs: myce.ResourceNeeds{MemoryGB: 1}, Checks: e.Checks, Baselines: e.Baselines}}}
+	v := authoring.Entry{Variants: []authoring.Variant{{Target: e.Targets[0], Needs: myce.ResourceNeeds{MemoryGB: 1}, Checks: e.Checks, Baselines: e.Baselines}}}
 	if _, err := lower(v); err == nil {
 		t.Fatal("result check manufactured a missing native main command")
 	}
 	v.Spec.After = &myce.PieceDependency{Job: "parent", Piece: "piece"}
 	v.Variants[0].Execution.Main.Command = []string{"echo", "work"}
-	if err := validateAdapterEntry(v); err == nil {
+	if err := authoring.ValidateEntry(v); err == nil {
 		t.Fatal("variant result check bypassed after restriction")
 	}
 	v.Spec.After = nil

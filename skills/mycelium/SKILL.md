@@ -70,8 +70,8 @@ A job runs on every machine its `needs`, environment and targets allow.
 For an inline command, put Mycelium flags before `--` and command arguments
 after it. `myce run --detach -- COMMAND` prints the job ID for `myce wait`.
 
-The submitter packages only the source selected by the adapter entry or
-compatibility profile. Before submitting, check where it can run:
+The submitter resolves the selected adapter entry or compatibility profile
+into a job spec and packages its source. Before submitting, check where it can run:
 
 ```sh
 myce portability --adapter .mycelium/adapter.yaml --entry NAME

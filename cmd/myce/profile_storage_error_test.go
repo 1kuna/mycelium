@@ -16,6 +16,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"mycelium/internal/authoring"
 )
 
 type storageRetryReport func([]byte)
@@ -38,11 +40,11 @@ func TestProfileStorageFailureCause(t *testing.T) {
 					if err := os.WriteFile(filepath.Join(source, "run.sh"), []byte("true"), 0600); err != nil {
 						t.Fatal(err)
 					}
-					a, err := decodeAdapter([]byte(cpuAdapterYAML("source")))
+					a, err := authoring.DecodeAdapter([]byte(cpuAdapterYAML("source")))
 					if err != nil {
 						t.Fatal(err)
 					}
-					p, _, err := adapterProfile(a, "work")
+					p, _, err := authoring.SelectEntry(a, "work")
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -175,7 +177,7 @@ func TestProfileStorageFailureCause(t *testing.T) {
 					if e := json.Unmarshal(out.Bytes(), &receipt); e != nil {
 						t.Fatal(e)
 					}
-					saved := filepath.Join(root, ".mycelium", "receipts", profileHash([]string{p.Project, "storage-cause"}), "receipt.json")
+					saved := filepath.Join(root, ".mycelium", "receipts", authoring.Digest([]string{p.Project, "storage-cause"}), "receipt.json")
 					var retained profileReceipt
 					if e := readProfileJSON(saved, &retained); e != nil || retained.Key != receipt.Key || retained.Status != "intent" || len(retained.Uploads) == 0 {
 						t.Fatalf("intent not retained: %v", e)
@@ -200,11 +202,11 @@ func TestProfileStorageNamesAuthoredInput(t *testing.T) {
 			if err := os.WriteFile(input, []byte("fixture"), 0600); err != nil {
 				t.Fatal(err)
 			}
-			a, err := decodeAdapter([]byte(cpuAdapterYAML("source")))
+			a, err := authoring.DecodeAdapter([]byte(cpuAdapterYAML("source")))
 			if err != nil {
 				t.Fatal(err)
 			}
-			p, _, err := adapterProfile(a, "work")
+			p, _, err := authoring.SelectEntry(a, "work")
 			if err != nil {
 				t.Fatal(err)
 			}

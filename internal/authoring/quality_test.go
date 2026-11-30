@@ -1,9 +1,9 @@
-package main
+package authoring
 
 import "testing"
 
 func TestAdapterQuality(t *testing.T) {
-	a, err := decodeAdapter([]byte(`schema: 1
+	a, err := DecodeAdapter([]byte(`schema: 1
 project: fixture
 default: work
 entries:
@@ -22,7 +22,7 @@ entries:
 	if err != nil {
 		t.Fatal(err)
 	}
-	p, _, err := adapterProfile(a, "")
+	p, _, err := SelectEntry(a, "")
 	if err != nil {
 		t.Fatal(err)
 	}

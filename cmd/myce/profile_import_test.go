@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"mycelium/internal/authoring"
 	"mycelium/internal/myce"
 )
 
@@ -80,7 +81,7 @@ shared_inputs: {data: {local: dataset}}
 		t.Fatal(err)
 	}
 	endpoint := "/api/files/uploads/" + ref.SHA256
-	receiptPath := filepath.Join(root, ".mycelium", "receipts", profileHash([]string{"test", "import"}), "receipt.json")
+	receiptPath := filepath.Join(root, ".mycelium", "receipts", authoring.Digest([]string{"test", "import"}), "receipt.json")
 	var submitted, committed atomic.Int32
 	var prefixStored, resumed atomic.Bool
 

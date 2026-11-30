@@ -8,26 +8,27 @@ import (
 	"strings"
 	"testing"
 
+	"mycelium/internal/authoring"
 	"mycelium/internal/myce"
 )
 
 func TestCommandDiscoveryAdapterAndProfileAuthoring(t *testing.T) {
 	data := strings.Replace(cpuAdapterYAML("source"), fmt.Sprintf("    targets: [{os: %s, arch: %s, platform: cpu}]", runtime.GOOS, runtime.GOARCH), "    portable: true\n    environment: cpu-tools", 1)
-	a, err := decodeAdapter([]byte(data))
+	a, err := authoring.DecodeAdapter([]byte(data))
 	if err != nil {
 		t.Fatal(err)
 	}
-	p, _, err := adapterProfile(a, "work")
+	p, _, err := authoring.SelectEntry(a, "work")
 	if err != nil || len(p.Targets) != 0 || !myce.WantsCommandDiscovery(p.Spec) || p.Environment.Name != "cpu-tools" {
 		t.Fatal(p, err)
 	}
 	// #1341: omitted targets without portable: true is an ordinary entry that
 	// runs wherever it fits, not managed discovery.
-	a, err = decodeAdapter([]byte(strings.Replace(data, "    portable: true\n", "", 1)))
+	a, err = authoring.DecodeAdapter([]byte(strings.Replace(data, "    portable: true\n", "", 1)))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if p, _, err = adapterProfile(a, "work"); err != nil || len(p.Targets) != 0 || myce.WantsCommandDiscovery(p.Spec) {
+	if p, _, err = authoring.SelectEntry(a, "work"); err != nil || len(p.Targets) != 0 || myce.WantsCommandDiscovery(p.Spec) {
 		t.Fatal("omitted targets reinterpreted as discovery", p.Spec, err)
 	}
 	root := t.TempDir()

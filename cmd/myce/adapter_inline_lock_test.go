@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"mycelium/internal/authoring"
 	"mycelium/internal/myce"
 )
 
@@ -41,11 +42,11 @@ check: [test, -s, marker.txt]
 				t.Fatal(err)
 			}
 			conversionWrite(t, "adapter.yaml", out.String())
-			a, err := decodeAdapter(out.Bytes())
+			a, err := authoring.DecodeAdapter(out.Bytes())
 			if err != nil {
 				t.Fatal(err)
 			}
-			converted, _, err := adapterProfile(a, "example-test")
+			converted, _, err := authoring.SelectEntry(a, "example-test")
 			if err != nil {
 				t.Fatal(err)
 			}

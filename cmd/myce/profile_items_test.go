@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"mycelium/internal/filestore"
 	"net/http"
 	"net/http/httptest"
 	"net/http/httputil"
@@ -20,6 +19,8 @@ import (
 	"testing"
 	"time"
 
+	"mycelium/internal/authoring"
+	"mycelium/internal/filestore"
 	"mycelium/internal/myce"
 )
 
@@ -117,7 +118,7 @@ check: [test, -s, result]
 		if err != nil || j.State != "succeeded" {
 			t.Fatalf("job: %+v %v", j, err)
 		}
-		dir := filepath.Join(root, ".mycelium", "receipts", profileHash([]string{"items", r.Key}))
+		dir := filepath.Join(root, ".mycelium", "receipts", authoring.Digest([]string{"items", r.Key}))
 		wait(t, ctx, func() bool {
 			lock, e := profileLock(filepath.Join(dir, "watch.lock"))
 			if e != nil {
@@ -325,7 +326,7 @@ check: [true]
 	if err = os.WriteFile(filepath.Join(root, "file"), []byte("changed"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	frozen := filepath.Join(root, ".mycelium", "receipts", profileHash([]string{"test", r.Key}), r.Uploads["files/item"])
+	frozen := filepath.Join(root, ".mycelium", "receipts", authoring.Digest([]string{"test", r.Key}), r.Uploads["files/item"])
 	got, err := os.ReadFile(frozen)
 	if err != nil || string(got) != "original" {
 		t.Fatalf("frozen item: %q %v", got, err)

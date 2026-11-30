@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"mycelium/internal/authoring"
 	"mycelium/internal/myce"
 )
 
@@ -59,7 +60,7 @@ func TestObserverRetiresOneArmWhilePeerDelivers(t *testing.T) {
 		if err := saveProfileJSON(filepath.Join(dir, "receipt.json"), receipt); err != nil {
 			t.Fatal(err)
 		}
-		entry = filepath.Join(root, profileHash(dir)+".json")
+		entry = filepath.Join(root, authoring.Digest(dir)+".json")
 		reg := sharedProfileRegistration{Directory: dir, Observer: profileObserver{Queue: server.URL, Notify: hook},
 			Token: "private-authority", NotifyEnv: []string{"PATH=private-wake-environment"}}
 		// The peer uses the real local hook, including the normal PATH for cat.

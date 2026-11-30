@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"mycelium/internal/authoring"
 	"mycelium/internal/myce"
 )
 
@@ -81,18 +82,18 @@ func TestAdapterConvertFixturesResolveOnDev(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			a, err := decodeAdapter(out.Bytes())
+			a, err := authoring.DecodeAdapter(out.Bytes())
 			if err != nil {
 				t.Fatal(err)
 			}
-			converted, _, err := adapterProfile(a, "")
+			converted, _, err := authoring.SelectEntry(a, "")
 			if err != nil {
 				t.Fatal(err)
 			}
-			if entryProduction(legacy.Spec) != (len(converted.Targets) > 0) {
+			if authoring.IsProduction(legacy.Spec) != (len(converted.Targets) > 0) {
 				t.Fatalf("targets: production must keep them, others drop them: %+v", converted.Targets)
 			}
-			if !entryProduction(legacy.Spec) {
+			if !authoring.IsProduction(legacy.Spec) {
 				legacy.Targets = nil
 			}
 			// The adapter reader defaults a missing source to git HEAD.

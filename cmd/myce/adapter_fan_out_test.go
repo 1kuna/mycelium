@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"mycelium/internal/authoring"
 	"mycelium/internal/myce"
 )
 
@@ -49,11 +50,11 @@ func TestAdapterFanOutSharingOptIn(t *testing.T) {
 	var defaultSpec []byte
 	for _, policy := range []string{"", "share_xpu: false, ", "share_xpu: true, "} {
 		data := strings.Replace(fanOutAdapterYAML(""), "fan_out: {", "fan_out: {"+policy, 1)
-		a, err := decodeAdapter([]byte(data))
+		a, err := authoring.DecodeAdapter([]byte(data))
 		if err != nil {
 			t.Fatal(err)
 		}
-		p, _, err := adapterProfile(a, "stage")
+		p, _, err := authoring.SelectEntry(a, "stage")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -107,7 +108,7 @@ func TestAdapterWholeParentFanOutGraph(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	frozen, err := freezeAdapterExtension(recipe, archive)
+	frozen, err := authoring.FreezeExtension(recipe, archive)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -118,11 +119,11 @@ func TestAdapterWholeParentFanOutGraph(t *testing.T) {
 
 	submitAdapter := func(parent, key string) (*myce.Job, myce.Spec) {
 		t.Helper()
-		a, err := decodeAdapter([]byte(fanOutAdapterYAML(parent)))
+		a, err := authoring.DecodeAdapter([]byte(fanOutAdapterYAML(parent)))
 		if err != nil {
 			t.Fatal(err)
 		}
-		p, data, err := adapterProfile(a, "")
+		p, data, err := authoring.SelectEntry(a, "")
 		if err != nil || !reflect.DeepEqual(p.Native, &recipe) {
 			t.Fatalf("native recipe differs from API recipe: %+v, %v", p.Native, err)
 		}
@@ -202,7 +203,7 @@ func TestAdapterWholeParentFanOutRestrictions(t *testing.T) {
 		{"result-check", strings.Replace(valid, "checks: {qualification:", "checks: {result: [true], qualification:", 1), "after/check"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if _, err := decodeAdapter([]byte(tc.yaml)); err == nil || !strings.Contains(err.Error(), tc.reason) {
+			if _, err := authoring.DecodeAdapter([]byte(tc.yaml)); err == nil || !strings.Contains(err.Error(), tc.reason) {
 				t.Fatalf("unsupported dependent fan-out accepted: %v", err)
 			}
 		})

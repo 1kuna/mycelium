@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"mycelium/internal/authoring"
 	"mycelium/internal/myce"
 )
 
@@ -35,11 +36,11 @@ entries:
 
 func TestAdapterPiecesLowering(t *testing.T) {
 	data := piecesAdapterYAML("source")
-	a, err := decodeAdapter([]byte(data))
+	a, err := authoring.DecodeAdapter([]byte(data))
 	if err != nil {
 		t.Fatal(err)
 	}
-	p, _, err := adapterProfile(a, "")
+	p, _, err := authoring.SelectEntry(a, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -55,7 +56,7 @@ func TestAdapterPiecesLowering(t *testing.T) {
 		"with fan_out":  strings.Replace(data, "    outputs:", "    fan_out: {pieces: [{key: c}]}\n    outputs:", 1),
 		"unclean dest":  strings.Replace(data, "slot.txt: slots/a.txt", "../slot.txt: slots/a.txt", 1),
 	} {
-		if _, err := decodeAdapter([]byte(bad)); err == nil {
+		if _, err := authoring.DecodeAdapter([]byte(bad)); err == nil {
 			t.Errorf("%s: accepted", name)
 		}
 	}
@@ -78,11 +79,11 @@ func TestAdapterPiecesDevResultsByKey(t *testing.T) {
 	defer d.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), devTestTimeout)
 	defer cancel()
-	a, err := decodeAdapter([]byte(piecesAdapterYAML("source")))
+	a, err := authoring.DecodeAdapter([]byte(piecesAdapterYAML("source")))
 	if err != nil {
 		t.Fatal(err)
 	}
-	p, data, err := adapterProfile(a, "")
+	p, data, err := authoring.SelectEntry(a, "")
 	if err != nil {
 		t.Fatal(err)
 	}

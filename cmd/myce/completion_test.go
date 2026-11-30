@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"mycelium/internal/authoring"
 	"mycelium/internal/cli"
 	"mycelium/internal/myce"
 )
@@ -228,7 +229,7 @@ func TestCompletionSameKeyProfileWaitDoesNotRearmSavedNotifier(t *testing.T) {
 	if err != nil || j.State != "succeeded" {
 		t.Fatal(j, err)
 	}
-	dir := filepath.Join(root, ".mycelium", "receipts", profileHash([]string{r.Project, r.Key}))
+	dir := filepath.Join(root, ".mycelium", "receipts", authoring.Digest([]string{r.Project, r.Key}))
 	// A saved automatic binding must not be checked, armed or inherited by --wait.
 	// The obsolete executable makes an accidental arm fail visibly.
 	if err := saveProfileJSON(filepath.Join(dir, "observer.json"), profileObserver{Queue: d.URL, Notify: filepath.Join(root, "obsolete-notifier")}); err != nil {
