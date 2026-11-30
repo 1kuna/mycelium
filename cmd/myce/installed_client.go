@@ -23,5 +23,6 @@ func (f clientFlags) client() (myce.Client, error) {
 	if token == "" {
 		token = os.Getenv("MYCE_TOKEN")
 	}
-	return runClient(*f.config, *f.joining, *f.queue, token)
+	authority := myce.ClientAuthority{Config: *f.config, Joining: *f.joining}
+	return authority.Client(*f.queue, token)
 }
