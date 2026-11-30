@@ -1,10 +1,10 @@
 package myce
 
 import (
-	"cmp"
 	"fmt"
-	"slices"
 	"time"
+
+	"mycelium/internal/planner"
 )
 
 // Values belong to physical hosts, not worker rows, devices or free capacity.
@@ -140,28 +140,15 @@ func (q *Queue) hostValues() map[string]*hostValue {
 // values leave measured completion/affinity to the existing planner.
 // Unknown inventory is never treated as an empty (cheap) vector.
 func compareHostValue(values map[string]*hostValue, a, b *Machine) (int, bool) {
-	av, bv := values[hostID(a)], values[hostID(b)]
-	al, bl := av != nil && av.lastResort, bv != nil && bv.lastResort
-	if al != bl {
-		if al {
-			return 1, true
-		}
-		return -1, true
+	av, bv := plannerHostValue(values[hostID(a)]), plannerHostValue(values[hostID(b)])
+	return planner.CompareHostValue(av, bv), av.LastResort != bv.LastResort || av.Known || bv.Known
+}
+
+func plannerHostValue(value *hostValue) planner.HostValue {
+	if value == nil {
+		return planner.HostValue{}
 	}
-	ak, bk := av != nil && av.known, bv != nil && bv.known
-	if ak != bk {
-		if ak {
-			return -1, true
-		}
-		return 1, true
-	}
-	if !ak {
-		return 0, false
-	}
-	if c := slices.Compare(av.vector, bv.vector); c != 0 {
-		return c, true
-	}
-	return cmp.Compare(av.ram, bv.ram), true
+	return planner.HostValue{LastResort: value.lastResort, Known: value.known, Scarcity: value.vector, RAMGB: value.ram}
 }
 
 // placementScan is discarded after any placement/inventory/policy mutation.

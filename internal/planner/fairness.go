@@ -18,6 +18,20 @@ type projectQueue struct {
 
 type fairQueue []*projectQueue
 
+func nextBuild(jobs []Job) string {
+	switch len(jobs) {
+	case 0:
+		return ""
+	case 1:
+		return jobs[0].ID
+	}
+	work := make([]*pending, 0, len(jobs))
+	for _, j := range jobs {
+		work = append(work, &pending{job: j})
+	}
+	return order(work).next().job.ID
+}
+
 func order(work []*pending) *fairQueue {
 	projects := make(map[projectKey][]*pending)
 	for _, w := range work {

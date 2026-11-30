@@ -188,14 +188,25 @@ func projectScarcity(machines []planner.Machine) {
 	}
 }
 
-func (q *Queue) plannerJob(j *Job, reports []*Machine, targets map[string][]*Machine, offers map[plannerRoute]plannerOffer, scan *placementScan, active map[string]int) planner.Job {
-	match := q.priorityMatch(j.Spec)
+func (q *Queue) plannerDemand(j *Job, match PriorityMatch) planner.Job {
 	tier := planner.Tier(len(q.effectivePriorityPolicy().Tiers) - 1 - match.Index)
 	pj := planner.Job{ID: j.ID, Project: j.Spec.Project, Tier: tier, QueuedAt: j.Queued,
-		Front: int(j.Front), Continuation: j.Dependency != nil, AvoidUntil: make(map[string]time.Time), Estimates: make(map[string]planner.Estimate)}
+		Front: int(j.Front), Continuation: j.Dependency != nil}
 	if j.Spec.Deadline != nil {
 		pj.Deadline = *j.Spec.Deadline
 	}
+	return pj
+}
+
+func (q *Queue) plannerBuild(j *Job) planner.Job {
+	pj := q.plannerDemand(j, q.priorityMatch(j.Spec))
+	pj.Fairness = int(decayed(q.s.FairUsage[q.fairKey(j.Spec)], q.clock.Now()) / q.weight(j.Spec.Project))
+	return pj
+}
+
+func (q *Queue) plannerJob(j *Job, reports []*Machine, targets map[string][]*Machine, offers map[plannerRoute]plannerOffer, scan *placementScan, active map[string]int) planner.Job {
+	match := q.priorityMatch(j.Spec)
+	pj := q.plannerDemand(j, match)
 	family := "cpu"
 	if j.State == "paused" || j.Pause != nil && (j.Pause.Until == nil || q.clock.Now().Before(*j.Pause.Until)) {
 		pj.Wait = planner.PausedByYou
@@ -220,6 +231,7 @@ func (q *Queue) plannerJob(j *Job, reports []*Machine, targets map[string][]*Mac
 	if pj.Wait != "" || pj.Blocker.Kind != "" || j.State != "queued" {
 		return pj
 	}
+	pj.AvoidUntil, pj.Estimates = make(map[string]time.Time), make(map[string]planner.Estimate)
 	for _, m := range reports {
 		route := j
 		var commandRetry, unavailable bool

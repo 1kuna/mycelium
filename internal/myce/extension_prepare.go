@@ -12,6 +12,8 @@ import (
 	"slices"
 	"strings"
 	"syscall"
+
+	"mycelium/internal/planner"
 )
 
 func identityHash(v any) string {
@@ -51,8 +53,8 @@ func (q *Queue) extensionPreparationPlan(m *Machine) []EnvironmentRecipe {
 	if !q.hostLaunchAllowed(m, m.Session) {
 		return nil
 	}
-	var selected *Job
-	var extension *Extension
+	var builds []planner.Job
+	extensions := make(map[string]*Extension)
 	for _, j := range q.liveJobs() {
 		if j.State != "queued" || !j.Spec.extensionJob() || !q.structuralDemandPolicy(j, m) || !q.reservationAllows(j, m) || !callerDeviceAllowed(j, m) || q.diskHeadroomReason(j, m) != "" {
 			continue
@@ -93,15 +95,16 @@ func (q *Queue) extensionPreparationPlan(m *Machine) []EnvironmentRecipe {
 			if failed {
 				continue
 			} // negative cache: new content/fingerprint permits another attempt
-			if selected == nil || q.before(j, selected, m) {
-				selected, extension = j, e
-			}
+			extensions[j.ID] = e
+			builds = append(builds, q.plannerBuild(j))
+			break
 		}
 	}
-	if extension == nil {
+	demand := planner.Place(planner.Snapshot{Builds: builds}, q.clock).Build
+	if demand == "" {
 		return nil
 	}
-	return q.extensionPreparationOffer(*extension, m, selected)
+	return q.extensionPreparationOffer(*extensions[demand], m, q.s.Jobs[demand])
 }
 
 func (q *Queue) extensionPreparationOffer(e Extension, m *Machine, demand *Job) []EnvironmentRecipe {

@@ -20,6 +20,8 @@ import (
 	"time"
 
 	"gopkg.in/yaml.v3"
+
+	"mycelium/internal/planner"
 )
 
 var errEnvironmentInputTooLarge = errors.New("environment input exceeds 1 MiB")
@@ -584,7 +586,7 @@ func (q *Queue) environmentPlan(m *Machine) []EnvironmentRecipe {
 	}
 	if !q.environmentPreparationAvailable(m) {
 		// Device work holds this target; a plain build can still go ahead.
-		return q.aheadPreparationPlan(m)
+		return q.backgroundEnvironmentPlan(m)
 	}
 	scan := q.placementScan()
 	j := q.candidate(m, nil, scan)
@@ -597,7 +599,7 @@ func (q *Queue) environmentPlan(m *Machine) []EnvironmentRecipe {
 		if plans := q.extensionPreparationPlan(m); len(plans) > 0 {
 			return plans
 		}
-		return q.aheadPreparationPlan(m)
+		return q.backgroundEnvironmentPlan(m)
 	}
 	for _, other := range q.plannerMachines() {
 		if sameTarget(other, m) || !q.environmentPreparationAvailable(other) || !q.workerIdle(other, j) || !q.placementAllowed(j, other) || !q.fits(j, other, other.FreeMemoryGB) {
@@ -613,7 +615,7 @@ func (q *Queue) environmentPlan(m *Machine) []EnvironmentRecipe {
 	if j.CommandDiscovery != nil {
 		r = commandPreparationRecipe(j, m)
 	}
-	l := q.issuePreparation(m, "environment", r.Key)
+	l := q.issuePreparationFor(m, "environment", r.Key, j)
 	r.Launch = &l
 	return []EnvironmentRecipe{r}
 }
@@ -658,14 +660,14 @@ func (q *Queue) startedEnvironmentPlan(m *Machine, l HostLaunch) []EnvironmentRe
 // checks the job's production and reservation holds and the build's core.
 // Extension setup keeps its device exclusion; locked command discovery uses
 // the same background builder and target-specific recipe identities.
-func (q *Queue) aheadPreparationPlan(m *Machine) []EnvironmentRecipe {
-	var best *Job
+func (q *Queue) backgroundEnvironmentPlan(m *Machine) []EnvironmentRecipe {
+	var builds []planner.Job
 	for _, j := range q.liveJobs() {
-		if !q.buildsAhead(j, m) || best != nil && !q.before(j, best, m) {
-			continue
+		if q.buildsAhead(j, m) {
+			builds = append(builds, q.plannerBuild(j))
 		}
-		best = j
 	}
+	best := q.s.Jobs[planner.Place(planner.Snapshot{Builds: builds}, q.clock).Build]
 	if best == nil {
 		return nil
 	}

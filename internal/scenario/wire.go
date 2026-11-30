@@ -171,7 +171,8 @@ type AttemptReport struct {
 type Reply struct {
 	Attempts        []AttemptDirective `json:"attempts"`
 	EnvironmentPlan []struct {
-		Key string `json:"key"`
+		Key    string     `json:"key"`
+		Launch HostLaunch `json:"launch"`
 	} `json:"environment_plan"`
 }
 type AttemptDirective struct {
@@ -189,6 +190,7 @@ type HostLaunch struct {
 	Attempt string `json:"attempt"`
 	Machine string `json:"machine"`
 	Session string `json:"session"`
+	Demand  string `json:"demand,omitempty"`
 }
 type Result struct {
 	Execution

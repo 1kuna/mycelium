@@ -21,6 +21,8 @@ import (
 	"time"
 
 	"gopkg.in/yaml.v3"
+
+	"mycelium/internal/planner"
 )
 
 type ModelFile struct {
@@ -543,14 +545,14 @@ func (q *Queue) planModels() {
 	for len(q.calls) > 0 {
 		var c *ModelCall
 		scan := q.placementScan()
-		candidates := map[string]*candidateSet{}
-		for _, m := range q.plannerMachines() {
+		routesByCall := make(map[string][]*Machine)
+		for _, m := range scan.machines {
 			set := q.candidates(m, scan)
-			candidates[targetKey(m)] = set
 			winner := set.pick(attempted)
 			if winner == nil || q.calls[winner.ID] == nil {
 				continue
 			}
+			routesByCall[winner.ID] = append(routesByCall[winner.ID], m)
 			if c == nil || set.before(winner, callJob(c)) {
 				c = q.calls[winner.ID]
 			}
@@ -558,38 +560,25 @@ func (q *Queue) planModels() {
 		if c == nil {
 			break
 		}
-		machines := []*Machine{}
-		for _, m := range q.plannerMachines() {
-			if winner := candidates[targetKey(m)].pick(attempted); winner != nil && winner.ID == c.ID {
-				machines = append(machines, m)
-			}
-		}
-		attempted[c.ID] = true
 		model, ok := q.model(c.Model)
 		if !ok {
 			c.Error = "unknown model"
+			attempted[c.ID] = true
 			continue
 		}
 		// Compare every compatible placement before mutating any victim. A free
 		// load beats interrupting a ready engine's call or another worker's build.
-		sort.SliceStable(machines, func(i, j int) bool {
-			if a, b := q.modelReadiness(c.Model, machines[i]), q.modelReadiness(c.Model, machines[j]); a != b {
-				return a < b
-			}
-			a, b := q.loadSeconds(c.Model, machines[i]), q.loadSeconds(c.Model, machines[j])
-			if a != b {
-				return a < b
-			}
-			return machines[i].ID < machines[j].ID
-		})
-		var best *placementPlan
-		for _, m := range machines {
+		demand := callJob(c)
+		plans := make(map[string]*placementPlan)
+		var routes []planner.EngineRoute
+		for _, m := range routesByCall[c.ID] {
+			target := targetKey(m)
 			var p *placementPlan
 			s := q.s.ModelSlots[targetSlotKey(m, c.Model)]
 			if q.s.FleetUpgrade != nil && q.s.FleetUpgrade.State == "running" && (s == nil || !slotReservesMemory(s)) {
-				demand := callJob(c)
-				demand.Spec.Needs.MemoryGB, demand.Spec.Needs.HostMemoryGB = model.MemoryGB, model.HostMemoryGB
-				if !q.fleetProbeBackfillAllows(demand, m, scan) {
+				probe := *demand
+				probe.Spec.Needs.MemoryGB, probe.Spec.Needs.HostMemoryGB = model.MemoryGB, model.HostMemoryGB
+				if !q.fleetProbeBackfillAllows(&probe, m, scan) {
 					continue
 				}
 			}
@@ -601,21 +590,24 @@ func (q *Queue) planModels() {
 			case s != nil && s.State == "loading":
 				p = &placementPlan{machine: m}
 			case s == nil || s.State == "failed" && s.RetryAt != nil && !now.Before(*s.RetryAt):
-				p = q.roomPlan(callJob(c), m, false)
+				p = q.roomPlan(demand, m, false)
 			}
-			if p != nil && !q.addDeviceTierStops(p, callJob(c)) {
-				p = nil
+			if p == nil || !q.addDeviceTierStops(p, demand) {
+				continue
 			}
-			if p != nil && q.completionPlanBetter(callJob(c), p, best, scan) {
-				best = p
-			}
+			plans[target] = p
+			routes = append(routes, planner.EngineRoute{ID: target, Machine: m.ID, Host: plannerHostValue(q.placementValues(scan)[hostID(m)]),
+				RecheckRAM: p.poolRecheck, Stops: p.stops, Disruptions: p.cost,
+				Readiness: q.modelReadiness(c.Model, m), TransferSeconds: q.loadSeconds(c.Model, m)})
 		}
+		attempted[c.ID] = true
+		best := plans[planner.Place(planner.Snapshot{Engines: routes}, q.clock).Engine]
 		if best == nil {
 			continue
 		}
-		q.applyPlacement(best, callJob(c))
+		q.applyPlacement(best, demand)
 		m := best.machine
-		if !q.deviceTiersSettled(m, callJob(c), true) {
+		if !q.deviceTiersSettled(m, demand, true) {
 			continue
 		}
 		s := q.s.ModelSlots[targetSlotKey(m, c.Model)]

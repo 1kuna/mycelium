@@ -52,7 +52,7 @@ func Place(s Snapshot, clock Clock) Plan {
 		}
 	}
 
-	out := Plan{Waiting: make(map[string]Reason)}
+	out := Plan{Waiting: make(map[string]Reason), Engine: chooseEngine(s.Engines), Build: nextBuild(s.Builds)}
 	p.demand = make([]int, len(p.rooms))
 	var work []*pending
 	for _, j := range s.Jobs {
