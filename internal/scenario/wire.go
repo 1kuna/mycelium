@@ -65,9 +65,10 @@ type Job struct {
 		Machine          string `json:"machine"`
 		ReleaseConfirmed bool   `json:"release_confirmed"`
 	} `json:"copies"`
-	ResumeFiles *FileCheckpoint `json:"resume_files"`
-	OutputRefs  FileManifest    `json:"output_refs"`
-	Dependency  *struct {
+	ResumeFiles  *FileCheckpoint `json:"resume_files"`
+	OutputRefs   FileManifest    `json:"output_refs"`
+	FilesExpired bool            `json:"files_expired"`
+	Dependency   *struct {
 		Execution Execution    `json:"execution"`
 		Files     FileManifest `json:"files"`
 	} `json:"dependency"`

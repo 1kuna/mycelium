@@ -16,7 +16,7 @@ import (
 // callback has verified the digest and committed publication. Our older wrapper
 // returns no offset for an existing blob/session; that case uses ordinary tus
 // reconciliation. Never infer accepted bytes from a local body/socket write.
-func (c Client) uploadOutputFile(ctx context.Context, path string, ref FileRef) (result error) {
+func (c Client) uploadOutputFile(ctx context.Context, path string, ref FileRef) error {
 	if ref.SizeBytes > fileUploadChunkSize {
 		return c.UploadFile(ctx, path, ref)
 	}
@@ -28,8 +28,15 @@ func (c Client) uploadOutputFile(ctx context.Context, path string, ref FileRef) 
 		return err
 	}
 	defer f.Close()
+	return c.uploadOutputFileReader(ctx, f, ref)
+}
+
+func (c Client) uploadOutputFileReader(ctx context.Context, f io.ReadSeeker, ref FileRef) error {
+	if ref.SizeBytes > fileUploadChunkSize {
+		return c.uploadFileReader(ctx, f, ref, "")
+	}
 	source := &uploadSource{ctx: ctx, reader: f, digest: sha256.New(), expected: ref.SizeBytes}
-	if err = source.start(0); err != nil {
+	if err := source.start(0); err != nil {
 		return err
 	}
 	c.uploadTiming = &uploadTiming{}

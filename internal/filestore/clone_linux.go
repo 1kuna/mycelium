@@ -1,0 +1,16 @@
+package filestore
+
+import (
+	"errors"
+	"os"
+
+	"golang.org/x/sys/unix"
+)
+
+func cloneFrom(root *os.Root, name string, src *os.File) error {
+	f, err := root.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		return err
+	}
+	return errors.Join(unix.IoctlFileClone(int(f.Fd()), int(src.Fd())), f.Close())
+}

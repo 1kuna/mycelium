@@ -1,0 +1,105 @@
+package scenario
+
+import (
+	"bytes"
+	"encoding/base64"
+	"net/http"
+	"net/url"
+	"path/filepath"
+	"strconv"
+	"testing"
+	"time"
+)
+
+func (suite suite) files(t *testing.T) {
+	t.Run("upload resumes at durable offset after queue restart", func(t *testing.T) {
+		f := suite.newScenarioFleet(t)
+		data := []byte("resumable input")
+		ref := fileRef(data)
+		response, err := f.client.request(f.ctx, http.MethodPost, uploadPath, nil, map[string]string{
+			"Tus-Resumable":   "1.0.0",
+			"Upload-Length":   strconv.Itoa(len(data)),
+			"Upload-Metadata": "sha256 " + base64.StdEncoding.EncodeToString([]byte(ref.SHA256)),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		location, err := url.Parse(response.Header.Get("Location"))
+		response.Body.Close()
+		if response.StatusCode != http.StatusCreated || err != nil || location.Path == "" {
+			t.Fatalf("create upload: HTTP %d, location %v (%v)", response.StatusCode, location, err)
+		}
+		const split = 5
+		patch := func(offset int, chunk []byte) {
+			t.Helper()
+			response, err := f.client.request(f.ctx, http.MethodPatch, location.RequestURI(), bytes.NewReader(chunk), map[string]string{
+				"Tus-Resumable": "1.0.0", "Upload-Offset": strconv.Itoa(offset), "Content-Type": "application/offset+octet-stream",
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer response.Body.Close()
+			if response.StatusCode != http.StatusNoContent || response.Header.Get("Upload-Offset") != strconv.Itoa(offset+len(chunk)) {
+				t.Fatalf("write at %d: HTTP %d, offset %q", offset, response.StatusCode, response.Header.Get("Upload-Offset"))
+			}
+		}
+		patch(0, data[:split])
+		f.restart()
+		response, err = f.client.request(f.ctx, http.MethodHead, location.RequestURI(), nil, map[string]string{"Tus-Resumable": "1.0.0"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		response.Body.Close()
+		if response.StatusCode != http.StatusOK || response.Header.Get("Upload-Offset") != strconv.Itoa(split) {
+			t.Fatalf("resume upload: HTTP %d, offset %q", response.StatusCode, response.Header.Get("Upload-Offset"))
+		}
+		patch(split, data[split:])
+		if err := f.client.DownloadFile(f.ctx, ref, filepath.Join(t.TempDir(), "input")); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	t.Run("finished files stay available for three days", func(t *testing.T) {
+		f := suite.newScenarioFleet(t, cpuNode)
+		j := f.start(cpuNode, f.submit(scenarioJob()).ID)
+		files := map[string]string{"result.txt": "retained result"}
+		f.finish(j, files)
+		f.advance(72*time.Hour - time.Second)
+		f.expectResult(j.ID, "succeeded", cpuNode, files)
+		if f.expect(j.ID, "succeeded", cpuNode).FilesExpired {
+			t.Fatal("finished files expired before three days")
+		}
+		f.advance(time.Second)
+		if !f.expect(j.ID, "succeeded", cpuNode).FilesExpired {
+			t.Fatal("finished files did not expire at three days")
+		}
+		f.restart()
+		if !f.expect(j.ID, "succeeded", cpuNode).FilesExpired {
+			t.Fatal("restart lost the expiry decision")
+		}
+	})
+
+	t.Run("restart preserves the latest immutable generation and fences the former worker", func(t *testing.T) {
+		f := suite.newScenarioFleet(t, smallGPU)
+		s := scenarioAccelerator()
+		s.Advanced = &Advanced{Resumable: true, CheckpointPolicy: "local_files"}
+		a := f.start(smallGPU, f.submit(s).ID)
+		const data = "accepted progress"
+		f.checkpoint(a, 1, "previous progress")
+		ref := f.checkpoint(a, 2, data)
+		conflict, _ := f.checkpointPublication(a, 2, "different bytes")
+		f.expectRefusal(f.client.Call(f.ctx, http.MethodPost, "/api/files/checkpoint", conflict, nil), http.StatusBadRequest)
+		older, _ := f.checkpointPublication(a, 1, "previous progress")
+		f.expectRefusal(f.client.Call(f.ctx, http.MethodPost, "/api/files/checkpoint", older, nil), http.StatusConflict)
+		f.join(peerGPU)
+		f.leave(smallGPU, true)
+		f.stop(a, smallGPU)
+		f.call("/api/workers/complete", scenarioResult(a), nil)
+		f.restart()
+		b := f.resume(peerGPU, a.ID, 2, ref, data)
+		stale, _ := f.checkpointPublication(a, 3, "late save")
+		f.expectRefusal(f.client.Call(f.ctx, http.MethodPost, "/api/files/checkpoint", stale, nil), http.StatusConflict)
+		f.expectRefusal(f.client.downloadCheckpoint(f.ctx, a, ref, filepath.Join(t.TempDir(), "stale")), http.StatusConflict)
+		f.succeed(b, peerGPU)
+	})
+}

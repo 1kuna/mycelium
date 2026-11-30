@@ -159,7 +159,27 @@ func (c Client) upload(ctx context.Context, data []byte, purpose string) (FileRe
 }
 
 func (c Client) DownloadFile(ctx context.Context, ref FileRef, dest string) error {
-	resp, err := c.request(ctx, http.MethodGet, "/api/files/blobs/"+ref.SHA256, nil, nil)
+	return c.downloadFile(ctx, "/api/files/blobs/"+ref.SHA256, ref, dest, nil)
+}
+
+func (c Client) downloadCheckpoint(ctx context.Context, j *Job, ref FileRef, dest string) error {
+	owner, err := json.Marshal(fileAttempt{Execution{ID: j.ID, Attempt: j.Attempt}, j.Machine, j.Session})
+	if err != nil {
+		return err
+	}
+	return c.downloadFile(ctx, "/api/files/checkpoint/resume/"+ref.SHA256, ref, dest, map[string]string{
+		"X-Myce-File-Attempt": string(owner),
+	})
+}
+
+type fileAttempt struct {
+	Execution
+	Machine string `json:"machine"`
+	Session string `json:"session"`
+}
+
+func (c Client) downloadFile(ctx context.Context, path string, ref FileRef, dest string, headers map[string]string) error {
+	resp, err := c.request(ctx, http.MethodGet, path, nil, headers)
 	if err != nil {
 		return err
 	}
