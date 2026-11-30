@@ -28,7 +28,7 @@ func TestCopyLifecycleTimesSurviveReleaseRetryAndRestart(t *testing.T) {
 	stoppedAt := clock.Now()
 	demand := submit(t, q, sharedSpec("production", 1))
 	requireState(t, q, run.ID, "stopping")
-	clock.Advance(q.gpuStopGrace() + time.Second)
+	clock.Advance(job(t, q, run.ID).StopAt.Sub(clock.Now()) + time.Second)
 	machineCheck(t, q, m, run)
 	stale := result(run, false)
 	stale.ReleaseOnly, stale.Session = true, "stale-session"

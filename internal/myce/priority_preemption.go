@@ -1,7 +1,6 @@
 package myce
 
 import (
-	"errors"
 	"slices"
 	"time"
 )
@@ -112,9 +111,6 @@ type PriorityPreemption struct {
 const defaultPreemptionGrace = 10 * time.Second
 
 func (q *Queue) preemptionGrace() time.Duration {
-	if q.productionGrace > 0 {
-		return q.productionGrace
-	}
 	return defaultPreemptionGrace
 }
 
@@ -128,13 +124,6 @@ func acceleratorStopGrace(d time.Duration) time.Duration {
 		return defaultGPUStopGrace
 	}
 	return min(d, maxGPUStopGrace)
-}
-
-func (q *Queue) gpuStopGrace() time.Duration {
-	return min(q.preemptionGrace(), maxGPUStopGrace)
-}
-func gracefulGPUStop(j *Job) bool {
-	return !j.Spec.Needs.cpuOnly() && !cancelled(j)
 }
 
 func priorityStop(j *Job) *PriorityPreemption {
@@ -191,7 +180,9 @@ func (q *Queue) stopBatchFor(j *Job, demand *Job) {
 		return
 	}
 	if cancelled(j) {
-		q.stopFor(j, demand.Spec.Priority, "job")
+		if j.State == "stopping" {
+			boundStop(&j.StopAt, q.clock.Now().Add(q.moveGrace(j, movePreemption)))
+		}
 		return
 	}
 	if j.State == "running" {
@@ -206,7 +197,7 @@ func (q *Queue) stopBatchFor(j *Job, demand *Job) {
 		j.PreemptionCount++
 		q.recordProductionBackoff(j, allocationMachine(q.s.Machines[j.Machine], j.AllocatedDevices), demand)
 	}
-	q.stopFor(j, demand.Spec.Priority, "job")
+	q.stopForDemand(j, movePreemption, demand.Spec.Priority, "making room for "+demand.Spec.Priority+" job")
 }
 
 // The same enumeration as host maintenance supplies every stop adapter. Native
@@ -350,42 +341,12 @@ func (q *Queue) preparationShared(m *Machine, demand *Job, l *HostLaunch) bool {
 	return l.Kind == "environment" && l.PreparationMemoryGB == 0 && l.Key == key
 }
 
-func (q *Queue) SetProductionGrace(d time.Duration) error {
-	return q.SetPreemptionGrace(d)
-}
-func (q *Queue) SetPreemptionGrace(d time.Duration) error {
-	if d <= 0 {
-		return errors.New("preemption grace must be positive")
+func (q *Queue) stopForDemand(j *Job, reason MoveReason, priority, detail string) {
+	if j.State != "running" {
+		return
 	}
-	q.mu.Lock()
-	q.productionGrace = d
-	q.republishReads()
-	q.mu.Unlock()
-	return nil
-}
-func (q *Queue) stopFor(j *Job, priority, kind string) {
 	q.touchJob(j.ID)
 	j.PriorityPolicy = q.priorityMatch(j.Spec)
-	if j.State == "running" {
-		q.s.Preemptions = append(q.s.Preemptions, Preemption{At: q.clock.Now(), Job: j.ID, Project: j.Spec.Project, For: priority})
-	}
-	q.stop(j, "making room for "+priority+" "+kind)
-	if j.State == "stopping" {
-		grace := q.preemptionGrace()
-		if priority == "deadline" {
-			grace = StopGrace
-		}
-		if gracefulGPUStop(j) {
-			grace = q.gpuStopGrace()
-		} else if !j.Spec.Resumable {
-			grace = 0
-		}
-		t := q.clock.Now().Add(grace)
-		if j.StopAt == nil || t.Before(*j.StopAt) {
-			j.StopAt = &t
-			if !cancelled(j) {
-				j.Reason = "making room for " + priority + " " + kind
-			}
-		}
-	}
+	q.s.Preemptions = append(q.s.Preemptions, Preemption{At: q.clock.Now(), Job: j.ID, Project: j.Spec.Project, For: priority})
+	q.requestMove(j, reason, detail)
 }

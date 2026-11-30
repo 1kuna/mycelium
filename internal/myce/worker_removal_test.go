@@ -32,8 +32,12 @@ func TestPermanentWorkerLeave(t *testing.T) {
 			if req.Now {
 				wantState = "stopping"
 			}
-			if state := job(t, q, attempt.ID).State; state != wantState {
-				t.Fatalf("after %s job is %s, want %s", mode, state, wantState)
+			wantMove := MoveReason("")
+			if req.Now {
+				wantMove = moveLeave
+			}
+			if got := job(t, q, attempt.ID); got.State != wantState || attemptMove(got) != wantMove {
+				t.Fatalf("after %s job is %s move %q, want %s move %q", mode, got.State, attemptMove(got), wantState, wantMove)
 			}
 			if reply := machineCheck(t, q, m, attempt); !reply.Leave {
 				t.Fatal("worker did not enter leave")

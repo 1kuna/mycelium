@@ -12,7 +12,7 @@ import (
 
 // MY-55 supersedes #1591's bounded checkpoint stops for ordinary updates.
 // Persisted deadlines from the adjacent release are read, but never delivered.
-func TestFleetUpgradeNormalNaturalFallback(t *testing.T) {
+func TestFleetUpgradeDefersUnadoptableBatch(t *testing.T) {
 	for _, kind := range []string{"resumable", "non-resumable", "production", "wrong-attempt", "wrong-session", "unready"} {
 		t.Run(kind, func(t *testing.T) {
 			q, c, workers := fleetFixture(t, "q", "a")
@@ -41,15 +41,10 @@ func TestFleetUpgradeNormalNaturalFallback(t *testing.T) {
 			}
 			fleetTick(t, q)
 			h := q.s.FleetUpgrade.Hosts[0]
-			// A production blocker can wait before acquiring the host drain.
-			if kind != "production" {
-				h = q.fleetActiveHost()
-				if h == nil {
-					t.Fatal("no active drain")
-				}
-				h.PlannedStops = []FleetPlannedStop{{StopAfter: c.Now().Add(-time.Hour)}}
+			if h.Phase != "deferred" || h.Outcome != FleetHostDeferred || h.Owned || q.maintenanceBlocked(h.Host) {
+				t.Fatalf("worker replacement waited on a running batch: %+v", h)
 			}
-			// Real SQLite reopen preserves the fallback policy across a queue restart.
+			// Reopen SQLite to confirm the deferral and untouched attempt persist.
 			var path string
 			if err := q.db.QueryRow("SELECT file FROM pragma_database_list WHERE name='main'").Scan(&path); err != nil {
 				t.Fatal(err)
@@ -83,16 +78,13 @@ func TestFleetUpgradeNormalNaturalFallback(t *testing.T) {
 			}
 			status, _ := json.Marshal(q.fleetUpgradeStatus())
 			fallback := h.TakeoverWait
-			if fallback == "" || !strings.Contains(string(status), "waiting") {
+			if fallback == "" || !strings.Contains(string(status), "worker replacement deferred") {
 				t.Fatalf("missing visible fallback reason: %s", status)
 			}
 			finish(t, q, run, true)
 			fleetRefresh(t, q, c)
-			if h.Phase != "worker_update" {
-				t.Fatalf("natural completion did not permit update: %+v", h)
-			}
-			if h.TakeoverWait != fallback {
-				t.Fatalf("update lost earlier wait evidence: %+v", h)
+			if h.Phase != "deferred" || h.TakeoverWait != fallback {
+				t.Fatalf("completion changed the earlier deferral: %+v", h)
 			}
 		})
 	}
@@ -246,12 +238,12 @@ func TestFleetUpgradeReadinessRecheck(t *testing.T) {
 			a := &attemptSupervisor{job: *run, custodian: g}
 			actors := map[attemptKey]*attemptSupervisor{jobKey(*run): a}
 			q.s.Machines[m.ID].Fleet.Adoption = workerAdoptionProof(actors, c.Now(), time.Second)
-			if _, err := q.StartFleetUpgrade(FleetUpgradeRequest{}); err != nil {
+			if _, err := q.StartFleetUpgrade(FleetUpgradeRequest{Host: m.HostID}); err != nil {
 				t.Fatal(err)
 			}
 			fleetTick(t, q)
-			h := q.fleetActiveHost()
-			if h == nil || h.Takeover || h.Phase != "draining" || !strings.Contains(h.Wait, "readiness or release") {
+			h := q.s.FleetUpgrade.Hosts[0]
+			if h.Takeover || h.Phase != "deferred" || !strings.Contains(h.Wait, "readiness or release") {
 				t.Fatalf("unproved custody authorized swap: %+v", h)
 			}
 			c.Advance(time.Second)
@@ -261,7 +253,7 @@ func TestFleetUpgradeReadinessRecheck(t *testing.T) {
 				g.last.At = c.Now()
 				q.s.Machines[m.ID].Fleet.Adoption = workerAdoptionProof(actors, c.Now(), time.Second)
 				fleetRefresh(t, q, c)
-				if h.Takeover || h.Phase != "draining" {
+				if h.Takeover || h.Phase != "deferred" {
 					t.Fatal("fresh pending cleanup authorized swap", h)
 				}
 				finish(t, q, run, true)
@@ -271,9 +263,12 @@ func TestFleetUpgradeReadinessRecheck(t *testing.T) {
 			}
 			q.s.Machines[m.ID].Fleet.Adoption = workerAdoptionProof(actors, c.Now(), time.Second)
 			fleetRefresh(t, q, c)
-			// Positive release can advance the ordinary quiet-host update
-			// immediately, before another live-adoption proof is needed.
-			if h.Phase != "worker_update" || kind != "release-pending" && !h.Takeover || len(h.StopRequests) != 0 {
+			if _, err := q.StartFleetUpgrade(FleetUpgradeRequest{Host: m.HostID}); err != nil {
+				t.Fatal(err)
+			}
+			fleetRefresh(t, q, c)
+			h = q.fleetActiveHost()
+			if h == nil || h.Phase != "worker_update" || kind != "release-pending" && !h.Takeover || len(h.StopRequests) != 0 {
 				t.Fatalf("recheck failed to permit unmodified custody: %+v", h)
 			}
 			if kind != "release-pending" && job(t, q, run.ID).State != "running" {
@@ -361,8 +356,8 @@ func TestFleetUpgradeLostTakeoverProofFallsBack(t *testing.T) {
 	fleetTick(t, q)
 	c.Advance(StopGrace)
 	fleetRefresh(t, q, c)
-	if h.Takeover || !h.Owned || h.Phase != "draining" {
-		t.Fatalf("did not acquire natural fallback drain: %+v", h)
+	if h.Takeover || h.Owned || h.Phase != "deferred" {
+		t.Fatalf("lost proof did not defer worker replacement: %+v", h)
 	}
 	instruction, err := q.fleetInstruction(h.Host, m.ID, m.Session)
 	if err != nil || instruction.Operation != "" || job(t, q, run.ID).StopAt != nil {

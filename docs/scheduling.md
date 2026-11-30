@@ -429,12 +429,11 @@ losses and checkpoint progress. A successful completion wins over preemption;
 cancellation wins over both. Independent exit/OOM still fails under the shared
 outcome classifier. A deadline authorizes stopping, never assumes cleanup.
 
-Accelerator victims and resumable CPU commands get ten seconds by default.
-Non-resumable CPU victims stop immediately. Deadline demand preserves non-resumable commands and keeps the
-120-second grace for resumable commands. `queue --preemption-stop-grace`
-configures the other priority-stop interval; the legacy
-`--production-stop-grace` flag remains an alias. After two displacements, resumed
-work gets at least that interval of runtime before another priority stop. Pins
+Resumable jobs use the same move path as leave and owner pressure. The
+checkpoint grace comes from the job's save measurements when available. A
+worker publishes new local-file checkpoints after the payload exits. Deadline
+demand preserves non-resumable commands. After two displacements, resumed
+work gets a minimum run window before another priority stop. Pins
 are desired state and are restored when capacity permits. Model requests accept
 `X-Myce-Class` (or legacy `X-Myce-Priority`); conflicts are rejected. Interrupted
 OpenAI streams emit an SSE error with `type: interruption` and

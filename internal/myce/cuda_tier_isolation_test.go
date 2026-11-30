@@ -41,7 +41,7 @@ func TestSharedDeviceCUDATierIsolation(t *testing.T) {
 					t.Fatal("missing exact tenant stop directive", run.ID, reply.Attempts)
 				}
 			}
-			clock.Advance(q.gpuStopGrace() + time.Second)
+			clock.Advance(job(t, q, tenants[0].ID).StopAt.Sub(clock.Now()) + time.Second)
 			if got := assignedJob(machineCheck(t, q, m, tenants...)); got != nil {
 				t.Fatal("elapsed stop grace admitted production without release", got.ID)
 			}
@@ -129,7 +129,7 @@ func TestSharedDeviceCUDAModelLoadWaitsForTierRelease(t *testing.T) {
 				for _, run := range tenants {
 					requireState(t, q, run.ID, "stopping")
 				}
-				clock.Advance(q.gpuStopGrace() + time.Second)
+				clock.Advance(job(t, q, tenants[0].ID).StopAt.Sub(clock.Now()) + time.Second)
 				if reply := machineCheck(t, q, m, tenants...); len(reply.ModelPlan) != 0 {
 					t.Fatal("model loaded before lower-tier batch release", reply.ModelPlan)
 				}

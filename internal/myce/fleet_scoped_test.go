@@ -210,7 +210,7 @@ func TestFleetUpgradeScopedWorkerRefusalAndNaturalWait(t *testing.T) {
 			t.Fatal(err)
 		}
 	})
-	t.Run("natural wait", func(t *testing.T) {
+	t.Run("unadoptable batch defers", func(t *testing.T) {
 		q, c, workers := fleetFixture(t, "q", "a", "b")
 		a := workers[0]
 		s := spec("experiment")
@@ -225,9 +225,9 @@ func TestFleetUpgradeScopedWorkerRefusalAndNaturalWait(t *testing.T) {
 			c.Advance(StopGrace)
 			fleetRefresh(t, q, c)
 		}
-		h := q.fleetActiveHost()
-		if h == nil || h.Host != "a" || h.Takeover || h.Phase != "draining" || !strings.Contains(h.Wait, "finish naturally") || h.TakeoverWait == "" || len(h.StopRequests) != 0 {
-			t.Fatalf("unproved takeover did not take the ordinary natural wait: %+v", h)
+		h := q.s.FleetUpgrade.Hosts[0]
+		if h.Host != "a" || h.Takeover || h.Owned || h.Phase != "deferred" || !strings.Contains(h.Wait, "attempt has no detached custodian") || len(h.StopRequests) != 0 || q.s.FleetUpgrade.State != "complete" {
+			t.Fatalf("unproved takeover did not defer the scoped update: %+v", h)
 		}
 		if i, err := q.fleetInstruction("a", a.ID, a.Session); err != nil || i.Operation != "" {
 			t.Fatal("unproved takeover issued an instruction", i, err)
@@ -239,9 +239,12 @@ func TestFleetUpgradeScopedWorkerRefusalAndNaturalWait(t *testing.T) {
 			t.Fatal("unselected host drained", q.s.HostMaintenance["b"])
 		}
 		finish(t, q, run, true)
+		if _, err := q.StartFleetUpgrade(FleetUpgradeRequest{Host: "a"}); err != nil {
+			t.Fatal(err)
+		}
 		fleetRefresh(t, q, c)
-		if h.Phase != "worker_update" {
-			t.Fatalf("natural completion did not permit the update: %+v", h)
+		if retry := q.fleetActiveHost(); retry == nil || retry.Phase != "worker_update" {
+			t.Fatalf("a fresh operation did not update the quiet host: %+v", retry)
 		}
 	})
 }

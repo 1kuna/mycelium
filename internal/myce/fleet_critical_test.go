@@ -40,21 +40,19 @@ func TestFleetUpgradeCriticalCheckpointRequeueAndCustody(t *testing.T) {
 			if _, err := q.Checkin(Checkin{Machine: m, Running: &Execution{ID: run.ID, Attempt: run.Attempt, Progress: 7}, Started: true}); err != nil {
 				t.Fatal(err)
 			}
+			recordSaveTimeForTest(t, q, run, 3)
 			out, err := q.StartFleetUpgrade(FleetUpgradeRequest{Urgency: tc.urgency})
 			if err != nil || out.Urgency != tc.urgency {
 				t.Fatal(out, err)
 			}
 			fleetTick(t, q)
 			h := q.fleetActiveHost()
-			grace := StopGrace
-			if tc.backend != "cpu" {
-				grace = defaultGPUStopGrace
-			}
+			grace := 3 * time.Second
 			wantDeadline := c.Now().Add(grace)
 			if h == nil || h.Phase != "draining" || tc.urgency == "critical" && (h.CriticalStopAt == nil || !h.CriticalStopAt.Equal(c.Now().Add(StopGrace))) {
 				t.Fatal("update did not request the maintenance stop", h)
 			}
-			if got := job(t, q, j.ID); got.State != "stopping" || got.StopAt == nil || !got.StopAt.Equal(wantDeadline) || got.InfrastructureRetries != 0 || got.Losses != 0 {
+			if got := job(t, q, j.ID); got.State != "stopping" || attemptMove(got) != moveUpgradeDrain || got.StopAt == nil || !got.StopAt.Equal(wantDeadline) || got.InfrastructureRetries != 0 || got.Losses != 0 {
 				t.Fatalf("wrong stop state: state=%s stop=%v infra=%d loss=%d", got.State, got.StopAt, got.InfrastructureRetries, got.Losses)
 			}
 			if len(h.StopRequests) != 1 || !h.StopRequests[0].Resumable || h.StopRequests[0].ProgressBefore != 7 || h.StopRequests[0].Obligation.Result.Attempt != run.Attempt {

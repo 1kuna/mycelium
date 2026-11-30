@@ -49,17 +49,16 @@ func TestProductionNonresumableRequeueNoLoss(t *testing.T) {
 		t.Fatal("stale result accepted", e)
 	}
 }
-func TestProductionGraceConfiguration(t *testing.T) {
+func TestProductionUsesMeasuredSaveTime(t *testing.T) {
 	q, c := fixture(t)
-	if e := q.SetProductionGrace(4 * time.Second); e != nil {
-		t.Fatal(e)
-	}
 	submit(t, q, spec("experiment"))
 	m := machine("one", "fake")
 	r := check(t, q, m, nil).Job
+	recordSaveTimeForTest(t, q, r, 4)
 	submit(t, q, spec("production"))
-	if check(t, q, m, r).GraceSeconds != 4 {
-		t.Fatal("grace override")
+	d := check(t, q, m, r).Attempts[0]
+	if d.GraceSeconds != 4 || d.MoveReason != movePreemption {
+		t.Fatalf("measured priority move: %+v", d)
 	}
 	c.Advance(3 * time.Second)
 	if check(t, q, m, r).Kill {
@@ -81,6 +80,7 @@ func TestImmediateStopNotification(t *testing.T) {
 	defer cancel()
 	events := make(chan WorkerEvent, 1)
 	go (Worker{Machine: m, Client: Client{URL: server.URL, Token: "test"}}).watchStops(ctx, events)
+	recordSaveTimeForTest(t, q, r, 10)
 	submit(t, q, spec("production"))
 	select {
 	case e := <-events:
@@ -176,6 +176,7 @@ func TestProductionShorteningPreservesCancellation(t *testing.T) {
 	if e := q.Cancel(j.ID); e != nil {
 		t.Fatal(e)
 	}
+	recordSaveTimeForTest(t, q, r, 10)
 	submit(t, q, spec("production"))
 	if check(t, q, m, r).GraceSeconds != 10 {
 		t.Fatal("cancel grace not shortened")
@@ -192,6 +193,7 @@ func TestProductionStartLatencyFakeClock(t *testing.T) {
 	submit(t, q, spec("experiment"))
 	m := machine("one", "fake")
 	run := check(t, q, m, nil).Job
+	recordSaveTimeForTest(t, q, run, 10)
 	prod := submit(t, q, spec("production"))
 	if reply := check(t, q, m, run); !reply.Stop || reply.GraceSeconds != 10 {
 		t.Fatal("production grace", reply)
@@ -315,7 +317,9 @@ func TestProductionPreemptionReleaseGrace(t *testing.T) {
 			first := check(t, q, a, nil).Job
 			submit(t, q, spec("experiment"))
 			second := check(t, q, b, nil).Job
-			prod := submit(t, q, spec("production"))
+			productionSpec := spec("production")
+			productionSpec.Needs.MinDeviceMemoryGB = 8
+			prod := submit(t, q, productionSpec)
 			if !check(t, q, a, first).Stop {
 				t.Fatal("first card must stop")
 			}
@@ -382,7 +386,9 @@ func TestProductionPreemptionFullReportSupersedesReleaseCredit(t *testing.T) {
 	first := check(t, q, a, nil).Job
 	submit(t, q, spec("experiment"))
 	second := check(t, q, b, nil).Job
-	prod := submit(t, q, spec("production"))
+	productionSpec := spec("production")
+	productionSpec.Needs.MinDeviceMemoryGB = 8
+	prod := submit(t, q, productionSpec)
 	c.Advance(time.Second)
 	finishInterrupted(t, q, first)
 	a.FreeMemoryGB = 0 // The command exited, but the memory remains unavailable.

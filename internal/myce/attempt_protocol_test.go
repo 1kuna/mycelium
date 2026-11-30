@@ -48,6 +48,7 @@ func TestAttemptProtocolKeyedWorkerNewQueue(t *testing.T) {
 	if wire.Job != nil || wire.Stop || len(wire.Attempts) != 1 || wire.Attempts[0].Job.ID != j.ID || wire.Attempts[0].Session != j.Session {
 		t.Fatalf("wire lost assignment identity: %+v", wire)
 	}
+	recordSaveTimeForTest(t, q, j, 10)
 	submit(t, q, spec("production"))
 	reply, err = w.fixtureCheckin(context.Background(), c)
 	if err != nil || !reply.Stop || reply.PriorityStop == nil || reply.GraceSeconds != 10 {

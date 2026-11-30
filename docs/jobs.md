@@ -406,13 +406,13 @@ Within a priority tier, both ready beat either ready, which beats cold setup.
 At equal combined readiness a loaded model beats a cached one. Competing
 experiment projects first share by weighted recent usage. Placement
 includes estimated environment build and model-copy time.
-Production/deadline may stop lower-priority work when no idle worker
-fits. SIGTERM is sent to the process group, with a two-minute checkpoint grace
-before SIGKILL for deadlines, which only preempt resumable work. Production
-gives resumable work 10 seconds by default and stops non-resumable work immediately, requeueing it to start over
-without increasing its infrastructure-loss retry count. Production grace is
-configurable with `--production-stop-grace`. Make experiments resumable and
-save checkpoints frequently.
+Production and deadline jobs may displace lower-priority work when no idle
+worker fits. Deadline jobs displace only resumable work. A planned move asks
+the attempt to save and exit. Local-file jobs use their measured save time for
+the grace, and their worker publishes the final save after exit. Older resumable
+jobs without save timing get a worker control window to respond. Non-resumable
+CPU work can requeue immediately to start over. Priority preemption spends
+no infrastructure-loss retries.
 
 States are `queued`, `running`, `stopping`, `succeeded`, `failed`, and `cancelled`. Status
 includes a reason for waiting or failure. A command's own nonzero exit fails
@@ -420,8 +420,8 @@ immediately. Production infrastructure interruptions requeue at most twice,
 then fail with `infrastructure_retries_exhausted`;
 `queue --production-infrastructure-retries` configures the nonnegative limit (values above two are clamped to two).
 The durable optional `infrastructure_retries` job/status field counts requeues used
-(omitted at zero). Worker/queue recovery, worker interruption/release, leave and reboot
-share that budget; release acknowledgements do not refund it. Production OOMs
+(omitted at zero). Worker/queue recovery, worker interruption/release, leave and
+reboot share that budget; release acknowledgements do not refund it. Production OOMs
 and job-caused command/container failures fail without retry. Experiments and
 deadline work keep the three-loss limit; their planned pauses do not consume it. Resumable work restarts from the latest
 complete checkpoint. An attempt is an execution identity, not a retry budget.
@@ -759,7 +759,6 @@ on the main thread; callers explicitly save and exit. See the
 | `join --model-root DIR` | This worker's NAS master-model folder; relative catalog paths resolve here; evictions go to its `.Trash` |
 | `join --model-cache DIR` | Local disk cache; defaults to `STATE_DIR/model-cache` |
 | `join --model-cache-bytes N` | Active cache allowance in bytes; default 107374182400 (100 GiB) |
-| `queue --production-stop-grace 10s` | Resumable experiment/deadline save allowance when production needs room |
 | `join --secret-root DIR` | Worker-local named secret files for server entries |
 | `join --model-copy-parallel N` | Maximum concurrent NAS model copies during load; default 1 |
 
@@ -834,11 +833,8 @@ and must omit both fields. If both are supplied, the explicit absolute `start_by
 wins, including for every physical fan-out child.
 
 Without `start_by`, the queue saves submission time plus `start_window`, which
-defaults to **150 seconds**: the ordinary
-10-second experiment grace, two minutes for stopped work to confirm cleanup
-(originally the managed Docker cleanup bound, retired in MY-49), and a small
-reporting margin. This is a bounded availability policy, not a native startup
-latency guarantee. A shorter caller-owned deadline can trigger fallback sooner.
+defaults to **150 seconds**. That budget covers cleanup, reporting and launch.
+A job's checkpoint grace is measured separately. A shorter caller-owned deadline can trigger fallback sooner.
 Ordinary unstarted retries, re-delivery and queue restarts never renew it. Older unfinished
 production records without the field receive the same default from their original submission.
 A started infrastructure interruption receives the original-length window from

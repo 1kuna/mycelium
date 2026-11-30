@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -64,36 +63,5 @@ func TestFleetUpgradeCLICriticalIntent(t *testing.T) {
 				}
 			}
 		})
-	}
-}
-
-func TestFleetCheckpointCLI(t *testing.T) {
-	var requests atomic.Int32
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		requests.Add(1)
-		if r.Method != http.MethodPost || r.URL.Path != "/api/fleet/upgrade/checkpoint" {
-			t.Error("wrong fleet checkpoint route")
-		}
-		var req myce.FleetCheckpointRequest
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Operation != "active-rollout" || req.Host != "worker" {
-			t.Error("wrong operation or host fence", req, err)
-		}
-		_ = json.NewEncoder(w).Encode(myce.FleetUpgradeStatus{Operation: req.Operation, Urgency: "normal", State: "running"})
-	}))
-	defer server.Close()
-	for _, name := range []string{"MYCE_TOKEN", "MYCE_QUEUE", "MYCE_JOINING_FILE"} {
-		t.Setenv(name, "")
-	}
-	base := []string{"checkpoint", "--queue", server.URL, "--token", "test"}
-	var out bytes.Buffer
-	if err := fleetCommand(context.Background(), append(base, "--host", "worker"), &out); err == nil {
-		t.Fatal("checkpoint accepted a missing operation ID")
-	}
-	if err := fleetCommand(context.Background(), append(base, "--operation", "active-rollout", "--host", "worker"), &out); err != nil {
-		t.Fatal(err)
-	}
-	var status myce.FleetUpgradeStatus
-	if err := json.Unmarshal(out.Bytes(), &status); err != nil || status.Operation != "active-rollout" || status.Urgency != "normal" || status.State != "running" || requests.Load() != 1 {
-		t.Fatal("CLI lost the same operation's receipt", status, requests.Load(), err)
 	}
 }

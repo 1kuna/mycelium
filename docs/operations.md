@@ -971,18 +971,11 @@ For each host in turn the queue:
    have yet to pass launch authorization cannot acquire custody during this
    fence. A verified, durably finished detached attempt can also hand over
    pending result publication.
-3. **Falls back to natural drain when proof is missing.** The `wait` reason
-   explains missing custodian support, identity/attempt mismatch, preparation,
-   Linux shared-host aggregate CPU quota, model or unresolved cleanup custody.
-   For older workers the reason can also name a resident bridge. Older workers need
-   this first natural drain before their first custodian-capable release.
-   `myce status --history --json` retains the most recent natural wait for
-   each host as `takeover_wait` on the reported operation, including after the
-   host advances. An omitted field means no wait was recorded by that release.
-   Normal urgency waits automatically, discarding any older undelivered
-   `planned_stops` deadlines. The release operator can explicitly request
-   [checkpoint and requeue](#checkpoint-work-during-a-normal-upgrade) during
-   an upgrade-owned drain.
+3. **Defers worker replacement if a running batch cannot be adopted.** The
+   rollout continues with other hosts. The `deferred_reason` and
+   `takeover_wait` fields name the missing evidence. Rerun the upgrade after
+   the worker can prove takeover or becomes idle. Old undelivered stop plans
+   are discarded. Standalone preparation and model services drain naturally.
    An operator's drain/disable remains theirs and is never resumed.
    Orchestrator reading of MY-55 with MY-35/MY-39: explicit `--urgency critical`
    still tries takeover first; only when takeover is impossible (or the fix
@@ -1170,34 +1163,6 @@ does not prove storage closure.
 How hosts are chosen, how services verify a release, and every failure code are
 in [fleet upgrade internals](reference/fleet-upgrades.md).
 
-### Checkpoint work during a normal upgrade
-
-When `myce status --history --json` shows that the active normal upgrade owns
-a host's natural drain, the release operator can request a stop for eligible
-attempts on that host. Use the operation ID and host from that status. The CLI
-and the running queue must both support this action.
-
-```sh
-myce fleet checkpoint --operation OPERATION --host HOST
-```
-
-The queue selects started, resumable deadline and experiment work with fresh
-worker contact and available checkpoint storage. Production and non-resumable
-attempts keep running. The action uses the planned-maintenance stop and
-checkpoint grace, then requeues interrupted work under the same job ID with
-its saved progress, maintenance resume priority and retry accounting. Keep
-waiting on the same job. A repeated request during that drain returns the
-original stop receipts without moving the deadline or selecting more work.
-
-In the operation's `stop_requests`, `reason: operator_checkpoint` identifies
-each requested attempt and its progress at request time. The receipt records
-intent. The queue waits for exact release before allowing the worker update,
-even if takeover proof returns while cleanup is pending. With that release
-settled, the same operation continues on its signed release and normal urgency.
-An operator-owned drain or a changed maintenance policy cannot authorize this
-action. If another maintenance action takes ownership during the rollout, the
-rollout stops with `maintenance_changed` and keeps that operator's policy.
-
 ### Upgrade one worker
 
 Use `myce fleet upgrade --host HOST` to bring one installed worker onto the
@@ -1215,10 +1180,8 @@ myce fleet upgrade --host HOST --release vX.Y.Z   # name it explicitly
   takeover proof, the brief cutover fence, the signed binary swap, the health
   check, the `worker_start` probe and fix forward. Running attempts, including
   production and non-resumable ones, keep their process, attempt and session.
-  When takeover can't be proved, the host takes the ordinary natural wait
-  (step 3), with the reason in `wait` and `takeover_wait`. The same explicit
-  [checkpoint action](#checkpoint-work-during-a-normal-upgrade) applies to a
-  scoped operation's natural drain.
+  A running batch whose takeover cannot be proved defers this worker
+  replacement. The rollout reports the reason in `deferred_reason`.
 - **Nothing else changes.** Every other host, including the queue's, is listed
   as `skipped` with `wait: not selected (--host HOST)`. They get no
   instruction, drain, fence or probe, and keep their processes, releases and

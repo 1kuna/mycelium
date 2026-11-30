@@ -30,22 +30,35 @@ func generationDirectory(generation int64) string {
 	return "generation-" + strconv.FormatInt(generation, 10)
 }
 
+type timedFileGeneration struct {
+	Protocol   string `json:"protocol"`
+	Checkpoint struct {
+		FileCheckpoint
+		SaveSeconds float64 `json:"save_seconds"`
+	} `json:"myce_checkpoint"`
+}
+
 func decodeFileGeneration(data []byte) (FileCheckpoint, error) {
-	var marker checkpointGeneration
+	marker, err := decodeTimedFileGeneration(data)
+	return marker.Checkpoint.FileCheckpoint, err
+}
+
+func decodeTimedFileGeneration(data []byte) (timedFileGeneration, error) {
+	var marker timedFileGeneration
 	save := &marker.Checkpoint
 	if len(data) > generationManifestLimit || json.Unmarshal(data, &marker) != nil ||
 		marker.Protocol != localFilesProtocol || save.Generation <= 0 || len(save.Files) == 0 || save.Files.validate() != nil {
-		return FileCheckpoint{}, checkpointRefusal("checkpoint_generation_invalid", "expected a complete local-files generation manifest")
+		return timedFileGeneration{}, checkpointRefusal("checkpoint_generation_invalid", "expected a complete local-files generation manifest")
 	}
 	prefix := generationDirectory(save.Generation) + "/"
 	for name := range save.Files {
 		if !strings.HasPrefix(name, prefix) {
-			return FileCheckpoint{}, checkpointRefusal("checkpoint_generation_invalid", "checkpoint files must belong to their generation directory")
+			return timedFileGeneration{}, checkpointRefusal("checkpoint_generation_invalid", "checkpoint files must belong to their generation directory")
 		}
 	}
 	sum := sha256.Sum256(data)
 	save.Files[generationMarker] = FileRef{SHA256: hex.EncodeToString(sum[:]), SizeBytes: int64(len(data))}
-	return *save, nil
+	return marker, nil
 }
 
 func readFileGeneration(root string) (FileCheckpoint, error) {
@@ -59,28 +72,24 @@ func readFileGeneration(root string) (FileCheckpoint, error) {
 	return decodeFileGeneration(data)
 }
 
-func verifyFileGenerationStore(store *FileStore, expected FileCheckpoint) error {
+func verifyFileGenerationStore(store *FileStore, expected FileCheckpoint) (float64, error) {
 	ref, ok := expected.Files[generationMarker]
 	if !ok || ref.SizeBytes > generationManifestLimit {
-		return checkpointRefusal("checkpoint_generation_invalid", "generation manifest missing or too large")
+		return 0, checkpointRefusal("checkpoint_generation_invalid", "generation manifest missing or too large")
 	}
 	store.restoreMissing(ref.SHA256)
-	save, err := readFileGenerationAt(store, ref)
-	if err != nil {
-		return err
-	}
-	if !reflect.DeepEqual(save, expected) {
-		return checkpointRefusal("checkpoint_generation_invalid", "generation does not match immutable manifest")
-	}
-	return nil
-}
-
-func readFileGenerationAt(store *FileStore, ref FileRef) (FileCheckpoint, error) {
 	data, err := readLocalGeneration(filepath.Join(store.root, "blobs"), ref.SHA256, generationManifestLimit)
 	if err != nil {
-		return FileCheckpoint{}, err
+		return 0, err
 	}
-	return decodeFileGeneration(data)
+	save, err := decodeTimedFileGeneration(data)
+	if err != nil {
+		return 0, err
+	}
+	if !reflect.DeepEqual(save.Checkpoint.FileCheckpoint, expected) {
+		return 0, checkpointRefusal("checkpoint_generation_invalid", "generation does not match immutable manifest")
+	}
+	return save.Checkpoint.SaveSeconds, nil
 }
 
 func (q *Queue) fileGenerationState(p checkpointPublication) (string, error) {
@@ -146,7 +155,8 @@ func (q *Queue) publishFileGeneration(ctx context.Context, store *FileStore, p c
 	if err = q.verifyManifest(ctx, p.Checkpoint.Files); err != nil {
 		return err
 	}
-	if err = verifyFileGenerationStore(store, p.Checkpoint); err != nil {
+	seconds, err := verifyFileGenerationStore(store, p.Checkpoint)
+	if err != nil {
 		return err
 	}
 	return q.updateRequest(ctx, func() error {
@@ -154,6 +164,9 @@ func (q *Queue) publishFileGeneration(ctx context.Context, store *FileStore, p c
 		state, err := q.fileGenerationStateLocked(j, p)
 		if err != nil || state != generationUpload {
 			return err
+		}
+		if copy := currentAttemptCopy(j); copy != nil && saveDuration(seconds) > 0 {
+			copy.CheckpointSaveSeconds = seconds
 		}
 		if !q.fileCheckpoints {
 			return q.acceptCheckpointMirror(j, p)
@@ -460,8 +473,8 @@ func serveFileGenerationMirror(w http.ResponseWriter, r *http.Request, path, nam
 	return nil
 }
 
-// A cooperative move budgets neither the local save nor its later transfer
-// against the legacy TERM-to-KILL interval. Hard stops can still supersede it.
+// A first local save has no timing evidence. Allow cooperative exit without
+// a force deadline. Final transfer has its own retry and custody protocol.
 const checkpointExitGrace time.Duration = -1
 const saveAndExitCapability = "checkpoint_save_and_exit_v1"
 
@@ -472,6 +485,14 @@ func (q *Queue) saveAndExit(j *Job) bool {
 	m := q.s.Machines[j.Machine]
 	if m == nil || m.Session != j.Session || !slices.Contains(m.Capabilities, saveAndExitCapability) {
 		return false
+	}
+	switch attemptMove(j) {
+	case moveUnavailable, moveSleep:
+		return false
+	case "":
+		// A previous queue version may have persisted the stop before takeover.
+	default:
+		return true
 	}
 	stop := priorityStop(j)
 	return m.Leaving && j.Reason == maintenanceStopCause || j.YieldPause != nil ||
@@ -488,16 +509,24 @@ func checkpointStopName(j Job) string {
 // The stop receipt is written before signaling. Running publication can still
 // finish the prior save, so a final save waiting on its ack can make progress.
 // The receipt lives outside the payload's writable checkpoint directory.
-func (p *process) recordCheckpointStop() error {
+func (p *process) recordCheckpointStop() (time.Duration, error) {
 	if p.checkpointStopDir == "" {
-		return nil
+		return 0, nil
+	}
+	var marker timedFileGeneration
+	data, err := readLocalGeneration(attemptCheckpoint(p.job), generationMarker, generationManifestLimit)
+	if err == nil {
+		marker, _ = decodeTimedFileGeneration(data)
 	}
 	name := checkpointStopName(p.job)
-	if _, err := os.Stat(filepath.Join(p.checkpointStopDir, name)); !os.IsNotExist(err) {
-		return err
+	if _, err := os.Stat(filepath.Join(p.checkpointStopDir, name)); os.IsNotExist(err) {
+		if err := saveWorkerJSON(p.checkpointStopDir, name, marker.Checkpoint.Generation); err != nil {
+			return 0, err
+		}
+	} else if err != nil {
+		return 0, err
 	}
-	save, _ := readFileGeneration(attemptCheckpoint(p.job))
-	return saveWorkerJSON(p.checkpointStopDir, name, save.Generation)
+	return saveDuration(marker.Checkpoint.SaveSeconds), nil
 }
 
 func (w Worker) publishRunningFileCheckpoint(ctx context.Context, j Job, spool string) (int64, error) {
@@ -547,7 +576,7 @@ func (q *Queue) stoppingAttemptDirective(j *Job) AttemptDirective {
 	return AttemptDirective{
 		Execution: Execution{ID: j.ID, Attempt: j.Attempt},
 		Session:   j.Session, Stop: true, UserCancel: cancelled(j), PriorityStop: priorityStop(j),
-		SaveAndExit: saveAndExit, Kill: !saveAndExit && expired(j.StopAt, now),
+		MoveReason: attemptMove(j), SaveAndExit: saveAndExit, Kill: !saveAndExit && expired(j.StopAt, now),
 		GraceSeconds: max(0, j.StopAt.Sub(now).Seconds()),
 	}
 }

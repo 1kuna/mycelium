@@ -326,7 +326,7 @@ func (w Worker) startNativeGroup(s *workerStore, j Job, reservation nativeLaunch
 	s.state.Pending = 0
 	s.state.Result = nil
 	s.state.OperatorStopped = false
-	p := &process{checkpointStopDir: s.dir, stopAdmission: w.stopAdmission, stopGrace: w.AcceleratorStopGrace, job: j, done: make(chan workerFinish, 1), savePriorityStop: s.priorityStopRecorder()}
+	p := &process{checkpointStopDir: s.dir, stopAdmission: w.stopAdmission, stopGrace: w.AcceleratorStopGrace, xpu: w.Machine.GPU == "xpu" && !j.Spec.Needs.cpuOnly(), job: j, done: make(chan workerFinish, 1), savePriorityStop: s.priorityStopRecorder()}
 	// Preparation cancellation owns only the initial gated supervisor. Once
 	// registered, process control owns running-group stops (provisional yield
 	// directives must not cancel a running group before stop authorization).

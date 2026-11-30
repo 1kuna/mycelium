@@ -434,20 +434,22 @@ type Copy struct {
 	StartedAt  *time.Time       `json:"started_at,omitempty"`
 	StoppedAt  *time.Time       `json:"stopped_at,omitempty"`
 	ReleasedAt *time.Time       `json:"released_at,omitempty"`
-	// StoppedAt can also be set on release. These fields capture only queue stop decisions.
-	StopRequestedAt  *time.Time          `json:"stop_requested_at,omitempty"`
-	StopBackoffUntil *time.Time          `json:"stop_backoff_until,omitempty"`
-	ProcessID        string              `json:"process_id,omitempty"`
-	AllocatedDevices []string            `json:"allocated_devices,omitempty"`
-	PriorityStop     *PriorityPreemption `json:"priority_stop,omitempty"`
-	StopCause        string              `json:"stop_cause,omitempty"`
-	Extension        *ExtensionSelection `json:"extension,omitempty"`
-	LossCharged      bool                `json:"loss_charged,omitempty"`
-	Recoverable      bool                `json:"recoverable"`
-	Machine          string              `json:"machine"`
-	Session          string              `json:"session"`
-	Attempt          int                 `json:"attempt"`
-	Progress         int64               `json:"progress"`
+	// StoppedAt can also be set on release. These fields capture stop intent and save timing.
+	MoveReason            MoveReason          `json:"move_reason,omitempty"`
+	CheckpointSaveSeconds float64             `json:"checkpoint_save_seconds,omitempty"`
+	StopRequestedAt       *time.Time          `json:"stop_requested_at,omitempty"`
+	StopBackoffUntil      *time.Time          `json:"stop_backoff_until,omitempty"`
+	ProcessID             string              `json:"process_id,omitempty"`
+	AllocatedDevices      []string            `json:"allocated_devices,omitempty"`
+	PriorityStop          *PriorityPreemption `json:"priority_stop,omitempty"`
+	StopCause             string              `json:"stop_cause,omitempty"`
+	Extension             *ExtensionSelection `json:"extension,omitempty"`
+	LossCharged           bool                `json:"loss_charged,omitempty"`
+	Recoverable           bool                `json:"recoverable"`
+	Machine               string              `json:"machine"`
+	Session               string              `json:"session"`
+	Attempt               int                 `json:"attempt"`
+	Progress              int64               `json:"progress"`
 
 	// Exact cleanup evidence, retained even after another attempt is assigned.
 	ReleaseConfirmed bool   `json:"release_confirmed,omitempty"`
@@ -982,6 +984,7 @@ type AttemptDirective struct {
 	UserCancel   bool                `json:"user_cancel,omitempty"`
 	GraceSeconds float64             `json:"grace_seconds,omitempty"`
 	SaveAndExit  bool                `json:"save_and_exit,omitempty"`
+	MoveReason   MoveReason          `json:"move_reason,omitempty"`
 	PriorityStop *PriorityPreemption `json:"priority_stop,omitempty"`
 }
 type Result struct {

@@ -208,7 +208,7 @@ func TestWarmPieceStopRefusingSettleEndsMainCleanly(t *testing.T) {
 			item := c.next(t, "a")
 			c.writeOutput(t, item)
 			if err := c.q.updateRequest(t.Context(), func() error {
-				c.q.stopBatchForMaintenance(c.q.s.Jobs[c.run.ID], maintenanceStopCause, nil, false)
+				c.q.stopBatchForMaintenance(c.q.s.Jobs[c.run.ID], maintenanceStopCause, moveMaintenance)
 				return nil
 			}, nil); err != nil {
 				t.Fatal(err)

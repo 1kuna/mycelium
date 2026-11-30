@@ -12,8 +12,7 @@ import (
 	"mycelium/internal/myce"
 )
 
-const fleetCheckpointUsage = "myce fleet checkpoint --operation OPERATION --host HOST"
-const fleetUsage = "usage: myce fleet upgrade [--release VERSION] [--urgency normal|critical] [--host HOST]\n       " + fleetCheckpointUsage + "\n       " + fleetLeaseUsage
+const fleetUsage = "usage: myce fleet upgrade [--release VERSION] [--urgency normal|critical] [--host HOST]\n       " + fleetLeaseUsage
 
 const fleetLeaseUsage = "myce fleet lease open --project P --key K --for DURATION [--platform LIST] [--memory-gb N] [--stages JSON]\n       myce fleet lease close --project P --key K\n       myce fleet lease list"
 
@@ -21,16 +20,13 @@ func fleetCommand(ctx context.Context, args []string, out io.Writer) error {
 	if len(args) > 0 && args[0] == "lease" {
 		return fleetLeaseCommand(ctx, args[1:], out)
 	}
-	if len(args) > 0 && args[0] == "checkpoint" {
-		return fleetCheckpointCommand(ctx, args[1:], out)
-	}
 	if len(args) == 0 || args[0] != "upgrade" {
 		return errors.New(fleetUsage)
 	}
 	f := flag.NewFlagSet("fleet upgrade", flag.ContinueOnError)
 	authority := installedClientFlags(f)
 	release := f.String("release", "", "approved signed release (default: current approval)")
-	urgency := f.String("urgency", "normal", "normal: take over running work, or wait for it to finish naturally; critical: may stop work when takeover is impossible")
+	urgency := f.String("urgency", "normal", "normal: take over running work or defer the worker update; critical: may stop work when takeover is impossible")
 	host := f.String("host", "", "update only this host's worker service; the queue service and other hosts stay as they are")
 	if err := f.Parse(args[1:]); err != nil {
 		return err
@@ -44,29 +40,6 @@ func fleetCommand(ctx context.Context, args []string, out io.Writer) error {
 	}
 	var status myce.FleetUpgradeStatus
 	if err = client.Call(ctx, "POST", "/api/fleet/upgrade", myce.FleetUpgradeRequest{Urgency: *urgency, Release: *release, Host: *host}, &status); err != nil {
-		return err
-	}
-	return json.NewEncoder(out).Encode(status)
-}
-
-func fleetCheckpointCommand(ctx context.Context, args []string, out io.Writer) error {
-	f := flag.NewFlagSet("fleet checkpoint", flag.ContinueOnError)
-	authority := installedClientFlags(f)
-	operation := f.String("operation", "", "ID of the running normal fleet upgrade")
-	host := f.String("host", "", "host in the upgrade's natural drain")
-	if err := f.Parse(args); err != nil {
-		return err
-	}
-	if f.NArg() != 0 || *operation == "" || *host == "" {
-		return errors.New("usage: " + fleetCheckpointUsage)
-	}
-	client, err := authority.client()
-	if err != nil {
-		return err
-	}
-	var status myce.FleetUpgradeStatus
-	request := myce.FleetCheckpointRequest{Operation: *operation, Host: *host}
-	if err := client.Call(ctx, "POST", "/api/fleet/upgrade/checkpoint", request, &status); err != nil {
 		return err
 	}
 	return json.NewEncoder(out).Encode(status)

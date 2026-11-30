@@ -683,8 +683,8 @@ transfers. A newer local save is not available elsewhere yet. During a connectio
 loss, commands keep running and saving locally; transfers and result delivery
 retry after reconnect. A sudden loss can resume only a complete published save.
 After the process group exits, physical release is acknowledged separately from
-CPU file publication. Stop grace does not promise that any checkpoint size can
-cross the network within ten seconds. Save often and size payloads accordingly.
+CPU file publication. The save allowance covers local work. Upload and
+verification run after exit and may take longer.
 
 Use immutable payload files plus one atomic JSON manifest, or a self-contained
 atomic JSON save. Files/directories ending in `.tmp` are excluded. Symlinks,
@@ -762,7 +762,8 @@ output tree.
 
 On a cooperative move, handle TERM by finishing a worker-local save and exiting.
 The worker waits for the command and its writers to exit before it transfers the
-final generation. The old stop grace does not time the final save or transfer.
+final generation. The local save allowance comes from the generation's
+`myce_checkpoint.save_seconds` when available. Transfer runs separately.
 Earlier periodic generations can still be acknowledged while the command saves.
 Use the current Python helper if a save may need to wait for an earlier generation.
 A brief queue-link or NAS stall keeps the same attempt pending while resumable
@@ -1377,11 +1378,13 @@ whose newest accepted `local_files` generation uses the helper's PyTorch
 format may also resume across targets its job and environment support. The
 attempt that is already running is never moved by this rule.
 
-Set `resumable: true` only when the command can safely restart. Mycelium sends
-SIGTERM to the command's process group, allows 10 seconds for production preemption (configurable), or two minutes for
-deadline preemption and planned leave, to save and exit,
-then sends SIGKILL if necessary. Do not daemonize or leave that group. Save
-periodically too: a machine that loses power cannot save on demand.
+Set `resumable: true` only when the command can safely restart. Handle SIGTERM
+at the next safe point and exit after saving. For local-file generations,
+Mycelium uses the job's measured save time and publishes after the process
+exits. Before the first measured save the worker lets the helper exit
+cooperatively. Legacy resumable work without timing evidence gets a control
+window based on worker contact to save. Save periodically too. A sleeping or
+lost machine can hand off only the latest accepted generation.
 
 Each attempt receives `MYCE_JOB_ID`, `MYCE_ATTEMPT`, and `MYCE_CHECKPOINT_DIR`.
 `resumable: true` or positive `disk.checkpoint_bytes` declares checkpoint use.
@@ -1553,12 +1556,10 @@ be reported as a durable save; visibility alone does not prove durability.
 Size checkpoint intervals from measured worst-case/p99 save duration and
 acceptable lost work, including time spent doing the next bounded work unit.
 Avoid overlapping saves. Measure resume-copy latency separately, including file
-count and payload size. Stop grace must exceed the longest bounded work unit plus
-a complete final save and process-exit margin; the 10-second production default
-is not a NAS latency guarantee. Increase configured grace only within the agreed
-production-start budget; otherwise reduce checkpoint payload/file count or save
-more frequently so the previous complete generation is sufficient after forced
-stop. The queue's 25 ms wait budget does not bound a command's save syscall.
+count and payload size. Keep work units short enough to reach the SIGTERM
+handler in time for the measured save window. Save frequently enough that
+the previous complete generation is sufficient after a forced stop. The
+queue's 25 ms wait budget does not bound a command's save syscall.
 Run the large ext4 fixture separately with a qualified storage-duration budget
 and memory/cache accounting; preserve all file-count/hash/heap assertions.
 
@@ -1611,13 +1612,12 @@ may continue in the background, with at most one outstanding call per operation;
 commands never start from an incomplete preparation. Status reports the NAS as
 unreachable while a probe fails or exceeds its budget.
 
-Production preemption has a 10-second default grace; deadline preemption and
-planned leave have two minutes. If the NAS stays down beyond that allowance,
-the worker force-stops the displaced process group, reports it interrupted, and
-production proceeds after physical release is reported. The next experiment
-attempt resumes the previous complete save. Planned pauses do not exhaust
-retries. All jobs fail loudly after three counted infrastructure losses;
-a command's own failure fails immediately.
+Planned moves retain exact execution custody until release. If storage is
+unavailable after exit, the worker retries publication from disk and the queue
+holds the move while its final save is pending. A move that falls back to an
+older accepted generation still resumes under the same job ID. Scarce-host
+yield requires verified final progress for resumable work. Planned moves do not
+consume infrastructure retries.
 
 Workers keep commands running through network loss. Logs and results are spooled
 on local disk, then delivered after reconnect. Acknowledged per-execution `.log` and

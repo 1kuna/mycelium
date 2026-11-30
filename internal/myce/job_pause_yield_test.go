@@ -40,7 +40,7 @@ func TestJobPauseYieldReleaseAndResume(t *testing.T) {
 				t.Fatal("resume released a still-running attempt")
 			}
 			directive := check(t, q, m, run)
-			if !directive.Stop || directive.Kill || directive.GraceSeconds <= 0 || stopping.StopAt.Sub(clock.Now()) != q.gpuStopGrace() {
+			if !directive.Stop || directive.Kill || directive.GraceSeconds <= 0 || directive.GraceSeconds != stopping.StopAt.Sub(clock.Now()).Seconds() {
 				t.Fatalf("missing planned stop/grace: %+v", directive)
 			}
 			if mode == "restart" {

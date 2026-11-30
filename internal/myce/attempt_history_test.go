@@ -158,7 +158,7 @@ func TestAttemptHistoryQueueStopWithoutResult(t *testing.T) {
 				if tc.path == "priority-preemption" {
 					q.stopBatchFor(live, &Job{ID: "demand", Spec: spec("production")})
 				} else if strings.HasPrefix(tc.reason, "making room for ") {
-					q.stopFor(live, "production", "job")
+					q.stopForDemand(live, movePreemption, "production", "making room for production job")
 				} else {
 					q.stop(live, tc.reason)
 				}

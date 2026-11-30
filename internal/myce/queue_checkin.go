@@ -501,7 +501,7 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 		if m.Leaving {
 			for _, j := range q.liveJobs() {
 				if j.Machine == m.ID && j.Session == m.Session && j.Spec.Resumable {
-					q.stop(j, "machine leaving")
+					q.requestMove(j, moveLeave, "machine leaving")
 				}
 			}
 		}

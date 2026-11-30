@@ -110,11 +110,6 @@ type FleetUpgradeRequest struct {
 	Host string `json:"host,omitempty"`
 }
 
-type FleetCheckpointRequest struct {
-	Operation string `json:"operation"`
-	Host      string `json:"host"`
-}
-
 type FleetUpgradeAck struct {
 	AuthorizationCause string                   `json:"authorization_cause,omitempty"`
 	StorageWarning     *StoragePreflightFailure `json:"storage_warning,omitempty"`
@@ -309,50 +304,6 @@ func (q *Queue) StartFleetUpgrade(request FleetUpgradeRequest, requestContexts .
 		}
 		q.s.FleetSuperseded = nil
 		q.s.FleetUpgrade = u
-		out = q.fleetUpgradeStatus()
-		return nil
-	}, nil)
-	return out, err
-}
-
-// CheckpointFleetUpgrade requests a stop for the current eligible executions
-// in an operation-owned natural drain. The policy and signed operation stay
-// intact. Stop intent and the exact executions it names commit together.
-func (q *Queue) CheckpointFleetUpgrade(request FleetCheckpointRequest, requestContexts ...context.Context) (*FleetUpgradeStatus, error) {
-	if request.Operation == "" || request.Host == "" {
-		return nil, &HTTPError{Status: 400, Code: "fleet_checkpoint_invalid", Message: "checkpoint requires the active fleet operation ID and host"}
-	}
-	var out *FleetUpgradeStatus
-	err := q.updateRequest(requestContext(requestContexts), func() error {
-		u, h := q.s.FleetUpgrade, q.fleetActiveHost()
-		if u == nil || u.State != "running" || u.Operation != request.Operation || fleetUrgency(u.Urgency) != "normal" ||
-			h == nil || h.Host != request.Host || h.Phase != "draining" || h.WorkerDone || h.Machine == "" {
-			return fleetError("fleet_checkpoint_not_active")
-		}
-		if !h.Owned || h.Policy.Mode != "drained" || h.Policy.DrainOwner == "" || h.Policy.StopAt != nil || !q.fleetPolicyMatches(h) {
-			return fleetError("fleet_maintenance_changed")
-		}
-		// A retry observes the original request without extending its grace
-		// or expanding the set of executions it authorized.
-		if len(h.StopRequests) != 0 {
-			out = q.fleetUpgradeStatus()
-			return nil
-		}
-		if q.fleetAdoptionReason(h) == "" {
-			return fleetError("fleet_checkpoint_takeover_ready")
-		}
-		now := q.clock.Now()
-		for _, p := range q.hostObligations(h.Host) {
-			if j := q.checkpointMaintenanceAttempt(p, now); j != nil {
-				q.stopBatchForMaintenance(j, maintenanceStopCause, nil, false)
-				q.retainRelease(j)
-				h.StopRequests = append(h.StopRequests, FleetStopRequest{Reason: "operator_checkpoint", Obligation: p, RequestedAt: now, Resumable: true, ProgressBefore: j.Progress})
-			}
-		}
-		if len(h.StopRequests) == 0 {
-			return fleetError("fleet_checkpoint_no_eligible_attempts")
-		}
-		q.maintain()
 		out = q.fleetUpgradeStatus()
 		return nil
 	}, nil)
@@ -616,6 +567,8 @@ func (q *Queue) fleetSelectHost(u *fleetUpgrade) *fleetUpgradeHost {
 			wait = "the queue's host goes last"
 		} else if failure != "" {
 			wait = "waiting for a fresh worker runtime proof"
+		} else if !critical && q.deferFleetRunningBatch(h) {
+			continue
 		} else if reason := q.productionDrainBlocker(h.Host); reason != "" && !critical && !h.Owned && !q.maintenanceBlocked(h.Host) {
 			if adoptionReason := q.fleetAdoptionReason(h); adoptionReason != "" {
 				wait = "waiting for open production work: " + reason + "; host admission remains enabled; takeover unavailable: " + adoptionReason
@@ -643,6 +596,9 @@ func (q *Queue) fleetBeginHost(u *fleetUpgrade, h *fleetUpgradeHost) bool {
 		h.Policy = q.s.HostMaintenance[h.Host]
 		return true
 	}
+	if fleetUrgency(u.Urgency) == "normal" && q.deferFleetRunningBatch(h) {
+		return false
+	}
 	if h.Owned {
 		return true
 	}
@@ -660,6 +616,40 @@ func (q *Queue) fleetBeginHost(u *fleetUpgrade, h *fleetUpgradeHost) bool {
 		return false
 	}
 	h.Policy = q.s.HostMaintenance[h.Host]
+	return true
+}
+
+// Keep running batches on old workers when exact takeover cannot be proved.
+func (q *Queue) deferFleetRunningBatch(h *fleetUpgradeHost) bool {
+	if h.Machine == "" || h.WorkerDone || h.StartIdentity != "" {
+		return false
+	}
+	adoptionReason := q.fleetAdoptionReason(h)
+	if adoptionReason == "" {
+		return false
+	}
+	active := slices.ContainsFunc(q.hostObligations(h.Host), func(o HostObligation) bool {
+		if o.Preparation || o.Result.ID == "" {
+			return false
+		}
+		j := q.retainedJob(o.Result.ID)
+		return j != nil && j.StartedAt != nil
+	})
+	if !active {
+		return false
+	}
+	if h.Owned && h.Policy.Mode == "drained" && q.fleetPolicyMatches(h) {
+		if err := q.changeHostMaintenance(h.Host, HostMaintenanceRequest{Action: "resume", IfMode: "drained", IfUpdatedAt: &h.Policy.UpdatedAt, IfDrainOwner: h.Policy.DrainOwner}); err != nil {
+			q.fleetStop(h, "resume_conflict")
+			return true
+		}
+	}
+	h.Owned, h.Takeover, h.StartRevisited = false, false, true
+	h.Policy = q.s.HostMaintenance[h.Host]
+	h.Phase, h.Outcome = "deferred", FleetHostDeferred
+	h.TakeoverWait, h.DeferredReason = adoptionReason, adoptionReason
+	h.Wait, h.ProgressAt = "worker replacement deferred: "+adoptionReason, q.clock.Now()
+	h.PlannedStops = nil
 	return true
 }
 
@@ -847,7 +837,11 @@ func (q *Queue) fleetFinishDeferred(u *fleetUpgrade) {
 			if probe := q.s.Jobs[h.StartProbe]; probe != nil && !terminal(probe.State) {
 				q.cancelJob(probe)
 			}
-			h.Wait = "start proof still deferred: " + h.DeferredReason + "; rerun myce fleet upgrade when capacity recovers"
+			if h.StartIdentity == "" {
+				h.Wait = "worker replacement deferred: " + h.DeferredReason + "; rerun myce fleet upgrade when ready"
+			} else {
+				h.Wait = "start proof still deferred: " + h.DeferredReason + "; rerun myce fleet upgrade when capacity recovers"
+			}
 		}
 	}
 	u.State = "complete"
@@ -871,8 +865,8 @@ func slicesContainsPhase(hosts []*fleetUpgradeHost, phase string) bool {
 	return false
 }
 
-// fleetDrain prefers live takeover. Unproved normal updates wait naturally;
-// only an explicit critical request uses the existing tier-stop policy.
+// fleetDrain prefers live takeover. A normal update defers unadoptable batch
+// work. Only an explicit critical request can initiate maintenance stops.
 func (q *Queue) fleetDrain(u *fleetUpgrade, h *fleetUpgradeHost) bool {
 	if h.StartIdentity != "" && !h.WorkerDone {
 		if h.StartProbe == "" {
@@ -883,8 +877,7 @@ func (q *Queue) fleetDrain(u *fleetUpgrade, h *fleetUpgradeHost) bool {
 		return true
 	}
 	// MY-55 discards older releases' undelivered automatic stop plans. The
-	// explicit normal stop receipts fence takeover until exact release, even
-	// if a live takeover proof returns while the stop is in progress.
+	// stop receipts from older versions keep their exact release fence.
 	h.PlannedStops = nil
 	if fleetUrgency(u.Urgency) == "normal" && q.fleetCheckpointPending(h) {
 		h.Wait = "waiting for exact release of checkpointed attempts"
@@ -899,6 +892,9 @@ func (q *Queue) fleetDrain(u *fleetUpgrade, h *fleetUpgradeHost) bool {
 		h.Takeover = true
 	}
 	if !takeover && fleetUrgency(u.Urgency) == "critical" && !q.maintainFleetCriticalStops(h) {
+		return false
+	}
+	if !takeover && fleetUrgency(u.Urgency) == "normal" && q.deferFleetRunningBatch(h) {
 		return false
 	}
 	if !takeover && !q.fleetHostQuiet(h) {

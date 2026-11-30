@@ -37,14 +37,6 @@ func (a API) registerFleetUpgrade(mux *requestMux) {
 		out, err := a.Queue.StartFleetUpgrade(request, r.Context())
 		respond(w, out, err)
 	})
-	mux.HandleFunc("POST /api/fleet/upgrade/checkpoint", func(w http.ResponseWriter, r *http.Request) {
-		var request FleetCheckpointRequest
-		if !decode(w, r, &request) {
-			return
-		}
-		out, err := a.Queue.CheckpointFleetUpgrade(request, r.Context())
-		respond(w, out, err)
-	})
 	mux.HandleFunc("GET /api/fleet/publisher", func(w http.ResponseWriter, r *http.Request) {
 		requestUnlock1 := requestReadLock(r.Context(), &a.Queue.mu)
 		key := bytes.Clone(a.Queue.s.EnrollmentReleaseKey)

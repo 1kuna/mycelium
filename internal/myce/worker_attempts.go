@@ -439,7 +439,7 @@ func (a *attemptSupervisor) run(ctx context.Context) {
 					finish(err)
 					return
 				}
-				p.applyStop(now, time.Duration(max(0, d.GraceSeconds)*float64(time.Second)), d.Kill, d.UserCancel, d.SaveAndExit)
+				p.applyStop(now, time.Duration(max(0, d.GraceSeconds)*float64(time.Second)), d.Kill, d.UserCancel, d.SaveAndExit, d.MoveReason)
 			}
 		}
 		if err := enforceWorkerWallTime(s.dir, a.job, p, now); err != nil {
@@ -574,9 +574,9 @@ func (a *attemptSupervisor) run(ctx context.Context) {
 			// would requeue before the queue can classify pressure or completion.
 			warmResult := a.job.Spec.warmPieces() && !d.UserCancel
 			warmSave := warmResult && a.job.Spec.Resumable
-			move := resultReady && s.state.Result.ownerStopReason() != ""
+			move := resultReady && (d.MoveReason != "" || s.state.Result.ownerStopReason() != "" || scarceYieldStop(s.state.Result.PriorityStop))
 			finalFileGeneration := a.job.Spec.localFiles() && !d.UserCancel
-			stopWithoutPublication := d.Stop && d.Kill && !scarceYieldStop(s.state.PriorityStop) && !warmResult && !move && !finalFileGeneration
+			stopWithoutPublication := d.Stop && d.Kill && !warmResult && !move && !finalFileGeneration
 			var resultAcknowledged, discarded bool
 			if stopWithoutPublication {
 				if canRelease {
@@ -598,7 +598,7 @@ func (a *attemptSupervisor) run(ctx context.Context) {
 					publicationBackoff.progress()
 				})
 			}
-			if err == nil && !floorRefusal && (!stopWithoutPublication || !resultReady) && (a.job.storedFileResults() || resultReady && scarceYieldStop(s.state.Result.PriorityStop)) {
+			if err == nil && !floorRefusal && (!stopWithoutPublication || !resultReady) && (a.job.storedFileResults() || move && a.job.Spec.Resumable) {
 				w.storageObserver = s.storageObserver
 				if resultReady {
 					if canRelease && !releaseSent && !warmResult && !move && !finalFileGeneration {
