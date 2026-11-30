@@ -109,6 +109,9 @@ func (s *workerMemoryShadow) sample(w Worker, m *Machine, raw float64, jobs []Jo
 	}
 	if w.supportsMemoryStops() {
 		ram.KeepGB = max(ram.KeepGB, ramStopKeep(m, runtime.GOOS))
+		if measuredLinux {
+			ram.KeepGB = max(ram.KeepGB, linuxCPUStopKeep(m))
+		}
 	}
 	if ram.CapacityGB == 0 && !m.HostMemoryBudgetMeasured {
 		total := 0.0
@@ -202,7 +205,7 @@ func (s *workerMemoryShadow) sample(w Worker, m *Machine, raw float64, jobs []Jo
 		ram := &report.Pools[0]
 		if measuredLinux {
 			sample := w.hostMemorySamples[jobKey(j)]
-			commitment, hold := attemptRAMCommitment(&j, &local, sample, at, localJobHostNeed(w, j))
+			commitment, hold := attemptRAMCommitment(&j, &local, sample, at, hostNeed(&local, j.Spec.Needs.MemoryGB, j.Spec.Needs.HostMemoryGB))
 			a.CommitmentGB, a.HoldGB = &commitment, &hold
 			ram.CommitmentGB += commitment
 			ram.HeldGB += hold

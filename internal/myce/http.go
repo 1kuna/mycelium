@@ -703,6 +703,7 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 			w.Header().Set(hostRAMGateHeader, hostRAMGateProtocol)
 			w.Header().Set(memoryShadowHeader, memoryShadowProtocol)
 			w.Header().Set(memoryStopHeader, memoryStopProtocol)
+			w.Header().Set(measuredLinuxRAMHeader, measuredLinuxRAMCapability)
 		}
 		// Liveness is a fixed-size authenticated response, not a projection.
 		// A progress probe must not wait on the OS memory observation used to
@@ -936,6 +937,7 @@ type Client struct {
 	hostRAMGateWire  *atomic.Bool
 	memoryShadowWire *atomic.Bool
 	memoryStopWire   *atomic.Bool
+	measuredLinuxRAM *atomic.Bool
 	URL              string
 	Token            string
 	endpoints        *queueEndpoints
@@ -1216,6 +1218,9 @@ func (c Client) callOnceShared(ctx context.Context, method, path string, in, out
 	}
 	if c.memoryStopWire != nil && advertisesWorkerProtocol {
 		c.memoryStopWire.Store(res.Header.Get(memoryStopHeader) == memoryStopProtocol)
+	}
+	if c.measuredLinuxRAM != nil && advertisesWorkerProtocol {
+		c.measuredLinuxRAM.Store(res.Header.Get(measuredLinuxRAMHeader) == measuredLinuxRAMCapability)
 	}
 	if c.hostRAMGateWire != nil && workerProtocolEndpoint(path) {
 		c.hostRAMGateWire.Store(res.Header.Get(hostRAMGateHeader) == hostRAMGateProtocol)

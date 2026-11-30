@@ -7,6 +7,7 @@ import (
 
 const measuredDarwinMemoryCapability = "measured_darwin_memory_v1"
 const measuredLinuxRAMCapability = "measured_linux_ram_v1"
+const measuredLinuxRAMHeader = "X-Myce-Measured-Linux-RAM"
 
 func measuredDarwinMemory(m *Machine) bool {
 	return m != nil && machineTarget(m).OS == "darwin" && darwinStopKeep(m) > 0 &&

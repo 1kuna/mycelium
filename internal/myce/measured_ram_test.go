@@ -71,7 +71,8 @@ func TestMeasuredLinuxCPUUsesSharedLiveRAM(t *testing.T) {
 	m.MemoryContainment = &MemoryContainment{State: "available"}
 	m.GPU = "xpu"
 	m.Devices = []MachineDevice{{ID: "0", Platform: "xpu", Identity: "card", Selector: "0", TotalMemoryGB: 16, BudgetGB: 16, FreeMemoryGB: 16}}
-	m.HostAvailableMemoryGB = 12
+	keep := linuxCPUStopKeep(&m)
+	m.HostAvailableMemoryGB = 10 + keep
 	cpu := submit(t, q, cpuSpec(1, 20))
 	gpu := submit(t, q, Spec{Name: "gpu", Project: "cpu-project", Run: RunSpec{Command: []string{"echo", "done"}}, Needs: ResourceNeeds{
 		Platform: Platform{Required: []string{"xpu"}}, MinHostMemoryGB: 10,
@@ -79,7 +80,7 @@ func TestMeasuredLinuxCPUUsesSharedLiveRAM(t *testing.T) {
 	worker := Worker{Machine: m, HostMemoryReserveGB: 2}
 	var sampler workerMemoryShadow
 	heartbeat := Checkin{Machine: m, period: time.Second}
-	heartbeat.Machine.MemoryShadow = sampler.sample(worker, &m, 12, nil, nil, clock.Now())
+	heartbeat.Machine.MemoryShadow = sampler.sample(worker, &m, m.HostAvailableMemoryGB, nil, nil, clock.Now())
 	heartbeat.Machine.MemoryShadow.stopForecast = true
 	reply, err := q.Checkin(heartbeat)
 	if err != nil {
@@ -90,7 +91,7 @@ func TestMeasuredLinuxCPUUsesSharedLiveRAM(t *testing.T) {
 		t.Fatalf("expected the CPU offer at its floor: %+v", first)
 	}
 	owner := q.s.Machines[m.ID]
-	if q.hostMemoryLedgers[m.ID] != nil || owner.HostMemory == nil {
+	if q.hostMemoryLedgers[m.ID] != nil || owner.HostMemory == nil || owner.HostMemory.MarginGB != keep {
 		t.Fatalf("expected measured RAM without the queue ledger: %+v", owner.HostMemory)
 	}
 	if placed := job(t, q, gpu.ID); placed.Machine != "" {

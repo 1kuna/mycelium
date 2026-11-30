@@ -1423,7 +1423,8 @@ func (w Worker) runAttempts(stop context.Context, stopLocally context.CancelFunc
 			if runtime.GOOS == "darwin" && w.processMemory != nil && w.processMemory.OwnedFootprint != nil && darwinStopKeep(&m) > 0 {
 				m.Capabilities = append(m.Capabilities, measuredDarwinMemoryCapability)
 			}
-			if runtime.GOOS == "linux" && w.memoryCeilings != nil {
+			if runtime.GOOS == "linux" && w.memoryCeilings != nil &&
+				w.Client.measuredLinuxRAM != nil && w.Client.measuredLinuxRAM.Load() {
 				m.Capabilities = append(m.Capabilities, measuredLinuxRAMCapability)
 			}
 			if w.modelSnapshots != nil {

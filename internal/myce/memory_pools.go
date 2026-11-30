@@ -440,6 +440,9 @@ func (q *Queue) pooledKeep(m *Machine) float64 {
 	if measuredDarwinMemory(m) {
 		return max(keep, darwinStopKeep(m)+m.hostMemoryIdleBurstGB)
 	}
+	if measuredLinuxRAM(m) {
+		keep = max(keep, linuxCPUStopKeep(m)+m.hostMemoryIdleBurstGB)
+	}
 	if m.CapabilityProfile != nil && usesAttemptStopForecast(m, "ram") {
 		keep = max(keep, ramStopKeep(m, m.CapabilityProfile.OS))
 	}
