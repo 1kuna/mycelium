@@ -1650,11 +1650,7 @@ func (q *Queue) fleetQuiet(now time.Time, includePending bool) bool {
 // Run time/custody fences before offering work. Later mutations close only
 // affected relations; the transaction settles them again before persistence.
 func (q *Queue) maintain() {
-	q.maintainControl(true)
-}
-
-func (q *Queue) maintainControl(refreshStartReasons bool) {
-	q.maintainPass(true, refreshStartReasons)
+	q.maintainPass(true, nil)
 }
 
 // An exact launch or Started gate needs every time and custody fence fresh.
@@ -1669,7 +1665,7 @@ func (q *Queue) maintainGate(plan bool) {
 		q.maintain()
 		return
 	}
-	q.maintainPass(false, false)
+	q.maintainPass(false, nil)
 }
 
 func (q *Queue) gatePlanningMatters(attempt Spec) bool {
@@ -1686,7 +1682,7 @@ func (q *Queue) gatePlanningMatters(attempt Spec) bool {
 	return false
 }
 
-func (q *Queue) maintainPass(plan, refreshStartReasons bool) {
+func (q *Queue) maintainPass(plan bool, checkinTiming *queueUpdateTiming) {
 	if q.stopping.Load() {
 		return
 	}
@@ -1850,9 +1846,21 @@ func (q *Queue) maintainPass(plan, refreshStartReasons bool) {
 		q.settleMaintenance()
 		return
 	}
-	q.maintainModels()
+	if checkinTiming == nil {
+		q.maintainModels()
+	} else {
+		// Check-in planning can scan the full waiting set. Keep the active
+		// journal and its exclusive writer turn, as for SQLite preparation,
+		// while releasing the physical mutex. Only committed views can read
+		// during this pass. The transaction still owns rollback and checks
+		// shutdown before it publishes any planned release or assignment.
+		_ = q.withoutQueueMutex(queueWriteJournaled, checkinTiming, true, func() error {
+			q.maintainModels()
+			return nil
+		})
+	}
 	q.settleMaintenance()
-	if refreshStartReasons {
+	if checkinTiming == nil {
 		q.refreshStartReasons()
 	}
 }

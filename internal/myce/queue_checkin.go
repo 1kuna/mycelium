@@ -123,6 +123,7 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 	var shadow shadowObservation
 	var controlReply []byte
 	var controlReplyErr error
+	var timing queueUpdateTiming
 	err = q.updateTransaction(ctx, func() error {
 		body := q.startBodyPhase("checkin_inventory")
 		defer body.finish()
@@ -439,7 +440,7 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 		q.observeRestartService(c.contact)
 		// The periodic tick refreshes compact startup explanations. Detailed
 		// reads project their own explanation from the latest committed state.
-		q.maintainControl(false)
+		q.maintainPass(true, &timing)
 		body.next("checkin_attempts")
 		reply.FleetInstructionProtocol, reply.FleetInstructionWaiting = fleetInstructionProtocol, q.fleetInstructionWaiting(hostID(&m))
 		reply.CustodianProtocol = custodianProtocol
@@ -582,7 +583,7 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 		}
 		q.settleMaintenance()
 		return nil
-	}, nil, false, func() {
+	}, &timing, false, func() {
 		if q.sharedWriter != nil || len(reply.EnvironmentPlan) != 0 || len(reply.ModelPlan) != 0 ||
 			slices.ContainsFunc(reply.Attempts, func(d AttemptDirective) bool { return d.Job != nil }) {
 			return

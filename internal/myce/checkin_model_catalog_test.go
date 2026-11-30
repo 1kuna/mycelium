@@ -21,6 +21,18 @@ func TestCheckinLargeModelCatalogWriterHold(t *testing.T) {
 	if err := q.ConfigureModels(catalog); err != nil {
 		t.Fatal(err)
 	}
+	planned := 0
+	q.observeBodyPhase = func(name string, _ time.Duration) {
+		if name != "maintain_models" {
+			return
+		}
+		planned++
+		if !q.mu.mu.TryRLock() {
+			t.Error("model maintenance ran with the physical queue mutex held")
+			return
+		}
+		q.mu.mu.RUnlock()
+	}
 	m := machine("model-catalog-worker", "cpu", "model-catalog-session")
 	m.ModelURL, m.ModelConfigHash, m.Models = "http://model.invalid", modelConfigHash(catalog), hints
 	for range 4 {
@@ -40,5 +52,8 @@ func TestCheckinLargeModelCatalogWriterHold(t *testing.T) {
 		if span.hold <= 0 || span.hold >= 250*time.Millisecond {
 			t.Fatalf("check-in held queue mutex for %s with %d registered models", span.hold, registered)
 		}
+	}
+	if planned != 4 {
+		t.Fatalf("model maintenance ran %d times, want four", planned)
 	}
 }
