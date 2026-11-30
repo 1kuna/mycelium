@@ -72,7 +72,7 @@ func (c workerFileCustody) protects(job, name string) bool {
 
 type listedAttemptFiles struct {
 	dir        cleanupDir
-	jobs       map[string][]string
+	jobs       []listedJobFiles
 	checkpoint bool
 }
 
@@ -135,6 +135,11 @@ func sweepWorkerFiles(dir, pending string, now time.Time, age time.Duration, c *
 	return result
 }
 
+type listedJobFiles struct {
+	name  string
+	files []string
+}
+
 func listAttemptFiles(anchor cleanupDir, folder string, mounts []string) (listedAttemptFiles, error) {
 	if err := anchor.checkMounts(folder, mounts, false); err != nil {
 		return listedAttemptFiles{}, err
@@ -151,7 +156,7 @@ func listAttemptFiles(anchor cleanupDir, folder string, mounts []string) (listed
 		files.Close()
 		return listedAttemptFiles{}, err
 	}
-	root := listedAttemptFiles{dir: files, jobs: map[string][]string{}, checkpoint: folder == "local-checkpoints"}
+	root := listedAttemptFiles{dir: files, checkpoint: folder == "local-checkpoints"}
 	var result error
 	for _, job := range jobs {
 		if !job.IsDir() {
@@ -175,7 +180,7 @@ func listAttemptFiles(anchor cleanupDir, folder string, mounts []string) (listed
 			result = errors.Join(result, err)
 			continue
 		}
-		root.jobs[job.Name()] = entries
+		root.jobs = append(root.jobs, listedJobFiles{name: job.Name(), files: entries})
 	}
 	return root, result
 }
@@ -196,16 +201,17 @@ func (root listedAttemptFiles) sweep(now time.Time, mounts []string, custody wor
 	var result error
 	if !checkpoint && collector != nil && collector.batch != nil {
 		var queries []Execution
-		for job, names := range listed {
-			for _, name := range names {
-				if attempt, ok := attemptFolderNumber(name); ok && !custody.protects(job, name) && !accepted(job, name) {
-					queries = append(queries, Execution{ID: job, Attempt: attempt})
+		for _, job := range listed {
+			for _, name := range job.files {
+				if attempt, ok := attemptFolderNumber(name); ok && !custody.protects(job.name, name) && !accepted(job.name, name) {
+					queries = append(queries, Execution{ID: job.name, Attempt: attempt})
 				}
 			}
 		}
 		result = collector.prefetch(queries)
 	}
-	for job, names := range listed {
+	for _, candidate := range listed {
+		job := candidate.name
 		jobDir, err := files.openChild(job)
 		if errors.Is(err, os.ErrNotExist) {
 			continue
@@ -214,7 +220,7 @@ func (root listedAttemptFiles) sweep(now time.Time, mounts []string, custody wor
 			result = errors.Join(result, collector.mountError(err))
 			continue
 		}
-		for _, name := range names {
+		for _, name := range candidate.files {
 			if err := jobDir.checkMounts(name, mounts, true); err != nil {
 				result = errors.Join(result, collector.mountError(err))
 				continue
