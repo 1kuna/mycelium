@@ -951,8 +951,12 @@ func (w Worker) startContext(ctx context.Context, s *workerStore, j Job) (starte
 	env["MYCE_CHECKPOINT_DIR"] = checkpoint
 	env["MYCE_CHECKPOINT_NOTIFY"] = checkpointSignalFile(s.dir, j)
 	delete(env, "MYCE_CHECKPOINT_PROTOCOL")
+	delete(env, "MYCE_CHECKPOINT_INTERRUPTION_SECONDS")
 	if j.Spec.localFirst() {
 		env["MYCE_CHECKPOINT_PROTOCOL"] = j.Spec.checkpointProtocol()
+	}
+	if j.Spec.localFiles() && validRate(j.CheckpointInterruptionSeconds) {
+		env["MYCE_CHECKPOINT_INTERRUPTION_SECONDS"] = strconv.FormatFloat(j.CheckpointInterruptionSeconds, 'g', -1, 64)
 	}
 	env["MYCE_PROGRESS_FILE"] = applicationProgressFile(s.dir, j)
 	if j.Spec.Program != nil {

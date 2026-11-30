@@ -95,9 +95,19 @@ func noteCheckpointTarget(j *Job, m *Machine, attempt int, generation int64) {
 	j.CheckpointTarget = &CheckpointOrigin{Target: t, Generation: generation, Attempt: attempt}
 }
 
-// Crossing targets needs the author's tested resume_compatibility for both the
-// writing target and the destination; payload portability is not evidence.
+// Crossing targets needs a verified generation in the helper's reserved
+// portable format or the author's tested resume_compatibility for both targets.
 func (q *Queue) checkpointPortableTo(j *Job, origin ExecutionTarget, m *Machine) bool {
+	if j.Spec.localFiles() {
+		save := bestFileCheckpoint(j)
+		if save != nil && save.Generation == j.CheckpointTarget.Generation && len(save.Files) == 2 {
+			_, marker := save.Files[generationMarker]
+			_, torch := save.Files[generationDirectory(save.Generation)+"/myce-torch.pt"]
+			if marker && torch {
+				return true
+			}
+		}
+	}
 	r := j.Spec.ResumeCompatibility
 	return r != nil && slices.ContainsFunc(r.Targets, func(p ResumeTarget) bool { return p.Target == origin }) && q.yieldContractMatches(j, m)
 }

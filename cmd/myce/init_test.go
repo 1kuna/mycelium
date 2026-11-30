@@ -46,6 +46,29 @@ func TestSmallestAdapterEntryDefaults(t *testing.T) {
 	}
 }
 
+func TestInitResumableTemplate(t *testing.T) {
+	t.Chdir(t.TempDir())
+	var out bytes.Buffer
+	if err := initCommand([]string{"--resumable", "--entry", "train", "--", "python", "train.py"}, &out, &out); err != nil {
+		t.Fatal(err, out.String())
+	}
+	data, err := os.ReadFile(filepath.Join(".mycelium", "adapter.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := decodeAdapter(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, _, err := adapterProfile(a, "train")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !p.Spec.Resumable || p.Spec.CheckpointPolicy != "local_files" || !strings.Contains(out.String(), "#checkpoint-recipes") {
+		t.Fatalf("resumable starter missing policy or recipes:\n%s\n%s", data, &out)
+	}
+}
+
 func TestInitWritesOneEntryFromTheLock(t *testing.T) {
 	for _, tc := range []struct {
 		name    string

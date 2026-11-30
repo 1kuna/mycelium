@@ -192,7 +192,8 @@ engines. The dev server exposes `dev-model` through its fake engine.
 
 ## Resumable commands
 
-Set `advanced: {resumable: true, checkpoint: local_files}` on the job. For
+Use `myce init --resumable -- COMMAND` or set
+`advanced: {resumable: true, checkpoint: local_files}` on the job. For
 binary and multi-file saves, open the restored generation with `load_files()`
 and write the next generation inside a save block.
 
@@ -204,8 +205,9 @@ restored = checkpoint.load_files()
 if restored is not None:
     restore_training_state(restored)
 
-with checkpoint.save_files(expected_bytes=estimated_checkpoint_bytes) as path:
-    save_training_state(path)
+if checkpoint.due():
+    with checkpoint.save_files(expected_bytes=estimated_checkpoint_bytes) as path:
+        save_training_state(path)
 ```
 
 Close the files before leaving the block. It syncs and publishes the
@@ -223,14 +225,25 @@ with StopSignal() as stop:
     while step < 100 and not stop.requested:
         # Do one bounded unit of work; make its outputs safe to retry.
         step += 1
-        checkpoint.save(step)
-    checkpoint.save(step)  # final save before exit
+        if checkpoint.due() and not stop.requested:
+            checkpoint.save(step)
+    if stop.requested:
+        checkpoint.save(step)  # final save before exit
 ```
 
 `StopSignal` sets `requested` on SIGTERM/SIGINT and restores previous handlers
 on exit. Use it on the main thread and save outside the signal handler. See
 the [checkpoint contract](../../docs/files.md#local-file-checkpoint-generations)
 for durability, disk capacity and compatible targets.
+
+`due()` combines the last measured save time and the host's measured
+interruption rate. Check it after every bounded work unit. Save when it
+returns true or when you're asked to stop. For PyTorch, use
+`save(state_dict, format="torch", expected_bytes=N)` and
+`load(format="torch")`. The helper loads tensors onto `MYCE_DEVICE` by
+default. Pass `map_location="cpu"` if the framework should place tensors
+from a mixed model and optimizer state. See the
+[runnable PyTorch example and framework recipes](../../docs/examples/run-anywhere/README.md#checkpoint-recipes).
 
 ## Tests (no GPU)
 

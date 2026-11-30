@@ -3487,8 +3487,11 @@ func (q *Queue) assign(j *Job, m *Machine, scans ...*placementScan) Job {
 		}
 	}
 	j.Progress = 0
-	if j.Spec.localFiles() && j.ResumeFiles != nil {
-		j.Progress = j.ResumeFiles.Generation
+	if j.Spec.localFiles() {
+		j.CheckpointInterruptionSeconds = q.s.HostInterruptions[hostID(m)].checkpointInterruptionInterval()
+		if j.ResumeFiles != nil {
+			j.Progress = j.ResumeFiles.Generation
+		}
 	}
 	j.YieldGeneration = 0
 	if y := j.ScarceHostYield; y != nil {

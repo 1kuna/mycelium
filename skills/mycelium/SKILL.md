@@ -145,6 +145,8 @@ myce run --entry report --wait --out accepted
   `uv.lock`. The entry sends committed `HEAD`, and untracked files that are
   not ignored refuse the run, so commit the source and ignore
   `.mycelium/receipts/`, your output folder and any local logs.
+- `myce init --resumable -- COMMAND` selects `local_files` for commands
+  using the [checkpoint helper](references/execution.md#checkpoints).
 - `--out DIR` waits, then downloads every declared output and verifies its
   size and SHA-256. Exit 0 means verified delivery; still check the content
   against your task.
