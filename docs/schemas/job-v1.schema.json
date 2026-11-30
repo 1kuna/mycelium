@@ -1629,6 +1629,9 @@
         "attempt": {
           "type": "integer"
         },
+        "checkpoint_save_seconds": {
+          "type": "number"
+        },
         "cpu_demand": {
           "$ref": "#/$defs/JobCPUDemand"
         },
@@ -1646,6 +1649,9 @@
         },
         "memory": {
           "$ref": "#/$defs/MemoryPools"
+        },
+        "move_reason": {
+          "type": "string"
         },
         "priority_stop": {
           "$ref": "#/$defs/PriorityPreemption"

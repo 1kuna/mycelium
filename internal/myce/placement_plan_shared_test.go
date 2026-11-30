@@ -423,9 +423,9 @@ func TestSharedDeviceRestartKeepsCustody(t *testing.T) {
 	}
 	requireState(t, q, third.ID, "queued")
 	// A lost worker that returns re-adopts both attempts on the shared card.
-	witness := machine("healthy", "fake")
+	witness := observer()
 	check(t, q, witness, nil)
-	clock.Advance(q.workerArrivalAllowance(q.s.Machines[m.ID]) + time.Second)
+	clock.Advance(max(LossAfter, q.workerArrivalAllowance(q.s.Machines[m.ID])) + time.Second)
 	check(t, q, witness, nil)
 	requireState(t, q, a.ID, "queued")
 	requireState(t, q, b.ID, "queued")
