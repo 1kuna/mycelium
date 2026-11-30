@@ -563,8 +563,19 @@ func (w Worker) startContext(ctx context.Context, s *workerStore, j Job) (starte
 	}
 	phaseDone(nil)
 	phaseDone = stagingMeasure(ctx, stageSharedInputs)
+	if err := w.prepareModelSnapshotResume(ctx, s, &j); err != nil {
+		var missing *ModelSnapshotResumeMissing
+		if errors.As(err, &missing) {
+			return nil, s.startFailureAt(j, launchRefused, err, w.Clock.Now())
+		}
+		return nil, err
+	}
 	sharedEnv, sharedRelease, sharedErr := w.acquireSharedInputs(context.WithValue(context.WithValue(ctx, sharedInputOwnerKey{}, s), inputTransferRecoveryKey{}, &s.inputTransferRecovering), j)
 	if sharedErr != nil {
+		var missing *ModelSnapshotResumeMissing
+		if errors.As(sharedErr, &missing) {
+			return nil, s.startFailureAt(j, launchRefused, sharedErr, w.Clock.Now())
+		}
 		if errors.Is(sharedErr, errCheckpointIOPending) {
 			return nil, fmt.Errorf("%w: shared input copy pending", errWorkerCheckpoint)
 		}
@@ -705,7 +716,8 @@ func (w Worker) startContext(ctx context.Context, s *workerStore, j Job) (starte
 			err = ctx.Err()
 		}
 		var floor *CheckpointFloorMissing
-		if errors.As(err, &floor) {
+		var missing *ModelSnapshotResumeMissing
+		if errors.As(err, &floor) || errors.As(err, &missing) {
 			s.checkpointUnavailable = false
 			return nil, s.startFailureAt(j, launchRefused, err, w.Clock.Now())
 		}

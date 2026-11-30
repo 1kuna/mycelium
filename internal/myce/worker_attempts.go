@@ -1428,7 +1428,7 @@ func (w Worker) runAttempts(stop context.Context, stopLocally context.CancelFunc
 			}
 			if w.modelSnapshots != nil {
 				// Any worker with a snapshot cache fetches missing snapshots itself.
-				m.Capabilities = append(m.Capabilities, modelSnapshotsCapability)
+				m.Capabilities = append(m.Capabilities, modelSnapshotsCapability, modelSnapshotResumeCapability)
 			}
 			m.Capabilities = slices.DeleteFunc(m.Capabilities, func(c string) bool {
 				return c == ephemeralCapability || c == ephemeralLegacyCapability || c == ephemeralSnapshotsCapability || c == "native_network" || c == "native_sidecars" || c == "native_network_partial" || strings.HasPrefix(c, "native_isolation_")

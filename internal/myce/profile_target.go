@@ -116,7 +116,10 @@ func (q *Queue) targetFitReason(dimension string, j *Job, m *Machine) string {
 						return j.Spec.ephemeralRequiredCapability() + " worker capability required: " + refusal
 					}
 				}
-				return modelSnapshotsCapability + " worker capability required (a worker with a shared model root)"
+				if j.Spec.Resumable && !contains(m.Capabilities, modelSnapshotResumeCapability) {
+					return modelSnapshotResumeCapability + " worker capability required for checkpoint model continuity"
+				}
+				return modelSnapshotsCapability + " worker capability required"
 			}
 			return "shared_inputs_v1 worker capability required"
 		}

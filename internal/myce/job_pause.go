@@ -9,10 +9,11 @@ import (
 // Pause is queue ownership, never execution or cleanup custody. Revision also
 // survives resume so a delayed request cannot release a later pause.
 type JobPause struct {
-	CheckpointFloor *CheckpointFloorMissing `json:"checkpoint_floor_missing,omitempty"`
-	Reason          string                  `json:"reason"`
-	Until           *time.Time              `json:"until,omitempty"`
-	Parent          string                  `json:"parent,omitempty"`
+	ModelSnapshotResumeMissing *ModelSnapshotResumeMissing `json:"model_snapshot_resume_missing,omitempty"`
+	CheckpointFloor            *CheckpointFloorMissing     `json:"checkpoint_floor_missing,omitempty"`
+	Reason                     string                      `json:"reason"`
+	Until                      *time.Time                  `json:"until,omitempty"`
+	Parent                     string                      `json:"parent,omitempty"`
 }
 type PauseJobRequest struct {
 	Reason         string     `json:"reason"`

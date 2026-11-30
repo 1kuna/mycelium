@@ -24,6 +24,10 @@ type checkpointPublication struct {
 }
 
 func bestFileCheckpoint(j *Job) *FileCheckpoint {
+	_, best := bestFileCheckpointAttempt(j)
+	return best
+}
+func bestFileCheckpointAttempt(j *Job) (int, *FileCheckpoint) {
 	bestAttempt := 0
 	var best *FileCheckpoint
 	for attempt, save := range j.FileCheckpoints {
@@ -33,7 +37,7 @@ func bestFileCheckpoint(j *Job) *FileCheckpoint {
 			bestAttempt = attempt
 		}
 	}
-	return best
+	return bestAttempt, best
 }
 func (q *Queue) verifyManifest(ctx context.Context, m FileManifest) error {
 	if err := ctx.Err(); err != nil {

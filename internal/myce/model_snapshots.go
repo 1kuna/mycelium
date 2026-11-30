@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"math"
 	"net"
 	"os"
@@ -328,12 +329,20 @@ func (w Worker) acquireModelSnapshots(ctx context.Context, j Job) (map[string]st
 	if err := w.modelSnapshots.cache.init(); err != nil {
 		return fail(modelSnapshotError("model_snapshot_mismatch", "io_error", err))
 	}
-	for name, m := range j.Spec.ModelSnapshots {
-		path, done, err := w.acquireModelSnapshot(ctx, j, m)
+	for _, name := range slices.Sorted(maps.Keys(j.Spec.ModelSnapshots)) {
+		m := j.Spec.ModelSnapshots[name]
+		expected := j.ResolvedModelSnapshots[name]
+		path, done, err := w.acquireModelSnapshot(ctx, j, m, expected)
+		if expected != "" && snapshotContinuityFailure(ctx, err) {
+			err = &ModelSnapshotResumeMissing{Name: name, Identity: expected}
+		}
 		if err != nil {
 			return fail(err)
 		}
 		releases = append(releases, done)
+		if j.stagedModelSnapshots != nil {
+			j.stagedModelSnapshots[name] = filepath.Base(filepath.Dir(path))
+		}
 		paths["MYCE_MODEL_"+strings.ToUpper(name)] = path
 	}
 	return paths, releases, nil
@@ -343,12 +352,12 @@ func (w Worker) acquireModelSnapshots(ctx context.Context, j Job) (map[string]st
 // model snapshot cache: an entry it already holds (no download, no source
 // read), else the local model root's hub, else the model hub. One lock per
 // declaration makes concurrent jobs share a single download.
-func (w Worker) acquireModelSnapshot(ctx context.Context, j Job, m ModelSnapshot) (path string, done func(), err error) {
+func (w Worker) acquireModelSnapshot(ctx context.Context, j Job, m ModelSnapshot, expected string) (path string, done func(), err error) {
 	c := w.modelSnapshots
 	id := snapshotIdentity(m)
 	err = c.withHubLock(ctx, id, func(scratch string) error {
 		var held bool
-		if path, done, held, err = w.acquireHeldSnapshot(ctx, j, id, m); err != nil || held {
+		if path, done, held, err = w.acquireHeldSnapshot(ctx, j, id, m, expected); err != nil || held {
 			return err
 		}
 		var input SharedInput
@@ -368,16 +377,28 @@ func (w Worker) acquireModelSnapshot(ctx context.Context, j Job, m ModelSnapshot
 		if resolveErr != nil {
 			return resolveErr
 		}
+		if expected != "" && input.key() != expected {
+			return errModelIndexStale
+		}
 		input.model = &m
 		// Learned before admission, so a host that refuses for disk reports
 		// the size and the queue charges it on the next placement.
 		w.modelIndex.learn(id, snapshotBytes(input))
 		if path, done, err = w.acquireResolvedSnapshot(ctx, j, input, root); err == nil {
-			w.modelIndex.record(c.cache.Root, m, input)
+			if m.matchesFiles(input.Manifest) {
+				w.modelIndex.record(c.cache.Root, m, input)
+			}
 		}
 		return err
 	})
 	return path, done, err
+}
+
+func snapshotContinuityFailure(ctx context.Context, err error) bool {
+	if err == nil || ctx.Err() != nil || errors.Is(err, errCheckpointIOPending) || stagingRetryable(err) && !errors.Is(err, errModelIndexStale) {
+		return false
+	}
+	return true
 }
 
 func missingLocally(err error) bool {
@@ -388,19 +409,25 @@ func missingLocally(err error) bool {
 // acquireHeldSnapshot reuses an entry this worker recorded for the same
 // declaration. Its saved recovery source keeps eviction able to re-obtain it;
 // if the entry was evicted meanwhile, the caller resolves it again.
-func (w Worker) acquireHeldSnapshot(ctx context.Context, j Job, id string, m ModelSnapshot) (string, func(), bool, error) {
-	stored, ok := w.modelIndex.lookup(id)
-	if !ok {
-		return "", nil, false, nil
+func (w Worker) acquireHeldSnapshot(ctx context.Context, j Job, id string, m ModelSnapshot, expected string) (string, func(), bool, error) {
+	key := expected
+	if key == "" {
+		stored, ok := w.modelIndex.lookup(id)
+		if !ok {
+			return "", nil, false, nil
+		}
+		key = stored.key()
 	}
-	key := stored.key()
+	if !sha256Name.MatchString(key) {
+		return "", nil, false, errModelIndexStale
+	}
 	var entry sharedEntry
 	b, err := os.ReadFile(filepath.Join(w.modelSnapshots.cache.Root, key, "ready.json"))
 	if err != nil || json.Unmarshal(b, &entry) != nil || entry.Recovery == nil || entry.Recovery.Input.key() != key {
 		return "", nil, false, nil
 	}
 	r := entry.Recovery
-	if !m.matchesFiles(r.Input.Manifest) {
+	if expected == "" && !m.matchesFiles(r.Input.Manifest) {
 		return "", nil, false, nil
 	}
 	s := r.Input

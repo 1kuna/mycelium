@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -109,6 +110,7 @@ type workerStore struct {
 	fileGeneration        int64
 	extensionFiles        checkpointIO[stagedInputs]
 	checkpointUnavailable bool
+	modelCheckpointSource checkpointIO[checkpointCopySource]
 	nasProbe              checkpointAvailability
 	nasProgress           checkpointProgressReader
 	nasPrepare            checkpointIO[string]
@@ -938,6 +940,52 @@ func scanCheckpointProgressContext(ctx context.Context, dir string, jobRoot bool
 	})
 	return latest, err
 }
+
+type checkpointCopySource struct {
+	path       string
+	generation int64
+	attempt    int
+	tied       bool
+}
+
+func selectCheckpointCopySource(j Job) (checkpointCopySource, error) {
+	entries, err := os.ReadDir(j.Checkpoint)
+	if err != nil {
+		return checkpointCopySource{}, err
+	}
+	source := j.Checkpoint
+	newest, err := scanCheckpointProgress(j.Checkpoint, true)
+	if err != nil {
+		return checkpointCopySource{}, err
+	}
+	newestAttempt := 0
+	tied := false
+	for _, e := range entries {
+		if !e.IsDir() || !strings.HasPrefix(e.Name(), "attempt-") {
+			continue
+		}
+		n, err := strconv.Atoi(strings.TrimPrefix(e.Name(), "attempt-"))
+		if err != nil || n >= j.Attempt {
+			continue
+		}
+		dir := filepath.Join(j.Checkpoint, e.Name())
+		progress, err := checkpointProgress(dir)
+		if err != nil {
+			return checkpointCopySource{}, err
+		}
+		if progress >= 0 && progress == newest {
+			tied = true
+		}
+		if progress >= 0 && (progress > newest || (progress == newest && n > newestAttempt)) {
+			tied = tied && progress == newest
+			newest = progress
+			newestAttempt = n
+			source = dir
+		}
+	}
+	return checkpointCopySource{path: source, generation: newest, attempt: newestAttempt, tied: tied}, nil
+}
+
 func prepareCheckpoint(j Job) (string, error) {
 	return prepareCheckpointCopy(j, io.Copy)
 }
@@ -956,6 +1004,15 @@ func prepareCheckpointCopySync(j Job, copyFile func(io.Writer, io.Reader) (int64
 	if err := os.MkdirAll(j.Checkpoint, 0700); err != nil {
 		return "", err
 	}
+	if j.legacyModelSource != nil {
+		source, err := selectCheckpointCopySource(j)
+		if err != nil {
+			return "", err
+		}
+		if source != *j.legacyModelSource {
+			return "", errors.New("checkpoint source changed during model staging; retry")
+		}
+	}
 	dest := attemptCheckpoint(j)
 	prepared := int64(-1)
 	if _, err := os.Stat(dest); err == nil {
@@ -964,42 +1021,30 @@ func prepareCheckpointCopySync(j Job, copyFile func(io.Writer, io.Reader) (int64
 			return dest, err
 		}
 		if progress >= 0 && !belowCheckpointFloor(&j, progress) {
-			// A prepared retry must not overwrite its own durable saves.
-			return dest, nil
+			if j.legacyModelSource != nil && progress > j.legacyModelSource.generation {
+				name := slices.Sorted(maps.Keys(j.Spec.ModelSnapshots))[0]
+				return dest, &ModelSnapshotResumeMissing{Name: name}
+			}
+			if j.legacyModelSource == nil || progress == j.legacyModelSource.generation {
+				// A prepared retry must not overwrite its own durable saves.
+				return dest, nil
+			}
 		}
 		prepared = progress
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return "", err
 	}
-	entries, err := os.ReadDir(j.Checkpoint)
-	if err != nil {
-		return "", err
-	}
-	source := j.Checkpoint
-	newest, err := scanCheckpointProgress(j.Checkpoint, true)
-	if err != nil {
-		return "", err
-	}
-	newestAttempt := 0
-	for _, e := range entries {
-		if !e.IsDir() || !strings.HasPrefix(e.Name(), "attempt-") {
-			continue
-		}
-		n, err := strconv.Atoi(strings.TrimPrefix(e.Name(), "attempt-"))
-		if err != nil || n >= j.Attempt {
-			continue
-		}
-		dir := filepath.Join(j.Checkpoint, e.Name())
-		progress, err := checkpointProgress(dir)
+	var selected checkpointCopySource
+	if j.legacyModelSource != nil {
+		selected = *j.legacyModelSource
+	} else {
+		var err error
+		selected, err = selectCheckpointCopySource(j)
 		if err != nil {
 			return "", err
 		}
-		if progress >= 0 && (progress > newest || (progress == newest && n > newestAttempt)) {
-			newest = progress
-			newestAttempt = n
-			source = dir
-		}
 	}
+	source, newest := selected.path, selected.generation
 	if observed := max(newest, prepared); belowCheckpointFloor(&j, observed) {
 		return "", &CheckpointFloorMissing{Required: checkpointResumeFloor(&j), Observed: observed}
 	}

@@ -959,6 +959,15 @@
         "reason": {
           "type": "string"
         },
+        "resolved_model_snapshots": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": [
+            "object",
+            "null"
+          ]
+        },
         "session": {
           "type": "string"
         },
@@ -4253,6 +4262,16 @@
           ],
           "x-contract": "diagnostic"
         },
+        "resolved_model_snapshots": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "type": [
+            "object",
+            "null"
+          ],
+          "x-contract": "diagnostic"
+        },
         "resource_attempts": {
           "description": "Per-attempt cumulative CPU and block I/O counters with latest I/O PSI, retaining every distinct attempt. resource_attempts_dropped reports historical evictions. Exact attempt/machine/session fenced; missing counters unknown; process-tree CPU a sampled lower bound. Observational only.",
           "items": {
@@ -4701,6 +4720,9 @@
       "properties": {
         "checkpoint_floor_missing": {
           "$ref": "#/$defs/CheckpointFloorMissing"
+        },
+        "model_snapshot_resume_missing": {
+          "$ref": "#/$defs/ModelSnapshotResumeMissing"
         },
         "parent": {
           "type": "string"
@@ -5408,6 +5430,20 @@
       "required": [
         "repo",
         "revision"
+      ],
+      "type": "object"
+    },
+    "ModelSnapshotResumeMissing": {
+      "properties": {
+        "identity": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
       ],
       "type": "object"
     },

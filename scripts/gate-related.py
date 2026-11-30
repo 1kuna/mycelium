@@ -135,6 +135,9 @@ for source in ('cache_references', 'worker_compiler_cache', 'worker_disk_candida
                'worker_hygiene_collection'):
     SUPPLEMENTAL_CONSUMERS[f'internal/myce/{source}.go'] = ('worker_disk_budget_test.go',)
 SUPPLEMENTAL_CONSUMERS['internal/myce/shared_input_custody.go'] = ('model_snapshots_test.go',)
+# Shared staging and eligibility are exercised through these worker journeys.
+SUPPLEMENTAL_CONSUMERS['internal/myce/shared_inputs.go'] = (
+    'model_snapshot_resume_test.go', 'extension_shared_input_test.go')
 
 # The monitor's tests predate the source split; it has no matching test filename.
 SUPPLEMENTAL_CONSUMERS['internal/myce/engine_health.go'] = (

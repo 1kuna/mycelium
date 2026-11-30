@@ -291,7 +291,7 @@ func jobReason(j *Job, detail bool) string {
 // its pause. Nil when nothing holds it.
 func JobHold(j *Job) *Hold {
 	if j.State == "paused" && j.Pause != nil {
-		if j.Hold != nil && (j.Hold.Kind == "paused" || j.Hold.Kind == checkpointFloorMissingHold) {
+		if j.Hold != nil && (j.Hold.Kind == "paused" || j.Hold.Kind == checkpointFloorMissingHold || j.Hold.Kind == modelSnapshotResumeHold) {
 			return j.Hold
 		}
 		return pauseHold(j)

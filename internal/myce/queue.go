@@ -2401,7 +2401,17 @@ func (q *Queue) complete(r Result, filesVerified bool, checkFailure NativeCheckF
 			}
 		}
 	}
-	if floor := missingCheckpointFloor(j, r); floor != nil && !cancelled(j) && !oomFailure && !diskFailure && !wallFailure && !wallTimeStopped(j) && j.YieldPause == nil {
+	if missing := missingModelSnapshotResume(j, r); missing != nil && !cancelled(j) && !oomFailure && !diskFailure && !wallFailure && !wallTimeStopped(j) && j.YieldPause == nil {
+		q.requeue(j, missing.Error(), false)
+		if j.State == "queued" {
+			if j.Starts > 0 {
+				j.Starts--
+				j.AdmissionRequeues++
+			}
+			q.pauseJob(j, JobPause{Reason: missing.Error(), ModelSnapshotResumeMissing: missing})
+			admissionRequeueOutcome(&outcome)
+		}
+	} else if floor := missingCheckpointFloor(j, r); floor != nil && !cancelled(j) && !oomFailure && !diskFailure && !wallFailure && !wallTimeStopped(j) && j.YieldPause == nil {
 		q.requeue(j, floor.Error(), false)
 		if j.State == "queued" {
 			if j.Starts > 0 {
@@ -3122,6 +3132,9 @@ func (q *Queue) startedWithCustody(ctx context.Context, request workerStartedReq
 			q.recordStartRefusal(j, predicate)
 			rejected = ErrStale
 			return nil
+		}
+		if err := retainResolvedModelSnapshots(j, m, r.ResolvedModelSnapshots); err != nil {
+			return err
 		}
 		if request.Custody != nil {
 			if err := q.recordNativeLaunchCustody(j, *request.Custody); err != nil {

@@ -111,6 +111,10 @@ or offering the production job.
 - `checkpoint_floor_missing`: restore a complete NAS checkpoint at or above
   the generation in the hold and run `myce resume JOB_ID`. To start from
   scratch, submit with a new submission key.
+- `model_snapshot_resume_missing`: restore the exact verified model tree on an
+  eligible worker. For an older checkpoint without a recorded identity, restore
+  the tree and its attempt receipt on the checkpoint writer. Resume the same job after restoration. Starting over
+  requires a deliberate fresh submission with a new key.
 - Staging operation `model_snapshot` with capacity `disk_free_floor`:
   `required_bytes` is the write size, `available_bytes` is measured free disk
   space (zero if omitted), and `limit_bytes` is the configured disk floor.

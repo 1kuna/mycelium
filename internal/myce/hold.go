@@ -102,6 +102,7 @@ var holdKinds = map[string]holdKind{
 	"memory_capacity":             {ownerConsumer, "estimated memory exceeds eligible pool capacity", "an eligible pool can fit the job's estimate", "check the job's memory estimate and allowed machines"},
 	"checkpoint_root":             {ownerStorage, "saved progress storage is unavailable", "the queue's checkpoint root is reachable again", "restore the queue's checkpoint storage mount"},
 	checkpointTargetHold:          {ownerQueue, "resuming on the target that wrote its checkpoint", "a host of that target can take it, or none remains in the fleet", "wait; if its checkpoints resume correctly on other targets, declare resume_compatibility for them"},
+	modelSnapshotResumeHold:       {ownerStorage, "the checkpoint model manifest is unavailable", "the exact model tree and its attempt evidence are available and the job is resumed", "ask the worker owner to restore the exact verified model snapshot on an eligible worker, then run myce resume JOB_ID; to start over, submit with a new submission key"},
 	checkpointFloorMissingHold:    {ownerStorage, "the accepted NAS checkpoint is missing", "a checkpoint at or above the required generation is restored and the job is resumed", "restore a complete checkpoint at or above the required generation, then run myce resume JOB_ID; to start from scratch, submit with a new submission key"},
 	"scarce_host_yield":           {ownerQueue, "waiting for portable work to yield a scarce host", "the yielding attempt saves its checkpoint and releases the host", "wait; nothing to do"},
 	"shared_host_backoff":         {ownerQueue, "backing off a shared host whose owner needed it", "the host's owner pressure stays quiet for the measured recovery span", "wait; another eligible host can still take it"},
@@ -201,7 +202,7 @@ var holdDiagnosticCodes = map[string]string{
 // than passing for capacity (#2184).
 var holdEfficiencyCategories = map[string]string{
 	"paused": "holds", "production_admission": "holds", hostMaintenanceJobHold: "holds", "fan_out_cap": "holds",
-	"pinned_model": "holds", checkpointTargetHold: "holds", checkpointFloorMissingHold: "holds", "reservation": "holds", "unified_cuda_headroom": "holds",
+	"pinned_model": "holds", checkpointTargetHold: "holds", checkpointFloorMissingHold: "holds", modelSnapshotResumeHold: "holds", "reservation": "holds", "unified_cuda_headroom": "holds",
 	"shared_host_backoff": "holds", "host_disabled": "holds", "reservation_active": "holds", "component_exclusion": "holds", "device_maintenance": "holds",
 	"waiting_for_builder": "preparation", "building": "preparation", "unprepared": "preparation", stagingHostRetryHold: "preparation",
 	"shared_input": "preparation", "shared_input_unreported": "preparation", stagingStorageHold: "preparation",
@@ -299,7 +300,13 @@ func pauseHold(j *Job) *Hold {
 		return nil
 	}
 	h := newHold("paused", j.Pause.Reason)
-	if floor := j.Pause.CheckpointFloor; floor != nil {
+	if missing := j.Pause.ModelSnapshotResumeMissing; missing != nil {
+		h = newHold(modelSnapshotResumeHold, j.Pause.Reason)
+		h.Reason = missing.Error()
+		if missing.Identity == "" {
+			h.Next = "ask the worker owner to restore the verified model snapshot and checkpoint-attempt receipt on the checkpoint writer, then run myce resume JOB_ID; to start over, submit with a new submission key"
+		}
+	} else if floor := j.Pause.CheckpointFloor; floor != nil {
 		h = newHold(checkpointFloorMissingHold, j.Pause.Reason)
 		h.Reason = floor.Error()
 	} else if j.Pause.Reason != "" {

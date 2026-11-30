@@ -401,6 +401,9 @@ func (q *Queue) immediateProjectionFits(j *Job, m *Machine, scan *placementScan)
 // existing strict completion/affinity choice within an equal-value band (for
 // example preparing software beside an already resident model).
 func (q *Queue) projectionTargetBetter(j, peer *Job, a, b *Machine, scan *placementScan, immediate bool) bool {
+	if writer := modelResumeWriter(j); writer != "" && (a.ID == writer) != (b.ID == writer) {
+		return a.ID == writer
+	}
 	if immediate && environmentReady(j, a) && environmentReady(peer, b) &&
 		q.s.HostMaintenance[hostID(a)].LastResort == q.s.HostMaintenance[hostID(b)].LastResort {
 		af, bf := q.resourceHintsFit(j, a), q.resourceHintsFit(peer, b)
