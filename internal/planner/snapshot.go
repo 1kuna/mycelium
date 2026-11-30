@@ -17,6 +17,7 @@ type Snapshot struct {
 type Memory struct {
 	Total, Free  int64
 	Measured     bool
+	Fixed        bool // A discrete device's usable budget from a worker without a free-memory sample.
 	IdleBurst    int64
 	OwnerReserve int64
 	StopMargin   int64
@@ -119,6 +120,7 @@ type Variant struct {
 	RAM, DeviceRAM        Size             // DeviceRAM is per device. Unified RAM is combined below.
 	DiskBytes             map[string]int64 // Affected volume IDs. The first machine volume also guards admission.
 	Preparing             bool
+	Fallback              bool // An explicitly opted-in CPU path for GPU work.
 }
 
 type Size struct {

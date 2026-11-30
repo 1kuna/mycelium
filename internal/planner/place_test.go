@@ -123,3 +123,23 @@ func TestPlaceRehomesSeveralOffersToFillAFreeSlot(t *testing.T) {
 		}
 	}
 }
+
+func TestPlaceUsesOptedInFallbackOnlyWithoutAnAcceleratorRoute(t *testing.T) {
+	a, b := testHost("a"), testHost("b")
+	b.Devices = []Device{testDevice("card", 10)}
+	j := testJob("work", 1)
+	gpu := j.Variants[0]
+	gpu.Backend, gpu.DeviceRAM.Peak = "accelerator", 1
+	j.Variants[0].Fallback = true
+	j.Variants = append(j.Variants, gpu)
+	s := Snapshot{Machines: []Machine{a, b}, Jobs: []Job{j}}
+	p := Place(s, &testClock{})
+	if len(p.Starts) != 1 || p.Starts[0].Machine != b.ID {
+		t.Fatalf("expected the accelerator over CPU fallback: %+v", p)
+	}
+	s.Machines[1].Departed = true
+	p = Place(s, &testClock{})
+	if len(p.Starts) != 1 || p.Starts[0].Machine != a.ID {
+		t.Fatalf("expected opted-in CPU fallback: %+v", p)
+	}
+}

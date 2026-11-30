@@ -57,6 +57,7 @@ func plannerSnapshot(q *Queue, reports []Checkin) planner.Snapshot {
 		pm.OffLimits = pm.OffLimits || duplicate
 		s.Machines = append(s.Machines, pm)
 	}
+	shadowScarcity(s.Machines)
 	live := q.liveJobs()
 	for _, j := range live {
 		if j.State != "queued" && j.State != "paused" && len(j.Copies) == 0 {
@@ -97,10 +98,35 @@ func shadowBytes(gib float64) int64 {
 	return int64(min(float64(math.MaxInt64/2), max(0, gib*(1<<30))))
 }
 
+func shadowScarcity(machines []planner.Machine) {
+	supply := make(map[string]int)
+	backends := make([]map[string]bool, len(machines))
+	for i, m := range machines {
+		backends[i] = make(map[string]bool)
+		for _, d := range m.Devices {
+			if m.OffLimits || m.Departed || d.OffLimits || backends[i][d.Backend] {
+				continue
+			}
+			backends[i][d.Backend] = true
+			supply[d.Backend]++
+		}
+	}
+	for i := range machines {
+		for backend := range backends[i] {
+			machines[i].Scarcity = max(machines[i].Scarcity, len(machines)-supply[backend])
+		}
+	}
+}
+
 func shadowMachine(q *Queue, m *Machine) planner.Machine {
 	target := machineTarget(m)
 	p := q.s.HostMaintenance[hostID(m)]
-	r := q.workerLiveReading(m, m)
+	r := q.hostReading(m, m, func() bool {
+		// Status has already evaluated arrival cadence for this observation.
+		// The offline queue has not received any of its replay check-ins yet.
+		now := q.clock.Now()
+		return !m.Suspect && !m.LastSeen.IsZero() && !now.Before(m.LastSeen) && q.hostHealthEvidenceValid(m, now)
+	})
 	free := r.available
 	if r.raw != nil {
 		free = *r.raw
@@ -138,12 +164,12 @@ func shadowMachine(q *Queue, m *Machine) planner.Machine {
 	}
 	for _, d := range m.Devices {
 		view := d.machine(*m)
-		device := shadowDevice(q, &view)
+		device := shadowDevice(q, &view, d.MemoryMode == "fixed")
 		device.OffLimits = device.OffLimits || strings.Contains(d.Reason, "quarantin")
 		pm.Devices = append(pm.Devices, device)
 	}
 	if m.Devices == nil && m.GPU != "" && m.GPU != "cpu" {
-		pm.Devices = append(pm.Devices, shadowDevice(q, m))
+		pm.Devices = append(pm.Devices, shadowDevice(q, m, false))
 	}
 	disks := slices.Clone(m.DiskVolumes)
 	slices.SortStableFunc(disks, func(a, b DiskVolume) int {
@@ -168,13 +194,21 @@ func shadowDiskOrder(d DiskVolume) int {
 	return 1
 }
 
-func shadowDevice(q *Queue, m *Machine) planner.Device {
+func shadowDevice(q *Queue, m *Machine, fixed bool) planner.Device {
 	d := planner.Device{ID: m.Device, Backend: m.GPU, Unified: m.UnifiedMemory,
 		OffLimits: q.deviceAdmissionBlocked(m),
 		Memory: planner.Memory{Total: shadowBytes(m.TotalMemoryGB), Free: shadowBytes(m.FreeMemoryGB),
 			OwnerReserve: shadowBytes(m.ReservedMemoryGB), Measured: m.MemoryMeasured && m.MemoryError == ""}}
+	if fixed {
+		// The adjacent worker advertises a usable budget with its configured
+		// reserve already deducted. It has no measured free-card sample.
+		d.Memory.OwnerReserve = 0
+		d.Memory.Fixed = m.TotalMemoryGB > 0 && m.MemoryError == ""
+	}
 	if p := memoryPoolReading(m, "card/"+m.Device); p != nil && p.FreeGB != nil {
 		d.Memory.Free = shadowBytes(*p.FreeGB + p.KeepGB)
+		d.Memory.StopMargin = shadowBytes(p.KeepGB)
+	} else if fixed && p != nil {
 		d.Memory.StopMargin = shadowBytes(p.KeepGB)
 	}
 	return d
@@ -192,6 +226,8 @@ func shadowJob(q *Queue, j *Job, reports []Checkin) planner.Job {
 		pj.Wait = planner.WaitingUpstream
 	} else if j.OutputAdmissionPending {
 		pj.Wait = planner.NeedsYou
+	} else if q.sharedFileHold(j) || needsNASCheckpoint(j) && !q.checkpointsAvailable() {
+		pj.Wait = planner.NeedsOwner
 	}
 	for i := range reports {
 		m := &reports[i].Machine
@@ -211,11 +247,14 @@ func shadowJob(q *Queue, j *Job, reports []Checkin) planner.Job {
 		}
 		for _, target := range shadowTargets(m) {
 			candidate := j
-			if target.GPU == "cpu" && !j.Spec.Needs.cpuOnly() {
+			if target.GPU == "cpu" && !j.Spec.Needs.cpuOnly() && !j.Spec.extensionJob() {
+				if !j.Spec.cpuFallback() {
+					continue
+				}
 				candidate = cpuFallbackCandidate(j, target)
 			}
 			if candidate == nil || !jobTargetMatches(candidate, target) || !deviceAllowed(candidate, target) ||
-				!jobBackendAllows(candidate, target.GPU) || !nativeNetworkFits(candidate, target) {
+				!jobBackendAllows(candidate, target.GPU) || !nativeNetworkFits(candidate, target) || !q.checkpointReady(candidate, target) {
 				continue
 			}
 			if candidate.Spec.extensionJob() && qualifiedExtension(candidate, target) == nil {
@@ -251,7 +290,8 @@ func shadowTargets(m *Machine) []*Machine {
 func shadowVariant(q *Queue, j *Job, m *Machine) planner.Variant {
 	target := machineTarget(m)
 	v := planner.Variant{ID: target.Platform + "/" + m.Device, Machine: m.ID, OS: target.OS, Arch: target.Arch,
-		Backend: target.Platform, Cores: j.Spec.Needs.cores(), DiskBytes: make(map[string]int64), Preparing: !environmentReady(j, m)}
+		Backend: target.Platform, Cores: j.Spec.Needs.cores(), DiskBytes: make(map[string]int64), Preparing: !environmentReady(j, m),
+		Fallback: j.CPUFallbackFrom != nil && m.GPU == "cpu"}
 	if m.GPU != "cpu" {
 		v.Devices = 1
 		v.DeviceIDs = []string{m.Device}
@@ -386,5 +426,39 @@ func TestPlannerShadowQueueOffers(t *testing.T) {
 					old != nil, result, tc.old, tc.new, tc.wait)
 			}
 		})
+	}
+}
+
+func TestPlannerShadowUsesCapturedUnifiedMemory(t *testing.T) {
+	q, clock := fixture(t)
+	m := Machine{ID: "worker", GPU: "cuda", UnifiedMemory: true, LastSeen: clock.Now(),
+		HostMemoryMeasured: true, HostAvailableMemoryGB: 24,
+		CapabilityProfile: &CapabilityProfile{SystemMemoryBytes: 64 << 30},
+		MemoryObservation: &HostMemoryObservation{TotalGB: 64, UsedGB: 32, ReserveGB: 8}}
+	if q.workerLiveReading(&m, &m).known {
+		t.Fatal("the queue has not recorded this session's cadence")
+	}
+	if ram := shadowMachine(q, &m).RAM; !ram.Measured || ram.Free != 32<<30 {
+		t.Fatalf("captured status had a qualified RAM observation: %+v", ram)
+	}
+	m.Suspect = true
+	if shadowMachine(q, &m).RAM.Measured {
+		t.Fatal("a suspect worker's RAM must remain unavailable")
+	}
+}
+
+func TestPlannerShadowPreservesCheckpointAndBackendRequirements(t *testing.T) {
+	q, _, m, spec := gpuHostFixture(t)
+	reports := []Checkin{{Machine: m}}
+	j := &Job{ID: "work", Spec: spec, State: "queued"}
+	for _, v := range shadowJob(q, j, reports).Variants {
+		if v.Backend == "cpu" {
+			t.Fatal("accelerator work without CPU fallback consent gained a CPU route")
+		}
+	}
+	j.Spec.Resumable = true
+	q.nasAvailable = false
+	if pj := shadowJob(q, j, reports); pj.Wait != planner.NeedsOwner {
+		t.Fatalf("unavailable checkpoint root must hold resumable work: %q", pj.Wait)
 	}
 }

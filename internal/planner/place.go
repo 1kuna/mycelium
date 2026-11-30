@@ -232,7 +232,7 @@ func (p *placement) bestVariant(j Job, r machineRoom) (choice, Reason) {
 }
 
 func compareVariants(a, b choice) int {
-	return cmp.Or(cmp.Compare(len(a.devices), len(b.devices)), cmp.Compare(a.start.Variant, b.start.Variant),
+	return cmp.Or(prefer(!a.variant.Fallback, !b.variant.Fallback), cmp.Compare(len(a.devices), len(b.devices)), cmp.Compare(a.start.Variant, b.start.Variant),
 		slices.Compare(a.start.Devices, b.start.Devices))
 }
 
@@ -253,7 +253,7 @@ func (p *placement) compareRoutes(j Job, a, b route) int {
 		}
 		return value
 	}
-	return cmp.Or(cmp.Compare(p.demand[a.host], p.demand[b.host]),
+	return cmp.Or(prefer(!a.variant.Fallback, !b.variant.Fallback), cmp.Compare(p.demand[a.host], p.demand[b.host]),
 		active(x.Machine).Compare(active(y.Machine)),
 		prefer(!slices.Contains(j.RepeatedStops, x.ID), !slices.Contains(j.RepeatedStops, y.ID)),
 		cmp.Compare(scarcity(x.Machine, a.choice), scarcity(y.Machine, b.choice)),

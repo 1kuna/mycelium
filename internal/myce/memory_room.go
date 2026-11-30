@@ -70,6 +70,13 @@ func (q *Queue) workerLiveMemoryReading(m, w *Machine) (live float64, known bool
 }
 
 func (q *Queue) workerLiveReading(m, w *Machine) hostLiveReading {
+	return q.hostReading(m, w, func() bool {
+		now := q.clock.Now()
+		return q.workerFresh(w, now) && q.hostHealthEvidenceValid(w, now)
+	})
+}
+
+func (q *Queue) hostReading(m, w *Machine, fresh func() bool) hostLiveReading {
 	r := hostLiveReading{known: w.HostMemoryMeasured && w.HostMemoryError == "", at: w.LastSeen}
 	if w.CapabilityProfile != nil {
 		r.physical = float64(w.CapabilityProfile.SystemMemoryBytes) / (1 << 30)
@@ -97,11 +104,9 @@ func (q *Queue) workerLiveReading(m, w *Machine) hostLiveReading {
 		// the raw sample is absent, the launch gate still checks keep.
 		r.margin = 0
 	}
-	if hostHasUnifiedCUDA(m) {
-		now := q.clock.Now()
-		if !validHostMemoryObservation(o) || r.physical <= 0 || w.CapabilityProfile == nil || w.CapabilityProfile.SystemMemoryBytes == 0 || !q.workerFresh(w, now) || !q.hostHealthEvidenceValid(w, now) {
-			r.capacity, r.known, r.raw = min(r.capacity, 0), false, nil
-		}
+	if hostHasUnifiedCUDA(m) && (!validHostMemoryObservation(o) || r.physical <= 0 ||
+		w.CapabilityProfile == nil || w.CapabilityProfile.SystemMemoryBytes == 0 || !fresh()) {
+		r.capacity, r.known, r.raw = min(r.capacity, 0), false, nil
 	}
 	return r
 }

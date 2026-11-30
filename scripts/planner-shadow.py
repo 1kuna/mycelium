@@ -53,7 +53,7 @@ def compare(proof):
         elif before and not after:
             counts[f"bug: legacy offer missing ({reason})"] += 1
         elif after and not before:
-            counts["improvement: additional offer"] += 1
+            counts["review: additional offer"] += 1
         elif before and after != before:
             # An assignment changed. Replay gives no payload timings, so a
             # different destination earns no improvement credit here.
