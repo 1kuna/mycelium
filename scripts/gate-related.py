@@ -308,7 +308,8 @@ def select(base):
             packages.setdefault(pathlib.Path('internal/authoring'), set()).add('TestAdapterQuality')
             packages.setdefault(pathlib.Path('cmd/myce'), set()).update((
                 'TestAdapterStrictSelectedEntryAndLiteralArgs', 'TestAdapterNativeRecipeBeforeResultWrapping',
-                'TestProfileRequirementReasonsResolveAndAdapterSchema', 'TestScenarioWorker'))
+                'TestProfileRequirementReasonsResolveAndAdapterSchema', 'TestRequirementReasonsRawJobStaleInventory',
+                'TestScenarioWorker'))
             continue
         if path.parent == pathlib.Path('internal/scenario'):
             packages.setdefault(pathlib.Path('internal/myce'), set()).add('TestScenario')

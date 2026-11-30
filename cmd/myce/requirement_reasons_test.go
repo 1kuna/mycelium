@@ -20,6 +20,7 @@ import (
 )
 
 func TestRequirementReasonsAdapterAndProfileSubmission(t *testing.T) {
+	binary := devTestBinary(t)
 	state := t.TempDir()
 	d, err := myce.StartDev(myce.DevConfig{EnvironmentCacheLimit: 1 << 30, Address: "127.0.0.1:0", Database: filepath.Join(state, "queue.db"), Checkpoints: filepath.Join(state, "checkpoints"), FileStore: filepath.Join(state, "files"), Token: "reasons-fixture", GPU: "cpu", Workers: 1, Interval: 10 * time.Millisecond})
 	if err != nil {
@@ -37,7 +38,6 @@ func TestRequirementReasonsAdapterAndProfileSubmission(t *testing.T) {
 		}
 		return false
 	})
-	binary := devTestBinary(t)
 	for _, format := range []string{"adapter", "profile"} {
 		t.Run(format, func(t *testing.T) {
 			root := t.TempDir()
@@ -101,6 +101,12 @@ func TestRequirementReasonsAdapterAndProfileSubmission(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRequirementReasonsRawJobStaleInventory(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), devTestTimeout)
+	defer cancel()
+	const host = "fixture-worker"
 	// Raw job YAML has only the shared Spec field, not the legacy request map.
 	raw := filepath.Join(t.TempDir(), "job.yaml")
 	text := fmt.Sprintf("name: raw-reason\nproject: test\nclass: experiment\nrun: {command: [echo, ok]}\nneeds: {cpu_cores: 1, memory_gb: 1, platform: cpu}\nallowed_machines: [%q]\nrequirement_reasons: {host: 'data_residency: private raw-job explanation'}\n", host)
