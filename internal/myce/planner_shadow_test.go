@@ -214,7 +214,7 @@ func shadowJob(q *Queue, j *Job, reports []Checkin) planner.Job {
 			if target.GPU == "cpu" && !j.Spec.Needs.cpuOnly() {
 				candidate = cpuFallbackCandidate(j, target)
 			}
-			if candidate == nil || !jobTargetMatches(candidate, target) ||
+			if candidate == nil || !jobTargetMatches(candidate, target) || !deviceAllowed(candidate, target) ||
 				!jobBackendAllows(candidate, target.GPU) || !nativeNetworkFits(candidate, target) {
 				continue
 			}
@@ -269,10 +269,15 @@ func shadowVariant(q *Queue, j *Job, m *Machine) planner.Variant {
 		ram += device
 	}
 	v.RAM = shadowSize(q.currentMemoryEvidence(), key, ram)
+	v.RAM.Minimum = shadowBytes(j.Spec.Needs.MinHostMemoryGB)
+	if m.UnifiedMemory {
+		v.RAM.Minimum += shadowBytes(j.Spec.Needs.MinDeviceMemoryGB)
+	}
 	if v.Devices > 0 && !m.UnifiedMemory {
 		key.Pool = "card"
 		e := q.currentMemoryEvidence()
 		v.DeviceRAM = shadowSize(e, key, 0)
+		v.DeviceRAM.Minimum = shadowBytes(j.Spec.Needs.MinDeviceMemoryGB / float64(v.Devices))
 		if needsXPUCardInputEvidence(j, key) {
 			estimate := e.expectedXPUCard(j, key, ref, m.TotalMemoryGB, m.TotalMemoryGB, true)
 			if estimate.Evidence.Level != "unknown" {

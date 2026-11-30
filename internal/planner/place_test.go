@@ -99,3 +99,27 @@ func TestPlaceRehomesAnOfferToFillAFreeSlot(t *testing.T) {
 		t.Fatalf("an offer could move into spare capacity: %+v", p)
 	}
 }
+
+func TestPlaceRehomesSeveralOffersToFillAFreeSlot(t *testing.T) {
+	machines := []Machine{testHost("a"), testHost("b"), testHost("c"), testHost("d")}
+	for i := range machines {
+		machines[i].Cores = 1
+	}
+	jobs := []Job{testJob("one", 1), testJob("two", 1), testJob("three", 1), testJob("four", 1)}
+	hosts := [][2]string{{"a", "c"}, {"c", "d"}, {"a", "b"}, {"a", "b"}}
+	for i := range jobs {
+		jobs[i].QueuedAt = time.Unix(int64(i+1), 0)
+		v := jobs[i].Variants[0]
+		jobs[i].Variants = []Variant{v, v}
+		jobs[i].Variants[0].Machine, jobs[i].Variants[1].Machine = hosts[i][0], hosts[i][1]
+	}
+	p := Place(Snapshot{Machines: machines, Jobs: jobs}, &testClock{})
+	if len(p.Starts) != 4 || len(p.Waiting) != 0 {
+		t.Fatalf("two offers can move to fill all slots: %+v", p)
+	}
+	for i, want := range []string{"c", "d", "b", "a"} {
+		if p.Starts[i].Machine != want {
+			t.Fatalf("start %d: want machine %s, got %+v", i, want, p.Starts[i])
+		}
+	}
+}

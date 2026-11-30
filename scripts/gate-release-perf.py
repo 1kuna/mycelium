@@ -189,24 +189,32 @@ def compare(deployed, candidate, report):
         metric(f"check-in {name} (ms)", old, new, 1e6, max(old * 1.5, old + 10_000_000))
 
     old, new = deployed["jobs"], candidate["jobs"]
+    old_round = deployed["offer_round"]
+    new_round = candidate["offer_round"]
     paused = deployed.get("paused", {}) | candidate.get("paused", {})
-    print("waiting job                          deployed -> candidate", file=report)
+    print("waiting job                          deployed -> candidate (first offer sweep)", file=report)
     for job in sorted(old.keys() | new.keys()):
         before, after = old.get(job), new.get(job)
+        before_round, after_round = old_round.get(job, 0), new_round.get(job, 0)
         label = ""
         if before is None or after is None:
             label = " SNAPSHOT DIFFERENCE"
+        elif bool(before) != (before_round > 0) or bool(after) != (after_round > 0):
+            label = " INVALID OFFER SWEEP"
         elif paused.get(job) and after:
             label = " REGRESSION (paused job offered)"
         elif before and not after:
             label = " REGRESSION"
+        elif before and after_round > before_round:
+            label = " REGRESSION (later offer)"
         elif before and after and before != after:
             label = " REVIEW PLACEMENT"
         elif after and not before:
-            print(f"{job}  waiting -> {after} NEW OFFER", file=report)
-            continue
-        passed &= not label
-        print(f"{job}  {before or 'waiting'} -> {after or 'waiting'}{label}", file=report)
+            label = " NEW OFFER"
+        passed &= label in ("", " NEW OFFER")
+        start = f"{before} ({before_round})" if before else "waiting"
+        finish = f"{after} ({after_round})" if after else "waiting"
+        print(f"{job}  {start} -> {finish}{label}", file=report)
     print("PASS" if passed else "FAIL", file=report)
     return passed
 

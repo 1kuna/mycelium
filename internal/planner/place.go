@@ -89,7 +89,7 @@ func Place(s Snapshot, clock Clock) Plan {
 			}
 		}
 		j := w.job
-		r, reason := p.bestRoute(j, w.hosts, -1)
+		r, reason := p.bestRoute(j, w.hosts, nil)
 		if reason.Kind != "" {
 			if rearranged, ok := p.rehomeStart(w, starts); ok {
 				r, reason = rearranged, Reason{}
@@ -114,28 +114,50 @@ func Place(s Snapshot, clock Clock) Plan {
 	return out
 }
 
-// A job can fit through a slot already promised in this plan if that offer
-// can move directly into spare capacity. Only proposals can be rearranged here.
+// Search shortest chains of unissued offers. Each edge exchanges one offer
+// for another on the same machine. Apply the chain only after finding its
+// spare destination, so a failed search leaves the plan intact.
 func (p *placement) rehomeStart(w *pending, starts []plannedStart) (route, bool) {
-	for i := len(starts) - 1; i >= 0; i-- {
-		a := starts[i]
-		if !slices.Contains(w.hosts, a.host) || len(a.job.hosts) < 2 {
-			continue
+	type exchange struct {
+		job     *pending
+		parent  int
+		offer   int
+		inbound route
+	}
+	search := []exchange{{job: w, parent: -1, offer: -1}}
+	seen := make([]bool, len(starts))
+	for head := 0; head < len(search); head++ {
+		node := search[head]
+		var blocked []int
+		for i := head; search[i].parent >= 0; i = search[i].parent {
+			blocked = append(blocked, search[i].inbound.host)
 		}
-		source := p.rooms[a.host].clone()
-		source.consume(a.choice, -1)
-		c, wait := p.bestVariant(w.job, source)
-		if wait.Kind != "" {
-			continue
+		if node.offer >= 0 {
+			if next, wait := p.bestRoute(node.job.job, node.job.hosts, blocked); wait.Kind == "" {
+				for i := head; search[i].offer >= 0; i = search[i].parent {
+					step := search[i]
+					start := &starts[step.offer]
+					p.rooms[start.host].consume(start.choice, -1)
+					p.rooms[next.host].consume(next.choice, 1)
+					start.route = next
+					next = step.inbound
+				}
+				return next, true
+			}
 		}
-		next, wait := p.bestRoute(a.job.job, a.job.hosts, a.host)
-		if wait.Kind != "" {
-			continue
+		for i := len(starts) - 1; i >= 0; i-- {
+			a := starts[i]
+			if seen[i] || len(a.job.hosts) < 2 || !slices.Contains(node.job.hosts, a.host) || slices.Contains(blocked, a.host) {
+				continue
+			}
+			source := p.rooms[a.host].clone()
+			source.consume(a.choice, -1)
+			c, wait := p.bestVariant(node.job.job, source)
+			if wait.Kind == "" {
+				seen[i] = true
+				search = append(search, exchange{a.job, head, i, route{a.host, c}})
+			}
 		}
-		p.rooms[a.host] = source
-		p.rooms[next.host].consume(next.choice, 1)
-		starts[i].route = next
-		return route{host: a.host, choice: c}, true
 	}
 	return route{}, false
 }
@@ -158,11 +180,11 @@ func (p *placement) essentialDevices(w *pending, c choice) []int {
 	return essential
 }
 
-func (p *placement) bestRoute(j Job, hosts []int, exclude int) (route, Reason) {
+func (p *placement) bestRoute(j Job, hosts, blocked []int) (route, Reason) {
 	best := route{host: -1}
 	var wait Reason
 	for _, i := range hosts {
-		if i == exclude {
+		if slices.Contains(blocked, i) {
 			continue
 		}
 		c, reason := p.bestVariant(j, p.rooms[i])

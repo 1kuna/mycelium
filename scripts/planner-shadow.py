@@ -35,6 +35,7 @@ def planner_probe(source):
 
 def compare(proof):
     old, new = proof["jobs"], proof["planner"]
+    paused = proof.get("paused", {})
     counts = Counter()
     for job in sorted(old.keys() | new.keys()):
         candidate = new.get(job, {})
@@ -42,8 +43,13 @@ def compare(proof):
         before = old.get(job)
         if job not in old or job not in new:
             counts["bug: missing job in one replay projection"] += 1
-        elif proof.get("paused", {}).get(job) and after:
-            counts["bug: paused job offered"] += 1
+        elif paused.get(job):
+            if before or after:
+                counts["bug: paused job offered"] += 1
+            elif reason != "paused by you":
+                counts["bug: planner did not explain the pause"] += 1
+            else:
+                counts["same pause"] += 1
         elif before and not after:
             counts[f"bug: legacy offer missing ({reason})"] += 1
         elif after and not before:
@@ -59,6 +65,8 @@ def compare(proof):
     print(f"Workers and waiting jobs compared: {proof['workers']}, {len(old.keys() | new.keys())}")
     for label, count in sorted(counts.items()):
         print(f"{count:5}  {label}")
+    if not any(not paused.get(job) for job in old):
+        print("No unpaused waiting jobs in the snapshot. Placement parity is unverified.")
     return not any(label.startswith("bug:") for label in counts)
 
 

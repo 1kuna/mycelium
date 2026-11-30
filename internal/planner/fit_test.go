@@ -21,6 +21,8 @@ func TestPlaceDecidesFromFacts(t *testing.T) {
 			j.Variants[0].RAM = Size{Peak: 45, Raised: 100, RetryFloor: 50}
 		}, WaitingForMemory},
 		{"physical", func(_ *Machine, j *Job) { j.Variants[0].RAM.Peak = 101 }, CannotRun},
+		{"declared minimum exceeds physical RAM", func(_ *Machine, j *Job) { j.Variants[0].RAM.Minimum = 101 }, CannotRun},
+		{"declared minimum exceeds free RAM", func(_ *Machine, j *Job) { j.Variants[0].RAM.Minimum = 81 }, WaitingForMemory},
 		{"disk floor after planned writes", func(_ *Machine, j *Job) { j.Variants[0].DiskBytes = map[string]int64{"work": 61} }, NeedsOwner},
 		{"no disk sample", func(m *Machine, _ *Job) { m.Disks = nil }, NeedsOwner},
 		{"slice size", func(m *Machine, _ *Job) { m.Slice = &Slice{Memory: 9} }, CannotRun},

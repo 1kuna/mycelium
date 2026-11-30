@@ -61,7 +61,7 @@ func (d deviceRoom) size(s Size) int64 {
 	if s == (Size{}) || s.Raised <= 0 && s.Peak <= 0 && s.FamilyPeak <= 0 {
 		// Unmeasured discrete work gets a whole card. Current contention
 		// cannot turn it into a smaller estimate.
-		return max(d.reach(), d.total-d.margin)
+		return max(s.Minimum, d.reach(), d.total-d.margin)
 	}
 	return sizeFor(s, d.reach())
 }
@@ -140,19 +140,19 @@ func (r machineRoom) diskFits(v Variant) bool {
 func sizeFor(s Size, reach int64) int64 {
 	switch {
 	case s.Raised > 0:
-		return max(s.Peak, min(s.Raised, reach))
+		return max(s.Minimum, s.Peak, min(s.Raised, reach))
 	case s.Peak > 0:
-		return s.Peak
+		return max(s.Minimum, s.Peak)
 	case s.FamilyPeak > 0:
-		return s.FamilyPeak
+		return max(s.Minimum, s.FamilyPeak)
 	default:
 		// Hints for first runs never turn a physical fit into a permanent veto.
 		for _, estimate := range []int64{s.Hint, s.Prior} {
 			if estimate > 0 {
-				return min(estimate, reach)
+				return max(s.Minimum, min(estimate, reach))
 			}
 		}
-		return reach
+		return max(s.Minimum, reach)
 	}
 }
 
@@ -160,6 +160,7 @@ func combinedSize(ram, device Size, reach int64) int64 {
 	if device == (Size{}) {
 		return sizeFor(ram, reach)
 	}
+	ram.Minimum += device.Minimum
 	// A combined measurement must come from a single unified-memory sample.
 	// Legacy separate declarations are useful only as a first-run hint.
 	if ram.Peak > 0 || ram.Raised > 0 || ram.FamilyPeak > 0 {

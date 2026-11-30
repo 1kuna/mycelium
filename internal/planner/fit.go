@@ -49,7 +49,7 @@ func (r machineRoom) fits(j Job, v Variant, unified bool) (choice, Reason) {
 			if d.Backend != v.Backend || d.OffLimits || d.Unified != unified || !allows(v.DeviceIDs, d.ID) {
 				continue
 			}
-			if !unified && d.total > 0 && v.DeviceRAM.Peak > d.total {
+			if !unified && d.total > 0 && max(v.DeviceRAM.Peak, v.DeviceRAM.Minimum) > d.total {
 				continue
 			}
 			compatible++
@@ -90,7 +90,10 @@ func (r machineRoom) fits(j Job, v Variant, unified bool) (choice, Reason) {
 		return choice{}, miss
 	}
 
-	peak := v.RAM.Peak
+	peak := max(v.RAM.Peak, v.RAM.Minimum)
+	if unified {
+		peak = max(peak, v.RAM.Minimum+v.DeviceRAM.Minimum)
+	}
 	if r.ram.total > 0 && peak > r.ram.total || r.Slice != nil && peak > r.Slice.Memory {
 		return choice{}, miss
 	}
