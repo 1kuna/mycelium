@@ -211,7 +211,7 @@ func compactStatusJob(j *Job) Job {
 		PriorityPolicy: j.PriorityPolicy, QueueOrder: j.QueueOrder, ApplicationProgress: j.ApplicationProgress,
 		ExecutionCause: j.ExecutionCause, CleanupCause: j.CleanupCause,
 		NativeIsolationRefusals: j.NativeIsolationRefusals,
-		Timing:                  j.Timing, Liveness: j.Liveness, WallTime: j.WallTime, Progress: j.Progress,
+		Timing:                  j.Timing, Liveness: j.Liveness, WallTime: j.WallTime, Progress: j.Progress, Stall: j.currentStall(),
 		CheckpointInputExpiries: j.CheckpointInputExpiries,
 		// The whitelist drops the frozen reason maps (raw text). Carry their
 		// sanitized markers so the summary matches the per-job read (#748).

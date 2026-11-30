@@ -1,11 +1,152 @@
 package myce
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
+	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 )
+
+func TestAttemptStallLearnedDurationAndProgress(t *testing.T) {
+	for _, channel := range []string{"quiet", "cpu", "io", "work_dir", "application", "logs"} {
+		t.Run(channel, func(t *testing.T) {
+			q, clock, m, spec := observationFixture(t)
+			// Finish the faster sample last so a last-duration-only bound
+			// would flag the quiet fixture before the observed slow run.
+			for _, d := range []time.Duration{60 * time.Second, 30 * time.Second} {
+				j := startObservation(t, q, m, spec)
+				clock.Advance(d)
+				finish(t, q, &j, true)
+			}
+			j := startObservation(t, q, m, spec)
+			wait := q.waitIndex()
+			readWait := func() WaitState {
+				t.Helper()
+				r, err := wait.waitFor(context.Background(), WaitRequest{IDs: []string{j.ID}}, 0)
+				if err != nil || len(r.Jobs) != 1 {
+					t.Fatalf("wait: %+v, %v", r, err)
+				}
+				return r.Jobs[0]
+			}
+			before := readWait()
+			r := AttemptReport{Execution: Execution{ID: j.ID, Attempt: j.Attempt}, Session: j.Session, Started: true}
+			var cpu, dir livenessCounter
+			var signals LivenessReport
+			for i := 0; i <= 24; i++ {
+				if i > 0 {
+					clock.Advance(5 * time.Second)
+				}
+				value := func(name string) float64 {
+					if channel == name {
+						return float64(i/3 + 1)
+					}
+					return 1
+				}
+				signals.CPU = cpu.observe(value("cpu"), nil, clock.Now(), signals.CPU)
+				signals.WorkDir = dir.observe(value("work_dir"), nil, clock.Now(), signals.WorkDir)
+				r.Liveness = signals.aged(clock.Now())
+				readBytes := uint64(value("io"))
+				r.Resources = &AttemptResources{SampledAt: clock.Now(), IO: AttemptIO{ReadBytes: &readBytes}}
+				r.ApplicationProgress = progressReport(value("application"), 100, "records")
+				r.ApplicationProgress.UpdatedAt = clock.Now() // Rewrites alone cannot advance.
+				if channel == "logs" && i%3 == 0 {
+					if err := q.AppendLog(LogChunk{Result: Result{Execution: r.Execution, Machine: m.ID, Session: j.Session}, Offset: int64(i + 1), Text: "output"}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				reply, err := q.Checkin(Checkin{Machine: m, period: 5 * time.Second, AttemptProtocol: keyedAttemptProtocol, Attempts: []AttemptReport{r}})
+				if err != nil || len(reply.Attempts) != 1 || reply.Attempts[0].Stop || reply.Attempts[0].Kill {
+					t.Fatalf("attempt interrupted: %+v, %v", reply.Attempts, err)
+				}
+				got := readWait()
+				wantStall := channel == "quiet" && i >= 18
+				if got.State != "running" || (got.Stall != nil) != wantStall {
+					t.Fatalf("observation %d: %+v", i, got)
+				}
+			}
+			alerts := alertsOf(q, "stalled")
+			if channel != "quiet" {
+				if len(alerts) != 0 {
+					t.Fatal(alerts)
+				}
+				return
+			}
+			got := readWait()
+			stall := got.Stall
+			if got.Revision <= before.Revision || stall.Basis != "learned_duration" || stall.BoundSeconds != 90 || stall.DurationSamples != 2 || stall.CPU != "unchanged" || stall.IO != "unchanged" || stall.WorkDir != "unchanged" || stall.ApplicationProgress != "no advance observed" {
+				t.Fatalf("learned verdict: %+v", stall)
+			}
+			status, err := q.cachedCompactStatusJSON()
+			if err != nil {
+				t.Fatal(err)
+			}
+			var compact CompactStatus
+			if err := json.Unmarshal([]byte(status), &compact); err != nil {
+				t.Fatal(err)
+			}
+			if len(compact.Jobs) != 1 || !reflect.DeepEqual(compact.Jobs[0].Stall, stall) ||
+				!slices.ContainsFunc(compact.Alerts, func(g StatusAlertGroup) bool { return g.Kind == "stalled" && g.Count == 1 }) ||
+				!reflect.DeepEqual(runtimeJob(t, q, j.ID).Stall, stall) ||
+				len(alerts) != 1 || alerts[0].State != "open" || !reflect.DeepEqual(alerts[0].Stall, stall) {
+				t.Fatalf("status and health disagree with wait: %+v, %+v", compact.Jobs, alerts)
+			}
+			if receipt, err := q.jobSnapshot(j.ID); err != nil || !reflect.DeepEqual(receipt.Stall, stall) {
+				t.Fatalf("job status: %+v, %v", receipt, err)
+			}
+			clock.Advance(5 * time.Second)
+			r.ApplicationProgress = progressReport(2, 100, "records")
+			r.ApplicationProgress.UpdatedAt = clock.Now()
+			if _, err := q.Checkin(Checkin{Machine: m, period: 5 * time.Second, AttemptProtocol: keyedAttemptProtocol, Attempts: []AttemptReport{r}}); err != nil {
+				t.Fatal(err)
+			}
+			if recovered := readWait(); recovered.Stall != nil || recovered.Revision <= got.Revision || alertsOf(q, "stalled")[0].State != "closed" {
+				t.Fatalf("progress did not close stall: %+v", recovered)
+			}
+		})
+	}
+}
+
+func TestAttemptStallFallbackUsesCheckinCadence(t *testing.T) {
+	for _, cadence := range []time.Duration{5 * time.Second, 15 * time.Second} {
+		t.Run(cadence.String(), func(t *testing.T) {
+			q, clock, m, spec := observationFixture(t)
+			j := startObservation(t, q, m, spec)
+			r := AttemptReport{Execution: Execution{ID: j.ID, Attempt: j.Attempt}, Session: j.Session, Started: true}
+			send := func() *AttemptStall {
+				t.Helper()
+				if _, err := q.Checkin(Checkin{Machine: m, period: cadence, AttemptProtocol: keyedAttemptProtocol, Attempts: []AttemptReport{r}}); err != nil {
+					t.Fatal(err)
+				}
+				return runtimeJob(t, q, j.ID).Stall
+			}
+			if stall := send(); stall != nil {
+				t.Fatal(stall)
+			}
+			clock.Advance(attemptLivenessMaxAge)
+			if stall := runtimeJob(t, q, j.ID).Stall; stall != nil {
+				t.Fatal("missing check-ins counted as quiet reports", stall)
+			}
+			// Return with a gap beyond the established arrival window. The
+			// fallback starts a new window without spending the silent time.
+			clock.Advance(cadence)
+			if stall := send(); stall != nil {
+				t.Fatal(stall)
+			}
+			n := int(attemptLivenessMaxAge / cadence)
+			for i := 1; i <= n; i++ {
+				clock.Advance(cadence)
+				stall := send()
+				if i < n && stall != nil || i == n && (stall == nil || stall.Kind != "stalled" || stall.Basis != "checkin_cadence" || stall.DurationSamples != 0 || stall.CPU != "unavailable") {
+					t.Fatalf("check-in %d of %d: %+v", i, n, stall)
+				}
+			}
+		})
+	}
+}
 
 func TestAttemptLivenessAdvancingIdleUnknownAndFencing(t *testing.T) {
 	q, clock, m, spec := observationFixture(t)

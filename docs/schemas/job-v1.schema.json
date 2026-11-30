@@ -1057,6 +1057,64 @@
       ],
       "type": "object"
     },
+    "AttemptStall": {
+      "properties": {
+        "application_progress": {
+          "type": "string"
+        },
+        "attempt": {
+          "type": "integer"
+        },
+        "basis": {
+          "type": "string"
+        },
+        "bound_seconds": {
+          "type": "number"
+        },
+        "checkins": {
+          "type": "integer"
+        },
+        "cpu": {
+          "type": "string"
+        },
+        "duration_samples": {
+          "type": "integer"
+        },
+        "elapsed_seconds": {
+          "type": "number"
+        },
+        "idle_seconds": {
+          "type": "number"
+        },
+        "io": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "log_output": {
+          "type": "string"
+        },
+        "work_dir": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "basis",
+        "attempt",
+        "elapsed_seconds",
+        "idle_seconds",
+        "bound_seconds",
+        "checkins",
+        "cpu",
+        "io",
+        "work_dir",
+        "application_progress",
+        "log_output"
+      ],
+      "type": "object"
+    },
     "AttemptStopObservation": {
       "properties": {
         "at": {
@@ -4377,6 +4435,10 @@
         },
         "staging_timings": {
           "$ref": "#/$defs/StagingTimings",
+          "x-contract": "diagnostic"
+        },
+        "stall": {
+          "$ref": "#/$defs/AttemptStall",
           "x-contract": "diagnostic"
         },
         "start_by_explicit": {
@@ -7917,6 +7979,9 @@
         "actual_seconds": {
           "type": "number"
         },
+        "durations": {
+          "$ref": "#/$defs/durationRange"
+        },
         "execution": {
           "$ref": "#/$defs/Execution"
         },
@@ -8060,6 +8125,25 @@
         "id",
         "attempt",
         "pause"
+      ],
+      "type": "object"
+    },
+    "durationRange": {
+      "properties": {
+        "max_seconds": {
+          "type": "number"
+        },
+        "min_seconds": {
+          "type": "number"
+        },
+        "samples": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "min_seconds",
+        "max_seconds",
+        "samples"
       ],
       "type": "object"
     },

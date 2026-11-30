@@ -73,6 +73,13 @@ func (q *Queue) detectRemainingHealth() {
 		if terminal(j.State) || cancelled(j) {
 			continue
 		}
+		if stall := j.currentStall(); stall != nil {
+			host := j.Machine
+			if m := q.s.Machines[j.Machine]; m != nil {
+				host = hostID(m)
+			}
+			observe("stalled/"+j.ID, true, HealthAlert{Kind: stall.Kind, Host: host, Project: j.Spec.Project, JobID: j.ID, Attempt: j.Attempt, Stall: stall})
+		}
 		missing := slices.ContainsFunc(requirementReasonStatus(j), func(r RequirementReasonStatus) bool {
 			return (r.Constraint == "host" || r.Constraint == "device") && r.ReasonSource == "missing"
 		})
@@ -141,7 +148,7 @@ func (q *Queue) detectRemainingHealth() {
 		}
 	}
 	for key := range q.s.Health.Conditions {
-		managed := strings.HasPrefix(key, "reports/") || strings.HasPrefix(key, "recipe/") || strings.HasPrefix(key, "cache/") || strings.HasPrefix(key, "pin-reason/") || strings.HasPrefix(key, "target/") || strings.HasPrefix(key, "update/")
+		managed := strings.HasPrefix(key, "reports/") || strings.HasPrefix(key, "recipe/") || strings.HasPrefix(key, "cache/") || strings.HasPrefix(key, "pin-reason/") || strings.HasPrefix(key, "target/") || strings.HasPrefix(key, "update/") || strings.HasPrefix(key, "stalled/")
 		if managed && !seen[key] {
 			q.observeCurrentHealth(key, false, HealthAlert{})
 		}

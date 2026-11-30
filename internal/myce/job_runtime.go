@@ -18,6 +18,7 @@ type JobRuntime struct {
 }
 
 func (q *Queue) projectRuntime(j *Job) {
+	j.Stall = j.currentStall()
 	q.projectWallTime(j)
 	q.projectLiveness(j)
 	if j.ApplicationProgress != nil {
@@ -60,6 +61,9 @@ func (q *Queue) projectRuntime(j *Job) {
 
 func runtimeText(j *Job) string {
 	text := wallTimeText(j)
+	if j.Stall != nil {
+		text += "; " + j.Stall.String()
+	}
 	if j.Liveness != nil {
 		text += "; " + livenessText(j.Liveness)
 	}

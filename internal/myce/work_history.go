@@ -79,6 +79,7 @@ type WorkObservation struct {
 	SampleID         string             `json:"sample_id,omitempty"`
 	// LastSeconds is the last accepted attempt's duration, Started to completion.
 	LastSeconds float64        `json:"last_seconds,omitempty"`
+	Durations   durationRange  `json:"durations,omitempty,omitzero"`
 	Forbidden   bool           `json:"forbidden,omitempty"`
 	StaleReason string         `json:"stale_reason,omitempty"`
 	Source      string         `json:"source,omitempty"`
@@ -91,6 +92,21 @@ type WorkObservation struct {
 	Attempt     int            `json:"attempt"`
 }
 
+// Keep the observed range per exact workload identity, including plain commands
+// whose existing Samples field counts a different kind of evidence.
+type durationRange struct {
+	Min     float64 `json:"min_seconds"`
+	Max     float64 `json:"max_seconds"`
+	Samples int     `json:"samples"`
+}
+
+func (r durationRange) add(seconds float64) durationRange {
+	if r.Samples == 0 {
+		return durationRange{Min: seconds, Max: seconds, Samples: 1}
+	}
+	return durationRange{Min: min(r.Min, seconds), Max: max(r.Max, seconds), Samples: r.Samples + 1}
+}
+
 type WorkTiming struct {
 	HistoryReason   string          `json:"history_reason,omitempty"`
 	PlacementReason string          `json:"placement_reason,omitempty"`
@@ -100,7 +116,8 @@ type WorkTiming struct {
 	Key             *ObservationKey `json:"key,omitempty"`
 	// LastAcceptedSeconds is this kind of work's last accepted duration when
 	// the attempt began. It is history, not a forecast or deadline.
-	LastAcceptedSeconds *float64 `json:"last_accepted_seconds,omitempty"`
+	LastAcceptedSeconds *float64      `json:"last_accepted_seconds,omitempty"`
+	Durations           durationRange `json:"durations,omitempty,omitzero"`
 	// Deprecated: mirrors LastAcceptedSeconds for the adjacent release (MY-42).
 	PredictedSeconds *float64 `json:"predicted_seconds,omitempty"`
 	ActualSeconds    *float64 `json:"actual_seconds,omitempty"`
@@ -301,7 +318,9 @@ func (q *Queue) beginWorkTiming(j *Job) {
 	if seconds, ok := q.lastAcceptedSeconds(key); ok {
 		last, mirror := seconds, seconds
 		j.Timing.LastAcceptedSeconds, j.Timing.PredictedSeconds = &last, &mirror
-		j.Timing.Samples = q.s.WorkObservations[identityHash(key)].Samples
+		point := q.s.WorkObservations[identityHash(key)]
+		j.Timing.Samples = point.Samples
+		j.Timing.Durations = point.Durations
 		return
 	}
 	j.Timing.HistoryReason = "no accepted matching measurement"
@@ -376,6 +395,12 @@ func (q *Queue) recordWorkObservation(j *Job, r Result, _ ...any) {
 			point.Samples++
 		}
 	}
+	if old.Forbidden || old.StaleReason != "" {
+		point.Durations = durationRange{}
+	} else if point.Durations.Samples == 0 && validRate(old.LastSeconds) {
+		point.Durations = point.Durations.add(old.LastSeconds)
+	}
+	point.Durations = point.Durations.add(seconds)
 	point.LastSeconds = seconds
 	q.putWorkObservation(key, point)
 	q.recordWorkLearning(j, old, exists, point)

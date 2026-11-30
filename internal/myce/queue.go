@@ -2951,6 +2951,15 @@ func (q *Queue) appendLogs(chunks []LogChunk, requestCtx context.Context) error 
 	if err := q.writeQueue(&batch, nil, nil, queueWriteLocked); err != nil {
 		return err
 	}
+	if j.canObserveStall() && j.Attempt == l.Attempt && j.Machine == l.Machine && j.Session == l.Session {
+		p := &j.stallProgress
+		for _, chunk := range chunks {
+			if chunk.Text != "" && (chunk.Offset == 0 || chunk.Offset > p.logOffset) {
+				p.logAt = q.clock.Now()
+				p.logOffset = max(p.logOffset, chunk.Offset)
+			}
+		}
+	}
 	if m := q.s.Machines[l.Machine]; m != nil && m.Session == l.Session {
 		q.touchMachine(m.ID) // Contact only; see the result path.
 		m.LastSeen = q.clock.Now()
@@ -3049,6 +3058,7 @@ func cloneJob(j *Job) Job {
 	out.LedgerEntries = j.LedgerEntries
 	out.planningCPUWork = j.planningCPUWork
 	out.gpuSharingRun = j.gpuSharingRun // Immutable and replaced on every change.
+	out.stallProgress = j.stallProgress
 	return out
 }
 func cloneMachine(m *Machine) Machine {
@@ -3255,6 +3265,7 @@ func (q *Queue) reconcileAttemptReport(m *Machine, report *AttemptReport, progre
 				j.Attempt = copy.Attempt
 				j.Machine = m.ID
 				j.Session = m.Session
+				j.Stall, j.stallProgress = nil, stallProgress{}
 				j.AllocatedDevices = slices.Clone(copy.AllocatedDevices)
 				j.restorePoolCustody(copy)
 				j.CPUDemand = copy.CPUDemand
@@ -3290,7 +3301,7 @@ func (q *Queue) reconcileAttemptReport(m *Machine, report *AttemptReport, progre
 		// durable save at the stop/finalization event, never on status.
 		j.YieldGeneration = max(j.YieldGeneration, report.Progress)
 	}
-	q.retainAttemptResources(j, report.Resources)
+	resources := q.retainAttemptResources(j, report.Resources)
 	retainInputsStagedAt(j, report.InputsStagedAt)
 	retainStagingTimings(j, report.StagingTimings)
 	retainLaunchTimings(j, report.LaunchTimings)
@@ -3317,8 +3328,10 @@ func (q *Queue) reconcileAttemptReport(m *Machine, report *AttemptReport, progre
 		j.Progress = report.Progress
 		noteCheckpointTarget(j, allocationMachine(m, j.AllocatedDevices), j.Attempt, report.Progress)
 	}
+	oldApp := j.ApplicationProgress
 	q.retainApplicationProgress(j, report, m)
 	q.retainLiveness(j, report)
+	q.observeAttemptStall(j, m, report, oldApp, resources)
 	if j.State == "stopping" {
 		return q.stoppingAttemptDirective(j)
 	}
@@ -3453,6 +3466,7 @@ func (q *Queue) assign(j *Job, m *Machine, scans ...*placementScan) Job {
 	j.gpuSharingRun = nil
 	j.ApplicationProgress = nil
 	j.Liveness = nil
+	j.Stall, j.stallProgress = nil, stallProgress{}
 	now := q.clock.Now()
 	j.PriorityPolicy = q.priorityMatch(j.Spec)
 	j.FaultEvidence = nil
