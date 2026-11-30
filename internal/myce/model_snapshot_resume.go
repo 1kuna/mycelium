@@ -116,11 +116,11 @@ func (w Worker) prepareModelSnapshotResume(ctx context.Context, s *workerStore, 
 	return nil
 }
 
-// Prefer a currently eligible checkpoint writer which may still hold the
-// model bytes. Before the start-gate receipt, only that worker has usage
-// evidence. Other routes may still give the consumer an actionable hold.
+// Before the start-gate receipt, only the checkpoint writer has legacy
+// usage evidence. Prefer it when eligible. Other routes can still give the
+// consumer an actionable hold.
 func modelResumeWriter(j *Job) string {
-	if !j.Spec.Resumable || len(j.Spec.ModelSnapshots) == 0 || len(j.Copies) == 0 {
+	if !j.Spec.Resumable || len(j.Spec.ModelSnapshots) == 0 || len(j.ResolvedModelSnapshots) > 0 || len(j.Copies) == 0 {
 		return ""
 	}
 	var writer int
