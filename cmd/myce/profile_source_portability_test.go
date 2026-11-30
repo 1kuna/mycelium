@@ -10,7 +10,13 @@ import (
 
 	"mycelium/internal/authoring"
 	"mycelium/internal/filestore"
+	"mycelium/internal/myce"
 )
+
+func freezeProfileSource(ctx context.Context, root string, source profileSource, dest string) (myce.FileRef, error) {
+	ref, err := filestore.FreezeSource(ctx, root, source, dest)
+	return myce.FileRef(ref), err
+}
 
 func TestProfileScopedSourceRefusesInputStagingAlias(t *testing.T) {
 	root := t.TempDir()

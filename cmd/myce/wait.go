@@ -8,6 +8,7 @@ import (
 	"os"
 	"time"
 
+	"mycelium/internal/authoring"
 	"mycelium/internal/cli"
 	"mycelium/internal/myce"
 )
@@ -31,6 +32,10 @@ func exitCode(err error) int {
 	var queueErr *cli.ExitError
 	if errors.As(err, &queueErr) {
 		return queueErr.Code
+	}
+	var refusal *authoring.SubmissionRefusal
+	if errors.As(err, &refusal) {
+		return refusal.ExitCode()
 	}
 	var e *exitError
 	if errors.As(err, &e) {

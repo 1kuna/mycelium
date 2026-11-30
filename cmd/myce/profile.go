@@ -18,7 +18,6 @@ import (
 	"time"
 
 	"mycelium/internal/authoring"
-	"mycelium/internal/filestore"
 	"mycelium/internal/myce"
 )
 
@@ -209,10 +208,7 @@ func profileFailure(out io.Writer, r *profileReceipt, code int, reason string) e
 	return waitError(code, reason)
 }
 
-type profileOverrides struct {
-	Class, Deadline, Platform, Supersedes *string
-	Foreground                            bool
-}
+type profileOverrides = authoring.SubmissionOverrides
 
 func runProfile(ctx context.Context, name string, args []string, itemInputs map[string]string, key, notify, config, joining, address, token string, out, errOut io.Writer, overrides ...profileOverrides) error {
 	p, root, data, err := readProfile(name)
@@ -233,109 +229,16 @@ func readProfile(name string) (authoring.Profile, string, []byte, error) {
 	return profile, root, data, err
 }
 
-// attachEnvironmentLock uploads a relative inline lock and its companions,
-// read from the project root like inputs. Absolute paths stay queue-side reads.
-func attachEnvironmentLock(s *myce.Spec, root string) error {
-	e := &s.Environment
-	if e.LockFile == "" || filepath.IsAbs(e.LockFile) || e.Files != nil {
-		return nil
-	}
-	files, err := myce.ReadEnvironmentLock(e.Backend, e.LockFile, filepath.Join(root, e.LockFile), e.LockFile, "submitter", "project-root")
-	if err != nil {
-		return err
-	}
-	e.Files = files
-	return nil
-}
-
 func runPreparedProfile(ctx context.Context, root string, p authoring.Profile, data []byte, args []string, itemInputs map[string]string, key, notify, config, joining, address, token string, out, errOut io.Writer, overrides ...profileOverrides) error {
 	var override profileOverrides
 	if len(overrides) > 0 {
 		override = overrides[0]
 	}
-	if override.Supersedes != nil {
-		p.Supersedes = *override.Supersedes
+	plan, err := authoring.PlanSubmission(ctx, root, p, data, args, itemInputs, override, errOut)
+	if err != nil {
+		return err
 	}
-	if override.Class != nil {
-		if *override.Class == "" {
-			return waitError(64, "class must not be empty")
-		}
-		p.Class = *override.Class
-		if p.Priority != "" {
-			// Match submit's legacy normalization: built-in classes use their
-			// matching priority; custom classes have no legacy priority.
-			switch p.Class {
-			case "production", "deadline", "experiment":
-				p.Priority = p.Class
-			default:
-				p.Priority = ""
-			}
-		}
-	}
-	if override.Deadline != nil {
-		d, err := time.Parse(time.RFC3339, *override.Deadline)
-		if err != nil {
-			return waitError(64, "deadline must be RFC3339")
-		}
-		p.Deadline = &d
-	}
-	if p.Native == nil && len(p.Targets) == 0 && !myce.WantsCommandDiscovery(p.Spec) && authoring.IsProduction(p.Spec) {
-		return waitError(64, "profile_invalid: "+authoring.ProductionTargetsRequired)
-	}
-	for _, advice := range p.PlacementAdvisories() {
-		fmt.Fprintln(errOut, "placement advisory: "+advice)
-	}
-	var err error
-	itemRefs := myce.FileManifest{}
-	for dest, local := range itemInputs {
-		authored := local
-		if !filestore.SourceInputName(dest) || local == "" {
-			return waitError(64, "profile_input_invalid: invalid per-submission input")
-		}
-		if _, exists := p.Inputs[dest]; exists {
-			return waitError(64, "profile_input_invalid: destination overlaps a profile input")
-		}
-		if !filepath.IsAbs(local) {
-			local = filepath.Join(root, local)
-		}
-		itemRefs[dest], err = myce.IdentifyFile(local)
-		if err != nil {
-			return waitError(64, "profile_input_invalid: "+myce.PathReadError("inputs."+dest, "submitter", authored, "project-root", "", err).Error())
-		}
-	}
-	// A profile declares its inputs as local file mappings; they lower to the
-	// existing immutable files manifest. Outputs retain their ordinary job names.
-	intent := authoring.Digest(struct {
-		Profile string
-		Args    []string
-	}{string(data), args})
-	if override.Class != nil || override.Deadline != nil {
-		intent = authoring.Digest(struct {
-			Intent, Class string
-			Deadline      *time.Time
-		}{intent, p.Class, p.Deadline})
-	}
-	if p.Supersedes != "" {
-		intent = authoring.Digest([]string{intent, p.Supersedes})
-	}
-	// Uploaded lock bytes are intent: an in-place edit is a new submission, and
-	// reusing an explicit key with changed bytes conflicts.
-	if err = attachEnvironmentLock(&p.Spec, root); err != nil {
-		return waitError(64, "profile_input_invalid: "+err.Error())
-	}
-	if len(p.Environment.Files) > 0 {
-		intent = authoring.Digest(struct {
-			Intent      string
-			Environment map[string][]byte
-		}{intent, p.Environment.Files})
-	}
-	if len(itemRefs) > 0 {
-		// Local filenames are not identity: identical bytes at another path adopt.
-		intent = authoring.Digest(struct {
-			Intent string
-			Inputs myce.FileManifest
-		}{intent, itemRefs})
-	}
+	p = plan.Profile
 	receipts := filepath.Join(root, ".mycelium", "receipts")
 	if err = os.MkdirAll(receipts, 0700); err != nil {
 		return err
@@ -369,90 +272,17 @@ func runPreparedProfile(ctx context.Context, root string, p authoring.Profile, d
 		}
 		dir = filepath.Join(receipts, authoring.Digest([]string{p.Project, key}))
 		err = readProfileJSON(filepath.Join(dir, "receipt.json"), &r)
-		if err == nil && r.Intent != intent {
+		if err == nil && r.Intent != plan.Intent {
 			return waitError(65, "submission_key_conflict: local intent differs; use a new key")
 		}
 		if err != nil && !os.IsNotExist(err) {
 			return err
 		}
 	}
-	var sourceIdentity string
-	inputRefs := myce.FileManifest{}
-	commonRefs := myce.FileManifest{}
-	sharedRefs := myce.FileManifest{}
 	if r.Key == "" {
-		p.Source, sourceIdentity, err = filestore.IdentifySource(ctx, root, p.Source)
+		key, err = plan.Identify(ctx, key)
 		if err != nil {
-			return waitError(64, "profile_source_invalid: source unavailable or dirty HEAD; commit it or declare allow_dirty")
-		}
-		for dest, local := range p.Inputs {
-			authored := local
-			if !filestore.SourceInputName(dest) {
-				return waitError(64, "profile_invalid: invalid input name")
-			}
-			if !filepath.IsAbs(local) {
-				local = filepath.Join(root, local)
-			}
-			inputRefs[dest], err = myce.IdentifyFile(local)
-			if err != nil {
-				return waitError(64, "profile_input_invalid: "+myce.PathReadError("inputs."+dest, "submitter", authored, "project-root", "", err).Error())
-			}
-		}
-		for dest, ref := range inputRefs {
-			// Per-piece bytes differ by piece; keep learned-memory identity common.
-			if !strings.HasPrefix(dest, myce.PlainPiecePrefix) {
-				commonRefs[dest] = ref
-			}
-		}
-		if p.Inputs == nil {
-			p.Inputs = map[string]string{}
-		}
-		for dest, local := range itemInputs {
-			p.Inputs[dest] = local
-			inputRefs[dest] = itemRefs[dest]
-		}
-		for name := range inputRefs {
-			for parent := filepath.Dir(name); parent != "."; parent = filepath.Dir(parent) {
-				if _, exists := inputRefs[parent]; exists {
-					return waitError(64, "profile_input_invalid: input destinations overlap")
-				}
-			}
-		}
-		for name, input := range p.SharedInputs {
-			if input.Local != "" {
-				if input.NAS != "" || len(input.Manifest) > 0 {
-					return waitError(64, "profile_input_invalid: local shared input cannot also use NAS")
-				}
-				local := input.Local
-				if !filepath.IsAbs(local) {
-					local = filepath.Join(root, local)
-				}
-				ref, e := myce.IdentifyFile(local)
-				if e != nil {
-					return waitError(64, "profile_input_invalid: cannot identify shared input")
-				}
-				if input.SHA256 != "" && input.SHA256 != ref.SHA256 {
-					return waitError(64, "profile_input_invalid: shared input "+name+": sha256 differs")
-				}
-				if input.SizeBytes != 0 && input.SizeBytes != ref.SizeBytes {
-					return waitError(64, "profile_input_invalid: shared input "+name+": size differs")
-				}
-				input.SHA256, input.SizeBytes = ref.SHA256, ref.SizeBytes
-				p.SharedInputs[name] = input
-				sharedRefs[name] = ref
-			}
-		}
-		if key == "" {
-			key = "profile-" + authoring.Digest(struct {
-				Intent, Source string
-				Inputs         myce.FileManifest
-			}{intent, sourceIdentity, inputRefs})
-			if len(p.SharedInputs) > 0 {
-				key = "profile-" + authoring.Digest(struct {
-					Base   string
-					Shared map[string]myce.SharedInput
-				}{key, p.SharedInputs})
-			}
+			return err
 		}
 		dir = filepath.Join(receipts, authoring.Digest([]string{p.Project, key}))
 		err = readProfileJSON(filepath.Join(dir, "receipt.json"), &r)
@@ -466,156 +296,30 @@ func runPreparedProfile(ctx context.Context, root string, p authoring.Profile, d
 			return err
 		}
 		defer myce.RemoveOwnedTree(stage)
-		source := filepath.Join(stage, "source.tar")
-		ref, err := freezeProfileSource(ctx, root, p.Source, source)
+		frozen, err := plan.Freeze(ctx, stage, key)
 		if err != nil {
-			return waitError(64, "profile_source_invalid: cannot snapshot declared source")
-		}
-		_, afterIdentity, err := filestore.IdentifySource(ctx, root, p.Source)
-		if err != nil || afterIdentity != sourceIdentity {
-			return waitError(65, "profile_source_changed: source changed while freezing")
-		}
-		s := p.Spec
-		s.AuthoringOrigin = myce.OriginProfile
-		if p.Adapter {
-			s.AuthoringOrigin = myce.OriginAdapter
-		}
-		s.SubmissionKey = ""
-		s.RequireTarget = p.Native == nil
-		s.Files = myce.FileManifest{".myce-source.tar": ref}
-		// All newly frozen profiles prepare source and input overlays on the worker
-		// before prelaunch. Existing receipts retain their frozen wire spec.
-		uploadPrefix := "files/"
-		uploads := map[string]string{uploadPrefix + ".myce-source.tar": "source.tar"}
-		for dest, local := range p.Inputs {
-			if !filestore.PortablePath(dest) || dest == ".myce-source.tar" {
-				return waitError(64, "profile_invalid: invalid input name")
-			}
-			if !filepath.IsAbs(local) {
-				local = filepath.Join(root, local)
-			}
-			inputRef := inputRefs[dest]
-			var e error
-			frozen := filepath.Join(stage, "input-"+authoring.Digest(dest))
-			if e = copyProfileInput(local, frozen); e != nil {
-				return e
-			}
-			actual, e := myce.IdentifyFile(frozen)
-			if e != nil || actual != inputRef {
-				return waitError(65, "profile_input_changed: input changed while freezing")
-			}
-			stored := ".myce-inputs/" + authoring.Digest(dest)
-			uploads[uploadPrefix+stored] = filepath.Base(frozen)
-			s.Files[stored] = inputRef
-		}
-		for name, input := range p.SharedInputs {
-			if input.Local == "" {
-				continue
-			}
-			local := input.Local
-			if !filepath.IsAbs(local) {
-				local = filepath.Join(root, local)
-			}
-			frozen := filepath.Join(stage, "shared-"+authoring.Digest(name))
-			if e := copyProfileInput(local, frozen); e != nil {
-				return e
-			}
-			actual, e := myce.IdentifyFile(frozen)
-			if e != nil || actual != sharedRefs[name] {
-				return waitError(65, "profile_input_changed: shared input changed while freezing")
-			}
-			input.Local = ""
-			s.SharedInputs[name] = input
-			uploads["shared/"+name] = filepath.Base(frozen)
-		}
-		if p.Native != nil {
-			e, err := authoring.FreezeExtension(*p.Native, source)
-			if err != nil {
-				return waitError(64, "adapter_invalid: "+err.Error())
-			}
-			p.Native = &e
-			s.Extension, s.ExtensionDigest = e.Name+"@"+e.Version, e.Digest
-			if err = saveProfileJSON(filepath.Join(stage, "extension.json"), e); err != nil {
-				return err
-			}
-		}
-		s.ProfileMemory = authoring.Digest(struct {
-			Run    myce.RunSpec
-			Check  []string
-			Inputs myce.FileManifest
-			Class  string
-		}{p.Run, p.Check, commonRefs, p.MemoryClass})
-		// Shared read-only data is common to every item. Keep its identity separate
-		// from private destinations and include it in measured memory comparability.
-		if len(s.SharedInputs) > 0 {
-			s.ProfileMemory = authoring.Digest(struct {
-				Base   string
-				Shared map[string]myce.SharedInput
-			}{s.ProfileMemory, s.SharedInputs})
-		}
-		if p.Execution != nil {
-			s.ProfileMemory = authoring.Digest(struct {
-				Base      string
-				Execution *myce.ExecutionSpec
-			}{s.ProfileMemory, p.Execution})
-		}
-		if p.MemoryClass == "per_item" {
-			s.ProfileMemory = authoring.Digest(struct {
-				Base   string
-				Args   []string
-				Inputs myce.FileManifest
-			}{s.ProfileMemory, args, itemRefs})
-		}
-		s.Inputs = nil
-		command := append(append([]string{}, p.Run.Command...), args...)
-		// Reuse native staging: extract once, then replace source paths with
-		// explicit inputs before linkage checks and before any member launches.
-		s.PrepareSource = true
-		for dest := range p.Inputs {
-			stored := ".myce-inputs/" + authoring.Digest(dest)
-			s.Files[dest], uploads["files/"+dest] = s.Files[stored], uploads["files/"+stored]
-			delete(s.Files, stored)
-			delete(uploads, "files/"+stored)
-		}
-		if p.Native != nil {
-			s.ProfileMemory = ""
-			s.Args = append(s.Args, args...)
-			s.Run = myce.RunSpec{}
-		} else if s.Execution != nil {
-			s.Execution.Main.Command = authoring.CheckedCommand(append(s.Execution.Main.Command, args...), p.Check)
-		} else {
-			s.Run.Command = authoring.CheckedCommand(command, p.Check)
-		}
-
-		s.SubmissionKey = key
-		if err := myce.ValidateTargetPortability(s); err != nil {
-			return waitError(64, "profile_invalid: "+err.Error())
-		}
-		if err = s.Validate(); err != nil {
-			return waitError(64, "profile_invalid: "+err.Error())
-		}
-		dir = filepath.Join(receipts, authoring.Digest([]string{p.Project, key}))
-		err = readProfileJSON(filepath.Join(dir, "receipt.json"), &r)
-		if err != nil && !os.IsNotExist(err) {
 			return err
 		}
-		if r.Key == "" {
-			r = profileReceipt{Key: key, Nonce: rand.Text(), Project: p.Project, Intent: intent, Status: "intent", Observation: "not_armed", Delivery: "not_configured", Spec: s, Uploads: uploads}
-			if err = saveProfileJSON(filepath.Join(stage, "receipt.json"), r); err != nil {
+		if frozen.Extension != nil {
+			if err = saveProfileJSON(filepath.Join(stage, "extension.json"), frozen.Extension); err != nil {
 				return err
 			}
-			if err = os.Rename(stage, dir); err != nil {
-				return err
-			}
-			parent, e := os.Open(receipts)
-			if e != nil {
-				return e
-			}
-			err = parent.Sync()
-			parent.Close()
-			if err != nil {
-				return err
-			}
+		}
+		r = profileReceipt{Key: key, Nonce: rand.Text(), Project: p.Project, Intent: plan.Intent, Status: "intent", Observation: "not_armed", Delivery: "not_configured", Spec: frozen.Spec, Uploads: frozen.Uploads}
+		if err = saveProfileJSON(filepath.Join(stage, "receipt.json"), r); err != nil {
+			return err
+		}
+		if err = os.Rename(stage, dir); err != nil {
+			return err
+		}
+		parent, e := os.Open(receipts)
+		if e != nil {
+			return e
+		}
+		err = parent.Sync()
+		parent.Close()
+		if err != nil {
+			return err
 		}
 	}
 	if token == "" {
@@ -755,20 +459,6 @@ func runPreparedProfile(ctx context.Context, root string, p authoring.Profile, d
 		return profileFailure(out, &r, 74, "wakeup_not_armed: job retained; check notifier configuration and retry")
 	}
 	return json.NewEncoder(out).Encode(r)
-}
-
-func copyProfileInput(src, dest string) error {
-	in, err := os.Open(src)
-	if err != nil {
-		return err
-	}
-	defer in.Close()
-	out, err := os.OpenFile(dest, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
-	if err != nil {
-		return err
-	}
-	_, err = io.Copy(out, in)
-	return errors.Join(err, out.Sync(), out.Close())
 }
 
 func profileUploadRef(s myce.Spec, name string) myce.FileRef {

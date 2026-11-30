@@ -1,6 +1,8 @@
 package main
 
 import (
+	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -26,7 +28,7 @@ func devTestBinary(t *testing.T) string {
 			// Reuse the compiled bytes, with the same path and independent inode
 			// as an ordinary go test. A gate-owned image outside this suite is
 			// deliberately excluded by stopCLIObserverFixtures.
-			devBinary.err = copyProfileInput(binary, devBinary.path)
+			devBinary.err = copyTestBinary(binary, devBinary.path)
 			if devBinary.err == nil {
 				devBinary.err = os.Chmod(devBinary.path, 0700)
 			}
@@ -48,4 +50,18 @@ func versionedFixtureLDFlags(version string) string {
 		flags = "-w " + flags
 	}
 	return flags
+}
+
+func copyTestBinary(src, dest string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.OpenFile(dest, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		return err
+	}
+	_, err = io.Copy(out, in)
+	return errors.Join(err, out.Sync(), out.Close())
 }

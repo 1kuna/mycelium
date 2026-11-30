@@ -302,8 +302,16 @@ def select(base):
             packages.setdefault(pathlib.Path('internal/filestore'), set()).update((
                 'TestProfileSourceExplicitAndStable', 'TestProfileSourceKeepsInTreeSymlinks',
                 'TestProfileSourceBoundsBranchingSymlinks'))
+            if path.name == 'identify.go':
+                packages.setdefault(pathlib.Path('internal/filestore'), set()).add('TestFreezePathVerifiesAndCleansPartialFile')
             packages.setdefault(pathlib.Path('internal/myce'), set()).add('TestJobSourceExtractionAndInputCustody')
             packages.setdefault(pathlib.Path('cmd/myce'), set()).update(('TestProfileSourcePaths', 'TestScenarioWorker'))
+            continue
+        if name == 'internal/authoring/submission.go':
+            packages.setdefault(pathlib.Path('cmd/myce'), set()).update((
+                'TestProfilePerItemDev', 'TestProfileLocalSharedInputIdentity',
+                'TestProfileUrgencyOverridesFrozenReceipt', 'TestAdapterStrictSelectedEntryAndLiteralArgs',
+                'TestProfileImportInterruptedAndRecovered', 'TestProfileQueueFailurePersistsIntent'))
             continue
         if name == 'internal/myce/file_import_client.go':
             packages.setdefault(pathlib.Path('cmd/myce'), set()).add('TestProfileImportInterruptedAndRecovered')
