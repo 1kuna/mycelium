@@ -100,6 +100,11 @@ func (q *Queue) yieldContractMatches(j *Job, m *Machine) bool {
 // Authored pins without a hard host reason and target labels without an OS/arch
 // reason are deliberately not evidence for excluding another capable host.
 func (q *Queue) scarceDemandHost(j *Job) (string, string) {
+	// Planning may pass a candidate already sized for one target. Hardware
+	// uniqueness must use the same frozen intent at planning and stop delivery.
+	if stored := q.s.Jobs[j.ID]; stored != nil {
+		j = stored
+	}
 	if !finiteYieldJob(j) || j.State != "queued" || cancelled(j) || !dependencyReady(j) {
 		return "", ""
 	}
@@ -144,6 +149,13 @@ func (q *Queue) scarceDemandHost(j *Job) (string, string) {
 		physical := Job{Spec: Spec{Needs: copy.Spec.Needs, AllowedMachines: copy.Spec.AllowedMachines, ExcludedMachines: copy.Spec.ExcludedMachines}}
 		physical.Spec.Needs.Tools = nil // Missing software is not a hardware exclusion.
 		physical.Spec.Needs.Network = false
+		if n := &physical.Spec.Needs; n.Memory == "auto" {
+			// Auto sizing always supplies a positive RAM declaration. Compare
+			// hard floors here; the sized candidate still has to pass readiness
+			// and the release planner before any stop can be authorized.
+			n.HostMemoryGB = max(n.MinHostMemoryGB, minimumHostMemoryGB)
+			n.MemoryGB = n.MinDeviceMemoryGB
+		}
 		if gpu := physical.Spec.Needs.GPU; gpu != nil && strings.TrimSpace(reasons["device"]) == "" {
 			selection := *gpu
 			selection.Devices = nil

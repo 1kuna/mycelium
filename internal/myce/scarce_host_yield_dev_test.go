@@ -25,7 +25,9 @@ func TestScarceHostYieldDev(t *testing.T) {
 	}
 	root := t.TempDir()
 	const fixtureBudget = 45 * time.Second
-	d, err := startTestDev(t, DevConfig{EnvironmentCacheLimit: 1 << 30, Address: "127.0.0.1:0", Database: filepath.Join(root, "queue.db"), Checkpoints: filepath.Join(root, "checkpoints"), FileStore: filepath.Join(root, "files"), Token: "local-fixture", Workers: 1, Devices: 2, HostID: "scarce", CPUBudgetCores: 2, MemoryGB: 8, Interval: defaultWorkerInterval}, func(q *Queue) {
+	d, err := startTestDev(t, DevConfig{EnvironmentCacheLimit: 1 << 30, Address: "127.0.0.1:0", Database: filepath.Join(root, "queue.db"), Checkpoints: filepath.Join(root, "checkpoints"), FileStore: filepath.Join(root, "files"), Token: "local-fixture", Workers: 1, Devices: 2, HostID: "scarce", CPUBudgetCores: 2, MemoryGB: 8, Interval: defaultWorkerInterval, configureWorker: func(w *Worker) {
+		w.Machine.HostMemoryBudgetGB = 4
+	}}, func(q *Queue) {
 		// This journey tests yield, not loss; TestControlClockDeadWorkerDetection
 		// covers loss. Keep scheduler jitter within the existing outer budget.
 		if err := q.SetLossTimeouts(fixtureBudget, fixtureBudget, fixtureBudget); err != nil {
@@ -155,13 +157,15 @@ while True:signal.pause()
 		m := d.Queue.s.Machines[general.ID]
 		return m != nil && !m.Gone
 	})
-	hard := spec("experiment")
-	hard.Resumable = false
-	hard.Needs.CPUCores = 1
-	hard.Needs.HostMemoryGB = .125
-	hard.Needs.Platform = Platform{Required: []string{"fake"}}
-	hard.RequirementReasons = map[string]string{"backend:fake": "fixture requires simulated accelerator"}
-	hard.Run.Command = []string{"sh", "-c", "sleep .2"}
+	hard := cpuSpec(1, 0)
+	hard.Needs.Memory = "auto"
+	hard.Needs.MinHostMemoryGB = .125
+	hard.AllowedMachines = []string{"scarce"}
+	hard.RequirementReasons = map[string]string{"host": "fixture input exists only on the pinned host"}
+	// Keep the pin active through final checkpoint transport and resume.
+	// Once the demand completes, the source is eligible for the victim again.
+	releaseDemand := filepath.Join(root, "release-demand")
+	hard.Run.Command = []string{"sh", "-c", `while [ ! -f "$1" ]; do sleep .05; done`, "hard-demand", releaseDemand}
 	demand, err := c.Submit(ctx, hard)
 	if err != nil {
 		t.Fatal(err)
@@ -170,16 +174,20 @@ while True:signal.pause()
 		j = get(j.ID)
 		h := get(demand.ID)
 		if h.StartedAt != nil {
+			if h.Machine != "scarce" || h.MemoryEnvelope == nil || h.MemoryEnvelope.HostGB < hard.Needs.MinHostMemoryGB {
+				t.Fatal("hard demand launched without its pinned host or resolved RAM floor", h.Machine, h.MemoryEnvelope)
+			}
 			for _, pid := range oldPIDs {
 				if err := syscall.Kill(pid, 0); !errors.Is(err, syscall.ESRCH) {
 					t.Fatalf("demand started before exact process/sidecar release: %d %v", pid, err)
 				}
 			}
 		}
-		return j.State == "succeeded" && h.State == "succeeded"
+		return j.State == "succeeded" && h.StartedAt != nil
 	})
 	if j.Machine != "general" || j.Attempt != 2 || j.Spec.SubmissionKey != s.SubmissionKey || j.InfrastructureRetries != 0 || j.Losses != 0 || j.PreemptionCount != 1 || len(j.OutputRefs) != 1 {
-		t.Fatal("yield identity/result/accounting", j)
+		t.Fatalf("yield identity/result/accounting: machine=%s attempt=%d key=%s retries=%d losses=%d preemptions=%d outputs=%d",
+			j.Machine, j.Attempt, j.Spec.SubmissionKey, j.InfrastructureRetries, j.Losses, j.PreemptionCount, len(j.OutputRefs))
 	}
 	if j.ScarceHostYield == nil || j.ScarceHostYield.Generation < 2 || len(j.FileCheckpoints) < 2 {
 		t.Fatal("durable generations not preserved", j.ScarceHostYield, j.FileCheckpoints)
@@ -197,6 +205,13 @@ while True:signal.pause()
 	if err != nil || json.Unmarshal(bytes, &answer) != nil || answer.Job != j.ID || answer.Attempt != 2 || answer.Restored != 2 {
 		t.Fatal("accepted artifact does not prove resume", string(bytes), err)
 	}
+	if h := get(demand.ID); h.State != "running" {
+		t.Fatal("hard demand did not stay active through resume", h.State, h.Reason)
+	}
+	if err := os.WriteFile(releaseDemand, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	await(t, func() bool { return get(demand.ID).State == "succeeded" })
 	replay, err := c.Submit(ctx, s)
 	if err != nil || replay.ID != j.ID || replay.Attempt != 2 || replay.State != "succeeded" {
 		t.Fatal("same-key identity changed", replay, err)

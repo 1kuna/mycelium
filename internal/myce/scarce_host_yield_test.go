@@ -32,13 +32,16 @@ func yieldFixture(t *testing.T, disposable bool) (*Queue, *fakeClock, Machine, M
 }
 func yieldFixtureWithStore(t *testing.T, disposable, files bool) (*Queue, *fakeClock, Machine, Machine, *Job) {
 	t.Helper()
+	return yieldFixtureOnScarceHost(t, disposable, files, m3Machine())
+}
+func yieldFixtureOnScarceHost(t *testing.T, disposable, files bool, a Machine) (*Queue, *fakeClock, Machine, Machine, *Job) {
+	t.Helper()
 	q, clock := fixture(t)
 	if files {
 		if err := q.ConfigureFileStore(t.TempDir(), 1<<20, true); err != nil {
 			t.Fatal(err)
 		}
 	}
-	a := m3Machine()
 	a.Capabilities = append(a.Capabilities, scarceHostYieldCapability)
 	a.ID = "scarce"
 	a.HostID = "scarce"
@@ -74,13 +77,16 @@ func yieldFixtureWithStore(t *testing.T, disposable, files bool) (*Queue, *fakeC
 }
 func yieldDemand(t *testing.T, q *Queue) *Job {
 	t.Helper()
+	return submit(t, q, yieldDemandSpec())
+}
+func yieldDemandSpec() Spec {
 	s := spec("experiment")
 	s.Resumable = false
 	s.Needs.CPUCores = 1
 	s.Needs.HostMemoryGB = 1
 	s.Needs.Platform = Platform{Required: []string{"fake"}}
 	s.RequirementReasons = map[string]string{"backend:fake": "requires the simulated accelerator"}
-	return submit(t, q, s)
+	return s
 }
 func authorizeYield(t *testing.T, q *Queue, j *Job) {
 	t.Helper()
@@ -134,6 +140,50 @@ func TestScarceHostYieldLifecycle(t *testing.T) {
 	}
 }
 
+func TestScarceHostYieldHardPinnedAutoMemory(t *testing.T) {
+	scarce := m3Machine()
+	scarce.HostMemoryBudgetGB = 1
+	q, clock, a, b, run := yieldFixtureOnScarceHost(t, false, true, scarce)
+
+	s := cpuSpec(1, 0)
+	s.Needs.Memory = "auto"
+	s.Needs.MinHostMemoryGB = .5
+	s.AllowedMachines = []string{a.ID}
+	s.RequirementReasons = map[string]string{"host": "input exists only on the pinned host"}
+	demand := submit(t, q, s)
+	victim := job(t, q, run.ID)
+	if victim.State != "stopping" || victim.ScarceHostYield == nil || victim.ScarceHostYield.Demand != demand.ID || victim.ScarceHostYield.Generation != 1 {
+		t.Fatalf("expected a stop for hard-pinned auto memory, got %s: %s", victim.State, victim.Reason)
+	}
+	authorizeYield(t, q, run)
+	clock.Advance(time.Second)
+	if got := assignedJob(machineCheck(t, q, a, run)); got != nil {
+		t.Fatal("offered demand before the victim released capacity", got.ID)
+	}
+	p := yieldPublication(t, q, run, 2)
+	if err := q.publishCheckpoint(context.Background(), p); err != nil {
+		t.Fatal(err)
+	}
+	if got := assignedJob(machineCheck(t, q, b)); got != nil {
+		t.Fatal("offered resume before the victim released capacity", got.ID)
+	}
+	r := result(run, false)
+	r.Interrupted = true
+	r.FinalCheckpointGeneration = &p.Checkpoint.Generation
+	if err := q.Complete(r); err != nil {
+		t.Fatal(err)
+	}
+	hard := assignedJob(machineCheck(t, q, a))
+	if hard == nil || hard.ID != demand.ID || hard.MemoryEnvelope == nil || hard.MemoryEnvelope.HostGB < s.Needs.MinHostMemoryGB {
+		t.Fatal("released host did not admit the hard demand with its RAM floor", job(t, q, demand.ID).Reason)
+	}
+	next := assignedJob(machineCheck(t, q, b))
+	if next == nil || next.ID != run.ID || next.Machine != b.ID || next.Attempt != 2 ||
+		next.ResumeFiles == nil || next.ResumeFiles.Generation != 2 || next.ResumeFiles.Files["save.json"] != p.Checkpoint.Files["save.json"] {
+		t.Fatal("alternative did not receive the accepted final checkpoint", job(t, q, run.ID).Reason)
+	}
+}
+
 func TestScarceHostYieldAdvisoryDoesNotMaskMemoryRelease(t *testing.T) {
 	q, clock := fixture(t)
 	m := m3Machine()
@@ -178,6 +228,9 @@ func TestScarceHostYieldAdvisoryDoesNotMaskMemoryRelease(t *testing.T) {
 	}
 	if next := assignedJob(machineCheck(t, q, m, running)); next != nil {
 		t.Fatal("offered work before RAM release", next.ID)
+	}
+	if got := job(t, q, holder.ID); got.State != "running" || got.ScarceHostYield != nil {
+		t.Fatal("non-resumable holder was stopped for auto-memory demand", got.State, got.Reason)
 	}
 
 	clock.Advance(time.Second)
@@ -537,14 +590,23 @@ func TestScarceHostYieldDestinationProtocolRechecked(t *testing.T) {
 }
 
 func TestScarceHostYieldRequiresRealUniquenessAndCompatibility(t *testing.T) {
-	for _, gap := range []string{"busy-peer", "stale-peer", "maintained-peer", "unavailable", "unqualified", "incompatible", "no-checkpoint", "production", "not-opted-in", "protected"} {
+	for _, gap := range []string{"busy-peer", "stale-peer", "maintained-peer", "auto-memory-peer", "unavailable", "unqualified", "incompatible", "no-checkpoint", "production", "not-opted-in", "protected"} {
 		t.Run(gap, func(t *testing.T) {
 			q, clock, a, b, run := yieldFixture(t, false)
+			demandSpec := yieldDemandSpec()
 			switch gap {
-			case "busy-peer", "stale-peer", "maintained-peer":
+			case "busy-peer", "stale-peer", "maintained-peer", "auto-memory-peer":
 				peer := m3Machine()
 				peer.ID = "peer"
 				peer.HostID = "peer"
+				if gap == "auto-memory-peer" {
+					peer.HostMemoryBudgetGB = 16
+					demandSpec.Needs.Memory = "auto"
+					demandSpec.Needs.HostMemoryGB = 20
+					// A convenience allow-list and a soft hint must not
+					// make an allowance-managed peer structurally unfit.
+					demandSpec.AllowedMachines = []string{a.ID}
+				}
 				machineCheck(t, q, peer)
 				if gap == "busy-peer" {
 					s := cpuSpec(8, 1)
@@ -619,9 +681,15 @@ func TestScarceHostYieldRequiresRealUniquenessAndCompatibility(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			yieldDemand(t, q)
+			demand := submit(t, q, demandSpec)
 			if got := job(t, q, run.ID); got.State != "running" {
 				t.Fatal("unsafe yield", gap, got.State, got.Reason)
+			}
+			if gap == "auto-memory-peer" {
+				status, err := q.jobSnapshot(demand.ID, context.Background())
+				if err != nil || status.YieldPlan == nil || !strings.Contains(status.YieldPlan.Reason, "more than one structurally capable host") {
+					t.Fatal("auto-memory peer missing from structural scan", status, err)
+				}
 			}
 		})
 	}

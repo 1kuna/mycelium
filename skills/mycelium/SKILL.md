@@ -93,6 +93,10 @@ developer tools, qualifying one physical device) and record why beside it,
 in `advanced.requirement_reasons`. Capacity, urgency or a familiar machine
 are not requirements.
 
+Work with a documented hard requirement can keep memory sizing on `auto`.
+If it can run on only one host, Mycelium can checkpoint and move portable
+work to a qualified alternative to free that host.
+
 When an untargeted entry fails on a machine type where it has never
 succeeded, the queue records a coverage finding, skips that type and
 requeues the job elsewhere. `entry_coverage.findings` in `myce status JOB_ID`
