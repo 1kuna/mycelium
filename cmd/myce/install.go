@@ -273,7 +273,10 @@ func setupCommandWithInstallerTimeout(args []string, probe myce.MachineProbe, ho
 	var c myce.ServiceConfig
 	var hardware *myce.HardwarePreflight
 	if installed != nil {
-		c = *installed
+		c = installed.MigrateUnifiedMemoryReserve()
+		if explicit["reserve-memory-gb"] && c.HasUnifiedMemory() {
+			return myce.ErrUnifiedMemoryReserve
+		}
 	} else {
 		d := myce.Detection{OS: probe.OS, Arch: probe.Arch}
 		if role == "worker" {
@@ -308,6 +311,9 @@ func setupCommandWithInstallerTimeout(args []string, probe myce.MachineProbe, ho
 		}
 		if hardware != nil && e == nil {
 			c = myce.ApplyHardwarePreflight(c, *hardware)
+		}
+		if explicit["reserve-memory-gb"] && c.HasUnifiedMemory() {
+			return myce.ErrUnifiedMemoryReserve
 		}
 		if instance != "" {
 			if !explicit["name"] {
@@ -382,6 +388,18 @@ func setupCommandWithInstallerTimeout(args []string, probe myce.MachineProbe, ho
 			return err
 		}
 		c = myce.ApplyHardwarePreflight(c, found)
+	}
+	if explicit["reserve-memory-gb"] {
+		if c.HasUnifiedMemory() {
+			return myce.ErrUnifiedMemoryReserve
+		}
+		if !operator {
+			return errors.New("flag provided but not defined: -reserve-memory-gb")
+		}
+	}
+	c = c.MigrateUnifiedMemoryReserve()
+	if explicit["reserve-host-memory-gb"] {
+		c.ReserveHostMemoryGB = values.ReserveHostMemoryGB
 	}
 	if err := myce.CheckMachineInstallGate(c); err != nil {
 		return err
@@ -464,10 +482,16 @@ func setupCommandWithInstallerTimeout(args []string, probe myce.MachineProbe, ho
 	if c.FileCacheBytes > 0 {
 		fileCacheDescription = fmt.Sprintf("%d bytes each", c.FileCacheBytes)
 	}
-	fmt.Printf("%s %s/%s: platform=%s memory=%s reserve=%.0f GiB\nQueue: %s\nNAS: %s\nCheckpoint root: %s\nFile/shared-input cache: %s\nModel cache: %s (%d bytes)\nEnvironment cache: %s (%d bytes)\nConfig: %s\nBoot service: %s\n", role, d.OS, d.Arch, d.Platform, d.MemoryMode, d.ReserveGB, c.Queue, c.NAS, c.Checkpoints, fileCacheDescription, c.ModelCache, c.ModelCacheBytes, c.EnvironmentCache, c.EnvironmentCacheBytes, c.Config, c.Service)
-	if operator {
+	fmt.Printf("%s %s/%s: platform=%s memory=%s\n", role, d.OS, d.Arch, d.Platform, d.MemoryMode)
+	switch {
+	case c.HasUnifiedMemory():
+		fmt.Printf("Unified memory owner reserve: %g GiB\n", c.ReserveHostMemoryGB)
+	case operator:
 		fmt.Printf("GPU owner reserve: %g GiB; host RAM owner reserve: %g GiB\n", d.ReserveGB, c.ReserveHostMemoryGB)
+	case role == "worker":
+		fmt.Printf("GPU owner reserve: %g GiB\n", d.ReserveGB)
 	}
+	fmt.Printf("Queue: %s\nNAS: %s\nCheckpoint root: %s\nFile/shared-input cache: %s\nModel cache: %s (%d bytes)\nEnvironment cache: %s (%d bytes)\nConfig: %s\nBoot service: %s\n", c.Queue, c.NAS, c.Checkpoints, fileCacheDescription, c.ModelCache, c.ModelCacheBytes, c.EnvironmentCache, c.EnvironmentCacheBytes, c.Config, c.Service)
 	if d.OS == "linux" && role == "queue" {
 		if probe.Command == nil {
 			fmt.Println("cannot inspect user lingering: command probe missing; run myce doctor.")
@@ -547,6 +571,8 @@ func installFlags(source *flag.FlagSet, role string, operator bool) *flag.FlagSe
 		hidden += " enrollment memory-swap-max-bytes"
 		if operator {
 			visible += " reserve-memory-gb reserve-host-memory-gb"
+		} else {
+			hidden += " reserve-memory-gb"
 		}
 	} else {
 		visible += "checkpoints cpu-quota db deadline-loss-timeout discovery-listen experiment-loss-timeout file-retention file-store " +

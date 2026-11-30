@@ -252,6 +252,12 @@ var statusPage = template.Must(template.New("status").Funcs(template.FuncMap{
 	"lostMachines":       lostMachines,
 	"machineJobs":        machineJobs,
 	"deviceMemoryInUse":  deviceMemoryInUse,
+	"unifiedMemoryReserve": func(m *Machine) string {
+		if reserve, unified := m.UnifiedMemoryOwnerReserve(); unified {
+			return fmt.Sprintf("%g GiB", reserve)
+		}
+		return ""
+	},
 	"machineModels":      machineModels,
 	"recentFinishedJobs": recentFinishedJobs,
 }).Parse(`<!doctype html>
@@ -307,7 +313,7 @@ var statusPage = template.Must(template.New("status").Funcs(template.FuncMap{
         <div class="metrics" aria-label="GPU memory">
           <div class="metric"><span class="label">Unavailable for admission</span><strong>{{printf "%.1f" (deviceMemoryInUse .)}} GB</strong></div>
           <div class="metric"><span class="label">Free</span><strong>{{printf "%.1f" .FreeMemoryGB}} GB</strong></div>
-	          <div class="metric"><span class="label">Reserved</span><strong>{{printf "%.1f" .ReservedMemoryGB}} GB</strong></div>
+          {{with unifiedMemoryReserve .}}<div class="metric"><span class="label">Unified memory owner reserve</span><strong>{{.}}</strong></div>{{else}}<div class="metric"><span class="label">Reserved</span><strong>{{printf "%.1f" .ReservedMemoryGB}} GB</strong></div>{{end}}
         </div>
         {{end}}
         {{with .HostMemory}}<div class="detail"><div class="label">Host RAM (GiB)</div><div class="value">physical {{printf "%.1f" .PhysicalGB}} · live {{printf "%.1f" .LiveGB}} · margin {{printf "%.1f" .MarginGB}} · owners' hold {{printf "%.1f" .OwnersHoldGB}} · charged {{printf "%.1f" .ChargedGB}} · room {{printf "%.1f" .RoomGB}}{{if .AllowanceSource}} · cap {{printf "%.1f" .AllowanceGB}} ({{.AllowanceSource}}){{end}}</div></div>{{end}}

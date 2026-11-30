@@ -365,8 +365,8 @@ func runWithJoiningDiscovery(args []string, probe myce.MachineProbe, joiningDisc
 	requireCeilings := f.Bool("require-memory-ceilings", false, "refuse startup unless per-attempt cgroup v2 memory ceilings are enforceable; require host_memory_gb")
 	memorySwap := f.Int64("memory-swap-max-bytes", 0, "swap allowance per memory ceiling in bytes")
 	gpuTelemetryHelper := f.String("gpu-telemetry-helper", "", "optional read-only GPU telemetry executable (absolute path; empty disables helper)")
-	hostReserve := f.Float64("reserve-host-memory-gb", 0, "host RAM reserve in GiB (unified uses the larger GPU/host reserve once)")
-	reserve := f.Float64("reserve-memory-gb", 0, "GPU memory to keep outside Mycelium")
+	hostReserve := f.Float64("reserve-host-memory-gb", 0, "host RAM reserve in GiB")
+	reserve := f.Float64("reserve-memory-gb", 0, "discrete GPU memory to keep outside Mycelium")
 	productionRetries := f.Int("production-infrastructure-retries", myce.DefaultProductionInfrastructureRetries, "maximum infrastructure requeues per production job")
 	productionLoss := f.Duration("production-loss-timeout", 0, "minimum production silence allowance; zero learns check-in timing")
 	deadlineLoss := f.Duration("deadline-loss-timeout", 0, "minimum deadline silence allowance; zero learns check-in timing")
@@ -890,13 +890,40 @@ func runWithJoiningDiscovery(args []string, probe myce.MachineProbe, joiningDisc
 		}
 		*gpu, *device, *memoryMode, *memory, *reserve = options.platform, options.device, options.mode, options.memory, options.reserve
 		binding := strings.TrimSpace(strings.Split(*device, ",")[0])
-		source, err := myce.NewDeviceMemorySource(*gpu, binding, *memory, *reserve, *memoryMode)
-		if err != nil {
-			return err
-		}
 		// Keep the host ledger unified even when auto was explicitly selected.
 		// Inventory reports probe failures; they must not prevent CPU startup.
 		unified, _ := probe.DetectUnifiedMemory(ctx, *gpu, binding, *memoryMode)
+		var deviceConfig []myce.DeviceInstall
+		if *deviceSettings != "" {
+			if err := json.Unmarshal([]byte(*deviceSettings), &deviceConfig); err != nil {
+				return err
+			}
+		} else if workerConfig != nil {
+			deviceConfig = workerConfig.MachineDevices
+		}
+		if err := myce.ValidateDeviceSettings(deviceConfig); err != nil {
+			return err
+		}
+		reserves := myce.ServiceConfig{
+			Role: "worker", MachineDevices: deviceConfig, ReserveHostMemoryGB: *hostReserve,
+			Detection: myce.Detection{Platform: *gpu, MemoryMode: *memoryMode, ReserveGB: *reserve},
+		}
+		if unified {
+			reserves.Detection.MemoryMode = "unified"
+		}
+		reserves = reserves.MigrateUnifiedMemoryReserve()
+		if workerConfig == nil && reserves.ReserveHostMemoryGB != *hostReserve {
+			return myce.ErrUnifiedMemoryReserve
+		}
+		*reserve, deviceConfig = reserves.Detection.ReserveGB, reserves.MachineDevices
+		ramReserve, sourceReserve := reserves.ReserveHostMemoryGB, *reserve
+		if unified {
+			sourceReserve = ramReserve
+		}
+		source, err := myce.NewDeviceMemorySource(*gpu, binding, *memory, sourceReserve, *memoryMode)
+		if err != nil {
+			return err
+		}
 		if _, err := myce.MemoryCeilingConfig(*hostBudget, *memorySlack, *memorySwap); err != nil {
 			return err
 		}
@@ -905,10 +932,6 @@ func runWithJoiningDiscovery(args []string, probe myce.MachineProbe, joiningDisc
 		}
 		if *copyParallel < 1 {
 			return errors.New("model-copy-parallel must be positive")
-		}
-		ramReserve := *hostReserve
-		if unified {
-			ramReserve = max(ramReserve, *reserve)
 		}
 		var joiningNetwork *myce.JoiningNetworkStatus
 		if invitation != nil {
@@ -936,12 +959,6 @@ func runWithJoiningDiscovery(args []string, probe myce.MachineProbe, joiningDisc
 				client, err = resolve(ctx)
 			}
 			if err != nil {
-				return err
-			}
-		}
-		var deviceConfig []myce.DeviceInstall
-		if *deviceSettings != "" {
-			if err := json.Unmarshal([]byte(*deviceSettings), &deviceConfig); err != nil {
 				return err
 			}
 		}
@@ -1470,6 +1487,9 @@ func printStatusDetail(s myce.Snapshot, full, detail bool) {
 		} else if m.HostMemoryMeasured {
 			// A previous-release queue has no host_memory (MY-42); remove with free_host_memory_gb.
 			state += fmt.Sprintf("; host %s RAM %.1f GiB available for admission", m.HostID, m.FreeHostMemoryGB)
+		}
+		if reserve, unified := m.UnifiedMemoryOwnerReserve(); unified {
+			state += fmt.Sprintf("; unified memory owner reserve %g GiB", reserve)
 		}
 		if m.InventoryReason != "" {
 			state += "; device inventory: " + m.InventoryReason

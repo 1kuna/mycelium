@@ -557,6 +557,26 @@ func (q *Queue) projectJobDiagnostics(j *Job, forStatus, jobReply bool) {
 	}
 }
 
+// UnifiedMemoryOwnerReserve is the configured host reserve. Older workers may
+// still report part of it on a unified device.
+func (m *Machine) UnifiedMemoryOwnerReserve() (float64, bool) {
+	unified := m.UnifiedMemory
+	reserve := 0.0
+	if m.MemoryObservation != nil {
+		reserve = m.MemoryObservation.ReserveGB
+	}
+	if unified {
+		reserve = max(reserve, m.ReservedMemoryGB)
+	}
+	for _, d := range m.Devices {
+		if d.UnifiedMemory {
+			unified = true
+			reserve = max(reserve, d.ReserveMemoryGB)
+		}
+	}
+	return reserve, unified
+}
+
 func (q *Queue) projectStatusMachine(m *Machine, compact bool) Machine {
 	now := q.clock.Now()
 	copy := cloneMachine(m)

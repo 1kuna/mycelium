@@ -171,6 +171,9 @@ resize.
 
 ## Everything else
 
+- Unified-memory workers have one owner memory reserve. Use
+  `myce host install worker --reserve-host-memory-gb` to adjust it. The
+  per-device `--reserve-memory-gb` flag applies to discrete GPUs.
 - Classes, preemption and production leases:
   [waiting](references/waiting.md#classes-and-preemption).
 - Retry pins for exact accepted files:

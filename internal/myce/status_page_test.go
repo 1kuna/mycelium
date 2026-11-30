@@ -65,6 +65,19 @@ func TestStatusPageRendersSnapshot(t *testing.T) {
 	}
 }
 
+func TestStatusPageShowsOneUnifiedMemoryReserve(t *testing.T) {
+	m := &Machine{GPU: "metal", UnifiedMemory: true, MemoryObservation: &HostMemoryObservation{ReserveGB: 4}}
+	var rendered bytes.Buffer
+	if err := statusPage.Execute(&rendered, Snapshot{Machines: []*Machine{m}}); err != nil {
+		t.Fatal(err)
+	}
+	html := rendered.String()
+	if strings.Count(html, "Unified memory owner reserve</span><strong>4 GiB") != 1 ||
+		strings.Contains(html, ">Reserved</span>") {
+		t.Fatal("unified machine status did not show one owner reserve")
+	}
+}
+
 func TestStatusDurationTracksCurrentAttempt(t *testing.T) {
 	q, c := fixture(t)
 	j := submit(t, q, spec("production"))

@@ -1,9 +1,43 @@
 package myce
 
 import (
+	"errors"
 	"path/filepath"
+	"slices"
 	"strings"
 )
+
+var ErrUnifiedMemoryReserve = errors.New("unified memory has one reserve; use myce host install worker --reserve-host-memory-gb")
+
+func (d Detection) unifiedMemory() bool {
+	return backendFor(d.Platform).unifiedMemory || d.MemoryMode == "unified"
+}
+
+func (c ServiceConfig) HasUnifiedMemory() bool {
+	return c.Detection.unifiedMemory() || slices.ContainsFunc(c.MachineDevices, func(d DeviceInstall) bool {
+		return d.Detection.unifiedMemory()
+	})
+}
+
+// MigrateUnifiedMemoryReserve preserves the largest reserve for the physical
+// pool and leaves each discrete device's settings intact.
+func (c ServiceConfig) MigrateUnifiedMemoryReserve() ServiceConfig {
+	if c.Role != "worker" || !c.HasUnifiedMemory() {
+		return c
+	}
+	migrate := func(d *Detection) {
+		if d.unifiedMemory() && validMemoryValue(d.ReserveGB) {
+			c.ReserveHostMemoryGB = max(c.ReserveHostMemoryGB, d.ReserveGB)
+			d.ReserveGB = 0
+		}
+	}
+	migrate(&c.Detection)
+	c.MachineDevices = slices.Clone(c.MachineDevices)
+	for i := range c.MachineDevices {
+		migrate(&c.MachineDevices[i].Detection)
+	}
+	return c
+}
 
 // DeviceInstall stores each selected device's capacity contract.
 type DeviceInstall struct {
