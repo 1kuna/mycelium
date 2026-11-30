@@ -119,7 +119,9 @@ def sandbox_command(work, binary):
                    f" (subpath {json.dumps(str(work))}))")
         return ["/usr/bin/sandbox-exec", "-p", profile, *run]
     if sys.platform == "linux" and shutil.which("bwrap"):
-        return ["bwrap", "--unshare-all", "--die-with-parent",
+        # Keep cgroup membership visible to the queue's real RAM probe.
+        return ["bwrap", "--unshare-user", "--unshare-net", "--unshare-pid",
+                "--unshare-ipc", "--unshare-uts", "--die-with-parent",
                 "--dev", "/dev", "--proc", "/proc",
                 "--ro-bind", "/sys/fs/cgroup", "/sys/fs/cgroup",
                 "--ro-bind", str(binary), "/replay",
