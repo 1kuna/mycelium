@@ -274,9 +274,17 @@ func TestMemoryCeilingTierScores(t *testing.T) {
 		}
 	}
 	for _, kind := range []string{"batch", "model"} {
-		for _, tier := range []string{"highest", "lower", "refused raise", "refused promotion"} {
-			t.Run("inherited200/"+kind+"/"+tier, func(t *testing.T) {
-				fs := &inheritedOOMMemoryFS{minimum: 200, refuseRaise: tier == "refused raise", refusePromotion: tier == "refused promotion", scores: map[string]int{}}
+		for _, tc := range []struct {
+			minimum int
+			tier    string
+		}{
+			{200, "highest"}, {200, "lower"}, {200, "refused raise"}, {200, "refused promotion"},
+			{600, "highest"}, {600, "lower"},
+			{1000, "highest"}, {1000, "lower"},
+		} {
+			tier := tc.tier
+			t.Run(fmt.Sprintf("inherited%d/%s/%s", tc.minimum, kind, tier), func(t *testing.T) {
+				fs := &inheritedOOMMemoryFS{minimum: tc.minimum, refuseRaise: tier == "refused raise", refusePromotion: tier == "refused promotion", scores: map[string]int{}}
 				c := fakeCeilings(t)
 				c.fs = fs
 				w := recoveryWorker(t)
@@ -297,7 +305,7 @@ func TestMemoryCeilingTierScores(t *testing.T) {
 				}
 				class, want := "test", "1000"
 				if tier == "highest" || tier == "refused promotion" {
-					class, want = "production", "500"
+					class, want = "production", strconv.Itoa(max(500, tc.minimum))
 				}
 				var pid int
 				var err error
@@ -362,8 +370,15 @@ func TestMemoryCeilingTierScores(t *testing.T) {
 					fs.mu.Lock()
 					writes := fmt.Sprint(fs.writes)
 					fs.mu.Unlock()
-					if writes != "[500 1000 500]" {
-						t.Fatalf("demotion/promotion wrote %s, want [500 1000 500]", writes)
+					expectedWrites := "[500 1000 500]"
+					switch tc.minimum {
+					case 600:
+						expectedWrites = "[1000 600]"
+					case 1000:
+						expectedWrites = "[]"
+					}
+					if writes != expectedWrites {
+						t.Fatalf("demotion/promotion wrote %s, want %s", writes, expectedWrites)
 					}
 				}
 				if tier == "refused raise" || tier == "refused promotion" {
