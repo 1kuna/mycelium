@@ -471,6 +471,12 @@ type SpecProjection struct {
 }
 
 type Job struct {
+	// Set at the start gate for resumable model jobs. Each identity commits to
+	// the exact names, sizes and SHA-256 digests of one staged model tree.
+	ResolvedModelSnapshots map[string]string `json:"resolved_model_snapshots,omitempty"`
+	stagedModelSnapshots   map[string]string
+	legacyModelSource      *checkpointCopySource
+
 	OwnerFrozen       bool                   `json:"owner_frozen,omitempty"`
 	Completion        *CompletionState       `json:"completion,omitempty"`
 	WorkerDataCleanup *WorkerDataCleanup     `json:"worker_data_cleanup,omitempty"`
@@ -972,6 +978,9 @@ type AttemptDirective struct {
 	PriorityStop *PriorityPreemption `json:"priority_stop,omitempty"`
 }
 type Result struct {
+	ResolvedModelSnapshots     map[string]string           `json:"resolved_model_snapshots,omitempty"`
+	ModelSnapshotResumeMissing *ModelSnapshotResumeMissing `json:"model_snapshot_resume_missing,omitempty"`
+
 	CheckpointFloorMissing *CheckpointFloorMissing `json:"checkpoint_floor_missing,omitempty"`
 	StopTimeline           *AttemptStopTimeline    `json:"stop_timeline,omitempty"`
 

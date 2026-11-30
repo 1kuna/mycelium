@@ -398,7 +398,7 @@ func TestModelSnapshotDiskAdmission(t *testing.T) {
 	id := snapshotIdentity(snapshot)
 	snapshotHost := func(id, host string, free uint64) Machine {
 		m := reportDisk(t, machine(id, "fake", host), c, id+"-volume", []string{"file-cache"}, 100<<30, free)
-		m.Capabilities = append(m.Capabilities, modelSnapshotsCapability)
+		m.Capabilities = append(m.Capabilities, modelSnapshotsCapability, modelSnapshotResumeCapability)
 		return m
 	}
 	cold := snapshotHost("cold", "cold-host", 30<<30)

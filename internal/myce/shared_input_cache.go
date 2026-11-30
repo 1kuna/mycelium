@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -183,6 +184,9 @@ func (c *SharedInputCache) ensure(ctx context.Context, s SharedInput, nasRoot st
 		}
 		if e = json.Unmarshal(b, &record); e != nil {
 			return "", e
+		}
+		if s.model != nil && !maps.Equal(record.Files, s.Manifest) {
+			return "", errors.New("cached model manifest does not match requested identity")
 		}
 		signature, e := sharedSignature(payload)
 		if e != nil {

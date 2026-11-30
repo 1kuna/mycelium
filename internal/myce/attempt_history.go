@@ -39,6 +39,8 @@ type AttemptOutcome struct {
 	PoliteStop         bool                    `json:"polite_stop,omitempty"`
 	OperatorStop       bool                    `json:"operator_stop,omitempty"`
 	PriorityStop       *PriorityPreemption     `json:"priority_stop,omitempty"`
+
+	ResolvedModelSnapshots map[string]string `json:"resolved_model_snapshots,omitempty"`
 }
 
 // These are queue-written stop records, not worker error text. This diagnostic
@@ -49,12 +51,17 @@ func historyPlannedStop(j *Job) bool {
 }
 
 func attemptOutcome(j *Job, r Result) AttemptOutcome {
+	var snapshots map[string]string
+	if j.StartedAt != nil {
+		snapshots = j.ResolvedModelSnapshots
+	}
 	if r.WorkerDataCleanup == nil && j.Spec.ephemeral() {
 		r.WorkerDataCleanup = j.WorkerDataCleanup
 	}
 	return AttemptOutcome{
-		WorkerDataCleanup: r.WorkerDataCleanup,
-		FaultEvidence:     j.FaultEvidence, SignalEvidence: r.SignalEvidence,
+		ResolvedModelSnapshots: snapshots,
+		WorkerDataCleanup:      r.WorkerDataCleanup,
+		FaultEvidence:          j.FaultEvidence, SignalEvidence: r.SignalEvidence,
 		ExecutionEvidence: safeExecutionEvidence(r.ExecutionEvidence, j.Attempt),
 		StopTimeline:      stopTimeline(j, r),
 		inputsStaged:      r.Success || j.StartedAt != nil || j.InputsStagedAt != nil || r.InputsStagedAt != nil,
@@ -78,6 +85,9 @@ func (q *Queue) recordAttemptOutcome(j *Job, outcome AttemptOutcome) {
 	}
 	// Requeue records an outcome before Complete adds its full result. Carry
 	// the current safe launch detail into that immutable ledger entry too.
+	if outcome.ResolvedModelSnapshots == nil && j.Attempt == outcome.Attempt && j.StartedAt != nil {
+		outcome.ResolvedModelSnapshots = j.ResolvedModelSnapshots
+	}
 	if outcome.ExecutionCause == nil && j.Attempt == outcome.Attempt && j.ExecutionCause != nil && j.ExecutionCause.Predicate != "" {
 		outcome.ExecutionCause = safeRuntimeCause(j.ExecutionCause)
 	}
@@ -93,6 +103,9 @@ func (q *Queue) recordAttemptOutcome(j *Job, outcome AttemptOutcome) {
 	outcome.StopObservation = q.attemptStopObservation(outcome.Machine, outcome.Session)
 	for _, old := range j.AttemptHistory {
 		if old.Attempt == outcome.Attempt && old.Machine == outcome.Machine && old.Session == outcome.Session {
+			if outcome.ResolvedModelSnapshots == nil {
+				outcome.ResolvedModelSnapshots = old.ResolvedModelSnapshots
+			}
 			if outcome.WorkerDataCleanup == nil {
 				outcome.WorkerDataCleanup = old.WorkerDataCleanup
 			}

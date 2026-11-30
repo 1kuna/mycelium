@@ -40,7 +40,7 @@ func TestModelSnapshotIOFailureBeforeStart(t *testing.T) {
 			w := snapshotWorker(t, root, clock)
 			w.StateDir = newTestStateRoot(t)
 			m := machine("snapshot-reader", "fake")
-			m.Capabilities = append(m.Capabilities, modelSnapshotsCapability)
+			m.Capabilities = append(m.Capabilities, modelSnapshotsCapability, modelSnapshotResumeCapability)
 			w.Machine = m
 			store := &workerStore{dir: t.TempDir()}
 			bytes := 0

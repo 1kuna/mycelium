@@ -169,6 +169,7 @@ type launchMemoryCeilingError struct {
 
 func startFailureOutcome(owner Result, err error) Result {
 	errors.As(err, &owner.CheckpointFloorMissing)
+	errors.As(err, &owner.ModelSnapshotResumeMissing)
 	var observed *executionEvidenceError
 	if errors.As(err, &observed) {
 		owner.ExecutionEvidence = safeExecutionEvidence(observed.evidence, owner.Attempt)
@@ -420,6 +421,7 @@ var launchPredicateMessages = map[string]string{
 	"command_start":                         "command could not start; check executable and managed environment",
 	execArgumentLimit:                       "exec argument/environment size limit exceeded; read managed inputs from MYCE_BINDINGS_FILE and move large command arguments or authored environment values into files before submitting with a new key",
 	"launch_authorization":                  "queue launch authorization or assignment was refused; refresh job and host status",
+	modelSnapshotResumeHold:                 "the checkpoint model manifest is unavailable",
 	checkpointFloorMissingHold:              "required NAS checkpoint generation is missing",
 	checkpointOutsideRoot:                   "the assigned checkpoint folder is outside this worker's checkpoint root; check that the queue and worker mount the same checkpoint share",
 }
@@ -430,6 +432,10 @@ func launchFailurePredicate(kind string, cause error) string {
 	}
 	if kind == launchFailed && errors.Is(cause, syscall.E2BIG) {
 		return execArgumentLimit
+	}
+	var missing *ModelSnapshotResumeMissing
+	if kind == launchRefused && errors.As(cause, &missing) {
+		return modelSnapshotResumeHold
 	}
 	var floor *CheckpointFloorMissing
 	if kind == launchRefused && errors.As(cause, &floor) {

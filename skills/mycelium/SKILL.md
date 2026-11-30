@@ -201,6 +201,10 @@ production stages you cannot submit yet.
   and the owners' hold window in [machine status](references/wait-and-status.md).
   [Holds](references/waiting.md) explains each
   kind; route owner actions with the job ID, attempt and typed reason.
+  For `model_snapshot_resume_missing`, keep the paused job and its checkpoint.
+  Ask the worker owner to restore the exact verified model tree and any missing
+  attempt receipt named by the hold before running `myce resume JOB_ID`. Use a
+  new submission key only if you choose to start from scratch.
   Read the per-target refusals in `no_eligible_host`. When preparation holds a
   worker, follow the preparation attempt and its exact worker report.
   A portability hint names an idle platform with room if you add and qualify a target or variant.
