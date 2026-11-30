@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -27,6 +28,17 @@ func TestLegacySharedInputEvictionRequiresVerifiedIndependentSource(t *testing.T
 		}
 		release()
 		dir := filepath.Dir(path)
+		if saved == nil {
+			data, err := os.ReadFile(filepath.Join(dir, "ready.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var record sharedEntry
+			if err := json.Unmarshal(data, &record); err != nil {
+				t.Fatal(err)
+			}
+			saved = record.Files
+		}
 		if err := saveWorkerJSON(dir, "ready.json", sharedEntry{Files: saved}); err != nil {
 			t.Fatal(err)
 		}
@@ -80,13 +92,60 @@ func TestLegacySharedInputEvictionRequiresVerifiedIndependentSource(t *testing.T
 	_, orphanPath := makeNAS("no-retained-location")
 	_, ref := retentionUpload(t, client, "queue-backed identity without job history")
 	queuePath := writeLegacyEntry(SharedInput{SHA256: ref.SHA256, SizeBytes: ref.SizeBytes}, FileManifest{".": ref})
+	storedAt := func(ref FileRef) time.Time {
+		t.Helper()
+		info, err := os.Stat(q.files.blob(ref))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return info.ModTime()
+	}
+	queueAt := storedAt(ref)
+	_, orphan := retentionJobInput(t, client, "unclaimed upload still eligible for queue cleanup")
+	markedPath := writeLegacyEntry(SharedInput{SHA256: orphan.SHA256, SizeBytes: orphan.SizeBytes}, nil)
+	_, retired := retentionUpload(t, client, "retired file still on disk")
+	retiredPath := writeLegacyEntry(SharedInput{SHA256: retired.SHA256, SizeBytes: retired.SizeBytes}, nil)
+	if err := q.update(func() error {
+		q.s.RetiredJobFiles = map[string]bool{retired.SHA256: true}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_, corrupt := retentionUpload(t, client, "queue copy before corruption")
+	corruptPath := writeLegacyEntry(SharedInput{SHA256: corrupt.SHA256, SizeBytes: corrupt.SizeBytes}, nil)
+	cacheBudgetFixtureFile(t, q.files.blob(corrupt), make([]byte, corrupt.SizeBytes), clock.Now())
+	archive := sharedArchive(t, nas)
+	archivePath := writeLegacyEntry(archive, nil)
+	remember(archive, false)
+	archiveSource := filepath.Join(nas, archive.NAS)
+	if err := client.UploadFile(ctx, archiveSource, archive.ref()); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(archiveSource, filepath.Join(nas, "old-archive")); err != nil {
+		t.Fatal(err)
+	}
+	reader, readerPath := makeNAS("active-reader")
+	remember(reader, false)
+	lock, err := c.cache.lock(ctx, reader.key()+".use", syscall.LOCK_SH)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlockEnvironment(lock)
 
 	b := newWorkerDiskBudget(clock, nil)
 	b.add(diskBudgetRoot{name: "shared_inputs", path: root, candidates: c.budgetCandidates, cacheFloor: true})
 	c.budget = b
+	clock.Advance(time.Minute)
 	preview := b.prune(ctx, false)
-	if len(preview.Entries) != 2 || len(preview.Warnings) != 2 {
+	if len(preview.Entries) != 3 || len(preview.Warnings) != 5 || preview.ReclaimableBytes == 0 || preview.ReclaimedBytes != 0 {
 		t.Fatalf("legacy preview = %+v", preview)
+	}
+	var estimated uint64
+	for _, entry := range preview.Entries {
+		estimated += entry.Bytes
+	}
+	if preview.ReclaimableBytes != estimated || !storedAt(ref).Equal(queueAt) {
+		t.Fatal("preview misreported allocation or refreshed the queue's copy")
 	}
 	data, err := os.ReadFile(filepath.Join(verifiedPath, "ready.json"))
 	if err != nil {
@@ -96,27 +155,30 @@ func TestLegacySharedInputEvictionRequiresVerifiedIndependentSource(t *testing.T
 	if err := json.Unmarshal(data, &record); err != nil || record.Recovery != nil {
 		t.Fatalf("preview wrote provenance: %+v %v", record, err)
 	}
-	if report := b.prune(ctx, true); len(report.Entries) != 2 || len(report.Warnings) != 2 {
-		t.Fatalf("legacy apply = %+v", report)
-	}
-	for _, path := range []string{verifiedPath, queuePath} {
-		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("independently verified copy remained: %v", err)
-		}
-	}
-	for _, path := range []string{repairedPath, retryPath, heldPath, orphanPath} {
-		if _, err := os.Stat(path); err != nil {
-			t.Fatalf("lost entry without eviction authority: %v", err)
-		}
-	}
-	// The automatic pass uses the same evidence and retries recovery when an
-	// owner restores the exact source. It still accounts for the unknown bytes.
-	clock.Advance(time.Minute)
-	cacheBudgetFixtureFile(t, filepath.Join(nas, repaired.NAS), []byte("original "+repaired.NAS), clock.Now())
+	// Reclaim the archive and other verified entries through the normal budget
+	// path above the free-space floor. The operator apply must use the same proof.
 	r := workerCacheUsage{LimitBytes: 0}
 	r.trim(ctx, b.rootSnapshot())
 	if r.ReclaimedBytes == 0 || r.RecoveryUnverifiedBytes == 0 || r.ProtectedBytes == 0 {
 		t.Fatalf("automatic legacy recovery = %+v", r)
+	}
+	if report := b.prune(ctx, true); len(report.Entries) != 0 || len(report.Warnings) != 5 {
+		t.Fatalf("legacy apply = %+v", report)
+	}
+	for _, path := range []string{verifiedPath, queuePath, archivePath} {
+		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("independently verified copy remained: %v", err)
+		}
+	}
+	for _, path := range []string{repairedPath, retryPath, heldPath, orphanPath, readerPath, markedPath, retiredPath, corruptPath} {
+		if _, err := os.Stat(path); err != nil {
+			t.Fatalf("lost entry without eviction authority: %v", err)
+		}
+	}
+	// Recheck recovery when the source owner restores the exact bytes.
+	cacheBudgetFixtureFile(t, filepath.Join(nas, repaired.NAS), []byte("original "+repaired.NAS), clock.Now())
+	if report := b.prune(ctx, true); len(report.Entries) != 1 || report.Entries[0].Entry != repaired.key() || !report.Entries[0].Removed {
+		t.Fatalf("legacy apply after restoring source = %+v", report)
 	}
 	if _, err := os.Stat(repairedPath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("restored copy was not reclaimed: %v", err)

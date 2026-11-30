@@ -149,7 +149,7 @@ func (c *SharedInputCache) recoverable(ctx context.Context, source *sharedRecove
 		}
 		return verifyFile(ctx, path, s.ref())
 	}
-	return c.Client.HasFile(ctx, s.ref())
+	return c.Client.verifySharedInputBlob(ctx, s.ref())
 }
 
 func (c *SharedInputCache) budgetCandidates(ctx context.Context) (diskBudgetCandidateSet, error) {

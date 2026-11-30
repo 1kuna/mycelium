@@ -8,10 +8,13 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 )
 
 var errSharedRecoveryUnverified = errors.New("shared input recovery unverified")
+
+const sharedInputBlobRecoveryPath = "/api/workers/shared-input-blob-recovery"
 
 func (a API) registerSharedInputRecovery(mux *requestMux) {
 	mux.HandleFunc("GET /api/workers/shared-input-recovery", func(w http.ResponseWriter, r *http.Request) {
@@ -23,6 +26,83 @@ func (a API) registerSharedInputRecovery(mux *requestMux) {
 		sources, err := a.Queue.sharedInputRecovery(r.Context(), key)
 		respond(w, sources, err)
 	})
+	mux.HandleFunc("HEAD "+sharedInputBlobRecoveryPath, func(w http.ResponseWriter, r *http.Request) {
+		query := r.URL.Query()
+		size, err := strconv.ParseInt(query.Get("size"), 10, 64)
+		ref := FileRef{SHA256: query.Get("hash"), SizeBytes: size}
+		if err != nil || ref.validate() != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if !a.Queue.sharedInputBlobRecoverable(r.Context(), ref) {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+}
+
+// A normal blob HEAD refreshes publication grace and can restore from trash.
+// Recovery evidence must come from a committed, verified copy outside cleanup,
+// without extending its retention or writing anything to the store.
+func (q *Queue) sharedInputBlobRecoverable(ctx context.Context, ref FileRef) bool {
+	index := q.publishedReads.Load()
+	if index == nil {
+		return false
+	}
+	store := index.capture.source.files
+	if store == nil {
+		return false
+	}
+	path := store.blob(ref)
+	before, err := os.Lstat(path)
+	if err != nil || !before.Mode().IsRegular() || before.Size() != ref.SizeBytes || verifyFile(ctx, path, ref) != nil || !q.sharedTurnCurrent(ctx) {
+		return false
+	}
+	// Capture custody after hashing so ordinary check-ins during a large read
+	// cannot invalidate the proof. Walk the committed manifests off-lock.
+	capture := q.publishedReads.Load().capture
+	state, _, err := capture.generation.inputs(ctx)
+	if err != nil || capture.source.files != store {
+		return false
+	}
+	view := Queue{
+		s: state, models: *capture.models, environments: *capture.environments,
+		clock: observationClock{q.clock.Now()}, fileRetention: capture.source.fileRetention,
+	}
+	var flags fileReferenceFlags
+	view.visitDurableFileReferences(true, nil, func(file FileRef, state fileReferenceFlags, owner FileKeepingReference) {
+		if file.SHA256 == ref.SHA256 && owner.Kind != "worker_local_custody" {
+			flags |= state
+		}
+	})
+	_, marked := view.jobUploadMarker(ref.SHA256)
+	_, bundle := state.BundleUploads[ref.SHA256]
+	if flags&fileExpired != 0 || (marked || bundle) && flags&fileKept == 0 {
+		return false
+	}
+	after, err := os.Lstat(path)
+	if err != nil || !os.SameFile(before, after) || before.Size() != after.Size() || !before.ModTime().Equal(after.ModTime()) {
+		return false
+	}
+	unlock := requestReadLock(ctx, &q.mu)
+	defer unlock()
+	latest := q.publishedReads.Load().capture
+	return ctx.Err() == nil && latest.generation == capture.generation && latest.source.files == store &&
+		latest.models == capture.models && latest.environments == capture.environments
+}
+
+func (c Client) verifySharedInputBlob(ctx context.Context, ref FileRef) error {
+	if err := ref.validate(); err != nil {
+		return err
+	}
+	path := sharedInputBlobRecoveryPath + "?hash=" + ref.SHA256 + "&size=" + strconv.FormatInt(ref.SizeBytes, 10)
+	c.singleAttempt = true
+	response, err := c.fileRequest(ctx, http.MethodHead, path, nil, nil, ref.SizeBytes)
+	if err != nil {
+		return err
+	}
+	return fileResponse(response, http.StatusNoContent, c.clock().Now())
 }
 
 // Retained declarations provide candidate locators, never deletion authority.
@@ -75,13 +155,14 @@ func (q *Queue) sharedInputRecovery(ctx context.Context, key string) ([]SharedIn
 // cannot use this fallback because its ready manifest has never been published.
 func (c *SharedInputCache) verifySharedRecovery(ctx context.Context, path, key string, record sharedEntry, mode diskCacheEviction) (*sharedRecoverySource, error) {
 	var saved sharedRecoverySource
-	if data, err := os.ReadFile(filepath.Join(path, "recovery.json")); err == nil && json.Unmarshal(data, &saved) == nil {
-		if saved.Input.key() == key && c.recoverable(ctx, &saved, path) == nil {
-			return &saved, nil
-		}
+	data, err := os.ReadFile(filepath.Join(path, "recovery.json"))
+	if err != nil || json.Unmarshal(data, &saved) != nil {
+		saved = sharedRecoverySource{}
 	}
-	if record.Recovery != nil && record.Recovery.Input.key() == key && c.recoverable(ctx, record.Recovery, path) == nil {
-		return record.Recovery, nil
+	for _, source := range []*sharedRecoverySource{&saved, record.Recovery} {
+		if source != nil && c.verifySharedSource(ctx, key, source, mode) == nil {
+			return source, nil
+		}
 	}
 	// Admission's filesystem-pressure path holds the worker's disk ledger.
 	// Recover history during explicit prune or off-ledger routine trimming.
@@ -92,7 +173,7 @@ func (c *SharedInputCache) verifySharedRecovery(ctx context.Context, path, key s
 	// identity even when the originating job has aged out of queue history.
 	if ref, ok := record.Files["."]; ok && len(record.Files) == 1 {
 		input := SharedInput{SHA256: ref.SHA256, SizeBytes: ref.SizeBytes}
-		if input.key() == key && c.Client.HasFile(ctx, ref) == nil {
+		if input.key() == key && c.Client.verifySharedInputBlob(ctx, ref) == nil {
 			return &sharedRecoverySource{Input: input}, nil
 		}
 	}
@@ -108,9 +189,26 @@ func (c *SharedInputCache) verifySharedRecovery(ctx context.Context, path, key s
 			continue
 		}
 		source := &sharedRecoverySource{Input: input, Root: c.legacyRecoveryRoot()}
-		if (input.NAS == "" || source.Root != "") && c.recoverable(ctx, source, path) == nil {
+		if c.verifySharedSource(ctx, key, source, mode) == nil {
 			return source, nil
 		}
 	}
 	return nil, errSharedRecoveryUnverified
+}
+
+func (c *SharedInputCache) verifySharedSource(ctx context.Context, key string, source *sharedRecoverySource, mode diskCacheEviction) error {
+	input := source.Input
+	if input.validate() != nil || input.key() != key {
+		return errSharedRecoveryUnverified
+	}
+	// A sibling entry is also managed cache storage and can disappear in
+	// another prune. It cannot serve as evidence of an independent copy.
+	err := c.recoverable(ctx, source, c.cache.Root)
+	if err != nil && mode != pressureEviction && input.NAS != "" && input.ManifestFile == "" && len(input.Manifest) == 0 {
+		// Files and archives have the same identity regardless of source. A
+		// retained archive digest can prove the whole extracted tree even if
+		// the NAS locator has disappeared and ready.json lists only its members.
+		return c.Client.verifySharedInputBlob(ctx, input.ref())
+	}
+	return err
 }

@@ -213,8 +213,12 @@ Completed legacy shared inputs can be evicted through the budget or operator
 prune when the worker verifies an independent copy. For entries without usable
 local provenance, the worker checks the queue's hash-addressed blob for an
 exact single-file identity or checks the sources named in retained job
-declarations for that cache key. It verifies size and digest at the source and
-checks references, readers and custody before reclaiming the local copy.
+declarations for that cache key. If a NAS file or archive is gone and its
+original identity is known, the queue can verify an exact copy by digest.
+Storage verification reads published bytes without restoring a blob from trash
+or refreshing its retention. Blobs queued for reclamation and temporary uploads
+without durable custody cannot justify worker eviction. The worker also checks
+references, readers and pins before reclaiming the local copy.
 Unknown or unreadable sources leave the entry in place, with
 `recovery_unverified_bytes` reported when the budget attempted it. To clear
 that hold, the source owner restores the matching original or stages the input
