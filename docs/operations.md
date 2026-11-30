@@ -614,13 +614,25 @@ successful check-in address stays available alongside discovery at startup and
 during reconnects. The original joining address still identifies local attempt
 state. An explicit `myce join --queue` selects a fixed endpoint for that run.
 
-## Uninstall without deleting data
+## Remove a worker for good
 
-Drain or disable and verify exact release before an authorized uninstall. Inspect
-`myce uninstall --config CONFIG --dry-run` first. The selected service is stopped
-and disabled and role files move to recoverable Trash; preserve active spools,
-checkpoints, archives and data needed by sibling workers. No fleet action is
-implied by these instructions.
+Run `myce uninstall` on the worker. Use `--config CONFIG` to select a specific
+installation. `--dry-run` previews the local removal without contacting the
+queue. For a temporary departure, use `myce leave` and rejoin later.
+
+Uninstall closes admission and uses the ordinary leave rules. Resumable work
+requeues through the checkpoint and release fences. Non-resumable work finishes
+on the worker by default. Add `--now` to stop it and requeue it from scratch.
+Once the queue confirms release, uninstall stops and disables the service,
+retires the worker, removes its installed credential copy, and moves its service
+definition and role directory to recoverable Trash. The final worker on a host
+also clears its host maintenance status. Shared credential files, external
+data directories and NAS data stay in place.
+
+Keep the queue reachable during removal. If the command stops partway through,
+rerun it with the same installation config to finish. `myce uninstall --config
+CONFIG` for a queue installation still stops its local service and archives its
+role files. Follow the queue maintenance procedures before removing a queue.
 
 ## Archive old state and install fresh
 

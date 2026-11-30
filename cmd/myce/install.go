@@ -119,9 +119,12 @@ func setupCommandWithInstallerTimeout(args []string, probe myce.MachineProbe, ho
 	}
 	root := f.String("root", "", "installation root")
 	var instance, installedReleaseManifest string
-	var dry, redetect bool
+	var dry, redetect, uninstallNow bool
 	if action != "doctor" {
 		f.BoolVar(&dry, "dry-run", false, "print the plan without applying it")
+	}
+	if action == "uninstall" {
+		f.BoolVar(&uninstallNow, "now", false, "stop and restart non-resumable jobs elsewhere instead of waiting for them")
 	}
 	if action == "install" {
 		if role == "worker" {
@@ -191,8 +194,13 @@ func setupCommandWithInstallerTimeout(args []string, probe myce.MachineProbe, ho
 			return e
 		}
 		if action == "uninstall" {
-			fmt.Printf("Uninstall %s: stop boot service, move %s and %s to recoverable Trash\n", c.Role, c.Service, filepath.Dir(c.Config))
-			return myce.Uninstall(ctx, c, dry, probe.Command)
+			if c.Role == "worker" {
+				fmt.Println("Uninstall worker: wait for work to release, stop the service, retire the worker and remove its installed credential.")
+			} else if uninstallNow {
+				return errors.New("--now applies only to worker uninstall")
+			}
+			fmt.Printf("Move %s and %s to recoverable Trash.\n", c.Service, filepath.Dir(c.Config))
+			return myce.Uninstall(ctx, c, dry, uninstallNow, probe.Command)
 		}
 		token := os.Getenv("MYCE_TOKEN")
 		if token == "" {

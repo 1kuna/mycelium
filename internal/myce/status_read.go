@@ -172,9 +172,15 @@ type statusCache struct {
 
 // Called only after a successful durable transaction, before discarding its
 // undo records. Do not take the cache mutex here: refreshes acquire q.mu.
-// Ordinary check-ins keep the one-second cache useful; terminal commits and
-// their release acknowledgements must invalidate even an in-flight refresh.
+// Ordinary check-ins keep the cache useful. Settled jobs and retired workers
+// invalidate even an in-flight refresh so status agrees with their receipts.
 func (q *Queue) invalidateTerminalStatus() {
+	for id, old := range q.records.machines {
+		if old != nil && q.s.Machines[id] == nil {
+			q.statusCache.terminalRevision.Add(1)
+			return
+		}
+	}
 	for id, old := range q.records.jobs {
 		j := q.s.Jobs[id]
 		if j != nil && terminal(j.State) && (old == nil || old.State != j.State || old.ReleaseConfirmed != j.ReleaseConfirmed) {

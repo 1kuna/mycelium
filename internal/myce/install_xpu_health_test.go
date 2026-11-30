@@ -259,7 +259,7 @@ func TestUninstallXPUHealthAccess(t *testing.T) {
 				}
 			}
 			stopped, revoked := false, false
-			err = Uninstall(t.Context(), c, scenario == "dry", func(_ context.Context, name string, args ...string) ([]byte, error) {
+			err = uninstallLocal(t.Context(), c, scenario == "dry", func(_ context.Context, name string, args ...string) ([]byte, error) {
 				if scenario == "dry" {
 					t.Fatal("dry uninstall ran command")
 				}
@@ -279,7 +279,7 @@ func TestUninstallXPUHealthAccess(t *testing.T) {
 					revoked = true
 				}
 				return nil, nil
-			})
+			}, nil, nil)
 			if scenario == "denied" {
 				if err == nil || err.Error() != "xpu_health_access_cleanup_failed" {
 					t.Fatal(err)

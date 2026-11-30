@@ -460,6 +460,11 @@ func prepareInstall(ctx context.Context, c ServiceConfig, executable, token stri
 	existing := false
 	var installed ServiceConfig
 	if _, err := os.Lstat(c.Config); err == nil {
+		if _, err := os.Lstat(filepath.Join(filepath.Dir(c.Config), uninstallRetiredFile)); err == nil {
+			return installPreparation{}, errors.New("finish the previous uninstall before reinstalling")
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return installPreparation{}, err
+		}
 		old, err := ReadServiceConfig(c.Config)
 		if err != nil {
 			return installPreparation{}, err
@@ -804,8 +809,16 @@ func ReadServiceConfig(path string) (ServiceConfig, error) {
 	}
 	return c, e
 }
-func Uninstall(ctx context.Context, c ServiceConfig, dry bool, command func(context.Context, string, ...string) ([]byte, error)) error {
-	if c.Detection.OS == "linux" && (c.Role == "worker" && !ValidWorkerUnit(filepath.Base(c.Service)) || c.Role != "worker" && (c.Role != "queue" || filepath.Base(c.Service) != "myce-queue.service")) {
+func uninstallLocal(ctx context.Context, c ServiceConfig, dry bool, command func(context.Context, string, ...string) ([]byte, error), beforeStop, afterStop func() error) error {
+	unit := filepath.Base(c.Service)
+	validUnit := false
+	switch c.Detection.OS {
+	case "linux":
+		validUnit = c.Role == "worker" && ValidWorkerUnit(unit) || c.Role == "queue" && unit == "myce-queue.service"
+	case "darwin":
+		validUnit = (c.Role == "worker" || c.Role == "queue") && unit == "local.mycelium."+c.Role+".plist"
+	}
+	if !validUnit {
 		return errors.New("refusing non-Mycelium service unit")
 	}
 
@@ -815,39 +828,61 @@ func Uninstall(ctx context.Context, c ServiceConfig, dry bool, command func(cont
 	if command == nil {
 		return errors.New("service runner unavailable")
 	}
-	var e error
-	if c.Detection.OS == "linux" {
-		_, e = command(ctx, "systemctl", "--user", "disable", "--now", filepath.Base(c.Service))
-	} else {
-		e = (installManager{os: "darwin", command: command}).stop(ctx, installUnit{path: c.Service, label: "local.mycelium." + c.Role})
+	if beforeStop != nil {
+		if err := beforeStop(); err != nil {
+			return err
+		}
 	}
-	if e != nil {
-		return fmt.Errorf("stop service before removing setup: %w", e)
+	// If a prior run already retired the service file, it already stopped the unit.
+	_, e := os.Lstat(c.Service)
+	servicePresent := e == nil
+	if servicePresent {
+		if c.Detection.OS == "linux" {
+			_, e = command(ctx, "systemctl", "--user", "disable", "--now", unit)
+		} else {
+			e = (installManager{os: "darwin", command: command}).stop(ctx, installUnit{path: c.Service, label: "local.mycelium." + c.Role})
+		}
+		if e != nil {
+			return fmt.Errorf("stop service before removing setup: %w", e)
+		}
+	} else if !errors.Is(e, os.ErrNotExist) || afterStop == nil {
+		return e
 	}
 	// Revoke only this installation's health access after stopping its service.
 	// Keep the config/ownership identity available if cleanup needs a retry.
 	if e = xpuHealthAccess(ctx, c, "remove", command); e != nil {
 		return e
 	}
-	// Preserve binary, private credentials, spools, cache and config together.
+	if afterStop != nil {
+		if err := afterStop(); err != nil {
+			return err
+		}
+	}
+	// Preserve the installed data in recoverable Trash.
 	trash := filepath.Join(filepath.Dir(filepath.Dir(c.Config)), ".Trash")
 	if e = os.MkdirAll(trash, 0700); e != nil {
 		return e
 	}
-	if e = os.Rename(c.Service, filepath.Join(trash, ID()+"-"+filepath.Base(c.Service))); e != nil {
-		return e
-	}
-	dst := filepath.Join(trash, ID()+"-"+c.Role)
-	if e = os.Rename(filepath.Dir(c.Config), dst); e != nil {
-		return e
-	}
-	if _, e = os.Stat(filepath.Join(dst, "config.json")); e != nil {
-		return e
+	if servicePresent {
+		name := ID() + "-" + unit
+		e = os.Rename(c.Service, filepath.Join(trash, name))
+		if errors.Is(e, syscall.EXDEV) {
+			// A custom installation root can live on another volume.
+			unitTrash := filepath.Join(filepath.Dir(c.Service), ".Trash")
+			if e = os.MkdirAll(unitTrash, 0700); e == nil {
+				e = os.Rename(c.Service, filepath.Join(unitTrash, name))
+			}
+		}
+		if e != nil {
+			return e
+		}
 	}
 	if c.Detection.OS == "linux" {
-		_, e = command(ctx, "systemctl", "--user", "daemon-reload")
+		if _, e = command(ctx, "systemctl", "--user", "daemon-reload"); e != nil {
+			return e
+		}
 	}
-	return e
+	return os.Rename(filepath.Dir(c.Config), filepath.Join(trash, ID()+"-"+c.Role))
 }
 
 type DoctorCheck struct {

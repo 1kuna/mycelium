@@ -75,7 +75,7 @@ func TestInstallMachineTargetsItsOwnUnit(t *testing.T) {
 	if err = Install(context.Background(), c, executable, "private-fixture", command); err != nil {
 		t.Fatal("upgrade", err)
 	}
-	if err = Uninstall(context.Background(), c, false, command); err != nil {
+	if err = uninstallLocal(context.Background(), c, false, command, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(strings.Join(calls, "\n"), "disable --now myce-worker.service") {
@@ -97,7 +97,7 @@ func TestInstallerRejectsUnrelatedWorkerUnit(t *testing.T) {
 			if action == "install" {
 				err = Install(context.Background(), c, executable, "fixture-token", command)
 			} else {
-				err = Uninstall(context.Background(), c, false, command)
+				err = uninstallLocal(context.Background(), c, false, command, nil, nil)
 			}
 			if err == nil || called {
 				t.Fatal("installer operated on unrelated unit", err, called)

@@ -113,7 +113,7 @@ func TestInstallAndUninstallTempOnly(t *testing.T) {
 	if e != nil || !foundBackup {
 		t.Fatal("old unit not recoverable", e)
 	}
-	if e = Uninstall(context.Background(), c, false, runner); e != nil {
+	if e = uninstallLocal(context.Background(), c, false, runner, nil, nil); e != nil {
 		t.Fatal(e)
 	}
 	if _, e = os.Stat(c.Config); !errors.Is(e, os.ErrNotExist) {

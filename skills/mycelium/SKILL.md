@@ -244,6 +244,10 @@ production stages you cannot submit yet.
 - For fleet startup, upgrade or host recovery, give the installation owner
   the typed evidence and keep existing job IDs
   ([owner operations](references/owner-operations.md)).
+- On an authorized worker, `myce uninstall` waits for non-resumable work to
+  finish, moves resumable work through the checkpoint contract, and removes the
+  local service and its installed credential copy. The departed worker drops
+  out of fleet status. Use `myce leave` for a temporary departure.
 
 ## More
 

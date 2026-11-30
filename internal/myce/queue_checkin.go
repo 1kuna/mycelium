@@ -130,6 +130,9 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 			return err
 		}
 		m := preparedMachine
+		if err := q.checkWorkerRemoval(&m, c); err != nil {
+			return err
+		}
 		m.ExternalMemory = nil // Summary is queue-owned, never worker-supplied.
 		m.HostMemoryDerivation = nil
 		// Worker clocks are unrelated to queue time. Translate local proof age
