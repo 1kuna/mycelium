@@ -125,7 +125,7 @@ else:
 			t.Fatal(err)
 		}
 	}
-	health, err := runCLI(client.URL, "host", "status", first.Machine)
+	health, err := runCLI(client.URL, "host", "status", "dev-host")
 	var activeHost struct {
 		Healthy   bool `json:"healthy"`
 		Quiescent bool `json:"quiescent"`
