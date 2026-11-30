@@ -10,15 +10,17 @@ import (
 
 const pooledMemoryCapability = "pooled_memory_v1"
 const sampledMemoryCapability = "sampled_memory_pool_v1"
+const measuredDarwinMemoryCapability = "measured_darwin_memory_v1"
 
 // MemoryPools is the resolved memory contract for one assignment. A unified
 // machine accounts for accelerator allocations in RAM and has no Card pool.
 type MemoryPools struct {
-	RAM       memoryPoolEstimate  `json:"ram"`
-	Card      *memoryPoolEstimate `json:"card,omitempty"`
-	KeepGB    float64             `json:"keep_gb"`
-	LimitGB   float64             `json:"limit_gb,omitempty"`
-	MinimumGB float64             `json:"minimum_gb,omitempty"`
+	RAM         memoryPoolEstimate  `json:"ram"`
+	Card        *memoryPoolEstimate `json:"card,omitempty"`
+	KeepGB      float64             `json:"keep_gb"`
+	LimitGB     float64             `json:"limit_gb,omitempty"`
+	MinimumGB   float64             `json:"minimum_gb,omitempty"`
+	MeasuredRAM bool                `json:"measured_ram,omitempty"`
 }
 
 func (p MemoryPools) capacityWait() bool {
@@ -26,6 +28,9 @@ func (p MemoryPools) capacityWait() bool {
 }
 
 func (p MemoryPools) launchRAMGB() float64 {
+	if p.MeasuredRAM {
+		return p.RAM.TypicalGB
+	}
 	if p.RAM.Learned && p.RAM.Evidence.Level == "unknown" {
 		// R6 reserves the entire sampled reach for the first run. With no
 		// measured or typed demand, the hand-off only needs startup room
@@ -67,6 +72,11 @@ const memoryWaitReason = "memory_wait"
 
 func workerUsesMemoryPools(m *Machine) bool {
 	return m != nil && slices.Contains(m.Capabilities, pooledMemoryCapability)
+}
+
+func measuredDarwinMemory(m *Machine) bool {
+	return m != nil && machineTarget(m).OS == "darwin" && darwinStopKeep(m) > 0 &&
+		slices.Contains(m.Capabilities, measuredDarwinMemoryCapability)
 }
 
 const (
@@ -216,7 +226,7 @@ func (q *Queue) resolvePooledSize(j *Job, m *Machine) pooledCandidateSize {
 	}
 	evidence := q.currentMemoryEvidence()
 	ramReach, _, ramKnown := q.memoryReach(m, "ram")
-	pools := MemoryPools{KeepGB: q.pooledKeep(m), MinimumGB: n.MinHostMemoryGB}
+	pools := MemoryPools{KeepGB: q.pooledKeep(m), MinimumGB: n.MinHostMemoryGB, MeasuredRAM: measuredDarwinMemory(m)}
 	if extension != nil {
 		if v := extension.variant(machineTarget(m)); v != nil {
 			// The worker lowers this frozen variant against the resolved
@@ -231,7 +241,15 @@ func (q *Queue) resolvePooledSize(j *Job, m *Machine) pooledCandidateSize {
 		pools.MinimumGB += n.MinDeviceMemoryGB
 	}
 	learn := m.MemoryShadow != nil && m.MemoryShadow.stopForecast
-	if learn && learnsExpectedRAM(key) {
+	if pools.MeasuredRAM {
+		reach, known := q.raiseReach(j, m, key, ramReach, ramKnown)
+		pools.RAM = evidence.expected(key, 0, reach, known, false)
+		switch pools.RAM.Evidence.Level {
+		case "unknown", "platform":
+			pools.RAM = memoryPoolEstimate{TypicalGB: minimumHostMemoryGB, ChargeGB: minimumHostMemoryGB, Learned: true,
+				Evidence: memoryEstimateEvidence{Level: "unknown"}}
+		}
+	} else if learn && learnsExpectedRAM(key) {
 		reach, known := q.raiseReach(j, m, key, ramReach, ramKnown)
 		// A cold start without a platform sample holds live room. Keep a
 		// smaller estimate when there is no sample to replace it, but never
@@ -424,6 +442,9 @@ func (q *Queue) pooledBaseKeep(m *Machine) float64 {
 
 func (q *Queue) pooledKeep(m *Machine) float64 {
 	keep := q.pooledBaseKeep(m)
+	if measuredDarwinMemory(m) {
+		return max(keep, darwinStopKeep(m)+m.hostMemoryIdleBurstGB)
+	}
 	if m.CapabilityProfile != nil && usesAttemptStopForecast(m, "ram") {
 		keep = max(keep, ramStopKeep(m, m.CapabilityProfile.OS))
 	}
@@ -732,6 +753,9 @@ func (q *Queue) poolCustodyAllows(j *Job, m *Machine) bool {
 	if !pooledMemory(j) {
 		return true
 	}
+	if memoryPools(j).MeasuredRAM {
+		return true
+	}
 	for _, obligation := range q.hostObligations(hostID(m)) {
 		if q.poolCustodyConflicts(j, m, obligation) {
 			return false
@@ -759,6 +783,9 @@ func (q *Queue) poolCustodyConflicts(j *Job, m *Machine, obligation HostObligati
 // Exclusivity is part of the ordinary release plan. The final offer still
 // checks real custody and waits for each selected release to be confirmed.
 func (q *Queue) planPoolCustody(j *Job, m *Machine, plan *placementPlan) bool {
+	if pooledMemory(j) && memoryPools(j).MeasuredRAM {
+		return true
+	}
 	for _, obligation := range q.hostObligations(hostID(m)) {
 		// The ordinary planner handles preparation releases and the final
 		// admission gate still checks their custody.
@@ -983,7 +1010,7 @@ func hostRAMGateAfter(worker *Machine, j *Job) bool {
 // workerRAMGateFor is the worker's latest gate for a pooled job, plus the
 // queue's assignments on that worker that the gate's check-in did not report.
 func (q *Queue) workerRAMGateFor(j *Job, m *Machine) (worker *Machine, gate HostRAMGate, known, ok bool) {
-	if !pooledMemory(j) {
+	if !pooledMemory(j) || memoryPools(j).MeasuredRAM {
 		return nil, gate, false, false
 	}
 	worker = q.s.Machines[m.ID]
@@ -1065,14 +1092,20 @@ func localPooledAdmission(w Worker, jobs []Job, next Job, models []ModelReport, 
 		}
 		cores += frozenCPUCharge(&j)
 		owner := allocationMachine(&w.Machine, j.AllocatedDevices)
-		charge, growth := pooledHostCharge(&j, owner, w.hostMemorySamples[jobKey(j)], w.Clock.Now(), localJobHostNeed(w, j))
+		sample, now := w.hostMemorySamples[jobKey(j)], w.Clock.Now()
+		var charge, growth float64
+		if pools.MeasuredRAM {
+			charge, growth = measuredRAMCommitment(&j, owner, sample, now)
+		} else {
+			charge, growth = pooledHostCharge(&j, owner, sample, now, localJobHostNeed(w, j))
+		}
 		held += charge
 		pending += growth
 		if !next.Spec.Needs.cpuOnly() && !j.Spec.Needs.cpuOnly() && (!sharesDevice(&next) || !sharesDevice(&j)) &&
 			slices.ContainsFunc(attemptCards(next, w.Machine), func(id string) bool { return slices.Contains(attemptCards(j, w.Machine), id) }) {
 			return refuseAdmission("local_device_reservation", "slots", 1, 0, false)
 		}
-		if pools.RAM.Alone || pooledMemory(&j) && memoryPools(&j).RAM.Alone {
+		if !pools.MeasuredRAM && (pools.RAM.Alone || pooledMemory(&j) && memoryPools(&j).RAM.Alone) {
 			return checkMemoryPool(pools.RAM.TypicalGB, 0, 0, pending, false)
 		}
 	}
@@ -1081,7 +1114,10 @@ func localPooledAdmission(w Worker, jobs []Job, next Job, models []ModelReport, 
 			cores++
 			if budget, ok := w.localModelBudget(model); ok {
 				charge := hostNeed(allocationMachine(&w.Machine, []string{model.Device}), budget.MemoryGB, budget.HostMemoryGB)
-				held, pending = held+charge, pending+charge
+				held += charge
+				if !pools.MeasuredRAM || model.State == "loading" {
+					pending += charge
+				}
 			}
 			if pools.RAM.Alone {
 				return checkMemoryPool(pools.RAM.TypicalGB, 0, 0, pending, false)

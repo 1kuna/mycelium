@@ -5284,6 +5284,9 @@
         "limit_gb": {
           "type": "number"
         },
+        "measured_ram": {
+          "type": "boolean"
+        },
         "minimum_gb": {
           "type": "number"
         },

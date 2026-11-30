@@ -11,6 +11,8 @@ func darwinFastOwnedResident(map[int]string) (uint64, int, error, bool) { return
 
 func darwinFastPressure() (*gpuHostState, error, bool) { return nil, nil, false }
 
+func darwinAvailableRAM() (float64, uint64, bool) { return 0, 0, false }
+
 // RSS misses Metal buffers and ps cannot report phys_footprint, so Metal work
 // keeps its envelope on a non-cgo build.
 func darwinOwnedFootprintProbe() func(map[int]string) (uint64, uint64, int, error) { return nil }

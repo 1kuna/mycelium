@@ -87,8 +87,9 @@ type MemoryShadowReport struct {
 	Pools         []MemoryShadowPool `json:"pools"`
 	FastestGrowth map[string]float64 `json:"fastest_growth_gb_per_second,omitempty"`
 	stopForecast  bool
-	sampledAt     time.Time     // Worker clock, omitted from the version 1 body.
+	sampledAt     time.Time     // Local clock, translated on receipt.
 	sampleAge     time.Duration // Age when sent, translated by the receiver.
+	freshFor      time.Duration // Queue's admitted age for this worker sample.
 	// The worker's reaction horizon uses the queue's existing stop grace.
 	ReactionSeconds float64 `json:"reaction_seconds"`
 }

@@ -195,9 +195,18 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 		if old != nil && old.Session == m.Session && old.memoryShadowOrder > healthReportOrder {
 			m.MemoryShadow, m.memoryShadowOrder, m.ramOwners = old.MemoryShadow, old.memoryShadowOrder, old.ramOwners
 		} else if m.MemoryShadow != nil {
+			if m.MemoryShadow.sampleAge >= 0 {
+				m.MemoryShadow.sampledAt = memoryReceivedAt.Add(-m.MemoryShadow.sampleAge)
+				m.MemoryShadow.freshFor = 2 * checkinPeriod(c.period)
+			}
 			defer func() {
-				reply.MemoryShadowSettings = &memoryShadowSettings{KeepGB: q.pooledBaseKeep(&m), GraceSeconds: q.preemptionGrace().Seconds()}
-				shadow = q.shadowObservation(&m, memoryReceivedAt)
+				keep := q.pooledBaseKeep(&m)
+				if measuredDarwinMemory(&m) {
+					keep = q.pooledKeep(&m)
+				} else {
+					shadow = q.shadowObservation(&m, memoryReceivedAt)
+				}
+				reply.MemoryShadowSettings = &memoryShadowSettings{KeepGB: keep, GraceSeconds: q.preemptionGrace().Seconds()}
 			}()
 		}
 		if m.MemoryShadow != nil && m.MemoryShadow.stopForecast {
@@ -386,7 +395,9 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 		body.next("checkin_memory")
 		idleQualification := q.recordExternalMemory(&m)
 		if m.memoryShadowOrder == healthReportOrder {
-			q.observeMemoryOwners(&m, old, memoryReceivedAt, ownersAge)
+			if !measuredDarwinMemory(&m) {
+				q.observeMemoryOwners(&m, old, memoryReceivedAt, ownersAge)
+			}
 			if idleQualification == memoryWorkerLeaving && len(reports) != 0 {
 				idleQualification = memoryWorkerBusy
 			}

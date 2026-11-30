@@ -70,13 +70,21 @@ func (q *Queue) measuredFitBlocker(j *Job, t *Machine, kind string) string {
 	if t.EffectiveCPUCores > 0 && jobCPUCharge(c, t) > t.FreeCPUCores {
 		return "" // The memory counterfactual does not free any cores.
 	}
-	l := q.hostMemoryLedgers[t.ID]
-	if l == nil || !l.AvailableKnown {
-		return ""
+	var room, releasable float64
+	if measuredDarwinMemory(t) {
+		if t.HostMemory == nil {
+			return ""
+		}
+		room = t.HostMemory.RoomGB
+	} else {
+		l := q.hostMemoryLedgers[t.ID]
+		if l == nil || !l.AvailableKnown {
+			return ""
+		}
+		room, releasable = l.SignedRoomGB, q.releasableGrowth(t, l)
 	}
 	// The live host and any measured worker refusal must both support the
 	// counterfactual. A device-only discount cannot cure a host RAM shortage.
-	room, releasable := l.SignedRoomGB, q.releasableGrowth(t, l)
 	projected := q.launchCapacityProjection(c, t)
 	room = min(room, projected.FreeHostMemoryGB-projected.hostReservationDebtGB)
 	card := ""

@@ -1412,6 +1412,9 @@ func (w Worker) runAttempts(stop context.Context, stopLocally context.CancelFunc
 			if workerSyntheticMemoryHost || w.devEnvironmentSizing || w.Machine.GPU == "fake" && w.ServiceConfig == nil || runtime.GOOS == "darwin" && w.processMemory != nil && w.processMemory.OwnedFootprint != nil {
 				m.Capabilities = append(m.Capabilities, sampledMemoryCapability)
 			}
+			if runtime.GOOS == "darwin" && w.processMemory != nil && w.processMemory.OwnedFootprint != nil && darwinStopKeep(&m) > 0 {
+				m.Capabilities = append(m.Capabilities, measuredDarwinMemoryCapability)
+			}
 			if w.modelSnapshots != nil {
 				// Any worker with a snapshot cache fetches missing snapshots itself.
 				m.Capabilities = append(m.Capabilities, modelSnapshotsCapability, modelSnapshotResumeCapability)
