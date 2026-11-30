@@ -38,6 +38,7 @@ type HealthAlert struct {
 	At          time.Time        `json:"at"` // current episode's opening
 	Delivered   bool             `json:"delivered"`
 	Mount       *HostMountHealth `json:"mount,omitempty"`
+	Stall       *AttemptStall    `json:"stall,omitempty"`
 	// Record fields. An empty State is a previous-release per-firing row; the
 	// next transaction folds those into records (migrateHealthEvents).
 	State           string     `json:"state,omitempty"` // "open" or "closed"

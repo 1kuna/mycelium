@@ -654,10 +654,18 @@ func TestWaitConciseStatesAndJSONReasons(t *testing.T) {
 			step := 0
 			var projectedReads atomic.Int32
 			reason := strings.Repeat("scheduler explanation ", 60) + "\nfull reason"
-			states := []string{"queued", "queued", "running", "succeeded"}
+			states := []string{"queued", "queued", "running", "running", "succeeded"}
+			stalled := &myce.AttemptStall{Kind: "stalled", Basis: "checkin_cadence", Checkins: 6, CPU: "unchanged", IO: "unavailable", WorkDir: "unchanged", ApplicationProgress: "unreported", LogOutput: "unobserved"}
+			detail := func(i int) (string, *myce.AttemptStall) {
+				if i == 3 {
+					return fmt.Sprintf("%s %d", reason, 2), stalled
+				}
+				return fmt.Sprintf("%s %d", reason, i), nil
+			}
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				reason, stall := detail(step)
 				if r.Method == "POST" && r.URL.Path == "/api/wait" {
-					json.NewEncoder(w).Encode(myce.WaitReply{Jobs: []myce.WaitState{{ID: "job", State: states[step], Reason: fmt.Sprintf("%s %d", reason, step), Revision: uint64(step + 1), Spec: &myce.WaitSpec{}}}})
+					json.NewEncoder(w).Encode(myce.WaitReply{Jobs: []myce.WaitState{{ID: "job", State: states[step], Reason: reason, Stall: stall, Revision: uint64(step + 1), Spec: &myce.WaitSpec{}}}})
 					return
 				}
 				if structured {
@@ -667,7 +675,7 @@ func TestWaitConciseStatesAndJSONReasons(t *testing.T) {
 						return
 					}
 				}
-				json.NewEncoder(w).Encode(myce.Job{ID: "job", State: states[step], Reason: fmt.Sprintf("%s %d", reason, step), DeadlineGuidance: &myce.DeadlineGuidance{Example: "deadline tutorial"}})
+				json.NewEncoder(w).Encode(myce.Job{ID: "job", State: states[step], Reason: reason, Stall: stall, DeadlineGuidance: &myce.DeadlineGuidance{Example: "deadline tutorial"}})
 			}))
 			defer server.Close()
 			clock := &waitClock{now: time.Date(2026, 11, 6, 0, 0, 0, 0, time.UTC)}
@@ -681,7 +689,7 @@ func TestWaitConciseStatesAndJSONReasons(t *testing.T) {
 				t.Fatal(err)
 			}
 			if !structured {
-				if out.String() != "job succeeded\n" || diagnostics.String() != "job queued\njob running\n" {
+				if out.String() != "job succeeded\n" || diagnostics.String() != "job queued\njob running\njob running "+stalled.String()+"\n" {
 					t.Fatalf("verbose or repeated states: %q %q", out.String(), diagnostics.String())
 				}
 			} else {
@@ -691,7 +699,8 @@ func TestWaitConciseStatesAndJSONReasons(t *testing.T) {
 				}
 				for i, line := range lines {
 					var j myce.Job
-					if err := json.Unmarshal([]byte(line), &j); err != nil || j.State != states[i] || j.Reason != fmt.Sprintf("%s %d", reason, i) {
+					reason, stall := detail(i)
+					if err := json.Unmarshal([]byte(line), &j); err != nil || j.State != states[i] || j.Reason != reason || (j.Stall == nil) != (stall == nil) || stall != nil && *j.Stall != *stall {
 						t.Fatal("truncated JSON diagnostics", line, err)
 					}
 				}

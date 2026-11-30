@@ -135,6 +135,13 @@ func waitPause(ctx context.Context, d time.Duration) error {
 	}
 }
 
+func waitStateLine(j *myce.Job) string {
+	if j.Stall != nil {
+		return j.State + " " + j.Stall.String()
+	}
+	return j.State
+}
+
 func waitJobsReporting(ctx context.Context, c myce.Client, reconnect func() (myce.Client, error), ids []string, timeout time.Duration, out, errOut io.Writer, clock myce.Clock, pause func(context.Context, time.Duration) error, jsonOutput bool) error {
 	pending := map[string]bool{}
 	completed := map[string]bool{}
@@ -228,7 +235,7 @@ func waitJobsReporting(ctx context.Context, c myce.Client, reconnect func() (myc
 			}
 			j, err = batchJobs[id], batchErr
 			if err == nil && j != nil && !clock.Now().Before(diagnosticNotBefore) &&
-				(jsonOutput && lastDetail[j.ID] != j.State+"\x00"+j.Reason || !observed[j.ID] && !batchMetadata[id] && j.State != "succeeded" && j.State != "failed" && j.State != "cancelled") {
+				(jsonOutput && lastDetail[j.ID] != waitStateLine(j)+"\x00"+j.Reason || !observed[j.ID] && !batchMetadata[id] && j.State != "succeeded" && j.State != "failed" && j.State != "cancelled") {
 				// Spend at most one protocol hold interval on optional diagnostics
 				// across this whole batch, not one interval per job. This bounds the
 				// extra observation delay without an installation-specific timeout.
@@ -300,27 +307,27 @@ func waitJobsReporting(ctx context.Context, c myce.Client, reconnect func() (myc
 				now := clock.Now()
 				known.StartedAt = &now
 			}
-			signature := j.State + "\x00" + j.Reason
+			stateLine := waitStateLine(j)
+			signature := stateLine + "\x00" + j.Reason
 			changed = changed || last[j.ID] != signature
 			last[j.ID] = signature
 			observed[j.ID] = true
 			terminal := j.State == "succeeded" || j.State == "failed" || j.State == "cancelled"
 			if jsonOutput {
-				detail := j.State + "\x00" + j.Reason
-				if detail != lastDetail[j.ID] {
+				if signature != lastDetail[j.ID] {
 					if err := json.NewEncoder(out).Encode(j); err != nil {
 						return &exitError{2, err}
 					}
-					lastDetail[j.ID] = detail
+					lastDetail[j.ID] = signature
 				}
-			} else if j.State != lastState[j.ID] {
+			} else if stateLine != lastState[j.ID] {
 				// Preserve stdout's terminal-state shell contract; progress goes
 				// to stderr. Scheduler explanations remain in JSON and status.
 				destination := errOut
 				if terminal {
 					destination = out
 				}
-				if _, err := fmt.Fprintf(destination, "%s %s\n", j.ID, j.State); err != nil {
+				if _, err := fmt.Fprintf(destination, "%s %s\n", j.ID, stateLine); err != nil {
 					return &exitError{2, err}
 				}
 				if terminal {
@@ -328,7 +335,7 @@ func waitJobsReporting(ctx context.Context, c myce.Client, reconnect func() (myc
 						return &exitError{2, err}
 					}
 				}
-				lastState[j.ID] = j.State
+				lastState[j.ID] = stateLine
 			}
 			delete(pending, id)
 			if j.State != "succeeded" && j.State != "failed" && j.State != "cancelled" {

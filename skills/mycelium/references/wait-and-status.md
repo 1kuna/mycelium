@@ -20,6 +20,13 @@ there is no fixed observer lifetime. Follow current Retry-After and sanitized
 retry causes. Pending work is not failure, and a notification is not accepted
 output.
 
+An attempt can report `stall.kind: stalled` in status and batch wait, with a
+matching queue health alert. The evidence names which signals were quiet or
+unavailable. The bound uses matching successful runtimes when available and
+otherwise uses consecutive check-ins over a cadence-based observation window.
+The job stays running and wait continues. Mycelium never kills or requeues a
+job because of this signal. Its owner decides what to do.
+
 ## Status reads
 
 Use `myce status JOB_ID` and `myce logs JOB_ID` for a real blocker; keep full or

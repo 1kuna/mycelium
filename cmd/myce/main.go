@@ -1340,7 +1340,11 @@ func printStatusDetail(s myce.Snapshot, full, detail bool) {
 		fmt.Println(s.HealthAlertDelivery.Summary())
 	}
 	for _, alert := range s.HealthAlerts {
-		fmt.Printf("alert %s: %s host=%s job=%s reason=%s count=%d since=%s\n", alert.Kind, alert.State, alert.Host, alert.JobID, alert.Reason, alert.Count, alert.At.UTC().Format(time.RFC3339))
+		reason := alert.Reason
+		if alert.Stall != nil {
+			reason = alert.Stall.String()
+		}
+		fmt.Printf("alert %s: %s host=%s job=%s reason=%s count=%d since=%s\n", alert.Kind, alert.State, alert.Host, alert.JobID, reason, alert.Count, alert.At.UTC().Format(time.RFC3339))
 	}
 	for _, line := range s.Efficiency.Lines() {
 		fmt.Println(line)

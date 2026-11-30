@@ -552,6 +552,8 @@ type Job struct {
 	Runtime             *JobRuntime          `json:"runtime,omitempty"`
 	ApplicationProgress *ApplicationProgress `json:"application_progress,omitempty"`
 	Liveness            *AttemptLiveness     `json:"liveness,omitempty"`
+	Stall               *AttemptStall        `json:"stall,omitempty"`
+	stallProgress       stallProgress
 
 	OutputReservationBytes *uint64          `json:"output_reservation_bytes,omitempty"`
 	OutputAdmissionPending bool             `json:"output_admission_pending,omitempty"`
