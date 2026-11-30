@@ -286,7 +286,7 @@ func (q *Queue) extensionQualificationDemands(m *Machine, only *Extension) map[s
 // Dead-end judgements use the same view: a busy host is still a host.
 func (q *Queue) structuralDemandPolicy(j *Job, m *Machine) bool {
 	return !q.maintenanceBlocked(hostID(m)) && q.structuralDemandPolicyIgnoringMaintenance(j, m) &&
-		(j.State != "queued" || q.stagingStorageHostHold(j, m) == nil)
+		(j.State != "queued" || q.stagingStorageHostHold(j, m) == nil && nativeIsolationHostHold(j, m) == nil)
 }
 
 func (q *Queue) structuralDemandPolicyIgnoringMaintenance(j *Job, m *Machine) bool {
