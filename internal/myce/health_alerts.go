@@ -444,7 +444,7 @@ func (q *Queue) alertAttemptLoss(j *Job, outcome AttemptOutcome, quiet bool) {
 		return
 	}
 	timeout := func(c *RuntimeCause) bool { return c != nil && c.Class == "timeout" }
-	if !quiet && !strings.HasPrefix(j.Reason, "machine quiet for ") && !timeout(outcome.ExecutionCause) && !timeout(outcome.CleanupCause) {
+	if !quiet && !workerLossReason(j.Reason) && !timeout(outcome.ExecutionCause) && !timeout(outcome.CleanupCause) {
 		return
 	}
 	if outcome.Attempt <= j.LastHealthAlertAttempt {

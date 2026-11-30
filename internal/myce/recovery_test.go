@@ -89,6 +89,69 @@ func TestRestartGraceReportsAndExpiry(t *testing.T) {
 	requireState(t, q, d.ID, "queued")
 }
 
+func TestRestartGraceRecordsUnreportedStartedAttempts(t *testing.T) {
+	q, clock := fixture(t)
+	worker, peer := machine("worker", "fake"), machine("peer", "fake")
+	s := spec("production")
+	s.Resumable = false
+	s.AllowedMachines = []string{worker.ID}
+	var attempts []*Job
+	for range 2 {
+		j := submit(t, q, s)
+		a := check(t, q, worker, nil).Job
+		if a == nil || a.ID != j.ID {
+			t.Fatalf("no assignment for %s: %+v", j.ID, a)
+		}
+		if err := q.Started(result(a, true)); err != nil {
+			t.Fatal(err)
+		}
+		// Execution ended before the rollback, with the final result still unreported.
+		r := result(a, false)
+		r.ReleaseOnly = true
+		if err := q.Complete(r); err != nil {
+			t.Fatal(err)
+		}
+		attempts = append(attempts, a)
+	}
+	check(t, q, peer, nil)
+	q = reopenQueue(t, q, clock)
+	q.SetRestartGrace(RestartGrace)
+	if q.workerLossAllowance(q.s.Machines[worker.ID]) != 0 {
+		t.Fatal("reopened queue already learned the absent worker's cadence")
+	}
+	advanceReportingPeer(t, q, clock, peer, RestartGrace-time.Nanosecond)
+	for _, a := range attempts {
+		got := job(t, q, a.ID)
+		if got.State != "running" || got.StartedAt == nil || got.Attempt != a.Attempt || got.Session != a.Session || !got.ReleaseConfirmed || got.InfrastructureRetries != 0 {
+			t.Fatalf("attempt custody changed before the grace expired: %+v", got)
+		}
+	}
+	advanceReportingPeer(t, q, clock, peer, time.Nanosecond)
+	const reason = "queue restart grace expired before worker reconciliation"
+	for _, a := range attempts {
+		got := job(t, q, a.ID)
+		if got.State != "queued" || got.Losses != 1 || got.InfrastructureRetries != 1 || !got.ReleaseConfirmed {
+			t.Fatalf("expired custody did not settle with one retry: %+v", got)
+		}
+		if len(got.AttemptHistory) != 1 {
+			t.Fatalf("attempt history length %d, want one settlement", len(got.AttemptHistory))
+		}
+		history := got.AttemptHistory[0]
+		if history.Reason != reason {
+			t.Fatalf("attempt history reason = %q, want %q", history.Reason, reason)
+		}
+		if !history.Interrupted || history.Session != a.Session || !history.EndedAt.Equal(clock.Now()) {
+			t.Fatalf("settlement did not record the exact interrupted attempt: %+v", history)
+		}
+		if got.LastHealthAlertAttempt != a.Attempt {
+			t.Fatal("settlement did not trigger the production attempt loss alert")
+		}
+		if err := q.Complete(result(a, true)); !errors.Is(err, ErrStale) {
+			t.Fatalf("expired attempt result = %v, want stale refusal", err)
+		}
+	}
+}
+
 func TestWholeNetworkSilenceWaitsAndReconnects(t *testing.T) {
 	q, c := fixture(t)
 	submit(t, q, spec("experiment"))
