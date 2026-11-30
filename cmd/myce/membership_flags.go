@@ -63,7 +63,7 @@ func runtimeFlags(source *flag.FlagSet) *flag.FlagSet {
 	case "usage":
 		visible = client + "by since"
 	case "efficiency":
-		visible = client + "project"
+		visible = client + "json project"
 	case "cancel":
 		visible = client + "key project timeout wait"
 	case "status":

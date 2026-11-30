@@ -329,6 +329,11 @@ func (p *process) deliverMoveLocked(now time.Time, grace time.Duration, kill, sa
 		// helper exit cooperatively; upload after exit is outside this grace.
 		if grace <= 0 || p.custodian != nil {
 			grace = checkpointExitGrace
+		} else {
+			// SaveSeconds measures local I/O. TERM still has to reach a safe
+			// boundary, and the preceding save's ack can arrive on a separate
+			// control turn. Allow one poll window before charging that I/O time.
+			grace = min(grace, math.MaxInt64-workerEventPollWindow) + workerEventPollWindow
 		}
 		if p.stopped {
 			return // The first delivery owns the grace, including an unmeasured save.

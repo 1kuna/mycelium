@@ -165,9 +165,11 @@ preemption, scarce-host yield, shared-host pressure, upgrade drains and explicit
 critical maintenance.
 
 - A saving job is asked to save and exit. Its grace is its own measured save
-  time; a job with no measured save gets the worker's control window. The worker
-  publishes the final save after the process exits, and the next machine
-  resumes from the newest accepted save.
+  time. The worker allows a control window to reach the payload's safe boundary
+  and observe the previous save's acknowledgement. A local-file attempt with no
+  timing sample can exit cooperatively. The worker publishes the final save
+  after the process exits, and the next machine resumes from the newest accepted
+  save.
 - Non-saving CPU work stops at once and restarts elsewhere.
 - The job keeps its ID and key and spends no infrastructure retry or loss. After
   two planned displacements it gets a minimum run window before another

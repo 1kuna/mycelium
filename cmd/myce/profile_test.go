@@ -625,7 +625,7 @@ project: test
 class: experiment
 source: {directory: source}
 run: {command: [true]}
-needs: {cpu_cores: 2, memory_gb: 9}
+needs: {cpu_cores: 2, min_host_memory_gb: 33}
 targets: [{os: linux, arch: amd64, platform: cpu}]
 check: [true]
 `
@@ -660,7 +660,7 @@ check: [true]
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()
-	want := "host memory"
+	want := "33 GiB host"
 	if exitCodeForTest(err) != 78 || !strings.Contains(stderr.String(), "no_qualified_target:") || !strings.Contains(stderr.String(), want) {
 		t.Fatalf("exit=%v stderr=%s", err, &stderr)
 	}

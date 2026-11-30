@@ -92,6 +92,18 @@ module_tests() {
 python_tests() {
   PYTHONPATH="$repo/clients/python/src:$repo/clients/python/tests" "$python_client" -m unittest "$@"
 }
+ci_listener_tests() {
+  # The worker's background command wrapper can start the gate with SIGINT
+  # ignored. Give the listener the normal interrupt disposition of a CI step.
+  python3 -c '
+import os
+import signal
+import sys
+
+signal.signal(signal.SIGINT, signal.SIG_DFL)
+os.execv(sys.executable, [sys.executable, *sys.argv[1:]])
+' "$repo/scripts/test-myce-ci.py" --dev "$scratch/myce"
+}
 
 step docs-links python3 scripts/check-doc-links.py
 step docs-links-regressions python3 scripts/test-check-doc-links.py
@@ -102,7 +114,7 @@ if [[ -x $scratch/myce ]]; then
 fi
 step vet go vet ./...
 if [[ $mode == full ]]; then
-  step ci-listener-regressions python3 scripts/test-myce-ci.py --dev "$scratch/myce"
+  step ci-listener-regressions ci_listener_tests
   step go-tests-core go_core_tests
   step go-tests go_other_tests
   while IFS= read -r module; do

@@ -198,7 +198,11 @@ func (q *Queue) resolvePooledSize(j *Job, m *Machine) pooledCandidateSize {
 	if n.MinHostMemoryGB < fleetStartProbeRAM && q.fleetStartReservation(j) != nil {
 		n.MinHostMemoryGB = fleetStartProbeRAM
 	}
-	key, ref := pooledEvidenceReference(j, m)
+	var extension *Extension
+	if j.Spec.extensionJob() {
+		extension = qualifiedExtension(j, m)
+	}
+	key, ref := pooledEvidenceKeyForExtension(j, m, extension)
 	hostHint, deviceHint := admissionMemoryHints(j)
 	if !n.cpuOnly() && m.UnifiedMemory {
 		hostHint += deviceHint
@@ -206,6 +210,16 @@ func (q *Queue) resolvePooledSize(j *Job, m *Machine) pooledCandidateSize {
 	evidence := q.currentMemoryEvidence()
 	ramReach, _, ramKnown := q.memoryReach(m, "ram")
 	pools := MemoryPools{KeepGB: q.pooledKeep(m), MinimumGB: n.MinHostMemoryGB}
+	if extension != nil {
+		if v := extension.variant(machineTarget(m)); v != nil {
+			// The worker lowers this frozen variant against the resolved
+			// reservation. Its biggest member cap must fit that envelope.
+			pools.MinimumGB = max(pools.MinimumGB, v.Execution.Main.MemoryGB)
+			for _, sidecar := range v.Execution.Sidecars {
+				pools.MinimumGB = max(pools.MinimumGB, sidecar.MemoryGB)
+			}
+		}
+	}
 	if m.UnifiedMemory {
 		pools.MinimumGB += n.MinDeviceMemoryGB
 	}
