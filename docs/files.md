@@ -158,7 +158,9 @@ if checkpoint.due():
 
 Saves land on local disk; the worker uploads each generation to the queue
 store (and mirrors it to the NAS when configured) and acknowledges it before
-the next save may publish. `due()` uses the measured save time and the host's
+the next save may publish. The queue keeps the current resume generation in
+its file store. An older generation whose local copy was collected can be
+restored from its verified mirror. `due()` uses the measured save time and the host's
 measured interruption rate (`MYCE_CHECKPOINT_INTERRUPTION_SECONDS`) to pick
 the interval. A planned stop uploads the final save after the command exits;
 a sudden loss resumes from the newest accepted save. `save(value)` and

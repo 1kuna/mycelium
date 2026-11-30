@@ -14,8 +14,9 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
+
+	"mycelium/internal/filestore"
 )
 
 const generationManifestLimit = 1 << 20
@@ -348,30 +349,13 @@ func (w Worker) uploadFileGeneration(ctx context.Context, path string, save File
 }
 
 func openGenerationFile(root *os.Root, name string, ref FileRef) (*os.File, error) {
-	for parent := filepath.Dir(name); parent != "."; parent = filepath.Dir(parent) {
-		st, err := root.Lstat(parent)
-		if err != nil {
-			return nil, err
-		}
-		if !st.IsDir() {
-			return nil, errors.New("checkpoint ancestor is not a directory")
-		}
-	}
-	st, err := root.Lstat(name)
+	f, err := filestore.OpenRegular(root, name)
 	if err != nil {
 		return nil, err
 	}
-	if !st.Mode().IsRegular() || st.Size() != ref.SizeBytes {
-		return nil, errors.New("checkpoint file type or size mismatch")
-	}
-	f, err := root.OpenFile(name, os.O_RDONLY|syscall.O_NONBLOCK, 0)
-	if err != nil {
-		return nil, err
-	}
-	opened, err := f.Stat()
-	if err != nil || !os.SameFile(st, opened) || st.Size() != opened.Size() {
-		f.Close()
-		return nil, errors.Join(errors.New("checkpoint file changed while opening"), err)
+	info, err := f.Stat()
+	if err != nil || info.Size() != ref.SizeBytes {
+		return nil, errors.Join(errors.New("checkpoint file size mismatch"), err, f.Close())
 	}
 	return f, nil
 }
@@ -500,38 +484,7 @@ func (a API) checkpointGenerationDownload(w http.ResponseWriter, r *http.Request
 		respond(w, nil, ErrStale)
 		return
 	}
-	if mirrorPath == "" {
-		store.serveBlob(w, r, false)
-		return
-	}
-	if err = serveFileGenerationMirror(w, r, rootPath, mirrorPath, destination, ref); err != nil {
-		w.Header().Set("X-Myce-Error-Code", "checkpoint_mirror_unavailable")
-		respond(w, nil, &HTTPError{Status: http.StatusServiceUnavailable, Code: "checkpoint_mirror_unavailable", Message: "accepted NAS checkpoint file is unavailable: " + stagingErrorName(err)})
-	}
-}
-
-func serveFileGenerationMirror(w http.ResponseWriter, r *http.Request, path, name, destination string, ref FileRef) error {
-	root, err := os.OpenRoot(path)
-	if err != nil {
-		return err
-	}
-	defer root.Close()
-	if destination != deliveryRootID(path) {
-		if _, err = root.Lstat(filepath.Join(deliveryAliases, destination)); err != nil {
-			return errDeliveryDestination
-		}
-	}
-	f, err := openGenerationFile(root, name, ref)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	w.Header().Set("Content-Type", "application/octet-stream")
-	w.Header().Set("ETag", `"`+ref.SHA256+`"`)
-	// The worker verifies the downloaded size and digest before exposing
-	// the generation. Serving a range does not require rereading the NAS.
-	http.ServeContent(w, r, ref.SHA256, time.Time{}, f)
-	return nil
+	serveAcceptedCheckpoint(w, r, store, rootPath, mirrorPath, destination, ref)
 }
 
 // A first local save has no timing evidence. Allow cooperative exit without
