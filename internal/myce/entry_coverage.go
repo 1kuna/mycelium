@@ -94,6 +94,14 @@ func (q *Queue) entryCoverageAllows(j *Job, machine string) bool {
 	if m == nil {
 		return true
 	}
+	return q.entryCoverageFits(j, m)
+}
+
+func (q *Queue) entryCoverageFits(j *Job, m *Machine) bool {
+	c := j.EntryCoverage
+	if c == nil {
+		return true
+	}
 	t := coverageTarget(j, m)
 	if len(c.LockTargets) > 0 && !slices.Contains(c.LockTargets, ExecutionTarget{OS: t.OS, Arch: t.Arch}) {
 		return false

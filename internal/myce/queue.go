@@ -2517,7 +2517,7 @@ func (q *Queue) complete(r Result, filesVerified bool, checkFailure NativeCheckF
 		outcome.Diagnostics = r.Diagnostics
 	}
 	q.recordAttemptOutcome(j, outcome)
-	q.recordStorageRetry(j, outcome)
+	q.recordAttemptAvoidance(j, outcome)
 	if filesVerified && j.State == "succeeded" && j.ReleaseConfirmed {
 		q.maintainGate(false)
 	} else {

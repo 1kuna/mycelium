@@ -253,8 +253,8 @@ func (p *placement) compareRoutes(j Job, a, b route) int {
 		}
 		return value
 	}
-	return cmp.Or(prefer(!a.variant.Fallback, !b.variant.Fallback), cmp.Compare(p.demand[a.host], p.demand[b.host]),
-		active(x.Machine).Compare(active(y.Machine)),
+	return cmp.Or(prefer(!a.variant.Fallback, !b.variant.Fallback), active(x.Machine).Compare(active(y.Machine)),
+		cmp.Compare(p.demand[a.host], p.demand[b.host]),
 		prefer(!slices.Contains(j.RepeatedStops, x.ID), !slices.Contains(j.RepeatedStops, y.ID)),
 		cmp.Compare(scarcity(x.Machine, a.choice), scarcity(y.Machine, b.choice)),
 		cmp.Compare(x.InterruptionRisk, y.InterruptionRisk),

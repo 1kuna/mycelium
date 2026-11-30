@@ -94,10 +94,17 @@ func (q *Queue) recordSharedHostAvoidance(j *Job, m *Machine, started time.Time,
 	q.avoidHost(j, m, cause, span)
 }
 
-func (q *Queue) recordStorageRetry(j *Job, o AttemptOutcome) {
+func (q *Queue) recordAttemptAvoidance(j *Job, o AttemptOutcome) {
 	m := q.s.Machines[o.Machine]
 	cause := o.ExecutionCause
-	if j.State != "queued" || !o.Interrupted || m == nil || cause == nil {
+	if j.State != "queued" || m == nil || cause == nil {
+		return
+	}
+	if cause.Class == "command_exit" && !o.Interrupted {
+		q.avoidHost(j, m, cause.Class, 0)
+		return
+	}
+	if !o.Interrupted {
 		return
 	}
 	var seconds float64

@@ -1,11 +1,31 @@
 package scenario
 
 import (
+	"strings"
 	"testing"
 	"time"
 )
 
 func (suite suite) placement(t *testing.T) {
+	t.Run("command retry avoids its failed host", func(t *testing.T) {
+		f := suite.newScenarioFleet(t, unifiedGPU)
+		s := scenarioJob()
+		s.AuthoringOrigin, s.ProfileMemory, s.RequireTarget = "adapter", strings.Repeat("a", 64), true
+		s.Files = FileManifest{".myce-source.tar": f.put("source\n", "job-input")}
+		first := f.start(unifiedGPU, f.submit(s).ID)
+		f.join(cpuNode)
+		failed := scenarioResult(first)
+		failed.Error = "fixture command failed"
+		failed.ExecutionCause = &RuntimeCause{Operation: "command", Class: "command_exit"}
+		f.call("/api/workers/complete", failed, nil)
+		j := f.expect(first.ID, "queued", "")
+		cooldowns := j.HostAvoidance[string(unifiedGPU)]
+		if len(cooldowns) != 1 || cooldowns[0].Cause != "command_exit" || !cooldowns[0].Until.After(f.now()) {
+			t.Fatal("command retry did not retain the failed host's cooldown")
+		}
+		f.noOffer(unifiedGPU)
+		f.succeed(f.start(cpuNode, j.ID), cpuNode)
+	})
 	t.Run("unfitting work leaves room to backfill", func(t *testing.T) {
 		f := suite.newScenarioFleet(t, smallGPU)
 		s := scenarioAccelerator()

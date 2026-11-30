@@ -577,14 +577,7 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 			q.skipAdmissionSelection(&m, predicateRecovering)
 		}
 		if !m.Leaving && !c.Recovering && workerMemoryHold(&m) == nil {
-			q.skipAdmissionSelection(&m, predicateSelectionNotReached)
-			scan := q.placementScan()
-			j := q.plannedPick(&m, scan)
-			if j != nil && !q.offerExtensionPreparationBeforeAssignment(&m, &m, j, &reply) {
-				q.recordAdmissionSelection(j, &m)
-				out := q.assign(j, &m, scan)
-				reply.Attempts = append(reply.Attempts, attemptOffer(&out))
-			}
+			q.checkinPlannerOffers(&m, &reply)
 		}
 		if m.Leaving && len(q.modelPlan(m.ID)) == 0 {
 			q.touchMachine(m.ID)

@@ -58,6 +58,9 @@ type deviceRoom struct {
 }
 
 func (d deviceRoom) size(s Size) int64 {
+	if s.Commitment > 0 {
+		return max(s.Minimum, s.Commitment)
+	}
 	if s == (Size{}) || s.Raised <= 0 && s.Peak <= 0 && s.FamilyPeak <= 0 {
 		// Unmeasured discrete work gets a whole card. Current contention
 		// cannot turn it into a smaller estimate.
@@ -121,7 +124,7 @@ func (r machineRoom) ramReach() int64 {
 
 func (r machineRoom) diskFits(v Variant) bool {
 	if len(r.disks) == 0 {
-		return false
+		return r.StorageChecked
 	}
 	for i, d := range r.disks {
 		need, required := v.DiskBytes[d.ID]
@@ -139,6 +142,8 @@ func (r machineRoom) diskFits(v Variant) bool {
 
 func sizeFor(s Size, reach int64) int64 {
 	switch {
+	case s.Commitment > 0:
+		return max(s.Minimum, s.Commitment)
 	case s.Raised > 0:
 		return max(s.Minimum, s.Peak, min(s.Raised, reach))
 	case s.Peak > 0:
