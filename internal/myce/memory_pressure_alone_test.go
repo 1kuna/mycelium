@@ -163,6 +163,14 @@ func TestMemoryPressureStopWhileAloneHolds(t *testing.T) {
 			if got.State != "paused" || got.Pause == nil || got.Losses != 0 || got.InfrastructureRetries != 0 {
 				t.Fatalf("pressure stop while alone was retried: %s %s", got.State, got.Reason)
 			}
+			for _, legacy := range []bool{false, true} {
+				if legacy {
+					got.Pause.MemoryPressure = false
+				}
+				if hold := pauseHold(got); hold.Kind != "memory_pressure_paused" || hold.Owner != ownerQueue {
+					t.Fatalf("pressure pause reported without queue ownership (legacy=%t): %+v", legacy, hold)
+				}
+			}
 			for _, want := range []string{"memory_capacity: attempt 2 was stopped for memory_pressure while running alone", "host 20.000 GiB", "device 35.000 GiB", "charge 60.000 GiB of a 96.000 GiB pool allowance", "queue trigger stop_grace"} {
 				if !strings.Contains(got.Reason, want) {
 					t.Fatalf("hold reason lacks %q: %s", want, got.Reason)

@@ -90,6 +90,7 @@ type holdKind struct{ owner, reason, clears, next string }
 var holdKinds = map[string]holdKind{
 	// Job waits: the scheduler's current reason for a queued job.
 	"paused":                      {ownerConsumer, "paused", "resumed, or the pause's until time passes", "myce resume JOB_ID when it should run"},
+	"memory_pressure_paused":      {ownerQueue, "Mycelium paused the job after repeated memory pressure", "an eligible pool can support the retry and the job is resumed", "review the recorded pressure evidence before running myce resume JOB_ID"},
 	hostMaintenanceJobHold:        {ownerOperator, "eligible hosts are in maintenance", "an eligible host resumes admission", "wait for the applicable maintenance owner to resume admission"},
 	"fan_out_cap":                 {ownerConsumer, "at its declared max_concurrency", "a running piece of the same parent finishes", "wait, or resubmit with a higher max_concurrency"},
 	"fan_out_dispatched":          {ownerQueue, "waiting for dispatched pieces", "the dispatched pieces settle", "wait; inspect a piece's status for its execution or hold"},
@@ -106,6 +107,7 @@ var holdKinds = map[string]holdKind{
 	checkpointFloorMissingHold:    {ownerStorage, "the accepted NAS checkpoint is missing", "a checkpoint at or above the required generation is restored and the job is resumed", "restore a complete checkpoint at or above the required generation, then run myce resume JOB_ID; to start from scratch, submit with a new submission key"},
 	"scarce_host_yield":           {ownerQueue, "waiting for portable work to yield a scarce host", "the yielding attempt saves its checkpoint and releases the host", "wait; nothing to do"},
 	"shared_host_backoff":         {ownerQueue, "backing off a shared host whose owner needed it", "the host's owner pressure stays quiet for the measured recovery span", "wait; another eligible host can still take it"},
+	"shared_host_pressure":        {ownerQueue, "shared host owner pressure withholds admission", "fresh observations show the owner's pressure has recovered", "wait for recovery or another eligible host"},
 	stagingHostRetryHold:          {ownerQueue, "retrying on another eligible host after input staging failed here", "another eligible host takes it, or no untried eligible host remains", "wait; nothing to do"},
 	stagingStorageHold:            {ownerStorage, "input staging ran out of storage before the command started", "another eligible host becomes available, or the job owner resumes after storage repair", "ask the worker owner to restore staging space, then pause and resume this job to retry"},
 	nativeIsolationSetup:          {ownerOperator, "native isolation setup refused", "an eligible host is available after a successful check or operator clear", "ask the host operator to repair the reported check and, if needed, run myce host clear-isolation HOST"},
@@ -202,9 +204,9 @@ var holdDiagnosticCodes = map[string]string{
 // its category here; a kind missing from the table reports "unknown" rather
 // than passing for capacity (#2184).
 var holdEfficiencyCategories = map[string]string{
-	"paused": "holds", "production_admission": "holds", hostMaintenanceJobHold: "holds", "fan_out_cap": "holds",
+	"paused": "holds", "memory_pressure_paused": "holds", "production_admission": "holds", hostMaintenanceJobHold: "holds", "fan_out_cap": "holds",
 	"pinned_model": "holds", checkpointTargetHold: "holds", checkpointFloorMissingHold: "holds", modelSnapshotResumeHold: "holds", "reservation": "holds", "unified_cuda_headroom": "holds",
-	"shared_host_backoff": "holds", "host_disabled": "holds", "reservation_active": "holds", "component_exclusion": "holds", "device_maintenance": "holds",
+	"shared_host_backoff": "holds", "shared_host_pressure": "holds", "host_disabled": "holds", "reservation_active": "holds", "component_exclusion": "holds", "device_maintenance": "holds",
 	"waiting_for_builder": "preparation", "building": "preparation", "unprepared": "preparation", stagingHostRetryHold: "preparation",
 	"shared_input": "preparation", "shared_input_unreported": "preparation", stagingStorageHold: "preparation", nativeIsolationSetup: "environment",
 	"no_buildable_worker": "environment", "deterministically_failed": "environment", "extension": "environment",
@@ -313,6 +315,8 @@ func pauseHold(j *Job) *Hold {
 	} else if j.Pause.NativeIsolation {
 		h = newHold(nativeIsolationSetup, j.Pause.Reason)
 		h.Reason = j.Pause.Reason
+	} else if j.Pause.MemoryPressure || legacyMemoryPressurePause(j) {
+		h = newHold("memory_pressure_paused", j.Pause.Reason)
 	} else if j.Pause.Reason != "" {
 		h.Reason = "paused: " + j.Pause.Reason
 	}

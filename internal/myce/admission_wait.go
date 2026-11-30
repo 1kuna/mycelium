@@ -832,7 +832,7 @@ func (q *Queue) buildAdmissionWaits(scan *placementScan, service time.Duration, 
 					resolution = "planner_candidate"
 				}
 				target := AdmissionWaitTarget{Host: hostID(m), Machine: m.ID, Session: m.Session, Device: m.Device, Resolution: resolution, Concurrency: concurrency,
-					RequiredCores: n.cores(), AvailableCores: m.FreeCPUCores, RequiredHostGB: hostNeed(m, n.MemoryGB, n.HostMemoryGB), AvailableHostGB: m.FreeHostMemoryGB,
+					RequiredCores: jobCPUCharge(candidate, m), AvailableCores: m.FreeCPUCores, RequiredHostGB: hostNeed(m, n.MemoryGB, n.HostMemoryGB), AvailableHostGB: m.FreeHostMemoryGB,
 					HostDebtGB: m.hostReservationDebtGB, RequiredDeviceGB: n.MemoryGB, AvailableDeviceGB: m.FreeMemoryGB,
 					HostMemoryKnown:   m.HostMemoryMeasured && m.HostMemoryError == "",
 					DeviceMemoryKnown: m.MemoryMeasured && m.MemoryError == "",

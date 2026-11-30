@@ -1,6 +1,7 @@
 package myce
 
 import (
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -63,6 +64,19 @@ func TestSharedHostMeasuredCPUAdmissionAndResume(t *testing.T) {
 			finishInterrupted(t, q, run)
 			if r = check(t, q, m, nil); r.Job != nil {
 				t.Fatal("admitted during pressure")
+			}
+			wait := admissionWaitAPI(t, q, run.ID)
+			if wait.Latest == nil {
+				t.Fatal("missing latest admission evidence")
+			}
+			i := slices.IndexFunc(wait.Latest.Targets, func(target AdmissionWaitTarget) bool {
+				return target.Machine == m.ID && target.Resolution != "admission_decision_only"
+			})
+			if i < 0 || wait.Latest.Targets[i].RequiredCores != 3 {
+				t.Fatalf("shared CPU target should show three required cores: %+v", wait.Latest.Targets)
+			}
+			if hold := wait.Latest.Targets[i].AdmissionDecision.Hold; hold == nil || hold.Kind != "shared_host_pressure" || hold.Owner != ownerQueue {
+				t.Fatalf("temporary pressure should have a queue-owned hold: %+v", hold)
 			}
 			m.SharedHostPressure.MemoryLevel = 1
 			clock.Advance(time.Second)

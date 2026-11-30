@@ -1082,17 +1082,21 @@ func (c *EnvironmentCache) admit(key string, size int64, contexts ...context.Con
 		}
 	}
 	for _, v := range candidates {
-		if total <= limit {
+		if total <= limit || size > limit {
 			break
 		}
+		mode := pressureEviction
 		var check func() (bool, error)
 		if c.references != nil {
+			// A measured cache shortfall can reclaim a recently used prefix
+			// once both local locks and the queue confirm it has no owner.
+			mode = budgetEviction
 			check = func() (bool, error) {
 				referenced, err := c.references(ctx, v.Key)
 				return !referenced, err
 			}
 		}
-		removed, e := c.evict(v.Key, "cache_limit", check)
+		removed, e := c.evictWithMode(v.Key, "cache_limit", mode, check)
 		if e != nil {
 			return e
 		}

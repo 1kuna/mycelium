@@ -59,11 +59,13 @@ func (q *Queue) sharedHostBackoffReason(j *Job, m *Machine) string {
 // Diagnostic reads never advance recovery. A gap/failure restarts the quiet
 // span; passing wall time or queue contact is not affirmative recovery.
 func (q *Queue) recoverSharedHostBackoff(m *Machine) {
+	host := hostID(m)
 	for _, j := range q.liveJobs() {
-		b, ok := j.SharedHostBackoff[hostID(m)]
-		if !ok || b.RecoverySeconds <= 0 {
+		old, ok := j.SharedHostBackoff[host]
+		if !ok || old.RecoverySeconds <= 0 {
 			continue
 		}
+		b := old
 		p := m.SharedHostPressure
 		if !q.sharedPressureFresh(m) || m.SharedHostYieldReason != "" {
 			b.QuietSince, b.LastObservation = time.Time{}, time.Time{}
@@ -73,11 +75,13 @@ func (q *Queue) recoverSharedHostBackoff(m *Machine) {
 			}
 			b.LastObservation = p.ReceivedAt
 			if p.ReceivedAt.Sub(b.QuietSince).Seconds() >= b.RecoverySeconds {
-				delete(j.SharedHostBackoff, hostID(m))
+				delete(q.touchJob(j.ID).SharedHostBackoff, host)
 				continue
 			}
 		}
-		j.SharedHostBackoff[hostID(m)] = b
+		if b != old {
+			q.touchJob(j.ID).SharedHostBackoff[host] = b
+		}
 	}
 }
 

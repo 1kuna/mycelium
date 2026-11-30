@@ -96,3 +96,39 @@ func TestSharedHostBackoffFailureBreaksRecovery(t *testing.T) {
 		}
 	}
 }
+
+func TestSharedHostBackoffRecoveryPersistsWithoutAssignment(t *testing.T) {
+	q, clock, m, run := sharedRunning(t, false)
+	clock.Advance(20 * time.Second)
+	m.SharedHostPressure = &SharedHostPressure{MemoryKnown: true, WakeKnown: true, MemoryLevel: 1, WakeDelayMS: 20}
+	check(t, q, m, run)
+	finishInterrupted(t, q, run)
+
+	// Apply a quiet observation independently of a scheduler assignment. An
+	// assignment would also write the job and could hide a missing update.
+	observe := func() {
+		t.Helper()
+		m.SharedHostPressure = &SharedHostPressure{
+			MemoryKnown: true, WakeKnown: true, MemoryLevel: 1, ReceivedAt: clock.Now(),
+		}
+		if err := q.update(func() error {
+			q.recoverSharedHostBackoff(&m)
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	observe()
+	q = reopenQueue(t, q, clock)
+	if b := job(t, q, run.ID).SharedHostBackoff[hostID(&m)]; !b.QuietSince.Equal(clock.Now()) {
+		t.Fatalf("reopen lost the quiet observation: %+v", b)
+	}
+	for range 4 {
+		clock.Advance(5 * time.Second)
+		observe()
+	}
+	q = reopenQueue(t, q, clock)
+	if b, exists := job(t, q, run.ID).SharedHostBackoff[hostID(&m)]; exists {
+		t.Fatalf("reopen restored the cleared backoff: %+v", b)
+	}
+}

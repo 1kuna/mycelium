@@ -94,8 +94,8 @@ func (q *Queue) targetWait(j *Job, scans ...*placementScan) *Hold {
 					ephemeralRefusals = append(ephemeralRefusals, reason)
 				}
 			}
-			if why := q.sharedHostAdmissionRefusal(candidate, m); why != "" {
-				block("capability", why)
+			if hold, _ := q.sharedHostAdmissionHold(candidate, m); hold != nil {
+				block(hold.Kind, hold.Detail)
 			} else if !environmentCanRun(candidate, m) {
 				block("capability", q.targetFitReason("environment", candidate, m))
 			}

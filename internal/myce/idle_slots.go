@@ -211,7 +211,7 @@ func refusalCause(p AdmissionPredicate) string {
 	case predicatePreparationActive, predicatePreparationStopping, predicateSlotPreparation, predicateEnvironmentFailure,
 		predicateCleanup, predicateReleasePending, predicateStartupRelease, predicateAttemptReports, predicateRecovering:
 		return "preparation"
-	case predicateLeaving, predicateMaintenance, predicateDeviceAdmission, predicateAvailability:
+	case predicateLeaving, predicateMaintenance, predicateDeviceAdmission, predicateAvailability, predicateSharedHostPressure:
 		return "drain_maintenance"
 	case predicateAllowedMachine, predicateCheckpointTarget, predicateCPUFallback, predicateCardGroup,
 		predicateExtensionCandidates, predicateEnvironment, predicateLogPolicy, predicateTargetMismatch,

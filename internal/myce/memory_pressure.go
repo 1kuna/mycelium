@@ -2,6 +2,7 @@ package myce
 
 import (
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -75,9 +76,23 @@ func (q *Queue) holdAlonePressure(j *Job) bool {
 	reason := q.alonePressureReason(j)
 	q.requeue(j, reason, false)
 	if j.State == "queued" {
-		q.pauseJob(j, JobPause{Reason: reason})
+		q.pauseJob(j, JobPause{Reason: reason, MemoryPressure: true})
 	}
 	return true
+}
+
+func legacyMemoryPressurePause(j *Job) bool {
+	prefix := fmt.Sprintf("memory_capacity: attempt %d was stopped for memory_pressure while running alone;", j.Attempt)
+	if !strings.HasPrefix(j.Pause.Reason, prefix) {
+		return false
+	}
+	for _, h := range j.AttemptHistory {
+		if h.Attempt == j.Attempt && (h.PriorityStop != nil && h.PriorityStop.Cause == memoryPressureCause ||
+			h.ExecutionCause != nil && h.ExecutionCause.Class == memoryPressureCause) {
+			return true
+		}
+	}
+	return false
 }
 
 func (q *Queue) alonePressureReason(j *Job) string {

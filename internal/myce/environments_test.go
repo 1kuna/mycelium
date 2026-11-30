@@ -137,7 +137,10 @@ func TestEnvironmentLRUEvictionProtectsUse(t *testing.T) {
 	}
 	rb()
 	os.Chtimes(filepath.Join(pa, "ready.json"), time.Unix(1, 0), time.Unix(1, 0))
-	os.Chtimes(filepath.Join(pb, "ready.json"), time.Unix(2, 0), time.Unix(2, 0))
+	if !c.recent(pb) {
+		t.Fatal("fixture must exercise a recently used prefix")
+	}
+	c.references = func(_ context.Context, _ string) (bool, error) { return false, nil }
 	// Keep a two-installation budget, including the cache's .Trash directory
 	// blocks. The third installation must evict the unused entry to fit.
 	c.Limit, e = c.DiskUsage()
@@ -152,10 +155,9 @@ func TestEnvironmentLRUEvictionProtectsUse(t *testing.T) {
 	if !c.ready(a.Key) || c.ready(b.Key) || !c.ready(d.Key) {
 		t.Fatal("evicted in-use entry instead of oldest available entry")
 	}
-	// An old entry a queued job still names is not evictable either: with
+	// An entry a queued job still names is not evictable either: with
 	// one entry in use and the other referenced, admission refuses capacity.
 	c.references = func(_ context.Context, key string) (bool, error) { return key == d.Key, nil }
-	os.Chtimes(filepath.Join(c.Root, d.Key, "ready.json"), time.Unix(3, 0), time.Unix(3, 0))
 	if c.Limit, e = c.DiskUsage(); e != nil {
 		t.Fatal(e)
 	}

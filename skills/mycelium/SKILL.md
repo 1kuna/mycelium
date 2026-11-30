@@ -148,6 +148,10 @@ flag identifies a growth reserve used in that projection.
 
 - Keep the job and its key through every wait. A new submission only
   duplicates the work.
+- A `memory_pressure_paused` hold means the queue stopped a retry that was
+  already running alone. Review the recorded comparison before resuming.
+- A `shared_host_pressure` hold clears with fresh recovery observations or
+  placement on another eligible host.
 - Fix what's yours: your needs, inputs, lock or recipe. Send operator-owned
   holds to the host owner with the job ID, attempt and typed reason.
 - Run heavy work through the queue, not locally around a hold.

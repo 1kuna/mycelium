@@ -283,8 +283,11 @@ func (q *Queue) placementDemandPolicy(j *Job, m *Machine) bool {
 	if j.State != "running" && j.State != "stopping" && !q.admissionHold(j, m, workerMemoryHold(m), predicateWorkerMemoryContract) {
 		return false
 	}
-	if j.StartedAt == nil && !q.admissionHold(j, m, reasonHold("capability", q.sharedHostAdmissionRefusal(j, m)), predicateSharedHostProfile) {
-		return false
+	if j.StartedAt == nil {
+		hold, predicate := q.sharedHostAdmissionHold(j, m)
+		if !q.admissionHold(j, m, hold, predicate) {
+			return false
+		}
 	}
 	if !q.admissionHold(j, m, q.variantParityHold(j, m), predicateVariantParity) {
 		return false
