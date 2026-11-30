@@ -99,6 +99,10 @@ func (a CLI) Dispatch(ctx context.Context, name string, args []string) (bool, er
 		command = a.exclude
 	case "policy":
 		command = a.policy
+	case "version":
+		command = a.version
+	case "release":
+		command = a.release
 	case "run":
 		command = a.run
 	default:

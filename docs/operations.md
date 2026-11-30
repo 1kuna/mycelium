@@ -197,7 +197,8 @@ myce release manifest --dir ASSEMBLED_DIR --version VERSION --commit COMMIT \
   --assembly-sha256 TRUSTED_ASSEMBLY_RECEIPT_SHA256 --signing-key PRIVATE_SIGNING_KEY
 ```
 
-Keep signing keys on the authorized publisher. Verify the signed manifest
+The manifest command reads the assembly and signing key on the authorized
+publisher. Keep signing keys there. Verify the signed manifest
 with the independently provisioned public key before publishing:
 
 ```sh

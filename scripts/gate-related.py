@@ -267,11 +267,17 @@ def select(base):
         if not name.endswith('.go'):
             continue
         path = pathlib.Path(name)
-        if path.parent == pathlib.Path('internal/cli') or name == 'cmd/myce/queue_cli.go':
+        if (path.parent == pathlib.Path('internal/cli') and path.name != 'release.go') or name == 'cmd/myce/queue_cli.go':
             packages.setdefault(pathlib.Path('cmd/myce'), set()).update((
                 'TestScenarioWorker', 'TestCommandFlagSets', 'TestInstalledServiceArgv',
                 'TestPauseCLIYieldAttemptFence', 'TestTerminalFindingInWaitAndResult',
                 'TestWaitExitsAfterRealParentExit'))
+            continue
+        if path.parent == pathlib.Path('internal/release') or name == 'internal/cli/release.go':
+            packages.setdefault(pathlib.Path('cmd/myce'), set()).update((
+                'TestReleaseVerifiedAssemblySigning', 'TestReleaseBuildTargetsList',
+                'TestReleaseApproveUsesInstalledAuthorityWithoutReconfiguration',
+                'TestReleaseVersionRefusesWrongArtifactProtocolOrTarget'))
             continue
         if path.parent == pathlib.Path('internal/scenario'):
             packages.setdefault(pathlib.Path('internal/myce'), set()).add('TestScenario')

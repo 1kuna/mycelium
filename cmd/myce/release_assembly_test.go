@@ -170,7 +170,7 @@ func TestReleaseVerifiedAssemblySigning(t *testing.T) {
 				return
 			}
 		}()
-		_, err := verifiedAssembly(dir, version, commit, fifo, fmt.Sprintf("%x", sha256.Sum256(pinned)))
+		err := releaseCommand([]string{"manifest", "--dir", dir, "--version", version, "--commit", commit, "--assembly-receipt", fifo, "--assembly-sha256", fmt.Sprintf("%x", sha256.Sum256(pinned)), "--signing-key", keyPath})
 		close(stop)
 		if writerErr := <-done; writerErr != nil {
 			t.Fatal(writerErr)
