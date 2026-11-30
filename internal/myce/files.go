@@ -66,40 +66,13 @@ func IdentifyFile(path string) (FileRef, error) {
 }
 
 func identifyFileContext(ctx context.Context, path string) (FileRef, error) {
-	if err := ctx.Err(); err != nil {
-		return FileRef{}, err
-	}
-	var err error
-	parent, err := filepath.EvalSymlinks(filepath.Dir(path))
-	if err != nil {
-		return FileRef{}, err
-	}
-	path = filepath.Join(parent, filepath.Base(path))
-	if err = noModelSymlinks(path, false); err != nil {
-		return FileRef{}, err
-	}
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
-	if err != nil {
-		return FileRef{}, err
-	}
-	defer f.Close()
-	return IdentifyOpenFile(ctx, f)
+	ref, err := filestore.IdentifyPath(ctx, path)
+	return FileRef(ref), err
 }
 
 // IdentifyOpenFile hashes a regular file through its already-open handle.
-// The caller retains ownership; identification starts at offset zero.
 func IdentifyOpenFile(ctx context.Context, f *os.File) (FileRef, error) {
-	if _, err := f.Seek(0, io.SeekStart); err != nil {
-		return FileRef{}, err
-	}
-	st, err := f.Stat()
-	if err != nil {
-		return FileRef{}, err
-	}
-	if !st.Mode().IsRegular() {
-		return FileRef{}, errors.New("file must be regular")
-	}
-	ref, err := filestore.Copy(ctx, io.Discard, contextReader{ctx, f}, st.Size())
+	ref, err := filestore.IdentifyOpen(ctx, f)
 	return FileRef(ref), err
 }
 func verifyFile(ctx context.Context, path string, ref FileRef) (verifyErr error) {

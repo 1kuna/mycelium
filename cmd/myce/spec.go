@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"mycelium/internal/filestore"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -295,7 +296,7 @@ func lowerInputs(s *myce.Spec, root, base string, found *submitterFindings) {
 		found.unstaged = append(found.unstaged, "files/"+name)
 		source := s.Inputs[name]
 		local := source
-		if base == "files-from" && !profileRelative(source) {
+		if base == "files-from" && !filestore.PortablePath(source) {
 			found.missing("inputs."+name, "input source must be relative and stay within "+base, "Use a relative input mapping under "+base+".", nil)
 			files[name] = placeholderRef(name, 1)
 			continue
@@ -350,7 +351,7 @@ func sourceBundleFinding(root string, src profileSource) (*myce.ResolveFinding, 
 	}
 	switch {
 	case src.Directory != "":
-		_ = walkProfileDirectory(context.Background(), root, src.Directory, func(name, _ string, info os.FileInfo) error {
+		_ = filestore.WalkSourceDirectory(context.Background(), root, src.Directory, func(name, _ string, info os.FileInfo) error {
 			add(name, info.Size())
 			return nil
 		})

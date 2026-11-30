@@ -674,7 +674,8 @@ On a worker, `myce worker env prune` lists unused cached environments and
 Use `myce env list` and `myce env get NAME` to inspect the environment
 catalog. Inspect checkpoint evidence with `myce status JOB_ID --history`.
 
-Use `myce init` for new entries and `myce adapter convert` for existing
+Submission archives only the source selected by the entry or profile. Use
+`myce init` for new entries and `myce adapter convert` for existing
 profiles. On the target worker, `myce extension check` prepares and qualifies
 an extension.
 

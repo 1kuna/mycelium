@@ -289,6 +289,16 @@ def select(base):
                 'TestInstallCLIDryRunFakeDetection', 'TestInstallPreservesEveryConfigField',
                 'TestDoctorCLIUsesInjectedRunner', 'TestInstalledServiceArgv', 'TestCommandFlagSets'))
             continue
+        if name in ('internal/filestore/source.go', 'internal/filestore/source_links.go', 'internal/filestore/identify.go'):
+            packages.setdefault(pathlib.Path('internal/filestore'), set()).update((
+                'TestProfileSourceExplicitAndStable', 'TestProfileSourceKeepsInTreeSymlinks',
+                'TestProfileSourceBoundsBranchingSymlinks'))
+            packages.setdefault(pathlib.Path('internal/myce'), set()).add('TestJobSourceExtractionAndInputCustody')
+            packages.setdefault(pathlib.Path('cmd/myce'), set()).update(('TestProfileSourcePaths', 'TestScenarioWorker'))
+            continue
+        if name == 'internal/myce/file_import_client.go':
+            packages.setdefault(pathlib.Path('cmd/myce'), set()).add('TestProfileImportInterruptedAndRecovered')
+            continue
         if path.parent == pathlib.Path('internal/scenario'):
             packages.setdefault(pathlib.Path('internal/myce'), set()).add('TestScenario')
             if path.name in ('client.go', 'wire.go'):
