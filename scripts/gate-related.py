@@ -69,11 +69,6 @@ SUPPLEMENTAL_CONSUMERS['cmd/myce/binary_test.go'] = ('dev_probes_test.go',)
 # Observer teardown helpers are exercised by the real adapter journey.
 SUPPLEMENTAL_CONSUMERS['cmd/myce/observer_fixture_test.go'] = ('adapter_test.go',)
 
-# The shared mode starts a real service backed by a disposable authority.
-SUPPLEMENTAL_CONSUMERS['internal/myce/queue_service_shared.go'] = ('shared_queue_service_test.go',)
-SUPPLEMENTAL_CONSUMERS['internal/myce/queue_service.go'] = ('shared_queue_service_test.go',)
-SUPPLEMENTAL_CONSUMERS['internal/myce/queue_startup.go'] = ('shared_queue_service_test.go',)
-
 # `result recover` is dispatched through resultCommand; its dev regressions live there.
 SUPPLEMENTAL_CONSUMERS['cmd/myce/result_recover.go'] = ('result_test.go',)
 
@@ -296,6 +291,13 @@ def select(base):
             packages.setdefault(pathlib.Path('cmd/myce'), set()).update((
                 'TestInstalledQueueServiceProcess', 'TestInstalledServiceArgv',
                 'TestQueueBindStopIsSuccessful', 'TestJoinCLIUsesDetectedOrExplicitGPU'))
+            # Generic Run and Serve names match steady-state runtime tests
+            # that never launch either of these foreground entry points.
+            packages.setdefault(pathlib.Path('internal/myce'), set()).update((
+                'TestWireSchemas', 'TestSharedQueueMemberServiceRemoteAuthority',
+                'TestJoinGPUDetection', 'TestJoinDetectionPreservesExplicitOptions',
+                'TestJoinMachineDeviceAllowance', 'TestJoinNoGPUOffersCPU'))
+            continue
         if name in ('internal/filestore/source.go', 'internal/filestore/source_links.go', 'internal/filestore/identify.go'):
             packages.setdefault(pathlib.Path('internal/filestore'), set()).update((
                 'TestProfileSourceExplicitAndStable', 'TestProfileSourceKeepsInTreeSymlinks',
