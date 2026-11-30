@@ -3,6 +3,7 @@ package myce
 import (
 	"context"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -55,4 +56,50 @@ func TestQueueMutexHoldObservation(t *testing.T) {
 	if len(holds) != 4 {
 		t.Fatal("successful try-lock holds were not measured", holds)
 	}
+}
+
+func TestQueueWriterCheckinPriorityPreservesOrdinaryProgress(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var w queueWriters
+		type writer struct {
+			name    string
+			release chan struct{}
+		}
+		acquired := make(chan writer)
+		queue := func(class queueWriterClass, name string) {
+			go func() {
+				w.acquire(class, time.Time{})
+				turn := writer{name, make(chan struct{})}
+				acquired <- turn
+				<-turn.release
+				w.release()
+			}()
+			synctest.Wait()
+		}
+		expect := func(want string) writer {
+			t.Helper()
+			got := <-acquired
+			if got.name != want {
+				t.Errorf("next writer = %s, want %s", got.name, want)
+			}
+			return got
+		}
+		w.acquire(writerControl, time.Time{})
+		queue(writerControl, "control")
+		queue(writerSubmission, "submit")
+		queue(writerCheckin, "first check-in")
+		queue(writerCheckin, "second check-in")
+		w.release()
+
+		first := expect("first check-in")
+		queue(writerCheckin, "later check-in")
+		close(first.release)
+		close(expect("second check-in").release)
+		close(expect("submit").release)
+		later := expect("later check-in")
+		queue(writerCheckin, "new check-in")
+		close(later.release)
+		close(expect("control").release)
+		close(expect("new check-in").release)
+	})
 }

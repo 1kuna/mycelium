@@ -83,11 +83,20 @@ func (q *Queue) attemptFilesBatch(ctx context.Context, request AttemptFilesBatch
 		return AttemptFilesBatchReply{}, err
 	}
 	defer unlock()
+	var custody *Queue
+	releasePending := func(j *Job) bool {
+		if custody == nil {
+			// Build the same custody relationships once for the batch. A
+			// per-attempt lookup would rescan every retained job and receipt.
+			custody = q.cancellationObservation()
+		}
+		return custody.jobReleasePending(j)
+	}
 	for _, e := range request.Attempts {
 		if err := ctx.Err(); err != nil {
 			return AttemptFilesBatchReply{}, err
 		}
-		reply.Dispositions = append(reply.Dispositions, q.attemptFilesDisposition(AttemptFilesRequest{Execution: e, Machine: request.Machine}))
+		reply.Dispositions = append(reply.Dispositions, q.attemptFilesDispositionWithReleaseCheck(AttemptFilesRequest{Execution: e, Machine: request.Machine}, releasePending))
 	}
 	return reply, nil
 }
@@ -95,6 +104,10 @@ func (q *Queue) attemptFilesBatch(ctx context.Context, request AttemptFilesBatch
 // q.mu held; metadata only. A positive file policy is the existing operator's
 // expiry authority. Zero and unknown history never grant deletion by age.
 func (q *Queue) attemptFilesDisposition(r AttemptFilesRequest) AttemptFilesDisposition {
+	return q.attemptFilesDispositionWithReleaseCheck(r, q.jobReleasePending)
+}
+
+func (q *Queue) attemptFilesDispositionWithReleaseCheck(r AttemptFilesRequest, releasePending func(*Job) bool) AttemptFilesDisposition {
 	keep := func(reason string) AttemptFilesDisposition { return AttemptFilesDisposition{Reason: reason} }
 	j := q.retainedJob(r.ID)
 	if j == nil {
@@ -121,7 +134,7 @@ func (q *Queue) attemptFilesDisposition(r AttemptFilesRequest) AttemptFilesDispo
 				}
 			}
 		}
-		if !j.Spec.localFirst() || !terminal(j.State) || q.jobReleasePending(j) || checkpointMirrorsPending(j) || j.FinishedAt == nil {
+		if !j.Spec.localFirst() || !terminal(j.State) || releasePending(j) || checkpointMirrorsPending(j) || j.FinishedAt == nil {
 			return keep("checkpoint_custody")
 		}
 		until := j.FinishedAt.Add(q.expiryGrace())
@@ -151,7 +164,7 @@ func (q *Queue) attemptFilesDisposition(r AttemptFilesRequest) AttemptFilesDispo
 	if j.Attempt == r.Attempt && j.Machine == r.Machine && j.State == "succeeded" {
 		return AttemptFilesDisposition{Reclaim: true, Reason: "accepted_result"}
 	}
-	if !terminal(j.State) || q.jobReleasePending(j) {
+	if !terminal(j.State) || releasePending(j) {
 		return keep("unresolved_custody")
 	}
 	if j.FilesExpired {

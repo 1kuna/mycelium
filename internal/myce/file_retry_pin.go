@@ -197,7 +197,7 @@ func (q *Queue) CreateFileRetryPin(ctx context.Context, req FileRetryPinRequest)
 	}
 	verificationErr := verifySubmissionInputs(ctx, store, files, slot)
 
-	ctx = context.WithValue(ctx, submissionTurnKey{}, true)
+	ctx = context.WithValue(ctx, writerTurnClassKey{}, writerSubmission)
 	timing := &queueUpdateTiming{}
 	err = q.updateRequest(ctx, func() error {
 		now := q.clock.Now()

@@ -852,9 +852,9 @@ func (q *Queue) updateTransactionMode(ctx context.Context, fn func() error, timi
 	}
 	timing.clock = q.holdClock
 	var writer sync.Locker = &q.mu
-	submission := ctx.Value(submissionTurnKey{}) != nil
-	if submission {
-		writer = submissionMutex{&q.mu}
+	class, _ := ctx.Value(writerTurnClassKey{}).(queueWriterClass)
+	if class != writerControl {
+		writer = classifiedQueueMutex{&q.mu, class}
 	}
 	if cancelWait {
 		if err := timing.lockContext(ctx, writer); err != nil {
@@ -981,7 +981,7 @@ func (q *Queue) updateTransactionMode(ctx context.Context, fn func() error, timi
 			err = audit()
 		}
 		if err == nil {
-			err = q.persistUsage(timing, observationOnly, submission)
+			err = q.persistUsage(timing, observationOnly, class == writerSubmission)
 		}
 	}
 	if err != nil {
@@ -1046,7 +1046,7 @@ func (q *Queue) submitContext(ctx context.Context, s Spec, committed func()) (_ 
 	if err := authorizeScopedSpec(ctx, s); err != nil {
 		return nil, err
 	}
-	ctx = context.WithValue(ctx, submissionTurnKey{}, true)
+	ctx = context.WithValue(ctx, writerTurnClassKey{}, writerSubmission)
 	q.fileLifecycle.RLock()
 	defer q.fileLifecycle.RUnlock()
 	defer func() {
@@ -1101,7 +1101,7 @@ func (q *Queue) submitContext(ctx context.Context, s Spec, committed func()) (_ 
 		fileRefs[ref] = true
 	}
 	warmPiecesErr := validateWarmPieces(s)
-	unlockRequest := requestLock(ctx, submissionMutex{&q.mu})
+	unlockRequest := requestLock(ctx, classifiedQueueMutex{&q.mu, writerSubmission})
 	store, ready := q.files, q.sharedFilesReady()
 	catalog := q.environments
 	environmentRevision := q.environmentRevision
@@ -3170,8 +3170,18 @@ type attemptProgress struct {
 func (q *Queue) reconcileAttemptReport(m *Machine, report *AttemptReport, progress attemptProgress) AttemptDirective {
 	reply := AttemptDirective{Execution: Execution{ID: report.ID, Attempt: report.Attempt}, Session: report.Session}
 	j := q.touchJob(report.ID)
+	if j != nil && j.FileTransport {
+		report.Progress = j.FileCheckpoints[report.Attempt].Generation
+		progress.durable = j.FileCheckpoints[j.Attempt].Generation
+		if j.Spec.localFiles() && j.ResumeFiles != nil {
+			progress.durable = max(progress.durable, j.ResumeFiles.Generation)
+			if j.Attempt == report.Attempt {
+				report.Progress = max(report.Progress, j.ResumeFiles.Generation)
+			}
+		}
+	}
 	if j != nil && j.Spec.localFiles() && j.Attempt == report.Attempt {
-		// Mirror acceptance may commit after check-in snapshots file progress.
+		// Preserve progress already accepted by local checkpoint custody.
 		report.Progress = max(report.Progress, j.Progress)
 	}
 	if j != nil && j.Spec.localFirst() && j.Attempt == report.Attempt && j.Machine == m.ID && j.Session == report.Session && report.Session == m.Session {

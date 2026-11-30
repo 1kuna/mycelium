@@ -21,6 +21,8 @@ func TestAttemptFilesBatchUsesOneWriterTurn(t *testing.T) {
 	s.SubmissionKey = "retained-copy"
 	removed := submit(t, q, s)
 	current := submit(t, q, spec("experiment"))
+	failed := submit(t, q, spec("experiment"))
+	dependent := submit(t, q, spec("experiment"))
 	if err := q.update(func() error {
 		j := q.touchJob(removed.ID)
 		j.State, j.Attempt, j.Machine, j.ReleaseConfirmed = "succeeded", 1, "worker", true
@@ -34,6 +36,11 @@ func TestAttemptFilesBatchUsesOneWriterTurn(t *testing.T) {
 			{Attempt: 2, Machine: "worker", ReleaseConfirmed: true, Recoverable: true},
 			{Attempt: 3, Machine: "other-worker", ReleaseConfirmed: true},
 		}
+		j = q.touchJob(failed.ID)
+		j.State, j.Attempt, j.Machine, j.ReleaseConfirmed = "failed", 1, "worker", true
+		j = q.touchJob(dependent.ID)
+		j.Spec.After = &PieceDependency{Job: failed.ID}
+		j.State, j.Attempt, j.Machine = "running", 1, "worker"
 		return nil
 	}); err != nil {
 		t.Fatal(err)
@@ -46,6 +53,7 @@ func TestAttemptFilesBatchUsesOneWriterTurn(t *testing.T) {
 		{ID: current.ID, Attempt: 3},
 		{ID: current.ID, Attempt: 4},
 		{ID: removed.ID, Attempt: 1},
+		{ID: failed.ID, Attempt: 1},
 		{ID: ID(), Attempt: 1},
 	}
 	want := []AttemptFilesDisposition{
@@ -54,6 +62,7 @@ func TestAttemptFilesBatchUsesOneWriterTurn(t *testing.T) {
 		{Reason: "unresolved_custody"},
 		{Reason: "unresolved_custody"},
 		{Reclaim: true, Reason: "accepted_result"},
+		{Reason: "unresolved_custody"},
 		{Reason: "unknown_job"},
 	}
 	ctx := context.Background()
