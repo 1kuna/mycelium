@@ -468,7 +468,8 @@ def queue_rollback(candidate, previous, scratch):
                 raise RuntimeError(f"{mode} did not preserve decisions and custody")
 
     def claim_rows():
-        with sqlite3.connect(database.as_uri() + "?mode=ro", uri=True) as db:
+        assert database.is_file(), "rollback fixture did not create a database"
+        with sqlite3.connect(database) as db:
             marker, = db.execute("SELECT data FROM queue WHERE id=1").fetchone()
             assert json.loads(marker) == "myce-normalized-state-v3", "rollback seed did not write v3"
             count, = db.execute(
