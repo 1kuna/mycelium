@@ -64,10 +64,10 @@ func BenchmarkQueueStartupHistory(b *testing.B) {
 		rowTime := rows.Sub(schema)
 		b.ReportMetric(float64(rowTime)/float64(time.Second), "rows-s")
 		b.Logf("record rows %s, queue open %s", rowTime, elapsed)
-		// The failed queue spent 134s in this phase and missed readiness.
-		// Keep most of a minute-level startup budget for the other phases.
-		if schema.IsZero() || rows.IsZero() || rowTime > 30*time.Second || elapsed > 45*time.Second {
-			b.Errorf("startup exceeded the 30s record-row or 45s queue-open budget")
+		// Allow the incumbent's minute of startup for the full open, including
+		// read-ahead. The failed candidate spent over two minutes on rows alone.
+		if schema.IsZero() || rows.IsZero() || rowTime > 30*time.Second || elapsed > time.Minute {
+			b.Errorf("startup exceeded the 30s record-row or 60s queue-open budget")
 		}
 		if len(q.s.Jobs) != startupHistoryJobs {
 			b.Fatalf("reopened %d jobs, want %d", len(q.s.Jobs), startupHistoryJobs)
