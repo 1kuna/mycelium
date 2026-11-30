@@ -290,6 +290,73 @@ func assertSharedPressureHealth(t *testing.T, q *Queue, host, want string) {
 	}
 }
 
+func TestSharedHostPressureUsesLearnedCheckinCadence(t *testing.T) {
+	q, clock := fixture(t)
+	m := sharedHostFixture(t, q)
+	m.SharedHost = &SharedHostProfile{InteractiveReserveGB: 4}
+	for range 8 {
+		clock.Advance(4 * time.Second)
+		check(t, q, m, nil)
+	}
+	if _, err := q.ChangeHostMaintenance(m.ID, HostMaintenanceRequest{Action: "resume"}); err != nil {
+		t.Fatal(err)
+	}
+	m.SharedHostPressure = &SharedHostPressure{
+		MemoryKnown: true, WakeKnown: true, MemoryLevel: 1, AgeSeconds: 1, CadenceSeconds: 600,
+		Probe: &ProbeObservation{PeriodSeconds: 1, CostSeconds: .1, ValidSeconds: 3},
+	}
+	check(t, q, m, nil)
+	if cadence := q.s.Machines[m.ID].SharedHostPressure.CadenceSeconds; cadence != 8 {
+		t.Fatalf("pressure cadence = %g s, want the queue's learned 8 s allowance", cadence)
+	}
+	clock.Advance(4 * time.Second)
+	assertSharedPressureHealth(t, q, m.ID, "healthy")
+	queued := submit(t, q, cpuSpec(1, 1))
+
+	// The sample was fresh when it arrived. A queue wait makes it two
+	// seconds older than probe validity, within the learned arrival window.
+	type outcome struct {
+		reply Reply
+		err   error
+	}
+	done := make(chan outcome, 1)
+	func() {
+		q.mu.Lock()
+		defer q.mu.Unlock()
+		go func() {
+			reply, err := q.Checkin(Checkin{Machine: m, period: time.Second})
+			done <- outcome{reply, err}
+		}()
+		await(t, func() bool {
+			q.contactMu.Lock()
+			defer q.contactMu.Unlock()
+			return len(q.healthPreparing[m.ID]) > 0
+		})
+		clock.Advance(4 * time.Second)
+	}()
+	got := <-done
+	if got.err != nil || got.reply.Job == nil || got.reply.Job.ID != queued.ID {
+		t.Fatalf("delivery within learned cadence failed to admit work: %+v, %v", got.reply, got.err)
+	}
+	assertSharedPressureHealth(t, q, m.ID, "healthy")
+	if err := q.Started(result(got.reply.Job, false)); err != nil {
+		t.Fatal(err)
+	}
+	if err := q.Complete(result(got.reply.Job, true)); err != nil {
+		t.Fatal(err)
+	}
+
+	// A stopped sensor cannot borrow delivery slack for a sample that was
+	// already stale when sent, even while check-ins keep arriving.
+	m.SharedHostPressure.AgeSeconds = m.SharedHostPressure.Probe.ValidSeconds
+	next := submit(t, q, cpuSpec(1, 1))
+	if reply := check(t, q, m, nil); reply.Job != nil {
+		t.Fatal("stale sensor admitted work", reply.Job)
+	}
+	requireState(t, q, next.ID, "queued")
+	assertSharedPressureHealth(t, q, m.ID, "unhealthy")
+}
+
 // #684 live storm: a fresh measured observation expired between check-ins
 // whenever the next report reached the queue later than its frozen validity,
 // because validity predicts the worker's next send, not that report's
@@ -306,6 +373,7 @@ func TestSharedHostPressureNextReportDeliveryDoesNotAlert(t *testing.T) {
 		settle := q.beginWorkerCheckin(m.ID, m.Session, time.Second, true)
 		clock.Advance(time.Second)
 		settle(true)
+		check(t, q, m, run)
 	}
 	probe := &ProbeObservation{PeriodSeconds: 1, CostSeconds: .01, ValidSeconds: 6.5}
 	report := func(age float64) {

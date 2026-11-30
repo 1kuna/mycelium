@@ -191,6 +191,10 @@ production stages you cannot submit yet.
   for an unlocked, settled arm in the shared registry.
 - **Queue health:** after restarting or reconfiguring the queue, check the
   [queue runtime row](references/wait-and-status.md#queue-runtime).
+- For a shared-host pressure hold, read `myce host status HOST`.
+  `workers[].machine.shared_host_pressure` shows the probe validity and the
+  queue's measured cadence and delivery allowances. Host health and admission
+  use the same freshness decision.
 - **Holds:** read `myce status JOB_ID` once. Follow `hold.target_limit.next`
   when present, otherwise `hold.next` or `finding.action`. Keep the job and
   its key through capacity, maintenance,

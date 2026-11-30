@@ -211,9 +211,6 @@ func ageHostObservations(m *Machine, received, processed time.Time) {
 		if a := machineAvailability(m); a != nil && a.Probe != nil {
 			a.AgeSeconds = -1
 		}
-		if p := m.SharedHostPressure; p != nil {
-			p.AgeSeconds = -1
-		}
 		if h := m.HostHealth; h != nil && h.Probe != nil {
 			h.AgeSeconds = -1
 		}
@@ -221,9 +218,6 @@ func ageHostObservations(m *Machine, received, processed time.Time) {
 	}
 	if a := machineAvailability(m); a != nil && a.Probe != nil {
 		a.AgeSeconds += elapsed
-	}
-	if p := m.SharedHostPressure; p != nil {
-		p.AgeSeconds += elapsed
 	}
 	if h := m.HostHealth; h != nil && h.Probe != nil {
 		h.AgeSeconds += elapsed

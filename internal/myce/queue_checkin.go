@@ -339,10 +339,11 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 			return err
 		}
 		q.acceptExtensionQualifications(&m)
-		ageHostObservations(&m, memoryReceivedAt, q.clock.Now())
+		processedAt := q.clock.Now()
+		ageHostObservations(&m, memoryReceivedAt, processedAt)
 		q.acceptHostHealthDelivery(&m, old, healthReportOrder, reportedHealthAge, healthPreparation)
 		acceptHostAvailability(&m, q.clock.Now())
-		q.acceptSharedPressure(&m, old)
+		q.acceptSharedPressure(&m, old, memoryReceivedAt, processedAt)
 		m.IOPressure = safeIOPressure(m.IOPressure)
 		if m.IOPressure != nil {
 			m.IOPressure.ReceivedAt = q.clock.Now()
