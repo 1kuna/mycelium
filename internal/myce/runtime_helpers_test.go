@@ -3,7 +3,6 @@ package myce
 import (
 	"context"
 	"encoding/base64"
-	"errors"
 	"net/http"
 	"path/filepath"
 	"strconv"
@@ -152,9 +151,21 @@ func (m *hostInventoryObserver) observation() *InventoryObservation {
 	return m.observationLocked()
 }
 
+func pruneWorkerLogs(dir, pending string, now time.Time, age time.Duration) error {
+	return sweepWorkerFiles(dir, pending, now, age, nil)
+}
+
+func pruneAttemptFiles(dir string, now time.Time, collectors ...*attemptFilesCollector) error {
+	var collector *attemptFilesCollector
+	if len(collectors) != 0 {
+		collector = collectors[0]
+	}
+	return sweepWorkerFiles(dir, "", now, 0, collector, "job-files")
+}
+
 // workerRetention is one pass of the worker's periodic local retention.
 func workerRetention(dir string, now time.Time, logAge time.Duration) error {
-	return errors.Join(pruneWorkerLogs(dir, "", now, logAge), pruneAttemptFiles(dir, now), pruneAttemptState(dir, now, logAge))
+	return sweepWorkerFiles(dir, "", now, logAge, nil, "job-files", "local-checkpoints")
 }
 
 // Limits remain per execution. Attribution includes detached siblings and the

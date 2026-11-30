@@ -80,6 +80,10 @@ for source in ('file_retention', 'file_release', 'file_capacity'):
 for platform in ('darwin', 'linux', 'other'):
     SUPPLEMENTAL_CONSUMERS[f'internal/filestore/clone_{platform}.go'] = ('store_test.go',)
 
+SUPPLEMENTAL_CONSUMERS['internal/myce/worker_file_sweep.go'] = (
+    'attempt_files_retention_test.go', 'scratch_retention_test.go',
+    'owned_tree_test.go', 'privacy_recovery_test.go')
+
 # PCI facts feed onboarding, worker inventory and backend descriptor dispatch.
 SUPPLEMENTAL_CONSUMERS['internal/myce/pci_inventory.go'] = (
     'device_detection_test.go', 'device_inventory_family_test.go',
