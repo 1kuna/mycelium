@@ -141,6 +141,10 @@ func (n *checkpointProgressReader) localSignal(path string) *checkpointSave {
 
 func (s *workerStore) checkpointReport(w Worker, j Job, recovery, final bool) (int64, error) {
 	path := attemptCheckpoint(j)
+	if j.LegacyCheckpointLayout == "local_first" && !final {
+		view := checkpointAppDirectory(j)
+		return s.nasProgress.run(view, func() (int64, error) { return localFirstProgress(view) })
+	}
 	if j.Spec.localFiles() {
 		return s.nasProgress.run(path, func() (int64, error) {
 			save, err := readFileGeneration(path)

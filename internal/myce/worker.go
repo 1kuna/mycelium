@@ -770,6 +770,9 @@ func (w Worker) startContext(ctx context.Context, s *workerStore, j Job) (starte
 	if j.FileTransport {
 		prepare = func(value Job) (string, error) { return w.prepareFileCheckpoint(value, s.dir) }
 	}
+	if j.CheckpointMigration {
+		prepare = func(value Job) (string, error) { return w.migrateLegacyCheckpoint(w.launchCtx, value, s.dir) }
+	}
 	if w.checkpointPrepare != nil {
 		prepare = w.checkpointPrepare
 	}
@@ -797,9 +800,37 @@ func (w Worker) startContext(ctx context.Context, s *workerStore, j Job) (starte
 		}
 		// A still-running copy is preparation, not evidence of a failed NAS.
 		// The independent root probe fences actual storage stalls.
-		s.checkpointUnavailable = err != nil && !errors.Is(err, errCheckpointIOPending) && !errors.Is(err, context.Canceled)
+		s.checkpointUnavailable = err != nil && !errors.Is(err, errCheckpointIOPending) &&
+			!errors.Is(err, errCheckpointMirrorPending) && !errors.Is(err, context.Canceled)
 		if err != nil {
 			return nil, fmt.Errorf("%w: %v", errWorkerCheckpoint, err)
+		}
+		if j.CheckpointMigration {
+			j.LegacyCheckpointLayout = checkpointAppLayout(j)
+			j.Checkpoint = filepath.Dir(checkpoint)
+			j.Spec.CheckpointPolicy, j.FileTransport, j.CheckpointMigration = "local_files", true, false
+			converted, err := readFileGeneration(checkpoint)
+			if err != nil {
+				return nil, err
+			}
+			if converted.Generation > 0 {
+				j.ResumeFiles = &converted
+			}
+		}
+		if j.LegacyCheckpointLayout == "" && j.Spec.localFiles() && j.ResumeFiles != nil {
+			// A previous queue can reopen the accepted file generation without
+			// knowing the job's additive layout field. Recover it from the save.
+			saved, err := readTimedFileGeneration(checkpoint)
+			if err != nil {
+				return nil, fmt.Errorf("%w: %v", errWorkerCheckpoint, err)
+			}
+			j.LegacyCheckpointLayout = saved.Checkpoint.LegacyLayout
+		}
+		if j.LegacyCheckpointLayout != "" {
+			checkpoint, err = w.prepareCheckpointApp(ctx, j)
+			if err != nil {
+				return nil, fmt.Errorf("%w: %v", errWorkerCheckpoint, err)
+			}
 		}
 	} else {
 		s.checkpointUnavailable = false
@@ -1001,6 +1032,12 @@ func (w Worker) startContext(ctx context.Context, s *workerStore, j Job) (starte
 	delete(env, "MYCE_CHECKPOINT_INTERRUPTION_SECONDS")
 	if j.Spec.localFirst() {
 		env["MYCE_CHECKPOINT_PROTOCOL"] = j.Spec.checkpointProtocol()
+	}
+	switch j.LegacyCheckpointLayout {
+	case "local_first":
+		env["MYCE_CHECKPOINT_PROTOCOL"] = localFirstProtocol
+	case implicitCheckpointLayout:
+		delete(env, "MYCE_CHECKPOINT_PROTOCOL")
 	}
 	if j.Spec.localFiles() && validRate(j.CheckpointInterruptionSeconds) {
 		env["MYCE_CHECKPOINT_INTERRUPTION_SECONDS"] = strconv.FormatFloat(j.CheckpointInterruptionSeconds, 'g', -1, 64)

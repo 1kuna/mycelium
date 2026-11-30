@@ -613,6 +613,8 @@ type Job struct {
 	CheckpointInterruptionSeconds float64 `json:"checkpoint_interruption_seconds,omitempty"`
 
 	FileTransport             bool                         `json:"file_transport,omitempty"`
+	CheckpointMigration       bool                         `json:"checkpoint_migration,omitempty"`
+	LegacyCheckpointLayout    string                       `json:"legacy_checkpoint_layout,omitempty"`
 	LocalCheckpointGeneration int64                        `json:"local_checkpoint_generation,omitempty"`
 	CheckpointMirrors         map[string]*CheckpointMirror `json:"checkpoint_mirrors,omitempty"`
 	FileCheckpoints           map[int]FileCheckpoint       `json:"file_checkpoints,omitempty"`

@@ -3,6 +3,8 @@ package scenario
 import (
 	"bytes"
 	"encoding/base64"
+	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/url"
 	"path/filepath"
@@ -102,4 +104,52 @@ func (suite suite) files(t *testing.T) {
 		f.expectRefusal(f.client.downloadCheckpoint(f.ctx, a, ref, filepath.Join(t.TempDir(), "stale")), http.StatusConflict)
 		f.succeed(b, peerGPU)
 	})
+
+	for _, policy := range []string{"", "local_first"} {
+		name := policy
+		if name == "" {
+			name = "implicit"
+		}
+		t.Run("running "+name+" writer keeps its attempt after queue replacement", func(t *testing.T) {
+			f := suite.newScenarioFleet(t, smallGPU)
+			worker := f.workers[smallGPU]
+			worker.Capabilities = append(worker.Capabilities, "checkpoint-local-first-v1")
+			f.workers[smallGPU] = worker
+			spec := scenarioAccelerator()
+			spec.Advanced = &Advanced{Resumable: true, CheckpointPolicy: policy}
+			job := f.start(smallGPU, f.submit(spec).ID)
+			publish := func(generation int64, step int) {
+				t.Helper()
+				payload := fmt.Sprintf(`{"myce_checkpoint":{"generation":%d},"value":%d}`, generation, step)
+				name := "checkpoint.json"
+				if policy == "local_first" {
+					name = fmt.Sprintf("generation-%d.json", generation)
+				}
+				save := FileCheckpoint{Generation: generation, Files: FileManifest{name: f.upload(payload)}}
+				if policy == "local_first" {
+					marker, err := json.Marshal(struct {
+						Protocol   string         `json:"protocol"`
+						Checkpoint FileCheckpoint `json:"myce_checkpoint"`
+					}{"checkpoint-local-first-v1", save})
+					if err != nil {
+						t.Fatal(err)
+					}
+					save.Files[generationMarker] = f.upload(string(marker))
+				}
+				f.call("/api/files/checkpoint", checkpointPublication{Result: scenarioResult(job), Checkpoint: save}, nil)
+			}
+			publish(1, 7)
+			f.restart()
+			for _, directive := range f.noOffer(smallGPU, job).Attempts {
+				if directive.ID == job.ID && (directive.Stop || directive.Kill || directive.SaveAndExit) {
+					t.Fatal("queue replacement stopped a valid legacy writer")
+				}
+			}
+			if current := f.expect(job.ID, "running", smallGPU); current.Attempt != job.Attempt || current.Session != job.Session {
+				t.Fatal("queue replacement changed the running attempt's authority")
+			}
+			publish(2, 8)
+			f.succeed(job, smallGPU)
+		})
+	}
 }
