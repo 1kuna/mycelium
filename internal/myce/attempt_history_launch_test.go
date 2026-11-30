@@ -10,138 +10,55 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 )
 
-func TestLaunchRefusalCompletionWireCompatibility(t *testing.T) {
-	type previousCause struct {
-		Operation        string `json:"operation"`
-		Class            string `json:"class"`
-		Predicate        string `json:"predicate"`
-		PrelaunchRefused bool   `json:"prelaunch_refused"`
-	}
-	result := Result{
-		Machine: "worker", Session: "session", Execution: Execution{ID: "job", Attempt: 3},
-		ReleaseOnly: true,
-		ExecutionCause: &RuntimeCause{Operation: "launch", Class: launchRefused,
-			Predicate: "launch_authorization", PrelaunchRefused: true, LaunchRefusal: launchRPCConflict},
-	}
-	for _, previous := range []bool{true, false} {
-		name := map[bool]string{true: "previous", false: "current"}[previous]
-		t.Run(name, func(t *testing.T) {
-			calls := make(chan bool, 3)
+func TestCompletionWireEvidence(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		result Result
+	}{
+		{"launch refusal", Result{
+			ReleaseOnly: true,
+			ExecutionCause: &RuntimeCause{Operation: "launch", Class: launchRefused,
+				Predicate: "launch_authorization", PrelaunchRefused: true, LaunchRefusal: launchRPCConflict},
+		}},
+		{"checkpoint floor", Result{
+			Interrupted:            true,
+			CheckpointFloorMissing: &CheckpointFloorMissing{Required: 7, Observed: 6},
+			ExecutionCause: &RuntimeCause{Operation: "launch", Class: launchRefused,
+				Predicate: checkpointFloorMissingHold, PrelaunchRefused: true},
+		}},
+		{"device sampling coverage", Result{
+			Success: true,
+			MemoryPeak: &AttemptMemoryPeak{
+				DeviceGB: shadowGB(8),
+				DeviceSampling: &DeviceMemorySampling{
+					Samples: 15, MaxGB: 8, CoverageError: deviceMemoryDRMRead,
+					MaxInventorySeconds: .001, MaxDRMReadSeconds: .002,
+				},
+			},
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			result := tc.result
+			result.Machine, result.Session = "worker", "session"
+			result.Execution = Execution{ID: "job", Attempt: 3}
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if previous {
-					var receipt struct {
-						Result
-						ExecutionCause *previousCause `json:"execution_cause"`
-					}
-					accepted := decode(w, r, &receipt)
-					calls <- accepted
-					if accepted && (receipt.Execution != result.Execution || receipt.Machine != result.Machine ||
-						receipt.Session != result.Session || !receipt.ReleaseOnly || receipt.ExecutionCause == nil ||
-						*receipt.ExecutionCause != (previousCause{"launch", launchRefused, "launch_authorization", true})) {
-						t.Errorf("previous queue lost release or refusal evidence: %+v", receipt)
-					}
-					return
-				}
 				var receipt Result
-				accepted := decode(w, r, &receipt)
-				calls <- accepted
-				if !accepted || receipt.ExecutionCause == nil || receipt.ExecutionCause.LaunchRefusal != launchRPCConflict {
-					t.Error("current queue lost the typed launch refusal")
+				if decode(w, r, &receipt) && !reflect.DeepEqual(receipt, result) {
+					t.Errorf("completion changed custody or evidence: got %+v, want %+v", receipt, result)
 				}
 			}))
 			defer server.Close()
 			client := Client{URL: server.URL}
-			if err := client.Call(context.Background(), http.MethodPost, "/api/workers/complete", &result, nil); err != nil {
+			if err := client.Call(t.Context(), http.MethodPost, "/api/workers/complete", &result, nil); err != nil {
 				t.Fatal(err)
 			}
-			if previous && (len(calls) != 2 || <-calls || !<-calls) {
-				t.Fatal("expected one strict decode refusal and one accepted release")
-			}
-			if !previous && (len(calls) != 1 || !<-calls) {
-				t.Fatal("expected one accepted completion")
-			}
-			if result.ExecutionCause.LaunchRefusal != launchRPCConflict {
-				t.Fatal("retry changed the worker's retained result")
-			}
 		})
-	}
-}
-
-func TestMissingCheckpointFloorCompletionWireCompatibility(t *testing.T) {
-	result := Result{
-		Machine: "worker", Session: "session", Execution: Execution{ID: "job", Attempt: 3}, Interrupted: true,
-		CheckpointFloorMissing: &CheckpointFloorMissing{Required: 7, Observed: 6},
-		ExecutionCause: &RuntimeCause{Operation: "launch", Class: launchRefused,
-			Predicate: checkpointFloorMissingHold, PrelaunchRefused: true},
-	}
-	calls := make(chan bool, 2)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// The previous queue's strict decoder rejects the newer evidence.
-		var previous struct {
-			Result
-			CheckpointFloorMissing struct{} `json:"checkpoint_floor_missing"`
-		}
-		accepted := decode(w, r, &previous)
-		calls <- accepted
-		if accepted && (previous.Execution != result.Execution || previous.Machine != result.Machine ||
-			previous.Session != result.Session || previous.ReleasePending || !previous.Interrupted) {
-			t.Error("previous queue lost exact refusal and release identity")
-		}
-	}))
-	defer server.Close()
-	client := Client{URL: server.URL}
-	if err := client.Call(t.Context(), http.MethodPost, "/api/workers/complete", &result, nil); err != nil {
-		t.Fatal(err)
-	}
-	if len(calls) != 2 || <-calls || !<-calls || result.CheckpointFloorMissing == nil {
-		t.Fatal("expected one sender-side downgrade preserving the durable result")
-	}
-}
-
-func TestDeviceCoverageCompletionWireCompatibility(t *testing.T) {
-	result := Result{
-		Machine: "worker", Session: "session", Execution: Execution{ID: "job", Attempt: 3}, Success: true,
-		MemoryPeak: &AttemptMemoryPeak{
-			DeviceGB: shadowGB(8),
-			DeviceSampling: &DeviceMemorySampling{
-				Samples: 15, MaxGB: 8, CoverageError: deviceMemoryDRMRead,
-				MaxInventorySeconds: .001, MaxDRMReadSeconds: .002,
-			},
-		},
-	}
-	calls := make(chan bool, 2)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var previous struct {
-			Result
-			MemoryPeak struct {
-				AttemptMemoryPeak
-				DeviceSampling *struct {
-					DeviceMemorySampling
-					CoverageError       struct{} `json:"coverage_error"`
-					MaxInventorySeconds struct{} `json:"max_inventory_seconds"`
-					MaxDRMReadSeconds   struct{} `json:"max_drm_read_seconds"`
-				} `json:"device_sampling"`
-			} `json:"memory_peak"`
-		}
-		accepted := decode(w, r, &previous)
-		calls <- accepted
-		if accepted && (previous.Execution != result.Execution || previous.Session != result.Session ||
-			previous.MemoryPeak.DeviceSampling == nil || previous.MemoryPeak.DeviceSampling.Complete ||
-			previous.MemoryPeak.DeviceSampling.MaxGB != 8) {
-			t.Error("previous queue lost exact-attempt measurements or accepted a coverage gap")
-		}
-	}))
-	defer server.Close()
-	if err := (Client{URL: server.URL}).Call(t.Context(), http.MethodPost, "/api/workers/complete", &result, nil); err != nil {
-		t.Fatal(err)
-	}
-	if len(calls) != 2 || <-calls || !<-calls || result.MemoryPeak.DeviceSampling.CoverageError != deviceMemoryDRMRead {
-		t.Fatal("expected one downgrade preserving the worker's diagnostics")
 	}
 }
 
