@@ -115,7 +115,8 @@ func startWarmStagesDev(t *testing.T, root string, extensions ...Extension) (*De
 func warmStageSpec(e Extension, name, machine string, outputs map[string]string) Spec {
 	return Spec{Name: name, Project: "warm", SubmissionKey: name, Extension: extensionKey(e), ExtensionDigest: e.Digest,
 		Workload: &Workload{InputShape: "item", Units: 1}, Advanced: &Advanced{WarmPieces: warmPiecesFixed},
-		Outputs: outputs, FanOut: &FanOut{}, AllowedMachines: []string{machine}}
+		Outputs: outputs, FanOut: &FanOut{}, AllowedMachines: []string{machine},
+		RequirementReasons: map[string]string{"host": "architecture: exercise the two stages on separate physical test targets"}}
 }
 
 func warmDownstreamPiece(producer, key string) FanOutPiece {
