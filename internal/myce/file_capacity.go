@@ -515,17 +515,27 @@ func (q *Queue) reclaimInterruptedUploads(requestCtx context.Context, discoverLe
 		requestUnlock1()
 		return nil
 	}
-	// Expired jobs retain digest identities for replay and blob history. Only
-	// a keeping reference has custody of a separate interrupted upload.
-	_, keep, _ := q.collectDurableFileReferences(false, nil, nil)
 	claims := q.unsettledInputClaims()
 	revision := q.fileReferenceRevision
 	age := q.filePublicationAge(q.clock.Now())
 	candidates := map[string]bool{}
 	markers := q.jobUploadMarkers()
 	for hash, at := range markers {
-		if at.IsZero() && !keep[hash] {
+		if at.IsZero() {
 			candidates[hash] = true
+		}
+	}
+	discover := discoverLegacy && store.legacyUnclaimedUploads == nil
+	if !discover && len(candidates) == 0 && len(claims) == 0 && len(store.legacyUnclaimedUploads) == 0 {
+		requestUnlock1()
+		return nil
+	}
+	// Expired jobs retain digest identities for replay and blob history. Only
+	// a keeping reference has custody of a separate interrupted upload.
+	_, keep, _ := q.collectDurableFileReferences(false, nil, nil)
+	for hash := range candidates {
+		if keep[hash] {
+			delete(candidates, hash)
 		}
 	}
 	// Older queues dropped the marker as soon as a claim kept the identity.
@@ -546,7 +556,6 @@ func (q *Queue) reclaimInterruptedUploads(requestCtx context.Context, discoverLe
 	// with the upload directory before taking the write fence for any of them.
 	// Discover uploads whose older claim and marker have both gone once per
 	// store open. New job-input creates record their marker before making files.
-	discover := discoverLegacy && store.legacyUnclaimedUploads == nil
 	if len(legacy) != 0 || discover {
 		entries, err := os.ReadDir(filepath.Join(store.root, "uploads"))
 		if err != nil {

@@ -233,11 +233,7 @@ func (q *Queue) captureContactInputs(clock Clock) *Queue {
 	if q.mu.control != nil {
 		v.mu.control = &controlClock{clock: clock.Now, at: clock.Now(), opportunity: q.controlNow()}
 	}
-	jobs := q.s.Jobs
-	if q.records != nil && !q.simulation && q.records.jobCount == len(jobs) {
-		jobs = q.records.live
-	}
-	for id, j := range jobs {
+	for id, j := range q.contactJobs() {
 		if j.State == "running" || j.State == "stopping" {
 			v.s.Jobs[id] = &Job{Machine: j.Machine, State: j.State, Spec: Spec{Priority: j.Spec.Priority}}
 		}
@@ -264,4 +260,14 @@ func (q *Queue) captureContactInputs(clock Clock) *Queue {
 	}
 	v.workerPolls = q.cloneWorkerPolls()
 	return v
+}
+
+// Every running or stopping attempt is in the live index. Use it during
+// contact reads too, including efficiency ticks and pinned status generations.
+// Offline imports may install jobs before the index is built.
+func (q *Queue) contactJobs() map[string]*Job {
+	if q.observationLive == nil && q.records != nil && !q.simulation && q.records.live != nil && q.records.jobCount == len(q.s.Jobs) {
+		return q.records.live
+	}
+	return q.liveJobs()
 }

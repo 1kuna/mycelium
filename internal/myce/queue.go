@@ -689,7 +689,7 @@ func (q *Queue) custodyLossTimeout(id string) time.Duration {
 			timeout = d
 		}
 	}
-	for _, j := range q.liveJobs() {
+	for _, j := range q.contactJobs() {
 		if j.Machine == id && (j.State == "running" || j.State == "stopping") {
 			add(j.Spec.Priority)
 		}

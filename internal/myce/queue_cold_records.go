@@ -7,7 +7,7 @@ import (
 	"strings"
 )
 
-// Keep comparisons for large settled records without retaining a second
+// Keep comparisons for settled jobs without retaining a second
 // serialized history. Split rows are compared independently so an update to
 // small custody metadata need not rewrite the history payload.
 type coldQueueRecord struct {
@@ -17,7 +17,7 @@ type coldQueueRecord struct {
 }
 
 func (q *Queue) coldRecordCandidate(key string, data []byte) bool {
-	if len(data) <= q.persistencePageBytes {
+	if len(data) == 0 {
 		return false
 	}
 	group, id, _ := strings.Cut(key, "/")
@@ -27,7 +27,7 @@ func (q *Queue) coldRecordCandidate(key string, data []byte) bool {
 		return j != nil && !mutableJob(j)
 	case "submissions":
 		r := q.s.Submissions[id]
-		return r != nil && r.Job != nil && q.s.Jobs[r.JobID] == nil && !mutableJob(r.Job)
+		return len(data) > q.persistencePageBytes && r != nil && r.Job != nil && q.s.Jobs[r.JobID] == nil && !mutableJob(r.Job)
 	}
 	return false
 }
@@ -36,15 +36,17 @@ func (q *Queue) compactColdRecord(key string, data []byte) bool {
 	if !q.coldRecordCandidate(key, data) {
 		return false
 	}
-	fields, err := persistenceFields(data, q.persistencePageBytes)
-	if err != nil {
-		return false // Keep the original comparison bytes if they cannot be split.
-	}
 	record := coldQueueRecord{size: len(data), digest: sha256.Sum256(data)}
-	if len(fields) > 1 {
-		record.fields = make(map[string][sha256.Size]byte, len(fields))
-		for name, field := range fields {
-			record.fields[name] = sha256.Sum256(field)
+	if record.size > q.persistencePageBytes {
+		fields, err := persistenceFields(data, q.persistencePageBytes)
+		if err != nil {
+			return false // Keep the original comparison bytes if they cannot be split.
+		}
+		if len(fields) > 1 {
+			record.fields = make(map[string][sha256.Size]byte, len(fields))
+			for name, field := range fields {
+				record.fields[name] = sha256.Sum256(field)
+			}
 		}
 	}
 	if q.coldRecords == nil {
@@ -72,9 +74,12 @@ func (q *Queue) coldReadRecord(key string) *readRecord {
 	group, id, _ := strings.Cut(key, "/")
 	r := &readRecord{}
 	if group == "jobs" {
-		job := freeze(q.s.Jobs[id])
+		source := q.s.Jobs[id]
+		job := freeze(source)
 		r.value = job
-		r.history = statusHistoryEntry{source: job}
+		inputs := statusJobInputs(job)
+		r.history = statusHistoryEntry{source: job, inputs: &inputs, dependency: statusDependencyJob(job)}
+		q.storeStatusHistory(id, source, r.history)
 	} else {
 		answer := *q.s.Submissions[id]
 		answer.Job = freeze(answer.Job)
