@@ -194,10 +194,6 @@ func projectedDiskNeed(j *Job) uint64 {
 	input, output := diskInputOutput(j, false)
 	return addDiskBytes(addDiskBytes(input, output), diskInputCacheBytes(j, input))
 }
-func diskVolumeNeed(j *Job, v DiskVolume, machines ...*Machine) (uint64, bool) {
-	demand, relevant := diskVolumeDemand(j, v, declaredDiskWork(j), machines...)
-	return demand.total(), relevant
-}
 func (q *Queue) diskVolumeNeed(j *Job, v DiskVolume, m *Machine) (uint64, bool) {
 	demand, relevant := diskVolumeDemand(j, v, q.diskWork(j, m), m)
 	return demand.total(), relevant

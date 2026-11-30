@@ -193,13 +193,9 @@ func (a API) checkpointHandler(w http.ResponseWriter, r *http.Request) {
 	respondOperation(w, map[string]bool{"ok": true}, a.Queue.publishCheckpoint(r.Context(), p), "checkpoint_invalid")
 }
 
-// captureCheckpoint copies a complete atomic save to immutable private staging.
+// captureCheckpointContext copies a complete atomic save to immutable private staging.
 // Generations and content are checked again after the copy to reject concurrent
 // replacements. Writers use immutable payloads plus one atomic JSON manifest.
-func captureCheckpoint(root, parent string, observers ...*storageObserver) (string, FileCheckpoint, error) {
-	return captureCheckpointContext(context.Background(), root, parent, false, observers...)
-}
-
 func captureCheckpointContext(ctx context.Context, root, parent string, boundedJSON bool, observers ...*storageObserver) (string, FileCheckpoint, error) {
 	progress := func(dir string) (int64, error) {
 		return scanCheckpointProgressContext(ctx, dir, false, filepath.WalkDir, boundedJSON)
@@ -297,9 +293,6 @@ func captureCheckpointContext(ctx context.Context, root, parent string, boundedJ
 		return "", FileCheckpoint{}, err
 	}
 	return stage, FileCheckpoint{before, manifest}, nil
-}
-func (w Worker) publishFileCheckpoint(j Job, parent string) (int64, error) {
-	return w.publishFileCheckpointContext(context.Background(), j, parent)
 }
 
 func (w Worker) publishFileCheckpointContext(ctx context.Context, j Job, parent string) (int64, error) {

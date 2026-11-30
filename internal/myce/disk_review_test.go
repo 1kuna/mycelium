@@ -604,3 +604,8 @@ func TestDiskHeadroomLocalFreshnessUntilStall(t *testing.T) {
 		t.Fatalf("repeated report renewed stalled local capacity: %s", reason)
 	}
 }
+
+func diskVolumeNeed(j *Job, v DiskVolume, machines ...*Machine) (uint64, bool) {
+	demand, relevant := diskVolumeDemand(j, v, declaredDiskWork(j), machines...)
+	return demand.total(), relevant
+}

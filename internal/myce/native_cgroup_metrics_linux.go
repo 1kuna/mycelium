@@ -65,14 +65,6 @@ func nativeCgroupMetricFiles(membership, mountinfo []byte, p nativeLinuxPolicy) 
 // mountinfo roots need not be /: a delegated or namespaced cgroup2 mount may
 // expose only a subtree. Map the membership relative to that mount's root,
 // never by walking upward to find an ancestor with memory files.
-func nativeCurrentCgroup(membership, mounts []byte) (string, error) {
-	parsed, err := nativeCgroupMounts(mounts)
-	if err != nil {
-		return "", err
-	}
-	return nativeCurrentCgroupAtMounts(membership, parsed)
-}
-
 func nativeCurrentCgroupAtMounts(membership []byte, mounts []nativeCgroupMount) (string, error) {
 	var group string
 	for _, line := range strings.Split(string(membership), "\n") {

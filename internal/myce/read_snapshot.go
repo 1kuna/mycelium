@@ -974,11 +974,6 @@ func (q *Queue) captureReadObservation(id string, options *statusOptions, contex
 	return source.captureStatusObservation(id, options, ctx)
 }
 
-// Materialize immutable committed inputs without taking the writer mutex.
-func (capture *committedReadCapture) observationQueue(ctx context.Context, id string, readAt time.Time) (*Queue, error) {
-	return capture.readQueue(ctx, id, readAt, nil)
-}
-
 // Status (id "") derives worker contact from live contact state; see
 // statusContactInputs. A receipt keeps the commit-time contact view.
 func (capture *committedReadCapture) readQueue(ctx context.Context, id string, readAt time.Time, live *Queue) (*Queue, error) {

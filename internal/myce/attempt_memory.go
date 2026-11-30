@@ -635,12 +635,8 @@ type deviceMemoryResult struct {
 	unreported, shared bool
 }
 
-// inventory returns exact attempt PIDs and other known attempts' PIDs. Only
-// the former contribute to the peak. The latter are not foreign workload.
-func (w Worker) observeDeviceMemory(ctx context.Context, inventory func() (map[int]bool, map[int]bool, error), fs memoryFS, period time.Duration, clock Clock, a *memoryAttempt, ticks ...<-chan time.Time) <-chan deviceMemoryResult {
-	return w.observeDeviceMemoryWith(ctx, inventory, fs, period, clock, a, nil, ticks...)
-}
-
+// observeDeviceMemoryWith uses inventory to distinguish the attempt's PIDs
+// from other known attempts' PIDs. Only the former contribute to the peak.
 func (w Worker) observeDeviceMemoryWith(ctx context.Context, inventory func() (map[int]bool, map[int]bool, error), fs memoryFS, period time.Duration, clock Clock, a *memoryAttempt, sink attemptMemorySampleSink, ticks ...<-chan time.Time) <-chan deviceMemoryResult {
 	result := make(chan deviceMemoryResult, 1)
 	started := clock.Now()
