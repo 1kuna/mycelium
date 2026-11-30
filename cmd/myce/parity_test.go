@@ -17,7 +17,7 @@ import (
 // with its submit authority; approvals without passing evidence are refused,
 // and the CLI never asks for a host.
 func TestParityCLI(t *testing.T) {
-	q, err := myce.Open(filepath.Join(t.TempDir(), "queue.db"), t.TempDir(), &bindClock{now: time.Date(2026, 11, 11, 12, 0, 0, 0, time.UTC)})
+	q, err := myce.Open(filepath.Join(t.TempDir(), "queue.db"), t.TempDir(), &fixtureClock{now: time.Date(2026, 11, 11, 12, 0, 0, 0, time.UTC)})
 	if err != nil {
 		t.Fatal(err)
 	}

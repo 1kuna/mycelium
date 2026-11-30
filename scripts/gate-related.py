@@ -69,8 +69,10 @@ SUPPLEMENTAL_CONSUMERS['cmd/myce/binary_test.go'] = ('dev_probes_test.go',)
 # Observer teardown helpers are exercised by the real adapter journey.
 SUPPLEMENTAL_CONSUMERS['cmd/myce/observer_fixture_test.go'] = ('adapter_test.go',)
 
-# Queue startup/readiness is exercised through the actual installed process.
-SUPPLEMENTAL_CONSUMERS['cmd/myce/queue_startup.go'] = ('install_test.go',)
+# The shared mode starts a real service backed by a disposable authority.
+SUPPLEMENTAL_CONSUMERS['internal/myce/queue_service_shared.go'] = ('shared_queue_service_test.go',)
+SUPPLEMENTAL_CONSUMERS['internal/myce/queue_service.go'] = ('shared_queue_service_test.go',)
+SUPPLEMENTAL_CONSUMERS['internal/myce/queue_startup.go'] = ('shared_queue_service_test.go',)
 
 # `result recover` is dispatched through resultCommand; its dev regressions live there.
 SUPPLEMENTAL_CONSUMERS['cmd/myce/result_recover.go'] = ('result_test.go',)
@@ -289,6 +291,11 @@ def select(base):
                 'TestInstallCLIDryRunFakeDetection', 'TestInstallPreservesEveryConfigField',
                 'TestDoctorCLIUsesInjectedRunner', 'TestInstalledServiceArgv', 'TestCommandFlagSets'))
             continue
+        if name in ('internal/myce/queue_service.go', 'internal/myce/queue_service_shared.go',
+                    'internal/myce/queue_startup.go', 'internal/myce/worker_startup.go'):
+            packages.setdefault(pathlib.Path('cmd/myce'), set()).update((
+                'TestInstalledQueueServiceProcess', 'TestInstalledServiceArgv',
+                'TestQueueBindStopIsSuccessful', 'TestJoinCLIUsesDetectedOrExplicitGPU'))
         if name in ('internal/filestore/source.go', 'internal/filestore/source_links.go', 'internal/filestore/identify.go'):
             packages.setdefault(pathlib.Path('internal/filestore'), set()).update((
                 'TestProfileSourceExplicitAndStable', 'TestProfileSourceKeepsInTreeSymlinks',

@@ -581,8 +581,8 @@ The single SQLite queue stays authoritative until stage 3 of the
 - **File store full:** see [file store](#file-store).
 - **Profile a slow queue:** start it with `--debug-listen 127.0.0.1:7332`
   (loopback only, off by default, unauthenticated) and fetch
-  `/debug/pprof/profile` or `/debug/pprof/heap` through an SSH tunnel. Keep
-  profiles private.
+  `/debug/pprof/profile` or `/debug/pprof/heap` through an SSH tunnel. The
+  debug listener omits the process command line. Keep profiles private.
 
 ## Day-to-day controls
 

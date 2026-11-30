@@ -1,4 +1,4 @@
-package main
+package myce
 
 import (
 	"context"
@@ -7,14 +7,12 @@ import (
 	"net"
 	"syscall"
 	"time"
-
-	"mycelium/internal/myce"
 )
 
 // Boot can precede assignment of the configured interface address. Keep this
 // transport-only retry separate from queue scheduling, and never retry a conflict
 // or permission failure. Both queue and joining listeners use the same bound.
-func listenWithRetry(ctx context.Context, address string, listen func(string, string) (net.Listener, error), clock myce.Clock, sleep func(context.Context, time.Duration) error, logf func(string, ...any)) (net.Listener, error) {
+func listenWithRetry(ctx context.Context, address string, listen func(string, string) (net.Listener, error), clock Clock, sleep func(context.Context, time.Duration) error, logf func(string, ...any)) (net.Listener, error) {
 	deadline := clock.Now().Add(time.Minute)
 	var nextLog time.Time
 	for {
@@ -42,7 +40,7 @@ func listenWithRetry(ctx context.Context, address string, listen func(string, st
 	}
 }
 
-func waitForBind(ctx context.Context, d time.Duration) error {
+func startupPause(ctx context.Context, d time.Duration) error {
 	timer := time.NewTimer(d)
 	defer timer.Stop()
 	select {
