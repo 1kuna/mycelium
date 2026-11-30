@@ -143,7 +143,6 @@ func (q *Queue) yieldSharedOwnerPressure() {
 				c.Recoverable = false
 			}
 		}
-		q.stopFor(j, "owner", "pressure")
-		j.Reason = reason
+		q.stopForDemand(j, moveSharedPressure, "owner", reason)
 	}
 }

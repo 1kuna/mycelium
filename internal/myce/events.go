@@ -21,11 +21,14 @@ type WorkerEvent struct {
 	Execution
 	StopAt       *time.Time `json:"stop_at,omitempty"`
 	deadline     time.Time
-	SaveAndExit  bool    `json:"save_and_exit,omitempty"`
-	UserCancel   bool    `json:"user_cancel,omitempty"`
-	GraceSeconds float64 `json:"grace_seconds"`
-	Kill         bool    `json:"kill"`
+	SaveAndExit  bool       `json:"save_and_exit,omitempty"`
+	MoveReason   MoveReason `json:"move_reason,omitempty"`
+	UserCancel   bool       `json:"user_cancel,omitempty"`
+	GraceSeconds float64    `json:"grace_seconds"`
+	Kill         bool       `json:"kill"`
 }
+
+const workerEventPollWindow = 5 * time.Second
 
 func workerStopEventJob(j *Job) bool {
 	return j.StopAt != nil && (j.State == "stopping" || terminal(j.State) && !j.ReleaseConfirmed)
@@ -38,7 +41,7 @@ func (a API) workerEvent(w http.ResponseWriter, r *http.Request) {
 	session, after := query.Get("session"), query.Get("after")
 	defer q.trackWorkerPoll(r.Context(), machine, session)()
 	devWorkerStage(r.Context(), "poll registered")
-	timer := time.NewTimer(5 * time.Second)
+	timer := time.NewTimer(workerEventPollWindow)
 	defer timer.Stop()
 	for {
 		requestUnlock1 := requestLock(r.Context(), &q.mu)
@@ -62,9 +65,12 @@ func (a API) workerEvent(w http.ResponseWriter, r *http.Request) {
 				}
 				for _, copy := range j.Copies {
 					if copy.Machine == machine && copy.Session == session && copy.Attempt == attempt {
-						e.PriorityStop = copy.PriorityStop
+						e.PriorityStop, e.MoveReason = copy.PriorityStop, copy.MoveReason
 					}
 				}
+			}
+			if e.MoveReason != "" {
+				e.Cursor += ":" + string(e.MoveReason)
 			}
 			if scarceYieldStop(e.PriorityStop) && !e.UserCancel {
 				j := q.s.Jobs[id]
@@ -205,33 +211,14 @@ func (c *processControl) apply() {
 	}
 	for key, p := range c.processes {
 		if !p.controlOwner(now, availability) && !availability.Available {
-			p.cancelStarting()
-			if p.stopAdmission != nil {
-				p.stopAdmission()
-			}
-			p.mu.Lock()
-			p.polite = true
-			p.mu.Unlock()
-			grace := 10 * time.Second
-			if !p.job.Spec.Resumable {
-				grace = 0
-			}
-			if availability.freezeForOwner() && availability.safeToSave {
-				p.stopForMove(now, grace)
-			} else {
-				p.stop(now, grace, false)
-			}
+			p.moveLocally(now, moveUnavailable, false)
 		}
 		service := c.service || c.serviceStop != nil && c.serviceStop.Err() != nil
-		if c.leaving && (service || p.job.Spec.Resumable || !p.job.Spec.Needs.cpuOnly()) {
-			grace := StopGrace
-			if !p.job.Spec.Needs.cpuOnly() {
-				grace = defaultGPUStopGrace
-			}
+		if c.leaving {
 			if service {
-				p.stopService(now, grace)
-			} else {
-				p.stopForMove(now, grace)
+				p.stopService(now, StopGrace)
+			} else if p.job.Spec.Resumable || !p.job.Spec.Needs.cpuOnly() {
+				p.moveLocally(now, moveLeave, p.job.Spec.localFiles())
 			}
 		}
 		if event, ok := c.pendingEvents[key]; ok {
@@ -243,7 +230,7 @@ func (c *processControl) apply() {
 			if err := p.recordPriorityStop(nil, event.PriorityStop); err != nil {
 				continue // Retry persistence before delivering the priority stop.
 			}
-			p.applyStop(now, max(0, event.deadline.Sub(now)), event.Kill || !now.Before(event.deadline), event.UserCancel, event.SaveAndExit)
+			p.applyStop(now, max(0, event.deadline.Sub(now)), event.Kill || !now.Before(event.deadline), event.UserCancel, event.SaveAndExit, event.MoveReason)
 		}
 		p.enforceGrace(now)
 	}

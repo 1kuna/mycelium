@@ -271,9 +271,8 @@ remaining inventory and native qualification limits.
 On measured pressure, the queue withholds new work on the physical host and
 attaches `shared_host_pressure` planned-stop provenance to each exact running
 attempt, whatever its tier ([MY-45](../DECISIONS.md#my-45): the interactive
-host's owner outranks Mycelium work). The existing preemption path grants
-resumable work its configured checkpoint stop grace (normally 10 seconds);
-non-resumable work stops immediately. Confirmed host-relative swap growth with
+host's owner outranks Mycelium work). Resumable jobs use the shared move path and the measured checkpoint allowance
+when available. Non-resumable CPU work can stop immediately. Confirmed host-relative swap growth with
 scheduling latency also triggers this policy, using the existing host-health
 observation rather than another sampler. When pressure clears, the yielded job
 is placed again, subject to the owner-latency recovery hold. Dedicated

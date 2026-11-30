@@ -339,15 +339,15 @@ authorize a memory-safety yield.
 
 - **Production** is for work a person or customer is waiting on, as the
   project defines it. A priority stop requeues the displaced job without a
-  retry charge. Accelerator jobs and resumable CPU jobs get ten seconds by
-  default (`--preemption-stop-grace`); non-resumable CPU work stops immediately. A production job must start within its
+  retry charge. Resumable jobs get a grace based on measured save time when
+  available. A production job must start within its
   start window (`start_window`, default 150 s, at most 1 h; `start_by` for an
   absolute time). A stuck start fails
   visibly. Read the [start-window contract](https://github.com/1kuna/mycelium/blob/main/docs/jobs.md#production-start-deadline) for which waits pause the relative budget. Infrastructure interruptions requeue it at most twice; its own
   command failures and OOMs fail without retry. Production needs explicit
   targets and runs only on machine kinds the project approved for that work.
 - **Deadline** needs a real owner-set date (`--class deadline --deadline
-  RFC3339`). It stops only resumable lower-tier work, with two minutes to save.
+  RFC3339`). It stops only resumable lower-tier work, with the same measured save allowance.
   The date orders work; it is not a completion guarantee.
 - **Experiment** can be stopped by either tier and requeued. A stop is not
   charged as a loss, but a non-resumable job restarts from scratch, so make long

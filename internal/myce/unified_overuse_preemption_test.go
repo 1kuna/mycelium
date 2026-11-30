@@ -58,6 +58,7 @@ func TestUnifiedProductionPreemptsUnderDeclaredHolder(t *testing.T) {
 			prod := spec("production")
 			prod.Project, prod.Resumable = "naming", false
 			prod.Needs.MemoryGB, prod.Needs.HostMemoryGB, prod.Needs.CPUCores = 27.9, 25.5, 4
+			prod.Needs.MinDeviceMemoryGB, prod.Needs.MinHostMemoryGB = 27.9, 25.5
 			prod.AllowedMachines = []string{m.ID}
 			demand := submit(t, q, prod)
 			clock.Advance(time.Second)

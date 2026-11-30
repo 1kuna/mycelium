@@ -249,7 +249,7 @@ type Queue struct {
 	uploadSpool     uploadSpool
 	logRetention    time.Duration
 	environments    EnvironmentCatalog
-	productionGrace time.Duration
+
 	wake            chan struct{}
 	models          ModelConfig
 	calls           map[string]*ModelCall
@@ -457,7 +457,7 @@ func openQueue(path, root string, clock Clock, shared *sharedQueueWriter, lock *
 			return nil, err
 		}
 	}
-	q := &Queue{sharedWriter: shared, startupReadWorkers: startupQueueReadWorkers, slimJobRecords: slimJobRecordsDefault, inputClaimRows: inputClaimRowsDefault, fileRetention: DefaultFileRetention, logRetention: DefaultLogRetention, uploadSpool: uploadSpool{limit: DefaultUploadSpoolBytes, defaultDir: path + ".uploads"}, productionGrace: 10 * time.Second, productionInfrastructureRetries: DefaultProductionInfrastructureRetries, wake: make(chan struct{}), lock: lock, borrowedLock: borrowed, db: db, clock: clock, root: abs, s: state{Schema: persistedSchema, FairUsageVersion: 1, Jobs: map[string]*Job{}, Machines: map[string]*Machine{}}}
+	q := &Queue{sharedWriter: shared, startupReadWorkers: startupQueueReadWorkers, slimJobRecords: slimJobRecordsDefault, inputClaimRows: inputClaimRowsDefault, fileRetention: DefaultFileRetention, logRetention: DefaultLogRetention, uploadSpool: uploadSpool{limit: DefaultUploadSpoolBytes, defaultDir: path + ".uploads"}, productionInfrastructureRetries: DefaultProductionInfrastructureRetries, wake: make(chan struct{}), lock: lock, borrowedLock: borrowed, db: db, clock: clock, root: abs, s: state{Schema: persistedSchema, FairUsageVersion: 1, Jobs: map[string]*Job{}, Machines: map[string]*Machine{}}}
 	q.diskHost, _ = os.Hostname()
 	q.mu.traceTurns = true
 	q.mu.control = &controlClock{clock: func() time.Time { return q.clock.Now() }, at: clock.Now()}
@@ -1671,6 +1671,10 @@ func (q *Queue) requeue(j *Job, why string, chargeInfrastructure bool) {
 	j.CheckpointInputExpiries = q.checkpointInputExpiries(j.Spec)
 }
 func (q *Queue) stop(j *Job, why string) {
+	q.beginStop(j, why, StopGrace)
+}
+
+func (q *Queue) beginStop(j *Job, why string, grace time.Duration) {
 	q.touchJob(j.ID)
 	if j.State != "running" {
 		return
@@ -1684,7 +1688,7 @@ func (q *Queue) stop(j *Job, why string) {
 			c.StopRequestedAt = &now
 		}
 	}
-	t := now.Add(StopGrace)
+	t := now.Add(grace)
 	j.StopAt = &t
 	j.OwnerFrozen = false
 	j.State = "stopping"
@@ -1894,7 +1898,7 @@ func (q *Queue) maintainPass(plan, refreshStartReasons bool) {
 		// sessions. An expired stop deadline orders a kill; it is not release
 		// evidence. Confirmed worker loss is handled in the loop above.
 		releasePending := q.sharedWriter != nil && m != nil && !m.Gone && !j.ReleaseConfirmed
-		if !releasePending && !q.saveAndExit(j) && (m == nil || m.Devices == nil) && !q.networkQuiet && !q.unreported[j.Machine] && j.State == "stopping" && !plannedPriorityStop(j) && expired(j.StopAt, now) {
+		if !releasePending && !q.saveAndExit(j) && (m == nil || m.Devices == nil) && !q.networkQuiet && !q.unreported[j.Machine] && j.State == "stopping" && !plannedPriorityStop(j) && (attemptMove(j) == "" || cancelled(j)) && expired(j.StopAt, now) {
 			if cancelled(j) {
 				q.finishCancellation(j)
 			} else {
@@ -2051,11 +2055,8 @@ func (q *Queue) completeContext(ctx context.Context, r Result, worker *workerPub
 	// A quota failure remains terminal when a stop races it. Verify its opt-in
 	// diagnostics in either live state, with the same identity fences as outputs.
 	verify := err == nil && !(r.Success && wallTimeExpired(j, q.clock.Now())) && j.storedFileResults() && (!j.Spec.warmPieces() || !r.Success) && (j.State == "running" || j.State == "stopping" && (quotaFailure || plannedPriorityStop(j) || wallTimeStopped(j)) || wallTimeDiagnosticsAllowed(j, r)) && !cancelled(j) && (r.Success && !r.Interrupted || !r.Success && r.Diagnostics != nil && j.Spec.capturesFailure()) && !r.ReleaseOnly
-	var yieldPath string
-	if err == nil && yieldMatches(j) && !j.FileTransport && !r.ReleaseOnly && r.Interrupted && r.FinalCheckpointGeneration != nil {
-		yieldPath = attemptCheckpoint(*j)
-	}
 	var finalPath string
+	verifyFinalGeneration := err == nil && !j.FileTransport && r.FinalCheckpointGeneration != nil
 	if err == nil && j != nil && (j.State == "running" || j.State == "stopping") && j.Spec.Resumable && !j.FileTransport && !r.ReleasePending && missingCheckpointFloor(j, r) == nil {
 		finalPath = attemptCheckpoint(*j)
 	}
@@ -2106,14 +2107,8 @@ func (q *Queue) completeContext(ctx context.Context, r Result, worker *workerPub
 			finalGeneration = -1
 		}
 	}
-	if yieldPath != "" {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		// Finalization is fresh evidence, independent of worker status.
-		if finalGeneration != *r.FinalCheckpointGeneration {
-			r.FinalCheckpointGeneration = nil
-		}
+	if verifyFinalGeneration && finalGeneration != *r.FinalCheckpointGeneration {
+		r.FinalCheckpointGeneration = nil
 	}
 	if verify {
 		verifyStarted := q.clock.Now()
@@ -2144,16 +2139,14 @@ func (q *Queue) completeContext(ctx context.Context, r Result, worker *workerPub
 	var rejected error
 	var settledCheckpoint string
 	err = q.updateTransaction(ctx, func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if finalPath != "" {
 			if current, e := q.current(r); e == nil && attemptCheckpoint(*current) == finalPath && finalGeneration >= 0 {
 				current = q.touchJob(current.ID)
 				current.Progress = finalGeneration
 				noteCheckpointTarget(current, allocationMachine(q.s.Machines[r.Machine], current.AllocatedDevices), current.Attempt, finalGeneration)
-			}
-		}
-		if yieldPath != "" {
-			if err := ctx.Err(); err != nil {
-				return err
 			}
 		}
 		if verify {
@@ -2536,8 +2529,14 @@ func (q *Queue) complete(r Result, filesVerified bool, checkFailure NativeCheckF
 		q.requeue(j, "requeued: storage infrastructure interrupted command: "+j.ExecutionCause.String(), false)
 	} else if reason := r.ownerStopReason(); reason != "" && j.State == "running" &&
 		(j.Spec.Resumable && reason == ownerCheckpointStop || !j.Spec.Resumable && reason == ownerPressureStop) {
-		// The sender waits for physical release and publishes the final save
-		// through the existing checkpoint path before sending completion.
+		// The sender waits for release and publication before completion.
+		if copy := currentAttemptCopy(j); copy != nil {
+			copy.MoveReason = moveOwnerReturn
+			if reason == ownerPressureStop {
+				copy.MoveReason = moveSharedPressure
+			}
+			copy.Recoverable = false
+		}
 		q.recordHostRun(j, q.clock.Now(), true)
 		q.requeue(j, reason, false)
 	} else if r.Interrupted && r.PoliteStop {
@@ -2628,8 +2627,8 @@ func (q *Queue) leaveMachine(m *Machine, now bool) {
 	q.touchMachine(m.ID)
 	m.Leaving = true
 	for _, j := range q.liveJobs() {
-		if j.Machine == m.ID && (j.Spec.Resumable || now) {
-			q.stop(j, "machine leaving")
+		if j.Machine == m.ID && j.Session == m.Session && (j.Spec.Resumable || now) {
+			q.requestMove(j, moveLeave, "machine leaving")
 		}
 	}
 }
@@ -3275,8 +3274,10 @@ func (q *Queue) reconcileAttemptReport(m *Machine, report *AttemptReport, progre
 	if j == nil || j.Attempt != report.Attempt || j.Machine != m.ID || j.Session != m.Session || (j.State != "running" && j.State != "stopping") {
 		if j != nil {
 			for i := range j.Copies {
-				if j.Copies[i].Attempt == report.Attempt {
-					j.Copies[i].Recoverable = false
+				c := &j.Copies[i]
+				if c.Attempt == report.Attempt && c.Machine == m.ID && c.Session == report.Session {
+					c.Recoverable = false
+					reply.MoveReason = c.MoveReason
 				}
 			}
 		}
@@ -3345,7 +3346,7 @@ func (q *Queue) unheldCopyStops(machine, session string, reports []AttemptReport
 			if c.Attempt == j.Attempt && c.Machine == j.Machine && c.Session == j.Session && (j.ReleaseConfirmed || j.State == "running" || j.State == "stopping") {
 				continue // The current execution keeps its ordinary offer/stop protocol.
 			}
-			out = append(out, AttemptDirective{Execution: Execution{ID: j.ID, Attempt: c.Attempt}, Session: c.Session, Stop: true, Kill: true, UserCancel: cancelled(j)})
+			out = append(out, AttemptDirective{Execution: Execution{ID: j.ID, Attempt: c.Attempt}, Session: c.Session, Stop: true, Kill: true, UserCancel: cancelled(j), MoveReason: c.MoveReason})
 		}
 	}
 	// Unconfirmed custody keeps a job mutable, so live and removed-but-mutable

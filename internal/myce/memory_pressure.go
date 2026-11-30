@@ -120,6 +120,6 @@ func (q *Queue) stopForPoolPressure(victim *Job, stop PriorityPreemption) {
 			c.Recoverable = false
 		}
 	}
-	q.stopFor(victim, "memory pool", "memory")
+	q.stopForDemand(victim, movePoolPressure, "memory pool", memoryPressureCause)
 	victim.Reason = memoryPressureCause
 }

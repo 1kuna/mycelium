@@ -42,17 +42,17 @@ func runtimeFlags(source *flag.FlagSet) *flag.FlagSet {
 			"environment-root extension-root fake-memory-gb file-cache file-cache-bytes gpu gpu-telemetry-helper heartbeat " +
 			"host-id job-file-root joining-file log-retention max-jobs model-advertise model-cache model-cache-bytes " +
 			"model-config model-copy-parallel model-idle model-listen model-root model-wait models name " +
-			"native-read-root native-exec-root preemption-stop-grace queue secret-root state-dir token"
-		hidden = "attempt-custodian device-settings enrollment memory-swap-max-bytes production-stop-grace service-config shared-queue-proof " +
+			"native-read-root native-exec-root queue secret-root state-dir token"
+		hidden = "attempt-custodian device-settings enrollment memory-swap-max-bytes service-config shared-queue-proof " +
 			strings.Join(legacyJoinFlags, " ")
 	case "queue":
 		visible = "allow-downgrade checkpoints db debug-listen deadline-loss-timeout discovery discovery-listen " +
 			"environment-config experiment-loss-timeout file-retention file-store file-store-bytes file-store-production-reserve " +
 			"health-notify health-storage-delay checkpoint-expiry-grace host-config identity-dir listen log-retention " +
-			"model-config model-idle model-wait output-delivery-root preemption-stop-grace production-infrastructure-retries " +
+			"model-config model-idle model-wait output-delivery-root production-infrastructure-retries " +
 			"production-loss-timeout project-config queue release-ca release-key release-manifest release-url restart-grace " +
 			"shared-authority shared-authority-password-file token upload-spool-bytes upload-spool-dir"
-		hidden = "service-config shared-queue-proof queue-commit-under-lock production-stop-grace"
+		hidden = "service-config shared-queue-proof queue-commit-under-lock"
 	case "dev":
 		visible = "checkpoints db environment-cache-bytes environment-config environments extension-root fake-gpus fake-memory-gb " +
 			"fake-unified-memory file-retention file-store file-store-bytes file-store-production-reserve gpu heartbeat host-config " +

@@ -41,7 +41,7 @@ func TestWorkerSleepFencesAttemptsAndResumesAcceptedFiles(t *testing.T) {
 		t.Fatal("duplicate notice must be safe", err)
 	}
 	got := job(t, q, first.ID)
-	if got.State != "queued" || got.Machine != "" || got.Copies[0].Recoverable || got.Copies[0].ReleaseConfirmed ||
+	if got.State != "queued" || got.Machine != "" || got.Copies[0].Recoverable || got.Copies[0].ReleaseConfirmed || got.Copies[0].MoveReason != moveSleep ||
 		got.Losses != 0 || len(got.AttemptHistory) != 1 || got.AttemptHistory[0].Reason != workerSleepingReason {
 		t.Fatalf("sleep must immediately requeue the exact attempt and retain old cleanup custody: %+v", got)
 	}
@@ -75,7 +75,7 @@ func TestWorkerSleepFencesAttemptsAndResumesAcceptedFiles(t *testing.T) {
 		t.Fatalf("old checkpoint replay escaped the attempt fence: %v", err)
 	}
 	wake := powerCheckin(t, q, m, workerPowerEpoch{1, 2}, report)
-	if len(wake.Attempts) != 1 || !wake.Attempts[0].Stop || !wake.Attempts[0].Kill || wake.Attempts[0].Execution != report.Execution {
+	if len(wake.Attempts) != 1 || !wake.Attempts[0].Stop || !wake.Attempts[0].Kill || wake.Attempts[0].Execution != report.Execution || wake.Attempts[0].MoveReason != moveSleep {
 		t.Fatalf("wake must kill the old attempt: %+v", wake.Attempts)
 	}
 	if _, err := q.CheckinKeyed(late); !errors.Is(err, ErrStale) {

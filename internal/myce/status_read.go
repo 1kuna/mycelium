@@ -419,7 +419,7 @@ func (q *Queue) captureObservationInputs(id string, options *statusOptions, borr
 	}
 	var files fileStoreObservation
 	v := &Queue{clock: q.detachedClock(q.clock.Now()), nasAvailable: q.nasAvailable,
-		evidenceRetention: q.evidenceRetention, checkpointExpiryStatus: q.checkpointExpiryStatus, simulation: q.simulation, productionGrace: q.productionGrace, lossTimeouts: q.lossTimeouts,
+		evidenceRetention: q.evidenceRetention, checkpointExpiryStatus: q.checkpointExpiryStatus, simulation: q.simulation, lossTimeouts: q.lossTimeouts,
 		productionInfrastructureRetries: q.productionInfrastructureRetries,
 		networkQuiet:                    q.networkQuiet, root: q.root}
 	q.freezeContactView(v)

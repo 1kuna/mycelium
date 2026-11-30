@@ -447,8 +447,8 @@ func TestFleetUpgradeDevSignedReleasesEndToEnd(t *testing.T) {
 		}
 	}
 	approve(old)
-	// Two workers prove host-by-host order, drains waiting on running work, and
-	// untouched membership; the queue's host goes last.
+	// Two workers prove that a normal rollout can defer running batches
+	// while preserving their attempts. The queue's host goes last.
 	for i := 1; i <= 2; i++ {
 		install("worker", fmt.Sprintf("worker-%d", i))
 	}
@@ -605,63 +605,40 @@ func TestFleetUpgradeDevSignedReleasesEndToEnd(t *testing.T) {
 	if hash, err := myce.FileSHA256(refused.config.Binary); err != nil || hash != old.hash {
 		t.Fatalf("refused worker's installed binary changed: %s %v", hash, err)
 	}
-	// Each host in turn: drained, its running command finishes on its own,
-	// then the update. Nothing else is drained meanwhile.
+	// These fake-manager workers have no live takeover proof. The first
+	// rollout must advance past them while both commands are still running.
+	poll("both busy workers deferred", func() bool {
+		if !status() || snapshot.FleetUpgrade == nil {
+			return false
+		}
+		if snapshot.FleetUpgrade.State == "stopped" {
+			t.Fatalf("upgrade stopped: %+v", snapshot.FleetUpgrade)
+		}
+		return host("worker-1").Phase == "deferred" && host("worker-2").Phase == "deferred"
+	})
 	for _, name := range []string{"worker-1", "worker-2"} {
-		poll(name+" drained and waiting on its running command", func() bool {
-			if !status() || snapshot.FleetUpgrade == nil {
-				return false
-			}
-			if snapshot.FleetUpgrade.State == "stopped" {
-				t.Fatalf("upgrade stopped: %+v", snapshot.FleetUpgrade)
-			}
-			h := host(name)
-			return h.Phase == "draining" && strings.Contains(h.Wait, "running work")
-		})
-		for _, other := range []string{"worker-1", "worker-2", "queue"} {
-			if p := host(other).Phase; other != name && p != "pending" && p != "complete" {
-				t.Fatalf("%s %s while %s drains", other, p, name)
-			}
+		h := host(name)
+		if h.Outcome != myce.FleetHostDeferred || h.DeferredReason == "" || len(h.StopRequests) != 0 || starts(name) != 1 {
+			t.Fatalf("running batch was drained or restarted: %+v", h)
 		}
-		if starts(name) != 1 || starts("queue") != 1 {
-			t.Fatalf("%s or the queue restarted while its work ran", name)
+		var policy myce.HostMaintenanceStatus
+		if err := client.Call(ctx, "GET", "/api/hosts/"+name+"/maintenance", nil, &policy); err != nil || policy.Policy.Mode == "drained" {
+			t.Fatalf("deferred worker kept an upgrade drain: %+v %v", policy.Policy, err)
 		}
-		if rerun := upgrade(); rerun.Operation != operation.Operation {
-			t.Fatal("rerun replaced the running operation")
-		}
+	}
+	if starts("queue") != 1 {
+		t.Fatal("queue restarted while its stream was active")
+	}
+	if rerun := upgrade(); rerun.Operation != operation.Operation {
+		t.Fatal("rerun replaced the running operation")
+	}
+	for _, name := range []string{"worker-1", "worker-2"} {
 		fleetE2EWrite(t, filepath.Join(commandWork[name], "finish-"+name), []byte("finish naturally\n"), 0600)
-		if name == "worker-2" {
-			// Its model stream holds the host too; the queue's host waits behind it.
-			poll("worker-2 waits for its model stream", func() bool {
-				return status() && strings.Contains(host("worker-2").Wait, "running work") && starts("worker-2") == 1
-			})
-			fleetE2EWrite(t, filepath.Join(dir, "finish-stream"), []byte("finish naturally\n"), 0600)
-			rest, err := io.ReadAll(stream)
-			if err != nil || !bytes.Contains(rest, []byte("stream finished naturally")) || !bytes.Contains(rest, []byte("[DONE]")) {
-				t.Fatalf("admitted model stream interrupted: %q %v", rest, err)
-			}
-		}
-		poll(name+" updated, verified and resumed", func() bool {
-			return status() && host(name).Phase == "complete" && starts(name) == 2
-		})
-		var proofJobs myce.Snapshot
-		if err := client.Call(ctx, "GET", "/api/status?jobs=all&limit=100", nil, &proofJobs); err != nil {
-			t.Fatal(err)
-		}
-		found := false
-		for _, summary := range proofJobs.Jobs {
-			if summary.Spec.Name != "fleet-start-probe" || summary.Machine != name {
-				continue
-			}
-			proof, err := client.GetJob(ctx, summary.ID)
-			if err != nil || proof.State != "succeeded" || proof.StartedAt == nil || !proof.ReleaseConfirmed || proof.Attempt != 1 || proof.Session == before[name].Session {
-				t.Fatalf("host advanced without a new-session assignment proof: %+v %v", proof, err)
-			}
-			found = true
-		}
-		if !found {
-			t.Fatal("host advanced without a queue-owned start probe", name)
-		}
+	}
+	fleetE2EWrite(t, filepath.Join(dir, "finish-stream"), []byte("finish naturally\n"), 0600)
+	rest, err := io.ReadAll(stream)
+	if err != nil || !bytes.Contains(rest, []byte("stream finished naturally")) || !bytes.Contains(rest, []byte("[DONE]")) {
+		t.Fatalf("admitted model stream interrupted: %q %v", rest, err)
 	}
 	assertAttempts := func() {
 		t.Helper()
@@ -718,10 +695,34 @@ func TestFleetUpgradeDevSignedReleasesEndToEnd(t *testing.T) {
 	if retry.Operation == operation.Operation {
 		t.Fatal("repair did not start a new upgrade operation")
 	}
-	poll("repaired worker upgraded and resumed its drain", func() bool {
-		return status() && snapshot.FleetUpgrade != nil && snapshot.FleetUpgrade.Operation == retry.Operation &&
-			snapshot.FleetUpgrade.State == "complete" && host(refusedHost).Phase == "complete" && starts(refusedHost) == 2
+	poll("idle deferred workers and the repaired worker upgraded", func() bool {
+		if !status() || snapshot.FleetUpgrade == nil || snapshot.FleetUpgrade.Operation != retry.Operation {
+			return false
+		}
+		return snapshot.FleetUpgrade.State == "complete" && host(refusedHost).Phase == "complete" &&
+			host("worker-1").Phase == "complete" && host("worker-2").Phase == "complete" &&
+			starts(refusedHost) == 2 && starts("worker-1") == 2 && starts("worker-2") == 2
 	})
+	for _, name := range []string{"worker-1", "worker-2"} {
+		var proofJobs myce.Snapshot
+		if err := client.Call(ctx, "GET", "/api/status?jobs=all&limit=100", nil, &proofJobs); err != nil {
+			t.Fatal(err)
+		}
+		found := false
+		for _, summary := range proofJobs.Jobs {
+			if summary.Spec.Name != "fleet-start-probe" || summary.Machine != name {
+				continue
+			}
+			proof, err := client.GetJob(ctx, summary.ID)
+			if err != nil || proof.State != "succeeded" || proof.StartedAt == nil || !proof.ReleaseConfirmed || proof.Attempt != 1 || proof.Session == before[name].Session {
+				t.Fatalf("host advanced without a new-session assignment proof: %+v %v", proof, err)
+			}
+			found = true
+		}
+		if !found {
+			t.Fatal("host advanced without a queue-owned start probe", name)
+		}
+	}
 	if err := client.Call(ctx, "GET", "/api/hosts/"+refusedHost+"/maintenance", nil, &held); err != nil || held.Policy.Mode != "enabled" || held.Policy.DrainOwner != "" {
 		t.Fatalf("repaired worker kept its upgrade drain: %+v %v", held.Policy, err)
 	}

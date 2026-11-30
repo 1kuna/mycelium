@@ -114,6 +114,9 @@ func (p *process) applyOwnerActionLocked(now time.Time, action ownerAction) bool
 	case ownerThaw:
 		return p.resumeOwnerLocked()
 	case ownerFreeze:
+		if p.xpu {
+			return false // No safe point is available to freeze a running kernel.
+		}
 		if p.ownerFrozen {
 			return true
 		}
@@ -147,14 +150,10 @@ func (p *process) deliverOwnerStopLocked(now time.Time) {
 	if _, ok := p.ownerGroupLocked(); !ok {
 		return
 	}
-	if p.stopAdmission != nil {
-		p.stopAdmission()
-	}
-	p.stopGroup = p.ownerStop == ownerPressureStop || !p.job.Spec.Needs.cpuOnly()
 	if p.ownerStop == ownerPressureStop {
-		p.stopLocked(now, 0, true)
+		p.deliverMoveLocked(now, 0, true, false, moveSharedPressure)
 	} else {
-		p.stopLocked(now, p.moveGrace(StopGrace), false)
+		p.deliverMoveLocked(now, p.localMoveGrace(), false, p.job.Spec.localFiles(), moveOwnerReturn)
 	}
 }
 

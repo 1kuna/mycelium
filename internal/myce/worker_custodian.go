@@ -127,6 +127,7 @@ func (v custodianSnapshot) belongsTo(id string, a attemptRecord) bool {
 }
 
 type custodianControl struct {
+	MoveReason   MoveReason          `json:"move_reason,omitempty"`
 	OwnerAction  ownerAction         `json:"owner_action,omitempty"`
 	ID           string              `json:"id"`
 	Execution    Execution           `json:"execution"`
@@ -147,14 +148,14 @@ func attemptControl(dir, id string, key attemptKey) (custodianControl, bool) {
 	return expected, false
 }
 
-func (c *custodianControl) requestStop(deadline time.Time, kill, userCancel, saveAndExit bool, priority *PriorityPreemption) {
+func (c *custodianControl) requestStop(deadline time.Time, kill, userCancel, saveAndExit bool, priority *PriorityPreemption, reason MoveReason) {
 	// An explicit bounded or forced stop supersedes a cooperative stop.
 	if c.StopAt == nil || c.SaveAndExit && !saveAndExit || c.SaveAndExit == saveAndExit && deadline.Before(*c.StopAt) {
 		c.SaveAndExit = saveAndExit
 		c.StopAt = &deadline
 	}
 	c.Kill, c.UserCancel = c.Kill || kill, c.UserCancel || userCancel
-	c.PriorityStop = priority
+	c.PriorityStop, c.MoveReason = priority, reason
 }
 
 type attemptCustodian struct {
@@ -304,7 +305,7 @@ func persistUnadoptedCustodianStop(s *workerStore, j Job, d AttemptDirective, no
 	control, _ := attemptControl(dir, id, jobKey(j))
 	deadline := now.Add(time.Duration(max(0, d.GraceSeconds) * float64(time.Second)))
 	saveAndExit := d.SaveAndExit && !d.UserCancel
-	control.requestStop(deadline, d.Kill && !saveAndExit, d.UserCancel, saveAndExit, d.PriorityStop)
+	control.requestStop(deadline, d.Kill && !saveAndExit, d.UserCancel, saveAndExit, d.PriorityStop, d.MoveReason)
 	return saveWorkerJSON(dir, custodianName(id, "control"), control)
 }
 
@@ -545,7 +546,7 @@ func (g *attemptCustodian) stopLocked(p *process, now time.Time, grace time.Dura
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	previous := g.control
-	g.control.requestStop(now.Add(max(0, grace)), kill, p.userCancel, grace == checkpointExitGrace, p.priorityStop)
+	g.control.requestStop(now.Add(max(0, grace)), kill, p.userCancel, p.moveSave, p.priorityStop, p.moveReason)
 	// Failed persistence retains stop intent for the next control-loop retry.
 	if g.controlSaved && reflect.DeepEqual(previous, g.control) {
 		return
@@ -807,7 +808,7 @@ func (w Worker) runCustodian(stop context.Context, probeDescendants func() (func
 			if p != nil {
 				now := w.Clock.Now()
 				if c.StopAt != nil && p.recordPriorityStop(nil, c.PriorityStop) == nil {
-					p.applyStop(now, max(0, c.StopAt.Sub(now)), c.Kill, c.UserCancel, c.SaveAndExit)
+					p.applyStop(now, max(0, c.StopAt.Sub(now)), c.Kill, c.UserCancel, c.SaveAndExit, c.MoveReason)
 				}
 				if stop.Err() != nil {
 					p.stopService(now, StopGrace)

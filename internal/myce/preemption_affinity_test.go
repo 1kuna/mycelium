@@ -85,6 +85,7 @@ func TestGPUPreemptionKeepsSelectedCards(t *testing.T) {
 				m.Devices = append(m.Devices, third)
 			}
 			low := sharedSpec("experiment", float64(cards)*8)
+			low.Needs.MinDeviceMemoryGB = float64(cards) * 8
 			victim := submit(t, q, low)
 			run := assignedJob(machineCheck(t, q, m))
 			if run == nil || run.ID != victim.ID {
@@ -103,7 +104,9 @@ func TestGPUPreemptionKeepsSelectedCards(t *testing.T) {
 			if err := q.Started(result(busy, false)); err != nil {
 				t.Fatal(err)
 			}
-			demand := submit(t, q, sharedSpec("production", float64(cards)*8))
+			want := sharedSpec("production", float64(cards)*8)
+			want.Needs.MinDeviceMemoryGB = float64(cards) * 8
+			demand := submit(t, q, want)
 			if stop := priorityStop(job(t, q, victim.ID)); stop == nil || stop.Demand != demand.ID {
 				t.Fatal("missing priority stop", stop)
 			}

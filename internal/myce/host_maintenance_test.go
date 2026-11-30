@@ -342,8 +342,16 @@ func TestMaintenancePlannedStopsDoNotConsumeRetries(t *testing.T) {
 							t.Fatal(err)
 						}
 					case "timeout":
-						c.Advance(StopGrace)
+						c.Advance(job(t, q, j.ID).StopAt.Sub(c.Now()))
 						check(t, q, b, nil)
+						if got := job(t, q, j.ID); got.State != "stopping" || got.ReleaseConfirmed {
+							t.Fatalf("elapsed save grace released a live move: %s released=%t", got.State, got.ReleaseConfirmed)
+						}
+						r := result(j, false)
+						r.ReleaseOnly = true
+						if err := q.Complete(r); err != nil {
+							t.Fatal(err)
+						}
 					default:
 						r := result(j, false)
 						r.Interrupted = true

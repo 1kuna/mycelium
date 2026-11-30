@@ -77,24 +77,10 @@ func (q *Queue) workerSleeping(ctx context.Context, notice workerSleepNotice) er
 			if j.Machine != m.ID || j.Session != m.Session || (j.State != "running" && j.State != "stopping") {
 				continue
 			}
-			q.touchJob(j.ID)
 			if j.State == "running" {
 				q.recordHostRun(j, now, true)
 			}
-			// Logical requeue can happen now. Keep physical custody charged
-			// until the old execution acknowledges its own release.
-			j.StopAt = &now
-			q.retainRelease(j)
-			switch {
-			case cancelled(j):
-				q.finishCancellation(j)
-			case wallTimeStopped(j) || wallTimeExpired(j, now):
-				q.finishWallTime(j)
-			case q.launchCapacityPending(j):
-				q.requeueLaunchCapacity(j)
-			default:
-				q.requeue(j, workerSleepingReason, false)
-			}
+			q.requestMove(j, moveSleep, workerSleepingReason)
 		}
 		for _, call := range q.calls {
 			if call.Machine == m.ID && call.Session == m.Session && call.Error == "" {

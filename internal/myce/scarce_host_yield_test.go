@@ -99,7 +99,7 @@ func TestScarceHostYieldLifecycle(t *testing.T) {
 	q, clock, a, b, run := yieldFixture(t, false)
 	demand := yieldDemand(t, q)
 	stopped := job(t, q, run.ID)
-	if stopped.State != "stopping" || stopped.ScarceHostYield == nil || priorityStop(stopped).Cause != scarceHostYieldCause {
+	if stopped.State != "stopping" || stopped.ScarceHostYield == nil || attemptMove(stopped) != moveScarceHost || priorityStop(stopped).Cause != scarceHostYieldCause {
 		t.Fatal("yield missing", stopped.State, stopped.Reason)
 	}
 	authorizeYield(t, q, run)

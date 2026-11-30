@@ -88,17 +88,13 @@ waiting batch plans its own target instead of borrowing another demand's release
 This includes non-resumable commands, native
 sidecar groups, model calls and loads, and environment builds. Idle same-tier
 engines may be unloaded. Active same-tier work is preserved except for the
-qualified [scarce-host yield](#scarce-host-yield) case. Production preempts lower-tier work. Accelerator work, including
-non-resumable work, receives SIGTERM with ten seconds of grace by default,
-capped at fifteen seconds, before SIGKILL if still running. Resumable CPU commands
-receive ten seconds by default to save; non-resumable CPU work stops immediately. Deadline
-demand preserves non-resumable commands and gives resumable CPU commands the
-existing 120-second grace.
-`--preemption-stop-grace` sets the other priority-stop
-grace (`--production-stop-grace` is a compatibility alias). After two planned
-preemptions, each resumed batch, build or desired engine gets at least that grace
-of runtime before another priority stop. Strict higher tiers may still starve
-lower tiers before admission.
+qualified [scarce-host yield](#scarce-host-yield) case. Production preempts lower-tier work. Deadline demand preserves
+non-resumable commands. Planned moves share the exact-attempt stop and release
+protocol. A local-file attempt gets time based on its measured save, then
+publishes after exit. An attempt without a timing sample can save cooperatively
+under the local-file protocol. After two planned preemptions, resumed work gets
+a minimum run window before another priority stop. Strict higher tiers may
+still starve lower tiers before admission.
 
 When a production charge fits beside existing production work, the planner
 can reclaim lower-tier memory. Free room reflects confirmed releases. The

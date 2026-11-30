@@ -369,12 +369,10 @@ func boundStop(at **time.Time, deadline time.Time) {
 }
 
 func (q *Queue) maintainHostObligation(p HostObligation, deadline *time.Time) {
-	q.maintainHostObligationGrace(p, deadline, false)
+	q.maintainHostObligationFor(p, deadline, moveMaintenance)
 }
 
-// Normal upgrades promise the full planned-leave checkpoint grace, including
-// GPU work. Other maintenance and critical upgrades retain their existing grace.
-func (q *Queue) maintainHostObligationGrace(p HostObligation, deadline *time.Time, plannedLeave bool) {
+func (q *Queue) maintainHostObligationFor(p HostObligation, deadline *time.Time, reason MoveReason) {
 	switch {
 	case p.Launch != nil && !p.Launch.Started:
 		delete(q.s.PreparationPlans, p.Launch.Attempt)
@@ -421,51 +419,19 @@ func (q *Queue) maintainHostObligationGrace(p HostObligation, deadline *time.Tim
 			return
 		}
 		if !cancelled(j) && (deadline != nil || j.StartedAt == nil) {
-			q.stopBatchForMaintenance(j, maintenanceStopCause, deadline, plannedLeave)
+			q.stopBatchForMaintenance(j, maintenanceStopCause, reason)
 		}
 		q.retainRelease(j)
 	}
 }
 
-// Checkpoint-only maintenance selects live batch attempts with an existing
-// resume contract. Other work keeps its natural drain and exact custody.
-func (q *Queue) checkpointMaintenanceAttempt(p HostObligation, now time.Time) *Job {
-	if p.Call != nil || p.Engine != nil || p.Launch != nil || p.Preparation {
-		return nil
+func (q *Queue) stopBatchForMaintenance(j *Job, cause string, reason MoveReason) {
+	if j.State != "running" {
+		return
 	}
-	r := p.Result
-	j := q.s.Jobs[r.ID]
-	if j == nil || j.State != "running" || j.StartedAt == nil || j.ReleaseConfirmed || cancelled(j) || wallTimeExpired(j, now) ||
-		j.Attempt != r.Attempt || j.Machine != r.Machine || j.Session != r.Session {
-		return nil
-	}
-	if !j.Spec.Resumable || !needsCheckpoint(j) || automaticExtensionCheck(j) != nil ||
-		(j.Spec.Priority != "experiment" && j.Spec.Priority != "deadline") {
-		return nil
-	}
-	m := q.s.Machines[r.Machine]
-	if m == nil || m.Session != r.Session || m.Replacement != nil || m.Leaving || q.unreported[m.ID] || !q.workerFresh(m, now) || !q.checkpointReady(j, m) {
-		return nil
-	}
-	return j
-}
-
-func (q *Queue) stopBatchForMaintenance(j *Job, cause string, deadline *time.Time, plannedLeave bool) {
-	q.touchJob(j.ID)
-	if j.State == "running" {
-		for i := range j.Copies {
-			c := &j.Copies[i]
-			if c.Attempt == j.Attempt && c.Machine == j.Machine && c.Session == j.Session && c.StopCause == "" {
-				c.StopCause = cause
-			}
-		}
-	}
-	q.stop(j, cause)
-	if !plannedLeave && gracefulGPUStop(j) {
-		boundStop(&j.StopAt, q.clock.Now().Add(q.gpuStopGrace()))
-	}
-	if deadline != nil {
-		boundStop(&j.StopAt, *deadline)
+	q.requestMove(j, reason, cause)
+	if c := currentAttemptCopy(j); c != nil && c.StopCause == "" {
+		c.StopCause = cause
 	}
 }
 

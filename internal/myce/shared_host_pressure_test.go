@@ -41,6 +41,7 @@ func TestSharedHostPressureYieldHysteresisAndExactRelease(t *testing.T) {
 	for _, sensor := range []string{"darwin memory", "linux PSI", "owner latency"} {
 		t.Run(sensor, func(t *testing.T) {
 			q, clock, m, run := sharedRunning(t, true)
+			recordSaveTimeForTest(t, q, run, 10)
 			p := SharedHostPressure{MemoryKnown: true, WakeKnown: true, MemoryLevel: 1}
 			switch sensor {
 			case "darwin memory":
@@ -54,7 +55,7 @@ func TestSharedHostPressureYieldHysteresisAndExactRelease(t *testing.T) {
 			clock.Advance(time.Second)
 			r := check(t, q, m, run)
 			j := job(t, q, run.ID)
-			if j.State != "stopping" || priorityStop(j) == nil || priorityStop(j).Cause != sharedHostPressureCause || !r.Stop || r.Kill || r.GraceSeconds != q.preemptionGrace().Seconds() {
+			if j.State != "stopping" || priorityStop(j) == nil || priorityStop(j).Cause != sharedHostPressureCause || attemptMove(j) != moveSharedPressure || r.Attempts[0].MoveReason != moveSharedPressure || !r.Stop || r.Kill || r.GraceSeconds != q.preemptionGrace().Seconds() {
 				t.Fatalf("missing planned grace: %+v %+v", j, r)
 			}
 			stopAt := *j.StopAt

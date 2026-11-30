@@ -257,9 +257,8 @@ already admitted calls may finish. The worker unloads only when both the queue's
 admitted calls and its local in-flight calls reach zero. Memory is released only
 after the worker reports successful unload. Failed unload retains its reservation
 and appears in status. Lower-priority resumable batches may save and pause for
-calls, following the batch stop-grace rule: production grants 10 seconds and
-also stops non-resumable lower-priority batches immediately; deadlines grant
-2 minutes and preserve non-resumable work. Leave, session replacement,
+calls using the batch move path and measured save allowance. Production can
+also displace non-resumable work. Deadlines preserve it. Leave, session replacement,
 health loss and authorized stops retain their existing release fences.
 
 `max_wait` is omitted by default; queue/load waiting then ends on caller

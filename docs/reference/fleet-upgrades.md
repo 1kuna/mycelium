@@ -190,9 +190,6 @@ Apply repairs locally through the authorized owner, then rerun
 | `drain_conflict`, `resume_conflict`, `maintenance_unavailable` | The host's maintenance policy changed between read and write. Check `myce host status HOST`, then rerun. |
 | `worker_unmanaged`, `worker_target_incompatible`, `worker_downgrade_refused` | The worker has no fresh runtime proof, no artifact for its platform, or is newer than the release. |
 | `fleet_host_no_worker` | `myce fleet upgrade --host HOST` named a host with no installed worker. A scoped operation updates one worker service; update the queue service with a full rollout. |
-| `fleet_checkpoint_invalid`, `fleet_checkpoint_not_active` | Read the current operation ID and active draining host. The [checkpoint action](../operations.md#checkpoint-work-during-a-normal-upgrade) requires a running normal worker upgrade. |
-| `fleet_checkpoint_takeover_ready` | Let the normal upgrade proceed through live takeover. |
-| `fleet_checkpoint_no_eligible_attempts` | Let the remaining work finish or check worker contact and checkpoint storage for eligible resumable attempts. |
 | `service_health_failed`, `storage_preflight_failed` | Aliases of `fleet_health_failed` and `fleet_storage_preflight_failed` below. |
 
 Local installer and service updater failures. Updater reports expose a fixed

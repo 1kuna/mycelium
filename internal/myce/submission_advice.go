@@ -64,7 +64,7 @@ type submissionAdviceSnapshot struct {
 // scalar ledgers/contact timestamps; never walk jobs or decode/copy payloads.
 func (q *Queue) captureSubmissionAdvice() *submissionAdviceSnapshot {
 	v := &Queue{clock: observationClock{q.clock.Now()}, nasAvailable: q.nasAvailable,
-		simulation: q.simulation, productionGrace: q.productionGrace, lossTimeouts: q.lossTimeouts,
+		simulation: q.simulation, lossTimeouts: q.lossTimeouts,
 		productionInfrastructureRetries: q.productionInfrastructureRetries,
 		networkQuiet:                    q.networkQuiet, root: q.root,
 		hostMemorySamples: q.readSamples, hostMemoryLedgers: q.hostMemoryLedgers,

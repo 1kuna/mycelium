@@ -19,18 +19,15 @@ func TestGPUStopPreemptionWithinStartBudget(t *testing.T) {
 	t.Run("native-infrastructure", func(t *testing.T) { testGPUStopNative(t, false, "infrastructure") })
 	t.Run("maintenance", func(t *testing.T) {
 		q, _ := fixture(t)
-		if err := q.SetPreemptionGrace(time.Minute); err != nil {
-			t.Fatal(err)
-		}
 		s := spec("experiment")
-		s.Resumable = false
 		submit(t, q, s)
 		m := machine("gpu", "fake", "host")
 		victim := check(t, q, m, nil).Job
+		recordSaveTimeForTest(t, q, victim, 15)
 		maintenanceChange(t, q, "disable", true)
 		d := check(t, q, m, victim)
 		if !d.Stop || d.Kill || d.UserCancel || d.GraceSeconds != 15 {
-			t.Fatal("maintenance did not cap GPU group grace", d)
+			t.Fatal("maintenance lost measured GPU group grace", d)
 		}
 		testGPUStopNative(t, false, "", d)
 	})

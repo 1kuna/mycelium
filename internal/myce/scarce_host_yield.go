@@ -389,8 +389,7 @@ func (q *Queue) stopForScarceYield(v, d *Job, y *ScarceHostYield) {
 		}
 	}
 	v.PreemptionCount++
-	q.stopFor(v, d.Spec.Priority, "job")
-	v.Reason = "scarce_host_yield: checkpoint and exact release for " + d.ID + "; alternative " + y.Destination
+	q.stopForDemand(v, moveScarceHost, d.Spec.Priority, "scarce_host_yield: checkpoint and exact release for "+d.ID+"; alternative "+y.Destination)
 }
 
 // Recheck immediately before delivery. A successful authorization is durable
@@ -429,6 +428,7 @@ func (q *Queue) authorizeYieldStop(ctx context.Context, r Result) (bool, error) 
 				if c.Attempt == v.Attempt && c.Machine == v.Machine && c.Session == v.Session {
 					c.PriorityStop = nil
 					c.StopCause = ""
+					c.MoveReason = ""
 					c.StoppedAt = nil
 					c.StopRequestedAt = nil
 				}

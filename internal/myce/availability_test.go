@@ -157,7 +157,11 @@ func TestPoliteQueueStopAndResume(t *testing.T) {
 				t.Fatal(r2)
 			}
 			got := job(t, q, j.ID)
-			if got.State != "stopping" || got.Losses != 0 {
+			wantMove := moveUnavailable
+			if signal == "owner" {
+				wantMove = moveOwnerReturn
+			}
+			if got.State != "stopping" || got.Losses != 0 || attemptMove(got) != wantMove || r2.Attempts[0].MoveReason != wantMove {
 				t.Fatal(got)
 			}
 			finish(t, q, r.Job, true)
@@ -268,8 +272,8 @@ func TestPoliteWorkerCheckpointResumesElsewhere(t *testing.T) {
 		t.Fatal("checkpoint not saved", err)
 	}
 	got := job(t, q, j.ID)
-	if got.Losses != lossesBeforeStop {
-		t.Fatalf("planned local stop charged loss: before=%d after=%d", lossesBeforeStop, got.Losses)
+	if got.Losses != lossesBeforeStop || got.Copies[0].MoveReason != moveOwnerReturn {
+		t.Fatalf("planned local move cause=%q losses before=%d after=%d", got.Copies[0].MoveReason, lossesBeforeStop, got.Losses)
 	}
 	workerFixture(t, q, prepareCheckpoint)
 	wait(func() bool { return job(t, q, j.ID).State == "succeeded" })
