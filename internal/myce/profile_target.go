@@ -471,6 +471,13 @@ func (q *Queue) qualificationCapacity(target *Machine) Machine {
 		allowance := copy.HostMemoryBudgetGB
 		if policy.MemoryBudget != nil {
 			allowance = policy.MemoryBudget.GiB
+			if allowance == 0 && !policy.MemoryBudget.Measured {
+				// Admission still honors an old worker ceiling until it
+				// acknowledges live RAM mode. Qualification uses the
+				// configured policy and the host's physical capacity.
+				copy.HostMemoryBudgetGB, copy.HostMemoryBudgetMeasured = 0, false
+				copy.hostMemoryAllowanceActive, copy.HostMemoryDerivation = false, nil
+			}
 		}
 		copy.EffectiveHostMemoryBudgetGB = allowance
 		if allowance > 0 {
