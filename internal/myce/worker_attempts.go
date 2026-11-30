@@ -1145,6 +1145,10 @@ func (w Worker) runAttempts(stop context.Context, stopLocally context.CancelFunc
 	w.Machine.CPUIsolation = cpuIsolationUnavailable
 	shadow := workerMemoryShadow{reactionGrace: defaultPreemptionGrace}
 	var retry workerRetry
+	var powerWake <-chan struct{}
+	if w.power != nil {
+		powerWake = w.power.wake
+	}
 	joiningFailures := 0
 	var extensionLibrary extensionReportLibrary
 	var nextRetention time.Time
@@ -1253,6 +1257,7 @@ func (w Worker) runAttempts(stop context.Context, stopLocally context.CancelFunc
 			}
 			root.state.PreviousSession, root.state.Session, root.state.Fresh = root.state.Session, ID(), true
 			w.Machine.Session = root.state.Session
+			w.power.setSession(root.state.Session)
 			if err := root.save(); err != nil {
 				return err
 			}
@@ -1260,7 +1265,8 @@ func (w Worker) runAttempts(stop context.Context, stopLocally context.CancelFunc
 			eventCancel = startEvents()
 			fresh = true
 		}
-		if retry.ready(now) {
+		powerEpoch := w.power.snapshot()
+		if retry.ready(now) && !powerEpoch.sleeping() {
 			for _, progress := range diagnostics.ResultPublications {
 				log.Print(progress.String())
 			}
@@ -1517,7 +1523,10 @@ func (w Worker) runAttempts(stop context.Context, stopLocally context.CancelFunc
 			w.Machine.SharedHostPressure = m.SharedHostPressure
 			m.AwakeAssertion = w.awake.report()
 			heartbeatStarted := w.Clock.Now()
-			reply, err := w.checkin(observeCtx, Checkin{NASPathReports: w.nasPathReports(), Machine: m, fleetProofIssue: w.fleet.proofIssue(), ephemeralRefusal: refusal, Attempts: reports, Recovering: recovering, Fresh: fresh, PreviousSession: root.state.PreviousSession, ModelReports: modelReports})
+			reply, err := w.checkin(observeCtx, Checkin{NASPathReports: w.nasPathReports(), Machine: m, powerEpoch: powerEpoch, fleetProofIssue: w.fleet.proofIssue(), ephemeralRefusal: refusal, Attempts: reports, Recovering: recovering, Fresh: fresh, PreviousSession: root.state.PreviousSession, ModelReports: modelReports})
+			if powerEpoch != w.power.snapshot() {
+				continue // This reply describes inventory and offers from before a power transition.
+			}
 			w.JoiningNetwork.Observe(err)
 			if err == nil {
 				w.Client.saveJoiningAddress()
@@ -1759,6 +1768,8 @@ func (w Worker) runAttempts(stop context.Context, stopLocally context.CancelFunc
 		case <-stopCh:
 			startLeave()
 		case <-w.control.wake:
+			retry = workerRetry{}
+		case <-powerWake:
 			retry = workerRetry{}
 		case <-tick.C:
 		}

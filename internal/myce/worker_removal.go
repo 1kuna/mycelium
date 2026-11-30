@@ -98,6 +98,7 @@ func (q *Queue) removeWorker(ctx context.Context, id string, req workerRemovalRe
 		q.touchMachine(id)
 		delete(q.s.Machines, id)
 		delete(q.s.WorkerRestarts, id)
+		delete(q.s.WorkerPowerEpochs, id)
 		delete(q.s.WorkerHandovers, id)
 		delete(q.s.ContactEvidence, id)
 		delete(q.unreported, id)

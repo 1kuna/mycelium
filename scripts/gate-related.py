@@ -100,6 +100,8 @@ SUPPLEMENTAL_CONSUMERS['internal/myce/worker.go'] = ('machine_worker_test.go',)
 # The platform assertion implementations share the worker power-policy tests.
 for source in ('worker_awake_darwin', 'worker_awake_other'):
     SUPPLEMENTAL_CONSUMERS[f'internal/myce/{source}.go'] = ('worker_awake_test.go',)
+for source in ('worker_sleep', 'worker_sleep_darwin', 'worker_sleep_other'):
+    SUPPLEMENTAL_CONSUMERS[f'internal/myce/{source}.go'] = ('worker_sleep_dev_test.go',)
 # Cold-load readiness alerts are reviewed through the readiness regressions.
 SUPPLEMENTAL_CONSUMERS['internal/myce/readiness_health.go'] = ('readiness_review_test.go',)
 # The one memory rule's charge, room and release regressions (#990).

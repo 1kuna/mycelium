@@ -267,7 +267,7 @@ func (m *availabilityMonitor) run(ctx context.Context, source OwnerSignalSource,
 var errWorkerUnavailable = errors.New("hypha availability withdrawn")
 
 func (w Worker) checkAvailability() error {
-	if w.availability != nil && !w.availability.snapshot().Available {
+	if w.power.snapshot().sleeping() || w.availability != nil && !w.availability.snapshot().Available {
 		return errWorkerUnavailable
 	}
 	return nil

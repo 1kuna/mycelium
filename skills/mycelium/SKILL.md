@@ -114,6 +114,9 @@ Mycelium creates no work; agents keep it busy (MY-52).
 - Make long work resumable with the worker-local checkpoint helper. On TERM,
   finish your local save and exit. Mycelium transfers the final generation
   before a cooperative move resumes ([checkpoints](references/execution.md#checkpoints)).
+  A lent Mac that reports impending sleep can hand work off immediately from
+  its last accepted checkpoint. For non-resumable work, placement weighs
+  measured host interruptions against the expected run length.
 
 ## Run a job
 

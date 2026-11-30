@@ -69,6 +69,8 @@ type state struct {
 	WorkerHandovers        map[string]workerHandover      `json:"worker_handovers,omitempty"`
 	WorkerRestarts         map[string]workerRestart       `json:"worker_restarts,omitempty"`
 	WorkerRemovals         map[string]workerRemoval       `json:"worker_removals,omitempty"`
+	WorkerPowerEpochs      map[string]workerPowerEpoch    `json:"worker_power_epochs,omitempty"`
+	HostInterruptions      map[string]hostInterruptions   `json:"host_interruptions,omitempty"`
 	FleetSuperseded        []fleetAbandoned               `json:"fleet_superseded,omitempty"`
 	ProductionLeases       map[string]ProductionLease     `json:"production_leases,omitempty"`
 
@@ -1852,6 +1854,9 @@ func (q *Queue) maintainPass(plan, refreshStartReasons bool) {
 							}
 						}
 						if j.State == "running" {
+							if !restartExpired {
+								q.recordHostRun(j, m.LastSeen, true)
+							}
 							j.Losses++
 							q.chargeLoss(j)
 						}
@@ -2536,8 +2541,12 @@ func (q *Queue) complete(r Result, filesVerified bool, checkFailure NativeCheckF
 		(j.Spec.Resumable && reason == ownerCheckpointStop || !j.Spec.Resumable && reason == ownerPressureStop) {
 		// The sender waits for physical release and publishes the final save
 		// through the existing checkpoint path before sending completion.
+		q.recordHostRun(j, q.clock.Now(), true)
 		q.requeue(j, reason, false)
 	} else if r.Interrupted && r.PoliteStop {
+		if strings.HasPrefix(j.Reason, "hypha waiting: ") {
+			q.recordHostRun(j, q.clock.Now(), true)
+		}
 		q.retry(j, "requeued: hypha availability withdrawn")
 	} else if r.Interrupted && r.OperatorStop {
 		q.retry(j, "requeued: stopped by operator")
@@ -2571,6 +2580,7 @@ func (q *Queue) complete(r Result, filesVerified bool, checkFailure NativeCheckF
 			j.Reason = ""
 		}
 		if state == "succeeded" {
+			q.recordHostRun(j, q.clock.Now(), false)
 			q.recordAttemptLearning(j, r)
 			q.recordEntryCoverageSuccess(j, r.Machine)
 		}
