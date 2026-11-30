@@ -301,8 +301,8 @@ func (w Worker) publishCompatibleCheckpoint(ctx context.Context, j Job) (int64, 
 	if err != nil {
 		return 0, err
 	}
-	marker := filepath.Join(generationDirectory(published), legacyCheckpointFiles, generationMarker)
-	legacy := FileCheckpoint{Generation: published, Files: FileManifest{generationMarker: save.Files[marker]}}
+	markerPath := filepath.Join(generationDirectory(published), legacyCheckpointFiles, generationMarker)
+	legacy := FileCheckpoint{Generation: published, Files: FileManifest{generationMarker: save.Files[markerPath]}}
 	return published, writeCheckpointAck(view, localFirstProtocol, legacy)
 }
 
