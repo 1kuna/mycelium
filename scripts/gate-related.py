@@ -299,6 +299,11 @@ def select(base):
         if name == 'internal/myce/file_import_client.go':
             packages.setdefault(pathlib.Path('cmd/myce'), set()).add('TestProfileImportInterruptedAndRecovered')
             continue
+        if name == 'internal/myce/enrollment_workflow.go':
+            packages.setdefault(pathlib.Path('cmd/myce'), set()).update((
+                'TestOneCommandEnrollmentEndToEnd', 'TestEnrollmentDrainHasSeparateInstallBudget',
+                'TestInstalledServiceArgv'))
+            continue
         if path.parent == pathlib.Path('internal/scenario'):
             packages.setdefault(pathlib.Path('internal/myce'), set()).add('TestScenario')
             if path.name in ('client.go', 'wire.go'):

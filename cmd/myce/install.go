@@ -64,19 +64,11 @@ func setupCommandWithInstaller(args []string, probe myce.MachineProbe, home stri
 		probe = boundedSetupProbe(probe)
 	}
 	return setupCommandWithInstallerTimeout(args, probe, home, lookup, func(ctx context.Context, c myce.ServiceConfig, executable, token string, command func(context.Context, string, ...string) ([]byte, error)) error {
-		if err := ensureSetupServiceSession(ctx, c, command); err != nil {
+		if err := myce.EnsureSetupServiceSession(ctx, c, command); err != nil {
 			return err
 		}
 		return install(ctx, c, executable, token, command)
 	}, setupContext)
-}
-
-func ensureSetupServiceSession(ctx context.Context, c myce.ServiceConfig, command func(context.Context, string, ...string) ([]byte, error)) error {
-	if c.Role != "worker" || c.AllowDeviceless {
-		return nil
-	}
-	_, err := myce.EnsureOnboardingServiceSession(ctx, c, command)
-	return err
 }
 
 func setupCommandWithInstallerTimeout(args []string, probe myce.MachineProbe, home string, lookup func(string) (myce.WorkerAccount, error), install func(context.Context, myce.ServiceConfig, string, string, func(context.Context, string, ...string) ([]byte, error)) error, setupTimeout func(context.Context) (context.Context, context.CancelFunc)) error {

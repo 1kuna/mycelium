@@ -34,7 +34,7 @@ func DefaultInstallConfig(home, goos, queue string) ServiceConfig {
 		Detection: Detection{MemoryMode: "auto"}}
 }
 
-func RunSetup(signals context.Context, options SetupOptions, probe MachineProbe, home string, lookup func(string) (WorkerAccount, error), install func(context.Context, ServiceConfig, string, string, func(context.Context, string, ...string) ([]byte, error)) error, setupTimeout func(context.Context) (context.Context, context.CancelFunc), out, notice io.Writer) error {
+func RunSetup(signals context.Context, options SetupOptions, probe MachineProbe, home string, lookup func(string) (WorkerAccount, error), install SetupInstaller, setupTimeout func(context.Context) (context.Context, context.CancelFunc), out, notice io.Writer) error {
 	ctx, cancel := setupTimeout(signals)
 	defer cancel()
 	action, role, root, instance := options.Action, options.Role, options.Root, options.Instance
@@ -424,4 +424,15 @@ func RunSetup(signals context.Context, options SetupOptions, probe MachineProbe,
 	}
 	fmt.Fprintln(out, "Installed. Run myce doctor to verify prerequisites.")
 	return nil
+}
+
+// SetupInstaller activates the prepared service with the local service manager.
+type SetupInstaller func(context.Context, ServiceConfig, string, string, func(context.Context, string, ...string) ([]byte, error)) error
+
+func EnsureSetupServiceSession(ctx context.Context, c ServiceConfig, command func(context.Context, string, ...string) ([]byte, error)) error {
+	if c.Role != "worker" || c.AllowDeviceless {
+		return nil
+	}
+	_, err := EnsureOnboardingServiceSession(ctx, c, command)
+	return err
 }
