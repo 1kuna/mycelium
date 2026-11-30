@@ -100,6 +100,11 @@ accepted-result checks stay the authority for those actions. A cancelled read
 returns retryable 503 `status_unavailable`: back off and keep the same job and
 key.
 
+For output publication, read `attempt_history[].publication_timings` in
+`myce status JOB_ID --history --json`. It separates worker manifest and upload
+time from queue verification and pre-commit processing. For asynchronous NAS
+results, check `delivery.pending_at` and `delivery.verified_at` separately.
+
 `myce efficiency` gives one read of reservation versus measured use, blocker
 wait totals, per-card idle time while work waited, jobs that would have fit at
 measured size, and stopped attempts split by outcome and window; missing

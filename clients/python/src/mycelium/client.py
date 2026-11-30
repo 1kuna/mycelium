@@ -916,6 +916,8 @@ class Client:
                     "Content-Length": str(length), "Upload-Offset": str(offset)}, size) as response:
                 if body.remaining or int(response.headers["Upload-Offset"]) != size:
                     raise ValueError("invalid upload acknowledgement")
+                if recovery is None and response.headers.get("X-Myce-Verified-Upload") == ref["sha256"]:
+                    return ref
             return verified_blob()
 
         def reconciled_attempt():

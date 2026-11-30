@@ -554,7 +554,7 @@ func TestFileCapacityUnpublishedBlobRecoversMarker(t *testing.T) {
 	if err := os.WriteFile(path, []byte("crash between blob and marker publication"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := q.files.publish(context.Background(), ref); err != nil {
+	if _, err := q.files.publish(context.Background(), ref); err != nil {
 		t.Fatal(err)
 	}
 	clock.Advance(testFileRetention - time.Nanosecond)

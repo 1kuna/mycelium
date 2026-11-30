@@ -15,6 +15,7 @@ class ExtensionClientTests(unittest.TestCase):
     def test_project_upload_carries_claim_through_resume(self):
         client = Client(token="fixture")
         calls = []
+        digest = hashlib.sha256(b"data").hexdigest()
         def request(method, endpoint, data=None, headers=None, size=0, **_):
             self.assertEqual(headers["X-Myce-Input-Claim"], "issued")
             calls.append(method)
@@ -24,7 +25,9 @@ class ExtensionClientTests(unittest.TestCase):
                 self.assertEqual(data.read(size), b"data")
             response = io.BytesIO()
             response.headers = {"Upload-Offset": str(size if method == "PATCH" else 0), "Upload-Length": "4",
-                                "Content-Length": "4", "ETag": '"' + hashlib.sha256(b"data").hexdigest() + '"'}
+                                "Content-Length": "4", "ETag": '"' + digest + '"'}
+            if method == "PATCH":
+                response.headers["X-Myce-Verified-Upload"] = digest
             return response
         with tempfile.TemporaryDirectory() as folder:
             source = Path(folder, "input")
@@ -33,7 +36,7 @@ class ExtensionClientTests(unittest.TestCase):
                  patch.object(client, "_file_request", side_effect=request):
                 ref = client.upload_file(source, project="demo", class_="experiment")
             claim.assert_called_once_with("POST", "/api/files/input-claims", {"project": "demo", "class": "experiment", "file": ref})
-        self.assertIn("PATCH", calls)
+        self.assertEqual(calls, ["HEAD", "POST", "HEAD", "HEAD", "PATCH"])
 
     def test_upload_republishes_expired_content(self):
         client = Client(token="fixture")

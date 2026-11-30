@@ -165,7 +165,7 @@ type FileStore struct {
 	lifecycle                   *sync.RWMutex
 	clock                       Clock
 	recordUpload                func(hash, purpose string, created bool, contexts ...context.Context) error
-	publishUpload               func(hash string, contexts ...context.Context) error
+	publishUpload               func(context.Context, string, string) error
 	recordBundle                func(hash string, created bool, contexts ...context.Context) error
 }
 type FileConfig struct {
@@ -252,8 +252,13 @@ func (q *Queue) prepareFileStore(root string, limit int64, reserve uint64, contr
 		},
 		PreFinishResponseCallback: func(e tus.HookEvent) (tus.HTTPResponse, error) {
 			ctx := creationContext(e.Context)
-			err := finalizeUpload(ctx, func(ctx context.Context) error { return s.finishUpload(ctx, e.Upload) })
-			return tus.HTTPResponse{}, uploadFinalizationError(ctx, err)
+			var reply tus.HTTPResponse
+			err := finalizeUpload(ctx, func(ctx context.Context) error {
+				var err error
+				reply, err = s.finishUpload(ctx, e.Upload)
+				return err
+			})
+			return reply, uploadFinalizationError(ctx, err)
 		},
 	}
 	if q.configureUploads != nil {
@@ -319,7 +324,7 @@ func (s *FileStore) blob(ref FileRef) string { return filepath.Join(s.root, "blo
 
 // Publication/HEAD callers hold lifecycle.RLock. Refresh even deduplicated
 // bytes: they may be about to acquire a new job or attempt reference.
-func (s *FileStore) refreshBlob(path string) error {
+func (s *FileStore) refreshBlob(path string, contexts ...context.Context) error {
 	defer s.changed(path)
 	now := s.clock.Now()
 	if err := os.Chtimes(path, now, now); err != nil {
@@ -329,11 +334,14 @@ func (s *FileStore) refreshBlob(path string) error {
 	if err != nil {
 		return err
 	}
-	return errors.Join(f.Sync(), f.Close())
+	return errors.Join(uploadSync(requestContext(contexts), f.Sync), f.Close())
 }
-func (s *FileStore) publish(ctx context.Context, ref FileRef) error {
+
+// publish reports whether the authoritative name received the bytes just
+// verified here. An existing destination has only been checked for shape.
+func (s *FileStore) publish(ctx context.Context, ref FileRef) (bool, error) {
 	if err := ref.validate(); err != nil {
-		return uploadFailure(ctx, "upload_verify", err)
+		return false, uploadFailure(ctx, "upload_verify", err)
 	}
 	source := filepath.Join(s.root, "uploads", ref.SHA256)
 	defer s.changed(ref.SHA256)
@@ -350,15 +358,15 @@ func (s *FileStore) publish(ctx context.Context, ref FileRef) error {
 			diagnostic.uploadVerify = time.Since(started)
 		}
 		if err != nil {
-			return uploadFailure(ctx, "upload_verify", err)
+			return false, uploadFailure(ctx, "upload_verify", err)
 		}
 		f, err := os.OpenFile(source, os.O_RDWR, 0600)
 		if err != nil {
-			return uploadFailure(ctx, "upload_open", err)
+			return false, uploadFailure(ctx, "upload_open", err)
 		}
 		err = uploadDataSync(ctx, f.Sync)
 		if err = errors.Join(err, f.Close()); err != nil {
-			return uploadFailure(ctx, "upload_sync", err)
+			return false, uploadFailure(ctx, "upload_sync", err)
 		}
 	}
 	reportPublicationStep(ctx)
@@ -367,6 +375,7 @@ func (s *FileStore) publish(ctx context.Context, ref FileRef) error {
 	// GET recheck its bytes before certifying or serving them, so only its
 	// shape is checked here. The lifecycle fence keeps it from trash meanwhile.
 	err := s.moveBlob(source, s.blob(ref), ref.SHA256)
+	fresh := err == nil
 	if os.IsExist(err) {
 		if st, e := os.Lstat(s.blob(ref)); e != nil {
 			err = e
@@ -376,39 +385,39 @@ func (s *FileStore) publish(ctx context.Context, ref FileRef) error {
 			err = nil
 		}
 		if err != nil {
-			return uploadFailure(ctx, "blob_verify", err)
+			return false, uploadFailure(ctx, "blob_verify", err)
 		}
 	} else if err != nil {
-		return uploadFailure(ctx, "blob_link", err)
+		return false, uploadFailure(ctx, "blob_link", err)
 	}
 	reportPublicationStep(ctx)
-	if err = s.refreshBlob(s.blob(ref)); err != nil {
-		return uploadFailure(ctx, "blob_refresh", err)
+	if err = s.refreshBlob(s.blob(ref), ctx); err != nil {
+		return false, uploadFailure(ctx, "blob_refresh", err)
 	}
 	reportPublicationStep(ctx)
 	if err = uploadSync(ctx, func() error { return s.syncDir(filepath.Join(s.root, "blobs")) }); err != nil {
-		return uploadFailure(ctx, "blob_directory_sync", err)
+		return false, uploadFailure(ctx, "blob_directory_sync", err)
 	}
 	reportPublicationStep(ctx)
 	// Keep only the authoritative link after publication. A later tus creation
 	// must never truncate a surviving hard link to the immutable blob.
 	if err = os.Remove(source); err != nil && !os.IsNotExist(err) {
-		return uploadFailure(ctx, "upload_unlink", err)
+		return false, uploadFailure(ctx, "upload_unlink", err)
 	}
 	reportPublicationStep(ctx)
 	if err = os.Remove(source + ".info"); err != nil && !os.IsNotExist(err) {
-		return uploadFailure(ctx, "upload_metadata_unlink", err)
+		return false, uploadFailure(ctx, "upload_metadata_unlink", err)
 	}
 	reportPublicationStep(ctx)
 	if err = os.Remove(source + uploadDigestSuffix); err != nil && !os.IsNotExist(err) {
-		return uploadFailure(ctx, "upload_digest_unlink", err)
+		return false, uploadFailure(ctx, "upload_digest_unlink", err)
 	}
 	reportPublicationStep(ctx)
 	if err = uploadSync(ctx, func() error { return s.syncDir(filepath.Join(s.root, "uploads")) }); err != nil {
-		return uploadFailure(ctx, "upload_directory_sync", err)
+		return false, uploadFailure(ctx, "upload_directory_sync", err)
 	}
 	reportPublicationStep(ctx)
-	return nil
+	return fresh, nil
 }
 
 // reportPublicationStep reports one completed publication step (sync, rename,
@@ -546,7 +555,7 @@ func (s *FileStore) serveUpload(w http.ResponseWriter, r *http.Request) {
 			respond(w, nil, err)
 			return
 		}
-		if e := s.refreshBlob(s.blob(ref)); e != nil {
+		if e := s.refreshBlob(s.blob(ref), r.Context()); e != nil {
 			http.Error(w, "storage freshness unavailable", 503)
 			return
 		}
@@ -1774,6 +1783,7 @@ func (c Client) uploadFileAttempt(ctx context.Context, f io.ReadSeeker, ref File
 			return err
 		}
 		next, e := strconv.ParseInt(res.Header.Get("Upload-Offset"), 10, 64)
+		verifiedDigest := res.Header.Get(verifiedUploadHeader)
 		if err = fileResponse(res, 204, c.clock().Now()); err != nil {
 			return err
 		}
@@ -1783,6 +1793,9 @@ func (c Client) uploadFileAttempt(ctx context.Context, f io.ReadSeeker, ref File
 		offset = next
 		confirmed = next
 		if offset == ref.SizeBytes {
+			if streamInput && verifiedDigest == ref.SHA256 {
+				return nil // The final response already verified the stored bytes.
+			}
 			break
 		}
 	}

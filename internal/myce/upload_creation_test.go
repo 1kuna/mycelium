@@ -212,10 +212,10 @@ func TestUploadCreationCancelledFinish(t *testing.T) {
 	q, s := creationStore(t, 8)
 	entered := make(chan struct{})
 	publish := s.publishUpload
-	s.publishUpload = func(hash string, contexts ...context.Context) error {
+	s.publishUpload = func(ctx context.Context, hash, purpose string) error {
 		q.mu.Lock()
 		close(entered)
-		return publish(hash, contexts...)
+		return publish(ctx, hash, purpose)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

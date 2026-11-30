@@ -124,7 +124,7 @@ func TestUploadErrorsEnvelope(t *testing.T) {
 				s.recordUpload = func(string, string, bool, ...context.Context) error { return fail() }
 				status, code = 500, "file_upload_unavailable"
 			case "publication_callback":
-				s.publishUpload = func(string, ...context.Context) error { return fail() }
+				s.publishUpload = func(context.Context, string, string) error { return fail() }
 				status, code = 500, "file_upload_unavailable"
 			case "purpose_interrupted":
 				// All bytes reached the store before the purpose commit
@@ -132,13 +132,13 @@ func TestUploadErrorsEnvelope(t *testing.T) {
 				// incomplete body that should be reported as 408.
 				interrupted, cancel := context.WithCancel(ctx)
 				r = r.WithContext(interrupted)
-				s.recordUpload = func(string, string, bool, ...context.Context) error {
+				s.publishUpload = func(context.Context, string, string) error {
 					cancel()
 					return interrupted.Err()
 				}
 				status, code = 503, "file_upload_unavailable"
 			case "purpose_stopping":
-				s.recordUpload = func(string, string, bool, ...context.Context) error { return queueStopping() }
+				s.publishUpload = func(context.Context, string, string) error { return queueStopping() }
 				status, code = 503, "queue_stopping"
 			}
 			w := httptest.NewRecorder()

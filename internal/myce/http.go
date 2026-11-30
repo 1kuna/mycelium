@@ -593,6 +593,12 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 		if !decode(w, r, &c) {
 			return
 		}
+		if s := spanFrom(r.Context()); s != nil {
+			s.mu.Lock()
+			s.completion = Execution{ID: safeLogID(c.ID), Attempt: c.Attempt}
+			s.releaseOnly = c.ReleaseOnly
+			s.mu.Unlock()
+		}
 		if c.PayloadDiskPressure == nil {
 			c.PayloadDiskPressure = decodePayloadDiskPressure(r.Header.Get(payloadDiskPressureHeader))
 		}

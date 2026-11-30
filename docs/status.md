@@ -226,9 +226,14 @@ worker can leave earlier phases unobserved. Older workers can provide
 queue-only timings. The queue's `file_upload` log includes body read, file
 write, streaming hash, fsync, input claim and observed mutex intervals for
 upload requests. `data_fsync_ms` breaks out the upload data barrier from
-`fsync_ms`. `upload_verify_ms` measures a fallback read of the upload and
+`fsync_ms`, which also includes the published blob refresh and directory
+barriers. `upload_verify_ms` measures a fallback read of the upload and
 `publication_commit_ms` covers custody and publication bookkeeping, including
 any queue lock waits during that phase.
+Slow completion logs include the job, attempt and `release_only` flag. Join
+their writer turn to `persist_sync_commit_ms` for the durable commit time.
+For asynchronous NAS delivery, `delivery.pending_at` and
+`delivery.verified_at` bound delivery after queue acceptance.
 
 ### Maintenance holds
 
