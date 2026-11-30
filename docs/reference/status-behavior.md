@@ -64,6 +64,10 @@ coverage finding. Pressure (`high`/`max`) alone does not prove an OOM stop.
   with its hardware and free memory. It says `available for work` when it can
   take jobs; otherwise it says why not, for example that its owner is using it,
   it is on battery, an operator disabled it, or it is offline.
+  On the installed Linux queue host, the row also shows measured control-plane
+  CPU use when positive. In compact JSON this is `hyphas[].control_plane_cpu_cores`.
+  `cpu_cores` and `free_cpu_cores` are the resulting admission allowance and
+  unreserved room.
 - **Jobs:** each job line shows a short ID, its name, `[project/class]`, its
   state and the machine that ran it (`hypha=`). The main states are `queued`,
   `running`, `stopping`, `succeeded`, `failed`, `cancelled` and `paused`. A

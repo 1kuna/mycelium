@@ -46,19 +46,20 @@ type CompactLocal struct {
 	Host  string `json:"host,omitempty"`
 }
 type CompactHypha struct {
-	AwakeAssertion    *bool               `json:"awake_assertion,omitempty"`
-	MemoryShadow      *MemoryShadowReport `json:"memory_shadow,omitempty"`
-	ModelConfigHash   string              `json:"model_config_hash,omitempty"`
-	MemoryContainment *MemoryContainment  `json:"memory_containment,omitempty"`
-	FleetProofIssue   FleetProofIssue     `json:"fleet_proof_issue,omitempty"`
-	ID                string              `json:"id"`
-	GPU               string              `json:"gpu"`
-	FreeMemoryGB      float64             `json:"free_memory_gb"`
-	Availability      string              `json:"availability"`
-	HostRAMGB         *float64            `json:"host_ram_for_admission_gb,omitempty"`
-	FreeCPU           *int                `json:"free_cpu_cores,omitempty"`
-	CPU               *int                `json:"cpu_cores,omitempty"`
-	Running           int                 `json:"running,omitempty"`
+	AwakeAssertion       *bool               `json:"awake_assertion,omitempty"`
+	MemoryShadow         *MemoryShadowReport `json:"memory_shadow,omitempty"`
+	ModelConfigHash      string              `json:"model_config_hash,omitempty"`
+	MemoryContainment    *MemoryContainment  `json:"memory_containment,omitempty"`
+	FleetProofIssue      FleetProofIssue     `json:"fleet_proof_issue,omitempty"`
+	ID                   string              `json:"id"`
+	GPU                  string              `json:"gpu"`
+	FreeMemoryGB         float64             `json:"free_memory_gb"`
+	Availability         string              `json:"availability"`
+	HostRAMGB            *float64            `json:"host_ram_for_admission_gb,omitempty"`
+	FreeCPU              *int                `json:"free_cpu_cores,omitempty"`
+	CPU                  *int                `json:"cpu_cores,omitempty"`
+	ControlPlaneCPUCores float64             `json:"control_plane_cpu_cores,omitempty"`
+	Running              int                 `json:"running,omitempty"`
 	// Release is set only when it differs from the queue's, or is "unknown".
 	Release            string              `json:"release,omitempty"`
 	Preparing          []string            `json:"preparing,omitempty"`
@@ -170,6 +171,7 @@ func NewCompactStatus(s Snapshot) CompactStatus {
 			free, total := m.FreeCPUCores, m.EffectiveCPUCores
 			h.FreeCPU, h.CPU = &free, &total
 		}
+		h.ControlPlaneCPUCores = m.ControlPlaneCPUCores
 		if m.Release == nil {
 			h.Release = "unknown"
 		} else if s.QueueRelease.Version != "" && m.Release.Version != s.QueueRelease.Version {
@@ -327,6 +329,9 @@ func (c CompactStatus) Lines(full bool) []string {
 		}
 		if h.CPU != nil {
 			line += fmt.Sprintf("; CPU %d/%d cores free", *h.FreeCPU, *h.CPU)
+		}
+		if h.ControlPlaneCPUCores > 0 {
+			line += fmt.Sprintf("; control plane uses %.2f CPU cores", h.ControlPlaneCPUCores)
 		}
 		if h.Running > 0 {
 			line += fmt.Sprintf("; running %d", h.Running)

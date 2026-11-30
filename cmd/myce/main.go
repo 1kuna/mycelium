@@ -1493,6 +1493,9 @@ func printStatusDetail(s myce.Snapshot, full, detail bool) {
 		if m.CapabilityProfile != nil {
 			state += fmt.Sprintf("; CPU %d/%d cores unreserved (owner reserve %d; utilization unknown)", m.FreeCPUCores, m.EffectiveCPUCores, m.CPUReserveCores)
 		}
+		if m.ControlPlaneCPUCores > 0 {
+			state += fmt.Sprintf("; control plane uses %.2f CPU cores", m.ControlPlaneCPUCores)
+		}
 		if m.CPUCapacityReason != "" {
 			state += "; " + m.CPUCapacityReason
 		}

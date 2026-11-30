@@ -35,6 +35,7 @@ func TestCompactStatusIsSmallAndKeepsWhatMatters(t *testing.T) {
 		m := &myce.Machine{ID: id, GPU: "cuda", FreeMemoryGB: 30, Release: &release, HostMemoryMeasured: true, FreeHostMemoryGB: 8}
 		if i == 0 {
 			m.ModelConfigHash = "fixture-model-catalog-hash"
+			m.ControlPlaneCPUCores = 1.25
 			m.MemoryContainment = &myce.MemoryContainment{State: "unavailable", Reason: "worker unit is outside the configured slice", Next: "migrate the worker unit into the configured slice; see #1771"}
 		}
 		if i == 4 {
@@ -67,7 +68,7 @@ func TestCompactStatusIsSmallAndKeepsWhatMatters(t *testing.T) {
 		"health notifier is not configured; 22415 alert openings or closings have no delivery acknowledgement",
 		"host gpu-b: degraded",
 		`hold host=mac-c: components are excluded from placement (set by operator; reason="storage faults"); next: myce exclude remove host=mac-c when the components should run work`,
-		"hypha gpu-a: cuda, 30.0 GiB free, hardware capability profile unavailable; host RAM 8.0 GiB for admission; running 3",
+		"hypha gpu-a: cuda, 30.0 GiB free, hardware capability profile unavailable; host RAM 8.0 GiB for admission; control plane uses 1.25 CPU cores; running 3",
 		"memory_containment: unavailable (worker unit is outside the configured slice); next: migrate the worker unit into the configured slice; see #1771",
 		"hypha mac-c: cuda, 30.0 GiB free, disabled by operator; host RAM 8.0 GiB for admission; release v3.1.0-test.1",
 		"run00000 train [a/experiment] running · attempt 1 on gpu-a running for 29m0s; submission_key=\"train-0\"\n",
@@ -111,7 +112,7 @@ func TestCompactStatusIsSmallAndKeepsWhatMatters(t *testing.T) {
 		t.Fatal(err)
 	}
 	if len(data) > 10<<10 || len(view.Jobs) != 5 || len(view.Hyphas) != 5 || len(view.Alerts) != 3 || view.Counts["paused"] != 62 ||
-		view.Hyphas[0].ModelConfigHash != "fixture-model-catalog-hash" || view.Jobs[0].SubmissionKey != "train-0" ||
+		view.Hyphas[0].ModelConfigHash != "fixture-model-catalog-hash" || view.Hyphas[0].ControlPlaneCPUCores != 1.25 || view.Jobs[0].SubmissionKey != "train-0" ||
 		len(view.Paused) != 2 || len(view.Paused[0].IDs) != 55 || view.Paused[0].IDs[0] != "pause000-full-id" || view.Jobs[3].ID != "wait0000-full-id" || view.Jobs[3].Since == nil ||
 		!strings.Contains(view.Paused[1].Reason, strings.Repeat("x", 300)) || view.Paused[0].Next != "myce resume JOB_ID when it should run" || view.Paused[1].Next != view.Paused[0].Next || strings.Contains(string(data), `"spec"`) || strings.Contains(string(data), "capability_profile") {
 		t.Fatalf("compact JSON (%d bytes): %s", len(data), data)

@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func writeControlCPUCounter(t *testing.T, path string, usecs uint64) {
@@ -15,6 +16,64 @@ func writeControlCPUCounter(t *testing.T, path string, usecs uint64) {
 	}
 	if err := os.WriteFile(filepath.Join(path, "cpu.stat"), fmt.Appendf(nil, "usage_usec %d\n", usecs), 0600); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestControlCPUReserveAfterDelayedTick(t *testing.T) {
+	t.Parallel()
+	q, clock, m, s := cpuDemandFixture(t)
+	q.diskHost = m.HostID
+	root := t.TempDir()
+	queue := filepath.Join(root, "app.slice", "myce-queue.service")
+	writeControlCPUCounter(t, queue, 0)
+	q.controlCPUSampler = &controlCPUSampler{read: func() (map[string]controlCPUCounter, error) {
+		return readControlCPUCounters(root, queue)
+	}}
+	if err := q.Tick(); err != nil {
+		t.Fatal(err)
+	}
+	if host := q.s.Machines[m.ID]; host.EffectiveCPUCores != 4 {
+		t.Fatalf("single counter read changed the configured capacity: %d", host.EffectiveCPUCores)
+	}
+
+	clock.Advance(2 * controlCPUWindow)
+	writeControlCPUCounter(t, queue, 25_000_000) // 1.25 cores over the delayed interval.
+	if err := q.Tick(); err != nil {
+		t.Fatal(err)
+	}
+	var running []*Job
+	for range 2 {
+		running = append(running, startCPUDemand(t, q, m, s, running...))
+	}
+	waiting := submit(t, q, s)
+	if got := assignedJob(machineCheck(t, q, m, running...)); got != nil {
+		t.Fatalf("admitted %s with two payload cores already charged and 1.25 control cores in use", got.ID)
+	}
+	requireState(t, q, waiting.ID, "queued")
+	status, err := q.statusSnapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if host := status.Machines[0]; host.ControlPlaneCPUCores != 1.25 || host.EffectiveCPUCores != 2 || host.CPUInUseCores != 2 || host.FreeCPUCores != 0 {
+		t.Fatalf("status after the delayed tick: control=%g, admitted=%d, charged=%d, free=%d", host.ControlPlaneCPUCores, host.EffectiveCPUCores, host.CPUInUseCores, host.FreeCPUCores)
+	}
+
+	if err := os.Remove(filepath.Join(queue, "cpu.stat")); err != nil {
+		t.Fatal(err)
+	}
+	clock.Advance(time.Second)
+	if err := q.Tick(); err != nil {
+		t.Fatal(err)
+	}
+	if got := assignedJob(machineCheck(t, q, m, running...)); got != nil {
+		t.Fatalf("a missing read discarded fresh control CPU evidence: %s", got.ID)
+	}
+	clock.Advance(controlCPUWindow)
+	if err := q.Tick(); err != nil {
+		t.Fatal(err)
+	}
+	if got := assignedJob(machineCheck(t, q, m, running...)); got == nil || got.ID != waiting.ID {
+		t.Fatalf("expired control CPU evidence did not restore admission of %s: %+v", waiting.ID, got)
 	}
 }
 
