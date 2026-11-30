@@ -1407,7 +1407,12 @@ func (w Worker) runAttempts(stop context.Context, stopLocally context.CancelFunc
 				}
 				m.ModelConfigHash = modelConfigHash(w.ModelConfig)
 			}
-			m.Capabilities = append(slices.Clone(w.Machine.Capabilities), "logs_none", "shared_inputs_v1", "extension_shared_inputs_v1", "nas_inspection_v1", scarceHostYieldCapability, localFirstProtocol, localFilesProtocol, saveAndExitCapability, checkpointMigrationCapability)
+			m.Capabilities = append(slices.Clone(w.Machine.Capabilities), "logs_none", "shared_inputs_v1", "extension_shared_inputs_v1", "nas_inspection_v1", scarceHostYieldCapability, localFirstProtocol, localFilesProtocol, saveAndExitCapability)
+			// A substituted legacy checkpoint preparer cannot convert and
+			// publish a generation through the migration protocol.
+			if w.checkpointPrepare == nil {
+				m.Capabilities = append(m.Capabilities, checkpointMigrationCapability)
+			}
 			if runtime.GOOS == "darwin" || runtime.GOOS == "linux" {
 				m.Capabilities = append(m.Capabilities, ownerFreezeCapability)
 			}
