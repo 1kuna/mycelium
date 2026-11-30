@@ -458,19 +458,20 @@ func setAttemptOOMScore(fs memoryFS, pid, score int) error {
 	// Read our own process, never a previously demoted payload: its privileged
 	// inherited minimum can exceed zero. Promotion may return to that value,
 	// but an unprivileged launcher cannot lower a child below it.
-	if score == 0 {
-		b, err := fs.ReadFile("/proc/self/oom_score_adj")
-		if err != nil {
-			return failure(err)
-		}
-		score, err = strconv.Atoi(strings.TrimSpace(string(b)))
-		if err != nil || score < -1000 || score > 1000 {
-			return failure(errors.New("inherited OOM priority unavailable"))
-		}
+	b, err := fs.ReadFile("/proc/self/oom_score_adj")
+	if err != nil {
+		return failure(err)
+	}
+	minimum, err := strconv.Atoi(strings.TrimSpace(string(b)))
+	if err != nil || minimum < -1000 || minimum > 1000 {
+		return failure(errors.New("inherited OOM priority unavailable"))
+	}
+	if score == 0 || score < minimum {
+		score = minimum
 	}
 	path := filepath.Join("/proc", strconv.Itoa(pid), "oom_score_adj")
 	value := strconv.Itoa(score)
-	b, err := fs.ReadFile(path)
+	b, err = fs.ReadFile(path)
 	if err != nil {
 		return failure(err)
 	}
