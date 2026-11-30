@@ -149,8 +149,16 @@ for i in "${!entries[@]}"; do
       fi
       ;;
     126) state=detached ;;
-    2|125) state='infrastructure failure' ;;
-    64|65|69|74|75|78) state="submission refused (exit $code)" ;;
+    125) state='infrastructure failure' ;;
+    2|64|65|69|74|75|78)
+      if [[ -n $job ]]; then
+        state="failed (exit $code)"
+      elif [[ $code == 2 ]]; then
+        state='infrastructure failure'
+      else
+        state="submission refused (exit $code)"
+      fi
+      ;;
     *) state="failed (exit $code)" ;;
   esac
   [[ $code == 0 ]] || failed=1

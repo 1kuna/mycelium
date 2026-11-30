@@ -103,10 +103,11 @@ esac
 test "$1" = run && test "$2" = --entry && test "$4" = --key && test "$6" = --out
 entry=$3 key=$5
 echo "$entry $key" >> "$TMPDIR/calls"
+[[ $entry != refused ]] || exit 78
 printf 'job-%s submitted: project sample, key %s\n' "$entry" "$key" >&2
 echo private-payload-log
 case $entry in
-  failure) exit 9 ;;
+  failure) exit 2 ;;
   interrupted)
     trap 'touch "$TMPDIR/interrupted"; exit 126' TERM
     touch "$TMPDIR/ready"
@@ -125,15 +126,16 @@ esac
             self.assertEqual(result.returncode, 64, result)
             self.assertIn(message, result.stderr)
             self.assertFalse((self.scratch / "calls").exists())
-        result = self.call(self.command("source-only", "source", "failure"), self.shallow)
+        result = self.call(self.command("source-only", "source", "failure", "refused"), self.shallow)
         self.assertEqual(result.returncode, 1, result)
         self.assertIn(f"{self.sha} source: succeeded; job job-source", result.stdout)
-        self.assertIn(f"{self.sha} failure: failed (exit 9); job job-failure", result.stdout)
+        self.assertIn(f"{self.sha} failure: failed (exit 2); job job-failure", result.stdout)
+        self.assertIn(f"{self.sha} refused: submission refused (exit 78); job none", result.stdout)
         self.assertNotIn("private-payload-log", result.stdout + result.stderr)
         self.assertEqual(self.summary.read_text(), result.stdout)
         self.assertCountEqual((self.scratch / "calls").read_text().splitlines(),
                               [f"{entry} main-ci:{self.sha}:{entry}:50:1"
-                               for entry in ("source", "failure")])
+                               for entry in ("source", "failure", "refused")])
 
     def test_stop_and_cancel_exact_key(self):
         self.install_stub()

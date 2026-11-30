@@ -375,7 +375,7 @@ shows the command's exit code, `failed (exit N)`.
 A submission refusal or outage is an **infrastructure failure**, distinct from a
 submitted suite reporting `failed`. Its platform row says `submission refused (exit N)`, or
 `infrastructure failure` for exit 125 (wait, download or cancel failure after
-acceptance) and exit 2 (an installed CLI without `--out`): that platform has no
+acceptance) and exit 2 without a receipt (for example, a CLI without `--out`): that platform has no
 verified suite result. A successful exit without a matching submission receipt is also an
 infrastructure failure. Submission may have been accepted despite
 a lost reply. Resolve the infrastructure problem privately, then
