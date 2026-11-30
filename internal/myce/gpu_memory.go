@@ -55,10 +55,10 @@ func newMemorySource(platform string, budget, reserve float64, mode, goos string
 	}
 	fixed := mode == "fixed" || backend.simulated || (backend.fixedMemoryDefault && mode != "unified")
 	if fixed && budget <= 0 && !backend.simulated {
-		return nil, fmt.Errorf("fixed memory source requires a positive --memory-gb budget")
+		return nil, fmt.Errorf("fixed memory source requires a positive memory budget")
 	}
 	if (fixed || budget > 0) && reserve > budget {
-		return nil, fmt.Errorf("--reserve-memory-gb exceeds the configured --memory-gb budget")
+		return nil, fmt.Errorf("the owner GPU memory reserve exceeds the configured GPU memory budget")
 	}
 	if !fixed && command == nil {
 		return nil, fmt.Errorf("live memory source requires a command runner")
@@ -88,7 +88,7 @@ func newMemorySource(platform string, budget, reserve float64, mode, goos string
 				var err error
 				available, err = hostAvailableMemory(probeCtx, goos, readFile, command)
 				if err != nil {
-					return 0, fmt.Errorf("unified memory unavailable: %w; refusing work (explicit --memory-mode fixed --memory-gb can configure an operator budget)", err)
+					return 0, fmt.Errorf("unified memory unavailable: %w; repair the host probe before admitting work", err)
 				}
 			}
 			if !unified && len(observedFree) != 0 {

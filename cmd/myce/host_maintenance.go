@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -19,7 +20,7 @@ func hostMaintenanceCommand(ctx context.Context, args []string, out io.Writer) e
 		return hostDeviceCommand(ctx, args[1:], out)
 	}
 	if len(args) == 0 {
-		return errors.New("usage: myce host device disable|enable HOST DEVICE | myce host drain|disable|resume|status|budget|rebase-memory|placement|profile|role|clear-isolation HOST [--config PATH] [--last-resort=true|false] [--role node|services|interactive] [--stop] [--reason TEXT] [--expected-return RFC3339] [--memory-budget-gb GiB] [--wait] [--timeout DURATION]")
+		return errors.New("usage: myce host install worker [flags] | myce host device disable|enable HOST DEVICE | myce host drain|disable|resume|status|budget|rebase-memory|placement|profile|role|clear-isolation HOST [--config PATH] [--last-resort=true|false] [--role node|services|interactive] [--stop] [--reason TEXT] [--expected-return RFC3339] [--memory-budget-gb GiB] [--wait] [--timeout DURATION]")
 	}
 	action := args[0]
 	f := flag.NewFlagSet("host "+action, flag.ContinueOnError)
@@ -37,51 +38,41 @@ func hostMaintenanceCommand(ctx context.Context, args []string, out io.Writer) e
 	reserve := f.Float64("interactive-reserve-gb", 0, "measured additional interactive RAM reserve; required with --shared=true")
 	lastResort := f.Bool("last-resort", false, "prefer ordinary admissible hosts before this host; use --last-resort=false to clear")
 	role := f.String("role", "", "host role (role action): node (on-demand, default), services (always-on services host) or interactive")
-	var flags, hosts []string
-	for i := 1; i < len(args); i++ {
-		arg := args[i]
-		if strings.HasPrefix(arg, "-") {
-			flags = append(flags, arg)
-			key := strings.TrimLeft(arg, "-")
-			switch key {
-			case "interactive-reserve-gb", "config", "joining-file", "queue", "token", "timeout", "memory-budget-gb", "cpu-budget-cores", "role", "reason", "expected-return":
-				if i+1 >= len(args) {
-					break
-				}
-				i++
-				flags = append(flags, args[i])
-			}
-		} else {
-			hosts = append(hosts, arg)
-		}
-	}
-	if err := f.Parse(flags); err != nil {
-		return err
-	}
-	if len(hosts) != 1 || f.NArg() != 0 {
-		return errors.New("exactly one physical HOST is required")
-	}
+	var options []string
 	switch action {
-	case "drain", "disable", "resume", "status", "budget", "rebase-memory", "placement", "profile", "role", "clear-isolation":
+	case "drain", "disable":
+		options = []string{"reason", "expected-return", "wait", "timeout"}
+		if action == "disable" {
+			options = append(options, "stop")
+		}
+	case "status":
+		options = []string{"wait", "timeout"}
+	case "budget":
+		options = []string{"cpu-budget-cores", "memory-budget-gb", "memory-budget-measured", "dry-run"}
+	case "placement":
+		options = []string{"last-resort"}
+	case "profile":
+		options = []string{"shared", "interactive-reserve-gb"}
+	case "role":
+		options = []string{"role"}
+	case "resume", "rebase-memory", "clear-isolation":
 	default:
 		return errors.New("unknown queue host action")
 	}
-	if *stop && action != "disable" {
-		return errors.New("--stop requires disable")
+	options = append(options, "config", "joining-file", "queue", "token")
+	f = filteredFlags(f, func(name string) bool { return slices.Contains(options, name) })
+	if err := parseJobFlags(f, args[1:]); err != nil {
+		return err
+	}
+	if f.NArg() != 1 {
+		return errors.New("exactly one physical HOST is required")
 	}
 	if *timeout <= 0 {
 		return errors.New("timeout must be positive")
 	}
-	if *wait && action != "drain" && action != "disable" && action != "status" {
-		return errors.New("--wait requires drain, disable or status")
-	}
 	request := myce.HostMaintenanceRequest{Action: action, Stop: *stop, Reason: *reason}
-	var maintenanceMetadata bool
 	sharedSet, reserveSet := false, false
 	f.Visit(func(v *flag.Flag) {
-		if v.Name == "reason" || v.Name == "expected-return" {
-			maintenanceMetadata = true
-		}
 		if v.Name == "shared" {
 			sharedSet = true
 		}
@@ -104,9 +95,6 @@ func hostMaintenanceCommand(ctx context.Context, args []string, out io.Writer) e
 			request.Role = role
 		}
 	})
-	if maintenanceMetadata && action != "drain" && action != "disable" {
-		return errors.New("--reason and --expected-return require drain or disable")
-	}
 	if *expectedReturn != "" {
 		expected, err := time.Parse(time.RFC3339, *expectedReturn)
 		if err != nil {
@@ -114,8 +102,8 @@ func hostMaintenanceCommand(ctx context.Context, args []string, out io.Writer) e
 		}
 		request.ExpectedReturn = &expected
 	}
-	if (action == "role") != (request.Role != nil) {
-		return errors.New("role requires --role node|services|interactive, and --role requires role")
+	if action == "role" && request.Role == nil {
+		return errors.New("role requires --role node|services|interactive")
 	}
 	if action == "profile" {
 		if !sharedSet || *shared && (!reserveSet || *reserve <= 0) || !*shared && reserveSet {
@@ -125,20 +113,9 @@ func hostMaintenanceCommand(ctx context.Context, args []string, out io.Writer) e
 		if *shared {
 			request.SharedHost.InteractiveReserveGB = *reserve
 		}
-	} else if sharedSet || reserveSet {
-		return errors.New("--shared and --interactive-reserve-gb require profile")
 	}
 	if action == "placement" && request.LastResort == nil {
 		return errors.New("placement requires --last-resort=true|false")
-	}
-	if request.LastResort != nil && action != "placement" {
-		return errors.New("--last-resort requires placement")
-	}
-	if action == "status" && (request.MemoryBudgetGB != nil || request.MemoryBudgetMeasured != nil || request.CPUBudgetCores != nil) {
-		return errors.New("status cannot change host policy")
-	}
-	if action == "rebase-memory" && (request.MemoryBudgetGB != nil || request.MemoryBudgetMeasured != nil || request.CPUBudgetCores != nil) {
-		return errors.New("rebase-memory cannot be combined with policy edits")
 	}
 	if *dryRun && (action != "budget" || request.MemoryBudgetGB != nil || request.MemoryBudgetMeasured != nil || request.CPUBudgetCores != nil) {
 		return errors.New("--dry-run requires budget without explicit policy changes")
@@ -157,7 +134,7 @@ func hostMaintenanceCommand(ctx context.Context, args []string, out io.Writer) e
 	if c.HTTP != nil {
 		defer c.HTTP.CloseIdleConnections()
 	}
-	path := "/api/hosts/" + url.PathEscape(hosts[0]) + "/maintenance"
+	path := "/api/hosts/" + url.PathEscape(f.Arg(0)) + "/maintenance"
 	var status myce.HostMaintenanceStatus
 	method := "POST"
 	var input any = request
@@ -179,7 +156,7 @@ func hostMaintenanceCommand(ctx context.Context, args []string, out io.Writer) e
 		return json.NewEncoder(out).Encode(suggestion)
 	}
 	if *wait {
-		status, err = waitHostMaintenance(ctx, c, hosts[0], *timeout, myce.RealClock{}, waitPause)
+		status, err = waitHostMaintenance(ctx, c, f.Arg(0), *timeout, myce.RealClock{}, waitPause)
 	}
 	if action == "status" && !*wait && !status.Healthy {
 		err = hostStatusError(status)

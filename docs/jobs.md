@@ -522,15 +522,8 @@ Flags belong before the positional argument except that `logs ID --follow`,
 | `join --name` | Hostname | Unique stable worker name |
 | `join --host-id` | OS hostname | Physical host identity; every per-card worker on the same machine must use the same stable value |
 | `host placement HOST --last-resort=true\|false` | `false` | Queue-owned placement policy; ordinary admissible hosts first, unchanged MY-18 order within each group, immediate fallback without waiting or reservation; may change while enabled. For model calls, a ready or loading engine on a last-resort host beats a cold ordinary host (readiness before value). |
-| `join/install worker --host-memory-budget-gb` | `0` | initial queue allowance input; subsequent changes use `host budget HOST` while drained/disabled |
-| `join/install worker --memory-ceiling-slack-gb` | `0.125` | Extra GiB per declared ceiling; included in host admission |
-| `join/install worker --memory-swap-max-bytes` | `0` | Swap allowance per native attempt |
-| `join --reserve-host-memory-gb` | `4` | RAM withheld from observed available memory; configure OS/other-workload headroom; unified uses the larger host/GPU reserve once |
 | `join --device` | Sole detected CUDA card / platform default | One physical card per worker; CUDA resolves to a stable UUID for inventory/execution; select explicitly on multi-GPU hosts |
 | `join --gpu` | Auto-detected | Override with `cuda`, `xpu`, `metal`, or `fake`; same detection as `install worker` |
-| `join --memory-gb` | Detected budget; `0` with explicit `--gpu` | Positive budget required for fixed/XPU; fake permits zero; live CUDA/Metal optional positive cap before reserve |
-| `join --memory-mode` | Detected mode; `auto` with explicit `--gpu` | `auto`: CUDA marker detection, Metal unified; `unified`: OS probe; `dedicated`: numeric CUDA; `fixed`: explicit positive budget without probes |
-| `join --reserve-memory-gb` | Detected reserve; `0` with explicit `--gpu` | GiB withheld from live dedicated/unified memory or fixed budget; suggested reserve for a large unified-memory CUDA worker: 16 |
 | `join --heartbeat` | `1s` | Worker check-in interval |
 | `join --checkpoint-root` | `MYCE_CHECKPOINT_ROOT`, otherwise queue-provided root | Local mount of the same shared NAS root; may differ from queue path |
 | `join --state-dir` | Per-queue/per-machine user cache directory | Durable local spool; explicitly set for services |
@@ -550,7 +543,7 @@ Flags belong before the positional argument except that `logs ID --follow`,
 | `wait ID [ID...] --timeout DURATION` | Unlimited | Wait for every final state; timeout never cancels jobs |
 | `logs ID --follow` | `false` | Follow until terminal and drain final logs |
 | `dev --workers` | `2` | Fake workers, real command runner |
-| `dev --memory-gb` | `64` | Per-worker fake budget |
+| `dev --fake-memory-gb` | `64` | Per-worker fake budget |
 | `dev --gpu` | `fake` | Simulated platform; does not detect hardware |
 
 Host policy status: `host status HOST` returns `policy.last_resort` (boolean).
@@ -794,8 +787,9 @@ or invokes service managers. Use `--environment-config FILE` and `--model-config
 FILE` for shared catalogs. `--root DIR` changes the local installation root.
 Installer defaults are `~/.local/share/mycelium/ROLE` (binary/config/state) and
 macOS `local.mycelium.ROLE` labels; these differ from the manual deploy templates.
-GPU/memory overrides are explicit (`--gpu`, `--memory-mode`, `--memory-gb`,
-`--reserve-memory-gb`); no unknown GPU or memory is silently accepted.
+GPU selection can be overridden with `--gpu`. Capacity comes from hardware
+detection and live measurements. See [host capacity](reference/host-capacity.md)
+for operator policy and owner reserves.
 
 `myce doctor [--config FILE]` checks GPU visibility, a writable NFS/SMB NAS mount,
 authenticated queue access, uv, Linux user lingering, and at least 1 GiB local

@@ -173,8 +173,11 @@ valid live RAM telemetry.
 All per-card workers on one physical machine must share a stable `join
 --host-id` (default hostname); use unique host IDs across different machines.
 Linux uses `MemAvailable`; macOS uses free plus inactive pages from `vm_stat`.
-`--reserve-host-memory-gb` (default 0) withholds extra OS/other-workload headroom;
-on unified memory the larger of it and `--reserve-memory-gb` applies once.
+The CUDA node's owner RAM reserve is maintained under MY-48. An operator can
+set it with `myce host install worker --config WORKER_CONFIG --reserve-host-memory-gb 4`.
+The same command supports `--reserve-memory-gb` to adjust an installed GPU's
+owner reserve, including an explicit zero. Add `--dry-run` to preview either
+change. Unified memory applies the larger host/GPU reserve once.
 The queue uses its durable host memory policy, within every worker's acknowledged
 allowance, and subtracts every outstanding charge (below), including loading models
 and stopping/draining work. A slower/stale sibling
@@ -215,7 +218,7 @@ their GPU portion against that pool when placing a RAM-requesting neighbor.
 GPU admission remains a cap; passing both checks does not charge a second
 GPU allocation. The OS reserve is the larger GPU/host reserve, applied once
 to the shared allowance. Auto CUDA detects unsupported NVIDIA memory fields;
-explicit `--memory-mode unified` and Metal always use this rule.
+Metal always uses this rule.
 
 Linux cgroup v2 workers installed as systemd user services enforce declared
 ceilings. The generated and manual worker units use `Delegate=memory cpu` and retain
@@ -230,49 +233,38 @@ No attempt is moved into a separate systemd scope. Ordinary service stop contain
 the worker and every attempt child. Queue maintenance waits for exact cleanup,
 including child cgroups; an elapsed stop deadline cannot release memory.
 
-`join` and `install worker` accept:
+Dedicated hosts default to live RAM. On a drained host,
+`myce host budget HOST --memory-budget-gb GiB` sets a manual cap and
+`--memory-budget-gb 0` clears it. Use `--memory-budget-measured=true` only for a
+configured shared host with a positive fallback. The shared host keeps its
+small RAM and CPU slices and owner-pressure backoff.
 
-- `--host-memory-budget-gb` sets an explicit initial cap on a newly
-  registered host. It defaults to zero. Later reports follow queue policy.
-  On a drained dedicated host, `myce host budget HOST --memory-budget-gb GiB`
-  sets a manual cap and `--memory-budget-gb 0` clears it. Use
-  `--memory-budget-measured=true` only for a configured shared host with a
-  positive fallback. The shared host keeps its small RAM and CPU slices and
-  owner-pressure backoff.
+Dedicated hosts admit against current physical availability (MY-63).
+The worker's availability already accounts for resident programs and
+unreclaimable OS pages. Mycelium keeps the largest of the explicit reserve,
+measured idle burst and qualified RAM stop-reaction margin. The dedicated
+unified CUDA host keeps its explicit 4 GiB owner reserve. The idle burst is
+the qualified seven-day idle maximum above typical use. The default `node`
+role uses idle p50. The `services` role uses idle p95. The `interactive`
+role comes from the shared-host profile.
 
-  Dedicated hosts admit against current physical availability (MY-63).
-  The worker's availability already accounts for resident programs and
-  unreclaimable OS pages. Mycelium keeps the largest of the explicit reserve,
-  measured idle burst and qualified RAM stop-reaction margin. The dedicated
-  unified CUDA host keeps its explicit 4 GiB owner reserve. The idle burst is
-  the qualified seven-day idle maximum above typical use. The default `node`
-  role uses idle p50. The `services` role uses idle p95. The `interactive`
-  role comes from the shared-host profile.
+The live ledger deducts pending growth from Mycelium work and the owners'
+forecast increase. The measured footprint of current work and owners is
+already reflected in physical availability. Check `host_memory` in machine
+status for the operands and signed result. A manual cap is labelled
+`manual_override`. Legacy caps on dedicated hosts migrate to live policy
+at queue startup, with a log entry for each migrated host. Admission
+continues to respect an older worker's cap until its check-in acknowledges
+the new policy. Status labels that temporary constraint
+`worker_acknowledgement`.
 
-  The live ledger deducts pending growth from Mycelium work and the owners'
-  forecast increase. The measured footprint of current work and owners is
-  already reflected in physical availability. Check `host_memory` in machine
-  status for the operands and signed result. A manual cap is labelled
-  `manual_override`. Legacy caps on dedicated hosts migrate to live policy
-  at queue startup, with a log entry for each migrated host. Admission
-  continues to respect an older worker's cap until its check-in acknowledges
-  the new policy. Status labels that temporary constraint
-  `worker_acknowledgement`.
-
-  Idle measurements come from `external_memory.quiescent_v1`. The worker must
-  report no local attempts (including cleanup), models or preparation, and the
-  queue must reconcile zero whole-host obligations and no live sibling worker.
-  The seven-day maximum uses exact observed values. Percentiles use each
-  histogram bin's minimum, preserving measured bursts through compaction.
-  When qualified history is absent, the live policy still uses the explicit
-  reserve and any qualified stop-reaction margin.
-
-- `--memory-ceiling-slack-gb`: extra memory per declared allocation; default
-  `0.125` GiB (128 MiB). Slack counts against an aggregate cap when configured. Unified
-  machines enforce `memory_gb + host_memory_gb + slack` once; dedicated cards
-  enforce `host_memory_gb + slack`.
-- `--memory-swap-max-bytes`: swap allowance per attempt; default `0`. Swap is
-  separate from the RAM budget; leave it zero for the no-swap envelope.
+Idle measurements come from `external_memory.quiescent_v1`. The worker must
+report no local attempts (including cleanup), models or preparation, and the
+queue must reconcile zero whole-host obligations and no live sibling worker.
+The seven-day maximum uses exact observed values. Percentiles use each
+histogram bin's minimum, preserving measured bursts through compaction.
+When qualified history is absent, the live policy still uses the explicit
+reserve and any qualified stop-reaction margin.
 
 The kernel can OOM-kill an undersized attempt. The worker reads
 `memory.events oom_kill` and reports `exceeded its <actual limit> GiB memory
@@ -337,12 +329,8 @@ a detected GPU with incomplete/ambiguous capacity still needs an explicit fix.
 The CPU target reports logical CPUs and measured system RAM, with no fabricated
 accelerator. `myce dev --gpu cpu --workers 1` exercises the real API/runner.
 
-Set `--reserve-cpu-cores 1` (default) to leave logical cores for the owner.
-`--cpu-budget-cores N` caps the remainder; zero uses detected cores minus
-reserve. These options are also durable install settings. The existing
-`--host-memory-budget-gb` and `--reserve-host-memory-gb` govern RAM.
-
-The queue adopts the initial CPU allowance, then owns it alongside RAM:
+CPU capacity is detected. The queue owns explicit CPU and RAM allowances such
+as the shared workstation's small slice (MY-45, MY-62):
 
 ```sh
 myce host drain HOST --wait

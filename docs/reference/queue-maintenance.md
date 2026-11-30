@@ -45,7 +45,6 @@ Exclusions combine additively with each other, per-device disables and host
 maintenance. Removing one restores only capacity not withheld by another fence.
 Use the CPU/RAM allowances under [CPU capacity and allowances](host-capacity.md#cpu-capacity-and-allowances-r1)
 to reserve a chunk of those resources; there is no new CPU/RAM slicing protocol.
-`--reserve-cpu-cores` and `--reserve-host-memory-gb` provide initial owner reserves;
 `myce host budget HOST --cpu-budget-cores N --memory-budget-gb GiB` durably changes
 the queue's allowances while the host is drained. Resume after the change and
 allow worker views to acknowledge the policy. Zero CPU budget means automatic

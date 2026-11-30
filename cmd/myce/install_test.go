@@ -225,7 +225,7 @@ func TestInstallCLICPUWithoutGPU(t *testing.T) {
 	}{
 		{name: "CPU auto detection", ok: true},
 		{name: "CPU no fake budget", args: []string{"--allow-deviceless"}, ok: true},
-		{name: "CPU test budget", args: []string{"--allow-deviceless", "--memory-gb", "2"}, ok: true},
+		{name: "CPU test budget", args: []string{"--allow-deviceless", "--fake-memory-gb", "2"}, ok: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			home := t.TempDir()
@@ -283,7 +283,7 @@ func TestInstallWorkerDeploymentFlags(t *testing.T) {
 	saved := os.Stdout
 	os.Stdout = out
 	defer func() { os.Stdout = saved; out.Close() }()
-	args := []string{"install", "worker", "--nas", home, "--dry-run", "--name", "fixture-gpu1", "--host-id", "fixture-host", "--device", "1", "--gpu", "xpu", "--reserve-memory-gb", "2", "--reserve-host-memory-gb", "4", "--host-memory-budget-gb", "5", "--memory-swap-max-bytes", "0", "--state-dir", home + "/spool", "--checkpoint-root", home + "/cp", "--model-root", home + "/models", "--environment-root", home + "/envs", "--model-cache", home + "/mc", "--model-cache-bytes", "1111", "--environment-cache", home + "/ec", "--environment-cache-bytes", "2222", "--heartbeat", "2s", "--log-retention", "24h", "--require-mounted-nas=false"}
+	args := []string{"host", "install", "worker", "--nas", home, "--dry-run", "--name", "fixture-gpu1", "--host-id", "fixture-host", "--device", "1", "--gpu", "xpu", "--reserve-memory-gb", "2", "--reserve-host-memory-gb", "4", "--memory-swap-max-bytes", "0", "--state-dir", home + "/spool", "--checkpoint-root", home + "/cp", "--model-root", home + "/models", "--environment-root", home + "/envs", "--model-cache", home + "/mc", "--model-cache-bytes", "1111", "--environment-cache", home + "/ec", "--environment-cache-bytes", "2222", "--heartbeat", "2s", "--log-retention", "24h", "--require-mounted-nas=false"}
 	args = append(args, "--queue", "http://queue.example:7331", "--model-listen", ":7332", "--model-advertise", "http://localhost:7332")
 	probe := integratedPCIFixture(myce.MachineProbe{OS: "linux", Arch: "amd64",
 		CommandEnv: func(_ context.Context, _ map[string]string, name string, _ ...string) ([]byte, error) {
@@ -323,7 +323,7 @@ func TestInstallWorkerDeploymentFlags(t *testing.T) {
 			t.Errorf("dry run missing %q", want)
 		}
 	}
-	for _, want := range []string{"fixture-gpu1", "--host-id", `"fixture-host"`, "myce-worker.service", "--device", `"1"`, "--gpu", `"xpu"`, "--memory-mode", `"fixed"`, "--memory-gb", `"16"`, "--reserve-memory-gb", `"2"`, "--reserve-host-memory-gb", `"4"`, "--host-memory-budget-gb", `"5"`, "--memory-ceiling-slack-gb", `"0"`, "--memory-swap-max-bytes", "--state-dir", home + "/spool", "--checkpoint-root", home + "/cp", "--model-root", home + "/models", "--environment-root", home + "/envs", "--model-cache", home + "/mc", "--model-cache-bytes", "1111", "--environment-cache", home + "/ec", "--environment-cache-bytes", "2222", "--heartbeat", "2s", "--log-retention", "24h0m0s"} {
+	for _, want := range []string{"fixture-gpu1", "--host-id", `"fixture-host"`, "myce-worker.service", "--device", `"1"`, "--gpu", `"xpu"`, "GPU owner reserve: 2 GiB; host RAM owner reserve: 4 GiB", "--memory-swap-max-bytes", "--state-dir", home + "/spool", "--checkpoint-root", home + "/cp", "--model-root", home + "/models", "--environment-root", home + "/envs", "--model-cache", home + "/mc", "--model-cache-bytes", "1111", "--environment-cache", home + "/ec", "--environment-cache-bytes", "2222", "--heartbeat", "2s", "--log-retention", "24h0m0s"} {
 		if !strings.Contains(string(b), want) {
 			t.Errorf("missing %q", want)
 		}
@@ -405,7 +405,7 @@ func TestInstallWorkerModelProxyValidation(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			home := t.TempDir()
-			args := []string{"install", "worker", "--nas", home, "--gpu", "fake", "--memory-mode", "fixed", "--memory-gb", "4", "--dry-run", "--queue", "https://queue.example:7443", tc.flag, tc.value}
+			args := []string{"install", "worker", "--nas", home, "--gpu", "fake", "--fake-memory-gb", "4", "--dry-run", "--queue", "https://queue.example:7443", tc.flag, tc.value}
 			err := setupCommandWithProbe(args, myce.MachineProbe{OS: "linux", Arch: "amd64"}, home)
 			if err == nil || !strings.Contains(err.Error(), tc.wantError) {
 				t.Fatalf("want %q, got %v", tc.wantError, err)
@@ -533,11 +533,11 @@ func TestInstallWorkerOverridesDetectedReserve(t *testing.T) {
 		return []byte("NVIDIA GB10, [N/A]"), nil
 	}}
 	probe = cudaPCIFixture(probe, true)
-	if err := setupCommandWithProbe([]string{"install", "worker", "--nas", home, "--reserve-memory-gb", "24", "--dry-run", "--environment-cache-bytes", "1048576"}, dryInstallProbe(t, home, probe), home); err != nil {
+	if err := setupCommandWithProbe([]string{"host", "install", "worker", "--nas", home, "--reserve-memory-gb", "24", "--dry-run", "--environment-cache-bytes", "1048576"}, dryInstallProbe(t, home, probe), home); err != nil {
 		t.Fatal(err)
 	}
 	b, _ := os.ReadFile(out.Name())
-	if !strings.Contains(string(b), `"--reserve-memory-gb" "24"`) {
+	if !strings.Contains(string(b), "GPU owner reserve: 24 GiB") {
 		t.Fatal("explicit reserve ignored after detection")
 	}
 }
@@ -656,7 +656,7 @@ func TestInstallWithoutPasswdEntry(t *testing.T) {
 			}
 			args := []string{"install", role, "--nas", home, "--dry-run"}
 			if role == "worker" {
-				args = append(args, "--gpu", "fake", "--memory-mode", "fixed", "--memory-gb", "2", "--environment-cache-bytes", "1048576")
+				args = append(args, "--gpu", "fake", "--fake-memory-gb", "2", "--environment-cache-bytes", "1048576")
 			}
 			captureJoiningOutput(t, func() error {
 				return setupCommandWithAccountLookup(args, dryInstallProbe(t, home, myce.MachineProbe{OS: "linux", Arch: "amd64"}), home, lookup)
@@ -719,9 +719,6 @@ func TestInstallQueueSharedAuthorityDryRun(t *testing.T) {
 				return string(b)
 			}
 			plain := []string{"install", "queue", "--nas", home, "--dry-run", "--listen", "0.0.0.0:7331", "--queue", "http://192.0.2.11:7331"}
-			// A queue never reads the model or environment roots, so empty
-			// ones must not trip the NAS containment check (#2141).
-			plain = append(plain, "--model-root=", "--environment-root=")
 			if text := dryRun(plain); strings.Contains(text, "--file-store ") || strings.Contains(text, "--shared-authority") {
 				t.Fatalf("single-queue dry run rendered shared-member settings:\n%s", text)
 			}

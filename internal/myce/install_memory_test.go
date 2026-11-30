@@ -65,8 +65,8 @@ func TestInstallMeasuredHostMemoryPreservesFallback(t *testing.T) {
 	if err := c.ValidateInstall(); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(c.ServiceText(), "--host-memory-budget-measured") {
-		t.Fatal("measured mode lost in service invocation")
+	if strings.Contains(c.ServiceText(), "--host-memory-budget-measured") {
+		t.Fatal("unit still encodes measured mode in argv")
 	}
 	data, err := json.Marshal(c)
 	if err != nil {
