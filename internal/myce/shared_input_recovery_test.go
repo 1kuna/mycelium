@@ -5,10 +5,106 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
 )
+
+func TestSharedInputAdmissionReclaimsVerifiedLegacyEntryAtCacheLimit(t *testing.T) {
+	q, clock := fixture(t)
+	ctx := t.Context()
+	nas, root := t.TempDir(), t.TempDir()
+	const limit, available, required = 8589934592, 145731584, 206477109
+	probe := func(string) (DiskReading, error) {
+		return DiskReading{Volume: "local", TotalBytes: 926 << 30, FreeBytes: 146 << 30}, nil
+	}
+	budget := newWorkerDiskBudget(clock, probe)
+	budget.observeForeign("local", 0, 100<<30)
+	c := &SharedInputCache{
+		cache:  EnvironmentCache{Root: root, Limit: limit, Clock: clock},
+		Client: retentionClient(t, q), diskProbe: probe, legacyRecoveryRoot: func() string { return nas },
+	}
+	ref := sharedFixtureFile(t, nas, "original", strings.Repeat("legacy input", (64<<20)/len("legacy input")))
+	input := SharedInput{NAS: "original", SHA256: ref.SHA256, SizeBytes: ref.SizeBytes}
+	cached, release, err := c.Acquire(ctx, input, nas)
+	if err != nil {
+		t.Fatal(err)
+	}
+	release()
+	s := spec("experiment")
+	j := submit(t, q, s)
+	if err := q.update(func() error {
+		settled := q.touchJob(j.ID)
+		settled.Spec.SharedInputs = map[string]SharedInput{"DATA": input}
+		settled.State, settled.ReleaseConfirmed = "succeeded", true
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	c.budget = budget
+
+	// Model the rest of the occupied allowance as an in-flight reservation.
+	// The cached entry needs real allocated blocks for the eviction check.
+	used, err := c.cache.DiskUsage()
+	if err != nil {
+		t.Fatal(err)
+	}
+	writer := strings.Repeat("a", 64)
+	build, err := c.cache.lock(ctx, writer+".build", syscall.LOCK_EX)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlockEnvironment(build)
+	if err := os.WriteFile(filepath.Join(root, writer+".reservation"), []byte(strconv.FormatInt(limit-available-used, 10)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	admit := func() error {
+		gate, err := c.cache.lock(ctx, "admission", syscall.LOCK_EX)
+		if err != nil {
+			return err
+		}
+		defer unlockEnvironment(gate)
+		return c.admit(ctx, strings.Repeat("b", 64), required)
+	}
+
+	clock.Advance(time.Minute)
+	// Protect the entry exactly as a concurrent reader would.
+	reader, err := c.cache.lock(ctx, input.key()+".use", syscall.LOCK_SH)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = admit()
+	unlockEnvironment(reader)
+	assertShortage := func(err error) {
+		t.Helper()
+		var shortage *stagingCapacityError
+		if !errors.As(err, &shortage) || shortage.capacity != "shared_input_cache" ||
+			shortage.required != required || shortage.available != available || shortage.limit != limit {
+			t.Fatalf("cache capacity = %v", err)
+		}
+	}
+	assertShortage(err)
+	source := filepath.Join(nas, input.NAS)
+	offline := filepath.Join(nas, "offline")
+	if err := os.Rename(source, offline); err != nil {
+		t.Fatal(err)
+	}
+	assertShortage(admit())
+	if err := os.Rename(offline, source); err != nil {
+		t.Fatal(err)
+	}
+	if err := admit(); err != nil {
+		t.Fatalf("verified legacy entry should be reclaimed to fit the write: %v", err)
+	}
+	if _, err := os.Stat(cached); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("legacy cache entry remains after reclaim: %v", err)
+	}
+	if _, err := os.Stat(source); err != nil {
+		t.Fatalf("independent source was lost: %v", err)
+	}
+}
 
 func TestLegacySharedInputEvictionRequiresVerifiedIndependentSource(t *testing.T) {
 	q, clock := fixture(t)

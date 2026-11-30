@@ -848,8 +848,9 @@ func (c *SharedInputCache) admit(ctx context.Context, key string, need int64) er
 		}
 		// A retained partial is protected by its writer's build lock, not a
 		// published-entry use lock. Never unlink a detached writer's files.
+		partial := strings.HasSuffix(v.name, ".partial")
 		lockKey := v.name + ".use"
-		if strings.HasSuffix(v.name, ".partial") {
+		if partial {
 			lockKey = strings.TrimSuffix(v.name, ".partial") + ".build"
 		}
 		use, e := c.cache.tryLock(lockKey)
@@ -867,29 +868,48 @@ func (c *SharedInputCache) admit(ctx context.Context, key string, need int64) er
 			}
 			continue
 		}
+		path := filepath.Join(c.cache.Root, v.name)
 		if c.budget != nil {
-			var recovery sharedRecoverySource
-			data, err := os.ReadFile(filepath.Join(c.cache.Root, v.name, "recovery.json"))
-			if err != nil || json.Unmarshal(data, &recovery) != nil || c.recoverable(ctx, &recovery, filepath.Join(c.cache.Root, v.name)) != nil {
-				unlockEnvironment(use)
-				continue
-			}
 			key := v.name
-			if strings.HasSuffix(v.name, ".partial") {
-				data, err := os.ReadFile(filepath.Join(c.cache.Root, v.name, "resume"))
+			var recovery *sharedRecoverySource
+			if partial {
+				var saved sharedRecoverySource
+				data, err := os.ReadFile(filepath.Join(path, "recovery.json"))
+				if err != nil || json.Unmarshal(data, &saved) != nil || c.recoverable(ctx, &saved, path) != nil {
+					unlockEnvironment(use)
+					continue
+				}
+				data, err = os.ReadFile(filepath.Join(path, "resume"))
 				if err != nil {
 					unlockEnvironment(use)
 					continue
 				}
-				key = string(data)
+				key, recovery = string(data), &saved
+			} else {
+				// This gate protects cache capacity, outside the disk ledger.
+				// Use the same completed-entry recovery proof as routine trim
+				// so a missing legacy sidecar doesn't strand reclaimable space.
+				var record sharedEntry
+				data, err := os.ReadFile(filepath.Join(path, "ready.json"))
+				if err != nil || json.Unmarshal(data, &record) != nil {
+					unlockEnvironment(use)
+					continue
+				}
+				recovery, err = c.verifySharedRecovery(ctx, path, key, record, budgetEviction)
+				if err != nil {
+					unlockEnvironment(use)
+					continue
+				}
 			}
-			referenced, err := c.queueReferenced(ctx, key, &recovery)
+			referenced, err := c.queueReferenced(ctx, key, recovery)
 			if err != nil || referenced {
 				unlockEnvironment(use)
 				continue
 			}
 		}
-		e = RemoveOwnedTree(filepath.Join(c.cache.Root, v.name))
+		if e = ctx.Err(); e == nil {
+			e = RemoveOwnedTree(path)
+		}
 		unlockEnvironment(use)
 		if e != nil {
 			return e

@@ -85,9 +85,10 @@ func TestSharedInputCapacityLegacyWorkerLargeInputs(t *testing.T) {
 			if got := job(t, q, second.ID); got.DiagnosticCode == "shared_input_cache_unreported" {
 				t.Fatal("legacy capacity report still required", got.Reason)
 			}
-			s.Needs.MemoryGB = 1e6
-			if _, err := q.Submit(s); err == nil {
-				t.Fatal("legacy cache bypassed hardware qualification")
+			s.Needs.MinDeviceMemoryGB = 1e6
+			var refusal *HTTPError
+			if _, err := q.Submit(s); !errors.As(err, &refusal) || refusal.Code != "no_qualified_target" {
+				t.Fatalf("legacy cache bypassed hardware qualification: %v", err)
 			}
 		})
 	}
