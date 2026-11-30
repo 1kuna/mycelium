@@ -1,7 +1,6 @@
 # Adapter mechanisms
 
-Part of the [approved design](../design-proposal.md), moved verbatim apart
-from relative links. Product contracts and maintainer rulings are unchanged.
+How the behaviour in the [product spec](../design-proposal.md) is carried out.
 
 ### Migration: one-shot converter, fix forward
 
@@ -95,3 +94,20 @@ unaccepted results.
 #192 and #248 remain open until live acceptance; design text alone removes
 no consumer support.
 
+### Extension selection
+
+Jobs may select `extension: name@version` and optionally `extension_digest`, a
+lowercase SHA-256 of the frozen folder. Digest-only selection is also accepted.
+The name/version and digest must agree. A bare name is accepted when exactly
+one version is registered; otherwise the caller must pin a version or digest.
+First admission persists the resolved name/version, digest and extension
+snapshot in the existing SQLite job. Submission-key replay occurs before
+resolution, retaining that snapshot and class after registry changes or restart.
+An unknown explicit reference is rejected. Legacy kind/program routing retains
+its existing wait-for-registration behavior. Registry and job snapshots own
+their bytes; caller mutations cannot change registered content.
+
+An explicitly selected extension supplies `default_class` when the caller
+omits both class and legacy priority. The caller still supplies project, inputs,
+arguments, allowed machines and optional size hints. It cannot override
+extension-owned commands, environments, workdir, env, or resource floors.

@@ -1,7 +1,15 @@
 # Worker mechanisms
 
-Part of the [approved design](../design-proposal.md), moved verbatim apart
-from relative links. Product contracts and maintainer rulings are unchanged.
+How the behaviour in the [product spec](../design-proposal.md) is carried out.
+
+### One machine, one worker
+
+The physical machine is the hypha: one durable host ID, one live worker session,
+one spool and lock, and one CPU and RAM ledger. A second inventory-bearing worker
+on the same physical host is refused with `machine_worker_conflict`. CPU-only
+inventory is empty, never a fake accelerator. A check-in reconciles every exact
+attempt and offers at most one additional assignment; later check-ins fill free
+capacity.
 
 ### Inventory and resource ownership
 

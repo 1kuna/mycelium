@@ -1,7 +1,6 @@
 # Enrollment mechanisms
 
-Part of the [approved design](../design-proposal.md), moved verbatim apart
-from relative links. Product contracts and maintainer rulings are unchanged.
+How the behaviour in the [product spec](../design-proposal.md) is carried out.
 
 ### One-command enrollment
 <a id="one-command-enrollment-b0b1b6-108-2026-10-21"></a>
@@ -9,8 +8,8 @@ from relative links. Product contracts and maintainer rulings are unchanged.
 A hypha reports all its components. The existing `myce invite` and `myce
 install worker --enroll` paths provide bootstrap and enrollment. By default
 invite prints exactly one paste-ready line to stdout; `--out FILE` also saves
-it privately. Foreground `join` remains the worker runtime. NAS mode is
-required. The [onboarding preflight](../design-proposal.md#onboarding-preflight) owns hardware
+it privately. Foreground `join` remains the worker runtime. A personal machine enrolls
+without a NAS. The [onboarding preflight](#onboarding-preflight) owns hardware
 preflight, NAS/tools and saved service/policy fields; enrollment passes its
 ordinary installer options through unchanged. Legacy conversion is retired
 (MY-42); qualification remains separate.
@@ -162,8 +161,9 @@ mount types, autofs-managed mounts and explicitly network FUSE subtypes
 (`fuse.sshfs`, `fuse.rclone`, `fuse.smbnetfs`) are eligible. Generic or local
 FUSE is not. Autofs is triggered only inside bounded validation.
 
-Save daily-use, laptop and desktop policy through the same flags/overlay/Args
-as budgets. False and zero are values, including on rerun. Linux onboarding
+The detected personal-machine mode and measured capacity are saved in the
+worker config, not passed as flags; older units that still pass them are accepted
+at startup with one notice. Linux onboarding
 enables and verifies user lingering without sudo, or reports the administrator
 prerequisite. macOS installs a LaunchAgent in the logged-in gui domain and
 validates its environment there. The injected Clock owns the service-probe

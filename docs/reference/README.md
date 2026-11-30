@@ -6,7 +6,7 @@ its procedure.
 
 | Page | Covers |
 | --- | --- |
-| [Queue maintenance](queue-maintenance.md) | Exclusions, device maintenance, last-resort placement, drain semantics, control timing, queue diagnostics and profiling, validation reservations |
+| [Queue maintenance](queue-maintenance.md) | Host maintenance contract, exclusions, device maintenance, last-resort placement, drain semantics, control timing, queue diagnostics and profiling, validation reservations |
 | [Fleet upgrades](fleet-upgrades.md) | Host order, how a service verifies and installs a release, health checks, failure codes and repairs |
 | [Installer transactions](install.md) | Slot reconciliation, rollback snapshot, service-manager timeouts |
 | [Onboarding and joining](onboarding.md) | Automatic joining, invitation files, NAS selection, build tools, discovery and networking, capability profiles, invite-line upgrades |
@@ -17,9 +17,11 @@ its procedure.
 | [Queue file store](file-store.md) | Job file retention, production reserve, per-project quotas, early release |
 | [Worker caches](worker-caches.md) | Worker scratch retention, file and environment caches, environment catalog |
 | [Models](models.md) | Model storage, servers, joint measurement, engine interval history |
-| [Shared and polite hosts](shared-and-polite-hosts.md) | Daily-use hyphae, OS owner signals, shared interactive host profile |
+| [Personal and shared hosts](shared-and-polite-hosts.md) | Personal machines, OS owner signals, shared interactive host profile |
 | [Queue disk I/O](queue-io.md) | Disk contention evidence, SQLite limits, systemd I/O weights |
 | [Completion observer](completion-observer.md) | Observer supervision, upgrade, legacy recovery, delivery acceptance |
 | [Migration archive](migrations.md) | Retired migration policy and parked storage guards |
+
+The `*-mechanisms` pages hold how each part of the [product spec](../design-proposal.md) is carried out: [scheduling](scheduling-mechanisms.md), [workers](worker-mechanisms.md), [enrollment](enrollment-mechanisms.md), [measurement](measurement-mechanisms.md), [memory](memory-mechanisms.md), [files](file-mechanisms.md) and [adapters](adapter-mechanisms.md). [Submission identity and cancellation](submission-and-cancellation.md) holds the keyed-submission and cancellation wire contract.
 
 The [release floor](version-floor.md) records the supported adjacent pair and the exact retained contracts.

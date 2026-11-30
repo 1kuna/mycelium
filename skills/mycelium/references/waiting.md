@@ -286,7 +286,7 @@ polling. An interrupted environment build keeps the job queued and resumes
 preparation when the host admits it again. The hold names a refusing shared
 worker and its reason alongside other workers' blockers. Dedicated hosts are
 unaffected. See
-[shared hosts](https://github.com/1kuna/mycelium/blob/main/docs/shared-hosts.md#measured-cpu-and-owner-yield).
+[shared hosts](https://github.com/1kuna/mycelium/blob/main/docs/reference/shared-and-polite-hosts.md#pressure-response).
 
 ## Classes and preemption
 

@@ -1,7 +1,6 @@
 # File mechanisms
 
-Part of the [approved design](../design-proposal.md), moved verbatim apart
-from relative links. Product contracts and maintainer rulings are unchanged.
+How the behaviour in the [product spec](../design-proposal.md) is carried out.
 
 ### Durable asynchronous NAS output delivery
 <a id="opt-in-durable-asynchronous-nas-output-delivery-349-2026-10-29"></a>

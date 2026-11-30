@@ -25,7 +25,7 @@ Agent skill/harness installation lives [beside the skill](../skills/mycelium/set
 | Inspect health and recover | [monitoring](#monitoring-and-failures), [cleanup custody](#native-cleanup-custody), [other recovery](#other-recovery-procedures) | [status fields](status.md) |
 | Files, caches and retention | — | [file store](reference/file-store.md), [worker caches](reference/worker-caches.md) |
 | Models and measurement | — | [models](reference/models.md), [services](services.md) |
-| Daily-use, shared and Windows/WSL2 hosts | — | [shared and polite hosts](reference/shared-and-polite-hosts.md) |
+| Personal, shared and Windows/WSL2 hosts | — | [personal and shared hosts](reference/shared-and-polite-hosts.md) |
 | Native sandbox and isolation | — | [native execution](reference/native-execution.md), [isolation limits](native-isolation.md) |
 
 [Native qualification](development.md#native-acceptance-checklist) and
@@ -2253,12 +2253,11 @@ Older links to these anchors land here; each entry points to the section's curre
 - <a id="address-and-network-behavior"></a>[Address and network behavior](reference/onboarding.md#address-and-network-behavior)
 - <a id="capability-profile-v0"></a>[Capability profile v0](reference/onboarding.md#capability-profile-v0)
 - <a id="invite-and-upgrade-machines"></a>[Invite and upgrade machines](reference/onboarding.md#invite-and-upgrade-machines)
-- <a id="polite-part-time-hyphae"></a>[Polite part-time hyphae](reference/shared-and-polite-hosts.md#polite-part-time-hyphae)
+- <a id="polite-part-time-hyphae"></a>[Personal machines](reference/shared-and-polite-hosts.md#personal-machines)
 - <a id="os-signals-and-limits"></a>[OS signals and limits](reference/shared-and-polite-hosts.md#os-signals-and-limits)
 - <a id="shared-interactive-hosts"></a>[Shared interactive hosts](reference/shared-and-polite-hosts.md#shared-interactive-hosts)
-- <a id="supported-work"></a>[Supported work](reference/shared-and-polite-hosts.md#supported-work)
-- <a id="measure-the-memory-reserve"></a>[Measure the memory reserve](reference/shared-and-polite-hosts.md#measure-the-memory-reserve)
-- <a id="configure-deliberately"></a>[Configure deliberately](reference/shared-and-polite-hosts.md#configure-deliberately)
+- <a id="supported-work"></a>[What a shared host admits](reference/shared-and-polite-hosts.md#what-it-admits)
+- <a id="measure-the-memory-reserve"></a><a id="configure-deliberately"></a>[Set up a shared host](reference/shared-and-polite-hosts.md#set-it-up)
 - <a id="pressure-response"></a>[Pressure response](reference/shared-and-polite-hosts.md#pressure-response)
 - <a id="qualification-and-laptop-checks"></a>[Qualification and laptop checks](reference/shared-and-polite-hosts.md#qualification-and-laptop-checks)
 - <a id="queue-disk-contention-527"></a>[Queue disk contention (#527)](reference/queue-io.md#queue-disk-contention-527)

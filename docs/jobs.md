@@ -246,7 +246,7 @@ The fields an agent states up front:
 | Field | Required / default | Meaning |
 |---|---|---|
 | `name` | Required, nonempty | Human-readable job name; not a deduplication key |
-| `submission_key` | Optional | Project-scoped 1–128 ASCII `[A-Za-z0-9._:-]`; identical spec replays the same job; see [identity/cancellation](design-proposal.md#submission-identity-and-cancellation-80) |
+| `submission_key` | Optional | Project-scoped 1–128 ASCII `[A-Za-z0-9._:-]`; identical spec replays the same job; see [identity/cancellation](design-proposal.md#submission-identity-and-cancellation) |
 | `project` | Required, nonempty | Project label |
 | `priority` | Required | `production`, `deadline`, or `experiment`, in that order |
 | `deadline` | Required for `deadline`; optional otherwise | RFC3339 time; ordering hint, not an execution timeout |
@@ -490,7 +490,7 @@ no class-specific default seconds. Queue service delay never charges a loss or
 retry. Wall-time silence separately marks capacity suspect and withholds new
 work without interrupting existing attempts. Saved explicit timeout settings
 remain minimums. These allowances are not job execution limits; see
-[adaptive worker loss](design-proposal.md#adaptive-worker-loss-661-my-31my-34).
+[adaptive worker loss](reference/scheduling-mechanisms.md#adaptive-worker-loss).
 A strict-majority worker outage retains assignments, and queue restart allows a three-minute
 recovery grace. Partitioned copies can overlap until connectivity returns:
 checkpoint isolation and reconciliation do not guarantee exactly-once side effects.
@@ -615,7 +615,7 @@ executables before deleting fixture state; failed teardown retains the fixture.
 Batch `POST /api/jobs` supports project-scoped `submission_key`.
 `POST /api/jobs/cancel` cancels by `{project, submission_key}`;
 `POST /api/jobs/ID/cancel` cancels by ID. Replies are durable typed
-acknowledgements. See [submission/cancellation](design-proposal.md#submission-identity-and-cancellation-80)
+acknowledgements. See [submission/cancellation](design-proposal.md#submission-identity-and-cancellation)
 and [examples](jobs.md#keyed-submission-and-cancellation).
 
 `GET /api/status`, `GET /api/jobs/ID`, `POST /api/jobs` (JSON job spec),
@@ -1336,7 +1336,7 @@ Current queues retain keyed answers and unbound cancellation reservations
 without an age deadline. Historical digest-only markers still return HTTP 410
 `submission_key_expired` on submit and `unknown` with null release on cancel.
 Unknown coverage blocks the consumer's reopen. See the
-[identity contract](design-proposal.md#submission-identity-and-cancellation-80)
+[identity contract](design-proposal.md#submission-identity-and-cancellation)
 and [wire schemas](schemas/job-v1.schema.json).
 
 ## Maintenance
@@ -1357,7 +1357,7 @@ server-local named secrets and immutable model sources are in
 
 ## Declared independent pieces
 
-The [slice 4 amendment](design-proposal.md#declared-fan-out-and-batch-planning-slice-4-107-approved-2026-10-24)
+The [slice 4 amendment](design-proposal.md#pieces-and-dependencies)
 defines this contract. It uses ordinary extension jobs and existing artifact
 transport. Applications supply homogeneous independent pieces and own semantic
 splitting and reduction. Mycelium runs, retries and gathers them.
@@ -1606,7 +1606,7 @@ stages keeps that order free.
 
 Save the parent job ID returned by submission. For a keyed submission, bind that
 ID using the exact `spec.project` and `spec.submission_key` echo in the Job reply
-([identity contract](design-proposal.md#submission-identity-and-cancellation-80)).
+([identity contract](design-proposal.md#submission-identity-and-cancellation)).
 Read the parent with authenticated `GET /api/jobs/{id}` (Go `GetJob`/`Wait`, Python
 `get`/`wait`). Its top-level `fan_out.children` lists the native child job IDs
 materialized so far; more can appear as dispatch proceeds. Fetch those jobs by ID.
