@@ -45,7 +45,9 @@ func TestSharedHostAdmissionUsesHistoryLiveReserveAndAcknowledgement(t *testing.
 	if _, err := q.ChangeHostMaintenance(m.ID, HostMaintenanceRequest{Action: "resume"}); err != nil {
 		t.Fatal(err)
 	}
-	large := submit(t, q, cpuSpec(1, 6.5))
+	largeSpec := cpuSpec(1, 0)
+	largeSpec.Needs.MinHostMemoryGB = 6.5
+	large := submit(t, q, largeSpec)
 	small := submit(t, q, cpuSpec(1, 2))
 	reply := check(t, q, m, nil)
 	if reply.Job != nil || reply.SharedHost == nil {
