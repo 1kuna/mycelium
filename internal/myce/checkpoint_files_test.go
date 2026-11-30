@@ -203,8 +203,18 @@ func TestLocalFilesMirrorResumeAndWorkerMigration(t *testing.T) {
 	if err := os.Rename(offline, q.root); err != nil {
 		t.Fatal(err)
 	}
-	for _, ref := range second.Files {
-		if err := os.Remove(q.files.blob(ref)); err != nil {
+	for name, ref := range second.Files {
+		path := q.files.blob(ref)
+		if name == generationMarker {
+			data, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			data[0] ^= 1
+			if err := os.WriteFile(path, data, 0600); err != nil {
+				t.Fatal(err)
+			}
+		} else if err := os.Remove(path); err != nil {
 			t.Fatal(err)
 		}
 	}
