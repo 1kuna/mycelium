@@ -399,7 +399,12 @@ func (q *Queue) publishReadRecordChanges(next map[string][]byte, observationOnly
 // unchanged commits reuse it. Calls and unreported contacts are small ephemeral
 // control records and are frozen once per commit, rather than once per reader.
 func (q *Queue) publishReadRuntime() {
-	if q.readModels == nil || !reflect.DeepEqual(*q.readModels, q.models) {
+	if q.models.registered() != nil {
+		if q.readModels == nil || q.readModels.registration != q.models.registration || q.readModels.Idle != q.models.Idle || q.readModels.Wait != q.models.Wait {
+			value := q.models
+			q.readModels = &value
+		}
+	} else if q.readModels == nil || !reflect.DeepEqual(*q.readModels, q.models) {
 		value := copyObservationValue(reflect.ValueOf(q.models)).Interface().(ModelConfig)
 		q.readModels = &value
 	}

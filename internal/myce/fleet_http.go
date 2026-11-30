@@ -95,15 +95,8 @@ func (a API) registerFleetUpgrade(mux *requestMux) {
 			if e != nil || u == nil || revision != u.Revision {
 				return fleetError("fleet_instruction_stale")
 			}
-			if e := a.Queue.authorizeFleetUpdate(v.Get("operation"), v.Get("host"), v.Get("machine"), v.Get("session")); e != nil {
-				return e
-			}
-			if v.Get("machine") == "@queue" {
-				proof = cloneFleetProof(a.Queue.fleetQueue.Proof)
-			} else if m := a.Queue.s.Machines[v.Get("machine")]; m != nil {
-				proof = cloneFleetProof(m.Fleet)
-			}
-			return nil
+			proof, e = a.Queue.authorizeFleetUpdateProof(v.Get("operation"), v.Get("host"), v.Get("machine"), v.Get("session"))
+			return e
 		}()
 		unlock()
 		// Older helpers collapse transport/HTTP/proof failures to one code.

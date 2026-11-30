@@ -95,12 +95,12 @@ type fleetAbandoned struct {
 }
 
 type fleetQueueRuntime struct {
-	Session    string
-	Host       string
-	OS         string
-	Arch       string
-	Proof      *FleetRuntimeProof
-	ObservedAt time.Time
+	Session            string
+	Host               string
+	OS                 string
+	Arch               string
+	Proof              *FleetRuntimeProof
+	instructionWaiting bool
 }
 type FleetUpgradeRequest struct {
 	Urgency string `json:"urgency,omitempty"`
@@ -185,7 +185,7 @@ func (q *Queue) StartFleetUpgrade(request FleetUpgradeRequest, requestContexts .
 		if previous != nil && CheckReleaseUpgrade(approved.Manifest.Version, previous.Release.Manifest.Version, false) != nil {
 			return fleetError("fleet_downgrade_refused")
 		}
-		queue := q.fleetQueue
+		queue := q.fleetQueueSnapshot()
 		if queue == nil || !q.fleetProofFresh(queue.Proof) {
 			return q.fleetProofRefusal("fleet_queue_unmanaged")
 		}
@@ -795,7 +795,7 @@ func (q *Queue) maintainFleetUpgrade() {
 		}
 	}
 	if h.Phase == "queue_update" || h.Phase == "queue_health" {
-		p := q.fleetQueue
+		p := q.fleetQueueSnapshot()
 		var proof *FleetRuntimeProof
 		goos, arch := "", ""
 		if p != nil && p.Host == h.Host {
@@ -924,8 +924,8 @@ func (q *Queue) fleetDrain(u *fleetUpgrade, h *fleetUpgradeHost) bool {
 		}
 	case h.Queue && !h.QueueDone:
 		var proof *FleetRuntimeProof
-		if q.fleetQueue != nil && q.fleetProofFresh(q.fleetQueue.Proof) {
-			proof = cloneFleetProof(q.fleetQueue.Proof)
+		if runtime := q.fleetQueueSnapshot(); runtime != nil && q.fleetProofFresh(runtime.Proof) {
+			proof = cloneFleetProof(runtime.Proof)
 		}
 		h.Phase, h.QueueBefore = "queue_update", proof
 	default:
@@ -981,11 +981,12 @@ func (q *Queue) fleetVerify(h *fleetUpgradeHost, p, before *FleetRuntimeProof, g
 }
 
 func (q *Queue) fleetPreflightSkewSafe(u *fleetUpgrade, worker *FleetRuntimeProof) bool {
-	if q.fleetQueue == nil || !q.fleetProofFresh(q.fleetQueue.Proof) {
+	runtime := q.fleetQueueSnapshot()
+	if runtime == nil || !q.fleetProofFresh(runtime.Proof) {
 		return false
 	}
 	manifest := u.Release.Manifest
-	queue := q.fleetQueue.Proof
+	queue := runtime.Proof
 	return worker != nil && worker.StartGate != "" && worker.AttemptProtocol != "" &&
 		worker.StartGate == manifest.StartGate && worker.AttemptProtocol == manifest.AttemptProtocol &&
 		queue.StartGate == manifest.StartGate && queue.AttemptProtocol == manifest.AttemptProtocol
@@ -1024,6 +1025,10 @@ func (q *Queue) fleetVerifyPreflightRefusal(u *fleetUpgrade, h *fleetUpgradeHost
 }
 
 func (q *Queue) fleetInstruction(host, machine, session string) (FleetUpdateInstruction, error) {
+	return q.fleetInstructionWithRuntime(host, machine, session, q.fleetQueueSnapshot())
+}
+
+func (q *Queue) fleetInstructionWithRuntime(host, machine, session string, runtime *fleetQueueRuntime) (FleetUpdateInstruction, error) {
 	u, h := q.s.FleetUpgrade, q.fleetActiveHost()
 	if u == nil || u.State != "running" || h == nil || h.Host != host {
 		return FleetUpdateInstruction{}, nil
@@ -1034,7 +1039,7 @@ func (q *Queue) fleetInstruction(host, machine, session string) (FleetUpdateInst
 	ok := false
 	switch {
 	case machine == "@queue":
-		ok = h.Phase == "queue_update" && h.QueueBefore != nil && h.QueueBefore.Session == session && q.fleetQueue != nil && q.fleetProofFresh(q.fleetQueue.Proof) && q.fleetQueue.Proof.Session == session && len(q.calls) == 0
+		ok = h.Phase == "queue_update" && h.QueueBefore != nil && h.QueueBefore.Session == session && runtime != nil && q.fleetProofFresh(runtime.Proof) && runtime.Proof.Session == session && len(q.calls) == 0
 	case machine == h.Machine:
 		m := q.s.Machines[machine]
 		ok = h.Phase == "worker_update" && h.Failure == "" && h.Before != nil && h.Before.Session == session && m != nil && m.Session == session && q.fleetProofFresh(m.Fleet)
@@ -1050,14 +1055,23 @@ func (q *Queue) fleetInstruction(host, machine, session string) (FleetUpdateInst
 }
 
 func (q *Queue) authorizeFleetUpdate(operation, host, machine, session string) error {
-	i, err := q.fleetInstruction(host, machine, session)
+	_, err := q.authorizeFleetUpdateProof(operation, host, machine, session)
+	return err
+}
+
+func (q *Queue) authorizeFleetUpdateProof(operation, host, machine, session string) (*FleetRuntimeProof, error) {
+	runtime := q.fleetQueueSnapshot()
+	i, err := q.fleetInstructionWithRuntime(host, machine, session, runtime)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if i.Operation == "" || i.Operation != operation {
-		return fleetError("fleet_instruction_stale")
+		return nil, fleetError("fleet_instruction_stale")
 	}
-	return nil
+	if machine == "@queue" {
+		return cloneFleetProof(runtime.Proof), nil
+	}
+	return cloneFleetProof(q.s.Machines[machine].Fleet), nil
 }
 
 // AckFleetUpgrade records a helper's report. Only "restarting" and "failed"
@@ -1124,10 +1138,10 @@ func (q *Queue) fleetOperationRefusal(u *fleetUpgrade) error {
 
 func (q *Queue) fleetProofRefusal(code string) error {
 	var gaps []string
-	if q.fleetQueue == nil {
+	if runtime := q.fleetQueueSnapshot(); runtime == nil {
 		gaps = append(gaps, "queue: no fleet runtime proof")
-	} else if why := q.fleetProofGap(q.fleetQueue.Proof); why != "" {
-		gaps = append(gaps, "queue on host "+q.fleetQueue.Host+": "+why)
+	} else if why := q.fleetProofGap(runtime.Proof); why != "" {
+		gaps = append(gaps, "queue on host "+runtime.Host+": "+why)
 	}
 	var workers []string
 	for _, m := range q.s.Machines {

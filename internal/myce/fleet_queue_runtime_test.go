@@ -50,18 +50,32 @@ func TestFleetQueueRuntimeStatusWithoutUpgrade(t *testing.T) {
 	cancel()
 	observer := &workerFleetRuntime{clock: clock}
 	machine := Machine{ID: "@queue", HostID: cfg.HostID, Session: session}
-	var generation uint64
 	observe := func(result fleetPollResult) {
 		pending := make(chan fleetPollResult, 1)
 		pending <- result
 		observer.pending = pending
-		q.observeFleetQueue(ctx, observer, machine, &generation)
+		q.observeFleetQueue(ctx, observer, machine)
 	}
 
 	read("pending", "", nil)
 	proof := fleetTestProof(clock, session, 100, false)
 	var zero time.Duration
-	observe(fleetPollResult{proof: proof})
+	// A writer can be stalled in disk I/O. The observer still collects and
+	// publishes, and an actually silent manager still loses its proof.
+	q.mu.Lock()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		observe(fleetPollResult{proof: proof})
+	}()
+	select {
+	case <-done:
+		q.mu.Unlock()
+	case <-time.After(2 * time.Second):
+		q.mu.Unlock()
+		<-done
+		t.Fatal("publishing a runtime proof waited for the queue writer")
+	}
 	fresh := read("fresh", "", &zero)
 	if !fresh.Freshness.Cached {
 		t.Fatal("the updated observer row must be visible on a cache hit")
@@ -69,6 +83,9 @@ func TestFleetQueueRuntimeStatusWithoutUpgrade(t *testing.T) {
 	bound := fleetRuntimeFreshFor
 	clock.Advance(bound)
 	read("late", "", &bound)
+	clock.Advance(fleetProofMaxAge - bound)
+	q.observeFleetQueue(ctx, observer, machine)
+	read("failed", string(fleetProofExpired), nil)
 
 	failed := fleetTestProof(clock, session, 100, false)
 	failed.RunnerSmoke = false
