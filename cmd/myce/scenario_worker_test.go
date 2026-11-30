@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -12,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -258,6 +260,57 @@ else:
 	}
 	if _, err = os.Stat(filepath.Join(rejected, "result.txt")); !os.IsNotExist(err) {
 		t.Fatal("client installed a corrupt result", err)
+	}
+	for _, tc := range []struct{ kind, document string }{
+		{
+			"profile",
+			fmt.Sprintf(`name: source-staging
+project: scenarios
+source: {directory: source}
+run: {command: [sh, run.sh]}
+inputs: {input.txt: fixture.txt}
+needs: {cpu_cores: 1, memory_gb: 1}
+targets: [{os: %s, arch: %s, platform: cpu}]
+outputs: {result.txt: results}
+`, runtime.GOOS, runtime.GOARCH),
+		},
+		{
+			"adapter",
+			fmt.Sprintf(`project: scenarios
+entries:
+  stage:
+    source: {directory: source}
+    run: {command: [sh, run.sh]}
+    inputs: {input.txt: fixture.txt}
+    needs: {cpu_cores: 1, memory_gb: 1}
+    targets: [{os: %s, arch: %s, platform: cpu}]
+    outputs: {result.txt: results}
+`, runtime.GOOS, runtime.GOARCH),
+		},
+	} {
+		t.Run(tc.kind, func(t *testing.T) {
+			source := filepath.Join(root, "source")
+			if err := os.MkdirAll(source, 0700); err != nil {
+				t.Fatal(err)
+			}
+			for path, contents := range map[string]string{
+				"source/run.sh":   `test -z "$MYCE_TOKEN" && cat input.txt > result.txt`,
+				"fixture.txt":     "staged input",
+				tc.kind + ".yaml": tc.document,
+			} {
+				if err := os.WriteFile(filepath.Join(root, path), []byte(contents), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			dest := filepath.Join(root, tc.kind+"-outputs")
+			out, err := runCLI(client.URL, "run", "--"+tc.kind, tc.kind+".yaml", "--wait", "--out", dest)
+			if err != nil {
+				t.Fatalf("run %s: %v\n%s", tc.kind, err, out)
+			}
+			if bytes, err := os.ReadFile(filepath.Join(dest, "result.txt")); err != nil || string(bytes) != "staged input" {
+				t.Fatalf("%s staged result = %q (%v)", tc.kind, bytes, err)
+			}
+		})
 	}
 }
 
