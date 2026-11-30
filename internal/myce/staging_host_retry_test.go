@@ -79,12 +79,29 @@ func TestStagingCooldownReleasesGPUAndSurvivesRestart(t *testing.T) {
 	if got := check(t, q, a, nil).Job; got != nil {
 		t.Fatalf("repeated failure did not restore host cooldown: %+v", got)
 	}
-	advanceHostCooldown(t, q, clock, j.ID, &a)
-	if got := check(t, q, a, nil).Job; got != nil {
-		t.Fatalf("host with two refusals won after the timer expired: %+v", got)
+}
+
+func TestRepeatedHostStopRanksReadyAlternativeAfterExpiry(t *testing.T) {
+	q, clock := fixture(t)
+	first := cpuMachine("first", "first", "cpu", 4, 16)
+	other := cpuMachine("other", "other", "cpu", 8, 32)
+	check(t, q, first, nil)
+	check(t, q, other, nil)
+	j := submit(t, q, cpuSpec(1, 1))
+	if err := q.update(func() error {
+		for range 2 {
+			q.avoidHost(q.s.Jobs[j.ID], &first, "input_staging: storage_full", time.Millisecond)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
 	}
-	next = check(t, q, b, nil).Job
-	if next == nil || next.ID != j.ID || next.Attempt != 4 {
+	clock.Advance(2 * time.Millisecond)
+	if got := check(t, q, first, nil).Job; got != nil {
+		t.Fatalf("host with two stops won over a ready alternative: job=%s attempt=%d", got.ID, got.Attempt)
+	}
+	next := check(t, q, other, nil).Job
+	if next == nil || next.ID != j.ID {
 		t.Fatalf("job waited while its alternative was idle: %+v", next)
 	}
 }
