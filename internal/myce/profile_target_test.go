@@ -24,12 +24,12 @@ func TestProfileTargetRefusalHostMemoryAllowance(t *testing.T) {
 	defer server.Close()
 	c := Client{URL: server.URL, Token: "fixture-secret"}
 	s := Spec{Name: "profile", Project: "test", Class: "experiment", RequireTarget: true,
-		Run: RunSpec{Command: []string{"true"}}, Needs: ResourceNeeds{CPUCores: 2, MemoryGB: 8}}
+		Run: RunSpec{Command: []string{"true"}}, Needs: ResourceNeeds{CPUCores: 2, MinHostMemoryGB: 8}}
 	// Equal capacity ties use machine name, independently of map iteration.
 	if _, err := c.Submit(context.Background(), s); err != nil {
-		t.Fatalf("estimate equal to the allowance should fit: %v", err)
+		t.Fatalf("minimum equal to the allowance should fit: %v", err)
 	}
-	s.Needs.MemoryGB = 9
+	s.Needs.MinHostMemoryGB = 9
 	for range 10 {
 		_, err := c.Submit(context.Background(), s)
 		var api *HTTPError
@@ -46,19 +46,23 @@ func TestProfileTargetRefusalHostMemoryAllowance(t *testing.T) {
 func TestProfileTargetSampledMemoryCapacityAgreesWithResolve(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
-		need    float64
+		minimum float64
 		learned float64
 		fits    bool
 	}{
-		{name: "temporary room", need: 6, fits: true},
-		{name: "declared over capacity", need: 48},
-		{name: "learned over capacity", need: 6, learned: 48},
+		{name: "temporary room", learned: 6, fits: true},
+		{name: "minimum over capacity", minimum: 48},
+		{name: "learned over capacity", learned: 48},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			q, clock := fixture(t)
 			m := r5Machine(47)
+			// For dedicated hosts the queue now configures live RAM. The
+			// worker still reports its old measured ceiling until it acks.
+			m.CapabilityProfile.SystemMemoryBytes = 47 << 30
 			m.HostAvailableMemoryGB = 4
-			s := cpuSpec(2, tc.need)
+			s := cpuSpec(2, 6)
+			s.Needs.MinHostMemoryGB = tc.minimum
 			s.RequireTarget = true
 			s.Targets = []ExecutionTarget{{OS: "linux", Arch: "amd64", Platform: "cpu"}}
 			if tc.learned > 0 {

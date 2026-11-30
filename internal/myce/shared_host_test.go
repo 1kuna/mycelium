@@ -45,7 +45,9 @@ func TestSharedHostAdmissionUsesHistoryLiveReserveAndAcknowledgement(t *testing.
 	if _, err := q.ChangeHostMaintenance(m.ID, HostMaintenanceRequest{Action: "resume"}); err != nil {
 		t.Fatal(err)
 	}
-	large := submit(t, q, cpuSpec(1, 6.5))
+	largeSpec := cpuSpec(1, 0)
+	largeSpec.Needs.MinHostMemoryGB = 6.5
+	large := submit(t, q, largeSpec)
 	small := submit(t, q, cpuSpec(1, 2))
 	reply := check(t, q, m, nil)
 	if reply.Job != nil || reply.SharedHost == nil {
@@ -425,15 +427,12 @@ func TestSharedHostDevCommandPriority(t *testing.T) {
 		t.Cleanup(func() { sharedHostSetBackgroundPriority = oldBackground })
 		backgroundCheck = `test "$(ps -o pri= -p $$)" -le 4 && sh -c 'test "$(ps -o pri= -p $$)" -le 4' || exit 43; `
 	}
-	oldRSS := workerMemoryRSS
-	workerMemoryRSS = func(context.Context) (float64, error) { return 0, nil }
-	t.Cleanup(func() { workerMemoryRSS = oldRSS })
 	root := t.TempDir()
-	// This journey checks payload priority and inheritance. Keep queue custody
-	// fresh across HTTP observations even when the parent is backgrounded.
 	d, err := startTestDev(t, DevConfig{EnvironmentCacheLimit: 1 << 30, SharedPressureSource: func(context.Context) (SharedHostPressure, error) {
 		return SharedHostPressure{MemoryKnown: true, WakeKnown: true, MemoryLevel: 1}, nil
-	}, Address: "127.0.0.1:0", Database: filepath.Join(root, "queue.db"), Checkpoints: filepath.Join(root, "checkpoints"), Token: "dev-fixture", GPU: "cpu", Workers: 1, Interval: 20 * time.Millisecond}, func(q *Queue) { q.clock.(*devClock).base = &workerFakeClock{now: q.clock.Now()} })
+	}, Address: "127.0.0.1:0", Database: filepath.Join(root, "queue.db"), Checkpoints: filepath.Join(root, "checkpoints"), Token: "dev-fixture", GPU: "cpu", Workers: 1, Interval: 20 * time.Millisecond}, func(q *Queue) {
+		configureSharedHostDevFixture(t, q)
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -473,7 +472,7 @@ func TestSharedHostDevCommandPriority(t *testing.T) {
 		if err := call("GET", path, nil, &status); err != nil {
 			t.Fatal(err)
 		}
-		return len(status.Workers) == 1 && status.Workers[0].Fresh && status.ExternalMemory != nil
+		return len(status.Workers) == 1 && status.Workers[0].Fresh && status.Workers[0].Machine.MemoryObservation != nil && status.ExternalMemory != nil
 	})
 	change := func(r HostMaintenanceRequest) {
 		t.Helper()

@@ -163,7 +163,7 @@ func TestHeldJobPortabilityDiskAndBackoff(t *testing.T) {
 			s := cpuSpec(2, 7)
 			s.Targets = []ExecutionTarget{{"darwin", "arm64", "cpu"}}
 			if kind == "disk_headroom" {
-				s.Disk = &DiskNeeds{OutputBytes: 2 << 30}
+				s.Disk = &DiskNeeds{MinScratchBytes: 2 << 30}
 				source.DiskVolumes = []DiskVolume{{Roots: []string{"data"}, TotalBytes: 100 << 30, FreeBytes: 2 << 30, SampledAt: clock.Now()}}
 				peer.DiskVolumes = []DiskVolume{{Roots: []string{"data"}, TotalBytes: 100 << 30, FreeBytes: 10 << 30, SampledAt: clock.Now()}}
 			}

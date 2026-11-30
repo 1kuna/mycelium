@@ -9,20 +9,31 @@ import (
 	"time"
 )
 
+func configureSharedHostDevFixture(t *testing.T, q *Queue) {
+	t.Helper()
+	// The journey advances sensor time explicitly. Keep custody fresh across
+	// HTTP observations, including when the payload is backgrounded.
+	q.clock.(*devClock).base = &workerFakeClock{now: q.clock.Now()}
+	// Dev check-ins report physical RAM, but are excluded from owners'
+	// history. Seed a qualified reading from before this dev workload.
+	if err := q.update(func() error {
+		q.recordExternalMemory(&Machine{HostID: "dev-host",
+			MemoryObservation: &HostMemoryObservation{TotalGB: 8, UsedGB: 1}})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestSharedHostDevPressureCheckpointRequeueAndCancel(t *testing.T) {
 	oldPrepare := workerCheckpointPrepare
 	workerCheckpointPrepare = prepareCheckpoint
 	t.Cleanup(func() { workerCheckpointPrepare = oldPrepare })
-	oldRSS := workerMemoryRSS
-	workerMemoryRSS = func(context.Context) (float64, error) { return 0, nil }
-	t.Cleanup(func() { workerMemoryRSS = oldRSS })
 	var pressure atomic.Pointer[SharedHostPressure]
 	pressure.Store(&SharedHostPressure{MemoryKnown: true, WakeKnown: true, MemoryLevel: 1})
 	root := t.TempDir()
-	// This journey advances sensor time explicitly. HTTP/fixture scheduling
-	// must not age otherwise idle custody between drain, budget and profile.
 	d, err := startTestDev(t, DevConfig{EnvironmentCacheLimit: 1 << 30, Address: "127.0.0.1:0", Database: filepath.Join(root, "queue.db"), Checkpoints: filepath.Join(root, "checkpoints"), NASCheckpoints: true, Token: "dev-fixture", GPU: "cpu", Workers: 1, Interval: 20 * time.Millisecond, SharedPressureSource: func(context.Context) (SharedHostPressure, error) { return *pressure.Load(), nil }}, func(q *Queue) {
-		q.clock.(*devClock).base = &workerFakeClock{now: q.clock.Now()}
+		configureSharedHostDevFixture(t, q)
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -45,7 +56,7 @@ func TestSharedHostDevPressureCheckpointRequeueAndCancel(t *testing.T) {
 	}
 	await(t, func() bool {
 		readStatus()
-		return len(status.Workers) == 1 && status.Workers[0].Fresh && status.ExternalMemory != nil
+		return len(status.Workers) == 1 && status.Workers[0].Fresh && status.Workers[0].Machine.MemoryObservation != nil && status.ExternalMemory != nil
 	})
 	change := func(r HostMaintenanceRequest) {
 		t.Helper()

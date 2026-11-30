@@ -30,6 +30,7 @@ func TestProductionStartDeadlineQualifiedRouteDiagnostic(t *testing.T) {
 	m.HostAvailableMemoryGB = .05
 	check(t, q, m, nil)
 	s.Priority = "production"
+	s.Needs.MinHostMemoryGB = .1
 	// This diagnostic tests caller-owned expiry. Generated startup windows
 	// now wait through real capacity shortages under #1011.
 	deadline := clock.Now().Add(ProductionStartTimeout)
