@@ -50,7 +50,6 @@ var nativeIsolationRefusals = map[string]string{
 	"native_isolation_namespace_probe_timeout":  "the worker namespace probe timed out",
 	"native_isolation_namespace_probe_failed":   "the worker namespace probe failed",
 	"native_isolation_ephemeral_namespace":      "ephemeral worker data requires PID and mount namespaces",
-	"native_isolation_unavailable":              "this platform has no qualified native confinement mechanism",
 }
 
 var nativeIsolationIOClasses = map[string]string{
