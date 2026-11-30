@@ -205,13 +205,18 @@ func (q *Queue) plannerDemand(j *Job, match PriorityMatch) planner.Job {
 }
 
 func (q *Queue) plannerOrder(j *Job) planner.Job {
-	pj := q.plannerDemand(j, q.priorityMatch(j.Spec))
-	pj.Fairness = int(decayed(q.s.FairUsage[q.fairKey(j.Spec)], q.clock.Now()) / q.weight(j.Spec.Project))
+	match := q.priorityMatch(j.Spec)
+	pj := q.plannerDemand(j, match)
+	key := fairUsageKey(match.Tier, fairResourceFamily(j.Spec), j.Spec.Project)
+	pj.Fairness = int(decayed(q.s.FairUsage[key], q.clock.Now()) / q.weight(j.Spec.Project))
 	return pj
 }
 
 func (q *Queue) plannerTurn(m *Machine, scan *placementScan, excluded map[string]bool) *Job {
 	candidates := q.candidates(m, scan).jobs
+	if len(candidates) == 0 {
+		return nil
+	}
 	demands := make([]planner.Job, 0, len(candidates))
 	for _, candidate := range candidates {
 		if !excluded[candidate.ID] {
