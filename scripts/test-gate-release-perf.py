@@ -49,6 +49,7 @@ class ReplayGate(unittest.TestCase):
             ({"job-1": "worker-a", "job-2": "worker-b"}, True, "NEW OFFER"),
             ({"job-1": "", "job-2": ""}, False, "REGRESSION"),
             ({"job-1": "worker-b", "job-2": ""}, False, "REVIEW PLACEMENT"),
+            ({"job-1": "worker-a/card-1", "job-2": ""}, False, "REVIEW PLACEMENT"),
             ({"job-1": "worker-a"}, False, "SNAPSHOT DIFFERENCE"),
         ):
             with self.subTest(jobs=jobs):

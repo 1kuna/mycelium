@@ -24,6 +24,10 @@ type releaseReplayReport struct {
 	Workers   int               `json:"workers"`
 }
 
+type releaseReplayClock struct{ at time.Time }
+
+func (c releaseReplayClock) Now() time.Time { return c.at }
+
 type releaseReplayTransport struct{ handler http.Handler }
 
 func (r releaseReplayTransport) RoundTrip(request *http.Request) (*http.Response, error) {
@@ -43,7 +47,7 @@ func TestReleaseQueueReplay(t *testing.T) {
 	// the comparison keys to a private report, never the queue's own logs.
 	log.SetOutput(io.Discard)
 	proof := releaseReplayReport{Phases: map[string]int64{}, Jobs: map[string]string{}}
-	clock := &fakeClock{now: at}
+	clock := releaseReplayClock{at: at}
 	started := time.Now()
 	previous := started
 	q, err := Open(filepath.Join(dir, "queue.db"), filepath.Join(dir, "checkpoints"), clock,
@@ -105,7 +109,13 @@ func TestReleaseQueueReplay(t *testing.T) {
 				}
 				j := offer.Job
 				if dest, waiting := proof.Jobs[j.ID]; waiting && dest == "" {
-					proof.Jobs[j.ID] = report.Machine.ID
+					destination := report.Machine.ID
+					if len(j.AllocatedDevices) != 0 {
+						devices := slices.Clone(j.AllocatedDevices)
+						slices.Sort(devices)
+						destination += "/" + strings.Join(devices, ",")
+					}
+					proof.Jobs[j.ID] = destination
 					newOffers++
 				}
 				// Acknowledge assignments as staged. Never claim a payload

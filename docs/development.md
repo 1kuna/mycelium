@@ -73,9 +73,9 @@ enabled. Prefer the queue host for a cold-storage comparison.
 
 Both builds receive the same saved worker evidence and replay check-ins in a
 fixed order. The gate reports startup phases, check-in p50 and p99, and each
-waiting job's first offer. It fails if load takes more than 1.5× the deployed
+waiting job's first worker and device offer. It fails if load takes more than 1.5× the deployed
 build, check-in latency exceeds both 1.5× and a 10 ms increase, or a deployed
-offer disappears or moves to another worker. New offers are shown for review.
+offer disappears or changes worker or device. New offers are shown for review.
 The replay models placement at startup with saved inventory and current attempt
 custody. Native launches, live memory and driver behavior, remote mounts and
 worker-side publication still need their own evidence.
