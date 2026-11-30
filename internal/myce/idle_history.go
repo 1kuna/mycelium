@@ -265,7 +265,8 @@ func (q *Queue) idleObservations(trace *admissionTrace, now time.Time, previous 
 	}
 	q.memoryPlanning = newMemoryPlanningCache()
 	defer q.memoizeExtensionQualifications(nil)()
-	for host, members := range hosts {
+	for _, host := range slices.Sorted(maps.Keys(hosts)) {
+		members := hosts[host]
 		slices.SortFunc(members, func(a, b *Machine) int { return strings.Compare(a.ID, b.ID) })
 		busy, custody := inFlight[host], releases[host]
 		e := idleObservation{HostIdleEvidence: HostIdleEvidence{
