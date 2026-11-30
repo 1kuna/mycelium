@@ -42,6 +42,7 @@ func (o *storageObserver) scan() (storageScan, error) {
 	if walkDir == nil {
 		walkDir = filepath.WalkDir
 	}
+	outputBlobs := filepath.Join(o.publication, "outputs", "blobs")
 	walk := func(root string, kind string) error {
 		return walkDir(root, func(path string, d fs.DirEntry, err error) error {
 			if os.IsNotExist(err) {
@@ -74,7 +75,8 @@ func (o *storageObserver) scan() (storageScan, error) {
 			// Categories explain that total; they never decide what is charged.
 			out.allocated = addDiskBytes(out.allocated, bytes)
 			bucket := kind
-			if kind == "scratch" && (strings.Contains(path, string(filepath.Separator)+".myce-result-spool") || strings.Contains(path, string(filepath.Separator)+".result-spool-")) {
+			if kind == "scratch" && (strings.Contains(path, string(filepath.Separator)+".myce-result-spool") || strings.Contains(path, string(filepath.Separator)+".result-spool-")) ||
+				kind == "metadata" && strings.HasPrefix(path, outputBlobs+string(filepath.Separator)) {
 				bucket = "spool"
 			} else if strings.Contains(path, string(filepath.Separator)+".file-checkpoint-") {
 				bucket = "checkpoint"

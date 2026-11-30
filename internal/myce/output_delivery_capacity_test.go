@@ -51,8 +51,8 @@ func TestOutputDeliveryCapacityPreservesSpoolAndReservations(t *testing.T) {
 	if job(t, q, j.ID).State != "running" {
 		t.Fatal("capacity refusal reported success")
 	}
-	spool := deliverySpoolPath(*assigned, workerRoot)
-	if _, err = os.Stat(filepath.Join(spool, "manifest.json")); err != nil {
+	spool := filepath.Join(attemptPublicationRoot(*assigned, workerRoot), "outputs")
+	if _, err = os.Stat(filepath.Join(spool, "outputs.json")); err != nil {
 		t.Fatal("unaccepted spool lost", err)
 	}
 	// Simulate later operational relief; replay uses immutable spool, not work files.

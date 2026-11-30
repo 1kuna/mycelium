@@ -129,6 +129,26 @@ func sweepWorkerFiles(dir, pending string, now time.Time, age time.Duration, c *
 		return errors.Join(result, err)
 	}
 	result = errors.Join(result, sweepWorkerLogs(logs, pending, now.Add(-age), custody))
+	if c != nil && c.batch != nil {
+		var queries []Execution
+		seen := map[Execution]bool{}
+		for _, root := range roots {
+			if root.checkpoint {
+				continue
+			}
+			for _, job := range root.jobs {
+				for _, name := range job.files {
+					attempt, ok := attemptFolderNumber(name)
+					key := Execution{ID: job.name, Attempt: attempt}
+					if ok && !custody.protects(job.name, name) && !custody.accepted[job.name][attempt] && !seen[key] {
+						seen[key] = true
+						queries = append(queries, key)
+					}
+				}
+			}
+		}
+		result = errors.Join(result, c.prefetch(queries))
+	}
 	for _, root := range roots {
 		result = errors.Join(result, root.sweep(now, mounts, custody, c))
 	}
@@ -199,17 +219,6 @@ func (root listedAttemptFiles) sweep(now time.Time, mounts []string, custody wor
 		return !checkpoint && ok && custody.accepted[job][attempt]
 	}
 	var result error
-	if !checkpoint && collector != nil && collector.batch != nil {
-		var queries []Execution
-		for _, job := range listed {
-			for _, name := range job.files {
-				if attempt, ok := attemptFolderNumber(name); ok && !custody.protects(job.name, name) && !accepted(job.name, name) {
-					queries = append(queries, Execution{ID: job.name, Attempt: attempt})
-				}
-			}
-		}
-		result = collector.prefetch(queries)
-	}
 	for _, candidate := range listed {
 		job := candidate.name
 		jobDir, err := files.openChild(job)

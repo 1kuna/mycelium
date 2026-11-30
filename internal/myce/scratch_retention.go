@@ -262,7 +262,7 @@ func (w Worker) retainWorkerFiles(ctx context.Context, dir string, now time.Time
 		}
 		return d, err
 	}
-	err := sweepWorkerFiles(dir, "", now, w.LogRetention, c, "job-files", "local-checkpoints")
+	err := sweepWorkerFiles(dir, "", now, w.LogRetention, c, "job-files", "attempt-publication", "local-checkpoints")
 	w.hygieneCollector.recordScratch(c.report)
 	log.Printf("worker scratch retention: retained_bytes=%d reclaimed_bytes=%d retained_bytes_by_reason=%v", c.report.RetainedBytes, c.report.ReclaimedBytes, c.report.Reasons)
 	return err

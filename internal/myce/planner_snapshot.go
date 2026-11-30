@@ -211,7 +211,7 @@ func (q *Queue) plannerJob(j *Job, reports []*Machine, targets map[string][]*Mac
 	} else if h := fanOutDispatchedHold(j); h != nil {
 		pj.Blocker = plannerPolicyReason(h)
 	} else if j.OutputAdmissionPending {
-		pj.Wait = planner.NeedsYou
+		pj.Blocker = plannerPolicyReason(q.diskWait(j, ""))
 	} else if needsNASCheckpoint(j) && !q.checkpointsAvailable() {
 		pj.Blocker = planner.Reason{Kind: planner.NeedsOwner, Code: "checkpoint_root", Detail: "queue checkpoint storage is unavailable", Next: "restore the queue's checkpoint storage mount"}
 	} else if q.sharedFileHold(j) {

@@ -18,6 +18,7 @@ type Spec struct {
 	Targets         []ExecutionTarget        `json:"targets,omitempty"`
 	Files           FileManifest             `json:"files,omitempty"`
 	Outputs         map[string]string        `json:"outputs,omitempty"`
+	Disk            *DiskNeeds               `json:"disk,omitempty"`
 	Advanced        *Advanced                `json:"advanced,omitempty"`
 	Environment     *Environment             `json:"environment,omitempty"`
 	ModelSnapshots  map[string]ModelSnapshot `json:"model_snapshots,omitempty"`
@@ -54,7 +55,12 @@ type ExecutionTarget struct {
 	Arch     string `json:"arch,omitempty"`
 	Platform string `json:"platform,omitempty"`
 }
+type DiskNeeds struct {
+	OutputBytes uint64 `json:"output_bytes"`
+}
+
 type Advanced struct {
+	OutputDelivery   string `json:"output_delivery,omitempty"`
 	Resumable        bool   `json:"resumable,omitempty"`
 	CheckpointPolicy string `json:"checkpoint,omitempty"`
 }
@@ -87,6 +93,9 @@ type Job struct {
 		Machine          string `json:"machine"`
 		ReleaseConfirmed bool   `json:"release_confirmed"`
 	} `json:"copies"`
+	Delivery *struct {
+		State string `json:"state"`
+	} `json:"delivery"`
 	ResumeFiles  *FileCheckpoint `json:"resume_files"`
 	OutputRefs   FileManifest    `json:"output_refs"`
 	FilesExpired bool            `json:"files_expired"`

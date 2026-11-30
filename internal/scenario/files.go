@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"os"
 	"path/filepath"
 	"strconv"
 	"testing"
@@ -58,6 +59,38 @@ func (suite suite) files(t *testing.T) {
 		patch(split, data[split:])
 		if err := f.client.DownloadFile(f.ctx, ref, filepath.Join(t.TempDir(), "input")); err != nil {
 			t.Fatal(err)
+		}
+	})
+
+	t.Run("verified results deliver to a NAS destination", func(t *testing.T) {
+		f := suite.newScenarioFleet(t, cpuNode)
+		spec := scenarioJob()
+		spec.Advanced = &Advanced{OutputDelivery: "async_nas"}
+		spec.Disk = &DiskNeeds{OutputBytes: 1024}
+		spec.Outputs = map[string]string{"result.txt": "results"}
+		j := f.start(cpuNode, f.submit(spec).ID)
+		const content = "verified output"
+		result := scenarioResult(j)
+		result.Success, result.OutputRefs = true, FileManifest{"result.txt": f.upload(content)}
+		f.call("/api/files/result", result, nil)
+		f.call("/api/workers/complete", result, nil)
+		f.expectResult(j.ID, "succeeded", cpuNode, map[string]string{"result.txt": content})
+		tick := time.NewTicker(time.Millisecond)
+		defer tick.Stop()
+		for {
+			f.advance(0)
+			if status := f.expect(j.ID, "succeeded", cpuNode); status.Delivery != nil && status.Delivery.State == "verified" {
+				break
+			}
+			select {
+			case <-f.ctx.Done():
+				t.Fatal("verified output did not reach its delivery path")
+			case <-tick.C:
+			}
+		}
+		path := filepath.Join(f.root, "delivery", "results", j.ID, strconv.Itoa(j.Attempt), "result.txt")
+		if data, err := os.ReadFile(path); err != nil || string(data) != content {
+			t.Fatalf("delivered output = %q (%v)", data, err)
 		}
 	})
 

@@ -452,47 +452,6 @@ func (w Worker) finishFileResultContext(ctx context.Context, j Job, result Resul
 	if !result.Success || result.Interrupted || len(j.Spec.Outputs) == 0 || !j.storedFileResults() {
 		return result, nil
 	}
-	if j.Spec.OutputDelivery == asyncNAS {
-		done := w.Client.publication.begin(w.Client.clock(), "filesystem/output_spool")
-		defer done()
-		step = "output_spool"
-		root, files, err := captureDeliverySpool(j, parent, w.storageObserver)
-		done()
-		if errors.Is(err, errRequiredDeliveryOutput) {
-			return finalizationResult(result, step, "", err, true), nil
-		}
-		if err != nil {
-			return result, err
-		}
-		ctx = withFileStoreAttempt(ctx, j)
-		if j.Spec.OutputDelivery == asyncNAS {
-			step = "output_reservation"
-			reservation := result
-			reservation.OutputRefs = files
-			if err = w.Client.Call(ctx, "POST", "/api/files/result", reservation, nil); err != nil {
-				return result, err
-			}
-			step = "output_preflight"
-			if err = w.Client.PreflightFileStore(ctx, files); err != nil {
-				return result, err
-			}
-		} else if outputPatterns(j.Spec.Outputs) {
-			step = "output_preflight"
-			if err = w.Client.PreflightFileStore(ctx, files); fileStoreLimitRefusal(err) {
-				return finalizationResult(result, step, "", outputLimitError{err}, true), nil
-			} else if err != nil {
-				return result, err
-			}
-		}
-		for name, ref := range files {
-			step, outputName = "output_upload", name
-			if err = w.Client.uploadFile(ctx, filepath.Join(root, name), ref, attemptOutputUploadPurpose); err != nil {
-				return result, err
-			}
-		}
-		result.OutputRefs = files
-		return result, nil
-	}
 	// Queue service and output size are not bounded by elapsed wall time. Keep
 	// the attempt owner's cancellation; the transfer client detects stalled
 	// sockets and reconciles accepted offsets without restarting finalization.

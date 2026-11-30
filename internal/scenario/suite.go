@@ -74,6 +74,7 @@ func generationDirectory(n int64) string { return "generation-" + strconv.Format
 // A worker double reports custody and uploads bytes; scheduling, wait, file
 // verification, checkpoint acceptance and results all belong to the real queue.
 type scenarioFleet struct {
+	root    string
 	t       *testing.T
 	ctx     context.Context
 	client  Client
@@ -118,7 +119,7 @@ func (suite suite) newScenarioFleet(t *testing.T, roles ...fleetRole) *scenarioF
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	t.Cleanup(cancel)
 	f := &scenarioFleet{
-		t: t, ctx: ctx, client: Client{URL: server.URL, HTTP: server.Client(), Token: Token},
+		root: root, t: t, ctx: ctx, client: Client{URL: server.URL, HTTP: server.Client(), Token: Token},
 		workers: make(map[fleetRole]Machine), now: clock.Now,
 		advance: func(d time.Duration) {
 			t.Helper()

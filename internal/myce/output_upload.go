@@ -6,9 +6,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"io"
-	"os"
 	"strconv"
-	"syscall"
 )
 
 // Reuse tus creation-with-upload, already supported by previous queues. A new
@@ -16,24 +14,9 @@ import (
 // callback has verified the digest and committed publication. Our older wrapper
 // returns no offset for an existing blob/session; that case uses ordinary tus
 // reconciliation. Never infer accepted bytes from a local body/socket write.
-func (c Client) uploadOutputFile(ctx context.Context, path string, ref FileRef) error {
+func (c Client) uploadOutputFileReader(ctx context.Context, f io.ReadSeeker, ref FileRef, purpose string) error {
 	if ref.SizeBytes > fileUploadChunkSize {
-		return c.UploadFile(ctx, path, ref)
-	}
-	if err := ref.validate(); err != nil {
-		return err
-	}
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	return c.uploadOutputFileReader(ctx, f, ref)
-}
-
-func (c Client) uploadOutputFileReader(ctx context.Context, f io.ReadSeeker, ref FileRef) error {
-	if ref.SizeBytes > fileUploadChunkSize {
-		return c.uploadFileReader(ctx, f, ref, "")
+		return c.uploadFileReader(ctx, f, ref, purpose)
 	}
 	source := &uploadSource{ctx: ctx, reader: f, digest: sha256.New(), expected: ref.SizeBytes}
 	if err := source.start(0); err != nil {
@@ -44,9 +27,13 @@ func (c Client) uploadOutputFileReader(ctx context.Context, f io.ReadSeeker, ref
 		c.uploadTiming = &c.publication.timing
 	}
 	body := &uploadBody{reader: io.LimitReader(source, ref.SizeBytes)}
+	metadata := "sha256 " + base64.StdEncoding.EncodeToString([]byte(ref.SHA256))
+	if purpose != "" {
+		metadata += ",purpose " + base64.StdEncoding.EncodeToString([]byte(purpose))
+	}
 	res, err := c.fileRequest(ctx, "POST", "/api/files/uploads/", body, map[string]string{
 		"Tus-Resumable": "1.0.0", "Upload-Length": strconv.FormatInt(ref.SizeBytes, 10),
-		"Upload-Metadata": "sha256 " + base64.StdEncoding.EncodeToString([]byte(ref.SHA256)),
+		"Upload-Metadata": metadata,
 		"Content-Type":    "application/offset+octet-stream",
 	}, ref.SizeBytes)
 	body.Close() // Fence net/http's asynchronous reader before verification/seek.
@@ -69,5 +56,5 @@ func (c Client) uploadOutputFileReader(ctx context.Context, f io.ReadSeeker, ref
 			return nil
 		}
 	}
-	return c.uploadFileReader(ctx, f, ref, "")
+	return c.uploadFileReader(ctx, f, ref, purpose)
 }
