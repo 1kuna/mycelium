@@ -2,15 +2,11 @@ package myce
 
 import (
 	"context"
-	"errors"
 	"fmt"
-	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -151,29 +147,6 @@ while :; do sleep .01; done`}
 	}
 }
 
-// The engine observes the exact file handed to Load, rather than merely trusting
-// cache telemetry. It is the only fake boundary besides GPU inventory.
-type auditedModelEngine struct {
-	FakeEngine
-	root    string
-	loads   *sync.Map
-	invalid *sync.Map
-}
-
-func (e *auditedModelEngine) Load(ctx context.Context, m Model) error {
-	if filepath.Dir(m.Path) != e.root || strings.HasSuffix(m.Path, ".partial") {
-		e.invalid.Store(m.Name, "engine received a non-cache or partial path")
-		return errors.New("unverified model path")
-	}
-	if err := verifyModel(m.Path, m); err != nil {
-		e.invalid.Store(m.Name, err.Error())
-		return err
-	}
-	old, _ := e.loads.LoadOrStore(m.Name, new(atomic.Int32))
-	old.(*atomic.Int32).Add(1)
-	return e.FakeEngine.Load(ctx, m)
-}
-
 // Environment restart fault extends the acceptance suite with real binary
 // builder process groups, HTTP, SQLite, worker cache and command execution.
 func TestPreDeployEnvironmentBuildRestart(t *testing.T) {
@@ -260,16 +233,4 @@ func TestPreDeployEnvironmentBuildRestart(t *testing.T) {
 	if j := job(t, q, j.ID); j.Attempt != 1 || j.Losses != 0 {
 		t.Fatal("build restart counted as an execution loss", j)
 	}
-}
-
-// eventPollWriter records whether the event handler answered before its poll ended.
-type eventPollWriter struct {
-	http.ResponseWriter
-	wrote bool
-}
-
-func (w *eventPollWriter) WriteHeader(code int) { w.wrote = true; w.ResponseWriter.WriteHeader(code) }
-func (w *eventPollWriter) Write(b []byte) (int, error) {
-	w.wrote = true
-	return w.ResponseWriter.Write(b)
 }

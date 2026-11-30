@@ -8,15 +8,6 @@ import (
 	"time"
 )
 
-func workHistorySnapshot(t *testing.T, q *Queue) Snapshot {
-	t.Helper()
-	s, err := q.Snapshot()
-	if err != nil {
-		t.Fatal(err)
-	}
-	return s
-}
-
 func observationFixture(t *testing.T) (*Queue, *fakeClock, Machine, Spec) {
 	t.Helper()
 	q, clock := fixture(t)

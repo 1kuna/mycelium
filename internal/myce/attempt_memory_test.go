@@ -6,7 +6,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"sync/atomic"
 	"testing"
 )
 
@@ -64,24 +63,6 @@ func TestAttemptMemoryCeilingEventsConstrainPeak(t *testing.T) {
 			}
 		})
 	}
-}
-
-type nonreclaimableSamplingFS struct {
-	memoryFS
-	reads   atomic.Int32
-	sampled chan struct{}
-	missing bool
-}
-
-func (f *nonreclaimableSamplingFS) ReadFile(path string) ([]byte, error) {
-	b, err := f.memoryFS.ReadFile(path)
-	if filepath.Base(path) == "memory.stat" && f.reads.Add(1) == 2 {
-		close(f.sampled)
-		if f.missing {
-			return []byte("anon 4021977088\nkernel 17985536\nshmem 4096\n"), nil
-		}
-	}
-	return b, err
 }
 
 func TestAttemptMemoryDeviceAccounting(t *testing.T) {

@@ -41,33 +41,6 @@ func incidentPeer(t *testing.T, q *Queue, m *Machine, id string) Machine {
 	return peer
 }
 
-func incidentVariantFixture(t *testing.T, capGB float64) (*Queue, *fakeClock, Machine, Spec) {
-	t.Helper()
-	q, clock := fixture(t)
-	e := compositionExtension(t, false)
-	e.Kinds = nil
-	v := &e.Variants[0]
-	v.Target = ExecutionTarget{OS: "linux", Arch: "amd64", Platform: "cpu"}
-	v.Needs = ResourceNeeds{CPUCores: 1, Memory: "auto"}
-	v.Execution.Main.MemoryGB = capGB
-	delete(v.Baselines, "kind:sample")
-	v.References = map[string]WorkReference{"extension:sample": {InputShape: "small-v1", Unit: "records", Units: 10}}
-	e = freezeComposition(t, e)
-	if err := q.AddExtension(e); err != nil {
-		t.Fatal(err)
-	}
-	m := cpuMachine("variant-worker", "variant-host", "cpu", 8, 64)
-	// #1645 refuses unguarded unknown CPU work, even with measured RAM.
-	m.MemoryEnforcement = cgroupMemoryEnforcement
-	m.ExtensionFingerprint = "cpu-v1"
-	report := newExtensionReport(e, &m, "extension:sample")
-	report.Setup, report.Qualified, report.CheckID = true, true, "check"
-	m.ExtensionReports = []ExtensionReport{report}
-	check(t, q, m, nil)
-	s := Spec{Name: "variant-work", Project: "synthetic", Extension: extensionKey(e), Workload: &Workload{InputShape: "small-v1", Units: 10}}
-	return q, clock, m, s
-}
-
 func TestHealthIncidentHealthyDemandLeavesNoHistory(t *testing.T) {
 	q, _, m, s := observationFixture(t)
 	s.Needs.Memory = "auto"

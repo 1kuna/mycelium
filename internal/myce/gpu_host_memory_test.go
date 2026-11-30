@@ -12,11 +12,6 @@ import (
 	"time"
 )
 
-func gpuHostFixturePeak(driver, drop float64) *GPUHostMemory {
-	outside := max(driver, .2)
-	return &GPUHostMemory{DriverGB: &driver, HostDropGB: &drop, OutsideGB: &outside}
-}
-
 func xeHostFD(client, pci string, kib int) string {
 	return fmt.Sprintf("drm-driver: xe\ndrm-client-id: %s\ndrm-pdev: %s\ndrm-total-system: 0\ndrm-resident-system: 0\ndrm-total-gtt: %d KiB\ndrm-resident-gtt: %d KiB\ndrm-resident-vram0: 8192 MiB\n", client, pci, kib, kib)
 }

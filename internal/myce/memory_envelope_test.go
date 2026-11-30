@@ -6,45 +6,12 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"testing"
 )
 
 // #519: an accepted Linux cgroup peak times 2.5 used to strand Darwin
 // despite its only local peak being constrained (and therefore no upper bound).
-
-func unifiedAutoFixture(t *testing.T, memberCap float64) (*Queue, *fakeClock, Machine, Spec) {
-	t.Helper()
-	q, clock := fixture(t)
-	e := compositionExtension(t, false)
-	e.Kinds = nil
-	v := &e.Variants[0]
-	v.Target = ExecutionTarget{OS: "linux", Arch: "arm64", Platform: "cuda"}
-	v.Needs = ResourceNeeds{MemoryGB: .0625, HostMemoryGB: .015625}
-	v.Execution.Main.MemoryGB = memberCap
-	delete(v.Baselines, "kind:sample")
-	v.References = map[string]WorkReference{"extension:sample": {InputShape: "small-v1", Unit: "records", Units: 10}}
-	e = freezeComposition(t, e)
-	if err := q.AddExtension(e); err != nil {
-		t.Fatal(err)
-	}
-	m := cpuMachine("unified", "shared-host", "cuda", 8, 101)
-	m.HostMemoryBudgetGB, m.MemoryCeilingSlackGB = 64, .125
-	m.MemoryEnforcement = "memory ceilings enforced (cgroup v2)"
-	m.CapabilityProfile.Arch, m.CapabilityProfile.MemoryLayout = "arm64", "unified"
-	m.CapabilityProfile.SystemMemoryBytes = 128 << 30
-	m.MemoryObservation = &HostMemoryObservation{TotalGB: 128}
-	d := MachineDevice{ID: "0", Platform: "cuda", Identity: "synthetic-gb10", Selector: "0", MemoryMode: "unified", ReserveMemoryGB: 16, BudgetGB: 101, FreeMemoryGB: 101, UnifiedMemory: true, MemoryMeasured: true, ExtensionFingerprint: "unified-v1"}
-	target := d.machine(m)
-	report := newExtensionReport(e, &target, "extension:sample")
-	report.Setup, report.Qualified, report.CheckID = true, true, "check"
-	d.ExtensionReports = []ExtensionReport{report}
-	m.Devices = []MachineDevice{d}
-	machineCheck(t, q, m)
-	s := Spec{Name: "memory", Project: "synthetic", RequireTarget: true, Extension: extensionKey(e), Needs: ResourceNeeds{Memory: "auto"}, Workload: &Workload{InputShape: "small-v1", Units: 10}}
-	return q, clock, m, s
-}
 
 type envelopePeakFS struct {
 	fakeMemoryFS
@@ -104,27 +71,6 @@ func TestMemoryEnvelopeNativeGroupPeak(t *testing.T) {
 
 // A previously accepted explicit-cap peak must stop seeding auto once a
 // comparable explicit attempt fails at its ceiling.
-
-func envelopeCeilingPeak(t *testing.T, capGB float64) *AttemptMemoryPeak {
-	t.Helper()
-	a, err := fakeCeilings(t).create("attempt-bound", int64(capGB*(1<<30)), 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for name, value := range map[string]string{
-		"memory.stat":   "anon " + strconv.FormatInt(int64(capGB*(1<<30)), 10) + "\nkernel 0\nshmem 0\n",
-		"memory.events": "max 9907\nhigh 0\noom 0\noom_kill 0\n",
-	} {
-		if err := os.WriteFile(filepath.Join(a.path, name), []byte(value), 0600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	peak := a.peak()
-	if peak == nil || !peak.Constrained {
-		t.Fatal("resident ceiling pressure was not classified")
-	}
-	return peak
-}
 
 // A qualified floor-free variant with an accepted peak on the fake clock.
 func floorFreeFitFixture(t *testing.T, allowance float64) (*Queue, *fakeClock, Machine, Spec) {
