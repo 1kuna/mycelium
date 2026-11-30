@@ -1,16 +1,14 @@
-package main
+package myce
 
 import (
 	"errors"
 	"net"
 	"strings"
 	"time"
-
-	"mycelium/internal/myce"
 )
 
 // Startup telemetry contains phase names and durations only, never host data.
-func queueStartupTrace(clock myce.Clock, logf func(string, ...any)) func(string) {
+func queueStartupTrace(clock Clock, logf func(string, ...any)) func(string) {
 	started := clock.Now()
 	previous := started
 	return func(phase string) {

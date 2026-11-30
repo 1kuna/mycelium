@@ -8,11 +8,9 @@ import (
 	"fmt"
 	"log"
 	"net"
-	"net/http"
 	neturl "net/url"
 	"os"
 	"os/signal"
-	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -547,350 +545,53 @@ func runWithJoiningDiscovery(args []string, probe myce.MachineProbe, joiningDisc
 			return errors.Join(err, d.Close())
 		}
 	case "queue":
-		notifySocket := os.Getenv("NOTIFY_SOCKET")
-		if err := os.Unsetenv("NOTIFY_SOCKET"); err != nil {
-			return err
-		}
-		startupPhase := queueStartupTrace(myce.RealClock{}, log.Printf)
-		// Reject invalid admission limits before opening storage and starting
-		// background checkpoint preparation.
-		if *uploadSpoolBytes == 0 || *uploadSpoolBytes < -1 {
-			return errors.New("upload-spool-bytes must be positive or -1 for automatic capacity")
-		}
-		debugListener, debugServer, err := queueDebugListener(*debugListen)
-		if err != nil {
-			return err
-		}
-		if debugListener != nil {
-			defer debugListener.Close()
-			defer debugServer.Close()
-		}
 		if f.NArg() != 0 {
 			return errors.New("queue accepts flags only")
 		}
-		if err := myce.CheckQueueGPUDescriptors(); err != nil {
-			return err
-		}
-
-		if err := myce.PrepareStateRoots(myce.QueueStateRoots(*db, *uploadSpoolDir, *fileStore, *identityDir, *discovery)...); err != nil {
-			return err
-		}
-
-		if *healthStorageDelay <= 0 {
-			return errors.New("health-storage-delay must be positive")
-		}
-		if *checkpointExpiryGrace <= 0 {
-			return errors.New("checkpoint-expiry-grace must be positive")
-		}
-		queueOptions := []myce.QueueOption{myce.WithQueueCommitUnderLock(*queueCommitUnderLock), myce.WithCheckpointShards(), myce.WithFileStoreProductionReserve(*fileStoreProductionReserve), myce.WithFileStore(*fileStore, *fileStoreLimit, !nasConfigured), myce.WithOutputDeliveryRoot(*outputDeliveryRoot), myce.WithHealthStorageDelay(*healthStorageDelay), myce.WithCheckpointExpiryGrace(*checkpointExpiryGrace)}
-		// The single queue applies these settings once. A shared member
-		// applies them to the queue that each of its coordinator turns opens.
-		configureQueue := func(ctx context.Context, q *myce.Queue, shared bool) (err error) {
-			if err = q.ConfigureHealthNotifier(ctx, *healthNotify); err != nil {
-				return err
-			}
-			if *serviceConfigPath != "" {
-				c, e := myce.ReadServiceConfig(*serviceConfigPath)
-				if e != nil {
-					return e
-				}
-				if e = q.ConfigureFleetService(c); e != nil {
-					return e
-				}
-			}
-
-			if err = q.ConfigureFileRetention(*fileRetention); err != nil {
-				return err
-			}
-			startupPhase("service_and_retention")
-			if *releaseManifest != "" || *releaseKey != "" || *releaseURL != "" || *releaseCA != "" {
-				data, e := os.ReadFile(*releaseManifest)
-				if e != nil {
-					return e
-				}
-				key, e := myce.ReadReleasePublicKey(*releaseKey)
-				if e != nil {
-					return e
-				}
-				var ca []byte
-				if *releaseCA != "" {
-					ca, e = os.ReadFile(*releaseCA)
-					if e != nil {
-						return e
-					}
-				}
-				if e = q.ConfigureStartupEnrollmentRelease(data, key, *releaseURL, string(ca), *allowReleaseDowngrade); e != nil {
-					return e
-				}
-			}
-
-			if nasConfigured && *discovery {
-				if err = q.ConfigureOnboardingNAS(ctx, probe.OS, probe.Command); err != nil {
-					return err
-				}
-			}
-			if !nasConfigured {
-				if err = os.MkdirAll(*checkpoint, 0700); err != nil {
-					return err
-				}
-			}
-			if *hostConfig != "" {
-				if err = q.ConfigureHosts(hosts); err != nil {
-					return err
-				}
-			}
-			startupPhase("catalogs_and_host_policy")
-			if err = q.ConfigureLogRetention(*logRetention); err != nil {
-				return err
-			}
-			startupPhase("log_retention")
-			if !shared {
-				// A shared member owns one spool across all of its turns.
-				if err = q.ConfigureUploadSpool(*uploadSpoolDir, *uploadSpoolBytes); err != nil {
-					return err
-				}
-			}
-			startupPhase("upload_spool")
-			if err = q.ConfigureEnvironments(ec); err != nil {
-				return err
-			}
-			startupPhase("environments")
-			if err = q.ConfigureModels(mc); err != nil {
-				return err
-			}
-			startupPhase("models")
-			if *projectConfig != "" {
-				policies, e := myce.ReadProjectPolicies(*projectConfig)
-				if e != nil {
-					return e
-				}
-				if e = q.SeedProjects(policies); e != nil {
-					return e
-				}
-			}
-			if err = q.SetProductionInfrastructureRetries(*productionRetries); err != nil {
-				return err
-			}
-			q.SetRestartGrace(*restartGrace)
-			if err = q.SetLossTimeouts(*productionLoss, *deadlineLoss, *experimentLoss); err != nil {
-				return err
-			}
-			startupPhase("policy")
-			return nil
-		}
-		if *sharedAuthority != "" {
-			if endpoint, err := neturl.Parse(*url); err != nil || net.ParseIP(endpoint.Hostname()).IsLoopback() || endpoint.Hostname() == "localhost" {
-				return errors.New("a shared queue member needs --queue set to its own address on the local network, which the other members use")
-			}
-			if debugListener != nil {
-				go func() { _ = debugServer.Serve(debugListener) }()
-			}
-			return serveSharedQueueMember(ctx, myce.SharedQueueMemberConfig{
-				Postgres: *sharedAuthority, PostgresPasswordFile: *sharedPasswordFile,
-				Database: *db, Checkpoints: *checkpoint, FileStore: *fileStore, Token: *token, Clock: myce.RealClock{},
-				Endpoint: *url, FileStoreBytes: *fileStoreLimit, UploadSpoolDir: *uploadSpoolDir, UploadSpoolBytes: *uploadSpoolBytes,
-				Options:   append([]myce.QueueOption{myce.WithStartupTrace(queueStartupTrace(myce.RealClock{}, log.Printf))}, queueOptions...),
-				Configure: func(ctx context.Context, q *myce.Queue) error { return configureQueue(ctx, q, true) },
-				// Members never seed an empty authority: cutover imports first.
-				AwaitImport: true,
-			}, sharedMemberListeners{address: *address, discovery: *discovery, discoveryListen: *discoveryListen, identityDir: *identityDir, serviceConfig: *serviceConfigPath, db: *db, notifySocket: notifySocket})
-		}
-		q, err := myce.Open(*db, *checkpoint, myce.RealClock{}, append([]myce.QueueOption{myce.WithStartupTrace(queueStartupTrace(myce.RealClock{}, log.Printf))}, queueOptions...)...)
-		if err != nil {
-			return err
-		}
-		defer q.Close()
-		startupPhase("load_state")
-		if err = configureQueue(ctx, q, false); err != nil {
-			return err
-		}
-		listener, err := listenWithRetry(ctx, *address, net.Listen, myce.RealClock{}, waitForBind, log.Printf)
-		if err != nil {
-			if errors.Is(err, context.Canceled) {
-				return nil
-			}
-			return err
-		}
-
-		defer listener.Close()
-		var queueServers []*http.Server
-		if *discovery {
-			dir := *identityDir
-			if dir == "" {
-				dir = *db + ".joining"
-			}
-			identity, e := myce.LoadJoiningIdentity(dir)
-			if e != nil {
-				return e
-			}
-			tlsListener, e := myce.ListenJoining(listener.Addr(), *discoveryListen, *serviceConfigPath, dir, func(bind string) (net.Listener, error) {
-				return listenWithRetry(ctx, bind, net.Listen, myce.RealClock{}, waitForBind, log.Printf)
-			}, log.Printf)
-			if e != nil {
-				if errors.Is(e, context.Canceled) {
-					return nil
-				}
-				return e
-			}
-			defer tlsListener.Close()
-			joiningServer, _, e := myce.ServeJoining(tlsListener, myce.API{Queue: q, Token: *token}.HandlerWithJoiningIdentity(identity.Fingerprint()), identity)
-			if e != nil {
-				return e
-			}
-			defer joiningServer.Close()
-			queueServers = append(queueServers, joiningServer)
-			defer q.BeginShutdown()
-			withdraw, e := myce.AdvertiseJoining(tlsListener.Addr(), identity.Fingerprint())
-			if e != nil {
-				fmt.Fprintln(os.Stderr, "Discovery unavailable; use a saved HTTPS joining address")
-			} else {
-				defer withdraw()
-			}
-			fmt.Printf("Mycelium joining: https://%s\n", tlsListener.Addr())
-		}
-		server := &http.Server{Handler: myce.API{Queue: q, Token: *token}.Handler(), ReadHeaderTimeout: 5 * time.Second, ConnContext: myce.QueueConnectionContext}
-		queueServers = append(queueServers, server)
-		errs := make(chan error, 3)
-		if debugListener != nil {
-			go func() { errs <- debugServer.Serve(debugListener) }()
-			fmt.Printf("Mycelium queue debug: http://%s\n", debugListener.Addr())
-		}
-		go func() { errs <- server.Serve(listener) }()
-		// Open has already restored restart custody. Periodic diagnostics and
-		// retention can run alongside requests as in steady state.
-		go func() { errs <- q.Run(ctx) }()
-		fmt.Printf("Mycelium queue: http://%s\n", listener.Addr())
-		startupPhase("listener_ready")
-		if err = notifyQueueReady(notifySocket); err == nil {
-			select {
-			case <-ctx.Done():
-			case err = <-errs:
-			}
-		}
-		q.BeginShutdown()
-		stop()
-		shutdown, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		return errors.Join(err, q.ShutdownServers(shutdown, queueServers...))
+		return (myce.QueueServiceConfig{
+			Address: *address, Database: *db, Checkpoints: *checkpoint, Endpoint: *url, Token: *token,
+			FileStore: *fileStore, FileStoreBytes: *fileStoreLimit, FileRetention: *fileRetention,
+			FileStoreProductionReserve: *fileStoreProductionReserve, OutputDeliveryRoot: *outputDeliveryRoot,
+			UploadSpoolDir: *uploadSpoolDir, UploadSpoolBytes: *uploadSpoolBytes,
+			IdentityDir: *identityDir, DiscoveryListen: *discoveryListen, Discovery: *discovery,
+			DebugListen: *debugListen, HealthNotify: *healthNotify, HealthStorageDelay: *healthStorageDelay,
+			CheckpointExpiryGrace: *checkpointExpiryGrace, ServiceConfigPath: *serviceConfigPath,
+			HostConfigPath: *hostConfig, ProjectConfigPath: *projectConfig, ReleaseManifest: *releaseManifest,
+			ReleaseKey: *releaseKey, ReleaseURL: *releaseURL, ReleaseCA: *releaseCA,
+			AllowReleaseDowngrade: *allowReleaseDowngrade, NASConfigured: nasConfigured,
+			SharedAuthority: *sharedAuthority, SharedAuthorityPasswordFile: *sharedPasswordFile,
+			LogRetention: *logRetention, ProductionRetries: *productionRetries, CommitUnderLock: *queueCommitUnderLock,
+			ProductionLossTimeout: *productionLoss, DeadlineLossTimeout: *deadlineLoss,
+			ExperimentLossTimeout: *experimentLoss, RestartGrace: *restartGrace,
+			Probe: probe, HostPolicies: hosts, Environments: ec, Models: mc,
+		}).Serve(ctx, os.Stdout, os.Stderr)
 	case "join":
-		if *cpuReserve < 0 || *cpuBudget < 0 {
-			return errors.New("CPU reserve and allowance must be nonnegative")
-		}
-		if *maxJobs < 0 {
-			return errors.New("max-jobs must be nonnegative")
-		}
-		options := joinGPUOptions{*gpu, *device, *memoryMode, *memory, *reserve}
 		explicit := map[string]bool{}
 		f.Visit(func(v *flag.Flag) { explicit[v.Name] = true })
-		options, err = detectJoinGPU(ctx, probe, options, explicit)
-		if err != nil {
-			return err
-		}
-		*gpu, *device, *memoryMode, *memory, *reserve = options.platform, options.device, options.mode, options.memory, options.reserve
-		binding := strings.TrimSpace(strings.Split(*device, ",")[0])
-		// Keep the host ledger unified even when auto was explicitly selected.
-		// Inventory reports probe failures; they must not prevent CPU startup.
-		unified, _ := probe.DetectUnifiedMemory(ctx, *gpu, binding, *memoryMode)
-		var deviceConfig []myce.DeviceInstall
-		if *deviceSettings != "" {
-			if err := json.Unmarshal([]byte(*deviceSettings), &deviceConfig); err != nil {
-				return err
-			}
-		} else if workerConfig != nil {
-			deviceConfig = workerConfig.MachineDevices
-		}
-		if err := myce.ValidateDeviceSettings(deviceConfig); err != nil {
-			return err
-		}
-		reserves := myce.ServiceConfig{
-			Role: "worker", MachineDevices: deviceConfig, ReserveHostMemoryGB: *hostReserve,
-			Detection: myce.Detection{Platform: *gpu, MemoryMode: *memoryMode, ReserveGB: *reserve},
-		}
-		if unified {
-			reserves.Detection.MemoryMode = "unified"
-		}
-		reserves = reserves.MigrateUnifiedMemoryReserve()
-		if workerConfig == nil && reserves.ReserveHostMemoryGB != *hostReserve {
-			return myce.ErrUnifiedMemoryReserve
-		}
-		*reserve, deviceConfig = reserves.Detection.ReserveGB, reserves.MachineDevices
-		ramReserve, sourceReserve := reserves.ReserveHostMemoryGB, *reserve
-		if unified {
-			sourceReserve = ramReserve
-		}
-		source, err := myce.NewDeviceMemorySource(*gpu, binding, *memory, sourceReserve, *memoryMode)
-		if err != nil {
-			return err
-		}
-		if _, err := myce.MemoryCeilingConfig(*hostBudget, *memorySlack, *memorySwap); err != nil {
-			return err
-		}
-		if *heartbeat <= 0 {
-			return errors.New("heartbeat must be positive")
-		}
-		if *copyParallel < 1 {
-			return errors.New("model-copy-parallel must be positive")
-		}
-		var joiningNetwork *myce.JoiningNetworkStatus
-		if invitation != nil {
-			path := *joiningFile
-			explicit := ""
-			f.Visit(func(v *flag.Flag) {
-				if v.Name == "queue" {
-					explicit = *url
-				}
-			})
-			resolve := func(ctx context.Context) (myce.Client, error) {
-				resolveCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
-				defer cancel()
-				client, err := myce.ResolveJoiningWorker(resolveCtx, *invitation, path, explicit, joiningDiscovery)
-				joiningNetwork.Observe(err)
-				return client, err
-			}
-			if runtime.GOOS == "darwin" {
-				if *custodian == "" {
-					joiningNetwork = myce.NewJoiningNetworkStatus(path)
-					defer joiningNetwork.Observe(nil)
-				}
-				client, err = resolveWorkerJoining(ctx, resolve, waitPause)
-			} else {
-				client, err = resolve(ctx)
-			}
-			if err != nil {
-				return err
-			}
-		}
-		if *serviceConfigPath == "" {
-			kindCtx, cancel := myce.SetupTimeout(ctx)
-			*laptop = probe.IsLaptop(kindCtx)
-			cancel()
-			*dailyUse, *desktop = *laptop, !*laptop
-		}
-		w := myce.Worker{JoiningNetwork: joiningNetwork, NativeReadRoots: []string(nativeReadRoots), NativeExecuteRoots: []string(nativeExecuteRoots), Enrollment: *enrollment, DeviceSettings: deviceConfig, FileCacheRoot: *fileCache, FileCacheLimit: *fileCacheLimit, DailyUse: *dailyUse, Laptop: *laptop, Desktop: *desktop, ExtensionRoot: *extensionRoot, JobFileRoot: *jobFileRoot, RequireMemoryCeilings: *requireCeilings, MemorySwapMaxBytes: *memorySwap, GPUTelemetryHelper: *gpuTelemetryHelper, LogRetention: *logRetention, Unit: workerUnit, SuperviseProcess: true, HostMemoryReserveGB: ramReserve, DeviceBinding: binding, EnvironmentSourceRoot: *environmentSourceRoot, EnvironmentRoot: *environmentRoot, EnvironmentLimit: *environmentLimit, SecretRoot: *secretRoot, CopyParallel: *copyParallel, CacheRoot: *cacheRoot, ModelRoot: *modelRoot, CacheLimit: *cacheLimit, MemorySource: source, FixedAcceleratorMemory: *memoryMode == "fixed", MemoryMeasured: myce.AcceleratorMemoryMeasured(*gpu, *memoryMode), CheckpointRoot: *workerCheckpoint, Interval: *heartbeat, ModelConfig: mc, ModelListen: *modelListen, ModelAdvertise: *modelAdvertise, StateDir: *stateDir, Client: client, Machine: myce.Machine{CPUReserveCores: *cpuReserve, CPUBudgetCores: *cpuBudget, MaxJobs: *maxJobs, HostMemoryBudgetGB: *hostBudget, HostMemoryBudgetMeasured: *hostBudgetMeasured, MemoryCeilingSlackGB: *memorySlack, HostID: *hostID, UnifiedMemory: unified, HostMemoryMeasured: true, ID: *name, GPU: *gpu, Device: *device, FreeMemoryGB: *memory, ReservedMemoryGB: *reserve, Environments: split(*environments), Models: split(*models)}}
-		nasFree := w.JobFileRoot == "" && w.CheckpointRoot == ""
-		if workerConfig != nil {
-			w.ServiceConfig = workerConfig
-			nasFree = workerConfig.NAS == "" && w.CheckpointRoot == ""
-		}
-		if nasFree {
-			w.ReportNASFree()
-		}
-		fmt.Printf("Joining as %s\n", w)
-		w.Custodian = *custodian
-		if w.ServiceConfig == nil && w.Custodian == "" {
-			// Ctrl-C requests planned leave. SIGTERM or a leave that loses queue
-			// contact stops locally and keeps unpublished custody for restart.
-			leave, stopLeave := signal.NotifyContext(context.Background(), os.Interrupt)
-			defer stopLeave()
-			restart, stopRestart := signal.NotifyContext(context.Background(), syscall.SIGTERM)
-			defer stopRestart()
-			if ctx.Err() != nil {
-				return nil // Signaled before these contexts could see it; nothing has joined.
-			}
-			w.Restart = restart
-			return w.Run(leave)
-		}
-		return w.Run(ctx)
+		return (myce.WorkerStartup{
+			Probe: probe, Discovery: joiningDiscovery, Invitation: invitation, JoiningFile: *joiningFile,
+			QueueAddressExplicit: explicit["queue"], MemoryMode: *memoryMode,
+			ExplicitGPUOptions: explicit, DeviceSettings: *deviceSettings,
+			Worker: myce.Worker{
+				ServiceConfig: workerConfig, Custodian: *custodian, Unit: workerUnit,
+				NativeReadRoots: []string(nativeReadRoots), NativeExecuteRoots: []string(nativeExecuteRoots),
+				Enrollment: *enrollment, FileCacheRoot: *fileCache, FileCacheLimit: *fileCacheLimit,
+				DailyUse: *dailyUse, Laptop: *laptop, Desktop: *desktop, ExtensionRoot: *extensionRoot,
+				HostMemoryReserveGB: *hostReserve,
+				JobFileRoot:         *jobFileRoot, RequireMemoryCeilings: *requireCeilings, MemorySwapMaxBytes: *memorySwap,
+				GPUTelemetryHelper: *gpuTelemetryHelper, LogRetention: *logRetention, SuperviseProcess: true,
+				EnvironmentSourceRoot: *environmentSourceRoot, EnvironmentRoot: *environmentRoot, EnvironmentLimit: *environmentLimit,
+				SecretRoot: *secretRoot, CopyParallel: *copyParallel, CacheRoot: *cacheRoot, ModelRoot: *modelRoot, CacheLimit: *cacheLimit,
+				CheckpointRoot: *workerCheckpoint, Interval: *heartbeat, ModelConfig: mc, ModelListen: *modelListen,
+				ModelAdvertise: *modelAdvertise, StateDir: *stateDir, Client: client,
+				Machine: myce.Machine{
+					CPUReserveCores: *cpuReserve, CPUBudgetCores: *cpuBudget, MaxJobs: *maxJobs,
+					HostMemoryBudgetGB: *hostBudget, HostMemoryBudgetMeasured: *hostBudgetMeasured, MemoryCeilingSlackGB: *memorySlack,
+					HostID: *hostID, ID: *name, GPU: *gpu, Device: *device, FreeMemoryGB: *memory, ReservedMemoryGB: *reserve,
+					Environments: split(*environments), Models: split(*models),
+				},
+			},
+		}).Run(ctx, os.Stdout, os.Stderr)
 	default:
 		return fmt.Errorf("unknown command %q", args[0])
 	}

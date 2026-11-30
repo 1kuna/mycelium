@@ -1,4 +1,4 @@
-package main
+package myce
 
 import (
 	"context"
@@ -62,7 +62,7 @@ func TestListenRetry(t *testing.T) {
 func TestListenRetryCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	calls := 0
-	_, err := listenWithRetry(ctx, "host:7331", func(string, string) (net.Listener, error) { calls++; cancel(); return nil, syscall.EADDRNOTAVAIL }, &bindClock{}, waitForBind, func(string, ...any) {})
+	_, err := listenWithRetry(ctx, "host:7331", func(string, string) (net.Listener, error) { calls++; cancel(); return nil, syscall.EADDRNOTAVAIL }, &bindClock{}, startupPause, func(string, ...any) {})
 	if !errors.Is(err, context.Canceled) || calls != 1 {
 		t.Fatalf("calls=%d err=%v", calls, err)
 	}

@@ -25,7 +25,7 @@ func policyCommand(args []string, out io.Writer) error {
 }
 
 func TestPolicyCLI(t *testing.T) {
-	clock := &bindClock{now: time.Date(2026, 10, 19, 12, 0, 0, 0, time.UTC)}
+	clock := &fixtureClock{now: time.Date(2026, 10, 19, 12, 0, 0, 0, time.UTC)}
 	q, err := myce.Open(filepath.Join(t.TempDir(), "queue.db"), t.TempDir(), clock)
 	if err != nil {
 		t.Fatal(err)
@@ -154,7 +154,7 @@ func TestPolicyCLIRollingUpgradeKeepsHostHolds(t *testing.T) {
 		t.Fatal("older queue rejected an unchanged export:", err)
 	}
 
-	q, err := myce.Open(filepath.Join(t.TempDir(), "queue.db"), t.TempDir(), &bindClock{now: time.Date(2026, 10, 19, 12, 0, 0, 0, time.UTC)})
+	q, err := myce.Open(filepath.Join(t.TempDir(), "queue.db"), t.TempDir(), &fixtureClock{now: time.Date(2026, 10, 19, 12, 0, 0, 0, time.UTC)})
 	if err != nil {
 		t.Fatal(err)
 	}

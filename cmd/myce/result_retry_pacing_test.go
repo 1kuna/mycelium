@@ -18,9 +18,9 @@ import (
 	"mycelium/internal/myce"
 )
 
-type resultPacingClock struct{ now time.Time }
+type fixtureClock struct{ now time.Time }
 
-func (c *resultPacingClock) Now() time.Time { return c.now }
+func (c *fixtureClock) Now() time.Time { return c.now }
 
 type resultPacingTransport func(*http.Request) (*http.Response, error)
 
@@ -30,7 +30,7 @@ func TestResultRetryPacingCurrentPressure(t *testing.T) {
 	for _, recovery := range []bool{false, true} {
 		for _, bounded := range []bool{false, true} {
 			t.Run(fmt.Sprintf("recovery=%v/deadline=%v", recovery, bounded), func(t *testing.T) {
-				clock := &resultPacingClock{now: time.Now()}
+				clock := &fixtureClock{now: time.Now()}
 				start := clock.Now()
 				ctx := context.Background()
 				if bounded {

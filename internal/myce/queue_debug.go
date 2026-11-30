@@ -1,4 +1,4 @@
-package main
+package myce
 
 import (
 	"encoding/json"
@@ -30,7 +30,8 @@ func queueDebugListener(address string) (net.Listener, *http.Server, error) {
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /debug/pprof/", pprof.Index)
-	mux.HandleFunc("GET /debug/pprof/cmdline", pprof.Cmdline)
+	// The runtime's cmdline handler can expose credentials passed at startup.
+	mux.HandleFunc("GET /debug/pprof/cmdline", http.NotFound)
 	mux.HandleFunc("GET /debug/pprof/profile", pprof.Profile)
 	mux.HandleFunc("GET /debug/pprof/symbol", pprof.Symbol)
 	mux.HandleFunc("GET /debug/pprof/trace", pprof.Trace)
