@@ -36,7 +36,7 @@ accelerators as components (MY-06).
    file watching, submission and publication.
 2. **The queue owns GPU work.** Apps submit commands or model calls rather than
    keeping their own GPU processes between jobs. An idle model unloads after its
-   [idle interval](services.md#scheduling-draining-and-recovery) or when
+   [idle interval](services.md#model-catalog-and-worker-setup) or when
    higher-priority work needs the memory.
 3. **Progress can move.** A job that saves progress continues on another
    compatible machine from its last accepted save. Results are attempt-specific,
@@ -205,7 +205,7 @@ alone never counts as loss. Experiments and deadline jobs fail after three
 counted infrastructure losses; production requeues at most twice, then fails
 with `infrastructure_retries_exhausted`. Planned stops count toward neither.
 See [adaptive worker loss](status.md#queue-restart-grace)
-and [retries and start windows](jobs.md#scheduling-and-results).
+and [retries and start windows](scheduling.md).
 
 **Power and network loss are normal.** Nothing durable is lost and uncertainty
 is never treated as release.
@@ -376,7 +376,7 @@ Splitting follows measured capability and output parity (MY-07, MY-19).
   its producer fails, and is aborted when the producer is cancelled.
 - There is one producer edge per job: no general workflow language.
 
-See [declared pieces](jobs.md#declared-independent-pieces) and
+See [declared pieces](jobs.md#plain-command-pieces) and
 [dependencies](jobs.md#start-a-consumer-when-one-piece-is-accepted).
 
 ### Per-piece accepted-output dependencies
