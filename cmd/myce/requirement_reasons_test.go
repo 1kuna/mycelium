@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -71,8 +72,12 @@ func TestRequirementReasonsAdapterAndProfileSubmission(t *testing.T) {
 			if err := readProfileJSON(path, &saved); err != nil || saved.Spec.RequirementReasons["host"] != receipt.Spec.RequirementReasons["host"] {
 				t.Fatal("durable receipt lost map", err)
 			}
+			wantReasons := []myce.RequirementReasonStatus{
+				{Constraint: "host", ReasonSource: "authored", Source: "spec.requirement_reasons[host]"},
+				{Constraint: "target", ReasonSource: "missing", Source: "spec.requirement_reasons[target]"},
+			}
 			got, err := d.Client().Wait(ctx, receipt.JobID)
-			if err != nil || got.State != "succeeded" || len(got.RequirementReasons) != 1 || got.RequirementReasons[0] != (myce.RequirementReasonStatus{Constraint: "host", ReasonSource: "authored", Source: "spec.requirement_reasons[host]"}) || len(got.Spec.RequirementReasons) != 0 {
+			if err != nil || got.State != "succeeded" || !slices.Equal(got.RequirementReasons, wantReasons) || len(got.Spec.RequirementReasons) != 0 {
 				t.Fatal("job GET lost safe reason/provenance", got.RequirementReasons, err)
 			}
 			var snapshot myce.Snapshot
@@ -83,7 +88,7 @@ func TestRequirementReasonsAdapterAndProfileSubmission(t *testing.T) {
 			found := false
 			for _, j := range snapshot.Jobs {
 				if j.ID == receipt.JobID {
-					found = len(j.RequirementReasons) == 1 && j.RequirementReasons[0].ReasonSource == "authored"
+					found = slices.Equal(j.RequirementReasons, wantReasons)
 					data, _ := json.Marshal(j)
 					if bytes.Contains(data, []byte("private explanation /private/input")) {
 						t.Fatal("raw prose leaked in status")
@@ -97,7 +102,7 @@ func TestRequirementReasonsAdapterAndProfileSubmission(t *testing.T) {
 	}
 	// Raw job YAML has only the shared Spec field, not the legacy request map.
 	raw := filepath.Join(t.TempDir(), "job.yaml")
-	text := fmt.Sprintf("name: raw-reason\nproject: test\nclass: experiment\nrun: {command: [echo, ok]}\nneeds: {cpu_cores: 1, memory_gb: 1, platform: cpu}\nallowed_machines: [%q]\nrequirement_reasons: {host: 'private raw-job explanation'}\n", host)
+	text := fmt.Sprintf("name: raw-reason\nproject: test\nclass: experiment\nrun: {command: [echo, ok]}\nneeds: {cpu_cores: 1, memory_gb: 1, platform: cpu}\nallowed_machines: [%q]\nrequirement_reasons: {host: 'data_residency: private raw-job explanation'}\n", host)
 	if err := os.WriteFile(raw, []byte(text), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -120,7 +125,7 @@ func TestRequirementReasonsAdapterAndProfileSubmission(t *testing.T) {
 	wait(t, ctx, func() bool {
 		var report bytes.Buffer
 		err := specCommand([]string{"check", "--resolve", "--json", "--queue", server.URL, "--token", "reasons-fixture", raw}, &report, &report)
-		if strings.Contains(report.String(), "Host pin has no declared") || strings.Contains(report.String(), "private raw-job") {
+		if strings.Contains(report.String(), "Host pin is a placement preference") || strings.Contains(report.String(), "private raw-job") {
 			t.Fatal("raw-job explanation ignored or leaked", &report)
 		}
 		if err == nil {

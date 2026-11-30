@@ -27,7 +27,7 @@ func TestRemainingHealthOOMFinalClassification(t *testing.T) {
 func TestRemainingHealthStagingNeedsPositiveRecovery(t *testing.T) {
 	q, c := fixture(t)
 	m := cpuMachine("worker", "host", "cpu", 4, 16)
-	submit(t, q, cpuSpec(1, 1))
+	j := submit(t, q, cpuSpec(1, 1))
 	for range 2 {
 		a := check(t, q, m, nil).Job
 		if a == nil {
@@ -41,6 +41,7 @@ func TestRemainingHealthStagingNeedsPositiveRecovery(t *testing.T) {
 			t.Fatal(err)
 		}
 		requireIncident(t, q, "staging_cache_refused", "attempt-staging/worker", 1, true)
+		advanceHostCooldown(t, q, c, j.ID, &m)
 	}
 	a := check(t, q, m, nil).Job
 	if a == nil {

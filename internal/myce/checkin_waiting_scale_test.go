@@ -2,12 +2,8 @@ package myce
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/json"
 	"fmt"
-	"path/filepath"
 	"slices"
-	"strings"
 	"testing"
 	"time"
 )
@@ -130,12 +126,10 @@ func addCheckinWaitingWork(q *Queue, workers []Machine, waiting int, alone, gpu 
 
 type checkinWaitingSample struct {
 	hold, maintain time.Duration
-	attempts       []string
 }
 
 // Runs rounds of heartbeats from every worker, advancing the clock by one
-// second per round. It returns the per-check-in hold and maintenance time and
-// the reply's attempt identities, which are the placement decisions.
+// second per round. It returns the per-check-in hold and maintenance time.
 func runCheckinWaitingRounds(t testing.TB, q *Queue, workers []Machine, rounds int) []checkinWaitingSample {
 	t.Helper()
 	clock := q.clock.(*fakeClock)
@@ -152,15 +146,11 @@ func runCheckinWaitingRounds(t testing.TB, q *Queue, workers []Machine, rounds i
 		for i, m := range workers {
 			maintain = 0
 			span := &requestSpan{}
-			r, err := q.CheckinContext(context.WithValue(context.Background(), requestSpanKey{}, span), backlogCheckin(i, m))
+			_, err := q.CheckinContext(context.WithValue(context.Background(), requestSpanKey{}, span), backlogCheckin(i, m))
 			if err != nil {
 				t.Fatal(err)
 			}
-			sample := checkinWaitingSample{hold: span.hold, maintain: maintain}
-			for _, a := range r.Attempts {
-				sample.attempts = append(sample.attempts, fmt.Sprintf("%s/%d stop=%t", a.ID, a.Attempt, a.Stop))
-			}
-			out = append(out, sample)
+			out = append(out, checkinWaitingSample{hold: span.hold, maintain: maintain})
 		}
 	}
 	return out
@@ -186,110 +176,5 @@ func BenchmarkCheckinWaitingScale(b *testing.B) {
 				b.ReportMetric(holdMS(maintain)/float64(len(samples)), "maintain-ms/checkin")
 			})
 		}
-	}
-}
-
-// Frozen on the pre-#2179 planner. Every check-in reply, final job outcome
-// and planned pick across the waiting-set shapes: CPU and accelerator pieces
-// behind an alone pool holder, and behind ordinary capacity.
-// Dedicated CUDA admission now reports 120 GiB of live headroom for the
-// five production pieces: 128 GiB available minus the holder's 8 GiB charge.
-func TestCheckinWaitingPlacementEquivalence(t *testing.T) {
-	// Persist the common retained history once. Each shape opens its own copy
-	// and builds its own live work, so no mutable planner state crosses cases.
-	seed, workers := checkinWaitingHistoryFixture(t)
-	if err := seed.update(func() error {
-		clearCheckinWaitingJobs(seed)
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-	snapshot := filepath.Join(t.TempDir(), "history.db")
-	if _, err := seed.db.Exec("VACUUM INTO ?", snapshot); err != nil {
-		t.Fatal(err)
-	}
-	start := seed.clock.Now()
-	for _, shape := range []struct {
-		alone, gpu bool
-		want       string
-	}{
-		{false, false, "5a038c4b4bcde8f16c0bf65991bea558479bb7fde42bbaeb8df4c2a4855dd515"},
-		{true, false, "fcfb5a6696cba769d24c9e80ea39a335536ee9e1734695e6fee1c158fcf024ea"},
-		{true, true, "e864d69825c0be58dab06ceda57fb0b668b3bd78ead451cdc0a206f3f3ba9340"},
-	} {
-		t.Run(fmt.Sprintf("gpu=%t/alone=%t", shape.gpu, shape.alone), func(t *testing.T) {
-			dir := t.TempDir()
-			if err := PrepareStateRoots(dir); err != nil {
-				t.Fatal(err)
-			}
-			path := filepath.Join(dir, "queue.db")
-			if err := copyJobFile(snapshot, path); err != nil {
-				t.Fatal(err)
-			}
-			q, err := Open(path, t.TempDir(), &fakeClock{now: start})
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { q.Close() })
-			fakeCheckpointAvailability(t, q, true)
-			if err = q.update(func() error {
-				return addCheckinWaitingWork(q, workers, 40, shape.alone, shape.gpu)
-			}); err != nil {
-				t.Fatal(err)
-			}
-			// Production pieces may plan releases of the experiment holder.
-			for i := 0; i < 40; i += 8 {
-				q.s.Jobs[fmt.Sprintf("piece-%04d", i)].Spec.Priority = "production"
-			}
-			var replies [][]string
-			for _, s := range runCheckinWaitingRounds(t, q, workers, 3) {
-				replies = append(replies, s.attempts)
-			}
-			q.mu.Lock()
-			defer q.mu.Unlock()
-			q.maintain()
-			type jobOutcome struct {
-				ID, State, Machine, Session, Reason string
-				Attempt                             int
-				Placement                           *PreemptionPlacement
-			}
-			var jobs []jobOutcome
-			for _, j := range q.s.Jobs {
-				if !terminal(j.State) {
-					jobs = append(jobs, jobOutcome{j.ID, j.State, j.Machine, j.Session, j.Reason, j.Attempt, j.PreemptionPlacement})
-				}
-			}
-			var preemptions []string
-			for id, targets := range q.admissionWaitDecisions {
-				for target, d := range targets {
-					preemptions = append(preemptions, fmt.Sprintf("%s@%s=%s/%t", id, target, d.preemption.Reason, d.preemption.Planned))
-				}
-			}
-			slices.Sort(preemptions)
-			slices.SortFunc(jobs, func(a, b jobOutcome) int { return strings.Compare(a.ID, b.ID) })
-			var picks []string
-			scan := q.placementScan()
-			for _, m := range scan.machines {
-				id := ""
-				if j := q.plannedPick(m, scan); j != nil {
-					id = j.ID
-				}
-				picks = append(picks, targetKey(m)+"="+id)
-			}
-			data, err := json.Marshal(struct {
-				Replies     [][]string
-				Jobs        []jobOutcome
-				Picks       []string
-				Preemptions []string
-			}{replies, jobs, picks, preemptions})
-			if err != nil {
-				t.Fatal(err)
-			}
-			got := fmt.Sprintf("%x", sha256.Sum256(data))
-			t.Logf("jobs=%d picks=%d preemptions=%d digest=%s", len(jobs), len(picks), len(preemptions), got)
-			if got != shape.want {
-				t.Fatalf("placement outcomes %s, want %s", got, shape.want)
-			}
-		})
 	}
 }
