@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -57,6 +58,12 @@ func runWorkerScenario(t *testing.T) {
 	defer cancel()
 	client := scenario.Client{URL: os.Getenv("MYCE_QUEUE"), Token: os.Getenv("MYCE_TOKEN")}
 	root := t.TempDir()
+	runCLI := func(endpoint string, args ...string) ([]byte, error) {
+		cmd := exec.CommandContext(ctx, os.Getenv("TEST_MYCE_SCENARIO_BINARY"), args...)
+		cmd.Dir = root
+		cmd.Env = []string{"HOME=" + root, "PATH=/usr/bin:/bin", "MYCE_QUEUE=" + endpoint, "MYCE_TOKEN=" + client.Token}
+		return cmd.CombinedOutput()
+	}
 	input, err := client.PutInput(ctx, []byte("fixture"))
 	if err != nil {
 		t.Fatal(err)
@@ -151,11 +158,19 @@ else:
 	if !released {
 		t.Fatal("former worker did not confirm the stopped attempt's release")
 	}
+	summary, err := runCLI(client.URL, "status", finished.ID, "--full")
+	if err != nil || !strings.HasPrefix(string(summary), finished.ID+" succeeded") ||
+		strings.Count(string(summary), "\n") != 1 {
+		t.Fatalf("job status: %v\n%s", err, summary)
+	}
+	data, err := runCLI(client.URL, "status", finished.ID, "--history")
+	var history scenario.Job
+	if err != nil || json.Unmarshal(data, &history) != nil || history.ID != finished.ID ||
+		history.Attempt != finished.Attempt || len(history.Copies) != len(finished.Copies) {
+		t.Fatalf("job status history: %v\n%s", err, data)
+	}
 	result := func(endpoint, dest string) ([]byte, error) {
-		cmd := exec.CommandContext(ctx, os.Getenv("TEST_MYCE_SCENARIO_BINARY"), "result", "--out", dest, finished.ID)
-		cmd.Dir = root
-		cmd.Env = []string{"HOME=" + root, "PATH=/usr/bin:/bin", "MYCE_QUEUE=" + endpoint, "MYCE_TOKEN=" + client.Token}
-		return cmd.CombinedOutput()
+		return runCLI(endpoint, "result", "--out", dest, finished.ID)
 	}
 	accepted := filepath.Join(root, "accepted")
 	if data, err := result(client.URL, accepted); err != nil {

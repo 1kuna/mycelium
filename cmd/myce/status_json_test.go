@@ -96,13 +96,6 @@ func TestStatusJSONPressureView(t *testing.T) {
 	if err := json.Unmarshal([]byte(out), &job); err != nil || job.ID != snapshot.Jobs[0].ID {
 		t.Fatal(err, out)
 	}
-	text, _, err := captureUsageOutput(t, []string{"status", "--queue", server.URL, "--token", "test-only"})
-	if err != nil || !strings.Contains(text, "1 of 3 retained jobs shown") || !strings.Contains(text, "status JOB_ID") || !strings.Contains(text, "status --history") {
-		t.Fatalf("partial history was presented as exhaustive: %s %v", text, err)
-	}
-	if !strings.Contains(text, "queue-file-store: used=13 bytes free=40 bytes reclaimable=9 bytes") {
-		t.Fatal(text)
-	}
 	historyMode.Store(true)
 	compactJSON := captureJoiningOutput(t, func() error {
 		return run([]string{"status", "12345678", "--json", "--queue", server.URL})
@@ -113,30 +106,36 @@ func TestStatusJSONPressureView(t *testing.T) {
 		t.Fatalf("unexpected current job evidence: %v %s", err, compactJSON)
 	}
 	out = captureJoiningOutput(t, func() error { return run([]string{"status", "--history", "--queue", server.URL, "12345678"}) })
-	for _, want := range []string{"attempt 1", "state=queued", "operator=true", "attempt 2", "command_exit (exit 1)", "native_workdir_containment", "workdir beneath {work}", "staging worker_started=2026-11-13T12:00:00Z", "cache_hits=1", "launch received=2026-11-13T12:00:00Z", "custodian_setup=1.250s"} {
-		if !strings.Contains(out, want) {
-			t.Errorf("status missing %q: %s", want, out)
+	for _, evidence := range []string{out, captureJoiningOutput(t, func() error {
+		return run([]string{"status", "--history", "--json", "--queue", server.URL, "12345678"})
+	})} {
+		var job myce.Job
+		if err := json.Unmarshal([]byte(evidence), &job); err != nil || job.ID != history.Jobs[0].ID || len(job.AttemptHistory) != 2 {
+			t.Fatalf("wrong job history: %s (%v)", evidence, err)
 		}
-	}
-	historyJSON := captureJoiningOutput(t, func() error { return run([]string{"status", "--history", "--json", "--queue", server.URL, "12345678"}) })
-	var historyJob myce.Job
-	if err := json.Unmarshal([]byte(historyJSON), &historyJob); err != nil || historyJob.AttemptHistory[0].StagingTimings == nil || historyJob.AttemptHistory[0].StagingTimings.CacheHits != 1 {
-		t.Fatal("status history JSON lost staging evidence", err, historyJSON)
-	}
-	if e := historyJob.AdmissionWait; e == nil || len(e.Transitions) != 1 || e.Transitions[0].Predicate != "transition" {
-		t.Fatal("status --history lost admission transitions", historyJSON)
-	}
-	if launch := historyJob.AttemptHistory[0].LaunchTimings; launch == nil || len(launch.Phases) != 1 ||
-		launch.Phases[0].Phase != "custodian_setup" || launch.Phases[0].Seconds != 1.25 {
-		t.Fatal("status history JSON lost launch evidence", historyJSON)
-	}
-	if strings.Contains(out, "unrelated") {
-		t.Fatal("status ignored job selector", out)
-	}
-
-	for _, want := range []string{"cancellation will_not_run=true release=pending", "piece future materialized=false accepted=false", "release=not_applicable dependents=consumer", "member consumer state=stopping will_not_run=true release=pending"} {
-		if !strings.Contains(out, want) {
-			t.Errorf("missing %q: %s", want, out)
+		first, second := job.AttemptHistory[0], job.AttemptHistory[1]
+		if !first.OperatorStop || first.State != "queued" || first.ExecutionCause == nil ||
+			first.ExecutionCause.Predicate != "native_workdir_containment" ||
+			second.ExecutionCause == nil || second.ExecutionCause.ExitCode == nil || *second.ExecutionCause.ExitCode != 1 {
+			t.Fatal("status history lost attempt outcomes", evidence)
+		}
+		if first.StagingTimings == nil || first.StagingTimings.CacheHits != 1 {
+			t.Fatal("status history lost staging evidence", evidence)
+		}
+		if e := job.AdmissionWait; e == nil || len(e.Transitions) != 1 || e.Transitions[0].Predicate != "transition" {
+			t.Fatal("status history lost admission transitions", evidence)
+		}
+		if launch := first.LaunchTimings; launch == nil || len(launch.Phases) != 1 ||
+			launch.Phases[0].Phase != "custodian_setup" || launch.Phases[0].Seconds != 1.25 {
+			t.Fatal("status history lost launch evidence", evidence)
+		}
+		if c := job.Cancellation; c == nil || !c.WillNotRun || c.Release == nil || *c.Release != "pending" {
+			t.Fatal("status history lost cancellation acknowledgement", evidence)
+		}
+		if scope := job.CancellationScope; scope == nil || len(scope.Pieces) != 1 || len(scope.Members) != 1 ||
+			scope.Pieces[0].Key != "future" || scope.Pieces[0].Release != "not_applicable" ||
+			scope.Members[0].JobID != "consumer" || scope.Members[0].Release != "pending" {
+			t.Fatal("status history lost cancellation scope", evidence)
 		}
 	}
 
@@ -215,10 +214,17 @@ func TestStatusAttemptMemoryLimitAndKernelEvents(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _ = json.NewEncoder(w).Encode(j) }))
 	defer server.Close()
 	t.Setenv("MYCE_TOKEN", "fixture")
-	out := captureJoiningOutput(t, func() error { return run([]string{"status", "--queue", server.URL, "job"}) })
-	for _, want := range []string{"attempt 2", "oom=true", "resource_limit", "memory limit=2.125 GiB", "cgroup peak=2.13 GiB", "non-reclaimable=2.08 GiB", "max=43719 oom=1 oom_kill=3 oom_group_kill=1"} {
-		if !strings.Contains(out, want) {
-			t.Errorf("missing %q: %s", want, out)
-		}
+	out := captureJoiningOutput(t, func() error { return run([]string{"status", "--history", "--queue", server.URL, "job"}) })
+	var got myce.Job
+	if err := json.Unmarshal([]byte(out), &got); err != nil || len(got.MemoryAttempts) != 1 || len(got.AttemptHistory) != 1 {
+		t.Fatalf("lost memory evidence: %s (%v)", out, err)
+	}
+	facts, attempt := got.MemoryAttempts[0], got.AttemptHistory[0]
+	if !attempt.OutOfMemory || attempt.ExecutionCause == nil || attempt.ExecutionCause.Class != "resource_limit" ||
+		facts.MemoryEnvelope == nil || facts.MemoryEnvelope.HostGB != 2.125 || facts.MemoryPeak == nil ||
+		facts.MemoryPeak.CgroupGB == nil || *facts.MemoryPeak.CgroupGB != peak ||
+		facts.MemoryPeak.NonreclaimableGB == nil || *facts.MemoryPeak.NonreclaimableGB != resident ||
+		facts.MemoryPeak.Events == nil || *facts.MemoryPeak.Events != *j.MemoryAttempts[0].MemoryPeak.Events {
+		t.Fatal(out)
 	}
 }

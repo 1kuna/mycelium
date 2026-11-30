@@ -261,7 +261,9 @@ myce fleet upgrade --host HOST
 ```
 
 The command starts an operation. Read `myce status` for each host's phase,
-wait, failure, or deferral. Compare worker sessions, release and service health,
+wait, failure, or deferral. Use `myce status --history` for retained detail
+as indented JSON or add `--json` for the queue's JSON response.
+Compare worker sessions, release and service health,
 preserved job IDs and attempts, accepted outputs, and retained history with
 the before snapshot. Verify the installed consumer skill if the release
 changed it. Rerun deferred hosts after they have fresh runtime proof or
@@ -571,6 +573,10 @@ The single SQLite queue stays authoritative until stage 3 of the
   profiles private.
 
 ## Day-to-day controls
+
+`myce status JOB_ID` prints the current state, reason and next action on
+one line. Use `myce status JOB_ID --history` for attempt, cancellation and
+recovery evidence.
 
 Every command takes installed authority, or `--config QUEUE_CONFIG` on the
 queue host. Status shows the result of each.

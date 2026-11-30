@@ -47,7 +47,7 @@ func TestHostMaintenancePlacementCLI(t *testing.T) {
 		}
 		clock.advance(time.Second) // Global status may lag by one cache lifetime.
 		output, _, err := captureUsageOutput(t, []string{"status", "--history", "--queue", server.URL, "--token", "test-only"})
-		if err != nil || strings.Contains(output, "last-resort placement") != enabled {
+		if err != nil || strings.Contains(output, `"last_resort": true`) != enabled {
 			t.Fatal("CLI status hid placement policy", output, err)
 		}
 	}
@@ -296,7 +296,7 @@ func TestHostMaintenanceBudgetDryRun(t *testing.T) {
 			}
 
 			output, _, err := captureUsageOutput(t, []string{"status", "--history", "--queue", server.URL, "--token", "test-only"})
-			if err != nil || !strings.Contains(output, "non-Mycelium RAM 24h=7d p50/p95/max") {
+			if err != nil || !strings.Contains(output, `"external_memory"`) {
 				t.Fatal(output, err)
 			}
 		})

@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io"
 	"log"
-	"maps"
 	"net"
 	"net/http"
 	neturl "net/url"
@@ -238,6 +237,11 @@ func runWithJoiningDiscovery(args []string, probe myce.MachineProbe, joiningDisc
 	if args[0] == "service" {
 		return serviceCommand(args[1:])
 	}
+	if args[0] == "status" {
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		return statusCommand(ctx, args[1:], os.Stdout, os.Stderr)
+	}
 	if args[0] == "run" {
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
@@ -279,7 +283,7 @@ func runWithJoiningDiscovery(args []string, probe myce.MachineProbe, joiningDisc
 		return sharedQueueMigrationCommand(ctx, args[1], args[2:], os.Stdout)
 	}
 	switch args[0] {
-	case "dev", "queue", "join", "submit", "usage", "status", "efficiency", "cancel", "leave", "ledger", "logs":
+	case "dev", "queue", "join", "submit", "usage", "efficiency", "cancel", "leave", "ledger", "logs":
 	default:
 		return &exitError{2, fmt.Errorf("unknown command %q\n%s", args[0], usage)}
 	}
@@ -303,7 +307,7 @@ func runWithJoiningDiscovery(args []string, probe myce.MachineProbe, joiningDisc
 	}
 	// Consumer commands resolve the installed authority; the consumer skill forbids
 	// exporting MYCE_TOKEN, so no read may require it.
-	installedClient := slices.Contains([]string{"status", "logs", "ledger", "cancel", "submit", "efficiency", "usage", "leave"}, args[0])
+	installedClient := slices.Contains([]string{"logs", "ledger", "cancel", "submit", "efficiency", "usage", "leave"}, args[0])
 	if installedClient {
 		f.StringVar(&clientConfig, "config", "", "installed config (default: installed worker, then queue)")
 	}
@@ -404,19 +408,7 @@ func runWithJoiningDiscovery(args []string, probe myce.MachineProbe, joiningDisc
 		f.BoolVar(fakeUnifiedMemory, "fake-unified-memory", false, "simulate unified GPU memory with one fake worker")
 	}
 	now := f.Bool("now", false, "stop every job on leave")
-	full := f.Bool("full", false, "show full job IDs in status")
-	statusJSON := f.Bool("json", false, "show status as JSON")
-	statusHistory := f.Bool("history", false, "include all retained status detail (jobs, diagnostics and evidence)")
-	statusSectionDetail := f.Bool("section-detail", false, "include all retained evidence for the selected sections")
-	statusSections := f.String("sections", "", "status detail sections: jobs,machines,storage,work,alerts,health,efficiency,usage,diagnostics,idle")
-	idleSince := f.String("idle-since", "", "start of idle history window (RFC3339, defaults to seven days ago)")
-	idleIntervals := f.Bool("idle-intervals", false, "include per-slot and host idle interval evidence")
-	statusJobs := f.String("jobs", "", "status jobs: active,recent,all")
-	statusLimit := new(int)
-	if args[0] == "status" {
-		f.IntVar(statusLimit, "limit", 0, "status history page size (bounded by negotiated capacity)")
-	}
-	statusBefore := f.String("before", "", "status history cursor")
+	statusJSON := f.Bool("json", false, "show efficiency as JSON")
 	ledgerAfter := new(int)
 	if args[0] != "logs" {
 		f.IntVar(ledgerAfter, "after", 0, "ledger sequence cursor")
@@ -424,9 +416,7 @@ func runWithJoiningDiscovery(args []string, probe myce.MachineProbe, joiningDisc
 	ledgerHigh := f.Int("high-water", -1, "ledger snapshot high water (-1 starts a snapshot)")
 	ledgerLimit := new(int)
 	*ledgerLimit = 100
-	if args[0] != "status" {
-		f.IntVar(ledgerLimit, "limit", 100, "ledger page size (1..256)")
-	}
+	f.IntVar(ledgerLimit, "limit", 100, "ledger page size (1..256)")
 	logAfter := new(int64)
 	if args[0] == "logs" {
 		f.Int64Var(logAfter, "after", 0, "resume logs after this sequence cursor")
@@ -441,7 +431,7 @@ func runWithJoiningDiscovery(args []string, probe myce.MachineProbe, joiningDisc
 	f = runtimeFlags(f)
 	parse := f.Parse
 	switch args[0] {
-	case "status", "logs", "ledger", "submit", "cancel":
+	case "logs", "ledger", "submit", "cancel":
 		parse = func(args []string) error { return parseJobFlags(f, args) }
 	}
 	if err := parse(args[1:]); err != nil {
@@ -548,9 +538,6 @@ func runWithJoiningDiscovery(args []string, probe myce.MachineProbe, joiningDisc
 		var err error
 		authority = runAuthority{Config: clientConfig, Joining: *joiningFile}
 		client, err = authority.client(endpoint, *token)
-		if args[0] == "status" && runtime.GOOS == "darwin" && myce.JoiningLocalNetworkBlocked(authority.Joining) {
-			fmt.Fprintln(os.Stderr, myce.JoiningLocalNetworkHint)
-		}
 		if err != nil {
 			return err
 		}
@@ -1052,177 +1039,6 @@ func runWithJoiningDiscovery(args []string, probe myce.MachineProbe, joiningDisc
 			fmt.Println(line)
 		}
 		return nil
-	case "status":
-		if f.NArg() > 1 {
-			return errors.New("usage: myce status [job]")
-		}
-		if *statusSectionDetail && (*statusSections == "" || f.NArg() != 0 || *statusHistory) {
-			return errors.New("--section-detail requires --sections without a job ID or --history")
-		}
-		var s myce.Snapshot
-		if f.NArg() == 1 {
-			get := client.GetJob
-			if !*statusHistory {
-				get = client.GetJobForStatus
-			}
-			j, err := get(ctx, f.Arg(0))
-			if err != nil {
-				return err
-			}
-			s = myce.Snapshot{Now: time.Now(), Jobs: []*myce.Job{j}}
-			if *statusJSON {
-				return json.NewEncoder(os.Stdout).Encode(j)
-			}
-			// One reason and its next action; --history adds evidence and variants.
-			printStatusDetail(myce.Snapshot{Jobs: []*myce.Job{j}, Now: s.Now}, *full, *statusHistory)
-			if advice := myce.DeadlineGuidanceText(j); advice != "" {
-				fmt.Fprintln(os.Stdout, advice)
-			}
-			printCancellationScope(os.Stdout, j)
-			if l := j.EnvironmentLock; l != nil {
-				fmt.Print("  environment lock")
-				if l.Backend != "" {
-					fmt.Print(" (", l.Backend, ")")
-				}
-				for _, name := range slices.Sorted(maps.Keys(l.SHA256)) {
-					fmt.Print(" ", name, "=sha256:", l.SHA256[name])
-				}
-				fmt.Println()
-			}
-			if j.StagingTimings != nil {
-				fmt.Println("  " + j.StagingTimings.String())
-			}
-			if *statusHistory && j.LaunchTimings != nil {
-				fmt.Println("  " + j.LaunchTimings.String())
-			}
-			for _, a := range j.AttemptHistory {
-				fmt.Printf("  attempt %d hypha=%s session=%s ended=%s state=%s interrupted=%t oom=%t availability=%t operator=%t: %s", a.Attempt, a.Machine, a.Session, a.EndedAt.UTC().Format(time.RFC3339), a.State, a.Interrupted, a.OutOfMemory, a.PoliteStop, a.OperatorStop, a.Reason)
-				if a.PriorityStop != nil {
-					fmt.Print("; priority_preemption")
-				}
-				if a.ExecutionCause != nil {
-					fmt.Print("; ", a.ExecutionCause.String())
-				}
-				for _, facts := range j.MemoryAttempts {
-					if facts.Attempt != a.Attempt || facts.Machine != a.Machine || facts.Session != a.Session || !a.OutOfMemory && (a.ExecutionCause == nil || a.ExecutionCause.Class != "resource_limit") {
-						continue
-					}
-					if facts.MemoryEnvelope != nil && (a.ExecutionCause == nil || a.ExecutionCause.RSSLimit == nil) {
-						label := "memory limit"
-						if facts.MemoryEnvelope.Enforcement == "adaptive native CPU memory guard" {
-							label = "memory envelope"
-						}
-						fmt.Printf("; %s=%g GiB", label, facts.MemoryEnvelope.HostGB)
-					}
-					if p := facts.MemoryPeak; p != nil {
-						if p.CgroupGB != nil {
-							fmt.Printf("; cgroup peak=%g GiB", *p.CgroupGB)
-						}
-						if p.NonreclaimableGB != nil {
-							fmt.Printf("; non-reclaimable=%g GiB", *p.NonreclaimableGB)
-						}
-						if e := p.Events; e != nil {
-							fmt.Printf("; kernel events high=%d max=%d oom=%d oom_kill=%d oom_group_kill=%d", e.High, e.Max, e.OOM, e.OOMKill, e.OOMGroupKill)
-						}
-					}
-				}
-				if a.CleanupCause != nil {
-					fmt.Print("; cleanup: ", a.CleanupCause.String())
-				}
-				fmt.Println()
-				if a.StagingTimings != nil {
-					fmt.Println("    " + a.StagingTimings.String())
-				}
-				if a.LaunchTimings != nil {
-					fmt.Println("    " + a.LaunchTimings.String())
-				}
-			}
-			return nil
-		}
-		var err error
-		query := neturl.Values{}
-		compactEvidence := *statusJSON && *statusSections != "" && !*statusHistory && !*statusSectionDetail
-		if compactEvidence {
-			query.Set("compact_evidence", "true")
-		}
-		if *statusHistory {
-			query.Set("detail", "full")
-		}
-		if *statusSections != "" {
-			query.Set("sections", *statusSections)
-		}
-		if *idleSince != "" {
-			query.Set("idle_since", *idleSince)
-		}
-		if *idleIntervals {
-			query.Set("idle_intervals", "true")
-		}
-		if *statusJobs != "" {
-			query.Set("jobs", *statusJobs)
-		}
-		f.Visit(func(option *flag.Flag) {
-			if option.Name == "limit" {
-				query.Set("limit", strconv.Itoa(*statusLimit))
-			}
-		})
-		if *statusBefore != "" {
-			query.Set("before", *statusBefore)
-		}
-		path := "/api/status"
-		if len(query) > 0 {
-			path += "?" + query.Encode()
-		}
-		if *statusJSON && (*statusHistory || myce.IsScopedQueueCredential(client.Token)) {
-			return client.Call(ctx, "GET", path, nil, os.Stdout)
-		}
-		var raw json.RawMessage
-		if err = client.Call(ctx, "GET", path, nil, &raw); err != nil {
-			return err
-		}
-		// Current queues serve the default as CompactStatus; the previous
-		// release served the summary snapshot, projected here instead.
-		var shape struct {
-			Hyphas json.RawMessage `json:"hyphas"`
-		}
-		if len(query) == 0 && json.Unmarshal(raw, &shape) == nil && shape.Hyphas != nil {
-			var view myce.CompactStatus
-			if err = json.Unmarshal(raw, &view); err != nil {
-				return err
-			}
-			if *statusJSON {
-				view.Local = localStatus(authority, client)
-				return json.NewEncoder(os.Stdout).Encode(view)
-			}
-			for _, line := range view.Lines(*full) {
-				fmt.Println(line)
-			}
-			return nil
-		}
-		if err = json.Unmarshal(raw, &s); err != nil {
-			return err
-		}
-		if *statusJSON {
-			if s.Summary != nil {
-				// The default is the compact fleet projection.
-				view := myce.NewCompactStatus(s)
-				view.Local = localStatus(authority, client)
-				return json.NewEncoder(os.Stdout).Encode(view)
-			}
-			if compactEvidence {
-				// Older queues ignore compact_evidence. Keep stdout bounded
-				// while the client and queue are on different releases.
-				myce.SummarizeStatusEvidence(&s)
-			}
-			return json.NewEncoder(os.Stdout).Encode(s)
-		}
-		if s.Idle != nil && *statusSections == "idle" {
-			for _, line := range s.Idle.Lines() {
-				fmt.Println(line)
-			}
-			return nil
-		}
-		printStatus(s, *full)
-		return nil
 	case "cancel":
 		const usage = "usage: myce cancel (<id> | --project PROJECT --key KEY) [--wait [--timeout DURATION]]"
 		explicitTimeout := false
@@ -1312,304 +1128,10 @@ func split(v string) []string {
 	return out
 }
 
-// localStatus tells a local reader, such as the macOS menu-bar app, which queue
-// serves the status page at its root and which host this machine's installed
-// worker reports as. The CLI fills it; the queue never does. No credential.
-func localStatus(authority runAuthority, client myce.Client) *myce.CompactLocal {
-	local := &myce.CompactLocal{}
-	if !strings.Contains(client.URL, ",") {
-		local.Queue = strings.TrimRight(client.URL, "/")
-	}
-	if authority.Config != "" {
-		if c, err := myce.ReadServiceConfig(authority.Config); err == nil && c.Role == "worker" {
-			local.Host = c.HostID
-		}
-	}
-	return local
-}
-
 func status(ctx context.Context, c myce.Client) (myce.Snapshot, error) {
 	var s myce.Snapshot
 	err := c.Call(ctx, "GET", "/api/status?view=snapshot", nil, &s)
 	return s, err
-}
-func printStatus(s myce.Snapshot, full bool) {
-	printStatusDetail(s, full, true)
-}
-
-// detail adds each job's hold evidence, isolation note and variant rows.
-func printStatusDetail(s myce.Snapshot, full, detail bool) {
-	if s.Summary != nil {
-		printCompactStatus(os.Stdout, s, full)
-		return
-	}
-	if page := s.JobsPage; page != nil && page.NextBefore != "" {
-		if page.Total == 0 {
-			fmt.Printf("more jobs available. Pass --before %s with the same history options\n", page.NextBefore)
-		} else {
-			fmt.Printf("jobs: %d of %d retained jobs shown; use status JOB_ID for a known job or status --history for all history\n", page.Returned, page.Total)
-		}
-	}
-	if s.HealthAlertDelivery != nil {
-		fmt.Println(s.HealthAlertDelivery.Summary())
-	}
-	for _, alert := range s.HealthAlerts {
-		reason := alert.Reason
-		if alert.Stall != nil {
-			reason = alert.Stall.String()
-		}
-		fmt.Printf("alert %s: %s host=%s job=%s reason=%s count=%d since=%s\n", alert.Kind, alert.State, alert.Host, alert.JobID, reason, alert.Count, alert.At.UTC().Format(time.RFC3339))
-	}
-	for _, line := range s.Efficiency.Lines() {
-		fmt.Println(line)
-	}
-	if s.QueueRelease.Version != "" {
-		fmt.Printf("queue release: %s (%s)\n", s.QueueRelease.Version, s.QueueRelease.Commit)
-	}
-	if u := s.FleetUpgrade; u != nil {
-		fmt.Printf("fleet upgrade %s: release=%s urgency=%s state=%s\n", u.Operation, u.Release, u.Urgency, u.State)
-		for _, h := range u.Hosts {
-			fmt.Printf("  host %s: phase=%s wait=%s failure=%s outcome=%s deferred_reason=%s verified_progress=%s\n", h.Host, h.Phase, h.Wait, h.Failure, h.Outcome, h.DeferredReason, h.ProgressAt.UTC().Format(time.RFC3339))
-			if h.AuthorizationCause != "" {
-				fmt.Printf("    authorization_cause=%q\n", h.AuthorizationCause)
-			}
-			if h.TakeoverWait != "" {
-				fmt.Printf("    takeover_wait=%s\n", h.TakeoverWait)
-			}
-		}
-	}
-
-	if fs := s.FileStore; fs != nil {
-		if fs.Error != "" {
-			fmt.Printf("%s: %s\n", fs.Store, fs.Error)
-		} else {
-			fmt.Printf("%s: used=%d bytes free=%d bytes reclaimable=%d bytes\n", fs.Store, fs.UsedBytes, fs.FreeBytes, fs.ReclaimableBytes)
-			if fs.PendingCollectionBytes != 0 {
-				fmt.Printf("  pending collection=%d bytes (includes publication grace)\n", fs.PendingCollectionBytes)
-			}
-			fmt.Printf("  production reserve=%d bytes; unidentified writes may use reserve=%t; unidentified reserve admitted=%d bytes (since queue start)\n", fs.ProductionReserveBytes, fs.UnidentifiedWritesMayUseReserve, fs.UnidentifiedReserveAdmittedBytes)
-		}
-	}
-	for _, host := range slices.Sorted(maps.Keys(s.HostStates)) {
-		fmt.Printf("host %s: %s\n", host, s.HostStates[host])
-	}
-	for _, r := range s.Reservations {
-		fmt.Printf("reservation %s %s: %s; state=%s job=%s revision=%d expires=%s %s cleanup_pending=%t\n", r.ID, r.Selector, r.Text, r.State, r.Job, r.Revision, r.ExpiresAt.UTC().Format(time.RFC3339), r.ReleaseReason, r.CleanupPending)
-	}
-	for _, p := range s.ComponentExclusions {
-		if p.Active {
-			fmt.Printf("exclusion %s: set by %s since %s; reason=%q\n", p.Selector, p.SetBy, p.UpdatedAt.UTC().Format(time.RFC3339Nano), p.Reason)
-		}
-	}
-	for _, d := range s.DeviceMaintenance {
-		if d.Disabled {
-			fmt.Printf("host %s device %s (%s): disabled by operator since %s; reason=%q\n", d.Host, d.Identity, d.Platform, d.UpdatedAt.UTC().Format(time.RFC3339Nano), d.Reason)
-		}
-	}
-	for _, hold := range s.Holds {
-		fmt.Println(hold.Line())
-	}
-	if s.Warning != "" {
-		fmt.Println(s.Warning)
-	}
-	for _, evidence := range s.StorageObservations {
-		fmt.Printf("storage: %s\n", evidence.Summary())
-	}
-	for _, curve := range s.WorkCurves {
-		fmt.Printf("curve: %s\n", curve.SummaryAt(s.Now))
-	}
-	for _, m := range s.Machines {
-		if m.Release != nil {
-			fmt.Printf("worker %s release: %s (%s)\n", m.ID, m.Release.Version, m.Release.Commit)
-		} else {
-			fmt.Printf("worker %s release: unknown\n", m.ID)
-		}
-		if m.FleetProofIssue != "" {
-			fmt.Printf("worker %s fleet runtime proof unavailable: %s\n", m.ID, m.FleetProofIssue)
-		}
-		if p := m.Fleet; p != nil && (p.SlotMismatch || p.SlotError != "") {
-			slot := "unavailable"
-			if p.InstalledSlot != nil {
-				slot = p.InstalledSlot.SHA256
-			}
-			fmt.Printf("worker %s installed slot differs: running=%s/sha256:%s slot=sha256:%s error=%s\n", m.ID, p.Version, p.SHA256, slot, p.SlotError)
-		}
-		state := myce.HyphaAvailability(m)
-		state += "; " + myce.NativeIsolationStatus(*m)
-		if m.LastResort {
-			state += "; last-resort placement"
-		}
-		if m.MaxJobs > 0 {
-			state += fmt.Sprintf("; maximum simultaneous jobs %d", m.MaxJobs)
-		}
-		if m.HostMemoryError != "" {
-			state += "; host RAM unavailable: " + m.HostMemoryError
-		}
-		if m.MemoryContainment != nil {
-			state += "; " + m.MemoryContainment.String()
-		}
-		if m.MemoryEnforcement != "" {
-			state += "; " + m.MemoryEnforcement
-		}
-		if m.SharedHost != nil {
-			state += fmt.Sprintf("; shared interactive host (reserve %g GiB; native nice>=10; %s)", m.SharedHost.InteractiveReserveGB, m.SharedCPUEnforcement)
-		}
-		if m.SharedHostReason != "" {
-			state += "; " + m.SharedHostReason
-		}
-		if m.HostMemoryBudgetGB > 0 && m.EffectiveHostMemoryBudgetGB == 0 {
-			state += fmt.Sprintf("; host ceiling budget (last reported) %.3g GiB", m.HostMemoryBudgetGB)
-		}
-		if h := m.ExternalMemory; h != nil {
-			if day, week := h.Day.Summary(), h.Week.Summary(); day == week {
-				state += "; non-Mycelium RAM 24h=7d p50/p95/max " + day
-			} else {
-				state += fmt.Sprintf("; non-Mycelium RAM 24h p50/p95/max %s; 7d %s", day, week)
-			}
-		}
-		if over := m.HostMemoryBudgetStatus(); over != "" {
-			state += "; " + over
-		}
-		if m.CapabilityProfile != nil {
-			state += fmt.Sprintf("; CPU %d/%d cores unreserved (owner reserve %d; utilization unknown)", m.FreeCPUCores, m.EffectiveCPUCores, m.CPUReserveCores)
-		}
-		if m.ControlPlaneCPUCores > 0 {
-			state += fmt.Sprintf("; control plane uses %.2f CPU cores", m.ControlPlaneCPUCores)
-		}
-		if m.CPUCapacityReason != "" {
-			state += "; " + m.CPUCapacityReason
-		}
-		if t := m.HostMemory; t != nil {
-			state += fmt.Sprintf("; host %s RAM capacity %.1f, charged %.1f, room %.1f GiB", m.HostID, t.CapacityGB, t.ChargedGB, t.RoomGB)
-		} else if m.HostMemoryMeasured {
-			// A previous-release queue has no host_memory (MY-42); remove with free_host_memory_gb.
-			state += fmt.Sprintf("; host %s RAM %.1f GiB available for admission", m.HostID, m.FreeHostMemoryGB)
-		}
-		if reserve, unified := m.UnifiedMemoryOwnerReserve(); unified {
-			state += fmt.Sprintf("; unified memory owner reserve %g GiB", reserve)
-		}
-		if m.InventoryReason != "" {
-			state += "; device inventory: " + m.InventoryReason
-		}
-		if m.MemoryError != "" {
-			state += "; memory unavailable: " + m.MemoryError
-		}
-		profileLabel := "capability profile"
-		if m.CapabilityProfile != nil {
-			profileLabel = fmt.Sprintf("capability profile v%d", m.CapabilityProfile.Version)
-		}
-		for _, line := range myce.CapabilityProfileLines(m) {
-			fmt.Printf("hypha %s %s: %s\n", m.ID, profileLabel, line)
-		}
-		for _, r := range m.ExtensionReports {
-			fmt.Printf("extension %s: %s\n", m.ID, myce.ExtensionStatus(r))
-		}
-		fmt.Printf("hypha %s: %s, %.1f GiB free, %s\n", m.ID, m.GPU, m.FreeMemoryGB, state)
-		for _, d := range m.Devices {
-			fmt.Printf("  device %s: %s, %.1f/%.1f GiB free, %d batch attempts, %d engines, %d outstanding releases %s\n", d.ID, d.Platform, d.FreeMemoryGB, d.BudgetGB, len(d.Attempts), len(d.Models), len(d.Releases), d.Reason)
-			for _, r := range d.ExtensionReports {
-				fmt.Printf("  extension %s/%s: %s\n", m.ID, d.ID, myce.ExtensionStatus(r))
-			}
-		}
-		if m.Replacement != nil {
-			fmt.Printf("  historical: replaced by %s device %s\n", m.Replacement.Machine, m.Replacement.Device)
-		}
-		if len(m.Environments) > 0 {
-			fmt.Printf("environments %s: ready=%s\n", m.ID, strings.Join(m.Environments, ", "))
-		}
-		for _, name := range sortedKeys(m.EnvironmentBuildSeconds) {
-			fmt.Printf("environment %s/%s: build_seconds=%.3f\n", m.ID, name, m.EnvironmentBuildSeconds[name])
-		}
-		for _, r := range m.EnvironmentReports {
-			label := "environment"
-			if r.Kind == "extension-setup" {
-				label = "extension preparation"
-			}
-			fmt.Printf("%s %s/%s: %s %s", label, m.ID, r.Key, r.State, r.Error)
-			if r.Target != nil {
-				fmt.Printf(" target=%s/%s/%s", r.Target.OS, r.Target.Arch, r.Target.Platform)
-			}
-			if r.LogReference != "" {
-				fmt.Printf(" logs=%s", r.LogReference)
-			}
-			fmt.Println()
-		}
-		for _, r := range m.CopyReports {
-			fmt.Printf("copy %s/%s: %s %d/%d bytes %s\n", m.ID, r.Model, r.State, r.Bytes, r.Total, r.Error)
-		}
-		if m.CopyBytesPerSecond > 0 {
-			fmt.Printf("copy speed %s: bytes_per_second=%.0f\n", m.ID, m.CopyBytesPerSecond)
-		}
-		for _, name := range sortedKeys(m.ModelCopySeconds) {
-			if m.ModelCopySeconds[name] > 0 {
-				fmt.Printf("copy estimate %s/%s: seconds=%.3f\n", m.ID, name, m.ModelCopySeconds[name])
-			}
-		}
-		if m.FileTransferError != "" {
-			fmt.Printf("files %s: %s\n", m.ID, m.FileTransferError)
-		}
-		for _, p := range m.ResultPublications {
-			fmt.Println(p.String())
-		}
-		if m.FaultMonitorError != "" {
-			fmt.Printf("fault monitor %s: %s; device quarantine is off\n", m.ID, m.FaultMonitorError)
-		}
-		fmt.Printf("cache %s: %v, %d bytes free %s\n", m.ID, m.CachedModels, m.CacheFreeBytes, m.CacheError)
-	}
-	for _, m := range s.LoadedModels {
-		if m.CrashCount > 0 {
-			fmt.Printf("engine recovery %s on %s: attempt=%s crashes=%d retry_at=%v\n", m.Model, m.Machine, m.Attempt, m.CrashCount, m.RetryAt)
-		}
-		fmt.Printf("model %s on %s: %s, idle %.1fs, calls in flight %d %s\n", m.Model, m.Machine, m.State, m.IdleSeconds, m.InFlight, m.Error)
-	}
-	reason := myce.JobReason
-	if detail {
-		reason = myce.JobReasonDetail
-	}
-	for _, j := range s.Jobs {
-		id := myce.ShortID(j.ID)
-		if full {
-			id = j.ID
-		}
-		for _, r := range j.RecoveredResults {
-			fmt.Printf("recovered result %s job=%s attempt=%d by=%s requester=%q at=%s expires=%s files=%d; original state=%s\n", r.ResultID, id, r.Attempt, r.RecoveredBy, r.RequestedBy, r.RecoveredAt.UTC().Format(time.RFC3339), r.ExpiresAt.UTC().Format(time.RFC3339), len(r.Files), j.State)
-		}
-		if d := j.Delivery; d != nil {
-			fmt.Printf("delivery %s attempt=%d: %s bytes=%d age=%.1fs attempts=%d %s\n", id, d.Attempt, d.State, d.Bytes, max(0, s.Now.Sub(d.PendingAt).Seconds()), d.Attempts, d.Cause)
-		}
-		if j.StartedAt != nil && j.Spec.Priority == "production" {
-			fmt.Printf("production start latency %s: %.3fs\n", id, j.StartLatencySeconds)
-		}
-		policy := j.Spec.Logs
-		if policy == "" {
-			policy = "keep"
-		}
-		fmt.Printf("tier=%s selector=%s policy_revision=%d ", j.PriorityPolicy.Tier, j.PriorityPolicy.Selector, j.PriorityPolicy.Revision)
-		fmt.Printf("%s %s [%s/%s] %s hypha=%s logs=%s %s %s; %s", id, j.Spec.Name, j.Spec.Project, j.Spec.Class, myce.JobState(j), j.Machine, policy, reason(j), myce.JobAge(j, s.Now), myce.JobWork(j)+"; "+myce.JobTiming(j))
-		if j.Spec.SubmissionKey != "" {
-			fmt.Printf("; submission_key=%q", j.Spec.SubmissionKey)
-		}
-		fmt.Println()
-		fmt.Printf("  authoring origin: %s\n", j.Spec.Origin())
-		if j.State == "queued" && j.PlacementNotice != nil {
-			fmt.Println("  placement notice: " + j.PlacementNotice.String())
-		}
-		if !detail {
-			continue
-		}
-		for _, variant := range j.VariantEligibility {
-			fmt.Printf("  variant: %s\n", variant.Summary())
-		}
-		for _, advice := range j.VariantAdvice {
-			fmt.Printf("  advice: %s\n", advice)
-		}
-		for _, reason := range j.RequirementReasons {
-			fmt.Printf("  requirement: %s\n", reason.Summary())
-		}
-	}
-	if len(s.Jobs) == 0 {
-		fmt.Println("No jobs yet.")
-	}
 }
 func logsAfter(ctx context.Context, c myce.Client, id string, follow bool, after int64, out io.Writer) (err error) {
 	if after < 0 {
@@ -1651,13 +1173,4 @@ func logsAfter(ctx context.Context, c myce.Client, id string, follow bool, after
 		case <-time.After(300 * time.Millisecond):
 		}
 	}
-}
-
-func sortedKeys(m map[string]float64) []string {
-	keys := make([]string, 0, len(m))
-	for k := range m {
-		keys = append(keys, k)
-	}
-	slices.Sort(keys)
-	return keys
 }

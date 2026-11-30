@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
-	"strings"
 	"testing"
 
 	"mycelium/internal/myce"
@@ -67,12 +66,5 @@ func TestAuthoringOriginJobSpecCommandAndStatus(t *testing.T) {
 	var out bytes.Buffer
 	if err := runCommand(context.Background(), []string{"--queue", server.URL, "--token", "fixture", "--detach", "--", "echo", "ok"}, &out, io.Discard); err != nil || submitted.AuthoringOrigin != myce.OriginCommand {
 		t.Fatalf("command origin missing: %+v %v", submitted, err)
-	}
-	output := captureJoiningOutput(t, func() error {
-		printStatus(myce.Snapshot{Jobs: []*myce.Job{{ID: "origin-job", Spec: myce.Spec{AuthoringOrigin: myce.OriginAdapter}}}}, false)
-		return nil
-	})
-	if !strings.Contains(output, "authoring origin: adapter") {
-		t.Fatal(output)
 	}
 }

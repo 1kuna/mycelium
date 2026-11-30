@@ -155,14 +155,7 @@ func TestInvitationInstallPersistsTrustAndStatus(t *testing.T) {
 	if !strings.Contains(args, "--joining-file") || strings.Contains(args, "--queue") || strings.Contains(args, invitation.Token) {
 		t.Fatal("unsafe service arguments")
 	}
-	profile := &myce.CapabilityProfile{MemoryLayout: "unified", LogicalCPUs: 8, Onboarding: "hardware-facts-only; throughput pending"}
-	text := captureJoiningOutput(t, func() error {
-		printStatus(myce.Snapshot{Machines: []*myce.Machine{{ID: "test", CapabilityProfile: profile}}}, false)
-		return nil
-	})
-	if !strings.Contains(text, "capability profile v0") || !strings.Contains(text, "unified") {
-		t.Fatal("profile missing from CLI status")
-	}
+
 }
 
 func TestInviteDeadInstallFlagRemoved(t *testing.T) {
