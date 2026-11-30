@@ -31,7 +31,9 @@ type SharedHostPressure struct {
 	// Queue-owned: this session's measured check-in delivery prediction,
 	// frozen at acceptance. Never accepted from a worker.
 	DeliverySeconds float64 `json:"delivery_seconds,omitempty"`
-	sampledAt       time.Time
+	// Queue-owned wall-time arrival allowance for this session, frozen at acceptance.
+	CadenceSeconds float64 `json:"cadence_seconds,omitempty"`
+	sampledAt      time.Time
 }
 
 const sharedHostPressureCause = "shared_host_pressure"
@@ -51,10 +53,10 @@ type sharedPressureLearning struct {
 func validSharedPressure(p *SharedHostPressure) bool {
 	return p != nil && (!p.CPUKnown || validMemoryValue(p.CPUPSI) && p.CPUPSI <= 100) && p.MemoryKnown && p.WakeKnown && (p.MemoryLevel == 0 || p.MemoryLevel == 1 || p.MemoryLevel == 2 || p.MemoryLevel == 4) &&
 		validMemoryValue(p.MemoryPSI) && p.MemoryPSI <= 100 && validMemoryValue(p.WakeDelayMS) &&
-		validMemoryValue(p.AgeSeconds) && (p.Probe == nil || p.Probe.valid()) && p.AgeSeconds < p.Probe.freshness().Seconds()
+		validMemoryValue(p.AgeSeconds) && (p.Probe == nil || p.Probe.valid())
 }
 
-func (q *Queue) acceptSharedPressure(m, old *Machine) {
+func (q *Queue) acceptSharedPressure(m, old *Machine, received, processed time.Time) {
 	defer q.recoverSharedHostBackoff(m)
 	m.SharedHostYieldReason = ""
 	m.SharedCPUEnforcement = sharedCPUEnforcementStatus(m)
@@ -70,13 +72,24 @@ func (q *Queue) acceptSharedPressure(m, old *Machine) {
 		learned = *old.SharedHostPressure.Learning
 	}
 	p := m.SharedHostPressure
-	if !validSharedPressure(p) {
+	if !validSharedPressure(p) || p.AgeSeconds >= p.Probe.freshness().Seconds() || processed.Before(received) {
 		// Missing evidence invalidates admission, not session learning. Keep a
 		// deliberately invalid observation carrying only queue-owned history.
 		m.SharedHostPressure = &SharedHostPressure{Learning: &learned}
 		return
 	}
-	p.ReceivedAt = q.clock.Now().Add(-time.Duration(p.AgeSeconds * float64(time.Second)))
+	p.CadenceSeconds = 0
+	if p.Probe != nil {
+		// Capture preceding delivery history before contact records this arrival,
+		// so a delayed report cannot extend its own allowance.
+		p.CadenceSeconds = q.workerArrivalAllowanceFrom(m, 0).Seconds()
+	}
+	p.AgeSeconds += processed.Sub(received).Seconds()
+	if p.AgeSeconds >= p.sampleWindowSeconds() {
+		m.SharedHostPressure = &SharedHostPressure{Learning: &learned}
+		return
+	}
+	p.ReceivedAt = processed.Add(-time.Duration(p.AgeSeconds * float64(time.Second)))
 	p.DeliverySeconds = q.checkinDeliveryUpper(m)
 	// Only fresh observations can train, and an adverse episode freezes the
 	// healthy baseline. OS warning/critical levels remain physical signals.
@@ -106,6 +119,10 @@ func (q *Queue) acceptSharedPressure(m, old *Machine) {
 	p.Learning = &learned
 }
 
+func (p *SharedHostPressure) sampleWindowSeconds() float64 {
+	return max(p.Probe.freshness().Seconds(), p.CadenceSeconds)
+}
+
 func (q *Queue) sharedPressureReason(m *Machine) string {
 	if m.SharedHostYieldReason != "" {
 		return m.SharedHostYieldReason
@@ -121,18 +138,15 @@ func (q *Queue) sharedPressureReason(m *Machine) string {
 func (q *Queue) sharedPressureFresh(m *Machine) bool {
 	p := m.SharedHostPressure
 	now := q.clock.Now()
-	if !validSharedPressure(p) || p.ReceivedAt.After(now) {
+	if !validSharedPressure(p) || p.AgeSeconds >= p.sampleWindowSeconds() || p.ReceivedAt.After(now) {
 		return false
 	}
 	if p.Probe != nil {
-		// #684: validity predicts the worker's next send (period, probe cost and
-		// learned report gap), not that report's delivery to the queue. Judge
-		// the sample at each report, then allow the next report until it is due:
-		// this report's time plus validity plus measured check-in delivery.
-		// A stopped sensor still fails at the next report, where its age
-		// reaches validity; a silent worker expires here.
+		// Give the next report enough time for the measured arrival cadence
+		// and the probe's own report plus delivery prediction. A stopped sensor
+		// still fails on its next stale report; a silent worker expires here.
 		reportAt := p.ReceivedAt.Add(time.Duration(p.AgeSeconds * float64(time.Second)))
-		return now.Sub(reportAt) < p.Probe.freshness()+time.Duration(p.DeliverySeconds*float64(time.Second))
+		return now.Sub(reportAt).Seconds() < max(p.CadenceSeconds, p.Probe.freshness().Seconds()+p.DeliverySeconds)
 	}
 	// Legacy protocol: reuse bounded matching-session contact during queue delay. Successive
 	// pending requests must never extend one observation beyond that budget.
