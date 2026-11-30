@@ -1,9 +1,12 @@
-package main
+package cli
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"io"
 	"math"
+	"net/http"
 	"strconv"
 	"strings"
 	"time"
@@ -11,7 +14,7 @@ import (
 	"mycelium/internal/myce"
 )
 
-func usageDuration(s string) (time.Duration, error) {
+func ParseDuration(s string) (time.Duration, error) {
 	if strings.HasSuffix(s, "d") {
 		days, e := strconv.ParseFloat(strings.TrimSuffix(s, "d"), 64)
 		if e != nil || math.IsNaN(days) || math.IsInf(days, 0) || days <= 0 || days > float64(math.MaxInt64)/float64(24*time.Hour) {
@@ -57,4 +60,30 @@ func printUsage(w io.Writer, r myce.UsageReport, by string) error {
 		fmt.Fprintf(w, "production %s: %.3fs time-to-start at %s\n", s.Job, s.Seconds, s.At.Format(time.RFC3339))
 	}
 	return nil
+}
+
+func (a CLI) usage(ctx context.Context, args []string) error {
+	f, auth := a.flags("usage")
+	since := f.String("since", "7d", "lookback, up to 90d")
+	by := f.String("by", "project", "group by project or machine")
+	if err := f.Parse(args); err != nil {
+		return err
+	}
+	if f.NArg() != 0 || *by != "project" && *by != "machine" {
+		return errors.New("usage: myce usage [--since DURATION] [--by project|machine]")
+	}
+	window, err := ParseDuration(*since)
+	if err != nil {
+		return err
+	}
+	c, err := a.connect(*auth)
+	if err != nil {
+		return err
+	}
+	defer c.close()
+	var report myce.UsageReport
+	if err := c.Call(ctx, http.MethodGet, "/api/usage?since="+window.String(), nil, &report); err != nil {
+		return err
+	}
+	return printUsage(a.Out, report, *by)
 }

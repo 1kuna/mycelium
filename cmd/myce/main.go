@@ -1,13 +1,11 @@
 package main
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
-	"io"
 	"log"
 	"net"
 	"net/http"
@@ -15,7 +13,6 @@ import (
 	"os"
 	"os/signal"
 	"runtime"
-	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -239,7 +236,7 @@ func runWithJoiningDiscovery(args []string, probe myce.MachineProbe, joiningDisc
 	}
 
 	switch args[0] {
-	case "status", "pause", "resume", "wait", "submit", "cancel":
+	case "status", "pause", "resume", "wait", "submit", "cancel", "leave", "usage", "efficiency", "ledger", "logs":
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
 		if args[0] == "wait" {
@@ -277,26 +274,13 @@ func runWithJoiningDiscovery(args []string, probe myce.MachineProbe, joiningDisc
 		return sharedQueueMigrationCommand(ctx, args[1], args[2:], os.Stdout)
 	}
 	switch args[0] {
-	case "dev", "queue", "join", "usage", "efficiency", "leave", "ledger", "logs":
+	case "dev", "queue", "join":
 	default:
 		return &exitError{2, fmt.Errorf("unknown command %q\n%s", args[0], usage)}
 	}
 	f := flag.NewFlagSet(args[0], flag.ContinueOnError)
 	serviceConfigPath := f.String("service-config", "", "saved installed service configuration")
 	custodian := f.String("attempt-custodian", "", "internal detached attempt owner")
-	since := f.String("since", "7d", "usage lookback, up to 90d")
-	by := f.String("by", "project", "usage grouping: project or machine")
-	var clientConfig string
-	var projectFlag string
-	if args[0] == "efficiency" {
-		f.StringVar(&projectFlag, "project", "", "show only this project's waits, steering cost and advice")
-	}
-	// Consumer commands resolve the installed authority; the consumer skill forbids
-	// exporting MYCE_TOKEN, so no read may require it.
-	installedClient := slices.Contains([]string{"logs", "ledger", "efficiency", "usage", "leave"}, args[0])
-	if installedClient {
-		f.StringVar(&clientConfig, "config", "", "installed config (default: installed worker, then queue)")
-	}
 	joiningFile := f.String("joining-file", env("MYCE_JOINING_FILE", ""), "privately supplied invitation (discovery plus saved address)")
 	discovery := f.Bool("discovery", true, "advertise a pinned TLS joining endpoint over DNS-SD")
 	discoveryListen := f.String("discovery-listen", "", "TLS joining listen address (default saved port, or select and save an automatic port)")
@@ -392,21 +376,6 @@ func runWithJoiningDiscovery(args []string, probe myce.MachineProbe, joiningDisc
 	if args[0] == "dev" {
 		f.BoolVar(fakeUnifiedMemory, "fake-unified-memory", false, "simulate unified GPU memory with one fake worker")
 	}
-	now := f.Bool("now", false, "stop every job on leave")
-	statusJSON := f.Bool("json", false, "show efficiency as JSON")
-	ledgerAfter := new(int)
-	if args[0] != "logs" {
-		f.IntVar(ledgerAfter, "after", 0, "ledger sequence cursor")
-	}
-	ledgerHigh := f.Int("high-water", -1, "ledger snapshot high water (-1 starts a snapshot)")
-	ledgerLimit := new(int)
-	*ledgerLimit = 100
-	f.IntVar(ledgerLimit, "limit", 100, "ledger page size (1..256)")
-	logAfter := new(int64)
-	if args[0] == "logs" {
-		f.Int64Var(logAfter, "after", 0, "resume logs after this sequence cursor")
-	}
-	follow := f.Bool("follow", false, "follow logs until the job is terminal")
 	if args[0] == "join" {
 		f.BoolFunc("onboarding-benchmark", "", func(value string) error {
 			_, err := strconv.ParseBool(value)
@@ -414,20 +383,11 @@ func runWithJoiningDiscovery(args []string, probe myce.MachineProbe, joiningDisc
 		})
 	}
 	f = runtimeFlags(f)
-	parse := f.Parse
-	switch args[0] {
-	case "logs", "ledger":
-		parse = func(args []string) error { return parseJobFlags(f, args) }
-	}
-	if err := parse(args[1:]); err != nil {
+	if err := f.Parse(args[1:]); err != nil {
 		return err
 	}
-	if (args[0] == "join" || args[0] == "leave") && f.NArg() != 0 {
+	if args[0] == "join" && f.NArg() != 0 {
 		return fmt.Errorf("%s accepts flags only", args[0])
-	}
-	if args[0] == "leave" && clientConfig == "" && (*token != "" || *joiningFile != "") {
-		// Keep explicit foreground authority independent of the installed worker.
-		installedClient = false
 	}
 	var workerConfig *myce.ServiceConfig
 	if args[0] == "join" {
@@ -510,63 +470,36 @@ func runWithJoiningDiscovery(args []string, probe myce.MachineProbe, joiningDisc
 		}
 	}
 	var client myce.Client
-	var authority runAuthority
 	var invitation *myce.Invitation
-	if installedClient {
-		// An omitted endpoint must not mask the installed queue address.
-		endpoint := os.Getenv("MYCE_QUEUE")
+	if *joiningFile != "" {
+		i, e := myce.ReadInvitation(*joiningFile)
+		if e != nil {
+			return e
+		}
+		invitation = &i
+		*token = i.Token
+	}
+	if *token == "" {
+		return errors.New("set MYCE_TOKEN to the shared fleet token (dev defaults to dev-token)")
+	}
+	client = myce.Client{URL: *url, Token: *token, SharedQueueProof: *sharedQueueProof}
+	if invitation != nil && args[0] != "join" {
+		explicit := ""
 		f.Visit(func(v *flag.Flag) {
 			if v.Name == "queue" {
-				endpoint = *url
+				explicit = *url
 			}
 		})
-		var err error
-		authority = runAuthority{Config: clientConfig, Joining: *joiningFile}
-		client, err = authority.client(endpoint, *token)
-		if err != nil {
-			return err
+		if explicit == "" {
+			explicit = invitation.Address
 		}
-		if client.HTTP != nil {
-			defer client.HTTP.CloseIdleConnections()
+		var e error
+		client, e = invitation.Client(explicit)
+		if e != nil {
+			return e
 		}
-		if args[0] == "leave" && authority.workerName != "" {
-			explicitName := false
-			f.Visit(func(v *flag.Flag) { explicitName = explicitName || v.Name == "name" })
-			if !explicitName {
-				*name = authority.workerName
-			}
-		}
-	} else {
-		if *joiningFile != "" {
-			i, e := myce.ReadInvitation(*joiningFile)
-			if e != nil {
-				return e
-			}
-			invitation = &i
-			*token = i.Token
-		}
-		if *token == "" {
-			return errors.New("set MYCE_TOKEN to the shared fleet token (dev defaults to dev-token)")
-		}
-		client = myce.Client{URL: *url, Token: *token, SharedQueueProof: *sharedQueueProof}
-		if invitation != nil && args[0] != "join" {
-			explicit := ""
-			f.Visit(func(v *flag.Flag) {
-				if v.Name == "queue" {
-					explicit = *url
-				}
-			})
-			if explicit == "" {
-				explicit = invitation.Address
-			}
-			var e error
-			client, e = invitation.Client(explicit)
-			if e != nil {
-				return e
-			}
-		}
-
 	}
+
 	mc, err := myce.ReadModels(*modelFile)
 	if err != nil {
 		return err
@@ -962,86 +895,6 @@ func runWithJoiningDiscovery(args []string, probe myce.MachineProbe, joiningDisc
 			return w.Run(leave)
 		}
 		return w.Run(ctx)
-	case "usage":
-		duration, e := usageDuration(*since)
-		if e != nil {
-			return e
-		}
-		if *by != "project" && *by != "machine" {
-			return errors.New("by must be project or machine")
-		}
-		var report myce.UsageReport
-		if e = client.Call(ctx, "GET", "/api/usage?since="+duration.String(), nil, &report); e != nil {
-			return e
-		}
-		return printUsage(os.Stdout, report, *by)
-	case "efficiency":
-		if f.NArg() != 0 {
-			return errors.New("usage: myce efficiency [--project P] [--json]")
-		}
-		var report *myce.EfficiencyReport
-		if err := client.Call(ctx, "GET", "/api/efficiency", nil, &report); err != nil {
-			return err
-		}
-		if *statusJSON {
-			return json.NewEncoder(os.Stdout).Encode(report)
-		}
-		if report == nil {
-			fmt.Println("efficiency: unknown (awaiting maintenance observation)")
-			return nil
-		}
-		lines := report.Lines()
-		if projectFlag != "" {
-			lines = report.ProjectLines(projectFlag)
-		}
-		for _, line := range lines {
-			fmt.Println(line)
-		}
-		return nil
-	case "leave":
-		s, err := status(ctx, client)
-		if err != nil {
-			return err
-		}
-		nonresumable := false
-		for _, j := range s.Jobs {
-			if j.Machine == *name && j.State == "running" && !j.Spec.Resumable {
-				nonresumable = true
-			}
-		}
-		if !*now && nonresumable { // Mark leaving before asking, so no new work is assigned.
-			if err := client.Call(ctx, "POST", "/api/workers/"+*name+"/leave", map[string]bool{"now": false}, nil); err != nil {
-				return err
-			}
-			fmt.Print("A non-resumable job is running. Wait for it to finish, or stop and restart it? [wait/stop]: ")
-			answer, err := bufio.NewReader(os.Stdin).ReadString('\n')
-			if err != nil {
-				return fmt.Errorf("machine is leaving and waiting for its job; use --now to stop it: %w", err)
-			}
-			answer = strings.TrimSpace(answer)
-			switch answer {
-			case "stop":
-				*now = true
-			case "wait", "":
-			default:
-				return errors.New("expected wait or stop; machine remains leaving and waiting")
-			}
-		}
-		return client.Call(ctx, "POST", "/api/workers/"+*name+"/leave", map[string]bool{"now": *now}, nil)
-	case "ledger":
-		if f.NArg() != 1 {
-			return errors.New("usage: myce ledger ID [--after N] [--high-water N] [--limit N]")
-		}
-		page, err := client.JobLedger(ctx, f.Arg(0), *ledgerAfter, *ledgerHigh, *ledgerLimit)
-		if err != nil {
-			return err
-		}
-		return json.NewEncoder(os.Stdout).Encode(page)
-	case "logs":
-		if f.NArg() != 1 {
-			return errors.New("usage: myce logs <id> [--follow] [--after SEQ]")
-		}
-		return logsAfter(ctx, client, f.Arg(0), *follow, *logAfter, os.Stdout)
 	default:
 		return fmt.Errorf("unknown command %q", args[0])
 	}
@@ -1055,51 +908,4 @@ func split(v string) []string {
 		}
 	}
 	return out
-}
-
-func status(ctx context.Context, c myce.Client) (myce.Snapshot, error) {
-	var s myce.Snapshot
-	err := c.Call(ctx, "GET", "/api/status?view=snapshot", nil, &s)
-	return s, err
-}
-func logsAfter(ctx context.Context, c myce.Client, id string, follow bool, after int64, out io.Writer) (err error) {
-	if after < 0 {
-		return errors.New("logs --after must be nonnegative")
-	}
-	defer func() {
-		if err != nil {
-			err = fmt.Errorf("%w; resume with: myce logs %s --after %d", err, id, after)
-		}
-	}()
-	resolved, err := c.GetJob(ctx, id)
-	if err != nil {
-		return err
-	}
-	id = resolved.ID
-	if resolved.Spec.Logs == "none" {
-		fmt.Fprintln(out, "logs are disabled for this job (logs: none)")
-		return nil
-	}
-	for {
-		if err := drainJobLogsOutput(ctx, c, id, &after, out, true); err != nil {
-			return err
-		}
-		if !follow {
-			return nil
-		}
-		j, err := c.GetJobForWait(ctx, id)
-		if err != nil {
-			return err
-		}
-		if j.State == "succeeded" || j.State == "failed" || j.State == "cancelled" {
-			// Drain once more after observing completion, including the last
-			// worker log page published before its terminal result.
-			return drainJobLogsOutput(ctx, c, id, &after, out, true)
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(300 * time.Millisecond):
-		}
-	}
 }

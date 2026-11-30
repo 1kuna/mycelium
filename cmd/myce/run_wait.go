@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"mycelium/internal/cli"
 	"mycelium/internal/myce"
 )
 
@@ -141,7 +142,7 @@ func followRunJob(ctx context.Context, c myce.Client, j *myce.Job, project, key 
 			}
 			lastStatus = line
 		}
-		return drainJobLogs(observerCtx, c, j.ID, &after, out)
+		return cli.DrainLogs(observerCtx, c, j.ID, &after, out, false)
 	})
 	if ctx.Err() != nil || observerCtx.Err() != nil {
 		return detachRunJob(id, project, key)

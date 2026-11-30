@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"mycelium/internal/cli"
 	"mycelium/internal/myce"
 )
 
@@ -31,7 +32,7 @@ func devClockCommand(args []string, out io.Writer) error {
 		return errors.New("dev clock advance requires one duration")
 	}
 	// Reuse the existing bounded day/Go-duration parser (up to 90d).
-	delta, err := usageDuration(f.Arg(0))
+	delta, err := cli.ParseDuration(f.Arg(0))
 	if err != nil || delta < time.Nanosecond {
 		return errors.New("advance must be positive, at least 1ns and at most 90d")
 	}

@@ -161,6 +161,8 @@ the next action when the queue has one. Read it once and follow the action.
 myce result JOB_ID --out DIR
 ```
 
+The result command checks every accepted file before acknowledging collection.
+
 It downloads accepted output and verifies each file. Fetch within 72 hours
 (the default retention), then check the content against your task. [Results](references/results.md)
 covers failed-attempt files, large outputs and asynchronous NAS copies.
@@ -181,7 +183,8 @@ resize.
 - Card sharing, extension checks and model serving:
   [execution](references/execution.md).
 - Machines: `myce invite` prints one line to paste on a new machine;
-  `myce leave` stops lending for now; `myce uninstall` removes a worker after
+  `myce leave` stops accepting new work and prompts if a running job cannot save.
+  `myce uninstall` removes a worker after
   its work saves or finishes. `myce host status HOST` shows host health.
   Owner writes use installed authority (`--config QUEUE_CONFIG` on the queue
   host); the [operations runbook](https://github.com/1kuna/mycelium/blob/main/docs/operations.md)

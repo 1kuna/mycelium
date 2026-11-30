@@ -12,18 +12,21 @@ import (
 )
 
 type Authority struct {
-	Config, Joining, Address, Token string
+	Config, Joining, Address, Token   string
+	ForegroundWorker, ExplicitAddress bool
 }
 
 type Connection struct {
 	myce.Client
-	Local *myce.CompactLocal
+	Local  *myce.CompactLocal
+	Worker string
 }
 
 type CLI struct {
 	ReadSpec      func(string) (myce.Spec, error)
 	ParentContext func(context.Context) (context.Context, context.CancelFunc)
 	Open          func(Authority) (Connection, error)
+	In            io.Reader
 	Out, Err      io.Writer
 }
 
@@ -71,8 +74,20 @@ func (a CLI) Dispatch(ctx context.Context, name string, args []string) (bool, er
 		command = a.submit
 	case "cancel":
 		command = a.cancel
+	case "leave":
+		command = a.leave
+	case "result":
+		command = a.result
 	case "pause", "resume":
 		return true, a.pause(ctx, name, args)
+	case "usage":
+		command = a.usage
+	case "efficiency":
+		command = a.efficiency
+	case "ledger":
+		command = a.ledger
+	case "logs":
+		command = a.logs
 	default:
 		return false, nil
 	}

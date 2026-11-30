@@ -154,6 +154,7 @@ The first command runs on any free machine and prints `hello`. The second needs
 an Nvidia GPU. Use `--gpu xpu` for Intel or `--gpu metal` for Apple, with a
 command that exists there. `run` waits and streams the output. Add `--detach` to
 get a job ID instead, then use `myce wait ID` and `myce logs ID`.
+Use `myce logs ID --after SEQ` to resume from a recorded sequence.
 
 Use a supported client with plain `myce run`; installed older clients need an
 explicit upgrade through the normal installer. See [jobs](jobs.md) for submit YAML.
@@ -323,7 +324,8 @@ state. An explicit `myce join --queue` selects a fixed endpoint for that run.
 
 Run `myce uninstall` on the worker. Use `--config CONFIG` to select a specific
 installation. `--dry-run` previews the local removal without contacting the
-queue. For a temporary departure, use `myce leave` and rejoin later.
+queue. For a temporary departure, use `myce leave` and rejoin later. Leave closes
+admission before prompting about any running job that cannot save.
 
 Uninstall closes admission and uses the ordinary leave rules. Resumable work
 requeues through the checkpoint and release fences. Non-resumable work finishes

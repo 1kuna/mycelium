@@ -163,7 +163,21 @@ else:
 	if data, err := runCLI(client.URL, "wait", receipt.ID, "--timeout", "100ms"); exitStatus(err) != 3 || !strings.Contains(string(data), "jobs continue") {
 		t.Fatalf("wait should time out without cancelling the job: %v\n%s", err, data)
 	}
-	if data, err := runCLI(client.URL, "leave", "--name", first.Machine); err != nil {
+	leaveUpstream, err := url.Parse(client.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaveProxy := httputil.NewSingleHostReverseProxy(leaveUpstream)
+	leaveOnly := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/api/workers/"+first.Machine+"/leave" {
+			t.Errorf("leave sent an unexpected request: %s %s", r.Method, r.URL.Path)
+			http.Error(w, "expected leave", http.StatusBadRequest)
+			return
+		}
+		leaveProxy.ServeHTTP(w, r)
+	}))
+	defer leaveOnly.Close()
+	if data, err := runCLI(leaveOnly.URL, "leave", "--name", first.Machine); err != nil {
 		t.Fatalf("leave: %v\n%s", err, data)
 	}
 	if data, err := runCLI(client.URL, "wait", receipt.ID[:8], receipt.ID); err != nil ||
