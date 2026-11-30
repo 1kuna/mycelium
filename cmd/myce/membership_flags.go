@@ -32,7 +32,6 @@ func filteredFlags(source *flag.FlagSet, include func(string) bool) *flag.FlagSe
 }
 
 func runtimeFlags(source *flag.FlagSet) *flag.FlagSet {
-	const client = "config joining-file queue token "
 	var visible, hidden string
 	switch source.Name() {
 	case "join":
@@ -56,14 +55,7 @@ func runtimeFlags(source *flag.FlagSet) *flag.FlagSet {
 			"fake-unified-memory file-retention file-store file-store-bytes file-store-production-reserve gpu heartbeat host-config " +
 			"host-id job-file-root listen model-config model-idle model-wait models output-delivery-root " +
 			"production-infrastructure-retries project-config token workers"
-	case "usage":
-		visible = client + "by since"
-	case "efficiency":
-		visible = client + "json project"
-	case "ledger":
-		visible = client + "after high-water limit"
-	case "logs":
-		visible = client + "after follow"
+
 	}
 	visibleNames, hiddenNames := strings.Fields(visible), strings.Fields(hidden)
 	flags := filteredFlags(source, func(name string) bool {

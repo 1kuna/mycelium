@@ -32,3 +32,11 @@ func pauseCommand(ctx context.Context, action string, args []string, out io.Writ
 }
 
 var fetchResult = cli.FetchResult
+
+func status(ctx context.Context, c myce.Client) (myce.Snapshot, error) {
+	var s myce.Snapshot
+	err := c.Call(ctx, "GET", "/api/status?view=snapshot", nil, &s)
+	return s, err
+}
+
+var logsAfter = cli.LogsAfter

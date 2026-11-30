@@ -80,6 +80,14 @@ func (a CLI) Dispatch(ctx context.Context, name string, args []string) (bool, er
 		command = a.result
 	case "pause", "resume":
 		return true, a.pause(ctx, name, args)
+	case "usage":
+		command = a.usage
+	case "efficiency":
+		command = a.efficiency
+	case "ledger":
+		command = a.ledger
+	case "logs":
+		command = a.logs
 	default:
 		return false, nil
 	}
