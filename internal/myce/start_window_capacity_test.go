@@ -250,7 +250,8 @@ func TestStartWindowCapacityPreparationDisplay(t *testing.T) {
 			m := cpuMachine("worker", "worker", "cpu", 8, 0.5)
 			m.EnvironmentBuilder = true
 			check(t, q, m, nil)
-			s := cpuSpec(1, 4)
+			s := cpuSpec(1, 0)
+			s.Needs.MinHostMemoryGB = 4
 			s.Priority, s.StartWindow, s.Environment.Name = "production", "600s", "tools"
 			j := submit(t, q, s)
 			frozen, _, err := q.captureReadObservation(j.ID, nil)
