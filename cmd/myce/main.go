@@ -119,7 +119,8 @@ func runWithJoiningDiscovery(args []string, probe myce.MachineProbe, joiningDisc
 		return devCommandSession(ctx, args[2:], os.Stdin, os.Stdout, os.Stderr)
 	}
 	if args[0] == "version" || args[0] == "--version" || args[0] == "-v" {
-		return versionCommand(args[1:])
+		_, err := queueCLI(os.Stdout, os.Stderr, false).Dispatch(context.Background(), "version", args[1:])
+		return err
 	}
 	if args[0] == "telemetry" {
 		return hostTelemetryCommand(context.Background(), args[1:], probe, os.Stdout)
@@ -140,7 +141,8 @@ func runWithJoiningDiscovery(args []string, probe myce.MachineProbe, joiningDisc
 		return skillCommand(args[1:], os.Stdout)
 	}
 	if args[0] == "release" {
-		return releaseCommand(args[1:])
+		_, err := queueCLI(os.Stdout, os.Stderr, false).Dispatch(context.Background(), "release", args[1:])
+		return err
 	}
 	if args[0] == "invite" {
 		return inviteCommand(args[1:])

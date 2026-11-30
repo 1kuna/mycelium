@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
@@ -103,4 +104,14 @@ func TestReleaseVersionRefusesWrongArtifactProtocolOrTarget(t *testing.T) {
 	captureJoiningOutput(t, func() error {
 		return versionCommand([]string{"--expect-version", myce.BuildVersion, "--expect-os", runtime.GOOS, "--expect-arch", runtime.GOARCH, "--expect-start-gate", myce.StartGateProtocol, "--expect-attempt-protocol", myce.AttemptProtocol, "--require-native-sensing"})
 	})
+}
+
+func versionCommand(args []string) error {
+	_, err := queueCLI(os.Stdout, os.Stderr, false).Dispatch(context.Background(), "version", args)
+	return err
+}
+
+func releaseCommand(args []string) error {
+	_, err := queueCLI(os.Stdout, os.Stderr, false).Dispatch(context.Background(), "release", args)
+	return err
 }
