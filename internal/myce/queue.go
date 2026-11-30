@@ -436,6 +436,10 @@ func openQueue(path, root string, clock Clock, shared *sharedQueueWriter, lock *
 		if err != nil {
 			return nil, err
 		}
+		started := clock.Now()
+		if bytes := warmStartupQueueFile(path); bytes > 0 {
+			log.Printf("event=queue_startup_read_ahead bytes=%d duration_ms=%.3f", bytes, float64(clock.Now().Sub(started))/float64(time.Millisecond))
+		}
 	}
 	db, err := openQueueSQLite(writerDSN)
 	if err != nil {
@@ -562,7 +566,6 @@ func openQueue(path, root string, clock Clock, shared *sharedQueueWriter, lock *
 		migratedMemoryBudgets = q.migrateDedicatedMemoryBudgets()
 		q.migrateParityKinds()
 		q.mirrorProjectParity()
-		q.convertJobRecords()
 		q.migrateInputClaimRows()
 		return nil
 	}); err != nil {

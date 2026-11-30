@@ -171,13 +171,30 @@ func TestJobRecordSharedValuesKeepReadersAndRollback(t *testing.T) {
 		}
 	}
 
-	// Open converts every retained record; readers see identical bytes.
+	// Opening publishes the retained state without rewriting it.
 	converted := copyQueueDatabase(t, path)
 	q := openRetainedJobRecords(t, converted, files, clock, true)
+	reopened, _ := retainedJobRows(t, q)
+	for key, data := range before {
+		if !bytes.Equal(reopened[key], data) {
+			t.Fatalf("opening rewrote %s", key)
+		}
+	}
+
+	// Normal writes still compress legacy rows. Journaling jobs without
+	// changing their public data makes it possible to compare every reader.
+	if err := q.update(func() error {
+		for id := range q.s.Jobs {
+			q.touchJob(id)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 	after, afterBytes := retainedJobRows(t, q)
 	for key, data := range after {
 		if !bytes.HasPrefix(data, jobRecordRefsPrefix) {
-			t.Fatal("open left an ordinary retained record", key)
+			t.Fatal("write left an ordinary retained record", key)
 		}
 	}
 	compareJobRecordReaders(t, want, jobRecordReaders(t, q))
