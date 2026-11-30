@@ -376,9 +376,10 @@ roots; derive downtime and recovery expectations from that rehearsal.
 
 ### Queue-only rollback to the previous release
 
-Under [MY-42](DECISIONS.md#my-42) only the previous release can read the
-current queue database. The current release and r6.10 both persist
-`myce-normalized-state-v3`, so rolling the queue back needs no conversion:
+[MY-42](DECISIONS.md#my-42) supports the current release and its immediate
+predecessor. Before rolling back, verify the exact installed pair with the
+[release compatibility checks](development.md#release-upgrade-compatibility).
+The procedure uses the complete current state generation.
 
 1. Stop the queue service and prevent its supervisor from restarting it. Verify
    the queue process is gone. Preserve the complete stopped generation described
@@ -390,13 +391,8 @@ current queue database. The current release and r6.10 both persist
    submissions. This is an operator-directed queue rollback; it does not
    downgrade or restart workers. Normal restart grace and attempt fencing apply.
 
-Starting the current release again resumes on the same database. The adjacent
-release test (`scripts/upgrade-compat.py`) pins the previous release's source and
-exercises both directions. Releases older than the previous one are refused at
-startup with `unsupported queue persistence format`; their converters, including
-the r6.9-to-r6.8 `myce queue downgrade`, live only in source history (r6.10,
-`302620cacaace8a16e7ed424e1183dbb10f46414`). Never restore only an old DB while
-leaving a mismatched generation of referenced files.
+The adjacent-release check exercises both reopen directions. If a rollback
+needs a backup, restore its database and referenced files as one generation.
 
 After changing the running queue release in either direction,
 [verify the installed consumer skill](#verify-the-installed-consumer-skill).
