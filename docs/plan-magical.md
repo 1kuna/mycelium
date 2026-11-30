@@ -1,20 +1,24 @@
 # Plan: make Mycelium magical, and much smaller
 
-**Audit and plan, 2026-11-30. Not a ruling and not code.** Direction from
-the maintainer: 2026-11-29, "i want mycelium to feel like a natural and very
-magical experience" ([MY-11](DECISIONS.md#my-11)); 2026-11-30, on the current state,
-"deterministic rule city and clunky"; and 2026-11-30, "heavily cut down the
-size of the codebase. getting rid of tech debt, tests, fallbacks, etc. in
-favor of just good code that works properly", with the cuts made "while we
-make the code smarter". Scope: the whole repository, its issues and how
-agents work on it.
+**Audit and plan, 2026-11-30, revised the same day for a smaller target.
+Not a ruling and not code.** Direction from the maintainer: 2026-11-29, "i
+want mycelium to feel like a natural and very magical experience"
+([MY-11](DECISIONS.md#my-11)); 2026-11-30, on the current state, "deterministic rule city
+and clunky"; 2026-11-30, "heavily cut down the size of the codebase. getting
+rid of tech debt, tests, fallbacks, etc. in favor of just good code that
+works properly", with the cuts made "while we make the code smarter"; and
+2026-11-30, on this plan's first size budget, "i think we can get everything
+to 25% of what it currently is and i think tests can be 70% of the code
+volume at most. basically 50,000 lines of code and 37,500 lines of tests.
+that's a target not a requirement." Scope: the whole repository, its issues
+and how agents work on it.
 
-Everything below was measured read-only on 2026-11-30 at main `da17b2347`:
-the code, `git log`, the GitHub issue list, one `myce status`, one
-`myce efficiency` and one status history read. Line counts cover
-`internal/myce` and `cmd/myce`. Figures marked *estimate* or *starting
-figure* are this audit's, to be replaced by measurements. Machines are named
-by role.
+The diagnosis was measured read-only on 2026-11-30 at main `da17b2347`: the
+code, `git log`, the GitHub issue list, one `myce status`, one
+`myce efficiency` and one status history read. The size target was measured
+at main `944c2f67a`. Line counts cover `internal/myce` and `cmd/myce`.
+Figures marked *estimate* or *starting figure* are this plan's, to be
+replaced by measurements. Machines are named by role.
 
 ## Diagnosis
 
@@ -49,8 +53,8 @@ Five root causes follow from that shape. The incidents are their symptoms.
    unbroken run of fresh quiet readings (`shared_host_backoff.go`), so a
    gap in the readings holds the job.
 4. **New mechanisms land beside old ones, and the old ones stay.**
-   Production code was 38,700 lines on 2026-10-20 and is 163,700 today,
-   with 198,400 lines of tests. The memory redesign
+   Production code was 38,700 lines on 2026-10-20 and is 164,400 today,
+   with 199,000 lines of tests. The memory redesign
    ([design-memory-v2.md](design-memory-v2.md)) was approved on 2026-11-27 with 17 files to
    remove or shrink. Three days later 15 are still there, the largest grew
    from 879 to 1,184 lines, and a 920-line "shadow" copy of the new model
@@ -67,8 +71,7 @@ Five root causes follow from that shape. The incidents are their symptoms.
 
 **The bulk is live, not dead.** A dead-code scan finds 25 unreachable
 functions. Functions named for legacy, migration or fallback come to 40 and
-816 lines. So no sweep will shrink this code. It shrinks only when two paths
-that do the same job become one, and that is also what makes it smarter.
+816 lines. So no sweep will shrink this code.
 
 ### Today's incidents, traced
 
@@ -101,8 +104,7 @@ that do the same job become one, and that is also what makes it smarter.
 - **Duplicates.** Decision and explanation. Two memory models. Three
   checkpoint contracts (`nas`, `local_first`, `local_files`). Six stop
   paths. Six layers that render status (4,400 lines). About 5,600 lines of
-  waiting commands and observers in the CLI. One flag set shared by every
-  command: `myce submit --help` lists 110 flags, `myce join` 109.
+  waiting commands and observers in the CLI.
 - **What makes changes fragile.** One package, one lock, 82 call sites that
   mutate under it, and tests that read internals.
 - **What makes the control plane slow.** Every mutation, including each
@@ -116,95 +118,208 @@ that do the same job become one, and that is also what makes it smarter.
   top-level spec fields; status that prints per-attempt launch timings and
   a "scarcity [0 1 1 1 0]" vector.
 
-## Size budget
+## Size target
 
-Target: production code from 163,700 lines to about 95,000, and tests from
-198,400 to about 70,000. Targets are *estimates* from the sizes of the
-paths each item removes; memory uses the approved design's own figure.
+**About 50,000 lines of production code and at most 37,500 lines of
+tests**, from 164,400 and 199,000. This is the plan's target, in the
+maintainer's words "a target not a requirement". The first version of this
+plan aimed at 95,000 and 70,000 by replacing and deleting path by path.
+That method can't reach the new target.
 
-| Subsystem | Production now | Tests now | Target | The one correct path | Item |
-| --- | ---: | ---: | ---: | --- | --- |
-| Files, checkpoints, caches, retention | 26,700 | 31,300 | 14,000 | One verified file store on local disk; the NAS is an asynchronous mirror; one checkpoint helper; one retention sweep | 7 |
-| Queue core, API, CLI plumbing | 24,400 | 28,800 | 16,000 | Short transactions; bookkeeping reads committed state in the background; one waiting command | 6 |
-| Worker, attempts, native isolation, custody | 23,600 | 28,100 | 15,000 | One launch path and one stop path per attempt | 7 |
-| Explaining and observing | 20,100 | 14,900 | 7,000 | Status prints the planner's own answer; one renderer; one idle ledger | 4 |
-| Install, upgrade, membership | 15,300 | 20,200 | 8,000 | One install that detects the machine; `fleet upgrade` only; previous release only | 1, 9 |
-| Environments, extensions, portability | 15,200 | 16,600 | 11,000 | Set after the usage census | 1, 8 |
-| Placement | 11,700 | 13,100 | 6,000 | One pure function: hard facts veto, the rest orders | 4 |
-| Memory | 11,400 | 10,600 | 6,700 | Admit on measured free memory | 5 |
-| Models and services | 6,500 | 7,500 | 5,000 | Set after the usage census | 1 |
-| Everything else | 8,700 | 27,300 | 6,000 | | 8 |
+### Why patches can't get there
 
-### How a cut is made safe
+- **Cuts are slow against this structure.** The three ground-clearing
+  changes in flight ([#2478](https://github.com/1kuna/mycelium/pull/2478), [#2479](https://github.com/1kuna/mycelium/pull/2479), [#2480](https://github.com/1kuna/mycelium/pull/2480)) touch 214 files to
+  remove a net 3,161 production lines, 1.9% of the tree. Removing three
+  features that no retained job used touched 80 files. The target needs
+  114,000 lines gone.
+- **Everything hangs off one object.** `*Queue` has 1,263 methods in 225
+  files. A stored job has 154 fields, a machine report 109 and a spec 63.
+  There are 1,151 struct types and 4,573 serialized fields. One feature is
+  a spec field, a record field, a check-in field, a veto, a hold kind, a
+  line in three renderers, a flag and their tests, so no feature can be
+  rebuilt or removed locally.
+- **Derived values are stored.** A job record carries its own waiting
+  history and copies of its placement decision; `job_record_codec.go` (415
+  lines) exists to de-duplicate those copies on disk. Most of the `Queue`
+  struct's 190 lines are caches, revision counters, observers and the
+  locks that guard them. Stored derived state needs a codec, a cache, a
+  budget and a compatibility rule; computed state needs none.
+- **The same product was a quarter of this size five weeks ago.** By the
+  file-name rules behind the table below, these subsystems were 45,200
+  lines on 2026-10-23, including a Docker runner and a simulator that have
+  since been retired ([MY-49](DECISIONS.md#my-49)). What has been ruled since is real scope:
+  the shared queue ([MY-40](DECISIONS.md#my-40)), measured memory ([MY-60](DECISIONS.md#my-60)), a kernel
+  boundary for jobs ([MY-23](DECISIONS.md#my-23)), lending and freeze ([MY-65](DECISIONS.md#my-65)), live
+  upgrades ([MY-55](DECISIONS.md#my-55)) and file transport without a NAS. The target is
+  the October size plus those.
 
-Two checks, built once in item 3, replace per-change proof:
+### What gets there
 
-- **Scenarios.** A behaviour a user, agent or program relies on has one
-  scenario test: a named fleet, a submitted job, the clock advanced, and an
-  assertion on where it ran, what its submitter was told and which files
-  came back. Before deleting a path's old tests, break the behaviour on
-  purpose once and see a scenario fail. If none fails, write the scenario
-  first.
-- **Replay.** A private copy of the live queue state is loaded into the
-  candidate. It reports load time, check-in latency and where each waiting
-  job would start, beside the deployed build's answer. A cut is safe when
-  every difference is an improvement.
+Four moves were weighed against the code.
 
-Three methods do the cutting:
+1. **Rebuild each core subsystem small and swap it in whole. This is the
+   method.** A rewrite is written in a new package against a stated line
+   budget and the scenarios, then replaces the old files in one change.
+   The rewrite keeps only facts in stored records (spec, state, attempts,
+   accepted files, saves, measurements) and computes the rest when asked.
+2. **Split the one package; merge the files.** The structure is already
+   collapsed: 628 files in two packages, 549 of them in one, 195 under 100
+   lines, with 7,000 lines of file headers and imports. The fix is the
+   opposite of collapsing: about twelve small packages with one-way
+   imports and about 150 files. It saves about 5,000 lines by itself. Its
+   real value is that a subsystem behind a package boundary can be
+   swapped.
+3. **Delete feature families real use doesn't justify, before rewriting
+   them.** The families listed below are 20,000 to 24,000 lines of today's
+   code, so this is necessary and not sufficient. The census under item 1
+   decides each one.
+4. **Scenario-only tests.** This follows from move 1 without separate
+   work. The 3,152 test functions compile against the old package's
+   internals and are deleted with it. What remains is what was written
+   against the product's surface.
 
-- **Replace and delete in one release.** Pick the surviving path, move
-  every caller to it, delete the others, their tests and their docs in the
-  same change. No shadow mode outlives one release.
-- **Delete by the compiler.** Remove the field, flag or type first, then
-  fix each compile error by deleting the branch that used it, never by
-  adapting it.
-- **Delete by absence.** A field, flag or command that no retained job and
-  no installed service uses, and no ruling protects, goes with its code.
+### Targets by subsystem
+
+Current figures are by file-name prefix at main `944c2f67a`, rounded to the
+hundred. Targets are *estimates* from each subsystem's responsibilities and
+its 2026-10-23 size. Test targets are ceilings, not quotas.
+
+| Subsystem | Production now | Tests now | On 2026-10-23 | Production target | Tests target | Method | Item |
+| --- | ---: | ---: | ---: | ---: | ---: | --- | --- |
+| Placement, explanation, status, efficiency, alerts | 37,200 | 37,600 | 5,300 | 6,000 | 5,000 | Rewrite and swap | 4 |
+| Memory: admission, sampling, containment | 11,800 | 11,300 | 1,100 | 3,500 | 2,500 | Rewrite: the rule into the planner, one sampler per platform | 4, 5 |
+| Queue core, API, shared queue | 14,800 | 12,300 | 3,300 | 8,000 | 6,000 | Rewrite and swap | 6 |
+| Files, checkpoints, caches, retention | 27,700 | 33,900 | 3,500 | 7,000 | 5,500 | Rewrite and swap | 7 |
+| Worker, move path, inventory | 21,000 | 24,300 | 9,200 | 7,500 | 5,500 | Rewrite and swap | 7 |
+| Native isolation and custody | 7,900 | 10,500 | 1,200 | 4,500 | 4,000 | Move behind one interface, then delete by the compiler; not rewritten | 7 |
+| Environments, extensions, portability | 10,300 | 10,800 | 4,200 | 4,500 | 3,000 | Delete by census, rewrite the rest | 9 |
+| Models and services | 3,800 | 4,500 | 2,200 | 2,000 | 1,500 | Delete by census, rewrite the rest | 9 |
+| Install, upgrade, membership | 13,300 | 17,400 | 6,800 | 4,000 | 2,500 | Rewrite and swap | 9 |
+| CLI | 15,100 | 27,100 | 4,000 | 3,000 | 2,000 | Rewrite as a thin client of the API | 9 |
+| Unclassified | 1,400 | 9,200 | 4,500 | 0 | 0 | Delete with the queue core | 6, 8 |
+| **Total** | **164,400** | **199,000** | **45,200** | **50,000** | **37,500** | | |
+
+Expected production total after each swap, in the order below: 164,400 now;
+129,000 after the planner; 108,000 after files; 96,000 after the CLI; 88,000
+after the queue core; 67,000 after the worker; 50,000 after install,
+environments and models. The orchestrator checks the total after each swap,
+not at the end.
+
+Scripts (4,200 lines of Python and shell, 3,700 of Go), the Python client
+and the menu-bar app are outside these counts. Gate scripts shrink with the
+tests they run.
+
+**Where the estimate is weakest.** Nothing here has been prototyped. The
+planner is the first rewrite and calibrates the rest: if it and its status
+view pass 1.25 times their budget, re-estimate every row before starting
+the next one. Isolation and files are the least certain rows. Isolation is
+platform code with hard-won kernel detail, so it is consolidated, not
+rewritten, and cut least.
+
+### Feature families the census decides
+
+Lines are today's production code. Known use is from the read-only queue
+backup behind [#2479](https://github.com/1kuna/mycelium/pull/2479): 2,136 complete job records and 12,376 summaries.
+
+| Family | Lines | Known use | Proposed |
+| --- | ---: | --- | --- |
+| Warm pieces, retry pins, quality tolerance | 2,200 | None in the complete records | Deleting in #2479 |
+| Observers, wake harness, profile waits | 2,600 | Duplicates of `myce wait` | One wait ([MY-64](DECISIONS.md#my-64)) |
+| Profiles as a second kind of instruction file | 2,100 | [MY-22](DECISIONS.md#my-22) already says one kind | Fold into adapter entries |
+| Efficiency report, idle history | 3,700 | Printed, never acted on | One ledger and MY-52's three numbers |
+| Request, evidence and observation budgets | 2,800 | Bound the cost of stored derived state | Go when that state is computed |
+| Host hygiene collection | 2,200 | Serves the disk floor ([MY-58](DECISIONS.md#my-58)) | One sweep that holds the floor |
+| Model snapshots | 900 | 4 of 13,256 jobs in a first read | Census, then the maintainer |
+| Output delivery to NAS paths | 1,300 | 6 of 13,256 | Census, then the maintainer |
+| Reservations, production leases | 1,000 | Unmeasured; [MY-50](DECISIONS.md#my-50) says nothing is hard-reserved | Census, then the maintainer |
+| Catalog models and the model endpoint | Part of 6,400 shared with services | Unmeasured; always-on services are used ([MY-45](DECISIONS.md#my-45)) | Census, then the maintainer |
+| Scoped credentials | 800 | Unmeasured | Census, then the maintainer |
+
+The first six are duplicates or internals and go under MY-64. The last five
+remove something the [spec](design-proposal.md) promises, so they are the maintainer's
+call: one message, after the census, with the counts. The targets assume
+model snapshots, NAS output delivery, reservations and leases go. If all
+five families stay, the total lands near 53,000 (*estimate*).
+
+## How a rewrite is swapped safely
+
+A rewrite lives in its own package and is not imported by the binary until
+its swap. The swap is one change: wire the new package in, delete the old
+files, their tests and their doc pages. No flag and no shadow mode. A swap
+is one release, and rollback is the previous release ([MY-28](DECISIONS.md#my-28)).
+
+**Seams that don't change in a swap.** The consumer HTTP routes, the worker
+protocol, the queue's database tables and the worker's on-disk attempt
+records. A rewrite replaces the code between seams. Narrowing a seam (a
+dropped field, route or table) is a separate small change before or after,
+inside the one-release window [MY-42](DECISIONS.md#my-42) already allows. This is what lets
+the new queue serve the previous release's workers, a new worker adopt
+attempts the old one started ([MY-55](DECISIONS.md#my-55)), and the old binary reopen state
+the new one wrote.
+
+**What must be true to swap.**
+
+1. **Scenarios pass on the old code first, then on the new.** Each
+   subsystem's promises are written as scenarios against the old
+   implementation before its rewrite is swapped, so they test the product
+   and not the rewrite. A difference the rewrite intends is a scenario
+   edited in the swap, named in its description.
+2. **Replay shows no regression.** The private copy of production state
+   loads into the candidate. No job that would start now starts later or
+   nowhere, and load time and check-in latency are no worse than the
+   deployed build's. Every difference is an improvement or a bug.
+3. **The previous-release check passes**: old workers against the new
+   queue, new workers adopting old attempts, and the old binary reopening
+   the candidate's state (`scripts/upgrade-compat.py`).
+4. **For worker-side swaps, one deliberate native probe per machine kind**
+   for what a laptop can't show: freeze and thaw, kernel memory
+   containment, kill order, device inventory.
+
+**While a subsystem is being rewritten**, its old code takes only fixes for
+live failures, and each such fix adds a scenario so the rewrite inherits
+it. Rewrites sit in new directories, so they don't collide with each other
+or with those fixes. Only swaps serialize.
+
+**The line budget is part of each brief.** A rewrite that passes its budget
+by a quarter stops and reports what forced it.
+
+**Delete by the compiler** stays the method for narrowing a seam: remove
+the field, flag or type, then fix each compile error by deleting the branch
+that used it, never by adapting it.
 
 ## The plan
 
-Ten items, in order. Sizes: S is days for one worker, M about a week, L
-longer or several workers. While an item is in flight, fixes to the code it
-deletes are folded into it, not merged beside it. Every item reports the
-same three numbers from [MY-52](DECISIONS.md#my-52), read from `myce efficiency`, and its
-line count, before and after.
+Ten items, keeping their numbers and tracking issues. Items 1, 2, 3 and 10
+are in flight and continue; what changes for each is stated. Items 4 to 9
+change method from replace-and-delete to rewrite-and-swap. Sizes: S is days
+for one worker, M about a week, L longer or several workers. Every item
+reports the three numbers from [MY-52](DECISIONS.md#my-52), read from `myce efficiency`, and
+its line count, before and after.
 
 ### 1. Clear the ground: cuts that need no redesign
 
 [Tracking issue #2464](https://github.com/1kuna/mycelium/issues/2464)
 
-**Problem.** Old-version support, unused features and one shared flag set
-sit in every path the later items must rewrite.
+**In flight.** Unreachable functions are gone ([#2477](https://github.com/1kuna/mycelium/pull/2477)). Warm pieces, retry
+pins and tolerance overrides ([#2479](https://github.com/1kuna/mycelium/pull/2479)) and the retired queue and worker
+paths below the version floor ([#2480](https://github.com/1kuna/mycelium/pull/2480)) are open. Per-command flag sets
+merged earlier.
 
-**Change and method.**
+**What changes.**
 
-- **Version floor** ([MY-03](DECISIONS.md#my-03), [MY-42](DECISIONS.md#my-42)). Confirm from `myce status` that
-  every machine runs the current or previous release. Then delete, by the
-  compiler: `legacy_state.go` (110), `legacy_model_custody.go` (89),
-  `storage_compat.go` (120), `memory_pressure_compat.go` (201), the 40
-  legacy-, migration- and fallback-named functions (816 lines), the
-  startup migrations in `openQueue`, and the worker capability gates that
-  only tell old workers from new. Cut `scripts/upgrade-compat.py` (699) to
-  the previous release.
-- **Usage census.** Count, in the queue database, which spec fields any
-  retained job set; count which flags any installed service passes. A first
-  read of the status history shows `warm_pieces`, `retry_pin`,
-  `resume_compatibility`, `quality_tolerance`, `storage_protocol` and
-  `memory_limit_gb` in none of 13,256 retained jobs, and `model_snapshots`
-  (4), `output_delivery` (6) and `portable` (2) in a handful. That read can
-  omit fields, so the database count decides. Unused and unprotected goes:
-  warm pieces alone is 1,173 lines, 850 of tests and a 587-line design doc;
-  retry pins 415. The web status page and npm environments stay (ruled).
-- **Flags** ([#2436](https://github.com/1kuna/mycelium/issues/2436)). Give each command its own flag set. Delete sizing
-  flags a machine can measure. Hide internal commands.
-- **Dead code.** Delete the 25 unreachable functions.
-
-**Cut** (*estimate*): 6,000–9,000 production lines, about 6,000 test lines,
-and `myce join` from 109 flags to under 10.
+- Merge the open changes as they are. They shrink what the rewrites must
+  reproduce.
+- Stop flag and help work on the old CLI. Item 9 replaces it.
+- **Widen the census.** From the same read-only backup and the installed
+  services' arguments, count real use of every spec field, every HTTP route
+  and every command, and fill in the "known use" column of the family
+  table above. Post the table on the tracking issue. Unused and
+  unprotected families are deleted before their subsystem is rewritten, so
+  nobody rewrites them.
 
 **Success.** No branch in the tree asks "is this worker older than the
-previous release". `myce submit --help` under 25 flags. The gate passes
-unchanged.
+previous release". Every row of the family table has a count.
 
 **Size** M. **Depends on** nothing.
 
@@ -212,29 +327,16 @@ unchanged.
 
 [Tracking issue #2465](https://github.com/1kuna/mycelium/issues/2465)
 
-**Problem.** Root cause 2: nine jobs at up to 13 attempts on one host; a
-healthy worker refused by a zero budget; 24 jobs paused by hand.
+**In flight.** One "this job avoids this host until T" record replaces
+shared-host backoff, staging retry and device-fault retry ([#2478](https://github.com/1kuna/mycelium/pull/2478)).
+Pins without a reason are relaxed and blocked jobs' owners are told
+([#2474](https://github.com/1kuna/mycelium/pull/2474), merged).
 
-**Change and method.**
-
-- Delete the budget test in `workerMemoryHold`. A worker reporting live
-  free memory takes work.
-- Add one record, "this job avoids this host until T". T comes from the
-  measurement that caused it, doubles on a repeat and passes on the clock
-  alone. Move shared-host backoff, staging-host retry and device-fault
-  retry onto it one at a time, deleting each one's own state and file
-  (`shared_host_backoff.go` 136, `staging_host_retry.go` 124,
-  `device_fault_retry.go` 212).
-- After two stops on one host for the same cause, the job goes to another
-  compatible host. With none, its submitter is told once what would make
-  it portable ([#2292](https://github.com/1kuna/mycelium/issues/2292)).
-- A hold the queue doesn't own is sent to its owner once, through the
-  channel that already delivers results and wakes, with its one action.
-- A fence that has a probe (a quarantined device, a lost mount) re-probes
-  and clears itself.
-
-**Cut** (*estimate*): about 400 production lines and the hold kinds that
-go with them. The gain here is behaviour.
+**What changes.** Merge #2478 as it is. After it, no further hold surgery
+in the old code: each behaviour this item set (a wait expires on the clock
+alone; after two stops on one host for one cause the job goes elsewhere;
+an owner is told once; a fence with a probe clears itself) becomes a
+scenario under item 3, and the planner in item 4 carries it as one concept.
 
 **Success.** No queued job older than 10 minutes (*starting figure*) sits in
 a queue-owned hold while the idle ledger shows a compatible slot idle. No
@@ -247,157 +349,153 @@ cause. Jobs paused by agents to work around the queue fall from 24 toward 0.
 
 [Tracking issue #2466](https://github.com/1kuna/mycelium/issues/2466)
 
-**Problem.** Root causes 4 and 5. Nothing lets a worker delete a path and
-know within minutes that the product still works. So tests accumulate (more
-test code than product code), and deletions wait on live proof.
+**In flight.** [#2481](https://github.com/1kuna/mycelium/pull/2481) adds 32 fake-clock scenarios over the real queue
+API and replaces the synthetic release benchmarks with a replay of a
+private backup that compares startup, check-in latency and first offers.
 
-- 769 test files in the core package, and 3,142 test functions overall.
-- 294 of those files read the queue's internal state directly (1,528
-  references); 355 assertions match the wording of a reason; 310 literal
-  memory sizes, 334 hand-built check-ins and 181 hand-built machines stand
-  behind one shared constructor; 367 real sleeps or timeouts; the core
-  package nears Go's one-hour limit ([#2271](https://github.com/1kuna/mycelium/issues/2271)).
-- 56 issues wait a median of 20 days for a natural event.
+**What changes.** Merge #2481 as it is, then three additions. Everything
+after this item is gated on them.
 
-**Change and method.**
+- **Scenarios name no implementation type.** `scenario_test.go` sits in the
+  core package and builds `Machine`, `Checkin` and `Spec` values from its
+  types, so it can only test that package. Move the scenarios to their own
+  package. They reach the product through three things: an HTTP handler, a
+  clock and a tick. They send and read JSON. The same files then run
+  against the old core and each replacement.
+- **A worker fixture.** One real worker and real commands on a laptop
+  through `myce dev`, asserting on what a consumer sees: the command ran,
+  its files came back, a save moved, a stop released the machine. The
+  queue fixture uses a worker double, so nothing yet covers the worker,
+  the move path or the worker's side of files.
+- **Promise lists.** For each subsystem, list what a user, agent or
+  program relies on and write a scenario for each on the old code, in swap
+  order: placement, waits and memory first.
 
-- **Fixture.** One builder for a fleet by role with relative sizes, on the
-  fake clock and the real API, exposing only what a consumer or operator
-  can see. Write the first 30 or so scenarios from the skill's own
-  promises: submit without sizes, run anywhere, save and move, wait,
-  result, cancel, a machine leaving, a production job arriving.
-- **Replay.** One command, as described under "How a cut is made safe".
-  The state copy stays on private hosts and never enters this repository.
-  The release runs it in place of the four synthetic benchmarks.
-- **Close the backlog.** Each of the 56 live-proof issues gets one replay
-  pass, or one deliberate probe where real hardware is the point (kernel
-  kill order, mounts, driver faults). It then closes with that evidence or
-  becomes the fix. Delete the `status:needs-live-proof` label and the
-  standing checklist ([#1979](https://github.com/1kuna/mycelium/issues/1979)). From then on an issue closes on merge plus
-  replay, and a live regression is a new bug.
-- **Test rule of thumb** ([MY-04](DECISIONS.md#my-04), [MY-53](DECISIONS.md#my-53)). Kept: scenarios, security
-  invariants ([MY-23](DECISIONS.md#my-23)), the previous-release wire check, and an incident
-  test only where no scenario shows that behaviour. Deleted with their
-  subsystem: tests that read internal state, match wording, or replay an
-  incident through a mechanism that no longer exists.
+Replay and the release gate stay as built. The live-proof backlog is closed
+as already planned: each issue gets one replay pass or one deliberate
+probe, then closes or becomes the fix.
 
-**Cut.** None yet; this item adds about 3,000 lines so that items 4–8 can
-remove about 130,000 lines of tests. It removes 56 issues and one label.
+**Test rule of thumb** ([MY-04](DECISIONS.md#my-04), [MY-53](DECISIONS.md#my-53)). Kept: scenarios, table tests of
+pure functions, security invariants ([MY-23](DECISIONS.md#my-23)) and the previous-release
+check. Everything else goes with the code it was written against.
 
 **Success.** A candidate that loads production state more than 1.5× slower
-than the deployed build (*starting figure*) fails before deploy. No open
-issue in a "merged, waiting for an event" state. Median time from merge to
-closed issue under one day.
+than the deployed build (*starting figure*) fails before deploy. The
+scenario package imports nothing from the core package. No open issue in a
+"merged, waiting for an event" state.
 
-**Size** M. **Depends on** nothing. Items 4–8 are checked with it.
+**Size** M. **Depends on** nothing. Items 4–9 are checked with it.
 
-### 4. One placement function: hard facts veto, everything else orders
+### 4. The planner: one function places, sizes and explains
 
 [Tracking issue #2467](https://github.com/1kuna/mycelium/issues/2467)
 
-**Problem.** Root cause 1. This is the main move.
+**Problem.** Root causes 1 and 3. This is the main move and the first swap.
 
-**Change and method.**
+**Change and method.** Rewrite and swap. Old code replaced: placement
+(14,900 lines), explanation and status (22,300) and the deciding half of
+memory (about 5,000).
 
-1. Write `place(snapshot) → plan` as a pure function beside the old chain:
-   no lock, no I/O, injected clock.
-2. In one sitting, sort each of the 60 checks into one of three: a hard
-   fact, an ordering, or gone. Hard facts: the software has no variant for
-   that OS, architecture or backend; the device is physically too small
-   for the job's measured peak; the host can't meet the job's isolation; a
-   declared hard requirement with its reason; an off-limits or departed
-   host; the disk floor ([MY-58](DECISIONS.md#my-58)); a ruled slice ([MY-45](DECISIONS.md#my-45), [MY-48](DECISIONS.md#my-48),
-   [MY-62](DECISIONS.md#my-62)). Orderings: tier, fairness, scarce-host value, interruption
-   risk, measured speed, warm caches, owner presence, item 2's avoid-until
-   records.
-3. The plan fills every free slot in one pass. A job it can't place gets
-   one reason from that pass.
-4. Replay both on the production copy. Each job where they differ is an
-   improvement or a bug; fix the bugs.
-5. Switch check-in to the plan and, in the same release, delete: the
-   chain; `job_hold.go` (682); `admission_wait.go`,
-   `admission_wait_inputs.go`, `admission_decision.go` and
-   `admission_diagnostic.go` (1,731); the two hold side tables;
-   `job_findings.go` (417). Status prints the plan's reason through one
-   renderer in place of six layers (4,400 to about 1,500). The idle ledger
-   and efficiency report (3,650) shrink to one ledger and the three numbers
-   (about 1,000). Hold kinds go from 63 to about 8: starting soon, waiting
-   for memory, preparing, waiting on upstream, paused by you, needs you,
-   needs the machine's owner, can't run anywhere.
+1. Write `place(snapshot) → plan` in a new package as a pure function: no
+   lock, no I/O, injected clock. A snapshot is machines with their live
+   measurements, jobs with their learned sizes, policy and avoid-until
+   records. A plan is the starts, the moves, and one reason for each job
+   it can't place.
+2. Hard facts veto: the software has no variant for that OS, architecture
+   or backend; the device is physically too small for the job's measured
+   peak; the host can't meet the job's isolation; a declared hard
+   requirement with its reason; an off-limits or departed host; the disk
+   floor ([MY-58](DECISIONS.md#my-58)); a ruled slice ([MY-45](DECISIONS.md#my-45), [MY-48](DECISIONS.md#my-48), [MY-62](DECISIONS.md#my-62)).
+   Everything else orders: tier, fairness, scarce-host value, interruption
+   risk, measured speed, warm caches, owner presence, avoid-until records.
+3. Memory admission is the approved design's rule ([MY-60](DECISIONS.md#my-60)) and nothing
+   else: measured free memory less its margin against the job's learned
+   size. There is no second model to cut over from, so item 5's probes run
+   before this swap.
+4. The plan fills every free slot in one pass.
+5. The old queue builds the snapshot and applies the plan through a small
+   adapter that item 6 deletes. In the swap, delete the admission chain,
+   `job_hold.go`, the `admission_*` files, the hold tables, the charge
+   model and its shadow, the six status layers and the efficiency report.
+   Status prints the plan's reason through one renderer. Hold kinds go
+   from 63 to about 8: starting soon, waiting for memory, preparing,
+   waiting on upstream, paused by you, needs you, needs the machine's
+   owner, can't run anywhere. The skill's waiting page changes in the same
+   change.
 
-**Cut** (*estimate*): explaining 20,100 to 7,000; placement 11,700 to
-6,000; their 28,000 test lines to about 5,000 of scenarios.
+**Budget** (*estimate*; the placement row plus 1,000 of the memory row):
+planner with the memory rule 3,500; status view, page and wait reasons
+1,500; fairness and usage 800; idle ledger and the three numbers 600;
+health alerts 600.
 
 **Success.** MY-52's first number: card-hours idle while compatible work
 waited stay under 1% of slot-hours over a non-production week, and no slot
 idles beside compatible queued work longer than one check-in plus one
-launch (*starting figure* 60 s). At most 12 checks can veto. Status and the
-scheduler can't disagree, because there is one source.
+launch (*starting figure* 60 s). At most 12 checks can veto. Reserved ÷
+measured memory at most 1.2 on every host (3.1 on the unified-memory CUDA
+node today). Status and the scheduler can't disagree, because there is one
+source.
 
-**Size** L. **Depends on** 3.
+**Size** L. **Depends on** 3. The package can be written now; the swap
+waits for item 3's additions and item 5's probes.
 
-### 5. Memory: cut over to measured free and delete the charge model
+### 5. Memory: probes, one sampler, one containment path
 
 [Tracking issue #2468](https://github.com/1kuna/mycelium/issues/2468)
 
-**Problem.** Root causes 3 and 4. The approved design exists; the old model
-still decides.
+**Problem.** Root causes 3 and 4. The first version of this plan cut over
+platform by platform beside the old model. With the planner carrying the
+only rule, what remains is the worker's half.
 
-**Change and method.** Carry out [design-memory-v2.md](design-memory-v2.md) stages 1–4 as one
-cutover per platform, checked by replay, not five shadow releases. Order:
-macOS, Linux CPU, discrete XPU, unified CUDA. For each platform, in one
-release:
+**Change and method.**
 
-- run that platform's probes on purpose, once;
-- admit on the worker's live slack, with live physical RAM
-  ([#2382](https://github.com/1kuna/mycelium/issues/2382)) and one reserve per unified host ([#2452](https://github.com/1kuna/mycelium/issues/2452));
-- delete the queue ledger, launch-capacity waits, pending-growth holds and
-  the shadow for that platform: `memory_admission` (253), `memory_room`
-  (196), `launch_capacity` (259), `host_backfill` (317),
-  `memory_estimator` (312), `memory_shadow*` (920), `host_ram_gate_wire`,
-  `host_memory_budget`, `memory_planning` (204 together), and the ledger
-  half of `memory_pools` (1,184);
-- take sizes off the documented surface ([#2361](https://github.com/1kuna/mycelium/issues/2361), [#2385](https://github.com/1kuna/mycelium/issues/2385)): a first
-  run starts at its floor and grows.
+- **Now:** run the approved design's probes on purpose, once per machine
+  kind (macOS, Linux CPU, discrete XPU, unified CUDA), with live physical
+  RAM ([#2382](https://github.com/1kuna/mycelium/issues/2382)) and one reserve per unified host ([#2452](https://github.com/1kuna/mycelium/issues/2452)). A
+  failed probe is fixed in the worker's containment, never by a second
+  admission model.
+- **With the worker rewrite (item 7):** one sampler per platform reports
+  free memory and each attempt's footprint; one containment path stops an
+  attempt that outgrows its expected peak inside the reserve
+  ([MY-59](DECISIONS.md#my-59)). The sampling and containment files become about 2,500
+  lines.
+- Sizes leave the documented surface ([#2361](https://github.com/1kuna/mycelium/issues/2361), [#2385](https://github.com/1kuna/mycelium/issues/2385)): a first run
+  starts at its floor and grows.
 
-Lending turns on per platform once its stop time is measured; item 7's
-freeze is the bounded release.
+Lending turns on per platform once its stop time is measured.
 
-**Cut:** 11,400 to the design's 6,700; memory tests from about 10,600 to
-about 3,000 of scenarios and counting-rule tests.
+**Success.** Zero "would have fit at measured size" waits. Lending on for
+the Macs.
 
-**Success.** Reserved ÷ measured memory at most 1.2 on every host in
-`myce efficiency` (3.1 on the unified-memory CUDA node today). Zero "would
-have fit at measured size" waits. Lending on for the Macs.
+**Size** M. **Depends on** nothing for the probes; 7 for the sampler.
 
-**Size** L. **Depends on** 3; 7 for lending.
-
-### 6. Control plane: plan off the lock, fill in one pass, load only live work
+### 6. Queue core: facts in, everything else computed
 
 [Tracking issue #2469](https://github.com/1kuna/mycelium/issues/2469)
 
 **Problem.** Check-ins and submits queue behind one lock that also does
 bookkeeping; one job per check-in; all history in memory; 41% of stopped
-attempts never started.
+attempts never started; 1,263 methods on one object.
 
-**Change and method.**
+**Change and method.** Rewrite and swap, after the planner and files
+swaps have removed most of what hangs off `Queue`. Old code replaced:
+`queue.go`, persistence, HTTP, check-in, records and codec, timing, the
+writer-class lock and the shared-queue files (14,800 lines).
 
-1. Move the efficiency refresh, health detection and submission
-   maintenance out of `updateTransactionMode` into a background reader of
-   committed state. Measure the lock hold before and after.
-2. Compute item 4's plan off the lock when state changes. A check-in
-   records the report and hands that machine all of its planned jobs.
-3. Load only current jobs and machines at startup. Read history from the
-   database on demand; status history pages.
-4. With holds short, delete the writer-class lock (`queue_mutex.go`, 430)
-   and the lock-timing code (`queue_timing.go`, `request_timing.go`, 860).
-5. Keep one way to wait: `myce wait` and the wake line. Delete the other
-   waiting commands and observers (about 5,600 lines to about 1,500).
+- A store with short transactions over the existing tables, on SQLite and
+  on the shipped stages of the shared-queue design ([MY-40](DECISIONS.md#my-40)). It adds no
+  storage and advances no stage.
+- A job row holds facts. Waiting history, findings, ledgers and timing
+  are computed from facts and the plan when status asks.
+- The plan is computed off the lock when state changes. A check-in records
+  the report and hands the machine all of its planned jobs.
+- Only current jobs and machines load at startup; history pages from the
+  database.
+- Bookkeeping reads committed state in the background.
 
-This stays inside the approved shared-queue design ([MY-40](DECISIONS.md#my-40)); it adds no
-storage.
-
-**Cut** (*estimate*): 24,400 to 16,000.
+**Budget** (*estimate*): store 2,500; job lifecycle, attempts, loss and
+retry, pieces and dependencies 2,500; API, auth and wait 2,000; policy,
+maintenance and upgrade orchestration 1,000.
 
 **Success.** Check-in p99 under 250 ms and submit p99 under 1 s (*starting
 figures*), in replay and live. Restart to first offer no slower than the
@@ -405,9 +503,9 @@ deployed build at production scale. An idle machine with N fitting queued
 jobs starts all N within two check-ins. Never-started attempts under 5% of
 stopped attempts.
 
-**Size** L. **Depends on** 4 and 3.
+**Size** L. **Depends on** 4, 7 (files) and 3.
 
-### 7. One way to move work, one way to move files
+### 7. Files, then the worker: one store, one move
 
 [Tracking issue #2470](https://github.com/1kuna/mycelium/issues/2470)
 
@@ -416,80 +514,86 @@ machine out, three checkpoint contracts, and files that travel by NAS
 path, file store or spool depending on the job. 28 attempt-hours were
 burned by stops in the last 7 days.
 
-**Change and method.** Finish [design-seamless-membership.md](design-seamless-membership.md) phases 1–4
-([#2390](https://github.com/1kuna/mycelium/issues/2390), [#2391](https://github.com/1kuna/mycelium/issues/2391), [#2395](https://github.com/1kuna/mycelium/issues/2395), [#2405](https://github.com/1kuna/mycelium/issues/2405), [#2412](https://github.com/1kuna/mycelium/issues/2412)–[#2414](https://github.com/1kuna/mycelium/issues/2414),
-[#2440](https://github.com/1kuna/mycelium/issues/2440)).
+**Change and method.** Two rewrites that swap separately. The work
+already merged toward [design-seamless-membership.md](design-seamless-membership.md) defines the
+behaviour; the rewrites keep it and drop the paths it replaced.
 
-1. Build one move: freeze; if the job saves, thaw it at background
-   priority and ask it to save; wait its measured save time; upload after
-   exit; requeue with an avoid-until record.
-2. Convert the callers one at a time: owner return, sleep, leave,
-   preemption, scarce-host yield, critical upgrade, memory stop. Each
-   conversion deletes that caller's own grace and stop logic. When the last
-   converts, delete the fixed graces, their flags and
-   `scarce_host_yield.go` (583).
-3. Make the local file store the one path for outputs, then inputs, then
-   checkpoints, with the NAS written from it as a mirror. Delete
-   `local_first`, then NAS payload reads and writes one release later
-   ([MY-42](DECISIONS.md#my-42)). One retention sweep replaces the separate file, log,
-   checkpoint and scratch ones.
+**7a. Files** (27,700 lines to 7,000). One content-addressed store with
+verified, resumable transfer. Inputs are copied to local disk
+([MY-36](DECISIONS.md#my-36)). A save is one monotonic generation accepted by the queue;
+there is one checkpoint contract. The NAS is a mirror written from the
+store. One sweep holds retention ([MY-47](DECISIONS.md#my-47)) and the disk floor
+([MY-58](DECISIONS.md#my-58)). *Budget:* store and transfer 2,000; inputs and caches
+1,500; checkpoints 1,200; results 800; the sweep 1,000; mirror 500.
 
-**Cut** (*estimate*): files and checkpoints 26,700 to 14,000; worker and
-custody 23,600 to 15,000.
+**7b. Worker, move path, isolation** (28,900 lines to 12,000). One loop
+that reports and runs exact attempts; one launch path; one move: freeze,
+ask a saving job to save at background priority, wait its measured save
+time, upload after exit, requeue with an avoid-until record. Owner return,
+sleep, leave, preemption, scarce-host yield, critical upgrade and memory
+stop all call it. Isolation is not rewritten: it moves behind one
+interface (launch, stop, adopt), then loses by the compiler what nothing
+calls. Its invariant tests stay ([MY-23](DECISIONS.md#my-23)). *Budget:* loop and reports
+1,200; launch, logs and completion 2,000; the move 1,200; recovery and
+adoption 1,200; inventory and device health 1,900; isolation 4,500.
 
 **Success.** The maintainer's scenario, run natively: a long job on a
 laptop, the owner returns, the job finishes elsewhere having lost at most
 one save interval, and the owner has the CPU and GPU back within a second.
-Attempt-hours burned by stops of saving jobs fall toward zero.
+Attempt-hours burned by stops of saving jobs fall toward zero. One
+checkpoint contract and one stop path in the tree.
 
-**Size** L, already phased. **Depends on** nothing for phases 1–2; 4 for
-interruption-aware ordering.
+**Size** L each. **Depends on** 3's worker fixture and 1's census; 7a
+before 6, 7b after it.
 
 ### 8. Finish the test cut
 
 [Tracking issue #2471](https://github.com/1kuna/mycelium/issues/2471)
 
-**Problem.** Items 4–7 delete tests with their mechanisms. Subsystems they
-don't rewrite keep the old ones.
+**Change.** Each swap deletes its subsystem's old tests, so little is left
+here: delete the unclassified test files (9,200 lines), confirm every
+remaining test is a scenario, a table test of a pure function, a security
+invariant or the previous-release check, and measure the gate.
 
-**Change and method.** For each remaining subsystem (environments and
-extensions, install and upgrade, models, the "everything else" row), list
-its promises, write a scenario for each, break each on purpose once, then
-delete that subsystem's test files that read internals or match wording.
-Largest first.
+**Success.** Tests at or under 37,500 lines. Full gate under 15 minutes on
+the gate host (*starting figure*). A change to sizing policy edits the
+fixture, not a list of test files.
 
-**Cut:** tests to about 70,000 lines in total.
+**Size** S. **Depends on** 4, 6, 7 and 9.
 
-**Success.** Full gate under 15 minutes on the gate host (*starting
-figure*). A change to sizing policy edits the fixture, not a list of test
-files. No full-gate failure traced to a fixture in a release.
-
-**Size** M–L. **Depends on** 3.
-
-### 9. Nothing to know: consumer and operator surface
+### 9. The edges: CLI, install, environments, models
 
 [Tracking issue #2472](https://github.com/1kuna/mycelium/issues/2472)
 
 **Problem.** 19,800 words of skill, 63 spec fields, 43 top-level commands,
 a 2,276-line operations runbook, and status that prints internals.
 
-**Change and method.** Default status is state, one sentence and one
-action; the rest sits behind `--history` ([#2350](https://github.com/1kuna/mycelium/issues/2350)). The documented spec
-is command, outputs, inputs, lock file, class or deadline, and accepted
-backends; the rest are defaults under `advanced`. Install detects the
-machine and asks nothing it can measure. As items 2, 4, 5 and 7 delete hold
-kinds, sizes and stop types, their skill pages go in the same change, as
-AGENTS.md already requires.
+**Change and method.** Four rewrites, each swapped on its own.
 
-**Cut** (*estimate*): install, upgrade and membership 15,300 to 8,000;
-skill and references to under 6,000 words.
+- **CLI** (15,100 to 3,000). A thin client: a command parses its own
+  flags, calls one route and prints. One `myce wait`. Profiles fold into
+  adapter entries. It talks to the existing routes, so it can start once
+  the census is posted and swap at any release.
+- **Install, upgrade, membership** (13,300 to 4,000). One install that
+  detects the machine and asks nothing it can measure; `myce join` is one
+  pasted line; live binary replacement ([MY-55](DECISIONS.md#my-55)) and one fleet upgrade
+  command ([MY-21](DECISIONS.md#my-21)).
+- **Environments and extensions** (10,300 to 4,500). uv, Pixi and npm
+  locks; one instruction file kind; qualification; portability advice.
+- **Models and services** (3,800 to 2,000). Scope set by the census.
+
+Default status is state, one sentence and one action; the rest sits behind
+`--history` ([#2350](https://github.com/1kuna/mycelium/issues/2350)). The documented spec is command, outputs, inputs,
+lock file, class or deadline, and accepted backends; the rest are defaults
+under `advanced`. Skill pages change in the same change as the surface
+they describe, as AGENTS.md requires.
 
 **Success.** MY-52's second number: zero jobs naming a machine without a
 software reason, by `scripts/audit-host-pins.py`. An agent given only
 `SKILL.md` submits a job that runs on three or more machine kinds without
-opening a reference. `myce join` is one pasted line.
+opening a reference. Skill and references under 6,000 words.
 
-**Size** M. **Depends on** 1, and 2, 4, 5 and 7 for the deletions.
+**Size** L in four M parts. **Depends on** 1's census; 3 for each swap.
 
 ### 10. Repository, docs and backlog diet
 
@@ -497,34 +601,49 @@ opening a reference. `myce join` is one pasted line.
 
 **Problem.** Root cause 5.
 
-**Change and method.**
+**In flight and unchanged.** Internals pages and shipped designs are
+deleted and main CI is reduced ([#2476](https://github.com/1kuna/mycelium/pull/2476), [#2482](https://github.com/1kuna/mycelium/pull/2482)). Continue: one
+tracking issue per item; close what an item supersedes; six labels; issue
+bodies kept current. Each swap deletes the doc pages of the code it
+removes, and each design doc goes when its item ships.
 
-- **Issues.** One tracking issue per item here. Close each issue an item
-  supersedes with a pointer: the 49 under `memory-redesign` to item 5, the
-  hold and explanation issues to items 2 and 4. Close parked issues with
-  no revisit trigger. Keep six labels: `bug`, `P0`–`P2`, `needs-zach`,
-  `parked`. An issue's body is kept current; progress journals stop.
-- **Docs.** Delete the pages that narrate internals (`docs/reference` is
-  55,700 words). Cut `operations.md` to install, add a machine, upgrade
-  and recover. Delete `design-memory-admission.md`, which v2 replaced, and
-  each design doc when its item ships.
-- **Gates.** The full gate runs on every push to main as a fleet job; it
-  held the XPU queue host's CPU for over 44 minutes when sampled.
-  [MY-41](DECISIONS.md#my-41) says once per release batch. Align the trigger with that
-  ruling, after the orchestrator checks it against the cross-project
-  convention.
+**Cut:** open issues to at most 50; docs and skill from 228,000 words to
+under 80,000 (*starting figure*).
 
-**Cut:** open issues from 226 to at most 50; docs and skill from 228,000
-words to under 80,000 (*starting figure*).
+**Size** M. **Depends on** nothing; repeat at the end.
 
-**Size** M. **Depends on** nothing; start now, repeat at the end.
+## Order of work
 
-## Not settled by this audit
+Nothing changes for the release now rolling out: this revision is a
+document, and the first swap ships no earlier than the release after item
+3's additions merge. One swap per release, and at most one release a day
+([MY-66](DECISIONS.md#my-66)).
+
+| Step | Work | Starts when |
+| --- | --- | --- |
+| 0 | Items 1, 2, 3 and 10 as in flight | Running |
+| 1 | Item 3's additions: scenarios behind the seam, the worker fixture, promise lists for placement, waits and memory | Now |
+| 1 | Item 4: write the planner package | Now |
+| 1 | Item 1: the wider census | Now |
+| 1 | Item 5: the memory probes | When each machine kind is idle |
+| 2 | **Swap the planner** (item 4) | Steps 0 and 1 merged |
+| 2 | Write files (7a) and the CLI (9) | Census posted |
+| 3 | **Swap files**, then **swap the CLI** | Their scenarios pass on old and new |
+| 4 | Write and **swap the queue core** (item 6) | Planner and files swapped |
+| 5 | Write and **swap the worker**; consolidate isolation (7b, 5) | Queue core swapped |
+| 6 | Install, environments, models (9); final test and docs sweep (8, 10) | Worker swapped |
+
+## Not settled by this plan
 
 - Which check excluded the other Macs for the nine stuck jobs.
 - The cause of the 134 s load.
 - The live cost of one offer per check-in and of in-lock bookkeeping.
 - Whether the XPU cards' "environment" idle time was progress or a stall.
-- Which features real work uses; the census in item 1 answers it.
+- Real use of each feature family beyond the three already removed. The
+  census answers it, and five families then need the maintainer's answer.
+- Whether the previous-release check accepts job rows that no longer
+  carry derived fields. If the old binary needs one, that field stays one
+  more release.
 - Stop time on platforms the kernel doesn't contain (design probe 0b-2),
   which sets when lending can turn on.
+- Every target line count. The planner swap is the first measurement.
