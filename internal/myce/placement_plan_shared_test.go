@@ -415,14 +415,18 @@ func TestSharedDeviceRestartKeepsCustody(t *testing.T) {
 	machineCheck(t, q, m, a, b)
 	q = memoryFactsRestart(t, q, clock)
 	fakeCheckpointAvailability(t, q, true)
-	third := submitMeasuredCardJob(t, q, m, sharedSpec("experiment", 17))
+	thirdSpec := sharedSpec("experiment", 17)
+	thirdSpec.Needs.MinDeviceMemoryGB = 17
+	third := submitMeasuredCardJob(t, q, m, thirdSpec)
 	if got := assignedJob(machineCheck(t, q, m, a, b)); got != nil {
 		t.Fatal("queue restart lost a co-tenant's charge", got.ID)
 	}
 	requireState(t, q, third.ID, "queued")
 	// A lost worker that returns re-adopts both attempts on the shared card.
-	clock.Advance(61 * time.Second)
-	check(t, q, machine("healthy", "fake"), nil)
+	witness := machine("healthy", "fake")
+	check(t, q, witness, nil)
+	clock.Advance(q.workerArrivalAllowance(q.s.Machines[m.ID]) + time.Second)
+	check(t, q, witness, nil)
 	requireState(t, q, a.ID, "queued")
 	requireState(t, q, b.ID, "queued")
 	for _, directive := range machineCheck(t, q, m, a, b).Attempts {
@@ -458,6 +462,7 @@ func TestSharedDeviceMultiCardDemandStopsEveryCoTenant(t *testing.T) {
 	// Each card holds a 3 GiB and a 2 GiB experiment; stopping the 3 GiB one
 	// alone would free the 6 GiB share a 12 GiB two-card job needs per card.
 	s := bigSpec("production", 12)
+	s.Needs.MinDeviceMemoryGB = 12
 	s.Name = "two-card-production"
 	production := submit(t, q, s)
 	machineCheck(t, q, m, running...)
