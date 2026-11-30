@@ -73,6 +73,17 @@ func darwinStopKeep(m *Machine) float64 {
 	return probe.keepGB()
 }
 
+func linuxCPUStopKeep(m *Machine) float64 {
+	// #2468 retained 8.66 GiB/s as a worker-session maximum on Linux
+	// amd64 and 3.89 GiB/s as the p95 of retained CPU attempts on arm64.
+	// The 918 ms macOS stop-to-recovery measurement is an interim bound.
+	rate := 8.66
+	if m.CapabilityProfile != nil && m.CapabilityProfile.Arch == "arm64" {
+		rate = 3.89
+	}
+	return (memoryStopProbe{fastestGBPerSecond: rate, detection: attemptMemorySamplePeriod, killToFree: 918 * time.Millisecond}).keepGB()
+}
+
 func cardStopKeep(platform string) float64 {
 	return qualifiedStopKeep(shadowLinuxDiscrete+"/"+platform+"/card", deviceMemorySamplePeriod+attemptMemorySamplePeriod)
 }
@@ -118,11 +129,15 @@ func (s immediateMemoryStop) samplePeriod() time.Duration {
 }
 
 func (w Worker) immediateRAMStop(j Job) immediateMemoryStop {
-	if runtime.GOOS == "linux" && j.Spec.Needs.cpuOnly() {
-		return immediateMemoryStop{}
-	}
 	term := ramStopKeep(&w.Machine, runtime.GOOS)
-	if runtime.GOOS == "darwin" && pooledMemory(&j) && memoryPools(&j).MeasuredRAM {
+	measured := pooledMemory(&j) && memoryPools(&j).MeasuredRAM
+	switch {
+	case runtime.GOOS == "linux" && j.Spec.Needs.cpuOnly():
+		if !measured {
+			return immediateMemoryStop{}
+		}
+		term = linuxCPUStopKeep(&w.Machine)
+	case runtime.GOOS == "darwin" && measured:
 		term = darwinStopKeep(&w.Machine)
 	}
 	if term == 0 || !w.supportsMemoryStops() {

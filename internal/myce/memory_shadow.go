@@ -167,13 +167,17 @@ func (p *MemoryShadowPool) sum() {
 		p.CommitmentGB += commitment
 	}
 	if complete {
-		s := *p.FreeGB - p.HeldGB
-		if p.Name == "ram" {
-			s = min(s, p.CapacityGB-p.CommitmentGB)
-		}
-		reach := s + p.CommitmentGB
-		p.SlackGB, p.ReachGB = &s, &reach
+		p.setSlack()
 	}
+}
+
+func (p *MemoryShadowPool) setSlack() {
+	s := *p.FreeGB - p.HeldGB
+	if p.Name == "ram" {
+		s = min(s, p.CapacityGB-p.CommitmentGB)
+	}
+	reach := s + p.CommitmentGB
+	p.SlackGB, p.ReachGB = &s, &reach
 }
 
 func (p *MemoryShadowPool) forecast(previous *MemoryShadowPool, elapsed, reaction float64) {
@@ -188,7 +192,7 @@ func (p *MemoryShadowPool) forecast(previous *MemoryShadowPool, elapsed, reactio
 	loss := 0.0
 	for i, a := range p.Attempts {
 		b := previous.Attempts[i]
-		if a.ID != b.ID || a.Attempt != b.Attempt {
+		if a.ID != b.ID || a.Attempt != b.Attempt || a.FootprintGB == nil || b.FootprintGB == nil || a.HoldGB == nil {
 			return
 		}
 		growth := a.Growth * reaction

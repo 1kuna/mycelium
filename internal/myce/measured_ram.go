@@ -1,6 +1,32 @@
 package myce
 
-import "time"
+import (
+	"slices"
+	"time"
+)
+
+const measuredDarwinMemoryCapability = "measured_darwin_memory_v1"
+const measuredLinuxRAMCapability = "measured_linux_ram_v1"
+const measuredLinuxRAMHeader = "X-Myce-Measured-Linux-RAM"
+
+func measuredDarwinMemory(m *Machine) bool {
+	return m != nil && machineTarget(m).OS == "darwin" && darwinStopKeep(m) > 0 &&
+		slices.Contains(m.Capabilities, measuredDarwinMemoryCapability)
+}
+
+func measuredLinuxRAM(m *Machine) bool {
+	return m != nil && machineTarget(m).OS == "linux" &&
+		m.MemoryContainment != nil && m.MemoryContainment.State == "available" &&
+		slices.Contains(m.Capabilities, measuredLinuxRAMCapability)
+}
+
+func usesMeasuredRAM(m *Machine) bool {
+	return measuredDarwinMemory(m) || measuredLinuxRAM(m)
+}
+
+func measuredRAMOffer(m *Machine, n ResourceNeeds) bool {
+	return measuredDarwinMemory(m) || n.cpuOnly() && measuredLinuxRAM(m)
+}
 
 func expectedRAM(j *Job, m *Machine) float64 {
 	if pooledMemory(j) {
@@ -10,14 +36,31 @@ func expectedRAM(j *Job, m *Machine) float64 {
 }
 
 func measuredRAMCommitment(j *Job, m *Machine, s hostMemorySample, now time.Time) (commitment, hold float64) {
-	commitment = max(expectedRAM(j, m), s.peakGB, s.footprintGB)
-	if s.freshAt(now) && s.footprintGB > 0 {
-		return commitment, commitment - s.footprintGB
+	footprint := s.footprintGB
+	if m != nil && machineTarget(m).OS == "linux" && j.Spec.Needs.cpuOnly() {
+		// CPU cgroup telemetry reports anon, shmem and kernel in gb.
+		footprint = s.gb
+	}
+	commitment = max(expectedRAM(j, m), s.peakGB, footprint)
+	if s.freshAt(now) {
+		return commitment, commitment - footprint
 	}
 	return commitment, commitment
 }
 
-func darwinPoolAttempt(m *Machine, e Execution, session string) *MemoryShadowAttempt {
+func attemptRAMCommitment(j *Job, m *Machine, s hostMemorySample, now time.Time, legacyNeed float64) (commitment, hold float64) {
+	if pooledMemory(j) && memoryPools(j).MeasuredRAM {
+		return measuredRAMCommitment(j, m, s, now)
+	}
+	return pooledHostCharge(j, m, s, now, legacyNeed)
+}
+
+func (q *Queue) unsampledRAMCommitment(j *Job, owner *Machine) float64 {
+	commitment, _ := attemptRAMCommitment(j, owner, hostMemorySample{}, q.clock.Now(), hostNeed(owner, j.Spec.Needs.MemoryGB, j.Spec.Needs.HostMemoryGB))
+	return commitment
+}
+
+func ramPoolAttempt(m *Machine, e Execution, session string) *MemoryShadowAttempt {
 	if m.Session == session {
 		if pool := memoryPoolReading(m, "ram"); pool != nil {
 			for i := range pool.Attempts {
@@ -31,7 +74,7 @@ func darwinPoolAttempt(m *Machine, e Execution, session string) *MemoryShadowAtt
 	return nil
 }
 
-func (q *Queue) applyMeasuredDarwinRoom(m *Machine) {
+func (q *Queue) applyMeasuredRAMRoom(m *Machine) {
 	m.FreeHostMemoryGB, m.HostMemoryInUseGB, m.hostReservationDebtGB, m.HostMemory = 0, 0, 0, nil
 	report, pool := m.MemoryShadow, memoryPoolReading(m, "ram")
 	now := q.clock.Now()
@@ -45,6 +88,7 @@ func (q *Queue) applyMeasuredDarwinRoom(m *Machine) {
 	// high-water and remaining growth. A new offer can spend this sample only
 	// once. Unconfirmed releases never create free room.
 	keep := max(q.pooledKeep(m), pool.KeepGB)
+	linux := measuredLinuxRAM(m)
 	extra, residentModel := 0.0, 0.0
 	for _, o := range q.hostObligations(hostID(m)) {
 		r := o.Result
@@ -54,7 +98,7 @@ func (q *Queue) applyMeasuredDarwinRoom(m *Machine) {
 		if o.Engine != nil {
 			if slot := q.s.ModelSlots[slotKey(o.Engine.Machine, o.Engine.Model, o.Engine.Device)]; slot != nil {
 				model, _ := q.model(slot.Model)
-				need := hostNeed(m, model.MemoryGB, model.HostMemoryGB)
+				need := hostNeed(slotMachine(q.s.Machines[slot.Machine], slot), model.MemoryGB, model.HostMemoryGB)
 				if slot.State == "loading" {
 					extra += need
 				} else {
@@ -63,11 +107,16 @@ func (q *Queue) applyMeasuredDarwinRoom(m *Machine) {
 			}
 			continue
 		}
-		if darwinPoolAttempt(m, r.Execution, r.Session) != nil {
+		if r.Machine == m.ID && ramPoolAttempt(m, r.Execution, r.Session) != nil {
 			continue
 		}
 		if j := q.s.Jobs[r.ID]; j != nil && j.Machine == r.Machine && j.Attempt == r.Attempt && j.Session == r.Session && batchReservesCapacity(j) {
-			extra += expectedRAM(j, m)
+			if linux {
+				owner := q.planningAllocationMachine(q.s.Machines[j.Machine], j.AllocatedDevices)
+				extra += q.unsampledRAMCommitment(j, owner)
+			} else {
+				extra += expectedRAM(j, m)
+			}
 		} else {
 			// A switched or recovered worker may not see an older
 			// custodian. Wait for exact release or a matching footprint.
@@ -81,9 +130,18 @@ func (q *Queue) applyMeasuredDarwinRoom(m *Machine) {
 	}
 	room = q.sharedHostRoom(m, room, committed)
 	raw := *pool.FreeGB + pool.KeepGB
+	physical := q.hostLiveCapacity(m)
+	if linux && !physical.known {
+		return
+	}
+	if linux {
+		// A sibling can have the limiting physical sample. All of this
+		// worker's unspent commitments still apply to that same RAM.
+		room = min(room, physical.capacity-pool.HeldGB-extra)
+	}
 	m.FreeHostMemoryGB, m.HostMemoryInUseGB, m.hostReservationDebtGB = max(0, room), committed, max(0, -room)
 	m.HostMemory = &HostMemoryTerms{
-		PhysicalGB: float64(m.CapabilityProfile.SystemMemoryBytes) / (1 << 30), RawAvailableGB: &raw,
+		PhysicalGB: physical.physical, RawAvailableGB: &raw,
 		MarginGB: keep, CapacityGB: room + committed, ChargedGB: committed, RoomGB: room,
 		AvailableGB: raw - keep, LiveGB: raw - keep, PendingGB: pool.HeldGB + extra,
 		AllowanceGB: m.EffectiveHostMemoryBudgetGB, AllowanceSource: q.hostMemoryAllowanceSource(m),

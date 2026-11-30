@@ -3,6 +3,7 @@ package myce
 import (
 	"context"
 	"fmt"
+	"runtime"
 	"slices"
 	"strings"
 	"time"
@@ -10,7 +11,6 @@ import (
 
 const pooledMemoryCapability = "pooled_memory_v1"
 const sampledMemoryCapability = "sampled_memory_pool_v1"
-const measuredDarwinMemoryCapability = "measured_darwin_memory_v1"
 
 // MemoryPools is the resolved memory contract for one assignment. A unified
 // machine accounts for accelerator allocations in RAM and has no Card pool.
@@ -72,11 +72,6 @@ const memoryWaitReason = "memory_wait"
 
 func workerUsesMemoryPools(m *Machine) bool {
 	return m != nil && slices.Contains(m.Capabilities, pooledMemoryCapability)
-}
-
-func measuredDarwinMemory(m *Machine) bool {
-	return m != nil && machineTarget(m).OS == "darwin" && darwinStopKeep(m) > 0 &&
-		slices.Contains(m.Capabilities, measuredDarwinMemoryCapability)
 }
 
 const (
@@ -226,7 +221,7 @@ func (q *Queue) resolvePooledSize(j *Job, m *Machine) pooledCandidateSize {
 	}
 	evidence := q.currentMemoryEvidence()
 	ramReach, _, ramKnown := q.memoryReach(m, "ram")
-	pools := MemoryPools{KeepGB: q.pooledKeep(m), MinimumGB: n.MinHostMemoryGB, MeasuredRAM: measuredDarwinMemory(m)}
+	pools := MemoryPools{KeepGB: q.pooledKeep(m), MinimumGB: n.MinHostMemoryGB, MeasuredRAM: measuredRAMOffer(m, n)}
 	if extension != nil {
 		if v := extension.variant(machineTarget(m)); v != nil {
 			// The worker lowers this frozen variant against the resolved
@@ -364,7 +359,7 @@ func memoryHintsFit(j *Job, m *Machine) bool {
 		return true
 	}
 	p := memoryPools(j)
-	if memoryHintApplies(p.RAM) {
+	if !p.MeasuredRAM && memoryHintApplies(p.RAM) {
 		if m.UnifiedMemory {
 			host += device
 		}
@@ -444,6 +439,9 @@ func (q *Queue) pooledKeep(m *Machine) float64 {
 	keep := q.pooledBaseKeep(m)
 	if measuredDarwinMemory(m) {
 		return max(keep, darwinStopKeep(m)+m.hostMemoryIdleBurstGB)
+	}
+	if measuredLinuxRAM(m) {
+		keep = max(keep, linuxCPUStopKeep(m)+m.hostMemoryIdleBurstGB)
 	}
 	if m.CapabilityProfile != nil && usesAttemptStopForecast(m, "ram") {
 		keep = max(keep, ramStopKeep(m, m.CapabilityProfile.OS))
@@ -567,6 +565,11 @@ func (q *Queue) poolBackfillFits(j *Job, m *Machine, head *hostBackfillDemand) b
 	if jobCPUCharge(j, m) > max(0, m.FreeCPUCores-jobCPUCharge(head.job, head.machine)) {
 		return q.finishesBeforePoolStart(j, m, head)
 	}
+	if measuredLinuxRAM(m) {
+		// The worker's commitments are the only RAM accounting on this
+		// route. Use the measured release forecast for smaller backfill.
+		return q.finishesBeforePoolStart(j, m, head)
+	}
 	capacity := *m
 	allowance := q.poolAllowance(head.machine)
 	surplus := allowance - pool.ChargeGB
@@ -633,37 +636,55 @@ func (q *Queue) finishesBeforePoolStart(j *Job, m *Machine, head *hostBackfillDe
 		q.fits(j, m, m.FreeMemoryGB) && q.batchSlotFree(m, j) && q.poolCustodyAllows(j, m)
 }
 
-// Forecast when the head's RAM can fit from the signed live ledger. Other
+// Forecast when the head's RAM can fit from signed live room. Other
 // admission gates still decide whether it can actually start at that time.
 func (q *Queue) poolRAMStart(head *hostBackfillDemand, now time.Time) time.Time {
-	ledger := q.hostMemoryLedgers[head.machine.ID]
-	if ledger == nil || !ledger.AvailableKnown {
-		return time.Time{}
-	}
 	type release struct {
 		at time.Time
 		gb float64
 	}
 	var releases []release
-	room := ledger.SignedRoomGB
-	for _, holder := range ledger.Owners {
-		if holder.Execution == nil {
-			continue
-		}
-		j := q.s.Jobs[holder.Execution.ID]
-		if j == nil || j.Attempt != holder.Execution.Attempt || j.Machine != holder.Machine || j.Session != holder.Session || j.AssignedAt == nil {
+	m := head.machine
+	room := m.FreeHostMemoryGB - m.hostReservationDebtGB
+	add := func(e Execution, machine, session string, gb float64) bool {
+		j := q.s.Jobs[e.ID]
+		if j == nil || j.Attempt != e.Attempt || j.Machine != machine || j.Session != session || j.AssignedAt == nil {
 			// A retained release without a matching assignment could be a
 			// backfill. Its unknown age cannot establish a later window.
-			return time.Time{}
+			return false
+		}
+		if measuredLinuxRAM(m) {
+			gb = q.jobRelease(m, j)
 		}
 		if !j.AssignedAt.Before(head.job.WaitingSince) {
 			// Measure the original window with later admissions removed.
 			// An overrun must not make room for another timed backfill.
-			room += holder.ChargeGB
-			continue
+			room += gb
+		} else if end := q.poolHolderEnd(j, now); !end.IsZero() {
+			releases = append(releases, release{end, gb})
 		}
-		if end := q.poolHolderEnd(j, now); !end.IsZero() {
-			releases = append(releases, release{end, holder.ChargeGB})
+		return true
+	}
+	if measuredLinuxRAM(m) {
+		if m.HostMemory == nil {
+			return time.Time{}
+		}
+		for _, o := range q.hostObligations(hostID(m)) {
+			r := o.Result
+			if !o.Preparation && o.Launch == nil && o.Engine == nil && o.Call == nil && !add(r.Execution, r.Machine, r.Session, 0) {
+				return time.Time{}
+			}
+		}
+	} else {
+		ledger := q.hostMemoryLedgers[m.ID]
+		if ledger == nil || !ledger.AvailableKnown {
+			return time.Time{}
+		}
+		room = ledger.SignedRoomGB
+		for _, holder := range ledger.Owners {
+			if holder.Execution != nil && !add(*holder.Execution, holder.Machine, holder.Session, holder.ChargeGB) {
+				return time.Time{}
+			}
 		}
 	}
 	need := head.job.Spec.Needs.HostMemoryGB
@@ -753,7 +774,7 @@ func (q *Queue) poolCustodyAllows(j *Job, m *Machine) bool {
 	if !pooledMemory(j) {
 		return true
 	}
-	if memoryPools(j).MeasuredRAM {
+	if memoryPools(j).MeasuredRAM && measuredDarwinMemory(m) {
 		return true
 	}
 	for _, obligation := range q.hostObligations(hostID(m)) {
@@ -783,7 +804,7 @@ func (q *Queue) poolCustodyConflicts(j *Job, m *Machine, obligation HostObligati
 // Exclusivity is part of the ordinary release plan. The final offer still
 // checks real custody and waits for each selected release to be confirmed.
 func (q *Queue) planPoolCustody(j *Job, m *Machine, plan *placementPlan) bool {
-	if pooledMemory(j) && memoryPools(j).MeasuredRAM {
+	if pooledMemory(j) && memoryPools(j).MeasuredRAM && measuredDarwinMemory(m) {
 		return true
 	}
 	for _, obligation := range q.hostObligations(hostID(m)) {
@@ -1093,19 +1114,14 @@ func localPooledAdmission(w Worker, jobs []Job, next Job, models []ModelReport, 
 		cores += frozenCPUCharge(&j)
 		owner := allocationMachine(&w.Machine, j.AllocatedDevices)
 		sample, now := w.hostMemorySamples[jobKey(j)], w.Clock.Now()
-		var charge, growth float64
-		if pools.MeasuredRAM {
-			charge, growth = measuredRAMCommitment(&j, owner, sample, now)
-		} else {
-			charge, growth = pooledHostCharge(&j, owner, sample, now, localJobHostNeed(w, j))
-		}
+		charge, growth := attemptRAMCommitment(&j, owner, sample, now, localJobHostNeed(w, j))
 		held += charge
 		pending += growth
 		if !next.Spec.Needs.cpuOnly() && !j.Spec.Needs.cpuOnly() && (!sharesDevice(&next) || !sharesDevice(&j)) &&
 			slices.ContainsFunc(attemptCards(next, w.Machine), func(id string) bool { return slices.Contains(attemptCards(j, w.Machine), id) }) {
 			return refuseAdmission("local_device_reservation", "slots", 1, 0, false)
 		}
-		if !pools.MeasuredRAM && (pools.RAM.Alone || pooledMemory(&j) && memoryPools(&j).RAM.Alone) {
+		if (!pools.MeasuredRAM || runtime.GOOS != "darwin") && (pools.RAM.Alone || pooledMemory(&j) && memoryPools(&j).RAM.Alone) {
 			return checkMemoryPool(pools.RAM.TypicalGB, 0, 0, pending, false)
 		}
 	}

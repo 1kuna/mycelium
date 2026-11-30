@@ -134,6 +134,7 @@ func TestMemoryShadowWireRollback(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		if advertised {
 			w.Header().Set(memoryShadowHeader, memoryShadowProtocol)
+			w.Header().Set(measuredLinuxRAMHeader, measuredLinuxRAMCapability)
 		}
 		if !advertised && report {
 			w.WriteHeader(400)
@@ -143,7 +144,7 @@ func TestMemoryShadowWireRollback(t *testing.T) {
 		_, _ = io.WriteString(w, `{"attempt_protocol":"keyed-attempt-v1"}`)
 	}))
 	defer server.Close()
-	worker := Worker{Client: Client{URL: server.URL, memoryShadowWire: &atomic.Bool{}}}
+	worker := Worker{Client: Client{URL: server.URL, memoryShadowWire: &atomic.Bool{}, measuredLinuxRAM: &atomic.Bool{}}}
 	c := Checkin{Machine: Machine{ID: "worker", Session: "session", MemoryShadow: &MemoryShadowReport{}}}
 	send := func() {
 		t.Helper()
@@ -153,11 +154,17 @@ func TestMemoryShadowWireRollback(t *testing.T) {
 	}
 	send()
 	send()
+	if !worker.Client.measuredLinuxRAM.Load() {
+		t.Fatal("queue did not negotiate measured Linux RAM")
+	}
 	mu.Lock()
 	advertised = false
 	mu.Unlock()
 	send()
 	send()
+	if worker.Client.measuredLinuxRAM.Load() {
+		t.Fatal("worker retained measured Linux RAM after queue rollback")
+	}
 	mu.Lock()
 	defer mu.Unlock()
 	if !slices.Equal(sent, []bool{false, true, true, false, false}) {

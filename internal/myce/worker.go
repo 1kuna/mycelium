@@ -1611,6 +1611,7 @@ func (w Worker) Run(stop context.Context) error {
 	w.Client.hostRAMGateWire = &atomic.Bool{}
 	w.Client.memoryShadowWire = &atomic.Bool{}
 	w.Client.memoryStopWire = &atomic.Bool{}
+	w.Client.measuredLinuxRAM = &atomic.Bool{}
 	w.Client.sharedWire = &atomic.Bool{}
 	var stopLocally context.CancelFunc
 	if w.ServiceConfig != nil {

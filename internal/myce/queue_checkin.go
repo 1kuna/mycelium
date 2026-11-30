@@ -201,9 +201,10 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 			}
 			defer func() {
 				keep := q.pooledBaseKeep(&m)
-				if measuredDarwinMemory(&m) {
+				if usesMeasuredRAM(&m) {
 					keep = q.pooledKeep(&m)
-				} else {
+				}
+				if !measuredDarwinMemory(&m) {
 					shadow = q.shadowObservation(&m, memoryReceivedAt)
 				}
 				reply.MemoryShadowSettings = &memoryShadowSettings{KeepGB: keep, GraceSeconds: q.preemptionGrace().Seconds()}
