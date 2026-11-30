@@ -13,7 +13,7 @@ import (
 )
 
 func (a CLI) logs(ctx context.Context, args []string) error {
-	f, auth := a.flags("logs")
+	f, auth := a.flags("myce logs")
 	follow := f.Bool("follow", false, "follow until the job is terminal")
 	after := f.Int64("after", 0, "resume after this sequence cursor")
 	if err := ParseFlags(f, args); err != nil {
