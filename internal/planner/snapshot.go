@@ -1,0 +1,181 @@
+// Package planner turns one immutable queue snapshot into placement decisions.
+package planner
+
+import "time"
+
+type Clock interface{ Now() time.Time }
+
+type Snapshot struct {
+	Machines []Machine
+	Jobs     []Job // Work waiting to start, including work with an upstream wait.
+	Running  []Attempt
+}
+
+// Memory quantities are bytes. A unified device uses the host's RAM pool.
+// Readings and attempts must describe the same sample, except for assignments
+// still absent from it, which the caller lists with a zero footprint.
+type Memory struct {
+	Total, Free  int64
+	Measured     bool
+	IdleBurst    int64
+	OwnerReserve int64
+	StopMargin   int64
+	OwnersHold   int64
+}
+
+type Device struct {
+	ID, Backend string
+	Unified     bool
+	OffLimits   bool
+	Memory      Memory
+}
+
+type Disk struct {
+	ID          string
+	Free, Floor int64
+	Measured    bool
+}
+
+// Slice is the configured workstation allowance. The remaining memory is
+// computed from the commitments of attempts charged to this slice.
+type Slice struct {
+	Memory int64
+	Tiers  []Tier
+}
+
+type Machine struct {
+	ID, OS, Arch                string
+	OffLimits, Departed         bool
+	OwnerUnavailable, Preparing bool
+	OwnerPresent                bool
+	Isolation                   []string
+	RAM                         Memory
+	Cores                       int
+	Devices                     []Device
+	Disks                       []Disk
+	Slice                       *Slice
+	// Scarcity is the caller's measured or configured relative value. A
+	// machine with an accelerator also costs more for CPU-only work.
+	Scarcity, InterruptionRisk int
+}
+
+type Tier int
+
+const (
+	Test Tier = iota
+	Normal
+	Production
+)
+
+type Wait string
+
+const (
+	StartingSoon     Wait = "starting soon"
+	WaitingForMemory Wait = "waiting for memory"
+	Preparing        Wait = "preparing"
+	WaitingUpstream  Wait = "waiting on upstream"
+	PausedByYou      Wait = "paused by you"
+	NeedsYou         Wait = "needs you"
+	NeedsOwner       Wait = "needs the machine's owner"
+	CannotRun        Wait = "can't run anywhere"
+)
+
+type Job struct {
+	ID, Project string
+	Tier        Tier
+	// Fairness orders projects at equal tier. Each new start increases the
+	// project's use for the rest of this plan. Lower values start first.
+	Fairness          int
+	QueuedAt          time.Time
+	Continuation      bool
+	Wait              Wait // PausedByYou, WaitingUpstream, NeedsYou or Preparing, from job state.
+	Isolation         []string
+	Variants          []Variant
+	Requirement       Requirement
+	AvoidUntil        map[string]time.Time
+	RepeatedStops     []string
+	PreferredMachines []string
+	Estimates         map[string]Estimate
+}
+
+// Restricting the software's runtime targets belongs in Variants. This
+// restriction describes an independent requirement the submitter declared.
+type Requirement struct {
+	Category, Explanation                               string
+	Machines, ExcludedMachines, Architectures, Backends []string
+}
+
+type Estimate struct {
+	Runtime time.Duration // Measured runtime, when known.
+	Cached  bool
+}
+
+type Variant struct {
+	ID, OS, Arch, Backend string           // Empty OS or Arch is portable. CPU uses "cpu".
+	Machine               string           // Optional scope of host-specific evidence or a prepared variant.
+	DeviceIDs             []string         // Optional eligible devices for this variant.
+	Devices               int              // Required count for a sharded or multi-device variant.
+	Cores                 int              // Learned demand or first-run core estimate.
+	RAM, DeviceRAM        Size             // DeviceRAM is per device. Unified RAM is combined below.
+	DiskBytes             map[string]int64 // Affected volume IDs. The first machine volume also guards admission.
+	Preparing             bool
+}
+
+type Size struct {
+	Peak, FamilyPeak, Hint, Prior int64
+	// Raised is a learned retry estimate after a measured stop. On unified
+	// machines provide combined measurements in RAM, with DeviceRAM zero.
+	Raised     int64
+	RetryFloor int64 // The capped retry must improve on this measured commitment.
+}
+
+type Footprint struct {
+	Expected, Resident, HighWater int64
+	// Lend unused expected growth on a contained, stable pool. The worker
+	// qualifies this from its sample. A raised expectation is never lent.
+	Lend bool
+}
+
+// AttemptKey identifies one execution, including replacement sessions.
+type AttemptKey struct {
+	Number  int
+	Session string
+}
+
+type Attempt struct {
+	Key                   AttemptKey
+	Job                   Job
+	Machine               string
+	Cores                 int
+	RAM                   Footprint
+	Devices               map[string]Footprint
+	StartedAt             time.Time
+	Releasable, Resumable bool
+}
+
+type Start struct {
+	Job, Machine, Variant string
+	Devices               []string
+	Cores                 int
+	RAM                   int64
+	DeviceRAM             []int64 // Parallel to Devices on discrete hardware.
+}
+
+type Move struct {
+	Job, From, ForJob string
+	Attempt           AttemptKey
+	Destination       *Start // Nil releases the attempt back to the queue.
+}
+
+type Reason struct {
+	Kind                                Wait
+	Machine, Pool                       string
+	Need, Free, Margin, Held, Available int64
+	Measured                            bool
+}
+
+type Plan struct {
+	Starts  []Start
+	Moves   []Move
+	Waiting map[string]Reason // Exactly one entry per waiting job without a start.
+}
