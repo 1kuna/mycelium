@@ -1,0 +1,30 @@
+package planner
+
+import "testing"
+
+func TestPlaceMovesOnlyForReachableCapacity(t *testing.T) {
+	for _, sameTier := range []bool{false, true} {
+		source, dest := testHost("source"), testHost("destination")
+		source.RAM.Free = 20
+		demand, victim, later := testJob("demand", 60), testJob("victim", 50), testJob("later", 30)
+		demand.Tier = Production
+		demand.Variants[0].Machine = source.ID
+		later.Variants[0].Machine = source.ID
+		if sameTier {
+			victim.Tier = Production
+		}
+		running := Attempt{Job: victim, Machine: source.ID, Cores: 1,
+			RAM: Footprint{Expected: 50, Resident: 50}, Releasable: true, Resumable: true}
+		p := Place(Snapshot{Machines: []Machine{source, dest}, Jobs: []Job{demand, later}, Running: []Attempt{running}}, &testClock{})
+		if len(p.Starts) != 0 || len(p.Waiting) != 2 {
+			t.Fatalf("release was counted as live free space: %+v", p)
+		}
+		if sameTier {
+			if len(p.Moves) != 0 || p.Waiting[demand.ID].Kind != WaitingForMemory {
+				t.Fatalf("same-tier production was interrupted: %+v", p)
+			}
+		} else if len(p.Moves) != 1 || (p.Moves[0].Destination == nil || p.Moves[0].Destination.Machine != dest.ID) || p.Waiting[demand.ID].Kind != StartingSoon {
+			t.Fatalf("expected reachable checkpoint move: %+v", p)
+		}
+	}
+}

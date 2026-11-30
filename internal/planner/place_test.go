@@ -1,0 +1,101 @@
+package planner
+
+import (
+	"reflect"
+	"testing"
+	"time"
+)
+
+type testClock struct {
+	at    time.Time
+	reads int
+}
+
+func (c *testClock) Now() time.Time {
+	c.reads++
+	return c.at
+}
+
+func testHost(id string) Machine {
+	return Machine{ID: id, OS: "linux", Arch: "arm64", Cores: 4,
+		RAM:   Memory{Total: 100, Free: 80, Measured: true},
+		Disks: []Disk{{ID: "work", Free: 100, Floor: 40, Measured: true}}}
+}
+
+func testJob(id string, bytes int64) Job {
+	return Job{ID: id, Project: "fixture", Tier: Normal,
+		Variants: []Variant{{ID: "native", Backend: "cpu", Cores: 1, RAM: Size{Peak: bytes}}}}
+}
+
+func testDevice(id string, total int64) Device {
+	return Device{ID: id, Backend: "accelerator", Memory: Memory{Total: total, Free: total, Measured: true}}
+}
+
+func TestPlaceKeepsConstrainedCapacityAndOrdersWork(t *testing.T) {
+	a, b := testHost("a"), testHost("b")
+	a.Cores, b.Cores = 2, 1
+	a.Devices = []Device{testDevice("card-a", 8), testDevice("card-b", 12)}
+	high, gpu, pinned, extra := testJob("priority", 10), testJob("gpu", 10), testJob("pinned", 10), testJob("extra", 10)
+	high.Tier = Production
+	gpu.Variants[0].Backend, gpu.Variants[0].DeviceRAM.Peak = "accelerator", 8
+	pinned.Variants = []Variant{gpu.Variants[0]}
+	pinned.Variants[0].DeviceIDs = []string{"card-a"}
+	extra.Project = "other"
+	gpu.Continuation = true
+	extra.QueuedAt = time.Unix(1, 0)
+	p := Place(Snapshot{Machines: []Machine{a, b}, Jobs: []Job{pinned, high, extra, gpu}}, &testClock{})
+	want := []Start{
+		{Job: high.ID, Machine: b.ID, Variant: "native", Cores: 1, RAM: 10},
+		{Job: gpu.ID, Machine: a.ID, Variant: "native", Cores: 1, RAM: 10, Devices: []string{"card-b"}, DeviceRAM: []int64{8}},
+		{Job: extra.ID, Machine: a.ID, Variant: "native", Cores: 1, RAM: 10},
+	}
+	if !reflect.DeepEqual(p.Starts, want) || p.Waiting[pinned.ID].Kind != StartingSoon {
+		t.Fatalf("unexpected priority, scarcity or fair-share decision: %+v", p)
+	}
+	s := Snapshot{Machines: []Machine{a, b}, Jobs: []Job{pinned, high, gpu}}
+	p = Place(s, &testClock{})
+	if len(p.Starts) != 3 || p.Starts[2].Devices[0] != "card-a" {
+		t.Fatalf("constrained card was avoidably idle: %+v", p)
+	}
+}
+
+func TestPlaceAvoidanceOrdersAndExpires(t *testing.T) {
+	a, b := testHost("a"), testHost("b")
+	j := testJob("job", 1)
+	at := time.Unix(10, 0)
+	j.AvoidUntil = map[string]time.Time{a.ID: at.Add(time.Second)}
+	j.Estimates = map[string]Estimate{a.ID: {Runtime: time.Second, Cached: true}, b.ID: {Runtime: time.Minute}}
+	for _, tc := range []struct {
+		machines []Machine
+		now      time.Time
+		want     string
+	}{
+		{[]Machine{a, b}, at, b.ID},
+		{[]Machine{b, a}, at.Add(time.Second), a.ID},
+		{[]Machine{a}, at, a.ID},
+	} {
+		p := Place(Snapshot{Machines: tc.machines, Jobs: []Job{j}}, &testClock{at: tc.now})
+		if len(p.Starts) != 1 || p.Starts[0].Machine != tc.want {
+			t.Errorf("want machine %s: %+v", tc.want, p)
+		}
+	}
+}
+
+func TestPlaceRehomesAnOfferToFillAFreeSlot(t *testing.T) {
+	a, b, c := testHost("a"), testHost("b"), testHost("c")
+	a.Cores, b.Cores, c.Cores = 1, 1, 1
+	one, two, three := testJob("one", 1), testJob("two", 1), testJob("three", 1)
+	setHosts := func(j *Job, first, second string) {
+		v := j.Variants[0]
+		j.Variants = []Variant{v, v}
+		j.Variants[0].Machine, j.Variants[1].Machine = first, second
+	}
+	setHosts(&one, a.ID, b.ID)
+	setHosts(&two, b.ID, c.ID)
+	setHosts(&three, a.ID, b.ID)
+	one.QueuedAt, two.QueuedAt, three.QueuedAt = time.Unix(1, 0), time.Unix(2, 0), time.Unix(3, 0)
+	p := Place(Snapshot{Machines: []Machine{a, b, c}, Jobs: []Job{one, two, three}}, &testClock{})
+	if len(p.Starts) != 3 || len(p.Waiting) != 0 || p.Starts[1].Machine != c.ID || p.Starts[2].Machine != b.ID {
+		t.Fatalf("an offer could move into spare capacity: %+v", p)
+	}
+}
