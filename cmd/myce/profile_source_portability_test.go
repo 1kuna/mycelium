@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"context"
 	"io"
+	"mycelium/internal/filestore"
 	"os"
 	"path/filepath"
 	"testing"
@@ -51,7 +52,7 @@ func TestProfileScopedSourceRefusesInputStagingAlias(t *testing.T) {
 	git("add", ".")
 	git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--quiet", "-m", "fixture")
 	source = profileSource{Git: "HEAD", AdapterFile: ".mycelium/adapter.yaml"}
-	one, id, err := identifyProfileSource(ctx, root, source)
+	one, id, err := filestore.IdentifySource(ctx, root, source)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -88,12 +89,12 @@ func TestProfileScopedSourceRefusesInputStagingAlias(t *testing.T) {
 	if err = os.WriteFile(adapter, []byte("unrelated entry edit"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err = identifyProfileSource(ctx, root, source); err != nil {
+	if _, _, err = filestore.IdentifySource(ctx, root, source); err != nil {
 		t.Fatal("uncommitted instruction file contaminated source", err)
 	}
 	git("add", ".")
 	git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--quiet", "-m", "other entry")
-	two, id2, err := identifyProfileSource(ctx, root, source)
+	two, id2, err := filestore.IdentifySource(ctx, root, source)
 	if err != nil {
 		t.Fatal(err)
 	}

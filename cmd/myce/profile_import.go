@@ -11,26 +11,13 @@ import (
 )
 
 type profileInputFailure struct {
-	Code           string                 `json:"code"`
-	Phase          string                 `json:"phase"`
-	Input          string                 `json:"input"`
-	Cause          string                 `json:"cause"`
-	ElapsedSeconds float64                `json:"elapsed_seconds"`
-	Transfer       *profileImportTransfer `json:"transfer,omitempty"`
-	NextStep       string                 `json:"next_step"`
-}
-
-type profileImportTransfer struct {
-	SizeBytes       int64  `json:"size_bytes"`
-	ReadThrough     int64  `json:"read_through_bytes"`
-	ConfirmedOffset *int64 `json:"confirmed_offset_bytes,omitempty"`
-}
-
-func (t *profileImportTransfer) observe(p myce.JobInputUploadProgress) {
-	t.ReadThrough = max(t.ReadThrough, p.ReadThrough)
-	if p.ConfirmedOffset != nil {
-		t.ConfirmedOffset = p.ConfirmedOffset
-	}
+	Code           string                    `json:"code"`
+	Phase          string                    `json:"phase"`
+	Input          string                    `json:"input"`
+	Cause          string                    `json:"cause"`
+	ElapsedSeconds float64                   `json:"elapsed_seconds"`
+	Transfer       *myce.InputImportTransfer `json:"transfer,omitempty"`
+	NextStep       string                    `json:"next_step"`
 }
 
 func redactProfileToken(text, token string) string {
@@ -40,16 +27,16 @@ func redactProfileToken(text, token string) string {
 	return text
 }
 
-func failProfileImport(out io.Writer, r *profileReceipt, receiptPath, token, phase, input string, started time.Time, transfer *profileImportTransfer, shared bool, cause error) error {
+func failProfileImport(out io.Writer, r *profileReceipt, receiptPath, token string, progress myce.InputImportProgress, cause error) error {
 	failure := &profileInputFailure{
-		Code: "input_import_failed", Phase: phase, Input: redactProfileToken(input, token),
-		Cause: myce.ClientErrorCause(cause), ElapsedSeconds: time.Since(started).Seconds(), Transfer: transfer,
+		Code: "input_import_failed", Phase: progress.Phase, Input: redactProfileToken(progress.Input, token),
+		Cause: myce.ClientErrorCause(cause), ElapsedSeconds: time.Since(progress.Started).Seconds(), Transfer: progress.Transfer,
 		NextStep: "intent retained; rerunning the same command resumes from the receipt without duplicating anything",
 	}
 	if r.SubmitUnconfirmed != "" {
 		failure.NextStep += "; an earlier submission is still unconfirmed"
 	}
-	if shared {
+	if progress.Shared {
 		failure.NextStep += "; to bypass queue upload, use an immutable NAS copy with shared_inputs.NAME.nas relative to the worker's checkpoint root, verified sha256 and size_bytes; changing the profile requires a new key after reconciling any unconfirmed submission"
 	}
 	r.ImportFailure = failure
@@ -61,7 +48,7 @@ func failProfileImport(out io.Writer, r *profileReceipt, receiptPath, token, pha
 		exit, capacity = 75, "; "+r.RefusalCode+": "+r.RefusalReason
 	}
 	detail := fmt.Sprintf("operation=%s input=%q %s elapsed=%.3fs", failure.Phase, failure.Input, failure.Cause, failure.ElapsedSeconds)
-	if transfer != nil {
+	if transfer := progress.Transfer; transfer != nil {
 		confirmed := "unknown"
 		if transfer.ConfirmedOffset != nil {
 			confirmed = fmt.Sprint(*transfer.ConfirmedOffset)

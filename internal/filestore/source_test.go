@@ -1,4 +1,4 @@
-package main
+package filestore
 
 import (
 	"archive/tar"
@@ -18,11 +18,11 @@ func TestProfileSourceExplicitAndStable(t *testing.T) {
 	if err := os.Chmod(filepath.Join(root, "script"), 0755); err != nil {
 		t.Fatal(err)
 	}
-	a, err := freezeProfileSource(context.Background(), root, profileSource{Directory: "."}, filepath.Join(t.TempDir(), "source.tar"))
+	a, err := FreezeSource(context.Background(), root, Source{Directory: "."}, filepath.Join(t.TempDir(), "source.tar"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	b, err := freezeProfileSource(context.Background(), root, profileSource{Directory: "."}, filepath.Join(t.TempDir(), "source.tar"))
+	b, err := FreezeSource(context.Background(), root, Source{Directory: "."}, filepath.Join(t.TempDir(), "source.tar"))
 	if err != nil || a != b {
 		t.Fatal("unstable directory snapshot", a, b, err)
 	}
@@ -33,11 +33,11 @@ func TestProfileSourceExplicitAndStable(t *testing.T) {
 			t.Fatalf("git: %v %s", err, out)
 		}
 	}
-	gitRef, err := freezeProfileSource(context.Background(), root, profileSource{Git: "HEAD"}, filepath.Join(t.TempDir(), "source.tar"))
+	gitRef, err := FreezeSource(context.Background(), root, Source{Git: "HEAD"}, filepath.Join(t.TempDir(), "source.tar"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	gitAgain, err := freezeProfileSource(context.Background(), root, profileSource{Git: "HEAD"}, filepath.Join(t.TempDir(), "source.tar"))
+	gitAgain, err := FreezeSource(context.Background(), root, Source{Git: "HEAD"}, filepath.Join(t.TempDir(), "source.tar"))
 	if err != nil || gitAgain != gitRef {
 		t.Fatal("unstable git tree snapshot", err)
 	}
@@ -48,16 +48,16 @@ func TestProfileSourceExplicitAndStable(t *testing.T) {
 	if err = os.WriteFile(filepath.Join(receipts, "submit.lock"), nil, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err = identifyProfileSource(context.Background(), root, profileSource{Git: "HEAD"}); err != nil {
+	if _, _, err = IdentifySource(context.Background(), root, Source{Git: "HEAD"}); err != nil {
 		t.Fatal("own unignored receipts made HEAD dirty", err)
 	}
 	if err = os.WriteFile(filepath.Join(root, "script"), []byte("dirty"), 0755); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err = identifyProfileSource(context.Background(), root, profileSource{Git: "HEAD"}); err == nil {
+	if _, _, err = IdentifySource(context.Background(), root, Source{Git: "HEAD"}); err == nil {
 		t.Fatal("dirty HEAD silently archived")
 	}
-	if _, _, err = identifyProfileSource(context.Background(), root, profileSource{Git: "HEAD", AllowDirty: true}); err != nil {
+	if _, _, err = IdentifySource(context.Background(), root, Source{Git: "HEAD", AllowDirty: true}); err != nil {
 		t.Fatal("explicit dirty opt-in refused", err)
 	}
 	snapshot := filepath.Join(t.TempDir(), "snapshot.tar")
@@ -77,7 +77,7 @@ func TestProfileSourceExplicitAndStable(t *testing.T) {
 	}
 	raw.Close()
 	canonical := filepath.Join(t.TempDir(), "canonical.tar")
-	if _, err = freezeProfileSource(context.Background(), root, profileSource{Snapshot: snapshot}, canonical); err != nil {
+	if _, err = FreezeSource(context.Background(), root, Source{Snapshot: snapshot}, canonical); err != nil {
 		t.Fatal("normal tar ./ member rejected", err)
 	}
 	f, err := os.Open(canonical)
@@ -92,7 +92,7 @@ func TestProfileSourceExplicitAndStable(t *testing.T) {
 	if err = os.Symlink(filepath.Join(root, "script"), filepath.Join(root, "link")); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = freezeProfileSource(context.Background(), root, profileSource{Directory: "."}, filepath.Join(t.TempDir(), "source.tar")); err == nil {
+	if _, err = FreezeSource(context.Background(), root, Source{Directory: "."}, filepath.Join(t.TempDir(), "source.tar")); err == nil {
 		t.Fatal("followed undeclared symlink")
 	}
 }
@@ -121,7 +121,7 @@ func TestProfileSourceKeepsInTreeSymlinks(t *testing.T) {
 	git(root, "add", ".")
 	git(root, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--quiet", "-m", "fixture")
 	frozen := filepath.Join(t.TempDir(), "source.tar")
-	if _, err := freezeProfileSource(context.Background(), root, profileSource{Git: "HEAD"}, frozen); err != nil {
+	if _, err := FreezeSource(context.Background(), root, Source{Git: "HEAD"}, frozen); err != nil {
 		t.Fatal("in-tree git symlinks refused", err)
 	}
 	// Workers unpack with the system tar inside the attempt folder.
@@ -142,7 +142,7 @@ func TestProfileSourceKeepsInTreeSymlinks(t *testing.T) {
 	}
 	git(root, "add", "up")
 	git(root, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--quiet", "-m", "escape")
-	if _, err := freezeProfileSource(context.Background(), root, profileSource{Git: "HEAD"}, filepath.Join(t.TempDir(), "source.tar")); err == nil {
+	if _, err := FreezeSource(context.Background(), root, Source{Git: "HEAD"}, filepath.Join(t.TempDir(), "source.tar")); err == nil {
 		t.Fatal("escaping git symlink accepted")
 	}
 	type entry struct{ name, link string }
@@ -174,7 +174,7 @@ func TestProfileSourceKeepsInTreeSymlinks(t *testing.T) {
 			t.Fatal(err)
 		}
 		raw.Close()
-		if _, err = freezeProfileSource(context.Background(), root, profileSource{Snapshot: snapshot}, filepath.Join(t.TempDir(), "source.tar")); err == nil {
+		if _, err = FreezeSource(context.Background(), root, Source{Snapshot: snapshot}, filepath.Join(t.TempDir(), "source.tar")); err == nil {
 			t.Fatal("unsafe snapshot symlink accepted:", label)
 		}
 	}
@@ -190,7 +190,7 @@ func TestProfileSourceBoundsBranchingSymlinks(t *testing.T) {
 		links[next] = previous + "/" + previous
 		previous = next
 	}
-	if err := checkProfileLinks(names, links); err == nil {
+	if err := ValidateSourceNames(names, links); err == nil {
 		t.Fatal("accepted branching path exceeding the OS symlink expansion limit")
 	}
 }

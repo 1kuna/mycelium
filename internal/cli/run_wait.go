@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 
+	"mycelium/internal/filestore"
 	"mycelium/internal/myce"
 )
 
@@ -63,7 +64,7 @@ const RunOutputManifest = ".myce-outputs"
 func AttachRunOutputs(s *myce.Spec, outputs []string) (string, func(), error) {
 	s.Outputs = map[string]string{}
 	for _, name := range outputs {
-		if !PortableJobPath(name) || name == RunOutputManifest {
+		if !filestore.PortablePath(name) || name == RunOutputManifest {
 			return "", nil, failure(64, "--output must be a clean relative path")
 		}
 		s.Outputs[name] = "results"
@@ -141,10 +142,4 @@ func (a CLI) FollowRunJob(ctx context.Context, c myce.Client, j *myce.Job, proje
 		return failure(*cause.ExitCode, message)
 	}
 	return failure(1, message)
-}
-
-// PortableJobPath checks a portable relative path before staging job files.
-func PortableJobPath(name string) bool {
-	return name != "" && name != "." && name != ".." && !strings.HasPrefix(name, "../") &&
-		!filepath.IsAbs(name) && filepath.Clean(name) == name && !strings.ContainsAny(name, "\\\x00\r\n:")
 }

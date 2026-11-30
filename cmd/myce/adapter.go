@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mycelium/internal/filestore"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -205,12 +206,12 @@ func validateAdapterEntry(e adapterEntry) error {
 		return errors.New("kind/program are low-level selectors; declare kinds/program_types on the native recipe")
 	}
 	for dest, local := range s.Inputs {
-		if !profileInputName(dest) || local == "" {
+		if !filestore.SourceInputName(dest) || local == "" {
 			return errors.New("inputs require clean destination names and local paths")
 		}
 	}
 	for dest, prefix := range s.Outputs {
-		if !myce.ValidOutputDeclaration(dest) || !profileRelative(prefix) {
+		if !myce.ValidOutputDeclaration(dest) || !filestore.PortablePath(prefix) {
 			return errors.New("outputs require clean relative names and prefixes")
 		}
 	}
@@ -459,7 +460,7 @@ func runAdapter(ctx context.Context, file, entry string, args []string, inputs m
 		}
 		return waitError(64, "adapter_invalid: "+err.Error())
 	}
-	if rel, e := filepath.Rel(root, abs); e == nil && profileRelative(rel) {
+	if rel, e := filepath.Rel(root, abs); e == nil && filestore.PortablePath(rel) {
 		p.Source.AdapterFile = rel
 	}
 	return runPreparedProfile(ctx, root, p, selected, args, inputs, key, notify, config, joining, address, token, out, errOut, overrides...)

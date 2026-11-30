@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"io"
+	"mycelium/internal/filestore"
 	"os"
 	"path"
 	"path/filepath"
@@ -124,7 +125,7 @@ func bundleNativeMetadata(recipe *myce.Extension, source profileSource, root str
 				}
 			}
 			for _, file := range inputs {
-				if !profileRelative(file) || strings.Contains(file, "\\") || recipe.Files[file] != nil {
+				if !filestore.PortablePath(file) || strings.Contains(file, "\\") || recipe.Files[file] != nil {
 					continue
 				}
 				// Lstat every component: advice must not follow project symlinks outside

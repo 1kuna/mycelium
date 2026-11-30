@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"mycelium/internal/filestore"
 	"os"
 	"path/filepath"
 	"slices"
@@ -158,11 +159,11 @@ func projectDoctorWithAuthority(ctx context.Context, args []string, out, errOut 
 		return finish()
 	}
 	adapterPath, _ := filepath.Abs(*adapter)
-	if rel, err := filepath.Rel(root, adapterPath); err == nil && profileRelative(rel) {
+	if rel, err := filepath.Rel(root, adapterPath); err == nil && filestore.PortablePath(rel) {
 		p.Source.AdapterFile = rel
 	}
 	add("adapter", "ready", "", "selected entry is valid")
-	if _, _, err := identifyProfileSource(ctx, root, p.Source); err != nil {
+	if _, _, err := filestore.IdentifySource(ctx, root, p.Source); err != nil {
 		add("source cleanliness", "blocked", "consumer", "commit selected Git HEAD source changes, or fix the declared readable source; live adapter edits and receipts are excluded as in run")
 		checks[len(checks)-1].Evidence = err.Error()
 	} else {

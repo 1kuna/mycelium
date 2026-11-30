@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"mycelium/internal/filestore"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -514,7 +515,7 @@ func missingConversionBytes(folder string, e myce.Extension) []error {
 	slices.Sort(ordered)
 	var problems []error
 	for _, name := range ordered {
-		if !profileRelative(name) {
+		if !filestore.PortablePath(name) {
 			problems = append(problems, fmt.Errorf("native reference %q must name bundled relative bytes", name))
 			continue
 		}

@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"mycelium/internal/filestore"
 	"mycelium/internal/myce"
 )
 
@@ -67,7 +68,7 @@ func (a CLI) run(ctx context.Context, args []string) (resultErr error) {
 	itemInputs := map[string]string{}
 	for _, value := range inputFlags {
 		dest, local, ok := strings.Cut(value, "=")
-		if !ok || !PortableJobPath(dest) || dest == ".myce-source.tar" || dest == ".myce-inputs" || strings.HasPrefix(dest, ".myce-inputs/") || local == "" {
+		if !ok || !filestore.SourceInputName(dest) || local == "" {
 			return failure(64, "profile_input_invalid: expected a clean DEST=PATH")
 		}
 		if _, exists := itemInputs[dest]; exists {

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"mycelium/internal/filestore"
 	"net/http"
 	"net/http/httptest"
 	"net/http/httputil"
@@ -216,7 +217,7 @@ func TestProfileSourcePaths(t *testing.T) {
 	profileGit(t, root, "commit", "--quiet", "-m", "fixture")
 	ctx := context.Background()
 	source := profileSource{Git: "HEAD", Paths: []string{"script"}}
-	pinned, id, err := identifyProfileSource(ctx, root, source)
+	pinned, id, err := filestore.IdentifySource(ctx, root, source)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -245,7 +246,7 @@ func TestProfileSourcePaths(t *testing.T) {
 	if err = os.WriteFile(filepath.Join(root, "outside"), []byte("dirty"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	again, newID, err := identifyProfileSource(ctx, root, source)
+	again, newID, err := filestore.IdentifySource(ctx, root, source)
 	if err != nil || id != newID {
 		t.Fatal("unrelated dirt changed source", err)
 	}
@@ -254,14 +255,14 @@ func TestProfileSourcePaths(t *testing.T) {
 		t.Fatal("unstable archive", err)
 	}
 	for _, paths := range [][]string{{"../outside"}, {":(glob)*"}, {"missing"}} {
-		if _, _, err = identifyProfileSource(ctx, root, profileSource{Git: "HEAD", Paths: paths}); err == nil {
+		if _, _, err = filestore.IdentifySource(ctx, root, profileSource{Git: "HEAD", Paths: paths}); err == nil {
 			t.Errorf("accepted invalid paths %q", paths)
 		}
 	}
 	if err = os.WriteFile(filepath.Join(root, "script"), []byte("dirty"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err = identifyProfileSource(ctx, root, source); err == nil {
+	if _, _, err = filestore.IdentifySource(ctx, root, source); err == nil {
 		t.Fatal("dirty selected source accepted")
 	}
 }

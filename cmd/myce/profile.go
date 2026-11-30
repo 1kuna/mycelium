@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mycelium/internal/filestore"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -365,7 +366,7 @@ func runPreparedProfile(ctx context.Context, root string, p executionProfile, da
 	itemRefs := myce.FileManifest{}
 	for dest, local := range itemInputs {
 		authored := local
-		if !profileInputName(dest) || local == "" {
+		if !filestore.SourceInputName(dest) || local == "" {
 			return waitError(64, "profile_input_invalid: invalid per-submission input")
 		}
 		if _, exists := p.Inputs[dest]; exists {
@@ -457,13 +458,13 @@ func runPreparedProfile(ctx context.Context, root string, p executionProfile, da
 	commonRefs := myce.FileManifest{}
 	sharedRefs := myce.FileManifest{}
 	if r.Key == "" {
-		p.Source, sourceIdentity, err = identifyProfileSource(ctx, root, p.Source)
+		p.Source, sourceIdentity, err = filestore.IdentifySource(ctx, root, p.Source)
 		if err != nil {
 			return waitError(64, "profile_source_invalid: source unavailable or dirty HEAD; commit it or declare allow_dirty")
 		}
 		for dest, local := range p.Inputs {
 			authored := local
-			if !profileInputName(dest) {
+			if !filestore.SourceInputName(dest) {
 				return waitError(64, "profile_invalid: invalid input name")
 			}
 			if !filepath.IsAbs(local) {
@@ -547,7 +548,7 @@ func runPreparedProfile(ctx context.Context, root string, p executionProfile, da
 		if err != nil {
 			return waitError(64, "profile_source_invalid: cannot snapshot declared source")
 		}
-		_, afterIdentity, err := identifyProfileSource(ctx, root, p.Source)
+		_, afterIdentity, err := filestore.IdentifySource(ctx, root, p.Source)
 		if err != nil || afterIdentity != sourceIdentity {
 			return waitError(65, "profile_source_changed: source changed while freezing")
 		}
@@ -564,7 +565,7 @@ func runPreparedProfile(ctx context.Context, root string, p executionProfile, da
 		uploadPrefix := "files/"
 		uploads := map[string]string{uploadPrefix + ".myce-source.tar": "source.tar"}
 		for dest, local := range p.Inputs {
-			if !profileRelative(dest) || dest == ".myce-source.tar" {
+			if !filestore.PortablePath(dest) || dest == ".myce-source.tar" {
 				return waitError(64, "profile_invalid: invalid input name")
 			}
 			if !filepath.IsAbs(local) {
@@ -707,54 +708,20 @@ func runPreparedProfile(ctx context.Context, root string, p executionProfile, da
 	}
 	if r.JobID == "" {
 		receiptPath := filepath.Join(dir, "receipt.json")
-		ctx = myce.WithFileStoreSubmission(ctx, r.Spec)
-		operation, input := "preflight", profileInputNames(r, p, itemInputs)
-		started := time.Now()
-		var transfer *profileImportTransfer
-		var uploadName string
-		shared := false
-		for name := range r.Uploads {
-			if strings.HasPrefix(name, "shared/") {
-				shared = true
-				break
+		inputs := make(map[string]myce.StagedInput, len(r.Uploads))
+		for name, file := range r.Uploads {
+			inputs[name] = myce.StagedInput{
+				Path: filepath.Join(dir, file), Name: profileStorageInputName(name, p, itemInputs),
+				Ref: profileUploadRef(r.Spec, name), Shared: strings.HasPrefix(name, "shared/"),
 			}
 		}
-		preflightDone := false
-		uploaded := map[string]bool{}
-		err = c.RetryTransient(ctx, func(attempt context.Context, one myce.Client) error {
-			if !preflightDone {
-				operation, input = "preflight", profileInputNames(r, p, itemInputs)
-				if e := one.PreflightFileStore(attempt, r.Spec.StoredInputFiles()); e != nil {
-					return e
-				}
-				preflightDone = true
-			}
-			for name, file := range r.Uploads {
-				if uploaded[name] {
-					continue
-				}
-				ref := profileUploadRef(r.Spec, name)
-				if uploadName != name || transfer == nil {
-					uploadName = name
-					operation, input = "upload", profileStorageInputName(name, p, itemInputs)
-					started = time.Now()
-					shared = strings.HasPrefix(name, "shared/")
-					transfer = &profileImportTransfer{SizeBytes: ref.SizeBytes}
-				}
-				// Each retry rechecks the content hash and durable server offset.
-				attemptWithProgress := myce.WithJobInputUploadProgress(attempt, transfer.observe)
-				if e := one.UploadJobInput(attemptWithProgress, filepath.Join(dir, file), ref); e != nil {
-					return e
-				}
-				uploaded[name] = true
-			}
-			return nil
-		}, func(cause error, delay time.Duration) {
-			fmt.Fprintf(errOut, "run: retrying input storage operation=%s input=%q %s; next attempt in %s; same intent retained\n", operation, redactProfileToken(input, c.Token), myce.ClientErrorCause(cause), delay)
+		progress, err := c.ImportStagedInputs(ctx, r.Spec, inputs, profileInputNames(r, p, itemInputs), func(progress myce.InputImportProgress, cause error, delay time.Duration) {
+			fmt.Fprintf(errOut, "run: retrying input storage operation=%s input=%q %s; next attempt in %s; same intent retained\n", progress.Phase, redactProfileToken(progress.Input, c.Token), myce.ClientErrorCause(cause), delay)
 		})
 		if err != nil {
-			return failProfileImport(out, &r, receiptPath, c.Token, operation, input, started, transfer, shared, err)
+			return failProfileImport(out, &r, receiptPath, c.Token, progress, err)
 		}
+		ctx = myce.WithFileStoreSubmission(ctx, r.Spec)
 		if r.ImportFailure != nil {
 			// An earlier import failure is no longer current. Persist that
 			// before any queue submission can leave an uncertain outcome.
