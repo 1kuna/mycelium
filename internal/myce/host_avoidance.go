@@ -36,7 +36,13 @@ func (q *Queue) avoidHost(j *Job, m *Machine, cause string, measured time.Durati
 			return
 		}
 	}
-	j.HostAvoidance[host] = append(j.HostAvoidance[host], HostAvoidance{Cause: cause, Until: now.Add(span), Duration: span})
+	until := now.Add(span)
+	// The first memory retry already changes the size used by admission.
+	// Record the stop so a repeat starts the cooldown.
+	if cause == memoryPressureCause {
+		until = now
+	}
+	j.HostAvoidance[host] = append(j.HostAvoidance[host], HostAvoidance{Cause: cause, Until: until, Duration: span})
 }
 
 func (q *Queue) hostCooldown(j *Job, m *Machine) *Hold {

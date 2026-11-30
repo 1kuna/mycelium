@@ -661,8 +661,9 @@ func (q *Queue) waitHold(j *Job, scans ...*placementScan) *Hold {
 	}
 	// Yield projections are advice. A queued demand's wait follows the ordinary
 	// admission checks, using current capacity even when no relocation is possible.
-	if h := q.hostRetryStorageWait(j, scans...); h != nil {
-		return h
+	retry := q.hostRetryStorageWait(j, scans...)
+	if retry != nil && retry.Kind != hostAvoidanceHold {
+		return retry
 	}
 	if !dependencyReady(j) {
 		if j.Spec.After != nil && j.Spec.After.Piece == "" {
@@ -710,8 +711,11 @@ func (q *Queue) waitHold(j *Job, scans ...*placementScan) *Hold {
 	if h := q.holdWait(j, scans...); h != nil {
 		return h
 	}
-	if h := q.targetWait(j, scans...); h != nil {
+	if h := q.targetWait(j, scans...); h != nil && (retry == nil || h.Kind == "memory_capacity") {
 		return h
+	}
+	if retry != nil {
+		return retry
 	}
 	machines := map[string]*Machine{}
 	for _, m := range q.planningMachines(scans...) {
