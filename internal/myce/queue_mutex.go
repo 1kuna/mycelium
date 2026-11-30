@@ -8,7 +8,7 @@ import (
 )
 
 // queueMutex keeps observation at the mutex boundary, including direct locks
-// and requestLock sections outside updateRequest. Writer turns are always fair;
+// and requestLock sections outside updateRequest. Writer turns are fair by class;
 // lightweight fixture mutexes can omit telemetry wall-clock reads.
 type queueMutex struct {
 	mu       sync.RWMutex
@@ -57,17 +57,17 @@ func (m *queueMutex) Lock() {
 	if m.traceTurns {
 		pc, _, _, _ = runtime.Caller(1)
 	}
-	m.lock(false, pc)
+	m.lock(writerControl, pc)
 }
 
-func (m *queueMutex) lock(submission bool, pc uintptr) queueTurnWait {
+func (m *queueMutex) lock(class queueWriterClass, pc uintptr) queueTurnWait {
 	m.waiting.Add(1)
 	p, w := m.waitPressure()
 	var started time.Time
 	if m.traceTurns {
 		started = time.Now()
 	}
-	id, first, granted := m.writers.acquire(submission, started)
+	id, first, granted := m.writers.acquire(class, started)
 	trace := m.lockPhysical(started, granted, id, first, pc)
 	m.waiting.Add(-1)
 	if m.control != nil {
@@ -230,18 +230,30 @@ func (m *queueMutex) TryLock() bool {
 	return true
 }
 
-// Writers take turns by class, FIFO within each class. The first queued submit
-// waits for the current writer and at most one control turn, rather than every
-// queued heartbeat. Alternating when both classes are waiting
-// also preserves worker progress during a continuous stream of submissions.
+type queueWriterClass uint8
+
+const (
+	writerControl queueWriterClass = iota
+	writerSubmission
+	writerCheckin
+	queueWriterClasses
+)
+
+// Writers take turns FIFO within each class. A group of already waiting
+// check-ins runs before the next ordinary writer. Once that group starts,
+// newly arriving check-ins wait for the next group if ordinary work is queued.
+// Ordinary turns keep alternating between control and submission when both
+// are waiting, preserving submission progress during continuous worker traffic.
 // Readers retain RWMutex's writer exclusion and concurrent-read behavior.
 type queueWriters struct {
-	mu         sync.Mutex
-	active     bool
-	submission bool
-	turn       uint64
-	owner      atomic.Uint64 // High bits: most recent grant; low bit: active.
-	head, tail [2]*queueWriter
+	mu              sync.Mutex
+	active          bool
+	class           queueWriterClass
+	lastOrdinary    queueWriterClass
+	checkinsThrough *queueWriter // Last waiter in the current check-in group.
+	turn            uint64
+	owner           atomic.Uint64 // High bits: most recent grant; low bit: active.
+	head, tail      [queueWriterClasses]*queueWriter
 }
 
 type queueWriter struct {
@@ -252,11 +264,10 @@ type queueWriter struct {
 	next     *queueWriter
 }
 
-func (w *queueWriters) acquire(submission bool, started time.Time) (turn, first uint64, granted time.Time) {
+func (w *queueWriters) acquire(class queueWriterClass, started time.Time) (turn, first uint64, granted time.Time) {
 	w.mu.Lock()
 	if !w.active {
-		w.active, w.submission = true, submission
-		turn = w.grant()
+		turn = w.grant(class)
 		if !started.IsZero() {
 			granted = time.Now()
 		}
@@ -264,10 +275,6 @@ func (w *queueWriters) acquire(submission bool, started time.Time) (turn, first 
 		return turn, 0, granted
 	}
 	first = w.turn
-	class := 0
-	if submission {
-		class = 1
-	}
 	waiter := &queueWriter{ready: make(chan struct{}), measured: !started.IsZero()}
 	if w.tail[class] == nil {
 		w.head[class] = waiter
@@ -286,12 +293,15 @@ func (w *queueWriters) tryAcquire(tryPhysical func() bool) uint64 {
 	if w.active || !tryPhysical() {
 		return 0
 	}
-	w.active, w.submission = true, false
-	return w.grant()
+	return w.grant(writerControl)
 }
 
 // Called with w.mu. Grant order is the join order for diagnostic owners.
-func (w *queueWriters) grant() uint64 {
+func (w *queueWriters) grant(class queueWriterClass) uint64 {
+	w.active, w.class = true, class
+	if class != writerCheckin {
+		w.lastOrdinary = class
+	}
 	w.turn++
 	w.owner.Store(w.turn<<1 | 1)
 	return w.turn
@@ -300,20 +310,27 @@ func (w *queueWriters) grant() uint64 {
 func (w *queueWriters) release() bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	class := 1
-	if w.submission {
-		class = 0
-	}
+	class := writerSubmission - w.lastOrdinary
 	if w.head[class] == nil {
-		class = 1 - class
+		class = writerSubmission - class
+	}
+	if w.head[writerCheckin] != nil {
+		if w.checkinsThrough == nil && (w.class != writerCheckin || w.head[class] == nil) {
+			w.checkinsThrough = w.tail[writerCheckin]
+		}
+		if w.checkinsThrough != nil {
+			class = writerCheckin
+		}
 	}
 	if next := w.head[class]; next != nil {
 		w.head[class] = next.next
 		if next.next == nil {
 			w.tail[class] = nil
 		}
-		w.submission = class == 1
-		next.turn = w.grant()
+		if next == w.checkinsThrough {
+			w.checkinsThrough = nil
+		}
+		next.turn = w.grant(class)
 		if next.measured {
 			next.granted = time.Now()
 		}
@@ -325,17 +342,22 @@ func (w *queueWriters) release() bool {
 	return false
 }
 
-type submissionMutex struct{ *queueMutex }
-
-func (m submissionMutex) Lock() {
-	pc, _, _, _ := runtime.Caller(1)
-	m.queueMutex.lock(true, pc)
+type classifiedQueueMutex struct {
+	*queueMutex
+	class queueWriterClass
 }
 
-func (m *queueMutex) lockTraced(pc uintptr) queueTurnWait     { return m.lock(false, pc) }
-func (m submissionMutex) lockTraced(pc uintptr) queueTurnWait { return m.queueMutex.lock(true, pc) }
+func (m classifiedQueueMutex) Lock() {
+	pc, _, _, _ := runtime.Caller(1)
+	m.queueMutex.lock(m.class, pc)
+}
 
-type submissionTurnKey struct{}
+func (m *queueMutex) lockTraced(pc uintptr) queueTurnWait { return m.lock(writerControl, pc) }
+func (m classifiedQueueMutex) lockTraced(pc uintptr) queueTurnWait {
+	return m.queueMutex.lock(m.class, pc)
+}
+
+type writerTurnClassKey struct{}
 
 func (m *queueMutex) TryRLock() bool {
 	if !m.mu.TryRLock() {

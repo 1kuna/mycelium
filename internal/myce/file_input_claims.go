@@ -73,7 +73,7 @@ func (q *Queue) claimFileInput(ctx context.Context, s Spec, ref FileRef) (FileIn
 		return out, err
 	}
 	defer q.fileLifecycle.RUnlock()
-	ctx = context.WithValue(ctx, submissionTurnKey{}, true)
+	ctx = context.WithValue(ctx, writerTurnClassKey{}, writerSubmission)
 	for {
 		unlock, err := q.lockUploadRead(ctx)
 		if err != nil {

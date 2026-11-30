@@ -2,6 +2,7 @@ package myce
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -78,32 +79,18 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 	preparedMachine := cloneMachine(&c.Machine)
 	preparedMachine.EphemeralRefusal = c.ephemeralRefusal
 	preparedMachine.FleetProofIssue = c.fleetProofIssue
+	ctx = context.WithValue(ctx, writerTurnClassKey{}, writerCheckin)
 	reply := Reply{OwnerFreeze: true, NativeLaunchProtocol: nativeLaunchProtocol, AttemptProtocol: keyedAttemptProtocol, WorkerDiskBudgetProtocol: workerDiskBudgetProtocol, WorkerDiskHeadroomProtocol: workerDiskHeadroomProtocol, WorkerDiskTrendProtocol: workerDiskTrendProtocol, DeviceHealthProtocol: deviceHealthProtocol, DeviceRecoveryProtocol: deviceRecoveryProtocol, HostMountProgressProtocol: hostMountProgressProtocol, DeviceTelemetryProtocol: deviceTelemetryProtocol, HostProbeProtocol: hostProbeProtocol, ProbeMemoryProtocol: probeMemoryProtocol, HostMemorySampleProtocol: hostMemorySampleProtocol, UnifiedMemoryProtocol: unifiedMemoryProtocol, HostCollectionProtocol: hostCollectionProtocol, HostHygieneProtocol: hostHygieneProtocol, HostForeignProtocol: hostForeignProtocol, ToolInventoryProtocol: toolInventoryProtocol, CheckpointExpiryProtocol: checkpointExpiryProtocol, FileCheckpoints: q.fileCheckpoints, CheckpointRoot: q.root}
 	q.kickCheckpointShards()
 	reports := c.Attempts
 	progresses := make([]attemptProgress, len(reports))
-	if len(reports) != 0 {
-		// Take one consistent snapshot for the whole worker report. A writer
-		// turn per attempt can interleave with a separate durable commit each
-		// time and make an otherwise short check-in wait through the backlog.
-		unlock := requestLock(ctx, &q.mu)
+	if q.mayReadLegacyCheckpoint(reports) {
+		// Only NAS recovery needs a separate snapshot before reading files.
+		// File-backed progress is resolved in the check-in transaction itself.
+		unlock := requestLock(ctx, classifiedQueueMutex{&q.mu, writerCheckin})
 		for i := range reports {
 			report, progress := &reports[i], &progresses[i]
-			if j := q.s.Jobs[report.ID]; j != nil && j.FileTransport {
-				report.Progress = 0
-				if save, ok := j.FileCheckpoints[report.Attempt]; ok {
-					report.Progress = save.Generation
-				}
-				if save, ok := j.FileCheckpoints[j.Attempt]; ok {
-					progress.durable = save.Generation
-				}
-				if j.Spec.localFiles() && j.ResumeFiles != nil {
-					progress.durable = max(progress.durable, j.ResumeFiles.Generation)
-					if j.Attempt == report.Attempt {
-						report.Progress = max(report.Progress, j.ResumeFiles.Generation)
-					}
-				}
-			} else if j != nil && (j.State == "queued" || j.State == "running" || j.State == "stopping") && j.Spec.Resumable && j.Attempt != report.Attempt && !knownBelowCheckpointFloor(j, report.Progress) {
+			if j := q.s.Jobs[report.ID]; j != nil && !j.FileTransport && (j.State == "queued" || j.State == "running" || j.State == "stopping") && j.Spec.Resumable && j.Attempt != report.Attempt && !knownBelowCheckpointFloor(j, report.Progress) {
 				// Only a known recoverable execution can open a resume decision.
 				// Ordinary or already rejected stale heartbeats do no share I/O.
 				for _, copy := range j.Copies {
@@ -134,7 +121,9 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 	}
 	var releaseStops []AttemptDirective
 	var shadow shadowObservation
-	err = q.updateRequest(ctx, func() error {
+	var controlReply []byte
+	var controlReplyErr error
+	err = q.updateTransaction(ctx, func() error {
 		body := q.startBodyPhase("checkin_inventory")
 		defer body.finish()
 		if err := ctx.Err(); err != nil {
@@ -589,7 +578,17 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 		}
 		q.settleMaintenance()
 		return nil
-	}, nil)
+	}, nil, false, func() {
+		if q.sharedWriter != nil || len(reply.EnvironmentPlan) != 0 || len(reply.ModelPlan) != 0 ||
+			slices.ContainsFunc(reply.Attempts, func(d AttemptDirective) bool { return d.Job != nil }) {
+			return
+		}
+		// A standalone reply with only control needs no file-store access.
+		// Detach any pointers into queue state before releasing this turn.
+		reply.Attempts = append(reply.Attempts, releaseStops...)
+		releaseStops = nil
+		controlReply, controlReplyErr = json.Marshal(reply)
+	})
 	if err == nil && shadow.report != nil {
 		q.memoryShadow.observe(shadow)
 	}
@@ -603,8 +602,39 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 		}
 	}
 	if err == nil {
-		reply.Attempts = append(reply.Attempts, releaseStops...)
-		err = q.hydrateReply(&reply, ctx)
+		switch {
+		case controlReplyErr != nil:
+			err = controlReplyErr
+		case controlReply != nil:
+			var owned Reply
+			if err = json.Unmarshal(controlReply, &owned); err == nil {
+				reply = owned
+			}
+		default:
+			reply.Attempts = append(reply.Attempts, releaseStops...)
+			err = q.hydrateReply(&reply, ctx)
+		}
 	}
 	return reply, err
+}
+
+// The immutable job shape answers whether a NAS snapshot can be needed.
+// Checkpoint generations and attempt custody are read from live state when
+// reconciling. Unknown jobs or a queue without a publication take the normal
+// recovery snapshot.
+func (q *Queue) mayReadLegacyCheckpoint(reports []AttemptReport) bool {
+	if len(reports) == 0 {
+		return false
+	}
+	index := q.publishedReads.Load()
+	if index == nil || index.capture == nil || index.capture.generation == nil {
+		return true
+	}
+	for _, report := range reports {
+		j, err := index.capture.generation.job(context.Background(), report.ID)
+		if err != nil || j == nil || j.Spec.Resumable && !j.FileTransport {
+			return true
+		}
+	}
+	return false
 }

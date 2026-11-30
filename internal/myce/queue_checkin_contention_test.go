@@ -1,6 +1,7 @@
 package myce
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"net/http/httptest"
@@ -15,15 +16,7 @@ import (
 )
 
 func TestCheckinWALSyncContention(t *testing.T) {
-	const child = "MYCE_TEST_CHECKIN_WAL_SYNC"
-	if os.Getenv(child) != "1" {
-		cmd := exec.Command(os.Args[0], "-test.run=^TestCheckinWALSyncContention$", "-test.v", "-test.timeout=30s")
-		cmd.Env = append(os.Environ(), child+"=1", "GORACE=atexit_sleep_ms=0")
-		out, err := cmd.CombinedOutput()
-		if err != nil {
-			t.Fatalf("WAL sync child: %v\n%s", err, out)
-		}
-		t.Logf("%s", out)
+	if !checkinWALSyncChild(t) {
 		return
 	}
 
@@ -188,5 +181,180 @@ func TestCheckinWALSyncContention(t *testing.T) {
 	t.Logf("check-ins=%v p99=%s FULL WAL syncs=%d concurrent device writes=%d MiB", durations, p99, syncs.Load(), written)
 	if written == 0 || syncs.Load() < 3 || p99 >= 2*time.Second {
 		t.Fatal("check-in burst missed the under-2s p99 with concurrent durable write load")
+	}
+}
+
+// A mixed writer backlog with retained jobs, claims and live work. An
+// in-flight FULL commit cannot be preempted, but later heartbeats should
+// advance ahead of queued ordinary work. Measure every lock acquisition
+// through the HTTP handler, including work after the durable commit.
+func TestCheckinWALSyncBacklog(t *testing.T) {
+	if !checkinWALSyncChild(t) {
+		return
+	}
+	firstSync, releaseSync := make(chan struct{}), make(chan struct{})
+	release := sync.OnceFunc(func() { close(releaseSync) })
+	var armed atomic.Bool
+	var syncs atomic.Int64
+	installQueueRootSyncHook(t, func(syncFile func() int32) int32 {
+		if armed.Load() {
+			if syncs.Add(1) == 1 {
+				close(firstSync)
+				<-releaseSync
+			}
+			// Model ~250ms contending writer turns (r6.68 p95 241ms),
+			// with the delay at the real durable write boundary.
+			time.Sleep(250 * time.Millisecond)
+		}
+		return syncFile()
+	})
+	q, workers := productionCheckinFixture(t)
+	defer release()
+	attempts := make([]Execution, 0, 10200)
+	if err := q.update(func() error {
+		seedRetainedInputClaims(q, 11112)
+		for id, j := range q.s.Jobs {
+			if !terminal(j.State) {
+				continue
+			}
+			// The worker sweeps only its own folders. Include released failed
+			// executions whose dependencies still need a custody check.
+			if j.Machine == workers[0].ID {
+				j = q.touchJob(id)
+				j.State = "failed"
+				q.touchSubmission(submissionDigest(j.Spec.Project, j.Spec.SubmissionKey)).Job = j
+				attempts = append(attempts, Execution{ID: id, Attempt: j.Attempt})
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	drainAdmissionWait(t, q)
+	asynchronousAdmissionWait(t, q)
+
+	type checkinTiming struct{ duration, wait time.Duration }
+	checkinTimings := make(chan checkinTiming, len(workers))
+	const writers, observations = 8, 2
+	batchHolds := make(chan time.Duration, observations)
+	q.observeRequest = func(route string, duration, wait, hold, _ time.Duration) {
+		switch route {
+		case "POST /api/workers/checkin":
+			checkinTimings <- checkinTiming{duration, wait}
+		case "POST /api/workers/attempt-files/batch":
+			batchHolds <- hold
+		}
+	}
+	h := API{Queue: q, Token: "test"}.Handler()
+	post := func(path string, data []byte) error {
+		r := httptest.NewRequest("POST", path, bytes.NewReader(data)).WithContext(t.Context())
+		r.Header.Set("Authorization", "Bearer test")
+		r.Header.Set("X-Myce-Start-Gate", startGateProtocol)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if w.Code != 200 {
+			return fmt.Errorf("%s: status %d: %s", path, w.Code, w.Body)
+		}
+		return nil
+	}
+	marshal := func(value any) []byte {
+		data, err := json.Marshal(value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return data
+	}
+	batch := marshal(AttemptFilesBatchRequest{Machine: workers[0].ID, Attempts: attempts})
+	checkins := make([][]byte, len(workers))
+	for i, m := range workers {
+		checkins[i] = marshal(backlogCheckin(i, m))
+	}
+
+	results := make(chan error, 1+writers+observations+len(workers))
+	write := func() {
+		results <- q.update(func() error { q.s.Front++; return nil })
+	}
+	clock := q.clock.(*fakeClock)
+	clock.Advance(time.Second)
+	armed.Store(true)
+	go write()
+	awaitQueueWrite(t, firstSync)
+	for range writers {
+		go write()
+	}
+	for range observations {
+		go func() { results <- post("/api/workers/attempt-files/batch", batch) }()
+	}
+	awaitContendingWriters(t, q, writers+observations)
+	for _, body := range checkins {
+		go func() { results <- post("/api/workers/checkin", body) }()
+	}
+	awaitContendingWriters(t, q, writers+observations+len(workers))
+	release()
+	for range cap(results) {
+		if err := awaitQueueWrite(t, results); err != nil {
+			t.Error(err)
+		}
+	}
+	armed.Store(false)
+	drainAdmissionWait(t, q)
+	var maxWait, maxDuration, maxBatchHold time.Duration
+	for range workers {
+		timing := awaitQueueWrite(t, checkinTimings)
+		maxWait, maxDuration = max(maxWait, timing.wait), max(maxDuration, timing.duration)
+	}
+	for range observations {
+		maxBatchHold = max(maxBatchHold, awaitQueueWrite(t, batchHolds))
+	}
+	t.Logf("%d retained jobs, %d folders per batch, %d check-ins, %d FULL WAL syncs, max check-in wait %s, max request duration %s, max batch hold %s",
+		10200, len(attempts), len(workers), syncs.Load(), maxWait, maxDuration, maxBatchHold)
+	if got, want := syncs.Load(), int64(1+writers+len(workers)); got < want {
+		t.Errorf("exercised %d WAL syncs, want at least %d", got, want)
+	}
+	if maxWait >= 2*time.Second {
+		t.Errorf("check-in wait %s reached the 2s target", maxWait)
+	}
+	if maxBatchHold >= 250*time.Millisecond {
+		t.Errorf("attempt-files batch held the mutex for %s, want under 250ms", maxBatchHold)
+	}
+	var saved state
+	if err := json.Unmarshal(durableQueueRecord(t, q.db, "state"), &saved); err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range workers {
+		if contact := saved.ContactEvidence[m.ID]; contact.Session != m.Session || !contact.Seen.Equal(clock.Now()) {
+			t.Fatalf("accepted worker contact missing from SQLite: %+v", contact)
+		}
+	}
+}
+
+func checkinWALSyncChild(t *testing.T) bool {
+	t.Helper()
+	const child = "MYCE_TEST_CHECKIN_WAL_SYNC"
+	if os.Getenv(child) == t.Name() {
+		return true
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^"+t.Name()+"$", "-test.v", "-test.timeout=60s")
+	cmd.Env = append(os.Environ(), child+"="+t.Name(), "GORACE=atexit_sleep_ms=0")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("WAL sync child: %v\n%s", err, out)
+	}
+	t.Logf("%s", out)
+	return false
+}
+
+func awaitContendingWriters(t *testing.T, q *Queue, want int) {
+	t.Helper()
+	timeout := time.NewTimer(5 * time.Second)
+	defer timeout.Stop()
+	ticker := time.NewTicker(time.Millisecond)
+	defer ticker.Stop()
+	for got := q.mu.progress().Waiting; got < int64(want); got = q.mu.progress().Waiting {
+		select {
+		case <-timeout.C:
+			t.Fatalf("%d queued lock acquisitions, want %d", got, want)
+		case <-ticker.C:
+		}
 	}
 }
