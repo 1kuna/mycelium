@@ -157,8 +157,9 @@ func TestAttemptHistoryQueueStopWithoutResult(t *testing.T) {
 				live := q.touchJob(first.ID)
 				if tc.path == "priority-preemption" {
 					q.stopBatchFor(live, &Job{ID: "demand", Spec: spec("production")})
-				} else if strings.HasPrefix(tc.reason, "making room for ") {
-					q.stopForDemand(live, movePreemption, "production", "making room for production job")
+				} else if tc.path == "stop-expiry" {
+					// An older persisted stop can lack exact move provenance.
+					q.beginStop(live, tc.reason, legacyMoveControlWindow)
 				} else {
 					q.stop(live, tc.reason)
 				}
