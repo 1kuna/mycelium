@@ -60,7 +60,7 @@ func TestHostStatusQuarantinedDeviceIsDegradedNotStale(t *testing.T) {
 	if json.Unmarshal(out.Bytes(), &status) != nil || status.State != "degraded" || len(status.Workers) != 1 || !status.Workers[0].Fresh {
 		t.Fatalf("fixture is not a fresh degraded worker: %s %v", out.String(), err)
 	}
-	if err == nil || exitCode(err) != hostDegradedExit || strings.Contains(err.Error(), "stale") {
+	if err == nil || exitCode(err) != 3 || strings.Contains(err.Error(), "stale") {
 		t.Fatalf("degraded host reported as missing/stale evidence: exit %d %v", exitCode(err), err)
 	}
 	for _, want := range []string{"machine fresh", "device 0", "device_fault_xe", "myce device clear-quarantine --state-dir DIR --device 0"} {
