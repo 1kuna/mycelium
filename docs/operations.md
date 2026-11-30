@@ -557,6 +557,8 @@ The single SQLite queue stays authoritative until stage 3 of the
 - **Completion notifications stopped:** run `myce wait --observer-status`.
   Rerun the original `myce run` with the same key to recover the shared
   observer registration. Use `myce wait JOB_ID` for an immediate foreground wait.
+  Its stdout contains terminal job states by default. `--json` streams
+  queue observations, and `myce status JOB_ID --history` shows retained detail.
 - **Fleet upgrade stopped:** [failure codes and repairs](reference/fleet-upgrades.md#failure-codes-and-repairs),
   then [rerun](#rolling-fleet-upgrades).
 - **Queue check-ins slow under disk load:** keep the queue database on its own

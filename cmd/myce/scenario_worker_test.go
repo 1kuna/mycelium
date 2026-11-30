@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -124,23 +125,50 @@ else:
 			t.Fatal(err)
 		}
 	}
-	if err = client.Call(ctx, http.MethodPost, "/api/workers/"+first.Machine+"/leave", map[string]bool{"now": false}, nil); err != nil {
+	dependent := scenario.Spec{Name: "pending", Project: "scenarios",
+		After: &scenario.PieceDependency{Job: receipt.ID, Outputs: map[string]string{"upstream.txt": "result.txt"}}}
+	dependent.Run.Command = []string{"true"}
+	source, err := json.Marshal(dependent)
+	if err != nil {
 		t.Fatal(err)
 	}
-	var revision uint64
-	for {
-		reply, err := client.WaitBatch(ctx, []string{receipt.ID}, map[string]uint64{receipt.ID: revision}, 5)
-		if err != nil || len(reply.Jobs) != 1 {
-			t.Fatal("wait did not return the job", err)
+	specPath := filepath.Join(root, "pending.json")
+	if err := os.WriteFile(specPath, source, 0600); err != nil {
+		t.Fatal(err)
+	}
+	sent, err := runCLI(client.URL, "submit", specPath)
+	if err != nil {
+		t.Fatalf("submit: %v\n%s", err, sent)
+	}
+	pending := strings.TrimSpace(string(sent))
+	if pending == "" {
+		t.Fatal("submit omitted job identity")
+	}
+	for _, control := range []struct {
+		args  []string
+		state string
+	}{
+		{[]string{"pause", pending, "--reason", "scenario hold"}, "paused"},
+		{[]string{"resume", pending}, "queued"},
+		{[]string{"cancel", pending, "--wait"}, "cancelled"},
+	} {
+		if out, err := runCLI(client.URL, control.args...); err != nil {
+			t.Fatalf("%s: %v\n%s", control.args[0], err, out)
 		}
-		state := reply.Jobs[0]
-		if state.State == "succeeded" {
-			break
+		job, err := client.GetJobForStatus(ctx, pending)
+		if err != nil || job.State != control.state {
+			t.Fatalf("%s: expected %s, got %+v (%v)", control.args[0], control.state, job, err)
 		}
-		if state.State == "failed" || state.State == "cancelled" {
-			t.Fatalf("moved command ended in %s", state.State)
-		}
-		revision = state.Revision
+	}
+	if data, err := runCLI(client.URL, "wait", receipt.ID, "--timeout", "100ms"); exitStatus(err) != 3 || !strings.Contains(string(data), "jobs continue") {
+		t.Fatalf("wait should time out without cancelling the job: %v\n%s", err, data)
+	}
+	if data, err := runCLI(client.URL, "leave", "--name", first.Machine); err != nil {
+		t.Fatalf("leave: %v\n%s", err, data)
+	}
+	if data, err := runCLI(client.URL, "wait", receipt.ID[:8], receipt.ID); err != nil ||
+		strings.Count(string(data), receipt.ID+" succeeded\n") != 1 {
+		t.Fatalf("wait should report the moved job once: %v\n%s", err, data)
 	}
 	var finished scenario.Job
 	if err = client.Call(ctx, http.MethodGet, "/api/jobs/"+receipt.ID, nil, &finished); err != nil {
@@ -202,4 +230,12 @@ else:
 	if _, err = os.Stat(filepath.Join(rejected, "result.txt")); !os.IsNotExist(err) {
 		t.Fatal("client installed a corrupt result", err)
 	}
+}
+
+func exitStatus(err error) int {
+	var status *exec.ExitError
+	if errors.As(err, &status) {
+		return status.ExitCode()
+	}
+	return 0
 }

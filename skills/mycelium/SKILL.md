@@ -130,7 +130,9 @@ has the rest. Checkpoints hold job progress only, not results or caches.
 
 `myce run --entry NAME --wait` streams logs and returns the command's exit
 code. `myce wait JOB_A JOB_B` follows up to 256 jobs. Ctrl-C or `--timeout`
-stops watching; the jobs keep running. For long work, submit without
+stops watching while the jobs keep running. `wait --json` prints queue
+observations. Use `myce status JOB_ID --history` for detailed evidence.
+For long work, submit without
 waiting: in a T3 thread the job [wakes you](t3-binding.md) when it ends.
 If wake delivery stops, rerun the original submission with the same key.
 [Waiting](references/waiting.md#wait) covers stalled calls, observers and

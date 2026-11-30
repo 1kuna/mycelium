@@ -57,7 +57,7 @@ func TestCompactStatusIsSmallAndKeepsWhatMatters(t *testing.T) {
 		s.Jobs = append(s.Jobs, &myce.Job{ID: fmt.Sprintf("pause%03d-full-id", i), State: "paused", Pause: &myce.JobPause{Reason: reason}, Spec: myce.Spec{Name: "vod", Project: project, Class: "experiment"}})
 	}
 	var out bytes.Buffer
-	_ = writeStatusLines(&out, myce.NewCompactStatus(s).Lines(false))
+	out.WriteString(strings.Join(myce.NewCompactStatus(s).Lines(false), "\n") + "\n")
 	text := out.String()
 	if out.Len() > 4096 {
 		t.Fatalf("default status is %d bytes:\n%s", out.Len(), text)
@@ -118,7 +118,7 @@ func TestCompactStatusIsSmallAndKeepsWhatMatters(t *testing.T) {
 		t.Fatalf("compact JSON (%d bytes): %s", len(data), data)
 	}
 	out.Reset()
-	_ = writeStatusLines(&out, myce.NewCompactStatus(s).Lines(true))
+	out.WriteString(strings.Join(myce.NewCompactStatus(s).Lines(true), "\n") + "\n")
 	if !strings.Contains(out.String(), "run00000-full-id train") {
 		t.Fatal("--full lost full job IDs")
 	}

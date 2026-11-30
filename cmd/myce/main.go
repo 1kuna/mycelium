@@ -237,10 +237,16 @@ func runWithJoiningDiscovery(args []string, probe myce.MachineProbe, joiningDisc
 	if args[0] == "service" {
 		return serviceCommand(args[1:])
 	}
-	if args[0] == "status" {
+
+	switch args[0] {
+	case "status", "pause", "resume", "wait", "submit", "cancel":
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
-		return statusCommand(ctx, args[1:], os.Stdout, os.Stderr)
+		if args[0] == "wait" {
+			return waitCommand(ctx, args[1:], os.Stdout, os.Stderr)
+		}
+		_, err := queueCLI(os.Stdout, os.Stderr, args[0] == "status").Dispatch(ctx, args[0], args[1:])
+		return err
 	}
 	if args[0] == "run" {
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -255,22 +261,13 @@ func runWithJoiningDiscovery(args []string, probe myce.MachineProbe, joiningDisc
 		defer stop()
 		return resultCommand(ctx, args[1:], os.Stderr)
 	}
-	if args[0] == "pause" || args[0] == "resume" {
-		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-		defer stop()
-		return pauseCommand(ctx, args[0], args[1:], os.Stdout)
-	}
+
 	if args[0] == "job" {
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
 		return jobCommand(ctx, args[1:], os.Stdout)
 	}
-	if args[0] == "wait" {
-		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-		defer stop()
 
-		return waitCommand(ctx, args[1:], os.Stdout, os.Stderr)
-	}
 	if args[0] == "model" {
 		return modelCommand(args[1:])
 	}
@@ -280,7 +277,7 @@ func runWithJoiningDiscovery(args []string, probe myce.MachineProbe, joiningDisc
 		return sharedQueueMigrationCommand(ctx, args[1], args[2:], os.Stdout)
 	}
 	switch args[0] {
-	case "dev", "queue", "join", "submit", "usage", "efficiency", "cancel", "leave", "ledger", "logs":
+	case "dev", "queue", "join", "usage", "efficiency", "leave", "ledger", "logs":
 	default:
 		return &exitError{2, fmt.Errorf("unknown command %q\n%s", args[0], usage)}
 	}
@@ -290,21 +287,13 @@ func runWithJoiningDiscovery(args []string, probe myce.MachineProbe, joiningDisc
 	since := f.String("since", "7d", "usage lookback, up to 90d")
 	by := f.String("by", "project", "usage grouping: project or machine")
 	var clientConfig string
-	var projectFlag, cancelKey string
-	var cancelWait bool
-	var cancelTimeout time.Duration
-	if args[0] == "cancel" {
-		f.StringVar(&projectFlag, "project", "", "project owning the submission key")
-		f.StringVar(&cancelKey, "key", "", "submission key to cancel (requires --project, no job ID)")
-		f.DurationVar(&cancelTimeout, "timeout", 0, "maximum time for cancel --wait (e.g. 30s)")
-		f.BoolVar(&cancelWait, "wait", false, "wait until release is confirmed (exit 0); otherwise exit 75 while unconfirmed")
-	}
+	var projectFlag string
 	if args[0] == "efficiency" {
 		f.StringVar(&projectFlag, "project", "", "show only this project's waits, steering cost and advice")
 	}
 	// Consumer commands resolve the installed authority; the consumer skill forbids
 	// exporting MYCE_TOKEN, so no read may require it.
-	installedClient := slices.Contains([]string{"logs", "ledger", "cancel", "submit", "efficiency", "usage", "leave"}, args[0])
+	installedClient := slices.Contains([]string{"logs", "ledger", "efficiency", "usage", "leave"}, args[0])
 	if installedClient {
 		f.StringVar(&clientConfig, "config", "", "installed config (default: installed worker, then queue)")
 	}
@@ -343,7 +332,6 @@ func runWithJoiningDiscovery(args []string, probe myce.MachineProbe, joiningDisc
 	fileStoreLimit := f.Int64("file-store-bytes", 100<<30, "authoritative files plus upload reservations limit")
 	fileCache := f.String("file-cache", "", "local reproducible file cache folder")
 	fileCacheLimit := f.Int64("file-cache-bytes", 0, "local file/shared-input cache bytes each (0: automatic from disk headroom)")
-	filesFrom := f.String("files-from", "", "upload explicitly mapped inputs from this local folder")
 	checkpoint := f.String("checkpoints", "./checkpoints", "queue NAS checkpoint root")
 	workerCheckpoint := f.String("checkpoint-root", env("MYCE_CHECKPOINT_ROOT", ""), "worker-local NAS root (may differ from queue mount path)")
 	extensionRoot := f.String("extension-root", "", "local extension library/cache (opt in)")
@@ -428,7 +416,7 @@ func runWithJoiningDiscovery(args []string, probe myce.MachineProbe, joiningDisc
 	f = runtimeFlags(f)
 	parse := f.Parse
 	switch args[0] {
-	case "logs", "ledger", "submit", "cancel":
+	case "logs", "ledger":
 		parse = func(args []string) error { return parseJobFlags(f, args) }
 	}
 	if err := parse(args[1:]); err != nil {
@@ -974,32 +962,6 @@ func runWithJoiningDiscovery(args []string, probe myce.MachineProbe, joiningDisc
 			return w.Run(leave)
 		}
 		return w.Run(ctx)
-	case "submit":
-		if f.NArg() != 1 {
-			return errors.New("usage: myce submit job.yaml")
-		}
-		s, err := readJobSpec(f.Arg(0))
-		if err != nil {
-			return err
-		}
-		if *filesFrom != "" {
-			if err := uploadJobInputs(ctx, client, &s, *filesFrom); err != nil {
-				return err
-			}
-		}
-		for _, advice := range myce.PlacementAdvisories(s, s.RequirementReasons) {
-			fmt.Fprintln(os.Stderr, "placement advisory: "+advice)
-		}
-		j, err := client.Submit(ctx, s)
-		if err != nil {
-			return err
-		}
-		fmt.Fprintln(os.Stderr, myce.DeadlineGuidanceText(j))
-		for _, warning := range myce.CheckpointInputAdvisories(j) {
-			fmt.Fprintln(os.Stderr, "checkpoint input advisory: "+warning)
-		}
-		fmt.Println(j.ID)
-		return nil
 	case "usage":
 		duration, e := usageDuration(*since)
 		if e != nil {
@@ -1036,36 +998,6 @@ func runWithJoiningDiscovery(args []string, probe myce.MachineProbe, joiningDisc
 			fmt.Println(line)
 		}
 		return nil
-	case "cancel":
-		const usage = "usage: myce cancel (<id> | --project PROJECT --key KEY) [--wait [--timeout DURATION]]"
-		explicitTimeout := false
-		f.Visit(func(option *flag.Flag) {
-			explicitTimeout = explicitTimeout || option.Name == "timeout"
-		})
-		if explicitTimeout && (!cancelWait || cancelTimeout <= 0) {
-			return &exitError{2, errors.New("--timeout requires --wait and a positive duration")}
-		}
-		var send func(context.Context) (myce.Cancellation, error)
-		if projectFlag != "" || cancelKey != "" {
-			if projectFlag == "" || cancelKey == "" || f.NArg() != 0 {
-				return &exitError{2, errors.New(usage)}
-			}
-			send = func(ctx context.Context) (myce.Cancellation, error) {
-				return client.CancelSubmission(ctx, projectFlag, cancelKey)
-			}
-		} else {
-			if f.NArg() != 1 {
-				return &exitError{2, errors.New(usage)}
-			}
-			send = func(ctx context.Context) (myce.Cancellation, error) { return client.Cancel(ctx, f.Arg(0)) }
-		}
-		if cancelTimeout > 0 {
-			waitCtx, stop := context.WithTimeout(ctx, cancelTimeout)
-			defer stop()
-			ctx = waitCtx
-		}
-		ack, err := cancelAndConfirm(ctx, client, send, cancelWait, waitPause)
-		return printCancelAck(os.Stdout, ack, err)
 	case "leave":
 		s, err := status(ctx, client)
 		if err != nil {
