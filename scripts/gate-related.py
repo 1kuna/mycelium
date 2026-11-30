@@ -28,6 +28,8 @@ SUPPLEMENTAL_CONSUMERS['internal/myce/memory_stop_worker.go'] = ('memory_stop_te
 
 SUPPLEMENTAL_CONSUMERS['internal/myce/memory_learning.go'] = ('storage_envelope_test.go',)
 
+SUPPLEMENTAL_CONSUMERS['internal/myce/checkpoint_store_read.go'] = ('checkpoint_files_test.go',)
+
 # Compatibility guidance is exercised through the existing shared hold fixtures.
 SUPPLEMENTAL_CONSUMERS['internal/myce/compatibility_hold.go'] = ('job_hold_test.go',)
 SUPPLEMENTAL_CONSUMERS['internal/myce/host_obligations.go'] = ('host_backfill_test.go',)
