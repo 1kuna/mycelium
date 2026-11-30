@@ -143,6 +143,8 @@ covers observers, stalled queue calls and ETAs.
 with a reason and a next action. Read it once and follow
 `hold.target_limit.next` when present, otherwise `hold.next` or
 `finding.action`. `--json` gives every field; a missing field is unknown.
+Machine status under `memory_shadow` shows projected room. Its `lent`
+flag identifies a growth reserve used in that projection.
 
 - Keep the job and its key through every wait. A new submission only
   duplicates the work.

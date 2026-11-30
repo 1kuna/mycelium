@@ -8,8 +8,9 @@
   {"case":"unified space does not predict throughput","at":6,"capacity":96,"free":70,"attempts":[{"expected":24,"used":21,"peak":21}],"slack":67,"reach":91,"request":24,"fits":true},
   {"case":"card attribution unavailable","at":7,"pool":"card/0","capacity":24,"free":16,"attempts":[{"expected":24}]},
   {"case":"typed holder uncontained","at":8,"capacity":96,"free":12.6,"attempts":[{"expected":16,"used":0.8,"peak":4}],"slack":-2.6,"reach":13.4,"request":9.76},
-  {"case":"typed holder after containment qualification","at":9,"capacity":96,"free":12.6,"attempts":[{"expected":16,"used":0.8,"peak":4,"lent":true}],"slack":9.4,"reach":13.4,"request":9.76},
+  {"case":"audit upper bound after containment qualification","at":9,"capacity":96,"free":12.6,"attempts":[{"expected":16,"used":0.8,"peak":4,"lent":true}],"slack":9.4,"reach":13.4,"request":9.76},
   {"case":"head's window leaves room for short work","at":10,"capacity":96,"free":40.6,"attempts":[{"expected":20,"used":20,"peak":20,"ends":15},{"expected":35,"used":35,"peak":35,"ends":20}],"slack":40.6,"reach":95.6,"head":90,"HeadStart":20,"SmallJob":4,"SmallDuration":6},
   {"case":"restart sample incomplete","at":11,"capacity":96,"free":45,"attempts":[{"expected":25}]},
-  {"case":"restart sample complete","at":12,"capacity":96,"free":45,"attempts":[{"expected":25,"used":20,"peak":23}],"slack":40,"reach":65,"request":20,"fits":true}
+  {"case":"restart sample complete","at":12,"capacity":96,"free":45,"attempts":[{"expected":25,"used":20,"peak":23}],"slack":40,"reach":65,"request":20,"fits":true},
+  {"case":"audit holder sized by its clean peak","at":13,"capacity":96,"free":12.6,"attempts":[{"expected":4,"used":0.8,"peak":4}],"slack":9.4,"reach":13.4,"request":9.76}
 ]
