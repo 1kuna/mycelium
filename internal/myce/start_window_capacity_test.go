@@ -210,7 +210,7 @@ func TestStartWindowCapacityRecoveryStillBoundsStuckStart(t *testing.T) {
 			m.HostMemoryMeasured, m.HostAvailableMemoryGB = true, 1
 			check(t, q, m, nil)
 			s := spec("production")
-			s.StartWindow, s.Needs.HostMemoryGB = "600s", 4
+			s.StartWindow, s.Needs.MinHostMemoryGB = "600s", 4
 			j := submit(t, q, s)
 			clock.Advance(30 * time.Minute)
 			if got := job(t, q, j.ID); got.State != "queued" || !strings.Contains(got.Reason, "paused for capacity") {

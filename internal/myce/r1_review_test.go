@@ -27,7 +27,7 @@ func TestR1HostReleaseSkipsUnneededDimensions(t *testing.T) {
 					q.refreshHostMemory()
 				} else {
 					s := spec("experiment")
-					s.Needs.HostMemoryGB = minimumHostMemoryGB
+					s.Needs.MinHostMemoryGB = minimumHostMemoryGB
 					s.AllowedMachines = []string{a.ID}
 					low = submit(t, q, s)
 					if run := check(t, q, a, nil).Job; run == nil || run.ID != low.ID {
@@ -35,14 +35,14 @@ func TestR1HostReleaseSkipsUnneededDimensions(t *testing.T) {
 					}
 				}
 				s := spec("deadline")
-				s.Needs.HostMemoryGB = 6
+				s.Needs.MinHostMemoryGB = 6
 				s.AllowedMachines = []string{b.ID}
 				ram := submit(t, q, s)
 				if run := check(t, q, b, nil).Job; run == nil || run.ID != ram.ID {
 					t.Fatal("missing RAM victim")
 				}
 				s = spec("production")
-				s.Needs.HostMemoryGB = 8
+				s.Needs.MinHostMemoryGB = 8
 				s.AllowedMachines = []string{c.ID}
 				submit(t, q, s)
 				if job(t, q, ram.ID).State != "stopping" {

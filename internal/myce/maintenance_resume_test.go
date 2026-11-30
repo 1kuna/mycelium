@@ -16,10 +16,10 @@ func TestMaintenanceResumeKeepsItsPlace(t *testing.T) {
 	m := backfillMachine("node", 64)
 	machineCheck(t, q, m)
 
+	cuda := Platform{Required: []string{"cuda"}}
 	long := spec("experiment")
 	long.Project, long.Name = "long-project", "long-run"
-	long.Needs.Platform = Platform{Required: []string{"cuda"}}
-	long.Needs.MemoryGB, long.Needs.HostMemoryGB = 1, 40
+	long.Needs = ResourceNeeds{Platform: cuda, MinDeviceMemoryGB: 1, MinHostMemoryGB: 40}
 	run := submit(t, q, long)
 	first := assignedJob(machineCheck(t, q, m))
 	if first == nil || first.ID != run.ID {
@@ -51,8 +51,7 @@ func TestMaintenanceResumeKeepsItsPlace(t *testing.T) {
 	clock.Advance(time.Minute)
 	holder := spec("deadline")
 	holder.Name, holder.Project, holder.WallTime = "holder", "deadline-project", "1h"
-	holder.Needs.Platform = Platform{Required: []string{"cuda"}}
-	holder.Needs.MemoryGB, holder.Needs.HostMemoryGB = 1, 32
+	holder.Needs = ResourceNeeds{Platform: cuda, MinDeviceMemoryGB: 1, MinHostMemoryGB: 32}
 	submit(t, q, holder)
 	if _, err := q.ChangeHostMaintenance(hostID(q.s.Machines[m.ID]), HostMaintenanceRequest{Action: "resume"}); err != nil {
 		t.Fatal(err)
@@ -69,12 +68,12 @@ func TestMaintenanceResumeKeepsItsPlace(t *testing.T) {
 	// The project's accelerator job shares the resume's fair-turn family, where
 	// the fresh project has the better turn.
 	clock.Advance(time.Minute)
-	small := cpuSpec(1, 16)
+	small := cpuSpec(1, 0)
 	small.Name, small.Project = "small", "small-project"
+	small.Needs.MinHostMemoryGB = 16
 	smallGPU := spec("experiment")
 	smallGPU.Name, smallGPU.Project = "small-gpu", "small-project"
-	smallGPU.Needs.Platform = Platform{Required: []string{"cuda"}}
-	smallGPU.Needs.MemoryGB, smallGPU.Needs.HostMemoryGB = 1, 16
+	smallGPU.Needs = ResourceNeeds{Platform: cuda, MinDeviceMemoryGB: 1, MinHostMemoryGB: 16}
 	smalls := []*Job{submit(t, q, small), submit(t, q, small), submit(t, q, smallGPU)}
 	if got := assignedJob(machineCheck(t, q, m, held)); got != nil {
 		t.Fatal("later small work took the room the maintenance resume needs", got.Spec.Name)
@@ -117,8 +116,7 @@ func TestMaintenanceResumeKeepsItsPlace(t *testing.T) {
 	// Production still preempts the resumed run.
 	prod := spec("production")
 	prod.Name, prod.Project = "prod", "prod-project"
-	prod.Needs.Platform = Platform{Required: []string{"cuda"}}
-	prod.Needs.MemoryGB, prod.Needs.HostMemoryGB = 1, 40
+	prod.Needs = ResourceNeeds{Platform: cuda, MinDeviceMemoryGB: 1, MinHostMemoryGB: 40}
 	submit(t, q, prod)
 	reply := machineCheck(t, q, m, backfill, resumed)
 	if !slices.ContainsFunc(reply.Attempts, func(a AttemptDirective) bool { return a.ID == run.ID && a.Stop && a.PriorityStop != nil }) {
