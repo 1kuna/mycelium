@@ -920,8 +920,7 @@ back if the queue is not healthy. Critical updates may deploy during a productio
 consumer's run (MY-39); patch time is weighed and is being made quick, but it is
 not a precondition. Ordinary updates preserve a successful run through takeover, or wait naturally
 when takeover is unproved. Fixing a run
-failing because of Mycelium is allowed and expected. Orchestrator application:
-announce rollouts to consumer orchestrators. Keep the fleet on a healthy, tested
+failing because of Mycelium is allowed and expected. Keep the fleet on a healthy, tested
 release before each scheduled production window. There is no pre-production
 freeze, consumer canary deploy gate, or need to ask about deploy timing
 (MY-33, amended by MY-39).

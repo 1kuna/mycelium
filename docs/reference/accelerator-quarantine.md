@@ -105,7 +105,7 @@ last rejection; it does not bypass the recovery window. Older queues receive
 no additive diagnostic field, while recovery-v1 clear receipts remain compatible.
 
 XPU capability comparison is an orchestrator agent default (2026-11-09, under
-MY-34), not a maintainer ruling; see [the decision](../DECISIONS.md). When a required
+MY-34), not a maintainer ruling. When a required
 component is explicitly `Unknown` / “cannot be determined” on the quarantined
 card and an otherwise healthy same-model sibling in the same health batch, that
 component is excluded from this proof. `devices[].unsupported_on_device` lists
