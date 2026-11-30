@@ -261,6 +261,7 @@ func (q *Queue) jobHold(j *Job, resolving bool, scans ...*placementScan) (blocke
 		reason = strings.ReplaceAll(reason, key, "required software")
 	}
 	b := newHold(wait.Kind, reason)
+	b.Expires = wait.Expires
 	if wait.Kind == "waiting_for_builder" {
 		b.Clears = wait.Clears
 		if wait.Reason == wait.Detail {

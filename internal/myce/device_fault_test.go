@@ -101,8 +101,7 @@ func TestDeviceFaultQuarantine(t *testing.T) {
 		t.Fatal(err)
 	}
 	observe("queued")
-	// #1142: freeing the last healthy card must not replay the fault there,
-	// including when this old worker reports no new recovery evidence.
+	// Freeing a healthy sibling cannot bypass the host cooldown.
 	if err := q.Complete(Result{Machine: b.Machine, Session: b.Session, Execution: Execution{ID: b.ID, Attempt: b.Attempt}, Success: true}); err != nil {
 		t.Fatal(err)
 	}
@@ -110,7 +109,7 @@ func TestDeviceFaultQuarantine(t *testing.T) {
 		t.Fatal("fault cascaded onto last healthy device", resumed)
 	}
 	held := observe("queued")
-	if held.Hold == nil || held.Hold.Kind != deviceFaultRetryHold || len(held.AttemptHistory) != 1 || held.AttemptHistory[0].DeviceFault == nil {
+	if held.Hold == nil || held.Hold.Kind != hostAvoidanceHold || len(held.AttemptHistory) != 1 || held.AttemptHistory[0].DeviceFault == nil {
 		t.Fatal("typed fault/hold evidence missing", held.Hold, held.AttemptHistory)
 	}
 	t.Logf("job-v1 states: %v", clientStates)
@@ -139,7 +138,8 @@ func TestDeviceFaultQuarantine(t *testing.T) {
 	if w.Machine.Devices[0].Reason != "" {
 		t.Fatal("cleared fault replayed")
 	}
-	// Two healthy cards now remain; retry on this host is allowed again.
+	// Worker recovery and the queue cooldown are independent.
+	clock.Advance(held.Hold.Expires.Sub(clock.Now()))
 	resumed := assignedJob(machineCheck(t, q, w.Machine))
 	if resumed == nil || resumed.ID != first.ID || resumed.Attempt != a.Attempt+1 {
 		t.Fatal("retry with spare healthy capacity", resumed)

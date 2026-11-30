@@ -246,18 +246,12 @@ func (q *Queue) placementAllowed(j *Job, m *Machine) bool {
 	if !q.admissionHold(j, m, q.checkpointInputHold(j), predicateCheckpointInputExpiry) {
 		return false
 	}
-	if !q.admissionPass(j, m, !(j.StartedAt == nil && q.deviceFaultRetryBlocked(j, m)), predicateDeviceFaultRetry) {
-		return false
-	}
 	return q.admissionPass(j, m, j.CommandDiscovery == nil || q.inventoryFresh(q.s.Machines[m.ID]), predicateInventory) && q.admissionPass(j, m, q.yieldPlacementAllows(j, m), predicateYieldPlacement) && q.admissionPass(j, m, j.Spec.Needs.cpuOnly() || !q.deviceAdmissionBlocked(m), predicateDeviceAdmission) && q.admissionHold(j, m, reasonHold("disk_headroom", q.diskHeadroomReason(j, m)), predicateDiskHeadroom) && q.placementPolicyAllowed(j, m, false)
 }
 
 // Started preparation retains demand while contact is suspect. Resource,
 // reservation and policy fences still apply; this cannot grant a new assignment.
 func (q *Queue) placementDemandAllowed(j *Job, m *Machine) bool {
-	if !q.admissionPass(j, m, !(j.StartedAt == nil && q.deviceFaultRetryBlocked(j, m)), predicateDeviceFaultRetry) {
-		return false
-	}
 	return q.admissionPass(j, m, q.yieldPlacementAllows(j, m), predicateYieldPlacement) && q.admissionPass(j, m, j.Spec.Needs.cpuOnly() || !q.deviceAdmissionBlocked(m), predicateDeviceAdmission) && q.admissionHold(j, m, reasonHold("disk_headroom", q.diskHeadroomReason(j, m)), predicateDiskHeadroom) && q.admissionPass(j, m, q.reservationAllows(j, m), predicateReservation) && q.placementDemandPolicy(j, m)
 }
 
@@ -292,13 +286,10 @@ func (q *Queue) placementDemandPolicy(j *Job, m *Machine) bool {
 	if !q.admissionHold(j, m, q.variantParityHold(j, m), predicateVariantParity) {
 		return false
 	}
-	if j.State == "queued" && !q.admissionHold(j, m, q.stagingStorageHostHold(j, m), predicateStagingStorageFull) {
-		return false
-	}
 	if j.StartedAt == nil && !q.admissionHold(j, m, nativeIsolationHostHold(j, m), predicateNativeIsolationSetup) {
 		return false
 	}
-	if (j.StartedAt == nil || j.State == "queued") && (!q.admissionHold(j, m, reasonHold("shared_host_backoff", q.sharedHostBackoffReason(j, m)), predicateSharedHostBackoff) || !q.admissionHold(j, m, reasonHold("storage_root", q.storageRootReason(j, m)), predicateStorageRoot) || !q.admissionHold(j, m, reasonHold(stagingHostRetryHold, q.stagingHostRetryReason(j, m)), predicateStagingHostRetry)) {
+	if (j.StartedAt == nil || j.State == "queued") && (!q.admissionHold(j, m, q.hostCooldown(j, m), predicateHostCooldown) || !q.admissionHold(j, m, reasonHold("storage_root", q.storageRootReason(j, m)), predicateStorageRoot)) {
 		return false
 	}
 	if !q.admissionPass(j, m, dependencyReady(j), predicateDependency) || !q.admissionPass(j, m, !m.Recovering, predicateRecovering) || !q.admissionPass(j, m, !cancelled(j), predicateCancelled) || !q.admissionPass(j, m, !(q.maintenanceBlocked(hostID(m))), predicateMaintenance) || !q.admissionPass(j, m, logPolicyFits(j.Spec.Logs, m), predicateLogPolicy) {
@@ -322,9 +313,6 @@ func (q *Queue) placementDemandPolicy(j *Job, m *Machine) bool {
 // Production and disk fences that hold this job.
 func (q *Queue) holdWait(j *Job, scans ...*placementScan) *Hold {
 	scan := q.placementScan(scans...)
-	if h := q.stagingStorageWait(j, scan.machines); h != nil {
-		return h
-	}
 	for _, m := range scan.machines {
 		if q.jobAllowsMachine(j, m.ID) && q.fitsWithoutHostMemory(j, m, m.TotalMemoryGB) {
 			if h := q.productionAdmissionHold(j, m); h != nil {

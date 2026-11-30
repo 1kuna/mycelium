@@ -41,7 +41,7 @@ func (h PortabilityHint) text() string {
 func portabilityWait(kind string) bool {
 	switch kind {
 	case "capacity", "memory", memoryWaitReason, "memory_capacity", "host_memory_headroom",
-		"host_backfill", "shared_host_backoff", hostMaintenanceJobHold, "disk_headroom",
+		"host_backfill", hostAvoidanceHold, hostMaintenanceJobHold, "disk_headroom",
 		"no_eligible_host", "waiting_for_worker", "unprepared", "capability", "execution_coverage", "unknown_observation":
 		return true
 	default:

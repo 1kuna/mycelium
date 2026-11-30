@@ -44,6 +44,9 @@ func (r *aloneReplay) check(t *testing.T, running ...*Job) Reply {
 
 func (r *aloneReplay) start(t *testing.T, j *Job, running ...*Job) *Job {
 	t.Helper()
+	if h := r.q.hostCooldown(job(t, r.q, j.ID), &r.m); h != nil {
+		r.clock.Advance(h.Expires.Sub(r.clock.Now()))
+	}
 	run := assignedJob(r.check(t, running...))
 	if run == nil || run.ID != j.ID {
 		t.Fatalf("%s was not admitted: %s", j.Spec.Name, job(t, r.q, j.ID).Reason)
@@ -142,8 +145,8 @@ func TestMemoryPressureRetryRunsAlone(t *testing.T) {
 
 // Running alone, the same linear forecast of a load burst still stops the
 // canary with tens of GiB of physical room left; the stop rule is unchanged
-// here. Alone, that stop is held for the owner instead of retried in a loop.
-func TestMemoryPressureStopWhileAloneHolds(t *testing.T) {
+// here. A second stop retains the learned sizing and cools down the host.
+func TestMemoryPressureStopWhileAloneCoolsDownHost(t *testing.T) {
 	for _, releaseOnly := range []bool{false, true} {
 		t.Run(map[bool]string{false: "result", true: "release first"}[releaseOnly], func(t *testing.T) {
 			r := newAloneReplay(t)
@@ -156,28 +159,15 @@ func TestMemoryPressureStopWhileAloneHolds(t *testing.T) {
 			if d.Trigger != "stop_grace" || d.AvailableGB-d.ReserveGB < 40 {
 				t.Fatalf("alone stop comparison %+v", d)
 			}
-			t.Logf("alone burst stop: %.2f GiB room above reserve, %.2f GiB forecast loss, %.2f GiB used by the canary",
-				d.AvailableGB-d.ReserveGB, d.GraceLossGB, 110-d.AvailableGB)
 			pressureFinish(t, r.q, stopped, releaseOnly)
 			got := job(t, r.q, r.canary.ID)
-			if got.State != "paused" || got.Pause == nil || got.Losses != 0 || got.InfrastructureRetries != 0 {
-				t.Fatalf("pressure stop while alone was retried: %s %s", got.State, got.Reason)
+			if got.State != "queued" || got.Pause != nil || got.Losses != 0 || got.InfrastructureRetries != 0 {
+				t.Fatalf("pressure stop did not queue a retry: %s %s", got.State, got.Reason)
 			}
-			for _, legacy := range []bool{false, true} {
-				if legacy {
-					got.Pause.MemoryPressure = false
-				}
-				if hold := pauseHold(got); hold.Kind != "memory_pressure_paused" || hold.Owner != ownerQueue {
-					t.Fatalf("pressure pause reported without queue ownership (legacy=%t): %+v", legacy, hold)
-				}
+			h := r.q.hostCooldown(got, &r.m)
+			if h == nil || !repeatedHostStop(got, &r.m) {
+				t.Fatal("second pressure stop did not refresh the cooldown", h)
 			}
-			for _, want := range []string{"memory_capacity: attempt 2 was stopped for memory_pressure while running alone", "host 20.000 GiB", "device 35.000 GiB", "charge 60.000 GiB of a 96.000 GiB pool allowance", "queue trigger stop_grace"} {
-				if !strings.Contains(got.Reason, want) {
-					t.Fatalf("hold reason lacks %q: %s", want, got.Reason)
-				}
-			}
-			r.check(t)
-			requireState(t, r.q, r.canary.ID, "paused")
 		})
 	}
 }

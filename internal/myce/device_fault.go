@@ -596,6 +596,14 @@ func matchingTeardowns(attempts []FaultAttempt, marks []teardownMark, device str
 }
 
 // Called inside Checkin's existing transaction; all kernel I/O stays in workers.
+// Queue-owned loss evidence survives inventory changes and worker upgrades.
+type DeviceFaultLoss struct {
+	Host     string    `json:"host"`
+	Platform string    `json:"platform"`
+	Devices  []string  `json:"devices"` // Stable identities, not runtime ordinals.
+	At       time.Time `json:"at"`
+}
+
 func (q *Queue) quarantineDeviceAttempts(m *Machine) {
 	for _, j := range q.liveJobs() {
 		if j.Machine != m.ID || j.Session != m.Session || j.State != "running" || j.Spec.Needs.cpuOnly() || cancelled(j) {
@@ -629,6 +637,9 @@ func (q *Queue) quarantineDeviceAttempts(m *Machine) {
 		}
 		attempt := j.Attempt
 		q.requeue(j, "accelerator driver fault; device quarantined", true)
+		if j.State == "queued" {
+			q.avoidHost(j, m, "accelerator driver fault", 0)
+		}
 		for i := range j.AttemptHistory {
 			if h := &j.AttemptHistory[i]; h.Attempt == attempt && h.Machine == m.ID && h.Session == m.Session && len(losses) > 0 {
 				loss := losses[0] // One execution target has one backend.

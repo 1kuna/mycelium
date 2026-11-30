@@ -871,16 +871,12 @@ incompatible or unreachable workers and an assigned
 start without an accepted startup acknowledgement still consume the window.
 This adds no timeout or retry-budget increase.
 
-A typed `device_fault_last_healthy` hold separately pauses the **remaining**
-relative startup/recovery budget, preserving it across restart. Status shows
-`paused for device recovery`; clearance resumes the saved amount.
-Subsequent capacity waiting preserves that saved amount, including across
-restart, rather than restoring time spent before the hold. To bound
-permanent quarantine, this hold fails with `device_fault_recovery_timeout` one
-existing maximum start window (one hour) after queue-recorded fault loss. Earlier
-absolute `start_by` or queued-only `give_up_at` still wins. This never clears
-quarantine, charges another retry or proves old attempt release. See
-[device-fault recovery](operations.md#other-recovery-procedures).
+After a driver fault, another eligible host can take the job during the
+affected host's cooldown. After two faults, placement prefers a ready
+alternative. A healthy sibling can take the retry once the timer expires.
+The usual startup and give-up deadlines apply. Devices under quarantine and
+attempts awaiting release still require their own recovery checks.
+See [quarantine health proof](host-probes.md#quarantine-health-proof-diagnostics-1185).
 
 Job GET exposes the authored duration at `spec.start_window`, the current cutoff
 at `spec.start_by`, and the effective original length at top-level `start_window`

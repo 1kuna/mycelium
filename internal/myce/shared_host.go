@@ -121,9 +121,6 @@ func (q *Queue) sharedHostWaitReason(j *Job, target *Machine) string {
 	if why := q.sharedHostAdmissionRefusal(j, m); why != "" {
 		return why
 	}
-	if why := q.sharedHostBackoffReason(j, m); why != "" {
-		return why
-	}
 	if !environmentReady(j, target) {
 		if why := q.diskHeadroomReason(j, m); why != "" {
 			return why

@@ -117,8 +117,8 @@ func (q *Queue) yieldSharedOwnerPressure() {
 			p.StopAt = &now
 			p.PriorityStop = &PriorityPreemption{Cause: sharedHostPressureCause, Demand: "owner/" + host, Victim: p.Demand}
 			q.s.PreparationPlans[id] = p
-			if j := q.s.Jobs[p.Demand]; j != nil && reason == "shared host owner scheduling latency" {
-				q.recordSharedHostLatencyBackoff(j, owner, *p.StartedAt)
+			if j := q.s.Jobs[p.Demand]; j != nil {
+				q.recordSharedHostAvoidance(j, owner, *p.StartedAt, reason)
 			}
 		}
 	}
