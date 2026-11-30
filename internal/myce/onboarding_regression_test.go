@@ -6,7 +6,6 @@ import (
 	"flag"
 	"os"
 	"os/exec"
-	"strings"
 	"testing"
 )
 
@@ -48,11 +47,8 @@ func TestOnboardingParticipationInstallFlags(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	args := strings.Join(got.Args(), " ")
-	for _, want := range []string{"--daily-use=true", "--laptop=true", "--desktop=false", "--cpu-budget-cores 0", "--reserve-cpu-cores 0"} {
-		if !strings.Contains(args, want) {
-			t.Fatalf("missing %s in %s", want, args)
-		}
+	if !got.DailyUse || !got.Laptop || got.Desktop || got.CPUBudgetCores != 0 || got.CPUReserveCores != 0 {
+		t.Fatal("worker participation settings were lost")
 	}
 }
 

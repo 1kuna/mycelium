@@ -169,14 +169,9 @@ func TestOnboardingParticipationPersistenceAndGeneratedServices(t *testing.T) {
 					t.Fatal(unit)
 				}
 			}
-			if osname == "linux" && !strings.Contains(unit, "--daily-use=true") {
-				t.Fatal("unit omitted policy")
-			}
-			// macOS service reads these same Args from config; no hand-edited plist.
-			args := strings.Join(loaded.Args(), " ")
-			for _, want := range []string{"--daily-use=true", "--laptop=true", "--desktop=false", "--cpu-budget-cores 0", "--host-memory-budget-gb 0"} {
-				if !strings.Contains(args, want) {
-					t.Fatal(args)
+			for _, retired := range []string{"--daily-use", "--laptop", "--desktop", "--cpu-budget-cores", "--host-memory-budget-gb"} {
+				if strings.Contains(unit, retired) {
+					t.Fatalf("unit still encodes participation policy in argv: %s", retired)
 				}
 			}
 			f = flag.NewFlagSet("overlay", flag.ContinueOnError)

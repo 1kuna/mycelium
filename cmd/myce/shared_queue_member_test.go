@@ -16,7 +16,7 @@ func TestSharedQueueMemberNeedsReachableEndpoint(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "its own address on the local network") {
 		t.Fatalf("loopback member endpoint = %v", err)
 	}
-	if err := run([]string{"join", "--shared-authority", "host=192.0.2.10"}); err == nil || !strings.Contains(err.Error(), "applies to myce queue") {
+	if err := run([]string{"join", "--shared-authority", "host=192.0.2.10"}); err == nil || !strings.Contains(err.Error(), "flag provided but not defined: -shared-authority") {
 		t.Fatalf("worker with a shared authority = %v", err)
 	}
 }

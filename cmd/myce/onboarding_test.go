@@ -91,7 +91,7 @@ func TestOnboardingInstallRedetectionFromSavedCPU(t *testing.T) {
 	text := captureJoiningOutput(t, func() error {
 		return setupCommandWithProbe([]string{"install", "worker", "--config", c.Config, "--redetect", "--dry-run"}, dryInstallProbe(t, home, p), home)
 	})
-	for _, want := range []string{"platform=metal", "unified", "--daily-use=true", "--laptop=true", "saved-host"} {
+	for _, want := range []string{"platform=metal", "unified", "saved-host"} {
 		if !strings.Contains(text, want) {
 			t.Fatal("redetection lost state", want, text)
 		}

@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 
@@ -22,7 +23,7 @@ func setupCommand(args []string) error {
 	if err := setupCommandWithProbe(args, myce.LocalMachineProbe(), home); err != nil {
 		return err
 	}
-	if len(args) > 0 && args[0] == "install" && !hasEnrollmentFlag(args[1:], "--dry-run") {
+	if len(args) > 0 && (args[0] == "install" || args[0] == "host") && !hasEnrollmentFlag(args[1:], "--dry-run") {
 		// An installed CLI carries this release's agent skill into each agent
 		// home on the machine; skill trouble never fails the installation.
 		if dirs := defaultSkillDirs(home, os.Getenv("CODEX_HOME")); len(dirs) > 0 {
@@ -83,6 +84,13 @@ func setupCommandWithInstallerTimeout(args []string, probe myce.MachineProbe, ho
 	if len(args) >= 2 && args[0] == "install" && args[1] == "worker" && hasEnrollmentFlag(args[2:], "--enroll") {
 		return enrollmentCommand(args, probe, home, lookup)
 	}
+	operator := len(args) >= 2 && args[0] == "host" && args[1] == "install"
+	if operator {
+		if len(args) < 3 || args[2] != "worker" {
+			return errors.New("usage: myce host install worker [flags]")
+		}
+		args = args[1:]
+	}
 	var e error
 	if len(args) == 0 || (args[0] != "install" && args[0] != "uninstall" && args[0] != "doctor") {
 		return errors.New("usage: myce install|uninstall|doctor")
@@ -107,6 +115,9 @@ func setupCommandWithInstallerTimeout(args []string, probe myce.MachineProbe, ho
 	command := action
 	if action == "install" {
 		command += " " + role
+		if operator {
+			command = "host " + command
+		}
 	}
 	f := flag.NewFlagSet(command, flag.ContinueOnError)
 	if action == "doctor" {
@@ -149,21 +160,7 @@ func setupCommandWithInstallerTimeout(args []string, probe myce.MachineProbe, ho
 	defaults := values
 	if action == "install" {
 		myce.RegisterInstallFlags(f, &values)
-		hidden := []string{"force", "local-disable-receipts", "enrollment"}
-		if role == "worker" {
-			hidden = append(hidden, "db", "listen", "discovery-listen", "checkpoints", "project-config",
-				"host-config", "file-retention", "file-store", "file-store-bytes", "file-store-production-reserve",
-				"output-delivery-root", "upload-spool-dir", "upload-spool-bytes", "shared-authority",
-				"shared-authority-password-file", "save-settings-only", "restart-grace", "production-infrastructure-retries",
-				"production-loss-timeout", "deadline-loss-timeout", "experiment-loss-timeout",
-				"private-devices", "no-new-privileges", "nice", "cpu-quota", "memory-max", "tasks-max")
-		} else {
-			hidden = append(hidden, "allow-deviceless", "checkpoint-root", "device", "environment-cache",
-				"environment-cache-bytes", "environment-root", "file-cache-bytes", "gpu", "gpu-telemetry-helper",
-				"heartbeat", "host-id", "joining-file", "memory-swap-max-bytes", "model-advertise",
-				"model-listen", "model-cache", "model-cache-bytes", "model-root", "native-read-root", "native-exec-root", "secret-root")
-		}
-		hideFlags(f, hidden...)
+		f = installFlags(f, role, operator)
 	} else {
 		f.StringVar(&values.Config, "config", "", "installed config path")
 	}
@@ -225,11 +222,14 @@ func setupCommandWithInstallerTimeout(args []string, probe myce.MachineProbe, ho
 	}
 	// Locate the saved configuration before detection or applying fresh-install
 	// defaults. Flag presence, rather than its value, defines the upgrade overlay.
-	if err := checkDetectedMachineFlags(f, values.AllowDeviceless || values.Detection.Platform == "fake"); err != nil {
-		return err
-	}
 	explicit := map[string]bool{}
 	f.Visit(func(v *flag.Flag) { explicit[v.Name] = true })
+	if operator && !explicit["reserve-memory-gb"] && !explicit["reserve-host-memory-gb"] {
+		return errors.New("host install worker requires a GPU or host memory reserve override")
+	}
+	if explicit["fake-memory-gb"] && !values.AllowDeviceless && values.Detection.Platform != "fake" {
+		return errors.New("--fake-memory-gb requires --gpu fake or --allow-deviceless")
+	}
 	if explicit["config"] && *config == "" {
 		return errors.New("usage: --config must not be empty")
 	}
@@ -257,6 +257,10 @@ func setupCommandWithInstallerTimeout(args []string, probe myce.MachineProbe, ho
 		if old.Role != role || old.Config != configPath || old.Detection.OS != probe.OS || old.Detection.Arch != probe.Arch {
 			return errors.New("installed role, config and platform identity cannot change")
 		}
+		if old.LegacyWorkerOptions {
+			fmt.Fprintln(os.Stderr, legacyWorkerSettingsNotice)
+			old.LegacyWorkerOptions = false
+		}
 		installed = &old
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
@@ -274,7 +278,7 @@ func setupCommandWithInstallerTimeout(args []string, probe myce.MachineProbe, ho
 		d := myce.Detection{OS: probe.OS, Arch: probe.Arch}
 		if role == "worker" {
 			if values.Detection.Platform == "fake" {
-				d.Platform, d.MemoryMode, d.MemoryGB, d.ReserveGB = values.Detection.Platform, values.Detection.MemoryMode, values.Detection.MemoryGB, values.Detection.ReserveGB
+				d.Platform, d.MemoryMode, d.MemoryGB, d.ReserveGB = "fake", "fixed", values.Detection.MemoryGB, values.Detection.ReserveGB
 			} else {
 				var detected myce.HardwarePreflight
 				detected, e = myce.PreflightHardware(ctx, values, probe)
@@ -287,7 +291,7 @@ func setupCommandWithInstallerTimeout(args []string, probe myce.MachineProbe, ho
 					}
 					d = myce.Detection{OS: probe.OS, Arch: probe.Arch, Platform: "fake", MemoryMode: "fixed", MemoryGB: values.Detection.MemoryGB, ReserveGB: values.Detection.ReserveGB}
 					if d.MemoryGB <= 0 {
-						return errors.New("deviceless worker requires a positive --memory-gb CPU/test budget")
+						return errors.New("deviceless worker requires a positive --fake-memory-gb CPU/test budget")
 					}
 				}
 			}
@@ -461,6 +465,9 @@ func setupCommandWithInstallerTimeout(args []string, probe myce.MachineProbe, ho
 		fileCacheDescription = fmt.Sprintf("%d bytes each", c.FileCacheBytes)
 	}
 	fmt.Printf("%s %s/%s: platform=%s memory=%s reserve=%.0f GiB\nQueue: %s\nNAS: %s\nCheckpoint root: %s\nFile/shared-input cache: %s\nModel cache: %s (%d bytes)\nEnvironment cache: %s (%d bytes)\nConfig: %s\nBoot service: %s\n", role, d.OS, d.Arch, d.Platform, d.MemoryMode, d.ReserveGB, c.Queue, c.NAS, c.Checkpoints, fileCacheDescription, c.ModelCache, c.ModelCacheBytes, c.EnvironmentCache, c.EnvironmentCacheBytes, c.Config, c.Service)
+	if operator {
+		fmt.Printf("GPU owner reserve: %g GiB; host RAM owner reserve: %g GiB\n", d.ReserveGB, c.ReserveHostMemoryGB)
+	}
 	if d.OS == "linux" && role == "queue" {
 		if probe.Command == nil {
 			fmt.Println("cannot inspect user lingering: command probe missing; run myce doctor.")
@@ -529,6 +536,32 @@ func setupCommandWithInstallerTimeout(args []string, probe myce.MachineProbe, ho
 	fmt.Println("Installed. Run myce doctor to verify prerequisites.")
 	return nil
 }
+func installFlags(source *flag.FlagSet, role string, operator bool) *flag.FlagSet {
+	common := "config dry-run environment-config environment-file io-weight log-retention model-config name nas queue require-mounted-nas root state-dir "
+	visible := common
+	hidden := "force local-disable-receipts"
+	if role == "worker" {
+		visible += "allow-deviceless checkpoint-root device environment-cache environment-cache-bytes environment-root fake-memory-gb " +
+			"file-cache-bytes gpu gpu-telemetry-helper heartbeat host-id installed-release-manifest instance joining-file " +
+			"model-advertise model-cache model-cache-bytes model-listen model-root native-read-root native-exec-root redetect secret-root"
+		hidden += " enrollment memory-swap-max-bytes"
+		if operator {
+			visible += " reserve-memory-gb reserve-host-memory-gb"
+		}
+	} else {
+		visible += "checkpoints cpu-quota db deadline-loss-timeout discovery-listen experiment-loss-timeout file-retention file-store " +
+			"file-store-bytes file-store-production-reserve host-config listen memory-max nice no-new-privileges output-delivery-root " +
+			"private-devices production-infrastructure-retries production-loss-timeout project-config restart-grace " +
+			"save-settings-only shared-authority shared-authority-password-file tasks-max upload-spool-bytes upload-spool-dir"
+	}
+	visibleNames, hiddenNames := strings.Fields(visible), strings.Fields(hidden)
+	flags := filteredFlags(source, func(name string) bool {
+		return slices.Contains(visibleNames, name) || slices.Contains(hiddenNames, name)
+	})
+	hideFlags(flags, hiddenNames...)
+	return flags
+}
+
 func serviceCommand(args []string) (serviceErr error) {
 	f := flag.NewFlagSet("service", flag.ContinueOnError)
 	path := f.String("config", "", "private installed configuration")

@@ -273,6 +273,9 @@ func TestInstallEnrolledWorkerWithoutNAS(t *testing.T) {
 				{name: "reserve", queue: address, reserve: 0, args: []string{"--reserve-memory-gb", "0"}},
 			} {
 				args := append(append([]string(nil), base...), step.args...)
+				if step.name == "reserve" {
+					args = append([]string{"host"}, args...)
+				}
 				beforeActivations, beforeProbes := activations, serviceProbes
 				if err := setupCommandWithProbe(append(args, "--dry-run"), probe, home); err != nil {
 					t.Fatalf("%s preview: %v", step.name, err)
@@ -635,7 +638,7 @@ func TestInstallExplicitQueueNASName(t *testing.T) {
 				}
 				if role == "queue" && field == "queue" {
 					c = got
-					args := []string{"install", "queue", "--config", c.Config, "--nice=0", "--restart-grace=0", "--production-infrastructure-retries=0", "--reserve-host-memory-gb=0", "--memory-swap-max-bytes=0", "--no-new-privileges=false"}
+					args := []string{"install", "queue", "--config", c.Config, "--nice=0", "--restart-grace=0", "--production-infrastructure-retries=0", "--no-new-privileges=false"}
 					if err := setupCommandWithProbe(args, p, c.NAS); err != nil {
 						t.Fatal(err)
 					}
@@ -643,7 +646,7 @@ func TestInstallExplicitQueueNASName(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					if got.Nice != 0 || got.RestartGrace != 0 || got.ProductionInfrastructureRetries != 0 || got.ReserveHostMemoryGB != 0 || got.MemoryCeilingSlackGB != c.MemoryCeilingSlackGB || got.MemorySwapMaxBytes != 0 || got.NoNewPrivileges {
+					if got.Nice != 0 || got.RestartGrace != 0 || got.ProductionInfrastructureRetries != 0 || got.ReserveHostMemoryGB != c.ReserveHostMemoryGB || got.MemoryCeilingSlackGB != c.MemoryCeilingSlackGB || got.MemorySwapMaxBytes != c.MemorySwapMaxBytes || got.NoNewPrivileges {
 						t.Fatal("explicit zero/false was ignored")
 					}
 					if got.DB != c.DB || got.Path != c.Path || got.ModelCache != c.ModelCache {
@@ -665,7 +668,7 @@ func TestInstallExplicitQueueNASName(t *testing.T) {
 func TestInstallWorkerExplicitOverlayAndIdentity(t *testing.T) {
 	c, p := savedInstallFixture(t, "worker")
 	checkpoint := filepath.Join(c.NAS, "new-checkpoints")
-	args := []string{"install", "worker", "--config", c.Config, "--reserve-memory-gb=0", "--checkpoint-root", checkpoint}
+	args := []string{"host", "install", "worker", "--config", c.Config, "--reserve-memory-gb=0", "--checkpoint-root", checkpoint}
 	if err := setupCommandWithProbe(args, p, c.NAS); err != nil {
 		t.Fatal(err)
 	}
@@ -686,8 +689,13 @@ func TestInstallWorkerExplicitOverlayAndIdentity(t *testing.T) {
 func TestInstallExplicitEmptyPaths(t *testing.T) {
 	for _, name := range []string{"checkpoint-root", "checkpoints", "model-root", "environment-root", "model-cache", "environment-cache", "db", "upload-spool-dir", "project-config", "host-config", "model-config", "environment-config"} {
 		t.Run(name, func(t *testing.T) {
-			c, probe := savedInstallFixture(t)
-			if err := setupCommandWithProbe([]string{"install", "queue", "--config", c.Config, "--" + name + "="}, probe, c.NAS); err != nil {
+			role := "queue"
+			switch name {
+			case "checkpoint-root", "model-root", "environment-root", "model-cache", "environment-cache":
+				role = "worker"
+			}
+			c, probe := savedInstallFixture(t, role)
+			if err := setupCommandWithProbe([]string{"install", role, "--config", c.Config, "--" + name + "="}, probe, c.NAS); err != nil {
 				t.Fatal(err)
 			}
 			got, err := myce.ReadServiceConfig(c.Config)
@@ -700,7 +708,7 @@ func TestInstallExplicitEmptyPaths(t *testing.T) {
 			if name == "environment-root" {
 				want := c
 				want.EnvironmentRoot = ""
-				if err := setupCommandWithProbe([]string{"install", "queue", "--config", c.Config}, probe, c.NAS); err != nil {
+				if err := setupCommandWithProbe([]string{"install", role, "--config", c.Config}, probe, c.NAS); err != nil {
 					t.Fatal(err)
 				}
 				preserved, err := myce.ReadServiceConfig(c.Config)

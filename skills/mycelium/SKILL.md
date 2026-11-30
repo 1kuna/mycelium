@@ -266,6 +266,9 @@ production stages you cannot submit yet.
   needs, inputs or recipe; leave shared budgets, other owners' jobs and
   device state to their owners, and run heavy work through the queue rather
   than locally.
+- Use `myce COMMAND --help` for that command’s options. Machines detect their
+  participation mode and measure capacity. Operators manage owner reserves
+  and shared-host allowances through `myce host`.
 - For fleet startup, upgrade or host recovery, give the installation owner
   the typed evidence and keep existing job IDs
   ([owner operations](references/owner-operations.md)).
