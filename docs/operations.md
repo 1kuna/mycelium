@@ -119,6 +119,9 @@ never contains the fleet token. If it fails with `release_unavailable`, the hub
 has no approved signed release. Either set one up with the user
 ([publish and approve a release](#publish-and-approve-an-onboarding-release)), or use option B.
 
+The pasted command redeems the pinned invitation and activates the managed
+service on that machine.
+
 **Option B: copy the invitation file.** This option needs no release. Copy
 `invitation.json` and a `myce` binary for the new machine privately. Build the
 binary on that machine, or cross-build it on the hub, for example

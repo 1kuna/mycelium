@@ -154,14 +154,4 @@ func writeInviteOutput(path string, data []byte, invitation *myce.Invitation) er
 	return errors.Join(err, file.Close())
 }
 
-func shellQuote(s string) string {
-	result := "'"
-	for _, r := range s {
-		if r == '\'' {
-			result += "'\\''"
-		} else {
-			result += string(r)
-		}
-	}
-	return result + "'"
-}
+func shellQuote(s string) string { return myce.ShellQuote(s) }

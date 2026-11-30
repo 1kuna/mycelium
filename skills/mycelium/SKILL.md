@@ -187,7 +187,7 @@ resize.
   [control](references/control.md#scoped-queue-credentials).
 - Card sharing, extension checks and model serving:
   [execution](references/execution.md).
-- Machines: `myce invite` prints one line to paste on a new machine;
+- Machines: `myce invite` prints one line to enroll a new machine; paste it on that machine.
   `myce leave` stops accepting new work and prompts if a running job cannot save.
   Run `myce uninstall` on the worker to remove it after
   its work saves or finishes. `myce host status HOST` shows host health.
