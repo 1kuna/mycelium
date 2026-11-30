@@ -1340,6 +1340,8 @@ myce worker cache prune --state-dir ~/.local/share/mycelium/worker/state --apply
 ```
 
 The first command previews eligible entries and their allocated bytes in JSON.
+`reclaimable_bytes` sums the preview's entry estimates. Hard links can make the
+sum larger than the space those entries would free.
 `--apply` rechecks eligibility and reclaims all entries that pass, even when the
 worker has free space and its caches are within budget. The worker keeps running.
 Use the command once per worker state directory on hosts with multiple workers.

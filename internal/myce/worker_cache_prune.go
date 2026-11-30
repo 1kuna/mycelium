@@ -47,11 +47,12 @@ type WorkerCachePruneEntry struct {
 }
 
 type WorkerCachePruneReport struct {
-	Apply          bool                    `json:"apply"`
-	Entries        []WorkerCachePruneEntry `json:"entries"`
-	ReclaimedBytes uint64                  `json:"reclaimed_bytes"`
-	Warnings       []string                `json:"warnings,omitempty"`
-	Error          string                  `json:"error,omitempty"`
+	Apply            bool                    `json:"apply"`
+	Entries          []WorkerCachePruneEntry `json:"entries"`
+	ReclaimableBytes uint64                  `json:"reclaimable_bytes"`
+	ReclaimedBytes   uint64                  `json:"reclaimed_bytes"`
+	Warnings         []string                `json:"warnings,omitempty"`
+	Error            string                  `json:"error,omitempty"`
 }
 
 func (b *workerDiskBudget) prune(ctx context.Context, apply bool) (report WorkerCachePruneReport) {
@@ -170,6 +171,9 @@ func (b *workerDiskBudget) pruneRoot(ctx context.Context, root diskBudgetRoot, m
 		}
 		if eligible {
 			report.Entries = append(report.Entries, WorkerCachePruneEntry{Cache: root.name, Entry: key, Bytes: bytes, Removed: mode == applyPrune})
+			if mode == previewPrune {
+				report.ReclaimableBytes = addDiskBytes(report.ReclaimableBytes, bytes)
+			}
 		}
 	}
 	return nil
