@@ -454,6 +454,11 @@ func (c ServiceConfig) ModelProxyWarning() string {
 func OverlayInstallFlags(f *flag.FlagSet, base, values ServiceConfig) (ServiceConfig, error) {
 	explicit := map[string]bool{}
 	f.Visit(func(v *flag.Flag) { explicit[v.Name] = true })
+	return OverlayInstallConfig(base, values, explicit)
+}
+
+// OverlayInstallConfig applies explicitly selected settings to a local plan.
+func OverlayInstallConfig(base, values ServiceConfig, explicit map[string]bool) (ServiceConfig, error) {
 	fields := map[string]string{}
 	for _, s := range InstallSettings() {
 		if s.Flag == "" || !explicit[s.Flag] {

@@ -188,7 +188,7 @@ resize.
   [execution](references/execution.md).
 - Machines: `myce invite` prints one line to paste on a new machine;
   `myce leave` stops accepting new work and prompts if a running job cannot save.
-  `myce uninstall` removes a worker after
+  Run `myce uninstall` on the worker to remove it after
   its work saves or finishes. `myce host status HOST` shows host health.
   Use `myce host status HOST --wait` to confirm the queue sees no remaining work
   or cleanup on the host.

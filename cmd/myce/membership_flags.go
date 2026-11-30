@@ -73,7 +73,7 @@ func hideFlags(flags *flag.FlagSet, hidden ...string) {
 	}
 }
 
-const legacyWorkerSettingsNotice = "Mycelium: loaded legacy worker settings; newly generated services read machine settings from saved config."
+const legacyWorkerSettingsNotice = myce.LegacyWorkerSettingsNotice
 
 func loadJoinSettings(f *flag.FlagSet, config, name string, notice io.Writer) (*myce.ServiceConfig, error) {
 	explicit := make(map[string]bool)

@@ -69,7 +69,8 @@ Install the hub service, which listens on the local network, so other machines c
 ./myce install queue --listen HUB_IP:7331 --queue http://HUB_IP:7331 --nas NAS_PATH
 ```
 
-Then run `./myce doctor` to check prerequisites. On Linux, if the installer
+Both install commands act on the local machine. The dry run checks prerequisites
+and prints the installation plan. Then run `./myce doctor` to check prerequisites. On Linux, if the installer
 reports `lingering_permission_required`, ask the user to run
 `sudo loginctl enable-linger USER` once, then repeat the install.
 

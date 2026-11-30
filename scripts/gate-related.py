@@ -284,6 +284,11 @@ def select(base):
                 'TestReleaseApproveUsesInstalledAuthorityWithoutReconfiguration',
                 'TestReleaseVersionRefusesWrongArtifactProtocolOrTarget'))
             continue
+        if name in ('internal/myce/install_workflow.go', 'internal/myce/installed_service.go'):
+            packages.setdefault(pathlib.Path('cmd/myce'), set()).update((
+                'TestInstallCLIDryRunFakeDetection', 'TestInstallPreservesEveryConfigField',
+                'TestDoctorCLIUsesInjectedRunner', 'TestInstalledServiceArgv', 'TestCommandFlagSets'))
+            continue
         if path.parent == pathlib.Path('internal/scenario'):
             packages.setdefault(pathlib.Path('internal/myce'), set()).add('TestScenario')
             if path.name in ('client.go', 'wire.go'):
