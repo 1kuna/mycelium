@@ -266,24 +266,24 @@ func (q *Queue) yieldAlternative(v *Job, scarce string, loads map[string][]*Job)
 			if !q.yieldContractMatches(candidate, &projected) || !q.placementAllowed(candidate, &projected) || !q.checkpointReady(candidate, &projected) || !q.workerIdle(&projected, candidate) || !environmentReady(candidate, &projected) || q.environmentFailureBlocked(candidate, &projected) || !q.fits(candidate, &projected, projected.FreeMemoryGB) || q.capReasonFor(candidate, &projected) != "" {
 				continue
 			}
-			set := &candidateSet{q: q, m: &projected, jobs: []*Job{candidate}, scores: map[string]float64{}, actives: map[string]float64{}}
+			jobs := []*Job{candidate}
 			for _, other := range q.liveJobs() {
 				if other.ID == v.ID || other.State != "queued" || !q.placementAllowed(other, &projected) || !q.preemptionPlacementAllows(other, &projected) || q.preemptionReleasesPending(other) || !q.checkpointReady(other, &projected) || q.environmentFailureBlocked(other, &projected) {
 					continue
 				}
 				for _, c := range q.memoryCandidates(other, &projected) {
 					if q.capReasonFor(c, &projected) == "" && q.fits(c, &projected, projected.FreeMemoryGB) && environmentReady(c, &projected) {
-						set.jobs = append(set.jobs, c)
+						jobs = append(jobs, c)
 						break
 					}
 				}
 			}
 			for _, call := range q.calls {
 				if q.callCanUse(&projected, call) {
-					set.jobs = append(set.jobs, callJob(call))
+					jobs = append(jobs, callJob(call))
 				}
 			}
-			if set.pick(nil).ID != candidate.ID {
+			if q.plannerCandidateTurn(jobs, nil).ID != candidate.ID {
 				continue
 			}
 			if best == nil || q.targetPlacementBetter(candidate, m, best, scan) {

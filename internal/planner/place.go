@@ -38,6 +38,9 @@ type pending struct {
 func Place(s Snapshot, clock Clock) Plan {
 	at := clock.Now()
 	out := Plan{Waiting: make(map[string]Reason), Engine: chooseEngine(s.Engines), Turn: nextDemand(s.Demands)}
+	if s.CardRelease != nil {
+		out.Moves = cardReleases(*s.CardRelease)
+	}
 	if len(s.Jobs) == 0 {
 		return out
 	}

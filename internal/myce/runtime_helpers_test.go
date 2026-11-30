@@ -71,7 +71,7 @@ func (w Worker) prepareExtensionFiles(j *Job, stateDir string) error {
 }
 
 func (q *Queue) pick(m *Machine, scans ...*placementScan) *Job {
-	return q.immediateCandidate(q.candidates(m, scans...).pick(nil), m)
+	return q.immediateCandidate(q.plannerTurn(m, q.placementScan(scans...), nil), m)
 }
 
 func (q *Queue) fanOutCandidate(j *Job, m *Machine) *Job {

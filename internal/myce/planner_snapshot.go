@@ -269,7 +269,10 @@ func (q *Queue) plannerOrder(j *Job) planner.Job {
 }
 
 func (q *Queue) plannerTurn(m *Machine, scan *placementScan, excluded map[string]bool) *Job {
-	candidates := q.candidates(m, scan).jobs
+	return q.plannerCandidateTurn(q.candidates(m, scan).jobs, excluded)
+}
+
+func (q *Queue) plannerCandidateTurn(candidates []*Job, excluded map[string]bool) *Job {
 	if len(candidates) == 0 {
 		return nil
 	}

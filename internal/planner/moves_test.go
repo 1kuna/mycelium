@@ -28,3 +28,18 @@ func TestPlaceMovesOnlyForReachableCapacity(t *testing.T) {
 		}
 	}
 }
+
+func TestCardReleaseUsesFewestExactStops(t *testing.T) {
+	early := ReleaseCandidate{Move: Move{Job: "stopping", Attempt: AttemptKey{Number: 2, Session: "current"}}, MemoryGB: 3, Stopping: true}
+	large := ReleaseCandidate{Move: Move{Job: "large", Attempt: AttemptKey{Number: 1, Session: "current"}}, MemoryGB: 6}
+	request := CardRelease{FreeGB: 1, RequiredGB: 7, Candidates: []ReleaseCandidate{early, large}}
+	p := Place(Snapshot{CardRelease: &request}, &testClock{})
+	if len(p.Starts) != 0 || len(p.Moves) != 1 || p.Moves[0].Job != large.Job || p.Moves[0].Attempt != large.Attempt {
+		t.Fatalf("minimum exact release: %+v", p)
+	}
+	request.RequiredGB = 4
+	p = Place(Snapshot{CardRelease: &request}, &testClock{})
+	if len(p.Moves) != 1 || p.Moves[0].Job != early.Job || p.Moves[0].Attempt != early.Attempt {
+		t.Fatalf("pending stop should supply identical room: %+v", p)
+	}
+}
