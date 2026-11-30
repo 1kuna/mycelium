@@ -270,7 +270,7 @@ func TestInstallEnrolledWorkerWithoutNAS(t *testing.T) {
 			}{
 				{name: "upgrade", queue: c.Queue, reserve: 4},
 				{name: "repair", queue: address, reserve: 4, args: []string{"--queue", address}},
-				{name: "reserve", queue: address, reserve: 0, args: []string{"--reserve-memory-gb", "0"}},
+				{name: "reserve", queue: address, reserve: 0, args: []string{"--reserve-host-memory-gb", "0"}},
 			} {
 				args := append(append([]string(nil), base...), step.args...)
 				if step.name == "reserve" {
@@ -296,11 +296,14 @@ func TestInstallEnrolledWorkerWithoutNAS(t *testing.T) {
 					saved.RequireMountedNAS != c.RequireMountedNAS {
 					t.Fatalf("%s changed worker identity or saved storage, or lost the new address: %v", step.name, err)
 				}
-				if saved.Detection.ReserveGB != step.reserve {
-					t.Fatalf("%s: reserve %g, want %g", step.name, saved.Detection.ReserveGB, step.reserve)
+				if saved.Detection.ReserveGB != 0 || saved.ReserveHostMemoryGB != step.reserve {
+					t.Fatalf("%s: device reserve %g, host reserve %g, want 0 and %g", step.name, saved.Detection.ReserveGB, saved.ReserveHostMemoryGB, step.reserve)
 				}
-				if len(saved.MachineDevices) != 1 || saved.MachineDevices[0].Detection.ReserveGB != step.reserve {
-					t.Fatalf("%s did not save the selected Metal device's reserve", step.name)
+				if len(saved.MachineDevices) != 1 || saved.MachineDevices[0].Detection.ReserveGB != 0 {
+					t.Fatalf("%s did not clear the selected Metal device's reserve", step.name)
+				}
+				if data, err := os.ReadFile(c.Config); err != nil || bytes.Contains(data, []byte(`"reserve_memory_gb"`)) {
+					t.Fatalf("%s persisted a second reserve or could not read the saved config: %v", step.name, err)
 				}
 				got, err := myce.ReadInvitation(saved.JoiningFile)
 				invitation.Address = step.queue

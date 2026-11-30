@@ -218,7 +218,7 @@ func InstallSettings() []InstallSetting {
 		}),
 		installSetting("memory-gb", "Detection.MemoryGB", "GPU memory budget", func(c *ServiceConfig) *float64 { return &c.Detection.MemoryGB }, installNonnegative),
 		installSetting("fake-memory-gb", "Detection.MemoryGB", "simulated worker memory in GiB", func(c *ServiceConfig) *float64 { return &c.Detection.MemoryGB }, installNonnegative),
-		installSetting("reserve-memory-gb", "Detection.ReserveGB", "GPU memory reserve", func(c *ServiceConfig) *float64 { return &c.Detection.ReserveGB }, installNonnegative),
+		installSetting("reserve-memory-gb", "Detection.ReserveGB", "discrete GPU memory reserve", func(c *ServiceConfig) *float64 { return &c.Detection.ReserveGB }, installNonnegative),
 		installSetting("reserve-cpu-cores", "CPUReserveCores", "logical cores reserved for the owner", func(c *ServiceConfig) *int { return &c.CPUReserveCores }, installNonnegativeInt),
 		installSetting("cpu-budget-cores", "CPUBudgetCores", "initial queue host CPU allowance (zero uses detected capacity minus reserve)", func(c *ServiceConfig) *int { return &c.CPUBudgetCores }, installNonnegativeInt),
 		installContext(installSetting("host-memory-budget-gb", "HostMemoryBudgetGB", "initial queue host RAM allowance", func(c *ServiceConfig) *float64 { return &c.HostMemoryBudgetGB }, installNonnegative), func(c ServiceConfig) error {

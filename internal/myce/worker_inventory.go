@@ -37,7 +37,7 @@ type MachineDevice struct {
 	Selector              string             `json:"selector"`
 	MemoryMode            string             `json:"memory_mode"`
 	TotalMemoryGB         float64            `json:"total_memory_gb"`
-	ReserveMemoryGB       float64            `json:"reserve_memory_gb"`
+	ReserveMemoryGB       float64            `json:"reserve_memory_gb,omitempty"`
 	BudgetGB              float64            `json:"budget_gb"`
 	FreeMemoryGB          float64            `json:"free_memory_gb"`
 	MemoryMeasured        bool               `json:"memory_measured,omitempty"`
@@ -394,7 +394,8 @@ func (w Worker) forAttempt(j Job) (Worker, error) {
 		}
 		budget, reserve := d.BudgetGB, 0.0
 		if d.UnifiedMemory {
-			budget, reserve = d.BudgetGB+d.ReserveMemoryGB, d.ReserveMemoryGB
+			reserve = max(w.HostMemoryReserveGB, d.ReserveMemoryGB)
+			budget = d.BudgetGB + reserve
 		}
 		source, err := NewDeviceMemorySource(d.Platform, d.Selector, budget, reserve, d.MemoryMode)
 		if err != nil {
@@ -559,14 +560,12 @@ func (w Worker) localInventoryWithProbe(ctx context.Context, probe MachineProbe)
 			}
 		}
 		d.UnifiedMemory = d.MemoryMode == "unified"
-		if d.UnifiedMemory {
-			// Zero is an uncapped measured allowance, as on GB10 and Metal.
-			d.TotalMemoryGB = configured.Machine.FreeMemoryGB
-			d.BudgetGB = max(0, configured.Machine.FreeMemoryGB-d.ReserveMemoryGB)
-		}
 		budget, reserve := d.BudgetGB, 0.0
 		if d.UnifiedMemory {
-			budget, reserve = configured.Machine.FreeMemoryGB, d.ReserveMemoryGB
+			// Zero is an uncapped measured allowance, as on GB10 and Metal.
+			budget = configured.Machine.FreeMemoryGB
+			reserve = max(w.HostMemoryReserveGB, d.ReserveMemoryGB)
+			d.TotalMemoryGB, d.BudgetGB = budget, max(0, budget-reserve)
 		}
 		if d.MemoryMode == "fixed" && budget <= 0 || d.UnifiedMemory && budget > 0 && budget <= reserve {
 			d.Reason = "device_budget_unavailable"

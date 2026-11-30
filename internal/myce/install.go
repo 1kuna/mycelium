@@ -30,7 +30,7 @@ type Detection struct {
 	Platform   string  `json:"platform"`
 	MemoryMode string  `json:"memory_mode"`
 	MemoryGB   float64 `json:"memory_gb"`
-	ReserveGB  float64 `json:"reserve_memory_gb"`
+	ReserveGB  float64 `json:"reserve_memory_gb,omitempty"`
 	GPU        string  `json:"gpu"`
 }
 type MachineProbe struct {
@@ -450,6 +450,7 @@ func prepareInstall(ctx context.Context, c ServiceConfig, executable, token stri
 	if err := c.ValidateInstall(); err != nil {
 		return installPreparation{}, err
 	}
+	c = c.MigrateUnifiedMemoryReserve()
 	if lockSlot != nil {
 		if err := lockSlot(); err != nil {
 			return installPreparation{}, err

@@ -98,6 +98,9 @@ func loadJoinSettings(f *flag.FlagSet, config, name string, notice io.Writer) (*
 	for _, option := range legacyJoinFlags {
 		if explicit[option] {
 			if config == "" {
+				if option == "reserve-memory-gb" {
+					return nil, fmt.Errorf("flag provided but not defined: -%s; %s", option, myce.ErrUnifiedMemoryReserve)
+				}
 				return nil, fmt.Errorf("flag provided but not defined: -%s", option)
 			}
 			legacy = true

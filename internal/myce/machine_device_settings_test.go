@@ -3,6 +3,8 @@ package myce
 import (
 	"context"
 	"errors"
+	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -35,7 +37,13 @@ func TestMachineDeviceSettingsFixedCapacity(t *testing.T) {
 }
 
 func TestMachineDeviceSettingsMeasuredReserve(t *testing.T) {
-	w := Worker{Machine: Machine{GPU: "cuda"}, DeviceSettings: []DeviceInstall{{Selector: "GPU-one", Detection: Detection{Platform: "cuda", MemoryMode: "dedicated", MemoryGB: 24, ReserveGB: 5}}}}
+	device := Detection{Platform: "cuda", MemoryMode: "dedicated", MemoryGB: 24, ReserveGB: 5}
+	saved := ServiceConfig{Role: "worker", Detection: device, ReserveHostMemoryGB: 4, MachineDevices: []DeviceInstall{{Selector: "GPU-one", Detection: device}}}
+	config := saved.MigrateUnifiedMemoryReserve()
+	if !reflect.DeepEqual(config, saved) {
+		t.Fatal("migration changed the discrete GPU reserve")
+	}
+	w := Worker{Machine: Machine{GPU: "cuda"}, DeviceSettings: config.MachineDevices, HostMemoryReserveGB: config.ReserveHostMemoryGB}
 	probe := MachineProbe{OS: "linux", Arch: "amd64", Command: func(_ context.Context, name string, args ...string) ([]byte, error) {
 		if name == "nvidia-smi" {
 			switch args[0] {
@@ -56,6 +64,64 @@ func TestMachineDeviceSettingsMeasuredReserve(t *testing.T) {
 	}
 	if len(d) != 1 || d[0].ReserveMemoryGB != 5 || d[0].BudgetGB != 19 || d[0].MemoryMode != "dedicated" {
 		t.Fatal("lost measured capacity mode/reserve", d)
+	}
+}
+
+func TestUnifiedMemoryReserveMigrationPreservesRoom(t *testing.T) {
+	for _, platform := range []string{"metal", "cuda"} {
+		for _, reserves := range [][3]float64{{4, 0, 0}, {3, 3, 3}, {2, 5, 6}, {2, 6, 5}} {
+			t.Run(fmt.Sprintf("%s/%v", platform, reserves), func(t *testing.T) {
+				probe := MachineProbe{OS: "darwin", Arch: "arm64", Command: func(_ context.Context, name string, _ ...string) ([]byte, error) {
+					switch name {
+					case "/usr/sbin/system_profiler":
+						return []byte("Metal Support: Metal 3"), nil
+					case "/usr/bin/vm_stat":
+						return []byte("Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages free: 1048576.\nPages inactive: 0.\n"), nil
+					case "nvidia-smi":
+						return []byte("GPU-one, driver, 0000:01:00.0"), nil
+					}
+					return nil, errors.New("unexpected probe")
+				}}
+				selector := "0"
+				if platform == "cuda" {
+					probe.OS = "linux"
+					probe = withCUDAFacts(probe, true, 1)
+					read := probe.ReadFile
+					probe.ReadFile = func(path string) ([]byte, error) {
+						if path == "/proc/meminfo" {
+							return []byte("MemAvailable: 16777216 kB\n"), nil
+						}
+						return read(path)
+					}
+					selector = "GPU-one"
+				}
+				d := Detection{Platform: platform, MemoryMode: "unified", ReserveGB: reserves[1]}
+				saved := ServiceConfig{Role: "worker", Detection: d, ReserveHostMemoryGB: reserves[0],
+					MachineDevices: []DeviceInstall{{Selector: selector, Detection: d}}}
+				saved.MachineDevices[0].Detection.ReserveGB = reserves[2]
+				keep := max(reserves[0], reserves[1], reserves[2])
+				upgraded := saved.MigrateUnifiedMemoryReserve()
+				if upgraded.ReserveHostMemoryGB != keep || upgraded.Detection.ReserveGB != 0 ||
+					upgraded.MachineDevices[0].Detection.ReserveGB != 0 || saved.MachineDevices[0].Detection.ReserveGB != reserves[2] {
+					t.Fatalf("migration lost or duplicated the reserve: %+v", upgraded)
+				}
+				w := Worker{Machine: Machine{GPU: platform}, HostMemoryReserveGB: upgraded.ReserveHostMemoryGB,
+					DeviceSettings: upgraded.MachineDevices}
+				devices, err := w.localInventoryWithProbe(context.Background(), probe)
+				wantRoom := 16 - keep
+				if err != nil || len(devices) != 1 || devices[0].FreeMemoryGB != wantRoom ||
+					devices[0].BudgetGB != wantRoom || devices[0].ReserveMemoryGB != 0 {
+					t.Fatalf("want %g GiB of shared placement room, got %+v, %v", wantRoom, devices, err)
+				}
+				host, err := newHostMemorySource(upgraded.ReserveHostMemoryGB, probe.OS, probe.ReadFile, probe.Command)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if room, err := host(context.Background()); err != nil || room != wantRoom {
+					t.Fatalf("want %g GiB of host room, got %g, %v", wantRoom, room, err)
+				}
+			})
+		}
 	}
 }
 

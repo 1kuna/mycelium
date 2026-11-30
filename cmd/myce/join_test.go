@@ -148,6 +148,7 @@ func TestJoinRejectsRetiredAndUnrelatedFlags(t *testing.T) {
 	}{
 		{[]string{"join", "--laptop"}, "flag provided but not defined: -laptop"},
 		{[]string{"join", "--memory-gb", "8"}, "flag provided but not defined: -memory-gb"},
+		{[]string{"join", "--gpu", "metal", "--reserve-memory-gb=0"}, myce.ErrUnifiedMemoryReserve.Error()},
 		{[]string{"join", "--curve-max-concurrency", "2"}, "flag provided but not defined: -curve-max-concurrency"},
 		{[]string{"join", "--db", "db"}, "flag provided but not defined: -db"},
 		{[]string{"leave", "--gpu", "metal"}, "flag provided but not defined: -gpu"},

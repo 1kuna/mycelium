@@ -175,9 +175,13 @@ All per-card workers on one physical machine must share a stable `join
 Linux uses `MemAvailable`; macOS uses free plus inactive pages from `vm_stat`.
 The CUDA node's owner RAM reserve is maintained under MY-48. An operator can
 set it with `myce host install worker --config WORKER_CONFIG --reserve-host-memory-gb 4`.
-The same command supports `--reserve-memory-gb` to adjust an installed GPU's
-owner reserve, including an explicit zero. Add `--dry-run` to preview either
-change. Unified memory applies the larger host/GPU reserve once.
+Use `--reserve-host-memory-gb` for the single owner reserve on unified-memory
+workers, including Apple Silicon and unified CUDA. Upgraded workers fold any
+saved device reserve into the host reserve by keeping the larger value. A
+worker reinstall saves that value as the host reserve and removes the old
+device setting. Discrete GPUs keep their own reserve, adjustable with
+`--reserve-memory-gb` on an installed worker. Both flags accept an explicit
+zero. Add `--dry-run` to preview a change.
 The queue uses its durable host memory policy, within every worker's acknowledged
 allowance, and subtracts every outstanding charge (below), including loading models
 and stopping/draining work. A slower/stale sibling
@@ -216,9 +220,8 @@ RAM budgets. `host_memory_gb` means additional CPU-side memory, never the
 combined GPU-plus-CPU footprint. Existing GPU-only allocations also reserve
 their GPU portion against that pool when placing a RAM-requesting neighbor.
 GPU admission remains a cap; passing both checks does not charge a second
-GPU allocation. The OS reserve is the larger GPU/host reserve, applied once
-to the shared allowance. Auto CUDA detects unsupported NVIDIA memory fields;
-Metal always uses this rule.
+GPU allocation. The single host reserve applies to this shared allowance.
+Auto CUDA detects unsupported NVIDIA memory fields; Metal always uses this rule.
 
 Linux cgroup v2 workers installed as systemd user services enforce declared
 ceilings. The generated and manual worker units use `Delegate=memory cpu` and retain

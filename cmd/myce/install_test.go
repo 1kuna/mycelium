@@ -520,7 +520,7 @@ func TestInstallQueueStartsAndReportsLocally(t *testing.T) {
 	}
 }
 
-func TestInstallWorkerOverridesDetectedReserve(t *testing.T) {
+func TestInstallWorkerUnifiedReserve(t *testing.T) {
 	home := t.TempDir()
 	out, _ := os.CreateTemp(t.TempDir(), "stdout")
 	saved := os.Stdout
@@ -533,12 +533,22 @@ func TestInstallWorkerOverridesDetectedReserve(t *testing.T) {
 		return []byte("NVIDIA GB10, [N/A]"), nil
 	}}
 	probe = cudaPCIFixture(probe, true)
-	if err := setupCommandWithProbe([]string{"host", "install", "worker", "--nas", home, "--reserve-memory-gb", "24", "--dry-run", "--environment-cache-bytes", "1048576"}, dryInstallProbe(t, home, probe), home); err != nil {
+	probe = dryInstallProbe(t, home, probe)
+	base := []string{"install", "worker", "--nas", home, "--dry-run", "--environment-cache-bytes", "1048576"}
+	for _, command := range [][]string{base, append([]string{"host"}, base...)} {
+		args := append(append([]string(nil), command...), "--reserve-memory-gb=0")
+		if err := setupCommandWithProbe(args, probe, home); !errors.Is(err, myce.ErrUnifiedMemoryReserve) {
+			t.Fatalf("%v: wanted a pointer to the host reserve, got %v", command[:2], err)
+		}
+	}
+	args := append([]string{"host"}, base...)
+	if err := setupCommandWithProbe(append(args, "--reserve-host-memory-gb=4"), probe, home); err != nil {
 		t.Fatal(err)
 	}
 	b, _ := os.ReadFile(out.Name())
-	if !strings.Contains(string(b), "GPU owner reserve: 24 GiB") {
-		t.Fatal("explicit reserve ignored after detection")
+	if strings.Count(string(b), "Unified memory owner reserve: 4 GiB") != 1 ||
+		strings.Contains(string(b), "GPU owner reserve") || strings.Contains(string(b), "reserve_memory_gb") {
+		t.Fatalf("preview did not show one reserve: %s", b)
 	}
 }
 
