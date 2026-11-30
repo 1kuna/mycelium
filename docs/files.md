@@ -738,7 +738,18 @@ positive increasing `myce_checkpoint.generation`, and
 can be binary and have nested paths. Keep the directory and manifest immutable
 until `.myce-accepted.json` matches the exact protocol, generation and marker
 identity. Only then begin the next save. Keep checkpoint directories outside the
-output tree and save on TERM within the stop grace.
+output tree.
+
+On a cooperative move, handle TERM by finishing a worker-local save and exiting.
+The worker waits for the command and its writers to exit before it transfers the
+final generation. The old stop grace does not time the final save or transfer.
+Earlier periodic generations can still be acknowledged while the command saves.
+Use the current Python helper if a save may need to wait for an earlier generation.
+A brief queue-link or NAS stall keeps the same attempt pending while resumable
+transfer retries. Another worker starts from the newest verified, accepted
+generation. Sudden sleep or worker loss can move work from the last accepted
+generation when the original attempt cannot finish. Cancellation and hard safety
+limits can still interrupt a save.
 
 ## Local-first checkpoints (#1600)
 

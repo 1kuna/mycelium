@@ -139,7 +139,7 @@ func (g *nativeGroup) stopLocked(now time.Time, grace time.Duration, kill bool) 
 	if p.userCancel && !p.job.Spec.Needs.cpuOnly() && g.custody.SidecarStopAt != nil {
 		return
 	}
-	firstDelivery := !p.stopped || p.stopAt == nil
+	firstDelivery := !p.stopped
 	if !p.stopped && !p.killed && g.memberFailure() != nil {
 		g.stageFailure = true
 	}
@@ -147,7 +147,7 @@ func (g *nativeGroup) stopLocked(now time.Time, grace time.Duration, kill bool) 
 	cancelChanged := g.custody.UserCancel != p.userCancel
 	g.custody.UserCancel = p.userCancel
 	deadline := now.Add(grace)
-	if p.stopAt == nil || deadline.Before(*p.stopAt) || cancelChanged {
+	if grace >= 0 && (p.stopAt == nil || deadline.Before(*p.stopAt) || cancelChanged) {
 		p.stopAt = &deadline
 		g.custody.StopAt = &deadline
 		if err := saveWorkerJSON(g.dir, "attempt-"+g.identity+".json", g.custody); err != nil &&
@@ -326,7 +326,7 @@ func (w Worker) startNativeGroup(s *workerStore, j Job, reservation nativeLaunch
 	s.state.Pending = 0
 	s.state.Result = nil
 	s.state.OperatorStopped = false
-	p := &process{stopAdmission: w.stopAdmission, stopGrace: w.AcceleratorStopGrace, job: j, done: make(chan workerFinish, 1), savePriorityStop: s.priorityStopRecorder()}
+	p := &process{checkpointStopDir: s.dir, stopAdmission: w.stopAdmission, stopGrace: w.AcceleratorStopGrace, job: j, done: make(chan workerFinish, 1), savePriorityStop: s.priorityStopRecorder()}
 	// Preparation cancellation owns only the initial gated supervisor. Once
 	// registered, process control owns running-group stops (provisional yield
 	// directives must not cancel a running group before stop authorization).

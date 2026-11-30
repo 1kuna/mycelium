@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -100,8 +101,10 @@ func TestOwnerFreezeOneTick(t *testing.T) {
 func TestOwnerFreezeDevJourney(t *testing.T) {
 	root := t.TempDir()
 	var ownerActive, pressure atomic.Bool
+	// Leave room for race-instrumented launch receipts to cross the shared
+	// queue while an idle probe is fresh. This fixture tests owner transitions.
 	d, err := startTestDev(t, DevConfig{
-		GPU: "fake", MemoryGB: 16, Workers: 1, Interval: 100 * time.Millisecond,
+		GPU: "fake", MemoryGB: 16, Workers: 1, Interval: 500 * time.Millisecond,
 		Address: "127.0.0.1:0", Token: "test", Database: filepath.Join(root, "queue.db"),
 		Checkpoints: filepath.Join(root, "checkpoints"), FileStore: filepath.Join(root, "files"),
 		configureWorker: func(w *Worker) {
@@ -190,7 +193,11 @@ func TestOwnerFreezeDevJourney(t *testing.T) {
 		return got.State == "queued"
 	})
 	got := storedTestJob(t, d.Queue, j.ID)
-	if got.Losses != 0 || len(got.AttemptHistory) == 0 || got.AttemptHistory[0].Reason != ownerPressureStop {
-		t.Fatalf("critical memory pressure lost its attempt history: %s %+v", got.Reason, got.AttemptHistory)
+	stopped := slices.ContainsFunc(got.AttemptHistory, func(outcome AttemptOutcome) bool {
+		return outcome.Attempt == first.Attempt && outcome.Reason == ownerPressureStop
+	})
+	if got.Losses != first.Losses || !stopped {
+		t.Fatalf("critical memory pressure changed loss or missed attempt history: attempt=%d losses=%d before=%d reason=%s history=%+v",
+			first.Attempt, got.Losses, first.Losses, got.Reason, got.AttemptHistory)
 	}
 }

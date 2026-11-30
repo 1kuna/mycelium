@@ -36,6 +36,11 @@ func (p *process) controlOwner(now time.Time, a Availability) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.ownerStop != "" {
+		// A cooperative save must give way if power or heat becomes unsafe.
+		if p.ownerStop == ownerCheckpointStop && p.job.Spec.localFiles() && !a.Available &&
+			(!a.freezeForOwner() || a.Reason == ownerIdleReason && !a.safeToSave) {
+			return false
+		}
 		p.deliverOwnerStopLocked(now)
 		return true
 	}
@@ -149,7 +154,7 @@ func (p *process) deliverOwnerStopLocked(now time.Time) {
 	if p.ownerStop == ownerPressureStop {
 		p.stopLocked(now, 0, true)
 	} else {
-		p.stopLocked(now, StopGrace, false)
+		p.stopLocked(now, p.moveGrace(StopGrace), false)
 	}
 }
 

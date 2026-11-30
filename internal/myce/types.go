@@ -975,6 +975,7 @@ type AttemptDirective struct {
 	Kill         bool                `json:"kill,omitempty"`
 	UserCancel   bool                `json:"user_cancel,omitempty"`
 	GraceSeconds float64             `json:"grace_seconds,omitempty"`
+	SaveAndExit  bool                `json:"save_and_exit,omitempty"`
 	PriorityStop *PriorityPreemption `json:"priority_stop,omitempty"`
 }
 type Result struct {

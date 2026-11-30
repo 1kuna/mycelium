@@ -214,6 +214,7 @@ type process struct {
 	cmd                *exec.Cmd
 	birth              string // Recorded at launch; never adopt a subsequently reused PID.
 	done               chan workerFinish
+	checkpointStopDir  string
 	stopAt             *time.Time
 	stopped            bool
 	polite             bool
@@ -268,6 +269,24 @@ func (p *process) cancelStarting() {
 func (p *process) stop(now time.Time, grace time.Duration, kill bool) {
 	p.stopDirective(now, grace, kill, false)
 }
+func (p *process) stopForMove(now time.Time, grace time.Duration) {
+	p.stop(now, p.moveGrace(grace), false)
+}
+
+func (p *process) moveGrace(grace time.Duration) time.Duration {
+	if p.job.Spec.localFiles() && (p.custodian == nil || p.custodian.snapshot().SaveAndExit) {
+		return checkpointExitGrace
+	}
+	return grace
+}
+
+func (p *process) applyStop(now time.Time, grace time.Duration, kill, userCancel, saveAndExit bool) {
+	if saveAndExit && !userCancel {
+		grace, kill = p.moveGrace(grace), false
+	}
+	p.stopDirective(now, grace, kill, userCancel)
+}
+
 func (p *process) stopService(now time.Time, grace time.Duration) {
 	if p.custodian != nil {
 		return // The service owns the connection, not this detached execution.
@@ -326,7 +345,7 @@ func (p *process) stopLocked(now time.Time, grace time.Duration, kill bool) {
 		p.stopRequested = now
 	}
 	immediateMemoryKill := kill && (p.outcome.RSSLimit.pool() != "" || p.ownerStop == ownerPressureStop)
-	if !immediateMemoryKill && (p.stopGroup || p.native != nil && !p.job.Spec.Needs.cpuOnly()) {
+	if grace >= 0 && !immediateMemoryKill && (p.stopGroup || p.native != nil && !p.job.Spec.Needs.cpuOnly()) {
 		if kill {
 			grace = p.stopGrace
 		}
@@ -339,12 +358,17 @@ func (p *process) stopLocked(now time.Time, grace time.Duration, kill bool) {
 		kill = grace == 0
 	}
 
-	if p.saveStopIntent != nil && !p.job.Spec.Needs.cpuOnly() {
+	if grace >= 0 && p.saveStopIntent != nil && !p.job.Spec.Needs.cpuOnly() {
 		deadline := now.Add(grace)
 		if p.stopAt != nil && p.stopAt.Before(deadline) {
 			deadline = *p.stopAt
 		}
 		_ = p.saveStopIntent(&deadline, p.userCancel)
+	}
+	if !kill && grace == checkpointExitGrace && !p.stopped {
+		if err := p.recordCheckpointStop(); err != nil {
+			return // Retry before signaling so the final save cannot race publication.
+		}
 	}
 	if !kill && !p.resumeOwnerLocked() {
 		return // Keep the stop pending until the owned tree can receive TERM.
@@ -363,15 +387,16 @@ func (p *process) stopLocked(now time.Time, grace time.Duration, kill bool) {
 		return
 	}
 	deadline := now.Add(grace)
-	if p.stopAt != nil && deadline.Before(*p.stopAt) {
+	if grace >= 0 && (p.stopAt != nil && deadline.Before(*p.stopAt) || p.stopped && p.stopAt == nil) {
 		p.stopAt = &deadline
 	}
 	if !p.stopped {
 		if !p.signalLocked(syscall.SIGTERM) {
 			return
 		}
-		deadline := now.Add(grace)
-		p.stopAt = &deadline
+		if grace >= 0 {
+			p.stopAt = &deadline
+		}
 		p.stopped = true
 	}
 }
@@ -1135,7 +1160,7 @@ func (w Worker) startContext(ctx context.Context, s *workerStore, j Job) (starte
 	} else if err = w.reportNativeCustody(j, s.state.Session, identity, identity, "started", cmd.Process.Pid); err != nil {
 		return nil, abort(s.startFailure(j, launchRefused, err))
 	}
-	p := &process{clock: w.Clock, cancelStart: w.cancelStart, job: j, stopAdmission: w.stopAdmission, stopGrace: w.AcceleratorStopGrace, cmd: cmd, birth: custody.Groups[cmd.Process.Pid][cmd.Process.Pid], done: make(chan workerFinish, 1), savePriorityStop: s.priorityStopRecorder(), memory: memoryAttempt}
+	p := &process{checkpointStopDir: s.dir, clock: w.Clock, cancelStart: w.cancelStart, job: j, stopAdmission: w.stopAdmission, stopGrace: w.AcceleratorStopGrace, cmd: cmd, birth: custody.Groups[cmd.Process.Pid][cmd.Process.Pid], done: make(chan workerFinish, 1), savePriorityStop: s.priorityStopRecorder(), memory: memoryAttempt}
 	var savedStopAt *time.Time
 	var savedUserCancel bool
 	p.saveStopIntent = func(deadline *time.Time, userCancel bool) error {

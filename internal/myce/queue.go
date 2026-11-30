@@ -1890,7 +1890,7 @@ func (q *Queue) maintainPass(plan, refreshStartReasons bool) {
 		// sessions. An expired stop deadline orders a kill; it is not release
 		// evidence. Confirmed worker loss is handled in the loop above.
 		releasePending := q.sharedWriter != nil && m != nil && !m.Gone && !j.ReleaseConfirmed
-		if !releasePending && (m == nil || m.Devices == nil) && !q.networkQuiet && !q.unreported[j.Machine] && j.State == "stopping" && !plannedPriorityStop(j) && expired(j.StopAt, now) {
+		if !releasePending && !q.saveAndExit(j) && (m == nil || m.Devices == nil) && !q.networkQuiet && !q.unreported[j.Machine] && j.State == "stopping" && !plannedPriorityStop(j) && expired(j.StopAt, now) {
 			if cancelled(j) {
 				q.finishCancellation(j)
 			} else {
@@ -3309,11 +3309,7 @@ func (q *Queue) reconcileAttemptReport(m *Machine, report *AttemptReport, progre
 	q.retainApplicationProgress(j, report, m)
 	q.retainLiveness(j, report)
 	if j.State == "stopping" {
-		reply.PriorityStop = priorityStop(j)
-		reply.UserCancel = cancelled(j)
-		reply.Stop = true
-		reply.Kill = expired(j.StopAt, q.clock.Now())
-		reply.GraceSeconds = j.StopAt.Sub(q.clock.Now()).Seconds()
+		return q.stoppingAttemptDirective(j)
 	}
 	return reply
 }

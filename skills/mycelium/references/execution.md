@@ -15,12 +15,13 @@ Point your framework at that path for binary or multi-file state. For JSON state
 use `save(value)` and `load()`.
 
 Save periodically and use `StopSignal` to save and exit on TERM. Close all
-saving children before leaving the save block. The block writes locally.
-Mycelium verifies and transfers the save after publication, and moves it to a
-compatible worker on resume. Job `progress` counts durable generations. On a
-NAS-backed queue, pending mirrors keep the previous generation as the resume
-point. The next save waits for durable acceptance. Keep the job and key through
-storage holds. See the [file checkpoint contract](https://github.com/1kuna/mycelium/blob/main/docs/files.md#local-file-checkpoint-generations).
+saving children before leaving the save block. On a cooperative move, the
+worker transfers your final local save after the command exits. Exit as soon
+as the local save returns. Mycelium retries a stalled transfer and resumes on
+a compatible worker from the newest accepted generation. Job `progress` counts
+durable generations. On a NAS-backed queue, a pending mirror leaves the previous
+generation as the resume point. A subsequent save waits for durable acceptance
+of the previous save. Keep the job and key through storage holds. See the [file checkpoint contract](https://github.com/1kuna/mycelium/blob/main/docs/files.md#local-file-checkpoint-generations).
 
 During a worker NAS outage, compatible production, deadline, experiment and
 test jobs can still run. Workers transfer file generations through the queue.
