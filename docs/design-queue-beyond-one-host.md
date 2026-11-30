@@ -374,8 +374,8 @@ returns 503.
 2. Run `myce queue cutover --verify-only --db COPY_DIR/queue.db --checkpoints
    CHECKPOINT_ROOT --file-store FILE_STORE`. It hashes every retained input,
    result, file-store checkpoint, pending delivery and frozen bundle that the
-   database references. It skips worker-local custody and the configured model
-   catalog, whose bytes are not in the store.
+   database references. It skips the configured model catalog, whose bytes are
+   not in the store.
 
 Expected output:
 
