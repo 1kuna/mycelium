@@ -18,10 +18,6 @@ func launchAttemptCustodian(ctx context.Context, c ServiceConfig, dir, id string
 	return launchDarwinCustodian(ctx, c, dir, id, &execution)
 }
 
-func launchCustodian(ctx context.Context, c ServiceConfig, dir, id string) error {
-	return launchDarwinCustodian(ctx, c, dir, id, nil)
-}
-
 func launchDarwinCustodian(ctx context.Context, c ServiceConfig, dir, id string, execution *Execution) error {
 	quote := func(s string) string {
 		var out strings.Builder

@@ -1,7 +1,6 @@
 package myce
 
 import (
-	"fmt"
 	"testing"
 	"time"
 )
@@ -14,51 +13,6 @@ func backfillMachine(id string, ram float64) Machine {
 	m.HostMemoryBudgetGB = ram
 	m.Devices = []MachineDevice{{ID: "0", Platform: "cuda", Identity: "cuda-0", Fingerprint: "cuda", Selector: "0", UnifiedMemory: true, MemoryMode: "fixed", TotalMemoryGB: ram, BudgetGB: ram, FreeMemoryGB: ram}}
 	return m
-}
-
-// Backfill tests exercise placement over an existing fleet, not enrollment
-// throughput. Enroll one representative peer through Checkin, then load identical
-// idle peers in one durable fixture transaction. Every distinct physical host
-// remains visible to every real submission/check-in/completion below; four hosts
-// cover the multi-host placement fence as fully as 200 did (#1086 coverage check).
-func seedBackfillPeers(t *testing.T, q *Queue, exemplar string, hosts int) {
-	t.Helper()
-	accepted := q.s.Machines[exemplar]
-	if err := q.update(func() error {
-		q.contactMu.Lock()
-		defer q.contactMu.Unlock()
-		for i := 2; i < hosts; i++ {
-			// Keep queue-owned fields too (including CPU-ledger mode). Nested
-			// public inventory is independent of the accepted representative.
-			peer := *accepted
-			inventory := cloneMachine(accepted)
-			peer.CapabilityProfile, peer.Devices = inventory.CapabilityProfile, inventory.Devices
-			peer.ID = fmt.Sprintf("peer-%03d", i)
-			peer.HostID, peer.Session = peer.ID, "session-"+peer.ID
-			q.touchMachine(peer.ID)
-			q.s.Machines[peer.ID] = &peer
-			// These peers have the same accepted cadence/session evidence,
-			// rather than becoming cold workers that placement cannot use.
-			contact := *q.contacts[exemplar]
-			contact.session, contact.pending = peer.Session, nil
-			q.editContact(peer.ID)
-			q.contacts[peer.ID] = &contact
-			evidence := q.s.ContactEvidence[exemplar]
-			evidence.Session = peer.Session
-			q.s.ContactEvidence[peer.ID] = evidence
-		}
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if len(q.s.Machines) != hosts {
-		t.Fatalf("backfill fixture has %d hosts, want %d", len(q.s.Machines), hosts)
-	}
-	for _, peer := range q.s.Machines {
-		if q.workerLossAllowance(peer) <= 0 {
-			t.Fatalf("backfill fixture peer %s has no qualified cadence", peer.ID)
-		}
-	}
 }
 
 func TestHostBackfillExtensionCheckRespectsRetainedCardCustody(t *testing.T) {

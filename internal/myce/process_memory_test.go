@@ -1,54 +1,11 @@
 package myce
 
 import (
-	"context"
 	"os"
 	"path/filepath"
-	"sync"
 	"testing"
 	"time"
 )
-
-// A worker without cgroups (macOS) samples the attempt's process group.
-func processMemoryWorker(t *testing.T, resident uint64) (Worker, *[]map[int]bool) {
-	t.Helper()
-	w := recoveryWorker(t)
-	w.HostMemorySource = func(context.Context) (float64, error) { return 64, nil }
-	var mu sync.Mutex
-	var groups []map[int]bool
-	w.processMemory = &processMemoryProbe{
-		Pressure: func(context.Context) (*gpuHostState, error) {
-			return &gpuHostState{available: 64, level: 1}, nil
-		},
-		Resident: func(ids map[int]bool) (uint64, int, error) {
-			mu.Lock()
-			defer mu.Unlock()
-			groups = append(groups, ids)
-			return resident, len(ids), nil
-		},
-	}
-	return w, &groups
-}
-
-func runProcessMemoryAttempt(t *testing.T, w Worker) Result {
-	t.Helper()
-	store, err := w.openStore()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer store.close()
-	j := recoveryJob(t, []string{"sleep", "1"})
-	j.Spec.Resumable = false
-	j.Spec.Needs = ResourceNeeds{CPUCores: 1, HostMemoryGB: 1, Platform: Platform{Required: []string{"cpu"}}}
-	p, err := startAfterFixtureInputs(t, w, store, j)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return d5Finish(t, p)
-}
-
-// Host-wide macOS swap or pressure cannot say this attempt was constrained, so
-// a darwin attempt must never wipe peaks other hosts learned (#211 review).
 
 func TestProcessGroupResident(t *testing.T) {
 	out := []byte("  10   10  1024\n  11   10  2048\n  12   99  4096\n")

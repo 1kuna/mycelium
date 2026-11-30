@@ -2,7 +2,6 @@ package myce
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -444,12 +443,4 @@ func awaitQueueWrite[T any](t *testing.T, ch <-chan T) T {
 		var zero T
 		return zero
 	}
-}
-
-func (e *memoryEvidence) persist(tx *sql.Tx) error {
-	var batch queueWriteBatch
-	if err := e.prepareWrite(&batch); err != nil {
-		return err
-	}
-	return batch.applyRows(context.Background(), tx, nil)
 }

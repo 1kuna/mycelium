@@ -68,23 +68,6 @@ func reopenQueue(t *testing.T, q *Queue, clock *fakeClock) *Queue {
 	return reopened
 }
 
-// One unified CUDA machine worker (96 GiB allowance; 81 GiB physical room
-// above the 25 GiB floor) owning its card and CPU targets.
-func unifiedGPUFixture(t *testing.T, unified bool) (*Queue, *fakeClock, Machine) {
-	t.Helper()
-	q, clock := fixture(t)
-	m := unifiedCUDAAdmissionMachine()
-	m.ExtensionFingerprint = "cuda-v1"
-	d := MachineDevice{ID: "0", Platform: "cuda", Identity: "synthetic-gb10", Selector: "0", MemoryMode: "unified", BudgetGB: 96, FreeMemoryGB: 96, ReserveMemoryGB: 25, UnifiedMemory: true, MemoryMeasured: true, ExtensionFingerprint: "cuda-v1"}
-	if !unified {
-		m.UnifiedMemory, m.CapabilityProfile.MemoryLayout = false, "separate"
-		d.MemoryMode, d.UnifiedMemory = "separate", false
-	}
-	m.Devices = []MachineDevice{d}
-	machineCheck(t, q, m)
-	return q, clock, m
-}
-
 // `myce run --gpu cuda -- CMD` with no --mem or --host-mem.
 func plainGPUSpec() Spec {
 	return Spec{Name: "one-off", Project: "gpu-project", Priority: "experiment", Run: RunSpec{Command: []string{"echo", "done"}}, Needs: ResourceNeeds{CPUCores: 1, Platform: Platform{Required: []string{"cuda"}}}}
