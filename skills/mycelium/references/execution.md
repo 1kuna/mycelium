@@ -18,7 +18,10 @@ Use `checkpoint.due()` at safe work boundaries and `StopSignal` to save and
 exit on TERM. Use `save(state, format="torch", expected_bytes=N)` and
 `load(format="torch")` for portable PyTorch state dictionaries.
 Close all saving children before leaving the save block. On a cooperative move, the
-worker transfers your final local save after the command exits. Exit as soon
+worker transfers your final local save after the command exits. A lent Mac
+that reports impending sleep hands its work off at once from the last accepted
+generation. For work that cannot save, placement weighs each host's measured
+interruptions against the expected run length. Exit as soon
 as the local save returns. Mycelium retries a stalled transfer and resumes on
 a compatible worker from the newest accepted generation. Job `progress` counts
 durable generations. On a NAS-backed queue, a pending mirror leaves the previous

@@ -1,6 +1,6 @@
 # Submit
 
-Detail for the ladder in [the guide](../SKILL.md): ways to submit, needs,
+Detail for "Submit" in [the guide](../SKILL.md#1-submit): ways to submit, needs,
 source and keys, environments, isolation, models, inputs, checkpoints and
 placement restrictions.
 
@@ -20,6 +20,12 @@ placement restrictions.
   staged input files and notifier configuration.
 - Job file: `myce submit FILE`, or Python `client.submit(spec)`. Use it for
   `after:` stages and specs you build in code.
+
+For main-merge CI, commit an adapter entry with the suite command, `needs`
+and any platform targets. The [shared CI listener](https://github.com/1kuna/mycelium/blob/main/docs/development.md#reuse-the-ci-listener)
+runs the exact event SHA and waits once per entry. Use `source-only` for an
+archive without Git metadata, or `full-history` with checkout `fetch-depth: 0`
+and the documented restore command for Git-aware tests.
 
 Put requirements, class, commands and I/O up front in an entry or spec, and
 opt-ins under [`advanced`](https://github.com/1kuna/mycelium/blob/main/docs/jobs.md#advanced-settings).
