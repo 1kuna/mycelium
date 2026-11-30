@@ -44,6 +44,12 @@ func TestJoinGPUDetection(t *testing.T) {
 			if err != nil || got != want {
 				t.Fatalf("got %+v, %v; want %+v", got, err, want)
 			}
+			if tc.platform == "xpu" {
+				got, err = detectJoinGPU(context.Background(), probe, joinGPUOptions{platform: "xpu", mode: "auto"}, nil)
+				if err != nil || got != want {
+					t.Fatalf("explicit XPU: got %+v, %v; want %+v", got, err, want)
+				}
+			}
 		})
 	}
 }
@@ -140,26 +146,16 @@ func TestJoinRejectsRetiredAndUnrelatedFlags(t *testing.T) {
 		args []string
 		want string
 	}{
-		{[]string{"join", "--laptop"}, "detects battery and chassis"},
-		{[]string{"join", "--memory-gb", "8"}, "measures available CPU and memory"},
-		{[]string{"join", "--curve-max-concurrency", "2"}, "placement learns from accepted job runs"},
+		{[]string{"join", "--laptop"}, "flag provided but not defined: -laptop"},
+		{[]string{"join", "--memory-gb", "8"}, "flag provided but not defined: -memory-gb"},
+		{[]string{"join", "--curve-max-concurrency", "2"}, "flag provided but not defined: -curve-max-concurrency"},
 		{[]string{"join", "--db", "db"}, "flag provided but not defined: -db"},
 		{[]string{"leave", "--gpu", "metal"}, "flag provided but not defined: -gpu"},
 		{[]string{"uninstall", "--gpu", "metal"}, "flag provided but not defined: -gpu"},
-		{[]string{"install", "worker", "--desktop"}, "detects battery and chassis"},
+		{[]string{"install", "worker", "--desktop"}, "flag provided but not defined: -desktop"},
 	} {
 		if err := run(tc.args); err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("%v: %v", tc.args, err)
-		}
-	}
-}
-
-func TestJoinAcceptsOnboardingBenchmarkFlag(t *testing.T) {
-	t.Setenv("MYCE_TOKEN", "test-only-token")
-	for _, value := range []string{"true", "false"} {
-		err := run([]string{"join", "--gpu", "fake", "--heartbeat", "0", "--onboarding-benchmark=" + value})
-		if err == nil || err.Error() != "heartbeat must be positive" {
-			t.Fatalf("flag %s: %v", value, err)
 		}
 	}
 }

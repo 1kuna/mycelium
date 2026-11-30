@@ -15,7 +15,7 @@ func TestInstallSuccessOutputRequiresSuccessfulInstall(t *testing.T) {
 	for _, mode := range []string{"dry-run", "dry-storage-refusal", "storage-refusal", "install-failure", "success"} {
 		t.Run(mode, func(t *testing.T) {
 			home := t.TempDir()
-			args := []string{"install", "worker", "--gpu", "fake", "--memory-mode", "fixed", "--memory-gb", "2", "--allow-deviceless", "--nas", home}
+			args := []string{"install", "worker", "--gpu", "fake", "--fake-memory-gb", "2", "--allow-deviceless", "--nas", home}
 			storageRefusal := mode == "storage-refusal" || mode == "dry-storage-refusal"
 			dry := mode == "dry-run" || mode == "dry-storage-refusal"
 			if storageRefusal {

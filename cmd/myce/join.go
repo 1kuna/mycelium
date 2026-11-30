@@ -16,6 +16,17 @@ type joinGPUOptions struct {
 }
 
 func detectJoinGPU(ctx context.Context, probe myce.MachineProbe, options joinGPUOptions, explicit map[string]bool) (joinGPUOptions, error) {
+	if options.platform == "xpu" && !explicit["memory-mode"] && !explicit["memory-gb"] {
+		ctx, cancel := myce.SetupTimeout(ctx)
+		defer cancel()
+		detected, err := myce.PreflightHardware(ctx, myce.ServiceConfig{
+			Device: options.device, Detection: myce.Detection{Platform: "xpu", MemoryMode: "auto"},
+		}, probe)
+		if err != nil {
+			return options, err
+		}
+		options.mode, options.memory, options.reserve = detected.MemoryMode, detected.MemoryGB, detected.ReserveGB
+	}
 	if options.platform != "" {
 		return options, nil
 	}

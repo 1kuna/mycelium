@@ -145,7 +145,7 @@ type ServiceConfig struct {
 	WorkerUser            string        `json:"worker_user"`
 	WorkerHome            string        `json:"worker_home"`
 	LocalDisableReceipts  bool          `json:"local_disable_receipts"`
-	OnboardingBenchmark   bool          `json:"onboarding_benchmark"`
+	LegacyWorkerOptions   bool          `json:"-"` // Detected only while reading an older config.
 	JoiningFile           string        `json:"joining_file"`
 	EnvironmentFile       string        `json:"environment_file"`
 	HostID                string        `json:"host_id"`
@@ -793,11 +793,14 @@ func ReadServiceConfig(path string) (ServiceConfig, error) {
 	decoder.DisallowUnknownFields()
 	// Old saved configs can outlive a binary upgrade. Decode retired keys only
 	// at this boundary; they are neither settings nor part of the saved config.
-	e = decoder.Decode(&struct {
+	saved := struct {
 		*ServiceConfig
-		DockerEndpoint     json.RawMessage `json:"docker_endpoint"`
-		ContainerRetention json.RawMessage `json:"container_retention"`
-	}{ServiceConfig: &c})
+		DockerEndpoint      json.RawMessage `json:"docker_endpoint"`
+		ContainerRetention  json.RawMessage `json:"container_retention"`
+		OnboardingBenchmark json.RawMessage `json:"onboarding_benchmark"`
+	}{ServiceConfig: &c}
+	e = decoder.Decode(&saved)
+	c.LegacyWorkerOptions = c.Role == "worker" && saved.OnboardingBenchmark != nil
 	if e == nil {
 		_, e = deviceAllowance(c.Device)
 	}
@@ -1068,7 +1071,7 @@ func (c ServiceConfig) Args() []string {
 		// automatic port in systemd's argv that can become stale after fallback.
 		args = append(args, "--service-config", c.Config)
 	} else {
-		args = []string{"join", "--reserve-cpu-cores", strconv.Itoa(c.CPUReserveCores), "--cpu-budget-cores", strconv.Itoa(c.CPUBudgetCores), "--host-memory-budget-gb", strconv.FormatFloat(c.HostMemoryBudgetGB, 'f', -1, 64), "--memory-ceiling-slack-gb", strconv.FormatFloat(c.MemoryCeilingSlackGB, 'f', -1, 64), "--memory-swap-max-bytes", strconv.FormatInt(c.MemorySwapMaxBytes, 10), "--name", c.Name, "--gpu", c.Detection.Platform, "--memory-mode", c.Detection.MemoryMode, "--memory-gb", strconv.FormatFloat(c.Detection.MemoryGB, 'f', -1, 64), "--reserve-memory-gb", strconv.FormatFloat(c.Detection.ReserveGB, 'f', -1, 64), "--state-dir", c.State, "--checkpoint-root", c.Checkpoints, "--job-file-root", c.NAS, "--model-root", c.ModelRoot, "--model-cache", c.ModelCache, "--model-cache-bytes", strconv.FormatInt(c.ModelCacheBytes, 10), "--environment-root", c.EnvironmentRoot, "--environment-cache", c.EnvironmentCache, "--environment-cache-bytes", strconv.FormatInt(c.EnvironmentCacheBytes, 10)}
+		args = []string{"join", "--memory-swap-max-bytes", strconv.FormatInt(c.MemorySwapMaxBytes, 10), "--name", c.Name, "--gpu", c.Detection.Platform, "--state-dir", c.State, "--checkpoint-root", c.Checkpoints, "--job-file-root", c.NAS, "--model-root", c.ModelRoot, "--model-cache", c.ModelCache, "--model-cache-bytes", strconv.FormatInt(c.ModelCacheBytes, 10), "--environment-root", c.EnvironmentRoot, "--environment-cache", c.EnvironmentCache, "--environment-cache-bytes", strconv.FormatInt(c.EnvironmentCacheBytes, 10)}
 	}
 	if c.Role == "worker" {
 		if c.ModelListen != "" {
@@ -1086,7 +1089,6 @@ func (c ServiceConfig) Args() []string {
 		if c.GPUTelemetryHelper != "" {
 			args = append(args, "--gpu-telemetry-helper", c.GPUTelemetryHelper)
 		}
-		args = append(args, "--daily-use="+strconv.FormatBool(c.DailyUse), "--laptop="+strconv.FormatBool(c.Laptop), "--desktop="+strconv.FormatBool(c.Desktop))
 		for _, root := range c.NativeReadRoots {
 			args = append(args, "--native-read-root", root)
 		}
@@ -1100,9 +1102,6 @@ func (c ServiceConfig) Args() []string {
 
 		if c.Enrollment {
 			args = append(args, "--enrollment")
-		}
-		if c.OnboardingBenchmark {
-			args = append(args, "--onboarding-benchmark")
 		}
 	}
 	if c.LogRetention > 0 {
@@ -1131,13 +1130,7 @@ func (c ServiceConfig) Args() []string {
 		} else if c.EnvironmentFile == "" {
 			args = append(args, "--queue", c.Queue)
 		}
-		if c.HostMemoryBudgetMeasured {
-			args = append(args, "--host-memory-budget-measured")
-		}
-		args = append(args, "--host-id", c.HostID, "--reserve-host-memory-gb", strconv.FormatFloat(c.ReserveHostMemoryGB, 'f', -1, 64), "--heartbeat", c.Heartbeat.String())
-		if c.RequireMemoryCeilings {
-			args = append(args, "--require-memory-ceilings")
-		}
+		args = append(args, "--host-id", c.HostID, "--heartbeat", c.Heartbeat.String())
 		if c.Device != "" {
 			args = append(args, "--device", c.Device)
 		}

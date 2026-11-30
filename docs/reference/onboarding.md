@@ -202,9 +202,9 @@ The profile reports `hardware-facts-only; throughput pending` (the wording is
 kept for the adjacent release). Facts refresh when the hypha starts again.
 Joining runs no benchmark: placement uses declared resources, hardware profiles
 and each kind of work's last accepted duration on each target (MY-49). The
-onboarding benchmark, `myce benchmark` and reference curves are retired;
-Existing service units can still pass `--onboarding-benchmark`. The retired
-`--curve-max-concurrency` flag is rejected.
+onboarding benchmark, `myce benchmark` and reference curves are retired. Older
+service units and saved worker configs still load on upgrade with a one-line
+notice when legacy options are used.
 
 Discovery, pinned authority and profile checks are covered by laptop fixtures.
 Native cross-machine evidence and outstanding boundaries are owned by

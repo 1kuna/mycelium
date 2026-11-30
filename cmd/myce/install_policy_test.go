@@ -16,7 +16,7 @@ func TestInstallCLIPolicyDryRun(t *testing.T) {
 		{"zero weight", "queue", "projects.yaml", "fixture:\n  weight: 0\n", "positive finite weight"},
 		{"deadline call priority", "queue", "projects.yaml", "fixture:\n  weight: 1\n  default_call_priority: deadline\n", "default_call_priority must be experiment or production"},
 		{"empty host", "queue", "hosts.yaml", "hosts:\n  '':\n    production_hold: true\n", "host name is required"},
-		{"worker ignores policy", "worker", "hosts.yaml", "hosts:\n  fixture:\n    production_idle: 10s\n", ""},
+		{"worker rejects queue policy", "worker", "hosts.yaml", "", "flag provided but not defined: -host-config"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			home := t.TempDir()
@@ -43,9 +43,9 @@ func TestInstallCLIPolicyDryRun(t *testing.T) {
 				args = append(args, "--environment-cache-bytes", "1048576")
 			}
 			err := setupCommandWithProbe(args, dryInstallProbe(t, home, probe), home)
-			if tc.reason == "" {
-				if err != nil {
-					t.Fatal(err)
+			if tc.role == "worker" {
+				if err == nil || !strings.Contains(err.Error(), tc.reason) {
+					t.Fatalf("worker accepted a queue policy option: %v", err)
 				}
 				return
 			}

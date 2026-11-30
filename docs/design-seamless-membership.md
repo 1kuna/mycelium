@@ -20,7 +20,7 @@ just be getting more and more bloated rather than more and more seamless."
 
 ## 1. The journey on a MacBook Pro
 
-**Adding it: one command.** On any fleet machine, `myce invite` prints one line. Paste it into the MacBook's terminal. It downloads and verifies `myce`, installs the service and waits until the fleet sees the laptop. This part already exists (#108 option A). What changes is that the line needs nothing appended. Today the owner has to add `--daily-use --laptop`, and only "if `myce install worker --help` on that machine lists them" (`docs/operations.md`), and enrollment refuses without a NAS path. Instead, the worker detects the battery and becomes a *personal machine*. It joins without a NAS, using the verified queue file transport that NAS-less fleets already use. A "one click" menu-bar item is optional, in phase 5.
+**Adding it: one command.** On any fleet machine, `myce invite` prints one line. Paste it into the MacBook's terminal. It downloads and verifies `myce`, installs the service and waits until the fleet sees the laptop. This part already exists (#108 option A). What changes is that the line needs nothing appended. Previously the owner had to select the participation mode and supply a NAS path. The worker detects the battery and becomes a *personal machine*. It joins without a NAS, using the verified queue file transport that NAS-less fleets already use. A "one click" menu-bar item is optional, in phase 5.
 
 **"When I'm not on it" is measured, not configured.** The macOS worker already reads four things without any special permissions: how long since the last keyboard or trackpad input, whether it's on external power, its thermal state, and whether it's awake (`docs/reference/shared-and-polite-hosts.md`). It learns how long your pauses usually last from your own input history (`internal/myce/availability.go:148`), so walking away for coffee is not mistaken for leaving. The laptop lends when there has been no input for longer than your usual pause, it's plugged in and it's cool. It never lends on battery.
 
@@ -68,7 +68,7 @@ just be getting more and more bloated rather than more and more seamless."
 | # | Piece | Today | Missing | Size | Issues |
 | --- | --- | --- | --- | --- | --- |
 | 1 | Freeze on owner return | Kills work that can't save; 10 s for work that can | SIGSTOP/SIGCONT the process group, the park-or-restart rule, status line | S–M | new |
-| 2 | Personal machine by default | `--daily-use`, `--laptop`, `--desktop` flags | Detect the battery, drop the flags | S | #108 (B4, B8) |
+| 2 | Personal machine by default | Manually selected machine mode | Detect the battery, drop the flags | S | #108 (B4, B8) |
 | 3 | Joining without a NAS | Enrollment requires a NAS | Personal machines use the file transport (it already runs during NAS outages) | S | #108 (B3) |
 | 4 | Sleep notice | Treated as a sudden loss after the allowance | Tell the queue before sleep; move at once | S–M | #108 (B8) |
 | 5 | Lend while plugged in | The worker never prevents sleep | A power assertion while lending on AC, if approved | S | decision 3 |
@@ -90,8 +90,8 @@ MY-64 (2026-11-29) clarifies the 2026-11-24 "doesn't mean i don't want it" answe
 
 | Rank | Cut | Evidence | Becomes |
 | --- | --- | --- | --- |
-| 1 | Machine-mode and sizing flags: `--daily-use --laptop --desktop --cpu-budget-cores --reserve-cpu-cores --reserve-host-memory-gb --reserve-memory-gb --host-memory-budget-gb --memory-gb --memory-ceiling-slack-gb --memory-mode --require-memory-ceilings` | MY-61 and MY-63 already say these should be measured. `--daily-use` help still says "5 idle minutes", but idle is learned. | Detected and measured. Gone from help. |
-| 2 | One flag set shared by every worker and queue command | `myce join --help` and `myce leave --help` each list 110 flags, including queue database, file-store and model flags. `uninstall` accepts 79 of the 80 install flags. | Each command shows only its own flags. Retired flags such as `--curve-max-concurrency` ("retired; ignored") are deleted. |
+| 1 | Machine-mode and sizing flags | MY-61 and MY-63 call for measured capacity. | Detect the machine mode and measure capacity. Keep the recorded host exceptions under `myce host`. |
+| 2 | One flag set shared by every worker and queue command | Membership help exposed queue database, file-store and model options. | Each command accepts and shows its own flags. Retired options are removed. |
 | 3 | Three checkpoint contracts and their knobs: `checkpoint: local_first`, `disk.checkpoint_bytes`, `--checkpoint-root`, `--checkpoints`, `--checkpoint-expiry-grace`, payload writes to the NAS | Seven open NAS-checkpoint issues (row 7 above). The checkpoint section of `docs/files.md` alone runs to about 400 lines. | One helper. Using it is what makes a job resumable. The NAS is only a mirror. The old path is deleted after the MY-42 floor check. |
 | 4 | Seven ways to take a machine out: `leave`, `leave --now`, `host drain`, `host disable [--stop]`, `exclude`, `reserve`, `--max-jobs` | Agents and owners have to pick the right one, and an internal review on 2026-11-29 found 44 of 63 active jobs paused, several of them as manual yields | The user sees *lending / not now / remove*. The operator tools stay under `myce host` and drop out of the skill. |
 | 5 | Six separate stop paths and graces: owner return (10 s or 0), leave (2 min), GPU (10 s), `--production-stop-grace`, `--preemption-stop-grace`, and scarce-yield's final-save contract | `queue.go:34`, `priority_preemption.go:112,124`, `availability.go:353` | One move path. The grace comes from the job's measured save time. |

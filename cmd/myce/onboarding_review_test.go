@@ -8,7 +8,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strings"
 	"testing"
 	"testing/fstest"
 
@@ -134,8 +133,5 @@ func TestReviewDesktopTrueSurvivesInstallRerun(t *testing.T) {
 	got, err := myce.ReadServiceConfig(c.Config)
 	if err != nil || !got.Desktop || !got.DailyUse || got.Laptop {
 		t.Fatal("desktop policy lost", err)
-	}
-	if !strings.Contains(strings.Join(got.Args(), " "), "--desktop=true") {
-		t.Fatal("desktop lost from service command")
 	}
 }

@@ -191,6 +191,9 @@ func runWithJoiningDiscovery(args []string, probe myce.MachineProbe, joiningDisc
 		return excludeCommand(context.Background(), args[1:], os.Stdout)
 	}
 	if args[0] == "host" {
+		if len(args) > 1 && args[1] == "install" {
+			return setupCommand(args)
+		}
 		return hostMaintenanceCommand(context.Background(), args[1:], os.Stdout)
 	}
 	if args[0] == "resolve-custodian-startup" {
@@ -346,7 +349,6 @@ func runWithJoiningDiscovery(args []string, probe myce.MachineProbe, joiningDisc
 	jobFileRoot := f.String("job-file-root", "", "local shared-storage root for extension job inputs/outputs")
 	cacheRoot := f.String("model-cache", "", "worker local model cache directory")
 	secretRoot := f.String("secret-root", "", "worker-local directory of mode-0600 named secrets")
-	f.String("model-approval-root", "", "retired")
 	modelRoot := f.String("model-root", "", "worker model source/acquisition root on NAS or local disk")
 	var nativeReadRoots, nativeExecuteRoots myce.NativeRootPaths
 	f.Var(&nativeReadRoots, "native-read-root", "operator-granted native read-only root (absolute; repeat; empty clears)")
@@ -392,15 +394,13 @@ func runWithJoiningDiscovery(args []string, probe myce.MachineProbe, joiningDisc
 	modelListen := f.String("model-listen", "127.0.0.1:0", "worker model proxy listen address")
 	modelAdvertise := f.String("model-advertise", "", "worker model proxy URL reachable by queue")
 	enrollment := f.Bool("enrollment", false, "record small runner smoke and exact-session enrollment")
-	// The installed argv still renders onboarding-benchmark for older configs.
-	f.String("curve-max-concurrency", "", "retired")
-	f.Bool("onboarding-benchmark", false, "retired; ignored")
 	dailyUse := f.Bool("daily-use", false, "take work only after 5 idle minutes, on external power, with known safe heat signals")
 	laptop := f.Bool("laptop", false, "require external power even in dedicated mode")
 	desktop := f.Bool("desktop", false, "declare a desktop; allow GPU-only thermal coverage on external power")
 	maxJobs := f.Int("max-jobs", 0, "optional maximum simultaneous jobs/calls per physical host (0 means unlimited)")
 	workers := f.Int("workers", 2, "fake workers in dev mode")
 	fakeGPUs := f.Int("fake-gpus", 1, "GPU components per fake machine in dev mode (use --workers 1)")
+	fakeMemory := f.Float64("fake-memory-gb", 0, "simulated memory per fake worker in GiB")
 	fakeUnifiedMemory := new(bool)
 	if args[0] == "dev" {
 		f.BoolVar(fakeUnifiedMemory, "fake-unified-memory", false, "simulate unified GPU memory with one fake worker")
@@ -434,35 +434,13 @@ func runWithJoiningDiscovery(args []string, probe myce.MachineProbe, joiningDisc
 		f.Int64Var(logAfter, "after", 0, "resume logs after this sequence cursor")
 	}
 	follow := f.Bool("follow", false, "follow logs until the job is terminal")
-	if args[0] == "status" || args[0] == "logs" {
-		f.Usage = func() {
-			help := flag.NewFlagSet("myce "+args[0], flag.ContinueOnError)
-			help.SetOutput(f.Output())
-			option := "full"
-			if args[0] == "logs" {
-				option = "follow"
-			}
-			names := []string{"queue", "token", "config", "joining-file", option}
-			if args[0] == "logs" {
-				names = append(names, "after")
-			}
-			if args[0] == "status" {
-				names = append(names, "history", "json", "sections", "section-detail", "idle-since", "idle-intervals")
-			}
-			for _, name := range names {
-				v := f.Lookup(name)
-				help.Var(v.Value, v.Name, v.Usage)
-				help.Lookup(name).DefValue = v.DefValue
-			}
-			fmt.Fprintf(f.Output(), "Usage of myce %s", args[0])
-			if args[0] == "logs" {
-				fmt.Fprint(f.Output(), " <id>")
-			}
-			fmt.Fprintln(f.Output(), " [flags]:")
-			help.PrintDefaults()
-		}
+	if args[0] == "join" {
+		f.BoolFunc("onboarding-benchmark", "", func(value string) error {
+			_, err := strconv.ParseBool(value)
+			return err
+		})
 	}
-	f = membershipFlags(f)
+	f = runtimeFlags(f)
 	parse := f.Parse
 	switch args[0] {
 	case "status", "logs", "ledger", "submit", "cancel":
@@ -478,25 +456,21 @@ func runWithJoiningDiscovery(args []string, probe myce.MachineProbe, joiningDisc
 		// Keep explicit foreground authority independent of the installed worker.
 		installedClient = false
 	}
-	var retiredFlag error
-	f.Visit(func(option *flag.Flag) {
-		if option.Name == "curve-max-concurrency" {
-			retiredFlag = errors.New("--curve-max-concurrency is retired: placement learns from accepted job runs automatically")
-		}
-		if option.Name == "model-approval-root" {
-			retiredFlag = &myce.HTTPError{Code: "model_local_source_retired", Message: "stage verified weights under the configured model root (docs/services.md)"}
-		}
-	})
-	if retiredFlag != nil {
-		return retiredFlag
-	}
-	if args[0] == "join" && *serviceConfigPath == "" {
-		if err := checkDetectedMachineFlags(f, *gpu == "fake"); err != nil {
+	var workerConfig *myce.ServiceConfig
+	if args[0] == "join" {
+		var err error
+		workerConfig, err = loadJoinSettings(f, *serviceConfigPath, *name, os.Stderr)
+		if err != nil {
 			return err
 		}
-	}
-	if *serviceConfigPath != "" && *desktop && *laptop {
-		return errors.New("--desktop and --laptop are mutually exclusive")
+		if workerConfig == nil {
+			if *fakeMemory != 0 && *gpu != "fake" {
+				return errors.New("--fake-memory-gb requires --gpu fake")
+			}
+			*memory = *fakeMemory
+		} else if *desktop && *laptop {
+			return errors.New("installed worker cannot be both a desktop and a laptop")
+		}
 	}
 	if args[0] == "dev" && *token == "" {
 		*token = "dev-token"
@@ -655,14 +629,14 @@ func runWithJoiningDiscovery(args []string, probe myce.MachineProbe, joiningDisc
 		if f.NArg() != 0 {
 			return errors.New("unexpected dev arguments; use myce dev clock advance <duration>")
 		}
-		if *memory == 0 {
-			*memory = 64
+		if *fakeMemory == 0 {
+			*fakeMemory = 64
 		}
 		policies, e := myce.ReadProjectPolicies(*projectConfig)
 		if e != nil {
 			return e
 		}
-		d, err := myce.StartDev(myce.DevConfig{EnvironmentCacheLimit: *environmentLimit, OutputDeliveryRoot: *outputDeliveryRoot, Devices: *fakeGPUs, FakeUnifiedMemory: *fakeUnifiedMemory, ProductionInfrastructureRetries: productionRetries, FileStore: *fileStore, FileStoreLimit: *fileStoreLimit, FileStoreProductionReserve: *fileStoreProductionReserve, FileRetention: *fileRetention, NASCheckpoints: nasConfigured, ExtensionRoot: *extensionRoot, JobFileRoot: *jobFileRoot, HostPolicies: hosts, HostID: *hostID, ProjectPolicies: policies, EnvironmentConfig: ec, ModelConfig: mc, Address: *address, Database: *db, Checkpoints: *checkpoint, Token: *token, GPU: *gpu, Environments: split(*environments), Models: split(*models), Workers: *workers, CPUReserveCores: *cpuReserve, CPUBudgetCores: *cpuBudget, MemoryGB: *memory, Interval: *heartbeat})
+		d, err := myce.StartDev(myce.DevConfig{EnvironmentCacheLimit: *environmentLimit, OutputDeliveryRoot: *outputDeliveryRoot, Devices: *fakeGPUs, FakeUnifiedMemory: *fakeUnifiedMemory, ProductionInfrastructureRetries: productionRetries, FileStore: *fileStore, FileStoreLimit: *fileStoreLimit, FileStoreProductionReserve: *fileStoreProductionReserve, FileRetention: *fileRetention, NASCheckpoints: nasConfigured, ExtensionRoot: *extensionRoot, JobFileRoot: *jobFileRoot, HostPolicies: hosts, HostID: *hostID, ProjectPolicies: policies, EnvironmentConfig: ec, ModelConfig: mc, Address: *address, Database: *db, Checkpoints: *checkpoint, Token: *token, GPU: *gpu, Environments: split(*environments), Models: split(*models), Workers: *workers, MemoryGB: *fakeMemory, Interval: *heartbeat})
 		if err != nil {
 			return err
 		}
@@ -984,16 +958,9 @@ func runWithJoiningDiscovery(args []string, probe myce.MachineProbe, joiningDisc
 		}
 		w := myce.Worker{JoiningNetwork: joiningNetwork, NativeReadRoots: []string(nativeReadRoots), NativeExecuteRoots: []string(nativeExecuteRoots), AcceleratorStopGrace: *productionGrace, Enrollment: *enrollment, DeviceSettings: deviceConfig, FileCacheRoot: *fileCache, FileCacheLimit: *fileCacheLimit, DailyUse: *dailyUse, Laptop: *laptop, Desktop: *desktop, ExtensionRoot: *extensionRoot, JobFileRoot: *jobFileRoot, RequireMemoryCeilings: *requireCeilings, MemorySwapMaxBytes: *memorySwap, GPUTelemetryHelper: *gpuTelemetryHelper, LogRetention: *logRetention, Unit: workerUnit, SuperviseProcess: true, HostMemoryReserveGB: ramReserve, DeviceBinding: binding, EnvironmentSourceRoot: *environmentSourceRoot, EnvironmentRoot: *environmentRoot, EnvironmentLimit: *environmentLimit, SecretRoot: *secretRoot, CopyParallel: *copyParallel, CacheRoot: *cacheRoot, ModelRoot: *modelRoot, CacheLimit: *cacheLimit, MemorySource: source, FixedAcceleratorMemory: *memoryMode == "fixed", MemoryMeasured: myce.AcceleratorMemoryMeasured(*gpu, *memoryMode), CheckpointRoot: *workerCheckpoint, Interval: *heartbeat, ModelConfig: mc, ModelListen: *modelListen, ModelAdvertise: *modelAdvertise, StateDir: *stateDir, Client: client, Machine: myce.Machine{CPUReserveCores: *cpuReserve, CPUBudgetCores: *cpuBudget, MaxJobs: *maxJobs, HostMemoryBudgetGB: *hostBudget, HostMemoryBudgetMeasured: *hostBudgetMeasured, MemoryCeilingSlackGB: *memorySlack, HostID: *hostID, UnifiedMemory: unified, HostMemoryMeasured: true, ID: *name, GPU: *gpu, Device: *device, FreeMemoryGB: *memory, ReservedMemoryGB: *reserve, Environments: split(*environments), Models: split(*models)}}
 		nasFree := w.JobFileRoot == "" && w.CheckpointRoot == ""
-		if *serviceConfigPath != "" {
-			c, e := myce.ReadServiceConfig(*serviceConfigPath)
-			if e != nil {
-				return e
-			}
-			if c.Role != "worker" || c.Name != w.Machine.ID {
-				return errors.New("installed worker identity mismatch")
-			}
-			w.ServiceConfig = &c
-			nasFree = c.NAS == "" && w.CheckpointRoot == ""
+		if workerConfig != nil {
+			w.ServiceConfig = workerConfig
+			nasFree = workerConfig.NAS == "" && w.CheckpointRoot == ""
 		}
 		if nasFree {
 			w.ReportNASFree()

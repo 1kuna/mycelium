@@ -486,29 +486,6 @@ func TestUserUnitLiteralPaths(t *testing.T) {
 	}
 }
 
-func TestServiceConfigOnboardingBenchmark(t *testing.T) {
-	for _, enabled := range []bool{false, true} {
-		c := ServiceConfig{Role: "worker", OnboardingBenchmark: enabled}
-		data, err := json.Marshal(c)
-		if err != nil {
-			t.Fatal(err)
-		}
-		var restored ServiceConfig
-		if err := json.Unmarshal(data, &restored); err != nil {
-			t.Fatal(err)
-		}
-		found := false
-		for _, arg := range restored.Args() {
-			if arg == "--onboarding-benchmark" {
-				found = true
-			}
-		}
-		if found != enabled {
-			t.Fatalf("enabled=%v args=%v", enabled, restored.Args())
-		}
-	}
-}
-
 func TestQueueLocalDisableReceiptsServiceArgs(t *testing.T) {
 	c, err := PlanInstall("queue", t.TempDir(), "", t.TempDir(), "http://queue:7331", "queue", Detection{OS: "linux"})
 	if err != nil {

@@ -574,9 +574,9 @@ masks specified under [attempt fencing](#attempt-fencing-and-containment);
 removing inherited XPU selectors alone does not hide XPUs. This is cooperative
 device selection.
 
-Workers offer logical CPUs minus `--reserve-cpu-cores` (default one), capped
-by `--cpu-budget-cores` when positive. Zero CPU budget uses detected capacity
-minus reserve. CPU and RAM allowances are queue-owned physical-host policy;
+Workers detect logical CPUs and account for the owner reserve. The queue caps
+that capacity where an operator has set an allowance. CPU and RAM allowances
+are queue-owned physical-host policy;
 `myce host budget HOST --cpu-budget-cores N` changes the CPU allowance while
 that host is drained/disabled, beside `--memory-budget-gb`. Worker views must
 acknowledge the same policy before admission. Host identity is shared across

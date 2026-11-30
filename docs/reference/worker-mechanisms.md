@@ -20,7 +20,7 @@ Worker `--device 0,1` offers two independently selectable cards; omitted means
 all. Unmatched allowances expose `device_selector_unmatched`; no matched card
 refuses startup. Fixed XPU budgets/reserves stay per device and never substitute
 host RAM or unreliable telemetry. Unified capacity uses measured memory when
-`--memory-gb 0`; a nonzero allowance caps it. Live headroom and reserves still apply.
+the default detected capacity; a saved explicit allowance can cap it. Live headroom and reserves still apply.
 
 Assignment atomically reserves host cores/RAM and zero, one or several GPUs of
 one host with their VRAM in SQLite before delivery. Preparation, stopping, engines and unconfirmed release remain

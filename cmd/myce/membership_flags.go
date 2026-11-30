@@ -3,14 +3,20 @@ package main
 import (
 	"flag"
 	"fmt"
+	"io"
 	"slices"
+	"strings"
+
+	"mycelium/internal/myce"
 )
 
-var detectedMachineFlags = []string{
-	"daily-use", "laptop", "desktop",
-	"cpu-budget-cores", "reserve-cpu-cores",
+// Old Linux units supply these settings in their join argv. New units load
+// them from the same saved config used by the installer.
+var legacyJoinFlags = []string{
+	"daily-use", "laptop", "desktop", "cpu-budget-cores", "reserve-cpu-cores",
 	"host-memory-budget-gb", "host-memory-budget-measured", "reserve-host-memory-gb",
 	"memory-gb", "memory-ceiling-slack-gb", "memory-mode", "require-memory-ceilings", "reserve-memory-gb",
+	"onboarding-benchmark",
 }
 
 func filteredFlags(source *flag.FlagSet, include func(string) bool) *flag.FlagSet {
@@ -25,68 +31,99 @@ func filteredFlags(source *flag.FlagSet, include func(string) bool) *flag.FlagSe
 	return flags
 }
 
-func membershipFlags(source *flag.FlagSet) *flag.FlagSet {
+func runtimeFlags(source *flag.FlagSet) *flag.FlagSet {
+	const client = "config joining-file queue token "
+	var visible, hidden string
 	switch source.Name() {
 	case "leave":
-		return filteredFlags(source, func(name string) bool {
-			return slices.Contains([]string{"config", "joining-file", "name", "now", "queue", "token"}, name)
-		})
+		visible = client + "name now"
 	case "join":
-		flags := filteredFlags(source, func(name string) bool {
-			return slices.Contains(detectedMachineFlags, name) || slices.Contains([]string{
-				"attempt-custodian", "checkpoint-root", "curve-max-concurrency", "device", "device-settings",
-				"enrollment", "environments", "environment-cache", "environment-cache-bytes", "environment-config",
-				"environment-root", "extension-root", "file-cache", "file-cache-bytes", "gpu",
-				"gpu-telemetry-helper", "heartbeat", "host-id", "job-file-root", "joining-file", "log-retention",
-				"max-jobs", "memory-swap-max-bytes", "model-advertise", "model-cache", "model-cache-bytes",
-				"model-config", "model-copy-parallel", "model-idle", "model-listen", "model-root",
-				"model-wait", "models", "model-approval-root", "name", "native-read-root", "native-exec-root",
-				"onboarding-benchmark", "preemption-stop-grace", "production-stop-grace", "queue", "secret-root",
-				"service-config", "shared-queue-proof", "state-dir", "token",
-			}, name)
-		})
-		hideFlags(flags, "attempt-custodian", "curve-max-concurrency", "device-settings", "enrollment",
-			"memory-swap-max-bytes", "onboarding-benchmark", "model-approval-root", "production-stop-grace",
-			"service-config", "shared-queue-proof")
-		return flags
-	default:
-		return source
+		visible = "checkpoint-root device environments environment-cache environment-cache-bytes environment-config " +
+			"environment-root extension-root fake-memory-gb file-cache file-cache-bytes gpu gpu-telemetry-helper heartbeat " +
+			"host-id job-file-root joining-file log-retention max-jobs model-advertise model-cache model-cache-bytes " +
+			"model-config model-copy-parallel model-idle model-listen model-root model-wait models name " +
+			"native-read-root native-exec-root preemption-stop-grace queue secret-root state-dir token"
+		hidden = "attempt-custodian device-settings enrollment memory-swap-max-bytes production-stop-grace service-config shared-queue-proof " +
+			strings.Join(legacyJoinFlags, " ")
+	case "queue":
+		visible = "allow-downgrade checkpoints db debug-listen deadline-loss-timeout discovery discovery-listen " +
+			"environment-config experiment-loss-timeout file-retention file-store file-store-bytes file-store-production-reserve " +
+			"health-notify health-storage-delay checkpoint-expiry-grace host-config identity-dir listen log-retention " +
+			"model-config model-idle model-wait output-delivery-root preemption-stop-grace production-infrastructure-retries " +
+			"production-loss-timeout project-config queue release-ca release-key release-manifest release-url restart-grace " +
+			"shared-authority shared-authority-password-file token upload-spool-bytes upload-spool-dir"
+		hidden = "service-config shared-queue-proof queue-commit-under-lock production-stop-grace"
+	case "dev":
+		visible = "checkpoints db environment-cache-bytes environment-config environments extension-root fake-gpus fake-memory-gb " +
+			"fake-unified-memory file-retention file-store file-store-bytes file-store-production-reserve gpu heartbeat host-config " +
+			"host-id job-file-root listen model-config model-idle model-wait models output-delivery-root " +
+			"production-infrastructure-retries project-config token workers"
+	case "submit":
+		visible = client + "files-from"
+	case "usage":
+		visible = client + "by since"
+	case "efficiency":
+		visible = client + "project"
+	case "cancel":
+		visible = client + "key project timeout wait"
+	case "status":
+		visible = client + "before full history idle-intervals idle-since jobs json limit section-detail sections"
+	case "ledger":
+		visible = client + "after high-water limit"
+	case "logs":
+		visible = client + "after follow"
 	}
+	visibleNames, hiddenNames := strings.Fields(visible), strings.Fields(hidden)
+	flags := filteredFlags(source, func(name string) bool {
+		return slices.Contains(visibleNames, name) || slices.Contains(hiddenNames, name)
+	})
+	hideFlags(flags, hiddenNames...)
+	return flags
 }
 
-func hideFlags(flags *flag.FlagSet, internal ...string) {
-	help := filteredFlags(flags, func(name string) bool {
-		return !slices.Contains(detectedMachineFlags, name) && !slices.Contains(internal, name)
-	})
+func hideFlags(flags *flag.FlagSet, hidden ...string) {
+	help := filteredFlags(flags, func(name string) bool { return !slices.Contains(hidden, name) })
 	flags.Usage = func() {
 		fmt.Fprintf(flags.Output(), "Usage of myce %s [flags]:\n", flags.Name())
 		help.PrintDefaults()
 	}
 }
 
-func detectedMachineFlagError(name string) error {
-	return fmt.Errorf("--%s is retired: Mycelium detects battery and chassis and measures available CPU and memory automatically", name)
-}
+const legacyWorkerSettingsNotice = "Mycelium: loaded legacy worker settings; newly generated services read machine settings from saved config."
 
-func checkDetectedMachineFlags(flags *flag.FlagSet, synthetic bool) error {
-	var retired string
-	flags.Visit(func(v *flag.Flag) {
-		if retired != "" || !slices.Contains(detectedMachineFlags, v.Name) {
-			return
+func loadJoinSettings(f *flag.FlagSet, config, name string, notice io.Writer) (*myce.ServiceConfig, error) {
+	explicit := make(map[string]bool)
+	f.Visit(func(v *flag.Flag) { explicit[v.Name] = true })
+	legacy := false
+	for _, option := range legacyJoinFlags {
+		if explicit[option] {
+			if config == "" {
+				return nil, fmt.Errorf("flag provided but not defined: -%s", option)
+			}
+			legacy = true
 		}
-		switch v.Name {
-		case "cpu-budget-cores", "host-memory-budget-gb", "reserve-host-memory-gb", "reserve-memory-gb":
-			// Hidden operator slice and owner reserve.
-			return
-		case "memory-gb", "memory-mode":
-			if synthetic {
-				return
+	}
+	if config == "" {
+		return nil, nil
+	}
+	c, err := myce.ReadServiceConfig(config)
+	if err != nil {
+		return nil, err
+	}
+	if c.Role != "worker" || c.Name != name {
+		return nil, fmt.Errorf("installed worker identity mismatch")
+	}
+	// Explicit values in older service files still take precedence.
+	saved := c.InstallFlags()
+	for _, name := range legacyJoinFlags {
+		if value := saved[name]; !explicit[name] && value != "" {
+			if err := f.Set(name, value); err != nil {
+				return nil, err
 			}
 		}
-		retired = v.Name
-	})
-	if retired == "" {
-		return nil
 	}
-	return detectedMachineFlagError(retired)
+	if legacy || c.LegacyWorkerOptions {
+		fmt.Fprintln(notice, legacyWorkerSettingsNotice)
+	}
+	return &c, nil
 }
