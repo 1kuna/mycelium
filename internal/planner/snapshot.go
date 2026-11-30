@@ -95,6 +95,7 @@ type Job struct {
 	Deadline          time.Time
 	Front             int
 	Wait              Wait // PausedByYou, WaitingUpstream, NeedsYou or Preparing, from job state.
+	Blocker           Reason
 	Isolation         []string
 	Variants          []Variant
 	Requirement       Requirement
@@ -126,6 +127,7 @@ type Variant struct {
 	DiskBytes             map[string]int64 // Affected volume IDs. The first machine volume also guards admission.
 	Preparing             bool
 	Fallback              bool   // An explicitly opted-in CPU path for GPU work.
+	HintsFit              bool   // The target can satisfy the job's advisory resource hints.
 	Wait                  Reason // A temporary launch or custody constraint on this route.
 }
 
@@ -180,6 +182,9 @@ type Move struct {
 type Reason struct {
 	Kind                                Wait
 	Machine, Pool                       string
+	Code, Summary, Detail               string
+	Next                                string
+	Until                               time.Time
 	Need, Free, Margin, Held, Available int64
 	Measured                            bool
 }

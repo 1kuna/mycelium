@@ -172,6 +172,7 @@ type placementScan struct {
 	values           map[string]*hostValue
 	machines         []*Machine
 	sets             map[string]*candidateSet
+	groupFences      map[*Machine]*Job
 	live             map[string]bool
 	rankingBuilds    int
 	livenessBuilds   int

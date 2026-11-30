@@ -495,24 +495,6 @@ func (q *Queue) plannerMachines() []*Machine {
 	return machines
 }
 
-// Admission reservations do not measure compute load. Keep the selected
-// planner target and its measured RAM evidence visible without claiming busy CPUs.
-func reservationWaitReason(m *Machine, batchSlot bool, sharedWith int) string {
-	parts := []string{"waiting for reserved capacity on " + m.ID}
-	if batchSlot {
-		parts = append(parts, "batch slot allocated")
-	}
-	if sharedWith > 0 {
-		parts = append(parts, fmt.Sprintf("device %s shared with %d attempts; %.1f GiB device memory free", m.Device, sharedWith, m.FreeMemoryGB))
-	}
-	parts = append(parts, fmt.Sprintf("CPU %d/%d cores reserved; utilization unknown", m.CPUInUseCores, m.EffectiveCPUCores))
-	if m.HostMemoryMeasured && m.HostMemoryError == "" {
-		parts = append(parts, fmt.Sprintf("RAM live %.1f GiB available; %.1f GiB reserved; %.1f GiB admission headroom", m.HostAvailableMemoryGB, m.HostMemoryInUseGB, m.FreeHostMemoryGB))
-	} else {
-		parts = append(parts, "RAM live availability unknown")
-	}
-	return strings.Join(parts, "; ")
-}
 func (q *Queue) waitReason(j *Job, scans ...*placementScan) string {
 	h := q.waitHold(j, scans...)
 	if h.Detail != "" {

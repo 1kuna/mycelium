@@ -715,31 +715,26 @@ func (q *Queue) prepareEfficiencyDiagnostics(ctx context.Context) (*efficiencyDi
 	defer v.memoizeExtensionQualifications(nil)()
 	d := &efficiencyDiagnostics{blockers: map[string]efficiencyBlockerObservation{}}
 	v.memoryPlanning = newMemoryPlanningCache()
-	// All blocker observations use the same detached scheduling inputs. Share
-	// their backlog/target projections, as the aggregate status path does.
-	// strandedDemand keeps a separate scan because it relaxes project policy.
+	_, _, holds := v.queueProjection()
 	scan := v.placementScan()
 	portability := map[projectPortabilityKey]ProjectPortability{}
 	for _, j := range v.liveJobs() {
 		if j.State == "queued" && !cancelled(j) {
+			hold := holds[j.ID]
+			if hold == nil {
+				continue
+			}
 			stranded := v.strandedDemand(j)
-			hold := v.waitHold(j, scan)
-			if portabilityWait(hold.Kind) || hold.Kind == "waiting_for_worker" || hold.Kind == "no_eligible_host" {
+			if hold.Kind != "waiting_for_worker" && portabilityWait(hold.Kind) {
 				if hint := v.holdPortability(j, scan); hint != nil {
-					// The raw wait can also mean an idle eligible worker will
-					// pull the job. Use status's diagnosis before counting it.
-					copy := *j
-					copy.wait = hold
-					if observed := v.jobHold(&copy, true, scan); observed != nil && portabilityWait(observed.Kind) {
-						key := projectPortabilityKey{j.Spec.Project, hint.Target, hint.Change}
-						row := portability[key]
-						row.Project = j.Spec.Project
-						row.WaitingJobs++
-						if row.WaitingJobs == 1 || comparePortabilityRoom(*hint, row.Room) > 0 {
-							row.Room = *hint
-						}
-						portability[key] = row
+					key := projectPortabilityKey{j.Spec.Project, hint.Target, hint.Change}
+					row := portability[key]
+					row.Project = j.Spec.Project
+					row.WaitingJobs++
+					if row.WaitingJobs == 1 || comparePortabilityRoom(*hint, row.Room) > 0 {
+						row.Room = *hint
 					}
+					portability[key] = row
 				}
 			}
 			blocker := efficiencyBlockerObservation{Category: hold.efficiencyCategory(), Stranded: len(stranded) > 0, Attempt: j.Attempt, Session: j.Session, Queued: j.Queued}

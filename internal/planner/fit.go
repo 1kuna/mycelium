@@ -149,10 +149,12 @@ func betterReason(a, b Reason) Reason {
 			return 2
 		case NeedsOwner:
 			return 3
-		case CannotRun:
+		case NeedsYou:
 			return 4
+		case CannotRun:
+			return 5
 		}
-		return 5
+		return 6
 	}
 	if order(b.Kind) < order(a.Kind) ||
 		order(b.Kind) == order(a.Kind) && cmp.Or(cmp.Compare(b.Machine, a.Machine), cmp.Compare(b.Pool, a.Pool)) < 0 {

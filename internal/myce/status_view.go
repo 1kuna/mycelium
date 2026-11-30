@@ -409,7 +409,7 @@ func (q *Queue) statusWaitingReason(j *Job) string {
 		j.Hold = q.jobHold(j, false)
 	}
 	if j.Hold != nil {
-		return j.Hold.Reason
+		return holdReason(j.Hold)
 	}
 	return statusWaitingText(j, j.Reason)
 }
@@ -540,7 +540,7 @@ func (q *Queue) projectJobDiagnostics(j *Job, forStatus, jobReply bool) {
 	j.YieldPlan = q.yieldProjection(j)
 	// The code is the scheduler's wait kind, never a reading of its text.
 	if j.State == "queued" && j.wait != nil {
-		if code := holdDiagnosticCodes[j.wait.Kind]; code != "" {
+		if code := j.wait.code; code != "" {
 			j.DiagnosticCode = code
 		}
 	}

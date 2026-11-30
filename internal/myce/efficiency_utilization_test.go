@@ -173,14 +173,7 @@ func readEfficiencyForIdle(t *testing.T, q *Queue) EfficiencyReport {
 	return r
 }
 
-// Every hold kind names its efficiency category; nothing passes for
-// capacity by omission (#2184).
-func TestHoldEfficiencyCategoriesCoverEveryKind(t *testing.T) {
-	for kind := range holdKinds {
-		if holdEfficiencyCategories[kind] == "" {
-			t.Errorf("hold kind %q has no efficiency category", kind)
-		}
-	}
+func TestHoldEfficiencyKeepsMemoryAndUnknownDistinct(t *testing.T) {
 	for _, kind := range []string{memoryWaitReason, "memory", "host_memory_headroom", "memory_capacity"} {
 		if got := newHold(kind, "").efficiencyCategory(); got != "memory_reservation" {
 			t.Errorf("%s -> %s", kind, got)

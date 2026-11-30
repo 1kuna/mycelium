@@ -31,7 +31,7 @@ func TestSharedHostCooldownExpiresAndRepeatedStopMovesJob(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got.Hold == nil || got.Hold.Kind != hostAvoidanceHold || got.Hold.Expires == nil ||
+		if got.Hold == nil || got.Hold.Kind != "waiting_for_worker" || got.DiagnosticCode != hostAvoidanceHold || got.Hold.Expires == nil ||
 			!got.Hold.Expires.Equal(clock.Now().Add(duration)) || got.InfrastructureRetries != 0 || got.Losses != 0 {
 			t.Fatalf("wrong cooldown or retry charge: %+v", got.Hold)
 		}

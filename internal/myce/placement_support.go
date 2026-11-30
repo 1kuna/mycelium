@@ -2,7 +2,6 @@ package myce
 
 import (
 	"fmt"
-	"maps"
 	"slices"
 	"strings"
 )
@@ -44,38 +43,6 @@ func ResolveFindingHold(findings []ResolveFinding) *Hold {
 
 func (q *Queue) inventoryFresh(m *Machine) bool {
 	return q.workerFresh(m, q.clock.Now())
-}
-
-func (q *Queue) deviceCapacityHold(j *Job, m *Machine) *Hold {
-	if m.Disabled != "" || m.Leaving || m.Recovering || availabilityBlocked(m) ||
-		q.maintenanceBlocked(hostID(m)) || q.deviceAdmissionBlocked(m) ||
-		m.MemoryError != "" || inventoryWaitingReason(m) != "" || !environmentReady(j, m) {
-		return nil
-	}
-	n := j.Spec.Needs
-	if detail := q.cardWaitingReason(j, m); detail != "" {
-		return newHold("capacity", detail)
-	}
-	if n.MemoryGB <= m.FreeMemoryGB {
-		return nil
-	}
-	return newHold("capacity", fmt.Sprintf("%s: %.1f GiB accelerator memory needed, %.1f GiB free of %.1f GiB capacity", m.ID, n.MemoryGB, m.FreeMemoryGB, m.TotalMemoryGB))
-}
-
-func (q *Queue) maintenanceJobHold(hosts map[string]bool) *Hold {
-	var reasons, owners, actions []string
-	for _, host := range slices.Sorted(maps.Keys(hosts)) {
-		h := q.maintenanceHold(host)
-		reasons = append(reasons, h.Reason)
-		owners = append(owners, h.Owner)
-		actions = append(actions, h.Next)
-	}
-	slices.Sort(owners)
-	h := newHold(hostMaintenanceJobHold, "")
-	h.Reason = strings.Join(reasons, "; ")
-	h.Owner = strings.Join(slices.Compact(owners), " or ")
-	h.Next = strings.Join(actions, "; ")
-	return h
 }
 
 // Classify the check on this exact native target. Active work and dispatchable
@@ -202,29 +169,6 @@ func (q *Queue) nativeCheckProgress(candidate *Job, m *Machine, resolving bool) 
 
 // Kinds whose mechanism already says exactly why and who acts. Generic
 // capacity kinds may still be refined by target coverage.
-func specificWaitKind(kind string) bool {
-	switch kind {
-	case "capacity", "memory", "host_backfill", "no_eligible_host", "waiting_for_worker", "host_unavailable", "capability", "extension", "unknown_observation":
-		return false
-	}
-	return true
-}
-
-func blockerRank(code string) int {
-	switch code {
-	case "building":
-		return 0
-	case "unprepared":
-		return 1
-	case "waiting_for_builder":
-		return 2
-	case "deterministically_failed":
-		return 3
-	default:
-		return 4
-	}
-}
-
 func (q *Queue) environmentHold(j *Job, m *Machine) *Hold {
 	live := q.s.Machines[m.ID]
 	if !q.inventoryFresh(live) {

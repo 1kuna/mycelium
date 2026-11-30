@@ -228,86 +228,120 @@ func (q *Queue) reconcileHostReleases(c Checkin) {
 	}
 }
 
-// Placement policy is shared by batch, model, preparation and projections.
+// New offers and work preparation share the durable route fences.
 func (q *Queue) placementAllowed(j *Job, m *Machine) bool {
-	if !(q.checkpointInputHold(j) == nil) {
-		return false
+	return q.offerPolicyHold(j, m) == nil
+}
+
+func (q *Queue) offerPolicyHold(j *Job, m *Machine) *Hold {
+	if h := q.checkpointInputHold(j); h != nil {
+		return h
 	}
-	return (j.CommandDiscovery == nil || q.inventoryFresh(q.s.Machines[m.ID])) && (q.yieldPlacementAllows(j, m)) && (j.Spec.Needs.cpuOnly() || !q.deviceAdmissionBlocked(m)) && (reasonHold("disk_headroom", q.diskHeadroomReason(j, m)) == nil) && q.placementPolicyAllowed(j, m, false)
+	if j.CommandDiscovery != nil && !q.inventoryFresh(q.s.Machines[m.ID]) {
+		return newHold("host_unavailable", "waiting for a fresh worker inventory")
+	}
+	if !q.yieldPlacementAllows(j, m) || !q.reservationAllows(j, m) {
+		return newHold("reservation", "capacity is reserved for another job")
+	}
+	if !j.Spec.Needs.cpuOnly() && q.deviceAdmissionBlocked(m) {
+		return newHold(hostMaintenanceJobHold, "device admission is closed")
+	}
+	if why := q.diskHeadroomReason(j, m); why != "" {
+		return newHold("disk_headroom", why)
+	}
+	return q.executionPolicyHold(j, m)
 }
 
-// Started preparation retains demand while contact is suspect. Resource,
-// reservation and policy fences still apply; this cannot grant a new assignment.
+// An already started preparation retains its demand across contact gaps.
 func (q *Queue) placementDemandAllowed(j *Job, m *Machine) bool {
-	return (q.yieldPlacementAllows(j, m)) && (j.Spec.Needs.cpuOnly() || !q.deviceAdmissionBlocked(m)) && (reasonHold("disk_headroom", q.diskHeadroomReason(j, m)) == nil) && (q.reservationAllows(j, m)) && q.placementDemandPolicy(j, m)
+	return q.yieldPlacementAllows(j, m) && (j.Spec.Needs.cpuOnly() || !q.deviceAdmissionBlocked(m)) &&
+		q.diskHeadroomReason(j, m) == "" && q.reservationAllows(j, m) && q.placementDemandPolicy(j, m)
 }
 
-// Recovery retains existing execution custody. Admission-time disk estimates
-// apply only to new work: its writes may already be reflected in observed free.
 func (q *Queue) placementPolicyAllowed(j *Job, m *Machine, _ bool) bool {
-	return (q.reservationAllows(j, m)) && q.placementPolicyWithoutReservation(j, m)
+	return q.reservationAllows(j, m) && q.executionPolicyHold(j, m) == nil
 }
 
 func (q *Queue) placementPolicyWithoutReservation(j *Job, m *Machine) bool {
-	if !(!(q.workerSuspect(m, q.clock.Now()) && !(j.Machine == m.ID && j.Session == m.Session && (j.State == "running" || j.State == "stopping")))) {
-		return false
-	}
-	return q.placementDemandPolicy(j, m)
+	return q.executionPolicyHold(j, m) == nil
 }
 
-// Useful demand survives temporary contact suspicion. This predicate grants no
-// assignment or preparation authority; those paths still require fresh contact.
+func (q *Queue) executionPolicyHold(j *Job, m *Machine) *Hold {
+	if q.workerSuspect(m, q.clock.Now()) && !currentExecutionOn(j, m) {
+		return newHold("host_unavailable", "worker contact is stale")
+	}
+	return q.demandPolicyHold(j, m)
+}
+
+func currentExecutionOn(j *Job, m *Machine) bool {
+	return j.Machine == m.ID && j.Session == m.Session && (j.State == "running" || j.State == "stopping")
+}
+
 func (q *Queue) placementDemandPolicy(j *Job, m *Machine) bool {
-	if j.State != "running" && j.State != "stopping" && !(workerMemoryHold(m) == nil) {
-		return false
+	return q.demandPolicyHold(j, m) == nil
+}
+
+func (q *Queue) demandPolicyHold(j *Job, m *Machine) *Hold {
+	if j.State != "running" && j.State != "stopping" {
+		if h := workerMemoryHold(m); h != nil {
+			return h
+		}
 	}
 	if j.StartedAt == nil {
-		hold, _ := q.sharedHostAdmissionHold(j, m)
-		if !(hold == nil) {
-			return false
+		if h, _ := q.sharedHostAdmissionHold(j, m); h != nil {
+			return h
+		}
+		if h := nativeIsolationHostHold(j, m); h != nil {
+			return h
 		}
 	}
-	if !(q.variantParityHold(j, m) == nil) {
-		return false
+	if h := q.variantParityHold(j, m); h != nil {
+		return h
 	}
-	if j.StartedAt == nil && !(nativeIsolationHostHold(j, m) == nil) {
-		return false
-	}
-	if (j.StartedAt == nil || j.State == "queued") && (!(q.hostCooldown(j, m) == nil) || !(reasonHold("storage_root", q.storageRootReason(j, m)) == nil)) {
-		return false
-	}
-	if !(dependencyReady(j)) || !(!m.Recovering) || !(!cancelled(j)) || !(!(q.maintenanceBlocked(hostID(m)))) {
-		return false
-	}
-	if model, ok := q.model(j.Spec.Needs.Model); ok {
-		if !(modelFenceAllows(model, m)) || !(q.projectAllows(model.Project, m.ID)) {
-			return false
+	if j.StartedAt == nil || j.State == "queued" {
+		if h := q.hostCooldown(j, m); h != nil {
+			return h
+		}
+		if why := q.storageRootReason(j, m); why != "" {
+			return newHold("storage_root", why)
 		}
 	}
-
-	if !(!availabilityBlocked(m)) || !(!(q.machineCapacityReason(m) != "" && !(j.Machine == m.ID && j.Session == m.Session && (j.State == "running" || j.State == "stopping")))) || !(heldBy(q.startupReleaseHold(hostID(m))) == nil) || !(q.jobAllowsMachine(j, m.ID)) {
-		return false
+	if !dependencyReady(j) {
+		return newHold("upstream", "")
 	}
-	if !(q.checkpointTargetAdmission(j, m) == nil) {
-		return false
+	if m.Recovering || q.maintenanceBlocked(hostID(m)) {
+		return newHold(hostMaintenanceJobHold, "")
 	}
-	return (q.productionAdmissionHold(j, m) == nil)
+	if cancelled(j) || !q.jobAllowsMachine(j, m.ID) {
+		return newHold("no_eligible_host", "")
+	}
+	if model, ok := q.model(j.Spec.Needs.Model); ok && (!modelFenceAllows(model, m) || !q.projectAllows(model.Project, m.ID)) {
+		return newHold("pinned_model", "")
+	}
+	if availabilityBlocked(m) {
+		return newHold("host_unavailable", HyphaAvailability(m))
+	}
+	if why := q.machineCapacityReason(m); why != "" && !currentExecutionOn(j, m) {
+		return newHold("host_unavailable", why)
+	}
+	if h := q.startupReleaseHold(hostID(m)); h.Kind != "" {
+		return &h
+	}
+	if h := q.checkpointTargetAdmission(j, m); h != nil {
+		return h
+	}
+	return q.productionAdmissionHold(j, m)
 }
 
-// Production and disk fences that hold this job.
-func (q *Queue) holdWait(j *Job, scans ...*placementScan) *Hold {
-	scan := q.placementScan(scans...)
-	for _, m := range scan.machines {
+func (q *Queue) holdWait(j *Job) *Hold {
+	for _, m := range q.plannerMachines() {
 		if q.jobAllowsMachine(j, m.ID) && q.fitsWithoutHostMemory(j, m, m.TotalMemoryGB) {
 			if h := q.productionAdmissionHold(j, m); h != nil {
 				return h
 			}
 		}
 	}
-	if h := q.diskWait(j, "", scan); h != nil {
-		return h
-	}
-	return nil
+	return q.diskWait(j, "", q.placementScan())
 }
 
 // Host maintenance settles a preparation release only once no background

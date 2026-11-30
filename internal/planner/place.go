@@ -51,6 +51,10 @@ func Place(s Snapshot, clock Clock) Plan {
 	p.demand = make([]int, len(p.rooms))
 	var work []*pending
 	for _, j := range s.Jobs {
+		if j.Blocker.Kind != "" {
+			out.Waiting[j.ID] = j.Blocker
+			continue
+		}
 		if j.Wait != "" {
 			out.Waiting[j.ID] = Reason{Kind: j.Wait}
 			continue
@@ -232,7 +236,8 @@ func (p *placement) bestVariant(j Job, r machineRoom) (choice, Reason) {
 }
 
 func compareVariants(a, b choice) int {
-	return cmp.Or(prefer(!a.variant.Fallback, !b.variant.Fallback), cmp.Compare(len(a.devices), len(b.devices)), cmp.Compare(a.start.Variant, b.start.Variant),
+	return cmp.Or(prefer(!a.variant.Fallback, !b.variant.Fallback), prefer(a.variant.HintsFit, b.variant.HintsFit),
+		cmp.Compare(len(a.devices), len(b.devices)), cmp.Compare(a.start.Variant, b.start.Variant),
 		slices.Compare(a.start.Devices, b.start.Devices))
 }
 
@@ -254,14 +259,15 @@ func (p *placement) compareRoutes(j Job, a, b route) int {
 		return value
 	}
 	return cmp.Or(prefer(!a.variant.Fallback, !b.variant.Fallback), active(x.Machine).Compare(active(y.Machine)),
+		prefer(!x.LastResort, !y.LastResort),
+		prefer(slices.Contains(j.PreferredMachines, x.ID), slices.Contains(j.PreferredMachines, y.ID)),
 		cmp.Compare(p.demand[a.host], p.demand[b.host]),
 		prefer(!slices.Contains(j.RepeatedStops, x.ID), !slices.Contains(j.RepeatedStops, y.ID)),
-		prefer(!x.LastResort, !y.LastResort),
 		cmp.Compare(scarcity(x.Machine, a.choice), scarcity(y.Machine, b.choice)),
 		cmp.Compare(x.InterruptionRisk, y.InterruptionRisk),
 		compareRuntime(ax.Runtime, bx.Runtime), prefer(ax.Cached, bx.Cached),
 		prefer(!x.OwnerPresent, !y.OwnerPresent),
-		prefer(slices.Contains(j.PreferredMachines, x.ID), slices.Contains(j.PreferredMachines, y.ID)),
+		cmp.Compare(x.RAM.Total, y.RAM.Total),
 		cmp.Compare(x.ID, y.ID))
 }
 

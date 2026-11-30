@@ -23,7 +23,7 @@ func (q *Queue) queueProjection() (map[string]int, map[string]string, map[string
 	}
 	for id, hold := range holds {
 		if hold != nil {
-			reasons[id] = hold.Reason
+			reasons[id] = holdReason(hold)
 		}
 	}
 	return order, reasons, holds
@@ -47,19 +47,25 @@ func (q *Queue) jobHold(j *Job, _ bool, _ ...*placementScan) *Hold {
 }
 
 func plannerHold(r planner.Reason) *Hold {
-	h := &Hold{Owner: ownerQueue, Reason: string(r.Kind), Next: "wait for the next eligible check-in", Clears: "the required capacity becomes available"}
+	h := &Hold{Owner: ownerQueue, Reason: string(r.Kind), Next: "wait for the next eligible check-in", Clears: "the required capacity becomes available", code: r.Code}
 	switch r.Kind {
 	case planner.StartingSoon:
 		h.Kind = "waiting_for_worker"
+		if r.Pool == "cores" {
+			h.Detail = fmt.Sprintf("%d cores needed, %d currently available", r.Need, r.Free)
+		}
 	case planner.WaitingForMemory:
 		h.Kind = memoryWaitReason
+		if h.code == "" {
+			h.code = memoryWaitReason
+		}
 		if r.Measured {
 			h.Detail = fmt.Sprintf("%.2f GiB needed, %.2f GiB available", float64(r.Need)/(1<<30), float64(r.Available)/(1<<30))
 		}
 	case planner.Preparing:
 		h.Kind, h.Clears = "unprepared", "the worker finishes preparing software"
 	case planner.WaitingUpstream:
-		h.Kind, h.Clears, h.Next = "upstream", "the upstream job publishes verified output", "check the upstream job"
+		h.Kind, h.Owner, h.Clears, h.Next = "upstream", ownerProducer, "the upstream job publishes verified output", "check the upstream job"
 	case planner.PausedByYou:
 		h.Kind, h.Owner, h.Clears, h.Next = "paused", ownerConsumer, "the pause expires or is lifted", "resume the job when ready"
 	case planner.NeedsYou:
@@ -72,6 +78,25 @@ func plannerHold(r planner.Reason) *Hold {
 	case planner.CannotRun:
 		h.Kind, h.Owner, h.Clears, h.Next = "no_eligible_host", ownerConsumer, "a compatible route becomes available", "run myce resolve to check compatibility"
 	}
+	if r.Next != "" {
+		h.Next = r.Next
+	}
+	if r.Summary != "" {
+		h.Reason = r.Summary
+	}
+	if r.Detail != "" && h.Detail == "" {
+		h.Detail = r.Detail
+	}
+	if !r.Until.IsZero() {
+		h.Expires = &r.Until
+	}
 	h.Scope = r.Machine
 	return h
+}
+
+func holdReason(h *Hold) string {
+	if h.Detail != "" {
+		return h.Reason + ": " + h.Detail
+	}
+	return h.Reason
 }

@@ -72,7 +72,7 @@ func TestCheckpointInputExpiryStopsQueuedConsumerBeforeStaging(t *testing.T) {
 	if !removal.Removed {
 		t.Fatalf("expiry did not remove the source: %+v", removal)
 	}
-	if got, err := q.jobSnapshot(consumer.ID); err != nil || got.State != "queued" || got.Hold == nil || got.Hold.Kind != checkpointInputExpiryDue {
+	if got, err := q.jobSnapshot(consumer.ID); err != nil || got.State != "queued" || got.Hold == nil || got.Hold.Kind != "needs_you" || got.DiagnosticCode != checkpointInputExpiryDue {
 		t.Fatalf("expected an expiry hold before the report: %+v err=%v", got, err)
 	}
 	if gap, err := q.Checkin(request); err != nil || gap.Job != nil {
