@@ -4130,6 +4130,16 @@
           ],
           "x-contract": "diagnostic"
         },
+        "native_isolation_refusals": {
+          "additionalProperties": {
+            "$ref": "#/$defs/NativeIsolationRefusal"
+          },
+          "type": [
+            "object",
+            "null"
+          ],
+          "x-contract": "diagnostic"
+        },
         "oom_capacity": {
           "$ref": "#/$defs/SizeHint",
           "x-contract": "diagnostic"
@@ -4723,6 +4733,9 @@
         },
         "model_snapshot_resume_missing": {
           "$ref": "#/$defs/ModelSnapshotResumeMissing"
+        },
+        "native_isolation": {
+          "type": "boolean"
         },
         "parent": {
           "type": "string"
@@ -5468,6 +5481,29 @@
       "required": [
         "job_id",
         "attempt"
+      ],
+      "type": "object"
+    },
+    "NativeIsolationRefusal": {
+      "properties": {
+        "at": {
+          "format": "date-time",
+          "type": "string"
+        },
+        "attempt": {
+          "type": "integer"
+        },
+        "check": {
+          "type": "string"
+        },
+        "machine": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "machine",
+        "attempt",
+        "at"
       ],
       "type": "object"
     },
