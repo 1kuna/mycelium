@@ -133,8 +133,7 @@ ones; fairness is about admission, not interruption.
 - **Data stays where the project allows.** A project machine allow-list applies
   at every priority and to model calls.
 
-Policy format and API: [scheduling](scheduling.md). Room-making mechanics:
-[scheduling mechanisms](reference/scheduling-mechanisms.md#making-room).
+The [scheduling guide](scheduling.md) covers the priority policy and API.
 
 ### Scarce-host yield
 
@@ -143,8 +142,7 @@ meet, portable work already running there moves to another qualified machine
 through the ordinary move path (MY-18, MY-26). Only saving work with verified
 progress, or experiments explicitly marked disposable, can yield; production
 never yields to non-production. A save is only resumed on platforms its author
-declared and tested in `resume_compatibility`. Mechanism:
-[scheduling mechanisms](reference/scheduling-mechanisms.md#scarce-host-yield).
+declared and tested in `resume_compatibility`.
 
 ### Measured work and completion-aware placement
 
@@ -156,7 +154,7 @@ commands, a slower worker may stay idle when a faster one is expected to finish
 the whole tail first. Missing measurements keep the ordinary order. Throughput
 sweeps, the onboarding benchmark, calibrated forecasts and batch planning were
 retired (MY-49). See
-[measurement mechanisms](reference/measurement-mechanisms.md).
+[accepted work measurements](status.md#execution-elapsed-time-last-accepted-duration-and-application-progress).
 
 ## Moving work
 
@@ -192,8 +190,7 @@ elsewhere from its last accepted save straight away. Details:
 new machine installs a verified worker and waits until the fleet sees it (MY-08).
 A battery or laptop chassis makes it a personal machine automatically, and a
 personal machine joins without a NAS, using the queue's verified file transport. See
-[onboarding](reference/onboarding.md) and
-[enrollment mechanisms](reference/enrollment-mechanisms.md).
+[onboarding](reference/onboarding.md).
 
 **Lending.** A personal machine lends while its owner is away, it is on external
 power and it is cool; a plugged-in lending Mac stays awake (MY-65). While lending
@@ -211,7 +208,7 @@ its work: saving jobs resume from their last save, others start over. Queue dela
 alone never counts as loss. Experiments and deadline jobs fail after three
 counted infrastructure losses; production requeues at most twice, then fails
 with `infrastructure_retries_exhausted`. Planned stops count toward neither.
-See [adaptive worker loss](reference/scheduling-mechanisms.md#adaptive-worker-loss)
+See [adaptive worker loss](status.md#queue-restart-grace)
 and [retries and start windows](jobs.md#scheduling-and-results).
 
 **Power and network loss are normal.** Nothing durable is lost and uncertainty
@@ -241,8 +238,7 @@ refused. A multi-GPU host is one machine: Mycelium runs one job per card, fills
 idle cards with experiments, or gives one job several cards of that host,
 whichever serves the running projects best. A job no single card holds gets
 several cards of one host from its declared memory; one job across several
-machines stays deferred (#69). See
-[worker mechanisms](reference/worker-mechanisms.md).
+machines stays deferred (#69).
 
 ## Capacity
 
@@ -258,7 +254,7 @@ approval is needed to run what a host can run (MY-44).
   slice's ceiling. Where the OS can't fence an attempt's memory, the worker stops
   an attempt that grows past its expected peak while the host is inside its
   reserve, at once and in any tier (MY-59). Design:
-  [memory v2](design-memory-v2.md); fields: [memory reference](reference/memory-mechanisms.md).
+  [memory v2](design-memory-v2.md); fields: [memory reference](scheduling.md#unified-host-ram-admission-and-pressure).
 - **CPU** (MY-61). A job is charged the cores it actually uses, learned from
   comparable clean runs; with no history it is charged what it declared.
   CPU-only jobs run on GPU-less Linux and macOS workers. See
@@ -296,7 +292,7 @@ Every attempt gets a managed work and temp directory and a filtered environment.
   device binding, cgroups, launch authorization and exact cleanup.
 
 This is not hostile multitenancy. The guarantee table, limits and options are in
-[native isolation](native-isolation.md) and [native execution](reference/native-execution.md).
+[native isolation](native-isolation.md).
 
 ## Software: one instruction file, environments, extensions
 
@@ -411,7 +407,7 @@ survives restart and rejoin and blocks new placement across the host. Drain
 lets started work finish; `disable --stop` also stops it through the move path.
 Worker binary upgrades never need either (MY-55). `status --wait` succeeds only when fresh worker
 reports show no known work or cleanup left. See the
-[runbook](operations.md#queue-maintenance) and
+[runbook](reference/queue-maintenance.md#queue-maintenance) and
 [queue maintenance reference](reference/queue-maintenance.md#host-maintenance-contract).
 
 ## Upgrades and state formats

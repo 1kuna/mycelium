@@ -1,9 +1,6 @@
 # Queue maintenance reference
 
-How the commands in the [queue maintenance runbook](../operations.md#queue-maintenance)
-behave: selector exclusions, per-device maintenance, last-resort placement, drain
-and disable semantics, control-request timing, queue diagnostics, profiling and
-validation reservations.
+Use the [commands below](#queue-maintenance) with installed queue authority.
 
 ## Exclusion semantics
 
@@ -51,7 +48,7 @@ allow worker views to acknowledge the policy. Zero CPU budget means automatic
 capacity minus reserve, not zero available cores; RAM budgets must be positive.
 
 The `exclude add|remove|list` shape keeps host, fleet and list selectors in one
-small command family. The [single-device controls](../operations.md#set-aside-one-accelerator) remain available as the
+small command family. The [single-device controls](#set-aside-one-accelerator) remain available as the
 original independent per-device setting.
 
 ## Device maintenance, placement and drain semantics
@@ -425,3 +422,262 @@ operator explicitly needs active work stopped.
 Resume explicitly when ready. There is no offline handoff certification: during
 queue outage use separately authorized service/container tools after inspecting
 owned work, preserve pending results, then reconnect for exact reconciliation.
+
+## Queue maintenance
+
+All commands use the authenticated queue and run as an ordinary account.
+On an enrolled machine they read installed authority and keep its certificate
+pin, like `myce status` and `myce cancel`, so no operator token handling is needed.
+For owner writes, use the queue-host `--config <installed-queue-config>` route in
+[live project policy](#change-live-project-policy). Never source env files or set `MYCE_TOKEN` by hand. Explicit
+`--queue`/`--token`, `MYCE_QUEUE`/`MYCE_TOKEN`, `--config` and `--joining-file`
+still select the endpoint or authority.
+Use the physical host ID shared by all device workers:
+
+```sh
+myce host drain HOST --wait --timeout 30s
+myce host disable HOST --stop --wait --timeout 30s
+myce host status HOST
+myce host budget HOST --dry-run
+myce host budget HOST --memory-budget-gb GiB
+myce host rebase-memory HOST
+myce host placement HOST --last-resort=true
+myce host placement HOST --last-resort=false
+myce host role HOST --role node|services|interactive
+myce host resume HOST
+```
+
+The role (MY-45) selects how host RAM capacity is measured; see
+[host roles](host-capacity.md#host-ram-admission-and-ceilings). It
+defaults to `node`, applies while the host stays enabled, and keeps any drain.
+
+Use `myce host budget HOST --dry-run` to see the current room and its
+operands on a dedicated host, or the measured-basis preview of a shared-host
+allowance. It reads queue status without changing policy or requiring a
+drain. A positive `--memory-budget-gb` sets a manual cap on a dedicated host.
+Use `--memory-budget-gb 0` while drained or disabled to return to live
+admission alone. Shared hosts retain a positive allowance.
+
+After a lasting change to a host's idle RAM footprint, use the
+owner-authorized `myce host rebase-memory HOST` while the host is drained or
+disabled. Keep the worker checked in and the host drained for an hour of
+qualified idle readings. The prior idle margin and RAM owners' hold remain in
+force while samples accumulate. Brief delivery delays and worker-session
+changes preserve progress. A gap longer than the fleet freshness limit pauses
+the count until qualified samples return. Confirmed activity restarts the hour
+and retains the highest qualified reading so far. Resuming early cancels the
+pending rebase.
+
+Run isolated probes and operator test commands through `myce dev` or
+`myce dev -- COMMAND`. While that runtime runs beside the managed worker,
+its host RAM readings stay available for live pressure checks and are excluded
+from external memory history and idle rebase qualification. Close the dev
+runtime before starting a continuous rebase window.
+
+Use `myce host status HOST` to read `external_memory.rebase_progress`
+while the request is pending. It reports qualified time and the last reset and
+delivery issue, with the worker, receipt and processing times, prior qualified
+sample, and gap limit. Settlement clears `external_memory.rebase_requested_at`
+and sets `external_memory.rebased_from` to the start of the new baseline.
+Then use `myce host resume HOST` to resume admission. The new
+window retains the measured idle peak, and an existing RAM owners' hold uses
+the peak from the fresh evidence. Any later higher idle reading counts
+immediately. A reserve change is already reflected on check-in.
+
+### Set a queued job's host RAM charge and limit
+
+```sh
+myce job resize --project NAME --host-memory-gb 11 --by REQUESTER --reason 'measured host RAM use' JOB_ID...
+```
+
+Use full job IDs and the owning project. The value in GiB becomes both the
+scheduling charge and the hard limit for subsequent attempts. Placement still
+requires the charge to fit in live room and within any configured cap. IDs, submission keys, priority and dependencies are
+preserved. Submitting the original spec again with its key adopts the resized job.
+
+All IDs are checked and updated in one transaction. An assigned, active or
+unreleased attempt returns `job_resize_attempt_live` with its job ID and the
+batch is refused. The job ledger records the old and new values, reason and
+operator-asserted requester. Use the same installed authority as host maintenance.
+Resize already materialized fan-out pieces by their queued child IDs.
+
+### Exclude components with a selector
+
+```sh
+myce exclude add 'host=compute-a;devices=0' --reason 'driver investigation'
+myce exclude add 'host=compute-a;devices=0,1' --reason 'reserve two cards'
+myce exclude add 'host=compute-a;kind=gpu' --reason 'keep CPU capacity available'
+myce exclude add 'platform=xpu' --reason 'platform maintenance'
+myce exclude add 'platform=cuda' --reason 'reserve CUDA fleet capacity'
+myce exclude add 'kind=gpu' --reason 'reserve all accelerators'
+myce exclude add 'host=compute-a' --reason 'host maintenance'
+myce exclude list
+myce exclude remove 'platform=xpu'
+```
+
+Quote selectors containing `;`, and remove an exclusion with the durable
+selector that `exclude add` or `exclude list` prints. Selector forms, how
+exclusions combine with drains and budgets, attribution and the API are in
+[exclusion semantics](queue-maintenance.md#exclusion-semantics).
+
+### Set aside one accelerator
+
+```sh
+myce host device disable HOST DEVICE --reason "recurring driver faults"
+myce host device enable HOST DEVICE
+myce host status HOST
+myce status
+```
+
+`DEVICE` is the displayed inventory ID or its stable `identity` from
+`myce host status HOST`; prefer the identity when ordinals may have changed.
+Disabling a device preserves started work and needs no worker restart; enabling
+it does not resume a drained host. `myce host placement HOST --last-resort=true`
+ranks the host after ordinary hosts. Last-resort placement alone remains a
+preference. To protect an interactive host from batch, test, CI, rollout and
+eval work, enable its measured shared profile (which implies the interactive
+role and last-resort placement); see [shared hosts](shared-and-polite-hosts.md#shared-interactive-hosts).
+An already profiled host acquires these exclusions on queue upgrade without a
+policy change. Confirm with `myce host status HOST`; retain its measured reserve
+and budgets. `myce host placement HOST --last-resort=true` is sufficient only
+when that profile is already enabled. See
+[device maintenance, placement and drain semantics](queue-maintenance.md#device-maintenance-placement-and-drain-semantics),
+including what `--wait` requires and how drains treat preparations.
+
+## Check an installed worker's extension
+
+Run locally on the enrolled worker with its queue running:
+
+```sh
+myce extension check --gpu xpu --device 0 --digest SHA256 example@1
+```
+
+Runtime checks read authority (including the certificate pin), `host_id`,
+`state_dir/extensions` and `environment_cache` from the installed worker config.
+Use `--config FILE` for a custom installation. An explicit `--host` must match
+the installed worker. Explicit `--root` and `--environment-cache` override the
+local defaults. Authority flags work as for other installed commands. Select
+what to qualify with `--gpu` and, for GPUs, `--device`. For CPU checks use `--gpu cpu` without a device.
+A different `--root` warns that the live worker is not qualified by that check.
+
+For local development without installed worker settings, use `myce dev` for
+automatic local defaults and omit `--host`. A successful check is evidence only
+for the selected extension digest, target and hardware/driver fingerprint.
+See [extension authoring](../adapter.md#install-and-qualify) and the
+[check guidance](../adapter.md) for preparation and replay criteria.
+
+Add `--reserve` to withhold unrelated new work on the selected physical device
+while the check drains, runs and cleans up:
+
+```sh
+myce extension check --reserve --owner validation-agent --reason 'driver qualification' --gpu xpu --device 0 example@1
+```
+
+The owner defaults to the local OS username; the reason defaults to `extension
+qualification`. Each work-type check acquires its own reservation in the same
+transaction as its keyed job submission. A CPU check reserves the whole host.
+Existing Started work finishes first. Reservations do not promote checks above
+production, grant qualification, bypass independent maintenance or cancel work.
+The queue owns release even if the CLI disconnects. Inspect `myce reserve list`
+after a caller restart; do not clear the hold merely because the caller exited.
+`--max-lifetime` defaults to `2h` and accepts at most `24h`; see [expiry](queue-maintenance.md#validation-reservation-semantics).
+
+### Reserve a host or its devices for an existing validation job
+
+```sh
+myce reserve add 'host=compute-a;devices=0' --id driver-check --job JOB_ID --owner validation-agent --reason 'driver qualification' --max-lifetime 2h
+myce reserve add 'host=compute-b' --whole-host --id host-check --job OTHER_JOB_ID --owner validation-agent --reason 'host validation requires host-wide isolation'
+myce reserve list
+myce reserve list --id driver-check
+myce reserve release driver-check --if-revision 1 --reason 'validation abandoned; inspect retained execution custody separately'
+```
+
+`reserve list` shows unreleased reservations. Use `--id` to verify a specific
+reservation's release, or `--history` to include all retained released records.
+
+`reserve add` binds one existing single batch job/check before enabling admission
+policy. For a GPU extension check, the CLI narrows a host-only selector to the
+check's explicitly selected device. An unselected check requires an explicit
+device selector. Use `--whole-host` with a host-only selector only when the check
+needs host-wide isolation, and explain why in `--reason`. CPU checks and ordinary
+validation jobs retain their authored scope. This CLI default does not edit
+existing reservations or change the API's explicit selector contract.
+It resolves the same stable physical identities as `exclude`, accepting
+one host, its explicit devices, `host=HOST;kind=gpu`, or
+`host=HOST;platform=PLATFORM`. The bound job must fit a selected target and is
+then restricted to that target. Unknown jobs, dependencies/fan-outs, incompatible
+targets, overlapping active reservations, and another reservation for the same
+job are rejected.
+The reservation admits only the bound job through its own fence; all ordinary
+priority, memory, isolation, qualification, maintenance and cleanup gates remain.
+Production work already running is never displaced by a validation reservation.
+
+Binding rules, release conditions, `expired` versus released, and the
+reservation API are in
+[validation reservation semantics](queue-maintenance.md#validation-reservation-semantics).
+
+## Change live project policy
+
+`queue --project-config` (and `dev --project-config`) bootstraps project settings
+only before the first policy is stored. After first boot, the persisted SQLite
+policy is authoritative. Editing the config and restarting or reinstalling the
+queue no longer changes live policy or advances its revision.
+
+`myce policy get` resolves installed worker authority, then queue authority.
+From the release containing #1079, policy and model writes use the same
+installed-authority resolver and preserve its certificate pin, including when
+legacy endpoint/credential environment variables are present.
+
+The supported owner-write route is on the queue host, using the installed queue
+configuration. Run as the account allowed to read that configuration and its
+credential references. Export the current policy, edit its `projects` mapping,
+and import it using the revision printed by the export:
+
+```sh
+myce policy get --yaml --config <installed-queue-config> > policy.yaml
+# Edit policy.yaml, then replace N with the exported revision.
+myce policy set policy.yaml --if-revision N --config <installed-queue-config>
+```
+
+The CLI reads the credential reference internally; the operator handles no
+credentials. The configured queue endpoint is retained (including a queue's
+installed HTTP endpoint); an installed joining authority retains its HTTPS pin.
+An HTTPS owner write without provisioned trust refuses with
+`owner_authority_unpinned`; missing or unreadable authority refuses with
+`owner_authority_unavailable`. Ask the installation owner to restore authority.
+Never source env files or set `MYCE_TOKEN` by hand, and never extract a joining
+token into environment variables. These are not supported operator workarounds.
+
+Other owner-scoped writes use the same route, for example
+`myce host drain HOST --config <installed-queue-config>`. Enrollment still
+uses provisional shared authority; this CLI route does not introduce separate
+server-side roles or grant authority to an unenrolled machine.
+
+The same file carries the optional `models` mapping (permitted repository
+patterns, per-snapshot `max_bytes` and `free_floor_bytes`) for
+[declared model snapshots](../files.md#declared-model-snapshots-553). Keep the
+deployment's values there, not in Git.
+
+Memory sizing is automatic. The priority policy controls tier ordering.
+[Memory admission](../scheduling.md#unified-host-ram-admission-and-pressure) describes sizing and limits.
+
+If the revision is stale, export again and reconcile the newer policy before
+retrying. See [owner priority policy](../scheduling.md) for the full
+import/export contract, including replacing or clearing project settings.
+
+Host production holds use the same export and import. The export's `hosts`
+mapping is the live host policy. A hold is device-scoped
+([production hold](../jobs.md#production-hold-on-a-gpu-host)); the policy API
+refuses a hold without `production_hold_scope: device`:
+
+```yaml
+hosts:
+  example-host:
+    production_hold: true
+    production_hold_scope: device
+```
+
+The change takes effect on the next planning decision. `queue --host-config` only
+seeds host policy. A restart with the last accepted startup file keeps the
+live policy; a different startup file is refused, so edit host policy with
+`myce policy set`, not the file.

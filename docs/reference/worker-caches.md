@@ -409,7 +409,7 @@ and elapsed seconds. These incident samples are not a supported-load percentile
 or latency qualification. Mount inventory retains its
 5-second bound, and ordinary installer subprocesses retain a 15-second bound per
 command; systemd lifecycle waits use the effective unit timeouts described in
-[installer transaction details](install.md).
+[installer transaction details](../operations.md#install-and-upgrade).
 Cancellation remains active throughout setup. Logs report operation and root
 progress with elapsed time, without paths or mount credentials. A stalled syscall
 stays owned until it returns, so retries cannot start overlapping NAS sequences;

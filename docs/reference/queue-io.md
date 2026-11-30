@@ -305,3 +305,15 @@ health counters. For live acceptance, record a full natural busy hour from one
 serving process and include submit and claim traffic. If one synchronous commit
 alone consumes the latency budget, use the storage measurements in #2245 to
 qualify isolation while keeping FULL durability.
+
+## Queue history retention
+
+See [retention](../retention.md#job-records) for expiry eligibility, custody, retained summaries and keyed replay.
+
+Deleted SQLite pages are reused. Retention bounds full history by age, not total
+bytes: permanent key digests and unresolved custody still accumulate. To reclaim
+physical disk space, stop the queue through normal maintenance, take a verified
+local backup, and compact the stopped local database using SQLite `VACUUM`.
+Never open a NAS copy with SQLite or compact the running queue. Check free space
+first: compaction needs room for a second database. Preserve the verified backup
+until the compacted database passes `PRAGMA integrity_check` and reopens normally.

@@ -490,7 +490,7 @@ no class-specific default seconds. Queue service delay never charges a loss or
 retry. Wall-time silence separately marks capacity suspect and withholds new
 work without interrupting existing attempts. Saved explicit timeout settings
 remain minimums. These allowances are not job execution limits; see
-[adaptive worker loss](reference/scheduling-mechanisms.md#adaptive-worker-loss).
+[adaptive worker loss](status.md#queue-restart-grace).
 A strict-majority worker outage retains assignments, and queue restart allows a three-minute
 recovery grace. Partitioned copies can overlap until connectivity returns:
 checkpoint isolation and reconciliation do not guarantee exactly-once side effects.
@@ -510,7 +510,7 @@ Flags belong before the positional argument except that `logs ID --follow`,
 | `queue --upload-spool-bytes` | `17179869184` | Positive total held model-upload bytes (16 GiB); full budget returns HTTP 507 |
 | `queue --upload-spool-dir` | OS temporary directory | Local model-upload spool location; files removed after completion/abort |
 | `queue --db` | `myce.db` | Durable local SQLite file; one queue owner |
-| `queue --shared-authority` | empty | PostgreSQL DSN without a password; runs the queue as a [shared-queue member](operations.md#install-the-members) |
+| `queue --shared-authority` | empty | PostgreSQL DSN without a password; runs the queue as a [shared-queue member](design-queue-beyond-one-host.md#install-the-members) |
 | `queue --shared-authority-password-file` | empty | Private file (mode 600) holding the authority password |
 | `queue --file-store` | `DB.files` | Authoritative file store; every shared-queue member uses the same one (`myce install queue --file-store` saves it) |
 | `queue --checkpoints` | `./checkpoints` | Shared root; create on mounted NAS first |
@@ -987,7 +987,7 @@ There is **no idle production cooldown**. Once the final production demand and
 cleanup settle, ordinary admission resumes. Displaced experiments rejoin the
 shared queue and can run on any eligible machine. Queue host maintenance and
 consumer cancellation are separate contracts, described in
-[operations](operations.md#queue-maintenance). No CPU publication/session lock
+[operations](reference/queue-maintenance.md#queue-maintenance). No CPU publication/session lock
 is implied by a GPU production hold.
 
 The whole-machine hold (an omitted or `host` scope) was removed. `myce policy
@@ -996,7 +996,7 @@ startup file or saved queue state from the previous release that still sets it
 converts to device scope on start and logs `event=host_policy_converted`.
 
 The startup file only seeds host policy. Change a live host's scope with
-`myce policy` ([live policy](operations.md#change-live-project-policy)).
+`myce policy` ([live policy](reference/queue-maintenance.md#change-live-project-policy)).
 Restarting with the last accepted startup file keeps the live policy; a
 different startup file is still refused.
 
@@ -1892,3 +1892,36 @@ compatible known target remains. `myce spec check --resolve` reports excluded
 targets with `excluded_machines` reasons; queued reasons retain the exclusion
 list. Use this optional constraint for a real requirement, not queue safety or
 priority; Mycelium owns ordinary placement.
+
+## Production leases
+
+Queued production jobs are protected without a lease, including stages
+submitted with `after:` that still wait on their upstream (#1374); that
+protection ends when the stage runs, is cancelled or its upstream fails. A
+project opens a lease only for production stages it cannot submit ahead, so
+maintenance never breaks an in-flight pipeline (#1009):
+
+```sh
+myce fleet lease open --project P --key RUN --for 4h --platform cuda --memory-gb 24
+myce fleet lease close --project P --key RUN
+myce fleet lease list
+```
+
+Python: `client.open_production_lease(project, key, "4h", stages)`,
+`client.close_production_lease(project, key)`, `client.production_leases()`.
+HTTP: `POST /api/production-leases` (`project`, `key`, `ttl`, optional `stages`),
+`DELETE /api/production-leases/PROJECT/KEY`, `GET /api/production-leases`.
+
+Each stage carries the placement fields of a job (`needs`, `allowed_machines`,
+`excluded_machines`); without stages the lease covers any host the project may
+use. Reopening the same key renews it with a new expiry. The lease always ends
+on its own; the project picks the duration. It grants no priority and reserves
+no capacity. While it is open:
+
+- `myce host drain` of an enabled host refuses with HTTP 409
+  `production_work_open` when that host is the last enabled one able to start a
+  lease stage or a queued production job (a stage waiting on `after:`
+  included). `myce host status HOST` shows the
+  same reason as `production_blocker`. `myce host disable` remains the explicit
+  out-of-service action and is not refused.
+- `myce fleet upgrade` leaves that host pending with admission open, as above.
