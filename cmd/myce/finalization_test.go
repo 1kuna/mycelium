@@ -71,8 +71,8 @@ func TestResultFinalizationFailure(t *testing.T) {
 			if cause.Class != tc.class || detail.Step != tc.step || detail.Output != "output" || detail.CommandExitCode == nil || *detail.CommandExitCode != 0 || len(got.OutputRefs) != 0 || got.Losses != 0 {
 				t.Fatalf("wrong finalization: %+v cause=%+v", got, detail)
 			}
-			status := captureJoiningOutput(t, func() error { return run([]string{"status", "--queue", c.URL, j.ID}) })
-			for _, want := range []string{tc.step, tc.class, `output "output"`, "command exited 0"} {
+			status := captureJoiningOutput(t, func() error { return run([]string{"status", "--history", "--queue", c.URL, j.ID}) })
+			for _, want := range []string{tc.step, tc.class, `"output": "output"`, `"command_exit_code": 0`} {
 				if !strings.Contains(status, want) {
 					t.Fatalf("status missing %q: %s", want, status)
 				}

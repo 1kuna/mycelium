@@ -47,7 +47,7 @@ func TestExcludeCLI(t *testing.T) {
 		t.Fatal("missing canonical selector/metadata", out.String(), err)
 	}
 	clock.advance(time.Second)
-	printed, _, err := captureUsageOutput(t, []string{"status", "--joining-file", joining})
+	printed, _, err := captureUsageOutput(t, []string{"status", "--history", "--joining-file", joining})
 	if err != nil || !strings.Contains(printed, p.Selector) || !strings.Contains(printed, "operator-a") || !strings.Contains(printed, p.Reason) || !strings.Contains(printed, p.UpdatedAt.UTC().Format(time.RFC3339Nano)) {
 		t.Fatal("status hid exclusion", printed, err)
 	}

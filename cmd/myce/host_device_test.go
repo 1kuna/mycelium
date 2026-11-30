@@ -31,7 +31,7 @@ func TestHostDeviceCLI(t *testing.T) {
 		t.Fatal("CLI did not submit resolved identity and reason", out.String(), err)
 	}
 	clock.advance(time.Second)
-	printed, _, err := captureUsageOutput(t, []string{"status", "--queue", server.URL, "--token", "test-only"})
+	printed, _, err := captureUsageOutput(t, []string{"status", "--history", "--queue", server.URL, "--token", "test-only"})
 	if err != nil || !strings.Contains(printed, "fake-stable") || !strings.Contains(printed, "recurring driver faults") || !strings.Contains(printed, clock.Now().Add(-time.Second).UTC().Format(time.RFC3339Nano)) {
 		t.Fatal("status hid policy identity/reason/time", printed, err)
 	}

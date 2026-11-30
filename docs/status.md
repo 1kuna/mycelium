@@ -10,6 +10,10 @@
 - Default text: each machine (`hypha`) with its CPUs, memory, GPUs and
   state, then current jobs. A waiting job shows one hold: its reason and the
   next action.
+- `myce status JOB_ID` prints a single line with the state, reason and next
+  action when available. `--history` prints retained job or fleet evidence
+  as indented JSON. Selected sections also print JSON, with a text summary
+  for `--sections idle`.
 - `--json`: the compact view (`CompactStatus`). `--sections jobs,machines`
   limits it; `--section-detail` adds history, curves and fault evidence;
   `--jobs all` pages through history (`StatusJobsPage`); `--history` returns

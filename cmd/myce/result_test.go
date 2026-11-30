@@ -360,8 +360,10 @@ assert Path(sys.argv[2]).read_text() == "verified result"
 		if data, err := os.ReadFile(filepath.Join(dest, "nested", "out.txt")); err != nil || string(data) != "retained output" {
 			t.Fatalf("download: %q %v", data, err)
 		}
-		status := captureJoiningOutput(t, func() error { return run([]string{"status", "--queue", tls.URL, "--token", c.Token, j.ID}) })
-		if !strings.Contains(status, "recovered result "+record.ResultID) || !strings.Contains(status, "original state=failed") {
+		status := captureJoiningOutput(t, func() error {
+			return run([]string{"status", "--history", "--queue", tls.URL, "--token", c.Token, j.ID})
+		})
+		if !strings.Contains(status, record.ResultID) || !strings.Contains(status, `"state": "failed"`) {
 			t.Fatal("status omitted recovered evidence", status)
 		}
 		if err = resultCommand(ctx, []string{j.ID, "--queue", tls.URL, "--token", c.Token, "--out", filepath.Join(root, "normal")}, io.Discard); err == nil {

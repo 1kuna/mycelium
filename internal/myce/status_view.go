@@ -261,6 +261,34 @@ func JobReasonDetail(j *Job) string {
 	return jobReason(j, true)
 }
 
+// JobStatusLine presents the current state and its most relevant reason and action.
+func JobStatusLine(j *Job) string {
+	blocker := observeJobReason(j)
+	reason, next := blocker.reason, ""
+	switch {
+	case blocker.hold != nil && blocker.hold.TargetLimit != nil:
+		limit := blocker.hold.TargetLimit
+		reason, next = limit.Reason, limit.Next
+	case j.Finding != nil && (j.DiagnosticCode == deadEndWait || blocker.hold == nil):
+		reason, next = j.Finding.What, j.Finding.Action
+	case blocker.hold != nil:
+		next = blocker.hold.Next
+	case j.HealthRecovery != nil:
+		reason, next = j.HealthRecovery.Summary, j.HealthRecovery.NextStep
+	}
+	line := JobState(j)
+	if j.Machine != "" {
+		line += " on " + j.Machine
+	}
+	if reason != "" {
+		line += ". " + strings.Join(strings.Fields(reason), " ")
+	}
+	if next != "" {
+		line += "; next: " + strings.Join(strings.Fields(next), " ")
+	}
+	return line
+}
+
 func jobReason(j *Job, detail bool) string {
 	if j.DiagnosticCode == deadEndWait && j.Finding != nil {
 		return j.Finding.Text()

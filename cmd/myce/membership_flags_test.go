@@ -76,6 +76,38 @@ func usageFlags(help string) []string {
 	return flags
 }
 
+func TestInstalledServiceCensusFlags(t *testing.T) {
+	// #2464 lists the service flag names, with no deployment values. Exercise
+	// the queue and both Linux worker flag shapes with disposable values.
+	// --help comes last so parsing has to accept every preceding flag.
+	for _, args := range [][]string{
+		strings.Fields("service --config fixture.json"),
+		strings.Fields("queue --service-config fixture.json --listen 127.0.0.1:0 --queue http://localhost:7331 " +
+			"--db fixture.db --checkpoints checkpoints --environment-config environments.yaml --model-config models.yaml " +
+			"--host-config hosts.yaml --project-config projects.yaml --deadline-loss-timeout 0s --experiment-loss-timeout 0s " +
+			"--production-loss-timeout 0s --production-infrastructure-retries 2 --restart-grace 1m --file-retention 72h " +
+			"--log-retention 72h --file-store files --file-store-bytes 10000 --file-store-production-reserve 0 " +
+			"--upload-spool-dir uploads --upload-spool-bytes 10000 --output-delivery-root outputs"),
+		strings.Fields("join --service-config fixture.json --name fixture --host-id fixture --gpu fake --device 0 " +
+			"--device-settings {} --checkpoint-root checkpoints --state-dir state --job-file-root files --heartbeat 1s " +
+			"--daily-use=false --desktop=true --laptop=false --cpu-budget-cores 8 --reserve-cpu-cores 2 " +
+			"--host-memory-budget-gb 16 --host-memory-budget-measured=false --reserve-host-memory-gb 4 " +
+			"--memory-gb 8 --memory-mode fixed --memory-ceiling-slack-gb 0 --memory-swap-max-bytes 0 " +
+			"--require-memory-ceilings=false --reserve-memory-gb 0 --file-cache-bytes 10000 --log-retention 72h " +
+			"--environment-cache cache --environment-cache-bytes 10000 --environment-root environments " +
+			"--model-cache models --model-cache-bytes 10000 --model-root source --model-config models.yaml " +
+			"--model-listen 127.0.0.1:0 --model-advertise http://localhost:7332 " +
+			"--gpu-telemetry-helper /fixture/probe --native-read-root /fixture/read --secret-root secrets"),
+	} {
+		t.Run(args[0], func(t *testing.T) {
+			_, _, err := captureUsageOutput(t, append(args, "--help"))
+			if !errors.Is(err, flag.ErrHelp) {
+				t.Fatalf("service argv did not parse: %v", err)
+			}
+		})
+	}
+}
+
 func TestLegacyWorkerFlagsOnInstalledStartup(t *testing.T) {
 	const fixture = "upgrade-fixture"
 	config := filepath.Join(t.TempDir(), "config.json")

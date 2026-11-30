@@ -135,10 +135,10 @@ progress.
 
 ## 5. Status and holds
 
-`myce status JOB_ID` prints the state and, when the job waits, one hold
-with a reason and a next action. Read it once and follow
-`hold.target_limit.next` when present, otherwise `hold.next` or
-`finding.action`. `--json` gives every field; a missing field is unknown.
+`myce status JOB_ID` prints one line with the state, the current reason and
+the next action when the queue has one. Read it once and follow the action.
+`--history` shows the retained evidence as JSON, including attempt history.
+`--json` alone gives the current job record. A missing field is unknown.
 
 - Keep the job and its key through every wait. A new submission only
   duplicates the work.

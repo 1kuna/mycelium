@@ -348,7 +348,7 @@ CANARIES = {
                       'TestInventoryObservationRestartAdmission',
                       'TestScarceHostYieldAdvisoryDoesNotMaskMemoryRelease'),
     'cmd/myce': ('TestCompactStatusIsSmallAndKeepsWhatMatters', 'TestStatusFullIDsAndOneBasedAttempts',
-                 'TestStatusShowsProfileQualificationAndEveryWaitingReason',
+                 'TestStatusJobShowsOneReasonLine',
                  'TestWaitQueueOutcomes'),
 }
 

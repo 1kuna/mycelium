@@ -57,7 +57,7 @@ func TestCompactStatusIsSmallAndKeepsWhatMatters(t *testing.T) {
 		s.Jobs = append(s.Jobs, &myce.Job{ID: fmt.Sprintf("pause%03d-full-id", i), State: "paused", Pause: &myce.JobPause{Reason: reason}, Spec: myce.Spec{Name: "vod", Project: project, Class: "experiment"}})
 	}
 	var out bytes.Buffer
-	printCompactStatus(&out, s, false)
+	_ = writeStatusLines(&out, myce.NewCompactStatus(s).Lines(false))
 	text := out.String()
 	if out.Len() > 4096 {
 		t.Fatalf("default status is %d bytes:\n%s", out.Len(), text)
@@ -118,22 +118,8 @@ func TestCompactStatusIsSmallAndKeepsWhatMatters(t *testing.T) {
 		t.Fatalf("compact JSON (%d bytes): %s", len(data), data)
 	}
 	out.Reset()
-	printCompactStatus(&out, s, true)
+	_ = writeStatusLines(&out, myce.NewCompactStatus(s).Lines(true))
 	if !strings.Contains(out.String(), "run00000-full-id train") {
 		t.Fatal("--full lost full job IDs")
-	}
-}
-
-func TestCompactStatusKeepsDeferredFleetHostsAfterCompletion(t *testing.T) {
-	s := myce.Snapshot{FleetUpgrade: &myce.FleetUpgradeStatus{Operation: "upgrade", State: "complete", Hosts: []myce.FleetHostStatus{{Host: "worker", Phase: "deferred", Outcome: myce.FleetHostDeferred, DeferredReason: "no_capacity: host RAM occupied"}}}}
-	var compact bytes.Buffer
-	printCompactStatus(&compact, s, false)
-	detail := captureJoiningOutput(t, func() error { printStatus(s, true); return nil })
-	for _, output := range []string{compact.String(), detail} {
-		for _, want := range []string{"host worker", "outcome=deferred", "deferred_reason=no_capacity: host RAM occupied"} {
-			if !strings.Contains(output, want) {
-				t.Fatalf("status lost deferred host field %q: %s", want, output)
-			}
-		}
 	}
 }

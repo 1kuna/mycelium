@@ -66,8 +66,6 @@ func runtimeFlags(source *flag.FlagSet) *flag.FlagSet {
 		visible = client + "json project"
 	case "cancel":
 		visible = client + "key project timeout wait"
-	case "status":
-		visible = client + "before full history idle-intervals idle-since jobs json limit section-detail sections"
 	case "ledger":
 		visible = client + "after high-water limit"
 	case "logs":
