@@ -46,6 +46,7 @@ type Slice struct {
 
 type Machine struct {
 	ID, OS, Arch                string
+	Host                        string // Worker views on one physical host share RAM and cores.
 	OffLimits, Departed         bool
 	OwnerUnavailable, Preparing bool
 	OwnerPresent                bool

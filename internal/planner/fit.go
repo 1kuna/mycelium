@@ -158,7 +158,8 @@ func betterReason(a, b Reason) Reason {
 		return 6
 	}
 	if order(b.Kind) < order(a.Kind) ||
-		order(b.Kind) == order(a.Kind) && cmp.Or(cmp.Compare(b.Machine, a.Machine), cmp.Compare(b.Pool, a.Pool)) < 0 {
+		order(b.Kind) == order(a.Kind) && cmp.Or(prefer(b.Code != "", a.Code != ""),
+			cmp.Compare(b.Machine, a.Machine), cmp.Compare(b.Pool, a.Pool)) < 0 {
 		return b
 	}
 	return a

@@ -28,8 +28,11 @@ func (q *Queue) fitsResources(j *Job, m *Machine, memory float64) bool {
 // Memory sizing changes only the memory vector/envelope. These structural
 // eligibility predicates are identical before and after it.
 func memorySizingTargetFits(j *Job, m *Machine) bool {
-	return jobTargetMatches(j, m) && deviceAllowed(j, m) &&
-		j.Spec.platformFits(m.GPU)
+	return sharedInputsFit(j.Spec, m) && memorySizingTargetShapeFits(j, m)
+}
+
+func memorySizingTargetShapeFits(j *Job, m *Machine) bool {
+	return jobTargetShapeMatches(j, m) && deviceAllowed(j, m) && j.Spec.platformFits(m.GPU)
 }
 
 // A nil report retains short-circuit dispatch/launch evaluation. Qualification

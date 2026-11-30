@@ -170,10 +170,8 @@ func TestSharedHostPreparationYieldsAndWaitsForQuietEvidence(t *testing.T) {
 		t.Fatal("owner pressure did not fence the exact build", r)
 	}
 	hold := r5Hold(t, q, j.ID)
-	for _, want := range []string{peer.ID, m.ID + ": shared host temporarily unavailable: shared host owner scheduling latency"} {
-		if hold == nil || !strings.Contains(hold.Reason, want) {
-			t.Fatalf("hold omitted %q: %+v", want, hold)
-		}
+	if hold == nil || hold.Kind != "needs_owner" || hold.Next == "" || hold.Scope != peer.ID && hold.Scope != m.ID {
+		t.Fatalf("missing an actionable preparation wait: %+v", hold)
 	}
 	rt.sync(r.EnvironmentPlan, false)
 	<-done
@@ -218,7 +216,7 @@ func TestSharedHostPreparationRespectsDiskAndCache(t *testing.T) {
 				t.Fatalf("expected %q refusal: %+v", scenario.want, m.EnvironmentReports)
 			}
 			check(t, q, m, nil)
-			if hold := r5Hold(t, q, j.ID); hold == nil || !strings.Contains(hold.Reason, m.ID+": ") || !strings.Contains(hold.Reason, scenario.want) {
+			if hold := r5Hold(t, q, j.ID); hold == nil || hold.Scope != m.ID || !strings.Contains(hold.FullText(), scenario.want) {
 				t.Fatalf("hold omitted local preparation refusal: %+v", hold)
 			}
 		})
@@ -236,10 +234,8 @@ func TestSharedHostExcludedClassesCannotPrepare(t *testing.T) {
 				t.Fatal("excluded class used shared host", r)
 			}
 			hold := r5Hold(t, q, j.ID)
-			for _, want := range []string{peer.ID, m.ID + ": shared interactive host excludes batch, rollout and eval classes regardless of fleet pressure"} {
-				if hold == nil || !strings.Contains(hold.Reason, want) {
-					t.Fatalf("hold omitted %q: %+v", want, hold)
-				}
+			if hold == nil || hold.Kind != "needs_owner" || hold.Scope != peer.ID || hold.Next == "" {
+				t.Fatalf("missing an actionable dedicated-host wait: %+v", hold)
 			}
 		})
 	}

@@ -71,7 +71,7 @@ func TestStartedPreparationKeepsExactWorkerSlot(t *testing.T) {
 	assertWait := func(want string) {
 		t.Helper()
 		got, err := q.jobSnapshot(waiting.ID)
-		if err != nil || got.Hold == nil || got.Hold.Kind != "waiting_for_builder" ||
+		if err != nil || got.Hold == nil || got.Hold.Kind != "unprepared" ||
 			!strings.Contains(got.Hold.Detail, launch.Attempt) || !strings.Contains(got.Hold.Detail, want) || strings.Contains(got.Hold.Detail, requester.ID) {
 			t.Fatalf("wait must describe exact build custody independently of its requester: %+v, %v", got.Hold, err)
 		}

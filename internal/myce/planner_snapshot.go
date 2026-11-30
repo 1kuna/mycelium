@@ -54,7 +54,6 @@ func (q *Queue) checkinPlannerOffers(m *Machine, reply *Reply) {
 func (q *Queue) projectPlacement(reports []*Machine, offers map[plannerRoute]plannerOffer, only ...*Job) planner.Snapshot {
 	var s planner.Snapshot
 	targets := make(map[string][]*Machine, len(reports))
-	hosts := make(map[string]bool)
 	previous := q.memoryPlanning
 	q.memoryPlanning = newMemoryPlanningCache()
 	defer func() { q.memoryPlanning = previous }()
@@ -64,12 +63,6 @@ func (q *Queue) projectPlacement(reports []*Machine, offers map[plannerRoute]pla
 	}
 	for _, m := range reports {
 		pm := q.plannerMachine(m)
-		// Split scalar workers report the same physical host allowance.
-		host := hostID(m)
-		if !pm.OffLimits && !pm.Departed && !pm.OwnerUnavailable && !q.workerSuspect(m, q.clock.Now()) {
-			pm.OffLimits = hosts[host]
-			hosts[host] = true
-		}
 		s.Machines = append(s.Machines, pm)
 		if !pm.OffLimits && !pm.Departed {
 			targets[m.ID] = q.placementTargets(m)
@@ -116,7 +109,10 @@ func (q *Queue) plannerMachine(m *Machine) planner.Machine {
 	if o := m.MemoryObservation; validHostMemoryObservation(o) {
 		physical = o.TotalGB
 	}
-	pm := planner.Machine{ID: m.ID, OS: target.OS, Arch: target.Arch,
+	// The existing ledger has already resolved discrepancies between the
+	// worker's reported allowance and its inventory profile.
+	physical = max(physical, m.FreeHostMemoryGB)
+	pm := planner.Machine{ID: m.ID, Host: hostID(m), OS: target.OS, Arch: target.Arch,
 		Departed: m.Gone || m.Leaving, OffLimits: m.Replacement != nil,
 		OwnerUnavailable: p.Mode == "disabled" || p.Mode == "drained" || workerMemoryHold(m) != nil || availabilityBlocked(m),
 		LastResort:       p.LastResort, SingleBatch: m.Devices == nil,
@@ -306,7 +302,57 @@ func (q *Queue) plannerJob(j *Job, reports []*Machine, targets map[string][]*Mac
 	}
 	key := fairUsageKey(match.Tier, family, j.Spec.Project)
 	pj.Fairness = int((decayed(q.s.FairUsage[key], q.clock.Now()) + float64(active[key])) / q.weight(j.Spec.Project))
+	if len(pj.Variants) == 0 {
+		pj.Blocker = q.enrolledRouteWait(j)
+	}
 	return pj
+}
+
+func (q *Queue) enrolledRouteWait(j *Job) planner.Reason {
+	var unavailable string
+	var pending planner.Reason
+	for _, m := range q.s.Machines {
+		if m.Replacement != nil || !q.jobAllowsMachine(j, m.ID) ||
+			(!m.Gone && !m.Leaving && !q.unreported[m.ID]) {
+			continue
+		}
+		targets := q.placementTargets(m)
+		if m.Devices == nil && m.GPU != "cpu" {
+			targets = append(targets, cpuMachineView(m))
+		}
+		for _, target := range targets {
+			for _, candidate := range extensionJobs(j, target, false) {
+				if !memorySizingTargetShapeFits(candidate, target) || candidate.Spec.Needs.cpuOnly() != (target.GPU == "cpu") {
+					continue
+				}
+				if h := workerCapabilityHold(candidate.Spec, target); h != nil {
+					if pending.Machine == "" || m.ID < pending.Machine {
+						pending = plannerPolicyReason(h)
+						pending.Machine = m.ID
+					}
+					continue
+				}
+				if q.maintenanceBlocked(hostID(m)) && (pending.Machine == "" || m.ID < pending.Machine) {
+					h := q.maintenanceHold(hostID(m))
+					h.Kind = hostMaintenanceJobHold
+					pending = plannerPolicyReason(h)
+					pending.Machine = m.ID
+					continue
+				}
+				if unavailable == "" || m.ID < unavailable {
+					unavailable = m.ID
+				}
+			}
+		}
+	}
+	if pending.Kind != "" {
+		return pending
+	}
+	if unavailable != "" {
+		return planner.Reason{Kind: planner.NeedsOwner, Machine: unavailable, Code: "worker_not_live",
+			Detail: "waiting for a compatible enrolled worker to report"}
+	}
+	return planner.Reason{}
 }
 
 // Project the worker's current launch contract. Future release estimates do
@@ -319,7 +365,7 @@ func (q *Queue) plannerCandidate(j *Job, m *Machine, scan *placementScan) (*Job,
 		return nil, planner.Reason{}
 	}
 	if !j.Spec.extensionJob() && !j.Spec.cpuFallback() &&
-		(!memorySizingTargetFits(j, m) || j.Spec.Needs.cpuOnly() && m.GPU != "cpu") {
+		(!memorySizingTargetShapeFits(j, m) || j.Spec.Needs.cpuOnly() && m.GPU != "cpu") {
 		return nil, planner.Reason{}
 	}
 	policy := q.offerPolicyHold(j, m)
@@ -339,8 +385,14 @@ func (q *Queue) plannerCandidate(j *Job, m *Machine, scan *placementScan) (*Job,
 	var blocked *Job
 	var wait planner.Reason
 	variants := extensionJobs(j, m, true)
-	if len(variants) == 0 && j.Spec.extensionJob() && j.Spec.ExtensionCheck == nil && policy == nil {
+	if len(variants) == 0 && j.Spec.extensionJob() && j.Spec.ExtensionCheck == nil {
 		for _, candidate := range extensionJobs(j, m, false) {
+			if policy != nil {
+				if memorySizingTargetShapeFits(candidate, m) {
+					return candidate, plannerPolicyReason(policy)
+				}
+				continue
+			}
 			if h, _, active := q.nativeCheckProgress(candidate, m, false); h != nil {
 				r := plannerPolicyReason(h)
 				if active {
@@ -351,14 +403,21 @@ func (q *Queue) plannerCandidate(j *Job, m *Machine, scan *placementScan) (*Job,
 		}
 	}
 	for i, candidate := range variants {
-		if !memorySizingTargetFits(candidate, m) || !toolsFit(candidate, m) || !nativeNetworkFits(candidate, m) {
+		if !memorySizingTargetShapeFits(candidate, m) || !toolsFit(candidate, m) || !nativeNetworkFits(candidate, m) {
 			continue
 		}
 		if policy != nil {
 			return candidate, plannerPolicyReason(policy)
 		}
+		if !sharedInputsFit(candidate.Spec, m) {
+			continue
+		}
 		if !q.checkpointReady(candidate, m) {
 			return candidate, planner.Reason{Kind: planner.NeedsOwner, Code: "checkpoint_root", Detail: "waiting for saved progress storage"}
+		}
+		if need := candidate.Spec.Needs.MinDeviceMemoryGB; m.GPU != "cpu" && m.TotalMemoryGB > 0 && need > m.TotalMemoryGB {
+			return candidate, planner.Reason{Kind: planner.CannotRun, Code: "device_capacity",
+				Detail: fmt.Sprintf("device needs %.2f GiB, this target has %.2f GiB", need, m.TotalMemoryGB)}
 		}
 		candidate = q.sizeQualifiedCandidate(j, candidate, m, i)
 		if !groupFits(candidate, m) {
@@ -417,8 +476,7 @@ func (q *Queue) plannerLaunchWait(j *Job, m *Machine, scan *placementScan) plann
 		return planner.Reason{Kind: planner.Preparing}
 	}
 	if q.preparationActive(m) || q.preparationStopping(m) {
-		return planner.Reason{Kind: planner.Preparing, Code: "preparation_active",
-			Detail: "waiting for exact preparation release"}
+		return q.preparationPlacementWait(m)
 	}
 	if !capabilityFits(j, m) || !environmentCanRun(j, m) || !extensionCanRun(j, m) {
 		return planner.Reason{Kind: planner.CannotRun}
@@ -446,6 +504,24 @@ func (q *Queue) plannerLaunchWait(j *Job, m *Machine, scan *placementScan) plann
 		return planner.Reason{Kind: planner.StartingSoon}
 	}
 	return planner.Reason{}
+}
+
+func (q *Queue) preparationPlacementWait(m *Machine) planner.Reason {
+	r := planner.Reason{Kind: planner.Preparing, Code: "preparation_active", Detail: "waiting for exact preparation release"}
+	for _, lease := range q.s.PreparationPlans {
+		if lease.Machine != m.ID || lease.Session != m.Session || lease.Kind != "environment" || !lease.Started {
+			continue
+		}
+		reporting := slices.ContainsFunc(m.EnvironmentReports, func(report EnvironmentReport) bool {
+			return report.Key == lease.Key && report.Attempt == lease.Attempt && report.State == "building"
+		})
+		if reporting && lease.PriorityStop == nil {
+			r.Detail = "worker reports building"
+		}
+		r.Detail += " for preparation attempt " + lease.Attempt
+		break
+	}
+	return r
 }
 
 func plannerVariant(q *Queue, j *Job, m *Machine) planner.Variant {

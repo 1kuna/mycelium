@@ -154,8 +154,8 @@ func TestSharedHostClassAdmissionWhenFleetFull(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					if !strings.Contains(status.Reason, "shared interactive host excludes batch, rollout and eval") {
-						t.Fatal("missing interactive exclusion explanation", status.Reason)
+					if status.Hold == nil || status.Hold.Kind != "waiting_for_worker" || status.DiagnosticCode != "cpu_allowance" {
+						t.Fatal("missing dedicated CPU capacity wait", status.Hold)
 					}
 					light := submit(t, q, cpuSpec(1, 1))
 					if got := assignedJob(check(t, q, m, nil)); got == nil || got.ID != light.ID {

@@ -42,6 +42,9 @@ time. Use `myce resolve` to check compatibility before changing a submission.
 | `needs_owner` | Send the job ID, attempt and reason to the host owner. |
 | `no_eligible_host` | Can't run anywhere in the current inventory. Check compatibility with `myce resolve`. |
 
+During a rolling upgrade, `worker_capability_pending` means an eligible worker
+must report support for a required capability. Keep the same job and key.
+
 Never resubmit, raise shared budgets or run heavy work locally to get around
 a hold.
 

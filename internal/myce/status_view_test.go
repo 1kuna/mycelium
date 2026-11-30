@@ -109,8 +109,8 @@ func TestStatusViewReadOnlyAndTokenProtected(t *testing.T) {
 				t.Errorf("%s exposed %s", path, bad)
 			}
 		}
-		if !strings.Contains(body, "no hypha has a qualified extension for this kind of work") {
-			t.Errorf("%s missing qualification explanation", path)
+		if !strings.Contains(body, "run anywhere") {
+			t.Errorf("%s missing the planner's unavailable-route explanation", path)
 		}
 	}
 	var snap Snapshot
@@ -190,7 +190,7 @@ func TestStatusViewProfilesAndRunningWork(t *testing.T) {
 	s.Needs.MemoryGB = 24
 	submit(t, q, s)
 	body := statusViewResponse(t, q, "/?sections=jobs,machines")
-	for _, want := range []string{"Hyphae", "Capability profile", "separate system and accelerator memory", "64.0 GiB", "24.0 GiB", "sample@1", "kind of work sample", "qualified", "program sample-script", "running sample", "running · attempt 1", "waiting for reserved capacity"} {
+	for _, want := range []string{"Hyphae", "Capability profile", "separate system and accelerator memory", "64.0 GiB", "24.0 GiB", "sample@1", "kind of work sample", "qualified", "program sample-script", "running sample", "running · attempt 1", "waiting for memory"} {
 		if !strings.Contains(body, want) {
 			t.Errorf("missing %q; jobs=%v", want, func() []string {
 				snap, _ := q.publicSnapshot()
@@ -215,16 +215,17 @@ func TestStatusViewDisabledAndResourceConstraints(t *testing.T) {
 		change func(*Machine)
 		want   string
 	}{
-		{"maintenance", func(m *Machine) {}, "planned host maintenance"},
-		{"offline", func(m *Machine) { m.Gone = true }, "offline"},
-		{"leaving", func(m *Machine) { m.Leaving = true }, "leaving; no new work"},
-		{"memory", func(m *Machine) { m.TotalMemoryGB = 4; m.FreeMemoryGB = 4 }, "card needs 8.000 GiB (typical 8.000 GiB); card allowance 4.000 GiB"},
-		{"platform", func(m *Machine) { m.GPU = "metal" }, "NVIDIA (CUDA)"},
+		{"maintenance", func(m *Machine) {}, "needs_owner"},
+		{"offline", func(m *Machine) { m.Gone = true }, "needs_owner"},
+		{"leaving", func(m *Machine) { m.Leaving = true }, "needs_owner"},
+		{"memory", func(m *Machine) { m.TotalMemoryGB = 4; m.FreeMemoryGB = 4 }, "no_eligible_host"},
+		{"platform", func(m *Machine) { m.GPU = "metal" }, "no_eligible_host"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			q, c := fixture(t)
 			m := machine("example", "cuda")
 			m.TotalMemoryGB = 8
+			check(t, q, m, nil)
 			m.LastSeen = c.Now()
 			tc.change(&m)
 			if err := q.update(func() error { q.touchMachine(m.ID); q.s.Machines[m.ID] = &m; return nil }); err != nil {
@@ -245,8 +246,9 @@ func TestStatusViewDisabledAndResourceConstraints(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if len(snap.Jobs) != 1 || !strings.Contains(snap.Jobs[0].Reason, tc.want) {
-				t.Fatalf("wrong waiting explanation: %s", snap.Jobs[0].Reason)
+			if len(snap.Jobs) != 1 || snap.Jobs[0].Hold == nil || snap.Jobs[0].Hold.Kind != tc.want ||
+				snap.Jobs[0].Hold.Next == "" {
+				t.Fatalf("wrong waiting reason: %+v", snap.Jobs)
 			}
 		})
 	}

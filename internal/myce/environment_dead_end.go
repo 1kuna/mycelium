@@ -32,7 +32,13 @@ func (q *Queue) environmentDeadEnd(j *Job) string {
 					// Only the native check may use unqualified frozen files.
 					probe.Spec.ExtensionCheck = &ExtensionCheckRequest{Work: j.Spec.workType()}
 				}
-				if !jobTargetMatches(&probe, m) || !probe.Spec.platformFits(m.GPU) || !deviceAllowed(&probe, m) || probe.Spec.Needs.cpuOnly() != (m.GPU == "cpu") {
+				if !memorySizingTargetShapeFits(&probe, m) || probe.Spec.Needs.cpuOnly() != (m.GPU == "cpu") {
+					continue
+				}
+				if workerCapabilityHold(probe.Spec, m) != nil {
+					return ""
+				}
+				if !sharedInputsFit(probe.Spec, m) {
 					continue
 				}
 				compatible = true

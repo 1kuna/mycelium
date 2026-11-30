@@ -81,6 +81,18 @@ func TestPlaceAvoidanceOrdersAndExpires(t *testing.T) {
 	}
 }
 
+func TestPlaceSharesRAMAcrossWorkerViews(t *testing.T) {
+	a, b := testHost("a"), testHost("b")
+	a.Host, b.Host = "shared", "shared"
+	a.SingleBatch, b.SingleBatch = true, true
+	one, two := testJob("one", 50), testJob("two", 50)
+	one.Variants[0].Machine, two.Variants[0].Machine = a.ID, b.ID
+	p := Place(Snapshot{Machines: []Machine{a, b}, Jobs: []Job{one, two}}, &testClock{})
+	if len(p.Starts) != 1 || p.Starts[0].Job != one.ID || p.Waiting[two.ID].Kind != WaitingForMemory {
+		t.Fatalf("the second worker spent the same host RAM: %+v", p)
+	}
+}
+
 func TestPlaceRehomesAnOfferToFillAFreeSlot(t *testing.T) {
 	a, b, c := testHost("a"), testHost("b"), testHost("c")
 	a.Cores, b.Cores, c.Cores = 1, 1, 1

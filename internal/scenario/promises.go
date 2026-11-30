@@ -1,6 +1,7 @@
 package scenario
 
 import (
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -60,6 +61,50 @@ func (suite suite) placement(t *testing.T) {
 }
 
 func (suite suite) waits(t *testing.T) {
+	t.Run("previous-release worker upgrade unblocks checkpoint model continuity", func(t *testing.T) {
+		f := suite.newScenarioFleet(t, cpuNode)
+		old := f.workers[cpuNode]
+		old.Release = &RunningRelease{Version: "v1.0.0", Commit: strings.Repeat("a", 40)}
+		old.Capabilities = append(old.Capabilities, "pooled_memory_v1", "sampled_memory_pool_v1", "model_snapshots_v1")
+		f.workers[cpuNode] = old
+		f.noOffer(cpuNode)
+
+		s := scenarioJob()
+		s.Advanced = &Advanced{Resumable: true, CheckpointPolicy: "local_files"}
+		s.Environment = &Environment{Backend: "uv", LockFile: "requirements.txt", Python: "3.12",
+			Files: map[string][]byte{"requirements.txt": []byte("fixture-package==1.0.0\n")}}
+		s.ModelSnapshots = map[string]ModelSnapshot{"base": {Repo: "fixture/model", Revision: strings.Repeat("b", 40)}}
+		j := f.submit(s)
+		f.advance(time.Second)
+		f.noOffer(cpuNode)
+		wait := f.expect(j.ID, "queued", "")
+		if wait.Attempt != 0 || wait.DiagnosticCode != "worker_capability_pending" || wait.Hold == nil ||
+			wait.Hold.Kind != "needs_owner" || wait.Hold.Owner == "" || wait.Hold.Next == "" {
+			t.Fatalf("expected the typed worker upgrade wait before the first attempt: %+v", wait)
+		}
+
+		upgraded := old
+		upgraded.Release = &RunningRelease{Version: "v1.1.0", Commit: strings.Repeat("c", 40)}
+		upgraded.Session = "upgraded-session"
+		upgraded.Capabilities = append(upgraded.Capabilities, "model_snapshot_resume_v1")
+		upgraded.EnvironmentBuilder = true
+		f.workers[cpuNode] = upgraded
+		var reply Reply
+		f.call("/api/workers/checkin", Checkin{Machine: upgraded, Fresh: true,
+			PreviousSession: old.Session, AttemptProtocol: keyedAttemptProtocol}, &reply)
+		if len(reply.EnvironmentPlan) != 1 {
+			t.Fatalf("upgraded worker did not receive the environment: %+v", reply.EnvironmentPlan)
+		}
+		upgraded.Environments = []string{reply.EnvironmentPlan[0].Key}
+		f.workers[cpuNode] = upgraded
+		offer := f.offer(cpuNode, j.ID)
+		f.call("/api/workers/launch", HostLaunch{Kind: "batch", Key: j.ID, Attempt: strconv.Itoa(offer.Attempt),
+			Machine: offer.Machine, Session: offer.Session}, nil)
+		start := scenarioResult(offer)
+		start.ResolvedModelSnapshots = map[string]string{"base": strings.Repeat("d", 64)}
+		f.call("/api/workers/started", start, nil)
+		f.succeed(f.expect(j.ID, "running", cpuNode), cpuNode)
+	})
 	t.Run("timed pause expires with the same receipt", func(t *testing.T) {
 		f := suite.newScenarioFleet(t, cpuNode)
 		s := scenarioJob()

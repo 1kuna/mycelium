@@ -59,7 +59,7 @@ func plannerHold(r planner.Reason) *Hold {
 		if h.code == "" {
 			h.code = memoryWaitReason
 		}
-		if r.Measured {
+		if r.Measured && r.Need > 0 {
 			h.Detail = fmt.Sprintf("%.2f GiB needed, %.2f GiB available", float64(r.Need)/(1<<30), float64(r.Available)/(1<<30))
 		}
 	case planner.Preparing:

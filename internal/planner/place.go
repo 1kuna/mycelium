@@ -9,6 +9,7 @@ import (
 type placement struct {
 	at     time.Time
 	rooms  []machineRoom
+	hosts  map[string][]int
 	demand []int
 	moving map[string]bool
 }
@@ -29,15 +30,19 @@ type pending struct {
 	// If there was just one immediate opening, favor leaving it for this job.
 	only      int
 	essential []int
+	refusal   Reason
 }
 
 // Place reads the clock once. Within a pass starts debit shared headroom
 // immediately, and a move never contributes free space for a start.
 func Place(s Snapshot, clock Clock) Plan {
-	p := placement{at: clock.Now(), moving: make(map[string]bool)}
+	p := placement{at: clock.Now(), moving: make(map[string]bool), hosts: make(map[string][]int)}
 	byID := make(map[string]int, len(s.Machines))
 	for _, m := range s.Machines {
 		byID[m.ID] = len(p.rooms)
+		if m.Host != "" {
+			p.hosts[m.Host] = append(p.hosts[m.Host], len(p.rooms))
+		}
 		p.rooms = append(p.rooms, roomFor(m))
 	}
 	for _, a := range s.Running {
@@ -66,6 +71,8 @@ func Place(s Snapshot, clock Clock) Plan {
 			c, reason := p.bestVariant(j, r)
 			if reason.Kind != CannotRun {
 				w.hosts = append(w.hosts, i)
+			} else if reason.Code != "" {
+				w.refusal = betterReason(w.refusal, reason)
 			}
 			if reason.Kind == "" {
 				open++
@@ -100,7 +107,7 @@ func Place(s Snapshot, clock Clock) Plan {
 			}
 		}
 		if reason.Kind == "" {
-			p.rooms[r.host].consume(r.choice, 1)
+			p.consume(r, 1)
 			starts = append(starts, plannedStart{w, r})
 			queue.advance(true)
 			continue
@@ -108,6 +115,9 @@ func Place(s Snapshot, clock Clock) Plan {
 		if moves := p.movesFor(w); len(moves) > 0 {
 			out.Moves = append(out.Moves, moves...)
 			reason = Reason{Kind: StartingSoon, Machine: moves[0].From}
+		}
+		if reason.Kind == CannotRun && w.refusal.Code != "" {
+			reason = w.refusal
 		}
 		out.Waiting[j.ID] = reason
 		queue.advance(false)
@@ -134,15 +144,21 @@ func (p *placement) rehomeStart(w *pending, starts []plannedStart) (route, bool)
 		node := search[head]
 		var blocked []int
 		for i := head; search[i].parent >= 0; i = search[i].parent {
-			blocked = append(blocked, search[i].inbound.host)
+			index := search[i].inbound.host
+			blocked = append(blocked, index)
+			for _, sibling := range p.hosts[p.rooms[index].Host] {
+				if sibling != index {
+					blocked = append(blocked, sibling)
+				}
+			}
 		}
 		if node.offer >= 0 {
 			if next, wait := p.bestRoute(node.job.job, node.job.hosts, blocked); wait.Kind == "" {
 				for i := head; search[i].offer >= 0; i = search[i].parent {
 					step := search[i]
 					start := &starts[step.offer]
-					p.rooms[start.host].consume(start.choice, -1)
-					p.rooms[next.host].consume(next.choice, 1)
+					p.consume(start.route, -1)
+					p.consume(next, 1)
 					start.route = next
 					next = step.inbound
 				}
@@ -164,6 +180,17 @@ func (p *placement) rehomeStart(w *pending, starts []plannedStart) (route, bool)
 		}
 	}
 	return route{}, false
+}
+
+func (p *placement) consume(r route, sign int64) {
+	room := &p.rooms[r.host]
+	room.consume(r.choice, sign)
+	for _, other := range p.hosts[room.Host] {
+		if other != r.host {
+			p.rooms[other].cores -= int(sign) * r.start.Cores
+			p.rooms[other].ram.account(Footprint{Expected: r.start.RAM}, sign)
+		}
+	}
 }
 
 func (p *placement) essentialDevices(w *pending, c choice) []int {

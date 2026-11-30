@@ -738,7 +738,7 @@ func (q *Queue) prepareEfficiencyDiagnostics(ctx context.Context) (*efficiencyDi
 				}
 			}
 			blocker := efficiencyBlockerObservation{Category: hold.efficiencyCategory(), Stranded: len(stranded) > 0, Attempt: j.Attempt, Session: j.Session, Queued: j.Queued}
-			if canHavePlacementNotice(j) && hold.Kind != "waiting_for_worker" {
+			if canHavePlacementNotice(j) && (hold.Kind != "waiting_for_worker" || hold.code != "") {
 				blocker.Notice = v.placementNotice(j, scan)
 			}
 			d.blockers[j.ID] = blocker

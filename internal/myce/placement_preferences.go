@@ -114,11 +114,15 @@ func jobBackendAllows(j *Job, gpu string) bool {
 }
 
 func jobTargetMatches(j *Job, m *Machine) bool {
+	return sharedInputsFit(j.Spec, m) && jobTargetShapeMatches(j, m)
+}
+
+func jobTargetShapeMatches(j *Job, m *Machine) bool {
 	s := j.Spec
-	if executionTargetMatches(s, m) {
+	if executionTargetShapeMatches(s, m) {
 		return true
 	}
-	if s.ExtensionCheck != nil || hardPlacementReason(s.RequirementReasons["target"]) || !sharedInputsFit(s, m) {
+	if s.ExtensionCheck != nil || hardPlacementReason(s.RequirementReasons["target"]) {
 		return false
 	}
 	target := machineTarget(m)
