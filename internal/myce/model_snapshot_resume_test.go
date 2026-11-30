@@ -211,3 +211,21 @@ func TestModelSnapshotResumeAcrossUpgrade(t *testing.T) {
 		})
 	}
 }
+
+func TestLegacyFileCheckpointModelWriter(t *testing.T) {
+	j := &Job{
+		CheckpointTarget: &CheckpointOrigin{Attempt: 1, Generation: 7},
+		FileCheckpoints:  map[int]FileCheckpoint{1: {Generation: 7}, 2: {Generation: 7}},
+	}
+	if got := fileCheckpointModelWriter(j); got != 1 {
+		t.Fatalf("checkpoint copy replaced the accepted model writer: got attempt %d", got)
+	}
+	j.CheckpointTarget = nil
+	if got := fileCheckpointModelWriter(j); got != 0 {
+		t.Fatalf("ambiguous writers established provenance: got attempt %d", got)
+	}
+	j.FileCheckpoints[2] = FileCheckpoint{Generation: 8}
+	if got := fileCheckpointModelWriter(j); got != 2 {
+		t.Fatalf("unique newest checkpoint lost its writer: got attempt %d", got)
+	}
+}

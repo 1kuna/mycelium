@@ -82,7 +82,7 @@ func (w Worker) prepareModelSnapshotResume(ctx context.Context, s *workerStore, 
 		if j.ResumeFiles == nil {
 			return nil
 		}
-		writer, _ = bestFileCheckpointAttempt(j)
+		writer = fileCheckpointModelWriter(j)
 	} else {
 		source, err := s.modelCheckpointSource.runBounded(ctx, attemptCheckpoint(*j), func() (checkpointCopySource, error) {
 			return selectCheckpointCopySource(*j)
@@ -97,14 +97,7 @@ func (w Worker) prepareModelSnapshotResume(ctx context.Context, s *workerStore, 
 		if source.generation < 0 || belowCheckpointFloor(j, source.generation) {
 			return nil
 		}
-		writer = source.attempt
-		if source.tied {
-			writer = 0
-		}
-		// A previously prepared copy can tie its writer's generation.
-		if origin := j.CheckpointTarget; origin != nil && origin.Generation > 0 && origin.Generation == source.generation {
-			writer = origin.Attempt
-		}
+		writer = checkpointModelWriter(j, source.generation, source.attempt, source.tied)
 	}
 	keys := w.legacyCheckpointModelSnapshots(s.dir, j, writer)
 	for _, name := range slices.Sorted(maps.Keys(j.Spec.ModelSnapshots)) {
@@ -116,6 +109,33 @@ func (w Worker) prepareModelSnapshotResume(ctx context.Context, s *workerStore, 
 	return nil
 }
 
+func fileCheckpointModelWriter(j *Job) int {
+	attempt, save := bestFileCheckpointAttempt(j)
+	if save == nil {
+		return 0
+	}
+	tied := false
+	for prior, other := range j.FileCheckpoints {
+		if prior != attempt && save.Generation == other.Generation {
+			tied = true
+			break
+		}
+	}
+	return checkpointModelWriter(j, save.Generation, attempt, tied)
+}
+
+// An interrupted attempt can publish a copy of the accepted generation.
+// Prefer its recorded writer. An unrecorded tie cannot establish authorship.
+func checkpointModelWriter(j *Job, generation int64, attempt int, tied bool) int {
+	if origin := j.CheckpointTarget; origin != nil && origin.Generation > 0 && origin.Generation == generation {
+		return origin.Attempt
+	}
+	if tied {
+		return 0
+	}
+	return attempt
+}
+
 // Before the start-gate receipt, only the checkpoint writer has legacy
 // usage evidence. Prefer it when eligible. Other routes can still give the
 // consumer an actionable hold.
@@ -125,7 +145,7 @@ func modelResumeWriter(j *Job) string {
 	}
 	var writer int
 	if j.FileTransport {
-		writer, _ = bestFileCheckpointAttempt(j)
+		writer = fileCheckpointModelWriter(j)
 	} else if c := j.CheckpointTarget; c != nil {
 		writer = c.Attempt
 	}
