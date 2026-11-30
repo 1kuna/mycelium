@@ -3,11 +3,14 @@ package myce
 import (
 	"context"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
+
+	"mycelium/internal/filestore"
 )
 
 // FileCache contains only reproducible store copies. Attempt folders hold private
@@ -49,9 +52,6 @@ func (c *FileCache) copyTo(ctx context.Context, ref FileRef, dest string) (stage
 	finish(nil)
 	finish = stagingMeasure(ctx, stageCacheLookup)
 	defer c.mu.Unlock()
-	if err := ref.validate(); err != nil {
-		return err
-	}
 	if !c.automatic && c.Limit <= 0 {
 		return errors.New("file exceeds local cache limit")
 	}
@@ -72,20 +72,28 @@ func (c *FileCache) copyTo(ctx context.Context, ref FileRef, dest string) (stage
 		return err
 	}
 	p := filepath.Join(root, ref.SHA256)
-	if verifyFile(ctx, p, ref) == nil {
-		stagingCount(ctx, "hit")
-		now := c.Clock.Now()
-		if err = os.Chtimes(p, now, now); err != nil {
-			return err
-		}
-		finish(nil)
-		finish = stagingMeasure(ctx, stagePlacement)
-		operation = "copy"
-		return copyJobFileContext(ctx, p, dest)
+	store := filestore.Store{Dir: root}
+	place := func() (bool, error) {
+		done := stagingMeasure(ctx, stagePlacement)
+		placed, err := store.Materialize(ctx, filestore.Ref(ref), dest, func(input io.Reader) io.Reader {
+			return contextReader{ctx, input}
+		})
+		done(err)
+		return placed, err
 	}
-	stagingCount(ctx, "miss")
 	finish(nil)
 	finish = func(error) {}
+	operation = "copy"
+	placed, err := place()
+	if err != nil {
+		return err
+	}
+	if placed {
+		stagingCount(ctx, "hit")
+		now := c.Clock.Now()
+		return os.Chtimes(p, now, now)
+	}
+	stagingCount(ctx, "miss")
 	// Never replace corrupt cache bytes as if they were complete. They are disposable
 	// only after the durable authoritative copy has been checked.
 	operation = "cache_verify"
@@ -194,9 +202,13 @@ func (c *FileCache) copyTo(ctx context.Context, ref FileRef, dest string) (stage
 		return err
 	}
 	finish(nil)
-	finish = stagingMeasure(ctx, stagePlacement)
+	finish = func(error) {}
 	operation = "copy"
-	return copyJobFileContext(ctx, p, dest)
+	placed, err = place()
+	if err == nil && !placed {
+		err = filestore.ErrIntegrity
+	}
+	return err
 }
 
 func validateJobFiles(s Spec) error {
