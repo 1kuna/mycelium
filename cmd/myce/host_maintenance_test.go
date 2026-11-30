@@ -6,6 +6,8 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
+	"io"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -14,8 +16,28 @@ import (
 	"testing"
 	"time"
 
+	"mycelium/internal/cli"
 	"mycelium/internal/myce"
 )
+
+func hostMaintenanceCommand(ctx context.Context, args []string, out io.Writer) error {
+	_, err := queueCLI(out, io.Discard, false).Dispatch(ctx, "host", args)
+	return err
+}
+
+func waitHostCLI(ctx context.Context, c myce.Client, host string, timeout time.Duration, clock myce.Clock, pause func(context.Context, time.Duration) error) (myce.HostMaintenanceStatus, error) {
+	c.Clock, c.Pause = clock, pause
+	var out bytes.Buffer
+	command := cli.CLI{Out: &out, Err: io.Discard, Open: func(cli.Authority) (cli.Connection, error) {
+		return cli.Connection{Client: c.WithoutRetries()}, nil
+	}}
+	_, err := command.Dispatch(ctx, "host", []string{"status", host, "--wait", "--timeout", timeout.String()})
+	var status myce.HostMaintenanceStatus
+	if out.Len() > 0 {
+		err = errors.Join(err, json.Unmarshal(out.Bytes(), &status))
+	}
+	return status, err
+}
 
 func maintenanceCLIWorker(id string) myce.Machine {
 	return myce.Machine{Capabilities: []string{"native_isolation_landlock"}, ID: id, HostID: "host", Device: id, Session: "session-" + id, GPU: "fake", FreeMemoryGB: 8, HostMemoryMeasured: true, HostAvailableMemoryGB: 16, CapabilityProfile: &myce.CapabilityProfile{Version: 0, OS: "linux", Arch: "amd64", LogicalCPUs: 64, MemoryLayout: "separate", SystemMemoryBytes: 32 << 30}}
@@ -103,7 +125,7 @@ func TestHostMaintenanceCLIAndWaitCustody(t *testing.T) {
 		t.Fatal("missing maintenance metadata", status.Policy)
 	}
 	client := myce.Client{URL: server.URL, Token: "test-only"}
-	status, err = waitHostMaintenance(context.Background(), client, "host", 6*time.Second, clock, func(_ context.Context, d time.Duration) error { clock.advance(d); return nil })
+	status, err = waitHostCLI(context.Background(), client, "host", 6*time.Second, clock, func(_ context.Context, d time.Duration) error { clock.advance(d); return nil })
 	if err == nil || !strings.Contains(err.Error(), "timed out") || len(status.Attempts) != 1 || status.Quiescent {
 		t.Fatal(status, err)
 	}
@@ -120,7 +142,7 @@ func TestHostMaintenanceCLIAndWaitCustody(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	status, err = waitHostMaintenance(context.Background(), client, "host", time.Second, clock, func(context.Context, time.Duration) error { t.Fatal("quiescent host waited"); return nil })
+	status, err = waitHostCLI(context.Background(), client, "host", time.Second, clock, func(context.Context, time.Duration) error { t.Fatal("quiescent host waited"); return nil })
 	if err != nil || !status.Quiescent {
 		t.Fatal(status, err)
 	}
@@ -141,7 +163,7 @@ func TestHostMaintenanceCLIAndWaitCustody(t *testing.T) {
 		t.Fatal("unknown worker health passed", out.String(), err)
 	}
 	server.Close()
-	if _, err = waitHostMaintenance(context.Background(), client, "host", time.Second, clock, func(context.Context, time.Duration) error { t.Fatal("queue outage was ignored"); return nil }); err == nil {
+	if _, err = waitHostCLI(context.Background(), client, "host", time.Second, clock, func(context.Context, time.Duration) error { t.Fatal("queue outage was ignored"); return nil }); err == nil {
 		t.Fatal("queue outage passed wait")
 	}
 }

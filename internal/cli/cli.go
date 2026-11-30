@@ -14,6 +14,7 @@ import (
 type Authority struct {
 	Config, Joining, Address, Token   string
 	ForegroundWorker, ExplicitAddress bool
+	Owner                             bool
 }
 
 type Connection struct {
@@ -88,6 +89,8 @@ func (a CLI) Dispatch(ctx context.Context, name string, args []string) (bool, er
 		command = a.ledger
 	case "logs":
 		command = a.logs
+	case "host":
+		command = a.host
 	default:
 		return false, nil
 	}

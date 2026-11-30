@@ -190,7 +190,10 @@ func runWithJoiningDiscovery(args []string, probe myce.MachineProbe, joiningDisc
 		if len(args) > 1 && args[1] == "install" {
 			return setupCommand(args)
 		}
-		return hostMaintenanceCommand(context.Background(), args[1:], os.Stdout)
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		_, err := queueCLI(os.Stdout, os.Stderr, false).Dispatch(ctx, args[0], args[1:])
+		return err
 	}
 	if args[0] == "resolve-custodian-startup" {
 		return resolveCustodianStartupCommand(args[1:])

@@ -125,6 +125,14 @@ else:
 			t.Fatal(err)
 		}
 	}
+	health, err := runCLI(client.URL, "host", "status", first.Machine)
+	var activeHost struct {
+		Healthy   bool `json:"healthy"`
+		Quiescent bool `json:"quiescent"`
+	}
+	if err != nil || json.Unmarshal(health, &activeHost) != nil || !activeHost.Healthy || activeHost.Quiescent {
+		t.Fatalf("host status should show the running attempt: %v\n%s", err, health)
+	}
 	dependent := scenario.Spec{Name: "pending", Project: "scenarios",
 		After: &scenario.PieceDependency{Job: receipt.ID, Outputs: map[string]string{"upstream.txt": "result.txt"}}}
 	dependent.Run.Command = []string{"true"}

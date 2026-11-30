@@ -13,6 +13,10 @@ import (
 
 func queueCLI(out, errOut io.Writer, status bool) cli.CLI {
 	return cli.CLI{ReadSpec: readJobSpec, In: os.Stdin, Out: out, Err: errOut, Open: func(options cli.Authority) (cli.Connection, error) {
+		if options.Owner {
+			client, err := (clientFlags{&options.Config, &options.Joining, &options.Address, &options.Token}).ownerClient()
+			return cli.Connection{Client: client}, err
+		}
 		if options.ForegroundWorker && options.Config == "" && (options.Token != "" || options.Joining != "") {
 			address, token := options.Address, options.Token
 			if options.Joining != "" {

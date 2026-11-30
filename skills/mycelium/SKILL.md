@@ -186,6 +186,8 @@ resize.
   `myce leave` stops accepting new work and prompts if a running job cannot save.
   `myce uninstall` removes a worker after
   its work saves or finishes. `myce host status HOST` shows host health.
+  Use `myce host status HOST --wait` to confirm the queue sees no remaining work
+  or cleanup on the host.
   Owner writes use installed authority (`--config QUEUE_CONFIG` on the queue
   host); the [operations runbook](https://github.com/1kuna/mycelium/blob/main/docs/operations.md)
   has the rest.
