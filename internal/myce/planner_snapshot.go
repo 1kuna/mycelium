@@ -388,18 +388,22 @@ func (q *Queue) plannerCandidate(j *Job, m *Machine, scan *placementScan) (*Job,
 	variants := extensionJobs(j, m, true)
 	if len(variants) == 0 && j.Spec.extensionJob() && j.Spec.ExtensionCheck == nil {
 		for _, candidate := range extensionJobs(j, m, false) {
-			if policy != nil {
-				if memorySizingTargetShapeFits(candidate, m) {
-					return candidate, plannerPolicyReason(policy)
-				}
+			if !memorySizingTargetShapeFits(candidate, m) {
 				continue
 			}
-			if h, _, active := q.nativeCheckProgress(candidate, m, false); h != nil {
-				r := plannerPolicyReason(h)
-				if active {
-					r.Kind = planner.Preparing
+			// An existing qualification keeps its identity while the worker is
+			// busy. Its own wait explains the capacity needed to start it.
+			if policy == nil || policy.Kind == "host_unavailable" {
+				if h, _, active := q.nativeCheckProgress(candidate, m, false); h != nil && (policy == nil || active) {
+					r := plannerPolicyReason(h)
+					if active {
+						r.Kind = planner.Preparing
+					}
+					return candidate, r
 				}
-				return candidate, r
+			}
+			if policy != nil {
+				return candidate, plannerPolicyReason(policy)
 			}
 		}
 	}
