@@ -18,6 +18,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 // The subprocess uses the ordinary worker/runner and exact production custodian
@@ -134,7 +136,11 @@ func TestCustodianNativeWorkerReplacement(t *testing.T) {
 			t.Fatalf("build replacement: %v\n%s", err, out)
 		}
 	}
-	for _, mode := range []string{"plain", "native", "cancel", "memory", "preparation", "publication"} {
+	modes := []string{"plain", "native", "cancel", "memory", "preparation", "publication"}
+	if runtime.GOOS == "darwin" {
+		modes = append(modes, "double-fork")
+	}
+	for _, mode := range modes {
 		t.Run(mode, func(t *testing.T) { custodianNativeReplacement(t, next, mode) })
 	}
 }
@@ -414,11 +420,26 @@ func custodianNativeReplacement(t *testing.T, next, mode string) {
 	s.Files = FileManifest{"input": input}
 	s.Outputs = map[string]string{"out.txt": "results"}
 	s.Run.Command = []string{"/bin/sh", "-c", `printf 'before\n'; echo $$ > "$MYCE_CHECKPOINT_DIR/payload-pid"; while [ ! -f "$MYCE_CHECKPOINT_DIR/finish" ]; do printf 'tick\n'; sleep 0.05; done; printf 'after\n'; printf 'accepted\n' > "$MYCE_CHECKPOINT_DIR/output"; printf 'accepted\n' > out.txt`}
+	if mode == "double-fork" {
+		s.Run.Command[2] = `set -e
+printf 'before\n'
+echo $$ > "$MYCE_CHECKPOINT_DIR/payload-pid"
+while [ ! -f "$MYCE_CHECKPOINT_DIR/fork" ]; do sleep 0.05; done
+"$1" -test.run=^TestCustodianDoubleForkPayload$
+while [ ! -f "$MYCE_CHECKPOINT_DIR/finish" ]; do sleep 0.05; done
+printf 'after\n'
+printf 'accepted\n' > "$MYCE_CHECKPOINT_DIR/output"
+printf 'accepted\n' > out.txt`
+		s.Run.Command = append(s.Run.Command, "myce-test", os.Args[0])
+		s.Run.Env = map[string]string{"MYCE_TEST_ROOT": os.Getenv("MYCE_TEST_ROOT"), "MYCE_CUSTODIAN_FORK_STAGE": "parent"}
+	}
 	if mode == "native" {
 		s.Run.Sidecars = []NativeSidecar{{Name: "helper", MemoryGB: 0.25, Command: []string{"/bin/sleep", "600"}}}
 	}
 	if mode == "memory" {
-		s = cpuSpec(1, 0.125)
+		limit := 0.125
+		s = cpuSpec(1, limit)
+		s.MemoryLimitGB = &limit
 		s.Resumable = false
 		s.Run.Command = []string{os.Args[0], "-test.run=^TestCustodianMemoryPayload$"}
 		s.Run.Env = map[string]string{"MY55_MEMORY_PAYLOAD": "1", "MYCE_TEST_ROOT": os.Getenv("MYCE_TEST_ROOT")}
@@ -581,6 +602,57 @@ func custodianNativeReplacement(t *testing.T, next, mode string) {
 			t.Fatalf("new binary failed to retain payload: %v", e)
 		}
 	}
+	var escaper int
+	var escaperBirth string
+	escaperExited := func() bool {
+		current, err := processBirth(escaper)
+		return errors.Is(err, os.ErrNotExist) || err == nil && current != escaperBirth
+	}
+	if mode == "double-fork" {
+		defer func() {
+			_ = os.WriteFile(filepath.Join(checkpoint, "stop-escaper"), nil, 0600)
+			if escaperBirth != "" {
+				await(t, escaperExited)
+			}
+		}()
+		if err := os.WriteFile(filepath.Join(checkpoint, "fork"), nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+		await(t, func() bool {
+			b, e := os.ReadFile(filepath.Join(checkpoint, "escaped-pid"))
+			if e != nil {
+				return false
+			}
+			_, e = fmt.Sscan(string(b), &escaper)
+			return e == nil
+		})
+		escaperBirth, err = processBirth(escaper)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if group, err := syscall.Getpgid(escaper); err != nil || group == before.State.PID {
+			t.Fatalf("double-fork fixture did not escape the attempt group: group=%d err=%v", group, err)
+		}
+		parentSession, err := unix.Getsid(payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if session, err := unix.Getsid(escaper); err != nil || session == parentSession {
+			t.Fatalf("double-fork fixture did not create a new session: session=%d err=%v", session, err)
+		}
+		await(t, func() bool {
+			rows, err := processInventory()
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, row := range rows {
+				if row.pid == escaper {
+					return row.ppid == 1 && !row.zombie
+				}
+			}
+			return false
+		})
+	}
 	if mode == "cancel" {
 		if err := q.Cancel(j.ID); err != nil {
 			t.Fatal(err)
@@ -594,6 +666,9 @@ func custodianNativeReplacement(t *testing.T, next, mode string) {
 			t.Fatal(err)
 		}
 		await(t, func() bool { v := job(t, q, j.ID); return v.State == "succeeded" && v.ReleaseConfirmed })
+	}
+	if escaperBirth != "" && !escaperExited() {
+		t.Fatal("release confirmed while the orphaned descendant was still alive")
 	}
 	after := job(t, q, j.ID)
 	if after.Attempt != original || after.Session != session || after.Losses != 0 || mode == "publication" && len(after.AttemptHistory) != 1 {
@@ -633,6 +708,49 @@ func custodianNativeReplacement(t *testing.T, next, mode string) {
 		return
 	}
 	t.Logf("different worker image adopted same attempt %d/session; payload birth unchanged; logs, result and release preserved", original)
+}
+
+func TestCustodianDoubleForkPayload(t *testing.T) {
+	stage := os.Getenv("MYCE_CUSTODIAN_FORK_STAGE")
+	if stage == "" {
+		return
+	}
+	if stage == "orphan" {
+		dir := os.Getenv("MYCE_CHECKPOINT_DIR")
+		if err := os.WriteFile(filepath.Join(dir, "escaped-pid"), []byte(fmt.Sprint(os.Getpid())), 0600); err != nil {
+			t.Fatal(err)
+		}
+		tick := time.NewTicker(50 * time.Millisecond)
+		defer tick.Stop()
+		limit := time.NewTimer(2 * testWaitTimeout)
+		defer limit.Stop()
+		for {
+			select {
+			case <-tick.C:
+				if _, err := os.Stat(filepath.Join(dir, "stop-escaper")); err == nil {
+					return
+				}
+				if _, err := os.Stat(dir); errors.Is(err, os.ErrNotExist) {
+					return
+				}
+			case <-limit.C:
+				return
+			}
+		}
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^TestCustodianDoubleForkPayload$")
+	if stage == "parent" {
+		cmd.Env = append(os.Environ(), "MYCE_CUSTODIAN_FORK_STAGE=middle")
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("start detached session: %v\n%s", err, out)
+		}
+		return
+	}
+	cmd.Env = append(os.Environ(), "MYCE_CUSTODIAN_FORK_STAGE=orphan")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestCustodianMemoryPayload(t *testing.T) {

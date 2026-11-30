@@ -375,11 +375,23 @@ Darwin check-in reports `darwin_process_custody_unqualified`. The queue
 refuses placement and the worker repeats the refusal before staging, even if it
 receives an assignment. Seatbelt restrictions are inherited across fork and
 exec, but XNU's [session creation path](https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/bsd/kern/kern_prot.c#L484)
-does not consult Seatbelt for process-session membership. The worker's process
-group, session and birth-checked descendant inventory can clean up processes
-it observed. A descendant can create a different session and be orphaned between
-inventories. After worker loss, recovery cannot recover custody that was never
-recorded. An empty scan therefore cannot prove that every writer is gone.
+does not consult Seatbelt for process-session membership. Process groups are
+still used for freeze and thaw under MY-65. Process groups, launchd's standard
+process-group cleanup, and `proc_listchildpids` or `sysctl` ancestry snapshots
+can all miss a new-session descendant after its parent exits. Darwin kqueue
+reports exit for a known PID and [rejects `NOTE_TRACK`](https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/bsd/kern/kern_event.c#L1105),
+which would subscribe to descendants at fork.
+
+Each installed worker's existing per-attempt launchd custodian checks its
+kernel resource coalition before launch. [XNU inherits coalition membership](https://github.com/apple-oss-distributions/xnu/blob/f6217f891ac0bb64f3d375211650a4c1ff8ca1ea/osfmk/kern/task.c#L1929)
+across fork and exec, including descendants that call `setsid` or are
+reparented. After the runner stops, the custodian signals remaining members
+with PID-version-checked signals and publishes completion only when the
+kernel count confirms the custodian is the sole live member. A process-table
+scan identifies signal targets. Only the kernel count can confirm exit. The
+detached custodian can still finish after the publishing worker is replaced.
+If the custodian itself is lost before publishing proof, release stays held.
+The check uses private Darwin APIs and applies to launchd-managed attempts.
 
 | Worker custody inventory row | macOS mechanism or qualification gap |
 | --- | --- |
@@ -394,7 +406,7 @@ recorded. An empty scan therefore cannot prove that every writer is gone.
 | Main/sidecar stdout and stderr, including staging errors | The shared worker path uses one private log file (mode `0600`) under a `0700` log directory. It unlinks the file only after exact-attempt log delivery and confirms absence and parent sync before release. |
 | Software environment caches, extension library/preparation/assets, model caches | Seatbelt `ci` denies payload writes to the managed software grants. Qualification would also have to prove that each allowed system service cannot persist job bytes elsewhere on behalf of the payload. |
 | Worker attempt/native/result/exit/control records | The same exact-attempt metadata, numeric evidence and receipt format apply. Only managed files are a supported payload channel. |
-| PID/IPC and temp isolation, orphan cleanup, and core files | Seatbelt and process observation do not provide the Linux PID/mount/IPC boundary or guaranteed orphan recovery. A future launch boundary must set both `RLIMIT_CORE` limits to zero before payload exec, check `kern.coredump` and `kern.corefile` in the worker context, and account for OS crash capture outside the private tree. No Darwin core suppression is qualified. |
+| PID/IPC and temp isolation, orphan cleanup, and core files | The detached custodian verifies descendant exit while it retains the launchd coalition. PID/mount/IPC isolation and automatic recovery after loss of the custodian still need qualification. A future launch boundary must set both `RLIMIT_CORE` limits to zero before payload exec, check `kern.coredump` and `kern.corefile` in the worker context, and account for OS crash capture outside the private tree. No Darwin core suppression is qualified. |
 | Explicitly excluded job modes | The same submission and frozen-extension validation refuse these modes before any worker assignment. |
 
 The receipt code can verify unlink and directory sync for known paths. It cannot

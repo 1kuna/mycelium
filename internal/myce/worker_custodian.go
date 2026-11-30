@@ -718,9 +718,19 @@ func (w Worker) runCustodian(stop context.Context) error {
 	if err != nil {
 		return err
 	}
+	var checkDescendants func(bool) error
+	if w.custodianIsolation == nil {
+		checkDescendants, err = custodianDescendantCheck()
+		if err != nil {
+			return err
+		}
+	}
 	v := custodianSnapshot{Protocol: custodianProtocol, ID: id, PID: pid, Birth: birth, Cgroup: cgroup}
 	publish := func(p *process, finished bool) error {
 		v.At, v.State, v.Finished = w.Clock.Now(), s.state, finished
+		if !finished {
+			v.State.Result = nil
+		}
 		if timing := s.launch.snapshot(); timing != nil {
 			job := *s.state.Job
 			job.LaunchTimings = timing
@@ -814,6 +824,45 @@ func (w Worker) runCustodian(stop context.Context) error {
 	defer func() { cancel(); <-controlDone }()
 	tick := time.NewTicker(custodianInterval(w.Interval))
 	defer tick.Stop()
+	finish := func(p *process) error {
+		if checkDescendants != nil {
+			// The runner is done. Stop control's process probes before testing
+			// for a sole task in the coalition, then keep the custodian observable
+			// until the kernel confirms that no other task can write attempt data.
+			cancel()
+			<-controlDone
+			var killAfter time.Time
+			if p != nil && !p.job.Spec.Needs.cpuOnly() {
+				p.mu.Lock()
+				if p.stopAt != nil && !p.killed {
+					killAfter = *p.stopAt
+				}
+				if p.native != nil && p.native.custody.SidecarStopAt != nil && p.native.custody.SidecarStopAt.After(killAfter) {
+					killAfter = *p.native.custody.SidecarStopAt
+				}
+				p.mu.Unlock()
+			}
+			lastError := ""
+			for {
+				err := checkDescendants(!w.Clock.Now().Before(killAfter))
+				if err == nil {
+					break
+				}
+				if err.Error() != lastError {
+					lastError = err.Error()
+					log.Printf("detached attempt cleanup pending: %s", lastError)
+				}
+				_ = publish(p, false)
+				<-tick.C
+			}
+		}
+		for {
+			if err := publish(p, true); err == nil {
+				return nil
+			}
+			<-tick.C
+		}
+	}
 	var p *process
 	for p == nil && s.state.Result == nil {
 		stopHeartbeat := w.keepCustodianPreparationLive(dir, id)
@@ -850,17 +899,12 @@ func (w Worker) runCustodian(stop context.Context) error {
 					return f.err
 				}
 				s.state.Result = &f.result
-				for {
-					if err := publish(p, true); err == nil {
-						return nil
-					}
-					<-tick.C
-				}
+				return finish(p)
 			case <-tick.C:
 			}
 		}
 	}
-	return publish(nil, true)
+	return finish(nil)
 }
 
 // Only the publishing worker retires control records, after exact release and
