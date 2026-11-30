@@ -1873,22 +1873,6 @@
       ],
       "type": "object"
     },
-    "DeviceFaultStartWait": {
-      "properties": {
-        "remaining": {
-          "type": "integer"
-        },
-        "since": {
-          "format": "date-time",
-          "type": "string"
-        }
-      },
-      "required": [
-        "since",
-        "remaining"
-      ],
-      "type": "object"
-    },
     "DeviceMemorySampling": {
       "properties": {
         "complete": {
@@ -3442,6 +3426,29 @@
       ],
       "type": "object"
     },
+    "HostAvoidance": {
+      "properties": {
+        "cause": {
+          "type": "string"
+        },
+        "duration": {
+          "type": "integer"
+        },
+        "repeated": {
+          "type": "boolean"
+        },
+        "until": {
+          "format": "date-time",
+          "type": "string"
+        }
+      },
+      "required": [
+        "cause",
+        "until",
+        "duration"
+      ],
+      "type": "object"
+    },
     "HostGrowthContributor": {
       "properties": {
         "attempt": {
@@ -3897,10 +3904,6 @@
           "$ref": "#/$defs/PieceBinding",
           "x-contract": "stable"
         },
-        "device_fault_start_wait": {
-          "$ref": "#/$defs/DeviceFaultStartWait",
-          "x-contract": "diagnostic"
-        },
         "device_memory_floor_gb": {
           "type": "number",
           "x-contract": "diagnostic"
@@ -4048,6 +4051,22 @@
         },
         "hold": {
           "$ref": "#/$defs/Hold",
+          "x-contract": "diagnostic"
+        },
+        "host_avoidance": {
+          "additionalProperties": {
+            "items": {
+              "$ref": "#/$defs/HostAvoidance"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "type": [
+            "object",
+            "null"
+          ],
           "x-contract": "diagnostic"
         },
         "host_memory_charge": {
@@ -4401,16 +4420,6 @@
           "type": "string",
           "x-contract": "stable"
         },
-        "shared_host_backoff": {
-          "additionalProperties": {
-            "$ref": "#/$defs/SharedHostBackoff"
-          },
-          "type": [
-            "object",
-            "null"
-          ],
-          "x-contract": "diagnostic"
-        },
         "sidecar_environment_recipes": {
           "additionalProperties": {
             "additionalProperties": {
@@ -4435,10 +4444,6 @@
           "$ref": "#/$defs/SpecProjection",
           "description": "Observation privacy policy: projected is true; omitted lists stripped paths relative to spec, regardless of submitted presence. Empty placeholders do not retain submitted values. Absence of spec.files is not evidence that no files were submitted.",
           "x-contract": "stable"
-        },
-        "staging_storage_retry_after": {
-          "type": "integer",
-          "x-contract": "diagnostic"
         },
         "staging_timings": {
           "$ref": "#/$defs/StagingTimings",
@@ -6956,22 +6961,6 @@
         "usage_seconds",
         "peak_cores"
       ],
-      "type": "object"
-    },
-    "SharedHostBackoff": {
-      "properties": {
-        "last_observation": {
-          "format": "date-time",
-          "type": "string"
-        },
-        "quiet_since": {
-          "format": "date-time",
-          "type": "string"
-        },
-        "recovery_seconds": {
-          "type": "number"
-        }
-      },
       "type": "object"
     },
     "SharedInput": {

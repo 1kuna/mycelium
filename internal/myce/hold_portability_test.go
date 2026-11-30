@@ -154,7 +154,7 @@ func TestHeldJobPortabilityXPUVariant(t *testing.T) {
 }
 
 func TestHeldJobPortabilityDiskAndBackoff(t *testing.T) {
-	for _, kind := range []string{"disk_headroom", "shared_host_backoff"} {
+	for _, kind := range []string{"disk_headroom", hostAvoidanceHold} {
 		t.Run(kind, func(t *testing.T) {
 			q, clock := fixture(t)
 			source := valueMachine("source", "cpu", 32)
@@ -170,11 +170,11 @@ func TestHeldJobPortabilityDiskAndBackoff(t *testing.T) {
 			check(t, q, source, nil)
 			check(t, q, peer, nil)
 			j := submit(t, q, s)
-			if kind == "shared_host_backoff" {
+			if kind == hostAvoidanceHold {
 				if err := q.update(func() error {
 					stored := q.touchJob(j.ID)
 					stored.StartedAt = timePointer(clock.Now())
-					stored.SharedHostBackoff = map[string]SharedHostBackoff{source.HostID: {RecoverySeconds: 30}}
+					q.avoidHost(stored, &source, "owner latency", 30*time.Second)
 					return nil
 				}); err != nil {
 					t.Fatal(err)

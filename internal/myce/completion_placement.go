@@ -68,7 +68,7 @@ func (q *Queue) fasterReadyTarget(j *Job, selected *candidateSet, peers []comple
 	lastResort := q.s.HostMaintenance[hostID(selected.m)].LastResort
 	for _, peer := range peers {
 		m := peer.set.m
-		if peer.job.ID != j.ID || peer.set == selected || lastResort != q.s.HostMaintenance[hostID(m)].LastResort || !environmentReady(peer.job, m) {
+		if peer.job.ID != j.ID || peer.set == selected || repeatedHostStop(j, selected.m) != repeatedHostStop(peer.job, m) || lastResort != q.s.HostMaintenance[hostID(m)].LastResort || !environmentReady(peer.job, m) {
 			continue
 		}
 		if q.comparePlacementPreferences(j, m, selected.m) != 0 {
@@ -155,7 +155,7 @@ func (p *completionScan) comparableBacklog(j *Job, work string) bool {
 // The prediction is rebuilt on each pass and grants no future placement.
 func (q *Queue) fasterMeasuredLane(j *Job, m *Machine, scan *placementScan) *Machine {
 	if len(q.s.WorkObservations) == 0 || m.GPU != "cpu" || !plainCommandWork(j.Spec) ||
-		j.PreemptionPlacement != nil || j.Spec.StartBy != nil || maintenanceResume(j) || q.fleetStartReservation(j) != nil ||
+		len(j.HostAvoidance) != 0 || j.PreemptionPlacement != nil || j.Spec.StartBy != nil || maintenanceResume(j) || q.fleetStartReservation(j) != nil ||
 		!environmentReady(j, m) {
 		return nil
 	}

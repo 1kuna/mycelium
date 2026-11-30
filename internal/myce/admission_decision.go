@@ -306,7 +306,6 @@ const (
 	predicateCleanup              AdmissionPredicate = "cleanup"
 	predicateDependency           AdmissionPredicate = "dependency"
 	predicateDeviceAdmission      AdmissionPredicate = "device_admission"
-	predicateDeviceFaultRetry     AdmissionPredicate = "device_fault_retry"
 	predicateDiskHeadroom         AdmissionPredicate = "disk_headroom"
 	predicateEnvironment          AdmissionPredicate = "environment"
 	predicateEnvironmentFailure   AdmissionPredicate = "environment_failure"
@@ -341,12 +340,10 @@ const (
 	predicateSelectionOrder       AdmissionPredicate = "selection_order"
 	predicateSelectionSkipped     AdmissionPredicate = "selection_skipped"
 	predicateSelected             AdmissionPredicate = "selected"
-	predicateSharedHostBackoff    AdmissionPredicate = "shared_host_backoff"
+	predicateHostCooldown         AdmissionPredicate = hostAvoidanceHold
 	predicateWorkerMemoryContract AdmissionPredicate = "worker_memory_contract"
 	predicateSharedHostProfile    AdmissionPredicate = "shared_host_profile"
 	predicateSharedHostPressure   AdmissionPredicate = "shared_host_pressure"
-	predicateStagingHostRetry     AdmissionPredicate = "staging_host_retry"
-	predicateStagingStorageFull   AdmissionPredicate = stagingStorageHold
 	predicateStartupRelease       AdmissionPredicate = "startup_release"
 	predicateStorageRoot          AdmissionPredicate = "storage_root"
 	predicateTools                AdmissionPredicate = "tools"

@@ -2251,7 +2251,7 @@ func (q *Queue) complete(r Result, filesVerified bool, checkFailure NativeCheckF
 					if automaticExtensionCheck(j) != nil && plannedMaintenanceStop(j) && unheldNeverLaunched(j, r) {
 						j.ExecutionEvidence = unstartedExecution(j.Attempt)
 					}
-					q.recordSharedHostLatencyStop(j, r)
+					q.recordSharedHostStop(j, r)
 					// A release can settle a pressure stop before its result.
 					r = classifyAttemptResourceFailure(j, r)
 					learned := q.recordPoolEvidence(j, r)
@@ -2259,9 +2259,9 @@ func (q *Queue) complete(r Result, filesVerified bool, checkFailure NativeCheckF
 						j.State, j.Reason = "failed", "command exceeded explicit memory limit"
 						now := q.clock.Now()
 						j.FinishedAt = &now
-					} else if learned {
-						q.retryMemoryStop(j, true)
-					} else if j.Reason != memoryPressureCause || !q.holdAlonePressure(j) {
+					} else if learned || j.Reason == memoryPressureCause {
+						q.retryMemoryStop(j, learned)
+					} else {
 						q.retry(j, j.Reason)
 					}
 				}
@@ -2436,7 +2436,7 @@ func (q *Queue) complete(r Result, filesVerified bool, checkFailure NativeCheckF
 		if cancelled(j) {
 			q.finishCancellation(j)
 		} else {
-			q.recordSharedHostLatencyStop(j, r)
+			q.recordSharedHostStop(j, r)
 			q.retry(j, j.Reason)
 		}
 	} else if wallFailure {
@@ -2604,6 +2604,7 @@ func (q *Queue) complete(r Result, filesVerified bool, checkFailure NativeCheckF
 		outcome.Diagnostics = r.Diagnostics
 	}
 	q.recordAttemptOutcome(j, outcome)
+	q.recordStorageRetry(j, outcome)
 	if filesVerified && j.State == "succeeded" && j.ReleaseConfirmed && !j.Spec.warmPieces() {
 		q.maintainGate(false)
 	} else {
@@ -3452,9 +3453,7 @@ func (q *Queue) assign(j *Job, m *Machine, scans ...*placementScan) Job {
 		j.ModelEnvironmentKey = recipe.Key
 		j.ModelEnvironmentNeedsSource = recipe.Binary != "" || recipe.BinaryRelative != ""
 	}
-	if j.DeviceFaultStartWait != nil {
-		q.resumeDeviceFaultStartBudget(j)
-	} else if (j.StartCapacityWaiting || q.launchCapacityPending(j) || j.Attempt == 0 && j.Spec.Priority == "production") && !absoluteStartBy(j) && j.Spec.StartBy != nil {
+	if (j.StartCapacityWaiting || q.launchCapacityPending(j) || j.Attempt == 0 && j.Spec.Priority == "production") && !absoluteStartBy(j) && j.Spec.StartBy != nil {
 		// First assignment establishes a route: give preparation the whole
 		// relative budget. Unstarted retries retain their existing cutoff.
 		deadline := q.clock.Now().Add(startCapacityBudget(j))

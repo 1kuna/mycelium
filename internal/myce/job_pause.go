@@ -96,7 +96,6 @@ func (q *Queue) changeJobPause(id string, request *PauseJobRequest, revision uin
 				return &HTTPError{Status: 409, Code: "job_pause_conflict", Message: "native isolation waits for host recovery; the queue resumes the job automatically"}
 			}
 			q.resumeJob(j)
-			clearStagingStorageHolds(j)
 		}
 		q.settleMaintenance()
 		copy := cloneJob(j)
@@ -143,7 +142,6 @@ func (q *Queue) resumeJob(j *Job) {
 		}
 		j.Spec.StartBy = nil
 		j.StartCapacityBudget = nil
-		j.DeviceFaultStartWait = nil
 		if dependencyReady(j) {
 			initializeStartDeadline(j, q.clock.Now())
 		}
@@ -154,7 +152,7 @@ func (q *Queue) maintainJobPause(parent *Job) {
 		q.touchJob(parent.ID)
 		parent.YieldPause = nil
 	}
-	if parent.State == "paused" && parent.Pause != nil && parent.Pause.Parent == "" && expired(parent.Pause.Until, q.clock.Now()) {
+	if parent.State == "paused" && parent.Pause != nil && parent.Pause.Parent == "" && (expired(parent.Pause.Until, q.clock.Now()) || parent.Pause.MemoryPressure || legacyMemoryPressurePause(parent)) {
 		q.resumeJob(parent)
 	}
 	if parent.FanOut == nil {

@@ -653,9 +653,6 @@ func (q *Queue) waitHold(j *Job, scans ...*placementScan) *Hold {
 	if j.State == "queued" && needsNASCheckpoint(j) && !q.checkpointsAvailable() && dependencyReady(j) {
 		return newHold("checkpoint_root", "NAS checkpoint root is unreachable")
 	}
-	if reason := q.deviceFaultRetryWaitingReason(j, scans...); reason != "" {
-		return newHold(deviceFaultRetryHold, reason)
-	}
 	if j.State == "queued" && q.launchCapacityPending(j) {
 		return launchCapacityHold(j)
 	}
@@ -664,7 +661,7 @@ func (q *Queue) waitHold(j *Job, scans ...*placementScan) *Hold {
 	}
 	// Yield projections are advice. A queued demand's wait follows the ordinary
 	// admission checks, using current capacity even when no relocation is possible.
-	if h := q.hostRetryStorageWait(j); h != nil {
+	if h := q.hostRetryStorageWait(j, scans...); h != nil {
 		return h
 	}
 	if !dependencyReady(j) {

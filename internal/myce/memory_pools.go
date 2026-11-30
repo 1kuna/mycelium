@@ -896,9 +896,6 @@ func pooledSampleLimited(p *AttemptMemoryPeak) bool {
 }
 
 func (q *Queue) requeueLegacyMemoryPressure(j *Job) {
-	if q.holdAlonePressure(j) {
-		return
-	}
 	e := q.memoryEvidencePending
 	if e == nil {
 		e = q.memoryEvidence

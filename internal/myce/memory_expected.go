@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 )
 
 const memoryV2Prefix = "v2/"
@@ -529,6 +530,12 @@ func (q *Queue) learnMemoryStop(j *Job, r Result, m *Machine, key memoryEvidence
 }
 
 func (q *Queue) retryMemoryStop(j *Job, learned bool) {
+	m := q.s.Machines[j.Machine]
+	var measured time.Duration
+	if stop := priorityStop(j); stop != nil && stop.MemoryPool != nil {
+		measured = time.Duration(max(stop.MemoryPool.SampleSeconds, stop.MemoryPool.GraceSeconds) * float64(time.Second))
+	}
+
 	if learned {
 		if wallTimeStopped(j) || yieldMatches(j) {
 			q.retry(j, j.Reason)
@@ -537,5 +544,8 @@ func (q *Queue) retryMemoryStop(j *Job, learned bool) {
 		}
 	} else {
 		q.requeueLegacyMemoryPressure(j)
+	}
+	if j.State == "queued" && m != nil {
+		q.avoidHost(j, m, memoryPressureCause, measured)
 	}
 }

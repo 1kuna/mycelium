@@ -410,7 +410,7 @@ func operatorOutcome(result Result, stopped bool) Result {
 // public text from Error(), paths, submitted commands or environment values.
 var launchPredicateMessages = map[string]string{
 	"preparation_cancelled":                 "worker preparation was cancelled before the main command started",
-	deviceFaultRecoveryTimeout:              "no eligible device recovery within the maximum production start window",
+	"device_fault_recovery_timeout":         "no eligible device recovery within the maximum production start window",
 	"no_eligible_host_enabled":              "no eligible host is enabled",
 	"native_workdir_containment":            rejectionMessages["native_workdir_containment"],
 	nativeIsolationSetup:                    "native isolation setup refused; exact worker check unknown",

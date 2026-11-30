@@ -153,8 +153,9 @@ flag identifies a growth reserve used in that projection.
 
 - Keep the job and its key through every wait. A new submission only
   duplicates the work.
-- A `memory_pressure_paused` hold means the queue stopped a retry that was
-  already running alone. Review the recorded comparison before resuming.
+- A `host_cooldown` gives the earliest timed retry after a host-local
+  interruption. Mycelium keeps the same job, tries compatible alternatives,
+  and prefers another host after repeated stops.
 - A `shared_host_pressure` hold clears with fresh recovery observations or
   placement on another eligible host.
 - Fix what's yours: your needs, inputs, lock or recipe. Send operator-owned

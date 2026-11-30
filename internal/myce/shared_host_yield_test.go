@@ -79,7 +79,7 @@ func TestSharedHostMeasuredCPUAdmissionAndResume(t *testing.T) {
 				t.Fatalf("temporary pressure should have a queue-owned hold: %+v", hold)
 			}
 			m.SharedHostPressure.MemoryLevel = 1
-			clock.Advance(time.Second)
+			advanceHostCooldown(t, q, clock, run.ID, &m)
 			r = check(t, q, m, nil)
 			if r.Job == nil || r.Job.ID != run.ID || r.Job.Attempt <= run.Attempt || r.Job.CPUObservation.PeakCores != 3 {
 				t.Fatal("resume lost learned CPU need", r)
@@ -274,7 +274,7 @@ func TestSharedHostForkGrowthReplayYieldsBeforeCriticalAndArbitratesGuard(t *tes
 			finishInterrupted(t, q, run)
 			m.SharedHostPressure.MemoryLevel = 1
 			m.MemoryObservation.UsedGB, m.MemoryObservation.MyceliumGB = 4, 0
-			clock.Advance(time.Second)
+			advanceHostCooldown(t, q, clock, run.ID, &m)
 			next := check(t, q, m, nil).Job
 			if next == nil || next.ID != run.ID || next.Attempt != run.Attempt+1 {
 				t.Fatal("early checkpoint yield did not resume same logical job")

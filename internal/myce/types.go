@@ -497,11 +497,8 @@ type Job struct {
 	WorkerDataCleanup *WorkerDataCleanup     `json:"worker_data_cleanup,omitempty"`
 	AdmissionWait     *AdmissionWaitEvidence `json:"admission_wait,omitempty"`
 
-	DeviceFaultStartWait *DeviceFaultStartWait `json:"device_fault_start_wait,omitempty"`
-	StartCapacityWaiting bool                  `json:"start_capacity_waiting,omitempty"`
-	// Preserve a fault pause's unused budget through subsequent capacity waits.
-	// A started-attempt loss renews from StartWindow and clears this override.
-	StartCapacityBudget *time.Duration `json:"start_capacity_budget,omitempty"`
+	StartCapacityWaiting bool           `json:"start_capacity_waiting,omitempty"`
+	StartCapacityBudget  *time.Duration `json:"start_capacity_budget,omitempty"`
 
 	LaunchCapacityWait map[string]LaunchCapacityWait `json:"launch_capacity_wait,omitempty"`
 	ExecutionEvidence  *ExecutionEvidence            `json:"execution_evidence,omitempty"`
@@ -541,21 +538,21 @@ type Job struct {
 
 	NativeIsolationRefusals map[string]NativeIsolationRefusal `json:"native_isolation_refusals,omitempty"`
 
-	SharedHostBackoff      map[string]SharedHostBackoff `json:"shared_host_backoff,omitempty"`
-	Pause                  *JobPause                    `json:"pause,omitempty"`
-	YieldPause             *YieldPause                  `json:"yield_pause,omitempty"`
-	PauseRevision          uint64                       `json:"pause_revision,omitempty"`
-	Control                *JobControl                  `json:"control,omitempty"`
-	ExecutionRelease       string                       `json:"execution_release,omitempty"`
-	LocalOutputs           *TaskOutputCustody           `json:"local_outputs,omitempty"`
-	StorageAllocation      *StorageAllocation           `json:"storage_allocation,omitempty"`
-	PayloadDiskWait        *payloadDiskWait             `json:"payload_disk_wait,omitempty"`
-	StorageEnvelope        *JobStorageEnvelope          `json:"storage_envelope,omitempty"`
-	StorageAttempts        []AttemptStorageFacts        `json:"storage_attempts,omitempty"`
-	StorageAttemptsDropped int                          `json:"storage_attempts_dropped,omitempty"`
-	RequirementReasons     []RequirementReasonStatus    `json:"requirement_reasons,omitempty"`
-	SpecProjection         *SpecProjection              `json:"spec_projection,omitempty"`
-	EnvironmentLock        *EnvironmentLock             `json:"environment_lock,omitempty"`
+	HostAvoidance          map[string][]HostAvoidance `json:"host_avoidance,omitempty"`
+	Pause                  *JobPause                  `json:"pause,omitempty"`
+	YieldPause             *YieldPause                `json:"yield_pause,omitempty"`
+	PauseRevision          uint64                     `json:"pause_revision,omitempty"`
+	Control                *JobControl                `json:"control,omitempty"`
+	ExecutionRelease       string                     `json:"execution_release,omitempty"`
+	LocalOutputs           *TaskOutputCustody         `json:"local_outputs,omitempty"`
+	StorageAllocation      *StorageAllocation         `json:"storage_allocation,omitempty"`
+	PayloadDiskWait        *payloadDiskWait           `json:"payload_disk_wait,omitempty"`
+	StorageEnvelope        *JobStorageEnvelope        `json:"storage_envelope,omitempty"`
+	StorageAttempts        []AttemptStorageFacts      `json:"storage_attempts,omitempty"`
+	StorageAttemptsDropped int                        `json:"storage_attempts_dropped,omitempty"`
+	RequirementReasons     []RequirementReasonStatus  `json:"requirement_reasons,omitempty"`
+	SpecProjection         *SpecProjection            `json:"spec_projection,omitempty"`
+	EnvironmentLock        *EnvironmentLock           `json:"environment_lock,omitempty"`
 
 	RecoveredResults    []RecoveredResult    `json:"recovered_results,omitempty"`
 	PlacementIntent     *PlacementIntent     `json:"placement_intent,omitempty"`
@@ -587,8 +584,6 @@ type Job struct {
 	SubmissionReused       bool             `json:"submission_reused,omitempty"`
 	LastHealthAlertAttempt int              `json:"last_health_alert_attempt,omitempty"`
 	AttemptHistory         []AttemptOutcome `json:"attempt_history,omitempty"`
-	// Resume grants a new staging try without discarding earlier outcomes.
-	StagingStorageRetryAfter int `json:"staging_storage_retry_after,omitempty"`
 	// Read-only observations; never physical-release evidence for another attempt.
 	Cancellation      *Cancellation      `json:"cancellation,omitempty"`
 	CancellationScope *CancellationScope `json:"cancellation_scope,omitempty"`

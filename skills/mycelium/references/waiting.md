@@ -127,7 +127,7 @@ or offering the production job.
   paths or grants, the operator runs `myce host clear-isolation HOST`, and the
   original job resumes when a route is available.
 - `fan_out_dispatched`: inspect the piece's status for any remaining wait.
-- `staging_storage_full`: see [storage and disk holds](#storage-and-disk-holds).
+- `host_cooldown`: retries on another eligible host or when the reported timer expires.
 
 ## Admission evidence
 
@@ -175,20 +175,10 @@ absolute deadlines still bind. See [launch capacity waits](https://github.com/1k
 
 ## Device faults
 
-`device_fault_last_healthy` holds a job that lost an attempt to a driver fault
-before it can consume that host's last healthy accelerator of the same backend.
-Keep the job ID and key: another host, spare healthy capacity or a health-proven
-recovery can make it eligible. The hold pauses the remaining relative
-start/recovery budget (status: `paused for device recovery`), and the saved
-amount persists through later capacity waiting and restart. Explicit absolute
-`start_by` and queued-only `give_up_at` still bind. A queue start-fence refusal before your command ran gives back its
-assignment-to-refusal time to an explicit `start_by`. A started infrastructure
-interruption renews the original first-start window; unstarted losses never do.
-If recovery never becomes eligible, the hold ends one maximum start window (one
-hour) after the recorded fault loss with `diagnostic_code:
-device_fault_recovery_timeout`; keep that terminal result, since a late clear
-cannot revive it. Fresh inventory showing both cards healthy releases the guard
-after an operator clear or automatic recovery.
+After a driver fault, the job can retry on another eligible host. A
+`host_cooldown` gives the earliest timed retry on the affected host. Accelerator
+quarantine still requires clearance, and the usual startup and give-up deadlines
+apply. Keep the existing job ID and key.
 
 Automatic quarantine clearance needs the supporting worker and its vendor health
 tool; unknown health keeps quarantine. `devices[].quarantine_recovery` records the
@@ -225,13 +215,9 @@ If the declaration caused the hold, check `disk.scratch_bytes` in the source
 spec against the expected peak before using a revised spec.
 Lowering the hint below a measured peak changes nothing, because the measured peak wins.
 
-`staging_storage_full` means a worker refused an input before the command
-started and every currently eligible route has reported a staging storage
-failure. Mycelium keeps the same job and can place it on an eligible host that
-has not refused it. The refusal survives restart. Ask the worker owner to
-inspect the retained staging cause and restore space or cache headroom. Then
-pause and explicitly resume the same job to allow a fresh try on affected
-hosts. If it is already paused, resume it after repair.
+A staging failure cools down the affected host for that job, using observed
+staging time or worker cadence. The job can still start on another eligible host.
+Check the retained staging cause if storage repeatedly refuses the job.
 
 Mycelium's own staging, hashing and checkpoint I/O failures withhold work that
 depends on the affected network root, through the host-health reason and alerts;
