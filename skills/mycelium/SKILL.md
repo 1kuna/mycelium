@@ -66,6 +66,9 @@ A job runs on every machine its `needs`, environment and targets allow.
 - **Environment:** lock for linux x86_64, linux aarch64 and darwin arm64 in
   `uv.lock` or `pixi.lock`. Use relative paths and portable tools.
 
+For an inline command, put Mycelium flags before `--` and command arguments
+after it. `myce run --detach -- COMMAND` prints the job ID for `myce wait`.
+
 Before submitting, check where it can run:
 
 ```sh
@@ -190,7 +193,7 @@ resize.
   or cleanup on the host.
   Owner writes use installed authority (`--config QUEUE_CONFIG` on the queue
   host); the [operations runbook](https://github.com/1kuna/mycelium/blob/main/docs/operations.md)
-  has the rest.
+  covers reservations, exclusions, and queue policy.
 - [Other harnesses](t3-binding.md#other-harnesses) and the
   [Python client](https://github.com/1kuna/mycelium/blob/main/clients/python/README.md).
 

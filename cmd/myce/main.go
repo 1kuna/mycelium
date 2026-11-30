@@ -151,9 +151,6 @@ func runWithJoiningDiscovery(args []string, probe myce.MachineProbe, joiningDisc
 	if args[0] == "file" {
 		return fileCommand(args[1:])
 	}
-	if args[0] == "policy" {
-		return policyCommand(args[1:], os.Stdout)
-	}
 	if args[0] == "parity" {
 		return parityCommand(context.Background(), args[1:], os.Stdout)
 	}
@@ -179,12 +176,6 @@ func runWithJoiningDiscovery(args []string, probe myce.MachineProbe, joiningDisc
 	}
 	if args[0] == "device" {
 		return deviceCommand(args[1:], os.Stdout)
-	}
-	if args[0] == "reserve" {
-		return reserveCommand(context.Background(), args[1:], os.Stdout)
-	}
-	if args[0] == "exclude" {
-		return excludeCommand(context.Background(), args[1:], os.Stdout)
 	}
 	if args[0] == "host" {
 		if len(args) > 1 && args[1] == "install" {
@@ -239,7 +230,7 @@ func runWithJoiningDiscovery(args []string, probe myce.MachineProbe, joiningDisc
 	}
 
 	switch args[0] {
-	case "status", "pause", "resume", "wait", "submit", "cancel", "leave", "usage", "efficiency", "ledger", "logs":
+	case "status", "pause", "resume", "wait", "submit", "cancel", "leave", "usage", "efficiency", "ledger", "logs", "policy", "reserve", "exclude":
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
 		if args[0] == "wait" {

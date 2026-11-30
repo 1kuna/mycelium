@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"io"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
@@ -14,6 +15,11 @@ import (
 
 	"mycelium/internal/myce"
 )
+
+func excludeCommand(ctx context.Context, args []string, out io.Writer) error {
+	_, err := queueCLI(out, io.Discard, false).Dispatch(ctx, "exclude", args)
+	return err
+}
 
 func TestExcludeCLI(t *testing.T) {
 	q, clock, _, _ := waitQueue(t)

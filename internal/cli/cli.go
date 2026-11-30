@@ -24,6 +24,7 @@ type Connection struct {
 }
 
 type CLI struct {
+	RunEntry      func(context.Context, RunEntry) error
 	ReadSpec      func(string) (myce.Spec, error)
 	ParentContext func(context.Context) (context.Context, context.CancelFunc)
 	Open          func(Authority) (Connection, error)
@@ -61,6 +62,7 @@ type ExitError struct {
 }
 
 func (e *ExitError) Error() string           { return e.Cause.Error() }
+func (e *ExitError) ExitCode() int           { return e.Code }
 func (e *ExitError) Unwrap() error           { return e.Cause }
 func failure(code int, message string) error { return &ExitError{code, errors.New(message)} }
 
@@ -91,6 +93,14 @@ func (a CLI) Dispatch(ctx context.Context, name string, args []string) (bool, er
 		command = a.logs
 	case "host":
 		command = a.host
+	case "reserve":
+		command = a.reserve
+	case "exclude":
+		command = a.exclude
+	case "policy":
+		command = a.policy
+	case "run":
+		command = a.run
 	default:
 		return false, nil
 	}

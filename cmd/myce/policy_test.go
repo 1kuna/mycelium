@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -17,6 +18,11 @@ import (
 	"gopkg.in/yaml.v3"
 	"mycelium/internal/myce"
 )
+
+func policyCommand(args []string, out io.Writer) error {
+	_, err := queueCLI(out, os.Stderr, false).Dispatch(context.Background(), "policy", args)
+	return err
+}
 
 func TestPolicyCLI(t *testing.T) {
 	clock := &bindClock{now: time.Date(2026, 10, 19, 12, 0, 0, 0, time.UTC)}

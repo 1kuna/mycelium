@@ -65,6 +65,13 @@ func runWorkerScenario(t *testing.T) {
 		cmd.Env = []string{"HOME=" + root, "PATH=/usr/bin:/bin", "MYCE_QUEUE=" + endpoint, "MYCE_TOKEN=" + client.Token}
 		return cmd.CombinedOutput()
 	}
+	inline, err := runCLI(client.URL, "run", "--detach", "--", "echo", "scenario")
+	if err != nil {
+		t.Fatalf("detached run: %v\n%s", err, inline)
+	}
+	if data, err := runCLI(client.URL, "wait", strings.TrimSpace(string(inline))); err != nil {
+		t.Fatalf("wait for inline command: %v\n%s", err, data)
+	}
 	input, err := client.PutInput(ctx, []byte("fixture"))
 	if err != nil {
 		t.Fatal(err)
