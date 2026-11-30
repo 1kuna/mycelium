@@ -1529,6 +1529,13 @@ func (q *Queue) submitContext(ctx context.Context, s Spec, committed func()) (_ 
 	}
 	return &out, err
 }
+
+const queueRestartLossReason = "queue restart grace expired before worker reconciliation"
+
+func workerLossReason(why string) bool {
+	return why == queueRestartLossReason || strings.HasPrefix(why, "machine quiet for ")
+}
+
 func (q *Queue) retry(j *Job, why string) {
 	q.touchJob(j.ID)
 	if wallTimeStopped(j) && !cancelled(j) {
@@ -1575,7 +1582,7 @@ func (q *Queue) requeue(j *Job, why string, chargeInfrastructure bool) {
 	j.OutputAdmissionPending = j.Spec.OutputDelivery == asyncNAS
 	// Snapshot identity before requeue clears it, including loss without a result.
 	outcome := attemptOutcome(j, Result{Interrupted: true, PoliteStop: historyPlannedStop(j), PriorityStop: priorityStop(j)})
-	if chargeInfrastructure && strings.HasPrefix(why, "machine quiet for ") {
+	if chargeInfrastructure && workerLossReason(why) {
 		q.alertAttemptLoss(j, outcome, true)
 	}
 	q.recordAttemptMemory(j, Result{Interrupted: true})
@@ -1842,11 +1849,15 @@ func (q *Queue) maintainPass(plan, refreshStartReasons bool) {
 							j.Losses++
 							q.chargeLoss(j)
 						}
-						quiet := q.machineLossTimeout(m.ID)
-						if restartLapsed {
-							quiet = max(quiet, q.workerRestartGrace)
+						reason := queueRestartLossReason
+						if !restartExpired {
+							quiet := q.machineLossTimeout(m.ID)
+							if restartLapsed {
+								quiet = max(quiet, q.workerRestartGrace)
+							}
+							reason = fmt.Sprintf("machine quiet for %s", quiet)
 						}
-						q.retry(j, fmt.Sprintf("machine quiet for %s", quiet))
+						q.retry(j, reason)
 					}
 				}
 			}
