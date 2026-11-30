@@ -723,6 +723,9 @@ func (q *Queue) checkpointReady(j *Job, m *Machine) bool {
 	if q.sharedFileHold(j) {
 		return false
 	}
+	if j.LegacyCheckpointLayout != "" && !contains(m.Capabilities, checkpointMigrationCapability) {
+		return false
+	}
 	if j.Spec.localFirst() {
 		return contains(m.Capabilities, j.Spec.checkpointProtocol())
 	}

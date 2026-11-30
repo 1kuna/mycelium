@@ -196,7 +196,7 @@ func (w Worker) prepareMigratedCheckpoint(ctx context.Context, old, local Job, s
 		return &CheckpointFloorMissing{Required: checkpointResumeFloor(&old), Observed: save.Generation}
 	}
 	if captured != "" {
-		if err := stageConvertedGeneration(ctx, stage, captured, save, max(1, save.Generation)); err != nil {
+		if err := stageConvertedGeneration(ctx, stage, captured, save, max(1, save.Generation), checkpointAppLayout(old)); err != nil {
 			return err
 		}
 		if err := RemoveOwnedTree(filepath.Join(stage, "source")); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -287,7 +287,7 @@ func (w Worker) publishCompatibleCheckpoint(ctx context.Context, j Job) (int64, 
 					return 0, errInvalidCheckpointGeneration
 				}
 				next := max(1, save.Generation, current.Generation+1)
-				if err := stageConvertedGeneration(ctx, root, captured, save, next); err != nil {
+				if err := stageConvertedGeneration(ctx, root, captured, save, next, j.LegacyCheckpointLayout); err != nil {
 					return 0, err
 				}
 			}
@@ -308,7 +308,7 @@ func (w Worker) publishCompatibleCheckpoint(ctx context.Context, j Job) (int64, 
 
 // The legacy working files stay unchanged below the normal generation
 // directory. The manifest records the digest of each byte-for-byte copy.
-func stageConvertedGeneration(ctx context.Context, dir, captured string, save FileCheckpoint, n int64) error {
+func stageConvertedGeneration(ctx context.Context, dir, captured string, save FileCheckpoint, n int64, layout string) error {
 	generation := generationDirectory(n)
 	parent := filepath.Join(dir, generation)
 	destination := filepath.Join(parent, legacyCheckpointFiles)
@@ -337,6 +337,7 @@ func stageConvertedGeneration(ctx context.Context, dir, captured string, save Fi
 	marker := timedFileGeneration{Protocol: localFilesProtocol}
 	marker.Checkpoint.FileCheckpoint = FileCheckpoint{Generation: n, Files: files}
 	marker.Checkpoint.LegacyGeneration = &save.Generation
+	marker.Checkpoint.LegacyLayout = layout
 	if err := syncModelDirectoryContext(ctx, parent); err != nil {
 		return err
 	}

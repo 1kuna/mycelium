@@ -817,6 +817,15 @@ func (w Worker) startContext(ctx context.Context, s *workerStore, j Job) (starte
 				j.ResumeFiles = &converted
 			}
 		}
+		if j.LegacyCheckpointLayout == "" && j.Spec.localFiles() && j.ResumeFiles != nil {
+			// A previous queue can reopen the accepted file generation without
+			// knowing the job's additive layout field. Recover it from the save.
+			saved, err := readTimedFileGeneration(checkpoint)
+			if err != nil {
+				return nil, fmt.Errorf("%w: %v", errWorkerCheckpoint, err)
+			}
+			j.LegacyCheckpointLayout = saved.Checkpoint.LegacyLayout
+		}
 		if j.LegacyCheckpointLayout != "" {
 			checkpoint, err = w.prepareCheckpointApp(ctx, j)
 			if err != nil {

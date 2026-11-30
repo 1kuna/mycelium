@@ -36,6 +36,7 @@ type timedFileGeneration struct {
 		FileCheckpoint
 		SaveSeconds      float64 `json:"save_seconds"`
 		LegacyGeneration *int64  `json:"legacy_generation,omitempty"`
+		LegacyLayout     string  `json:"legacy_layout,omitempty"`
 	} `json:"myce_checkpoint"`
 }
 
@@ -50,6 +51,9 @@ func decodeTimedFileGeneration(data []byte) (timedFileGeneration, error) {
 	if len(data) > generationManifestLimit || json.Unmarshal(data, &marker) != nil ||
 		marker.Protocol != localFilesProtocol || save.Generation <= 0 || len(save.Files) == 0 || save.Files.validate() != nil {
 		return timedFileGeneration{}, checkpointRefusal("checkpoint_generation_invalid", "expected a complete local-files generation manifest")
+	}
+	if save.LegacyLayout != "" && (save.LegacyGeneration == nil || save.LegacyLayout != implicitCheckpointLayout && save.LegacyLayout != "local_first") {
+		return timedFileGeneration{}, checkpointRefusal("checkpoint_generation_invalid", "invalid migrated checkpoint layout")
 	}
 	prefix := generationDirectory(save.Generation) + "/"
 	for name := range save.Files {

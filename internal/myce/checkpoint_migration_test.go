@@ -117,56 +117,87 @@ from mycelium import Checkpoint, StopSignal
 assert Path("source.txt").read_text() == "fixture"
 checkpoint = Checkpoint()
 step = checkpoint.load(None)
-if step is None:
+if step is None or step == 7:
     with StopSignal() as stop:
-        checkpoint.save(7)
-        print("saved-progress", flush=True)
+        saved = 7 if step is None else 8
+        checkpoint.save(saved)
+        print(f"saved-progress:{saved}", flush=True)
         while not stop.requested:
             time.sleep(.02)
 else:
-    assert step == 7
-    checkpoint.save(8)
-    Path("result.txt").write_text("resumed:8")
+    assert step == 8
+    checkpoint.save(9)
+    Path("result.txt").write_text("resumed:9")
 `}
 			var receipt Job
 			if err := client.Call(ctx, http.MethodPost, "/api/jobs", spec, &receipt); err != nil {
 				t.Fatal(err)
 			}
 			path := "/api/jobs/" + receipt.ID
-			await(t, func() bool {
-				var logs []struct {
-					Text string `json:"text"`
-				}
-				if err := client.Call(ctx, http.MethodGet, path+"/logs", nil, &logs); err != nil {
-					t.Fatal(err)
-				}
-				for _, line := range logs {
-					if strings.Contains(line.Text, "saved-progress") {
-						return true
+			pauseAfterSave := func(ready string) Job {
+				t.Helper()
+				await(t, func() bool {
+					var logs []struct {
+						Text string `json:"text"`
 					}
-				}
-				return false
-			})
-			var running Job
-			if err := client.Call(ctx, http.MethodGet, path, nil, &running); err != nil {
-				t.Fatal(err)
-			}
-			if err := client.Call(ctx, http.MethodPost, path+"/pause", yieldRequest(&running), nil); err != nil {
-				t.Fatal(err)
-			}
-			var paused Job
-			await(t, func() bool {
-				if err := client.Call(ctx, http.MethodGet, path, nil, &paused); err != nil {
+					if err := client.Call(ctx, http.MethodGet, path+"/logs", nil, &logs); err != nil {
+						t.Fatal(err)
+					}
+					for _, line := range logs {
+						if strings.Contains(line.Text, ready) {
+							return true
+						}
+					}
+					return false
+				})
+				var running, paused Job
+				if err := client.Call(ctx, http.MethodGet, path, nil, &running); err != nil {
 					t.Fatal(err)
 				}
-				return paused.State == "paused"
-			})
+				if err := client.Call(ctx, http.MethodPost, path+"/pause", yieldRequest(&running), nil); err != nil {
+					t.Fatal(err)
+				}
+				await(t, func() bool {
+					if err := client.Call(ctx, http.MethodGet, path, nil, &paused); err != nil {
+						t.Fatal(err)
+					}
+					return paused.State == "paused"
+				})
+				return paused
+			}
+			resume := func(paused Job) {
+				t.Helper()
+				if err := client.Call(ctx, http.MethodPost, path+"/resume", ResumeJobRequest{IfRevision: paused.PauseRevision}, nil); err != nil {
+					t.Fatal(err)
+				}
+			}
+			paused := pauseAfterSave("saved-progress:7")
 			if paused.Spec.localFiles() {
 				t.Fatal("job had already left the legacy writer before it was paused")
 			}
-			if err := client.Call(ctx, http.MethodPost, path+"/resume", ResumeJobRequest{IfRevision: paused.PauseRevision}, nil); err != nil {
+			resume(paused)
+
+			migrated := pauseAfterSave("saved-progress:8")
+			if !migrated.Spec.localFiles() || migrated.LegacyCheckpointLayout != policy || migrated.Attempt <= paused.Attempt {
+				t.Fatalf("no migrated attempt: policy %q, layout %q, attempt %d", migrated.Spec.CheckpointPolicy, migrated.LegacyCheckpointLayout, migrated.Attempt)
+			}
+			predecessor := machine("previous-worker", "fake")
+			predecessor.Capabilities = []string{localFilesProtocol}
+			dev.Queue.mu.RLock()
+			canRestore := dev.Queue.checkpointReady(&migrated, &predecessor)
+			dev.Queue.mu.RUnlock()
+			if canRestore {
+				t.Fatal("a worker without the legacy layout adapter was eligible for the migrated job")
+			}
+			// A queue rollback can persist a job record without the additive
+			// layout field. The next worker must recover it from verified bytes.
+			if err := dev.Queue.update(func() error {
+				dev.Queue.touchJob(receipt.ID).LegacyCheckpointLayout = ""
+				return nil
+			}); err != nil {
 				t.Fatal(err)
 			}
+			resume(migrated)
 			finished, err := client.Wait(ctx, receipt.ID)
 			if err != nil || finished.State != "succeeded" {
 				stored := storedTestJob(t, dev.Queue, receipt.ID)
@@ -176,8 +207,8 @@ else:
 				t.Fatalf("resumed execution is %s on attempt %d: %v", stored.State, stored.Attempt, err)
 			}
 			stored := storedTestJob(t, dev.Queue, receipt.ID)
-			if !stored.Spec.localFiles() || stored.LegacyCheckpointLayout != policy || stored.ResumeFiles == nil || stored.Attempt <= paused.Attempt {
-				t.Fatalf("no migrated attempt: policy %q, layout %q, resume %v, attempt %d", stored.Spec.CheckpointPolicy, stored.LegacyCheckpointLayout, stored.ResumeFiles, stored.Attempt)
+			if stored.ResumeFiles == nil || stored.Attempt <= migrated.Attempt {
+				t.Fatalf("resume after legacy metadata removal had no accepted input on attempt %d", stored.Attempt)
 			}
 			if accepted := bestFileCheckpoint(&stored); accepted == nil || accepted.Generation <= stored.ResumeFiles.Generation {
 				t.Fatal("continued progress did not reach the verified store")
@@ -186,7 +217,7 @@ else:
 			if err := client.DownloadResult(ctx, receipt.ID, "result.txt", dest); err != nil {
 				t.Fatal(err)
 			}
-			if data, err := os.ReadFile(dest); err != nil || string(data) != "resumed:8" {
+			if data, err := os.ReadFile(dest); err != nil || string(data) != "resumed:9" {
 				t.Fatalf("accepted result = %q (%v)", data, err)
 			}
 		})
