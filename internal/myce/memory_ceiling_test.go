@@ -912,7 +912,8 @@ func TestMemoryCeilingLinuxIntegration(t *testing.T) {
 		}
 		production, gate, ready, protected := start("production", attemptOOMScore(Job{PriorityPolicy: PriorityMatch{Tier: "experiment", Index: 2}}))
 		if line, err := ready.ReadString('\n'); err != nil || line != "allocated\n" {
-			t.Fatalf("production allocation: %q %v", line, err)
+			t.Fatalf("production allocation: %q %v (exit: %v, member OOM: %v, joint OOM: %v)",
+				line, err, production.Wait(), protected.failure(), joint.localLimitFailure())
 		}
 		// A loaded model can be promoted without being restarted. Verify that
 		// the unprivileged owner can restore the production bias.
@@ -954,15 +955,23 @@ func TestMemoryCeilingAllocationHelper(t *testing.T) {
 		size = 160 << 20
 	}
 	b := make([]byte, size)
-	for i := range b {
-		b[i] = 1
-	}
+	faultMemoryPages(b)
 	if os.Getenv("MYCE_TEST_MEMORY_HOLD") == "1" {
 		fmt.Println("allocated")
 		_, _ = bufio.NewReader(os.Stdin).ReadString('\n')
 	}
 	runtime.KeepAlive(b)
 	os.Exit(0)
+}
+
+// Charge the requested physical pages without charging the race detector's
+// shadow pages for this synthetic allocation.
+//
+//go:norace
+func faultMemoryPages(b []byte) {
+	for i := 0; i < len(b); i += os.Getpagesize() {
+		b[i] = 1
+	}
 }
 
 func TestMemoryCeilingPrivacyAndValidation(t *testing.T) {
