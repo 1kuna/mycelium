@@ -23,6 +23,7 @@ func initCommand(args []string, out, errOut io.Writer) error {
 	f := flag.NewFlagSet("init", flag.ContinueOnError)
 	f.SetOutput(errOut)
 	entry := f.String("entry", "test", "entry name")
+	resumable := f.Bool("resumable", false, "use the local checkpoint template for a command that saves and resumes")
 	lock := f.String("lock", "", "lock file to use when the project has both pixi.lock and uv.lock")
 	python := f.String("python", "", "Python version for a uv lock (default: .python-version, then requires-python)")
 	outputs := map[string]string{}
@@ -49,6 +50,9 @@ func initCommand(args []string, out, errOut io.Writer) error {
 	}
 	command := f.Args()
 	if len(command) == 0 {
+		if *resumable {
+			return errors.New("init: pass a checkpoint-aware command: myce init --resumable -- COMMAND ARGS")
+		}
 		if environment == nil {
 			return errors.New("init: no pixi.lock or uv.lock found; pass the command to run with installed tools: myce init -- COMMAND ARGS")
 		}
@@ -70,6 +74,11 @@ func initCommand(args []string, out, errOut io.Writer) error {
 		Run         initRun           `yaml:"run,flow"`
 		Environment *myce.Environment `yaml:"environment,omitempty,flow"`
 		Outputs     map[string]string `yaml:"outputs,omitempty"`
+		Advanced    *myce.Advanced    `yaml:"advanced,omitempty,flow"`
+	}
+	value := initEntry{Run: initRun{command}, Environment: environment, Outputs: outputs}
+	if *resumable {
+		value.Advanced = &myce.Advanced{Resumable: true, CheckpointPolicy: "local_files"}
 	}
 	var buffer bytes.Buffer
 	encoder := yaml.NewEncoder(&buffer)
@@ -77,7 +86,7 @@ func initCommand(args []string, out, errOut io.Writer) error {
 	if err = encoder.Encode(struct {
 		Project string               `yaml:"project"`
 		Entries map[string]initEntry `yaml:"entries"`
-	}{project, map[string]initEntry{*entry: {initRun{command}, environment, outputs}}}); err != nil {
+	}{project, map[string]initEntry{*entry: value}}); err != nil {
 		return err
 	}
 	data := buffer.Bytes()
@@ -122,6 +131,9 @@ func initCommand(args []string, out, errOut io.Writer) error {
 		ignore += " and accepted/"
 	}
 	fmt.Fprintf(out, "Created %s: entry %s runs %s using %s.\nIt runs on any machine type the lock and platform fit; production needs explicit targets.\nAdd %s to .gitignore, then commit the source (git init first in a new project).\nRun: myce run --entry %s%s\n", path, *entry, strings.Join(command, " "), using, ignore, *entry, next)
+	if *resumable {
+		fmt.Fprintln(out, "Checkpoint recipes: https://github.com/1kuna/mycelium/tree/main/docs/examples/run-anywhere#checkpoint-recipes")
+	}
 	return nil
 }
 

@@ -11,6 +11,15 @@ type hostInterruptions struct {
 	Count   uint64  `json:"count"`
 }
 
+func (h hostInterruptions) checkpointInterruptionInterval() float64 {
+	if h.Count > 0 && validRate(h.Seconds) {
+		return h.Seconds / float64(h.Count)
+	}
+	// With no observed interruption, use one per two hours as the initial
+	// estimate, then one per observed exposure once that exceeds two hours.
+	return max((2 * time.Hour).Seconds(), h.Seconds)
+}
+
 func (q *Queue) recordHostRun(j *Job, end time.Time, interrupted bool) {
 	m := q.s.Machines[j.Machine]
 	if m == nil || m.Session != j.Session || j.StartedAt == nil {

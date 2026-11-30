@@ -7,6 +7,47 @@ import (
 	"time"
 )
 
+func TestLocalFileCheckpointPortabilityUsesAcceptedGeneration(t *testing.T) {
+	q, _ := fixture(t)
+	writer, peer := machine("writer", "fake"), machine("peer", "fake")
+	writer.CapabilityProfile.OS, writer.CapabilityProfile.Arch = "darwin", "arm64"
+	peer.CapabilityProfile.OS, peer.CapabilityProfile.Arch = "linux", "amd64"
+	check(t, q, writer, nil)
+	j := &Job{
+		State: "queued",
+		Spec: Spec{Resumable: true, CheckpointPolicy: "local_files", Needs: ResourceNeeds{
+			Platform: Platform{Required: []string{"cpu"}},
+		}},
+		CheckpointTarget: &CheckpointOrigin{
+			Target:     ExecutionTarget{OS: "darwin", Arch: "arm64", Platform: "cpu"},
+			Generation: 2,
+		},
+		FileCheckpoints: map[int]FileCheckpoint{1: {
+			Generation: 1,
+			Files:      FileManifest{generationMarker: {}, "generation-1/myce-torch.pt": {}},
+		}},
+	}
+	q.mu.RLock()
+	defer q.mu.RUnlock()
+	if reason := q.checkpointTargetRefusal(j, &peer); reason == "" {
+		t.Fatal("an older portable generation lifted the newer generation's target restriction")
+	}
+	j.FileCheckpoints[2] = FileCheckpoint{
+		Generation: 2,
+		Files:      FileManifest{generationMarker: {}, "generation-2/model.bin": {}},
+	}
+	if reason := q.checkpointTargetRefusal(j, &peer); reason == "" {
+		t.Fatal("a raw binary generation lifted the target restriction")
+	}
+	j.FileCheckpoints[2] = FileCheckpoint{
+		Generation: 2,
+		Files:      FileManifest{generationMarker: {}, "generation-2/myce-torch.pt": {}},
+	}
+	if reason := q.checkpointTargetRefusal(j, &peer); reason != "" {
+		t.Fatal("accepted helper tensor generation cannot resume on peer:", reason)
+	}
+}
+
 // #1437: a planned stop of checkpointed multi-target work resumes on the target
 // that wrote the checkpoint, waiting while that host is busy. Declared tested
 // resume_compatibility, or that target leaving the fleet, permits another.

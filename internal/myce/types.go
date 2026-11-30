@@ -614,6 +614,9 @@ type Job struct {
 
 	HostMemoryCharge *AttemptHostMemoryCharge `json:"host_memory_charge,omitempty"`
 
+	// Mean time between interruptions on the assigned worker's physical host.
+	CheckpointInterruptionSeconds float64 `json:"checkpoint_interruption_seconds,omitempty"`
+
 	FileTransport             bool                         `json:"file_transport,omitempty"`
 	LocalCheckpointGeneration int64                        `json:"local_checkpoint_generation,omitempty"`
 	CheckpointMirrors         map[string]*CheckpointMirror `json:"checkpoint_mirrors,omitempty"`

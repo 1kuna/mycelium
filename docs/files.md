@@ -694,8 +694,9 @@ The initial manifest limit is 1024 files; JSON checkpoint metadata is at most
 
 ## Local file checkpoint generations
 
-For a resumable plain command, set `advanced: {resumable: true, checkpoint: local_files}`
-and use `mycelium.Checkpoint` with the worker-local `MYCE_CHECKPOINT_DIR`:
+For a resumable plain command, use `myce init --resumable -- COMMAND` or set
+`advanced: {resumable: true, checkpoint: local_files}`. Use
+`mycelium.Checkpoint` with the worker-local `MYCE_CHECKPOINT_DIR`:
 
 ```python
 from mycelium import Checkpoint
@@ -705,8 +706,9 @@ restored = checkpoint.load_files()
 if restored is not None:
     restore_training_state(restored)
 
-with checkpoint.save_files(expected_bytes=estimated_checkpoint_bytes) as folder:
-    save_training_state(folder)
+if checkpoint.due():
+    with checkpoint.save_files(expected_bytes=estimated_checkpoint_bytes) as folder:
+        save_training_state(folder)
 ```
 
 The framework writes its own file formats and closes every file before
@@ -719,13 +721,31 @@ previous local generation after the new one is durable. Worker cleanup can
 reclaim superseded, released folders that contain only an accepted generation.
 Work outside the helper's save block is subject to ordinary worker disk controls.
 
+`due()` requests a first save at the first safe boundary. After that it
+uses Young's rule, `sqrt(2 * save_seconds * interruption_interval)`, with
+an interval at least as long as the measured save. The helper measures local
+writing, hashing and syncing, excluding time spent waiting for delivery of an
+older save. It stores the measurement in the generation marker so the next
+attempt can use it from startup. The worker provides the assigned host's
+average observed seconds per interruption in
+`MYCE_CHECKPOINT_INTERRUPTION_SECONDS`. With no observed interruptions, the
+estimate is one interruption per two hours or per observed runtime if longer.
+On sudden loss, the resume point is the newest durable save. Delayed
+publication or long gaps between safe work boundaries can increase lost work.
+
 Mycelium hashes and checks sizes, then stages files through resumable queue
 transport. A NAS-backed queue mirrors the checked byte stream and records a
 receipt after syncing it. An interrupted mirror continues from the last synced
 offset. A queue without a NAS keeps the generation in its file store. The
 resume floor advances only when the durable copy is complete and the execution
 fence still holds. A compatible worker restores the newest accepted generation
-before the command starts, with the same [resume compatibility rules](#resumable-jobs).
+before the command starts. The helper's
+`save(state, format="torch", expected_bytes=N)` writes a PyTorch state
+dictionary in a generation with the reserved sole payload `myce-torch.pt`.
+This generation can resume across OS, architecture and device by default.
+`load(format="torch")` maps the tensors to `MYCE_DEVICE`. To restore a mixed
+model/optimizer state, use `map_location="cpu"` and let the framework place the
+tensors. Other payloads keep the [resume compatibility rules](#resumable-jobs).
 The running worker's `local_checkpoint_generation` can be ahead of durable
 `progress`. Check `checkpoint_mirrors` for delivery status when a NAS is configured.
 
@@ -1352,7 +1372,9 @@ one does. Placement then admits a resume only on a host of that target while one
 the job may use remains in the fleet, including hosts that are busy, disabled
 for maintenance or lost; a host that has left the fleet does not count. The wait
 appears as hold `checkpoint_target`. A job whose `resume_compatibility` lists
-both the writing target and the destination may cross between them. The
+both the writing target and the destination may cross between them. A job
+whose newest accepted `local_files` generation uses the helper's PyTorch
+format may also resume across targets its job and environment support. The
 attempt that is already running is never moved by this rule.
 
 Set `resumable: true` only when the command can safely restart. Mycelium sends

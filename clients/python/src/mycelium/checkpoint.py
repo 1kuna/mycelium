@@ -4,6 +4,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import signal
@@ -50,6 +51,8 @@ class CheckpointError(RuntimeError):
 
 _PROTOCOL = "checkpoint-local-first-v1"
 _FILES_PROTOCOL = "checkpoint-local-files-v1"
+_TORCH_FILE = "myce-torch.pt"
+_DEFAULT_INTERRUPTION_SECONDS = 2 * 60 * 60
 
 
 def _atomic_local(path: Path, data: bytes) -> None:
@@ -69,8 +72,9 @@ def _atomic_local(path: Path, data: bytes) -> None:
 class Checkpoint:
     """Use MYCE_CHECKPOINT_DIR, which already contains prior attempt saves.
 
-    Saves are self-contained JSON files. I/O errors propagate so the job can
-    report and retry NAS failures; corrupted complete saves fail loudly.
+    With local_files, use due() at a safe work boundary. Save and load JSON,
+    portable PyTorch state dictionaries, or a generation of arbitrary files.
+    I/O errors propagate and corrupted complete saves fail loudly.
     """
 
     def __init__(self, directory: str | Path | None = None):
@@ -79,9 +83,32 @@ class Checkpoint:
         self.directory = Path(directory)
         self.directory.mkdir(parents=True, exist_ok=True)
         self._last_generation: int | None = None
+        self._opened_at = time.monotonic()
+        self._next_save: float | None = None
         self.protocol = os.environ.get("MYCE_CHECKPOINT_PROTOCOL", "")
         if self.protocol not in {"", _PROTOCOL, _FILES_PROTOCOL}:
             raise CheckpointError("checkpoint_protocol_unsupported", "unknown checkpoint protocol")
+
+    def _save_interval(self, save_seconds: float) -> float:
+        between_interruptions = float(os.environ.get("MYCE_CHECKPOINT_INTERRUPTION_SECONDS", _DEFAULT_INTERRUPTION_SECONDS))
+        if not math.isfinite(between_interruptions) or between_interruptions <= 0:
+            raise ValueError("MYCE_CHECKPOINT_INTERRUPTION_SECONDS must be positive and finite")
+        # Young's rule, with a full save's worth of time between save opportunities.
+        return max(save_seconds, math.sqrt(2 * save_seconds * between_interruptions))
+
+    def due(self) -> bool:
+        """True at the next safe boundary after the measured work interval."""
+        if self.protocol != _FILES_PROTOCOL:
+            raise CheckpointError("checkpoint_protocol_unsupported", "due requires the local_files policy")
+        if self._next_save is None:
+            saved = self._file_generation()
+            metadata = json.loads(saved[1])["myce_checkpoint"] if saved else {}
+            seconds = metadata.get("save_seconds", 0)
+            if type(seconds) not in {int, float} or not math.isfinite(seconds) or seconds < 0:
+                raise CheckpointError("checkpoint_generation_invalid", "invalid measured save duration")
+            # First save (or first save after upgrading) measures the cost.
+            self._next_save = self._opened_at + self._save_interval(seconds)
+        return time.monotonic() >= self._next_save
 
     def _notify(self, name: str, generation: int) -> None:
         target = os.environ.get("MYCE_CHECKPOINT_NOTIFY")
@@ -91,8 +118,19 @@ class Checkpoint:
         if target and assigned and os.path.abspath(self.directory) == os.path.abspath(assigned):
             _atomic_local(Path(target), json.dumps({"name": name, "generation": generation}).encode("utf-8"))
 
-    def save(self, value: Any, name: str = "checkpoint.json") -> Path:
-        """Fsync temp, atomically replace, then sync directory except Linux CIFS."""
+    def save(self, value: Any, name: str = "checkpoint.json", *,
+             format: str = "json", expected_bytes: int | None = None) -> Path:
+        """Save JSON or a portable PyTorch state dictionary with local_files."""
+        if format == "torch":
+            if name != "checkpoint.json" or expected_bytes is None:
+                raise ValueError("torch saves take expected_bytes and use a fixed filename")
+            import torch
+
+            with self.save_files(expected_bytes=expected_bytes) as directory:
+                torch.save(value, directory / _TORCH_FILE)
+            return directory / _TORCH_FILE
+        if format != "json" or expected_bytes is not None:
+            raise ValueError("use expected_bytes with format='torch'; JSON is sized automatically")
         if Path(name).name != name or name in {"", ".", ".."} or not name.endswith(".json"):
             raise ValueError("checkpoint name must be a plain .json filename")
         if self.protocol == _FILES_PROTOCOL:
@@ -232,6 +270,7 @@ class Checkpoint:
             prior = self._file_generation()
             if prior:
                 self._wait_accepted(*prior)
+            started = time.monotonic()
             generation = (prior[0] if prior else 0) + 1
             if generation >= 2**63:
                 raise OverflowError("checkpoint generation exhausted")
@@ -242,9 +281,9 @@ class Checkpoint:
             except FileExistsError as error:
                 raise CheckpointError("checkpoint_generation_conflict", "unpublished generation exists; preserve it for recovery") from error
             yield directory
-            self._publish_files(directory, generation)
+            self._publish_files(directory, generation, started)
 
-    def _publish_files(self, directory: Path, generation: int) -> None:
+    def _publish_files(self, directory: Path, generation: int, started: float) -> None:
         files = {}
 
         def fail(error: OSError) -> None:
@@ -281,11 +320,17 @@ class Checkpoint:
                 os.close(fd)
         if not files:
             raise CheckpointError("checkpoint_generation_invalid", "file generation is empty")
-        marker = json.dumps({"protocol": _FILES_PROTOCOL, "myce_checkpoint": {"generation": generation, "files": files}}, sort_keys=True).encode("utf-8")
+        save_seconds = time.monotonic() - started
+        interval = self._save_interval(save_seconds)
+        marker = json.dumps({
+            "protocol": _FILES_PROTOCOL,
+            "myce_checkpoint": {"generation": generation, "files": files, "save_seconds": save_seconds},
+        }, sort_keys=True).encode("utf-8")
         if len(marker) > 1 << 20:
             raise CheckpointError("checkpoint_generation_invalid", "checkpoint manifest exceeds 1 MiB")
         self._file_capacity(len(marker))
         _atomic_local(self.directory / "generation.json", marker)
+        self._next_save = time.monotonic() + interval
 
     def _save_local_locked(self, value: Any, name: str) -> Path:
         if name != "checkpoint.json":
@@ -333,8 +378,19 @@ class Checkpoint:
                     value = value["value"]
                 yield generation, path.name, value
 
-    def load(self, default: Any = None) -> Any:
+    def load(self, default: Any = None, *, format: str = "json", map_location: Any = None) -> Any:
         """Highest generation wins; legacy/tied saves use greatest filename."""
+        if format == "torch":
+            directory = self.load_files()
+            if directory is None:
+                return default
+            import torch
+
+            if map_location is None:
+                map_location = os.environ.get("MYCE_DEVICE", "cpu")
+            return torch.load(directory / _TORCH_FILE, map_location=map_location, weights_only=True)
+        if format != "json" or map_location is not None:
+            raise ValueError("use map_location with format='torch'")
         if self.protocol == _FILES_PROTOCOL:
             directory = self.load_files()
             return json.loads((directory / "checkpoint.json").read_bytes()) if directory else default
