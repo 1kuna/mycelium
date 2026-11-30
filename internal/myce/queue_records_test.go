@@ -15,7 +15,6 @@ func TestQueueRecordsExplicitDirtySet(t *testing.T) {
 	for range 12 {
 		submit(t, q, s)
 	}
-	drainAdmissionWait(t, q)
 	before := durableQueueRecord(t, q.db, "machines/two")
 	if err := q.update(func() error {
 		if len(q.records.jobs) != 0 || len(q.records.catalogUndo) != 0 || len(q.records.machines) != 0 {
@@ -47,7 +46,6 @@ func TestQueueRecordsViewAndDecisionRollback(t *testing.T) {
 			}); err != nil {
 				t.Fatal(err)
 			}
-			drainAdmissionWait(t, q)
 			reason := q.s.Jobs[j.ID].Reason
 			rejected := errors.New("reject mixed journals")
 			if err := q.update(func() error {

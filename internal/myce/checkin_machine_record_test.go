@@ -134,7 +134,6 @@ func BenchmarkCheckinMachineRecord(b *testing.B) {
 			b.Fatal(err)
 		}
 	}
-	admissionWaitBenchmarkSettle(q)
 	q.mu.Lock()
 	full, _ := json.Marshal(q.s.Machines["worker-0"])
 	stored := len(q.persisted["machines/worker-0"])
@@ -186,7 +185,6 @@ func BenchmarkCheckinMachineRecord(b *testing.B) {
 		machineRecords += records
 	}
 	b.StopTimer()
-	admissionWaitBenchmarkSettle(q)
 	used := benchmarkCPU() - cpu
 	info, err := os.Stat(dbPath + "-wal")
 	if err != nil {

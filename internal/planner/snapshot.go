@@ -49,6 +49,8 @@ type Machine struct {
 	OffLimits, Departed         bool
 	OwnerUnavailable, Preparing bool
 	OwnerPresent                bool
+	LastResort                  bool
+	SingleBatch                 bool // Legacy worker admits one batch attempt across all its views.
 	Isolation                   []string
 	RAM                         Memory
 	Cores                       int
@@ -90,6 +92,8 @@ type Job struct {
 	Fairness          int
 	QueuedAt          time.Time
 	Continuation      bool
+	Deadline          time.Time
+	Front             int
 	Wait              Wait // PausedByYou, WaitingUpstream, NeedsYou or Preparing, from job state.
 	Isolation         []string
 	Variants          []Variant
@@ -121,7 +125,8 @@ type Variant struct {
 	RAM, DeviceRAM        Size             // DeviceRAM is per device. Unified RAM is combined below.
 	DiskBytes             map[string]int64 // Affected volume IDs. The first machine volume also guards admission.
 	Preparing             bool
-	Fallback              bool // An explicitly opted-in CPU path for GPU work.
+	Fallback              bool   // An explicitly opted-in CPU path for GPU work.
+	Wait                  Reason // A temporary launch or custody constraint on this route.
 }
 
 type Size struct {

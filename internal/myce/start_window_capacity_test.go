@@ -39,7 +39,6 @@ func BenchmarkStartWindowDeadlineMaintenance(b *testing.B) {
 	s.Needs.HostMemoryGB = 4
 	s.Needs.MemoryGB = 0
 	template := submit(b, q, s)
-	drainAdmissionWait(b, q)
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	expiredAt := clock.Now().Add(-20 * time.Minute)
@@ -113,7 +112,6 @@ func TestStartWindowFenceExpiryExemptions(t *testing.T) {
 	s.Priority, s.StartWindow = "production", "60s"
 	parent := submit(t, q, s)
 	j := submit(t, q, s)
-	drainAdmissionWait(t, q)
 	q.mu.Lock()
 	p := q.s.Jobs[parent.ID]
 	p.Spec.FanOut = &FanOut{Pieces: []FanOutPiece{{Key: "piece"}}}

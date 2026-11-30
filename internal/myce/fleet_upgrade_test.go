@@ -158,7 +158,6 @@ func fleetCompleteStartProbe(t *testing.T, q *Queue) {
 
 func fleetRefreshWithoutStart(t *testing.T, q *Queue, c *fakeClock) {
 	t.Helper()
-	drainAdmissionWait(t, q)
 	for _, m := range q.s.Machines {
 		if m.Fleet != nil {
 			m.Fleet.ObservedAt = c.Now()
@@ -173,7 +172,6 @@ func fleetRefreshWithoutStart(t *testing.T, q *Queue, c *fakeClock) {
 		if _, err := q.Checkin(checkin); err != nil {
 			t.Fatal(err)
 		}
-		drainAdmissionWait(t, q)
 	}
 	q.s.LastWorkerContact = c.Now()
 	if q.fleetQueue != nil && q.fleetQueue.Proof != nil {

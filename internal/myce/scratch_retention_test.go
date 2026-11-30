@@ -45,7 +45,6 @@ func TestAttemptFilesBatchUsesOneWriterTurn(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	admissionWaitBenchmarkSettle(q)
 
 	attempts := []Execution{
 		{ID: current.ID, Attempt: 1},

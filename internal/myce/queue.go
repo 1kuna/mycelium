@@ -181,13 +181,9 @@ type Queue struct {
 	deliveryActive       *deliveryOperation                          // q.mu; one outstanding NAS publication per root.
 	deliveryPublish      func(Job, *FileStore, string, func()) error // Test seam; set before use.
 	// Ephemeral exact-attempt samples: restart cannot renew a cached credit.
-	admissionWaitDecisions map[string]map[string]admissionWaitDecision // transient actual planner decisions
 	admissionTrace         *admissionTrace
 	idleHistory            idleHistory
-	idleRevision           uint64                               // Protected by q.mu, advances on scheduling commits only.
-	admissionWaitPending   bool                                 // committed maintenance requests an off-lock observation
-	admissionWaitLast      atomic.Pointer[admissionWaitCapture] // completed observation inputs; one retained generation
-	admissionWaitBuild     admissionWaitBuilder                 // post-commit background observation, independent of q.mu
+	idleRevision           uint64 // Protected by q.mu, advances on scheduling commits only.
 	hostMemorySamples      map[string]map[attemptKey]hostMemorySample
 	hostMemoryLedgers      map[string]*HostMemoryLedger // Immutable after each refresh; shared by diagnostics.
 	memoryLedgerGeneration uint64
@@ -460,7 +456,6 @@ func openQueue(path, root string, clock Clock, shared *sharedQueueWriter, lock *
 	q.diskHost, _ = os.Hostname()
 	q.mu.traceTurns = true
 	q.mu.control = &controlClock{clock: func() time.Time { return q.clock.Now() }, at: clock.Now()}
-	q.admissionWaitBuild.synchronous = synchronousAdmissionWaitDefault
 	q.healthStoreProbe.timeout = heartbeatFilesystemBudget
 	q.nasProbe.timeout = heartbeatFilesystemBudget
 	q.nasProgress.timeout = heartbeatFilesystemBudget
@@ -814,7 +809,6 @@ func (q *Queue) updateTransactionMode(ctx context.Context, fn func() error, timi
 	if q.stopping.Load() {
 		return queueStopping()
 	}
-	var waitCapture *admissionWaitCapture
 	var idle idleCapture
 	available := true
 	if !q.simulation && !observationOnly && q.sharedWriter == nil {
@@ -865,9 +859,6 @@ func (q *Queue) updateTransactionMode(ctx context.Context, fn func() error, timi
 		if idle.index != nil {
 			q.offerIdleCapture(idle)
 		}
-		if waitCapture != nil {
-			q.enqueueAdmissionWait(waitCapture)
-		}
 	}()
 	if q.stopping.Load() {
 		return queueStopping()
@@ -898,8 +889,6 @@ func (q *Queue) updateTransactionMode(ctx context.Context, fn func() error, timi
 		}
 		return err
 	}
-	q.admissionWaitPending = false
-	q.admissionWaitDecisions = nil
 	q.admissionTrace = nil
 	defer func() { q.memoryEvidencePending = nil }()
 	old, err := q.beginRecords()
@@ -947,7 +936,6 @@ func (q *Queue) updateTransactionMode(ctx context.Context, fn func() error, timi
 		q.detectHealth()
 	}
 	if err == nil {
-		q.closeChangedAdmissionWaits()
 		if !observationOnly {
 			q.maintainSubmissions()
 			q.releaseFileUploadMarkers()
@@ -998,9 +986,6 @@ func (q *Queue) updateTransactionMode(ctx context.Context, fn func() error, timi
 		if !observationOnly && q.idleHistory.db != nil {
 			q.idleRevision++
 			idle = idleCapture{index: q.publishedReads.Load(), trace: q.admissionTrace, revision: q.idleRevision}
-		}
-		if !observationOnly && q.admissionWaitPending {
-			waitCapture = q.freezeAdmissionWait()
 		}
 		if committed != nil {
 			committed()
@@ -1864,7 +1849,6 @@ func (q *Queue) maintainPass(plan, refreshStartReasons bool) {
 	}
 	q.maintainModels()
 	q.settleMaintenance()
-	q.admissionWaitPending = true
 	if refreshStartReasons {
 		q.refreshStartReasons()
 	}
@@ -3374,7 +3358,6 @@ func (q *Queue) assign(j *Job, m *Machine, scans ...*placementScan) Job {
 		j.Spec.StartBy = &deadline
 	}
 	j.StartCapacityWaiting = false
-	q.closeAdmissionWait(j, "assigned")
 	j.State = "running"
 	j.OwnerFrozen = false
 	j.ExecutionCause, j.CleanupCause = nil, nil

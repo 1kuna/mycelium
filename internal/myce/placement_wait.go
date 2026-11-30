@@ -301,7 +301,6 @@ func (q *Queue) maintainDeadEndWaits() {
 			continue
 		}
 		q.touchJob(j.ID)
-		q.closeAdmissionWait(j, "failed")
 		j.State, j.Reason, j.DiagnosticCode, j.FinishedAt = "failed", reason, deadEndWait, &now
 		j.NativeCheckFailures = failures
 		for i := range j.Copies {

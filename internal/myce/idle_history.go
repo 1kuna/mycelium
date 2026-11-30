@@ -102,6 +102,8 @@ type idleObservation struct {
 	slot           SlotRefusal
 }
 
+var synchronousIdleHistoryDefault bool
+
 type idleHistory struct {
 	captureMu sync.Mutex
 	latest    uint64
@@ -140,9 +142,9 @@ func (q *Queue) offerIdleCapture(c idleCapture) {
 	if done == nil {
 		done = make(chan struct{})
 		h.done = done
-		// Deterministic queue fixtures use the synchronous admission evidence
-		// option for both projections. Fleet check-ins do neither build inline.
-		if q.admissionWaitBuild.synchronous {
+		// Deterministic queue fixtures use synchronous idle evidence.
+		// Fleet check-ins schedule the projection in the background.
+		if synchronousIdleHistoryDefault {
 			h.captureMu.Unlock()
 			h.build()
 			return
@@ -150,7 +152,7 @@ func (q *Queue) offerIdleCapture(c idleCapture) {
 		go h.build()
 	}
 	h.captureMu.Unlock()
-	if q.admissionWaitBuild.synchronous {
+	if synchronousIdleHistoryDefault {
 		<-done
 	}
 }
@@ -376,10 +378,10 @@ func (q *Queue) idleTarget(m *Machine, fresh bool, demand []*Job, trace *admissi
 			if !d.ConsumerPaused {
 				decision, ok := trace.jobs[j.ID][targetKey(m)]
 				if !ok && !j.Queued.After(trace.at) && !j.WaitingSince.After(trace.at) {
-					decision = trace.skippedDecision(m)
+					decision = trace.decision(AdmissionNotConsidered, AdmissionCheckin, trace.skipped)
 				}
 				if !decision.At.IsZero() {
-					d.Decision = idleDecision(decision, trace.period)
+					d.Decision = &decision
 				}
 			}
 		}
@@ -395,7 +397,7 @@ func (q *Queue) idleTarget(m *Machine, fresh bool, demand []*Job, trace *admissi
 			}
 			if j := q.s.Jobs[id]; j != nil && j.State == "running" {
 				row.Demand = append(row.Demand, IdleDemand{Job: id, Attempt: j.Attempt,
-					Compatibility: "compatible", Qualification: "accepted", Decision: idleDecision(d, trace.period)})
+					Compatibility: "compatible", Qualification: "accepted", Decision: &d})
 			}
 		}
 	}
@@ -460,14 +462,6 @@ func (q *Queue) idleCompatibility(j *Job, m *Machine, fresh bool) (string, strin
 		return incompatible, "accepted"
 	}
 	return incompatible, ""
-}
-
-func idleDecision(d AdmissionDecision, period time.Duration) *IdleDecision {
-	r := &IdleDecision{At: d.At, ExpiresAt: d.At.Add(period), Outcome: d.Outcome, Stage: d.Stage, Predicate: d.Predicate}
-	if d.Hold != nil {
-		r.HoldKind = d.Hold.Kind
-	}
-	return r
 }
 
 func (e *idleObservation) expire(at time.Time) {

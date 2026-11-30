@@ -137,7 +137,6 @@ func TestJobRepliesSatisfyPinnedConsumerSchemas(t *testing.T) {
 	assertReply(t, "succeeded", get(t, id), true)
 
 	// Accepted history for this kind of work, as memory learning records it.
-	drainAdmissionWait(t, q)
 	q.mu.Lock()
 	key := q.s.Jobs[id].Timing.Key
 	if key == nil {

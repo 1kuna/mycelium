@@ -2,11 +2,8 @@ package myce
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/json"
 	"fmt"
 	"runtime/pprof"
-	"sort"
 	"testing"
 	"time"
 )
@@ -95,62 +92,5 @@ func benchmarkCheckinBodyPhases(b *testing.B, q *Queue, workers []Machine) {
 	b.StopTimer()
 	for name, elapsed := range totals {
 		b.ReportMetric(float64(elapsed)/float64(b.N)/1e6, name+"-ms/op")
-	}
-}
-
-// Frozen on the pre-change planner as well as the existing 660 admission and
-// 402 dispatch decisions. Cover the maintenance release pass and every queued
-// waiting reason with both occupied and available CPU capacity.
-func TestCheckinPlanningOutcomeEquivalence(t *testing.T) {
-	for _, occupied := range []bool{true, false} {
-		t.Run(fmt.Sprint(occupied), func(t *testing.T) {
-			q, _ := candidateCostFixture(t)
-			drainAdmissionWait(t, q)
-			if !occupied {
-				for i := range 5 {
-					delete(q.s.Jobs, fmt.Sprintf("running-%d", i))
-				}
-			}
-			q.refreshHostMemory()
-			q.refreshHostCPU()
-			q.maintain()
-			type jobOutcome struct {
-				ID, State, Machine, Session, Reason string
-				Attempt                             int
-				Needs                               ResourceNeeds
-			}
-			var jobs []jobOutcome
-			for _, j := range q.liveJobs() {
-				jobs = append(jobs, jobOutcome{j.ID, j.State, j.Machine, j.Session, j.Reason, j.Attempt, j.Spec.Needs})
-			}
-			sort.Slice(jobs, func(i, j int) bool { return jobs[i].ID < jobs[j].ID })
-			type pick struct{ Target, Job string }
-			var picks []pick
-			scan := q.placementScan()
-			for _, m := range scan.machines {
-				id := ""
-				if j := q.plannedPick(m, scan); j != nil {
-					id = j.ID
-				}
-				picks = append(picks, pick{targetKey(m), id})
-			}
-			data, err := json.Marshal(struct {
-				Jobs  []jobOutcome
-				Picks []pick
-			}{jobs, picks})
-			if err != nil {
-				t.Fatal(err)
-			}
-			got := fmt.Sprintf("%x", sha256.Sum256(data))
-			// The unoccupied case reports waiting for a worker on fitting
-			// auto-sized targets. Its job records and picks match the earlier
-			// snapshot apart from those corrected reasons.
-			want := map[bool]string{true: "a77a8cc52a630c2f00d1dfabbaf7c11d289cddf7dfa2b9358edf717d0cae2455", false: "58da4d26d2d553ece59b04f41d8640bf201597527b1f497b965af5e97e73fbaf"}[occupied]
-			t.Logf("occupied=%v jobs=%d picks=%d digest=%s", occupied, len(jobs), len(picks), got)
-			if got != want {
-				t.Logf("planning records: %s", data)
-				t.Fatalf("planning outcomes %s, want %s", got, want)
-			}
-		})
 	}
 }

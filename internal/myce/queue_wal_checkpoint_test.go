@@ -75,7 +75,6 @@ func testQueueCheckpointWriterWait(t *testing.T, automatic bool) {
 		machines[i] = machine(fmt.Sprintf("worker-%d", i), "fake")
 		check(t, q, machines[i], nil)
 	}
-	drainAdmissionWait(t, q)
 	var autoCheckpoint, synchronous int
 	if err := q.db.QueryRow("PRAGMA wal_autocheckpoint").Scan(&autoCheckpoint); err != nil || autoCheckpoint != 0 {
 		t.Fatalf("writer auto-checkpoint setting=%d: %v", autoCheckpoint, err)
@@ -153,7 +152,6 @@ func testQueueCheckpointWriterWait(t *testing.T, automatic bool) {
 		}
 	}
 	unblock()
-	drainAdmissionWait(t, q)
 	if automatic && maxWait < 6*time.Second || !automatic && maxWait >= 2*time.Second {
 		t.Fatalf("automatic=%t max modeled check-in writer wait=%s", automatic, maxWait)
 	}

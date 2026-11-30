@@ -63,7 +63,6 @@ func TestCheckinWALSyncContention(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	drainAdmissionWait(t, q)
 	var synchronous int
 	if err := q.db.QueryRow("PRAGMA synchronous").Scan(&synchronous); err != nil || synchronous != 2 {
 		t.Fatalf("writer synchronous=%d: %v", synchronous, err)
@@ -231,8 +230,6 @@ func TestCheckinWALSyncBacklog(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	drainAdmissionWait(t, q)
-	asynchronousAdmissionWait(t, q)
 
 	type checkinTiming struct{ duration, wait time.Duration }
 	checkinTimings := make(chan checkinTiming, len(workers))
@@ -308,7 +305,6 @@ func TestCheckinWALSyncBacklog(t *testing.T) {
 		}
 	}
 	armed.Store(false)
-	drainAdmissionWait(t, q)
 	var maxWait, maxDuration, maxBatchHold time.Duration
 	for range workers {
 		timing := awaitQueueWrite(t, checkinTimings)

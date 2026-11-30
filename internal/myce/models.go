@@ -452,7 +452,6 @@ func (q *Queue) reconcileModels(m *Machine, reports []ModelReport) {
 }
 func (q *Queue) maintainModels() {
 	defer q.bodyPhaseFinish("maintain_models", q.bodyPhaseStart())
-	q.admissionWaitDecisions = nil
 	q.maintainModelSlots()
 	if q.networkQuiet {
 		return
@@ -1304,12 +1303,6 @@ func (q *Queue) makeBatchRoom(j *Job, planned, handled map[string]bool, candidat
 		}
 		winner := set.pick(handled)
 		if winner == nil || winner.ID != j.ID {
-			for _, c := range set.jobs {
-				if c.ID == j.ID {
-					q.noteWaitPreemption(c, m, WaitPreemption{Reason: "not_scheduler_turn"})
-					break
-				}
-			}
 			continue
 		}
 		p := set.batchPlan(winner)
@@ -1319,14 +1312,9 @@ func (q *Queue) makeBatchRoom(j *Job, planned, handled map[string]bool, candidat
 				continue // Wait for exact release and a new RAM observation before asking for more.
 			}
 		}
-		decision := WaitPreemption{Considered: true, Reason: "no_feasible_release_plan"}
-		if p != nil {
-			decision.Reason = "feasible_other_target_selected"
-			if q.completionPlanBetter(winner, p, best, scan) {
-				best, selected = p, winner
-			}
+		if p != nil && q.completionPlanBetter(winner, p, best, scan) {
+			best, selected = p, winner
 		}
-		q.noteWaitPreemption(winner, m, decision)
 	}
 	if best == nil {
 		return "", false
@@ -1343,11 +1331,6 @@ func (q *Queue) makeBatchRoom(j *Job, planned, handled map[string]bool, candidat
 		}
 	}
 	q.applyPlacement(best, selected)
-	decision := WaitPreemption{Considered: true, Planned: best.stops > 0, Reason: "no_new_stop_needed"}
-	if best.stops > 0 {
-		decision.Reason = "selected_release_plan"
-	}
-	q.noteWaitPreemption(selected, best.machine, decision)
 	if changed {
 		q.retainPlacementReleases(best, q.touchJob(j.ID))
 	}

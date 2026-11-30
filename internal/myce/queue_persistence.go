@@ -61,7 +61,6 @@ func (q *Queue) readStartupState(marker []byte) error {
 				result.err = fmt.Errorf("decode queue fragment jobs: %w", err)
 				continue
 			}
-			shareAdmissionWaitEndpoints(result.jobs[record.id])
 			rebaseCheckpoint(q.root, result.jobs[record.id])
 		}
 		done <- result
@@ -785,9 +784,6 @@ func (q *Queue) marshalPersistenceValue(key string, value any) ([]byte, error) {
 		copy := *j
 		copy.Reason = "recomputing admission diagnostics"
 		value = &copy
-	}
-	if j, ok := value.(*Job); ok && j != nil && j.State == "queued" && j.AdmissionWait != nil && strings.HasPrefix(key, "jobs/") {
-		return marshalWaitingJobRecord(j)
 	}
 	data, err := json.Marshal(value)
 	if j, ok := value.(*Job); ok && err == nil && q.slimJobRecords && strings.HasPrefix(key, "jobs/") && !mutableJob(j) {

@@ -2,7 +2,6 @@ package myce
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -457,8 +456,7 @@ func TestSharedHostDevCommandPriority(t *testing.T) {
 		if err != nil {
 			var current Job
 			_ = call("GET", "/api/jobs/"+j.ID, nil, &current)
-			admission, _ := json.Marshal(current.AdmissionWait)
-			t.Fatalf("%s: %v (attempt=%d hold=%+v admission=%s cause=%v)", kind, err, current.Attempt, current.Hold, admission, current.ExecutionCause)
+			t.Fatalf("%s: %v (attempt=%d hold=%+v cause=%v)", kind, err, current.Attempt, current.Hold, current.ExecutionCause)
 		}
 		if finished.State != "succeeded" {
 			var logs []Log

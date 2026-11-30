@@ -40,6 +40,14 @@ func (r machineRoom) fits(j Job, v Variant, unified bool) (choice, Reason) {
 	if !r.allows(j, v) || v.Backend == "" {
 		return choice{}, miss
 	}
+	if v.Wait.Kind != "" {
+		reason := v.Wait
+		reason.Machine = r.ID
+		return choice{}, reason
+	}
+	if r.SingleBatch && r.starts > 0 {
+		return choice{}, Reason{Kind: StartingSoon, Machine: r.ID}
+	}
 	c := choice{variant: v, start: Start{Job: j.ID, Machine: r.ID, Variant: v.ID, Cores: max(1, v.Cores)}}
 	var deviceWait Reason
 	if v.Backend != "cpu" {

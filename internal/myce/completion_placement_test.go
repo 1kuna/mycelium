@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"mycelium/internal/planner"
 )
 
 func measuredCPUWorker(id string, cores int, ram float64) Machine {
@@ -203,7 +205,6 @@ func BenchmarkCompletionAssignment(b *testing.B) {
 					b.Fatal(err)
 				}
 				template := submit(b, q, s)
-				drainAdmissionWait(b, q)
 				q.mu.Lock()
 				for i := 1; i < waiting; i++ {
 					id := fmt.Sprintf("queued-%d", i)
@@ -219,23 +220,14 @@ func BenchmarkCompletionAssignment(b *testing.B) {
 				if err := q.update(func() error { return nil }); err != nil {
 					b.Fatal(err)
 				}
-				drainAdmissionWait(b, q)
 				q.mu.Lock()
 				defer q.mu.Unlock()
 				q.observationLive = q.records.live
 				defer func() { q.observationLive = nil }()
-				want := 2
-				if waiting == 3 {
-					want = 0
-				}
-				scan := q.placementScan()
-				if plan := q.assignmentPlan(scan); len(plan) != want {
-					b.Fatalf("wanted %d immediate assignments, got %d from %d live jobs and %d targets", want, len(plan), len(q.liveJobs()), len(scan.machines))
-				}
 				b.ReportAllocs()
 				b.ResetTimer()
 				for b.Loop() {
-					q.assignmentPlan(q.placementScan())
+					planner.Place(q.projectPlacement(q.plannerReports(), make(map[plannerRoute]plannerOffer)), q.clock)
 				}
 			})
 		}

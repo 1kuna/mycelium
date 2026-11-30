@@ -73,6 +73,7 @@ type machineRoom struct {
 	Machine
 	ram      pool
 	cores    int
+	starts   int
 	devices  []deviceRoom
 	disks    []Disk
 	attempts []Attempt
@@ -176,6 +177,7 @@ func combinedSize(ram, device Size, reach int64) int64 {
 }
 
 func (r *machineRoom) consume(c choice, sign int64) {
+	r.starts += int(sign)
 	r.cores -= int(sign) * c.start.Cores
 	r.ram.account(Footprint{Expected: c.start.RAM}, sign)
 	for i, index := range c.devices {

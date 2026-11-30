@@ -93,7 +93,6 @@ func TestFleetUpgradeHealthyWorkerNeverStartsStops(t *testing.T) {
 	deadline := h.StepAt.Add(fleetStepTimeout)
 	reportAt := func(at time.Time) {
 		t.Helper()
-		drainAdmissionWait(t, q)
 		c.Advance(at.Sub(c.Now()))
 		m := cloneMachine(q.s.Machines[h.Machine])
 		m.Fleet.ObservedAt = c.Now()

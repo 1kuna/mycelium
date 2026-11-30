@@ -268,7 +268,6 @@ func TestStorageProbeFailuresReportUnavailable(t *testing.T) {
 // check-in period instead of each touching the share.
 func TestQueueTransactionsReuseRecentCheckpointProbe(t *testing.T) {
 	q, clock := fixture(t)
-	drainAdmissionWait(t, q)
 	var probes atomic.Int32
 	var available atomic.Bool
 	available.Store(true)

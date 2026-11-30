@@ -139,20 +139,7 @@ func seedStartupHistory(b *testing.B, path string, now time.Time) {
 					put(rowID+1, prefix+field([]byte("$refs")), marshal([]string{strings.Repeat("x", 14750)}))
 				}
 				if i < 3402 {
-					transition := &AdmissionWaitSnapshot{At: now, Attempt: 1, Predicate: "waiting"}
-					for n := range 8 {
-						transition.Targets = append(transition.Targets, AdmissionWaitTarget{
-							Host: fmt.Sprintf("fixture-%d", n), Machine: "fixture", Session: "fixture",
-							Predicates:    []string{"host_memory", "device_memory", "cpu"},
-							RequiredCores: 4, AvailableCores: 2, RequiredHostGB: 16, AvailableHostGB: 8,
-							RequiredDeviceGB: 24, AvailableDeviceGB: 8, HostMemoryKnown: true, DeviceMemoryKnown: true,
-						})
-					}
-					wait := AdmissionWaitEvidence{First: transition, Latest: transition}
-					for range 42 {
-						wait.Transitions = append(wait.Transitions, transition)
-					}
-					put(rowID+2, prefix+field([]byte("admission_wait")), marshal(wait))
+					put(rowID+2, prefix+field([]byte("admission_wait")), marshal(map[string]string{"retired_fixture": strings.Repeat("x", 30_000)}))
 				}
 			} else {
 				put(rowID, key, marshal(j))

@@ -518,17 +518,7 @@ func (q *Queue) captureObservationInputs(id string, options *statusOptions, borr
 						copy := statusJobInputs(j)
 						s.Jobs[key] = &copy
 					} else {
-						if id != "" && key != id && j.AdmissionWait != nil {
-							// Other live jobs supply placement inputs, not returned
-							// receipts. Their immutable refusal history (including
-							// physical ledgers) cannot affect this job's planning.
-							// Do not deep-copy it into every single-job projection.
-							copy := *j
-							copy.AdmissionWait = nil
-							s.Jobs[key] = &copy
-						} else {
-							s.Jobs[key] = j
-						}
+						s.Jobs[key] = j
 					}
 				}
 			}

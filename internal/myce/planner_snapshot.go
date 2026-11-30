@@ -42,10 +42,11 @@ func (q *Queue) checkinPlannerOffers(m *Machine, reply *Reply) {
 			continue
 		}
 		o, ok := offers[plannerRoute{start.Job, start.Machine, start.Variant}]
-		if !ok || q.s.Jobs[start.Job].State != "queued" || q.immediateCandidate(o.job, o.target) == nil || !q.batchSlotFree(o.target, o.job) {
+		if !ok || q.s.Jobs[start.Job].State != "queued" {
 			continue
 		}
 		if !q.offerExtensionPreparationBeforeAssignment(m, o.target, o.job, reply) {
+			q.admissionTrace.record(start.Job, o.target, AdmissionSelected, predicateSelected)
 			out := q.assign(o.job, o.target)
 			reply.Attempts = append(reply.Attempts, attemptOffer(&out))
 		}
@@ -53,29 +54,64 @@ func (q *Queue) checkinPlannerOffers(m *Machine, reply *Reply) {
 	}
 }
 
-func (q *Queue) projectPlacement(reports []Checkin, offers map[plannerRoute]plannerOffer) planner.Snapshot {
+func (q *Queue) projectPlacement(reports []Checkin, offers map[plannerRoute]plannerOffer, only ...*Job) planner.Snapshot {
 	var s planner.Snapshot
 	machines := make(map[string]*Machine, len(reports))
+	targets := make(map[string][]*Machine, len(reports))
 	hosts := make(map[string]bool)
+	var scan *placementScan
+	active := make(map[string]int)
+	if offers != nil {
+		previous := q.memoryPlanning
+		q.memoryPlanning = newMemoryPlanningCache()
+		defer func() { q.memoryPlanning = previous }()
+		scan = &placementScan{sets: make(map[string]*candidateSet), memory: q.memoryPlanning}
+	}
 	for i := range reports {
 		m := &reports[i].Machine
+		if live := q.s.Machines[m.ID]; offers != nil && live != nil && live.Session == m.Session {
+			m = live
+		}
 		machines[m.ID] = m
 		host := hostID(m)
 		duplicate := hosts[host]
 		hosts[host] = true
 		pm := shadowMachine(q, m)
+		if offers != nil {
+			pm = q.plannerCapacity(m, pm)
+		}
 		// A legacy split worker cannot spend the same live host reading twice.
 		pm.OffLimits = pm.OffLimits || duplicate
 		s.Machines = append(s.Machines, pm)
+		if offers == nil {
+			targets[m.ID] = shadowTargets(m)
+		} else if !pm.OffLimits && !pm.Departed {
+			targets[m.ID] = q.placementTargets(m)
+			if m.Devices == nil && m.GPU != "cpu" {
+				targets[m.ID] = append(targets[m.ID], cpuMachineView(m))
+			}
+			scan.machines = append(scan.machines, targets[m.ID]...)
+		}
 	}
 	shadowScarcity(s.Machines)
-	live := q.liveJobs()
-	for _, j := range live {
+	for _, j := range q.liveJobs() {
+		if batchReservesCapacity(j) {
+			active[q.fairKey(j.Spec)]++
+		}
+	}
+	if len(only) > 0 {
+		s.Jobs = append(s.Jobs, q.plannerJob(only[0], reports, targets, offers, scan, active))
+	}
+	for _, j := range q.liveJobs() {
+		if len(only) > 0 && len(j.Copies) == 0 {
+			continue
+		}
 		if j.State != "queued" && j.State != "paused" && len(j.Copies) == 0 {
 			continue
 		}
-		pj := q.plannerJob(j, reports, offers)
-		if j.State == "queued" || j.State == "paused" {
+		pj := planner.Job{ID: j.ID}
+		if len(only) == 0 && (j.State == "queued" || j.State == "paused") {
+			pj = q.plannerJob(j, reports, targets, offers, scan, active)
 			s.Jobs = append(s.Jobs, pj)
 		}
 		for _, copy := range j.Copies {
@@ -83,10 +119,15 @@ func (q *Queue) projectPlacement(reports []Checkin, offers map[plannerRoute]plan
 			if m == nil || copy.Session != m.Session || copy.ReleaseConfirmed || copy.ReleasedAt != nil {
 				continue
 			}
-			s.Running = append(s.Running, plannerShadowAttempt(j, pj, copy, m))
+			if offers == nil {
+				s.Running = append(s.Running, plannerShadowAttempt(j, pj, copy, m))
+			}
 		}
 	}
 	for _, r := range q.s.HostReleases {
+		if offers != nil {
+			break // The ledger already debits unreleased custody.
+		}
 		m := machines[r.Machine]
 		if m == nil || slices.ContainsFunc(s.Running, func(a planner.Attempt) bool {
 			return a.Machine == r.Machine && a.Job.ID == r.Job && a.Key.Number == r.Attempt && a.Key.Session == r.Session
@@ -103,6 +144,32 @@ func (q *Queue) projectPlacement(reports []Checkin, offers map[plannerRoute]plan
 		s.Running = append(s.Running, a)
 	}
 	return s
+}
+
+// The first cutover uses the reported capacity already debited by today's
+// admission ledger. Do not debit the same holders again in the planner.
+func (q *Queue) plannerCapacity(m *Machine, pm planner.Machine) planner.Machine {
+	pm.SingleBatch = m.Devices == nil
+	pm.Slice = nil // The current room and shared-host policy already enforce it.
+	pm.RAM = planner.Memory{Total: pm.RAM.Total, Free: shadowBytes(m.FreeHostMemoryGB),
+		Measured: m.HostMemoryMeasured && m.HostMemoryError == ""}
+	if !m.cpuLedger {
+		pm.Cores, _ = cpuCapacity(m)
+	}
+	for i := range pm.Devices {
+		d := &pm.Devices[i]
+		if d.Unified {
+			continue
+		}
+		view := m
+		if m.Devices != nil {
+			component := m.Devices[i].machine(*m)
+			view = &component
+		}
+		d.Memory = planner.Memory{Total: shadowBytes(max(view.TotalMemoryGB, view.FreeMemoryGB)),
+			Free: shadowBytes(view.FreeMemoryGB), Measured: view.MemoryError == "" && view.FreeMemoryGB > 0}
+	}
+	return pm
 }
 
 func shadowBytes(gib float64) int64 {
@@ -145,6 +212,7 @@ func shadowMachine(q *Queue, m *Machine) planner.Machine {
 	pm := planner.Machine{ID: m.ID, OS: target.OS, Arch: target.Arch,
 		Departed:         m.Gone || m.Leaving,
 		OffLimits:        p.Mode == "disabled" || m.Replacement != nil,
+		LastResort:       p.LastResort,
 		OwnerUnavailable: p.Mode == "drained" || workerMemoryHold(m) != nil || machineAvailability(m) != nil && !machineAvailability(m).Available,
 		Preparing:        m.Recovering, OwnerPresent: ownerGated(m),
 		Cores: max(0, m.FreeCPUCores), Isolation: m.Capabilities,
@@ -227,14 +295,22 @@ func shadowDevice(q *Queue, m *Machine, fixed bool) planner.Device {
 }
 
 func shadowJob(q *Queue, j *Job, reports []Checkin) planner.Job {
-	return q.plannerJob(j, reports, nil)
+	targets := make(map[string][]*Machine, len(reports))
+	for i := range reports {
+		m := &reports[i].Machine
+		targets[m.ID] = shadowTargets(m)
+	}
+	return q.plannerJob(j, reports, targets, nil, nil, nil)
 }
 
-func (q *Queue) plannerJob(j *Job, reports []Checkin, offers map[plannerRoute]plannerOffer) planner.Job {
+func (q *Queue) plannerJob(j *Job, reports []Checkin, targets map[string][]*Machine, offers map[plannerRoute]plannerOffer, scan *placementScan, active map[string]int) planner.Job {
 	match := q.priorityMatch(j.Spec)
 	tier := planner.Tier(len(q.effectivePriorityPolicy().Tiers) - 1 - match.Index)
 	pj := planner.Job{ID: j.ID, Project: j.Spec.Project, Tier: tier, QueuedAt: j.Queued,
-		Continuation: j.Dependency != nil, AvoidUntil: make(map[string]time.Time), Estimates: make(map[string]planner.Estimate)}
+		Front: int(j.Front), Continuation: j.Dependency != nil, AvoidUntil: make(map[string]time.Time), Estimates: make(map[string]planner.Estimate)}
+	if j.Spec.Deadline != nil {
+		pj.Deadline = *j.Spec.Deadline
+	}
 	family := "cpu"
 	if j.State == "paused" || j.Pause != nil && (j.Pause.Until == nil || q.clock.Now().Before(*j.Pause.Until)) {
 		pj.Wait = planner.PausedByYou
@@ -245,8 +321,13 @@ func (q *Queue) plannerJob(j *Job, reports []Checkin, offers map[plannerRoute]pl
 	} else if q.sharedFileHold(j) || needsNASCheckpoint(j) && !q.checkpointsAvailable() {
 		pj.Wait = planner.NeedsOwner
 	}
+	if pj.Wait != "" || j.State != "queued" {
+		return pj
+	}
 	for i := range reports {
 		m := &reports[i].Machine
+		route := j
+		var commandRetry, unavailable bool
 		for _, a := range j.HostAvoidance[hostID(m)] {
 			if a.Repeated && !slices.Contains(pj.RepeatedStops, m.ID) {
 				pj.RepeatedStops = append(pj.RepeatedStops, m.ID)
@@ -254,6 +335,15 @@ func (q *Queue) plannerJob(j *Job, reports []Checkin, offers map[plannerRoute]pl
 			if a.Until.After(pj.AvoidUntil[m.ID]) {
 				pj.AvoidUntil[m.ID] = a.Until
 			}
+			if q.clock.Now().Before(a.Until) {
+				commandRetry = commandRetry || a.Cause == "command_exit"
+				unavailable = unavailable || a.Cause != "command_exit"
+			}
+		}
+		if offers != nil && commandRetry && !unavailable {
+			copy := *j
+			copy.HostAvoidance = nil
+			route = &copy
 		}
 		if j.Spec.matchesHostPin(m.ID) && len(j.Spec.AllowedMachines)+len(j.Spec.ExcludedMachines) > 0 {
 			pj.PreferredMachines = append(pj.PreferredMachines, m.ID)
@@ -261,48 +351,40 @@ func (q *Queue) plannerJob(j *Job, reports []Checkin, offers map[plannerRoute]pl
 		if !j.Spec.allowsMachine(m.ID) || !q.projectAllows(j.Spec.Project, m.ID) || !q.entryCoverageFits(j, m) {
 			continue
 		}
-		targets := shadowTargets(m)
-		if offers != nil {
-			targets = q.placementTargets(m)
-			if m.Devices == nil && m.GPU != "cpu" {
-				targets = append(targets, cpuMachineView(m))
-			}
-		}
-		for _, target := range targets {
-			candidate := j
-			if target.GPU == "cpu" && !j.Spec.Needs.cpuOnly() && !j.Spec.extensionJob() {
-				if !j.Spec.cpuFallback() {
-					continue
+		for _, target := range targets[m.ID] {
+			candidate := route
+			var wait planner.Reason
+			if offers != nil {
+				candidate, wait = q.plannerCandidate(route, target, scan)
+			} else {
+				if target.GPU == "cpu" && !j.Spec.Needs.cpuOnly() && !j.Spec.extensionJob() {
+					if !j.Spec.cpuFallback() {
+						continue
+					}
+					candidate = cpuFallbackCandidate(j, target)
 				}
-				candidate = cpuFallbackCandidate(j, target)
-			}
-			if candidate == nil || !jobTargetMatches(candidate, target) || !deviceAllowed(candidate, target) ||
-				!jobBackendAllows(candidate, target.GPU) || !nativeNetworkFits(candidate, target) || !q.checkpointReady(candidate, target) {
-				continue
-			}
-			if candidate.Spec.extensionJob() && qualifiedExtension(candidate, target) == nil {
-				continue
-			}
-			if offers != nil && j.State == "queued" {
-				// The current worker contract still owns the launch checks and
-				// reservation sizes. Cooldown is an ordering fact in the plan.
-				route := *j
-				route.HostAvoidance = nil
-				candidate = q.batchCandidateWithResources(&route, target, nil)
-				if candidate == nil || q.immediateCandidate(candidate, target) == nil || !q.batchSlotFree(target, candidate) {
-					continue
+				if candidate != nil && (!jobTargetMatches(candidate, target) || !deviceAllowed(candidate, target) ||
+					!jobBackendAllows(candidate, target.GPU) || !nativeNetworkFits(candidate, target) || !q.checkpointReady(candidate, target) ||
+					candidate.Spec.extensionJob() && qualifiedExtension(candidate, target) == nil) {
+					candidate = nil
 				}
+			}
+			if candidate == nil {
+				continue
 			}
 			v := shadowVariant(q, candidate, target)
+			v.Wait = wait
 			if target.GPU != "cpu" && !target.UnifiedMemory {
 				family = "gpu"
 			}
 			pj.Variants = append(pj.Variants, v)
-			if offers != nil && j.State == "queued" {
+			if offers != nil && wait.Kind == "" {
 				offers[plannerRoute{j.ID, m.ID, v.ID}] = plannerOffer{candidate, target}
+			} else if wait.Kind != "" {
+				continue
 			}
 			e := pj.Estimates[m.ID]
-			e.Cached = e.Cached || slices.Contains(m.Environments, environmentKey(candidate, target))
+			e.Cached = e.Cached || affinity(candidate, target) > 0
 			if estimate, ok := q.estimateCompletion(candidate, target); ok && estimate.seconds < float64(math.MaxInt64)/float64(time.Second) {
 				runtime := time.Duration(estimate.seconds * float64(time.Second))
 				if e.Runtime == 0 || runtime < e.Runtime {
@@ -312,9 +394,76 @@ func (q *Queue) plannerJob(j *Job, reports []Checkin, offers map[plannerRoute]pl
 			pj.Estimates[m.ID] = e
 		}
 	}
-	usage := q.s.FairUsage[fairUsageKey(match.Tier, family, j.Spec.Project)]
-	pj.Fairness = int(decayed(usage, q.clock.Now()) / q.weight(j.Spec.Project))
+	key := fairUsageKey(match.Tier, family, j.Spec.Project)
+	pj.Fairness = int((decayed(q.s.FairUsage[key], q.clock.Now()) + float64(active[key])) / q.weight(j.Spec.Project))
 	return pj
+}
+
+// Project the worker's current launch contract. Future release estimates do
+// not qualify an immediate offer.
+func (q *Queue) plannerCandidate(j *Job, m *Machine, scan *placementScan) (*Job, planner.Reason) {
+	if !q.preemptionPlacementAllows(j, m) || !q.placementAllowed(j, m) || !q.checkpointReady(j, m) {
+		return nil, planner.Reason{}
+	}
+	if start := q.fleetStartReservation(j); start != nil && (!q.fleetStartReserves(start, m) || !q.fleetProofFresh(m.Fleet)) {
+		return nil, planner.Reason{}
+	}
+	if j.Spec.childFanOut() {
+		candidate := q.fanOutCandidateWithResources(j, m, nil)
+		if candidate == nil {
+			return nil, planner.Reason{}
+		}
+		return candidate, q.plannerLaunchWait(candidate, m, scan)
+	}
+	var blocked *Job
+	var wait planner.Reason
+	for i, candidate := range extensionJobs(j, m, true) {
+		if !memorySizingTargetFits(candidate, m) || !toolsFit(candidate, m) || !nativeNetworkFits(candidate, m) {
+			continue
+		}
+		candidate = q.sizeQualifiedCandidate(j, candidate, m, i)
+		if !groupFits(candidate, m) {
+			continue
+		}
+		reason := q.plannerLaunchWait(candidate, m, scan)
+		if reason.Kind == "" {
+			return candidate, reason
+		}
+		if blocked == nil {
+			blocked, wait = candidate, reason
+		}
+	}
+	return blocked, wait
+}
+
+func (q *Queue) plannerLaunchWait(j *Job, m *Machine, scan *placementScan) planner.Reason {
+	if q.capReasonFor(j, m) != "" {
+		q.admissionTrace.record(j.ID, m, AdmissionRejected, predicateProjectCapacity)
+		return planner.Reason{Kind: planner.StartingSoon}
+	}
+	if q.environmentFailureBlocked(j, m) || !environmentReady(j, m) ||
+		q.preparationActive(m) || q.preparationStopping(m) {
+		return planner.Reason{Kind: planner.Preparing}
+	}
+	if q.preemptionReleasesPending(j) || q.launchCapacityBlocked(j, m) || q.calls[j.ID] != nil || !q.batchCPUCeilingFits(j, m, scan) ||
+		!q.batchSlotFree(m, j) {
+		return planner.Reason{Kind: planner.StartingSoon}
+	}
+	if !capabilityFits(j, m) || !environmentCanRun(j, m) || !extensionCanRun(j, m) {
+		return planner.Reason{Kind: planner.CannotRun}
+	}
+	if q.workerRAMGate(j, m) != nil || !q.poolCustodyAllows(j, m) ||
+		!hostFits(m, j.Spec.Needs.MemoryGB, j.Spec.Needs.HostMemoryGB) ||
+		m.FreeMemoryGB < j.Spec.Needs.MemoryGB {
+		return planner.Reason{Kind: planner.WaitingForMemory}
+	}
+	if !q.fitsResources(j, m, m.FreeMemoryGB) {
+		return planner.Reason{Kind: planner.StartingSoon}
+	}
+	if !q.hostBackfillAllows(j, m, q.hostBackfillFences(scan)[hostID(m)]) {
+		return planner.Reason{Kind: planner.StartingSoon}
+	}
+	return planner.Reason{}
 }
 
 func shadowTargets(m *Machine) []*Machine {
