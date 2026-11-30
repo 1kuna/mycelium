@@ -109,12 +109,16 @@ func TestM3CrossDeviceRAMVictimAndExactAck(t *testing.T) {
 	q, _ := fixture(t)
 	m := m3Machine()
 	m.HostMemoryBudgetGB = 10
-	submit(t, q, m3Spec("experiment", "1", 2, 8))
+	low := m3Spec("experiment", "1", 2, 8)
+	low.Needs.MinHostMemoryGB = 8
+	submit(t, q, low)
 	victim := assignedJob(machineCheck(t, q, m))
 	if victim == nil {
 		t.Fatal("missing victim")
 	}
-	demand := submit(t, q, m3Spec("production", "0", 2, 5))
+	high := m3Spec("production", "0", 2, 5)
+	high.Needs.MinHostMemoryGB = 5
+	demand := submit(t, q, high)
 	reply := machineCheck(t, q, m, victim)
 	if job(t, q, victim.ID).State != "stopping" || assignedJob(reply) != nil {
 		t.Fatal("RAM release must stop neighbor and wait for acknowledgement", reply)
@@ -147,7 +151,9 @@ func TestM3UnifiedMemoryDebtAndDeterminism(t *testing.T) {
 	m := m3Machine()
 	m.HostMemoryBudgetGB = 12
 	m.Devices[1].UnifiedMemory = true
-	j := submit(t, q, m3Spec("experiment", "1", 6, 4))
+	first := m3Spec("experiment", "1", 6, 4)
+	first.Needs.MinDeviceMemoryGB, first.Needs.MinHostMemoryGB = 6, 4
+	j := submit(t, q, first)
 	reply := machineCheck(t, q, m)
 	a := assignedJob(reply)
 	if a == nil {
@@ -156,7 +162,9 @@ func TestM3UnifiedMemoryDebtAndDeterminism(t *testing.T) {
 		q.mu.Unlock()
 		t.Fatalf("first assignment: reply=%+v reason=%q nas_available=%t", reply, reason, available)
 	}
-	submit(t, q, m3Spec("experiment", "0", 1, 4))
+	second := m3Spec("experiment", "0", 1, 4)
+	second.Needs.MinHostMemoryGB = 4
+	submit(t, q, second)
 	if b := assignedJob(machineCheck(t, q, m, a)); b != nil {
 		t.Fatal("unified allocation charged only dedicated RAM", b)
 	}
@@ -166,6 +174,7 @@ func TestM3UnifiedMemoryDebtAndDeterminism(t *testing.T) {
 	}
 	q.mu.Lock()
 	demand := &Job{Spec: m3Spec("production", "0", 1, 8)}
+	demand.Spec.Needs.MinHostMemoryGB = 8
 	for range 3 {
 		target := q.machineTargets(q.s.Machines[m.ID])[1]
 		p := q.roomPlan(demand, target, true)

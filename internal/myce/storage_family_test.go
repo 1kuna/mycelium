@@ -9,11 +9,12 @@ import (
 
 // A per-item entry: each run has its own source, settings and input, so the exact
 // storage key never repeats. Once the family has enough accepted runs, its
-// peaks plus spread replace the declared scratch hint; before that the hint
-// stands.
+// peaks plus spread drive admission. Cold work starts from the allocation unit,
+// with its declared scratch used only for placement preference.
 func TestStorageFamilyLearnsPerItemScratch(t *testing.T) {
 	q, clock, m, base, out := storageFixture(t)
 	m = reportDisk(t, m, clock, "volume", []string{"data"}, 400<<30, 200<<30)
+	m.DiskVolumes[0].AllocationUnit = 4096
 	check(t, q, m, nil)
 	c := deliveryClient(t, q)
 	hint := uint64(1 << 20)
@@ -49,8 +50,8 @@ func TestStorageFamilyLearnsPerItemScratch(t *testing.T) {
 	}
 
 	run(1, 10<<30)
-	if got, basis := scratchFor(item(90)); got != hint || basis != "declared" {
-		t.Fatalf("one family run overrode the hint: scratch %d basis %s", got, basis)
+	if got, basis := scratchFor(item(90)); got != 4096 || basis != "exploratory" {
+		t.Fatalf("one family run replaced exploratory sizing: scratch %d basis %s", got, basis)
 	}
 	run(2, 20<<30)
 	third := run(3, 30<<30)
@@ -68,7 +69,7 @@ func TestStorageFamilyLearnsPerItemScratch(t *testing.T) {
 	}
 	unrelated := item(5)
 	unrelated.Name = "another-entry"
-	if got, basis := scratchFor(unrelated); got != hint || basis != "declared" {
+	if got, basis := scratchFor(unrelated); got != 4096 || basis != "exploratory" {
 		t.Fatalf("another entry inherited scratch evidence: scratch %d basis %s", got, basis)
 	}
 	small := reportDisk(t, cpuMachine("small-worker", "small-host", "cpu", 8, 32), clock, "small-volume", []string{"data"}, 100<<30, 40<<30)

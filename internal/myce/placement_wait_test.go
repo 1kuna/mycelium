@@ -31,7 +31,8 @@ func TestQueuedReasonMixedCPUAndRAMTargets(t *testing.T) {
 			wrong := cpuMachine("unrelated", "unrelated", "cpu", 8, 0.5)
 			wrong.CapabilityProfile.OS = "darwin"
 			check(t, q, wrong, nil)
-			s := cpuSpec(2, 4)
+			s := cpuSpec(2, 0)
+			s.Needs.MinHostMemoryGB = 4
 			s.Targets = []ExecutionTarget{{OS: "linux", Arch: "amd64", Platform: "cpu"}, {OS: "linux", Arch: "arm64", Platform: "cpu"}}
 			j := submit(t, q, s)
 			clock.Advance(time.Second)
@@ -94,7 +95,7 @@ func TestQueuedReasonNetworkPreparationAndMemory(t *testing.T) {
 	s.Environment.Name = "download-tools"
 	// A cold probe now fits a small host's measured headroom. State an actual
 	// lower requirement so this fixture still has a RAM shortage to explain.
-	s.Needs.HostMemoryGB = 1
+	s.Needs.MinHostMemoryGB = 1
 	j := submit(t, q, s)
 	clock.Advance(time.Second)
 	if err := q.Tick(); err != nil {
@@ -136,7 +137,9 @@ func TestQueuedReasonCardContentionWithOtherHostRAMShortage(t *testing.T) {
 			other.ID, other.HostID, other.Session = "ram-short", "ram-short", "ram-short-session"
 			other.HostAvailableMemoryGB = 0.5
 			machineCheck(t, q, other)
-			j := submitMeasuredCardJob(t, q, m, sharedSpec("experiment", 17))
+			s := sharedSpec("experiment", 17)
+			s.Needs.MinHostMemoryGB = 1
+			j := submitMeasuredCardJob(t, q, m, s)
 			clock.Advance(time.Second)
 			if got := assignedJob(machineCheck(t, q, m, running...)); got != nil {
 				t.Fatal("contended card admitted another attempt", got.ID)

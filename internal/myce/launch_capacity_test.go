@@ -228,7 +228,7 @@ func TestLaunchCapacityInitialRouteUnavailable(t *testing.T) {
 			m.HostMemoryMeasured, m.HostAvailableMemoryGB = true, 1
 			check(t, q, m, nil)
 			s := spec("production")
-			s.Needs.HostMemoryGB = 4
+			s.Needs.MinHostMemoryGB = 4
 			j := submit(t, q, s)
 			if !job(t, q, j.ID).StartCapacityWaiting {
 				t.Fatal("initial contention was not recorded")

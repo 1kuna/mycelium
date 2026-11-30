@@ -110,7 +110,7 @@ func TestStatusEligibilityKeepsRequestPrivate(t *testing.T) {
 	s.Run.Env = map[string]string{"SECRET": "private-env"}
 	// Exercise a queued batch's private fields without competing for the idle
 	// model's memory: same-tier demand is allowed to reclaim that residency.
-	s.Needs.MemoryGB = 16
+	s.Needs.MinDeviceMemoryGB = 16
 	j := submit(t, q, s)
 	if err := q.update(func() error { q.touchJob(j.ID).Checkpoint = "private-checkpoint"; return nil }); err != nil {
 		t.Fatal(err)
