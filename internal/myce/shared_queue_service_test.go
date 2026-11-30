@@ -40,6 +40,12 @@ func startServiceMember(t *testing.T, binary, dir, name string, pg *remoteProofP
 		"--shared-authority", pg.dsn, "--shared-authority-password-file", pg.passwordFile)
 	// The service wrapper supplies the fleet token through the environment.
 	m.cmd.Env = append(os.Environ(), "MYCE_TOKEN="+proofToken, "MYCE_SHARED_QUEUE_PG_DSN=", "PGPASSWORD=")
+	runServiceMember(t, name, m)
+	return m
+}
+
+func runServiceMember(t *testing.T, name string, m *serviceMember) {
+	t.Helper()
 	log, err := os.Create(m.log)
 	if err != nil {
 		t.Fatal(err)
@@ -50,8 +56,18 @@ func startServiceMember(t *testing.T, binary, dir, name string, pg *remoteProofP
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		_ = m.cmd.Process.Kill()
-		_ = m.cmd.Wait()
+		_ = m.cmd.Process.Signal(syscall.SIGTERM)
+		done := make(chan struct{})
+		go func() {
+			_ = m.cmd.Wait()
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(10 * time.Second):
+			_ = m.cmd.Process.Kill()
+			<-done
+		}
 		log.Close()
 		if t.Failed() {
 			data, _ := os.ReadFile(m.log)
@@ -60,13 +76,115 @@ func startServiceMember(t *testing.T, binary, dir, name string, pg *remoteProofP
 	})
 	m.client = Client{URL: m.url, Token: proofToken, HTTP: &http.Client{Timeout: 5 * time.Second}, singleAttempt: true}
 	proofEventually(t, name+" listens", func() bool {
-		res, err := http.Get(m.url + "/api/ping")
+		res, err := m.client.HTTP.Get(m.url + "/api/ping")
 		if err != nil {
 			return false
 		}
 		res.Body.Close()
 		return true
 	})
+}
+
+// installServiceMember rehearses the member runbook against disposable storage.
+// Fake only the service manager, then start the published binary once.
+func installServiceMember(t *testing.T, binary, dir, single string, pg *remoteProofPostgres) *serviceMember {
+	t.Helper()
+	probe, err := net.Listen("tcp", net.JoinHostPort(pg.address, "0"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	address := probe.Addr().String()
+	joining, err := net.Listen("tcp", net.JoinHostPort(pg.address, "0"))
+	probe.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	joiningAddress := joining.Addr().String()
+	joining.Close()
+
+	home := t.TempDir()
+	m := &serviceMember{url: "http://" + address, log: filepath.Join(home, "member.log")}
+	startProofWorker(t, Client{URL: m.url, Token: proofToken}, home)
+	c, err := PlanInstall("queue", home, "", dir, m.url, "proof-member", Detection{OS: runtime.GOOS, Arch: runtime.GOARCH})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Listen, c.DiscoveryListen = address, joiningAddress
+	c.Checkpoints = filepath.Join(dir, "checkpoints")
+	c.FileStore = filepath.Join(dir, "files")
+	c.SharedAuthority, c.SharedAuthorityPasswordFile = pg.dsn, pg.passwordFile
+	if err := os.MkdirAll(c.State, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(c.State, ".myce-format"), []byte("v3\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	identity, err := LoadJoiningIdentity(single + ".joining")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := exec.Command("cp", "-Rp", single+".joining", c.DB+".joining").Run(); err != nil {
+		t.Fatal(err)
+	}
+
+	// The catalog already lives on the shared mount and all members can
+	// resolve the lock and its companion from this single tree.
+	c.EnvironmentCatalog = filepath.Join(dir, "catalog", "environments.yaml")
+	lockDir := filepath.Join(filepath.Dir(c.EnvironmentCatalog), "locks", "tools")
+	if err := os.MkdirAll(lockDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	catalog := "environments:\n  tools:\n    cpu:\n      backend: uv\n      python: '3.12'\n      lock_file: locks/tools/uv.lock\n"
+	if err := os.WriteFile(c.EnvironmentCatalog, []byte(catalog), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(lockDir, "uv.lock"), []byte("version = 1\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	manager := fakeInstallManager(c)
+	if runtime.GOOS == "darwin" {
+		loaded := false
+		manager = func(_ context.Context, name string, args ...string) ([]byte, error) {
+			if name == "launchctl" && args[0] == "bootstrap" {
+				loaded = true
+			}
+			if name == "launchctl" && args[0] == "print" {
+				if loaded && args[1] == (installUnit{path: c.Service}).target() {
+					return []byte("state = running\n"), nil
+				}
+				return nil, installTestExit(113)
+			}
+			return nil, nil
+		}
+	}
+	err = PreflightInstall(t.Context(), c, binary, proofToken, manager)
+	if diag := pathDiagnostic(err); diag == nil || diag.Cause != "companion_absent" || diag.Companion != "pyproject.toml" {
+		t.Fatalf("dry run should identify the missing lock companion, got %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(lockDir, "pyproject.toml"), []byte("[project]\nname = 'proof'\nversion = '0'\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := PreflightInstall(t.Context(), c, binary, proofToken, manager); err != nil {
+		t.Fatalf("member dry run: %v", err)
+	}
+	if err := Install(t.Context(), c, binary, proofToken, manager); err != nil {
+		t.Fatalf("fresh member install: %v", err)
+	}
+	m.cmd = exec.Command(c.Binary, "service", "--config", c.Config)
+	m.cmd.Env = append(os.Environ(), "MYCE_TOKEN=", "MYCE_QUEUE=", "MYCE_SHARED_QUEUE_PG_DSN=", "PGPASSWORD=")
+	runServiceMember(t, "installed member on first start", m)
+	invite := Invitation{Version: 1, Fingerprint: identity.Fingerprint(), Token: proofToken}
+	pinned, err := invite.Client("https://" + joiningAddress)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pinned.HTTP.CloseIdleConnections()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if err := pinned.probeJoining(ctx); err != nil {
+		t.Fatalf("first start did not serve the original joining identity: %v", err)
+	}
 	return m
 }
 
@@ -130,9 +248,9 @@ func TestSharedQueueMemberServiceRemoteAuthority(t *testing.T) {
 		turn, err = authority.current(t.Context())
 		return err == nil && turn.ready && turn.endpoint == first.url
 	})
-	second := startServiceMember(t, binary, dir, "second", pg)
-	// The worker uses its own member, which forwards to the coordinator over the LAN.
-	startProofWorker(t, second.client, dir)
+	// The worker uses its freshly installed member, which forwards to the
+	// coordinator over the LAN.
+	second := installServiceMember(t, binary, dir, single, pg)
 	s := proofSpec("environment")
 	seed := filepath.Join(dir, "seed")
 	if err := os.WriteFile(seed, []byte("seed"), 0600); err != nil {
@@ -177,6 +295,9 @@ func TestSharedQueueMemberServiceRemoteAuthority(t *testing.T) {
 	}
 	if got, err := external.GetJob(ctx, job.ID); err != nil || got.State != "succeeded" {
 		t.Fatalf("external client after coordinator loss: %+v, %v", got, err)
+	}
+	if err := second.client.DownloadResult(ctx, job.ID, "result.txt", dest); err != nil {
+		t.Fatalf("installed member did not serve the shared file store after takeover: %v", err)
 	}
 	if processExposes(t, second.cmd.Process.Pid, pg.password) {
 		t.Fatal("the member's command line or environment contains the password")
