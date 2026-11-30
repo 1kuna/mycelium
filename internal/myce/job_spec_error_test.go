@@ -52,6 +52,7 @@ func TestJobSpecInvalidHTTPAndQueueLog(t *testing.T) {
 				t.Fatal(err)
 			}
 			s.AllowedMachines = []string{"other"}
+			s.RequirementReasons = map[string]string{"host": "architecture: exercise the selected physical test target"}
 		}},
 		{"capacity", "job_capacity_invalid", "compatible machine", func(t *testing.T, q *Queue, s *Spec) {
 			check(t, q, machine("allowed", "fake"), nil)

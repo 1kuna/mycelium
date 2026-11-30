@@ -514,7 +514,7 @@ func (q *Queue) diskCapacityRefusal(j *Job) string {
 	}
 	reasons := []string{}
 	for _, m := range q.plannerMachines() {
-		if !q.jobAllowsMachine(j, m.ID) || !executionTargetMatches(j.Spec, m) || !deviceAllowed(j, m) || !j.Spec.platformFits(m.GPU) {
+		if !q.jobAllowsMachine(j, m.ID) || !jobTargetMatches(j, m) || !deviceAllowed(j, m) || !j.Spec.platformFits(m.GPU) {
 			continue
 		}
 		copy := *m
@@ -545,7 +545,7 @@ func (q *Queue) diskWait(j *Job, host string, scans ...*placementScan) *Hold {
 		if !q.jobAllowsMachine(j, m.ID) || host != "" && hostID(m) != host {
 			continue
 		}
-		if !executionTargetMatches(j.Spec, m) || !deviceAllowed(j, m) || !j.Spec.platformFits(m.GPU) {
+		if !jobTargetMatches(j, m) || !deviceAllowed(j, m) || !j.Spec.platformFits(m.GPU) {
 			continue
 		}
 		reason := ""

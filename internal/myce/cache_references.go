@@ -100,7 +100,7 @@ func (q *Queue) pendingDiskDemand(m *Machine) []workerDiskDemand {
 		}
 		var smallest uint64
 		for _, j := range q.s.Jobs {
-			if j.State != "queued" || !q.jobAllowsMachine(j, m.ID) || !executionTargetMatches(j.Spec, m) || !deviceAllowed(j, m) {
+			if j.State != "queued" || !q.jobAllowsMachine(j, m.ID) || !jobTargetMatches(j, m) || !deviceAllowed(j, m) {
 				continue
 			}
 			need, relevant := q.diskVolumeNeed(j, volume, m)

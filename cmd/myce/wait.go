@@ -147,6 +147,7 @@ func waitJobsReporting(ctx context.Context, c myce.Client, reconnect func() (myc
 	completed := map[string]bool{}
 	lastState := map[string]string{}
 	lastDetail := map[string]string{}
+	placementReported := map[string]bool{}
 	observed := map[string]bool{}
 	revisions := map[string]uint64{}
 	for _, id := range ids {
@@ -309,6 +310,14 @@ func waitJobsReporting(ctx context.Context, c myce.Client, reconnect func() (myc
 			}
 			stateLine := waitStateLine(j)
 			signature := stateLine + "\x00" + j.Reason
+			if j.State == "queued" && j.PlacementNotice != nil {
+				notice := j.PlacementNotice.String()
+				signature += "\x00" + notice
+				if !jsonOutput && !placementReported[j.ID] {
+					fmt.Fprintf(errOut, "%s placement notice: %s\n", j.ID, notice)
+					placementReported[j.ID] = true
+				}
+			}
 			changed = changed || last[j.ID] != signature
 			last[j.ID] = signature
 			observed[j.ID] = true

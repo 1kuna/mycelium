@@ -46,6 +46,7 @@ func TestWarmPieceDependenciesReadyOrderAndUpstreamFailure(t *testing.T) {
 	other := s
 	other.SubmissionKey = "warm-cancelled-producer"
 	other.AllowedMachines = []string{"worker-c"}
+	other.RequirementReasons = map[string]string{"host": "architecture: exercise the selected physical test target"}
 	cancelledProducer := submit(t, q, other)
 	consumerSpec := warmDependentSpec(producer.ID, "c", "a", "b")
 	consumerSpec.FanOut.Pieces = append(consumerSpec.FanOut.Pieces, FanOutPiece{Key: "w", After: &PieceDependency{Job: cancelledProducer.ID, Outputs: map[string]string{"segments.json": "a/out"}}})

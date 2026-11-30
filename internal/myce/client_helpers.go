@@ -177,11 +177,11 @@ func RetryStatusRead(err error) bool {
 }
 
 // ObserveSubmitted is a read-only wait for a detached completion observer.
-func (c Client) ObserveSubmitted(ctx context.Context, receipt *Job) (*Job, error) {
+func (c Client) ObserveSubmitted(ctx context.Context, receipt *Job, updates ...func(*Job) error) (*Job, error) {
 	if receipt == nil || receipt.ID == "" {
 		return nil, errors.New("observe-submitted requires an accepted job receipt")
 	}
-	return c.wait(ctx, receipt.ID, receipt, nil, false)
+	return c.wait(ctx, receipt.ID, receipt, updates, false)
 }
 
 func (c Client) wait(ctx context.Context, id string, receipt *Job, updates []func(*Job) error, collect bool) (*Job, error) {

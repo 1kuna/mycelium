@@ -441,6 +441,9 @@ func (q *Queue) resolveExtensions(s *Spec) ([]Extension, error) {
 	return out, nil
 }
 func qualifiedExtension(j *Job, m *Machine) *Extension {
+	if !extensionBackendAllowed(j, m.GPU) {
+		return nil
+	}
 	if len(m.groupMembers) > 0 {
 		// Every card carries its own qualification for the same extension.
 		var out *Extension
@@ -510,7 +513,10 @@ func extensionCandidates(j *Job, m *Machine, qualified, piece bool) ([]*Job, str
 		}
 		return []*Job{j}, ""
 	}
-	if !deviceAllowed(j, m) {
+	if !extensionBackendAllowed(j, m.GPU) {
+		return nil, "platform"
+	}
+	if !callerDeviceAllowed(j, m) {
 		return nil, "device"
 	}
 	var out []*Job
@@ -557,11 +563,14 @@ func extensionCandidates(j *Job, m *Machine, qualified, piece bool) ([]*Job, str
 			floor, caller := v.Needs.GPU, j.Spec.Needs.GPU
 			if caller != nil {
 				selection := *caller
+				if !hardDevicePin(j.Spec) {
+					selection.Devices = nil
+				}
 				if floor != nil {
 					selection.Count = floor.Count
 					if floor.Devices != nil {
 						selection.Devices = slices.Clone(floor.Devices)
-						if caller.Devices != nil {
+						if hardDevicePin(j.Spec) && caller.Devices != nil {
 							selection.Devices = slices.DeleteFunc(selection.Devices, func(id string) bool { return !slices.Contains(caller.Devices, id) })
 						}
 					}
@@ -586,6 +595,10 @@ func extensionCandidates(j *Job, m *Machine, qualified, piece bool) ([]*Job, str
 			if normalizeResources(&copy.Spec) != nil {
 				continue
 			}
+		} else if g := copy.Spec.Needs.GPU; g != nil && !hardDevicePin(j.Spec) && g.Devices != nil {
+			selection := *g
+			selection.Devices = nil
+			copy.Spec.Needs.GPU = &selection
 		}
 		out = append(out, &copy)
 	}

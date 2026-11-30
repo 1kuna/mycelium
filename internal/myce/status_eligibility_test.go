@@ -106,6 +106,7 @@ func TestStatusEligibilityKeepsRequestPrivate(t *testing.T) {
 	q.finishCall(seed.ID)
 	s := spec("experiment")
 	s.AllowedMachines = []string{m.ID}
+	s.RequirementReasons = map[string]string{"host": "architecture: exercise the selected physical test target"}
 	s.Run.Command = []string{"private-command"}
 	s.Run.Env = map[string]string{"SECRET": "private-env"}
 	// Exercise a queued batch's private fields without competing for the idle
@@ -185,6 +186,7 @@ func TestStatusEligibleUnknownMachines(t *testing.T) {
 			}
 			s := spec("experiment")
 			s.AllowedMachines = tc.job
+			s.RequirementReasons = map[string]string{"host": "architecture: exercise the selected physical test target"}
 			j := submit(t, q, s)
 			assertEligibleStatus(t, q, j.ID, "queued", tc.job, []string{"host-other"}, false)
 			assertUnknownMachines(t, q, j.ID, []string{"unknown-a", "unknown-z"})

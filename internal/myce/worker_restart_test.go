@@ -88,6 +88,7 @@ func TestWorkerRestartKeepsPreStartAttemptWhileMountProbePending(t *testing.T) {
 	spec := cpuSpec(1, 1)
 	spec.Resumable = true
 	spec.AllowedMachines = []string{worker.ID}
+	spec.RequirementReasons = map[string]string{"host": "architecture: exercise the selected physical test target"}
 	j := submit(t, q, spec)
 	assigned := check(t, q, worker, nil).Job
 	if assigned == nil || assigned.ID != j.ID || assigned.StartedAt != nil {

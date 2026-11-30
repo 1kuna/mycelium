@@ -17,7 +17,7 @@ func TestPlacementAdvisoriesPreserveIntentAndPrivacy(t *testing.T) {
 	if string(before) != string(after) || strings.Contains(strings.Join(advice, " "), "private-") {
 		t.Fatal("advice changed intent or disclosed selectors")
 	}
-	reasons := map[string]string{"host": "private parity evidence", "device": "private hardware requirement"}
+	reasons := map[string]string{"host": "data_residency: private storage evidence", "device": "architecture: private hardware requirement"}
 	if got := PlacementAdvisories(s, reasons); len(got) != 0 {
 		t.Fatal(got)
 	}

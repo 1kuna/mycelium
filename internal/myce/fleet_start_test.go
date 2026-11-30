@@ -265,6 +265,7 @@ func TestFleetUpgradeDeferredProbeAccumulatesCapacity(t *testing.T) {
 			for _, gigabytes := range []float64{0.78, 0.06, 0.14} {
 				s := cpuSpec(1, gigabytes)
 				s.AllowedMachines = []string{m.ID}
+				s.RequirementReasons = map[string]string{"host": "architecture: exercise the selected physical test target"}
 				j := submit(t, q, s)
 				run := assignedJob(machineCheck(t, q, m, running...))
 				if run == nil || run.ID != j.ID {
@@ -320,6 +321,7 @@ func TestFleetUpgradeDeferredProbeAccumulatesCapacity(t *testing.T) {
 			}
 			s := cpuSpec(1, 0.06)
 			s.AllowedMachines = []string{m.ID}
+			s.RequirementReasons = map[string]string{"host": "architecture: exercise the selected physical test target"}
 			experiment := submit(t, q, s)
 			finish(t, q, running[1], true)
 			if got := assignedJob(machineCheck(t, q, m, running[0], running[2])); got != nil {
@@ -342,6 +344,7 @@ func TestFleetUpgradeDeferredProbeAccumulatesCapacity(t *testing.T) {
 				s = cpuSpec(1, 0.2)
 				s.Needs.MinHostMemoryGB = 0.2
 				s.Priority, s.AllowedMachines = "production", []string{m.ID}
+				s.RequirementReasons = map[string]string{"host": "architecture: exercise the selected physical test target"}
 				want = submit(t, q, s).ID
 			} else if mode == "stale proof" {
 				// Replace the small contender so this pull isolates whether
@@ -361,6 +364,7 @@ func TestFleetUpgradeDeferredProbeAccumulatesCapacity(t *testing.T) {
 				// it fits only by borrowing the room now held for the probe.
 				s = cpuSpec(1, 0.2)
 				s.AllowedMachines = []string{m.ID}
+				s.RequirementReasons = map[string]string{"host": "architecture: exercise the selected physical test target"}
 				submit(t, q, s)
 				if got := assignedJob(machineCheck(t, q, m, running[0])); got != nil {
 					t.Fatal("late proof allowed the probe or waiting experiment to start", got.ID)

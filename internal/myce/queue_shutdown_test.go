@@ -26,6 +26,7 @@ func TestQueueShutdownPreservesRunningAttempt(t *testing.T) {
 	runner, peer := machine("runner", "fake"), machine("peer", "fake")
 	s := spec("production")
 	s.AllowedMachines = []string{runner.ID}
+	s.RequirementReasons = map[string]string{"host": "architecture: exercise the selected physical test target"}
 	j := submit(t, q, s)
 	assigned := check(t, q, runner, nil).Job
 	if err := q.Started(result(assigned, true)); err != nil {

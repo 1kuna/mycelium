@@ -17,6 +17,7 @@ func TestFleetReconnectDoesNotRefreshOtherWorkers(t *testing.T) {
 			dead := machine("dead", "fake")
 			s := spec(tc.priority)
 			s.AllowedMachines = []string{dead.ID}
+			s.RequirementReasons = map[string]string{"host": "architecture: exercise the selected physical test target"}
 			j := submit(t, q, s)
 			assigned := check(t, q, dead, nil).Job
 			if err := q.Started(result(assigned, true)); err != nil {
@@ -130,6 +131,7 @@ func TestFleetReconnectBeforeTickPreservesRunningAttempt(t *testing.T) {
 	runner := machine("runner", "fake")
 	s := spec("experiment")
 	s.AllowedMachines = []string{runner.ID}
+	s.RequirementReasons = map[string]string{"host": "architecture: exercise the selected physical test target"}
 	j := submit(t, q, s)
 	assigned := check(t, q, runner, nil).Job
 	if err := q.Started(result(assigned, true)); err != nil {

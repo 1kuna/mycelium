@@ -43,7 +43,7 @@ func (q *Queue) detectRemainingHealth() {
 		// admission reports are configuration evidence, not a pressure diagnosis.
 		hostReportNeeded := m.HostMemoryBudgetGB > 0 || strings.HasPrefix(m.MemoryEnforcement, "memory ceilings enforced")
 		for _, j := range q.liveJobs() {
-			if !terminal(j.State) && !cancelled(j) && q.jobAllowsMachine(j, m.ID) && executionTargetMatches(j.Spec, m) && (j.Spec.Needs.HostMemoryGB > 0 || j.Spec.Needs.Memory == "auto") {
+			if !terminal(j.State) && !cancelled(j) && q.jobAllowsMachine(j, m.ID) && jobTargetMatches(j, m) && (j.Spec.Needs.HostMemoryGB > 0 || j.Spec.Needs.Memory == "auto") {
 				hostReportNeeded = true
 			}
 			if !terminal(j.State) && !cancelled(j) && q.jobAllowsMachine(j, m.ID) && len(j.Spec.Needs.Tools) > 0 {

@@ -161,12 +161,13 @@ func armProfileObserver(ctx context.Context, dir string, r *profileReceipt, cfg 
 }
 
 type profileNotification struct {
-	ObservationError string            `json:"observation_error,omitempty"`
-	DeliveryID       string            `json:"delivery_id"`
-	JobID            string            `json:"job_id"`
-	Key              string            `json:"key"`
-	Status           string            `json:"status"`
-	ResultReference  myce.FileManifest `json:"result_reference"`
+	ObservationError string                `json:"observation_error,omitempty"`
+	PlacementNotice  *myce.PlacementNotice `json:"placement_notice,omitempty"`
+	DeliveryID       string                `json:"delivery_id"`
+	JobID            string                `json:"job_id"`
+	Key              string                `json:"key"`
+	Status           string                `json:"status"`
+	ResultReference  myce.FileManifest     `json:"result_reference"`
 }
 
 func sameProfileArm(a, b profileReceipt) bool {
@@ -229,8 +230,68 @@ func waitProfileReceipt(ctx context.Context, dir string, timeout time.Duration) 
 }
 
 func observeProfile(ctx context.Context, c myce.Client, dir string, r profileReceipt, cfg profileObserver) error {
-	j, waitErr := c.ObserveSubmitted(ctx, &myce.Job{ID: r.JobID, State: r.Status, Spec: r.Spec})
+	j, waitErr := c.ObserveSubmitted(ctx, &myce.Job{ID: r.JobID, State: r.Status, Spec: r.Spec}, func(j *myce.Job) error {
+		return notifyObservedPlacement(ctx, c, dir, &r, cfg, j, nil)
+	})
 	return finishProfileObservationUsing(ctx, &c, dir, r, cfg, j, waitErr)
+}
+
+// The same receipt lock that protects terminal delivery protects this alert.
+// The queue claim fences duplicate receipts. A restart before the local outcome
+// is durable repeats only the same delivery ID, as for terminal notifications.
+func notifyObservedPlacement(ctx context.Context, c myce.Client, dir string, r *profileReceipt, cfg profileObserver, j *myce.Job, env []string) error {
+	if cfg.Notify == "" || j.State != "queued" || j.PlacementNotice == nil || r.PlacementDeliveryStatus != "" {
+		return nil
+	}
+	path := filepath.Join(dir, "receipt.json")
+	var saved profileReceipt
+	if err := readProfileJSON(path, &saved); err != nil {
+		return err
+	}
+	if !sameProfileArm(saved, *r) {
+		return errors.New("placement notice receipt identity changed")
+	}
+	if saved.PlacementDeliveryStatus != "" {
+		r.PlacementDeliveryStatus = saved.PlacementDeliveryStatus
+		return nil
+	}
+	deliveryCtx, cancel := context.WithTimeout(ctx, observerNotifierBudget)
+	defer cancel()
+	id := profileHash([]string{r.Nonce, j.ID, "placement_blocked"})
+	claim, err := c.ChangeCompletion(deliveryCtx, j.ID, myce.CompletionRequest{Operation: "claim_placement", DeliveryID: id})
+	if err != nil {
+		return err
+	}
+	saved.PlacementDeliveryStatus = "suppressed"
+	if claim.Allowed {
+		notification := profileNotification{JobID: j.ID, Key: r.Key, Status: "placement_blocked", DeliveryID: id, PlacementNotice: j.PlacementNotice}
+		err = invokeProfileNotifier(deliveryCtx, cfg.Notify, env, notification)
+		saved.PlacementDeliveryStatus = "delivered"
+		if err != nil {
+			saved.PlacementDeliveryStatus = "failed"
+		}
+	}
+	if saveErr := saveProfileJSON(path, saved); saveErr != nil {
+		return saveErr
+	}
+	r.PlacementDeliveryStatus = saved.PlacementDeliveryStatus
+	return err
+}
+
+func invokeProfileNotifier(ctx context.Context, name string, env []string, notification profileNotification) error {
+	if env == nil {
+		env = notifierEnvironment()
+	} else {
+		env = filterNotifierEnvironment(env)
+	}
+	if isHarnessWake(name) {
+		return deliverHarnessWake(ctx, name, env, notification)
+	}
+	b, _ := json.Marshal(notification)
+	cmd := exec.CommandContext(ctx, name)
+	cmd.Stdin = strings.NewReader(string(b))
+	cmd.Env = env
+	return cmd.Run()
 }
 
 func finishProfileObservationUsing(ctx context.Context, c *myce.Client, dir string, r profileReceipt, cfg profileObserver, j *myce.Job, waitErr error, notifyEnv ...[]string) error {
@@ -303,24 +364,15 @@ func finishProfileObservationUsing(ctx context.Context, c *myce.Client, dir stri
 		return err
 	}
 	if cfg.Notify != "" {
-		b, _ := json.Marshal(notification)
 		// Observation cancellation must still report its failure. The notifier owns
 		// delivery deadlines/retries and gets no fleet token or diagnostic text.
 		deliveryCtx, cancel := context.WithTimeout(context.Background(), observerNotifierBudget)
 		defer cancel()
-		env := notifierEnvironment()
-		if len(notifyEnv) > 0 && notifyEnv[0] != nil {
-			env = filterNotifierEnvironment(notifyEnv[0])
+		var env []string
+		if len(notifyEnv) > 0 {
+			env = notifyEnv[0]
 		}
-		var deliveryErr error
-		if isHarnessWake(cfg.Notify) {
-			deliveryErr = deliverHarnessWake(deliveryCtx, cfg.Notify, env, notification)
-		} else {
-			cmd := exec.CommandContext(deliveryCtx, cfg.Notify)
-			cmd.Stdin = strings.NewReader(string(b))
-			cmd.Env = env
-			deliveryErr = cmd.Run()
-		}
+		deliveryErr := invokeProfileNotifier(deliveryCtx, cfg.Notify, env, notification)
 		if deliveryErr == nil && completionClient != nil {
 			if _, err := completionClient.ChangeCompletion(deliveryCtx, r.JobID, myce.CompletionRequest{Operation: "delivered", DeliveryID: notification.DeliveryID}); err != nil {
 				// Keep the frozen pending payload when acknowledgement is uncertain.

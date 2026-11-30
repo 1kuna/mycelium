@@ -32,6 +32,7 @@ func TestEfficiencyRestrictionCost(t *testing.T) {
 			return err
 		}
 		s.ExcludedMachines = []string{"idle"}
+		s.RequirementReasons = map[string]string{"host": "data_residency: this worker may not read the data"}
 		waiting = &Job{ID: "waiting", Spec: s, State: "queued", Queued: c.Now()}
 		q.putJob(waiting.ID, waiting)
 		q.refreshHostMemory()

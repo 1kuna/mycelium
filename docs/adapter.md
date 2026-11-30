@@ -968,9 +968,12 @@ Completed successful terminal delivery is not sent again. Receipt snapshots
 cannot promise survival of a later observer-machine failure; this MVP has no
 queue outbox or automatic boot restart.
 
-Notifications contain only `delivery_id`, `job_id`, `key`, terminal `status`
-(or `observation_failed` plus `observation_error`), and `result_reference` (output
-names, hashes and sizes). Choose non-sensitive output names. The notifier never
+Notifications carry `delivery_id`, `job_id`, `key` and `status`. Terminal
+notifications carry `result_reference` (output names, hashes and sizes).
+`observation_failed` carries `observation_error`. A queued job can send one
+`placement_blocked` notification with `placement_notice`, which lists the
+settings, idle workers, fix and requeue command. The observer stays armed for
+completion. Choose non-sensitive output names. The notifier never
 receives the fleet token. It and its private receiver configuration stay on the
 submitting machine, outside job argv and worker
 payloads. Changing a hook while a watcher is alive does not replace that watcher;

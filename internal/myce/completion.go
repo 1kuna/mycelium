@@ -14,10 +14,11 @@ const completionCollectHeader = "X-Myce-Collect-Completion"
 // DeliveryID is frozen before invoking a receiver: interrupted delivery always
 // reuses it, including from a different local receipt or observer process.
 type CompletionState struct {
-	CollectedAt  *time.Time `json:"collected_at,omitempty"`
-	SupersededBy string     `json:"superseded_by,omitempty"`
-	DeliveryID   string     `json:"delivery_id,omitempty"`
-	DeliveredAt  *time.Time `json:"delivered_at,omitempty"`
+	CollectedAt    *time.Time `json:"collected_at,omitempty"`
+	SupersededBy   string     `json:"superseded_by,omitempty"`
+	DeliveryID     string     `json:"delivery_id,omitempty"`
+	DeliveredAt    *time.Time `json:"delivered_at,omitempty"`
+	PlacementClaim string     `json:"placement_claim,omitempty"`
 }
 
 type CompletionRequest struct {
@@ -117,6 +118,19 @@ func (q *Queue) ChangeCompletion(ctx context.Context, id string, request Complet
 				return &HTTPError{Status: 409, Code: "job_not_terminal", Message: "result is not terminal"}
 			}
 			q.collectCompletion(j)
+		case "claim_placement":
+			if request.DeliveryID == "" {
+				return &HTTPError{Status: 400, Code: "completion_invalid", Message: "delivery_id is required"}
+			}
+			if j.State == "queued" && !cancelled(j) && j.PlacementNotice != nil {
+				state := completionState(j)
+				if state.SupersededBy == "" {
+					if state.PlacementClaim == "" {
+						state.PlacementClaim = request.DeliveryID
+					}
+					out.Allowed = state.PlacementClaim == request.DeliveryID
+				}
+			}
 		case "claim", "delivered":
 			if request.DeliveryID == "" {
 				return &HTTPError{Status: 400, Code: "completion_invalid", Message: "delivery_id is required"}

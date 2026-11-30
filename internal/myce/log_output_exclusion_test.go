@@ -12,6 +12,7 @@ func TestJobMachineExclusionsPlacementAndResolve(t *testing.T) {
 	check(t, q, b, nil)
 	s := spec("experiment")
 	s.ExcludedMachines = []string{a.ID}
+	s.RequirementReasons = map[string]string{"host": "data_residency: this worker may not read the data"}
 	report, err := q.Resolve(ResolveRequest{Spec: s})
 	if err != nil {
 		t.Fatal(err)
@@ -51,6 +52,7 @@ func TestJobMachineExclusionsValidationAndReasons(t *testing.T) {
 	check(t, q, a, nil)
 	s := spec("experiment")
 	s.ExcludedMachines = []string{a.ID}
+	s.RequirementReasons = map[string]string{"host": "data_residency: this worker may not read the data"}
 	j := submit(t, q, s)
 	if got := job(t, q, j.ID); !strings.Contains(got.Reason, "excluded machines: "+a.ID) {
 		t.Fatal("missing exclusion reason", got.Reason)
@@ -93,6 +95,7 @@ func TestJobMachineExclusionsLogCapabilityReason(t *testing.T) {
 	s := spec("experiment")
 	s.Logs = "none"
 	s.ExcludedMachines = []string{a.ID}
+	s.RequirementReasons = map[string]string{"host": "data_residency: this worker may not read the data"}
 	j := &Job{Spec: s}
 	if got := q.logsWaitingReason(j); !strings.Contains(got, "logs_none") {
 		t.Fatal("excluded log-capable host masked waiting reason", got)

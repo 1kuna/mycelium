@@ -14,6 +14,7 @@ func TestCheckinWaitingOnQueueLockIsNotWorkerSilence(t *testing.T) {
 	worker, peer := machine("worker", "fake"), machine("peer", "fake")
 	s := spec("production")
 	s.AllowedMachines = []string{worker.ID}
+	s.RequirementReasons = map[string]string{"host": "architecture: exercise the selected physical test target"}
 	j := submit(t, q, s)
 	assigned := check(t, q, worker, nil).Job
 	if err := q.Started(result(assigned, true)); err != nil {
@@ -73,6 +74,7 @@ func TestCheckinCancelledWhileWaitingRetainsBoundedContact(t *testing.T) {
 	worker, peer := machine("worker", "fake"), machine("peer", "fake")
 	s := spec("production")
 	s.AllowedMachines = []string{worker.ID}
+	s.RequirementReasons = map[string]string{"host": "architecture: exercise the selected physical test target"}
 	j := submit(t, q, s)
 	assigned := check(t, q, worker, nil).Job
 	if err := q.Started(result(assigned, true)); err != nil {

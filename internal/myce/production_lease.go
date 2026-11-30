@@ -174,7 +174,7 @@ func (l ProductionLease) stageJobs() []*Job {
 	}
 	var out []*Job
 	for _, s := range stages {
-		out = append(out, &Job{Spec: Spec{Project: l.Project, Priority: "production", Needs: s.Needs, AllowedMachines: s.AllowedMachines, ExcludedMachines: s.ExcludedMachines}})
+		out = append(out, &Job{Spec: Spec{Project: l.Project, Priority: "production", Needs: s.Needs, leaseStage: true, AllowedMachines: s.AllowedMachines, ExcludedMachines: s.ExcludedMachines}})
 	}
 	return out
 }

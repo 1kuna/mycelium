@@ -207,7 +207,7 @@ func TestResolveFlagsDataLocalityPin(t *testing.T) {
 	if eligible < 0 || r.Targets[eligible].Machine != "data-host" {
 		t.Fatalf("pinned eligibility: %+v", r.Targets)
 	}
-	r, err = q.Resolve(ResolveRequest{Spec: s, RequirementReasons: map[string]string{"host": "approved parity"}})
+	r, err = q.Resolve(ResolveRequest{Spec: s, RequirementReasons: map[string]string{"host": "data_residency: the input cannot leave the pinned host"}})
 	if err != nil || resolveFinding(r, "allowed_machines") != nil {
 		t.Fatalf("authored host requirement flagged: %+v %v", r.Findings, err)
 	}

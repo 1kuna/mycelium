@@ -167,7 +167,7 @@ func (q *Queue) checkpointTargetWait(j *Job, scans ...*placementScan) *Hold {
 		return nil
 	}
 	for _, m := range q.planningMachines(scans...) {
-		if q.jobAllowsMachine(j, m.ID) && executionTargetMatches(j.Spec, m) {
+		if q.jobAllowsMachine(j, m.ID) && jobTargetMatches(j, m) {
 			if why := q.checkpointTargetRefusal(j, m); why != "" {
 				return newHold(checkpointTargetHold, why)
 			}

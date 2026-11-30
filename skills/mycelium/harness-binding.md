@@ -29,7 +29,9 @@ binding privately. Configure replay deduplication with `{{body.delivery_id}}`.
 A local notifier's `--check` validates that private binding; its normal invocation
 posts stdin JSON to it. The receiver wakes the owning task, deduplicates delivery
 IDs, re-reads authoritative job state, downloads/verifies outputs and applies the
-project's acceptance check. An `observation_failed` wake calls for observer
+project's acceptance check. On `placement_blocked`, confirm the hold with
+`myce status JOB_ID`, fix the named setting, and use the requeue line if the
+fix requires a new submission. An `observation_failed` wake calls for observer
 recovery, not a failed-job verdict. A wake is not a successful result or confirmed
 resource release. Retry after ambiguous delivery can send the same ID again;
 receivers must deduplicate. Record transport acceptance, supported durable

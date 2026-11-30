@@ -146,7 +146,7 @@ func TestCompletionCPUWaitsOnlyForFutureMeasuredRelease(t *testing.T) {
 	pinned.AllowedMachines = []string{fast.ID}
 	holder := startObservation(t, q, fast, pinned)
 	check(t, q, fast, &holder)
-	j := submit(t, q, s)
+	j := submit(t, q, pinned)
 	if got := measuredCPUPull(t, q, slow, nil); got != nil {
 		t.Fatal("slow worker took a piece that would finish sooner after the fast release", got.ID)
 	}

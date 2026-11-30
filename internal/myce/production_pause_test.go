@@ -48,6 +48,7 @@ func TestProductionPauseHostResourcesAndResume(t *testing.T) {
 			}
 			if dimension == "device" {
 				high.Needs.GPU = &GPUSelection{Devices: slices.Clone(run.AllocatedDevices)}
+				high.RequirementReasons = map[string]string{"device": "architecture: exercise the selected physical test target"}
 			}
 			// This models durable payload progress in the real checkpoint directory.
 			saved := filepath.Join(q.root, run.Checkpoint, "saved")
@@ -123,6 +124,7 @@ func TestProductionPauseFencesBackfill(t *testing.T) {
 				low = spec("experiment")
 				low.Needs.HostMemoryGB = 16
 				high.Needs.GPU = &GPUSelection{Devices: []string{"0"}}
+				high.RequirementReasons = map[string]string{"device": "architecture: exercise the selected physical test target"}
 			}
 			low.Resumable = true
 			victim := submit(t, q, low)

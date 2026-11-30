@@ -91,6 +91,7 @@ func (q *Queue) ResolveContext(ctx context.Context, req ResolveRequest) (Resolve
 		return ResolveReport{}, err
 	}
 	s := cloneJob(&Job{Spec: req.Spec}).Spec
+	s.RequirementReasons = req.RequirementReasons
 	if err := s.Validate(); err != nil {
 		return ResolveReport{}, specRejection(err)
 	}
@@ -129,6 +130,7 @@ func (q *Queue) ResolveContext(ctx context.Context, req ResolveRequest) (Resolve
 		r.Findings = append(r.Findings, ResolveFinding{Field: "excluded_machines", Side: "submitter", Problem: err.Error(), Fix: "Use current machine names and leave a machine permitted by the project policy."})
 	}
 	// Extension jobs resolve against the captured registry, as submit does.
+	authored := s
 	extensions, err := view.resolveExtensions(&s)
 	if err != nil {
 		r.Findings = append(r.Findings, ResolveFinding{Field: "extension", Side: "queue", Problem: err.Error(), Fix: "Reference exactly one registered extension (name@version or extension_digest); `myce portability --extension NAME@VERSION` shows its targets."})
@@ -178,8 +180,10 @@ func (q *Queue) ResolveContext(ctx context.Context, req ResolveRequest) (Resolve
 	}
 	j := job(s)
 	dependencyHold := view.resolvePieceDependency(j, r.ObservedAt)
+	j.PlacementIntent = submissionPlacementIntent(authored, j)
 	if targets, known := frozenCommandLockCoverage(j.Spec, recipes, sidecars); known {
-		j.PlacementIntent = &PlacementIntent{Environment: PlacementCoverage{State: commandLockTargets, Targets: targets}}
+		j.PlacementIntent.Environment.State = commandLockTargets
+		j.PlacementIntent.Environment.Targets = targets
 	}
 	if err := view.sharedInputCapacityRefusal(j); err != nil {
 		return ResolveReport{}, err
@@ -213,19 +217,27 @@ func (q *Queue) ResolveContext(ctx context.Context, req ResolveRequest) (Resolve
 			eligible++
 		}
 	}
-	if len(s.AllowedMachines) > 0 && strings.TrimSpace(req.RequirementReasons["host"]) == "" {
-		unpinned := s
-		unpinned.AllowedMachines = nil
-		candidate := job(unpinned)
-		candidate.Dependency = j.Dependency
+	if len(s.AllowedMachines) > 0 && !hardPlacementReason(s.RequirementReasons["host"]) {
+		targets := r.Targets
+		local := workerLocalPlacementPath(s) != ""
+		if local {
+			probe := *j
+			probe.Spec.AllowedMachines, probe.Spec.ExcludedMachines = nil, nil
+			targets = view.resolveTargets(&probe)
+		}
 		var extra []string
-		for _, t := range view.resolveTargets(candidate) {
-			if t.Eligible && !slices.Contains(s.AllowedMachines, t.Machine) {
+		for _, t := range targets {
+			if t.Eligible && !s.matchesHostPin(t.Machine) {
 				extra = append(extra, t.Machine)
 			}
 		}
 		if len(extra) > 0 {
-			r.Findings = append(r.Findings, ResolveFinding{Field: "allowed_machines", Side: "submitter", Problem: fmt.Sprintf("host pin limits this job to %d eligible target(s); without it %s could also run it", eligible, strings.Join(extra, ", ")), Fix: "If the pin exists only because the data is on that host, drop allowed_machines. " + StagingFix + " Keep the pin, with requirement_reasons.host, for an explicit owner restriction, specific physical hardware or qualification. The project's machine-kind production approval needs no matching job pin."})
+			extra = placementStrings(extra)
+			if local {
+				r.Findings = append(r.Findings, ResolveFinding{Field: "allowed_machines", Side: "submitter", Problem: "host pin limits a command with worker-local paths; staging would allow " + strings.Join(extra, ", "), Fix: StagingFix + " Write outputs relative to the job's working directory, then remove allowed_machines."})
+			} else {
+				r.Notes = append(r.Notes, "allowed_machines is a preference; eligible alternatives include "+strings.Join(extra, ", ")+".")
+			}
 		}
 	}
 	if eligible == 0 && len(r.Targets) > 0 {
@@ -427,9 +439,12 @@ func (q *Queue) resolveTargets(j *Job) []ResolveTarget {
 	return out
 }
 
-// systemPath covers paths every worker's OS supplies; other absolute paths
-// name one machine's filesystem.
+// systemPath covers built-in OS paths. A local install under /usr/local
+// has no such guarantee; executable availability still comes from inventory.
 func systemPath(p string) bool {
+	if strings.HasPrefix(p, "/usr/local/") {
+		return false
+	}
 	for _, prefix := range []string{"/usr/", "/bin/", "/sbin/", "/etc/", "/dev/", "/System/"} {
 		if strings.HasPrefix(p, prefix) {
 			return true
@@ -447,12 +462,8 @@ func resolvePathFindings(s Spec) []ResolveFinding {
 		if i >= len(s.Run.Command) {
 			field = fmt.Sprintf("args[%d]", i-len(s.Run.Command))
 		}
-		for _, word := range strings.Fields(arg) {
-			word = strings.Trim(word, `"'`)
-			if filepath.IsAbs(word) && !systemPath(word) {
-				out = append(out, ResolveFinding{Field: field, Side: "worker", Problem: fmt.Sprintf("absolute path %q is read on whichever worker runs the job; only hosts with the same path and bytes can run it", word), Fix: StagingFix})
-				break
-			}
+		if path := workerLocalLiteral(arg); path != "" {
+			out = append(out, ResolveFinding{Field: field, Side: "worker", Problem: fmt.Sprintf("absolute path %q is read on whichever worker runs the job; only hosts with the same path and bytes can run it", path), Fix: StagingFix})
 		}
 	}
 	if len(s.Run.Command) > 0 && s.Environment.Key() == "" && strings.HasPrefix(filepath.Base(s.Run.Command[0]), "python") {

@@ -211,3 +211,62 @@ func TestObserverDiagnosticsRetainSafeFailureAndBoundLog(t *testing.T) {
 		}
 	}
 }
+
+func TestObserverPlacementNoticeDeliveredOnceAndKeepsArm(t *testing.T) {
+	dir := t.TempDir()
+	events := filepath.Join(dir, "events")
+	hook := filepath.Join(dir, "notify")
+	if err := os.WriteFile(hook, []byte("#!/bin/sh\ncat >> "+shellArg(events)+"\nprintf '\\n' >> "+shellArg(events)+"\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	claims := make(chan myce.CompletionRequest, 3)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "POST" || r.URL.Path != "/api/jobs/job/completion" {
+			http.NotFound(w, r)
+			return
+		}
+		var request myce.CompletionRequest
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			http.Error(w, err.Error(), 400)
+			return
+		}
+		claims <- request
+		_ = json.NewEncoder(w).Encode(myce.CompletionReply{Allowed: true})
+	}))
+	defer server.Close()
+	path := filepath.Join(dir, "receipt.json")
+	r := profileReceipt{JobID: "job", Status: "queued", Nonce: "fixture", ArmNonce: "arm", Observation: "armed"}
+	if err := saveProfileJSON(path, r); err != nil {
+		t.Fatal(err)
+	}
+	cfg := profileObserver{Notify: hook}
+	j := &myce.Job{ID: r.JobID, State: "queued", PlacementNotice: &myce.PlacementNotice{
+		Settings: []string{"needs.tools"}, IdleHosts: []string{"worker"},
+		Fix: "Provide the required tool.", Requeue: "myce submit job.yaml",
+	}}
+	for range 2 {
+		if err := notifyObservedPlacement(t.Context(), myce.Client{URL: server.URL}, dir, &r, cfg, j, nil); err != nil {
+			t.Fatal(err)
+		}
+		// Observe the same state after an observer reload.
+		r = profileReceipt{}
+		if err := readProfileJSON(path, &r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if r.Observation != "armed" || r.PlacementDeliveryStatus != "delivered" || len(claims) != 1 {
+		t.Fatalf("unexpected receipt or duplicate claim: %s %s %d", r.Observation, r.PlacementDeliveryStatus, len(claims))
+	}
+	data, err := os.ReadFile(events)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var event profileNotification
+	if err := json.Unmarshal(data, &event); err != nil || event.Status != "placement_blocked" ||
+		event.PlacementNotice == nil || event.PlacementNotice.String() != j.PlacementNotice.String() {
+		t.Fatalf("expected one actionable event: %s %v", data, err)
+	}
+	if claim := <-claims; claim.Operation != "claim_placement" || claim.DeliveryID != event.DeliveryID {
+		t.Fatal("observer did not deliver the claimed identity", claim)
+	}
+}

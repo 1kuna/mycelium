@@ -55,7 +55,12 @@ models, isolation, pieces, `myce submit FILE` and Python `client.submit(spec)`.
 
 ## 2. Run anywhere
 
-A job runs on every machine its `needs`, environment and targets allow.
+Mycelium uses any worker qualified for the workload. Pin only for unavoidable
+architecture or data residency. Set `advanced.requirement_reasons.host` (or
+`target`, `platform`, `device`) to `"architecture: EXPLANATION"` or
+`"data_residency: EXPLANATION"`. Other pins prefer a worker without fencing it.
+A `placement_blocked` notice in status, wait, or your observer names the setting
+to fix and gives a requeue command.
 
 - **CPU work:** omit `targets` and keep the default `cpu` platform.
 - **Accelerators:** accept every backend the code supports

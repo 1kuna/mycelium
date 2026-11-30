@@ -1339,8 +1339,10 @@ func (q *Queue) submitContext(ctx context.Context, s Spec, committed func()) (_ 
 		if e := q.validateJobExclusions(s); e != nil {
 			return rejectFieldRule("job_placement_invalid", e)
 		}
-		if e := q.validateProjectPlacement(s.Project, s.AllowedMachines); e != nil {
-			return rejectFieldRule("job_placement_invalid", e)
+		if s.hardHostPin() {
+			if e := q.validateProjectPlacement(s.Project, s.AllowedMachines); e != nil {
+				return rejectFieldRule("job_placement_invalid", e)
+			}
 		}
 		if err := normalizeJobClass(&s); err != nil {
 			return specRejection(err)
@@ -3406,7 +3408,13 @@ func (q *Queue) workerHasOtherAttempt(machine, session, job string, attempt int)
 
 // assign persists the exact target before delivering it through either wire form.
 func (q *Queue) assign(j *Job, m *Machine, scans ...*placementScan) Job {
-	q.touchJob(j.ID)
+	_, relaxed := placementPreferences(q.touchJob(j.ID), m)
+	if !memoryHintsFit(j, m) {
+		relaxed = append(relaxed, "memory hints")
+	}
+	if !q.diskHintsFit(j, m) {
+		relaxed = append(relaxed, "disk hints")
+	}
 	values := q.placementValues(q.placementScan(scans...))
 	if j.Spec.childFanOut() {
 		placement := q.s.Jobs[j.ID].PreemptionPlacement
@@ -3531,7 +3539,7 @@ func (q *Queue) assign(j *Job, m *Machine, scans ...*placementScan) Job {
 		j.Timing = &WorkTiming{Execution: Execution{ID: j.ID, Attempt: j.Attempt}, Machine: m.ID, Session: m.Session, PlacementReason: estimate.reason()}
 	}
 	q.recordValuePlacement(j, m, values)
-	q.recordPlacementDecision(j, m)
+	q.recordPlacementDecision(j, m, relaxed)
 	entry := ledgerAttempt(j, "assigned", "scheduled")
 	entry.Placement = j.Placement
 	q.appendJobLedger(j, entry)

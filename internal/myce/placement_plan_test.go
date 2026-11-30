@@ -32,6 +32,7 @@ func TestPlacementPlanSucceededProducerRetainsDeviceSlot(t *testing.T) {
 	}
 	s := Spec{Name: "producer", Project: "test", Priority: "experiment", Extension: extensionKey(e), Workload: &Workload{InputShape: "small", Units: 1}, FanOut: &FanOut{Pieces: []FanOutPiece{{Key: "item-0"}}, MaxConcurrency: 1}, Outputs: map[string]string{"out": "results"}}
 	s.Needs.GPU = &GPUSelection{Devices: []string{"0"}}
+	s.RequirementReasons = map[string]string{"device": "architecture: exercise the selected physical test target"}
 	parent := submit(t, q, s)
 	c := spec("experiment")
 	c.Needs.MemoryGB, c.Needs.HostMemoryGB = 1, 1
@@ -60,6 +61,7 @@ func TestPlacementPlanSucceededProducerRetainsDeviceSlot(t *testing.T) {
 	}
 	finish(t, q, next, true)
 	c.Needs.GPU = &GPUSelection{Devices: []string{"0"}}
+	c.RequirementReasons = map[string]string{"device": "architecture: exercise the selected physical test target"}
 	pinned := submit(t, q, c)
 	if got := assignedJob(machineCheck(t, q, m)); got != nil {
 		t.Fatal("unreleased device admitted pinned dependent", got)
@@ -119,6 +121,7 @@ func TestPlacementPlanLostAttemptRetainsResourceClass(t *testing.T) {
 		s := spec("production")
 		s.Needs.MemoryGB, s.Needs.HostMemoryGB = 1, 1
 		s.Needs.GPU = &GPUSelection{Devices: []string{"0"}}
+		s.RequirementReasons = map[string]string{"device": "architecture: exercise the selected physical test target"}
 		gpu := submit(t, q, s)
 		next := assignedJob(machineCheck(t, q, m))
 		if next == nil || next.ID != gpu.ID || len(next.AllocatedDevices) != 1 || next.AllocatedDevices[0] != "0" {
@@ -134,6 +137,7 @@ func TestPlacementPlanLostAttemptRetainsResourceClass(t *testing.T) {
 		s := spec("experiment")
 		s.Needs.MemoryGB, s.Needs.HostMemoryGB = 1, 1
 		s.Needs.GPU = &GPUSelection{Devices: []string{"0"}}
+		s.RequirementReasons = map[string]string{"device": "architecture: exercise the selected physical test target"}
 		gpu := submit(t, q, s)
 		old := assignedJob(machineCheck(t, q, m))
 		if old == nil || old.ID != gpu.ID {

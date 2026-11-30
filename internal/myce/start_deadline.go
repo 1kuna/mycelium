@@ -109,7 +109,7 @@ func (q *Queue) startWaitingReason(j *Job, scans ...*placementScan) string {
 	}
 	machines := q.planningMachines(scans...)
 	for _, m := range machines {
-		if !q.projectAllows(j.Spec.Project, m.ID) || !j.Spec.allowsMachine(m.ID) || len(j.Spec.Needs.Platform.Required) > 0 && !slices.Contains(j.Spec.Needs.Platform.Required, m.GPU) {
+		if !q.projectAllows(j.Spec.Project, m.ID) || !j.Spec.allowsMachine(m.ID) || !jobBackendAllows(j, m.GPU) {
 			continue
 		}
 		if j.Machine != "" && j.Machine != m.ID {
@@ -117,7 +117,7 @@ func (q *Queue) startWaitingReason(j *Job, scans ...*placementScan) string {
 		}
 		// A matching platform alone does not qualify an extension or satisfy
 		// its OS/architecture target. Explain only routes dispatch can use.
-		if !executionTargetMatches(j.Spec, m) || len(extensionJobs(j, m, true)) == 0 {
+		if !jobTargetMatches(j, m) || len(extensionJobs(j, m, true)) == 0 {
 			continue
 		}
 		host := hostID(m)
@@ -344,14 +344,14 @@ func (q *Queue) startEligibleHosts(j *Job) []string {
 
 func (q *Queue) findStartEligibleHosts(j *Job) []string {
 	if model, ok := q.model(j.Spec.Needs.Model); ok && j.Spec.Needs.MemoryGB == 0 {
-		copy := cloneJob(j)
+		copy := *j
 		copy.Spec.Needs.MemoryGB = model.MemoryGB
 		copy.Spec.Needs.Platform = Platform{Required: model.Platforms}
 		j = &copy
 	}
 	var hosts []string
 	for _, m := range q.startEligibilityTargets() {
-		if !q.projectAllows(j.Spec.Project, m.ID) || !j.Spec.allowsMachine(m.ID) || len(j.Spec.Needs.Platform.Required) > 0 && !slices.Contains(j.Spec.Needs.Platform.Required, m.GPU) {
+		if !q.projectAllows(j.Spec.Project, m.ID) || !j.Spec.allowsMachine(m.ID) || !jobBackendAllows(j, m.GPU) {
 			continue
 		}
 		memory := m.TotalMemoryGB
@@ -427,7 +427,7 @@ func (q *Queue) startPlacementPolicyRejection(j *Job) string {
 		return "scarce_host_yield"
 	case j.StartedAt == nil && q.sharedHostAdmissionRefusal(j, m) != "":
 		return "shared_host_profile"
-	case !executionTargetMatches(j.Spec, m):
+	case !jobTargetMatches(j, m):
 		return "execution_target"
 	case !cpuFits(j, m):
 		return "cpu_fit"

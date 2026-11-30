@@ -67,17 +67,18 @@ type CompactHypha struct {
 	ResultPublications []ResultPublication `json:"result_publications,omitempty"`
 }
 type CompactJob struct {
-	ID            string        `json:"id"`
-	Name          string        `json:"name"`
-	Project       string        `json:"project"`
-	SubmissionKey string        `json:"submission_key,omitempty"`
-	Class         string        `json:"class,omitempty"`
-	State         string        `json:"state"`
-	Attempt       int           `json:"attempt,omitempty"`
-	Machine       string        `json:"machine,omitempty"`
-	Since         *time.Time    `json:"since,omitempty"`
-	Reason        string        `json:"reason,omitempty"`
-	Stall         *AttemptStall `json:"stall,omitempty"`
+	ID              string           `json:"id"`
+	Name            string           `json:"name"`
+	Project         string           `json:"project"`
+	SubmissionKey   string           `json:"submission_key,omitempty"`
+	Class           string           `json:"class,omitempty"`
+	State           string           `json:"state"`
+	Attempt         int              `json:"attempt,omitempty"`
+	Machine         string           `json:"machine,omitempty"`
+	Since           *time.Time       `json:"since,omitempty"`
+	Reason          string           `json:"reason,omitempty"`
+	Stall           *AttemptStall    `json:"stall,omitempty"`
+	PlacementNotice *PlacementNotice `json:"placement_notice,omitempty"`
 	// Next is the waiting or paused job's one next action, from its hold.
 	Next     string `json:"next,omitempty"`
 	Delivery string `json:"delivery,omitempty"`
@@ -211,6 +212,9 @@ func NewCompactStatus(s Snapshot) CompactStatus {
 			reason = ""
 		}
 		row := CompactJob{ID: j.ID, Name: j.Spec.Name, Project: j.Spec.Project, SubmissionKey: j.Spec.SubmissionKey, Class: j.Spec.Class, State: j.State, Attempt: j.Attempt, Machine: j.Machine, Reason: reason, Next: next, Finding: j.Finding, CommandStarted: commandStarted(j), Stall: j.Stall}
+		if j.State == "queued" {
+			row.PlacementNotice = j.PlacementNotice
+		}
 		row.Since = statusJobSince(j)
 		if d := j.Delivery; d != nil {
 			row.Delivery = strings.TrimSpace(fmt.Sprintf("attempt=%d: %s bytes=%d attempts=%d %s", d.Attempt, d.State, d.Bytes, d.Attempts, d.Cause))
@@ -305,7 +309,9 @@ func (c CompactStatus) Lines(full bool) []string {
 			line += fmt.Sprintf("; submission_key=%q", j.SubmissionKey)
 		}
 		out = append(out, line)
-		if j.Next != "" {
+		if j.PlacementNotice != nil {
+			out = append(out, "  placement notice: "+j.PlacementNotice.String())
+		} else if j.Next != "" {
 			// Never clipped: the one action for this wait.
 			out = append(out, "  next: "+j.Next)
 		}

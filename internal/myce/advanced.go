@@ -140,7 +140,7 @@ func AdvancedStatus(s *Spec) *Advanced {
 // cpuFallback reports the MY-54 opt-in for plain GPU work. Extension work runs
 // only on its declared variants; a CPU variant is how it runs on CPU.
 func (s Spec) cpuFallback() bool {
-	return s.AllowCPUFallback && !s.Needs.cpuOnly() && !s.extensionJob()
+	return s.AllowCPUFallback && !s.Needs.cpuOnly() && !s.extensionJob() && !s.hardBackendPin(s.Needs.Platform.Required)
 }
 
 // platformFits is the structural backend test for one target. GPU work never

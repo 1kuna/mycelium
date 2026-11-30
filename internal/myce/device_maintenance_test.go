@@ -136,6 +136,7 @@ func TestDeviceMaintenancePersistsByIdentityAcrossRestarts(t *testing.T) {
 	for _, id := range []string{"2", "0"} {
 		s := spec("experiment")
 		s.Needs.GPU = &GPUSelection{Devices: []string{id}}
+		s.RequirementReasons = map[string]string{"device": "architecture: exercise the selected physical test target"}
 		j := submit(t, q, s)
 		r := assignedJob(machineCheck(t, q, m))
 		if id == "2" {

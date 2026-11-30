@@ -71,6 +71,9 @@ func (q *Queue) fasterReadyTarget(j *Job, selected *candidateSet, peers []comple
 		if peer.job.ID != j.ID || peer.set == selected || lastResort != q.s.HostMaintenance[hostID(m)].LastResort || !environmentReady(peer.job, m) {
 			continue
 		}
+		if q.comparePlacementPreferences(j, m, selected.m) != 0 {
+			continue
+		}
 		if e, ok := q.estimateCompletion(peer.job, m); ok && e.group == best.group {
 			if cost := q.interruptionAdjustedSeconds(peer.job, m, e.seconds); cost < bestCost {
 				j, selected, bestCost = peer.job, peer.set, cost
@@ -175,6 +178,11 @@ func (q *Queue) fasterMeasuredLane(j *Job, m *Machine, scan *placementScan) *Mac
 	for _, fast := range scan.machines {
 		if !scan.measuredRoutes[fast][j.ID] || hostID(fast) == hostID(m) || !scan.live[fast.ID] ||
 			q.s.HostMaintenance[hostID(fast)].LastResort || !environmentReady(j, fast) {
+			continue
+		}
+		// A preferred route that can start now wins. A busy preferred route
+		// may hold back a fallback only with measured completion savings.
+		if q.comparePlacementPreferences(j, fast, m) > 0 {
 			continue
 		}
 		e, ok := q.estimateCompletion(j, fast)

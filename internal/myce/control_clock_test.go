@@ -462,6 +462,7 @@ func TestRestartGraceStatusDuringSustainedControlOccupancy(t *testing.T) {
 	}
 	s := spec("production")
 	s.AllowedMachines = []string{silent.ID}
+	s.RequirementReasons = map[string]string{"host": "architecture: exercise the selected physical test target"}
 	submit(t, q, s)
 	attempt := check(t, q, silent, nil).Job
 	if attempt == nil {

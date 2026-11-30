@@ -330,8 +330,11 @@ func runSharedProfileLoopStarted(ctx context.Context, root string, lock *os.File
 			// Observation-only expiry must settle even when queue authority is
 			// unavailable. Only a terminal notification needs a delivery claim.
 			receipt := watch.receipt
-			if previousErr == nil && previous.PendingNotification != nil {
-				receipt = previous
+			if previousErr == nil {
+				if previous.PendingNotification != nil {
+					receipt = previous
+				}
+				receipt.PlacementDeliveryStatus = previous.PlacementDeliveryStatus
 			}
 			if cfg.Notify != "" && (cause == nil || receipt.PendingNotification != nil) {
 				resolved, clientErr := runClient(cfg.Config, cfg.Joining, cfg.Queue, watch.registration.Token)
@@ -402,7 +405,24 @@ func runSharedProfileLoopStarted(ctx context.Context, root string, lock *os.File
 			return
 		}
 		for _, action := range result.finished {
-			if watches[action.entry] == action.watch {
+			if watches[action.entry] != action.watch {
+				continue
+			}
+			if j := action.job; j != nil && j.State == "queued" && j.PlacementNotice != nil {
+				watch := action.watch
+				if watch.receipt.PlacementDeliveryStatus != "" || watch.finishing {
+					continue
+				}
+				reg := watch.registration
+				c, err := runClient(reg.Observer.Config, reg.Observer.Joining, reg.Observer.Queue, reg.Token)
+				if err == nil {
+					err = notifyObservedPlacement(ctx, c, reg.Directory, &watch.receipt, reg.Observer, j, reg.NotifyEnv)
+					if c.HTTP != nil {
+						c.HTTP.CloseIdleConnections()
+					}
+				}
+				_ = diagnostics.record("placement_notice", j.ID, err, false)
+			} else {
 				finish(action.entry, action.job, action.cause)
 			}
 		}
@@ -860,7 +880,8 @@ batchLoop:
 					j, jobErr := c.GetJobForWait(one, w.receipt.JobID)
 					cancel()
 					if jobErr == nil {
-						if j.State == "succeeded" || j.State == "failed" || j.State == "cancelled" {
+						if j.State == "succeeded" || j.State == "failed" || j.State == "cancelled" ||
+							j.State == "queued" && j.PlacementNotice != nil && w.registration.Observer.Notify != "" && w.receipt.PlacementDeliveryStatus == "" {
 							finish(entry, j, nil)
 						}
 						continue
@@ -923,6 +944,9 @@ batchLoop:
 				if _, retry := readTerminal(batch[i]); retry {
 					break batchLoop
 				}
+			} else if w := watches[batch[i]]; state.State == "queued" && state.PlacementNotice != nil &&
+				w.registration.Observer.Notify != "" && w.receipt.PlacementDeliveryStatus == "" {
+				finish(batch[i], state.Job(), nil)
 			}
 		}
 	}

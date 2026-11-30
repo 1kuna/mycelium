@@ -719,6 +719,7 @@ func TestSharedQueueMemberFollowerLossPreservesAuthority(t *testing.T) {
 	checkin(leader.client, peer)
 	spec := proofSpec("lost-attempt")
 	spec.AllowedMachines = []string{failed.ID}
+	spec.RequirementReasons = map[string]string{"host": "architecture: exercise the selected physical test target"}
 	job := proofSubmit(t, leader.client, spec)
 	var assigned *Job
 	proofEventually(t, "follower's worker receives an assignment", func() bool {

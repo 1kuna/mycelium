@@ -805,20 +805,20 @@ func machineAllowed(allowed []string, machine string) bool {
 }
 
 func (s Spec) allowsMachine(machine string) bool {
-	return machineAllowed(s.AllowedMachines, machine) && !contains(s.ExcludedMachines, machine)
+	return s.matchesHostPin(machine) || !s.hardHostPin()
 }
 
 func (q *Queue) validateJobExclusions(s Spec) error {
-	if len(s.ExcludedMachines) == 0 {
+	if len(s.ExcludedMachines) == 0 || !s.hardHostPin() {
 		return nil
 	}
 	if err := q.validateMachineNames(s.ExcludedMachines); err != nil {
 		return fmt.Errorf("excluded_machines: %w", err)
 	}
 	allowed := q.s.Policies[s.Project].AllowedMachines
-	if len(allowed) > 0 {
+	if len(allowed) > 0 && s.hardHostPin() {
 		for _, name := range allowed {
-			if s.allowsMachine(name) {
+			if s.matchesHostPin(name) {
 				return nil
 			}
 		}

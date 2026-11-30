@@ -797,8 +797,10 @@ func TestExtensionQualificationMixedBacklog(t *testing.T) {
 	}
 	host, disk, device := job("host", e), job("disk", e), job("device", e)
 	host.Spec.AllowedMachines = []string{"other-worker"}
+	host.Spec.RequirementReasons = map[string]string{"host": "architecture: exercise the selected physical test target"}
 	disk.Spec.Disk = &DiskNeeds{MinScratchBytes: 1 << 30}
 	device.Spec.Needs.GPU = &GPUSelection{Devices: []string{"other-device"}}
+	device.Spec.RequirementReasons = map[string]string{"device": "architecture: exercise the selected physical test target"}
 	resume := job("resume", other)
 	resume.Spec.Resumable = true
 	useful := job("useful", other)

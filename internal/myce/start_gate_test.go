@@ -331,6 +331,7 @@ func TestProductionStartGateDetectedLoss(t *testing.T) {
 			}
 			s := spec("production")
 			s.AllowedMachines = []string{"b70", "retry"}
+			s.RequirementReasons = map[string]string{"host": "architecture: exercise the selected physical test target"}
 			j := submit(t, q, s)
 			m := machine("b70", "xpu")
 			a := check(t, q, m, nil).Job
