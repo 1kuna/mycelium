@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"slices"
 	"strconv"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -162,7 +163,14 @@ func testCustodianStarted(t *testing.T, device, kind string) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() { done <- w.runCustodian(ctx) }()
+	probeDescendants := func() (func(bool) error, error) {
+		if runtime.GOOS == "darwin" && kind == "command" {
+			// Model a supported Mac whose kernel lacks the private signal SPI.
+			return nil, syscall.ENOTSUP
+		}
+		return nil, nil
+	}
+	go func() { done <- w.runCustodian(ctx, probeDescendants) }()
 	defer func() { cancel(); <-done }()
 	g := &attemptCustodian{dir: dir, id: w.Custodian}
 	parent := Worker{hostChargesExcept: func(attemptKey) (float64, float64) { return 0, 0 }}
