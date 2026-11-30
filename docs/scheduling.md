@@ -92,7 +92,7 @@ the reading and the native startup fields only to a queue that advertises
 
 The host pressure forecast projects physical loss through the next sample and
 sustained physical loss through the stop grace. The attempt history records the
-[comparison that triggered a pool stop](reference/status-behavior.md#reading-myce-status).
+comparison that triggered a pool stop.
 
 ### Typed memory is a limit, not a reservation
 
@@ -237,7 +237,7 @@ Each entry has `production_hold` and `production_hold_scope`; a hold requires
 `production_hold_scope: device` (MY-50: no machine is reserved), and the
 removed whole-machine form is refused.
 `queue --host-config` seeds host policy once; see
-[changing host policy](reference/queue-maintenance.md#change-live-project-policy).
+[changing host policy](operations.md#project-policy).
 
 **Production approval by kind of machine (project-owned, MY-51).** Each project
 approves, for an exact work identity, the kinds of machine whose outputs it has
@@ -371,7 +371,7 @@ independently. Updates use the same policy revision CAS; caps remain hard limits
 when a project is alone. Reducing a cap withholds new admissions and does not
 stop existing work. Optional `max_retained_file_bytes` and
 `max_added_file_bytes_24h` limit a project's non-production queue file-store
-use ([file-store quotas](reference/file-store.md#per-project-file-store-quotas-464)).
+use ([file-store quotas](operations.md#project-policy)).
 
 The accounting migration is versioned and durable. Old project totals lack
 class metadata, so they are preserved once in the current catchall GPU tier.

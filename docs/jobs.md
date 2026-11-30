@@ -396,7 +396,7 @@ For CPU-only work `memory_gb` is host RAM. The stored job lowers this to zero
 GPU memory and `host_memory_gb: 4`, with explicit CPU platform. GPU work keeps
 its existing memory meanings and can add `cpu_cores`. Several worker views on
 one physical host share a single CPU/RAM ledger. R1 runs one attempt per worker.
-See [CPU capacity and allowances](reference/host-capacity.md#cpu-capacity-and-allowances-r1).
+See CPU capacity and allowances.
 
 ## Scheduling and results
 
@@ -594,7 +594,7 @@ external side effect and durable acknowledgement can require replay.
 
 `myce wait --observer-status` reads local diagnostic metadata without queue access
 or notifier execution. See [observer status](status.md#local-completion-observer-diagnostics)
-and [upgrade/recovery](reference/completion-observer.md#completion-observer-upgrade-and-recovery-next-release).
+and [upgrade/recovery](operations.md#other-recovery-procedures).
 Newer versioned clients request a cooperative handoff from supporting older
 observers at a delivery boundary, preserving all registrations and the lifetime
 lock. Legacy observers without this protocol require explicit operator recovery.
@@ -707,7 +707,7 @@ that supervisor forked and failed before reaching its first payload gate.
 An incomplete ledger cannot prove all historical execution. Native custody
 generations describe native supervisors.
 
-Ledger retention follows the [job record](retention.md#job-records) and keyed
+Ledger retention follows the job record and keyed
 replay answer. A keyed job can retain its ledger after ordinary job GET returns
 `job_expired`. An unkeyed ledger expires with its job. Unknown or expired
 ledgers return HTTP 410 `job_ledger_unavailable`. Treat incomplete coverage
@@ -787,7 +787,7 @@ FILE` for shared catalogs. `--root DIR` changes the local installation root.
 Installer defaults are `~/.local/share/mycelium/ROLE` (binary/config/state) and
 macOS `local.mycelium.ROLE` labels; these differ from the manual deploy templates.
 GPU selection can be overridden with `--gpu`. Capacity comes from hardware
-detection and live measurements. See [host capacity](reference/host-capacity.md)
+detection and live measurements. See host capacity
 for operator policy and owner reserves.
 
 `myce doctor [--config FILE]` checks GPU visibility, a writable NFS/SMB NAS mount,
@@ -880,7 +880,7 @@ permanent quarantine, this hold fails with `device_fault_recovery_timeout` one
 existing maximum start window (one hour) after queue-recorded fault loss. Earlier
 absolute `start_by` or queued-only `give_up_at` still wins. This never clears
 quarantine, charges another retry or proves old attempt release. See
-[device-fault recovery](reference/accelerator-quarantine.md#accelerator-driver-fault-quarantine).
+[device-fault recovery](operations.md#other-recovery-procedures).
 
 Job GET exposes the authored duration at `spec.start_window`, the current cutoff
 at `spec.start_by`, and the effective original length at top-level `start_window`
@@ -987,7 +987,7 @@ There is **no idle production cooldown**. Once the final production demand and
 cleanup settle, ordinary admission resumes. Displaced experiments rejoin the
 shared queue and can run on any eligible machine. Queue host maintenance and
 consumer cancellation are separate contracts, described in
-[operations](reference/queue-maintenance.md#queue-maintenance). No CPU publication/session lock
+[operations](operations.md#day-to-day-controls). No CPU publication/session lock
 is implied by a GPU production hold.
 
 The whole-machine hold (an omitted or `host` scope) was removed. `myce policy
@@ -996,7 +996,7 @@ startup file or saved queue state from the previous release that still sets it
 converts to device scope on start and logs `event=host_policy_converted`.
 
 The startup file only seeds host policy. Change a live host's scope with
-`myce policy` ([live policy](reference/queue-maintenance.md#change-live-project-policy)).
+`myce policy` ([live policy](operations.md#project-policy)).
 Restarting with the last accepted startup file keeps the live policy; a
 different startup file is still refused.
 
@@ -1151,7 +1151,7 @@ completion. Missing DRM client identity rejects the whole GPU observation, even
 when other clients are readable. Runtime debugfs reads use the worker's existing
 permissions, or an operator-configured `--gpu-telemetry-helper` supplies fresh
 GTT-manager text through the same parser. The helper is an exact executable path,
-not a job command; see [its contract](reference/host-capacity.md#optional-privileged-gpu-telemetry-source).
+not a job command; see its contract.
 Missing, unreadable, stale or malformed GTT-manager evidence keeps conservative sizing. Absolute driver allocations are
 retained independently of net host deltas, which unrelated RAM release can mask.
 Other GPU drivers, CUDA, unified memory, older/incomplete samples and transfers
@@ -1520,7 +1520,7 @@ and key bounds apply. Omit job-level `after`, result-check wrappers,
 NAS inputs or output delivery, ephemeral worker data, explicit
 checkpoint policies, multi-device requests, programs and checks. Other
 jobs can use the ordinary `after.piece` binding to consume a warm receipt.
-The [warm pieces design](design-warm-jobs.md) describes the rollout stages.
+The warm pieces design describes the rollout stages.
 
 #### Extension stages
 

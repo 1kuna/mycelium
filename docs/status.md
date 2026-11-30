@@ -255,7 +255,7 @@ with a recorded time. Admission resumes through the operation's normal resume
 action, even if the expected return time has already passed.
 
 The inventory below comes from the Go types. Behavior, freshness, redaction,
-units, compatibility and interpretation live in the [status behavior reference](reference/status-behavior.md).
+units, compatibility and interpretation live in the [status behavior reference](status.md).
 Declared fields are not a promise that every view exposes their values.
 
 Worker and compact hypha status expose `memory_containment` when reported:
@@ -655,128 +655,128 @@ The original section anchors remain here for existing links. Follow each link
 for its explanation; add field names to the types, rather than this index.
 
 <a id="reading-myce-status"></a>
-- [Reading `myce status`](reference/status-behavior.md#reading-myce-status)
+- Reading `myce status`
 
 <a id="automatic-host-health-834"></a>
-- [Automatic host health (#834)](reference/status-behavior.md#automatic-host-health-834)
+- Automatic host health (#834)
 
 <a id="retained-queue-measurement-1120"></a>
 - [Retained-queue measurement (#1120)](https://github.com/1kuna/mycelium/blob/fd74bf1b5e0c74feaabef92541a4f80e2164496d/docs/reference/status-behavior.md#retained-queue-measurement-1120)
 
 <a id="positive-execution-evidence-1008"></a>
-- [Positive execution evidence (#1008)](reference/status-behavior.md#positive-execution-evidence-1008)
+- Positive execution evidence (#1008)
 
 <a id="validation-reservation-status"></a>
-- [Validation reservation status](reference/status-behavior.md#validation-reservation-status)
+- Validation reservation status
 
 <a id="queue-host-maintenance-status"></a>
-- [Queue host maintenance status](reference/status-behavior.md#queue-host-maintenance-status)
+- Queue host maintenance status
 
 <a id="live-headroom-and-reservations"></a>
-- [Live headroom and reservations](reference/status-behavior.md#live-headroom-and-reservations)
+- Live headroom and reservations
 
 <a id="api-request-latency"></a>
-- [API request latency](reference/status-behavior.md#api-request-latency)
+- API request latency
 
 <a id="non-mycelium-ram-history"></a>
-- [Non-Mycelium RAM history](reference/status-behavior.md#non-mycelium-ram-history)
+- Non-Mycelium RAM history
 
 <a id="suggesting-a-host-allowance"></a>
-- [Suggesting a host allowance](reference/status-behavior.md#suggesting-a-host-allowance)
+- Suggesting a host allowance
 
 <a id="shared-interactive-profile"></a>
-- [Shared interactive profile](reference/status-behavior.md#shared-interactive-profile)
+- Shared interactive profile
 
 <a id="execution-elapsed-time-last-accepted-duration-and-application-progress"></a>
-- [Execution elapsed time, last accepted duration, and application progress](reference/status-behavior.md#execution-elapsed-time-last-accepted-duration-and-application-progress)
+- Execution elapsed time, last accepted duration, and application progress
 
 <a id="authored-intent-and-retained-placement"></a>
-- [Authored intent and retained placement](reference/status-behavior.md#authored-intent-and-retained-placement)
+- Authored intent and retained placement
 
 <a id="per-copy-execution-intervals"></a>
-- [Per-copy execution intervals](reference/status-behavior.md#per-copy-execution-intervals)
+- Per-copy execution intervals
 
 <a id="learned-storage-evidence"></a>
-- [Learned storage evidence](reference/status-behavior.md#learned-storage-evidence)
+- Learned storage evidence
 
 <a id="deadline-priority-guidance"></a>
-- [Deadline priority guidance](reference/status-behavior.md#deadline-priority-guidance)
+- Deadline priority guidance
 
 <a id="configured-nas-mount-availability"></a>
-- [Configured NAS mount availability](reference/status-behavior.md#configured-nas-mount-availability)
+- Configured NAS mount availability
 
 <a id="incident-health-alerts"></a>
-- [Incident health alerts](reference/status-behavior.md#incident-health-alerts)
+- [Incident health alerts](status.md)
 
 <a id="health-notifier-hook-contract"></a>
-- [Health notifier hook contract](reference/status-behavior.md#health-notifier-hook-contract)
+- Health notifier hook contract
 
 
 <a id="local-completion-observer-diagnostics"></a>
-- [Local completion observer diagnostics](reference/status-behavior.md#local-completion-observer-diagnostics)
+- Local completion observer diagnostics
 
 <a id="batched-waits-and-consumer-flood-protection"></a>
-- [Batched waits and consumer flood protection](reference/status-behavior.md#batched-waits-and-consumer-flood-protection)
+- Batched waits and consumer flood protection
 
 <a id="job-get-request-attribution"></a>
-- [Job GET request attribution](reference/status-behavior.md#job-get-request-attribution)
+- Job GET request attribution
 
 <a id="variant-eligibility-499"></a>
-- [Variant eligibility (#499)](reference/status-behavior.md#variant-eligibility-499)
+- Variant eligibility (#499)
 
 <a id="read-only-host-pin-audit-499"></a>
-- [Read-only host-pin audit (#499)](reference/status-behavior.md#read-only-host-pin-audit-499)
+- Read-only host-pin audit (#499)
 
 <a id="authored-requirement-explanations-748"></a>
-- [Authored requirement explanations (#748)](reference/status-behavior.md#authored-requirement-explanations-748)
+- Authored requirement explanations (#748)
 
 <a id="one-hold-record"></a>
-- [One hold record](reference/status-behavior.md#one-hold-record)
+- One hold record
 
 <a id="job-findings"></a>
-- [Job findings](reference/status-behavior.md#job-findings)
+- Job findings
 
 <a id="read-only-consumer-project-doctor"></a>
-- [Read-only consumer project doctor](reference/status-behavior.md#read-only-consumer-project-doctor)
+- Read-only consumer project doctor
 
 <a id="worker-cleanup-834"></a>
-- [Worker cleanup (#834)](reference/status-behavior.md#worker-cleanup-834)
+- Worker cleanup (#834)
 
 <a id="installed-executable-versus-running-image-824"></a>
-- [Installed executable versus running image (#824)](reference/status-behavior.md#installed-executable-versus-running-image-824)
+- Installed executable versus running image (#824)
 
 <a id="adaptive-fair-share-history-813"></a>
-- [Adaptive fair-share history (#813)](reference/status-behavior.md#adaptive-fair-share-history-813)
+- Adaptive fair-share history (#813)
 
 <a id="learned-native-cpu-memory-growth"></a>
-- [Learned native CPU memory growth](reference/status-behavior.md#learned-native-cpu-memory-growth)
+- Learned native CPU memory growth
 
 <a id="queue-efficiency-857"></a>
-- [Queue efficiency (#857)](reference/status-behavior.md#queue-efficiency-857)
+- Queue efficiency (#857)
 
 <a id="adaptive-evidence-budgets-811"></a>
-- [Adaptive evidence budgets (#811)](reference/status-behavior.md#adaptive-evidence-budgets-811)
+- Adaptive evidence budgets (#811)
 
 <a id="launch-capacity-waits-1011"></a>
-- [Launch capacity waits (#1011)](reference/status-behavior.md#launch-capacity-waits-1011)
+- Launch capacity waits (#1011)
 
 <a id="committed-job-reads-under-queue-load-1052"></a>
-- [Committed job reads under queue load (#1052)](reference/status-behavior.md#committed-job-reads-under-queue-load-1052)
+- Committed job reads under queue load (#1052)
 
 <a id="retained-production-admission-waits-868"></a>
-- [Retained production admission waits (#868)](reference/status-behavior.md#retained-production-admission-waits-868)
+- Retained production admission waits (#868)
 
 <a id="actual-all-tier-admission-decisions-1158"></a>
-- [Actual all-tier admission decisions (#1158)](reference/status-behavior.md#actual-all-tier-admission-decisions-1158)
+- Actual all-tier admission decisions (#1158)
 
 <a id="accelerator-placement-history-1210"></a>
-- [Accelerator placement history (#1210)](reference/status-behavior.md#accelerator-placement-history-1210)
+- Accelerator placement history (#1210)
 
 <a id="fault-evidence"></a>
-- [Fault evidence](reference/status-behavior.md#fault-evidence)
+- Fault evidence
 
 <a id="shared-owner-yield-and-measured-cpu-389"></a>
-- [Shared owner yield and measured CPU (#389)](reference/status-behavior.md#shared-owner-yield-and-measured-cpu-389)
+- Shared owner yield and measured CPU (#389)
 
 ## File-store capacity refusals
 

@@ -2,7 +2,7 @@
 
 This is the approved design. It says what Mycelium does. [Decisions](DECISIONS.md)
 holds the maintainer's rulings by MY number. How each behaviour is carried out
-lives in the guides and [reference pages](reference/README.md) linked from each
+lives in the guides and the [operations runbook](operations.md) linked from each
 section, and in the code and tests. Laptop tests establish behaviour; native
 qualification and deployment need their own evidence (MY-10).
 
@@ -99,9 +99,6 @@ qualified extension. Start with [START-HERE](START-HERE.md); the
   callers cancel the parent once.
 - Nothing promises exactly-once external effects.
 
-Wire contract, retention table and schemas:
-[submission identity and cancellation](reference/submission-and-cancellation.md).
-
 ## How the queue decides
 
 When a worker asks for work, the queue considers only jobs that fit that
@@ -181,8 +178,7 @@ process group is frozen at once and the owner gets the machine back. If the owne
 steps away within their usual pause the job simply continues. If they stay, a
 saving job thaws at background priority, saves and moves; a job that can't save
 stays frozen until the owner leaves. When macOS announces sleep, the job resumes
-elsewhere from its last accepted save straight away. Details:
-[personal and shared hosts](reference/shared-and-polite-hosts.md#personal-machines).
+elsewhere from its last accepted save straight away.
 
 ## Machines joining, leaving and loss
 
@@ -190,7 +186,7 @@ elsewhere from its last accepted save straight away. Details:
 new machine installs a verified worker and waits until the fleet sees it (MY-08).
 A battery or laptop chassis makes it a personal machine automatically, and a
 personal machine joins without a NAS, using the queue's verified file transport. See
-[onboarding](reference/onboarding.md).
+[onboarding](operations.md#4-add-each-other-machine).
 
 **Lending.** A personal machine lends while its owner is away, it is on external
 power and it is cool; a plugged-in lending Mac stays awake (MY-65). While lending
@@ -257,8 +253,7 @@ approval is needed to run what a host can run (MY-44).
   [memory v2](design-memory-v2.md); fields: [memory reference](scheduling.md#unified-host-ram-admission-and-pressure).
 - **CPU** (MY-61). A job is charged the cores it actually uses, learned from
   comparable clean runs; with no history it is charged what it declared.
-  CPU-only jobs run on GPU-less Linux and macOS workers. See
-  [host capacity](reference/host-capacity.md).
+  CPU-only jobs run on GPU-less Linux and macOS workers.
 - **Disk** (MY-58). Every fleet machine keeps about 40 GiB free; workers trim
   their own rebuildable caches to hold it.
 - **Ruled exceptions.** The agents' workstation keeps its small slice (MY-45,
@@ -271,7 +266,7 @@ A shared host such as the agents' workstation lends a small measured slice for
 light CPU work, including tests and CI (MY-62), at background priority and only
 when ordinary hosts can't take the work. Its owner outranks every tier: measured
 memory pressure or scheduling latency moves its jobs off through the move path.
-Setup and limits: [personal and shared hosts](reference/shared-and-polite-hosts.md#shared-interactive-hosts).
+Setup and limits: [personal and shared hosts](operations.md#shared-interactive-hosts).
 
 ## Native job isolation
 <a id="amendment-minimum-native-job-isolation-177-219-248"></a>
@@ -366,7 +361,7 @@ and [status](status.md).
   A job can opt into `advanced: {worker_data: ephemeral}` to have its worker-local
   copies removed as soon as results are accepted.
 
-See [files](files.md) and [retention](retention.md).
+See [files](files.md).
 
 ## Pieces and dependencies
 
@@ -397,7 +392,7 @@ local cache, and unload after their idle interval. Jobs can call them through
 the queue's OpenAI-compatible endpoint; long-lived servers and shared server
 entries are supported. Streaming calls interrupted by preemption return a typed
 error and are never replayed. See [services](services.md) and
-[models](reference/models.md).
+[models](services.md).
 
 ## Host maintenance
 
@@ -407,8 +402,8 @@ survives restart and rejoin and blocks new placement across the host. Drain
 lets started work finish; `disable --stop` also stops it through the move path.
 Worker binary upgrades never need either (MY-55). `status --wait` succeeds only when fresh worker
 reports show no known work or cleanup left. See the
-[runbook](reference/queue-maintenance.md#queue-maintenance) and
-[queue maintenance reference](reference/queue-maintenance.md#host-maintenance-contract).
+[runbook](operations.md#day-to-day-controls) and
+[queue maintenance reference](operations.md#hosts-and-devices).
 
 ## Upgrades and state formats
 
@@ -436,7 +431,7 @@ each waiting job waits. Default output stays small; heavy history is shown on
 request (MY-43). Agents wait on many jobs with one batched call. The queue
 derives health alerts from check-ins, maintenance and attempt outcomes and can
 deliver them to a local hook, never with the fleet token. See [status](status.md)
-and the [health contract](reference/status-behavior.md#incident-health-alerts).
+and the [health contract](status.md).
 
 ## Testing
 

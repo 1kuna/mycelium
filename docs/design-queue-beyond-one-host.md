@@ -75,7 +75,7 @@ which the server may preserve for reconnect. A client timeout leaves
 ownership uncertain. A file lock has no way to reject the old owner's
 local SQLite writes or API replies. [SMB incident](https://github.com/1kuna/mycelium/issues/2058) ·
 [Same-day stall](https://github.com/1kuna/mycelium/issues/2058#issuecomment-7170699337) ·
-[Linux CIFS recovery](reference/nas-mounts.md#linux-cifs-boot-recovery) ·
+[Linux CIFS recovery](operations.md#nas-mounts) ·
 [SMB locking](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-smb2/6178b960-48b6-4999-b589-669f88e9017d) ·
 [SMB reconnect](https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-smb2/eb5bfe99-47fe-4e87-8e87-08a084dcefb6)
 
