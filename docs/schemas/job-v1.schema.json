@@ -3809,6 +3809,10 @@
           "type": "number",
           "x-contract": "diagnostic"
         },
+        "checkpoint_migration": {
+          "type": "boolean",
+          "x-contract": "diagnostic"
+        },
         "checkpoint_mirrors": {
           "additionalProperties": {
             "$ref": "#/$defs/CheckpointMirror"
@@ -4105,6 +4109,10 @@
           "$ref": "#/$defs/JobLedgerInfo",
           "description": "Retained ledger summary: complete is historical coverage, high_water is the last durable sequence. GET /api/jobs/ID/ledger enumerates immutable entries to a fixed high_water. Older incomplete history is explicit; no diagnostic cap applies.",
           "x-contract": "stable"
+        },
+        "legacy_checkpoint_layout": {
+          "type": "string",
+          "x-contract": "diagnostic"
         },
         "liveness": {
           "$ref": "#/$defs/AttemptLiveness",

@@ -18,18 +18,18 @@ func checkpointResumeRequested(j *Job) bool {
 	return j.PauseRevision > 0 || len(j.FileCheckpoints) > 0 || j.CheckpointTarget != nil
 }
 
-func storedLegacyGeneration(layout string, n int64) int64 {
-	if layout == implicitCheckpointLayout && n >= 0 && n < math.MaxInt64 {
-		return n + 1 // Reserve generation 1 for an unsequenced legacy save.
-	}
-	return n
-}
-
 func preservesLegacyCheckpoint(j *Job, old *FileCheckpoint, save FileCheckpoint) bool {
 	if old == nil {
 		return !belowCheckpointFloor(j, save.Generation)
 	}
-	if save.Generation != storedLegacyGeneration(checkpointAppLayout(*j), old.Generation) || len(save.Files) != len(old.Files)+1 {
+	if save.Generation != max(1, old.Generation) {
+		return false
+	}
+	return sameLegacyPayload(*old, save)
+}
+
+func sameLegacyPayload(old, save FileCheckpoint) bool {
+	if len(save.Files) != len(old.Files)+1 {
 		return false
 	}
 	prefix := filepath.Join(generationDirectory(save.Generation), legacyCheckpointFiles)
@@ -196,8 +196,7 @@ func (w Worker) prepareMigratedCheckpoint(ctx context.Context, old, local Job, s
 		return &CheckpointFloorMissing{Required: checkpointResumeFloor(&old), Observed: save.Generation}
 	}
 	if captured != "" {
-		save.Generation = storedLegacyGeneration(checkpointAppLayout(old), save.Generation)
-		if err := stageConvertedGeneration(ctx, stage, captured, save); err != nil {
+		if err := stageConvertedGeneration(ctx, stage, captured, save, max(1, save.Generation)); err != nil {
 			return err
 		}
 		if err := RemoveOwnedTree(filepath.Join(stage, "source")); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -258,9 +257,14 @@ func walkLegacyCheckpoint(root string, jobRoot bool, visit func(string, os.DirEn
 
 func (w Worker) publishCompatibleCheckpoint(ctx context.Context, j Job) (int64, error) {
 	root, view := attemptCheckpoint(j), checkpointAppDirectory(j)
-	current, err := readFileGeneration(root)
+	marker, err := readTimedFileGeneration(root)
 	if err != nil {
 		return 0, err
+	}
+	current := marker.Checkpoint.FileCheckpoint
+	previousLegacy := current.Generation
+	if marker.Checkpoint.LegacyGeneration != nil {
+		previousLegacy = *marker.Checkpoint.LegacyGeneration
 	}
 	var newest int64
 	if j.LegacyCheckpointLayout == "local_first" {
@@ -271,16 +275,21 @@ func (w Worker) publishCompatibleCheckpoint(ctx context.Context, j Job) (int64, 
 	if err != nil {
 		return 0, err
 	}
-	if storedLegacyGeneration(j.LegacyCheckpointLayout, newest) > current.Generation {
+	if newest > previousLegacy || newest == 0 && previousLegacy == 0 {
 		captured, save, err := w.captureLegacyCheckpoint(ctx, view, root, j.LegacyCheckpointLayout, false)
 		if err != nil {
 			return 0, err
 		}
 		if captured != "" {
 			defer RemoveOwnedTree(captured)
-			save.Generation = storedLegacyGeneration(j.LegacyCheckpointLayout, save.Generation)
-			if err := stageConvertedGeneration(ctx, root, captured, save); err != nil {
-				return 0, err
+			if save.Generation >= previousLegacy && !sameLegacyPayload(save, current) {
+				if current.Generation == math.MaxInt64 {
+					return 0, errInvalidCheckpointGeneration
+				}
+				next := max(1, save.Generation, current.Generation+1)
+				if err := stageConvertedGeneration(ctx, root, captured, save, next); err != nil {
+					return 0, err
+				}
 			}
 		}
 	}
@@ -299,8 +308,8 @@ func (w Worker) publishCompatibleCheckpoint(ctx context.Context, j Job) (int64, 
 
 // The legacy working files stay unchanged below the normal generation
 // directory. The manifest records the digest of each byte-for-byte copy.
-func stageConvertedGeneration(ctx context.Context, dir, captured string, save FileCheckpoint) error {
-	generation := generationDirectory(save.Generation)
+func stageConvertedGeneration(ctx context.Context, dir, captured string, save FileCheckpoint, n int64) error {
+	generation := generationDirectory(n)
 	parent := filepath.Join(dir, generation)
 	destination := filepath.Join(parent, legacyCheckpointFiles)
 	if err := os.MkdirAll(parent, 0700); err != nil {
@@ -326,7 +335,8 @@ func stageConvertedGeneration(ctx context.Context, dir, captured string, save Fi
 		files[filepath.Join(generation, legacyCheckpointFiles, name)] = ref
 	}
 	marker := timedFileGeneration{Protocol: localFilesProtocol}
-	marker.Checkpoint.FileCheckpoint = FileCheckpoint{Generation: save.Generation, Files: files}
+	marker.Checkpoint.FileCheckpoint = FileCheckpoint{Generation: n, Files: files}
+	marker.Checkpoint.LegacyGeneration = &save.Generation
 	if err := syncModelDirectoryContext(ctx, parent); err != nil {
 		return err
 	}

@@ -34,7 +34,8 @@ type timedFileGeneration struct {
 	Protocol   string `json:"protocol"`
 	Checkpoint struct {
 		FileCheckpoint
-		SaveSeconds float64 `json:"save_seconds"`
+		SaveSeconds      float64 `json:"save_seconds"`
+		LegacyGeneration *int64  `json:"legacy_generation,omitempty"`
 	} `json:"myce_checkpoint"`
 }
 
@@ -62,14 +63,21 @@ func decodeTimedFileGeneration(data []byte) (timedFileGeneration, error) {
 }
 
 func readFileGeneration(root string) (FileCheckpoint, error) {
+	marker, err := readTimedFileGeneration(root)
+	return marker.Checkpoint.FileCheckpoint, err
+}
+
+func readTimedFileGeneration(root string) (timedFileGeneration, error) {
 	data, err := readLocalGeneration(root, generationMarker, generationManifestLimit)
 	if os.IsNotExist(err) {
-		return FileCheckpoint{Generation: -1}, nil
+		var marker timedFileGeneration
+		marker.Checkpoint.Generation = -1
+		return marker, nil
 	}
 	if err != nil {
-		return FileCheckpoint{}, err
+		return timedFileGeneration{}, err
 	}
-	return decodeFileGeneration(data)
+	return decodeTimedFileGeneration(data)
 }
 
 func verifyFileGenerationStore(store *FileStore, expected FileCheckpoint) (float64, error) {
