@@ -144,10 +144,12 @@ func TestKindApprovalAdmitsEveryHostOfThatKind(t *testing.T) {
 	// Keep production off the comparison's own host, so it must run on a
 	// second host of the kind or on the other kind.
 	production.ExcludedMachines = []string{reference.ID}
+	production.RequirementReasons = map[string]string{"host": "architecture: exercise a separate physical test target"}
 	// Only the other kind may take this one, so its wait names the refusal.
 	pinned := placementSpec(false)
 	pinned.Priority = "production"
 	pinned.AllowedMachines = []string{otherKind.ID}
+	pinned.RequirementReasons = map[string]string{"host": "architecture: evaluate this physical test target"}
 	queued := submit(t, q, production)
 	refused := submit(t, q, pinned)
 	if assigned := check(t, q, otherKind, nil).Job; assigned != nil {

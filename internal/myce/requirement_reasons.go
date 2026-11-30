@@ -20,7 +20,7 @@ func (r RequirementReasonStatus) Summary() string {
 
 func requirementConstraint(key string) string {
 	switch key {
-	case "host", "device", "backend:cpu", "backend:cuda", "backend:xpu", "backend:metal", "backend:fake",
+	case "host", "device", "target", "platform", "backend:cpu", "backend:cuda", "backend:xpu", "backend:metal", "backend:fake",
 		"min_host_memory_gb", "min_device_memory_gb", "min_cpu_cores", "min_scratch_bytes":
 		return key
 	default:
@@ -54,6 +54,9 @@ func requirementReasonStatus(j *Job) []RequirementReasonStatus {
 	var required []string
 	if len(j.Spec.AllowedMachines) > 0 || len(j.Spec.ExcludedMachines) > 0 {
 		required = append(required, "host")
+	}
+	if len(j.Spec.Targets) > 0 {
+		required = append(required, "target")
 	}
 	if j.PlacementIntent != nil {
 		if j.PlacementIntent.DeviceConstraint == "selector" {

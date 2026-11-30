@@ -361,6 +361,7 @@ func TestSubmitVerificationCancellationAndRecheck(t *testing.T) {
 			q, _ := fixture(t)
 			s := submitVerificationInput(t, q)
 			s.AllowedMachines = []string{"target"}
+			s.RequirementReasons = map[string]string{"host": "architecture: exercise the selected physical test target"}
 			s.Run.Env = map[string]string{"VALUE": "original"}
 			original := cloneJob(&Job{Spec: s}).Spec
 			m := machine("target", "fake")

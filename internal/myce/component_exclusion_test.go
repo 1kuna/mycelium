@@ -88,6 +88,7 @@ func exclusionSpec(host, device string) Spec {
 	s.Needs.HostMemoryGB = 1
 	s.AllowedMachines = []string{host}
 	s.Needs.GPU = &GPUSelection{Devices: []string{device}}
+	s.RequirementReasons = map[string]string{"host": "architecture: exercise the selected physical test target", "device": "architecture: exercise the selected physical test target"}
 	return s
 }
 
@@ -178,6 +179,7 @@ func TestComponentExclusionSelectors(t *testing.T) {
 			}
 			cpu := cpuSpec(1, 1)
 			cpu.AllowedMachines = []string{m.ID}
+			cpu.RequirementReasons = map[string]string{"host": "architecture: exercise the selected physical test target"}
 			cj := submit(t, q, cpu)
 			cr := assignedJob(machineCheck(t, q, m))
 			if tc.cpuBlocked {

@@ -707,7 +707,8 @@ targets: [{os: linux}]
 
 Without the declaration, an OS-only target receives: “declare portable: true if
 this runs on any arch, or name the arch”. For an architecture-specific program,
-state the requirement, for example `targets: [{os: linux, arch: arm64}]`.
+state the target and reason, for example `targets: [{os: linux, arch: arm64}]`
+with `requirement_reasons.target: "architecture: the binary is built for arm64"`.
 
 Matching hosts still pass all resource, environment and qualification checks;
 MY-18 chooses the least valuable fit among them. The declaration does not create
@@ -722,36 +723,45 @@ architecture exclusions and does not move the job in response to that error.
 
 Use targets whose tools and outputs you have verified. `portable-tools` stands
 for a registered catalog recipe covering those targets; native entries may use
-their existing bundled per-variant environments. A single-platform lock requires
-a platform restriction until another recipe is proven, not a particular host.
-Use a multi-platform lock where possible and separate recipes where packages
+their existing bundled per-variant environments. A single-platform lock already
+limits eligibility. Add a qualified recipe to widen coverage. Use a
+multi-platform lock where possible and separate recipes where packages
 differ. Cached packages alone prove neither command binding nor qualification;
 custom-command reuse remains [#380](https://github.com/1kuna/mycelium/issues/380).
 
-Host/device pins are exceptions for specific hardware, approved production
-parity, or hardware qualification. Record an adapter exception alongside the pin:
+Use hard pins only for an unavoidable architecture constraint or data
+residency. Mark the selector using a category followed by the concrete reason:
 
 ```yaml
 requirement_reasons:
-  host: Approved production output parity currently covers this host only.
-  device: This diagnostic qualifies the selected physical accelerator.
+  host: "data_residency: the input must stay on the named machine"
+  device: "architecture: this diagnostic checks the selected physical accelerator"
+  target: "architecture: the published binary requires this OS and architecture"
 ```
 
-Declare only the reasons that apply. These are authored explanations, not proof
-of parity or additional placement authority. A backend reason such as
-`backend:cuda` explains a backend limit; it does not explain a particular host or
-device. Keep the supporting evidence in the project's own records. Free-form
-reason text is omitted from advice output.
+Use `platform` or `backend:BACKEND` for a backend reason. In profiles and
+adapters, put these keys under `advanced.requirement_reasons`. Reason prose
+stays in the frozen submission and is omitted from observation output.
 
-`myce run` for adapters/profiles and `myce submit` print a non-blocking advisory
-for pins without a declared matching reason. Plain profiles and job YAML also accept
-`requirement_reasons`; submission retains the map with the job and private receipt.
-Status/job GET show sanitized constraint, authored/missing state and source field,
-while omitting raw text. Keep intentional exception evidence in authored metadata. `myce portability --adapter …` uses the same
-advice in its notes. This identifies an unexplained restriction, not a proven
-unnecessary pin; it changes no intent, target, qualification or production rule.
-Full live-coverage warnings at registration remain
-[#326](https://github.com/1kuna/mycelium/issues/326).
+Unreasoned host and device pins are preferences, including in queued jobs
+accepted before this change. When a pinned command explicitly uses worker-local
+absolute paths, Mycelium keeps it on the declared workers and explains how to
+stage the files for other workers. It uses a preferred route that can start now. For measured CPU work, it can wait for a busy preferred route when its
+observed release and completion would beat the idle route. Without evidence
+that waiting pays off, it uses available qualified capacity. It can widen a
+target to a qualified extension variant, or use a portable CPU payload on a
+matching OS or a target covered by the frozen member locks. Accelerator
+implementation, tools, environment, isolation and production parity still
+have to qualify.
+
+If a consumer setting still blocks otherwise idle workers, `myce status`,
+`myce wait` and the configured observer surface a `placement_blocked` notice
+with the setting, idle workers, remedy and requeue command. The observer
+delivers one notice for the job and stays armed for completion. For a file
+submission, set `MYCE_JOB_FILE` to the corrected job file. For profiles or
+adapters, use the original profile or adapter and entry, and repeat any input
+flags and payload arguments. Automatic hint or preference relaxation is
+recorded in the assignment reason.
 
 Use the job's placement rationale when reporting “Mycelium placed it on X because
 Y”. `machine` and `allocated_devices` are assignment results.
@@ -809,7 +819,7 @@ A missing variant is a portability gap, not a hard software requirement. Optiona
 
 ```yaml
 requirement_reasons:
-  backend:cuda: This dependency requires the CUDA runtime.
+  backend:cuda: "architecture: this dependency requires the CUDA runtime"
 ```
 
 This is explanatory metadata, not a new placement constraint. It does not widen

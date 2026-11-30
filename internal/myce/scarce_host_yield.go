@@ -135,7 +135,7 @@ func (q *Queue) scarceDemandHost(j *Job) (string, string) {
 			continue
 		}
 		copy := *j
-		if strings.TrimSpace(reasons["host"]) == "" {
+		if !hardPlacementReason(reasons["host"]) && !copy.Spec.hardHostPin() {
 			copy.Spec.AllowedMachines = nil
 			copy.Spec.ExcludedMachines = nil
 		}
@@ -146,7 +146,7 @@ func (q *Queue) scarceDemandHost(j *Job) (string, string) {
 		// Start from only hardware/resource constraints. Copying the full job
 		// and removing known software fields lets future protocol/recipe fields
 		// accidentally turn a mixed-version rollout into hardware uniqueness.
-		physical := Job{Spec: Spec{Needs: copy.Spec.Needs, AllowedMachines: copy.Spec.AllowedMachines, ExcludedMachines: copy.Spec.ExcludedMachines}}
+		physical := Job{Spec: Spec{Needs: copy.Spec.Needs, RequirementReasons: reasons, AllowedMachines: copy.Spec.AllowedMachines, ExcludedMachines: copy.Spec.ExcludedMachines}}
 		physical.Spec.Needs.Tools = nil // Missing software is not a hardware exclusion.
 		physical.Spec.Needs.Network = false
 		if n := &physical.Spec.Needs; n.Memory == "auto" {

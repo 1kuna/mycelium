@@ -615,7 +615,8 @@ func efficiencyHostIdentity(machines []*Machine) string {
 // are author intent; this report neither changes them nor asserts output parity.
 func (q *Queue) strandedDemand(j *Job) []StrandedDemand {
 	var rows []StrandedDemand
-	if len(j.Spec.AllowedMachines)+len(j.Spec.ExcludedMachines)+len(j.Spec.Targets)+len(q.s.Policies[j.Spec.Project].AllowedMachines) == 0 {
+	if !(j.Spec.hardHostPin() && len(j.Spec.AllowedMachines)+len(j.Spec.ExcludedMachines) > 0) &&
+		len(j.Spec.Targets)+len(q.s.Policies[j.Spec.Project].AllowedMachines) == 0 {
 		return rows // Nothing authored can be relaxed to reveal stranded room.
 	}
 	// Called on a detached maintenance observation. Replace only this map;
@@ -644,10 +645,10 @@ func (q *Queue) strandedDemand(j *Job) []StrandedDemand {
 			continue
 		}
 		fields := []string{}
-		if !machineAllowed(j.Spec.AllowedMachines, m.ID) {
+		if j.Spec.hardHostPin() && !machineAllowed(j.Spec.AllowedMachines, m.ID) {
 			fields = append(fields, "allowed_machines")
 		}
-		if contains(j.Spec.ExcludedMachines, m.ID) {
+		if j.Spec.hardHostPin() && contains(j.Spec.ExcludedMachines, m.ID) {
 			fields = append(fields, "excluded_machines")
 		}
 		if !machineAllowed(policies[j.Spec.Project].AllowedMachines, m.ID) {
@@ -655,7 +656,7 @@ func (q *Queue) strandedDemand(j *Job) []StrandedDemand {
 		}
 		targetProbe := *j
 		targetProbe.Spec.Targets = nil
-		if !executionTargetMatches(j.Spec, m) && executionTargetMatches(targetProbe.Spec, m) {
+		if !jobTargetMatches(j, m) && jobTargetMatches(&targetProbe, m) {
 			fields = append(fields, "targets")
 		}
 		if len(fields) == 0 {
@@ -685,6 +686,7 @@ func (q *Queue) batchSlotFreeForEfficiency(j *Job, m *Machine) bool {
 // Exact-job fences protect categories; monotonic captures protect publication.
 // Ordinary heartbeats must not starve diagnostics by invalidating the whole fleet.
 type efficiencyBlockerObservation struct {
+	Notice   *PlacementNotice
 	Category string
 	Stranded bool
 	Attempt  int
@@ -740,7 +742,11 @@ func (q *Queue) prepareEfficiencyDiagnostics(ctx context.Context) (*efficiencyDi
 					}
 				}
 			}
-			d.blockers[j.ID] = efficiencyBlockerObservation{Category: hold.efficiencyCategory(), Stranded: len(stranded) > 0, Attempt: j.Attempt, Session: j.Session, Queued: j.Queued}
+			blocker := efficiencyBlockerObservation{Category: hold.efficiencyCategory(), Stranded: len(stranded) > 0, Attempt: j.Attempt, Session: j.Session, Queued: j.Queued}
+			if canHavePlacementNotice(j) && hold.Kind != "waiting_for_worker" {
+				blocker.Notice = v.placementNotice(j, scan)
+			}
+			d.blockers[j.ID] = blocker
 			if j.Efficiency != nil {
 				j.Efficiency.advance(v.clock.Now())
 				j.Efficiency.Blocker, j.Efficiency.Stranded = d.blockers[j.ID].Category, len(stranded) > 0
@@ -775,12 +781,18 @@ func (q *Queue) applyEfficiencyDiagnostics(d *efficiencyDiagnostics) {
 		return
 	}
 	for id, blocker := range d.blockers {
-		if j := q.s.Jobs[id]; j != nil && j.State == "queued" && j.Attempt == blocker.Attempt && j.Session == blocker.Session && j.Queued.Equal(blocker.Queued) && j.Efficiency != nil {
-			if j.Efficiency.Blocker != blocker.Category || j.Efficiency.Stranded != blocker.Stranded {
-				q.touchJob(j.ID)
-				j.Efficiency.advance(q.clock.Now())
-				j.Efficiency.Blocker, j.Efficiency.Stranded = blocker.Category, blocker.Stranded
-			}
+		j := q.s.Jobs[id]
+		if j == nil || j.State != "queued" || cancelled(j) || j.Attempt != blocker.Attempt ||
+			j.Session != blocker.Session || !j.Queued.Equal(blocker.Queued) {
+			continue
+		}
+		if blocker.Notice != nil && j.PlacementNotice == nil {
+			q.touchJob(id).PlacementNotice = blocker.Notice
+		}
+		if j.Efficiency != nil && (j.Efficiency.Blocker != blocker.Category || j.Efficiency.Stranded != blocker.Stranded) {
+			q.touchJob(id)
+			j.Efficiency.advance(q.clock.Now())
+			j.Efficiency.Blocker, j.Efficiency.Stranded = blocker.Category, blocker.Stranded
 		}
 	}
 	q.s.EfficiencyAt = d.report.At

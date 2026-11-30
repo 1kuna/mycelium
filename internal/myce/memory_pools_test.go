@@ -144,6 +144,7 @@ func TestMemoryPoolColdDiscreteCardAndSharedRAM(t *testing.T) {
 		s.Name, s.Needs.MemoryGB, s.Needs.Memory = name, 0, "auto"
 		s.Needs.Platform = Platform{Required: []string{"fake"}}
 		s.Needs.GPU = &GPUSelection{Devices: []string{id}}
+		s.RequirementReasons = map[string]string{"device": "architecture: exercise the selected physical test target"}
 		return s
 	}
 	s := cold("holder", "0")

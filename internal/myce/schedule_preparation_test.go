@@ -31,6 +31,7 @@ func TestStartedPreparationKeepsExactWorkerSlot(t *testing.T) {
 	need := spec("experiment")
 	need.Needs.HostMemoryGB = 1
 	need.Needs.GPU = &GPUSelection{Devices: []string{"1"}}
+	need.RequirementReasons = map[string]string{"device": "architecture: exercise the selected physical test target"}
 	need.Environment.Name = "tools"
 	requester := submit(t, q, need)
 	offer := machineCheck(t, q, m).EnvironmentPlan

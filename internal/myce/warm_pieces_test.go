@@ -489,6 +489,7 @@ func TestWarmPiecesSameTierBoundaryYield(t *testing.T) {
 	competing := cpuSpec(2, 1)
 	competing.Project = "another-project"
 	competing.AllowedMachines = []string{m.ID}
+	competing.RequirementReasons = map[string]string{"host": "architecture: exercise the selected physical test target"}
 	waiting := submit(t, q, competing)
 	clock.Advance(time.Second)
 	boundary := warmRequest(run, "next", nil)
@@ -527,6 +528,7 @@ func TestWarmPiecesBoundaryYieldsSharedRAMAcrossCards(t *testing.T) {
 	s.Needs.MinHostMemoryGB = 24
 	s.Needs.GPU = &GPUSelection{Devices: []string{"0"}}
 	s.AllowedMachines = []string{m.ID}
+	s.RequirementReasons = map[string]string{"host": "architecture: exercise the selected physical test target", "device": "architecture: exercise the selected physical test target"}
 	j := submit(t, q, s)
 	run := warmStart(t, q, m, j.ID)
 	if !slices.Equal(run.AllocatedDevices, []string{"0"}) {
@@ -538,6 +540,7 @@ func TestWarmPiecesBoundaryYieldsSharedRAMAcrossCards(t *testing.T) {
 	peer.Needs.MinHostMemoryGB = 16
 	peer.Needs.GPU = &GPUSelection{Devices: []string{"1"}}
 	peer.AllowedMachines = []string{m.ID}
+	peer.RequirementReasons = map[string]string{"host": "architecture: exercise the selected physical test target", "device": "architecture: exercise the selected physical test target"}
 	waiting := submit(t, q, peer)
 	clock.Advance(time.Second)
 	warmSuccess(t, q, run, a)
@@ -762,6 +765,7 @@ func TestWarmPiecesSameTierContentionAmortizesLoads(t *testing.T) {
 	check(t, q, m, nil)
 	s.Needs = ResourceNeeds{CPUCores: 2, HostMemoryGB: 1}
 	s.AllowedMachines = []string{m.ID}
+	s.RequirementReasons = map[string]string{"host": "architecture: exercise the selected physical test target"}
 	s.FanOut = &FanOut{}
 	for _, key := range []string{"1", "2", "3", "4", "5", "6"} {
 		s.FanOut.Pieces = append(s.FanOut.Pieces, FanOutPiece{Key: key})

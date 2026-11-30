@@ -336,7 +336,7 @@ func sharedInputCandidates(j *Job, m *Machine) []*Job {
 	var out []*Job
 	for _, candidate := range extensionJobs(j, m, false) {
 		s := candidate.Spec
-		if !executionTargetMatches(s, m) || !deviceAllowed(candidate, m) {
+		if !jobTargetMatches(candidate, m) || !deviceAllowed(candidate, m) {
 			continue
 		}
 		if !s.Needs.cpuOnly() && (m.GPU == "cpu" || len(s.Needs.Platform.Required) > 0 && !slices.Contains(s.Needs.Platform.Required, m.GPU)) {

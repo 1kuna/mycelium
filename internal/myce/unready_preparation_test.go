@@ -134,6 +134,7 @@ func TestBlockedPreparationDemandDoesNotWithholdReadyCPU(t *testing.T) {
 			lowSpec := cpuSpec(2, 1)
 			lowSpec.Resumable = true
 			lowSpec.AllowedMachines = []string{m.ID}
+			lowSpec.RequirementReasons = map[string]string{"host": "architecture: exercise the selected physical test target"}
 			low := submit(t, q, lowSpec)
 			run := check(t, q, m, nil).Job
 			if run == nil || run.ID != low.ID {
@@ -144,6 +145,7 @@ func TestBlockedPreparationDemandDoesNotWithholdReadyCPU(t *testing.T) {
 			due := clock.Now().Add(time.Hour)
 			highSpec.Project, highSpec.Priority, highSpec.Deadline = "urgent", "deadline", &due
 			highSpec.Environment.Name, highSpec.AllowedMachines = "tools", []string{m.ID}
+			highSpec.RequirementReasons = map[string]string{"host": "architecture: exercise the selected physical test target"}
 			high := submit(t, q, highSpec)
 			if stop := job(t, q, low.ID); stop.State != "stopping" || priorityStop(stop) == nil {
 				t.Fatal("higher tier did not request release", stop.State)

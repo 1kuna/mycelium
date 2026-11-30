@@ -191,7 +191,7 @@ func (q *Queue) targetWait(j *Job, scans ...*placementScan) *Hold {
 	}
 	slices.Sort(reasons)
 	reason := strings.Join(slices.Compact(reasons), "; ")
-	if len(j.Spec.AllowedMachines) > 0 {
+	if j.Spec.hardHostPin() && len(j.Spec.AllowedMachines) > 0 {
 		// Preserve authored placement context when a pinned host's temporary
 		// blocker is more specific than the ordinary allowed-machine wait.
 		reason = "waiting for allowed machines: " + strings.Join(j.Spec.AllowedMachines, ", ") + "; " + reason

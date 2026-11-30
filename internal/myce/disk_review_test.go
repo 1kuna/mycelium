@@ -102,6 +102,7 @@ func TestDiskHeadroomReconnectRecoversRunningCopy(t *testing.T) {
 	s := spec("experiment")
 	s.Disk = &DiskNeeds{OutputBytes: 60 << 30}
 	s.Needs.GPU = &GPUSelection{Devices: []string{"0"}}
+	s.RequirementReasons = map[string]string{"device": "architecture: exercise the selected physical test target"}
 	submit(t, q, s)
 	a := assignedJob(machineCheck(t, q, m))
 	if a == nil {

@@ -145,6 +145,7 @@ func (e Environment) Key() string {
 }
 
 type Spec struct {
+	leaseStage bool          // Internal placement policy used when projecting an explicit production lease.
 	WarmPieces string        `json:"warm_pieces,omitempty" yaml:"-"`
 	Resident   *retiredField `json:"resident,omitempty" yaml:"resident,omitempty"`
 	// Supersedes explicitly replaces this same-project job for completion delivery.
@@ -153,7 +154,7 @@ type Spec struct {
 	// Diagnostic only: assigned by readers, excluded from submission identity.
 	AuthoringOrigin string `json:"authoring_origin,omitempty" yaml:"-"`
 	WallTime        string `json:"wall_time,omitempty" yaml:"wall_time,omitempty"`
-	// Authored explanations are frozen intent, never placement authority.
+	// Typed placement reasons keep the corresponding authored selector strict.
 	RequirementReasons map[string]string `json:"requirement_reasons,omitempty" yaml:"requirement_reasons,omitempty"`
 
 	QualityTolerance  map[string]float64     `json:"quality_tolerance,omitempty" yaml:"quality_tolerance,omitempty"`
@@ -267,7 +268,7 @@ func (s Spec) Validate() error {
 			return reject("job_placement_invalid", errors.New("excluded_machines requires nonempty machine names without surrounding whitespace"))
 		}
 	}
-	if len(s.AllowedMachines) > 0 {
+	if s.hardHostPin() && len(s.AllowedMachines) > 0 {
 		remaining := false
 		for _, name := range s.AllowedMachines {
 			remaining = remaining || !contains(s.ExcludedMachines, name)
@@ -361,6 +362,9 @@ func (s Spec) Validate() error {
 		return reject("job_files_invalid", err)
 	}
 	if s.extensionJob() {
+		if err := s.Needs.Platform.validate(true); err != nil {
+			return err
+		}
 		return rejectIf("job_program_invalid", validateExtensionJob(s))
 	}
 	if s.Kind == "" && !s.ephemeral() && (len(s.Inputs)+len(s.Args) > 0 || (len(s.Outputs) > 0 && len(s.Files) == 0 && !sharedReaders(s) && s.After == nil && s.OutputDelivery == "" && s.StorageProtocol == "" && !s.warmPieces()) || s.SizeHint.MemoryGB != 0 || s.SizeHint.HostMemoryGB != 0) {
@@ -374,24 +378,8 @@ func (s Spec) Validate() error {
 	if !validMemoryValue(s.Needs.HostMemoryGB) {
 		return reject("job_memory_invalid", errors.New("needs.host_memory_gb must be finite and nonnegative"))
 	}
-	p := s.Needs.Platform
-	modes := 0
-	if len(p.Required) > 0 {
-		modes++
-	}
-	if len(p.Preferred) > 0 {
-		modes++
-	}
-	if p.Any {
-		modes++
-	}
-	if modes != 1 {
-		return reject("job_platform_invalid", errors.New("needs.platform must specify exactly one of required, preferred or any"))
-	}
-	for _, v := range append(slices.Clone(p.Required), p.Preferred...) {
-		if !validGPU(v) {
-			return reject("job_platform_invalid", fmt.Errorf("unknown GPU platform %q", v))
-		}
+	if err := s.Needs.Platform.validate(false); err != nil {
+		return err
 	}
 	if s.Environment.Name != "" && s.Environment.LockFile != "" {
 		return reject("job_environment_invalid", errors.New("environment must name an environment or a lock_file, not both"))
@@ -415,6 +403,31 @@ func (s Spec) Validate() error {
 	}
 	return nil
 }
+
+// A registered extension owns its resource vector. Its caller may omit
+// platform, or supply a placement preference among implemented variants.
+func (p Platform) validate(optional bool) error {
+	modes := 0
+	if len(p.Required) > 0 {
+		modes++
+	}
+	if len(p.Preferred) > 0 {
+		modes++
+	}
+	if p.Any {
+		modes++
+	}
+	if modes != 1 && !(optional && modes == 0) {
+		return reject("job_platform_invalid", errors.New("needs.platform must specify exactly one of required, preferred or any"))
+	}
+	for _, v := range append(slices.Clone(p.Required), p.Preferred...) {
+		if !validGPU(v) {
+			return reject("job_platform_invalid", fmt.Errorf("unknown GPU platform %q", v))
+		}
+	}
+	return nil
+}
+
 func legacyRank(p string) int {
 	switch p {
 	case "production":
@@ -549,6 +562,7 @@ type Job struct {
 	VariantEligibility  []VariantEligibility `json:"variant_eligibility,omitempty"`
 	VariantAdvice       []string             `json:"variant_advice,omitempty"`
 	Placement           *PlacementDecision   `json:"placement,omitempty"`
+	PlacementNotice     *PlacementNotice     `json:"placement_notice,omitempty"`
 	Runtime             *JobRuntime          `json:"runtime,omitempty"`
 	ApplicationProgress *ApplicationProgress `json:"application_progress,omitempty"`
 	Liveness            *AttemptLiveness     `json:"liveness,omitempty"`

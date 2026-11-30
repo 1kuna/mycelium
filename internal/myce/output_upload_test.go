@@ -62,15 +62,15 @@ func TestOutputUploadWaitsForMeasuredQueueService(t *testing.T) {
 	entered := make(chan struct{})
 	continueAccounting := make(chan struct{})
 	var blockOnce sync.Once
-	original := q.files.recordUpload
-	q.files.recordUpload = func(hash, purpose string, created bool, contexts ...context.Context) error {
-		if hash == ref.SHA256 && !created {
+	original := q.files.publishUpload
+	q.files.publishUpload = func(ctx context.Context, hash, purpose string) error {
+		if hash == ref.SHA256 {
 			blockOnce.Do(func() {
 				close(entered)
 				<-continueAccounting
 			})
 		}
-		return original(hash, purpose, created, contexts...)
+		return original(ctx, hash, purpose)
 	}
 	type uploadEnd struct {
 		err     error

@@ -191,7 +191,7 @@ func (q *Queue) deviceFaultRetryWaitingReason(j *Job, scans ...*placementScan) s
 	}
 	blocked := false
 	for _, m := range q.planningMachines(scans...) {
-		if !q.jobAllowsMachine(j, m.ID) || !executionTargetMatches(j.Spec, m) || !deviceAllowed(j, m) || m.GPU == "cpu" || m.MemoryError != "" || m.Gone || len(j.Spec.Needs.Platform.Required) > 0 && !slices.Contains(j.Spec.Needs.Platform.Required, m.GPU) {
+		if !q.jobAllowsMachine(j, m.ID) || !jobTargetMatches(j, m) || !deviceAllowed(j, m) || m.GPU == "cpu" || m.MemoryError != "" || m.Gone || !jobBackendAllows(j, m.GPU) {
 			continue
 		}
 		capacity := q.qualificationCapacity(m)

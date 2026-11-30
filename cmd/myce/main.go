@@ -1591,6 +1591,9 @@ func printStatusDetail(s myce.Snapshot, full, detail bool) {
 		}
 		fmt.Println()
 		fmt.Printf("  authoring origin: %s\n", j.Spec.Origin())
+		if j.State == "queued" && j.PlacementNotice != nil {
+			fmt.Println("  placement notice: " + j.PlacementNotice.String())
+		}
 		if !detail {
 			continue
 		}

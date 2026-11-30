@@ -695,7 +695,7 @@ func (q *Queue) buildsAhead(j *Job, m *Machine) bool {
 			return false
 		}
 	}
-	return executionTargetMatches(j.Spec, m) && q.fitsWithoutHostMemory(j, m, m.TotalMemoryGB) && deviceAllowed(j, m) &&
+	return jobTargetMatches(j, m) && q.fitsWithoutHostMemory(j, m, m.TotalMemoryGB) && deviceAllowed(j, m) &&
 		q.reservationAllows(j, m) && q.structuralDemandPolicy(j, m) && q.productionAdmissionHold(j, m) == nil
 }
 

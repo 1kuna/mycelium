@@ -23,6 +23,7 @@ func TestPlacementStatusAuthoredAndScheduler(t *testing.T) {
 			s.Run.Workdir = "/private/source"
 			if pinned {
 				s.AllowedMachines = []string{m.ID}
+				s.RequirementReasons = map[string]string{"host": "architecture: test requires this hardware"}
 			}
 			submitted := submit(t, q, s)
 			assigned := check(t, q, m, nil).Job
@@ -197,12 +198,12 @@ func TestPlacementStatusSelectedRecipeConstraint(t *testing.T) {
 	pinned := Extension{Digest: "pinned", Variants: []ExtensionVariant{{Target: selectedTarget, Needs: ResourceNeeds{GPU: &GPUSelection{Devices: []string{"0"}}}}}}
 	j := &Job{ID: "job", Attempt: 1, Extensions: []Extension{plain, pinned}, Extension: &ExtensionSelection{Digest: plain.Digest}}
 	j.PlacementIntent = submissionPlacementIntent(Spec{Extension: "sample@1"}, j)
-	q.recordPlacementDecision(j, &target)
+	q.recordPlacementDecision(j, &target, nil)
 	if j.Placement.DeviceChoice != "scheduler" {
 		t.Fatal("unselected recipe counted as an authored restriction", j.Placement)
 	}
 	j.Extension = &ExtensionSelection{Digest: pinned.Digest}
-	q.recordPlacementDecision(j, &target)
+	q.recordPlacementDecision(j, &target, nil)
 	if j.Placement.DeviceChoice != "authored_recipe_selector" || !slices.Contains(j.Placement.LimitedBy, "authored_recipe_device") {
 		t.Fatal(j.Placement)
 	}

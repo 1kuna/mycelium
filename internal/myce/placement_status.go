@@ -3,6 +3,7 @@ package myce
 import (
 	"slices"
 	"sort"
+	"strings"
 	"time"
 )
 
@@ -144,7 +145,7 @@ func submissionPlacementIntent(s Spec, j *Job) *PlacementIntent {
 	return p
 }
 
-func (q *Queue) recordPlacementDecision(j *Job, m *Machine) {
+func (q *Queue) recordPlacementDecision(j *Job, m *Machine, relaxed []string) {
 	if j != nil && q.s.Jobs[j.ID] == j {
 		q.touchJob(j.ID)
 	}
@@ -155,14 +156,21 @@ func (q *Queue) recordPlacementDecision(j *Job, m *Machine) {
 		hostChoice, deviceChoice = "scheduler", "scheduler"
 		if intent.HostConstraint != "none" {
 			hostChoice = "scheduler_with_authored_constraint"
-			if intent.HostConstraint == "pin" {
+			if !j.Spec.hardHostPin() {
+				hostChoice = "scheduler_with_authored_preference"
+			} else if intent.HostConstraint == "pin" {
 				hostChoice = "authored_pin"
 			}
-			limited = append(limited, "authored_host")
+			if j.Spec.hardHostPin() {
+				limited = append(limited, "authored_host")
+			}
 		}
 		if intent.DeviceConstraint != "none" {
-			deviceChoice = "authored_selector"
-			limited = append(limited, "authored_device")
+			deviceChoice = "scheduler_with_authored_preference"
+			if hardDevicePin(j.Spec) {
+				deviceChoice = "authored_selector"
+				limited = append(limited, "authored_device")
+			}
 		}
 		if j.Extension != nil {
 			for _, e := range j.Extensions {
@@ -177,7 +185,8 @@ func (q *Queue) recordPlacementDecision(j *Job, m *Machine) {
 				}
 			}
 		}
-		if len(intent.Targets) > 0 || len(intent.RequiredBackends) > 0 {
+		if len(intent.Targets) > 0 && !slices.Contains(relaxed, "targets") ||
+			len(intent.RequiredBackends) > 0 && !slices.Contains(relaxed, "needs.platform") {
 			limited = append(limited, "authored_platform")
 		}
 		if intent.Environment.State != "not_required" {
@@ -193,6 +202,11 @@ func (q *Queue) recordPlacementDecision(j *Job, m *Machine) {
 	reason := "normal admission"
 	if j.Timing != nil && j.Timing.PlacementReason != "" {
 		reason = j.Timing.PlacementReason
+	}
+	if len(relaxed) > 0 {
+		note := "used available capacity outside placement preferences: " + strings.Join(relaxed, ", ")
+		reason = note + "; " + reason
+		j.Timing.PlacementReason = reason
 	}
 	devices := slices.Clone(j.AllocatedDevices)
 	if len(devices) == 0 && m.GPU != "cpu" && m.Device != "" {

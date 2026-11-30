@@ -148,9 +148,9 @@ func (q *Queue) statusEligibility(j *Job) {
 	if terminal(j.State) {
 		return
 	}
-	allowed := j.Spec.AllowedMachines
-	if len(allowed) == 0 {
-		allowed = q.s.Policies[j.Spec.Project].AllowedMachines
+	allowed := q.s.Policies[j.Spec.Project].AllowedMachines
+	if j.Spec.hardHostPin() && len(j.Spec.AllowedMachines) > 0 {
+		allowed = j.Spec.AllowedMachines
 	}
 	// This marker is open-ended eligibility for maintenance gates, not proof
 	// that each machine passes every authored constraint. Exclusions must not

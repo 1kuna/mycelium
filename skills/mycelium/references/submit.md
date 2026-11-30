@@ -43,6 +43,13 @@ use. A first run uses the host's measured room and available evidence. Status
 shows the charge and its basis. Use `myce status JOB_ID --json` for comparable
 CPU demand, memory estimates and the scratch charge.
 
+Host, device, target and backend selectors can express a preference. For a
+genuine pin use `advanced.requirement_reasons` with `host`, `device`, `target`
+or `platform` and a value of `"architecture: EXPLANATION"` or
+`"data_residency: EXPLANATION"`. Other workers still need a compatible payload,
+tools and environment. If correcting a blocking setting requires a new job,
+the existing observer and `myce status JOB_ID` show the fix and requeue command.
+
 Set a hard minimum only when the job genuinely requires the capacity. Record
 the reason beside the spec in `advanced.requirement_reasons`.
 

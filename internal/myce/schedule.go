@@ -30,7 +30,7 @@ func (q *Queue) fitsResources(j *Job, m *Machine, memory float64) bool {
 // Memory sizing changes only the memory vector/envelope. These structural
 // eligibility predicates are identical before and after it.
 func memorySizingTargetFits(j *Job, m *Machine) bool {
-	return executionTargetMatches(j.Spec, m) && deviceAllowed(j, m) &&
+	return jobTargetMatches(j, m) && deviceAllowed(j, m) &&
 		j.Spec.platformFits(m.GPU)
 }
 
@@ -48,7 +48,7 @@ func (q *Queue) fitsResourcesChecked(j *Job, m *Machine, memory float64, report 
 func fitsTargetResourcesChecked(j *Job, m *Machine, memory float64, report *targetFit) bool {
 	return report.check(toolsFit(j, m), "tools") &&
 		report.check(groupFits(j, m), "card group") &&
-		report.check(executionTargetMatches(j.Spec, m), "target") &&
+		report.check(jobTargetMatches(j, m), "target") &&
 		report.check(nativeNetworkFits(j, m), "native network isolation") &&
 		report.check(j.MemoryEnvelope == nil || j.MemoryEnvelope.Refusal == "", "memory envelope") &&
 		report.check(!pooledMemory(j) || !memoryPools(j).capacityWait(), "memory_capacity") &&
@@ -66,8 +66,8 @@ func fitsTargetResourcesChecked(j *Job, m *Machine, memory float64, report *targ
 		report.check(!m.Gone, "gone") && report.check(!m.Leaving, "leaving") &&
 		report.check(!needsNASCheckpoint(j) || !m.CheckpointUnavailable, "checkpoint") &&
 		report.check(memory >= j.Spec.Needs.MemoryGB, "GPU memory") &&
-		report.check(machineAllowed(j.Spec.AllowedMachines, m.ID), "allow-list") &&
-		report.check(!contains(j.Spec.ExcludedMachines, m.ID), "excluded_machines") &&
+		report.check(machineAllowed(j.Spec.AllowedMachines, m.ID) || !j.Spec.hardHostPin(), "allow-list") &&
+		report.check(!contains(j.Spec.ExcludedMachines, m.ID) || !j.Spec.hardHostPin(), "excluded_machines") &&
 		report.check(j.Spec.platformFits(m.GPU), "platform") &&
 		report.check(environmentCanRun(j, m), "environment")
 }
@@ -210,11 +210,13 @@ func (q *Queue) waitingHold(j *Job, machines map[string]*Machine, jobs map[strin
 	if len(j.Spec.Needs.Platform.Required) > 0 {
 		needs = append(needs, "needs "+strings.Join(j.Spec.Needs.Platform.Required, " or "))
 	}
-	if len(j.Spec.ExcludedMachines) > 0 {
-		needs = append(needs, "excluded machines: "+strings.Join(j.Spec.ExcludedMachines, ", "))
-	}
-	if len(j.Spec.AllowedMachines) > 0 {
-		needs = append(needs, "allowed machines: "+strings.Join(j.Spec.AllowedMachines, ", "))
+	if j.Spec.hardHostPin() {
+		if len(j.Spec.ExcludedMachines) > 0 {
+			needs = append(needs, "excluded machines: "+strings.Join(j.Spec.ExcludedMachines, ", "))
+		}
+		if len(j.Spec.AllowedMachines) > 0 {
+			needs = append(needs, "allowed machines: "+strings.Join(j.Spec.AllowedMachines, ", "))
+		}
 	}
 	if j.Spec.Environment.Key() != "" {
 		if len(j.EnvironmentRecipes) == 0 {
@@ -323,10 +325,10 @@ func (q *Queue) noFitDetail(j *Job, idle bool, scans ...*placementScan) string {
 	}
 	// Authored placement limits stay named: they are often why nothing fits.
 	limits := ""
-	if len(j.Spec.ExcludedMachines) > 0 {
+	if j.Spec.hardHostPin() && len(j.Spec.ExcludedMachines) > 0 {
 		limits += "; excluded machines: " + strings.Join(j.Spec.ExcludedMachines, ", ")
 	}
-	if len(j.Spec.AllowedMachines) > 0 {
+	if j.Spec.hardHostPin() && len(j.Spec.AllowedMachines) > 0 {
 		limits += "; allowed machines: " + strings.Join(j.Spec.AllowedMachines, ", ")
 	}
 	if j.Spec.Needs.cpuOnly() {

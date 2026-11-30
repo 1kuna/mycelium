@@ -95,6 +95,7 @@ func TestRestartGraceRecordsUnreportedStartedAttempts(t *testing.T) {
 	s := spec("production")
 	s.Resumable = false
 	s.AllowedMachines = []string{worker.ID}
+	s.RequirementReasons = map[string]string{"host": "architecture: exercise the selected physical test target"}
 	var attempts []*Job
 	for range 2 {
 		j := submit(t, q, s)

@@ -22,6 +22,7 @@ func adaptiveLossFixture(t *testing.T, priority string) (*Queue, *fakeClock, Mac
 	worker, peer := machine("worker", "fake"), machine("peer", "fake")
 	s := spec(priority)
 	s.AllowedMachines = []string{worker.ID}
+	s.RequirementReasons = map[string]string{"host": "architecture: exercise the selected physical test target"}
 	submit(t, q, s)
 	job := check(t, q, worker, nil).Job
 	if job == nil {
@@ -462,6 +463,7 @@ func TestRestartGraceStatusDuringSustainedControlOccupancy(t *testing.T) {
 	}
 	s := spec("production")
 	s.AllowedMachines = []string{silent.ID}
+	s.RequirementReasons = map[string]string{"host": "architecture: exercise the selected physical test target"}
 	submit(t, q, s)
 	attempt := check(t, q, silent, nil).Job
 	if attempt == nil {

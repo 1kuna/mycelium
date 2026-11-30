@@ -681,6 +681,7 @@ func TestDeviceCapacityHoldUsesAdvertisedCapacity(t *testing.T) {
 			s := spec("experiment")
 			s.Resumable = false
 			s.AllowedMachines = []string{m.ID}
+			s.RequirementReasons = map[string]string{"host": "architecture: exercise the selected physical test target"}
 			var running *Job
 			if tc.holder {
 				holder := submit(t, q, s)

@@ -406,6 +406,9 @@ func (q *Queue) projectionTargetBetter(j, peer *Job, a, b *Machine, scan *placem
 	}
 	if immediate && environmentReady(j, a) && environmentReady(peer, b) &&
 		q.s.HostMaintenance[hostID(a)].LastResort == q.s.HostMaintenance[hostID(b)].LastResort {
+		if preference := q.comparePlacementPreferences(j, a, b); preference != 0 {
+			return preference < 0
+		}
 		af, bf := q.resourceHintsFit(j, a), q.resourceHintsFit(peer, b)
 		if af != bf {
 			return af

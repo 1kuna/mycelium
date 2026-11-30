@@ -282,7 +282,7 @@ func (q *Queue) environmentFailureWaitingReason(j *Job, machines map[string]*Mac
 	retryReason := ""
 	for _, id := range sortedPortabilityKeys(machines) {
 		m := machines[id]
-		if !q.placementAllowed(j, m) || !executionTargetMatches(j.Spec, m) || !environmentCanRun(j, m) || j.Spec.Needs.cpuOnly() != (m.GPU == "cpu") {
+		if !q.placementAllowed(j, m) || !jobTargetMatches(j, m) || !environmentCanRun(j, m) || j.Spec.Needs.cpuOnly() != (m.GPU == "cpu") {
 			continue
 		}
 		if !q.inventoryFresh(q.s.Machines[m.ID]) {

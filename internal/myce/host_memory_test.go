@@ -61,6 +61,7 @@ func TestHostMemoryProductionReclaimsOtherCard(t *testing.T) {
 	s := spec("experiment")
 	s.Needs.MinHostMemoryGB = 10
 	s.AllowedMachines = []string{a.ID}
+	s.RequirementReasons = map[string]string{"host": "architecture: exercise the selected physical test target"}
 	submit(t, q, s)
 	running := check(t, q, a, nil).Job
 	s.Priority = "production"
@@ -271,6 +272,7 @@ func TestHostMemoryLossRetainsReservationUntilExactRelease(t *testing.T) {
 	s := spec("experiment")
 	s.Needs.MinHostMemoryGB = 10
 	s.AllowedMachines = []string{"a"}
+	s.RequirementReasons = map[string]string{"host": "architecture: exercise the selected physical test target"}
 	submit(t, q, s)
 	running := check(t, q, a, nil).Job
 	s.AllowedMachines = []string{"b"}

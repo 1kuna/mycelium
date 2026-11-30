@@ -201,6 +201,7 @@ func TestProductionAdmissionNoDemandOrUnknownEstimate(t *testing.T) {
 				if mode == "restricted-destination" {
 					c = p
 					c.AllowedMachines = []string{source.ID}
+					c.RequirementReasons = map[string]string{"host": "architecture: exercise the selected physical test target"}
 				}
 				c.After = &PieceDependency{Job: parent.ID, Outputs: map[string]string{"input": "item-0/out"}}
 				submit(t, q, c)
@@ -337,6 +338,7 @@ func TestProductionAdmissionPreparationPreemptionUsesMeasuredBackoff(t *testing.
 				}
 				c := cpuSpec(1, 1)
 				c.Project, c.Priority, c.AllowedMachines = x.Project, "production", []string{target.ID}
+				c.RequirementReasons = map[string]string{"host": "architecture: exercise the selected physical test target"}
 				prod := submit(t, q, c)
 				if stopped := q.s.PreparationPlans[old.Attempt]; stopped.PriorityStop == nil {
 					t.Fatal("production did not preempt preparation", stopped)

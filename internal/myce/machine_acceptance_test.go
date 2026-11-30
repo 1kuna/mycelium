@@ -18,6 +18,7 @@ func m3Spec(priority, device string, memory, ram float64) Spec {
 	s.Needs.MemoryGB, s.Needs.HostMemoryGB = memory, ram
 	if device != "" {
 		s.Needs.GPU = &GPUSelection{Devices: []string{device}}
+		s.RequirementReasons = map[string]string{"device": "architecture: exercise the selected physical test device"}
 	}
 	return s
 }
@@ -345,7 +346,7 @@ func TestM3SharedLossRecoversEveryRetainedDevice(t *testing.T) {
 func TestM3ExtensionDeviceIntersection(t *testing.T) {
 	e := compositionExtension(t, false)
 	e.Variants[0].Needs.GPU = &GPUSelection{Devices: []string{"0", "1"}}
-	j := &Job{State: "queued", Extensions: []Extension{e}, Spec: Spec{Extension: extensionKey(e), Needs: ResourceNeeds{GPU: &GPUSelection{Devices: []string{"1", "2"}}}}}
+	j := &Job{State: "queued", Extensions: []Extension{e}, Spec: Spec{Extension: extensionKey(e), Needs: ResourceNeeds{GPU: &GPUSelection{Devices: []string{"1", "2"}}}, RequirementReasons: map[string]string{"device": "architecture: exercise the selected physical test devices"}}}
 	m := m3Machine()
 	m.CapabilityProfile.OS, m.CapabilityProfile.Arch = e.Variants[0].Target.OS, e.Variants[0].Target.Arch
 	for _, id := range []string{"0", "1", "2"} {

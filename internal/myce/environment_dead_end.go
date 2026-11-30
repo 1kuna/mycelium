@@ -9,7 +9,7 @@ func (q *Queue) environmentDeadEnd(j *Job) string {
 		return ""
 	}
 	for _, id := range j.Spec.AllowedMachines {
-		if q.s.Machines[id] == nil {
+		if j.Spec.hardHostPin() && q.s.Machines[id] == nil {
 			return ""
 		}
 	}
@@ -32,7 +32,7 @@ func (q *Queue) environmentDeadEnd(j *Job) string {
 					// Only the native check may use unqualified frozen files.
 					probe.Spec.ExtensionCheck = &ExtensionCheckRequest{Work: j.Spec.workType()}
 				}
-				if !executionTargetMatches(probe.Spec, m) || !probe.Spec.platformFits(m.GPU) || !deviceAllowed(&probe, m) || probe.Spec.Needs.cpuOnly() != (m.GPU == "cpu") {
+				if !jobTargetMatches(&probe, m) || !probe.Spec.platformFits(m.GPU) || !deviceAllowed(&probe, m) || probe.Spec.Needs.cpuOnly() != (m.GPU == "cpu") {
 					continue
 				}
 				compatible = true

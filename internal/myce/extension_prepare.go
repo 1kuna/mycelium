@@ -54,7 +54,7 @@ func (q *Queue) extensionPreparationPlan(m *Machine) []EnvironmentRecipe {
 	var selected *Job
 	var extension *Extension
 	for _, j := range q.liveJobs() {
-		if j.State != "queued" || !j.Spec.extensionJob() || !q.structuralDemandPolicy(j, m) || !q.reservationAllows(j, m) || !deviceAllowed(j, m) || q.diskHeadroomReason(j, m) != "" {
+		if j.State != "queued" || !j.Spec.extensionJob() || !q.structuralDemandPolicy(j, m) || !q.reservationAllows(j, m) || !callerDeviceAllowed(j, m) || q.diskHeadroomReason(j, m) != "" {
 			continue
 		}
 		for i := range j.Extensions {
@@ -130,7 +130,7 @@ func (q *Queue) offerExtensionPreparationBeforeAssignment(m, target *Machine, ne
 	demand := q.s.Jobs[l.Demand]
 	preparationTarget := allocationMachine(m, []string{l.Device})
 	if demand == nil || demand.State != "queued" || demand.Pause != nil ||
-		!executionTargetMatches(demand.Spec, preparationTarget) || q.deviceAdmissionBlocked(preparationTarget) ||
+		!jobTargetMatches(demand, preparationTarget) || q.deviceAdmissionBlocked(preparationTarget) ||
 		q.productionAdmissionHold(demand, preparationTarget) != nil || !q.before(demand, next, preparationTarget) {
 		return false
 	}

@@ -306,6 +306,7 @@ func TestEphemeralExtensionFrozenScopeRefusals(t *testing.T) {
 			if field == "unqualified worker" {
 				check(t, q, ephemeralMachine(), nil)
 				s.AllowedMachines = []string{w.Machine.ID}
+				s.RequirementReasons = map[string]string{"host": "architecture: exercise the selected physical test target"}
 			}
 			_, err := w.Client.Submit(context.Background(), s)
 			var refusal *HTTPError

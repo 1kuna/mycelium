@@ -21,6 +21,7 @@ func TestCancellationScopeFanOut(t *testing.T) {
 				s.FanOut.MaxConcurrency = 2
 				s.Outputs = map[string]string{"out": "results"}
 				s.AllowedMachines = []string{m.ID}
+				s.RequirementReasons = map[string]string{"host": "architecture: exercise exact custody on the selected worker"}
 				parent := submit(t, q, s)
 				// Pieces run as ordinary serial jobs (MY-49).
 				first := check(t, q, m, nil).Job

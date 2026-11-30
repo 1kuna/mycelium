@@ -149,7 +149,7 @@ func TestScarceHostYieldHardPinnedAutoMemory(t *testing.T) {
 	s.Needs.Memory = "auto"
 	s.Needs.MinHostMemoryGB = .5
 	s.AllowedMachines = []string{a.ID}
-	s.RequirementReasons = map[string]string{"host": "input exists only on the pinned host"}
+	s.RequirementReasons = map[string]string{"host": "data_residency: input exists only on the pinned host"}
 	demand := submit(t, q, s)
 	victim := job(t, q, run.ID)
 	if victim.State != "stopping" || victim.ScarceHostYield == nil || victim.ScarceHostYield.Demand != demand.ID || victim.ScarceHostYield.Generation != 1 {
