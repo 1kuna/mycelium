@@ -484,7 +484,7 @@ func TestHostMemoryBudgetAppliesAcrossCards(t *testing.T) {
 	check(t, q, a, nil)
 	check(t, q, b, nil)
 	s := spec("experiment")
-	s.Needs.HostMemoryGB = 2.75
+	s.Needs.MinHostMemoryGB = 2.75
 	first := submit(t, q, s)
 	c.Advance(1)
 	second := submit(t, q, s)
@@ -740,7 +740,7 @@ func TestMemoryCeilingSharedBudgetRejectsOverBudgetSibling(t *testing.T) {
 	check(t, q, b, nil)
 	s := spec("experiment")
 	s.AllowedMachines = []string{b.ID}
-	s.Needs.HostMemoryGB = 6
+	s.Needs.MinHostMemoryGB = 6
 	submit(t, q, s)
 	if r := check(t, q, b, nil); r.Job != nil {
 		t.Fatal("uncapped sibling bypassed host budget")
