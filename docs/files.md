@@ -1483,6 +1483,79 @@ that worker restarts or leaves. Jobs never assigned an attempt and file-store
 checkpoints use their existing lifecycle. Orphaned `attempt-N` copies and
 unpublished preparation `.tmp` folders move with the whole settled job folder.
 
+### Checkpoint ownership
+
+Mycelium owns the job folders recorded by the queue, including legacy flat and
+sharded folders, their attempt data, and their local-first generation mirrors.
+With `local_files`, the job writes on worker-local disk and Mycelium publishes
+the NAS mirror. Only use the checkpoint paths Mycelium provides for job progress.
+A terminal job's checkpoint follows the 72-hour settled expiry above. Storage Ops
+takes custody when the queue hands a folder off to its purge area.
+
+Keep unrelated media, libraries and run evidence in your project's own storage.
+For project-owned data that belongs under the shared checkpoint root, ask Storage
+Ops to declare and provision `projects/PROJECT/` first. Each declaration records
+the project and its finite retention since last modification. The project owns
+that lifetime and Storage Ops handles reclamation. Job payloads write declared
+outputs locally and let Mycelium deliver them. Use a delivery destination outside
+the checkpoint root for ordinary `async_nas` outputs.
+
+#### Storage Ops inventory
+
+Keep the declarations in a private JSON file controlled by Storage Ops. Use the
+exact project name as the directory name, starting with a letter or digit and
+using only ASCII letters, digits, hyphens and underscores. For example:
+
+```json
+[
+  {"project":"example","retention":"168h","storage_uid":1201}
+]
+```
+
+Set `storage_uid` only for a UID assigned exclusively to that project on the NAS.
+The report uses the filesystem's recorded UID to attribute out-of-area writes to
+that principal and, when declared, its project. Keep unmapped or shared UIDs
+available for investigation through Storage Ops. The current filesystem UID
+can differ from the original writer. Out-of-area files remain in the unowned
+report even when the UID points to a project, since the path has no declared
+retention.
+
+On the NAS itself, use an existing storage-local inventory in the format below
+or capture one with GNU find. Use the local path to the checkpoint root and write
+the artifact outside it. This is one metadata pass with no payload reads. Record
+the elapsed time and run it on demand. Never run it against a worker's mounted
+share. The footer is emitted only on successful completion.
+
+```bash
+time (
+  cd -- "$CHECKPOINT_ROOT" &&
+  LC_ALL=C find -P . -xdev -mindepth 1 ! -type d -printf '%y\0%P\0%s\0%T@\0%U\0' &&
+  printf 'end\000'
+) > inventory.nul
+```
+
+Use the same managed root for the queue export and inventory. Export ownership
+from an installed client with queue-owner access, then combine the artifacts
+locally. Use an empty JSON array if the root has no declared projects.
+
+```sh
+myce file checkpoint-owners > owners.json
+myce file checkpoint-report --owners owners.json --areas areas.json --inventory inventory.nul > report.json
+```
+
+`unowned_bytes` sums the entries in `unowned`. The report separates job,
+project and Mycelium control bytes and shows project bytes past declared
+retention as of report generation. Counts are apparent bytes by path. Sparse
+files, hard links, filesystem metadata, snapshots and the recycle bin affect
+physical space separately. Symlink targets and other mounted filesystems are
+outside this inventory. Repeat for each legacy checkpoint root, using its
+matching queue export when available. With no surviving queue ownership
+records, use a snapshot with an empty `jobs` object and record that limitation.
+
+The queue and filesystem observations can differ in time, so review a fresh
+observation and confirm custody before reclamation. Both Mycelium commands are
+read-only. The report leaves all reclamation with Storage Ops.
+
 **Every save must be atomic:** write to a temporary file in the same directory,
 flush and fsync it, rename it into place, then fsync the directory (except the
 Linux CIFS no-op described below). Use one

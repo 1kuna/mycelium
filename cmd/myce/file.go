@@ -15,6 +15,14 @@ import (
 )
 
 func fileCommand(args []string) error {
+	if len(args) > 0 {
+		switch args[0] {
+		case "checkpoint-owners":
+			return checkpointOwnersCommand(context.Background(), args[1:], os.Stdout)
+		case "checkpoint-report":
+			return checkpointReportCommand(args[1:], os.Stdout)
+		}
+	}
 	if len(args) > 0 && args[0] == "holdings" {
 		return fileHoldingsCommand(context.Background(), args[1:], os.Stdout)
 	}
@@ -25,7 +33,7 @@ func fileCommand(args []string) error {
 		return filePinCommand(context.Background(), args[1:], os.Stdout)
 	}
 	if len(args) == 0 {
-		return errors.New("usage: myce file put [flags] FILE | get [flags] SHA256 DEST | holdings --project PROJECT | release plan|apply | pin create|status|release")
+		return errors.New("usage: myce file put [flags] FILE | get [flags] SHA256 DEST | holdings --project PROJECT | checkpoint-owners | checkpoint-report | release plan|apply | pin create|status|release")
 	}
 	f := flag.NewFlagSet("file "+args[0], flag.ContinueOnError)
 	authority := installedClientFlags(f)
