@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -239,7 +238,7 @@ func runWithJoiningDiscovery(args []string, probe myce.MachineProbe, joiningDisc
 	}
 
 	switch args[0] {
-	case "status", "pause", "resume", "wait", "submit", "cancel":
+	case "status", "pause", "resume", "wait", "submit", "cancel", "leave":
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
 		if args[0] == "wait" {
@@ -277,7 +276,7 @@ func runWithJoiningDiscovery(args []string, probe myce.MachineProbe, joiningDisc
 		return sharedQueueMigrationCommand(ctx, args[1], args[2:], os.Stdout)
 	}
 	switch args[0] {
-	case "dev", "queue", "join", "usage", "efficiency", "leave", "ledger", "logs":
+	case "dev", "queue", "join", "usage", "efficiency", "ledger", "logs":
 	default:
 		return &exitError{2, fmt.Errorf("unknown command %q\n%s", args[0], usage)}
 	}
@@ -293,7 +292,7 @@ func runWithJoiningDiscovery(args []string, probe myce.MachineProbe, joiningDisc
 	}
 	// Consumer commands resolve the installed authority; the consumer skill forbids
 	// exporting MYCE_TOKEN, so no read may require it.
-	installedClient := slices.Contains([]string{"logs", "ledger", "efficiency", "usage", "leave"}, args[0])
+	installedClient := slices.Contains([]string{"logs", "ledger", "efficiency", "usage"}, args[0])
 	if installedClient {
 		f.StringVar(&clientConfig, "config", "", "installed config (default: installed worker, then queue)")
 	}
@@ -392,7 +391,6 @@ func runWithJoiningDiscovery(args []string, probe myce.MachineProbe, joiningDisc
 	if args[0] == "dev" {
 		f.BoolVar(fakeUnifiedMemory, "fake-unified-memory", false, "simulate unified GPU memory with one fake worker")
 	}
-	now := f.Bool("now", false, "stop every job on leave")
 	statusJSON := f.Bool("json", false, "show efficiency as JSON")
 	ledgerAfter := new(int)
 	if args[0] != "logs" {
@@ -422,12 +420,8 @@ func runWithJoiningDiscovery(args []string, probe myce.MachineProbe, joiningDisc
 	if err := parse(args[1:]); err != nil {
 		return err
 	}
-	if (args[0] == "join" || args[0] == "leave") && f.NArg() != 0 {
+	if args[0] == "join" && f.NArg() != 0 {
 		return fmt.Errorf("%s accepts flags only", args[0])
-	}
-	if args[0] == "leave" && clientConfig == "" && (*token != "" || *joiningFile != "") {
-		// Keep explicit foreground authority independent of the installed worker.
-		installedClient = false
 	}
 	var workerConfig *myce.ServiceConfig
 	if args[0] == "join" {
@@ -529,13 +523,7 @@ func runWithJoiningDiscovery(args []string, probe myce.MachineProbe, joiningDisc
 		if client.HTTP != nil {
 			defer client.HTTP.CloseIdleConnections()
 		}
-		if args[0] == "leave" && authority.workerName != "" {
-			explicitName := false
-			f.Visit(func(v *flag.Flag) { explicitName = explicitName || v.Name == "name" })
-			if !explicitName {
-				*name = authority.workerName
-			}
-		}
+
 	} else {
 		if *joiningFile != "" {
 			i, e := myce.ReadInvitation(*joiningFile)
@@ -998,36 +986,6 @@ func runWithJoiningDiscovery(args []string, probe myce.MachineProbe, joiningDisc
 			fmt.Println(line)
 		}
 		return nil
-	case "leave":
-		s, err := status(ctx, client)
-		if err != nil {
-			return err
-		}
-		nonresumable := false
-		for _, j := range s.Jobs {
-			if j.Machine == *name && j.State == "running" && !j.Spec.Resumable {
-				nonresumable = true
-			}
-		}
-		if !*now && nonresumable { // Mark leaving before asking, so no new work is assigned.
-			if err := client.Call(ctx, "POST", "/api/workers/"+*name+"/leave", map[string]bool{"now": false}, nil); err != nil {
-				return err
-			}
-			fmt.Print("A non-resumable job is running. Wait for it to finish, or stop and restart it? [wait/stop]: ")
-			answer, err := bufio.NewReader(os.Stdin).ReadString('\n')
-			if err != nil {
-				return fmt.Errorf("machine is leaving and waiting for its job; use --now to stop it: %w", err)
-			}
-			answer = strings.TrimSpace(answer)
-			switch answer {
-			case "stop":
-				*now = true
-			case "wait", "":
-			default:
-				return errors.New("expected wait or stop; machine remains leaving and waiting")
-			}
-		}
-		return client.Call(ctx, "POST", "/api/workers/"+*name+"/leave", map[string]bool{"now": *now}, nil)
 	case "ledger":
 		if f.NArg() != 1 {
 			return errors.New("usage: myce ledger ID [--after N] [--high-water N] [--limit N]")

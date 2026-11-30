@@ -35,8 +35,6 @@ func runtimeFlags(source *flag.FlagSet) *flag.FlagSet {
 	const client = "config joining-file queue token "
 	var visible, hidden string
 	switch source.Name() {
-	case "leave":
-		visible = client + "name now"
 	case "join":
 		visible = "checkpoint-root device environments environment-cache environment-cache-bytes environment-config " +
 			"environment-root extension-root fake-memory-gb file-cache file-cache-bytes gpu gpu-telemetry-helper heartbeat " +

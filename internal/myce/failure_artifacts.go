@@ -478,7 +478,7 @@ func (c Client) DownloadDiagnostic(ctx context.Context, id string, attempt int, 
 			}
 		}
 	}
-	return c.downloadResultFile(ctx, ref, dest)
+	return c.DownloadFileAtomically(ctx, ref, dest)
 }
 
 func inlineDiagnosticSummary(d *AttemptDiagnostics) []byte {

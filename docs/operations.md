@@ -323,7 +323,8 @@ state. An explicit `myce join --queue` selects a fixed endpoint for that run.
 
 Run `myce uninstall` on the worker. Use `--config CONFIG` to select a specific
 installation. `--dry-run` previews the local removal without contacting the
-queue. For a temporary departure, use `myce leave` and rejoin later.
+queue. For a temporary departure, use `myce leave` and rejoin later. Leave closes
+admission before prompting about any running job that cannot save.
 
 Uninstall closes admission and uses the ordinary leave rules. Resumable work
 requeues through the checkpoint and release fences. Non-resumable work finishes

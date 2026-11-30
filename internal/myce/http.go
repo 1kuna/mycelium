@@ -638,7 +638,8 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 		if !decode(w, r, &c) {
 			return
 		}
-		respondOperation(w, map[string]bool{"ok": true}, a.Queue.Leave(r.PathValue("id"), c.Now, r.Context()), "worker_leave_invalid")
+		waiting, err := a.Queue.leave(r.Context(), r.PathValue("id"), c.Now)
+		respondOperation(w, map[string]bool{"ok": true, "waiting_for_non_resumable": waiting}, err, "worker_leave_invalid")
 	})
 	mux.HandleFunc("POST /api/workers/{id}/uninstall", func(w http.ResponseWriter, r *http.Request) {
 		var request workerRemovalRequest

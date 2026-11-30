@@ -244,5 +244,5 @@ func (c Client) DownloadRecoveredResult(ctx context.Context, jobID, resultID, na
 	if r.Kind != "recovered" {
 		return errors.New("expected recovered result evidence")
 	}
-	return c.downloadResultFile(ctx, ref, dest)
+	return c.DownloadFileAtomically(ctx, ref, dest)
 }

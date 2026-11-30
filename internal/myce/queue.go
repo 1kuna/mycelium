@@ -2528,28 +2528,38 @@ func (q *Queue) complete(r Result, filesVerified bool, checkFailure NativeCheckF
 	q.finishPublicationTimings(j, timings, started, r)
 	return nil
 }
-func (q *Queue) Leave(id string, now bool, requestContexts ...context.Context) error {
-	requestCtx := requestContext(requestContexts)
+func (q *Queue) Leave(id string, now bool, contexts ...context.Context) error {
+	_, err := q.leave(requestContext(contexts), id, now)
+	return err
+}
 
-	return q.updateRequest(requestCtx, func() error {
+func (q *Queue) leave(ctx context.Context, id string, now bool) (waiting bool, err error) {
+	err = q.updateRequest(ctx, func() error {
 		q.maintain()
 		m := q.s.Machines[id]
 		if m == nil || m.Gone {
 			return errors.New("machine is not in the fleet")
 		}
-		q.leaveMachine(m, now)
+		waiting = q.leaveMachine(m, now)
 		return nil
 	}, nil)
+	return waiting, err
 }
 
-func (q *Queue) leaveMachine(m *Machine, now bool) {
+func (q *Queue) leaveMachine(m *Machine, now bool) (waiting bool) {
 	q.touchMachine(m.ID)
 	m.Leaving = true
 	for _, j := range q.liveJobs() {
-		if j.Machine == m.ID && j.Session == m.Session && (j.Spec.Resumable || now) {
+		if j.Machine != m.ID || j.Session != m.Session {
+			continue
+		}
+		if j.Spec.Resumable || now {
 			q.requestMove(j, moveLeave, "machine leaving")
+		} else if j.State == "running" {
+			waiting = true
 		}
 	}
+	return waiting
 }
 func (q *Queue) Snapshot() (Snapshot, error) { return q.snapshot(false) }
 

@@ -137,8 +137,8 @@ func TestCompletionResultCollectionAfterVerifiedDownload(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), devTestTimeout)
 	defer cancel()
 	c := d.Client()
-	s := myce.Spec{Name: "result", Project: "fixture", SubmissionKey: "result", Run: myce.RunSpec{Command: []string{"sh", "-c", "printf accepted > answer"}}, Needs: myce.ResourceNeeds{CPUCores: 1, MemoryGB: 1, Platform: myce.Platform{Required: []string{"cpu"}}}}
-	manifest, cleanup, err := attachRunOutputs(&s, []string{"answer"})
+	s := myce.Spec{Name: "result", Project: "fixture", SubmissionKey: "result", Run: myce.RunSpec{Command: []string{"sh", "-c", "mkdir second && printf accepted > answer && printf verified > second/detail"}}, Needs: myce.ResourceNeeds{CPUCores: 1, MemoryGB: 1, Platform: myce.Platform{Required: []string{"cpu"}}}}
+	manifest, cleanup, err := attachRunOutputs(&s, []string{"answer", "second/detail"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -157,13 +157,19 @@ func TestCompletionResultCollectionAfterVerifiedDownload(t *testing.T) {
 	if j.Completion == nil || j.Completion.CollectedAt != nil {
 		t.Fatal("read-only observer collected result")
 	}
-	// A failed download must not suppress an otherwise unobserved completion.
+	// A verified first artifact cannot suppress a wake if another artifact fails.
 	blocked := filepath.Join(root, "blocked")
-	if err := os.WriteFile(blocked, []byte("occupied"), 0600); err != nil {
+	if err := os.Mkdir(blocked, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(blocked, "second"), []byte("occupied"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	if err := fetchResult(ctx, c, j.ID, blocked, 0, "", io.Discard); err == nil {
 		t.Fatal("expected failed download")
+	}
+	if data, err := os.ReadFile(filepath.Join(blocked, "answer")); err != nil || string(data) != "accepted" {
+		t.Fatal("expected the first artifact to pass verification", err)
 	}
 	j, err = c.GetJob(ctx, j.ID)
 	if err != nil || j.Completion.CollectedAt != nil {
