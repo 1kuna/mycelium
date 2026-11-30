@@ -1,307 +1,101 @@
 # Seeing your mycelium
 
-`myce status` shows current work, machines, holds and health conditions.
-`--json` returns the compact view (`CompactStatus`). Use `--sections jobs,machines`
-for current job and machine diagnostics, `--jobs all` for a history page
-(`StatusJobsPage`), or `--history` for retained state (`Snapshot`).
-The machines section shows machine telemetry and current job summaries with
-committed reasons. Add `jobs` to calculate current placement diagnostics.
-For one job use `myce status JOB_ID`, `myce wait JOB_ID` and `myce logs JOB_ID`.
+`myce status` shows current work, machines, holds and health. For one job:
+`myce status JOB_ID`, `myce wait JOB_ID`, `myce logs JOB_ID`.
 
-On a joined Mac, `myce status` prints a local worker route failure on stderr
-even when the queue is down. If macOS is blocking the worker, approve Mycelium
-in **System Settings > Privacy & Security > Local Network**. The worker retries
-automatically.
+<a id="reading-myce-status"></a>
 
-Single-job JSON keeps the first and latest admission observations. Add
-`--history` for the retained `admission_wait.transitions`. Sectioned JSON
-keeps fleet rollups and the latest host health sample. Add `--section-detail`
-to retrieve the previous full section payload, including work curves, job
-and program efficiency rows, predictions, wasted attempts, fault evidence,
-and host health history and baselines. Non-JSON section output retains its
-detail. Existing API and SDK reads retain their detail by default. HTTP
-callers can opt into the job summary with `GET /api/jobs/JOB_ID?view=status`
-or sectioned summaries with `compact_evidence=true` on `GET /api/status`.
+## Reading `myce status`
 
-For a CPU command, `myce status JOB_ID --json` exposes declared cores,
-learned cores and the admission charge in the `cpu_cores` row of `resources`.
-When complete comparable runs justify a charge below the declaration, the
-row's note explains the reduction. The declaration still sizes runtime threads.
-`cpu_demand` includes the selected charge, the evidence used at assignment,
-counts of complete and lower-bound observations, and any classified measurement
-from the accepted attempt. Whole-core admission can be higher than the measured
-average. The worker's reservation and telemetry coverage are reported separately.
+- Default text: each machine (`hypha`) with its CPUs, memory, GPUs and
+  state, then current jobs. A waiting job shows one hold: its reason and the
+  next action.
+- `--json`: the compact view (`CompactStatus`). `--sections jobs,machines`
+  limits it; `--section-detail` adds history, curves and fault evidence;
+  `--jobs all` pages through history (`StatusJobsPage`); `--history` returns
+  retained state (`Snapshot`).
+- `myce status JOB_ID --json`: the job's `hold` (`kind`, `owner`, `reason`,
+  `clears`, `next`, `detail`), its resource charges and their basis
+  (`resources`, `memory_envelope`, `cpu_cores` with declared, learned and
+  charged cores), `runtime`, `application_progress`, findings and attempt
+  history. A field the queue doesn't return is unknown, not false.
+
+On a Mac worker, `myce status` also reports a local route failure (for
+example a blocked Local Network permission) even when the queue is down.
+
+<a id="execution-elapsed-time-last-accepted-duration-and-application-progress"></a>
+
+## Progress and duration
+
+`runtime.elapsed_seconds` is the current attempt's run time and
+`runtime.last_accepted_seconds` how long this kind of work took last time (or
+a `reason` it is unknown). Mycelium doesn't predict completion (MY-49).
+`application_progress` echoes what the job wrote to `MYCE_PROGRESS_FILE`
+(stage, counts, `stale`). Checkpoint `progress` counts saved generations, not
+percent. `stall.kind: stalled` means the job's signals went quiet; the job
+keeps running.
+
+## Host status
+
+`myce host status HOST [--wait]` prints JSON for one host: maintenance state,
+`quiescent`, workers, devices and their health. It exits 0 when healthy, 3
+when degraded (fresh, consistent workers with explained faulty components) and
+1 when worker evidence is missing, stale or inconsistent. Device faults,
+mounts, memory pressure and the shared-host profile appear here and in
+`myce status`. Host problems open `health_alerts`, which a queue
+`--health-notify` hook receives ([adapter](adapter.md#queue-health-notification)).
 
 ## Queue runtime
 
-`myce status --json` reports the queue host's latest observer reading in
-`queue_runtime`, even when no fleet upgrade is active. The compact text view
-shows the same state, session, age and failure when available.
-
-- `state` is `pending` while the installed observer is waiting for its first
-  proof, `fresh` while a passing proof is within its existing freshness bound,
-  `late` at or beyond that bound, or `failed` when proof collection or validation
-  reports a problem. `unmanaged` identifies foreground queues such as `myce dev`
-  that do not run the installed service observer.
-- `session` identifies the current installed queue observer and changes on
-  restart. `observed_at` and `age_seconds` describe the proof when a reading is
-  available. Age is evaluated at the status read, including when the jobs view
-  comes from the status cache.
-- `failure` is a fixed collection or readiness code when present. For example,
-  `running_image_open_failed` describes a collection failure and
-  `proof_runner_smoke_failed` describes a proof that failed its runner check.
-
-Older queues omit the row. See the [queue activation check](operations.md#check-queue-activation).
+`queue_runtime` reports the installed queue's latest self-check: `state` is
+`pending`, `fresh`, `late`, `failed` or `unmanaged` (a foreground queue such
+as `myce dev`); `session` changes on restart; `failure` is a fixed code. See
+the [activation check](operations.md#check-queue-activation).
 
 ## Queue restart grace
 
-Compact and full fleet JSON include `restart_grace`. `active` is true while
-the restart-recovery budget remains. `remaining_seconds` gives the smaller
-remaining budget from idle control opportunity and the window established by
-successful worker check-ins. Before the first successful check-in, only idle
-control opportunity counts. `accrued_seconds` gives the configured grace minus
-that remaining budget, capped at the configured grace. Both are zero if no
-restart window was configured. A cached response retains the value at the
-response's `now`. The allowance follows worker cadence and measured arrival
-variation. Slow queue request processing does not count as silence. A
-suspect worker receives no new attempts until contact is restored or loss is
-confirmed.
-
-The restart warning concerns only unreported workers outside planned host
-maintenance. Grace can be active after the warning disappears. Maintenance
-can mark a silent worker gone at expiry, including on a drained or disabled
-host. In-flight reports, their bounded reconnect delay after cancellation,
-and exact pending worker handovers can still protect the affected session.
-Older queues and idle-only responses omit the field.
+After a queue restart, `restart_grace.active` is true while workers that
+haven't reported yet are still given time to reconnect;
+`remaining_seconds` shows how long. A silent worker gets no new work until it
+reports or is confirmed gone.
 
 ## Idle slot-hours while compatible work waited
 
-Run `myce status --sections idle --json` for the exact 168 hours ending at
-the queue's read time. Set `--idle-since RFC3339` for a different start. The
-`idle.slots` report uses the same interval history as `myce efficiency`.
-Each accelerator and reported CPU pool has its own row, even when a sibling
-card has an active assignment.
+`myce status --sections idle --json` covers the last 168 hours
+(`--idle-since RFC3339` for another start). `idle.slots` gives each
+accelerator and CPU pool hours `busy`, `busy_with_work_waiting`,
+`idle_with_work_waiting`, `idle_no_demand`, `held` and `unknown`, with the
+cause of waiting where known (memory, CPU, disk, staging, storage,
+preparation, target, maintenance, fairness). `--idle-intervals` adds
+timestamped intervals. `myce efficiency` reads the same history.
 
-Each interval counts once per slot. The states are `busy`,
-`busy_with_work_waiting`, `idle_with_work_waiting`, `idle_no_demand`,
-`held` and `unknown`. Active assignments count as busy through their
-release. A drained or excluded idle device is held. The CPU pool and other
-cards continue to report their own states.
+## Attempt publication timings
 
-Waiting hours carry a target-specific cause when the queue has one, such as
-memory, CPU, scratch or disk, staging, NAS or storage, preparation, target or
-portability, drain or maintenance, or fairness. `awaiting_admission` means
-compatible work was queued with no binding refusal observed for that slot.
-Unknown hours show missing reports, stale inventory, displaced captures or
-unknown target compatibility. Current slots include uncovered time before
-their first retained observation. The newest unflushed time is unknown
-until maintenance writes it.
+Attempt history splits the time from command exit to accepted output into the
+worker's upload and the queue's verification and commit, so a slow result can
+be traced to one side.
 
-For timestamped evidence, add `--idle-intervals` and use a narrow
-`--idle-since`. `idle.slots.intervals` includes the target, state, cause and
-the admission predicate and its source when available. A `checkin` source
-records a scheduler decision during a worker opportunity. `target_resources`
-describes gates or operands evaluated against that target in the capture.
-`worker_report` identifies a worker's retained launch refusal. `policy`
-identifies a maintenance or exclusion fence. The queue stores
-coalesced intervals in its local `.idle` companion database within measured
-evidence headroom, using a separate writer. The read window can extend past
-the available evidence.
+<a id="fault-evidence"></a>
+<a id="retained-production-admission-waits-868"></a>
+<a id="actual-all-tier-admission-decisions-1158"></a>
 
-For existing API readers, the host-level counters and host intervals remain
-available directly under `idle`. Use `idle.slots` for per-card and CPU-pool
-accounting.
+## Admission and fault evidence
 
-Job rows include the project and the optional submission key. Compact JSON
-places them at `jobs[].project` and `jobs[].submission_key`; detailed views
-and single-job JSON put them under `spec`. The compact view groups paused
-jobs. Use a detailed view or select a paused job by ID to see its key.
-Submission keys identify work within a project. Keep credentials out of keys.
+`admission_wait` keeps a job's first and latest admission observations
+(`--history` adds every transition). Fault evidence, production wait history
+and per-tier admission decisions are in `--section-detail` and `myce
+efficiency`.
 
-To verify a model catalog rollout, check `hyphas[].model_config_hash` in
-`myce status --json` or `machines[].model_config_hash` in
-`myce status --sections machines --json`. This is the last hash reported by
-that worker. Check its availability and freshness before treating the hash
-as current. An omitted hash means no hash was reported.
+## File-store capacity refusals
 
-When a worker cannot report managed runtime proof, `myce status` displays the
-stage when known. Compact JSON reports `hyphas[].fleet_proof_issue` and machine
-detail reports `machines[].fleet_proof_issue`. The worker log also records
-changes to failure codes, including while the queue is still on an older release.
-
-For a completed XPU job, check the matching attempt in
-`myce status --json JOB_ID`. Under `memory_attempts[].memory_peak.device_sampling`,
-`coverage_error` identifies the first detected coverage failure and the maximum
-inventory and DRM read durations help distinguish slow reads from samples
-that never ran. A readable poll with no DRM client on the assigned card counts
-as zero. An unreadable inventory, missing client counter or excessive sampling
-gap prevents that attempt from teaching a card peak. An entirely zero run
-also does not establish a card charge.
-
-For a refused worker start, use `myce status --history JOB_ID` or read the
-exact attempt's `execution_cause.launch_refusal` in `myce status --json JOB_ID`.
-The worker journal records the same boundary and class as
-`event=worker_launch_refused`, keyed by job ID and attempt.
-
-| `launch_refusal` | Observed boundary |
-| --- | --- |
-| `custodian_startup_failed` | The detached custodian exited before startup. |
-| `assignment_withdrawn` | The worker received a stop directive before starting the assignment. |
-| `launch_rpc_stale` | The queue rejected the exact launch request's attempt custody with HTTP 409. |
-| `queue_launch_refused` | The queue recognized the current assignment and refused its launch gate with HTTP 409. The ledger may also have a `start_refused` entry naming the fence. |
-| `launch_rpc_conflict` | HTTP 409 arrived without a boundary, as with an older queue. |
-| `launch_rpc_failed` | The launch RPC supplied no usable authorization. Read `execution_cause.class` for the available transport or response class. |
-| `local_launch_refused` | An unclassified local refusal occurred before execution. |
-
-The `launch_authorization` predicate stays on the receipt for release and
-retry compatibility. A missing `launch_refusal` leaves the specific boundary
-unknown. An obsolete result may settle its own release, while the queue
-continues to reject its outcome. In that case only the worker journal carries
-the new boundary for that result.
-
-### Attempt launch timings
-
-Use `myce status --history JOB_ID` for launch phases in seconds and add
-`--json` for timestamps and full precision. `launch_timings` on a job belongs
-to its current attempt. In `attempt_history[]`, it belongs to that row's
-attempt, machine and session. Older worker receipts can omit the field.
-
-`assignment_received_at` records when the worker received the check-in reply.
-For delay before receipt, compare it with the same attempt's `assigned` entry
-in `myce ledger JOB_ID`. The queue and worker timestamp difference can include
-clock skew. `inputs_ready_at` marks when the launch owner continued past staging.
-The existing `inputs_staged_at` and `staging_timings.completed_at` report file
-copy completion, which can precede consumption when a copy finishes
-asynchronously. `preparation_ready_at` marks the first pass through input,
-checkpoint and command-environment preparation and command resolution.
-
-The entries in `phases` partition elapsed worker time up to `observed_at`.
-The recorder accumulates repeated visits to the same phase without double
-counting nested work. A phase that was never entered is omitted. Durations use
-the worker's monotonic clock within a process. The coordinator-to-custodian
-handoff uses a same-host wall-clock difference when crossing processes.
-
-| Phase | Work included |
-| --- | --- |
-| `assignment_dispatch`, `worker_binding` | Check-in reply processing, local admission and durable attempt dispatch, then binding and joining any still-owned checkpoint preparation. |
-| `custodian_setup`, `custodian_initialization` | Preparing detached launch custody and reaching the helper's entry, then initializing the detached worker and its local storage, isolation and control. |
-| `input_staging`, `post_staging_checks` | Input preparation and consumption, then linkage, private work setup, and capacity checks before checkpoint preparation. `staging_timings` gives finer staging detail. |
-| `checkpoint_preparation`, `command_environment` | Checkpoint path creation or restore, then command-environment acquisition, environment binding and command resolution. |
-| `command_setup`, `sandbox_setup`, `supervisor_setup` | Local command and resource setup, kernel sandbox configuration or activation, and gated process creation with local custody records. |
-| `launch_authorization`, `local_launch_admission` | Launch checks and queue round trips, and the worker-local launch gate, including coordinator admission for a detached custodian. |
-| `custody_reservation`, `custody_started` | Sending and acknowledging native custody records, including local process identity collection for the started report. |
-| `sidecar_environment`, `sidecar_startup` | Acquiring helper environments and starting helpers through readiness when the command uses sidecars. |
-| `started_rpc`, `started_checks`, `payload_handshake` | Queue Started round trip, local checks around it, and the native gate or exec receipt for the main payload. |
-| `preparation_retry` | Time between preparation attempts or draining a native group before a retry. |
-
-`current_phase` identifies an open observation. When it is absent, the
-snapshot stopped at a launch boundary or a prelaunch failure. A refusal or
-failure before the payload handoff can have timings without a
-`command_start_at`. `command_start_boundary` is `exec_confirmed` when the
-worker received the gated exec receipt, or `payload_gate_released` on paths
-where the worker observes the successful gate write. Neither boundary is an
-application readiness or first-instruction measurement. The queue's
-`started_at` records authorization and can precede either boundary.
-
-Use `myce cancel JOB_ID --wait --timeout 30s` to bound the cancellation call
-and release wait. A deadline after acknowledgement returns the last
-acknowledgement and exits 75 if release still needs confirmation. A deadline
-before acknowledgement leaves the outcome uncertain. Retry with the same job
-ID or project and key.
-
-### Attempt publication timings
-
-`myce status JOB_ID --history --json` reports `publication_timings` under
-the exact `attempt_history` entry. The terminal job also shows its final
-attempt's record. The queue measures `verification_seconds` for manifest
-verification and `completion_queue_seconds` from handler entry through queue
-processing before the commit. The latter includes verification and queue
-waits. `release_to_accept_seconds` uses the queue's exact release and result
-timestamps. An absent field means that boundary was not observed.
-
-The optional `worker` section measures result-ready through the release-only
-acknowledgement, output manifest construction and hashing, and upload creation
-and PATCH requests. Request counts and summed service times include retries
-and can overlap. The upload window runs from first request to last reply.
-`published_bytes` counts distinct verified blobs, including deduplication.
-The worker section covers the supervisor's current lifetime. Restarting a
-worker can leave earlier phases unobserved. Older workers can provide
-queue-only timings. The queue's `file_upload` log includes body read, file
-write, streaming hash, fsync, input claim and observed mutex intervals for
-upload requests. `data_fsync_ms` breaks out the upload data barrier from
-`fsync_ms`, which also includes the published blob refresh and directory
-barriers. `upload_verify_ms` measures a fallback read of the upload and
-`publication_commit_ms` covers custody and publication bookkeeping, including
-any queue lock waits during that phase.
-Slow completion logs include the job, attempt and `release_only` flag. Join
-their writer turn to `persist_sync_commit_ms` for the durable commit time.
-For asynchronous NAS delivery, `delivery.pending_at` and
-`delivery.verified_at` bound delivery after queue acceptance.
-
-### Maintenance holds
-
-When every eligible host for a queued job is in maintenance, `myce status JOB_ID`
-and full fleet status report a `host_maintenance` job hold. Its reason names
-the affected hosts and their operations. The hold's `owner` and `next` identify
-who can restore admission. The fleet overview also lists each host's maintenance
-hold. An eligible route with missing or stale observations outside maintenance
-keeps its own diagnosis.
-
-Operators can record context with `myce host drain HOST --reason TEXT
---expected-return RFC3339`. Both flags are optional and also work with
-`myce host disable`. The host policy exposes them as `reason` and
-`expected_return`. Job and fleet holds show an expected return only for hosts
-with a recorded time. Admission resumes through the operation's normal resume
-action, even if the expected return time has already passed.
-
-The inventory below comes from the Go types. Behavior, freshness, redaction,
-units, compatibility and interpretation live in the [status behavior reference](status.md).
-Declared fields are not a promise that every view exposes their values.
-
-Worker and compact hypha status expose `memory_containment` when reported:
-`state: unavailable` with `reason` and `next` means the installed worker unit is
-outside its configured slice. Batch and model assignments continue; only the
-joint slice ceiling is skipped. Migrate the worker unit into its configured
-slice to enable it (see [#1771](https://github.com/1kuna/mycelium/issues/1771)).
-`state: available` means the joint slice controls were confirmed. An omitted
-field is unknown. Per-attempt cgroup memory/swap limits and group OOM handling,
-RSS guards where applicable, and tier OOM scores retain their existing behavior.
-`myce status` includes the condition and next step in text as well as JSON.
-
-For a pooled-memory assignment, job GET includes `memory.ram` and, on a
-discrete accelerator, `memory.card`. Each pool shows the typical estimate,
-admission charge, evidence level and run count, held memory and measured peak.
-On XPU, card evidence `size_band` means the job's decoded duration falls
-within comparable clean measurements.
-`memory.limit_gb` appears when the submitter set an explicit RAM limit.
-The queue can use the typical estimate when the cautious charge exceeds the
-target pool's allowance. A temporary shortage uses `memory_wait` with the RAM
-or card comparison. An occupied card reports queue-owned `capacity` and names
-the holder when known. If every compatible pool is too small even when empty,
-`memory_capacity` identifies the limiting estimates and allowances.
-
-Attempt history distinguishes OOM/resource-limit stops from entry coverage
-findings. `myce status JOB_ID` prints each stopped attempt's retained memory
-bound in GiB, available cgroup/non-reclaimable peaks and kernel event counts.
-Attempt-owned limits never mark an unproven machine type incompatible; auto
-memory recovery and authored ceilings keep their existing policies.
-`myce logs JOB_ID` labels every chunk by attempt, including the appended
-`[attempt 0: environment failure]` block. Sequence cursors are unchanged.
-
-## Memory v2 shadow
-
-Status shows the worker's observed footprint, holds, signed slack (S), and
-reach beside current admission capacity. JSON includes the individual attempt
-readings. Missing attempt counters or physical free memory leave S and reach
-unavailable. The current assignment's typical RAM estimate supplies E for
-this stage, and cards with no shadow learning history use their whole capacity.
-
-`myce efficiency` shows the same reports and the queue's recent shadow R4
-forecasts against retained `memory_pressure` outcomes. Shadow counts and
-GiB-hours cover observed samples from the current queue process. The weekly
-window is bucketed by UTC hour. A forecast counts once until the selected
-attempt leaves the observed pool. The queue integrates estimated raises and
-owners' holds over observed time.
+HTTP 507 `file_store_capacity` carries a `cause` whose `predicate` names the
+binding limit: `file_store_backing` (the store allowance or disk),
+`file_store_production_reserve` (space protected for production) or
+`file_store_project_reservation` (other projects' reserved inputs), with the
+needed and available bytes at refusal time. Those are historical figures, not
+a fresh reading. Free space by releasing finished results
+([files](files.md#see-and-release-project-file-holdings)); a new submission
+key frees nothing.
 
 ## Generated field inventory
 
@@ -645,183 +439,3 @@ maps link to their element types; timestamps are JSON time strings.
 | <a id="fields-workerpublicationtimings"></a>**workerPublicationTimings** | `result_ready_to_release_ack_seconds?`: number; `manifest_seconds`: number; `upload_create_seconds`: number; `upload_patch_seconds`: number; `upload_window_seconds`: number; `upload_creates`: number; `upload_patches`: number; `published_bytes`: number |
 
 <!-- END GENERATED STATUS FIELDS -->
-
-## Behavior reference
-
-The original section anchors remain here for existing links. Follow each link
-for its explanation; add field names to the types, rather than this index.
-
-<a id="reading-myce-status"></a>
-- Reading `myce status`
-
-<a id="automatic-host-health-834"></a>
-- Automatic host health (#834)
-
-<a id="retained-queue-measurement-1120"></a>
-- [Retained-queue measurement (#1120)](https://github.com/1kuna/mycelium/blob/fd74bf1b5e0c74feaabef92541a4f80e2164496d/docs/reference/status-behavior.md#retained-queue-measurement-1120)
-
-<a id="positive-execution-evidence-1008"></a>
-- Positive execution evidence (#1008)
-
-<a id="validation-reservation-status"></a>
-- Validation reservation status
-
-<a id="queue-host-maintenance-status"></a>
-- Queue host maintenance status
-
-<a id="live-headroom-and-reservations"></a>
-- Live headroom and reservations
-
-<a id="api-request-latency"></a>
-- API request latency
-
-<a id="non-mycelium-ram-history"></a>
-- Non-Mycelium RAM history
-
-<a id="suggesting-a-host-allowance"></a>
-- Suggesting a host allowance
-
-<a id="shared-interactive-profile"></a>
-- Shared interactive profile
-
-<a id="execution-elapsed-time-last-accepted-duration-and-application-progress"></a>
-- Execution elapsed time, last accepted duration, and application progress
-
-<a id="authored-intent-and-retained-placement"></a>
-- Authored intent and retained placement
-
-<a id="per-copy-execution-intervals"></a>
-- Per-copy execution intervals
-
-<a id="learned-storage-evidence"></a>
-- Learned storage evidence
-
-<a id="deadline-priority-guidance"></a>
-- Deadline priority guidance
-
-<a id="configured-nas-mount-availability"></a>
-- Configured NAS mount availability
-
-<a id="incident-health-alerts"></a>
-- [Incident health alerts](status.md)
-
-<a id="health-notifier-hook-contract"></a>
-- Health notifier hook contract
-
-
-<a id="local-completion-observer-diagnostics"></a>
-- Local completion observer diagnostics
-
-<a id="batched-waits-and-consumer-flood-protection"></a>
-- Batched waits and consumer flood protection
-
-<a id="job-get-request-attribution"></a>
-- Job GET request attribution
-
-<a id="variant-eligibility-499"></a>
-- Variant eligibility (#499)
-
-<a id="read-only-host-pin-audit-499"></a>
-- Read-only host-pin audit (#499)
-
-<a id="authored-requirement-explanations-748"></a>
-- Authored requirement explanations (#748)
-
-<a id="one-hold-record"></a>
-- One hold record
-
-<a id="job-findings"></a>
-- Job findings
-
-<a id="read-only-consumer-project-doctor"></a>
-- Read-only consumer project doctor
-
-<a id="worker-cleanup-834"></a>
-- Worker cleanup (#834)
-
-<a id="installed-executable-versus-running-image-824"></a>
-- Installed executable versus running image (#824)
-
-<a id="adaptive-fair-share-history-813"></a>
-- Adaptive fair-share history (#813)
-
-<a id="learned-native-cpu-memory-growth"></a>
-- Learned native CPU memory growth
-
-<a id="queue-efficiency-857"></a>
-- Queue efficiency (#857)
-
-<a id="adaptive-evidence-budgets-811"></a>
-- Adaptive evidence budgets (#811)
-
-<a id="launch-capacity-waits-1011"></a>
-- Launch capacity waits (#1011)
-
-<a id="committed-job-reads-under-queue-load-1052"></a>
-- Committed job reads under queue load (#1052)
-
-<a id="retained-production-admission-waits-868"></a>
-- Retained production admission waits (#868)
-
-<a id="actual-all-tier-admission-decisions-1158"></a>
-- Actual all-tier admission decisions (#1158)
-
-<a id="accelerator-placement-history-1210"></a>
-- Accelerator placement history (#1210)
-
-<a id="fault-evidence"></a>
-- Fault evidence
-
-<a id="shared-owner-yield-and-measured-cpu-389"></a>
-- Shared owner yield and measured CPU (#389)
-
-## File-store capacity refusals
-
-HTTP 507 keeps the public `code: file_store_capacity`. Supporting queues add
-`cause`, an ordinary `RuntimeCause` with `operation: outputs`, `class: http_error`,
-a stable `predicate`, and `file_capacity` evidence.
-Folder/glob preflight preserves its terminal `limit_exceeded` class while
-retaining the same predicate, evidence and HTTP status. The same cause is journalled
-as `event=file_store_capacity cause=...` and retained by worker finalization in
-`execution_cause` (or `cleanup_cause` when execution already failed). Job JSON,
-attempt diagnostics and `myce status` preserve it. Older queues/clients may omit
-it; absence is unknown. A 507 alone does not establish whether production fits.
-
-| Predicate | Refusal-time comparison |
-| --- | --- |
-| `file_store_backing` | `need_bytes > free_bytes`; `bound` is `store_allowance` or `physical_volume` when measured. |
-| `file_store_production_reserve` | `need_bytes > available_bytes`, after subtracting the uncommitted production reserve from `free_bytes`. |
-| `file_store_project_reservation` | `need_bytes > available_bytes`, after any non-production withholding and then aggregate unused project input reservations. Exact worker outputs remain exempt. |
-
-Every byte value is an unsigned count. `growth_bytes` is the new requested
-allocation after identity deduplication; `need_bytes` also includes
-`output_commitment_bytes` for other missing outputs, deduplicated against the
-request, existing uploads and each other. `free_bytes` is the effective backing
-headroom before reserve withholding. `store_free_bytes` is the store allowance
-minus allocated declared lengths; `volume_free_bytes` is `disk_free_bytes`
-minus `disk_floor_bytes` and the outstanding unwritten
-`upload_commitment_bytes`, saturating at zero. Backing headroom is the minimum
-of those two bounds. `store_limit_bytes` and `stored_bytes` retain the allowance
-and physically stored payload bytes. Optional measurements remain omitted when
-unknown; measured zero is explicit.
-
-`production_reserve_bytes` and `production_committed_bytes` explain the
-uncommitted reserve. For non-production, `production_withheld_bytes` is their
-saturating difference; for production it is zero. Reserve withholding is applied
-only after the backing check passes. `project_withheld_bytes` is the aggregate
-unused entitlement applied by the project arm. Each subtraction saturates at
-zero, producing `available_bytes`. No per-project identities, limits or usage
-breakdown enter this evidence or its public status projection.
-
-`production` records the effective classification, including the legacy
-unidentified-write exception; `identified` distinguishes that exception when
-known. `observed_at` uses the queue's injected clock at refusal; `job_id` and
-`attempt` identify an exact worker request when available. `request_id` correlates
-the response and journal event (a sanitized supplied request ID or a generated
-one). Input requests without an attempt omit `job_id`.
-
-These are immutable historical operands, not a fresh capacity reading. Later
-collection or free-space changes do not update them. A successful finalization
-retry clears its pending cause through ordinary completion. Retry only when the
-binding shortage has been relieved; changing the submission key does not free
-storage or bypass protected reservations.
