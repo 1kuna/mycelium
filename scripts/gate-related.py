@@ -31,7 +31,7 @@ SUPPLEMENTAL_CONSUMERS['internal/myce/memory_learning.go'] = ('storage_envelope_
 SUPPLEMENTAL_CONSUMERS['internal/myce/checkpoint_store_read.go'] = ('checkpoint_files_test.go',)
 
 # Compatibility guidance is exercised through the existing shared hold fixtures.
-SUPPLEMENTAL_CONSUMERS['internal/myce/compatibility_hold.go'] = ('job_hold_test.go',)
+SUPPLEMENTAL_CONSUMERS['internal/myce/compatibility_hold.go'] = ('resolve_compatibility_test.go',)
 SUPPLEMENTAL_CONSUMERS['internal/myce/host_obligations.go'] = ('host_backfill_test.go',)
 
 # The owned-session sampler is shared by Darwin and foreground Linux dev.
@@ -98,8 +98,13 @@ SUPPLEMENTAL_CONSUMERS['internal/myce/dev_worker_trace.go'] = ('environments_cpu
 SUPPLEMENTAL_CONSUMERS['internal/myce/history_persistence.go'] = (
     'control_clock_test.go', 'efficiency_test.go', 'queue_write_test.go')
 
-# Actual check-in admission decisions are exercised by the admission wait tests.
-SUPPLEMENTAL_CONSUMERS['internal/myce/admission_decision.go'] = ('admission_wait_test.go',)
+# The wire scenarios exercise planner decisions at the actual check-in seam.
+for source in ('planner_snapshot', 'planner_status'):
+    SUPPLEMENTAL_CONSUMERS[f'internal/myce/{source}.go'] = ('scenario_backend_test.go',)
+SUPPLEMENTAL_CONSUMERS['internal/myce/idle_admission.go'] = ('idle_history_test.go',)
+SUPPLEMENTAL_CONSUMERS['internal/myce/placement_support.go'] = ('resolve_test.go',)
+SUPPLEMENTAL_CONSUMERS['internal/myce/placement_wait.go'] = ('environment_dead_end_test.go', 'fan_out_test.go')
+SUPPLEMENTAL_CONSUMERS['internal/myce/worker_memory_refusal.go'] = ('launch_capacity_test.go',)
 # The Linux owner probe and its constructor are exercised by the owner-signal tests.
 SUPPLEMENTAL_CONSUMERS['internal/myce/owner_signals_darwin.go'] = ('owner_freeze_test.go',)
 for source in ('owner_signals_linux', 'owner_signals_linux_probe'):
@@ -362,7 +367,7 @@ def select(base):
 # About 12 s of race test time. A canary renamed away fails test-gate-related.py.
 CANARIES = {
     'internal/statusdoc': ('TestStatusFieldsCurrent',),
-    'internal/myce': ('TestCheckinPlanningOutcomeEquivalence', 'TestStatusReadPlanningEquivalence',
+    'internal/myce': ('TestScenario', 'TestStatusReadPlanningEquivalence',
                       'TestStatusCompactRetainedEvidence', 'TestStatusPageRendersSnapshot',
                       'TestPersistenceAndAssignmentRedelivery',
                       'TestEntryCoverageResourceFailuresKeepTypeEligible',

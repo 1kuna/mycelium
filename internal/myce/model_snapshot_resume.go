@@ -15,6 +15,33 @@ const (
 	modelSnapshotResumeHold       = "model_snapshot_resume_missing"
 )
 
+func missingModelSnapshotCapability(s Spec, m *Machine) string {
+	if len(s.ModelSnapshots) == 0 {
+		return ""
+	}
+	if m == nil || !contains(m.Capabilities, modelSnapshotsCapability) {
+		return modelSnapshotsCapability
+	}
+	if s.Resumable && !contains(m.Capabilities, modelSnapshotResumeCapability) {
+		return modelSnapshotResumeCapability
+	}
+	return ""
+}
+
+// Capabilities can change when an enrolled worker upgrades or its owner
+// configures it. Physical target compatibility is evaluated separately.
+func workerCapabilityHold(s Spec, m *Machine) *Hold {
+	if h := workerMemoryHold(m); h != nil {
+		return h
+	}
+	if capability := missingModelSnapshotCapability(s, m); capability != "" {
+		return &Hold{Kind: "worker_capability_pending", Owner: ownerOperator, Reason: "waiting for a worker capability",
+			Detail: capability, Clears: "a compatible worker reports the required capability",
+			Next: "upgrade or configure an eligible worker"}
+	}
+	return nil
+}
+
 // ModelSnapshotResumeMissing names the binding and, when known, the exact
 // cache identity required by the checkpoint.
 type ModelSnapshotResumeMissing struct {

@@ -206,7 +206,9 @@ func (f *scenarioFleet) submit(spec Spec) *Job {
 func (f *scenarioFleet) requestSubmit(spec Spec) (*Job, error) {
 	f.t.Helper()
 	// An inline run ships its source as an input blob.
-	spec.Files = FileManifest{"source.txt": f.put("source\n", "job-input")}
+	if spec.Files == nil {
+		spec.Files = FileManifest{"source.txt": f.put("source\n", "job-input")}
+	}
 	return f.client.Submit(f.ctx, spec)
 }
 

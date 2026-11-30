@@ -12,6 +12,8 @@ import (
 	"strings"
 	"time"
 
+	"mycelium/internal/planner"
+
 	"gopkg.in/yaml.v3"
 )
 
@@ -270,16 +272,16 @@ func (q *Queue) capReasonFor(j *Job, target *Machine) string {
 }
 
 func (q *Queue) batchCandidateWithResources(j *Job, m *Machine, resources map[batchResourceKey]batchResourceRoom, scans ...*placementScan) *Job {
-	if !q.admissionPass(j, m, !q.environmentFailureBlocked(j, m), predicateEnvironmentFailure) {
+	if !(!q.environmentFailureBlocked(j, m)) {
 		return nil
 	}
-	if !q.admissionPass(j, m, q.preemptionPlacementAllows(j, m), predicatePreemptionPlacement) || !q.admissionPass(j, m, q.yieldPlacementAllows(j, m), predicateYieldPlacement) {
+	if !(q.preemptionPlacementAllows(j, m)) || !(q.yieldPlacementAllows(j, m)) {
 		return nil
 	}
 	if j.Spec.childFanOut() {
 		return q.fanOutCandidateWithResources(j, m, resources)
 	}
-	if j.State != "queued" || len(m.groupMembers) > 0 && !q.admissionPass(j, m, q.mayNeedCards(j, m), predicateCardGroup) || !q.placementAllowed(j, m) || !q.admissionPass(j, m, q.checkpointReady(j, m), predicateCheckpoint) {
+	if j.State != "queued" || len(m.groupMembers) > 0 && !(q.mayNeedCards(j, m)) || !q.placementAllowed(j, m) || !(q.checkpointReady(j, m)) {
 		return nil
 	}
 	if len(scans) > 0 && scans[0].measuredRoutes != nil && m.GPU == "cpu" && plainCommandWork(j.Spec) {
@@ -294,23 +296,23 @@ func (q *Queue) batchCandidateWithResources(j *Job, m *Machine, resources map[ba
 		return nil
 	}
 	// Opted-in GPU work takes a CPU target only while no GPU target fits it (MY-54).
-	if m.GPU == "cpu" && j.Spec.cpuFallback() && !q.admissionPass(j, m, !q.gpuTargetFits(j, scans...), predicateCPUFallback) {
+	if m.GPU == "cpu" && j.Spec.cpuFallback() && !(!q.gpuTargetFits(j, scans...)) {
 		return nil
 	}
 	variants := extensionJobs(j, m, true)
-	q.admissionPass(j, m, len(variants) > 0, predicateExtensionCandidates)
+
 	for i, candidate := range variants {
 		// These final eligibility predicates cannot be changed by memory
 		// sizing. Reject incompatible routes before reducing their evidence;
 		// live room, reclaim, fairness and all remaining checks still follow.
-		if !q.admissionPass(j, m, memorySizingTargetFits(candidate, m), predicateTargetMismatch) || !q.admissionPass(j, m, toolsFit(candidate, m), predicateTools) || !q.admissionPass(j, m, nativeNetworkFits(candidate, m), predicateNativeNetwork) || !q.admissionPass(j, m, q.batchCPUCeilingFits(candidate, m, scans...), predicateCPUCeiling) {
+		if !(memorySizingTargetFits(candidate, m)) || !(toolsFit(candidate, m)) || !(nativeNetworkFits(candidate, m)) || !(q.batchCPUCeilingFits(candidate, m, scans...)) {
 			continue
 		}
 		candidate = q.sizeQualifiedCandidate(j, candidate, m, i)
 		if start != nil && !q.fits(candidate, m, m.FreeMemoryGB) {
 			continue
 		}
-		if q.admissionPass(j, m, q.capReasonFor(candidate, m) == "", predicateProjectCapacity) && q.batchResourcesFitWithScan(candidate, m, resources) {
+		if (q.capReasonFor(candidate, m) == "") && q.batchResourcesFitWithScan(candidate, m, resources) {
 			return candidate
 		}
 	}
@@ -369,7 +371,7 @@ func resourceKey(j *Job, target ...*Machine) batchResourceKey {
 }
 
 func (q *Queue) batchResourcesFitWithScan(j *Job, m *Machine, resources map[batchResourceKey]batchResourceRoom) bool {
-	if !q.admissionHold(j, m, q.variantParityHold(j, m), predicateVariantParity) {
+	if !(q.variantParityHold(j, m) == nil) {
 		return false
 	}
 	key := resourceKey(j, m)
@@ -401,7 +403,7 @@ func (q *Queue) batchResourcesFitWithScan(j *Job, m *Machine, resources map[batc
 			resources[key] = room
 		}
 	}
-	return q.admissionPass(j, m, room.ok, predicateReleasePlan) && q.admissionPass(j, m, q.fitsResources(j, &room.machine, room.memory), predicateResources)
+	return (room.ok) && (q.fitsResources(j, &room.machine, room.memory))
 }
 func (q *Queue) batchResourceProjection(j *Job, m *Machine) batchResourceRoom {
 	plan, yield := q.ordinaryRoomPlan(j, m, true)
@@ -469,24 +471,15 @@ func (q *Queue) batchReclaimableGB(j *Job, m *Machine) float64 {
 func (q *Queue) candidate(m *Machine, excluded map[string]bool, scans ...*placementScan) *Job {
 	return q.candidates(m, scans...).pick(excluded)
 }
-func (q *Queue) plannedPick(m *Machine, scan *placementScan) *Job {
-	if t := q.admissionTrace; t != nil {
-		previous := t.selecting
-		t.selecting = true
-		defer func() { t.selecting = previous }()
-	}
-	return q.immediateCandidate(q.assignmentPlan(scan)[targetKey(m)], m)
-}
-
 func (q *Queue) immediateCandidate(best *Job, m *Machine) *Job {
 	if best != nil {
-		if !q.admissionGate(best, m, q.workerRAMGate(best, m) == nil, predicateLaunchCapacity) {
+		if !(q.workerRAMGate(best, m) == nil) {
 			return nil
 		}
-		if !q.admissionGate(best, m, !q.preemptionReleasesPending(best), predicateReleasePending) || !q.admissionGate(best, m, !q.preparationActive(m), predicatePreparationActive) || !q.admissionGate(best, m, !q.preparationStopping(m), predicatePreparationStopping) || !q.admissionGate(best, m, q.calls[best.ID] == nil, predicateModelCall) || !q.admissionGate(best, m, q.fits(best, m, m.FreeMemoryGB) && q.poolCustodyAllows(best, m), predicateResources) {
+		if !(!q.preemptionReleasesPending(best)) || !(!q.preparationActive(m)) || !(!q.preparationStopping(m)) || !(q.calls[best.ID] == nil) || !(q.fits(best, m, m.FreeMemoryGB) && q.poolCustodyAllows(best, m)) {
 			return nil
 		}
-		if !q.admissionGate(best, m, environmentReady(best, m), predicateEnvironment) {
+		if !(environmentReady(best, m)) {
 			return nil
 		}
 	}
@@ -502,247 +495,22 @@ func (q *Queue) plannerMachines() []*Machine {
 	return machines
 }
 
-// queueProjection uses the dispatch comparator on each eligible machine with
-// current batch reservations released. Order is conditional on current inventory
-// and usage: future arrivals, usage and which worker frees first can change it.
-// The holds are the scheduler's wait for each queued job, computed once here;
-// status reads them rather than evaluating the wait again.
-func (q *Queue) queueProjection() (map[string]int, map[string]string, map[string]*Hold) {
-	order, reasons, holds := map[string]int{}, map[string]string{}, map[string]*Hold{}
-	scan := q.placementScan()
-	sets := make([]*candidateSet, 0, len(q.s.Machines))
-	immediate := map[string]*Machine{}
-	for _, m := range scan.machines {
-		// Explain the current admissible target, even when the queue-order
-		// projection also includes a cheaper host whose capacity is occupied.
-		if j := q.plannedPick(m, scan); j != nil && q.workerIdle(m, j) && q.placementAllowed(j, m) && q.checkpointReady(j, m) {
-			if previous := immediate[j.ID]; previous == nil || q.targetPlacementBetter(j, m, previous, scan) {
-				immediate[j.ID] = m
-			}
-		}
-		copy := *m // Projection changes only this scalar memory value; inventory stays read-only.
-		cards := m.groupMembers
-		if len(cards) == 0 {
-			cards = []*Machine{m}
-		}
-		least := math.Inf(1)
-		for _, card := range cards {
-			free := card.FreeMemoryGB
-			for _, r := range q.liveJobs() {
-				if batchOnTarget(r, card) && batchReservesCapacity(r) {
-					free += deviceShareGB(r)
-				}
-			}
-			least = min(least, free)
-		}
-		copy.FreeMemoryGB = least * float64(len(cards))
-		// Projection only changes exclusions, never queue state or inventory.
-		// Reuse the same read-only planning pass for every projected position.
-		sets = append(sets, q.buildCandidates(&copy, scan))
-	}
-	for _, j := range q.liveJobs() {
-		if j.State != "queued" {
-			continue
-		}
-		holds[j.ID] = q.waitHold(j, scan)
-		reasons[j.ID] = holds[j.ID].Detail
-	}
-	excluded := map[string]bool{}
-	for n := 1; ; n++ {
-		best, selected := q.nextProjection(sets, excluded, scan, false)
-		if best == nil {
-			break
-		}
-		order[best.ID] = n
-		excluded[best.ID] = true
-		target := selected.m
-		if current := immediate[best.ID]; current != nil {
-			target = current
-		}
-		// Explain the first competing job, not a separate UI ordering heuristic.
-		winner := selected.pick(nil)
-		base := "waiting for a worker to pull this job; " + valueReason(q.placementValues(scan)[hostID(target)], target)
-		live := q.s.Machines[target.ID]
-		for _, view := range q.placementTargets(live) {
-			if sameTarget(view, target) {
-				live = view
-				break
-			}
-		}
-		busy := !q.workerBatchIdle(live)
-		batchSlotAllocated := busy
-		sharedWith := 0
-		if busy {
-			if n, ok := q.deviceCoTenants(live, best, true); ok && q.cardSettled(live) && !q.gpuSharingBlocked(best, live) {
-				sharedWith, busy = n, false
-			}
-		}
-		if call := q.calls[best.ID]; call != nil {
-			busy = !q.callCanUse(live, call)
-		}
-		if busy || !q.fits(best, live, live.FreeMemoryGB) {
-			base = reservationWaitReason(live, batchSlotAllocated && sharedWith == 0, sharedWith)
-			if why := q.cardWaitingReason(best, live); why != "" {
-				base = why
-			}
-		}
-		if !environmentReady(best, target) {
-			if busy {
-				base += "; " + strings.Replace(environmentWaitingReason(best, target), "building environment:", "environment not ready:", 1)
-			} else {
-				base = environmentWaitingReason(best, target)
-			}
-		}
-		if h := holds[best.ID]; h != nil && h.Kind == "waiting_for_builder" {
-			base = h.Detail
-		}
-		base += "; " + selected.fairExplanation(best)
-		if winner.ID == best.ID {
-			reasons[best.ID] = base + "; next in line"
-			continue
-		}
-		ahead := winner.Spec.Name + " goes first"
-		if q.comparePriority(winner.Spec, best.Spec) < 0 {
-			ahead = q.priorityMatch(winner.Spec).Tier + " work goes first"
-		} else if winner.Spec.Project != best.Spec.Project && fairResourceFamily(winner.Spec) == fairResourceFamily(best.Spec) {
-			if selected.score(winner, target) < selected.score(best, target)-1e-6 {
-				ahead = fmt.Sprintf("%s goes first (%s is ahead of its fair share)", winner.Spec.Project, best.Spec.Project)
-			} else if selected.active(winner) < selected.active(best)-1e-6 {
-				ahead = winner.Spec.Project + " goes first (same-tier fair turn)"
-			}
-		}
-		reasons[best.ID] = base + "; " + ahead
-	}
-	return order, reasons, holds
-}
-
-// Admission reservations do not measure compute load. Keep the selected
-// planner target and its measured RAM evidence visible without claiming busy CPUs.
-func reservationWaitReason(m *Machine, batchSlot bool, sharedWith int) string {
-	parts := []string{"waiting for reserved capacity on " + m.ID}
-	if batchSlot {
-		parts = append(parts, "batch slot allocated")
-	}
-	if sharedWith > 0 {
-		parts = append(parts, fmt.Sprintf("device %s shared with %d attempts; %.1f GiB device memory free", m.Device, sharedWith, m.FreeMemoryGB))
-	}
-	parts = append(parts, fmt.Sprintf("CPU %d/%d cores reserved; utilization unknown", m.CPUInUseCores, m.EffectiveCPUCores))
-	if m.HostMemoryMeasured && m.HostMemoryError == "" {
-		parts = append(parts, fmt.Sprintf("RAM live %.1f GiB available; %.1f GiB reserved; %.1f GiB admission headroom", m.HostAvailableMemoryGB, m.HostMemoryInUseGB, m.FreeHostMemoryGB))
-	} else {
-		parts = append(parts, "RAM live availability unknown")
-	}
-	return strings.Join(parts, "; ")
-}
 func (q *Queue) waitReason(j *Job, scans ...*placementScan) string {
-	return q.waitHold(j, scans...).Detail
+	h := q.waitHold(j, scans...)
+	if h.Detail != "" {
+		return h.Detail
+	}
+	return h.Reason
 }
 
-// waitHold is the scheduler's current reason for a queued job, tagged with the
-// mechanism that produced it. Each branch names its kind where it decides, so
-// status and resolve never infer the mechanism from the reason text.
-func (q *Queue) waitHold(j *Job, scans ...*placementScan) *Hold {
+func (q *Queue) waitHold(j *Job, _ ...*placementScan) *Hold {
 	if c := q.calls[j.ID]; c != nil {
 		return q.callWait(c)
 	}
-	if h := q.checkpointInputHold(j); h != nil {
+	if h := q.jobHold(j, false); h != nil {
 		return h
 	}
-	// Every target's checkpoint admission fails while the queue's own root is
-	// unreachable, so that is the wait for runnable work, whatever else holds it.
-	if j.State == "queued" && needsNASCheckpoint(j) && !q.checkpointsAvailable() && dependencyReady(j) {
-		return newHold("checkpoint_root", "NAS checkpoint root is unreachable")
-	}
-	if j.State == "queued" && q.launchCapacityPending(j) {
-		return launchCapacityHold(j)
-	}
-	if why := q.yieldWaitReason(j); why != "" {
-		return newHold("scarce_host_yield", why)
-	}
-	// Yield projections are advice. A queued demand's wait follows the ordinary
-	// admission checks, using current capacity even when no relocation is possible.
-	retry := q.hostRetryStorageWait(j, scans...)
-	if retry != nil && retry.Kind != hostAvoidanceHold {
-		return retry
-	}
-	if !dependencyReady(j) {
-		if j.Spec.After != nil && j.Spec.After.Piece == "" {
-			return newHold("upstream", "waiting for upstream producer success")
-		}
-		return newHold("upstream", "waiting for accepted producer piece")
-	}
-	if h := q.fanOutCapHold(j); h != nil {
-		return h
-	}
-	if h := fanOutDispatchedHold(j); h != nil {
-		return h
-	}
-	if h := q.variantParityWait(j); h != nil {
-		return h
-	}
-	if g := j.Spec.Needs.GPU; g != nil && g.Devices != nil {
-		found := false
-		for _, target := range q.planningMachines(scans...) {
-			if !target.Gone && q.jobAllowsMachine(j, target.ID) && deviceAllowed(j, target) && target.MemoryError == "" && (len(j.Spec.Needs.Platform.Required) == 0 || slices.Contains(j.Spec.Needs.Platform.Required, target.GPU)) {
-				found = true
-				break
-			}
-		}
-		if !found {
-			return newHold("no_matching_device", "no_matching_device: no selected device is online and compatible")
-		}
-	}
-	if reason := q.capReason(j); reason != "" {
-		return newHold("project_cap", reason)
-	}
-	authored := j // Explained as submitted; the model's sizing serves placement checks.
-	if model, ok := q.model(j.Spec.Needs.Model); ok && j.Spec.Needs.MemoryGB == 0 {
-		copy := cloneJob(j)
-		copy.Spec.Needs.MemoryGB = model.MemoryGB
-		copy.Spec.Needs.HostMemoryGB = model.HostMemoryGB
-		j = &copy
-	}
-	if h := q.checkpointTargetWait(j, scans...); h != nil {
-		return h
-	}
-	if h := q.holdWait(j, scans...); h != nil {
-		return h
-	}
-	if h := q.targetWait(j, scans...); h != nil && (retry == nil || h.Kind == "memory_capacity") {
-		return h
-	}
-	if retry != nil {
-		return retry
-	}
-	machines := map[string]*Machine{}
-	for _, m := range q.planningMachines(scans...) {
-		if q.projectAllows(j.Spec.Project, m.ID) {
-			machines[targetKey(m)] = m
-		}
-	}
-	if reason := q.environmentFailureWaitingReason(j, machines); reason != "" {
-		if strings.HasPrefix(reason, "no-buildable-worker:") {
-			return newHold("no_buildable_worker", reason)
-		}
-		return newHold("waiting_for_builder", reason)
-	}
-	if reason := q.preparationWaitingReason(j, machines); reason != "" {
-		h := newHold("waiting_for_builder", reason)
-		h.Reason = reason
-		h.Clears = "the worker reports completion or release of the preparation"
-		return h
-	}
-	if reason := q.hostBackfillWaitingReason(j, q.placementScan(scans...)); reason != "" {
-		if strings.HasPrefix(reason, memoryWaitReason+":") {
-			return newHold(memoryWaitReason, reason)
-		}
-		return newHold("host_backfill", reason)
-	}
-	h := q.waitingHold(j, machines, q.s.Jobs)
-	if h.Kind == "waiting_for_worker" || h.Kind == "no_eligible_host" {
-		h.Detail = q.noFitDetail(authored, h.Kind == "waiting_for_worker", scans...)
-	}
-	return h
+	return plannerHold(planner.Reason{Kind: planner.StartingSoon})
 }
 
 // Deficit uses only competing runnable projects. An absent project reserves no

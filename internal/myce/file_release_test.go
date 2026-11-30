@@ -514,7 +514,6 @@ func TestFileReleaseReferenceChangeDuringCommit(t *testing.T) {
 				t.Fatal("fixture began with the wrong collection scope", p)
 			}
 			// Hold apply after plan inspection and before the commit lock.
-			drainAdmissionWait(t, q)
 			entered, unblock := make(chan struct{}), make(chan struct{})
 			resume := sync.OnceFunc(func() { close(unblock) })
 			defer resume()

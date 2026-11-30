@@ -172,9 +172,8 @@ type placementScan struct {
 	values           map[string]*hostValue
 	machines         []*Machine
 	sets             map[string]*candidateSet
+	groupFences      map[*Machine]*Job
 	live             map[string]bool
-	assignments      map[string]*Job
-	planBuilds       int
 	rankingBuilds    int
 	livenessBuilds   int
 	candidateBuilds  int
@@ -265,188 +264,16 @@ func (q *Queue) placementLiveness(scan *placementScan) map[string]bool {
 	return scan.live
 }
 
-func (q *Queue) assignmentPlan(scan *placementScan) map[string]*Job {
-	if scan.assignments != nil {
-		return scan.assignments
-	}
-	scan.planBuilds++
-	scan.assignments = map[string]*Job{}
-	if len(q.s.WorkObservations) != 0 && len(scan.machines) > 1 {
-		scan.measuredRoutes = map[*Machine]map[string]bool{}
-	}
-	q.placementValues(scan)
-	q.placementLiveness(scan)
-	sets := make([]*candidateSet, 0, len(scan.machines))
-	hasStages := false
-	for _, m := range scan.machines {
-		set := q.candidates(m, scan)
-		sets = append(sets, set)
-		hasStages = hasStages || len(set.stages) > 0
-	}
-	excluded := map[string]bool{}
-	for {
-		j, selected := q.nextProjection(sets, excluded, scan, true)
-		if j == nil {
-			break
-		}
-		turn := selected.m.ID
-		if hasStages {
-			j, selected = q.readyPipelineStage(j, selected, sets, excluded, scan)
-		}
-		// Keep production's existing preparation turn, and honor a target
-		// whose release this demand already requested. Both have passed this
-		// scan's candidate eligibility checks; stale custody alone cannot
-		// withhold capacity. Other cold winners leave room for ready work.
-		if !q.admissionGate(j, selected.m, environmentReady(j, selected.m) || preparationOwnsTurn(j), predicateEnvironment) {
-			excluded[j.ID] = true
-			continue
-		}
-		if faster := q.fasterMeasuredLane(j, selected.m, scan); faster != nil {
-			q.recordAdmissionPlacementElsewhere(j, faster)
-		} else {
-			excluded[j.ID] = true
-			scan.assignments[targetKey(selected.m)] = j
-			q.recordAdmissionPlacementElsewhere(j, selected.m)
-		}
-		remaining := sets[:0]
-		for _, s := range sets {
-			// A check-in offers one next attempt, even on a multi-device worker.
-			// A stage on a peer worker uses the original worker's turn as well.
-			if s.m.ID != selected.m.ID && s.m.ID != turn {
-				remaining = append(remaining, s)
-			}
-		}
-		sets = remaining
-	}
-	return scan.assignments
-}
-
-func preparationOwnsTurn(j *Job) bool {
-	return j.Spec.Priority == "production" || j.PreemptionPlacement != nil && len(j.PreemptionPlacement.Releases) > 0
-}
-
-// Choose the project using normal fair order. A fitting downstream stage can
-// use that project's turn on the same physical host, including a CPU target
-// beside a separate GPU target. Comparing projects still uses the root.
-func (q *Queue) readyPipelineStage(root *Job, selected *candidateSet, sets []*candidateSet, excluded map[string]bool, scan *placementScan) (*Job, *candidateSet) {
-	if !freshPipelineRoot(root) || !environmentReady(root, selected.m) {
-		return root, selected
-	}
-	var best *Job
-	var target *candidateSet
-	for _, set := range sets {
-		if hostID(set.m) != hostID(selected.m) {
-			continue
-		}
-		for _, stage := range set.stages {
-			if excluded[stage.ID] || !q.pipelineStagePrecedes(stage, root) || !q.immediateProjectionFits(stage, set.m, scan) || q.immediateCandidate(stage, set.m) == nil {
-				continue
-			}
-			if best == nil || stage.ID != best.ID && set.before(stage, best) || stage.ID == best.ID && q.projectionTargetBetter(stage, best, set.m, target.m, scan, true) {
-				best, target = stage, set
-			}
-		}
-	}
-	if best != nil {
-		return best, target
-	}
-	return root, selected
-}
-
-// Shared with queueProjection: every target offers its next admissible fair
-// winner after earlier jobs have been claimed. Value only compares targets
-// offering that same job. Dispatch requires live free capacity; existing strict
-// completion/affinity
-// choices can select preparation instead of an immediate start.
-func (q *Queue) nextProjection(sets []*candidateSet, excluded map[string]bool, scan *placementScan, immediate bool) (*Job, *candidateSet) {
-	var best *Job
-	var selected *candidateSet
-	var peers []completionPeer
-	for _, set := range sets {
-		winner := set.pick(excluded, immediate)
-		if winner == nil {
-			continue
-		}
-		// Background copies yield to foreground commands in the existing worker.
-		// Builds and stopping preparations still fence admission.
-		if immediate && !q.immediateProjectionFits(winner, set.m, scan) {
-			continue
-		}
-		if immediate && len(q.s.WorkObservations) != 0 {
-			peers = append(peers, completionPeer{winner, set})
-		}
-		if best == nil || winner.ID != best.ID && set.before(winner, best) || winner.ID == best.ID && q.projectionTargetBetter(winner, best, set.m, selected.m, scan, immediate) {
-			best, selected = winner, set
-		}
-	}
-	if len(peers) > 1 {
-		return q.fasterReadyTarget(best, selected, peers)
-	}
-	return best, selected
-}
-
 func (q *Queue) immediateProjectionFits(j *Job, m *Machine, scan *placementScan) bool {
-	return q.admissionGate(j, m, !q.launchCapacityBlocked(j, m), predicateLaunchCapacity) &&
-		q.admissionGate(j, m, q.workerRAMGate(j, m) == nil, predicateLaunchCapacity) &&
-		q.admissionGate(j, m, !q.preemptionReleasesPending(j), predicateReleasePending) &&
-		q.admissionGate(j, m, scan.live[m.ID], predicateWorkerNotLive) &&
-		q.admissionGate(j, m, q.batchSlotFree(m, j), predicateBatchSlot) &&
-		q.admissionGate(j, m, !q.preparationActive(m), predicatePreparationActive) &&
-		q.admissionGate(j, m, !q.preparationStopping(m), predicatePreparationStopping) &&
-		q.admissionGate(j, m, q.calls[j.ID] == nil, predicateModelCall) &&
-		q.admissionGate(j, m, q.fits(j, m, m.FreeMemoryGB), predicateResources)
-}
-
-// Immediate capacity wins over an unready host's value or identity. Keep the
-// existing strict completion/affinity choice within an equal-value band (for
-// example preparing software beside an already resident model).
-func (q *Queue) projectionTargetBetter(j, peer *Job, a, b *Machine, scan *placementScan, immediate bool) bool {
-	if writer := modelResumeWriter(j); writer != "" && (a.ID == writer) != (b.ID == writer) {
-		return a.ID == writer
-	}
-	ar, br := environmentReady(j, a), environmentReady(peer, b)
-	if ah, bh := repeatedHostStop(j, a), repeatedHostStop(peer, b); ah != bh && (!immediate || ar == br) {
-		return !ah
-	}
-	if immediate && ar && br &&
-		q.s.HostMaintenance[hostID(a)].LastResort == q.s.HostMaintenance[hostID(b)].LastResort {
-		if preference := q.comparePlacementPreferences(j, a, b); preference != 0 {
-			return preference < 0
-		}
-		af, bf := q.resourceHintsFit(j, a), q.resourceHintsFit(peer, b)
-		if af != bf {
-			return af
-		}
-	}
-	if !immediate || ar && br {
-		return q.targetPlacementBetter(j, a, b, scan)
-	}
-	if ar != br {
-		if value, _ := q.valueCompare(a, b, scan); value != 0 {
-			return ar
-		}
-		if j.Spec.extensionJob() {
-			if q.capabilityPlacementBetterWithTie(j, a, b, false, scan) {
-				return true
-			}
-			if q.capabilityPlacementBetterWithTie(j, b, a, false, scan) {
-				return false
-			}
-		} else {
-			if q.placementBetterWithTie(j, a, b, false, scan) {
-				return true
-			}
-			if q.placementBetterWithTie(j, b, a, false, scan) {
-				return false
-			}
-		}
-		return ar
-	}
-	return q.targetPlacementBetter(j, a, b, scan)
-}
-
-func (q *Queue) resourceHintsFit(j *Job, m *Machine) bool {
-	return memoryHintsFit(j, m) && q.diskHintsFit(j, m)
+	return (!q.launchCapacityBlocked(j, m)) &&
+		(q.workerRAMGate(j, m) == nil) &&
+		(!q.preemptionReleasesPending(j)) &&
+		(scan.live[m.ID]) &&
+		(q.batchSlotFree(m, j)) &&
+		(!q.preparationActive(m)) &&
+		(!q.preparationStopping(m)) &&
+		(q.calls[j.ID] == nil) &&
+		(q.fits(j, m, m.FreeMemoryGB))
 }
 
 func valueReason(h *hostValue, m *Machine) string {

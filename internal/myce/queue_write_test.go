@@ -25,7 +25,6 @@ func TestQueueSQLiteWriteBlocksOtherWritersButServesCommittedRead(t *testing.T) 
 			m := machine("writer", "fake")
 			check(t, q, m, nil)
 			j := submit(t, q, spec("experiment"))
-			drainAdmissionWait(t, q)
 			entered, resume := make(chan struct{}), make(chan struct{})
 			unblock := sync.OnceFunc(func() { close(resume) })
 			defer unblock()
@@ -102,7 +101,6 @@ func TestQueueSQLiteCommitFailureDoesNotPublishAssignment(t *testing.T) {
 	m := machine("writer", "fake")
 	check(t, q, m, nil)
 	j := submit(t, q, spec("experiment"))
-	drainAdmissionWait(t, q)
 	// Accept all row statements and fail at COMMIT. The SQL connection must
 	// also be reusable after database/sql ends the failed transaction.
 	if _, err := q.db.Exec(`PRAGMA foreign_keys=ON;
@@ -364,7 +362,6 @@ func TestQueueSQLiteCancelledHistorySweepSkipsWrite(t *testing.T) {
 			}
 			clock.Advance(jobRecordRetention + time.Second)
 			check(t, q, m, nil)
-			drainAdmissionWait(t, q)
 
 			q.mu.Lock()
 			blocked := q.expiryBlocked(j.ID, q.s.Jobs[j.ID], clock.Now())

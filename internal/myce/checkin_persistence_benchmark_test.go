@@ -18,7 +18,6 @@ func BenchmarkCheckinPersistence(b *testing.B) {
 
 func benchmarkCheckinPersistence(b *testing.B, manifests bool) {
 	q, workers := candidateCostFixture(b)
-	admissionWaitBenchmarkSettle(q)
 	clock := q.clock.(*workerFakeClock)
 	if manifests {
 		// The #661 fixture used 768 input references per job. Add them only to
@@ -43,7 +42,6 @@ func benchmarkCheckinPersistence(b *testing.B, manifests bool) {
 	if err := q.update(func() error { return nil }); err != nil {
 		b.Fatal(err)
 	}
-	admissionWaitBenchmarkSettle(q)
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal(durableQueueRecord(b, q.db, "state"), &fields); err != nil {
 		b.Fatal(err)
@@ -88,7 +86,6 @@ func benchmarkCheckinPersistence(b *testing.B, manifests bool) {
 			b.Fatal(err)
 		}
 	}
-	admissionWaitBenchmarkSettle(q)
 	b.StopTimer()
 	usedCPU := benchmarkCPU() - cpu
 	info, err := os.Stat(dbPath + "-wal")

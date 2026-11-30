@@ -31,12 +31,6 @@ func TestStatusJSONPressureView(t *testing.T) {
 		}},
 		{ID: "unrelated-job", State: "queued", Spec: myce.Spec{Name: "unrelated"}},
 	}}
-	history.Jobs[0].AdmissionWait = &myce.AdmissionWaitEvidence{
-		First:        &myce.AdmissionWaitSnapshot{Predicate: "first"},
-		Latest:       &myce.AdmissionWaitSnapshot{Predicate: "latest"},
-		Transitions:  []*myce.AdmissionWaitSnapshot{{Predicate: "transition"}},
-		HistoryBytes: 123,
-	}
 	history.Jobs[0].AttemptHistory[0].StagingTimings = &myce.StagingTimings{StartedAt: time.Date(2026, 11, 13, 12, 0, 0, 0, time.UTC), CacheHits: 1}
 	history.Jobs[0].AttemptHistory[0].LaunchTimings = &myce.LaunchTimings{
 		AssignmentReceivedAt: history.Jobs[0].AttemptHistory[0].StagingTimings.StartedAt,
@@ -100,9 +94,7 @@ func TestStatusJSONPressureView(t *testing.T) {
 	compactJSON := captureJoiningOutput(t, func() error {
 		return run([]string{"status", "12345678", "--json", "--queue", server.URL})
 	})
-	if err := json.Unmarshal([]byte(compactJSON), &job); err != nil || job.AdmissionWait == nil ||
-		job.AdmissionWait.First == nil || job.AdmissionWait.Latest == nil || job.AdmissionWait.HistoryBytes != 123 ||
-		len(job.AdmissionWait.Transitions) != 0 || len(job.AttemptHistory) != 2 {
+	if err := json.Unmarshal([]byte(compactJSON), &job); err != nil || len(job.AttemptHistory) != 2 {
 		t.Fatalf("unexpected current job evidence: %v %s", err, compactJSON)
 	}
 	out = captureJoiningOutput(t, func() error { return run([]string{"status", "--history", "--queue", server.URL, "12345678"}) })
@@ -121,9 +113,6 @@ func TestStatusJSONPressureView(t *testing.T) {
 		}
 		if first.StagingTimings == nil || first.StagingTimings.CacheHits != 1 {
 			t.Fatal("status history lost staging evidence", evidence)
-		}
-		if e := job.AdmissionWait; e == nil || len(e.Transitions) != 1 || e.Transitions[0].Predicate != "transition" {
-			t.Fatal("status history lost admission transitions", evidence)
 		}
 		if launch := first.LaunchTimings; launch == nil || len(launch.Phases) != 1 ||
 			launch.Phases[0].Phase != "custodian_setup" || launch.Phases[0].Seconds != 1.25 {

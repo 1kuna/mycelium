@@ -36,7 +36,8 @@ func TestStagingCooldownReleasesGPUAndSurvivesRestart(t *testing.T) {
 		return r
 	}
 	first := refuse(check(t, q, a, nil).Job, true)
-	if got := status(); got.ExecutionRelease != "pending" || got.Hold == nil || got.Hold.Kind != hostAvoidanceHold {
+	if got := status(); got.ExecutionRelease != "pending" || got.Hold == nil || got.Hold.Kind != "waiting_for_worker" ||
+		got.DiagnosticCode != hostAvoidanceHold {
 		t.Fatalf("missing storage hold or release fence: release=%s hold=%+v", got.ExecutionRelease, got.Hold)
 	}
 	s.AllowedMachines = []string{a.ID}
@@ -67,7 +68,8 @@ func TestStagingCooldownReleasesGPUAndSurvivesRestart(t *testing.T) {
 	}
 	got := status()
 	if got.Attempt != 2 || got.ExecutionRelease != "confirmed" || got.Losses != 0 || got.InfrastructureRetries != 0 ||
-		got.Hold == nil || got.Hold.Kind != hostAvoidanceHold || got.Finding == nil || got.Finding.Code != hostAvoidanceHold {
+		got.Hold == nil || got.Hold.Kind != "waiting_for_worker" || got.DiagnosticCode != hostAvoidanceHold ||
+		got.Finding == nil || got.Finding.Code != hostAvoidanceHold {
 		t.Fatalf("storage hold lost after restart: %+v", got)
 	}
 	clock.Advance(7 * time.Second)

@@ -283,9 +283,10 @@ func logicalCPUs(m *Machine) int {
 }
 
 func executionTargetMatches(s Spec, m *Machine) bool {
-	if !sharedInputsFit(s, m) {
-		return false
-	}
+	return sharedInputsFit(s, m) && executionTargetShapeMatches(s, m)
+}
+
+func executionTargetShapeMatches(s Spec, m *Machine) bool {
 	if len(s.Targets) == 0 {
 		return true
 	}

@@ -466,7 +466,7 @@ func (q *Queue) checkinMachineAttempts(m *Machine, reports []AttemptReport, prog
 	// Otherwise startup recovery can keep accepting and refusing replacements,
 	// never reaching its empty collection and fresh-session handoff.
 	if m.Leaving {
-		q.skipAdmissionSelection(m, predicateLeaving)
+
 		active := len(reports) > 0
 		for _, j := range q.liveJobs() {
 			active = active || j.Machine == m.ID && j.Session == m.Session && (j.State == "running" || j.State == "stopping") && !j.ReleaseConfirmed
@@ -480,32 +480,13 @@ func (q *Queue) checkinMachineAttempts(m *Machine, reports []AttemptReport, prog
 	// Refuse admission before assign creates an attempt or history. Refunding
 	// an offered identity would allow stale results to match a reused attempt.
 	if workerMemoryHold(m) != nil {
-		q.skipAdmissionSelection(m, predicateWorkerMemoryContract)
+
 		return
 	}
 	if recovering || cleanup {
-		if recovering {
-			q.skipAdmissionSelection(m, predicateRecovering)
-		} else {
-			q.skipAdmissionSelection(m, predicateCleanup)
-		}
 		return
 	}
-	q.skipAdmissionSelection(m, predicateSelectionNotReached)
-	var best *Job
-	var target *Machine
-	scan := q.placementScan()
-	for _, candidate := range q.placementTargets(m) {
-		j := q.plannedPick(candidate, scan)
-		if j != nil && q.admissionGate(j, candidate, q.batchSlotFree(candidate, j), predicateBatchSlot) && (best == nil || q.candidates(candidate, scan).before(j, best)) {
-			best, target = j, candidate
-		}
-	}
-	if best != nil && !q.offerExtensionPreparationBeforeAssignment(m, target, best, reply) {
-		q.recordAdmissionSelection(best, target)
-		out := q.assign(best, target, scan)
-		reply.Attempts = append(reply.Attempts, attemptOffer(&out))
-	}
+	q.checkinPlannerOffers(m, reply)
 }
 
 // Historical records carry explicit migration guidance; names are never parsed

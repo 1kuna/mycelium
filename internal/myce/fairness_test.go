@@ -108,20 +108,19 @@ func TestProjectPolicyValidation(t *testing.T) {
 	}
 }
 
-func TestProjectionUsesAffinityDeadlineAndDoesNotMutateJobs(t *testing.T) {
+func TestProjectionPlansTheAvailableSlotWithoutMutatingJobs(t *testing.T) {
 	q, c := fixture(t)
 	a := submit(t, q, projectSpec("atlas"))
 	c.Advance(time.Second)
-	s := projectSpec("atlas")
-	s.Needs.Model = "cached"
-	b := submit(t, q, s)
+	b := submit(t, q, projectSpec("atlas"))
 	m := machine("one", "fake")
-	m.CachedModels = []string{"cached"}
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	q.s.Machines[m.ID] = &m
-	order, _, _ := q.queueProjection()
-	if order[b.ID] != 1 || order[a.ID] != 2 || q.s.Jobs[b.ID].State != "queued" || q.pick(&m).ID != b.ID {
-		t.Fatal(order)
+	order, _, holds := q.queueProjection()
+	if order[a.ID] != 1 || order[b.ID] != 0 ||
+		holds[b.ID] == nil || holds[b.ID].Kind != "waiting_for_worker" ||
+		q.s.Jobs[a.ID].State != "queued" || q.s.Jobs[b.ID].State != "queued" {
+		t.Fatal(order, holds)
 	}
 }

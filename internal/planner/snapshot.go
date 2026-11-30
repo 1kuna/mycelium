@@ -17,6 +17,7 @@ type Snapshot struct {
 type Memory struct {
 	Total, Free  int64
 	Measured     bool
+	Fixed        bool // A discrete device's usable budget from a worker without a free-memory sample.
 	IdleBurst    int64
 	OwnerReserve int64
 	StopMargin   int64
@@ -45,14 +46,18 @@ type Slice struct {
 
 type Machine struct {
 	ID, OS, Arch                string
+	Host                        string // Worker views on one physical host share RAM and cores.
 	OffLimits, Departed         bool
 	OwnerUnavailable, Preparing bool
 	OwnerPresent                bool
+	LastResort                  bool
+	SingleBatch                 bool // Legacy worker admits one batch attempt across all its views.
 	Isolation                   []string
 	RAM                         Memory
 	Cores                       int
 	Devices                     []Device
 	Disks                       []Disk
+	StorageChecked              bool // The queue already checked storage for legacy workers.
 	Slice                       *Slice
 	// Scarcity is the caller's measured or configured relative value. A
 	// machine with an accelerator also costs more for CPU-only work.
@@ -88,7 +93,10 @@ type Job struct {
 	Fairness          int
 	QueuedAt          time.Time
 	Continuation      bool
+	Deadline          time.Time
+	Front             int
 	Wait              Wait // PausedByYou, WaitingUpstream, NeedsYou or Preparing, from job state.
+	Blocker           Reason
 	Isolation         []string
 	Variants          []Variant
 	Requirement       Requirement
@@ -119,10 +127,16 @@ type Variant struct {
 	RAM, DeviceRAM        Size             // DeviceRAM is per device. Unified RAM is combined below.
 	DiskBytes             map[string]int64 // Affected volume IDs. The first machine volume also guards admission.
 	Preparing             bool
+	Fallback              bool   // An explicitly opted-in CPU path for GPU work.
+	HintsFit              bool   // The target can satisfy the job's advisory resource hints.
+	Wait                  Reason // A temporary launch or custody constraint on this route.
 }
 
 type Size struct {
 	Peak, FamilyPeak, Hint, Prior int64
+	Minimum                       int64 // A declared hard requirement, independent of learned size.
+	Commitment                    int64 // Reservation supplied by the current admission contract.
+	CommitmentKnown               bool  // The adjacent scalar worker may admit an explicit zero card charge.
 	// Raised is a learned retry estimate after a measured stop. On unified
 	// machines provide combined measurements in RAM, with DeviceRAM zero.
 	Raised     int64
@@ -170,6 +184,9 @@ type Move struct {
 type Reason struct {
 	Kind                                Wait
 	Machine, Pool                       string
+	Code, Summary, Detail               string
+	Next                                string
+	Until                               time.Time
 	Need, Free, Margin, Held, Available int64
 	Measured                            bool
 }

@@ -150,13 +150,14 @@ the next action when the queue has one. Read it once and follow the action.
 
 - Keep the job and its key through every wait. A new submission only
   duplicates the work.
-- `host_cooldown` gives the earliest retry on a host after an interruption
-  there; the job tries other compatible hosts meanwhile.
+- After a command failure the placement planner prefers another compatible
+  host during cooldown. If a worker-local interruption temporarily blocks a
+  route, the wait can include its retry time.
 - Fix what's yours: your needs, inputs, lock or recipe. Send operator-owned
   holds to the host owner with the job ID, attempt and typed reason.
 - Run heavy work through the queue, not locally around a hold.
 
-[Holds](references/waiting.md) explains each kind.
+[Holds](references/waiting.md#holds) explains the placement reasons and what to do.
 
 ## 6. Results
 

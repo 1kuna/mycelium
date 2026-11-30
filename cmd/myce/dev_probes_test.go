@@ -312,7 +312,7 @@ cat expected > effect`}
 			return false
 		}
 		h := current.Hold
-		return h.Kind == "host_maintenance" && h.Owner == "operator" &&
+		return h.Kind == "needs_owner" && current.DiagnosticCode == "host_maintenance" && h.Owner == "operator" &&
 			strings.Contains(h.Reason, "scheduled service") && strings.Contains(h.Reason, expected.Format(time.RFC3339))
 	})
 	if err := client.Call(ctx, "POST", "/api/hosts/smoke-host/maintenance", myce.HostMaintenanceRequest{Action: "resume"}, &maintenance); err != nil {

@@ -55,7 +55,6 @@ func fixture(t testing.TB) (*Queue, *fakeClock) {
 // Join those commits before taking a locked snapshot of the transaction state.
 func marshalQueueState(t *testing.T, q *Queue) ([]byte, error) {
 	t.Helper()
-	drainAdmissionWait(t, q)
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	return json.Marshal(q.s)
@@ -66,7 +65,6 @@ func fakeCheckpointAvailability(t testing.TB, q *Queue, available bool) {
 	t.Helper()
 	// Evidence publication also calls the probe, outside q.mu. Join it before
 	// replacing the callback; locking only the state write cannot protect it.
-	drainAdmissionWait(t, q)
 	// Join Open's pending observation before replacing its probe seam.
 	await(t, func() bool {
 		_, err := q.nasProbe.run(q.root, func() (bool, error) { return true, nil })

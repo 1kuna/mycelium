@@ -37,7 +37,6 @@ func TestQueueMaintenanceClosureRollbackRestart(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	drainAdmissionWait(t, q)
 	assertStates := func(want string) {
 		t.Helper()
 		wantSibling := "queued"

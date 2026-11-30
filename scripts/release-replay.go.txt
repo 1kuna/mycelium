@@ -17,12 +17,13 @@ import (
 )
 
 type releaseReplayReport struct {
-	LoadNS    int64             `json:"load_ns"`
-	Phases    map[string]int64  `json:"phases_ns"`
-	CheckinNS []int64           `json:"checkin_ns"`
-	Jobs      map[string]string `json:"jobs"` // Empty destination means no start offer.
-	Paused    map[string]bool   `json:"paused,omitempty"`
-	Workers   int               `json:"workers"`
+	LoadNS     int64             `json:"load_ns"`
+	Phases     map[string]int64  `json:"phases_ns"`
+	CheckinNS  []int64           `json:"checkin_ns"`
+	Jobs       map[string]string `json:"jobs"` // Empty destination means no start offer.
+	OfferRound map[string]int    `json:"offer_round"`
+	Paused     map[string]bool   `json:"paused,omitempty"`
+	Workers    int               `json:"workers"`
 }
 
 type releaseReplayClock struct{ at time.Time }
@@ -60,7 +61,8 @@ func TestReleaseQueueReplay(t *testing.T) {
 	if json.Unmarshal(workerData, &evidence) != nil || evidence.Now.IsZero() || len(evidence.Machines) == 0 {
 		t.Fatal("worker evidence could not be decoded")
 	}
-	proof := releaseReplayReport{Phases: map[string]int64{}, Jobs: map[string]string{}, Paused: map[string]bool{}}
+	proof := releaseReplayReport{Phases: map[string]int64{}, Jobs: map[string]string{},
+		OfferRound: map[string]int{}, Paused: map[string]bool{}}
 	clock := releaseReplayClock{at: at}
 	started := time.Now()
 	previous := started
@@ -130,6 +132,7 @@ func TestReleaseQueueReplay(t *testing.T) {
 						destination += "/" + strings.Join(devices, ",")
 					}
 					proof.Jobs[j.ID] = destination
+					proof.OfferRound[j.ID] = round + 1
 					newOffers++
 				}
 				// Acknowledge assignments as staged. Never claim a payload

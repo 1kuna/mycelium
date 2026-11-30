@@ -118,6 +118,7 @@ func TestPlacementStatusRetainsEachAttempt(t *testing.T) {
 		t.Fatal("missing first placement")
 	}
 	if err := q.update(func() error {
+		q.touchMachine(first.Machine).Leaving = true
 		q.requeue(q.touchJob(first.ID), "planned", false)
 		return nil
 	}); err != nil {

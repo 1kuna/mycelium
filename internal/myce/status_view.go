@@ -404,24 +404,22 @@ func JobWork(j *Job) string {
 // Called on a detached status copy. The scheduler's reason
 // is authoritative; status only words it for readers.
 func (q *Queue) statusWaitingReason(j *Job) string {
-	j.Hold = q.jobHold(j, false)
-	if j.Hold != nil && j.Hold.Kind == hostMaintenanceJobHold {
-		reason := j.Hold.Reason
+	j.Hold = j.wait
+	if j.Hold == nil {
+		j.Hold = q.jobHold(j, false)
+	}
+	if j.Hold != nil {
 		if q.startCapacityPaused(j) {
-			reason += "; " + pausedStartBudget(j)
+			hold := *j.Hold
+			if hold.Detail != "" {
+				hold.Detail += ". "
+			}
+			hold.Detail += pausedStartBudget(j)
+			j.Hold = &hold
 		}
-		return reason
+		return holdReason(j.Hold)
 	}
-	if j.Hold != nil && (j.Hold.Kind == "native_qualification" || j.Hold.Kind == ephemeralIsolationHold) {
-		return j.Hold.Reason
-	}
-	reason := j.Reason
-	if j.Hold != nil && j.Hold.Kind == "capacity" && j.wait != nil && j.wait.Kind == "no_eligible_host" && j.wait.Detail != "" {
-		// Keep any queue-order explanation or startup countdown recorded
-		// alongside the scheduler's generic wait.
-		reason = strings.Replace(reason, j.wait.Detail, j.Hold.Reason, 1)
-	}
-	return statusWaitingText(j, reason)
+	return statusWaitingText(j, j.Reason)
 }
 
 func (q *Queue) statusWaitingReasonDetail(j *Job) string {
@@ -550,7 +548,7 @@ func (q *Queue) projectJobDiagnostics(j *Job, forStatus, jobReply bool) {
 	j.YieldPlan = q.yieldProjection(j)
 	// The code is the scheduler's wait kind, never a reading of its text.
 	if j.State == "queued" && j.wait != nil {
-		if code := holdDiagnosticCodes[j.wait.Kind]; code != "" {
+		if code := j.wait.code; code != "" {
 			j.DiagnosticCode = code
 		}
 	}

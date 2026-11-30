@@ -2,8 +2,6 @@ package myce
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/json"
 	"fmt"
 	"path/filepath"
 	"testing"
@@ -187,85 +185,4 @@ func benchmarkCheckinCandidateCost(b *testing.B, q *Queue, workers []Machine) {
 	b.StopTimer()
 	b.ReportMetric(float64(total.Nanoseconds())/float64(b.N), "hold-ns/op")
 	b.ReportMetric(float64(maximum.Nanoseconds()), "max-hold-ns")
-}
-
-// Freeze the full per-target order, resolved vectors and five next-pull
-// placements under pooled admission. Retired envelope history no longer
-// changes these decisions. The grouped shape also covers multi-card placement.
-// Cold accelerators record the positive RAM bootstrap floor in the envelope
-// while preserving the candidate order, resource vectors and placements.
-func TestCandidateCostPlacementEquivalence(t *testing.T) {
-	for _, fixture := range []struct {
-		grouped                bool
-		candidates, placements string
-	}{
-		{false, "ec2f1257c699478f8e177dfb621db36c0f742f9ec095d7bc5c16cf448c92b66a", "628382dc13958f2f4fd0e0171d2394282f1df11490e511aed371ca8da1f6d7c1"},
-		{true, "af5650447ed5514196140a02f6f009407caf7cf6dab609033ba595c314581706", "066899513b676899ca0446ddc045a1df2bbe2daee4231ba7db86c6b386992f15"},
-	} {
-		t.Run(fmt.Sprintf("grouped=%v", fixture.grouped), func(t *testing.T) {
-			q, _ := candidateCostFixture(t)
-			q.mu.Lock()
-			defer q.mu.Unlock()
-			if fixture.grouped {
-				owner := q.s.Machines["worker-0"]
-				for i := 1; i < 3; i++ {
-					device := owner.Devices[0]
-					device.ID, device.Selector = fmt.Sprint(i), fmt.Sprint(i)
-					device.Identity = fmt.Sprintf("synthetic-card-%d", i)
-					device.FreeMemoryGB -= float64(i * 8)
-					owner.Devices = append(owner.Devices, device)
-				}
-				demand := *q.s.Jobs["queued-000"]
-				demand.ID = "group-demand"
-				demand.Spec.Needs.MemoryGB = 80
-				// Keep the candidate multi-card under advisory sizing.
-				demand.Spec.Needs.MinDeviceMemoryGB = 80
-				demand.MemoryFallback = &SizeHint{MemoryGB: 80, HostMemoryGB: 4}
-				q.s.Jobs[demand.ID] = &demand
-			}
-			for i := range 5 {
-				delete(q.s.Jobs, fmt.Sprintf("running-%d", i))
-			}
-			q.refreshHostMemory()
-			q.refreshHostCPU()
-			type decision struct {
-				Target, Job string
-				Needs       ResourceNeeds
-				Envelope    *JobMemoryEnvelope
-			}
-			var decisions []decision
-			scan := q.placementScan()
-			for _, m := range scan.machines {
-				set := q.candidates(m, scan)
-
-				excluded := map[string]bool{}
-				for j := set.pick(excluded); j != nil; j = set.pick(excluded) {
-					decisions = append(decisions, decision{targetKey(m), j.ID, j.Spec.Needs, j.MemoryEnvelope})
-					excluded[j.ID] = true
-				}
-			}
-			data, err := json.Marshal(decisions)
-			if err != nil {
-				t.Fatal(err)
-			}
-			digest := fmt.Sprintf("%x", sha256.Sum256(data))
-			if digest != fixture.candidates {
-				t.Errorf("placement digest %s (%d decisions), want %s", digest, len(decisions), fixture.candidates)
-			}
-			var placements []decision
-			plan := q.assignmentPlan(scan)
-			for _, m := range scan.machines {
-				if j := plan[targetKey(m)]; j != nil {
-					placements = append(placements, decision{targetKey(m), j.ID, j.Spec.Needs, j.MemoryEnvelope})
-				}
-			}
-			data, err = json.Marshal(placements)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if digest = fmt.Sprintf("%x", sha256.Sum256(data)); digest != fixture.placements {
-				t.Fatalf("assignment digest %s (%d placements), want %s", digest, len(placements), fixture.placements)
-			}
-		})
-	}
 }

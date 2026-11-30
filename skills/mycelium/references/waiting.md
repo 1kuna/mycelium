@@ -27,29 +27,23 @@ A wake or notification is not accepted output; fetch and check results.
 
 ## Holds
 
-A waiting job carries one `hold`: `kind`, `owner`, `reason`, `clears`, `next`
-and `detail`. Act on `kind` and `owner`, not the wording. Follow
-`hold.target_limit.next` when present (your targets limit placement), else
-`hold.next`.
+A waiting job carries one placement reason in `hold`. Follow `hold.next`.
+`hold.detail` can include the measured requirement, a policy fence or a retry
+time. Use `myce resolve` to check compatibility before changing a submission.
 
-- **Yours** (`owner: user`): needs no machine has, a missing input or tool, a
-  stale lock, `no_eligible_host` (it lists what each host lacks). Fix the spec
-  and rerun with the same entry.
-- **Capacity** (`memory_wait`, CPU, card or `disk_headroom`): the job fits
-  but machines are busy. Keep waiting on the same job and key.
-- **Storage** (`storage_root`, `staging_storage_full`): a mount or the file
-  store is unavailable or full. Release finished results you own, or tell the
-  host operator.
-- **Operator** (`owner: operator`): drains, exclusions, device faults,
-  quarantine. Send the job ID, attempt and `kind` to the host owner.
-- **Checkpoint target** (`checkpoint_target`): the resume waits for a machine
-  of the type that wrote its last save.
-- **Cooldown** (`host_cooldown`): after an interruption on one host (a driver
-  fault, a staging failure), the job tries other hosts and may retry that one
-  when the timer ends. A quarantined accelerator still needs clearing.
-- **Placement blocked** (`placement_blocked`): a setting in your spec rules out
-  every worker. Fix it; if the fix changes the submission, requeue with the
-  printed command and a new key.
+| Kind | Meaning and next step |
+| --- | --- |
+| `waiting_for_worker` | Starting soon. Wait for an eligible check-in or an outstanding release. |
+| `memory_wait` | Waiting for memory. Keep the same job and key while headroom recovers. |
+| `unprepared` | Preparing. Give the worker time to finish preparing software. |
+| `upstream` | Waiting on upstream. Check the producer's status and published output. |
+| `paused` | Paused by you. Resume the job when ready or wait for the pause to expire. |
+| `needs_you` | Review the input, requirements or policy detail. |
+| `needs_owner` | Send the job ID, attempt and reason to the host owner. |
+| `no_eligible_host` | Can't run anywhere in the current inventory. Check compatibility with `myce resolve`. |
+
+During a rolling upgrade, `worker_capability_pending` means an eligible worker
+must report support for a required capability. Keep the same job and key.
 
 Never resubmit, raise shared budgets or run heavy work locally to get around
 a hold.

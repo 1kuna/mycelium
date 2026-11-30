@@ -204,6 +204,9 @@ func (q *Queue) ResolveContext(ctx context.Context, req ResolveRequest) (Resolve
 	if r.Hold == nil {
 		r.Hold = view.jobHold(j, true)
 	}
+	if r.Hold != nil && r.Hold.code == "native_qualification" {
+		r.Hold.Kind = r.Hold.code
+	}
 	if r.Hold != nil && r.Hold.Kind == "waiting_for_worker" {
 		r.Hold = nil
 	}

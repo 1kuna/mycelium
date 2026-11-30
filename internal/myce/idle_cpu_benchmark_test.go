@@ -35,14 +35,12 @@ func BenchmarkQueueIdleTraffic(b *testing.B) {
 		b.Fatal(err)
 	}
 	defer func() { q.Close() }()
-	q.admissionWaitBuild.synchronous = false
 	q.checkpointProbe = func() bool { return true }
 	for _, m := range workers {
 		if _, err := q.Checkin(Checkin{Machine: m, period: time.Second}); err != nil {
 			b.Fatal(err)
 		}
 	}
-	admissionWaitBenchmarkSettle(source)
 	now := q.clock.Now()
 	heapProfile := os.Getenv("MYCE_BENCH_RETAINED_HEAP")
 	err = q.update(func() error {
@@ -92,11 +90,9 @@ func BenchmarkQueueIdleTraffic(b *testing.B) {
 		if err != nil {
 			b.Fatal(err)
 		}
-		q.admissionWaitBuild.synchronous = false
 		q.checkpointProbe = func() bool { return true }
 	}
 	budgetHost(q, 8<<30, 4)
-	admissionWaitBenchmarkSettle(q)
 	server := httptest.NewServer((API{Queue: q, Token: "test"}).Handler())
 	defer server.Close()
 	client := Client{URL: server.URL, Token: "test", HTTP: server.Client()}
@@ -212,7 +208,6 @@ func BenchmarkQueueIdleTraffic(b *testing.B) {
 	if err := <-queueDone; err != nil {
 		b.Fatal(err)
 	}
-	admissionWaitBenchmarkSettle(q)
 	elapsed := time.Since(start)
 	used := benchmarkCPU() - cpu
 	b.StopTimer()
@@ -291,7 +286,6 @@ func seedIdleTrafficReceipt(j *Job) {
 	}
 	j.Ledger = &JobLedgerInfo{Complete: true, HighWater: len(kinds)}
 	// Retain the last placement refusal alongside the completed attempt.
-	j.AdmissionWait = &AdmissionWaitEvidence{Latest: &AdmissionWaitSnapshot{Predicate: "capacity"}}
 }
 
 func BenchmarkQueueIdleMaintenance(b *testing.B) {

@@ -143,7 +143,6 @@ func TestQueueInputClaimRowsBoundWriterTurn(t *testing.T) {
 			s.Files[fmt.Sprintf("inputs/%02d/%d", i, alias)] = ref
 		}
 	}
-	drainAdmissionWait(t, q)
 	observational := &fakeClock{now: clock.Now()}
 	q.holdClock = observational
 	entered, resume := make(chan struct{}), make(chan struct{})
@@ -223,7 +222,6 @@ func TestQueueInputClaimRowsBoundWriterTurn(t *testing.T) {
 	if _, err := q.Submit(s); err != nil {
 		t.Fatal(err)
 	}
-	drainAdmissionWait(t, q)
 	if maxClaimRows != batchSize || maxClaimBytes > batchSize*512 || maxTurn <= 0 || maxTurn >= 250*time.Millisecond {
 		t.Fatalf("settlement writer turn %s, changed claim rows %d, bytes %d", maxTurn, maxClaimRows, maxClaimBytes)
 	}

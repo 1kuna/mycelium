@@ -706,7 +706,7 @@ func (q *Queue) qualificationDeadEnd(j *Job, e Extension, m, owner *Machine) (st
 	if _, ok := view.baseline(work, m.GPU); !ok {
 		return fmt.Sprintf("dead end: %s declares no native baseline for %s on %s, so it cannot be qualified; action: add baselines[%s], register a new version and resubmit", label, work, target, work), nil
 	}
-	if !q.inventoryFresh(owner) {
+	if !q.inventoryFresh(owner) || workerCapabilityHold(j.Spec, m) != nil {
 		return "", nil
 	}
 	// The queue's exact native check needs the variant's resource floors too.

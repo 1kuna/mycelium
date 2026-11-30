@@ -174,7 +174,6 @@ func (q *Queue) materializePlainPieces(parent *Job) {
 		child.Spec.Run.Command = append(slices.Clone(parent.Spec.Run.Command), piece.Args...)
 		child.Spec.Files = plainPieceFiles(parent.Spec.Files, piece.Key)
 		child.Batch = &BatchWork{Parent: parent.ID, Pieces: []FanOutPiece{piece}, Concurrency: 1}
-		child.AdmissionWait = nil
 		if q.simulation {
 			q.simID++
 			child.ID = fmt.Sprintf("sim-%012d", q.simID)
@@ -263,8 +262,6 @@ func (q *Queue) assignFanOut(selected *Job, m *Machine) *Job {
 		initializeStartDeadline(&copy, copy.Queued)
 	}
 	// Parent evidence belongs to the demand before child materialization.
-	q.closeAdmissionWait(parent, "wave_admitted")
-	copy.AdmissionWait = nil
 	parent.FanOut.Next += len(copy.Batch.Pieces)
 	parent.FanOut.Children = append(parent.FanOut.Children, copy.ID)
 	q.putJob(copy.ID, &copy)

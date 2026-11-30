@@ -9,6 +9,7 @@ import (
 type placement struct {
 	at     time.Time
 	rooms  []machineRoom
+	hosts  map[string][]int
 	demand []int
 	moving map[string]bool
 }
@@ -29,15 +30,19 @@ type pending struct {
 	// If there was just one immediate opening, favor leaving it for this job.
 	only      int
 	essential []int
+	refusal   Reason
 }
 
 // Place reads the clock once. Within a pass starts debit shared headroom
 // immediately, and a move never contributes free space for a start.
 func Place(s Snapshot, clock Clock) Plan {
-	p := placement{at: clock.Now(), moving: make(map[string]bool)}
+	p := placement{at: clock.Now(), moving: make(map[string]bool), hosts: make(map[string][]int)}
 	byID := make(map[string]int, len(s.Machines))
 	for _, m := range s.Machines {
 		byID[m.ID] = len(p.rooms)
+		if m.Host != "" {
+			p.hosts[m.Host] = append(p.hosts[m.Host], len(p.rooms))
+		}
 		p.rooms = append(p.rooms, roomFor(m))
 	}
 	for _, a := range s.Running {
@@ -51,6 +56,10 @@ func Place(s Snapshot, clock Clock) Plan {
 	p.demand = make([]int, len(p.rooms))
 	var work []*pending
 	for _, j := range s.Jobs {
+		if j.Blocker.Kind != "" {
+			out.Waiting[j.ID] = j.Blocker
+			continue
+		}
 		if j.Wait != "" {
 			out.Waiting[j.ID] = Reason{Kind: j.Wait}
 			continue
@@ -62,6 +71,8 @@ func Place(s Snapshot, clock Clock) Plan {
 			c, reason := p.bestVariant(j, r)
 			if reason.Kind != CannotRun {
 				w.hosts = append(w.hosts, i)
+			} else if reason.Code != "" {
+				w.refusal = betterReason(w.refusal, reason)
 			}
 			if reason.Kind == "" {
 				open++
@@ -89,14 +100,14 @@ func Place(s Snapshot, clock Clock) Plan {
 			}
 		}
 		j := w.job
-		r, reason := p.bestRoute(j, w.hosts, -1)
+		r, reason := p.bestRoute(j, w.hosts, nil)
 		if reason.Kind != "" {
 			if rearranged, ok := p.rehomeStart(w, starts); ok {
 				r, reason = rearranged, Reason{}
 			}
 		}
 		if reason.Kind == "" {
-			p.rooms[r.host].consume(r.choice, 1)
+			p.consume(r, 1)
 			starts = append(starts, plannedStart{w, r})
 			queue.advance(true)
 			continue
@@ -104,6 +115,9 @@ func Place(s Snapshot, clock Clock) Plan {
 		if moves := p.movesFor(w); len(moves) > 0 {
 			out.Moves = append(out.Moves, moves...)
 			reason = Reason{Kind: StartingSoon, Machine: moves[0].From}
+		}
+		if reason.Kind == CannotRun && w.refusal.Code != "" {
+			reason = w.refusal
 		}
 		out.Waiting[j.ID] = reason
 		queue.advance(false)
@@ -114,30 +128,69 @@ func Place(s Snapshot, clock Clock) Plan {
 	return out
 }
 
-// A job can fit through a slot already promised in this plan if that offer
-// can move directly into spare capacity. Only proposals can be rearranged here.
+// Search shortest chains of unissued offers. Each edge exchanges one offer
+// for another on the same machine. Apply the chain only after finding its
+// spare destination, so a failed search leaves the plan intact.
 func (p *placement) rehomeStart(w *pending, starts []plannedStart) (route, bool) {
-	for i := len(starts) - 1; i >= 0; i-- {
-		a := starts[i]
-		if !slices.Contains(w.hosts, a.host) || len(a.job.hosts) < 2 {
-			continue
+	type exchange struct {
+		job     *pending
+		parent  int
+		offer   int
+		inbound route
+	}
+	search := []exchange{{job: w, parent: -1, offer: -1}}
+	seen := make([]bool, len(starts))
+	for head := 0; head < len(search); head++ {
+		node := search[head]
+		var blocked []int
+		for i := head; search[i].parent >= 0; i = search[i].parent {
+			index := search[i].inbound.host
+			blocked = append(blocked, index)
+			for _, sibling := range p.hosts[p.rooms[index].Host] {
+				if sibling != index {
+					blocked = append(blocked, sibling)
+				}
+			}
 		}
-		source := p.rooms[a.host].clone()
-		source.consume(a.choice, -1)
-		c, wait := p.bestVariant(w.job, source)
-		if wait.Kind != "" {
-			continue
+		if node.offer >= 0 {
+			if next, wait := p.bestRoute(node.job.job, node.job.hosts, blocked); wait.Kind == "" {
+				for i := head; search[i].offer >= 0; i = search[i].parent {
+					step := search[i]
+					start := &starts[step.offer]
+					p.consume(start.route, -1)
+					p.consume(next, 1)
+					start.route = next
+					next = step.inbound
+				}
+				return next, true
+			}
 		}
-		next, wait := p.bestRoute(a.job.job, a.job.hosts, a.host)
-		if wait.Kind != "" {
-			continue
+		for i := len(starts) - 1; i >= 0; i-- {
+			a := starts[i]
+			if seen[i] || len(a.job.hosts) < 2 || !slices.Contains(node.job.hosts, a.host) || slices.Contains(blocked, a.host) {
+				continue
+			}
+			source := p.rooms[a.host].clone()
+			source.consume(a.choice, -1)
+			c, wait := p.bestVariant(node.job.job, source)
+			if wait.Kind == "" {
+				seen[i] = true
+				search = append(search, exchange{a.job, head, i, route{a.host, c}})
+			}
 		}
-		p.rooms[a.host] = source
-		p.rooms[next.host].consume(next.choice, 1)
-		starts[i].route = next
-		return route{host: a.host, choice: c}, true
 	}
 	return route{}, false
+}
+
+func (p *placement) consume(r route, sign int64) {
+	room := &p.rooms[r.host]
+	room.consume(r.choice, sign)
+	for _, other := range p.hosts[room.Host] {
+		if other != r.host {
+			p.rooms[other].cores -= int(sign) * r.start.Cores
+			p.rooms[other].ram.account(Footprint{Expected: r.start.RAM}, sign)
+		}
+	}
 }
 
 func (p *placement) essentialDevices(w *pending, c choice) []int {
@@ -158,11 +211,11 @@ func (p *placement) essentialDevices(w *pending, c choice) []int {
 	return essential
 }
 
-func (p *placement) bestRoute(j Job, hosts []int, exclude int) (route, Reason) {
+func (p *placement) bestRoute(j Job, hosts, blocked []int) (route, Reason) {
 	best := route{host: -1}
 	var wait Reason
 	for _, i := range hosts {
-		if i == exclude {
+		if slices.Contains(blocked, i) {
 			continue
 		}
 		c, reason := p.bestVariant(j, p.rooms[i])
@@ -210,7 +263,8 @@ func (p *placement) bestVariant(j Job, r machineRoom) (choice, Reason) {
 }
 
 func compareVariants(a, b choice) int {
-	return cmp.Or(cmp.Compare(len(a.devices), len(b.devices)), cmp.Compare(a.start.Variant, b.start.Variant),
+	return cmp.Or(prefer(!a.variant.Fallback, !b.variant.Fallback), prefer(a.variant.HintsFit, b.variant.HintsFit),
+		cmp.Compare(len(a.devices), len(b.devices)), cmp.Compare(a.start.Variant, b.start.Variant),
 		slices.Compare(a.start.Devices, b.start.Devices))
 }
 
@@ -231,14 +285,16 @@ func (p *placement) compareRoutes(j Job, a, b route) int {
 		}
 		return value
 	}
-	return cmp.Or(cmp.Compare(p.demand[a.host], p.demand[b.host]),
-		active(x.Machine).Compare(active(y.Machine)),
+	return cmp.Or(prefer(!a.variant.Fallback, !b.variant.Fallback), active(x.Machine).Compare(active(y.Machine)),
+		prefer(!x.LastResort, !y.LastResort),
+		prefer(slices.Contains(j.PreferredMachines, x.ID), slices.Contains(j.PreferredMachines, y.ID)),
+		cmp.Compare(p.demand[a.host], p.demand[b.host]),
 		prefer(!slices.Contains(j.RepeatedStops, x.ID), !slices.Contains(j.RepeatedStops, y.ID)),
 		cmp.Compare(scarcity(x.Machine, a.choice), scarcity(y.Machine, b.choice)),
 		cmp.Compare(x.InterruptionRisk, y.InterruptionRisk),
 		compareRuntime(ax.Runtime, bx.Runtime), prefer(ax.Cached, bx.Cached),
 		prefer(!x.OwnerPresent, !y.OwnerPresent),
-		prefer(slices.Contains(j.PreferredMachines, x.ID), slices.Contains(j.PreferredMachines, y.ID)),
+		cmp.Compare(x.RAM.Total, y.RAM.Total),
 		cmp.Compare(x.ID, y.ID))
 }
 

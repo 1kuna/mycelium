@@ -81,6 +81,18 @@ func TestPlaceAvoidanceOrdersAndExpires(t *testing.T) {
 	}
 }
 
+func TestPlaceSharesRAMAcrossWorkerViews(t *testing.T) {
+	a, b := testHost("a"), testHost("b")
+	a.Host, b.Host = "shared", "shared"
+	a.SingleBatch, b.SingleBatch = true, true
+	one, two := testJob("one", 50), testJob("two", 50)
+	one.Variants[0].Machine, two.Variants[0].Machine = a.ID, b.ID
+	p := Place(Snapshot{Machines: []Machine{a, b}, Jobs: []Job{one, two}}, &testClock{})
+	if len(p.Starts) != 1 || p.Starts[0].Job != one.ID || p.Waiting[two.ID].Kind != WaitingForMemory {
+		t.Fatalf("the second worker spent the same host RAM: %+v", p)
+	}
+}
+
 func TestPlaceRehomesAnOfferToFillAFreeSlot(t *testing.T) {
 	a, b, c := testHost("a"), testHost("b"), testHost("c")
 	a.Cores, b.Cores, c.Cores = 1, 1, 1
@@ -97,5 +109,49 @@ func TestPlaceRehomesAnOfferToFillAFreeSlot(t *testing.T) {
 	p := Place(Snapshot{Machines: []Machine{a, b, c}, Jobs: []Job{one, two, three}}, &testClock{})
 	if len(p.Starts) != 3 || len(p.Waiting) != 0 || p.Starts[1].Machine != c.ID || p.Starts[2].Machine != b.ID {
 		t.Fatalf("an offer could move into spare capacity: %+v", p)
+	}
+}
+
+func TestPlaceRehomesSeveralOffersToFillAFreeSlot(t *testing.T) {
+	machines := []Machine{testHost("a"), testHost("b"), testHost("c"), testHost("d")}
+	for i := range machines {
+		machines[i].Cores = 1
+	}
+	jobs := []Job{testJob("one", 1), testJob("two", 1), testJob("three", 1), testJob("four", 1)}
+	hosts := [][2]string{{"a", "c"}, {"c", "d"}, {"a", "b"}, {"a", "b"}}
+	for i := range jobs {
+		jobs[i].QueuedAt = time.Unix(int64(i+1), 0)
+		v := jobs[i].Variants[0]
+		jobs[i].Variants = []Variant{v, v}
+		jobs[i].Variants[0].Machine, jobs[i].Variants[1].Machine = hosts[i][0], hosts[i][1]
+	}
+	p := Place(Snapshot{Machines: machines, Jobs: jobs}, &testClock{})
+	if len(p.Starts) != 4 || len(p.Waiting) != 0 {
+		t.Fatalf("two offers can move to fill all slots: %+v", p)
+	}
+	for i, want := range []string{"c", "d", "b", "a"} {
+		if p.Starts[i].Machine != want {
+			t.Fatalf("start %d: want machine %s, got %+v", i, want, p.Starts[i])
+		}
+	}
+}
+
+func TestPlaceUsesOptedInFallbackOnlyWithoutAnAcceleratorRoute(t *testing.T) {
+	a, b := testHost("a"), testHost("b")
+	b.Devices = []Device{testDevice("card", 10)}
+	j := testJob("work", 1)
+	gpu := j.Variants[0]
+	gpu.Backend, gpu.DeviceRAM.Peak = "accelerator", 1
+	j.Variants[0].Fallback = true
+	j.Variants = append(j.Variants, gpu)
+	s := Snapshot{Machines: []Machine{a, b}, Jobs: []Job{j}}
+	p := Place(s, &testClock{})
+	if len(p.Starts) != 1 || p.Starts[0].Machine != b.ID {
+		t.Fatalf("expected the accelerator over CPU fallback: %+v", p)
+	}
+	s.Machines[1].Departed = true
+	p = Place(s, &testClock{})
+	if len(p.Starts) != 1 || p.Starts[0].Machine != a.ID {
+		t.Fatalf("expected opted-in CPU fallback: %+v", p)
 	}
 }

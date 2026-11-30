@@ -40,6 +40,14 @@ func (r machineRoom) fits(j Job, v Variant, unified bool) (choice, Reason) {
 	if !r.allows(j, v) || v.Backend == "" {
 		return choice{}, miss
 	}
+	if v.Wait.Kind != "" {
+		reason := v.Wait
+		reason.Machine = r.ID
+		return choice{}, reason
+	}
+	if r.SingleBatch && r.starts > 0 {
+		return choice{}, Reason{Kind: StartingSoon, Machine: r.ID}
+	}
 	c := choice{variant: v, start: Start{Job: j.ID, Machine: r.ID, Variant: v.ID, Cores: max(1, v.Cores)}}
 	var deviceWait Reason
 	if v.Backend != "cpu" {
@@ -49,7 +57,7 @@ func (r machineRoom) fits(j Job, v Variant, unified bool) (choice, Reason) {
 			if d.Backend != v.Backend || d.OffLimits || d.Unified != unified || !allows(v.DeviceIDs, d.ID) {
 				continue
 			}
-			if !unified && d.total > 0 && v.DeviceRAM.Peak > d.total {
+			if !unified && d.total > 0 && max(v.DeviceRAM.Peak, v.DeviceRAM.Minimum) > d.total {
 				continue
 			}
 			compatible++
@@ -58,7 +66,8 @@ func (r machineRoom) fits(j Job, v Variant, unified bool) (choice, Reason) {
 				continue
 			}
 			need := d.size(v.DeviceRAM)
-			if !d.measured || d.slack() < need || need == 0 || v.DeviceRAM.Raised > 0 && need <= v.DeviceRAM.RetryFloor {
+			if !(d.measured || d.Memory.Fixed) || d.slack() < need || need == 0 && !v.DeviceRAM.CommitmentKnown ||
+				v.DeviceRAM.Raised > 0 && need <= v.DeviceRAM.RetryFloor {
 				deviceWait = betterReason(deviceWait, memoryReason(r.ID, d.ID, d.pool, need, d.slack()))
 				continue
 			}
@@ -90,7 +99,10 @@ func (r machineRoom) fits(j Job, v Variant, unified bool) (choice, Reason) {
 		return choice{}, miss
 	}
 
-	peak := v.RAM.Peak
+	peak := max(v.RAM.Peak, v.RAM.Minimum)
+	if unified {
+		peak = max(peak, v.RAM.Minimum+v.DeviceRAM.Minimum)
+	}
 	if r.ram.total > 0 && peak > r.ram.total || r.Slice != nil && peak > r.Slice.Memory {
 		return choice{}, miss
 	}
@@ -138,13 +150,16 @@ func betterReason(a, b Reason) Reason {
 			return 2
 		case NeedsOwner:
 			return 3
-		case CannotRun:
+		case NeedsYou:
 			return 4
+		case CannotRun:
+			return 5
 		}
-		return 5
+		return 6
 	}
 	if order(b.Kind) < order(a.Kind) ||
-		order(b.Kind) == order(a.Kind) && cmp.Or(cmp.Compare(b.Machine, a.Machine), cmp.Compare(b.Pool, a.Pool)) < 0 {
+		order(b.Kind) == order(a.Kind) && cmp.Or(prefer(b.Code != "", a.Code != ""),
+			cmp.Compare(b.Machine, a.Machine), cmp.Compare(b.Pool, a.Pool)) < 0 {
 		return b
 	}
 	return a

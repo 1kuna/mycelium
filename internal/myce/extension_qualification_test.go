@@ -657,7 +657,7 @@ func TestExtensionQualificationWithdrawalDuringStartup(t *testing.T) {
 				t.Fatal(err)
 			}
 			if parent.State != "queued" || parent.Attempt != 0 || parent.Spec.SubmissionKey != demand.Spec.SubmissionKey ||
-				parent.Hold == nil || parent.Hold.Kind != "native_qualification" {
+				parent.Hold == nil || parent.Hold.Kind != "unprepared" || parent.DiagnosticCode != "native_qualification" {
 				t.Fatalf("parent lost identity or healthy qualification wait: %s attempt %d, key %s, hold %+v", parent.State, parent.Attempt, parent.Spec.SubmissionKey, parent.Hold)
 			}
 			wantKey := automaticExtensionRetryCheckID(w.Machine.ID, plan.Report, plan.Report.CheckID)
@@ -1008,7 +1008,8 @@ func TestExtensionQualificationProgressesThroughRestartAndBusyHost(t *testing.T)
 		t.Fatal("check on a busy host did not wait in the queue", successor.State, successor.Reason)
 	}
 	// Status names the check that exists and what it waits on, not a promise.
-	if got, err := q.jobSnapshot(demand.ID); err != nil || got.Hold == nil || got.Hold.Kind != "native_qualification" || !strings.Contains(got.Hold.Reason, "native check "+ShortID(successor.ID)) {
+	if got, err := q.jobSnapshot(demand.ID); err != nil || got.Hold == nil || got.Hold.Kind != "unprepared" ||
+		got.DiagnosticCode != "native_qualification" || !strings.Contains(got.Hold.Reason, "native check "+ShortID(successor.ID)) {
 		t.Fatalf("hold does not name the pending check: %v %+v", err, got.Hold)
 	}
 	// The worker restarts; its first check-in has no extension identity yet.

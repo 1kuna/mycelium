@@ -469,7 +469,6 @@ func TestUploadCreationCancelledPressureClear(t *testing.T) {
 	entered := make(chan struct{})
 	// Capture publication also uses this seam. Finish prior captures before
 	// installing the one-shot lock holder for the pressure-clear transaction.
-	drainAdmissionWait(t, q)
 	var blocked atomic.Bool
 	q.checkpointProbe = func() bool {
 		if blocked.CompareAndSwap(false, true) {

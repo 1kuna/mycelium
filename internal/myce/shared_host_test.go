@@ -2,7 +2,6 @@ package myce
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -155,8 +154,8 @@ func TestSharedHostClassAdmissionWhenFleetFull(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					if !strings.Contains(status.Reason, "shared interactive host excludes batch, rollout and eval") {
-						t.Fatal("missing interactive exclusion explanation", status.Reason)
+					if status.Hold == nil || status.Hold.Kind != "waiting_for_worker" || status.DiagnosticCode != "cpu_allowance" {
+						t.Fatal("missing dedicated CPU capacity wait", status.Hold)
 					}
 					light := submit(t, q, cpuSpec(1, 1))
 					if got := assignedJob(check(t, q, m, nil)); got == nil || got.ID != light.ID {
@@ -457,8 +456,7 @@ func TestSharedHostDevCommandPriority(t *testing.T) {
 		if err != nil {
 			var current Job
 			_ = call("GET", "/api/jobs/"+j.ID, nil, &current)
-			admission, _ := json.Marshal(current.AdmissionWait)
-			t.Fatalf("%s: %v (attempt=%d hold=%+v admission=%s cause=%v)", kind, err, current.Attempt, current.Hold, admission, current.ExecutionCause)
+			t.Fatalf("%s: %v (attempt=%d hold=%+v cause=%v)", kind, err, current.Attempt, current.Hold, current.ExecutionCause)
 		}
 		if finished.State != "succeeded" {
 			var logs []Log

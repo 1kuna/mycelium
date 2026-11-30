@@ -317,9 +317,6 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 			}
 		}
 		err = a.Queue.expiredJobError(r.Context(), err)
-		if j != nil && r.URL.Query().Get("view") == "status" {
-			j = statusJobSummary(j)
-		}
 		// Keep the GET execution payload empty without changing Spec's JSON
 		// encoding, which also defines durable submission fingerprints.
 		type replySpec struct {

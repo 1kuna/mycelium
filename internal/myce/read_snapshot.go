@@ -156,7 +156,6 @@ func decodeReadJob(data []byte) (*Job, error) {
 	}{job: (*job)(out)}
 	err = json.Unmarshal(data, &wire)
 	if err == nil {
-		shareAdmissionWaitEndpoints(out)
 	}
 	return out, err
 }
@@ -391,15 +390,6 @@ func (q *Queue) publishReadRecordChanges(next map[string][]byte, observationOnly
 		var record *readRecord
 		if len(data) > 0 {
 			record = &readRecord{data: data, mutable: mutable}
-			// The admission-wait transaction changes only immutable evidence.
-			// Reuse the current decoded job so the builder and warmer do not
-			// expand all of its unchanged fields and snapshots on every gap.
-			if id, ok := strings.CutPrefix(key, "jobs/"); ok && observationOnly && mutable && old != nil && old.decoded.Load() && old.err == nil {
-				job := *old.value.(*Job)
-				job.AdmissionWait = q.s.Jobs[id].AdmissionWait
-				record.value = &job
-				record.decoded.Store(true)
-			}
 		}
 		q.readRoot = readPut(q.readRoot, key, record)
 	}

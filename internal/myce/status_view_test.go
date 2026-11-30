@@ -109,8 +109,8 @@ func TestStatusViewReadOnlyAndTokenProtected(t *testing.T) {
 				t.Errorf("%s exposed %s", path, bad)
 			}
 		}
-		if !strings.Contains(body, "no hypha has a qualified extension for this kind of work") {
-			t.Errorf("%s missing qualification explanation", path)
+		if !strings.Contains(body, "planned host maintenance") {
+			t.Errorf("%s missing the maintenance explanation", path)
 		}
 	}
 	var snap Snapshot
@@ -190,7 +190,7 @@ func TestStatusViewProfilesAndRunningWork(t *testing.T) {
 	s.Needs.MemoryGB = 24
 	submit(t, q, s)
 	body := statusViewResponse(t, q, "/?sections=jobs,machines")
-	for _, want := range []string{"Hyphae", "Capability profile", "separate system and accelerator memory", "64.0 GiB", "24.0 GiB", "sample@1", "kind of work sample", "qualified", "program sample-script", "running sample", "running · attempt 1", "waiting for reserved capacity"} {
+	for _, want := range []string{"Hyphae", "Capability profile", "separate system and accelerator memory", "64.0 GiB", "24.0 GiB", "sample@1", "kind of work sample", "qualified", "program sample-script", "running sample", "running · attempt 1", "waiting for memory"} {
 		if !strings.Contains(body, want) {
 			t.Errorf("missing %q; jobs=%v", want, func() []string {
 				snap, _ := q.publicSnapshot()
@@ -215,16 +215,17 @@ func TestStatusViewDisabledAndResourceConstraints(t *testing.T) {
 		change func(*Machine)
 		want   string
 	}{
-		{"maintenance", func(m *Machine) {}, "planned host maintenance"},
-		{"offline", func(m *Machine) { m.Gone = true }, "offline"},
-		{"leaving", func(m *Machine) { m.Leaving = true }, "leaving; no new work"},
-		{"memory", func(m *Machine) { m.TotalMemoryGB = 4; m.FreeMemoryGB = 4 }, "card needs 8.000 GiB (typical 8.000 GiB); card allowance 4.000 GiB"},
-		{"platform", func(m *Machine) { m.GPU = "metal" }, "NVIDIA (CUDA)"},
+		{"maintenance", func(m *Machine) {}, "needs_owner"},
+		{"offline", func(m *Machine) { m.Gone = true }, "needs_owner"},
+		{"leaving", func(m *Machine) { m.Leaving = true }, "needs_owner"},
+		{"memory", func(m *Machine) { m.TotalMemoryGB = 4; m.FreeMemoryGB = 4 }, "no_eligible_host"},
+		{"platform", func(m *Machine) { m.GPU = "metal" }, "no_eligible_host"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			q, c := fixture(t)
 			m := machine("example", "cuda")
 			m.TotalMemoryGB = 8
+			check(t, q, m, nil)
 			m.LastSeen = c.Now()
 			tc.change(&m)
 			if err := q.update(func() error { q.touchMachine(m.ID); q.s.Machines[m.ID] = &m; return nil }); err != nil {
@@ -245,63 +246,9 @@ func TestStatusViewDisabledAndResourceConstraints(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if len(snap.Jobs) != 1 || !strings.Contains(snap.Jobs[0].Reason, tc.want) {
-				t.Fatalf("wrong waiting explanation: %s", snap.Jobs[0].Reason)
-			}
-		})
-	}
-}
-
-func TestStatusViewFloorFreeAutoMemory(t *testing.T) {
-	q, clock, m, s := floorFreeFitFixture(t, 0)
-	m.CapabilityProfile.Availability = &Availability{Mode: "daily", Reason: "on battery", CheckedAt: clock.Now()}
-	machineCheck(t, q, m)
-	j := submit(t, q, s)
-	// The status fit must identify an otherwise fitting, unavailable host.
-	body := statusViewResponse(t, q, "/api/status?sections=jobs")
-	if !strings.Contains(body, "hypha on battery") {
-		t.Errorf("availability hidden: %s", body)
-	}
-	clock.Advance(time.Second)
-	q, clock, m, s = floorFreeFitFixture(t, 0)
-	j = submit(t, q, s)
-	clock.Advance(time.Second)
-	// Exercise the generic no-fit diagnostic with insufficient live host RAM.
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	target := q.s.Machines[m.ID]
-	target.FreeHostMemoryGB = 1
-	probe := *q.s.Jobs[j.ID]
-	body = q.noFitDetail(&probe, false)
-	if !strings.Contains(body, "exclusive access to a card with no memory estimate") ||
-		!strings.Contains(body, "at least 64 KiB host RAM to start while its estimate is unknown") ||
-		strings.Contains(body, "exclusive access to the RAM pool") || strings.Contains(body, "0.0 GiB") {
-		t.Errorf("unknown estimates did not explain exclusive card access and shared bootstrap RAM: %s", body)
-	}
-	stored := q.s.Jobs[j.ID]
-	if stored.MemoryEnvelope != nil || stored.Spec.Needs.MemoryGB != 0 || stored.Spec.Needs.HostMemoryGB != 0 {
-		t.Fatal("status resized the stored job")
-	}
-}
-
-func TestStatusViewFloorFreeAutoMemoryWithoutHypha(t *testing.T) {
-	for _, scenario := range []string{"empty fleet", "project excludes fleet", "auto variant"} {
-		t.Run(scenario, func(t *testing.T) {
-			q, _, _, s := floorFreeFitFixture(t, 0)
-			s.Needs.Memory = "auto"
-			j := &Job{Spec: s, State: "queued"}
-			if scenario == "project excludes fleet" {
-				q.s.Policies = map[string]ProjectPolicy{s.Project: {Weight: 1, AllowedMachines: []string{"other-host"}}}
-			} else {
-				clear(q.s.Machines)
-			}
-			if scenario == "auto variant" {
-				j.Spec.Needs.Memory = ""
-				j.Extensions = []Extension{{Variants: []ExtensionVariant{{Needs: ResourceNeeds{Memory: "auto"}}}}}
-			}
-			reason := q.noFitDetail(j, false)
-			if !strings.Contains(reason, "memory is sized per hypha") || !strings.Contains(reason, "hypha is available to size it against") || strings.Contains(reason, "0.0 GiB") {
-				t.Fatalf("misleading unsized memory: %s", reason)
+			if len(snap.Jobs) != 1 || snap.Jobs[0].Hold == nil || snap.Jobs[0].Hold.Kind != tc.want ||
+				snap.Jobs[0].Hold.Next == "" {
+				t.Fatalf("wrong waiting reason: %+v", snap.Jobs)
 			}
 		})
 	}

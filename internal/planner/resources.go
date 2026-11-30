@@ -58,10 +58,13 @@ type deviceRoom struct {
 }
 
 func (d deviceRoom) size(s Size) int64 {
+	if s.CommitmentKnown || s.Commitment > 0 {
+		return max(s.Minimum, s.Commitment)
+	}
 	if s == (Size{}) || s.Raised <= 0 && s.Peak <= 0 && s.FamilyPeak <= 0 {
 		// Unmeasured discrete work gets a whole card. Current contention
 		// cannot turn it into a smaller estimate.
-		return max(d.reach(), d.total-d.margin)
+		return max(s.Minimum, d.reach(), d.total-d.margin)
 	}
 	return sizeFor(s, d.reach())
 }
@@ -70,6 +73,7 @@ type machineRoom struct {
 	Machine
 	ram      pool
 	cores    int
+	starts   int
 	devices  []deviceRoom
 	disks    []Disk
 	attempts []Attempt
@@ -121,11 +125,11 @@ func (r machineRoom) ramReach() int64 {
 
 func (r machineRoom) diskFits(v Variant) bool {
 	if len(r.disks) == 0 {
-		return false
+		return r.StorageChecked
 	}
 	for i, d := range r.disks {
 		need, required := v.DiskBytes[d.ID]
-		if (i == 0 || required) && (!d.Measured || d.Free < d.Floor || need > d.Free-d.Floor) {
+		if (required || i == 0 && !r.StorageChecked) && (!d.Measured || d.Free < d.Floor || need > d.Free-d.Floor) {
 			return false
 		}
 	}
@@ -139,20 +143,22 @@ func (r machineRoom) diskFits(v Variant) bool {
 
 func sizeFor(s Size, reach int64) int64 {
 	switch {
+	case s.Commitment > 0:
+		return max(s.Minimum, s.Commitment)
 	case s.Raised > 0:
-		return max(s.Peak, min(s.Raised, reach))
+		return max(s.Minimum, s.Peak, min(s.Raised, reach))
 	case s.Peak > 0:
-		return s.Peak
+		return max(s.Minimum, s.Peak)
 	case s.FamilyPeak > 0:
-		return s.FamilyPeak
+		return max(s.Minimum, s.FamilyPeak)
 	default:
 		// Hints for first runs never turn a physical fit into a permanent veto.
 		for _, estimate := range []int64{s.Hint, s.Prior} {
 			if estimate > 0 {
-				return min(estimate, reach)
+				return max(s.Minimum, min(estimate, reach))
 			}
 		}
-		return reach
+		return max(s.Minimum, reach)
 	}
 }
 
@@ -160,6 +166,7 @@ func combinedSize(ram, device Size, reach int64) int64 {
 	if device == (Size{}) {
 		return sizeFor(ram, reach)
 	}
+	ram.Minimum += device.Minimum
 	// A combined measurement must come from a single unified-memory sample.
 	// Legacy separate declarations are useful only as a first-run hint.
 	if ram.Peak > 0 || ram.Raised > 0 || ram.FamilyPeak > 0 {
@@ -170,6 +177,7 @@ func combinedSize(ram, device Size, reach int64) int64 {
 }
 
 func (r *machineRoom) consume(c choice, sign int64) {
+	r.starts += int(sign)
 	r.cores -= int(sign) * c.start.Cores
 	r.ram.account(Footprint{Expected: c.start.RAM}, sign)
 	for i, index := range c.devices {

@@ -135,7 +135,6 @@ func (q *Queue) maintainCheckpointInputs(j *Job) {
 		}
 		now := q.clock.Now()
 		q.touchJob(j.ID)
-		q.closeAdmissionWait(j, "failed")
 		j.State, j.DiagnosticCode, j.Reason, j.FinishedAt = "failed", checkpointInputExpired, e.removedMessage(), &now
 		for i := range j.Copies {
 			j.Copies[i].Recoverable = false

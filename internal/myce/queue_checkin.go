@@ -505,7 +505,7 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 			reply.ModelPlan = q.modelPlan(m.ID)
 			q.cancelUnofferedPreparations(&m, reply)
 		}()
-		q.beginAdmissionCheckin(&m)
+		q.observeCheckin(&m, predicateSelectionSkipped)
 		reply.Leave = m.Leaving
 		if m.Leaving {
 			for _, j := range q.liveJobs() {
@@ -521,7 +521,7 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 		}
 
 		if len(reports) != 0 {
-			q.skipAdmissionSelection(&m, predicateAttemptReports)
+
 			seen := map[attemptKey]bool{}
 			for i := range reports {
 				a := q.reconcileAttemptReport(&m, &reports[i], progresses[i])
@@ -542,7 +542,7 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 			return nil
 		}
 		// Re-deliver an assignment if its HTTP response was lost before startup.
-		q.skipAdmissionSelection(&m, predicateExistingAssignment)
+
 		for _, j := range q.liveJobs() {
 			if j.State == "running" && j.ReleaseConfirmed {
 				continue // Final result publication is not an execution offer.
@@ -571,20 +571,8 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 				return nil
 			}
 		}
-		if m.Leaving {
-			q.skipAdmissionSelection(&m, predicateLeaving)
-		} else if c.Recovering {
-			q.skipAdmissionSelection(&m, predicateRecovering)
-		}
 		if !m.Leaving && !c.Recovering && workerMemoryHold(&m) == nil {
-			q.skipAdmissionSelection(&m, predicateSelectionNotReached)
-			scan := q.placementScan()
-			j := q.plannedPick(&m, scan)
-			if j != nil && !q.offerExtensionPreparationBeforeAssignment(&m, &m, j, &reply) {
-				q.recordAdmissionSelection(j, &m)
-				out := q.assign(j, &m, scan)
-				reply.Attempts = append(reply.Attempts, attemptOffer(&out))
-			}
+			q.checkinPlannerOffers(&m, &reply)
 		}
 		if m.Leaving && len(q.modelPlan(m.ID)) == 0 {
 			q.touchMachine(m.ID)

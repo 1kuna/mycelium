@@ -27,6 +27,7 @@ type Hold struct {
 	// Legacy wire field. Candidate platforms are described in Reason and Next
 	// because permanent resource fit alone cannot prove launch eligibility.
 	RunsNowOn string `json:"runs_now_on,omitempty"`
+	code      string
 }
 
 // HoldTargetLimit records the consumer action alongside the eligible route's
@@ -178,52 +179,29 @@ func newHold(kind, detail string) *Hold {
 	return &Hold{Kind: kind, Owner: k.owner, Reason: k.reason, Clears: k.clears, Next: k.next, Detail: detail}
 }
 
-// The job diagnostic code a scheduler wait kind reports, where it has one.
-var holdDiagnosticCodes = map[string]string{
-	workerMemoryReleaseReason:     workerMemoryReleaseReason,
-	workerMemoryContainmentReason: workerMemoryContainmentReason,
-	memoryWaitReason:              memoryWaitReason,
-	"host_memory_headroom":        "host_memory_headroom",
-	"shared_input":                "shared_input_cache",
-	checkpointInputExpiryDue:      checkpointInputExpiryDue,
-	"shared_input_unreported":     "shared_input_cache_unreported",
-	"disk_headroom":               "disk_headroom",
-	"host_backfill":               "host_capacity_accumulation",
-	"cpu_isolation":               cpuIsolationUnavailable,
-	"no_matching_device":          "no_matching_device",
-}
-
-// The efficiency report's wait category for every hold kind. Each kind names
-// its category here; a kind missing from the table reports "unknown" rather
-// than passing for capacity (#2184).
-var holdEfficiencyCategories = map[string]string{
-	"paused": "holds", "production_admission": "holds", hostMaintenanceJobHold: "holds", "fan_out_cap": "holds",
-	"pinned_model": "holds", checkpointTargetHold: "holds", checkpointFloorMissingHold: "holds", modelSnapshotResumeHold: "holds", "reservation": "holds", "unified_cuda_headroom": "holds",
-	hostAvoidanceHold: "holds", "shared_host_pressure": "holds", "host_disabled": "holds", "reservation_active": "holds", "component_exclusion": "holds", "device_maintenance": "holds",
-	"waiting_for_builder": "preparation", "building": "preparation", "unprepared": "preparation",
-	"shared_input": "preparation", "shared_input_unreported": "preparation", nativeIsolationSetup: "environment",
-	"no_buildable_worker": "environment", "deterministically_failed": "environment", "extension": "environment",
-	"missing_extension": "environment", "execution_coverage": "environment", "native_qualification": "environment",
-	"production_parity": "environment", productionParityHostHold: "environment", "capability": "environment",
-	workerMemoryReleaseReason: "environment", workerMemoryContainmentReason: "environment", "cpu_isolation": "environment", ephemeralIsolationHold: "environment",
-	"checkpoint_root": "environment", "storage_root": "environment", checkpointInputExpiryDue: "environment",
-	// Ledger, pool and headroom refusals are memory waits, not generic capacity.
-	memoryWaitReason: "memory_reservation", "memory": "memory_reservation", "host_memory_headroom": "memory_reservation",
-	"memory_capacity": "memory_reservation", "host_backfill": "memory_reservation",
-	"no_matching_device": "authored_platform_targets", "no_eligible_host": "authored_platform_targets",
-	"project_cap": "priority_fairness",
-	"upstream":    "dependency", "fan_out_dispatched": "dependency",
-	"capacity": "capacity", "launch_capacity": "capacity", "scarce_host_yield": "capacity",
-	"disk_headroom": "capacity", "file_store_capacity": "capacity", "waiting_for_worker": "capacity", "model_engine": "capacity",
-	"startup_release": "capacity", "host_unavailable": "capacity",
-	"unknown_observation": "unknown", "unclassified": "unknown",
-}
-
 func (h *Hold) efficiencyCategory() string {
-	if c := holdEfficiencyCategories[h.Kind]; c != "" {
-		return c
+	switch h.code {
+	case string(predicateProjectCapacity):
+		return "priority_fairness"
+	case hostAvoidanceHold, checkpointTargetHold, hostMaintenanceJobHold:
+		return "holds"
 	}
-	return "unknown"
+	switch h.Kind {
+	case memoryWaitReason, "memory", "host_memory_headroom", "memory_capacity":
+		return "memory_reservation"
+	case "paused", "needs_owner":
+		return "holds"
+	case "upstream":
+		return "dependency"
+	case "unprepared":
+		return "preparation"
+	case "needs_you", "no_eligible_host":
+		return "authored_platform_targets"
+	case "waiting_for_worker", "model_engine":
+		return "capacity"
+	default:
+		return "unknown"
+	}
 }
 
 // A host or device fence: the kind's defaults, with the operator owning it

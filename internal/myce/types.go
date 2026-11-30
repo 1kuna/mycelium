@@ -476,10 +476,9 @@ type Job struct {
 	stagedModelSnapshots   map[string]string
 	legacyModelSource      *checkpointCopySource
 
-	OwnerFrozen       bool                   `json:"owner_frozen,omitempty"`
-	Completion        *CompletionState       `json:"completion,omitempty"`
-	WorkerDataCleanup *WorkerDataCleanup     `json:"worker_data_cleanup,omitempty"`
-	AdmissionWait     *AdmissionWaitEvidence `json:"admission_wait,omitempty"`
+	OwnerFrozen       bool               `json:"owner_frozen,omitempty"`
+	Completion        *CompletionState   `json:"completion,omitempty"`
+	WorkerDataCleanup *WorkerDataCleanup `json:"worker_data_cleanup,omitempty"`
 
 	StartCapacityWaiting bool           `json:"start_capacity_waiting,omitempty"`
 	StartCapacityBudget  *time.Duration `json:"start_capacity_budget,omitempty"`

@@ -251,14 +251,7 @@ func (q *Queue) touchJob(id string) *Job {
 		if _, ok := q.records.jobs[id]; !ok {
 			var old *Job
 			if j != nil {
-				// Admission evidence is immutable and replaced on publication or
-				// closure. The undo journal can share it, like immutable ledger
-				// entries, instead of JSON-copying every retained explanation on
-				// each heartbeat. Public job copies still own their nested data.
-				input := *j
-				input.AdmissionWait = nil
-				v := cloneJob(&input)
-				v.AdmissionWait = j.AdmissionWait
+				v := cloneJob(j)
 				v.planningMemoryIdentity = j.planningMemoryIdentity
 				v.planningMemoryConfiguration = j.planningMemoryConfiguration
 				if reason, ok := q.records.reasons[id]; ok {

@@ -13,7 +13,6 @@ type candidateSet struct {
 	q               *Queue
 	m               *Machine
 	jobs            []*Job
-	stages          []*Job
 	scores          map[string]float64
 	actives         map[string]float64
 	resources       map[batchResourceKey]batchResourceRoom
@@ -55,24 +54,19 @@ func (q *Queue) buildCandidates(m *Machine, scans ...*placementScan) *candidateS
 				s.sharingBlockers[restriction] = true
 			}
 		}
-		previousDecision, previousJob := q.beginAdmissionCandidate(j, m)
 		if fence != nil && j.ID != fence.ID && q.comparePriority(j.Spec, fence.Spec) >= 0 {
-			q.admissionPass(j, m, false, predicateGroupDemand)
-			q.endAdmissionCandidate(j, m, nil, previousDecision, previousJob)
+
 			continue
 		}
 		// A host fence can only withhold an otherwise fitting candidate. Fully
 		// occupied targets need no global backlog/target memory-sizing pass.
 		candidate := q.batchCandidateWithResources(j, m, s.resources, scan)
-		if candidate != nil && !q.admissionPass(j, m, q.hostBackfillAllows(candidate, m, q.hostBackfillFences(scan)[hostID(m)]), predicateHostBackfill) {
+		if candidate != nil && !(q.hostBackfillAllows(candidate, m, q.hostBackfillFences(scan)[hostID(m)])) {
 			candidate = nil
 		}
-		q.endAdmissionCandidate(j, m, candidate, previousDecision, previousJob)
+
 		if candidate != nil {
 			s.jobs = append(s.jobs, candidate)
-			if candidate.Spec.After != nil {
-				s.stages = append(s.stages, candidate)
-			}
 		}
 	}
 	for _, c := range q.calls {
@@ -188,12 +182,12 @@ func (s *candidateSet) pick(excluded map[string]bool, immediate ...bool) *Job {
 		if excluded[j.ID] {
 			return false
 		}
-		if live && !s.q.admissionGate(j, s.m, s.q.workerRAMGate(j, s.m) == nil, predicateLaunchCapacity) {
+		if live && !(s.q.workerRAMGate(j, s.m) == nil) {
 			return false
 		}
 		if skipSharing {
 			key, ok := sharingKey(j, s.m)
-			return s.q.admissionGate(j, s.m, !ok || !s.sharingBlockers[key], predicateBatchSlot)
+			return (!ok || !s.sharingBlockers[key])
 		}
 		return true
 	}

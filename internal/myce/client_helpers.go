@@ -74,7 +74,7 @@ func (c Client) GetJobForStatus(ctx context.Context, id string) (*Job, error) {
 	if err != nil {
 		return nil, err
 	}
-	return statusJobSummary(j), nil
+	return j, nil
 }
 
 // GetJobForWait returns only identity, state and stored reason while pending,

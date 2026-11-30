@@ -13,11 +13,13 @@ gate = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(gate)
 
 
-def report(load, checkins=(5, 7, 10), jobs=None):
+def report(load, checkins=(5, 7, 10), jobs=None, offer_round=None):
+    jobs = {"job-1": "worker-a", "job-2": ""} if jobs is None else jobs
     return {"load_ns": load * 1_000_000_000,
             "phases_ns": {"load_record_rows": load * 1_000_000_000},
             "checkin_ns": [ms * 1_000_000 for ms in checkins],
-            "jobs": {"job-1": "worker-a", "job-2": ""} if jobs is None else jobs,
+            "jobs": jobs,
+            "offer_round": {job: 1 for job, dest in jobs.items() if dest} if offer_round is None else offer_round,
             "workers": 1}
 
 
@@ -64,6 +66,13 @@ class ReplayGate(unittest.TestCase):
         passed, output = self.verdict(old, new)
         self.assertFalse(passed)
         self.assertIn("REGRESSION (paused job offered)", output)
+
+    def test_later_offer_on_same_worker_is_a_regression(self):
+        old = report(14, offer_round={"job-1": 2})
+        self.assertTrue(self.verdict(old, report(14))[0])
+        passed, output = self.verdict(old, report(14, offer_round={"job-1": 3}))
+        self.assertFalse(passed)
+        self.assertIn("worker-a (2) -> worker-a (3) REGRESSION (later offer)", output)
 
     def test_input_refuses_active_checkout_and_open_databases(self):
         with tempfile.TemporaryDirectory() as d:

@@ -102,7 +102,7 @@ func TestStagingCauseClassificationAndRetry(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if got.Hold == nil || got.Hold.Kind != hostAvoidanceHold {
+				if got.Hold == nil || got.Hold.Kind != "waiting_for_worker" || got.DiagnosticCode != hostAvoidanceHold || got.Hold.Expires == nil {
 					t.Fatalf("missing storage hold: %+v", got.Hold)
 				}
 				return

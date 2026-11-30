@@ -28,6 +28,12 @@ func TestPlaceUsesOneLedgerPerPool(t *testing.T) {
 			m.Devices = []Device{d}
 			j.Variants[0].Backend, j.Variants[0].DeviceRAM.Hint = d.Backend, 1
 		}, 0},
+		{"fixed card budget fits one first run", func(m *Machine, j *Job) {
+			d := testDevice("card-a", 20)
+			d.Memory.Measured, d.Memory.Fixed = false, true
+			m.Devices = []Device{d}
+			j.Variants[0].Backend = d.Backend
+		}, 1},
 		{"measured peak too large for device", func(m *Machine, j *Job) {
 			m.Devices = []Device{testDevice("card-a", 20)}
 			j.Variants[0].Backend, j.Variants[0].DeviceRAM.Peak = "accelerator", 21

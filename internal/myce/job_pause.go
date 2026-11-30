@@ -115,7 +115,6 @@ func (q *Queue) pauseJob(j *Job, pause JobPause) {
 		floor := *pause.CheckpointFloor
 		pause.CheckpointFloor = &floor
 	}
-	q.closeAdmissionWait(j, "paused")
 	j.State, j.Pause, j.Reason = "paused", &pause, pause.Reason
 	j.PauseRevision++
 	if relativeStartPaused(j) {

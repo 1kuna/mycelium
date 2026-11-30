@@ -198,15 +198,19 @@ func (q *Queue) maintainPieceDependency(j *Job) {
 		}
 		j.FinishedAt = &now
 	} else {
-		reason := "waiting for accepted producer piece"
-		if a.Piece == "" {
-			reason = "waiting for upstream producer success"
-		}
+		reason := producerWaitReason(a)
 		if j.Reason != reason {
 			q.touchJob(j.ID)
 			j.Reason = reason
 		}
 	}
+}
+
+func producerWaitReason(a *PieceDependency) string {
+	if a.Piece == "" {
+		return "waiting for upstream producer success"
+	}
+	return "waiting for accepted producer piece"
 }
 
 // Metadata-only binding: completion has already verified the exact accepted

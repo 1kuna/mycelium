@@ -28,6 +28,8 @@ func order(work []*pending) *fairQueue {
 	for _, group := range projects {
 		slices.SortFunc(group, func(a, b *pending) int {
 			return cmp.Or(prefer(a.job.Continuation, b.job.Continuation),
+				prefer(!a.job.Deadline.IsZero(), !b.job.Deadline.IsZero()), a.job.Deadline.Compare(b.job.Deadline),
+				cmp.Compare(b.job.Front, a.job.Front),
 				a.job.QueuedAt.Compare(b.job.QueuedAt), cmp.Compare(a.job.ID, b.job.ID))
 		})
 		queue = append(queue, &projectQueue{work: group})

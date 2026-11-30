@@ -144,10 +144,6 @@ func TestProductionPauseFencesBackfill(t *testing.T) {
 			if current.State != "running" || priorityStop(current) != nil || current.StopAt != nil {
 				t.Fatal("priority ignored minimum-runtime protection", current.State)
 			}
-			holder := q.waitHolder(HostObligation{Result: result(run, false)}, demand, clock.Now())
-			if holder.Preemptible || holder.PreemptionReason != "minimum_runtime" || holder.Job != run.ID {
-				t.Fatal("protected holder not explained", holder)
-			}
 			later := cpuSpec(1, 1)
 			if dimension == "memory" {
 				// The 16 GiB holder leaves 8 GiB free now, but the

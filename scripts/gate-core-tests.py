@@ -32,8 +32,6 @@ SERIAL_TESTS = {
 # another group while a slow root is still running.
 LONG_TESTS = (
     "TestNativeManagedInputBindings",
-    "TestLaunchGateDecisionEquivalence",
-    "TestCheckinWaitingPlacementEquivalence",
     "TestSmallOutputPublicationThroughput",
     "TestQueueHistoryBurst",
     "TestQueueSQLiteIdleSessionSurvivesUncleanRestart",
