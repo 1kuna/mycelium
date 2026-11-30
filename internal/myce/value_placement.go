@@ -404,7 +404,11 @@ func (q *Queue) projectionTargetBetter(j, peer *Job, a, b *Machine, scan *placem
 	if writer := modelResumeWriter(j); writer != "" && (a.ID == writer) != (b.ID == writer) {
 		return a.ID == writer
 	}
-	if immediate && environmentReady(j, a) && environmentReady(peer, b) &&
+	ar, br := environmentReady(j, a), environmentReady(peer, b)
+	if ah, bh := repeatedHostStop(j, a), repeatedHostStop(peer, b); ah != bh && (!immediate || ar == br) {
+		return !ah
+	}
+	if immediate && ar && br &&
 		q.s.HostMaintenance[hostID(a)].LastResort == q.s.HostMaintenance[hostID(b)].LastResort {
 		if preference := q.comparePlacementPreferences(j, a, b); preference != 0 {
 			return preference < 0
@@ -414,10 +418,9 @@ func (q *Queue) projectionTargetBetter(j, peer *Job, a, b *Machine, scan *placem
 			return af
 		}
 	}
-	if !immediate || environmentReady(j, a) && environmentReady(j, b) {
+	if !immediate || ar && br {
 		return q.targetPlacementBetter(j, a, b, scan)
 	}
-	ar, br := environmentReady(j, a), environmentReady(j, b)
 	if ar != br {
 		if value, _ := q.valueCompare(a, b, scan); value != 0 {
 			return ar

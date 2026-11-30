@@ -204,7 +204,7 @@ func refusalCause(p AdmissionPredicate) string {
 		return "cpu"
 	case predicateDiskHeadroom:
 		return "scratch_disk"
-	case predicateStagingStorageFull, predicateStagingHostRetry, predicateSlotInputCache:
+	case predicateSlotInputCache:
 		return "staging"
 	case predicateStorageRoot, predicateCheckpoint:
 		return "nas_storage"
@@ -216,11 +216,11 @@ func refusalCause(p AdmissionPredicate) string {
 	case predicateAllowedMachine, predicateCheckpointTarget, predicateCPUFallback, predicateCardGroup,
 		predicateExtensionCandidates, predicateEnvironment, predicateLogPolicy, predicateTargetMismatch,
 		predicateModelFence, predicateModelLogPolicy, predicateModelProject, predicateNativeNetwork, predicateTools,
-		predicateVariantParity, predicateSharedHostProfile, predicateWarmPieces:
+		predicateVariantParity, predicateSharedHostProfile:
 		return "target_portability"
 	case predicateBatchSlot, predicateExistingAssignment, predicateHostBackfill, predicateMachineCapacity,
 		predicatePlacementElsewhere, predicatePreemptionPlacement, predicateProductionAdmission, predicateProjectCapacity,
-		predicateReservation, predicateSharedHostBackoff, predicateSelectionOrder, predicateYieldPlacement,
+		predicateReservation, predicateHostCooldown, predicateSelectionOrder, predicateYieldPlacement,
 		"local_device_reservation", "local_max_jobs":
 		return "fairness"
 	default:
@@ -237,6 +237,10 @@ func (q *Queue) observeSlotRefusal(j *Job, m *Machine, decision *IdleDecision) (
 	}
 	if decision != nil && decision.ExpiresAt.After(q.clock.Now()) {
 		switch decision.Predicate {
+		case predicateHostCooldown:
+			if h := q.hostCooldown(j, m); h != nil {
+				return SlotRefusal{Predicate: predicateHostCooldown, HoldKind: h.Kind, Source: "target_resources"}, *h.Expires
+			}
 		case predicateResources, predicateReleasePlan:
 			if p := q.slotResourceRefusal(j, m); p != "" {
 				return SlotRefusal{Predicate: p, Source: "target_resources"}, time.Time{}
@@ -286,8 +290,8 @@ func (q *Queue) slotResourceRefusal(j *Job, m *Machine) AdmissionPredicate {
 	if q.preparationActive(m) {
 		return predicatePreparationActive
 	}
-	if q.stagingStorageHostHold(j, m) != nil {
-		return predicateStagingStorageFull
+	if q.hostCooldown(j, m) != nil {
+		return predicateHostCooldown
 	}
 	if q.storageRootReason(j, m) != "" {
 		return predicateStorageRoot
@@ -297,9 +301,6 @@ func (q *Queue) slotResourceRefusal(j *Job, m *Machine) AdmissionPredicate {
 			return predicateCheckpointTarget
 		}
 		return predicateCheckpoint
-	}
-	if q.stagingHostRetryReason(j, m) != "" {
-		return predicateStagingHostRetry
 	}
 	if sharedInputCacheReason(j.Spec, m, false) != "" {
 		return predicateSlotInputCache

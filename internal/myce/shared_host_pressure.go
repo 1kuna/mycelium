@@ -57,7 +57,6 @@ func validSharedPressure(p *SharedHostPressure) bool {
 }
 
 func (q *Queue) acceptSharedPressure(m, old *Machine, received, processed time.Time) {
-	defer q.recoverSharedHostBackoff(m)
 	m.SharedHostYieldReason = ""
 	m.SharedCPUEnforcement = sharedCPUEnforcementStatus(m)
 	if q.s.HostMaintenance[hostID(m)].SharedHost == nil {

@@ -102,14 +102,14 @@ func TestStagingCauseClassificationAndRetry(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if got.Hold == nil || got.Hold.Kind != stagingStorageHold {
+				if got.Hold == nil || got.Hold.Kind != hostAvoidanceHold {
 					t.Fatalf("missing storage hold: %+v", got.Hold)
 				}
 				return
 			}
 			if tc.retry {
 				for retry := 1; retry <= DefaultProductionInfrastructureRetries; retry++ {
-					clock.Advance(time.Second)
+					advanceHostCooldown(t, q, clock, submitted.ID, &m)
 					assigned = check(t, q, m, nil).Job
 					if assigned == nil {
 						t.Fatal("retry not assigned", job(t, q, submitted.ID))
@@ -149,6 +149,7 @@ func TestStagingSharedInputTimeoutAfterPreemptions(t *testing.T) {
 	defer server.Close()
 	w.Client = Client{URL: server.URL, Token: "test"}
 	for attempt := 1; attempt <= 9; attempt++ {
+		advanceHostCooldown(t, q, clock, j.ID, &m)
 		a := check(t, q, m, nil).Job
 		if a == nil || a.Attempt != attempt {
 			t.Fatalf("missing attempt %d: %+v", attempt, a)

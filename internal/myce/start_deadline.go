@@ -100,7 +100,7 @@ func (q *Queue) startupPending(j *Job) bool {
 
 func (q *Queue) startCapacityPaused(j *Job) bool {
 	return j.Spec.StartBy != nil && !absoluteStartBy(j) && !terminal(j.State) && !cancelled(j) &&
-		(q.launchCapacityPending(j) || j.State == "queued" && (j.StartCapacityWaiting || j.DeviceFaultStartWait != nil))
+		(q.launchCapacityPending(j) || j.State == "queued" && j.StartCapacityWaiting)
 }
 
 func (q *Queue) startWaitingReason(j *Job, scans ...*placementScan) string {
@@ -149,11 +149,7 @@ func (q *Queue) maintainStartDeadlines() {
 		if j.Spec.Priority == "production" && !terminal(j.State) && !relativeStartPaused(j) && (j.Spec.StartBy != nil || dependencyReady(j)) {
 			if j.Spec.StartBy == nil || j.StartWindow == 0 {
 				q.touchJob(j.ID)
-				since := j.Queued
-				if warmPieceDependencies(j.Spec) {
-					since = now // The first ready key, at submission or after a requeue.
-				}
-				initializeStartDeadline(j, since)
+				initializeStartDeadline(j, j.Queued)
 			}
 		}
 	}
@@ -191,8 +187,7 @@ func (q *Queue) maintainStartDeadlines() {
 		}
 	}
 	for _, j := range q.liveJobs() {
-		faultWaiting := q.maintainDeviceFaultStartWait(j)
-		if status, ok := capacity[j]; ok && !faultWaiting {
+		if status, ok := capacity[j]; ok {
 			if j.StartCapacityWaiting != status.waiting || j.StartCapacityWaiting && status.ready || status.rearm {
 				q.touchJob(j.ID)
 			}
@@ -296,9 +291,6 @@ func (q *Queue) startupReleaseHold(host string) Hold {
 }
 
 func pausedStartBudget(j *Job) string {
-	if wait := j.DeviceFaultStartWait; wait != nil {
-		return fmt.Sprintf("%.0fs left to start (paused for device recovery)", wait.Remaining.Seconds())
-	}
 	return fmt.Sprintf("%.0fs left to start (paused for capacity)", startCapacityBudget(j).Seconds())
 }
 
@@ -391,9 +383,6 @@ func (q *Queue) startEligibilityTargets() []*Machine {
 func (q *Queue) startPlacementRejection(j *Job) string {
 	if j.StartedAt == nil && q.sharedFileHold(j) {
 		return "checkpoint_store_unavailable"
-	}
-	if j.StartedAt == nil && q.deviceFaultRetryBlocked(j, allocationMachine(q.s.Machines[j.Machine], j.AllocatedDevices)) {
-		return deviceFaultRetryHold
 	}
 	if parkedStorage(j) {
 		return "storage_protection_parked"

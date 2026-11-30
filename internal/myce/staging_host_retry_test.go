@@ -5,7 +5,7 @@ import (
 	"time"
 )
 
-func TestStagingStorageHoldReleasesGPUAndSurvivesRestart(t *testing.T) {
+func TestStagingCooldownReleasesGPUAndSurvivesRestart(t *testing.T) {
 	q, clock := fixture(t)
 	a, b := machine("a", "cuda"), machine("b", "cuda")
 	s := spec("experiment")
@@ -28,6 +28,7 @@ func TestStagingStorageHoldReleasesGPUAndSurvivesRestart(t *testing.T) {
 		}
 		r := result(a, false)
 		r.Interrupted, r.ReleasePending = true, pending
+		r.StagingTimings = &StagingTimings{StartedAt: clock.Now().Add(-10 * time.Second), ElapsedSeconds: 10}
 		r.ExecutionCause = &RuntimeCause{Operation: "input_staging", Class: "storage_full"}
 		if err := q.Complete(r); err != nil {
 			t.Fatal(err)
@@ -35,7 +36,7 @@ func TestStagingStorageHoldReleasesGPUAndSurvivesRestart(t *testing.T) {
 		return r
 	}
 	first := refuse(check(t, q, a, nil).Job, true)
-	if got := status(); got.ExecutionRelease != "pending" || got.Hold == nil || got.Hold.Kind != stagingStorageHold {
+	if got := status(); got.ExecutionRelease != "pending" || got.Hold == nil || got.Hold.Kind != hostAvoidanceHold {
 		t.Fatalf("missing storage hold or release fence: release=%s hold=%+v", got.ExecutionRelease, got.Hold)
 	}
 	s.AllowedMachines = []string{a.ID}
@@ -60,28 +61,47 @@ func TestStagingStorageHoldReleasesGPUAndSurvivesRestart(t *testing.T) {
 		clock.Advance(time.Second)
 		for _, m := range []Machine{a, b} {
 			if got := check(t, q, m, nil).Job; got != nil {
-				t.Fatalf("reassigned without operator retry: %+v", got)
+				t.Fatalf("reassigned before cooldown expired: %+v", got)
 			}
 		}
 	}
 	got := status()
 	if got.Attempt != 2 || got.ExecutionRelease != "confirmed" || got.Losses != 0 || got.InfrastructureRetries != 0 ||
-		got.Hold == nil || got.Hold.Kind != stagingStorageHold || got.Finding == nil || got.Finding.Code != stagingStorageHold {
+		got.Hold == nil || got.Hold.Kind != hostAvoidanceHold || got.Finding == nil || got.Finding.Code != hostAvoidanceHold {
 		t.Fatalf("storage hold lost after restart: %+v", got)
 	}
-	paused, err := q.PauseJob(j.ID, PauseJobRequest{Reason: "retry after storage repair"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err = q.ResumeJob(j.ID, paused.PauseRevision); err != nil {
-		t.Fatal(err)
-	}
+	clock.Advance(7 * time.Second)
 	next = check(t, q, a, nil).Job
 	if next == nil || next.ID != j.ID || next.Attempt != 3 {
-		t.Fatalf("explicit resume did not allow a fresh attempt: %+v", next)
+		t.Fatalf("elapsed cooldown did not allow a fresh attempt: %+v", next)
 	}
 	refuse(next, false)
 	if got := check(t, q, a, nil).Job; got != nil {
-		t.Fatalf("resumed failure did not restore host hold: %+v", got)
+		t.Fatalf("repeated failure did not restore host cooldown: %+v", got)
+	}
+}
+
+func TestRepeatedHostStopRanksReadyAlternativeAfterExpiry(t *testing.T) {
+	q, clock := fixture(t)
+	first := cpuMachine("first", "first", "cpu", 4, 16)
+	other := cpuMachine("other", "other", "cpu", 8, 32)
+	check(t, q, first, nil)
+	check(t, q, other, nil)
+	j := submit(t, q, cpuSpec(1, 1))
+	if err := q.update(func() error {
+		for range 2 {
+			q.avoidHost(q.s.Jobs[j.ID], &first, "input_staging: storage_full", time.Millisecond)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	clock.Advance(2 * time.Millisecond)
+	if got := check(t, q, first, nil).Job; got != nil {
+		t.Fatalf("host with two stops won over a ready alternative: job=%s attempt=%d", got.ID, got.Attempt)
+	}
+	next := check(t, q, other, nil).Job
+	if next == nil || next.ID != j.ID {
+		t.Fatalf("job waited while its alternative was idle: %+v", next)
 	}
 }

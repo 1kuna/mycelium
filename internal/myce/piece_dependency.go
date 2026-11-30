@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"slices"
 	"strings"
 	"time"
 )
@@ -36,7 +35,7 @@ func dependencyReady(j *Job) bool {
 	if j.Spec.After != nil {
 		return j.Dependency != nil && j.Dependency.State == "ready" && j.Dependency.ReadyAt != nil
 	}
-	return !warmPieceDependencies(j.Spec) || warmPieceAvailable(j)
+	return true
 }
 
 // dependencyParents names every producer a job's declaration binds, once.
@@ -44,13 +43,6 @@ func dependencyParents(s Spec) []string {
 	var out []string
 	if s.After != nil {
 		out = append(out, s.After.Job)
-	}
-	if s.FanOut != nil {
-		for _, p := range s.FanOut.Pieces {
-			if p.After != nil && !slices.Contains(out, p.After.Job) {
-				out = append(out, p.After.Job)
-			}
-		}
 	}
 	return out
 }
@@ -103,21 +95,6 @@ func validatePieceDependency(s Spec) error {
 // q.mu is held. Existing full IDs, same project and declared outputs rule out
 // forward references, cycles and accidental references to internal waves.
 func (q *Queue) validatePieceSource(s Spec) error {
-	if s.FanOut != nil {
-		for _, piece := range s.FanOut.Pieces {
-			if piece.After == nil {
-				continue
-			}
-			p, err := q.validateProducer(s, piece.After)
-			if err != nil {
-				return err
-			}
-			// Warm items stage only verified file-store references.
-			if !p.storedFileResults() {
-				return errors.New("per-piece after requires a producer with stored-file results")
-			}
-		}
-	}
 	if s.After == nil {
 		return nil
 	}
@@ -161,7 +138,7 @@ func (q *Queue) validateProducer(s Spec, a *PieceDependency) (*Job, error) {
 			return nil, errors.New("after output is not declared by the parent")
 		}
 	}
-	if p.FilesExpired && (p.State == "succeeded" || !cancelled(p)) && q.bindRetryPieceDependency(p, a, s) == nil {
+	if p.FilesExpired && (p.State == "succeeded" || !cancelled(p)) {
 		return nil, resultExpired()
 	}
 	return p, nil
@@ -193,7 +170,7 @@ func (q *Queue) maintainPieceDependency(j *Job) {
 		q.touchJob(j.ID)
 		j.Dependency = &PieceBinding{Job: a.Job, Piece: a.Piece, State: "blocked"}
 	}
-	if b := q.bindRetryPieceDependency(p, a, j.Spec); b != nil {
+	if b := bindPieceDependency(p, a); b != nil {
 		q.touchJob(j.ID)
 		now := q.clock.Now()
 		b.ReadyAt = &now
@@ -319,7 +296,7 @@ func visitJobFileManifests(j *Job, visit func(string, FileManifest)) {
 	visit("input", j.Spec.Files)
 	visit("shared_input", sharedStoredFiles(j.Spec))
 	visit("result", j.OutputRefs)
-	if j.Spec.localFirst() || j.Spec.warmPieces() {
+	if j.Spec.localFirst() {
 		for _, save := range j.FileCheckpoints {
 			if !j.Spec.localFiles() || verifiedFileGenerationMirror(j, save) == nil {
 				visit("checkpoint", save.Files)
@@ -338,11 +315,6 @@ func visitJobFileManifests(j *Job, visit func(string, FileManifest)) {
 	}
 	if j.Dependency != nil {
 		visit("dependency_input", j.Dependency.Files)
-	}
-	if j.FanOut != nil && j.FanOut.Warm != nil {
-		for _, b := range j.FanOut.Warm.Dependencies {
-			visit("dependency_input", b.Files)
-		}
 	}
 	if j.FanOut != nil {
 		for _, r := range j.FanOut.Results {

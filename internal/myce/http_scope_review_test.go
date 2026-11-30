@@ -55,7 +55,7 @@ func TestReviewScopedControlReturnsReceipt(t *testing.T) {
 }
 
 func TestReviewScopedDownloadDisallowsStorage(t *testing.T) {
-	_, _, owner, _, _, output := retryPinFixture(t)
+	_, _, owner, _, _, output := scopedFileFixture(t)
 	reader, _ := issueTestCredential(t, owner, "owner", "read")
 	request, err := http.NewRequestWithContext(t.Context(), http.MethodGet, reader.URL+"/api/files/blobs/"+output.SHA256, nil)
 	if err != nil {

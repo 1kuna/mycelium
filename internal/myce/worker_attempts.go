@@ -526,7 +526,7 @@ func (a *attemptSupervisor) run(ctx context.Context) {
 		floorRefusal := s.state.Result != nil && s.state.Result.CheckpointFloorMissing != nil
 		if floorRefusal {
 			report.Progress = -1 // A declined launch has no running checkpoint writer.
-		} else if needsCheckpoint(&a.job) && !a.job.Spec.warmPieces() {
+		} else if needsCheckpoint(&a.job) {
 			var err error
 			report.Progress, err = s.checkpointReport(w, a.job, recoveryProgress, canRelease)
 			if !errors.Is(err, errCheckpointIOPending) {
@@ -570,13 +570,9 @@ func (a *attemptSupervisor) run(ctx context.Context) {
 			publicationStarted = w.Clock.Now()
 			var err error
 			resultReady := p == nil && s.state.Result != nil
-			// Report a warm stop with its actual result. A release-only report
-			// would requeue before the queue can classify pressure or completion.
-			warmResult := a.job.Spec.warmPieces() && !d.UserCancel
-			warmSave := warmResult && a.job.Spec.Resumable
 			move := resultReady && (d.MoveReason != "" || s.state.Result.ownerStopReason() != "" || scarceYieldStop(s.state.Result.PriorityStop))
 			finalFileGeneration := a.job.Spec.localFiles() && !d.UserCancel
-			stopWithoutPublication := d.Stop && d.Kill && !warmResult && !move && !finalFileGeneration
+			stopWithoutPublication := d.Stop && d.Kill && !move && !finalFileGeneration
 			var resultAcknowledged, discarded bool
 			if stopWithoutPublication {
 				if canRelease {
@@ -601,7 +597,7 @@ func (a *attemptSupervisor) run(ctx context.Context) {
 			if err == nil && !floorRefusal && (!stopWithoutPublication || !resultReady) && (a.job.storedFileResults() || move && a.job.Spec.Resumable) {
 				w.storageObserver = s.storageObserver
 				if resultReady {
-					if canRelease && !releaseSent && !warmResult && !move && !finalFileGeneration {
+					if canRelease && !releaseSent && !move && !finalFileGeneration {
 						err = w.ackAttemptRelease(ioCtx, *s.state.Result)
 						releaseSent = err == nil
 						if releaseSent {
@@ -641,9 +637,7 @@ func (a *attemptSupervisor) run(ctx context.Context) {
 							err = s.save()
 						} else {
 							s.fileError = "file publication pending; local results retained"
-							// Warm checkpoints are fenced by exact release. Preserve the
-							// saved result and let this actor retry before releasing.
-							if !warmSave && !move && !finalFileGeneration && record.ownsResult(&finished) && finished.ExecutionCause != nil && finished.ExecutionCause.Finalization != nil {
+							if !move && !finalFileGeneration && record.ownsResult(&finished) && finished.ExecutionCause != nil && finished.ExecutionCause.Finalization != nil {
 								s.state.Result = &finished
 								if saveErr := s.save(); saveErr != nil {
 									finish(saveErr)
@@ -656,7 +650,7 @@ func (a *attemptSupervisor) run(ctx context.Context) {
 							}
 						}
 					}
-				} else if a.job.FileTransport && !a.job.Spec.warmPieces() && report.Progress > s.fileGeneration {
+				} else if a.job.FileTransport && report.Progress > s.fileGeneration {
 					value := *s.state.Job
 					published, e := s.fileProgress.run(attemptCheckpoint(value), func() (int64, error) {
 						return w.publishRunningFileCheckpoint(ioCtx, value, s.dir)
@@ -1432,7 +1426,7 @@ func (w Worker) runAttempts(stop context.Context, stopLocally context.CancelFunc
 			}
 			m.Capabilities = append(slices.Clone(w.Machine.Capabilities), "logs_none", "shared_inputs_v1", "extension_shared_inputs_v1", "nas_inspection_v1", scarceHostYieldCapability, localFirstProtocol, localFilesProtocol, saveAndExitCapability)
 			if runtime.GOOS == "darwin" || runtime.GOOS == "linux" {
-				m.Capabilities = append(m.Capabilities, warmPiecesCapability, warmPiecesExtensionCapability, warmPiecesDependenciesCapability, ownerFreezeCapability)
+				m.Capabilities = append(m.Capabilities, ownerFreezeCapability)
 			}
 			m.Capabilities = append(m.Capabilities, pooledMemoryCapability)
 			if workerSyntheticMemoryHost || w.devEnvironmentSizing || w.Machine.GPU == "fake" && w.ServiceConfig == nil || runtime.GOOS == "darwin" && w.processMemory != nil && w.processMemory.OwnedFootprint != nil {

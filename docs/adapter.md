@@ -101,7 +101,7 @@ Every other field is optional. The defaults are:
 | `environment` | installed tools on the worker (the same as `environment: {}`) |
 | `checks` | none: the command's exit status and required outputs decide success |
 | `targets` | any machine type that fits (non-production only; see below) |
-| `disk` | none: disk admission uses manifest sizes and learned peaks; add `{scratch_bytes: N}` for a large work dir plus `TMPDIR` before the first accepted run ([disk needs](../skills/mycelium/references/submit.md#disk-needs)) |
+| `disk` | none: disk admission uses manifest sizes and learned peaks; add `{scratch_bytes: N}` for a large work dir plus `TMPDIR` before the first accepted run ([disk needs](../skills/mycelium/references/submit.md#sizes)) |
 
 An entry states the few things an agent cares about up front: the command
 (`run` or `execution`), `inputs` and `outputs`, what it `needs`, its
@@ -124,7 +124,7 @@ entries:
 `preemptible`, `isolation`, `reason`, `wall_time`, `give_up_at`,
 `expected_minutes`, `start_by`, `start_window`, `disk`, `size_hint`,
 `allowed_machines`, `excluded_machines`, `requirement_reasons`, `portable`,
-`require_target`, `output_delivery`, `quality_tolerance`, `logs`,
+`require_target`, `output_delivery`, `logs`,
 `keep_on_failure` and `diagnostics`; [jobs](jobs.md#advanced-settings) gives
 each default. GPU work never runs on a CPU target unless `allow_cpu_fallback`
 is true. For one release an entry may still set these at the top level; `myce`

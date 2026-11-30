@@ -9,7 +9,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 )
 
 func issueTestCredential(t *testing.T, owner Client, project string, capabilities ...string) (Client, string) {
@@ -52,7 +51,7 @@ func TestScopedQueueCredentialsRouteInventory(t *testing.T) {
 	server := httptest.NewServer(handler)
 	t.Cleanup(server.Close)
 	owner := Client{URL: server.URL, Token: api.Token}
-	all, _ := issueTestCredential(t, owner, "alpha", "read", "control", "file-custody")
+	all, _ := issueTestCredential(t, owner, "alpha", "read", "control")
 
 	// New routes are owner-only by default. Every intentional exception must
 	// appear here so a route addition cannot silently expand delegated access.
@@ -63,8 +62,6 @@ func TestScopedQueueCredentialsRouteInventory(t *testing.T) {
 		"POST /api/jobs/{id}/pause":            queueControl, "POST /api/jobs/{id}/resume": queueControl,
 		"POST /api/jobs/{id}/control/pause": queueControl, "POST /api/jobs/{id}/control/resume": queueControl,
 		"GET /api/files/blobs/{hash}": queueRead,
-		"POST /api/files/pins":        queueFileCustody, "GET /api/files/pins/{pin}": queueRead,
-		"DELETE /api/files/pins/{pin}": queueFileCustody,
 	}
 	methodless := map[string][]string{
 		"/api/invites/redeem":                  {"POST", "GET"},
@@ -291,29 +288,42 @@ func TestScopedQueueCredentialsProjectAndCapabilities(t *testing.T) {
 	requireScopeStatus(t, control.Call(ctx, http.MethodPost, jobPath+"/cancel", nil, nil), http.StatusUnauthorized)
 }
 
-func TestScopedQueueCredentialsRetryPinAndFileCustody(t *testing.T) {
-	q, clock, owner, source, input, output := retryPinFixture(t)
-	ctx := t.Context()
-	c, _ := issueTestCredential(t, owner, "owner", "read", "file-custody")
-	read, _ := issueTestCredential(t, owner, "owner", "read")
-	custodian, _ := issueTestCredential(t, owner, "owner", "file-custody")
-	foreign, _ := issueTestCredential(t, owner, "foreign", "read", "file-custody")
-	request := FileRetryPinRequest{Project: "owner", Key: "scoped-retry", ExpiresAt: clock.Now().Add(time.Hour), Sources: map[string][]FileRef{source.ID: {input, output}}}
-	requireScopeStatus(t, read.Call(ctx, http.MethodPost, "/api/files/pins", request, nil), http.StatusForbidden)
-	requireScopeStatus(t, foreign.Call(ctx, http.MethodPost, "/api/files/pins", request, nil), http.StatusForbidden)
-	var pin FileRetryPinStatus
-	if err := c.Call(ctx, http.MethodPost, "/api/files/pins", request, &pin); err != nil {
+func scopedFileFixture(t *testing.T) (*Queue, *fakeClock, Client, *Job, FileRef, FileRef) {
+	t.Helper()
+	q, clock, c := retentionFixture(t)
+	if err := q.ConfigureFileRetention(DefaultFileRetention); err != nil {
 		t.Fatal(err)
 	}
-	path := "/api/files/pins/" + pin.ID
-	requireScopeStatus(t, custodian.Call(ctx, http.MethodGet, path+"?project=owner", nil, nil), http.StatusForbidden)
-	requireScopeStatus(t, foreign.Call(ctx, http.MethodGet, path+"?project=owner", nil, nil), http.StatusForbidden)
-	requireScopeStatus(t, foreign.Call(ctx, http.MethodDelete, path+"?project=owner", nil, nil), http.StatusForbidden)
-	requireScopeStatus(t, read.Call(ctx, http.MethodDelete, path+"?project=owner", nil, nil), http.StatusForbidden)
-	if err := read.Call(ctx, http.MethodGet, path+"?project=owner", nil, nil); err != nil {
+	_, input := retentionUpload(t, c, "frozen request")
+	_, output := retentionUpload(t, c, "accepted stage output")
+	for _, ref := range []FileRef{input, output} {
+		if err := os.Chtimes(q.files.blob(ref), clock.Now(), clock.Now()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s := spec("experiment")
+	s.Project = "owner"
+	s.Files = FileManifest{"request.json": input}
+	s.Outputs = map[string]string{"out": "result.txt"}
+	j := submit(t, q, s)
+	if err := q.update(func() error {
+		j := q.touchJob(j.ID)
+		j.State, j.Attempt, j.ReleaseConfirmed = "succeeded", 1, true
+		finished := clock.Now()
+		j.FinishedAt = &finished
+		j.OutputRefs = FileManifest{"out": output}
+		return nil
+	}); err != nil {
 		t.Fatal(err)
 	}
+	return q, clock, c, j, input, output
+}
 
+func TestScopedQueueCredentialsFileAccess(t *testing.T) {
+	q, clock, owner, source, input, output := scopedFileFixture(t)
+	ctx := t.Context()
+	c, _ := issueTestCredential(t, owner, "owner", "read")
+	foreign, _ := issueTestCredential(t, owner, "foreign", "read")
 	inputBlob := "/api/files/blobs/" + input.SHA256
 	for _, path := range []string{inputBlob, inputBlob + "/metadata"} {
 		requireScopeStatus(t, c.Call(ctx, http.MethodGet, path, nil, nil), http.StatusForbidden)
@@ -353,34 +363,6 @@ func TestScopedQueueCredentialsRetryPinAndFileCustody(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusForbidden {
 		t.Fatalf("upload purpose through scoped HEAD returned %d", resp.StatusCode)
-	}
-	retry := spec("experiment")
-	retry.Project, retry.SubmissionKey, retry.RetryPin = "foreign", "scoped-retry", pin.ID
-	retry.Files = FileManifest{"request.json": input}
-	requireScopeStatus(t, foreign.Call(ctx, http.MethodPost, "/api/jobs", retry, nil), http.StatusForbidden)
-	requireScopeStatus(t, foreign.Call(ctx, http.MethodPost, "/api/resolve", ResolveRequest{Spec: retry}, nil), http.StatusForbidden)
-	retry.Files = nil
-	for _, endpoint := range []string{"/api/jobs", "/api/resolve"} {
-		var body any = retry
-		if endpoint == "/api/resolve" {
-			body = ResolveRequest{Spec: retry}
-		}
-		requireScopeStatus(t, c.Call(ctx, http.MethodPost, endpoint, body, nil), http.StatusForbidden)
-		releaseCode(t, owner.Call(ctx, http.MethodPost, endpoint, body, nil), "retry_pin_unavailable")
-	}
-	retry.Project, retry.Files = "owner", FileManifest{"request.json": input}
-	if err := owner.Call(ctx, http.MethodPost, "/api/resolve", ResolveRequest{Spec: retry}, nil); err != nil {
-		t.Fatal(err)
-	}
-	if err := owner.Call(ctx, http.MethodPost, "/api/jobs", retry, nil); err != nil {
-		t.Fatal(err)
-	}
-	request.Key = "release-scoped-pin"
-	if err := c.Call(ctx, http.MethodPost, "/api/files/pins", request, &pin); err != nil {
-		t.Fatal(err)
-	}
-	if err := c.Call(ctx, http.MethodDelete, "/api/files/pins/"+pin.ID+"?project=owner", nil, nil); err != nil {
-		t.Fatal(err)
 	}
 	if _, err := owner.GetJob(ctx, source.ID); err != nil || q.files == nil {
 		t.Fatalf("fleet owner lost access: %v", err)

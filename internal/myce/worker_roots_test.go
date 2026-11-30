@@ -64,6 +64,16 @@ func TestWorkerRootsProductionAdmissionAndExactCustody(t *testing.T) {
 	s.SharedInputs = map[string]SharedInput{"asset": {NAS: "assets/input.bin", SHA256: strings.Repeat("a", 64), SizeBytes: 1}}
 	m.Capabilities = append(m.Capabilities, "shared_inputs_v1")
 	m.SharedInputCache = &SharedInputCapacity{CapacityBytes: 1 << 20, FreeBytes: 1 << 20}
+	nas := t.TempDir()
+	checkpoint := filepath.Join(nas, "checkpoint")
+	mounted := true
+	w := Worker{ServiceConfig: &ServiceConfig{NAS: nas}, MountRoots: func(context.Context) ([]string, error) {
+		if mounted {
+			return []string{nas}, nil
+		}
+		return nil, nil
+	}}
+	m.UnavailableRoots = w.sampleStorageRoots(context.Background(), checkpoint)
 	check(t, q, m, nil)
 	j := submit(t, q, s)
 	assigned := check(t, q, m, nil).Job
@@ -71,7 +81,8 @@ func TestWorkerRootsProductionAdmissionAndExactCustody(t *testing.T) {
 		t.Fatal("missing initial assignment")
 	}
 	clock.Advance(time.Second)
-	m.UnavailableRoots = []UnavailableRoot{{Root: "checkpoint", Reason: "configured NAS mount missing"}}
+	mounted = false
+	m.UnavailableRoots = w.sampleStorageRoots(context.Background(), checkpoint)
 	check(t, q, m, assigned)
 	q.mu.Lock()
 	reason := q.startPlacementRejection(q.s.Jobs[j.ID])
@@ -116,7 +127,9 @@ func TestWorkerRootsProductionAdmissionAndExactCustody(t *testing.T) {
 		t.Fatal("mount loss stopped local execution")
 	}
 	finish(t, q, run, true)
-	m.UnavailableRoots = nil
+	clock.Advance(time.Second)
+	mounted = true
+	m.UnavailableRoots = w.sampleStorageRoots(context.Background(), checkpoint)
 	recovered := check(t, q, m, nil).Job
 	if recovered == nil || recovered.ID != j.ID {
 		t.Fatal("mount recovery did not restore admission")
@@ -124,7 +137,8 @@ func TestWorkerRootsProductionAdmissionAndExactCustody(t *testing.T) {
 	if err := q.Started(result(recovered, false)); err != nil {
 		t.Fatal(err)
 	}
-	m.UnavailableRoots = []UnavailableRoot{{Root: "checkpoint", Reason: "configured NAS mount missing"}}
+	mounted = false
+	m.UnavailableRoots = w.sampleStorageRoots(context.Background(), checkpoint)
 	if r := check(t, q, m, recovered); r.Stop || r.Kill {
 		t.Fatal("mount loss revoked started custody")
 	}

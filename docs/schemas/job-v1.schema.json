@@ -479,15 +479,6 @@
         "preemptible": {
           "type": "boolean"
         },
-        "quality_tolerance": {
-          "additionalProperties": {
-            "type": "number"
-          },
-          "type": [
-            "object",
-            "null"
-          ]
-        },
         "reason": {
           "type": "string"
         },
@@ -523,9 +514,6 @@
           "type": "string"
         },
         "wall_time": {
-          "type": "string"
-        },
-        "warm_pieces": {
           "type": "string"
         },
         "worker_data": {
@@ -1873,22 +1861,6 @@
       ],
       "type": "object"
     },
-    "DeviceFaultStartWait": {
-      "properties": {
-        "remaining": {
-          "type": "integer"
-        },
-        "since": {
-          "format": "date-time",
-          "type": "string"
-        }
-      },
-      "required": [
-        "since",
-        "remaining"
-      ],
-      "type": "object"
-    },
     "DeviceMemorySampling": {
       "properties": {
         "complete": {
@@ -2946,9 +2918,6 @@
     },
     "FanOutPiece": {
       "properties": {
-        "after": {
-          "$ref": "#/$defs/PieceDependency"
-        },
         "args": {
           "items": {
             "type": "string"
@@ -2989,9 +2958,6 @@
             "object",
             "null"
           ]
-        },
-        "warm": {
-          "$ref": "#/$defs/WarmPieceProgress"
         }
       },
       "required": [
@@ -3439,6 +3405,29 @@
         "reason",
         "owner",
         "next"
+      ],
+      "type": "object"
+    },
+    "HostAvoidance": {
+      "properties": {
+        "cause": {
+          "type": "string"
+        },
+        "duration": {
+          "type": "integer"
+        },
+        "repeated": {
+          "type": "boolean"
+        },
+        "until": {
+          "format": "date-time",
+          "type": "string"
+        }
+      },
+      "required": [
+        "cause",
+        "until",
+        "duration"
       ],
       "type": "object"
     },
@@ -3897,10 +3886,6 @@
           "$ref": "#/$defs/PieceBinding",
           "x-contract": "stable"
         },
-        "device_fault_start_wait": {
-          "$ref": "#/$defs/DeviceFaultStartWait",
-          "x-contract": "diagnostic"
-        },
         "device_memory_floor_gb": {
           "type": "number",
           "x-contract": "diagnostic"
@@ -4048,6 +4033,22 @@
         },
         "hold": {
           "$ref": "#/$defs/Hold",
+          "x-contract": "diagnostic"
+        },
+        "host_avoidance": {
+          "additionalProperties": {
+            "items": {
+              "$ref": "#/$defs/HostAvoidance"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "type": [
+            "object",
+            "null"
+          ],
           "x-contract": "diagnostic"
         },
         "host_memory_charge": {
@@ -4401,16 +4402,6 @@
           "type": "string",
           "x-contract": "stable"
         },
-        "shared_host_backoff": {
-          "additionalProperties": {
-            "$ref": "#/$defs/SharedHostBackoff"
-          },
-          "type": [
-            "object",
-            "null"
-          ],
-          "x-contract": "diagnostic"
-        },
         "sidecar_environment_recipes": {
           "additionalProperties": {
             "additionalProperties": {
@@ -4435,10 +4426,6 @@
           "$ref": "#/$defs/SpecProjection",
           "description": "Observation privacy policy: projected is true; omitted lists stripped paths relative to spec, regardless of submitted presence. Empty placeholders do not retain submitted values. Absence of spec.files is not evidence that no files were submitted.",
           "x-contract": "stable"
-        },
-        "staging_storage_retry_after": {
-          "type": "integer",
-          "x-contract": "diagnostic"
         },
         "staging_timings": {
           "$ref": "#/$defs/StagingTimings",
@@ -6958,22 +6945,6 @@
       ],
       "type": "object"
     },
-    "SharedHostBackoff": {
-      "properties": {
-        "last_observation": {
-          "format": "date-time",
-          "type": "string"
-        },
-        "quiet_since": {
-          "format": "date-time",
-          "type": "string"
-        },
-        "recovery_seconds": {
-          "type": "number"
-        }
-      },
-      "type": "object"
-    },
     "SharedInput": {
       "properties": {
         "archive": {
@@ -7312,16 +7283,6 @@
           "type": "string",
           "x-contract": "stable"
         },
-        "quality_tolerance": {
-          "additionalProperties": {
-            "type": "number"
-          },
-          "type": [
-            "object",
-            "null"
-          ],
-          "x-contract": "diagnostic"
-        },
         "reason": {
           "type": "string",
           "x-contract": "diagnostic"
@@ -7350,10 +7311,6 @@
         },
         "resume_compatibility": {
           "$ref": "#/$defs/ResumeCompatibility",
-          "x-contract": "diagnostic"
-        },
-        "retry_pin": {
-          "type": "string",
           "x-contract": "diagnostic"
         },
         "run": {
@@ -7412,10 +7369,6 @@
         },
         "wall_time": {
           "description": "Optional positive per-attempt Go duration from accepted Started; omission is unlimited. Expiry follows ordinary command-failure policy, never infrastructure loss.",
-          "type": "string",
-          "x-contract": "diagnostic"
-        },
-        "warm_pieces": {
           "type": "string",
           "x-contract": "diagnostic"
         },
@@ -7899,86 +7852,6 @@
       "required": [
         "limit"
       ],
-      "type": "object"
-    },
-    "WarmPieceDelivery": {
-      "properties": {
-        "attempt": {
-          "type": "integer"
-        },
-        "key": {
-          "type": "string"
-        },
-        "offered_at": {
-          "format": "date-time",
-          "type": "string"
-        },
-        "sequence": {
-          "type": "integer"
-        },
-        "started_at": {
-          "format": "date-time",
-          "type": "string"
-        }
-      },
-      "required": [
-        "key",
-        "sequence",
-        "attempt",
-        "offered_at"
-      ],
-      "type": "object"
-    },
-    "WarmPieceProgress": {
-      "properties": {
-        "between_items_seconds": {
-          "type": "number"
-        },
-        "delivery": {
-          "$ref": "#/$defs/WarmPieceDelivery"
-        },
-        "dependencies": {
-          "additionalProperties": {
-            "$ref": "#/$defs/PieceBinding"
-          },
-          "type": [
-            "object",
-            "null"
-          ]
-        },
-        "failures": {
-          "additionalProperties": {
-            "$ref": "#/$defs/Execution"
-          },
-          "type": [
-            "object",
-            "null"
-          ]
-        },
-        "idle_since": {
-          "format": "date-time",
-          "type": "string"
-        },
-        "item_seconds": {
-          "type": "number"
-        },
-        "last_settled_at": {
-          "format": "date-time",
-          "type": "string"
-        },
-        "load_attempt": {
-          "type": "integer"
-        },
-        "load_seconds": {
-          "type": "number"
-        },
-        "loads": {
-          "type": "integer"
-        },
-        "startup_seconds": {
-          "type": "number"
-        }
-      },
       "type": "object"
     },
     "WorkLearningChange": {

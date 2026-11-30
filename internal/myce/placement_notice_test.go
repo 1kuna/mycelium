@@ -91,7 +91,7 @@ func TestPlacementNoticeReplayWorkerLocalBacklog(t *testing.T) {
 	}
 	if err := q.update(func() error {
 		for _, id := range ids {
-			q.recordSharedHostLatencyBackoff(q.s.Jobs[id], q.s.Machines[shared.ID], clock.Now().Add(-time.Minute))
+			q.recordSharedHostAvoidance(q.s.Jobs[id], q.s.Machines[shared.ID], clock.Now().Add(-time.Minute), "shared host owner scheduling latency")
 		}
 		return nil
 	}); err != nil {

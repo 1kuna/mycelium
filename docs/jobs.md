@@ -315,7 +315,6 @@ advanced:
 | `portable` | `false` | Asserts the whole payload runs on every target its locks cover ([portable entries](adapter.md)) |
 | `requirement_reasons` | Absent | Why a hard host or device requirement exists; frozen, redacted in status |
 | `output_delivery` | Absent: ordinary verified outputs | Asynchronous NAS output delivery |
-| `quality_tolerance` | Absent | Per-metric output-parity tolerances |
 | `keep_on_failure`, `diagnostics` | Absent | Failure evidence published from a failed attempt |
 
 Mycelium does no model conversion, so there is no lossy conversion to opt into;
@@ -871,16 +870,12 @@ incompatible or unreachable workers and an assigned
 start without an accepted startup acknowledgement still consume the window.
 This adds no timeout or retry-budget increase.
 
-A typed `device_fault_last_healthy` hold separately pauses the **remaining**
-relative startup/recovery budget, preserving it across restart. Status shows
-`paused for device recovery`; clearance resumes the saved amount.
-Subsequent capacity waiting preserves that saved amount, including across
-restart, rather than restoring time spent before the hold. To bound
-permanent quarantine, this hold fails with `device_fault_recovery_timeout` one
-existing maximum start window (one hour) after queue-recorded fault loss. Earlier
-absolute `start_by` or queued-only `give_up_at` still wins. This never clears
-quarantine, charges another retry or proves old attempt release. See
-[device-fault recovery](operations.md#other-recovery-procedures).
+After a driver fault, another eligible host can take the job during the
+affected host's cooldown. After two faults, placement prefers a ready
+alternative. A healthy sibling can take the retry once the timer expires.
+The usual startup and give-up deadlines apply. Devices under quarantine and
+attempts awaiting release still require their own recovery checks.
+See [quarantine health proof](host-probes.md#quarantine-health-proof-diagnostics-1185).
 
 Job GET exposes the authored duration at `spec.start_window`, the current cutoff
 at `spec.start_by`, and the effective original length at top-level `start_window`
@@ -1449,158 +1444,6 @@ Limits: 1 to 256 pieces, with unique lowercase keys. A piece input must not
 overlap a common input or an output. Omit `max_concurrency` and `share_xpu`.
 Plain pieces cannot be combined with `after:`, `workdir`,
 kind/program, `workload` or `fan_out:`. Native entries keep `fan_out:`.
-
-### Fixed warm pieces
-
-Use `advanced: {warm_pieces: fixed}` when a main command can load a model
-once and process a finite serial list. The queue places one parent
-attempt and holds its CPU, accelerator and memory reservations for the
-life of the group. Native sidecars stay with main. Each accepted result
-appears under the original piece key in `fan_out.results`. The parent
-can release the group at an item boundary when competing work wins the
-same resources. A higher tier wins at the next boundary. A same-tier
-contender wins only after the attempt has done at least one measured load
-time of item work, so each reload is repaid by at least as much item time.
-
-This adapter entry uses the [Python example](../clients/python/examples/warm_score.py)
-as its main command. Include the script in the source snapshot and make
-the [Python client](../clients/python/README.md) available in its environment.
-
-```yaml
-entries:
-  score:
-    run: {command: [python, warm_score.py]}
-    needs: {cpu_cores: 2, host_memory_gb: 4}
-    targets: [{os: darwin}, {os: linux}]
-    advanced: {warm_pieces: fixed, portable: true}
-    inputs: {model.json: weights/model.json}
-    outputs: {score.json: results}
-    pieces:
-      - {key: slot-a, inputs: {input.json: slots/a.json}}
-      - {key: slot-b, inputs: {input.json: slots/b.json}}
-```
-
-Submit with `myce run --entry score` and retain the parent ID. Main opens
-`mycelium.warm_pieces.WarmPieces()` in its own process, initializes the
-model, then calls `next()` until it returns `None` at completion or a
-planned stop. Main exits when it receives `None`. Each item supplies
-its key, arguments, absolute input paths and an output directory. Write
-each declared output in that directory and call `success()` to verify and
-accept it, or call `failure()` to record an item error and continue. The
-worker retries a transient upload or report error. Either call returns
-`False` when a stop, or a queue that stayed unreachable, left the item
-unsettled. The queue reruns that item later, and the next `next()` returns
-`None`. `success()` also returns `False` when the queue rejected the
-outputs. That item is recorded as failed and `next()` continues. The
-worker gives the helper descriptor to main. Main may deliberately pass
-it to a descendant acting for the same job. Keep one caller at a time
-on the stream. Sidecars receive no helper descriptor.
-
-`myce result PARENT --out DIR` fetches the accepted `KEY/OUTPUT_NAME`
-files, including a partial result. A failed item fails the parent after
-the loop finishes. An interruption that requeues the parent starts at the
-first unsettled key. Use repeatable operations for each key because a
-worker can lose an item before accepting its receipt. With `resumable: true`
-and file-store checkpoints, write a complete generation to
-`item.checkpoint_dir` and call `checkpoint()` to publish it while main is
-active. The worker retries a transient error and skips a generation it
-already published for this item. `checkpoint()` returns `False` when the
-save could not be published; keep working, since a later save can still
-publish. The worker also tries to publish a complete final save before
-acknowledging release and retries a transient publication error while the
-attempt remains current. If the final save is invalid, the worker records
-the reason and releases the attempt. The next attempt restores the last
-accepted generation for the same unsettled item. File-store checkpoints
-remain available when the worker's NAS is absent.
-See [the checkpoint contract](files.md#resumable-jobs).
-
-Fixed warm pieces require a worker that advertises support, synchronous
-file-store outputs, and CPU or one accelerator device. Plain pieces' input
-and key bounds apply. Omit job-level `after`, result-check wrappers,
-NAS inputs or output delivery, ephemeral worker data, explicit
-checkpoint policies, multi-device requests, programs and checks. Other
-jobs can use the ordinary `after.piece` binding to consume a warm receipt.
-The warm pieces design describes the rollout stages.
-
-#### Extension stages
-
-An extension job takes the same opt-in. Declare `extension`, a `workload`
-that describes **one** item, `fan_out.pieces` without `max_concurrency` or
-`share_xpu`, and each item's stored inputs under `.myce-pieces/KEY/DEST`:
-
-```yaml
-name: stage-batch-1
-project: research
-class: production
-submission_key: operation-42.stage.batch-1
-extension: stage@1
-workload: {input_shape: item-v1, units: 1}
-advanced: {warm_pieces: fixed}
-files:                              # common inputs, then one folder per key
-  .myce-pieces/rec-001/audio.wav: {sha256: ..., size_bytes: ...}
-  .myce-pieces/rec-002/audio.wav: {sha256: ..., size_bytes: ...}
-outputs: {words.json: results}
-fan_out:
-  pieces:
-    - {key: rec-001, args: [--language, en]}
-    - {key: rec-002, args: [--language, en]}
-```
-
-The queue selects, qualifies and places the variant as for one ordinary
-extension job, then runs the variant's main and sidecars once for every
-item. Variant parity holds and the automatic qualification check are
-unchanged; the check still runs the variant's one-shot `check` command.
-The variant's main must use the helper loop when `MYCE_WARM_PIECES_FD`
-is set, and may keep its one-shot behaviour otherwise. Item paths are
-absolute, so main can run in `{extension}` or any other working directory.
-Memory and duration evidence for a warm attempt is kept apart from the
-variant's one-shot runs, so the first warm run is sized like new work.
-Older workers hold the job with a `capability` reason.
-
-#### Per-item dependencies
-
-Each piece of a warm parent may declare its own `after`, with the ordinary
-grammar, so a downstream stage can consume each upstream item as soon as it
-is accepted. The local names land in that item's own folder:
-
-```yaml
-extension: naming@1
-workload: {input_shape: item-v1, units: 1}
-advanced: {warm_pieces: fixed}
-outputs: {labels.json: results}
-fan_out:
-  pieces:
-    - {key: rec-001, after: {job: UPSTREAM_JOB_ID, piece: rec-001, outputs: {segments.json: words.json}}}
-    - {key: rec-002, after: {job: UPSTREAM_JOB_ID, piece: rec-002, outputs: {segments.json: words.json}}}
-```
-
-- The piece list is fixed at submission. Each producer must already exist
-  in the same project and store its results in the file store. A piece may
-  name a different producer, or a whole parent with `KEY/OUTPUT_NAME`
-  outputs. Job-level `after` stays refused.
-- `next()` returns the first unsettled item whose inputs are ready, in
-  declaration order. Items therefore arrive in readiness order. The parent
-  is placed once any item is ready, and a production start window starts
-  then.
-- An item receives exactly the files its `after.outputs` names, never the
-  producer's other outputs. The worker stages them before the item starts
-  and removes the item's folder, including its own stored inputs, once its
-  receipt is accepted.
-- If a producer ends without that output, only the bound item fails, with
-  `upstream_failed` (or `result_expired`). A cancelled producer fails only
-  its bound items with `upstream_cancelled`. The other items continue, and
-  `fan_out.warm.dependencies` shows each binding's state. The producer's
-  cancellation scope lists the warm parent under each bound piece.
-- When no item is ready, `next()` blocks while the attempt keeps its
-  reservation. It waits at most the attempt's own measured load time, and
-  less if another job needs the resources. Then the attempt ends as a
-  planned requeue, with no failure or loss charge, and runs again once an
-  item is ready, paying one more load.
-- Workers advertise `warm_pieces_dependencies_v1`. Older workers hold the job.
-
-Submit one warm parent per stage per group of items. A downstream group is
-submitted once its producers exist, so matching group boundaries across
-stages keeps that order free.
 
 ## Observing parents and native children
 

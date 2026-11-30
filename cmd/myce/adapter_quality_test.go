@@ -8,7 +8,6 @@ project: fixture
 default: work
 entries:
   work:
-    quality_tolerance: {score: 0.25}
     variants:
       - target: {os: linux, arch: amd64, platform: cpu}
         needs: {cpu_cores: 1, memory_gb: 1}
@@ -27,8 +26,8 @@ entries:
 	if err != nil {
 		t.Fatal(err)
 	}
-	if p.QualityTolerance["score"] != 0.25 || p.Native == nil {
-		t.Fatal("quality tolerance lost")
+	if p.Native == nil {
+		t.Fatal("native variant lost")
 	}
 	m := p.Native.Variants[0].Quality["extension:work"]["score"]
 	if m.Value == nil || *m.Value != 10.125 || m.MarginOfError == nil || *m.MarginOfError != 0.125 {

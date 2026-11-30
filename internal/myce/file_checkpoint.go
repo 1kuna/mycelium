@@ -19,8 +19,6 @@ type FileCheckpoint struct {
 type checkpointPublication struct {
 	Result
 	Checkpoint FileCheckpoint `json:"checkpoint"`
-	Piece      string         `json:"piece,omitempty"`
-	Sequence   int            `json:"sequence,omitempty"`
 }
 
 func bestFileCheckpoint(j *Job) *FileCheckpoint {
@@ -141,9 +139,6 @@ func (q *Queue) publishCheckpoint(ctx context.Context, p checkpointPublication) 
 		if local && (j.Attempt != p.Attempt || j.Machine != p.Machine || j.Session != p.Session || (j.State != "running" && j.State != "stopping")) {
 			return ErrStale
 		}
-		if !q.warmCheckpointAllowed(j, p) {
-			return ErrStale
-		}
 		allowed := false
 		var devices []string
 		for _, copy := range j.Copies {
@@ -178,9 +173,6 @@ func (q *Queue) publishCheckpoint(ctx context.Context, p checkpointPublication) 
 			}
 		}
 		j.FileCheckpoints[p.Attempt] = p.Checkpoint
-		if j.Spec.warmPieces() {
-			j.Progress = p.Checkpoint.Generation
-		}
 		noteCheckpointTarget(j, allocationMachine(q.s.Machines[p.Machine], devices), p.Attempt, p.Checkpoint.Generation)
 		return nil
 	}, nil)
@@ -196,9 +188,9 @@ func (a API) checkpointHandler(w http.ResponseWriter, r *http.Request) {
 // captureCheckpointContext copies a complete atomic save to immutable private staging.
 // Generations and content are checked again after the copy to reject concurrent
 // replacements. Writers use immutable payloads plus one atomic JSON manifest.
-func captureCheckpointContext(ctx context.Context, root, parent string, boundedJSON bool, observers ...*storageObserver) (string, FileCheckpoint, error) {
+func captureCheckpointContext(ctx context.Context, root, parent string, observers ...*storageObserver) (string, FileCheckpoint, error) {
 	progress := func(dir string) (int64, error) {
-		return scanCheckpointProgressContext(ctx, dir, false, filepath.WalkDir, boundedJSON)
+		return scanCheckpointProgressContext(ctx, dir, false, filepath.WalkDir, false)
 	}
 	before, err := progress(root)
 	if err != nil {
@@ -309,23 +301,13 @@ func (w Worker) publishFileCheckpointContext(ctx context.Context, j Job, parent 
 		return 0, err
 	}
 	checkpoint := attemptCheckpoint(j)
-	var key string
-	var sequence int
-	if j.Spec.warmPieces() {
-		var err error
-		key, sequence, err = warmCheckpointDelivery(j, parent)
-		if err != nil || sequence == 0 {
-			return 0, err
-		}
-		checkpoint = warmCheckpointPath(j, key)
-	}
 	var stage string
 	var save FileCheckpoint
 	var err error
 	if j.Spec.localFirst() {
 		stage, save, err = captureLocalFirst(checkpoint, stagingRoot, w.storageObserver)
 	} else {
-		stage, save, err = captureCheckpointContext(ctx, checkpoint, stagingRoot, j.Spec.warmPieces(), w.storageObserver)
+		stage, save, err = captureCheckpointContext(ctx, checkpoint, stagingRoot, w.storageObserver)
 	}
 	if err != nil {
 		return 0, err
@@ -345,15 +327,8 @@ func (w Worker) publishFileCheckpointContext(ctx context.Context, j Job, parent 
 			return 0, err
 		}
 	}
-	p := checkpointPublication{Result: Result{Machine: w.Machine.ID, Session: j.Session, Execution: Execution{ID: j.ID, Attempt: j.Attempt}}, Checkpoint: save, Piece: key, Sequence: sequence}
-	post := func(ctx context.Context, c Client) error { return c.Call(ctx, "POST", "/api/files/checkpoint", p, nil) }
-	if j.Spec.warmPieces() {
-		// Main waits on this call mid-item. The queue accepts an identical
-		// generation again, so a replay after a lost or refused reply is safe.
-		err = w.Client.RetryTransient(ctx, post, nil)
-	} else {
-		err = post(ctx, w.Client)
-	}
+	p := checkpointPublication{Result: Result{Machine: w.Machine.ID, Session: j.Session, Execution: Execution{ID: j.ID, Attempt: j.Attempt}}, Checkpoint: save}
+	err = w.Client.Call(ctx, "POST", "/api/files/checkpoint", p, nil)
 	if err != nil {
 		return 0, err
 	}
@@ -402,19 +377,12 @@ func (w Worker) prepareFileCheckpoint(j Job, stateDir string) (string, error) {
 		if err = j.ResumeFiles.Files.validate(); err != nil {
 			return "", err
 		}
-		resumeDir := stage
-		if j.Spec.warmPieces() {
-			if j.FanOut.Next == len(j.Spec.FanOut.Pieces) {
-				return "", errors.New("settled warm pieces cannot have an item checkpoint")
-			}
-			resumeDir = filepath.Join(stage, j.Spec.FanOut.Pieces[j.FanOut.Next].Key)
-		}
 		for name, ref := range j.ResumeFiles.Files {
-			if err = w.fileCache.copyTo(ctx, ref, filepath.Join(resumeDir, name)); err != nil {
+			if err = w.fileCache.copyTo(ctx, ref, filepath.Join(stage, name)); err != nil {
 				return "", err
 			}
 		}
-		generation, e := checkpointProgress(resumeDir)
+		generation, e := checkpointProgress(stage)
 		if e != nil || generation != j.ResumeFiles.Generation {
 			return "", errors.New("resume checkpoint generation mismatch")
 		}
@@ -460,21 +428,10 @@ func (w Worker) finishFileResultContext(ctx context.Context, j Job, result Resul
 			finished.StoragePeak = w.storageObserver.snapshot()
 		}()
 	}
-	var generation int64
-	// A saved discard diagnostic also fences retries after a lost result reply.
-	if !j.Spec.warmPieces() || result.CleanupCause == nil || result.CleanupCause.Finalization == nil ||
-		result.CleanupCause.Finalization.Step != step {
-		generation, err = w.publishFileCheckpointContext(ctx, j, parent)
-	}
+	generation, err := w.publishFileCheckpointContext(ctx, j, parent)
 	done()
 	if err != nil && !stale(err) {
-		if !j.Spec.warmPieces() || result.ReleasePending || retryTransient(err) ||
-			errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
-			return result, err
-		}
-		// The exited attempt cannot repair its save. Preserve the queue's last
-		// accepted generation and report the discard with exact completion.
-		result.CleanupCause = runtimeDiagnostic(finalizationErrorFor(step, "", err))
+		return result, err
 	}
 	if scarceYieldStop(result.PriorityStop) && j.Spec.Resumable && !result.ReleasePending {
 		if !j.FileTransport {
@@ -485,7 +442,7 @@ func (w Worker) finishFileResultContext(ctx context.Context, j Job, result Resul
 		}
 		result.FinalCheckpointGeneration = &generation
 	}
-	if j.Spec.warmPieces() || !result.Success || result.Interrupted || len(j.Spec.Outputs) == 0 || !j.storedFileResults() {
+	if !result.Success || result.Interrupted || len(j.Spec.Outputs) == 0 || !j.storedFileResults() {
 		return result, nil
 	}
 	if j.Spec.OutputDelivery == asyncNAS {

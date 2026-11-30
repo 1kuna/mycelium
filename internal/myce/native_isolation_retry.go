@@ -66,7 +66,7 @@ func (q *Queue) nativeIsolationAlternative(j *Job) bool {
 		live := q.s.Machines[target.ID]
 		if _, refused := j.NativeIsolationRefusals[hostID(target)]; refused || fit.excluded || live == nil ||
 			!q.hostSessionOpen(live, live.Session) || !q.structuralDemandPolicyIgnoringMaintenance(candidate, target) ||
-			workerMemoryHold(target) != nil || candidate.Spec.warmPieces() && warmWorkerRefusal(candidate, target) != "" ||
+			workerMemoryHold(target) != nil ||
 			!candidate.Spec.Needs.cpuOnly() && q.deviceAdmissionBlocked(target) {
 			return true
 		}

@@ -90,12 +90,10 @@ type holdKind struct{ owner, reason, clears, next string }
 var holdKinds = map[string]holdKind{
 	// Job waits: the scheduler's current reason for a queued job.
 	"paused":                      {ownerConsumer, "paused", "resumed, or the pause's until time passes", "myce resume JOB_ID when it should run"},
-	"memory_pressure_paused":      {ownerQueue, "Mycelium paused the job after repeated memory pressure", "an eligible pool can support the retry and the job is resumed", "review the recorded pressure evidence before running myce resume JOB_ID"},
 	hostMaintenanceJobHold:        {ownerOperator, "eligible hosts are in maintenance", "an eligible host resumes admission", "wait for the applicable maintenance owner to resume admission"},
 	"fan_out_cap":                 {ownerConsumer, "at its declared max_concurrency", "a running piece of the same parent finishes", "wait, or resubmit with a higher max_concurrency"},
 	"fan_out_dispatched":          {ownerQueue, "waiting for dispatched pieces", "the dispatched pieces settle", "wait; inspect a piece's status for its execution or hold"},
 	"upstream":                    {ownerProducer, "waiting for an upstream result", "the required upstream job succeeds and publishes its result", "complete and publish the required upstream result"},
-	deviceFaultRetryHold:          {ownerQueue, "waiting for healthy accelerator capacity after a driver fault", "another healthy device or host fits, or the quarantined device proves healthy", "wait; Mycelium retries on healthy capacity automatically"},
 	"launch_capacity":             {ownerQueue, "waiting for launch capacity or an exact release", "exact cleanup is confirmed and capacity permits a new offer", "wait; nothing to do"},
 	workerMemoryReleaseReason:     {ownerOperator, "worker upgrade required", "a compatible worker is available", "upgrade the worker"},
 	workerMemoryContainmentReason: {ownerOperator, "worker memory containment unavailable", "a compatible worker confirms containment", "check the worker memory slice"},
@@ -106,10 +104,8 @@ var holdKinds = map[string]holdKind{
 	modelSnapshotResumeHold:       {ownerStorage, "the checkpoint model manifest is unavailable", "the exact model tree and its attempt evidence are available and the job is resumed", "ask the worker owner to restore the exact verified model snapshot on an eligible worker, then run myce resume JOB_ID; to start over, submit with a new submission key"},
 	checkpointFloorMissingHold:    {ownerStorage, "the accepted NAS checkpoint is missing", "a checkpoint at or above the required generation is restored and the job is resumed", "restore a complete checkpoint at or above the required generation, then run myce resume JOB_ID; to start from scratch, submit with a new submission key"},
 	"scarce_host_yield":           {ownerQueue, "waiting for portable work to yield a scarce host", "the yielding attempt saves its checkpoint and releases the host", "wait; nothing to do"},
-	"shared_host_backoff":         {ownerQueue, "backing off a shared host whose owner needed it", "the host's owner pressure stays quiet for the measured recovery span", "wait; another eligible host can still take it"},
+	hostAvoidanceHold:             {ownerQueue, "retrying after a host-local interruption", "a compatible host can take the job or the cooldown expires", "wait; Mycelium retries automatically"},
 	"shared_host_pressure":        {ownerQueue, "shared host owner pressure withholds admission", "fresh observations show the owner's pressure has recovered", "wait for recovery or another eligible host"},
-	stagingHostRetryHold:          {ownerQueue, "retrying on another eligible host after input staging failed here", "another eligible host takes it, or no untried eligible host remains", "wait; nothing to do"},
-	stagingStorageHold:            {ownerStorage, "input staging ran out of storage before the command started", "another eligible host becomes available, or the job owner resumes after storage repair", "ask the worker owner to restore staging space, then pause and resume this job to retry"},
 	nativeIsolationSetup:          {ownerOperator, "native isolation setup refused", "an eligible host is available after a successful check or operator clear", "ask the host operator to repair the reported check and, if needed, run myce host clear-isolation HOST"},
 	"storage_root":                {ownerStorage, "a worker's storage root is unreachable", "the storage root is reachable again", "restore the worker's storage mount"},
 	productionParityHostHold:      {ownerConsumer, "production work is held to the machine kinds its project approved", "the project approves a machine kind that can run it", "compare outputs with the reference on a machine of a kind that can run it, then myce parity add --evidence JOB_ID"},
@@ -194,7 +190,6 @@ var holdDiagnosticCodes = map[string]string{
 	checkpointInputExpiryDue:      checkpointInputExpiryDue,
 	"shared_input_unreported":     "shared_input_cache_unreported",
 	"disk_headroom":               "disk_headroom",
-	stagingStorageHold:            stagingStorageHold,
 	"host_backfill":               "host_capacity_accumulation",
 	"cpu_isolation":               cpuIsolationUnavailable,
 	"no_matching_device":          "no_matching_device",
@@ -204,11 +199,11 @@ var holdDiagnosticCodes = map[string]string{
 // its category here; a kind missing from the table reports "unknown" rather
 // than passing for capacity (#2184).
 var holdEfficiencyCategories = map[string]string{
-	"paused": "holds", "memory_pressure_paused": "holds", "production_admission": "holds", hostMaintenanceJobHold: "holds", "fan_out_cap": "holds",
+	"paused": "holds", "production_admission": "holds", hostMaintenanceJobHold: "holds", "fan_out_cap": "holds",
 	"pinned_model": "holds", checkpointTargetHold: "holds", checkpointFloorMissingHold: "holds", modelSnapshotResumeHold: "holds", "reservation": "holds", "unified_cuda_headroom": "holds",
-	"shared_host_backoff": "holds", "shared_host_pressure": "holds", "host_disabled": "holds", "reservation_active": "holds", "component_exclusion": "holds", "device_maintenance": "holds",
-	"waiting_for_builder": "preparation", "building": "preparation", "unprepared": "preparation", stagingHostRetryHold: "preparation",
-	"shared_input": "preparation", "shared_input_unreported": "preparation", stagingStorageHold: "preparation", nativeIsolationSetup: "environment",
+	hostAvoidanceHold: "holds", "shared_host_pressure": "holds", "host_disabled": "holds", "reservation_active": "holds", "component_exclusion": "holds", "device_maintenance": "holds",
+	"waiting_for_builder": "preparation", "building": "preparation", "unprepared": "preparation",
+	"shared_input": "preparation", "shared_input_unreported": "preparation", nativeIsolationSetup: "environment",
 	"no_buildable_worker": "environment", "deterministically_failed": "environment", "extension": "environment",
 	"missing_extension": "environment", "execution_coverage": "environment", "native_qualification": "environment",
 	"production_parity": "environment", productionParityHostHold: "environment", "capability": "environment", "log_policy": "environment",
@@ -220,7 +215,7 @@ var holdEfficiencyCategories = map[string]string{
 	"no_matching_device": "authored_platform_targets", "no_eligible_host": "authored_platform_targets",
 	"project_cap": "priority_fairness",
 	"upstream":    "dependency", "fan_out_dispatched": "dependency",
-	"capacity": "capacity", "launch_capacity": "capacity", deviceFaultRetryHold: "capacity", "scarce_host_yield": "capacity",
+	"capacity": "capacity", "launch_capacity": "capacity", "scarce_host_yield": "capacity",
 	"disk_headroom": "capacity", "file_store_capacity": "capacity", "waiting_for_worker": "capacity", "model_engine": "capacity",
 	"startup_release": "capacity", "host_unavailable": "capacity",
 	"unknown_observation": "unknown", "unclassified": "unknown",
@@ -315,8 +310,6 @@ func pauseHold(j *Job) *Hold {
 	} else if j.Pause.NativeIsolation {
 		h = newHold(nativeIsolationSetup, j.Pause.Reason)
 		h.Reason = j.Pause.Reason
-	} else if j.Pause.MemoryPressure || legacyMemoryPressurePause(j) {
-		h = newHold("memory_pressure_paused", j.Pause.Reason)
 	} else if j.Pause.Reason != "" {
 		h.Reason = "paused: " + j.Pause.Reason
 	}

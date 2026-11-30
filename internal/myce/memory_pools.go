@@ -154,7 +154,7 @@ func pooledEvidenceKeyForExtension(j *Job, m *Machine, extension *Extension) (me
 				key.Reference = variant.References[j.Spec.workType()]
 			}
 		}
-		key.Work = evidenceWork(j.Spec)
+		key.Work = j.Spec.workType()
 		key.Check = j.Spec.ExtensionCheck != nil
 	} else {
 		key.Work = profileMemoryIdentityForConfiguration(j, configuration)
@@ -896,9 +896,6 @@ func pooledSampleLimited(p *AttemptMemoryPeak) bool {
 }
 
 func (q *Queue) requeueLegacyMemoryPressure(j *Job) {
-	if q.holdAlonePressure(j) {
-		return
-	}
 	e := q.memoryEvidencePending
 	if e == nil {
 		e = q.memoryEvidence

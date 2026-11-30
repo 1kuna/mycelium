@@ -1,7 +1,6 @@
 package myce
 
 import (
-	"math"
 	"strings"
 	"testing"
 	"time"
@@ -34,15 +33,12 @@ func TestQualityVariantEligibility(t *testing.T) {
 	for _, tc := range []struct {
 		name, class             string
 		value                   float64
-		tolerance               map[string]float64
 		unknown, approved, want bool
 	}{
 		{name: "default measured parity", class: "production", value: 10.125, want: true},
-		{name: "declared tolerance", class: "production", value: 10.25, tolerance: map[string]float64{"score": 0.25}, want: true},
 		{name: "default excludes", class: "production", value: 10.25},
 		{name: "approval cannot override failure", class: "production", value: 10.25, approved: true},
 		{name: "experiment respects tolerance", class: "experiment", value: 10.25},
-		{name: "explicit zero is exact", class: "production", value: 10.125, tolerance: map[string]float64{"score": 0}},
 		{name: "unmeasured holds production", class: "production", unknown: true},
 		{name: "unmeasured uses approval", class: "production", unknown: true, approved: true, want: true},
 		{name: "unmeasured permits experiments", class: "experiment", unknown: true, want: true},
@@ -63,17 +59,11 @@ func TestQualityVariantEligibility(t *testing.T) {
 				setParityHosts(t, q, "test", "extension:"+e.Name, hostID(&b))
 			}
 			spec := variantSpec(e, tc.class)
-			spec.QualityTolerance = tc.tolerance
 			j := submit(t, q, spec)
 			clock.Advance(time.Second)
 			got, err := q.jobSnapshot(j.ID)
 			if err != nil {
 				t.Fatal(err)
-			}
-			for metric, limit := range tc.tolerance {
-				if got.Spec.QualityTolerance[metric] != limit {
-					t.Fatal("status lost declared tolerance")
-				}
 			}
 			found := false
 			for _, row := range got.VariantEligibility {
@@ -118,7 +108,6 @@ func TestQualityUnknownUncertainty(t *testing.T) {
 	check(t, q, a, nil)
 	check(t, q, b, nil)
 	spec := variantSpec(e, "production")
-	spec.QualityTolerance = map[string]float64{"score": 1}
 	j := submit(t, q, spec)
 	// Admission evidence may read the same job while inspecting parity.
 	q.mu.Lock()
@@ -130,13 +119,6 @@ func TestQualityUnknownUncertainty(t *testing.T) {
 
 func TestQualityValidation(t *testing.T) {
 	e, _, _ := qualityVariants(t, nil)
-	for _, invalid := range []float64{-1, math.NaN(), math.Inf(1)} {
-		spec := variantSpec(e, "production")
-		spec.QualityTolerance = map[string]float64{"score": invalid}
-		if err := spec.Validate(); err == nil {
-			t.Fatal("accepted invalid tolerance", invalid)
-		}
-	}
 	e.Variants[0].Quality["extension:"+e.Name]["score"] = QualityMeasurement{Reference: "frozen", MarginOfError: qualityNumber(-1)}
 	if err := e.validate(); err == nil {
 		t.Fatal("accepted negative uncertainty")
