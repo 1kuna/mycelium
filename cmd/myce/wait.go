@@ -46,7 +46,6 @@ func waitCommand(ctx context.Context, args []string, out, errOut io.Writer) erro
 	observerRetire := f.Bool("observer-retire", false, "retire one unlocked, settled terminal observer arm by snapshot ID")
 	observerDir := f.String("observer-dir", "", "private shared profile observer registry")
 	detached := f.Bool("detached", false, "continue after parent exit (explicit managed use only)")
-	receipt := f.String("receipt", "", "private profile receipt directory (managed detached observer)")
 	jsonOutput := f.Bool("json", false, "print state/reason changes as JSON with full diagnostics")
 	timeout := f.Duration("timeout", 0, "maximum wait duration; does not cancel jobs (default: unlimited)")
 	f.Usage = func() {
@@ -63,7 +62,7 @@ func waitCommand(ctx context.Context, args []string, out, errOut io.Writer) erro
 	}
 	ids := f.Args()
 	if *observerArms || *observerRetire {
-		if *observerStatus || (*observerArms && *observerRetire) || (*observerArms && len(ids) != 0) || (*observerRetire && len(ids) != 1) || *receipt != "" || *detached {
+		if *observerStatus || (*observerArms && *observerRetire) || (*observerArms && len(ids) != 0) || (*observerRetire && len(ids) != 1) || *detached {
 			return waitError(2, "usage: myce wait --observer-arms or myce wait --observer-retire <snapshot-id>")
 		}
 	}
@@ -92,9 +91,6 @@ func waitCommand(ctx context.Context, args []string, out, errOut io.Writer) erro
 	}
 	if *observerDir != "" {
 		return waitSharedProfiles(ctx, *observerDir)
-	}
-	if *receipt != "" {
-		return waitProfileReceipt(ctx, *receipt, *timeout)
 	}
 	if len(ids) == 0 {
 		return waitError(2, "usage: myce wait <job-id> [<job-id>...] [--timeout DURATION]")

@@ -190,52 +190,6 @@ func profileObservationSettled(r profileReceipt, hasNotifier bool) bool {
 
 // This is the detached myce wait process. The inherited flock survives caller
 // exit and prevents another invocation from spawning a duplicate watcher.
-func waitProfileReceipt(ctx context.Context, dir string, timeout time.Duration) error {
-	syscall.CloseOnExec(3)
-	if os.Getenv("MYCE_PROFILE_OBSERVER") != "1" {
-		return waitError(2, "receipt observer is started by myce run --profile; rerun that command to recover")
-	}
-	lock := os.NewFile(3, "watch.lock")
-	defer lock.Close()
-	ready := os.NewFile(4, "ready")
-	var r profileReceipt
-	var cfg profileObserver
-	if err := readProfileJSON(filepath.Join(dir, "receipt.json"), &r); err != nil {
-		ready.Close()
-		return err
-	}
-	if err := readProfileJSON(filepath.Join(dir, "observer.json"), &cfg); err != nil {
-		ready.Close()
-		return err
-	}
-	c, err := runClient(cfg.Config, cfg.Joining, cfg.Queue, os.Getenv("MYCE_TOKEN"))
-	if err != nil {
-		ready.Close()
-		return err
-	}
-	if c.HTTP != nil {
-		defer c.HTTP.CloseIdleConnections()
-	}
-	_, err = ready.Write([]byte{1})
-	ready.Close()
-	if err != nil {
-		return err
-	}
-	if timeout > 0 {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, timeout)
-		defer cancel()
-	}
-	return observeProfile(ctx, c, dir, r, cfg)
-}
-
-func observeProfile(ctx context.Context, c myce.Client, dir string, r profileReceipt, cfg profileObserver) error {
-	j, waitErr := c.ObserveSubmitted(ctx, &myce.Job{ID: r.JobID, State: r.Status, Spec: r.Spec}, func(j *myce.Job) error {
-		return notifyObservedPlacement(ctx, c, dir, &r, cfg, j, nil)
-	})
-	return finishProfileObservationUsing(ctx, &c, dir, r, cfg, j, waitErr)
-}
-
 // The same receipt lock that protects terminal delivery protects this alert.
 // The queue claim fences duplicate receipts. A restart before the local outcome
 // is durable repeats only the same delivery ID, as for terminal notifications.

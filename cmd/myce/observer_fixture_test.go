@@ -95,7 +95,7 @@ func stopCLIObserverFixtures(root string) error {
 				note(pid, "command unavailable")
 				continue
 			} // The owned helper may have exited since inventory.
-			if strings.Contains(string(args), " wait --observer-dir ") && strings.Contains(string(args), " --detached") || strings.Contains(string(args), " wait --receipt ") {
+			if strings.Contains(string(args), " wait --observer-dir ") && strings.Contains(string(args), " --detached") {
 				found[pid] = identity{executable, strings.Join(fields[1:6], " ")}
 			} else {
 				note(pid, "command did not match observer")
