@@ -17,7 +17,7 @@ func TestPauseCLIYieldAttemptFence(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.Method == "GET" && r.URL.Path == "/api/jobs/work":
-			json.NewEncoder(w).Encode(myce.Job{ID: "work", Attempt: 4})
+			json.NewEncoder(w).Encode(myce.Job{ID: "work", Attempt: 4, State: "running"})
 		case r.Method == "POST" && r.URL.Path == "/api/jobs/work/pause":
 			if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
 				t.Error(err)

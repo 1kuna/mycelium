@@ -58,14 +58,10 @@ func runtimeFlags(source *flag.FlagSet) *flag.FlagSet {
 			"fake-unified-memory file-retention file-store file-store-bytes file-store-production-reserve gpu heartbeat host-config " +
 			"host-id job-file-root listen model-config model-idle model-wait models output-delivery-root " +
 			"production-infrastructure-retries project-config token workers"
-	case "submit":
-		visible = client + "files-from"
 	case "usage":
 		visible = client + "by since"
 	case "efficiency":
 		visible = client + "json project"
-	case "cancel":
-		visible = client + "key project timeout wait"
 	case "ledger":
 		visible = client + "after high-water limit"
 	case "logs":

@@ -1,0 +1,80 @@
+// Package cli implements the queue-facing commands of the myce binary.
+package cli
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"io"
+	"os"
+
+	"mycelium/internal/myce"
+)
+
+type Authority struct {
+	Config, Joining, Address, Token string
+}
+
+type Connection struct {
+	myce.Client
+	Local *myce.CompactLocal
+}
+
+type CLI struct {
+	ReadSpec      func(string) (myce.Spec, error)
+	ParentContext func(context.Context) (context.Context, context.CancelFunc)
+	Open          func(Authority) (Connection, error)
+	Out, Err      io.Writer
+}
+
+func (a CLI) flags(name string) (*flag.FlagSet, *Authority) {
+	f := flag.NewFlagSet(name, flag.ContinueOnError)
+	f.SetOutput(a.Err)
+	auth := new(Authority)
+	f.StringVar(&auth.Config, "config", "", "installed config (default: installed worker, then queue)")
+	f.StringVar(&auth.Joining, "joining-file", os.Getenv("MYCE_JOINING_FILE"), "private pinned joining authority")
+	f.StringVar(&auth.Address, "queue", os.Getenv("MYCE_QUEUE"), "queue address (default: installed config)")
+	f.StringVar(&auth.Token, "token", "", "fleet token (prefer installed config or MYCE_TOKEN)")
+	return f, auth
+}
+
+func (a CLI) connect(auth Authority) (Connection, error) {
+	if auth.Token == "" {
+		auth.Token = os.Getenv("MYCE_TOKEN")
+	}
+	return a.Open(auth)
+}
+
+func (c Connection) close() {
+	if c.HTTP != nil {
+		c.HTTP.CloseIdleConnections()
+	}
+}
+
+type ExitError struct {
+	Code  int
+	Cause error
+}
+
+func (e *ExitError) Error() string           { return e.Cause.Error() }
+func (e *ExitError) Unwrap() error           { return e.Cause }
+func failure(code int, message string) error { return &ExitError{code, errors.New(message)} }
+
+func (a CLI) Dispatch(ctx context.Context, name string, args []string) (bool, error) {
+	var command func(context.Context, []string) error
+	switch name {
+	case "status":
+		command = a.status
+	case "wait":
+		command = a.wait
+	case "submit":
+		command = a.submit
+	case "cancel":
+		command = a.cancel
+	case "pause", "resume":
+		return true, a.pause(ctx, name, args)
+	default:
+		return false, nil
+	}
+	return true, command(ctx, args)
+}

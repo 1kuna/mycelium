@@ -352,7 +352,7 @@ CANARIES = {
                       'TestScarceHostYieldAdvisoryDoesNotMaskMemoryRelease'),
     'cmd/myce': ('TestCompactStatusIsSmallAndKeepsWhatMatters', 'TestStatusFullIDsAndOneBasedAttempts',
                  'TestStatusJobShowsOneReasonLine',
-                 'TestWaitQueueOutcomes'),
+                 'TestScenarioWorker'),
 }
 
 
