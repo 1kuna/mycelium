@@ -47,7 +47,6 @@ func (q *Queue) CancelJob(id string, requestContexts ...context.Context) (Cancel
 
 	var out Cancellation
 	err := q.updateRequest(requestCtx, func() error {
-		q.maintainSubmissions()
 		if q.retainedJob(id) == nil {
 			jobs := []*Job{}
 			for _, j := range q.s.Jobs {
@@ -86,12 +85,10 @@ func (q *Queue) CancelSubmission(project, key string, requestContexts ...context
 	}
 	var out Cancellation
 	err := q.updateRequest(requestCtx, func() error {
-		q.maintainSubmissions()
 		if q.s.Submissions == nil {
 			q.s.Submissions = map[string]*submissionRecord{}
 		}
 		digest := submissionDigest(project, key)
-		q.expireSubmission(digest)
 		record := q.touchSubmission(digest)
 		if record == nil {
 			now := q.clock.Now()

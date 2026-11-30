@@ -939,7 +939,6 @@ func (q *Queue) updateTransactionMode(ctx context.Context, fn func() error, timi
 	}
 	if err == nil {
 		if !observationOnly {
-			q.maintainSubmissions()
 			q.releaseFileUploadMarkers()
 		}
 		tail.finish()
@@ -948,7 +947,7 @@ func (q *Queue) updateTransactionMode(ctx context.Context, fn func() error, timi
 			err = audit()
 		}
 		if err == nil {
-			err = q.persistUsage(timing, observationOnly, class == writerSubmission)
+			err = q.persistUsage(timing, observationOnly, class == writerSubmission || class == writerCheckin)
 		}
 	}
 	if err != nil {
@@ -1162,7 +1161,6 @@ func (q *Queue) submitContext(ctx context.Context, s Spec, committed func()) (_ 
 		if len(fileRefs) > 0 && claimsRevision != q.fileInputClaimsRevision {
 			return errInputClaimsChanged
 		}
-		q.maintainSubmissions()
 		existing, err := q.existingSubmission(s, fingerprint)
 		if err != nil {
 			return err

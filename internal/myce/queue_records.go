@@ -38,7 +38,6 @@ type queueRecords struct {
 	logs                      recordDeadlines
 	logsDone                  map[string]bool
 	files                     recordDeadlines
-	keys                      recordDeadlines
 	jobCount, submissionCount int
 	updating                  bool
 	editingInputClaims        bool
@@ -203,19 +202,9 @@ func (q *Queue) indexDependency(id string, j *Job) {
 	}
 }
 func (q *Queue) indexSubmission(id string, r *submissionRecord) {
-	var at time.Time
-	if r != nil {
-		if r.JobID != "" {
-			q.records.bindings[r.JobID] = id
-		}
-		if r.Kind == submissionReservation && r.Created != nil {
-			at = time.Time{}
-		}
-		if r.Kind == submissionBinding && r.RemovedAt != nil {
-			at = time.Time{}
-		}
+	if r != nil && r.JobID != "" {
+		q.records.bindings[r.JobID] = id
 	}
-	q.records.keys.set(id, at)
 }
 func (q *Queue) rebuildRecords() {
 	q.records = &queueRecords{logsDone: map[string]bool{}, removed: map[string]*Job{}, live: map[string]*Job{}, bindings: map[string]string{}, jobCount: len(q.s.Jobs), submissionCount: len(q.s.Submissions)}
@@ -261,8 +250,7 @@ func (q *Queue) touchJob(id string) *Job {
 			}
 			q.records.jobs[id] = old
 			// Jobs and their retained answers alias the same mutable object.
-			// Journal both before exposing either pointer, even if the operation
-			// aborts before submission maintenance runs.
+			// Journal both before exposing either pointer.
 			if key := q.records.bindings[id]; key != "" {
 				q.touchSubmission(key)
 			}
@@ -282,14 +270,25 @@ func (q *Queue) putJob(id string, j *Job) {
 	q.s.Jobs[id] = j
 	q.maintenanceJob(j)
 	if q.records != nil {
-		q.records.live[id] = j
-	} // finish transitions retire at commit
+		q.records.live[id] = j // Finish transitions retire at commit.
+		if record := q.s.Submissions[q.records.bindings[id]]; record != nil && record.Kind == submissionBinding {
+			record.Job, record.RemovedAt = j, nil
+		}
+	}
 }
 func (q *Queue) deleteJob(id string) {
-	q.maintenanceRemoved(q.s.Jobs[id])
+	j := q.s.Jobs[id]
+	q.maintenanceRemoved(j)
 	q.touchJob(id)
-	if q.s.Jobs[id] != nil && q.records != nil {
+	if j != nil && q.records != nil {
 		q.records.jobCount--
+		if record := q.s.Submissions[q.records.bindings[id]]; record != nil && record.Kind == submissionBinding {
+			record.Job = j
+			if record.RemovedAt == nil {
+				removed := q.clock.Now()
+				record.RemovedAt = &removed
+			}
+		}
 	}
 	delete(q.s.Jobs, id)
 	if q.records != nil {
