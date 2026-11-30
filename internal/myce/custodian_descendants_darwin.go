@@ -9,8 +9,8 @@ package myce
 #include <signal.h>
 #include <stdint.h>
 
-// XNU private libproc interfaces. Fail closed if these calls are unavailable
-// or the returned structures no longer match the expected ABI.
+// XNU private libproc interfaces. Qualify the complete cleanup path before
+// using coalition custody.
 extern int coalition_info_resource_usage(uint64_t, void *, size_t) __attribute__((weak_import));
 extern int proc_signal_with_audittoken(audit_token_t *, int) __attribute__((weak_import));
 
@@ -43,6 +43,10 @@ static int myce_coalition_live_tasks(uint64_t id, uint64_t *live) {
     return 0;
 }
 
+static int myce_has_audittoken_signal(void) {
+    return proc_signal_with_audittoken != NULL;
+}
+
 static int myce_kill_coalition_member(int pid, uint64_t id) {
     uint64_t actual;
     if (myce_resource_coalition(pid, &actual) != 0 || actual != id) return 0;
@@ -55,7 +59,6 @@ static int myce_kill_coalition_member(int pid, uint64_t id) {
     // Recheck membership after reading the PID version, then use the
     // kernel's PID-version-checked signal so a recycled PID cannot be hit.
     if (myce_resource_coalition(pid, &actual) != 0 || actual != id) return 0;
-    if (!proc_signal_with_audittoken) return ENOTSUP;
     audit_token_t token = { .val = {0, 0, 0, 0, 0, pid, 0, info.pid_version} };
     return proc_signal_with_audittoken(&token, SIGKILL);
 }
@@ -75,6 +78,9 @@ import (
 // XNU inherits its resource coalition across fork and exec, independently of
 // PGID, SID and reparenting. An ordinary process cannot switch coalitions.
 func custodianDescendantCheck() (func(bool) error, error) {
+	if C.myce_has_audittoken_signal() == 0 {
+		return nil, fmt.Errorf("signal custodian descendants by audit token: %w", syscall.ENOTSUP)
+	}
 	self := os.Getpid()
 	var id C.uint64_t
 	if rc := C.myce_resource_coalition(C.int(self), &id); rc != 0 {

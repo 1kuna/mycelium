@@ -391,7 +391,10 @@ kernel count confirms the custodian is the sole live member. A process-table
 scan identifies signal targets. Only the kernel count can confirm exit. The
 detached custodian can still finish after the publishing worker is replaced.
 If the custodian itself is lost before publishing proof, release stays held.
-The check uses private Darwin APIs and applies to launchd-managed attempts.
+This check uses private Darwin APIs. When those APIs or a private coalition
+are unavailable at startup, the custodian logs that it is using the runner's
+process-group release checks. That fallback can miss a descendant that changes
+sessions and is reparented.
 
 | Worker custody inventory row | macOS mechanism or qualification gap |
 | --- | --- |
@@ -406,7 +409,7 @@ The check uses private Darwin APIs and applies to launchd-managed attempts.
 | Main/sidecar stdout and stderr, including staging errors | The shared worker path uses one private log file (mode `0600`) under a `0700` log directory. It unlinks the file only after exact-attempt log delivery and confirms absence and parent sync before release. |
 | Software environment caches, extension library/preparation/assets, model caches | Seatbelt `ci` denies payload writes to the managed software grants. Qualification would also have to prove that each allowed system service cannot persist job bytes elsewhere on behalf of the payload. |
 | Worker attempt/native/result/exit/control records | The same exact-attempt metadata, numeric evidence and receipt format apply. Only managed files are a supported payload channel. |
-| PID/IPC and temp isolation, orphan cleanup, and core files | The detached custodian verifies descendant exit while it retains the launchd coalition. PID/mount/IPC isolation and automatic recovery after loss of the custodian still need qualification. A future launch boundary must set both `RLIMIT_CORE` limits to zero before payload exec, check `kern.coredump` and `kern.corefile` in the worker context, and account for OS crash capture outside the private tree. No Darwin core suppression is qualified. |
+| PID/IPC and temp isolation, orphan cleanup, and core files | The detached custodian verifies descendant exit when it has qualified its launchd coalition. PID/mount/IPC isolation and automatic recovery after loss of the custodian still need qualification. A future launch boundary must set both `RLIMIT_CORE` limits to zero before payload exec, check `kern.coredump` and `kern.corefile` in the worker context, and account for OS crash capture outside the private tree. No Darwin core suppression is qualified. |
 | Explicitly excluded job modes | The same submission and frozen-extension validation refuse these modes before any worker assignment. |
 
 The receipt code can verify unlink and directory sync for known paths. It cannot

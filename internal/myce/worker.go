@@ -1471,7 +1471,7 @@ func (w Worker) replayWithProgress(ctx context.Context, s *workerStore, acknowle
 }
 func (w Worker) Run(stop context.Context) error {
 	if w.Custodian != "" {
-		return w.runCustodian(stop)
+		return w.runCustodian(stop, custodianDescendantCheck)
 	}
 	w.Client.inventoryWire = &atomic.Bool{}
 	w.Client.inventoryWire.Store(true)

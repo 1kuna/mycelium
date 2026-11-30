@@ -625,7 +625,7 @@ func (w *Worker) initAttemptRuntime(stop context.Context, s *workerStore) error 
 	return nil
 }
 
-func (w Worker) runCustodian(stop context.Context) error {
+func (w Worker) runCustodian(stop context.Context, probeDescendants func() (func(bool) error, error)) error {
 	if w.Clock == nil {
 		w.Clock = RealClock{}
 	}
@@ -718,12 +718,12 @@ func (w Worker) runCustodian(stop context.Context) error {
 	if err != nil {
 		return err
 	}
-	var checkDescendants func(bool) error
-	if w.custodianIsolation == nil {
-		checkDescendants, err = custodianDescendantCheck()
-		if err != nil {
-			return err
-		}
+	checkDescendants, err := probeDescendants()
+	if err != nil {
+		// The native manager membership above is required. Without coalition
+		// support, the runner still enforces its existing process-group custody.
+		log.Printf("macOS custodian descendant verification unavailable; using process-group custody: %v", err)
+		checkDescendants = nil
 	}
 	v := custodianSnapshot{Protocol: custodianProtocol, ID: id, PID: pid, Birth: birth, Cgroup: cgroup}
 	publish := func(p *process, finished bool) error {
