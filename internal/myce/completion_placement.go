@@ -64,14 +64,17 @@ func (q *Queue) fasterReadyTarget(j *Job, selected *candidateSet, peers []comple
 	if !ok {
 		return j, selected
 	}
+	bestCost := q.interruptionAdjustedSeconds(j, selected.m, best.seconds)
 	lastResort := q.s.HostMaintenance[hostID(selected.m)].LastResort
 	for _, peer := range peers {
 		m := peer.set.m
 		if peer.job.ID != j.ID || peer.set == selected || lastResort != q.s.HostMaintenance[hostID(m)].LastResort || !environmentReady(peer.job, m) {
 			continue
 		}
-		if e, ok := q.estimateCompletion(peer.job, m); ok && e.group == best.group && e.seconds < best.seconds {
-			j, selected, best = peer.job, peer.set, e
+		if e, ok := q.estimateCompletion(peer.job, m); ok && e.group == best.group {
+			if cost := q.interruptionAdjustedSeconds(peer.job, m, e.seconds); cost < bestCost {
+				j, selected, bestCost = peer.job, peer.set, cost
+			}
 		}
 	}
 	return j, selected
@@ -168,7 +171,7 @@ func (q *Queue) fasterMeasuredLane(j *Job, m *Machine, scan *placementScan) *Mac
 		return nil
 	}
 	var best *Machine
-	bestEnd := slow.seconds
+	bestEnd := q.interruptionAdjustedSeconds(j, m, slow.seconds)
 	for _, fast := range scan.machines {
 		if !scan.measuredRoutes[fast][j.ID] || hostID(fast) == hostID(m) || !scan.live[fast.ID] ||
 			q.s.HostMaintenance[hostID(fast)].LastResort || !environmentReady(j, fast) {
@@ -178,7 +181,7 @@ func (q *Queue) fasterMeasuredLane(j *Job, m *Machine, scan *placementScan) *Mac
 		if !ok || e.group != slow.group {
 			continue
 		}
-		end := float64(len(p.waiting)) * e.seconds
+		end := float64(len(p.waiting)) * q.interruptionAdjustedSeconds(j, fast, e.seconds)
 		if end >= bestEnd || !p.comparableBacklog(j, slow.work) {
 			continue
 		}
@@ -227,13 +230,19 @@ func (q *Queue) completionBetter(j *Job, a, b *Machine, stableTie ...bool) (bett
 		return aok, true
 	}
 	if !aok {
+		seconds := j.Spec.ExpectedMinutes * 60
+		ac, bc := q.interruptionAdjustedSeconds(j, a, seconds), q.interruptionAdjustedSeconds(j, b, seconds)
+		if ac != bc {
+			return ac < bc, true
+		}
 		return false, false
 	}
 	if ae.group != be.group {
 		return ae.group < be.group, true
 	}
-	if ae.seconds != be.seconds {
-		return ae.seconds < be.seconds, true
+	ac, bc := q.interruptionAdjustedSeconds(j, a, ae.seconds), q.interruptionAdjustedSeconds(j, b, be.seconds)
+	if ac != bc {
+		return ac < bc, true
 	}
 	return (len(stableTie) == 0 || stableTie[0]) && q.deviceUseTieBetter(a, b, targetKey(a) < targetKey(b)), true
 }

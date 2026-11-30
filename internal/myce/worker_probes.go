@@ -10,6 +10,7 @@ var workerProfileProbe = LocalProfileProbe
 var workerHostMemorySource = NewHostMemorySource
 var workerOwnerSignals = LocalOwnerSignals
 var workerAwakeSource = localWorkerAwake
+var workerSleepNotifications workerSleepSource = localWorkerSleep
 var workerProcessMemory = localProcessMemory
 var workerDevProcessMemory = localDevProcessMemory
 
@@ -66,6 +67,7 @@ func SetWorkerProbeDefaults(p WorkerProbeDefaults) {
 	workerHostMemorySource = p.HostMemory
 	workerOwnerSignals = p.OwnerSignals
 	workerAwakeSource = nil
+	workerSleepNotifications = nil
 	workerProcessMemory = p.ProcessMemory
 	workerDevProcessMemory = p.DevProcessMemory
 	workerMemoryRSS = p.MemoryRSS

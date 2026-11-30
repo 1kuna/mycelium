@@ -862,6 +862,7 @@ type Execution struct {
 	Attempt  int    `json:"attempt"`
 }
 type Checkin struct {
+	powerEpoch           workerPowerEpoch // Transport header; not part of the strict check-in body.
 	contact              *checkinContact  // Queue-local request fence, never serialized.
 	period               time.Duration    // Transport header; not part of strict legacy JSON.
 	fleetProofIssue      FleetProofIssue  // Advisory transport header, compatible with strict legacy JSON.

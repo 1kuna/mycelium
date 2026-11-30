@@ -54,6 +54,7 @@ func init() {
 	}
 	queueHostMemorySource = workerHostMemorySource
 	workerAwakeSource = nil
+	workerSleepNotifications = nil
 	workerOwnerSignals = func(context.Context) OwnerSignals { return OwnerSignals{Power: "desktop"} }
 	workerProcessMemory = nil
 	workerDevProcessMemory = func() *processMemoryProbe {

@@ -91,6 +91,8 @@ type Worker struct {
 	Laptop         bool
 	Desktop        bool
 	OwnerSignals   OwnerSignalSource
+	sleepSource    workerSleepSource
+	power          *workerPower
 	awake          *workerAwake
 	availability   *availabilityMonitor
 	FileCacheRoot  string
@@ -1729,6 +1731,11 @@ func (w Worker) Run(stop context.Context) error {
 	if workerAwakeSource != nil {
 		w.awake.set = workerAwakeSource()
 	}
+	closeSleep, err := w.watchSleep(stop, s.dir)
+	if err != nil {
+		return err
+	}
+	defer closeSleep()
 	w.availability.lane.timing = probeTiming{base: hostProbeControlPeriod(w.Interval), cores: w.Machine.EffectiveCPUCores}
 	go func() {
 		defer close(availabilityDone)

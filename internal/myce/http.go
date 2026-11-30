@@ -481,6 +481,14 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 			return
 		}
 		// Optional status evidence is outside the strict rolling-upgrade body.
+		if value := r.Header.Get(workerPowerEpochHeader); value != "" {
+			epoch, err := parseWorkerPowerEpoch(value)
+			if err != nil {
+				respondOperation(w, nil, err, "worker_checkin_invalid")
+				return
+			}
+			c.powerEpoch = epoch
+		}
 		c.Machine.AwakeAssertion = nil
 		switch value := r.Header.Get(workerAwakeHeader); value {
 		case "held", "released":
@@ -530,6 +538,13 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 			}
 			respondOperation(w, v, err, "worker_checkin_invalid")
 		})
+	})
+	mux.HandleFunc("POST "+workerSleepPath, func(w http.ResponseWriter, r *http.Request) {
+		var notice workerSleepNotice
+		if !decode(w, r, &notice) {
+			return
+		}
+		respondOperation(w, map[string]bool{"ok": true}, a.Queue.workerSleeping(r.Context(), notice), "worker_sleep_invalid")
 	})
 	mux.HandleFunc("POST /api/workers/launch", func(w http.ResponseWriter, r *http.Request) {
 		var l workerLaunchRequest
@@ -1115,6 +1130,9 @@ func (c Client) callOnceShared(ctx context.Context, method, path string, in, out
 		}
 	}
 	if workerCheckin {
+		if epoch := checkin.powerEpoch; epoch.Incarnation != 0 {
+			req.Header.Set(workerPowerEpochHeader, fmt.Sprintf("%d.%d", epoch.Incarnation, epoch.Transition))
+		}
 		if awake != nil {
 			value := "released"
 			if *awake {

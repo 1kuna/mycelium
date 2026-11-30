@@ -188,6 +188,9 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 			return errors.New("invalid machine report")
 		}
 		old := q.s.Machines[m.ID]
+		if err := q.acceptWorkerPowerEpoch(&m, old, c); err != nil {
+			return err
+		}
 		m.memoryShadowOrder = healthReportOrder
 		if old != nil && old.Session == m.Session && old.memoryShadowOrder > healthReportOrder {
 			m.MemoryShadow, m.memoryShadowOrder, m.ramOwners = old.MemoryShadow, old.memoryShadowOrder, old.ramOwners

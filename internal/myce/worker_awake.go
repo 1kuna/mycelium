@@ -11,6 +11,7 @@ type workerAwake struct {
 	mu           sync.Mutex
 	stop         context.Context
 	availability *availabilityMonitor
+	power        *workerPower
 	lending      bool
 	set          func(bool) bool
 	held         bool
@@ -36,7 +37,7 @@ func (a *workerAwake) syncLocked() {
 	s := a.availability.snapshot()
 	powered := s.Signals.Power == "ac" || s.Signals.Power == "desktop"
 	fresh := s.AgeSeconds >= 0 && s.AgeSeconds < s.Probe.freshness().Seconds()
-	a.held = a.set(a.stop.Err() == nil && a.lending && s.Available && fresh && powered)
+	a.held = a.set(a.stop.Err() == nil && a.lending && !a.power.snapshot().sleeping() && s.Available && fresh && powered)
 }
 
 func (a *workerAwake) report() *bool {
