@@ -35,7 +35,7 @@ func qualifiedStopKeep(pool string, cadence time.Duration) float64 {
 
 func ramStopKeep(m *Machine, goos string) float64 {
 	if goos == "darwin" {
-		return qualifiedStopKeep(shadowDarwin+"/ram", processMemorySamplePeriod)
+		return 0 // The macOS offer carries the qualified per-host reserve.
 	}
 	if goos != "linux" {
 		return 0
@@ -56,6 +56,21 @@ func ramStopKeep(m *Machine, goos string) float64 {
 		keep = qualifiedStopKeep(shadowLinuxDiscrete+"/"+m.GPU+"/ram", deviceMemorySamplePeriod+attemptMemorySamplePeriod)
 	}
 	return keep
+}
+
+// The p95 of completed attempts' peak footprint increments divided by the
+// 200 ms native sampling period. The deliberate stop probe (#2468) bounded
+// detection and measured 918 ms from detection to physical recovery.
+func darwinStopKeep(m *Machine) float64 {
+	if m.CapabilityProfile == nil {
+		return 0
+	}
+	rate := map[uint64]float64{16: 5.40, 24: 4.10, 64: 11.61}[m.CapabilityProfile.SystemMemoryBytes>>30]
+	if m.CapabilityProfile.SystemMemoryBytes%(1<<30) != 0 {
+		return 0
+	}
+	probe := memoryStopProbe{fastestGBPerSecond: rate, detection: attemptMemorySamplePeriod, killToFree: 918 * time.Millisecond}
+	return probe.keepGB()
 }
 
 func cardStopKeep(platform string) float64 {
@@ -107,6 +122,9 @@ func (w Worker) immediateRAMStop(j Job) immediateMemoryStop {
 		return immediateMemoryStop{}
 	}
 	term := ramStopKeep(&w.Machine, runtime.GOOS)
+	if runtime.GOOS == "darwin" && pooledMemory(&j) && memoryPools(&j).MeasuredRAM {
+		term = darwinStopKeep(&w.Machine)
+	}
 	if term == 0 || !w.supportsMemoryStops() {
 		return immediateMemoryStop{}
 	}

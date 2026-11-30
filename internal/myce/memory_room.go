@@ -127,6 +127,9 @@ func (q *Queue) hostMemoryRoom(m *Machine, capacity, reserved, growth float64) f
 // plus charges, so the three terms always add up. Nil when the live reading
 // is unknown.
 func (q *Queue) hostMemoryTerms(m *Machine) *HostMemoryTerms {
+	if measuredDarwinMemory(m) {
+		return m.HostMemory
+	}
 	l := q.hostMemoryLedgers[m.ID]
 	if l == nil || !m.HostMemoryMeasured || m.HostMemoryError != "" {
 		return nil
@@ -175,12 +178,24 @@ func (q *Queue) jobRelease(m *Machine, j *Job) float64 {
 	if owner == nil || hostID(owner) != hostID(m) || !batchReservesCapacity(j) {
 		return 0
 	}
+	if measuredDarwinMemory(owner) {
+		if m.HostMemory == nil {
+			return 0
+		}
+		if a := darwinPoolAttempt(owner, Execution{ID: j.ID, Attempt: j.Attempt}, j.Session); a != nil && a.CommitmentGB != nil {
+			return *a.CommitmentGB
+		}
+		return expectedRAM(j, owner)
+	}
 	return q.hostJobCharge(j)
 }
 
 func (q *Queue) slotRelease(m *Machine, s *ModelSlot) float64 {
 	owner := slotMachine(q.s.Machines[s.Machine], s)
 	if owner == nil || hostID(owner) != hostID(m) || !slotReservesMemory(s) {
+		return 0
+	}
+	if measuredDarwinMemory(owner) && m.HostMemory == nil {
 		return 0
 	}
 	model, _ := q.model(s.Model)

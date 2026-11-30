@@ -33,6 +33,48 @@ func r5RAM(budget, free float64) MemoryShadowPool {
 	return MemoryShadowPool{Name: "ram", CapacityGB: budget, FreeGB: shadowGB(free)}
 }
 
+func TestMeasuredDarwinAdmissionUsesWorkerSlackAndStartsAtFloor(t *testing.T) {
+	q, clock := fixture(t)
+	m := r5Machine(0)
+	m.HostMemoryBudgetMeasured = false
+	m.CapabilityProfile.OS, m.CapabilityProfile.Arch = "darwin", "arm64"
+	m.CapabilityProfile.SystemMemoryBytes = 16 << 30
+	m.Capabilities = append(m.Capabilities, measuredDarwinMemoryCapability)
+	m.HostAvailableMemoryGB = 12
+	j := submit(t, q, cpuSpec(1, 20))
+	pool := r5RAM(16, 8)
+	pool.KeepGB = 4 // A worker that has not received the updated reserve.
+	pool.sum()
+	m.MemoryShadow = &MemoryShadowReport{Pools: []MemoryShadowPool{pool}, stopForecast: true, sampleAge: 3 * time.Second}
+	r, err := q.Checkin(Checkin{Machine: m, period: time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if assignedJob(r) != nil {
+		t.Fatal("an expired sample admitted work")
+	}
+
+	clock.Advance(time.Second)
+	m.MemoryShadow.sampleAge = 0
+	r, err = q.Checkin(Checkin{Machine: m, period: time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := assignedJob(r)
+	if first == nil || first.ID != j.ID || first.Memory == nil || !first.Memory.MeasuredRAM || first.Memory.RAM.ChargeGB != minimumHostMemoryGB {
+		t.Fatalf("expected a floor-sized offer despite the authored hint: %+v", first)
+	}
+	owner := q.s.Machines[m.ID]
+	if q.hostMemoryLedgers[m.ID] != nil || owner.HostMemory == nil || owner.HostMemory.MarginGB != darwinStopKeep(&m) {
+		t.Fatalf("expected measured terms with one reserve and no charge ledger: %+v", owner.HostMemory)
+	}
+	q.refreshHostMemory()
+	want := 12 - darwinStopKeep(&m) - minimumHostMemoryGB
+	if math.Abs(owner.FreeHostMemoryGB-want) > 1e-9 {
+		t.Fatalf("room after unreported offer = %.6f, want %.6f", owner.FreeHostMemoryGB, want)
+	}
+}
+
 func r5Start(t *testing.T, q *Queue, reply Reply, id string) *Job {
 	t.Helper()
 	j := assignedJob(reply)

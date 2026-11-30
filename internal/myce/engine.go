@@ -1090,7 +1090,13 @@ func (rt *modelRuntime) publishHostLedgerLocked() {
 			continue
 		}
 		owner := allocationMachine(&rt.memoryMachine, j.AllocatedDevices)
-		c, p := pooledHostCharge(&j, owner, rt.batchHostMemorySamples[jobKey(j)], now, hostNeed(owner, j.Spec.Needs.MemoryGB, j.Spec.Needs.HostMemoryGB))
+		sample := rt.batchHostMemorySamples[jobKey(j)]
+		var c, p float64
+		if pooledMemory(&j) && memoryPools(&j).MeasuredRAM {
+			c, p = measuredRAMCommitment(&j, owner, sample, now)
+		} else {
+			c, p = pooledHostCharge(&j, owner, sample, now, hostNeed(owner, j.Spec.Needs.MemoryGB, j.Spec.Needs.HostMemoryGB))
+		}
 		l.cores += frozenCPUCharge(&j)
 		l.charge, l.pending, l.attempts[jobKey(j)] = l.charge+c, l.pending+p, [2]float64{c, p}
 	}
@@ -1155,6 +1161,9 @@ func (rt *modelRuntime) checkBatchLaunchMemory(ctx context.Context, launch HostL
 	held, pending := rt.hostChargesExcept(key)
 	gate := HostRAMGate{RawGB: free, HeldGB: held, PendingGB: pending}
 	refusal := gate.check(&rt.memoryMachine, pools, known)
+	if pools.MeasuredRAM {
+		return refusal
+	}
 	resident := launch.NativeResidentGB
 	measured := resident != nil && validMemoryValue(*resident)
 	room := gate.physicalRoom(pools.KeepGB)

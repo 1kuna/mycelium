@@ -2985,6 +2985,8 @@ func cloneMachine(m *Machine) Machine {
 	if out.MemoryShadow != nil {
 		out.MemoryShadow.stopForecast = m.MemoryShadow.stopForecast
 		out.MemoryShadow.sampleAge = m.MemoryShadow.sampleAge
+		out.MemoryShadow.sampledAt = m.MemoryShadow.sampledAt
+		out.MemoryShadow.freshFor = m.MemoryShadow.freshFor
 	}
 	return out
 }

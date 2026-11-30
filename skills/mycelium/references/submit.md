@@ -42,6 +42,10 @@ thread count the job gets (`MYCE_CPUS`, `OMP_NUM_THREADS` and similar).
 `advanced.memory_limit_gb` is a hard cap. A job that runs out of disk is
 stopped at the host's free-space floor and retried where there is room.
 
+On Macs with measured admission, a first run starts at its memory floor. Later
+runs use the measured peak of comparable work. Jobs wait when the worker's
+live RAM reading cannot cover their expected peak above its reserve.
+
 ## Source and keys
 
 An entry sends committed Git `HEAD`. Untracked files that aren't ignored

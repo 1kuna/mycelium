@@ -67,6 +67,16 @@ func (q *Queue) recordLaunchCapacityWait(j *Job, r Result) {
 		q.touchJob(j.ID)
 	}
 	m := allocationMachine(q.s.Machines[j.Machine], j.AllocatedDevices)
+	if pooledMemory(j) && memoryPools(j).MeasuredRAM && r.ExecutionCause != nil &&
+		r.ExecutionCause.Admission != nil && r.ExecutionCause.Admission.Subcheck == memoryWaitReason {
+		// The launch read is newer than the offer's check-in. Reopen the
+		// route on the next worker sample, without retaining a startup charge.
+		if worker := q.s.Machines[j.Machine]; worker != nil && worker.Session == j.Session {
+			q.touchMachine(worker.ID)
+			worker.MemoryShadow = nil
+		}
+		return
+	}
 	if m != nil && j.Spec.Needs.cpuOnly() {
 		m = cpuMachineView(m)
 	}
@@ -125,6 +135,9 @@ func (q *Queue) launchCapacityBlocked(j *Job, m *Machine) bool {
 	}
 	h, ok := j.LaunchCapacityWait[targetKey(m)]
 	if !ok {
+		return false
+	}
+	if measuredDarwinMemory(m) && h.Admission != nil && h.Admission.Subcheck == memoryWaitReason {
 		return false
 	}
 	if worker := q.s.Machines[m.ID]; worker != nil && worker.HostRAMGate != nil && h.Admission != nil &&
