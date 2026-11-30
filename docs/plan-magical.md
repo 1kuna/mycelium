@@ -129,7 +129,7 @@ That method can't reach the new target.
 ### Why patches can't get there
 
 - **Cuts are slow against this structure.** The three ground-clearing
-  changes in flight ([#2478](https://github.com/1kuna/mycelium/pull/2478), [#2479](https://github.com/1kuna/mycelium/pull/2479), [#2480](https://github.com/1kuna/mycelium/pull/2480)) touch 214 files to
+  changes of 2026-11-30 ([#2478](https://github.com/1kuna/mycelium/pull/2478), [#2479](https://github.com/1kuna/mycelium/pull/2479), [#2480](https://github.com/1kuna/mycelium/pull/2480)) touch 214 files to
   remove a net 3,161 production lines, 1.9% of the tree. Removing three
   features that no retained job used touched 80 files. The target needs
   114,000 lines gone.
@@ -224,7 +224,7 @@ backup behind [#2479](https://github.com/1kuna/mycelium/pull/2479): 2,136 comple
 
 | Family | Lines | Known use | Proposed |
 | --- | ---: | --- | --- |
-| Warm pieces, retry pins, quality tolerance | 2,200 | None in the complete records | Deleting in #2479 |
+| Warm pieces, retry pins, quality tolerance | 2,200 | None in the complete records | Deleted in #2479 |
 | Observers, wake harness, profile waits | 2,600 | Duplicates of `myce wait` | One wait ([MY-64](DECISIONS.md#my-64)) |
 | Profiles as a second kind of instruction file | 2,100 | [MY-22](DECISIONS.md#my-22) already says one kind | Fold into adapter entries |
 | Efficiency report, idle history | 3,700 | Printed, never acted on | One ledger and MY-52's three numbers |
@@ -301,14 +301,14 @@ its line count, before and after.
 
 [Tracking issue #2464](https://github.com/1kuna/mycelium/issues/2464)
 
-**In flight.** Unreachable functions are gone ([#2477](https://github.com/1kuna/mycelium/pull/2477)). Warm pieces, retry
-pins and tolerance overrides ([#2479](https://github.com/1kuna/mycelium/pull/2479)) and the retired queue and worker
+**In flight.** Unreachable functions ([#2477](https://github.com/1kuna/mycelium/pull/2477)) and warm pieces, retry pins
+and tolerance overrides ([#2479](https://github.com/1kuna/mycelium/pull/2479)) are gone. The retired queue and worker
 paths below the version floor ([#2480](https://github.com/1kuna/mycelium/pull/2480)) are open. Per-command flag sets
 merged earlier.
 
 **What changes.**
 
-- Merge the open changes as they are. They shrink what the rewrites must
+- Merge #2480 as it is. These cuts shrink what the rewrites must
   reproduce.
 - Stop flag and help work on the old CLI. Item 9 replaces it.
 - **Widen the census.** From the same read-only backup and the installed
@@ -330,9 +330,9 @@ previous release". Every row of the family table has a count.
 **In flight.** One "this job avoids this host until T" record replaces
 shared-host backoff, staging retry and device-fault retry ([#2478](https://github.com/1kuna/mycelium/pull/2478)).
 Pins without a reason are relaxed and blocked jobs' owners are told
-([#2474](https://github.com/1kuna/mycelium/pull/2474), merged).
+([#2474](https://github.com/1kuna/mycelium/pull/2474)). Both are merged.
 
-**What changes.** Merge #2478 as it is. After it, no further hold surgery
+**What changes.** After #2478, no further hold surgery
 in the old code: each behaviour this item set (a wait expires on the clock
 alone; after two stops on one host for one cause the job goes elsewhere;
 an owner is told once; a fence with a probe clears itself) becomes a
