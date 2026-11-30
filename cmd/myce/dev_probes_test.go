@@ -340,8 +340,8 @@ func sanitizeSmokeEvidence(text, root, token string) string {
 	return strings.NewReplacer(token, "[fixture token]", root, "[fixture root]").Replace(text)
 }
 
-// The subprocess runs the real join command with only its Bonjour browse
-// replaced. The TLS front forwards requests to the running myce dev queue.
+// The subprocess runs the real join command with fixture hardware inventory
+// and Bonjour discovery. The TLS front forwards requests to the dev queue.
 func TestDevJoiningWorkerFixture(t *testing.T) {
 	if os.Getenv("MYCE_TEST_DEV_JOINING_WORKER") != "1" {
 		return
@@ -353,7 +353,8 @@ func TestDevJoiningWorkerFixture(t *testing.T) {
 	if at == len(os.Args) {
 		t.Fatal("missing worker arguments")
 	}
-	err := runWithJoiningDiscovery(os.Args[at+1:], myce.LocalMachineProbe(), unavailableJoiningDiscovery{})
+	probe := myce.MachineProbe{OS: runtime.GOOS, Arch: runtime.GOARCH}
+	err := runWithJoiningDiscovery(os.Args[at+1:], probe, unavailableJoiningDiscovery{})
 	if err != nil {
 		t.Fatal(err)
 	}
