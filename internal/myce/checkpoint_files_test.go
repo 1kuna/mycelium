@@ -344,7 +344,7 @@ func TestLocalFilesStopPublishesOnlyAcknowledgementRequestedByWriter(t *testing.
 }
 
 func captureCheckpoint(root, parent string, observers ...*storageObserver) (string, FileCheckpoint, error) {
-	return captureCheckpointContext(context.Background(), root, parent, false, observers...)
+	return captureCheckpointContext(context.Background(), root, parent, observers...)
 }
 
 func (w Worker) publishFileCheckpoint(j Job, parent string) (int64, error) {

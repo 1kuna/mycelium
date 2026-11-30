@@ -75,7 +75,7 @@ func (e *memoryEvidence) observeExpectedInput(key memoryEvidenceKey, peak float6
 
 func needsXPUCardInputEvidence(j *Job, key memoryEvidenceKey) bool {
 	return key.Platform == "linux/xpu/discrete" && j.Spec.extensionJob() &&
-		j.Spec.Workload != nil && !j.Spec.warmPieces()
+		j.Spec.Workload != nil
 }
 
 // Units describe work throughput and can be one per recording at every
@@ -419,7 +419,7 @@ func (q *Queue) recordPoolEvidence(j *Job, r Result) bool {
 	key, ref := pooledEvidenceReference(j, m)
 	stop := priorityStop(j)
 	pressure := j.Reason == memoryPressureCause || r.ExecutionCause != nil && r.ExecutionCause.Class == memoryPressureCause
-	if !r.Success || j.Spec.warmPieces() && j.FanOut.Next < len(j.Spec.FanOut.Pieces) {
+	if !r.Success {
 		if pressure || r.OutOfMemory {
 			return q.learnMemoryStop(j, r, m, key, pools, stop)
 		}

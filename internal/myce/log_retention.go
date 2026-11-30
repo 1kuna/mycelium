@@ -187,7 +187,7 @@ func (w Worker) publishedAttemptFiles(ctx context.Context, st workerState) (*Exe
 		return nil, nil
 	}
 	if accepted.State == "succeeded" && !parkedStorageCustody(&accepted) && !deliveryPending(&accepted) &&
-		r.Success && !r.Interrupted && (j.Spec.warmPieces() || maps.Equal(accepted.OutputRefs, r.OutputRefs)) {
+		r.Success && !r.Interrupted && maps.Equal(accepted.OutputRefs, r.OutputRefs) {
 		execution := r.Execution
 		return &execution, nil
 	}

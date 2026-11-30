@@ -250,7 +250,7 @@ func (q *Queue) scopedBlobReady(ctx context.Context) error {
 
 // q.mu held. Accepted shared outputs also include completed warm fan-out pieces.
 func (q *Queue) scopedResultRetained(j *Job, now time.Time) bool {
-	if j.FilesExpired || len(j.OutputRefs) == 0 || j.State != "succeeded" && (j.FanOut == nil || j.FanOut.Warm == nil) {
+	if j.FilesExpired || len(j.OutputRefs) == 0 || j.State != "succeeded" {
 		return false
 	}
 	deadline := q.fileExpiryDeadline(j)

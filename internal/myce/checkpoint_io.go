@@ -176,7 +176,7 @@ func needsCheckpoint(j *Job) bool {
 }
 
 func needsNASCheckpoint(j *Job) bool {
-	return needsCheckpoint(j) && !j.Spec.localFirst() && !(j.Spec.warmPieces() && j.FileTransport)
+	return needsCheckpoint(j) && !j.Spec.localFirst()
 }
 
 // Background availability uses the installer's measured per-operation stall

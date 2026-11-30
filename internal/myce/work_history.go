@@ -192,7 +192,7 @@ func (q *Queue) workObservationKey(j *Job) (*ObservationKey, string) {
 	if !ok || j.Spec.ExtensionCheck == nil && ref.InputShape != j.Spec.Workload.InputShape {
 		return nil, "input shape has no matching reference"
 	}
-	key, reason := referenceObservationKey(*e, m, ref, evidenceWork(j.Spec), j.Spec.Needs, j.Spec.Args, j.Spec.Program, component, hardware)
+	key, reason := referenceObservationKey(*e, m, ref, j.Spec.workType(), j.Spec.Needs, j.Spec.Args, j.Spec.Program, component, hardware)
 	if key != nil {
 		key.Check = j.Spec.ExtensionCheck != nil
 	}
@@ -224,18 +224,7 @@ func profileMemoryIdentityForConfiguration(j *Job, configuration string) string 
 	if j.planningMemoryIdentity != "" && j.planningMemoryConfiguration == configuration {
 		return j.planningMemoryIdentity
 	}
-	base := plainMemoryIdentity(j, configuration)
-	if !j.Spec.warmPieces() {
-		return base
-	}
-	// A whole warm attempt measures a different workload from a one-shot
-	// command, even when they load the same model and use the same profile.
-	return "warm:" + identityHash(struct {
-		Base   string
-		Pieces []FanOutPiece
-		Files  FileManifest
-		Models map[string]ModelSnapshot
-	}{base, j.Spec.FanOut.Pieces, j.Spec.Files, j.Spec.ModelSnapshots})
+	return plainMemoryIdentity(j, configuration)
 }
 
 // Scheduling can size the same job repeatedly in one writer turn. Freeze its

@@ -33,9 +33,8 @@ myce credential issue --project PROJECT --capabilities read,control --out PRIVAT
 The service sets `MYCE_QUEUE` and `MYCE_PROJECT_TOKEN_FILE` in its private
 environment. Capabilities:
 
-- `read`: job status and detail, accepted result downloads, retry pins.
+- `read`: job status and detail, accepted result downloads.
 - `control`: hold, pause, resume, cancel (add `read` to check revisions).
-- `file-custody`: create and release retry pins.
 
 Everything else (submitting, uploads, logs, waits) needs fleet-owner
 authority. Revoke with `myce credential revoke ID`; to rotate, issue a new

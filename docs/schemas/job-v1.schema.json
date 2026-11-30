@@ -479,15 +479,6 @@
         "preemptible": {
           "type": "boolean"
         },
-        "quality_tolerance": {
-          "additionalProperties": {
-            "type": "number"
-          },
-          "type": [
-            "object",
-            "null"
-          ]
-        },
         "reason": {
           "type": "string"
         },
@@ -523,9 +514,6 @@
           "type": "string"
         },
         "wall_time": {
-          "type": "string"
-        },
-        "warm_pieces": {
           "type": "string"
         },
         "worker_data": {
@@ -2930,9 +2918,6 @@
     },
     "FanOutPiece": {
       "properties": {
-        "after": {
-          "$ref": "#/$defs/PieceDependency"
-        },
         "args": {
           "items": {
             "type": "string"
@@ -2973,9 +2958,6 @@
             "object",
             "null"
           ]
-        },
-        "warm": {
-          "$ref": "#/$defs/WarmPieceProgress"
         }
       },
       "required": [
@@ -7301,16 +7283,6 @@
           "type": "string",
           "x-contract": "stable"
         },
-        "quality_tolerance": {
-          "additionalProperties": {
-            "type": "number"
-          },
-          "type": [
-            "object",
-            "null"
-          ],
-          "x-contract": "diagnostic"
-        },
         "reason": {
           "type": "string",
           "x-contract": "diagnostic"
@@ -7339,10 +7311,6 @@
         },
         "resume_compatibility": {
           "$ref": "#/$defs/ResumeCompatibility",
-          "x-contract": "diagnostic"
-        },
-        "retry_pin": {
-          "type": "string",
           "x-contract": "diagnostic"
         },
         "run": {
@@ -7401,10 +7369,6 @@
         },
         "wall_time": {
           "description": "Optional positive per-attempt Go duration from accepted Started; omission is unlimited. Expiry follows ordinary command-failure policy, never infrastructure loss.",
-          "type": "string",
-          "x-contract": "diagnostic"
-        },
-        "warm_pieces": {
           "type": "string",
           "x-contract": "diagnostic"
         },
@@ -7888,86 +7852,6 @@
       "required": [
         "limit"
       ],
-      "type": "object"
-    },
-    "WarmPieceDelivery": {
-      "properties": {
-        "attempt": {
-          "type": "integer"
-        },
-        "key": {
-          "type": "string"
-        },
-        "offered_at": {
-          "format": "date-time",
-          "type": "string"
-        },
-        "sequence": {
-          "type": "integer"
-        },
-        "started_at": {
-          "format": "date-time",
-          "type": "string"
-        }
-      },
-      "required": [
-        "key",
-        "sequence",
-        "attempt",
-        "offered_at"
-      ],
-      "type": "object"
-    },
-    "WarmPieceProgress": {
-      "properties": {
-        "between_items_seconds": {
-          "type": "number"
-        },
-        "delivery": {
-          "$ref": "#/$defs/WarmPieceDelivery"
-        },
-        "dependencies": {
-          "additionalProperties": {
-            "$ref": "#/$defs/PieceBinding"
-          },
-          "type": [
-            "object",
-            "null"
-          ]
-        },
-        "failures": {
-          "additionalProperties": {
-            "$ref": "#/$defs/Execution"
-          },
-          "type": [
-            "object",
-            "null"
-          ]
-        },
-        "idle_since": {
-          "format": "date-time",
-          "type": "string"
-        },
-        "item_seconds": {
-          "type": "number"
-        },
-        "last_settled_at": {
-          "format": "date-time",
-          "type": "string"
-        },
-        "load_attempt": {
-          "type": "integer"
-        },
-        "load_seconds": {
-          "type": "number"
-        },
-        "loads": {
-          "type": "integer"
-        },
-        "startup_seconds": {
-          "type": "number"
-        }
-      },
       "type": "object"
     },
     "WorkLearningChange": {

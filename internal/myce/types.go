@@ -146,7 +146,6 @@ func (e Environment) Key() string {
 
 type Spec struct {
 	leaseStage bool          // Internal placement policy used when projecting an explicit production lease.
-	WarmPieces string        `json:"warm_pieces,omitempty" yaml:"-"`
 	Resident   *retiredField `json:"resident,omitempty" yaml:"resident,omitempty"`
 	// Supersedes explicitly replaces this same-project job for completion delivery.
 	Supersedes       string `json:"supersedes,omitempty" yaml:"supersedes,omitempty"`
@@ -157,7 +156,6 @@ type Spec struct {
 	// Typed placement reasons keep the corresponding authored selector strict.
 	RequirementReasons map[string]string `json:"requirement_reasons,omitempty" yaml:"requirement_reasons,omitempty"`
 
-	QualityTolerance  map[string]float64     `json:"quality_tolerance,omitempty" yaml:"quality_tolerance,omitempty"`
 	OutputDestination *OutputDestination     `json:"output_destination,omitempty" yaml:"output_destination,omitempty"`
 	OutputRetention   string                 `json:"output_retention,omitempty" yaml:"output_retention,omitempty"`
 	StorageProtocol   string                 `json:"storage_protocol,omitempty" yaml:"storage_protocol,omitempty"`
@@ -183,7 +181,6 @@ type Spec struct {
 	FanOut        *FanOut           `json:"fan_out,omitempty" yaml:"fan_out,omitempty"`
 	Workload      *Workload         `json:"workload,omitempty" yaml:"workload,omitempty"`
 	SubmissionKey string            `json:"submission_key,omitempty" yaml:"submission_key,omitempty"`
-	RetryPin      string            `json:"retry_pin,omitempty" yaml:"retry_pin,omitempty"`
 
 	Files            FileManifest           `json:"files,omitempty" yaml:"files,omitempty"`
 	Kind             string                 `json:"kind,omitempty" yaml:"kind,omitempty"`
@@ -242,9 +239,6 @@ func (s Spec) Validate() error {
 			return errors.New("advanced.memory_limit_gb must specify a positive memory limit representable in bytes")
 		}
 	}
-	if err := validateWarmPieces(s); err != nil {
-		return rejectFieldRule("job_files_invalid", err)
-	}
 	if err := validateWorkerData(s); err != nil {
 		return reject("job_worker_data_unsupported", err)
 	}
@@ -253,9 +247,6 @@ func (s Spec) Validate() error {
 	}
 	if err := validateWallTime(s); err != nil {
 		return reject("job_execution_invalid", err)
-	}
-	if err := validateQualityTolerance(s); err != nil {
-		return err
 	}
 	if err := validateTools(s); err != nil {
 		return err
@@ -367,7 +358,7 @@ func (s Spec) Validate() error {
 		}
 		return rejectIf("job_program_invalid", validateExtensionJob(s))
 	}
-	if s.Kind == "" && !s.ephemeral() && (len(s.Inputs)+len(s.Args) > 0 || (len(s.Outputs) > 0 && len(s.Files) == 0 && !sharedReaders(s) && s.After == nil && s.OutputDelivery == "" && s.StorageProtocol == "" && !s.warmPieces()) || s.SizeHint.MemoryGB != 0 || s.SizeHint.HostMemoryGB != 0) {
+	if s.Kind == "" && !s.ephemeral() && (len(s.Inputs)+len(s.Args) > 0 || (len(s.Outputs) > 0 && len(s.Files) == 0 && !sharedReaders(s) && s.After == nil && s.OutputDelivery == "" && s.StorageProtocol == "") || s.SizeHint.MemoryGB != 0 || s.SizeHint.HostMemoryGB != 0) {
 		return reject("job_program_invalid", errors.New("inputs, outputs, args and size_hint require a kind/program job"))
 	}
 	// A missing figure is estimated by the queue, not a

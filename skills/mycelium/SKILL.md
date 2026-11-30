@@ -171,10 +171,9 @@ resize.
 
 - Classes, preemption and production leases:
   [waiting](references/waiting.md#classes-and-preemption).
-- Retry pins: [results](references/results.md#hold-files-for-a-retry).
-  Scoped credentials for a project service:
+- Scoped credentials for a project service:
   [control](references/control.md#scoped-queue-credentials).
-- Warm pieces, card sharing, extension checks and model serving:
+- Card sharing, extension checks and model serving:
   [execution](references/execution.md).
 - Machines: `myce invite` prints one line to paste on a new machine;
   `myce leave` stops lending for now; `myce uninstall` removes a worker after
