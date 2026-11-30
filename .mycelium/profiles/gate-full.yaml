@@ -8,7 +8,10 @@ source:
 inputs:
   .mycelium/adapter.yaml: .mycelium/adapter.yaml
 run:
-  command: [bash, scripts/gate-profile.sh]
+  # The native main cgroup distinguishes deliberate descendant OOMs from
+  # an OOM at the gate's own cap.
+  command: [bash, scripts/gate-profile.sh, full-linux-cgroup]
+  memory_gb: 6
   env:
     GOMAXPROCS: '2'
 needs:
@@ -16,6 +19,8 @@ needs:
   network: true
   cpu_cores: 2
   memory_gb: 6
+  # The worker validates the main cap against the adaptive reservation.
+  min_host_memory_gb: 6
   platform: cpu
 targets:
   # CI preserves both architectures and lets Mycelium choose the worker (#527).
@@ -24,7 +29,10 @@ targets:
 # Locked CPU tools for every declared target (see env/mycelium-gate/README.md).
 environment: {backend: pixi, lock_file: env/mycelium-gate/pixi.lock}
 advanced:
+  memory_limit_gb: 6
   keep_on_failure: [gate-failures.txt, upgrade-compat-failure.log]
+  requirement_reasons:
+    min_host_memory_gb: The capped native main process requires a matching reservation.
 outputs:
   gate-result.txt: results
 check: [grep, -qx, 'gate full: exit=0', gate-result.txt]

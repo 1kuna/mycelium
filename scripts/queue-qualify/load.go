@@ -221,8 +221,8 @@ var newRunID = func() string {
 // newRunDir creates a run's directory exclusively and its marker. It never
 // reuses or enters an existing directory. If the marker fails, the empty
 // directory stays and its path comes back with the error.
-func newRunDir(parent, kind string, maxBytes int64, ends time.Time) (string, error) {
-	now := time.Now().UTC()
+func newRunDir(parent, kind string, maxBytes int64, now, ends time.Time) (string, error) {
+	now = now.UTC()
 	name := fmt.Sprintf("%s%s-%s-%s", runDirPrefix, kind, now.Format("20060102T150405Z"), newRunID())
 	dir := filepath.Join(parent, name)
 	if err := os.Mkdir(dir, 0o755); err != nil {
@@ -284,7 +284,8 @@ func runLoad(ctx context.Context, opt loadOptions) (*loadResults, error) {
 		return nil, fmt.Errorf("refusing: %.1f GiB free, need twice the %.1f GiB cap above a %.1f GiB floor",
 			float64(avail)/(1<<30), float64(opt.maxBytes)/(1<<30), float64(floor)/(1<<30))
 	}
-	path, err := newRunDir(opt.dir, opt.kind, opt.maxBytes, time.Now().Add(opt.duration))
+	now := time.Now()
+	path, err := newRunDir(opt.dir, opt.kind, opt.maxBytes, now, now.Add(opt.duration))
 	if err != nil {
 		if path != "" {
 			return nil, fmt.Errorf("%w; %s", err, leftoverLine(path, 0, 0, 0))

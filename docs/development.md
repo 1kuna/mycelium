@@ -263,6 +263,17 @@ Git history, so the script supplies `gate-selection.tsv` as a job input.
 Run fleet full with `myce run --entry mycelium-gate-full --out DIR` for Linux or
 `mycelium-gate-full-darwin` for Darwin. Linux full retains its measured 6 GiB
 declaration (#767). Darwin full and both quick legs use learned reservations.
+The Linux full entry also declares a 6 GiB reservation floor and an attempt
+limit and native main-process cap of the same size. Its gate profile verifies
+that it is in that attempt's `main` cgroup, moves the gate processes into a
+`worker` leaf there, and enables the
+memory controller for children. The core race runner passes
+`MYCE_TEST_MEMORY_CGROUP` only to the two native memory integration tests
+and requires both tests and the joint victim-order subtest to pass. Deliberate
+OOMs in the fixture cgroups stay below the gate's own cap and are recorded
+separately from a limit hit at the gate. The worker cleans up the subtree
+with the attempt. Local and Darwin gates can still run without delegation.
+
 Each profile publishes `gate-result.txt` after success. On failure inspect
 `myce logs JOB` and fetch `myce result JOB --attempt N --out DIR` to read
 `kept/gate-failures.txt` with named Go test failures or the failed setup step.

@@ -108,12 +108,13 @@ func TestLoadWritesOnlyInsideItsOwnNewDirectory(t *testing.T) {
 	old := newRunID
 	defer func() { newRunID = old }()
 	newRunID = func() string { return "fixed" }
-	first, err := newRunDir(parent, "load", 1, time.Now())
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	first, err := newRunDir(parent, "load", 1, now, now)
 	if err != nil {
 		t.Fatal(err)
 	}
 	os.WriteFile(filepath.Join(first, "theirs.txt"), []byte("x"), 0o644)
-	if _, err := newRunDir(parent, "load", 1, time.Now()); err == nil {
+	if _, err := newRunDir(parent, "load", 1, now, now); err == nil {
 		t.Fatal("a second run reused an existing directory")
 	}
 	if e, _ := os.ReadDir(first); len(e) != 2 {

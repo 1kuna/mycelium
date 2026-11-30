@@ -2,11 +2,12 @@
 # Native quick/full checks. Fleet quick supplies an already computed selection.
 set -euo pipefail
 usage() {
-  echo 'usage: scripts/gate.sh [quick [BASE|--selection FILE]|full]' >&2
+  echo 'usage: scripts/gate.sh [quick [BASE|--selection FILE]|full [--memory-cgroup PATH]]' >&2
   exit 2
 }
 mode=${1:-quick}
 selection=
+memory_cgroup=()
 case "$mode" in
   quick)
     if [[ ${2:-} == --selection ]]; then
@@ -16,7 +17,13 @@ case "$mode" in
       [[ $# -le 2 ]] || usage
     fi
     ;;
-  full) [[ $# == 1 ]] || usage ;;
+  full)
+    if [[ ${2:-} == --memory-cgroup && $# == 3 && -n $3 ]]; then
+      memory_cgroup=("$3")
+    else
+      [[ $# == 1 ]] || usage
+    fi
+    ;;
   *) usage ;;
 esac
 repo=$(cd "$(dirname "$0")/.." && pwd)
@@ -71,7 +78,7 @@ go_tests() {
 }
 go_core_tests() {
   go test -c -race -vet=off -o "$scratch/myce.test" ./internal/myce || return
-  python3 "$repo/scripts/gate-core-tests.py" "$scratch/myce.test" | python3 "$repo/scripts/gate-test-output.py"
+  python3 "$repo/scripts/gate-core-tests.py" "$scratch/myce.test" "${memory_cgroup[@]}" | python3 "$repo/scripts/gate-test-output.py"
 }
 go_other_tests() {
   local packages package
