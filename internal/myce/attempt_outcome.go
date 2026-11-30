@@ -154,6 +154,9 @@ func (s *workerStore) recordStartFailure(j Job, kind string, cause error, at tim
 	if (prelaunch || beforeFork) && fact.Predicate == "launch_authorization" {
 		fact.LaunchRefusal = launchRefusalBoundary(cause)
 	}
+	if prelaunch && fact.Predicate == nativeIsolationSetup {
+		fact.LaunchRefusal = nativeIsolationRefusalBoundary(cause)
+	}
 	facts := memberOutcome{Infrastructure: []infrastructureFact{fact}}
 	s.state.LaunchOutcome = fmt.Sprintf("launch-%s-%d.outcome.json", j.ID, j.Attempt)
 	if err := saveWorkerJSON(s.dir, s.state.LaunchOutcome, facts); err != nil {
@@ -330,6 +333,9 @@ func classifyAttemptOutcome(result Result, facts attemptCause) Result {
 				cause.Admission = fact.Admission
 				cause.PrelaunchRefused = fact.PrelaunchRefused
 				result.ExecutionCause = safeRuntimeCause(&cause)
+				if fact.Predicate == nativeIsolationSetup && result.ExecutionCause != nil {
+					result.Error = result.ExecutionCause.String()
+				}
 				break
 			}
 		}
@@ -406,7 +412,7 @@ var launchPredicateMessages = map[string]string{
 	deviceFaultRecoveryTimeout:              "no eligible device recovery within the maximum production start window",
 	"no_eligible_host_enabled":              "no eligible host is enabled",
 	"native_workdir_containment":            rejectionMessages["native_workdir_containment"],
-	"native_isolation":                      "native isolation setup refused; check managed workspace and isolation support",
+	nativeIsolationSetup:                    "native isolation setup refused; exact worker check unknown",
 	"device_probe_unavailable":              "accelerator inventory probe unavailable before launch",
 	"device_identity_mismatch":              "device runtime mapping does not match saved identity",
 	"device_budget_unavailable":             "accelerator memory budget unavailable",
@@ -437,7 +443,7 @@ func launchFailurePredicate(kind string, cause error) string {
 	}
 	var rejection *rejectionError
 	if errors.As(cause, &rejection) && launchPredicateMessages[rejection.code] != "" {
-		if rejection.code == "native_isolation" {
+		if rejection.code == nativeIsolationSetup {
 			if nested := launchFailurePredicate(kind, rejection.cause); nested != "launch_authorization" {
 				return nested
 			}

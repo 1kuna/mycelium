@@ -17,21 +17,24 @@ func nativeLaunchRoot(work string) string {
 func writeNativeLaunchFile(work string, data []byte) (path, digest string, err error) {
 	root := nativeLaunchRoot(work)
 	if err = os.MkdirAll(root, 0700); err != nil {
-		return "", "", err
+		return "", "", nativeIsolationRefusal("native_isolation_launch_metadata", err)
 	}
 	info, err := os.Lstat(root)
-	if err != nil || !info.IsDir() {
-		return "", "", errors.New("native launch metadata requires a real directory")
+	if err != nil {
+		return "", "", nativeIsolationRefusal("native_isolation_launch_metadata", err)
+	}
+	if !info.IsDir() {
+		return "", "", nativeIsolationRefusal("native_isolation_launch_metadata_layout", nil)
 	}
 	f, err := os.CreateTemp(root, "launch-*")
 	if err != nil {
-		return "", "", err
+		return "", "", nativeIsolationRefusal("native_isolation_launch_metadata", err)
 	}
 	_, err = f.Write(data)
 	err = errors.Join(err, f.Close())
 	if err != nil {
 		_ = os.Remove(f.Name())
-		return "", "", err
+		return "", "", nativeIsolationRefusal("native_isolation_launch_metadata", err)
 	}
 	sum := sha256.Sum256(data)
 	return f.Name(), hex.EncodeToString(sum[:]), nil

@@ -34,7 +34,7 @@ var nativeCredentialStores = []string{
 func (w Worker) nativeCredentialPaths(spool string, attempt []string) (deny, allow []string, err error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nativeIsolationRefusal("native_isolation_home", err)
 	}
 	roots := []string{filepath.Join(home, ".local", "share", "mycelium")}
 	files := []string{w.SecretRoot, custodianDir(spool)}
@@ -65,7 +65,7 @@ func (w Worker) nativeCredentialPaths(spool string, attempt []string) (deny, all
 		}
 		resolved, err := nativeResolvedPath(path)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nativeIsolationRefusal("native_isolation_credentials", err)
 		}
 		if _, err := os.Lstat(resolved); err == nil && !slices.Contains(deny, resolved) {
 			deny = append(deny, resolved)
@@ -108,7 +108,7 @@ func (w Worker) nativeCredentialPaths(spool string, attempt []string) (deny, all
 		}
 		resolved, err := nativeResolvedPath(path)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nativeIsolationRefusal("native_isolation_credentials", err)
 		}
 		inside := slices.ContainsFunc(deny, func(d string) bool { return nativePathContains(d, resolved) })
 		// A grant that encloses a denied path would re-expose it.

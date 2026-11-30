@@ -206,7 +206,7 @@ func (c RuntimeCause) String() string {
 	if c.ExitCode != nil {
 		text = fmt.Sprintf("%s (exit %d)", text, *c.ExitCode)
 	}
-	if reason := launchRefusalMessages[c.LaunchRefusal]; reason != "" {
+	if reason := c.launchRefusalReason(); reason != "" {
 		text += "; " + c.LaunchRefusal + ": " + reason
 	} else if reason := launchPredicateMessages[c.Predicate]; reason != "" {
 		text += "; " + c.Predicate + ": " + reason
@@ -219,6 +219,13 @@ func (c RuntimeCause) String() string {
 		text += fmt.Sprintf("; %s required=%g available=%s unit=%s envelope_source=%q host_gb=%g device_gb=%g", d.Subcheck, d.Required, available, d.Unit, d.EnvelopeSource, d.EnvelopeHostGB, d.EnvelopeDeviceGB)
 	}
 	return text
+}
+
+func (c RuntimeCause) launchRefusalReason() string {
+	if c.Operation == "launch" && c.Class == launchRefused && c.Predicate == nativeIsolationSetup && c.PrelaunchRefused {
+		return nativeIsolationRefusalMessage(c.LaunchRefusal)
+	}
+	return launchRefusalMessages[c.LaunchRefusal]
 }
 
 type runtimeError struct {
@@ -425,9 +432,13 @@ func safeRuntimeCause(c *RuntimeCause) *RuntimeCause {
 		if rpc {
 			out.LaunchRefusal = c.LaunchRefusal
 		}
+	default:
+		if out.PrelaunchRefused && c.Class == launchRefused && c.Predicate == nativeIsolationSetup && nativeIsolationRefusalMessage(c.LaunchRefusal) != "" {
+			out.LaunchRefusal = c.LaunchRefusal
+		}
 	}
 	if out.LaunchRefusal != "" {
-		out.Reason = launchRefusalMessages[out.LaunchRefusal]
+		out.Reason = out.launchRefusalReason()
 	}
 	if out.Class != "command_exit" {
 		out.ExitCode = nil

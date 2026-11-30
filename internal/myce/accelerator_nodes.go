@@ -1,7 +1,6 @@
 package myce
 
 import (
-	"errors"
 	"fmt"
 	"path/filepath"
 	"strconv"
@@ -19,7 +18,7 @@ type acceleratorNodeProbe struct {
 func cudaDeviceNodes(pci string, probe acceleratorNodeProbe) ([]string, error) {
 	data, err := probe.readFile(filepath.Join("/proc/driver/nvidia/gpus", pci, "information"))
 	if err != nil {
-		return nil, errors.New("native_isolation_gpu_mapping_unavailable: NVIDIA kernel minor unavailable")
+		return nil, nativeIsolationRefusal("native_isolation_gpu_minor_unavailable", err)
 	}
 	for _, line := range strings.Split(string(data), "\n") {
 		if key, value, ok := strings.Cut(line, ":"); ok && strings.TrimSpace(key) == "Device Minor" {
@@ -30,7 +29,7 @@ func cudaDeviceNodes(pci string, probe acceleratorNodeProbe) ([]string, error) {
 			return []string{fmt.Sprintf("/dev/nvidia%d", n), "/dev/nvidiactl", "/dev/nvidia-uvm", "/dev/nvidia-uvm-tools"}, nil
 		}
 	}
-	return nil, errors.New("native_isolation_gpu_mapping_unavailable: selected device node not found")
+	return nil, nativeIsolationRefusal("native_isolation_gpu_node_missing", nil)
 }
 func xpuDeviceNodes(pci string, probe acceleratorNodeProbe) ([]string, error) {
 	paths, _ := probe.glob("/sys/class/drm/renderD*/device")
@@ -40,5 +39,5 @@ func xpuDeviceNodes(pci string, probe acceleratorNodeProbe) ([]string, error) {
 			return []string{filepath.Join("/dev/dri", filepath.Base(filepath.Dir(path)))}, nil
 		}
 	}
-	return nil, errors.New("native_isolation_gpu_mapping_unavailable: selected device node not found")
+	return nil, nativeIsolationRefusal("native_isolation_gpu_node_missing", nil)
 }

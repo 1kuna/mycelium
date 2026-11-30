@@ -119,10 +119,10 @@ func nativeIsolationSupport(network bool) (nativeLinuxSupport, error) {
 	s := nativeLinuxDetection()
 	log.Printf("native isolation: mode=%s reason=%s network=%t", s.mode, s.reason, network)
 	if network {
-		return s, errors.New("native_network_unavailable: Linux outbound transport is not qualified; needs.network requires a capable host")
+		return s, nativeIsolationRefusal("native_network_unavailable", nil)
 	}
 	if s.mode == "unavailable" {
-		return s, fmt.Errorf("native_isolation_unavailable: %s", s.reason)
+		return s, nativeIsolationRefusal("native_isolation_"+s.reason, nil)
 	}
 	return s, nil
 }
@@ -148,30 +148,32 @@ func (w Worker) nativeLinuxPolicy(cmd *exec.Cmd, spool, work string, env map[str
 	p := nativeLinuxPolicy{Ephemeral: w.nativeEphemeral, Env: environmentList(env), MetricCgroups: slices.Clone(w.nativeMetricCgroups), WarmPieceFD: nativeMainHasWarmFD(cmd)}
 	work, err := nativeCanonical(work)
 	if err != nil {
-		return p, err
+		return p, nativeIsolationRefusal("native_isolation_work_root", err)
 	}
 	dir, err := nativeCanonical(cmd.Dir)
 	if err != nil {
-		return p, err
+		return p, nativeIsolationRefusal("native_isolation_workdir", err)
 	}
 	if rel, err := filepath.Rel(work, dir); err != nil || rel != "." && !filepath.IsLocal(rel) {
 		return p, reject("native_workdir_containment", nil)
 	}
 	p.Write = []string{work}
-	for _, path := range []string{env["MYCE_CHECKPOINT_DIR"], env["MYCE_USAGE_FILE"]} {
-		if path == "" {
-			continue
-		}
-		if path == env["MYCE_USAGE_FILE"] {
-			f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY, 0600)
-			if err != nil {
-				return p, err
-			}
-			f.Close()
-		}
+	if path := env["MYCE_CHECKPOINT_DIR"]; path != "" {
 		canonical, err := nativeCanonical(path)
 		if err != nil {
-			return p, err
+			return p, nativeIsolationRefusal("native_isolation_checkpoint_path", err)
+		}
+		p.Write = append(p.Write, canonical)
+	}
+	if path := env["MYCE_USAGE_FILE"]; path != "" {
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY, 0600)
+		if err != nil {
+			return p, nativeIsolationRefusal("native_isolation_usage_file", err)
+		}
+		f.Close()
+		canonical, err := nativeCanonical(path)
+		if err != nil {
+			return p, nativeIsolationRefusal("native_isolation_usage_file", err)
 		}
 		p.Write = append(p.Write, canonical)
 	}
@@ -249,23 +251,23 @@ func (w Worker) nativeLinuxPolicy(cmd *exec.Cmd, spool, work string, env map[str
 	}
 	executable, err := os.Executable()
 	if err != nil {
-		return p, err
+		return p, nativeIsolationRefusal("native_isolation_launcher", err)
 	}
 	p.Read = append(p.Read, executable)
 	for _, port := range ports {
 		n, err := strconv.ParseUint(port, 10, 16)
 		if err != nil || n == 0 {
-			return p, errors.New("invalid native sidecar port")
+			return p, nativeIsolationRefusal("native_isolation_port_invalid", err)
 		}
 		p.Ports = append(p.Ports, uint16(n))
 	}
 	for _, port := range w.nativeControlPorts() {
 		n, err := strconv.ParseUint(port, 10, 16)
 		if err != nil || n == 0 {
-			return p, errors.New("native worker control port is invalid")
+			return p, nativeIsolationRefusal("native_isolation_control_port_invalid", err)
 		}
 		if slices.Contains(p.Ports, uint16(n)) {
-			return p, errors.New("native sidecar port conflicts with worker control port")
+			return p, nativeIsolationRefusal("native_isolation_control_port_conflict", nil)
 		}
 	}
 	if err := w.validateNativeReadGrants(p.Read, spool); err != nil {
@@ -346,13 +348,13 @@ func (w Worker) nativeGPUDevices(env map[string]string) ([]string, error) {
 		}
 	}
 	if pci == "" {
-		return nil, errors.New("native_isolation_gpu_mapping_unavailable: selected device has no verified PCI mapping")
+		return nil, nativeIsolationRefusal("native_isolation_gpu_pci_mapping", nil)
 	}
 	pci = normalizePCIAddress(pci)
 	if nodes := backendFor(w.Machine.GPU).nativeNodes; nodes != nil {
 		return nodes(pci, acceleratorNodeProbe{readFile: os.ReadFile, glob: filepath.Glob, evalSymlinks: filepath.EvalSymlinks})
 	}
-	return nil, errors.New("native_isolation_gpu_mapping_unavailable: selected device node not found")
+	return nil, nativeIsolationRefusal("native_isolation_gpu_node_missing", nil)
 }
 
 func nativePolicyArgs(p nativeLinuxPolicy, payload []string) ([]string, error) {
@@ -372,11 +374,11 @@ func nativePolicyArgs(p nativeLinuxPolicy, payload []string) ([]string, error) {
 func nativePolicyFileArgs(p nativeLinuxPolicy, payload []string, work string) ([]string, error) {
 	executable, err := os.Executable()
 	if err != nil {
-		return nil, err
+		return nil, nativeIsolationRefusal("native_isolation_launcher", err)
 	}
 	data, err := json.Marshal(p)
 	if err != nil {
-		return nil, err
+		return nil, nativeIsolationRefusal("native_isolation_policy", err)
 	}
 	path, digest, err := writeNativeLaunchFile(work, data)
 	if err != nil {
@@ -395,7 +397,7 @@ func nativeWrapPayload(cmd *exec.Cmd, wrapper []string) error {
 
 func nativeWrapPayloadCheck(cmd *exec.Cmd) error {
 	if len(cmd.Args) < 5 || cmd.Args[1] != "-c" || !(strings.HasPrefix(cmd.Args[3], "myce-member-") || strings.HasPrefix(cmd.Args[3], "myce-supervisor-")) {
-		return errors.New("native isolation requires the worker-owned exec gate")
+		return nativeIsolationRefusal("native_isolation_exec_gate", nil)
 	}
 	return nil
 }
@@ -457,7 +459,7 @@ func (w Worker) isolateNativeCommand(cmd *exec.Cmd, spool, work string, env map[
 	}
 	p.Namespace = s.mode == "namespace"
 	if p.Ephemeral && !p.Namespace {
-		return errors.New("ephemeral worker data requires PID/mount namespaces")
+		return nativeIsolationRefusal("native_isolation_ephemeral_namespace", nil)
 	}
 	if !p.Namespace && len(p.Ports) > 0 {
 		log.Printf("native isolation: mode=landlock network=partial reserved_tcp_ports=%d", len(p.Ports))

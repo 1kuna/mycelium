@@ -44,7 +44,7 @@ func (w Worker) isolateNativeCommand(cmd *exec.Cmd, spool, work string, env map[
 	}
 	home, err := os.UserHomeDir()
 	if err != nil {
-		return err
+		return nativeIsolationRefusal("native_isolation_home", err)
 	}
 	read := []string{work, canonical(env["MYCE_CHECKPOINT_DIR"])}
 	write := slices.Clone(read)
@@ -157,7 +157,7 @@ func (w Worker) isolateNativeCommand(cmd *exec.Cmd, spool, work string, env map[
 		}
 		mounts, err := nativeNonLocalMounts()
 		if err != nil {
-			return fmt.Errorf("native_isolation_unavailable: list mounts for isolation: ci: %w", err)
+			return nativeIsolationRefusal("native_isolation_mount_table", err)
 		}
 		hidden = append(hidden, mounts...)
 		for _, path := range hidden {
@@ -225,7 +225,7 @@ func (w Worker) isolateNativeCommand(cmd *exec.Cmd, spool, work string, env map[
 	}
 	for _, port := range w.nativeControlPorts() {
 		if slices.Contains(ports, port) {
-			return fmt.Errorf("native sidecar port conflicts with queue control port")
+			return nativeIsolationRefusal("native_isolation_control_port_conflict", nil)
 		}
 		// A port-wide deny also covers DNS changes and alternative queue IPs.
 		// This intentionally withholds unrelated services on the same port.

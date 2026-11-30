@@ -2,14 +2,11 @@
 
 package myce
 
-import (
-	"errors"
-	"os/exec"
-)
+import "os/exec"
 
 // Private paths and an environment allowlist cannot replace kernel isolation.
 func (w Worker) isolateNativeCommand(cmd *exec.Cmd, spool, work string, env map[string]string, ports []string, network bool) error {
-	return errors.New("native_isolation_unavailable: this platform has no qualified confinement mechanism")
+	return nativeIsolationRefusal("native_isolation_unavailable", nil)
 }
 
 func (w Worker) nativeIsolationCapabilities() []string {

@@ -1545,6 +1545,10 @@ func (q *Queue) retry(j *Job, why string) {
 
 // Admission refusal and planned stops do not spend infrastructure retry budgets.
 func (q *Queue) requeue(j *Job, why string, chargeInfrastructure bool) {
+	q.requeueWithPause(j, why, chargeInfrastructure, nil)
+}
+
+func (q *Queue) requeueWithPause(j *Job, why string, chargeInfrastructure bool, pause *JobPause) {
 	q.touchJob(j.ID)
 	if j.YieldPause != nil && !j.ReleaseConfirmed && !cancelled(j) {
 		// Planned stop expiry and missing heartbeats cannot surrender custody.
@@ -1656,6 +1660,8 @@ func (q *Queue) requeue(j *Job, why string, chargeInfrastructure bool) {
 	if pending := j.YieldPause; pending != nil {
 		j.YieldPause = nil
 		q.pauseJob(j, pending.Pause)
+	} else if pause != nil {
+		q.pauseJob(j, *pause)
 	}
 	j.CheckpointInputExpiries = q.checkpointInputExpiries(j.Spec)
 }
@@ -2439,6 +2445,11 @@ func (q *Queue) complete(r Result, filesVerified bool, checkFailure NativeCheckF
 		if checkFailure.JobID != "" {
 			j.NativeCheckFailures = []NativeCheckFailure{checkFailure}
 		}
+	} else if !oomFailure && confirmedNativeIsolationRefusal(j, r) {
+		// A worker setup refusal needs repair. Hold the exact released job
+		// before dispatch can offer it again, preserving its checkpoint and key.
+		reason := j.ExecutionCause.String()
+		q.requeueWithPause(j, reason, false, &JobPause{Reason: reason})
 	} else if !r.Success && !oomFailure && j.StartedAt == nil && j.ExecutionCause != nil && (j.ExecutionCause.Operation == "launch" && j.ExecutionCause.Class == launchRefused || r.Interrupted && j.ExecutionCause.Operation == "input_staging") {
 		q.noteInventoryRefusal(j)
 		// A prelaunch refusal or staging interruption is not a lost execution,
