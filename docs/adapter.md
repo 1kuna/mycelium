@@ -729,7 +729,7 @@ rechecks capacity; preflight makes no reservation. HTTP 507 `file_store_capacity
 names the store and needed/free/shortfall bytes with a recovery action. The saved
 receipt retains this typed refusal and the CLI exits 75 for retry. `myce status`
 reports queue file-store used, free and reclaimable bytes. See
-[operations](reference/file-store.md#stored-job-file-retention).
+[operations](operations.md#project-policy).
 
 Before any upload or submission, `.mycelium/receipts/` contains a synced, private
 receipt with frozen source/input hashes, argv and submission key. Gitignore this
@@ -833,7 +833,7 @@ Extension `add`, `check`, `list` and `setup` accept the same authority flags;
 `add` and non-static `check` resolve installed authority when contacting the queue.
 Local listing, setup, `add --local` and `check --static` need no credentials.
 Operator host maintenance (`myce host drain|disable|resume|status|budget|placement`, see
-[operations](reference/queue-maintenance.md#queue-maintenance)) uses the same installed authority.
+[operations](operations.md#day-to-day-controls)) uses the same installed authority.
 
 ```sh
 myce status
@@ -1104,7 +1104,7 @@ check and matching native baseline, the version stays not qualified. No implicit
 shell, background service or dependencies in the description format. Explicit
 `[sh, script.sh]` is fine. Include only regular files, no symlinks. Total folder
 contents fit the host's measured memory allowance; see
-[request budgets](request-budgets.md). Execute scripts through their interpreter; file
+request budgets. Execute scripts through their interpreter; file
 execute permissions are not part of the frozen content identity.
 Mycelium sets `PYTHONDONTWRITEBYTECODE=1` for extension setup, checks and jobs
 to keep ordinary Python imports from writing `__pycache__`/`.pyc` files into

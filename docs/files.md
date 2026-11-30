@@ -161,7 +161,7 @@ is the last collector pass's count, which can still include absent digests.
 and imports with no recorded collection authority. Untracked imports and
 unidentified uploads have no project release command. Pending collection is
 queue-wide, and release receipts acknowledge custody expiry before physical
-collection. See [retention and early release](reference/file-store.md).
+collection. See [retention and early release](operations.md#file-store).
 
 Collection never deletes a blob in place. It moves the blob to a unique name
 under the store's `trash/` folder, checks custody again, and then deletes
@@ -911,7 +911,7 @@ A staging failure reports `resource_limit`, operation `shared_input_admission`,
 error `cache_space`, and `capacity` (`shared_input_cache`, `file_cache`, or `disk_free_floor`),
 with required/available/limit bytes. Inputs stage before source/plan blobs.
 Omitting `--file-cache-bytes` now sizes both separate cache ceilings automatically
-from disk headroom; see [cache policy](reference/worker-caches.md#file-and-shared-input-cache-capacity).
+from disk headroom; see cache policy.
 An explicit saved positive limit still wins. Split work whose simultaneous inputs
 exceed all eligible cache capacities; re-uploading identical bytes cannot help.
 
@@ -955,7 +955,7 @@ deletes intent, custody ledgers, wait/error facts or keyed replay answers.
 Unsettled input claims protect exact bytes across upload, HEAD and submission
 requests. Lifecycle locks and dependency revisions fence collection. Grace
 uses recent measurements of claim-to-submit delay from first settlements.
-See [publication grace](reference/file-store.md#stored-job-file-retention)
+See [publication grace](operations.md#project-policy)
 for the measurement window and upgrade behavior.
 Open work, checkpoints, catalogs, recovered results without a deadline and retained
 replay bundles keep their references.
@@ -964,8 +964,8 @@ Automatic mode does not sweep orphan/interrupted uploads, unknown imports or
 unclaimed attempt directories. Positive authored retention applies to positively
 identified disposable uploads/bundles after active claims/references are gone.
 Collection releases control between objects and yields under measured contention.
-Pressure never authorizes deleting unique data. See [adaptive retention](retention.md)
-for every replacement and [owner release](reference/file-store.md#project-owner-early-file-release-465).
+Pressure never authorizes deleting unique data. See adaptive retention
+for every replacement and [owner release](operations.md#file-store).
 
 If assignment recipe or bundle bytes become unreadable after a check-in commits,
 the queue sends an exact stop and retains attempt custody until release is
@@ -1057,7 +1057,7 @@ authenticated worker existence evidence; repeat after worker heartbeats.
 `pending` or `unverified` remains unknown. `present` does not verify bytes,
 and `missing` flags a wrong checkpoint-root-relative path before submission.
 Samples expire with their worker session freshness fence
-([request budgets](request-budgets.md)); upgraded workers are required. A path relative to the NAS mount can therefore
+(request budgets); upgraded workers are required. A path relative to the NAS mount can therefore
 resolve successfully and still be missing beneath `--checkpoint-root`. Import
 such a file with profile `local:` or `myce file put`, then omit `nas` and use its
 verified hash and size. This needs no worker root change or cache clearing.
@@ -1261,7 +1261,7 @@ models:                                    # optional
 
 Custom restrictions and limits can be set with `myce policy get --yaml`, then
 `myce policy set FILE --if-revision N`. They are deployment settings stored in
-the queue database. See [deployment policy](reference/queue-maintenance.md#change-live-project-policy)
+the queue database. See [deployment policy](operations.md#project-policy)
 and [production eligibility](scheduling.md#owner-priority-policy) for the
 controls that affect placement.
 
@@ -1590,7 +1590,7 @@ Without notifications, live checkpoint progress is unknown (`-1`); Mycelium
 reads durable progress only at resume/stop/release/finalization events. This
 can delay portable scarce-host-yield eligibility until positive publication
 evidence exists. `local_first` keeps its existing local manifest/ack protocol.
-See [the access audit](reference/checkpoint-scanning.md) for the remaining sparse
+See the access audit for the remaining sparse
 host-level admission and mount probes.
 
 Increment the highest retained generation on every save, including after resume.
@@ -1664,7 +1664,7 @@ It retries existing OS automount access with backoff, holds only dependent work,
 and resumes after fresh successful probes. A missing mount that requires Linux
 operator privileges or macOS owner/Keychain approval is reported with a typed
 human-action code and an existing health wake; the worker never prompts for or
-stores credentials. See [worker mount recovery](reference/nas-mounts.md#worker-mount-recovery-linux-and-macos)
+stores credentials. See [worker mount recovery](operations.md#nas-mounts)
 for platform ownership, cold-start deadlines and stuck-request behavior.
 
 The worker heartbeat waits 750 ms for its checkpoint-root probe (rewrite, fsync
@@ -1721,7 +1721,7 @@ The unfinished versioned worker-local output path is preserved on [`park/storage
 New `storage_protocol`, `output_destination` and `output_retention` requests are
 rejected on main. Retained fields remain readable; historical custody remains
 protected from collection. Use ordinary accepted file-store outputs or async NAS
-publication above. See [operations](reference/file-store.md#parked-native-storage-integration-564)
+publication above. See [operations](operations.md#file-store)
 and [#504](https://github.com/1kuna/mycelium/issues/504) for future backend work.
 
 ### Client recovery ownership

@@ -3,11 +3,11 @@
 - [Install the queue](#install-and-upgrade)
 - [Add each other machine](#4-add-each-other-machine)
 - [Upgrade the fleet](#rolling-fleet-upgrades)
+- [Day-to-day controls](#day-to-day-controls)
 - [Recover](#recover)
 
 Run `myce` as the service's ordinary account. Keep the fleet credential
-private. Use installed authority for operator commands. For day-to-day
-controls, use the [operator reference](reference/README.md).
+private. Use installed authority for operator commands.
 
 ## Install and upgrade
 
@@ -23,7 +23,7 @@ controls, use the [operator reference](reference/README.md).
 ### Shared orchestration hosts
 
 A machine running agents or interactive tools can also be a worker. Measure its
-external-memory history and owner bursts, then use the [shared-host profile](reference/shared-and-polite-hosts.md#shared-interactive-hosts)
+external-memory history and owner bursts, then use the [shared-host profile](#shared-interactive-hosts)
 with positive CPU/RAM allowances. Keep ordinary fitting machines first; permit
 light native CPU work inside the shared host's limits. Do not clear an existing
 drain to make a setup appear ready. Hard CPU shares and pressure yielding require
@@ -98,7 +98,7 @@ Install a worker on the hub with it, so the hub also runs jobs.
 ```
 
 The new worker finds the hub on the local network by itself. If it can't (for
-example, across subnets), see [address and network behavior](reference/onboarding.md#address-and-network-behavior).
+example, across subnets), see [network and discovery](#network-and-discovery).
 
 ### 4. Add each other machine
 
@@ -162,7 +162,8 @@ explicit upgrade through the normal installer. See [jobs](jobs.md) for submit YA
 
 List each machine, its hardware and its state from `myce status`, plus the
 output of the test jobs. Say where the credential file lives, but not its
-contents. Mention anything you skipped or had to change. Point them to the [operator reference](reference/README.md) for upkeep.
+contents. Mention anything you skipped or had to change. Point them to
+[day-to-day controls](#day-to-day-controls) for upkeep.
 
 ## Publish and approve an onboarding release
 
@@ -296,7 +297,7 @@ recheck. For an edited, unmanaged, newer or symlinked copy, inspect
 - [Worker restart and queue reconnect](#foreground-and-service-control)
 - [Missing worker runtime proof](#recover-a-worker-missing-fleet-runtime-proof)
 - [Queue backup, restore and relocation](#queue-backup-restore-and-relocation)
-- [Shared queue cutover and rollback](design-queue-beyond-one-host.md#shared-queue-cutover-and-rollback)
+- [Shared queue cutover and rollback](#shared-queue-cutover-and-rollback)
 - [Attempt cleanup custody](#native-cleanup-custody)
 
 ## Foreground and service control
@@ -426,7 +427,7 @@ and permissions; generate native service metadata rather than copying units.
    created by this operation so unrelated drains/disables remain authoritative.
 2. A pre-copy of large immutable payloads with rsync can reduce downtime. An
    online filesystem copy of the DB is not a SQLite-consistent backup. Python's
-   backup sleep argument is not a bandwidth limit; see [I/O controls](reference/queue-io.md#standard-systemd-policy).
+   backup sleep argument is not a bandwidth limit.
 3. Record config/root hashes and authenticated history, policy/revision, curve
    and authority baselines. Stop and disable the source queue service; verify its
    process and listeners are gone and it cannot auto-restart. Never serve two
@@ -530,17 +531,181 @@ worker and require fresh queue maintenance status confirming release before
 rerunning the normal upgrade. Preserve existing drain/disable ownership throughout.
 No manual spool or database edits are needed.
 
+<a id="shared-queue-cutover-and-rollback"></a>
+
+## Shared queue cutover and rollback
+
+The single SQLite queue stays authoritative until stage 3 of the
+[shared-queue design](design-queue-beyond-one-host.md). Follow its
+[cutover and rollback procedure](design-queue-beyond-one-host.md#shared-queue-cutover-and-rollback);
+`myce queue --shared-authority DSN` starts a member of that authority.
+
 ## Other recovery procedures
 
-- **NAS mount lost or slow:** [worker mount recovery](reference/nas-mounts.md#worker-mount-recovery-linux-and-macos);
-  Linux boot ordering and `mount-start-limit-hit`: [CIFS boot recovery](reference/nas-mounts.md#linux-cifs-boot-recovery).
-- **Accelerator quarantined after driver faults:** inspect and clear with
-  `myce device clear-quarantine` per [driver fault quarantine](reference/accelerator-quarantine.md).
-- **Completion notifications stopped or a legacy observer is stuck:**
-  [completion observer recovery](reference/completion-observer.md).
+- **NAS mount lost or slow:** see [NAS mounts](#nas-mounts).
+- **Accelerator quarantined after driver faults:** a Linux worker reads the
+  kernel journal (`journalctl -k`, or `/dev/kmsg`) as its own account and
+  quarantines a card on an xe, i915 or NVIDIA Xid fault matched to its PCI
+  address. Faults within a second of a job stopping count as teardown; three
+  teardown incidents on one card within an hour also quarantine it. Status shows
+  `device_fault_*` health, or `fault_monitor_error` when the journal is
+  unreadable (add the account to `systemd-journal`). After the driver or card is
+  repaired, clear it on that host with
+  `myce device clear-quarantine --state-dir WORKER_STATE --device ID`.
+- **Completion notifications stopped:** run `myce wait --observer-status`. A
+  stuck observer restarts on the next keyed `myce wait` or `myce run`.
 - **Fleet upgrade stopped:** [failure codes and repairs](reference/fleet-upgrades.md#failure-codes-and-repairs),
   then [rerun](#rolling-fleet-upgrades).
-- **Queue check-ins slow under disk load:** [queue disk I/O](reference/queue-io.md).
-- **Shared host under owner pressure:** [pressure response](reference/shared-and-polite-hosts.md#pressure-response).
-- **File store full:** [file store reference](reference/file-store.md), including
-  [early file release](reference/file-store.md#project-owner-early-file-release-465).
+- **Queue check-ins slow under disk load:** keep the queue database on its own
+  local disk. On Linux, `myce install queue|worker --io-weight N` sets
+  `IOWeight` on the service (it needs a cgroup-v2 I/O controller with BFQ or
+  io.cost). To cap detached job writes, set
+  `IOWriteBandwidthMax` on the worker's jobs slice with
+  `systemctl --user set-property --runtime`.
+- **Shared host under owner pressure:** expected; see
+  [shared interactive hosts](#shared-interactive-hosts).
+- **File store full:** see [file store](#file-store).
+- **Profile a slow queue:** start it with `--debug-listen 127.0.0.1:7332`
+  (loopback only, off by default, unauthenticated) and fetch
+  `/debug/pprof/profile` or `/debug/pprof/heap` through an SSH tunnel. Keep
+  profiles private.
+
+## Day-to-day controls
+
+Every command takes installed authority, or `--config QUEUE_CONFIG` on the
+queue host. Status shows the result of each.
+
+### Hosts and devices
+
+```sh
+myce host status HOST [--wait]
+myce host drain HOST [--wait] [--timeout 30s]     # finish running work, take no more
+myce host disable HOST [--stop] [--wait]          # take no more; --stop requeues running work
+myce host resume HOST                             # undo drain or disable
+myce host budget HOST --cpu-budget-cores N --memory-budget-gb GIB   # --dry-run to preview
+myce host placement HOST --last-resort=true|false # use only when nothing else fits
+myce host role HOST --role node|services|interactive
+myce host device disable HOST DEVICE --reason TEXT
+myce host device enable HOST DEVICE
+```
+
+Resume only maintenance you created. Change a budget while the host is
+drained.
+
+### Exclusions and reservations
+
+`myce exclude add SELECTOR --reason TEXT` keeps new work off matching
+components; `exclude list` and `exclude remove SELECTOR` manage them. A selector
+is `host=NAME`, `host=NAME;devices=0,1`, `host=NAME;kind=gpu`, `platform=xpu`
+or `kind=gpu`.
+
+To give a validation job exclusive use of a host or devices:
+
+```sh
+myce reserve add 'host=NAME;devices=0' --job JOB_ID --owner OWNER --reason TEXT --max-lifetime 2h
+myce reserve add 'host=NAME' --whole-host --job JOB_ID --owner OWNER --reason TEXT
+myce reserve list [--id ID]
+myce reserve release ID --if-revision N --reason TEXT
+```
+
+### Project policy
+
+Project weights, file retention, file-store quotas and production holds live
+in the queue's live policy:
+
+```sh
+myce policy get --yaml --config QUEUE_CONFIG > policy.yaml
+# edit, then use the exported revision
+myce policy set policy.yaml --if-revision N --config QUEUE_CONFIG
+```
+
+```yaml
+projects:
+  example:
+    weight: 1
+    file_retention: 72h                    # finished jobs release files after 3 days
+    max_retained_file_bytes: 21474836480   # 20 GiB held at once
+    max_added_file_bytes_24h: 2147483648   # 2 GiB added per rolling 24 h
+```
+
+To correct a queued job's host RAM charge:
+`myce job resize --project NAME --host-memory-gb GIB --by WHO --reason TEXT JOB_ID...`.
+
+### File store
+
+The queue's file store defaults to 100 GiB. Change its size, and protect part
+of it for production work, with byte counts:
+
+```sh
+myce install queue --config QUEUE_CONFIG --file-store-bytes 214748364800 \
+  --file-store-production-reserve 17179869184 --dry-run   # then without --dry-run
+```
+
+A project owner can release finished jobs' files early. The plan is read-only;
+apply is irreversible for exactly the planned jobs:
+
+```sh
+myce file release plan --project NAME JOB_ID... > release-plan.json
+myce file release apply --accept-expiry release-plan.json
+```
+
+On a worker, `myce worker env prune` lists unused cached environments and
+`--apply` removes them.
+
+### Shared interactive hosts
+
+A machine people also use can lend spare capacity. Read its external-memory
+history in [status](status.md), measure the extra RAM a representative owner
+burst needs (there is no default; leave the host drained until you have it),
+then:
+
+```sh
+myce host drain HOST --wait
+myce host budget HOST --cpu-budget-cores LIGHT_CORES --memory-budget-gb ALLOWANCE_GIB
+myce host profile HOST --shared=true --interactive-reserve-gb BURST_GIB
+myce host resume HOST
+```
+
+The profile makes the host last-resort. When the owner's memory or CPU
+pressure rises, the queue stops new work there and moves running jobs, which
+resume elsewhere and return after a quiet period. Missing pressure samples
+withhold new work; status `shared_host_reason` says why. `--shared=false`
+removes the profile.
+
+### Network and discovery
+
+Workers find the queue by mDNS (`_mycelium._tcp.local.`, UDP 5353) and
+authenticate it by the certificate pin in their invitation; the advertisement
+carries no names or token. On Linux, discovery uses a running Avahi daemon's
+tools; macOS uses `dns-sd`. Where multicast is blocked (other subnets, guest
+networks, WSL2 NAT), pass a reachable HTTPS origin with
+`myce invite --queue HTTPS_ORIGIN` or `myce join --queue HTTPS_ORIGIN`, and
+start the queue with a fixed `--discovery-listen ADDRESS:PORT` so the saved
+address survives restarts. Workers save the last working address. On macOS, a
+launch agent may need Mycelium allowed under System Settings > Privacy &
+Security > Local Network; the worker log says so, and rerunning the install
+waits again. Don't disable firewalls to fix discovery.
+
+### NAS mounts
+
+The OS owns NAS mounts; Mycelium only probes them and holds work that needs a
+missing mount. When a mount comes back, held work starts without restarting
+anything.
+
+- **Linux CIFS:** mount with `_netdev,nofail,x-systemd.automount,x-systemd.mount-timeout=30s`
+  and keep `soft`. Add [deploy/checkpoint-mount-start-limit.conf](../deploy/checkpoint-mount-start-limit.conf)
+  as a drop-in on the **mount** unit (`systemctl edit MOUNT.mount`) so repeated
+  failures can't leave the automount in `mount-start-limit-hit`. If one is
+  already failed, `systemctl reset-failed` the mount and automount units and
+  start the automount; don't restart the worker or queue.
+- **macOS SMB:** install the [remount helper](../deploy/macos-nas-remount.md).
+
+Keep job writes on local disk and let declared outputs and checkpoints reach
+the NAS asynchronously ([files](files.md)).
+
+### Optional host additions
+
+- [Read-only GPU telemetry broker](../deploy/gpu-telemetry/README.md) for
+  Intel GPU memory readings that need root.
+- [xe preemption timeout](../deploy/xe-preempt-timeout/README.md).
+- A local model acquisition root: `myce install worker --config CONFIG --model-root DIR`.

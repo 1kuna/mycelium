@@ -193,7 +193,7 @@ No real GPU/model validation is implied by laptop tests.
 Qualify native runtime memory with representative model loads and concurrent
 requests in an authorized maintenance window. Retain worker telemetry and
 attempt memory facts, including shared-RAM topology and runtime overhead;
-model-file sizes alone do not qualify capacity. See [model memory evidence](reference/models.md#general-model-servers-and-joint-measurement).
+model-file sizes alone do not qualify capacity. See model memory evidence.
 
 For a LAN worker, bind its authenticated model proxy to an address reachable
 by the queue and advertise that exact URL:
@@ -243,7 +243,7 @@ CUDA memory fields are unsupported (`[N/A]` on GB10 systems). Metal uses macOS
 reflected in those readings. The queue deducts loading reservations until they
 appear in the measurement. A discrete XPU card uses its driver's allocatable
 memory, with the owner reserve deducted. The installed owner reserve can be
-adjusted through [host operations](reference/host-capacity.md#host-ram-admission-and-ceilings).
+adjusted through host operations.
 Live probe failures block new work and appear in status.
 Workers recheck before every command or
 model load. Each worker runs at most one batch, alongside models that fit.
@@ -379,7 +379,7 @@ Catalog `device` restricts placement to workers advertising that selector.
 One machine worker uses the physical `--host-id` (default OS hostname).
 Optional catalog `host_memory_gb` and batch `needs.host_memory_gb` reserve RAM
 from that shared host allowance, rather than independently per card. See
-[host admission](reference/host-capacity.md#host-ram-admission-and-ceilings) for the unified-memory rule.
+host admission for the unified-memory rule.
 No second worker/controller may own that card. XPU identity is PCI BDF
 or Level Zero UUID; the worker and every member force
 `ZE_ENABLE_PCI_ID_DEVICE_ORDER=1`. Verify ordinal-to-identity mapping at worker
