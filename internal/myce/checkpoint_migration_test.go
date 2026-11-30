@@ -54,7 +54,6 @@ func TestCheckpointMigrationResumesBothLegacyLayouts(t *testing.T) {
 			}
 			spec.Run.Env = map[string]string{"PYTHONPATH": module, "PYTHONDONTWRITEBYTECODE": "1"}
 			spec.Run.Command = []string{python, "-c", `
-import os
 import time
 from pathlib import Path
 from mycelium import Checkpoint, StopSignal
@@ -114,15 +113,17 @@ else:
 			}
 			finished, err := client.Wait(ctx, receipt.ID)
 			if err != nil || finished.State != "succeeded" {
-				t.Fatalf("resumed execution = %+v (%v)", finished, err)
+				stored := storedTestJob(t, dev.Queue, receipt.ID)
+				for _, mirror := range stored.CheckpointMirrors {
+					t.Logf("generation %d: mirror %s (%s)", mirror.Checkpoint.Generation, mirror.Delivery.State, mirror.Delivery.Cause)
+				}
+				t.Fatalf("resumed execution is %s on attempt %d: %v", stored.State, stored.Attempt, err)
 			}
-			if err := client.Call(ctx, http.MethodGet, path, nil, finished); err != nil {
-				t.Fatal(err)
+			stored := storedTestJob(t, dev.Queue, receipt.ID)
+			if !stored.Spec.localFiles() || stored.LegacyCheckpointLayout != policy || stored.ResumeFiles == nil || stored.Attempt <= paused.Attempt {
+				t.Fatalf("no migrated attempt: policy %q, layout %q, resume %v, attempt %d", stored.Spec.CheckpointPolicy, stored.LegacyCheckpointLayout, stored.ResumeFiles, stored.Attempt)
 			}
-			if !finished.Spec.localFiles() || finished.LegacyCheckpointLayout != policy || finished.ResumeFiles == nil || finished.Attempt <= paused.Attempt {
-				t.Fatalf("no migrated attempt: policy %q, layout %q, resume %v, attempt %d", finished.Spec.CheckpointPolicy, finished.LegacyCheckpointLayout, finished.ResumeFiles, finished.Attempt)
-			}
-			if accepted := bestFileCheckpoint(finished); accepted == nil || accepted.Generation <= finished.ResumeFiles.Generation {
+			if accepted := bestFileCheckpoint(&stored); accepted == nil || accepted.Generation <= stored.ResumeFiles.Generation {
 				t.Fatal("continued progress did not reach the verified store")
 			}
 			dest := filepath.Join(root, "accepted")

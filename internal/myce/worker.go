@@ -800,7 +800,8 @@ func (w Worker) startContext(ctx context.Context, s *workerStore, j Job) (starte
 		}
 		// A still-running copy is preparation, not evidence of a failed NAS.
 		// The independent root probe fences actual storage stalls.
-		s.checkpointUnavailable = err != nil && !errors.Is(err, errCheckpointIOPending) && !errors.Is(err, context.Canceled)
+		s.checkpointUnavailable = err != nil && !errors.Is(err, errCheckpointIOPending) &&
+			!errors.Is(err, errCheckpointMirrorPending) && !errors.Is(err, context.Canceled)
 		if err != nil {
 			return nil, fmt.Errorf("%w: %v", errWorkerCheckpoint, err)
 		}
