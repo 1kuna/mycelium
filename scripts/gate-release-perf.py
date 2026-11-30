@@ -186,12 +186,15 @@ def compare(deployed, candidate, report):
         metric(f"check-in {name} (ms)", old, new, 1e6, max(old * 1.5, old + 10_000_000))
 
     old, new = deployed["jobs"], candidate["jobs"]
+    paused = deployed.get("paused", {}) | candidate.get("paused", {})
     print("waiting job                          deployed -> candidate", file=report)
     for job in sorted(old.keys() | new.keys()):
         before, after = old.get(job), new.get(job)
         label = ""
         if before is None or after is None:
             label = " SNAPSHOT DIFFERENCE"
+        elif paused.get(job) and after:
+            label = " REGRESSION (paused job offered)"
         elif before and not after:
             label = " REGRESSION"
         elif before and after and before != after:

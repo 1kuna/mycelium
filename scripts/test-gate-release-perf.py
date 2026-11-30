@@ -57,6 +57,14 @@ class ReplayGate(unittest.TestCase):
                 self.assertEqual(passed, expected)
                 self.assertIn(label, output)
 
+    def test_offering_paused_work_is_a_regression(self):
+        old = report(14)
+        old["paused"] = {"job-2": True}
+        new = report(14, jobs={"job-1": "worker-a", "job-2": "worker-b"})
+        passed, output = self.verdict(old, new)
+        self.assertFalse(passed)
+        self.assertIn("REGRESSION (paused job offered)", output)
+
     def test_input_refuses_active_checkout_and_open_databases(self):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d).resolve()
