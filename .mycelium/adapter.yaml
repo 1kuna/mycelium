@@ -5,6 +5,9 @@ entries:
             keep_on_failure:
                 - gate-failures.txt
                 - upgrade-compat-failure.log
+            memory_limit_gb: 6
+            requirement_reasons:
+                min_host_memory_gb: The capped native main process requires a matching reservation.
         checks:
             result:
                 - grep
@@ -20,6 +23,7 @@ entries:
         needs:
             cpu_cores: 2
             memory_gb: 6
+            min_host_memory_gb: 6
             network: true
             platform: cpu
         outputs:
@@ -28,8 +32,10 @@ entries:
             command:
                 - bash
                 - scripts/gate-profile.sh
+                - full-linux-cgroup
             env:
                 GOMAXPROCS: "2"
+            memory_gb: 6
         targets:
             - arch: amd64
               os: linux
