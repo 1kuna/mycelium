@@ -90,7 +90,7 @@ func (q *Queue) expiryBlocked(id string, j *Job, now time.Time) bool {
 		j.Spec.ExtensionCheck != nil || // Native qualification reads the accepted check job.
 		hasJobFiles(j) && (!j.FilesExpired || j.FileReclamation == nil) ||
 		!q.records.logs.scheduled[id].IsZero() ||
-		q.records.checkpointExpiry[id].path != "" || q.records.checkpointUndated[id] ||
+		q.retainsLegacyCheckpoint(j) ||
 		q.records.dependents[id] > 0
 }
 

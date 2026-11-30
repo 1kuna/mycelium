@@ -200,20 +200,11 @@ free a scarce host.
 
 ### Checkpoint ownership
 
-Checkpoints are progress, not results: they are kept 72 hours after the job
-ends (`myce queue --checkpoint-expiry-grace`), then moved to the checkpoint
-root's purge folder. Use the checkpoint paths only for job progress. Keep other
-data in your project's own storage; for project data that belongs under the
+Use checkpoint paths for job progress. The file store keeps finished checkpoint
+files for 72 hours by default. Workers leave shared checkpoint mirror folders
+in place. Keep project data in its own storage. For project data under the
 shared checkpoint root, have the storage owner provision `projects/PROJECT/`
-with a retention period first.
-
-## Shared checkpoint purge
-
-With NAS checkpoints, workers move expired job folders into
-`.myce-expired-checkpoints` under the checkpoint root. The storage operator
-schedules a purge of that folder's children on the NAS itself (deleting over
-SMB fills the recycle bin) and checks it reclaims space. A growing
-`checkpoint_expiry.waiting` in status means handoffs are stuck.
+with a retention period.
 
 ## Transfer behavior
 

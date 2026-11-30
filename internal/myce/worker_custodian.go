@@ -701,7 +701,6 @@ func (w Worker) runCustodian(stop context.Context, probeDescendants func() (func
 		timing.advance(entered)
 		timing.value.CurrentPhase = launchCustodianInit
 	}
-	w.checkpointExpiry = newWorkerCheckpointExpiry()
 	w.checkNativeSeqpacketStartup()
 	if w.memoryCeilings != nil {
 		w.memoryCeilings.accountingRoots = append(append([]string{}, req.AccountingRoots...), filepath.Dir(w.memoryCeilings.root))
