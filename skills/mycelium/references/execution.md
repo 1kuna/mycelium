@@ -1,148 +1,70 @@
 # Execution features
 
-Detail for opt-in execution features named in [the guide](../SKILL.md):
-checkpoints, warm pieces, accelerator card sharing, extension checks,
-ephemeral worker data and catalog model serving. For inputs, environments and
-isolation, see [submit](submit.md).
+Opt-in features named in [the guide](../SKILL.md).
 
 ## Checkpoints
 
-Make a plain command resumable with
-`advanced: {resumable: true, checkpoint: local_files}`. Use Python
-`Checkpoint().load_files()` at startup to open the restored generation.
-Write a complete save inside `with checkpoint.save_files(expected_bytes=N) as path:`.
-Point your framework at that path for binary or multi-file state. For JSON state
-use `save(value)` and `load()`.
+`advanced: {resumable: true, checkpoint: local_files}` makes a command
+resumable. With the Python `Checkpoint` helper:
 
-Use `checkpoint.due()` at safe work boundaries and `StopSignal` to save and
-exit on TERM. Use `save(state, format="torch", expected_bytes=N)` and
-`load(format="torch")` for portable PyTorch state dictionaries.
-Close all saving children before leaving the save block. On a cooperative move, the
-worker transfers your final local save after the command exits. A lent Mac
-that reports impending sleep hands its work off at once from the last accepted
-generation. For work that cannot save, placement weighs each host's measured
-interruptions against the expected run length. Exit as soon
-as the local save returns. Mycelium retries a stalled transfer and resumes on
-a compatible worker from the newest accepted generation. Job `progress` counts
-durable generations. On a NAS-backed queue, a pending mirror leaves the previous
-generation as the resume point. A subsequent save waits for durable acceptance
-of the previous save. Keep the job and key through storage holds. See the [file checkpoint contract](https://github.com/1kuna/mycelium/blob/main/docs/files.md#local-file-checkpoint-generations).
+- `load()` / `save(value)` for JSON state; `save(state, format="torch",
+  expected_bytes=N)` / `load(format="torch")` for PyTorch state that can resume
+  on another platform; `with checkpoint.save_files(expected_bytes=N) as path:`
+  and `load_files()` for any files.
+- `checkpoint.due()` says when to save, from measured save time and how often
+  this machine is interrupted. `StopSignal` sets a flag on SIGTERM: save and
+  exit promptly. The worker uploads the final save after the command exits.
+- Close every child that writes into the save before leaving the block.
 
-During a worker NAS outage, compatible production, deadline, experiment and
-test jobs can still run. Workers transfer file generations through the queue.
-A `storage_root` hold names the
-unavailable role. During the outage, work that needs an unverified model
-source also waits with `storage_root` for the model role. Ephemeral staging
-uses the declared NAS source even when an ordinary shared-input cache holds a
-copy.
+Claim `resumable: true` only with a real restore. A checkpoint is kept 72
+hours after the job ends; it is not a result. A resume stays on the target
+(OS, architecture, platform) that wrote the newest save unless you declare
+tested `resume_compatibility` across targets. A non-resumable experiment may
+declare `preemptible: true` so it can restart elsewhere. When writing to a NAS
+yourself, write files in their final folder and publish a small manifest
+last; don't rename fresh folders over SMB.
 
 ## Fixed warm pieces
 
-Use `advanced: {warm_pieces: fixed}` with plain-command `pieces:`, or with
-an extension job's `fan_out.pieces` and a one-item `workload`, when one
-main process can load a model once and handle the items serially. Extension
-stages keep their variants, sidecars and qualification; put each item's
-stored inputs under `.myce-pieces/KEY/` and omit `max_concurrency`. A
-downstream stage gives each piece its own `after` (`{key, after: {job,
-piece, outputs: {LOCAL: OUTPUT}}}`, producers already submitted in the
-same project). `next()` then returns items as their inputs are accepted,
-each item receives only its mapped files, and an upstream failure fails
-only that item. With nothing ready, `next()` blocks for at most one
-measured model load, then the attempt requeues without penalty. Submit one
-parent per stage per group. Submit normally and keep the parent ID. Main
-opens the worker helper, loads the model, calls `next()` for the key, args
-and paths, writes the declared outputs for that item, and waits for
-`success()` or reports `failure()`. The worker supplies the attempt's helper
-descriptor to main. Main can delegate it to a descendant for serial use.
-Sidecars receive no descriptor, and job processes never receive the fleet
-token.
+`advanced: {warm_pieces: fixed}` with `pieces:` runs one main process that
+loads a model once and handles items in turn. Main loops on the worker
+helper's `next()`, writes that item's outputs and calls `success()` or
+`failure()`; when `next()` returns `None`, it exits. Unsettled items run again
+in the next attempt. Fetch results as `KEY/OUTPUT` with
+`myce result PARENT --out DIR`. See the
+[Python loop](https://github.com/1kuna/mycelium/blob/main/docs/jobs.md#fixed-warm-pieces).
 
-Inspect the parent's `fan_out.results` for accepted keys. Fetch them as
-`KEY/OUTPUT_NAME` with `myce result PARENT --out DIR`, including partial
-results. When `next()` returns `None`, main exits. This also happens at a
-planned stop, when the next attempt resumes at the first unsettled key.
-`success()` or `failure()` returns `False` when a stop or an unreachable
-queue left that item unsettled; it runs again later. `success()` also
-returns `False` when the queue rejected the outputs and recorded the item
-as failed; `next()` continues. `checkpoint()` returns `False` when a save
-was not published; keep working. Use repeatable item work and, for resumable
-submissions, publish complete file-store generations from the active item's
-checkpoint directory. A reported item failure settles the key and the loop
-continues. Plan the full attempt reservation for CPU or one device. See the
-[warm pieces contract and Python loop](https://github.com/1kuna/mycelium/blob/main/docs/jobs.md#fixed-warm-pieces).
+## Card sharing
 
-## Accelerator card sharing
-
-Measured single-card attempts may share an accelerator card. On discrete
-XPU, the queue learns a card charge from complete device peaks on clean runs
-of the same work family. An entry's family is its project, name, command,
-environment and shared inputs. Per-item arguments and inputs are left out
-unless the entry sets `memory_class: per_item`. Separately named jobs never merge,
-even with the same command, because they can read different data. Submit a
-batch of comparable runs as items of one entry, each with its own
-`submission_key` (`--key`), so the first clean run lets the rest share
-cards.
-One-shot extension jobs can share after a clean run of the same immutable
-staged inputs. For a variant with a matching `audio-seconds` work reference,
-declare decoded seconds in `workload.units` so new inputs can share inside
-the measured duration range. Other new inputs and mutable input paths
-reserve the whole card. A card wait can name the attempt that holds
-exclusive custody while measuring its card memory. Same-tier attempts can
-share when their charges fit the card and the host has room. Card admission
-checks live device free memory and reservations for current and unreleased
-attempts. If your workload requires a card to itself, set
-`advanced: {exclusive_device: true}`. Queues that predate this field reject
-it with `request_invalid`.
-
-A unified-memory GPU can run one attempt per work family when measured
-overlap lowers that family's throughput. Other families can use remaining
-room under the ordinary memory and tier rules. Keep queued peers on their
-existing job IDs. They can start when the device releases or another
-compatible device is available.
+Measured single-card jobs can share a card. The queue learns a card charge
+from clean runs of the same entry, so submit comparable runs as items of one
+entry with their own `--key`. Set `memory_class: per_item` when items differ
+in size, or `advanced: {exclusive_device: true}` when a job needs the card to
+itself.
 
 ## Extension checks
 
-For an explicit exact-digest runtime check, run
-`myce extension check --gpu PLATFORM --device DEVICE --digest SHA256 NAME@VERSION`
-on the target worker as its installation owner. Omit `--device` for CPU.
-From another host, submit the useful job with `extension: NAME@VERSION`,
-`extension_digest: SHA256` and the required placement. The queue qualifies
-the selected target before starting the job.
-
-Put generated files in `MYCE_EXTENSION_CACHE`. Supporting workers ignore
-runtime-added `*.pyc` and `__pycache__/` files in the installed library when
-checking qualification. Bundled files still determine the registered digest.
-
-If maintenance or a validation reservation interrupts an automatic check
-before the queue authorizes its main command, Mycelium retries the check after
-confirmed release and restored eligibility. Keep the waiting job and its
-submission key. Independent sidecar failures and failures after main
-authorization require investigation. An explicitly cancelled check requires a
-new explicit check. If `myce host status HOST` reports some unreadable local
-extension registrations, qualification can still proceed for other digests.
-Use the job's own status for its exact digest and hold. Use
-[native checks](https://github.com/1kuna/mycelium/blob/main/docs/adapter.md#probe-a-software-capability-instead-of-pinning-a-host)
-for capabilities that executable names alone cannot establish.
+`myce extension check --gpu PLATFORM --device N --digest SHA256 NAME@VERSION`
+runs an exact-digest check on the worker. From elsewhere, submit the useful
+job with `extension: NAME@VERSION` and `extension_digest`; the queue checks the
+target first. Put generated files in `MYCE_EXTENSION_CACHE`.
 
 ## Ephemeral worker data
 
-[Ephemeral worker data](https://github.com/1kuna/mycelium/blob/main/docs/files.md#ephemeral-worker-data)
-supports offline, non-resumable commands and extensions with declared outputs.
-Set `advanced: {worker_data: ephemeral}` and supply payload through managed
-inputs. Extension sidecars and dependency inputs use the same private attempt
-tree. A permitted worker must advertise `worker_data_ephemeral_v2`. macOS
-workers withhold it because the native boundary cannot prove custody of
-orphaned descendants. `job_worker_data_unsupported` reports missing host
-qualification or an unsupported job setting. Before claiming local removal,
-verify the exact attempt's `worker_data_cleanup.state: complete` and confirmed
-release in `myce status JOB_ID --history --json`.
+`advanced: {worker_data: ephemeral}` keeps an offline, non-resumable job's
+data in a private attempt folder removed after it ends (Linux workers only).
+Confirm `worker_data_cleanup.state: complete` in
+`myce status JOB_ID --history --json` before claiming removal.
 
-## Catalog model serving
+## Progress
 
-[Catalog model serving](https://github.com/1kuna/mycelium/blob/main/docs/services.md#calling-openai-models)
-loads on demand for `/v1` calls and unloads idle engines. `advanced.resident`
-returns `job_resident_retired`. Call `/v1` or declare a native sidecar.
-Stage verified catalog weights under the configured model root with the
-upstream client. The queue copies weights when a model loads. Set
-`idle_timeout` to control retention. Declared `model_snapshots` for your own
-jobs are in [submit: models](submit.md#models).
+Write stage progress to `MYCE_PROGRESS_FILE` (replace the file atomically, at
+least every 30 seconds):
+
+```json
+{"stage_index": 1, "stage_count": 2, "completed": 10, "total": 100, "unit": "records"}
+```
+
+Status shows it as `application_progress`, beside `runtime.elapsed_seconds`
+and `runtime.last_accepted_seconds` (how long this work took last time).
+Mycelium doesn't predict completion.

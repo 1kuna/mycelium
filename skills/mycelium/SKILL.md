@@ -32,9 +32,9 @@ myce run --entry report --out accepted
 ```
 
 - `myce init` writes `.mycelium/adapter.yaml` and picks up a `uv.lock` or
-  `pixi.lock`. The entry sends committed `HEAD`. Commit the adapter and
-  ignore `.mycelium/receipts/` and your output folder; other untracked
-  files refuse the run.
+  `pixi.lock`. The entry sends committed `HEAD`. Ignore
+  `.mycelium/receipts/` and your output folder; other untracked files refuse
+  the run.
 - Jobs write results as relative files in their directory and declare them
   as outputs. `--out DIR` waits, downloads each one and checks its size and
   SHA-256.
@@ -51,16 +51,11 @@ myce run --entry report --out accepted
 
 [Runnable examples](references/quickstart.md) go from one command to an
 entry and Python. [Submit](references/submit.md) covers environments, inputs,
-models, isolation, pieces, `myce submit FILE` and Python `client.submit(spec)`.
+models, isolation, pieces and `myce submit FILE`.
 
 ## 2. Run anywhere
 
-Mycelium uses any worker qualified for the workload. Pin only for unavoidable
-architecture or data residency. Set `advanced.requirement_reasons.host` (or
-`target`, `platform`, `device`) to `"architecture: EXPLANATION"` or
-`"data_residency: EXPLANATION"`. Other pins prefer a worker without fencing it.
-A `placement_blocked` notice in status, wait, or your observer names the setting
-to fix and gives a requeue command.
+A job runs on every machine its `needs`, environment and targets allow.
 
 - **CPU work:** omit `targets` and keep the default `cpu` platform.
 - **Accelerators:** accept every backend the code supports
@@ -77,10 +72,13 @@ myce spec check --resolve --entry NAME .mycelium/adapter.yaml
 ```
 
 Close every gap each prints. A job only one machine kind can run is a gap
-to fix, not a setting. Restrict placement only for a hard requirement, with
-its reason in `advanced.requirement_reasons`.
-[Make a job portable](references/portability.md) has the recipes, variants
-and report fields.
+to fix, not a setting. Host, device, target and platform selectors are
+preferences. Pin only for architecture or data residency, by setting
+`advanced.requirement_reasons.host` (or `device`, `target`, `platform`) to
+`"architecture: WHY"` or `"data_residency: WHY"`. A `placement_blocked`
+notice in status, wait or your wake names the setting to fix and a requeue
+command.
+[Make a job portable](references/portability.md) has the recipes.
 
 ## 3. Save progress
 
@@ -123,24 +121,17 @@ with StopSignal() as stop:
   and `checkpoint.load_files()`.
 
 The [run-anywhere example](https://github.com/1kuna/mycelium/tree/main/docs/examples/run-anywhere)
-is a resumable PyTorch job, with recipes for Lightning, Hugging Face Trainer
-and Accelerate. [Checkpoints](references/execution.md#checkpoints) has the
-contract.
-
-Use checkpoint paths only for job progress. Keep unrelated media, libraries,
-and run evidence in the project's own storage. If the data belongs under
-Mycelium's shared checkpoint root, have Storage Ops declare and provision
-`projects/PROJECT/` with a retention period before writing there. See
-[checkpoint ownership](https://github.com/1kuna/mycelium/blob/main/docs/files.md#checkpoint-ownership).
+is a resumable PyTorch job. [Checkpoints](references/execution.md#checkpoints)
+has the rest. Checkpoints hold job progress only, not results or caches.
 
 ## 4. Wait
 
 `myce run --entry NAME --wait` streams logs and returns the command's exit
 code. `myce wait JOB_A JOB_B` follows up to 256 jobs. Ctrl-C or `--timeout`
 stops watching; the jobs keep running. For long work, submit without
-waiting and arm one wake per batch with the [T3 binding](t3-binding.md)
-or the receipt's `wake:` line. [Wait and status](references/wait-and-status.md)
-covers observers, stalled queue calls and ETAs.
+waiting: in a T3 thread the job [wakes you](t3-binding.md) when it ends.
+[Waiting](references/waiting.md#wait) covers stalled calls, observers and
+progress.
 
 ## 5. Status and holds
 
@@ -148,16 +139,11 @@ covers observers, stalled queue calls and ETAs.
 with a reason and a next action. Read it once and follow
 `hold.target_limit.next` when present, otherwise `hold.next` or
 `finding.action`. `--json` gives every field; a missing field is unknown.
-Machine status under `memory_shadow` shows projected room. Its `lent`
-flag identifies a growth reserve used in that projection.
 
 - Keep the job and its key through every wait. A new submission only
   duplicates the work.
-- A `host_cooldown` gives the earliest timed retry after a host-local
-  interruption. Mycelium keeps the same job, tries compatible alternatives,
-  and prefers another host after repeated stops.
-- A `shared_host_pressure` hold clears with fresh recovery observations or
-  placement on another eligible host.
+- `host_cooldown` gives the earliest retry on a host after an interruption
+  there; the job tries other compatible hosts meanwhile.
 - Fix what's yours: your needs, inputs, lock or recipe. Send operator-owned
   holds to the host owner with the job ID, attempt and typed reason.
 - Run heavy work through the queue, not locally around a hold.
@@ -183,20 +169,20 @@ resize.
 
 ## Everything else
 
-- Unified-memory workers have one owner memory reserve. Use
-  `myce host install worker --reserve-host-memory-gb` to adjust it. The
-  per-device `--reserve-memory-gb` flag applies to discrete GPUs.
 - Classes, preemption and production leases:
   [waiting](references/waiting.md#classes-and-preemption).
-- Retry pins for exact accepted files:
-  [results](references/results.md#hold-files-for-a-retry).
-- Scoped credentials for a project service:
+- Retry pins: [results](references/results.md#hold-files-for-a-retry).
+  Scoped credentials for a project service:
   [control](references/control.md#scoped-queue-credentials).
-- Adding, lending or removing machines, host health and fleet idle time:
-  [owner operations](references/owner-operations.md).
 - Warm pieces, card sharing, extension checks and model serving:
   [execution](references/execution.md).
-- [Harness binding](harness-binding.md) and the
+- Machines: `myce invite` prints one line to paste on a new machine;
+  `myce leave` stops lending for now; `myce uninstall` removes a worker after
+  its work saves or finishes. `myce host status HOST` shows host health.
+  Owner writes use installed authority (`--config QUEUE_CONFIG` on the queue
+  host); the [operations runbook](https://github.com/1kuna/mycelium/blob/main/docs/operations.md)
+  has the rest.
+- [Other harnesses](t3-binding.md#other-harnesses) and the
   [Python client](https://github.com/1kuna/mycelium/blob/main/clients/python/README.md).
 
 Keep the fleet credential private; jobs never inherit it. Report an
