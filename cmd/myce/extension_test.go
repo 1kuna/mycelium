@@ -120,31 +120,13 @@ variants:
 	if err := extensionCommand([]string{"add", "--root", root, folder}); err != nil {
 		t.Fatal(err)
 	}
-	for _, action := range []string{"setup", "check"} {
-		stderr, err := os.CreateTemp(t.TempDir(), "stderr")
-		if err != nil {
-			t.Fatal(err)
-		}
-		original := os.Stderr
-		os.Stderr = stderr
-		err = extensionCommand([]string{action, "--root", root, "--gpu", "fake", "--device", "0", "--host", "cli-host", "--environment-cache", t.TempDir(), "--environment-cache-bytes", "1048576", "fixture.stage@1"})
-		os.Stderr = original
-		stderr.Close()
-		if err != nil {
-			t.Fatal(err)
-		}
-		output, err := os.ReadFile(stderr.Name())
-		if err != nil {
-			t.Fatal(err)
-		}
-		if action == "check" {
-			for _, want := range []string{"WARNING:", root, filepath.Join(workerState, "extensions"), "live worker is not qualified by this check"} {
-				if !strings.Contains(string(output), want) {
-					t.Errorf("check output missing %q: %s", want, output)
-				}
-			}
-		} else if strings.Contains(string(output), "WARNING:") {
-			t.Errorf("setup warned about qualification: %s", output)
+	_, stderr, err := captureUsageOutput(t, []string{"extension", "check", "--root", root, "--gpu", "fake", "--device", "0", "--host", "cli-host", "--environment-cache", t.TempDir(), "--environment-cache-bytes", "1048576", "fixture.stage@1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"WARNING:", root, filepath.Join(workerState, "extensions"), "live worker is not qualified by this check"} {
+		if !strings.Contains(stderr, want) {
+			t.Errorf("check output missing %q: %s", want, stderr)
 		}
 	}
 	reports := myce.LocalExtensionReports(root, "fake", "")
@@ -158,7 +140,6 @@ variants:
 	}
 	for _, args := range [][]string{
 		{"extension", "add", folder},
-		{"extension", "setup", "--gpu", "fake", "fixture.stage@1"},
 		{"extension", "check", "--gpu", "fake", "--device", "0", "--environment-cache-bytes", "1048576", "fixture.stage@1"},
 	} {
 		_, stderr, err := captureUsageOutput(t, args)

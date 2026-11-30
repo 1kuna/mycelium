@@ -35,6 +35,8 @@ myce run --entry report --out accepted
   `pixi.lock`. The entry sends committed `HEAD`. Ignore
   `.mycelium/receipts/` and your output folder; other untracked files refuse
   the run.
+- Convert existing profiles with `myce adapter convert`. Use
+  `myce extension check` to prepare and qualify an extension on a worker.
 - Jobs write results as relative files in their directory and declare them
   as outputs. `--out DIR` waits, downloads each one and checks its size and
   SHA-256.
@@ -130,6 +132,7 @@ has the rest. Checkpoints hold job progress only, not results or caches.
 code. `myce wait JOB_A JOB_B` follows up to 256 jobs. Ctrl-C or `--timeout`
 stops watching; the jobs keep running. For long work, submit without
 waiting: in a T3 thread the job [wakes you](t3-binding.md) when it ends.
+If wake delivery stops, rerun the original submission with the same key.
 [Waiting](references/waiting.md#wait) covers stalled calls, observers and
 progress.
 

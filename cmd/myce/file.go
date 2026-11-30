@@ -15,22 +15,18 @@ import (
 )
 
 func fileCommand(args []string) error {
-	if len(args) > 0 {
-		switch args[0] {
-		case "checkpoint-owners":
-			return checkpointOwnersCommand(context.Background(), args[1:], os.Stdout)
-		case "checkpoint-report":
-			return checkpointReportCommand(args[1:], os.Stdout)
-		}
-	}
-	if len(args) > 0 && args[0] == "holdings" {
-		return fileHoldingsCommand(context.Background(), args[1:], os.Stdout)
-	}
-	if len(args) > 0 && args[0] == "release" {
-		return fileReleaseCommand(context.Background(), args[1:], os.Stdout)
-	}
+	const usage = "usage: myce file put [flags] FILE | get [flags] SHA256 DEST | holdings --project PROJECT | release plan|apply|claim"
 	if len(args) == 0 {
-		return errors.New("usage: myce file put [flags] FILE | get [flags] SHA256 DEST | holdings --project PROJECT | checkpoint-owners | checkpoint-report | release plan|apply")
+		return errors.New(usage)
+	}
+	switch args[0] {
+	case "holdings":
+		return fileHoldingsCommand(context.Background(), args[1:], os.Stdout)
+	case "release":
+		return fileReleaseCommand(context.Background(), args[1:], os.Stdout)
+	case "put", "get":
+	default:
+		return fmt.Errorf("unknown file command %q\n%s", args[0], usage)
 	}
 	f := flag.NewFlagSet("file "+args[0], flag.ContinueOnError)
 	authority := installedClientFlags(f)
@@ -88,9 +84,8 @@ func fileCommand(args []string) error {
 			return err
 		}
 		return errors.Join(dir.Sync(), dir.Close())
-	default:
-		return fmt.Errorf("unknown file command %q", args[0])
 	}
+	return errors.New(usage)
 }
 
 func fileHoldingsCommand(ctx context.Context, args []string, out io.Writer) error {

@@ -554,8 +554,9 @@ The single SQLite queue stays authoritative until stage 3 of the
   unreadable (add the account to `systemd-journal`). After the driver or card is
   repaired, clear it on that host with
   `myce device clear-quarantine --state-dir WORKER_STATE --device ID`.
-- **Completion notifications stopped:** run `myce wait --observer-status`. A
-  stuck observer restarts on the next keyed `myce wait` or `myce run`.
+- **Completion notifications stopped:** run `myce wait --observer-status`.
+  Rerun the original `myce run` with the same key to recover the shared
+  observer registration. Use `myce wait JOB_ID` for an immediate foreground wait.
 - **Fleet upgrade stopped:** [failure codes and repairs](reference/fleet-upgrades.md#failure-codes-and-repairs),
   then [rerun](#rolling-fleet-upgrades).
 - **Queue check-ins slow under disk load:** keep the queue database on its own
@@ -657,6 +658,13 @@ myce file release apply --accept-expiry release-plan.json
 
 On a worker, `myce worker env prune` lists unused cached environments and
 `--apply` removes them.
+
+Use `myce env list` and `myce env get NAME` to inspect the environment
+catalog. Inspect checkpoint evidence with `myce status JOB_ID --history`.
+
+Use `myce init` for new entries and `myce adapter convert` for existing
+profiles. On the target worker, `myce extension check` prepares and qualifies
+an extension.
 
 ### Shared interactive hosts
 

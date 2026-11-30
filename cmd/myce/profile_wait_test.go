@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json"
-	"errors"
 	"io"
 	"mycelium/internal/myce"
 	"net/http"
@@ -13,7 +12,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -267,36 +265,6 @@ printf '\n' >> ` + shellArg(payload) + "\n"
 		return receipt
 	}
 	dir := filepath.Join(root, ".mycelium", "receipts", profileHash([]string{"demo", "installed-observer"}))
-	// This test owns this exact temporary binary/receipt pair. Bound cleanup
-	// even when a regression leaves the detached waiter retrying indefinitely.
-	t.Cleanup(func() {
-		cleanupCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancel()
-		processes, err := exec.CommandContext(cleanupCtx, "ps", "-axo", "pid=,command=").Output()
-		if err != nil {
-			t.Error("observer cleanup process lookup:", err)
-			return
-		}
-		for _, line := range strings.Split(string(processes), "\n") {
-			pidText, command, ok := strings.Cut(strings.TrimSpace(line), " ")
-			if !ok || strings.TrimSpace(command) != binary+" wait --receipt "+dir {
-				continue
-			}
-			pid, err := strconv.Atoi(pidText)
-			if err != nil {
-				t.Error(err)
-				continue
-			}
-			process, err := os.FindProcess(pid)
-			if err == nil {
-				err = process.Kill()
-				process.Release()
-			}
-			if err != nil && !errors.Is(err, os.ErrProcessDone) {
-				t.Error("observer cleanup:", err)
-			}
-		}
-	})
 	submitted := invoke()
 	receiptPath := filepath.Join(dir, "receipt.json")
 	settled := func(expected string) profileReceipt {
@@ -357,4 +325,11 @@ printf '\n' >> ` + shellArg(payload) + "\n"
 		}
 		terminalID = event.DeliveryID
 	}
+}
+
+func observeProfile(ctx context.Context, c myce.Client, dir string, r profileReceipt, cfg profileObserver) error {
+	j, waitErr := c.ObserveSubmitted(ctx, &myce.Job{ID: r.JobID, State: r.Status, Spec: r.Spec}, func(j *myce.Job) error {
+		return notifyObservedPlacement(ctx, c, dir, &r, cfg, j, nil)
+	})
+	return finishProfileObservationUsing(ctx, &c, dir, r, cfg, j, waitErr)
 }

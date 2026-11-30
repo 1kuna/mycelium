@@ -12,35 +12,24 @@ import (
 )
 
 func environmentCommand(ctx context.Context, args []string, out io.Writer) error {
-	if len(args) == 0 || args[0] != "list" && args[0] != "get" && args[0] != "retry" {
-		return errors.New("usage: myce env list | get [options] NAME | retry [options] WORKER HASH OS ARCH PLATFORM")
+	const usage = "usage: myce env list | get [options] NAME"
+	if len(args) == 0 || args[0] != "list" && args[0] != "get" {
+		return errors.New(usage)
 	}
 	f := flag.NewFlagSet("env "+args[0], flag.ContinueOnError)
-	config := f.String("config", "", "installed config")
-	joining := f.String("joining-file", env("MYCE_JOINING_FILE", ""), "private joining file")
-	queue := f.String("queue", env("MYCE_QUEUE", ""), "queue address")
-	token := f.String("token", env("MYCE_TOKEN", ""), "queue token (prefer installed authority)")
-	f.Lookup("token").DefValue = ""
+	authority := installedClientFlags(f)
 	if err := f.Parse(args[1:]); err != nil {
 		return err
 	}
-	if args[0] == "list" && f.NArg() != 0 || args[0] == "get" && f.NArg() != 1 || args[0] == "retry" && f.NArg() != 5 {
-		return errors.New("usage: myce env list | get [options] NAME | retry [options] WORKER HASH OS ARCH PLATFORM")
+	if args[0] == "list" && f.NArg() != 0 || args[0] == "get" && f.NArg() != 1 {
+		return errors.New(usage)
 	}
-	client, err := runClient(*config, *joining, *queue, *token)
+	client, err := authority.client()
 	if err != nil {
 		return err
 	}
-	if args[0] == "retry" {
-		request := struct {
-			Worker string               `json:"worker"`
-			Target myce.ExecutionTarget `json:"target"`
-		}{f.Arg(0), myce.ExecutionTarget{OS: f.Arg(2), Arch: f.Arg(3), Platform: f.Arg(4)}}
-		var reply map[string]bool
-		if err := client.Call(ctx, "POST", "/api/environments/"+url.PathEscape(f.Arg(1))+"/retry", request, &reply); err != nil {
-			return err
-		}
-		return json.NewEncoder(out).Encode(reply)
+	if client.HTTP != nil {
+		defer client.HTTP.CloseIdleConnections()
 	}
 	if args[0] == "get" {
 		var entry myce.EnvironmentEntry

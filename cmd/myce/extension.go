@@ -20,14 +20,14 @@ import (
 
 func extensionCommand(args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: myce extension init|add|list|setup|check [flags] [folder|name@version]")
+		return errors.New("usage: myce extension init|add|list|check [flags] [folder|name@version]")
 	}
 	if args[0] == "init" {
 		return extensionInit(args[1:])
 	}
 	f := flag.NewFlagSet("extension "+args[0], flag.ContinueOnError)
 	root := f.String("root", myce.DefaultExtensionRoot(), "local extension library and download cache (default: installed worker root, then user cache)")
-	environmentRoot := f.String("environment-cache", "", "existing local environment cache for variant setup/check (check default: installed worker cache)")
+	environmentRoot := f.String("environment-cache", "", "existing local environment cache for variant checks (default: installed worker cache)")
 	environmentLimit := f.Int64("environment-cache-bytes", 0, "environment cache bytes (omitted: auto-size from cache disk)")
 	queue := f.String("queue", env("MYCE_QUEUE", ""), "queue address")
 	token := f.String("token", env("MYCE_TOKEN", ""), "queue token (prefer MYCE_TOKEN)")
@@ -45,7 +45,7 @@ func extensionCommand(args []string) error {
 	local := f.Bool("local", false, "add locally without registering with the queue")
 	platform := f.String("gpu", "", "qualification platform: cpu, cuda, xpu, metal or fake")
 	device := f.String("device", "", "same selector as join --device")
-	timeout := f.Duration("timeout", 10*time.Minute, "setup time limit; check execution time limit per command (excludes waiting to start)")
+	timeout := f.Duration("timeout", 10*time.Minute, "check execution time limit per command (excludes waiting to start)")
 	if err := f.Parse(args[1:]); err != nil {
 		return err
 	}
@@ -135,8 +135,8 @@ func extensionCommand(args []string) error {
 			fmt.Println(myce.FormatExtensionReport(r))
 		}
 		return nil
-	case "setup", "check":
-		if args[0] == "check" && *static {
+	case "check":
+		if *static {
 			if f.NArg() != 1 {
 				return errors.New("check --static requires a folder")
 			}
@@ -153,29 +153,27 @@ func extensionCommand(args []string) error {
 			fmt.Printf("PASS static %s@%s %s (not qualified)\n", e.Name, e.Version, e.Digest)
 			return nil
 		}
-		if args[0] == "check" {
-			if installedWorker {
-				if *host == "" {
-					*host = worker.HostID
-				}
-				if *environmentRoot == "" {
-					*environmentRoot = worker.EnvironmentCache
-				}
-				if *platform == "" || *platform != "cpu" && *device == "" {
-					return errors.New("runtime check requires --gpu and (for GPUs) --device on an installed worker")
-				}
+		if installedWorker {
+			if *host == "" {
+				*host = worker.HostID
 			}
-			if explicitRoot {
-				warnExtensionCheckRoot(os.Stderr, *config, *root)
+			if *environmentRoot == "" {
+				*environmentRoot = worker.EnvironmentCache
 			}
-			target, err := myce.ResolveExtensionCheckTarget(ctx, client, *host, *platform, *device, *environmentRoot)
-			if err != nil {
-				return err
+			if *platform == "" || *platform != "cpu" && *device == "" {
+				return errors.New("runtime check requires --gpu and (for GPUs) --device on an installed worker")
 			}
-			*host, *platform, *device, *environmentRoot = target.Host, target.Platform, target.Device, target.EnvironmentCache
 		}
+		if explicitRoot {
+			warnExtensionCheckRoot(os.Stderr, *config, *root)
+		}
+		target, err := myce.ResolveExtensionCheckTarget(ctx, client, *host, *platform, *device, *environmentRoot)
+		if err != nil {
+			return err
+		}
+		*host, *platform, *device, *environmentRoot = target.Host, target.Platform, target.Device, target.EnvironmentCache
 		if f.NArg() != 1 || *platform == "" || *timeout <= 0 {
-			return errors.New("setup/check requires --gpu, positive --timeout and name@version")
+			return errors.New("check requires --gpu, positive --timeout and name@version")
 		}
 		extensions, err := myce.LocalExtensions(*root)
 		if err != nil {
@@ -193,35 +191,27 @@ func extensionCommand(args []string) error {
 				return errors.New("FAIL: digest mismatch")
 			}
 			var reports []myce.ExtensionReport
-			if args[0] == "check" {
-				cache.Fetch = client.DownloadFile
-				if *reserve {
-					reports, err = myce.CheckExtensionReserved(ctx, *root, e, *platform, *device, *host, os.Stderr, cache, client, *timeout, myce.ReservationOptions{Owner: *reserveOwner, Reason: *reserveReason, MaxLifetime: reserveLifetime.String()})
-				} else {
-					reports, err = myce.CheckExtension(ctx, *root, e, *platform, *device, *host, os.Stderr, cache, client, *timeout)
-				}
+			cache.Fetch = client.DownloadFile
+			if *reserve {
+				reports, err = myce.CheckExtensionReserved(ctx, *root, e, *platform, *device, *host, os.Stderr, cache, client, *timeout, myce.ReservationOptions{Owner: *reserveOwner, Reason: *reserveReason, MaxLifetime: reserveLifetime.String()})
 			} else {
-				bounded, cancel := context.WithTimeout(ctx, *timeout)
-				defer cancel()
-				reports, err = myce.PrepareExtension(bounded, *root, e, *platform, *device, false, os.Stderr, cache)
+				reports, err = myce.CheckExtension(ctx, *root, e, *platform, *device, *host, os.Stderr, cache, client, *timeout)
 			}
 			for _, r := range reports {
 				fmt.Println(myce.FormatExtensionReport(r))
-				if args[0] == "check" && r.CheckID != "" {
+				if r.CheckID != "" {
 					fmt.Printf("check ID %s (queue submission key)\n", r.CheckID)
 				}
 			}
 			if err != nil {
-				if args[0] == "check" && strings.HasPrefix(err.Error(), "never started: ") {
+				if strings.HasPrefix(err.Error(), "never started: ") {
 					return err
 				}
 				return fmt.Errorf("FAIL %s: %w", args[0], err)
 			}
-			if args[0] == "check" {
-				for _, r := range reports {
-					if !r.Qualified {
-						return fmt.Errorf("check %s@%s: %s", e.Name, e.Version, r.Reason)
-					}
+			for _, r := range reports {
+				if !r.Qualified {
+					return fmt.Errorf("check %s@%s: %s", e.Name, e.Version, r.Reason)
 				}
 			}
 			fmt.Printf("PASS %s %s@%s\n", args[0], e.Name, e.Version)
