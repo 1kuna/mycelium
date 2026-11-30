@@ -48,7 +48,7 @@ mixed backlogs can use slower capacity under the normal placement rules. See
 work for a hard requirement that only one physical host can satisfy. General
 workflow orchestration remains outside that mechanism. A job no single card holds
 gets several cards of one host from its `memory_gb`
-([cards per job](design-proposal.md#inventory-and-resource-ownership)); cross-machine
+([cards per job](reference/worker-mechanisms.md#inventory-and-resource-ownership)); cross-machine
 gang execution remains deferred. Portability advice does not implement migration
 or qualify new variants.
 

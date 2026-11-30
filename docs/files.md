@@ -1362,7 +1362,7 @@ newer generation before resume; failed final save/transport or a forced stop
 holds the job, preserving prior generations. Exact process/sidecar release
 remains a separate requirement. `preemptible: true` instead opts only disposable,
 non-resumable experiments into restarting without a checkpoint; it never grants
-this to an existing class implicitly. See the [approved yield contract](design-proposal.md#amendment-scarce-host-yield-327-328-my-26).
+this to an existing class implicitly. See the [approved yield contract](design-proposal.md#scarce-host-yield).
 
 **Resume target (#1437).** Generations are portable as files, but an
 application's resume may depend on replay that holds only on the target that

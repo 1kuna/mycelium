@@ -1,7 +1,6 @@
 # Scheduling mechanisms
 
-Part of the [approved design](../design-proposal.md), moved verbatim apart
-from relative links. Product contracts and maintainer rulings are unchanged.
+How the behaviour in the [product spec](../design-proposal.md) is carried out.
 
 ### Adaptive worker loss
 <a id="adaptive-worker-loss-661-my-31my-34"></a>
@@ -121,3 +120,118 @@ confirmed-contact and suspicion calculations, frozen at status capture time. Las
 accepted queue timestamp. Physical memory/disk/pressure/probe sample validity
 still ages independently; liveness never manufactures fresh sensor evidence.
 
+
+### Making room
+
+How a higher tier reclaims capacity. The [product spec](../design-proposal.md#how-the-queue-decides) states the rule.
+
+**Making room.** The highest fitting owner tier is checked on submission and
+check-in through the shared planner. Prefer compatible free capacity across all
+eligible hosts; when one fits idle, preempt nothing elsewhere. Otherwise choose
+one host and card set before stopping useful lower-tier work, and keep that
+placement for the demand through exact release and admission, including a
+fan-out parent's next wave. Admission waits for every selected release obligation;
+unrelated capacity becoming free does not settle those obligations. A newly idle host
+or sibling card does not redirect demand after it has caused a stop. Loss of the
+selected worker/session clears the commitment durably and permits replanning
+without releasing cleanup custody.
+A demand with a selected release precedes uncommitted same-tier demand, so each
+waiting batch plans its own target instead of borrowing another demand's release.
+This includes non-resumable commands, native
+sidecar groups, model calls and loads, and environment builds. Idle same-tier
+engines may be unloaded. Active same-tier work is preserved except for the
+qualified [scarce-host yield](#scarce-host-yield) case. Production preempts lower-tier work. Deadline demand preserves
+non-resumable commands. Planned moves share the exact-attempt stop and release
+protocol. A local-file attempt gets time based on its measured save, then
+publishes after exit. An attempt without a timing sample can save cooperatively
+under the local-file protocol. After two planned preemptions, resumed work gets
+a minimum run window before another priority stop. Strict higher tiers may
+still starve lower tiers before admission.
+
+When a production charge fits beside existing production work, the planner
+can reclaim lower-tier memory. Free room reflects confirmed releases. The
+highest-ranked blocked job protects its charge on the host, leaving unused
+capacity for backfill. [Memory admission](../design-memory-admission.md#24-admission)
+
+Each planned stop carries `priority_preemption`, exact demand/victim identity
+and policy match/revision. Stop intent never proves delivery or release.
+Recorded member facts classify interruption; independent exit/OOM remains a
+failure. Cancellation wins over completion, and completion observed before stop
+delivery wins over preemption. A checkpoint handler exiting zero after a
+delivered priority stop is an interruption, not a completed attempt. Confirmed
+interruption requeues the same logical job and submission key without charging
+infrastructure retries or losses, including production victims. Resume
+cooperative jobs from their last durable checkpoint; restart other jobs in a
+new attempt. Stop deadlines authorize kill, and exact cleanup still gates
+replacement.
+
+### Scarce-host yield
+
+The shared batch planner may reclaim CPU, host RAM or accelerator capacity from
+portable finite work when ready demand has a documented hard requirement and
+exactly one structurally capable physical host. `requirement_reasons` records
+hard `host`, `device`, `backend:NAME`, `os:NAME` or `arch:NAME` constraints in the
+frozen submission. Occupancy, stale/maintained peers, missing recipes or unknown
+qualification cannot manufacture uniqueness. Convenience pins and target labels
+without a corresponding hard requirement do not prove it. Existing ordinary
+higher-tier preemption runs first; this exception does not alter model calls,
+services, engine state, streaming output, preparation or fan-out handling.
+
+Victims must be at or below the demand's owner tier. This path never selects
+production for non-production demand, including under custom tier ordering.
+Only resumable work with a verified positive portable checkpoint generation, or
+an explicitly disposable non-resumable experiment with `preemptible: true`, can
+yield. No class silently opts in. Both need another qualified, currently
+admissible physical host and frozen `resume_compatibility` evidence:
+
+```yaml
+resumable: true
+resume_compatibility:
+  checkpoint_format: counter-v1
+  result_contract: counter-result-v1
+  targets:
+    - target: {os: linux, arch: amd64, platform: cpu}
+      environment: none
+      result_check: counter-resume-test
+```
+
+Exact target entries assert author-tested checkpoint, environment and equivalent
+result support; the named result check identifies that evidence. Metadata is
+not a substitute for tests or MY-19 parity. `environment` matches the frozen
+resolved environment key, `none` for no environment, or `qualified` for native
+extensions (which still require the exact frozen variant's ordinary checks).
+Unknown, unqualified or incompatible alternatives hold. The schema rejects
+incomplete/duplicate targets and invalid opt-ins. The queue never infers support
+from CPU availability or labels. Source and destination workers must advertise
+`scarce_host_yield_v1` so older runners cannot bypass authorization/final-save
+handling.
+
+The existing room planner chooses the minimum useful victims with its stop-count
+and lost-work comparisons. Destination projections honor resources, readiness,
+owner availability, freshness, maintenance and fair turns, and reserve nothing.
+Persist `scarce_host_yield` with demand, victim, exact source attempt/session,
+checkpoint generation and proposed destination. Revalidate immediately before
+stop authorization, before dispatch and at the launch/Started fences. An
+undelivered stop is withdrawn if demand or alternative admission disappears;
+authorized stops retain cleanup custody. Completion observed before delivery
+wins; stale reports cannot publish, qualify or release a newer attempt.
+
+Reuse existing checkpoint verification/transport outside `q.mu`, stop grace,
+process-group/sidecar cleanup and same-job requeue. Exact release is independent
+of the final save. Resumable yield requires a verified final generation newer
+than the authorization generation and a cooperative, unforced result. Failed
+save/transport, forced exit or release alone produces an explicit hold, retaining
+every committed generation. Transport retries retain local results; a failed
+final save requires repair or cancellation by its owner. Only opted-in disposable
+experiments may restart without saved progress. If destination capacity vanishes
+after stop, retain verified progress queued with a reason. Exclude the scarce
+host only while the recorded demand needs it; cancellation clears this routing
+exclusion without cancelling already-authorized cleanup.
+
+Queue and worker restart recover the same intent and exact custody. Keep logical
+job ID, submission key, frozen choices and accepted outputs; use existing planned
+displacement accounting and the runtime grace after two displacements, spending
+no infrastructure or loss retries. There is no migration daemon, new cooldown,
+capacity reservation or live process transfer. CPU dev proof uses simulated
+inventory and real commands, file-store generations, native sidecars and one
+verified accepted artifact; native hardware qualification remains separate.

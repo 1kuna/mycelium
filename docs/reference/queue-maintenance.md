@@ -330,3 +330,98 @@ example such as `examples/extensions/http-stage`, then run
 No GPU is needed. `TestReservationDev` additionally queues ordinary work on the
 reserved fake device and proves it runs after the bound validation releases;
 `TestExtensionAgentDevEndToEnd` exercises the CLI flag with the real check runner.
+
+## Host maintenance contract
+
+Maintenance is a durable queue record keyed by the physical `host_id`, shared
+by every device and worker view of that machine. It survives checkin, queue
+restart and worker rejoin. It is independent of the worker's `disabled` report
+and project/job allowlists.
+
+```sh
+myce host drain HOST [--wait] [--timeout 30s]
+myce host disable HOST [--stop] [--wait] [--timeout 30s]
+myce host resume HOST
+myce host status HOST [--wait] [--timeout 30s]
+myce host budget HOST --memory-budget-gb 64
+```
+
+These commands use the authenticated queue (`MYCE_QUEUE`, `MYCE_TOKEN`, or
+`--queue`/`--token`), run as an ordinary account and print JSON. They require no
+local exclusion proof or consumer-specific integration. Drain and disable both
+block new placement, preparation and Started authorization across the host.
+Drain lets already-authorized attempts finish. An assigned attempt that has not
+passed Started is withdrawn through the existing stop channel; it retains its
+preparation/create custody until exact cleanup. `disable --stop` additionally
+stops every kind of host work through the same obligation enumeration used by
+wait: batch attempts and their sidecars, exact model calls and engines, and
+session-owned environment builds and model preparations. They share a persisted
+stop deadline of two minutes, which repeated stop requests cannot extend.
+Engine unload is forced at that deadline even with in-flight calls. Drain and
+disable without stop let existing preparations finish while admitting no new
+ones. Admission acceptance or deadline expiry is not evidence of physical
+release; wait still requires exact cleanup. Resume restores eligibility
+transactionally.
+
+Queue-requested stops carry `planned_host_maintenance` on the exact copy. They
+requeue the same job without consuming production infrastructure retries or
+infrastructure losses, including when cleanup, loss detection or restart
+happens later. The cause never transfers to the next attempt. Cancellation
+still wins; observed independent command failure, OOM or sidecar/readiness
+failure still fails production immediately. Started attempts get their
+original-length start window on requeue; an unstarted attempt keeps its
+deadline. Retries can wait on the maintained host or use another eligible host,
+subject to ordinary deadlines. The [two-infrastructure-retry
+contract](../jobs.md#scheduling-and-results) still applies
+to other causes.
+
+The queue bootstraps the memory allowance once from the first worker report,
+including zero for an uncapped laptop. Subsequent reports cannot change it.
+`host budget` or `drain|disable --memory-budget-gb GiB` sets a positive
+allowance only while drained/disabled. Every worker view receives the policy
+and must report it consistently before new work starts. Lowering it keeps
+existing attempt charges and exposes aggregate RAM debt; it does not resize a
+running attempt's ceiling or release resources. Qualification remains
+`UNQUALIFIED` until separately authorized native measurement. Sidecar
+ceilings and total per-attempt charges are unchanged.
+
+Status reports policy, known worker freshness/device identities,
+allowance/mismatch, aggregate RAM/debt, attempt identities, preparations,
+sidecars/engines and pending releases/daemon cleanup. All previously known
+workers remain required after loss or restart; a never-reported host has unknown
+health. Plain status prints the snapshot and exits nonzero for incomplete health. `--wait` exits zero only while drained/disabled with fresh, consistent
+worker evidence and zero known attempts, preparations, sidecars, releases and
+cleanup. Queue outage, missing/stale reports and timeout cannot satisfy it or
+discharge custody. This is queue-observed quiescence, not an offline hardware
+handoff guarantee. Offline intervention uses separately authorized service and
+container tools after inspecting owned work.
+
+Queue maintenance is the sole host admission authority. There is no local intent,
+worker registry, host revision/CAS, last-close, exclusion observer, session-wide
+discharge, privileged controller, rest envelope or reconcile timer. Ordinary
+binary execution as root is refused before reading flags, configuration or secrets.
+Each worker uses its own spool and reports exact session/attempt custody. Queue
+policy reaches workers through the existing authenticated checkin reply. There
+is no local allowance configurator or local-budget fallback.
+
+### Admission and release
+
+Queue maintenance serializes placement and Started with cancellation and durable
+queue state. Every batch payload needs the current exact-attempt Started response.
+A grant already accepted can race a later drain/disable; it retains its charge and
+stops through the ordinary queue protocol when requested. No offline file or root
+proof can supersede that queue transaction.
+
+Known executions, preparations, model engines/calls and pending daemon operations
+remain visible through `host status HOST`. `HostRelease` and the work enumeration
+retain unknown custody after loss, stale reports or restart. Only exact completion,
+release acknowledgement or cleanup of the immediately previous worker session
+settles that custody. Timeouts, an empty inventory and service exit alone do not.
+The same cleanup handles native groups and their sidecars.
+
+Worker binary upgrades preserve detached live attempts (MY-55); drain naturally
+when exact takeover cannot be proved. Use `disable --stop --wait` when an
+operator explicitly needs active work stopped.
+Resume explicitly when ready. There is no offline handoff certification: during
+queue outage use separately authorized service/container tools after inspecting
+owned work, preserve pending results, then reconnect for exact reconciliation.

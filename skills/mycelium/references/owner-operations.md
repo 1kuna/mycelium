@@ -70,10 +70,8 @@ custody, stopped unhealthy advancement and operator rollback. An optional
 release feature or shorter consumer guide grants no deployment or hardware
 authority. Private installation policy and destination bindings stay private.
 
-During a normal upgrade's natural drain, use the current operation ID and host
-for an authorized [checkpoint request](https://github.com/1kuna/mycelium/blob/main/docs/operations.md#checkpoint-work-during-a-normal-upgrade).
-Check `stop_requests` for the exact attempts and wait for the same operation to
-advance after release.
+A normal upgrade takes over running attempts or defers that worker's
+replacement until it is quiet (MY-55); it needs no checkpoint request.
 
 ## Mycelium repository merges
 
