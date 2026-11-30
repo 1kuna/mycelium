@@ -61,29 +61,22 @@ func (q *Queue) recordNativeIsolationRefusal(j *Job, r Result) {
 func (q *Queue) nativeIsolationAlternative(j *Job) bool {
 	probe := *j
 	probe.State = "queued"
-	for id, m := range q.s.Machines {
-		if _, refused := j.NativeIsolationRefusals[hostID(m)]; refused || !q.hostSessionOpen(m, m.Session) ||
-			!q.jobAllowsMachine(&probe, id) {
-			continue
+	alternate := false
+	q.evaluateTargets(&probe, func(fit targetFit, candidate *Job, target *Machine) bool {
+		live := q.s.Machines[target.ID]
+		if _, refused := j.NativeIsolationRefusals[hostID(target)]; refused || fit.excluded || live == nil ||
+			!q.hostSessionOpen(live, live.Session) || !q.structuralDemandPolicyIgnoringMaintenance(candidate, target) ||
+			!candidate.Spec.Needs.cpuOnly() && q.deviceAdmissionBlocked(target) {
+			return true
 		}
-		for _, target := range q.placementTargets(m) {
-			capacity := q.qualificationCapacity(target)
-			for _, candidate := range extensionJobs(&probe, &capacity, false) {
-				if !q.structuralDemandPolicyIgnoringMaintenance(candidate, &capacity) ||
-					!candidate.Spec.Needs.cpuOnly() && q.deviceAdmissionBlocked(target) ||
-					!hostFits(&capacity, candidate.Spec.Needs.MemoryGB, candidate.Spec.Needs.HostMemoryGB) {
-					continue
-				}
-				var fit targetFit
-				q.fitsResourcesChecked(candidate, &capacity, max(capacity.TotalMemoryGB, target.FreeMemoryGB), &fit)
-				// Qualification can run independently while the job waits.
-				if fit.failures == 0 || fit.failures == 1 && fit.first == "extension" {
-					return true
-				}
-			}
+		alternate = fit.failures == 0 || fit.failures == 1 && fit.first == "shared input cache" && target.SharedInputCache == nil
+		if !alternate && fit.first == "extension" {
+			state, _ := q.resolveQualification(&probe, target)
+			alternate = state != "unavailable"
 		}
-	}
-	return false
+		return !alternate
+	})
+	return alternate
 }
 
 func (q *Queue) maintainNativeIsolationPause(j *Job) {

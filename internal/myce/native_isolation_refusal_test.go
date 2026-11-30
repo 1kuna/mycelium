@@ -23,6 +23,7 @@ func TestNativeIsolationRefusalHostFailover(t *testing.T) {
 			primary, alternate := recoveryWorker(t), recoveryWorker(t)
 			primary.Clock, alternate.Clock = clock, clock
 			alternate.Machine = machine("alternate", "fake")
+			alternate.Machine.TotalMemoryGB = alternate.Machine.FreeMemoryGB
 			server := httptest.NewServer(API{Queue: q, Token: "fixture-token"}.Handler())
 			defer server.Close()
 			client := Client{URL: server.URL, Token: "fixture-token"}
@@ -35,7 +36,9 @@ func TestNativeIsolationRefusalHostFailover(t *testing.T) {
 			if first == nil {
 				t.Fatal("no first attempt")
 			}
-			check(t, q, alternate.Machine, nil)
+			busyAlternate := alternate.Machine
+			busyAlternate.FreeMemoryGB = 0
+			check(t, q, busyAlternate, nil)
 			var logs testLogBuffer
 			previous := log.Writer()
 			log.SetOutput(&logs)
