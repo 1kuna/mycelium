@@ -1495,7 +1495,7 @@ func (w Worker) startContext(ctx context.Context, s *workerStore, j Job) (starte
 		})
 		p.mu.Unlock()
 		if result.Success {
-			if e := w.publishExtensionFiles(j, executionWork); e != nil {
+			if e := w.publishExtensionFiles(j, executionWork, s.dir); e != nil {
 				result = finalizationResult(result, "output_publication", "", e, true)
 			}
 		}

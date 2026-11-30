@@ -37,7 +37,7 @@ func TestNativeCheckOutputCannotEscapeAttempt(t *testing.T) {
 				}
 			}
 			j := Job{Spec: Spec{Run: RunSpec{Env: map[string]string{"MYCE_CHECK_OUTPUT": filepath.Join(dir, "actual")}}, ExtensionCheck: &ExtensionCheckRequest{Directory: destination}}}
-			if err := (Worker{}).publishExtensionFiles(j, work); err == nil {
+			if err := (Worker{}).publishExtensionFiles(j, work, t.TempDir()); err == nil {
 				t.Fatal("malicious output was published")
 			}
 			if _, err := os.Stat(filepath.Join(destination, "actual")); !os.IsNotExist(err) {

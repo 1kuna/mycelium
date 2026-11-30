@@ -152,7 +152,8 @@ func TestFinalizationPublicationFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	original := &os.PathError{Op: "write", Path: "private-output-root", Err: syscall.EACCES}
-	err := publishDirectoryJobOutputs(*j, t.TempDir(), os.Rename, func(string, string) error { return original })
+	j.OutputRefs = FileManifest{"output": ref}
+	err := mirrorOutputFiles(*j, t.TempDir(), func(FileRef) (*os.File, error) { return nil, original }, func() {})
 	if !errors.Is(err, syscall.EACCES) {
 		t.Fatalf("local error identity lost: %v", err)
 	}

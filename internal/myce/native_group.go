@@ -485,13 +485,13 @@ func (w Worker) startNativeGroup(s *workerStore, j Job, reservation nativeLaunch
 		}
 		r = classifyAttemptOutcome(r, attemptCause{PriorityStop: p.priorityStop, memberOutcome: facts, OutOfMemory: r.OutOfMemory || oom != nil && strings.Contains(oom.Error(), "exceeded its ")})
 		p.mu.Unlock()
-		r.StoragePeak = w.storageObserver.finish()
 		r = withPayloadDiskPressure(r, diskStop)
 		if r.Success {
-			if e := w.publishExtensionFiles(j, attemptStorageRoot(j, g.dir)); e != nil {
+			if e := w.publishExtensionFiles(j, attemptStorageRoot(j, g.dir), g.dir); e != nil {
 				r = finalizationResult(r, "output_publication", "", e, true)
 			}
 		}
+		r.StoragePeak = w.storageObserver.finish()
 		saveErr := saveWorkerJSON(g.dir, identity+".result.json", r)
 		p.done <- workerFinish{result: r, err: saveErr}
 	}()

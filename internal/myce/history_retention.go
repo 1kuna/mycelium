@@ -215,16 +215,14 @@ func (q *Queue) pruneJobHistory(requestContexts ...context.Context) error {
 	if err != nil {
 		return err
 	}
-	// Log rows belong only to the record; delete them outside q.mu in
-	// bounded statements, like log retention.
+	// Log rows belong only to the record. Use the same bounded batch as
+	// configured log retention.
 	for _, row := range expired {
-		for _, table := range []string{"logs", "log_offsets", "environment_log_offsets"} {
-			for {
-				n, e := q.deleteLogRows(ctx, table, row.id)
-				if e != nil || n < 512 {
-					err = errors.Join(err, e)
-					break
-				}
+		for {
+			complete, e := q.deleteLogBatch(ctx, row.id)
+			if e != nil || complete {
+				err = errors.Join(err, e)
+				break
 			}
 		}
 	}

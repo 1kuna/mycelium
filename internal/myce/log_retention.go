@@ -49,18 +49,8 @@ func (q *Queue) pruneBatchLogs(requestContexts ...context.Context) error {
 	requestUnlock1()
 	var result error
 	for _, id := range ids {
-		complete := true
-		for _, table := range []string{"logs", "log_offsets", "environment_log_offsets"} {
-			n, err := q.deleteLogRows(requestCtx, table, id)
-			if err != nil {
-				result = errors.Join(result, err)
-				complete = false
-				break
-			}
-			if n == 512 {
-				complete = false
-			}
-		}
+		complete, err := q.deleteLogBatch(requestCtx, id)
+		result = errors.Join(result, err)
 		if complete {
 			requestUnlock2 := requestLock(requestCtx, &q.mu)
 			q.records.logs.set(id, time.Time{})
@@ -73,15 +63,19 @@ func (q *Queue) pruneBatchLogs(requestContexts ...context.Context) error {
 	return result
 }
 
-func (q *Queue) deleteLogRows(ctx context.Context, table, id string) (int64, error) {
-	var n int64
-	batch := queueWriteBatch{rows: []queueRowWrite{{
-		query: "DELETE FROM " + table + " WHERE rowid IN (SELECT rowid FROM " + table + " WHERE job=? LIMIT 512)",
-		args:  []any{id},
-		count: &n,
-	}}}
+func (q *Queue) deleteLogBatch(ctx context.Context, id string) (bool, error) {
+	tables := [...]string{"logs", "log_offsets", "environment_log_offsets"}
+	var counts [len(tables)]int64
+	var batch queueWriteBatch
+	for i, table := range tables {
+		batch.rows = append(batch.rows, queueRowWrite{
+			query: "DELETE FROM " + table + " WHERE rowid IN (SELECT rowid FROM " + table + " WHERE job=? LIMIT 512)",
+			args:  []any{id},
+			count: &counts[i],
+		})
+	}
 	err := q.writeDetachedQueue(ctx, &batch)
-	return n, err
+	return err == nil && counts[0] < 512 && counts[1] < 512 && counts[2] < 512, err
 }
 
 // unclaimedMarker records, by its modification time, when retention first saw

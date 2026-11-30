@@ -666,6 +666,16 @@ func (q *Queue) expiredBlob(hash string, requestContexts ...context.Context) boo
 	return refs.collectionEligible()
 }
 
+// Both real ticks and fast-forwarded dev time use this order so a job row
+// cannot disappear before its file and log retention decisions are recorded.
+func (q *Queue) sweepQueueFiles(ctx context.Context, filesAvailable bool) error {
+	err := q.pruneBatchLogs(ctx)
+	if filesAvailable {
+		err = errors.Join(err, q.reclaimJobFilesContext(ctx, true))
+	}
+	return errors.Join(err, q.pruneJobHistory(ctx))
+}
+
 // Tick snapshots candidates and moves each to a unique trash name, then
 // verifies custody before purging that name (file_trash.go). No exclusive
 // publication fence is held across a store syscall, and nothing here holds

@@ -1925,9 +1925,9 @@ func (q *Queue) TickContext(requestContexts ...context.Context) error {
 	evidenceErr := q.maintainEvidence(requestCtx)
 	q.flushIdleEvidence(requestCtx)
 	if q.sharedWriter != nil && !fileAvailable {
-		return errors.Join(evidenceErr, q.pruneBatchLogs(requestCtx), q.pruneJobHistory(requestCtx))
+		return errors.Join(evidenceErr, q.sweepQueueFiles(requestCtx, false))
 	}
-	return errors.Join(evidenceErr, q.advanceOutputDelivery(requestCtx), q.pruneBatchLogs(requestCtx), q.reclaimJobFilesContext(requestCtx, true), q.admitOutputRetries(requestCtx), q.pruneJobHistory(requestCtx))
+	return errors.Join(evidenceErr, q.advanceOutputDelivery(requestCtx), q.sweepQueueFiles(requestCtx, true), q.admitOutputRetries(requestCtx))
 }
 func (q *Queue) current(r Result) (*Job, error) {
 	j := q.touchJob(r.ID)

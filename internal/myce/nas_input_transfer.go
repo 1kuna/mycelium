@@ -2,12 +2,12 @@ package myce
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"io"
 	"os"
 	"path/filepath"
+
+	"mycelium/internal/filestore"
 )
 
 type nasInputReader struct {
@@ -120,10 +120,9 @@ func copyNASInput(ctx context.Context, client Client, source, target string, exp
 		if err != nil {
 			return errors.Join(errFileTransferLocal, tracedSharedError(ctx, err))
 		}
-		hash := sha256.New()
 		// Only local bytes are re-read on recovery. The NAS resumes at offset.
 		traceSharedInput(ctx, "verify", "cache")
-		_, err = io.CopyN(hash, contextReader{ctx, out}, offset)
+		_, err = out.Seek(offset, io.SeekStart)
 		if err == nil {
 			_, err = in.Seek(offset, io.SeekStart)
 		}
@@ -132,8 +131,10 @@ func copyNASInput(ctx context.Context, client Client, source, target string, exp
 			t.detail.BytesCopied = offset
 			t.mu.Unlock()
 		}
+		var copied filestore.Ref
 		if err == nil {
-			_, err = io.CopyN(io.MultiWriter(fileDownloadWriter{sharedInputWriter{ctx, out}}, hash), contextReader{ctx, sharedInputReader{ctx, nasInputReader{in, read}, "source"}}, ref.SizeBytes-offset)
+			copied, err = filestore.ResumeCopy(ctx, fileDownloadWriter{sharedInputWriter{ctx, out}},
+				sharedInputReader{ctx, nasInputReader{in, read}, "source"}, ref.SizeBytes, io.NewSectionReader(out, 0, offset), offset)
 			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 				observeStorageContext(ctx, &os.PathError{Op: "read", Path: source, Err: io.ErrUnexpectedEOF})
 			}
@@ -158,11 +159,10 @@ func copyNASInput(ctx context.Context, client Client, source, target string, exp
 		if info.Size() != original.Size() || !info.ModTime().Equal(original.ModTime()) {
 			return errors.New("NAS input changed during staging")
 		}
-		digest := hex.EncodeToString(hash.Sum(nil))
-		if expected != nil && digest != expected.SHA256 {
+		if expected != nil && copied.SHA256 != expected.SHA256 {
 			return errors.New("NAS input SHA-256 mismatch")
 		}
-		ref.SHA256 = digest
+		ref.SHA256 = copied.SHA256
 		traceSharedInput(ctx, "verify", "cache")
 		if err := verifyFile(ctx, target, ref); err != nil {
 			return err

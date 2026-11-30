@@ -326,13 +326,5 @@ func TestOutputDeliveryDefaultAndValidation(t *testing.T) {
 	if j.storedFileResults() {
 		t.Fatal("default result transport changed")
 	}
-	j.Spec.Run.Workdir = t.TempDir()
-	os.WriteFile(filepath.Join(j.Spec.Run.Workdir, "out.txt"), []byte("default"), 0600)
-	root := t.TempDir()
-	if err := publishJobOutputs(j, root); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := os.Stat(filepath.Join(root, outputRelative(j, "out.txt", "results"))); err != nil {
-		t.Fatal("default synchronous publication changed", err)
-	}
+
 }

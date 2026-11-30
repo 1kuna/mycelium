@@ -342,6 +342,13 @@ func publishOutputDelivery(j Job, store *FileStore, path string, callbacks ...fu
 	if store == nil || j.Delivery == nil || deliveryDigest(j) != j.Delivery.ManifestSHA256 {
 		return ErrStale
 	}
+	return mirrorOutputFiles(j, path, func(ref FileRef) (*os.File, error) {
+		store.restoreMissing(ref.SHA256)
+		return os.Open(store.blob(ref))
+	}, progress)
+}
+
+func mirrorOutputFiles(j Job, path string, openBlob func(FileRef) (*os.File, error), progress func()) error {
 	root, err := os.OpenRoot(path)
 	if err != nil {
 		return err
@@ -352,8 +359,10 @@ func publishOutputDelivery(j Job, store *FileStore, path string, callbacks ...fu
 		return err
 	}
 	defer anchor.Close()
-	if err = checkDeliveryDestination(root, path, j.Delivery.DestinationID); err != nil {
-		return err
+	if j.Delivery != nil {
+		if err = checkDeliveryDestination(root, path, j.Delivery.DestinationID); err != nil {
+			return err
+		}
 	}
 	progress()
 	groups := map[string]FileManifest{}
@@ -371,15 +380,31 @@ func publishOutputDelivery(j Job, store *FileStore, path string, callbacks ...fu
 	for _, prefix := range slices.Sorted(maps.Keys(groups)) {
 		files := groups[prefix]
 		dest := filepath.Join(prefix, j.ID, strconv.Itoa(j.Attempt))
-		receipt := deliveryReceipt{DestinationID: j.Delivery.DestinationID, Execution: j.Delivery.Execution, Machine: j.Machine, Session: j.Session, Policy: asyncNAS + "/1", ManifestSHA256: j.Delivery.ManifestSHA256, Files: files}
+		receipt := deliveryReceipt{Files: files}
+		if j.Delivery != nil {
+			receipt = deliveryReceipt{DestinationID: j.Delivery.DestinationID, Execution: j.Delivery.Execution, Machine: j.Machine, Session: j.Session, Policy: asyncNAS + "/1", ManifestSHA256: j.Delivery.ManifestSHA256, Files: files}
+		} else {
+			for dir := dest; dir != "."; dir = filepath.Dir(dir) {
+				info, err := root.Lstat(dir)
+				if err == nil && !info.IsDir() {
+					return errors.New("output parent is not a directory")
+				}
+				if err != nil && !os.IsNotExist(err) {
+					return err
+				}
+			}
+		}
 		if _, e := root.Lstat(dest); e == nil {
-			if err = verifyDeliveryDirectory(root, dest, receipt, progress); err != nil {
+			if err = verifyDeliveryDirectory(root, dest, receipt, progress); err == nil {
+				if err = syncDeliveryAncestors(root, filepath.Dir(dest), progress); err != nil {
+					return err
+				}
+				continue
+			}
+			// Predecessors also accepted an empty pre-created legacy directory.
+			if j.Delivery != nil || !emptyOutputDirectory(root, dest) {
 				return err
 			}
-			if err = syncDeliveryAncestors(root, filepath.Dir(dest), progress); err != nil {
-				return err
-			}
-			continue
 		} else if !os.IsNotExist(e) {
 			return e
 		}
@@ -410,20 +435,22 @@ func publishOutputDelivery(j Job, store *FileStore, path string, callbacks ...fu
 				return err
 			}
 			progress()
-			store.restoreMissing(files[name].SHA256)
-			src, err := os.Open(store.blob(files[name]))
+			src, err := openBlob(files[name])
 			if err != nil {
-				return err
+				return finalizationErrorFor("output_publication", name, err)
 			}
 			defer src.Close()
-			return writeDeliveryFile(root, filepath.Join(stage, name), io.LimitReader(src, files[name].SizeBytes+1), progress)
+			return finalizationErrorFor("output_publication", name,
+				writeDeliveryFile(root, filepath.Join(stage, name), io.LimitReader(src, files[name].SizeBytes+1), progress))
 		})
 		if err != nil {
 			return err
 		}
-		data, _ := json.Marshal(receipt)
-		if err = writeDeliveryFile(root, filepath.Join(stage, deliveryReceiptName), strings.NewReader(string(data)), progress); err != nil {
-			return err
+		if receipt.Policy != "" {
+			data, _ := json.Marshal(receipt)
+			if err = writeDeliveryFile(root, filepath.Join(stage, deliveryReceiptName), strings.NewReader(string(data)), progress); err != nil {
+				return err
+			}
 		}
 		if err = verifyDeliveryDirectory(root, stage, receipt, progress); err != nil {
 			return err
@@ -437,6 +464,15 @@ func publishOutputDelivery(j Job, store *FileStore, path string, callbacks ...fu
 		}
 	}
 	return nil
+}
+
+func emptyOutputDirectory(root *os.Root, path string) bool {
+	f, err := root.Open(path)
+	if err != nil {
+		return false
+	}
+	_, err = f.Readdirnames(1)
+	return f.Close() == nil && errors.Is(err, io.EOF)
 }
 
 func syncDeliveryAncestors(root *os.Root, path string, callbacks ...func()) error {
@@ -478,22 +514,24 @@ func syncDeliveryDirectory(root *os.Root, path string, callbacks ...func()) erro
 
 func verifyDeliveryDirectory(root *os.Root, path string, receipt deliveryReceipt, callbacks ...func()) error {
 	progress := outputDeliveryProgress(callbacks)
-	f, err := root.Open(filepath.Join(path, deliveryReceiptName))
-	if err != nil {
-		return err
-	}
-	expected, _ := json.Marshal(receipt)
-	actual, e := io.ReadAll(io.LimitReader(f, int64(len(expected))+1))
-	err = errors.Join(e, f.Sync(), f.Close())
-	if err != nil {
-		return err
-	}
-	var decoded deliveryReceipt
-	if json.Unmarshal(actual, &decoded) != nil || identityHash(decoded) != identityHash(receipt) {
-		return errors.New("conflicting delivery receipt")
+	if receipt.Policy != "" {
+		f, err := root.Open(filepath.Join(path, deliveryReceiptName))
+		if err != nil {
+			return err
+		}
+		expected, _ := json.Marshal(receipt)
+		actual, e := io.ReadAll(io.LimitReader(f, int64(len(expected))+1))
+		err = errors.Join(e, f.Sync(), f.Close())
+		if err != nil {
+			return err
+		}
+		var decoded deliveryReceipt
+		if json.Unmarshal(actual, &decoded) != nil || identityHash(decoded) != identityHash(receipt) {
+			return errors.New("conflicting delivery receipt")
+		}
 	}
 	seen := map[string]bool{}
-	err = fs.WalkDir(root.FS(), path, func(p string, d fs.DirEntry, e error) error {
+	err := fs.WalkDir(root.FS(), path, func(p string, d fs.DirEntry, e error) error {
 		if e != nil {
 			return e
 		}
@@ -507,7 +545,7 @@ func verifyDeliveryDirectory(root *os.Root, path string, receipt deliveryReceipt
 		if err != nil {
 			return err
 		}
-		if name == deliveryReceiptName {
+		if name == deliveryReceiptName && receipt.Policy != "" {
 			return nil
 		}
 		ref, ok := receipt.Files[name]
