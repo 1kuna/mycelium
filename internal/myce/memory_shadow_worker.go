@@ -195,10 +195,7 @@ func (s *workerMemoryShadow) sample(w Worker, m *Machine, raw float64, jobs []Jo
 		}
 		expected := stopExpectedRAM(j, &local)
 		a := shadowAttempt(j, expected, readings.RAM, at, period)
-		// Only CPU work on a kernel-contained Linux slice qualifies until
-		// the discrete driver probe. During shadow this changes only a number.
-		a.Lent = platform == shadowLinuxCPU && m.MemoryContainment != nil && m.MemoryContainment.State == "available" &&
-			m.HostMemoryBudgetGB > 0 && a.FootprintGB != nil && at.Sub(readings.RAM.LastGrowth).Seconds() >= reaction
+		a.Lent = shadowRAMLendable(m, j.Memory, platform, a, at.Sub(readings.RAM.LastGrowth).Seconds(), reaction)
 		report.Pools[0].Attempts = append(report.Pools[0].Attempts, a)
 		if j.Spec.Needs.cpuOnly() {
 			continue
@@ -250,6 +247,21 @@ func (s *workerMemoryShadow) sample(w Worker, m *Machine, raw float64, jobs []Jo
 	}
 	s.previous, s.at = report, at
 	return report
+}
+
+// The shadow projection credits only unused growth backed by a clean peak
+// for this work. Keep hint-based, raised, and exclusive reservations intact,
+// along with any explicit minimum.
+func shadowRAMLendable(m *Machine, pools *MemoryPools, platform string, a MemoryShadowAttempt, quiet, reaction float64) bool {
+	if platform != shadowLinuxCPU || m.GPU != "cpu" || len(m.Devices) != 0 ||
+		m.MemoryContainment == nil || m.MemoryContainment.State != "available" ||
+		m.HostMemoryBudgetGB <= 0 || pools == nil || a.FootprintGB == nil || quiet < reaction {
+		return false
+	}
+	ram := pools.RAM
+	peak := max(a.HighWaterGB, *a.FootprintGB)
+	return ram.Learned && !ram.Alone && ram.Evidence.Level == "exact" && ram.Evidence.Runs > 0 &&
+		pools.MinimumGB <= peak && peak < ram.TypicalGB
 }
 
 func stopExpectedRAM(j Job, local *Machine) float64 {

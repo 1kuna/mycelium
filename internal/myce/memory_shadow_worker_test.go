@@ -39,3 +39,59 @@ func TestMemoryShadowSampler(t *testing.T) {
 		t.Fatalf("missing device reading renewed RAM evidence %+v", r)
 	}
 }
+
+func TestMemoryShadowCreditsOnlySettledCleanRAMGrowth(t *testing.T) {
+	const reaction = 11
+	for _, tc := range []struct {
+		name   string
+		change func(*Machine, *MemoryPools, *MemoryShadowAttempt, *float64)
+	}{
+		{name: "clean comparable peak"},
+		{name: "typed hint", change: func(_ *Machine, p *MemoryPools, _ *MemoryShadowAttempt, _ *float64) {
+			p.RAM.Evidence = memoryEstimateEvidence{Level: "hint"}
+		}},
+		{name: "bounded high-water only", change: func(_ *Machine, p *MemoryPools, _ *MemoryShadowAttempt, _ *float64) {
+			p.RAM.Evidence.Runs = 0
+		}},
+		{name: "pressure raise", change: func(_ *Machine, p *MemoryPools, _ *MemoryShadowAttempt, _ *float64) {
+			p.RAM.Evidence.Level = "raised"
+		}},
+		{name: "exclusive retry", change: func(_ *Machine, p *MemoryPools, _ *MemoryShadowAttempt, _ *float64) {
+			p.RAM.Alone = true
+		}},
+		{name: "hard minimum", change: func(_ *Machine, p *MemoryPools, _ *MemoryShadowAttempt, _ *float64) {
+			p.MinimumGB = 4
+		}},
+		{name: "no contained slice", change: func(m *Machine, _ *MemoryPools, _ *MemoryShadowAttempt, _ *float64) {
+			m.MemoryContainment = nil
+		}},
+		{name: "unqualified accelerator host", change: func(m *Machine, _ *MemoryPools, _ *MemoryShadowAttempt, _ *float64) {
+			m.Devices = []MachineDevice{{ID: "card", Platform: "xpu"}}
+		}},
+		{name: "no fresh footprint", change: func(_ *Machine, _ *MemoryPools, a *MemoryShadowAttempt, _ *float64) {
+			a.FootprintGB = nil
+		}},
+		{name: "recent growth", change: func(_ *Machine, _ *MemoryPools, _ *MemoryShadowAttempt, quiet *float64) {
+			*quiet = reaction - 1
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := Machine{GPU: "cpu", HostMemoryBudgetGB: 16, MemoryContainment: &MemoryContainment{State: "available"}}
+			pools := MemoryPools{RAM: memoryPoolEstimate{TypicalGB: 4, ChargeGB: 4, Learned: true, Evidence: memoryEstimateEvidence{Level: "exact", Runs: 3}}}
+			a := MemoryShadowAttempt{ExpectedGB: 4, HighWaterGB: 2, FootprintGB: shadowGB(1)}
+			quiet := float64(reaction)
+			if tc.change != nil {
+				tc.change(&m, &pools, &a, &quiet)
+			}
+			a.Lent = shadowRAMLendable(&m, &pools, shadowLinuxCPU, a, quiet, reaction)
+			p := MemoryShadowPool{Name: "ram", CapacityGB: 16, FreeGB: shadowGB(12), Attempts: []MemoryShadowAttempt{a}}
+			p.sum()
+			if want := tc.change == nil; a.Lent != want {
+				t.Fatalf("lendable = %t, want %t", a.Lent, want)
+			}
+			if a.Lent && *p.SlackGB != 11 {
+				t.Fatalf("projected room with clean peak = %v GiB, want 11", *p.SlackGB)
+			}
+		})
+	}
+}
