@@ -524,7 +524,7 @@ func TestWarmPiecesBoundaryYieldsSharedRAMAcrossCards(t *testing.T) {
 	m := m3Machine()
 	m.Capabilities = append(m.Capabilities, warmPiecesCapability)
 	machineCheck(t, q, m)
-	s.Needs.HostMemoryGB = 24
+	s.Needs.MinHostMemoryGB = 24
 	s.Needs.GPU = &GPUSelection{Devices: []string{"0"}}
 	s.AllowedMachines = []string{m.ID}
 	j := submit(t, q, s)
@@ -535,7 +535,7 @@ func TestWarmPiecesBoundaryYieldsSharedRAMAcrossCards(t *testing.T) {
 	a := warmNext(t, q, run, "a")
 	peer := spec("experiment")
 	peer.Project = "another-project"
-	peer.Needs.HostMemoryGB = 16
+	peer.Needs.MinHostMemoryGB = 16
 	peer.Needs.GPU = &GPUSelection{Devices: []string{"1"}}
 	peer.AllowedMachines = []string{m.ID}
 	waiting := submit(t, q, peer)
@@ -703,7 +703,7 @@ func TestWarmPiecesBoundaryYieldsToCardGroup(t *testing.T) {
 	q, clock, _, s := warmFixture(t)
 	m := m3Machine()
 	m.Capabilities = append(m.Capabilities, warmPiecesCapability)
-	s.Needs.MemoryGB = 6
+	s.Needs.MinDeviceMemoryGB = 6
 	s.Needs.GPU = &GPUSelection{Devices: []string{"0"}}
 	s.AllowedMachines = []string{m.ID}
 	parent := submit(t, q, s)
@@ -717,7 +717,7 @@ func TestWarmPiecesBoundaryYieldsToCardGroup(t *testing.T) {
 	a := warmNext(t, q, run, "a")
 	peer := spec("experiment")
 	peer.Project, peer.AllowedMachines = "another-project", []string{m.ID}
-	peer.Needs.MemoryGB = 12 // Six GiB on each eight-GiB card.
+	peer.Needs.MinDeviceMemoryGB = 12 // Six GiB on each eight-GiB card.
 	waiting := submit(t, q, peer)
 	clock.Advance(time.Second)
 	warmSuccess(t, q, run, a)

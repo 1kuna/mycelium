@@ -204,7 +204,7 @@ func TestMachineCompletionPlanningCreditBound(t *testing.T) {
 				clock.Advance(time.Second)
 			}
 			production := spec("production")
-			production.Needs.HostMemoryGB = 1 // Keep this test about card release credit, with known RAM demand.
+			production.Needs.MinDeviceMemoryGB, production.Needs.MinHostMemoryGB = 8, 1
 			submit(t, q, production)
 			got := job(t, q, b.ID)
 			if (got.State == "stopping") != afterBound {

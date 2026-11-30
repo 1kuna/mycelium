@@ -223,17 +223,28 @@ func TestDevWorkerCacheBudgetTrimsGrowingCache(t *testing.T) {
 	if err != nil || grown <= limit {
 		t.Fatalf("compiler cache did not grow beyond budget: %d %v", grown, err)
 	}
-	// Collection records its next due time after the initial inventory, while
-	// the worker schedules retention from the time that inventory was queued.
-	if _, err := clock.advance((2 * time.Minute).Seconds()); err != nil {
+	// The cache-budget file is written mid-sweep. Wait for the completed
+	// hygiene report before advancing past its next collection deadline.
+	var next time.Time
+	await(t, func() bool {
+		d.Queue.mu.Lock()
+		defer d.Queue.mu.Unlock()
+		for _, m := range d.Queue.s.Machines {
+			if m.HygieneCollection != nil {
+				next = m.HygieneCollection.NextAt
+			}
+		}
+		return next.After(clock.Now())
+	})
+	if _, err := clock.advance((time.Until(next) + time.Second).Seconds()); err != nil {
 		t.Fatal(err)
 	}
 	await(t, func() bool {
 		var ok bool
 		after, ok = read()
-		return ok && after.At.After(before.At) && after.ReclaimedBytes > 0
+		return ok && after.At.After(before.At)
 	})
-	if after.AllocatedBytes > limit {
+	if after.ReclaimedBytes == 0 || after.AllocatedBytes > limit {
 		t.Fatalf("real dev worker kept over-budget cache: %+v", after)
 	}
 	t.Logf("above floor: free=%d, cache grew to at least %d, trimmed to %d allocated bytes (budget %d)",

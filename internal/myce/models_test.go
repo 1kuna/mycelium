@@ -346,7 +346,9 @@ func TestModelCallNotBlockedByBatchThatCannotReclaimMemory(t *testing.T) {
 	q, _, m := modelFixture(t)
 	addModelCall(t, q, "production")
 	reportModel(t, q, m, "ready")
-	submit(t, q, spec("deadline"))
+	batch := spec("deadline")
+	batch.Needs.MinDeviceMemoryGB = 8
+	submit(t, q, batch)
 	c := addModelCall(t, q, "experiment")
 	if c.Machine != m.ID {
 		t.Fatal("batch which cannot reclaim production model blocks calls to that model")

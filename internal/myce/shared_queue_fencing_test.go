@@ -689,23 +689,27 @@ func TestSharedQueueMemberRetriesControlAfterPostgresTimeout(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
 	defer cancel()
-	refused := make(chan struct{}, 1)
-	c := member.client
-	c.HTTP = &http.Client{Timeout: 2 * time.Second, Transport: proofRoundTrip(func(req *http.Request) (*http.Response, error) {
-		res, err := http.DefaultTransport.RoundTrip(req)
-		// A renewal on the same locked row can retire the turn first. The
-		// queue fence then closes the in-flight socket instead of replying.
-		if req.Header.Get(sharedTurnHeader) != "" && (err != nil || res.StatusCode == http.StatusServiceUnavailable) {
-			select {
-			case refused <- struct{}{}:
-			default:
-			}
-		}
-		return res, err
-	})}
-	w := Worker{Client: c, Interval: 25 * time.Millisecond, launchCtx: ctx}
+	checkin := Checkin{Machine: m, AttemptProtocol: keyedAttemptProtocol, period: time.Second,
+		Attempts: []AttemptReport{{Execution: Execution{ID: j.ID, Attempt: j.Attempt}, Session: j.Session}}}
 	handshake := func(path string, in any) {
 		t.Helper()
+		refused := make(chan struct{}, 1)
+		oldTurn := strconv.FormatInt(turn.number, 10)
+		c := member.client
+		c.HTTP = &http.Client{Timeout: 2 * time.Second, Transport: proofRoundTrip(func(req *http.Request) (*http.Response, error) {
+			res, err := http.DefaultTransport.RoundTrip(req)
+			// A renewal on the same locked row can retire the turn first. The
+			// queue fence then closes the in-flight socket instead of replying.
+			if req.URL.Path == path && req.Header.Get(sharedTurnHeader) == oldTurn &&
+				(err != nil || res.StatusCode == http.StatusServiceUnavailable) {
+				select {
+				case refused <- struct{}{}:
+				default:
+				}
+			}
+			return res, err
+		})}
+		w := Worker{Client: c, Interval: 25 * time.Millisecond, launchCtx: ctx}
 		tx, err := a.begin(ctx)
 		if err != nil {
 			t.Fatal(err)
@@ -735,10 +739,31 @@ func TestSharedQueueMemberRetriesControlAfterPostgresTimeout(t *testing.T) {
 		if err := tx.Rollback(); err != nil {
 			t.Fatal(err)
 		}
-		turn = proofLeader(t, a, member, turn.number)
-		proofCheckin(t, member.client, m)
-		if err := <-done; err != nil {
-			t.Fatalf("%s lost its attempt after a PostgreSQL timeout: %v", path, err)
+		oldNumber := turn.number
+		var reportedTurn int64
+		var handshakeErr error
+		// A real worker checks in independently of its pending launch or
+		// start request. If a promotion is itself retired while recovering,
+		// report the same attempt to the next ready turn as well.
+		proofEventuallyContext(t, ctx, path+" recovery of the original attempt", func(ctx context.Context) bool {
+			select {
+			case handshakeErr = <-done:
+				return true
+			default:
+			}
+			current, err := a.current(ctx)
+			if err != nil || !current.ready || current.number <= max(oldNumber, reportedTurn) {
+				return false
+			}
+			var reply Reply
+			if err := member.client.Call(ctx, http.MethodPost, "/api/workers/checkin", checkin, &reply); err == nil {
+				reportedTurn = current.number
+				turn = current
+			}
+			return false
+		})
+		if handshakeErr != nil || reportedTurn == 0 {
+			t.Fatalf("%s did not reconcile after a PostgreSQL timeout: reported turn=%d err=%v", path, reportedTurn, handshakeErr)
 		}
 	}
 	handshake("/api/workers/launch", workerLaunchRequest{HostLaunch: HostLaunch{Kind: "batch", Key: j.ID, Attempt: strconv.Itoa(j.Attempt), Machine: m.ID, Session: m.Session}})

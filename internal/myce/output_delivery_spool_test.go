@@ -83,7 +83,7 @@ func TestOutputDeliverySpoolUsesManagedRetention(t *testing.T) {
 	}
 	w := recoveryWorker(t)
 	w.Client, w.Clock, w.Machine = deliveryClient(t, q), clock, machine(prepared.Machine, "fake", prepared.Session)
-	w.control = &processControl{}
+	w.control, w.LogRetention = &processControl{}, testLogRetention
 	store, err := w.openStore()
 	if err != nil {
 		t.Fatal(err)
@@ -103,8 +103,19 @@ func TestOutputDeliverySpoolUsesManagedRetention(t *testing.T) {
 		t.Fatalf("accepted actor did not finish: finished=%t err=%v state=%+v", finished, err, store.state)
 	}
 	spool := deliverySpoolPath(prepared, store.dir)
-	// Cleanup authorization lives in the ordinary durable worker state, outside
-	// the deleted directory. A partial delete cannot strand the completion actor.
+	if got := job(t, q, prepared.ID); !deliveryPending(got) || store.state.PublishedAttempt != nil {
+		t.Fatalf("queue accepted the result before NAS verification: delivery=%+v local marker=%+v", got.Delivery, store.state.PublishedAttempt)
+	}
+	retain := func() error { return w.retainWorkerFiles(ctx, store.dir, clock.Now()) }
+	if err := retain(); err != nil {
+		t.Fatal("pending delivery retention:", err)
+	}
+	if _, err := os.Stat(filepath.Join(spool, "manifest.json")); err != nil {
+		t.Fatal("pending delivery lost its spool:", err)
+	}
+	awaitDeliveryState(t, q, prepared.ID, "verified")
+	// Exact queue custody authorizes collection after NAS verification. A
+	// partial delete cannot strand the spool once its manifest is gone.
 	dataDir := filepath.Join(spool, "data")
 	if os.Geteuid() != 0 {
 		// Retention can now repair owner-read-only directories. Deny reads to
@@ -119,15 +130,14 @@ func TestOutputDeliverySpoolUsesManagedRetention(t *testing.T) {
 		if _, err := os.Stat(filepath.Join(spool, "manifest.json")); !errors.Is(err, os.ErrNotExist) {
 			t.Fatal("partial deletion retained manifest", err)
 		}
-		if err := workerRetention(store.dir, clock.Now(), testLogRetention); !errors.Is(err, os.ErrPermission) {
+		if err := retain(); !errors.Is(err, os.ErrPermission) {
 			t.Fatalf("unreadable data did not refuse retention: %v", err)
 		}
 		if err := os.Chmod(dataDir, 0700); err != nil {
 			t.Fatal(err)
 		}
-		clock.Advance(AttemptFilesGrace + time.Second)
 	}
-	if err := workerRetention(store.dir, clock.Now(), testLogRetention); err != nil {
+	if err := retain(); err != nil {
 		t.Fatal("managed cleanup did not recover", err)
 	}
 	if _, err := os.Stat(spool); !os.IsNotExist(err) {

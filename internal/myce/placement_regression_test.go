@@ -101,7 +101,7 @@ func TestPlacementLinuxFreshHostAllowance(t *testing.T) {
 		}
 		s := spec("production")
 		s.Resumable = false
-		s.Needs.MemoryGB, s.Needs.HostMemoryGB = 1, hostNeed
+		s.Needs.MinDeviceMemoryGB, s.Needs.MinHostMemoryGB = 1, hostNeed
 		s.Needs.Platform = Platform{Required: []string{"xpu"}}
 		j := submit(t, q, s)
 		run := check(t, q, m, nil).Job
