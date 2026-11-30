@@ -3,8 +3,6 @@
 package myce
 
 import (
-	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -17,7 +15,7 @@ import (
 func (w Worker) nativeDeclaredRoots(spool string) (read, execute []string, err error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nativeIsolationRefusal("native_isolation_home", err)
 	}
 	forbidden := []string{string(filepath.Separator), home, w.JobFileRoot, filepath.Join(home, ".local/share/mycelium")}
 	if c := w.ServiceConfig; c != nil {
@@ -30,15 +28,15 @@ func (w Worker) nativeDeclaredRoots(spool string) (read, execute []string, err e
 		var roots []string
 		for _, path := range paths {
 			if !filepath.IsAbs(path) || strings.ContainsAny(path, "\x00\r\n*?[]~") {
-				return nil, errors.New("native_isolation_grant_invalid: declare an absolute literal file or directory")
+				return nil, nativeIsolationRefusal("native_isolation_grant_invalid", nil)
 			}
 			root, err := filepath.EvalSymlinks(path)
 			if err != nil {
-				return nil, fmt.Errorf("native_isolation_grant_invalid: %w", err)
+				return nil, nativeIsolationRefusal("native_isolation_grant_invalid", err)
 			}
 			info, err := os.Stat(root)
 			if err != nil || !info.IsDir() && !info.Mode().IsRegular() {
-				return nil, errors.New("native_isolation_grant_invalid: grant must name a regular file or directory")
+				return nil, nativeIsolationRefusal("native_isolation_grant_invalid", err)
 			}
 			for _, path := range forbidden {
 				if path == "" {
@@ -46,10 +44,10 @@ func (w Worker) nativeDeclaredRoots(spool string) (read, execute []string, err e
 				}
 				protected, err := nativeResolvedPath(path)
 				if err != nil {
-					return nil, err
+					return nil, nativeIsolationRefusal("native_isolation_runtime_path", err)
 				}
 				if nativePathContains(root, protected) {
-					return nil, errors.New("native_isolation_grant_too_broad: filesystem, home, NAS and installed Mycelium roots cannot be declared")
+					return nil, nativeIsolationRefusal("native_isolation_grant_too_broad", nil)
 				}
 			}
 			roots = append(roots, root)
@@ -80,7 +78,7 @@ func nativeReadOnlyOverlap(read, other []string) error {
 		}
 		root, err := nativeResolvedPath(root)
 		if err != nil {
-			return err
+			return nativeIsolationRefusal("native_isolation_runtime_path", err)
 		}
 		for _, path := range other {
 			if path == "" {
@@ -88,10 +86,10 @@ func nativeReadOnlyOverlap(read, other []string) error {
 			}
 			path, err := nativeResolvedPath(path)
 			if err != nil {
-				return err
+				return nativeIsolationRefusal("native_isolation_runtime_path", err)
 			}
 			if nativePathContains(root, path) || nativePathContains(path, root) {
-				return errors.New("native_isolation_grant_overlap: read-only root overlaps an executable or writable root")
+				return nativeIsolationRefusal("native_isolation_grant_overlap", nil)
 			}
 		}
 	}
@@ -104,7 +102,7 @@ func nativeReadOnlyOverlap(read, other []string) error {
 func (w Worker) validateNativeReadGrants(read []string, spool string) error {
 	home, err := os.UserHomeDir()
 	if err != nil {
-		return err
+		return nativeIsolationRefusal("native_isolation_home", err)
 	}
 	// Storage ancestors contain legitimate cache/model subtrees. Private
 	// content trees permit neither an enclosing grant nor a grant inside them.
@@ -145,7 +143,7 @@ func (w Worker) validateNativeReadGrants(read []string, spool string) error {
 		}
 		grant, err := nativeResolvedPath(grant)
 		if err != nil {
-			return err
+			return nativeIsolationRefusal("native_isolation_runtime_path", err)
 		}
 		for _, private := range protected {
 			if private.path == "" {
@@ -153,10 +151,10 @@ func (w Worker) validateNativeReadGrants(read []string, spool string) error {
 			}
 			path, err := nativeResolvedPath(private.path)
 			if err != nil {
-				return err
+				return nativeIsolationRefusal("native_isolation_runtime_path", err)
 			}
 			if contains(grant, path) || !private.allowChildren && contains(path, grant) {
-				return errors.New("native_isolation_runtime_overlap: runtime read root overlaps protected worker storage; install state and credentials outside runtime roots")
+				return nativeIsolationRefusal("native_isolation_runtime_overlap", nil)
 			}
 		}
 	}

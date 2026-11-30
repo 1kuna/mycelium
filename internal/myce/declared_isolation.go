@@ -134,11 +134,11 @@ func (w Worker) isolateNativeAttempt(j *Job, namespace *nativeNamespace, cmd *ex
 	}
 	root, err := filepath.EvalSymlinks(work)
 	if err != nil {
-		return err
+		return nativeIsolationRefusal("native_isolation_work_root", err)
 	}
 	dir, err := filepath.EvalSymlinks(cmd.Dir)
 	if err != nil {
-		return err
+		return nativeIsolationRefusal("native_isolation_workdir", err)
 	}
 	if rel, err := filepath.Rel(root, dir); err != nil || rel != "." && !filepath.IsLocal(rel) {
 		return reject("native_workdir_containment", nil)

@@ -992,7 +992,7 @@ func (w Worker) startContext(ctx context.Context, s *workerStore, j Job) (starte
 	isolateErr := w.isolateNativeAttempt(&j, nil, cmd, s.dir, executionWork, env, nil, true)
 	finishSandbox()
 	if err := isolateErr; err != nil {
-		return nil, s.startFailure(j, launchRefused, reject("native_isolation", err))
+		return nil, s.startFailure(j, launchRefused, reject(nativeIsolationSetup, err))
 	}
 	timing.enter(launchSupervisor)
 	cmd.SysProcAttr = commandProcessAttributes()
