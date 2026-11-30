@@ -70,7 +70,10 @@ func TestEnrollmentReleaseSignedUpdatePreservesCatalogs(t *testing.T) {
 	if !reflect.DeepEqual(current.Manifest, next) || current.Origin != request["origin"] {
 		t.Errorf("default invite still uses old release: %+v", current)
 	}
-	if !reflect.DeepEqual(q.environments, environments) || !reflect.DeepEqual(q.models, models) {
+	configuredModels := q.models
+	configuredModels.registration = nil // Compare the declaration, excluding its derived index.
+	if !reflect.DeepEqual(q.environments, environments) || !reflect.DeepEqual(configuredModels, models) ||
+		modelConfigHash(q.models) != modelConfigHash(models) {
 		t.Error("approval changed environment/model catalogs")
 	}
 	// Project NAS identity without changing this persisted signed approval.

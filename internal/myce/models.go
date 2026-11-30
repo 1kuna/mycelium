@@ -336,8 +336,9 @@ func (q *Queue) ConfigureModels(c ModelConfig) error {
 	}
 	// Copy and index the immutable registration before acquiring a queue turn.
 	// The observation copy drops fields that only a local launcher can use.
-	hash := modelConfigHash(c)
+	hash, legacyHash := modelConfigHash(c), c.legacyHash
 	c = copyObservationValue(reflect.ValueOf(c)).Interface().(ModelConfig)
+	c.legacyHash = legacyHash
 	registration := &modelRegistration{models: c.Models, byName: make(map[string]int, len(c.Models)), hash: hash}
 	for i, m := range c.Models {
 		registration.byName[m.Name] = i
