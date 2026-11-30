@@ -92,21 +92,9 @@ func TestSharedInputReadinessAffinityAndBudget(t *testing.T) {
 	}
 }
 
-func TestExtensionSharedInputsRequireNewWorkerCapability(t *testing.T) {
+func TestExtensionSharedInputsAcceptAnEligibleWorker(t *testing.T) {
 	input := SharedInput{NAS: "input", SHA256: digestBytes([]byte("a")), SizeBytes: 1}
 	s := Spec{Kind: "sample", SharedInputs: map[string]SharedInput{"data": input}}
-	old := &Machine{Capabilities: []string{"shared_inputs_v1"}}
-	if sharedInputsFit(s, old) {
-		t.Fatal("old worker could accept a NAS-output extension job")
-	}
-	upgraded := &Machine{Capabilities: []string{"shared_inputs_v1", "extension_shared_inputs_v1"}}
-	if !sharedInputsFit(s, upgraded) {
-		t.Fatal("upgraded worker refused extension shared input")
-	}
-	s.Kind = ""
-	if !sharedInputsFit(s, old) {
-		t.Fatal("old worker lost plain shared input compatibility")
-	}
 	q, _ := fixture(t)
 	e := fakeExtension(t)
 	if err := q.AddExtension(e); err != nil {

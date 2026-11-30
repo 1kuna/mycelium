@@ -290,10 +290,10 @@ func (q *Queue) structuralDemandPolicy(j *Job, m *Machine) bool {
 }
 
 func (q *Queue) structuralDemandPolicyIgnoringMaintenance(j *Job, m *Machine) bool {
-	if q.sharedHostAdmissionRefusal(j, m) != "" || q.variantParityHold(j, m) != nil || !dependencyReady(j) || m.Recovering || cancelled(j) || !logPolicyFits(j.Spec.Logs, m) || availabilityBlocked(m) || !q.jobAllowsMachine(j, m.ID) {
+	if q.sharedHostAdmissionRefusal(j, m) != "" || q.variantParityHold(j, m) != nil || !dependencyReady(j) || m.Recovering || cancelled(j) || availabilityBlocked(m) || !q.jobAllowsMachine(j, m.ID) {
 		return false
 	}
-	if model, ok := q.model(j.Spec.Needs.Model); ok && (!logPolicyFits(model.Logs, m) || !modelFenceAllows(model, m) || !q.projectAllows(model.Project, m.ID)) {
+	if model, ok := q.model(j.Spec.Needs.Model); ok && (!modelFenceAllows(model, m) || !q.projectAllows(model.Project, m.ID)) {
 		return false
 	}
 	return q.checkpointTargetAdmission(j, m) == nil

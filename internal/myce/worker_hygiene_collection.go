@@ -586,7 +586,7 @@ func publicWorkerCollection(m *Machine) {
 		s := *r.Scratch
 		s.Reasons = map[string]int64{}
 		for reason, bytes := range r.Scratch.Reasons {
-			name := code(reason, "unknown", "unknown_job", "unresolved_custody", "parked_storage_custody", "pending_delivery", "unique_unreleased", "file_retention", "recoverable_attempt", "unknown_folder", "active", "pending_replay", "queue_unavailable", "local_custody", "collection_failed", "mount_boundary")
+			name := code(reason, "unknown", "unknown_job", "unresolved_custody", "pending_delivery", "unique_unreleased", "file_retention", "recoverable_attempt", "unknown_folder", "active", "pending_replay", "queue_unavailable", "local_custody", "collection_failed", "mount_boundary")
 			s.Reasons[name] += bytes
 		}
 		r.Scratch = &s

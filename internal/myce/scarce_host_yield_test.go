@@ -555,40 +555,6 @@ func TestScarceHostYieldConvenienceDevicePinIsNotUniqueness(t *testing.T) {
 	}
 }
 
-func TestScarceHostYieldDestinationProtocolRechecked(t *testing.T) {
-	for _, fence := range []string{"dispatch", "launch"} {
-		t.Run(fence, func(t *testing.T) {
-			q, _, _, b, run := yieldFixture(t, false)
-			yieldDemand(t, q)
-			authorizeYield(t, q, run)
-			saveYieldGeneration(t, job(t, q, run.ID), 2)
-			g := int64(2)
-			r := result(run, false)
-			r.Interrupted, r.FinalCheckpointGeneration = true, &g
-			if err := q.Complete(r); err != nil {
-				t.Fatal(err)
-			}
-			if fence == "dispatch" {
-				b.Capabilities = []string{"native_isolation_landlock"}
-				if next := assignedJob(machineCheck(t, q, b)); next != nil {
-					t.Fatal("older worker accepted yielded work", next)
-				}
-			} else {
-				next := assignedJob(machineCheck(t, q, b))
-				if next == nil || next.ID != run.ID {
-					t.Fatal("missing resume offer", next)
-				}
-				if err := q.update(func() error { q.touchMachine(b.ID).Capabilities = []string{"native_isolation_landlock"}; return nil }); err != nil {
-					t.Fatal(err)
-				}
-				if err := q.Started(result(next, false)); !errors.Is(err, ErrStale) {
-					t.Fatal("old worker passed yielded launch fence", err)
-				}
-			}
-		})
-	}
-}
-
 func TestScarceHostYieldRequiresRealUniquenessAndCompatibility(t *testing.T) {
 	for _, gap := range []string{"busy-peer", "stale-peer", "maintained-peer", "auto-memory-peer", "unavailable", "unqualified", "incompatible", "no-checkpoint", "production", "not-opted-in", "protected"} {
 		t.Run(gap, func(t *testing.T) {

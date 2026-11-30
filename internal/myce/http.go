@@ -979,12 +979,6 @@ func (c Client) Call(ctx context.Context, method, path string, in, out any) erro
 			wireIn, _ = stopTimelineWireInput(wireIn, false)
 			err = c.callWatched(ctx, method, path, wireIn, out)
 		}
-		if method == http.MethodPost && path == "/api/workers/complete" && requestDecodeRefused(err) {
-			if legacy, changed := legacyCompletionInput(wireIn); changed {
-				wireIn = legacy
-				err = c.callWatched(ctx, method, path, wireIn, out)
-			}
-		}
 		if (faultFields || stagingFields || launchFields || ramFields) && requestDecodeRefused(err) {
 			// A staging-capable predecessor can reject launch timings alone.
 			launchDowngrade := launchFields && !c.launchTimingWire.Load()

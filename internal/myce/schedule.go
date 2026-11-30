@@ -57,7 +57,6 @@ func fitsTargetResourcesChecked(j *Job, m *Machine, memory float64, report *targ
 		report.check(j.Spec.Needs.cpuOnly() || m.GPU != "cpu" || j.Spec.cpuFallback(), "platform") &&
 		report.check(cpuFits(j, m), "cores") &&
 		report.check(!cancelled(j), "cancelled") &&
-		report.check(logPolicyFits(j.Spec.Logs, m), "log policy") &&
 		report.check(!availabilityBlocked(m), "availability") &&
 		report.check(capabilityFits(j, m), "hardware capacity") &&
 		report.check(extensionCanRun(j, m), "extension") &&

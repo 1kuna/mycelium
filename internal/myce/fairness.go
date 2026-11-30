@@ -692,9 +692,6 @@ func (q *Queue) waitHold(j *Job, scans ...*placementScan) *Hold {
 			return newHold("no_matching_device", "no_matching_device: no selected device is online and compatible")
 		}
 	}
-	if reason := q.logsWaitingReason(j); reason != "" {
-		return newHold("log_policy", reason)
-	}
 	if reason := q.capReason(j); reason != "" {
 		return newHold("project_cap", reason)
 	}

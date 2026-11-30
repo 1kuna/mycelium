@@ -183,7 +183,6 @@ func testFileOwnershipCollectorAgreement(t *testing.T) {
 		{name: "unsettled upload claim", keeper: "input_claim", protected: true},
 		{name: "legacy checkpoint", keeper: "checkpoint", protected: true},
 		{name: "delayed delivery", keeper: "pending_delivery", protected: true},
-		{name: "unknown worker custody", keeper: "worker_local_custody", protected: true},
 		{name: "recent publication", recent: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -219,9 +218,6 @@ func testFileOwnershipCollectorAgreement(t *testing.T) {
 					case "pending_delivery":
 						other.OutputRefs = FileManifest{"foreign-output": ref}
 						other.Delivery = &OutputDelivery{State: "pending"}
-					case "worker_local_custody":
-						other.Attempt = 1
-						other.LocalOutputs = &TaskOutputCustody{Files: FileManifest{"foreign-local": ref}}
 					}
 					return nil
 				}); err != nil {

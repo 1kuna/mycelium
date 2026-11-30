@@ -145,8 +145,7 @@ func (e Environment) Key() string {
 }
 
 type Spec struct {
-	leaseStage bool          // Internal placement policy used when projecting an explicit production lease.
-	Resident   *retiredField `json:"resident,omitempty" yaml:"resident,omitempty"`
+	leaseStage bool // Internal placement policy used when projecting an explicit production lease.
 	// Supersedes explicitly replaces this same-project job for completion delivery.
 	Supersedes       string `json:"supersedes,omitempty" yaml:"supersedes,omitempty"`
 	CheckpointPolicy string `json:"checkpoint_policy,omitempty" yaml:"-"`
@@ -156,14 +155,11 @@ type Spec struct {
 	// Typed placement reasons keep the corresponding authored selector strict.
 	RequirementReasons map[string]string `json:"requirement_reasons,omitempty" yaml:"requirement_reasons,omitempty"`
 
-	OutputDestination *OutputDestination     `json:"output_destination,omitempty" yaml:"output_destination,omitempty"`
-	OutputRetention   string                 `json:"output_retention,omitempty" yaml:"output_retention,omitempty"`
-	StorageProtocol   string                 `json:"storage_protocol,omitempty" yaml:"storage_protocol,omitempty"`
-	Portable          bool                   `json:"portable,omitempty" yaml:"portable,omitempty"`
-	OutputDelivery    string                 `json:"output_delivery,omitempty" yaml:"output_delivery,omitempty"`
-	Isolation         string                 `json:"isolation,omitempty" yaml:"isolation,omitempty"`
-	Reason            string                 `json:"reason,omitempty" yaml:"reason,omitempty"`
-	SharedInputs      map[string]SharedInput `json:"shared_inputs,omitempty" yaml:"shared_inputs,omitempty"`
+	Portable       bool                   `json:"portable,omitempty" yaml:"portable,omitempty"`
+	OutputDelivery string                 `json:"output_delivery,omitempty" yaml:"output_delivery,omitempty"`
+	Isolation      string                 `json:"isolation,omitempty" yaml:"isolation,omitempty"`
+	Reason         string                 `json:"reason,omitempty" yaml:"reason,omitempty"`
+	SharedInputs   map[string]SharedInput `json:"shared_inputs,omitempty" yaml:"shared_inputs,omitempty"`
 	// ModelSnapshots name exact hub snapshots exposed read-only as MYCE_MODEL_<NAME>.
 	ModelSnapshots map[string]ModelSnapshot `json:"model_snapshots,omitempty" yaml:"model_snapshots,omitempty"`
 	// PrepareSource extracts the validated CLI snapshot before member launch,
@@ -268,9 +264,6 @@ func (s Spec) Validate() error {
 			return reject("job_placement_invalid", errors.New("excluded_machines excludes every job allowed_machines entry"))
 		}
 	}
-	if s.StorageProtocol != "" || s.OutputDestination != nil || s.OutputRetention != "" {
-		return errors.New(parkedStorageReason)
-	}
 	if err := validateLocalFirst(s); err != nil {
 		return err
 	}
@@ -358,7 +351,7 @@ func (s Spec) Validate() error {
 		}
 		return rejectIf("job_program_invalid", validateExtensionJob(s))
 	}
-	if s.Kind == "" && !s.ephemeral() && (len(s.Inputs)+len(s.Args) > 0 || (len(s.Outputs) > 0 && len(s.Files) == 0 && !sharedReaders(s) && s.After == nil && s.OutputDelivery == "" && s.StorageProtocol == "") || s.SizeHint.MemoryGB != 0 || s.SizeHint.HostMemoryGB != 0) {
+	if s.Kind == "" && !s.ephemeral() && (len(s.Inputs)+len(s.Args) > 0 || (len(s.Outputs) > 0 && len(s.Files) == 0 && !sharedReaders(s) && s.After == nil && s.OutputDelivery == "") || s.SizeHint.MemoryGB != 0 || s.SizeHint.HostMemoryGB != 0) {
 		return reject("job_program_invalid", errors.New("inputs, outputs, args and size_hint require a kind/program job"))
 	}
 	// A missing figure is estimated by the queue, not a
@@ -535,8 +528,6 @@ type Job struct {
 	PauseRevision          uint64                     `json:"pause_revision,omitempty"`
 	Control                *JobControl                `json:"control,omitempty"`
 	ExecutionRelease       string                     `json:"execution_release,omitempty"`
-	LocalOutputs           *TaskOutputCustody         `json:"local_outputs,omitempty"`
-	StorageAllocation      *StorageAllocation         `json:"storage_allocation,omitempty"`
 	PayloadDiskWait        *payloadDiskWait           `json:"payload_disk_wait,omitempty"`
 	StorageEnvelope        *JobStorageEnvelope        `json:"storage_envelope,omitempty"`
 	StorageAttempts        []AttemptStorageFacts      `json:"storage_attempts,omitempty"`
@@ -708,7 +699,6 @@ type Machine struct {
 
 	// ToolInventory maps the native PATH (empty key) and prepared environment keys to executable names.
 	ToolInventory          map[string][]string    `json:"tool_inventory,omitempty"`
-	OutputDestinationIDs   []string               `json:"output_destination_ids,omitempty"`
 	SharedHost             *SharedHostProfile     `json:"shared_host,omitempty"`        // Worker acknowledgement.
 	SharedHostReason       string                 `json:"shared_host_reason,omitempty"` // Queue admission diagnostic.
 	SharedHostPressure     *SharedHostPressure    `json:"shared_host_pressure,omitempty"`
@@ -731,14 +721,12 @@ type Machine struct {
 	CPUIsolation           string                 `json:"cpu_isolation,omitempty"`
 	sharedInputClaims      map[string]SharedInput
 	cpuLedger              bool
-	CPUReserveCores        int          `json:"cpu_reserve_cores,omitempty"`
-	CPUBudgetCores         int          `json:"cpu_budget_cores,omitempty"`
-	EffectiveCPUCores      int          `json:"effective_cpu_cores"`
-	CPUInUseCores          int          `json:"cpu_in_use_cores"`
-	FreeCPUCores           int          `json:"free_cpu_cores"`
-	CPUCapacityReason      string       `json:"cpu_capacity_reason,omitempty"`
-	DockerCause            retiredField `json:"docker_cause,omitzero"`      // Previous release only (MY-49).
-	BenchmarkPending       retiredField `json:"benchmark_pending,omitzero"` // Previous release only (MY-49).
+	CPUReserveCores        int    `json:"cpu_reserve_cores,omitempty"`
+	CPUBudgetCores         int    `json:"cpu_budget_cores,omitempty"`
+	EffectiveCPUCores      int    `json:"effective_cpu_cores"`
+	CPUInUseCores          int    `json:"cpu_in_use_cores"`
+	FreeCPUCores           int    `json:"free_cpu_cores"`
+	CPUCapacityReason      string `json:"cpu_capacity_reason,omitempty"`
 
 	ControlPlaneCPUCores     float64 `json:"control_plane_cpu_cores,omitempty"`
 	cpuCapacityBeforeControl int
@@ -777,9 +765,8 @@ type Machine struct {
 	MemoryEnforcement           string              `json:"memory_enforcement,omitempty"`
 	HostMemoryBudgetGB          float64             `json:"host_memory_budget_gb,omitempty"`
 	MemoryCeilingSlackGB        float64             `json:"memory_ceiling_slack_gb,omitempty"`
-	DockerCleanup               retiredField        `json:"docker_cleanup,omitzero"` // Previous release only (MY-49).
-	Disabled                    string              `json:"disabled,omitempty"`      // Status-only queue maintenance projection.
-	LastResort                  bool                `json:"last_resort,omitempty"`   // Status-only queue placement policy.
+	Disabled                    string              `json:"disabled,omitempty"`    // Status-only queue maintenance projection.
+	LastResort                  bool                `json:"last_resort,omitempty"` // Status-only queue placement policy.
 	HostID                      string              `json:"host_id,omitempty"`
 	HostAvailableMemoryGB       float64             `json:"host_available_memory_gb"`      // Check-in reading; deprecated in status (host_memory).
 	FreeHostMemoryGB            float64             `json:"free_host_memory_gb,omitempty"` // Deprecated in status (host_memory.room_gb).
@@ -797,7 +784,6 @@ type Machine struct {
 	ModelCopySeconds            map[string]float64  `json:"model_copy_seconds,omitempty"`
 	CopyReports                 []CopyReport        `json:"copy_reports,omitempty"`
 	CopyBytesPerSecond          float64             `json:"copy_bytes_per_second,omitempty"`
-	ApprovedModels              retiredField        `json:"approved_models,omitzero"`
 	CachedModels                []string            `json:"cached_models,omitempty"`
 	CacheFreeBytes              int64               `json:"cache_free_bytes"`
 	CacheError                  string              `json:"cache_error,omitempty"`
@@ -816,8 +802,6 @@ type Machine struct {
 	LastSeen                    time.Time           `json:"last_seen"`
 	Leaving                     bool                `json:"leaving,omitempty"`
 	Gone                        bool                `json:"gone,omitempty"`
-
-	ModelApprovalStates retiredField `json:"model_approval_states,omitzero"`
 
 	HostRAMGate *HostRAMGate `json:"host_ram_gate,omitempty"`
 	// Queue ingress order of the gate's check-in; in memory only.
@@ -884,9 +868,7 @@ type Checkin struct {
 	CheckpointExpiryReports  []CheckpointExpiryReport `json:"checkpoint_expiry_reports,omitempty"`
 	AttemptProtocol          string                   `json:"attempt_protocol,omitempty"`
 	Attempts                 []AttemptReport          `json:"attempts,omitempty"`
-	Recovering               bool                     `json:"recovering,omitempty"`    // Reconcile custody without offering new work.
-	CurveReports             retiredField             `json:"curve_reports,omitzero"`  // Previous release only (MY-49).
-	BenchmarkDone            retiredField             `json:"benchmark_done,omitzero"` // Previous release only (MY-49).
+	Recovering               bool                     `json:"recovering,omitempty"` // Reconcile custody without offering new work.
 	Started                  bool                     `json:"started,omitempty"`
 	ModelReports             []ModelReport            `json:"model_reports,omitempty"`
 	PreviousSession          string                   `json:"previous_session,omitempty"`
@@ -933,9 +915,6 @@ type Reply struct {
 	AdmissionBlocked  bool                `json:"admission_blocked,omitempty"`
 	FilePlansDeferred bool                `json:"file_plans_deferred,omitempty"`
 	EnvironmentPlan   []EnvironmentRecipe `json:"environment_plan,omitempty"`
-	CopyPlan          retiredField        `json:"copy_plan,omitzero"`
-	CacheUsage        retiredField        `json:"cache_usage,omitzero"`
-	CachePins         retiredField        `json:"cache_pins,omitzero"`
 	ModelPlan         []ModelSlot         `json:"model_plan,omitempty"`
 	Hold              bool                `json:"hold"`
 	CheckpointRoot    string              `json:"checkpoint_root"`
@@ -965,7 +944,6 @@ type AttemptReport struct {
 	ApplicationProgress       *ProgressReport   `json:"application_progress,omitempty"`
 
 	CurrentHostMemory *CurrentHostMemory `json:"current_host_memory,omitempty"`
-	DockerCause       retiredField       `json:"docker_cause,omitzero"` // Previous release only (MY-49).
 	Execution
 	StagingTimings *StagingTimings `json:"staging_timings,omitempty"`
 	LaunchTimings  *LaunchTimings  `json:"launch_timings,omitempty"`

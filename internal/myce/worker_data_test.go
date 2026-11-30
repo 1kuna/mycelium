@@ -417,7 +417,7 @@ func TestEphemeralValidationAndOlderWorkerFence(t *testing.T) {
 		if !errors.As(err, &rejection) || rejection.code != "job_worker_data_unsupported" {
 			t.Fatal("not a typed refusal", i, err)
 		}
-		if (s.Needs.Model != "" || s.Resident != nil) && !strings.Contains(err.Error(), "shared server memory and request spools are outside attempt cleanup") {
+		if s.Needs.Model != "" && !strings.Contains(err.Error(), "shared server memory and request spools are outside attempt cleanup") {
 			t.Fatal("model server refusal omitted its cleanup reason", err)
 		}
 	}

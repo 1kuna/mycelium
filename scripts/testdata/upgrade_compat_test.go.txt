@@ -58,7 +58,7 @@ func TestUpgradeCompatProcess(t *testing.T) {
 		if err = os.WriteFile(filepath.Join(root, "durable-state.json"), data, 0600); err != nil {
 			t.Fatal(err)
 		}
-	case "queue-rollback-legacy", "queue-rollback-seed", "queue-rollback-open", "queue-rollback-previous":
+	case "queue-rollback-claim", "queue-rollback-seed", "queue-rollback-open", "queue-rollback-previous":
 		q, err := Open(filepath.Join(root, "state", "queue.db"), filepath.Join(root, "checkpoints"), upgradeClock{})
 		if err != nil {
 			t.Fatal(err)
@@ -67,7 +67,7 @@ func TestUpgradeCompatProcess(t *testing.T) {
 		claimSpec := Spec{Project: "rollback", Class: "experiment"}
 		claimFile := FileRef{SHA256: strings.Repeat("a", 64), SizeBytes: 1}
 		claimReceipt := filepath.Join(root, "input-claim.id")
-		if mode == "queue-rollback-legacy" {
+		if mode == "queue-rollback-claim" {
 			claim, err := q.claimFileInput(ctx, claimSpec, claimFile)
 			if err != nil {
 				t.Fatal(err)

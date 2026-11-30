@@ -127,13 +127,10 @@ type state struct {
 	// Per adapter/profile entry without targets (#853): recipe, proven and skipped types.
 	EntryCoverage map[string]entryCoverageRecord `json:"entry_coverage,omitempty"`
 
-	SyncRequests []retiredField          `json:"sync_requests,omitempty"`
-	ModelUses    map[string]retiredField `json:"model_uses,omitempty"`
-	Pins         []retiredField          `json:"pins,omitempty"`
-	ModelSlots   map[string]*ModelSlot   `json:"model_slots,omitempty"`
-	Jobs         map[string]*Job         `json:"jobs"`
-	Machines     map[string]*Machine     `json:"machines"`
-	Front        int64                   `json:"front"`
+	ModelSlots map[string]*ModelSlot `json:"model_slots,omitempty"`
+	Jobs       map[string]*Job       `json:"jobs"`
+	Machines   map[string]*Machine   `json:"machines"`
+	Front      int64                 `json:"front"`
 }
 type Queue struct {
 	scopedCredentials       scopedCredentialStore
@@ -320,7 +317,6 @@ type Queue struct {
 	memoryPlanning        *memoryPlanningCache // Only while a read-only placement scan is active.
 	memoryEvidence        *memoryEvidence      // Immutable committed estimates and calibration.
 	memoryEvidencePending *memoryEvidence      // Staged with the result transaction.
-	poolAvailability      map[string]poolAvailability
 	poolLastStop          map[string]time.Time
 	memoryShadow          shadowQueueMonitor
 }
@@ -509,11 +505,6 @@ func openQueue(path, root string, clock Clock, shared *sharedQueueWriter, lock *
 		db.Close()
 		return nil, err
 	}
-	q.ignoreRetiredResidentSpecs()
-	if len(q.s.Pins) > 0 || len(q.s.SyncRequests) > 0 || len(q.s.ModelUses) > 0 {
-		log.Print("ignoring saved model pins, pre-copy requests and demand history (docs/services.md)")
-		q.s.Pins, q.s.SyncRequests, q.s.ModelUses = nil, nil, nil
-	}
 	if shared == nil {
 		q.memoryEvidence, err = loadMemoryEvidence(db, q.s)
 	} else {
@@ -524,7 +515,6 @@ func openQueue(path, root string, clock Clock, shared *sharedQueueWriter, lock *
 		return nil, fmt.Errorf("load memory evidence: %w", err)
 	}
 	q.traceStartup("load_indexes")
-	q.retireWholeMachineHolds()
 	fileRoot, fileLimit, fileCheckpoints := "", int64(100<<30), false
 	if q.startupFiles != nil {
 		fileRoot, fileLimit, fileCheckpoints = q.startupFiles.root, q.startupFiles.limit, q.startupFiles.checkpoints
@@ -563,9 +553,6 @@ func openQueue(path, root string, clock Clock, shared *sharedQueueWriter, lock *
 	var migratedMemoryBudgets []string
 	if err = q.update(func() error {
 		migratedMemoryBudgets = q.migrateDedicatedMemoryBudgets()
-		q.migrateParityKinds()
-		q.mirrorProjectParity()
-		q.migrateInputClaimRows()
 		return nil
 	}); err != nil {
 		db.Close()
@@ -795,23 +782,6 @@ func (q *Queue) Close() error {
 		log.Printf("event=queue_shutdown phase=storage_closed clean=%t", err == nil)
 	}
 	return err
-}
-
-func (q *Queue) ignoreRetiredResidentSpecs() {
-	found := false
-	for _, job := range q.s.Jobs {
-		spec := &job.Spec
-		if spec.Resident != nil || spec.Advanced != nil && spec.Advanced.Resident != nil {
-			found = true
-			spec.Resident = nil
-			if spec.Advanced != nil {
-				spec.Advanced.Resident = nil
-			}
-		}
-	}
-	if found {
-		log.Print("ignoring retired resident binding in saved job specs; use /v1 or native sidecars (docs/services.md)")
-	}
 }
 
 // Every mutation is atomic and durable; failed writes restore the previous state.
@@ -1380,11 +1350,6 @@ func (q *Queue) submitContext(ctx context.Context, s Spec, committed func()) (_ 
 		// do not keep a second copy in every stored job spec.
 		j.Spec.Environment.Files = nil
 		j.EnvironmentLock = frozenLock
-		for _, extension := range j.Extensions {
-			if extension.Resident != nil {
-				return retiredResidentError()
-			}
-		}
 		j.ModelLimits = modelLimits
 		j.PlacementIntent = submissionPlacementIntent(submitted, j)
 		if lockTargetsKnown {
@@ -1760,9 +1725,6 @@ func (q *Queue) maintainPass(plan, refreshStartReasons bool) {
 	q.maintainHostMaintenance()
 	q.maintainSharedHosts()
 
-	poolYield := q.bodyPhaseStart()
-	q.yieldPooledMemory()
-	q.bodyPhaseFinish("maintain_pool_yield", poolYield)
 	q.maintainDeviceMaintenance()
 	q.maintainExtensionQualifications()
 	now := q.clock.Now()
@@ -2017,10 +1979,6 @@ func (q *Queue) completeContext(ctx context.Context, r Result, worker *workerPub
 	unlockRequest := requestReadLock(ctx, &q.mu)
 	j, err := q.completionVerificationJob(r)
 	readCheckFailure := err == nil && !terminal(j.State) && automaticExtensionCheck(j) != nil && !r.Success && !r.ReleaseOnly
-	if err == nil && parkedStorage(j) && !r.ReleaseOnly {
-		unlockRequest()
-		return errors.New(parkedStorageReason)
-	}
 	// A quota failure remains terminal when a stop races it. Verify its opt-in
 	// diagnostics in either live state, with the same identity fences as outputs.
 	verify := err == nil && !(r.Success && wallTimeExpired(j, q.clock.Now())) && j.storedFileResults() && (j.State == "running" || j.State == "stopping" && (quotaFailure || plannedPriorityStop(j) || wallTimeStopped(j)) || wallTimeDiagnosticsAllowed(j, r)) && !cancelled(j) && (r.Success && !r.Interrupted || !r.Success && r.Diagnostics != nil && j.Spec.capturesFailure()) && !r.ReleaseOnly
@@ -2802,14 +2760,11 @@ func (q *Queue) callView(c *ModelCall) *Job {
 }
 
 // callWait is the scheduler's wait for a model call, in the call's precedence:
-// log policy, storage roots, host RAM, production/disk fences, project cap, model
+// storage roots, host RAM, production/disk fences, project cap, model
 // placement, engine recovery, then an ordinary wait for a worker.
 func (q *Queue) callWait(c *ModelCall) *Hold {
 	call := q.callView(c)
 	model, _ := q.model(c.Model)
-	if reason := q.logsWaitingReason(call); reason != "" {
-		return newHold("log_policy", reason)
-	}
 	if c.Machine == "" {
 		if hold := q.hostRetryStorageWait(call); hold != nil {
 			return hold

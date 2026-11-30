@@ -6,7 +6,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"strings"
 )
 
 const persistedSchema = 3
@@ -14,16 +13,6 @@ const FormatMarker = ".myce-format"
 const stateFormat = "v3\n"
 
 var ErrLegacyState = errors.New("legacy_state_present")
-
-// LegacyStateError identifies operator-owned archive roots. Refusal never
-// decodes, imports, repairs, or archives their contents.
-type LegacyStateError struct{ Paths []string }
-
-func (e *LegacyStateError) Error() string {
-	return fmt.Sprintf("%s: stop the old services, archive %s, then do a fresh install (preserve config and secret references)", ErrLegacyState, strings.Join(e.Paths, ", "))
-}
-func (e *LegacyStateError) Unwrap() error { return ErrLegacyState }
-func legacyState(paths ...string) error   { return &LegacyStateError{Paths: paths} }
 
 // CheckStateRoots is the single read-only startup gate. All roots are checked
 // before PrepareStateRoots creates anything, including fresh sibling roots.
@@ -51,20 +40,20 @@ func CheckStateRoots(roots ...string) error {
 		marker := filepath.Join(root, FormatMarker)
 		st, err := os.Lstat(marker)
 		if errors.Is(err, os.ErrNotExist) {
-			return legacyState(root)
+			return fmt.Errorf("%w: stop the old services, archive %s, then do a fresh install (preserve config and secret references)", ErrLegacyState, root)
 		}
 		if err != nil {
 			return err
 		}
 		if !st.Mode().IsRegular() || st.Size() != int64(len(stateFormat)) {
-			return legacyState(root)
+			return fmt.Errorf("%w: stop the old services, archive %s, then do a fresh install (preserve config and secret references)", ErrLegacyState, root)
 		}
 		data, err := os.ReadFile(marker)
 		if err != nil {
 			return err
 		}
 		if string(data) != stateFormat {
-			return legacyState(root)
+			return fmt.Errorf("%w: stop the old services, archive %s, then do a fresh install (preserve config and secret references)", ErrLegacyState, root)
 		}
 	}
 	return nil

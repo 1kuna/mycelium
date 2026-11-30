@@ -105,9 +105,6 @@ func (q *Queue) reserveDeliveryResult(ctx context.Context, r Result) (err error)
 		if err != nil || j.State != "running" || cancelled(j) || j.Spec.OutputDelivery != asyncNAS || m == nil || m.Session != r.Session || q.files != store {
 			return ErrStale
 		}
-		if parkedStorage(j) {
-			return errors.New(parkedStorageReason)
-		}
 		if !maps.Equal(j.Spec.Outputs, outputs) {
 			return ErrStale
 		}

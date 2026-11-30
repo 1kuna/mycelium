@@ -219,7 +219,7 @@ func TestQueuePersistenceIgnoresRetiredResident(t *testing.T) {
 	}
 	q = reopenQueue(t, q, clock)
 	stored := q.s.Jobs["model-history"]
-	if stored == nil || stored.State != "succeeded" || stored.Spec.Resident != nil || stored.Spec.Name != "historical model job" {
+	if stored == nil || stored.State != "succeeded" || stored.Spec.Name != "historical model job" {
 		t.Fatalf("retired binding affected restored job: %+v", stored)
 	}
 }

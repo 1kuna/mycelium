@@ -217,9 +217,6 @@ func (q *Queue) yieldPlacementAllows(j *Job, m *Machine) bool {
 	if y == nil {
 		return true
 	}
-	if !slices.Contains(m.Capabilities, scarceHostYieldCapability) {
-		return false
-	}
 	if y.Hold != "" || !y.FinalReceived || q.yieldReleasePending(y) {
 		return false
 	}
@@ -249,7 +246,7 @@ func (q *Queue) yieldAlternative(v *Job, scarce string, loads map[string][]*Job)
 	var best *Machine
 	var bestCandidate *Job
 	for _, m := range q.plannerMachines() {
-		if hostID(m) == scarce || !slices.Contains(m.Capabilities, scarceHostYieldCapability) || !live[m.ID] || !q.hostLaunchAllowed(m, m.Session) || q.preparationActive(m) || q.preparationStopping(m) {
+		if hostID(m) == scarce || !live[m.ID] || !q.hostLaunchAllowed(m, m.Session) || q.preparationActive(m) || q.preparationStopping(m) {
 			continue
 		}
 		projected := *m
@@ -325,7 +322,7 @@ func (q *Queue) scarceYieldPlan(d *Job, m *Machine) (*placementPlan, string) {
 		if source != nil && v.Spec.Needs.cpuOnly() {
 			source = cpuMachineView(source)
 		}
-		if source == nil || !slices.Contains(source.Capabilities, scarceHostYieldCapability) || !q.yieldContractMatches(v, source) {
+		if source == nil || !q.yieldContractMatches(v, source) {
 			continue
 		}
 		generation := v.YieldGeneration
@@ -507,7 +504,7 @@ func (q *Queue) yieldReleasePending(y *ScarceHostYield) bool {
 }
 func (q *Queue) yieldResumeStartAllowed(j *Job, m *Machine) bool {
 	y := j.ScarceHostYield
-	return y == nil || slices.Contains(m.Capabilities, scarceHostYieldCapability) && y.FinalReceived && y.Hold == "" && !q.yieldReleasePending(y) && q.yieldContractMatches(j, m) && (!q.yieldDemandNeedsHost(y) || hostID(m) != q.executionHost(y.Machine))
+	return y == nil || y.FinalReceived && y.Hold == "" && !q.yieldReleasePending(y) && q.yieldContractMatches(j, m) && (!q.yieldDemandNeedsHost(y) || hostID(m) != q.executionHost(y.Machine))
 }
 func (q *Queue) retainYieldFinal(j *Job, r Result) {
 	if !yieldMatches(j) {

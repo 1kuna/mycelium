@@ -200,9 +200,6 @@ func (q *Queue) fileReleaseMetadata(selection FileReleaseSelection, includeRefer
 			at := j.FinishedAt.Add(q.jobFileRetention(j))
 			item.ExpiresAt = &at
 		}
-		if parkedStorageCustody(j) {
-			item.Blockers = append(item.Blockers, "parked_storage_custody")
-		}
 		if !terminal(j.State) {
 			item.Blockers = append(item.Blockers, "live_job")
 		}
@@ -224,7 +221,7 @@ func (q *Queue) fileReleaseMetadata(selection FileReleaseSelection, includeRefer
 			}
 			// Required preservation uses the queue's supported verified delivery evidence,
 			// bound to the exact accepted execution and manifest, never an owner assertion.
-			if d.State == "verified" && (d.VerifiedAt == nil || j.Spec.OutputDelivery != asyncNAS && j.Spec.OutputDestination == nil || d.Execution != (Execution{ID: j.ID, Attempt: j.Attempt}) || !sameDelivery(j, *j)) {
+			if d.State == "verified" && (d.VerifiedAt == nil || j.Spec.OutputDelivery != asyncNAS || d.Execution != (Execution{ID: j.ID, Attempt: j.Attempt}) || !sameDelivery(j, *j)) {
 				item.Blockers = append(item.Blockers, "delivery_evidence_mismatch")
 			}
 		} else if j.Spec.OutputDelivery != "" && len(j.OutputRefs) > 0 {
@@ -239,9 +236,6 @@ func (q *Queue) fileReleaseMetadata(selection FileReleaseSelection, includeRefer
 		add("input", j.Spec.Files)
 		add("shared_input", sharedStoredFiles(j.Spec))
 		add("result", j.OutputRefs)
-		if j.LocalOutputs != nil {
-			add("worker_local_result", j.LocalOutputs.Files)
-		}
 		if j.Dependency != nil {
 			add("dependency_input", j.Dependency.Files)
 		}

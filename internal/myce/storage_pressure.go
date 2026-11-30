@@ -91,9 +91,6 @@ func (q *Queue) outputDeliveryHealth() string {
 			return
 		}
 		d := j.Delivery
-		if j.Spec.OutputDestination != nil && (j.LocalOutputs == nil || !sameDelivery(j, *j)) {
-			return // A superseded local receipt cannot describe this destination.
-		}
 		state, cause := "unknown", ""
 		switch d.State {
 		case "failed":

@@ -34,7 +34,6 @@ type VLLMPreset struct {
 	GPUMemoryUtilization float64 `yaml:"gpu_memory_utilization" json:"gpu_memory_utilization"`
 }
 type Model struct {
-	Measurement     retiredField      `yaml:"measurement,omitempty" json:"measurement,omitzero"`
 	Project         string            `yaml:"project,omitempty" json:"project,omitempty"`
 	AllowedMachines []string          `yaml:"allowed_machines,omitempty" json:"allowed_machines,omitempty"`
 	Env             map[string]string `yaml:"env,omitempty" json:"env,omitempty"`
@@ -224,8 +223,6 @@ func validateModels(c ModelConfig) error {
 type ModelSlot struct {
 	MemoryPeaks     *ModelMemoryPeaks   `json:"memory_peaks,omitempty"`
 	PriorityPolicy  *PriorityMatch      `json:"priority_policy,omitempty"`
-	Custody         *ModelCustody       `json:"custody,omitempty"`
-	URL             string              `json:"url,omitempty"`
 	Device          string              `json:"device,omitempty"`
 	PreemptionCount int                 `json:"preemption_count,omitempty"`
 	RunSince        *time.Time          `json:"run_since,omitempty"`
@@ -262,8 +259,6 @@ type ModelSlot struct {
 }
 type ModelReport struct {
 	MemoryPeaks            *ModelMemoryPeaks `json:"memory_peaks,omitempty"`
-	Custody                *ModelCustody     `json:"custody,omitempty"`
-	URL                    string            `json:"url,omitempty"`
 	memoryGB, hostMemoryGB float64           // Worker-local budgets, never accepted over the wire.
 	resourcesMeasured      bool
 	Device                 string `json:"device,omitempty"`
@@ -740,9 +735,6 @@ func (q *Queue) modelPlan(machine string) []ModelSlot {
 				slot.PriorityPolicy = &match
 			}
 			model, _ := q.model(s.Model)
-			if s.State == "loading" && !logPolicyFits(model.Logs, q.s.Machines[machine]) {
-				continue
-			}
 			slot.Placement = q.modelPlacement(model)
 			if model.Environment != "" {
 				recipe := q.environments.Environments[model.Environment][slotMachine(q.s.Machines[machine], s).GPU]
@@ -968,9 +960,6 @@ func (a API) modelCall(w http.ResponseWriter, r *http.Request) {
 			engineLost = a.Queue.engineAttemptLost(&call)
 			if m := a.Queue.s.Machines[call.Machine]; m != nil && !m.Gone && m.Session == call.Session && a.Queue.callAttemptLive(&call) {
 				target = m.ModelURL
-				if s := a.Queue.s.ModelSlots[slotKey(call.Machine, call.Model, call.Device)]; s.URL != "" {
-					target = s.URL
-				}
 			}
 			return nil
 		}, nil)

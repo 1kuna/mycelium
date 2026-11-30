@@ -575,9 +575,6 @@ func (w Worker) startContext(ctx context.Context, s *workerStore, j Job) (starte
 	if j.Spec.Priority == "production" && j.Spec.StartBy == nil {
 		return nil, errors.New("queue start-gate protocol mismatch: production assignment has no start_by; upgrade queue and workers together")
 	}
-	if parkedStorage(&j) {
-		return nil, s.startFailure(j, launchRefused, errors.New(parkedStorageReason))
-	}
 	// Early admission refusals can be checked without an opened attempt store.
 	var recorder *stagingRecorder
 	if s != nil && w.Clock != nil {
@@ -1662,13 +1659,6 @@ func (w Worker) Run(stop context.Context) error {
 		return err
 	}
 	w.reconcileFinishedCompilerPins(stop, s, stores)
-	legacyModels, err := modelRequests(s.dir)
-	if err != nil {
-		return err
-	}
-	if len(legacyModels) > 0 {
-		return &HTTPError{Code: "model_keeper_retired", Message: "drain detached models with the previous worker before replacing it (docs/services.md)"}
-	}
 	if len(stores) > 0 {
 		w.Machine.Session = s.state.Session
 	} else {

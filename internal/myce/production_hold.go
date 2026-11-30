@@ -113,19 +113,6 @@ func normalizeHostPolicies(p map[string]HostPolicy, convert bool) (map[string]Ho
 
 const wholeMachineHoldRemoved = "the whole-machine production hold was removed; production priority claims only the GPU devices and memory it needs"
 
-// Saved state from the previous release may still hold a whole-machine policy.
-func (q *Queue) retireWholeMachineHolds() {
-	for host, h := range q.s.Hosts {
-		if h != nil && h.Policy.ProductionHold && h.Policy.ProductionHoldScope != "device" {
-			converted, _ := normalizeHostPolicies(map[string]HostPolicy{host: h.Policy}, true)
-			h.Policy = converted[host]
-		}
-	}
-	if len(q.s.HostConfig) > 0 {
-		q.s.HostConfig, _ = normalizeHostPolicies(q.s.HostConfig, true)
-	}
-}
-
 func (q *Queue) hostPolicies() map[string]HostPolicy {
 	out := map[string]HostPolicy{}
 	for h, s := range q.s.Hosts {
@@ -289,11 +276,11 @@ func (q *Queue) placementDemandPolicy(j *Job, m *Machine) bool {
 	if (j.StartedAt == nil || j.State == "queued") && (!q.admissionHold(j, m, q.hostCooldown(j, m), predicateHostCooldown) || !q.admissionHold(j, m, reasonHold("storage_root", q.storageRootReason(j, m)), predicateStorageRoot)) {
 		return false
 	}
-	if !q.admissionPass(j, m, dependencyReady(j), predicateDependency) || !q.admissionPass(j, m, !m.Recovering, predicateRecovering) || !q.admissionPass(j, m, !cancelled(j), predicateCancelled) || !q.admissionPass(j, m, !(q.maintenanceBlocked(hostID(m))), predicateMaintenance) || !q.admissionPass(j, m, logPolicyFits(j.Spec.Logs, m), predicateLogPolicy) {
+	if !q.admissionPass(j, m, dependencyReady(j), predicateDependency) || !q.admissionPass(j, m, !m.Recovering, predicateRecovering) || !q.admissionPass(j, m, !cancelled(j), predicateCancelled) || !q.admissionPass(j, m, !(q.maintenanceBlocked(hostID(m))), predicateMaintenance) {
 		return false
 	}
 	if model, ok := q.model(j.Spec.Needs.Model); ok {
-		if !q.admissionPass(j, m, logPolicyFits(model.Logs, m), predicateModelLogPolicy) || !q.admissionPass(j, m, modelFenceAllows(model, m), predicateModelFence) || !q.admissionPass(j, m, q.projectAllows(model.Project, m.ID), predicateModelProject) {
+		if !q.admissionPass(j, m, modelFenceAllows(model, m), predicateModelFence) || !q.admissionPass(j, m, q.projectAllows(model.Project, m.ID), predicateModelProject) {
 			return false
 		}
 	}

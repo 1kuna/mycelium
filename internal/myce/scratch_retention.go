@@ -127,7 +127,7 @@ func (q *Queue) attemptFilesDispositionWithReleaseCheck(r AttemptFilesRequest, r
 	}
 	if r.Checkpoint {
 		if j.Spec.localFiles() && r.CheckpointMarker != nil && r.Attempt < j.Attempt &&
-			!j.FilesExpired && !parkedStorageCustody(j) {
+			!j.FilesExpired {
 			for _, save := range j.FileCheckpoints {
 				if marker, ok := save.Files[generationMarker]; ok && marker == *r.CheckpointMarker {
 					return AttemptFilesDisposition{Reclaim: true, Reason: "superseded_file_generation"}
@@ -139,9 +139,6 @@ func (q *Queue) attemptFilesDispositionWithReleaseCheck(r AttemptFilesRequest, r
 		}
 		until := j.FinishedAt.Add(q.expiryGrace())
 		return AttemptFilesDisposition{Reclaim: !q.clock.Now().Before(until), Reason: "checkpoint_retention", Until: &until}
-	}
-	if parkedStorageCustody(j) {
-		return keep("parked_storage_custody")
 	}
 	// A released attempt the job has moved past (interrupted, yielded, preempted,
 	// requeued) can never be accepted: results, delivery and partial-output

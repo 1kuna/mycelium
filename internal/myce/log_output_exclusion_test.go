@@ -85,19 +85,3 @@ func TestJobMachineExclusionsValidationAndReasons(t *testing.T) {
 		t.Fatal("resolve omitted policy conflict", report, err)
 	}
 }
-
-func TestJobMachineExclusionsLogCapabilityReason(t *testing.T) {
-	q, _ := fixture(t)
-	a, b := machine("worker-a", "fake"), machine("worker-b", "fake")
-	a.Capabilities = append(a.Capabilities, "logs_none")
-	check(t, q, a, nil)
-	check(t, q, b, nil)
-	s := spec("experiment")
-	s.Logs = "none"
-	s.ExcludedMachines = []string{a.ID}
-	s.RequirementReasons = map[string]string{"host": "data_residency: this worker may not read the data"}
-	j := &Job{Spec: s}
-	if got := q.logsWaitingReason(j); !strings.Contains(got, "logs_none") {
-		t.Fatal("excluded log-capable host masked waiting reason", got)
-	}
-}

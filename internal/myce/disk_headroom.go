@@ -424,9 +424,6 @@ func (q *Queue) diskHeadroomReason(j *Job, m *Machine) string {
 	if q == nil {
 		return diskHeadroomReason(j, m)
 	}
-	if parkedStorage(j) {
-		return parkedStorageReason
-	}
 	if j.OutputAdmissionPending {
 		return outputRetryHold
 	}
@@ -454,9 +451,6 @@ func (q *Queue) diskHeadroomReason(j *Job, m *Machine) string {
 // floor. Need was admitted at dispatch and staged inputs may already be
 // reflected in free space; an expired reading is not evidence of exhaustion (s029).
 func (q *Queue) startDiskFloorReason(j *Job, m *Machine) string {
-	if parkedStorage(j) {
-		return parkedStorageReason
-	}
 	if m == nil {
 		return ""
 	}
@@ -531,9 +525,6 @@ func (q *Queue) diskCapacityRefusal(j *Job) string {
 
 // Disk and output-storage space that holds this job, on host when one is named.
 func (q *Queue) diskWait(j *Job, host string, scans ...*placementScan) *Hold {
-	if parkedStorage(j) {
-		return newHold("storage_parked", parkedStorageReason)
-	}
 	if j.OutputAdmissionPending {
 		return newHold("file_store_capacity", outputRetryHold)
 	}

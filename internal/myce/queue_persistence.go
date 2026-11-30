@@ -89,6 +89,9 @@ func (q *Queue) readStartupState(marker []byte) error {
 		return err
 	}
 	legacyClaims := len(q.s.FileInputClaims) > 0
+	if legacyClaims && q.inputClaimRows {
+		return fmt.Errorf("unsupported aggregate input claims; current and previous releases use claim rows")
+	}
 	q.s.Jobs, q.s.Machines = decoded.jobs, map[string]*Machine{}
 	events := map[int]HealthAlert{}
 	for key, data := range records {

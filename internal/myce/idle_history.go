@@ -431,7 +431,7 @@ func (q *Queue) idleCompatibility(j *Job, m *Machine, fresh bool) (string, strin
 	matched, unqualified := false, false
 	for _, candidate := range extensionJobs(j, m, false) {
 		if !memorySizingTargetFits(candidate, m) || !groupFits(candidate, m) ||
-			!toolsFit(candidate, m) || !nativeNetworkFits(candidate, m) || !logPolicyFits(candidate.Spec.Logs, m) {
+			!toolsFit(candidate, m) || !nativeNetworkFits(candidate, m) {
 			continue
 		}
 		matched = true
@@ -440,7 +440,7 @@ func (q *Queue) idleCompatibility(j *Job, m *Machine, fresh bool) (string, strin
 			continue
 		}
 		if model, ok := q.model(candidate.Spec.Needs.Model); ok &&
-			(!logPolicyFits(model.Logs, m) || !modelFenceAllows(model, m) || !q.projectAllows(model.Project, m.ID)) {
+			(!modelFenceAllows(model, m) || !q.projectAllows(model.Project, m.ID)) {
 			continue
 		}
 		if !environmentCanRun(candidate, m) {

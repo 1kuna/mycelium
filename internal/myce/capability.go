@@ -9,18 +9,8 @@ import (
 	"syscall"
 	"time"
 
-	"gopkg.in/yaml.v3"
-
 	"mycelium/internal/probeguard"
 )
-
-// retiredField accepts a field that the previous release still sends and drops
-// it (MY-42): strict request decoding would otherwise refuse that release.
-// Remove each use once the previous release no longer sends it.
-type retiredField struct{}
-
-func (*retiredField) UnmarshalJSON([]byte) error     { return nil }
-func (*retiredField) UnmarshalYAML(*yaml.Node) error { return nil }
 
 type AcceleratorProfile struct {
 	Type        string `json:"type"`
@@ -32,7 +22,6 @@ type AcceleratorProfile struct {
 // Shared memory is counted once, in SystemMemoryBytes, and is also reachable by
 // each accelerator. Zero sizes with an unavailable note mean unknown.
 type CapabilityProfile struct {
-	Benchmark         retiredField         `json:"benchmark,omitzero"`
 	Availability      *Availability        `json:"availability,omitempty"`
 	Version           int                  `json:"version"`
 	Onboarding        string               `json:"onboarding"`

@@ -783,9 +783,6 @@ func (w Worker) recoverAttempt(s *workerStore) (*process, error) {
 	if s.state.Custodian != "" {
 		return w.adoptCustodian(s)
 	}
-	if s.state.StorageDirectory != "" || parkedStorage(s.state.Job) {
-		return nil, errors.New(parkedStorageReason)
-	}
 	if err := s.restorePriorityStop(); err != nil {
 		return nil, err
 	}
@@ -831,13 +828,6 @@ func (w Worker) recoverAttempt(s *workerStore) (*process, error) {
 // Persist child state before indexing. Reopen scans children too, so a crash
 // between those writes cannot discard accepted custody.
 func (s *workerStore) attemptStores() ([]*workerStore, error) {
-	if s.state.StorageDirectory != "" || parkedStorage(s.state.Job) {
-		return nil, errors.New(parkedStorageReason)
-	}
-	cleared, err := clearedParkedStorageChildren(s.dir)
-	if err != nil {
-		return nil, err
-	}
 	stores := []*workerStore{}
 	var retired []*workerStore
 	for _, name := range s.state.Attempts {
@@ -877,16 +867,6 @@ func (s *workerStore) attemptStores() ([]*workerStore, error) {
 		}
 		if err = decodeWorkerState(data, &child.state); err != nil {
 			return nil, err
-		}
-		if id := child.state.StorageDirectory; id != "" {
-			session, found := cleared[id+"/"+child.stateName]
-			if !found || session != child.state.Session || child.state.Job != nil || child.state.Result != nil || child.state.PID != 0 || child.state.LaunchPending {
-				return nil, errors.New(parkedStorageReason)
-			}
-			continue // Exact child state already cleared; retain its historical index.
-		}
-		if parkedStorage(child.state.Job) {
-			return nil, errors.New(parkedStorageReason)
 		}
 		if child.state.Job != nil {
 			stores = append(stores, child)

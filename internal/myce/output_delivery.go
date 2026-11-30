@@ -173,13 +173,6 @@ func validateOutputDelivery(s Spec) error {
 }
 
 func deliveryDigest(j Job) string {
-	if j.Spec.OutputDestination != nil {
-		return identityHash(struct {
-			Destination OutputDestination
-			Files       FileManifest
-			Prefixes    map[string]string
-		}{*j.Spec.OutputDestination, taskOutputFiles(j), j.Spec.Outputs})
-	}
 	data, _ := json.Marshal(struct {
 		Policy       string
 		Files        FileManifest
@@ -214,7 +207,7 @@ func (q *Queue) advanceOutputDelivery(ctx context.Context) error {
 	eligible := active != nil
 	if !eligible {
 		for _, j := range q.deliveryJobs() {
-			if !parkedStorage(j) && deliveryPending(j) && !q.clock.Now().Before(j.Delivery.NextAttemptAt) {
+			if deliveryPending(j) && !q.clock.Now().Before(j.Delivery.NextAttemptAt) {
 				eligible = true
 				break
 			}
@@ -290,7 +283,7 @@ func (q *Queue) advanceOutputDelivery(ctx context.Context) error {
 		// Stable oldest-first ordering, without letting a failed task block others.
 		jobs := []*Job{}
 		for _, j := range q.deliveryJobs() {
-			if !parkedStorage(j) && deliveryPending(j) && !q.clock.Now().Before(j.Delivery.NextAttemptAt) {
+			if deliveryPending(j) && !q.clock.Now().Before(j.Delivery.NextAttemptAt) {
 				jobs = append(jobs, j)
 			}
 		}

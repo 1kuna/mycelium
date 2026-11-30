@@ -392,8 +392,7 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 			}
 			q.observeHostMemoryRebase(&m, memoryReceivedAt, idleQualification)
 		}
-		q.observePoolAvailability(&m, c.period, memoryReceivedAt)
-		if sample := q.poolAvailability[m.ID]; sample.session == m.Session && sample.at.Equal(memoryReceivedAt) {
+		if workerUsesMemoryPools(&m) && m.HostMemoryMeasured && m.HostMemoryError == "" {
 			q.maintenance.memoryCheckin = m.ID
 		}
 		if q.hostMemorySamples == nil {
@@ -432,7 +431,6 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 		body.next("checkin_attempts")
 		reply.FleetInstructionProtocol, reply.FleetInstructionWaiting = fleetInstructionProtocol, q.fleetInstructionWaiting(hostID(&m))
 		reply.CustodianProtocol = custodianProtocol
-		q.guardLegacyCardPressure(&m)
 		defer func() {
 			body.next("checkin_plans")
 			budget, _ := q.measuredHostMemoryBudget(&m, *q.s.HostMaintenance[hostID(&m)].MemoryBudget)
@@ -553,7 +551,7 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 					}
 					break
 				}
-				if c.Recovering || q.maintenanceBlocked(hostID(&m)) || !logPolicyFits(j.Spec.Logs, &m) || !workerDataFits(j.Spec, &m) || !sharedInputsFit(j.Spec, &m) || !q.checkpointReady(j, &m) {
+				if c.Recovering || q.maintenanceBlocked(hostID(&m)) || !workerDataFits(j.Spec, &m) || !sharedInputsFit(j.Spec, &m) || !q.checkpointReady(j, &m) {
 					return nil
 				}
 				out := cloneJob(j)
