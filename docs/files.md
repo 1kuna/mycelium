@@ -763,7 +763,9 @@ output tree.
 On a cooperative move, handle TERM by finishing a worker-local save and exiting.
 The worker waits for the command and its writers to exit before it transfers the
 final generation. The local save allowance comes from the generation's
-`myce_checkpoint.save_seconds` when available. Transfer runs separately.
+`myce_checkpoint.save_seconds` when available. The worker also allows one
+control poll window for signal handling and any previous save's acknowledgement.
+Transfer runs separately.
 Earlier periodic generations can still be acknowledged while the command saves.
 Use the current Python helper if a save may need to wait for an earlier generation.
 A brief queue-link or NAS stall keeps the same attempt pending while resumable

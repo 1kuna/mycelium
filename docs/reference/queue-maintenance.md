@@ -324,7 +324,7 @@ requires its observed revision and a reason. Use indefinite `exclude`/host
 maintenance for an operator-controlled hardware hold instead.
 
 Laptop proof uses the real API and command runner with fake inventory. Start
-`myce dev --workers 1 --devices 2` and use its printed queue settings; add a local
+`myce dev --workers 1 --fake-gpus 2` and use its printed queue settings; add a local
 example such as `examples/extensions/http-stage`, then run
 `myce extension check --reserve http-stage@1` and inspect `myce reserve list`.
 No GPU is needed. `TestReservationDev` additionally queues ordinary work on the

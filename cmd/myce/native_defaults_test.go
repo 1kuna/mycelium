@@ -48,7 +48,7 @@ func TestRetiredDockerCLIRefused(t *testing.T) {
 			t.Fatalf("retired flag %s: %v", flag, err)
 		}
 	}
-	if err := run([]string{"resolve-docker"}); err == nil || !strings.Contains(err.Error(), "usage:") {
+	if err := run([]string{"resolve-docker"}); err == nil || !strings.Contains(err.Error(), "unknown command \"resolve-docker\"\nUsage: myce COMMAND [options]") {
 		t.Fatalf("retired command: %v", err)
 	}
 }

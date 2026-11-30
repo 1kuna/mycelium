@@ -47,7 +47,7 @@ func TestTopLevelUsage(t *testing.T) {
 		{"--help", 0}, {"-h", 0}, {"help", 0}, {"--bogus", 2}, {"bogus", 2},
 	} {
 		out, code := runCLI(tc.arg)
-		if code != tc.code || !strings.Contains(out, "usage: myce ") || strings.Contains(out, "MYCE_TOKEN") {
+		if code != tc.code || !strings.Contains(out, "Usage: myce COMMAND [options]") || strings.Contains(out, "MYCE_TOKEN") {
 			t.Errorf("%s: exit %d, output %q", tc.arg, code, out)
 		}
 	}

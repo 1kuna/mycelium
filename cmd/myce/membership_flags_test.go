@@ -25,7 +25,7 @@ func TestCommandFlagSets(t *testing.T) {
 		{"leave", client + "name now"},
 		{"submit", client + "files-from"},
 		{"usage", client + "by since"},
-		{"efficiency", client + "project"},
+		{"efficiency", client + "json project"},
 		{"cancel", client + "key project timeout wait"},
 		{"status", client + "before full history idle-intervals idle-since jobs json limit section-detail sections"},
 		{"ledger", client + "after high-water limit"},

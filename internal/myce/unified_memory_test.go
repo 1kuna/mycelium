@@ -86,7 +86,7 @@ func TestUnifiedFailureAndOverrides(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got, err := source(context.Background()); got != 0 || err == nil || !strings.Contains(err.Error(), "meminfo denied") || !strings.Contains(err.Error(), "refusing work") {
+	if got, err := source(context.Background()); got != 0 || err == nil || !strings.Contains(err.Error(), "meminfo denied") || !strings.Contains(err.Error(), "repair the host probe before admitting work") {
 		t.Fatalf("failure = %v, %v", got, err)
 	}
 	source, err = newMemorySource("cuda", 32, 16, "fixed", "linux", failed, nil)

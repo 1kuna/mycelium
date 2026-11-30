@@ -130,7 +130,7 @@ func TestRequirementReasonsAdapterAndProfileSubmission(t *testing.T) {
 			return true
 		}
 		var observation myce.ResolveReport
-		if json.Unmarshal(report.Bytes(), &observation) != nil || len(observation.Targets) != 1 || observation.Targets[0].Machine != host || observation.Targets[0].Freshness != "stale" || observation.Hold == nil || observation.Hold.Kind != "unknown_observation" || observation.Hold.Reason != "a required observation is missing or stale" || observation.Hold.Detail != "inventory is missing or stale" || len(observation.Findings) != 0 {
+		if json.Unmarshal(report.Bytes(), &observation) != nil || len(observation.Targets) != 1 || observation.Targets[0].Machine != host || observation.Targets[0].Freshness != "stale" || observation.Hold == nil || observation.Hold.Kind != "unknown_observation" || observation.Hold.Reason != "a required observation is missing or stale" || !strings.HasPrefix(observation.Hold.Detail, "inventory is missing or stale") || len(observation.Findings) != 0 {
 			t.Fatal("raw-job resolve", err, &report)
 		}
 		staleObserved = true
