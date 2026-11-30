@@ -3395,6 +3395,8 @@ func (q *Queue) assign(j *Job, m *Machine, scans ...*placementScan) Job {
 	// an uncounted refusal or a recovered older copy never reissues a number.
 	j.Attempt = max(j.Starts+j.AdmissionRequeues, j.Attempt) + 1
 	j.Starts = j.Attempt - j.AdmissionRequeues
+	j.CheckpointMigration = j.Spec.Resumable && !j.Spec.localFiles() && checkpointResumeRequested(j) &&
+		contains(m.Capabilities, checkpointMigrationCapability)
 	if j.storedFileResults() {
 		j.OutputRefs = nil
 		j.PendingOutputRefs = nil
@@ -3410,7 +3412,7 @@ func (q *Queue) assign(j *Job, m *Machine, scans ...*placementScan) Job {
 		}
 	}
 	j.Progress = 0
-	if j.Spec.localFiles() {
+	if j.Spec.localFiles() || j.CheckpointMigration {
 		j.CheckpointInterruptionSeconds = q.s.HostInterruptions[hostID(m)].checkpointInterruptionInterval()
 		if j.ResumeFiles != nil {
 			j.Progress = j.ResumeFiles.Generation

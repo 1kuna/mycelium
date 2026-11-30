@@ -238,11 +238,13 @@ func (q *Queue) advanceOutputDelivery(ctx context.Context) error {
 					j.Delivery.VerifiedAt = &now
 					j.Delivery.NextAttemptAt = time.Time{}
 					if j.Delivery.Kind == localFilesProtocol {
+						job := q.s.Jobs[j.ID]
 						p := checkpointPublication{
 							Result:     Result{Execution: j.Delivery.Execution, Machine: j.Machine, Session: j.Session},
 							Checkpoint: FileCheckpoint{Generation: j.Delivery.Generation, Files: j.OutputRefs},
+							Migration:  job.CheckpointMigration,
 						}
-						q.recordFileGeneration(q.s.Jobs[j.ID], p)
+						q.recordFileGeneration(job, p)
 					}
 				}
 				return nil

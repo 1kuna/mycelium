@@ -19,6 +19,7 @@ type FileCheckpoint struct {
 type checkpointPublication struct {
 	Result
 	Checkpoint FileCheckpoint `json:"checkpoint"`
+	Migration  bool           `json:"migration,omitempty"`
 }
 
 func bestFileCheckpoint(j *Job) *FileCheckpoint {
@@ -78,6 +79,12 @@ func verifyStoredManifest(ctx context.Context, store *FileStore, ready bool, m F
 func (q *Queue) publishCheckpoint(ctx context.Context, p checkpointPublication) error {
 	q.fileLifecycle.RLock()
 	defer q.fileLifecycle.RUnlock()
+	if p.Migration {
+		q.mu.RLock()
+		store := q.files
+		q.mu.RUnlock()
+		return q.publishFileGeneration(ctx, store, p)
+	}
 	if p.Checkpoint.Generation < 0 || len(p.Checkpoint.Files) == 0 {
 		return errors.New("checkpoint requires a complete save")
 	}
@@ -189,10 +196,11 @@ func (a API) checkpointHandler(w http.ResponseWriter, r *http.Request) {
 // Generations and content are checked again after the copy to reject concurrent
 // replacements. Writers use immutable payloads plus one atomic JSON manifest.
 func captureCheckpointContext(ctx context.Context, root, parent string, observers ...*storageObserver) (string, FileCheckpoint, error) {
-	progress := func(dir string) (int64, error) {
-		return scanCheckpointProgressContext(ctx, dir, false, filepath.WalkDir, false)
-	}
-	before, err := progress(root)
+	return captureCheckpointAt(ctx, root, parent, false, observers...)
+}
+
+func captureCheckpointAt(ctx context.Context, root, parent string, jobRoot bool, observers ...*storageObserver) (string, FileCheckpoint, error) {
+	before, err := scanCheckpointProgressContext(ctx, root, jobRoot, filepath.WalkDir, false)
 	if err != nil {
 		return "", FileCheckpoint{}, err
 	}
@@ -214,18 +222,9 @@ func captureCheckpointContext(ctx context.Context, root, parent string, observer
 		}
 	}()
 	manifest := FileManifest{}
-	err = filepath.WalkDir(root, func(p string, d os.DirEntry, e error) error {
-		if e != nil {
-			return e
-		}
+	err = walkLegacyCheckpoint(root, jobRoot, func(p string, d os.DirEntry) error {
 		if err := ctx.Err(); err != nil {
 			return err
-		}
-		if strings.HasSuffix(d.Name(), ".tmp") {
-			if d.IsDir() {
-				return filepath.SkipDir
-			}
-			return nil
 		}
 		if d.IsDir() {
 			return nil
@@ -255,7 +254,7 @@ func captureCheckpointContext(ctx context.Context, root, parent string, observer
 		err = manifest.validate()
 	}
 	if err == nil {
-		after, e := progress(root)
+		after, e := scanCheckpointProgressContext(ctx, root, jobRoot, filepath.WalkDir, false)
 		if e != nil {
 			err = e
 		} else if after != before {
@@ -263,7 +262,7 @@ func captureCheckpointContext(ctx context.Context, root, parent string, observer
 		}
 	}
 	if err == nil {
-		copied, e := progress(stage)
+		copied, e := scanCheckpointProgressContext(ctx, stage, false, filepath.WalkDir, false)
 		if e != nil {
 			err = e
 		} else if copied != before {
@@ -292,6 +291,9 @@ func (w Worker) publishFileCheckpointContext(ctx context.Context, j Job, parent 
 		return 0, nil
 	}
 	if j.Spec.localFiles() {
+		if j.LegacyCheckpointLayout != "" {
+			return w.publishCompatibleCheckpoint(ctx, j)
+		}
 		return w.publishFileGeneration(ctx, j)
 	}
 	// Publication is attempt-owned allocation, outside payload write grants.

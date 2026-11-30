@@ -231,8 +231,12 @@ func (q *Queue) acceptCheckpointMirror(j *Job, p checkpointPublication) error {
 	if j.CheckpointMirrors == nil {
 		j.CheckpointMirrors = map[string]*CheckpointMirror{}
 	}
-	m := &CheckpointMirror{Checkpoint: p.Checkpoint, Prefix: prefix, Delivery: &OutputDelivery{Kind: j.Spec.checkpointProtocol(), Generation: p.Checkpoint.Generation, DestinationID: deliveryRootID(q.root), Execution: p.Execution, Machine: p.Machine, Session: p.Session, State: "pending", PendingAt: q.clock.Now()}}
-	if j.Spec.localFiles() {
+	protocol := j.Spec.checkpointProtocol()
+	if p.Migration {
+		protocol = localFilesProtocol
+	}
+	m := &CheckpointMirror{Checkpoint: p.Checkpoint, Prefix: prefix, Delivery: &OutputDelivery{Kind: protocol, Generation: p.Checkpoint.Generation, DestinationID: deliveryRootID(q.root), Execution: p.Execution, Machine: p.Machine, Session: p.Session, State: "pending", PendingAt: q.clock.Now()}}
+	if protocol == localFilesProtocol {
 		m.Delivery.Bytes = manifestDiskBytes(p.Checkpoint.Files)
 	}
 	view := checkpointMirrorJob(j, m)

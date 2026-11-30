@@ -178,6 +178,11 @@ of at most 1 MiB per generation. A writer other than the Python helper must:
 3. Leave both unchanged until the worker writes `.myce-accepted.json` for that
    generation; only then publish the next one.
 
+During a rolling upgrade, a running legacy command keeps its checkpoint
+writer. On its next resume on an upgraded worker, Mycelium verifies the
+legacy save and publishes it as a local-files generation before launching
+the command. The command keeps the checkpoint directory layout it expects.
+
 ### Where a resume runs
 
 A resume stays on the target (OS, architecture, platform) that wrote the

@@ -166,7 +166,7 @@ def process(binary, mode, root, *, queue="", config="", tools=None, listen=""):
                XDG_CACHE_HOME=str(home / ".cache"), XDG_DATA_HOME=str(home / ".local/share"),
                UPGRADE_MODE=mode, UPGRADE_ROOT=str(root), UPGRADE_QUEUE=queue,
                UPGRADE_CONFIG=str(config or ""), UPGRADE_LISTEN=listen, GORACE="atexit_sleep_ms=0")
-    if mode == "queue":
+    if mode in ("queue", "queue-checkpoint-work", "queue-checkpoint-reopen"):
         (root / "url").unlink(missing_ok=True)
     if tools:
         env["PATH"] = str(tools)  # Worker discovers exactly the authored tools.
@@ -307,6 +307,7 @@ def run(args):
             ("current worker completes previous work", lambda: first_work(previous[0], candidate[0], scratch / "current-work", tools, allow_additive_retry=True)),
             ("saved config downgrade", lambda: downgrade(previous, candidate, scratch, tools)),
             ("worker + current/previous queue restarts", lambda: inventory_restarts(candidate, previous, scratch, tools)),
+            ("running legacy checkpoint across queue upgrade", lambda: running_checkpoint_upgrade(candidate, previous, scratch, tools)),
             ("queue rollback preserves decisions and custody", lambda: queue_rollback(candidate, previous, scratch)),
         ]
         if args.case:
@@ -406,6 +407,58 @@ def inventory_restarts(candidate, previous, scratch, tools):
             assert all(row["session"] == session and row["attempt_protocol"] == "keyed-attempt-v1"
                        for row in rows), "previous queue changed session or attempt protocol"
     print("upgrade-compat: PASS candidate v3 -> exact previous queue reopen; all IDs/state intact; inventory refresh", flush=True)
+
+
+def running_checkpoint_upgrade(candidate, previous, scratch, tools):
+    root = scratch / "legacy-checkpoint"
+    queue_root = root / "queue"
+    worker_tools = root / "worker-tools"
+    shutil.copytree(tools, worker_tools)
+    ps = shutil.which("ps")
+    if not ps:
+        raise RuntimeError("execution fixture requires ps for custody cleanup")
+    (worker_tools / "ps").symlink_to(ps)
+
+    def wait_job(request, condition):
+        deadline = time.monotonic() + 25
+        while True:
+            with urllib.request.urlopen(request, timeout=5) as response:
+                job = json.load(response)
+            if condition(job):
+                return job
+            if job["state"] in ("failed", "cancelled") or time.monotonic() >= deadline:
+                raise RuntimeError(f"legacy job stopped progressing: {job['state']} attempt {job.get('attempt')}")
+            time.sleep(.1)
+
+    with contextlib.ExitStack() as queues:
+        queue = queues.enter_context(process(previous[0], "queue-checkpoint-work", queue_root))
+        url = await_file(queue_root / "url", queue)
+        address = urllib.parse.urlparse(url).netloc
+        job_id = (queue_root / "job-id").read_text()
+        request = urllib.request.Request(url + "/api/jobs/" + job_id, headers={"Authorization": "Bearer upgrade-fixture"})
+
+        def checkpoint_file(job):
+            checkpoint = Path(job["checkpoint"])
+            if not checkpoint.is_absolute():
+                checkpoint = queue_root / "checkpoints" / checkpoint
+            return checkpoint / f"attempt-{job['attempt']}" / "checkpoint.json"
+
+        with process(previous[0], "worker", root / "worker", queue=url, tools=worker_tools) as worker:
+            before = wait_job(request, lambda job: job["state"] == "running" and job.get("started_at") and checkpoint_file(job).is_file())
+            save = checkpoint_file(before)
+            progress = json.loads(save.read_bytes())
+            assert progress["value"] == 7, "legacy save was not reached before queue upgrade"
+            queues.close()
+            queue = queues.enter_context(process(candidate[0], "queue-checkpoint-reopen", queue_root, listen=address))
+            assert await_file(queue_root / "url", queue) == url
+            await_file(queue_root / "receipts.json", worker,
+                       lambda body: any(row["status"] == 200 and row["session"] == before["session"] for row in json.loads(body)))
+            after = wait_job(request, lambda job: job["state"] == "running")
+            assert after["attempt"] == before["attempt"] and after["session"] == before["session"], "rolling upgrade replaced the legacy attempt"
+            (save.parent / "proceed").touch()
+            finished = wait_job(request, lambda job: job["state"] == "succeeded" and job.get("release_confirmed"))
+            assert finished["attempt"] == before["attempt"] and json.loads(save.read_bytes())["value"] == 8
+    print("upgrade-compat: PASS previous legacy writer continued on the exact attempt across queue replacement", flush=True)
 
 
 def validate_inventory_receipts(rows, allow_additive_retry=False):

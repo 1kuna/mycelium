@@ -102,19 +102,39 @@ func (q *Queue) fileGenerationStateLocked(j *Job, p checkpointPublication) (stri
 	if _, ok := q.fileGenerationCopy(j, p); !ok {
 		return "", ErrStale
 	}
+	migrating := p.Migration && j.CheckpointMigration
+	best := bestFileCheckpoint(j)
+	if p.Migration && !migrating && j.LegacyCheckpointLayout == "" {
+		return "", ErrStale
+	}
+	if p.Migration && p.Checkpoint.Generation == 0 && len(p.Checkpoint.Files) == 0 {
+		if best != nil || checkpointResumeFloor(j) > 0 {
+			return "", ErrStale
+		}
+		if migrating {
+			return generationUpload, nil
+		}
+		return generationAccepted, nil
+	}
+	if migrating && !preservesLegacyCheckpoint(j, best, p.Checkpoint) {
+		return "", ErrStale
+	}
 	if p.Checkpoint.Generation <= 0 || p.Checkpoint.Files[generationMarker].SizeBytes == 0 {
 		return "", checkpointRefusal("checkpoint_generation_invalid", "expected a positive generation and its manifest")
 	}
-	if best := bestFileCheckpoint(j); best != nil {
+	if best != nil {
 		if p.Checkpoint.Generation < best.Generation {
 			return "", ErrStale
 		}
-		if p.Checkpoint.Generation == best.Generation {
+		if p.Checkpoint.Generation == best.Generation && !migrating {
 			if !reflect.DeepEqual(*best, p.Checkpoint) {
 				return "", checkpointRefusal("checkpoint_generation_conflict", "accepted generation cannot change bytes")
 			}
 			return generationAccepted, nil
 		}
+	}
+	if p.Migration && !migrating {
+		return "", ErrStale
 	}
 	for _, m := range j.CheckpointMirrors {
 		if m.Delivery.Attempt != p.Attempt || m.Delivery.State == "verified" {
@@ -131,9 +151,12 @@ func (q *Queue) fileGenerationStateLocked(j *Job, p checkpointPublication) (stri
 // Called with q.mu held. The published bytes and the delivery slot never
 // authorize a replaced execution to advance the resume floor.
 func (q *Queue) fileGenerationCopy(j *Job, p checkpointPublication) ([]string, bool) {
-	if j == nil || !j.Spec.localFiles() || cancelled(j) ||
+	if j == nil || cancelled(j) ||
 		j.Attempt != p.Attempt || j.Machine != p.Machine || j.Session != p.Session ||
 		(j.State != "running" && j.State != "stopping") {
+		return nil, false
+	}
+	if !j.Spec.localFiles() && (!p.Migration || !j.CheckpointMigration || j.StartedAt != nil || j.State != "running") {
 		return nil, false
 	}
 	if m := q.s.Machines[p.Machine]; m == nil || m.Session != p.Session {
@@ -152,12 +175,15 @@ func (q *Queue) publishFileGeneration(ctx context.Context, store *FileStore, p c
 	if err != nil || state != generationUpload {
 		return err
 	}
-	if err = q.verifyManifest(ctx, p.Checkpoint.Files); err != nil {
-		return err
-	}
-	seconds, err := verifyFileGenerationStore(store, p.Checkpoint)
-	if err != nil {
-		return err
+	var seconds float64
+	if len(p.Checkpoint.Files) > 0 {
+		if err = q.verifyManifest(ctx, p.Checkpoint.Files); err != nil {
+			return err
+		}
+		seconds, err = verifyFileGenerationStore(store, p.Checkpoint)
+		if err != nil {
+			return err
+		}
 	}
 	return q.updateRequest(ctx, func() error {
 		j := q.touchJob(p.ID)
@@ -168,7 +194,7 @@ func (q *Queue) publishFileGeneration(ctx context.Context, store *FileStore, p c
 		if copy := currentAttemptCopy(j); copy != nil && saveDuration(seconds) > 0 {
 			copy.CheckpointSaveSeconds = seconds
 		}
-		if !q.fileCheckpoints {
+		if !q.fileCheckpoints && p.Checkpoint.Generation > 0 {
 			return q.acceptCheckpointMirror(j, p)
 		}
 		q.recordFileGeneration(j, p)
@@ -181,15 +207,32 @@ func (q *Queue) recordFileGeneration(j *Job, p checkpointPublication) {
 	if !ok {
 		return
 	}
-	if best := bestFileCheckpoint(j); best != nil && best.Generation >= p.Checkpoint.Generation {
+	migrating := p.Migration && j.CheckpointMigration
+	if best := bestFileCheckpoint(j); best != nil && (best.Generation > p.Checkpoint.Generation || best.Generation == p.Checkpoint.Generation && !migrating) {
 		return
+	}
+	if migrating {
+		if !preservesLegacyCheckpoint(j, bestFileCheckpoint(j), p.Checkpoint) {
+			return
+		}
+		j.LegacyCheckpointLayout = checkpointAppLayout(*j)
+		j.Spec.CheckpointPolicy, j.FileTransport, j.CheckpointMigration = "local_files", true, false
+		j.CheckpointInterruptionSeconds = q.s.HostInterruptions[hostID(q.s.Machines[p.Machine])].checkpointInterruptionInterval()
+		if p.Checkpoint.Generation == 0 {
+			return
+		}
+		j.ResumeFiles = &p.Checkpoint
 	}
 	if j.FileCheckpoints == nil {
 		j.FileCheckpoints = make(map[int]FileCheckpoint)
 	}
 	j.FileCheckpoints[p.Attempt] = p.Checkpoint
 	j.Progress = max(j.Progress, p.Checkpoint.Generation)
-	noteCheckpointTarget(j, allocationMachine(q.s.Machines[p.Machine], devices), p.Attempt, p.Checkpoint.Generation)
+	if !migrating || j.CheckpointTarget == nil {
+		noteCheckpointTarget(j, allocationMachine(q.s.Machines[p.Machine], devices), p.Attempt, p.Checkpoint.Generation)
+	} else {
+		j.CheckpointTarget.Generation = p.Checkpoint.Generation
+	}
 }
 
 func (a API) checkpointGenerationStatus(w http.ResponseWriter, r *http.Request) {
@@ -216,35 +259,10 @@ func (w Worker) publishFileGenerationWithStopReceipt(ctx context.Context, j Job,
 	if allowed, err := mayPublishRunningGeneration(path, receipt, save); err != nil || !allowed {
 		return 0, err
 	}
-	p := checkpointPublication{Result: Result{Machine: w.Machine.ID, Session: j.Session, Execution: Execution{ID: j.ID, Attempt: j.Attempt}}, Checkpoint: save}
-	probe := func() (state string, err error) {
-		err = w.Client.Call(ctx, "POST", "/api/files/checkpoint/status", p, &state)
-		return state, err
-	}
-	state, err := probe()
-	if err != nil {
+	if err := w.sendFileGeneration(ctx, j, save, false); err != nil {
 		return 0, err
 	}
-	if state == generationUpload {
-		if err = w.uploadFileGeneration(withFileStoreAttempt(ctx, j), path, save); err != nil {
-			return 0, err
-		}
-		if err = w.Client.Call(ctx, "POST", "/api/files/checkpoint", p, nil); err != nil {
-			return 0, err
-		}
-		state, err = probe()
-		if err != nil {
-			return 0, err
-		}
-	}
-	if state == generationPending {
-		return 0, errCheckpointMirrorPending
-	}
-	if state != generationAccepted {
-		return 0, errors.New("file generation acceptance is unconfirmed")
-	}
-	// The writer cannot start another generation until it sees this exact ack.
-	// Retire older generation directories first; the new generation is durable.
+	// Retire older generations only after the new generation is durable.
 	entries, err := os.ReadDir(path)
 	if err != nil {
 		return 0, err
@@ -263,6 +281,37 @@ func (w Worker) publishFileGenerationWithStopReceipt(ctx context.Context, j Job,
 		return 0, err
 	}
 	return save.Generation, nil
+}
+
+func (w Worker) sendFileGeneration(ctx context.Context, j Job, save FileCheckpoint, migration bool) error {
+	p := checkpointPublication{Result: Result{Machine: w.Machine.ID, Session: j.Session, Execution: Execution{ID: j.ID, Attempt: j.Attempt}}, Checkpoint: save, Migration: migration}
+	probe := func() (state string, err error) {
+		err = w.Client.Call(ctx, "POST", "/api/files/checkpoint/status", p, &state)
+		return state, err
+	}
+	state, err := probe()
+	if err != nil {
+		return err
+	}
+	if state == generationUpload {
+		if err = w.uploadFileGeneration(withFileStoreAttempt(ctx, j), attemptCheckpoint(j), save); err != nil {
+			return err
+		}
+		if err = w.Client.Call(ctx, "POST", "/api/files/checkpoint", p, nil); err != nil {
+			return err
+		}
+		state, err = probe()
+		if err != nil {
+			return err
+		}
+	}
+	if state == generationPending {
+		return errCheckpointMirrorPending
+	}
+	if state != generationAccepted {
+		return errors.New("file generation acceptance is unconfirmed")
+	}
+	return nil
 }
 
 func (w Worker) uploadFileGeneration(ctx context.Context, path string, save FileCheckpoint) error {
@@ -530,6 +579,9 @@ func (p *process) recordCheckpointStop() (time.Duration, error) {
 }
 
 func (w Worker) publishRunningFileCheckpoint(ctx context.Context, j Job, spool string) (int64, error) {
+	if j.LegacyCheckpointLayout != "" {
+		return w.publishCompatibleCheckpoint(ctx, j)
+	}
 	if !j.Spec.localFiles() {
 		return w.publishFileCheckpointContext(ctx, j, spool)
 	}
