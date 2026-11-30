@@ -250,9 +250,6 @@ func runWithJoiningDiscovery(args []string, probe myce.MachineProbe, joiningDisc
 	if args[0] == "init" {
 		return initCommand(args[1:], os.Stdout, os.Stderr)
 	}
-	if args[0] == "profile" {
-		return profileCommand(args[1:], os.Stdout, os.Stderr)
-	}
 	if args[0] == "result" {
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()

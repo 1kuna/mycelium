@@ -35,6 +35,8 @@ myce run --entry report --out accepted
   `pixi.lock`. The entry sends committed `HEAD`. Ignore
   `.mycelium/receipts/` and your output folder; other untracked files refuse
   the run.
+- Convert existing profiles with `myce adapter convert`. Use
+  `myce extension check` to prepare and qualify an extension on a worker.
 - Jobs write results as relative files in their directory and declare them
   as outputs. `--out DIR` waits, downloads each one and checks its size and
   SHA-256.

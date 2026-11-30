@@ -658,6 +658,13 @@ myce file release apply --accept-expiry release-plan.json
 On a worker, `myce worker env prune` lists unused cached environments and
 `--apply` removes them.
 
+Use `myce env list` and `myce env get NAME` to inspect the environment
+catalog. Inspect checkpoint evidence with `myce status JOB_ID --history`.
+
+Use `myce init` for new entries and `myce adapter convert` for existing
+profiles. On the target worker, `myce extension check` prepares and qualifies
+an extension.
+
 ### Shared interactive hosts
 
 A machine people also use can lend spare capacity. Read its external-memory

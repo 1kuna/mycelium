@@ -98,7 +98,7 @@ func initCommand(args []string, out, errOut io.Writer) error {
 	if err != nil {
 		return fmt.Errorf("adapter_invalid: %w", err)
 	}
-	// decodeAdapter already validates output declarations. As in profile init,
+	// decodeAdapter already validates output declarations, so
 	// transport validation waits until run attaches the source file manifest.
 	validation := p.Spec
 	validation.Outputs = nil
