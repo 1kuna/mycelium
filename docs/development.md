@@ -40,6 +40,51 @@ config readability and a worker kept running across queue restarts. Advance
 --old-version VERSION` adds another predecessor. `upgrade-compat.py
 file-holdings` checks the file store's first collection after upgrade.
 
+### Queue scenarios and release replay
+
+Run `go test -race -count=1 ./internal/myce -run '^TestScenario'` for the
+consumer journeys. Add cases to the fleet-by-role fixture. Assert the worker
+offer, submitter-visible status or wait outcome, and the downloaded files.
+Before removing subsystem tests, deliberately break the covered behavior and
+check that its scenario fails.
+
+Run the replay once per release batch before deployment on the private
+operator Mac or queue host. Use an SQLite online backup from a read-only
+connection on the queue host and record its UTC snapshot time. Holding a read
+transaction while taking the backup pins its generation even as workers write.
+Keep the backup in a mode-0700 directory outside any checkout, with the
+database mode 0600. Capture worker readings in the same operation using an
+authorized read of `GET /api/status?view=snapshot&sections=machines`. Save
+that response as a private 0600 file. The queue drops volatile worker readings
+from SQLite on purpose. Capture on a stable fleet so the report's worker
+sessions match the backup. Copy frozen bundle blobs to a private `blobs/`
+directory when the snapshot has them. Keep the backup, blobs and replay report
+on those hosts. The report contains job and machine IDs.
+
+```sh
+umask 077
+sqlite3 -bail -readonly "$LIVE_DB" ".timeout 5000" \
+  "BEGIN; SELECT 1 FROM sqlite_schema LIMIT 1;" ".backup $PRIVATE_COPY" "ROLLBACK;"
+./scripts/gate.sh release --state "$PRIVATE_COPY" --at "$SNAPSHOT_UTC" \
+  --baseline "$DEPLOYED_SHA" --workers "$PRIVATE_WORKERS" --files "$PRIVATE_FILE_STORE"
+```
+
+Use the deployed queue's full commit SHA. The candidate is the current
+checkout or the full SHA supplied with `--candidate`. Omit `--files` if
+there are no frozen bundles. The gate opens separate copies under a filesystem
+and network sandbox. On Linux, the sandbox uses bubblewrap with namespaces
+enabled. Prefer the queue host for a cold-storage comparison.
+
+Both builds receive the same saved worker evidence and replay check-ins in a
+fixed order. The gate reports startup phases, check-in p50 and p99, and each
+waiting job's first worker and device offer. It fails if load takes more than 1.5× the deployed
+build, check-in latency exceeds both 1.5× and a 10 ms increase, or a deployed
+offer disappears or changes worker or device. A new offer for paused work
+also fails. The report shows other new offers for review.
+The replay models placement at startup with saved inventory and current attempt
+custody. Native launches, live memory and driver behavior, remote mounts and
+worker-side publication still need their own evidence.
+
 ### Shared queue laptop proof
 
 With PostgreSQL's `initdb` and `pg_ctl` on PATH, as an unprivileged user:
