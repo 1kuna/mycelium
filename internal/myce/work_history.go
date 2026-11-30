@@ -79,7 +79,7 @@ type WorkObservation struct {
 	SampleID         string             `json:"sample_id,omitempty"`
 	// LastSeconds is the last accepted attempt's duration, Started to completion.
 	LastSeconds float64        `json:"last_seconds,omitempty"`
-	Durations   durationRange  `json:"durations,omitzero"`
+	Durations   durationRange  `json:"durations,omitempty,omitzero"`
 	Forbidden   bool           `json:"forbidden,omitempty"`
 	StaleReason string         `json:"stale_reason,omitempty"`
 	Source      string         `json:"source,omitempty"`
@@ -117,7 +117,7 @@ type WorkTiming struct {
 	// LastAcceptedSeconds is this kind of work's last accepted duration when
 	// the attempt began. It is history, not a forecast or deadline.
 	LastAcceptedSeconds *float64      `json:"last_accepted_seconds,omitempty"`
-	Durations           durationRange `json:"durations,omitzero"`
+	Durations           durationRange `json:"durations,omitempty,omitzero"`
 	// Deprecated: mirrors LastAcceptedSeconds for the adjacent release (MY-42).
 	PredictedSeconds *float64 `json:"predicted_seconds,omitempty"`
 	ActualSeconds    *float64 `json:"actual_seconds,omitempty"`
