@@ -256,10 +256,23 @@ func resolveCUDADevice(ctx context.Context, selector string, command func(contex
 
 // NewHostMemorySource reports live reclaimable RAM after the operator reserve.
 func NewHostMemorySource(reserve float64) (MemorySource, error) {
-	return newHostMemorySource(reserve, runtime.GOOS, guardedHardwareReadFile, func(c context.Context, name string, args ...string) ([]byte, error) {
+	fallback, err := newHostMemorySource(reserve, runtime.GOOS, guardedHardwareReadFile, func(c context.Context, name string, args ...string) ([]byte, error) {
 		probeguard.Check()
 		return exec.CommandContext(c, name, args...).Output()
 	})
+	if err != nil || runtime.GOOS != "darwin" {
+		return fallback, err
+	}
+	return func(ctx context.Context) (float64, error) {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+		probeguard.Check()
+		if available, _, ok := darwinAvailableRAM(); ok {
+			return max(0, available-reserve), nil
+		}
+		return fallback(ctx)
+	}, nil
 }
 func newHostMemorySource(reserve float64, goos string, readFile func(string) ([]byte, error), command func(context.Context, string, ...string) ([]byte, error)) (MemorySource, error) {
 	if !validMemoryValue(reserve) {

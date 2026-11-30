@@ -147,7 +147,7 @@ away, which is also a success. `disabled` or `drained` means someone paused it
 
 ```sh
 ./myce run -- echo hello
-./myce run --gpu cuda --mem 4G -- nvidia-smi
+./myce run --gpu cuda -- nvidia-smi
 ```
 
 The first command runs on any free machine and prints `hello`. The second needs

@@ -8,16 +8,15 @@ fields, pieces, stages and control.
 
 ```sh
 myce run -- echo hello
-myce run --gpu cuda --mem 8G --host-mem 4G --project demo -- python task.py
-myce run --cpu 2 --mem 8G --detach -- python task.py
+myce run --gpu cuda --project demo -- python task.py
+myce run --cpu 2 --detach -- python task.py
 ```
 
 Arguments pass literally; use `sh -c '...'` for shell syntax. Defaults: CPU,
-one core, project `default`, class `experiment`, not resumable. Without
-`--mem`, memory is learned from measured runs. With `--gpu cuda|xpu|metal`,
-`--mem` is accelerator memory and `--host-mem` extra host RAM. `G` and `M` are
-binary units; a bare number is GiB. `--name`, `--class` and `--deadline
-RFC3339` cover scheduling.
+one core, project `default`, class `experiment`, not resumable. Mycelium
+learns memory from measured runs. Use `--gpu cuda|xpu|metal` to select a
+backend and `--name`, `--class` and `--deadline RFC3339` to label and
+schedule the work.
 
 Status goes to stderr and logs to stdout. The command's exit code is passed
 through; other failures exit 1. Ctrl-C detaches (exit 126) and prints the job
@@ -53,7 +52,6 @@ myce spec check --resolve --entry NAME .mycelium/adapter.yaml
 | `run.command` | Required | Argument array; never a hidden shell |
 | `run.env` | Empty | Extra environment variables |
 | `needs.cpu_cores` | 1 | Threads the job gets; admission uses measured use when known |
-| `needs.memory_gb`, `needs.host_memory_gb` | Learned | First-run estimates: RAM for CPU work; device memory plus extra host RAM for GPU work |
 | `needs.min_host_memory_gb`, `min_device_memory_gb`, `min_cpu_cores` | None | Hard minimums |
 | `needs.platform` | `cpu` | `cuda`, `xpu`, `metal`, `any`, `{required: [...]}` or `{preferred: [...]}` |
 | `needs.tools` | None | PATH executables the command needs |
@@ -101,7 +99,6 @@ advanced:
 | `worker_data` | Normal | `ephemeral`: remove the attempt's data after acceptance (Linux) |
 | `portable` | `false` | The payload runs on every target its lock covers |
 | `disk` | Learned | Byte hints; `min_scratch_bytes` is a hard minimum |
-| `size_hint` | None | First-run memory hint for extension work |
 | `output_delivery` | Normal | `async_nas` ([files](files.md#complete-from-queue-storage-deliver-to-nas-later)) |
 | `keep_on_failure` | None | Files a failed attempt publishes |
 | `logs` | `keep` | `none` discards stdout and stderr |

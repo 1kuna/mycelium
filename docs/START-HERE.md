@@ -120,8 +120,8 @@ Mycelium picks the machine; `myce status` shows which one ran each job.
 ```
 
 Ask for hardware with `--gpu cuda`, `--gpu xpu` (Intel) or `--gpu metal`
-(Apple), and for memory with `--mem 8G`. Leave `--mem` out and Mycelium measures
-what the job uses and learns from it. `run` passes arguments literally, so use
+(Apple). Mycelium measures what the job uses and learns from it.
+`run` passes arguments literally, so use
 `sh -c '...'` for pipes or `&&`. [Jobs](jobs.md#one-line-commands) lists every
 option, and [status](status.md) explains what the fields mean.
 

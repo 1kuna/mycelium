@@ -8,7 +8,7 @@ Detail for "Submit" in [the guide](../SKILL.md#1-submit).
   with `--wait --out DIR` for the whole trip.
 - **One-off:** `myce run -- CMD` runs an installed command; `--out DIR
   --output NAME` returns its files. `--gpu cuda|xpu|metal` asks for an
-  accelerator; `--mem` is then device memory and `--host-mem` host memory.
+  accelerator.
 - **Job file:** `myce submit FILE`, or Python `client.submit(spec)`, for specs
   you build in code.
 - **Compatibility profile:** `myce run --profile NAME`;
@@ -24,9 +24,9 @@ For CI on merges to main, commit an entry with the suite command and use the
 
 ## Sizes
 
-Leave sizes out. A command with no `needs` runs on CPU; the first run uses
-measured room, and later runs are charged what comparable runs used. Set a
-minimum only when the job truly needs it, with the reason beside it:
+Leave sizes out. A command with no `needs` runs on CPU. Mycelium measures
+memory use and learns from comparable runs. Set a minimum only when the
+job truly needs it, with the reason beside it:
 
 ```yaml
 needs:
@@ -38,11 +38,9 @@ advanced:
 
 `needs.min_cpu_cores`, `needs.min_device_memory_gb` and
 `advanced.disk.min_scratch_bytes` work the same way. `cpu_cores` sets the
-thread count the job gets (`MYCE_CPUS`, `OMP_NUM_THREADS` and similar);
-`memory_gb`, `host_memory_gb`, `advanced.size_hint` and
-`advanced.disk.scratch_bytes` are only first-run hints. `advanced.memory_limit_gb`
-is a hard cap. A job that runs out of disk is stopped at the host's free-space
-floor and retried where there is room.
+thread count the job gets (`MYCE_CPUS`, `OMP_NUM_THREADS` and similar).
+`advanced.memory_limit_gb` is a hard cap. A job that runs out of disk is
+stopped at the host's free-space floor and retried where there is room.
 
 ## Source and keys
 
