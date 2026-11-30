@@ -12,12 +12,13 @@ func TestIdleStorageEvictsByMeasuredBytes(t *testing.T) {
 	check(t, q, host, nil)
 	h := &idleHistory{db: q.idleHistory.db}
 	at := clock.Now()
+	series := idleSeries{key: host.HostID}
 	class := idleMachineClass([]*Machine{&host})
-	h.observe(1, at, map[string]idleObservation{host.HostID: {HostIdleEvidence: HostIdleEvidence{Class: class, State: idleWorking}}}, true)
-	h.observe(2, at.Add(time.Second), map[string]idleObservation{host.HostID: {HostIdleEvidence: HostIdleEvidence{Class: class, State: idleNoDemand}}}, true)
-	first := h.open[host.HostID]
+	h.observe(1, at, map[idleSeries]idleObservation{series: {HostIdleEvidence: HostIdleEvidence{Class: class, State: idleWorking}}}, true)
+	h.observe(2, at.Add(time.Second), map[idleSeries]idleObservation{series: {HostIdleEvidence: HostIdleEvidence{Class: class, State: idleNoDemand}}}, true)
+	first := h.open[series]
 	h.observe(3, at.Add(2*time.Second), h.previous, true)
-	second := h.open[host.HostID]
+	second := h.open[series]
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	// Holding the control database writer must leave interval retention and

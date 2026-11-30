@@ -67,6 +67,9 @@ func TestEfficiencyNovemberReplay(t *testing.T) {
 		running = &Job{ID: "running", Spec: s, State: "running", Machine: m.ID, Session: m.Session, Attempt: 1, Queued: c.Now(), StartedAt: timePointer(c.Now()), MemoryEnvelope: &JobMemoryEnvelope{Basis: "exploratory", HostGB: 84}}
 		q.putJob(running.ID, running)
 		s = cpuSpec(4, 40)
+		// The replay requires a fixed 40 GiB demand. An authored size hint
+		// alone can now shrink to the worker's live room on the first run.
+		s.Needs.MinHostMemoryGB = 40
 		if err := normalizeResources(&s); err != nil {
 			return err
 		}

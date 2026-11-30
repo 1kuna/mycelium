@@ -3,6 +3,9 @@ package myce
 import (
 	"context"
 	"encoding/json"
+	"math"
+	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -13,6 +16,8 @@ import (
 // the job fits once the holder is charged at its measured peak (#2183).
 func TestUtilizationCountsIdleCardBesideBusyOne(t *testing.T) {
 	q, clock := fixture(t)
+	q.evidenceMaintenance.capacity = idleTestCapacity
+	setStatusTestCapacity(q)
 	m := m3Machine()
 	holderSpec := spec("experiment")
 	holderSpec.Needs.MemoryGB, holderSpec.Needs.HostMemoryGB = 4, 20
@@ -27,11 +32,13 @@ func TestUtilizationCountsIdleCardBesideBusyOne(t *testing.T) {
 	}
 	demandSpec := spec("experiment")
 	demandSpec.Name = "demand"
-	demandSpec.Needs.MemoryGB, demandSpec.Needs.HostMemoryGB = 4, 16
+	// Require a fixed floor so first-run sizing cannot shrink the demand
+	// to fit before the measured-fit counterfactual is evaluated.
+	demandSpec.Needs.MemoryGB, demandSpec.Needs.MinHostMemoryGB = 4, 16
 	demand := submit(t, q, demandSpec)
 	// The holder has measurably used 3 GiB at its peak; the ledger still
 	// reserves the rest of its 20 GiB charge as pending growth.
-	m.HostAvailableMemoryGB = 29
+	m.HostAvailableMemoryGB = 24
 	measure := func() {
 		t.Helper()
 		if got := assignedJob(machineCheck(t, q, m, holder)); got != nil {
@@ -44,7 +51,7 @@ func TestUtilizationCountsIdleCardBesideBusyOne(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		if err := q.updateEfficiencyDiagnostics(context.Background()); err != nil {
+		if err := q.Tick(); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -58,7 +65,8 @@ func TestUtilizationCountsIdleCardBesideBusyOne(t *testing.T) {
 	if hold := job(t, q, demand.ID).Efficiency; hold == nil || hold.Blocker != "memory_reservation" {
 		t.Fatalf("RAM refusal beside a busy card is not a memory wait: %+v reason=%q", hold, q.waitReason(q.s.Jobs[demand.ID]))
 	}
-	r := q.efficiencyView.Utilization
+	report := readEfficiencyForIdle(t, q)
+	r := report.Utilization
 	if r == nil {
 		t.Fatal("no utilization section")
 	}
@@ -74,7 +82,8 @@ func TestUtilizationCountsIdleCardBesideBusyOne(t *testing.T) {
 	if idle == nil || busy == nil {
 		t.Fatalf("cards=%+v", r.Cards)
 	}
-	if got := idle.IdleByReason["would_fit:"+fitHolderGrowth]; got != half || idle.Hours[cardIdleWorkWaiting] != half || idle.Current != cardIdleWorkWaiting {
+	if idle.IdleWouldFit[fitHolderGrowth] != half || idle.IdleByReason["memory"] != half ||
+		idle.Hours[cardIdleWorkWaiting] != half || idle.Current != cardIdleWorkWaiting {
 		t.Fatalf("idle card=%+v", idle)
 	}
 	if busy.Hours[cardBusyWorkWaiting] != half || busy.Hours[cardIdleWorkWaiting] != 0 {
@@ -83,9 +92,8 @@ func TestUtilizationCountsIdleCardBesideBusyOne(t *testing.T) {
 	if r.IdleCardHoursWhileWait != half {
 		t.Fatalf("idle card-hours=%v", r.IdleCardHoursWhileWait)
 	}
-	// Unknown coverage sits next to the number: the window began before the
-	// first observation only on its own day, and observed time is subtracted.
-	if idle.Hours[cardUnknown] < 0 || r.UnknownCardHours < idle.Hours[cardUnknown] {
+	if idle.UnknownByReason[idleMissingReport] != idle.Hours[cardUnknown] ||
+		math.Abs(idle.Hours[cardUnknown]+half-168) > 1e-9 {
 		t.Fatalf("unknown=%v total=%v", idle.Hours[cardUnknown], r.UnknownCardHours)
 	}
 	var fit *WouldFitRow
@@ -97,8 +105,12 @@ func TestUtilizationCountsIdleCardBesideBusyOne(t *testing.T) {
 	if fit == nil || fit.Episodes != 1 || fit.JobHours != half {
 		t.Fatalf("would-fit=%+v", r.WouldFit)
 	}
-	text := strings.Join(q.efficiencyView.Lines(), "\n")
-	for _, want := range []string{"0.0 idle card-hours while compatible work waited", "card machine/1 (fake, now idle_with_work_waiting)", "would_fit:holder_pending_growth 0.0", "blocked by holder_pending_growth: 1 job episodes"} {
+	status := readStatusOptions(t, q, "?sections=idle")
+	if !reflect.DeepEqual(status.Idle.Slots, r) {
+		t.Fatalf("idle status and efficiency differ: %+v vs %+v", status.Idle.Slots, r)
+	}
+	text := strings.Join(report.Lines(), "\n")
+	for _, want := range []string{"0.0 idle card-hours while compatible work waited", "card machine/1 (fake, now idle_with_work_waiting)", "holder_pending_growth 0.0", "blocked by holder_pending_growth: 1 job episodes"} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("missing %q in:\n%s", want, text)
 		}
@@ -109,6 +121,8 @@ func TestUtilizationCountsIdleCardBesideBusyOne(t *testing.T) {
 // real limit: it is counted idle-while-waiting but never as would-fit.
 func TestUtilizationRealLimitIsNotWouldFit(t *testing.T) {
 	q, clock := fixture(t)
+	q.evidenceMaintenance.capacity = idleTestCapacity
+	setStatusTestCapacity(q)
 	m := m3Machine()
 	holderSpec := spec("experiment")
 	holderSpec.Needs.MemoryGB, holderSpec.Needs.HostMemoryGB = 4, 20
@@ -119,7 +133,7 @@ func TestUtilizationRealLimitIsNotWouldFit(t *testing.T) {
 		t.Fatal(err)
 	}
 	demandSpec := spec("experiment")
-	demandSpec.Needs.MemoryGB, demandSpec.Needs.HostMemoryGB = 4, 30
+	demandSpec.Needs.MemoryGB, demandSpec.Needs.MinHostMemoryGB = 4, 30
 	submit(t, q, demandSpec)
 	m.HostAvailableMemoryGB = 13 // The holder really uses 19 GiB.
 	for range 2 {
@@ -131,36 +145,32 @@ func TestUtilizationRealLimitIsNotWouldFit(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		if err := q.updateEfficiencyDiagnostics(context.Background()); err != nil {
+		if err := q.Tick(); err != nil {
 			t.Fatal(err)
 		}
 		clock.Advance(20 * time.Second)
 	}
-	r := q.efficiencyView.Utilization
+	report := readEfficiencyForIdle(t, q)
+	r := report.Utilization
 	if r == nil || len(r.WouldFit) != 0 || r.IdleCardHoursWhileWait == 0 {
 		t.Fatalf("real limit counted as would-fit: %+v", r)
 	}
 }
 
-// Credit is split at UTC midnight and stops at the observation's inventory
-// validity; the remainder is unknown, not the last state.
-func TestUtilizationLedgerStaleObservationIsUnknown(t *testing.T) {
-	start := time.Date(2026, 11, 20, 23, 0, 0, 0, time.UTC)
-	card := CardObservation{Host: "h", Machine: "h", Device: "0", State: cardIdleWorkWaiting, Reason: "memory_reservation", ValidUntil: start.Add(2 * time.Hour)}
-	var l *UtilizationLedger
-	l = l.observe(utilizationObservation{at: start, cards: map[string]CardObservation{"h/h/0": card}, jobs: map[string]JobFit{"j": {Blocker: fitOwnCharge, ValidUntil: start.Add(time.Hour)}}})
-	l = l.observe(utilizationObservation{at: start.Add(3 * time.Hour), cards: map[string]CardObservation{"h/h/0": card}})
-	if len(l.Days) != 2 || l.Days[0].Cards["h/h/0"]["idle_with_work_waiting/memory_reservation"] != 3600 ||
-		l.Days[1].Cards["h/h/0"]["idle_with_work_waiting/memory_reservation"] != 3600 || l.Days[1].Cards["h/h/0"][cardUnknown] != 3600 {
-		t.Fatalf("days=%+v", l.Days)
+func readEfficiencyForIdle(t *testing.T, q *Queue) EfficiencyReport {
+	t.Helper()
+	req := httptest.NewRequest("GET", "/api/efficiency", nil)
+	req.Header.Set("Authorization", "Bearer test")
+	w := httptest.NewRecorder()
+	API{Queue: q, Token: "test"}.Handler().ServeHTTP(w, req)
+	if w.Code != 200 {
+		t.Fatalf("efficiency: %d %s", w.Code, w.Body.String())
 	}
-	if l.Days[0].WouldFit[fitOwnCharge].JobSeconds != 3600 || l.Days[0].WouldFit[fitOwnCharge].Episodes != 1 {
-		t.Fatalf("would-fit=%+v", l.Days[0].WouldFit)
+	var r EfficiencyReport
+	if err := json.Unmarshal(w.Body.Bytes(), &r); err != nil {
+		t.Fatal(err)
 	}
-	r := l.report(start.Add(3 * time.Hour))
-	if r.Cards[0].Hours[cardIdleWorkWaiting] != 2 || r.Cards[0].Hours[cardUnknown] != 1 {
-		t.Fatalf("report=%+v", r.Cards[0])
-	}
+	return r
 }
 
 // Every hold kind names its efficiency category; nothing passes for

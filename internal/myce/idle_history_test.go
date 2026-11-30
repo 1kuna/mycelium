@@ -90,6 +90,12 @@ func TestIdleHistoryJoinsPhysicalOccupancyAndAdmission(t *testing.T) {
 			t.Errorf("%s: got %g s, want %g s", label, hours*3600, want)
 		}
 	}
+	if slots := s.Idle.Slots; slots == nil || !slices.ContainsFunc(slots.Intervals, func(row SlotIdleInterval) bool {
+		return row.Host == idle.HostID && row.Device == "cpu" && row.State == cardIdleWorkWaiting &&
+			row.Reason == "fairness" && row.Predicate == predicateProjectCapacity && row.Source == "checkin"
+	}) {
+		t.Fatalf("missing checked target fairness refusal: %+v", slots)
+	}
 	assertSeconds("idle while two jobs waited", s.Idle.MachineHours, 10)
 	assertSeconds("actual first refusal", s.Idle.ByReason[predicateProjectCapacity], 10)
 	assertSeconds("planned drain", class.States[idleHold], 10)
@@ -157,7 +163,7 @@ func BenchmarkIdleIntervalTick(b *testing.B) {
 		batch := make([]idleStored, 0, len(previous))
 		for host, observed := range previous {
 			h := idleHistory{}
-			next := map[string]idleObservation{host: observed}
+			next := map[idleSeries]idleObservation{host: observed}
 			h.observe(1, at, next, true)
 			h.observe(2, at.Add(time.Second), next, true)
 			batch = append(batch, h.open[host])

@@ -614,22 +614,17 @@ and main in the same exact attempt subtree. Envelope calibration is separate.
 first maintenance observation. Diagnose a single project with
 `myce efficiency --project NAME`.
 
-- `utilization` answers "is work waiting while a card sits idle?" per card or
-  CPU pool over the last seven UTC days (#2183). Each maintenance observation
-  classifies every card as busy, busy while more compatible work waited, idle
-  while compatible work waited, idle with no demand, held, or unknown, and
-  holds until the next observation or until the card's inventory goes stale.
-  `unknown_card_hours` is window time no observation covered; it is reported
-  beside the idle number, never folded into it. Waiting reasons are the
-  efficiency categories below, or `would_fit:BLOCKER` when a waiting job fit
-  physically once one term is charged at its measurement:
-  `holder_pending_growth` (running holders charged only to their measured
-  peak), `own_charge` (the job at its own measured peak),
-  `card_exclusive_unmeasured_device` (the card is refused only because a
-  holder's device peak is unmeasured), `accumulation_fence` (room exists but
-  the backfill fence withholds it) and `unknown_stale_inventory`.
-  `would_have_fit_at_measured_size` totals job episodes and job-hours by
-  blocker. Would-fit is a counterfactual, never an admission decision.
+- `utilization` reports occupancy and typed waiting causes for each card and
+  CPU pool over a rolling 168 hours. It uses the same durable interval data as
+  [the idle status section](../status.md#idle-slot-hours-while-compatible-work-waited).
+  The read clips intervals at both endpoints. Per-slot summaries show why
+  coverage is unknown. The measured-fit breakdown and
+  `would_have_fit_at_measured_size` quantify job episodes and job-hours when
+  measured room could have fit demand. Blockers include
+  `holder_pending_growth` (running holders charged up to their measured peak),
+  `own_charge` (the demand charged at its measured peak),
+  `card_exclusive_unmeasured_device` and `accumulation_fence`.
+  Measured fit is a counterfactual.
 - `hosts` compares reserved, measured Mycelium and total physical RAM. Its
   integrals restart when the host's inventory identity changes; `since` is
   their window and the text view prints it. `measured_memory_unknown` says why

@@ -216,6 +216,11 @@ production stages you cannot submit yet.
   worker operator the job ID, attempt and cause. After repair, run
   `myce resume JOB_ID` on the same job.
   A portability hint names an idle platform with room if you add and qualify a target or variant.
+  For fleet idle time, use `myce status --sections idle --json` and read
+  `idle.slots`. It shares the exact 168-hour slot totals with
+  `myce efficiency`, including the cause when compatible work waited and
+  the reason for unknown time. Add `--idle-intervals --idle-since RFC3339`
+  to inspect the underlying target predicates for a narrow window.
   The compact `myce status` hypha line names missing or stalled mounts while compatible work can still run. Keep storage-held jobs queued for recovery and route permission alerts to the host operator.
 - **Results:** `myce result JOB_ID --out DIR` fetches accepted output. Fetch
   before files expire (72 hours by default). For failed attempts, kept files
