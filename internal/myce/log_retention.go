@@ -186,7 +186,7 @@ func (w Worker) publishedAttemptFiles(ctx context.Context, st workerState) (*Exe
 	if accepted.ID != r.ID || accepted.Attempt != r.Attempt || accepted.Session != r.Session || accepted.Machine != r.Machine || !accepted.ReleaseConfirmed {
 		return nil, nil
 	}
-	if accepted.State == "succeeded" && !parkedStorageCustody(&accepted) && !deliveryPending(&accepted) &&
+	if accepted.State == "succeeded" && !deliveryPending(&accepted) &&
 		r.Success && !r.Interrupted && maps.Equal(accepted.OutputRefs, r.OutputRefs) {
 		execution := r.Execution
 		return &execution, nil

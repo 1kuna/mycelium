@@ -494,9 +494,6 @@
             "null"
           ]
         },
-        "resident": {
-          "$ref": "#/$defs/retiredField"
-        },
         "resumable": {
           "type": "boolean"
         },
@@ -2548,9 +2545,6 @@
             "null"
           ]
         },
-        "resident": {
-          "$ref": "#/$defs/retiredField"
-        },
         "resumable": {
           "type": "boolean"
         },
@@ -4120,10 +4114,6 @@
           "type": "integer",
           "x-contract": "diagnostic"
         },
-        "local_outputs": {
-          "$ref": "#/$defs/TaskOutputCustody",
-          "x-contract": "diagnostic"
-        },
         "losses": {
           "type": "integer",
           "x-contract": "diagnostic"
@@ -4483,10 +4473,6 @@
         "stop_at": {
           "format": "date-time",
           "type": "string",
-          "x-contract": "diagnostic"
-        },
-        "storage_allocation": {
-          "$ref": "#/$defs/StorageAllocation",
           "x-contract": "diagnostic"
         },
         "storage_attempts": {
@@ -5782,25 +5768,6 @@
         "bytes",
         "pending_at",
         "attempts"
-      ],
-      "type": "object"
-    },
-    "OutputDestination": {
-      "properties": {
-        "id": {
-          "type": "string"
-        },
-        "kind": {
-          "type": "string"
-        },
-        "protocol": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "protocol",
-        "kind",
-        "id"
       ],
       "type": "object"
     },
@@ -7229,14 +7196,6 @@
           "type": "string",
           "x-contract": "stable"
         },
-        "output_destination": {
-          "$ref": "#/$defs/OutputDestination",
-          "x-contract": "diagnostic"
-        },
-        "output_retention": {
-          "type": "string",
-          "x-contract": "diagnostic"
-        },
         "outputs": {
           "additionalProperties": {
             "type": "string"
@@ -7301,10 +7260,6 @@
           ],
           "x-contract": "diagnostic"
         },
-        "resident": {
-          "$ref": "#/$defs/retiredField",
-          "x-contract": "diagnostic"
-        },
         "resumable": {
           "type": "boolean",
           "x-contract": "diagnostic"
@@ -7338,10 +7293,6 @@
         },
         "start_window": {
           "description": "Optional production relative start duration (Go duration string), greater than zero and at most 1h. Defaults to 150s; explicit start_by takes precedence.",
-          "type": "string",
-          "x-contract": "diagnostic"
-        },
-        "storage_protocol": {
           "type": "string",
           "x-contract": "diagnostic"
         },
@@ -7542,50 +7493,6 @@
       ],
       "type": "object"
     },
-    "StorageAllocation": {
-      "properties": {
-        "at": {
-          "format": "date-time",
-          "type": "string"
-        },
-        "backing": {
-          "type": "string"
-        },
-        "bytes": {
-          "type": "integer"
-        },
-        "execution": {
-          "$ref": "#/$defs/Execution"
-        },
-        "files": {
-          "type": "integer"
-        },
-        "id": {
-          "type": "string"
-        },
-        "machine": {
-          "type": "string"
-        },
-        "session": {
-          "type": "string"
-        },
-        "worker_custody": {
-          "type": "boolean"
-        }
-      },
-      "required": [
-        "id",
-        "execution",
-        "machine",
-        "session",
-        "backing",
-        "bytes",
-        "files",
-        "worker_custody",
-        "at"
-      ],
-      "type": "object"
-    },
     "StorageKey": {
       "properties": {
         "configuration": {
@@ -7726,38 +7633,6 @@
         "min",
         "peak",
         "positive_error"
-      ],
-      "type": "object"
-    },
-    "TaskOutputCustody": {
-      "properties": {
-        "allocation": {
-          "type": "string"
-        },
-        "collected_at": {
-          "format": "date-time",
-          "type": "string"
-        },
-        "collection_requested_at": {
-          "format": "date-time",
-          "type": "string"
-        },
-        "files": {
-          "$ref": "#/$defs/FileManifest"
-        },
-        "state": {
-          "type": "string"
-        },
-        "stored_at": {
-          "format": "date-time",
-          "type": "string"
-        }
-      },
-      "required": [
-        "state",
-        "allocation",
-        "files",
-        "stored_at"
       ],
       "type": "object"
     },
@@ -8257,10 +8132,6 @@
         "session",
         "sampled_at"
       ],
-      "type": "object"
-    },
-    "retiredField": {
-      "properties": {},
       "type": "object"
     },
     "workerPublicationTimings": {

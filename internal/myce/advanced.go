@@ -15,9 +15,8 @@ import (
 // fields so the previous release reads them during a rolling upgrade (MY-42);
 // FoldAdvanced moves authored values there.
 type Advanced struct {
-	Resident         *retiredField `json:"resident,omitempty" yaml:"resident,omitempty"`
-	CheckpointPolicy string        `json:"checkpoint,omitempty" yaml:"checkpoint,omitempty"`
-	WorkerData       string        `json:"worker_data,omitempty" yaml:"worker_data,omitempty"`
+	CheckpointPolicy string `json:"checkpoint,omitempty" yaml:"checkpoint,omitempty"`
+	WorkerData       string `json:"worker_data,omitempty" yaml:"worker_data,omitempty"`
 	// AllowCPUFallback lets GPU work run on a CPU target when no GPU target
 	// fits it at placement time. Default false: GPU work waits for a GPU.
 	AllowCPUFallback bool `json:"allow_cpu_fallback,omitempty" yaml:"allow_cpu_fallback,omitempty"`
@@ -71,9 +70,7 @@ func advancedKeys() []string {
 	t := reflect.TypeOf(Advanced{})
 	keys := make([]string, 0, t.NumField())
 	for i := range t.NumField() {
-		if field := t.Field(i); field.Name != "Resident" {
-			keys = append(keys, strings.Split(field.Tag.Get("json"), ",")[0])
-		}
+		keys = append(keys, strings.Split(t.Field(i).Tag.Get("json"), ",")[0])
 	}
 	return keys
 }
@@ -86,9 +83,6 @@ func AdvancedKeys() []string { return advancedKeys() }
 // level, which authoring tools report as deprecated. A field set in both
 // places with different values is refused. Folding twice is harmless.
 func (s *Spec) FoldAdvanced() ([]string, error) {
-	if s.Resident != nil || s.Advanced != nil && s.Advanced.Resident != nil {
-		return nil, retiredResidentError()
-	}
 	flat := reflect.ValueOf(s).Elem()
 	var nested reflect.Value
 	if s.Advanced != nil {

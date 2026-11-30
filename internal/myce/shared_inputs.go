@@ -202,5 +202,5 @@ func sharedInputsFit(s Spec, m *Machine) bool {
 			return false
 		}
 	}
-	return len(s.SharedInputs) == 0 || m != nil && contains(m.Capabilities, "shared_inputs_v1") && (!s.extensionJob() || contains(m.Capabilities, "extension_shared_inputs_v1"))
+	return true
 }

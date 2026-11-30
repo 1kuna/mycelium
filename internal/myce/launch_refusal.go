@@ -27,41 +27,6 @@ var launchRefusalMessages = map[string]string{
 
 var errAssignmentWithdrawn = errors.New("assignment withdrawn before command started")
 
-// Previous queues strictly decode completion before processing it. On that
-// refusal, omit newer evidence from the wire copy and keep exact release
-// custody and the worker's durable diagnostic.
-func legacyCompletionInput(in any) (any, bool) {
-	result, ok := in.(Result)
-	if pointer, isPointer := in.(*Result); isPointer && pointer != nil {
-		result, ok = *pointer, true
-	}
-	if !ok {
-		return in, false
-	}
-	strip := func(cause *RuntimeCause) *RuntimeCause {
-		if cause == nil || cause.LaunchRefusal == "" {
-			return cause
-		}
-		copy := *cause
-		copy.LaunchRefusal = ""
-		return &copy
-	}
-	execution, cleanup := strip(result.ExecutionCause), strip(result.CleanupCause)
-	changed := execution != result.ExecutionCause || cleanup != result.CleanupCause || result.CheckpointFloorMissing != nil
-	result.ExecutionCause, result.CleanupCause = execution, cleanup
-	result.CheckpointFloorMissing = nil
-	if peak := result.MemoryPeak; peak != nil && peak.DeviceSampling != nil {
-		sampling := *peak.DeviceSampling
-		if sampling.CoverageError != "" || sampling.MaxInventorySeconds != 0 || sampling.MaxDRMReadSeconds != 0 {
-			sampling.CoverageError, sampling.MaxInventorySeconds, sampling.MaxDRMReadSeconds = "", 0, 0
-			copy := *peak
-			copy.DeviceSampling = &sampling
-			result.MemoryPeak, changed = &copy, true
-		}
-	}
-	return result, changed
-}
-
 // Preserve request_stale and HTTP 409 for existing callers. Only batch
 // launch reports whether the request passed the exact custody check.
 type batchLaunchConflict struct{ boundary string }

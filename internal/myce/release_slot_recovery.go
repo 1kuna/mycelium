@@ -145,7 +145,7 @@ func checkQuietWorkerSpool(dir, session string) error {
 	if err != nil || decodeWorkerState(data, &root) != nil || root.Session != session {
 		return errFleetRecoveryWorker
 	}
-	if root.Job != nil || root.Result != nil || root.StorageDirectory != "" || root.PID != 0 || root.LaunchPending || root.Preparation != "" {
+	if root.Job != nil || root.Result != nil || root.PID != 0 || root.LaunchPending || root.Preparation != "" {
 		return errFleetRecoveryNotQuiescent
 	}
 	entries, err := os.ReadDir(dir)
@@ -174,31 +174,13 @@ func checkQuietWorkerSpool(dir, session string) error {
 	if err != nil {
 		return errFleetRecoveryNotQuiescent
 	}
-	modelOwners := make(map[string]bool)
-	var snapshots []string
 	for _, entry := range entries {
 		name := entry.Name()
-		id, kind, ok := strings.Cut(strings.TrimPrefix(name, "custodian-"), ".")
-		if !ok || !strings.HasPrefix(name, "custodian-") {
-			continue
-		}
-		switch kind {
-		case "request.json":
-			return errFleetRecoveryNotQuiescent
-		case "model-request.json":
-			modelOwners[id] = true
-		case "snapshot.json":
-			snapshots = append(snapshots, id)
-		}
-	}
-	for _, id := range snapshots {
-		if !modelOwners[id] {
+		if strings.HasPrefix(name, "custodian-") &&
+			(strings.HasSuffix(name, ".request.json") || strings.HasSuffix(name, ".snapshot.json")) {
 			return errFleetRecoveryNotQuiescent
 		}
 	}
-	models, err := modelRequests(dir)
-	if err != nil || len(models) > 0 {
-		return errFleetRecoveryNotQuiescent
-	}
+
 	return nil
 }

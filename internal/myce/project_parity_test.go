@@ -244,11 +244,9 @@ func TestAnotherProjectCannotEditThisProjectsApprovals(t *testing.T) {
 	}
 }
 
-// Previous-release state names hosts. The first open converts each to its
-// host's kinds without dropping one (a host that has not reported its kind
-// stays approved by name until it checks in), keeps the host-form store and
-// policy field as read-only rollback mirrors, and never converts again.
-func TestHostApprovalsMigrateToKindsWithoutLoss(t *testing.T) {
+// The adjacent release already stores kind approvals and their host-form
+// mirrors. A pending host keeps its approval until its kind is reported.
+func TestStoredKindApprovalsSurviveRestart(t *testing.T) {
 	q, clock, reference, sameKind, otherKind := parityFixture(t)
 	if err := q.ConfigureHosts(map[string]HostPolicy{"reference-host": {}, "late-host": {}}); err != nil {
 		t.Fatal(err)
@@ -261,6 +259,8 @@ func TestHostApprovalsMigrateToKindsWithoutLoss(t *testing.T) {
 			"program:sample-script": {},
 		}}}
 		q.s.Policies = map[string]ProjectPolicy{"test": {Weight: 1, ProductionParityHosts: map[string][]string{"kind:sample": {"reference-host", "late-host"}, "program:sample-script": {}}}}
+		q.migrateParityKinds()
+		q.mirrorProjectParity()
 		return nil
 	}); err != nil {
 		t.Fatal(err)

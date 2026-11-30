@@ -223,10 +223,7 @@ func (q *Queue) expireJobFiles(id string, now time.Time) uint64 {
 	if j == nil || !terminal(j.State) || !hasJobFiles(j) {
 		return 0
 	}
-	if parkedStorageCustody(j) || (deliveryPending(j) || checkpointMirrorsPending(j)) || j.Spec.localFirst() && attemptReleasePending(j) {
-		return 0
-	}
-	if j.Spec.OutputDestination != nil && (j.Delivery == nil || j.Delivery.VerifiedAt == nil || !sameDelivery(j, *j)) {
+	if (deliveryPending(j) || checkpointMirrorsPending(j)) || j.Spec.localFirst() && attemptReleasePending(j) {
 		return 0
 	}
 	retention := q.jobFileRetention(j)
@@ -528,7 +525,7 @@ func (q *Queue) visitDurableFileReferences(pendingOnly bool, releasing map[strin
 			j = &planned
 		}
 		owner = FileKeepingReference{JobID: j.ID, Project: j.Spec.Project}
-		deliveryProtected := parkedStorageCustody(j) || deliveryPending(j) || checkpointMirrorsPending(j)
+		deliveryProtected := deliveryPending(j) || checkpointMirrorsPending(j)
 		protected := deliveryProtected
 		if terminal(j.State) && j.FilesExpired {
 			if custody == nil {
@@ -537,15 +534,6 @@ func (q *Queue) visitDurableFileReferences(pendingOnly bool, releasing map[strin
 			protected = protected || custody.jobReleasePending(j)
 		}
 		expired := terminal(j.State) && j.FilesExpired && !protected
-		if j.LocalOutputs != nil {
-			// Local custody can pin an existing shared identity but only an
-			// ordinary expiry can authorize collection of the queue copy.
-			if expired {
-				add(fileReferenced, j.LocalOutputs.Files)
-			} else {
-				keepFiles("worker_local_custody", j.LocalOutputs.Files)
-			}
-		}
 		// Recoveries have their own retention deadline, even after the
 		// original job's ordinary files have expired.
 		for _, r := range j.RecoveredResults {
@@ -560,13 +548,6 @@ func (q *Queue) visitDurableFileReferences(pendingOnly bool, releasing map[strin
 		}
 		if deliveryProtected || j.Spec.localFirst() && attemptReleasePending(j) {
 			keepFiles("pending_delivery", j.OutputRefs)
-		}
-		if j.Spec.OutputDestination != nil && j.FinishedAt != nil && (q.fileRetention == 0 || q.clock.Now().Before(j.FinishedAt.Add(q.fileRetention))) {
-			for _, a := range j.AttemptHistory {
-				if a.Diagnostics != nil {
-					keepFiles("retained_attempt_diagnostics", a.Diagnostics.Files)
-				}
-			}
 		}
 		if j.FileReclamation != nil {
 			flags := fileReferenced
@@ -996,9 +977,6 @@ func (a filePublicationAge) payloadEligible(st os.FileInfo, marked, expired bool
 }
 
 func hasJobFiles(j *Job) bool {
-	if j.LocalOutputs != nil && len(j.LocalOutputs.Files) > 0 {
-		return true
-	}
 	for _, files := range jobFileManifests(j) {
 		if len(files) > 0 {
 			return true

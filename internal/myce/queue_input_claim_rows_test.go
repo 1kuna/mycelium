@@ -19,14 +19,14 @@ func legacyInputClaimField() string {
 	return fieldPrefix("state") + base64.RawURLEncoding.EncodeToString([]byte("file_input_claims"))
 }
 
-func TestQueueInputClaimRowsMigrationAndRollback(t *testing.T) {
+func TestQueueInputClaimRowsSurviveReopen(t *testing.T) {
 	root := t.TempDir()
 	path := filepath.Join(root, "queue.db")
 	clock := &fakeClock{now: time.Date(2026, 11, 22, 0, 0, 0, 0, time.UTC)}
 	open := func(writeRows bool) (*Queue, error) {
 		return Open(path, root, clock, func(q *Queue) { q.inputClaimRows = writeRows })
 	}
-	q, err := open(false)
+	q, err := open(true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -66,39 +66,11 @@ func TestQueueInputClaimRowsMigrationAndRollback(t *testing.T) {
 			}
 		}
 	}
-	assertRows(false)
-	if _, err := q.db.Exec(`CREATE TRIGGER fail_input_claim_row BEFORE INSERT ON queue_state WHEN NEW.key GLOB 'file_input_claims/*' BEGIN SELECT RAISE(ABORT,'test claim write failure'); END`); err != nil {
-		t.Fatal(err)
-	}
-	if err := q.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if migrated, err := open(true); err == nil {
-		_ = migrated.Close()
-		t.Fatal("migration committed past an injected row failure")
-	}
-	q, err = open(false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	assertRows(false)
-	if _, err := q.db.Exec("DROP TRIGGER fail_input_claim_row"); err != nil {
-		t.Fatal(err)
-	}
-	if err := q.Close(); err != nil {
-		t.Fatal(err)
-	}
-	q, err = open(true)
-	if err != nil {
-		t.Fatal(err)
-	}
 	assertRows(true)
 	if err := q.Close(); err != nil {
 		t.Fatal(err)
 	}
-	// The reader-first release opens the active layout on rollback and writes
-	// changes in that same layout. The active release then reads those changes.
-	q, err = open(false)
+	q, err = open(true)
 	if err != nil {
 		t.Fatal(err)
 	}

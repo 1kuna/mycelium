@@ -29,7 +29,7 @@ func (w Worker) reconcileFinishedCompilerPins(ctx context.Context, root *workerS
 	defer unlockEnvironment(lock)
 	active := map[string]bool{}
 	for _, attempt := range append([]*workerStore{root}, attempts...) {
-		if attempt.state.Job != nil || attempt.state.Result != nil || attempt.state.LaunchPending || attempt.state.InputWriterPending || attempt.state.Preparation != "" || attempt.state.StorageDirectory != "" {
+		if attempt.state.Job != nil || attempt.state.Result != nil || attempt.state.LaunchPending || attempt.state.InputWriterPending || attempt.state.Preparation != "" {
 			active[attempt.state.Custodian] = true
 			active[attempt.state.Identity] = true
 		}
@@ -75,7 +75,7 @@ func (w Worker) reconcileFinishedCompilerPin(ctx context.Context, dir, id string
 	ownerSnapshot := attemptCustodian{id: id}
 	st := snap.State
 	if !snap.Finished || snap.PID <= 0 || snap.Birth == "" || ownerSnapshot.acceptFinished(snap, *req.State.Job) != nil ||
-		st.Result.ReleasePending || st.LaunchPending || st.InputWriterPending || st.Preparation != "" || st.StorageDirectory != "" {
+		st.Result.ReleasePending || st.LaunchPending || st.InputWriterPending || st.Preparation != "" {
 		return
 	}
 	birthOf := w.custodianBirth

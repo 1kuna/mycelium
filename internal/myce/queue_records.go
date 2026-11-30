@@ -98,10 +98,6 @@ func (d *recordDeadlines) dueN(now time.Time, limit int) []string {
 }
 
 func mutableJob(j *Job) bool {
-	// Unresolved parked custody cannot be retired by ordinary history/key expiry.
-	if parkedStorageCustody(j) {
-		return true
-	}
 	return checkpointMirrorsPending(j) || deliveryPending(j) || !terminal(j.State) || attemptReleasePending(j)
 }
 func (q *Queue) indexJob(id string, j *Job) {

@@ -180,19 +180,6 @@ func (q *Queue) journalInputClaims(ids ...string) {
 	}
 }
 
-// Open removes the legacy field and writes the individual claims in its first
-// transaction, before serving requests. A failed write leaves the old format.
-func (q *Queue) migrateInputClaimRows() {
-	if !q.inputClaimRows {
-		return
-	}
-	for id := range q.s.FileInputClaims {
-		if q.persisted[inputClaimRowPrefix+id] == nil {
-			q.journalInputClaims(id)
-		}
-	}
-}
-
 func inputClaimError() error {
 	return &HTTPError{Status: http.StatusConflict, Code: "file_input_claim_required", Message: "input upload requires a queue-issued claim for this project and file; use a current submit/profile client or POST /api/files/input-claims before uploading"}
 }

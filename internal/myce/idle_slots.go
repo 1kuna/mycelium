@@ -214,8 +214,8 @@ func refusalCause(p AdmissionPredicate) string {
 	case predicateLeaving, predicateMaintenance, predicateDeviceAdmission, predicateAvailability, predicateSharedHostPressure:
 		return "drain_maintenance"
 	case predicateAllowedMachine, predicateCheckpointTarget, predicateCPUFallback, predicateCardGroup,
-		predicateExtensionCandidates, predicateEnvironment, predicateLogPolicy, predicateTargetMismatch,
-		predicateModelFence, predicateModelLogPolicy, predicateModelProject, predicateNativeNetwork, predicateTools,
+		predicateExtensionCandidates, predicateEnvironment, predicateTargetMismatch,
+		predicateModelFence, predicateModelProject, predicateNativeNetwork, predicateTools,
 		predicateVariantParity, predicateSharedHostProfile:
 		return "target_portability"
 	case predicateBatchSlot, predicateExistingAssignment, predicateHostBackfill, predicateMachineCapacity,

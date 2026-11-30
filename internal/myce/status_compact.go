@@ -251,7 +251,7 @@ func compactStatusMachine(m *Machine) Machine {
 	// Preserve current capacity/availability fields and the latest health sample
 	// (the live view uses load), omitting retained telemetry and inventories.
 	c := *m
-	c.ToolInventory, c.OutputDestinationIDs = nil, nil
+	c.ToolInventory = nil
 	c.HygieneCollection, c.ExternalMemory, c.MemoryObservation = nil, nil, nil
 	c.CachedSharedInputs, c.SharedInputEvidence, c.SharedInputCache = nil, nil, nil
 	c.ModelSnapshots, c.ModelSnapshotBytes = nil, nil

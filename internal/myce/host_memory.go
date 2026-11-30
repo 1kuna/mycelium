@@ -638,3 +638,29 @@ func (q *Queue) hostJobChargeGrowth(j *Job) (charge, growth float64) {
 	m := q.planningAllocationMachine(q.s.Machines[j.Machine], j.AllocatedDevices)
 	return pooledHostCharge(j, m, q.hostMemorySamples[j.Machine][jobKey(*j)], q.clock.Now(), hostNeed(m, j.Spec.Needs.MemoryGB, j.Spec.Needs.HostMemoryGB))
 }
+func (q *Queue) poolPressureBefore(a, b *Job) bool {
+	if tier := q.comparePriority(a.Spec, b.Spec); tier != 0 {
+		return tier > 0
+	}
+	overage := func(j *Job) float64 {
+		sample := q.hostMemorySamples[j.Machine][jobKey(*j)]
+		m := q.planningAllocationMachine(q.s.Machines[j.Machine], j.AllocatedDevices)
+		if m == nil || !sample.freshAt(q.clock.Now()) {
+			return 0
+		}
+		return max(0, pooledFootprint(sample, unifiedCUDA(m))-hostNeed(m, j.Spec.Needs.MemoryGB, j.Spec.Needs.HostMemoryGB))
+	}
+	if av, bv := overage(a), overage(b); av != bv {
+		return av > bv
+	}
+	if a.Spec.Resumable != b.Spec.Resumable {
+		return a.Spec.Resumable
+	}
+	if a.StartedAt != nil && b.StartedAt != nil && !a.StartedAt.Equal(*b.StartedAt) {
+		return a.StartedAt.After(*b.StartedAt)
+	}
+	if (a.StartedAt == nil) != (b.StartedAt == nil) {
+		return a.StartedAt == nil
+	}
+	return a.ID < b.ID
+}

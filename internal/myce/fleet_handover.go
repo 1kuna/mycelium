@@ -72,9 +72,7 @@ func (q *Queue) retainWorkerHandover(m *Machine) bool {
 		for _, o := range q.hostObligations(hostID(m)) {
 			if o.Engine != nil && *o.Engine == e {
 				pending = true
-				if q.modelAdoptionReason(m, o) != "" {
-					adopted = false
-				}
+				adopted = false
 			}
 		}
 	}

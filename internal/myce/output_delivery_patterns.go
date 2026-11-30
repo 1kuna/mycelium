@@ -297,7 +297,7 @@ func (w Worker) identifyOutputFiles(ctx context.Context, j Job, step, outputName
 // workdir into the file store. Fan-out keys, after-stage name mapping, NAS
 // extension publication and the storage protocol address outputs by exact name.
 func validateOutputPatternSpec(s Spec) error {
-	if s.FanOut != nil || s.After != nil || s.OutputDestination != nil || s.StorageProtocol != "" || s.extensionJob() {
+	if s.FanOut != nil || s.After != nil || s.extensionJob() {
 		return errors.New("folder and glob outputs require a plain command without fan_out, after, output_destination or storage_protocol")
 	}
 	return nil

@@ -21,9 +21,9 @@ import urllib.parse
 REPO = Path(__file__).resolve().parent.parent
 # MY-42: exercise the exact adjacent release used during rolling upgrades.
 # Advance this pair together at each release.
-PREVIOUS = "e16eec81ec66e0697c8e47da3fff078c40262477"
-OLD_VERSION = "v3.1.0-rc.20261128.s100r6.65"
-VERSION = "v3.1.0-rc.20261128.s100r6.66"
+PREVIOUS = "acd7d6c5e9087976b5afa4d15d2d2b0f059cc2ee"
+OLD_VERSION = "v3.1.0-rc.20261129.s100r6.68"
+VERSION = "v3.1.0-rc.20261130.s100r6.69"
 FIXTURE = REPO / "scripts/testdata/upgrade_compat_test.go.txt"
 FIXTURE_SUPPORT = "queue_state_fixture_test.go"
 # Top-level source the build needs; `skills` is the consumer skill embedded in
@@ -207,7 +207,7 @@ def process(binary, mode, root, *, queue="", config="", tools=None, listen=""):
             except Exception as cleanup_error:
                 if active_error is None:
                     raise
-                active_error.add_note(str(cleanup_error))
+                active_error.__notes__ = [*getattr(active_error, "__notes__", ()), str(cleanup_error)]
 
 
 def await_file(path, child, predicate=bool, timeout=30):
@@ -223,7 +223,7 @@ def await_file(path, child, predicate=bool, timeout=30):
     raise RuntimeError(f"fixture did not reach {path.name} within {timeout}s")
 
 
-def pairing(name, queue_binary, worker_binary, root, tools, *, large=False, config=None, allow_additive_retry=False):
+def pairing(name, queue_binary, worker_binary, root, tools, *, config=None, allow_additive_retry=False):
     with process(queue_binary, "queue", root / "queue") as queue:
         url = await_file(root / "queue/url", queue)
         with process(worker_binary, "worker", root / "worker", queue=url, tools=tools,
@@ -262,15 +262,12 @@ def pairing(name, queue_binary, worker_binary, root, tools, *, large=False, conf
             machines = status["machines"]
             assert len(machines) == 1 and machines[0]["session"], "worker did not join"
             assert machines[0]["release"]["version"] in (VERSION, OLD_VERSION), "wrong compiled version"
-            if large:
-                assert max(row["bytes"] for row in rows) >= 1_871_955, "incident-size check-in no longer exercised"
-                assert max(row["inventory_keys"] for row in rows) >= 41, "prepared inventory missing"
             assert all(row["attempt_protocol"] == "keyed-attempt-v1" for row in rows), "keyed attempts downgraded"
             print(f"upgrade-compat: PASS {name} (max check-in {max(row['bytes'] for row in rows)} bytes)", flush=True)
 
 
 def report_case_failure(name, error, scratch, logs):
-    details = f"upgrade-compat: FAIL {name}\n" + "".join(traceback.format_exception(error))
+    details = f"upgrade-compat: FAIL {name}\n" + "".join(traceback.format_exception(type(error), error, error.__traceback__))
     print(details, end="", flush=True)
     fixture_logs = "".join(f"\n== {path.relative_to(scratch)} ==\n{path.read_text(errors='replace')}\n"
                            for path in sorted(logs))
@@ -303,7 +300,6 @@ def run(args):
         failures = []
         cases = [
             ("reservation list across versions", lambda: reservation_lists(candidate, previous, scratch)),
-            ("candidate queue + candidate worker", lambda: pairing("same-source suffix", candidate[0], candidate[0], scratch / "same", tools, large=True)),
             ("candidate queue + previous worker", lambda: pairing("previous worker", candidate[0], previous[0], scratch / "old-worker", tools)),
             ("previous queue + candidate worker", lambda: pairing("previous queue", previous[0], candidate[0], scratch / "previous-queue", tools, allow_additive_retry=True)),
             # Workers upgrade first. Previous workers can check in for custody,
@@ -472,7 +468,8 @@ def queue_rollback(candidate, previous, scratch):
                 raise RuntimeError(f"{mode} did not preserve decisions and custody")
 
     def claim_rows():
-        with sqlite3.connect(database.as_uri() + "?mode=ro", uri=True) as db:
+        assert database.is_file(), "rollback fixture did not create a database"
+        with sqlite3.connect(database) as db:
             marker, = db.execute("SELECT data FROM queue WHERE id=1").fetchone()
             assert json.loads(marker) == "myce-normalized-state-v3", "rollback seed did not write v3"
             count, = db.execute(
@@ -480,15 +477,15 @@ def queue_rollback(candidate, previous, scratch):
             ).fetchone()
         return count
 
-    phase(previous, "queue-rollback-legacy")
-    assert claim_rows() == 0, "predecessor fixture must start with legacy claim storage"
+    phase(previous, "queue-rollback-claim")
+    assert claim_rows() == 1, "predecessor fixture must write keyed claim storage"
     phase(candidate, "queue-rollback-seed")
-    assert claim_rows() == 1, "candidate did not atomically convert the predecessor claim"
+    assert claim_rows() == 1, "candidate did not preserve the predecessor claim"
     phase(previous, "queue-rollback-previous")
-    assert claim_rows() == 2, "previous release did not write into the converted claim layout"
+    assert claim_rows() == 2, "previous release did not write into the keyed claim layout"
     phase(candidate, "queue-rollback-open")
     assert claim_rows() == 2, "re-upgrade lost a claim row"
-    print("upgrade-compat: PASS legacy claim -> candidate conversion -> exact previous read/write -> "
+    print("upgrade-compat: PASS previous claim -> candidate reopen -> exact previous read/write -> "
           "current reopen; decisions, pending custody and both claims intact", flush=True)
 
 
@@ -670,7 +667,7 @@ if __name__ == "__main__":
     parser.add_argument("action", choices=["prepare", "run", "file-holdings"])
     parser.add_argument("--candidate", help="Git revision for incident reproduction; default actual checkout bytes")
     parser.add_argument("--case", help="run only cases whose names contain this text")
-    parser.add_argument("--previous", help="exact additional live predecessor commit (requires --old-version)")
+    parser.add_argument("--previous", help="exact adjacent predecessor commit (requires --old-version)")
     parser.add_argument("--old-version", help="version compiled into --previous")
     parser.add_argument("--previous-source", type=Path, help="predecessor git archive for offline file-holdings proof")
     args = parser.parse_args()

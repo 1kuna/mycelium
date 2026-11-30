@@ -6,10 +6,9 @@ import (
 	"testing"
 )
 
-// MY-50 removed the whole-machine scope. The policy API refuses it; a startup
-// file or saved state from the previous release converts to device scope, and
-// both survive restart.
-func TestWholeMachineHoldRefusedOrConverted(t *testing.T) {
+// MY-50 removed the whole-machine scope. The policy API refuses it, and
+// startup file policy is stored as device scope and survives restart.
+func TestDeviceHoldPolicySurvivesRestart(t *testing.T) {
 	t.Parallel()
 	q, c := fixture(t)
 	startup := map[string]HostPolicy{"machine": {ProductionHold: true}}
@@ -40,14 +39,6 @@ func TestWholeMachineHoldRefusedOrConverted(t *testing.T) {
 	if err != nil || record.Policy.Hosts["machine"] != device {
 		t.Fatalf("omitted hosts replaced policy: %+v %v", record, err)
 	}
-	// Saved state written by the previous release still says whole-machine.
-	if err := q.update(func() error {
-		q.s.Hosts["machine"].Policy = HostPolicy{ProductionHold: true}
-		q.s.HostConfig = startup
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
 	path, root := q.dbPathForTest(t), q.root
 	if err := q.Close(); err != nil {
 		t.Fatal(err)
@@ -58,7 +49,7 @@ func TestWholeMachineHoldRefusedOrConverted(t *testing.T) {
 	}
 	defer q.Close()
 	if got := q.PriorityPolicy().Policy.Hosts["machine"]; got != device {
-		t.Fatalf("saved whole-machine policy not converted on restart: %+v", got)
+		t.Fatalf("saved device policy changed on restart: %+v", got)
 	}
 	if err := q.ConfigureHosts(startup); err != nil {
 		t.Fatal("unchanged startup file refused after conversion:", err)

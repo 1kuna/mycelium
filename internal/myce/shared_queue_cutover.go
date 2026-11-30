@@ -456,7 +456,7 @@ func verifySharedFileReferences(ctx context.Context, cfg SharedQueueMigration, l
 	holders := map[FileRef][]FileKeepingReference{}
 	q.mu.RLock()
 	q.collectFileReferences(false, nil, func(ref FileRef, holder FileKeepingReference) {
-		if holder.Kind != "worker_local_custody" && holder.Kind != "model_catalog" {
+		if holder.Kind != "model_catalog" {
 			holders[ref] = append(holders[ref], holder)
 		}
 	})
