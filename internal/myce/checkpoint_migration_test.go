@@ -2,6 +2,7 @@ package myce
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"os"
 	"os/exec"
@@ -10,6 +11,61 @@ import (
 	"testing"
 	"time"
 )
+
+func TestLegacyCheckpointInFlightCannotPublishAfterMigration(t *testing.T) {
+	q, _ := fixture(t)
+	client := retentionClient(t, q)
+	_, ref := retentionUpload(t, client, `{"myce_checkpoint":{"generation":1},"value":7}`)
+	s := spec("experiment")
+	s.Resumable = true
+	saved := submit(t, q, s)
+	assigned := check(t, q, machine("worker", "fake"), nil).Job
+	if assigned == nil || assigned.ID != saved.ID || !assigned.FileTransport {
+		t.Fatal("missing legacy file-backed assignment")
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	verified, resume := make(chan struct{}), make(chan struct{})
+	q.files.syncDir = func(string) error {
+		close(verified)
+		select {
+		case <-resume:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	done := make(chan error, 1)
+	go func() {
+		done <- q.publishCheckpoint(ctx, checkpointPublication{
+			Result:     Result{Machine: assigned.Machine, Session: assigned.Session, Execution: Execution{ID: assigned.ID, Attempt: assigned.Attempt}},
+			Checkpoint: FileCheckpoint{Generation: 1, Files: FileManifest{"save.json": ref}},
+		})
+	}()
+	select {
+	case <-verified:
+	case err := <-done:
+		t.Fatalf("legacy publication stopped before verification: %v", err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	if err := q.update(func() error {
+		j := q.touchJob(assigned.ID)
+		j.Spec.CheckpointPolicy = "local_files"
+		j.LegacyCheckpointLayout = implicitCheckpointLayout
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	close(resume)
+	if err := <-done; !errors.Is(err, ErrStale) {
+		t.Fatalf("legacy publication crossed the format transition: %v", err)
+	}
+	if got := bestFileCheckpoint(job(t, q, saved.ID)); got != nil {
+		t.Fatalf("legacy publication changed the floor: %v", got)
+	}
+}
 
 func TestCheckpointMigrationResumesBothLegacyLayouts(t *testing.T) {
 	python, err := exec.LookPath("python3")

@@ -140,6 +140,11 @@ func (q *Queue) publishCheckpoint(ctx context.Context, p checkpointPublication) 
 		if j == nil || !j.FileTransport || !j.Spec.Resumable || terminal(j.State) || cancelled(j) {
 			return ErrStale
 		}
+		// Verification ran outside the writer turn. A migration offer freezes
+		// the legacy floor and a committed migration replaces its format.
+		if j.CheckpointMigration || j.Spec.localFiles() {
+			return ErrStale
+		}
 		if local && (q.s.Machines[p.Machine] == nil || q.s.Machines[p.Machine].Session != p.Session) {
 			return ErrStale
 		}
