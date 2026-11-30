@@ -83,6 +83,7 @@ func TestHealthIncidentLearnedEnvelopeHealthyExclusions(t *testing.T) {
 			}
 			if history == "wrong platform" {
 				s.Targets = []ExecutionTarget{{OS: "darwin", Arch: "arm64", Platform: "cpu"}}
+				s.RequirementReasons = map[string]string{"target": "architecture: this invocation requires Apple silicon"}
 			}
 			_, err := q.Submit(s)
 			if (err != nil) != (history == "wrong platform") {

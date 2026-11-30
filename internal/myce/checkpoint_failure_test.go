@@ -246,11 +246,16 @@ func TestCheckpointFailureDoesNotExhaustRetryBudget(t *testing.T) {
 		t.Run(priority, func(t *testing.T) {
 			q, clock := fixture(t)
 			m := machine("storage-worker", "fake")
-			j := submit(t, q, spec(priority))
+			s := spec(priority)
+			if priority == "production" {
+				// Keep the increasing cooldowns inside the separate start budget.
+				s.StartWindow = MaxProductionStartWindow.String()
+			}
+			j := submit(t, q, s)
 			for attempt := 1; attempt <= 4; attempt++ {
 				a := check(t, q, m, nil).Job
 				if a == nil || a.Attempt != attempt {
-					t.Fatal("retry not assigned", a)
+					t.Fatalf("retry %d not assigned: %v", attempt, a)
 				}
 				if err := q.Started(result(a, false)); err != nil {
 					t.Fatal(err)
@@ -266,6 +271,7 @@ func TestCheckpointFailureDoesNotExhaustRetryBudget(t *testing.T) {
 				if got.State != "queued" || got.Losses != 0 || got.InfrastructureRetries != 0 {
 					t.Fatal("storage interruption spent retry budget", got)
 				}
+				advanceHostCooldown(t, q, clock, j.ID, &m)
 			}
 		})
 	}

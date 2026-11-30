@@ -542,7 +542,7 @@ func TestAdapterNativeRecipeBeforeResultWrapping(t *testing.T) {
 	if got := p.Native.Variants[0].Needs.GPU.Devices; len(got) != 1 || got[0] != "0" {
 		t.Fatal("advice changed native device restriction", got)
 	}
-	p.RequirementReasons = map[string]string{"device": "hardware diagnostic"}
+	p.RequirementReasons = map[string]string{"device": "architecture: diagnostic requires this physical device"}
 	if advice := p.placementAdvisories(); len(advice) != 0 {
 		t.Fatal("native device exception ignored", advice)
 	}

@@ -95,7 +95,7 @@ func frozenCommandLockCoverage(s Spec, main map[string]EnvironmentRecipe, sides 
 		if !ok {
 			return nil, len(recipes) != 0
 		}
-		c := environmentLockCoverage(r, nil, "cpu")
+		c := commandDiscoveryLockCoverage(r)
 		if !strings.HasPrefix(c.State, "declared:") {
 			return nil, false
 		}

@@ -9,7 +9,6 @@ import (
 	"strings"
 	"syscall"
 	"testing"
-	"time"
 )
 
 // Exercise real snapshot resolution, copying/hash verification, worker outcome
@@ -103,7 +102,7 @@ func TestModelSnapshotIOFailureBeforeStart(t *testing.T) {
 				if err := q.Complete(r); !errors.Is(err, ErrStale) {
 					t.Fatal("stale result accepted", err)
 				}
-				clock.Advance(time.Second)
+				advanceHostCooldown(t, q, clock, j.ID, &m)
 			}
 		})
 	}
