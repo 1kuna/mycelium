@@ -315,6 +315,11 @@ func TestSharedHostPressureUsesLearnedCheckinCadence(t *testing.T) {
 
 	// The sample was fresh when it arrived. A queue wait makes it two
 	// seconds older than probe validity, within the learned arrival window.
+	delayed := m
+	delayed.HostHealth = &HostHealth{
+		Probe:   &ProbeObservation{PeriodSeconds: 1, CostSeconds: .1, ValidSeconds: 8},
+		History: []HostHealthSample{{At: clock.Now()}},
+	}
 	type outcome struct {
 		reply Reply
 		err   error
@@ -324,7 +329,7 @@ func TestSharedHostPressureUsesLearnedCheckinCadence(t *testing.T) {
 		q.mu.Lock()
 		defer q.mu.Unlock()
 		go func() {
-			reply, err := q.Checkin(Checkin{Machine: m, period: time.Second})
+			reply, err := q.Checkin(Checkin{Machine: delayed, period: time.Second})
 			done <- outcome{reply, err}
 		}()
 		await(t, func() bool {
