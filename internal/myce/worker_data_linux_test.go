@@ -49,3 +49,24 @@ func TestEphemeralCoreRoutingAndActualHelperLimits(t *testing.T) {
 		t.Fatal("helper did not suppress soft and hard core limits", string(output))
 	}
 }
+
+// Recheck at inventory and launch; never change the host's global routing.
+func ephemeralCoreRoute(stateDirs ...string) error {
+	pattern, err := os.ReadFile("/proc/sys/kernel/core_pattern")
+	state := ""
+	if len(stateDirs) > 0 {
+		state = stateDirs[0]
+	}
+	return checkEphemeralCoreRoute(pattern, err, state, "", qualifyCoreRouter)
+}
+
+func ephemeralSupport(stateDirs ...string) error {
+	if err := ephemeralCoreRoute(stateDirs...); err != nil {
+		return err
+	}
+	if _, err := ephemeralNamespaceSupport(); err != nil {
+		return err
+	}
+	_, err := ephemeralCoreProbe()
+	return err
+}

@@ -224,3 +224,11 @@ func nativeCgroupMetricAttack(root string) error {
 	}
 	return nil
 }
+
+func nativeCurrentCgroup(membership, mounts []byte) (string, error) {
+	parsed, err := nativeCgroupMounts(mounts)
+	if err != nil {
+		return "", err
+	}
+	return nativeCurrentCgroupAtMounts(membership, parsed)
+}

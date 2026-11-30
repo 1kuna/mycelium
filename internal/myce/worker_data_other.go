@@ -7,11 +7,6 @@ import (
 	"runtime"
 )
 
-func ephemeralSupport(_ ...string) error {
-	_, err := (Worker{}).ephemeralWorkerSupport()
-	return err
-}
-
 func (Worker) ephemeralWorkerSupport() (ephemeralRefusal, error) {
 	if runtime.GOOS == "darwin" {
 		// Seatbelt does not enclose process sessions. The worker's birth-fenced

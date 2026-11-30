@@ -11,16 +11,6 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// Recheck at inventory and launch; never change the host's global routing.
-func ephemeralCoreRoute(stateDirs ...string) error {
-	pattern, err := os.ReadFile("/proc/sys/kernel/core_pattern")
-	state := ""
-	if len(stateDirs) > 0 {
-		state = stateDirs[0]
-	}
-	return checkEphemeralCoreRoute(pattern, err, state, "", qualifyCoreRouter)
-}
-
 var ephemeralCoreProbe = sync.OnceValues(func() (ephemeralRefusal, error) {
 	args, err := nativePolicyArgs(nativeLinuxPolicy{Read: []string{"/usr", "/bin", "/lib", "/lib64"}, Ephemeral: true}, []string{"/bin/sh", "-c", `test "$(ulimit -c)" = 0 && test "$(ulimit -H -c)" = 0`})
 	if err != nil {
@@ -33,17 +23,6 @@ var ephemeralCoreProbe = sync.OnceValues(func() (ephemeralRefusal, error) {
 	}
 	return "", nil
 })
-
-func ephemeralSupport(stateDirs ...string) error {
-	if err := ephemeralCoreRoute(stateDirs...); err != nil {
-		return err
-	}
-	if _, err := ephemeralNamespaceSupport(); err != nil {
-		return err
-	}
-	_, err := ephemeralCoreProbe()
-	return err
-}
 
 func ephemeralNamespaceSupport() (ephemeralRefusal, error) {
 	support := nativeLinuxDetection()

@@ -80,6 +80,4 @@ func verifyCustodianIsolation(id string, pid int, cgroup string) error {
 	return nil
 }
 
-func retireCustodian(string) {}
-
 func retireAttemptCustodian(string, string, Result) bool { return false }

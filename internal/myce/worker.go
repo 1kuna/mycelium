@@ -535,10 +535,6 @@ type stagedInputs struct {
 	at        time.Time
 }
 
-func (w Worker) start(s *workerStore, j Job) (*process, error) {
-	return w.startContext(context.Background(), s, j)
-}
-
 func (w Worker) startContext(ctx context.Context, s *workerStore, j Job) (startedProcess *process, startErr error) {
 	w.acceptMemoryOffer(&j)
 	timing := s.launchRecorder(w.Clock)

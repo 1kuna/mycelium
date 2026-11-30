@@ -376,3 +376,7 @@ func startAfterFixtureInputsContext(t *testing.T, ctx context.Context, w Worker,
 		}
 	}
 }
+
+func (w Worker) start(s *workerStore, j Job) (*process, error) {
+	return w.startContext(context.Background(), s, j)
+}

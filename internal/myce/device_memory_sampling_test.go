@@ -252,3 +252,7 @@ func TestXPUCardCoverageControlsLearning(t *testing.T) {
 		}
 	}
 }
+
+func (w Worker) observeDeviceMemory(ctx context.Context, inventory func() (map[int]bool, map[int]bool, error), fs memoryFS, period time.Duration, clock Clock, a *memoryAttempt, ticks ...<-chan time.Time) <-chan deviceMemoryResult {
+	return w.observeDeviceMemoryWith(ctx, inventory, fs, period, clock, a, nil, ticks...)
+}
