@@ -86,7 +86,7 @@ func TestReviewCheckDirectorySpecificCause(t *testing.T) {
 		t.Fatal(err)
 	}
 	j := Job{Spec: Spec{Run: RunSpec{Env: map[string]string{"MYCE_CHECK_OUTPUT": "actual"}}, ExtensionCheck: &ExtensionCheckRequest{Directory: dest}}}
-	err := (Worker{}).publishExtensionFiles(j, work)
+	err := (Worker{}).publishExtensionFiles(j, work, t.TempDir())
 	if err == nil {
 		t.Fatal("directory accepted")
 	}

@@ -67,17 +67,29 @@ func OpenRegular(root *os.Root, name string) (*os.File, error) {
 // Copy hashes the bytes it writes and checks cancellation between reads. It
 // reads at most one byte beyond size and never writes that byte.
 func Copy(ctx context.Context, dst io.Writer, src io.Reader, size int64) (Ref, error) {
-	if size < 0 {
+	return ResumeCopy(ctx, dst, src, size, nil, 0)
+}
+
+// ResumeCopy verifies the retained prefix together with the new bytes. The
+// caller positions src and dst at offset and supplies a reader at prefix zero.
+func ResumeCopy(ctx context.Context, dst io.Writer, src io.Reader, size int64, prefix io.Reader, offset int64) (Ref, error) {
+	if offset < 0 || offset > size || offset > 0 && prefix == nil {
 		return Ref{}, ErrIntegrity
 	}
 	h := sha256.New()
+	if offset > 0 {
+		if _, err := io.CopyN(h, cancelReader{ctx, prefix}, offset); err != nil {
+			return Ref{}, err
+		}
+	}
+	remaining := size - offset
 	reader := cancelReader{ctx, src}
-	n, err := io.Copy(io.MultiWriter(dst, h), io.LimitReader(reader, size))
+	n, err := io.Copy(io.MultiWriter(dst, h), io.LimitReader(reader, remaining))
 	if err != nil {
 		return Ref{}, err
 	}
-	if n != size {
-		return Ref{}, ErrIntegrity
+	if n != remaining {
+		return Ref{}, errors.Join(ErrIntegrity, io.ErrUnexpectedEOF)
 	}
 	var next [1]byte
 	if _, err := io.ReadFull(reader, next[:]); err != io.EOF {
@@ -86,7 +98,7 @@ func Copy(ctx context.Context, dst io.Writer, src io.Reader, size int64) (Ref, e
 		}
 		return Ref{}, err
 	}
-	return Ref{SHA256: hex.EncodeToString(h.Sum(nil)), SizeBytes: n}, ctx.Err()
+	return Ref{SHA256: hex.EncodeToString(h.Sum(nil)), SizeBytes: size}, ctx.Err()
 }
 
 type cancelReader struct {

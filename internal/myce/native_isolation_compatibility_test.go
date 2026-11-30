@@ -177,7 +177,7 @@ func TestNativeIsolationLibreOffice(t *testing.T) {
 					return err
 				}
 				input := filepath.Join("office-registry", rel)
-				if err := copyJobFile(path, filepath.Join(w.JobFileRoot, input)); err != nil {
+				if err := copyJobFileContext(context.Background(), path, filepath.Join(w.JobFileRoot, input)); err != nil {
 					return err
 				}
 				j.Spec.Inputs[filepath.Join(".scratch", input)] = input
