@@ -53,7 +53,11 @@ operator Mac or queue host. Use an SQLite online backup from a read-only
 connection on the queue host and record its UTC snapshot time. Holding a read
 transaction while taking the backup pins its generation even as workers write.
 Keep the backup in a mode-0700 directory outside any checkout, with the
-database mode 0600. Copy frozen bundle blobs to a private `blobs/`
+database mode 0600. Capture worker readings in the same operation using an
+authorized read of `GET /api/status?view=snapshot&sections=machines`. Save
+that response as a private 0600 file. The queue drops volatile worker readings
+from SQLite on purpose. Capture on a stable fleet so the report's worker
+sessions match the backup. Copy frozen bundle blobs to a private `blobs/`
 directory when the snapshot has them. Keep the backup, blobs and replay report
 on those hosts. The report contains job and machine IDs.
 
@@ -62,7 +66,7 @@ umask 077
 sqlite3 -bail -readonly "$LIVE_DB" ".timeout 5000" \
   "BEGIN; SELECT 1 FROM sqlite_schema LIMIT 1;" ".backup $PRIVATE_COPY" "ROLLBACK;"
 ./scripts/gate.sh release --state "$PRIVATE_COPY" --at "$SNAPSHOT_UTC" \
-  --baseline "$DEPLOYED_SHA" --files "$PRIVATE_FILE_STORE"
+  --baseline "$DEPLOYED_SHA" --workers "$PRIVATE_WORKERS" --files "$PRIVATE_FILE_STORE"
 ```
 
 Use the deployed queue's full commit SHA. The candidate is the current

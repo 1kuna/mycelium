@@ -20,7 +20,7 @@ PROBE = Path(__file__).with_name("release-replay.go.txt").resolve()
 PUBLIC_REPO = "https://github.com/1kuna/mycelium.git"
 
 
-def private_copy(path, directory=False):
+def private_copy(path, directory=False, sqlite=True):
     path = path.resolve(strict=True)
     for parent in (path, *path.parents):
         if (parent / ".git").exists():
@@ -29,7 +29,7 @@ def private_copy(path, directory=False):
     expected = stat.S_ISDIR if directory else stat.S_ISREG
     if not expected(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
         raise ValueError("replay inputs must be owned by you and private (0700 directory or 0600 file)")
-    if not directory:
+    if not directory and sqlite:
         if any(Path(str(path) + suffix).exists() for suffix in ("-wal", "-shm", "-journal", ".lock")):
             raise ValueError("use a completed SQLite backup without database sidecars or a queue lock")
         with path.open("rb") as source:
@@ -82,8 +82,10 @@ def copy_backup(source, dest):
     shutil.copyfile(source, dest)
 
 
-def prepare_run(state, files, work):
+def prepare_run(state, files, work, workers=None):
     work.mkdir(mode=0o700)
+    if workers:
+        shutil.copyfile(workers, work / "workers.json")
     backup = work / "queue.db"
     # The exported database is v3 state. Match the format marker written
     # by a v3 install before opening a directory that already has data.
@@ -143,6 +145,7 @@ def run_leg(binary, work, at):
             r"startup could not verify frozen bundles in the private file store|"
             r"could not (?:open|close) the private queue(?: state)?|"
             r"snapshot has no reporting workers|snapshot workers disagree on the model catalog|"
+            r"worker evidence could not be decoded|worker evidence does not match saved worker sessions|"
             r"check-in \d+ in sweep \d+ refused(?: \(HTTP \d+\))?)",
             result.stdout)
         raise ValueError("isolated replay failed" + (" (" + ", ".join(diagnostics) + ")" if diagnostics else
@@ -214,10 +217,12 @@ def main():
     parser.add_argument("--baseline", required=True, help="full commit SHA of the deployed release")
     parser.add_argument("--candidate", help="full candidate commit SHA (default: current checkout)")
     parser.add_argument("--files", type=Path, help="private directory containing copied blobs/ for frozen bundles")
+    parser.add_argument("--workers", type=Path, required=True, help="private machine-detail JSON captured with the backup")
     parser.add_argument("--at", required=True, help="UTC RFC3339 time when the SQLite snapshot was taken")
     args = parser.parse_args()
     try:
         state = private_copy(args.state)
+        workers = private_copy(args.workers, sqlite=False)
         files = private_copy(args.files, directory=True) if args.files else None
         at = datetime.datetime.fromisoformat(args.at.replace("Z", "+00:00"))
         if at.utcoffset() != datetime.timedelta(0):
@@ -238,7 +243,7 @@ def main():
             for label, binary in legs:
                 print(f"replaying {label}", flush=True)
                 work = scratch / label
-                prepare_run(state, files, work)
+                prepare_run(state, files, work, workers=workers)
                 results.append(run_leg(binary, work, at))
             return 0 if compare(*results, sys.stdout) else 1
     except (ValueError, OSError, subprocess.SubprocessError) as exc:

@@ -32,7 +32,9 @@ func (c releaseReplayClock) Now() time.Time { return c.at }
 type releaseReplayTransport struct{ handler http.Handler }
 
 func (r releaseReplayTransport) RoundTrip(request *http.Request) (*http.Response, error) {
-	defer request.Body.Close()
+	if request.Body != nil {
+		defer request.Body.Close()
+	}
 	response := httptest.NewRecorder()
 	r.handler.ServeHTTP(response, request)
 	return response.Result(), nil
@@ -47,6 +49,17 @@ func TestReleaseQueueReplay(t *testing.T) {
 	// Runtime logging can contain deploy-specific data. Emit only timings and
 	// the comparison keys to a private report, never the queue's own logs.
 	log.SetOutput(io.Discard)
+	workerData, err := os.ReadFile(filepath.Join(dir, "workers.json"))
+	if err != nil {
+		t.Fatal("worker evidence could not be decoded")
+	}
+	var evidence struct {
+		Now      time.Time `json:"now"`
+		Machines []Machine `json:"machines"`
+	}
+	if json.Unmarshal(workerData, &evidence) != nil || evidence.Now.IsZero() || len(evidence.Machines) == 0 {
+		t.Fatal("worker evidence could not be decoded")
+	}
 	proof := releaseReplayReport{Phases: map[string]int64{}, Jobs: map[string]string{}, Paused: map[string]bool{}}
 	clock := releaseReplayClock{at: at}
 	started := time.Now()
@@ -71,7 +84,7 @@ func TestReleaseQueueReplay(t *testing.T) {
 			t.Error("could not close the private queue")
 		}
 	}()
-	reports, err := replayWorkerReports(q, &proof)
+	reports, err := replayWorkerReports(q, evidence.Machines, &proof)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -140,16 +153,29 @@ func TestReleaseQueueReplay(t *testing.T) {
 	}
 }
 
-// Startup restores the durable inventories and custody. Use that evidence for
-// both legs and replay the same workers in stable order. No live probes, owner
-// presence changes or fresh measurements are inferred from the snapshot.
-func replayWorkerReports(q *Queue, proof *releaseReplayReport) ([]Checkin, error) {
+// The DB restores custody and identity but intentionally drops volatile
+// measurements. Both legs use the same captured operator observations.
+func replayWorkerReports(q *Queue, evidence []Machine, proof *releaseReplayReport) ([]Checkin, error) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	var reports []Checkin
 	var catalog string
-	for _, m := range q.s.Machines {
-		if m.Gone || m.Session == "" {
+	observed := make(map[string]Machine, len(evidence))
+	for _, machine := range evidence {
+		if machine.ID == "" || observed[machine.ID].ID != "" {
+			return nil, errors.New("worker evidence does not match saved worker sessions")
+		}
+		observed[machine.ID] = machine
+	}
+	for id, saved := range q.s.Machines {
+		if saved.Gone || saved.Session == "" || saved.Replacement != nil {
+			continue
+		}
+		m, ok := observed[id]
+		if !ok || m.Session != saved.Session {
+			return nil, errors.New("worker evidence does not match saved worker sessions")
+		}
+		if m.Gone || m.Suspect {
 			continue
 		}
 		if m.ModelConfigHash != "" {
@@ -158,7 +184,7 @@ func replayWorkerReports(q *Queue, proof *releaseReplayReport) ([]Checkin, error
 			}
 			catalog = m.ModelConfigHash
 		}
-		reports = append(reports, Checkin{Machine: cloneMachine(m), AttemptProtocol: keyedAttemptProtocol, period: time.Second})
+		reports = append(reports, Checkin{Machine: m, Recovering: m.Recovering, AttemptProtocol: keyedAttemptProtocol, period: time.Second})
 	}
 	// Restore the catalog fingerprint agreed by the saved inventory.
 	// The sandbox never loads the installed model catalog or runs a model.

@@ -91,12 +91,17 @@ class ReplayGate(unittest.TestCase):
             root = Path(d).resolve()
             db = root / "snapshot.db"
             db.write_bytes(b"original")
+            workers = root / "workers.json"
+            workers.write_bytes(b'{"machines":[]}')
             a, b = root / "deployed", root / "candidate"
-            gate.prepare_run(db, None, a)
-            gate.prepare_run(db, None, b)
+            gate.prepare_run(db, None, a, workers=workers)
+            gate.prepare_run(db, None, b, workers=workers)
             (a / "queue.db").write_bytes(b"modified")
+            (a / "workers.json").write_bytes(b"modified")
             self.assertEqual((b / "queue.db").read_bytes(), b"original")
+            self.assertEqual((b / "workers.json").read_bytes(), b'{"machines":[]}')
             self.assertEqual(db.read_bytes(), b"original")
+            self.assertEqual(workers.read_bytes(), b'{"machines":[]}')
 
 
 if __name__ == "__main__":
