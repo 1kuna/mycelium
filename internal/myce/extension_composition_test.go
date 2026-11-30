@@ -96,6 +96,37 @@ func TestCompositionTargetValidationAndQualification(t *testing.T) {
 		t.Fatal("missing environment reference accepted")
 	}
 }
+
+func TestCompositionAdaptiveReservationFitsMemberCaps(t *testing.T) {
+	q, _ := fixture(t)
+	e := compositionExtension(t, false)
+	v := &e.Variants[0]
+	v.Needs.HostMemoryGB = 1
+	v.Execution.Main.MemoryGB = 0.05
+	v.Execution.Sidecars = []NativeSidecar{{Name: "helper", Command: []string{"true"}, MemoryGB: 0.1}}
+	e = freezeComposition(t, e)
+	m := cpuMachine("target", "target", "fake", 8, 0.025)
+	m.CapabilityProfile.OS, m.CapabilityProfile.Arch = v.Target.OS, v.Target.Arch
+	m.FreeHostMemoryGB = m.HostAvailableMemoryGB
+	m.ExtensionFingerprint = "test-fingerprint"
+	r := newExtensionReport(e, &m, "extension:"+e.Name)
+	r.Setup, r.Qualified, r.CheckID = true, true, "test-check"
+	m.ExtensionReports = []ExtensionReport{r}
+	j := &Job{Spec: Spec{Extension: extensionKey(e)}, Extensions: []Extension{e}}
+
+	candidates := q.memoryCandidates(j, &m)
+	if len(candidates) != 1 {
+		t.Fatalf("got %d candidates for qualified target", len(candidates))
+	}
+	candidate := candidates[0]
+	if candidate.Memory.MinimumGB != 0.1 || candidate.Memory.RAM.ChargeGB < 0.1 {
+		t.Fatalf("RAM reservation ignored member caps: %+v", candidate.Memory)
+	}
+	if err := e.lower(&candidate.Spec, &m); err != nil {
+		t.Fatal("worker could not lower qualified candidate", err)
+	}
+}
+
 func TestCompositionEnvironmentSnapshotsAndBackend(t *testing.T) {
 	e := compositionExtension(t, true)
 	r := e.Variants[0].Environments["main"]
