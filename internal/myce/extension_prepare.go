@@ -96,11 +96,11 @@ func (q *Queue) extensionPreparationPlan(m *Machine) []EnvironmentRecipe {
 				continue
 			} // negative cache: new content/fingerprint permits another attempt
 			extensions[j.ID] = e
-			builds = append(builds, q.plannerBuild(j))
+			builds = append(builds, q.plannerOrder(j))
 			break
 		}
 	}
-	demand := planner.Place(planner.Snapshot{Builds: builds}, q.clock).Build
+	demand := planner.Place(planner.Snapshot{Demands: builds}, q.clock).Turn
 	if demand == "" {
 		return nil
 	}
@@ -134,7 +134,11 @@ func (q *Queue) offerExtensionPreparationBeforeAssignment(m, target *Machine, ne
 	preparationTarget := allocationMachine(m, []string{l.Device})
 	if demand == nil || demand.State != "queued" || demand.Pause != nil ||
 		!jobTargetMatches(demand, preparationTarget) || q.deviceAdmissionBlocked(preparationTarget) ||
-		q.productionAdmissionHold(demand, preparationTarget) != nil || !q.before(demand, next, preparationTarget) {
+		q.productionAdmissionHold(demand, preparationTarget) != nil {
+		return false
+	}
+	order := planner.Snapshot{Demands: []planner.Job{q.plannerOrder(demand), q.plannerOrder(next)}}
+	if planner.Place(order, q.clock).Turn != demand.ID || demand.ID == next.ID {
 		return false
 	}
 	reply.EnvironmentPlan = plan

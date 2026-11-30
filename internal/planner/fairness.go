@@ -18,18 +18,39 @@ type projectQueue struct {
 
 type fairQueue []*projectQueue
 
-func nextBuild(jobs []Job) string {
-	switch len(jobs) {
-	case 0:
+func nextDemand(jobs []Job) string {
+	if len(jobs) < 2 {
+		if len(jobs) == 1 {
+			return jobs[0].ID
+		}
 		return ""
-	case 1:
-		return jobs[0].ID
 	}
-	work := make([]*pending, 0, len(jobs))
+	heads := make(map[projectKey]Job)
 	for _, j := range jobs {
-		work = append(work, &pending{job: j})
+		key := projectKey{j.Tier, j.Project}
+		if head, found := heads[key]; !found || compareProjectJobs(j, head) < 0 {
+			heads[key] = j
+		}
 	}
-	return order(work).next().job.ID
+	var best Job
+	for _, head := range heads {
+		if best.ID == "" || compareQueueHeads(head, best, 0, 0) < 0 {
+			best = head
+		}
+	}
+	return best.ID
+}
+
+func compareProjectJobs(a, b Job) int {
+	return cmp.Or(prefer(a.Continuation, b.Continuation),
+		prefer(!a.Deadline.IsZero(), !b.Deadline.IsZero()), a.Deadline.Compare(b.Deadline),
+		cmp.Compare(b.Front, a.Front), a.QueuedAt.Compare(b.QueuedAt), cmp.Compare(a.ID, b.ID))
+}
+
+func compareQueueHeads(a, b Job, aStarts, bStarts int) int {
+	return cmp.Or(cmp.Compare(b.Tier, a.Tier),
+		cmp.Compare(a.Fairness+aStarts, b.Fairness+bStarts),
+		a.QueuedAt.Compare(b.QueuedAt), cmp.Compare(a.ID, b.ID))
 }
 
 func order(work []*pending) *fairQueue {
@@ -41,10 +62,7 @@ func order(work []*pending) *fairQueue {
 	queue := make(fairQueue, 0, len(projects))
 	for _, group := range projects {
 		slices.SortFunc(group, func(a, b *pending) int {
-			return cmp.Or(prefer(a.job.Continuation, b.job.Continuation),
-				prefer(!a.job.Deadline.IsZero(), !b.job.Deadline.IsZero()), a.job.Deadline.Compare(b.job.Deadline),
-				cmp.Compare(b.job.Front, a.job.Front),
-				a.job.QueuedAt.Compare(b.job.QueuedAt), cmp.Compare(a.job.ID, b.job.ID))
+			return compareProjectJobs(a.job, b.job)
 		})
 		queue = append(queue, &projectQueue{work: group})
 	}
@@ -55,9 +73,7 @@ func order(work []*pending) *fairQueue {
 func (q fairQueue) Len() int { return len(q) }
 func (q fairQueue) Less(i, j int) bool {
 	a, b := q[i].work[0].job, q[j].work[0].job
-	return cmp.Or(cmp.Compare(b.Tier, a.Tier),
-		cmp.Compare(a.Fairness+q[i].starts, b.Fairness+q[j].starts),
-		a.QueuedAt.Compare(b.QueuedAt), cmp.Compare(a.ID, b.ID)) < 0
+	return compareQueueHeads(a, b, q[i].starts, q[j].starts) < 0
 }
 func (q fairQueue) Swap(i, j int) { q[i], q[j] = q[j], q[i] }
 func (q *fairQueue) Push(x any)   { *q = append(*q, x.(*projectQueue)) }

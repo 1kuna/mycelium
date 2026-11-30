@@ -58,7 +58,7 @@ func TestExtensionPreparationGetsFirstIdleCheckin(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if held.Hold == nil || held.Hold.Kind != "native_qualification" ||
+			if held.Hold == nil || held.Hold.Kind != "unprepared" || held.DiagnosticCode != "native_qualification" ||
 				!strings.Contains(held.Hold.Reason, "accelerator attempt "+ShortID(running.ID)+"/1") {
 				t.Fatalf("native qualification hold did not identify the accelerator holder: %+v", held.Hold)
 			}

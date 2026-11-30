@@ -465,12 +465,6 @@ func (q *Queue) batchReclaimableGB(j *Job, m *Machine) float64 {
 	return memory
 }
 
-// candidate is the device-aware planner for batch dispatch, model admission and
-// status. Exclusions enumerate later candidates without changing the competing
-// projects used to calculate their deficits.
-func (q *Queue) candidate(m *Machine, excluded map[string]bool, scans ...*placementScan) *Job {
-	return q.candidates(m, scans...).pick(excluded)
-}
 func (q *Queue) immediateCandidate(best *Job, m *Machine) *Job {
 	if best != nil {
 		if !(q.workerRAMGate(best, m) == nil) {

@@ -158,7 +158,7 @@ func (q *Queue) sharedHostEnvironmentPlan(m *Machine) []EnvironmentRecipe {
 		return nil
 	}
 	scan := q.placementScan()
-	j := q.candidate(m, nil, scan)
+	j := q.plannerTurn(m, scan, nil)
 	if j == nil || environmentReady(j, m) {
 		return nil
 	}
@@ -172,7 +172,7 @@ func (q *Queue) sharedHostEnvironmentPlan(m *Machine) []EnvironmentRecipe {
 			(!environmentReady(j, other) && !q.preparationAvailable(other, false)) {
 			continue
 		}
-		if winner := q.candidate(other, nil, scan); winner != nil && winner.ID == j.ID {
+		if winner := q.plannerTurn(other, scan, nil); winner != nil && winner.ID == j.ID {
 			return nil
 		}
 	}

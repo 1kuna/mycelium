@@ -535,28 +535,32 @@ func (q *Queue) planModels() {
 	// can only use machines on which the shared planner gives it the next turn.
 	// Trying a loading/blocked call once still permits backfill on other resources.
 	attempted := map[string]bool{}
+	waiting := 0
 	for _, c := range q.calls {
-		if _, ok := q.model(c.Model); !ok && c.Machine == "" && c.Error == "" {
-			c.Error = "unknown model"
+		if c.Machine != "" || c.Error != "" {
+			continue
 		}
+		if _, ok := q.model(c.Model); !ok {
+			c.Error = "unknown model"
+			continue
+		}
+		waiting++
 	}
-	// With no calls there is no model demand to admit. The batch pass below
-	// still plans releases, without repeating the complete candidate scan.
-	for len(q.calls) > 0 {
-		var c *ModelCall
+	for len(attempted) < waiting {
 		scan := q.placementScan()
 		routesByCall := make(map[string][]*Machine)
+		var turns []planner.Job
 		for _, m := range scan.machines {
-			set := q.candidates(m, scan)
-			winner := set.pick(attempted)
+			winner := q.plannerTurn(m, scan, attempted)
 			if winner == nil || q.calls[winner.ID] == nil {
 				continue
 			}
-			routesByCall[winner.ID] = append(routesByCall[winner.ID], m)
-			if c == nil || set.before(winner, callJob(c)) {
-				c = q.calls[winner.ID]
+			if len(routesByCall[winner.ID]) == 0 {
+				turns = append(turns, q.plannerOrder(winner))
 			}
+			routesByCall[winner.ID] = append(routesByCall[winner.ID], m)
 		}
+		c := q.calls[planner.Place(planner.Snapshot{Demands: turns}, q.clock).Turn]
 		if c == nil {
 			break
 		}

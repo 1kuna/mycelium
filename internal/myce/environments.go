@@ -589,7 +589,7 @@ func (q *Queue) environmentPlan(m *Machine) []EnvironmentRecipe {
 		return q.backgroundEnvironmentPlan(m)
 	}
 	scan := q.placementScan()
-	j := q.candidate(m, nil, scan)
+	j := q.plannerTurn(m, scan, nil)
 	if j != nil && j.Spec.extensionJob() && !environmentReady(j, m) {
 		if e := qualifiedExtension(j, m); e != nil {
 			return q.extensionPreparationOffer(*e, m, j)
@@ -607,7 +607,7 @@ func (q *Queue) environmentPlan(m *Machine) []EnvironmentRecipe {
 		}
 		// workerIdle permits a shared started build. Preserve a strict
 		// preference for it, but never defer on an identity tie to a busy peer.
-		if winner := q.candidate(other, nil, scan); winner != nil && winner.ID == j.ID && q.placementBetterWithTie(j, other, m, !q.preparationActive(other), scan) {
+		if winner := q.plannerTurn(other, scan, nil); winner != nil && winner.ID == j.ID && q.placementBetterWithTie(j, other, m, !q.preparationActive(other), scan) {
 			return nil
 		}
 	}
@@ -664,10 +664,10 @@ func (q *Queue) backgroundEnvironmentPlan(m *Machine) []EnvironmentRecipe {
 	var builds []planner.Job
 	for _, j := range q.liveJobs() {
 		if q.buildsAhead(j, m) {
-			builds = append(builds, q.plannerBuild(j))
+			builds = append(builds, q.plannerOrder(j))
 		}
 	}
-	best := q.s.Jobs[planner.Place(planner.Snapshot{Builds: builds}, q.clock).Build]
+	best := q.s.Jobs[planner.Place(planner.Snapshot{Demands: builds}, q.clock).Turn]
 	if best == nil {
 		return nil
 	}
