@@ -616,6 +616,14 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 		}
 		respondOperation(w, map[string]bool{"ok": true}, a.Queue.Leave(r.PathValue("id"), c.Now, r.Context()), "worker_leave_invalid")
 	})
+	mux.HandleFunc("POST /api/workers/{id}/uninstall", func(w http.ResponseWriter, r *http.Request) {
+		var request workerRemovalRequest
+		if !decode(w, r, &request) {
+			return
+		}
+		ready, err := a.Queue.removeWorker(r.Context(), r.PathValue("id"), request)
+		respondOperation(w, workerRemovalReply{Ready: ready}, err, "worker_uninstall_invalid")
+	})
 	return a.Queue.shutdownRequests(a.Queue.measureRequests(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, r.Pattern = mux.Handler(r)
 		if r.URL.Path == "/api/invites/redeem" {

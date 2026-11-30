@@ -59,7 +59,7 @@ func TestPreDeployFullSystem(t *testing.T) {
 		}
 		return text.String()
 	}
-	start := func(id string) (string, <-chan error) {
+	start := func(id string) (string, <-chan error, string) {
 		t.Helper()
 		alias := filepath.Join(base, id+"-mount")
 		if err := os.Symlink(nas, alias); err != nil {
@@ -67,9 +67,10 @@ func TestPreDeployFullSystem(t *testing.T) {
 		}
 		workerCtx, stop := context.WithCancel(ctx)
 		done := make(chan error, 1)
+		stateDir := filepath.Join(base, id+"-state")
 		w := Worker{EnvironmentLimit: 1 << 30, checkpointPrepare: prepareCheckpoint, CheckpointRoot: alias,
-			StateDir: filepath.Join(base, id+"-state"), Clock: RealClock{}, Interval: 5 * time.Millisecond,
-			Machine: machine(id, "fake"), Client: client}
+			StateDir: stateDir, Clock: RealClock{}, Interval: 5 * time.Millisecond,
+			Machine: machine(id, "fake", id), Client: client}
 		go func() { done <- w.Run(workerCtx); close(done) }()
 		t.Cleanup(func() {
 			stop()
@@ -82,9 +83,9 @@ func TestPreDeployFullSystem(t *testing.T) {
 				t.Error("worker cleanup did not finish")
 			}
 		})
-		return alias, done
+		return alias, done, stateDir
 	}
-	firstAlias, firstDone := start("first")
+	firstAlias, firstDone, firstState := start("first")
 	s := spec("experiment")
 	s.Run.Command = []string{"sh", "-c", `set -eu
 [ -z "${MYCE_TOKEN:-}" ] || exit 90
@@ -101,7 +102,20 @@ while :; do sleep .01; done`}
 	var submitted Job
 	call("POST", "/api/jobs", s, &submitted)
 	await(t, func() bool { return strings.Contains(logs(submitted.ID), "START root="+firstAlias) })
-	call("POST", "/api/workers/first/leave", map[string]bool{"now": false}, nil)
+	data, err := os.ReadFile(filepath.Join(firstState, "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var state workerState
+	if err := decodeWorkerState(data, &state); err != nil {
+		t.Fatal(err)
+	}
+	var removal workerRemovalReply
+	request := workerRemovalRequest{Host: "first", Session: state.Session}
+	call("POST", "/api/workers/first/uninstall", request, &removal)
+	if removal.Ready {
+		t.Fatal("uninstall considered a running attempt released")
+	}
 	select {
 	case err := <-firstDone:
 		if err != nil {
@@ -110,7 +124,12 @@ while :; do sleep .01; done`}
 	case <-ctx.Done():
 		t.Fatal("first worker did not leave", ctx.Err())
 	}
-	secondAlias, secondDone := start("second")
+	request.Stopped = true
+	call("POST", "/api/workers/first/uninstall", request, &removal)
+	if !removal.Ready {
+		t.Fatal("uninstall did not retire the released worker")
+	}
+	secondAlias, secondDone, _ := start("second")
 	completed, err := client.Wait(ctx, submitted.ID)
 	if err != nil {
 		t.Fatal(err)

@@ -15,7 +15,7 @@ func TestMembershipHelp(t *testing.T) {
 		{[]string{"leave"}, []string{"config", "name", "now", "queue"}, []string{"db", "gpu", "listen", "state-dir", "dry-run"}},
 		{[]string{"install", "worker"}, []string{"config", "nas", "dry-run", "gpu"}, []string{"now", "curve-max-concurrency", "db", "file-store", "listen"}},
 		{[]string{"install", "queue"}, []string{"config", "nas", "dry-run", "db"}, []string{"gpu", "device", "now"}},
-		{[]string{"uninstall"}, []string{"config", "dry-run", "root"}, []string{"gpu", "nas", "queue", "db", "now"}},
+		{[]string{"uninstall"}, []string{"config", "dry-run", "root", "now"}, []string{"gpu", "nas", "queue", "db"}},
 	} {
 		_, output, _ := captureUsageOutput(t, append(tc.args, "--help"))
 		helpFlags := map[string]bool{}

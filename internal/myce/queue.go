@@ -69,6 +69,7 @@ type state struct {
 	FleetUpgrade           *fleetUpgrade                  `json:"fleet_upgrade,omitempty"`
 	WorkerHandovers        map[string]workerHandover      `json:"worker_handovers,omitempty"`
 	WorkerRestarts         map[string]workerRestart       `json:"worker_restarts,omitempty"`
+	WorkerRemovals         map[string]workerRemoval       `json:"worker_removals,omitempty"`
 	FleetSuperseded        []fleetAbandoned               `json:"fleet_superseded,omitempty"`
 	ProductionLeases       map[string]ProductionLease     `json:"production_leases,omitempty"`
 
@@ -2598,15 +2599,19 @@ func (q *Queue) Leave(id string, now bool, requestContexts ...context.Context) e
 		if m == nil || m.Gone {
 			return errors.New("machine is not in the fleet")
 		}
-		q.touchMachine(m.ID)
-		m.Leaving = true
-		for _, j := range q.liveJobs() {
-			if j.Machine == id && (j.Spec.Resumable || now) {
-				q.stop(j, "machine leaving")
-			}
-		}
+		q.leaveMachine(m, now)
 		return nil
 	}, nil)
+}
+
+func (q *Queue) leaveMachine(m *Machine, now bool) {
+	q.touchMachine(m.ID)
+	m.Leaving = true
+	for _, j := range q.liveJobs() {
+		if j.Machine == m.ID && (j.Spec.Resumable || now) {
+			q.stop(j, "machine leaving")
+		}
+	}
 }
 func (q *Queue) Snapshot() (Snapshot, error) { return q.snapshot(false) }
 

@@ -104,6 +104,7 @@ var rejectionMessages = map[string]string{
 	"worker_environment_log_invalid":        "environment log report is invalid",
 	"worker_log_invalid":                    "worker log report is invalid",
 	"worker_leave_invalid":                  "worker is unknown or cannot leave",
+	"worker_uninstall_invalid":              "cannot retire worker until its installed session and execution release are confirmed",
 	"worker_restart_invalid":                "worker session is unknown or already lost",
 	"checkpoint_invalid":                    "checkpoint publication is invalid or stale",
 	"reservation_invalid":                   "reservation binding, target, owner, reason or maximum lifetime is invalid",
