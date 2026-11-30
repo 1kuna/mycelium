@@ -24,7 +24,7 @@ func fleetFixture(t *testing.T, queueHost string, hosts ...string) (*Queue, *fak
 	if err := q.ConfigureEnrollmentRelease(signed, key, "https://publisher.invalid/release"); err != nil {
 		t.Fatal(err)
 	}
-	q.fleetQueue = &fleetQueueRuntime{Host: queueHost, OS: "linux", Arch: "amd64", Proof: fleetTestProof(c, "queue-old", 100, false), ObservedAt: c.Now()}
+	q.fleetQueue = &fleetQueueRuntime{Host: queueHost, OS: "linux", Arch: "amd64", Proof: fleetTestProof(c, "queue-old", 100, false)}
 	var workers []Machine
 	for n, host := range hosts {
 		m := machine("worker-"+host, "fake", host)
