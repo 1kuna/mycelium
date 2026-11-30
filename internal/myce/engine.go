@@ -1071,6 +1071,7 @@ func (rt *modelRuntime) checkHostAdmissionLocked(hostFree float64, hostMeasured 
 // resident. Published under rt.mu wherever its inputs change.
 type hostLedger struct {
 	charge, pending float64
+	residentModelGB float64
 	cores           int
 	attempts        map[attemptKey][2]float64
 }
@@ -1105,6 +1106,9 @@ func (rt *modelRuntime) publishHostLedgerLocked() {
 			l.cores++
 			need := hostNeed(allocationMachine(&rt.memoryMachine, []string{other.device}), other.model.MemoryGB, other.model.HostMemoryGB)
 			l.charge, l.pending = l.charge+need, l.pending+need
+			if other.state != "loading" {
+				l.residentModelGB += need
+			}
 		}
 	}
 	rt.hostLedger.Store(l)
@@ -1159,6 +1163,11 @@ func (rt *modelRuntime) checkBatchLaunchMemory(ctx context.Context, launch HostL
 		}
 	}
 	held, pending := rt.hostChargesExcept(key)
+	if pools.MeasuredRAM {
+		if ledger := rt.hostLedger.Load(); ledger != nil {
+			pending = max(0, pending-ledger.residentModelGB)
+		}
+	}
 	gate := HostRAMGate{RawGB: free, HeldGB: held, PendingGB: pending}
 	refusal := gate.check(&rt.memoryMachine, pools, known)
 	if pools.MeasuredRAM {
