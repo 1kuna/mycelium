@@ -66,6 +66,9 @@ A job runs on every machine its `needs`, environment and targets allow.
 - **Environment:** lock for linux x86_64, linux aarch64 and darwin arm64 in
   `uv.lock` or `pixi.lock`. Use relative paths and portable tools.
 
+For an inline command, put Mycelium flags before `--` and command arguments
+after it. `myce run --detach -- COMMAND` prints the job ID for `myce wait`.
+
 Before submitting, check where it can run:
 
 ```sh

@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"mycelium/internal/cli"
 	"mycelium/internal/myce"
 )
 
@@ -21,7 +22,7 @@ import (
 // repeat the token.
 func TestRunRedactionKeepsExitCode(t *testing.T) {
 	for _, code := range []int{7, 78, runInfraExit, runDetachedExit} {
-		got := redactRunError(waitError(code, "job x: secret-token"), "secret-token")
+		got := cli.RedactRunError(waitError(code, "job x: secret-token"), "secret-token")
 		if exitCode(got) != code || strings.Contains(got.Error(), "secret-token") {
 			t.Fatalf("code %d: %d %v", code, exitCode(got), got)
 		}

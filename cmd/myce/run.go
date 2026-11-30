@@ -2,246 +2,47 @@ package main
 
 import (
 	"context"
-	"crypto/rand"
 	"errors"
-	"flag"
-	"fmt"
 	"io"
-	"math"
 	"net/url"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"time"
 
+	"mycelium/internal/cli"
 	"mycelium/internal/myce"
 )
 
-func runCommand(ctx context.Context, args []string, out, errOut io.Writer) (resultErr error) {
-	parentPID := os.Getppid()
-	f := flag.NewFlagSet("run", flag.ContinueOnError)
-	f.SetOutput(errOut)
-	address := f.String("queue", os.Getenv("MYCE_QUEUE"), "queue address (default: installed config)")
-	token := f.String("token", "", "fleet token (prefer installed config or MYCE_TOKEN)")
-	config := f.String("config", "", "installed queue/worker config (default: installed worker, then queue)")
-	joining := f.String("joining-file", os.Getenv("MYCE_JOINING_FILE"), "private pinned joining authority")
-	entryPlatform := f.String("platform", "", "narrow an adapter entry to one allowed platform")
-	gpu := f.String("gpu", "", "required accelerator: cuda, xpu or metal (default: CPU only)")
-	cpu := f.Int("cpu", 0, "runtime thread hint; omit to use the default")
-	mem := f.String("mem", "", "host RAM for CPU jobs; accelerator RAM with --gpu (G/GiB or M/MiB); omit to let Mycelium learn it")
-	hostMem := f.String("host-mem", "", "additional host RAM hint for GPU jobs")
-	project := f.String("project", "default", "project")
-	class := f.String("class", "", "job class (default: experiment)")
-	priority := f.String("priority", "", "legacy priority: production, deadline or experiment")
-	deadline := f.String("deadline", "", "RFC3339 deadline (required for deadline priority/class)")
-	name := f.String("name", "", "job name (default: command basename)")
-	detach := f.Bool("detach", false, "print job ID and return without waiting")
-	wait := f.Bool("wait", false, "with an adapter entry or profile: wait, stream logs and return the command's exit code (125: Mycelium/run failure; 126: detached, job continues)")
-	outDir := f.String("out", "", "download verified outputs into DIR after success; implies --wait")
-	var outputs []string
-	f.Func("output", "inline command output NAME to return with --out (repeatable)", func(value string) error {
-		outputs = append(outputs, value)
-		return nil
-	})
-	adapter := f.String("adapter", "", "project adapter YAML (default: .mycelium/adapter.yaml)")
-	entry := f.String("entry", "", "named adapter entry (default: adapter default)")
-	profile := f.String("profile", "", "project execution profile name or YAML path (returns a JSON receipt)")
-	supersedes := f.String("supersedes", "", "replace this same-project job for completion notification (does not cancel execution)")
-	key := f.String("key", "", "submission key (entries default to content-derived; reuse to recover)")
-	var inputFlags []string
-	f.Func("input", "per-submission file DEST=PATH (repeatable; requires --profile or an adapter entry)", func(value string) error {
-		inputFlags = append(inputFlags, value)
-		return nil
-	})
-	notify := f.String("notify", os.Getenv("MYCE_NOTIFY"), "local notifier executable; must support --check and JSON on stdin")
-	if err := f.Parse(args); err != nil {
-		return err
+func runCommand(ctx context.Context, args []string, out, errOut io.Writer) error {
+	command := queueCLI(out, errOut, false)
+	parent := os.Getppid()
+	command.ParentContext = func(ctx context.Context) (context.Context, context.CancelFunc) {
+		return waitParentContext(ctx, parent, time.Second, os.Getppid)
 	}
-	// --wait and --out opt into the run_wait.go exit contract.
-	waitMode := *wait || *outDir != ""
-	if waitMode && *detach {
-		return waitError(64, "--detach cannot be combined with --wait or --out")
-	}
-	itemInputs := map[string]string{}
-	for _, value := range inputFlags {
-		dest, local, ok := strings.Cut(value, "=")
-		if !ok || !profileInputName(dest) || local == "" {
-			return waitError(64, "profile_input_invalid: expected a clean DEST=PATH")
+	command.RunEntry = func(ctx context.Context, req cli.RunEntry) error {
+		// Detached submissions wake their submitter by default (MY-52).
+		// A foreground waiter already returns the result.
+		if !req.NotifySet && req.Notify == "" && !req.Wait {
+			req.Notify = harnessWakeDefault
 		}
-		if _, exists := itemInputs[dest]; exists {
-			return waitError(64, "profile_input_invalid: duplicate destination")
-		}
-		itemInputs[dest] = local
-	}
-	if *profile != "" && (*adapter != "" || *entry != "") {
-		return errors.New("choose profile or adapter")
-	}
-	useAdapter := *adapter != "" || *entry != "" || f.NArg() == 0
-	if *profile != "" || useAdapter {
-		overrides := profileOverrides{Foreground: waitMode}
-		var unsupported string
-		f.Visit(func(v *flag.Flag) {
-			switch v.Name {
-			case "platform":
-				if *profile != "" {
-					unsupported = v.Name
-				} else {
-					overrides.Platform = entryPlatform
-				}
-			case "supersedes":
-				overrides.Supersedes = supersedes
-			case "class":
-				overrides.Class = class
-			case "deadline":
-				overrides.Deadline = deadline
-			case "gpu", "cpu", "mem", "host-mem", "project", "priority", "name", "detach", "output":
-				unsupported = v.Name
-			}
-		})
-		if unsupported != "" {
-			return fmt.Errorf("--%s is not supported with a profile or adapter", unsupported)
-		}
-		notifyGiven := false
-		f.Visit(func(v *flag.Flag) { notifyGiven = notifyGiven || v.Name == "notify" })
-		// A submit that does not wait here wakes its submitter on completion by
-		// default (MY-52); `--notify=` opts out. A foreground --wait already
-		// returns the result, so it adds no second wake.
-		if !notifyGiven && *notify == "" && !waitMode {
-			*notify = harnessWakeDefault
+		overrides := profileOverrides{
+			Foreground: req.Wait, Platform: req.Platform, Supersedes: req.Supersedes,
+			Class: req.Class, Deadline: req.Deadline,
 		}
 		submit := func(receipt io.Writer) error {
-			if *profile == "" {
-				return runAdapter(ctx, *adapter, *entry, f.Args(), itemInputs, *key, *notify, *config, *joining, *address, *token, receipt, errOut, overrides)
+			if req.Profile == "" {
+				return runAdapter(ctx, req.Adapter, req.Entry, req.Args, req.Inputs, req.Key, req.Notify, req.Config, req.Joining, req.Address, req.Token, receipt, errOut, overrides)
 			}
-			return runProfile(ctx, *profile, f.Args(), itemInputs, *key, *notify, *config, *joining, *address, *token, receipt, errOut, overrides)
+			return runProfile(ctx, req.Profile, req.Args, req.Inputs, req.Key, req.Notify, req.Config, req.Joining, req.Address, req.Token, receipt, errOut, overrides)
 		}
-		if waitMode {
-			return runReceiptWait(ctx, submit, parentPID, *outDir, *config, *joining, *address, *token, out, errOut)
+		if req.Wait {
+			return runReceiptWait(ctx, submit, parent, req.OutDir, req.Config, req.Joining, req.Address, req.Token, out, errOut)
 		}
 		return submit(out)
 	}
-	explicitNotify, explicitCPU := false, false
-	var explicitPlatform bool
-	f.Visit(func(v *flag.Flag) {
-		explicitPlatform = explicitPlatform || v.Name == "platform"
-		explicitNotify = explicitNotify || v.Name == "notify"
-		explicitCPU = explicitCPU || v.Name == "cpu"
-	})
-	if explicitPlatform {
-		return errors.New("--platform requires an adapter entry")
-	}
-	if explicitNotify || len(itemInputs) > 0 {
-		return errors.New("--notify and --input require --profile or an adapter entry")
-	}
-	if f.NArg() == 0 {
-		return errors.New("usage: myce run [flags] -- <command> [args]")
-	}
-	if (*outDir == "") != (len(outputs) == 0) {
-		return waitError(64, "--out and --output go together: myce run --out DIR --output NAME -- <command>")
-	}
-	if explicitCPU && *cpu <= 0 {
-		return errors.New("cpu must be positive")
-	}
-	memory, err := 0.0, error(nil) // Omitted: the queue learns it (memory: auto).
-	if *mem != "" {
-		if memory, err = runMemory(*mem); err != nil {
-			return err
-		}
-	}
-	var hostMemory float64
-	if *hostMem != "" {
-		if hostMemory, err = runMemory(*hostMem); err != nil {
-			return err
-		}
-	}
-	platform := "cpu"
-	if *gpu != "" {
-		if !myce.PhysicalAcceleratorPlatform(*gpu) {
-			return errors.New("gpu must be cuda, xpu or metal")
-		}
-		platform = *gpu
-	}
-	if *name == "" {
-		*name = filepath.Base(f.Arg(0))
-	}
-	s := myce.Spec{Supersedes: *supersedes, AuthoringOrigin: myce.OriginCommand, Name: *name, Project: *project, Class: *class, Priority: *priority,
-		SubmissionKey: "run-" + rand.Text(), Run: myce.RunSpec{Command: f.Args()},
-		Needs: myce.ResourceNeeds{CPUCores: *cpu, MemoryGB: memory, Platform: myce.Platform{Required: []string{platform}}}}
-	if *key != "" {
-		s.SubmissionKey = *key
-	}
-	var manifest string
-	if len(outputs) > 0 {
-		var cleanup func()
-		if manifest, cleanup, err = attachRunOutputs(&s, outputs); err != nil {
-			return err
-		}
-		defer cleanup()
-	}
-	if *gpu != "" {
-		s.Needs.HostMemoryGB = hostMemory
-	}
-	if *deadline != "" {
-		d, e := time.Parse(time.RFC3339, *deadline)
-		if e != nil {
-			return errors.New("deadline must be RFC3339")
-		}
-		s.Deadline = &d
-	}
-	if err = s.Validate(); err != nil {
-		return err
-	}
-	if *token == "" {
-		*token = os.Getenv("MYCE_TOKEN")
-	}
-	client, err := runClient(*config, *joining, *address, *token)
-	if err != nil {
-		return err
-	}
-	if client.HTTP != nil {
-		defer client.HTTP.CloseIdleConnections()
-	}
-	defer func() { resultErr = redactRunError(resultErr, client.Token) }()
-	if manifest != "" {
-		if err = client.UploadJobInput(myce.WithFileStoreSubmission(ctx, s), manifest, s.Files[runOutputManifest]); err != nil {
-			if ctx.Err() != nil {
-				return errors.New("run interrupted before submission; nothing submitted")
-			}
-			return fmt.Errorf("output manifest upload failed: %w", err)
-		}
-	}
-	j, err := client.Submit(ctx, s)
-	if err != nil {
-		if ctx.Err() != nil {
-			return detachRunJob("", s.Project, s.SubmissionKey)
-		}
-		return fmt.Errorf("submit failed (project %s, submission key %s): %w", s.Project, s.SubmissionKey, err)
-	}
-	if *detach {
-		_, err = fmt.Fprintln(out, j.ID)
-		return err
-	}
-	return followRunJob(ctx, client, j, s.Project, s.SubmissionKey, parentPID, waitMode, *outDir, out, errOut)
-}
-
-func runMemory(value string) (float64, error) {
-	raw := strings.ToUpper(value)
-	scale := 1.0
-	for _, suffix := range []string{"GIB", "GB", "G", "MIB", "MB", "M"} {
-		if strings.HasSuffix(raw, suffix) {
-			raw = strings.TrimSuffix(raw, suffix)
-			if strings.HasPrefix(suffix, "M") {
-				scale = 1.0 / 1024
-			}
-			break
-		}
-	}
-	n, err := strconv.ParseFloat(raw, 64)
-	if err != nil || math.IsNaN(n) || math.IsInf(n, 0) || n <= 0 {
-		return 0, errors.New("memory must be positive, for example 8G or 512M (binary units)")
-	}
-	return n * scale, nil
+	_, err := command.Dispatch(ctx, "run", args)
+	return err
 }
 
 // Reuse installed trust even when credentials are supplied explicitly. A queue override

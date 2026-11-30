@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 
+	"mycelium/internal/cli"
 	"mycelium/internal/myce"
 )
 
@@ -32,7 +33,7 @@ func profileInputName(name string) bool {
 }
 
 func profileRelative(name string) bool {
-	return name != "" && name != "." && name != ".." && !strings.HasPrefix(name, "../") && !filepath.IsAbs(name) && filepath.Clean(name) == name && !strings.ContainsAny(name, "\\\x00\r\n:")
+	return cli.PortableJobPath(name)
 }
 
 // Only explicit source bytes travel. Tar is a standard transport, not a second
