@@ -24,16 +24,6 @@ declare `preemptible: true` so it can restart elsewhere. When writing to a NAS
 yourself, write files in their final folder and publish a small manifest
 last; don't rename fresh folders over SMB.
 
-## Fixed warm pieces
-
-`advanced: {warm_pieces: fixed}` with `pieces:` runs one main process that
-loads a model once and handles items in turn. Main loops on the worker
-helper's `next()`, writes that item's outputs and calls `success()` or
-`failure()`; when `next()` returns `None`, it exits. Unsettled items run again
-in the next attempt. Fetch results as `KEY/OUTPUT` with
-`myce result PARENT --out DIR`. See the
-[Python loop](https://github.com/1kuna/mycelium/blob/main/docs/jobs.md#fixed-warm-pieces).
-
 ## Card sharing
 
 Measured single-card jobs can share a card. The queue learns a card charge

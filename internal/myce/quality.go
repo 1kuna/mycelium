@@ -20,18 +20,6 @@ type QualityMeasurement struct {
 
 func finiteQuality(v float64) bool { return !math.IsNaN(v) && !math.IsInf(v, 0) }
 
-func validateQualityTolerance(s Spec) error {
-	if len(s.QualityTolerance) > 0 && !s.extensionJob() {
-		return errors.New("quality_tolerance requires an extension job")
-	}
-	for metric, tolerance := range s.QualityTolerance {
-		if !extensionName.MatchString(metric) || !finiteQuality(tolerance) || tolerance < 0 {
-			return errors.New("quality_tolerance requires metric names and finite nonnegative absolute differences")
-		}
-	}
-	return nil
-}
-
 func (e Extension) validateQuality(quality map[string]map[string]QualityMeasurement) error {
 	for work, metrics := range quality {
 		if !slices.Contains(extensionWorks(e), work) {
@@ -62,9 +50,6 @@ func (e Extension) hasQuality(work string) bool {
 // cannot be overridden by host approval. Unknown evidence retains that fallback.
 func variantQuality(e Extension, s Spec, m *Machine) (measured bool, reason string) {
 	metrics := map[string]bool{}
-	for metric := range s.QualityTolerance {
-		metrics[metric] = true
-	}
 	for _, v := range e.Variants {
 		for metric := range v.Quality[s.workType()] {
 			metrics[metric] = true
@@ -86,10 +71,7 @@ func variantQuality(e Extension, s Spec, m *Machine) (measured bool, reason stri
 			measured = false
 			continue
 		}
-		limit, explicit := s.QualityTolerance[metric]
-		if !explicit {
-			limit = *observation.MarginOfError
-		}
+		limit := *observation.MarginOfError
 		delta := math.Abs(*observation.Value - *observation.ReferenceValue)
 		if delta > limit {
 			return false, fmt.Sprintf("quality metric %s out of tolerance: absolute difference %g exceeds %g", metric, delta, limit)

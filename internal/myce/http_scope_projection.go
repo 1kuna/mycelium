@@ -67,10 +67,6 @@ func (q *Queue) scopedJobReceipt(ctx context.Context, id string) (*Job, error) {
 		ack := q.cancellation(j, q.s.Jobs[id] == nil)
 		out.Cancellation = &ack
 	}
-	if j.FanOut != nil && j.FanOut.Warm != nil {
-		// Clients recognize accepted outputs from an in-progress warm fan-out.
-		out.FanOut = &FanOutProgress{Warm: &WarmPieceProgress{}}
-	}
 	if cause := j.ExecutionCause; cause != nil && cause.Class == "command_exit" && cause.ExitCode != nil {
 		code := *cause.ExitCode
 		out.ExecutionCause = &RuntimeCause{Class: "command_exit", ExitCode: &code}

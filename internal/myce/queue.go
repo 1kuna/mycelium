@@ -198,7 +198,6 @@ type Queue struct {
 
 	// Built once on a read-only cancellation projection, never on the live queue.
 	cancellationMembersByParent map[string][]*Job
-	cancellationWarmByParent    map[string][]*Job // Warm dependents, in the same view.
 
 	requestLatencies                requestLatencies
 	requestHealth                   requestHealth
@@ -1105,7 +1104,6 @@ func (q *Queue) submitContext(ctx context.Context, s Spec, committed func()) (_ 
 	for _, ref := range files {
 		fileRefs[ref] = true
 	}
-	warmPiecesErr := validateWarmPieces(s)
 	unlockRequest := requestLock(ctx, classifiedQueueMutex{&q.mu, writerSubmission})
 	store, ready := q.files, q.sharedFilesReady()
 	catalog := q.environments
@@ -1148,7 +1146,7 @@ func (q *Queue) submitContext(ctx context.Context, s Spec, committed func()) (_ 
 	var frozenLock *EnvironmentLock
 	var sidecarRecipes map[string]map[string]EnvironmentRecipe
 	var recipeErr error
-	requiresStore := len(files) > 0 || s.OutputDelivery == asyncNAS || s.RetryPin != ""
+	requiresStore := len(files) > 0 || s.OutputDelivery == asyncNAS
 	var discovery *CommandDiscovery
 	var entryCoverage *EntryCoverage
 	var lockTargets []ExecutionTarget
@@ -1233,14 +1231,8 @@ func (q *Queue) submitContext(ctx context.Context, s Spec, committed func()) (_ 
 		if requiresStore && (!ready || !q.sharedFilesReady()) {
 			return sharedFileStoreUnready()
 		}
-		if s.RetryPin != "" && store == nil {
-			return fileHoldingsUnavailable()
-		}
 		if q.files != store || q.environmentRevision != environmentRevision {
 			return ErrStale
-		}
-		if warmPiecesErr != nil {
-			return rejectFieldRule("job_files_invalid", warmPiecesErr)
 		}
 		if err := q.defaultMemory(&s); err != nil {
 			return specRejection(err)
@@ -1257,9 +1249,6 @@ func (q *Queue) submitContext(ctx context.Context, s Spec, committed func()) (_ 
 		// Resolution must not hide forbidden overrides or bypass deadline rules.
 		submitted.Class = s.Class
 		q.maintainFileExpiry()
-		if err := q.validateRetryPinUse(submitted); err != nil {
-			return err
-		}
 		if err := q.validatePieceSource(submitted); err != nil {
 			if isResultExpired(err) {
 				return err
@@ -1272,14 +1261,6 @@ func (q *Queue) submitContext(ctx context.Context, s Spec, committed func()) (_ 
 		}
 		if err := validationErr; err != nil {
 			return specRejection(err)
-		}
-		if s.warmPieces() {
-			if store == nil {
-				return rejectFieldRule("job_files_invalid", errors.New("warm_pieces requires a queue file store"))
-			}
-			if s.Resumable && !q.fileCheckpoints {
-				return rejectFieldRule("job_files_invalid", errors.New("resumable warm_pieces requires file-store checkpoints"))
-			}
 		}
 		inputExpiries := q.checkpointInputExpiries(s)
 		for _, expiry := range inputExpiries {
@@ -1418,7 +1399,7 @@ func (q *Queue) submitContext(ctx context.Context, s Spec, committed func()) (_ 
 				j.StartWindow = s.StartBy.Sub(j.Queued)
 			}
 			// A dependent's window starts when its first input is ready.
-			if s.After == nil && !warmPieceDependencies(s) {
+			if s.After == nil {
 				initializeStartDeadline(j, j.Queued)
 			}
 		}
@@ -1464,9 +1445,6 @@ func (q *Queue) submitContext(ctx context.Context, s Spec, committed func()) (_ 
 		}
 		if s.FanOut != nil {
 			j.FanOut = &FanOutProgress{Results: map[string]PieceResult{}}
-			if s.warmPieces() {
-				j.FanOut.Warm = &WarmPieceProgress{}
-			}
 		}
 		if s.After != nil {
 			j.WaitingSince = time.Time{}
@@ -1491,11 +1469,6 @@ func (q *Queue) submitContext(ctx context.Context, s Spec, committed func()) (_ 
 			}
 		}
 		q.maintain()
-		if s.RetryPin != "" {
-			if err := q.transferRetryPin(j); err != nil {
-				return err
-			}
-		}
 		return q.withoutQueueMutex(queueWriteJournaled, &timing, true, func() error {
 			out = cloneJob(j)
 			return nil
@@ -1577,14 +1550,6 @@ func (q *Queue) requeue(j *Job, why string, chargeInfrastructure bool) {
 	}
 	// Read the stop cause while the attempt identity still names it.
 	maintenance := plannedMaintenanceStop(j)
-	if j.Spec.warmPieces() {
-		j.FanOut.Warm.Delivery, j.FanOut.Warm.IdleSince = nil, nil
-		// Once an interrupted delivery has been fenced, a returning copy
-		// can settle cleanup but cannot adopt the logical job again.
-		for i := range j.Copies {
-			j.Copies[i].Recoverable = false
-		}
-	}
 	j.PendingOutputRefs = nil
 	j.OutputAdmissionPending = j.Spec.OutputDelivery == asyncNAS
 	// Snapshot identity before requeue clears it, including loss without a result.
@@ -2003,7 +1968,6 @@ func (q *Queue) TickContext(requestContexts ...context.Context) error {
 		q.maintain()
 		q.maintainDeadEndWaits()
 		q.settleMaintenance()
-		q.expireRetryPins()
 		return nil
 	}, nil); err != nil {
 		return err
@@ -2059,7 +2023,7 @@ func (q *Queue) completeContext(ctx context.Context, r Result, worker *workerPub
 	}
 	// A quota failure remains terminal when a stop races it. Verify its opt-in
 	// diagnostics in either live state, with the same identity fences as outputs.
-	verify := err == nil && !(r.Success && wallTimeExpired(j, q.clock.Now())) && j.storedFileResults() && (!j.Spec.warmPieces() || !r.Success) && (j.State == "running" || j.State == "stopping" && (quotaFailure || plannedPriorityStop(j) || wallTimeStopped(j)) || wallTimeDiagnosticsAllowed(j, r)) && !cancelled(j) && (r.Success && !r.Interrupted || !r.Success && r.Diagnostics != nil && j.Spec.capturesFailure()) && !r.ReleaseOnly
+	verify := err == nil && !(r.Success && wallTimeExpired(j, q.clock.Now())) && j.storedFileResults() && (j.State == "running" || j.State == "stopping" && (quotaFailure || plannedPriorityStop(j) || wallTimeStopped(j)) || wallTimeDiagnosticsAllowed(j, r)) && !cancelled(j) && (r.Success && !r.Interrupted || !r.Success && r.Diagnostics != nil && j.Spec.capturesFailure()) && !r.ReleaseOnly
 	var finalPath string
 	verifyFinalGeneration := err == nil && !j.FileTransport && r.FinalCheckpointGeneration != nil
 	if err == nil && j != nil && (j.State == "running" || j.State == "stopping") && j.Spec.Resumable && !j.FileTransport && !r.ReleasePending && missingCheckpointFloor(j, r) == nil {
@@ -2387,9 +2351,6 @@ func (q *Queue) complete(r Result, filesVerified bool, checkFailure NativeCheckF
 	oomFailure := !r.Success && (r.OutOfMemory || ceilingFailure)
 	outcome.OutOfMemory = oomFailure
 	stageFailure := (j.Spec.Priority == "production" || plannedPriorityStop(j) || automaticExtensionCheck(j) != nil) && !r.Success && !r.Interrupted
-	// Main can observe a stopped warm boundary before the worker receives
-	// the stop directive. A clean exit then leaves the unsettled tail queued.
-	warmTail := j.Spec.warmPieces() && j.FanOut.Next < len(j.Spec.FanOut.Pieces)
 	poolPressure := j.Reason == memoryPressureCause || r.ExecutionCause != nil && r.ExecutionCause.Class == memoryPressureCause
 	// Bridge cleanup-to-inventory telemetry with the same absolute bound as
 	// pending cleanup. Completion and heartbeats cannot renew planning credit.
@@ -2432,7 +2393,7 @@ func (q *Queue) complete(r Result, filesVerified bool, checkFailure NativeCheckF
 	} else if !cancelled(j) && !oomFailure && !diskFailure && !wallFailure && automaticExtensionCheck(j) == nil && confirmedNativeIsolationRefusal(j, r) {
 		q.recordNativeIsolationRefusal(j, r)
 		q.requeue(j, "requeued after a host refused native isolation setup", false)
-	} else if cancelled(j) || j.State == "stopping" && (!r.Success || !plannedPriorityStop(j) || warmTail) && !oomFailure && !stageFailure && !diskFailure && !wallFailure && !wallTimeStopped(j) && !launchCapacityRefusal(r) && !poolPressure && !payloadDiskInterrupted(r) {
+	} else if cancelled(j) || j.State == "stopping" && (!r.Success || !plannedPriorityStop(j)) && !oomFailure && !stageFailure && !diskFailure && !wallFailure && !wallTimeStopped(j) && !launchCapacityRefusal(r) && !poolPressure && !payloadDiskInterrupted(r) {
 		if cancelled(j) {
 			q.finishCancellation(j)
 		} else {
@@ -2458,7 +2419,7 @@ func (q *Queue) complete(r Result, filesVerified bool, checkFailure NativeCheckF
 		if j.State == "queued" && j.Reason == memoryWaitReason {
 			admissionRequeueOutcome(&outcome)
 		}
-	} else if poolPressure && (!r.Success || warmTail) && !oomFailure {
+	} else if poolPressure && !r.Success && !oomFailure {
 		q.retryMemoryStop(j, learnedMemoryStop)
 	} else if !r.Success && !oomFailure && cancelledPreparation(r) {
 		// Started is an authorization fence, not proof main executed. A worker
@@ -2526,10 +2487,6 @@ func (q *Queue) complete(r Result, filesVerified bool, checkFailure NativeCheckF
 		q.requeue(j, cpuIsolationUnavailable+": "+rejectionMessages[cpuIsolationUnavailable], false)
 	} else if !r.Success && j.StartedAt == nil && j.ExecutionCause != nil && j.ExecutionCause.Operation == "launch" && j.ExecutionCause.Class == "resource_limit" {
 		q.requeue(j, "waiting for memory after prelaunch admission changed", false)
-	} else if r.Interrupted && !oomFailure && j.Spec.warmPieces() && warmSettleInterruption(j.ExecutionCause) {
-		// The worker kept the item unsettled after the queue could not accept
-		// it. Requeue the tail under the infrastructure retry budget.
-		q.retry(j, "requeued: "+j.ExecutionCause.String())
 	} else if r.Interrupted && !oomFailure && checkpointStorageInterruption(j.ExecutionCause) {
 		q.requeue(j, "requeued: storage infrastructure interrupted command: "+j.ExecutionCause.String(), false)
 	} else if reason := r.ownerStopReason(); reason != "" && j.State == "running" &&
@@ -2561,10 +2518,7 @@ func (q *Queue) complete(r Result, filesVerified bool, checkFailure NativeCheckF
 		}
 		q.retry(j, reason)
 	} else if r.Success {
-		state := "succeeded"
-		if j.Spec.warmPieces() {
-			state, j.Reason = warmFinalState(j)
-		} else if j.storedFileResults() {
+		if j.storedFileResults() {
 			if !filesVerified {
 				return ErrStale
 			}
@@ -2580,15 +2534,13 @@ func (q *Queue) complete(r Result, filesVerified bool, checkFailure NativeCheckF
 		if strings.HasPrefix(j.Reason, "finalization pending:") {
 			j.Reason = ""
 		}
-		if state == "succeeded" {
-			q.recordHostRun(j, q.clock.Now(), false)
-			q.recordAttemptLearning(j, r)
-			q.recordEntryCoverageSuccess(j, r.Machine)
-			if m := q.s.Machines[r.Machine]; j.Spec.ExtensionCheck != nil && !r.Interrupted && j.ReleaseConfirmed && m != nil && m.Session == r.Session {
-				q.clearNativeIsolationRefusals(hostID(m), j)
-			}
+		q.recordHostRun(j, q.clock.Now(), false)
+		q.recordAttemptLearning(j, r)
+		q.recordEntryCoverageSuccess(j, r.Machine)
+		if m := q.s.Machines[r.Machine]; j.Spec.ExtensionCheck != nil && !r.Interrupted && j.ReleaseConfirmed && m != nil && m.Session == r.Session {
+			q.clearNativeIsolationRefusals(hostID(m), j)
 		}
-		j.State = state
+		j.State = "succeeded"
 	} else if q.entryCoverageFailure(j, r) {
 		// A coverage finding requeued the job onto another machine type, or
 		// failed it with the finding when no proven type remains.
@@ -2605,7 +2557,7 @@ func (q *Queue) complete(r Result, filesVerified bool, checkFailure NativeCheckF
 	}
 	q.recordAttemptOutcome(j, outcome)
 	q.recordStorageRetry(j, outcome)
-	if filesVerified && j.State == "succeeded" && j.ReleaseConfirmed && !j.Spec.warmPieces() {
+	if filesVerified && j.State == "succeeded" && j.ReleaseConfirmed {
 		q.maintainGate(false)
 	} else {
 		q.maintain()
@@ -3204,13 +3156,7 @@ func (q *Queue) renewRecoveryStartWindow(j *Job) {
 	// Planned leave keeps its original deadline; queue maintenance stops retain
 	// the recovery window for already-started attempts.
 	recovering := j.State == "running" || j.State == "stopping" && plannedStop(j)
-	if j.Spec.Priority == "production" && recovering && j.StartedAt != nil && j.Spec.StartBy != nil && warmPieceDependencies(j.Spec) && !absoluteStartBy(j) {
-		// A warm dependent's window starts again at its first ready key.
-		if j.StartWindow == 0 {
-			j.StartWindow = j.Spec.StartBy.Sub(j.Queued)
-		}
-		j.Spec.StartBy, j.StartCapacityBudget = nil, nil
-	} else if j.Spec.Priority == "production" && recovering && j.StartedAt != nil && j.Spec.StartBy != nil {
+	if j.Spec.Priority == "production" && recovering && j.StartedAt != nil && j.Spec.StartBy != nil {
 		// A started interruption gets the original first-start window, even
 		// when its length came from an explicit first-start cutoff. Waiting
 		// alone never renews an absolute cutoff.
@@ -3327,13 +3273,11 @@ func (q *Queue) reconcileAttemptReport(m *Machine, report *AttemptReport, progre
 	if report.Started && j.State == "running" && !j.ReleaseConfirmed {
 		j.PreemptionPlacement = nil
 	}
-	if report.Started && !j.Spec.warmPieces() && j.Spec.StartBy == nil && j.StartedAt == nil && j.State == "running" && q.startPlacementPolicyAllowed(j) {
+	if report.Started && j.Spec.StartBy == nil && j.StartedAt == nil && j.State == "running" && q.startPlacementPolicyAllowed(j) {
 		q.markStarted(j)
 	}
-	if !j.Spec.warmPieces() {
-		j.Progress = report.Progress
-		noteCheckpointTarget(j, allocationMachine(m, j.AllocatedDevices), j.Attempt, report.Progress)
-	}
+	j.Progress = report.Progress
+	noteCheckpointTarget(j, allocationMachine(m, j.AllocatedDevices), j.Attempt, report.Progress)
 	oldApp := j.ApplicationProgress
 	q.retainApplicationProgress(j, report, m)
 	q.retainLiveness(j, report)
@@ -3493,11 +3437,8 @@ func (q *Queue) assign(j *Job, m *Machine, scans ...*placementScan) Job {
 	// Starts plus admission requeues is the issued-attempt high-water mark, so
 	// an uncounted refusal or a recovered older copy never reissues a number.
 	j.Attempt = max(j.Starts+j.AdmissionRequeues, j.Attempt) + 1
-	if j.Spec.warmPieces() {
-		j.FanOut.Warm.Delivery, j.FanOut.Warm.IdleSince = nil, nil
-	}
 	j.Starts = j.Attempt - j.AdmissionRequeues
-	if j.storedFileResults() && !j.Spec.warmPieces() {
+	if j.storedFileResults() {
 		j.OutputRefs = nil
 		j.PendingOutputRefs = nil
 	}

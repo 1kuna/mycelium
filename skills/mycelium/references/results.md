@@ -38,26 +38,3 @@ myce file release plan --project P JOB_ID... > release-plan.json
 # review, then apply: irreversible
 myce file release apply --accept-expiry release-plan.json
 ```
-
-## Hold files for a retry
-
-If `queue_capabilities` lists `retry_file_pins`, pin the exact files a retry
-needs before they expire:
-
-```json
-{
-  "project": "example",
-  "key": "retry-batch-17",
-  "expires_at": "2026-11-30T00:00:00Z",
-  "sources": {
-    "FULL_SOURCE_JOB_ID": [
-      {"sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", "size_bytes": 123}
-    ]
-  }
-}
-```
-
-`myce file pin create REQUEST.json` returns an `id`; put it in the retry spec's
-`retry_pin` field and bind the files with `after:` or `files:`. `expires_at`
-is at most 72 hours ahead. `myce file pin status|release --project P PIN_ID`
-inspects or gives up a pin.

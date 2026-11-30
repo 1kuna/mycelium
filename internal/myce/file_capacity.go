@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"time"
 
@@ -26,7 +25,6 @@ type FileStoreStatus struct {
 	ProductionReserveBytes           uint64                  `json:"production_reserve_bytes"`
 	ReservedOutputBytes              uint64                  `json:"reserved_output_bytes,omitempty"`
 	Projects                         []ProjectFileStoreUsage `json:"projects,omitempty"`
-	RetryPins                        []FileRetryPinStatus    `json:"retry_pins,omitempty"`
 	Store                            string                  `json:"store"`
 	UsedBytes                        uint64                  `json:"used_bytes"`
 	FreeBytes                        uint64                  `json:"free_bytes"`
@@ -267,7 +265,6 @@ type fileStoreObservation struct {
 	claims                    map[string][]FileInputClaim
 	age                       filePublicationAge
 	projects                  projectFileFacts
-	retryPins                 []FileRetryPinStatus
 	outputs                   []statusOutputReservation
 }
 
@@ -300,15 +297,11 @@ func (q *Queue) captureFileStoreStatus() fileStoreObservation {
 		}
 		outputs = append(outputs, statusOutputReservation{j.Spec.Disk.OutputBytes, maps.Clone(j.PendingOutputRefs)})
 	}
-	var retryPins []FileRetryPinStatus
 	now := q.clock.Now()
-	q.visitActiveRetryPins(now, func(pin *fileRetryPinRecord) {
-		retryPins = append(retryPins, pin.FileRetryPinStatus)
-	})
 	return fileStoreObservation{
 		store: q.files, expired: expired, keep: keep, referenced: referenced,
 		markers: q.jobUploadMarkers(), outputMarkers: maps.Clone(q.s.AttemptOutputUploads), bundles: maps.Clone(q.s.BundleUploads),
-		claims: q.unsettledInputClaims(), age: q.filePublicationAge(now), projects: projects, outputs: outputs, retryPins: retryPins,
+		claims: q.unsettledInputClaims(), age: q.filePublicationAge(now), projects: projects, outputs: outputs,
 	}
 }
 
@@ -325,8 +318,6 @@ func (v fileStoreObservation) status(ctx context.Context) *FileStoreStatus {
 	defer store.lifecycle.RUnlock()
 	status, payloads, err := store.capacity(ctx)
 	status.Projects = v.projects.usage(now)
-	slices.SortFunc(v.retryPins, func(a, b FileRetryPinStatus) int { return strings.Compare(a.ID, b.ID) })
-	status.RetryPins = v.retryPins
 	status.Collection = store.collectionStatus()
 	if err != nil {
 		status.Error = "file store capacity unavailable"

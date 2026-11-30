@@ -129,7 +129,6 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 		owners, err := a.Queue.checkpointOwners(r.Context())
 		respond(w, owners, err)
 	})
-	a.registerFileRetryPins(mux)
 	a.registerAttemptFiles(mux)
 	mux.HandleFunc("POST /api/extensions", func(w http.ResponseWriter, r *http.Request) {
 		var e Extension
@@ -579,14 +578,6 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 		}
 		allowed, err := a.Queue.authorizeYieldStop(r.Context(), c)
 		respondOperation(w, map[string]bool{"allowed": allowed}, err, "worker_yield_invalid")
-	})
-	mux.HandleFunc("POST /api/workers/warm-piece", func(w http.ResponseWriter, r *http.Request) {
-		var request warmPieceRequest
-		if !decode(w, r, &request) {
-			return
-		}
-		reply, err := a.Queue.warmPiece(r.Context(), request)
-		respondOperation(w, reply, err, "worker_complete_invalid")
 	})
 	mux.HandleFunc("POST /api/workers/complete", func(w http.ResponseWriter, r *http.Request) {
 		var c Result

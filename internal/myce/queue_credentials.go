@@ -44,7 +44,6 @@ const (
 	queueRead queueCapability = 1 << iota
 	queueControl
 	queueSubmit // Former wire bit. Issuance and route selection never grant it.
-	queueFileCustody
 )
 
 type QueueCredentialRequest struct {
@@ -128,7 +127,7 @@ func (s *scopedCredentialStore) publish(id string, digest [sha256.Size]byte, cre
 }
 
 func (q *Queue) issueScopedCredential(ctx context.Context, request QueueCredentialRequest) (QueueCredentialIssue, error) {
-	invalid := &HTTPError{Status: http.StatusBadRequest, Code: "credential_scope_invalid", Message: "a project and one or more of read, control, file-custody are required"}
+	invalid := &HTTPError{Status: http.StatusBadRequest, Code: "credential_scope_invalid", Message: "a project and one or more of read, control are required"}
 	if !validFileProject(request.Project) || validateProjectIdentifier(request.Project) != nil {
 		return QueueCredentialIssue{}, invalid
 	}
@@ -139,8 +138,6 @@ func (q *Queue) issueScopedCredential(ctx context.Context, request QueueCredenti
 			grants |= queueRead
 		case "control":
 			grants |= queueControl
-		case "file-custody":
-			grants |= queueFileCustody
 		default:
 			return QueueCredentialIssue{}, invalid
 		}

@@ -124,7 +124,7 @@ entries:
 `preemptible`, `isolation`, `reason`, `wall_time`, `give_up_at`,
 `expected_minutes`, `start_by`, `start_window`, `disk`, `size_hint`,
 `allowed_machines`, `excluded_machines`, `requirement_reasons`, `portable`,
-`require_target`, `output_delivery`, `quality_tolerance`, `logs`,
+`require_target`, `output_delivery`, `logs`,
 `keep_on_failure` and `diagnostics`; [jobs](jobs.md#advanced-settings) gives
 each default. GPU work never runs on a CPU target unless `allow_cpu_fallback`
 is true. For one release an entry may still set these at the top level; `myce`

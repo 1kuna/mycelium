@@ -95,9 +95,6 @@ func (q *Queue) ResolveContext(ctx context.Context, req ResolveRequest) (Resolve
 	if err := s.Validate(); err != nil {
 		return ResolveReport{}, specRejection(err)
 	}
-	if err := view.validateRetryPinUse(s); err != nil {
-		return ResolveReport{}, err
-	}
 	if err := view.validatePieceSource(s); err != nil {
 		if isResultExpired(err) {
 			return ResolveReport{}, err
@@ -262,7 +259,7 @@ func (q *Queue) resolvePieceDependency(j *Job, observedAt time.Time) *Hold {
 	case p.State != "succeeded" && cancelled(p):
 		reason = "upstream producer was cancelled"
 	default:
-		if b := q.bindRetryPieceDependency(p, a, j.Spec); b != nil {
+		if b := bindPieceDependency(p, a); b != nil {
 			b.ReadyAt = &observedAt
 			j.Dependency = b
 			return nil
