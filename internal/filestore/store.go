@@ -21,6 +21,7 @@ type Ref struct {
 }
 
 var ErrIntegrity = errors.New("file does not match its SHA-256 and size")
+var errNotRegular = errors.New("file must be regular")
 
 func (r Ref) Validate() error {
 	hash, err := hex.DecodeString(r.SHA256)
@@ -50,7 +51,7 @@ func OpenRegular(root *os.Root, name string) (*os.File, error) {
 		return nil, err
 	}
 	if !st.Mode().IsRegular() {
-		return nil, errors.New("file must be regular")
+		return nil, errNotRegular
 	}
 	f, err := root.OpenFile(name, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
@@ -174,17 +175,84 @@ func (s Store) Import(ctx context.Context, ref Ref, src *os.File, reserve func()
 	return OpenRegular(root, ref.SHA256)
 }
 
+// Materialize copies a cached blob into a private destination while verifying
+// the bytes that reach it. A miss or corrupt source leaves dest uncreated.
+func (s Store) Materialize(ctx context.Context, ref Ref, dest string, observe func(io.Reader) io.Reader) (bool, error) {
+	if err := ref.Validate(); err != nil {
+		return false, err
+	}
+	root, err := os.OpenRoot(s.Dir)
+	if err != nil {
+		return false, err
+	}
+	defer root.Close()
+	source, err := OpenRegular(root, ref.SHA256)
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, errNotRegular) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	defer source.Close()
+	info, err := source.Stat()
+	if err != nil {
+		return false, err
+	}
+	if info.Size() != ref.SizeBytes {
+		return false, nil
+	}
+	parent := filepath.Dir(dest)
+	if err := os.MkdirAll(parent, 0700); err != nil {
+		return false, err
+	}
+	target, err := os.OpenRoot(parent)
+	if err != nil {
+		return false, err
+	}
+	defer target.Close()
+	var input io.Reader = source
+	if observe != nil {
+		input = observe(source)
+	}
+	name, err := stage(ctx, target, ref, input)
+	if errors.Is(err, ErrIntegrity) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	defer target.Remove(name)
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if err := target.Link(name, filepath.Base(dest)); err != nil {
+		return false, err
+	}
+	if err := target.Remove(name); err != nil {
+		return false, err
+	}
+	return true, syncDirectory(target)
+}
+
 // Verify before renaming so a bad write leaves any existing blob intact.
 func put(ctx context.Context, root *os.Root, ref Ref, src io.Reader) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	name := ".blob-" + rand.Text()
-	tmp, err := root.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	name, err := stage(ctx, root, ref, src)
 	if err != nil {
 		return err
 	}
 	defer root.Remove(name)
+	return publish(ctx, root, name, ref)
+}
+
+func stage(ctx context.Context, root *os.Root, ref Ref, src io.Reader) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	name := ".blob-" + rand.Text()
+	tmp, err := root.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		return "", err
+	}
 	actual, err := Copy(ctx, tmp, src, ref.SizeBytes)
 	if err == nil && actual != ref {
 		err = ErrIntegrity
@@ -193,9 +261,9 @@ func put(ctx context.Context, root *os.Root, ref Ref, src io.Reader) error {
 		err = tmp.Sync()
 	}
 	if err = errors.Join(err, tmp.Close()); err != nil {
-		return err
+		return "", errors.Join(err, root.Remove(name))
 	}
-	return publish(ctx, root, name, ref)
+	return name, nil
 }
 
 func publish(ctx context.Context, root *os.Root, name string, ref Ref) error {
@@ -205,6 +273,10 @@ func publish(ctx context.Context, root *os.Root, name string, ref Ref) error {
 	if err := root.Rename(name, ref.SHA256); err != nil {
 		return err
 	}
+	return syncDirectory(root)
+}
+
+func syncDirectory(root *os.Root) error {
 	dir, err := root.Open(".")
 	if err != nil {
 		return err

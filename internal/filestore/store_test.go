@@ -57,6 +57,19 @@ func TestPublishVerifiedBlob(t *testing.T) {
 	if err != nil || len(entries) != 1 || entries[0].Name() != ref.SHA256 {
 		t.Fatal("publication left staging files:", entries, err)
 	}
+	dest := filepath.Join(t.TempDir(), "private")
+	if placed, err := store.Materialize(t.Context(), ref, dest, nil); err != nil || !placed {
+		t.Fatal("materialize verified blob:", placed, err)
+	}
+	if err := os.WriteFile(dest, []byte("private edit"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Materialize(t.Context(), ref, dest, nil); !errors.Is(err, os.ErrExist) {
+		t.Fatal("materialization overwrote a private destination:", err)
+	}
+	if data, err := os.ReadFile(dest); err != nil || string(data) != "private edit" {
+		t.Fatalf("private destination changed: %q (%v)", data, err)
+	}
 	if err := os.WriteFile(filepath.Join(store.Dir, ref.SHA256), bytes.Repeat([]byte{'x'}, len(payload)), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -65,6 +78,13 @@ func TestPublishVerifiedBlob(t *testing.T) {
 			f.Close()
 		}
 		t.Fatal("corrupted blob open:", err)
+	}
+	invalid := filepath.Join(t.TempDir(), "corrupt")
+	if placed, err := store.Materialize(t.Context(), ref, invalid, nil); err != nil || placed {
+		t.Fatal("materialize corrupt blob:", placed, err)
+	}
+	if _, err := os.Stat(invalid); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("corrupt blob left a materialized file:", err)
 	}
 }
 
