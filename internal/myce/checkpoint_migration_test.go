@@ -92,7 +92,11 @@ else:
 				}
 				return false
 			})
-			if err := client.Call(ctx, http.MethodPost, path+"/pause", PauseJobRequest{Reason: "migration fixture"}, nil); err != nil {
+			var running Job
+			if err := client.Call(ctx, http.MethodGet, path, nil, &running); err != nil {
+				t.Fatal(err)
+			}
+			if err := client.Call(ctx, http.MethodPost, path+"/pause", yieldRequest(&running), nil); err != nil {
 				t.Fatal(err)
 			}
 			var paused Job
