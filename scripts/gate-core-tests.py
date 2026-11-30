@@ -78,10 +78,6 @@ def main(binary, memory_cgroup=None):
         passed = set()
         if memory:
             env["MYCE_TEST_MEMORY_CGROUP"] = memory_cgroup
-            # Restore the test process's baseline before it launches the two
-            # OOM tiers. The gate inherits Mycelium's demoted score of 1000.
-            cmd = ["sh", "-ec", 'printf "0\\n" > /proc/self/oom_score_adj; exec "$@"',
-                   "gate-memory-tests", *cmd]
         with subprocess.Popen(cmd, cwd=package_dir, env=env, stdout=subprocess.PIPE,
                               stderr=subprocess.STDOUT) as child:
             for line in child.stdout:

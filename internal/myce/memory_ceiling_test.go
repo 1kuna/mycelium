@@ -841,6 +841,29 @@ func TestMemoryCeilingLinuxIntegration(t *testing.T) {
 		t.Fatalf("real kernel OOM evidence: %v", err)
 	}
 	t.Run("joint victim order", func(t *testing.T) {
+		productionScore := attemptOOMScore(Job{PriorityPolicy: PriorityMatch{Tier: "production", Index: 0}})
+		// The fleet gate is itself a demoted attempt. Restore enough range
+		// for this fixture to distinguish the production and lower tiers.
+		// A systemd user manager may impose a privileged minimum above zero.
+		const oomAdjust = "/proc/self/oom_score_adj"
+		baseline, err := os.ReadFile(oomAdjust)
+		if err != nil {
+			t.Fatal(err)
+		}
+		score, err := strconv.Atoi(strings.TrimSpace(string(baseline)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if score > productionScore {
+			if err := os.WriteFile(oomAdjust, []byte(strconv.Itoa(productionScore)), 0); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if err := os.WriteFile(oomAdjust, baseline, 0); err != nil {
+					t.Error(err)
+				}
+			})
+		}
 		joint, err := c.create("joint-integration-"+ID(), 256<<20, 0)
 		if err != nil {
 			t.Fatal(err)
@@ -893,7 +916,7 @@ func TestMemoryCeilingLinuxIntegration(t *testing.T) {
 		}
 		// A loaded model can be promoted without being restarted. Verify that
 		// the unprivileged owner can restore the production bias.
-		if err := protected.updateOOMScore(attemptOOMScore(Job{PriorityPolicy: PriorityMatch{Tier: "production", Index: 0}})); err != nil {
+		if err := protected.updateOOMScore(productionScore); err != nil {
 			t.Fatal(err)
 		}
 		lower, _, _, victim := start("experiment", attemptOOMScore(Job{PriorityPolicy: PriorityMatch{Tier: "experiment", Index: 2}}))
