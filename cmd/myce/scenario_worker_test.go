@@ -1,0 +1,190 @@
+package main
+
+import (
+	"context"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"mycelium/internal/scenario"
+)
+
+func TestScenarioWorker(t *testing.T) {
+	if os.Getenv("TEST_MYCE_WORKER_SCENARIO") == "1" {
+		runWorkerScenario(t)
+		return
+	}
+	helper, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	python, err := exec.LookPath("python3")
+	if err != nil {
+		t.Fatal(err)
+	}
+	module, err := filepath.Abs("../../clients/python/src")
+	if err != nil {
+		t.Fatal(err)
+	}
+	binary := devTestBinary(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, binary, "dev", "--", helper, "-test.run=^TestScenarioWorker$")
+	root := t.TempDir()
+	cmd.Dir = root
+	cmd.Env = []string{
+		"HOME=" + root, "TMPDIR=" + root, "PATH=/usr/bin:/bin",
+		"TEST_MYCE_WORKER_SCENARIO=1", "TEST_MYCE_SCENARIO_PYTHON=" + python,
+		"TEST_MYCE_SCENARIO_MODULE=" + module, "TEST_MYCE_SCENARIO_BINARY=" + binary,
+	}
+	cmd.WaitDelay = 5 * time.Second
+	cmd.Cancel = func() error { return cmd.Process.Signal(os.Interrupt) }
+	if data, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("dev worker scenario: %v\n%s", err, data)
+	}
+}
+
+func runWorkerScenario(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+	defer cancel()
+	client := scenario.Client{URL: os.Getenv("MYCE_QUEUE"), Token: os.Getenv("MYCE_TOKEN")}
+	root := t.TempDir()
+	input, err := client.PutInput(ctx, []byte("fixture"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec := scenario.Spec{
+		Name: "moving-command", Project: "scenarios",
+		Advanced: &scenario.Advanced{Resumable: true, CheckpointPolicy: "local_files"},
+		Files:    scenario.FileManifest{"source.txt": input}, Outputs: map[string]string{"result.txt": "results"},
+	}
+	spec.Run.Env = map[string]string{"PYTHONPATH": os.Getenv("TEST_MYCE_SCENARIO_MODULE"), "PYTHONDONTWRITEBYTECODE": "1"}
+	spec.Run.Command = []string{os.Getenv("TEST_MYCE_SCENARIO_PYTHON"), "-c", `
+import os
+import time
+from pathlib import Path
+from mycelium import Checkpoint, StopSignal
+
+assert "MYCE_TOKEN" not in os.environ
+assert Path("source.txt").read_text() == "fixture"
+checkpoint = Checkpoint()
+if int(os.environ["MYCE_ATTEMPT"]) > 1:
+    assert checkpoint.load(0) == 8
+    Path("result.txt").write_text("resumed:8")
+else:
+    with StopSignal() as stop:
+        checkpoint.save(7)
+        print("ready-for-move", flush=True)
+        while not stop.requested:
+            time.sleep(.02)
+        checkpoint.save(8)
+`}
+	receipt, err := client.Submit(ctx, spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var first *scenario.Job
+	for {
+		first, err = client.GetJobForStatus(ctx, receipt.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var logs []struct {
+			Text string `json:"text"`
+		}
+		if err = client.Call(ctx, http.MethodGet, "/api/jobs/"+receipt.ID+"/logs", nil, &logs); err != nil {
+			t.Fatal(err)
+		}
+		ready := false
+		for _, line := range logs {
+			ready = ready || strings.Contains(line.Text, "ready-for-move")
+		}
+		if ready && first.StartedAt != nil && first.State == "running" {
+			break
+		}
+		if first.State == "failed" || first.State == "cancelled" {
+			t.Fatalf("command stopped before saving: %s", first.State)
+		}
+		if err = waitPause(ctx, 50*time.Millisecond); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err = client.Call(ctx, http.MethodPost, "/api/workers/"+first.Machine+"/leave", map[string]bool{"now": false}, nil); err != nil {
+		t.Fatal(err)
+	}
+	var revision uint64
+	for {
+		reply, err := client.WaitBatch(ctx, []string{receipt.ID}, map[string]uint64{receipt.ID: revision}, 5)
+		if err != nil || len(reply.Jobs) != 1 {
+			t.Fatal("wait did not return the job", err)
+		}
+		state := reply.Jobs[0]
+		if state.State == "succeeded" {
+			break
+		}
+		if state.State == "failed" || state.State == "cancelled" {
+			t.Fatalf("moved command ended in %s", state.State)
+		}
+		revision = state.Revision
+	}
+	var finished scenario.Job
+	if err = client.Call(ctx, http.MethodGet, "/api/jobs/"+receipt.ID, nil, &finished); err != nil {
+		t.Fatal(err)
+	}
+	if finished.State != "succeeded" || finished.Machine == first.Machine || finished.Attempt != first.Attempt+1 {
+		t.Fatalf("expected the same job to finish on a peer, got %s attempt %d on %s", finished.State, finished.Attempt, finished.Machine)
+	}
+	released := false
+	for _, copy := range finished.Copies {
+		if copy.Attempt == first.Attempt && copy.Machine == first.Machine {
+			released = copy.ReleaseConfirmed
+		}
+	}
+	if !released {
+		t.Fatal("former worker did not confirm the stopped attempt's release")
+	}
+	result := func(endpoint, dest string) ([]byte, error) {
+		cmd := exec.CommandContext(ctx, os.Getenv("TEST_MYCE_SCENARIO_BINARY"), "result", "--out", dest, finished.ID)
+		cmd.Dir = root
+		cmd.Env = []string{"HOME=" + root, "PATH=/usr/bin:/bin", "MYCE_QUEUE=" + endpoint, "MYCE_TOKEN=" + client.Token}
+		return cmd.CombinedOutput()
+	}
+	accepted := filepath.Join(root, "accepted")
+	if data, err := result(client.URL, accepted); err != nil {
+		t.Fatalf("myce result: %v\n%s", err, data)
+	}
+	if data, err := os.ReadFile(filepath.Join(accepted, "result.txt")); err != nil || string(data) != "resumed:8" {
+		t.Fatalf("peer result = %q (%v)", data, err)
+	}
+
+	upstream, err := url.Parse(client.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxy := httputil.NewSingleHostReverseProxy(upstream)
+	proxy.ModifyResponse = func(res *http.Response) error {
+		if res.Request.Method == http.MethodGet && res.StatusCode == http.StatusOK &&
+			strings.HasPrefix(res.Request.URL.Path, "/api/files/blobs/") {
+			res.Body.Close()
+			res.Body = io.NopCloser(strings.NewReader("resumed:9"))
+		}
+		return nil
+	}
+	corrupt := httptest.NewServer(proxy)
+	defer corrupt.Close()
+	rejected := filepath.Join(root, "rejected")
+	if _, err = result(corrupt.URL, rejected); err == nil {
+		t.Fatal("client accepted a different digest at the same length")
+	}
+	if _, err = os.Stat(filepath.Join(rejected, "result.txt")); !os.IsNotExist(err) {
+		t.Fatal("client installed a corrupt result", err)
+	}
+}

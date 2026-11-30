@@ -1,20 +1,73 @@
-package myce
+package scenario
 
 import (
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
-	"strings"
+	"sync"
 	"testing"
 	"time"
 )
+
+// Backend exposes the runtime's test seam. Close owns only fixture teardown.
+type Backend struct {
+	Handler http.Handler
+	Tick    func() error
+	Close   func() error
+}
+
+type Clock struct {
+	mu  sync.RWMutex
+	now time.Time
+}
+
+func (c *Clock) Now() time.Time {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.now
+}
+func (c *Clock) Advance(d time.Duration) {
+	c.mu.Lock()
+	c.now = c.now.Add(d)
+	c.mu.Unlock()
+}
+
+type Open func(root string, clock *Clock) (Backend, error)
+type suite struct{ open Open }
+
+// Run checks the same consumer and worker HTTP journeys against any backend.
+func Run(t *testing.T, open Open) {
+	s := suite{open: open}
+	for _, method := range []struct {
+		name string
+		run  func(*testing.T)
+	}{
+		{"Submit", s.submit}, {"RunAnywhere", s.runAnywhere}, {"Wait", s.wait},
+		{"Results", s.results}, {"Cancel", s.cancel}, {"Leave", s.leave},
+		{"Production", s.production}, {"SaveAndMove", s.saveAndMove},
+		{"Pipeline", s.pipeline}, {"Restart", s.restart},
+		{"Placement", s.placement}, {"Waits", s.waits}, {"Memory", s.memory},
+	} {
+		t.Run(method.name, method.run)
+	}
+}
+
+const (
+	localFilesProtocol    = "checkpoint-local-files-v1"
+	saveAndExitCapability = "checkpoint_save_and_exit_v1"
+	keyedAttemptProtocol  = "keyed-attempt-v1"
+	workerSleepPath       = "/api/workers/sleep"
+	generationMarker      = "generation.json"
+	generationAccepted    = "accepted"
+)
+
+func generationDirectory(n int64) string { return "generation-" + strconv.FormatInt(n, 10) }
 
 // scenarioFleet drives the consumer API and the current worker wire protocol.
 // A worker double reports custody and uploads bytes; scheduling, wait, file
@@ -26,6 +79,7 @@ type scenarioFleet struct {
 	workers map[fleetRole]Machine
 	advance func(time.Duration)
 	restart func()
+	now     func() time.Time
 }
 
 type fleetRole string
@@ -38,24 +92,22 @@ const (
 	peerGPU    fleetRole = "peer-accelerator"
 )
 
-func newScenarioFleet(t *testing.T, roles ...fleetRole) *scenarioFleet {
+func (suite suite) newScenarioFleet(t *testing.T, roles ...fleetRole) *scenarioFleet {
 	t.Helper()
 	root := t.TempDir()
-	clock := &fakeClock{now: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
-	open := func() (*Queue, *httptest.Server) {
+	clock := &Clock{now: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
+	open := func() (Backend, *httptest.Server) {
 		t.Helper()
-		queue, err := Open(filepath.Join(root, "state", "queue.db"), filepath.Join(root, "checkpoints"), clock,
-			WithCheckpointAvailability(func() bool { return true }),
-			WithFileStore(filepath.Join(root, "files"), 1<<30, true))
+		backend, err := suite.open(root, clock)
 		if err != nil {
 			t.Fatal(err)
 		}
-		return queue, httptest.NewServer(API{Queue: queue, Token: "scenario"}.Handler())
+		return backend, httptest.NewServer(backend.Handler)
 	}
-	queue, server := open()
+	backend, server := open()
 	closeQueue := func() {
 		server.Close()
-		if err := queue.Close(); err != nil {
+		if err := backend.Close(); err != nil {
 			t.Error(err)
 		}
 	}
@@ -64,19 +116,19 @@ func newScenarioFleet(t *testing.T, roles ...fleetRole) *scenarioFleet {
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	t.Cleanup(cancel)
 	f := &scenarioFleet{
-		t: t, ctx: ctx, client: Client{URL: server.URL, HTTP: server.Client(), Token: "scenario", Clock: clock},
-		workers: make(map[fleetRole]Machine),
+		t: t, ctx: ctx, client: Client{URL: server.URL, HTTP: server.Client(), Token: Token},
+		workers: make(map[fleetRole]Machine), now: clock.Now,
 		advance: func(d time.Duration) {
 			t.Helper()
 			clock.Advance(d)
-			if err := queue.Tick(); err != nil {
+			if err := backend.Tick(); err != nil {
 				t.Fatal(err)
 			}
 		},
 	}
 	f.restart = func() {
 		closeQueue()
-		queue, server = open()
+		backend, server = open()
 		f.client.URL, f.client.HTTP = server.URL, server.Client()
 	}
 	for _, role := range roles {
@@ -150,14 +202,14 @@ func (f *scenarioFleet) submit(spec Spec) *Job {
 func (f *scenarioFleet) requestSubmit(spec Spec) (*Job, error) {
 	f.t.Helper()
 	// An inline run ships its source as an input blob.
-	spec.Files = FileManifest{"source.txt": f.uploadWith(f.client.UploadJobInput, "source\n")}
+	spec.Files = FileManifest{"source.txt": f.put("source\n", "job-input")}
 	return f.client.Submit(f.ctx, spec)
 }
 
 func (f *scenarioFleet) check(role fleetRole, active ...*Job) Reply {
 	f.t.Helper()
 	m := f.workers[role]
-	c := Checkin{Machine: m, period: time.Second, AttemptProtocol: keyedAttemptProtocol}
+	c := Checkin{Machine: m, AttemptProtocol: keyedAttemptProtocol}
 	for _, j := range active {
 		c.Attempts = append(c.Attempts, AttemptReport{
 			Execution: Execution{ID: j.ID, Attempt: j.Attempt}, Session: m.Session, Started: true,
@@ -171,9 +223,6 @@ func (f *scenarioFleet) check(role fleetRole, active ...*Job) Reply {
 func (f *scenarioFleet) noOffer(role fleetRole, active ...*Job) Reply {
 	f.t.Helper()
 	reply := f.check(role, active...)
-	if reply.Job != nil {
-		f.t.Fatalf("%s received an unexpected assignment for %s", role, reply.Job.ID)
-	}
 	for _, directive := range reply.Attempts {
 		if directive.Job != nil && !slices.ContainsFunc(active, func(j *Job) bool { return j.ID == directive.ID }) {
 			f.t.Fatalf("%s received an unexpected assignment for %s", role, directive.ID)
@@ -190,7 +239,7 @@ func (f *scenarioFleet) start(role fleetRole, id string) *Job {
 func (f *scenarioFleet) offer(role fleetRole, id string) *Job {
 	f.t.Helper()
 	reply := f.check(role)
-	j := reply.Job
+	var j *Job
 	for _, directive := range reply.Attempts {
 		if directive.Job != nil && (id == "" || directive.ID == id) {
 			j = directive.Job
@@ -215,20 +264,13 @@ func scenarioResult(j *Job) Result {
 
 func (f *scenarioFleet) upload(data string) FileRef {
 	f.t.Helper()
-	return f.uploadWith(f.client.UploadFile, data)
+	return f.put(data, "")
 }
 
-func (f *scenarioFleet) uploadWith(send func(context.Context, string, FileRef) error, data string) FileRef {
+func (f *scenarioFleet) put(data, purpose string) FileRef {
 	f.t.Helper()
-	path := filepath.Join(f.t.TempDir(), "payload")
-	if err := os.WriteFile(path, []byte(data), 0600); err != nil {
-		f.t.Fatal(err)
-	}
-	ref, err := IdentifyFile(path)
+	ref, err := f.client.upload(f.ctx, []byte(data), purpose)
 	if err != nil {
-		f.t.Fatal(err)
-	}
-	if err = send(f.ctx, path, ref); err != nil {
 		f.t.Fatal(err)
 	}
 	return ref
@@ -369,20 +411,35 @@ func (f *scenarioFleet) resume(role fleetRole, id string, generation int64, want
 
 func (f *scenarioFleet) expectCancelledWait(id string) {
 	f.t.Helper()
+	revision := f.waitStates(id)[0].Revision
+	entered := make(chan struct{})
+	watcher := f.client
+	transport := watcher.HTTP.Transport
+	watcher.HTTP = &http.Client{Transport: scenarioTransport(func(req *http.Request) (*http.Response, error) {
+		close(entered)
+		return transport.RoundTrip(req)
+	})}
 	ctx, cancel := context.WithCancel(f.ctx)
 	defer cancel()
-	job, err := f.client.Wait(ctx, id, func(*Job) error {
+	done := make(chan error, 1)
+	go func() {
+		_, err := watcher.WaitBatch(ctx, []string{id}, map[string]uint64{id: revision}, 1)
+		done <- err
+	}()
+	select {
+	case <-f.ctx.Done():
+		f.t.Fatal(f.ctx.Err())
+	case <-entered:
 		cancel()
-		return nil
-	})
-	if !errors.Is(err, context.Canceled) || job == nil || job.State != "running" {
+	}
+	if err := <-done; !errors.Is(err, context.Canceled) {
 		f.t.Fatalf("canceling a watch of a running job returned %v", err)
 	}
 }
 
-func TestScenarioSubmit(t *testing.T) {
+func (suite suite) submit(t *testing.T) {
 	t.Run("without sizes", func(t *testing.T) {
-		f := newScenarioFleet(t, cpuNode)
+		f := suite.newScenarioFleet(t, cpuNode)
 		j := f.submit(scenarioJob())
 		if j.State != "queued" {
 			t.Fatal("submission receipt did not report queued", j.State)
@@ -390,7 +447,7 @@ func TestScenarioSubmit(t *testing.T) {
 		f.succeed(f.start(cpuNode, j.ID), cpuNode)
 	})
 	t.Run("retry adopts queued job", func(t *testing.T) {
-		f := newScenarioFleet(t, cpuNode)
+		f := suite.newScenarioFleet(t, cpuNode)
 		s := scenarioJob()
 		s.SubmissionKey = "report"
 		j := f.submit(s)
@@ -401,7 +458,7 @@ func TestScenarioSubmit(t *testing.T) {
 		f.noOffer(cpuNode)
 	})
 	t.Run("retry adopts finished job", func(t *testing.T) {
-		f := newScenarioFleet(t, cpuNode)
+		f := suite.newScenarioFleet(t, cpuNode)
 		s := scenarioJob()
 		s.SubmissionKey = "report"
 		j := f.submit(s)
@@ -413,7 +470,7 @@ func TestScenarioSubmit(t *testing.T) {
 		f.noOffer(cpuNode)
 	})
 	t.Run("changed command needs a new key", func(t *testing.T) {
-		f := newScenarioFleet(t, cpuNode)
+		f := suite.newScenarioFleet(t, cpuNode)
 		s := scenarioJob()
 		s.SubmissionKey = "report"
 		j := f.submit(s)
@@ -425,22 +482,22 @@ func TestScenarioSubmit(t *testing.T) {
 	})
 }
 
-func TestScenarioRunAnywhere(t *testing.T) {
+func (suite suite) runAnywhere(t *testing.T) {
 	for _, role := range []fleetRole{smallGPU, largeGPU, unifiedGPU} {
 		t.Run("portable accelerator on "+string(role), func(t *testing.T) {
-			f := newScenarioFleet(t, cpuNode, role)
+			f := suite.newScenarioFleet(t, cpuNode, role)
 			j := f.submit(scenarioAccelerator())
 			f.noOffer(cpuNode)
 			f.succeed(f.start(role, j.ID), role)
 		})
 	}
 	t.Run("CPU can run on an accelerator host", func(t *testing.T) {
-		f := newScenarioFleet(t, largeGPU)
+		f := suite.newScenarioFleet(t, largeGPU)
 		j := f.submit(scenarioJob())
 		f.succeed(f.start(largeGPU, j.ID), largeGPU)
 	})
 	t.Run("software target picks a compatible OS", func(t *testing.T) {
-		f := newScenarioFleet(t, cpuNode, unifiedGPU)
+		f := suite.newScenarioFleet(t, cpuNode, unifiedGPU)
 		s := scenarioJob()
 		s.Targets = []ExecutionTarget{{OS: "darwin", Arch: "arm64", Platform: "cpu"}}
 		j := f.submit(s)
@@ -448,7 +505,7 @@ func TestScenarioRunAnywhere(t *testing.T) {
 		f.succeed(f.start(unifiedGPU, j.ID), unifiedGPU)
 	})
 	t.Run("hard memory floor skips smaller card", func(t *testing.T) {
-		f := newScenarioFleet(t, smallGPU, largeGPU)
+		f := suite.newScenarioFleet(t, smallGPU, largeGPU)
 		s := scenarioAccelerator()
 		s.Needs.MemoryGB = 2 * f.workers[smallGPU].TotalMemoryGB
 		j := f.submit(s)
@@ -456,7 +513,7 @@ func TestScenarioRunAnywhere(t *testing.T) {
 		f.succeed(f.start(largeGPU, j.ID), largeGPU)
 	})
 	t.Run("waiting job starts when a compatible worker joins", func(t *testing.T) {
-		f := newScenarioFleet(t, cpuNode)
+		f := suite.newScenarioFleet(t, cpuNode)
 		j := f.submit(scenarioAccelerator())
 		f.noOffer(cpuNode)
 		f.expectResult(j.ID, "queued", "", nil)
@@ -466,9 +523,9 @@ func TestScenarioRunAnywhere(t *testing.T) {
 	})
 }
 
-func TestScenarioWait(t *testing.T) {
+func (suite suite) wait(t *testing.T) {
 	t.Run("shows queued running and accepted completion", func(t *testing.T) {
-		f := newScenarioFleet(t, cpuNode)
+		f := suite.newScenarioFleet(t, cpuNode)
 		j := f.submit(scenarioJob())
 		queued := f.waitStates(j.ID)[0]
 		if queued.State != "queued" {
@@ -482,7 +539,7 @@ func TestScenarioWait(t *testing.T) {
 		f.succeed(run, cpuNode)
 	})
 	t.Run("batch reports each outcome", func(t *testing.T) {
-		f := newScenarioFleet(t, cpuNode, largeGPU)
+		f := suite.newScenarioFleet(t, cpuNode, largeGPU)
 		a := f.submit(scenarioJob())
 		b := f.submit(scenarioAccelerator())
 		cpu, gpu := f.start(cpuNode, a.ID), f.start(largeGPU, b.ID)
@@ -494,29 +551,25 @@ func TestScenarioWait(t *testing.T) {
 		f.succeed(cpu, cpuNode)
 	})
 	t.Run("canceling the watcher keeps the job", func(t *testing.T) {
-		f := newScenarioFleet(t, cpuNode)
+		f := suite.newScenarioFleet(t, cpuNode)
 		j := f.start(cpuNode, f.submit(scenarioJob()).ID)
 		f.expectCancelledWait(j.ID)
 		f.expect(j.ID, "running", cpuNode)
 		f.succeed(j, cpuNode)
 	})
 	t.Run("failed command reaches the waiting caller", func(t *testing.T) {
-		f := newScenarioFleet(t, cpuNode)
+		f := suite.newScenarioFleet(t, cpuNode)
 		j := f.start(cpuNode, f.submit(scenarioJob()).ID)
 		result := scenarioResult(j)
 		result.Error = "command exited with status 7"
 		f.call("/api/workers/complete", result, nil)
 		f.expectResult(j.ID, "failed", cpuNode, nil)
-		got, err := f.client.Wait(f.ctx, j.ID)
-		if got == nil || got.State != "failed" || err != nil {
-			t.Fatal("wait failed to report the failed terminal outcome", got, err)
-		}
 	})
 }
 
-func TestScenarioResults(t *testing.T) {
+func (suite suite) results(t *testing.T) {
 	t.Run("downloads each declared file including empty files", func(t *testing.T) {
-		f := newScenarioFleet(t, cpuNode)
+		f := suite.newScenarioFleet(t, cpuNode)
 		s := scenarioJob()
 		s.Outputs["nested/empty"] = "results"
 		j := f.start(cpuNode, f.submit(s).ID)
@@ -525,7 +578,7 @@ func TestScenarioResults(t *testing.T) {
 		f.expectResult(j.ID, "succeeded", cpuNode, files)
 	})
 	t.Run("cannot fetch before acceptance", func(t *testing.T) {
-		f := newScenarioFleet(t, cpuNode)
+		f := suite.newScenarioFleet(t, cpuNode)
 		j := f.start(cpuNode, f.submit(scenarioJob()).ID)
 		ref := f.upload("result\n")
 		path := filepath.Join(t.TempDir(), "pending-result")
@@ -541,7 +594,7 @@ func TestScenarioResults(t *testing.T) {
 		f.expectResult(j.ID, "succeeded", cpuNode, map[string]string{"result.txt": "result\n"})
 	})
 	t.Run("rejects manifest for an absent blob", func(t *testing.T) {
-		f := newScenarioFleet(t, cpuNode)
+		f := suite.newScenarioFleet(t, cpuNode)
 		j := f.start(cpuNode, f.submit(scenarioJob()).ID)
 		r := scenarioResult(j)
 		r.Success = true
@@ -554,7 +607,7 @@ func TestScenarioResults(t *testing.T) {
 		f.succeed(j, cpuNode)
 	})
 	t.Run("only accepted names are downloadable", func(t *testing.T) {
-		f := newScenarioFleet(t, cpuNode)
+		f := suite.newScenarioFleet(t, cpuNode)
 		j := f.start(cpuNode, f.submit(scenarioJob()).ID)
 		f.succeed(j, cpuNode)
 		if err := f.client.DownloadResult(f.ctx, j.ID, "unlisted", filepath.Join(t.TempDir(), "file")); err == nil {
@@ -563,7 +616,7 @@ func TestScenarioResults(t *testing.T) {
 	})
 }
 
-func TestScenarioCancel(t *testing.T) {
+func (suite suite) cancel(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
 		retry bool
@@ -572,7 +625,7 @@ func TestScenarioCancel(t *testing.T) {
 		{name: "repeated cancel preserves outcome", retry: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f := newScenarioFleet(t, cpuNode)
+			f := suite.newScenarioFleet(t, cpuNode)
 			j := f.submit(scenarioJob())
 			f.control(j.ID, "cancel", nil)
 			if tc.retry {
@@ -583,7 +636,7 @@ func TestScenarioCancel(t *testing.T) {
 		})
 	}
 	t.Run("running attempt stops and cannot publish a result", func(t *testing.T) {
-		f := newScenarioFleet(t, cpuNode)
+		f := suite.newScenarioFleet(t, cpuNode)
 		j := f.start(cpuNode, f.submit(scenarioJob()).ID)
 		f.control(j.ID, "cancel", nil)
 		if stop := f.stop(j, cpuNode); !stop.UserCancel {
@@ -593,7 +646,7 @@ func TestScenarioCancel(t *testing.T) {
 		f.expectResult(j.ID, "cancelled", cpuNode, nil)
 	})
 	t.Run("paused job retains its ID through resume", func(t *testing.T) {
-		f := newScenarioFleet(t, cpuNode)
+		f := suite.newScenarioFleet(t, cpuNode)
 		j := f.submit(scenarioJob())
 		f.control(j.ID, "pause", PauseJobRequest{Reason: "operator request"})
 		f.noOffer(cpuNode)
@@ -606,16 +659,16 @@ func TestScenarioCancel(t *testing.T) {
 	})
 }
 
-func TestScenarioLeave(t *testing.T) {
+func (suite suite) leave(t *testing.T) {
 	t.Run("idle worker takes no more jobs", func(t *testing.T) {
-		f := newScenarioFleet(t, smallGPU, peerGPU)
+		f := suite.newScenarioFleet(t, smallGPU, peerGPU)
 		f.leave(smallGPU, false)
 		j := f.submit(scenarioAccelerator())
 		f.noOffer(smallGPU)
 		f.succeed(f.start(peerGPU, j.ID), peerGPU)
 	})
 	t.Run("draining worker may finish current work", func(t *testing.T) {
-		f := newScenarioFleet(t, cpuNode)
+		f := suite.newScenarioFleet(t, cpuNode)
 		j := f.start(cpuNode, f.submit(scenarioJob()).ID)
 		f.leave(cpuNode, false)
 		reply := f.noOffer(cpuNode, j)
@@ -627,7 +680,7 @@ func TestScenarioLeave(t *testing.T) {
 		f.succeed(j, cpuNode)
 	})
 	t.Run("forced leave moves work to a peer", func(t *testing.T) {
-		f := newScenarioFleet(t, smallGPU)
+		f := suite.newScenarioFleet(t, smallGPU)
 		j := f.start(smallGPU, f.submit(scenarioAccelerator()).ID)
 		f.join(peerGPU)
 		f.leave(smallGPU, true)
@@ -638,20 +691,20 @@ func TestScenarioLeave(t *testing.T) {
 	})
 }
 
-func TestScenarioProduction(t *testing.T) {
+func (suite suite) production(t *testing.T) {
 	production := func() Spec {
 		s := scenarioAccelerator()
 		s.Class = "production"
 		return s
 	}
 	t.Run("takes the next offer before lower class", func(t *testing.T) {
-		f := newScenarioFleet(t, smallGPU)
+		f := suite.newScenarioFleet(t, smallGPU)
 		a, b := f.submit(scenarioAccelerator()), f.submit(production())
 		f.succeed(f.start(smallGPU, b.ID), smallGPU)
 		f.succeed(f.start(smallGPU, a.ID), smallGPU)
 	})
 	t.Run("arriving production uses idle capacity before interruption", func(t *testing.T) {
-		f := newScenarioFleet(t, smallGPU)
+		f := suite.newScenarioFleet(t, smallGPU)
 		a := f.start(smallGPU, f.submit(scenarioAccelerator()).ID)
 		f.join(peerGPU)
 		b := f.submit(production())
@@ -665,7 +718,7 @@ func TestScenarioProduction(t *testing.T) {
 		f.succeed(a, smallGPU)
 	})
 	t.Run("preemption waits for release and keeps saved progress", func(t *testing.T) {
-		f := newScenarioFleet(t, smallGPU)
+		f := suite.newScenarioFleet(t, smallGPU)
 		worker := f.workers[smallGPU]
 		worker.MaxJobs = 0 // Let measured capacity, not a slot limit, decide admission.
 		f.workers[smallGPU] = worker
@@ -694,7 +747,7 @@ func TestScenarioProduction(t *testing.T) {
 		f.succeed(f.resume(peerGPU, a.ID, generation, saved, progress), peerGPU)
 	})
 	t.Run("lower class waits while production runs", func(t *testing.T) {
-		f := newScenarioFleet(t, smallGPU)
+		f := suite.newScenarioFleet(t, smallGPU)
 		b := f.start(smallGPU, f.submit(production()).ID)
 		a := f.submit(scenarioAccelerator())
 		f.noOffer(smallGPU, b)
@@ -704,7 +757,7 @@ func TestScenarioProduction(t *testing.T) {
 	})
 }
 
-func TestScenarioSaveAndMove(t *testing.T) {
+func (suite suite) saveAndMove(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
 		finalSave bool
@@ -713,7 +766,7 @@ func TestScenarioSaveAndMove(t *testing.T) {
 		{name: "graceful leave resumes from final save", finalSave: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f := newScenarioFleet(t, smallGPU)
+			f := suite.newScenarioFleet(t, smallGPU)
 			s := scenarioAccelerator()
 			s.Advanced = &Advanced{Resumable: true, CheckpointPolicy: "local_files"}
 			a := f.start(smallGPU, f.submit(s).ID)
@@ -743,7 +796,7 @@ func TestScenarioSaveAndMove(t *testing.T) {
 		})
 	}
 	t.Run("sleep resumes the last accepted save on another worker", func(t *testing.T) {
-		f := newScenarioFleet(t, smallGPU)
+		f := suite.newScenarioFleet(t, smallGPU)
 		s := scenarioAccelerator()
 		s.Advanced = &Advanced{Resumable: true, CheckpointPolicy: "local_files"}
 		a := f.start(smallGPU, f.submit(s).ID)
@@ -767,7 +820,7 @@ func TestScenarioSaveAndMove(t *testing.T) {
 		f.succeed(b, peerGPU)
 	})
 	t.Run("late result from former worker cannot replace accepted files", func(t *testing.T) {
-		f := newScenarioFleet(t, smallGPU)
+		f := suite.newScenarioFleet(t, smallGPU)
 		a := f.start(smallGPU, f.submit(scenarioAccelerator()).ID)
 		f.join(peerGPU)
 		f.leave(smallGPU, true)
@@ -784,14 +837,14 @@ func TestScenarioSaveAndMove(t *testing.T) {
 	})
 }
 
-// A transport can simulate corruption after the queue has accepted the result.
+// A transport lets the cancellation case synchronize with a wait request.
 type scenarioTransport func(*http.Request) (*http.Response, error)
 
 func (r scenarioTransport) RoundTrip(req *http.Request) (*http.Response, error) { return r(req) }
 
-func TestScenarioPipeline(t *testing.T) {
+func (suite suite) pipeline(t *testing.T) {
 	t.Run("consumer gets the accepted producer bytes on another worker", func(t *testing.T) {
-		f := newScenarioFleet(t, cpuNode, largeGPU)
+		f := suite.newScenarioFleet(t, cpuNode, largeGPU)
 		a := f.start(cpuNode, f.submit(scenarioJob()).ID)
 		next := scenarioAccelerator()
 		next.After = &PieceDependency{Job: a.ID, Outputs: map[string]string{"upstream.txt": "result.txt"}}
@@ -823,7 +876,7 @@ func TestScenarioPipeline(t *testing.T) {
 		f.expectResult(b.ID, "succeeded", largeGPU, map[string]string{"result.txt": data + " processed"})
 	})
 	t.Run("pieces on different workers return one keyed result", func(t *testing.T) {
-		f := newScenarioFleet(t, smallGPU, peerGPU)
+		f := suite.newScenarioFleet(t, smallGPU, peerGPU)
 		s := scenarioAccelerator()
 		s.FanOut = &FanOut{Pieces: []FanOutPiece{{Key: "left"}, {Key: "right"}}}
 		parent := f.submit(s)
@@ -846,31 +899,8 @@ func TestScenarioPipeline(t *testing.T) {
 	})
 }
 
-func TestScenarioVerifiedDownload(t *testing.T) {
-	f := newScenarioFleet(t, cpuNode)
-	j := f.start(cpuNode, f.submit(scenarioJob()).ID)
-	f.succeed(j, cpuNode)
-	client := f.client
-	actual := client.HTTP.Transport
-	client.HTTP = &http.Client{Transport: scenarioTransport(func(req *http.Request) (*http.Response, error) {
-		res, err := actual.RoundTrip(req)
-		if err == nil && req.Method == http.MethodGet && strings.HasPrefix(req.URL.Path, "/api/files/blobs/") {
-			res.Body.Close()
-			res.Body = io.NopCloser(strings.NewReader("wrong!\n")) // Same length, different SHA-256.
-		}
-		return res, err
-	})}
-	path := filepath.Join(t.TempDir(), "result.txt")
-	if err := client.DownloadResult(f.ctx, j.ID, "result.txt", path); err == nil {
-		t.Fatal("download accepted bytes with a different SHA-256")
-	}
-	if _, err := os.Stat(path); !os.IsNotExist(err) {
-		t.Fatal("download installed corrupt result", err)
-	}
-}
-
-func TestScenarioRestart(t *testing.T) {
-	f := newScenarioFleet(t, cpuNode)
+func (suite suite) restart(t *testing.T) {
+	f := suite.newScenarioFleet(t, cpuNode)
 	s := scenarioJob()
 	s.SubmissionKey = "durable-receipt"
 	j := f.start(cpuNode, f.submit(s).ID)

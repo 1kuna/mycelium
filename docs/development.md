@@ -42,9 +42,24 @@ file-holdings` checks the file store's first collection after upgrade.
 
 ### Queue scenarios and release replay
 
-Run `go test -race -count=1 ./internal/myce -run '^TestScenario'` for the
-consumer journeys. Add cases to the fleet-by-role fixture. Assert the worker
-offer, submitter-visible status or wait outcome, and the downloaded files.
+Run `go test -race -count=1 ./internal/myce ./cmd/myce -run '^TestScenario'`
+for the consumer and worker journeys. `internal/scenario.Run` takes a
+backend factory for the HTTP handler, clock and tick. The current queue
+adapter lives in `internal/myce/scenario_backend_test.go`. A replacement
+supplies its own adapter and runs the same JSON scenarios.
+
+- Placement covers compatible hardware, hard constraints, backfill,
+  scarce capacity, worker departure, production priority and filling idle
+  capacity before preemption.
+- Wait covers observable outcomes, durable receipts, batch and cancelled
+  observation, actionable holds, expiry, timed pause release and upstream
+  dependencies.
+- Memory covers unsized submissions, learning from completed work, hard
+  floors against device and host readings, and preserving a saved attempt
+  through preemption and release.
+- The worker journey runs a real command in `myce dev`. A peer reads the
+  final save and publishes verified output after the former attempt releases.
+
 Before removing subsystem tests, deliberately break the covered behavior and
 check that its scenario fails.
 
