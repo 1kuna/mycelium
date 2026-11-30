@@ -73,7 +73,7 @@ func portabilityCommand(ctx context.Context, args []string, out io.Writer) error
 		} else {
 			// Plain commands submit these project-root lock bytes independently
 			// of the source archive. Diagnose missing bytes in the report.
-			_ = attachEnvironmentLock(&p.Spec, root)
+			_ = authoring.AttachEnvironmentLock(&p.Spec, root)
 			request.Spec = &p.Spec
 		}
 	}
