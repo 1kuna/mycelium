@@ -4,6 +4,8 @@ import (
 	"math"
 	"testing"
 	"time"
+
+	"mycelium/internal/planner"
 )
 
 func TestMeasuredDarwinAdmissionUsesWorkerSlackAndStartsAtFloor(t *testing.T) {
@@ -70,10 +72,12 @@ func TestMeasuredLinuxCPUUsesSharedLiveRAM(t *testing.T) {
 	m.Capabilities = append(m.Capabilities, measuredLinuxRAMCapability)
 	m.MemoryContainment = &MemoryContainment{State: "available"}
 	m.GPU = "xpu"
-	m.Devices = []MachineDevice{{ID: "0", Platform: "xpu", Identity: "card", Selector: "0", TotalMemoryGB: 16, BudgetGB: 16, FreeMemoryGB: 16}}
+	m.CapabilityProfile.Accelerators = []AcceleratorProfile{{Type: "xpu", MemoryBytes: 16 << 30}}
+	m.Devices = []MachineDevice{{ID: "0", Platform: "xpu", Identity: "card", Selector: "0", TotalMemoryGB: 16, BudgetGB: 16, FreeMemoryGB: 16, MemoryMeasured: true}}
 	keep := linuxCPUStopKeep(&m)
 	m.HostAvailableMemoryGB = 10 + keep
 	cpu := submit(t, q, cpuSpec(1, 20))
+	clock.Advance(time.Millisecond)
 	gpu := submit(t, q, Spec{Name: "gpu", Project: "cpu-project", Run: RunSpec{Command: []string{"echo", "done"}}, Needs: ResourceNeeds{
 		Platform: Platform{Required: []string{"xpu"}}, MinHostMemoryGB: 10,
 	}})
@@ -100,6 +104,10 @@ func TestMeasuredLinuxCPUUsesSharedLiveRAM(t *testing.T) {
 	q.refreshHostMemory()
 	if got := owner.FreeHostMemoryGB; math.Abs(got-(10-minimumHostMemoryGB)) > 1e-9 {
 		t.Fatalf("unreported CPU floor was not deducted from shared room: %.6f", got)
+	}
+	snapshot := q.projectPlacement([]*Machine{owner}, make(map[plannerRoute]plannerOffer))
+	if wait := planner.Place(snapshot, clock).Waiting[gpu.ID]; wait.Kind != planner.WaitingForMemory || wait.Pool != "ram" {
+		t.Fatalf("expected the pending CPU offer to fence the accelerator's RAM: %+v", wait)
 	}
 }
 
