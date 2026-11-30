@@ -420,6 +420,8 @@ type installPreparation struct {
 	executable     []byte
 }
 
+var installEnvironmentCatalogIO = checkpointIO[bool]{timeout: onboardingFilesystemStallBudget}
+
 func prepareInstall(ctx context.Context, c ServiceConfig, executable, token string, command func(context.Context, string, ...string) ([]byte, error), files installFiles, lockSlot func() error) (installPreparation, error) {
 	if os.Geteuid() == 0 {
 		return installPreparation{}, ErrHostIdentity
@@ -483,6 +485,15 @@ func prepareInstall(ctx context.Context, c ServiceConfig, executable, token stri
 		}
 		tx, err := snapshotInstall(ctx, c, files, command)
 		return installPreparation{config: c, transaction: tx}, err
+	}
+	if c.Role == "queue" && c.SharedAuthority != "" && c.EnvironmentCatalog != "" {
+		_, err := installEnvironmentCatalogIO.runContext(ctx, c.EnvironmentCatalog, func() (bool, error) {
+			_, err := ReadEnvironments(c.EnvironmentCatalog)
+			return false, err
+		})
+		if err != nil {
+			return installPreparation{}, fmt.Errorf("--environment-config: shared member cannot load catalog: %w", err)
+		}
 	}
 	if existing && c.Detection.OS == "darwin" {
 		if err := validateDarwinUpgradeIdentity(ctx, c.Binary, executable, command); err != nil {

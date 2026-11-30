@@ -1845,8 +1845,13 @@ MYCE_GATE_REQUIRE_POSTGRES=1 go test ./internal/myce -count=1 \
 line of two members against a cluster that listens only on the laptop's LAN
 address. The cluster uses scram-sha-256, a password file and TLS. Members
 wait for cutover, forward over the LAN and take over after the coordinator
-is killed. The test also checks that the password never reaches argv, the
-environment, logs or a job.
+is killed. The second member starts as a worker-only fixture. The test
+marks its queue state, copies a joining identity, installs the queue with
+the shared catalog, then starts the published service command once using a
+stubbed service manager. It checks that the dry run reports a missing lock
+companion, the first start serves the original pinned identity, and the
+member fetches results from the shared file store after takeover. It also
+checks that the password never reaches argv, the environment, logs or a job.
 
 The rehearsal cuts over a single queue running a real CPU attempt, kills the
 original queue process, then proves submit, assignment, wait, cancel,
@@ -1903,24 +1908,33 @@ settings across reinstalls.
    ```
 
    Copy the whole directory, including its own `.myce-format`.
-4. Install the queue service. `--queue` is this member's own address, which
+4. If the original queue uses an environment catalog, make its complete
+   tree available once on the shared mount. If it's already there, use it
+   in place. Keep paths relative to the catalog in the same layout, including
+   lock files, their companion manifests, and any referenced binaries.
+   Absolute references must also resolve on each member. Use the member's
+   local mount path in `--environment-config CATALOG_PATH` when installing.
+   The installer reads the catalog and its dependencies before activating
+   the queue. If the original queue has no environment catalog, omit the
+   flag.
+5. Install the queue service. `--queue` is this member's own address, which
    the other members use to reach it while it coordinates:
 
    ```sh
    myce install queue --nas NAS_PATH --listen 0.0.0.0:7331 --queue http://MEMBER_ADDRESS:7331 \
-     --file-store FILE_STORE \
+     --file-store FILE_STORE --checkpoints CHECKPOINTS --environment-config CATALOG_PATH \
      --shared-authority 'host=DB_HOST port=DB_PORT dbname=DB_NAME user=DB_USER' \
      --shared-authority-password-file PASSWORD_FILE --dry-run
    ```
 
-   Check that the `Command:` line shows `--file-store FILE_STORE` and ends with
-   the shared authority, then run it again without `--dry-run`. Use the same
+   Check that the `Command:` line shows `--file-store FILE_STORE`, the shared
+   authority and, when configured, `--environment-config CATALOG_PATH`. Then
+   run it again without `--dry-run`. Use the same
    `--nas`, `--checkpoints` and `--file-store` as the cutover. The file store
    path must be absolute. A reinstall without these options keeps them, and
    `--file-store ''` returns to the default beside the database.
-   `--shared-authority ''` returns the service to a single queue. A queue
-   never reads the model or environment roots, so a queue install neither
-   checks nor creates them.
+   `--shared-authority ''` returns the service to a single queue. The
+   catalog path is separate from the worker's environment root.
 
    On the original queue host, install the member only after the cutover,
    with the same `--db`. The fenced database is that member's copy. On every
