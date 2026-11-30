@@ -6,14 +6,21 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
 
+	"mycelium/internal/cli"
 	"mycelium/internal/myce"
 )
+
+func reserveCommand(ctx context.Context, args []string, out io.Writer) error {
+	_, err := queueCLI(out, io.Discard, false).Dispatch(ctx, "reserve", args)
+	return err
+}
 
 func TestReserveCLI(t *testing.T) {
 	q, clock, _, _ := waitQueue(t)
@@ -144,7 +151,7 @@ func TestReserveCLIUnconfirmedResponse(t *testing.T) {
 			defer server.Close()
 			var out bytes.Buffer
 			err := reserveCommand(context.Background(), []string{"add", "host=host", "--whole-host", "--id", "validation", "--job", "check", "--owner", "operator", "--max-lifetime", "3h", "--reason", "host-wide validation", "--queue", server.URL, "--token", "fixture"}, &out)
-			if !errors.Is(err, errReservationResponseInvalid) || out.Len() != 0 {
+			if !errors.Is(err, cli.ErrReservationResponseInvalid) || out.Len() != 0 {
 				t.Fatalf("unconfirmed add: error=%v output=%s", err, out.String())
 			}
 		})

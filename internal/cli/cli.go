@@ -93,6 +93,12 @@ func (a CLI) Dispatch(ctx context.Context, name string, args []string) (bool, er
 		command = a.logs
 	case "host":
 		command = a.host
+	case "reserve":
+		command = a.reserve
+	case "exclude":
+		command = a.exclude
+	case "policy":
+		command = a.policy
 	case "run":
 		command = a.run
 	default:

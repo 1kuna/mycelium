@@ -623,6 +623,8 @@ myce reserve list [--id ID]
 myce reserve release ID --if-revision N --reason TEXT
 ```
 
+Use the revision from `myce reserve list --id ID` when releasing a reservation.
+
 ### Project policy
 
 Project weights, file retention, file-store quotas and production holds live
