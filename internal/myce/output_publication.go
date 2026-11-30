@@ -28,6 +28,7 @@ type outputPublication struct {
 	Outputs  map[string]string `json:"outputs"`
 	Files    FileManifest      `json:"files"`
 	Metadata map[string]string `json:"metadata"`
+	Frozen   bool              `json:"frozen,omitempty"`
 }
 
 func outputMetadata(path string) (string, error) {
@@ -56,6 +57,9 @@ func outputMetadata(path string) (string, error) {
 }
 
 func (p outputPublication) check(ctx context.Context) error {
+	if p.Frozen {
+		return ctx.Err()
+	}
 	for name, want := range p.Metadata {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -71,7 +75,7 @@ func (p outputPublication) check(ctx context.Context) error {
 	return nil
 }
 
-func (w Worker) outputPublication(ctx context.Context, j Job, root string, step, outputName *string) (outputPublication, bool, error) {
+func (w Worker) outputPublication(ctx context.Context, j Job, parent, root string, step, outputName *string) (outputPublication, bool, error) {
 	p := outputPublication{Owner: fileStoreAttempt{Execution: Execution{ID: j.ID, Attempt: j.Attempt}, Machine: j.Machine, Session: j.Session}, Queue: w.Client.URL, Workdir: j.Spec.Run.Workdir, Outputs: j.Spec.Outputs}
 	data, err := os.ReadFile(filepath.Join(root, "outputs.json"))
 	if err == nil {
@@ -84,6 +88,20 @@ func (w Worker) outputPublication(ctx context.Context, j Job, root string, step,
 	}
 	if !os.IsNotExist(err) {
 		return p, false, err
+	}
+	if j.Spec.OutputDelivery == asyncNAS {
+		// The predecessor may have stopped between spooling and queue acceptance.
+		// Import its recorded bytes into the same digest store as new results.
+		legacy := filepath.Join(attemptStorageRoot(j, parent), ".myce-result-spool")
+		if files, err := readLegacyOutputManifest(legacy, p); err == nil {
+			p.Files = files
+			if err := os.MkdirAll(root, 0700); err != nil {
+				return p, false, err
+			}
+			return p, false, saveWorkerJSON(root, "outputs.json", p)
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return p, false, err
+		}
 	}
 	directories := map[string]bool{}
 	files, terminal, err := w.identifyOutputFiles(ctx, j, step, outputName, directories)
@@ -211,7 +229,7 @@ func (w Worker) publishOutputFilesAt(ctx context.Context, j Job, parent, root st
 		return nil, false, err
 	}
 	done := w.Client.publication.begin(w.Client.clock(), "filesystem/output_manifest")
-	p, terminal, err := w.outputPublication(ctx, j, root, step, outputName)
+	p, terminal, err := w.outputPublication(ctx, j, parent, root, step, outputName)
 	done()
 	if err != nil {
 		if ctx.Err() != nil {
@@ -239,6 +257,47 @@ func (w Worker) publishOutputFilesAt(ctx context.Context, j Job, parent, root st
 	}
 	defer journal.Close()
 	store := filestore.Store{Dir: filepath.Join(root, "blobs")}
+	deliver := j.Spec.OutputDelivery == asyncNAS
+	purpose := ""
+	if deliver {
+		purpose = attemptOutputUploadPurpose
+	}
+	if deliver && !p.Frozen {
+		*step, *outputName = "output_spool", ""
+		source := p.Workdir
+		if p.Metadata == nil {
+			source = filepath.Join(attemptStorageRoot(j, parent), ".myce-result-spool", "data")
+		}
+		if err := os.MkdirAll(store.Dir, 0700); err != nil {
+			return nil, false, err
+		}
+		for name, ref := range p.Files {
+			blob, err := w.stageOutput(ctx, store, source, name, ref)
+			if err != nil {
+				return nil, false, err
+			}
+			if err := blob.Close(); err != nil {
+				return nil, false, err
+			}
+		}
+		if err := p.check(ctx); err != nil {
+			return nil, true, err
+		}
+		if err := syncWorkerDir(root); err != nil {
+			return nil, false, err
+		}
+		p.Frozen = true
+		if err := saveWorkerJSON(root, "outputs.json", p); err != nil {
+			return nil, false, err
+		}
+	}
+	if deliver {
+		*step, *outputName = "output_reservation", ""
+		reservation := Result{Execution: p.Owner.Execution, Machine: p.Owner.Machine, Session: p.Owner.Session, Success: true, OutputRefs: p.Files}
+		if err := w.Client.Call(ctx, "POST", "/api/files/result", reservation, nil); err != nil {
+			return nil, false, err
+		}
+	}
 	var pending []string
 	seen := map[string]bool{}
 	for _, name := range slices.Sorted(maps.Keys(p.Files)) {
@@ -250,14 +309,14 @@ func (w Worker) publishOutputFilesAt(ctx context.Context, j Job, parent, root st
 			seen[ref.SHA256] = true
 		}
 	}
-	if len(pending) > 0 && outputPatterns(j.Spec.Outputs) {
+	if len(pending) > 0 && (deliver || outputPatterns(j.Spec.Outputs)) {
 		*step, *outputName = "output_preflight", ""
 		remaining := FileManifest{}
 		for _, name := range pending {
 			remaining[name] = p.Files[name]
 		}
 		if err := w.Client.PreflightFileStore(ctx, remaining); err != nil {
-			if len(confirmed) == 0 && fileStoreLimitRefusal(err) {
+			if !deliver && len(confirmed) == 0 && fileStoreLimitRefusal(err) {
 				return nil, true, outputLimitError{err}
 			}
 			return nil, false, err
@@ -289,7 +348,11 @@ func (w Worker) publishOutputFilesAt(ctx context.Context, j Job, parent, root st
 			active++
 			go func() {
 				started := w.Client.clock().Now()
-				err := w.uploadStagedOutput(ctx, store, p.Workdir, name, p.Files[name])
+				source := p.Workdir
+				if p.Frozen {
+					source = ""
+				}
+				err := w.uploadStagedOutput(ctx, store, source, name, p.Files[name], purpose)
 				completed <- completion{name, w.Client.clock().Now().Sub(started), err}
 			}()
 		}
@@ -327,27 +390,46 @@ func (w Worker) publishOutputFilesAt(ctx context.Context, j Job, parent, root st
 	return p.Files, false, nil
 }
 
-func (w Worker) uploadStagedOutput(ctx context.Context, store filestore.Store, workdir, name string, ref FileRef) error {
+func (w Worker) uploadStagedOutput(ctx context.Context, store filestore.Store, workdir, name string, ref FileRef, purpose string) error {
+	blob, err := w.stageOutput(ctx, store, workdir, name, ref)
+	if err != nil {
+		return err
+	}
+	defer blob.Close()
+	return w.Client.uploadOutputFileReader(ctx, blob, ref, purpose)
+}
+
+func (w Worker) stageOutput(ctx context.Context, store filestore.Store, workdir, name string, ref FileRef) (*os.File, error) {
 	identity := filestore.Ref(ref)
 	blob, err := store.Open(ctx, identity)
-	if errors.Is(err, os.ErrNotExist) || errors.Is(err, filestore.ErrIntegrity) {
+	if workdir != "" && (errors.Is(err, os.ErrNotExist) || errors.Is(err, filestore.ErrIntegrity)) {
 		root, openErr := os.OpenRoot(workdir)
 		if openErr != nil {
-			return openErr
+			return nil, openErr
 		}
 		defer root.Close()
 		source, openErr := filestore.OpenRegular(root, name)
 		if openErr != nil {
-			return openErr
+			return nil, openErr
 		}
 		defer source.Close()
 		blob, err = store.Import(ctx, identity, source, func() (func(), error) {
 			return w.diskBudget.reserve(ctx, store.Dir, uint64(ref.SizeBytes), 0)
 		})
 	}
+	return blob, err
+}
+
+func readLegacyOutputManifest(path string, p outputPublication) (FileManifest, error) {
+	data, err := os.ReadFile(filepath.Join(path, "manifest.json"))
 	if err != nil {
-		return err
+		return nil, err
 	}
-	defer blob.Close()
-	return w.Client.uploadOutputFileReader(ctx, blob, ref)
+	var receipt deliveryReceipt
+	if json.Unmarshal(data, &receipt) != nil || receipt.Policy != "local-spool/1" ||
+		receipt.Execution != p.Owner.Execution || receipt.Machine != p.Owner.Machine || receipt.Session != p.Owner.Session ||
+		receipt.Files.validate() != nil || validateOutputManifest(p.Outputs, receipt.Files) != nil {
+		return nil, errors.New("conflicting legacy output manifest")
+	}
+	return receipt.Files, nil
 }

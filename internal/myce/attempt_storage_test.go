@@ -142,9 +142,11 @@ func TestAttemptStorageAllocatedPeaksSpoolAndCheckpoint(t *testing.T) {
 		t.Fatal("deleted scratch peak lost", finished)
 	}
 	// Create the actual immutable synced spool; final work and spool coexist.
-	if _, _, err := captureDeliverySpool(j, state); err != nil {
+	blobs := filepath.Join(attemptPublicationRoot(j, state), "outputs", "blobs")
+	if err := os.MkdirAll(blobs, 0700); err != nil {
 		t.Fatal(err)
 	}
+	write(filepath.Join(blobs, "digest"), 16000)
 	r := samplePublishedStorage(j, Result{StoragePeak: finished}, state, "owned.log", "custody.json")
 	if r.StoragePeak.SpoolBytes < 16000 || r.StoragePeak.ManagedBytes < r.StoragePeak.SpoolBytes+16000+first.CheckpointBytes+first.MetadataBytes || r.StoragePeak.ScratchBytes != first.ScratchBytes {
 		t.Fatal("simultaneous spool peak lost", r.StoragePeak)
@@ -266,9 +268,6 @@ func TestAttemptStorageCheckpointPublicationLifetime(t *testing.T) {
 			j.Spec.Outputs = map[string]string{"out": "results"}
 			root := attemptStorageRoot(j, state)
 			if err := os.WriteFile(filepath.Join(root, "out"), make([]byte, 8192), 0600); err != nil {
-				t.Fatal(err)
-			}
-			if _, _, err := captureDeliverySpool(j, state); err != nil {
 				t.Fatal(err)
 			}
 			for _, name := range []string{".new-publication-path", ".result-spool-pending"} {
