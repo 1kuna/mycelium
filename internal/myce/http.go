@@ -125,6 +125,10 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 	a.registerProjectParity(mux)
 	a.registerFiles(mux)
 	a.registerFileRelease(mux)
+	mux.HandleFunc("GET /api/files/checkpoint-owners", func(w http.ResponseWriter, r *http.Request) {
+		owners, err := a.Queue.checkpointOwners(r.Context())
+		respond(w, owners, err)
+	})
 	a.registerFileRetryPins(mux)
 	a.registerAttemptFiles(mux)
 	mux.HandleFunc("POST /api/extensions", func(w http.ResponseWriter, r *http.Request) {

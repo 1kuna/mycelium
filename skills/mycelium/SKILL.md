@@ -122,6 +122,12 @@ is a resumable PyTorch job, with recipes for Lightning, Hugging Face Trainer
 and Accelerate. [Checkpoints](references/execution.md#checkpoints) has the
 contract.
 
+Use checkpoint paths only for job progress. Keep unrelated media, libraries,
+and run evidence in the project's own storage. If the data belongs under
+Mycelium's shared checkpoint root, have Storage Ops declare and provision
+`projects/PROJECT/` with a retention period before writing there. See
+[checkpoint ownership](https://github.com/1kuna/mycelium/blob/main/docs/files.md#checkpoint-ownership).
+
 ## 4. Wait
 
 `myce run --entry NAME --wait` streams logs and returns the command's exit
