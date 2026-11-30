@@ -198,9 +198,11 @@ type Queue struct {
 	healthStoreProbe                checkpointAvailability
 	healthNotifier                  string
 	healthStorageDelay              time.Duration
+	fleetRuntimeMu                  sync.Mutex // Runtime observation and committed instruction eligibility.
 	fleetQueue                      *fleetQueueRuntime
-	queueRuntimeRead                atomic.Pointer[queueRuntimeReading] // Immutable observer status, published under q.mu.
-	fleetCadence                    map[string]*fleetProofCadence       // proof session -> measured proof cadence
+	queueRuntimeRead                atomic.Pointer[queueRuntimeReading]
+	fleetCadenceMu                  sync.Mutex
+	fleetCadence                    map[string]*fleetProofCadence // proof session -> measured proof cadence
 	fleetService                    *ServiceConfig
 	onboardingNAS                   NASIdentity
 	productionInfrastructureRetries int
@@ -983,6 +985,7 @@ func (q *Queue) updateTransactionMode(ctx context.Context, fn func() error, timi
 		// retained history for callers that may mutate records directly.
 		q.publishReadRuntime()
 		q.commitRecords()
+		q.publishFleetQueueInstructionGate()
 		if !observationOnly && q.idleHistory.db != nil {
 			q.idleRevision++
 			idle = idleCapture{index: q.publishedReads.Load(), trace: q.admissionTrace, revision: q.idleRevision}

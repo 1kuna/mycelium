@@ -408,10 +408,9 @@ func TestFleetQueueRuntimeFetchesInstructionOnlyInItsUpdate(t *testing.T) {
 		return fleetTestProof(c, session, 100, false), nil
 	}, launch: func(context.Context, ServiceConfig, FleetUpdateInstruction) error { t.Error("launched"); return nil }}
 	machine := Machine{ID: "@queue", HostID: "q", Session: session}
-	var generation uint64
 	pass := func() {
 		t.Helper()
-		q.observeFleetQueue(context.Background(), observer, machine, &generation)
+		q.observeFleetQueue(context.Background(), observer, machine)
 		done := make(chan fleetPollResult, 1)
 		done <- <-observer.pending // finish this pass's poll; the next pass collects it
 		observer.pending = done

@@ -23,8 +23,7 @@ type queueRuntimeReading struct {
 	failure    string
 }
 
-// publishQueueRuntimeReading snapshots the proof and its learned bound under
-// q.mu. Status can age that snapshot without taking the writer lock or probing.
+// Caller holds fleetRuntimeMu. Status ages this snapshot independently.
 func (q *Queue) publishQueueRuntimeReading(issue FleetProofIssue) {
 	p := q.fleetQueue.Proof
 	reading := queueRuntimeReading{session: q.fleetQueue.Session, failure: fleetProofFailure(p)}
@@ -82,31 +81,32 @@ func (q *Queue) ConfigureFleetService(c ServiceConfig) error {
 	sampler := installedControlCPUSampler(c)
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	copy := c
-	q.fleetService = &copy
 	q.diskHost = c.HostID
 	q.controlCPUSampler, q.controlCPU = sampler, controlCPUObservation{}
-	q.fleetQueue = &fleetQueueRuntime{Session: ID(), Host: c.HostID, OS: c.Detection.OS, Arch: c.Detection.Arch}
+	q.fleetRuntimeMu.Lock()
+	q.fleetService = &c
+	q.fleetQueue = &fleetQueueRuntime{Session: ID(), Host: c.HostID, OS: c.Detection.OS, Arch: c.Detection.Arch, instructionWaiting: q.fleetQueueInstructionWaiting(c.HostID)}
 	q.publishQueueRuntimeReading(fleetProofPending)
+	q.fleetRuntimeMu.Unlock()
 	q.republishReads()
 	return nil
 }
 
 func (q *Queue) runFleetQueueRuntime(ctx context.Context) {
-	q.mu.RLock()
+	q.fleetRuntimeMu.Lock()
 	c := q.fleetService
 	runtime := q.fleetQueue
-	q.mu.RUnlock()
+	q.fleetRuntimeMu.Unlock()
 	if c == nil || runtime == nil {
 		return
 	}
 	client, err := fleetClient(*c)
 	if err != nil {
-		q.mu.Lock()
+		q.fleetRuntimeMu.Lock()
 		if q.fleetQueue == runtime {
 			q.publishQueueRuntimeReading(fleetProofCollectionFailed)
 		}
-		q.mu.Unlock()
+		q.fleetRuntimeMu.Unlock()
 		return
 	}
 	observer := &workerFleetRuntime{config: *c, client: client, clock: q.clock, collect: func(ctx context.Context, c ServiceConfig, session string) (*FleetRuntimeProof, error) {
@@ -119,9 +119,8 @@ func (q *Queue) runFleetQueueRuntime(ctx context.Context) {
 	machine := Machine{ID: "@queue", HostID: c.HostID, Session: runtime.Session}
 	ticker := time.NewTicker(250 * time.Millisecond)
 	defer ticker.Stop()
-	var generation uint64
 	for {
-		q.observeFleetQueue(ctx, observer, machine, &generation)
+		q.observeFleetQueue(ctx, observer, machine)
 		select {
 		case <-ctx.Done():
 			return
@@ -130,25 +129,45 @@ func (q *Queue) runFleetQueueRuntime(ctx context.Context) {
 	}
 }
 
-// observeFleetQueue is one pass of the queue's own runtime loop. The queue never
-// checks in, so it gates its instruction fetch on its own state instead of a
-// reply: it asks only while its own update is due (#1393).
-func (q *Queue) observeFleetQueue(ctx context.Context, observer *workerFleetRuntime, machine Machine, generation *uint64) {
-	q.mu.RLock()
-	observer.instructionGated, observer.instructionWaiting = true, q.fleetQueueInstructionWaiting(machine.HostID)
-	q.mu.RUnlock()
-	proof := observer.observe(ctx, machine, true)
-	q.mu.Lock()
-	if q.fleetQueue != nil && q.fleetQueue.Session == machine.Session {
-		if proof != nil && (q.fleetQueue.Proof == nil || !proof.ObservedAt.Equal(q.fleetQueue.Proof.ObservedAt)) {
-			q.noteFleetProof(q.fleetQueue.Proof, proof, q.clock.Now())
-		}
-		q.fleetQueue.Proof = cloneFleetProof(proof)
-		q.publishQueueRuntimeReading(observer.proofIssue())
-		if *generation != observer.generation {
-			*generation = observer.generation
-			q.fleetQueue.ObservedAt = q.clock.Now()
-		}
+// Caller holds q.mu. Only committed queue state may request an instruction;
+// the HTTP handler rechecks authorization and custody when serving it.
+func (q *Queue) publishFleetQueueInstructionGate() {
+	if q.fleetQueue == nil {
+		return
 	}
-	q.mu.Unlock()
+	waiting := q.fleetQueueInstructionWaiting(q.fleetQueue.Host)
+	q.fleetRuntimeMu.Lock()
+	q.fleetQueue.instructionWaiting = waiting
+	q.fleetRuntimeMu.Unlock()
+}
+
+// Return one immutable proof together with the identity it belongs to.
+func (q *Queue) fleetQueueSnapshot() *fleetQueueRuntime {
+	q.fleetRuntimeMu.Lock()
+	defer q.fleetRuntimeMu.Unlock()
+	if q.fleetQueue == nil {
+		return nil
+	}
+	snapshot := *q.fleetQueue
+	return &snapshot
+}
+
+func (q *Queue) observeFleetQueue(ctx context.Context, observer *workerFleetRuntime, machine Machine) {
+	runtime := q.fleetQueueSnapshot()
+	if runtime == nil || runtime.Session != machine.Session {
+		return
+	}
+	observer.instructionGated, observer.instructionWaiting = true, runtime.instructionWaiting
+	proof := observer.observe(ctx, machine, true)
+	q.fleetRuntimeMu.Lock()
+	defer q.fleetRuntimeMu.Unlock()
+	current := q.fleetQueue
+	if current == nil || current.Session != machine.Session {
+		return
+	}
+	if proof != nil && (current.Proof == nil || !proof.ObservedAt.Equal(current.Proof.ObservedAt)) {
+		q.noteFleetProof(current.Proof, proof, q.clock.Now())
+	}
+	current.Proof = cloneFleetProof(proof)
+	q.publishQueueRuntimeReading(observer.proofIssue())
 }
