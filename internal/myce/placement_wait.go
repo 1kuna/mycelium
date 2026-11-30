@@ -78,6 +78,9 @@ func (q *Queue) targetWait(j *Job, scans ...*placementScan) *Hold {
 				kinds[kind] = true
 				targetMemoryOnly = targetMemoryOnly && kind == memoryWaitReason
 			}
+			if hold := nativeIsolationHostHold(candidate, m); hold != nil {
+				block(hold.Kind, hold.Reason)
+			}
 			if why := inventoryWaitingReason(m); !candidate.Spec.Needs.cpuOnly() && why != "" {
 				block("unknown_observation", why)
 			}

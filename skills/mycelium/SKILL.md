@@ -211,10 +211,13 @@ production stages you cannot submit yet.
   new submission key only if you choose to start from scratch.
   Read the per-target refusals in `no_eligible_host`. When preparation holds a
   worker, follow the preparation attempt and its exact worker report.
-  If a native isolation setup refusal pauses the job, read
-  `execution_cause.launch_refusal` in `myce status JOB_ID --json`. Give the
-  worker operator the job ID, attempt and cause. After repair, run
-  `myce resume JOB_ID` on the same job.
+  For a native isolation refusal, read `native_isolation_refusals` in
+  `myce status JOB_ID --json`. Mycelium tries other eligible hosts. If all
+  routes are blocked, give the host operators the job ID, attempts, and
+  checks in the hold. A fresh sandboxed native check clears the host-wide
+  failures it verifies. After repairing job-specific paths or grants, the
+  operator runs `myce host clear-isolation HOST`. The original job resumes
+  automatically when a route is available.
   A portability hint names an idle platform with room if you add and qualify a target or variant.
   For fleet idle time, use `myce status --sections idle --json` and read
   `idle.slots`. It shares the exact 168-hour slot totals with

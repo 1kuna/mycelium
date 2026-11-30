@@ -19,7 +19,7 @@ func hostMaintenanceCommand(ctx context.Context, args []string, out io.Writer) e
 		return hostDeviceCommand(ctx, args[1:], out)
 	}
 	if len(args) == 0 {
-		return errors.New("usage: myce host device disable|enable HOST DEVICE | myce host drain|disable|resume|status|budget|rebase-memory|placement|profile|role HOST [--config PATH] [--last-resort=true|false] [--role node|services|interactive] [--stop] [--reason TEXT] [--expected-return RFC3339] [--memory-budget-gb GiB] [--wait] [--timeout DURATION]")
+		return errors.New("usage: myce host device disable|enable HOST DEVICE | myce host drain|disable|resume|status|budget|rebase-memory|placement|profile|role|clear-isolation HOST [--config PATH] [--last-resort=true|false] [--role node|services|interactive] [--stop] [--reason TEXT] [--expected-return RFC3339] [--memory-budget-gb GiB] [--wait] [--timeout DURATION]")
 	}
 	action := args[0]
 	f := flag.NewFlagSet("host "+action, flag.ContinueOnError)
@@ -62,7 +62,7 @@ func hostMaintenanceCommand(ctx context.Context, args []string, out io.Writer) e
 		return errors.New("exactly one physical HOST is required")
 	}
 	switch action {
-	case "drain", "disable", "resume", "status", "budget", "rebase-memory", "placement", "profile", "role":
+	case "drain", "disable", "resume", "status", "budget", "rebase-memory", "placement", "profile", "role", "clear-isolation":
 	default:
 		return errors.New("unknown queue host action")
 	}

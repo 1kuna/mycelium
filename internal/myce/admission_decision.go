@@ -325,6 +325,7 @@ const (
 	predicateModelLogPolicy       AdmissionPredicate = "model_log_policy"
 	predicateModelProject         AdmissionPredicate = "model_project"
 	predicateNativeNetwork        AdmissionPredicate = "native_network"
+	predicateNativeIsolationSetup AdmissionPredicate = nativeIsolationSetup
 	predicatePlacementElsewhere   AdmissionPredicate = "placement_elsewhere"
 	predicatePreemptionPlacement  AdmissionPredicate = "preemption_placement"
 	predicatePreparationActive    AdmissionPredicate = "preparation_active"

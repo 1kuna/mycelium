@@ -1552,10 +1552,6 @@ func (q *Queue) retry(j *Job, why string) {
 
 // Admission refusal and planned stops do not spend infrastructure retry budgets.
 func (q *Queue) requeue(j *Job, why string, chargeInfrastructure bool) {
-	q.requeueWithPause(j, why, chargeInfrastructure, nil)
-}
-
-func (q *Queue) requeueWithPause(j *Job, why string, chargeInfrastructure bool, pause *JobPause) {
 	q.touchJob(j.ID)
 	if j.YieldPause != nil && !j.ReleaseConfirmed && !cancelled(j) {
 		// Planned stop expiry and missing heartbeats cannot surrender custody.
@@ -1667,8 +1663,8 @@ func (q *Queue) requeueWithPause(j *Job, why string, chargeInfrastructure bool, 
 	if pending := j.YieldPause; pending != nil {
 		j.YieldPause = nil
 		q.pauseJob(j, pending.Pause)
-	} else if pause != nil {
-		q.pauseJob(j, *pause)
+	} else if len(j.NativeIsolationRefusals) != 0 {
+		q.maintainNativeIsolationPause(j)
 	}
 	j.CheckpointInputExpiries = q.checkpointInputExpiries(j.Spec)
 }
@@ -1885,6 +1881,9 @@ func (q *Queue) maintainPass(plan, refreshStartReasons bool) {
 	for _, j := range q.liveJobs() {
 		// Machine attempts retain their exact device and host charge through kill;
 		// only their release acknowledgement can retire the stopping attempt.
+		if len(j.NativeIsolationRefusals) != 0 {
+			q.maintainNativeIsolationPause(j)
+		}
 		m := q.s.Machines[j.Machine]
 		// Shared handover preserves the same release fence for live legacy
 		// sessions. An expired stop deadline orders a kill; it is not release
@@ -2427,6 +2426,9 @@ func (q *Queue) complete(r Result, filesVerified bool, checkFailure NativeCheckF
 			q.pauseJob(j, JobPause{Reason: floor.Error(), CheckpointFloor: floor})
 			admissionRequeueOutcome(&outcome)
 		}
+	} else if !cancelled(j) && !oomFailure && !diskFailure && !wallFailure && automaticExtensionCheck(j) == nil && confirmedNativeIsolationRefusal(j, r) {
+		q.recordNativeIsolationRefusal(j, r)
+		q.requeue(j, "requeued after a host refused native isolation setup", false)
 	} else if cancelled(j) || j.State == "stopping" && (!r.Success || !plannedPriorityStop(j) || warmTail) && !oomFailure && !stageFailure && !diskFailure && !wallFailure && !wallTimeStopped(j) && !launchCapacityRefusal(r) && !poolPressure && !payloadDiskInterrupted(r) {
 		if cancelled(j) {
 			q.finishCancellation(j)
@@ -2466,11 +2468,6 @@ func (q *Queue) complete(r Result, filesVerified bool, checkFailure NativeCheckF
 		if checkFailure.JobID != "" {
 			j.NativeCheckFailures = []NativeCheckFailure{checkFailure}
 		}
-	} else if !oomFailure && confirmedNativeIsolationRefusal(j, r) {
-		// A worker setup refusal needs repair. Hold the exact released job
-		// before dispatch can offer it again, preserving its checkpoint and key.
-		reason := j.ExecutionCause.String()
-		q.requeueWithPause(j, reason, false, &JobPause{Reason: reason})
 	} else if !r.Success && !oomFailure && j.StartedAt == nil && j.ExecutionCause != nil && (j.ExecutionCause.Operation == "launch" && j.ExecutionCause.Class == launchRefused || r.Interrupted && j.ExecutionCause.Operation == "input_staging") {
 		q.noteInventoryRefusal(j)
 		// A prelaunch refusal or staging interruption is not a lost execution,
@@ -2573,6 +2570,9 @@ func (q *Queue) complete(r Result, filesVerified bool, checkFailure NativeCheckF
 		if state == "succeeded" {
 			q.recordAttemptLearning(j, r)
 			q.recordEntryCoverageSuccess(j, r.Machine)
+			if m := q.s.Machines[r.Machine]; j.Spec.ExtensionCheck != nil && !r.Interrupted && j.ReleaseConfirmed && m != nil && m.Session == r.Session {
+				q.clearNativeIsolationRefusals(hostID(m), j)
+			}
 		}
 		j.State = state
 	} else if q.entryCoverageFailure(j, r) {

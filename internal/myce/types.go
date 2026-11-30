@@ -524,6 +524,8 @@ type Job struct {
 	// queued job, as the projection computed it, so status never recomputes it.
 	wait *Hold
 
+	NativeIsolationRefusals map[string]NativeIsolationRefusal `json:"native_isolation_refusals,omitempty"`
+
 	SharedHostBackoff      map[string]SharedHostBackoff `json:"shared_host_backoff,omitempty"`
 	Pause                  *JobPause                    `json:"pause,omitempty"`
 	YieldPause             *YieldPause                  `json:"yield_pause,omitempty"`

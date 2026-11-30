@@ -474,6 +474,13 @@ func (q *Queue) changeHostMaintenance(host string, request HostMaintenanceReques
 	if err := q.validateMachineNames([]string{host}); err != nil {
 		return err
 	}
+	if request.Action == "clear-isolation" {
+		if request != (HostMaintenanceRequest{Action: "clear-isolation"}) {
+			return errors.New("clear-isolation cannot be combined with host policy edits")
+		}
+		q.clearNativeIsolationRefusals(host, nil)
+		return nil
+	}
 	if q.s.HostMaintenance == nil {
 		q.s.HostMaintenance = map[string]HostMaintenance{}
 	}

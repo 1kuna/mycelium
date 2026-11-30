@@ -292,6 +292,9 @@ func (q *Queue) placementDemandPolicy(j *Job, m *Machine) bool {
 	if j.State == "queued" && !q.admissionHold(j, m, q.stagingStorageHostHold(j, m), predicateStagingStorageFull) {
 		return false
 	}
+	if j.StartedAt == nil && !q.admissionHold(j, m, nativeIsolationHostHold(j, m), predicateNativeIsolationSetup) {
+		return false
+	}
 	if (j.StartedAt == nil || j.State == "queued") && (!q.admissionHold(j, m, reasonHold("shared_host_backoff", q.sharedHostBackoffReason(j, m)), predicateSharedHostBackoff) || !q.admissionHold(j, m, reasonHold("storage_root", q.storageRootReason(j, m)), predicateStorageRoot) || !q.admissionHold(j, m, reasonHold(stagingHostRetryHold, q.stagingHostRetryReason(j, m)), predicateStagingHostRetry)) {
 		return false
 	}

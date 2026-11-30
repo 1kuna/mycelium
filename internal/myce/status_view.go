@@ -266,6 +266,12 @@ func jobReason(j *Job, detail bool) string {
 		return j.Finding.Text()
 	}
 	reason := observeJobReason(j).text(j, true, detail)
+	if j.State == "queued" && len(j.NativeIsolationRefusals) != 0 {
+		if reason != "" {
+			reason += "; "
+		}
+		reason += "native isolation refused on " + nativeIsolationRefusalDetails(j)
+	}
 	if c := j.WorkerDataCleanup; c != nil {
 		if reason != "" {
 			reason += "; "
@@ -291,7 +297,7 @@ func jobReason(j *Job, detail bool) string {
 // its pause. Nil when nothing holds it.
 func JobHold(j *Job) *Hold {
 	if j.State == "paused" && j.Pause != nil {
-		if j.Hold != nil && (j.Hold.Kind == "paused" || j.Hold.Kind == checkpointFloorMissingHold || j.Hold.Kind == modelSnapshotResumeHold) {
+		if j.Hold != nil && (j.Hold.Kind == "paused" || j.Hold.Kind == checkpointFloorMissingHold || j.Hold.Kind == modelSnapshotResumeHold || j.Hold.Kind == nativeIsolationSetup) {
 			return j.Hold
 		}
 		return pauseHold(j)

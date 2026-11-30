@@ -108,6 +108,7 @@ var holdKinds = map[string]holdKind{
 	"shared_host_backoff":         {ownerQueue, "backing off a shared host whose owner needed it", "the host's owner pressure stays quiet for the measured recovery span", "wait; another eligible host can still take it"},
 	stagingHostRetryHold:          {ownerQueue, "retrying on another eligible host after input staging failed here", "another eligible host takes it, or no untried eligible host remains", "wait; nothing to do"},
 	stagingStorageHold:            {ownerStorage, "input staging ran out of storage before the command started", "another eligible host becomes available, or the job owner resumes after storage repair", "ask the worker owner to restore staging space, then pause and resume this job to retry"},
+	nativeIsolationSetup:          {ownerOperator, "native isolation setup refused", "an eligible host is available after a successful check or operator clear", "ask the host operator to repair the reported check and, if needed, run myce host clear-isolation HOST"},
 	"storage_root":                {ownerStorage, "a worker's storage root is unreachable", "the storage root is reachable again", "restore the worker's storage mount"},
 	productionParityHostHold:      {ownerConsumer, "production work is held to the machine kinds its project approved", "the project approves a machine kind that can run it", "compare outputs with the reference on a machine of a kind that can run it, then myce parity add --evidence JOB_ID"},
 	"no_matching_device":          {ownerConsumer, "no selected device is online and compatible", "a selected device is online and compatible", "check the device selector, or bring a selected device online"},
@@ -205,7 +206,7 @@ var holdEfficiencyCategories = map[string]string{
 	"pinned_model": "holds", checkpointTargetHold: "holds", checkpointFloorMissingHold: "holds", modelSnapshotResumeHold: "holds", "reservation": "holds", "unified_cuda_headroom": "holds",
 	"shared_host_backoff": "holds", "host_disabled": "holds", "reservation_active": "holds", "component_exclusion": "holds", "device_maintenance": "holds",
 	"waiting_for_builder": "preparation", "building": "preparation", "unprepared": "preparation", stagingHostRetryHold: "preparation",
-	"shared_input": "preparation", "shared_input_unreported": "preparation", stagingStorageHold: "preparation",
+	"shared_input": "preparation", "shared_input_unreported": "preparation", stagingStorageHold: "preparation", nativeIsolationSetup: "environment",
 	"no_buildable_worker": "environment", "deterministically_failed": "environment", "extension": "environment",
 	"missing_extension": "environment", "execution_coverage": "environment", "native_qualification": "environment",
 	"production_parity": "environment", productionParityHostHold: "environment", "capability": "environment", "log_policy": "environment",
@@ -309,6 +310,9 @@ func pauseHold(j *Job) *Hold {
 	} else if floor := j.Pause.CheckpointFloor; floor != nil {
 		h = newHold(checkpointFloorMissingHold, j.Pause.Reason)
 		h.Reason = floor.Error()
+	} else if j.Pause.NativeIsolation {
+		h = newHold(nativeIsolationSetup, j.Pause.Reason)
+		h.Reason = j.Pause.Reason
 	} else if j.Pause.Reason != "" {
 		h.Reason = "paused: " + j.Pause.Reason
 	}
