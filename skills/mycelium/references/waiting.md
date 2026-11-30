@@ -4,7 +4,7 @@ When `hold.target_limit` is present, its reason names the targets that restrict
 placement. Follow its consumer action. The underlying hold explains how
 admission resumes on the declared targets.
 
-Detail for "Classes" and "While it runs" in [the guide](../SKILL.md). Read the waiting reason once, then fix your authored needs, input or recipe, or name the next
+Detail for "Status and holds" in [the guide](../SKILL.md#5-status-and-holds). Read the waiting reason once, then fix your authored needs, input or recipe, or name the next
 owner and action on the existing work record. Unknown telemetry, unconfirmed
 cleanup, build offers and prepared environments are different states; only fresh
 reports prove progress. Don't erase custody, raise shared budgets, repeat
@@ -119,6 +119,13 @@ or offering the production job.
   `required_bytes` is the write size, `available_bytes` is measured free disk
   space (zero if omitted), and `limit_bytes` is the configured disk floor.
   After repair, pause and resume the same job to retry on the affected host.
+- Native isolation refusal: read `native_isolation_refusals` in
+  `myce status JOB_ID --json`. Mycelium tries other eligible hosts and pauses
+  the job only when every route is blocked; then give the host operators the
+  job ID, attempts and checks in the hold. A fresh sandboxed native check
+  clears the host-wide failures it verifies. After repairing job-specific
+  paths or grants, the operator runs `myce host clear-isolation HOST`, and the
+  original job resumes when a route is available.
 - `fan_out_dispatched`: inspect the piece's status for any remaining wait.
 - `staging_storage_full`: see [storage and disk holds](#storage-and-disk-holds).
 
@@ -289,6 +296,17 @@ free capacity first. A priority stop waits for exact release and respects
 eligibility and qualification. Usage balancing does not interrupt equal-tier
 work. [Scarce-host yield](https://github.com/1kuna/mycelium/blob/main/docs/design-proposal.md#scarce-host-yield)
 can move eligible finite work for a hard requirement with only one capable host.
+
+| Class | Use |
+| --- | --- |
+| `production` | User-facing work your project defines as production. Explicit targets, and each machine kind needs accepted output parity first (MY-19, MY-51). |
+| `deadline` | Work with a real owner-set deadline: `--class deadline --deadline RFC3339`. |
+| `experiment` | Default for research, previews and sweeps. A higher tier can stop and requeue it; work that cannot resume starts over. |
+| `ci`, `test` | Builds and test suites. Fitting native CPU jobs can use shared interactive hosts as a last resort. |
+| `batch`, `rollout`, `eval` | Bulk work for dedicated machines. |
+
+Order work with `after:` and the right class rather than pausing, local locks
+or holding back submissions, which hide work from the queue.
 
 A card-ready accelerator job can accumulate released host cores ahead of
 same-tier CPU backfill, including CPU maintenance resumes. Higher tiers keep

@@ -1,6 +1,6 @@
 # Pause, resume, resize and cancel
 
-Detail for job control in [the guide](../SKILL.md#while-it-runs). Each
+Detail for job control in [the guide](../SKILL.md#control). Each
 command keeps the job's ID and submission key.
 
 ## Pause and resume

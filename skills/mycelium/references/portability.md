@@ -1,6 +1,6 @@
 # Make a job portable
 
-Detail for "Make every job portable" in [the guide](../SKILL.md). Each section
+Detail for "Run anywhere" in [the guide](../SKILL.md#2-run-anywhere). Each section
 removes one kind of restriction. Start with the one `myce portability` names.
 
 ## Read the portability report
@@ -27,7 +27,9 @@ Read these fields:
 The resolve preview lists each eligible worker and names any missing input or
 environment, with the side that must fix it. Both commands are read-only:
 nothing is submitted, built or reserved. An eligible target is not proof your
-program works there; the first real run on a new machine type is.
+program works there; the first real run on a new machine type is. A waiting
+job's portability hint names an idle platform with room if you add and qualify
+a target or variant.
 
 Resolve and submission with `require_target` check whether the sized job fits
 the host RAM and device allowances with the pools empty. Current memory room

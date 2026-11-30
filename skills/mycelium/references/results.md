@@ -1,6 +1,6 @@
 # Results
 
-Detail for "Run a job" and "While it runs" in [the guide](../SKILL.md).
+Detail for "Results" in [the guide](../SKILL.md#6-results).
 
 ## Accepted output
 

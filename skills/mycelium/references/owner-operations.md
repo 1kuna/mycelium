@@ -1,9 +1,38 @@
-# Installed owner authority
+# Owner operations
 
-Read this only for a queue-owner write or release maintenance within existing
-task authority. Ordinary consumers use the installed CLI/Client.from_installed()
+Read this for machine membership and fleet health, or for a queue-owner write
+or release maintenance within existing task authority. Ordinary consumers use the installed CLI/Client.from_installed()
 and retain typed setup holds. Never open, print, copy, pass or set fleet
 credentials; never source authority env files or extract joining tokens.
+
+## Machines
+
+- **Add one:** run `myce invite` on a fleet machine and paste the printed line
+  into a terminal on the new machine. Laptops lend when idle, plugged in and
+  cool. Workers can join without a NAS. See the
+  [joining guide](https://github.com/1kuna/mycelium/blob/main/docs/operations.md#4-add-each-other-machine).
+- **Step away:** `myce leave` stops lending for now.
+- **Leave for good:** on the worker, `myce uninstall` waits for work that
+  cannot save to finish (`--now` restarts it elsewhere instead), moves
+  saving work through its checkpoints, and removes the local service and its
+  credential copy. `--dry-run` prints the plan. The worker then drops out of
+  fleet status.
+- **Host health:** `myce host status HOST` (see
+  [host status](wait-and-status.md#host-status)).
+  `workers[].machine.shared_host_pressure` shows the probe validity and the
+  measured cadence and delivery allowances on a shared host.
+- **Native isolation:** after repairing a job-specific path or grant, run
+  `myce host clear-isolation HOST`.
+- **Queue host load:** on an installed Linux queue host, the hypha row in
+  `myce status` shows measured control-plane CPU use beside the cores
+  available for admission (`hyphas[].control_plane_cpu_cores` in JSON).
+- **Fleet idle time:** `myce status --sections idle --json` reports
+  `idle.slots`, the same 168-hour slot totals `myce efficiency` uses,
+  including why compatible work waited. Add
+  `--idle-intervals --idle-since RFC3339` for one window's target predicates.
+- **Storage:** the compact `myce status` hypha line names missing or stalled
+  mounts. Keep storage-held jobs queued and route permission alerts to the
+  host operator.
 
 ## Supported owner-write route
 

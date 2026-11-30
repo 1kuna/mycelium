@@ -1,6 +1,6 @@
 # Wait and status
 
-Detail for [while it runs](../SKILL.md#while-it-runs). A field your installed
+Detail for [wait](../SKILL.md#4-wait) and [status](../SKILL.md#5-status-and-holds). A field your installed
 queue or worker doesn't return is unknown, not false.
 
 ## Waiting
