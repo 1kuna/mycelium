@@ -233,7 +233,9 @@ func TestSharedHostPressureQueuesRequireTarget(t *testing.T) {
 	}
 	var httpErr *HTTPError
 	tooLarge := s
-	tooLarge.Needs.HostMemoryGB = 1000
+	// An impossible hard minimum stays invalid even when a first-run hint
+	// can be reduced to fit the target (#2392).
+	tooLarge.Needs.MinHostMemoryGB = 1000
 	if _, err := q.Submit(tooLarge); !errors.As(err, &httpErr) || httpErr.Code != "no_qualified_target" {
 		t.Fatal("impossible shared-host capacity accepted under pressure", err)
 	}
