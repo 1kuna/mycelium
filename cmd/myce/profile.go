@@ -310,8 +310,8 @@ func runPreparedProfile(ctx context.Context, root string, p authoring.Profile, d
 	if token == "" {
 		token = os.Getenv("MYCE_TOKEN")
 	}
-	authority := runAuthority{Config: config, Joining: joining}
-	c, err := authority.client(address, token)
+	authority := myce.ClientAuthority{Config: config, Joining: joining}
+	c, err := authority.Client(address, token)
 	if err != nil {
 		return profileFailure(out, &r, 69, "queue_unavailable: cannot resolve queue authority; intent retained")
 	}

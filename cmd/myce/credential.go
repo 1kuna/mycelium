@@ -10,7 +10,6 @@ import (
 	"net/http"
 	"os"
 	"strings"
-	"syscall"
 
 	"mycelium/internal/myce"
 )
@@ -76,23 +75,4 @@ func issueCredentialFile(ctx context.Context, client myce.Client, request myce.Q
 	return json.NewEncoder(out).Encode(struct {
 		ID string `json:"id"`
 	}{issue.ID})
-}
-
-func readScopedCredentialFile(path string) (string, error) {
-	invalid := errors.New("cannot read scoped queue credential from a private regular MYCE_PROJECT_TOKEN_FILE")
-	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
-	if err != nil {
-		return "", invalid
-	}
-	defer file.Close()
-	info, err := file.Stat()
-	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 || info.Size() > 256 {
-		return "", invalid
-	}
-	data, err := io.ReadAll(io.LimitReader(file, 256))
-	token := strings.TrimSpace(string(data))
-	if err != nil || !myce.IsScopedQueueCredential(token) {
-		return "", invalid
-	}
-	return token, nil
 }
