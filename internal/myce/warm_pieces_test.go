@@ -703,7 +703,7 @@ func TestWarmPiecesBoundaryYieldsToCardGroup(t *testing.T) {
 	q, clock, _, s := warmFixture(t)
 	m := m3Machine()
 	m.Capabilities = append(m.Capabilities, warmPiecesCapability)
-	s.Needs.MinDeviceMemoryGB = 6
+	s.Needs.MemoryGB, s.Needs.MinDeviceMemoryGB = 6, 6
 	s.Needs.GPU = &GPUSelection{Devices: []string{"0"}}
 	s.AllowedMachines = []string{m.ID}
 	parent := submit(t, q, s)

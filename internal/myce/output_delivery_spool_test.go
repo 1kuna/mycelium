@@ -104,7 +104,7 @@ func TestOutputDeliverySpoolUsesManagedRetention(t *testing.T) {
 	}
 	spool := deliverySpoolPath(prepared, store.dir)
 	if got := job(t, q, prepared.ID); !deliveryPending(got) || store.state.PublishedAttempt != nil {
-		t.Fatalf("queue accepted the result before NAS verification: delivery=%+v local marker=%+v", got.Delivery, store.state.PublishedAttempt)
+		t.Fatalf("expected pending NAS delivery without a local cleanup marker: delivery=%+v marker=%+v", got.Delivery, store.state.PublishedAttempt)
 	}
 	retain := func() error { return w.retainWorkerFiles(ctx, store.dir, clock.Now()) }
 	if err := retain(); err != nil {

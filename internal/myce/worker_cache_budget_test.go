@@ -236,7 +236,7 @@ func TestDevWorkerCacheBudgetTrimsGrowingCache(t *testing.T) {
 		}
 		return next.After(clock.Now())
 	})
-	if _, err := clock.advance((time.Until(next) + time.Second).Seconds()); err != nil {
+	if _, err := clock.advance((next.Sub(clock.Now()) + time.Second).Seconds()); err != nil {
 		t.Fatal(err)
 	}
 	await(t, func() bool {
