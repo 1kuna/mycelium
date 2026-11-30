@@ -12,6 +12,9 @@ import (
 	"time"
 )
 
+// The original TEXT keys remain readable as legacy host evidence. Slot and
+// measured-fit keys use tagged BLOBs in the same table, sharing the writer,
+// indexes, and byte budget without rewriting the retained host history.
 const idleSchema = `
 CREATE TABLE IF NOT EXISTS host_idle_intervals (
   host TEXT NOT NULL,
@@ -63,14 +66,15 @@ func (q *Queue) openIdleHistory(path string) {
 }
 
 type idleStored struct {
-	host       string
+	series     idleSeries
 	start, end int64
 	evidence   HostIdleEvidence
+	slot       SlotRefusal
 	data       []byte
 }
 
 func (r idleStored) size() uint64 {
-	return uint64(len(r.data) + len(r.host) + len(r.evidence.Class) + len(r.evidence.State) + len(r.evidence.Reason) + 3*8)
+	return uint64(len(r.data) + len(r.series.key) + len(r.series.kind) + len(r.evidence.Class) + len(r.evidence.State) + len(r.evidence.Reason) + 3*8)
 }
 
 func (h *idleHistory) setBudget(report EvidenceRetention) {
@@ -118,8 +122,8 @@ func (h *idleHistory) flush(ctx context.Context) error {
 	allow, measured := h.allow, h.measured
 	rows := h.closed
 	h.closed, h.bytes = nil, 0
-	for host := range h.dirty {
-		rows = append(rows, h.open[host])
+	for series := range h.dirty {
+		rows = append(rows, h.open[series])
 	}
 	clear(h.dirty)
 	h.mu.Unlock()
@@ -146,11 +150,11 @@ func (h *idleHistory) persist(ctx context.Context, rows []idleStored, allow uint
 	// Build and encode before acquiring SQLite's writer. Neither this write
 	// nor any projection reads or takes the queue mutex.
 	type write struct {
-		Host, Class, State string
-		Reason             AdmissionPredicate
-		Start, End         int64
-		Bytes              uint64
-		Data               json.RawMessage
+		Key, Kind, Class, State string
+		Reason                  AdmissionPredicate
+		Start, End              int64
+		Bytes                   uint64
+		Data                    json.RawMessage
 	}
 	writes := make([]write, 0, len(rows))
 	var incoming uint64
@@ -158,7 +162,7 @@ func (h *idleHistory) persist(ctx context.Context, rows []idleStored, allow uint
 		if r.size() > allow {
 			continue
 		}
-		writes = append(writes, write{r.host, r.evidence.Class, r.evidence.State, r.evidence.Reason, r.start, r.end, r.size(), r.data})
+		writes = append(writes, write{r.series.kind + r.series.key, r.series.kind, r.evidence.Class, r.evidence.State, r.evidence.Reason, r.start, r.end, r.size(), r.data})
 		incoming += r.size()
 	}
 	if len(writes) == 0 && h.retained <= allow {
@@ -180,13 +184,15 @@ func (h *idleHistory) persist(ctx context.Context, rows []idleStored, allow uint
 		var existing uint64
 		err = tx.QueryRowContext(ctx, `SELECT COALESCE(SUM(i.bytes),0)
 FROM json_each(?) j JOIN host_idle_intervals i
-  ON i.host=j.value->>'Host' AND i.start=j.value->>'Start'`, data).Scan(&existing)
+  ON i.host=CASE WHEN j.value->>'Kind'='' THEN j.value->>'Key' ELSE CAST(j.value->>'Key' AS BLOB) END
+  AND i.start=j.value->>'Start'`, data).Scan(&existing)
 		if err != nil {
 			return err
 		}
 		retained += incoming - min(incoming, existing)
 		_, err = tx.ExecContext(ctx, `INSERT INTO host_idle_intervals(host,start,end,class,state,reason,bytes,data)
-SELECT value->>'Host',value->>'Start',value->>'End',value->>'Class',value->>'State',value->>'Reason',value->>'Bytes',value->'Data'
+SELECT CASE WHEN value->>'Kind'='' THEN value->>'Key' ELSE CAST(value->>'Key' AS BLOB) END,
+  value->>'Start',value->>'End',value->>'Class',value->>'State',value->>'Reason',value->>'Bytes',value->'Data'
 FROM json_each(?) WHERE true
 ON CONFLICT(host,start) DO UPDATE SET end=MAX(end,excluded.end)`, data)
 		if err != nil {
@@ -232,9 +238,14 @@ ON CONFLICT(host,start) DO UPDATE SET end=MAX(end,excluded.end)`, data)
 func (q *Queue) readIdleStatus(ctx context.Context, options *statusOptions, now time.Time) (*IdleReport, error) {
 	since := options.idleSince
 	if since.IsZero() {
-		since = now.Add(-7 * 24 * time.Hour)
+		since = now.Add(-idleReportWindow)
 	}
-	return q.idleReport(ctx, since, now, options.idleIntervals)
+	r, err := q.idleReport(ctx, since, now, options.idleIntervals)
+	if err != nil {
+		return nil, err
+	}
+	r.Slots, err = q.slotReport(ctx, since, now, options.idleIntervals)
+	return r, err
 }
 
 func (q *Queue) idleReport(ctx context.Context, since, through time.Time, intervals bool) (*IdleReport, error) {
@@ -284,7 +295,7 @@ func (r *IdleReport) readIntervals(ctx context.Context, db *sql.DB, since, throu
 	if intervals {
 		query += ",data"
 	}
-	query += " FROM host_idle_intervals WHERE end>? AND start<? ORDER BY host,start"
+	query += " FROM host_idle_intervals WHERE typeof(host)='text' AND end>? AND start<? ORDER BY host,start"
 	rows, err := db.QueryContext(ctx, query, since.UnixNano(), through.UnixNano())
 	if err != nil {
 		return err

@@ -423,7 +423,7 @@ func (q *Queue) captureObservationInputs(id string, options *statusOptions, borr
 		v.efficiencyView = q.efficiencyView
 	} else if id != "" {
 		// Job-only reads never return fleet diagnostics or their baselines.
-		s.EfficiencyHosts, s.EfficiencyHealth, s.StrandedDemand, s.Utilization = nil, nil, nil, nil
+		s.EfficiencyHosts, s.EfficiencyHealth, s.StrandedDemand = nil, nil, nil
 	}
 	healthEvents, externalMemory := s.Health.Events, maps.Clone(s.ExternalMemory)
 	s.Health.Events, s.ExternalMemory = nil, nil
@@ -990,6 +990,11 @@ func (q *Queue) statusSnapshotGeneration(options *statusOptions, contexts ...con
 	}
 	if err == nil && options != nil && contains(options.sections, "idle") {
 		out.Idle, err = q.readIdleStatus(ctx, options, out.Now)
+	}
+	if err == nil && options != nil && contains(options.sections, "efficiency") && out.Efficiency != nil {
+		report := *out.Efficiency
+		report.Utilization, err = q.slotReport(ctx, out.Now.Add(-idleReportWindow), out.Now, false)
+		out.Efficiency = &report
 	}
 	trimStatusSections(&out, options)
 	if options != nil && !options.full {

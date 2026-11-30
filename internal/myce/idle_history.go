@@ -13,9 +13,10 @@ import (
 	"time"
 )
 
-// IdleReport integrates one state per physical host. Durations are clipped to
-// the query window and summed before conversion to machine-hours.
+// IdleReport includes per-slot utilization and the original host-hour view.
+// Both count intervals clipped to the queue's requested time window.
 type IdleReport struct {
+	Slots          *UtilizationReport             `json:"slots,omitempty"`
 	Since          time.Time                      `json:"since"`
 	Through        time.Time                      `json:"through"`
 	MachineHours   float64                        `json:"idle_machine_hours_while_runnable_work_waited"`
@@ -96,7 +97,9 @@ type idleCapture struct {
 
 type idleObservation struct {
 	HostIdleEvidence
-	validUntil time.Time
+	validUntil     time.Time
+	inventoryUntil time.Time
+	slot           SlotRefusal
 }
 
 type idleHistory struct {
@@ -107,12 +110,12 @@ type idleHistory struct {
 	stopped   bool
 
 	mu       sync.Mutex
-	previous map[string]idleObservation
+	previous map[idleSeries]idleObservation
 	at       time.Time
 	revision uint64
-	open     map[string]idleStored
+	open     map[idleSeries]idleStored
 	closed   []idleStored
-	dirty    map[string]bool
+	dirty    map[idleSeries]bool
 	bytes    uint64
 	allow    uint64
 	measured bool
@@ -173,7 +176,7 @@ func (h *idleHistory) build() {
 	}
 }
 
-func projectIdleCapture(c idleCapture, at time.Time, previous map[string]idleObservation) (map[string]idleObservation, error) {
+func projectIdleCapture(c idleCapture, at time.Time, previous map[idleSeries]idleObservation) (map[idleSeries]idleObservation, error) {
 	source, err := c.index.capture.detachedQueue(context.Background(), at, nil, func(g *readGeneration) (state, *queueRecords, error) {
 		s, err := g.controlState()
 		if err != nil {
@@ -199,7 +202,7 @@ func projectIdleCapture(c idleCapture, at time.Time, previous map[string]idleObs
 	return source.idleObservations(c.trace, at, previous), nil
 }
 
-func (q *Queue) idleObservations(trace *admissionTrace, now time.Time, previous map[string]idleObservation) map[string]idleObservation {
+func (q *Queue) idleObservations(trace *admissionTrace, now time.Time, previous map[idleSeries]idleObservation) map[idleSeries]idleObservation {
 	hosts := map[string][]*Machine{}
 	inFlight, releases := map[string]int{}, map[string]int{}
 	var demand []*Job
@@ -255,7 +258,13 @@ func (q *Queue) idleObservations(trace *admissionTrace, now time.Time, previous 
 		}
 	}
 
-	result := make(map[string]idleObservation, len(hosts))
+	result := make(map[idleSeries]idleObservation, len(hosts))
+	jobs := make(map[string]*Job, len(demand))
+	for _, j := range demand {
+		jobs[j.ID] = j
+	}
+	q.memoryPlanning = newMemoryPlanningCache()
+	defer q.memoizeExtensionQualifications(nil)()
 	for host, members := range hosts {
 		slices.SortFunc(members, func(a, b *Machine) int { return strings.Compare(a.ID, b.ID) })
 		busy, custody := inFlight[host], releases[host]
@@ -263,6 +272,9 @@ func (q *Queue) idleObservations(trace *admissionTrace, now time.Time, previous 
 			Class: idleMachineClass(members), Maintenance: q.s.HostMaintenance[host].Mode,
 			ReadyDemand: &ready, InFlight: &busy, ReleaseCustody: &custody,
 		}}
+		targets := map[string]*Machine{}
+		validUntil := map[string]time.Time{}
+		readyWorker := map[string]bool{}
 		anyFresh, allObserved, allLeaving := false, true, true
 		for _, m := range members {
 			until := m.LastSeen.Add(q.machineLossTimeout(m.ID))
@@ -273,8 +285,10 @@ func (q *Queue) idleObservations(trace *admissionTrace, now time.Time, previous 
 			if fresh {
 				e.expire(until)
 			}
-			for _, m := range q.placementTargets(m) {
-				e.Targets = append(e.Targets, q.idleTarget(m, fresh, demand, trace))
+			validUntil[m.ID], readyWorker[m.ID] = until, fresh
+			for _, t := range q.placementTargets(m) {
+				e.Targets = append(e.Targets, q.idleTarget(t, fresh, demand, trace))
+				targets[targetKey(t)] = t
 			}
 		}
 		slices.SortFunc(e.Targets, func(a, b IdleTarget) int {
@@ -287,9 +301,29 @@ func (q *Queue) idleObservations(trace *admissionTrace, now time.Time, previous 
 		if anyFresh || allObserved {
 			e.Online = &anyFresh
 		}
-		e.keepDecisions(previous[host], trace, now)
+		key := idleSeries{key: host}
+		e.keepDecisions(previous[key], trace, now)
 		e.classify(allObserved, anyFresh)
-		result[host] = e
+		result[key] = e
+		slotDemand := make(map[*Machine][]idleSlotDemand, len(e.Targets))
+		for _, row := range e.Targets {
+			t := targets[row.Machine+"/"+row.Device]
+			route := idleSlotDemand{target: t, rows: row.Demand}
+			if len(t.groupMembers) == 0 {
+				slotDemand[t] = append(slotDemand[t], route)
+				continue
+			}
+			for _, member := range t.groupMembers {
+				slotDemand[member] = append(slotDemand[member], route)
+			}
+		}
+		// A card group contributes demand to its members without adding a slot.
+		for _, row := range e.Targets {
+			t := targets[row.Machine+"/"+row.Device]
+			if len(t.groupMembers) == 0 {
+				result[slotIdleSeries(t)] = q.observeSlot(q.s.Machines[t.ID], t, slotDemand[t], jobs, readyWorker[t.ID], validUntil[t.ID], result)
+			}
+		}
 	}
 	return result
 }
@@ -537,62 +571,89 @@ func (d IdleDecision) refused() bool {
 	return d.Outcome == AdmissionRejected || d.Outcome == AdmissionNotConsidered || d.Predicate == predicatePlacementElsewhere
 }
 
-func (h *idleHistory) observe(revision uint64, at time.Time, next map[string]idleObservation, valid bool) {
+func (h *idleHistory) observe(revision uint64, at time.Time, next map[idleSeries]idleObservation, valid bool) {
 	if h.open == nil {
-		h.open, h.dirty = map[string]idleStored{}, map[string]bool{}
+		h.open, h.dirty = map[idleSeries]idleStored{}, map[idleSeries]bool{}
 	}
-	for host, old := range h.previous {
-		if !at.After(h.at) {
-			break
+	displaced := !valid || revision != h.revision+1
+	for series, old := range h.previous {
+		if at.After(h.at) {
+			stop, gap := at, idleStaleInventory
+			if displaced {
+				stop, gap = h.at, idleDisplacedCapture
+			} else if !old.validUntil.IsZero() {
+				stop = minTime(stop, old.validUntil)
+			}
+			h.extend(series, h.at, stop, old)
+			if series.kind != fitSeries {
+				from := maxTime(h.at, stop)
+				if !displaced && !old.inventoryUntil.IsZero() && from.Before(old.inventoryUntil) {
+					cut := minTime(at, old.inventoryUntil)
+					h.extend(series, from, cut, unknownIdleObservation(series, old.Class, idleMissingReport))
+					from = cut
+				}
+				h.extend(series, from, at, unknownIdleObservation(series, old.Class, gap))
+			}
 		}
-		stop := at
-		if !valid || revision != h.revision+1 {
-			stop = h.at
-		} else if !old.validUntil.IsZero() && old.validUntil.Before(stop) {
-			stop = old.validUntil
-		}
-		h.extend(host, h.at, stop, old.HostIdleEvidence)
-		h.extend(host, maxTime(h.at, stop), at, HostIdleEvidence{Class: old.Class, State: idleUnknown})
-		if _, present := next[host]; valid && !present {
-			h.closeSpan(host)
-			delete(h.open, host)
-			delete(h.dirty, host)
+		if _, present := next[series]; valid && !present || !valid && series.kind == fitSeries {
+			h.closeSpan(series)
+			delete(h.open, series)
+			delete(h.dirty, series)
 		}
 	}
 	if !valid {
 		next = maps.Clone(h.previous)
-		for host, old := range next {
-			next[host] = idleObservation{HostIdleEvidence: HostIdleEvidence{Class: old.Class, State: idleUnknown}}
+		for series, old := range next {
+			if series.kind == fitSeries {
+				delete(next, series)
+			} else {
+				next[series] = unknownIdleObservation(series, old.Class, idleDisplacedCapture)
+			}
 		}
 	}
 	h.previous, h.at, h.revision = next, maxTime(h.at, at), revision
 }
 
-func (h *idleHistory) extend(host string, start, end time.Time, evidence HostIdleEvidence) {
+func unknownIdleObservation(series idleSeries, class, reason string) idleObservation {
+	e := idleObservation{HostIdleEvidence: HostIdleEvidence{Class: class, State: idleUnknown}}
+	if series.kind == slotSeries {
+		e.Reason = AdmissionPredicate(reason)
+	}
+	return e
+}
+
+func (h *idleHistory) extend(series idleSeries, start, end time.Time, e idleObservation) {
 	if !end.After(start) {
 		return
 	}
-	old, ok := h.open[host]
-	if ok && old.end == start.UnixNano() && reflect.DeepEqual(old.evidence, evidence) {
+	old, ok := h.open[series]
+	if ok && old.end == start.UnixNano() && old.slot == e.slot && reflect.DeepEqual(old.evidence, e.HostIdleEvidence) {
 		old.end = end.UnixNano()
-		h.open[host], h.dirty[host] = old, true
+		h.open[series], h.dirty[series] = old, true
 		return
 	}
-	data, err := json.Marshal(evidence)
+	var value any
+	switch series.kind {
+	case slotSeries:
+		value = e.slot
+	case "":
+		value = e.HostIdleEvidence
+	}
+	data, err := json.Marshal(value)
 	if err != nil {
 		return
 	}
 	if ok {
-		h.closeSpan(host)
+		h.closeSpan(series)
 	}
-	h.open[host], h.dirty[host] = idleStored{host: host, start: start.UnixNano(), end: end.UnixNano(), evidence: evidence, data: data}, true
+	h.open[series], h.dirty[series] = idleStored{series: series, start: start.UnixNano(), end: end.UnixNano(),
+		evidence: e.HostIdleEvidence, slot: e.slot, data: data}, true
 }
 
-func (h *idleHistory) closeSpan(host string) {
-	old := h.open[host]
-	if h.dirty[host] && old.size() <= h.allow-min(h.allow, h.bytes) {
-		// Persist the encoded payload. The decoded form is only needed to
-		// extend a host's current interval across equivalent observations.
+func (h *idleHistory) closeSpan(series idleSeries) {
+	old := h.open[series]
+	if h.dirty[series] && old.size() <= h.allow-min(h.allow, h.bytes) {
+		// The decoded evidence is only needed to extend the current interval.
 		old.evidence = HostIdleEvidence{Class: old.evidence.Class, State: old.evidence.State, Reason: old.evidence.Reason}
 		h.closed = append(h.closed, old)
 		h.bytes += old.size()
@@ -600,6 +661,10 @@ func (h *idleHistory) closeSpan(host string) {
 }
 
 func (r IdleReport) Lines() []string {
+	if r.Slots != nil {
+		return r.Slots.lines()
+	}
+	// Readers can still format a host-only report from an older queue.
 	lines := []string{fmt.Sprintf("idle machine-hours while runnable work waited: %.3f (%s to %s)", r.MachineHours, r.Since.Format(time.RFC3339), r.Through.Format(time.RFC3339))}
 	for _, kind := range slices.Sorted(maps.Keys(r.ByMachineClass)) {
 		class := r.ByMachineClass[kind]

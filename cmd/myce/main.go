@@ -412,7 +412,7 @@ func runWithJoiningDiscovery(args []string, probe myce.MachineProbe, joiningDisc
 	statusSectionDetail := f.Bool("section-detail", false, "include all retained evidence for the selected sections")
 	statusSections := f.String("sections", "", "status detail sections: jobs,machines,storage,work,alerts,health,efficiency,usage,diagnostics,idle")
 	idleSince := f.String("idle-since", "", "start of idle history window (RFC3339, defaults to seven days ago)")
-	idleIntervals := f.Bool("idle-intervals", false, "include per-host idle interval evidence")
+	idleIntervals := f.Bool("idle-intervals", false, "include per-slot and host idle interval evidence")
 	statusJobs := f.String("jobs", "", "status jobs: active,recent,all")
 	statusLimit := new(int)
 	if args[0] == "status" {

@@ -699,7 +699,6 @@ type efficiencyDiagnostics struct {
 	baselines    map[string]efficiencyBaseline
 	baselineJSON json.RawMessage
 	signals      []EfficiencySignal
-	utilization  utilizationObservation
 	applied      bool
 }
 
@@ -718,7 +717,6 @@ func (q *Queue) prepareEfficiencyDiagnostics(ctx context.Context) (*efficiencyDi
 	// their backlog/target projections, as the aggregate status path does.
 	// strandedDemand keeps a separate scan because it relaxes project policy.
 	scan := v.placementScan()
-	categories, kinds := map[string]string{}, map[string]string{}
 	portability := map[projectPortabilityKey]ProjectPortability{}
 	for _, j := range v.liveJobs() {
 		if j.State == "queued" && !cancelled(j) {
@@ -742,8 +740,7 @@ func (q *Queue) prepareEfficiencyDiagnostics(ctx context.Context) (*efficiencyDi
 					}
 				}
 			}
-			categories[j.ID], kinds[j.ID] = hold.efficiencyCategory(), hold.Kind
-			d.blockers[j.ID] = efficiencyBlockerObservation{Category: categories[j.ID], Stranded: len(stranded) > 0, Attempt: j.Attempt, Session: j.Session, Queued: j.Queued}
+			d.blockers[j.ID] = efficiencyBlockerObservation{Category: hold.efficiencyCategory(), Stranded: len(stranded) > 0, Attempt: j.Attempt, Session: j.Session, Queued: j.Queued}
 			if j.Efficiency != nil {
 				j.Efficiency.advance(v.clock.Now())
 				j.Efficiency.Blocker, j.Efficiency.Stranded = d.blockers[j.ID].Category, len(stranded) > 0
@@ -752,8 +749,6 @@ func (q *Queue) prepareEfficiencyDiagnostics(ctx context.Context) (*efficiencyDi
 		}
 	}
 	v.s.StrandedDemand = d.stranded
-	d.utilization = v.observeUtilization(categories, kinds)
-	v.s.Utilization = v.s.Utilization.observe(d.utilization)
 	d.report = v.efficiencyReport()
 	d.report.Portability = slices.Collect(maps.Values(portability))
 	slices.SortFunc(d.report.Portability, func(a, b ProjectPortability) int {
@@ -790,8 +785,6 @@ func (q *Queue) applyEfficiencyDiagnostics(d *efficiencyDiagnostics) {
 	}
 	q.s.EfficiencyAt = d.report.At
 	q.s.StrandedDemand = d.stranded
-	// Credit from the live ledger, not the capture's projection of it.
-	q.s.Utilization = q.s.Utilization.observe(d.utilization)
 	q.s.EfficiencyHealth = d.baselines
 	q.efficiencyHealthJSON = d.baselineJSON
 	d.applied = true
@@ -922,7 +915,6 @@ func (q *Queue) efficiencyReport() *EfficiencyReport {
 		}
 	}
 	r.WastedWindows = wastedWindows(r.Wasted, now)
-	r.Utilization = q.s.Utilization.report(now)
 	if cpuAttempts > 0 {
 		r.CPUStatus = "measured retained attempts"
 		if cpuPartial || cpuAttempts < resourceAttempts || r.ResourceAttemptsDropped > 0 {

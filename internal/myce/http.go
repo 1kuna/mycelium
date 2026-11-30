@@ -265,7 +265,15 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 		a.Queue.mu.RLock()
 		report := a.Queue.efficiencyView
 		a.Queue.mu.RUnlock()
-		respond(w, report, nil) // immutable projection; encoding stays outside q.mu.
+		if report == nil {
+			respond(w, report, nil)
+			return
+		}
+		out := *report
+		now := a.Queue.clock.Now()
+		var err error
+		out.Utilization, err = a.Queue.slotReport(r.Context(), now.Add(-idleReportWindow), now, false)
+		respondOperation(w, &out, err, "efficiency_unavailable")
 	})
 	mux.HandleFunc("GET /api/inspection", func(w http.ResponseWriter, r *http.Request) {
 		s, err := a.Queue.publicSnapshot(r.Context())
