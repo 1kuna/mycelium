@@ -103,6 +103,7 @@ for source in ('planner_snapshot', 'planner_status'):
     SUPPLEMENTAL_CONSUMERS[f'internal/myce/{source}.go'] = ('scenario_backend_test.go',)
 SUPPLEMENTAL_CONSUMERS['internal/myce/idle_admission.go'] = ('idle_history_test.go',)
 SUPPLEMENTAL_CONSUMERS['internal/myce/placement_support.go'] = ('resolve_test.go',)
+SUPPLEMENTAL_CONSUMERS['internal/myce/placement_wait.go'] = ('environment_dead_end_test.go', 'fan_out_test.go')
 SUPPLEMENTAL_CONSUMERS['internal/myce/worker_memory_refusal.go'] = ('launch_capacity_test.go',)
 # The Linux owner probe and its constructor are exercised by the owner-signal tests.
 SUPPLEMENTAL_CONSUMERS['internal/myce/owner_signals_darwin.go'] = ('owner_freeze_test.go',)
