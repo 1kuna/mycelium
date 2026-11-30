@@ -252,6 +252,7 @@ func (q *Queue) plannerJob(j *Job, reports []*Machine, targets map[string][]*Mac
 				continue
 			}
 			v := plannerVariant(q, candidate, target)
+			v.PreferenceMisses, _ = placementPreferences(j, target)
 			v.Wait = wait
 			if wait.Kind == "" {
 				q.admissionTrace.record(j.ID, target, AdmissionNotSelected, predicateSelectionOrder)
@@ -387,11 +388,18 @@ func (q *Queue) plannerCandidate(j *Job, m *Machine, scan *placementScan) (*Job,
 		if policy != nil || !q.checkpointReady(j, m) {
 			return nil, planner.Reason{}
 		}
-		candidate := q.fanOutCandidateWithResources(j, m, nil)
-		if candidate == nil {
-			return nil, planner.Reason{}
+		var blocked *Job
+		var wait planner.Reason
+		for candidate := range q.fanOutPieces(j, m) {
+			reason := q.plannerLaunchWait(candidate, m, scan)
+			if reason.Kind == "" && q.batchResourcesFitWithScan(candidate, m, nil) {
+				return fanOutBatch(j, candidate), reason
+			}
+			if blocked == nil && reason.Kind != "" {
+				blocked, wait = candidate, reason
+			}
 		}
-		return candidate, q.plannerLaunchWait(candidate, m, scan)
+		return blocked, wait
 	}
 	var blocked *Job
 	var wait planner.Reason
@@ -418,10 +426,29 @@ func (q *Queue) plannerCandidate(j *Job, m *Machine, scan *placementScan) (*Job,
 		}
 	}
 	for i, candidate := range variants {
-		if !memorySizingTargetShapeFits(candidate, m) || !toolsFit(candidate, m) || !nativeNetworkFits(candidate, m) {
+		if !memorySizingTargetShapeFits(candidate, m) || !toolsFit(candidate, m) {
+			continue
+		}
+		if !nativeNetworkFits(candidate, m) {
+			code := "native_isolation_unavailable"
+			if candidate.Spec.ephemeral() && !contains(m.Capabilities, ephemeralCapability) {
+				code = ephemeralIsolationHold
+			}
+			if blocked == nil {
+				blocked = candidate
+				wait = planner.Reason{Kind: planner.NeedsOwner, Code: code,
+					Summary: q.targetFitReason("native network isolation", candidate, m),
+					Next:    "qualify the worker's native isolation"}
+			}
 			continue
 		}
 		if policy != nil {
+			if policy.Kind == hostAvoidanceHold {
+				sized := q.sizeQualifiedCandidate(j, candidate, m, i)
+				if room := q.plannerPoolCapacity(sized, m); room.Kind != "" {
+					return sized, room
+				}
+			}
 			return candidate, plannerPolicyReason(policy)
 		}
 		if !sharedInputsFit(candidate.Spec, m) {
@@ -473,6 +500,10 @@ func plannerPolicyReason(h *Hold) planner.Reason {
 }
 
 func (q *Queue) plannerLaunchWait(j *Job, m *Machine, scan *placementScan) planner.Reason {
+	if j.Spec.Needs.cpuOnly() && cpuIsolationDiagnostic(m.CPUIsolation) == cpuIsolationUnavailable {
+		return planner.Reason{Kind: planner.NeedsOwner, Code: cpuIsolationUnavailable,
+			Summary: cpuTargetReason(m), Next: "qualify CPU isolation on the worker"}
+	}
 	if why := q.capReasonFor(j, m); why != "" {
 		return planner.Reason{Kind: planner.StartingSoon, Code: string(predicateProjectCapacity), Detail: why}
 	}
@@ -497,12 +528,29 @@ func (q *Queue) plannerLaunchWait(j *Job, m *Machine, scan *placementScan) plann
 		return planner.Reason{Kind: planner.CannotRun}
 	}
 	if why := hostFitFailure(m, j.Spec.Needs.MemoryGB, j.Spec.Needs.HostMemoryGB); why != "" {
+		if room := q.plannerPoolCapacity(j, m); room.Kind != "" {
+			return room
+		}
 		return planner.Reason{Kind: planner.WaitingForMemory, Machine: m.ID, Pool: "ram",
 			Need:      plannerBytes(hostNeed(m, j.Spec.Needs.MemoryGB, j.Spec.Needs.HostMemoryGB)),
 			Available: plannerBytes(m.FreeHostMemoryGB), Measured: m.HostMemoryMeasured && m.HostMemoryError == "", Detail: why}
 	}
-	if q.workerRAMGate(j, m) != nil || !q.poolCustodyAllows(j, m) || m.FreeMemoryGB < j.Spec.Needs.MemoryGB {
-		return planner.Reason{Kind: planner.WaitingForMemory}
+	if !q.poolCustodyAllows(j, m) {
+		return planner.Reason{Kind: planner.WaitingForMemory, Code: "memory_pool_custody", Detail: q.poolCustodyWaitingReason(j, m)}
+	}
+	if q.workerRAMGate(j, m) != nil {
+		if room := q.plannerPoolCapacity(j, m); room.Kind != "" {
+			return room
+		}
+		return planner.Reason{Kind: planner.WaitingForMemory, Pool: "ram"}
+	}
+	if m.FreeMemoryGB < j.Spec.Needs.MemoryGB {
+		if room := q.plannerPoolCapacity(j, m); room.Kind != "" {
+			return room
+		}
+		return planner.Reason{Kind: planner.WaitingForMemory, Pool: "card/" + m.Device,
+			Need: plannerBytes(j.Spec.Needs.MemoryGB), Available: plannerBytes(m.FreeMemoryGB),
+			Measured: m.MemoryMeasured && m.MemoryError == ""}
 	}
 	if !cpuFits(j, m) || !q.batchCPUCeilingFits(j, m, scan) {
 		return planner.Reason{Kind: planner.StartingSoon, Pool: "cores", Code: "cpu_allowance",
@@ -513,12 +561,30 @@ func (q *Queue) plannerLaunchWait(j *Job, m *Machine, scan *placementScan) plann
 		return planner.Reason{Kind: planner.StartingSoon}
 	}
 	if !q.fitsResources(j, m, m.FreeMemoryGB) {
+		if room := q.plannerPoolCapacity(j, m); room.Kind != "" {
+			return room
+		}
 		return planner.Reason{Kind: planner.StartingSoon}
 	}
-	if !q.hostBackfillAllows(j, m, q.hostBackfillFences(scan)[hostID(m)]) {
-		return planner.Reason{Kind: planner.StartingSoon}
+	if head := q.hostBackfillBlocker(j, m, q.hostBackfillFences(scan)[hostID(m)]); head != nil {
+		return planner.Reason{Kind: planner.StartingSoon, Code: "backfill_reservation",
+			Detail: "waiting for capacity reserved for job " + head.ID}
 	}
 	return planner.Reason{}
+}
+
+func (q *Queue) plannerPoolCapacity(j *Job, m *Machine) planner.Reason {
+	if !pooledMemory(j) {
+		return planner.Reason{}
+	}
+	why := q.poolCapacityFailure(j, m)
+	if why == "" && memoryPools(j).capacityWait() {
+		why = "a measured pool that covers the required reservation is unavailable"
+	}
+	if why == "" {
+		return planner.Reason{}
+	}
+	return planner.Reason{Kind: planner.NeedsYou, Code: "memory_capacity", Detail: why}
 }
 
 func (q *Queue) preparationPlacementWait(m *Machine) planner.Reason {

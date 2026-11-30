@@ -214,23 +214,36 @@ func (q *Queue) fanOutCapHold(j *Job) *Hold {
 }
 
 func (q *Queue) fanOutCandidateWithResources(j *Job, m *Machine, resources map[batchResourceKey]batchResourceRoom) *Job {
-	if j.State != "queued" || absoluteStartBy(j) && expired(j.Spec.StartBy, q.clock.Now()) || !dependencyReady(j) || cancelled(j) || j.FanOut == nil || j.FanOut.Next >= len(j.Spec.FanOut.Pieces) || q.fanOutCapHold(j) != nil || !q.placementAllowed(j, m) || !q.checkpointReady(j, m) {
-		return nil
-	}
-	// Each piece is an ordinary serial job: reuse ordinary eligibility and
-	// release planning.
-	candidates, _ := extensionCandidates(j, m, true, true)
-	for _, candidate := range candidates {
-		candidate.Spec.Args = append(slices.Clone(candidate.Spec.Args), j.Spec.FanOut.Pieces[j.FanOut.Next].Args...)
-		candidate = q.memoryCandidateOwned(candidate, m)
+	for candidate := range q.fanOutPieces(j, m) {
 		if q.capReasonFor(candidate, m) == "" && q.batchResourcesFitWithScan(candidate, m, resources) {
-			candidate.Spec.FanOut = j.Spec.FanOut
-			candidate.FanOut = j.FanOut
-			candidate.Batch = &BatchWork{Parent: j.ID, Pieces: []FanOutPiece{j.Spec.FanOut.Pieces[j.FanOut.Next]}, Concurrency: 1, ShareXPU: j.Spec.FanOut.ShareXPU}
-			return candidate
+			return fanOutBatch(j, candidate)
 		}
 	}
 	return nil
+}
+
+func (q *Queue) fanOutPieces(j *Job, m *Machine) func(func(*Job) bool) {
+	return func(yield func(*Job) bool) {
+		if j.State != "queued" || absoluteStartBy(j) && expired(j.Spec.StartBy, q.clock.Now()) || !dependencyReady(j) || cancelled(j) || j.FanOut == nil || j.FanOut.Next >= len(j.Spec.FanOut.Pieces) || q.fanOutCapHold(j) != nil || !q.placementAllowed(j, m) || !q.checkpointReady(j, m) {
+			return
+		}
+		// Each piece is an ordinary serial job: reuse ordinary eligibility and
+		// release planning.
+		candidates, _ := extensionCandidates(j, m, true, true)
+		for _, candidate := range candidates {
+			candidate.Spec.Args = append(slices.Clone(candidate.Spec.Args), j.Spec.FanOut.Pieces[j.FanOut.Next].Args...)
+			if !yield(q.memoryCandidateOwned(candidate, m)) {
+				return
+			}
+		}
+	}
+}
+
+func fanOutBatch(j, candidate *Job) *Job {
+	candidate.Spec.FanOut = j.Spec.FanOut
+	candidate.FanOut = j.FanOut
+	candidate.Batch = &BatchWork{Parent: j.ID, Pieces: []FanOutPiece{j.Spec.FanOut.Pieces[j.FanOut.Next]}, Concurrency: 1, ShareXPU: j.Spec.FanOut.ShareXPU}
+	return candidate
 }
 
 // Called inside assignment's existing transaction, after the current planner

@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 )
@@ -141,7 +142,11 @@ func TestInstalledWorkerNASFreeSiblingModelRoot(t *testing.T) {
 	m.UnavailableRoots = w.sampleStorageRoots(ctx, c.Checkpoints)
 	check(t, q, m, nil)
 	call := addModelCall(t, q, "experiment")
-	expectWorkerStorageHold(t, q, call.ID, "model")
+	held, err := q.jobSnapshot(call.ID)
+	if err != nil || held.State != "queued" || held.Hold == nil || held.Hold.Kind != "storage_root" ||
+		!strings.Contains(held.Hold.Detail, "model unavailable") {
+		t.Fatalf("expected model storage wait: %+v, %v", held, err)
+	}
 
 	mounted = true
 	m.UnavailableRoots = w.sampleStorageRoots(ctx, c.Checkpoints)

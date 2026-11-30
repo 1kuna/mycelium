@@ -128,6 +128,7 @@ type Variant struct {
 	DiskBytes             map[string]int64 // Affected volume IDs. The first machine volume also guards admission.
 	Preparing             bool
 	Fallback              bool   // An explicitly opted-in CPU path for GPU work.
+	PreferenceMisses      int    // Authored preferences, after hard requirements.
 	HintsFit              bool   // The target can satisfy the job's advisory resource hints.
 	Wait                  Reason // A temporary launch or custody constraint on this route.
 }

@@ -466,7 +466,7 @@ func (q *Queue) poolAllowance(m *Machine) float64 {
 
 func (q *Queue) addPoolBackfillHeads(scan *placementScan, demands []*Job, live map[string]bool) {
 	byHost := map[string][]*hostBackfillDemand{}
-	ready := map[string]bool{}
+	ready := map[string]string{}
 	for _, m := range scan.machines {
 		host := hostID(m)
 		existing := scan.hostBackfill[host]
@@ -503,7 +503,14 @@ func (q *Queue) addPoolBackfillHeads(scan *placementScan, demands []*Job, live m
 					}
 				}
 				if !cpuDrain && q.fits(candidate, m, m.FreeMemoryGB) && q.batchSlotFree(m, candidate) && q.poolCustodyAllows(candidate, m) && q.workerRAMGate(candidate, m) == nil {
-					ready[j.ID] = true
+					if first, ok := ready[j.ID]; !ok {
+						ready[j.ID] = host
+					} else if first != host {
+						ready[j.ID] = ""
+					}
+					if !candidate.Spec.Needs.cpuOnly() && q.immediateProjectionFits(candidate, m, scan) {
+						byHost[host] = append(byHost[host], &hostBackfillDemand{job: candidate, machine: m, pooled: true, readyCard: true})
+					}
 					continue
 				}
 				byHost[host] = append(byHost[host], &hostBackfillDemand{job: candidate, machine: m, pooled: true, cpuDrain: existing})
@@ -513,19 +520,18 @@ func (q *Queue) addPoolBackfillHeads(scan *placementScan, demands []*Job, live m
 	for host, choices := range byHost {
 		set := &candidateSet{q: q, scores: map[string]float64{}, actives: map[string]float64{}}
 		var stages []*hostBackfillDemand
+		choices = slices.DeleteFunc(choices, func(c *hostBackfillDemand) bool {
+			first, available := ready[c.job.ID]
+			return available && (!c.readyCard || first != host)
+		})
 		for _, c := range choices {
-			if !ready[c.job.ID] {
-				set.jobs = append(set.jobs, c.job)
-				if c.job.Spec.After != nil {
-					stages = append(stages, c)
-				}
+			set.jobs = append(set.jobs, c.job)
+			if c.job.Spec.After != nil {
+				stages = append(stages, c)
 			}
 		}
 		var head *hostBackfillDemand
 		for _, c := range choices {
-			if ready[c.job.ID] {
-				continue
-			}
 			if head == nil || q.hostBackfillBefore(c.job, head.job, c.machine, set) {
 				head = c
 			}
