@@ -90,6 +90,7 @@ func TestSharedQueuePostgresRootsMountedElsewhere(t *testing.T) {
 	// first member's mount, then is interrupted.
 	resume := spec("experiment")
 	resume.AllowedMachines = []string{"first-host", "recovery-worker"}
+	resume.RequirementReasons = map[string]string{"host": "data_residency: exercise the two workers with the shared checkpoint and model mounts"}
 	resume.SharedInputs = map[string]SharedInput{"weights": {NAS: "models/weights.bin", SHA256: digestBytes([]byte(weights)), SizeBytes: int64(len(weights))}}
 	resume.Run.Command = []string{"sh", "-ec", `grep -q '"generation":1' "$MYCE_CHECKPOINT_DIR/state.json"; test "$(cat "$MYCE_INPUT_WEIGHTS")" = "` + weights + `"`}
 	resumed := submit(t, old, resume)
