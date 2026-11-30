@@ -44,6 +44,14 @@ class RelatedTests(unittest.TestCase):
                     ('.', '^(TestChanged|TestLocal)$')])
                 # An ancestor still selects the entire requested branch batch.
                 self.assertEqual(related.select('HEAD~1'), related.select('base'))
+                scenario = pathlib.Path('internal/scenario')
+                scenario.mkdir(parents=True)
+                (scenario / 'wire.go').write_text('package scenario\n')
+                self.assertEqual(related.select('base'), [
+                    ('.', '^(TestChanged|TestLocal)$'),
+                    ('cmd/myce', '^(TestScenarioWorker)$'),
+                    ('internal/myce', '^(TestScenario)$'),
+                ])
             finally:
                 os.chdir(previous)
 

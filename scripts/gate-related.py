@@ -258,6 +258,11 @@ def select(base):
         if not name.endswith('.go'):
             continue
         path = pathlib.Path(name)
+        if path.parent == pathlib.Path('internal/scenario'):
+            packages.setdefault(pathlib.Path('internal/myce'), set()).add('TestScenario')
+            if path.name in ('client.go', 'wire.go'):
+                packages.setdefault(pathlib.Path('cmd/myce'), set()).add('TestScenarioWorker')
+            continue
         # Tagged worker defaults run in the standalone CLI smoke fixture, not
         # the core package's in-process synthetic host.
         if name == 'internal/myce/worker_probes_fake.go':
