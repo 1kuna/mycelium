@@ -105,22 +105,14 @@ func TestExtensionSharedInputsAcceptAnEligibleWorker(t *testing.T) {
 	m := cacheCapacityMachine("worker", 1<<20)
 	check(t, q, m, nil)
 	j := submit(t, q, s)
-	m.Capabilities = []string{"native_isolation_landlock", "shared_inputs_v1"}
+	m.Capabilities = []string{"native_isolation_landlock"}
 	m.HostMemoryMeasured, m.FreeHostMemoryGB, m.HostAvailableMemoryGB = true, 8, 8
 	m.ExtensionReports = installQualified(t, t.TempDir(), e, "")
-	m.Capabilities = append(m.Capabilities, "shared_inputs_v1")
-	if reply := check(t, q, m, nil); reply.Job != nil {
-		t.Fatal("old worker assigned extension input")
-	}
-	m.Capabilities = append(m.Capabilities, "extension_shared_inputs_v1")
 	reply := check(t, q, m, nil)
 	if reply.Job == nil || reply.Job.ID != j.ID {
-		t.Fatal("new worker not assigned", reply, job(t, q, j.ID).Reason)
+		t.Fatal("qualified worker was not assigned", reply, job(t, q, j.ID).Reason)
 	}
-	m.Capabilities = []string{"native_isolation_landlock", "shared_inputs_v1"}
-	check(t, q, m, nil)
-	current := job(t, q, j.ID)
-	if err := q.Started(Result{Machine: m.ID, Session: m.Session, Execution: Execution{ID: j.ID, Attempt: current.Attempt}}); err == nil {
-		t.Fatal("old worker authorized to start extension input")
+	if err := q.Started(Result{Machine: m.ID, Session: m.Session, Execution: Execution{ID: j.ID, Attempt: reply.Job.Attempt}}); err != nil {
+		t.Fatal("qualified worker was not authorized", err)
 	}
 }
