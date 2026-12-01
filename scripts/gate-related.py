@@ -312,7 +312,9 @@ def select(base):
             packages.setdefault(pathlib.Path('cmd/myce'), set()).update((
                 'TestProfilePerItemDev', 'TestProfileLocalSharedInputIdentity',
                 'TestProfileUrgencyOverridesFrozenReceipt', 'TestAdapterStrictSelectedEntryAndLiteralArgs',
-                'TestProfileImportInterruptedAndRecovered', 'TestProfileQueueFailurePersistsIntent'))
+                'TestProfileImportInterruptedAndRecovered'))
+            packages.setdefault(pathlib.Path('internal/authoring'), set()).add('TestProfileOSOnlyPrebuiltError')
+            packages.setdefault(pathlib.Path('internal/submission'), set()).add('TestProfileQueueFailurePersistsIntent')
             continue
         if name == 'internal/myce/host_telemetry_capture.go':
             packages.setdefault(pathlib.Path('cmd/myce'), set()).update((
@@ -361,7 +363,8 @@ def select(base):
                 'TestLogsLabelsAttemptsAndEnvironmentFailure', 'TestLogsNoneOperatorOutput', 'TestRunDevEndToEnd'))
             continue
         if name == 'internal/myce/client_result_files.go':
-            packages.setdefault(pathlib.Path('internal/myce'), set()).add('TestClientResultFilesStayUnderSelectedRoot')
+            packages.setdefault(pathlib.Path('internal/myce'), set()).update((
+                'TestClientResultFilesStayUnderSelectedRoot', 'TestResultRetryPacingCurrentPressure'))
             packages.setdefault(pathlib.Path('cmd/myce'), set()).update((
                 'TestInstalledClientDevResult', 'TestTerminalFindingInWaitAndResult', 'TestScenarioWorker'))
             continue
@@ -377,10 +380,11 @@ def select(base):
             continue
         if path.parent == pathlib.Path('internal/submission'):
             packages.setdefault(pathlib.Path('internal/submission'), set()).update((
-                'TestProfileStorageFailureCause', 'TestProfileStorageNamesAuthoredInput'))
+                'TestProfileStorageFailureCause', 'TestProfileStorageNamesAuthoredInput',
+                'TestProfileQueueFailurePersistsIntent', 'TestProfileSubmissionRejectionCause'))
             packages.setdefault(pathlib.Path('cmd/myce'), set()).update((
                 'TestProfileImportInterruptedAndRecovered', 'TestProfilePerItemDev',
-                'TestProfileFileCapacityRefusal', 'TestProfileQueueFailurePersistsIntent',
+                'TestProfileFileCapacityRefusal',
                 'TestProfileDevReceiptRecoveryAndWait', 'TestScenarioWorker'))
             continue
         if path.parent == pathlib.Path('internal/skillbundle'):

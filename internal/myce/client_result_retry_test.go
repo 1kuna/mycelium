@@ -1,4 +1,4 @@
-package main
+package myce
 
 import (
 	"context"
@@ -14,13 +14,11 @@ import (
 	"strings"
 	"testing"
 	"time"
-
-	"mycelium/internal/myce"
 )
 
-type fixtureClock struct{ now time.Time }
+type resultPacingClock struct{ now time.Time }
 
-func (c *fixtureClock) Now() time.Time { return c.now }
+func (c *resultPacingClock) Now() time.Time { return c.now }
 
 type resultPacingTransport func(*http.Request) (*http.Response, error)
 
@@ -30,7 +28,7 @@ func TestResultRetryPacingCurrentPressure(t *testing.T) {
 	for _, recovery := range []bool{false, true} {
 		for _, bounded := range []bool{false, true} {
 			t.Run(fmt.Sprintf("recovery=%v/deadline=%v", recovery, bounded), func(t *testing.T) {
-				clock := &fixtureClock{now: time.Now()}
+				clock := &resultPacingClock{now: time.Now()}
 				start := clock.Now()
 				ctx := context.Background()
 				if bounded {
@@ -40,14 +38,14 @@ func TestResultRetryPacingCurrentPressure(t *testing.T) {
 				}
 				data := []byte("verified accepted result\n")
 				hash := sha256.Sum256(data)
-				ref := myce.FileRef{SHA256: hex.EncodeToString(hash[:]), SizeBytes: int64(len(data))}
-				job, err := json.Marshal(myce.Job{ID: "job", State: "succeeded", OutputRefs: myce.FileManifest{"result.txt": ref}})
+				ref := FileRef{SHA256: hex.EncodeToString(hash[:]), SizeBytes: int64(len(data))}
+				job, err := json.Marshal(Job{ID: "job", State: "succeeded", OutputRefs: FileManifest{"result.txt": ref}})
 				if err != nil {
 					t.Fatal(err)
 				}
 				downloads, pauses := 0, 0
 				var notBefore time.Time
-				c := myce.Client{URL: "http://fixture.invalid", Clock: clock, Jitter: func() float64 { return .5 }, Pause: func(_ context.Context, delay time.Duration) error {
+				c := Client{URL: "http://fixture.invalid", Clock: clock, Jitter: func() float64 { return .5 }, Pause: func(_ context.Context, delay time.Duration) error {
 					pauses++
 					want := time.Duration((downloads-1)%13+1) * time.Second * 3 / 2
 					if end, ok := ctx.Deadline(); ok {
@@ -81,8 +79,8 @@ func TestResultRetryPacingCurrentPressure(t *testing.T) {
 				})}}
 				out := t.TempDir()
 				if recovery {
-					err = c.RetryTransient(ctx, func(ctx context.Context, one myce.Client) error {
-						return fetchResult(ctx, one, "job", out, 0, "", io.Discard)
+					err = c.RetryTransient(ctx, func(ctx context.Context, one Client) error {
+						return one.FetchJobResult(ctx, "job", out, 0, "", nil)
 					}, nil)
 				} else {
 					err = c.DownloadResult(ctx, "job", "result.txt", filepath.Join(out, "result.txt"))
