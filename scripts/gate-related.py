@@ -358,6 +358,7 @@ def select(base):
             tests = pathlib.Path('internal/myce/jobfiles_shadow_test.go').read_text()
             core = packages.setdefault(pathlib.Path('internal/myce'), set())
             core.update(re.findall(r'^func (TestScenarioJobFiles\w+)\(', tests, re.M))
+            core.add('TestScenario')
             if path.name in ('bundle.go', 'jobfiles_bundle.go'):
                 core.update(('TestSharedInputsNASTreeAndArchiveConfinement',
                              'TestSharedInputCapacityDetachedCancellationRecovers',

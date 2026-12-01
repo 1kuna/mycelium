@@ -1,12 +1,10 @@
 package myce
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"maps"
 	"net/http"
 	"net/http/httptest"
@@ -14,7 +12,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -410,82 +407,6 @@ func TestScenarioJobFilesStageInParallel(t *testing.T) {
 	}
 }
 
-func TestScenarioJobFilesShadow(t *testing.T) {
-	scenario.Run(t, func(root string, clock *scenario.Clock) (scenario.Backend, error) {
-		destination := filepath.Join(root, "delivery")
-		if err := os.MkdirAll(destination, 0700); err != nil {
-			return scenario.Backend{}, err
-		}
-		dir := filepath.Join(root, "files")
-		q, err := Open(filepath.Join(root, "state", "queue.db"), filepath.Join(root, "checkpoints"), clock,
-			WithCheckpointAvailability(func() bool { return true }),
-			WithFileStore(dir, 1<<30, true), WithOutputDeliveryRoot(destination))
-		if err != nil {
-			return scenario.Backend{}, err
-		}
-		store, err := jobfiles.OpenStore(dir)
-		if err != nil {
-			_ = q.Close()
-			return scenario.Backend{}, err
-		}
-		api := API{Queue: q, Token: scenario.Token}.Handler()
-		uploads := jobFileUploads(q, store)
-		q.deliveryPublish = func(j Job, previous *FileStore, dest string, progress func()) error {
-			return publishJobFileMirror(j, previous, store, dest, progress)
-		}
-		return scenario.Backend{
-			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.Header.Get("Authorization") != "Bearer "+scenario.Token {
-					api.ServeHTTP(w, r)
-					return
-				}
-				switch r.URL.Path {
-				case "/api/files/checkpoint/status", "/api/files/checkpoint":
-					body, err := io.ReadAll(r.Body)
-					err = errors.Join(err, r.Body.Close())
-					if err != nil {
-						t.Error(err)
-						w.WriteHeader(http.StatusBadRequest)
-						return
-					}
-					var publication checkpointPublication
-					if json.Unmarshal(body, &publication) == nil {
-						if r.URL.Path == "/api/files/checkpoint/status" {
-							shadowCheckGeneration(t, q, publication)
-						} else if isJobFileCheckpoint(q, publication) {
-							err := publishJobFileGeneration(r.Context(), q, store, publication)
-							respondOperation(w, map[string]bool{"ok": true}, err, "checkpoint_invalid")
-							return
-						}
-					}
-					r.Body = io.NopCloser(bytes.NewReader(body))
-				}
-				if hash, ok := strings.CutPrefix(r.URL.Path, "/api/files/blobs/"); ok &&
-					(r.Method == http.MethodGet || r.Method == http.MethodHead) {
-					serveJobFileBlob(w, r, q, store, hash)
-					return
-				}
-				if !strings.HasPrefix(r.URL.Path, "/api/files/uploads/") {
-					api.ServeHTTP(w, r)
-					return
-				}
-				request, err := fileStoreSubmissionRequest(r)
-				if err != nil {
-					respond(w, nil, reject("job_spec_invalid", err))
-					return
-				}
-				uploads.ServeHTTP(w, request)
-			}),
-			Tick: func() error {
-				shadowCheckRetention(t, q)
-				shadowCheckInventory(t, q, store)
-				return q.Tick()
-			},
-			Close: q.Close,
-		}, nil
-	})
-}
-
 func shadowCheckInventory(t *testing.T, q *Queue, store jobfiles.Store) {
 	t.Helper()
 	previous, err := q.files.inventoryUnlocked(t.Context())
@@ -588,18 +509,6 @@ func TestJobFilesFrozenShadow(t *testing.T) {
 		t.Fatalf("frozen bytes did not verify in both implementations for %d blobs", mismatches)
 	}
 	t.Logf("matched retention deadlines for %d restored jobs and verified %d frozen blobs", len(q.s.Jobs), len(entries))
-}
-
-func shadowCheckGeneration(t *testing.T, q *Queue, p checkpointPublication) {
-	t.Helper()
-	q.mu.RLock()
-	defer q.mu.RUnlock()
-	j := q.s.Jobs[p.ID]
-	old, oldErr := q.fileGenerationStateLocked(j, p)
-	candidate, candidateErr := jobFileGenerationStateLocked(q, j, p)
-	if old != string(candidate) || shadowGenerationError(oldErr) != shadowGenerationError(candidateErr) {
-		t.Errorf("generation decision differs: previous %q %v, candidate %q %v", old, oldErr, candidate, candidateErr)
-	}
 }
 
 func shadowGenerationError(err error) string {
