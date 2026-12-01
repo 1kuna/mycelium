@@ -2322,6 +2322,8 @@ func (q *Queue) complete(r Result, filesVerified bool, checkFailure NativeCheckF
 		}
 	} else if wallFailure {
 		j.State, j.Reason = "failed", "execution failed: "+j.ExecutionCause.String()
+	} else if !r.Success && j.ExecutionCause != nil && j.ExecutionCause.Operation == "launch" && j.ExecutionCause.Class == jobContainerEscape {
+		j.State, j.Reason = "failed", j.ExecutionCause.String()
 	} else if diskFailure {
 		j.State, j.Reason = "failed", "execution failed: "+j.ExecutionCause.String()
 	} else if payloadDiskInterrupted(r) {

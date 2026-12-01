@@ -631,6 +631,9 @@ func (w Worker) startContext(ctx context.Context, s *workerStore, j Job) (starte
 			extensionRelease()
 		}
 	}()
+	if err := checkContainerCommands(j.Spec.Run); err != nil {
+		return nil, s.startFailureAt(j, launchRefused, err, w.Clock.Now())
+	}
 	if err := s.warnNativeIsolation(&j); err != nil {
 		return nil, err
 	}

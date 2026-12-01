@@ -73,6 +73,10 @@ type MemoryEventCounts struct {
 	OOMGroupKill uint64 `json:"oom_group_kill"`
 }
 
+func (e *MemoryEventCounts) observedOOM() bool {
+	return e != nil && (e.OOM > 0 || e.OOMKill > 0 || e.OOMGroupKill > 0)
+}
+
 // Recheck counters as well as the flag: older workers and persisted curves
 // treated low-resident file-backed ceiling pressure as unconstrained (#303).
 func (p *AttemptMemoryPeak) constrained() bool {
@@ -116,8 +120,17 @@ func (q *Queue) recordAttemptMemory(j *Job, r Result) {
 	switch {
 	case r.ReleaseOnly:
 		reason = "release_only"
-	case r.OutOfMemory || j.Reason == memoryPressureCause:
+	case r.OutOfMemory || r.MemoryPeak != nil && r.MemoryPeak.Events.observedOOM():
 		reason = "oom"
+	case j.Reason == memoryPressureCause || r.ExecutionCause != nil && r.ExecutionCause.Class == memoryPressureCause:
+		// A host protection action does not prove the attempt exhausted memory.
+		// Wrapper RSS alone cannot attribute pressure to this attempt.
+		reason = "unmeasured"
+		stop := priorityStop(j)
+		if stop != nil && stop.MemorySample != nil && validMemoryValue(stop.MemorySample.PeakGB) ||
+			r.ExecutionCause != nil && r.ExecutionCause.RSSLimit.pool() != "" {
+			reason = memoryPressureCause
+		}
 	case !memoryConstraintResult(j.StartedAt != nil, r):
 		reason = "infrastructure_interrupted"
 	case !r.Success:

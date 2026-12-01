@@ -20,6 +20,31 @@ func memoryFactsFile(t *testing.T, a *memoryAttempt, name, value string) {
 	}
 }
 
+func TestAttemptMemoryFactsPressureNeedsOOMEvidence(t *testing.T) {
+	at := time.Unix(0, 0)
+	wrapperPeak := 0.017
+	for _, tc := range []struct {
+		name, want string
+		peak       *AttemptMemoryPeak
+		reported   bool
+	}{
+		{name: "missing peak", want: "unmeasured"},
+		{name: "wrapper peak and zero events", want: "unmeasured", peak: &AttemptMemoryPeak{HostGB: &wrapperPeak, Events: &MemoryEventCounts{}}},
+		{name: "worker confirmed OOM", want: "oom", reported: true},
+		{name: "attempt OOM event", want: "oom", peak: &AttemptMemoryPeak{Events: &MemoryEventCounts{OOM: 1}}},
+		{name: "attempt OOM kill", want: "oom", peak: &AttemptMemoryPeak{Events: &MemoryEventCounts{OOMKill: 1}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			q, _ := fixture(t)
+			j := &Job{Attempt: 1, Machine: "synthetic", Session: "session", StartedAt: &at, Reason: memoryPressureCause}
+			q.recordAttemptMemory(j, Result{MemoryPeak: tc.peak, Interrupted: true, OutOfMemory: tc.reported})
+			if len(j.MemoryAttempts) != 1 || j.MemoryAttempts[0].LearningReason != tc.want {
+				t.Fatalf("got %+v, want classification %s", j.MemoryAttempts, tc.want)
+			}
+		})
+	}
+}
+
 func memoryFactsRestart(t *testing.T, q *Queue, clock Clock) *Queue {
 	t.Helper()
 	path, root := strings.TrimSuffix(q.lock.Name(), ".lock"), q.root

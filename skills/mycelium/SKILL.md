@@ -76,6 +76,8 @@ A job runs on every machine its `needs`, environment and targets allow.
   (`cuda:0`, `xpu:0`, `mps` or `cpu`).
 - **Environment:** lock for linux x86_64, linux aarch64 and darwin arm64 in
   `uv.lock` or `pixi.lock`. Use relative paths and portable tools.
+
+Jobs must not start containers, so run the work natively with a locked environment, which Mycelium measures and protects.
   For Python jobs that build native extensions at runtime, declare the
   `uv.lock` or pinned `requirements.txt` as the job environment and run
   `python` from its PATH. Mycelium prepares CPython with `Python.h`. A venv

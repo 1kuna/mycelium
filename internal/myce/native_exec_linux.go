@@ -70,9 +70,15 @@ func NativeExec(args []string) error {
 		}
 	}
 	if p.Plain {
-		// An unsandboxed job loses only reads of the worker's credentials.
-		if err := nativeApplyCredentialDeny(p.Deny, p.Read); err != nil {
-			return fmt.Errorf("native credential Landlock: %w", err)
+		if len(p.Deny) > 0 {
+			if err := nativeApplyCredentialDeny(p.Deny, p.Read); err != nil {
+				return fmt.Errorf("native credential Landlock: %w", err)
+			}
+		}
+		if p.GuardContainerSockets {
+			if err := nativeApplyContainerSocketGuard(); err != nil {
+				return fmt.Errorf("%s: %s: %w", jobContainerEscape, nativeContainerGuidance, err)
+			}
 		}
 	} else {
 		// Membership is meaningful only here, after the worker's attachment gate
@@ -208,7 +214,7 @@ func nativeApplyLandlock(p nativeLinuxPolicy) error {
 	return nil
 }
 
-func nativeSeccompFilter(namespace, tcp bool) ([]unix.SockFilter, error) {
+func nativeSeccompHeader() ([]unix.SockFilter, error) {
 	var arch uint32
 	switch runtime.GOARCH {
 	case "amd64":
@@ -229,6 +235,19 @@ func nativeSeccompFilter(namespace, tcp bool) ([]unix.SockFilter, error) {
 	if runtime.GOARCH == "amd64" {
 		f = append(f, unix.SockFilter{Code: unix.BPF_JMP | unix.BPF_JSET | unix.BPF_K, K: 0x40000000, Jf: 1}, deny)
 	}
+	return f, nil
+}
+
+func nativeSeccompFilter(namespace, tcp bool) ([]unix.SockFilter, error) {
+	f, err := nativeSeccompHeader()
+	if err != nil {
+		return nil, err
+	}
+	stmt := func(code uint16, k uint32) unix.SockFilter { return unix.SockFilter{Code: code, K: k} }
+	jump := func(k uint32, jt, jf uint8) unix.SockFilter {
+		return unix.SockFilter{Code: unix.BPF_JMP | unix.BPF_JEQ | unix.BPF_K, K: k, Jt: jt, Jf: jf}
+	}
+	deny := stmt(unix.BPF_RET|unix.BPF_K, unix.SECCOMP_RET_ERRNO|uint32(unix.EPERM))
 	blocked := []uint32{unix.SYS_PTRACE, unix.SYS_PROCESS_VM_READV, unix.SYS_PROCESS_VM_WRITEV, unix.SYS_PIDFD_GETFD, unix.SYS_KCMP, unix.SYS_IO_URING_SETUP, unix.SYS_OPEN_BY_HANDLE_AT, unix.SYS_NAME_TO_HANDLE_AT, unix.SYS_MOUNT, unix.SYS_UMOUNT2, unix.SYS_PIVOT_ROOT, unix.SYS_CHROOT, unix.SYS_SETNS, unix.SYS_UNSHARE, unix.SYS_BPF, unix.SYS_PERF_EVENT_OPEN, unix.SYS_USERFAULTFD, unix.SYS_KEYCTL, unix.SYS_ADD_KEY, unix.SYS_REQUEST_KEY, unix.SYS_REBOOT, unix.SYS_KEXEC_LOAD}
 	blocked = append(blocked, unix.SYS_FSOPEN, unix.SYS_FSCONFIG, unix.SYS_FSMOUNT, unix.SYS_FSPICK, unix.SYS_MOVE_MOUNT, unix.SYS_OPEN_TREE, unix.SYS_MOUNT_SETATTR)
 	if !namespace {
@@ -273,6 +292,10 @@ func nativeApplySeccomp(namespace, tcp bool) error {
 	if err != nil {
 		return err
 	}
+	return nativeInstallSeccomp(filter)
+}
+
+func nativeInstallSeccomp(filter []unix.SockFilter) error {
 	program := unix.SockFprog{Len: uint16(len(filter)), Filter: &filter[0]}
 	_, _, errno := unix.Syscall(unix.SYS_SECCOMP, unix.SECCOMP_SET_MODE_FILTER, 0, uintptr(unsafe.Pointer(&program)))
 	runtime.KeepAlive(filter)

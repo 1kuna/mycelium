@@ -41,6 +41,12 @@ jobs; pass any access a job needs as a declared input.
   Files created during the job directly in a parent of a denied path (such as
   `~/.gitconfig` rewritten by rename) aren't readable by that job.
 
+Linux workers refuse direct container-runtime commands, including simple
+inline shell invocations, with `job_container_escape`. When a plain job would otherwise have access to a
+standard local container daemon socket, the worker also withholds new Unix
+stream sockets from the job and its descendants, including connections made
+from scripts or SDKs. Use native commands and the job's native sidecars.
+
 ### Platform details
 
 - **Linux namespaces:** private user, mount, PID, IPC and network namespaces
