@@ -401,6 +401,23 @@ entries:
 			}
 		})
 	}
+	t.Run("inline-output", func(t *testing.T) {
+		dest := filepath.Join(root, "inline-outputs")
+		out, err := runCLI(client.URL, "run", "--out", dest, "--output", "result.txt", "--",
+			"sh", "-c", `test -z "$MYCE_TOKEN" && printf done > result.txt && echo final-log`)
+		if err != nil || !strings.Contains(string(out), "final-log") {
+			t.Fatalf("inline output: %v\n%s", err, out)
+		}
+		if data, err := os.ReadFile(filepath.Join(dest, "result.txt")); err != nil || string(data) != "done" {
+			t.Fatalf("verified inline output = %q (%v)", data, err)
+		}
+		out, err = runCLI(client.URL, "run", "--wait", "--", "sh", "-c", "echo before-exit; exit 7")
+		if exitStatus(err) != 7 || !strings.Contains(string(out), "before-exit") {
+			t.Fatalf("command exit and logs: %v\n%s", err, out)
+		}
+
+	})
+
 	t.Run("submit-files", func(t *testing.T) {
 		job := `name: submit-files
 project: scenarios
@@ -435,4 +452,15 @@ func exitStatus(err error) int {
 		return status.ExitCode()
 	}
 	return 0
+}
+
+func waitPause(ctx context.Context, d time.Duration) error {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
 }

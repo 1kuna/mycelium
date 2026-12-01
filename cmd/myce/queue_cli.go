@@ -1,11 +1,13 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"os"
 	"runtime"
 	"strings"
+	"time"
 
 	"mycelium/internal/authoring"
 	"mycelium/internal/cli"
@@ -13,7 +15,10 @@ import (
 )
 
 func queueCLI(out, errOut io.Writer, status bool) cli.CLI {
-	return cli.CLI{ReadSpec: authoring.ReadJobSpec, In: os.Stdin, Out: out, Err: errOut, Open: func(options cli.Authority) (cli.Connection, error) {
+	parent := os.Getppid()
+	return cli.CLI{ParentContext: func(ctx context.Context) (context.Context, context.CancelFunc) {
+		return myce.ContextUntilParentExit(ctx, parent, time.Second, os.Getppid)
+	}, ReadSpec: authoring.ReadJobSpec, In: os.Stdin, Out: out, Err: errOut, Open: func(options cli.Authority) (cli.Connection, error) {
 		auth := myce.ClientAuthority{Config: options.Config, Joining: options.Joining}
 		if options.Owner {
 			client, err := auth.OwnerClient(options.Address, options.Token)

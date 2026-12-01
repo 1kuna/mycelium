@@ -47,7 +47,7 @@ func main() {
 		skillbundle.New(myce.BuildVersion, os.Stderr).Refresh(skillbundle.LocalDirs())
 	}
 	if err := run(os.Args[1:]); err != nil && !errors.Is(err, flag.ErrHelp) {
-		var resultErr *ResultError
+		var resultErr *myce.ResultError
 		if errors.As(err, &resultErr) {
 			fmt.Fprintln(os.Stderr, err)
 		} else {
@@ -130,13 +130,9 @@ func runWithJoiningDiscovery(args []string, probe myce.MachineProbe, joiningDisc
 	case "--version", "-v":
 		name = "version"
 		fallthrough
-	case "version", "release", "status", "pause", "resume", "submit", "cancel", "leave", "usage", "efficiency", "ledger", "logs", "policy", "reserve", "exclude", "host":
+	case "version", "release", "status", "pause", "resume", "submit", "cancel", "leave", "usage", "efficiency", "ledger", "logs", "policy", "reserve", "exclude", "host", "run", "wait":
 		_, err := queueCLI(os.Stdout, os.Stderr, name == "status").Dispatch(ctx, name, options)
 		return err
-	case "wait":
-		return waitCommand(ctx, options, os.Stdout, os.Stderr)
-	case "run":
-		return runCommand(ctx, options, os.Stdout, os.Stderr)
 	case "result":
 		return resultCommand(ctx, options, os.Stderr)
 	case "job":

@@ -3,40 +3,16 @@ package main
 import (
 	"context"
 	"io"
-	"mycelium/internal/myce"
+	"mycelium/internal/cli"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
-	"sync/atomic"
 	"testing"
 	"time"
 )
-
-func TestWaitParentDeath(t *testing.T) {
-	var parent atomic.Int64
-	parent.Store(42)
-	ctx, cancel := myce.ContextUntilParentExit(context.Background(), 42, time.Millisecond, func() int { return int(parent.Load()) })
-	defer cancel()
-	if ctx.Err() != nil {
-		t.Fatal("living parent cancelled")
-	}
-	parent.Store(1)
-	select {
-	case <-ctx.Done():
-	case <-time.After(devTestTimeout):
-		t.Fatal("parent death did not end wait")
-	}
-}
-func TestWaitParentAlreadyOrphaned(t *testing.T) {
-	ctx, cancel := myce.ContextUntilParentExit(context.Background(), 1, time.Second, func() int { return 1 })
-	defer cancel()
-	if ctx.Err() == nil {
-		t.Fatal("already orphaned wait continued")
-	}
-}
 
 func TestWaitParentProcessHelper(t *testing.T) {
 	mode := os.Getenv("MYCE_PARENT_TEST_MODE")
@@ -62,11 +38,13 @@ func TestWaitParentProcessHelper(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
+	command := queueCLI(io.Discard, io.Discard, false)
+	auth := []string{"--queue", os.Getenv("MYCE_PARENT_TEST_QUEUE"), "--token", "fixture"}
 	var err error
 	if os.Getenv("MYCE_PARENT_TEST_COMMAND") == "run" {
-		err = runCommand(ctx, []string{"--queue", os.Getenv("MYCE_PARENT_TEST_QUEUE"), "--token", "fixture", "--", "true"}, io.Discard, io.Discard)
+		_, err = command.Dispatch(ctx, "run", append(auth, "--", "true"))
 	} else {
-		err = waitCommand(ctx, []string{"job", "--queue", os.Getenv("MYCE_PARENT_TEST_QUEUE"), "--token", "fixture", "--timeout", "5s"}, io.Discard, io.Discard)
+		_, err = command.Dispatch(ctx, "wait", append(auth, "job", "--timeout", "5s"))
 	}
 	// Publish only complete contents; the parent reads as soon as exit exists.
 	exit := filepath.Join(dir, "exit")
@@ -109,7 +87,7 @@ func testObserverParentExit(t *testing.T, command string) {
 		if data, err := os.ReadFile(filepath.Join(dir, "exit")); err == nil {
 			expected := 4
 			if command == "run" {
-				expected = runDetachedExit
+				expected = cli.RunDetachedExit
 			}
 			if string(data) != strconv.Itoa(expected) {
 				t.Fatalf("orphan exit code %s, want %d", data, expected)
