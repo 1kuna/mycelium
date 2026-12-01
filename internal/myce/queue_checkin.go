@@ -571,7 +571,7 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 					}
 					break
 				}
-				if c.Recovering || q.maintenanceBlocked(hostID(&m)) || !workerDataFits(j.Spec, &m) || !sharedInputsFit(j.Spec, &m) || !q.checkpointReady(j, &m) {
+				if jobPaused(j) || c.Recovering || q.maintenanceBlocked(hostID(&m)) || !workerDataFits(j.Spec, &m) || !sharedInputsFit(j.Spec, &m) || !q.checkpointReady(j, &m) {
 					return nil
 				}
 				out := cloneJob(j)

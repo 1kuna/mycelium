@@ -53,7 +53,7 @@ func (q *Queue) checkinPlannerOffers(m *Machine, reply *Reply, timing *queueUpda
 		}
 		o, ok := offers[plannerRoute{start.Job, start.Machine, start.Variant}]
 		job := q.s.Jobs[start.Job]
-		if !ok || job == nil || job.State != "queued" {
+		if !ok || job == nil || job.State != "queued" || jobPaused(job) || job.PauseRevision != o.job.PauseRevision {
 			continue
 		}
 		if assigned {
@@ -318,7 +318,7 @@ func (q *Queue) plannerJob(j *Job, reports []*Machine, targets map[string][]*Mac
 	match := q.priorityMatch(j.Spec)
 	pj := q.plannerDemand(j, match)
 	family := "cpu"
-	if j.State == "paused" || j.Pause != nil && (j.Pause.Until == nil || q.clock.Now().Before(*j.Pause.Until)) {
+	if jobPaused(j) {
 		pj.Wait = planner.PausedByYou
 	} else if !dependencyReady(j) {
 		pj.Blocker.Kind = planner.WaitingUpstream

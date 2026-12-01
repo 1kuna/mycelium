@@ -1,10 +1,6 @@
 package myce
 
-import (
-	"fmt"
-	"strings"
-	"time"
-)
+import "time"
 
 const memoryPressureCause = "memory_pressure"
 
@@ -60,20 +56,6 @@ func legacyPoolPressureRetry(j *Job, m *Machine) bool {
 		legacyXPUCard := stop.DevicePool != nil && m.GPU == "xpu" &&
 			(stop.MemorySample == nil || len(m.groupMembers) > 1)
 		if legacyXPUCard || stop.MemoryPool != nil && !usesAttemptStopForecast(m, "ram") {
-			return true
-		}
-	}
-	return false
-}
-
-func legacyMemoryPressurePause(j *Job) bool {
-	prefix := fmt.Sprintf("memory_capacity: attempt %d was stopped for memory_pressure while running alone;", j.Attempt)
-	if !strings.HasPrefix(j.Pause.Reason, prefix) {
-		return false
-	}
-	for _, h := range j.AttemptHistory {
-		if h.Attempt == j.Attempt && (h.PriorityStop != nil && h.PriorityStop.Cause == memoryPressureCause ||
-			h.ExecutionCause != nil && h.ExecutionCause.Class == memoryPressureCause) {
 			return true
 		}
 	}

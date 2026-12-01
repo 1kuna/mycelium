@@ -234,6 +234,9 @@ func (q *Queue) placementAllowed(j *Job, m *Machine) bool {
 }
 
 func (q *Queue) offerPolicyHold(j *Job, m *Machine) *Hold {
+	if jobPaused(j) {
+		return newHold("paused", "job is paused")
+	}
 	if h := q.checkpointInputHold(j); h != nil {
 		return h
 	}
