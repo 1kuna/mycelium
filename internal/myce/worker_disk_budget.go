@@ -104,9 +104,10 @@ type diskBudgetCandidate struct {
 	class diskCacheClass
 	evict func(context.Context, diskCacheEviction) (bool, error)
 	// Files have a cheap allocation estimate, trees are measured on demand.
-	bytes uint64
-	tree  bool
-	bulk  bool // Package-manager pruning has no per-entry LRU or size bound.
+	bytes        uint64
+	logicalBytes int64 // Needed for the file cache's configured byte allowance.
+	tree         bool
+	bulk         bool // Package-manager pruning has no per-entry LRU or size bound.
 }
 
 type diskCacheClass uint8

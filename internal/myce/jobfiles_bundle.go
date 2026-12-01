@@ -135,11 +135,12 @@ func stagePrivateJobBundle(ctx context.Context, w Worker, input SharedInput, nas
 	return cache.PreparePrivate(ctx, jobFileBundle(&sources, input, nasRoot), filepath.Base(path))
 }
 
-func jobBundleManifest(ctx context.Context, c *SharedInputCache, input SharedInput, root string) (jobfiles.Manifest, error) {
+func jobBundleManifest(ctx context.Context, c *SharedInputCache, input SharedInput, root string) (_ jobfiles.Manifest, readErr error) {
 	path, err := c.nasPathContext(ctx, root, input.ManifestFile)
 	if err != nil {
 		return nil, err
 	}
+	defer func() { observeStorageContext(ctx, readErr) }()
 	manifest, err := os.Open(path)
 	if err != nil {
 		return nil, err

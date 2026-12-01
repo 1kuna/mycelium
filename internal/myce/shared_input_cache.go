@@ -50,6 +50,7 @@ func (c *SharedInputCache) nasPathContext(ctx context.Context, root, relative st
 	traceSharedInput(ctx, "resolve", "source")
 	path, err := c.nasPath(root, relative)
 	if err != nil {
+		observeStorageContext(ctx, err)
 		// Keep the source boundary, never the expanded worker mount path.
 		return "", PathReadError("shared_inputs", "worker", "input", "worker-checkpoint-root", "", err)
 	}

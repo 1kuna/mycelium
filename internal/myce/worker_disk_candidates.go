@@ -11,19 +11,45 @@ import (
 	"syscall"
 )
 
+var (
+	errFileCacheReferences = errors.New("file cache reference lookup failed")
+	errFileCacheChanged    = errors.New("file cache entry changed")
+)
+
 func (c *FileCache) budgetCandidates(ctx context.Context) (diskBudgetCandidateSet, error) {
+	set, _, err := c.cacheCandidates(ctx, false)
+	return set, err
+}
+
+func (c *FileCache) cacheCandidates(ctx context.Context, timed bool) (diskBudgetCandidateSet, CacheCollection, error) {
+	var report CacheCollection
 	entries, err := os.ReadDir(c.Root)
 	if err != nil {
-		return diskBudgetCandidateSet{}, err
+		return diskBudgetCandidateSet{}, report, err
 	}
 	var out []diskBudgetCandidate
 	for _, entry := range entries {
-		hash := strings.TrimSuffix(entry.Name(), ".partial")
-		if (FileRef{SHA256: hash}).validate() != nil {
+		if err := ctx.Err(); err != nil {
+			return diskBudgetCandidateSet{}, report, err
+		}
+		name := entry.Name()
+		if name == FormatMarker || entry.IsDir() && (name == "shared-inputs" || name == "model-snapshots") {
 			continue
 		}
+		hash, partial := strings.CutSuffix(name, ".partial")
 		info, err := entry.Info()
-		if err != nil || !info.Mode().IsRegular() {
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return diskBudgetCandidateSet{}, report, err
+		}
+		regular := info.Mode().IsRegular()
+		if regular {
+			report.Bytes += info.Size()
+		}
+		if !regular || timed && partial || (FileRef{SHA256: hash}).validate() != nil {
+			report.Protected = true
 			continue
 		}
 		path := filepath.Join(c.Root, entry.Name())
@@ -32,13 +58,16 @@ func (c *FileCache) budgetCandidates(ctx context.Context) (diskBudgetCandidateSe
 		if stat.Nlink == 1 && stat.Blocks > 0 {
 			bytes = uint64(stat.Blocks) * 512
 		}
-		out = append(out, diskBudgetCandidate{path: path, used: info.ModTime(), bytes: bytes, evict: func(ctx context.Context, mode diskCacheEviction) (bool, error) {
+		out = append(out, diskBudgetCandidate{path: path, used: info.ModTime(), bytes: bytes, logicalBytes: info.Size(), evict: func(ctx context.Context, mode diskCacheEviction) (bool, error) {
 			// Queue reference checks can wait for I/O. Take no shared lock
 			// while checking them, then revalidate the local candidate.
-			if mode != pressureEviction {
+			if mode != pressureEviction && (c.budget != nil || mode != budgetEviction) {
 				referenced, err := c.Client.fileCacheReferenced(ctx, hash)
-				if err != nil || referenced {
-					return false, err
+				if err != nil {
+					return false, errors.Join(errFileCacheReferences, err)
+				}
+				if referenced {
+					return false, nil
 				}
 			}
 			if !c.mu.TryLock() {
@@ -69,6 +98,9 @@ func (c *FileCache) budgetCandidates(ctx context.Context) (diskBudgetCandidateSe
 				return false, err
 			}
 			if !os.SameFile(info, current) || !current.ModTime().Equal(info.ModTime()) || current.Size() != info.Size() {
+				if timed {
+					return false, errFileCacheChanged
+				}
 				return false, nil
 			}
 			if err := ctx.Err(); err != nil {
@@ -80,7 +112,7 @@ func (c *FileCache) budgetCandidates(ctx context.Context) (diskBudgetCandidateSe
 			return true, os.Remove(path)
 		}})
 	}
-	return diskBudgetCandidateSet{entries: out}, nil
+	return diskBudgetCandidateSet{entries: out}, report, nil
 }
 
 // Local-only provenance accompanies the existing integrity record. This is
