@@ -434,7 +434,7 @@ CANARIES = {
                       'TestEntryCoverageResourceFailuresKeepTypeEligible',
                       'TestInventoryObservationRestartAdmission',
                       'TestScarceHostYieldAdvisoryDoesNotMaskMemoryRelease'),
-    'cmd/myce': ('TestCompactStatusIsSmallAndKeepsWhatMatters', 'TestStatusFullIDsAndOneBasedAttempts',
+    'cmd/myce': ('TestStatusFullIDsAndOneBasedAttempts',
                  'TestStatusJobShowsOneReasonLine',
                  'TestScenarioWorker'),
 }

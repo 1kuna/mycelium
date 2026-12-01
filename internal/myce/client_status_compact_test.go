@@ -1,4 +1,4 @@
-package main
+package myce
 
 import (
 	"bytes"
@@ -7,8 +7,6 @@ import (
 	"strings"
 	"testing"
 	"time"
-
-	"mycelium/internal/myce"
 )
 
 // Shaped like the live fleet on 2026-11-11 (five hosts, 67 current jobs of which
@@ -17,47 +15,47 @@ import (
 // agent acts on: running and waiting jobs with reasons, holds, hosts, alerts.
 func TestCompactStatusIsSmallAndKeepsWhatMatters(t *testing.T) {
 	now := time.Date(2026, 11, 11, 6, 0, 0, 0, time.UTC)
-	release := myce.RunningRelease{Version: "v3.1.0-test.2"}
-	s := myce.Snapshot{Now: now, QueueRelease: release,
-		Summary: &myce.StatusSummary{RetainedJobs: 8600, Alerts: []myce.StatusAlertGroup{
+	release := RunningRelease{Version: "v3.1.0-test.2"}
+	s := Snapshot{Now: now, QueueRelease: release,
+		Summary: &StatusSummary{RetainedJobs: 8600, Alerts: []StatusAlertGroup{
 			{Kind: "efficiency/reservation_gap_gb", Count: 18, Since: now.Add(-72 * time.Hour)},
 			{Kind: "recipe", Count: 17, Since: now.Add(-time.Hour), Scopes: map[string]int{"gpu-a": 8, "gpu-b": 5, "mac-a": 3, "mac-b": 1}},
 			{Kind: "efficiency/wait_holds_seconds", Count: 3, Since: now, Scopes: map[string]int{"project:a": 1, "project:b": 1, "project:c": 1}},
 		}},
-		HealthAlertDelivery: &myce.HealthAlertDelivery{Pending: 22415},
-		FleetUpgrade:        &myce.FleetUpgradeStatus{Operation: "done-upgrade", State: "complete"},
+		HealthAlertDelivery: &HealthAlertDelivery{Pending: 22415},
+		FleetUpgrade:        &FleetUpgradeStatus{Operation: "done-upgrade", State: "complete"},
 		HostStates:          map[string]string{"gpu-a": "healthy", "gpu-b": "degraded"},
-		Holds: []myce.Hold{{Kind: "component_exclusion", Scope: "host=mac-c", Owner: "operator",
+		Holds: []Hold{{Kind: "component_exclusion", Scope: "host=mac-c", Owner: "operator",
 			Reason: "components are excluded from placement", Clears: "an operator removes the exclusion",
 			Detail: `set by operator; reason="storage faults"`, Next: "myce exclude remove host=mac-c when the components should run work"}},
 	}
 	for i, id := range []string{"gpu-a", "gpu-b", "mac-a", "mac-b", "mac-c"} {
-		m := &myce.Machine{ID: id, GPU: "cuda", FreeMemoryGB: 30, Release: &release, HostMemoryMeasured: true, FreeHostMemoryGB: 8}
+		m := &Machine{ID: id, GPU: "cuda", FreeMemoryGB: 30, Release: &release, HostMemoryMeasured: true, FreeHostMemoryGB: 8}
 		if i == 0 {
 			m.ModelConfigHash = "fixture-model-catalog-hash"
 			m.ControlPlaneCPUCores = 1.25
-			m.MemoryContainment = &myce.MemoryContainment{State: "unavailable", Reason: "worker unit is outside the configured slice", Next: "migrate the worker unit into the configured slice; see #1771"}
+			m.MemoryContainment = &MemoryContainment{State: "unavailable", Reason: "worker unit is outside the configured slice", Next: "migrate the worker unit into the configured slice; see #1771"}
 		}
 		if i == 4 {
-			m.Disabled, m.Release = "operator", &myce.RunningRelease{Version: "v3.1.0-test.1"}
+			m.Disabled, m.Release = "operator", &RunningRelease{Version: "v3.1.0-test.1"}
 		}
 		s.Machines = append(s.Machines, m)
 	}
 	started := now.Add(-29 * time.Minute)
 	for i := range 3 {
-		s.Jobs = append(s.Jobs, &myce.Job{ID: fmt.Sprintf("run%05d-full-id", i), State: "running", Attempt: 1, Machine: "gpu-a", StartedAt: &started, Spec: myce.Spec{Name: "train", Project: "a", SubmissionKey: fmt.Sprintf("train-%d", i), Class: "experiment"}})
+		s.Jobs = append(s.Jobs, &Job{ID: fmt.Sprintf("run%05d-full-id", i), State: "running", Attempt: 1, Machine: "gpu-a", StartedAt: &started, Spec: Spec{Name: "train", Project: "a", SubmissionKey: fmt.Sprintf("train-%d", i), Class: "experiment"}})
 	}
-	s.Jobs = append(s.Jobs, &myce.Job{ID: "wait0000-full-id", State: "queued", Queued: now.Add(-64 * time.Hour), Reason: "memory_capacity: free memory insufficient for declared needs", Spec: myce.Spec{Name: "viewer", Project: "b", Class: "experiment"}})
-	s.Jobs = append(s.Jobs, &myce.Job{ID: "wait0001-full-id", State: "queued", Queued: now.Add(-77 * time.Hour), Spec: myce.Spec{Name: "naming", Project: "c", Class: "experiment"}})
+	s.Jobs = append(s.Jobs, &Job{ID: "wait0000-full-id", State: "queued", Queued: now.Add(-64 * time.Hour), Reason: "memory_capacity: free memory insufficient for declared needs", Spec: Spec{Name: "viewer", Project: "b", Class: "experiment"}})
+	s.Jobs = append(s.Jobs, &Job{ID: "wait0001-full-id", State: "queued", Queued: now.Add(-77 * time.Hour), Spec: Spec{Name: "naming", Project: "c", Class: "experiment"}})
 	for i := range 62 {
 		reason, project := "latest tail-first priority", "b"
 		if i >= 55 {
 			reason, project = "superseded diagnostic head "+strings.Repeat("x", 300), "a"
 		}
-		s.Jobs = append(s.Jobs, &myce.Job{ID: fmt.Sprintf("pause%03d-full-id", i), State: "paused", Pause: &myce.JobPause{Reason: reason}, Spec: myce.Spec{Name: "vod", Project: project, Class: "experiment"}})
+		s.Jobs = append(s.Jobs, &Job{ID: fmt.Sprintf("pause%03d-full-id", i), State: "paused", Pause: &JobPause{Reason: reason}, Spec: Spec{Name: "vod", Project: project, Class: "experiment"}})
 	}
 	var out bytes.Buffer
-	out.WriteString(strings.Join(myce.NewCompactStatus(s).Lines(false), "\n") + "\n")
+	out.WriteString(strings.Join(NewCompactStatus(s).Lines(false), "\n") + "\n")
 	text := out.String()
 	if out.Len() > 4096 {
 		t.Fatalf("default status is %d bytes:\n%s", out.Len(), text)
@@ -97,16 +95,16 @@ func TestCompactStatusIsSmallAndKeepsWhatMatters(t *testing.T) {
 	}
 	// Default --json is the same projection: full IDs for every job, no full
 	// job or machine objects.
-	data, err := json.Marshal(myce.NewCompactStatus(s))
+	data, err := json.Marshal(NewCompactStatus(s))
 	if err != nil {
 		t.Fatal(err)
 	}
 	var view struct {
-		Counts map[string]int          `json:"counts"`
-		Jobs   []myce.CompactJob       `json:"jobs"`
-		Paused []myce.CompactPaused    `json:"paused"`
-		Hyphas []myce.CompactHypha     `json:"hyphas"`
-		Alerts []myce.StatusAlertGroup `json:"alert_groups"`
+		Counts map[string]int     `json:"counts"`
+		Jobs   []CompactJob       `json:"jobs"`
+		Paused []CompactPaused    `json:"paused"`
+		Hyphas []CompactHypha     `json:"hyphas"`
+		Alerts []StatusAlertGroup `json:"alert_groups"`
 	}
 	if err := json.Unmarshal(data, &view); err != nil {
 		t.Fatal(err)
@@ -118,7 +116,7 @@ func TestCompactStatusIsSmallAndKeepsWhatMatters(t *testing.T) {
 		t.Fatalf("compact JSON (%d bytes): %s", len(data), data)
 	}
 	out.Reset()
-	out.WriteString(strings.Join(myce.NewCompactStatus(s).Lines(true), "\n") + "\n")
+	out.WriteString(strings.Join(NewCompactStatus(s).Lines(true), "\n") + "\n")
 	if !strings.Contains(out.String(), "run00000-full-id train") {
 		t.Fatal("--full lost full job IDs")
 	}
