@@ -223,34 +223,6 @@ func (w Worker) prepareMigratedCheckpoint(ctx context.Context, old, local Job, s
 	return syncWorkerDir(local.Checkpoint)
 }
 
-func (w Worker) captureLegacyCheckpoint(ctx context.Context, path, parent, layout string, jobRoot bool) (string, FileCheckpoint, error) {
-	var bytes uint64
-	if err := walkLegacyCheckpoint(path, jobRoot, func(_ string, entry os.DirEntry) error {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if entry.IsDir() {
-			return nil
-		}
-		info, err := entry.Info()
-		if err == nil && info.Mode().IsRegular() {
-			bytes = addDiskBytes(bytes, uint64(info.Size()))
-		}
-		return err
-	}); err != nil {
-		return "", FileCheckpoint{}, err
-	}
-	release, err := w.diskBudget.reserve(ctx, parent, bytes, 0)
-	if err != nil {
-		return "", FileCheckpoint{}, err
-	}
-	defer release()
-	if layout == "local_first" {
-		return captureLocalFirst(path, parent, w.storageObserver)
-	}
-	return captureCheckpointAt(ctx, path, parent, jobRoot, w.storageObserver)
-}
-
 func walkLegacyCheckpoint(root string, jobRoot bool, visit func(string, os.DirEntry) error) error {
 	return filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
 		if err != nil {
@@ -290,21 +262,26 @@ func (w Worker) publishCompatibleCheckpoint(ctx context.Context, j Job) (int64, 
 		return 0, err
 	}
 	if newest > previousLegacy || newest == 0 && previousLegacy == 0 {
-		captured, save, err := w.captureLegacyCheckpoint(ctx, view, root, j.LegacyCheckpointLayout, false)
+		legacy, err := jobfiles.ReadLegacy(ctx, view, j.LegacyCheckpointLayout, false)
 		if err != nil {
 			return 0, err
 		}
-		if captured != "" {
-			defer RemoveOwnedTree(captured)
-			if save.Generation >= previousLegacy && !sameLegacyPayload(save, current) {
-				if current.Generation == math.MaxInt64 {
-					return 0, errInvalidCheckpointGeneration
-				}
-				next := max(1, save.Generation, current.Generation+1)
-				if err := stageConvertedGeneration(ctx, root, captured, save, next, j.LegacyCheckpointLayout); err != nil {
-					return 0, err
-				}
+		save := FileCheckpoint{Generation: legacy.Number, Files: queueFileManifest(legacy.Files)}
+		if save.Generation >= previousLegacy && !sameLegacyPayload(save, current) {
+			if current.Generation == math.MaxInt64 {
+				return 0, errInvalidCheckpointGeneration
 			}
+			next := max(1, save.Generation, current.Generation+1)
+			release, err := w.diskBudget.reserve(ctx, root, manifestDiskBytes(save.Files), 0)
+			if err != nil {
+				return 0, err
+			}
+			_, err = jobfiles.ConvertLegacyAt(ctx, view, root, j.LegacyCheckpointLayout, legacy, next)
+			release()
+			if err != nil {
+				return 0, err
+			}
+			w.storageObserver.sample()
 		}
 	}
 	published, err := w.publishFileGeneration(ctx, j)

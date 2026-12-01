@@ -2,6 +2,7 @@ package jobfiles
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"io"
@@ -180,7 +181,13 @@ func readLegacyFile(ctx context.Context, root *os.Root, name string) (Ref, int64
 // ConvertLegacy writes a canonical generation into a private, exact-attempt
 // stage. The source remains the resume floor until the queue accepts it.
 func ConvertLegacy(ctx context.Context, source, stage, layout string, save Generation) (Generation, error) {
-	if len(save.Files) == 0 || layout != LegacyImplicit && layout != LegacyLocalFirst {
+	return ConvertLegacyAt(ctx, source, stage, layout, save, max(1, save.Number))
+}
+
+// ConvertLegacyAt installs a successor of an already migrated generation.
+// The accepted local generation remains present until the new marker is durable.
+func ConvertLegacyAt(ctx context.Context, source, stage, layout string, save Generation, number int64) (Generation, error) {
+	if len(save.Files) == 0 || number < max(1, save.Number) || layout != LegacyImplicit && layout != LegacyLocalFirst {
 		return Generation{}, ErrGenerationInvalid
 	}
 	if _, err := ValidateManifest(save.Files); err != nil {
@@ -196,21 +203,14 @@ func ConvertLegacy(ctx context.Context, source, stage, layout string, save Gener
 		return Generation{}, err
 	}
 	defer dst.Close()
-	number := max(1, save.Number)
-	prefix := path.Join(GenerationDir(number), "legacy")
+	dir := GenerationDir(number)
+	prefix := path.Join(dir, "legacy")
 	files := Manifest{}
-	for _, name := range slices.Sorted(maps.Keys(save.Files)) {
-		ref := save.Files[name]
-		target := path.Join(prefix, name)
-		f, err := filestore.OpenRegular(src, name)
-		if err != nil {
-			return Generation{}, err
-		}
-		_, err = CopyInput(ctx, f, filepath.Join(stage, target), &ref)
-		if err := errors.Join(err, f.Close()); err != nil {
-			return Generation{}, err
-		}
-		files[target] = ref
+	for name, ref := range save.Files {
+		files[path.Join(prefix, name)] = ref
+	}
+	if err := installLegacyFiles(ctx, src, dst, dir, prefix, save.Files); err != nil {
+		return Generation{}, err
 	}
 	marker := Marker{Protocol: CheckpointProtocol}
 	marker.Checkpoint.Generation = Generation{Number: number, Files: files}
@@ -227,4 +227,49 @@ func ConvertLegacy(ctx context.Context, source, stage, layout string, save Gener
 	}
 	files[GenerationMarker] = refForBytes(data)
 	return marker.Checkpoint.Generation, nil
+}
+
+func installLegacyFiles(ctx context.Context, src, dst *os.Root, dir, prefix string, files Manifest) error {
+	if _, err := dst.Lstat(prefix); err == nil {
+		for name, ref := range files {
+			if err := verifyAt(ctx, dst, path.Join(prefix, name), ref); err != nil {
+				return err
+			}
+		}
+		return nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if err := makeDirectories(dst, dir); err != nil {
+		return err
+	}
+	stage := path.Join(dir, ".generation-"+rand.Text()+".tmp")
+	if err := dst.Mkdir(stage, 0700); err != nil {
+		return err
+	}
+	defer dst.RemoveAll(stage)
+	staged := Manifest{}
+	for _, name := range slices.Sorted(maps.Keys(files)) {
+		ref := files[name]
+		target := path.Join(stage, name)
+		if err := makeDirectories(dst, path.Dir(target)); err != nil {
+			return err
+		}
+		f, err := filestore.OpenRegular(src, name)
+		if err != nil {
+			return err
+		}
+		_, err = CopyInput(ctx, f, filepath.Join(dst.Name(), target), &ref)
+		if err := errors.Join(err, f.Close()); err != nil {
+			return err
+		}
+		staged[target] = ref
+	}
+	if err := syncGenerationDirectories(ctx, dst, staged); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return dst.Rename(stage, prefix)
 }
