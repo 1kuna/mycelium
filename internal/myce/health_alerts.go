@@ -445,7 +445,7 @@ func (q *Queue) alertAttemptLoss(j *Job, outcome AttemptOutcome) {
 		return
 	}
 	timeout := func(c *RuntimeCause) bool { return c != nil && c.Class == "timeout" }
-	if !outcome.lossAlert && !workerLossReason(j.Reason) && !timeout(outcome.ExecutionCause) && !timeout(outcome.CleanupCause) {
+	if !outcome.lossAlert && !timeout(outcome.ExecutionCause) && !timeout(outcome.CleanupCause) {
 		return
 	}
 	if outcome.Attempt <= j.LastHealthAlertAttempt {
