@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -16,6 +17,93 @@ import (
 	"mycelium/internal/authoring"
 	"mycelium/internal/myce"
 )
+
+func TestRetrySupersedingSubmission(t *testing.T) {
+	root := submissionFixtureRoot(t)
+	source := filepath.Join(root, "source")
+	if err := os.Mkdir(source, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(source, "run.sh"), []byte("false\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	a, err := authoring.DecodeAdapter([]byte(storageAdapterYAML()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, recipe, err := authoring.SelectEntry(a, "work")
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := t.TempDir()
+	q, err := myce.Open(filepath.Join(state, "queue.db"), filepath.Join(state, "checkpoints"), myce.RealClock{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer q.Close()
+	if err := q.ConfigureFileStore(filepath.Join(state, "files"), 1<<20, true); err != nil {
+		t.Fatal(err)
+	}
+	checkin := myce.Checkin{AttemptProtocol: "keyed-attempt-v1", Machine: myce.Machine{
+		ID: "worker", Session: "session", GPU: "cpu", CPUIsolation: "select-none",
+		HostMemoryMeasured: true, HostAvailableMemoryGB: 8,
+		CapabilityProfile: &myce.CapabilityProfile{OS: runtime.GOOS, Arch: runtime.GOARCH, MemoryLayout: "separate", LogicalCPUs: 4, SystemMemoryBytes: 8 << 30},
+	}}
+	if _, err := q.CheckinKeyed(checkin); err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(myce.API{Queue: q, Token: "fixture"}.Handler())
+	defer server.Close()
+	options := Options{Root: root, Profile: p, Recipe: recipe, Key: "original", Address: server.URL, Token: "fixture"}
+	run := func() *Receipt {
+		t.Helper()
+		r, err := Run(t.Context(), options, io.Discard)
+		if err != nil || r.JobID == "" {
+			t.Fatalf("run failed: %v", err)
+		}
+		return r
+	}
+	original := run()
+	if err := q.Cancel(original.JobID); err != nil {
+		t.Fatal(err)
+	}
+	options.Key = "replacement"
+	options.Overrides = authoring.SubmissionOverrides{Supersedes: &original.JobID}
+	replacement := run()
+	offer, err := q.CheckinKeyed(checkin)
+	if err != nil || len(offer.Attempts) != 1 || offer.Attempts[0].Job == nil || offer.Attempts[0].Job.ID != replacement.JobID {
+		t.Fatalf("replacement was not offered: %+v %v", offer.Attempts, err)
+	}
+	assigned := offer.Attempts[0].Job
+	result := myce.Result{Machine: assigned.Machine, Session: assigned.Session, Execution: myce.Execution{ID: assigned.ID, Attempt: assigned.Attempt}}
+	if err := q.Started(result); err != nil {
+		t.Fatal(err)
+	}
+	result.Error = "fixture command failed"
+	if err := q.Complete(result); err != nil {
+		t.Fatal(err)
+	}
+	options.Overrides.Supersedes = nil
+	_, err = Run(t.Context(), options, io.Discard)
+	if refusalCode(err) != 65 || !strings.Contains(err.Error(), `--supersedes "`+original.JobID+`"`) {
+		t.Fatalf("conflict must identify the saved supersedes value: %v", err)
+	}
+	options.Overrides.Supersedes = &original.JobID
+	if got := run(); got.JobID != replacement.JobID || got.Status != "failed" {
+		t.Fatalf("same intent must recover the failed job: %+v", got)
+	}
+	options.Key = "retry"
+	options.Overrides = authoring.SubmissionOverrides{Supersedes: &replacement.JobID}
+	retry := run()
+	if retry.JobID == replacement.JobID || retry.Spec.Supersedes != replacement.JobID || retry.Status != "queued" || run().JobID != retry.JobID {
+		t.Fatalf("new key must create one linked retry: %+v", retry)
+	}
+	client := myce.Client{URL: server.URL, Token: "fixture"}
+	failed, err := client.GetJob(t.Context(), replacement.JobID)
+	if err != nil || failed.Completion == nil || failed.Completion.SupersededBy != retry.JobID {
+		t.Fatalf("retry must supersede the failed completion: %+v %v", failed, err)
+	}
+}
 
 func TestProfileQueueFailurePersistsIntent(t *testing.T) {
 	root := submissionFixtureRoot(t)
