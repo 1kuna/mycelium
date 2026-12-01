@@ -683,11 +683,16 @@ func (r *EfficiencyReport) efficiencyMetrics() EfficiencyMetrics {
 
 func (r *EfficiencyReport) EfficiencyLines(project string) []string {
 	idle, pins, busy := "unknown", "unknown", "unknown"
-	if r != nil && r.Metrics != nil {
-		if hours := r.Metrics.IdleCompatibleGPUHours; hours != nil {
+	if r != nil {
+		metrics := r.Metrics
+		if metrics == nil {
+			legacy := r.efficiencyMetrics()
+			metrics = &legacy
+		}
+		if hours := metrics.IdleCompatibleGPUHours; hours != nil {
 			idle = fmt.Sprintf("%.1f", *hours)
 		}
-		count := r.Metrics.UnjustifiedHostPins
+		count := metrics.UnjustifiedHostPins
 		if project != "" {
 			count = 0
 			for _, p := range r.Restrictions {
@@ -698,7 +703,7 @@ func (r *EfficiencyReport) EfficiencyLines(project string) []string {
 			}
 		}
 		pins = fmt.Sprint(count)
-		if share := r.Metrics.NonProductionGPUBusyShare; share != nil {
+		if share := metrics.NonProductionGPUBusyShare; share != nil {
 			busy = fmt.Sprintf("%.1f%%", *share*100)
 		}
 	}
