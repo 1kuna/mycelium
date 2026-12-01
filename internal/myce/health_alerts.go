@@ -440,12 +440,12 @@ func (q *Queue) detectHealth() {
 	q.detectIncidentHealth()
 	q.detectRemainingHealth()
 }
-func (q *Queue) alertAttemptLoss(j *Job, outcome AttemptOutcome, quiet bool) {
-	if j.Attempt == 0 || cancelled(j) || plannedStop(j) || historyPlannedStop(j) || j.Spec.Priority != "production" || outcome.PoliteStop || outcome.OperatorStop || outcome.PriorityStop != nil {
+func (q *Queue) alertAttemptLoss(j *Job, outcome AttemptOutcome) {
+	if j.Spec.Priority != "production" || ignoredAttemptHealth(j, outcome) {
 		return
 	}
 	timeout := func(c *RuntimeCause) bool { return c != nil && c.Class == "timeout" }
-	if !quiet && !workerLossReason(j.Reason) && !timeout(outcome.ExecutionCause) && !timeout(outcome.CleanupCause) {
+	if !outcome.lossAlert && !timeout(outcome.ExecutionCause) && !timeout(outcome.CleanupCause) {
 		return
 	}
 	if outcome.Attempt <= j.LastHealthAlertAttempt {

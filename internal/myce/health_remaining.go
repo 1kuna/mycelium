@@ -173,13 +173,16 @@ func sameHealthEnding(a healthEnding, j *Job, o AttemptOutcome) bool {
 	return a.JobID == j.ID && a.Attempt == o.Attempt && a.Session == o.Session
 }
 
+func ignoredAttemptHealth(j *Job, o AttemptOutcome) bool {
+	return cancelled(j) || o.PoliteStop || o.OperatorStop || o.PriorityStop != nil || plannedStop(j) || historyPlannedStop(j)
+}
+
 func (q *Queue) recordRemainingAttemptHealth(j *Job, o AttemptOutcome) {
 	key := "attempt-endings/" + o.Machine
 	c := q.s.Health.Conditions[key]
 	c.Endings = slices.Clone(c.Endings)
 	i := slices.IndexFunc(c.Endings, func(e healthEnding) bool { return sameHealthEnding(e, j, o) })
-	planned := cancelled(j) || o.PoliteStop || o.OperatorStop || o.PriorityStop != nil || plannedStop(j) || historyPlannedStop(j)
-	if planned {
+	if ignoredAttemptHealth(j, o) {
 		if i >= 0 {
 			c.Endings = slices.Delete(c.Endings, i, i+1)
 			q.s.Health.Conditions[key] = c

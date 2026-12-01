@@ -1503,9 +1503,7 @@ func (q *Queue) requeue(j *Job, why string, chargeInfrastructure bool) {
 	j.OutputAdmissionPending = j.Spec.OutputDelivery == asyncNAS
 	// Snapshot identity before requeue clears it, including loss without a result.
 	outcome := attemptOutcome(j, Result{Interrupted: true, PoliteStop: historyPlannedStop(j), PriorityStop: priorityStop(j)})
-	if chargeInfrastructure && workerLossReason(why) {
-		q.alertAttemptLoss(j, outcome, true)
-	}
+	outcome.lossAlert = chargeInfrastructure && workerLossReason(why)
 	q.recordAttemptMemory(j, Result{Interrupted: true})
 	defer func() { q.recordAttemptOutcome(j, outcome) }()
 	if cancelled(j) {
