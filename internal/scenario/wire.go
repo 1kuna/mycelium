@@ -1,0 +1,296 @@
+package scenario
+
+import (
+	"encoding/json"
+	"time"
+)
+
+// The fixture uses just the documented wire fields it sends or observes.
+type resumeContract struct {
+	CheckpointFormat string         `json:"checkpoint_format"`
+	ResultContract   string         `json:"result_contract"`
+	Targets          []resumeTarget `json:"targets"`
+}
+
+type resumeTarget struct {
+	Target      ExecutionTarget `json:"target"`
+	Environment string          `json:"environment"`
+	ResultCheck string          `json:"result_check"`
+}
+
+type Sidecar struct {
+	Name     string   `json:"name"`
+	Command  []string `json:"command"`
+	MemoryGB float64  `json:"memory_gb"`
+}
+
+type Spec struct {
+	ResumeCompatibility *resumeContract   `json:"resume_compatibility,omitempty"`
+	RequirementReasons  map[string]string `json:"requirement_reasons,omitempty"`
+
+	Name            string                   `json:"name"`
+	Project         string                   `json:"project"`
+	SubmissionKey   string                   `json:"submission_key,omitempty"`
+	Class           string                   `json:"class,omitempty"`
+	AuthoringOrigin string                   `json:"authoring_origin,omitempty"`
+	ProfileMemory   string                   `json:"profile_memory,omitempty"`
+	RequireTarget   bool                     `json:"require_target,omitempty"`
+	AllowedMachines []string                 `json:"allowed_machines,omitempty"`
+	GiveUpAt        *time.Time               `json:"give_up_at,omitempty"`
+	Targets         []ExecutionTarget        `json:"targets,omitempty"`
+	Files           FileManifest             `json:"files,omitempty"`
+	Outputs         map[string]string        `json:"outputs,omitempty"`
+	Disk            *DiskNeeds               `json:"disk,omitempty"`
+	Advanced        *Advanced                `json:"advanced,omitempty"`
+	Environment     *Environment             `json:"environment,omitempty"`
+	ModelSnapshots  map[string]ModelSnapshot `json:"model_snapshots,omitempty"`
+	FanOut          *FanOut                  `json:"fan_out,omitempty"`
+	After           *PieceDependency         `json:"after,omitempty"`
+	Run             struct {
+		Command  []string          `json:"command"`
+		Env      map[string]string `json:"env,omitempty"`
+		Sidecars []Sidecar         `json:"sidecars,omitempty"`
+	} `json:"run"`
+	Needs struct {
+		MemoryGB          float64 `json:"memory_gb,omitempty"`
+		CPUCores          int     `json:"cpu_cores,omitempty"`
+		HostMemoryGB      float64 `json:"host_memory_gb,omitempty"`
+		MinHostMemoryGB   float64 `json:"min_host_memory_gb,omitempty"`
+		MinDeviceMemoryGB float64 `json:"min_device_memory_gb,omitempty"`
+		Platform          struct {
+			Any      bool     `json:"any,omitempty"`
+			Required []string `json:"required,omitempty"`
+		} `json:"platform"`
+	} `json:"needs"`
+}
+
+type Environment struct {
+	Backend  string            `json:"backend"`
+	LockFile string            `json:"lock_file"`
+	Python   string            `json:"python"`
+	Files    map[string][]byte `json:"files"`
+}
+
+type ModelSnapshot struct {
+	Repo     string `json:"repo"`
+	Revision string `json:"revision"`
+}
+
+type ExecutionTarget struct {
+	OS       string `json:"os,omitempty"`
+	Arch     string `json:"arch,omitempty"`
+	Platform string `json:"platform,omitempty"`
+}
+type DiskNeeds struct {
+	OutputBytes uint64 `json:"output_bytes"`
+}
+
+type Advanced struct {
+	OutputDelivery   string `json:"output_delivery,omitempty"`
+	Resumable        bool   `json:"resumable,omitempty"`
+	CheckpointPolicy string `json:"checkpoint,omitempty"`
+}
+type FanOut struct {
+	Pieces []FanOutPiece `json:"pieces"`
+}
+type FanOutPiece struct {
+	Key string `json:"key"`
+}
+type PieceDependency struct {
+	Job     string            `json:"job"`
+	Outputs map[string]string `json:"outputs"`
+}
+type Job struct {
+	ID                    string           `json:"id"`
+	State                 string           `json:"state"`
+	Machine               string           `json:"machine"`
+	Session               string           `json:"session"`
+	Attempt               int              `json:"attempt"`
+	Losses                int              `json:"losses"`
+	InfrastructureRetries int              `json:"infrastructure_retries"`
+	PreemptionCount       int              `json:"preemption_count"`
+	DiagnosticCode        string           `json:"diagnostic_code"`
+	Pause                 *json.RawMessage `json:"pause"`
+	PauseRevision         uint64           `json:"pause_revision"`
+	StartedAt             *time.Time       `json:"started_at"`
+	HostAvoidance         map[string][]struct {
+		Cause string    `json:"cause"`
+		Until time.Time `json:"until"`
+	} `json:"host_avoidance"`
+	Copies []struct {
+		Attempt          int    `json:"attempt"`
+		Machine          string `json:"machine"`
+		ReleaseConfirmed bool   `json:"release_confirmed"`
+	} `json:"copies"`
+	Delivery *struct {
+		State string `json:"state"`
+	} `json:"delivery"`
+	ResumeFiles  *FileCheckpoint `json:"resume_files"`
+	OutputRefs   FileManifest    `json:"output_refs"`
+	FilesExpired bool            `json:"files_expired"`
+	Dependency   *struct {
+		Execution Execution    `json:"execution"`
+		Files     FileManifest `json:"files"`
+	} `json:"dependency"`
+	Batch *struct {
+		Parent string        `json:"parent"`
+		Pieces []FanOutPiece `json:"pieces"`
+	} `json:"batch"`
+	Hold *struct {
+		Kind  string `json:"kind"`
+		Owner string `json:"owner"`
+		Next  string `json:"next"`
+	} `json:"hold"`
+}
+
+type Machine struct {
+	ID                    string             `json:"id"`
+	HostID                string             `json:"host_id"`
+	Session               string             `json:"session"`
+	GPU                   string             `json:"gpu"`
+	MaxJobs               int                `json:"max_jobs,omitempty"`
+	CPUIsolation          string             `json:"cpu_isolation,omitempty"`
+	Capabilities          []string           `json:"capabilities,omitempty"`
+	Release               *RunningRelease    `json:"release,omitempty"`
+	Environments          []string           `json:"environments,omitempty"`
+	EnvironmentBuilder    bool               `json:"environment_builder,omitempty"`
+	FreeMemoryGB          float64            `json:"free_memory_gb"`
+	TotalMemoryGB         float64            `json:"total_memory_gb"`
+	MemoryMeasured        bool               `json:"memory_measured,omitempty"`
+	UnifiedMemory         bool               `json:"unified_memory,omitempty"`
+	HostMemoryMeasured    bool               `json:"host_memory_measured"`
+	MemoryEnforcement     string             `json:"memory_enforcement,omitempty"`
+	HostAvailableMemoryGB float64            `json:"host_available_memory_gb"`
+	FreeHostMemoryGB      float64            `json:"free_host_memory_gb"`
+	CapabilityProfile     *CapabilityProfile `json:"capability_profile"`
+}
+type RunningRelease struct {
+	Version string `json:"version"`
+	Commit  string `json:"commit"`
+}
+type CapabilityProfile struct {
+	Version           int                  `json:"version"`
+	OS                string               `json:"os"`
+	Arch              string               `json:"arch"`
+	MemoryLayout      string               `json:"memory_layout"`
+	LogicalCPUs       int                  `json:"logical_cpus"`
+	SystemMemoryBytes uint64               `json:"system_memory_bytes"`
+	Accelerators      []AcceleratorProfile `json:"accelerators"`
+}
+type AcceleratorProfile struct {
+	Type        string `json:"type"`
+	MemoryBytes uint64 `json:"memory_bytes"`
+}
+type Checkin struct {
+	Machine         Machine         `json:"machine"`
+	Fresh           bool            `json:"fresh,omitempty"`
+	PreviousSession string          `json:"previous_session,omitempty"`
+	AttemptProtocol string          `json:"attempt_protocol"`
+	Attempts        []AttemptReport `json:"attempts,omitempty"`
+}
+type Execution struct {
+	ID      string `json:"id"`
+	Attempt int    `json:"attempt"`
+}
+type AttemptReport struct {
+	Execution
+	Session string `json:"session"`
+	Started bool   `json:"started"`
+}
+type Reply struct {
+	Attempts        []AttemptDirective `json:"attempts"`
+	EnvironmentPlan []struct {
+		Key    string     `json:"key"`
+		Launch HostLaunch `json:"launch"`
+	} `json:"environment_plan"`
+}
+type AttemptDirective struct {
+	Execution
+	Job          *Job             `json:"job"`
+	Stop         bool             `json:"stop"`
+	Kill         bool             `json:"kill"`
+	UserCancel   bool             `json:"user_cancel"`
+	GraceSeconds float64          `json:"grace_seconds"`
+	SaveAndExit  bool             `json:"save_and_exit"`
+	PriorityStop *json.RawMessage `json:"priority_stop"`
+}
+type HostLaunch struct {
+	Kind    string `json:"kind"`
+	Key     string `json:"key"`
+	Attempt string `json:"attempt"`
+	Machine string `json:"machine"`
+	Session string `json:"session"`
+	Demand  string `json:"demand,omitempty"`
+}
+type Result struct {
+	Execution
+	ResolvedModelSnapshots    map[string]string `json:"resolved_model_snapshots,omitempty"`
+	Machine                   string            `json:"machine"`
+	Session                   string            `json:"session"`
+	Success                   bool              `json:"success"`
+	Error                     string            `json:"error,omitempty"`
+	ExecutionCause            *RuntimeCause     `json:"execution_cause,omitempty"`
+	OutputRefs                FileManifest      `json:"output_refs,omitempty"`
+	ReleaseOnly               bool              `json:"release_only,omitempty"`
+	PoliteStop                bool              `json:"polite_stop,omitempty"`
+	Interrupted               bool              `json:"interrupted,omitempty"`
+	FinalCheckpointGeneration *int64            `json:"final_checkpoint_generation,omitempty"`
+	MemoryPeak                *MemoryPeak       `json:"memory_peak,omitempty"`
+}
+type RuntimeCause struct {
+	Operation string `json:"operation"`
+	Class     string `json:"class"`
+}
+type MemoryPeak struct {
+	HostGB float64 `json:"host_gb"`
+}
+
+type FileRef struct {
+	SHA256    string `json:"sha256"`
+	SizeBytes int64  `json:"size_bytes"`
+}
+type FileManifest map[string]FileRef
+type FileCheckpoint struct {
+	Generation int64        `json:"generation"`
+	Files      FileManifest `json:"files"`
+}
+type timedFileGeneration struct {
+	Protocol   string `json:"protocol"`
+	Checkpoint struct {
+		FileCheckpoint
+		SaveSeconds float64 `json:"save_seconds"`
+	} `json:"myce_checkpoint"`
+}
+type checkpointPublication struct {
+	Result
+	Checkpoint FileCheckpoint `json:"checkpoint"`
+}
+type workerSleepNotice struct {
+	Machine string           `json:"machine"`
+	Session string           `json:"session"`
+	Epoch   workerPowerEpoch `json:"epoch"`
+}
+type workerPowerEpoch struct {
+	Incarnation uint64 `json:"incarnation"`
+	Transition  uint64 `json:"transition"`
+}
+type PauseJobRequest struct {
+	Reason string     `json:"reason"`
+	Until  *time.Time `json:"until,omitempty"`
+}
+type ResumeJobRequest struct {
+	IfRevision uint64 `json:"if_revision"`
+}
+type WaitRequest struct {
+	IDs     []string          `json:"ids"`
+	After   map[string]uint64 `json:"after,omitempty"`
+	Seconds int               `json:"seconds,omitempty"`
+}
+type WaitState struct {
+	ID       string `json:"id"`
+	State    string `json:"state"`
+	Revision uint64 `json:"revision"`
+}
+type WaitReply struct {
+	Jobs []WaitState `json:"jobs"`
+}

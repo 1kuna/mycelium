@@ -67,6 +67,16 @@ func (q *Queue) recordLaunchCapacityWait(j *Job, r Result) {
 		q.touchJob(j.ID)
 	}
 	m := allocationMachine(q.s.Machines[j.Machine], j.AllocatedDevices)
+	if pooledMemory(j) && memoryPools(j).MeasuredRAM && r.ExecutionCause != nil &&
+		r.ExecutionCause.Admission != nil && r.ExecutionCause.Admission.Subcheck == memoryWaitReason {
+		// The launch read is newer than the offer's check-in. Reopen the
+		// route on the next worker sample, without retaining a startup charge.
+		if worker := q.s.Machines[j.Machine]; worker != nil && worker.Session == j.Session {
+			q.touchMachine(worker.ID)
+			worker.MemoryShadow = nil
+		}
+		return
+	}
 	if m != nil && j.Spec.Needs.cpuOnly() {
 		m = cpuMachineView(m)
 	}
@@ -127,6 +137,9 @@ func (q *Queue) launchCapacityBlocked(j *Job, m *Machine) bool {
 	if !ok {
 		return false
 	}
+	if measuredRAMOffer(m, j.Spec.Needs) && h.Admission != nil && h.Admission.Subcheck == memoryWaitReason {
+		return false
+	}
 	if worker := q.s.Machines[m.ID]; worker != nil && worker.HostRAMGate != nil && h.Admission != nil &&
 		h.Admission.Subcheck == memoryWaitReason && h.Session == m.Session && worker.Session == m.Session {
 		// Only a RAM read taken after the worker released the refused attempt
@@ -144,25 +157,6 @@ func (q *Queue) launchCapacityBlocked(j *Job, m *Machine) bool {
 		return true
 	}
 	return h.Evidence == q.launchCapacityEvidence(j, m)
-}
-
-// The pending launch-capacity wait. A refusal whose launching attempt carried
-// measured helper charge beyond its reservation is its own kind.
-func launchCapacityHold(j *Job) *Hold {
-	detail := "waiting for launch capacity or exact release; unchanged capacity evidence is not re-offered"
-	for _, w := range j.LaunchCapacityWait {
-		if w.Attempt != j.Attempt || w.Admission == nil {
-			continue
-		}
-		if d := w.Admission; d.Subcheck == memoryWaitReason {
-			available := "unknown"
-			if d.Available != nil {
-				available = fmt.Sprintf("%.3f GiB", *d.Available)
-			}
-			return newHold(memoryWaitReason, fmt.Sprintf("needs %.3f GiB, available %s, keep %.3f GiB, outstanding reservations %.3f GiB", d.Required, available, d.KeepGB, d.HeldGB))
-		}
-	}
-	return newHold("launch_capacity", detail)
 }
 
 func (q *Queue) launchCapacityPending(j *Job) bool {

@@ -336,20 +336,26 @@ func TestHostHealthQueueDelayLegacyPSIRecovery(t *testing.T) {
 				h.History = append(h.History, s)
 			}
 			m.HostHealth = h
-			q.fileLifecycle.Lock()
+			replyStarted, replyRelease := make(chan struct{}), make(chan struct{})
 			done := make(chan error, 1)
-			go func() { _, err := q.Checkin(Checkin{Machine: m}); done <- err }()
+			go func() {
+				_, err := q.checkinResponseContext(t.Context(), keyedFixtureCheckin(Checkin{Machine: m}), func(Reply, error) {
+					close(replyStarted)
+					<-replyRelease
+				})
+				done <- err
+			}()
 			var once sync.Once
 			release := func() {
 				once.Do(func() {
-					q.fileLifecycle.Unlock()
+					close(replyRelease)
 					if err := <-done; err != nil {
 						t.Error(err)
 					}
 				})
 			}
 			defer release()
-			await(t, func() bool { q.mu.Lock(); defer q.mu.Unlock(); return q.s.Machines[m.ID] != nil })
+			<-replyStarted
 			clock.Advance(3 * time.Second)
 			expected := ""
 			if corroborated {

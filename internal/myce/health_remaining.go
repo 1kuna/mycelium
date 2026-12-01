@@ -89,37 +89,21 @@ func (q *Queue) detectRemainingHealth() {
 		}
 		checkRecipe := len(failedRecipes) > 0 && j.Pause == nil &&
 			(j.Spec.Environment.Key() != "" || len(j.EnvironmentRecipes) > 0 || len(j.Extensions) > 0)
-		known, fit, unknown := false, false, false
-		q.evaluateTargets(j, func(f targetFit, candidate *Job, m *Machine) bool {
-			if q.s.HostMaintenance[hostID(m)].Mode == "disabled" || m.Replacement != nil {
-				return true
-			}
-			// Absent reports cannot prove a permanent capacity mismatch. Their own
-			// detector owns the fault; gone/busy hosts retain permanent capacity.
-			if !q.jobAllowsMachine(j, m.ID) {
-				known = true
-				return true
-			}
-			if len(candidate.Spec.Needs.Tools) > 0 {
-				toolNeeded[m.ID] = true
-			}
-			if m.CapabilityProfile == nil || !m.HostMemoryMeasured || toolInventoryUnknown(candidate, m) {
-				unknown = true
-				return true
-			}
-			known = true
-			fit = fit || f.failures == 0
-			if reports := failedRecipes[m.ID]; checkRecipe && f.failures == 0 && len(reports) > 0 && !environmentReady(candidate, m) {
+		if checkRecipe {
+			q.evaluateTargets(j, func(f targetFit, candidate *Job, m *Machine) bool {
+				reports := failedRecipes[m.ID]
+				if len(reports) == 0 || f.failures != 0 || environmentReady(candidate, m) {
+					return true
+				}
 				keys := environmentFailureKeys(candidate, m)
 				for _, report := range reports {
 					if slices.Contains(keys, report.Key) && environmentReportMatches(report, m) {
 						requestedRecipes["recipe/"+m.ID+"/"+report.Key] = true
 					}
 				}
-			}
-			return !fit || checkRecipe
-		})
-		observe("target/"+j.ID, known && !fit && !unknown, HealthAlert{Kind: "job_target_unsatisfied", Project: j.Spec.Project, JobID: j.ID, Reason: "no_enabled_target"})
+				return true
+			})
+		}
 	}
 	for id, reports := range failedRecipes {
 		host := hostID(q.s.Machines[id])
@@ -136,7 +120,6 @@ func (q *Queue) detectRemainingHealth() {
 		intentional := m.Leaving || mode == "disabled" || mode == "drained" || mode == "draining"
 		observe("reports/"+m.ID+"/tool_inventory_report_missing", !intentional && toolNeeded[m.ID] && m.toolInventory == nil && m.ToolInventory == nil, HealthAlert{Kind: "worker_reports_missing", Host: hostID(m), Reason: "tool_inventory_report_missing"})
 	}
-	q.detectAttemptEndingHealth()
 	if u := q.s.FleetUpgrade; u != nil {
 		for _, h := range u.Hosts {
 			// A helper's code is allow-listed; otherwise the queue chose the reason.
@@ -148,7 +131,7 @@ func (q *Queue) detectRemainingHealth() {
 		}
 	}
 	for key := range q.s.Health.Conditions {
-		managed := strings.HasPrefix(key, "reports/") || strings.HasPrefix(key, "recipe/") || strings.HasPrefix(key, "cache/") || strings.HasPrefix(key, "pin-reason/") || strings.HasPrefix(key, "target/") || strings.HasPrefix(key, "update/") || strings.HasPrefix(key, "stalled/")
+		managed := strings.HasPrefix(key, "reports/") || strings.HasPrefix(key, "recipe/") || strings.HasPrefix(key, "cache/") || strings.HasPrefix(key, "pin-reason/") || strings.HasPrefix(key, "update/") || strings.HasPrefix(key, "stalled/")
 		if managed && !seen[key] {
 			q.observeCurrentHealth(key, false, HealthAlert{})
 		}
@@ -173,13 +156,16 @@ func sameHealthEnding(a healthEnding, j *Job, o AttemptOutcome) bool {
 	return a.JobID == j.ID && a.Attempt == o.Attempt && a.Session == o.Session
 }
 
+func ignoredAttemptHealth(j *Job, o AttemptOutcome) bool {
+	return cancelled(j) || o.PoliteStop || o.OperatorStop || o.PriorityStop != nil || plannedStop(j) || historyPlannedStop(j)
+}
+
 func (q *Queue) recordRemainingAttemptHealth(j *Job, o AttemptOutcome) {
 	key := "attempt-endings/" + o.Machine
 	c := q.s.Health.Conditions[key]
 	c.Endings = slices.Clone(c.Endings)
 	i := slices.IndexFunc(c.Endings, func(e healthEnding) bool { return sameHealthEnding(e, j, o) })
-	planned := cancelled(j) || o.PoliteStop || o.OperatorStop || o.PriorityStop != nil || plannedStop(j) || historyPlannedStop(j)
-	if planned {
+	if ignoredAttemptHealth(j, o) {
 		if i >= 0 {
 			c.Endings = slices.Delete(c.Endings, i, i+1)
 			q.s.Health.Conditions[key] = c

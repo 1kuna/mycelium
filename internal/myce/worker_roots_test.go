@@ -402,7 +402,7 @@ func TestWorkerRootsQueueBackedOutputs(t *testing.T) {
 	if err := localRootAdmission(w, *assigned); err != nil {
 		t.Fatal("queue-backed outputs refused locally", err)
 	}
-	if err := w.publishExtensionFiles(*assigned, ""); err != nil {
+	if err := w.publishExtensionFiles(*assigned, "", t.TempDir()); err != nil {
 		t.Fatal("queue-backed outputs used worker publication root", err)
 	}
 	pathInput := cloneJob(assigned)

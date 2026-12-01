@@ -80,7 +80,7 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 	preparedMachine.EphemeralRefusal = c.ephemeralRefusal
 	preparedMachine.FleetProofIssue = c.fleetProofIssue
 	ctx = context.WithValue(ctx, writerTurnClassKey{}, writerCheckin)
-	reply := Reply{OwnerFreeze: true, NativeLaunchProtocol: nativeLaunchProtocol, AttemptProtocol: keyedAttemptProtocol, WorkerDiskBudgetProtocol: workerDiskBudgetProtocol, WorkerDiskHeadroomProtocol: workerDiskHeadroomProtocol, WorkerDiskTrendProtocol: workerDiskTrendProtocol, DeviceHealthProtocol: deviceHealthProtocol, DeviceRecoveryProtocol: deviceRecoveryProtocol, HostMountProgressProtocol: hostMountProgressProtocol, DeviceTelemetryProtocol: deviceTelemetryProtocol, HostProbeProtocol: hostProbeProtocol, ProbeMemoryProtocol: probeMemoryProtocol, HostMemorySampleProtocol: hostMemorySampleProtocol, UnifiedMemoryProtocol: unifiedMemoryProtocol, HostCollectionProtocol: hostCollectionProtocol, HostHygieneProtocol: hostHygieneProtocol, HostForeignProtocol: hostForeignProtocol, ToolInventoryProtocol: toolInventoryProtocol, CheckpointExpiryProtocol: checkpointExpiryProtocol, FileCheckpoints: q.fileCheckpoints, CheckpointRoot: q.root}
+	reply := Reply{OwnerFreeze: true, NativeLaunchProtocol: nativeLaunchProtocol, AttemptProtocol: keyedAttemptProtocol, WorkerDiskBudgetProtocol: workerDiskBudgetProtocol, WorkerDiskHeadroomProtocol: workerDiskHeadroomProtocol, WorkerDiskTrendProtocol: workerDiskTrendProtocol, DeviceHealthProtocol: deviceHealthProtocol, DeviceRecoveryProtocol: deviceRecoveryProtocol, HostMountProgressProtocol: hostMountProgressProtocol, DeviceTelemetryProtocol: deviceTelemetryProtocol, HostProbeProtocol: hostProbeProtocol, ProbeMemoryProtocol: probeMemoryProtocol, HostMemorySampleProtocol: hostMemorySampleProtocol, UnifiedMemoryProtocol: unifiedMemoryProtocol, HostCollectionProtocol: hostCollectionProtocol, HostHygieneProtocol: hostHygieneProtocol, HostForeignProtocol: hostForeignProtocol, ToolInventoryProtocol: toolInventoryProtocol, FileCheckpoints: q.fileCheckpoints, CheckpointRoot: q.root}
 	q.kickCheckpointShards()
 	reports := c.Attempts
 	progresses := make([]attemptProgress, len(reports))
@@ -123,6 +123,7 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 	var shadow shadowObservation
 	var controlReply []byte
 	var controlReplyErr error
+	var timing queueUpdateTiming
 	err = q.updateTransaction(ctx, func() error {
 		body := q.startBodyPhase("checkin_inventory")
 		defer body.finish()
@@ -195,15 +196,25 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 		if old != nil && old.Session == m.Session && old.memoryShadowOrder > healthReportOrder {
 			m.MemoryShadow, m.memoryShadowOrder, m.ramOwners = old.MemoryShadow, old.memoryShadowOrder, old.ramOwners
 		} else if m.MemoryShadow != nil {
+			if m.MemoryShadow.sampleAge >= 0 {
+				m.MemoryShadow.sampledAt = memoryReceivedAt.Add(-m.MemoryShadow.sampleAge)
+				m.MemoryShadow.freshFor = 2 * checkinPeriod(c.period)
+			}
 			defer func() {
-				reply.MemoryShadowSettings = &memoryShadowSettings{KeepGB: q.pooledBaseKeep(&m), GraceSeconds: q.preemptionGrace().Seconds()}
-				shadow = q.shadowObservation(&m, memoryReceivedAt)
+				keep := q.pooledBaseKeep(&m)
+				if usesMeasuredRAM(&m) {
+					keep = q.pooledKeep(&m)
+				}
+				if !measuredDarwinMemory(&m) {
+					shadow = q.shadowObservation(&m, memoryReceivedAt)
+				}
+				reply.MemoryShadowSettings = &memoryShadowSettings{KeepGB: keep, GraceSeconds: q.preemptionGrace().Seconds()}
 			}()
 		}
 		if m.MemoryShadow != nil && m.MemoryShadow.stopForecast {
 			for i := range m.Devices {
 				d := &m.Devices[i]
-				if !d.UnifiedMemory {
+				if !d.UnifiedMemory && d.Platform != "xpu" {
 					d.FreeMemoryGB = max(0, d.FreeMemoryGB-cardStopKeep(d.Platform))
 				}
 			}
@@ -386,14 +397,15 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 		body.next("checkin_memory")
 		idleQualification := q.recordExternalMemory(&m)
 		if m.memoryShadowOrder == healthReportOrder {
-			q.observeMemoryOwners(&m, old, memoryReceivedAt, ownersAge)
+			if !measuredDarwinMemory(&m) {
+				q.observeMemoryOwners(&m, old, memoryReceivedAt, ownersAge)
+			}
 			if idleQualification == memoryWorkerLeaving && len(reports) != 0 {
 				idleQualification = memoryWorkerBusy
 			}
 			q.observeHostMemoryRebase(&m, memoryReceivedAt, idleQualification)
 		}
-		q.observePoolAvailability(&m, c.period, memoryReceivedAt)
-		if sample := q.poolAvailability[m.ID]; sample.session == m.Session && sample.at.Equal(memoryReceivedAt) {
+		if workerUsesMemoryPools(&m) && m.HostMemoryMeasured && m.HostMemoryError == "" {
 			q.maintenance.memoryCheckin = m.ID
 		}
 		if q.hostMemorySamples == nil {
@@ -405,7 +417,6 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 		q.refreshHostMemory()
 		body.next("checkin_reconcile")
 		q.reconcilePreparationPlans(c)
-		q.checkinCheckpointExpiry(c, &m, &reply)
 		q.s.LastWorkerContact = m.LastSeen
 		delete(q.s.BatchReleases, m.ID) // This report supersedes acknowledgement credit.
 		for _, d := range m.Devices {
@@ -426,15 +437,14 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 		}
 		body.next("checkin_maintain")
 		q.observeRestartService(c.contact)
-		// The periodic tick refreshes compact startup explanations. Detailed
-		// reads project their own explanation from the latest committed state.
-		q.maintainControl(false)
+		// Reservation accounting and offers share a writer's comparisons.
+		// A detached status projection does not persist admission evidence.
+		defer q.captureMemoryAdmissions()()
+		q.maintainPass(true, &timing)
 		body.next("checkin_attempts")
 		reply.FleetInstructionProtocol, reply.FleetInstructionWaiting = fleetInstructionProtocol, q.fleetInstructionWaiting(hostID(&m))
 		reply.CustodianProtocol = custodianProtocol
-		q.guardLegacyCardPressure(&m)
-		defer func() {
-			body.next("checkin_plans")
+		prepareReply := func() {
 			budget, _ := q.measuredHostMemoryBudget(&m, *q.s.HostMaintenance[hostID(&m)].MemoryBudget)
 			reply.HostMemoryBudget = &budget
 			m.AdmissionReason = q.machineLimitReason(&m)
@@ -488,15 +498,23 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 			}
 			boundPreparationStops()
 			if len(reply.EnvironmentPlan) == 0 {
-				reply.EnvironmentPlan = q.checkinEnvironmentPlan(&m)
+				reply.EnvironmentPlan = q.issueEnvironmentOffer(q.checkinEnvironmentOffer(&m))
 			}
 			for _, target := range q.machineTargets(&m) {
 				reply.ExtensionQualificationPlan = append(reply.ExtensionQualificationPlan, q.extensionQualificationPlan(target)...)
 			}
 			reply.ModelPlan = q.modelPlan(m.ID)
 			q.cancelUnofferedPreparations(&m, reply)
+		}
+		defer func() {
+			body.next("checkin_plans")
+			// The journal keeps exact custody and placement stable while
+			// preparing the reply. The transaction checks shutdown on return.
+			_ = q.withoutQueueMutex(queueWriteJournaled, &timing, true, func() error {
+				prepareReply()
+				return nil
+			})
 		}()
-		q.beginAdmissionCheckin(&m)
 		reply.Leave = m.Leaving
 		if m.Leaving {
 			for _, j := range q.liveJobs() {
@@ -506,13 +524,13 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 			}
 		}
 		if m.Devices != nil {
-			q.checkinMachineAttempts(&m, reports, progresses, c.Recovering, &reply)
+			q.checkinMachineAttempts(&m, reports, progresses, c.Recovering, &reply, &timing)
 			q.settleMaintenance()
 			return nil
 		}
 
 		if len(reports) != 0 {
-			q.skipAdmissionSelection(&m, predicateAttemptReports)
+
 			seen := map[attemptKey]bool{}
 			for i := range reports {
 				a := q.reconcileAttemptReport(&m, &reports[i], progresses[i])
@@ -533,7 +551,7 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 			return nil
 		}
 		// Re-deliver an assignment if its HTTP response was lost before startup.
-		q.skipAdmissionSelection(&m, predicateExistingAssignment)
+
 		for _, j := range q.liveJobs() {
 			if j.State == "running" && j.ReleaseConfirmed {
 				continue // Final result publication is not an execution offer.
@@ -553,7 +571,7 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 					}
 					break
 				}
-				if c.Recovering || q.maintenanceBlocked(hostID(&m)) || !logPolicyFits(j.Spec.Logs, &m) || !workerDataFits(j.Spec, &m) || !sharedInputsFit(j.Spec, &m) || !q.checkpointReady(j, &m) {
+				if c.Recovering || q.maintenanceBlocked(hostID(&m)) || !workerDataFits(j.Spec, &m) || !sharedInputsFit(j.Spec, &m) || !q.checkpointReady(j, &m) {
 					return nil
 				}
 				out := cloneJob(j)
@@ -562,20 +580,8 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 				return nil
 			}
 		}
-		if m.Leaving {
-			q.skipAdmissionSelection(&m, predicateLeaving)
-		} else if c.Recovering {
-			q.skipAdmissionSelection(&m, predicateRecovering)
-		}
 		if !m.Leaving && !c.Recovering && workerMemoryHold(&m) == nil {
-			q.skipAdmissionSelection(&m, predicateSelectionNotReached)
-			scan := q.placementScan()
-			j := q.plannedPick(&m, scan)
-			if j != nil && !q.offerExtensionPreparationBeforeAssignment(&m, &m, j, &reply) {
-				q.recordAdmissionSelection(j, &m)
-				out := q.assign(j, &m, scan)
-				reply.Attempts = append(reply.Attempts, attemptOffer(&out))
-			}
+			q.checkinPlannerOffers(&m, &reply, &timing)
 		}
 		if m.Leaving && len(q.modelPlan(m.ID)) == 0 {
 			q.touchMachine(m.ID)
@@ -584,7 +590,7 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 		}
 		q.settleMaintenance()
 		return nil
-	}, nil, false, func() {
+	}, &timing, false, func() {
 		if q.sharedWriter != nil || len(reply.EnvironmentPlan) != 0 || len(reply.ModelPlan) != 0 ||
 			slices.ContainsFunc(reply.Attempts, func(d AttemptDirective) bool { return d.Job != nil }) {
 			return

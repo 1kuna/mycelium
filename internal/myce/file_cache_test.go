@@ -10,6 +10,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -74,5 +76,94 @@ func TestFileCacheEvictionIndependentOfVictimStorage(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(root, old.SHA256)); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("victim not evicted", err)
+	}
+}
+
+func TestFileCacheConcurrentCustodianStaging(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		limit    int64
+		wantFits bool
+	}{
+		{"unrelated entry progresses", 8, true},
+		{"in-flight entry reserves capacity", 6, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			slowData, fastData := "slow", "fast"
+			slow := FileRef{SHA256: digestBytes([]byte(slowData)), SizeBytes: int64(len(slowData))}
+			fast := FileRef{SHA256: digestBytes([]byte(fastData)), SizeBytes: int64(len(fastData))}
+			started, unblock := make(chan struct{}), make(chan struct{})
+			var slowGets atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				ref, data := fast, fastData
+				if strings.HasSuffix(r.URL.Path, slow.SHA256) {
+					ref, data = slow, slowData
+				}
+				w.Header().Set("ETag", fmt.Sprintf("%q", ref.SHA256))
+				w.Header().Set("Content-Length", fmt.Sprint(ref.SizeBytes))
+				if r.Method == http.MethodHead {
+					return
+				}
+				if ref == slow && slowGets.Add(1) == 1 {
+					w.WriteHeader(http.StatusOK)
+					w.(http.Flusher).Flush()
+					close(started)
+					<-unblock
+				}
+				_, _ = io.WriteString(w, data)
+			}))
+			defer server.Close()
+			var finishSlow sync.Once
+			release := func() { finishSlow.Do(func() { close(unblock) }) }
+			defer release()
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			dir := t.TempDir()
+			root := filepath.Join(dir, "cache")
+			newCache := func() *FileCache {
+				return &FileCache{Root: root, Limit: tc.limit, Clock: RealClock{}, Client: Client{URL: server.URL}}
+			}
+			firstDest, sameDest := filepath.Join(dir, "first"), filepath.Join(dir, "same")
+			firstDone, sameDone := make(chan error, 1), make(chan error, 1)
+			go func() { firstDone <- newCache().copyTo(ctx, slow, firstDest) }()
+			select {
+			case <-started:
+			case err := <-firstDone:
+				t.Fatalf("slow staging ended before reading the body: %v", err)
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			go func() { sameDone <- newCache().copyTo(ctx, slow, sameDest) }()
+			fastDest := filepath.Join(dir, "different")
+			err := newCache().copyTo(ctx, fast, fastDest)
+			if tc.wantFits {
+				if err != nil {
+					t.Fatal("unrelated input waited for the slow transfer", err)
+				}
+				if data, err := os.ReadFile(fastDest); err != nil || string(data) != fastData {
+					t.Fatalf("unrelated materialization: %q, %v", data, err)
+				}
+			} else {
+				var capacity *stagingCapacityError
+				if !errors.As(err, &capacity) || capacity.available != 2 {
+					t.Fatal("unreceived bytes did not count toward the cache limit", err)
+				}
+			}
+			release()
+			for _, result := range []struct {
+				done chan error
+				path string
+			}{{firstDone, firstDest}, {sameDone, sameDest}} {
+				if err := <-result.done; err != nil {
+					t.Fatal(err)
+				}
+				if data, err := os.ReadFile(result.path); err != nil || string(data) != slowData {
+					t.Fatalf("shared input materialization: %q, %v", data, err)
+				}
+			}
+			if slowGets.Load() != 1 {
+				t.Fatal("same entry was downloaded more than once")
+			}
+		})
 	}
 }

@@ -30,6 +30,7 @@ func TestFleetAuthorizationOperatorDisabledSuccessor(t *testing.T) {
 	check(t, q, m, nil)
 	s := spec("experiment")
 	s.Resumable = true
+	s.RequirementReasons = map[string]string{"host": "data_residency: the test job uses data on the worker being upgraded"}
 	run := fleetRun(t, q, m, s)
 	if _, err := q.StartFleetUpgrade(FleetUpgradeRequest{}); err != nil {
 		t.Fatal(err)

@@ -266,8 +266,9 @@ func TestCommandDiscoveryPreparesEveryMemberAndIsolatesSidecarFailure(t *testing
 		t.Fatal("failed helper retried or launched", got)
 	}
 	requireState(t, q, j.ID, "queued")
-	if reason := q.environmentFailureWaitingReason(q.s.Jobs[j.ID], map[string]*Machine{m.ID: &m}); !strings.Contains(reason, "No solution found") {
-		t.Fatal("sidecar failure hidden", reason)
+	waiting, err := q.jobSnapshot(j.ID)
+	if err != nil || waiting.Hold == nil || waiting.Hold.Kind != "needs_you" || !strings.Contains(waiting.Hold.Detail, "No solution found") {
+		t.Fatal("sidecar failure hidden", waiting, err)
 	}
 	m.Environments = nil // Main eviction must not hide the known failed helper.
 	if got := check(t, q, m, nil); got.Job != nil || len(got.EnvironmentPlan) != 0 {
@@ -353,7 +354,7 @@ func testCommandDiscoveryProjectTargets(t *testing.T, projectEnv, limitedEnv Env
 		}
 		for _, row := range r.Targets {
 			if row.Eligible != slices.Contains(expected, row.Target) {
-				t.Fatalf("want eligible %v, got %+v", expected, row)
+				t.Fatalf("want eligible %v; %v eligible=%t (%s), backend=%q targets=%v", expected, row.Target, row.Eligible, row.Reason, s.Environment.Backend, s.Targets)
 			}
 		}
 		return r
@@ -420,6 +421,8 @@ func testCommandDiscoveryProjectTargets(t *testing.T, projectEnv, limitedEnv Env
 		t.Fatal(err)
 	}
 	s.Targets = []ExecutionTarget{want[1]}
+	report(s, want[:2])
+	s.RequirementReasons = map[string]string{"target": "architecture: this invocation requires amd64"}
 	report(s, s.Targets)
 	explicit := submit(t, q, s)
 	if explicit.CommandDiscovery != nil || !slices.Equal(explicit.Spec.Targets, s.Targets) {
@@ -429,6 +432,7 @@ func testCommandDiscoveryProjectTargets(t *testing.T, projectEnv, limitedEnv Env
 		t.Fatal(err)
 	}
 	s.Targets = nil
+	s.RequirementReasons = nil
 	if limitedEnv.Backend == "uv" {
 		s.Environment.Backend = ""
 		report(s, want[:2])

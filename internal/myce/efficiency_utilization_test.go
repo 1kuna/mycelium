@@ -1,7 +1,6 @@
 package myce
 
 import (
-	"context"
 	"encoding/json"
 	"math"
 	"net/http/httptest"
@@ -62,7 +61,7 @@ func TestUtilizationCountsIdleCardBesideBusyOne(t *testing.T) {
 	measure()
 	const half = 30.0 / 3600
 
-	if hold := job(t, q, demand.ID).Efficiency; hold == nil || hold.Blocker != "memory_reservation" {
+	if hold := q.waitHold(q.s.Jobs[demand.ID]); hold == nil || hold.Kind != memoryWaitReason {
 		t.Fatalf("RAM refusal beside a busy card is not a memory wait: %+v reason=%q", hold, q.waitReason(q.s.Jobs[demand.ID]))
 	}
 	report := readEfficiencyForIdle(t, q)
@@ -109,12 +108,7 @@ func TestUtilizationCountsIdleCardBesideBusyOne(t *testing.T) {
 	if !reflect.DeepEqual(status.Idle.Slots, r) {
 		t.Fatalf("idle status and efficiency differ: %+v vs %+v", status.Idle.Slots, r)
 	}
-	text := strings.Join(report.Lines(), "\n")
-	for _, want := range []string{"0.0 idle card-hours while compatible work waited", "card machine/1 (fake, now idle_with_work_waiting)", "holder_pending_growth 0.0", "blocked by holder_pending_growth: 1 job episodes"} {
-		if !strings.Contains(text, want) {
-			t.Fatalf("missing %q in:\n%s", want, text)
-		}
-	}
+
 }
 
 // A demand that does not fit even with holders at their measured peaks is a
@@ -171,110 +165,6 @@ func readEfficiencyForIdle(t *testing.T, q *Queue) EfficiencyReport {
 		t.Fatal(err)
 	}
 	return r
-}
-
-// Every hold kind names its efficiency category; nothing passes for
-// capacity by omission (#2184).
-func TestHoldEfficiencyCategoriesCoverEveryKind(t *testing.T) {
-	for kind := range holdKinds {
-		if holdEfficiencyCategories[kind] == "" {
-			t.Errorf("hold kind %q has no efficiency category", kind)
-		}
-	}
-	for _, kind := range []string{memoryWaitReason, "memory", "host_memory_headroom", "memory_capacity"} {
-		if got := newHold(kind, "").efficiencyCategory(); got != "memory_reservation" {
-			t.Errorf("%s -> %s", kind, got)
-		}
-	}
-	if got := (&Hold{Kind: "not-a-kind"}).efficiencyCategory(); got != "unknown" {
-		t.Errorf("unlisted kind -> %s", got)
-	}
-}
-
-// Stopped attempts split by what happened, inside stated windows, with burned
-// command time (#2184).
-func TestEfficiencyWastedAttemptsSplitByOutcome(t *testing.T) {
-	now := time.Date(2026, 11, 26, 12, 0, 0, 0, time.UTC)
-	started := now.Add(-time.Hour)
-	j := &Job{ID: "j", AttemptHistory: []AttemptOutcome{
-		{Attempt: 1, Machine: "m", Session: "s", EndedAt: now.Add(-10 * 24 * time.Hour), Interrupted: true, LaunchTimings: &LaunchTimings{CommandStartAt: timePointer(now.Add(-10*24*time.Hour - time.Hour))}},
-		{Attempt: 2, Machine: "m", Session: "s", EndedAt: now.Add(-time.Minute), Interrupted: true, State: "cancelled", Reason: "cancel requested"},
-		{Attempt: 3, Machine: "m", Session: "s", EndedAt: now.Add(-time.Minute), Interrupted: true, LaunchTimings: &LaunchTimings{}},
-		{Attempt: 4, Machine: "m", Session: "s", EndedAt: now, Interrupted: true, LaunchTimings: &LaunchTimings{CommandStartAt: &started}},
-		{Attempt: 5, Machine: "m", Session: "s", EndedAt: now, OutOfMemory: true, LaunchTimings: &LaunchTimings{CommandStartAt: &started}},
-		{Attempt: 6, Machine: "m", Session: "s", EndedAt: now, Interrupted: true},
-	}}
-	rows := efficiencyWasted(j)
-	kinds := []string{}
-	for _, r := range rows {
-		kinds = append(kinds, r.Kind)
-	}
-	if got := strings.Join(kinds, ","); got != "lost,cancelled,never_started,lost,oom,lost_start_unknown" {
-		t.Fatal(got)
-	}
-	windows := wastedWindows(rows, now)
-	week, retained := windows[0], windows[1]
-	if week.Name != "7d" || week.Attempts["lost"] != 1 || week.Attempts["cancelled"] != 1 || week.Attempts["never_started"] != 1 || week.Attempts["oom"] != 1 || week.BurnedSeconds != 2*3600 || week.UnknownBurn != 2 {
-		t.Fatalf("7d=%+v", week)
-	}
-	if retained.Attempts["lost"] != 2 || !retained.Since.Equal(now.Add(-10*24*time.Hour)) || retained.BurnedSeconds != 3*3600 {
-		t.Fatalf("retained=%+v", retained)
-	}
-	if got := wastedWindows(nil, now)[1].words(); got != "none retained" {
-		t.Fatal(got)
-	}
-	r := &EfficiencyReport{At: now, Wasted: rows, WastedWindows: windows}
-	text := strings.Join(r.Lines(), "\n")
-	if !strings.Contains(text, "3 stopped attempts that may have burned run time in the last 7 days") || !strings.Contains(text, "wasted 7d: 5 stopped attempts") || !strings.Contains(text, "2.0 attempt-hours burned") {
-		t.Fatal(text)
-	}
-}
-
-// Predictions compare against the peak the scheduler learns from; the cgroup
-// figure, which counts page cache, is kept only as a diagnostic (#2184).
-func TestEfficiencyPredictionIgnoresCgroupPageCache(t *testing.T) {
-	host, cgroup := 3.98, 14.57
-	j := &Job{ID: "j", MemoryAttempts: []AttemptMemoryFacts{{Attempt: 1, LearningReason: "eligible",
-		MemoryEnvelope: &JobMemoryEnvelope{Basis: "declared", HostGB: 16},
-		MemoryPeak:     &AttemptMemoryPeak{HostGB: &host, CgroupGB: &cgroup}}}}
-	rows := efficiencyPredictions(j)
-	if len(rows) != 1 || *rows[0].AcceptedHostPeakGB != host || *rows[0].HostErrorGB != 16-host || rows[0].CgroupPeakGB == nil || *rows[0].CgroupPeakGB != cgroup {
-		t.Fatalf("rows=%+v", rows)
-	}
-}
-
-// A host without an attributable memory observation says why, shows its
-// retained attempt peaks, and states the window its integrals cover (#2184).
-func TestEfficiencyHostStatesWindowAndUnknownReason(t *testing.T) {
-	q, clock := fixture(t)
-	m := cpuMachine("mac", "mac", "cpu", 8, 16)
-	m.CapabilityProfile.OS = "darwin"
-	check(t, q, m, nil)
-	peak := 2.5
-	if err := q.update(func() error {
-		q.putJob("done", &Job{ID: "done", Spec: cpuSpec(1, 4), State: "succeeded", MemoryAttempts: []AttemptMemoryFacts{{Attempt: 1, Machine: "mac", LearningReason: "eligible", MemoryPeak: &AttemptMemoryPeak{HostGB: &peak}}}})
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-	clock.Advance(2 * time.Hour)
-	check(t, q, m, nil)
-	if err := q.updateEfficiencyDiagnostics(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	var mac *EfficiencyHost
-	for i := range q.efficiencyView.Hosts {
-		if q.efficiencyView.Hosts[i].Host == "mac" {
-			mac = &q.efficiencyView.Hosts[i]
-		}
-	}
-	if mac == nil || mac.MeasuredMemoryUnknown == "" || mac.AttemptPeaks == nil || mac.AttemptPeaks.Attempts != 1 || mac.AttemptPeaks.MaxGB != peak {
-		t.Fatalf("host=%+v", mac)
-	}
-	text := strings.Join(q.efficiencyView.Lines(), "\n")
-	if !strings.Contains(text, "measured Mycelium unknown (the worker sends no host memory observation) (attempt host peaks: 1 retained, median 2.5 GiB, max 2.5 GiB)") || !strings.Contains(text, "integrals since "+mac.Since.UTC().Format(time.RFC3339)) {
-		t.Fatal(text)
-	}
 }
 
 // Project usage rows carry no occupancy: a project has no observed-time

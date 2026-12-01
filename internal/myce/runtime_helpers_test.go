@@ -3,8 +3,8 @@ package myce
 import (
 	"context"
 	"encoding/base64"
-	"errors"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strconv"
 	"time"
@@ -42,19 +42,6 @@ func deviceTelemetryReady(s *DeviceTelemetry, now time.Time) bool {
 	return deviceTelemetryFresh(s, now) && s.FreeGB != nil && s.ActivePercent != nil
 }
 
-// Test/explicit maintenance entry point; ordinary Tick shares its existing commit.
-func (q *Queue) updateEfficiencyDiagnostics(ctx context.Context) error {
-	d, err := q.prepareEfficiencyDiagnostics(ctx)
-	if err != nil {
-		return err
-	}
-	err = q.updateRequest(ctx, func() error { q.applyEfficiencyDiagnostics(d); return nil }, nil)
-	if err == nil {
-		q.publishEfficiencyDiagnostics(d)
-	}
-	return err
-}
-
 func EvaluateEnrollment(receipt EnrollmentReceipt, o EnrollmentObservation) (string, error) {
 	return evaluateEnrollmentVersion(receipt, o, BuildVersion)
 }
@@ -72,7 +59,12 @@ func (w Worker) prepareExtensionFiles(j *Job, stateDir string) error {
 }
 
 func (q *Queue) pick(m *Machine, scans ...*placementScan) *Job {
-	return q.immediateCandidate(q.candidate(m, nil, scans...), m)
+	scan := q.placementScan(scans...)
+	winner := q.plannerTurn(m, scan, nil)
+	if winner != nil && q.plannerTargetWait(winner, m, scan).Kind == "" {
+		return winner
+	}
+	return nil
 }
 
 func (q *Queue) fanOutCandidate(j *Job, m *Machine) *Job {
@@ -152,9 +144,21 @@ func (m *hostInventoryObserver) observation() *InventoryObservation {
 	return m.observationLocked()
 }
 
+func pruneWorkerLogs(dir, pending string, now time.Time, age time.Duration) error {
+	return sweepWorkerFiles(dir, pending, now, age, nil)
+}
+
+func pruneAttemptFiles(dir string, now time.Time, collectors ...*attemptFilesCollector) error {
+	var collector *attemptFilesCollector
+	if len(collectors) != 0 {
+		collector = collectors[0]
+	}
+	return sweepWorkerFiles(dir, "", now, 0, collector, "job-files")
+}
+
 // workerRetention is one pass of the worker's periodic local retention.
 func workerRetention(dir string, now time.Time, logAge time.Duration) error {
-	return errors.Join(pruneWorkerLogs(dir, "", now, logAge), pruneAttemptFiles(dir, now), pruneAttemptState(dir, now, logAge))
+	return sweepWorkerFiles(dir, "", now, logAge, nil, "job-files", "local-checkpoints")
 }
 
 // Limits remain per execution. Attribution includes detached siblings and the
@@ -234,12 +238,25 @@ func (q *Queue) beginWorkerCheckin(machine, session string, period time.Duration
 	return settle
 }
 
-// Active independent inputs retain s055's concurrency. Once a source is
-// withdrawn, refuse new source operations until its private writer joins. This
-// bounds detached work by the attempts already admitted, without serializing I/O.
-// Publication belongs only to the caller; no process runs in a detached writer.
 func (c *SharedInputCache) stageInput(parent context.Context, populate func(context.Context, string) error, publish func(string) error) error {
-	return c.stageInputNamed(parent, "", populate, publish)
+	parent = context.WithValue(parent, sharedInputTraceKey{}, &sharedInputTrace{detail: StagingCause{
+		Operation: "shared_input", Stage: "prepare", PathClass: "cache",
+	}})
+	_, err := c.watchBundle(parent, "fixture", func(ctx context.Context) (string, error) {
+		stage, err := os.MkdirTemp(c.cache.Root, ".stage-")
+		if err != nil {
+			return "", err
+		}
+		defer RemoveOwnedTree(stage)
+		if err := populate(ctx, stage); err != nil {
+			return "", tracedSharedError(ctx, err)
+		}
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		return "", publish(stage)
+	})
+	return err
 }
 
 func (c Client) inspectionSnapshot(ctx context.Context) (Snapshot, error) {
@@ -259,4 +276,23 @@ func (s *waitStateIndex) read(request WaitRequest) ([]WaitState, <-chan struct{}
 
 func (s *waitStateIndex) wait(ctx context.Context, request WaitRequest) (WaitReply, error) {
 	return s.waitFor(ctx, request, time.Duration(request.Seconds)*time.Second)
+}
+
+func (q *Queue) issuePreparation(m *Machine, kind, key string) HostLaunch {
+	return q.issuePreparationFor(m, kind, key, q.plannerTurn(m, q.placementScan(), nil))
+}
+
+func (c *SharedInputCache) admit(ctx context.Context, _ string, need int64) error {
+	if err := c.cache.init(); err != nil {
+		return err
+	}
+	return c.commitBundleReservation(ctx, "", need, 0)
+}
+
+func (q *Queue) reclaimInterruptedUploads(ctx context.Context, discoverLegacy bool) error {
+	if !q.fileCollection.TryLock() {
+		return nil
+	}
+	defer q.fileCollection.Unlock()
+	return q.collectInterruptedUploads(ctx, discoverLegacy)
 }

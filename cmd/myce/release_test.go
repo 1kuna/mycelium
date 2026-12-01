@@ -9,9 +9,11 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
+	"mycelium/internal/cli"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -20,6 +22,41 @@ import (
 
 	"mycelium/internal/myce"
 )
+
+func TestEnrollmentBootstrapArgv(t *testing.T) {
+	binary := devTestBinary(t)
+	home := t.TempDir()
+	ticket := strings.Repeat("a", 64)
+	args := []string{"install", "worker", "--enroll", "--queue", "https://queue.invalid",
+		"--pin", strings.Repeat("b", 64), "--ticket-stdin",
+		"--release-version", myce.BuildVersion, "--release-sha", strings.Repeat("0", 64)}
+	for _, tt := range []struct {
+		name  string
+		extra []string
+		want  string
+	}{
+		{"bootstrap", nil, "release checksum refused before install"},
+		{"argv ticket", []string{"--ticket=" + ticket}, "enrollment ticket requires --ticket-stdin"},
+		{"authority override", []string{"--joining-file", "other.json"}, "enrollment owns joining authority"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cmd := exec.CommandContext(t.Context(), binary, append(args, tt.extra...)...)
+			cmd.Dir = home
+			cmd.Env = []string{"HOME=" + home, "PATH=/usr/bin:/bin"}
+			cmd.Stdin = strings.NewReader(ticket + "\n")
+			data, err := cmd.CombinedOutput()
+			if strings.Contains(string(data), ticket) {
+				t.Fatal("command exposed the enrollment ticket")
+			}
+			if err == nil || !strings.Contains(string(data), tt.want) {
+				t.Fatalf("enrollment did not refuse safely: %v\n%s", err, data)
+			}
+			if _, err := os.Stat(filepath.Join(home, ".cache", "mycelium", "bootstrap")); !os.IsNotExist(err) {
+				t.Fatal("enrollment modified bootstrap state before validation", err)
+			}
+		})
+	}
+}
 
 func TestReleaseApproveUsesInstalledAuthorityWithoutReconfiguration(t *testing.T) {
 	t.Setenv("MYCE_TOKEN", "")
@@ -80,6 +117,12 @@ func TestReleaseApproveUsesInstalledAuthorityWithoutReconfiguration(t *testing.T
 	if err != nil || !bytes.Equal(saved, after) {
 		t.Fatal("approval rewrote service configuration", err)
 	}
+	verified := captureJoiningOutput(t, func() error {
+		return releaseCommand([]string{"approve", "--verify-only", "--config", filepath.Join(root, "absent.json"), "--release-manifest", manifestPath, "--release-key", keyPath, "--release-url", "https://publisher.invalid/new", "--release-ca", caPath})
+	})
+	if requests.Load() != 1 || !strings.Contains(verified, `"verified_version":"v1.0.2"`) {
+		t.Fatalf("verify-only should use only local signed release evidence: %q (%d requests)", verified, requests.Load())
+	}
 	if err = os.WriteFile(manifestPath, payload, 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -103,4 +146,14 @@ func TestReleaseVersionRefusesWrongArtifactProtocolOrTarget(t *testing.T) {
 	captureJoiningOutput(t, func() error {
 		return versionCommand([]string{"--expect-version", myce.BuildVersion, "--expect-os", runtime.GOOS, "--expect-arch", runtime.GOARCH, "--expect-start-gate", myce.StartGateProtocol, "--expect-attempt-protocol", myce.AttemptProtocol, "--require-native-sensing"})
 	})
+}
+
+func versionCommand(args []string) error {
+	err := cli.Run(append([]string{"version"}, args...))
+	return err
+}
+
+func releaseCommand(args []string) error {
+	err := cli.Run(append([]string{"release"}, args...))
+	return err
 }

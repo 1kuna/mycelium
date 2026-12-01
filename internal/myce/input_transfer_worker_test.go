@@ -219,6 +219,9 @@ func TestInputTransferRecoveringStatusDoesNotHideRefusal(t *testing.T) {
 	if err := q.update(func() error { q.touchMachine(m.ID); q.s.Machines[m.ID] = &m; return nil }); err != nil {
 		t.Fatal(err)
 	}
+	if err := q.Tick(); err != nil {
+		t.Fatal(err)
+	}
 	status, err := q.publicSnapshot()
 	if err != nil || len(status.Machines) != 1 || status.Machines[0].FileTransferError != inputTransferRecoveringReason {
 		t.Fatal("lost public recovering reason", status.Machines, err)
@@ -234,6 +237,9 @@ func TestInputTransferRecoveringStatusDoesNotHideRefusal(t *testing.T) {
 			combined = preferTransferError(combined, next)
 		}
 		if err := q.update(func() error { q.touchMachine(m.ID); m.FileTransferError = combined; return nil }); err != nil {
+			t.Fatal(err)
+		}
+		if err := q.Tick(); err != nil {
 			t.Fatal(err)
 		}
 		requireIncident(t, q, "staging_cache_refused", "cache/"+m.ID, 1, true)

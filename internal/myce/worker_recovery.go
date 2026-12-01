@@ -51,7 +51,6 @@ type workerState struct {
 	Custodian          string             `json:"custodian,omitempty"`
 	WorkerDataAccepted bool               `json:"worker_data_accepted,omitempty"`
 	WorkerDataCleanup  *WorkerDataCleanup `json:"worker_data_cleanup,omitempty"`
-	StorageDirectory   string             `json:"storage_directory,omitempty"`   // Decode retained parked state; never relocate it.
 	Preparation        string             `json:"preparation_custody,omitempty"` // Attempt-local copy of an unconfirmed builder receipt.
 	CustodyID          string             `json:"custody_id,omitempty"`
 	InputWriterPending bool               `json:"input_writer_pending,omitempty"` // In-process staging only; never process/container custody.

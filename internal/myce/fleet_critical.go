@@ -26,7 +26,7 @@ func (q *Queue) maintainFleetCriticalStops(h *fleetUpgradeHost) bool {
 				return false
 			}
 		}
-		if h.Queue && !h.QueueDone && (q.fleetQueue == nil || !q.fleetProofFresh(q.fleetQueue.Proof)) {
+		if runtime := q.fleetQueueSnapshot(); h.Queue && !h.QueueDone && (runtime == nil || !q.fleetProofFresh(runtime.Proof)) {
 			h.Wait = "waiting for fresh queue runtime proof before the critical checkpoint stop"
 			return false
 		}

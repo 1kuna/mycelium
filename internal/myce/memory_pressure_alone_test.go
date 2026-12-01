@@ -1,6 +1,7 @@
 package myce
 
 import (
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -57,19 +58,24 @@ func (r *aloneReplay) start(t *testing.T, j *Job, running ...*Job) *Job {
 	return run
 }
 
-// burst replays attempt 12's stop: a load burst at 4.34 GiB/s, sampled every
-// second, forecast across the 1 s cadence plus the 10 s stop grace.
-func (r *aloneReplay) burst(t *testing.T, run *Job, others ...*Job) *Job {
+// Replay a retained whole-pool stop to check its recovery. New stop decisions
+// are exercised through the per-attempt forecast in memory_stop_test.go.
+func (r *aloneReplay) pressureStop(t *testing.T, run *Job) *Job {
 	t.Helper()
-	for range 40 {
-		r.setFree(r.free - 4.34)
-		r.check(t, append(others, run)...)
-		if got := job(t, r.q, run.ID); got.State == "stopping" {
-			return got
-		}
+	if err := r.q.update(func() error {
+		m := r.q.s.Machines[run.Machine]
+		r.q.stopForPoolPressure(r.q.touchJob(run.ID), PriorityPreemption{
+			Demand: "host/" + hostID(m),
+			MemoryPool: &MemoryPoolStop{
+				ObservedAt: r.clock.Now(), AvailableGB: 46, ReserveGB: aloneReplayKeep,
+				GraceLossGB: 47.74, Trigger: "stop_grace",
+			},
+		})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
 	}
-	t.Fatalf("burst did not stop %s", run.Spec.Name)
-	return nil
+	return job(t, r.q, run.ID)
 }
 
 func newAloneReplay(t *testing.T) *aloneReplay {
@@ -118,7 +124,7 @@ func TestMemoryPressureRetryRunsAlone(t *testing.T) {
 	for _, releaseOnly := range []bool{false, true} {
 		t.Run(map[bool]string{false: "result", true: "release first"}[releaseOnly], func(t *testing.T) {
 			r := newAloneReplay(t)
-			stopped := r.burst(t, r.canary, r.peer)
+			stopped := r.pressureStop(t, r.canary)
 			if stop := priorityStop(stopped); stop == nil || stop.Cause != memoryPressureCause || stop.MemoryPool.Trigger != "stop_grace" {
 				t.Fatalf("expected a forecast pressure stop: %+v", stop)
 			}
@@ -130,7 +136,7 @@ func TestMemoryPressureRetryRunsAlone(t *testing.T) {
 			if next := assignedJob(r.check(t, r.peer)); next != nil {
 				t.Fatalf("pressure retry started beside the peer at %.3f GiB", memoryPools(next).RAM.ChargeGB)
 			}
-			if got := job(t, r.q, r.canary.ID); !strings.Contains(got.Reason, "held by "+r.peer.ID) {
+			if got := job(t, r.q, r.canary.ID); got.DiagnosticCode != "memory_pool_custody" || !strings.Contains(got.Reason, r.peer.ID) {
 				t.Fatalf("waiting retry does not name the peer: %s", got.Reason)
 			}
 			r.finishPeer(t)
@@ -150,11 +156,11 @@ func TestMemoryPressureStopWhileAloneCoolsDownHost(t *testing.T) {
 	for _, releaseOnly := range []bool{false, true} {
 		t.Run(map[bool]string{false: "result", true: "release first"}[releaseOnly], func(t *testing.T) {
 			r := newAloneReplay(t)
-			pressureFinish(t, r.q, r.burst(t, r.canary, r.peer), false)
+			pressureFinish(t, r.q, r.pressureStop(t, r.canary), false)
 			r.finishPeer(t)
 			r.setFree(110)
 			alone := r.start(t, r.canary)
-			stopped := r.burst(t, alone)
+			stopped := r.pressureStop(t, alone)
 			d := priorityStop(stopped).MemoryPool
 			if d.Trigger != "stop_grace" || d.AvailableGB-d.ReserveGB < 40 {
 				t.Fatalf("alone stop comparison %+v", d)
@@ -165,7 +171,7 @@ func TestMemoryPressureStopWhileAloneCoolsDownHost(t *testing.T) {
 				t.Fatalf("pressure stop did not queue a retry: %s %s", got.State, got.Reason)
 			}
 			h := r.q.hostCooldown(got, &r.m)
-			if h == nil || !repeatedHostStop(got, &r.m) {
+			if h == nil || !slices.ContainsFunc(got.HostAvoidance[hostID(&r.m)], func(a HostAvoidance) bool { return a.Repeated }) {
 				t.Fatal("second pressure stop did not refresh the cooldown", h)
 			}
 		})
@@ -176,7 +182,7 @@ func TestMemoryPressureStopWhileAloneCoolsDownHost(t *testing.T) {
 // the workload shares the pool again under ordinary admission.
 func TestMemoryPressureCleanAloneRunReturnsToSharing(t *testing.T) {
 	r := newAloneReplay(t)
-	pressureFinish(t, r.q, r.burst(t, r.canary, r.peer), false)
+	pressureFinish(t, r.q, r.pressureStop(t, r.canary), false)
 	r.finishPeer(t)
 	r.setFree(110)
 	alone := r.start(t, r.canary)
@@ -203,7 +209,7 @@ func TestMemoryPressureCleanAloneRunReturnsToSharing(t *testing.T) {
 // job requeues and later runs alone again rather than being held.
 func TestMemoryPressureAloneYieldsToProduction(t *testing.T) {
 	r := newAloneReplay(t)
-	pressureFinish(t, r.q, r.burst(t, r.canary, r.peer), false)
+	pressureFinish(t, r.q, r.pressureStop(t, r.canary), false)
 	r.finishPeer(t)
 	r.setFree(110)
 	alone := r.start(t, r.canary)

@@ -434,31 +434,6 @@ func (q *Queue) reservationAllows(j *Job, m *Machine) bool {
 	return true
 }
 
-func (q *Queue) reservationReasonOnTarget(j *Job, m *Machine) string {
-	for _, stored := range q.s.Reservations {
-		if !stored.active() {
-			continue
-		}
-		if stored.Job != j.ID && !stored.Target.matchesTarget(m) {
-			continue
-		}
-		if stored.ExpiredAt != nil && stored.Job != j.ID {
-			continue
-		}
-		r := q.projectReservation(stored)
-		if r.ExpiredAt != nil {
-			return r.Text
-		}
-		if r.Job == j.ID && len(r.Pending) > 0 {
-			return r.Text + "; draining existing work or waiting for worker/cleanup evidence"
-		}
-		if r.Job != j.ID {
-			return r.Text
-		}
-	}
-	return ""
-}
-
 func (q *Queue) projectReservation(r Reservation) Reservation {
 	r.Target.Devices = slices.Clone(r.Target.Devices)
 	r.Text = "reserved for " + r.Owner + ": " + r.Reason

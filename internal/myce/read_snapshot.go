@@ -40,8 +40,7 @@ type publishedStateRoot struct {
 	claimsRevision uint64
 	// These generations are replaced by diagnostics and copied on the first
 	// input-claim edit, so readers may borrow them across commits.
-	baselines map[string]efficiencyBaseline
-	claims    map[string]FileInputClaim
+	claims map[string]FileInputClaim
 }
 
 func readHeight(n *readNode) int {
@@ -156,7 +155,6 @@ func decodeReadJob(data []byte) (*Job, error) {
 	}{job: (*job)(out)}
 	err = json.Unmarshal(data, &wire)
 	if err == nil {
-		shareAdmissionWaitEndpoints(out)
 	}
 	return out, err
 }
@@ -263,7 +261,7 @@ func (r *readRecord) decode(key string) (any, error) {
 			out := &state{}
 			r.err = json.Unmarshal(r.data, out)
 			if r.stateRoot != nil {
-				out.EfficiencyHealth, out.FileInputClaims = r.stateRoot.baselines, r.stateRoot.claims
+				out.FileInputClaims = r.stateRoot.claims
 			}
 			r.value = out
 		case "submissions":
@@ -300,13 +298,8 @@ func (q *Queue) publishReadRecords(next map[string][]byte) {
 }
 
 func (q *Queue) publishReadRecordChanges(next map[string][]byte, observationOnly bool) {
-	if q.records != nil && (len(q.records.reasons) > 0 || len(q.records.staleness) > 0) {
+	if q.records != nil && len(q.records.staleness) > 0 {
 		next = maps.Clone(next)
-		for id := range q.records.reasons {
-			if q.s.Jobs[id] != nil {
-				next["jobs/"+id] = []byte("view")
-			}
-		}
 		for id := range q.records.staleness {
 			if _, ok := q.s.WorkObservations[id]; ok {
 				next["work_observations/"+id] = []byte("view")
@@ -331,9 +324,6 @@ func (q *Queue) publishReadRecordChanges(next map[string][]byte, observationOnly
 			old := readGet(q.readRoot, key)
 			if old == nil || old.stateRoot == nil || old.stateRoot.claimsRevision != q.fileInputClaimsRevision || !encoded.equal(old.stateRoot.queueStateEncoding) {
 				root := &publishedStateRoot{queueStateEncoding: encoded, claimsRevision: q.fileInputClaimsRevision}
-				if len(q.s.EfficiencyHealth) > 0 {
-					root.baselines = q.s.EfficiencyHealth
-				}
 				if len(q.s.FileInputClaims) > 0 {
 					root.claims = q.s.FileInputClaims
 				}
@@ -357,13 +347,6 @@ func (q *Queue) publishReadRecordChanges(next map[string][]byte, observationOnly
 		// Read snapshots include recomputable diagnostics; SQLite keeps decisions.
 		// Encode only the records already selected by the transaction journal.
 		if len(data) > 0 {
-			if id, ok := strings.CutPrefix(key, "jobs/"); ok {
-				_, view := q.records.reasons[id]
-				if j := q.s.Jobs[id]; j != nil && (view || q.startupPending(j) || q.startCapacityPaused(j)) {
-					q.invalidateJobSnapshot(id)
-					data, _ = json.Marshal(j)
-				}
-			}
 			if id, ok := strings.CutPrefix(key, "work_observations/"); ok {
 				_, view := q.records.staleness[id]
 				if p, exists := q.s.WorkObservations[id]; exists && (view || p.StaleReason != "") {
@@ -391,15 +374,6 @@ func (q *Queue) publishReadRecordChanges(next map[string][]byte, observationOnly
 		var record *readRecord
 		if len(data) > 0 {
 			record = &readRecord{data: data, mutable: mutable}
-			// The admission-wait transaction changes only immutable evidence.
-			// Reuse the current decoded job so the builder and warmer do not
-			// expand all of its unchanged fields and snapshots on every gap.
-			if id, ok := strings.CutPrefix(key, "jobs/"); ok && observationOnly && mutable && old != nil && old.decoded.Load() && old.err == nil {
-				job := *old.value.(*Job)
-				job.AdmissionWait = q.s.Jobs[id].AdmissionWait
-				record.value = &job
-				record.decoded.Store(true)
-			}
 		}
 		q.readRoot = readPut(q.readRoot, key, record)
 	}
@@ -409,7 +383,12 @@ func (q *Queue) publishReadRecordChanges(next map[string][]byte, observationOnly
 // unchanged commits reuse it. Calls and unreported contacts are small ephemeral
 // control records and are frozen once per commit, rather than once per reader.
 func (q *Queue) publishReadRuntime() {
-	if q.readModels == nil || !reflect.DeepEqual(*q.readModels, q.models) {
+	if q.models.registered() != nil {
+		if q.readModels == nil || q.readModels.registration != q.models.registration || q.readModels.Idle != q.models.Idle || q.readModels.Wait != q.models.Wait {
+			value := q.models
+			q.readModels = &value
+		}
+	} else if q.readModels == nil || !reflect.DeepEqual(*q.readModels, q.models) {
 		value := copyObservationValue(reflect.ValueOf(q.models)).Interface().(ModelConfig)
 		q.readModels = &value
 	}
@@ -610,8 +589,7 @@ type readGeneration struct {
 	err       error
 }
 
-// controlState reads the committed state without decoding the appended claim
-// and efficiency histories. These can be much larger than the active queue.
+// controlState reads committed state without decoding the appended file claims.
 func (g *readGeneration) controlState() (state, error) {
 	record := readGet(g.root, "state")
 	var result state
@@ -919,7 +897,7 @@ type committedReadCapture struct {
 
 func (q *Queue) freezeReadCapture() *committedReadCapture {
 	generation, models, environments, runtime := q.readGeneration, q.readModels, q.readEnvironments, q.readRuntime
-	source := &Queue{clock: observationClock{q.clock.Now()}, nasAvailable: q.nasAvailable, evidenceRetention: q.evidenceRetention, checkpointExpiryStatus: q.checkpointExpiryStatus, efficiencyView: q.efficiencyView,
+	source := &Queue{clock: observationClock{q.clock.Now()}, nasAvailable: q.nasAvailable, evidenceRetention: q.evidenceRetention, efficiencyView: q.efficiencyView,
 		simulation: q.simulation, lossTimeouts: q.lossTimeouts, productionInfrastructureRetries: q.productionInfrastructureRetries,
 		networkQuiet: q.networkQuiet, root: q.root, files: q.files, fileCheckpoints: q.fileCheckpoints, diskHost: q.diskHost, controlCPU: q.controlCPU, fileRetention: q.fileRetention, hostMemorySamples: q.readSamples, memoryEvidence: q.memoryEvidence, detachedRead: true}
 	source.hostMemoryLedgers = q.hostMemoryLedgers
@@ -1081,7 +1059,7 @@ func (capture *committedReadCapture) detachedQueue(ctx context.Context, readAt t
 		contact.clock = inputs.clock
 	}
 	inputs.freezeContactView(contact)
-	source := &Queue{clock: committedClock{at: readAt, committed: base.clock.Now()}, nasAvailable: base.nasAvailable, evidenceRetention: base.evidenceRetention, checkpointExpiryStatus: base.checkpointExpiryStatus, efficiencyView: base.efficiencyView,
+	source := &Queue{clock: committedClock{at: readAt, committed: base.clock.Now()}, nasAvailable: base.nasAvailable, evidenceRetention: base.evidenceRetention, efficiencyView: base.efficiencyView,
 		simulation: base.simulation, lossTimeouts: base.lossTimeouts, productionInfrastructureRetries: base.productionInfrastructureRetries,
 		restartUntil: contact.restartUntil, restartGraceDuration: contact.restartGraceDuration, restartService: contact.restartService, networkQuiet: base.networkQuiet, root: base.root, files: base.files, fileRetention: base.fileRetention, hostMemorySamples: base.hostMemorySamples,
 		contacts: contact.contacts, memoryEvidence: base.memoryEvidence, detachedRead: true}

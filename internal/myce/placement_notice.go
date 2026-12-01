@@ -3,7 +3,82 @@ package myce
 import (
 	"slices"
 	"strings"
+	"time"
+
+	"mycelium/internal/planner"
 )
+
+type placementReceipt struct {
+	notice    *PlacementNotice
+	queued    time.Time
+	session   string
+	attempt   int
+	cannotRun bool
+}
+
+func (q *Queue) placementDiagnostics(plan planner.Plan, scan *placementScan) map[string]placementReceipt {
+	defer q.memoizeExtensionQualifications(nil)()
+	readable := false
+	for _, m := range scan.machines {
+		if m.Replacement != nil || q.maintenanceBlocked(hostID(m)) {
+			continue
+		}
+		if m.CapabilityProfile == nil || !m.HostMemoryMeasured {
+			readable = false
+			break
+		}
+		readable = true
+	}
+	var receipts map[string]placementReceipt
+	for id, r := range plan.Waiting {
+		j := q.s.Jobs[id]
+		if j == nil || j.State != "queued" || cancelled(j) {
+			continue
+		}
+		cannotRun := readable && r.Kind == planner.CannotRun &&
+			(len(j.Spec.Needs.Tools) == 0 ||
+				!slices.ContainsFunc(scan.machines, func(m *Machine) bool { return toolInventoryUnknown(j, m) }))
+		var notice *PlacementNotice
+		if !(r.Kind == planner.StartingSoon && r.Code == "") && canHavePlacementNotice(j) {
+			notice = q.placementNotice(j, scan)
+		}
+		if notice == nil && !cannotRun {
+			continue
+		}
+		if receipts == nil {
+			receipts = make(map[string]placementReceipt)
+		}
+		receipts[id] = placementReceipt{notice: notice, queued: j.Queued, session: j.Session, attempt: j.Attempt, cannotRun: cannotRun}
+	}
+	return receipts
+}
+
+func (q *Queue) applyPlacementDiagnostics(d *efficiencyDiagnostics) {
+	if d == nil || q.efficiencyView != nil && d.report.At.Before(q.efficiencyView.At) {
+		return
+	}
+	active := map[string]bool{}
+	for id, receipt := range d.placement {
+		j := q.s.Jobs[id]
+		if j == nil || j.State != "queued" || cancelled(j) || j.Attempt != receipt.attempt ||
+			j.Session != receipt.session || !j.Queued.Equal(receipt.queued) {
+			continue
+		}
+		if receipt.notice != nil && j.PlacementNotice == nil {
+			q.touchJob(id).PlacementNotice = receipt.notice
+		}
+		if receipt.cannotRun {
+			key := "target/" + id
+			active[key] = true
+			q.observeCurrentHealth(key, true, HealthAlert{Kind: "job_target_unsatisfied", Project: j.Spec.Project, JobID: id, Reason: "no_enabled_target"})
+		}
+	}
+	for key := range q.s.Health.Conditions {
+		if strings.HasPrefix(key, "target/") && !active[key] {
+			q.observeCurrentHealth(key, false, HealthAlert{})
+		}
+	}
+}
 
 // PlacementNotice is frozen on the first actionable wait. It contains
 // inventory and code-owned guidance, never commands, paths or reason prose
@@ -54,10 +129,10 @@ func (q *Queue) placementNotice(j *Job, scan *placementScan) *PlacementNotice {
 			continue
 		}
 		probe, settings, fixes := q.placementNoticeProbe(j, m)
-		if q.noticeRouteReady(j, m, scan) {
+		if q.plannerTargetWait(j, m, scan).Kind == "" {
 			return nil // A current route can take this job without an edit.
 		}
-		if len(settings) == 0 || !q.noticeRouteReady(&probe, m, scan) {
+		if len(settings) == 0 || q.plannerTargetWait(&probe, m, scan).Kind != "" {
 			continue
 		}
 		if notice == nil || len(settings) < len(notice.Settings) {
@@ -76,15 +151,6 @@ func (q *Queue) placementNotice(j *Job, scan *placementScan) *PlacementNotice {
 		}
 	}
 	return notice
-}
-
-func (q *Queue) noticeRouteReady(j *Job, m *Machine, scan *placementScan) bool {
-	if !q.placementAllowed(j, m) || !q.workerIdle(m, j) || !q.checkpointReady(j, m) {
-		return false
-	}
-	candidate := q.batchCandidateWithResources(j, m, nil)
-	return candidate != nil && q.immediateCandidate(candidate, m) != nil &&
-		q.hostBackfillAllows(candidate, m, q.hostBackfillFences(scan)[hostID(m)])
 }
 
 // Test a counterfactual only for diagnosis. In particular a prerequisite may

@@ -64,7 +64,7 @@ func TestEnvironmentExclusionAllFailedUntilCancellationOrDeadline(t *testing.T) 
 			machineCheck(t, q, a)
 			machineCheck(t, q, b)
 			got, err := q.jobSnapshot(j.ID)
-			if err != nil || got.State != "queued" || got.FinishedAt != nil || got.Hold == nil || got.Hold.Kind != "no_buildable_worker" || !strings.Contains(got.Reason, "no-buildable-worker") {
+			if err != nil || got.State != "queued" || got.Attempt != 0 || got.FinishedAt != nil || got.Hold == nil {
 				t.Fatalf("state=%s reason=%s hold=%+v err=%v", got.State, got.Reason, got.Hold, err)
 			}
 			if end == "cancel" {

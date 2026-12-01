@@ -48,10 +48,6 @@ type state struct {
 	// Frozen accepted-contact validity is only for stopped-queue conversion.
 	// A running/restarted queue always requires live session contact evidence.
 	ContactEvidence    map[string]contactEvidence    `json:"contact_evidence,omitempty"`
-	EfficiencyAt       time.Time                     `json:"efficiency_at,omitempty"`
-	EfficiencyHosts    map[string]EfficiencyHost     `json:"efficiency_hosts,omitempty"`
-	EfficiencyHealth   map[string]efficiencyBaseline `json:"efficiency_health,omitempty"`
-	StrandedDemand     []StrandedDemand              `json:"stranded_demand,omitempty"`
 	PublicationHorizon time.Duration                 `json:"publication_horizon,omitempty"`
 	PublicationTimings *filePublicationTimings       `json:"publication_timings,omitempty"`
 	ToolInventories    map[string]toolInventoryFence `json:"tool_inventories,omitempty"`
@@ -127,19 +123,15 @@ type state struct {
 	// Per adapter/profile entry without targets (#853): recipe, proven and skipped types.
 	EntryCoverage map[string]entryCoverageRecord `json:"entry_coverage,omitempty"`
 
-	SyncRequests []retiredField          `json:"sync_requests,omitempty"`
-	ModelUses    map[string]retiredField `json:"model_uses,omitempty"`
-	Pins         []retiredField          `json:"pins,omitempty"`
-	ModelSlots   map[string]*ModelSlot   `json:"model_slots,omitempty"`
-	Jobs         map[string]*Job         `json:"jobs"`
-	Machines     map[string]*Machine     `json:"machines"`
-	Front        int64                   `json:"front"`
+	ModelSlots map[string]*ModelSlot `json:"model_slots,omitempty"`
+	Jobs       map[string]*Job       `json:"jobs"`
+	Machines   map[string]*Machine   `json:"machines"`
+	Front      int64                 `json:"front"`
 }
 type Queue struct {
 	scopedCredentials       scopedCredentialStore
 	sharedWriter            *sharedQueueWriter // Set only for an active shared-queue proof turn.
 	uploadLocks             tus.Locker         // A shared member's in-memory tus locks; nil uses lock files.
-	configureUploads        func(*tus.Config)  // Tests shorten tusd's socket timeouts; nil keeps its defaults.
 	diskHost                string             // Physical hostname for co-located disk relief.
 	controlCPUSampler       *controlCPUSampler
 	walCheckpoint           queueWALCheckpoint
@@ -184,13 +176,8 @@ type Queue struct {
 	deliveryActive       *deliveryOperation                          // q.mu; one outstanding NAS publication per root.
 	deliveryPublish      func(Job, *FileStore, string, func()) error // Test seam; set before use.
 	// Ephemeral exact-attempt samples: restart cannot renew a cached credit.
-	admissionWaitDecisions map[string]map[string]admissionWaitDecision // transient actual planner decisions
-	admissionTrace         *admissionTrace
 	idleHistory            idleHistory
-	idleRevision           uint64                               // Protected by q.mu, advances on scheduling commits only.
-	admissionWaitPending   bool                                 // committed maintenance requests an off-lock observation
-	admissionWaitLast      atomic.Pointer[admissionWaitCapture] // completed observation inputs; one retained generation
-	admissionWaitBuild     admissionWaitBuilder                 // post-commit background observation, independent of q.mu
+	idleRevision           uint64 // Protected by q.mu, advances on scheduling commits only.
 	hostMemorySamples      map[string]map[attemptKey]hostMemorySample
 	hostMemoryLedgers      map[string]*HostMemoryLedger // Immutable after each refresh; shared by diagnostics.
 	memoryLedgerGeneration uint64
@@ -204,10 +191,14 @@ type Queue struct {
 	requestHealthAt                 time.Time
 	healthStoreProbe                checkpointAvailability
 	healthNotifier                  string
+	completionWebhooks              map[string]map[string]string // Immutable operator configuration, never stored in a job.
+	completionPending               map[string]struct{}          // Terminal jobs with a pending queue webhook, protected by q.mu.
 	healthStorageDelay              time.Duration
+	fleetRuntimeMu                  sync.Mutex // Runtime observation and committed instruction eligibility.
 	fleetQueue                      *fleetQueueRuntime
-	queueRuntimeRead                atomic.Pointer[queueRuntimeReading] // Immutable observer status, published under q.mu.
-	fleetCadence                    map[string]*fleetProofCadence       // proof session -> measured proof cadence
+	queueRuntimeRead                atomic.Pointer[queueRuntimeReading]
+	fleetCadenceMu                  sync.Mutex
+	fleetCadence                    map[string]*fleetProofCadence // proof session -> measured proof cadence
 	fleetService                    *ServiceConfig
 	onboardingNAS                   NASIdentity
 	productionInfrastructureRetries int
@@ -228,9 +219,7 @@ type Queue struct {
 	nasProbeIO                 func(root string, progress func()) bool // Test seam; checkpointAvailable by default.
 	nasProgress                checkpointProgressReader
 	shards                     checkpointShards
-	checkpointClaims           map[string]checkpointExpiryClaim // Under q.mu; in memory, reissued after restart.
 	checkpointGrace            time.Duration
-	checkpointExpiryStatus     *atomic.Pointer[CheckpointExpiryStatus] // Shared by detached views; counts are published at commit, after read capture.
 	nasAvailable               bool
 
 	nextApprovalWarning time.Time
@@ -297,15 +286,11 @@ type Queue struct {
 	contactTransaction   *contactTransaction // Lazy, per-worker undo while q.mu owns a transaction.
 
 	persistencePageBytes    int
-	histories               *historySnapshot // Measurement histories as SQLite holds them (history_persistence.go).
-	historiesPending        *historySnapshot
-	efficiencyHealthJSON    json.RawMessage            // Same immutable generation as s.EfficiencyHealth; q.mu.
 	fileInputClaimsJSON     json.RawMessage            // Same immutable generation as s.FileInputClaims; q.mu.
 	fileInputClaimsRevision uint64                     // Advances on edit, including a rolled-back edit; q.mu.
 	inputClaimRows          bool                       // Selected at startup, for the life of the queue.
 	persistedStateFields    map[string]json.RawMessage // Committed fragments only; q.mu.
 	persistedStateSize      int                        // Logical JSON size for evidence accounting; q.mu.
-	flushHistoriesNow       bool
 	observePersistence      func(queuePersistenceTiming)
 	observeQueueRow         func(string, []any)
 	inLockCommit            bool // One-release fallback, set at Open.
@@ -314,13 +299,11 @@ type Queue struct {
 	observeBodyPhase        func(string, time.Duration) // Optional diagnostic observer; never changes decisions.
 	activeHold              *queueHoldPhases            // Accessed only while holding q.mu.
 	observeUpdatePhases     func([5]time.Duration)      // Optional transaction phase observer.
-	observeSubmissionAdvice func(submissionAdviceTiming)
-	observeMemoryHistory    func(int, bool) // Test observer: jobs visited by a full evidence scan.
+	observeMemoryHistory    func(int, bool)             // Test observer: jobs visited by a full evidence scan.
 
 	memoryPlanning        *memoryPlanningCache // Only while a read-only placement scan is active.
 	memoryEvidence        *memoryEvidence      // Immutable committed estimates and calibration.
 	memoryEvidencePending *memoryEvidence      // Staged with the result transaction.
-	poolAvailability      map[string]poolAvailability
 	poolLastStop          map[string]time.Time
 	memoryShadow          shadowQueueMonitor
 }
@@ -464,7 +447,6 @@ func openQueue(path, root string, clock Clock, shared *sharedQueueWriter, lock *
 	q.diskHost, _ = os.Hostname()
 	q.mu.traceTurns = true
 	q.mu.control = &controlClock{clock: func() time.Time { return q.clock.Now() }, at: clock.Now()}
-	q.admissionWaitBuild.synchronous = synchronousAdmissionWaitDefault
 	q.healthStoreProbe.timeout = heartbeatFilesystemBudget
 	q.nasProbe.timeout = heartbeatFilesystemBudget
 	q.nasProgress.timeout = heartbeatFilesystemBudget
@@ -509,11 +491,6 @@ func openQueue(path, root string, clock Clock, shared *sharedQueueWriter, lock *
 		db.Close()
 		return nil, err
 	}
-	q.ignoreRetiredResidentSpecs()
-	if len(q.s.Pins) > 0 || len(q.s.SyncRequests) > 0 || len(q.s.ModelUses) > 0 {
-		log.Print("ignoring saved model pins, pre-copy requests and demand history (docs/services.md)")
-		q.s.Pins, q.s.SyncRequests, q.s.ModelUses = nil, nil, nil
-	}
 	if shared == nil {
 		q.memoryEvidence, err = loadMemoryEvidence(db, q.s)
 	} else {
@@ -524,7 +501,6 @@ func openQueue(path, root string, clock Clock, shared *sharedQueueWriter, lock *
 		return nil, fmt.Errorf("load memory evidence: %w", err)
 	}
 	q.traceStartup("load_indexes")
-	q.retireWholeMachineHolds()
 	fileRoot, fileLimit, fileCheckpoints := "", int64(100<<30), false
 	if q.startupFiles != nil {
 		fileRoot, fileLimit, fileCheckpoints = q.startupFiles.root, q.startupFiles.limit, q.startupFiles.checkpoints
@@ -563,9 +539,6 @@ func openQueue(path, root string, clock Clock, shared *sharedQueueWriter, lock *
 	var migratedMemoryBudgets []string
 	if err = q.update(func() error {
 		migratedMemoryBudgets = q.migrateDedicatedMemoryBudgets()
-		q.migrateParityKinds()
-		q.mirrorProjectParity()
-		q.migrateInputClaimRows()
 		return nil
 	}); err != nil {
 		db.Close()
@@ -600,9 +573,6 @@ func openQueue(path, root string, clock Clock, shared *sharedQueueWriter, lock *
 		q.walCheckpoint.start(q.shutdownContext, checkpointPath, q.persistencePageBytes)
 	}
 	success = true
-	if q.checkpointExpiryStatus == nil {
-		q.checkpointExpiryStatus = &atomic.Pointer[CheckpointExpiryStatus]{}
-	}
 	q.kickCheckpointShards()
 	return q, nil
 }
@@ -736,6 +706,9 @@ func (q *Queue) checkpointReady(j *Job, m *Machine) bool {
 	if q.sharedFileHold(j) {
 		return false
 	}
+	if j.LegacyCheckpointLayout != "" && !contains(m.Capabilities, checkpointMigrationCapability) {
+		return false
+	}
 	if j.Spec.localFirst() {
 		return contains(m.Capabilities, j.Spec.checkpointProtocol())
 	}
@@ -774,11 +747,6 @@ func (q *Queue) Close() error {
 	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	if q.sharedWriter == nil || !q.sharedWriter.disabled.Load() {
-		if flushErr := q.flushHistories(); flushErr != nil {
-			err = errors.Join(err, fmt.Errorf("write measurement histories at close: %w", flushErr))
-		}
-	}
 	if q.usageReader != nil {
 		err = errors.Join(err, q.usageReader.Close())
 	}
@@ -795,23 +763,6 @@ func (q *Queue) Close() error {
 		log.Printf("event=queue_shutdown phase=storage_closed clean=%t", err == nil)
 	}
 	return err
-}
-
-func (q *Queue) ignoreRetiredResidentSpecs() {
-	found := false
-	for _, job := range q.s.Jobs {
-		spec := &job.Spec
-		if spec.Resident != nil || spec.Advanced != nil && spec.Advanced.Resident != nil {
-			found = true
-			spec.Resident = nil
-			if spec.Advanced != nil {
-				spec.Advanced.Resident = nil
-			}
-		}
-	}
-	if found {
-		log.Print("ignoring retired resident binding in saved job specs; use /v1 or native sidecars (docs/services.md)")
-	}
 }
 
 // Every mutation is atomic and durable; failed writes restore the previous state.
@@ -841,7 +792,6 @@ func (q *Queue) updateTransactionMode(ctx context.Context, fn func() error, timi
 	if q.stopping.Load() {
 		return queueStopping()
 	}
-	var waitCapture *admissionWaitCapture
 	var idle idleCapture
 	available := true
 	if !q.simulation && !observationOnly && q.sharedWriter == nil {
@@ -892,9 +842,6 @@ func (q *Queue) updateTransactionMode(ctx context.Context, fn func() error, timi
 		if idle.index != nil {
 			q.offerIdleCapture(idle)
 		}
-		if waitCapture != nil {
-			q.enqueueAdmissionWait(waitCapture)
-		}
 	}()
 	if q.stopping.Load() {
 		return queueStopping()
@@ -925,9 +872,6 @@ func (q *Queue) updateTransactionMode(ctx context.Context, fn func() error, timi
 		}
 		return err
 	}
-	q.admissionWaitPending = false
-	q.admissionWaitDecisions = nil
-	q.admissionTrace = nil
 	defer func() { q.memoryEvidencePending = nil }()
 	old, err := q.beginRecords()
 	if err != nil {
@@ -970,13 +914,18 @@ func (q *Queue) updateTransactionMode(ctx context.Context, fn func() error, timi
 	// Regular queue turns already own this maintenance and its durable writes.
 	if err == nil && !observationOnly {
 		q.settleMaintenance()
-		q.refreshEfficiency()
-		q.detectHealth()
+		// Derive diagnostics from this transaction's journal. The writer turn
+		// keeps the inputs stable while readers can use the last commit.
+		_ = q.withoutQueueMutex(queueWriteJournaled, timing, true, func() error {
+			q.detectHealth()
+			return nil
+		})
+		if q.stopping.Load() {
+			err = queueStopping()
+		}
 	}
 	if err == nil {
-		q.closeChangedAdmissionWaits()
 		if !observationOnly {
-			q.maintainSubmissions()
 			q.releaseFileUploadMarkers()
 		}
 		tail.finish()
@@ -985,7 +934,7 @@ func (q *Queue) updateTransactionMode(ctx context.Context, fn func() error, timi
 			err = audit()
 		}
 		if err == nil {
-			err = q.persistUsage(timing, observationOnly, class == writerSubmission)
+			err = q.persistUsage(timing, observationOnly, class == writerSubmission || class == writerCheckin)
 		}
 	}
 	if err != nil {
@@ -1022,12 +971,10 @@ func (q *Queue) updateTransactionMode(ctx context.Context, fn func() error, timi
 		// retained history for callers that may mutate records directly.
 		q.publishReadRuntime()
 		q.commitRecords()
+		q.publishFleetQueueInstructionGate()
 		if !observationOnly && q.idleHistory.db != nil {
 			q.idleRevision++
-			idle = idleCapture{index: q.publishedReads.Load(), trace: q.admissionTrace, revision: q.idleRevision}
-		}
-		if !observationOnly && q.admissionWaitPending {
-			waitCapture = q.freezeAdmissionWait()
+			idle = idleCapture{index: q.publishedReads.Load(), revision: q.idleRevision}
 		}
 		if committed != nil {
 			committed()
@@ -1045,12 +992,13 @@ func (q *Queue) SubmitContext(ctx context.Context, s Spec) (*Job, error) {
 	return q.submitContext(ctx, s, nil)
 }
 
-// committed pins immutable advice inputs before releasing the commit lock.
+// committed runs with the accepted state under the writer lock.
 func (q *Queue) submitContext(ctx context.Context, s Spec, committed func()) (_ *Job, err error) {
 	if err := authorizeScopedSpec(ctx, s); err != nil {
 		return nil, err
 	}
 	ctx = context.WithValue(ctx, writerTurnClassKey{}, writerSubmission)
+	target := CompletionTarget(ctx)
 	q.fileLifecycle.RLock()
 	defer q.fileLifecycle.RUnlock()
 	defer func() {
@@ -1201,15 +1149,20 @@ func (q *Queue) submitContext(ctx context.Context, s Spec, committed func()) (_ 
 		if len(fileRefs) > 0 && claimsRevision != q.fileInputClaimsRevision {
 			return errInputClaimsChanged
 		}
-		q.maintainSubmissions()
 		existing, err := q.existingSubmission(s, fingerprint)
 		if err != nil {
 			return err
 		}
 		if existing != nil {
+			if target != "" && (existing.Completion == nil || existing.Completion.WebhookTarget != target) {
+				return &HTTPError{Status: 409, Code: "completion_target_conflict", Message: "this submission key already belongs to a different completion binding"}
+			}
 			out = *existing
 			out.SubmissionReused = true
 			return nil
+		}
+		if target != "" && q.completionWebhooks[s.Project][target] == "" {
+			return &HTTPError{Status: 400, Code: "completion_target_unknown", Message: "completion target is not registered for the submitting project"}
 		}
 		if s.StartBy != nil && s.StartBy.Before(q.clock.Now()) {
 			return rejectFieldRule("job_deadline_invalid", errors.New("start_by is already past"))
@@ -1375,16 +1328,14 @@ func (q *Queue) submitContext(ctx context.Context, s Spec, committed func()) (_ 
 			id = ID()
 		}
 		j := &Job{EntryCoverage: entryCoverage, CommandDiscovery: discovery, PriorityPolicy: q.priorityMatch(s), FileTransport: q.fileCheckpoints || s.localFirst(), Extensions: extensions, SidecarEnvironmentRecipes: sidecarRecipes, EnvironmentRecipes: recipes, ID: id, Spec: s, State: "queued", Queued: q.clock.Now(), WaitingSince: q.clock.Now(), Checkpoint: q.checkpointPath(id)}
+		if target != "" {
+			j.Completion = &CompletionState{WebhookTarget: target}
+		}
 		j.CheckpointInputExpiries = inputExpiries
 		// Uploaded lock bytes are frozen in EnvironmentRecipes (with their digest);
 		// do not keep a second copy in every stored job spec.
 		j.Spec.Environment.Files = nil
 		j.EnvironmentLock = frozenLock
-		for _, extension := range j.Extensions {
-			if extension.Resident != nil {
-				return retiredResidentError()
-			}
-		}
 		j.ModelLimits = modelLimits
 		j.PlacementIntent = submissionPlacementIntent(submitted, j)
 		if lockTargetsKnown {
@@ -1554,9 +1505,7 @@ func (q *Queue) requeue(j *Job, why string, chargeInfrastructure bool) {
 	j.OutputAdmissionPending = j.Spec.OutputDelivery == asyncNAS
 	// Snapshot identity before requeue clears it, including loss without a result.
 	outcome := attemptOutcome(j, Result{Interrupted: true, PoliteStop: historyPlannedStop(j), PriorityStop: priorityStop(j)})
-	if chargeInfrastructure && workerLossReason(why) {
-		q.alertAttemptLoss(j, outcome, true)
-	}
+	outcome.lossAlert = chargeInfrastructure && workerLossReason(why)
 	q.recordAttemptMemory(j, Result{Interrupted: true})
 	defer func() { q.recordAttemptOutcome(j, outcome) }()
 	if cancelled(j) {
@@ -1694,11 +1643,7 @@ func (q *Queue) fleetQuiet(now time.Time, includePending bool) bool {
 // Run time/custody fences before offering work. Later mutations close only
 // affected relations; the transaction settles them again before persistence.
 func (q *Queue) maintain() {
-	q.maintainControl(true)
-}
-
-func (q *Queue) maintainControl(refreshStartReasons bool) {
-	q.maintainPass(true, refreshStartReasons)
+	q.maintainPass(true, nil)
 }
 
 // An exact launch or Started gate needs every time and custody fence fresh.
@@ -1713,7 +1658,7 @@ func (q *Queue) maintainGate(plan bool) {
 		q.maintain()
 		return
 	}
-	q.maintainPass(false, false)
+	q.maintainPass(false, nil)
 }
 
 func (q *Queue) gatePlanningMatters(attempt Spec) bool {
@@ -1730,7 +1675,7 @@ func (q *Queue) gatePlanningMatters(attempt Spec) bool {
 	return false
 }
 
-func (q *Queue) maintainPass(plan, refreshStartReasons bool) {
+func (q *Queue) maintainPass(plan bool, checkinTiming *queueUpdateTiming) {
 	if q.stopping.Load() {
 		return
 	}
@@ -1748,21 +1693,13 @@ func (q *Queue) maintainPass(plan, refreshStartReasons bool) {
 	q.beginMaintenance()
 	q.maintenance.planned = plan
 	q.expireInventoryObservations()
-	previousCapture := q.memoryAdmissionCapture
-	q.memoryAdmissionCapture = &memoryAdmissionCapture{decisions: map[string]memoryAdmissionDecision{}}
-	defer func() {
-		q.retainMemoryAdmissions()
-		q.memoryAdmissionCapture = previousCapture
-	}()
+	defer q.captureMemoryAdmissions()()
 	q.maintainWallTimeLimits()
 	q.maintainFleetUpgrade()
 	q.maintainFileExpiry()
 	q.maintainHostMaintenance()
 	q.maintainSharedHosts()
 
-	poolYield := q.bodyPhaseStart()
-	q.yieldPooledMemory()
-	q.bodyPhaseFinish("maintain_pool_yield", poolYield)
 	q.maintainDeviceMaintenance()
 	q.maintainExtensionQualifications()
 	now := q.clock.Now()
@@ -1897,33 +1834,22 @@ func (q *Queue) maintainPass(plan, refreshStartReasons bool) {
 		q.settleMaintenance()
 		return
 	}
-	q.maintainModels()
-	q.settleMaintenance()
-	q.admissionWaitPending = true
-	if refreshStartReasons {
-		q.refreshStartReasons()
+	if checkinTiming == nil {
+		q.maintainModels()
+	} else {
+		// Check-in planning can scan the full waiting set. Keep the active
+		// journal and its exclusive writer turn, as for SQLite preparation,
+		// while releasing the physical mutex. Only committed views can read
+		// during this pass. The transaction still owns rollback and checks
+		// shutdown before it publishes any planned release or assignment.
+		_ = q.withoutQueueMutex(queueWriteJournaled, checkinTiming, true, func() error {
+			q.maintainModels()
+			return nil
+		})
 	}
+	q.settleMaintenance()
 }
 
-func (q *Queue) refreshStartReasons() {
-	// Only display reasons change in this final read-only planning pass.
-	// Share memory evidence across the backlog, then discard it before the
-	// next mutation. Subsequent decisions settle only affected relations.
-	previous := q.memoryPlanning
-	q.memoryPlanning = newMemoryPlanningCache()
-	defer func() { q.memoryPlanning = previous }()
-	scan := q.placementScan()
-	scan.memory = q.memoryPlanning
-	for _, j := range q.liveJobs() {
-		if q.startupPending(j) || q.startCapacityPaused(j) {
-			reason := q.startStatusReason(j, scan)
-			if reason != j.Reason {
-				q.touchJobReason(j)
-				j.Reason = reason
-			}
-		}
-	}
-}
 func (q *Queue) Tick() error { return q.TickContext(context.Background()) }
 
 func (q *Queue) TickContext(requestContexts ...context.Context) error {
@@ -1963,12 +1889,18 @@ func (q *Queue) TickContext(requestContexts ...context.Context) error {
 			q.controlCPU = cpu
 		}
 		q.applyRequestHealth(traffic)
-		q.applyEfficiencyDiagnostics(diagnostics)
+		q.applyPlacementDiagnostics(diagnostics)
 		q.observeHealth("queue-files", !fileAvailable, delay, HealthAlert{Kind: "checkpoint_store_unavailable", Store: "queue-file-store"})
 		q.maintain()
 		q.maintainDeadEndWaits()
 		q.settleMaintenance()
-		return nil
+		if q.simulation {
+			return nil
+		}
+		return q.withoutQueueMutex(queueWriteJournaled, nil, true, func() error {
+			q.detectRemainingHealth()
+			return nil
+		})
 	}, nil); err != nil {
 		return err
 	}
@@ -1976,9 +1908,9 @@ func (q *Queue) TickContext(requestContexts ...context.Context) error {
 	evidenceErr := q.maintainEvidence(requestCtx)
 	q.flushIdleEvidence(requestCtx)
 	if q.sharedWriter != nil && !fileAvailable {
-		return errors.Join(evidenceErr, q.pruneBatchLogs(requestCtx), q.pruneJobHistory(requestCtx))
+		return errors.Join(evidenceErr, q.sweepQueueFiles(requestCtx, false))
 	}
-	return errors.Join(evidenceErr, q.advanceOutputDelivery(requestCtx), q.pruneBatchLogs(requestCtx), q.reclaimJobFilesContext(requestCtx, true), q.admitOutputRetries(requestCtx), q.pruneJobHistory(requestCtx))
+	return errors.Join(evidenceErr, q.advanceOutputDelivery(requestCtx), q.sweepQueueFiles(requestCtx, true), q.admitOutputRetries(requestCtx))
 }
 func (q *Queue) current(r Result) (*Job, error) {
 	j := q.touchJob(r.ID)
@@ -2017,10 +1949,6 @@ func (q *Queue) completeContext(ctx context.Context, r Result, worker *workerPub
 	unlockRequest := requestReadLock(ctx, &q.mu)
 	j, err := q.completionVerificationJob(r)
 	readCheckFailure := err == nil && !terminal(j.State) && automaticExtensionCheck(j) != nil && !r.Success && !r.ReleaseOnly
-	if err == nil && parkedStorage(j) && !r.ReleaseOnly {
-		unlockRequest()
-		return errors.New(parkedStorageReason)
-	}
 	// A quota failure remains terminal when a stop races it. Verify its opt-in
 	// diagnostics in either live state, with the same identity fences as outputs.
 	verify := err == nil && !(r.Success && wallTimeExpired(j, q.clock.Now())) && j.storedFileResults() && (j.State == "running" || j.State == "stopping" && (quotaFailure || plannedPriorityStop(j) || wallTimeStopped(j)) || wallTimeDiagnosticsAllowed(j, r)) && !cancelled(j) && (r.Success && !r.Interrupted || !r.Success && r.Diagnostics != nil && j.Spec.capturesFailure()) && !r.ReleaseOnly
@@ -2556,7 +2484,7 @@ func (q *Queue) complete(r Result, filesVerified bool, checkFailure NativeCheckF
 		outcome.Diagnostics = r.Diagnostics
 	}
 	q.recordAttemptOutcome(j, outcome)
-	q.recordStorageRetry(j, outcome)
+	q.recordAttemptAvoidance(j, outcome)
 	if filesVerified && j.State == "succeeded" && j.ReleaseConfirmed {
 		q.maintainGate(false)
 	} else {
@@ -2567,28 +2495,38 @@ func (q *Queue) complete(r Result, filesVerified bool, checkFailure NativeCheckF
 	q.finishPublicationTimings(j, timings, started, r)
 	return nil
 }
-func (q *Queue) Leave(id string, now bool, requestContexts ...context.Context) error {
-	requestCtx := requestContext(requestContexts)
+func (q *Queue) Leave(id string, now bool, contexts ...context.Context) error {
+	_, err := q.leave(requestContext(contexts), id, now)
+	return err
+}
 
-	return q.updateRequest(requestCtx, func() error {
+func (q *Queue) leave(ctx context.Context, id string, now bool) (waiting bool, err error) {
+	err = q.updateRequest(ctx, func() error {
 		q.maintain()
 		m := q.s.Machines[id]
 		if m == nil || m.Gone {
 			return errors.New("machine is not in the fleet")
 		}
-		q.leaveMachine(m, now)
+		waiting = q.leaveMachine(m, now)
 		return nil
 	}, nil)
+	return waiting, err
 }
 
-func (q *Queue) leaveMachine(m *Machine, now bool) {
+func (q *Queue) leaveMachine(m *Machine, now bool) (waiting bool) {
 	q.touchMachine(m.ID)
 	m.Leaving = true
 	for _, j := range q.liveJobs() {
-		if j.Machine == m.ID && j.Session == m.Session && (j.Spec.Resumable || now) {
+		if j.Machine != m.ID || j.Session != m.Session {
+			continue
+		}
+		if j.Spec.Resumable || now {
 			q.requestMove(j, moveLeave, "machine leaving")
+		} else if j.State == "running" {
+			waiting = true
 		}
 	}
+	return waiting
 }
 func (q *Queue) Snapshot() (Snapshot, error) { return q.snapshot(false) }
 
@@ -2610,7 +2548,7 @@ func (q *Queue) projectSnapshot(forStatus bool, budgets ...*requestBudgets) Snap
 	defer q.memoizeExtensionQualifications(nil)()
 	compact := q.observationSelection != nil && q.observationSelection.compact
 	detailMachines := !compact || q.observationSelection.detailMachines
-	out := Snapshot{CheckpointExpiry: q.checkpointExpiryCounts(), EvidenceRetention: q.evidenceRetention, Efficiency: q.efficiencyView, HealthAlerts: append([]HealthAlert(nil), q.s.Health.Events...), FleetUpgrade: q.fleetUpgradeStatus(), QueueRelease: CurrentRelease(), Holds: []Hold{}, Jobs: []*Job{}, Machines: []*Machine{}, LoadedModels: []ModelSlot{}}
+	out := Snapshot{EvidenceRetention: q.evidenceRetention, Efficiency: q.efficiencyView, HealthAlerts: append([]HealthAlert(nil), q.s.Health.Events...), FleetUpgrade: q.fleetUpgradeStatus(), QueueRelease: CurrentRelease(), Holds: []Hold{}, Jobs: []*Job{}, Machines: []*Machine{}, LoadedModels: []ModelSlot{}}
 	out.HealthAlertDelivery = q.healthAlertDelivery()
 	if compact {
 		out.FleetUpgrade = q.observationSelection.upgrade
@@ -2722,6 +2660,7 @@ func (q *Queue) projectSnapshot(forStatus bool, budgets ...*requestBudgets) Snap
 		if compact {
 			if detailMachines {
 				job := compactStatusJob(stored)
+				job.Reason = q.compactStartupReason(stored, job.Reason)
 				if job.State == "paused" {
 					job.Hold = pauseHold(stored)
 				}
@@ -2745,7 +2684,7 @@ func (q *Queue) projectSnapshot(forStatus bool, budgets ...*requestBudgets) Snap
 			q.projectRuntime(&copy)
 			out.Jobs = append(out.Jobs, &copy)
 		} else {
-			out.Jobs = append(out.Jobs, q.projectCall(c, order[c.ID], reasons[c.ID]))
+			out.Jobs = append(out.Jobs, q.projectCall(c, order[c.ID], holds[c.ID]))
 		}
 	}
 	finishJobWork()
@@ -2766,7 +2705,7 @@ func (q *Queue) projectSnapshot(forStatus bool, budgets ...*requestBudgets) Snap
 	return out
 }
 
-func (q *Queue) projectCall(c *ModelCall, order int, reason string) *Job {
+func (q *Queue) projectCall(c *ModelCall, order int, wait *Hold) *Job {
 	call := q.callView(c)
 	call.QueueOrder = order
 	switch {
@@ -2775,12 +2714,10 @@ func (q *Queue) projectCall(c *ModelCall, order int, reason string) *Job {
 	case c.Machine != "":
 		call.State, call.Reason = "running", "model call in flight"
 	default:
-		h := q.waitHold(call)
-		call.Reason, call.wait = h.Detail, h
-		// The queue-order explanation refines only the call's generic waits.
-		if reason != "" && (h.Kind == "no_eligible_host" || h.Kind == "model_engine" || h.Kind == "waiting_for_worker") {
-			call.Reason = reason
+		if wait == nil {
+			wait = q.callWait(c)
 		}
+		call.Reason, call.wait = holdReason(wait), wait
 	}
 	call.Spec.Class = jobClass(call.Spec)
 	call.PriorityPolicy = q.priorityMatch(call.Spec)
@@ -2799,60 +2736,6 @@ func (q *Queue) callView(c *ModelCall) *Job {
 	call.Machine = c.Machine
 	call.State = "queued"
 	return call
-}
-
-// callWait is the scheduler's wait for a model call, in the call's precedence:
-// log policy, storage roots, host RAM, production/disk fences, project cap, model
-// placement, engine recovery, then an ordinary wait for a worker.
-func (q *Queue) callWait(c *ModelCall) *Hold {
-	call := q.callView(c)
-	model, _ := q.model(c.Model)
-	if reason := q.logsWaitingReason(call); reason != "" {
-		return newHold("log_policy", reason)
-	}
-	if c.Machine == "" {
-		if hold := q.hostRetryStorageWait(call); hold != nil {
-			return hold
-		}
-	}
-	if c.Machine == "" && model.HostMemoryGB > 0 {
-		eligible, room := false, false
-		for _, m := range q.s.Machines {
-			if m.Gone || m.Leaving || q.callExcludes(c, m.ID) || m.ModelURL == "" || !q.modelFitsMachine(model, m) {
-				continue
-			}
-			eligible = true
-			slot := q.s.ModelSlots[targetSlotKey(m, c.Model)]
-			if slot != nil && (slot.State == "ready" || slot.State == "loading") || hostFits(m, model.MemoryGB, model.HostMemoryGB) {
-				room = true
-			}
-		}
-		if eligible && !room {
-			return newHold("host_memory_headroom", fmt.Sprintf("waiting for RAM: model %s needs %.1f GiB host memory (or telemetry unavailable)", c.Model, model.HostMemoryGB))
-		}
-	}
-	if h := q.holdWait(call); h != nil {
-		return h
-	}
-	if reason := q.capReason(call); reason != "" {
-		return newHold("project_cap", reason)
-	}
-	if c.Machine == "" && (model.Project != "" || len(model.AllowedMachines) > 0) {
-		eligible := false
-		for _, worker := range q.s.Machines {
-			if q.projectAllows(c.Project, worker.ID) && q.modelFitsMachine(model, worker) && !worker.Gone && !worker.Leaving {
-				eligible = true
-				break
-			}
-		}
-		if !eligible {
-			return newHold("no_eligible_host", "waiting for model placement: entry/owner/caller allowed_machines excludes available workers")
-		}
-	}
-	if reason := q.engineWaitReason(c); reason != "" {
-		return newHold("model_engine", reason)
-	}
-	return newHold("waiting_for_worker", "waiting for model "+c.Model+" on an eligible worker")
 }
 
 func (q *Queue) AppendLog(l LogChunk, requestContexts ...context.Context) error {
@@ -3030,6 +2913,8 @@ func cloneMachine(m *Machine) Machine {
 	if out.MemoryShadow != nil {
 		out.MemoryShadow.stopForecast = m.MemoryShadow.stopForecast
 		out.MemoryShadow.sampleAge = m.MemoryShadow.sampleAge
+		out.MemoryShadow.sampledAt = m.MemoryShadow.sampledAt
+		out.MemoryShadow.freshFor = m.MemoryShadow.freshFor
 	}
 	return out
 }
@@ -3404,7 +3289,6 @@ func (q *Queue) assign(j *Job, m *Machine, scans ...*placementScan) Job {
 		j.Spec.StartBy = &deadline
 	}
 	j.StartCapacityWaiting = false
-	q.closeAdmissionWait(j, "assigned")
 	j.State = "running"
 	j.OwnerFrozen = false
 	j.ExecutionCause, j.CleanupCause = nil, nil
@@ -3438,6 +3322,8 @@ func (q *Queue) assign(j *Job, m *Machine, scans ...*placementScan) Job {
 	// an uncounted refusal or a recovered older copy never reissues a number.
 	j.Attempt = max(j.Starts+j.AdmissionRequeues, j.Attempt) + 1
 	j.Starts = j.Attempt - j.AdmissionRequeues
+	j.CheckpointMigration = j.Spec.Resumable && !j.Spec.localFiles() && checkpointResumeRequested(j) &&
+		contains(m.Capabilities, checkpointMigrationCapability)
 	if j.storedFileResults() {
 		j.OutputRefs = nil
 		j.PendingOutputRefs = nil
@@ -3453,7 +3339,7 @@ func (q *Queue) assign(j *Job, m *Machine, scans ...*placementScan) Job {
 		}
 	}
 	j.Progress = 0
-	if j.Spec.localFiles() {
+	if j.Spec.localFiles() || j.CheckpointMigration {
 		j.CheckpointInterruptionSeconds = q.s.HostInterruptions[hostID(m)].checkpointInterruptionInterval()
 		if j.ResumeFiles != nil {
 			j.Progress = j.ResumeFiles.Generation

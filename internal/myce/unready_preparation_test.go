@@ -51,8 +51,8 @@ func TestUnreadyDeadlineBackfillsReadyCPUAndPrepares(t *testing.T) {
 			launch := *reply.EnvironmentPlan[0].Launch
 			if resumable {
 				got, err := q.jobSnapshot(low.ID)
-				if err != nil || !strings.Contains(got.Reason, high.ID) || !strings.Contains(got.Reason, "waiting for builder report") {
-					t.Fatal("offered preparation blocker hidden", got, err)
+				if err != nil || launch.Demand != high.ID || got.QueueOrder != 0 || got.Hold == nil || got.Hold.Kind != "waiting_for_worker" {
+					t.Fatal("released turn did not go to the preparing demand", got, launch.Demand, err)
 				}
 			}
 			if err := q.AuthorizeLaunch(launch); err != nil {

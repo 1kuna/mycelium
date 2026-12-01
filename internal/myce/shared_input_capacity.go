@@ -7,7 +7,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
 	"syscall"
 )
@@ -52,15 +51,6 @@ func (c *SharedInputCache) refreshCapacity() {
 		return
 	}
 	defer unlockEnvironment(gate)
-	c.mu.Lock()
-	initial := c.capacity == nil
-	c.mu.Unlock()
-	if initial {
-		// Existing admission already removes abandoned reservations/partials
-		// using their build locks. Otherwise a crash could advertise no free
-		// space forever, preventing the acquire that would reclaim them.
-		_ = c.admit(context.Background(), "", 0)
-	}
 	c.refreshCapacityLocked()
 }
 
@@ -69,40 +59,21 @@ func (c *SharedInputCache) refreshCapacity() {
 func (c *SharedInputCache) refreshCapacityLocked() {
 	report := &SharedInputCapacity{Protected: map[string]uint64{}}
 	defer func() { c.mu.Lock(); c.capacity = report; c.mu.Unlock() }()
-	used, err := c.cache.DiskUsage()
-	if err != nil {
-		return
-	}
 	entries, err := os.ReadDir(c.cache.Root)
 	if err != nil {
 		return
 	}
-	var reserved, evictable uint64
+	reserved, err := c.bundleReservations(context.Background(), entries)
+	if err != nil {
+		return
+	}
+	used, err := c.cache.DiskUsage()
+	if err != nil {
+		return
+	}
+	var evictable uint64
 	for _, entry := range entries {
 		key := entry.Name()
-		if strings.HasSuffix(key, ".reservation") {
-			b, err := os.ReadFile(filepath.Join(c.cache.Root, key))
-			if err != nil {
-				return
-			}
-			n, err := strconv.ParseUint(string(b), 10, 63)
-			if err != nil {
-				return
-			}
-			var written uint64
-			stage := strings.TrimSuffix(key, ".reservation") + ".partial"
-			for _, part := range []string{"data", "archive"} {
-				size, err := environmentSize(filepath.Join(c.cache.Root, stage, part))
-				if err != nil && !os.IsNotExist(err) {
-					return
-				}
-				written = addDiskBytes(written, uint64(max(0, size)))
-			}
-			if n > written {
-				reserved = addDiskBytes(reserved, n-written)
-			}
-			continue
-		}
 		if entry.IsDir() && strings.HasSuffix(key, ".partial") {
 			partial := filepath.Join(c.cache.Root, key)
 			if st, err := os.Lstat(filepath.Join(partial, "resume")); err == nil && st.Mode().IsRegular() {
@@ -291,30 +262,6 @@ func (q *Queue) sharedInputCapacityRefusal(j *Job) error {
 
 // Shared-input cache space that holds this job on every allowed host, or the
 // missing capacity reports that keep the queue from knowing.
-func sharedInputWait(j *Job, machines map[string]*Machine) *Hold {
-	if j.Spec.ephemeral() || len(j.Spec.SharedInputs) == 0 {
-		return nil
-	}
-	var reasons []string
-	for _, m := range machines {
-		if !j.Spec.allowsMachine(m.ID) {
-			continue
-		}
-		for _, candidate := range sharedInputCandidates(j, m) {
-			reason := sharedInputCacheReason(candidate.Spec, m, false)
-			if reason == "" {
-				return nil
-			}
-			reasons = append(reasons, reason)
-		}
-	}
-	if len(reasons) == 0 {
-		return newHold("shared_input_unreported", fmt.Sprintf("shared_input_cache_unreported: required=%d bytes; waiting for worker capacity reports", sharedInputRequired(j.Spec, nil)))
-	}
-	slices.Sort(reasons)
-	return newHold("shared_input", strings.Join(slices.Compact(reasons), "; "))
-}
-
 // Queue-owned claims cover the interval between assignment and the next worker
 // snapshot. Shared identities count once across concurrent attempts.
 func (q *Queue) sharedInputClaims(m *Machine) map[string]SharedInput {

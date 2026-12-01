@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -29,6 +30,7 @@ type DevConfig struct {
 	FileStoreLimit                  int64
 	FileStoreProductionReserve      int64
 	FileRetention                   time.Duration // Zero retains until release; the CLI passes its flag.
+	CompletionWebhooksPath          string
 	NASCheckpoints                  bool
 	ExtensionRoot, JobFileRoot      string
 	ModelRoot                       string // Optional shared model root; its hub/ folder serves model_snapshots.
@@ -62,6 +64,21 @@ type Dev struct {
 	errors    chan error
 	workers   map[string]time.Time // Last accepted check-ins before these workers start.
 	stopped   <-chan struct{}
+}
+
+// Serve runs the foreground dev queue until its owner cancels or runtime fails.
+func (c DevConfig) Serve(ctx context.Context, out io.Writer) error {
+	d, err := StartDev(c)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(out, "Mycelium dev: %s · %d fake workers · token dev-token unless overridden\n", d.URL, c.Workers)
+	select {
+	case <-ctx.Done():
+		return d.Close()
+	case err := <-d.Errors():
+		return errors.Join(err, d.Close())
+	}
 }
 
 func StartDev(c DevConfig) (*Dev, error) {
@@ -117,6 +134,10 @@ func startDev(c DevConfig, configureQueue func(*Queue)) (*Dev, error) {
 	}
 	if configureQueue != nil {
 		configureQueue(q)
+	}
+	if err = q.ConfigureCompletionWebhooks(c.CompletionWebhooksPath); err != nil {
+		q.Close()
+		return nil, err
 	}
 	if c.ProductionInfrastructureRetries != nil {
 		if err = q.SetProductionInfrastructureRetries(*c.ProductionInfrastructureRetries); err != nil {

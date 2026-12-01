@@ -208,7 +208,7 @@ func validFileProject(project string) bool {
 
 func (r fileDigestReferences) heldByProject(project string) bool {
 	for owner := range r.keepers {
-		if owner.Project == project && owner.Kind != "worker_local_custody" {
+		if owner.Project == project {
 			return true
 		}
 	}
@@ -223,8 +223,8 @@ func summarizeProjectFileHoldings(project string, snapshot fileHoldingsSnapshot)
 		if p.err != nil {
 			item.State = "unknown"
 		} else if p.present {
-			item.StoredBytes, item.State = p.payload.size, "published"
-			if p.payload.upload {
+			item.StoredBytes, item.State = p.payload.Written, "published"
+			if p.payload.Uploading {
 				item.State = "uploading"
 			}
 		}
@@ -234,9 +234,6 @@ func summarizeProjectFileHoldings(project string, snapshot fileHoldingsSnapshot)
 			if owner.Project != project {
 				item.Shared = true
 				item.OtherHolderKinds = append(item.OtherHolderKinds, owner.Kind)
-				continue
-			}
-			if owner.Kind == "worker_local_custody" {
 				continue
 			}
 			var charge uint64

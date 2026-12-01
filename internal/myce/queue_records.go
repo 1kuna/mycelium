@@ -22,7 +22,6 @@ type queueRecords struct {
 	statusHistory             map[string]statusHistoryEntry
 	catalogUndo               map[string]catalogPrevious
 	machines                  map[string]*Machine
-	reasons                   map[string]string
 	staleness                 map[string]string
 	catalogCounts             [4]int
 	machineCount              int
@@ -38,15 +37,12 @@ type queueRecords struct {
 	logs                      recordDeadlines
 	logsDone                  map[string]bool
 	files                     recordDeadlines
-	keys                      recordDeadlines
 	jobCount, submissionCount int
 	updating                  bool
 	editingInputClaims        bool
 	inputClaims               map[string]struct{}
-	checkpointExpiry          map[string]checkpointExpiryEntry // Settled job ID -> folder and earliest expiry (#894).
-	checkpointUndated         map[string]bool                  // Settled jobs with no timestamp to start a grace period.
-	after                     map[string][]string              // Job ID -> the parents its after: bindings name.
-	dependents                map[string]int                   // Parent ID -> retained jobs naming it in after:.
+	after                     map[string][]string // Job ID -> the parents its after: bindings name.
+	dependents                map[string]int      // Parent ID -> retained jobs naming it in after:.
 }
 
 type recordDeadline struct {
@@ -98,10 +94,6 @@ func (d *recordDeadlines) dueN(now time.Time, limit int) []string {
 }
 
 func mutableJob(j *Job) bool {
-	// Unresolved parked custody cannot be retired by ordinary history/key expiry.
-	if parkedStorageCustody(j) {
-		return true
-	}
 	return checkpointMirrorsPending(j) || deliveryPending(j) || !terminal(j.State) || attemptReleasePending(j)
 }
 func (q *Queue) indexJob(id string, j *Job) {
@@ -127,7 +119,6 @@ func (q *Queue) indexJob(id string, j *Job) {
 	if j == nil || terminal(j.State) {
 		q.evidenceGeneration++
 	}
-	q.indexCheckpointExpiry(id, j)
 	q.indexDependency(id, j)
 	if j != nil && workerStopEventJob(j) {
 		if q.records.stopEvents == nil {
@@ -207,19 +198,9 @@ func (q *Queue) indexDependency(id string, j *Job) {
 	}
 }
 func (q *Queue) indexSubmission(id string, r *submissionRecord) {
-	var at time.Time
-	if r != nil {
-		if r.JobID != "" {
-			q.records.bindings[r.JobID] = id
-		}
-		if r.Kind == submissionReservation && r.Created != nil {
-			at = time.Time{}
-		}
-		if r.Kind == submissionBinding && r.RemovedAt != nil {
-			at = time.Time{}
-		}
+	if r != nil && r.JobID != "" {
+		q.records.bindings[r.JobID] = id
 	}
-	q.records.keys.set(id, at)
 }
 func (q *Queue) rebuildRecords() {
 	q.records = &queueRecords{logsDone: map[string]bool{}, removed: map[string]*Job{}, live: map[string]*Job{}, bindings: map[string]string{}, jobCount: len(q.s.Jobs), submissionCount: len(q.s.Submissions)}
@@ -255,25 +236,14 @@ func (q *Queue) touchJob(id string) *Job {
 		if _, ok := q.records.jobs[id]; !ok {
 			var old *Job
 			if j != nil {
-				// Admission evidence is immutable and replaced on publication or
-				// closure. The undo journal can share it, like immutable ledger
-				// entries, instead of JSON-copying every retained explanation on
-				// each heartbeat. Public job copies still own their nested data.
-				input := *j
-				input.AdmissionWait = nil
-				v := cloneJob(&input)
-				v.AdmissionWait = j.AdmissionWait
+				v := cloneJob(j)
 				v.planningMemoryIdentity = j.planningMemoryIdentity
 				v.planningMemoryConfiguration = j.planningMemoryConfiguration
-				if reason, ok := q.records.reasons[id]; ok {
-					v.Reason = reason
-				}
 				old = &v
 			}
 			q.records.jobs[id] = old
 			// Jobs and their retained answers alias the same mutable object.
-			// Journal both before exposing either pointer, even if the operation
-			// aborts before submission maintenance runs.
+			// Journal both before exposing either pointer.
 			if key := q.records.bindings[id]; key != "" {
 				q.touchSubmission(key)
 			}
@@ -293,14 +263,27 @@ func (q *Queue) putJob(id string, j *Job) {
 	q.s.Jobs[id] = j
 	q.maintenanceJob(j)
 	if q.records != nil {
-		q.records.live[id] = j
-	} // finish transitions retire at commit
+		q.records.live[id] = j // Finish transitions retire at commit.
+		if record := q.s.Submissions[q.records.bindings[id]]; record != nil && record.Kind == submissionBinding {
+			record.Job, record.RemovedAt = j, nil
+		}
+	}
 }
 func (q *Queue) deleteJob(id string) {
-	q.maintenanceRemoved(q.s.Jobs[id])
+	j := q.s.Jobs[id]
+	q.maintenanceRemoved(j)
 	q.touchJob(id)
-	if q.s.Jobs[id] != nil && q.records != nil {
+	if j != nil && q.records != nil {
 		q.records.jobCount--
+		if record := q.s.Submissions[q.records.bindings[id]]; record != nil && record.Kind == submissionBinding {
+			if !record.FileCustodyPruned {
+				record.Job = j
+			}
+			if record.RemovedAt == nil {
+				removed := q.clock.Now()
+				record.RemovedAt = &removed
+			}
+		}
 	}
 	delete(q.s.Jobs, id)
 	if q.records != nil {
@@ -362,19 +345,17 @@ func (q *Queue) beginRecords() (recordUndo, error) {
 		q.rebuildRecords()
 	}
 	base := queueBase(q.s, false)
-	// Diagnostic generations and input claims are replaced on edit. Borrow
-	// them for rollback so unrelated writers avoid cloning the catalogs.
-	efficiencyHealth, inputClaims := base.EfficiencyHealth, base.FileInputClaims
-	base.EfficiencyHealth, base.FileInputClaims = nil, nil
+	// Input claims are replaced on edit, so rollback can borrow the map.
+	inputClaims := base.FileInputClaims
+	base.FileInputClaims = nil
 	old := copyObservationValue(reflect.ValueOf(base)).Interface().(state)
-	old.EfficiencyHealth, old.FileInputClaims = efficiencyHealth, inputClaims
+	old.FileInputClaims = inputClaims
 	q.records.healthChanged = map[int]bool{}
 	q.records.updating = true
 	q.records.jobs = map[string]*Job{}
 	q.records.submissions = map[string]*submissionRecord{}
 	q.records.catalogUndo = map[string]catalogPrevious{}
 	q.records.machines = map[string]*Machine{}
-	q.records.reasons = map[string]string{}
 	q.records.staleness = map[string]string{}
 	if imported {
 		for id := range q.s.Jobs {
@@ -408,7 +389,7 @@ func (q *Queue) beginRecords() (recordUndo, error) {
 	}
 	catalogs := state{Extensions: q.s.Extensions, WorkObservations: q.s.WorkObservations, StorageObservations: q.s.StorageObservations, ExternalMemory: q.s.ExternalMemory}
 	return recordUndo{base: old, catalogs: catalogs, machines: q.s.Machines, health: q.s.Health.Events,
-		efficiencyJSON: q.efficiencyHealthJSON, inputClaimsJSON: q.fileInputClaimsJSON}, nil
+		inputClaimsJSON: q.fileInputClaimsJSON}, nil
 }
 func (q *Queue) rollbackRecords(old recordUndo) {
 	q.evidenceGeneration++
@@ -419,7 +400,6 @@ func (q *Queue) rollbackRecords(old recordUndo) {
 	base.Health.Events = old.health
 	base.Jobs, base.Submissions = jobs, submissions
 	q.s = base
-	q.efficiencyHealthJSON = old.efficiencyJSON
 	q.fileInputClaimsJSON = old.inputClaimsJSON
 	q.s.Machines = old.machines
 	for id, m := range q.records.machines {
@@ -448,14 +428,6 @@ func (q *Queue) rollbackRecords(old recordUndo) {
 			delete(submissions, id)
 		} else {
 			submissions[id] = r
-		}
-	}
-	for id, reason := range q.records.reasons {
-		if _, durable := q.records.jobs[id]; durable {
-			continue
-		}
-		if j := jobs[id]; j != nil {
-			j.Reason = reason
 		}
 	}
 	for id, reason := range q.records.staleness {
@@ -505,7 +477,7 @@ func (q *Queue) commitRecords() {
 	}
 	q.records.referenceAdds = nil
 	q.records.catalogUndo = nil
-	q.records.machines, q.records.reasons, q.records.staleness = nil, nil, nil
+	q.records.machines, q.records.staleness = nil, nil
 	q.records.updating = false
 	q.records.editingInputClaims = false
 	q.records.inputClaims = nil

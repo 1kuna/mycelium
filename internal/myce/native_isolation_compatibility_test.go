@@ -24,6 +24,8 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"mycelium/internal/jobfiles"
 )
 
 // Laptop proof uses tiny synthetic files, real Worker.start and real processes;
@@ -177,7 +179,12 @@ func TestNativeIsolationLibreOffice(t *testing.T) {
 					return err
 				}
 				input := filepath.Join("office-registry", rel)
-				if err := copyJobFile(path, filepath.Join(w.JobFileRoot, input)); err != nil {
+				f, err := os.Open(path)
+				if err != nil {
+					return err
+				}
+				_, copyErr := jobfiles.CopyInput(t.Context(), f, filepath.Join(w.JobFileRoot, input), nil)
+				if err := errors.Join(copyErr, f.Close()); err != nil {
 					return err
 				}
 				j.Spec.Inputs[filepath.Join(".scratch", input)] = input

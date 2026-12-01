@@ -1,18 +1,12 @@
 package myce
 
 import (
-	"bytes"
 	"context"
-	"crypto/sha256"
 	"crypto/tls"
-	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"hash"
 	"io"
-	"log"
 	"math"
 	"net"
 	"net/http"
@@ -27,9 +21,11 @@ import (
 	"syscall"
 	"time"
 
+	"mycelium/internal/filestore"
+	"mycelium/internal/jobfiles"
+
 	"github.com/tus/tusd/v2/pkg/filelocker"
 	tus "github.com/tus/tusd/v2/pkg/handler"
-	"golang.org/x/exp/slog"
 )
 
 // FileRef identifies immutable bytes. Names live in a separate manifest.
@@ -40,11 +36,7 @@ type FileRef struct {
 type FileManifest map[string]FileRef
 
 func (f FileRef) validate() error {
-	hash, err := hex.DecodeString(f.SHA256)
-	if err != nil || len(hash) != sha256.Size || f.SHA256 != strings.ToLower(f.SHA256) || f.SizeBytes < 0 {
-		return errors.New("file requires lowercase SHA-256 and nonnegative size")
-	}
-	return nil
+	return filestore.Ref(f).Validate()
 }
 func (m FileManifest) validate() error {
 	files := make([]ModelFile, 0, len(m))
@@ -68,48 +60,14 @@ func IdentifyFile(path string) (FileRef, error) {
 }
 
 func identifyFileContext(ctx context.Context, path string) (FileRef, error) {
-	if err := ctx.Err(); err != nil {
-		return FileRef{}, err
-	}
-	var err error
-	parent, err := filepath.EvalSymlinks(filepath.Dir(path))
-	if err != nil {
-		return FileRef{}, err
-	}
-	path = filepath.Join(parent, filepath.Base(path))
-	if err = noModelSymlinks(path, false); err != nil {
-		return FileRef{}, err
-	}
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
-	if err != nil {
-		return FileRef{}, err
-	}
-	defer f.Close()
-	return IdentifyOpenFile(ctx, f)
+	ref, err := filestore.IdentifyPath(ctx, path)
+	return FileRef(ref), err
 }
 
 // IdentifyOpenFile hashes a regular file through its already-open handle.
-// The caller retains ownership; identification starts at offset zero.
 func IdentifyOpenFile(ctx context.Context, f *os.File) (FileRef, error) {
-	if _, err := f.Seek(0, io.SeekStart); err != nil {
-		return FileRef{}, err
-	}
-	st, err := f.Stat()
-	if err != nil {
-		return FileRef{}, err
-	}
-	if !st.Mode().IsRegular() {
-		return FileRef{}, errors.New("file must be regular")
-	}
-	h := sha256.New()
-	n, err := io.Copy(h, contextReader{ctx, f})
-	if err != nil {
-		return FileRef{}, err
-	}
-	if n != st.Size() {
-		return FileRef{}, errors.New("file changed during identification")
-	}
-	return FileRef{hex.EncodeToString(h.Sum(nil)), n}, nil
+	ref, err := filestore.IdentifyOpen(ctx, f)
+	return FileRef(ref), err
 }
 func verifyFile(ctx context.Context, path string, ref FileRef) (verifyErr error) {
 	done := stagingMeasure(ctx, stageVerify)
@@ -125,7 +83,26 @@ func verifyFile(ctx context.Context, path string, ref FileRef) (verifyErr error)
 	if err := noModelSymlinks(path, false); err != nil {
 		return err
 	}
-	return verifyModelContext(ctx, path, Model{Name: "file", SHA256: ref.SHA256, SizeBytes: ref.SizeBytes})
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if !st.Mode().IsRegular() {
+		return errors.New("file must be regular")
+	}
+	if st.Size() != ref.SizeBytes {
+		return filestore.ErrIntegrity
+	}
+	actual, err := filestore.Copy(ctx, io.Discard, contextReader{ctx, f}, ref.SizeBytes)
+	if err == nil && FileRef(actual) != ref {
+		err = filestore.ErrIntegrity
+	}
+	return err
 }
 
 type FileStore struct {
@@ -153,15 +130,14 @@ type FileStore struct {
 	capacitySnapshots           map[*fileCapacitySnapshot]bool
 	admitCreation               func(context.Context, *fileCapacitySnapshot, FileRef) (uint64, error)
 	explainRefusal              func(context.Context, error) error
-	handler                     http.Handler
 	uploadLocker                tus.Locker
-	syncUploadData              func(*os.File) error              // Fixtures may block the chunk durability barrier.
-	syncDir                     func(string) error                // Durability failure injection.
-	beforeTrash                 func(string)                      // Fixtures may block a collector's move.
+	syncDir                     func(string) error // Durability failure injection.
+	beforeTrash                 func(string)       // Fixtures may block a collector's move.
+	linkUpload                  func(*os.Root, string, string) error
 	claimLstat                  func(string) (os.FileInfo, error) // Fixtures may block claim metadata reads.
 	claimReleaseObservations    sync.Map                          // Digest to *atomic.Bool, only during a release probe.
-	link                        func(string, string) error        // Fixtures may refuse hard links; nil is os.Link.
 	expired                     func(string, ...context.Context) bool
+	publication                 jobfiles.Custody
 	lifecycle                   *sync.RWMutex
 	clock                       Clock
 	recordUpload                func(hash, purpose string, created bool, contexts ...context.Context) error
@@ -220,55 +196,13 @@ func (q *Queue) prepareFileStore(root string, limit int64, reserve uint64, contr
 	}
 	s := &FileStore{inputClaim: q.inputClaimContext, checkAttempt: q.checkFileStoreAttempt, productionReserve: reserve, admit: q.admitFileUpload, admitCreation: q.admitFileCreation, explainRefusal: q.explainFileStoreRefusal, reservedOutputs: q.reservedOutputBytes, root: root, limit: limit, syncDir: syncWorkerDir, expired: q.expiredBlob, lifecycle: &q.fileLifecycle, clock: q.clock, recordUpload: q.recordFileUpload, publishUpload: q.publishFileUpload, recordBundle: q.recordBundleUpload}
 	s.controlFiles = controlFiles
-	s.syncUploadData = (*os.File).Sync
 	if q.sharedWriter != nil {
 		s.inventory = &fileInventory{dirty: map[string]bool{}}
 	}
-	fs := s.uploads()
-	composer := tus.NewStoreComposer()
-	fs.UseIn(composer)
-	composer.UseCore(creationDataStore{DataStore: fs, mu: &s.uploadFilesMu, store: s})
-	s.uploadLocker = filelocker.New(fs.Path)
+	s.uploadLocker = filelocker.New(filepath.Join(s.root, "uploads"))
 	if q.uploadLocks != nil {
 		s.uploadLocker = q.uploadLocks
 	}
-	composer.UseLocker(s.uploadLocker)
-	config := tus.Config{
-		BasePath: "/api/files/uploads/", StoreComposer: composer, DisableDownload: true, DisableTermination: true, DisableConcatenation: true,
-		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
-		PreUploadCreateCallback: func(e tus.HookEvent) (tus.HTTPResponse, tus.FileInfoChanges, error) {
-			ctx := creationContext(e.Context)
-			ref := FileRef{e.Upload.MetaData["sha256"], e.Upload.Size}
-			if err := ref.validate(); err != nil || e.Upload.SizeIsDeferred {
-				return tus.HTTPResponse{}, tus.FileInfoChanges{}, errors.New("invalid file upload identity")
-			}
-			if err := s.recordUpload(ref.SHA256, e.Upload.MetaData["purpose"], true, ctx); err != nil {
-				return tus.HTTPResponse{}, tus.FileInfoChanges{}, uploadCallbackError(ctx, uploadFailure(ctx, "upload_creation_commit", err))
-			}
-			if err := ctx.Err(); err != nil {
-				return tus.HTTPResponse{}, tus.FileInfoChanges{}, uploadCallbackError(ctx, err)
-			}
-			return tus.HTTPResponse{}, tus.FileInfoChanges{ID: ref.SHA256}, nil
-		},
-		PreFinishResponseCallback: func(e tus.HookEvent) (tus.HTTPResponse, error) {
-			ctx := creationContext(e.Context)
-			var reply tus.HTTPResponse
-			err := finalizeUpload(ctx, func(ctx context.Context) error {
-				var err error
-				reply, err = s.finishUpload(ctx, e.Upload)
-				return err
-			})
-			return reply, uploadFinalizationError(ctx, err)
-		},
-	}
-	if q.configureUploads != nil {
-		q.configureUploads(&config)
-	}
-	h, err := tus.NewHandler(config)
-	if err != nil {
-		return nil, err
-	}
-	s.handler = http.StripPrefix("/api/files/uploads/", h)
 	return s, nil
 }
 
@@ -327,313 +261,7 @@ func (s *FileStore) refreshBlob(path string, contexts ...context.Context) error 
 	if err != nil {
 		return err
 	}
-	return errors.Join(uploadSync(requestContext(contexts), f.Sync), f.Close())
-}
-
-// publish reports whether the authoritative name received the bytes just
-// verified here. An existing destination has only been checked for shape.
-func (s *FileStore) publish(ctx context.Context, ref FileRef) (bool, error) {
-	if err := ref.validate(); err != nil {
-		return false, uploadFailure(ctx, "upload_verify", err)
-	}
-	source := filepath.Join(s.root, "uploads", ref.SHA256)
-	defer s.changed(ref.SHA256)
-	// Each PATCH hashed what it wrote. Only an upload without a matching
-	// digest record is read again here, on the request path (#2155).
-	// The digest is only recorded after the data fsync succeeded. Reuse that
-	// barrier just as we reuse the hash. Fallback verification still has to
-	// sync the file, and both paths sync the publication metadata below.
-	if noModelSymlinks(source, false) != nil || !uploadDigestMatches(source, ref) {
-		started := time.Now()
-		err := verifyFile(ctx, source, ref)
-		diagnostic, _ := ctx.Value(uploadDiagnosticKey{}).(*uploadDiagnostic)
-		if diagnostic != nil {
-			diagnostic.uploadVerify = time.Since(started)
-		}
-		if err != nil {
-			return false, uploadFailure(ctx, "upload_verify", err)
-		}
-		f, err := os.OpenFile(source, os.O_RDWR, 0600)
-		if err != nil {
-			return false, uploadFailure(ctx, "upload_open", err)
-		}
-		err = uploadDataSync(ctx, f.Sync)
-		if err = errors.Join(err, f.Close()); err != nil {
-			return false, uploadFailure(ctx, "upload_sync", err)
-		}
-	}
-	reportPublicationStep(ctx)
-	// The blob is now the verified upload itself: a link to it, or the file
-	// renamed. An existing blob was verified when it was placed, and HEAD and
-	// GET recheck its bytes before certifying or serving them, so only its
-	// shape is checked here. The lifecycle fence keeps it from trash meanwhile.
-	err := s.moveBlob(source, s.blob(ref), ref.SHA256)
-	fresh := err == nil
-	if os.IsExist(err) {
-		if st, e := os.Lstat(s.blob(ref)); e != nil {
-			err = e
-		} else if !st.Mode().IsRegular() || st.Size() != ref.SizeBytes {
-			err = errors.New("stored file identity mismatch")
-		} else {
-			err = nil
-		}
-		if err != nil {
-			return false, uploadFailure(ctx, "blob_verify", err)
-		}
-	} else if err != nil {
-		return false, uploadFailure(ctx, "blob_link", err)
-	}
-	reportPublicationStep(ctx)
-	if err = s.refreshBlob(s.blob(ref), ctx); err != nil {
-		return false, uploadFailure(ctx, "blob_refresh", err)
-	}
-	reportPublicationStep(ctx)
-	if err = uploadSync(ctx, func() error { return s.syncDir(filepath.Join(s.root, "blobs")) }); err != nil {
-		return false, uploadFailure(ctx, "blob_directory_sync", err)
-	}
-	reportPublicationStep(ctx)
-	// Keep only the authoritative link after publication. A later tus creation
-	// must never truncate a surviving hard link to the immutable blob.
-	if err = os.Remove(source); err != nil && !os.IsNotExist(err) {
-		return false, uploadFailure(ctx, "upload_unlink", err)
-	}
-	reportPublicationStep(ctx)
-	if err = os.Remove(source + ".info"); err != nil && !os.IsNotExist(err) {
-		return false, uploadFailure(ctx, "upload_metadata_unlink", err)
-	}
-	reportPublicationStep(ctx)
-	if err = os.Remove(source + uploadDigestSuffix); err != nil && !os.IsNotExist(err) {
-		return false, uploadFailure(ctx, "upload_digest_unlink", err)
-	}
-	reportPublicationStep(ctx)
-	if err = uploadSync(ctx, func() error { return s.syncDir(filepath.Join(s.root, "uploads")) }); err != nil {
-		return false, uploadFailure(ctx, "upload_directory_sync", err)
-	}
-	reportPublicationStep(ctx)
-	return fresh, nil
-}
-
-// reportPublicationStep reports one completed publication step (sync, rename,
-// unlink) to the request's progress observer, as each verification read is.
-// The final PATCH runs these steps before it answers, and on a busy network
-// share they outlast a window learned from plain chunks (#2171). A step that
-// hangs reports nothing, so a silent store is still abandoned one response
-// window after its last completed step.
-func reportPublicationStep(ctx context.Context) {
-	if step, ok := ctx.Value(publicationStepKey{}).(func()); ok {
-		step()
-	}
-}
-func (s *FileStore) serveUpload(w http.ResponseWriter, r *http.Request) {
-	r, diagnostic := uploadRequestDiagnostic(r)
-	response := &uploadResponse{ResponseWriter: w}
-	if r.Body == nil || r.Body == http.NoBody {
-		response.bodyDone.Store(true)
-	} else {
-		r.Body = requestBodyEnd{r.Body, &response.bodyDone}
-	}
-	w = response
-	r = s.uploadVerificationProgress(response, r)
-	r = withUploadFinalization(response, r)
-	defer response.finish()
-	defer func() { diagnostic.log(r, response.status, response.Header(), response.body.Bytes()) }()
-	var err error
-	r, err = fileStoreSubmissionRequest(r)
-	if err != nil {
-		respond(w, nil, reject("job_spec_invalid", err))
-		return
-	}
-	if err := s.checkAttempt(r.Context()); err != nil {
-		respond(w, nil, err)
-		return
-	}
-	// Fence upload publication against unlink without serializing other uploads.
-	if err := lockUploadContext(r.Context(), s.lifecycle.RLock, s.lifecycle.RUnlock); err != nil {
-		uploadCancelled(w, r.Context())
-		return
-	}
-	defer s.lifecycle.RUnlock()
-	id := strings.TrimPrefix(r.URL.Path, "/api/files/uploads/")
-	if id != "" {
-		if err := (FileRef{SHA256: id}).validate(); err != nil {
-			http.Error(w, "invalid upload", 400)
-			return
-		}
-		defer s.changed(id) // After any transfer or publication below.
-		upload, err := s.getUpload(r.Context(), id)
-		if err != nil {
-			if !errors.Is(err, tus.ErrNotFound) {
-				uploadFailure(r.Context(), "upload_metadata", err)
-			}
-			s.handler.ServeHTTP(w, r)
-			return
-		}
-		info, err := upload.GetInfo(r.Context())
-		if err != nil {
-			uploadFailure(r.Context(), "upload_metadata", err)
-			http.Error(w, "upload metadata unavailable", 503)
-			return
-		}
-		diagnostic.length, diagnostic.accepted = info.Size, info.Offset
-		claimStarted := time.Now()
-		claimCtx, err := s.uploadInputClaim(r.Context(), FileRef{SHA256: id, SizeBytes: info.Size}, true)
-		diagnostic.inputClaim = time.Since(claimStarted)
-		if err != nil {
-			respond(w, nil, err)
-			return
-		}
-		r = r.WithContext(claimCtx)
-		if r.Method == "PATCH" && info.Offset == info.Size && r.Header.Get("Tus-Resumable") == "1.0.0" &&
-			r.Header.Get("Content-Type") == "application/offset+octet-stream" && r.Header.Get("Upload-Offset") == strconv.FormatInt(info.Size, 10) {
-			s.resumeUploadPublication(w, r, id)
-			return
-		}
-		if r.Method == http.MethodHead && r.Header.Get("Tus-Resumable") == "1.0.0" {
-			serveUploadHead(w, info)
-		} else {
-			s.handler.ServeHTTP(w, r)
-		}
-		if response.status >= 400 {
-			return
-		}
-		if err := s.refreshUpload(id); err != nil {
-			log.Printf("upload freshness unavailable: %v", err)
-		}
-		return
-	}
-	if r.Method != "POST" {
-		s.handler.ServeHTTP(w, r)
-		return
-	}
-	// Parse before claiming an identity or reserving capacity.
-	length, err := strconv.ParseInt(r.Header.Get("Upload-Length"), 10, 64)
-	var hash, purpose string
-	for _, field := range strings.Split(r.Header.Get("Upload-Metadata"), ",") {
-		k, v, _ := strings.Cut(strings.TrimSpace(field), " ")
-		if k == "sha256" || k == "purpose" {
-			b, e := base64.StdEncoding.DecodeString(v)
-			if e == nil {
-				if k == "sha256" {
-					hash = string(b)
-				} else {
-					purpose = string(b)
-				}
-			}
-		}
-	}
-	ref := FileRef{hash, length}
-	diagnostic.hash, diagnostic.length = hash, length
-	if err != nil || ref.validate() != nil || r.Header.Get("Upload-Defer-Length") != "" || r.Header.Get("Upload-Concat") != "" {
-		http.Error(w, "invalid upload identity", 400)
-		return
-	}
-	finish, err := s.beginCreation(r.Context(), hash)
-	if err != nil {
-		uploadCancelled(w, r.Context())
-		return
-	}
-	defer finish()
-	// Recheck after waiting for a previous creation of this identity.
-	if uploadCancelled(w, r.Context()) {
-		return
-	}
-	claimCtx, claimErr := s.uploadInputClaim(r.Context(), ref, false)
-	if claimErr != nil {
-		respond(w, nil, claimErr)
-		return
-	}
-	r = r.WithContext(claimCtx)
-	if s.verify(r.Context(), ref) == nil {
-		if _, err := s.uploadInputClaim(r.Context(), ref, true); err != nil {
-			respond(w, nil, err)
-			return
-		}
-		if e := s.refreshBlob(s.blob(ref), r.Context()); e != nil {
-			http.Error(w, "storage freshness unavailable", 503)
-			return
-		}
-		if e := s.syncDir(filepath.Join(s.root, "blobs")); e != nil {
-			http.Error(w, "storage durability unavailable", 503)
-			return
-		}
-		if e := s.recordUpload(hash, purpose, false, r.Context()); e != nil {
-			http.Error(w, "upload purpose persistence unavailable", 503)
-			return
-		}
-		w.Header().Set("Tus-Resumable", "1.0.0")
-		w.Header().Set("Location", "/api/files/uploads/"+hash)
-		w.WriteHeader(201)
-		return
-	}
-	if uploadCancelled(w, r.Context()) {
-		return
-	}
-	if st, e := os.Stat(filepath.Join(s.root, "uploads", hash+".info")); e == nil && st.Mode().IsRegular() {
-		// A repeated create must match the immutable stored upload length.
-		upload, e := s.getUpload(r.Context(), hash)
-		if e != nil {
-			http.Error(w, "upload metadata unavailable", 503)
-			return
-		}
-		info, e := upload.GetInfo(r.Context())
-		if e != nil {
-			http.Error(w, "upload metadata unavailable", 503)
-			return
-		}
-		if info.Size != length {
-			respond(w, nil, inputClaimError())
-			return
-		}
-		if _, err := s.uploadInputClaim(r.Context(), ref, true); err != nil {
-			respond(w, nil, err)
-			return
-		}
-		if e := s.refreshUpload(hash); e != nil {
-			http.Error(w, "storage freshness unavailable", 503)
-			return
-		}
-		if e := s.recordUpload(hash, purpose, false, r.Context()); e != nil {
-			http.Error(w, "upload purpose persistence unavailable", 503)
-			return
-		}
-		w.Header().Set("Tus-Resumable", "1.0.0")
-		w.Header().Set("Location", "/api/files/uploads/"+hash)
-		w.WriteHeader(201)
-		return
-	}
-	// Disk work happens before queue acquisition. The queue admission checks
-	// current in-memory allocations and commits this reservation atomically.
-	view := s.snapshotCapacity(r.Context())
-	defer view.release()
-	unidentified, err := s.admitCreation(r.Context(), view, ref)
-	if err != nil {
-		if s.explainRefusal != nil {
-			err = s.explainRefusal(r.Context(), err)
-		}
-		respond(w, nil, err)
-		return
-	}
-	if _, e := os.Lstat(filepath.Join(s.root, "uploads", hash)); e == nil {
-		// No .info means no resumable upload authority; do not silently overwrite.
-		http.Error(w, "unindexed upload requires operator recovery", 409)
-		return
-	}
-	if uploadCancelled(w, r.Context()) {
-		return
-	}
-	if _, err := s.uploadInputClaim(r.Context(), ref, true); err != nil {
-		respond(w, nil, err)
-		return
-	}
-	// Keep immediate cancellation and the final queue-issued claim context.
-	r = r.WithContext(context.WithValue(r.Context(), uploadCreationContextKey{}, r.Context()))
-	s.handler.ServeHTTP(w, r)
-	if response.status == http.StatusCreated {
-		s.unidentifiedReserveAdmitted.Add(unidentified)
-	}
-	if err := s.refreshUpload(hash); err != nil {
-		log.Printf("upload freshness unavailable: %v", err)
-	}
+	return errors.Join(f.Sync(), f.Close())
 }
 
 func (s *FileStore) uploadInputClaim(ctx context.Context, ref FileRef, allocate bool) (context.Context, error) {
@@ -645,274 +273,6 @@ func (s *FileStore) uploadInputClaim(ctx context.Context, ref FileRef, allocate 
 	return s.inputClaim(ctx, ref, allocate)
 }
 
-// Successes stream unchanged, including ResponseController capabilities. Only
-// error bodies are held so both our refusals and tus's plain-text errors leave
-// through the same public JSON envelope. HEAD carries its code in a header.
-type uploadResponse struct {
-	http.ResponseWriter
-	bodyDone atomic.Bool
-	infoMu   sync.Mutex
-	status   int
-	body     bytes.Buffer
-}
-
-// The finalization operation and its heartbeat may both emit interim
-// responses. Final headers are only written after the operation has joined.
-func (w *uploadResponse) informational(headers ...string) {
-	w.infoMu.Lock()
-	defer w.infoMu.Unlock()
-	h := w.Header()
-	for i := 0; i < len(headers); i += 2 {
-		h.Set(headers[i], headers[i+1])
-	}
-	w.WriteHeader(http.StatusProcessing)
-	for i := 0; i < len(headers); i += 2 {
-		h.Del(headers[i])
-	}
-}
-
-// requestBodyEnd marks the end of the request body for uploadResponse.
-type requestBodyEnd struct {
-	io.ReadCloser
-	done *atomic.Bool
-}
-
-func (b requestBodyEnd) Read(p []byte) (int, error) {
-	n, err := b.ReadCloser.Read(p)
-	if err == io.EOF {
-		b.done.Store(true)
-	}
-	return n, err
-}
-
-// tusd re-arms its socket deadlines after every body read, including the
-// last, so they keep running through publication. Once the body has ended,
-// net/http's background read is the socket's only reader, and any read error
-// there cancels the connection's context: the publication still running
-// failed with 408 when the deadline passed, and every later request on that
-// keep-alive connection started already cancelled (#2156). The write
-// deadline would likewise drop the small final reply of a publication that
-// outlasts it. Only body transfer is timed; a closed client still cancels
-// through the background read's EOF.
-func (w *uploadResponse) SetReadDeadline(deadline time.Time) error {
-	if w.bodyDone.Load() {
-		deadline = time.Time{}
-	}
-	return http.NewResponseController(w.ResponseWriter).SetReadDeadline(deadline)
-}
-
-func (w *uploadResponse) SetWriteDeadline(deadline time.Time) error {
-	if w.bodyDone.Load() {
-		deadline = time.Time{}
-	}
-	return http.NewResponseController(w.ResponseWriter).SetWriteDeadline(deadline)
-}
-
-func (w *uploadResponse) Unwrap() http.ResponseWriter { return w.ResponseWriter }
-func (w *uploadResponse) WriteHeader(status int) {
-	if status < 200 {
-		w.ResponseWriter.WriteHeader(status)
-		return
-	}
-	if w.status != 0 {
-		return
-	}
-	w.status = status
-	if status < 400 {
-		w.ResponseWriter.WriteHeader(status)
-	}
-}
-func (w *uploadResponse) Write(p []byte) (int, error) {
-	if w.status == 0 {
-		w.WriteHeader(http.StatusOK)
-	}
-	if w.status >= 400 {
-		return w.body.Write(p)
-	}
-	return w.ResponseWriter.Write(p)
-}
-func (w *uploadResponse) finish() {
-	if w.status < 400 {
-		return
-	}
-	var envelope struct {
-		Code  string `json:"code"`
-		Error string `json:"error"`
-	}
-	body := w.body.Bytes()
-	if json.Unmarshal(body, &envelope) != nil || envelope.Code == "" || envelope.Error == "" {
-		// Never expose tus's internal errors (which may contain storage paths).
-		envelope.Code = "file_upload_failed"
-		envelope.Error = "file upload failed"
-		switch w.status {
-		case 400:
-			envelope.Code, envelope.Error = "file_upload_invalid", "invalid upload request"
-		case 404, 410:
-			envelope.Code, envelope.Error = "file_upload_not_found", "upload session not found; check the verified blob before resuming"
-		case 405, 501:
-			envelope.Code, envelope.Error = "file_upload_method_unsupported", "upload method is not supported"
-		case 408:
-			envelope.Code, envelope.Error = "file_upload_interrupted", "upload request interrupted"
-		case 409:
-			envelope.Code, envelope.Error = "file_upload_conflict", "upload conflicts with stored state"
-			if bytes.HasPrefix(body, []byte("ERR_MISMATCHED_OFFSET:")) {
-				envelope.Code, envelope.Error = "file_upload_offset_mismatch", "upload offset does not match accepted progress"
-			}
-		case 412:
-			envelope.Code, envelope.Error = "file_upload_version_unsupported", "missing or unsupported Tus-Resumable version"
-		case 413:
-			envelope.Code, envelope.Error = "file_upload_size_exceeded", "upload exceeds its declared size"
-		case 423:
-			envelope.Code, envelope.Error = "file_upload_locked", "upload session is locked"
-		case 500, 502, 503, 504:
-			envelope.Code, envelope.Error = "file_upload_unavailable", "upload storage unavailable"
-			if bytes.HasPrefix(body, []byte("ERR_UPLOAD_FINALIZATION_INTERRUPTED:")) {
-				envelope.Error = "upload publication interrupted; reconcile the accepted offset"
-			}
-		}
-		body, _ = json.Marshal(envelope)
-	}
-	w.Header().Del("Content-Length")
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("X-Myce-Error-Code", envelope.Code)
-	w.ResponseWriter.WriteHeader(w.status)
-	_, _ = w.ResponseWriter.Write(body)
-}
-func (s *FileStore) serveBlob(w http.ResponseWriter, r *http.Request, metadata bool) {
-	ownerUploadProbe := r.Method == http.MethodHead && requestScope(r.Context()) == nil
-	if r.Method == http.MethodHead && !ownerUploadProbe &&
-		(r.Header.Get("X-Myce-Input-Claim") != "" || r.Header.Get("X-Myce-File-Attempt") != "" || r.Header.Get("X-Myce-Upload-Purpose") != "") {
-		respond(w, nil, queueScopeForbidden())
-		return
-	}
-	if ownerUploadProbe && (r.Header.Get("X-Myce-Input-Claim") != "" || r.Header.Get("X-Myce-File-Attempt") != "") {
-		parsed, err := fileStoreSubmissionRequest(r)
-		if err != nil {
-			respond(w, nil, err)
-			return
-		}
-		r = parsed
-		if err := s.checkAttempt(r.Context()); err != nil {
-			respond(w, nil, err)
-			return
-		}
-		claimCtx, err := s.inputClaim(r.Context(), FileRef{SHA256: r.PathValue("hash"), SizeBytes: -1}, false)
-		if err != nil {
-			respond(w, nil, err)
-			return
-		}
-		r = r.WithContext(claimCtx)
-	}
-	if ownerUploadProbe {
-		// HEAD is upload deduplication authority. Fence verification and refresh
-		// together; GET needs only its open descriptor to survive collection.
-		s.lifecycle.RLock()
-		defer s.lifecycle.RUnlock()
-	}
-	hash := r.PathValue("hash")
-	if (FileRef{SHA256: hash}).validate() != nil {
-		http.Error(w, "invalid file", 400)
-		return
-	}
-	failure := func(operation string, err error) {
-		log.Printf("file read failed blob=%s operation=%s cause=%v", hash, operation, err)
-		w.Header().Set("X-Myce-Error-Code", "file_blob_unavailable")
-		w.Header().Set("X-Myce-Storage-Operation", operation)
-		w.Header().Set("X-Myce-Storage-Error", stagingErrorName(err))
-		respond(w, nil, &HTTPError{Status: 503, Code: "file_blob_unavailable", Message: "queue blob read failed: " + stagingErrorName(err)})
-	}
-	missing := func() {
-		if s.expired != nil && s.expired(hash, r.Context()) {
-			w.Header().Set("X-Myce-Error-Code", "result_expired")
-			respond(w, nil, resultExpired())
-		} else {
-			http.NotFound(w, r)
-		}
-	}
-	path := filepath.Join(s.root, "blobs", hash)
-	s.restoreMissing(hash)
-	if err := noModelSymlinks(path, false); err != nil {
-		if !errors.Is(err, os.ErrNotExist) {
-			failure("store_resolve", err)
-			return
-		}
-		missing()
-		return
-	}
-	f, err := os.Open(path)
-	if err != nil {
-		if !errors.Is(err, os.ErrNotExist) {
-			failure("store_open", err)
-			return
-		}
-		missing()
-		return
-	}
-	defer f.Close()
-	st, err := f.Stat()
-	if err != nil {
-		failure("store_stat", err)
-		return
-	}
-	if !st.Mode().IsRegular() {
-		failure("store_stat", errors.New("invalid cache entry"))
-		return
-	}
-	if metadata {
-		// This is only a size hint for the verification budget, never durability or
-		// identity authority. Callers must still verify with HEAD before eviction.
-		respond(w, FileRef{SHA256: hash, SizeBytes: st.Size()}, nil)
-		return
-	}
-	// Recheck disk bytes before serving: an ETag must never certify corrupt data.
-	h := sha256.New()
-	n, verifyErr := io.Copy(h, contextReader{r.Context(), f})
-	if verifyErr != nil || n != st.Size() || hex.EncodeToString(h.Sum(nil)) != hash {
-		if verifyErr == nil {
-			verifyErr = errors.New("stored file identity mismatch")
-		}
-		failure("store_verify", verifyErr)
-		return
-	}
-	if ownerUploadProbe {
-		if err := s.checkAttempt(r.Context()); err != nil {
-			respond(w, nil, err)
-			return
-		}
-		if r.Header.Get("X-Myce-Input-Claim") != "" {
-			if _, err := s.inputClaim(r.Context(), FileRef{SHA256: hash, SizeBytes: st.Size()}, true); err != nil {
-				respond(w, nil, err)
-				return
-			}
-		}
-		if err = s.refreshBlob(path); err != nil {
-			failure("store_refresh", err)
-			return
-		}
-	}
-	if err = s.syncDir(filepath.Join(s.root, "blobs")); err != nil {
-		failure("store_sync", err)
-		return
-	}
-	// An explicit import HEAD promotes an eligible input to an unmarked import.
-	// Ordinary HasFile/HEAD probes never change its purpose. This avoids POST's
-	// global upload-creation lock for duplicate checkpoints and other imports.
-	if ownerUploadProbe && r.Header.Get("X-Myce-Upload-Purpose") == fileImportUploadPurpose {
-		if err = s.recordUpload(hash, fileImportUploadPurpose, false, r.Context()); err != nil {
-			http.Error(w, "upload purpose persistence unavailable", 503)
-			return
-		}
-	}
-	if _, err = f.Seek(0, io.SeekStart); err != nil {
-		failure("store_seek", err)
-		return
-	}
-	w.Header().Set("ETag", `"`+hash+`"`)
-	if requestScope(r.Context()) == nil {
-		w.Header().Set("Cache-Control", "private, immutable")
-	}
-	http.ServeContent(w, r, hash, time.Time{}, f)
-}
 func (a API) registerFiles(mux *requestMux) {
 	mux.HandleFunc("GET /api/files/config", func(w http.ResponseWriter, r *http.Request) { respond(w, FileConfig{a.Queue.fileCheckpoints}, nil) })
 	if a.Queue.files == nil && a.Queue.sharedWriter == nil {
@@ -946,7 +306,7 @@ func (a API) registerFiles(mux *requestMux) {
 	mux.HandleFunc("/api/files/uploads/", func(w http.ResponseWriter, r *http.Request) {
 		started := a.Queue.clock.Now()
 		a.Queue.reportUploadQueueService(w, r)
-		a.Queue.files.serveUpload(w, r)
+		a.serveJobFilesUpload(w, r)
 		a.Queue.recordUploadService(r.Method, a.Queue.clock.Now().Sub(started))
 	})
 	mux.HandleScopedFunc("GET /api/files/blobs/{hash}", queueRead, func(w http.ResponseWriter, r *http.Request) {
@@ -954,10 +314,10 @@ func (a API) registerFiles(mux *requestMux) {
 			respond(w, nil, err)
 			return
 		}
-		a.Queue.files.serveBlob(w, r, false)
+		a.serveJobFilesBlob(w, r, r.PathValue("hash"))
 	})
 	mux.HandleFunc("GET /api/files/blobs/{hash}/metadata", func(w http.ResponseWriter, r *http.Request) {
-		a.Queue.files.serveBlob(w, r, true)
+		a.serveJobFilesBlob(w, r, r.PathValue("hash")+"/metadata")
 	})
 	mux.HandleFunc("POST /api/files/checkpoint", a.checkpointHandler)
 	mux.HandleFunc("POST /api/files/checkpoint/status", a.checkpointGenerationStatus)
@@ -1664,13 +1024,14 @@ func (c Client) uploadFileReader(ctx context.Context, f io.ReadSeeker, ref FileR
 	}
 }
 
-// Every retry rechecks publication and the server's accepted tus offset. Never
-// replay a PATCH whose acknowledgement was lost, even if socket writes succeeded.
-func (c Client) uploadFileAttempt(ctx context.Context, f io.ReadSeeker, ref FileRef, purpose string) (result error) {
-	source := &uploadSource{ctx: ctx, reader: f, digest: sha256.New(), expected: ref.SizeBytes}
-	var progress JobInputUploadProgress
+func (c Client) uploadFileAttempt(ctx context.Context, f io.ReadSeeker, ref FileRef, purpose string) error {
+	return c.sendFileAttempt(ctx, f, ref, purpose, false)
+}
+
+func (c Client) sendFileAttempt(ctx context.Context, f io.ReadSeeker, ref FileRef, purpose string, small bool) error {
+	var options jobfiles.UploadOption
 	if report, ok := ctx.Value(jobInputUploadProgressKey{}).(func(JobInputUploadProgress)); ok && report != nil {
-		defer func() { report(progress) }()
+		options.Progress = func(progress jobfiles.UploadProgress) { report(JobInputUploadProgress(progress)) }
 	}
 	if s, ok := ctx.Value(fileStoreSubmissionKey{}).(Spec); ok && ctx.Value(fileStoreAttemptKey{}) == nil {
 		var claim FileInputClaim
@@ -1680,228 +1041,30 @@ func (c Client) uploadFileAttempt(ctx context.Context, f io.ReadSeeker, ref File
 		}
 		ctx = context.WithValue(ctx, fileInputClaimKey{}, claim.ID)
 	}
-	headPurpose := purpose
-	if headPurpose == "" {
-		headPurpose = fileImportUploadPurpose
+	if purpose == "" {
+		options.ProbePurpose = fileImportUploadPurpose
 	}
-	hasFile := func() error {
-		err := c.hasFile(ctx, ref, headPurpose)
-		if err == nil {
-			progress.ConfirmedOffset = &ref.SizeBytes
-		}
-		return err
+	options.Stream = purpose == jobInputUploadPurpose && ctx.Value(fileStoreAttemptKey{}) == nil
+	if options.Stream && c.uploadTiming != nil {
+		options.BodyProgress = func() { c.uploadTiming.noteBodyRead(c.clock().Now()) }
 	}
-	defer func() {
-		if result == nil || missingUpload(result) || retryTransient(result) {
-			// Verify the bytes this attempt actually read, not a fresh read that
-			// could hide a changed PATCH after the source was restored in place.
-			if err := source.verify(ref); err != nil {
-				result = err
-				return
-			}
-		}
-		if !missingUpload(result) {
-			return
-		}
-		// A duplicate final PATCH or late HEAD may find that publication removed
-		// the session. Only the hash-verified blob proves completion.
-		if err := hasFile(); missingUpload(err) {
-			result = &uploadPendingError{result}
-		} else {
-			result = err
-		}
-	}()
-	if err := hasFile(); err == nil {
-		return nil
-	} else {
-		var he *HTTPError
-		if !errors.As(err, &he) || (he.Status != 404 && he.Status != 410) {
-			return err
-		}
+	options.Retryable = retryTransient
+	transfer := jobFilesTransfer(c)
+	transfer.CreateWithBody = small
+	err := transfer.Send(ctx, f, jobfiles.Ref(ref), purpose, options)
+	switch {
+	case err == nil:
+		c.publication.confirm(ref)
+	case errors.Is(err, jobfiles.ErrUploadMissing):
+		return &uploadPendingError{err}
 	}
-	headers := map[string]string{"Tus-Resumable": "1.0.0", "Upload-Length": strconv.FormatInt(ref.SizeBytes, 10), "Upload-Metadata": "sha256 " + base64.StdEncoding.EncodeToString([]byte(ref.SHA256))}
-	if purpose != "" {
-		headers["Upload-Metadata"] += ",purpose " + base64.StdEncoding.EncodeToString([]byte(purpose))
-	}
-	res, err := c.fileRequest(ctx, "POST", "/api/files/uploads/", nil, headers, ref.SizeBytes)
-	if err != nil {
-		return err
-	}
-	if err = fileResponse(res, 201, c.clock().Now()); err != nil {
-		return err
-	}
-	if err = hasFile(); err == nil {
-		return nil
-	} else {
-		var he *HTTPError
-		if !errors.As(err, &he) || (he.Status != 404 && he.Status != 410) {
-			return err
-		}
-	}
-	endpoint := "/api/files/uploads/" + ref.SHA256
-	offset, err := c.uploadOffset(ctx, endpoint, ref.SizeBytes)
-	if err != nil {
-		return err
-	}
-	confirmed := offset
-	progress.ConfirmedOffset = &confirmed
-	if err = source.start(offset); err != nil {
-		return err
-	}
-	streamInput := purpose == jobInputUploadPurpose && ctx.Value(fileStoreAttemptKey{}) == nil
-	for {
-		if err := c.ownerError(ctx); err != nil {
-			return err
-		}
-		n := min(int64(fileUploadChunkSize), ref.SizeBytes-offset)
-		if streamInput {
-			// tus resumes from the accepted byte offset even when a request is
-			// interrupted mid-body. Stream job inputs without a queue turn and
-			// filesystem sync every 4 MiB. Worker publications keep their
-			// existing request windows and measured progress cadence.
-			n = ref.SizeBytes - offset
-		}
-		// Close synchronizes with any late net/http body reader before a retry
-		// seeks the caller's handle. A failed response may race the writer goroutine.
-		body := &uploadBody{reader: io.LimitReader(source, n)}
-		if streamInput {
-			body.progress = func() { c.uploadTiming.noteBodyRead(c.clock().Now()) }
-		}
-		res, err = c.fileRequest(ctx, "PATCH", endpoint, body, map[string]string{"Tus-Resumable": "1.0.0", "Upload-Offset": strconv.FormatInt(offset, 10), "Content-Type": "application/offset+octet-stream"}, ref.SizeBytes)
-		body.Close()
-		if source.size > offset {
-			progress.ReadThrough = source.size
-		}
-		if err != nil {
-			return err
-		}
-		next, e := strconv.ParseInt(res.Header.Get("Upload-Offset"), 10, 64)
-		verifiedDigest := res.Header.Get(verifiedUploadHeader)
-		if err = fileResponse(res, 204, c.clock().Now()); err != nil {
-			return err
-		}
-		if e != nil || next != offset+n {
-			return errors.New("invalid upload acknowledgement")
-		}
-		offset = next
-		confirmed = next
-		if offset == ref.SizeBytes {
-			if streamInput && verifiedDigest == ref.SHA256 {
-				return nil // The final response already verified the stored bytes.
-			}
-			break
-		}
-	}
-
-	return hasFile()
-}
-
-// One attempt hashes its resumed prefix and the exact bytes read by HTTP. After
-// uploadBody.Close fences late transport reads, verify consumes any unread tail
-// (including unexpected growth). This is client I/O, never queue-mutex work.
-type uploadSource struct {
-	ctx      context.Context
-	reader   io.ReadSeeker
-	digest   hash.Hash
-	size     int64
-	expected int64
-	short    bool
-	started  bool
-}
-
-func (s *uploadSource) Read(p []byte) (int, error) {
-	n, err := io.ReadFull(contextReader{s.ctx, s.reader}, p)
-	_, _ = s.digest.Write(p[:n])
-	s.size += int64(n)
-	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-		s.short = s.short || s.size < s.expected
-		err = io.EOF
-	}
-	return n, err
-}
-
-func (s *uploadSource) start(offset int64) error {
-	if _, err := s.reader.Seek(0, io.SeekStart); err != nil {
-		return err
-	}
-	s.started = true
-	if _, err := io.CopyN(io.Discard, s, offset); err != nil {
-		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-			return errors.New("upload source size or SHA-256 mismatch")
-		}
-		return err
-	}
-	return nil
-}
-
-func (s *uploadSource) verify(ref FileRef) error {
-	if !s.started {
-		if err := s.start(0); err != nil {
-			return err
-		}
-	}
-	if _, err := io.Copy(io.Discard, s); err != nil {
-		return err
-	}
-	if s.short || s.size != ref.SizeBytes || hex.EncodeToString(s.digest.Sum(nil)) != ref.SHA256 {
-		return errors.New("upload source size or SHA-256 mismatch")
-	}
-	return nil
-}
-
-func missingUpload(err error) bool {
-	var failure *HTTPError
-	return errors.As(err, &failure) && (failure.Status == 404 || failure.Status == 410)
+	return err
 }
 
 // Scoped to upload reconciliation: missing sessions elsewhere remain permanent.
 type uploadPendingError struct{ error }
 
 func (e *uploadPendingError) Unwrap() error { return e.error }
-
-// net/http may close a request body asynchronously after RoundTrip returns.
-// Fence reads so the next attempt can safely seek the same open source handle.
-type uploadBody struct {
-	mu       sync.Mutex
-	reader   io.Reader
-	progress func()
-}
-
-func (b *uploadBody) Read(p []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.reader == nil {
-		return 0, io.EOF
-	}
-	n, err := b.reader.Read(p)
-	if n > 0 && b.progress != nil {
-		b.progress()
-	}
-	return n, err
-}
-func (b *uploadBody) Close() error {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	b.reader = nil
-	return nil
-}
-
-// tus HEAD is authoritative; local socket writes are not accepted progress.
-func (c Client) uploadOffset(ctx context.Context, endpoint string, size int64) (int64, error) {
-	res, err := c.fileRequest(ctx, "HEAD", endpoint, nil, map[string]string{"Tus-Resumable": "1.0.0"})
-	if err != nil {
-		return 0, err
-	}
-	offset, oe := strconv.ParseInt(res.Header.Get("Upload-Offset"), 10, 64)
-	length, le := strconv.ParseInt(res.Header.Get("Upload-Length"), 10, 64)
-	if err = fileResponse(res, 200, c.clock().Now()); err != nil {
-		return 0, err
-	}
-	if oe != nil || le != nil || length != size || offset < 0 || offset > size {
-		return 0, errors.New("invalid resumable upload offset/size")
-	}
-	return offset, nil
-}
 
 func (c Client) DownloadFile(ctx context.Context, ref FileRef, dest string) (stageErr error) {
 	return c.downloadFile(ctx, ref, dest, "/api/files/blobs/"+ref.SHA256)
@@ -1910,116 +1073,7 @@ func (c Client) DownloadFile(ctx context.Context, ref FileRef, dest string) (sta
 func (c Client) downloadFile(ctx context.Context, ref FileRef, dest, endpoint string) (stageErr error) {
 	traceSharedFile(ctx, ref)
 	defer func() { stageErr = tracedSharedError(ctx, stageErr) }()
-	traceSharedInput(ctx, "prepare", "cache")
-	if err := ref.validate(); err != nil {
-		return err
-	}
-	if err := os.MkdirAll(filepath.Dir(dest), 0700); err != nil {
-		return err
-	}
-	// EvalSymlinks preserves relative paths. Make the user-selected parent
-	// absolute first so logical cwd ancestors (e.g. macOS /tmp) resolve too.
-	// Keep the leaf unresolved: noModelSymlinks must still reject a link there.
-	dest, err := filepath.Abs(dest)
-	if err != nil {
-		return err
-	}
-	parent, err := filepath.EvalSymlinks(filepath.Dir(dest))
-	if err != nil {
-		return err
-	}
-	dest = filepath.Join(parent, filepath.Base(dest))
-	if err := noModelSymlinks(dest, true); err != nil {
-		return err
-	}
-	traceSharedInput(ctx, "open", "cache")
-	f, err := os.OpenFile(dest, os.O_CREATE|os.O_RDWR, 0600)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	traceSharedInput(ctx, "stat", "cache")
-	st, err := f.Stat()
-	if err != nil {
-		return err
-	}
-	offset := st.Size()
-	if offset > ref.SizeBytes {
-		return errors.New("file partial exceeds declared size")
-	}
-	if offset == ref.SizeBytes && ref.SizeBytes != 0 {
-		traceSharedInput(ctx, "verify", "cache")
-		return verifyFile(ctx, dest, ref)
-	}
-	headers := map[string]string{"If-Range": `"` + ref.SHA256 + `"`}
-	if offset > 0 {
-		headers["Range"] = fmt.Sprintf("bytes=%d-", offset)
-	}
-	traceSharedInput(ctx, "headers", "store")
-	headersDone := stagingMeasure(ctx, stageBlobHeaders)
-	res, err := c.fileRequest(ctx, "GET", endpoint, nil, headers, ref.SizeBytes)
-	headerErr := err
-	if headerErr == nil && res.StatusCode != 200 && res.StatusCode != 206 {
-		headerErr = &HTTPError{Status: res.StatusCode}
-	}
-	headersDone(headerErr)
-	if err != nil {
-		return err
-	}
-	defer res.Body.Close()
-	if res.StatusCode != 200 && res.StatusCode != 206 {
-		return fileTransferError(res, "download failed", c.clock().Now())
-	}
-	if res.Header.Get("ETag") != `"`+ref.SHA256+`"` {
-		return errors.New("download identity mismatch")
-	}
-	if res.StatusCode == 200 {
-		if err = f.Truncate(0); err != nil {
-			return err
-		}
-		offset = 0
-	} else if res.StatusCode == 206 && offset > 0 {
-		expected := fmt.Sprintf("bytes %d-%d/%d", offset, ref.SizeBytes-1, ref.SizeBytes)
-		if res.Header.Get("Content-Range") != expected {
-			return errors.New("invalid download range")
-		}
-	} else {
-		return &HTTPError{Status: res.StatusCode, Message: "download failed"}
-	}
-	if res.ContentLength != ref.SizeBytes-offset {
-		return errors.New("download size mismatch")
-	}
-	if _, err = f.Seek(offset, io.SeekStart); err != nil {
-		return err
-	}
-	var output io.Writer = f
-	var input io.Reader = res.Body
-	if t, ok := ctx.Value(sharedInputTraceKey{}).(*sharedInputTrace); ok {
-		t.mu.Lock()
-		t.detail.BytesCopied = offset
-		t.mu.Unlock()
-		output, input = sharedInputWriter{ctx, f}, sharedInputReader{ctx, res.Body, "store"}
-	}
-	downloadDone := stagingMeasure(ctx, stageDownload)
-	n, copyErr := io.Copy(fileDownloadWriter{output}, io.LimitReader(contextReader{ctx, input}, ref.SizeBytes-offset+1))
-	downloadDone(copyErr)
-	copyErr = tracedSharedCopyError(ctx, copyErr)
-	traceSharedInput(ctx, "sync", "cache")
-	err = copyErr
-	syncDone := stagingMeasure(ctx, stageCachePublish)
-	syncErr := syncSharedInput(ctx, f.Sync)
-	syncDone(syncErr)
-	if syncErr != nil {
-		err = fmt.Errorf("%w: %w", errFileTransferLocal, tracedSharedError(ctx, syncErr))
-	}
-	if err != nil {
-		return err
-	}
-	if n != ref.SizeBytes-offset {
-		return errors.New("download interrupted or oversized")
-	}
-	traceSharedInput(ctx, "verify", "cache")
-	return verifyFile(ctx, dest, ref)
+	return jobFilesTransfer(c, ctx).Download(ctx, jobfiles.Ref(ref), dest, endpoint)
 }
 
 type fileDownloadWriter struct{ io.Writer }

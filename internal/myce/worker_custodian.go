@@ -272,7 +272,8 @@ func (w Worker) startCustodian(ctx context.Context, s *workerStore, j Job) (*pro
 	state := s.state
 	state.Job, state.Custodian = &j, ""
 	r := custodianRequest{Protocol: custodianProtocol, ID: id, Machine: w.Machine, State: state, CompactNativeLaunch: w.compactNativeLaunch}
-	r.MemoryStop = w.supportsMemoryStops() && len(memoryStopProbes) > 0
+	r.MemoryStop = w.supportsMemoryStops() &&
+		(len(memoryStopProbes) > 0 || j.Spec.Needs.cpuOnly() && pooledMemory(&j) && memoryPools(&j).MeasuredRAM)
 	if w.memoryCeilings != nil {
 		r.AccountingRoots = []string{w.memoryCeilings.root}
 	}
@@ -700,7 +701,6 @@ func (w Worker) runCustodian(stop context.Context, probeDescendants func() (func
 		timing.advance(entered)
 		timing.value.CurrentPhase = launchCustodianInit
 	}
-	w.checkpointExpiry = newWorkerCheckpointExpiry()
 	w.checkNativeSeqpacketStartup()
 	if w.memoryCeilings != nil {
 		w.memoryCeilings.accountingRoots = append(append([]string{}, req.AccountingRoots...), filepath.Dir(w.memoryCeilings.root))

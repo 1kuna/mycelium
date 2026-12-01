@@ -19,6 +19,9 @@ import (
 
 func TestProductionStartDeadlineQualifiedRouteDiagnostic(t *testing.T) {
 	q, clock, m, s := observationFixture(t)
+	for i := range q.lossTimeouts {
+		q.lossTimeouts[i] = ProductionStartTimeout + time.Second
+	}
 	decoy := cpuMachine("a-incompatible", "a-incompatible", "cpu", 8, 32)
 	decoy.CapabilityProfile.OS = "darwin"
 	check(t, q, decoy, nil)
@@ -45,7 +48,7 @@ func TestProductionStartDeadlineQualifiedRouteDiagnostic(t *testing.T) {
 		t.Fatal(err)
 	}
 	failed := job(t, q, j.ID)
-	want := m.ID + ": RAM needs 0.100 GiB, available 0.050 GiB"
+	want := m.ID + ": RAM: 0.10 GiB needed, 0.05 GiB available"
 	if failed.State != "failed" || failed.Attempt != 0 || !strings.Contains(failed.Reason, want) || strings.Contains(failed.Reason, decoy.ID) {
 		t.Errorf("wrong startup diagnostic: %+v", failed)
 	}
@@ -85,7 +88,7 @@ func TestProductionStartDeadlineBlockers(t *testing.T) {
 				check(t, q, m, experiment)
 			}
 			waiting := job(t, q, j.ID)
-			want := "waiting for GPU batch slot held by " + experiment.ID
+			want := "memory pool custody held by job " + experiment.ID
 			if blocker == "disabled" {
 				want = "host b70 disabled by operator"
 			}
@@ -112,7 +115,7 @@ func TestProductionStartDeadlineBlockers(t *testing.T) {
 	}
 }
 
-func TestCheckinDefersStartupReasonsButEnforcesDeadline(t *testing.T) {
+func TestStatusProjectsStartupReasonAndCheckinEnforcesDeadline(t *testing.T) {
 	q, clock := fixture(t)
 	m := machine("worker", "cpu")
 	check(t, q, m, nil)
@@ -121,30 +124,18 @@ func TestCheckinDefersStartupReasonsButEnforcesDeadline(t *testing.T) {
 	deadline := clock.Now().Add(10 * time.Second)
 	s.StartBy = &deadline
 	j := submit(t, q, s)
-	if err := q.Tick(); err != nil {
-		t.Fatal(err)
-	}
 	stored := func() Job {
 		q.mu.RLock()
 		defer q.mu.RUnlock()
 		return *q.s.Jobs[j.ID]
 	}
-	if reason := stored().Reason; !strings.Contains(reason, "10s left to start") {
-		t.Fatalf("initial compact reason %q", reason)
-	}
 	clock.Advance(time.Second)
 	check(t, q, m, nil)
-	if reason := stored().Reason; !strings.Contains(reason, "10s left to start") {
-		t.Fatalf("check-in rebuilt compact startup advice: %q", reason)
-	}
 	if detail, err := q.jobSnapshot(j.ID); err != nil || !strings.Contains(detail.Reason, "9s left to start") {
 		t.Fatalf("detailed status did not project the current startup budget: %+v %v", detail, err)
 	}
-	if err := q.Tick(); err != nil {
-		t.Fatal(err)
-	}
-	if reason := stored().Reason; !strings.Contains(reason, "9s left to start") {
-		t.Fatalf("tick did not refresh compact startup advice: %q", reason)
+	if compact, err := q.cachedCompactStatusJSON(t.Context()); err != nil || !strings.Contains(compact, "9s left to start") {
+		t.Fatalf("compact status did not show the current startup budget: %v", err)
 	}
 	clock.Advance(9 * time.Second)
 	check(t, q, m, nil)

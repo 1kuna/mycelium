@@ -430,13 +430,12 @@ func TestSharedQueueMemberJoinsFromSnapshot(t *testing.T) {
 		t.Fatalf("oldest retained change %d, %v", stored, err)
 	}
 	two := startProofMember(t, dir, "two", "127.0.0.1:0", pg.dsn)
-	proofEventually(t, "joining member rebuilds past the floor", func() bool {
+	proofEventually(t, "joining member reports a snapshot rebuild past the floor", func() bool {
 		sequence, j := proofReplica(t, two, seed.ID)
-		return sequence >= floor && j != nil && j.State == "queued"
+		log, _ := os.ReadFile(two.log)
+		return sequence >= floor && j != nil && j.State == "queued" &&
+			strings.Contains(string(log), "event=shared_queue_replica_rebuilt from=0")
 	})
-	if log, _ := os.ReadFile(two.log); !strings.Contains(string(log), "event=shared_queue_replica_rebuilt from=0") {
-		t.Fatalf("joining member did not rebuild from the snapshot:\n%s", log)
-	}
 	one.stop(t, syscall.SIGKILL)
 	proofLeader(t, a, two, first.number)
 	j, err := two.client.GetJob(t.Context(), seed.ID)

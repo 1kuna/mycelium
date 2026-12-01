@@ -79,16 +79,18 @@ func (s shadowMemoryReading) fresh(at time.Time, period time.Duration) bool {
 }
 
 type shadowAttemptReading struct {
-	RAM  shadowMemoryReading `json:"ram"`
-	Card shadowMemoryReading `json:"card"`
+	RAM   shadowMemoryReading            `json:"ram"`
+	Card  shadowMemoryReading            `json:"card"`
+	Cards map[string]shadowMemoryReading `json:"cards,omitempty"`
 }
 
 type MemoryShadowReport struct {
 	Pools         []MemoryShadowPool `json:"pools"`
 	FastestGrowth map[string]float64 `json:"fastest_growth_gb_per_second,omitempty"`
 	stopForecast  bool
-	sampledAt     time.Time     // Worker clock, omitted from the version 1 body.
+	sampledAt     time.Time     // Local clock, translated on receipt.
 	sampleAge     time.Duration // Age when sent, translated by the receiver.
+	freshFor      time.Duration // Queue's admitted age for this worker sample.
 	// The worker's reaction horizon uses the queue's existing stop grace.
 	ReactionSeconds float64 `json:"reaction_seconds"`
 }
@@ -166,16 +168,20 @@ func (p *MemoryShadowPool) sum() {
 		p.CommitmentGB += commitment
 	}
 	if complete {
-		s := *p.FreeGB - p.HeldGB
-		if p.Name == "ram" {
-			s = min(s, p.CapacityGB-p.CommitmentGB)
-		}
-		reach := s + p.CommitmentGB
-		p.SlackGB, p.ReachGB = &s, &reach
+		p.setSlack()
 	}
 }
 
-func (p *MemoryShadowPool) forecast(previous *MemoryShadowPool, elapsed, reaction float64) {
+func (p *MemoryShadowPool) setSlack() {
+	s := *p.FreeGB - p.HeldGB
+	if p.Name == "ram" {
+		s = min(s, p.CapacityGB-p.CommitmentGB)
+	}
+	reach := s + p.CommitmentGB
+	p.SlackGB, p.ReachGB = &s, &reach
+}
+
+func (p *MemoryShadowPool) forecast(previous *MemoryShadowPool, elapsed, reaction float64, forecastOwners bool) {
 	if p.SlackGB == nil || previous == nil || previous.SlackGB == nil || elapsed <= 0 {
 		return
 	}
@@ -187,7 +193,7 @@ func (p *MemoryShadowPool) forecast(previous *MemoryShadowPool, elapsed, reactio
 	loss := 0.0
 	for i, a := range p.Attempts {
 		b := previous.Attempts[i]
-		if a.ID != b.ID || a.Attempt != b.Attempt {
+		if a.ID != b.ID || a.Attempt != b.Attempt || a.FootprintGB == nil || b.FootprintGB == nil || a.HoldGB == nil {
 			return
 		}
 		growth := a.Growth * reaction
@@ -197,7 +203,7 @@ func (p *MemoryShadowPool) forecast(previous *MemoryShadowPool, elapsed, reactio
 		loss += growth
 	}
 	var ownersLoss float64
-	if p.Name == "ram" {
+	if p.Name == "ram" && forecastOwners {
 		ownersLoss = max(0, p.OwnersGB-previous.OwnersGB) / elapsed * reaction
 		p.OwnersForecastGB = p.OwnersGB + ownersLoss
 	}

@@ -35,7 +35,6 @@ func TestQueueLogsReadDoesNotOccupyWriter(t *testing.T) {
 		t.Fatal(err)
 	}
 	seedQueueLogPage(t, q, job.ID)
-	admissionWaitBenchmarkSettle(q)
 
 	// Occupy both handles. Logs must wait on the read-only handle with the
 	// queue mutex and writer turn available to control work.
@@ -107,7 +106,6 @@ func BenchmarkQueueLogReadPage(b *testing.B) {
 		b.Fatal(err)
 	}
 	seedQueueLogPage(b, q, job.ID)
-	admissionWaitBenchmarkSettle(q)
 	var lock time.Duration
 	b.ReportAllocs()
 	b.ResetTimer()

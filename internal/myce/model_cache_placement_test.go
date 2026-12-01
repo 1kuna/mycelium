@@ -261,8 +261,8 @@ func TestOversizedMasterNeverExceedsCopyReservation(t *testing.T) {
 	if _, e := c.Prepare(context.Background(), m); e == nil {
 		t.Fatal("oversize accepted")
 	}
-	trash, _ := filepath.Glob(filepath.Join(c.NASRoot, ".Trash", "myce-model-cache", "*"))
-	for _, path := range trash {
+	partials, _ := filepath.Glob(filepath.Join(c.Root, "*.partial"))
+	for _, path := range partials {
 		st, e := os.Stat(path)
 		if e != nil || st.Size() > m.SizeBytes {
 			t.Fatal("copy wrote beyond reservation", e)

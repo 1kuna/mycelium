@@ -72,7 +72,7 @@ func (q *Queue) sharedInputBlobRecoverable(ctx context.Context, ref FileRef) boo
 	}
 	var flags fileReferenceFlags
 	view.visitDurableFileReferences(true, nil, func(file FileRef, state fileReferenceFlags, owner FileKeepingReference) {
-		if file.SHA256 == ref.SHA256 && owner.Kind != "worker_local_custody" {
+		if file.SHA256 == ref.SHA256 {
 			flags |= state
 		}
 	})

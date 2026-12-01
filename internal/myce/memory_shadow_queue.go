@@ -51,6 +51,11 @@ func (q *Queue) shadowObservation(m *Machine, at time.Time) shadowObservation {
 	if o.report == nil {
 		return o
 	}
+	if measuredLinuxRAM(m) {
+		report := *o.report
+		report.Pools = slices.DeleteFunc(slices.Clone(report.Pools), func(p MemoryShadowPool) bool { return p.Name == "ram" })
+		o.report = &report
+	}
 	o.candidates = map[Execution]shadowCandidate{}
 	for _, pool := range o.report.Pools {
 		for _, a := range pool.Attempts {
@@ -368,8 +373,10 @@ func (q *Queue) observeCurrentMemoryStops(week *MemoryShadowWeek) {
 					break
 				}
 			}
-			if _, burn := attemptBurn(j, a, resources); burn != nil {
-				week.CurrentAttemptHours += *burn / 3600
+			if t := a.LaunchTimings; t != nil && t.CommandStartAt != nil {
+				week.CurrentAttemptHours += max(0, a.EndedAt.Sub(*t.CommandStartAt).Hours())
+			} else if resources != nil {
+				week.CurrentAttemptHours += max(0, resources.ElapsedSeconds) / 3600
 			}
 		}
 	}

@@ -382,7 +382,7 @@ func retiredPredictionAlert(metric string) bool {
 func (q *Queue) detectHealth() {
 	defer q.bodyPhaseFinish("health", q.bodyPhaseStart())
 	for key := range q.s.Health.Conditions {
-		if strings.HasPrefix(key, "efficiency/") && retiredPredictionAlert(key[strings.LastIndex(key, "/")+1:]) {
+		if strings.HasPrefix(key, "efficiency/") {
 			delete(q.s.Health.Conditions, key)
 		}
 	}
@@ -438,14 +438,14 @@ func (q *Queue) detectHealth() {
 		}
 	}
 	q.detectIncidentHealth()
-	q.detectRemainingHealth()
+	q.detectAttemptEndingHealth()
 }
-func (q *Queue) alertAttemptLoss(j *Job, outcome AttemptOutcome, quiet bool) {
-	if j.Attempt == 0 || cancelled(j) || plannedStop(j) || historyPlannedStop(j) || j.Spec.Priority != "production" || outcome.PoliteStop || outcome.OperatorStop || outcome.PriorityStop != nil {
+func (q *Queue) alertAttemptLoss(j *Job, outcome AttemptOutcome) {
+	if j.Spec.Priority != "production" || ignoredAttemptHealth(j, outcome) {
 		return
 	}
 	timeout := func(c *RuntimeCause) bool { return c != nil && c.Class == "timeout" }
-	if !quiet && !workerLossReason(j.Reason) && !timeout(outcome.ExecutionCause) && !timeout(outcome.CleanupCause) {
+	if !outcome.lossAlert && !timeout(outcome.ExecutionCause) && !timeout(outcome.CleanupCause) {
 		return
 	}
 	if outcome.Attempt <= j.LastHealthAlertAttempt {

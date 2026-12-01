@@ -2,8 +2,9 @@ package myce
 
 import (
 	"fmt"
-	"sort"
 	"time"
+
+	"mycelium/internal/planner"
 )
 
 func slotReservesMemory(s *ModelSlot) bool { return s.State != "failed" }
@@ -73,15 +74,6 @@ func (q *Queue) applyEngineReport(key string, s *ModelSlot, r ModelReport) {
 			peaks.Request = newestModelMemoryRequest(s.MemoryPeaks.Request, peaks.Request)
 		}
 		s.MemoryPeaks = &peaks
-	}
-	s.Custody = nil
-	if validModelCustody(r.Custody) && validModelBridgeURL(r.URL) {
-		v := *r.Custody
-		v.WorkerPID = 0
-		if m := q.s.Machines[s.Machine]; m != nil && m.Fleet != nil {
-			v.WorkerPID = m.Fleet.PID
-		}
-		s.Custody, s.URL = &v, r.URL
 	}
 	q.expireEngineLoad(s)
 	if s.LoadTimedOut && r.State == "unloaded" {
@@ -161,7 +153,7 @@ func (q *Queue) engineDemand(s *ModelSlot, m *Machine) *ModelCall {
 		if c.Exclude == m.ID && c.ExcludeAttempt == "" {
 			continue
 		}
-		if best == nil || q.before(callJob(c), callJob(best), m) {
+		if best == nil || q.plannerPrecedes(callJob(c), callJob(best), m) {
 			best = c
 		}
 	}
@@ -191,7 +183,7 @@ func (q *Queue) maintainEngineRetry(key string, s *ModelSlot, m *Machine) {
 }
 
 func (q *Queue) beginEngineAttempt(s *ModelSlot, priority string) {
-	s.Custody, s.URL, s.MemoryPeaks = nil, "", nil
+	s.MemoryPeaks = nil
 	s.State = "loading"
 	s.LoadTimedOut = false
 	s.RuntimeFailed = false
@@ -210,37 +202,20 @@ func (q *Queue) beginEngineAttempt(s *ModelSlot, priority string) {
 	s.HealthySince = nil
 }
 
-func (q *Queue) engineWaitReason(c *ModelCall) string {
-	if c.Machine != "" {
-		return ""
+func engineSlotWait(s *ModelSlot) planner.Reason {
+	wait := planner.Reason{Kind: planner.Preparing, Code: "model_engine", Machine: s.Machine}
+	switch {
+	case s.State == "unload_failed":
+		wait.Kind, wait.Detail = planner.NeedsOwner, "engine cleanup failed on "+s.Machine+"; memory remains reserved"
+	case s.State == "failed" && s.RetryAt != nil:
+		wait.Until = *s.RetryAt
+		wait.Detail = fmt.Sprintf("engine restarting on %s, retry at %s", s.Machine, s.RetryAt.UTC().Format(time.RFC3339Nano))
+	case s.State == "loading" && s.CrashCount > 0:
+		wait.Detail = "engine restarting on " + s.Machine + "; loading"
+	case s.State == "loading":
+		wait.Detail = "loading the model on " + s.Machine
+	default:
+		wait.Detail = "waiting for the engine on " + s.Machine + " to release custody"
 	}
-	keys := make([]string, 0, len(q.s.ModelSlots))
-	for key := range q.s.ModelSlots {
-		keys = append(keys, key)
-	}
-	sort.Strings(keys)
-	for _, key := range keys {
-		s := q.s.ModelSlots[key]
-		m := q.s.Machines[s.Machine]
-		model, _ := q.model(c.Model)
-		if s.Model != c.Model || m == nil || m.Gone || m.Leaving || !q.callPlacementAllowed(c, m) || !q.modelFitsMachine(model, m) {
-			continue
-		}
-		if s.State == "unload_failed" {
-			return "engine cleanup failed on " + m.ID + "; memory remains reserved"
-		}
-		if s.CrashCount > 0 && (s.State == "failed" || s.State == "loading" || s.State == "unloading") {
-			if s.State == "unloading" {
-				return "engine stopped on " + m.ID + "; cleanup pending"
-			}
-			if s.RetryAt != nil && s.State == "failed" {
-				return fmt.Sprintf("engine restarting on %s, retry at %s", m.ID, s.RetryAt.UTC().Format(time.RFC3339Nano))
-			}
-			return "engine restarting on " + m.ID + "; loading"
-		}
-	}
-	if c.Exclude != "" {
-		return "waiting for another engine attempt; failed attempt excluded on " + c.Exclude
-	}
-	return ""
+	return wait
 }

@@ -114,33 +114,13 @@ func sharedEnvironmentRecipeFits(r EnvironmentRecipe) bool {
 		r.LockFile != "" && (r.Backend == "pixi" || r.Backend == "uv" || r.Backend == "")
 }
 
-// Use live pressure and retry evidence rather than the permanent-capacity
-// projection, which intentionally clears temporary pressure.
-func (q *Queue) sharedHostWaitReason(j *Job, target *Machine) string {
-	m := q.s.Machines[target.ID]
-	if why := q.sharedHostAdmissionRefusal(j, m); why != "" {
-		return why
-	}
-	if !environmentReady(j, target) {
-		if why := q.diskHeadroomReason(j, m); why != "" {
-			return why
-		}
-		if q.environmentFailureBlocked(j, target) {
-			if report := q.environmentHold(j, target); report != nil {
-				return report.Detail
-			}
-		}
-	}
-	return ""
-}
-
 // Hold the existing host CPU allowance exclusively while building. The build
 // and payload use separate turns, so their RAM charges cannot overlap.
-func (q *Queue) sharedHostEnvironmentPlan(m *Machine) []EnvironmentRecipe {
+func (q *Queue) sharedHostEnvironmentRoute(m *Machine) environmentOffer {
 	if m.GPU != "cpu" || m.SharedHost == nil || m.SharedHostReason != "" ||
 		!q.hostLaunchAllowed(m, m.Session) || !m.EnvironmentBuilder || q.preparationStopping(m) ||
 		q.hostPressureReason(m) != "" || q.sharedOwnerPressure(m) != "" {
-		return nil
+		return environmentOffer{}
 	}
 	for _, p := range q.s.PreparationPlans {
 		if owner := q.s.Machines[p.Machine]; !p.Started || owner == nil || hostID(owner) != hostID(m) {
@@ -149,22 +129,22 @@ func (q *Queue) sharedHostEnvironmentPlan(m *Machine) []EnvironmentRecipe {
 		if p.Machine == m.ID && p.Session == m.Session && p.Kind == "environment" && p.PreparationMemoryGB > 0 {
 			if r := q.sharedHostPreparationRecipe(m, p); r.Key != "" {
 				r.Launch = &p
-				return []EnvironmentRecipe{r}
+				return environmentOffer{target: m, demand: q.s.Jobs[p.Demand], recipe: r}
 			}
 		}
-		return nil
+		return environmentOffer{}
 	}
 	if m.EffectiveCPUCores <= 0 || !cpuAllocationFits(m, m.EffectiveCPUCores) || m.FreeHostMemoryGB <= 0 {
-		return nil
+		return environmentOffer{}
 	}
 	scan := q.placementScan()
-	j := q.candidate(m, nil, scan)
+	j := q.plannerTurn(m, scan, nil)
 	if j == nil || environmentReady(j, m) {
-		return nil
+		return environmentOffer{}
 	}
 	r := sharedHostEnvironmentRecipe(j, m)
 	if r.Key == "" {
-		return nil
+		return environmentOffer{}
 	}
 	for _, other := range scan.machines {
 		if other.SharedHost != nil || q.s.HostMaintenance[hostID(other)].LastResort ||
@@ -172,16 +152,11 @@ func (q *Queue) sharedHostEnvironmentPlan(m *Machine) []EnvironmentRecipe {
 			(!environmentReady(j, other) && !q.preparationAvailable(other, false)) {
 			continue
 		}
-		if winner := q.candidate(other, nil, scan); winner != nil && winner.ID == j.ID {
-			return nil
+		if winner := q.plannerTurn(other, scan, nil); winner != nil && winner.ID == j.ID {
+			return environmentOffer{}
 		}
 	}
-	launch := q.issuePreparationFor(m, "environment", r.Key, j)
-	launch.CPUCores = m.EffectiveCPUCores
-	launch.PreparationMemoryGB = m.FreeHostMemoryGB
-	q.s.PreparationPlans[launch.Attempt] = launch
-	r.Launch = &launch
-	return []EnvironmentRecipe{r}
+	return environmentOffer{target: m, demand: j, recipe: r, exclusiveCPU: true}
 }
 
 func (q *Queue) sharedHostPreparationRecipe(m *Machine, p HostLaunch) EnvironmentRecipe {

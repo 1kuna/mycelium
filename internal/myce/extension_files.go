@@ -36,49 +36,6 @@ func confinedPath(root, relative string) (string, error) {
 	}
 	return p, nil
 }
-func copyJobFile(src, dst string) error { return copyJobFileContext(context.Background(), src, dst) }
-func copyJobFileContext(ctx context.Context, src, dst string) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if err := os.MkdirAll(filepath.Dir(dst), 0700); err != nil {
-		return err
-	}
-	return copyJobFileContentsContext(ctx, src, dst)
-}
-
-// The caller creates the destination parent before starting independent copies.
-func copyJobFileContents(src, dst string) error {
-	return copyJobFileContentsContext(context.Background(), src, dst)
-}
-func copyJobFileContentsContext(ctx context.Context, src, dst string) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	f, err := os.OpenFile(src, os.O_RDONLY|syscall.O_NONBLOCK, 0)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	info, err := f.Stat()
-	if err != nil {
-		return err
-	}
-	if !info.Mode().IsRegular() {
-		return errors.New("job input/output must be a regular file")
-	}
-	out, err := os.OpenFile(dst, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
-	if err != nil {
-		return err
-	}
-	copied, copyErr := io.Copy(out, contextReader{ctx, f})
-	if copyErr == nil && copied < info.Size() {
-		copyErr = &os.PathError{Op: "read", Path: src, Err: io.ErrUnexpectedEOF}
-		observeStorageContext(ctx, copyErr)
-	}
-	syncErr := out.Sync()
-	return errors.Join(copyErr, syncErr, out.Close())
-}
 func (w Worker) prepareExtensionFilesContext(ctx context.Context, j *Job, stateDir string) (stageErr error) {
 	ctx = w.storageIOContext(ctx)
 	defer func() { observeStorageContext(ctx, stageErr) }()
@@ -257,7 +214,7 @@ func (j Job) publishesNASOutputs() bool {
 	return !j.storedFileResults() && (j.Spec.extensionJob() || j.Spec.After != nil) && len(j.Spec.Outputs) > 0
 }
 
-func (w Worker) publishExtensionFiles(j Job, attemptWork string) (err error) {
+func (w Worker) publishExtensionFiles(j Job, attemptWork, stateDir string) (err error) {
 	step := "output_check"
 	defer func() { err = finalizationErrorFor(step, "", err) }()
 	if check := j.Spec.ExtensionCheck; check != nil && j.Spec.Run.Env["MYCE_CHECK_OUTPUT"] != "" {
@@ -290,90 +247,7 @@ func (w Worker) publishExtensionFiles(j Job, attemptWork string) (err error) {
 	if w.JobFileRoot == "" {
 		return errors.New("job files require a root and clean relative names")
 	}
-	root, err := filepath.EvalSymlinks(w.JobFileRoot)
-	if err != nil {
-		return err
-	}
-	root, err = filepath.Abs(root)
-	if err != nil {
-		return err
-	}
-	return publishJobOutputs(j, root)
-}
-
-func publishJobOutputs(j Job, root string) error {
-	return publishDirectoryJobOutputs(j, root, func(from, to string) error {
-		return renameStoragePath(context.Background(), from, to)
-	}, copyJobFileContents)
-}
-
-// Publish each prefix as one complete attempt directory on local and shared
-// filesystems, including SMB (which may not support hard links). Rename refuses
-// an existing nonempty directory, so no existing result can be overwritten. Replacing an
-// empty directory publishes new results without exposing a partial file.
-func publishDirectoryJobOutputs(j Job, root string, renameDirectory, copyFile func(string, string) error) error {
-	groups := map[string]map[string]string{}
-	for name, prefix := range j.Spec.Outputs {
-		if groups[prefix] == nil {
-			groups[prefix] = map[string]string{}
-		}
-		groups[prefix][name] = name
-	}
-	for prefix, names := range groups {
-		dest := filepath.Join(root, prefix, j.ID, strconv.Itoa(j.Attempt))
-		// Apply the same ancestry confinement as file publication, including the
-		// destination attempt directory; never follow a pre-existing symlink.
-		for p := dest; p != root; p = filepath.Dir(p) {
-			rel, err := filepath.Rel(root, p)
-			if err != nil || !filepath.IsLocal(rel) {
-				return errors.New("output escapes root")
-			}
-			if info, e := os.Lstat(p); e == nil && !info.IsDir() {
-				return errors.New("output parent is not a directory")
-			} else if e != nil && !os.IsNotExist(e) {
-				return e
-			}
-		}
-		parent := filepath.Dir(dest)
-		if err := os.MkdirAll(parent, 0700); err != nil {
-			return err
-		}
-		staged, err := os.MkdirTemp(parent, ".output-")
-		if err != nil {
-			return err
-		}
-		// MkdirTemp already created the flat-output parent. Create each nested
-		// parent once, rather than rechecking it over shared storage per file.
-		parents := map[string]bool{".": true}
-		for name := range names {
-			parent := filepath.Dir(name)
-			if !parents[parent] {
-				if err = os.MkdirAll(filepath.Join(staged, parent), 0700); err != nil {
-					break
-				}
-				parents[parent] = true
-			}
-		}
-		if err == nil {
-			err = stageJobFiles(names, func(name, source string) error {
-				path, err := confinedPath(j.Spec.Run.Workdir, source)
-				if err != nil {
-					return finalizationErrorFor("output_path", name, err)
-				}
-				return finalizationErrorFor("output_publication", name, copyFile(path, filepath.Join(staged, name)))
-			})
-		}
-		if err == nil {
-			err = renameDirectory(staged, dest)
-		}
-		_ = RemoveOwnedTree(staged)
-		if err != nil {
-			cause := runtimeDiagnostic(finalizationErrorFor("output_publication", "", err))
-			cause.Finalization.Destination = prefix
-			return &runtimeError{diagnostic: *cause, cause: err}
-		}
-	}
-	return nil
+	return w.publishJobFileExtension(context.Background(), j, stateDir)
 }
 
 func validateExtensionJob(s Spec) error {

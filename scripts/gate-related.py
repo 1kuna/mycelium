@@ -28,8 +28,10 @@ SUPPLEMENTAL_CONSUMERS['internal/myce/memory_stop_worker.go'] = ('memory_stop_te
 
 SUPPLEMENTAL_CONSUMERS['internal/myce/memory_learning.go'] = ('storage_envelope_test.go',)
 
+SUPPLEMENTAL_CONSUMERS['internal/myce/checkpoint_store_read.go'] = ('checkpoint_files_test.go',)
+
 # Compatibility guidance is exercised through the existing shared hold fixtures.
-SUPPLEMENTAL_CONSUMERS['internal/myce/compatibility_hold.go'] = ('job_hold_test.go',)
+SUPPLEMENTAL_CONSUMERS['internal/myce/compatibility_hold.go'] = ('resolve_compatibility_test.go',)
 SUPPLEMENTAL_CONSUMERS['internal/myce/host_obligations.go'] = ('host_backfill_test.go',)
 
 # The owned-session sampler is shared by Darwin and foreground Linux dev.
@@ -60,22 +62,16 @@ for platform in ('linux', 'darwin'):
 SUPPLEMENTAL_CONSUMERS['internal/myce/fleet_queue_runtime.go'] = (
     'fleet_runtime_test.go', 'fleet_upgrade_test.go')
 
-# The shared CLI image helper has no test roots of its own. Exercise its real
-# child-process launch and synthetic-probe boundary, including in quick mode.
-SUPPLEMENTAL_CONSUMERS['cmd/myce/binary_test.go'] = ('dev_probes_test.go',)
-
-# Observer teardown helpers are exercised by the real adapter journey.
-SUPPLEMENTAL_CONSUMERS['cmd/myce/observer_fixture_test.go'] = ('adapter_test.go',)
-
-# Queue startup/readiness is exercised through the actual installed process.
-SUPPLEMENTAL_CONSUMERS['cmd/myce/queue_startup.go'] = ('install_test.go',)
-
-# `result recover` is dispatched through resultCommand; its dev regressions live there.
-SUPPLEMENTAL_CONSUMERS['cmd/myce/result_recover.go'] = ('result_test.go',)
-
 # Bundle publication and custody regressions predate the retention/release split.
 for source in ('file_retention', 'file_release', 'file_capacity'):
     SUPPLEMENTAL_CONSUMERS[f'internal/myce/{source}.go'] = ('blob_gc_test.go',)
+
+for platform in ('darwin', 'linux', 'other'):
+    SUPPLEMENTAL_CONSUMERS[f'internal/filestore/clone_{platform}.go'] = ('store_test.go',)
+
+SUPPLEMENTAL_CONSUMERS['internal/myce/worker_file_sweep.go'] = (
+    'attempt_files_retention_test.go', 'scratch_retention_test.go',
+    'owned_tree_test.go', 'privacy_recovery_test.go')
 
 # PCI facts feed onboarding, worker inventory and backend descriptor dispatch.
 SUPPLEMENTAL_CONSUMERS['internal/myce/pci_inventory.go'] = (
@@ -86,11 +82,18 @@ SUPPLEMENTAL_CONSUMERS['internal/myce/pci_inventory.go'] = (
 SUPPLEMENTAL_CONSUMERS['internal/myce/queue_contact.go'] = ('control_clock_test.go',)
 # The dev-only control recorder is exercised through the real worker and API.
 SUPPLEMENTAL_CONSUMERS['internal/myce/dev_worker_trace.go'] = ('environments_cpu_test.go',)
-SUPPLEMENTAL_CONSUMERS['internal/myce/history_persistence.go'] = (
-    'control_clock_test.go', 'efficiency_test.go', 'queue_write_test.go')
+SUPPLEMENTAL_CONSUMERS['internal/myce/hold_portability.go'] = (
+    'holds_detail_test.go', 'scenario_backend_test.go')
 
-# Actual check-in admission decisions are exercised by the admission wait tests.
-SUPPLEMENTAL_CONSUMERS['internal/myce/admission_decision.go'] = ('admission_wait_test.go',)
+# The wire scenarios exercise planner decisions at the actual check-in seam.
+for source in ('planner_snapshot', 'planner_status', 'candidate_set'):
+    SUPPLEMENTAL_CONSUMERS[f'internal/myce/{source}.go'] = ('scenario_backend_test.go',)
+SUPPLEMENTAL_CONSUMERS['internal/planner/snapshot.go'] = (
+    'place_test.go', 'fairness_test.go', 'moves_test.go')
+SUPPLEMENTAL_CONSUMERS['internal/myce/idle_admission.go'] = ('idle_history_test.go',)
+SUPPLEMENTAL_CONSUMERS['internal/myce/placement_support.go'] = ('resolve_test.go',)
+SUPPLEMENTAL_CONSUMERS['internal/myce/placement_wait.go'] = ('environment_dead_end_test.go', 'fan_out_test.go')
+SUPPLEMENTAL_CONSUMERS['internal/myce/worker_memory_refusal.go'] = ('launch_capacity_test.go',)
 # The Linux owner probe and its constructor are exercised by the owner-signal tests.
 SUPPLEMENTAL_CONSUMERS['internal/myce/owner_signals_darwin.go'] = ('owner_freeze_test.go',)
 for source in ('owner_signals_linux', 'owner_signals_linux_probe'):
@@ -258,6 +261,119 @@ def select(base):
         if not name.endswith('.go'):
             continue
         path = pathlib.Path(name)
+        cli_directory = pathlib.Path('cmd/myce')
+        if path.parent == cli_directory or path.parent == pathlib.Path('internal/cli'):
+            packages.setdefault(cli_directory, set()).update(
+                test for source in cli_directory.glob('*_test.go')
+                for test in re.findall(r'^func (Test\w+)\(', source.read_text(), re.M))
+            continue
+        if path.parent == pathlib.Path('internal/release'):
+            packages.setdefault(pathlib.Path('internal/release'), set()).update((
+                'TestReleaseVerifiedAssemblySigning', 'TestReleaseBuildProfile', 'TestReleaseSignsDarwinBeforeManifest'))
+            packages.setdefault(cli_directory, set()).update((
+                'TestReleaseBuildTargetsList',
+                'TestReleaseApproveUsesInstalledAuthorityWithoutReconfiguration',
+                'TestReleaseVersionRefusesWrongArtifactProtocolOrTarget'))
+            continue
+        if name in ('internal/myce/install_workflow.go', 'internal/myce/installed_service.go',
+                    'internal/myce/enrollment_workflow.go'):
+            packages.setdefault(cli_directory, set()).update(('TestInstalledServiceArgv', 'TestInstallDryRunLeavesMachineAlone'))
+            packages.setdefault(pathlib.Path('internal/myce'), set()).update((
+                'TestInstallQueueExecStartOverride', 'TestInstallSnapshotPublicationRollback',
+                'TestInstallRepairsJoiningAddressWithSavedPin', 'TestEnrollmentReleaseSignedUpdatePreservesCatalogs'))
+            continue
+        if name in ('internal/myce/queue_service.go', 'internal/myce/queue_service_shared.go',
+                    'internal/myce/queue_startup.go', 'internal/myce/worker_startup.go',
+                    'internal/myce/node_runtime.go'):
+            packages.setdefault(cli_directory, set()).update((
+                'TestDevStandaloneSmoke', 'TestInstalledServiceArgv', 'TestQueueBindStopIsSuccessful'))
+            # Generic Run and Serve names match steady-state runtime tests
+            # that never launch either of these foreground entry points.
+            packages.setdefault(pathlib.Path('internal/myce'), set()).update((
+                'TestWireSchemas', 'TestSharedQueueMemberServiceRemoteAuthority',
+                'TestJoinGPUDetection', 'TestJoinDetectionPreservesExplicitOptions',
+                'TestJoinMachineDeviceAllowance', 'TestJoinNoGPUOffersCPU'))
+            continue
+        if name in ('internal/filestore/source.go', 'internal/filestore/source_links.go', 'internal/filestore/identify.go'):
+            packages.setdefault(pathlib.Path('internal/filestore'), set()).update((
+                'TestProfileSourceExplicitAndStable', 'TestProfileSourceKeepsInTreeSymlinks',
+                'TestProfileSourceBoundsBranchingSymlinks'))
+            if path.name == 'identify.go':
+                packages.setdefault(pathlib.Path('internal/filestore'), set()).add('TestFreezePathVerifiesAndCleansPartialFile')
+            packages.setdefault(pathlib.Path('internal/myce'), set()).add('TestJobSourceExtractionAndInputCustody')
+            packages.setdefault(cli_directory, set()).add('TestScenarioWorker')
+            continue
+        if name == 'internal/myce/client_run_outputs.go':
+            # The dev scenario preflights, uploads, runs, and verifies an inline
+            # output. PreparedRun.Close and Submit are too broad for text matching.
+            packages.setdefault(cli_directory, set()).add('TestScenarioWorker')
+            continue
+        if name == 'internal/myce/client_controls.go':
+            packages.setdefault(cli_directory, set()).add('TestScenarioWorker')
+            continue
+        if name == 'internal/myce/client_status_view.go':
+            packages.setdefault(cli_directory, set()).update((
+                'TestScenarioWorker', 'TestStatusJSONQueueCapabilities',
+                'TestStatusFullIDsAndOneBasedAttempts'))
+            continue
+        client_tests = {
+            'host_telemetry_capture.go': ('TestHostTelemetryCaptureLocalProbe', 'TestHostTelemetryCaptureAlignmentAndMissing'),
+            'client_submit_files.go': ('TestStageLocalInputsRejectsEscapingSymlink',),
+            'client_wait_jobs.go': ('TestWaitJobsRejectsInvalidTLSAuthority',),
+            'client_host_maintenance.go': ('TestHostBudgetSuggestionUsesLiveTermsWithoutChangingPolicy',),
+            'client_result_files.go': ('TestClientResultFilesStayUnderSelectedRoot', 'TestResultRetryPacingCurrentPressure'),
+            'client_parent.go': ('TestWaitParentDeath', 'TestWaitParentAlreadyOrphaned'),
+            'client_result_recovery.go': ('TestRecoveredResultRestartAndRetention',),
+            'environment_prune_client.go': ('TestEnvironmentPrune', 'TestEnvironmentPruneRetainedReferences'),
+        }
+        if path.parent == pathlib.Path('internal/myce') and path.name in client_tests:
+            packages.setdefault(path.parent, set()).update(client_tests[path.name])
+            packages.setdefault(cli_directory, set()).update(('TestScenarioWorker', 'TestWaitExitsAfterRealParentExit'))
+            continue
+        cli_client_source = path.parent == pathlib.Path('internal/myce') and path.name in (
+            'client_authority.go', 'client_local_files.go', 'client_logs.go',
+            'dev_command.go', 'extension_skeleton.go', 'extension_local_workflow.go', 'file_import_client.go',
+            'invite_creation.go',
+        )
+        if cli_client_source:
+            packages.setdefault(cli_directory, set()).update(('TestScenarioWorker', 'TestDevStandaloneSmoke'))
+        if path.parent == pathlib.Path('internal/submission'):
+            packages.setdefault(path.parent, set()).update((
+                'TestProfileStorageFailureCause', 'TestProfileStorageNamesAuthoredInput',
+                'TestProfileQueueFailurePersistsIntent', 'TestProfileSubmissionRejectionCause'))
+            packages.setdefault(cli_directory, set()).add('TestScenarioWorker')
+            continue
+        if path.parent == pathlib.Path('internal/authoring'):
+            packages.setdefault(path.parent, set()).update((
+                'TestAdapterQuality', 'TestAdapterDeclaredIsolation', 'TestWallTimeAdapterLowering',
+                'TestAdapterNativeRecipeBeforeResultWrapping', 'TestAdapterPlatformNarrowing',
+                'TestProfileRequirementReasonsResolveAndAdapterSchema', 'TestProfileOSOnlyPrebuiltError',
+                'TestSpecResolveRejectsEscapingInputMappings', 'TestProjectDoctorHolds',
+                'TestProjectDoctorReviewDiagnosticSecret'))
+            packages.setdefault(cli_directory, set()).add('TestScenarioWorker')
+            continue
+        if path.parent == pathlib.Path('internal/jobfiles') or name in (
+                'internal/myce/jobfiles_adapter.go', 'internal/myce/jobfiles_bundle.go',
+                'internal/myce/jobfiles_worker.go', 'internal/myce/checkpoint_legacy_compat.go'):
+            tests = pathlib.Path('internal/myce/jobfiles_shadow_test.go').read_text()
+            core = packages.setdefault(pathlib.Path('internal/myce'), set())
+            core.update(re.findall(r'^func (TestScenarioJobFiles\w+)\(', tests, re.M))
+            core.add('TestScenario')
+            if path.name in ('checkpoint_legacy.go', 'checkpoint_legacy_compat.go'):
+                core.update(('TestCheckpointMigrationResumesBothLegacyLayouts',
+                             'TestLocalFirstTornAndUnsupportedGenerations',
+                             'TestStoredCheckpointDurabilityStalenessAndOutputAcceptance'))
+            if path.name in ('bundle.go', 'jobfiles_bundle.go'):
+                core.update(('TestSharedInputsNASTreeAndArchiveConfinement',
+                             'TestSharedInputCapacityDetachedCancellationRecovers',
+                             'TestEphemeralStoredSharedArchiveAndWarmCacheBypass'))
+            packages.setdefault(pathlib.Path('cmd/myce'), set()).add('TestScenarioWorker')
+            continue
+        if path.parent == pathlib.Path('internal/scenario'):
+            packages.setdefault(pathlib.Path('internal/myce'), set()).add('TestScenario')
+            if path.name in ('client.go', 'wire.go'):
+                packages.setdefault(pathlib.Path('cmd/myce'), set()).add('TestScenarioWorker')
+            continue
         # Tagged worker defaults run in the standalone CLI smoke fixture, not
         # the core package's in-process synthetic host.
         if name == 'internal/myce/worker_probes_fake.go':
@@ -295,7 +411,7 @@ def select(base):
         if not tests:
             # Removed implementations/tests have nothing left to execute. Keep
             # surviving symbol consumers above, and still reject unmapped live code.
-            if not path.exists():
+            if not path.exists() or cli_client_source:
                 continue
             # A benchmark-only test file has no tests to run; vet compiles it.
             if name.endswith('_test.go') and not re.search(r'^func Test\w+\(', path.read_text(), re.M):
@@ -336,15 +452,15 @@ def select(base):
 # About 12 s of race test time. A canary renamed away fails test-gate-related.py.
 CANARIES = {
     'internal/statusdoc': ('TestStatusFieldsCurrent',),
-    'internal/myce': ('TestCheckinPlanningOutcomeEquivalence', 'TestStatusReadPlanningEquivalence',
+    'internal/myce': ('TestScenario', 'TestStatusReadPlanningEquivalence',
                       'TestStatusCompactRetainedEvidence', 'TestStatusPageRendersSnapshot',
                       'TestPersistenceAndAssignmentRedelivery',
                       'TestEntryCoverageResourceFailuresKeepTypeEligible',
                       'TestInventoryObservationRestartAdmission',
                       'TestScarceHostYieldAdvisoryDoesNotMaskMemoryRelease'),
-    'cmd/myce': ('TestCompactStatusIsSmallAndKeepsWhatMatters', 'TestStatusFullIDsAndOneBasedAttempts',
-                 'TestStatusShowsProfileQualificationAndEveryWaitingReason',
-                 'TestWaitQueueOutcomes'),
+    'cmd/myce': ('TestStatusFullIDsAndOneBasedAttempts',
+                 'TestStatusJobShowsOneReasonLine',
+                 'TestScenarioWorker'),
 }
 
 

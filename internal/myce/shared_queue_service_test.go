@@ -158,14 +158,14 @@ func installServiceMember(t *testing.T, binary, dir, single string, pg *remotePr
 			return nil, nil
 		}
 	}
-	err = PreflightInstall(t.Context(), c, binary, proofToken, manager)
+	_, err = previewInstall(t.Context(), c, binary, proofToken, manager)
 	if diag := pathDiagnostic(err); diag == nil || diag.Cause != "companion_absent" || diag.Companion != "pyproject.toml" {
 		t.Fatalf("dry run should identify the missing lock companion, got %v", err)
 	}
 	if err := os.WriteFile(filepath.Join(lockDir, "pyproject.toml"), []byte("[project]\nname = 'proof'\nversion = '0'\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := PreflightInstall(t.Context(), c, binary, proofToken, manager); err != nil {
+	if _, err := previewInstall(t.Context(), c, binary, proofToken, manager); err != nil {
 		t.Fatalf("member dry run: %v", err)
 	}
 	if err := Install(t.Context(), c, binary, proofToken, manager); err != nil {

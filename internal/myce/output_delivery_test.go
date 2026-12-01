@@ -78,7 +78,7 @@ func TestOutputDeliveryCompletesBeforeNASAndRetriesStall(t *testing.T) {
 			<-release
 			return errors.New("NAS offline")
 		}
-		return publishOutputDelivery(j, s, root)
+		return publishOutputDelivery(j, s, root, nil)
 	}
 	j := deliveryAssignment(t, q)
 	r := deliveryResult(t, q, j, "durable result")
@@ -204,7 +204,7 @@ func TestOutputDeliveryRestartRetentionAndReceiptReplay(t *testing.T) {
 		t.Fatal("pending source lost", err)
 	}
 	// Simulate crash after destination rename but before queue receipt acknowledgement.
-	if err = publishOutputDelivery(*accepted, q.files, q.root); err != nil {
+	if err = publishOutputDelivery(*accepted, q.files, q.root, nil); err != nil {
 		t.Fatal(err)
 	}
 	if err = q.Close(); err != nil {
@@ -233,14 +233,14 @@ func TestOutputDeliveryRestartRetentionAndReceiptReplay(t *testing.T) {
 	if json.Unmarshal(receiptBytes, &receipt) != nil || receipt.Execution != r.Execution || receipt.ManifestSHA256 != verified.Delivery.ManifestSHA256 {
 		t.Fatal("wrong attempt receipt")
 	}
-	if err = publishOutputDelivery(*verified, q.files, q.root); err != nil {
+	if err = publishOutputDelivery(*verified, q.files, q.root, nil); err != nil {
 		t.Fatal("matching replay", err)
 	}
 	// A correct receipt alone never blesses corrupt bytes, even of identical length.
 	if err = os.WriteFile(dest, []byte("corrupt result"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err = publishOutputDelivery(*verified, q.files, q.root); err == nil {
+	if err = publishOutputDelivery(*verified, q.files, q.root, nil); err == nil {
 		t.Fatal("corrupt destination accepted")
 	}
 	if err = os.WriteFile(dest, bytes, 0600); err != nil {
@@ -251,7 +251,7 @@ func TestOutputDeliveryRestartRetentionAndReceiptReplay(t *testing.T) {
 	if err = os.WriteFile(filepath.Join(filepath.Dir(dest), deliveryReceiptName), bad, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err = publishOutputDelivery(*verified, q.files, q.root); err == nil {
+	if err = publishOutputDelivery(*verified, q.files, q.root, nil); err == nil {
 		t.Fatal("conflicting receipt accepted")
 	}
 	if err = q.reclaimJobFiles(); err != nil {
@@ -326,13 +326,5 @@ func TestOutputDeliveryDefaultAndValidation(t *testing.T) {
 	if j.storedFileResults() {
 		t.Fatal("default result transport changed")
 	}
-	j.Spec.Run.Workdir = t.TempDir()
-	os.WriteFile(filepath.Join(j.Spec.Run.Workdir, "out.txt"), []byte("default"), 0600)
-	root := t.TempDir()
-	if err := publishJobOutputs(j, root); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := os.Stat(filepath.Join(root, outputRelative(j, "out.txt", "results"))); err != nil {
-		t.Fatal("default synchronous publication changed", err)
-	}
+
 }

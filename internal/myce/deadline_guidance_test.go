@@ -47,12 +47,12 @@ func TestDeadlineGuidancePolicyAndIdentity(t *testing.T) {
 				if got.ID != submitted.ID || got.Spec.Class != "experiment" || got.Spec.SubmissionKey != s.SubmissionKey {
 					t.Fatal("advice changed accepted identity")
 				}
-				if !strings.Contains(d.Example, "class: deadline\ndeadline: ") || !strings.Contains(d.ETA, "unknown") || len(d.Blockers) == 0 {
+				if !strings.Contains(d.Example, "class: deadline\ndeadline: ") || !strings.Contains(d.ETA, "unknown") || !d.DetailsDeferred || len(d.Blockers) != 0 {
 					t.Fatalf("incomplete advice: %+v", d)
 				}
 			}
 			fetched, err := client.GetJob(context.Background(), submitted.ID)
-			if err != nil || fetched.DeadlineGuidance == nil || fetched.DeadlineGuidance.PrecedenceChange != tc.change {
+			if err != nil || fetched.DeadlineGuidance == nil || fetched.DeadlineGuidance.PrecedenceChange != tc.change || fetched.DeadlineGuidance.DetailsDeferred || len(fetched.DeadlineGuidance.Blockers) == 0 {
 				t.Fatal(fetched, err)
 			}
 			// Advice agrees with actual dispatch ordering under each policy.

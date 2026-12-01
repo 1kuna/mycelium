@@ -22,13 +22,6 @@ func readMutexFixture(t testing.TB, retained int) *Queue {
 	if err := q.update(func() error { return nil }); err != nil {
 		t.Fatal(err)
 	}
-	// Complete the active async capture before installing lock observers.
-	q.admissionWaitBuild.mu.Lock()
-	done := q.admissionWaitBuild.done
-	q.admissionWaitBuild.mu.Unlock()
-	if done != nil {
-		<-done
-	}
 	budgetHost(q, 8<<30, 4)
 	return q
 }

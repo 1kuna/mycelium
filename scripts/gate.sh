@@ -2,13 +2,17 @@
 # Native quick/full checks. Fleet quick supplies an already computed selection.
 set -euo pipefail
 usage() {
-  echo 'usage: scripts/gate.sh [quick [BASE|--selection FILE]|full [--memory-cgroup PATH]]' >&2
+  echo 'usage: scripts/gate.sh [quick [BASE|--selection FILE]|full [--memory-cgroup PATH]|release REPLAY_ARGS...]' >&2
   exit 2
 }
 mode=${1:-quick}
 selection=
 memory_cgroup=()
 case "$mode" in
+  release)
+    shift
+    exec python3 "$(dirname "$0")/gate-release-perf.py" "$@"
+    ;;
   quick)
     if [[ ${2:-} == --selection ]]; then
       [[ $# == 3 && -s $3 ]] || usage
@@ -115,6 +119,7 @@ os.execv(sys.executable, [sys.executable, *sys.argv[1:]])
 step docs-links python3 scripts/check-doc-links.py
 step docs-links-regressions python3 scripts/test-check-doc-links.py
 step selector-regressions python3 scripts/test-gate-related.py
+step release-replay-verdict python3 scripts/test-gate-release-perf.py
 step build go build -o "$scratch/myce" ./cmd/myce
 if [[ -x $scratch/myce ]]; then
   export MYCE_TEST_CLI="$scratch/myce"

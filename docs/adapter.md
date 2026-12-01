@@ -144,7 +144,6 @@ Rerunning the same command adopts the same job and fetches again. Exit codes
 | `64` | Invalid flags, profile or source |
 | `65` | Intent conflict or queue refusal |
 | `69` | Queue, upload or authority unavailable (including `input_import_failed`) |
-| `74` | Observer or notifier failure |
 | `75` | Temporarily busy (for example `submission_busy`) |
 | `78` | No qualified target |
 | `125` | Accepted, but waiting, transport or output verification failed |
@@ -176,19 +175,18 @@ profiles to entries with [`myce adapter convert`](#convert-profiles-and-extensio
 
 ## Completion notification
 
-A detached entry or profile can wake its orchestrator with
-`--notify myce:t3-webhook:/absolute/path/to/binding-file`. Keep the HTTPS
-webhook URL in that private file. See the [T3 binding guide](../skills/mycelium/t3-binding.md).
-A T3 shell with no explicit destination can wake its own thread.
-`--notify=` opts out.
+Submit with `myce run --entry NAME --notify TARGET` (or `MYCE_NOTIFY`) and
+keep the returned job ID. The target must be registered for the job's project.
+The queue posts the terminal event and retries receiver failures with the same
+`delivery_id`. See the [T3 binding guide](../skills/mycelium/t3-binding.md).
+Fetch verified outputs with `myce result JOB_ID --out DIR`.
 
-To deliver elsewhere, set `MYCE_NOTIFY` or `--notify EXECUTABLE`: one local
-executable that exits nonzero from `--check` when unconfigured, and otherwise
-reads the notification JSON on stdin and exits 0 only after delivery. Retries
-keep the same `delivery_id`; deduplicate on it. A notification with
-`status: observation_failed` means rerun the original command with its key, not
-that the job failed. One managed observer per user delivers notifications; the
-receipt shows `observation` and `delivery` state.
+The queue operator supplies `--completion-webhooks FILE` or
+`MYCE_COMPLETION_WEBHOOKS` pointing to a private JSON file, nested by project
+and target name, with one HTTPS bearer URL per target. Use mode `0600` or
+`0400`. For a shared queue, provision the same bindings on eligible
+coordinator hosts. Use a new name when changing the receiving thread, and
+keep the old binding while its jobs can still complete.
 
 ## Queue health notification
 
@@ -204,7 +202,10 @@ no fleet token.
 
 An extension teaches Mycelium a **kind of work** or **program type** with one
 native implementation per target, each qualified against a recorded baseline
-before it gets real work. `myce extension init FOLDER` writes a skeleton.
+before it gets real work. `myce extension init FOLDER` writes a version 1
+skeleton for the local OS and architecture. Use `--name` and `--gpu` to set
+its name and backend. Edit the generated `extension.yaml` to describe the
+app's command, check and outputs.
 
 ```yaml
 name: example

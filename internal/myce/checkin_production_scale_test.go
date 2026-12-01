@@ -10,35 +10,12 @@ import (
 	"time"
 )
 
-// The earlier production fixture omitted the multi-megabyte diagnostic state
-// found in #1568. These are invented baselines, not captured consumer data.
-func BenchmarkCheckinProductionEfficiency(b *testing.B) {
-	benchmarkCheckinProductionRoot(b, false)
-}
-
 func BenchmarkCheckinProductionInputClaims(b *testing.B) {
-	benchmarkCheckinProductionRoot(b, true)
-}
-
-func benchmarkCheckinProductionRoot(b *testing.B, inputClaims bool) {
 	q, workers := productionCheckinFixture(b)
-	if inputClaims {
-		seedRetainedInputClaims(q, 7000)
-	}
-	q.s.EfficiencyHealth = map[string]efficiencyBaseline{}
-	for i := range 3129 {
-		history := make(alertSeries, alertHistorySize)
-		for n := range history {
-			history[n] = float64(i+n+1) / 3179.0
-		}
-		q.s.EfficiencyHealth[fmt.Sprintf("work:synthetic-%04d/duration_prediction_relative_error", i)] = efficiencyBaseline{
-			Observed: true, At: q.clock.Now(), History: history, Recovering: 100,
-		}
-	}
-	if err := q.update(func() error { return nil }); err != nil {
+	if err := q.update(func() error { seedRetainedInputClaims(q, 7000); return nil }); err != nil {
 		b.Fatal(err)
 	}
-	want, err := json.Marshal(q.s.EfficiencyHealth)
+	want, err := json.Marshal(q.s.FileInputClaims)
 	if err != nil {
 		b.Fatal(err)
 	}
@@ -76,14 +53,18 @@ func benchmarkCheckinProductionRoot(b *testing.B, inputClaims bool) {
 	b.ReportMetric(holdMS(holds)/float64(b.N), "hold-ms/checkin")
 	b.ReportMetric(holdMS(marshals)/float64(b.N), "marshal-ms/checkin")
 	b.ReportMetric(holdMS(maximum), "max-hold-ms")
-	b.ReportMetric(float64(len(want)), "baseline-bytes")
+	b.ReportMetric(float64(len(want)), "claim-bytes")
 	var stored state
-	if err := json.Unmarshal(durableQueueRecord(b, q.db, "state"), &stored); err != nil {
+	data, err := readQueueState(q.db, normalizedQueueMarker)
+	if err != nil {
 		b.Fatal(err)
 	}
-	got, _ := json.Marshal(stored.EfficiencyHealth)
+	if err := json.Unmarshal(data, &stored); err != nil {
+		b.Fatal(err)
+	}
+	got, _ := json.Marshal(stored.FileInputClaims)
 	if string(got) != string(want) {
-		b.Fatal("check-ins changed the diagnostic baseline")
+		b.Fatal("check-ins changed the file input claims")
 	}
 	verifyProductionCheckinFixture(b, q, workers)
 }

@@ -159,19 +159,3 @@ func (q *Queue) checkpointTargetRefusal(j *Job, m *Machine) string {
 func (q *Queue) checkpointTargetAdmission(j *Job, m *Machine) *Hold {
 	return reasonHold(checkpointTargetHold, q.checkpointTargetRefusal(j, m))
 }
-
-// Status names the checkpoint's target only when the rule excludes a host the
-// job could otherwise use; otherwise the ordinary wait explains it.
-func (q *Queue) checkpointTargetWait(j *Job, scans ...*placementScan) *Hold {
-	if j.State != "queued" || j.CheckpointTarget == nil {
-		return nil
-	}
-	for _, m := range q.planningMachines(scans...) {
-		if q.jobAllowsMachine(j, m.ID) && jobTargetMatches(j, m) {
-			if why := q.checkpointTargetRefusal(j, m); why != "" {
-				return newHold(checkpointTargetHold, why)
-			}
-		}
-	}
-	return nil
-}

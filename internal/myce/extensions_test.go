@@ -252,14 +252,14 @@ func TestExtensionJobFilesStayRelativeAndAttemptSpecific(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(j.Spec.Run.Workdir, "output"), []byte("result"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := w.publishExtensionFiles(j, j.Spec.Run.Workdir); err != nil {
+	if err := w.publishExtensionFiles(j, j.Spec.Run.Workdir, state); err != nil {
 		t.Fatal(err)
 	}
-	if err := w.publishExtensionFiles(j, j.Spec.Run.Workdir); err == nil {
-		t.Fatal("output overwritten")
+	if err := w.publishExtensionFiles(j, j.Spec.Run.Workdir, state); err != nil {
+		t.Fatal("repeat publication did not verify the existing copy:", err)
 	}
-	if _, err := os.Stat(filepath.Join(root, "results", "job", "1", "output")); err != nil {
-		t.Fatal(err)
+	if data, err := os.ReadFile(filepath.Join(root, "results", "job", "1", "output")); err != nil || string(data) != "result" {
+		t.Fatalf("published output = %q (%v)", data, err)
 	}
 	if err := os.Symlink(t.TempDir(), filepath.Join(root, "escape")); err != nil {
 		t.Fatal(err)

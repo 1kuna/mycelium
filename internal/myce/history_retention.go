@@ -90,7 +90,7 @@ func (q *Queue) expiryBlocked(id string, j *Job, now time.Time) bool {
 		j.Spec.ExtensionCheck != nil || // Native qualification reads the accepted check job.
 		hasJobFiles(j) && (!j.FilesExpired || j.FileReclamation == nil) ||
 		!q.records.logs.scheduled[id].IsZero() ||
-		q.records.checkpointExpiry[id].path != "" || q.records.checkpointUndated[id] ||
+		q.retainsLegacyCheckpoint(j) ||
 		q.records.dependents[id] > 0
 }
 
@@ -196,14 +196,13 @@ func (q *Queue) pruneJobHistory(requestContexts ...context.Context) error {
 					q.s.RetiredJobFiles[hash] = true
 				}
 			}
-			// A keyed answer keeps replaying the same job ID and final state,
-			// not the full record it would otherwise retain.
+			q.deleteJob(id)
+			// Deletion records the last job answer. Keep the compact replay.
 			if digest := q.records.bindings[id]; digest != "" {
 				if r := q.touchSubmission(digest); r != nil && r.Kind == submissionBinding {
 					r.Job, r.FileCustodyPruned = replayJob(c.job), true
 				}
 			}
-			q.deleteJob(id)
 			expired = append(expired, c.row)
 		}
 		return nil
@@ -215,16 +214,14 @@ func (q *Queue) pruneJobHistory(requestContexts ...context.Context) error {
 	if err != nil {
 		return err
 	}
-	// Log rows belong only to the record; delete them outside q.mu in
-	// bounded statements, like log retention.
+	// Log rows belong only to the record. Use the same bounded batch as
+	// configured log retention.
 	for _, row := range expired {
-		for _, table := range []string{"logs", "log_offsets", "environment_log_offsets"} {
-			for {
-				n, e := q.deleteLogRows(ctx, table, row.id)
-				if e != nil || n < 512 {
-					err = errors.Join(err, e)
-					break
-				}
+		for {
+			complete, e := q.deleteLogBatch(ctx, row.id)
+			if e != nil || complete {
+				err = errors.Join(err, e)
+				break
 			}
 		}
 	}

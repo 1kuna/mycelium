@@ -20,10 +20,10 @@ func TestUploadFinalizationKeepsSlowDataSyncOnOnePATCH(t *testing.T) {
 	q, s := creationStore(t, 1<<20)
 	s.clock = RealClock{}
 	synced := make(chan struct{})
-	s.syncUploadData = func(f *os.File) error {
-		// No progress callback can run inside a single slow fsync.
+	publish := s.publishUpload
+	s.publishUpload = func(ctx context.Context, identity, purpose string) error {
 		time.Sleep(2 * clientRecoveryPeriod)
-		err := f.Sync()
+		err := publish(ctx, identity, purpose)
 		close(synced)
 		return err
 	}
@@ -190,6 +190,8 @@ func TestUploadPublicationErrorDiagnostics(t *testing.T) {
 	defer log.SetOutput(old)
 	ref := creationRef("finished")
 	s.serveUpload(httptest.NewRecorder(), creationRequest(context.Background(), ref))
+	s.linkUpload = func(_ *os.Root, _, _ string) error { return syscall.EOPNOTSUPP }
+	syncDir := s.syncDir
 	s.syncDir = func(string) error {
 		return &os.PathError{Op: "sync", Path: "/private/synthetic-secret", Err: syscall.EIO}
 	}
@@ -211,6 +213,22 @@ func TestUploadPublicationErrorDiagnostics(t *testing.T) {
 			t.Fatal("private error escaped", secret)
 		}
 	}
+	// A fully placed blob with a failed durability barrier still has a
+	// predecessor upload record. Its exact offset can finish publication.
+	s.syncDir = syncDir
+	retry := httptest.NewRequest("PATCH", "/api/files/uploads/"+ref.SHA256, nil)
+	retry.Header.Set("Tus-Resumable", "1.0.0")
+	retry.Header.Set("Content-Type", "application/offset+octet-stream")
+	retry.Header.Set("Upload-Offset", "8")
+	result := httptest.NewRecorder()
+	s.serveUpload(result, retry)
+	if result.Code != 204 || result.Header().Get("Upload-Offset") != "8" {
+		t.Fatalf("completed offset failed to recover: %d %s", result.Code, result.Body)
+	}
+	if err := s.verify(t.Context(), ref); err != nil {
+		t.Fatal(err)
+	}
+
 }
 
 func TestUploadPublicationRetainsMeasuredService(t *testing.T) {

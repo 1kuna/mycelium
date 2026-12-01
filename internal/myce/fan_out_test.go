@@ -41,7 +41,7 @@ func TestFanOutShortDailyAndGather(t *testing.T) {
 		}
 		if i == 2 {
 			got, err := q.jobSnapshot(parent.ID)
-			if err != nil || got.Hold == nil || got.Hold.Kind != "fan_out_dispatched" || !strings.Contains(got.Hold.Detail, "2/3 pieces accepted") {
+			if err != nil || got.Hold == nil || got.Hold.Kind != "upstream" || got.DiagnosticCode != "fan_out_dispatched" || !strings.Contains(got.Hold.Detail, "2/3 pieces accepted") {
 				t.Fatalf("parent status after its last piece starts = %+v, %v", got, err)
 			}
 		}

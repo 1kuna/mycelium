@@ -268,15 +268,8 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 		a.Queue.mu.RLock()
 		report := a.Queue.efficiencyView
 		a.Queue.mu.RUnlock()
-		if report == nil {
-			respond(w, report, nil)
-			return
-		}
-		out := *report
-		now := a.Queue.clock.Now()
-		var err error
-		out.Utilization, err = a.Queue.slotReport(r.Context(), now.Add(-idleReportWindow), now, false)
-		respondOperation(w, &out, err, "efficiency_unavailable")
+		out, err := a.Queue.efficiencyStatus(r.Context(), report, a.Queue.clock.Now())
+		respondOperation(w, out, err, "efficiency_unavailable")
 	})
 	mux.HandleFunc("GET /api/inspection", func(w http.ResponseWriter, r *http.Request) {
 		s, err := a.Queue.publicSnapshot(r.Context())
@@ -317,9 +310,6 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 			}
 		}
 		err = a.Queue.expiredJobError(r.Context(), err)
-		if j != nil && r.URL.Query().Get("view") == "status" {
-			j = statusJobSummary(j)
-		}
 		// Keep the GET execution payload empty without changing Spec's JSON
 		// encoding, which also defines durable submission fingerprints.
 		type replySpec struct {
@@ -361,7 +351,7 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 		page, err := a.Queue.JobLedger(r.PathValue("id"), values[0], values[1], values[2], r.Context())
 		respondOperation(w, page, err, "job_ledger_unavailable")
 	})
-	mux.HandleFunc("POST /api/jobs", func(w http.ResponseWriter, r *http.Request) {
+	submitJob := func(w http.ResponseWriter, r *http.Request) {
 		var request struct {
 			Spec
 			SubmissionKey json.RawMessage `json:"submission_key"`
@@ -379,12 +369,23 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 				return
 			}
 		}
-		j, err := a.Queue.submitWithDeadlineGuidance(r.Context(), request.Spec)
+		ctx := r.Context()
+		if r.URL.Path == completionSubmitPath {
+			target := r.Header.Get(completionTargetHeader)
+			if !ValidCompletionTarget(target) {
+				respondOperation(w, nil, &HTTPError{Status: 400, Code: "completion_target_invalid", Message: "notify requires a registered target name"}, "")
+				return
+			}
+			ctx = WithCompletionTarget(ctx, target)
+		}
+		j, err := a.Queue.submitWithDeadlineGuidance(ctx, request.Spec)
 		if j != nil {
 			j.LedgerEntries = nil
 		}
 		respondOperation(w, j, err, "job_submit_failed")
-	})
+	}
+	mux.HandleFunc("POST /api/jobs", submitJob)
+	mux.HandleFunc("POST "+completionSubmitPath, submitJob)
 	a.handleScopedJob(mux, "POST /api/jobs/{id}/pause", queueControl, func(w http.ResponseWriter, r *http.Request) {
 		var request PauseJobRequest
 		if !decode(w, r, &request) {
@@ -638,7 +639,8 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 		if !decode(w, r, &c) {
 			return
 		}
-		respondOperation(w, map[string]bool{"ok": true}, a.Queue.Leave(r.PathValue("id"), c.Now, r.Context()), "worker_leave_invalid")
+		waiting, err := a.Queue.leave(r.Context(), r.PathValue("id"), c.Now)
+		respondOperation(w, map[string]bool{"ok": true, "waiting_for_non_resumable": waiting}, err, "worker_leave_invalid")
 	})
 	mux.HandleFunc("POST /api/workers/{id}/uninstall", func(w http.ResponseWriter, r *http.Request) {
 		var request workerRemovalRequest
@@ -705,6 +707,7 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 			w.Header().Set(hostRAMGateHeader, hostRAMGateProtocol)
 			w.Header().Set(memoryShadowHeader, memoryShadowProtocol)
 			w.Header().Set(memoryStopHeader, memoryStopProtocol)
+			w.Header().Set(measuredLinuxRAMHeader, measuredLinuxRAMCapability)
 		}
 		// Liveness is a fixed-size authenticated response, not a projection.
 		// A progress probe must not wait on the OS memory observation used to
@@ -896,6 +899,9 @@ func (q *Queue) Run(ctx context.Context) error {
 	go func() { defer close(runtimeDone); q.runFleetQueueRuntime(runtimeCtx) }()
 	healthDone := make(chan struct{})
 	go func() { defer close(healthDone); q.runHealthNotifier(runtimeCtx) }()
+	webhookDone := make(chan struct{})
+	go func() { defer close(webhookDone); q.runCompletionWebhooks(runtimeCtx) }()
+	defer func() { stopRuntime(); <-webhookDone }()
 	defer func() { stopRuntime(); <-healthDone }()
 	defer func() { stopRuntime(); <-runtimeDone }()
 
@@ -938,6 +944,7 @@ type Client struct {
 	hostRAMGateWire  *atomic.Bool
 	memoryShadowWire *atomic.Bool
 	memoryStopWire   *atomic.Bool
+	measuredLinuxRAM *atomic.Bool
 	URL              string
 	Token            string
 	endpoints        *queueEndpoints
@@ -978,12 +985,6 @@ func (c Client) Call(ctx context.Context, method, path string, in, out any) erro
 		if stopFields && requestDecodeRefused(err) && !c.stopTimelineWire.Load() {
 			wireIn, _ = stopTimelineWireInput(wireIn, false)
 			err = c.callWatched(ctx, method, path, wireIn, out)
-		}
-		if method == http.MethodPost && path == "/api/workers/complete" && requestDecodeRefused(err) {
-			if legacy, changed := legacyCompletionInput(wireIn); changed {
-				wireIn = legacy
-				err = c.callWatched(ctx, method, path, wireIn, out)
-			}
 		}
 		if (faultFields || stagingFields || launchFields || ramFields) && requestDecodeRefused(err) {
 			// A staging-capable predecessor can reject launch timings alone.
@@ -1114,6 +1115,9 @@ func (c Client) callOnceShared(ctx context.Context, method, path string, in, out
 		}
 	}
 	fileStoreSubmissionHeaders(ctx, req)
+	if path == completionSubmitPath {
+		req.Header.Set(completionTargetHeader, CompletionTarget(ctx))
+	}
 	if wait, ok := in.(WaitRequest); ok && wait.Collect {
 		req.Header.Set(completionCollectHeader, "1")
 	}
@@ -1179,7 +1183,7 @@ func (c Client) callOnceShared(ctx context.Context, method, path string, in, out
 	}
 	spec, submit := in.(Spec)
 	replaySafe := method == http.MethodGet || method == http.MethodHead ||
-		method == http.MethodPost && (replaySafePost[path] || path == "/api/wait" || path == "/api/jobs" && submit && spec.SubmissionKey != "")
+		method == http.MethodPost && (replaySafePost[path] || path == "/api/wait" || (path == "/api/jobs" || path == completionSubmitPath) && submit && spec.SubmissionKey != "")
 	res, err := c.doQueueRequest(hc, req, replaySafe)
 	if c.devWorkerTrace != nil {
 		if err != nil {
@@ -1225,6 +1229,9 @@ func (c Client) callOnceShared(ctx context.Context, method, path string, in, out
 	if c.memoryStopWire != nil && advertisesWorkerProtocol {
 		c.memoryStopWire.Store(res.Header.Get(memoryStopHeader) == memoryStopProtocol)
 	}
+	if c.measuredLinuxRAM != nil && advertisesWorkerProtocol {
+		c.measuredLinuxRAM.Store(res.Header.Get(measuredLinuxRAMHeader) == measuredLinuxRAMCapability)
+	}
 	if c.hostRAMGateWire != nil && workerProtocolEndpoint(path) {
 		c.hostRAMGateWire.Store(res.Header.Get(hostRAMGateHeader) == hostRAMGateProtocol)
 	}
@@ -1246,11 +1253,15 @@ func (c Client) callOnceShared(ctx context.Context, method, path string, in, out
 			e.PathDiagnostic = body.PathDiagnostic
 			e.CurrentRevision = body.CurrentRevision
 			// These endpoints return their own sanitized validation reasons.
-			specificValidation := method == http.MethodPost && (path == "/api/jobs" || path == "/api/resolve" ||
+			specificValidation := method == http.MethodPost && (path == "/api/jobs" || path == completionSubmitPath || path == "/api/resolve" ||
 				body.Code == "file_release_invalid" && (path == "/api/files/release/plan" || path == "/api/files/release/apply" || path == "/api/files/release/claim"))
 			if message := rejectionMessages[body.Code]; message != "" && body.Code != "extension_version_conflict" && body.Code != "policy_revision_conflict" && body.Code != "shared_input_cache_capacity" && !specificValidation {
 				e.Message = message
 			}
+		}
+		if res.StatusCode == http.StatusNotFound && body.Code == "" && path == completionSubmitPath {
+			e.Code = "queue_upgrade_required"
+			e.Message = "queue does not support completion webhooks; upgrade the queue first"
 		}
 		if res.StatusCode == http.StatusNotFound && body.Code == "" && method == http.MethodGet && strings.HasPrefix(path, "/api/jobs/") && !strings.Contains(strings.TrimPrefix(path, "/api/jobs/"), "/") {
 			e.Code = "queue_upgrade_required"

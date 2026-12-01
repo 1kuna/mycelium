@@ -1,10 +1,10 @@
 package myce
 
 import (
-	"cmp"
 	"slices"
 	"sort"
-	"strings"
+
+	"mycelium/internal/planner"
 )
 
 // A placement is a read-only release projection. Only the cheapest compatible
@@ -326,57 +326,35 @@ func (q *Queue) unifiedReleaseDebtCredit(m *Machine, jobs []*Job) float64 {
 
 func (q *Queue) slotMemory(s *ModelSlot) float64 { model, _ := q.model(s.Model); return model.MemoryGB }
 
-// fewestBatchVictims plans the fewest preemptible co-tenants whose release
-// frees need, preferring ones already stopping, then resumable, lower-tier and
-// smaller ones. If none suffice, all are planned and engines cover the rest.
-func (q *Queue) fewestBatchVictims(victims []*Job, room, need float64, p *placementPlan) float64 {
-	rank := func(b bool) int {
-		if b {
-			return 1
-		}
-		return 0
+func (q *Queue) planCardReleases(demand *Job, m *Machine, victims []*Job, room, need float64, p *placementPlan) float64 {
+	if room >= need || len(victims) == 0 {
+		return room
 	}
-	slices.SortFunc(victims, func(a, b *Job) int {
-		return cmp.Or(rank(a.State != "stopping")-rank(b.State != "stopping"), rank(!a.Spec.Resumable)-rank(!b.Spec.Resumable),
-			q.comparePriority(b.Spec, a.Spec), cmp.Compare(deviceShareGB(a), deviceShareGB(b)), strings.Compare(a.ID, b.ID))
-	})
-	largest := func(skip, n int) float64 {
-		shares := []float64{}
-		for i, v := range victims {
-			if i != skip {
-				shares = append(shares, deviceShareGB(v))
-			}
-		}
-		slices.SortFunc(shares, func(a, b float64) int { return cmp.Compare(b, a) })
-		total := 0.0
-		for _, s := range shares[:min(n, len(shares))] {
-			total += s
-		}
-		return total
+	release := planner.CardRelease{FreeGB: room, RequiredGB: need, Candidates: make([]planner.ReleaseCandidate, 0, len(victims))}
+	for _, v := range victims {
+		release.Candidates = append(release.Candidates, planner.ReleaseCandidate{
+			Move: planner.Move{Job: v.ID, From: v.Machine, ForJob: demand.ID,
+				Attempt: planner.AttemptKey{Number: v.Attempt, Session: v.Session}},
+			MemoryGB: q.cardReleaseCommitment(v, m), Tier: q.plannerDemand(v, q.priorityMatch(v.Spec)).Tier,
+			Stopping: v.State == "stopping", Resumable: v.Spec.Resumable,
+		})
 	}
-	for room < need && len(victims) > 0 {
-		count := 1
-		for count < len(victims) && room+largest(-1, count) < need {
-			count++
+	for _, stop := range planner.Place(planner.Snapshot{CardRelease: &release}, q.clock).Moves {
+		if v := q.s.Jobs[stop.Job]; v != nil && v.Machine == stop.From && v.Attempt == stop.Attempt.Number && v.Session == stop.Attempt.Session {
+			p.addJob(v)
+			room += q.cardReleaseCommitment(v, m)
 		}
-		pick := 0
-		for i, v := range victims {
-			if room+deviceShareGB(v)+largest(i, count-1) >= need {
-				pick = i
-				break
-			}
-		}
-		p.addJob(victims[pick])
-		room += deviceShareGB(victims[pick])
-		victims = slices.Delete(victims, pick, pick+1)
 	}
 	return room
 }
 
 // cardRoom adds the batch and engine releases one card needs to p.
 func (q *Queue) cardRoom(j *Job, m *Machine, need float64, batch, releaseBatch, shared bool, p *placementPlan) bool {
+	if measuredXPUCard(m) && m.MemoryError != "" {
+		return false
+	}
 	room := m.FreeMemoryGB - m.modelReservationDebtGB
-	if r, ok := q.s.BatchReleases[batchReleaseKey(m)]; ok && r.Session == m.Session && q.clock.Now().Before(r.Until) {
+	if r, ok := q.s.BatchReleases[batchReleaseKey(m)]; !measuredXPUCard(m) && ok && r.Session == m.Session && q.clock.Now().Before(r.Until) {
 		room += r.MemoryGB
 	}
 	// Co-tenants already hold their charge in room. Only exclusive work needs
@@ -391,7 +369,7 @@ func (q *Queue) cardRoom(j *Job, m *Machine, need float64, batch, releaseBatch, 
 			continue
 		}
 		if slices.Contains(p.jobs, r) {
-			room += deviceShareGB(r)
+			room += q.cardReleaseCommitment(r, m)
 			continue
 		}
 		isolateTier := isolatesDeviceTiers(m) && !j.Spec.Needs.cpuOnly() && !r.Spec.Needs.cpuOnly() && q.comparePriority(r.Spec, j.Spec) != 0
@@ -406,7 +384,7 @@ func (q *Queue) cardRoom(j *Job, m *Machine, need float64, batch, releaseBatch, 
 			victims = append(victims, r)
 		} else if releaseBatch || mustRelease {
 			p.addJob(r)
-			room += deviceShareGB(r)
+			room += q.cardReleaseCommitment(r, m)
 		}
 	}
 	var slots []*ModelSlot
@@ -432,48 +410,23 @@ func (q *Queue) cardRoom(j *Job, m *Machine, need float64, batch, releaseBatch, 
 			slots = append(slots, s)
 		}
 	}
-	room = q.fewestBatchVictims(victims, room, need, p)
-	sort.Slice(slots, func(a, b int) bool {
-		if q.slotMemory(slots[a]) != q.slotMemory(slots[b]) {
-			return q.slotMemory(slots[a]) > q.slotMemory(slots[b])
-		}
-		return slots[a].Model < slots[b].Model
-	})
-	possible, count := room, 0
+	room = q.planCardReleases(j, m, victims, room, need, p)
+	if room >= need {
+		return true
+	}
+	release := planner.CardRelease{FreeGB: room, RequiredGB: need}
+	byID := make(map[string]*ModelSlot, len(slots))
 	for _, s := range slots {
-		if possible >= need {
-			break
-		}
-		possible += q.slotMemory(s)
-		count++
+		id := slotKey(s.Machine, s.Model, s.Device)
+		byID[id] = s
+		release.Candidates = append(release.Candidates, planner.ReleaseCandidate{
+			Move: planner.Move{Slot: id, From: s.Machine, ForJob: j.ID}, MemoryGB: q.slotMemory(s), ActiveCalls: s.InFlight != 0,
+		})
 	}
-
-	if possible < need {
-		return false
+	for _, stop := range planner.Place(planner.Snapshot{CardRelease: &release}, q.clock).Moves {
+		slot := byID[stop.Slot]
+		p.addSlot(slot)
+		room += q.slotMemory(slot)
 	}
-	for count > 0 && room < need {
-		chosen := 0
-		for i, s := range slots {
-			if s.InFlight != 0 {
-				continue
-			}
-			capacity, n := room+q.slotMemory(s), 0
-			for k, other := range slots {
-				if k != i && n < count-1 {
-					capacity += q.slotMemory(other)
-					n++
-				}
-			}
-			if capacity >= need {
-				chosen = i
-				break
-			}
-		}
-		s := slots[chosen]
-		room += q.slotMemory(s)
-		p.addSlot(s)
-		slots = append(slots[:chosen], slots[chosen+1:]...)
-		count--
-	}
-	return true
+	return room >= need
 }

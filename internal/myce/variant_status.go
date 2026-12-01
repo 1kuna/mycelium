@@ -104,32 +104,6 @@ func (q *Queue) parityHostListHolds(j *Job, m *Machine) bool {
 	return !q.commandDiscoveryProduction(j) && j.Spec.ExtensionCheck == nil && production && !q.productionParityAllowed(j, m)
 }
 
-// Variant parity that holds this job on every qualified host, from the first
-// such host's reason.
-func (q *Queue) variantParityWait(j *Job) *Hold {
-	if q.commandDiscoveryProduction(j) {
-		return newHold("production_parity", commandDiscoveryParityAction)
-	}
-	_, hasPolicy := q.parityApprovals(j.Spec.Project, j.Spec.workType())
-	if !jobHasVariants(j) && !hasPolicy {
-		return nil
-	}
-	var first *Hold
-	for _, m := range q.plannerMachines() {
-		if !q.jobAllowsMachine(j, m.ID) || qualifiedExtension(j, m) == nil {
-			continue
-		}
-		h := q.variantParityHold(j, m)
-		if h == nil {
-			return nil
-		}
-		if first == nil {
-			first = h
-		}
-	}
-	return first
-}
-
 // variantParityHold is the per-target parity check: the owner's host list
 // holds, or the variant needs reference-output parity.
 func (q *Queue) variantParityHold(j *Job, m *Machine) *Hold {
@@ -184,15 +158,15 @@ func (q *Queue) projectVariantEligibility(j *Job) {
 	if terminal(j.State) || j.Spec.ExtensionCheck != nil || !j.Spec.extensionJob() {
 		return
 	}
+	scan := q.placementScan()
 	for _, e := range j.Extensions {
 		if len(e.Variants) == 0 {
 			continue
 		}
 		copy := *j
 		copy.Extensions = []Extension{e}
-		targets := q.plannerMachines()
 		for _, v := range e.Variants {
-			for _, m := range targets {
+			for _, m := range scan.machines {
 				r := VariantEligibility{Extension: safePortabilityID(e.Name) + "@" + safePortabilityID(e.Version), Digest: e.Digest, Variant: portabilityTarget(v.Target), Host: hostID(m), Device: m.Device, Target: portabilityTarget(machineTarget(m)), Freshness: q.variantFreshness(m), Reasons: []string{}}
 				if v.Target != machineTarget(m) {
 					r.Reasons = append(r.Reasons, "variant target does not match host target")
@@ -215,8 +189,10 @@ func (q *Queue) projectVariantEligibility(j *Job) {
 					if r.Qualified {
 						if j.State != "queued" {
 							r.Reasons = append(r.Reasons, "attempt already assigned; placement alternatives are evaluated after requeue")
-						} else {
-							r.Reasons = append(r.Reasons, q.variantAdmissionReasons(&copy, m)...)
+						} else if r.Freshness == "fresh" && len(r.Reasons) == 0 {
+							if wait := q.plannerTargetWait(&copy, m, scan); wait.Kind != "" {
+								r.Reasons = append(r.Reasons, string(wait.Kind))
+							}
 						}
 					}
 				}
@@ -233,66 +209,6 @@ func (q *Queue) projectVariantEligibility(j *Job) {
 		return strings.Compare(a.Extension+targetLabel(a.Variant)+a.Host+"/"+a.Device, b.Extension+targetLabel(b.Variant)+b.Host+"/"+b.Device)
 	})
 	j.VariantAdvice = q.missingVariantAdvice(j)
-}
-
-func (q *Queue) variantAdmissionReasons(j *Job, m *Machine) []string {
-	var best []string
-	for _, candidate := range q.memoryCandidates(j, m) {
-		var fit targetFit
-		q.fitsResourcesChecked(candidate, m, m.FreeMemoryGB, &fit)
-		fit.check(hostFits(m, candidate.Spec.Needs.MemoryGB, candidate.Spec.Needs.HostMemoryGB), "host memory")
-		reasons := slices.Clone(fit.failed)
-		// These are fixed dimension names, not raw worker errors or recipe paths.
-		if !q.jobAllowsMachine(candidate, m.ID) {
-			reasons = append(reasons, "job or project host restriction")
-		}
-		withoutParity := *candidate
-		withoutParity.Extensions = slices.Clone(candidate.Extensions)
-		for i := range withoutParity.Extensions {
-			withoutParity.Extensions[i].ProductionParityRequired = false
-			withoutParity.Extensions[i].Variants = slices.Clone(withoutParity.Extensions[i].Variants)
-			for k := range withoutParity.Extensions[i].Variants {
-				withoutParity.Extensions[i].Variants[k].Quality = nil
-			}
-		}
-		if !q.placementAllowed(&withoutParity, m) {
-			reasons = append(reasons, "maintenance, policy, reservation or release hold")
-		}
-		if !environmentReady(candidate, m) {
-			reasons = append(reasons, "environment preparation required")
-		}
-		if !q.workerIdle(m, candidate) {
-			reasons = append(reasons, "current attempt or exact cleanup occupies capacity")
-		}
-		if !q.checkpointReady(candidate, m) {
-			reasons = append(reasons, "durable checkpoint unavailable")
-		}
-		if q.preparationActive(m) || q.preparationStopping(m) {
-			reasons = append(reasons, "software preparation occupies capacity")
-		}
-		if q.preemptionReleasesPending(candidate) {
-			reasons = append(reasons, "selected preemption release pending")
-		}
-		if !q.preemptionPlacementAllows(candidate, m) {
-			reasons = append(reasons, "committed preemption target must assign or lose its session first")
-		}
-		if q.capReasonFor(candidate, m) != "" {
-			reasons = append(reasons, "project concurrency or resource cap")
-		}
-		if candidate.Pause != nil {
-			reasons = append(reasons, "job paused by owner")
-		}
-		if best == nil || len(reasons) < len(best) {
-			best = reasons
-		}
-		if len(reasons) == 0 {
-			return nil
-		}
-	}
-	if best == nil {
-		return []string{"no qualified variant resource envelope for this target"}
-	}
-	return best
 }
 
 func (q *Queue) missingVariantAdvice(j *Job) []string {
@@ -375,4 +291,12 @@ func (q *Queue) missingVariantAdvice(j *Job) []string {
 	}
 	slices.Sort(advice)
 	return slices.Compact(advice)
+}
+
+func (q *Queue) portabilityGapAllowed(j *Job) bool {
+	s := j.Spec
+	return len(s.RequirementReasons) == 0 && len(s.AllowedMachines) == 0 &&
+		len(s.ExcludedMachines) == 0 && len(q.s.Policies[s.Project].AllowedMachines) == 0 &&
+		(s.Needs.GPU == nil || len(s.Needs.GPU.Devices) == 0) &&
+		jobClass(s) != "production" && s.Priority != "production"
 }

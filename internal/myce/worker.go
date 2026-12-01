@@ -37,7 +37,6 @@ type Worker struct {
 	hygieneCollector     *workerHygieneCollector
 	HostHealthSource     func(context.Context) (HostHealthReading, error)
 	diskBudgetWire       *workerDiskBudgetWire
-	checkpointExpiry     *workerCheckpointExpiry
 	ownerFreezeWire      *atomic.Bool
 	toolReport           *workerToolReport // Serial check-in negotiation, shared by value copies.
 	nasInspection        *workerNASInspection
@@ -575,9 +574,6 @@ func (w Worker) startContext(ctx context.Context, s *workerStore, j Job) (starte
 	if j.Spec.Priority == "production" && j.Spec.StartBy == nil {
 		return nil, errors.New("queue start-gate protocol mismatch: production assignment has no start_by; upgrade queue and workers together")
 	}
-	if parkedStorage(&j) {
-		return nil, s.startFailure(j, launchRefused, errors.New(parkedStorageReason))
-	}
 	// Early admission refusals can be checked without an opened attempt store.
 	var recorder *stagingRecorder
 	if s != nil && w.Clock != nil {
@@ -741,7 +737,18 @@ func (w Worker) startContext(ctx context.Context, s *workerStore, j Job) (starte
 		return nil, ceilingErr
 	}
 	if pooledMemory(&j) {
-		if card := memoryPools(&j).Card; card != nil {
+		pools := memoryPools(&j)
+		if card := pools.Card; measuredCardOffer(pools, w.Machine.GPU) {
+			cards := w.boundCards()
+			if len(cards) == 0 {
+				return nil, s.recordMemoryWait(j, checkMemoryPool(card.TypicalGB, 0, 0, 0, false))
+			}
+			for _, d := range cards {
+				if err := w.checkMeasuredCard(ctx, d, card.TypicalGB, 0, 0); err != nil {
+					return nil, s.recordMemoryWait(j, err)
+				}
+			}
+		} else if card != nil {
 			free, known := 0.0, false
 			if w.MemorySource != nil {
 				value, err := w.MemorySource(ctx)
@@ -773,6 +780,9 @@ func (w Worker) startContext(ctx context.Context, s *workerStore, j Job) (starte
 	if j.FileTransport {
 		prepare = func(value Job) (string, error) { return w.prepareFileCheckpoint(value, s.dir) }
 	}
+	if j.CheckpointMigration {
+		prepare = func(value Job) (string, error) { return w.migrateLegacyCheckpoint(w.launchCtx, value, s.dir) }
+	}
 	if w.checkpointPrepare != nil {
 		prepare = w.checkpointPrepare
 	}
@@ -800,9 +810,37 @@ func (w Worker) startContext(ctx context.Context, s *workerStore, j Job) (starte
 		}
 		// A still-running copy is preparation, not evidence of a failed NAS.
 		// The independent root probe fences actual storage stalls.
-		s.checkpointUnavailable = err != nil && !errors.Is(err, errCheckpointIOPending) && !errors.Is(err, context.Canceled)
+		s.checkpointUnavailable = err != nil && !errors.Is(err, errCheckpointIOPending) &&
+			!errors.Is(err, errCheckpointMirrorPending) && !errors.Is(err, context.Canceled)
 		if err != nil {
 			return nil, fmt.Errorf("%w: %v", errWorkerCheckpoint, err)
+		}
+		if j.CheckpointMigration {
+			j.LegacyCheckpointLayout = checkpointAppLayout(j)
+			j.Checkpoint = filepath.Dir(checkpoint)
+			j.Spec.CheckpointPolicy, j.FileTransport, j.CheckpointMigration = "local_files", true, false
+			converted, err := readFileGeneration(checkpoint)
+			if err != nil {
+				return nil, err
+			}
+			if converted.Generation > 0 {
+				j.ResumeFiles = &converted
+			}
+		}
+		if j.LegacyCheckpointLayout == "" && j.Spec.localFiles() && j.ResumeFiles != nil {
+			// A previous queue can reopen the accepted file generation without
+			// knowing the job's additive layout field. Recover it from the save.
+			saved, err := readTimedFileGeneration(checkpoint)
+			if err != nil {
+				return nil, fmt.Errorf("%w: %v", errWorkerCheckpoint, err)
+			}
+			j.LegacyCheckpointLayout = saved.Checkpoint.LegacyLayout
+		}
+		if j.LegacyCheckpointLayout != "" {
+			checkpoint, err = w.prepareCheckpointApp(ctx, j)
+			if err != nil {
+				return nil, fmt.Errorf("%w: %v", errWorkerCheckpoint, err)
+			}
 		}
 	} else {
 		s.checkpointUnavailable = false
@@ -1004,6 +1042,12 @@ func (w Worker) startContext(ctx context.Context, s *workerStore, j Job) (starte
 	delete(env, "MYCE_CHECKPOINT_INTERRUPTION_SECONDS")
 	if j.Spec.localFirst() {
 		env["MYCE_CHECKPOINT_PROTOCOL"] = j.Spec.checkpointProtocol()
+	}
+	switch j.LegacyCheckpointLayout {
+	case "local_first":
+		env["MYCE_CHECKPOINT_PROTOCOL"] = localFirstProtocol
+	case implicitCheckpointLayout:
+		delete(env, "MYCE_CHECKPOINT_PROTOCOL")
 	}
 	if j.Spec.localFiles() && validRate(j.CheckpointInterruptionSeconds) {
 		env["MYCE_CHECKPOINT_INTERRUPTION_SECONDS"] = strconv.FormatFloat(j.CheckpointInterruptionSeconds, 'g', -1, 64)
@@ -1461,7 +1505,7 @@ func (w Worker) startContext(ctx context.Context, s *workerStore, j Job) (starte
 		})
 		p.mu.Unlock()
 		if result.Success {
-			if e := w.publishExtensionFiles(j, executionWork); e != nil {
+			if e := w.publishExtensionFiles(j, executionWork, s.dir); e != nil {
 				result = finalizationResult(result, "output_publication", "", e, true)
 			}
 		}
@@ -1577,6 +1621,7 @@ func (w Worker) Run(stop context.Context) error {
 	w.Client.hostRAMGateWire = &atomic.Bool{}
 	w.Client.memoryShadowWire = &atomic.Bool{}
 	w.Client.memoryStopWire = &atomic.Bool{}
+	w.Client.measuredLinuxRAM = &atomic.Bool{}
 	w.Client.sharedWire = &atomic.Bool{}
 	var stopLocally context.CancelFunc
 	if w.ServiceConfig != nil {
@@ -1596,7 +1641,6 @@ func (w Worker) Run(stop context.Context) error {
 	w.toolReport = &workerToolReport{}
 	w.ownerFreezeWire = &atomic.Bool{}
 	w.diskBudgetWire = &workerDiskBudgetWire{}
-	w.checkpointExpiry = newWorkerCheckpointExpiry()
 	if w.rootMonitor == nil {
 		w.rootMonitor = &workerRootMonitor{expected: map[string]string{}}
 	}
@@ -1662,13 +1706,6 @@ func (w Worker) Run(stop context.Context) error {
 		return err
 	}
 	w.reconcileFinishedCompilerPins(stop, s, stores)
-	legacyModels, err := modelRequests(s.dir)
-	if err != nil {
-		return err
-	}
-	if len(legacyModels) > 0 {
-		return &HTTPError{Code: "model_keeper_retired", Message: "drain detached models with the previous worker before replacing it (docs/services.md)"}
-	}
 	if len(stores) > 0 {
 		w.Machine.Session = s.state.Session
 	} else {

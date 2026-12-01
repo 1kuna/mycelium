@@ -184,10 +184,6 @@ func finalizationResult(r Result, step, output string, err error, terminal bool)
 	return r
 }
 
-func requiredOutputError(step, name string, err error) error {
-	return errors.Join(errRequiredDeliveryOutput, finalizationErrorFor(step, name, err))
-}
-
 func regularOutputError(info os.FileInfo, err error) error {
 	if err == nil && !info.Mode().IsRegular() {
 		return errors.New("file must be regular")

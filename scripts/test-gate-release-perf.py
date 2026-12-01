@@ -1,107 +1,116 @@
 #!/usr/bin/env python3
-"""Exercise release verdicts without running the timing workloads."""
+"""Exercise the private replay gate's verdict and input boundary."""
 
-from importlib.util import module_from_spec, spec_from_file_location
-from io import StringIO
+import importlib.util
+import io
 from pathlib import Path
-from subprocess import CompletedProcess
+import tempfile
 import unittest
-from unittest.mock import patch
 
 
-spec = spec_from_file_location("gate_release_perf", Path(__file__).with_name("gate-release-perf.py"))
-gate = module_from_spec(spec)
-spec.loader.exec_module(gate)
+SPEC = importlib.util.spec_from_file_location("gate", Path(__file__).with_name("gate-release-perf.py"))
+gate = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(gate)
 
 
-def checkin(duration, bound_failed=False, extra_error=""):
-    name = gate.CHECKIN
-    measurement = ("    status_read_contention_test.go:145: 100 check-ins with 62 "
-                   f"concurrent observation readers: p99={duration} max=650ms\n")
-    if bound_failed:
-        diagnostic = ("    status_read_contention_test.go:31: "
-                      f"check-in p99 {duration} exceeds half the 1s heartbeat interval\n")
-        output = f"--- FAIL: {name}\n{measurement}{extra_error}{diagnostic}FAIL\n"
-        return CompletedProcess([], 1, stdout=output)
-    output = f"{name}-4\t1\t1000 ns/op\n--- BENCH: {name}-4\n{measurement}PASS\n"
-    return CompletedProcess([], 0, stdout=output)
+def report(load, checkins=(5, 7, 10), jobs=None, offer_round=None):
+    jobs = {"job-1": "worker-a", "job-2": ""} if jobs is None else jobs
+    return {"load_ns": load * 1_000_000_000,
+            "phases_ns": {"load_record_rows": load * 1_000_000_000},
+            "checkin_ns": [ms * 1_000_000 for ms in checkins],
+            "jobs": jobs,
+            "offer_round": {job: 1 for job, dest in jobs.items() if dest} if offer_round is None else offer_round,
+            "workers": 1}
 
 
-def other_benchmarks(production_failed=False):
-    retained, fan_out, production = gate.OTHER_BENCHMARKS
-    output = f"{retained}-4\t1\t1000 ns/op\n{fan_out}-4\t1\t1000 ns/op\n"
-    if production_failed:
-        output += f"--- FAIL: {production}\n    prod_test.go:166: production latency 15s exceeds 15s target\nFAIL\n"
-        return CompletedProcess([], 1, stdout=output)
-    return CompletedProcess([], 0, stdout=output + f"{production}-4\t1\t1000 ns/op\nPASS\n")
+class ReplayGate(unittest.TestCase):
+    def verdict(self, old, new):
+        output = io.StringIO()
+        passed = gate.compare(old, new, output)
+        return passed, output.getvalue()
 
-
-class ReleasePerfTests(unittest.TestCase):
-    def evaluate(self, results, revision="a" * 40):
-        report, log = StringIO(), StringIO()
-        with patch.object(gate, "prepare_baseline"), patch.object(gate, "build"), \
-                patch.object(gate, "bench", side_effect=results) as bench:
-            passed = gate.run_gate(report, log, Path("candidate"), Path("scratch"), revision)
-        return passed, report.getvalue(), bench.call_args_list
-
-    def test_paired_candidate_passes_even_when_standalone_and_baseline_miss(self):
-        passed, report, calls = self.evaluate([
-            checkin("604.494ms", bound_failed=True),
-            checkin("550.332ms", bound_failed=True),
-            checkin("499.999999ms"),
-            other_benchmarks(),
-        ])
-        self.assertTrue(passed)
-        self.assertIn("Standalone check-in (informational): FAIL (604.494 ms)", report)
-        self.assertIn("Paired check-in PASS (candidate < 500 ms): "
-                      "candidate 499.999999 ms, deployed baseline 550.332 ms", report)
-        self.assertEqual([(call.args[2], call.args[-1]) for call in calls], [
-            (Path("candidate"), (gate.CHECKIN,)),
-            (Path("scratch/baseline"), (gate.CHECKIN,)),
-            (Path("candidate"), (gate.CHECKIN,)),
-            (Path("candidate"), gate.OTHER_BENCHMARKS),
-        ])
-
-    def test_paired_candidate_fails_at_the_bound_even_when_standalone_passes(self):
-        passed, report, _ = self.evaluate([
-            checkin("252.452ms"), checkin("383.342ms"), checkin("500ms", bound_failed=True),
-            other_benchmarks(),
-        ])
+    def test_incident_startup_regression_fails(self):
+        passed, output = self.verdict(report(14), report(134))
         self.assertFalse(passed)
-        self.assertIn("Paired check-in FAIL (candidate < 500 ms): "
-                      "candidate 500 ms, deployed baseline 383.342 ms", report)
+        self.assertIn("14.000 -> 134.000 (9.57x) REGRESSION", output)
+        self.assertIn("load_record_rows", output)
 
-    def test_missing_deployed_source_id_fails_before_running_benchmarks(self):
-        passed, report, calls = self.evaluate([], revision="")
-        self.assertFalse(passed)
-        self.assertIn("missing or invalid deployed baseline", report)
-        self.assertEqual(calls, [])
+    def test_startup_bound_includes_exactly_one_and_a_half(self):
+        self.assertTrue(self.verdict(report(14), report(21))[0])
+        self.assertFalse(self.verdict(report(14), report(21.001))[0])
 
-    def test_missing_paired_candidate_measurement_fails_even_on_zero_exit(self):
-        passed, report, _ = self.evaluate([
-            checkin("252.452ms"), checkin("383.342ms"), CompletedProcess([], 0, stdout="PASS\n"),
-            other_benchmarks(),
-        ])
+    def test_bounded_checkin_jitter_and_regression(self):
+        self.assertTrue(self.verdict(report(14), report(14, (7, 10, 20)))[0])
+        passed, output = self.verdict(report(14), report(14, (7, 10, 21)))
         self.assertFalse(passed)
-        self.assertIn("candidate ERROR (expected one check-in p99 measurement", report)
+        self.assertIn("check-in p99 (ms): 10.000 -> 21.000", output)
 
-    def test_paired_baseline_workload_error_cannot_count_as_a_latency_miss(self):
-        baseline = checkin("550.332ms", bound_failed=True, extra_error=(
-            "    status_read_contention_test.go:141: observation load interrupted the production sentinel\n"))
-        passed, report, _ = self.evaluate([
-            checkin("252.452ms"), baseline, checkin("267.802ms"), other_benchmarks(),
-        ])
-        self.assertFalse(passed)
-        self.assertIn("deployed baseline ERROR (check-in benchmark errored (exit 1)", report)
+    def test_new_offer_passes_lost_offer_and_moves_fail(self):
+        old = report(14)
+        for jobs, expected, label in (
+            ({"job-1": "worker-a", "job-2": "worker-b"}, True, "NEW OFFER"),
+            ({"job-1": "", "job-2": ""}, False, "REGRESSION"),
+            ({"job-1": "worker-b", "job-2": ""}, False, "REVIEW PLACEMENT"),
+            ({"job-1": "worker-a/card-1", "job-2": ""}, False, "REVIEW PLACEMENT"),
+            ({"job-1": "worker-a"}, False, "SNAPSHOT DIFFERENCE"),
+        ):
+            with self.subTest(jobs=jobs):
+                passed, output = self.verdict(old, report(14, jobs=jobs))
+                self.assertEqual(passed, expected)
+                self.assertIn(label, output)
 
-    def test_production_start_still_binds(self):
-        passed, report, _ = self.evaluate([
-            checkin("252.452ms"), checkin("383.342ms"), checkin("267.802ms"),
-            other_benchmarks(production_failed=True),
-        ])
+    def test_offering_paused_work_is_a_regression(self):
+        old = report(14)
+        old["paused"] = {"job-2": True}
+        new = report(14, jobs={"job-1": "worker-a", "job-2": "worker-b"})
+        passed, output = self.verdict(old, new)
         self.assertFalse(passed)
-        self.assertIn("Paired check-in PASS", report)
-        self.assertIn("BenchmarkDevProductionStart FAIL", report)
+        self.assertIn("REGRESSION (paused job offered)", output)
+
+    def test_later_offer_on_same_worker_is_a_regression(self):
+        old = report(14, offer_round={"job-1": 2})
+        self.assertTrue(self.verdict(old, report(14))[0])
+        passed, output = self.verdict(old, report(14, offer_round={"job-1": 3}))
+        self.assertFalse(passed)
+        self.assertIn("worker-a (2) -> worker-a (3) REGRESSION (later offer)", output)
+
+    def test_input_refuses_active_checkout_and_open_databases(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d).resolve()
+            db = root / "queue.db"
+            db.write_bytes(b"SQLite format 3\0")
+            db.chmod(0o600)
+            self.assertEqual(gate.private_copy(db), db)
+            db.chmod(0o644)
+            with self.assertRaisesRegex(ValueError, "private"):
+                gate.private_copy(db)
+            db.chmod(0o600)
+            for suffix in (".lock", "-wal", "-shm", "-journal"):
+                sidecar = root / (db.name + suffix)
+                sidecar.touch()
+                with self.assertRaisesRegex(ValueError, "sidecars or a queue lock"):
+                    gate.private_copy(db)
+                sidecar.unlink()
+            (root / ".git").touch()
+            with self.assertRaisesRegex(ValueError, "outside Git checkouts"):
+                gate.private_copy(db)
+
+    def test_each_leg_gets_an_independent_copy(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d).resolve()
+            db = root / "snapshot.db"
+            db.write_bytes(b"original")
+            workers = root / "workers.json"
+            workers.write_bytes(b'{"machines":[]}')
+            a, b = root / "deployed", root / "candidate"
+            gate.prepare_run(db, None, a, workers=workers)
+            gate.prepare_run(db, None, b, workers=workers)
+            (a / "queue.db").write_bytes(b"modified")
+            (a / "workers.json").write_bytes(b"modified")
+            self.assertEqual((b / "queue.db").read_bytes(), b"original")
+            self.assertEqual((b / "workers.json").read_bytes(), b'{"machines":[]}')
+            self.assertEqual(db.read_bytes(), b"original")
+            self.assertEqual(workers.read_bytes(), b'{"machines":[]}')
 
 
 if __name__ == "__main__":

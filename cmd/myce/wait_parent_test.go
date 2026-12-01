@@ -1,41 +1,17 @@
 package main
 
 import (
-	"context"
 	"io"
+	"mycelium/internal/cli"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
-	"sync/atomic"
 	"testing"
 	"time"
 )
-
-func TestWaitParentDeath(t *testing.T) {
-	var parent atomic.Int64
-	parent.Store(42)
-	ctx, cancel := waitParentContext(context.Background(), 42, time.Millisecond, func() int { return int(parent.Load()) })
-	defer cancel()
-	if ctx.Err() != nil {
-		t.Fatal("living parent cancelled")
-	}
-	parent.Store(1)
-	select {
-	case <-ctx.Done():
-	case <-time.After(devTestTimeout):
-		t.Fatal("parent death did not end wait")
-	}
-}
-func TestWaitParentAlreadyOrphaned(t *testing.T) {
-	ctx, cancel := waitParentContext(context.Background(), 1, time.Second, func() int { return 1 })
-	defer cancel()
-	if ctx.Err() == nil {
-		t.Fatal("already orphaned wait continued")
-	}
-}
 
 func TestWaitParentProcessHelper(t *testing.T) {
 	mode := os.Getenv("MYCE_PARENT_TEST_MODE")
@@ -59,17 +35,15 @@ func TestWaitParentProcessHelper(t *testing.T) {
 		}
 		t.Fatal("child never read job")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	var err error
+	auth := []string{"--queue", os.Getenv("MYCE_PARENT_TEST_QUEUE"), "--token", "fixture"}
+	args := append([]string{"wait"}, append(auth, "job", "--timeout", "5s")...)
 	if os.Getenv("MYCE_PARENT_TEST_COMMAND") == "run" {
-		err = runCommand(ctx, []string{"--queue", os.Getenv("MYCE_PARENT_TEST_QUEUE"), "--token", "fixture", "--", "true"}, io.Discard, io.Discard)
-	} else {
-		err = waitCommand(ctx, []string{"job", "--queue", os.Getenv("MYCE_PARENT_TEST_QUEUE"), "--token", "fixture", "--timeout", "5s"}, io.Discard, io.Discard)
+		args = append([]string{"run"}, append(auth, "--", "true")...)
 	}
+	err := cli.Run(args)
 	// Publish only complete contents; the parent reads as soon as exit exists.
 	exit := filepath.Join(dir, "exit")
-	if e := os.WriteFile(exit+".tmp", []byte(strconv.Itoa(exitCode(err))), 0600); e != nil {
+	if e := os.WriteFile(exit+".tmp", []byte(strconv.Itoa(cli.ExitStatus(err))), 0600); e != nil {
 		t.Fatal(e)
 	}
 	if e := os.Rename(exit+".tmp", exit); e != nil {
@@ -108,7 +82,7 @@ func testObserverParentExit(t *testing.T, command string) {
 		if data, err := os.ReadFile(filepath.Join(dir, "exit")); err == nil {
 			expected := 4
 			if command == "run" {
-				expected = runDetachedExit
+				expected = cli.RunDetachedExit
 			}
 			if string(data) != strconv.Itoa(expected) {
 				t.Fatalf("orphan exit code %s, want %d", data, expected)

@@ -127,7 +127,7 @@ func (q *Queue) attemptFilesDispositionWithReleaseCheck(r AttemptFilesRequest, r
 	}
 	if r.Checkpoint {
 		if j.Spec.localFiles() && r.CheckpointMarker != nil && r.Attempt < j.Attempt &&
-			!j.FilesExpired && !parkedStorageCustody(j) {
+			!j.FilesExpired {
 			for _, save := range j.FileCheckpoints {
 				if marker, ok := save.Files[generationMarker]; ok && marker == *r.CheckpointMarker {
 					return AttemptFilesDisposition{Reclaim: true, Reason: "superseded_file_generation"}
@@ -139,9 +139,6 @@ func (q *Queue) attemptFilesDispositionWithReleaseCheck(r AttemptFilesRequest, r
 		}
 		until := j.FinishedAt.Add(q.expiryGrace())
 		return AttemptFilesDisposition{Reclaim: !q.clock.Now().Before(until), Reason: "checkpoint_retention", Until: &until}
-	}
-	if parkedStorageCustody(j) {
-		return keep("parked_storage_custody")
 	}
 	// A released attempt the job has moved past (interrupted, yielded, preempted,
 	// requeued) can never be accepted: results, delivery and partial-output
@@ -190,6 +187,7 @@ type attemptFilesCollector struct {
 	ctx         context.Context
 	mountPoints func() ([]string, error)
 	resolve     func(string, int) (AttemptFilesDisposition, error)
+	checkpoint  func(string, int) (AttemptFilesDisposition, error)
 	// batch answers a whole pass at once; prefetch fills known from it so
 	// disposition needs no request per folder.
 	batch  func([]Execution) ([]AttemptFilesDisposition, error)
@@ -240,11 +238,9 @@ func (w Worker) retainWorkerFiles(ctx context.Context, dir string, now time.Time
 		err := w.Client.Call(ctx, "POST", "/api/workers/attempt-files/batch", AttemptFilesBatchRequest{Machine: w.Machine.ID, Attempts: attempts}, &reply)
 		return reply.Dispositions, err
 	}
-	err := errors.Join(pruneWorkerLogs(dir, "", now, w.LogRetention), pruneAttemptFiles(dir, now, c), pruneAttemptState(dir, now, w.LogRetention))
 	// Checkpoint folders need their own positively identified durable copy
 	// before early disposal. Otherwise use the terminal retention window.
-	c.batch, c.known = nil, nil
-	c.resolve = func(id string, attempt int) (AttemptFilesDisposition, error) {
+	c.checkpoint = func(id string, attempt int) (AttemptFilesDisposition, error) {
 		parent := filepath.Join(dir, "local-checkpoints", id, strconv.Itoa(attempt))
 		path := attemptCheckpoint(Job{Checkpoint: parent, Attempt: attempt})
 		save, _ := readFileGeneration(path)
@@ -266,19 +262,25 @@ func (w Worker) retainWorkerFiles(ctx context.Context, dir string, now time.Time
 		}
 		return d, err
 	}
-	err = errors.Join(err, pruneAttemptFilesAt(dir, "local-checkpoints", now, c))
+	err := sweepWorkerFiles(dir, "", now, w.LogRetention, c, "job-files", "attempt-publication", "local-checkpoints")
 	w.hygieneCollector.recordScratch(c.report)
 	log.Printf("worker scratch retention: retained_bytes=%d reclaimed_bytes=%d retained_bytes_by_reason=%v", c.report.RetainedBytes, c.report.ReclaimedBytes, c.report.Reasons)
 	return err
 }
 
-func (c *attemptFilesCollector) disposition(job, name string) (AttemptFilesDisposition, error) {
+func (c *attemptFilesCollector) disposition(job, name string, checkpoint bool) (AttemptFilesDisposition, error) {
 	if c == nil {
 		return AttemptFilesDisposition{Reason: "unique_unreleased"}, nil
 	}
 	attempt, ok := attemptFolderNumber(name)
 	if !ok {
 		return AttemptFilesDisposition{Reason: "unknown_folder"}, nil
+	}
+	if checkpoint {
+		if c.checkpoint == nil {
+			return AttemptFilesDisposition{Reason: "checkpoint_custody"}, nil
+		}
+		return c.checkpoint(job, attempt)
 	}
 	if d, ok := c.known[attemptFolder{job, attempt}]; ok {
 		return d, nil

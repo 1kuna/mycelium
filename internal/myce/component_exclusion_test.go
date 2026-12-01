@@ -32,11 +32,14 @@ func TestComponentExclusionDev(t *testing.T) {
 		}
 		return len(s.Workers) == 1 && len(s.Workers[0].Machine.Devices) == 3
 	})
-	zero := uint64(0)
-	r := ComponentExclusionRequest{Action: "add", Selector: "host=fake-host;devices=0,1", SetBy: "dev-operator", Reason: "exercise list selector", IfRevision: &zero}
-	var p ComponentExclusion
-	if err := c.Call(ctx, "POST", "/api/exclusions", r, &p); err != nil {
+	r := ComponentExclusionRequest{Action: "add", Selector: "host=fake-host;devices=0,1", SetBy: "dev-operator", Reason: "exercise list selector"}
+	p, err := c.UpdateExclusion(ctx, r)
+	if err != nil {
 		t.Fatal(err)
+	}
+	active, err := c.ActiveExclusions(ctx)
+	if err != nil || len(active) != 1 || active[0].Selector != p.Selector {
+		t.Fatal("active exclusion missing", err)
 	}
 	jobs := make([]Job, 3)
 	for i, id := range []string{"0", "1", "2"} {
@@ -59,9 +62,13 @@ func TestComponentExclusionDev(t *testing.T) {
 			t.Fatal("excluded device ran", got)
 		}
 	}
-	r.Action, r.Selector, r.Reason, r.IfRevision = "remove", p.Selector, "", &p.Revision
-	if err := c.Call(ctx, "POST", "/api/exclusions", r, nil); err != nil {
+	r.Action, r.Selector, r.Reason = "remove", p.Selector, ""
+	if _, err := c.UpdateExclusion(ctx, r); err != nil {
 		t.Fatal(err)
+	}
+	active, err = c.ActiveExclusions(ctx)
+	if err != nil || len(active) != 0 {
+		t.Fatal("removed exclusion stayed active", err)
 	}
 	await(t, func() bool { return get(jobs[0].ID).State == "succeeded" && get(jobs[1].ID).State == "succeeded" })
 }
@@ -211,6 +218,12 @@ func TestComponentExclusionSelectors(t *testing.T) {
 			}
 			changeExclusion(t, q, p.Selector, "remove")
 			r := assignedJob(machineCheck(t, q, m))
+			if tc.cpuBlocked && r != nil && r.ID == cj.ID {
+				// Clearing a whole-host exclusion restores the queued CPU
+				// job as well. The order of those dispatches is independent.
+				finish(t, q, r, true)
+				r = assignedJob(machineCheck(t, q, m))
+			}
 			if r == nil || !slices.ContainsFunc(blockedJobs, func(j *Job) bool { return j.ID == r.ID }) {
 				t.Fatal("removal failed to restore capacity", r)
 			}

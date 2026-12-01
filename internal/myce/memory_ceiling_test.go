@@ -497,7 +497,7 @@ func TestHostMemoryBudgetAppliesAcrossCards(t *testing.T) {
 	}
 	finish(t, q, r.Job, true)
 	if r := check(t, q, b, nil); r.Job == nil || r.Job.ID != second.ID {
-		t.Fatal("released budget not reused")
+		t.Fatalf("released budget not reused: hold=%+v", job(t, q, second.ID).Hold)
 	}
 	if hostFits(&a, 0, 0) {
 		t.Fatal("undeclared job bypassed capped host")
@@ -611,7 +611,8 @@ func TestMemoryCeilingWorkerOOMBeforeExecApproval(t *testing.T) {
 				t.Fatalf("unexpected launch outcome: %+v", r)
 			}
 			if tc.oom {
-				f := resourceStopFinding(&j, r.ExecutionCause)
+				j.State, j.ExecutionCause = "failed", r.ExecutionCause
+				f := statusJobValue(&j).Finding
 				if r.ExecutionCause.Class != "oom" || r.MemoryPeak == nil || r.MemoryPeak.Events == nil || r.MemoryPeak.Events.OOMKill != 2 ||
 					f == nil || f.Code != "out_of_memory" || !strings.Contains(f.Action, "needs.memory_gb") {
 					t.Fatalf("lost kernel evidence or resize guidance: %+v, %+v", r, f)

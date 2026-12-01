@@ -27,28 +27,55 @@ const (
 )
 
 // targetOccupied: an attempt or a loaded model holds this card or CPU pool.
-func (q *Queue) targetOccupied(t *Machine) bool {
+func (q *Queue) targetActivity(t *Machine) (occupied bool, activity string) {
+	activity = slotIdle
 	for _, j := range q.liveJobs() {
-		if batchReservesCapacity(j) && (batchOnTarget(j, t) || t.Devices != nil && t.GPU == "cpu" && j.Machine == t.ID && j.Spec.Needs.cpuOnly()) {
-			return true
+		if !batchReservesCapacity(j) || !(batchOnTarget(j, t) || t.Devices != nil && t.GPU == "cpu" && j.Machine == t.ID && j.Spec.Needs.cpuOnly()) {
+			continue
+		}
+		occupied = true
+		if j.StartedAt != nil && j.Session == t.Session {
+			if jobClass(j.Spec) == "production" {
+				return true, slotProduction
+			}
+			activity = slotRunning
 		}
 	}
 	if t.GPU == "cpu" || t.Devices == nil {
 		for _, prep := range q.s.PreparationPlans {
 			if prep.Machine == t.ID && prep.Session == t.Session && prep.Kind == "environment" {
-				return true
+				occupied = true
 			}
 		}
 		if m := q.s.Machines[t.ID]; m != nil && q.untrackedPreparations(m) > 0 {
-			return true
+			occupied = true
 		}
 	}
+	unknown := false
 	for _, slot := range q.s.ModelSlots {
-		if slotOnTarget(slot, t) && slotReservesMemory(slot) && slot.State != "unloaded" {
-			return true
+		if !slotOnTarget(slot, t) || !slotReservesMemory(slot) || slot.State == "unloaded" {
+			continue
 		}
+		occupied = true
+		if slot.Session != t.Session || slot.InFlight == 0 {
+			continue
+		}
+		started := 0
+		for _, call := range q.calls {
+			if call.Machine == slot.Machine && call.Session == slot.Session && call.Attempt == slot.Attempt && call.Model == slot.Model && call.StartedAt != nil {
+				if jobClass(callJob(call).Spec) == "production" {
+					return true, slotProduction
+				}
+				activity = slotRunning
+				started++
+			}
+		}
+		unknown = unknown || started < slot.InFlight
 	}
-	return false
+	if unknown {
+		activity = ""
+	}
+	return occupied, activity
 }
 
 // measuredFitBlocker names what kept a refused job off target t when it fits
@@ -70,13 +97,21 @@ func (q *Queue) measuredFitBlocker(j *Job, t *Machine, kind string) string {
 	if t.EffectiveCPUCores > 0 && jobCPUCharge(c, t) > t.FreeCPUCores {
 		return "" // The memory counterfactual does not free any cores.
 	}
-	l := q.hostMemoryLedgers[t.ID]
-	if l == nil || !l.AvailableKnown {
-		return ""
+	var room, releasable float64
+	if usesMeasuredRAM(t) {
+		if t.HostMemory == nil {
+			return ""
+		}
+		room = t.HostMemory.RoomGB
+	} else {
+		l := q.hostMemoryLedgers[t.ID]
+		if l == nil || !l.AvailableKnown {
+			return ""
+		}
+		room, releasable = l.SignedRoomGB, q.releasableGrowth(t, l)
 	}
 	// The live host and any measured worker refusal must both support the
 	// counterfactual. A device-only discount cannot cure a host RAM shortage.
-	room, releasable := l.SignedRoomGB, q.releasableGrowth(t, l)
 	projected := q.launchCapacityProjection(c, t)
 	room = min(room, projected.FreeHostMemoryGB-projected.hostReservationDebtGB)
 	card := ""
@@ -167,6 +202,8 @@ func ownMeasuredPeak(j *Job) (float64, bool) {
 
 // UtilizationReport integrates the same slot intervals for status and efficiency.
 type UtilizationReport struct {
+	nonProductionHours     float64
+	nonProductionBusyHours float64
 	Since                  time.Time          `json:"since"`
 	Through                time.Time          `json:"through"`
 	IdleCardHoursWhileWait float64            `json:"idle_card_hours_while_work_waited"`

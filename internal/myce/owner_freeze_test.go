@@ -196,7 +196,10 @@ func TestOwnerFreezeDevJourney(t *testing.T) {
 	stopped := slices.ContainsFunc(got.AttemptHistory, func(outcome AttemptOutcome) bool {
 		return outcome.Attempt == first.Attempt && outcome.Reason == ownerPressureStop
 	})
-	if got.Losses != first.Losses || !stopped || got.Copies[0].MoveReason != moveSharedPressure {
+	moved := slices.ContainsFunc(got.Copies, func(copy Copy) bool {
+		return copy.Attempt == first.Attempt && copy.Machine == first.Machine && copy.Session == first.Session && copy.MoveReason == moveSharedPressure
+	})
+	if got.Losses != first.Losses || !stopped || !moved {
 		t.Fatalf("critical memory pressure changed loss or missed attempt history: attempt=%d losses=%d before=%d reason=%s history=%+v",
 			first.Attempt, got.Losses, first.Losses, got.Reason, got.AttemptHistory)
 	}

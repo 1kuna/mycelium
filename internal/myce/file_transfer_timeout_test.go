@@ -70,7 +70,7 @@ func TestDownloadResultIdleTimeoutNotWholeRequest(t *testing.T) {
 		c.HTTP = &http.Client{Timeout: 200 * time.Millisecond}
 		c.transferIdle = 250 * time.Millisecond
 		start := time.Now()
-		err = c.downloadResultFile(ctx, job.OutputRefs["result"], dest)
+		err = c.DownloadFileAtomically(ctx, job.OutputRefs["result"], dest)
 		if err == nil && time.Since(start) <= c.HTTP.Timeout {
 			t.Fatal("stream did not outlast the ordinary HTTP timeout")
 		}

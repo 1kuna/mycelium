@@ -110,7 +110,7 @@ func TestDevJobRecordExpiryProof(t *testing.T) {
 			q := d.Queue
 			q.mu.RLock()
 			for id, j := range q.s.Jobs {
-				t.Logf("%s state=%s fin=%v files=%v/%v logs=%v ck=%+v/%v deps=%d sched=%v now=%v", id, j.State, j.FinishedAt, hasJobFiles(j), j.FilesExpired, q.records.logs.scheduled[id], q.records.checkpointExpiry[id], q.records.checkpointUndated[id], q.records.dependents[id], q.records.history.scheduled[id], q.clock.Now())
+				t.Logf("%s state=%s fin=%v files=%v/%v logs=%v legacy_checkpoint=%v deps=%d sched=%v now=%v", id, j.State, j.FinishedAt, hasJobFiles(j), j.FilesExpired, q.records.logs.scheduled[id], q.retainsLegacyCheckpoint(j), q.records.dependents[id], q.records.history.scheduled[id], q.clock.Now())
 				break
 			}
 			q.mu.RUnlock()

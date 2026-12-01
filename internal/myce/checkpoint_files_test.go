@@ -114,7 +114,7 @@ func TestLocalFilesMirrorResumeAndWorkerMigration(t *testing.T) {
 		return job(t, q, j.ID).CheckpointMirrors[checkpointMirrorKey(j.Attempt, 1)].Delivery.State == "failed"
 	})
 	m := job(t, q, j.ID).CheckpointMirrors[checkpointMirrorKey(j.Attempt, 1)]
-	dest := fileGenerationMirrorPath(m.Prefix, j.ID, j.Attempt)
+	dest := filepath.Join(m.Prefix, j.ID, strconv.Itoa(j.Attempt))
 	stage := filepath.Join(q.root, filepath.Dir(dest), ".delivery-1")
 	staged, err := os.Stat(filepath.Join(stage, model))
 	if err != nil {
@@ -154,17 +154,14 @@ func TestLocalFilesMirrorResumeAndWorkerMigration(t *testing.T) {
 		t.Fatal("superseded worker bytes still retained", err)
 	}
 
-	// The NAS copy is authoritative after receipt. All spool references can
-	// be collected and restore succeeds without the original worker or queue copy.
+	// Keep the accepted floor in the queue store. The verified mirror covers
+	// earlier generations and can restore a blob reclaimed by an older release.
 	q.mu.RLock()
 	refs := q.captureFileReferences(true, nil, nil, false)
 	q.mu.RUnlock()
 	for _, ref := range second.Files {
-		if !refs[ref.SHA256].collectionEligible() {
-			t.Fatal("verified mirror still pins spool bytes", ref)
-		}
-		if err = os.Remove(q.files.blob(ref)); err != nil {
-			t.Fatal(err)
+		if refs[ref.SHA256].collectionEligible() {
+			t.Fatal("an active resume floor could be collected", ref)
 		}
 	}
 	release := result(&j, false)
@@ -185,17 +182,43 @@ func TestLocalFilesMirrorResumeAndWorkerMigration(t *testing.T) {
 	if got := job(t, q, j.ID).Progress; got != 2 {
 		t.Fatal("resumed attempt heartbeat regressed the floor", got)
 	}
-	next.Checkpoint = t.TempDir()
-	other := localWorker(t, q, *next)
-	restored, err := other.prepareFileCheckpoint(*next, t.TempDir())
-	if err != nil {
+	restore := func() {
+		t.Helper()
+		next.Checkpoint = t.TempDir()
+		other := localWorker(t, q, *next)
+		restored, err := other.prepareFileCheckpoint(*next, t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		for name, ref := range second.Files {
+			if err := verifyFile(t.Context(), filepath.Join(restored, name), ref); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := os.Rename(q.root, offline); err != nil {
+		t.Fatal(err)
+	}
+	restore()
+	if err := os.Rename(offline, q.root); err != nil {
 		t.Fatal(err)
 	}
 	for name, ref := range second.Files {
-		if err = verifyFile(context.Background(), filepath.Join(restored, name), ref); err != nil {
+		path := q.files.blob(ref)
+		if name == generationMarker {
+			data, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			data[0] ^= 1
+			if err := os.WriteFile(path, data, 0600); err != nil {
+				t.Fatal(err)
+			}
+		} else if err := os.Remove(path); err != nil {
 			t.Fatal(err)
 		}
 	}
+	restore()
 	if _, err := w.publishFileCheckpoint(j, t.TempDir()); !stale(err) {
 		t.Fatal("replaced attempt replay was not rejected", err)
 	}
@@ -344,7 +367,7 @@ func TestLocalFilesStopPublishesOnlyAcknowledgementRequestedByWriter(t *testing.
 }
 
 func captureCheckpoint(root, parent string, observers ...*storageObserver) (string, FileCheckpoint, error) {
-	return captureCheckpointContext(context.Background(), root, parent, observers...)
+	return captureLegacyCheckpoint(context.Background(), root, parent, implicitCheckpointLayout, observers...)
 }
 
 func (w Worker) publishFileCheckpoint(j Job, parent string) (int64, error) {

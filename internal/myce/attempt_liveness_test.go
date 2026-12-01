@@ -68,6 +68,9 @@ func TestAttemptStallLearnedDurationAndProgress(t *testing.T) {
 					t.Fatalf("observation %d: %+v", i, got)
 				}
 			}
+			if err := q.Tick(); err != nil {
+				t.Fatal(err)
+			}
 			alerts := alertsOf(q, "stalled")
 			if channel != "quiet" {
 				if len(alerts) != 0 {
@@ -101,6 +104,9 @@ func TestAttemptStallLearnedDurationAndProgress(t *testing.T) {
 			r.ApplicationProgress = progressReport(2, 100, "records")
 			r.ApplicationProgress.UpdatedAt = clock.Now()
 			if _, err := q.Checkin(Checkin{Machine: m, period: 5 * time.Second, AttemptProtocol: keyedAttemptProtocol, Attempts: []AttemptReport{r}}); err != nil {
+				t.Fatal(err)
+			}
+			if err := q.Tick(); err != nil {
 				t.Fatal(err)
 			}
 			if recovered := readWait(); recovered.Stall != nil || recovered.Revision <= got.Revision || alertsOf(q, "stalled")[0].State != "closed" {

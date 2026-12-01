@@ -241,16 +241,18 @@ func (q *Queue) RetryEnvironment(worker, key string, target ExecutionTarget, con
 }
 
 func (q *Queue) environmentFailureBlocked(j *Job, m *Machine) bool {
-	if environmentReady(j, m) {
-		return false
-	}
+	return !environmentReady(j, m) && q.blockedEnvironmentReport(j, m) != nil
+}
+
+func (q *Queue) blockedEnvironmentReport(j *Job, m *Machine) *EnvironmentReport {
 	keys := environmentFailureKeys(j, m)
-	for _, r := range m.EnvironmentReports {
-		if environmentReportMatches(r, m) && slices.Contains(keys, r.Key) && q.environmentReportBlocked(r) {
-			return true
+	for i := range m.EnvironmentReports {
+		r := &m.EnvironmentReports[i]
+		if environmentReportMatches(*r, m) && slices.Contains(keys, r.Key) && q.environmentReportBlocked(*r) {
+			return r
 		}
 	}
-	return false
+	return nil
 }
 
 // A known failed sidecar still blocks this target when an earlier member has
@@ -274,50 +276,4 @@ func environmentFailureKeys(j *Job, m *Machine) []string {
 
 func (q *Queue) environmentReportBlocked(r EnvironmentReport) bool {
 	return (r.State == "failed" || r.State == "uploading") && (environmentFailureKind(r) != "transient" || r.RetryAt == nil || q.clock.Now().Before(*r.RetryAt))
-}
-
-func (q *Queue) environmentFailureWaitingReason(j *Job, machines map[string]*Machine) string {
-	reason := ""
-	allFailed := true
-	retryReason := ""
-	for _, id := range sortedPortabilityKeys(machines) {
-		m := machines[id]
-		if !q.placementAllowed(j, m) || !jobTargetMatches(j, m) || !environmentCanRun(j, m) || j.Spec.Needs.cpuOnly() != (m.GPU == "cpu") {
-			continue
-		}
-		if !q.inventoryFresh(q.s.Machines[m.ID]) {
-			continue
-		}
-		capacity := q.qualificationCapacity(m)
-		compatible := false
-		for _, candidate := range q.memoryCandidates(j, m) {
-			if hostFits(&capacity, candidate.Spec.Needs.MemoryGB, candidate.Spec.Needs.HostMemoryGB) && q.fitsResources(candidate, &capacity, capacity.TotalMemoryGB) {
-				compatible = true
-				break
-			}
-		}
-		if !compatible {
-			continue
-		}
-		if !q.environmentFailureBlocked(j, m) {
-			return ""
-		}
-		keys := environmentFailureKeys(j, m)
-		for _, r := range m.EnvironmentReports {
-			if environmentReportMatches(r, m) && slices.Contains(keys, r.Key) && q.environmentReportBlocked(r) {
-				if environmentFailureKind(r) == "transient" {
-					allFailed = false
-					retryReason = environmentFailureReason(r, j.Spec.Logs != "none")
-				}
-				reason = environmentFailureReason(r, j.Spec.Logs != "none")
-			}
-		}
-	}
-	if reason != "" && allFailed {
-		return "no-buildable-worker: every freshly observed compatible worker failed; " + reason
-	}
-	if retryReason != "" {
-		return retryReason
-	}
-	return reason
 }

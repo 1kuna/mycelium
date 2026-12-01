@@ -13,6 +13,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"mycelium/internal/filestore"
 )
 
 // Scaled shape from #181: retained jobs, durable keyed answers, and frozen
@@ -395,7 +397,7 @@ func TestExtensionBundleStoreRejectsCorruptReference(t *testing.T) {
 		reopened.Close()
 		t.Fatal("startup accepted corrupt frozen bundle")
 	}
-	if !strings.Contains(err.Error(), "integrity") && !strings.Contains(err.Error(), "mismatch") {
+	if !errors.Is(err, filestore.ErrIntegrity) {
 		t.Fatal(err)
 	}
 }

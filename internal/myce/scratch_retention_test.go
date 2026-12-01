@@ -45,7 +45,6 @@ func TestAttemptFilesBatchUsesOneWriterTurn(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	admissionWaitBenchmarkSettle(q)
 
 	attempts := []Execution{
 		{ID: current.ID, Attempt: 1},
@@ -117,7 +116,6 @@ func TestScratchRetentionQueueAuthority(t *testing.T) {
 		{name: "released attempt superseded by newer success", state: "succeeded", oldAttempt: true, wantRemoved: true},
 		{name: "unreleased terminal", state: "failed", policy: time.Hour, unreleased: true},
 		{name: "wrong worker", state: "succeeded", foreign: true},
-		{name: "parked custody", state: "succeeded", parked: true, expired: true},
 		{name: "pending upload replay", state: "succeeded", pending: true},
 		{name: "verified delivery", state: "succeeded", delivery: true, wantRemoved: true},
 		{name: "legacy orphan", unknown: true},
@@ -137,9 +135,6 @@ func TestScratchRetentionQueueAuthority(t *testing.T) {
 				if tc.oldAttempt {
 					current.Attempt = 2
 					current.Copies = []Copy{{Attempt: 1, Machine: "worker", Session: "earlier", ReleaseConfirmed: true}}
-				}
-				if tc.parked {
-					current.Spec.StorageProtocol = "retained-protected-protocol"
 				}
 				if tc.delivery {
 					current.Delivery = &OutputDelivery{State: "pending"}

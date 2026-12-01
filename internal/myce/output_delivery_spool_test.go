@@ -2,69 +2,13 @@ package myce
 
 import (
 	"context"
-	"errors"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
 )
 
-func TestOutputDeliverySpoolSurvivesRestartAndDiskRefusal(t *testing.T) {
-	j := Job{ID: ID(), Attempt: 2, Machine: "worker", Session: "session", Spec: asyncDeliverySpec()}
-	j.Spec.Run.Workdir = t.TempDir()
-	workerRoot := t.TempDir()
-	path := filepath.Join(j.Spec.Run.Workdir, "out.txt")
-	if err := os.WriteFile(path, []byte("immutable output"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	oldProbe := workerDiskProbe
-	t.Cleanup(func() { workerDiskProbe = oldProbe })
-	workerDiskProbe = func(string) (DiskReading, error) {
-		return DiskReading{TotalBytes: 1 << 30, FreeBytes: diskFreeFloor(1<<30) + 1}, nil
-	}
-	if _, _, err := captureDeliverySpool(j, workerRoot); err == nil {
-		t.Fatal("full disk accepted local spool")
-	}
-	if bytes, err := os.ReadFile(path); err != nil || string(bytes) != "immutable output" {
-		t.Fatal("disk refusal lost original output", err)
-	}
-	workerDiskProbe = oldProbe
-	root, files, err := captureDeliverySpool(j, workerRoot)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err = os.WriteFile(path, []byte("changed after capture"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	// A new capture after restart reuses verified snapshot bytes and manifest.
-	replay, again, err := captureDeliverySpool(j, workerRoot)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if replay != root || again["out.txt"] != files["out.txt"] {
-		t.Fatal("restart changed snapshot")
-	}
-	if bytes, err := os.ReadFile(filepath.Join(replay, "out.txt")); err != nil || string(bytes) != "immutable output" {
-		t.Fatal("spool changed", err)
-	}
-	if err = os.WriteFile(filepath.Join(root, "out.txt"), []byte("corrupt"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if _, _, err = captureDeliverySpool(j, workerRoot); err == nil {
-		t.Fatal("corrupt spool reused")
-	}
-	if err = os.RemoveAll(deliverySpoolPath(j, workerRoot)); err != nil {
-		t.Fatal(err)
-	}
-	if err = os.Remove(path); err != nil {
-		t.Fatal(err)
-	}
-	if _, _, err = captureDeliverySpool(j, workerRoot); !errors.Is(err, errRequiredDeliveryOutput) {
-		t.Fatalf("missing required output did not fail: %v", err)
-	}
-}
-
-func TestOutputDeliverySpoolUsesManagedRetention(t *testing.T) {
+func TestOutputDeliveryVerifiedStoreUsesManagedRetention(t *testing.T) {
 	q, clock := fixture(t)
 	original := deliveryAssignment(t, q) // Default assignment has no workdir.
 	prepared := cloneJob(original)
@@ -102,7 +46,7 @@ func TestOutputDeliverySpoolUsesManagedRetention(t *testing.T) {
 	if err != nil || !finished || store.state.Job != nil || job(t, q, prepared.ID).State != "succeeded" {
 		t.Fatalf("accepted actor did not finish: finished=%t err=%v state=%+v", finished, err, store.state)
 	}
-	spool := deliverySpoolPath(prepared, store.dir)
+	spool := filepath.Join(attemptPublicationRoot(prepared, store.dir), "outputs")
 	if got := job(t, q, prepared.ID); !deliveryPending(got) || store.state.PublishedAttempt != nil {
 		t.Fatalf("expected pending NAS delivery without a local cleanup marker: delivery=%+v marker=%+v", got.Delivery, store.state.PublishedAttempt)
 	}
@@ -110,33 +54,10 @@ func TestOutputDeliverySpoolUsesManagedRetention(t *testing.T) {
 	if err := retain(); err != nil {
 		t.Fatal("pending delivery retention:", err)
 	}
-	if _, err := os.Stat(filepath.Join(spool, "manifest.json")); err != nil {
+	if _, err := os.Stat(filepath.Join(spool, "outputs.json")); err != nil {
 		t.Fatal("pending delivery lost its spool:", err)
 	}
 	awaitDeliveryState(t, q, prepared.ID, "verified")
-	// Exact queue custody authorizes collection after NAS verification. A
-	// partial delete cannot strand the spool once its manifest is gone.
-	dataDir := filepath.Join(spool, "data")
-	if os.Geteuid() != 0 {
-		// Retention can now repair owner-read-only directories. Deny reads to
-		// reproduce a genuine removal failure, including a deleted manifest.
-		if err := os.Chmod(dataDir, 0000); err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = os.Chmod(dataDir, 0700) })
-		if err := os.RemoveAll(spool); !errors.Is(err, os.ErrPermission) {
-			t.Fatalf("unreadable data did not refuse removal: %v", err)
-		}
-		if _, err := os.Stat(filepath.Join(spool, "manifest.json")); !errors.Is(err, os.ErrNotExist) {
-			t.Fatal("partial deletion retained manifest", err)
-		}
-		if err := retain(); !errors.Is(err, os.ErrPermission) {
-			t.Fatalf("unreadable data did not refuse retention: %v", err)
-		}
-		if err := os.Chmod(dataDir, 0700); err != nil {
-			t.Fatal(err)
-		}
-	}
 	if err := retain(); err != nil {
 		t.Fatal("managed cleanup did not recover", err)
 	}

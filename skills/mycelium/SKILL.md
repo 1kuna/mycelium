@@ -14,7 +14,7 @@ back verified output files. It creates no work of its own: you keep it full
 Use the installed `myce` CLI or Python `Client.from_installed()`. If `myce` is
 missing, start with [setup](setup-project.md#find-the-installed-cli).
 `myce COMMAND --help` lists each command's options. `myce dev -- COMMAND`
-runs the real queue and worker on a laptop with fake GPUs.
+runs the real queue and worker on a laptop with one fake GPU per worker.
 
 ## 1. Submit
 
@@ -35,9 +35,15 @@ myce run --entry report --out accepted
   `pixi.lock`. The entry sends committed `HEAD`. Ignore
   `.mycelium/receipts/` and your output folder; other untracked files refuse
   the run.
+- Convert existing profiles with `myce adapter convert`. Use
+  `myce extension init FOLDER` to scaffold a version 1 extension for the
+  local OS and architecture. Set the app command, check and outputs in
+  `extension.yaml`, then run `myce extension check` on the target worker.
 - Jobs write results as relative files in their directory and declare them
   as outputs. `--out DIR` waits, downloads each one and checks its size and
   SHA-256.
+- Use `myce run --class CLASS -- COMMAND` to set the class for an inline
+  command.
 - Rerunning the same entry adopts the same job. After a failure, fix the
   cause and pass `--key NEW` if the corrected run would otherwise replay it.
 - Without `--wait` or `--out`, an entry returns at once with a JSON receipt
@@ -45,7 +51,8 @@ myce run --entry report --out accepted
 - Use `--class` (default `experiment`) and, for a real deadline,
   `--deadline RFC3339`.
 - Leave sizes out. Mycelium learns memory and cores from each job's own
-  runs; give `--mem` only as a hard minimum.
+  runs. On measured-memory routes a first run starts at its minimum.
+  Declare a minimum only when it is a hard requirement.
 - Submit everything you know about now: `pieces:` for many items of one
   command, `after:` for later stages.
 
@@ -63,8 +70,16 @@ A job runs on every machine its `needs`, environment and targets allow.
   (`cuda:0`, `xpu:0`, `mps` or `cpu`).
 - **Environment:** lock for linux x86_64, linux aarch64 and darwin arm64 in
   `uv.lock` or `pixi.lock`. Use relative paths and portable tools.
+  For Python jobs that build native extensions at runtime, declare the
+  `uv.lock` or pinned `requirements.txt` as the job environment and run
+  `python` from its PATH. Mycelium prepares CPython with `Python.h`. A venv
+  built from the worker's system Python depends on the host's headers.
 
-Before submitting, check where it can run:
+For an inline command, put Mycelium flags before `--` and command arguments
+after it. `myce run --detach -- COMMAND` prints the job ID for `myce wait`.
+
+The submitter resolves the selected adapter entry or compatibility profile
+into a job spec and packages its source. Before submitting, check where it can run:
 
 ```sh
 myce portability --adapter .mycelium/adapter.yaml --entry NAME
@@ -76,7 +91,7 @@ to fix, not a setting. Host, device, target and platform selectors are
 preferences. Pin only for architecture or data residency, by setting
 `advanced.requirement_reasons.host` (or `device`, `target`, `platform`) to
 `"architecture: WHY"` or `"data_residency: WHY"`. A `placement_blocked`
-notice in status, wait or your wake names the setting to fix and a requeue
+notice in status or wait names the setting to fix and a requeue
 command.
 [Make a job portable](references/portability.md) has the recipes.
 
@@ -128,26 +143,27 @@ has the rest. Checkpoints hold job progress only, not results or caches.
 
 Submit with `--notify` to your orchestrator's notifier and hand back with the job IDs. Workers never wait on, tail or re-check a running job.
 
-The orchestrator receives the job event in its thread through its
+The queue sends completion through the orchestrator's
 [T3 webhook binding](t3-binding.md). [Waiting](references/waiting.md#wait)
 covers interactive use and stalled calls.
 
 ## 5. Status and holds
 
-`myce status JOB_ID` prints the state and, when the job waits, one hold
-with a reason and a next action. Read it once and follow
-`hold.target_limit.next` when present, otherwise `hold.next` or
-`finding.action`. `--json` gives every field; a missing field is unknown.
+`myce status JOB_ID` prints one line with the state, the current reason and
+the next action when the queue has one. Read it once and follow the action.
+`--history` shows the retained evidence as JSON, including attempt history.
+`--json` alone gives the current job record. A missing field is unknown.
 
 - Keep the job and its key through every wait. A new submission only
   duplicates the work.
-- `host_cooldown` gives the earliest retry on a host after an interruption
-  there; the job tries other compatible hosts meanwhile.
+- After a command failure the placement planner prefers another compatible
+  host during cooldown. If a worker-local interruption temporarily blocks a
+  route, the wait can include its retry time.
 - Fix what's yours: your needs, inputs, lock or recipe. Send operator-owned
   holds to the host owner with the job ID, attempt and typed reason.
 - Run heavy work through the queue, not locally around a hold.
 
-[Holds](references/waiting.md) explains each kind.
+[Holds](references/waiting.md#holds) explains the placement reasons and what to do.
 
 ## 6. Results
 
@@ -155,9 +171,11 @@ with a reason and a next action. Read it once and follow
 myce result JOB_ID --out DIR
 ```
 
+The result command checks every accepted file before acknowledging collection.
+
 It downloads accepted output and verifies each file. Fetch within 72 hours
 (the default retention), then check the content against your task. [Results](references/results.md)
-covers failed-attempt files, large outputs and NAS copies.
+covers failed-attempt files, large outputs and asynchronous NAS copies.
 
 ## Control
 
@@ -174,13 +192,16 @@ resize.
   [control](references/control.md#scoped-queue-credentials).
 - Card sharing, extension checks and model serving:
   [execution](references/execution.md).
-- Machines: `myce invite` prints one line to paste on a new machine;
-  `myce leave` stops lending for now; `myce uninstall` removes a worker after
+- Machines: `myce invite` prints one line to enroll a new machine; paste it on that machine.
+  `myce leave` stops accepting new work and prompts if a running job cannot save.
+  Run `myce uninstall` on the worker to remove it after
   its work saves or finishes. `myce host status HOST` shows host health.
+  Use `myce host status HOST --wait` to confirm the queue sees no remaining work
+  or cleanup on the host.
   Owner writes use installed authority (`--config QUEUE_CONFIG` on the queue
   host); the [operations runbook](https://github.com/1kuna/mycelium/blob/main/docs/operations.md)
-  has the rest.
-- [Other harnesses](t3-binding.md#other-harnesses) and the
+  covers reservations, exclusions, queue policy, and publisher-side release signing.
+- [Completion wakes](t3-binding.md) and the
   [Python client](https://github.com/1kuna/mycelium/blob/main/clients/python/README.md).
 
 Keep the fleet credential private; jobs never inherit it. Report an

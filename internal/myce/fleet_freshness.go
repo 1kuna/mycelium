@@ -29,11 +29,13 @@ const fleetProofMaxAge = onboardingFilesystemStallBudget
 
 // noteFleetProof records the delivery of next, replacing prev, at now. Only
 // consecutive proofs of one process teach its cadence; a different process
-// forgets the old one. Caller holds q.mu for writing.
+// forgets the old one.
 func (q *Queue) noteFleetProof(prev, next *FleetRuntimeProof, now time.Time) {
 	if next == nil || next.Session == "" {
 		return
 	}
+	q.fleetCadenceMu.Lock()
+	defer q.fleetCadenceMu.Unlock()
 	if prev != nil && prev.Session != next.Session {
 		delete(q.fleetCadence, prev.Session)
 	}
@@ -56,6 +58,8 @@ func (q *Queue) noteFleetProof(prev, next *FleetRuntimeProof, now time.Time) {
 
 // fleetProofBound is how old p may be and still count as fresh.
 func (q *Queue) fleetProofBound(p *FleetRuntimeProof) time.Duration {
+	q.fleetCadenceMu.Lock()
+	defer q.fleetCadenceMu.Unlock()
 	bound := fleetRuntimeFreshFor
 	if c := q.fleetCadence[p.Session]; c != nil && c.pid == p.PID && c.age.Mean > 0 {
 		bound = max(bound, time.Duration(c.age.upper()*float64(time.Second)))

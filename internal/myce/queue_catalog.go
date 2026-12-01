@@ -119,16 +119,6 @@ func undoMachine(m *Machine) Machine {
 	return out
 }
 
-// View journals preserve rollback without enrolling a job or measurement in
-// durable writes. A permanent invalidation uses touchCatalog instead.
-func (q *Queue) touchJobReason(j *Job) {
-	if q.records != nil && q.records.updating {
-		if _, touched := q.records.reasons[j.ID]; !touched {
-			q.records.reasons[j.ID] = j.Reason
-		}
-	}
-}
-
 // The small global control record is always dirty: usage accounting advances
 // its transaction anchor. Jobs, inventories and catalogs have separate journals.
 func queueBase(s state, machines bool) state {
@@ -146,6 +136,5 @@ type recordUndo struct {
 	catalogs        state // Borrow map containers; touched entries have detached undo.
 	machines        map[string]*Machine
 	health          []HealthAlert
-	efficiencyJSON  json.RawMessage
 	inputClaimsJSON json.RawMessage
 }

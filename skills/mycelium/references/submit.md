@@ -8,7 +8,7 @@ Detail for "Submit" in [the guide](../SKILL.md#1-submit).
   with `--wait --out DIR` for the whole trip.
 - **One-off:** `myce run -- CMD` runs an installed command; `--out DIR
   --output NAME` returns its files. `--gpu cuda|xpu|metal` asks for an
-  accelerator; `--mem` is then device memory and `--host-mem` host memory.
+  accelerator.
 - **Job file:** `myce submit FILE`, or Python `client.submit(spec)`, for specs
   you build in code.
 - **Compatibility profile:** `myce run --profile NAME`;
@@ -24,9 +24,9 @@ For CI on merges to main, commit an entry with the suite command and use the
 
 ## Sizes
 
-Leave sizes out. A command with no `needs` runs on CPU; the first run uses
-measured room, and later runs are charged what comparable runs used. Set a
-minimum only when the job truly needs it, with the reason beside it:
+Leave sizes out. A command with no `needs` runs on CPU. Mycelium measures
+memory use and learns from comparable runs. Set a minimum only when the
+job truly needs it, with the reason beside it:
 
 ```yaml
 needs:
@@ -38,11 +38,16 @@ advanced:
 
 `needs.min_cpu_cores`, `needs.min_device_memory_gb` and
 `advanced.disk.min_scratch_bytes` work the same way. `cpu_cores` sets the
-thread count the job gets (`MYCE_CPUS`, `OMP_NUM_THREADS` and similar);
-`memory_gb`, `host_memory_gb`, `advanced.size_hint` and
-`advanced.disk.scratch_bytes` are only first-run hints. `advanced.memory_limit_gb`
-is a hard cap. A job that runs out of disk is stopped at the host's free-space
-floor and retried where there is room.
+thread count the job gets (`MYCE_CPUS`, `OMP_NUM_THREADS` and similar).
+`advanced.memory_limit_gb` is a hard cap. A job that runs out of disk is
+stopped at the host's free-space floor and retried where there is room.
+
+On routes with measured admission, a first run starts at its memory floor.
+Later runs use the measured peak of comparable work. Jobs wait when the
+worker's live memory cannot cover that peak above the reserve. A first run on
+a measured discrete card keeps the card to itself until the work has a
+measured device peak. On a worker that measures a multi-card attempt, each
+selected card must have enough live memory to admit another job beside it.
 
 ## Source and keys
 
@@ -56,6 +61,9 @@ twice is one job. Pass `--key NAME` for an intentional repeat. After
 `submission unconfirmed` or `input_import_failed`, rerun the original command
 with the same key; uploads resume where they stopped. A new key can't fix a
 deterministic failure: fix the cause.
+
+A successful submit returns the accepted job and its priority policy. Use
+`myce status JOB_ID` to see the current blockers for a queued job.
 
 ## Environments
 
@@ -142,7 +150,7 @@ preferences: Mycelium may still use another compatible worker. To make one a
 hard pin, set `advanced.requirement_reasons` with key `host`, `device`,
 `target` or `platform` and a value of `"architecture: WHY"` or
 `"data_residency: WHY"`. Waiting, urgency, a past incident or a familiar
-machine are not reasons. If a setting blocks placement, status and your wake
+machine are not reasons. If a setting blocks placement, status and wait
 show `placement_blocked` with the fix and a requeue command. Never set
 `MYCE_DEVICE` yourself.
 

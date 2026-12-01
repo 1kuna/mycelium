@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"mycelium/internal/jobfiles"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -177,19 +178,6 @@ func (q *Queue) journalInputClaims(ids ...string) {
 	}
 	for _, id := range ids {
 		q.records.inputClaims[id] = struct{}{}
-	}
-}
-
-// Open removes the legacy field and writes the individual claims in its first
-// transaction, before serving requests. A failed write leaves the old format.
-func (q *Queue) migrateInputClaimRows() {
-	if !q.inputClaimRows {
-		return
-	}
-	for id := range q.s.FileInputClaims {
-		if q.persisted[inputClaimRowPrefix+id] == nil {
-			q.journalInputClaims(id)
-		}
 	}
 }
 
@@ -526,7 +514,7 @@ func (s *FileStore) observeClaimPayload(ref FileRef) (claimPayloadObservation, e
 			out.latest = st.ModTime()
 		}
 		if i != 0 {
-			out.payload = storedPayload{size: uint64(st.Size()), upload: i == 1}
+			out.payload = storedPayload{Written: uint64(st.Size()), Uploading: i == 1}
 			out.present = true
 		}
 	}
@@ -547,15 +535,14 @@ func (s *FileStore) legacyPartialInput(ctx context.Context, ref FileRef) (bool, 
 	if _, err := s.statClaimPayload(s.blob(ref)); !os.IsNotExist(err) {
 		return false, err
 	}
-	upload, err := s.getUpload(ctx, ref.SHA256)
+	info, err := (jobfiles.Store{Dir: s.root}).ReadUpload(ctx, ref.SHA256)
 	if errors.Is(err, tus.ErrNotFound) {
 		return false, nil
 	}
 	if err != nil {
 		return false, err
 	}
-	info, err := upload.GetInfo(ctx)
-	return err == nil && jobInputUpload(info, ref.SHA256) && info.Size == ref.SizeBytes, err
+	return jobInputUpload(info, ref.SHA256) && info.Size == ref.SizeBytes, nil
 }
 
 type filePublicationSample struct {
@@ -616,7 +603,7 @@ func (q *Queue) projectFileReservationRefusal(ctx context.Context, status FileSt
 		if l := q.captureProjectFileLedger(project, jobs); l != nil {
 			for hash, size := range l.retained {
 				if p, ok := payloads[hash]; ok {
-					covered[hash] = min(size, p.length)
+					covered[hash] = min(size, p.Size)
 				}
 			}
 			used = addDiskBytes(used, l.reserved)

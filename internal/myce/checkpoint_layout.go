@@ -17,15 +17,12 @@ import (
 // made every macOS SMB enumeration and metadata operation in that root slow on
 // every host once it held thousands of entries. New NAS jobs use
 // ROOT/<first two ID hex digits>/<ID>: 256 shards keep each folder at a few
-// hundred entries even at tens of thousands of retained jobs, and settled-job
-// expiry (checkpoint_expiry.go) keeps the total bounded. Existing jobs keep the
-// absolute path recorded at submission, so flat folders stay readable and
-// resumable; expiry drains them as their jobs settle.
+// hundred entries even at tens of thousands of retained jobs. Existing jobs
+// keep the absolute path recorded at submission, including flat folders.
 //
 // The queue creates all shards, then this marker, before assigning any sharded
 // path. Predecessor workers require a job folder's parent to exist already, so
-// they resume and run sharded jobs unchanged. Workers also require the marker
-// before expiry, so an empty local mountpoint is never mistaken for the share.
+// they resume and run sharded jobs unchanged.
 const checkpointShardMarker = ".myce-checkpoint-shards-v1"
 
 // A failed preparation (share down, permission refusal) is retried on a later

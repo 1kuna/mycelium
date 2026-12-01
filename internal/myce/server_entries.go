@@ -22,7 +22,7 @@ type ModelPlacement struct {
 }
 
 func (q *Queue) modelFitsMachine(model Model, m *Machine) bool {
-	return logPolicyFits(model.Logs, m) && modelFitsMachine(model, m) && q.projectAllows(model.Project, m.ID)
+	return modelFitsMachine(model, m) && q.projectAllows(model.Project, m.ID)
 }
 
 func (q *Queue) callPlacementAllowed(c *ModelCall, m *Machine) bool {

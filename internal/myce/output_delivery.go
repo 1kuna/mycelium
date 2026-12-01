@@ -6,13 +6,10 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"io"
 	"io/fs"
-	"maps"
 	"os"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -173,13 +170,6 @@ func validateOutputDelivery(s Spec) error {
 }
 
 func deliveryDigest(j Job) string {
-	if j.Spec.OutputDestination != nil {
-		return identityHash(struct {
-			Destination OutputDestination
-			Files       FileManifest
-			Prefixes    map[string]string
-		}{*j.Spec.OutputDestination, taskOutputFiles(j), j.Spec.Outputs})
-	}
 	data, _ := json.Marshal(struct {
 		Policy       string
 		Files        FileManifest
@@ -214,7 +204,7 @@ func (q *Queue) advanceOutputDelivery(ctx context.Context) error {
 	eligible := active != nil
 	if !eligible {
 		for _, j := range q.deliveryJobs() {
-			if !parkedStorage(j) && deliveryPending(j) && !q.clock.Now().Before(j.Delivery.NextAttemptAt) {
+			if deliveryPending(j) && !q.clock.Now().Before(j.Delivery.NextAttemptAt) {
 				eligible = true
 				break
 			}
@@ -245,11 +235,13 @@ func (q *Queue) advanceOutputDelivery(ctx context.Context) error {
 					j.Delivery.VerifiedAt = &now
 					j.Delivery.NextAttemptAt = time.Time{}
 					if j.Delivery.Kind == localFilesProtocol {
+						job := q.s.Jobs[j.ID]
 						p := checkpointPublication{
 							Result:     Result{Execution: j.Delivery.Execution, Machine: j.Machine, Session: j.Session},
 							Checkpoint: FileCheckpoint{Generation: j.Delivery.Generation, Files: j.OutputRefs},
+							Migration:  job.CheckpointMigration,
 						}
-						q.recordFileGeneration(q.s.Jobs[j.ID], p)
+						q.recordFileGeneration(job, p)
 					}
 				}
 				return nil
@@ -290,7 +282,7 @@ func (q *Queue) advanceOutputDelivery(ctx context.Context) error {
 		// Stable oldest-first ordering, without letting a failed task block others.
 		jobs := []*Job{}
 		for _, j := range q.deliveryJobs() {
-			if !parkedStorage(j) && deliveryPending(j) && !q.clock.Now().Before(j.Delivery.NextAttemptAt) {
+			if deliveryPending(j) && !q.clock.Now().Before(j.Delivery.NextAttemptAt) {
 				jobs = append(jobs, j)
 			}
 		}
@@ -328,148 +320,13 @@ func (q *Queue) advanceOutputDelivery(ctx context.Context) error {
 	store, root, publish := q.files, q.deliveryPath(&next.job), q.deliveryPublish
 	q.mu.Unlock()
 	if publish == nil {
-		publish = func(j Job, s *FileStore, root string, progress func()) error {
-			return publishOutputDelivery(j, s, root, progress)
-		}
+		publish = publishOutputDelivery
 	}
 	go func() { next.done <- publish(next.job, store, root, func() { next.progress.Add(1) }) }()
 	return nil
 }
 
-// os.Root supplies confined filesystem operations even if ancestors change.
-// Complete directories include their receipt before rename; replay verifies both
-// receipt identity AND destination content, never just the existence of a file.
-func publishOutputDelivery(j Job, store *FileStore, path string, callbacks ...func()) error {
-	progress := outputDeliveryProgress(callbacks)
-	if j.Delivery != nil && j.Delivery.Kind == localFilesProtocol {
-		return publishFileGenerationMirror(j, store, path, progress)
-	}
-	if store == nil || j.Delivery == nil || deliveryDigest(j) != j.Delivery.ManifestSHA256 {
-		return ErrStale
-	}
-	root, err := os.OpenRoot(path)
-	if err != nil {
-		return err
-	}
-	defer root.Close()
-	anchor, err := root.Open(".")
-	if err != nil {
-		return err
-	}
-	defer anchor.Close()
-	if err = checkDeliveryDestination(root, path, j.Delivery.DestinationID); err != nil {
-		return err
-	}
-	progress()
-	groups := map[string]FileManifest{}
-	for name, ref := range j.OutputRefs {
-		decl, ok := outputDeclarationFor(j.Spec.Outputs, name)
-		if !ok {
-			return ErrStale
-		}
-		prefix := j.Spec.Outputs[decl]
-		if groups[prefix] == nil {
-			groups[prefix] = FileManifest{}
-		}
-		groups[prefix][name] = ref
-	}
-	for _, prefix := range slices.Sorted(maps.Keys(groups)) {
-		files := groups[prefix]
-		dest := filepath.Join(prefix, j.ID, strconv.Itoa(j.Attempt))
-		receipt := deliveryReceipt{DestinationID: j.Delivery.DestinationID, Execution: j.Delivery.Execution, Machine: j.Machine, Session: j.Session, Policy: asyncNAS + "/1", ManifestSHA256: j.Delivery.ManifestSHA256, Files: files}
-		if _, e := root.Lstat(dest); e == nil {
-			if err = verifyDeliveryDirectory(root, dest, receipt, progress); err != nil {
-				return err
-			}
-			if err = syncDeliveryAncestors(root, filepath.Dir(dest), progress); err != nil {
-				return err
-			}
-			continue
-		} else if !os.IsNotExist(e) {
-			return e
-		}
-		progress()
-		parent := filepath.Dir(dest)
-		if err = root.MkdirAll(parent, 0700); err != nil {
-			return err
-		}
-		progress()
-		// Deterministic stage is queue-owned and reusable after a crash. Nothing is
-		// deleted until a fresh complete directory has been durably exposed.
-		stage := filepath.Join(parent, ".delivery-"+strconv.Itoa(j.Attempt))
-		if err = removeOwnedTreeAt(anchor, stage); err != nil {
-			return err
-		}
-		progress()
-		if err = root.Mkdir(stage, 0700); err != nil {
-			return err
-		}
-		progress()
-		defer removeOwnedTreeAt(anchor, stage) // Copies have joined before return; crash leftovers are retried.
-		names := map[string]string{}
-		for name := range files {
-			names[name] = name
-		}
-		err = stageJobFiles(names, func(name, _ string) error {
-			if err := root.MkdirAll(filepath.Join(stage, filepath.Dir(name)), 0700); err != nil {
-				return err
-			}
-			progress()
-			store.restoreMissing(files[name].SHA256)
-			src, err := os.Open(store.blob(files[name]))
-			if err != nil {
-				return err
-			}
-			defer src.Close()
-			return writeDeliveryFile(root, filepath.Join(stage, name), io.LimitReader(src, files[name].SizeBytes+1), progress)
-		})
-		if err != nil {
-			return err
-		}
-		data, _ := json.Marshal(receipt)
-		if err = writeDeliveryFile(root, filepath.Join(stage, deliveryReceiptName), strings.NewReader(string(data)), progress); err != nil {
-			return err
-		}
-		if err = verifyDeliveryDirectory(root, stage, receipt, progress); err != nil {
-			return err
-		}
-		if err = renameStorageDirectory(context.Background(), filepath.Join(root.Name(), stage), func() error { return root.Rename(stage, dest) }); err != nil {
-			return err
-		}
-		// Persist the rename and newly created ancestors as well as the tree itself.
-		if err = syncDeliveryAncestors(root, parent, progress); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func syncDeliveryAncestors(root *os.Root, path string, callbacks ...func()) error {
-	progress := outputDeliveryProgress(callbacks)
-	for p := path; ; p = filepath.Dir(p) {
-		if err := syncDeliveryDirectory(root, p, progress); err != nil {
-			return err
-		}
-		if p == "." {
-			return nil
-		}
-	}
-}
-
-func writeDeliveryFile(root *os.Root, path string, src io.Reader, callbacks ...func()) error {
-	progress := outputDeliveryProgress(callbacks)
-	defer progress()
-	f, err := root.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
-	if err != nil {
-		return err
-	}
-	_, e := io.Copy(deliveryProgressWriter{f, progress}, src)
-	return errors.Join(e, f.Sync(), f.Close())
-}
-
-func syncDeliveryDirectory(root *os.Root, path string, callbacks ...func()) error {
-	progress := outputDeliveryProgress(callbacks)
-	defer progress()
+func syncDeliveryDirectory(root *os.Root, path string) error {
 	f, err := root.Open(path)
 	if err != nil {
 		return err
@@ -479,98 +336,4 @@ func syncDeliveryDirectory(root *os.Root, path string, callbacks ...func()) erro
 		return nil
 	}
 	return f.Sync()
-}
-
-func verifyDeliveryDirectory(root *os.Root, path string, receipt deliveryReceipt, callbacks ...func()) error {
-	progress := outputDeliveryProgress(callbacks)
-	f, err := root.Open(filepath.Join(path, deliveryReceiptName))
-	if err != nil {
-		return err
-	}
-	expected, _ := json.Marshal(receipt)
-	actual, e := io.ReadAll(io.LimitReader(f, int64(len(expected))+1))
-	err = errors.Join(e, f.Sync(), f.Close())
-	if err != nil {
-		return err
-	}
-	var decoded deliveryReceipt
-	if json.Unmarshal(actual, &decoded) != nil || identityHash(decoded) != identityHash(receipt) {
-		return errors.New("conflicting delivery receipt")
-	}
-	seen := map[string]bool{}
-	err = fs.WalkDir(root.FS(), path, func(p string, d fs.DirEntry, e error) error {
-		if e != nil {
-			return e
-		}
-		if d.Type()&os.ModeSymlink != 0 {
-			return errors.New("delivery symlink refused")
-		}
-		if d.IsDir() {
-			return syncDeliveryDirectory(root, p, progress)
-		}
-		name, err := filepath.Rel(path, p)
-		if err != nil {
-			return err
-		}
-		if name == deliveryReceiptName {
-			return nil
-		}
-		ref, ok := receipt.Files[name]
-		if !ok {
-			return errors.New("unexpected delivery file")
-		}
-		f, err := root.Open(p)
-		if err != nil {
-			return err
-		}
-		st, e := f.Stat()
-		if e != nil {
-			f.Close()
-			return e
-		}
-		if !st.Mode().IsRegular() {
-			f.Close()
-			return errors.New("delivery file is not regular")
-		}
-		h := sha256.New()
-		n, e := io.Copy(deliveryProgressWriter{h, progress}, f)
-		err = errors.Join(e, f.Sync(), f.Close())
-		if err != nil {
-			return err
-		}
-		if n != ref.SizeBytes || hex.EncodeToString(h.Sum(nil)) != ref.SHA256 {
-			return errors.New("delivery content mismatch")
-		}
-		seen[name] = true
-		return nil
-	})
-	if err != nil {
-		return err
-	}
-	if len(seen) != len(receipt.Files) {
-		return errors.New("incomplete delivery")
-	}
-	return nil
-}
-
-// I/O goroutines report progress as a counter; only Tick reads the injected
-// clock. Chunked writes/verification keep a large healthy copy from stalling.
-func outputDeliveryProgress(callbacks []func()) func() {
-	if len(callbacks) > 0 && callbacks[0] != nil {
-		return callbacks[0]
-	}
-	return func() {}
-}
-
-type deliveryProgressWriter struct {
-	io.Writer
-	progress func()
-}
-
-func (w deliveryProgressWriter) Write(data []byte) (int, error) {
-	n, err := w.Writer.Write(data)
-	if n > 0 {
-		w.progress()
-	}
-	return n, err
 }

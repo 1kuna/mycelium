@@ -303,9 +303,16 @@ func TestJobLedgerCustodyFencesAndRollback(t *testing.T) {
 		t.Fatal(err)
 	}
 	clock.Advance(time.Second)
+	waiting, err := q.jobSnapshot(j.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if waiting.DiagnosticCode != "attempt_release" {
+		t.Fatalf("old host lost the exact release fence: %s", waiting.Reason)
+	}
 	next := check(t, q, machine("two", "fake"), nil).Job
 	if next == nil {
-		t.Fatal("no replacement")
+		t.Fatalf("no replacement: %s", job(t, q, j.ID).Reason)
 	}
 	// Copy custody must settle even without an aggregate host reservation.
 	if err := q.update(func() error {

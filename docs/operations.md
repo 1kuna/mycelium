@@ -41,6 +41,11 @@ the separate qualification described there.
 - **GPU drivers already working:** for Nvidia, `nvidia-smi` lists the card. For
   Intel GPUs on Linux, the Level Zero/oneAPI runtime is installed. Apple GPUs
   need nothing. CPU-only machines are fine.
+- **Native Python builds on Linux:** provide a C compiler for jobs that build
+  C extensions at runtime. For jobs that use the distro Python, install the
+  matching development headers (on Ubuntu and Debian, `python3-dev` for the
+  distro's default `python3`). Mycelium's uv and requirements environments
+  supply their own Python headers.
 - **Hub only:** Git and Go 1.25.6 or newer (`go version`) to build `myce`.
 
 ### 2. Install the hub
@@ -69,7 +74,8 @@ Install the hub service, which listens on the local network, so other machines c
 ./myce install queue --listen HUB_IP:7331 --queue http://HUB_IP:7331 --nas NAS_PATH
 ```
 
-Then run `./myce doctor` to check prerequisites. On Linux, if the installer
+Both install commands act on the local machine. The dry run checks prerequisites
+and prints the installation plan. Then run `./myce doctor` to check prerequisites. On Linux, if the installer
 reports `lingering_permission_required`, ask the user to run
 `sudo loginctl enable-linger USER` once, then repeat the install.
 
@@ -118,6 +124,9 @@ never contains the fleet token. If it fails with `release_unavailable`, the hub
 has no approved signed release. Either set one up with the user
 ([publish and approve a release](#publish-and-approve-an-onboarding-release)), or use option B.
 
+The pasted command redeems the pinned invitation and activates the managed
+service on that machine.
+
 **Option B: copy the invitation file.** This option needs no release. Copy
 `invitation.json` and a `myce` binary for the new machine privately. Build the
 binary on that machine, or cross-build it on the hub, for example
@@ -147,13 +156,16 @@ away, which is also a success. `disabled` or `drained` means someone paused it
 
 ```sh
 ./myce run -- echo hello
-./myce run --gpu cuda --mem 4G -- nvidia-smi
+./myce run --gpu cuda -- nvidia-smi
 ```
 
 The first command runs on any free machine and prints `hello`. The second needs
 an Nvidia GPU. Use `--gpu xpu` for Intel or `--gpu metal` for Apple, with a
 command that exists there. `run` waits and streams the output. Add `--detach` to
 get a job ID instead, then use `myce wait ID` and `myce logs ID`.
+Use `myce logs ID --after SEQ` to resume from a recorded sequence. For
+verified inline outputs, put `--out DIR --output NAME` before the command's
+`--` separator.
 
 Use a supported client with plain `myce run`; installed older clients need an
 explicit upgrade through the normal installer. See [jobs](jobs.md) for submit YAML.
@@ -194,7 +206,8 @@ myce release manifest --dir ASSEMBLED_DIR --version VERSION --commit COMMIT \
   --assembly-sha256 TRUSTED_ASSEMBLY_RECEIPT_SHA256 --signing-key PRIVATE_SIGNING_KEY
 ```
 
-Keep signing keys on the authorized publisher. Verify the signed manifest
+The manifest command reads the assembly and signing key on the authorized
+publisher. Keep signing keys there. Verify the signed manifest
 with the independently provisioned public key before publishing:
 
 ```sh
@@ -261,7 +274,9 @@ myce fleet upgrade --host HOST
 ```
 
 The command starts an operation. Read `myce status` for each host's phase,
-wait, failure, or deferral. Compare worker sessions, release and service health,
+wait, failure, or deferral. Use `myce status --history` for retained detail
+as indented JSON or add `--json` for the queue's JSON response.
+Compare worker sessions, release and service health,
 preserved job IDs and attempts, accepted outputs, and retained history with
 the before snapshot. Verify the installed consumer skill if the release
 changed it. Rerun deferred hosts after they have fresh runtime proof or
@@ -321,7 +336,8 @@ state. An explicit `myce join --queue` selects a fixed endpoint for that run.
 
 Run `myce uninstall` on the worker. Use `--config CONFIG` to select a specific
 installation. `--dry-run` previews the local removal without contacting the
-queue. For a temporary departure, use `myce leave` and rejoin later.
+queue. For a temporary departure, use `myce leave` and rejoin later. Leave closes
+admission before prompting about any running job that cannot save.
 
 Uninstall closes admission and uses the ordinary leave rules. Resumable work
 requeues through the checkpoint and release fences. Non-resumable work finishes
@@ -552,8 +568,10 @@ The single SQLite queue stays authoritative until stage 3 of the
   unreadable (add the account to `systemd-journal`). After the driver or card is
   repaired, clear it on that host with
   `myce device clear-quarantine --state-dir WORKER_STATE --device ID`.
-- **Completion notifications stopped:** run `myce wait --observer-status`. A
-  stuck observer restarts on the next keyed `myce wait` or `myce run`.
+- **Wait interrupted:** use the job ID from the saved receipt to run
+  `myce wait JOB_ID` again. Its stdout contains terminal job states by default.
+  `--json` streams queue observations, and `myce status JOB_ID --history`
+  shows retained detail.
 - **Fleet upgrade stopped:** [failure codes and repairs](reference/fleet-upgrades.md#failure-codes-and-repairs),
   then [rerun](#rolling-fleet-upgrades).
 - **Queue check-ins slow under disk load:** keep the queue database on its own
@@ -567,10 +585,14 @@ The single SQLite queue stays authoritative until stage 3 of the
 - **File store full:** see [file store](#file-store).
 - **Profile a slow queue:** start it with `--debug-listen 127.0.0.1:7332`
   (loopback only, off by default, unauthenticated) and fetch
-  `/debug/pprof/profile` or `/debug/pprof/heap` through an SSH tunnel. Keep
-  profiles private.
+  `/debug/pprof/profile` or `/debug/pprof/heap` through an SSH tunnel. The
+  debug listener omits the process command line. Keep profiles private.
 
 ## Day-to-day controls
+
+`myce status JOB_ID` prints the current state, reason and next action on
+one line. Use `myce status JOB_ID --history` for attempt, cancellation and
+recovery evidence.
 
 Every command takes installed authority, or `--config QUEUE_CONFIG` on the
 queue host. Status shows the result of each.
@@ -590,7 +612,9 @@ myce host device enable HOST DEVICE
 ```
 
 Resume only maintenance you created. Change a budget while the host is
-drained.
+drained. With `--wait`, host maintenance reports whether the queue has
+confirmed that the host is quiescent. A timeout leaves custody as recorded by
+the queue.
 
 ### Exclusions and reservations
 
@@ -607,6 +631,8 @@ myce reserve add 'host=NAME' --whole-host --job JOB_ID --owner OWNER --reason TE
 myce reserve list [--id ID]
 myce reserve release ID --if-revision N --reason TEXT
 ```
+
+Use the revision from `myce reserve list --id ID` when releasing a reservation.
 
 ### Project policy
 
@@ -651,6 +677,20 @@ myce file release apply --accept-expiry release-plan.json
 
 On a worker, `myce worker env prune` lists unused cached environments and
 `--apply` removes them.
+
+Use `myce env list` and `myce env get NAME` to inspect the environment
+catalog. Inspect checkpoint evidence with `myce status JOB_ID --history`.
+
+Submission resolves the selected entry or profile to a job spec, then archives
+its selected source. Use `myce run --class CLASS -- COMMAND` to set a job
+class for an inline command. Use
+`myce init` for new entries and `myce adapter convert` for existing
+profiles. Use `myce dev --workers N` to vary worker count in a disposable queue
+with one fake GPU per worker. `myce extension init FOLDER` scaffolds an
+version 1 extension for the local OS and architecture. Use `--name` and
+`--gpu` to set its name and backend, then edit the command, check and outputs
+in `extension.yaml`. Run `myce extension check` on the target worker to
+qualify it.
 
 ### Shared interactive hosts
 

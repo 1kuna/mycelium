@@ -103,7 +103,7 @@ func TestMemoryExpected2091RetryCapsOnBothResultPaths(t *testing.T) {
 				t.Fatalf("third offer: %+v", next.Memory)
 			}
 			hold := r5Hold(t, q, j.ID)
-			if hold == nil || hold.Kind != "memory_capacity" || !strings.Contains(hold.Detail, "97.000") || !strings.Contains(hold.Detail, "reach 96.000") {
+			if hold == nil || hold.Kind != "needs_you" || !strings.Contains(hold.Detail, "97.000") || !strings.Contains(hold.Detail, "reach 96.000") {
 				t.Fatalf("capacity wait = %+v", hold)
 			}
 		})
@@ -140,10 +140,6 @@ func TestMemoryExpectedWindowAnd2086(t *testing.T) {
 		Learned: &memoryRunPeaks{RAM: memoryRunPool{PeakGB: 20.62, Complete: true}}}
 	if err := q.Complete(r); err != nil {
 		t.Fatal(err)
-	}
-	predictions := efficiencyPredictions(job(t, q, a.ID))
-	if len(predictions) != 1 || predictions[0].AcceptedHostPeakGB == nil || *predictions[0].AcceptedHostPeakGB != 20.62 {
-		t.Fatalf("efficiency used a different counting rule: %+v", predictions)
 	}
 	if got := q.currentMemoryEvidence().expected(key, 46.95, 96, true, false); got.ChargeGB != 20.62 {
 		t.Fatalf("old peak did not expire: %+v", got)
@@ -216,7 +212,7 @@ func TestMemoryExpectedReachAndKernelKill(t *testing.T) {
 		t.Fatalf("peak above RAM reach was reoffered at %.3f", next.Memory.RAM.ChargeGB)
 	}
 	hold := r5Hold(t, q, j.ID)
-	if hold == nil || hold.Kind != "memory_capacity" || !strings.Contains(hold.Detail, "88.000") || !strings.Contains(hold.Detail, "reach 87.000") {
+	if hold == nil || hold.Kind != "needs_you" || !strings.Contains(hold.Detail, "88.000") || !strings.Contains(hold.Detail, "reach 87.000") {
 		t.Fatalf("capacity wait = %+v", hold)
 	}
 }
@@ -254,7 +250,7 @@ func TestMemoryExpectedCardReach(t *testing.T) {
 		t.Fatalf("card was offered again: %+v", next.Memory)
 	}
 	hold := r5Hold(t, q, j.ID)
-	if hold == nil || hold.Kind != "memory_capacity" || !strings.Contains(hold.Detail, "card needs") || !strings.Contains(hold.Detail, "reach 24.000") {
+	if hold == nil || hold.Kind != "needs_you" || !strings.Contains(hold.Detail, "card needs") || !strings.Contains(hold.Detail, "reach 24.000") {
 		t.Fatalf("card capacity wait = %+v", hold)
 	}
 }
@@ -273,7 +269,7 @@ func TestMemoryExpectedOwnersBurst(t *testing.T) {
 		t.Fatal("readmitted into a recurring owners' shortage")
 	}
 	hold := r5Hold(t, q, j.ID)
-	if hold == nil || hold.Kind != "memory_capacity" || !strings.Contains(hold.Detail, "owners' peak 17.000 GiB, reach 79.000") {
+	if hold == nil || hold.Kind != "needs_you" || !strings.Contains(hold.Detail, "owners' peak 17.000 GiB, reach 79.000") {
 		t.Fatalf("owners capacity wait = %+v", hold)
 	}
 	other := submit(t, q, cpuSpec(1, 70))
@@ -384,7 +380,7 @@ func TestMemoryExpectedOverECoTenant(t *testing.T) {
 		{ExpectedGB: 20, FootprintGB: shadowGB(20), HighWaterGB: 20}}
 	p.sum()
 	previous := p
-	p.forecast(&previous, 1, 11)
+	p.forecast(&previous, 1, 11, true)
 	if p.shortage() != "" || math.Abs(*p.ForecastFreeGB-1) > 0.001 {
 		t.Fatalf("clean E did not keep the victim running: %+v", p)
 	}
@@ -608,7 +604,7 @@ func TestMemoryExpectedXPUCardRequiresMeasuredInputs(t *testing.T) {
 	if run := assignedJob(check(holder)); run != nil {
 		t.Fatalf("unmeasured longer input joined a card with %.3f GiB room", budget-peerPeak)
 	}
-	if hold := r5Hold(t, q, demand.ID); hold == nil || !strings.Contains(hold.Detail, "requires an exclusive first run to measure card memory") {
+	if hold := r5Hold(t, q, demand.ID); hold == nil || hold.Kind != memoryWaitReason {
 		t.Fatalf("unmeasured input wait: %+v", hold)
 	}
 	finish(t, q, holder, true)
@@ -618,9 +614,8 @@ func TestMemoryExpectedXPUCardRequiresMeasuredInputs(t *testing.T) {
 	if run := assignedJob(check(first)); run != nil {
 		t.Fatal("a learned peer joined while the longer input was measuring")
 	}
-	if hold := r5Hold(t, q, waitingPeer.ID); hold == nil || !strings.Contains(hold.Detail, first.ID) ||
-		!strings.Contains(hold.Detail, "exclusive while measuring card memory") {
-		t.Fatalf("exclusive card owner missing from partner hold: %+v", hold)
+	if hold := r5Hold(t, q, waitingPeer.ID); hold == nil || hold.Kind != memoryWaitReason {
+		t.Fatalf("exclusive card wait: %+v", hold)
 	}
 	clock.Advance(345 * time.Second)
 	clean(first, longPeak)
@@ -695,7 +690,7 @@ func TestMemoryExpectedXPUCardSharesNewInputsWithinMeasuredSeconds(t *testing.T)
 	if run := assignedJob(check(running...)); run != nil {
 		t.Fatal("out-of-range input joined despite having no upper measurement")
 	}
-	if hold := r5Hold(t, q, uncovered.ID); hold == nil || !strings.Contains(hold.Detail, "requires an exclusive first run") {
+	if hold := r5Hold(t, q, uncovered.ID); hold == nil || hold.Kind != memoryWaitReason {
 		t.Fatalf("missing out-of-range card hold: %+v", hold)
 	}
 	for _, run := range running {

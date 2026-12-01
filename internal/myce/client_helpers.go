@@ -35,10 +35,14 @@ func (c Client) Submit(ctx context.Context, spec Spec) (*Job, error) {
 	ctx, cancel := c.apiContext(ctx)
 	defer cancel()
 	var j Job
+	path := "/api/jobs"
+	if CompletionTarget(ctx) != "" {
+		path = completionSubmitPath
+	}
 	pace := ClientPace{}
 	for {
 		started := c.clock().Now()
-		err := c.callOnce(ctx, "POST", "/api/jobs", spec, &j)
+		err := c.callOnce(ctx, "POST", path, spec, &j)
 		if err == nil {
 			return &j, nil
 		}
@@ -74,7 +78,7 @@ func (c Client) GetJobForStatus(ctx context.Context, id string) (*Job, error) {
 	if err != nil {
 		return nil, err
 	}
-	return statusJobSummary(j), nil
+	return j, nil
 }
 
 // GetJobForWait returns only identity, state and stored reason while pending,
@@ -329,7 +333,7 @@ func (c Client) DownloadResult(ctx context.Context, id, name, dest string) error
 	if !ok {
 		return &HTTPError{Status: 404, Code: "artifact_unknown", Message: "accepted artifact not found"}
 	}
-	if err := c.downloadResultFile(ctx, ref, dest); err != nil {
+	if err := c.DownloadFileAtomically(ctx, ref, dest); err != nil {
 		return err
 	}
 	if j.State == "succeeded" {
@@ -338,7 +342,8 @@ func (c Client) DownloadResult(ctx context.Context, id, name, dest string) error
 	return nil
 }
 
-func (c Client) downloadResultFile(ctx context.Context, ref FileRef, dest string) error {
+// DownloadFileAtomically verifies one referenced blob before replacing dest.
+func (c Client) DownloadFileAtomically(ctx context.Context, ref FileRef, dest string) error {
 	if err := os.MkdirAll(filepath.Dir(dest), 0700); err != nil {
 		return err
 	}

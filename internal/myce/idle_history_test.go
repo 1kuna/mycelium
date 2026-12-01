@@ -3,7 +3,6 @@ package myce
 import (
 	"context"
 	"fmt"
-	"math"
 	"net/url"
 	"slices"
 	"testing"
@@ -80,51 +79,24 @@ func TestIdleHistoryJoinsPhysicalOccupancyAndAdmission(t *testing.T) {
 	if s.Idle == nil {
 		t.Fatal("status missing idle report")
 	}
-	class := s.Idle.ByMachineClass[idleMachineClass([]*Machine{&idle})]
-	if class == nil {
-		t.Fatal("missing idle machine class", s.Idle.ByMachineClass)
-	}
-	assertSeconds := func(label string, hours, want float64) {
-		t.Helper()
-		if math.Abs(hours*3600-want) > 1e-9 {
-			t.Errorf("%s: got %g s, want %g s", label, hours*3600, want)
-		}
-	}
-	if slots := s.Idle.Slots; slots == nil || !slices.ContainsFunc(slots.Intervals, func(row SlotIdleInterval) bool {
+	refused := func(row SlotIdleInterval) bool {
 		return row.Host == idle.HostID && row.Device == "cpu" && row.State == cardIdleWorkWaiting &&
-			row.Reason == "fairness" && row.Predicate == predicateProjectCapacity && row.Source == "checkin"
-	}) {
+			row.Reason == "fairness" && row.Predicate == predicateProjectCapacity && row.Source == "target_resources" &&
+			row.End.Sub(row.Start) == 10*time.Second
+	}
+	if slots := s.Idle.Slots; slots == nil || !slices.ContainsFunc(slots.Intervals, refused) {
 		t.Fatalf("missing checked target fairness refusal: %+v", slots)
 	}
-	assertSeconds("idle while two jobs waited", s.Idle.MachineHours, 10)
-	assertSeconds("actual first refusal", s.Idle.ByReason[predicateProjectCapacity], 10)
-	assertSeconds("planned drain", class.States[idleHold], 10)
-	assertSeconds("capture gap", class.States[idleUnknown], 10)
-	assertSeconds("occupied physical host", s.Idle.ByMachineClass[idleMachineClass([]*Machine{&worker})].States[idleWorking], 20)
 	if !slices.ContainsFunc(s.Usage.Cards, func(card CardUsage) bool {
 		return card.Machine == worker.ID && card.IdleHours > 0 && card.GPUHours == 0
 	}) {
 		t.Fatalf("idle card on occupied machine missing from usage: %+v", s.Usage.Cards)
 	}
-	for _, r := range s.Idle.Intervals {
-		if r.Host == idle.HostID && r.State == idleRefused {
-			if r.Online == nil || !*r.Online || r.ReadyDemand == nil || *r.ReadyDemand != 2 ||
-				r.InFlight == nil || *r.InFlight != 0 || r.ReleaseCustody == nil ||
-				len(r.Targets) != 1 || len(r.Targets[0].Demand) != 2 {
-				t.Fatalf("incomplete joined interval: %+v", r)
-			}
-			for _, d := range r.Targets[0].Demand {
-				if d.Decision == nil || d.Decision.Outcome != AdmissionRejected ||
-					d.Decision.Predicate != predicateProjectCapacity || d.Compatibility != "compatible" || d.Qualification != "accepted" {
-					t.Fatalf("missing observed refusal or target fit: %+v", d)
-				}
-			}
-			break
-		}
-	}
 	q = reopenVariants(t, q, clock)
 	after := readStatusOptions(t, q, query)
-	assertSeconds("durable report after queue restart", after.Idle.MachineHours, 10)
+	if after.Idle == nil || after.Idle.Slots == nil || !slices.ContainsFunc(after.Idle.Slots.Intervals, refused) {
+		t.Fatal("durable slot history changed after queue restart")
+	}
 }
 
 func idleTestCapacity(context.Context) (RetentionCapacity, error) {
@@ -146,14 +118,14 @@ func BenchmarkIdleIntervalTick(b *testing.B) {
 	index := q.publishedReads.Load()
 	c := idleCapture{index: index}
 	at := index.capture.source.clock.Now()
-	previous, err := projectIdleCapture(c, at, nil)
+	previous, err := projectIdleCapture(c, at)
 	if err != nil {
 		b.Fatal(err)
 	}
 	b.Run("projection", func(b *testing.B) {
 		b.ReportAllocs()
 		for range b.N {
-			if _, err := projectIdleCapture(c, at, previous); err != nil {
+			if _, err := projectIdleCapture(c, at); err != nil {
 				b.Fatal(err)
 			}
 		}

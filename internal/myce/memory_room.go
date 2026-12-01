@@ -70,6 +70,13 @@ func (q *Queue) workerLiveMemoryReading(m, w *Machine) (live float64, known bool
 }
 
 func (q *Queue) workerLiveReading(m, w *Machine) hostLiveReading {
+	return q.hostReading(m, w, func() bool {
+		now := q.clock.Now()
+		return q.workerFresh(w, now) && q.hostHealthEvidenceValid(w, now)
+	})
+}
+
+func (q *Queue) hostReading(m, w *Machine, fresh func() bool) hostLiveReading {
 	r := hostLiveReading{known: w.HostMemoryMeasured && w.HostMemoryError == "", at: w.LastSeen}
 	if w.CapabilityProfile != nil {
 		r.physical = float64(w.CapabilityProfile.SystemMemoryBytes) / (1 << 30)
@@ -97,11 +104,9 @@ func (q *Queue) workerLiveReading(m, w *Machine) hostLiveReading {
 		// the raw sample is absent, the launch gate still checks keep.
 		r.margin = 0
 	}
-	if hostHasUnifiedCUDA(m) {
-		now := q.clock.Now()
-		if !validHostMemoryObservation(o) || r.physical <= 0 || w.CapabilityProfile == nil || w.CapabilityProfile.SystemMemoryBytes == 0 || !q.workerFresh(w, now) || !q.hostHealthEvidenceValid(w, now) {
-			r.capacity, r.known, r.raw = min(r.capacity, 0), false, nil
-		}
+	if hostHasUnifiedCUDA(m) && (!validHostMemoryObservation(o) || r.physical <= 0 ||
+		w.CapabilityProfile == nil || w.CapabilityProfile.SystemMemoryBytes == 0 || !fresh()) {
+		r.capacity, r.known, r.raw = min(r.capacity, 0), false, nil
 	}
 	return r
 }
@@ -127,6 +132,9 @@ func (q *Queue) hostMemoryRoom(m *Machine, capacity, reserved, growth float64) f
 // plus charges, so the three terms always add up. Nil when the live reading
 // is unknown.
 func (q *Queue) hostMemoryTerms(m *Machine) *HostMemoryTerms {
+	if usesMeasuredRAM(m) {
+		return m.HostMemory
+	}
 	l := q.hostMemoryLedgers[m.ID]
 	if l == nil || !m.HostMemoryMeasured || m.HostMemoryError != "" {
 		return nil
@@ -175,12 +183,27 @@ func (q *Queue) jobRelease(m *Machine, j *Job) float64 {
 	if owner == nil || hostID(owner) != hostID(m) || !batchReservesCapacity(j) {
 		return 0
 	}
+	if usesMeasuredRAM(m) {
+		if m.HostMemory == nil {
+			return 0
+		}
+		if a := sampledPoolAttempt(owner, "ram", Execution{ID: j.ID, Attempt: j.Attempt}, j.Session); a != nil && a.CommitmentGB != nil && owner.ID == m.ID {
+			return *a.CommitmentGB
+		}
+		if measuredLinuxRAM(m) {
+			return q.unsampledRAMCommitment(j, owner)
+		}
+		return expectedRAM(j, owner)
+	}
 	return q.hostJobCharge(j)
 }
 
 func (q *Queue) slotRelease(m *Machine, s *ModelSlot) float64 {
 	owner := slotMachine(q.s.Machines[s.Machine], s)
 	if owner == nil || hostID(owner) != hostID(m) || !slotReservesMemory(s) {
+		return 0
+	}
+	if usesMeasuredRAM(m) && m.HostMemory == nil {
 		return 0
 	}
 	model, _ := q.model(s.Model)

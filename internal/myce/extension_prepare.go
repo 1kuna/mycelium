@@ -12,6 +12,8 @@ import (
 	"slices"
 	"strings"
 	"syscall"
+
+	"mycelium/internal/planner"
 )
 
 func identityHash(v any) string {
@@ -47,94 +49,70 @@ func extensionPreparationKey(e Extension, m *Machine) string {
 		Fingerprint string
 	}{e.Digest, machineTarget(m), m.ExtensionFingerprint})
 }
-func (q *Queue) extensionPreparationPlan(m *Machine) []EnvironmentRecipe {
-	if !q.hostLaunchAllowed(m, m.Session) {
-		return nil
+func (q *Queue) pendingExtensionPreparation(j *Job, m *Machine) EnvironmentRecipe {
+	if j.State != "queued" || !j.Spec.extensionJob() || !q.structuralDemandPolicy(j, m) ||
+		!q.reservationAllows(j, m) || !callerDeviceAllowed(j, m) || q.diskHeadroomReason(j, m) != "" {
+		return EnvironmentRecipe{}
 	}
-	var selected *Job
-	var extension *Extension
-	for _, j := range q.liveJobs() {
-		if j.State != "queued" || !j.Spec.extensionJob() || !q.structuralDemandPolicy(j, m) || !q.reservationAllows(j, m) || !callerDeviceAllowed(j, m) || q.diskHeadroomReason(j, m) != "" {
+	for _, e := range j.Extensions {
+		if !slices.Contains(e.platforms(), m.GPU) || e.targetUnavailableReason(machineTarget(m)) != "" {
 			continue
 		}
-		for i := range j.Extensions {
-			e := &j.Extensions[i]
-			if !slices.Contains(e.platforms(), m.GPU) || e.targetUnavailableReason(machineTarget(m)) != "" {
+		key := extensionPreparationKey(e, m)
+		prepared := slices.ContainsFunc(m.ExtensionReports, func(r ExtensionReport) bool {
+			return r.Digest == e.Digest && r.Setup &&
+				(len(e.Variants) == 0 && !strings.HasPrefix(r.CheckID, "auto-") || matchingExtensionReport(e, m, r))
+		})
+		if prepared && (len(e.Assets) == 0 || slices.Contains(m.Environments, key)) {
+			if v := e.variant(machineTarget(m)); v == nil || extensionEnvironmentsReady(v.Environments, m) {
 				continue
-			}
-			prepared := false
-			for _, r := range m.ExtensionReports {
-				if r.Digest == e.Digest && r.Setup && (len(e.Variants) == 0 && !strings.HasPrefix(r.CheckID, "auto-") || matchingExtensionReport(*e, m, r)) {
-					prepared = true
-				}
-			}
-			if prepared {
-				if v := e.variant(machineTarget(m)); v != nil {
-					for _, r := range v.Environments {
-						if !slices.Contains(m.Environments, r.Key) {
-							prepared = false
-						}
-					}
-				}
-				if len(e.Assets) > 0 && !slices.Contains(m.Environments, extensionPreparationKey(*e, m)) {
-					prepared = false
-				}
-				if prepared {
-					continue
-				}
-			}
-			key := extensionPreparationKey(*e, m)
-			failed := false
-			for _, r := range m.EnvironmentReports {
-				if r.Key == key && environmentReportMatches(r, m) && q.environmentReportBlocked(r) {
-					failed = true
-				}
-			}
-			if failed {
-				continue
-			} // negative cache: new content/fingerprint permits another attempt
-			if selected == nil || q.before(j, selected, m) {
-				selected, extension = j, e
 			}
 		}
+		if recipe := q.extensionPreparationRecipe(e, m); recipe.Key != "" {
+			return recipe
+		}
 	}
-	if extension == nil {
-		return nil
-	}
-	return q.extensionPreparationOffer(*extension, m, selected)
+	return EnvironmentRecipe{}
 }
 
-func (q *Queue) extensionPreparationOffer(e Extension, m *Machine, demand *Job) []EnvironmentRecipe {
+func extensionEnvironmentsReady(recipes map[string]EnvironmentRecipe, m *Machine) bool {
+	for _, r := range recipes {
+		if !slices.Contains(m.Environments, r.Key) {
+			return false
+		}
+	}
+	return true
+}
+
+func (q *Queue) extensionPreparationRecipe(e Extension, m *Machine) EnvironmentRecipe {
 	key := extensionPreparationKey(e, m)
 	for _, r := range m.EnvironmentReports {
 		if r.Key == key && environmentReportMatches(r, m) && q.environmentReportBlocked(r) {
-			return nil
+			return EnvironmentRecipe{}
 		}
 	}
-	launch := q.issuePreparationFor(m, "environment", key, demand)
-	return []EnvironmentRecipe{{Key: key, Platform: m.GPU, Preparation: &ExtensionSelection{Name: e.Name, Version: e.Version, Digest: e.Digest}, Launch: &launch}}
+	return EnvironmentRecipe{Key: key, Platform: m.GPU, Preparation: &ExtensionSelection{Name: e.Name, Version: e.Version, Digest: e.Digest}}
 }
 
-// Assigning an accelerator job first closes this worker's preparation window.
-// On an idle check-in, let an eligible setup demand with scheduling precedence
-// use that window before assigning a later accelerator job.
+// A setup demand that would lose its device window can use the check-in first
+// if it precedes the command. Only the selected route issues a launch.
 func (q *Queue) offerExtensionPreparationBeforeAssignment(m, target *Machine, next *Job, reply *Reply) bool {
 	if next.Spec.Needs.cpuOnly() || !q.environmentPreparationAvailable(target) {
 		return false
 	}
-	plan := q.checkinEnvironmentPlan(m)
-	if len(plan) == 0 || plan[0].Preparation == nil || plan[0].Platform == "cpu" {
+	offer := q.checkinEnvironmentOffer(m)
+	if offer.recipe.Preparation == nil || offer.recipe.Platform == "cpu" {
 		return false
 	}
-	l := plan[0].Launch
-	demand := q.s.Jobs[l.Demand]
-	preparationTarget := allocationMachine(m, []string{l.Device})
-	if demand == nil || demand.State != "queued" || demand.Pause != nil ||
+	demand := offer.demand
+	preparationTarget := allocationMachine(m, []string{targetDevice(offer.target)})
+	if demand == nil || demand.State != "queued" || demand.Pause != nil || demand.ID == next.ID ||
 		!jobTargetMatches(demand, preparationTarget) || q.deviceAdmissionBlocked(preparationTarget) ||
-		q.productionAdmissionHold(demand, preparationTarget) != nil || !q.before(demand, next, preparationTarget) {
+		q.productionAdmissionHold(demand, preparationTarget) != nil ||
+		!planner.Precedes(q.plannerOrder(demand), q.plannerOrder(next)) {
 		return false
 	}
-	reply.EnvironmentPlan = plan
+	reply.EnvironmentPlan = q.issueEnvironmentOffer(offer)
 	return true
 }
 

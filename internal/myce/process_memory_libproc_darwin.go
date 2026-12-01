@@ -39,22 +39,21 @@ static int myce_task_footprint(int pid, unsigned long long *footprint, unsigned 
     return 0;
 }
 
-// The counters vm_stat prints, without spawning it. vm_stat reports
-// "Pages free" as free_count - speculative_count.
-static int myce_vm_counts(unsigned long long *page, unsigned long long *free_pages,
-                          unsigned long long *inactive, unsigned long long *speculative,
+// vm_stat prints free_count - speculative_count as "Pages free". Including
+// speculative pages again gives free_count + inactive_count.
+static int myce_vm_counts(unsigned long long *page, unsigned long long *available,
                           unsigned long long *swapouts) {
-    static mach_port_t host = MACH_PORT_NULL;
-    if (host == MACH_PORT_NULL) host = mach_host_self();
+    mach_port_t host = mach_host_self();
     vm_size_t size = 0;
-    if (host_page_size(host, &size) != KERN_SUCCESS) return -1;
     vm_statistics64_data_t vm;
     mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
-    if (host_statistics64(host, HOST_VM_INFO64, (host_info64_t)&vm, &count) != KERN_SUCCESS) return -1;
+    kern_return_t status = host_page_size(host, &size);
+    if (status == KERN_SUCCESS)
+        status = host_statistics64(host, HOST_VM_INFO64, (host_info64_t)&vm, &count);
+    mach_port_deallocate(mach_task_self(), host);
+    if (status != KERN_SUCCESS) return -1;
     *page = size;
-    *free_pages = vm.free_count - vm.speculative_count;
-    *inactive = vm.inactive_count;
-    *speculative = vm.speculative_count;
+    *available = (unsigned long long)vm.free_count + vm.inactive_count;
     *swapouts = vm.swapouts;
     return 0;
 }
@@ -139,13 +138,19 @@ func darwinFastPressure() (*gpuHostState, error, bool) {
 	if level != 1 && level != 2 && level != 4 {
 		return nil, errors.New("memory pressure level unavailable"), true
 	}
-	var page, free, inactive, speculative, swapouts C.ulonglong
-	if C.myce_vm_counts(&page, &free, &inactive, &speculative, &swapouts) != 0 || page == 0 {
+	available, swapouts, ok := darwinAvailableRAM()
+	if !ok {
 		return nil, nil, false
 	}
-	// Same availability as parseVMStat: free + inactive + speculative pages.
-	available := float64(uint64(free)+uint64(inactive)+uint64(speculative)) * float64(page) / (1 << 30)
-	return &gpuHostState{available: available, swapOut: uint64(swapouts), level: int(level)}, nil, true
+	return &gpuHostState{available: available, swapOut: swapouts, level: int(level)}, nil, true
+}
+
+func darwinAvailableRAM() (float64, uint64, bool) {
+	var page, available, swapouts C.ulonglong
+	if C.myce_vm_counts(&page, &available, &swapouts) != 0 || page == 0 {
+		return 0, 0, false
+	}
+	return float64(available) * float64(page) / (1 << 30), uint64(swapouts), true
 }
 
 func darwinOwnedFootprintProbe() func(map[int]string) (uint64, uint64, int, error) {

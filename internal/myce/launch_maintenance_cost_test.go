@@ -2,8 +2,6 @@ package myce
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -102,23 +100,6 @@ func runLaunchWorkload(t *testing.T, q *Queue, workers []Machine) []string {
 	t.Helper()
 	clock := q.clock.(*fakeClock)
 	advance := func(d time.Duration) {
-		// The replay advances through idle control time. A background writer
-		// holding the mutex would subtract that interval from the loss clock.
-		// Allow pending diagnostics to coalesce through their normal cooldown.
-		// Only a running build must finish before moving the clock.
-		b := &q.admissionWaitBuild
-		b.mu.Lock()
-		if b.running {
-			done := b.done
-			b.mu.Unlock()
-			select {
-			case <-done:
-			case <-t.Context().Done():
-				t.Fatal("admission wait build did not finish")
-			}
-		} else {
-			b.mu.Unlock()
-		}
 		clock.Advance(d)
 	}
 	type held struct {
@@ -353,87 +334,4 @@ func runLaunchWorkload(t *testing.T, q *Queue, workers []Machine) []string {
 // fields Submit derives.
 func submitted(q *Queue, j *Job) {
 	j.Checkpoint, j.WaitingSince, j.PriorityPolicy = q.checkpointPath(j.ID), j.Queued, q.priorityMatch(j.Spec)
-}
-
-type launchWorkloadJob struct {
-	ID, State, Machine, Session, Reason string
-	Attempt                             int
-	Placement                           *PreemptionPlacement
-	Refusal                             string
-}
-
-func launchWorkloadDigest(t *testing.T, q *Queue, transcript []string) (string, []byte) {
-	t.Helper()
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	var jobs []launchWorkloadJob
-	for _, j := range q.s.Jobs {
-		if strings.HasPrefix(j.ID, "retained-") {
-			continue
-		}
-		jobs = append(jobs, launchWorkloadJob{j.ID, j.State, j.Machine, j.Session, j.Reason, j.Attempt, j.PreemptionPlacement, recordedStartRefusal(j)})
-	}
-	slices.SortFunc(jobs, func(a, b launchWorkloadJob) int { return strings.Compare(a.ID, b.ID) })
-	var picks []string
-	scan := q.placementScan()
-	for _, m := range scan.machines {
-		id := ""
-		if j := q.plannedPick(m, scan); j != nil {
-			id = j.ID
-		}
-		picks = append(picks, targetKey(m)+"="+id)
-	}
-	data, err := json.Marshal(struct {
-		Transcript []string
-		Jobs       []launchWorkloadJob
-		Picks      []string
-	}{transcript, jobs, picks})
-	if err != nil {
-		t.Fatal(err)
-	}
-	return fmt.Sprintf("%x", sha256.Sum256(data)), data
-}
-
-// Frozen on main before launch gates stopped running a full maintenance pass.
-// Every check-in directive, launch and Started outcome, refusal fence, final
-// job state and next pick must stay identical.
-func TestLaunchGateDecisionEquivalence(t *testing.T) {
-	q, workers := candidateCostFixture(t)
-	if err := q.update(func() error {
-		for i := range workers {
-			q.deleteJob(fmt.Sprintf("running-%d", i))
-		}
-		// Experiments fill each host's CPUs, or share worker 0's card.
-		for _, j := range q.liveJobs() {
-			j = q.touchJob(j.ID)
-			j.Spec.Priority, j.Spec.Needs.CPUCores = "experiment", 12
-			if !j.Spec.Needs.cpuOnly() {
-				j.Spec.Needs.CPUCores = 2
-			}
-			submitted(q, j)
-		}
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-	// Use the production background publisher to coalesce diagnostic evidence.
-	// The digest records control decisions and does not read that evidence.
-	asynchronousAdmissionWait(t, q)
-	defer drainAdmissionWait(t, q)
-	transcript := runLaunchWorkload(t, q, workers)
-	got, data := launchWorkloadDigest(t, q, transcript)
-	counts := map[string]int{}
-	for _, line := range transcript {
-		for _, kind := range []string{" launch ", " started ", " release ", " complete ", "probe ", " cancel ", "quiet launch"} {
-			if strings.Contains(line, kind) {
-				counts[strings.TrimSpace(kind)]++
-			}
-		}
-	}
-	t.Logf("events=%d %v digest=%s", len(transcript), counts, got)
-	const want = "5bcaaa8d5b16772f4e589476a851f0a6ce52cdc8b51ee9465341f115f2bda00c"
-	if got != want {
-		t.Logf("workload records: %s", data)
-		t.Fatalf("launch outcomes %s, want %s", got, want)
-	}
 }

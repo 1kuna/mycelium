@@ -145,12 +145,12 @@ func joinOnboardingNASSequence() {
 
 func TestOnboardingMountTimeoutRecordsWarning(t *testing.T) {
 	c, _ := onboardingNAS(t, "darwin")
-	got, err := PrepareOnboardingStorage(context.Background(), c, false, func(context.Context, string, ...string) ([]byte, error) {
+	warning, err := prepareInstallStorage(context.Background(), c, func(context.Context, string, ...string) ([]byte, error) {
 		// A command may report its own deadline before the parent expires.
 		return nil, context.DeadlineExceeded
-	})
-	if err != nil || got.storageWarning == nil || !got.storageWarning.TimedOut {
-		t.Fatalf("missing inventory warning: %+v %v", got.storageWarning, err)
+	}, installStorageWrite, nil)
+	if err != nil || warning == nil || !warning.TimedOut {
+		t.Fatalf("missing inventory warning: %+v %v", warning, err)
 	}
 }
 

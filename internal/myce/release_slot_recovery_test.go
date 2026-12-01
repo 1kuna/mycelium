@@ -149,7 +149,7 @@ func TestReleaseSlotProoflessWorkerInstall(t *testing.T) {
 	receiptPath := filepath.Join(c.State, "slot-reconciliation.json")
 	refuse := func(want error) {
 		t.Helper()
-		if err := PreflightInstall(ctx, c, candidate, token, manager); !errors.Is(err, want) {
+		if _, err := previewInstall(ctx, c, candidate, token, manager); !errors.Is(err, want) {
 			t.Fatalf("preview = %v, want %v", err, want)
 		}
 		if err := Install(ctx, c, candidate, token, manager); !errors.Is(err, want) {
@@ -197,7 +197,7 @@ func TestReleaseSlotProoflessWorkerInstall(t *testing.T) {
 	if err := os.Rename(link, c.Binary); err != nil {
 		t.Fatal(err)
 	}
-	if err := PreflightInstall(ctx, c, candidate, token, manager); err != nil {
+	if _, err := previewInstall(ctx, c, candidate, token, manager); err != nil {
 		t.Fatal(err)
 	}
 	// Losing the drain after the first preflight still stops before activation.
@@ -241,7 +241,7 @@ func TestReleaseSlotProoflessWorkerInstall(t *testing.T) {
 	assertCatalogFencedReply(t, check(t, q, m, nil))
 	nextConfig := c
 	nextConfig.ModelCatalog = nextPath
-	if err := PreflightInstall(ctx, nextConfig, candidate, token, manager); err != nil {
+	if _, err := previewInstall(ctx, nextConfig, candidate, token, manager); err != nil {
 		t.Fatal(err)
 	}
 	// Protected Linux mappings can authenticate the incumbent slot with its

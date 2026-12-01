@@ -417,7 +417,7 @@ func TestEphemeralValidationAndOlderWorkerFence(t *testing.T) {
 		if !errors.As(err, &rejection) || rejection.code != "job_worker_data_unsupported" {
 			t.Fatal("not a typed refusal", i, err)
 		}
-		if (s.Needs.Model != "" || s.Resident != nil) && !strings.Contains(err.Error(), "shared server memory and request spools are outside attempt cleanup") {
+		if s.Needs.Model != "" && !strings.Contains(err.Error(), "shared server memory and request spools are outside attempt cleanup") {
 			t.Fatal("model server refusal omitted its cleanup reason", err)
 		}
 	}
@@ -575,7 +575,12 @@ func TestEphemeralPlacementRefusalAndWaitReason(t *testing.T) {
 			assertReason("resolve", report.Targets[0].Reason)
 
 			got, err := client.GetJob(context.Background(), j.ID)
-			if err != nil || got.Hold == nil || got.Hold.Kind != ephemeralIsolationHold || got.State != "queued" {
+			code := ephemeralIsolationHold
+			if contains(tc.caps, ephemeralCapability) {
+				code = "native_isolation_unavailable"
+			}
+			if err != nil || got.Hold == nil || got.Hold.Kind != "needs_owner" || got.DiagnosticCode != code ||
+				got.State != "queued" || got.Attempt != 0 {
 				t.Fatalf("expected queued job with a hold, got %+v, %v", got, err)
 			}
 			assertReason("job GET", got.Reason)

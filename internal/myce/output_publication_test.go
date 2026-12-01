@@ -218,11 +218,14 @@ func TestSmallOutputPublicationRequestsAndResume(t *testing.T) {
 			t.Fatalf("capacity refusal lost retry: terminal=%v err=%v", terminal, err)
 		}
 		root := filepath.Join(attemptPublicationRoot(j, parent), "outputs")
-		journal, confirmed, err := openOutputConfirmations(root, want)
+		journal, err := os.ReadFile(filepath.Join(root, "confirmed"))
 		if err != nil {
 			t.Fatal(err)
 		}
-		journal.Close()
+		confirmed := map[string]bool{}
+		for _, hash := range strings.Fields(string(journal)) {
+			confirmed[hash] = true
+		}
 		if len(confirmed) < 300 {
 			t.Fatal("lost confirmed prefix", len(confirmed))
 		}
@@ -318,12 +321,22 @@ func TestSmallOutputPublicationLostReplyAndLegacy(t *testing.T) {
 				if !legacy && err == nil {
 					t.Fatal("lost reply was treated as confirmed")
 				}
+				ref := want["out/0000.bin"]
+				staged := filepath.Join(attemptPublicationRoot(j, parent), "outputs", "blobs", ref.SHA256)
+				if !legacy {
+					if err := verifyFile(t.Context(), staged, ref); err != nil {
+						t.Fatal("lost reply did not preserve the staged blob:", err)
+					}
+				}
 				got, terminal, err := outputWorker(s).publishOutputFiles(context.Background(), j, parent, &step, &name)
 				if err != nil || terminal || !maps.Equal(got, want) {
 					t.Fatal("reconciliation failed", terminal, err)
 				}
 				if s.requests["PATCH /api/files/uploads/"+want["out/0000.bin"].SHA256] != map[bool]int{false: 0, true: 1}[legacy] {
 					t.Fatal("lost ACK replayed bytes or legacy queue did not reconcile")
+				}
+				if _, err := os.Stat(staged); !errors.Is(err, os.ErrNotExist) {
+					t.Fatal("confirmed upload retained its staging copy:", err)
 				}
 			})
 		})

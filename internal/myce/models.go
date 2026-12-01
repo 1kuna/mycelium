@@ -14,12 +14,15 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 
 	"gopkg.in/yaml.v3"
+
+	"mycelium/internal/planner"
 )
 
 type ModelFile struct {
@@ -34,7 +37,6 @@ type VLLMPreset struct {
 	GPUMemoryUtilization float64 `yaml:"gpu_memory_utilization" json:"gpu_memory_utilization"`
 }
 type Model struct {
-	Measurement     retiredField      `yaml:"measurement,omitempty" json:"measurement,omitzero"`
 	Project         string            `yaml:"project,omitempty" json:"project,omitempty"`
 	AllowedMachines []string          `yaml:"allowed_machines,omitempty" json:"allowed_machines,omitempty"`
 	Env             map[string]string `yaml:"env,omitempty" json:"env,omitempty"`
@@ -72,10 +74,27 @@ type Model struct {
 	Args      []string `yaml:"args,omitempty" json:"args,omitempty"`
 }
 type ModelConfig struct {
-	legacyHash string
-	Models     []Model       `yaml:"models"`
-	Idle       time.Duration `yaml:"idle_timeout"`
-	Wait       time.Duration `yaml:"max_wait"`
+	legacyHash   string
+	registration *modelRegistration
+	Models       []Model       `yaml:"models"`
+	Idle         time.Duration `yaml:"idle_timeout"`
+	Wait         time.Duration `yaml:"max_wait"`
+}
+
+// The queue replaces its catalog as a unit. Worker configurations can remain
+// plain slices because they use the same wire fingerprint without this index.
+type modelRegistration struct {
+	models []Model
+	byName map[string]int
+	hash   string
+}
+
+func (c ModelConfig) registered() *modelRegistration {
+	r := c.registration
+	if r == nil || len(c.Models) != len(r.models) || len(c.Models) > 0 && &c.Models[0] != &r.models[0] {
+		return nil
+	}
+	return r
 }
 
 func ReadModels(path string) (ModelConfig, error) {
@@ -224,8 +243,6 @@ func validateModels(c ModelConfig) error {
 type ModelSlot struct {
 	MemoryPeaks     *ModelMemoryPeaks   `json:"memory_peaks,omitempty"`
 	PriorityPolicy  *PriorityMatch      `json:"priority_policy,omitempty"`
-	Custody         *ModelCustody       `json:"custody,omitempty"`
-	URL             string              `json:"url,omitempty"`
 	Device          string              `json:"device,omitempty"`
 	PreemptionCount int                 `json:"preemption_count,omitempty"`
 	RunSince        *time.Time          `json:"run_since,omitempty"`
@@ -262,8 +279,6 @@ type ModelSlot struct {
 }
 type ModelReport struct {
 	MemoryPeaks            *ModelMemoryPeaks `json:"memory_peaks,omitempty"`
-	Custody                *ModelCustody     `json:"custody,omitempty"`
-	URL                    string            `json:"url,omitempty"`
 	memoryGB, hostMemoryGB float64           // Worker-local budgets, never accepted over the wire.
 	resourcesMeasured      bool
 	Device                 string `json:"device,omitempty"`
@@ -318,11 +333,21 @@ func slotMachine(m *Machine, s *ModelSlot) *Machine {
 }
 
 func (q *Queue) ConfigureModels(c ModelConfig) error {
-	q.fileLifecycle.RLock()
-	defer q.fileLifecycle.RUnlock()
 	if e := validateModels(c); e != nil {
 		return e
 	}
+	// Copy and index the immutable registration before acquiring a queue turn.
+	// The observation copy drops fields that only a local launcher can use.
+	hash, legacyHash := modelConfigHash(c), c.legacyHash
+	c = copyObservationValue(reflect.ValueOf(c)).Interface().(ModelConfig)
+	c.legacyHash = legacyHash
+	registration := &modelRegistration{models: c.Models, byName: make(map[string]int, len(c.Models)), hash: hash}
+	for i, m := range c.Models {
+		registration.byName[m.Name] = i
+	}
+	c.registration = registration
+	q.fileLifecycle.RLock()
+	defer q.fileLifecycle.RUnlock()
 	return q.update(func() error {
 		for _, m := range c.Models {
 			if err := q.validateMachineNames(m.AllowedMachines); err != nil {
@@ -362,6 +387,12 @@ func (q *Queue) ConfigureModels(c ModelConfig) error {
 	})
 }
 func (q *Queue) model(name string) (Model, bool) {
+	if registration := q.models.registered(); registration != nil {
+		if i, ok := registration.byName[name]; ok {
+			return q.models.Models[i], true
+		}
+		return Model{}, false
+	}
 	for _, m := range q.models.Models {
 		if m.Name == name {
 			return m, true
@@ -457,7 +488,6 @@ func (q *Queue) reconcileModels(m *Machine, reports []ModelReport) {
 }
 func (q *Queue) maintainModels() {
 	defer q.bodyPhaseFinish("maintain_models", q.bodyPhaseStart())
-	q.admissionWaitDecisions = nil
 	q.maintainModelSlots()
 	if q.networkQuiet {
 		return
@@ -505,89 +535,68 @@ func (q *Queue) planModels() {
 	// can only use machines on which the shared planner gives it the next turn.
 	// Trying a loading/blocked call once still permits backfill on other resources.
 	attempted := map[string]bool{}
+	waiting := 0
 	for _, c := range q.calls {
-		if _, ok := q.model(c.Model); !ok && c.Machine == "" && c.Error == "" {
-			c.Error = "unknown model"
+		if c.Machine != "" || c.Error != "" {
+			continue
 		}
+		if _, ok := q.model(c.Model); !ok {
+			c.Error = "unknown model"
+			continue
+		}
+		waiting++
 	}
-	// With no calls there is no model demand to admit. The batch pass below
-	// still plans releases, without repeating the complete candidate scan.
-	for len(q.calls) > 0 {
-		var c *ModelCall
+	for len(attempted) < waiting {
 		scan := q.placementScan()
-		candidates := map[string]*candidateSet{}
-		for _, m := range q.plannerMachines() {
-			set := q.candidates(m, scan)
-			candidates[targetKey(m)] = set
-			winner := set.pick(attempted)
+		routesByCall := make(map[string][]*Machine)
+		var turns []planner.Job
+		for _, m := range scan.machines {
+			winner := q.plannerTurn(m, scan, attempted)
 			if winner == nil || q.calls[winner.ID] == nil {
 				continue
 			}
-			if c == nil || set.before(winner, callJob(c)) {
-				c = q.calls[winner.ID]
+			if len(routesByCall[winner.ID]) == 0 {
+				turns = append(turns, q.plannerOrder(winner))
 			}
+			routesByCall[winner.ID] = append(routesByCall[winner.ID], m)
 		}
+		c := q.calls[planner.Place(planner.Snapshot{Demands: turns}, q.clock).Turn]
 		if c == nil {
 			break
 		}
-		machines := []*Machine{}
-		for _, m := range q.plannerMachines() {
-			if winner := candidates[targetKey(m)].pick(attempted); winner != nil && winner.ID == c.ID {
-				machines = append(machines, m)
-			}
-		}
-		attempted[c.ID] = true
-		model, ok := q.model(c.Model)
-		if !ok {
-			c.Error = "unknown model"
-			continue
-		}
+		model, _ := q.model(c.Model)
 		// Compare every compatible placement before mutating any victim. A free
 		// load beats interrupting a ready engine's call or another worker's build.
-		sort.SliceStable(machines, func(i, j int) bool {
-			if a, b := q.modelReadiness(c.Model, machines[i]), q.modelReadiness(c.Model, machines[j]); a != b {
-				return a < b
-			}
-			a, b := q.loadSeconds(c.Model, machines[i]), q.loadSeconds(c.Model, machines[j])
-			if a != b {
-				return a < b
-			}
-			return machines[i].ID < machines[j].ID
-		})
-		var best *placementPlan
-		for _, m := range machines {
-			var p *placementPlan
+		demand := callJob(c)
+		plans := make(map[string]*placementPlan)
+		var routes []planner.ReleaseRoute
+		for _, m := range routesByCall[c.ID] {
+			target := targetKey(m)
+			p := q.candidates(m, scan).calls[c.ID]
 			s := q.s.ModelSlots[targetSlotKey(m, c.Model)]
 			if q.s.FleetUpgrade != nil && q.s.FleetUpgrade.State == "running" && (s == nil || !slotReservesMemory(s)) {
-				demand := callJob(c)
-				demand.Spec.Needs.MemoryGB, demand.Spec.Needs.HostMemoryGB = model.MemoryGB, model.HostMemoryGB
-				if !q.fleetProbeBackfillAllows(demand, m, scan) {
+				probe := *demand
+				probe.Spec.Needs.MemoryGB, probe.Spec.Needs.HostMemoryGB = model.MemoryGB, model.HostMemoryGB
+				if !q.fleetProbeBackfillAllows(&probe, m, scan) {
 					continue
 				}
 			}
-			switch {
-			case s != nil && s.State == "ready":
-				if limit := declaredCallLimit(c, model); limit >= 0 {
-					p = q.callSlotPlan(m, c, s, limit)
-				}
-			case s != nil && s.State == "loading":
-				p = &placementPlan{machine: m}
-			case s == nil || s.State == "failed" && s.RetryAt != nil && !now.Before(*s.RetryAt):
-				p = q.roomPlan(callJob(c), m, false)
+			if p == nil {
+				continue
 			}
-			if p != nil && !q.addDeviceTierStops(p, callJob(c)) {
-				p = nil
-			}
-			if p != nil && q.completionPlanBetter(callJob(c), p, best, scan) {
-				best = p
-			}
+			plans[target] = p
+			routes = append(routes, planner.ReleaseRoute{ID: target, Machine: m.ID, Host: plannerHostValue(q.placementValues(scan)[hostID(m)]),
+				RecheckRAM: p.poolRecheck, Stops: p.stops, Disruptions: p.cost,
+				Readiness: q.modelReadiness(c.Model, m), TransferSeconds: q.loadSeconds(c.Model, m)})
 		}
+		attempted[c.ID] = true
+		best := plans[planner.Place(planner.Snapshot{ReleaseRoutes: routes}, q.clock).ReleaseRoute]
 		if best == nil {
 			continue
 		}
-		q.applyPlacement(best, callJob(c))
+		q.applyPlacement(best, demand)
 		m := best.machine
-		if !q.deviceTiersSettled(m, callJob(c), true) {
+		if !q.deviceTiersSettled(m, demand, true) {
 			continue
 		}
 		s := q.s.ModelSlots[targetSlotKey(m, c.Model)]
@@ -635,42 +644,61 @@ func (q *Queue) planModels() {
 		q.refreshHostMemory()
 	}
 
-	// Each worker release covers one batch. Remove both that worker and its
-	// winner before selecting the next release through the shared planner.
-	planned := map[string]bool{}
-	handled := map[string]bool{}
+	// Each target release covers one batch. An applied release changes custody,
+	// so rebuild the candidate facts before planning the next stop.
+	planned, handled := map[string]bool{}, map[string]bool{}
 	scan := q.placementScan()
-	candidates := map[string]*candidateSet{}
+	turnsByTarget := map[string][]*Job{}
 	for {
-		var j *Job
+		winners := map[string]*Job{}
+		var turns []planner.Job
+		seen := map[string]bool{}
 		for _, m := range scan.machines {
-			if planned[targetKey(m)] {
+			target := targetKey(m)
+			if planned[target] {
 				continue
 			}
-			set := candidates[targetKey(m)]
-			if set == nil {
-				set = q.candidates(m, scan)
-				candidates[targetKey(m)] = set
+			ordered, built := turnsByTarget[target]
+			if !built {
+				candidates := q.candidates(m, scan).jobs
+				demands := make([]planner.Job, 0, len(candidates))
+				byID := make(map[string]*Job, len(candidates))
+				for _, j := range candidates {
+					if !handled[j.ID] {
+						demands = append(demands, q.plannerOrder(j))
+						byID[j.ID] = j
+					}
+				}
+				for _, id := range planner.DemandOrder(demands) {
+					ordered = append(ordered, byID[id])
+				}
 			}
-			winner := set.pick(handled)
-			if winner != nil && q.calls[winner.ID] == nil && (j == nil || set.before(winner, j)) {
-				j = winner
+			for len(ordered) > 0 && handled[ordered[0].ID] {
+				ordered = ordered[1:]
+			}
+			turnsByTarget[target] = ordered
+			if len(ordered) == 0 || q.calls[ordered[0].ID] != nil {
+				continue
+			}
+			j := ordered[0]
+			winners[target] = j
+			if !seen[j.ID] {
+				seen[j.ID] = true
+				turns = append(turns, q.plannerOrder(j))
 			}
 		}
-		if j == nil {
+		id := planner.Place(planner.Snapshot{Demands: turns}, q.clock).Turn
+		if id == "" {
 			break
 		}
-		if machine, changed := q.makeBatchRoom(j, planned, handled, candidates, scan); machine != "" {
-			planned[machine] = true
-			// Applying releases changes eligibility and active fair-share usage.
-			// An already-free target changes neither: keep the same immutable
-			// pass for the next target instead of sizing the backlog again.
+		if target, changed := q.makeBatchRoom(id, winners, scan); target != "" {
+			planned[target] = true
 			if changed {
-				candidates = map[string]*candidateSet{}
 				scan = q.placementScan()
+				clear(turnsByTarget)
 			}
 		}
-		handled[j.ID] = true
+		handled[id] = true
 	}
 }
 
@@ -693,25 +721,66 @@ func callJob(c *ModelCall) *Job {
 	return j
 }
 
-// A pending request may precede a batch only on a worker where it can actually
-// run or make room. Counting every resident model incorrectly blocks batches
-// behind requests that cannot reclaim higher-priority work.
-func (q *Queue) callCanUse(m *Machine, c *ModelCall) bool {
+// A model call competes for a target only when this projection can make room.
+func (q *Queue) callRoom(m *Machine, c *ModelCall) (*placementPlan, planner.Reason) {
 	model, ok := q.model(c.Model)
-	if !ok || !q.callPlacementAllowed(c, m) || c.Machine != "" || c.Error != "" || q.capReasonFor(callJob(c), m) != "" || m.MemoryError != "" || m.Gone || m.Leaving || q.callExcludes(c, m.ID, targetDevice(m)) || m.ModelURL == "" || !q.modelFitsMachine(model, m) || q.unreported[m.ID] {
-		return false
+	job := callJob(c)
+	if !ok || c.Machine != "" || c.Error != "" || m.ModelURL == "" || len(m.group) != 0 ||
+		!q.modelFitsMachine(model, m) || !q.jobAllowsMachine(job, m.ID) {
+		return nil, planner.Reason{Kind: planner.CannotRun}
 	}
-	if s := q.s.ModelSlots[targetSlotKey(m, c.Model)]; s != nil && s.State == "ready" {
-		limit := declaredCallLimit(c, model)
-		return limit >= 0 && q.callSlotPlan(m, c, s, limit) != nil
+	if q.callExcludes(c, m.ID, targetDevice(m)) {
+		return nil, planner.Reason{Kind: planner.Preparing, Code: "model_engine", Detail: "waiting for another engine attempt"}
 	}
-	if s := q.s.ModelSlots[targetSlotKey(m, c.Model)]; s != nil && s.State == "failed" && (s.RetryAt == nil || q.clock.Now().Before(*s.RetryAt)) {
-		return false
+	if m.Gone || m.Leaving || q.unreported[m.ID] || q.deviceAdmissionBlocked(m) || m.MemoryError != "" {
+		return nil, planner.Reason{Kind: planner.NeedsOwner, Detail: "waiting for the model worker and its inventory"}
 	}
-	if s := q.s.ModelSlots[targetSlotKey(m, c.Model)]; s != nil && s.State == "loading" {
-		return true
+	if !q.reservationAllows(job, m) {
+		return nil, planner.Reason{Kind: planner.StartingSoon, Code: "reservation"}
 	}
-	return q.roomPlan(callJob(c), m, false) != nil
+	if h := q.executionPolicyHold(job, m); h != nil {
+		return nil, plannerPolicyReason(h)
+	}
+	if why := q.capReasonFor(job, m); why != "" {
+		return nil, planner.Reason{Kind: planner.StartingSoon, Code: string(predicateProjectCapacity), Detail: why}
+	}
+	if s := q.s.ModelSlots[targetSlotKey(m, c.Model)]; s != nil {
+		switch s.State {
+		case "ready":
+			if limit := declaredCallLimit(c, model); limit >= 0 {
+				if room := q.callSlotPlan(m, c, s, limit); room != nil {
+					if q.addDeviceTierStops(room, job) {
+						return room, planner.Reason{Kind: planner.StartingSoon}
+					}
+					return nil, planner.Reason{Kind: planner.StartingSoon, Code: "attempt_release", Detail: "waiting for exact device tier release"}
+				}
+			}
+			return nil, planner.Reason{Kind: planner.StartingSoon, Detail: "waiting for a request slot on the loaded engine"}
+		case "loading":
+			room := &placementPlan{machine: m}
+			if q.addDeviceTierStops(room, job) {
+				return room, engineSlotWait(s)
+			}
+			return nil, planner.Reason{Kind: planner.StartingSoon, Code: "attempt_release", Detail: "waiting for exact device tier release"}
+		case "failed":
+			if s.RetryAt == nil || q.clock.Now().Before(*s.RetryAt) {
+				return nil, engineSlotWait(s)
+			}
+		default:
+			return nil, engineSlotWait(s) // Exact unload is still owed.
+		}
+	}
+	if room := q.roomPlan(job, m, false); room != nil {
+		return room, planner.Reason{Kind: planner.Preparing, Detail: "waiting to load the model"}
+	}
+	if why := q.modelLoadDiskHeadroomReason(model, m); why != "" {
+		return nil, planner.Reason{Kind: planner.NeedsOwner, Code: "disk_headroom", Pool: "disk", Detail: why}
+	}
+	if !hostFits(m, model.MemoryGB, model.HostMemoryGB) {
+		return nil, planner.Reason{Kind: planner.WaitingForMemory, Pool: "ram", Measured: m.HostMemoryMeasured,
+			Need: plannerBytes(hostNeed(m, model.MemoryGB, model.HostMemoryGB)), Available: plannerBytes(m.FreeHostMemoryGB)}
+	}
+	return nil, planner.Reason{Kind: planner.StartingSoon}
 }
 
 // Idle cache residency must not outrank runnable same-tier demand. Reuse this
@@ -740,9 +809,6 @@ func (q *Queue) modelPlan(machine string) []ModelSlot {
 				slot.PriorityPolicy = &match
 			}
 			model, _ := q.model(s.Model)
-			if s.State == "loading" && !logPolicyFits(model.Logs, q.s.Machines[machine]) {
-				continue
-			}
 			slot.Placement = q.modelPlacement(model)
 			if model.Environment != "" {
 				recipe := q.environments.Environments[model.Environment][slotMachine(q.s.Machines[machine], s).GPU]
@@ -968,9 +1034,6 @@ func (a API) modelCall(w http.ResponseWriter, r *http.Request) {
 			engineLost = a.Queue.engineAttemptLost(&call)
 			if m := a.Queue.s.Machines[call.Machine]; m != nil && !m.Gone && m.Session == call.Session && a.Queue.callAttemptLive(&call) {
 				target = m.ModelURL
-				if s := a.Queue.s.ModelSlots[slotKey(call.Machine, call.Model, call.Device)]; s.URL != "" {
-					target = s.URL
-				}
 			}
 			return nil
 		}, nil)
@@ -1286,6 +1349,9 @@ func modelConfigHash(c ModelConfig) string {
 	if c.legacyHash != "" {
 		return c.legacyHash
 	}
+	if registration := c.registered(); registration != nil {
+		return registration.hash
+	}
 	models := append([]Model(nil), c.Models...)
 	sort.Slice(models, func(i, j int) bool { return models[i].Name < models[j].Name })
 	data, _ := json.Marshal(models)
@@ -1301,44 +1367,35 @@ func (q *Queue) catalogStale(m *Machine) bool {
 
 // Batch workers run one command at a time. Plan its release together with
 // resident models, rather than requiring either allocation alone to suffice.
-func (q *Queue) makeBatchRoom(j *Job, planned, handled map[string]bool, candidates map[string]*candidateSet, scan *placementScan) (string, bool) {
-	var best *placementPlan
-	var selected *Job
+func (q *Queue) makeBatchRoom(id string, winners map[string]*Job, scan *placementScan) (string, bool) {
+	plans := make(map[string]*placementPlan)
+	var routes []planner.ReleaseRoute
 	for _, m := range scan.machines {
-		if !q.scanPlacementAllowed(j, m, scan) || q.unreported[m.ID] || planned[targetKey(m)] {
+		target := targetKey(m)
+		winner := winners[target]
+		if winner == nil || winner.ID != id || q.unreported[m.ID] || !q.scanPlacementAllowed(winner, m, scan) {
 			continue
 		}
-		set := candidates[targetKey(m)]
-		if set == nil {
-			set = q.candidates(m, scan)
-			candidates[targetKey(m)] = set
-		}
-		winner := set.pick(handled)
-		if winner == nil || winner.ID != j.ID {
-			for _, c := range set.jobs {
-				if c.ID == j.ID {
-					q.noteWaitPreemption(c, m, WaitPreemption{Reason: "not_scheduler_turn"})
-					break
-				}
-			}
+		p := q.candidates(m, scan).batchPlan(winner)
+		if p == nil || p.poolReclaim && (!environmentReady(winner, m) || winner.PreemptionPlacement != nil &&
+			(q.preemptionReleasesPending(winner) || q.maintenance == nil || q.maintenance.memoryCheckin != m.ID)) {
 			continue
 		}
-		p := set.batchPlan(winner)
-		if p != nil && p.poolReclaim {
-			if !environmentReady(winner, m) || winner.PreemptionPlacement != nil &&
-				(q.preemptionReleasesPending(winner) || q.maintenance == nil || q.maintenance.memoryCheckin != m.ID) {
-				continue // Wait for exact release and a new RAM observation before asking for more.
-			}
-		}
-		decision := WaitPreemption{Considered: true, Reason: "no_feasible_release_plan"}
-		if p != nil {
-			decision.Reason = "feasible_other_target_selected"
-			if q.completionPlanBetter(winner, p, best, scan) {
-				best, selected = p, winner
-			}
-		}
-		q.noteWaitPreemption(winner, m, decision)
+		plans[target] = p
+		routes = append(routes, planner.ReleaseRoute{ID: target, RecheckRAM: p.poolRecheck, Stops: p.stops, Disruptions: p.cost})
 	}
+	if len(routes) > 1 {
+		values := q.placementValues(scan)
+		for i := range routes {
+			r := &routes[i]
+			m := plans[r.ID].machine
+			r.Host = plannerHostValue(values[hostID(m)])
+			estimate := q.completionOn(winners[r.ID], m)
+			r.Completion = &estimate
+		}
+	}
+	target := planner.Place(planner.Snapshot{ReleaseRoutes: routes}, q.clock).ReleaseRoute
+	best, selected := plans[target], winners[target]
 	if best == nil {
 		return "", false
 	}
@@ -1346,21 +1403,16 @@ func (q *Queue) makeBatchRoom(j *Job, planned, handled map[string]bool, candidat
 	// Any victim, preparation or retained placement can mutate eligibility;
 	// conservatively rebuild after those, including already-stopping victims.
 	changed := len(best.jobs) > 0 || len(best.slots) > 0 || len(best.calls) > 0 ||
-		best.preparations && len(q.s.PreparationPlans) > 0 || q.s.Jobs[j.ID].PreemptionPlacement != nil
+		best.preparations && len(q.s.PreparationPlans) > 0 || q.s.Jobs[id].PreemptionPlacement != nil
 	if best.stops > 0 {
-		live := q.touchJob(j.ID)
+		live := q.touchJob(id)
 		if live.PreemptionPlacement == nil {
 			live.PreemptionPlacement = &PreemptionPlacement{Machine: best.machine.ID, Session: best.machine.Session, Device: best.machine.Device}
 		}
 	}
 	q.applyPlacement(best, selected)
-	decision := WaitPreemption{Considered: true, Planned: best.stops > 0, Reason: "no_new_stop_needed"}
-	if best.stops > 0 {
-		decision.Reason = "selected_release_plan"
-	}
-	q.noteWaitPreemption(selected, best.machine, decision)
 	if changed {
-		q.retainPlacementReleases(best, q.touchJob(j.ID))
+		q.retainPlacementReleases(best, q.touchJob(id))
 	}
 	return targetKey(best.machine), changed
 }

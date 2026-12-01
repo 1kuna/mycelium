@@ -158,7 +158,9 @@ if checkpoint.due():
 
 Saves land on local disk; the worker uploads each generation to the queue
 store (and mirrors it to the NAS when configured) and acknowledges it before
-the next save may publish. `due()` uses the measured save time and the host's
+the next save may publish. The queue keeps the current resume generation in
+its file store. An older generation whose local copy was collected can be
+restored from its verified mirror. `due()` uses the measured save time and the host's
 measured interruption rate (`MYCE_CHECKPOINT_INTERRUPTION_SECONDS`) to pick
 the interval. A planned stop uploads the final save after the command exits;
 a sudden loss resumes from the newest accepted save. `save(value)` and
@@ -178,6 +180,11 @@ of at most 1 MiB per generation. A writer other than the Python helper must:
 3. Leave both unchanged until the worker writes `.myce-accepted.json` for that
    generation; only then publish the next one.
 
+During a rolling upgrade, a running legacy command keeps its checkpoint
+writer. On its next resume on an upgraded worker, Mycelium verifies the
+legacy save and publishes it as a local-files generation before launching
+the command. The command keeps the checkpoint directory layout it expects.
+
 ### Where a resume runs
 
 A resume stays on the target (OS, architecture, platform) that wrote the
@@ -193,20 +200,11 @@ free a scarce host.
 
 ### Checkpoint ownership
 
-Checkpoints are progress, not results: they are kept 72 hours after the job
-ends (`myce queue --checkpoint-expiry-grace`), then moved to the checkpoint
-root's purge folder. Use the checkpoint paths only for job progress. Keep other
-data in your project's own storage; for project data that belongs under the
+Use checkpoint paths for job progress. The file store keeps finished checkpoint
+files for 72 hours by default. Workers leave shared checkpoint mirror folders
+in place. Keep project data in its own storage. For project data under the
 shared checkpoint root, have the storage owner provision `projects/PROJECT/`
-with a retention period first.
-
-## Shared checkpoint purge
-
-With NAS checkpoints, workers move expired job folders into
-`.myce-expired-checkpoints` under the checkpoint root. The storage operator
-schedules a purge of that folder's children on the NAS itself (deleting over
-SMB fills the recycle bin) and checks it reclaims space. A growing
-`checkpoint_expiry.waiting` in status means handoffs are stuck.
+with a retention period.
 
 ## Transfer behavior
 

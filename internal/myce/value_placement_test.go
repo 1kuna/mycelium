@@ -1,7 +1,6 @@
 package myce
 
 import (
-	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -219,39 +218,6 @@ func TestValueTieRequiresImmediateAdmission(t *testing.T) {
 			}
 			if got := check(t, q, z, nil).Job; got == nil || got.ID != wanted.ID {
 				t.Fatal("tie waited for unready lower-ID peer", got)
-			}
-		})
-	}
-}
-
-func TestValuePlanningWorkCounts(t *testing.T) {
-	for _, count := range []int{200, 800} {
-		t.Run(fmt.Sprint(count), func(t *testing.T) {
-			q, _ := fixture(t)
-			accelerator := valueMachine("a-accelerator", "fake", 64)
-			check(t, q, accelerator, nil)
-			lastResortPolicy(t, q, accelerator.HostID, true)
-			for i := range 4 {
-				id := fmt.Sprintf("cpu-%d", i)
-				check(t, q, valueMachine(id, "cpu", 16), nil)
-			}
-			template := submit(t, q, cpuSpec(1, 1))
-			// In-memory canonical queued work; no timing or storage work in the proof.
-			for i := 1; i < count; i++ {
-				copy := cloneJob(template)
-				copy.ID = fmt.Sprintf("count-%06d", i)
-				q.s.Jobs[copy.ID] = &copy
-			}
-			scan := q.placementScan()
-			for range 2 {
-				for _, m := range scan.machines {
-					q.plannedPick(m, scan)
-					q.candidate(m, nil, scan)
-					q.valueCompare(m, m, scan)
-				}
-			}
-			if scan.planBuilds != 1 || scan.rankingBuilds != 1 || scan.livenessBuilds != 1 || scan.candidateBuilds != len(scan.machines) {
-				t.Fatalf("jobs=%d plans=%d rankings=%d liveness maps=%d candidate sets=%d targets=%d", count, scan.planBuilds, scan.rankingBuilds, scan.livenessBuilds, scan.candidateBuilds, len(scan.machines))
 			}
 		})
 	}

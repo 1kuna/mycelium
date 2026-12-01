@@ -31,13 +31,26 @@ func (q *Queue) machineTargets(m *Machine) []*Machine {
 	out := []*Machine{cpuMachineView(m)}
 	for _, d := range m.Devices {
 		target := d.machine(*m)
+		target.Models = nil
 		reserved := 0.0
+		measured := measuredXPUCard(&target)
 		for _, j := range q.liveJobs() {
 			if batchReservesCapacity(j) && batchOnTarget(j, &target) {
-				charge := max(deviceShareGB(j), q.hostMemorySamples[j.Machine][jobKey(*j)].devicePeakGB)
-				reserved += charge
 				target.batchTenants++
+				if !measured {
+					reserved += max(deviceShareGB(j), q.hostMemorySamples[j.Machine][jobKey(*j)].devicePeakGB)
+				}
 			}
+		}
+		if measured {
+			q.applyMeasuredCardRoom(&target, d)
+			for _, slot := range q.s.ModelSlots {
+				if slotOnTarget(slot, &target) && slot.State == "ready" {
+					target.Models = append(target.Models, slot.Model)
+				}
+			}
+			out = append(out, &target)
+			continue
 		}
 		for _, r := range q.s.HostReleases {
 			if r.Machine != m.ID || !r.onDevice(d.ID) {
@@ -49,7 +62,6 @@ func (q *Queue) machineTargets(m *Machine) []*Machine {
 			}
 			reserved += r.MemoryGB
 		}
-		target.Models = nil
 		for _, slot := range q.s.ModelSlots {
 			if slotOnTarget(slot, &target) {
 				if slotReservesMemory(slot) {
@@ -210,22 +222,21 @@ func batchOnTarget(j *Job, m *Machine) bool {
 	return !j.Spec.Needs.cpuOnly() && m.GPU != "cpu" && (len(j.AllocatedDevices) == 0 || slices.ContainsFunc(targetDevices(m), func(id string) bool { return slices.Contains(j.AllocatedDevices, id) }))
 }
 
-// A single-card batch attempt with a declared or learned memory vector may share
-// its card when memory fits (MY-30/31, #538). Model-server,
-// extension-check, default fan-out, exploratory and multi-card work keeps the card, as
-// does a hint naming no device memory: its device figure is only a default.
-// advanced.exclusive_device keeps the card on any platform (#2197).
+// A batch attempt with a measured or declared capacity can share a card.
+// Grouped work shares only with per-card measurements. Explicit exclusive
+// device custody remains an attempt contract (#2197).
 
-func sharesDevice(j *Job) bool {
+func sharesDevice(j *Job, platform string) bool {
 	n := j.Spec.Needs
-	if n.cpuOnly() || n.Model != "" || len(j.AllocatedDevices) > 1 || j.Spec.ExclusiveDevice {
+	if n.cpuOnly() || n.Model != "" || j.Spec.ExclusiveDevice {
 		return false
 	}
 	if !pooledMemory(j) {
 		return false // Recovered envelope holders keep exclusive card custody.
 	}
 	p := memoryPools(j)
-	return !p.RAM.Alone && (p.Card == nil || !p.Card.Alone)
+	return !p.RAM.Alone && (p.Card == nil || !p.Card.Alone) &&
+		(len(j.AllocatedDevices) <= 1 || measuredCardOffer(p, platform))
 }
 
 // XPU teardown can reset shared engines (#652). CUDA co-tenants can grow past
@@ -241,7 +252,7 @@ func isolatesDeviceTiers(m *Machine) bool {
 // higher tier's attempt. Tier-isolated newcomers require equal tiers. Recovery
 // re-adopts custody it already held.
 func (q *Queue) deviceCoTenants(m *Machine, demand *Job, joining bool) (int, bool) {
-	if m.Devices == nil || m.GPU == "cpu" || len(m.groupMembers) > 0 || !sharesDevice(demand) {
+	if m.Devices == nil || m.GPU == "cpu" || len(m.groupMembers) > 0 && !measuredXPUGroup(m) || !sharesDevice(demand, m.GPU) {
 		return 0, false
 	}
 	n := 0
@@ -250,7 +261,7 @@ func (q *Queue) deviceCoTenants(m *Machine, demand *Job, joining bool) (int, boo
 			continue
 		}
 		tier := q.comparePriority(j.Spec, demand.Spec)
-		if !sharesDevice(j) || joining && (tier < 0 || isolatesDeviceTiers(m) && tier != 0) {
+		if !sharesDevice(j, m.GPU) || joining && (tier < 0 || isolatesDeviceTiers(m) && tier != 0) {
 			return 0, false
 		}
 		n++
@@ -270,7 +281,10 @@ func (q *Queue) deviceCoTenants(m *Machine, demand *Job, joining bool) (int, boo
 				}
 			}
 		}
-		if j == nil || r.Device == "" || len(r.Devices) > 1 || !sharesDevice(j) {
+		if j == nil || !sharesDevice(j, m.GPU) {
+			return 0, false
+		}
+		if (r.Device == "" || len(r.Devices) > 1) && (len(r.Devices) == 0 || !measuredCardOffer(memoryPools(j), m.GPU)) {
 			return 0, false
 		}
 	}
@@ -431,7 +445,7 @@ func buildAllocationMachine(m *Machine, devices []string, cache *memoryPlanningC
 	return m
 }
 
-func (q *Queue) checkinMachineAttempts(m *Machine, reports []AttemptReport, progresses []attemptProgress, recovering bool, reply *Reply) {
+func (q *Queue) checkinMachineAttempts(m *Machine, reports []AttemptReport, progresses []attemptProgress, recovering bool, reply *Reply, timing *queueUpdateTiming) {
 	defer q.bodyPhaseFinish("placement", q.bodyPhaseStart())
 	seen := map[attemptKey]bool{}
 	cleanup := false
@@ -456,7 +470,7 @@ func (q *Queue) checkinMachineAttempts(m *Machine, reports []AttemptReport, prog
 				continue
 			}
 			reply.Attempts = append(reply.Attempts, q.stoppingAttemptDirective(j))
-		} else if !recovering && j.State == "running" && !j.ReleaseConfirmed && !q.maintenanceBlocked(hostID(m)) && logPolicyFits(j.Spec.Logs, m) && workerDataFits(j.Spec, m) && sharedInputsFit(j.Spec, m) && q.checkpointReady(j, m) {
+		} else if !recovering && j.State == "running" && !j.ReleaseConfirmed && !q.maintenanceBlocked(hostID(m)) && workerDataFits(j.Spec, m) && sharedInputsFit(j.Spec, m) && q.checkpointReady(j, m) {
 			out := cloneJob(j)
 			out.LedgerEntries = nil
 			reply.Attempts = append(reply.Attempts, attemptOffer(&out))
@@ -466,7 +480,7 @@ func (q *Queue) checkinMachineAttempts(m *Machine, reports []AttemptReport, prog
 	// Otherwise startup recovery can keep accepting and refusing replacements,
 	// never reaching its empty collection and fresh-session handoff.
 	if m.Leaving {
-		q.skipAdmissionSelection(m, predicateLeaving)
+
 		active := len(reports) > 0
 		for _, j := range q.liveJobs() {
 			active = active || j.Machine == m.ID && j.Session == m.Session && (j.State == "running" || j.State == "stopping") && !j.ReleaseConfirmed
@@ -480,32 +494,13 @@ func (q *Queue) checkinMachineAttempts(m *Machine, reports []AttemptReport, prog
 	// Refuse admission before assign creates an attempt or history. Refunding
 	// an offered identity would allow stale results to match a reused attempt.
 	if workerMemoryHold(m) != nil {
-		q.skipAdmissionSelection(m, predicateWorkerMemoryContract)
+
 		return
 	}
 	if recovering || cleanup {
-		if recovering {
-			q.skipAdmissionSelection(m, predicateRecovering)
-		} else {
-			q.skipAdmissionSelection(m, predicateCleanup)
-		}
 		return
 	}
-	q.skipAdmissionSelection(m, predicateSelectionNotReached)
-	var best *Job
-	var target *Machine
-	scan := q.placementScan()
-	for _, candidate := range q.placementTargets(m) {
-		j := q.plannedPick(candidate, scan)
-		if j != nil && q.admissionGate(j, candidate, q.batchSlotFree(candidate, j), predicateBatchSlot) && (best == nil || q.candidates(candidate, scan).before(j, best)) {
-			best, target = j, candidate
-		}
-	}
-	if best != nil && !q.offerExtensionPreparationBeforeAssignment(m, target, best, reply) {
-		q.recordAdmissionSelection(best, target)
-		out := q.assign(best, target, scan)
-		reply.Attempts = append(reply.Attempts, attemptOffer(&out))
-	}
+	q.checkinPlannerOffers(m, reply, timing)
 }
 
 // Historical records carry explicit migration guidance; names are never parsed

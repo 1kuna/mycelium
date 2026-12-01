@@ -120,8 +120,8 @@ Mycelium picks the machine; `myce status` shows which one ran each job.
 ```
 
 Ask for hardware with `--gpu cuda`, `--gpu xpu` (Intel) or `--gpu metal`
-(Apple), and for memory with `--mem 8G`. Leave `--mem` out and Mycelium measures
-what the job uses and learns from it. `run` passes arguments literally, so use
+(Apple). Mycelium measures what the job uses and learns from it.
+`run` passes arguments literally, so use
 `sh -c '...'` for pipes or `&&`. [Jobs](jobs.md#one-line-commands) lists every
 option, and [status](status.md) explains what the fields mean.
 
@@ -214,11 +214,12 @@ work and must survive their own restarts, see
 | Model calls, model servers and helper processes | [Services](services.md) |
 | Priority, fairness and placement | [Scheduling](scheduling.md) |
 | Install as services, add machines, upgrade, recover | [Operations](operations.md) |
-| Checkpoint expiry and storage-local purge | [Checkpoint retention](files.md#resumable-jobs) and [purge runbook](files.md#shared-checkpoint-purge) |
+| Checkpoint retention | [Resumable jobs](files.md#resumable-jobs) |
 | What status fields mean | [Status](status.md) |
 | What a job can and can't reach on a machine | [Native isolation](native-isolation.md) |
 | Building and testing Mycelium itself | [Development](development.md) |
 | What gets fixed next, and in what order | [Plan](plan-magical.md) |
+| How the queue core rewrite is built and swapped | [Queue core design](design-queue-core.md) |
 | Qualifying a NAS to hold the shared queue database | [NAS qualification](shared-queue-nas-qualification.md) |
 
 For Python, install `./clients/python` into your project's Python 3.10+

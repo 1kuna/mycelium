@@ -272,8 +272,15 @@ func TestPoliteWorkerCheckpointResumesElsewhere(t *testing.T) {
 		t.Fatal("checkpoint not saved", err)
 	}
 	got := job(t, q, j.ID)
-	if got.Losses != lossesBeforeStop || got.Copies[0].MoveReason != moveOwnerReturn {
-		t.Fatalf("planned local move cause=%q losses before=%d after=%d", got.Copies[0].MoveReason, lossesBeforeStop, got.Losses)
+	var moveReason MoveReason
+	for _, copy := range got.Copies {
+		if copy.Attempt == readyAttempt {
+			moveReason = copy.MoveReason
+			break
+		}
+	}
+	if got.Losses != lossesBeforeStop || moveReason != moveOwnerReturn {
+		t.Fatalf("attempt %d planned local move cause=%q losses before=%d after=%d", readyAttempt, moveReason, lossesBeforeStop, got.Losses)
 	}
 	workerFixture(t, q, prepareCheckpoint)
 	wait(func() bool { return job(t, q, j.ID).State == "succeeded" })

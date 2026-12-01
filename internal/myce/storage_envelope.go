@@ -191,13 +191,12 @@ func (q *Queue) storageKey(j *Job, m *Machine) *StorageKey {
 		Outputs                  map[string]string
 		Inputs                   map[string]string
 		Shared                   map[string]SharedInput
-		StorageProtocol          string `json:"storage_protocol,omitempty"`
 		Delivery                 string
 		Resumable, FileTransport bool
 		Diagnostics              *DiagnosticSpec
 		Models                   map[string]ModelSnapshot `json:"models,omitempty"`
 		WorkerData               string                   `json:"worker_data,omitempty"`
-	}{s.Project, s.Args, s.Program, programSource, memoryConfiguration(s.Needs, nil, nil), s.Run.Env, s.Outputs, s.Inputs, s.SharedInputs, s.StorageProtocol, s.OutputDelivery, s.Resumable, j.FileTransport, s.Diagnostics, s.ModelSnapshots, s.WorkerData})
+	}{s.Project, s.Args, s.Program, programSource, memoryConfiguration(s.Needs, nil, nil), s.Run.Env, s.Outputs, s.Inputs, s.SharedInputs, s.OutputDelivery, s.Resumable, j.FileTransport, s.Diagnostics, s.ModelSnapshots, s.WorkerData})
 
 	shape := map[string]int64{}
 	for name, ref := range jobInputFiles(j) {

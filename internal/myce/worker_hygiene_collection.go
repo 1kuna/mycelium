@@ -7,7 +7,6 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
-	"sort"
 	"strings"
 	"sync"
 	"syscall"
@@ -177,58 +176,27 @@ func (c *FileCache) collectionLockPath(create bool) (*EnvironmentCache, string, 
 }
 
 func (c *FileCache) collect(ctx context.Context) (r CacheCollection) {
-	if !c.mu.TryLock() {
+	lockRoot, key, err := c.collectionLockStorage()
+	if err != nil {
+		r.Error = "file_cache_collect_failed"
+		return r
+	}
+	// A predecessor may still hold the all-cache fence. Compatibility is
+	// checked again under each eviction's own lock after any queue lookup.
+	release, err := budgetEviction.lockKind(lockRoot, key, syscall.LOCK_SH)
+	if err != nil {
+		r.Error = "file_cache_collect_failed"
+		return r
+	}
+	if release == nil {
 		r.Busy = true
 		return r
 	}
-	defer c.mu.Unlock()
-	r.Limit = c.Limit
-	cache, key, err := c.collectionLockStorage()
+	release()
+	candidates, r, err := c.cacheCandidates(ctx, true)
 	if err != nil {
 		r.Error = "file_cache_collect_failed"
 		return r
-	}
-	lock, err := cache.tryLock(key)
-	if err != nil {
-		r.Error = "file_cache_collect_failed"
-		return r
-	}
-	if lock == nil {
-		r.Busy = true
-		return r
-	}
-	defer unlockEnvironment(lock)
-	entries, err := os.ReadDir(c.Root)
-	if err != nil {
-		r.Error = "file_cache_collect_failed"
-		return r
-	}
-	type victim struct {
-		name string
-		info os.FileInfo
-	}
-	var victims []victim
-	for _, entry := range entries {
-		if entry.Name() == FormatMarker || entry.IsDir() && (entry.Name() == "shared-inputs" || entry.Name() == "model-snapshots") {
-			continue
-		}
-		info, err := entry.Info()
-		if err != nil {
-			r.Error = "file_cache_collect_failed"
-			return r
-		}
-		// Only complete content-addressed cache copies are deletion candidates.
-		// Unknown files, symlinks and partial downloads remain untouched.
-		if !info.Mode().IsRegular() {
-			r.Protected = true
-			continue
-		}
-		r.Bytes += info.Size()
-		if (FileRef{SHA256: entry.Name()}).validate() != nil {
-			r.Protected = true
-			continue
-		}
-		victims = append(victims, victim{entry.Name(), info})
 	}
 	explicit := c.Limit
 	if c.automatic {
@@ -239,44 +207,31 @@ func (c *FileCache) collect(ctx context.Context) (r CacheCollection) {
 		r.Error = "file_cache_collect_failed"
 		return r
 	}
-	sort.Slice(victims, func(i, j int) bool { return victims[i].info.ModTime().Before(victims[j].info.ModTime()) })
-	for _, v := range victims {
+	sortDiskCandidates(candidates.entries, false)
+	for _, entry := range candidates.entries {
 		if r.Bytes <= r.Limit {
 			break
 		}
-		if ctx.Err() != nil {
+		removed, err := entry.evict(ctx, budgetEviction)
+		switch {
+		case errors.Is(err, errFileCacheReferences):
+			r.Error = "file_cache_references_unavailable"
+		case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
 			r.Error = "file_cache_collect_interrupted"
-			return r
-		}
-		path := filepath.Join(c.Root, v.name)
-		info, err := os.Lstat(path)
-		if err != nil || !os.SameFile(v.info, info) || !info.Mode().IsRegular() {
+		case errors.Is(err, errFileCacheChanged):
 			r.Error = "file_cache_collect_changed"
-			return r
-		}
-		if c.budget != nil {
-			referenced, err := c.Client.fileCacheReferenced(ctx, v.name)
-			if err != nil {
-				r.Error = "file_cache_references_unavailable"
-				return r
-			}
-			if referenced {
-				r.Protected = true
-				continue
-			}
-		}
-		// As in admission/pressure reclaim, this is a disposable private-file
-		// cache copy. Queue expiry cannot turn it into result custody.
-		if err := os.Remove(path); err != nil {
+		case err != nil && !os.IsNotExist(err):
 			r.Error = "file_cache_collect_failed"
+		}
+		if r.Error != "" {
 			return r
 		}
-		r.Bytes -= info.Size()
-		r.Reclaimed += info.Size()
+		if removed {
+			r.Bytes -= entry.logicalBytes
+			r.Reclaimed += entry.logicalBytes
+		}
 	}
-	if r.Bytes > r.Limit {
-		r.Protected = true
-	}
+	r.Protected = r.Protected || r.Bytes > r.Limit
 	return r
 }
 
@@ -586,7 +541,7 @@ func publicWorkerCollection(m *Machine) {
 		s := *r.Scratch
 		s.Reasons = map[string]int64{}
 		for reason, bytes := range r.Scratch.Reasons {
-			name := code(reason, "unknown", "unknown_job", "unresolved_custody", "parked_storage_custody", "pending_delivery", "unique_unreleased", "file_retention", "recoverable_attempt", "unknown_folder", "active", "pending_replay", "queue_unavailable", "local_custody", "collection_failed", "mount_boundary")
+			name := code(reason, "unknown", "unknown_job", "unresolved_custody", "pending_delivery", "unique_unreleased", "file_retention", "recoverable_attempt", "unknown_folder", "active", "pending_replay", "queue_unavailable", "local_custody", "collection_failed", "mount_boundary")
 			s.Reasons[name] += bytes
 		}
 		r.Scratch = &s

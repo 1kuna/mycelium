@@ -40,6 +40,66 @@ config readability and a worker kept running across queue restarts. Advance
 --old-version VERSION` adds another predecessor. `upgrade-compat.py
 file-holdings` checks the file store's first collection after upgrade.
 
+### Queue scenarios and release replay
+
+Run `go test -race -count=1 ./internal/myce ./cmd/myce -run '^TestScenario'`
+for the consumer and worker journeys. `internal/scenario.Run` takes a
+backend factory for the HTTP handler, clock and tick. The current queue
+adapter lives in `internal/myce/scenario_backend_test.go`. A replacement
+supplies its own adapter and runs the same JSON scenarios.
+
+- Placement covers compatible hardware, hard constraints, backfill,
+  scarce capacity, worker departure, production priority and filling idle
+  capacity before preemption.
+- Wait covers observable outcomes, durable receipts, batch and cancelled
+  observation, actionable holds, expiry, timed pause release and upstream
+  dependencies.
+- Memory covers unsized submissions, learning from completed work, hard
+  floors against device and host readings, and preserving a saved attempt
+  through preemption and release.
+- The worker journey runs a real command in `myce dev`. A peer reads the
+  final save and publishes verified output after the former attempt releases.
+
+Before removing subsystem tests, deliberately break the covered behavior and
+check that its scenario fails.
+
+Run the replay once per release batch before deployment on the private
+operator Mac or queue host. Use an SQLite online backup from a read-only
+connection on the queue host and record its UTC snapshot time. Holding a read
+transaction while taking the backup pins its generation even as workers write.
+Keep the backup in a mode-0700 directory outside any checkout, with the
+database mode 0600. Capture worker readings in the same operation using an
+authorized read of `GET /api/status?view=snapshot&sections=machines`. Save
+that response as a private 0600 file. The queue drops volatile worker readings
+from SQLite on purpose. Capture on a stable fleet so the report's worker
+sessions match the backup. Copy frozen bundle blobs to a private `blobs/`
+directory when the snapshot has them. Keep the backup, blobs and replay report
+on those hosts. The report contains job and machine IDs.
+
+```sh
+umask 077
+sqlite3 -bail -readonly "$LIVE_DB" ".timeout 5000" \
+  "BEGIN; SELECT 1 FROM sqlite_schema LIMIT 1;" ".backup $PRIVATE_COPY" "ROLLBACK;"
+./scripts/gate.sh release --state "$PRIVATE_COPY" --at "$SNAPSHOT_UTC" \
+  --baseline "$DEPLOYED_SHA" --workers "$PRIVATE_WORKERS" --files "$PRIVATE_FILE_STORE"
+```
+
+Use the deployed queue's full commit SHA. The candidate is the current
+checkout or the full SHA supplied with `--candidate`. Omit `--files` if
+there are no frozen bundles. The gate opens separate copies under a filesystem
+and network sandbox. On Linux, the sandbox uses bubblewrap with namespaces
+enabled. Prefer the queue host for a cold-storage comparison.
+
+Both builds receive the same saved worker evidence and replay check-ins in a
+fixed order. The gate reports startup phases, check-in p50 and p99, and each
+waiting job's first worker, device and offer sweep. It fails if load takes more than 1.5× the deployed
+build, check-in latency exceeds both 1.5× and a 10 ms increase, or a deployed
+offer disappears, arrives in a later sweep or changes worker or device. A new offer for paused work
+also fails. The report shows other new offers for review.
+The replay models placement at startup with saved inventory and current attempt
+custody. Native launches, live memory and driver behavior, remote mounts and
+worker-side publication still need their own evidence.
+
 ### Shared queue laptop proof
 
 With PostgreSQL's `initdb` and `pg_ctl` on PATH, as an unprivileged user:
@@ -74,7 +134,7 @@ Darwin workers. Full runs as `myce run --entry mycelium-gate-full --out DIR`
 ## Main CI and release gates
 
 [`main-quick`](../.github/workflows/main-quick.yml) builds each push to `main`
-on a self-hosted runner and checks links; PR pushes don't run it and nobody
+on a self-hosted runner, runs vet and race-enabled scenarios, and checks links; PR pushes don't run it and nobody
 waits on it. The release worker runs the full Darwin and Linux gates once per
 release batch ([operations](operations.md#publish-and-approve-an-onboarding-release)).
 

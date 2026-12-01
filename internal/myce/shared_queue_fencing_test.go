@@ -834,12 +834,38 @@ func proofOpenSharedQueueRoots(t *testing.T, a *sharedQueueAuthority, dir, name,
 // the same bytes. The move only hides them: a reader restores them, and the
 // successor's pass purges unreferenced bytes and drops the duplicate entry.
 func TestSharedQueuePostgresReclaimRestoresLateMove(t *testing.T) {
+	t.Run("local-store", func(t *testing.T) {
+		proofSharedQueueReclaimRestoresLateMove(t, t.TempDir())
+	})
+	t.Run("mounted-store", func(t *testing.T) {
+		mount := os.Getenv("MYCE_TEST_SHARED_FILE_STORE_ROOT")
+		if mount == "" {
+			t.Skip("set MYCE_TEST_SHARED_FILE_STORE_ROOT to a disposable non-local mount")
+		}
+		if !filepath.IsAbs(mount) || modelRootLocalFilesystem(mount) {
+			t.Fatal("MYCE_TEST_SHARED_FILE_STORE_ROOT must be an absolute non-local mount path")
+		}
+		store, err := os.MkdirTemp(mount, ".myce-takeover-")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if err := os.RemoveAll(store); err != nil {
+				t.Errorf("remove owned mounted-store fixture: %v", err)
+			}
+		})
+		proofSharedQueueReclaimRestoresLateMove(t, store)
+	})
+}
+
+func proofSharedQueueReclaimRestoresLateMove(t *testing.T, store string) {
+	t.Helper()
 	pg := startProofPostgres(t)
 	a := pg.authority(t)
 	dir := t.TempDir()
 	ctx := t.Context()
 	clock := proofClock()
-	old, first := proofOpenSharedQueue(t, a, dir, "old", clock)
+	old, first := proofOpenSharedQueueAt(t, a, dir, "old", store, clock)
 	if err := a.renew(ctx, first, time.Minute, true); err != nil {
 		t.Fatal(err)
 	}
@@ -872,13 +898,26 @@ func TestSharedQueuePostgresReclaimRestoresLateMove(t *testing.T) {
 	}
 	done := make(chan error, 1)
 	go func() { done <- old.reclaimJobFilesContext(context.Background(), true) }()
-	<-moving
+	defer func() {
+		select {
+		case <-land:
+		default:
+			close(land)
+		}
+	}()
+	select {
+	case <-moving:
+	case err := <-done:
+		t.Fatalf("collector exited before moving eligible bytes: %v", err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("collector did not reach the move")
+	}
 	// The old turn ends while its move is stalled, and the successor commits
 	// a reference to the bytes the move is about to hide.
 	if err := a.renew(ctx, first, 0, false); err != nil {
 		t.Fatal(err)
 	}
-	next, second := proofOpenSharedQueue(t, a, dir, "next", clock)
+	next, second := proofOpenSharedQueueAt(t, a, dir, "next", store, clock)
 	if err := a.renew(ctx, second, time.Minute, true); err != nil {
 		t.Fatal(err)
 	}

@@ -26,9 +26,6 @@ func init() {
 		put := func(key string, value any) { before[key], _ = json.Marshal(value) }
 		for id, j := range q.s.Jobs {
 			copy := *j
-			if q.startupPending(j) || q.startCapacityPaused(j) {
-				copy.Reason = "recomputing admission diagnostics"
-			}
 			put("jobs/"+id, &copy)
 		}
 		for id, r := range q.s.Submissions {
@@ -157,11 +154,7 @@ func checkQueueRecordsAgainst(q *Queue, beforeRecords map[string][]byte, stored 
 		if _, dirty := q.records.jobs[id]; dirty {
 			continue
 		}
-		copy := *j
-		if q.startupPending(j) || q.startCapacityPaused(j) {
-			copy.Reason = "recomputing admission diagnostics"
-		}
-		if !equal(beforeRecords["jobs/"+id], &copy) {
+		if !equal(beforeRecords["jobs/"+id], j) {
 			return fmt.Errorf("job decision changed without touchJob: %s", id)
 		}
 	}

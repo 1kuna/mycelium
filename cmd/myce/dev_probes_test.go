@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"mycelium/internal/cli"
 	"net"
 	"net/http"
 	"net/http/httputil"
@@ -219,77 +220,7 @@ func devStandaloneSmoke(t *testing.T, backend string) {
 	maintenanceSpec := spec
 	if backend == "cpu" {
 		proveDevPauseYield(t, ctx, binary, client, root, env)
-		spec.Name = "smoke-progress"
-		spec.Outputs = map[string]string{"effect": "results"}
-		input := filepath.Join(root, "progress-input")
-		if err := os.WriteFile(input, []byte("done"), 0600); err != nil {
-			t.Fatal(err)
-		}
-		ref, err := myce.IdentifyFile(input)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := client.UploadFile(ctx, input, ref); err != nil {
-			t.Fatal(err)
-		}
-		spec.Portable = true // This fixture carries verified architecture-independent data.
-		spec.Files = myce.FileManifest{"expected": ref}
 
-		spec.Run.Command = []string{"sh", "-c", `test -z "$MYCE_TOKEN" || exit 99
-printf '{"completed":10,"total":10,"unit":"frames","stage_index":1,"stage_count":2,"total_work_known":false}' > "$MYCE_PROGRESS_FILE.tmp"
-mv "$MYCE_PROGRESS_FILE.tmp" "$MYCE_PROGRESS_FILE"
-while [ ! -f stage-two ]; do sleep 0.01; done
-printf '{"completed":0,"total":20,"unit":"iterations","stage_index":2,"stage_count":2,"total_work_known":true}' > "$MYCE_PROGRESS_FILE.tmp"
-mv "$MYCE_PROGRESS_FILE.tmp" "$MYCE_PROGRESS_FILE"
-while [ ! -f release ]; do sleep 0.01; done
-cat expected > effect`}
-		if err := client.Call(ctx, "POST", "/api/jobs", spec, &job); err != nil {
-			t.Fatal(err)
-		}
-		waitFor(func() bool {
-			current, err := client.GetJob(ctx, job.ID)
-			if !readReady(err) {
-				return false
-			}
-			p := current.ApplicationProgress
-			return current.State == "running" && p != nil && p.Completed == 10 && p.Total == 10 && p.StageIndex != nil && *p.StageIndex == 1 && p.StageCount != nil && *p.StageCount == 2 && !p.Stale && current.Runtime != nil && current.Runtime.ElapsedSeconds != nil && current.Runtime.LastAcceptedSeconds == nil
-		})
-		// Status JSON and the job reply expose the same attempt's evidence.
-		waitFor(func() bool {
-			var snapshot myce.Snapshot
-			if !readReady(client.Call(ctx, "GET", "/api/status?view=snapshot", nil, &snapshot)) {
-				return false
-			}
-			for _, current := range snapshot.Jobs {
-				if current.ID == job.ID && current.ApplicationProgress != nil {
-					text := myce.JobTiming(current)
-					return current.State == "running" && current.ApplicationProgress.Attempt == 1 && strings.Contains(text, "stage 1/2") && strings.Contains(text, "reported stage progress 10/10 frames") && strings.Contains(text, "whole-job progress unknown") && strings.Contains(text, "checkpoint evidence: none reported") && current.Progress <= 0
-				}
-			}
-			return false
-		})
-		work := filepath.Join(root, "state", "workers", "fake-1", "job-files", job.ID, "1")
-		if err := os.WriteFile(filepath.Join(work, "stage-two"), nil, 0600); err != nil {
-			t.Fatal(err)
-		}
-		waitFor(func() bool {
-			current, err := client.GetJob(ctx, job.ID)
-			return readReady(err) && current.State == "running" && current.ApplicationProgress != nil && current.ApplicationProgress.StageIndex != nil && *current.ApplicationProgress.StageIndex == 2 && current.Runtime.LastAcceptedSeconds == nil
-		})
-		if err := os.WriteFile(filepath.Join(work, "release"), nil, 0600); err != nil {
-			t.Fatal(err)
-		}
-		waitFor(func() bool {
-			current, err := client.GetJob(ctx, job.ID)
-			return readReady(err) && current.State == "succeeded" && current.ReleaseConfirmed && len(current.OutputRefs) == 1
-		})
-		download := filepath.Join(root, "progress-result")
-		if err := client.DownloadResult(ctx, job.ID, "effect", download); err != nil {
-			t.Fatal(err)
-		}
-		if effect, err := os.ReadFile(download); err != nil || string(effect) != "done" {
-			t.Fatal("progress job result missing", err)
-		}
 	}
 	var maintenance myce.HostMaintenanceStatus
 	expected := time.Date(2030, 1, 2, 15, 0, 0, 0, time.UTC)
@@ -312,7 +243,7 @@ cat expected > effect`}
 			return false
 		}
 		h := current.Hold
-		return h.Kind == "host_maintenance" && h.Owner == "operator" &&
+		return h.Kind == "needs_owner" && current.DiagnosticCode == "host_maintenance" && h.Owner == "operator" &&
 			strings.Contains(h.Reason, "scheduled service") && strings.Contains(h.Reason, expected.Format(time.RFC3339))
 	})
 	if err := client.Call(ctx, "POST", "/api/hosts/smoke-host/maintenance", myce.HostMaintenanceRequest{Action: "resume"}, &maintenance); err != nil {
@@ -354,7 +285,7 @@ func TestDevJoiningWorkerFixture(t *testing.T) {
 		t.Fatal("missing worker arguments")
 	}
 	probe := myce.MachineProbe{OS: runtime.GOOS, Arch: runtime.GOARCH}
-	err := runWithJoiningDiscovery(os.Args[at+1:], probe, unavailableJoiningDiscovery{})
+	err := cli.RunWithJoiningDiscovery(os.Args[at+1:], probe, unavailableJoiningDiscovery{})
 	if err != nil {
 		t.Fatal(err)
 	}

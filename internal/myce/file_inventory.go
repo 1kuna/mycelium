@@ -2,14 +2,14 @@ package myce
 
 import (
 	"context"
-	"errors"
 	"maps"
-	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"mycelium/internal/jobfiles"
 )
 
 // A shared member's store is a network share, where one full inventory walk
@@ -135,22 +135,7 @@ func (s *FileStore) primeInventory(ctx context.Context) {
 	_, _ = s.currentInventory(ctx)
 }
 
-// storedPayloadOf reads one identity as a full walk would. A published blob
-// wins over a second upload link, as in the walk.
+// storedPayloadOf reads one identity as a full walk would.
 func (s *FileStore) storedPayloadOf(ctx context.Context, hash string) (storedPayload, bool, error) {
-	for _, dir := range []string{"blobs", "uploads"} {
-		st, err := os.Lstat(filepath.Join(s.root, dir, hash))
-		if os.IsNotExist(err) {
-			continue
-		}
-		if err != nil {
-			return storedPayload{}, false, err
-		}
-		if !st.Mode().IsRegular() {
-			return storedPayload{}, false, errors.New("invalid store payload")
-		}
-		p, err := s.storedPayloadAt(ctx, dir, hash, st)
-		return p, err == nil, err
-	}
-	return storedPayload{}, false, nil
+	return (jobfiles.Store{Dir: s.root}).Payload(ctx, hash)
 }

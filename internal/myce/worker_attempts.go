@@ -11,7 +11,6 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -442,7 +441,11 @@ func (a *attemptSupervisor) run(ctx context.Context) {
 				p.applyStop(now, time.Duration(max(0, d.GraceSeconds)*float64(time.Second)), d.Kill, d.UserCancel, d.SaveAndExit, d.MoveReason)
 			}
 		}
-		if err := enforceWorkerWallTime(s.dir, a.job, p, now); err != nil {
+		activeJob := a.job
+		if s.state.Job != nil && s.state.Job.LegacyCheckpointLayout != "" {
+			activeJob = *s.state.Job
+		}
+		if err := enforceWorkerWallTime(s.dir, activeJob, p, now); err != nil {
 			finish(err)
 			return
 		}
@@ -526,16 +529,16 @@ func (a *attemptSupervisor) run(ctx context.Context) {
 		floorRefusal := s.state.Result != nil && s.state.Result.CheckpointFloorMissing != nil
 		if floorRefusal {
 			report.Progress = -1 // A declined launch has no running checkpoint writer.
-		} else if needsCheckpoint(&a.job) {
+		} else if needsCheckpoint(&activeJob) {
 			var err error
-			report.Progress, err = s.checkpointReport(w, a.job, recoveryProgress, canRelease)
+			report.Progress, err = s.checkpointReport(w, activeJob, recoveryProgress, canRelease)
 			if !errors.Is(err, errCheckpointIOPending) {
 				recoveryProgress = false
 			}
-			if !a.job.Spec.localFirst() {
+			if !activeJob.Spec.localFirst() {
 				w.observeStorageError(err)
 			}
-			if a.job.Spec.localFirst() {
+			if activeJob.Spec.localFirst() {
 				report.LocalCheckpointGeneration = max(0, report.Progress)
 			}
 			// A scan still waiting on NAS I/O is not a completed storage
@@ -571,7 +574,7 @@ func (a *attemptSupervisor) run(ctx context.Context) {
 			var err error
 			resultReady := p == nil && s.state.Result != nil
 			move := resultReady && (d.MoveReason != "" || s.state.Result.ownerStopReason() != "" || scarceYieldStop(s.state.Result.PriorityStop))
-			finalFileGeneration := a.job.Spec.localFiles() && !d.UserCancel
+			finalFileGeneration := activeJob.Spec.localFiles() && !d.UserCancel
 			stopWithoutPublication := d.Stop && d.Kill && !move && !finalFileGeneration
 			var resultAcknowledged, discarded bool
 			if stopWithoutPublication {
@@ -594,7 +597,7 @@ func (a *attemptSupervisor) run(ctx context.Context) {
 					publicationBackoff.progress()
 				})
 			}
-			if err == nil && !floorRefusal && (!stopWithoutPublication || !resultReady) && (a.job.storedFileResults() || move && a.job.Spec.Resumable) {
+			if err == nil && !floorRefusal && (!stopWithoutPublication || !resultReady) && (activeJob.storedFileResults() || move && activeJob.Spec.Resumable) {
 				w.storageObserver = s.storageObserver
 				if resultReady {
 					if canRelease && !releaseSent && !move && !finalFileGeneration {
@@ -650,7 +653,7 @@ func (a *attemptSupervisor) run(ctx context.Context) {
 							}
 						}
 					}
-				} else if a.job.FileTransport && report.Progress > s.fileGeneration {
+				} else if activeJob.FileTransport && report.Progress > s.fileGeneration {
 					value := *s.state.Job
 					published, e := s.fileProgress.run(attemptCheckpoint(value), func() (int64, error) {
 						return w.publishRunningFileCheckpoint(ioCtx, value, s.dir)
@@ -659,7 +662,7 @@ func (a *attemptSupervisor) run(ctx context.Context) {
 						s.fileGeneration, s.fileError = max(s.fileGeneration, published), ""
 					} else {
 						s.fileError = "checkpoint transfer pending; only published progress can resume elsewhere"
-						if a.job.Spec.localFirst() && !errors.Is(e, errCheckpointIOPending) {
+						if activeJob.Spec.localFirst() && !errors.Is(e, errCheckpointIOPending) {
 							s.fileError += ": " + e.Error()
 						}
 					}
@@ -705,8 +708,8 @@ func (a *attemptSupervisor) run(ctx context.Context) {
 					}
 					s.state.PublishedAttempt = published
 				}
-				if a.job.Spec.localFiles() {
-					_ = os.Remove(filepath.Join(s.dir, checkpointStopName(a.job)))
+				if activeJob.Spec.localFiles() {
+					_ = os.Remove(filepath.Join(s.dir, checkpointStopName(activeJob)))
 				}
 				preparation := s.state.Preparation
 				custodian := s.state.Custodian
@@ -783,9 +786,6 @@ func (w Worker) recoverAttempt(s *workerStore) (*process, error) {
 	if s.state.Custodian != "" {
 		return w.adoptCustodian(s)
 	}
-	if s.state.StorageDirectory != "" || parkedStorage(s.state.Job) {
-		return nil, errors.New(parkedStorageReason)
-	}
 	if err := s.restorePriorityStop(); err != nil {
 		return nil, err
 	}
@@ -831,13 +831,6 @@ func (w Worker) recoverAttempt(s *workerStore) (*process, error) {
 // Persist child state before indexing. Reopen scans children too, so a crash
 // between those writes cannot discard accepted custody.
 func (s *workerStore) attemptStores() ([]*workerStore, error) {
-	if s.state.StorageDirectory != "" || parkedStorage(s.state.Job) {
-		return nil, errors.New(parkedStorageReason)
-	}
-	cleared, err := clearedParkedStorageChildren(s.dir)
-	if err != nil {
-		return nil, err
-	}
 	stores := []*workerStore{}
 	var retired []*workerStore
 	for _, name := range s.state.Attempts {
@@ -877,16 +870,6 @@ func (s *workerStore) attemptStores() ([]*workerStore, error) {
 		}
 		if err = decodeWorkerState(data, &child.state); err != nil {
 			return nil, err
-		}
-		if id := child.state.StorageDirectory; id != "" {
-			session, found := cleared[id+"/"+child.stateName]
-			if !found || session != child.state.Session || child.state.Job != nil || child.state.Result != nil || child.state.PID != 0 || child.state.LaunchPending {
-				return nil, errors.New(parkedStorageReason)
-			}
-			continue // Exact child state already cleared; retain its historical index.
-		}
-		if parkedStorage(child.state.Job) {
-			return nil, errors.New(parkedStorageReason)
 		}
 		if child.state.Job != nil {
 			stores = append(stores, child)
@@ -1425,12 +1408,27 @@ func (w Worker) runAttempts(stop context.Context, stopLocally context.CancelFunc
 				m.ModelConfigHash = modelConfigHash(w.ModelConfig)
 			}
 			m.Capabilities = append(slices.Clone(w.Machine.Capabilities), "logs_none", "shared_inputs_v1", "extension_shared_inputs_v1", "nas_inspection_v1", scarceHostYieldCapability, localFirstProtocol, localFilesProtocol, saveAndExitCapability)
+			// A substituted legacy checkpoint preparer cannot convert and
+			// publish a generation through the migration protocol.
+			if w.checkpointPrepare == nil {
+				m.Capabilities = append(m.Capabilities, checkpointMigrationCapability)
+			}
 			if runtime.GOOS == "darwin" || runtime.GOOS == "linux" {
 				m.Capabilities = append(m.Capabilities, ownerFreezeCapability)
 			}
 			m.Capabilities = append(m.Capabilities, pooledMemoryCapability)
 			if workerSyntheticMemoryHost || w.devEnvironmentSizing || w.Machine.GPU == "fake" && w.ServiceConfig == nil || runtime.GOOS == "darwin" && w.processMemory != nil && w.processMemory.OwnedFootprint != nil {
 				m.Capabilities = append(m.Capabilities, sampledMemoryCapability)
+			}
+			if runtime.GOOS == "darwin" && w.processMemory != nil && w.processMemory.OwnedFootprint != nil && darwinStopKeep(&m) > 0 {
+				m.Capabilities = append(m.Capabilities, measuredDarwinMemoryCapability)
+			}
+			if runtime.GOOS == "linux" && w.memoryCeilings != nil &&
+				w.Client.measuredLinuxRAM != nil && w.Client.measuredLinuxRAM.Load() {
+				m.Capabilities = append(m.Capabilities, measuredLinuxRAMCapability)
+				if w.supportsMemoryStops() && cardStopKeep("xpu") > 0 {
+					m.Capabilities = append(m.Capabilities, measuredXPUCardCapability, measuredXPUGroupCapability)
+				}
 			}
 			if w.modelSnapshots != nil {
 				// Any worker with a snapshot cache fetches missing snapshots itself.
@@ -1479,7 +1477,7 @@ func (w Worker) runAttempts(stop context.Context, stopLocally context.CancelFunc
 				m.MemoryObservation.Quiescent = !m.MemoryObservation.AttributionUnknown && !recovering && !leaving && len(actors) == 0 && modelReportsQuiescent(modelReports) && environments.cores() == 0 && !hostPreparing(&m)
 			}
 			rt.mu.Lock()
-			w.hostMemorySamples = updateHostMemorySamples(reports, w.Clock.Now(), rt.batchHostMemorySamples)
+			w.hostMemorySamples = updateHostMemorySamples(reports, shadowAt, rt.batchHostMemorySamples)
 			// Replaced, never mutated: model loads share this exact-attempt
 			// snapshot and age it with their own launch-time clock read.
 			rt.batchHostMemorySamples = w.hostMemorySamples
@@ -1553,9 +1551,6 @@ func (w Worker) runAttempts(stop context.Context, stopLocally context.CancelFunc
 				w.compactNativeLaunch = reply.NativeLaunchProtocol == nativeLaunchProtocol
 				w.fleet.noteReply(reply)
 				w.inspectNASPaths(reply.NASPathChecks, root.state.CheckpointRoot)
-				if reply.CheckpointExpiryProtocol == checkpointExpiryProtocol {
-					w.expireCheckpoints(reply.CheckpointExpiries, root.state.CheckpointRoot)
-				}
 				if reply.SharedHost != nil {
 					w.Machine.SharedHost = cloneSharedHost(reply.SharedHost)
 					if reply.SharedHost.InteractiveReserveGB == 0 {
@@ -1622,7 +1617,7 @@ func (w Worker) runAttempts(stop context.Context, stopLocally context.CancelFunc
 						}
 						var unresolved error
 						if j.Spec.localFirst() {
-							j.Checkpoint = filepath.Join(root.dir, "local-checkpoints", j.ID, strconv.Itoa(j.Attempt))
+							j.Checkpoint = localCheckpointRoot(root.dir, j)
 						} else if j.FileTransport {
 							j.Checkpoint = filepath.Join(root.dir, "file-checkpoints", j.ID)
 						} else if !filepath.IsAbs(j.Checkpoint) {

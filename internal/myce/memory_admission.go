@@ -126,6 +126,17 @@ type memoryAdmissionCapture struct {
 	reservations map[string]MemoryAdmissionReservation
 }
 
+func (q *Queue) captureMemoryAdmissions() func() {
+	if q.memoryAdmissionCapture != nil {
+		return func() {}
+	}
+	q.memoryAdmissionCapture = &memoryAdmissionCapture{decisions: map[string]memoryAdmissionDecision{}}
+	return func() {
+		q.retainMemoryAdmissions()
+		q.memoryAdmissionCapture = nil
+	}
+}
+
 func memoryAdmissionReservation(r Reservation, j *Job, pending []string, known bool) MemoryAdmissionReservation {
 	s := MemoryAdmissionReservation{ID: r.ID, Job: r.Job, ReadyAt: r.ReadyAt, State: "unknown", PendingKnown: known, Pending: slices.Clone(pending)}
 	switch {

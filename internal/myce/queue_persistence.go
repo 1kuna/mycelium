@@ -61,7 +61,6 @@ func (q *Queue) readStartupState(marker []byte) error {
 				result.err = fmt.Errorf("decode queue fragment jobs: %w", err)
 				continue
 			}
-			shareAdmissionWaitEndpoints(result.jobs[record.id])
 			rebaseCheckpoint(q.root, result.jobs[record.id])
 		}
 		done <- result
@@ -89,6 +88,9 @@ func (q *Queue) readStartupState(marker []byte) error {
 		return err
 	}
 	legacyClaims := len(q.s.FileInputClaims) > 0
+	if legacyClaims && q.inputClaimRows {
+		return fmt.Errorf("unsupported aggregate input claims; current and previous releases use claim rows")
+	}
 	q.s.Jobs, q.s.Machines = decoded.jobs, map[string]*Machine{}
 	events := map[int]HealthAlert{}
 	for key, data := range records {
@@ -246,7 +248,7 @@ func (q *Queue) prepareStateWrite(batch *queueWriteBatch, measured *queuePersist
 		update.stateSize, update.stateFields = q.persistedStateSize, q.persistedStateFields
 	} else {
 		started := holdNow(q.holdClock)
-		stateRoot := q.persistentBase()
+		stateRoot := queueBase(q.s, false)
 		if q.inputClaimRows {
 			stateRoot.FileInputClaims = nil
 		}
@@ -418,10 +420,6 @@ func (q *Queue) loadPersistedState() error {
 	if err != nil {
 		return err
 	}
-	q.efficiencyHealthJSON, err = json.Marshal(q.s.EfficiencyHealth)
-	if err != nil {
-		return err
-	}
 	// The large claim field was already detached during startup decoding.
 	if !q.inputClaimRows {
 		claimField := base64.RawURLEncoding.EncodeToString([]byte("file_input_claims"))
@@ -445,7 +443,6 @@ func (q *Queue) loadPersistedState() error {
 		}
 	}
 	q.rebuildRecords()
-	q.histories = cloneHistories(q.s.EfficiencyHosts)
 	return nil
 }
 
@@ -778,14 +775,6 @@ func readQueueRecordRows(rows queueRecordRows, visit func(string, []byte)) (map[
 
 // Dirty records are encoded exactly once. No whole-state comparison caches.
 func (q *Queue) marshalPersistenceValue(key string, value any) ([]byte, error) {
-	if j, ok := value.(*Job); ok && j != nil && (q.startupPending(j) || q.startCapacityPaused(j)) {
-		copy := *j
-		copy.Reason = "recomputing admission diagnostics"
-		value = &copy
-	}
-	if j, ok := value.(*Job); ok && j != nil && j.State == "queued" && j.AdmissionWait != nil && strings.HasPrefix(key, "jobs/") {
-		return marshalWaitingJobRecord(j)
-	}
 	data, err := json.Marshal(value)
 	if j, ok := value.(*Job); ok && err == nil && q.slimJobRecords && strings.HasPrefix(key, "jobs/") && !mutableJob(j) {
 		data = slimJobRecord(data)
@@ -795,29 +784,17 @@ func (q *Queue) marshalPersistenceValue(key string, value any) ([]byte, error) {
 
 // Large attachments already have their own SQLite rows in normalized-state-v3.
 type queueStateEncoding struct {
-	base             []byte
-	efficiencyHealth json.RawMessage
-	fileInputClaims  json.RawMessage
+	base            []byte
+	fileInputClaims json.RawMessage
 }
 
 func (s queueStateEncoding) equal(other queueStateEncoding) bool {
 	return bytes.Equal(s.base, other.base) &&
-		bytes.Equal(s.efficiencyHealth, other.efficiencyHealth) && bytes.Equal(s.fileInputClaims, other.fileInputClaims)
+		bytes.Equal(s.fileInputClaims, other.fileInputClaims)
 }
 
 func (q *Queue) encodeStateRoot(s state) (queueStateEncoding, error) {
 	var encoded queueStateEncoding
-	if len(s.EfficiencyHealth) > 0 {
-		if q.efficiencyHealthJSON == nil {
-			// Initial/imported state without a prepared diagnostic generation.
-			var err error
-			q.efficiencyHealthJSON, err = json.Marshal(s.EfficiencyHealth)
-			if err != nil {
-				return queueStateEncoding{}, err
-			}
-		}
-		encoded.efficiencyHealth = q.efficiencyHealthJSON
-	}
 	if len(s.FileInputClaims) > 0 {
 		if q.fileInputClaimsJSON == nil {
 			var err error
@@ -828,20 +805,16 @@ func (q *Queue) encodeStateRoot(s state) (queueStateEncoding, error) {
 		}
 		encoded.fileInputClaims = q.fileInputClaimsJSON
 	}
-	s.EfficiencyHealth, s.FileInputClaims = nil, nil
+	s.FileInputClaims = nil
 	var err error
 	encoded.base, err = json.Marshal(s)
 	return encoded, err
 }
 
-const efficiencyHealthPrefix = `,"efficiency_health":`
 const fileInputClaimsPrefix = `,"file_input_claims":`
 
 func (s queueStateEncoding) size() int {
 	size := len(s.base)
-	if len(s.efficiencyHealth) > 0 {
-		size += len(efficiencyHealthPrefix) + len(s.efficiencyHealth)
-	}
 	if len(s.fileInputClaims) > 0 {
 		size += len(fileInputClaimsPrefix) + len(s.fileInputClaims)
 	}
@@ -849,14 +822,10 @@ func (s queueStateEncoding) size() int {
 }
 
 func (s queueStateEncoding) assemble() []byte {
-	if len(s.efficiencyHealth)+len(s.fileInputClaims) == 0 {
+	if len(s.fileInputClaims) == 0 {
 		return s.base
 	}
 	data := append(make([]byte, 0, s.size()), s.base[:len(s.base)-1]...)
-	if len(s.efficiencyHealth) > 0 {
-		data = append(data, efficiencyHealthPrefix...)
-		data = append(data, s.efficiencyHealth...)
-	}
 	if len(s.fileInputClaims) > 0 {
 		data = append(data, fileInputClaimsPrefix...)
 		data = append(data, s.fileInputClaims...)
@@ -868,9 +837,6 @@ func (s queueStateEncoding) split(pageBytes int) (map[string]json.RawMessage, er
 	var object map[string]json.RawMessage
 	if err := json.Unmarshal(s.base, &object); err != nil {
 		return nil, err
-	}
-	if len(s.efficiencyHealth) > 0 {
-		object["efficiency_health"] = s.efficiencyHealth
 	}
 	if len(s.fileInputClaims) > 0 {
 		object["file_input_claims"] = s.fileInputClaims

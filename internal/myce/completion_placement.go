@@ -3,6 +3,8 @@ package myce
 import (
 	"fmt"
 	"slices"
+
+	"mycelium/internal/planner"
 )
 
 // Placement learns from its own accepted work (MY-31, MY-49). A duration
@@ -46,41 +48,6 @@ func (q *Queue) estimateCompletion(j *Job, m *Machine) (completionEstimate, bool
 		}
 	}
 	return completionEstimate{}, false
-}
-
-type completionPeer struct {
-	job *Job
-	set *candidateSet
-}
-
-// Pick the legacy winner first so a missing or incomparable duration cannot
-// reorder hosts. Only ready targets offering that same fair winner compete on
-// measured speed, and last-resort policy still applies.
-func (q *Queue) fasterReadyTarget(j *Job, selected *candidateSet, peers []completionPeer) (*Job, *candidateSet) {
-	if j.PreemptionPlacement != nil || !environmentReady(j, selected.m) {
-		return j, selected
-	}
-	best, ok := q.estimateCompletion(j, selected.m)
-	if !ok {
-		return j, selected
-	}
-	bestCost := q.interruptionAdjustedSeconds(j, selected.m, best.seconds)
-	lastResort := q.s.HostMaintenance[hostID(selected.m)].LastResort
-	for _, peer := range peers {
-		m := peer.set.m
-		if peer.job.ID != j.ID || peer.set == selected || repeatedHostStop(j, selected.m) != repeatedHostStop(peer.job, m) || lastResort != q.s.HostMaintenance[hostID(m)].LastResort || !environmentReady(peer.job, m) {
-			continue
-		}
-		if q.comparePlacementPreferences(j, m, selected.m) != 0 {
-			continue
-		}
-		if e, ok := q.estimateCompletion(peer.job, m); ok && e.group == best.group {
-			if cost := q.interruptionAdjustedSeconds(peer.job, m, e.seconds); cost < bestCost {
-				j, selected, bestCost = peer.job, peer.set, cost
-			}
-		}
-	}
-	return j, selected
 }
 
 type completionRelease struct {
@@ -189,8 +156,7 @@ func (q *Queue) fasterMeasuredLane(j *Job, m *Machine, scan *placementScan) *Mac
 		if !ok || e.group != slow.group {
 			continue
 		}
-		end := float64(len(p.waiting)) * q.interruptionAdjustedSeconds(j, fast, e.seconds)
-		if end >= bestEnd || !p.comparableBacklog(j, slow.work) {
+		if !p.comparableBacklog(j, slow.work) {
 			continue
 		}
 		candidate := q.memoryCandidate(j, fast)
@@ -201,11 +167,11 @@ func (q *Queue) fasterMeasuredLane(j *Job, m *Machine, scan *placementScan) *Mac
 			continue
 		}
 		room := fast
-		slotFree := q.batchSlotFree(fast, candidate)
+		wait := 0.0
+		slotFree := fast.Devices != nil || q.batchSlotFree(fast, candidate)
 		if !slotFree || !q.fits(candidate, fast, fast.FreeMemoryGB) {
 			release := p.releases[fast.ID]
-			end += release.in
-			if release.job == nil || end >= bestEnd {
+			if release.job == nil || release.in >= bestEnd {
 				continue
 			}
 			if !slotFree && !q.workerBatchIdleExcept(fast, &HostRelease{Job: release.job.ID, Machine: fast.ID, Session: fast.Session, Attempt: release.job.Attempt}) {
@@ -220,8 +186,20 @@ func (q *Queue) fasterMeasuredLane(j *Job, m *Machine, scan *placementScan) *Mac
 			}
 			projected := q.drainProjection(fast, []*Job{release.job})
 			room = &projected
+			wait = release.in
 		}
-		if q.fits(candidate, room, room.FreeMemoryGB) &&
+		lanes := 1
+		if room.Devices != nil {
+			cores := max(1, jobCPUCharge(candidate, room))
+			lanes = max(1, min(len(p.waiting), room.FreeCPUCores/cores))
+			charge := max(hostNeed(room, candidate.Spec.Needs.MemoryGB, candidate.Spec.Needs.HostMemoryGB), memoryPools(candidate).RAM.ChargeGB)
+			if charge > 0 && room.FreeHostMemoryGB < float64(lanes)*charge {
+				lanes = max(1, int(room.FreeHostMemoryGB/charge))
+			}
+		}
+		waves := (len(p.waiting) + lanes - 1) / lanes
+		end := wait + float64(waves)*q.interruptionAdjustedSeconds(j, fast, e.seconds)
+		if end < bestEnd && q.fits(candidate, room, room.FreeMemoryGB) &&
 			q.hostBackfillAllows(candidate, room, q.hostBackfillFences(scan)[hostID(fast)]) {
 			best, bestEnd = fast, end
 		}
@@ -229,54 +207,23 @@ func (q *Queue) fasterMeasuredLane(j *Job, m *Machine, scan *placementScan) *Mac
 	return best
 }
 
-// Known durations precede unknowns; incomparable kinds of work have a stable
-// order. When both are unknown the caller executes its original comparator.
-func (q *Queue) completionBetter(j *Job, a, b *Machine, stableTie ...bool) (better, known bool) {
-	ae, aok := q.estimateCompletion(j, a)
-	be, bok := q.estimateCompletion(j, b)
-	if aok != bok {
-		return aok, true
+func (q *Queue) completionOn(j *Job, m *Machine) planner.Completion {
+	e, known := q.estimateCompletion(j, m)
+	seconds := e.seconds
+	if !known {
+		seconds = j.Spec.ExpectedMinutes * 60
 	}
-	if !aok {
-		seconds := j.Spec.ExpectedMinutes * 60
-		ac, bc := q.interruptionAdjustedSeconds(j, a, seconds), q.interruptionAdjustedSeconds(j, b, seconds)
-		if ac != bc {
-			return ac < bc, true
-		}
-		return false, false
+	c := planner.Completion{Known: known, Group: e.group, Seconds: q.interruptionAdjustedSeconds(j, m, seconds), Target: targetKey(m)}
+	if known && m.GPU != "cpu" && m.Devices != nil && len(m.group) == 0 {
+		use := q.deviceUseOn(m)
+		c.DeviceHost, c.LastUsed, c.Assignments = hostID(m), use.LastAssignedAt, use.Assignments
 	}
-	if ae.group != be.group {
-		return ae.group < be.group, true
-	}
-	ac, bc := q.interruptionAdjustedSeconds(j, a, ae.seconds), q.interruptionAdjustedSeconds(j, b, be.seconds)
-	if ac != bc {
-		return ac < bc, true
-	}
-	return (len(stableTie) == 0 || stableTie[0]) && q.deviceUseTieBetter(a, b, targetKey(a) < targetKey(b)), true
+	return c
 }
 
-// Keep existing useful-victim selection and disruption costs authoritative.
-// Only otherwise equivalent release plans use completion as their tie-break.
-func (q *Queue) completionPlanBetter(j *Job, p, other *placementPlan, scans ...*placementScan) bool {
-	if other != nil && p.poolRecheck != other.poolRecheck {
-		return !p.poolRecheck
-	}
-	if other != nil && p.stops == other.stops && p.cost == other.cost {
-		// Preserve call affinity before host value: use an existing engine
-		// instead of leaving a call waiting for a cheaper host to load it.
-		if c := q.calls[j.ID]; c != nil {
-			if a, b := q.modelReadiness(c.Model, p.machine), q.modelReadiness(c.Model, other.machine); a != b {
-				return a < b
-			}
-		}
-		if value, _ := q.valueCompare(p.machine, other.machine, scans...); value != 0 {
-			return value < 0
-		}
-		if better, known := q.completionBetter(j, p.machine, other.machine); known {
-			return better
-		}
-	}
-	return p.cheaper(other)
+func (q *Queue) completionBetter(j *Job, a, b *Machine, stableTie ...bool) (better, known bool) {
+	rank, known := planner.CompareCompletion(q.completionOn(j, a), q.completionOn(j, b), len(stableTie) == 0 || stableTie[0])
+	return rank < 0, known
 }
 
 func (q *Queue) capabilityPlacementBetter(j *Job, a, b *Machine, scans ...*placementScan) bool {

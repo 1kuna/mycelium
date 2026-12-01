@@ -2,7 +2,6 @@ package myce
 
 import (
 	"encoding/json"
-	"fmt"
 	"math"
 	"slices"
 	"time"
@@ -233,21 +232,4 @@ func (l fairLine) integral(from, until float64) (factor, service float64) {
 	factor = math.Exp(-math.Ln2 / l.slope * logRatio)
 	service = ((until - from) - (h0/l.slope)*math.Expm1(-math.Ln2/l.slope*logRatio)) / (1 + math.Ln2/l.slope)
 	return
-}
-
-func (s *candidateSet) fairExplanation(j *Job) string {
-	q := s.q
-	projects := s.fairProjects(j)
-	total, weights, largest := 0.0, 0.0, 1.0
-	for p := range projects {
-		largest = max(largest, q.weight(p))
-	}
-	for p := range projects {
-		total += decayed(q.s.FairUsage[fairUsageKey(q.priorityMatch(j.Spec).Tier, fairResourceFamily(j.Spec), p)], q.clock.Now())
-		weights += q.weight(p) / largest
-	}
-	u := q.s.FairUsage[q.fairKey(j.Spec)]
-	usage := decayed(u, q.clock.Now())
-	share := total * (q.weight(j.Spec.Project) / largest) / weights
-	return fmt.Sprintf("fair share %s/%s: retained %.6gs, weighted share %.6gs, debt %+.6gs (positive ahead); horizon %.6gs, weighted wait %.6gs, observed service age %.6gs, completed service quantum %.6gs; %d competing projects", q.priorityMatch(j.Spec).Tier, fairResourceFamily(j.Spec), usage, share, usage-share, u.HorizonSeconds, u.WaitSeconds, u.ServiceSeconds, u.QuantumSeconds, len(projects))
 }

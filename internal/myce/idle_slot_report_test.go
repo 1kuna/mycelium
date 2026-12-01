@@ -63,3 +63,49 @@ func TestIdleSlotReadClipsExactWindowAndLabelsStaleInventory(t *testing.T) {
 		t.Fatalf("byte pruning or summary projection failed: %+v (%d retained)", r, h.retained)
 	}
 }
+
+func TestEfficiencyNumbersUseMeasuredSlotHours(t *testing.T) {
+	start := time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)
+	report := &UtilizationReport{}
+	accelerator := &CardUtilization{Platform: "fake", Hours: map[string]float64{}}
+	cpu := &CardUtilization{Platform: "cpu", Hours: map[string]float64{}}
+	for _, span := range []struct {
+		card     *CardUtilization
+		state    string
+		activity string
+		hours    time.Duration
+	}{
+		{accelerator, cardIdleWorkWaiting, slotIdle, 2 * time.Hour},
+		{accelerator, cardBusy, slotRunning, 3 * time.Hour},
+		{accelerator, cardBusy, slotProduction, 4 * time.Hour},
+		{accelerator, cardUnknown, "", time.Hour},
+		{cpu, cardIdleWorkWaiting, slotIdle, time.Hour},
+	} {
+		until := start.Add(span.hours)
+		if err := report.addSlot(context.Background(), span.card, start, until, span.state, "", SlotRefusal{Activity: span.activity}, false); err != nil {
+			t.Fatal(err)
+		}
+		start = until
+	}
+	report.Cards = []CardUtilization{*accelerator, *cpu}
+	efficiency := &EfficiencyReport{Utilization: report, Restrictions: []ProjectRestrictions{{Project: "test", UnjustifiedHostPins: 3}}}
+	metrics := efficiency.efficiencyMetrics()
+	if metrics.IdleCompatibleGPUHours == nil || *metrics.IdleCompatibleGPUHours != 2 ||
+		metrics.NonProductionGPUBusyShare == nil || *metrics.NonProductionGPUBusyShare != .6 || metrics.UnjustifiedHostPins != 3 {
+		t.Fatalf("expected two idle GPU-hours, three named-host jobs and 60%% non-production occupation: %+v", metrics)
+	}
+	efficiency.Metrics = &metrics
+	lines := efficiency.EfficiencyLines("")
+	if len(lines) != 3 || lines[0] != "2.0 idle GPU-hours while compatible work waited" ||
+		lines[1] != "3 jobs naming a machine without a qualifying placement reason" ||
+		lines[2] != "60.0% GPU busy share outside production activity" {
+		t.Fatal(lines)
+	}
+	// Older queues return slot totals and restrictions without activity spans.
+	efficiency.Metrics = nil
+	report.nonProductionHours, report.nonProductionBusyHours = 0, 0
+	legacy := efficiency.EfficiencyLines("")
+	if legacy[0] != lines[0] || legacy[1] != lines[1] || legacy[2] != "unknown GPU busy share outside production activity" {
+		t.Fatal(legacy)
+	}
+}

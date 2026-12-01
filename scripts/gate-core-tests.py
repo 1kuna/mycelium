@@ -22,18 +22,18 @@ MEMORY_TESTS = {
     "TestMemoryCgroupChildrenLinuxIntegration",
 }
 MEMORY_PROOFS = MEMORY_TESTS | {"TestMemoryCeilingLinuxIntegration/joint_victim_order"}
-# These assert a physical mutex hold bound and uninterrupted lease renewal.
-# The two-core AMD64 gate showed that concurrent race shards can obscure both.
+# These assert lock, WAL, lease or sampler timings under controlled load.
+# Concurrent race shards can add unrelated contention to those measurements.
 SERIAL_TESTS = {
+    "TestCheckinWALSyncContention",
     "TestFileSubmissionBatchMutexHold",
+    "TestProgramUsageRealRunnerLearnsWithoutHardware",
     "TestSharedQueueMemberHungStorePromotion",
 }
 # Start the longest measured roots first. A process that finishes can pick up
 # another group while a slow root is still running.
 LONG_TESTS = (
     "TestNativeManagedInputBindings",
-    "TestLaunchGateDecisionEquivalence",
-    "TestCheckinWaitingPlacementEquivalence",
     "TestSmallOutputPublicationThroughput",
     "TestQueueHistoryBurst",
     "TestQueueSQLiteIdleSessionSurvivesUncleanRestart",

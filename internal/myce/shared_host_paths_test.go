@@ -90,6 +90,7 @@ func TestSharedQueuePostgresRootsMountedElsewhere(t *testing.T) {
 	// first member's mount, then is interrupted.
 	resume := spec("experiment")
 	resume.AllowedMachines = []string{"first-host", "recovery-worker"}
+	resume.RequirementReasons = map[string]string{"host": "data_residency: exercise the two workers with the shared checkpoint and model mounts"}
 	resume.SharedInputs = map[string]SharedInput{"weights": {NAS: "models/weights.bin", SHA256: digestBytes([]byte(weights)), SizeBytes: int64(len(weights))}}
 	resume.Run.Command = []string{"sh", "-ec", `grep -q '"generation":1' "$MYCE_CHECKPOINT_DIR/state.json"; test "$(cat "$MYCE_INPUT_WEIGHTS")" = "` + weights + `"`}
 	resumed := submit(t, old, resume)
@@ -265,11 +266,11 @@ func TestOutputDeliveryDestinationAcrossPaths(t *testing.T) {
 	if err := os.Rename(q.deliveryRoot, moved); err != nil {
 		t.Fatal(err)
 	}
-	if err := publishOutputDelivery(*accepted, q.files, moved); err != nil {
+	if err := publishOutputDelivery(*accepted, q.files, moved, nil); err != nil {
 		t.Fatalf("the same destination at another path: %v", err)
 	}
 	other := t.TempDir()
-	if err := publishOutputDelivery(*accepted, q.files, other); !errors.Is(err, errDeliveryDestination) {
+	if err := publishOutputDelivery(*accepted, q.files, other, nil); !errors.Is(err, errDeliveryDestination) {
 		t.Fatalf("another destination: %v", err)
 	}
 	// Through the queue: a changed destination fails with its cause and retries.

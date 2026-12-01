@@ -35,7 +35,7 @@ func (q *Queue) outputReservationsFor(payloads map[string]storedPayload, exclude
 				continue
 			}
 			seen[ref.SHA256] = true
-			if p, ok := payloads[ref.SHA256]; !ok || p.length != uint64(ref.SizeBytes) {
+			if p, ok := payloads[ref.SHA256]; !ok || p.Size != uint64(ref.SizeBytes) {
 				bytes = addDiskBytes(bytes, uint64(ref.SizeBytes))
 			}
 		}
@@ -105,9 +105,6 @@ func (q *Queue) reserveDeliveryResult(ctx context.Context, r Result) (err error)
 		if err != nil || j.State != "running" || cancelled(j) || j.Spec.OutputDelivery != asyncNAS || m == nil || m.Session != r.Session || q.files != store {
 			return ErrStale
 		}
-		if parkedStorage(j) {
-			return errors.New(parkedStorageReason)
-		}
 		if !maps.Equal(j.Spec.Outputs, outputs) {
 			return ErrStale
 		}
@@ -128,10 +125,10 @@ func (q *Queue) reserveDeliveryResult(ctx context.Context, r Result) (err error)
 				continue
 			}
 			seen[ref.SHA256] = true
-			if p, ok := payloads[ref.SHA256]; !ok || p.length != uint64(ref.SizeBytes) {
+			if p, ok := payloads[ref.SHA256]; !ok || p.Size != uint64(ref.SizeBytes) {
 				need = addDiskBytes(need, uint64(ref.SizeBytes))
 			}
-			projected[ref.SHA256] = storedPayload{length: uint64(ref.SizeBytes)}
+			projected[ref.SHA256] = storedPayload{Size: uint64(ref.SizeBytes)}
 		}
 		pressureStore, pressureStatus, pressurePayloads, pressureGrowth, measured = store, status, projected, need, true
 		growth := need
@@ -209,34 +206,6 @@ func (q *Queue) admitOutputRetries(ctx context.Context) error {
 			}
 			j = q.touchJob(j.ID)
 			j.OutputAdmissionPending = false
-		}
-		return nil
-	}, nil)
-}
-
-// Positive ownership is recorded only on creation, or transferred from an
-// already eligible input upload. Existing unmarked imports are never adopted.
-// Unlike input markers, this marker survives the provisional manifest reference:
-// it remains the cleanup owner if a failed/lost attempt discards that manifest.
-func (q *Queue) recordAttemptOutputUpload(hash string, created bool, ctx context.Context) error {
-	if err := lockUploadContext(ctx, q.mu.RLock, q.mu.RUnlock); err != nil {
-		return err
-	}
-	_, input := q.s.JobInputUploads[hash]
-	_, output := q.s.AttemptOutputUploads[hash]
-	q.mu.RUnlock()
-	if output || !created && !input {
-		return nil
-	}
-	return q.updateUploadRequest(ctx, func() error {
-		_, input := q.s.JobInputUploads[hash]
-		_, output := q.s.AttemptOutputUploads[hash]
-		if !output && (created || input) {
-			if q.s.AttemptOutputUploads == nil {
-				q.s.AttemptOutputUploads = map[string]time.Time{}
-			}
-			q.s.AttemptOutputUploads[hash] = q.s.JobInputUploads[hash]
-			delete(q.s.JobInputUploads, hash)
 		}
 		return nil
 	}, nil)

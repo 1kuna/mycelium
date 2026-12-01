@@ -1,0 +1,166 @@
+package myce
+
+import (
+	"fmt"
+	"strings"
+)
+
+// withAction gives a hold a site-specific owner and next action, keeping the
+// kind's reason and clear condition.
+func withAction(h *Hold, owner, next string) *Hold {
+	h.Owner, h.Next = owner, next
+	return h
+}
+
+// Resolve findings already carry the field, reading side and remedy. Keep that
+// evidence intact instead of replacing validation errors with a generic hold.
+func ResolveFindingHold(findings []ResolveFinding) *Hold {
+	var primary *ResolveFinding
+	for i := range findings {
+		f := &findings[i]
+		if f.Field == "source" || strings.HasPrefix(f.Field, "run.command[") || strings.HasPrefix(f.Field, "args[") || f.Field == "allowed_machines" && strings.Contains(f.Problem, "host pin limits") {
+			continue
+		}
+		primary = f
+		break
+	}
+	if primary == nil {
+		return nil
+	}
+	f := *primary
+	owner := "consumer"
+	if f.PathDiagnostic != nil && f.Side != "submitter" {
+		owner = f.Side + " owner"
+	}
+	return withAction(newHold("unprepared", f.Problem), owner, f.Fix)
+}
+
+func (q *Queue) inventoryFresh(m *Machine) bool {
+	return q.workerFresh(m, q.clock.Now())
+}
+
+// Classify the check on this exact native target. Active work and dispatchable
+// offers outrank pending work and retained terminal reports on other targets.
+func (q *Queue) nativeCheckProgress(candidate *Job, m *Machine, resolving bool) (hold *Hold, terminalReport, active bool) {
+	e, work := candidate.Extensions[0], candidate.Spec.workType()
+	host := hostID(m)
+	view, _ := e.forMachine(m)
+	_, baseline := view.baseline(work, m.GPU)
+	if len(view.Check) == 0 || !baseline {
+		h := withAction(newHold("execution_coverage", ""), ownerConsumer, "complete the adapter's native qualification command and baseline")
+		h.Reason = "the registered variant has incomplete native qualification metadata"
+		return holdSource(h, "registered variant check and baseline"), true, false
+	}
+	progress := func(reason, source, next string) *Hold {
+		h := withAction(newHold("native_qualification", ""), ownerQueue, next)
+		h.Reason = reason
+		return holdSource(h, source)
+	}
+	for _, j := range q.liveJobs() {
+		r := automaticExtensionCheck(j)
+		if r == nil || r.Digest != e.Digest || r.Work != work || !matchingExtensionReport(e, m, *r) || terminal(j.State) || len(j.Spec.AllowedMachines) != 1 || j.Spec.AllowedMachines[0] != m.ID {
+			continue
+		}
+		var reason string
+		switch j.State {
+		case "running", "stopping", "assigned":
+			reason = "its native check " + ShortID(j.ID) + " is running on " + host
+		default:
+			reason = "its native check " + ShortID(j.ID) + " on " + host + " is " + j.State
+			copy := *j
+			if h := q.waitHold(&copy); h != nil {
+				detail := compactLine(h.Detail)
+				if h.Kind == memoryWaitReason || h.Kind == "host_memory_headroom" || h.Kind == "memory" {
+					// A check is bound to one target. Keep the measured
+					// operands, which usually come last in the explanation.
+					detail = strings.Join(strings.Fields(h.Detail), " ")
+				}
+				reason += ": " + detail
+			}
+		}
+		return progress(reason, "queued native check job", "wait; nothing to do"), false, true
+	}
+
+	tools, toolObservation := darwinQualificationTools(candidate, m)
+	releasedWithoutVerdict := false
+	for _, r := range m.ExtensionReports {
+		if r.Work != work || !matchingExtensionReport(e, m, r) || r.Qualified || r.CheckID == "" || !terminal(r.CheckState) {
+			continue
+		}
+		if q.automaticCheckRetryable(m.ID, r) {
+			releasedWithoutVerdict = releasedWithoutVerdict || r.CheckState == "failed"
+			continue
+		}
+		if r.CheckState == "cancelled" && terminalAutomaticCheckReport(r) {
+			h := withAction(newHold("no_eligible_host", "the native check was cancelled"), ownerConsumer, "run an explicit native check on "+host)
+			return holdSource(h, "native check cancellation"), true, false
+		}
+		reason, action := nativeFailureReason, nativeFailureAction
+		if failure := q.qualificationCheckFailure(m.ID, r); failure != nil {
+			var evidence string
+			evidence, action = nativeCheckFailureText([]NativeCheckFailure{*failure})
+			reason += ": " + evidence
+		}
+		h := withAction(newHold("no_eligible_host", ""), ownerConsumer, action)
+		h.Reason = "no eligible host can currently receive a native check; " + reason
+		source := nativeFailureSource
+		if tools != "" {
+			h.Reason += "; " + tools
+		}
+		if toolObservation != "" {
+			h.Reason += "; " + toolObservation
+			h.Owner, h.Next = darwinToolInstallationOwner, darwinToolInstallationAction
+			source += " and worker tool inventory"
+		}
+		return holdSource(h, source), true, false
+	}
+	if toolObservation != "" {
+		h := withAction(newHold("no_eligible_host", ""), darwinToolInstallationOwner, darwinToolInstallationAction)
+		h.Reason = tools + "; " + toolObservation
+		return holdSource(h, "worker tool inventory"), true, false
+	}
+	if resolving {
+		if reason := q.nativeQualificationRefusal(candidate, m); reason != "" {
+			h := newHold("no_eligible_host", reason)
+			h.Reason = reason
+			return holdSource(h, "registered variant and worker admission"), true, false
+		}
+	}
+	reason, source := "native qualification on "+host+" is waiting for preparation or dispatch eligibility; no check has been submitted", "worker preparation and check admission"
+	if releasedWithoutVerdict {
+		reason, source = "the native check released its resources before its main command started; qualification remains pending", "accepted release and exact-attempt execution evidence"
+	}
+	for _, plan := range q.extensionQualificationPlan(m) {
+		if plan.Report.Digest == e.Digest && plan.Report.Work == work {
+			offer := "the queue submits its native check on " + host + " at that host's next check-in"
+			if releasedWithoutVerdict {
+				return progress(reason+"; "+offer, source, "wait for the automatic retry"), false, true
+			}
+			return progress(offer, "dispatchable native check offer", "wait; nothing to do"), false, true
+		}
+	}
+	if resolving && !q.extensionQualificationDemand(e, m) {
+		if !releasedWithoutVerdict {
+			reason, source = "automatic native qualification requires submitted demand; resolve creates no check", "registered variant and queue qualification demand"
+		}
+		h := progress(reason, source, submitToQualify)
+		h.Owner = ownerConsumer
+		return h, false, false
+	}
+	next := "wait; nothing to do"
+	if releasedWithoutVerdict {
+		next = "wait for the automatic retry"
+	} else if job, attempt := q.acceleratorPreparationHolder(m); job != "" && attempt > 0 {
+		probe := &Job{Spec: Spec{ExtensionCheck: &ExtensionCheckRequest{Work: work}}, Extensions: []Extension{e}}
+		if !environmentReady(probe, m) {
+			reason = fmt.Sprintf("native qualification on %s needs extension preparation; accelerator attempt %s/%d still holds the worker; no check has been submitted", host, ShortID(job), attempt)
+			source = "worker preparation exclusion and accelerator custody"
+			next = "wait for the accelerator attempt to release"
+		}
+	}
+	return progress(reason, source, next), false, false
+}
+
+func staleInventoryHold() *Hold {
+	return withAction(newHold("unknown_observation", "inventory is missing or stale"), "queue owner", "restore fresh worker observations")
+}

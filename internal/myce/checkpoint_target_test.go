@@ -141,23 +141,28 @@ func TestPlannedStopResumesOnCheckpointTarget(t *testing.T) {
 			if got := check(t, q, b, nil).Job; got != nil {
 				t.Fatal("resumed across targets during maintenance", got.ID)
 			}
-			if h := waitFor(t, q, j.ID); h == nil || h.Kind != checkpointTargetHold {
+			if h := waitFor(t, q, j.ID); h == nil || h.Kind != "waiting_for_worker" || h.code != checkpointTargetHold {
 				t.Fatal("status does not explain the checkpoint-target wait", h)
 			}
 			filler := spec("deadline")
 			filler.Name, filler.AllowedMachines = "filler", []string{a.ID}
-			submit(t, q, filler)
+			filler.RequirementReasons = map[string]string{"host": "architecture: exercise slot contention on the checkpoint writer"}
+			fillerJob := submit(t, q, filler)
 			if _, err := q.ChangeHostMaintenance("host-a", HostMaintenanceRequest{Action: "resume"}); err != nil {
 				t.Fatal(err)
 			}
 			busy := check(t, q, a, nil).Job
 			if busy == nil || busy.Spec.Name != "filler" {
-				t.Fatal("A did not take the filler", busy)
+				name := "no job"
+				if busy != nil {
+					name = busy.Spec.Name
+				}
+				t.Fatalf("A offered %s; filler wait: %+v", name, waitFor(t, q, fillerJob.ID))
 			}
 			if got := check(t, q, b, nil).Job; got != nil {
 				t.Fatal("resumed across targets while A was busy", got.ID)
 			}
-			if h := waitFor(t, q, j.ID); h == nil || h.Kind != checkpointTargetHold {
+			if h := waitFor(t, q, j.ID); h == nil || h.Kind != "waiting_for_worker" || h.code != checkpointTargetHold {
 				t.Fatal("busy wait not explained", h)
 			}
 			finish(t, q, busy, true)

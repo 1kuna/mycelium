@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+
+	"mycelium/internal/planner"
 )
 
 const scarceHostYieldCause = "scarce_host_yield"
@@ -114,83 +116,63 @@ func (q *Queue) scarceDemandHost(j *Job) (string, string) {
 			reasons = e.RequirementReasons
 		}
 	}
-	if len(reasons) == 0 {
-		return "", ""
-	}
+	var os, arch []string
 	hard := false
 	for k, v := range reasons {
-		if strings.TrimSpace(v) != "" && (k == "host" || k == "device" || strings.HasPrefix(k, "backend:") || strings.HasPrefix(k, "os:") || strings.HasPrefix(k, "arch:")) {
+		if strings.TrimSpace(v) == "" {
+			continue
+		}
+		switch {
+		case strings.HasPrefix(k, "os:"):
+			os = append(os, strings.TrimPrefix(k, "os:"))
+		case strings.HasPrefix(k, "arch:"):
+			arch = append(arch, strings.TrimPrefix(k, "arch:"))
+		case k == "host", k == "device", strings.HasPrefix(k, "backend:"):
 			hard = true
 		}
 	}
-	if !hard {
+	if !hard && len(os)+len(arch) == 0 {
 		return "", ""
 	}
-	hosts := map[string]bool{}
+	physical := Job{Spec: Spec{Needs: j.Spec.Needs, RequirementReasons: reasons}}
+	if hardPlacementReason(reasons["host"]) || j.Spec.hardHostPin() {
+		physical.Spec.AllowedMachines, physical.Spec.ExcludedMachines = j.Spec.AllowedMachines, j.Spec.ExcludedMachines
+	}
+	n := &physical.Spec.Needs
+	n.Tools, n.Network = nil, false
+	if n.Memory == "auto" {
+		n.HostMemoryGB, n.MemoryGB = max(n.MinHostMemoryGB, minimumHostMemoryGB), n.MinDeviceMemoryGB
+	}
+	if n.GPU != nil && strings.TrimSpace(reasons["device"]) == "" {
+		gpu := *n.GPU
+		gpu.Devices = nil
+		n.GPU = &gpu
+	}
+	fits := make([]planner.HostFit, 0)
 	for _, m := range q.plannerMachines() {
 		if m.CapabilityProfile == nil {
-			return "", "scarce_host_yield: hardware compatibility unknown"
+			fits = append(fits, planner.HostFit{})
+			break
 		}
-		if !q.projectAllows(j.Spec.Project, m.ID) {
-			continue
-		}
-		copy := *j
-		if !hardPlacementReason(reasons["host"]) && !copy.Spec.hardHostPin() {
-			copy.Spec.AllowedMachines = nil
-			copy.Spec.ExcludedMachines = nil
-		}
-		if !machineAllowed(copy.Spec.AllowedMachines, m.ID) || contains(copy.Spec.ExcludedMachines, m.ID) {
-			continue
-		}
-		capacity := q.qualificationCapacity(m)
-		// Start from only hardware/resource constraints. Copying the full job
-		// and removing known software fields lets future protocol/recipe fields
-		// accidentally turn a mixed-version rollout into hardware uniqueness.
-		physical := Job{Spec: Spec{Needs: copy.Spec.Needs, RequirementReasons: reasons, AllowedMachines: copy.Spec.AllowedMachines, ExcludedMachines: copy.Spec.ExcludedMachines}}
-		physical.Spec.Needs.Tools = nil // Missing software is not a hardware exclusion.
-		physical.Spec.Needs.Network = false
-		if n := &physical.Spec.Needs; n.Memory == "auto" {
-			// Auto sizing always supplies a positive RAM declaration. Compare
-			// hard floors here; the sized candidate still has to pass readiness
-			// and the release planner before any stop can be authorized.
-			n.HostMemoryGB = max(n.MinHostMemoryGB, minimumHostMemoryGB)
-			n.MemoryGB = n.MinDeviceMemoryGB
-		}
-		if gpu := physical.Spec.Needs.GPU; gpu != nil && strings.TrimSpace(reasons["device"]) == "" {
-			selection := *gpu
-			selection.Devices = nil
-			physical.Spec.Needs.GPU = &selection
-		}
-		if !fitsTargetResourcesChecked(&physical, &capacity, capacity.TotalMemoryGB, nil) || !hostFits(&capacity, physical.Spec.Needs.MemoryGB, physical.Spec.Needs.HostMemoryGB) {
+		if !q.projectAllows(j.Spec.Project, m.ID) || !machineAllowed(physical.Spec.AllowedMachines, m.ID) ||
+			contains(physical.Spec.ExcludedMachines, m.ID) {
 			continue
 		}
 		target := machineTarget(m)
-		excluded := false
-		for _, dimension := range []struct{ key, value string }{{"os:", target.OS}, {"arch:", target.Arch}} {
-			constrained := false
-			matches := false
-			for k, v := range reasons {
-				if strings.HasPrefix(k, dimension.key) && strings.TrimSpace(v) != "" {
-					constrained = true
-					matches = matches || k == dimension.key+dimension.value
-				}
-			}
-			excluded = excluded || constrained && !matches
-		}
-		if excluded {
+		if len(os) > 0 && !slices.Contains(os, target.OS) || len(arch) > 0 && !slices.Contains(arch, target.Arch) {
 			continue
 		}
-		// An unqualified peer or a missing target recipe is unknown, not a hard
-		// hardware exclusion. Count it so it cannot create a single-host claim.
-		hosts[hostID(m)] = true
-		if len(hosts) > 1 {
-			return "", "scarce_host_yield: demand has more than one structurally capable host (occupancy or unknown software support is not uniqueness)"
+		capacity := q.qualificationCapacity(m)
+		if fitsTargetResourcesChecked(&physical, &capacity, capacity.TotalMemoryGB, nil) &&
+			hostFits(&capacity, n.MemoryGB, n.HostMemoryGB) {
+			fits = append(fits, planner.HostFit{Host: hostID(m), Known: true, Fits: true})
 		}
 	}
-	for host := range hosts {
-		return host, ""
+	plan := planner.Place(planner.Snapshot{ScarceHostFits: fits}, q.clock)
+	if plan.ScarcityWait.Kind != "" {
+		return "", "scarce_host_yield: " + plan.ScarcityWait.Detail
 	}
-	return "", "scarce_host_yield: hard single-host requirement not established"
+	return plan.ScarceHost, ""
 }
 
 func yieldMatches(j *Job) bool {
@@ -217,9 +199,6 @@ func (q *Queue) yieldPlacementAllows(j *Job, m *Machine) bool {
 	if y == nil {
 		return true
 	}
-	if !slices.Contains(m.Capabilities, scarceHostYieldCapability) {
-		return false
-	}
 	if y.Hold != "" || !y.FinalReceived || q.yieldReleasePending(y) {
 		return false
 	}
@@ -229,72 +208,52 @@ func (q *Queue) yieldPlacementAllows(j *Job, m *Machine) bool {
 	return !q.yieldDemandNeedsHost(y) || hostID(m) != q.executionHost(y.Machine)
 }
 
-// Evaluate a destination without preempting its residents or reserving it. The
-// ordinary comparator preserves ready work's fair turn. Projections for several
-// selected victims debit only this local plan, never queue admission capacity.
-func (q *Queue) yieldAlternative(v *Job, scarce string, loads map[string][]*Job) (*Machine, *Job) {
-	previousCapture := q.memoryAdmissionCapture
-	q.memoryAdmissionCapture = nil // Hypothetical destinations cannot replace durable waiting evidence.
-	defer func() { q.memoryAdmissionCapture = previousCapture }()
+// Project a resume alongside waiting work, with the current source excluded.
+// Prior destinations debit this plan only. They do not reserve queue capacity.
+func (q *Queue) yieldAlternative(v *Job, scarce string, reserved []planner.Start) (*Machine, planner.Start) {
+	previous := q.memoryAdmissionCapture
+	q.memoryAdmissionCapture = nil
+	defer func() { q.memoryAdmissionCapture = previous }()
+
 	copy := *v
-	copy.State = "queued"
-	copy.Machine = ""
-	copy.Session = ""
-	copy.StartedAt = nil
-	copy.MemoryEnvelope = nil
-	copy.PreemptionPlacement = nil
-	copy.ScarceHostYield = nil
-	scan := q.placementScan()
-	live := q.placementLiveness(scan)
-	var best *Machine
-	var bestCandidate *Job
-	for _, m := range q.plannerMachines() {
-		if hostID(m) == scarce || !slices.Contains(m.Capabilities, scarceHostYieldCapability) || !live[m.ID] || !q.hostLaunchAllowed(m, m.Session) || q.preparationActive(m) || q.preparationStopping(m) {
-			continue
-		}
-		projected := *m
-		for _, load := range loads[hostID(m)] {
-			projected.CPUInUseCores += jobCPUCharge(load, m)
-			projected.FreeCPUCores = max(0, projected.EffectiveCPUCores-projected.CPUInUseCores)
-			projected.FreeHostMemoryGB -= hostNeed(m, load.Spec.Needs.MemoryGB, load.Spec.Needs.HostMemoryGB)
-			if !load.Spec.Needs.cpuOnly() {
-				projected.FreeMemoryGB -= load.Spec.Needs.MemoryGB
-			}
-		}
-		for _, candidate := range q.memoryCandidates(&copy, &projected) {
-			fence := q.groupDemandFence(&projected)
-			if fence != nil && fence.ID != v.ID && q.comparePriority(candidate.Spec, fence.Spec) >= 0 {
-				continue
-			}
-			if !q.yieldContractMatches(candidate, &projected) || !q.placementAllowed(candidate, &projected) || !q.checkpointReady(candidate, &projected) || !q.workerIdle(&projected, candidate) || !environmentReady(candidate, &projected) || q.environmentFailureBlocked(candidate, &projected) || !q.fits(candidate, &projected, projected.FreeMemoryGB) || q.capReasonFor(candidate, &projected) != "" {
-				continue
-			}
-			set := &candidateSet{q: q, m: &projected, jobs: []*Job{candidate}, scores: map[string]float64{}, actives: map[string]float64{}}
-			for _, other := range q.liveJobs() {
-				if other.ID == v.ID || other.State != "queued" || !q.placementAllowed(other, &projected) || !q.preemptionPlacementAllows(other, &projected) || q.preemptionReleasesPending(other) || !q.checkpointReady(other, &projected) || q.environmentFailureBlocked(other, &projected) {
-					continue
-				}
-				for _, c := range q.memoryCandidates(other, &projected) {
-					if q.capReasonFor(c, &projected) == "" && q.fits(c, &projected, projected.FreeMemoryGB) && environmentReady(c, &projected) {
-						set.jobs = append(set.jobs, c)
-						break
-					}
-				}
-			}
-			for _, call := range q.calls {
-				if q.callCanUse(&projected, call) {
-					set.jobs = append(set.jobs, callJob(call))
-				}
-			}
-			if set.pick(nil).ID != candidate.ID {
-				continue
-			}
-			if best == nil || q.targetPlacementBetter(candidate, m, best, scan) {
-				best, bestCandidate = m, candidate
-			}
+	copy.State, copy.Machine, copy.Session, copy.StartedAt = "queued", "", "", nil
+	copy.MemoryEnvelope, copy.PreemptionPlacement, copy.ScarceHostYield = nil, nil, nil
+	jobs := []*Job{&copy}
+	for _, j := range q.liveJobs() {
+		if j.ID != copy.ID && j.State == "queued" {
+			jobs = append(jobs, j)
 		}
 	}
-	return best, bestCandidate
+	reports := q.plannerReports()
+	reports = slices.DeleteFunc(reports, func(m *Machine) bool {
+		return hostID(m) == scarce || !q.hostLaunchAllowed(m, m.Session) ||
+			q.preparationActive(m) || q.preparationStopping(m)
+	})
+	offers := make(map[plannerRoute]plannerOffer)
+	s, _ := q.projectPlacement(reports, offers, jobs...)
+	s.Reserved = reserved
+	s.Jobs[0].Variants = slices.DeleteFunc(s.Jobs[0].Variants, func(route planner.Variant) bool {
+		offer, ok := offers[plannerRoute{copy.ID, route.Machine, route.ID}]
+		return !ok || offer.prepare || !q.yieldContractMatches(offer.job, offer.target) ||
+			!q.yieldHasTurnBeforeCalls(offer.job, offer.target)
+	})
+	for _, start := range planner.Place(s, q.clock).Starts {
+		if start.Job == copy.ID {
+			offer := offers[plannerRoute{start.Job, start.Machine, start.Variant}]
+			return offer.target, start
+		}
+	}
+	return nil, planner.Start{}
+}
+
+func (q *Queue) yieldHasTurnBeforeCalls(j *Job, m *Machine) bool {
+	work := []*Job{j}
+	for _, c := range q.calls {
+		if room, _ := q.callRoom(m, c); room != nil {
+			work = append(work, callJob(c))
+		}
+	}
+	return q.plannerCandidateTurn(work, nil).ID == j.ID
 }
 
 func (q *Queue) scarceYieldPlan(d *Job, m *Machine) (*placementPlan, string) {
@@ -325,7 +284,7 @@ func (q *Queue) scarceYieldPlan(d *Job, m *Machine) (*placementPlan, string) {
 		if source != nil && v.Spec.Needs.cpuOnly() {
 			source = cpuMachineView(source)
 		}
-		if source == nil || !slices.Contains(source.Capabilities, scarceHostYieldCapability) || !q.yieldContractMatches(v, source) {
+		if source == nil || !q.yieldContractMatches(v, source) {
 			continue
 		}
 		generation := v.YieldGeneration
@@ -354,18 +313,18 @@ func (q *Queue) scarceYieldPlan(d *Job, m *Machine) (*placementPlan, string) {
 		return nil, reason
 	}
 	selected := false
-	loads := map[string][]*Job{}
+	var destinations []planner.Start
 	for _, v := range p.jobs {
 		y := yields[v.ID]
 		if y == nil {
 			continue
 		}
-		dest, candidate := q.yieldAlternative(v, host, loads)
+		dest, start := q.yieldAlternative(v, host, destinations)
 		if dest == nil {
 			return nil, "scarce_host_yield: selected victims have no simultaneous destination capacity"
 		}
 		y.Destination, y.DestinationDevice, y.DestinationTarget = dest.ID, dest.Device, machineTarget(dest)
-		loads[hostID(dest)] = append(loads[hostID(dest)], candidate)
+		destinations = append(destinations, start)
 		selected = true
 	}
 	if !selected {
@@ -507,7 +466,7 @@ func (q *Queue) yieldReleasePending(y *ScarceHostYield) bool {
 }
 func (q *Queue) yieldResumeStartAllowed(j *Job, m *Machine) bool {
 	y := j.ScarceHostYield
-	return y == nil || slices.Contains(m.Capabilities, scarceHostYieldCapability) && y.FinalReceived && y.Hold == "" && !q.yieldReleasePending(y) && q.yieldContractMatches(j, m) && (!q.yieldDemandNeedsHost(y) || hostID(m) != q.executionHost(y.Machine))
+	return y == nil || y.FinalReceived && y.Hold == "" && !q.yieldReleasePending(y) && q.yieldContractMatches(j, m) && (!q.yieldDemandNeedsHost(y) || hostID(m) != q.executionHost(y.Machine))
 }
 func (q *Queue) retainYieldFinal(j *Job, r Result) {
 	if !yieldMatches(j) {

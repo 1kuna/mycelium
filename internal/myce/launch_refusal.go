@@ -2,7 +2,9 @@ package myce
 
 import (
 	"errors"
+	"log"
 	"net/http"
+	"strconv"
 )
 
 const (
@@ -27,47 +29,36 @@ var launchRefusalMessages = map[string]string{
 
 var errAssignmentWithdrawn = errors.New("assignment withdrawn before command started")
 
-// Previous queues strictly decode completion before processing it. On that
-// refusal, omit newer evidence from the wire copy and keep exact release
-// custody and the worker's durable diagnostic.
-func legacyCompletionInput(in any) (any, bool) {
-	result, ok := in.(Result)
-	if pointer, isPointer := in.(*Result); isPointer && pointer != nil {
-		result, ok = *pointer, true
-	}
-	if !ok {
-		return in, false
-	}
-	strip := func(cause *RuntimeCause) *RuntimeCause {
-		if cause == nil || cause.LaunchRefusal == "" {
-			return cause
-		}
-		copy := *cause
-		copy.LaunchRefusal = ""
-		return &copy
-	}
-	execution, cleanup := strip(result.ExecutionCause), strip(result.CleanupCause)
-	changed := execution != result.ExecutionCause || cleanup != result.CleanupCause || result.CheckpointFloorMissing != nil
-	result.ExecutionCause, result.CleanupCause = execution, cleanup
-	result.CheckpointFloorMissing = nil
-	if peak := result.MemoryPeak; peak != nil && peak.DeviceSampling != nil {
-		sampling := *peak.DeviceSampling
-		if sampling.CoverageError != "" || sampling.MaxInventorySeconds != 0 || sampling.MaxDRMReadSeconds != 0 {
-			sampling.CoverageError, sampling.MaxInventorySeconds, sampling.MaxDRMReadSeconds = "", 0, 0
-			copy := *peak
-			copy.DeviceSampling = &sampling
-			result.MemoryPeak, changed = &copy, true
-		}
-	}
-	return result, changed
-}
-
 // Preserve request_stale and HTTP 409 for existing callers. Only batch
 // launch reports whether the request passed the exact custody check.
 type batchLaunchConflict struct{ boundary string }
 
 func (e *batchLaunchConflict) Error() string { return ErrStale.Error() }
 func (e *batchLaunchConflict) Unwrap() error { return ErrStale }
+
+// Launch identities come from request data. Only queue-generated opaque IDs
+// and normalized batch attempt numbers belong in the journal.
+func logLaunchConflict(l HostLaunch, fence, reason string) {
+	kind, job, attempt := l.Kind, "", safeLogID(l.Attempt)
+	switch kind {
+	case "batch":
+		job, attempt = safeLogID(l.Key), ""
+		if n, err := strconv.Atoi(l.Attempt); err == nil && n > 0 {
+			attempt = strconv.Itoa(n)
+		}
+	case "engine", "environment", "copy", "benchmark":
+	default:
+		kind = "unknown"
+	}
+	if fence == "" {
+		fence = "conflict"
+	}
+	if reason == "" {
+		reason = fence
+	}
+	log.Printf("event=launch_rejected fence=%s status=409 kind=%s job=%q attempt=%q reason=%s",
+		fence, kind, job, attempt, reason)
+}
 
 // Only /api/workers/launch supplies this wrapper. Started and custody reports
 // share errWorkerStartAuthorization but cannot supply launch RPC evidence.

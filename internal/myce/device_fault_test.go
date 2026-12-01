@@ -109,7 +109,8 @@ func TestDeviceFaultQuarantine(t *testing.T) {
 		t.Fatal("fault cascaded onto last healthy device", resumed)
 	}
 	held := observe("queued")
-	if held.Hold == nil || held.Hold.Kind != hostAvoidanceHold || len(held.AttemptHistory) != 1 || held.AttemptHistory[0].DeviceFault == nil {
+	if held.Hold == nil || held.Hold.Kind != "waiting_for_worker" || held.DiagnosticCode != hostAvoidanceHold ||
+		len(held.AttemptHistory) != 1 || held.AttemptHistory[0].DeviceFault == nil {
 		t.Fatal("typed fault/hold evidence missing", held.Hold, held.AttemptHistory)
 	}
 	t.Logf("job-v1 states: %v", clientStates)

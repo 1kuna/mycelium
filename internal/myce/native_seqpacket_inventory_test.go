@@ -1,7 +1,6 @@
 package myce
 
 import (
-	"strings"
 	"testing"
 )
 
@@ -38,19 +37,5 @@ func TestNativeSeqpacketStartupInventory(t *testing.T) {
 	}
 	if _, err := nativeSeqpacketEndpoints(nil); err == nil {
 		t.Fatal("empty inventory was accepted")
-	}
-}
-
-func TestNativeIsolationStatusSeqpacketResidual(t *testing.T) {
-	m := Machine{Capabilities: []string{"native_isolation_landlock"}, NativeIsolationWarning: "1 unexpected listening SEQPACKET endpoint(s)"}
-	status := NativeIsolationStatus(m)
-	for _, want := range []string{"same-UID pathname SEQPACKET endpoints reachable (partial)", "WARNING: " + m.NativeIsolationWarning, "general egress unavailable"} {
-		if !strings.Contains(status, want) {
-			t.Fatalf("status missing %q: %s", want, status)
-		}
-	}
-	m.Capabilities, m.NativeIsolationWarning = []string{"native_isolation_namespace"}, ""
-	if strings.Contains(NativeIsolationStatus(m), "SEQPACKET") {
-		t.Fatal("fallback exception attributed to namespace mode")
 	}
 }

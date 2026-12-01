@@ -490,12 +490,11 @@ func TestExtensionCheckExecutionTimeout(t *testing.T) {
 				if err == nil || !strings.HasPrefix(err.Error(), "never started: ") || got.StartedAt != nil || reports[0].Qualified || len(saved) != 1 || saved[0].Reason != "never started: "+extensionCheckAdmissionReason(strings.TrimPrefix(got.Reason, "never started: ")) || strings.Contains(saved[0].Reason, "check failed") {
 					t.Fatalf("waiting expiry misreported: report=%+v job=%+v err=%v", reports, got, err)
 				}
-				want := "waiting for admission or command preparation"
-				if mode == "preparation never starts" {
-					want = "waiting for environment or command preparation"
+				if mode == "preparation never starts" && !strings.Contains(saved[0].Reason, "waiting for environment or command preparation") {
+					t.Fatalf("missing preparation reason: %s", saved[0].Reason)
 				}
-				if !strings.Contains(saved[0].Reason, want) {
-					t.Fatalf("missing admission reason %q: %s", want, saved[0].Reason)
+				if strings.HasPrefix(mode, "never admitted") && (got.State != "failed" || got.Attempt != 0) {
+					t.Fatalf("unavailable route expiry acquired an attempt: %s/%d", got.State, got.Attempt)
 				}
 			}
 		})

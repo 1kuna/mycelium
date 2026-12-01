@@ -651,21 +651,16 @@ func TestMachineInventoryAuthorityAllowsIndependentDeviceSlots(t *testing.T) {
 	clock.Advance(time.Millisecond)
 	second := submit(t, q, work)
 	reply, err = q.Checkin(c)
-	if err != nil || len(reply.Attempts) != 1 || reply.Attempts[0].ID != first.ID {
-		t.Fatal("inventory first admission", err)
+	if err != nil || len(reply.Attempts) != 2 || reply.Attempts[0].ID != first.ID || reply.Attempts[1].ID != second.ID {
+		t.Fatalf("expected both inventory slots to be offered: %d directives, %v", len(reply.Attempts), err)
 	}
-	assigned := reply.Attempts[0].Job
-	if !slices.Equal(assigned.AllocatedDevices, []string{"0"}) || !slices.Equal(assigned.Copies[len(assigned.Copies)-1].AllocatedDevices, []string{"0"}) {
-		t.Fatal("assignment/copy lost device selection")
-	}
-	c.Attempts = []AttemptReport{{Execution: Execution{ID: assigned.ID, Attempt: assigned.Attempt}, Session: m.Session, Started: true}}
-	reply, err = q.Checkin(c)
-	if err != nil {
-		t.Fatal(err)
-	}
-	neighbor := assignedJob(reply)
-	if neighbor == nil || neighbor.ID != second.ID || !slices.Equal(neighbor.AllocatedDevices, []string{"1"}) {
-		t.Fatal("free neighboring device did not admit the second job", neighbor)
+	for i, device := range []string{"0", "1"} {
+		assigned := reply.Attempts[i].Job
+		if assigned == nil || len(assigned.Copies) == 0 ||
+			!slices.Equal(assigned.AllocatedDevices, []string{device}) ||
+			!slices.Equal(assigned.Copies[len(assigned.Copies)-1].AllocatedDevices, []string{device}) {
+			t.Fatalf("assignment and stored copy must retain device %s", device)
+		}
 	}
 	requireState(t, q, second.ID, "running")
 }

@@ -290,10 +290,10 @@ func (q *Queue) structuralDemandPolicy(j *Job, m *Machine) bool {
 }
 
 func (q *Queue) structuralDemandPolicyIgnoringMaintenance(j *Job, m *Machine) bool {
-	if q.sharedHostAdmissionRefusal(j, m) != "" || q.variantParityHold(j, m) != nil || !dependencyReady(j) || m.Recovering || cancelled(j) || !logPolicyFits(j.Spec.Logs, m) || availabilityBlocked(m) || !q.jobAllowsMachine(j, m.ID) {
+	if q.sharedHostAdmissionRefusal(j, m) != "" || q.variantParityHold(j, m) != nil || !dependencyReady(j) || m.Recovering || cancelled(j) || availabilityBlocked(m) || !q.jobAllowsMachine(j, m.ID) {
 		return false
 	}
-	if model, ok := q.model(j.Spec.Needs.Model); ok && (!logPolicyFits(model.Logs, m) || !modelFenceAllows(model, m) || !q.projectAllows(model.Project, m.ID)) {
+	if model, ok := q.model(j.Spec.Needs.Model); ok && (!modelFenceAllows(model, m) || !q.projectAllows(model.Project, m.ID)) {
 		return false
 	}
 	return q.checkpointTargetAdmission(j, m) == nil
@@ -706,7 +706,7 @@ func (q *Queue) qualificationDeadEnd(j *Job, e Extension, m, owner *Machine) (st
 	if _, ok := view.baseline(work, m.GPU); !ok {
 		return fmt.Sprintf("dead end: %s declares no native baseline for %s on %s, so it cannot be qualified; action: add baselines[%s], register a new version and resubmit", label, work, target, work), nil
 	}
-	if !q.inventoryFresh(owner) {
+	if !q.inventoryFresh(owner) || workerCapabilityHold(j.Spec, m) != nil {
 		return "", nil
 	}
 	// The queue's exact native check needs the variant's resource floors too.

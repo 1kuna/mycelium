@@ -194,7 +194,7 @@ func (s Spec) StoredInputFiles() FileManifest { return submissionFiles(s) }
 
 func sharedInputsFit(s Spec, m *Machine) bool {
 	if len(s.ModelSnapshots) > 0 {
-		if m == nil || !contains(m.Capabilities, modelSnapshotsCapability) || s.Resumable && !contains(m.Capabilities, modelSnapshotResumeCapability) {
+		if missingModelSnapshotCapability(s, m) != "" {
 			return false
 		}
 		// Assignment redelivery also checks staging capabilities.
@@ -202,5 +202,5 @@ func sharedInputsFit(s Spec, m *Machine) bool {
 			return false
 		}
 	}
-	return len(s.SharedInputs) == 0 || m != nil && contains(m.Capabilities, "shared_inputs_v1") && (!s.extensionJob() || contains(m.Capabilities, "extension_shared_inputs_v1"))
+	return true
 }

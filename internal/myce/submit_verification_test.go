@@ -169,7 +169,6 @@ func TestFileSubmissionBatchMutexHold(t *testing.T) {
 	}
 	m := machine("checkin", "fake")
 	check(t, q, m, nil)
-	drainAdmissionWait(t, q)
 	// The probe runs immediately before the writer turn, after the claim
 	// snapshot is prepared. Allow a new receipt to invalidate that snapshot.
 	var gateCommit atomic.Bool
@@ -223,7 +222,6 @@ func TestFileSubmissionBatchMutexHold(t *testing.T) {
 		t.Fatalf("job returned before verification finished: %v", err)
 	default:
 	}
-	drainAdmissionWait(t, q)
 	gateCommit.Store(true)
 	unblock()
 	submitVerificationWait(t, "prepared submission before writer turn", commitReady)

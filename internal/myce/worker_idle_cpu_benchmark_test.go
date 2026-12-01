@@ -24,7 +24,6 @@ func BenchmarkWorkerIdleTraffic(b *testing.B) {
 		b.Fatal(err)
 	}
 	defer q.Close()
-	q.admissionWaitBuild.synchronous = false
 	q.checkpointProbe = func() bool { return true }
 	server := httptest.NewServer((API{Queue: q, Token: "test"}).Handler())
 	defer server.Close()

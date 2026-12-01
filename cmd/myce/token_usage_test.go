@@ -4,6 +4,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"mycelium/internal/cli"
 	"os"
 	"path/filepath"
 	"strings"
@@ -25,7 +26,7 @@ func TestCommandUsageDoesNotExposeSecrets(t *testing.T) {
 	// Include every command and nested action, including commands sharing a FlagSet.
 	commands := []string{
 		"queue", "join", "leave", "submit", "run", "usage", "status", "logs", "cancel", "dev",
-		"disable", "enable", "detect", "service", "wait",
+		"disable", "enable", "detect", "service", "wait", "job resize",
 		"invite", "install worker", "install queue", "uninstall", "doctor",
 		"file put", "file get", "model fetch", "model approve-local", "model sync", "model pin", "model unpin",
 		"extension add", "extension list", "extension setup", "extension check",
@@ -72,6 +73,20 @@ func TestCommandUsageDoesNotExposeSecrets(t *testing.T) {
 // Temp files avoid blocking on a pipe when a command prints a large FlagSet.
 func captureUsageOutput(t *testing.T, args []string) (string, string, error) {
 	t.Helper()
+	return captureCLIOutput(t, func() error { return cli.Run(args) })
+}
+
+func captureJoiningOutput(t *testing.T, command func() error) string {
+	t.Helper()
+	out, _, err := captureCLIOutput(t, command)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func captureCLIOutput(t *testing.T, command func() error) (string, string, error) {
+	t.Helper()
 	var files [2]*os.File
 	for i := range files {
 		f, err := os.CreateTemp(t.TempDir(), "output")
@@ -84,7 +99,7 @@ func captureUsageOutput(t *testing.T, args []string) (string, string, error) {
 	stdout, stderr := os.Stdout, os.Stderr
 	os.Stdout, os.Stderr = files[0], files[1]
 	defer func() { os.Stdout, os.Stderr = stdout, stderr }()
-	err := run(args)
+	err := command()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 	}

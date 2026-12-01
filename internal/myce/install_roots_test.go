@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -18,8 +19,7 @@ func assertInstallRootRefusal(t *testing.T, c ServiceConfig, source, root string
 		calls++
 		return nil, nil
 	})
-	var legacy *LegacyStateError
-	if !errors.Is(err, ErrLegacyState) || !errors.As(err, &legacy) || !reflect.DeepEqual(legacy.Paths, []string{root}) {
+	if !errors.Is(err, ErrLegacyState) || !strings.Contains(err.Error(), root) {
 		t.Errorf("expected legacy refusal for %s, got %v", root, err)
 	}
 	if calls != 0 {

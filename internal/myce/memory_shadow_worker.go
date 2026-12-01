@@ -41,6 +41,13 @@ func (s *shadowFootprintSampler) observe(at time.Time, host *float64, device *ho
 			if device.at.After(s.deviceAt) {
 				s.ramMissing = s.ramMissing || ram == nil
 				current.Card = current.Card.observe(device.at, card, period)
+				if len(device.cardGB) != 0 {
+					byCard := make(map[string]shadowMemoryReading, len(device.cardGB))
+					for id, gb := range device.cardGB {
+						byCard[id] = current.Cards[id].observe(device.at, &gb, period)
+					}
+					current.Cards = byCard
+				}
 				s.pairedRAM = s.pairedRAM.observe(at, ram, period)
 				s.deviceAt = device.at
 			}
@@ -103,11 +110,15 @@ func (s *workerMemoryShadow) sample(w Worker, m *Machine, raw float64, jobs []Jo
 	reaction := (checkinPeriod(w.Interval) + s.reactionGrace).Seconds()
 	report := &MemoryShadowReport{ReactionSeconds: reaction, sampledAt: at}
 	ram := MemoryShadowPool{Name: "ram", KeepGB: max(w.HostMemoryReserveGB, s.keepGB), CapacityGB: m.HostMemoryBudgetGB}
+	measuredLinux := measuredLinuxRAM(m)
 	if m.SharedHost != nil {
 		ram.KeepGB = max(ram.KeepGB, m.SharedHost.InteractiveReserveGB)
 	}
 	if w.supportsMemoryStops() {
 		ram.KeepGB = max(ram.KeepGB, ramStopKeep(m, runtime.GOOS))
+		if measuredLinux {
+			ram.KeepGB = max(ram.KeepGB, linuxCPUStopKeep(m))
+		}
 	}
 	if ram.CapacityGB == 0 && !m.HostMemoryBudgetMeasured {
 		total := 0.0
@@ -133,8 +144,12 @@ func (s *workerMemoryShadow) sample(w Worker, m *Machine, raw float64, jobs []Jo
 			continue
 		}
 		pool := MemoryShadowPool{Name: "card/" + card.ID, CapacityGB: card.TotalMemoryGB}
+		target := card.machine(*m)
+		measured := measuredXPUCard(&target)
 		if card.Reason == "" && card.TotalMemoryGB > 0 {
-			pool.FreeGB = card.rawFreeGB
+			if !measured {
+				pool.FreeGB = card.rawFreeGB
+			}
 			if deviceTelemetryFresh(card.Telemetry, at) && card.Telemetry.rawFreeGB != nil {
 				pool.FreeGB = card.Telemetry.rawFreeGB
 			}
@@ -144,7 +159,7 @@ func (s *workerMemoryShadow) sample(w Worker, m *Machine, raw float64, jobs []Jo
 			pool.FreeGB = &free
 		}
 		pool.KeepGB = card.ReserveMemoryGB
-		if w.supportsMemoryStops() {
+		if w.supportsMemoryStops() && (card.Platform != "xpu" || measured) {
 			pool.KeepGB += cardStopKeep(card.Platform)
 		}
 		if pool.FreeGB != nil {
@@ -159,6 +174,9 @@ func (s *workerMemoryShadow) sample(w Worker, m *Machine, raw float64, jobs []Jo
 		byAttempt[attemptKey{r.ID, r.Attempt, r.Session}] = r
 	}
 	for _, j := range jobs {
+		if measuredLinux && j.ReleaseConfirmed {
+			continue
+		}
 		r := byAttempt[jobKey(j)]
 		var readings shadowAttemptReading
 		if r.memoryShadow != nil {
@@ -195,8 +213,18 @@ func (s *workerMemoryShadow) sample(w Worker, m *Machine, raw float64, jobs []Jo
 		}
 		expected := stopExpectedRAM(j, &local)
 		a := shadowAttempt(j, expected, readings.RAM, at, period)
-		a.Lent = shadowRAMLendable(m, j.Memory, platform, a, at.Sub(readings.RAM.LastGrowth).Seconds(), reaction)
-		report.Pools[0].Attempts = append(report.Pools[0].Attempts, a)
+		ram := &report.Pools[0]
+		if measuredLinux {
+			sample := w.hostMemorySamples[jobKey(j)]
+			commitment, hold := attemptRAMCommitment(&j, &local, sample, at, hostNeed(&local, j.Spec.Needs.MemoryGB, j.Spec.Needs.HostMemoryGB))
+			a.CommitmentGB, a.HoldGB = &commitment, &hold
+			ram.CommitmentGB += commitment
+			ram.HeldGB += hold
+			ram.FootprintGB += commitment - hold
+		} else {
+			a.Lent = shadowRAMLendable(m, j.Memory, platform, a, at.Sub(readings.RAM.LastGrowth).Seconds(), reaction)
+		}
+		ram.Attempts = append(ram.Attempts, a)
 		if j.Spec.Needs.cpuOnly() {
 			continue
 		}
@@ -205,7 +233,7 @@ func (s *workerMemoryShadow) sample(w Worker, m *Machine, raw float64, jobs []Jo
 				// A per-attempt total is not evidence for any one of several cards.
 				card := readings.Card
 				if len(j.AllocatedDevices) > 1 {
-					card = shadowMemoryReading{}
+					card = readings.Cards[id]
 				}
 				p := &report.Pools[index]
 				p.Attempts = append(p.Attempts, shadowAttempt(j, stopExpectedCard(j, p.CapacityGB), card, at, deviceMemorySamplePeriod))
@@ -224,7 +252,13 @@ func (s *workerMemoryShadow) sample(w Worker, m *Machine, raw float64, jobs []Jo
 			}
 			return cmp.Compare(a.Attempt, b.Attempt)
 		})
-		p.sum()
+		if p.Name == "ram" && measuredLinux {
+			if p.FreeGB != nil {
+				p.setSlack()
+			}
+		} else {
+			p.sum()
+		}
 		if p.SlackGB == nil {
 			continue
 		}
@@ -239,7 +273,10 @@ func (s *workerMemoryShadow) sample(w Worker, m *Machine, raw float64, jobs []Jo
 		if s.previous != nil && at.Sub(s.at) < 2*checkinPeriod(w.Interval) {
 			for _, prior := range s.previous.Pools {
 				if p.Name == prior.Name && p.KeepGB == prior.KeepGB {
-					p.forecast(&prior, at.Sub(s.at).Seconds(), reaction)
+					// Dev runs alongside independent local workloads. Keep its
+					// physical pressure checks and attempt growth forecast, but
+					// do not project unrelated host activity into a dev stop.
+					p.forecast(&prior, at.Sub(s.at).Seconds(), reaction, !w.sharedCPUDev)
 					break
 				}
 			}

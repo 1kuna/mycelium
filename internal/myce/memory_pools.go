@@ -3,6 +3,7 @@ package myce
 import (
 	"context"
 	"fmt"
+	"runtime"
 	"slices"
 	"strings"
 	"time"
@@ -14,11 +15,12 @@ const sampledMemoryCapability = "sampled_memory_pool_v1"
 // MemoryPools is the resolved memory contract for one assignment. A unified
 // machine accounts for accelerator allocations in RAM and has no Card pool.
 type MemoryPools struct {
-	RAM       memoryPoolEstimate  `json:"ram"`
-	Card      *memoryPoolEstimate `json:"card,omitempty"`
-	KeepGB    float64             `json:"keep_gb"`
-	LimitGB   float64             `json:"limit_gb,omitempty"`
-	MinimumGB float64             `json:"minimum_gb,omitempty"`
+	RAM         memoryPoolEstimate  `json:"ram"`
+	Card        *memoryPoolEstimate `json:"card,omitempty"`
+	KeepGB      float64             `json:"keep_gb"`
+	LimitGB     float64             `json:"limit_gb,omitempty"`
+	MinimumGB   float64             `json:"minimum_gb,omitempty"`
+	MeasuredRAM bool                `json:"measured_ram,omitempty"`
 }
 
 func (p MemoryPools) capacityWait() bool {
@@ -26,6 +28,9 @@ func (p MemoryPools) capacityWait() bool {
 }
 
 func (p MemoryPools) launchRAMGB() float64 {
+	if p.MeasuredRAM {
+		return p.RAM.TypicalGB
+	}
 	if p.RAM.Learned && p.RAM.Evidence.Level == "unknown" {
 		// R6 reserves the entire sampled reach for the first run. With no
 		// measured or typed demand, the hand-off only needs startup room
@@ -216,7 +221,7 @@ func (q *Queue) resolvePooledSize(j *Job, m *Machine) pooledCandidateSize {
 	}
 	evidence := q.currentMemoryEvidence()
 	ramReach, _, ramKnown := q.memoryReach(m, "ram")
-	pools := MemoryPools{KeepGB: q.pooledKeep(m), MinimumGB: n.MinHostMemoryGB}
+	pools := MemoryPools{KeepGB: q.pooledKeep(m), MinimumGB: n.MinHostMemoryGB, MeasuredRAM: measuredRAMOffer(m, n)}
 	if extension != nil {
 		if v := extension.variant(machineTarget(m)); v != nil {
 			// The worker lowers this frozen variant against the resolved
@@ -231,7 +236,15 @@ func (q *Queue) resolvePooledSize(j *Job, m *Machine) pooledCandidateSize {
 		pools.MinimumGB += n.MinDeviceMemoryGB
 	}
 	learn := m.MemoryShadow != nil && m.MemoryShadow.stopForecast
-	if learn && learnsExpectedRAM(key) {
+	if pools.MeasuredRAM {
+		reach, known := q.raiseReach(j, m, key, ramReach, ramKnown)
+		pools.RAM = evidence.expected(key, 0, reach, known, false)
+		switch pools.RAM.Evidence.Level {
+		case "unknown", "platform":
+			pools.RAM = memoryPoolEstimate{TypicalGB: minimumHostMemoryGB, ChargeGB: minimumHostMemoryGB, Learned: true,
+				Evidence: memoryEstimateEvidence{Level: "unknown"}}
+		}
+	} else if learn && learnsExpectedRAM(key) {
 		reach, known := q.raiseReach(j, m, key, ramReach, ramKnown)
 		// A cold start without a platform sample holds live room. Keep a
 		// smaller estimate when there is no sample to replace it, but never
@@ -296,7 +309,7 @@ func (q *Queue) resolvePooledSize(j *Job, m *Machine) pooledCandidateSize {
 		reach, known := q.cardMemoryReach(m)
 		var card memoryPoolEstimate
 		switch {
-		case !learn || count > 1:
+		case !learn || count > 1 && !pools.MeasuredRAM:
 			seed := deviceHint / float64(count)
 			if known && seed > min(reach, m.FreeMemoryGB/float64(count)) {
 				seed = min(reach, m.FreeMemoryGB/float64(count))
@@ -310,6 +323,10 @@ func (q *Queue) resolvePooledSize(j *Job, m *Machine) pooledCandidateSize {
 			} else {
 				card = evidence.expected(key, 0, raiseReach, raiseKnown, false)
 			}
+		}
+		if pools.MeasuredRAM && card.Evidence.Level == "unknown" && card.RetryFloorGB == 0 {
+			// Start a cold card attempt at its floor while it owns the card.
+			card.TypicalGB, card.ChargeGB = minimumHostMemoryGB, minimumHostMemoryGB
 		}
 		card.applyMinimum(n.MinDeviceMemoryGB / float64(count))
 		card.capacityAt(reach, known)
@@ -346,7 +363,7 @@ func memoryHintsFit(j *Job, m *Machine) bool {
 		return true
 	}
 	p := memoryPools(j)
-	if memoryHintApplies(p.RAM) {
+	if !p.MeasuredRAM && memoryHintApplies(p.RAM) {
 		if m.UnifiedMemory {
 			host += device
 		}
@@ -354,7 +371,7 @@ func memoryHintsFit(j *Job, m *Machine) bool {
 			return false
 		}
 	}
-	return p.Card == nil || !memoryHintApplies(*p.Card) || device <= m.FreeMemoryGB
+	return p.Card == nil || measuredCardOffer(p, m.GPU) || !memoryHintApplies(*p.Card) || device <= m.FreeMemoryGB
 }
 
 // Preserve legacy sizing and its retry floor for assignments without
@@ -394,7 +411,9 @@ func (q *Queue) applyPooledSize(j *Job, m *Machine, size pooledCandidateSize) *J
 	j.MemoryEnvelope = &JobMemoryEnvelope{Machine: m.ID, Device: m.Device, Basis: pooledMemoryCapability,
 		Source: "memory pool estimate", HostGB: pools.RAM.ChargeGB, DeviceGB: n.MemoryGB, LimitHostGB: pools.LimitGB}
 	j.CPUDemand = q.cpuDemandFor(j, m)
-	q.observeMemoryAdmission(j, m)
+	if !pools.MeasuredRAM {
+		q.observeMemoryAdmission(j, m)
+	}
 	return j
 }
 
@@ -424,6 +443,12 @@ func (q *Queue) pooledBaseKeep(m *Machine) float64 {
 
 func (q *Queue) pooledKeep(m *Machine) float64 {
 	keep := q.pooledBaseKeep(m)
+	if measuredDarwinMemory(m) {
+		return max(keep, darwinStopKeep(m)+m.hostMemoryIdleBurstGB)
+	}
+	if measuredLinuxRAM(m) {
+		keep = max(keep, max(linuxCPUStopKeep(m), ramStopKeep(m, "linux"))+m.hostMemoryIdleBurstGB)
+	}
 	if m.CapabilityProfile != nil && usesAttemptStopForecast(m, "ram") {
 		keep = max(keep, ramStopKeep(m, m.CapabilityProfile.OS))
 	}
@@ -447,7 +472,7 @@ func (q *Queue) poolAllowance(m *Machine) float64 {
 
 func (q *Queue) addPoolBackfillHeads(scan *placementScan, demands []*Job, live map[string]bool) {
 	byHost := map[string][]*hostBackfillDemand{}
-	ready := map[string]bool{}
+	ready := map[string]string{}
 	for _, m := range scan.machines {
 		host := hostID(m)
 		existing := scan.hostBackfill[host]
@@ -478,13 +503,20 @@ func (q *Queue) addPoolBackfillHeads(scan *placementScan, demands []*Job, live m
 					// Keep all the live gates except current CPU occupancy.
 					room := *m
 					room.FreeCPUCores = m.EffectiveCPUCores
-					if candidate.Spec.Needs.cpuOnly() || !q.hostBackfillBefore(candidate, existing.job, m, existing.order) ||
+					if candidate.Spec.Needs.cpuOnly() || !q.hostBackfillBefore(candidate, existing.job, m) ||
 						q.variantParityHold(candidate, m) != nil || !q.immediateProjectionFits(candidate, &room, scan) || !q.poolCustodyAllows(candidate, m) {
 						continue
 					}
 				}
 				if !cpuDrain && q.fits(candidate, m, m.FreeMemoryGB) && q.batchSlotFree(m, candidate) && q.poolCustodyAllows(candidate, m) && q.workerRAMGate(candidate, m) == nil {
-					ready[j.ID] = true
+					if first, ok := ready[j.ID]; !ok {
+						ready[j.ID] = host
+					} else if first != host {
+						ready[j.ID] = ""
+					}
+					if !candidate.Spec.Needs.cpuOnly() && q.immediateProjectionFits(candidate, m, scan) {
+						byHost[host] = append(byHost[host], &hostBackfillDemand{job: candidate, machine: m, pooled: true, readyCard: true})
+					}
 					continue
 				}
 				byHost[host] = append(byHost[host], &hostBackfillDemand{job: candidate, machine: m, pooled: true, cpuDrain: existing})
@@ -492,22 +524,19 @@ func (q *Queue) addPoolBackfillHeads(scan *placementScan, demands []*Job, live m
 		}
 	}
 	for host, choices := range byHost {
-		set := &candidateSet{q: q, scores: map[string]float64{}, actives: map[string]float64{}}
 		var stages []*hostBackfillDemand
+		choices = slices.DeleteFunc(choices, func(c *hostBackfillDemand) bool {
+			first, available := ready[c.job.ID]
+			return available && (!c.readyCard || first != host)
+		})
 		for _, c := range choices {
-			if !ready[c.job.ID] {
-				set.jobs = append(set.jobs, c.job)
-				if c.job.Spec.After != nil {
-					stages = append(stages, c)
-				}
+			if c.job.Spec.After != nil {
+				stages = append(stages, c)
 			}
 		}
 		var head *hostBackfillDemand
 		for _, c := range choices {
-			if ready[c.job.ID] {
-				continue
-			}
-			if head == nil || q.hostBackfillBefore(c.job, head.job, c.machine, set) {
+			if head == nil || q.hostBackfillBefore(c.job, head.job, c.machine) {
 				head = c
 			}
 		}
@@ -517,7 +546,7 @@ func (q *Queue) addPoolBackfillHeads(scan *placementScan, demands []*Job, live m
 		root := head
 		if freshPipelineRoot(root.job) {
 			for _, c := range stages {
-				if q.pipelineStagePrecedes(c.job, root.job) && (head == root || q.beforeWithFair(c.job, head.job, c.machine, set.score, set.active)) {
+				if q.pipelineStagePrecedes(c.job, root.job) && (head == root || q.plannerPrecedes(c.job, head.job, c.machine)) {
 					head = c
 				}
 			}
@@ -525,7 +554,6 @@ func (q *Queue) addPoolBackfillHeads(scan *placementScan, demands []*Job, live m
 		if head != root {
 			head.fairHead = root
 		}
-		head.order = set
 		scan.hostBackfill[host] = head
 	}
 }
@@ -544,6 +572,11 @@ func (q *Queue) poolBackfillFits(j *Job, m *Machine, head *hostBackfillDemand) b
 		need = pool.ChargeGB
 	}
 	if jobCPUCharge(j, m) > max(0, m.FreeCPUCores-jobCPUCharge(head.job, head.machine)) {
+		return q.finishesBeforePoolStart(j, m, head)
+	}
+	if measuredLinuxRAM(m) {
+		// The worker's commitments are the only RAM accounting on this
+		// route. Use the measured release forecast for smaller backfill.
 		return q.finishesBeforePoolStart(j, m, head)
 	}
 	capacity := *m
@@ -612,37 +645,55 @@ func (q *Queue) finishesBeforePoolStart(j *Job, m *Machine, head *hostBackfillDe
 		q.fits(j, m, m.FreeMemoryGB) && q.batchSlotFree(m, j) && q.poolCustodyAllows(j, m)
 }
 
-// Forecast when the head's RAM can fit from the signed live ledger. Other
+// Forecast when the head's RAM can fit from signed live room. Other
 // admission gates still decide whether it can actually start at that time.
 func (q *Queue) poolRAMStart(head *hostBackfillDemand, now time.Time) time.Time {
-	ledger := q.hostMemoryLedgers[head.machine.ID]
-	if ledger == nil || !ledger.AvailableKnown {
-		return time.Time{}
-	}
 	type release struct {
 		at time.Time
 		gb float64
 	}
 	var releases []release
-	room := ledger.SignedRoomGB
-	for _, holder := range ledger.Owners {
-		if holder.Execution == nil {
-			continue
-		}
-		j := q.s.Jobs[holder.Execution.ID]
-		if j == nil || j.Attempt != holder.Execution.Attempt || j.Machine != holder.Machine || j.Session != holder.Session || j.AssignedAt == nil {
+	m := head.machine
+	room := m.FreeHostMemoryGB - m.hostReservationDebtGB
+	add := func(e Execution, machine, session string, gb float64) bool {
+		j := q.s.Jobs[e.ID]
+		if j == nil || j.Attempt != e.Attempt || j.Machine != machine || j.Session != session || j.AssignedAt == nil {
 			// A retained release without a matching assignment could be a
 			// backfill. Its unknown age cannot establish a later window.
-			return time.Time{}
+			return false
+		}
+		if measuredLinuxRAM(m) {
+			gb = q.jobRelease(m, j)
 		}
 		if !j.AssignedAt.Before(head.job.WaitingSince) {
 			// Measure the original window with later admissions removed.
 			// An overrun must not make room for another timed backfill.
-			room += holder.ChargeGB
-			continue
+			room += gb
+		} else if end := q.poolHolderEnd(j, now); !end.IsZero() {
+			releases = append(releases, release{end, gb})
 		}
-		if end := q.poolHolderEnd(j, now); !end.IsZero() {
-			releases = append(releases, release{end, holder.ChargeGB})
+		return true
+	}
+	if measuredLinuxRAM(m) {
+		if m.HostMemory == nil {
+			return time.Time{}
+		}
+		for _, o := range q.hostObligations(hostID(m)) {
+			r := o.Result
+			if !o.Preparation && o.Launch == nil && o.Engine == nil && o.Call == nil && !add(r.Execution, r.Machine, r.Session, 0) {
+				return time.Time{}
+			}
+		}
+	} else {
+		ledger := q.hostMemoryLedgers[m.ID]
+		if ledger == nil || !ledger.AvailableKnown {
+			return time.Time{}
+		}
+		room = ledger.SignedRoomGB
+		for _, holder := range ledger.Owners {
+			if holder.Execution != nil && !add(*holder.Execution, holder.Machine, holder.Session, holder.ChargeGB) {
+				return time.Time{}
+			}
 		}
 	}
 	need := head.job.Spec.Needs.HostMemoryGB
@@ -732,6 +783,9 @@ func (q *Queue) poolCustodyAllows(j *Job, m *Machine) bool {
 	if !pooledMemory(j) {
 		return true
 	}
+	if memoryPools(j).MeasuredRAM && measuredDarwinMemory(m) {
+		return true
+	}
 	for _, obligation := range q.hostObligations(hostID(m)) {
 		if q.poolCustodyConflicts(j, m, obligation) {
 			return false
@@ -759,6 +813,9 @@ func (q *Queue) poolCustodyConflicts(j *Job, m *Machine, obligation HostObligati
 // Exclusivity is part of the ordinary release plan. The final offer still
 // checks real custody and waits for each selected release to be confirmed.
 func (q *Queue) planPoolCustody(j *Job, m *Machine, plan *placementPlan) bool {
+	if pooledMemory(j) && memoryPools(j).MeasuredRAM && measuredDarwinMemory(m) {
+		return true
+	}
 	for _, obligation := range q.hostObligations(hostID(m)) {
 		// The ordinary planner handles preparation releases and the final
 		// admission gate still checks their custody.
@@ -983,7 +1040,7 @@ func hostRAMGateAfter(worker *Machine, j *Job) bool {
 // workerRAMGateFor is the worker's latest gate for a pooled job, plus the
 // queue's assignments on that worker that the gate's check-in did not report.
 func (q *Queue) workerRAMGateFor(j *Job, m *Machine) (worker *Machine, gate HostRAMGate, known, ok bool) {
-	if !pooledMemory(j) {
+	if !pooledMemory(j) || memoryPools(j).MeasuredRAM {
 		return nil, gate, false, false
 	}
 	worker = q.s.Machines[m.ID]
@@ -1054,6 +1111,7 @@ func checkMemoryPool(typical, available, keep, pending float64, known bool) erro
 
 func localPooledAdmission(w Worker, jobs []Job, next Job, models []ModelReport, preparationCores []int) error {
 	pools := memoryPools(&next)
+	nextTarget := localJobMachine(w, next)
 	cores := frozenCPUCharge(&next)
 	for _, n := range preparationCores {
 		cores += n
@@ -1065,14 +1123,15 @@ func localPooledAdmission(w Worker, jobs []Job, next Job, models []ModelReport, 
 		}
 		cores += frozenCPUCharge(&j)
 		owner := allocationMachine(&w.Machine, j.AllocatedDevices)
-		charge, growth := pooledHostCharge(&j, owner, w.hostMemorySamples[jobKey(j)], w.Clock.Now(), localJobHostNeed(w, j))
+		sample, now := w.hostMemorySamples[jobKey(j)], w.Clock.Now()
+		charge, growth := attemptRAMCommitment(&j, owner, sample, now, localJobHostNeed(w, j))
 		held += charge
 		pending += growth
-		if !next.Spec.Needs.cpuOnly() && !j.Spec.Needs.cpuOnly() && (!sharesDevice(&next) || !sharesDevice(&j)) &&
+		if !next.Spec.Needs.cpuOnly() && !j.Spec.Needs.cpuOnly() && (!sharesDevice(&next, nextTarget.GPU) || !sharesDevice(&j, owner.GPU)) &&
 			slices.ContainsFunc(attemptCards(next, w.Machine), func(id string) bool { return slices.Contains(attemptCards(j, w.Machine), id) }) {
 			return refuseAdmission("local_device_reservation", "slots", 1, 0, false)
 		}
-		if pools.RAM.Alone || pooledMemory(&j) && memoryPools(&j).RAM.Alone {
+		if (!pools.MeasuredRAM || runtime.GOOS != "darwin") && (pools.RAM.Alone || pooledMemory(&j) && memoryPools(&j).RAM.Alone) {
 			return checkMemoryPool(pools.RAM.TypicalGB, 0, 0, pending, false)
 		}
 	}
@@ -1081,7 +1140,10 @@ func localPooledAdmission(w Worker, jobs []Job, next Job, models []ModelReport, 
 			cores++
 			if budget, ok := w.localModelBudget(model); ok {
 				charge := hostNeed(allocationMachine(&w.Machine, []string{model.Device}), budget.MemoryGB, budget.HostMemoryGB)
-				held, pending = held+charge, pending+charge
+				held += charge
+				if !pools.MeasuredRAM || model.State == "loading" {
+					pending += charge
+				}
 			}
 			if pools.RAM.Alone {
 				return checkMemoryPool(pools.RAM.TypicalGB, 0, 0, pending, false)
@@ -1102,10 +1164,17 @@ func localPooledAdmission(w Worker, jobs []Job, next Job, models []ModelReport, 
 		return nil
 	}
 	for _, id := range attemptCards(next, w.Machine) {
-		var used float64
+		var used, held float64
+		measured := measuredCardOffer(pools, nextTarget.GPU)
 		for _, j := range jobs {
 			if !j.ReleaseConfirmed && !j.Spec.Needs.cpuOnly() && slices.Contains(attemptCards(j, w.Machine), id) {
-				used += max(deviceShareGB(&j), w.hostMemorySamples[jobKey(j)].devicePeakGB)
+				sample := w.hostMemorySamples[jobKey(j)]
+				if measured {
+					commitment, pending := sampledCardCommitment(&j, sample, id, w.Clock.Now())
+					used, held = used+commitment, held+pending
+				} else {
+					used += max(deviceShareGB(&j), sample.devicePeakGB)
+				}
 			}
 		}
 		for _, model := range models {
@@ -1115,6 +1184,7 @@ func localPooledAdmission(w Worker, jobs []Job, next Job, models []ModelReport, 
 				}
 				if budget, ok := w.localModelBudget(model); ok {
 					used += budget.MemoryGB
+					held += budget.MemoryGB
 				}
 			}
 		}
@@ -1123,6 +1193,12 @@ func localPooledAdmission(w Worker, jobs []Job, next Job, models []ModelReport, 
 			return checkMemoryPool(pools.Card.TypicalGB, 0, 0, used, false)
 		}
 		card := w.Machine.Devices[index]
+		if measured {
+			if err := w.checkMeasuredCard(context.Background(), card, pools.Card.TypicalGB, used, held); err != nil {
+				return err
+			}
+			continue
+		}
 		free := max(0, card.BudgetGB-used)
 		if card.MemoryMeasured {
 			free = min(free, card.FreeMemoryGB)

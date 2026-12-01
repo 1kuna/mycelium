@@ -218,6 +218,19 @@ func compactStatusJob(j *Job) Job {
 		RequirementReasons: compactRequirementReasons(j)}
 }
 
+func (q *Queue) compactStartupReason(stored *Job, reason string) string {
+	if reason == "recomputing admission diagnostics" {
+		reason = ""
+	}
+	if budget := q.startStatusBudget(stored); budget != "" {
+		if reason != "" {
+			reason += "; "
+		}
+		reason += budget
+	}
+	return reason
+}
+
 func compactRequirementReasons(j *Job) []RequirementReasonStatus {
 	if j.RequirementReasons != nil {
 		return j.RequirementReasons
@@ -251,7 +264,7 @@ func compactStatusMachine(m *Machine) Machine {
 	// Preserve current capacity/availability fields and the latest health sample
 	// (the live view uses load), omitting retained telemetry and inventories.
 	c := *m
-	c.ToolInventory, c.OutputDestinationIDs = nil, nil
+	c.ToolInventory = nil
 	c.HygieneCollection, c.ExternalMemory, c.MemoryObservation = nil, nil, nil
 	c.CachedSharedInputs, c.SharedInputEvidence, c.SharedInputCache = nil, nil, nil
 	c.ModelSnapshots, c.ModelSnapshotBytes = nil, nil
@@ -448,6 +461,7 @@ func (q *Queue) compactStatusView(o *statusOptions, ctx context.Context, retaine
 			s.Jobs[id] = j
 		} else {
 			copy := compactStatusJob(j)
+			copy.Reason = q.compactStartupReason(j, copy.Reason)
 			s.Jobs[id] = &copy
 		}
 		// Filters affect returned rows, never the fleet's capacity/hold context.
@@ -543,7 +557,6 @@ func trimStatusSections(s *Snapshot, o *statusOptions) {
 	if !o.includes("storage") {
 		s.StorageObservations = nil
 		s.FileStore = nil
-		s.CheckpointExpiry = nil
 	}
 	if !o.includes("work") {
 		s.WorkCurves = nil
@@ -578,28 +591,11 @@ func trimStatusSections(s *Snapshot, o *statusOptions) {
 	}
 }
 
-// statusJobSummary keeps the two admission observations and their capture
-// accounting. The full job endpoint and status --history retain transitions.
-func statusJobSummary(j *Job) *Job {
-	if j.AdmissionWait == nil || len(j.AdmissionWait.Transitions) == 0 {
-		return j
-	}
-	job, evidence := *j, *j.AdmissionWait
-	evidence.Transitions = nil
-	job.AdmissionWait = &evidence
-	return &job
-}
-
 // SummarizeStatusEvidence keeps current machine state and the efficiency
 // rollups. Full section reads retain the underlying diagnostic collections.
 // Copy each edited layer because published status can share its evidence.
 func SummarizeStatusEvidence(s *Snapshot) {
 	s.WorkCurves = nil
-	if s.Efficiency != nil {
-		report := *s.Efficiency
-		report.Programs, report.Jobs, report.Predictions, report.Wasted = nil, nil, nil, nil
-		s.Efficiency = &report
-	}
 	s.Machines = slices.Clone(s.Machines)
 	for i, machine := range s.Machines {
 		m := *machine

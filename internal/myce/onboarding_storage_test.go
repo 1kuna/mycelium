@@ -38,16 +38,11 @@ func TestOnboardingNASRootsAndCheckpointRoundTrip(t *testing.T) {
 			c.Checkpoints = filepath.Join(c.NAS, "existing-checkpoints")
 			c.ModelRoot = filepath.Join(c.NAS, "masters")
 			c.EnvironmentRoot = filepath.Join(c.NAS, "recipes")
-			before := c
-			got, err := PrepareOnboardingStorage(context.Background(), c, false, command)
+			_, err := prepareInstallStorage(t.Context(), c, command, installStorageWrite, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
-			before.RequireMountedNAS = true
-			if !reflect.DeepEqual(before, got) {
-				t.Fatal("changed existing roots or policy")
-			}
-			job := filepath.Join(got.Checkpoints, "job-1")
+			job := filepath.Join(c.Checkpoints, "job-1")
 			if err = os.Mkdir(job, 0700); err != nil {
 				t.Fatal(err)
 			}
@@ -58,11 +53,10 @@ func TestOnboardingNASRootsAndCheckpointRoundTrip(t *testing.T) {
 			if err = os.Rename(filepath.Join(job, "checkpoint.tmp"), filepath.Join(job, "checkpoint.json")); err != nil {
 				t.Fatal(err)
 			}
-			rerun, err := PrepareOnboardingStorage(context.Background(), got, false, command)
-			if err != nil || rerun.Checkpoints != got.Checkpoints {
+			if _, err := prepareInstallStorage(t.Context(), c, command, installStorageWrite, nil); err != nil {
 				t.Fatal(err)
 			}
-			b, err := os.ReadFile(filepath.Join(rerun.Checkpoints, "job-1", "checkpoint.json"))
+			b, err := os.ReadFile(filepath.Join(job, "checkpoint.json"))
 			if err != nil || string(b) != string(data) {
 				t.Fatal("checkpoint round trip failed", err)
 			}
@@ -77,7 +71,7 @@ func TestOnboardingNASMissingUnreachableNoLocalSubstitute(t *testing.T) {
 				c.NAS = filepath.Join(c.WorkerHome, "missing")
 				c.Checkpoints = filepath.Join(c.NAS, "checkpoints")
 				before := stateTree(t, c.WorkerHome)
-				_, err := PrepareOnboardingStorage(context.Background(), c, false, func(context.Context, string, ...string) ([]byte, error) {
+				_, err := prepareInstallStorage(t.Context(), c, func(context.Context, string, ...string) ([]byte, error) {
 					if mode == "unreachable" {
 						return nil, fmt.Errorf("private-value")
 					}
@@ -85,7 +79,7 @@ func TestOnboardingNASMissingUnreachableNoLocalSubstitute(t *testing.T) {
 						return []byte("source " + c.NAS + " ext4 rw 0 0\n"), nil
 					}
 					return nil, nil
-				})
+				}, installStorageWrite, nil)
 				code := "nas_not_mounted"
 				if mode == "unreachable" {
 					code = "nas_unreachable"
@@ -108,7 +102,7 @@ func TestOnboardingNASDiscoveryAndBoundaries(t *testing.T) {
 	c.Checkpoints = filepath.Join(c.NAS, "mycelium", "checkpoints")
 	c.ModelRoot = filepath.Join(c.NAS, "mycelium", "models")
 	c.EnvironmentRoot = filepath.Join(c.NAS, "mycelium", "environments")
-	got, err := PrepareOnboardingStorage(context.Background(), c, true, command)
+	got, err := ResolveOnboardingStorage(t.Context(), c, true, command)
 	requirePreflightCode(t, err, "nas_not_configured")
 	if got.NAS != c.NAS {
 		t.Fatal("candidate adopted without selection", got.NAS)
@@ -124,18 +118,18 @@ func TestOnboardingNASDiscoveryAndBoundaries(t *testing.T) {
 	if !reflect.DeepEqual(before, stateTree(t, c.WorkerHome)) {
 		t.Fatal("dry-run local model selection changed files")
 	}
-	local, err := PrepareOnboardingStorage(context.Background(), got, false, command)
-	if err != nil || local.ModelRoot != got.ModelRoot || local.Checkpoints != got.Checkpoints || local.EnvironmentRoot != got.EnvironmentRoot || !local.RequireMountedNAS {
-		t.Fatal("explicit local model root changed other storage or failed validation", err)
+	if _, err := prepareInstallStorage(t.Context(), got, command, installStorageWrite, nil); err != nil {
+		t.Fatal("explicit local model root failed validation", err)
 	}
+	environmentRoot := got.EnvironmentRoot
 	got.EnvironmentRoot = filepath.Join(c.WorkerHome, "local-environments")
-	_, err = PrepareOnboardingStorage(context.Background(), got, false, command)
+	_, err = prepareInstallStorage(t.Context(), got, command, installStorageWrite, nil)
 	requirePreflightCode(t, err, "nas_root_outside_mount")
-	got.EnvironmentRoot = local.EnvironmentRoot
+	got.EnvironmentRoot = environmentRoot
 	if err = os.Symlink(c.WorkerHome, filepath.Join(old, "escape")); err != nil {
 		t.Fatal(err)
 	}
 	got.ModelRoot = filepath.Join(old, "escape", "models")
-	_, err = PrepareOnboardingStorage(context.Background(), got, false, command)
+	_, err = prepareInstallStorage(t.Context(), got, command, installStorageWrite, nil)
 	requirePreflightCode(t, err, "nas_root_invalid")
 }

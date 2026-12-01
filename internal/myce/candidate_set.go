@@ -10,16 +10,11 @@ import (
 // which work may win, never which projects compete for fair share. Discard the
 // set after applying a placement or otherwise changing queue state.
 type candidateSet struct {
-	q               *Queue
-	m               *Machine
-	jobs            []*Job
-	stages          []*Job
-	scores          map[string]float64
-	actives         map[string]float64
-	resources       map[batchResourceKey]batchResourceRoom
-	ordered         map[string][]*Job
-	projects        []string
-	sharingBlockers map[gpuSharingKey]bool
+	q         *Queue
+	m         *Machine
+	jobs      []*Job
+	calls     map[string]*placementPlan
+	resources map[batchResourceKey]batchResourceRoom
 }
 
 func (q *Queue) candidates(m *Machine, scans ...*placementScan) *candidateSet {
@@ -43,42 +38,34 @@ func (q *Queue) buildCandidates(m *Machine, scans ...*placementScan) *candidateS
 	previous := q.memoryPlanning
 	q.memoryPlanning = scan.memory
 	defer func() { q.memoryPlanning = previous }()
-	s := &candidateSet{q: q, m: m, jobs: make([]*Job, 0, len(q.liveJobs())), scores: map[string]float64{}, actives: map[string]float64{}}
+	s := &candidateSet{q: q, m: m, jobs: make([]*Job, 0, len(q.liveJobs()))}
 	s.resources = map[batchResourceKey]batchResourceRoom{}
 	fence := q.groupDemandFence(m)
 	for _, j := range q.liveJobs() {
-		if m.UnifiedMemory && batchReservesCapacity(j) && batchOnTarget(j, m) {
-			if restriction := q.gpuSharingRestriction(j, m); restriction.Device != "" {
-				if s.sharingBlockers == nil {
-					s.sharingBlockers = make(map[gpuSharingKey]bool)
-				}
-				s.sharingBlockers[restriction] = true
-			}
-		}
-		previousDecision, previousJob := q.beginAdmissionCandidate(j, m)
 		if fence != nil && j.ID != fence.ID && q.comparePriority(j.Spec, fence.Spec) >= 0 {
-			q.admissionPass(j, m, false, predicateGroupDemand)
-			q.endAdmissionCandidate(j, m, nil, previousDecision, previousJob)
+
 			continue
 		}
 		// A host fence can only withhold an otherwise fitting candidate. Fully
 		// occupied targets need no global backlog/target memory-sizing pass.
 		candidate := q.batchCandidateWithResources(j, m, s.resources, scan)
-		if candidate != nil && !q.admissionPass(j, m, q.hostBackfillAllows(candidate, m, q.hostBackfillFences(scan)[hostID(m)]), predicateHostBackfill) {
+		if candidate != nil && !(q.hostBackfillAllows(candidate, m, q.hostBackfillFences(scan)[hostID(m)])) {
 			candidate = nil
 		}
-		q.endAdmissionCandidate(j, m, candidate, previousDecision, previousJob)
+
 		if candidate != nil {
 			s.jobs = append(s.jobs, candidate)
-			if candidate.Spec.After != nil {
-				s.stages = append(s.stages, candidate)
-			}
 		}
 	}
 	for _, c := range q.calls {
-		if !q.callCanUse(m, c) {
+		room, _ := q.callRoom(m, c)
+		if room == nil {
 			continue
 		}
+		if s.calls == nil {
+			s.calls = make(map[string]*placementPlan)
+		}
+		s.calls[c.ID] = room
 		j := callJob(c)
 		j.State = "queued"
 		j.Spec.Name = "model call: " + c.Model
@@ -140,105 +127,6 @@ func (q *Queue) cardsCanHold(m *Machine, d *Job) bool {
 		least = min(least, others[k])
 	}
 	return true
-}
-
-func (s *candidateSet) score(j *Job, m *Machine) float64 {
-	key := s.q.fairKey(j.Spec)
-	if value, ok := s.scores[key]; ok {
-		return value
-	}
-	if m.ID == "" {
-		s.scores[key] = s.q.fairScore(j, m)
-		return s.scores[key]
-	}
-	projects := s.fairProjects(j)
-	s.scores[key] = s.q.fairScoreProjects(j, projects)
-	return s.scores[key]
-}
-
-func (s *candidateSet) fairProjects(j *Job) map[string]bool {
-	projects := map[string]bool{j.Spec.Project: true}
-	for _, r := range s.jobs {
-		if r.State == "queued" && s.q.comparePriority(r.Spec, j.Spec) == 0 && fairResourceFamily(r.Spec) == fairResourceFamily(j.Spec) && s.q.capReason(r) == "" {
-			projects[r.Spec.Project] = true
-		}
-	}
-	return projects
-}
-
-func (s *candidateSet) active(j *Job) float64 {
-	key := s.q.fairKey(j.Spec)
-	if value, ok := s.actives[key]; ok {
-		return value
-	}
-	s.actives[key] = s.q.fairActive(j)
-	return s.actives[key]
-}
-
-func (s *candidateSet) before(a, b *Job) bool {
-	return s.q.beforeWithFair(a, b, s.m, s.score, s.active)
-}
-
-// Within-project order is immutable during a read-only pass. Sort it once
-// instead of comparing every remaining job again for each exclusion.
-func (s *candidateSet) pick(excluded map[string]bool, immediate ...bool) *Job {
-	live := len(immediate) != 0 && immediate[0]
-	skipSharing := live && len(s.sharingBlockers) != 0
-	eligible := func(j *Job) bool {
-		if excluded[j.ID] {
-			return false
-		}
-		if live && !s.q.admissionGate(j, s.m, s.q.workerRAMGate(j, s.m) == nil, predicateLaunchCapacity) {
-			return false
-		}
-		if skipSharing {
-			key, ok := sharingKey(j, s.m)
-			return s.q.admissionGate(j, s.m, !ok || !s.sharingBlockers[key], predicateBatchSlot)
-		}
-		return true
-	}
-	// Most passes only need the head. Do not sort the backlog to find it.
-	if len(excluded) == 0 && s.ordered == nil {
-		var best *Job
-		for _, j := range s.jobs {
-			if eligible(j) && (best == nil || s.before(j, best)) {
-				best = j
-			}
-		}
-		return best
-	}
-	if s.ordered == nil {
-		s.ordered = map[string][]*Job{}
-		for _, j := range s.jobs {
-			s.ordered[j.Spec.Project] = append(s.ordered[j.Spec.Project], j)
-		}
-		for project, jobs := range s.ordered {
-			s.projects = append(s.projects, project)
-			slices.SortFunc(jobs, func(a, b *Job) int {
-				if s.before(a, b) {
-					return -1
-				}
-				if s.before(b, a) {
-					return 1
-				}
-				return 0
-			})
-		}
-		slices.Sort(s.projects)
-	}
-	var best *Job
-	for _, project := range s.projects {
-		for _, j := range s.ordered[project] {
-			if !eligible(j) {
-				continue
-			}
-			if best == nil || s.before(j, best) {
-				best = j
-			}
-			break
-		}
-	}
-	return best
 }
 
 func (s *candidateSet) batchPlan(j *Job) *placementPlan {

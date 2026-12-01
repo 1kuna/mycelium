@@ -261,11 +261,37 @@ func JobReasonDetail(j *Job) string {
 	return jobReason(j, true)
 }
 
-func jobReason(j *Job, detail bool) string {
-	if j.DiagnosticCode == deadEndWait && j.Finding != nil {
-		return j.Finding.Text()
+// JobStatusLine presents the current state and its most relevant reason and action.
+func JobStatusLine(j *Job) string {
+	blocker := observeJobReason(j)
+	line := JobState(j)
+	if j.Machine != "" {
+		line += " on " + j.Machine
 	}
-	reason := observeJobReason(j).text(j, true, detail)
+	if blocker.reason != "" {
+		line += ". " + strings.Join(strings.Fields(blocker.reason), " ")
+	}
+	if blocker.next != "" {
+		line += "; next: " + strings.Join(strings.Fields(blocker.next), " ")
+	}
+	return line
+}
+
+func jobReason(j *Job, detail bool) string {
+	blocker := observeJobReason(j)
+	if blocker.finding != nil && j.DiagnosticCode == deadEndWait {
+		return blocker.finding.Text()
+	}
+	reason := blocker.text(detail)
+	if recovery := j.HealthRecovery; recovery != nil && !blocker.recovery {
+		if reason != "" {
+			reason += "; "
+		}
+		reason += recovery.Summary
+		if recovery.NextStep != "" {
+			reason += "; " + recovery.NextStep
+		}
+	}
 	if j.State == "queued" && len(j.NativeIsolationRefusals) != 0 {
 		if reason != "" {
 			reason += "; "
@@ -284,7 +310,7 @@ func jobReason(j *Job, detail bool) string {
 		}
 		reason += isolation
 	}
-	if j.Finding != nil {
+	if detail && j.Finding != nil && blocker.finding == nil {
 		if reason != "" {
 			reason += "; "
 		}
@@ -311,15 +337,27 @@ func JobHold(j *Job) *Hold {
 // jobStatusReason selects the public blocker once. Its owner, next action and
 // evidence travel with the hold; formatting only decides which to show.
 type jobStatusReason struct {
-	hold   *Hold
-	reason string
+	hold         *Hold
+	finding      *JobFinding
+	reason, next string
+	recovery     bool
 }
 
 func observeJobReason(j *Job) jobStatusReason {
 	hold := JobHold(j)
+	switch {
+	case hold != nil && hold.TargetLimit != nil:
+		return jobStatusReason{hold: hold, reason: hold.TargetLimit.Reason, next: hold.TargetLimit.Next}
+	case j.Finding != nil && (hold == nil || j.DiagnosticCode == deadEndWait):
+		return jobStatusReason{finding: j.Finding, reason: j.Finding.What, next: j.Finding.Action}
+	case hold != nil && hold.Reason != "":
+		return jobStatusReason{hold: hold, reason: hold.Reason, next: hold.Next}
+	case hold == nil && j.HealthRecovery != nil:
+		return jobStatusReason{reason: j.HealthRecovery.Summary, next: j.HealthRecovery.NextStep, recovery: true}
+	}
 	reason := j.Reason
 	if hold != nil {
-		reason = hold.Reason
+		reason = ""
 	}
 	if reason == "" {
 		switch j.State {
@@ -331,30 +369,25 @@ func observeJobReason(j *Job) jobStatusReason {
 			reason = "waiting for this attempt to stop"
 		}
 	}
-	return jobStatusReason{hold, reason}
+	return jobStatusReason{hold: hold, reason: reason}
 }
 
-func (r jobStatusReason) text(j *Job, next, detail bool) string {
-	reason := r.reason
-	if r.hold != nil && next {
-		reason = r.hold.Text()
+func (r jobStatusReason) text(detail bool) string {
+	if r.finding != nil {
+		return r.finding.Text()
+	}
+	if r.hold != nil {
 		if detail {
-			reason = r.hold.FullText()
+			return r.hold.FullText()
 		}
-		if reason == "" {
-			reason = r.reason
-		}
-	}
-	if j.HealthRecovery != nil {
-		if reason != "" {
-			reason += "; "
-		}
-		reason += j.HealthRecovery.Summary
-		if j.HealthRecovery.NextStep != "" {
-			reason += "; " + j.HealthRecovery.NextStep
+		if text := r.hold.Text(); text != "" {
+			return text
 		}
 	}
-	return reason
+	if r.next != "" {
+		return r.reason + "; next: " + r.next
+	}
+	return r.reason
 }
 
 func JobWork(j *Job) string {
@@ -376,27 +409,21 @@ func JobWork(j *Job) string {
 // Called on a detached status copy. The scheduler's reason
 // is authoritative; status only words it for readers.
 func (q *Queue) statusWaitingReason(j *Job) string {
-	j.Hold = q.jobHold(j, false)
-	if j.Hold != nil && j.Hold.Kind == hostMaintenanceJobHold {
-		reason := j.Hold.Reason
-		if q.startCapacityPaused(j) {
-			reason += "; " + pausedStartBudget(j)
+	j.Hold = j.wait
+	if j.Hold == nil {
+		j.Hold = q.jobHold(j, false)
+	}
+	if j.Hold != nil {
+		if budget := q.startStatusBudget(j); budget != "" {
+			hold := *j.Hold
+			if hold.Detail != "" {
+				hold.Detail += "; "
+			}
+			hold.Detail += budget
+			j.Hold = &hold
 		}
-		return reason
+		return holdReason(j.Hold)
 	}
-	if j.Hold != nil && (j.Hold.Kind == "native_qualification" || j.Hold.Kind == ephemeralIsolationHold) {
-		return j.Hold.Reason
-	}
-	reason := j.Reason
-	if j.Hold != nil && j.Hold.Kind == "capacity" && j.wait != nil && j.wait.Kind == "no_eligible_host" && j.wait.Detail != "" {
-		// Keep any queue-order explanation or startup countdown recorded
-		// alongside the scheduler's generic wait.
-		reason = strings.Replace(reason, j.wait.Detail, j.Hold.Reason, 1)
-	}
-	return statusWaitingText(j, reason)
-}
-
-func (q *Queue) statusWaitingReasonDetail(j *Job) string {
 	return statusWaitingText(j, j.Reason)
 }
 
@@ -460,8 +487,8 @@ func (q *Queue) projectJob(stored *Job, order int, reason string, forStatus bool
 			j.Reason = "requeued: disabled by operator; " + j.Reason
 		}
 	}
-	if q.startupPending(j) || q.startCapacityPaused(j) {
-		j.Reason = q.startStatusReason(j)
+	if budget := q.startStatusBudget(j); budget != "" {
+		j.Reason = q.startWaitingReason(j) + "; " + budget
 	}
 	projectReleasedJobReason(j)
 	j.QueueOrder = order
@@ -504,7 +531,7 @@ func (q *Queue) projectCompactJob(stored *Job) *Job {
 func (q *Queue) projectStatusJob(stored *Job, call *ModelCall, order int, reason string, wait *Hold, receipt bool) *Job {
 	var j *Job
 	if call != nil {
-		j = q.projectCall(call, order, reason)
+		j = q.projectCall(call, order, wait)
 	} else {
 		j = q.projectJob(stored, order, reason, true)
 		j.wait = wait
@@ -518,13 +545,9 @@ func (q *Queue) projectStatusJob(stored *Job, call *ModelCall, order int, reason
 
 func (q *Queue) projectJobDiagnostics(j *Job, forStatus, jobReply bool) {
 	projectCommandStarted(j)
-	q.projectEfficiency(j)
 	j.YieldPlan = q.yieldProjection(j)
-	// The code is the scheduler's wait kind, never a reading of its text.
-	if j.State == "queued" && j.wait != nil {
-		if code := holdDiagnosticCodes[j.wait.Kind]; code != "" {
-			j.DiagnosticCode = code
-		}
+	if j.State == "queued" && j.wait != nil && j.wait.code != "" {
+		j.DiagnosticCode = j.wait.code
 	}
 	if j.State != "queued" && j.ExecutionCause != nil && j.ExecutionCause.Class == cpuIsolationUnavailable {
 		j.DiagnosticCode = cpuIsolationUnavailable
@@ -534,6 +557,9 @@ func (q *Queue) projectJobDiagnostics(j *Job, forStatus, jobReply bool) {
 		q.projectVariantEligibility(j)
 		if j.State == "queued" {
 			j.Reason = q.statusWaitingReason(j)
+			if j.Hold != nil && j.Hold.code != "" {
+				j.DiagnosticCode = j.Hold.code
+			}
 		}
 		if j.State == "paused" {
 			j.Hold = pauseHold(j)
@@ -613,4 +639,70 @@ func (q *Queue) projectStatusMachine(m *Machine, compact bool) Machine {
 		}
 	}
 	return copy
+}
+
+type EfficiencyMetrics struct {
+	IdleCompatibleGPUHours    *float64 `json:"idle_compatible_gpu_hours"`
+	UnjustifiedHostPins       int      `json:"unjustified_host_pins"`
+	NonProductionGPUBusyShare *float64 `json:"non_production_gpu_busy_share"`
+}
+
+func (r *EfficiencyReport) efficiencyMetrics() EfficiencyMetrics {
+	var m EfficiencyMetrics
+	for _, p := range r.Restrictions {
+		m.UnjustifiedHostPins += p.UnjustifiedHostPins
+	}
+	if u := r.Utilization; u != nil {
+		var idle, observed float64
+		for _, c := range u.Cards {
+			if c.Platform == "cpu" {
+				continue
+			}
+			for state, hours := range c.Hours {
+				if state != cardUnknown {
+					observed += hours
+				}
+			}
+			idle += c.Hours[cardIdleWorkWaiting]
+		}
+		if observed > 0 {
+			m.IdleCompatibleGPUHours = &idle
+		}
+		if u.nonProductionHours > 0 {
+			share := u.nonProductionBusyHours / u.nonProductionHours
+			m.NonProductionGPUBusyShare = &share
+		}
+	}
+	return m
+}
+
+func (r *EfficiencyReport) EfficiencyLines(project string) []string {
+	idle, pins, busy := "unknown", "unknown", "unknown"
+	if r != nil {
+		metrics := r.Metrics
+		if metrics == nil {
+			legacy := r.efficiencyMetrics()
+			metrics = &legacy
+		}
+		if hours := metrics.IdleCompatibleGPUHours; hours != nil {
+			idle = fmt.Sprintf("%.1f", *hours)
+		}
+		count := metrics.UnjustifiedHostPins
+		if project != "" {
+			count = 0
+			for _, p := range r.Restrictions {
+				if p.Project == project {
+					count = p.UnjustifiedHostPins
+					break
+				}
+			}
+		}
+		pins = fmt.Sprint(count)
+		if share := metrics.NonProductionGPUBusyShare; share != nil {
+			busy = fmt.Sprintf("%.1f%%", *share*100)
+		}
+	}
+	return []string{idle + " idle GPU-hours while compatible work waited",
+		pins + " jobs naming a machine without a qualifying placement reason",
+		busy + " GPU busy share outside production activity"}
 }

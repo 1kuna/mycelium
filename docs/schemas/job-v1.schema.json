@@ -1,58 +1,5 @@
 {
   "$defs": {
-    "AdmissionDecision": {
-      "properties": {
-        "at": {
-          "format": "date-time",
-          "type": "string"
-        },
-        "checkin_machine": {
-          "type": "string"
-        },
-        "checkin_session": {
-          "type": "string"
-        },
-        "device": {
-          "type": "string"
-        },
-        "hold": {
-          "$ref": "#/$defs/Hold"
-        },
-        "opportunity_seconds": {
-          "type": "number"
-        },
-        "outcome": {
-          "enum": [
-            "not_considered",
-            "rejected",
-            "not_selected"
-          ],
-          "type": "string"
-        },
-        "predicate": {
-          "description": "Code-owned first failed predicate at the actual check-in boundary; separate from diagnostic predicates.",
-          "type": "string"
-        },
-        "stage": {
-          "enum": [
-            "checkin",
-            "candidate_eligibility",
-            "placement"
-          ],
-          "type": "string"
-        }
-      },
-      "required": [
-        "at",
-        "checkin_machine",
-        "checkin_session",
-        "outcome",
-        "stage",
-        "predicate",
-        "opportunity_seconds"
-      ],
-      "type": "object"
-    },
     "AdmissionDetail": {
       "properties": {
         "available": {
@@ -107,306 +54,6 @@
         "required",
         "envelope_host_gb",
         "envelope_device_gb"
-      ],
-      "type": "object"
-    },
-    "AdmissionWaitEvidence": {
-      "properties": {
-        "budget_unknown": {
-          "type": "boolean"
-        },
-        "capture_gaps": {
-          "type": "integer"
-        },
-        "deferred_at": {
-          "format": "date-time",
-          "type": "string"
-        },
-        "dropped": {
-          "type": "integer"
-        },
-        "first": {
-          "$ref": "#/$defs/AdmissionWaitSnapshot"
-        },
-        "history_budget_bytes": {
-          "type": "integer"
-        },
-        "history_bytes": {
-          "type": "integer"
-        },
-        "latest": {
-          "$ref": "#/$defs/AdmissionWaitSnapshot"
-        },
-        "transitions": {
-          "items": {
-            "$ref": "#/$defs/AdmissionWaitSnapshot"
-          },
-          "type": [
-            "array",
-            "null"
-          ]
-        }
-      },
-      "required": [
-        "history_budget_bytes",
-        "history_bytes"
-      ],
-      "type": "object"
-    },
-    "AdmissionWaitHolder": {
-      "properties": {
-        "admission_host_gb": {
-          "type": "number"
-        },
-        "attempt": {
-          "type": "integer"
-        },
-        "charged_host_gb": {
-          "type": "number"
-        },
-        "cores": {
-          "type": "integer"
-        },
-        "declared_host_gb": {
-          "type": "number"
-        },
-        "devices": {
-          "items": {
-            "type": "string"
-          },
-          "type": [
-            "array",
-            "null"
-          ]
-        },
-        "enforced_host_gb": {
-          "type": "number"
-        },
-        "enforcement_basis": {
-          "type": "string"
-        },
-        "engine_attempt": {
-          "type": "string"
-        },
-        "forecast_host_gb": {
-          "type": "number"
-        },
-        "job": {
-          "type": "string"
-        },
-        "key": {
-          "type": "string"
-        },
-        "kind": {
-          "type": "string"
-        },
-        "machine": {
-          "type": "string"
-        },
-        "preemptible": {
-          "type": "boolean"
-        },
-        "preemption_reason": {
-          "type": "string"
-        },
-        "remaining_growth_gb": {
-          "type": "number"
-        },
-        "sample_age_seconds": {
-          "type": "number"
-        },
-        "sample_fresh": {
-          "type": "boolean"
-        },
-        "session": {
-          "type": "string"
-        },
-        "tier": {
-          "$ref": "#/$defs/PriorityMatch"
-        }
-      },
-      "required": [
-        "key",
-        "kind",
-        "machine",
-        "session",
-        "cores",
-        "sample_fresh",
-        "enforcement_basis",
-        "preemptible",
-        "preemption_reason"
-      ],
-      "type": "object"
-    },
-    "AdmissionWaitPlan": {
-      "properties": {
-        "at": {
-          "format": "date-time",
-          "type": "string"
-        },
-        "concurrency": {
-          "type": "integer"
-        },
-        "preemption": {
-          "$ref": "#/$defs/WaitPreemption"
-        },
-        "required_cores": {
-          "type": "integer"
-        },
-        "required_device_gb": {
-          "type": "number"
-        },
-        "required_host_gb": {
-          "type": "number"
-        }
-      },
-      "required": [
-        "at",
-        "preemption",
-        "required_cores",
-        "required_host_gb",
-        "required_device_gb"
-      ],
-      "type": "object"
-    },
-    "AdmissionWaitSnapshot": {
-      "properties": {
-        "at": {
-          "format": "date-time",
-          "type": "string"
-        },
-        "attempt": {
-          "type": "integer"
-        },
-        "closed_at": {
-          "format": "date-time",
-          "type": "string"
-        },
-        "closed_reason": {
-          "type": "string"
-        },
-        "next_piece": {
-          "type": "integer"
-        },
-        "predicate": {
-          "type": "string"
-        },
-        "targets": {
-          "items": {
-            "$ref": "#/$defs/AdmissionWaitTarget"
-          },
-          "type": [
-            "array",
-            "null"
-          ]
-        }
-      },
-      "required": [
-        "at",
-        "attempt",
-        "predicate"
-      ],
-      "type": "object"
-    },
-    "AdmissionWaitTarget": {
-      "properties": {
-        "admission_decision": {
-          "$ref": "#/$defs/AdmissionDecision"
-        },
-        "available_cores": {
-          "type": "integer"
-        },
-        "available_device_gb": {
-          "type": "number"
-        },
-        "available_host_gb": {
-          "type": "number"
-        },
-        "concurrency": {
-          "type": "integer"
-        },
-        "device": {
-          "type": "string"
-        },
-        "device_fault": {
-          "type": "string"
-        },
-        "device_memory_known": {
-          "type": "boolean"
-        },
-        "holders": {
-          "items": {
-            "$ref": "#/$defs/AdmissionWaitHolder"
-          },
-          "type": [
-            "array",
-            "null"
-          ]
-        },
-        "host": {
-          "type": "string"
-        },
-        "host_debt_gb": {
-          "type": "number"
-        },
-        "host_memory_known": {
-          "type": "boolean"
-        },
-        "host_memory_ledger": {
-          "$ref": "#/$defs/HostMemoryLedger"
-        },
-        "last_planner_decision": {
-          "$ref": "#/$defs/AdmissionWaitPlan"
-        },
-        "machine": {
-          "type": "string"
-        },
-        "predicates": {
-          "items": {
-            "type": "string"
-          },
-          "type": [
-            "array",
-            "null"
-          ]
-        },
-        "preemption": {
-          "$ref": "#/$defs/WaitPreemption"
-        },
-        "release_commitment": {
-          "type": "boolean"
-        },
-        "required_cores": {
-          "type": "integer"
-        },
-        "required_device_gb": {
-          "type": "number"
-        },
-        "required_host_gb": {
-          "type": "number"
-        },
-        "resolution": {
-          "type": "string"
-        },
-        "session": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "host",
-        "machine",
-        "session",
-        "resolution",
-        "required_cores",
-        "available_cores",
-        "required_host_gb",
-        "available_host_gb",
-        "host_memory_known",
-        "host_debt_gb",
-        "required_device_gb",
-        "available_device_gb",
-        "device_memory_known",
-        "preemption"
       ],
       "type": "object"
     },
@@ -493,9 +140,6 @@
             "object",
             "null"
           ]
-        },
-        "resident": {
-          "$ref": "#/$defs/retiredField"
         },
         "resumable": {
           "type": "boolean"
@@ -2006,136 +1650,6 @@
       },
       "type": "object"
     },
-    "EfficiencyAllocation": {
-      "properties": {
-        "basis": {
-          "type": "string"
-        },
-        "cpu_lower_bound": {
-          "type": "boolean"
-        },
-        "cpu_observed_attempts": {
-          "type": "integer"
-        },
-        "cpu_observed_elapsed_seconds": {
-          "type": "number"
-        },
-        "device_covered_seconds": {
-          "type": "number"
-        },
-        "host": {
-          "type": "string"
-        },
-        "io_lower_bound": {
-          "type": "boolean"
-        },
-        "io_observed_attempts": {
-          "type": "integer"
-        },
-        "measured_cpu_seconds": {
-          "oneOf": [
-            {
-              "type": "number"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "measured_device_gb_seconds": {
-          "type": "number"
-        },
-        "measured_memory_gb_seconds": {
-          "type": "number"
-        },
-        "memory_covered_seconds": {
-          "type": "number"
-        },
-        "read_bytes": {
-          "oneOf": [
-            {
-              "type": "integer"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "read_ops": {
-          "oneOf": [
-            {
-              "type": "integer"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "reserved_covered_memory_gb_seconds": {
-          "type": "number"
-        },
-        "reserved_cpu_seconds": {
-          "type": "number"
-        },
-        "reserved_device_gb_seconds": {
-          "type": "number"
-        },
-        "reserved_memory_gb_seconds": {
-          "type": "number"
-        },
-        "seconds": {
-          "type": "number"
-        },
-        "work": {
-          "type": "string"
-        },
-        "write_bytes": {
-          "oneOf": [
-            {
-              "type": "integer"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "write_ops": {
-          "oneOf": [
-            {
-              "type": "integer"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        }
-      },
-      "required": [
-        "host",
-        "work",
-        "basis",
-        "reserved_covered_memory_gb_seconds",
-        "reserved_device_gb_seconds",
-        "measured_device_gb_seconds",
-        "device_covered_seconds",
-        "reserved_memory_gb_seconds",
-        "measured_memory_gb_seconds",
-        "memory_covered_seconds",
-        "reserved_cpu_seconds",
-        "measured_cpu_seconds",
-        "cpu_observed_elapsed_seconds",
-        "cpu_observed_attempts",
-        "cpu_lower_bound",
-        "read_bytes",
-        "write_bytes",
-        "read_ops",
-        "write_ops",
-        "io_observed_attempts",
-        "io_lower_bound",
-        "seconds"
-      ],
-      "type": "object"
-    },
     "EntryCoverage": {
       "properties": {
         "findings": {
@@ -2547,9 +2061,6 @@
             "object",
             "null"
           ]
-        },
-        "resident": {
-          "$ref": "#/$defs/retiredField"
         },
         "resumable": {
           "type": "boolean"
@@ -3729,10 +3240,6 @@
           "type": "integer",
           "x-contract": "diagnostic"
         },
-        "admission_wait": {
-          "$ref": "#/$defs/AdmissionWaitEvidence",
-          "x-contract": "diagnostic"
-        },
         "advanced": {
           "$ref": "#/$defs/Advanced",
           "description": "Read-only MY-54 view: the advanced settings this job changed from their defaults; absent when all keep their defaults. Never persisted. Disk, size, resume, failure-evidence and requirement-reason payloads keep their own fields.",
@@ -3815,6 +3322,10 @@
           "type": "number",
           "x-contract": "diagnostic"
         },
+        "checkpoint_migration": {
+          "type": "boolean",
+          "x-contract": "diagnostic"
+        },
         "checkpoint_mirrors": {
           "additionalProperties": {
             "$ref": "#/$defs/CheckpointMirror"
@@ -3892,10 +3403,6 @@
         },
         "diagnostic_code": {
           "type": "string",
-          "x-contract": "diagnostic"
-        },
-        "efficiency": {
-          "$ref": "#/$defs/JobEfficiency",
           "x-contract": "diagnostic"
         },
         "eligible_hosts": {
@@ -4112,16 +3619,16 @@
           "description": "Retained ledger summary: complete is historical coverage, high_water is the last durable sequence. GET /api/jobs/ID/ledger enumerates immutable entries to a fixed high_water. Older incomplete history is explicit; no diagnostic cap applies.",
           "x-contract": "stable"
         },
+        "legacy_checkpoint_layout": {
+          "type": "string",
+          "x-contract": "diagnostic"
+        },
         "liveness": {
           "$ref": "#/$defs/AttemptLiveness",
           "x-contract": "diagnostic"
         },
         "local_checkpoint_generation": {
           "type": "integer",
-          "x-contract": "diagnostic"
-        },
-        "local_outputs": {
-          "$ref": "#/$defs/TaskOutputCustody",
           "x-contract": "diagnostic"
         },
         "losses": {
@@ -4485,10 +3992,6 @@
           "type": "string",
           "x-contract": "diagnostic"
         },
-        "storage_allocation": {
-          "$ref": "#/$defs/StorageAllocation",
-          "x-contract": "diagnostic"
-        },
         "storage_attempts": {
           "items": {
             "$ref": "#/$defs/AttemptStorageFacts"
@@ -4629,68 +4132,6 @@
         "generation",
         "action",
         "revision"
-      ],
-      "type": "object"
-    },
-    "JobEfficiency": {
-      "properties": {
-        "allocations": {
-          "items": {
-            "$ref": "#/$defs/EfficiencyAllocation"
-          },
-          "type": [
-            "array",
-            "null"
-          ]
-        },
-        "at": {
-          "format": "date-time",
-          "type": "string"
-        },
-        "blocker": {
-          "type": "string"
-        },
-        "rate": {
-          "$ref": "#/$defs/efficiencyRate"
-        },
-        "retained_rates": {
-          "items": {
-            "$ref": "#/$defs/efficiencyRate"
-          },
-          "type": [
-            "array",
-            "null"
-          ]
-        },
-        "since": {
-          "format": "date-time",
-          "type": "string"
-        },
-        "stranded": {
-          "type": "boolean"
-        },
-        "stranded_seconds": {
-          "type": "number"
-        },
-        "wait_seconds": {
-          "additionalProperties": {
-            "type": "number"
-          },
-          "type": [
-            "object",
-            "null"
-          ]
-        },
-        "work": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "since",
-        "at",
-        "work",
-        "wait_seconds",
-        "rate"
       ],
       "type": "object"
     },
@@ -5298,6 +4739,9 @@
         "limit_gb": {
           "type": "number"
         },
+        "measured_ram": {
+          "type": "boolean"
+        },
         "minimum_gb": {
           "type": "number"
         },
@@ -5782,25 +5226,6 @@
         "bytes",
         "pending_at",
         "attempts"
-      ],
-      "type": "object"
-    },
-    "OutputDestination": {
-      "properties": {
-        "id": {
-          "type": "string"
-        },
-        "kind": {
-          "type": "string"
-        },
-        "protocol": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "protocol",
-        "kind",
-        "id"
       ],
       "type": "object"
     },
@@ -7229,14 +6654,6 @@
           "type": "string",
           "x-contract": "stable"
         },
-        "output_destination": {
-          "$ref": "#/$defs/OutputDestination",
-          "x-contract": "diagnostic"
-        },
-        "output_retention": {
-          "type": "string",
-          "x-contract": "diagnostic"
-        },
         "outputs": {
           "additionalProperties": {
             "type": "string"
@@ -7301,10 +6718,6 @@
           ],
           "x-contract": "diagnostic"
         },
-        "resident": {
-          "$ref": "#/$defs/retiredField",
-          "x-contract": "diagnostic"
-        },
         "resumable": {
           "type": "boolean",
           "x-contract": "diagnostic"
@@ -7338,10 +6751,6 @@
         },
         "start_window": {
           "description": "Optional production relative start duration (Go duration string), greater than zero and at most 1h. Defaults to 150s; explicit start_by takes precedence.",
-          "type": "string",
-          "x-contract": "diagnostic"
-        },
-        "storage_protocol": {
           "type": "string",
           "x-contract": "diagnostic"
         },
@@ -7542,50 +6951,6 @@
       ],
       "type": "object"
     },
-    "StorageAllocation": {
-      "properties": {
-        "at": {
-          "format": "date-time",
-          "type": "string"
-        },
-        "backing": {
-          "type": "string"
-        },
-        "bytes": {
-          "type": "integer"
-        },
-        "execution": {
-          "$ref": "#/$defs/Execution"
-        },
-        "files": {
-          "type": "integer"
-        },
-        "id": {
-          "type": "string"
-        },
-        "machine": {
-          "type": "string"
-        },
-        "session": {
-          "type": "string"
-        },
-        "worker_custody": {
-          "type": "boolean"
-        }
-      },
-      "required": [
-        "id",
-        "execution",
-        "machine",
-        "session",
-        "backing",
-        "bytes",
-        "files",
-        "worker_custody",
-        "at"
-      ],
-      "type": "object"
-    },
     "StorageKey": {
       "properties": {
         "configuration": {
@@ -7729,38 +7094,6 @@
       ],
       "type": "object"
     },
-    "TaskOutputCustody": {
-      "properties": {
-        "allocation": {
-          "type": "string"
-        },
-        "collected_at": {
-          "format": "date-time",
-          "type": "string"
-        },
-        "collection_requested_at": {
-          "format": "date-time",
-          "type": "string"
-        },
-        "files": {
-          "$ref": "#/$defs/FileManifest"
-        },
-        "state": {
-          "type": "string"
-        },
-        "stored_at": {
-          "format": "date-time",
-          "type": "string"
-        }
-      },
-      "required": [
-        "state",
-        "allocation",
-        "files",
-        "stored_at"
-      ],
-      "type": "object"
-    },
     "VariantEligibility": {
       "properties": {
         "device": {
@@ -7810,29 +7143,6 @@
         "qualified",
         "eligible",
         "reasons"
-      ],
-      "type": "object"
-    },
-    "WaitPreemption": {
-      "properties": {
-        "considered": {
-          "type": "boolean"
-        },
-        "planned": {
-          "type": "boolean"
-        },
-        "reason": {
-          "type": "string"
-        },
-        "source": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "source",
-        "considered",
-        "planned",
-        "reason"
       ],
       "type": "object"
     },
@@ -8065,66 +7375,6 @@
       ],
       "type": "object"
     },
-    "efficiencyRate": {
-      "properties": {
-        "basis": {
-          "type": "string"
-        },
-        "device_valid_until": {
-          "format": "date-time",
-          "type": "string"
-        },
-        "host": {
-          "type": "string"
-        },
-        "measured_device_gb": {
-          "oneOf": [
-            {
-              "type": "number"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "measured_memory_gb": {
-          "oneOf": [
-            {
-              "type": "number"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "release": {
-          "type": "string"
-        },
-        "reserved_cpu_cores": {
-          "type": "number"
-        },
-        "reserved_device_gb": {
-          "type": "number"
-        },
-        "reserved_memory_gb": {
-          "type": "number"
-        },
-        "valid_until": {
-          "format": "date-time",
-          "type": "string"
-        }
-      },
-      "required": [
-        "reserved_device_gb",
-        "measured_device_gb",
-        "device_valid_until",
-        "reserved_memory_gb",
-        "reserved_cpu_cores",
-        "measured_memory_gb",
-        "valid_until"
-      ],
-      "type": "object"
-    },
     "memoryEstimateEvidence": {
       "properties": {
         "level": {
@@ -8257,10 +7507,6 @@
         "session",
         "sampled_at"
       ],
-      "type": "object"
-    },
-    "retiredField": {
-      "properties": {},
       "type": "object"
     },
     "workerPublicationTimings": {

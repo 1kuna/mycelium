@@ -2,6 +2,7 @@ package myce
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -231,15 +232,16 @@ func TestFileReleaseVerifiedDelivery(t *testing.T) {
 	applyFixtureRelease(t, q, p)
 	collectFixtureBlobs(t, q)
 	// Verify the supported destination receipt/content still exists after release.
-	root, err := os.OpenRoot(q.deliveryRoot)
-	if err != nil {
-		t.Fatal(err)
+	dest := filepath.Join(q.deliveryRoot, "results", j.ID, "1")
+	bytes, err := os.ReadFile(filepath.Join(dest, "out.txt"))
+	if err != nil || string(bytes) != "preserved output" {
+		t.Fatal("verified output lost after release", err)
 	}
-	defer root.Close()
-	ref := r.OutputRefs["out.txt"]
-	receipt := deliveryReceipt{DestinationID: accepted.Delivery.DestinationID, Execution: accepted.Delivery.Execution, Machine: accepted.Machine, Session: accepted.Session, Policy: asyncNAS + "/1", ManifestSHA256: accepted.Delivery.ManifestSHA256, Files: FileManifest{"out.txt": ref}}
-	if err = verifyDeliveryDirectory(root, filepath.Join("results", j.ID, "1"), receipt); err != nil {
-		t.Fatal(err)
+	data, err := os.ReadFile(filepath.Join(dest, deliveryReceiptName))
+	var receipt deliveryReceipt
+	if err != nil || json.Unmarshal(data, &receipt) != nil ||
+		receipt.Execution != r.Execution || receipt.ManifestSHA256 != accepted.Delivery.ManifestSHA256 {
+		t.Fatal("verified receipt lost after release", err)
 	}
 }
 
@@ -514,7 +516,6 @@ func TestFileReleaseReferenceChangeDuringCommit(t *testing.T) {
 				t.Fatal("fixture began with the wrong collection scope", p)
 			}
 			// Hold apply after plan inspection and before the commit lock.
-			drainAdmissionWait(t, q)
 			entered, unblock := make(chan struct{}), make(chan struct{})
 			resume := sync.OnceFunc(func() { close(unblock) })
 			defer resume()

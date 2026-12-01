@@ -23,7 +23,7 @@ func queueOverrideCommand(c ServiceConfig, args []string) string {
 }
 
 func TestInstallQueueExecStartOverride(t *testing.T) {
-	for _, tc := range []string{"no override", "equivalent", "hidden catalog and timing", "direct discovery", "discovery mismatch", "defaults and durations", "explicit default retention", "wrapper saved arguments", "wrapper explicit arguments", "unreset command", "empty reset", "multiple commands", "malformed", "environment expansion", "specifier", "unknown flag", "different binary"} {
+	for _, tc := range []string{"no override", "equivalent", "hidden catalog and timing", "file store capacity conflict", "direct discovery", "discovery mismatch", "defaults and durations", "explicit default retention", "wrapper saved arguments", "wrapper explicit arguments", "unreset command", "empty reset", "multiple commands", "malformed", "environment expansion", "specifier", "unknown flag", "different binary"} {
 		t.Run(tc, func(t *testing.T) {
 			f := newInstallMatrixFixture(t, "linux", "queue", 3)
 			c := f.c
@@ -38,6 +38,9 @@ func TestInstallQueueExecStartOverride(t *testing.T) {
 				c.DeadlineLossTimeout = 20 * time.Second
 				args = append(args, "--production-loss-timeout", "60s", "--deadline-loss-timeout", "60s", "--experiment-loss-timeout", "60s")
 				want = []string{"--deadline-loss-timeout", "--model-config", "--production-loss-timeout"}
+			case "file store capacity conflict":
+				c.FileStoreBytes, c.FileStoreProductionReserve = 12, 6
+				want = []string{"--file-store-bytes", "--file-store-production-reserve"}
 			case "direct discovery", "discovery mismatch":
 				var direct []string
 				for i := 0; i < len(args); i++ {

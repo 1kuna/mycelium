@@ -74,7 +74,7 @@ func assertNativeCheckFinding(t *testing.T, text, checkID string) {
 func TestExtensionFirstDemandQualification(t *testing.T) {
 	t.Run("unreadable registration does not hide a prepared variant", func(t *testing.T) {
 		q, w, e, demand, prepare, _ := qualificationFixture(t)
-		// A previous release could install a resident variant of this extension.
+		// A retired resident registration can remain in the local library.
 		old := Extension{Name: e.Name, Version: "0"}
 		dir := extensionFolder(w.ExtensionRoot, old)
 		if err := os.MkdirAll(dir, 0700); err != nil {
@@ -84,8 +84,8 @@ func TestExtensionFirstDemandQualification(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(dir, "extension.yaml"), []byte(description), 0600); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := LocalExtensions(w.ExtensionRoot); err == nil || !strings.Contains(err.Error(), "job_resident_retired") {
-			t.Fatalf("strict library read did not identify the retired registration: %v", err)
+		if _, err := LocalExtensions(w.ExtensionRoot); err == nil {
+			t.Fatal("strict library read accepted the retired registration")
 		}
 		w.Machine.EnvironmentReports = []EnvironmentReport{{Key: prepare.Key, Attempt: prepare.Launch.Attempt, State: "ready"}}
 		w.Machine.ExtensionReports = LocalExtensionReports(w.ExtensionRoot, "fake", w.extensionFingerprint, &w.Machine)
@@ -657,7 +657,7 @@ func TestExtensionQualificationWithdrawalDuringStartup(t *testing.T) {
 				t.Fatal(err)
 			}
 			if parent.State != "queued" || parent.Attempt != 0 || parent.Spec.SubmissionKey != demand.Spec.SubmissionKey ||
-				parent.Hold == nil || parent.Hold.Kind != "native_qualification" {
+				parent.Hold == nil || parent.Hold.Kind != "unprepared" || parent.DiagnosticCode != "native_qualification" {
 				t.Fatalf("parent lost identity or healthy qualification wait: %s attempt %d, key %s, hold %+v", parent.State, parent.Attempt, parent.Spec.SubmissionKey, parent.Hold)
 			}
 			wantKey := automaticExtensionRetryCheckID(w.Machine.ID, plan.Report, plan.Report.CheckID)
@@ -1008,7 +1008,8 @@ func TestExtensionQualificationProgressesThroughRestartAndBusyHost(t *testing.T)
 		t.Fatal("check on a busy host did not wait in the queue", successor.State, successor.Reason)
 	}
 	// Status names the check that exists and what it waits on, not a promise.
-	if got, err := q.jobSnapshot(demand.ID); err != nil || got.Hold == nil || got.Hold.Kind != "native_qualification" || !strings.Contains(got.Hold.Reason, "native check "+ShortID(successor.ID)) {
+	if got, err := q.jobSnapshot(demand.ID); err != nil || got.Hold == nil || got.Hold.Kind != "unprepared" ||
+		got.DiagnosticCode != "native_qualification" || !strings.Contains(got.Hold.Reason, "native check "+ShortID(successor.ID)) {
 		t.Fatalf("hold does not name the pending check: %v %+v", err, got.Hold)
 	}
 	// The worker restarts; its first check-in has no extension identity yet.
@@ -1028,9 +1029,13 @@ func TestExtensionQualificationProgressesThroughRestartAndBusyHost(t *testing.T)
 	if retried.ID == successor.ID {
 		t.Fatal("cancelled successor was not retried")
 	}
-	// The restart requeued the other job; it ran again and now finishes.
-	if err := q.Complete(result(job(t, q, busy.ID), true)); err != nil {
-		t.Fatal(err)
+	// A restarted worker may have picked the other job again. Complete only
+	// an actual new attempt. The loop below handles still-queued work.
+	if current := job(t, q, busy.ID); current.State == "running" {
+		if current.Session != w.Machine.Session || current.Attempt <= busy.Attempt {
+			t.Fatal("restart did not replace the busy attempt", current.State, current.Attempt)
+		}
+		finish(t, q, current, true)
 	}
 	// Bounded: other queued work may take the freed card first and finish.
 	for range 6 {

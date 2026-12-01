@@ -20,6 +20,8 @@ import (
 	"time"
 
 	"gopkg.in/yaml.v3"
+
+	"mycelium/internal/planner"
 )
 
 var errEnvironmentInputTooLarge = errors.New("environment input exceeds 1 MiB")
@@ -550,90 +552,112 @@ func (q *Queue) preparationAvailable(m *Machine, deviceExclusive bool) bool {
 	return cpuAllocationFits(m, 1)
 }
 
-func (q *Queue) checkinEnvironmentPlan(m *Machine) []EnvironmentRecipe {
-	if !q.sharedFilesReady() {
-		return nil
-	}
-	for _, target := range q.machineTargets(m) {
-		if plan := q.environmentPlan(target); len(plan) > 0 {
-			return plan
-		}
-	}
-	return nil
+type environmentOffer struct {
+	target       *Machine
+	demand       *Job
+	recipe       EnvironmentRecipe
+	exclusiveCPU bool
 }
 
-func (q *Queue) environmentPlan(m *Machine) []EnvironmentRecipe {
-	defer q.bodyPhaseFinish("environment_plan", q.bodyPhaseStart())
-	if q.s.HostMaintenance[hostID(m)].SharedHost != nil {
-		return q.sharedHostEnvironmentPlan(m)
-	}
-	if !q.preparationAvailable(m, false) {
+func (q *Queue) issueEnvironmentOffer(offer environmentOffer) []EnvironmentRecipe {
+	r := offer.recipe
+	if r.Key == "" {
 		return nil
 	}
-	// The worker runs one build across all its targets. Keep offering only
-	// its exact started attempt until the worker reports release. A sibling
-	// target must not overwrite the worker's report for the same cache key.
+	if r.Launch == nil {
+		m := offer.target
+		l := q.issuePreparationFor(m, "environment", r.Key, offer.demand)
+		if offer.exclusiveCPU {
+			l.CPUCores, l.PreparationMemoryGB = m.EffectiveCPUCores, m.FreeHostMemoryGB
+			q.s.PreparationPlans[l.Attempt] = l
+		}
+		r.Launch = &l
+	}
+	return []EnvironmentRecipe{r}
+}
+
+func (q *Queue) checkinEnvironmentOffer(m *Machine) environmentOffer {
+	if q.sharedFilesReady() {
+		for _, target := range q.machineTargets(m) {
+			if offer := q.environmentRoute(target); offer.recipe.Key != "" {
+				return offer
+			}
+		}
+	}
+	return environmentOffer{}
+}
+
+func (q *Queue) environmentRoute(m *Machine) environmentOffer {
+	defer q.bodyPhaseFinish("environment_plan", q.bodyPhaseStart())
+	if q.s.HostMaintenance[hostID(m)].SharedHost != nil {
+		return q.sharedHostEnvironmentRoute(m)
+	}
+	if !q.preparationAvailable(m, false) {
+		return environmentOffer{}
+	}
+	// A worker has one build turn. Redeliver its exact attempt until release.
 	for _, l := range q.s.PreparationPlans {
 		if l.Kind != "environment" || l.Machine != m.ID || l.Session != m.Session || !l.Started {
 			continue
 		}
 		if l.Device != targetDevice(m) {
-			return nil
+			return environmentOffer{}
 		}
-		return q.startedEnvironmentPlan(m, l)
+		return q.startedEnvironmentRoute(m, l)
 	}
-	if !q.environmentPreparationAvailable(m) {
-		// Device work holds this target; a plain build can still go ahead.
-		return q.aheadPreparationPlan(m)
-	}
-	scan := q.placementScan()
-	j := q.candidate(m, nil, scan)
-	if j != nil && j.Spec.extensionJob() && !environmentReady(j, m) {
-		if e := qualifiedExtension(j, m); e != nil {
-			return q.extensionPreparationOffer(*e, m, j)
-		}
-	}
-	if j == nil || environmentReady(j, m) {
-		if plans := q.extensionPreparationPlan(m); len(plans) > 0 {
-			return plans
-		}
-		return q.aheadPreparationPlan(m)
-	}
-	for _, other := range q.plannerMachines() {
-		if sameTarget(other, m) || !q.environmentPreparationAvailable(other) || !q.workerIdle(other, j) || !q.placementAllowed(j, other) || !q.fits(j, other, other.FreeMemoryGB) {
-			continue
-		}
-		// workerIdle permits a shared started build. Preserve a strict
-		// preference for it, but never defer on an identity tie to a busy peer.
-		if winner := q.candidate(other, nil, scan); winner != nil && winner.ID == j.ID && q.placementBetterWithTie(j, other, m, !q.preparationActive(other), scan) {
-			return nil
+	deviceAvailable := q.environmentPreparationAvailable(m)
+	if deviceAvailable {
+		scan := q.placementScan()
+		if j := q.plannerTurn(m, scan, nil); j != nil && !environmentReady(j, m) {
+			if !j.Spec.extensionJob() {
+				for _, other := range q.plannerMachines() {
+					if sameTarget(other, m) || !q.environmentPreparationAvailable(other) || !q.workerIdle(other, j) ||
+						!q.placementAllowed(j, other) || !q.fits(j, other, other.FreeMemoryGB) {
+						continue
+					}
+					if winner := q.plannerTurn(other, scan, nil); winner != nil && winner.ID == j.ID &&
+						q.placementBetterWithTie(j, other, m, !q.preparationActive(other), scan) {
+						return environmentOffer{}
+					}
+				}
+			}
+			return q.jobEnvironmentRoute(j, m)
 		}
 	}
-	r := j.EnvironmentRecipes[m.GPU]
-	if j.CommandDiscovery != nil {
-		r = commandPreparationRecipe(j, m)
-	}
-	l := q.issuePreparation(m, "environment", r.Key)
-	r.Launch = &l
-	return []EnvironmentRecipe{r}
+	return q.backgroundEnvironmentRoute(m, deviceAvailable)
 }
 
-func (q *Queue) startedEnvironmentPlan(m *Machine, l HostLaunch) []EnvironmentRecipe {
+func (q *Queue) jobEnvironmentRoute(j *Job, m *Machine) environmentOffer {
+	r := j.EnvironmentRecipes[m.GPU]
+	if j.Spec.extensionJob() {
+		if e := qualifiedExtension(j, m); e != nil {
+			r = q.extensionPreparationRecipe(*e, m)
+		} else {
+			return environmentOffer{}
+		}
+	} else if j.CommandDiscovery != nil {
+		r = commandPreparationRecipe(j, m)
+	}
+	return environmentOffer{target: m, demand: j, recipe: r}
+}
+
+func (q *Queue) startedEnvironmentRoute(m *Machine, l HostLaunch) environmentOffer {
 	j := q.s.Jobs[l.Demand]
 	if j == nil || j.State != "queued" || cancelled(j) || j.Pause != nil {
-		return nil // Withdraw the offer; exact worker release settles custody.
+		return environmentOffer{} // Withdraw the offer; exact worker release settles custody.
 	}
+	r := j.EnvironmentRecipes[m.GPU]
 	for _, e := range j.Extensions {
 		if extensionPreparationKey(e, m) != l.Key {
 			continue
 		}
 		if !q.environmentPreparationAvailable(m) {
-			return nil
+			return environmentOffer{}
 		}
-		return q.extensionPreparationOffer(e, m, j)
+		r = q.extensionPreparationRecipe(e, m)
+		break
 	}
-	r := j.EnvironmentRecipes[m.GPU]
-	if j.CommandDiscovery != nil {
+	if j.CommandDiscovery != nil && r.Key != l.Key {
 		for _, recipe := range commandEnvironmentRecipes(j, m) {
 			if recipe.Key == l.Key {
 				r = recipe
@@ -642,40 +666,35 @@ func (q *Queue) startedEnvironmentPlan(m *Machine, l HostLaunch) []EnvironmentRe
 		}
 	}
 	if r.Key != l.Key {
-		return nil
+		return environmentOffer{}
 	}
 	r.Launch = &l
-	return []EnvironmentRecipe{r}
+	return environmentOffer{target: m, demand: j, recipe: r}
 }
 
-// Builds the environment of queued work that could use this host once it has
-// room. Preparation used to be offered only for the job that would be admitted
-// right now, so on a host whose memory was charged to other work nothing was
-// ever built there, and the job could never become admissible there either:
-// CUDA-only work waited on "no builder has started" and any-accelerator pieces
-// ran on Metal while both Linux GPUs sat idle (#1486). Momentary capacity and
-// production holds do not apply to the build; launch authorization still
-// checks the job's production and reservation holds and the build's core.
-// Extension setup keeps its device exclusion; locked command discovery uses
-// the same background builder and target-specific recipe identities.
-func (q *Queue) aheadPreparationPlan(m *Machine) []EnvironmentRecipe {
-	var best *Job
+// Preparation can use an idle build core while execution memory is occupied.
+// Accelerator setup needs the full device turn. Project its competing demands
+// together with ordinary builds, then issue only the planner's selection.
+func (q *Queue) backgroundEnvironmentRoute(m *Machine, deviceAvailable bool) environmentOffer {
+	var setup, builds []planner.Job
+	offers := make(map[string]environmentOffer)
 	for _, j := range q.liveJobs() {
-		if !q.buildsAhead(j, m) || best != nil && !q.before(j, best, m) {
-			continue
+		if deviceAvailable {
+			if r := q.pendingExtensionPreparation(j, m); r.Key != "" {
+				offers[j.ID] = environmentOffer{target: m, demand: j, recipe: r}
+				setup = append(setup, q.plannerOrder(j))
+				continue
+			}
 		}
-		best = j
+		if q.buildsAhead(j, m) {
+			builds = append(builds, q.plannerOrder(j))
+			offers[j.ID] = q.jobEnvironmentRoute(j, m)
+		}
 	}
-	if best == nil {
-		return nil
+	if len(setup) != 0 {
+		builds = setup
 	}
-	r := best.EnvironmentRecipes[m.GPU]
-	if best.CommandDiscovery != nil {
-		r = commandPreparationRecipe(best, m)
-	}
-	l := q.issuePreparationFor(m, "environment", r.Key, best)
-	r.Launch = &l
-	return []EnvironmentRecipe{r}
+	return offers[planner.Place(planner.Snapshot{Demands: builds}, q.clock).Turn]
 }
 
 func (q *Queue) buildsAhead(j *Job, m *Machine) bool {
@@ -863,15 +882,15 @@ func (c *EnvironmentCache) retire(path string) (string, error) {
 
 // tryLock skips live attempts/preparations without waiting for them to finish.
 func (c *EnvironmentCache) tryLock(key string) (*os.File, error) {
-	return c.tryLockFile(key, os.O_CREATE|os.O_RDWR)
+	return c.tryLockFile(key, os.O_CREATE|os.O_RDWR, syscall.LOCK_EX)
 }
 
-func (c *EnvironmentCache) tryLockFile(key string, flags int) (*os.File, error) {
+func (c *EnvironmentCache) tryLockFile(key string, flags, kind int) (*os.File, error) {
 	f, err := os.OpenFile(filepath.Join(c.Root, "locks", key), flags, 0600)
 	if err != nil {
 		return nil, err
 	}
-	if err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+	if err = syscall.Flock(int(f.Fd()), kind|syscall.LOCK_NB); err != nil {
 		f.Close()
 		if err == syscall.EWOULDBLOCK || err == syscall.EAGAIN {
 			return nil, nil

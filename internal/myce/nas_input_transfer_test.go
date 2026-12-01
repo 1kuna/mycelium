@@ -343,17 +343,8 @@ func TestNASInputArchiveResetCannotDoubleCreditConcurrentAdmission(t *testing.T)
 			t.Fatal(err)
 		}
 	}
-	populate, resume, reset, rebuild, populated, finish := make(chan struct{}), make(chan struct{}), make(chan struct{}), make(chan struct{}), make(chan struct{}), make(chan struct{})
-	var entered atomic.Bool
-	cache.beforeStage = func(context.Context) { entered.Store(true); close(populate); <-resume }
-	cache.afterArchiveReset = func() {
-		// On the old path reset happened after population began, while a
-		// peer could already be between reservation and disk measurements.
-		if entered.Load() {
-			close(reset)
-			<-rebuild
-		}
-	}
+	populate, resume, populated, finish := make(chan struct{}), make(chan struct{}), make(chan struct{}), make(chan struct{})
+	cache.beforeStage = func(context.Context) { close(populate); <-resume }
 	cache.beforePublish = func() { close(populated); <-finish }
 	ownerDone := make(chan error, 1)
 	go func() {
@@ -368,6 +359,12 @@ func TestNASInputArchiveResetCannotDoubleCreditConcurrentAdmission(t *testing.T)
 	case err := <-ownerDone:
 		t.Fatal("archive owner did not start population", err)
 	}
+	if _, err := os.Lstat(filepath.Join(stage, "data")); !errors.Is(err, os.ErrNotExist) {
+		close(resume)
+		close(finish)
+		<-ownerDone
+		t.Fatalf("archive data held a reservation before its reset: %v", err)
+	}
 	measured, measureDisk := make(chan struct{}), make(chan struct{})
 	peer := &SharedInputCache{cache: EnvironmentCache{Root: root, Limit: 1 << 20, Clock: clock},
 		beforeAdmissionMeasure: func() { close(measured); <-measureDisk },
@@ -381,30 +378,20 @@ func TestNASInputArchiveResetCannotDoubleCreditConcurrentAdmission(t *testing.T)
 	}
 	peerDone := make(chan error, 1)
 	go func() {
-		gate, err := peer.cache.lock(context.Background(), "admission", syscall.LOCK_EX)
-		if err == nil {
-			err = peer.admit(context.Background(), identityHash("competing-input"), expansion/2)
-			unlockEnvironment(gate)
-		}
-		peerDone <- err
+		peerDone <- peer.admit(context.Background(), identityHash("competing-input"), expansion/2)
 	}()
 	select { // Peer freezes remaining-byte reservations before reading disk.
 	case <-measured:
 	case err := <-peerDone:
 		close(resume)
-		close(rebuild)
 		close(finish)
 		<-ownerDone
 		t.Fatal("peer did not measure admission", err)
 	}
 	close(resume)
-	select {
-	case <-reset: // Old code freed the counted tree while peer owns admission.
-	case <-populated: // Fixed code had reset before publishing its reservation.
-	}
+	<-populated
 	close(measureDisk)
 	peerErr := <-peerDone
-	close(rebuild)
 	close(finish)
 	if err := <-ownerDone; err != nil {
 		t.Fatal("archive owner failed", err)
