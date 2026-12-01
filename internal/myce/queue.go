@@ -2643,9 +2643,11 @@ func (q *Queue) projectSnapshot(forStatus bool, budgets ...*requestBudgets) Snap
 	out.Holds = append(out.Holds, operatorHolds(out.Reservations, out.ComponentExclusions, out.DeviceMaintenance)...)
 	sortHolds(out.Holds)
 	out.PriorityPolicy = q.priorityPolicyRecord()
-	order, reasons, holds := map[string]int{}, map[string]string{}, map[string]*Hold{}
-	if !compact {
-		order, reasons, holds = q.queueProjection()
+	var placements map[string]queuePlacement
+	// Full history renders its rows separately. Its metadata has no job
+	// rows and needs no second plan.
+	if !compact && (q.observationSelection == nil || len(q.observationSelection.ids) != 0) {
+		placements = q.queueProjection()
 	}
 	projectionSample := startStatusProjection(budgets)
 	finishJobWork := projectionSample.measure()
@@ -2664,9 +2666,7 @@ func (q *Queue) projectSnapshot(forStatus bool, budgets ...*requestBudgets) Snap
 			}
 			out.Jobs = append(out.Jobs, q.projectCompactJob(stored))
 		} else {
-			j := q.projectJob(stored, order[stored.ID], reasons[stored.ID], forStatus)
-			j.wait = holds[stored.ID]
-			out.Jobs = append(out.Jobs, j)
+			out.Jobs = append(out.Jobs, q.projectJob(stored, placements[stored.ID], forStatus))
 		}
 	}
 	for _, c := range q.calls {
@@ -2680,7 +2680,7 @@ func (q *Queue) projectSnapshot(forStatus bool, budgets ...*requestBudgets) Snap
 			q.projectRuntime(&copy)
 			out.Jobs = append(out.Jobs, &copy)
 		} else {
-			out.Jobs = append(out.Jobs, q.projectCall(c, order[c.ID], holds[c.ID]))
+			out.Jobs = append(out.Jobs, q.projectCall(c, placements[c.ID].hold))
 		}
 	}
 	finishJobWork()
@@ -2691,7 +2691,7 @@ func (q *Queue) projectSnapshot(forStatus bool, budgets ...*requestBudgets) Snap
 	finishJobWork = projectionSample.measure()
 	for _, j := range out.Jobs {
 		if !compact {
-			q.projectJobDiagnostics(j, forStatus, false)
+			q.projectJobDiagnostics(j, placements[j.ID].hold, forStatus, false)
 		}
 	}
 	finishJobWork()
@@ -2701,9 +2701,8 @@ func (q *Queue) projectSnapshot(forStatus bool, budgets ...*requestBudgets) Snap
 	return out
 }
 
-func (q *Queue) projectCall(c *ModelCall, order int, wait *Hold) *Job {
+func (q *Queue) projectCall(c *ModelCall, wait *Hold) *Job {
 	call := q.callView(c)
-	call.QueueOrder = order
 	switch {
 	case c.Error != "":
 		call.State, call.Reason = "failed", c.Error
@@ -2713,7 +2712,7 @@ func (q *Queue) projectCall(c *ModelCall, order int, wait *Hold) *Job {
 		if wait == nil {
 			wait = q.callWait(c)
 		}
-		call.Reason, call.wait = holdReason(wait), wait
+		call.Reason = holdReason(wait)
 	}
 	call.Spec.Class = jobClass(call.Spec)
 	call.PriorityPolicy = q.priorityMatch(call.Spec)

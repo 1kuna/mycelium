@@ -440,7 +440,7 @@ func (q *Queue) waitHold(j *Job, _ ...*placementScan) *Hold {
 	if c := q.calls[j.ID]; c != nil {
 		return q.callWait(c)
 	}
-	if h := q.jobHold(j, false); h != nil {
+	if h := q.jobHold(j); h != nil {
 		return h
 	}
 	return plannerHold(planner.Reason{Kind: planner.StartingSoon})

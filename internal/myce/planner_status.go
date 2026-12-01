@@ -6,38 +6,48 @@ import (
 	"mycelium/internal/planner"
 )
 
-func (q *Queue) queueProjection() (map[string]int, map[string]string, map[string]*Hold) {
-	order, reasons, holds := map[string]int{}, map[string]string{}, map[string]*Hold{}
+// plannedWait explains an offer using the same vocabulary as the plan's waits.
+func plannedWait(start planner.Start, offers map[plannerRoute]plannerOffer) planner.Reason {
+	kind := planner.StartingSoon
+	if offers[plannerRoute{start.Job, start.Machine, start.Variant}].prepare {
+		kind = planner.Preparing
+	}
+	return planner.Reason{Kind: kind, Machine: start.Machine}
+}
+
+type queuePlacement struct {
+	order int
+	hold  *Hold
+}
+
+func (q *Queue) queueProjection() map[string]queuePlacement {
+	rows := make(map[string]queuePlacement)
 	offers := make(map[plannerRoute]plannerOffer)
 	snapshot, _ := q.buildPlacement(q.plannerReports(), offers)
 	plan := planner.Place(snapshot, q.clock)
+	order := 0
 	for _, start := range plan.Starts {
-		if offers[plannerRoute{start.Job, start.Machine, start.Variant}].prepare {
-			holds[start.Job] = plannerHold(planner.Reason{Kind: planner.Preparing, Machine: start.Machine})
-			continue
+		reason := plannedWait(start, offers)
+		var position int
+		if reason.Kind == planner.StartingSoon {
+			order++
+			position = order
 		}
-		order[start.Job] = len(order) + 1
-		holds[start.Job] = plannerHold(planner.Reason{Kind: planner.StartingSoon, Machine: start.Machine})
+		rows[start.Job] = queuePlacement{order: position, hold: plannerHold(reason)}
 	}
 	for id, reason := range plan.Waiting {
-		holds[id] = plannerHold(reason)
+		rows[id] = queuePlacement{hold: plannerHold(reason)}
 	}
 	for id, c := range q.calls {
 		if c.Machine == "" && c.Error == "" {
-			holds[id] = q.callWait(c)
+			rows[id] = queuePlacement{hold: q.callWait(c)}
 		}
 	}
-	for id, hold := range holds {
-		if hold != nil {
-			reasons[id] = holdReason(hold)
-		}
-	}
-	return order, reasons, holds
+	return rows
 }
 
-// Resolve supplies one prospective job. A status row normally receives the
-// reason from the full plan, with the same renderer for both paths.
-func (q *Queue) jobHold(j *Job, _ bool, _ ...*placementScan) *Hold {
+// Resolve and individual receipts explain one prospective job without fleet ordering.
+func (q *Queue) jobHold(j *Job) *Hold {
 	if j.State != "queued" {
 		return nil
 	}
@@ -48,12 +58,7 @@ func (q *Queue) jobHold(j *Job, _ bool, _ ...*placementScan) *Hold {
 		return plannerHold(r)
 	}
 	if len(plan.Starts) > 0 {
-		start := plan.Starts[0]
-		kind := planner.StartingSoon
-		if offers[plannerRoute{start.Job, start.Machine, start.Variant}].prepare {
-			kind = planner.Preparing
-		}
-		return plannerHold(planner.Reason{Kind: kind, Machine: start.Machine})
+		return plannerHold(plannedWait(plan.Starts[0], offers))
 	}
 	return plannerHold(planner.Reason{Kind: planner.CannotRun})
 }
@@ -151,6 +156,9 @@ func plannerHold(r planner.Reason) *Hold {
 }
 
 func holdReason(h *Hold) string {
+	if h == nil {
+		return ""
+	}
 	if h.Detail != "" {
 		return h.Reason + ": " + h.Detail
 	}

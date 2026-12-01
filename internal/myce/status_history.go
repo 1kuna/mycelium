@@ -30,7 +30,7 @@ func (q *Queue) serveStatusHistory(w http.ResponseWriter, r *http.Request, optio
 	}
 	v.initStatusPlanning()
 	selection := v.observationSelection
-	order, reasons, holds := v.queueProjection()
+	placements := v.queueProjection()
 	type row struct {
 		job                     *Job
 		call                    *ModelCall
@@ -60,7 +60,7 @@ func (q *Queue) serveStatusHistory(w http.ResponseWriter, r *http.Request, optio
 		} else if state == "queued" {
 			active = 1
 		}
-		rows = append(rows, row{j, c, v.priorityMatch(j.Spec).Index, active, order[j.ID]})
+		rows = append(rows, row{j, c, v.priorityMatch(j.Spec).Index, active, placements[j.ID].order})
 	}
 	for _, j := range v.s.Jobs {
 		add(j, nil)
@@ -155,7 +155,7 @@ func (q *Queue) serveStatusHistory(w http.ResponseWriter, r *http.Request, optio
 		if original := selection.custody.s.Jobs[job.ID]; row.call == nil && original != nil {
 			selection.custody.projectCancellation(&job, original)
 		}
-		j := v.projectStatusJob(&job, row.call, row.order, reasons[job.ID], holds[job.ID], false)
+		j := v.projectStatusJob(&job, row.call, placements[job.ID], false)
 		encoded, encodeErr := json.Marshal(j)
 		if encodeErr != nil {
 			panic(http.ErrAbortHandler)

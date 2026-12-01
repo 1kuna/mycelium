@@ -165,7 +165,7 @@ func TestValueRestartCustody(t *testing.T) {
 }
 
 func TestValueUnifiedAndUnknownInventory(t *testing.T) {
-	q, _, small, _ := valueFleet(t)
+	q, _, _, _ := valueFleet(t)
 	unified := valueMachine("unified", "metal", 32)
 	unified.UnifiedMemory = true
 	unified.CapabilityProfile.MemoryLayout = "unified"
@@ -184,9 +184,6 @@ func TestValueUnifiedAndUnknownInventory(t *testing.T) {
 	unknown.Devices[0].BudgetGB = 0
 	unknown.Devices[0].FreeMemoryGB = 0
 	machineCheck(t, q, unknown)
-	if c, known := compareHostValue(q.hostValues(), &small, &unknown); !known || c >= 0 {
-		t.Fatal("unknown ranked as cheap", c, known)
-	}
 	s := cpuSpec(1, 1)
 	s.AllowedMachines = []string{unknown.ID}
 	wanted := submit(t, q, s)

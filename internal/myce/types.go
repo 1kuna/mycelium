@@ -517,7 +517,6 @@ type Job struct {
 	gpuSharingRun *gpuSharingRun
 	// Set only on status and job-reply copies: the scheduler's wait for this
 	// queued job, as the projection computed it, so status never recomputes it.
-	wait *Hold
 
 	NativeIsolationRefusals map[string]NativeIsolationRefusal `json:"native_isolation_refusals,omitempty"`
 
