@@ -170,12 +170,6 @@ func TestCatalogTransitionDev(t *testing.T) {
 				t.Fatalf("unexpected manager command: %s %v", name, args)
 			}
 			text := strings.Join(args, " ")
-			if strings.Contains(text, "myce-host-reconcile.") {
-				if args[1] == "is-active" {
-					return nil, installTestExit(4)
-				}
-				return nil, nil
-			}
 			switch {
 			case strings.Contains(text, "MainPID"):
 				return []byte(fmt.Sprintf("ActiveState=active\nSubState=running\nMainPID=%d\nNRestarts=0\nResult=success\n", w.machine.Fleet.PID)), nil

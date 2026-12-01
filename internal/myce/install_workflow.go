@@ -335,14 +335,6 @@ func RunSetup(signals context.Context, options SetupOptions, probe MachineProbe,
 			fmt.Fprintln(out, "Joining authority: preserve saved EnvironmentFile credential reference (no authority migration).")
 		}
 	}
-	unitPlan, unitErr := InstallUnitPlan(ctx, c, probe.Command)
-	if unitPlan != "" {
-		fmt.Fprintln(out, "Intended generated-unit changes (effective manager properties and unit definitions):\n"+unitPlan)
-	}
-	if unitErr != nil {
-		fmt.Fprintln(out, "Install refusal:", unitErr)
-		return unitErr
-	}
 	fileCacheDescription := "automatic from disk headroom at worker startup"
 	if c.FileCacheBytes > 0 {
 		fileCacheDescription = fmt.Sprintf("%d bytes each", c.FileCacheBytes)

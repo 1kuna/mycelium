@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -455,9 +456,6 @@ func prepareInstall(ctx context.Context, c ServiceConfig, executable, token stri
 			return installPreparation{}, err
 		}
 	}
-	if _, err := InstallUnitPlan(ctx, c, command); err != nil {
-		return installPreparation{}, err
-	}
 	c.Version = 1
 	existing := false
 	var installed ServiceConfig
@@ -571,7 +569,7 @@ func prepareInstall(ctx context.Context, c ServiceConfig, executable, token stri
 	}
 	// Preview effective overrides before publication and check again after reload.
 	if c.Detection.OS == "linux" {
-		if err := validateInstallDropIns(ctx, c, command, tx.retired...); err != nil {
+		if err := validateInstallDropIns(ctx, c, command); err != nil {
 			return installPreparation{}, err
 		}
 	}
@@ -737,9 +735,6 @@ func installWithFiles(ctx context.Context, c ServiceConfig, executable, token st
 		return err
 	}
 	if c.Detection.OS == "linux" {
-		if err = tx.retireObsolete(ctx); err != nil {
-			return err
-		}
 		if _, err = command(ctx, "systemctl", "--user", "daemon-reload"); err != nil {
 			return err
 		}
@@ -913,29 +908,12 @@ type DoctorProbe struct {
 
 func LocalDoctorProbeWithMachine(token string, machine MachineProbe) DoctorProbe {
 	return DoctorProbe{Machine: machine, NAS: func(ctx context.Context, path string) error {
-		if machine.Command == nil {
-			return errors.New("command probe missing")
-		}
-		b, e := machine.Command(ctx, "mount")
+		roots, e := MountedNASRoots(ctx, machine.OS, machine.Command)
 		if e != nil {
 			return e
 		}
-		mounted := false
-		for _, line := range strings.Split(string(b), "\n") {
-			_, rest, ok := strings.Cut(line, " on ")
-			if !ok {
-				continue
-			}
-			mount, _, ok := strings.Cut(rest, " type ")
-			if !ok {
-				mount, _, ok = strings.Cut(rest, " (")
-			}
-			if ok && (path == mount || strings.HasPrefix(path, mount+string(filepath.Separator))) && (strings.Contains(line, "nfs") || strings.Contains(line, "smbfs") || strings.Contains(line, "cifs")) {
-				mounted = true
-			}
-		}
-		if !mounted {
-			return errors.New("NAS path is not on a visible NFS/SMB mount")
+		if !slices.ContainsFunc(roots, func(root string) bool { return withinNAS(root, path) }) {
+			return errors.New("NAS path is not on a visible network mount")
 		}
 		f, e := os.CreateTemp(path, ".myce-doctor-")
 		if e != nil {

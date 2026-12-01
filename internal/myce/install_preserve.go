@@ -10,7 +10,6 @@ import (
 	"log"
 	"os"
 	"path/filepath"
-	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -33,7 +32,7 @@ func ValidateInstallIdentity(old, next ServiceConfig) error {
 	return nil
 }
 
-func validateInstallDropIns(ctx context.Context, c ServiceConfig, command func(context.Context, string, ...string) ([]byte, error), retired ...string) error {
+func validateInstallDropIns(ctx context.Context, c ServiceConfig, command func(context.Context, string, ...string) ([]byte, error)) error {
 	starts := []string{""} // The base unit's command remains until an empty reset.
 	overridden := false
 	for _, unit := range []string{filepath.Base(c.Service)} {
@@ -42,9 +41,6 @@ func validateInstallDropIns(ctx context.Context, c ServiceConfig, command func(c
 			return errors.New("cannot inspect effective service drop-ins")
 		}
 		for _, path := range strings.Fields(string(b)) {
-			if slices.Contains(retired, path) {
-				continue
-			}
 			if !filepath.IsAbs(path) || strings.Contains(path, "\\") {
 				return errors.New("cannot inspect effective service drop-ins")
 			}
@@ -419,7 +415,6 @@ type installTransaction struct {
 	published []installedFile
 	originals map[string]installedFile
 	manager   installManager
-	retired   []string
 	units     []installUnit
 }
 
