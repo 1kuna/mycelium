@@ -438,7 +438,7 @@ func (q *Queue) detectHealth() {
 		}
 	}
 	q.detectIncidentHealth()
-	q.detectRemainingHealth()
+	q.detectAttemptEndingHealth()
 }
 func (q *Queue) alertAttemptLoss(j *Job, outcome AttemptOutcome) {
 	if j.Spec.Priority != "production" || ignoredAttemptHealth(j, outcome) {

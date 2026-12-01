@@ -136,7 +136,6 @@ func (q *Queue) detectRemainingHealth() {
 		intentional := m.Leaving || mode == "disabled" || mode == "drained" || mode == "draining"
 		observe("reports/"+m.ID+"/tool_inventory_report_missing", !intentional && toolNeeded[m.ID] && m.toolInventory == nil && m.ToolInventory == nil, HealthAlert{Kind: "worker_reports_missing", Host: hostID(m), Reason: "tool_inventory_report_missing"})
 	}
-	q.detectAttemptEndingHealth()
 	if u := q.s.FleetUpgrade; u != nil {
 		for _, h := range u.Hosts {
 			// A helper's code is allow-listed; otherwise the queue chose the reason.

@@ -26,12 +26,18 @@ func TestRecipeAlertClosesWhenQueuedDemandEnds(t *testing.T) {
 	job := submit(t, q, s)
 	worker.EnvironmentReports = []EnvironmentReport{{Key: "recipe", State: "failed", FailureKind: "deterministic", Error: "private diagnostic"}}
 	check(t, q, worker, nil)
+	requireIncident(t, q, kind, condition, 0, false)
+	if err := q.Tick(); err != nil {
+		t.Fatal(err)
+	}
 	requireIncident(t, q, kind, condition, 1, true)
 	if err := q.Cancel(job.ID); err != nil {
 		t.Fatal(err)
 	}
 	clock.Advance(time.Second)
-	check(t, q, worker, nil)
+	if err := q.Tick(); err != nil {
+		t.Fatal(err)
+	}
 	requireIncident(t, q, kind, condition, 1, false)
 	state, err := q.cachedCompactStatusJSON(t.Context())
 	if err != nil {
@@ -46,6 +52,9 @@ func TestRecipeAlertClosesWhenQueuedDemandEnds(t *testing.T) {
 		t.Fatalf("lost retained scheduler exclusion: %+v", got)
 	}
 	submit(t, q, s)
+	if err := q.Tick(); err != nil {
+		t.Fatal(err)
+	}
 	requireIncident(t, q, kind, condition, 2, true)
 }
 
