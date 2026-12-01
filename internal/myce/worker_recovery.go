@@ -86,6 +86,8 @@ type workerState struct {
 	Log             string                 `json:"log,omitempty"`
 }
 type workerStore struct {
+	priorBootRelease bool // Proven during startup before starting the attempt actor.
+
 	launch                  *launchRecorder
 	staging                 *stagingRecorder
 	stagingKey              attemptKey

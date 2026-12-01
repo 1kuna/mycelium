@@ -1109,7 +1109,7 @@ func (w Worker) runAttempts(stop context.Context, stopLocally context.CancelFunc
 		if err != nil {
 			return err
 		}
-		if p != nil && p.custodian != nil {
+		if p != nil && p.custodian != nil && !s.priorBootRelease {
 			delete(recovered, jobKey(*s.state.Job))
 		}
 		spawn(s, p)
@@ -1187,7 +1187,11 @@ func (w Worker) runAttempts(stop context.Context, stopLocally context.CancelFunc
 				sample := *report.CurrentHostMemory
 				report.CurrentHostMemory = &sample
 			}
-			reports = append(reports, report)
+			// An execution proved lost in a reboot must never be offered
+			// back to the queue as a recoverable running copy.
+			if !a.store.priorBootRelease {
+				reports = append(reports, report)
+			}
 			diagnostics.CheckpointUnavailable = diagnostics.CheckpointUnavailable || status.CheckpointUnavailable
 			diagnostics.FileTransferError = preferTransferError(diagnostics.FileTransferError, status.FileTransferError)
 			diagnostics.ResultPublications = append(diagnostics.ResultPublications, status.ResultPublications...)
@@ -1221,7 +1225,7 @@ func (w Worker) runAttempts(stop context.Context, stopLocally context.CancelFunc
 		}
 		recovering = false
 		for key := range recovered {
-			if a := actors[key]; a != nil && !a.admissionReleased.Load() {
+			if a := actors[key]; a != nil && (a.store.priorBootRelease || !a.admissionReleased.Load()) {
 				recovering = true
 			}
 		}
