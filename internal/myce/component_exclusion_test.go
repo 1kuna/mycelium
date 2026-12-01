@@ -211,6 +211,12 @@ func TestComponentExclusionSelectors(t *testing.T) {
 			}
 			changeExclusion(t, q, p.Selector, "remove")
 			r := assignedJob(machineCheck(t, q, m))
+			if tc.cpuBlocked && r != nil && r.ID == cj.ID {
+				// Clearing a whole-host exclusion restores the queued CPU
+				// job as well. The order of those dispatches is independent.
+				finish(t, q, r, true)
+				r = assignedJob(machineCheck(t, q, m))
+			}
 			if r == nil || !slices.ContainsFunc(blockedJobs, func(j *Job) bool { return j.ID == r.ID }) {
 				t.Fatal("removal failed to restore capacity", r)
 			}

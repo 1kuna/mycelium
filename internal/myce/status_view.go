@@ -409,12 +409,16 @@ func (q *Queue) statusWaitingReason(j *Job) string {
 		j.Hold = q.jobHold(j, false)
 	}
 	if j.Hold != nil {
-		if q.startCapacityPaused(j) {
+		if q.startCapacityPaused(j) || q.startupPending(j) {
 			hold := *j.Hold
 			if hold.Detail != "" {
-				hold.Detail += ". "
+				hold.Detail += "; "
 			}
-			hold.Detail += pausedStartBudget(j)
+			if q.startCapacityPaused(j) {
+				hold.Detail += pausedStartBudget(j)
+			} else {
+				hold.Detail += fmt.Sprintf("%.0fs left to start", max(0, j.Spec.StartBy.Sub(q.clock.Now()).Seconds()))
+			}
 			j.Hold = &hold
 		}
 		return holdReason(j.Hold)
@@ -546,11 +550,8 @@ func (q *Queue) projectJobDiagnostics(j *Job, forStatus, jobReply bool) {
 	projectCommandStarted(j)
 	q.projectEfficiency(j)
 	j.YieldPlan = q.yieldProjection(j)
-	// The code is the scheduler's wait kind, never a reading of its text.
-	if j.State == "queued" && j.wait != nil {
-		if code := j.wait.code; code != "" {
-			j.DiagnosticCode = code
-		}
+	if j.State == "queued" && j.wait != nil && j.wait.code != "" {
+		j.DiagnosticCode = j.wait.code
 	}
 	if j.State != "queued" && j.ExecutionCause != nil && j.ExecutionCause.Class == cpuIsolationUnavailable {
 		j.DiagnosticCode = cpuIsolationUnavailable
@@ -560,6 +561,9 @@ func (q *Queue) projectJobDiagnostics(j *Job, forStatus, jobReply bool) {
 		q.projectVariantEligibility(j)
 		if j.State == "queued" {
 			j.Reason = q.statusWaitingReason(j)
+			if j.Hold != nil && j.Hold.code != "" {
+				j.DiagnosticCode = j.Hold.code
+			}
 		}
 		if j.State == "paused" {
 			j.Hold = pauseHold(j)

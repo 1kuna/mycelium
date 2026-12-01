@@ -88,7 +88,7 @@ func TestMeasuredLinuxCPUUsesSharedLiveRAM(t *testing.T) {
 	}
 	first := assignedJob(reply)
 	if first == nil || first.ID != cpu.ID || first.Memory == nil || !first.Memory.MeasuredRAM || first.Memory.RAM.ChargeGB != minimumHostMemoryGB {
-		t.Fatalf("expected the CPU offer at its floor: %+v", first)
+		t.Fatalf("expected the CPU offer at its floor: offer=%+v, CPU hold=%+v", first, job(t, q, cpu.ID).Hold)
 	}
 	owner := q.s.Machines[m.ID]
 	if q.hostMemoryLedgers[m.ID] != nil || owner.HostMemory == nil || owner.HostMemory.MarginGB != keep {

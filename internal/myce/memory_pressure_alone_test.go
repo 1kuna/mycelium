@@ -135,7 +135,7 @@ func TestMemoryPressureRetryRunsAlone(t *testing.T) {
 			if next := assignedJob(r.check(t, r.peer)); next != nil {
 				t.Fatalf("pressure retry started beside the peer at %.3f GiB", memoryPools(next).RAM.ChargeGB)
 			}
-			if got := job(t, r.q, r.canary.ID); !strings.Contains(got.Reason, "held by "+r.peer.ID) {
+			if got := job(t, r.q, r.canary.ID); got.DiagnosticCode != "memory_pool_custody" || !strings.Contains(got.Reason, r.peer.ID) {
 				t.Fatalf("waiting retry does not name the peer: %s", got.Reason)
 			}
 			r.finishPeer(t)

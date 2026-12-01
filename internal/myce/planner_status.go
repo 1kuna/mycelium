@@ -8,9 +8,14 @@ import (
 
 func (q *Queue) queueProjection() (map[string]int, map[string]string, map[string]*Hold) {
 	order, reasons, holds := map[string]int{}, map[string]string{}, map[string]*Hold{}
-	plan := planner.Place(q.projectPlacement(q.plannerReports(), make(map[plannerRoute]plannerOffer)), q.clock)
-	for i, start := range plan.Starts {
-		order[start.Job] = i + 1
+	offers := make(map[plannerRoute]plannerOffer)
+	plan := planner.Place(q.projectPlacement(q.plannerReports(), offers), q.clock)
+	for _, start := range plan.Starts {
+		if offers[plannerRoute{start.Job, start.Machine, start.Variant}].prepare {
+			holds[start.Job] = plannerHold(planner.Reason{Kind: planner.Preparing, Machine: start.Machine})
+			continue
+		}
+		order[start.Job] = len(order) + 1
 		holds[start.Job] = plannerHold(planner.Reason{Kind: planner.StartingSoon, Machine: start.Machine})
 	}
 	for id, reason := range plan.Waiting {
@@ -35,13 +40,19 @@ func (q *Queue) jobHold(j *Job, _ bool, _ ...*placementScan) *Hold {
 	if j.State != "queued" {
 		return nil
 	}
-	snapshot := q.projectPlacement(q.plannerReports(), make(map[plannerRoute]plannerOffer), j)
+	offers := make(map[plannerRoute]plannerOffer)
+	snapshot := q.projectPlacement(q.plannerReports(), offers, j)
 	plan := planner.Place(snapshot, q.clock)
 	if r, waiting := plan.Waiting[j.ID]; waiting {
 		return plannerHold(r)
 	}
 	if len(plan.Starts) > 0 {
-		return plannerHold(planner.Reason{Kind: planner.StartingSoon, Machine: plan.Starts[0].Machine})
+		start := plan.Starts[0]
+		kind := planner.StartingSoon
+		if offers[plannerRoute{start.Job, start.Machine, start.Variant}].prepare {
+			kind = planner.Preparing
+		}
+		return plannerHold(planner.Reason{Kind: kind, Machine: start.Machine})
 	}
 	return plannerHold(planner.Reason{Kind: planner.CannotRun})
 }
@@ -63,6 +74,9 @@ func plannerHold(r planner.Reason) *Hold {
 			h.Detail = fmt.Sprintf("%.2f GiB needed, %.2f GiB available", float64(r.Need)/(1<<30), float64(r.Available)/(1<<30))
 			if r.Pool == "ram" {
 				h.Detail = "RAM: " + h.Detail
+			}
+			if r.Machine != "" {
+				h.Detail = r.Machine + ": " + h.Detail
 			}
 		}
 	case planner.Preparing:
@@ -87,7 +101,7 @@ func plannerHold(r planner.Reason) *Hold {
 	if r.Summary != "" {
 		h.Reason = r.Summary
 	}
-	if r.Detail != "" && (h.Detail == "" || r.Pool == "cores") {
+	if r.Detail != "" {
 		h.Detail = r.Detail
 	}
 	if !r.Until.IsZero() {

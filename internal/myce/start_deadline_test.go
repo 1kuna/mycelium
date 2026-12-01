@@ -19,6 +19,9 @@ import (
 
 func TestProductionStartDeadlineQualifiedRouteDiagnostic(t *testing.T) {
 	q, clock, m, s := observationFixture(t)
+	for i := range q.lossTimeouts {
+		q.lossTimeouts[i] = ProductionStartTimeout + time.Second
+	}
 	decoy := cpuMachine("a-incompatible", "a-incompatible", "cpu", 8, 32)
 	decoy.CapabilityProfile.OS = "darwin"
 	check(t, q, decoy, nil)
@@ -85,7 +88,7 @@ func TestProductionStartDeadlineBlockers(t *testing.T) {
 				check(t, q, m, experiment)
 			}
 			waiting := job(t, q, j.ID)
-			want := "waiting for GPU batch slot held by " + experiment.ID
+			want := "memory pool custody held by job " + experiment.ID
 			if blocker == "disabled" {
 				want = "host b70 disabled by operator"
 			}

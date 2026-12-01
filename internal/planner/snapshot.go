@@ -92,9 +92,10 @@ type Job struct {
 	Tier        Tier
 	// Fairness orders projects at equal tier. Each new start increases the
 	// project's use for the rest of this plan. Lower values start first.
-	Fairness          int
+	Fairness          float64
 	QueuedAt          time.Time
 	Continuation      bool
+	ReleasedTurn      bool // This job paid for the exact placement through preemption.
 	Deadline          time.Time
 	Front             int
 	Wait              Wait // PausedByYou, WaitingUpstream, NeedsYou or Preparing, from job state.
@@ -116,8 +117,10 @@ type Requirement struct {
 }
 
 type Estimate struct {
-	Runtime time.Duration // Measured runtime, when known.
-	Cached  bool
+	Runtime    time.Duration // Measured runtime, when known.
+	Setup      time.Duration // Model transfer and environment preparation.
+	Cached     bool
+	ModelReady bool
 }
 
 type Variant struct {

@@ -42,14 +42,15 @@ func nextDemand(jobs []Job) string {
 }
 
 func compareProjectJobs(a, b Job) int {
-	return cmp.Or(prefer(a.Continuation, b.Continuation),
+	return cmp.Or(prefer(a.ReleasedTurn, b.ReleasedTurn), prefer(a.Continuation, b.Continuation),
 		prefer(!a.Deadline.IsZero(), !b.Deadline.IsZero()), a.Deadline.Compare(b.Deadline),
 		cmp.Compare(b.Front, a.Front), a.QueuedAt.Compare(b.QueuedAt), cmp.Compare(a.ID, b.ID))
 }
 
 func compareQueueHeads(a, b Job, aStarts, bStarts int) int {
 	return cmp.Or(cmp.Compare(b.Tier, a.Tier),
-		cmp.Compare(a.Fairness+aStarts, b.Fairness+bStarts),
+		prefer(a.ReleasedTurn, b.ReleasedTurn),
+		cmp.Compare(a.Fairness+float64(aStarts), b.Fairness+float64(bStarts)),
 		a.QueuedAt.Compare(b.QueuedAt), cmp.Compare(a.ID, b.ID))
 }
 
