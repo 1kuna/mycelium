@@ -81,6 +81,12 @@ func TestReleaseApproveUsesInstalledAuthorityWithoutReconfiguration(t *testing.T
 	if err != nil || !bytes.Equal(saved, after) {
 		t.Fatal("approval rewrote service configuration", err)
 	}
+	verified := captureJoiningOutput(t, func() error {
+		return releaseCommand([]string{"approve", "--verify-only", "--config", filepath.Join(root, "absent.json"), "--release-manifest", manifestPath, "--release-key", keyPath, "--release-url", "https://publisher.invalid/new", "--release-ca", caPath})
+	})
+	if requests.Load() != 1 || !strings.Contains(verified, `"verified_version":"v1.0.2"`) {
+		t.Fatalf("verify-only should use only local signed release evidence: %q (%d requests)", verified, requests.Load())
+	}
 	if err = os.WriteFile(manifestPath, payload, 0600); err != nil {
 		t.Fatal(err)
 	}

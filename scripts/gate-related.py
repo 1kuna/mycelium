@@ -275,8 +275,10 @@ def select(base):
                 'TestWaitExitsAfterRealParentExit'))
             continue
         if path.parent == pathlib.Path('internal/release') or name == 'internal/cli/release.go':
+            packages.setdefault(pathlib.Path('internal/release'), set()).update((
+                'TestReleaseVerifiedAssemblySigning', 'TestReleaseBuildProfile', 'TestReleaseSignsDarwinBeforeManifest'))
             packages.setdefault(pathlib.Path('cmd/myce'), set()).update((
-                'TestReleaseVerifiedAssemblySigning', 'TestReleaseBuildTargetsList',
+                'TestReleaseBuildTargetsList',
                 'TestReleaseApproveUsesInstalledAuthorityWithoutReconfiguration',
                 'TestReleaseVersionRefusesWrongArtifactProtocolOrTarget'))
             continue
@@ -370,10 +372,12 @@ def select(base):
                 'TestInitResumableTemplate', 'TestInitWritesOneEntryFromTheLock'))
             continue
         if name == 'internal/authoring/doctor.go':
+            packages.setdefault(pathlib.Path('internal/authoring'), set()).update((
+                'TestProjectDoctorHolds', 'TestProjectDoctorReviewCapacityRemedy',
+                'TestProjectDoctorReviewDiagnosticSecret', 'TestProjectDoctorReviewInvalidAdapterSecret',
+                'TestProjectDoctorReviewBadRequestIsConsumerFix'))
             packages.setdefault(pathlib.Path('cmd/myce'), set()).update((
-                'TestProjectDoctorReadyCPUReadOnly', 'TestProjectDoctorHolds',
-                'TestProjectDoctorReviewCapacityRemedy', 'TestProjectDoctorReviewDiagnosticSecret',
-                'TestProjectDoctorReviewInvalidAdapterSecret', 'TestProjectDoctorReviewBadRequestIsConsumerFix'))
+                'TestProjectDoctorHelpDoesNotProbe', 'TestScenarioWorker'))
             continue
         if path.parent == pathlib.Path('internal/authoring'):
             packages.setdefault(pathlib.Path('internal/authoring'), set()).add('TestAdapterQuality')
