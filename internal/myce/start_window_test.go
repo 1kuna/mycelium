@@ -32,16 +32,47 @@ func TestStartWindowSubmissionAndGET(t *testing.T) {
 	}
 }
 
-func TestStartWindowFanOutDisabledFleetFailsPromptly(t *testing.T) {
-	q, clock, m, s := fanOutFixture(t, 1)
-	if err := setMaintenance(t, q, hostID(&m), "disable"); err != nil {
-		t.Fatal(err)
-	}
-	s.Priority = "production"
-	parent := submit(t, q, s)
-	got := job(t, q, parent.ID)
-	if got.State != "failed" || !strings.Contains(got.Reason, "no eligible host is enabled") || got.Attempt != 0 || !got.FinishedAt.Equal(clock.Now()) {
-		t.Fatalf("disabled-only fleet did not reject unassigned fan-out immediately: %+v", got)
+func TestStartWindowFanOutWaitsForDisabledFleet(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		absolute bool
+	}{{"relative", false}, {"absolute", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			q, clock, m, s := fanOutFixture(t, 1)
+			if err := setMaintenance(t, q, hostID(&m), "disable"); err != nil {
+				t.Fatal(err)
+			}
+			s.Priority = "production"
+			if tc.absolute {
+				cutoff := clock.Now().Add(ProductionStartTimeout)
+				s.StartBy = &cutoff
+			}
+			parent := submit(t, q, s)
+			if got := job(t, q, parent.ID); got.State != "queued" || got.Attempt != 0 || got.FanOut.Next != 0 || !strings.Contains(got.Reason, "planned maintenance") {
+				t.Fatalf("first wave did not wait for maintenance: state=%s attempt=%d next=%d reason=%q", got.State, got.Attempt, got.FanOut.Next, got.Reason)
+			}
+			clock.Advance(ProductionStartTimeout + time.Second)
+			if offer := check(t, q, m, nil).Job; offer != nil {
+				t.Fatal("disabled host received a fan-out assignment")
+			}
+			got := job(t, q, parent.ID)
+			if tc.absolute {
+				if got.State != "failed" || got.Attempt != 0 || got.FanOut.Next != 0 || !strings.Contains(got.Reason, "production start deadline exceeded") {
+					t.Fatalf("absolute cutoff did not expire the unassigned parent: state=%s attempt=%d next=%d reason=%q", got.State, got.Attempt, got.FanOut.Next, got.Reason)
+				}
+				return
+			}
+			if got.State != "queued" || got.FanOut.Next != 0 || !got.StartCapacityWaiting {
+				t.Fatalf("maintenance consumed the relative start window: state=%s next=%d reason=%q", got.State, got.FanOut.Next, got.Reason)
+			}
+			if err := setMaintenance(t, q, hostID(&m), "resume"); err != nil {
+				t.Fatal(err)
+			}
+			child := check(t, q, m, nil).Job
+			if child == nil || child.Batch == nil || child.Batch.Parent != parent.ID || child.Spec.StartBy == nil || !child.Spec.StartBy.Equal(clock.Now().Add(ProductionStartTimeout)) {
+				t.Fatalf("resumed host did not receive the first piece with a full start window: %+v", child)
+			}
+		})
 	}
 }
 
