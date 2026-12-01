@@ -482,7 +482,10 @@ func (q *Queue) projectJob(stored *Job, placement queuePlacement, forStatus bool
 	}
 	j := &value
 	if j.State == "queued" {
-		j.Reason = holdReason(placement.hold)
+		j.Reason = ""
+		if !forStatus {
+			j.Reason = holdReason(placement.hold)
+		}
 		if j.RequeuedByOperator {
 			j.Reason = "requeued: disabled by operator; " + j.Reason
 		}
@@ -533,7 +536,10 @@ func (q *Queue) projectCompactJob(stored *Job) *Job {
 func (q *Queue) projectStatusJob(stored *Job, call *ModelCall, placement queuePlacement, receipt bool) *Job {
 	var j *Job
 	if call != nil {
-		j = q.projectCall(call, placement.hold)
+		j = q.projectCall(call)
+		if j.State == "queued" && placement.hold == nil {
+			placement.hold = q.callWait(call)
+		}
 	} else {
 		j = q.projectJob(stored, placement, true)
 	}

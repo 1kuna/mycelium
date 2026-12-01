@@ -2680,7 +2680,11 @@ func (q *Queue) projectSnapshot(forStatus bool, budgets ...*requestBudgets) Snap
 			q.projectRuntime(&copy)
 			out.Jobs = append(out.Jobs, &copy)
 		} else {
-			out.Jobs = append(out.Jobs, q.projectCall(c, placements[c.ID].hold))
+			call := q.projectCall(c)
+			if !forStatus && call.State == "queued" {
+				call.Reason = holdReason(placements[c.ID].hold)
+			}
+			out.Jobs = append(out.Jobs, call)
 		}
 	}
 	finishJobWork()
@@ -2701,18 +2705,13 @@ func (q *Queue) projectSnapshot(forStatus bool, budgets ...*requestBudgets) Snap
 	return out
 }
 
-func (q *Queue) projectCall(c *ModelCall, wait *Hold) *Job {
+func (q *Queue) projectCall(c *ModelCall) *Job {
 	call := q.callView(c)
 	switch {
 	case c.Error != "":
 		call.State, call.Reason = "failed", c.Error
 	case c.Machine != "":
 		call.State, call.Reason = "running", "model call in flight"
-	default:
-		if wait == nil {
-			wait = q.callWait(c)
-		}
-		call.Reason = holdReason(wait)
 	}
 	call.Spec.Class = jobClass(call.Spec)
 	call.PriorityPolicy = q.priorityMatch(call.Spec)
