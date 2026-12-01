@@ -50,7 +50,8 @@ func (w Worker) nativeIsolationCapabilities() []string {
 	if s.mode == "landlock" {
 		caps = append(caps, "native_network_partial")
 	}
-	return caps
+	isolation, _ := hostNativeContainerSocketIsolation()
+	return isolation.reportCapability(caps)
 }
 
 func detectNativeLinuxSupport() nativeLinuxSupport {

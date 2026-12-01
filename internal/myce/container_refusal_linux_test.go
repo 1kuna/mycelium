@@ -15,8 +15,8 @@ import (
 	"time"
 )
 
-// #2597: native jobs never hand work to a local container runtime, and a
-// pressure stop learns "oom" only from attributable OOM evidence.
+// #2597: direct container launches are refused, and a pressure stop learns
+// "oom" only from attributable OOM evidence.
 func TestNativeContainerRefusalAndOOMEvidence(t *testing.T) {
 	t.Run("direct runtime launch is refused before start", func(t *testing.T) {
 		q, _ := fixture(t)
@@ -50,6 +50,7 @@ func TestNativeContainerRefusalAndOOMEvidence(t *testing.T) {
 		}
 	})
 	t.Run("plain job uses its own socket and cannot reach the runtime", testNativeContainerSocketIsolation)
+	t.Run("plain job uses its own socket when user namespaces are denied", testNativeContainerNamespaceDenied)
 	at, wrapperPeak := time.Unix(0, 0), 0.017
 	for _, tc := range []struct {
 		name, want string
@@ -73,7 +74,7 @@ func TestNativeContainerRefusalAndOOMEvidence(t *testing.T) {
 }
 
 func init() {
-	if len(os.Args) == 5 && os.Args[1] == "_plain-unix-socket-test" {
+	if len(os.Args) >= 3 && os.Args[1] == "_plain-unix-socket-test" {
 		if err := checkPlainUnixSockets(os.Args[2], os.Args[3:]); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
@@ -101,6 +102,9 @@ func checkPlainUnixSockets(local string, runtimePaths []string) error {
 		return fmt.Errorf("accept job-local connection: %w", err)
 	}
 	peer.Close()
+	if len(runtimePaths) == 0 {
+		return nil
+	}
 
 	checkHidden := func() error {
 		for _, path := range runtimePaths {
@@ -124,6 +128,79 @@ func checkPlainUnixSockets(local string, runtimePaths []string) error {
 	return checkHidden()
 }
 
+func testNativeContainerNamespaceDenied(t *testing.T) {
+	work, err := os.MkdirTemp("/tmp", "myce-plain-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := os.RemoveAll(work); err != nil {
+			t.Error(err)
+		}
+	})
+	t.Setenv("HOME", work)
+	bwrap := filepath.Join(work, "bwrap")
+	if err := os.WriteFile(bwrap, []byte("#!/bin/sh\necho 'bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted' >&2\nexit 1\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	run := filepath.Join(work, "run")
+	if err := os.Mkdir(run, 0700); err != nil {
+		t.Fatal(err)
+	}
+	runtimeSocket := filepath.Join(run, "docker.sock")
+	listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: runtimeSocket, Net: "unix"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	paths, err := accessibleContainerSocketPaths([]string{runtimeSocket})
+	if err != nil || len(paths) != 1 {
+		t.Fatalf("runtime socket discovery = %v, %v", paths, err)
+	}
+	if probeNativeContainerNamespace(bwrap) {
+		t.Fatal("namespace probe accepted a launcher denied by host policy")
+	}
+	isolation := nativeContainerSocketIsolation{paths: paths}
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "/bin/sh", "-c", `exec "$@"`, "myce-member-test",
+		executable, "_plain-unix-socket-test", filepath.Join(work, "job.sock"))
+	cmd.Dir = work
+	cmd.Env = environmentList(jobBaseEnvironment())
+	worker := Worker{SecretRoot: run}
+	if err := worker.protectPlainNativePayload(cmd, work, work, nil, isolation); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("plain job did not run: %v: %s", err, out)
+	}
+
+	q, _ := fixture(t)
+	m := machine("container-socket-worker", "cpu")
+	m.Capabilities = isolation.reportCapability(m.Capabilities)
+	check(t, q, m, nil)
+	status, err := q.HostMaintenanceStatus(hostID(&m))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(status.Findings) != 1 ||
+		!strings.Contains(status.Findings[0], "container runtime reachable from jobs; namespace isolation unavailable") ||
+		!strings.Contains(status.Findings[0], "AppArmor") ||
+		!strings.Contains(status.Findings[0], "remove the worker account's access to the runtime socket") {
+		t.Fatalf("missing host health finding or operator fixes: %v", status.Findings)
+	}
+	m.Capabilities = (nativeContainerSocketIsolation{}).reportCapability(nil)
+	check(t, q, m, nil)
+	status, err = q.HostMaintenanceStatus(hostID(&m))
+	if err != nil || len(status.Findings) != 0 {
+		t.Fatalf("finding persisted without a reachable runtime socket: %v, %v", status.Findings, err)
+	}
+}
+
 func testNativeContainerSocketIsolation(t *testing.T) {
 	bwrap, err := exec.LookPath("bwrap")
 	if err != nil {
@@ -131,8 +208,8 @@ func testNativeContainerSocketIsolation(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	if out, err := exec.CommandContext(ctx, bwrap, append(nativeContainerNamespaceBase(), "--", "/bin/true")...).CombinedOutput(); err != nil {
-		t.Skipf("container socket mount namespace unavailable: %v: %s", err, out)
+	if !probeNativeContainerNamespace(bwrap) {
+		t.Skip("container socket mount namespace unavailable")
 	}
 
 	// Use a short parent: managed TMPDIR may exceed the Unix sun_path limit.
@@ -183,7 +260,8 @@ func testNativeContainerSocketIsolation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	args, err = nativeContainerSocketPayload(args, paths, work)
+	isolation := nativeContainerSocketIsolation{paths: paths, bwrap: bwrap}
+	args, err = isolation.wrapPayload(args, work)
 	if err != nil {
 		t.Fatal(err)
 	}
