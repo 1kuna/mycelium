@@ -1927,7 +1927,13 @@ func (q *Queue) TickContext(requestContexts ...context.Context) error {
 		q.maintain()
 		q.maintainDeadEndWaits()
 		q.settleMaintenance()
-		return nil
+		if q.simulation {
+			return nil
+		}
+		return q.withoutQueueMutex(queueWriteJournaled, nil, true, func() error {
+			q.detectRemainingHealth()
+			return nil
+		})
 	}, nil); err != nil {
 		return err
 	}
