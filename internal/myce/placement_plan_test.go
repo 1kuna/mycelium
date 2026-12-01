@@ -118,6 +118,11 @@ func TestPlacementPlanLostAttemptRetainsResourceClass(t *testing.T) {
 			t.Fatal("CPU loss did not clear current custody", got.State, got.Reason)
 		}
 		q = reopenCancellationQueue(t, q, clock)
+		// Hold the retry so this check-in measures the old CPU charge and
+		// the new GPU charge independently of multi-offer placement.
+		if _, err := q.PauseJob(cpu.ID, PauseJobRequest{Reason: "isolate retained attempt charge"}); err != nil {
+			t.Fatal(err)
+		}
 		s := spec("production")
 		s.Needs.MemoryGB, s.Needs.HostMemoryGB = 1, 1
 		s.Needs.GPU = &GPUSelection{Devices: []string{"0"}}
