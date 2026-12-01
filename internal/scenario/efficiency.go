@@ -42,4 +42,22 @@ func (suite suite) efficiency(t *testing.T) {
 	if !reflect.DeepEqual(efficiency, status.Efficiency) {
 		t.Fatal("status and efficiency disagree on metrics from the same clock")
 	}
+
+	var utilization struct {
+		Idle struct {
+			Slots struct {
+				Cards []struct {
+					Device string `json:"device"`
+					Host   string `json:"host"`
+				} `json:"cards"`
+			} `json:"slots"`
+		} `json:"idle"`
+	}
+	if err := f.client.Call(f.ctx, http.MethodGet, "/api/status?sections=idle", nil, &utilization); err != nil {
+		t.Fatal(err)
+	}
+	cards := utilization.Idle.Slots.Cards
+	if len(cards) != 1 || cards[0].Device != "cpu" || cards[0].Host != f.workers[cpuNode].HostID {
+		t.Fatal("idle status omitted the enrolled CPU slot")
+	}
 }

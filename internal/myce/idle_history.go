@@ -13,21 +13,21 @@ import (
 	"time"
 )
 
-// IdleReport includes per-slot utilization and the original host-hour view.
-// Both count intervals clipped to the queue's requested time window.
+// IdleReport reads the per-slot ledger. Host fields decode reports from
+// earlier queues for the existing CLI formatter.
 type IdleReport struct {
 	Slots          *UtilizationReport             `json:"slots,omitempty"`
 	Since          time.Time                      `json:"since"`
 	Through        time.Time                      `json:"through"`
-	MachineHours   float64                        `json:"idle_machine_hours_while_runnable_work_waited"`
-	ByMachineClass map[string]*IdleClassHours     `json:"by_machine_class"`
-	ByReason       map[AdmissionPredicate]float64 `json:"by_refusal_reason"`
+	MachineHours   float64                        `json:"idle_machine_hours_while_runnable_work_waited,omitempty"`
+	ByMachineClass map[string]*IdleClassHours     `json:"by_machine_class,omitempty"`
+	ByReason       map[AdmissionPredicate]float64 `json:"by_refusal_reason,omitempty"`
 	Intervals      []HostIdleInterval             `json:"intervals,omitempty"`
 }
 
 type IdleClassHours struct {
 	States   map[string]float64             `json:"state_machine_hours"`
-	ByReason map[AdmissionPredicate]float64 `json:"by_refusal_reason"`
+	ByReason map[AdmissionPredicate]float64 `json:"by_refusal_reason,omitempty"`
 }
 
 type HostIdleInterval struct {
@@ -82,11 +82,8 @@ type IdleDecision struct {
 }
 
 const (
-	idleWorking  = "working"
-	idleNoDemand = "idle_no_compatible_ready_demand"
-	idleRefused  = "idle_compatible_demand_refused"
-	idleHold     = "intentional_hold"
-	idleUnknown  = "unknown"
+	idleRefused = "idle_compatible_demand_refused"
+	idleUnknown = "unknown"
 )
 
 type idleCapture struct {
@@ -272,22 +269,15 @@ func (q *Queue) idleObservations(trace *admissionTrace, now time.Time, previous 
 		slices.SortFunc(members, func(a, b *Machine) int { return strings.Compare(a.ID, b.ID) })
 		busy, custody := inFlight[host], releases[host]
 		e := idleObservation{HostIdleEvidence: HostIdleEvidence{
-			Class: idleMachineClass(members), Maintenance: q.s.HostMaintenance[host].Mode,
+			Maintenance: q.s.HostMaintenance[host].Mode,
 			ReadyDemand: &ready, InFlight: &busy, ReleaseCustody: &custody,
 		}}
 		targets := map[string]*Machine{}
 		validUntil := map[string]time.Time{}
 		readyWorker := map[string]bool{}
-		anyFresh, allObserved, allLeaving := false, true, true
 		for _, m := range members {
 			until := m.LastSeen.Add(q.machineLossTimeout(m.ID))
 			fresh := !q.unreported[m.ID] && now.Before(until) && q.workerFresh(m, now)
-			anyFresh = anyFresh || fresh
-			allObserved = allObserved && (fresh || m.Gone && !q.unreported[m.ID])
-			allLeaving = allLeaving && (m.Leaving || m.Gone)
-			if fresh {
-				e.expire(until)
-			}
 			validUntil[m.ID], readyWorker[m.ID] = until, fresh
 			for _, t := range q.placementTargets(m) {
 				e.Targets = append(e.Targets, q.idleTarget(t, fresh, demand, trace))
@@ -300,13 +290,8 @@ func (q *Queue) idleObservations(trace *admissionTrace, now time.Time, previous 
 			}
 			return strings.Compare(a.Device, b.Device)
 		})
-		e.Leaving = anyFresh && allLeaving
-		if anyFresh || allObserved {
-			e.Online = &anyFresh
-		}
 		key := idleSeries{key: host}
 		e.keepDecisions(previous[key], trace, now)
-		e.classify(allObserved, anyFresh)
 		result[key] = e
 		slotDemand := make(map[*Machine][]idleSlotDemand, len(e.Targets))
 		for _, row := range e.Targets {
@@ -329,31 +314,6 @@ func (q *Queue) idleObservations(trace *admissionTrace, now time.Time, previous 
 		}
 	}
 	return result
-}
-
-func idleMachineClass(members []*Machine) string {
-	os, arch := "", ""
-	var platforms []string
-	for _, m := range members {
-		p := machineTarget(m)
-		if p.OS != "" && (os == "" || p.OS < os) {
-			os, arch = p.OS, p.Arch
-		}
-		if p.Platform != "" && p.Platform != "cpu" {
-			platforms = append(platforms, p.Platform)
-		}
-		for _, device := range m.Devices {
-			if device.Platform != "" && device.Platform != "cpu" {
-				platforms = append(platforms, device.Platform)
-			}
-		}
-	}
-	slices.Sort(platforms)
-	platforms = slices.Compact(platforms)
-	if len(platforms) == 0 {
-		platforms = []string{"cpu"}
-	}
-	return MachineKind{OS: os, Arch: arch, Platform: strings.Join(platforms, "+")}.String()
 }
 
 func (q *Queue) idleTarget(m *Machine, fresh bool, demand []*Job, trace *admissionTrace) IdleTarget {
@@ -507,57 +467,6 @@ func (e *idleObservation) keepDecisions(previous idleObservation, trace *admissi
 	}
 }
 
-func (e *idleObservation) classify(observed, online bool) {
-	e.State = idleUnknown
-	if !observed {
-		return
-	}
-	if online && *e.InFlight > 0 {
-		e.State = idleWorking
-		return
-	}
-	if e.Leaving || e.Maintenance == "drained" || e.Maintenance == "disabled" {
-		e.State = idleHold
-		return
-	}
-	if !online || e.Maintenance == "" {
-		return
-	}
-
-	var first *IdleDecision
-	waiting, paused, unknown := false, false, false
-	for _, target := range e.Targets {
-		for _, d := range target.Demand {
-			unknown = unknown || d.Compatibility == "unknown"
-			if d.Compatibility != "compatible" || d.Qualification != "accepted" {
-				continue
-			}
-			if d.ConsumerPaused {
-				paused = true
-				continue
-			}
-			waiting = true
-			if target.FreeCores == nil || target.FreeHostGB == nil || d.NeedsDevice && target.FreeDeviceGB == nil {
-				continue
-			}
-			if a := d.Decision; a != nil && a.ExpiresAt.After(a.At) && a.refused() &&
-				(first == nil || a.At.Before(first.At)) {
-				first = a
-			}
-		}
-	}
-	switch {
-	case first != nil:
-		e.State, e.Reason = idleRefused, first.Predicate
-		e.expire(first.ExpiresAt)
-	case waiting || unknown:
-	case paused:
-		e.State = idleHold
-	default:
-		e.State = idleNoDemand
-	}
-}
-
 func (d IdleDecision) refused() bool {
 	switch d.Predicate {
 	case predicateCandidateUnavailable, predicateSelectionSkipped, predicateSelectionNotReached, predicateSelectionOrder:
@@ -572,6 +481,9 @@ func (h *idleHistory) observe(revision uint64, at time.Time, next map[idleSeries
 	}
 	displaced := !valid || revision != h.revision+1
 	for series, old := range h.previous {
+		if series.kind == "" {
+			continue // Targets retain fresh check-in decisions across captures.
+		}
 		if at.After(h.at) {
 			stop, gap := at, idleStaleInventory
 			if displaced {
@@ -631,8 +543,6 @@ func (h *idleHistory) extend(series idleSeries, start, end time.Time, e idleObse
 	switch series.kind {
 	case slotSeries:
 		value = e.slot
-	case "":
-		value = e.HostIdleEvidence
 	}
 	data, err := json.Marshal(value)
 	if err != nil {
