@@ -782,9 +782,8 @@ func (q *Queue) collectPublishedFiles(requestCtx context.Context, need uint64) (
 	var reclaimedBlobs uint64
 	busy := errors.New("file publication is in progress")
 	held := errors.New("digest publication is in progress")
-	collector := jobfiles.LocalCollection{
+	collector := jobfiles.Collection{
 		Store:      current,
-		Local:      func(path string) (bool, error) { return modelRootLocalFilesystem(path), nil },
 		BeforeMove: store.beforeTrash,
 		Retired: func(ref jobfiles.Ref) {
 			store.changed(ref.SHA256)

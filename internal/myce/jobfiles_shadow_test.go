@@ -260,13 +260,16 @@ func TestScenarioJobFilesTrashCustody(t *testing.T) {
 		t.Fatal(err)
 	}
 	claims := 0
+	hasAuthority := false
 	replaceCustody := true
-	sweep := jobfiles.LocalCollection{
+	sweep := jobfiles.Collection{
 		Store: store,
-		Local: func(string) (bool, error) { return false, nil },
 		Claim: func(_ context.Context, got jobfiles.Ref) (func(context.Context, os.FileInfo) (bool, error), func(), error) {
 			if got != ref {
 				return nil, nil, errors.New("collection lost the blob identity")
+			}
+			if !hasAuthority {
+				return nil, nil, nil
 			}
 			claims++
 			checks := 0
@@ -277,9 +280,9 @@ func TestScenarioJobFilesTrashCustody(t *testing.T) {
 		},
 	}
 	if bytes, err := sweep.Retire(t.Context(), ref); err != nil || bytes != 0 || claims != 0 {
-		t.Fatalf("collection acted without local volume authority: %v", err)
+		t.Fatalf("collection acted without digest custody: %v", err)
 	}
-	sweep.Local = func(string) (bool, error) { return true, nil }
+	hasAuthority = true
 	if bytes, err := sweep.Retire(t.Context(), ref); err != nil || bytes != 0 {
 		t.Fatalf("collection did not restore newly referenced bytes: %v", err)
 	}

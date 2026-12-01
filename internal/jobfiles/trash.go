@@ -17,36 +17,29 @@ type TrashEntry struct {
 	Ref  Ref
 }
 
-// LocalCollection only operates on a disk the caller proves is local. The
+// Collection uses unique trash names on both local and shared stores. The
 // claim fences this digest through move, custody recheck, and retirement.
-type LocalCollection struct {
+type Collection struct {
 	Store
-	Local      func(string) (bool, error)
 	Claim      func(context.Context, Ref) (recheck func(context.Context, os.FileInfo) (bool, error), release func(), err error)
 	BeforeMove func(string)
 	Retired    func(Ref)
 }
 
-func (c LocalCollection) Retire(ctx context.Context, ref Ref) (uint64, error) {
+func (c Collection) Retire(ctx context.Context, ref Ref) (uint64, error) {
 	return c.retire(ctx, TrashEntry{Ref: ref})
 }
 
-func (c LocalCollection) Finish(ctx context.Context, entry TrashEntry) (uint64, error) {
+func (c Collection) Finish(ctx context.Context, entry TrashEntry) (uint64, error) {
 	if !relativeName(entry.Name) || !strings.HasPrefix(entry.Name, entry.Ref.SHA256+".") || filepath.Base(entry.Name) != entry.Name {
 		return 0, errors.New("invalid trash identity")
 	}
 	return c.retire(ctx, entry)
 }
 
-func (c LocalCollection) retire(ctx context.Context, entry TrashEntry) (uint64, error) {
+func (c Collection) retire(ctx context.Context, entry TrashEntry) (uint64, error) {
 	if err := entry.Ref.Validate(); err != nil {
 		return 0, err
-	}
-	for _, dir := range []string{"blobs", "trash"} {
-		local, err := c.Local(filepath.Join(c.Dir, dir))
-		if err != nil || !local {
-			return 0, err
-		}
 	}
 	check, release, err := c.Claim(ctx, entry.Ref)
 	if release != nil {
