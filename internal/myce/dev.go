@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -62,6 +63,21 @@ type Dev struct {
 	errors    chan error
 	workers   map[string]time.Time // Last accepted check-ins before these workers start.
 	stopped   <-chan struct{}
+}
+
+// Serve runs the foreground dev queue until its owner cancels or runtime fails.
+func (c DevConfig) Serve(ctx context.Context, out io.Writer) error {
+	d, err := StartDev(c)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(out, "Mycelium dev: %s · %d fake workers · token dev-token unless overridden\n", d.URL, c.Workers)
+	select {
+	case <-ctx.Done():
+		return d.Close()
+	case err := <-d.Errors():
+		return errors.Join(err, d.Close())
+	}
 }
 
 func StartDev(c DevConfig) (*Dev, error) {

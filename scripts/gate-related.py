@@ -62,15 +62,6 @@ for platform in ('linux', 'darwin'):
 SUPPLEMENTAL_CONSUMERS['internal/myce/fleet_queue_runtime.go'] = (
     'fleet_runtime_test.go', 'fleet_upgrade_test.go')
 
-# The shared CLI image helper has no test roots of its own. Exercise its real
-# child-process launch and synthetic-probe boundary, including in quick mode.
-SUPPLEMENTAL_CONSUMERS['cmd/myce/binary_test.go'] = ('dev_probes_test.go',)
-
-# Observer teardown helpers are exercised by the real adapter journey.
-
-# `result recover` is dispatched through resultCommand; its dev regressions live there.
-SUPPLEMENTAL_CONSUMERS['cmd/myce/result_recover.go'] = ('result_test.go',)
-
 # Bundle publication and custody regressions predate the retention/release split.
 for source in ('file_retention', 'file_release', 'file_capacity'):
     SUPPLEMENTAL_CONSUMERS[f'internal/myce/{source}.go'] = ('blob_gc_test.go',)
@@ -268,30 +259,31 @@ def select(base):
         if not name.endswith('.go'):
             continue
         path = pathlib.Path(name)
-        if (path.parent == pathlib.Path('internal/cli') and path.name != 'release.go') or name == 'cmd/myce/queue_cli.go':
-            packages.setdefault(pathlib.Path('cmd/myce'), set()).update((
-                'TestScenarioWorker', 'TestCommandFlagSets', 'TestInstalledServiceArgv',
-                'TestPauseCLIYieldAttemptFence', 'TestTerminalFindingInWaitAndResult',
-                'TestWaitExitsAfterRealParentExit'))
+        cli_directory = pathlib.Path('cmd/myce')
+        if path.parent == cli_directory or path.parent == pathlib.Path('internal/cli'):
+            packages.setdefault(cli_directory, set()).update(
+                test for source in cli_directory.glob('*_test.go')
+                for test in re.findall(r'^func (Test\w+)\(', source.read_text(), re.M))
             continue
-        if path.parent == pathlib.Path('internal/release') or name == 'internal/cli/release.go':
+        if path.parent == pathlib.Path('internal/release'):
             packages.setdefault(pathlib.Path('internal/release'), set()).update((
                 'TestReleaseVerifiedAssemblySigning', 'TestReleaseBuildProfile', 'TestReleaseSignsDarwinBeforeManifest'))
-            packages.setdefault(pathlib.Path('cmd/myce'), set()).update((
+            packages.setdefault(cli_directory, set()).update((
                 'TestReleaseBuildTargetsList',
                 'TestReleaseApproveUsesInstalledAuthorityWithoutReconfiguration',
                 'TestReleaseVersionRefusesWrongArtifactProtocolOrTarget'))
             continue
-        if name in ('internal/myce/install_workflow.go', 'internal/myce/installed_service.go'):
-            packages.setdefault(pathlib.Path('cmd/myce'), set()).update((
-                'TestInstallCLIDryRunFakeDetection', 'TestInstallPreservesEveryConfigField',
-                'TestDoctorCLIUsesInjectedRunner', 'TestInstalledServiceArgv', 'TestCommandFlagSets'))
+        if name in ('internal/myce/install_workflow.go', 'internal/myce/installed_service.go',
+                    'internal/myce/enrollment_workflow.go'):
+            packages.setdefault(cli_directory, set()).update(('TestInstalledServiceArgv', 'TestInstallDryRunLeavesMachineAlone'))
+            packages.setdefault(pathlib.Path('internal/myce'), set()).update((
+                'TestInstallQueueExecStartOverride', 'TestInstallSnapshotPublicationRollback',
+                'TestInstallRepairsJoiningAddressWithSavedPin', 'TestEnrollmentReleaseSignedUpdatePreservesCatalogs'))
             continue
         if name in ('internal/myce/queue_service.go', 'internal/myce/queue_service_shared.go',
                     'internal/myce/queue_startup.go', 'internal/myce/worker_startup.go'):
-            packages.setdefault(pathlib.Path('cmd/myce'), set()).update((
-                'TestInstalledQueueServiceProcess', 'TestInstalledServiceArgv',
-                'TestQueueBindStopIsSuccessful', 'TestJoinCLIUsesDetectedOrExplicitGPU'))
+            packages.setdefault(cli_directory, set()).update((
+                'TestDevStandaloneSmoke', 'TestInstalledServiceArgv', 'TestQueueBindStopIsSuccessful'))
             # Generic Run and Serve names match steady-state runtime tests
             # that never launch either of these foreground entry points.
             packages.setdefault(pathlib.Path('internal/myce'), set()).update((
@@ -306,113 +298,42 @@ def select(base):
             if path.name == 'identify.go':
                 packages.setdefault(pathlib.Path('internal/filestore'), set()).add('TestFreezePathVerifiesAndCleansPartialFile')
             packages.setdefault(pathlib.Path('internal/myce'), set()).add('TestJobSourceExtractionAndInputCustody')
-            packages.setdefault(pathlib.Path('cmd/myce'), set()).update(('TestProfileSourcePaths', 'TestScenarioWorker'))
+            packages.setdefault(cli_directory, set()).add('TestScenarioWorker')
             continue
-        if name == 'internal/authoring/submission.go':
-            packages.setdefault(pathlib.Path('cmd/myce'), set()).update((
-                'TestProfilePerItemDev', 'TestProfileLocalSharedInputIdentity',
-                'TestProfileUrgencyOverridesFrozenReceipt', 'TestAdapterStrictSelectedEntryAndLiteralArgs',
-                'TestProfileImportInterruptedAndRecovered', 'TestProfileQueueFailurePersistsIntent'))
+        client_tests = {
+            'host_telemetry_capture.go': ('TestHostTelemetryCaptureLocalProbe', 'TestHostTelemetryCaptureAlignmentAndMissing'),
+            'client_submit_files.go': ('TestStageLocalInputsRejectsEscapingSymlink',),
+            'client_wait_jobs.go': ('TestWaitJobsRejectsInvalidTLSAuthority',),
+            'client_host_maintenance.go': ('TestHostBudgetSuggestionUsesLiveTermsWithoutChangingPolicy',),
+            'client_result_files.go': ('TestClientResultFilesStayUnderSelectedRoot', 'TestResultRetryPacingCurrentPressure'),
+            'client_parent.go': ('TestWaitParentDeath', 'TestWaitParentAlreadyOrphaned'),
+            'client_result_recovery.go': ('TestRecoveredResultRestartAndRetention',),
+        }
+        if path.parent == pathlib.Path('internal/myce') and path.name in client_tests:
+            packages.setdefault(path.parent, set()).update(client_tests[path.name])
+            packages.setdefault(cli_directory, set()).update(('TestScenarioWorker', 'TestWaitExitsAfterRealParentExit'))
             continue
-        if name == 'internal/myce/extension_local_workflow.go':
-            packages.setdefault(pathlib.Path('cmd/myce'), set()).update((
-                'TestExtensionCLIComposition', 'TestExtensionCLIInstalledRootDefault',
-                'TestExtensionCLIInstalledPinnedAuthority', 'TestExtensionInitAndStaticCLI'))
-            continue
-        if name == 'internal/myce/client_submit_files.go':
-            packages.setdefault(pathlib.Path('cmd/myce'), set()).add('TestScenarioWorker')
-            packages.setdefault(pathlib.Path('internal/myce'), set()).add('TestStageLocalInputsRejectsEscapingSymlink')
-            continue
-        if name == 'internal/myce/client_wait_jobs.go':
-            packages.setdefault(pathlib.Path('internal/myce'), set()).add('TestWaitJobsRejectsInvalidTLSAuthority')
-            packages.setdefault(pathlib.Path('cmd/myce'), set()).update((
-                'TestCompletionTimedOutWaitKeepsWake', 'TestWaitActionableBlockerThenQuietSuccess',
-                'TestTerminalFindingInWaitAndResult', 'TestScenarioWorker'))
-            continue
-        if name == 'internal/myce/invite_creation.go':
-            packages.setdefault(pathlib.Path('cmd/myce'), set()).update((
-                'TestInvitePrintsCommandWithoutCredential', 'TestInviteLANPublisherTrust'))
-            continue
-        if name == 'internal/myce/client_local_files.go':
-            packages.setdefault(pathlib.Path('cmd/myce'), set()).update((
-                'TestFileReleaseCommand', 'TestInstalledClientDevResult'))
-            continue
-        if name == 'internal/myce/client_logs.go':
-            packages.setdefault(pathlib.Path('cmd/myce'), set()).update((
-                'TestLogsFollowUsesOnlyJobReadsAndDrainsFinalLogs', 'TestLogsShedRetryAndResume',
-                'TestLogsLabelsAttemptsAndEnvironmentFailure', 'TestLogsNoneOperatorOutput', 'TestRunDevEndToEnd'))
-            continue
-        if name == 'internal/myce/client_result_files.go':
-            packages.setdefault(pathlib.Path('internal/myce'), set()).add('TestClientResultFilesStayUnderSelectedRoot')
-            packages.setdefault(pathlib.Path('cmd/myce'), set()).update((
-                'TestInstalledClientDevResult', 'TestTerminalFindingInWaitAndResult', 'TestScenarioWorker'))
-            continue
-        if name == 'internal/myce/client_result_recovery.go':
-            packages.setdefault(pathlib.Path('cmd/myce'), set()).add('TestInstalledClientDevResult')
-            continue
-        if name == 'internal/myce/client_authority.go':
-            packages.setdefault(pathlib.Path('cmd/myce'), set()).update((
-                'TestCredentialFileDoesNotFallBackToFleetAuthority', 'TestDevSessionAuthorityPrecedence',
-                'TestInstalledFleetEnvironmentListsMembers', 'TestOwnerWritesInstalledPinnedAuthority',
-                'TestOwnerWritesInstalledQueueEnvironment', 'TestRunInstalledPinnedAuthority',
-                'TestSubmitInstalledCredentials', 'TestScenarioWorker'))
-            continue
+        cli_client_source = path.parent == pathlib.Path('internal/myce') and path.name in (
+            'client_authority.go', 'client_local_files.go', 'client_logs.go', 'client_run_outputs.go',
+            'dev_command.go', 'extension_skeleton.go', 'extension_local_workflow.go', 'file_import_client.go',
+            'invite_creation.go',
+        )
+        if cli_client_source:
+            packages.setdefault(cli_directory, set()).update(('TestScenarioWorker', 'TestDevStandaloneSmoke'))
         if path.parent == pathlib.Path('internal/submission'):
-            packages.setdefault(pathlib.Path('internal/submission'), set()).update((
-                'TestProfileStorageFailureCause', 'TestProfileStorageNamesAuthoredInput'))
-            packages.setdefault(pathlib.Path('cmd/myce'), set()).update((
-                'TestProfileImportInterruptedAndRecovered', 'TestProfilePerItemDev',
-                'TestProfileFileCapacityRefusal', 'TestProfileQueueFailurePersistsIntent',
-                'TestProfileDevReceiptRecoveryAndWait', 'TestScenarioWorker'))
-            continue
-        if path.parent == pathlib.Path('internal/skillbundle'):
-            packages.setdefault(pathlib.Path('cmd/myce'), set()).add('TestSkillVersionAndReleaseCommandsDoNotRefresh')
-        if name in ('internal/myce/dev_command.go', 'internal/myce/client_parent.go'):
-            packages.setdefault(pathlib.Path('cmd/myce'), set()).update((
-                test for source in ('dev_command_test.go', 'dev_command_ready_test.go',
-                                    'dev_command_pty_test.go', 'wait_parent_test.go')
-                for test in re.findall(r'^func (Test\w+)\(',
-                                       (pathlib.Path('cmd/myce') / source).read_text(), re.M)))
-            continue
-        if name == 'internal/myce/file_import_client.go':
-            packages.setdefault(pathlib.Path('cmd/myce'), set()).add('TestProfileImportInterruptedAndRecovered')
-            continue
-        if name == 'internal/myce/enrollment_workflow.go':
-            packages.setdefault(pathlib.Path('cmd/myce'), set()).update((
-                'TestOneCommandEnrollmentEndToEnd', 'TestEnrollmentDrainHasSeparateInstallBudget',
-                'TestInstalledServiceArgv'))
-            continue
-        if name in ('internal/authoring/resolve.go', 'internal/authoring/source_linkage.go', 'internal/authoring/native_metadata.go'):
-            packages.setdefault(pathlib.Path('internal/authoring'), set()).add('TestSpecResolveRejectsEscapingInputMappings')
-            packages.setdefault(pathlib.Path('cmd/myce'), set()).update((
-                'TestSpecResolveNativeAdapterMetadata', 'TestMachOLinkageResolveAndPortability',
-                'TestPortabilityCLIAdapterReadOnly', 'TestPortabilityCLINativeMetadataDoesNotExecute',
-                'TestPortabilityCLIRealAPILargeLock', 'TestScenarioWorker'))
-            continue
-        if name == 'internal/authoring/conversion.go':
-            packages.setdefault(pathlib.Path('cmd/myce'), set()).update((
-                'TestAdapterConvertNativeStarterAndDogfood', 'TestAdapterConvertQueueReadableInlineLock'))
-            continue
-        if name == 'internal/authoring/scaffold.go':
-            packages.setdefault(pathlib.Path('cmd/myce'), set()).update((
-                'TestInitResumableTemplate', 'TestInitWritesOneEntryFromTheLock'))
-            continue
-        if name == 'internal/authoring/doctor.go':
-            packages.setdefault(pathlib.Path('internal/authoring'), set()).update((
-                'TestProjectDoctorHolds', 'TestProjectDoctorReviewCapacityRemedy',
-                'TestProjectDoctorReviewDiagnosticSecret', 'TestProjectDoctorReviewInvalidAdapterSecret',
-                'TestProjectDoctorReviewBadRequestIsConsumerFix'))
-            packages.setdefault(pathlib.Path('cmd/myce'), set()).update((
-                'TestProjectDoctorHelpDoesNotProbe', 'TestScenarioWorker'))
+            packages.setdefault(path.parent, set()).update((
+                'TestProfileStorageFailureCause', 'TestProfileStorageNamesAuthoredInput',
+                'TestProfileQueueFailurePersistsIntent', 'TestProfileSubmissionRejectionCause'))
+            packages.setdefault(cli_directory, set()).add('TestScenarioWorker')
             continue
         if path.parent == pathlib.Path('internal/authoring'):
-            packages.setdefault(pathlib.Path('internal/authoring'), set()).update((
+            packages.setdefault(path.parent, set()).update((
                 'TestAdapterQuality', 'TestAdapterDeclaredIsolation', 'TestWallTimeAdapterLowering',
                 'TestAdapterNativeRecipeBeforeResultWrapping', 'TestAdapterPlatformNarrowing',
-                'TestProfileRequirementReasonsResolveAndAdapterSchema'))
-            packages.setdefault(pathlib.Path('cmd/myce'), set()).update((
-                'TestAdapterStrictSelectedEntryAndLiteralArgs', 'TestRequirementReasonsRawJobStaleInventory',
-                'TestScenarioWorker'))
+                'TestProfileRequirementReasonsResolveAndAdapterSchema', 'TestProfileOSOnlyPrebuiltError',
+                'TestSpecResolveRejectsEscapingInputMappings', 'TestProjectDoctorHolds',
+                'TestProjectDoctorReviewDiagnosticSecret'))
+            packages.setdefault(cli_directory, set()).add('TestScenarioWorker')
             continue
         if path.parent == pathlib.Path('internal/scenario'):
             packages.setdefault(pathlib.Path('internal/myce'), set()).add('TestScenario')
@@ -456,7 +377,7 @@ def select(base):
         if not tests:
             # Removed implementations/tests have nothing left to execute. Keep
             # surviving symbol consumers above, and still reject unmapped live code.
-            if not path.exists():
+            if not path.exists() or cli_client_source:
                 continue
             # A benchmark-only test file has no tests to run; vet compiles it.
             if name.endswith('_test.go') and not re.search(r'^func Test\w+\(', path.read_text(), re.M):

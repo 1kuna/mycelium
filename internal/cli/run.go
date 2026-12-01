@@ -16,7 +16,7 @@ import (
 	"mycelium/internal/myce"
 )
 
-type RunEntry struct {
+type runEntry struct {
 	Authority
 	Profile, Adapter, Entry, Key, OutDir  string
 	Args                                  []string
@@ -78,7 +78,7 @@ func (a CLI) run(ctx context.Context, args []string) (resultErr error) {
 		return errors.New("choose profile or adapter")
 	}
 	if *profile != "" || *adapter != "" || *entry != "" || f.NArg() == 0 {
-		entryArgs := RunEntry{
+		entryArgs := runEntry{
 			Profile: *profile, Adapter: *adapter, Entry: *entry, Args: f.Args(),
 			Inputs: itemInputs, Key: *key, OutDir: *outDir, Wait: waitMode,
 			Authority: *auth,
@@ -105,7 +105,7 @@ func (a CLI) run(ctx context.Context, args []string) (resultErr error) {
 		if unsupported != "" {
 			return fmt.Errorf("--%s is not supported with a profile or adapter", unsupported)
 		}
-		return a.RunEntry(ctx, entryArgs)
+		return a.runAuthored(ctx, entryArgs)
 	}
 	set := map[string]bool{}
 	f.Visit(func(v *flag.Flag) { set[v.Name] = true })
@@ -148,7 +148,10 @@ func (a CLI) run(ctx context.Context, args []string) (resultErr error) {
 	var manifest string
 	if len(outputs) > 0 {
 		var cleanup func()
-		if manifest, cleanup, err = AttachRunOutputs(&s, outputs); err != nil {
+		if manifest, cleanup, err = myce.AttachRunOutputs(&s, outputs); err != nil {
+			if errors.Is(err, myce.ErrRunOutputPath) {
+				return &ExitError{64, err}
+			}
 			return err
 		}
 		defer cleanup()
@@ -173,7 +176,7 @@ func (a CLI) run(ctx context.Context, args []string) (resultErr error) {
 	defer client.close()
 	defer func() { resultErr = RedactRunError(resultErr, client.Token) }()
 	if manifest != "" {
-		if err = client.UploadJobInput(myce.WithFileStoreSubmission(ctx, s), manifest, s.Files[RunOutputManifest]); err != nil {
+		if err = client.UploadJobInput(myce.WithFileStoreSubmission(ctx, s), manifest, s.Files[myce.RunOutputManifest]); err != nil {
 			if ctx.Err() != nil {
 				return errors.New("run interrupted before submission; nothing submitted")
 			}

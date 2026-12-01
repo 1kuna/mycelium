@@ -1,12 +1,6 @@
 package main
 
-import (
-	"strings"
-
-	"mycelium/internal/filestore"
-)
-
-type profileSource = filestore.Source
+import "strings"
 
 func shellArg(s string) string { return "'" + strings.ReplaceAll(s, "'", "'\\''") + "'" }
 func shellCommand(argv []string) string {
@@ -16,5 +10,3 @@ func shellCommand(argv []string) string {
 	}
 	return strings.Join(quoted, " ")
 }
-
-// Literal repo-relative files/directories only, never Git pathspec expressions.

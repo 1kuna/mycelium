@@ -10,7 +10,6 @@ import (
 	"os/signal"
 	"strings"
 	"syscall"
-	"time"
 
 	"mycelium/internal/myce"
 )
@@ -48,42 +47,6 @@ func hostTelemetryCommand(ctx context.Context, args []string, probe myce.Machine
 	}
 	ctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	start := time.Now()
-	end := start.Add(*duration)
-	ctx, cancel := context.WithDeadline(ctx, end)
-	defer cancel()
 	encoder := json.NewEncoder(out)
-	for sequence, due := 0, start; due.Before(end); sequence, due = sequence+1, due.Add(*interval) {
-		timer := time.NewTimer(max(0, time.Until(due)))
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return ctx.Err()
-		case <-timer.C:
-		}
-		// The interval is also this slot's sensor-time budget. Slow/missing
-		// tools cannot turn a bounded diagnostic into an unbounded observer.
-		slot, cancelSlot := context.WithDeadline(ctx, minTime(due.Add(*interval), end))
-		r, err := c.Sample(slot)
-		cancelSlot()
-		r.Sequence, r.IntervalSeconds = sequence, interval.Seconds()
-		r.CaptureWindow = myce.TelemetryWindow{Start: start.UTC(), End: end.UTC()}
-		if encodeErr := encoder.Encode(r); encodeErr != nil {
-			return encodeErr
-		}
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		if err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func minTime(a, b time.Time) time.Time {
-	if a.Before(b) {
-		return a
-	}
-	return b
+	return c.Capture(ctx, *duration, *interval, func(sample myce.HostTelemetrySample) error { return encoder.Encode(sample) })
 }

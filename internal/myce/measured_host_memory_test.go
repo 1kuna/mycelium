@@ -3,6 +3,7 @@ package myce
 import (
 	"context"
 	"errors"
+	"reflect"
 	"testing"
 	"time"
 )
@@ -247,5 +248,42 @@ func TestMeasuredHostMemoryRoleSingleMargin(t *testing.T) {
 				t.Fatal(budget, d)
 			}
 		})
+	}
+}
+
+func TestHostBudgetSuggestionUsesLiveTermsWithoutChangingPolicy(t *testing.T) {
+	q, clock := fixture(t)
+	m, _ := maintenanceMachines()
+	m.MemoryObservation = &HostMemoryObservation{
+		TotalGB: 32, UsedGB: 4, MyceliumGB: 2, ReserveGB: 6, BaselineVersion: 1, Quiescent: true,
+	}
+	for range 10 {
+		m.HostAvailableMemoryGB = 32 - m.MemoryObservation.UsedGB - 6
+		check(t, q, m, nil)
+		clock.Advance(time.Second)
+	}
+	m.MemoryObservation.UsedGB, m.HostAvailableMemoryGB = 8, 18
+	check(t, q, m, nil)
+	for _, role := range []string{"node", "services"} {
+		if role == "services" {
+			if _, err := q.ChangeHostMaintenance(m.HostID, HostMaintenanceRequest{Action: "role", Role: &role}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		before, err := q.HostMaintenanceStatus(m.HostID)
+		if err != nil || before.ExternalMemory == nil || before.ExternalMemory.Week.MaxGB != 6 {
+			t.Fatal("host status missing idle history", before.ExternalMemory, err)
+		}
+		preview, err := before.MeasuredBudgetSuggestion()
+		live := preview.Live
+		if err != nil || !preview.DryRun || preview.SuggestedGB != 18 || preview.Role != role || preview.Source != "live" ||
+			live == nil || live.PhysicalGB != 32 || live.RawAvailableGB == nil || *live.RawAvailableGB != 24 ||
+			live.MarginGB != 6 || live.RoomGB != 18 || live.AllowanceSource != "" {
+			t.Fatalf("bad live allowance for %s: %+v (%v)", role, preview, err)
+		}
+		after, err := q.HostMaintenanceStatus(m.HostID)
+		if err != nil || !reflect.DeepEqual(after.Policy, before.Policy) || !reflect.DeepEqual(after.ExternalMemory, before.ExternalMemory) {
+			t.Fatal("budget preview changed policy or history", err)
+		}
 	}
 }

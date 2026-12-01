@@ -6,7 +6,6 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"net/url"
 	"strings"
 	"time"
 
@@ -113,16 +112,13 @@ func (a CLI) host(ctx context.Context, args []string) error {
 		return err
 	}
 	defer c.close()
-	path := "/api/hosts/" + url.PathEscape(f.Arg(0)) + "/maintenance"
-	var status myce.HostMaintenanceStatus
-	method := "POST"
-	var input any = request
+	host := f.Arg(0)
+	input := &request
 	if action == "status" || dryRun {
-		method = "GET"
 		input = nil
 	}
 	callCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	err = c.Call(callCtx, method, path, input, &status)
+	status, err := c.HostMaintenance(callCtx, host, input)
 	cancel()
 	if err != nil {
 		return err
@@ -135,7 +131,7 @@ func (a CLI) host(ctx context.Context, args []string) error {
 		return json.NewEncoder(a.Out).Encode(suggestion)
 	}
 	if wait {
-		status, err = waitHostMaintenance(ctx, c.Client, path, timeout)
+		status, err = c.WaitHostMaintenance(ctx, host, timeout)
 	}
 	if action == "status" && !wait && !status.Healthy {
 		err = hostStatusError(status)
@@ -144,44 +140,6 @@ func (a CLI) host(ctx context.Context, args []string) error {
 		return encodeErr
 	}
 	return err
-}
-
-// Waiting only observes. Both deadline and pause are injectable; no timeout can
-// discharge an attempt, a preparation or a pending daemon operation.
-func waitHostMaintenance(ctx context.Context, c myce.Client, path string, timeout time.Duration) (myce.HostMaintenanceStatus, error) {
-	clock := c.Clock
-	if clock == nil {
-		clock = myce.RealClock{}
-	}
-	pause := c.Pause
-	if pause == nil {
-		pause = sleep
-	}
-	deadline := clock.Now().Add(timeout)
-	var status myce.HostMaintenanceStatus
-	for {
-		if err := ctx.Err(); err != nil {
-			return status, err
-		}
-		remaining := deadline.Sub(clock.Now())
-		if remaining <= 0 {
-			return status, errors.New("host maintenance wait timed out; custody unchanged")
-		}
-		callCtx, cancel := context.WithTimeout(ctx, min(5*time.Second, remaining))
-		var next myce.HostMaintenanceStatus
-		err := c.Call(callCtx, "GET", path, nil, &next)
-		cancel()
-		if err != nil {
-			return status, err
-		}
-		status = next
-		if status.Quiescent {
-			return status, nil
-		}
-		if err = pause(ctx, min(time.Second, remaining)); err != nil {
-			return status, err
-		}
-	}
 }
 
 // Exit contract (#1187, docs/status.md): 0 healthy; 3 degraded, meaning fresh,

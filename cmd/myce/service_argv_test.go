@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -94,5 +95,41 @@ func TestInstalledServiceArgv(t *testing.T) {
 				t.Fatalf("installed service argv did not reach startup validation: %v\n%s", err, output)
 			}
 		})
+	}
+}
+
+func TestInstallDryRunLeavesMachineAlone(t *testing.T) {
+	home := t.TempDir()
+	probe := myce.MachineProbe{OS: "linux", Arch: "arm64", Command: func(_ context.Context, name string, args ...string) ([]byte, error) {
+		if name == "systemctl" && len(args) >= 2 && args[0] == "--user" {
+			switch args[1] {
+			case "show", "show-environment", "is-active":
+				return nil, nil
+			}
+		}
+		if name == "loginctl" && len(args) > 0 && args[0] == "show-user" {
+			return []byte("yes"), nil
+		}
+		if name == "cat" && len(args) == 1 && args[0] == "/proc/mounts" {
+			return []byte("fixture " + home + " nfs rw 0 0\n"), nil
+		}
+		if name == "myce:mounts-nowait" {
+			return []byte("fixture:/nas on " + home + " (nfs)\n"), nil
+		}
+		return nil, fmt.Errorf("unexpected preview probe %s", name)
+	}}
+	out := captureJoiningOutput(t, func() error {
+		return setupCommandWithInstaller([]string{"install", "queue", "--nas", filepath.Join(home, "nas"), "--dry-run"},
+			probe, home, myce.LookupWorkerAccount,
+			func(context.Context, myce.ServiceConfig, string, string, func(context.Context, string, ...string) ([]byte, error)) error {
+				t.Fatal("dry run reached activation")
+				return nil
+			})
+	})
+	if len(out) == 0 {
+		t.Fatal("missing install plan")
+	}
+	if entries, err := os.ReadDir(home); err != nil || len(entries) != 0 {
+		t.Fatal("dry run changed the installation root", err)
 	}
 }

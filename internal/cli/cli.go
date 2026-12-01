@@ -24,7 +24,6 @@ type Connection struct {
 }
 
 type CLI struct {
-	RunEntry      func(context.Context, RunEntry) error
 	ReadSpec      func(string) (myce.Spec, error)
 	ParentContext func(context.Context) (context.Context, context.CancelFunc)
 	Open          func(Authority) (Connection, error)
