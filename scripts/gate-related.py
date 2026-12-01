@@ -92,6 +92,7 @@ for source in ('planner_snapshot', 'planner_status', 'candidate_set'):
     SUPPLEMENTAL_CONSUMERS[f'internal/myce/{source}.go'] = ('scenario_backend_test.go',)
 SUPPLEMENTAL_CONSUMERS['internal/myce/model_placement.go'] = (
     'environments_test.go', 'completion_placement_test.go', 'scenario_backend_test.go')
+SUPPLEMENTAL_CONSUMERS['internal/myce/queue_attempt_assignment.go'] = ('scenario_backend_test.go',)
 SUPPLEMENTAL_CONSUMERS['internal/planner/snapshot.go'] = (
     'place_test.go', 'fairness_test.go', 'moves_test.go')
 SUPPLEMENTAL_CONSUMERS['internal/myce/idle_admission.go'] = ('idle_history_test.go',)
@@ -396,6 +397,13 @@ def select(base):
             packages.setdefault(pathlib.Path('internal/myce'), set()).add('TestScenario')
             if path.name in ('client.go', 'wire.go'):
                 packages.setdefault(pathlib.Path('cmd/myce'), set()).add('TestScenarioWorker')
+            continue
+        if (path.parent == pathlib.Path('internal/myce') and path.name.startswith('queue_core_')
+                and path.name != 'queue_core_shared_test.go') or name == 'internal/queue/records.go':
+            packages.setdefault(pathlib.Path('@queuecore'), set()).update(
+                test for source in pathlib.Path('internal/myce').glob('queue_core_*_test.go')
+                if source.name != 'queue_core_shared_test.go'
+                for test in re.findall(r'^func (Test\w+)\(', source.read_text(), re.M))
             continue
         # Tagged worker defaults run in the standalone CLI smoke fixture, not
         # the core package's in-process synthetic host.

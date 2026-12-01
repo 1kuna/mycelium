@@ -143,6 +143,9 @@ else
       @python-client)
         step python-client python_tests "$pattern"
         ;;
+      @queuecore)
+        step queuecore go_tests -vet=off -tags queuecore -run "$pattern" ./internal/myce
+        ;;
       *)
         if [[ -f $package/go.mod ]]; then
           step "quick $package $pattern" module_tests "$package" -run "$pattern"

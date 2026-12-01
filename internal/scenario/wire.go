@@ -166,7 +166,7 @@ type Machine struct {
 	HostAvailableMemoryGB float64             `json:"host_available_memory_gb"`
 	FreeHostMemoryGB      float64             `json:"free_host_memory_gb"`
 	CapabilityProfile     *CapabilityProfile  `json:"capability_profile"`
-	Devices               []Device            `json:"devices,omitempty"`
+	Devices               []Device            `json:"devices"`
 }
 type EnvironmentReport struct {
 	Key         string `json:"key"`

@@ -9,6 +9,46 @@ import (
 )
 
 func (suite suite) placement(t *testing.T) {
+	t.Run("two check-ins start every fitting job after a lost reply", func(t *testing.T) {
+		f := suite.newScenarioFleet(t, cpuNode)
+		const jobs = 3
+		worker := f.workers[cpuNode]
+		worker.MaxJobs = jobs
+		worker.Devices = []Device{} // Modern CPU inventory has no accelerator devices.
+		f.workers[cpuNode] = worker
+		f.noOffer(cpuNode)
+
+		pending := make(map[string]*Job, jobs)
+		for range jobs {
+			spec := scenarioJob()
+			spec.Needs.CPUCores = 1
+			spec.Needs.HostMemoryGB = 1
+			spec.Needs.Platform.Required = []string{"cpu"}
+			pending[f.submit(spec).ID] = nil
+		}
+		first := f.check(cpuNode)
+		for _, offer := range first.Attempts {
+			if _, ok := pending[offer.ID]; !ok || offer.Job == nil {
+				t.Fatalf("unexpected first offer %+v", offer)
+			}
+			pending[offer.ID] = offer.Job
+		}
+		retry := f.check(cpuNode)
+		for _, offer := range retry.Attempts {
+			before, ok := pending[offer.ID]
+			if !ok || offer.Job == nil {
+				t.Fatalf("unexpected retry offer %+v", offer)
+			}
+			if before != nil && (before.Attempt != offer.Job.Attempt || before.Session != offer.Job.Session) {
+				t.Fatal("lost reply changed reserved attempt identity")
+			}
+			delete(pending, offer.ID)
+			f.launch(cpuNode, offer.Job)
+		}
+		if len(pending) != 0 {
+			t.Fatalf("%d fitting jobs remained unstarted after two check-ins", len(pending))
+		}
+	})
 	t.Run("a scarce route moves a saver only to a qualified idle peer", func(t *testing.T) {
 		const yieldCapability = "scarce_host_yield_v1"
 		f := suite.newScenarioFleet(t, smallGPU)
@@ -296,7 +336,8 @@ func (suite suite) waits(t *testing.T) {
 		s.GiveUpAt = &giveUp
 		j := f.submit(s)
 		f.expectResult(j.ID, "queued", "", nil)
-		f.advance(2 * time.Second)
+		f.clock.Advance(2 * time.Second)
+		f.noOffer(cpuNode)
 		f.expectResult(j.ID, "failed", "", nil)
 		f.join(smallGPU)
 		f.noOffer(smallGPU)

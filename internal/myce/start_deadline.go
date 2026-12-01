@@ -227,50 +227,55 @@ func (q *Queue) maintainStartDeadlines() {
 			j.FinishedAt = &now
 			continue
 		}
-		if j.State == "running" || j.State == "stopping" {
-			if c := currentAttemptCopy(j); c != nil && c.StopRequestedAt == nil {
-				c.StopRequestedAt = &now
-			}
-			j.StopAt = &now
-			j.LastStopOutcome = "release pending"
-			q.retainRelease(j)
-			key := releaseKey(HostRelease{Job: j.ID, Machine: j.Machine, Session: j.Session, Attempt: j.Attempt})
-			if r, ok := q.s.HostReleases[key]; ok {
-				r.CleanupFailed = true
-				q.s.HostReleases[key] = r
-			}
-		}
-		outcome := attemptOutcome(j, Result{Interrupted: true})
-		j.State = "failed"
-		j.Reason = "production start deadline exceeded: " + reason
-		if j.Spec.ExtensionCheck != nil {
-			j.Reason = "never started: " + reason
-			if executionExpired {
-				j.Reason = "check execution timeout exceeded"
-			}
-		}
-		if disabled && (!pending || !expired(j.Spec.StartBy, now)) {
-			j.Reason = "production cannot start: no eligible host is enabled; " + reason
-		}
-		if disabled {
-			j.DiagnosticCode = "host_unavailable"
-			j.ExecutionCause = &RuntimeCause{Operation: "launch", Class: "host_unavailable", Predicate: "no_eligible_host_enabled"}
-			j.ExecutionEvidence = unstartedExecution(0)
-		}
-		j.FinishedAt = &now
-		for i := range j.Copies {
-			j.Copies[i].Recoverable = false
-		}
-		outcome.lossAlert = !executionExpired && expired(j.Spec.StartBy, now)
-		// Public receipts deliberately redact internal placement detail. Keep
-		// one queue-local diagnostic even when no attempt was ever assigned.
+		q.finishStartDeadline(j, now, reason, pending, disabled, executionExpired)
+		// Public receipts redact internal placement detail.
 		event := "production_start_failed"
 		if j.Spec.ExtensionCheck != nil {
 			event = "extension_check_timeout"
 		}
 		log.Printf("event=%s job=%s attempt=%d reason=%q", event, j.ID, j.Attempt, j.Reason)
-		q.recordAttemptOutcome(j, outcome)
 	}
+}
+
+// finishStartDeadline applies the decision to one job and its exact release
+// custody. Placement and deadline predicates are evaluated by the caller.
+func (q *Queue) finishStartDeadline(j *Job, now time.Time, reason string, pending, disabled, executionExpired bool) {
+	if j.State == "running" || j.State == "stopping" {
+		if c := currentAttemptCopy(j); c != nil && c.StopRequestedAt == nil {
+			c.StopRequestedAt = &now
+		}
+		j.StopAt = &now
+		j.LastStopOutcome = "release pending"
+		q.retainRelease(j)
+		key := releaseKey(HostRelease{Job: j.ID, Machine: j.Machine, Session: j.Session, Attempt: j.Attempt})
+		if r, ok := q.s.HostReleases[key]; ok {
+			r.CleanupFailed = true
+			q.s.HostReleases[key] = r
+		}
+	}
+	outcome := attemptOutcome(j, Result{Interrupted: true})
+	j.State = "failed"
+	j.Reason = "production start deadline exceeded: " + reason
+	if j.Spec.ExtensionCheck != nil {
+		j.Reason = "never started: " + reason
+		if executionExpired {
+			j.Reason = "check execution timeout exceeded"
+		}
+	}
+	if disabled && (!pending || !expired(j.Spec.StartBy, now)) {
+		j.Reason = "production cannot start: no eligible host is enabled; " + reason
+	}
+	if disabled {
+		j.DiagnosticCode = "host_unavailable"
+		j.ExecutionCause = &RuntimeCause{Operation: "launch", Class: "host_unavailable", Predicate: "no_eligible_host_enabled"}
+		j.ExecutionEvidence = unstartedExecution(0)
+	}
+	j.FinishedAt = &now
+	for i := range j.Copies {
+		j.Copies[i].Recoverable = false
+	}
+	outcome.lossAlert = !executionExpired && expired(j.Spec.StartBy, now)
+	q.recordAttemptOutcome(j, outcome)
 }
 
 // Keep a failed startup's resources fenced until its exact execution is released.

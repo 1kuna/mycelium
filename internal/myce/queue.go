@@ -2103,49 +2103,7 @@ func (q *Queue) complete(r Result, filesVerified bool, checkFailure NativeCheckF
 		}
 		q.settleRelease(r, true)
 		if j := q.touchJob(r.ID); j != nil && j.Attempt == r.Attempt && j.Machine == r.Machine && j.Session == r.Session {
-			timeline := stopTimeline(j, r)
-			if cause := safeAttemptRuntimeCause(j, r.ExecutionCause); !terminal(j.State) && cause != nil && cause.Finalization != nil {
-				j.ExecutionCause = cause
-				j.CleanupCause = safeAttemptRuntimeCause(j, r.CleanupCause)
-				j.Reason = "finalization pending: " + cause.String()
-			}
-			q.recordAttemptMemory(j, r)
-			q.retainAttemptResources(j, r.Resources)
-			j.ReleaseConfirmed, j.OwnerFrozen = true, false
-			if j.Reason == ownerFrozenReason || j.Reason == ownerSignalsFrozen {
-				j.Reason = ""
-			}
-			if r.Forced {
-				j.LastStopOutcome = "forced"
-			} else if j.LastStopOutcome == "release pending" {
-				j.LastStopOutcome = "released"
-			}
-			// Native kill-time reports can carry cleanup only. Advance the
-			// recorded stop on this exact acknowledgement, rather than using
-			// an omitted attempt in the next heartbeat as release evidence.
-			if j.State == "stopping" {
-				if cancelled(j) {
-					q.finishCancellation(j)
-				} else {
-					if automaticExtensionCheck(j) != nil && plannedMaintenanceStop(j) && unheldNeverLaunched(j, r) {
-						j.ExecutionEvidence = unstartedExecution(j.Attempt)
-					}
-					q.recordSharedHostStop(j, r)
-					// A release can settle a pressure stop before its result.
-					r = classifyAttemptResourceFailure(j, r)
-					learned := q.recordPoolEvidence(j, r)
-					if r.OutOfMemory && pooledMemory(j) && memoryPools(j).LimitGB > 0 {
-						j.State, j.Reason = "failed", "command exceeded explicit memory limit"
-						now := q.clock.Now()
-						j.FinishedAt = &now
-					} else if learned || j.Reason == memoryPressureCause {
-						q.retryMemoryStop(j, learned)
-					} else {
-						q.retry(j, j.Reason)
-					}
-				}
-			}
-			retainAttemptStopTimeline(j, r, timeline)
+			q.completeCurrentRelease(j, r)
 		}
 		if j := q.s.Jobs[r.ID]; j != nil && j.storedFileResults() && j.State == "running" && j.Attempt == r.Attempt && j.Machine == r.Machine && j.Session == r.Session && r.Success && !r.Interrupted {
 			// Stored outputs can follow a release in either checkpoint mode.
@@ -2221,6 +2179,18 @@ func (q *Queue) complete(r Result, filesVerified bool, checkFailure NativeCheckF
 	if err != nil {
 		return err
 	}
+	return q.completeCurrentAttempt(j, r, filesVerified, checkFailure, timings, started, func() {
+		if filesVerified && j.State == "succeeded" && j.ReleaseConfirmed {
+			q.maintainGate(false)
+		} else {
+			q.maintain()
+		}
+	})
+}
+
+// The current attempt and its publication evidence are already fenced. This
+// transition edits job and queue facts; the caller settles related records.
+func (q *Queue) completeCurrentAttempt(j *Job, r Result, filesVerified bool, checkFailure NativeCheckFailure, timings *PublicationTimings, started time.Time, settle func()) error {
 	r = classifyAttemptResourceFailure(j, r)
 	wallFailure := r.ExecutionCause != nil && r.ExecutionCause.Class == wallTimeLimit
 	wallFailure = (wallFailure || wallTimeStopped(j) && (r.Success || r.Interrupted)) && !r.OutOfMemory && !attemptDiskLimitFailure(r)
@@ -2472,16 +2442,60 @@ func (q *Queue) complete(r Result, filesVerified bool, checkFailure NativeCheckF
 	}
 	q.recordAttemptOutcome(j, outcome)
 	q.recordAttemptAvoidance(j, outcome)
-	if filesVerified && j.State == "succeeded" && j.ReleaseConfirmed {
-		q.maintainGate(false)
-	} else {
-		q.maintain()
+	if settle != nil {
+		settle()
 	}
 	// Requeues may clear the current attempt's fields. Attach the observation
 	// to the exact outcome and expose it on the job only for a terminal result.
 	q.finishPublicationTimings(j, timings, started, r)
 	return nil
 }
+func (q *Queue) completeCurrentRelease(j *Job, r Result) {
+	timeline := stopTimeline(j, r)
+	if cause := safeAttemptRuntimeCause(j, r.ExecutionCause); !terminal(j.State) && cause != nil && cause.Finalization != nil {
+		j.ExecutionCause = cause
+		j.CleanupCause = safeAttemptRuntimeCause(j, r.CleanupCause)
+		j.Reason = "finalization pending: " + cause.String()
+	}
+	q.recordAttemptMemory(j, r)
+	q.retainAttemptResources(j, r.Resources)
+	j.ReleaseConfirmed, j.OwnerFrozen = true, false
+	if j.Reason == ownerFrozenReason || j.Reason == ownerSignalsFrozen {
+		j.Reason = ""
+	}
+	if r.Forced {
+		j.LastStopOutcome = "forced"
+	} else if j.LastStopOutcome == "release pending" {
+		j.LastStopOutcome = "released"
+	}
+	// Native kill-time reports can carry cleanup only. Advance the
+	// recorded stop on this exact acknowledgement, rather than using
+	// an omitted attempt in the next heartbeat as release evidence.
+	if j.State == "stopping" {
+		if cancelled(j) {
+			q.finishCancellation(j)
+		} else {
+			if automaticExtensionCheck(j) != nil && plannedMaintenanceStop(j) && unheldNeverLaunched(j, r) {
+				j.ExecutionEvidence = unstartedExecution(j.Attempt)
+			}
+			q.recordSharedHostStop(j, r)
+			// A release can settle a pressure stop before its result.
+			r = classifyAttemptResourceFailure(j, r)
+			learned := q.recordPoolEvidence(j, r)
+			if r.OutOfMemory && pooledMemory(j) && memoryPools(j).LimitGB > 0 {
+				j.State, j.Reason = "failed", "command exceeded explicit memory limit"
+				now := q.clock.Now()
+				j.FinishedAt = &now
+			} else if learned || j.Reason == memoryPressureCause {
+				q.retryMemoryStop(j, learned)
+			} else {
+				q.retry(j, j.Reason)
+			}
+		}
+	}
+	retainAttemptStopTimeline(j, r, timeline)
+}
+
 func (q *Queue) Leave(id string, now bool, contexts ...context.Context) error {
 	_, err := q.leave(requestContext(contexts), id, now)
 	return err
@@ -3246,108 +3260,15 @@ func (q *Queue) assign(j *Job, m *Machine, scans ...*placementScan) Job {
 	// reservation on the live attempt before charging any resources.
 	selected := j
 	j = q.touchJob(selected.ID)
-	// Keep the paid-for placement through preparation and the final worker
-	// launch check. Started is authorization, not proof the command ran.
-	if p := j.PreemptionPlacement; p != nil && (p.Machine != m.ID || p.Session != m.Session || p.Device != m.Device) {
-		j.PreemptionPlacement = nil // The original target was lost or no longer fit.
-	}
-	j.Spec.Needs = selected.Spec.Needs
-	j.CPUDemand = selected.CPUDemand
-	j.CPUFallbackFrom = selected.CPUFallbackFrom
-	j.MemoryEnvelope, j.MemoryFallback = selected.MemoryEnvelope, selected.MemoryFallback
-	j.Memory = selected.Memory
-	if selected.Batch != nil {
-		j.Batch = selected.Batch
-	}
-	if e := qualifiedExtension(selected, m); e != nil {
-		j.Extension = &ExtensionSelection{Name: e.Name, Version: e.Version, Digest: e.Digest}
-	}
-	j.ModelEnvironmentKey = ""
-	j.ModelEnvironmentNeedsSource = false
-	if model, ok := q.model(j.Spec.Needs.Model); ok {
-		recipe := q.environments.Environments[model.Environment][m.GPU]
-		j.ModelEnvironmentKey = recipe.Key
-		j.ModelEnvironmentNeedsSource = recipe.Binary != "" || recipe.BinaryRelative != ""
-	}
-	if (j.StartCapacityWaiting || q.launchCapacityPending(j) || j.Attempt == 0 && j.Spec.Priority == "production") && !absoluteStartBy(j) && j.Spec.StartBy != nil {
-		// First assignment establishes a route: give preparation the whole
-		// relative budget. Unstarted retries retain their existing cutoff.
-		deadline := q.clock.Now().Add(startCapacityBudget(j))
-		j.Spec.StartBy = &deadline
-	}
-	j.StartCapacityWaiting = false
-	j.State = "running"
-	j.OwnerFrozen = false
-	j.ExecutionCause, j.CleanupCause = nil, nil
-	j.ExecutionEvidence = nil
-	j.ReleaseConfirmed = false
-	j.RequeuedByOperator = false
-	j.StartedAt = nil
-	j.StagingTimings = nil
-	j.LaunchTimings = nil
-	j.PublicationTimings = nil
-	j.InputsStagedAt = nil
-	j.Timing = nil
-	j.gpuSharingRun = nil
-	j.ApplicationProgress = nil
-	j.Liveness = nil
-	j.Stall, j.stallProgress = nil, stallProgress{}
-	now := q.clock.Now()
-	j.PriorityPolicy = q.priorityMatch(j.Spec)
-	j.FaultEvidence = nil
-	j.AssignedAt = &now
+	q.assignAttemptFacts(j, selected, m)
 	if !j.Spec.Needs.cpuOnly() {
 		q.recordDeviceUse(m)
 	}
-	j.FinishedAt = nil
-	j.StartLatencySeconds = 0
 	if q.s.Machines[m.ID] == m {
 		q.touchMachine(m.ID)
 	}
 	m.FreeMemoryGB = max(0, m.FreeMemoryGB-j.Spec.Needs.MemoryGB)
-	// Starts plus admission requeues is the issued-attempt high-water mark, so
-	// an uncounted refusal or a recovered older copy never reissues a number.
-	j.Attempt = max(j.Starts+j.AdmissionRequeues, j.Attempt) + 1
-	j.Starts = j.Attempt - j.AdmissionRequeues
-	j.CheckpointMigration = j.Spec.Resumable && !j.Spec.localFiles() && checkpointResumeRequested(j) &&
-		contains(m.Capabilities, checkpointMigrationCapability)
-	if j.storedFileResults() {
-		j.OutputRefs = nil
-		j.PendingOutputRefs = nil
-	}
-	if j.FileTransport {
-		j.ResumeFiles = bestFileCheckpoint(j)
-		j.LocalCheckpointGeneration = 0
-	}
-	if (j.Spec.extensionJob() || j.Spec.After != nil) && !j.storedFileResults() {
-		j.OutputFiles = map[string]string{}
-		for name, prefix := range j.Spec.Outputs {
-			j.OutputFiles[name] = outputRelative(*j, name, prefix)
-		}
-	}
-	j.Progress = 0
-	if j.Spec.localFiles() || j.CheckpointMigration {
-		j.CheckpointInterruptionSeconds = q.s.HostInterruptions[hostID(m)].checkpointInterruptionInterval()
-		if j.ResumeFiles != nil {
-			j.Progress = j.ResumeFiles.Generation
-		}
-	}
-	j.YieldGeneration = 0
-	if y := j.ScarceHostYield; y != nil {
-		y.Destination, y.DestinationDevice, y.DestinationTarget = m.ID, m.Device, machineTarget(m)
-	}
-	j.Machine = m.ID
-	j.AllocatedDevices = nil
-	if m.Devices != nil && !j.Spec.Needs.cpuOnly() {
-		j.AllocatedDevices = slices.Clone(targetDevices(m))
-	}
-	j.Copies = append(j.Copies, Copy{AllocatedDevices: slices.Clone(j.AllocatedDevices), Machine: m.ID, Session: m.Session, Attempt: j.Attempt, Extension: j.Extension, Memory: j.Memory, CPUDemand: j.CPUDemand, ReleaseReason: "awaiting_release"})
-	j.Session = m.Session
-	if j.Spec.ephemeral() {
-		j.WorkerDataCleanup = &WorkerDataCleanup{Execution: Execution{ID: j.ID, Attempt: j.Attempt}, Machine: j.Machine, Session: j.Session, State: "pending", CheckedAt: q.clock.Now()}
-	}
 	j.StorageEnvelope = q.storageEnvelope(j, m)
-	j.Reason = ""
 	if measured {
 		j.Timing = &WorkTiming{Execution: Execution{ID: j.ID, Attempt: j.Attempt}, Machine: m.ID, Session: m.Session, PlacementReason: estimate.reason()}
 	}

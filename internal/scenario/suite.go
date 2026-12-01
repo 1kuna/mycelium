@@ -80,6 +80,7 @@ type scenarioFleet struct {
 	ctx     context.Context
 	client  Client
 	workers map[fleetRole]Machine
+	clock   *Clock
 	advance func(time.Duration)
 	restart func()
 	now     func() time.Time
@@ -122,7 +123,7 @@ func (suite suite) newScenarioFleet(t *testing.T, roles ...fleetRole) *scenarioF
 	t.Cleanup(cancel)
 	f := &scenarioFleet{
 		root: root, t: t, ctx: ctx, client: Client{URL: server.URL, HTTP: server.Client(), Token: Token},
-		workers: make(map[fleetRole]Machine), now: clock.Now,
+		workers: make(map[fleetRole]Machine), clock: clock, now: clock.Now,
 		advance: func(d time.Duration) {
 			t.Helper()
 			clock.Advance(d)
@@ -915,6 +916,7 @@ func (suite suite) saveAndMove(t *testing.T) {
 			t.Fatal("sleep reused the former attempt")
 		}
 		stale := scenarioResult(a)
+		f.expectRefusal(f.client.Call(f.ctx, http.MethodPost, "/api/workers/started", stale, nil), http.StatusConflict)
 		stale.Success = true
 		stale.OutputRefs = FileManifest{"result.txt": f.upload("old attempt")}
 		f.expectRefusal(f.client.Call(f.ctx, http.MethodPost, "/api/workers/complete", stale, nil), http.StatusConflict)
@@ -1009,6 +1011,11 @@ func (suite suite) restart(t *testing.T) {
 	retry := f.submit(s)
 	if retry.ID != j.ID || retry.Attempt != j.Attempt || retry.State != "running" {
 		t.Fatal("restart lost the running attempt or keyed receipt")
+	}
+	after := f.expect(j.ID, "running", cpuNode)
+	if after.Attempt != j.Attempt || after.Session != j.Session ||
+		j.StartedAt == nil || after.StartedAt == nil || !after.StartedAt.Equal(*j.StartedAt) {
+		t.Fatal("restart changed the running attempt's identity or start time")
 	}
 	f.noOffer(cpuNode, j)
 	f.succeed(j, cpuNode)
