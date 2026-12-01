@@ -422,6 +422,12 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 		for _, d := range m.Devices {
 			delete(q.s.BatchReleases, m.ID+"/"+d.ID)
 		}
+		if m.ModelURL != "" && len(m.Models) != 0 {
+			_ = q.withoutQueueMutex(queueWriteJournaled, &timing, true, func() error {
+				q.filterModelHints(&m)
+				return nil
+			})
+		}
 		q.reconcileModels(&m, c.ModelReports)
 		if e := q.reconcileEnvironments(&m); e != nil {
 			return e

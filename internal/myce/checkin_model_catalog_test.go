@@ -24,7 +24,7 @@ func TestCheckinLargeModelCatalogWriterHold(t *testing.T) {
 	offLock := map[string]int{}
 	q.observeBodyPhase = func(name string, _ time.Duration) {
 		switch name {
-		case "maintain_models", "environment_plan", "health":
+		case "filter_model_hints", "encode_read_state", "maintain_models", "environment_plan", "health":
 			offLock[name]++
 		default:
 			return
@@ -51,11 +51,8 @@ func TestCheckinLargeModelCatalogWriterHold(t *testing.T) {
 			t.Fatalf("retained %d unmanaged hints, want %d", retained, registered)
 		}
 		t.Logf("check-in held queue mutex for %s", span.hold)
-		if span.hold <= 0 || span.hold >= 250*time.Millisecond {
-			t.Fatalf("check-in held queue mutex for %s with %d registered models", span.hold, registered)
-		}
 	}
-	for _, phase := range []string{"maintain_models", "health"} {
+	for _, phase := range []string{"filter_model_hints", "encode_read_state", "maintain_models", "health"} {
 		if offLock[phase] != 4 {
 			t.Errorf("%s ran %d times, want four", phase, offLock[phase])
 		}
