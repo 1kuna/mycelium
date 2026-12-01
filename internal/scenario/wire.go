@@ -14,6 +14,7 @@ type Spec struct {
 	AuthoringOrigin string                   `json:"authoring_origin,omitempty"`
 	ProfileMemory   string                   `json:"profile_memory,omitempty"`
 	RequireTarget   bool                     `json:"require_target,omitempty"`
+	AllowedMachines []string                 `json:"allowed_machines,omitempty"`
 	GiveUpAt        *time.Time               `json:"give_up_at,omitempty"`
 	Targets         []ExecutionTarget        `json:"targets,omitempty"`
 	Files           FileManifest             `json:"files,omitempty"`

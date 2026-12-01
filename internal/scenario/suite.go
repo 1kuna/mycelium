@@ -53,7 +53,7 @@ func Run(t *testing.T, open Open) {
 		{"Production", s.production}, {"SaveAndMove", s.saveAndMove},
 		{"Pipeline", s.pipeline}, {"Restart", s.restart},
 		{"Placement", s.placement}, {"Waits", s.waits}, {"Memory", s.memory},
-		{"Files", s.files},
+		{"Files", s.files}, {"Efficiency", s.efficiency},
 	} {
 		t.Run(method.name, method.run)
 	}
