@@ -42,9 +42,11 @@ type Artifact struct {
 }
 
 type Plan struct {
-	Service      Service
-	Artifacts    []Artifact
-	SettingsOnly bool
+	Service               Service
+	Artifacts             []Artifact
+	Retired               []string
+	RetireAfterActivation bool
+	SettingsOnly          bool
 }
 
 // PlanInstall is read-only. Detection and authority selection must finish before
@@ -95,12 +97,18 @@ func validatePlan(plan Plan) error {
 		}
 		seen[file.Path] = true
 	}
+	for _, path := range plan.Retired {
+		if !validArtifactPath(path) || seen[path] {
+			return errors.New("retired artifact must have a distinct clean absolute path")
+		}
+		seen[path] = true
+	}
 	required := []string{plan.Service.Config, plan.Service.Unit}
 	if !plan.SettingsOnly {
 		required = append(required, plan.Service.Binary)
 	}
 	for _, path := range required {
-		if !seen[path] {
+		if !seen[path] || slices.Contains(plan.Retired, path) {
 			return errors.New("installation requires binary, config and service artifacts")
 		}
 	}

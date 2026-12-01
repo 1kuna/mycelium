@@ -12,6 +12,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"mycelium/internal/installation"
 )
 
 type installTestExit int
@@ -370,4 +372,13 @@ func TestInstallSnapshotUnknownRecoveryStaysStopped(t *testing.T) {
 			}
 		})
 	}
+}
+
+func installWithFiles(ctx context.Context, c ServiceConfig, executable, token string, command installation.Command, files installFiles) error {
+	activation, err := beginHostInstallWithFiles(ctx, c, executable, token, command, files)
+	if err != nil {
+		return err
+	}
+	defer activation.unlock()
+	return activation.Commit()
 }

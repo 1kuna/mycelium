@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -12,7 +11,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -30,30 +28,7 @@ func TestInstallationShadowFreshService(t *testing.T) {
 				const token = "fixture-credential"
 				plan := shadowInstallPlan(t, fixture, token)
 				if err := Install(t.Context(), fixture.c, fixture.source, token, fixture.manager.run); err != nil {
-					t.Fatal("established install:", err)
-				}
-				files := map[string][]byte{}
-				modes := map[string]os.FileMode{}
-				for _, artifact := range plan.Artifacts {
-					var err error
-					files[artifact.Path], err = os.ReadFile(artifact.Path)
-					if err != nil {
-						t.Fatalf("established artifact %s: %v", filepath.Base(artifact.Path), err)
-					}
-					info, err := os.Stat(artifact.Path)
-					if err != nil {
-						t.Fatal(err)
-					}
-					modes[artifact.Path] = info.Mode().Perm()
-					if err = os.Remove(artifact.Path); err != nil {
-						t.Fatal(err)
-					}
-				}
-				states := fixture.manager.states
-				fixture.manager.states, fixture.manager.cached = fixture.states, fixture.cached
-				manager := replacementManager(fixture.c, fixture.manager.run)
-				if err := installation.Apply(t.Context(), filepath.Join(t.TempDir(), "state"), plan, manager); err != nil {
-					t.Fatal("replacement install:", err)
+					t.Fatal("install:", err)
 				}
 				for _, artifact := range plan.Artifacts {
 					data, err := os.ReadFile(artifact.Path)
@@ -64,12 +39,13 @@ func TestInstallationShadowFreshService(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					if !bytes.Equal(data, files[artifact.Path]) || info.Mode().Perm() != modes[artifact.Path] {
-						t.Errorf("replacement differs in %s", filepath.Base(artifact.Path))
+					if !bytes.Equal(data, artifact.Data) || info.Mode().Perm() != artifact.Mode {
+						t.Errorf("installed artifact differs from plan: %s", filepath.Base(artifact.Path))
 					}
 				}
-				if !reflect.DeepEqual(fixture.manager.states, states) {
-					t.Error("replacement activated a different manager state")
+				primary := fixture.manager.states[filepath.Base(fixture.c.Service)]
+				if platform == "linux" && !primary.active {
+					t.Fatal("installed service did not start")
 				}
 			})
 		}
@@ -152,181 +128,61 @@ func TestInstallationShadowDevService(t *testing.T) {
 		}
 	})
 	client := Client{URL: dev.URL, Token: token}
-	for _, replacement := range []bool{false, true} {
-		name := "established-install"
-		if replacement {
-			name = "replacement-install"
+	const name = "installed-fixture-worker"
+	t.Run(name, func(t *testing.T) {
+		f := newInstallMatrixFixture(t, "linux", "worker", -1)
+		c := &f.c
+		f.source = binary
+		c.Name, c.HostID, c.Queue, c.JoiningFile = name, name, dev.URL, ""
+		c.NAS, c.Checkpoints, c.ModelRoot, c.EnvironmentRoot = "", "", "", ""
+		c.RequireMountedNAS, c.AllowDeviceless = false, true
+		f.manager.c = *c
+		err := Install(t.Context(), *c, binary, token, f.manager.run)
+		if err != nil {
+			t.Fatal("install disposable worker:", err)
 		}
-		t.Run(name, func(t *testing.T) {
-			f := newInstallMatrixFixture(t, "linux", "worker", -1)
-			c := &f.c
-			f.source = binary
-			c.Name, c.HostID, c.Queue, c.JoiningFile = name, name, dev.URL, ""
-			c.NAS, c.Checkpoints, c.ModelRoot, c.EnvironmentRoot = "", "", "", ""
-			c.RequireMountedNAS, c.AllowDeviceless = false, true
-			f.manager.c = *c
-			if replacement {
-				plan := shadowInstallPlan(t, f, token)
-				err = installation.Apply(t.Context(), filepath.Join(t.TempDir(), "state"), plan,
-					replacementManager(*c, f.manager.run))
-			} else {
-				err = Install(t.Context(), *c, binary, token, f.manager.run)
+		ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, c.Binary, "service", "--config", c.Config)
+		cmd.Dir = c.WorkerHome
+		cmd.Env = []string{"HOME=" + c.WorkerHome, "PATH=/usr/bin:/bin", "MYCE_TEST_UNPRIVILEGED=1"}
+		cmd.Cancel = func() error { return cmd.Process.Signal(os.Interrupt) }
+		cmd.WaitDelay = 3 * time.Second
+		var diagnostics bytes.Buffer
+		cmd.Stdout, cmd.Stderr = &diagnostics, &diagnostics
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			cancel()
+			_ = cmd.Wait() // The fixture owner interrupts a successful worker.
+			if strings.Contains(diagnostics.String(), token) {
+				t.Error("disposable worker exposed its credential")
 			}
-			if err != nil {
-				t.Fatal("install disposable worker:", err)
+			if t.Failed() {
+				t.Log(strings.ReplaceAll(diagnostics.String(), token, "[fixture credential]"))
 			}
-			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
-			defer cancel()
-			cmd := exec.CommandContext(ctx, c.Binary, "service", "--config", c.Config)
-			cmd.Dir = c.WorkerHome
-			cmd.Env = []string{"HOME=" + c.WorkerHome, "PATH=/usr/bin:/bin", "MYCE_TEST_UNPRIVILEGED=1"}
-			cmd.Cancel = func() error { return cmd.Process.Signal(os.Interrupt) }
-			cmd.WaitDelay = 3 * time.Second
-			var diagnostics bytes.Buffer
-			cmd.Stdout, cmd.Stderr = &diagnostics, &diagnostics
-			if err := cmd.Start(); err != nil {
-				t.Fatal(err)
+		}()
+		for {
+			var snap Snapshot
+			if err := client.Call(ctx, "GET", "/api/status?view=snapshot", nil, &snap); err != nil {
+				t.Fatal("read worker check-in:", err)
 			}
-			defer func() {
-				cancel()
-				_ = cmd.Wait() // The fixture owner interrupts a successful worker.
-				if strings.Contains(diagnostics.String(), token) {
-					t.Error("disposable worker exposed its credential")
-				}
-				if t.Failed() {
-					t.Log(strings.ReplaceAll(diagnostics.String(), token, "[fixture credential]"))
-				}
-			}()
-			for {
-				var snap Snapshot
-				if err := client.Call(ctx, "GET", "/api/status?view=snapshot", nil, &snap); err != nil {
-					t.Fatal("read worker check-in:", err)
-				}
-				for _, worker := range snap.Machines {
-					if worker.ID == name && !worker.Gone {
-						if worker.HostID != name || worker.GPU != "fake" {
-							t.Fatal("installed worker reported a different identity or device")
-						}
-						return
+			for _, worker := range snap.Machines {
+				if worker.ID == name && !worker.Gone {
+					if worker.HostID != name || worker.GPU != "fake" {
+						t.Fatal("installed worker reported a different identity or device")
 					}
-				}
-				select {
-				case <-ctx.Done():
-					t.Fatal("installed worker did not check in:", ctx.Err())
-				case <-time.After(100 * time.Millisecond):
+					return
 				}
 			}
-		})
-	}
-}
-
-func TestInstallationShadowManagedHandover(t *testing.T) {
-	for _, platform := range []string{"linux", "darwin"} {
-		t.Run(platform, func(t *testing.T) {
-			old := newFleetInstallFixture(t, platform)
-			if err := old.launch(); err != nil {
-				t.Fatal(err)
+			select {
+			case <-ctx.Done():
+				t.Fatal("installed worker did not check in:", ctx.Err())
+			case <-time.After(100 * time.Millisecond):
 			}
-			if err := old.apply(); err != nil {
-				t.Fatal("established handover:", err)
-			}
-			next := newFleetInstallFixture(t, platform)
-			if err := next.launch(); err != nil {
-				t.Fatal(err)
-			}
-			client, err := next.deps.client(next.c)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer client.HTTP.CloseIdleConnections()
-			host := shadowHandover{fixture: next, client: client}
-			if err = installation.ApplyHandover(t.Context(), next.c.State, next.c.Binary, next.next, &host); err != nil {
-				t.Fatal("replacement handover:", err)
-			}
-			if err = installation.ApplyHandover(t.Context(), next.c.State, next.c.Binary, next.next, &host); !errors.Is(err, installation.ErrHandoverPending) {
-				t.Fatal("replacement did not recognize installed restart receipt", err)
-			}
-			want, err := os.ReadFile(old.c.Binary)
-			if err != nil {
-				t.Fatal(err)
-			}
-			got, err := os.ReadFile(next.c.Binary)
-			if err != nil || !bytes.Equal(want, got) || old.restarts != next.restarts ||
-				old.managerPID != next.managerPID || !reflect.DeepEqual(old.acks, next.acks) {
-				t.Fatal("handover differed in bytes, process or queue acknowledgements", err)
-			}
-			for _, name := range []string{"identity-kept", "spool-kept"} {
-				oldBytes, oldErr := os.ReadFile(filepath.Join(old.c.State, name))
-				nextBytes, nextErr := os.ReadFile(filepath.Join(next.c.State, name))
-				if oldErr != nil || nextErr != nil || !bytes.Equal(oldBytes, nextBytes) {
-					t.Fatalf("handover changed %s", name)
-				}
-			}
-		})
-	}
-}
-
-type shadowHandover struct {
-	fixture *fleetInstallFixture
-	client  Client
-	receipt fleetInstallReceipt
-}
-
-func (h *shadowHandover) Load() (installation.HandoverRecord, error) {
-	f := h.fixture
-	receipt, err := readFleetReceipt(filepath.Join(f.c.State, fleetUpdateReceiptFile))
-	h.receipt = receipt
-	return installation.HandoverRecord{Operation: receipt.Instruction.Operation, Host: receipt.Instruction.Host,
-		Machine: receipt.Instruction.Machine, Session: receipt.Instruction.Session, Revision: receipt.Instruction.Revision,
-		Phase: receipt.Phase, Config: shadowDigest(receipt.ConfigSHA256),
-		Before: shadowDigest(receipt.BeforeSHA256), Candidate: sha256.Sum256(f.next), Process: receipt.BeforePID}, err
-}
-
-func shadowDigest(hash string) [sha256.Size]byte {
-	value, _ := hex.DecodeString(hash)
-	var digest [sha256.Size]byte
-	copy(digest[:], value)
-	return digest
-}
-
-func (h *shadowHandover) Authorize(ctx context.Context, _ installation.HandoverRecord) error {
-	_, err := fleetAuthorize(ctx, h.client, h.receipt.Instruction, h.fixture.deps.health.Wait)
-	return err
-}
-
-func (h *shadowHandover) Observe(ctx context.Context) (installation.InstalledWorker, error) {
-	f := h.fixture
-	c, config, err := fleetConfig(f.c.Config)
-	if err != nil {
-		return installation.InstalledWorker{}, err
-	}
-	binary, err := FileSHA256(c.Binary)
-	if err != nil {
-		return installation.InstalledWorker{}, err
-	}
-	identity, err := EnrollmentServiceHealth(ctx, c, f.deps.command)
-	if err != nil {
-		return installation.InstalledWorker{}, err
-	}
-	pid, _, _ := strings.Cut(identity, "/")
-	process, err := strconv.Atoi(pid)
-	return installation.InstalledWorker{Config: shadowDigest(config), Binary: shadowDigest(binary), Process: process}, err
-}
-
-func (h *shadowHandover) Save(record installation.HandoverRecord) error {
-	h.receipt.Phase = record.Phase
-	return writeFleetReceipt(h.fixture.c, h.receipt)
-}
-
-func (h *shadowHandover) Restart(ctx context.Context) error {
-	f := h.fixture
-	_ = fleetAck(ctx, h.client, h.receipt)
-	manager := installManager{f.c.Detection.OS, f.deps.command}
-	unit := installUnit{path: f.c.Service, label: "local.mycelium.worker"}
-	if err := manager.activity(ctx, unit, true, true); err != nil {
-		return err
-	}
-	return waitFleetManager(ctx, f.c, h.receipt.BeforePID, f.deps)
+		}
+	})
 }
 
 func TestInstallationShadowEnrollmentDrain(t *testing.T) {
@@ -394,38 +250,15 @@ func TestInstallationShadowQueueSettingsOnly(t *testing.T) {
 	c := f.c
 	c.SaveSettingsOnly = true
 	c.OutputDeliveryRoot = filepath.Join(filepath.Dir(f.source), "delivery")
-	if err := Install(t.Context(), c, f.source, "", f.manager.run); err != nil {
-		t.Fatal("established settings-only install:", err)
-	}
 	config, err := json.MarshalIndent(c, "", "  ")
 	if err != nil {
 		t.Fatal(err)
 	}
 	plan, err := installation.PlanInstall(installation.InstallRequest{
-		Service: installation.Service{
-			OS: "linux", Role: "queue", Binary: c.Binary, Config: c.Config, Unit: c.Service,
-			Args: c.Args(), OutputDeliveryRoot: c.OutputDeliveryRoot, Nice: c.Nice,
-			CPUQuota: c.CPUQuota, TasksMax: c.TasksMax, MemoryMax: c.MemoryMax,
-			PrivateDevices: c.PrivateDevices, NoNewPrivileges: c.NoNewPrivileges,
-		},
-		Config: config, SettingsOnly: true,
+		Service: c.installService(), Config: config, SettingsOnly: true,
 	})
 	if err != nil {
 		t.Fatal(err)
-	}
-	want := map[string][]byte{}
-	for _, artifact := range plan.Artifacts {
-		want[artifact.Path], err = os.ReadFile(artifact.Path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if artifact.Path == queueOutputDeliverySettings(c.Config) {
-			if err = os.Remove(artifact.Path); err != nil {
-				t.Fatal(err)
-			}
-		} else if err = os.WriteFile(artifact.Path, f.files[artifact.Path], f.modes[artifact.Path]); err != nil {
-			t.Fatal(err)
-		}
 	}
 	// Any action other than reading the manager would change its loaded unit.
 	f.manager.event = func(event string) error {
@@ -434,13 +267,12 @@ func TestInstallationShadowQueueSettingsOnly(t *testing.T) {
 		}
 		return errors.New("settings-only changed the service manager")
 	}
-	if err := installation.Apply(t.Context(), filepath.Join(t.TempDir(), "state"), plan,
-		replacementManager(c, f.manager.run)); err != nil {
-		t.Fatal("replacement settings-only install:", err)
+	if err := Install(t.Context(), c, f.source, "", f.manager.run); err != nil {
+		t.Fatal("settings-only install:", err)
 	}
-	for path, expected := range want {
-		if actual, err := os.ReadFile(path); err != nil || !bytes.Equal(actual, expected) {
-			t.Errorf("settings-only changed %s", filepath.Base(path))
+	for _, artifact := range plan.Artifacts {
+		if actual, err := os.ReadFile(artifact.Path); err != nil || !bytes.Equal(actual, artifact.Data) {
+			t.Errorf("settings-only published unexpected %s", filepath.Base(artifact.Path))
 		}
 	}
 	if actual, err := os.ReadFile(c.Binary); err != nil || !bytes.Equal(actual, f.files[c.Binary]) {
@@ -576,126 +408,99 @@ func TestInstallationShadowBootstrapAuthority(t *testing.T) {
 
 func TestInstallationShadowActivationRollback(t *testing.T) {
 	for _, platform := range []string{"linux", "darwin"} {
-		for _, replacement := range []bool{false, true} {
-			name := "established"
-			if replacement {
-				name = "replacement"
+		t.Run(platform, func(t *testing.T) {
+			fixture := newInstallMatrixFixture(t, platform, "worker", 2)
+			fixture.c.Heartbeat = 2 * time.Second
+			interrupted := errors.New("fixture lost activation reply")
+			fired := false
+			fixture.manager.event = func(event string) error {
+				activation := platform == "linux" && strings.Contains(event, " restart ") ||
+					platform == "darwin" && strings.HasPrefix(event, "launchctl bootstrap ") && strings.HasSuffix(event, fixture.c.Service)
+				if !fired && activation {
+					fired = true
+					return interrupted
+				}
+				return nil
 			}
-			t.Run(platform+"/"+name, func(t *testing.T) {
-				fixture := newInstallMatrixFixture(t, platform, "worker", 2)
-				fixture.c.Heartbeat = 2 * time.Second
-				interrupted := errors.New("fixture lost activation reply")
-				fired := false
-				fixture.manager.event = func(event string) error {
-					activation := platform == "linux" && strings.Contains(event, " restart ") ||
-						platform == "darwin" && strings.HasPrefix(event, "launchctl bootstrap ") && strings.HasSuffix(event, fixture.c.Service)
-					if !fired && activation {
-						fired = true
-						return interrupted
-					}
-					return nil
-				}
-				var err error
-				if replacement {
-					plan := shadowInstallPlan(t, fixture, "")
-					manager := replacementManager(fixture.c, fixture.manager.run)
-					manager.CheckStop = func(context.Context, installation.Service) error { return nil }
-					err = installation.Apply(t.Context(), filepath.Join(t.TempDir(), "state"), plan, manager)
-				} else {
-					err = Install(t.Context(), fixture.c, fixture.source, "", fixture.manager.run)
-				}
-				if !fired || !errors.Is(err, interrupted) {
-					t.Fatal("activation interruption not exercised:", err)
-				}
-				fixture.assertRestored(t)
-			})
-		}
+			err := Install(t.Context(), fixture.c, fixture.source, "", fixture.manager.run)
+			if !fired || !errors.Is(err, interrupted) {
+				t.Fatal("activation interruption not exercised:", err)
+			}
+			fixture.assertRestored(t)
+		})
 	}
 }
 
 func TestInstallationShadowEffectiveExecStart(t *testing.T) {
 	for _, shape := range []string{"equivalent", "wrapped", "conflict", "conflict-after-reload"} {
-		for _, replacement := range []bool{false, true} {
-			name := "established"
-			if replacement {
-				name = "replacement"
+		t.Run(shape, func(t *testing.T) {
+			f := newInstallMatrixFixture(t, "linux", "queue", 3)
+			before := f.c
+			next := before
+			next.FileStoreBytes = 12
+			next.ExperimentLossTimeout = time.Minute
+			override := filepath.Join(t.TempDir(), "override.conf")
+			writeOverride := func(c ServiceConfig) error {
+				args := c.Args()
+				if shape == "wrapped" {
+					args = []string{"service", "--config", c.Config}
+				}
+				text := "[Service]\nExecStart=\nExecStart=" + queueOverrideCommand(c, args) + "\n"
+				return os.WriteFile(override, []byte(text), 0600)
 			}
-			t.Run(shape+"/"+name, func(t *testing.T) {
-				f := newInstallMatrixFixture(t, "linux", "queue", 3)
-				before := f.c
-				next := before
-				next.FileStoreBytes = 12
-				next.ExperimentLossTimeout = time.Minute
-				override := filepath.Join(t.TempDir(), "override.conf")
-				writeOverride := func(c ServiceConfig) error {
-					args := c.Args()
-					if shape == "wrapped" {
-						args = []string{"service", "--config", c.Config}
-					}
-					text := "[Service]\nExecStart=\nExecStart=" + queueOverrideCommand(c, args) + "\n"
-					return os.WriteFile(override, []byte(text), 0600)
-				}
-				config := next
-				if shape == "conflict" {
-					config = before
-				}
-				if err := writeOverride(config); err != nil {
-					t.Fatal(err)
-				}
-				restarts, activations, inspected := 0, 0, 0
-				changed := false
-				command := func(ctx context.Context, tool string, argv ...string) ([]byte, error) {
-					if strings.Contains(strings.Join(argv, " "), "--property=DropInPaths") {
-						inspected++
-						if shape == "conflict" {
-							for _, path := range []string{before.Binary, before.Config, before.Service} {
-								data, err := os.ReadFile(path)
-								if err != nil || !bytes.Equal(data, f.files[path]) {
-									t.Fatal("publication preceded the effective ExecStart check")
-								}
-							}
-						}
-						return []byte(override), nil
-					}
-					if len(argv) > 1 {
-						if argv[1] == "restart" {
-							restarts++
-						}
-						if argv[1] == "enable" && slices.Contains(argv, "--now") {
-							activations++
-						}
-						if shape == "conflict-after-reload" && argv[1] == "daemon-reload" && !changed {
-							changed = true
-							if err := writeOverride(before); err != nil {
-								return nil, err
+			config := next
+			if shape == "conflict" {
+				config = before
+			}
+			if err := writeOverride(config); err != nil {
+				t.Fatal(err)
+			}
+			restarts, activations, inspected := 0, 0, 0
+			changed := false
+			command := func(ctx context.Context, tool string, argv ...string) ([]byte, error) {
+				if strings.Contains(strings.Join(argv, " "), "--property=DropInPaths") {
+					inspected++
+					if shape == "conflict" {
+						for _, path := range []string{before.Binary, before.Config, before.Service} {
+							data, err := os.ReadFile(path)
+							if err != nil || !bytes.Equal(data, f.files[path]) {
+								t.Fatal("publication preceded the effective ExecStart check")
 							}
 						}
 					}
-					return f.manager.run(ctx, tool, argv...)
+					return []byte(override), nil
 				}
-				var err error
-				if replacement {
-					f.c = next
-					plan := shadowInstallPlan(t, f, "")
-					err = installation.Apply(t.Context(), filepath.Join(t.TempDir(), "state"), plan, replacementManager(next, command))
-				} else {
-					err = Install(t.Context(), next, f.source, "", command)
-				}
-				switch shape {
-				case "conflict", "conflict-after-reload":
-					if !errors.Is(err, ErrQueueExecStartOverride) || activations != 0 {
-						t.Fatal("conflicting ExecStart reached activation:", err)
+				if len(argv) > 1 {
+					if argv[1] == "restart" {
+						restarts++
 					}
-					if shape == "conflict" && restarts != 0 {
-						t.Fatal("prepublication refusal restarted the service")
+					if argv[1] == "enable" && slices.Contains(argv, "--now") {
+						activations++
 					}
-					f.assertRestored(t)
-				default:
-					if err != nil || activations != 1 || restarts != 1 || inspected < 2 {
-						t.Fatal("equivalent override did not install with both checks:", err)
+					if shape == "conflict-after-reload" && argv[1] == "daemon-reload" && !changed {
+						changed = true
+						if err := writeOverride(before); err != nil {
+							return nil, err
+						}
 					}
 				}
-			})
-		}
+				return f.manager.run(ctx, tool, argv...)
+			}
+			err := Install(t.Context(), next, f.source, "", command)
+			switch shape {
+			case "conflict", "conflict-after-reload":
+				if !errors.Is(err, ErrQueueExecStartOverride) || activations != 0 {
+					t.Fatal("conflicting ExecStart reached activation:", err)
+				}
+				if shape == "conflict" && restarts != 0 {
+					t.Fatal("prepublication refusal restarted the service")
+				}
+				f.assertRestored(t)
+			default:
+				if err != nil || activations != 1 || restarts != 1 || inspected < 2 {
+					t.Fatal("equivalent override did not install with both checks:", err)
+				}
+			}
+		})
 	}
 }

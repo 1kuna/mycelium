@@ -262,6 +262,10 @@ takeover when proved and defers worker replacement when takeover cannot be
 proved. Check [failure codes and repairs](reference/fleet-upgrades.md#failure-codes-and-repairs)
 for a stopped rollout.
 
+For a local settings repair with `myce install worker --config CONFIG`, drain
+the managed host and wait for quiescence before replacing its active service.
+Resume only maintenance you created, after verifying the worker.
+
 ### Upgrade the approved release
 
 Before upgrading, approve the signed release and collect complete status

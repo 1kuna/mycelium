@@ -222,187 +222,6 @@ func installUnitPaths(c ServiceConfig) []string {
 
 const interimKeepAwakeLabel = "com.mycelium.keepawake"
 
-func snapshotInstall(ctx context.Context, c ServiceConfig, files installFiles, command func(context.Context, string, ...string) ([]byte, error), extraPaths ...string) (*installTransaction, error) {
-	tx := &installTransaction{files: files, manager: installManager{c.Detection.OS, command}, originals: map[string]installedFile{}}
-	paths := []string{c.Binary, c.Config, c.Credentials}
-	if c.Role == "queue" {
-		paths = append(paths, queueOutputDeliverySettings(c.Config))
-	}
-	paths = append(paths, extraPaths...)
-	if c.Detection.OS == "linux" && c.Role == "worker" {
-		paths = append(paths, c.GPUEnvironmentFile())
-	}
-	unitPaths := installUnitPaths(c)
-	if c.Detection.OS == "darwin" && c.Role == "worker" {
-		interim := filepath.Join(filepath.Dir(c.Service), interimKeepAwakeLabel+".plist")
-		// Keep the old definition in the rollback snapshot until the new
-		// worker service has started.
-		if _, err := os.Lstat(interim); err == nil {
-			unitPaths = append(unitPaths, interim)
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return nil, err
-		}
-	}
-	for i, path := range unitPaths {
-		u := installUnit{path: path}
-		if c.Detection.OS == "darwin" && i == 0 {
-			u.label = "local.mycelium." + c.Role
-		} // ServiceText fixes the primary label independently of its filename.
-		state, err := tx.manager.inspect(ctx, u)
-		if err != nil {
-			return nil, fmt.Errorf("snapshot %s: %w", u.name(), err)
-		}
-		u.state = state
-		tx.units = append(tx.units, u)
-		paths = append(paths, path)
-	}
-	retired, err := obsoleteStartDropIns(ctx, c, command)
-	if err != nil {
-		return nil, err
-	}
-	tx.retired = retired
-	paths = append(paths, retired...)
-	// Snapshot every possible destination before the first write, including
-	// absent files. put cannot introduce a destination outside this snapshot.
-	for _, path := range paths {
-		if path == "" {
-			continue
-		}
-		if _, ok := tx.originals[path]; ok {
-			continue
-		}
-		f := installedFile{path: path}
-		st, err := os.Lstat(path)
-		if err == nil {
-			if !st.Mode().IsRegular() {
-				return nil, errors.New("refusing non-regular installed artifact")
-			}
-			f.data, err = os.ReadFile(path)
-			f.existed, f.mode = true, st.Mode().Perm()
-		}
-		if err != nil && !errors.Is(err, os.ErrNotExist) {
-			return nil, err
-		}
-		tx.originals[path] = f
-	}
-	return tx, nil
-}
-
-// restore is the one recovery path on both platforms: files, manager reload,
-// registration, activity, then independent verification of the whole snapshot.
-func (tx *installTransaction) restore(ctx context.Context) error {
-	// Each command owns a fresh allowance, including systemd's effective
-	// lifecycle budgets. A total probe deadline can expire mid-stop and then
-	// poison every subsequent recovery operation and final inspection.
-	recovery := context.WithoutCancel(ctx)
-	if tx.manager.os == "darwin" {
-		recovery = context.WithValue(recovery, launchdLifecycleKey{}, true)
-	}
-	result := tx.restoreFiles()
-	reloadErr := tx.recoverManagerOperation(func() error { return tx.manager.reload(recovery, tx.units) })
-	result = errors.Join(result, reloadErr)
-
-	for _, u := range tx.units {
-		if err := tx.recoverManagerOperation(func() error { return tx.manager.registration(recovery, u, u.state) }); err != nil {
-			result = errors.Join(result, fmt.Errorf("%s registration: %w", u.name(), err))
-		}
-	}
-	for _, u := range tx.units {
-		if err := tx.recoverManagerOperation(func() error {
-			// Darwin reload already removed the cached job, so bootstrap uses
-			// restored bytes. Avoid restarting an activation that an interrupted
-			// kickstart may already have completed.
-			return tx.manager.activity(recovery, u, result == nil && u.state.active, tx.manager.os != "darwin")
-		}); err != nil {
-			result = errors.Join(result, fmt.Errorf("%s activity: %w", u.name(), err))
-		}
-	}
-	differences := tx.differences(recovery)
-	if result == nil && len(differences) == 0 {
-		return nil
-	}
-	// A failed recovery never opens admission or leaves an attempted activation
-	// running on uncertain artifacts. Queue policy controls admission independently.
-	for _, u := range tx.units {
-		if err := tx.manager.stop(recovery, u); err != nil {
-			result = errors.Join(result, fmt.Errorf("%s keep stopped: %w", u.name(), err))
-		}
-	}
-
-	differences = tx.differences(recovery)
-	detail := "none (recovery operation failed)"
-	if len(differences) > 0 {
-		detail = strings.Join(differences, "; ")
-	}
-	return fmt.Errorf("install rollback incomplete; affected services requested stopped; snapshot differences: %s: %w", detail, errors.Join(result, errors.New("snapshot restoration failed")))
-}
-
-// An interrupted launchctl client leaves the manager outcome unknown. Re-enter
-// the operation through its state inspection before deciding recovery failed:
-// reload checks loaded state, registration checks the label, activity checks PID.
-// A second interruption is an unresolved manager failure, not a reason to spin
-// or to claim the old service is active.
-func (tx *installTransaction) recoverManagerOperation(operation func() error) error {
-	err := operation()
-	if tx.manager.os == "darwin" && (installExit(err, -1) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
-		if retryErr := operation(); retryErr != nil {
-			return errors.Join(err, retryErr)
-		}
-		return nil
-	}
-	return err
-}
-
-func (tx *installTransaction) differences(ctx context.Context) []string {
-	var differences []string
-	for _, u := range tx.units {
-		fields := []string{}
-		if !tx.fileMatches(u.path) {
-			fields = append(fields, "file")
-		}
-		state, err := tx.manager.inspect(ctx, u)
-		if err != nil {
-			fields = append(fields, "manager state unknown")
-		} else {
-			if state.enabled != u.state.enabled {
-				fields = append(fields, "enabled")
-			}
-			if state.loaded != u.state.loaded {
-				fields = append(fields, "loaded")
-			}
-			if state.active != u.state.active {
-				fields = append(fields, "active")
-			}
-		}
-		if len(fields) > 0 {
-			differences = append(differences, u.name()+": "+strings.Join(fields, ","))
-		}
-	}
-	// Binary/config/credential restoration is also checked, with sanitized names.
-	for _, p := range tx.published {
-		isUnit := false
-		for _, u := range tx.units {
-			isUnit = isUnit || u.path == p.path
-		}
-		if !isUnit && !tx.fileMatches(p.path) {
-			differences = append(differences, filepath.Base(p.path)+": file")
-		}
-	}
-	return differences
-}
-func (tx *installTransaction) fileMatches(path string) bool {
-	want := tx.originals[path]
-	st, err := os.Lstat(path)
-	if !want.existed {
-		return errors.Is(err, os.ErrNotExist)
-	}
-	if err != nil || !st.Mode().IsRegular() || st.Mode().Perm() != want.mode {
-		return false
-	}
-	data, err := os.ReadFile(path)
-	return err == nil && bytes.Equal(data, want.data)
-}
-
 // Recovery must attempt exclusion even when state inspection itself failed.
 func (m installManager) stop(ctx context.Context, u installUnit) error {
 	if m.os == "linux" {
@@ -480,41 +299,16 @@ func obsoleteStartDropIns(ctx context.Context, c ServiceConfig, command func(con
 	}
 	return retired, nil
 }
-func (tx *installTransaction) retireInterimKeepAwake(ctx context.Context) error {
-	for _, u := range tx.units[1:] {
-		if u.state.loaded {
-			if err := tx.manager.stop(ctx, u); err != nil {
-				return err
-			}
-		}
-		if err := tx.retire(u.path); err != nil {
-			return err
-		}
-	}
-	return nil
-}
 
-func (tx *installTransaction) retireObsolete(ctx context.Context) error {
-	for _, u := range tx.units[1:] {
-		if u.state.enabled == "not-found" && !u.state.active && !tx.originals[u.path].existed {
-			continue
-		}
-		if err := tx.manager.activity(ctx, u, false, false); err != nil {
-			return err
-		}
-		if u.state.enabled != "not-found" {
-			if _, err := tx.manager.command(ctx, "systemctl", "--user", "disable", u.name()); err != nil {
-				return err
-			}
-		}
-		if err := tx.retire(u.path); err != nil {
-			return err
-		}
+// launchctl can be interrupted after handing a request to the daemon.
+// Re-enter through a lifecycle operation that inspects its current state.
+func (m installManager) recoverOperation(operation func() error) error {
+	err := operation()
+	if m.os != "darwin" || !(installExit(err, -1) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
+		return err
 	}
-	for _, path := range tx.retired {
-		if err := tx.retire(path); err != nil {
-			return err
-		}
+	if retry := operation(); retry != nil {
+		return errors.Join(err, retry)
 	}
 	return nil
 }

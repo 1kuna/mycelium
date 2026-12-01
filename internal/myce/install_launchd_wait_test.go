@@ -278,7 +278,7 @@ func TestLaunchdRepeatedRecoveryInterruptionReported(t *testing.T) {
 		return f.manager.run(ctx, name, args...)
 	}
 	err := installWithFiles(context.Background(), f.c, f.source, "fixture", BoundSetupCommand(raw), files)
-	if !errors.Is(err, primary) || !strings.Contains(err.Error(), "rollback incomplete") || !strings.Contains(err.Error(), "reload:") || !strings.Contains(err.Error(), "keep stopped:") || !strings.Contains(err.Error(), "active") || stops < 2 {
+	if !errors.Is(err, primary) || !strings.Contains(err.Error(), "rollback incomplete") || !strings.Contains(err.Error(), "fence prior service") || stops < 2 {
 		t.Fatalf("persistent failure not reported precisely: stops=%d err=%v", stops, err)
 	}
 	f.assertFiles(t)

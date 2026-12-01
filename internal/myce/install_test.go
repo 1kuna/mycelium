@@ -75,13 +75,26 @@ func TestInstallAndUninstallTempOnly(t *testing.T) {
 	if e = Install(context.Background(), c, executable, "private-test-secret", runner); e != nil {
 		t.Fatal(e)
 	}
-	// Snapshot the current unit and both obsolete units, then verify effective
-	// drop-ins before publication and again after reloading the manager.
-	if len(commands) != 13 {
-		t.Fatal(commands)
+	prior, firstCheck, reload, secondCheck, enable := -1, -1, -1, -1, -1
+	for i, command := range commands {
+		switch command {
+		case "systemctl --user is-active --quiet myce-worker.service":
+			prior = i
+		case "systemctl --user show myce-worker.service --property=DropInPaths --value":
+			if firstCheck < 0 {
+				firstCheck = i
+			}
+			if reload >= 0 {
+				secondCheck = i
+			}
+		case "systemctl --user daemon-reload":
+			reload = i
+		case "systemctl --user enable --now myce-worker.service":
+			enable = i
+		}
 	}
-	if commands[1] != "systemctl --user is-active --quiet myce-worker.service" {
-		t.Fatal("did not inspect prior worker state before activation", commands)
+	if prior < 0 || firstCheck < 0 || reload <= prior || reload <= firstCheck || secondCheck <= reload || enable <= secondCheck {
+		t.Fatal("activation bypassed the effective definition checks", commands)
 	}
 	token, e := ReadServiceToken(c)
 	if e != nil || token != "private-test-secret" {

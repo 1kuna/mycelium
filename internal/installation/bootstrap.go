@@ -32,7 +32,7 @@ type authority struct {
 // enrollment lock. Redeemed authority is saved before the install can apply
 // host changes, so an interrupted attempt does not spend a second ticket.
 func BeginBootstrap(ctx context.Context, state, executable, version string, request BootstrapRequest,
-	input io.Reader, exchange ExchangeTicket) (pending *PendingEnrollment, result error) {
+	input io.Reader, exchange ExchangeTicket) (*PendingEnrollment, error) {
 	if request.Version != version {
 		return nil, errors.New("release version mismatch before install")
 	}
@@ -52,43 +52,66 @@ func BeginBootstrap(ctx context.Context, state, executable, version string, requ
 	if err != nil {
 		return nil, err
 	}
+	pending, err := OpenBootstrap(state)
+	if err != nil {
+		return nil, err
+	}
+	if _, err = pending.Resolve(ctx, request.Queue, request.Pin, ticket, exchange); err != nil {
+		pending.Close()
+		return nil, err
+	}
+	return pending, nil
+}
+
+// OpenBootstrap serializes fresh enrollment and upgrades without owning the
+// worker's spool lock.
+func OpenBootstrap(state string) (*PendingEnrollment, error) {
 	if err := privateDirectory(state); err != nil {
 		return nil, err
 	}
 	unlock, err := lockFile(filepath.Join(state, "enroll.lock"))
 	if err != nil {
-		return nil, err
+		return nil, errors.New("another enrollment is active; wait for it to finish")
 	}
-	defer func() {
-		if pending == nil {
-			unlock()
-		}
-	}()
-	path := filepath.Join(state, "invitation.json")
+	return &PendingEnrollment{path: filepath.Join(state, "invitation.json"), unlock: unlock}, nil
+}
+
+func (pending *PendingEnrollment) Path() string { return pending.path }
+
+// Resolve saves the first redeemed invitation while the enrollment lock is
+// held. A resumed invocation reads the existing authority without spending
+// another ticket.
+func (pending *PendingEnrollment) Resolve(ctx context.Context, address, pin, ticket string, exchange ExchangeTicket) (bool, error) {
+	if pending.unlock == nil {
+		return false, errors.New("enrollment lock is required")
+	}
 	var raw json.RawMessage
-	switch err := readJSON(path, &raw); {
+	switch err := readJSON(pending.path, &raw); {
 	case errors.Is(err, os.ErrNotExist):
 		if exchange == nil || ticket == "" {
-			return nil, errors.New("enrollment requires a private ticket")
+			return false, errors.New("enrollment requires a private ticket")
 		}
-		raw, err = exchange(ctx, request.Queue, request.Pin, ticket)
+		raw, err = exchange(ctx, address, pin, ticket)
 		if err != nil {
-			return nil, err
+			return false, err
 		}
-		if err := checkAuthority(raw, request.Queue, request.Pin); err != nil {
-			return nil, err
+		if err := checkAuthority(raw, address, pin); err != nil {
+			return false, err
 		}
-		if err := publish(Artifact{path, raw, 0600}); err != nil {
-			return nil, err
+		if err := publish(Artifact{pending.path, raw, 0600}); err != nil {
+			return false, err
 		}
+		pending.Invitation = raw
+		return false, nil
 	case err != nil:
-		return nil, err
+		return false, err
 	default:
-		if err := checkAuthority(raw, request.Queue, request.Pin); err != nil {
-			return nil, err
+		if err := checkAuthority(raw, address, pin); err != nil {
+			return false, errors.New("pending enrollment belongs to another mycelium; preserve its private authority and resolve explicitly")
 		}
+		pending.Invitation = raw
+		return true, nil
 	}
-	return &PendingEnrollment{Invitation: raw, path: path, unlock: unlock}, nil
 }
 
 func (pending *PendingEnrollment) Close() {

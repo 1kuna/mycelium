@@ -252,3 +252,40 @@ func TestInstallKeepsOnePreviousGeneration(t *testing.T) {
 		t.Fatal("previous binary was lost", err)
 	}
 }
+
+func TestRecoveredEnrollmentCommitsOnlyActivatedGeneration(t *testing.T) {
+	dir := t.TempDir()
+	service := Service{OS: "linux", Role: "worker", Binary: filepath.Join(dir, "myce"),
+		Config: filepath.Join(dir, "config.json"), Unit: filepath.Join(dir, "myce-worker.service")}
+	plan, err := PlanInstall(InstallRequest{Service: service, Binary: []byte("candidate"), Config: []byte("{}")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := filepath.Join(dir, "state")
+	applied, err := Begin(t.Context(), state, plan, &faultManager{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(service.Config, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := CommitRecoveredLocked(state, service); err == nil {
+		t.Fatal("accepted an altered generation")
+	}
+	if err := os.Chmod(service.Config, 0600); err != nil {
+		t.Fatal(err)
+	}
+	// The original owner was interrupted after activation and before commit.
+	applied.release()
+	unlock, err := lockFile(filepath.Join(state, "fleet-update.lock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+	if err := CommitRecoveredLocked(state, service); err != nil {
+		t.Fatal(err)
+	}
+	if pending, err := Pending(state); pending || err != nil {
+		t.Fatal("ready install still has a rollback journal", err)
+	}
+}

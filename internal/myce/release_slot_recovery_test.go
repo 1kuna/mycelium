@@ -249,7 +249,7 @@ func TestReleaseSlotProoflessWorkerInstall(t *testing.T) {
 	privateMapping := installFiles{imageProbe: func(context.Context, int, *os.File, func(context.Context, string, ...string) ([]byte, error)) error {
 		return os.ErrPermission
 	}}
-	if _, err := prepareInstall(ctx, nextConfig, candidate, token, manager, privateMapping, nil); !errors.Is(err, errFleetRecoveryManifest) {
+	if _, err := prepareInstall(ctx, nextConfig, candidate, token, manager, privateMapping); !errors.Is(err, errFleetRecoveryManifest) {
 		t.Fatalf("private mapping without signed evidence = %v", err)
 	}
 	manifestConfig := nextConfig
@@ -270,7 +270,7 @@ func TestReleaseSlotProoflessWorkerInstall(t *testing.T) {
 		}
 	}
 	writeManifest()
-	if _, err := prepareInstall(ctx, manifestConfig, candidate, token, manager, privateMapping, nil); !errors.Is(err, errFleetRecoveryManifest) {
+	if _, err := prepareInstall(ctx, manifestConfig, candidate, token, manager, privateMapping); !errors.Is(err, errFleetRecoveryManifest) {
 		t.Fatalf("signed manifest for other bytes = %v", err)
 	}
 	for i, artifact := range manifest.Artifacts {
@@ -279,7 +279,7 @@ func TestReleaseSlotProoflessWorkerInstall(t *testing.T) {
 		}
 	}
 	writeManifest()
-	plan, err := prepareInstall(ctx, manifestConfig, candidate, token, manager, privateMapping, nil)
+	plan, err := prepareInstall(ctx, manifestConfig, candidate, token, manager, privateMapping)
 	if err != nil || plan.reconciliation.Recovery.SlotEvidence != "signed_installed_release" {
 		t.Fatalf("protected mapping did not reconcile the signed slot: %v", err)
 	}

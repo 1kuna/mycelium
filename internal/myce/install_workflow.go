@@ -8,6 +8,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"mycelium/internal/installation"
 )
 
 // SetupOptions carries the parsed local installation request. Explicit tracks
@@ -394,8 +396,17 @@ func RunSetup(signals context.Context, options SetupOptions, probe MachineProbe,
 		}
 	}
 	token := os.Getenv("MYCE_TOKEN")
-	if c.storageWarning, e = previewInstall(ctx, c, executable, token, probe.Command); e != nil {
-		return e
+	pending := false
+	if !dry {
+		pending, e = installation.Pending(c.State)
+		if e != nil {
+			return e
+		}
+	}
+	if !pending {
+		if c.storageWarning, e = previewInstall(ctx, c, executable, token, probe.Command); e != nil {
+			return e
+		}
 	}
 	if dry {
 		fmt.Fprintln(out, "Dry run: read-only checks passed. Deferred to install: directory creation and storage write/sync/rename probes, service-session changes, GPU access provisioning, transient service hardware checks, publication and activation.")

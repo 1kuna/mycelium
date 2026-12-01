@@ -2,19 +2,15 @@ package myce
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"flag"
-	"fmt"
 	"io"
-	"log"
 	"os"
 	"path/filepath"
 	"slices"
 	"sort"
 	"strconv"
 	"strings"
-	"time"
 )
 
 // InstallFlags uses the same table as parsing, overlay and validation.
@@ -255,29 +251,6 @@ func compareQueueExecStart(c ServiceConfig, start string) error {
 
 // Preparation publishes only settings and the base unit. It never changes the
 // binary, credentials or manager state, including on failure.
-func saveQueueInstallSettings(ctx context.Context, c ServiceConfig, tx *installTransaction) (result error) {
-	defer func() {
-		if result != nil {
-			result = errors.Join(result, tx.restoreFiles())
-		}
-	}()
-	data, err := json.MarshalIndent(c, "", "  ")
-	if err != nil {
-		return err
-	}
-	if err = tx.put(c.Config, data, 0600); err != nil {
-		return err
-	}
-	if err = tx.putServiceDefinition(c); err != nil {
-		return err
-	}
-	if err := tx.pruneBackups(); err != nil {
-		log.Printf("install backup retention: %v", err)
-	}
-	log.Print("queue settings and generated unit saved only; service NOT reloaded or activated; the existing ExecStart override remains effective until retired")
-	return nil
-}
-
 // Credential sources belong to the generated unit, including EnvironmentFile's
 // token path. Extra inline environment assignments may belong to the operator.
 func validateInstallEnvironment(c ServiceConfig, directive, value string) error {
@@ -393,12 +366,10 @@ func installEnvironmentWords(value string) ([]string, error) {
 type installFiles struct {
 	storageFS  *onboardingStorageFS // Per-invocation storage fault seam.
 	imageProbe installImageProbe    // Mapped service image observation for installer fixtures.
-	retain     func(*installTransaction)
-	// Persist ownership before publication, including across a process crash.
-	publication func(path string, data []byte, mode os.FileMode, removed bool) error
 
-	before func(operation, path string) error
-	rename func(source, destination string) error
+	publication func(path string, data []byte, mode os.FileMode, removed bool) error
+	before      func(operation, path string) error
+	rename      func(source, destination string) error
 }
 
 func (f installFiles) check(op, path string) error {
@@ -408,65 +379,10 @@ func (f installFiles) check(op, path string) error {
 	return nil
 }
 
-type installedFile struct {
-	path, backup string
-	existed      bool
-	data         []byte
-	mode         os.FileMode
-}
-type installTransaction struct {
-	files     installFiles
-	published []installedFile
-	originals map[string]installedFile
-	manager   installManager
-	retired   []string
-	units     []installUnit
-}
-
 func queueOutputDeliverySettings(configPath string) string {
 	return configPath + ".output-delivery-root"
 }
 
-func (tx *installTransaction) putServiceDefinition(c ServiceConfig) error {
-	if c.Role == "queue" {
-		path := queueOutputDeliverySettings(c.Config)
-		old := tx.originals[path]
-		if c.OutputDeliveryRoot != "" || old.existed {
-			data, err := json.Marshal(c.OutputDeliveryRoot)
-			if err != nil {
-				return err
-			}
-			if err := tx.put(path, data, 0600); err != nil {
-				return err
-			}
-		}
-	}
-	return tx.put(c.Service, []byte(c.ServiceText()), 0600)
-}
-
-func (tx *installTransaction) put(path string, data []byte, mode os.FileMode) error {
-	old, ok := tx.originals[path]
-	if !ok {
-		return errors.New("artifact missing from install snapshot")
-	}
-	if tx.files.publication != nil {
-		if err := tx.files.publication(path, data, mode, false); err != nil {
-			return err
-		}
-	}
-	if old.existed {
-		trash := filepath.Join(filepath.Dir(path), ".Trash")
-		if err := os.MkdirAll(trash, 0700); err != nil {
-			return err
-		}
-		old.backup = filepath.Join(trash, ID()+"-"+filepath.Base(path))
-		if err := writeInstallFile(old.backup, old.data, old.mode, installFiles{}, nil); err != nil {
-			return err
-		}
-	}
-	// Register immediately after rename, including failures syncing its directory.
-	return writeInstallFile(path, data, mode, tx.files, func() { tx.published = append(tx.published, old) })
-}
 func writeInstallFile(path string, data []byte, mode os.FileMode, files installFiles, published func()) error {
 	f, err := os.CreateTemp(filepath.Dir(path), ".myce-install-")
 	if err != nil {
@@ -507,39 +423,6 @@ func writeInstallFile(path string, data []byte, mode os.FileMode, files installF
 	}
 	return syncWorkerDir(filepath.Dir(path))
 }
-func (tx *installTransaction) restoreFiles() error {
-	var result error
-	for i := len(tx.published) - 1; i >= 0; i-- {
-		p := tx.published[i]
-		if tx.fileMatches(p.path) {
-			continue
-		}
-		err := tx.files.check("restore", p.path)
-		if err == nil {
-			if p.existed {
-				err = writeInstallFile(p.path, p.data, p.mode, installFiles{before: func(op, path string) error { return tx.files.check("restore-"+op, path) }}, nil)
-			} else {
-				err = tx.files.check("restore-remove", p.path)
-				if err == nil {
-					err = os.Remove(p.path)
-				}
-				if errors.Is(err, os.ErrNotExist) {
-					err = nil
-				}
-				if err == nil {
-					err = tx.files.check("restore-directory-fsync", p.path)
-				}
-				if err == nil {
-					err = syncWorkerDir(filepath.Dir(p.path))
-				}
-			}
-		}
-		if err != nil {
-			result = errors.Join(result, fmt.Errorf("restore %s: %w", filepath.Base(p.path), err))
-		}
-	}
-	return result
-}
 
 // StateRoots uses the runtime registries, including their effective cache defaults.
 func (c ServiceConfig) StateRoots() ([]string, error) {
@@ -550,95 +433,4 @@ func (c ServiceConfig) StateRoots() ([]string, error) {
 		return append([]string{c.State}, QueueStateRoots(c.DB, c.UploadSpoolDir, c.FileStore, "", true)...), nil
 	}
 	return []string{c.State}, nil
-}
-
-// retire preserves obsolete owned artifacts beside the existing install backups.
-// It shares the publication journal, so failures use the same exact restore path.
-func (tx *installTransaction) retire(path string) error {
-	old, ok := tx.originals[path]
-	if !ok {
-		return errors.New("artifact missing from install snapshot")
-	}
-	if !old.existed {
-		return nil
-	}
-	if tx.files.publication != nil {
-		if err := tx.files.publication(path, nil, 0, true); err != nil {
-			return err
-		}
-	}
-	trash := filepath.Join(filepath.Dir(path), ".Trash")
-	if err := os.MkdirAll(trash, 0700); err != nil {
-		return err
-	}
-	old.backup = filepath.Join(trash, ID()+"-"+filepath.Base(path))
-	if err := tx.files.check("retire", path); err != nil {
-		return err
-	}
-	if err := os.Rename(path, old.backup); err != nil {
-		return err
-	}
-	tx.published = append(tx.published, old)
-	return syncWorkerDir(filepath.Dir(path))
-}
-
-// pruneBackups keeps the immediately replaced artifact for each installed path.
-// Only committed transactions prune; current files and this transaction's exact
-// backups are never candidates. This is diagnostic retention, not rollback policy.
-func (tx *installTransaction) pruneBackups() error {
-	var result error
-	keep := map[string]string{}
-	for _, p := range tx.published {
-		if p.backup != "" {
-			keep[p.path] = p.backup
-		}
-	}
-	for path := range tx.originals {
-		trash := filepath.Join(filepath.Dir(path), ".Trash")
-		info, err := os.Lstat(trash)
-		if errors.Is(err, os.ErrNotExist) {
-			continue
-		}
-		if err != nil {
-			result = errors.Join(result, err)
-			continue
-		}
-		if !info.IsDir() {
-			result = errors.Join(result, errors.New("install backup root must be a real directory"))
-			continue
-		}
-		entries, err := os.ReadDir(trash)
-		if err != nil {
-			result = errors.Join(result, err)
-			continue
-		}
-		var backups []string
-		var latest time.Time
-		retained := keep[path]
-		for _, entry := range entries {
-			prefix, ok := strings.CutSuffix(entry.Name(), "-"+filepath.Base(path))
-			if !ok || !validAttemptIdentity(prefix) {
-				continue
-			}
-			info, err := entry.Info()
-			if err != nil {
-				result = errors.Join(result, err)
-				continue
-			}
-			if !info.Mode().IsRegular() {
-				continue
-			}
-			backup := filepath.Join(trash, entry.Name())
-			backups = append(backups, backup)
-			if keep[path] == "" && (retained == "" || info.ModTime().After(latest)) {
-				retained, latest = backup, info.ModTime()
-			}
-		}
-		for _, backup := range backups {
-			if backup != retained {
-				result = errors.Join(result, os.Remove(backup))
-			}
-		}
-	}
-	return result
 }

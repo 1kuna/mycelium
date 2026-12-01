@@ -200,6 +200,9 @@ resize.
   its work saves or finishes. `myce host status HOST` shows host health.
   Use `myce host status HOST --wait` to confirm the queue sees no remaining work
   or cleanup on the host.
+  Use `myce fleet upgrade` for managed release changes. For local settings repair
+  with `myce install worker --config CONFIG`, drain the managed host and wait for
+  quiescence before replacing its active service.
   Owner writes use installed authority (`--config QUEUE_CONFIG` on the queue
   host); the [operations runbook](https://github.com/1kuna/mycelium/blob/main/docs/operations.md)
   covers reservations, exclusions, queue policy, and publisher-side release signing.

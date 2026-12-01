@@ -10,8 +10,9 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"time"
+
+	"mycelium/internal/installation"
 )
 
 type EnrollmentOptions struct {
@@ -32,17 +33,9 @@ func RunEnrollment(ctx context.Context, o EnrollmentOptions, setup SetupOptions,
 	if o.Version != BuildVersion {
 		return errors.New("release version mismatch before install")
 	}
-	var ticket string
-	if o.TicketStdin {
-		// Read a bounded private channel, never argv or the environment.
-		data, e := io.ReadAll(io.LimitReader(input, 66))
-		if e != nil || len(data) > 65 {
-			return errors.New("invalid enrollment ticket input")
-		}
-		ticket = strings.TrimSpace(string(data))
-		if len(ticket) != 64 {
-			return errors.New("invalid enrollment ticket input")
-		}
+	ticket, err := (installation.BootstrapRequest{TicketStdin: o.TicketStdin}).ReadTicket(input)
+	if err != nil {
+		return err
 	}
 	executable, err := os.Executable()
 	if err != nil {
@@ -73,18 +66,11 @@ func RunEnrollment(ctx context.Context, o EnrollmentOptions, setup SetupOptions,
 	}
 	// Serialize onboarding without owning or replacing the worker's spool lock.
 	lockDir := filepath.Join(home, ".cache", "mycelium", "bootstrap")
-	if err = os.MkdirAll(lockDir, 0700); err != nil {
-		return err
-	}
-	lock, err := os.OpenFile(filepath.Join(lockDir, "enroll.lock"), os.O_CREATE|os.O_RDWR, 0600)
+	bootstrap, err := installation.OpenBootstrap(lockDir)
 	if err != nil {
 		return err
 	}
-	defer lock.Close()
-	if err = syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		return errors.New("another enrollment is active; wait for it to finish")
-	}
-	defer syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
+	defer bootstrap.Close()
 	// Each phase owns its budget. Time spent draining never consumes the
 	// install/readiness budget; the existing installer has its own setup timeout.
 	clock := RealClock{}
@@ -102,9 +88,12 @@ func RunEnrollment(ctx context.Context, o EnrollmentOptions, setup SetupOptions,
 	var client Client
 	var drain *HostMaintenanceStatus
 	var previousHash, previousVersion string
-	var rollback func(context.Context) error
+	var activation *installActivation
 	var resumed bool
 	defer func() {
+		if activation != nil {
+			defer activation.unlock()
+		}
 		if resultErr == nil || old == nil || drain == nil || drain.Policy.Mode != "drained" || drain.Policy.UpdatedAt.IsZero() {
 			return
 		}
@@ -128,8 +117,8 @@ func RunEnrollment(ctx context.Context, o EnrollmentOptions, setup SetupOptions,
 			}
 			drain = &status
 		}
-		if rollback != nil {
-			if e := rollback(cleanup); e != nil {
+		if activation != nil {
+			if e := activation.Rollback(cleanup); e != nil {
 				recoveryFailed(e)
 				return
 			}
@@ -201,6 +190,17 @@ func RunEnrollment(ctx context.Context, o EnrollmentOptions, setup SetupOptions,
 		if installedHash == actualHash && old.Enrollment {
 			// An earlier process may have installed new bytes without leaving a durable
 			// installer snapshot. Never claim that this invocation can roll those back.
+			pending, e := installation.Pending(old.State)
+			if e != nil {
+				return e
+			}
+			if pending {
+				unlock, e := commandLock(old.State, "fleet-update.lock", false)
+				if e != nil {
+					return e
+				}
+				defer unlock()
+			}
 			if pendingDrain.Policy.Mode == "drained" {
 				drain = &pendingDrain
 			}
@@ -225,6 +225,11 @@ func RunEnrollment(ctx context.Context, o EnrollmentOptions, setup SetupOptions,
 			if e = cleanupPendingEnrollment(lockDir, *old); e != nil {
 				return e
 			}
+			if pending {
+				if e = installation.CommitRecoveredLocked(old.State, old.installService()); e != nil {
+					return e
+				}
+			}
 			fmt.Fprintln(out, "Same release: installer flags are not reapplied; use myce install worker --config with the desired flags to change settings.")
 			fmt.Fprintln(out, result.Summary(*old))
 			return nil
@@ -236,26 +241,22 @@ func RunEnrollment(ctx context.Context, o EnrollmentOptions, setup SetupOptions,
 	} else {
 		// Keep redeemed authority private and durable if setup is interrupted.
 		// It is outside the worker state roots and never printed.
-		pending := filepath.Join(lockDir, "invitation.json")
+		pending := bootstrap.Path()
+		phase, cancel := context.WithTimeout(ctx, o.Timeout)
+		resuming, e := bootstrap.Resolve(phase, address, o.Pin, ticket, func(ctx context.Context, address, pin, ticket string) ([]byte, error) {
+			authority, err := RedeemInvitation(ctx, address, pin, ticket)
+			if err != nil {
+				return nil, err
+			}
+			return json.Marshal(authority)
+		})
+		cancel()
+		if e != nil {
+			return e
+		}
 		authority, e := ReadInvitation(pending)
-		resuming := e == nil
-		if e == nil {
-			if authority.Address != address || authority.Fingerprint != o.Pin {
-				return errors.New("pending enrollment belongs to another mycelium; preserve its private authority and resolve explicitly")
-			}
-		} else {
-			if !errors.Is(e, os.ErrNotExist) {
-				return e
-			}
-			phase, cancel := context.WithTimeout(ctx, o.Timeout)
-			authority, e = RedeemInvitation(phase, address, o.Pin, ticket)
-			cancel()
-			if e != nil {
-				return e
-			}
-			if e = WriteInvitation(pending, authority); e != nil {
-				return e
-			}
+		if e != nil {
+			return e
 		}
 		client, e = authority.Client(authority.Address)
 		if e != nil {
@@ -322,9 +323,16 @@ func RunEnrollment(ctx context.Context, o EnrollmentOptions, setup SetupOptions,
 		if e := EnsureSetupServiceSession(installCtx, c, command); e != nil {
 			return e
 		}
-		var e error
-		rollback, e = InstallWithRollback(installCtx, c, executable, token, command)
-		return e
+		apply, e := beginHostInstall(installCtx, c, executable, token, command)
+		if e != nil {
+			return e
+		}
+		if drain == nil || len(drain.Workers) == 0 {
+			defer apply.unlock()
+			return apply.Commit()
+		}
+		activation = apply
+		return nil
 	}
 	if err = RunSetup(ctx, setup, probe, home, lookup, install, context.WithCancel, out, notice); err != nil {
 		return err
@@ -361,6 +369,9 @@ func RunEnrollment(ctx context.Context, o EnrollmentOptions, setup SetupOptions,
 		}
 	}
 	fmt.Fprintln(out, result.Summary(c))
+	if activation != nil {
+		return activation.Commit()
+	}
 	return nil
 }
 

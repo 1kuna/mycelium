@@ -257,18 +257,16 @@ func PlanInstall(role, home, root, nas, queue, name string, d Detection, account
 	if !filepath.IsAbs(root) {
 		return c, errors.New("install root must be absolute")
 	}
-	c.Config = filepath.Join(root, role, "config.json")
-	c.Binary = filepath.Join(root, role, "myce")
-	c.Credentials = filepath.Join(root, role, "credentials.json")
-	c.State = filepath.Join(root, role, "state")
-	c.ModelCache = filepath.Join(c.State, "model-cache")
-	c.EnvironmentCache = filepath.Join(c.State, "environment-cache")
-	c.FileCacheBytes = 0
+	paths, err := installation.PlanLayout(d.OS, role, filepath.Clean(home), filepath.Clean(root), nas)
+	if err != nil {
+		return c, err
+	}
+	c.Config, c.Binary, c.Credentials, c.State, c.Service = paths.Config, paths.Binary, paths.Credentials, paths.State, paths.Unit
+	c.ModelCache, c.EnvironmentCache = paths.ModelCache, paths.EnvironmentCache
 	c.ModelCacheBytes = 100 * 1024 * 1024 * 1024
 	c.EnvironmentCacheBytes = 20 * 1024 * 1024 * 1024
-	c.Checkpoints = filepath.Join(nas, "mycelium", "checkpoints")
-	c.ModelRoot = filepath.Join(nas, "mycelium", "models")
-	c.DB = filepath.Join(c.State, "myce.db")
+	c.Checkpoints, c.ModelRoot, c.EnvironmentRoot = paths.Checkpoints, paths.Models, paths.Environments
+	c.DB, c.UploadSpoolDir = paths.Database, paths.Uploads
 
 	c.HostID, _ = os.Hostname()
 	// Live free memory already excludes the OS/driver working set. New
@@ -285,7 +283,6 @@ func PlanInstall(role, home, root, nas, queue, name string, d Detection, account
 	// Worker configs retain these unused schema values so older installers can
 	// validate a saved worker config on rollback. Only queues decide worker loss.
 	c.ProductionLossTimeout, c.DeadlineLossTimeout, c.ExperimentLossTimeout = ProductionLossAfter, DeadlineLossAfter, LossAfter
-	c.UploadSpoolDir = filepath.Join(c.State, "uploads")
 	c.UploadSpoolBytes = DefaultUploadSpoolBytes
 	c.PrivateDevices, c.NoNewPrivileges = false, true
 	// The OS preempts CPU work; an idle logical CPU is not a memory reserve.
@@ -296,13 +293,7 @@ func PlanInstall(role, home, root, nas, queue, name string, d Detection, account
 		// Control transactions and heartbeats must not share job politeness limits.
 		c.Nice, c.CPUQuota, c.MemoryMax = 0, "", "infinity"
 	}
-	c.EnvironmentRoot = filepath.Join(nas, "mycelium", "environments")
 	c.Path = filepath.Join(home, ".local", "bin") + ":" + filepath.Join(home, ".cargo", "bin") + ":/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
-	if d.OS == "linux" {
-		c.Service = filepath.Join(home, ".config", "systemd", "user", "myce-"+role+".service")
-	} else {
-		c.Service = filepath.Join(home, "Library", "LaunchAgents", "local.mycelium."+role+".plist")
-	}
 	return c, nil
 }
 func (c *ServiceConfig) WorkerInstance(instance string) error {
@@ -339,21 +330,24 @@ func (c ServiceConfig) installService() installation.Service {
 // Install is only called by an explicit install invocation. Tests use plans or
 // inject a no-op service runner and temp home; no test installs a boot service.
 func Install(ctx context.Context, c ServiceConfig, executable, token string, command func(context.Context, string, ...string) ([]byte, error)) error {
-	return installWithFiles(ctx, c, executable, token, command, installFiles{})
-}
-
-// InstallWithRollback retains the normal transaction until the caller completes
-// enrollment readiness. The returned rollback restores files and manager state.
-func InstallWithRollback(ctx context.Context, c ServiceConfig, executable, token string, command func(context.Context, string, ...string) ([]byte, error)) (func(context.Context) error, error) {
-	var rollback func(context.Context) error
-	err := installWithFiles(ctx, c, executable, token, command, installFiles{retain: func(tx *installTransaction) { rollback = tx.restore }})
-	return rollback, err
+	activation, err := beginHostInstall(ctx, c, executable, token, command)
+	if err != nil {
+		return err
+	}
+	defer activation.unlock()
+	if err := activation.Commit(); err != nil {
+		return err
+	}
+	if c.SaveSettingsOnly {
+		log.Print("queue settings and generated unit saved only; service NOT reloaded or activated; the existing ExecStart override remains effective until retired")
+	}
+	return nil
 }
 
 // previewInstall checks the installer’s shared read-only prerequisites. The
 // transaction repeats them at install time and keeps its own rollback snapshot.
 func previewInstall(ctx context.Context, c ServiceConfig, executable, token string, command func(context.Context, string, ...string) ([]byte, error)) (*StoragePreflightFailure, error) {
-	plan, err := prepareInstall(ctx, c, executable, token, command, installFiles{}, nil)
+	plan, err := prepareInstall(ctx, c, executable, token, command, installFiles{})
 	if err != nil || c.SaveSettingsOnly {
 		return nil, err
 	}
@@ -364,7 +358,7 @@ func previewInstall(ctx context.Context, c ServiceConfig, executable, token stri
 type installPreparation struct {
 	config         ServiceConfig
 	slotConfig     ServiceConfig
-	transaction    *installTransaction
+	retired        []string
 	roots          []string
 	existing       bool
 	invitation     *Invitation
@@ -374,7 +368,7 @@ type installPreparation struct {
 
 var installEnvironmentCatalogIO = checkpointIO[bool]{timeout: onboardingFilesystemStallBudget}
 
-func prepareInstall(ctx context.Context, c ServiceConfig, executable, token string, command func(context.Context, string, ...string) ([]byte, error), files installFiles, lockSlot func() error) (installPreparation, error) {
+func prepareInstall(ctx context.Context, c ServiceConfig, executable, token string, command func(context.Context, string, ...string) ([]byte, error), files installFiles) (installPreparation, error) {
 	if os.Geteuid() == 0 {
 		return installPreparation{}, ErrHostIdentity
 	}
@@ -403,11 +397,6 @@ func prepareInstall(ctx context.Context, c ServiceConfig, executable, token stri
 		return installPreparation{}, err
 	}
 	c = c.MigrateUnifiedMemoryReserve()
-	if lockSlot != nil {
-		if err := lockSlot(); err != nil {
-			return installPreparation{}, err
-		}
-	}
 	if _, err := InstallUnitPlan(ctx, c, command); err != nil {
 		return installPreparation{}, err
 	}
@@ -436,8 +425,7 @@ func prepareInstall(ctx context.Context, c ServiceConfig, executable, token stri
 		if !existing {
 			return installPreparation{}, errors.New("--save-settings-only requires an existing queue installation")
 		}
-		tx, err := snapshotInstall(ctx, c, files, command)
-		return installPreparation{config: c, transaction: tx}, err
+		return installPreparation{config: c}, nil
 	}
 	if c.Role == "queue" && c.SharedAuthority != "" && c.EnvironmentCatalog != "" {
 		_, err := installEnvironmentCatalogIO.runContext(ctx, c.EnvironmentCatalog, func() (bool, error) {
@@ -511,226 +499,25 @@ func prepareInstall(ctx context.Context, c ServiceConfig, executable, token stri
 	if err != nil {
 		return installPreparation{}, err
 	}
-	extraPaths := []string{filepath.Join(c.State, installStorageReceiptFile)}
-	if invitation != nil {
-		extraPaths = append(extraPaths, c.JoiningFile)
-	}
-	if reconciliation != nil {
-		extraPaths = append(extraPaths, filepath.Join(c.State, "slot-reconciliation.json"))
-	}
-	tx, err := snapshotInstall(ctx, c, files, command, extraPaths...)
+	retired, err := obsoleteStartDropIns(ctx, c, command)
 	if err != nil {
 		return installPreparation{}, err
 	}
-	// Preview effective overrides before publication and check again after reload.
 	if c.Detection.OS == "linux" {
-		if err := validateInstallDropIns(ctx, c, command, tx.retired...); err != nil {
+		if err := validateInstallDropIns(ctx, c, command, retired...); err != nil {
 			return installPreparation{}, err
 		}
 	}
 	if reconciliation != nil {
-		// The rollback snapshot must contain exactly the qualified slot bytes.
-		original := tx.originals[c.Binary]
-		if fleetBytesHash(original.data) != reconciliation.Slot.SHA256 || int64(len(original.data)) != reconciliation.Slot.Size {
+		slot, err := readReleaseSlot(c.Binary)
+		if err != nil || slot.SHA256 != reconciliation.Slot.SHA256 || slot.Size != reconciliation.Slot.Size {
 			return installPreparation{}, errors.New("fleet_install_changed")
 		}
 	}
 	return installPreparation{
-		config: c, slotConfig: installed, transaction: tx, roots: roots, existing: existing,
+		config: c, slotConfig: installed, retired: retired, roots: roots, existing: existing,
 		invitation: invitation, reconciliation: reconciliation, executable: data,
 	}, nil
-}
-
-func installWithFiles(ctx context.Context, c ServiceConfig, executable, token string, command func(context.Context, string, ...string) ([]byte, error), files installFiles) (result error) {
-	var unlock func()
-	defer func() {
-		if unlock != nil {
-			unlock()
-		}
-	}()
-	// Acquire before observing the unit. Otherwise a second install could see
-	// recovery's temporary stop and proceed without the first install's fences.
-	plan, err := prepareInstall(ctx, c, executable, token, command, files, func() error {
-		if c.Role != "worker" || c.HostID == "" {
-			return nil
-		}
-		if _, err := os.Lstat(filepath.Join(c.State, "fleet-publisher.pub")); os.IsNotExist(err) {
-			return nil
-		} else if err != nil {
-			return err
-		}
-		release, err := commandLock(c.State, "fleet-update.lock", false)
-		if err != nil {
-			return errors.New("fleet_helper_busy")
-		}
-		unlock = release
-		return nil
-	})
-	if err != nil {
-		return err
-	}
-	c, tx := plan.config, plan.transaction
-	if c.SaveSettingsOnly {
-		return saveQueueInstallSettings(ctx, c, tx)
-	}
-	if err := EnsureXPUHealthAccess(ctx, c, command); err != nil {
-		return err
-	}
-	existing, invitation, reconciliation := plan.existing, plan.invitation, plan.reconciliation
-	recovery := reconciliation != nil && reconciliation.Recovery != nil
-
-	recoveryStopIssued := false
-	defer func() {
-		if result != nil && (len(tx.published) > 0 || recoveryStopIssued) {
-			result = errors.Join(result, tx.restore(ctx))
-		} else if result == nil {
-			if err := tx.pruneBackups(); err != nil {
-				log.Printf("install backup retention: %v", err)
-			}
-		}
-	}()
-	mode := c.installStorageMode(installStorageWrite, plan.slotConfig)
-	warning, err := prepareInstallStorage(ctx, c, command, mode, files.storageFS)
-	if err != nil {
-		return err
-	}
-	if err := PrepareStateRoots(plan.roots...); err != nil {
-		return err
-	}
-	for _, path := range []string{filepath.Dir(c.Config), filepath.Dir(c.Service), c.State} {
-		if err = os.MkdirAll(path, 0700); err != nil {
-			return err
-		}
-	}
-	receipt, err := json.Marshal(installStorageReceipt{Warning: warning})
-	if err != nil {
-		return err
-	}
-	if recovery {
-		// Recheck the original drain, local process and slot after storage work.
-		// Stop under that evidence before publication, so an early failure can't
-		// restart an unchecked service as a side effect of file rollback.
-		if !tx.fileMatches(c.Config) || !tx.fileMatches(c.Service) {
-			return errors.New("fleet_install_changed")
-		}
-		current, err := preflightInstallSlot(ctx, plan.slotConfig, command, files.imageProbe)
-		if err != nil {
-			return err
-		}
-		if !tx.units[0].state.active || current == nil || current.Recovery == nil || *current.Recovery != *reconciliation.Recovery || current.Slot != reconciliation.Slot {
-			return errFleetRecoveryChanged
-		}
-		identity, err := EnrollmentServiceHealth(ctx, plan.slotConfig, command)
-		if err != nil || identity != current.Recovery.ServiceIdentity {
-			return errFleetRecoveryChanged
-		}
-		recoveryStopIssued = true
-		if err := tx.manager.stop(ctx, tx.units[0]); err != nil {
-			return fmt.Errorf("fleet_restart_failed: %w", err)
-		}
-	}
-	if reconciliation != nil {
-		current, err := readReleaseSlot(c.Binary)
-		if err != nil || current.SHA256 != reconciliation.Slot.SHA256 {
-			return errors.New("fleet_install_changed")
-		}
-		receipt, err := json.Marshal(reconciliation)
-		if err != nil {
-			return err
-		}
-		if err = tx.put(filepath.Join(c.State, "slot-reconciliation.json"), receipt, 0600); err != nil {
-			return err
-		}
-	}
-	if err := tx.put(filepath.Join(c.State, installStorageReceiptFile), receipt, 0600); err != nil {
-		return err
-	}
-
-	// Publication and recovery share the complete pre-install snapshot.
-	if err = tx.put(c.Binary, plan.executable, 0700); err != nil {
-		return err
-	}
-	configData, err := json.MarshalIndent(c, "", "  ")
-	if err != nil {
-		return err
-	}
-	// The service reconnects through --joining-file. Publish that address first
-	// so an interrupted repair can reconnect; repeating the same repair then
-	// reconciles a config publication that did not finish.
-	if invitation != nil {
-		invitationData, err := json.Marshal(invitation)
-		if err != nil {
-			return err
-		}
-		if err = tx.put(c.JoiningFile, invitationData, 0600); err != nil {
-			return err
-		}
-	}
-	if err = tx.put(c.Config, configData, 0600); err != nil {
-		return err
-	}
-	if c.EnvironmentFile == "" && !existing && invitation == nil {
-		credentialData := []byte("MYCE_TOKEN=" + strconv.Quote(token) + "\nMYCE_QUEUE=" + strconv.Quote(c.Queue) + "\n")
-		if err = tx.put(c.Credentials, credentialData, 0600); err != nil {
-			return err
-		}
-	}
-	if c.Role == "worker" && c.Detection.OS == "linux" {
-		// Runtime settings are an installed artifact, not ambient upgrade input.
-		if _, err = os.Lstat(c.GPUEnvironmentFile()); errors.Is(err, os.ErrNotExist) {
-			if err = tx.put(c.GPUEnvironmentFile(), []byte(gpuRuntimeEnvironment(os.Environ())), 0600); err != nil {
-				return err
-			}
-		} else if err != nil {
-			return err
-		}
-
-	}
-	if err = tx.putServiceDefinition(c); err != nil {
-		return err
-	}
-	if c.Detection.OS == "linux" {
-		if err = tx.retireObsolete(ctx); err != nil {
-			return err
-		}
-		if _, err = command(ctx, "systemctl", "--user", "daemon-reload"); err != nil {
-			return err
-		}
-		if c.Role == "worker" {
-			if err = ValidateWorkerServiceEnvironment(ctx, c, RealClock{}, command); err != nil {
-				return err
-			}
-		}
-		if err = validateInstallDropIns(ctx, c, command); err != nil {
-			return err
-		}
-		if _, err = command(ctx, "systemctl", "--user", "enable", "--now", filepath.Base(c.Service)); err != nil {
-			return err
-		}
-		if existing && !recovery {
-			_, err = command(ctx, "systemctl", "--user", "restart", filepath.Base(c.Service))
-		}
-	} else {
-		if err = ValidateWorkerServiceEnvironment(ctx, c, RealClock{}, command); err != nil {
-			return err
-		}
-		if tx.units[0].state.loaded && !recovery {
-			if err = tx.manager.stop(ctx, tx.units[0]); err != nil {
-				return err
-			}
-		}
-		_, err = command(ctx, "launchctl", "bootstrap", "gui/"+strconv.Itoa(os.Getuid()), c.Service)
-		if err == nil {
-			err = tx.manager.waitActivity(ctx, tx.units[0], true)
-		}
-		if err == nil {
-			err = tx.retireInterimKeepAwake(ctx)
-		}
-	}
-	if err == nil && files.retain != nil {
-		files.retain(tx)
-	}
-	return err
 }
 
 func ReadServiceConfig(path string) (ServiceConfig, error) {
