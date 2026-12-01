@@ -41,6 +41,10 @@ func exitCode(err error) int {
 	if errors.As(err, &submitRefusal) {
 		return submitRefusal.ExitCode()
 	}
+	var devExit *myce.DevCommandExit
+	if errors.As(err, &devExit) {
+		return devExit.Code
+	}
 	var e *exitError
 	if errors.As(err, &e) {
 		return e.code
@@ -52,7 +56,7 @@ func waitError(code int, message string) error { return &exitError{code, errors.
 func waitCommand(ctx context.Context, args []string, out, errOut io.Writer) error {
 	command := queueCLI(out, errOut, false)
 	command.ParentContext = func(ctx context.Context) (context.Context, context.CancelFunc) {
-		return waitParentContext(ctx, os.Getppid(), time.Second, os.Getppid)
+		return myce.ContextUntilParentExit(ctx, os.Getppid(), time.Second, os.Getppid)
 	}
 	_, err := command.Dispatch(ctx, "wait", args)
 	return err

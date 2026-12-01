@@ -7,12 +7,13 @@ import (
 	"runtime"
 	"strings"
 
+	"mycelium/internal/authoring"
 	"mycelium/internal/cli"
 	"mycelium/internal/myce"
 )
 
 func queueCLI(out, errOut io.Writer, status bool) cli.CLI {
-	return cli.CLI{ReadSpec: readJobSpec, In: os.Stdin, Out: out, Err: errOut, Open: func(options cli.Authority) (cli.Connection, error) {
+	return cli.CLI{ReadSpec: authoring.ReadJobSpec, In: os.Stdin, Out: out, Err: errOut, Open: func(options cli.Authority) (cli.Connection, error) {
 		auth := myce.ClientAuthority{Config: options.Config, Joining: options.Joining}
 		if options.Owner {
 			client, err := auth.OwnerClient(options.Address, options.Token)

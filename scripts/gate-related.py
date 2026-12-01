@@ -325,6 +325,15 @@ def select(base):
                 'TestProfileFileCapacityRefusal', 'TestProfileQueueFailurePersistsIntent',
                 'TestProfileDevReceiptRecoveryAndWait', 'TestScenarioWorker'))
             continue
+        if path.parent == pathlib.Path('internal/skillbundle'):
+            packages.setdefault(pathlib.Path('cmd/myce'), set()).add('TestSkillVersionAndReleaseCommandsDoNotRefresh')
+        if name in ('internal/myce/dev_command.go', 'internal/myce/client_parent.go'):
+            packages.setdefault(pathlib.Path('cmd/myce'), set()).update((
+                test for source in ('dev_command_test.go', 'dev_command_ready_test.go',
+                                    'dev_command_pty_test.go', 'wait_parent_test.go')
+                for test in re.findall(r'^func (Test\w+)\(',
+                                       (pathlib.Path('cmd/myce') / source).read_text(), re.M)))
+            continue
         if name == 'internal/myce/file_import_client.go':
             packages.setdefault(pathlib.Path('cmd/myce'), set()).add('TestProfileImportInterruptedAndRecovered')
             continue
@@ -332,6 +341,17 @@ def select(base):
             packages.setdefault(pathlib.Path('cmd/myce'), set()).update((
                 'TestOneCommandEnrollmentEndToEnd', 'TestEnrollmentDrainHasSeparateInstallBudget',
                 'TestInstalledServiceArgv'))
+            continue
+        if name in ('internal/authoring/resolve.go', 'internal/authoring/source_linkage.go', 'internal/authoring/native_metadata.go'):
+            packages.setdefault(pathlib.Path('internal/authoring'), set()).add('TestSpecResolveRejectsEscapingInputMappings')
+            packages.setdefault(pathlib.Path('cmd/myce'), set()).update((
+                'TestSpecResolveNativeAdapterMetadata', 'TestMachOLinkageResolveAndPortability',
+                'TestPortabilityCLIAdapterReadOnly', 'TestPortabilityCLINativeMetadataDoesNotExecute',
+                'TestPortabilityCLIRealAPILargeLock', 'TestScenarioWorker'))
+            continue
+        if name == 'internal/authoring/conversion.go':
+            packages.setdefault(pathlib.Path('cmd/myce'), set()).update((
+                'TestAdapterConvertNativeStarterAndDogfood', 'TestAdapterConvertQueueReadableInlineLock'))
             continue
         if path.parent == pathlib.Path('internal/authoring'):
             packages.setdefault(pathlib.Path('internal/authoring'), set()).add('TestAdapterQuality')

@@ -186,7 +186,7 @@ func projectDoctorWithAuthority(ctx context.Context, args []string, out, errOut 
 			add("dependencies: shared_inputs."+name, "blocked", "consumer", "make the declared local shared input readable before run")
 		}
 	}
-	request, local, err := resolveInput(*adapter, "", *entry, true)
+	request, local, err := authoring.ResolveInput(*adapter, "", *entry, true)
 	if err != nil {
 		add("dependencies", "blocked", "consumer", "correct the selected entry and make its source and local dependencies readable")
 		checks[len(checks)-1].Evidence = err.Error()
@@ -198,10 +198,10 @@ func projectDoctorWithAuthority(ctx context.Context, args []string, out, errOut 
 			return finish()
 		}
 	}
-	for _, finding := range local.findings {
+	for _, finding := range local.Findings {
 		addFinding("dependencies: ", finding)
 	}
-	if len(local.findings) == 0 {
+	if len(local.Findings) == 0 {
 		add("dependencies", "ready", "", "local resolve checks passed; run stages local inputs and source automatically")
 	}
 	if authErr != nil {

@@ -32,7 +32,7 @@ func TestDevCommandWaitsForWorkers(t *testing.T) {
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
-		done <- devCommandSession(ctx, []string{"sh", "-ec", `cd "$1"; printf started > "$2"; exec "$3" spec check --resolve .mycelium/profiles/quickstart.yaml`, "fixture", source, marker, binary}, nil, io.Discard, io.Discard)
+		done <- myce.DevCommandSession(ctx, []string{"sh", "-ec", `cd "$1"; printf started > "$2"; exec "$3" spec check --resolve .mycelium/profiles/quickstart.yaml`, "fixture", source, marker, binary}, nil, io.Discard, io.Discard)
 	}()
 	joined := false
 	defer func() {

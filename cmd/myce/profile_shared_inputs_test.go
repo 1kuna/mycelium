@@ -12,6 +12,7 @@ import (
 	"strings"
 	"testing"
 
+	"mycelium/internal/authoring"
 	"mycelium/internal/myce"
 )
 
@@ -227,14 +228,14 @@ shared_inputs: {runtime: {local: runtime, sha256: "` + tc.hash + `"` + tc.size +
 			if err := os.WriteFile(path, []byte(profile), 0600); err != nil {
 				t.Fatal(err)
 			}
-			req, findings, err := resolveInput(path, "", "", true)
+			req, findings, err := authoring.ResolveInput(path, "", "", true)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if tc.name == "derive size" && (len(findings.findings) != 0 || req.Spec.SharedInputs["runtime"].SizeBytes != ref.SizeBytes) {
+			if tc.name == "derive size" && (len(findings.Findings) != 0 || req.Spec.SharedInputs["runtime"].SizeBytes != ref.SizeBytes) {
 				t.Fatalf("resolve: %+v %+v", req.Spec.SharedInputs, findings)
 			}
-			if tc.want != "" && (len(findings.findings) != 1 || !strings.Contains(findings.findings[0].Problem, tc.want)) {
+			if tc.want != "" && (len(findings.Findings) != 1 || !strings.Contains(findings.Findings[0].Problem, tc.want)) {
 				t.Fatalf("resolve: %+v", findings)
 			}
 			var out bytes.Buffer

@@ -57,7 +57,7 @@ func runReceiptWait(ctx context.Context, submit func(io.Writer) error, parentPID
 	}
 	fmt.Fprintf(errOut, "%s submitted%s: project %s, key %s\n", r.JobID, reused, r.Project, r.Key)
 	command := cli.CLI{Out: out, Err: errOut, ParentContext: func(ctx context.Context) (context.Context, context.CancelFunc) {
-		return waitParentContext(ctx, parentPID, time.Second, os.Getppid)
+		return myce.ContextUntilParentExit(ctx, parentPID, time.Second, os.Getppid)
 	}}
 	return command.FollowRunJob(ctx, c, &myce.Job{ID: r.JobID, State: r.Status, Spec: r.Spec}, r.Project, r.Key, true, outDir)
 }

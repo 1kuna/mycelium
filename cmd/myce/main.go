@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"mycelium/internal/myce"
+	"mycelium/internal/skillbundle"
 )
 
 func main() {
@@ -43,7 +44,7 @@ func main() {
 	versionProbe := len(os.Args) > 1 && (os.Args[1] == "version" || os.Args[1] == "--version" || os.Args[1] == "-v")
 	// Release tooling may invoke an unreleased candidate during assembly.
 	if len(os.Args) > 1 && os.Args[1] != "release" && !versionProbe && !strings.HasPrefix(os.Args[1], "_") && os.Args[1] != "skill" && os.Args[1] != "resident" {
-		localSkillInstaller(os.Stderr).refresh(localSkillDirs())
+		skillbundle.New(myce.BuildVersion, os.Stderr).Refresh(skillbundle.LocalDirs())
 	}
 	if err := run(os.Args[1:]); err != nil && !errors.Is(err, flag.ErrHelp) {
 		var resultErr *ResultError
@@ -114,7 +115,7 @@ func runWithJoiningDiscovery(args []string, probe myce.MachineProbe, joiningDisc
 	if args[0] == "dev" && len(args) > 1 && args[1] == "--" {
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
-		return devCommandSession(ctx, args[2:], os.Stdin, os.Stdout, os.Stderr)
+		return myce.DevCommandSession(ctx, args[2:], os.Stdin, os.Stdout, os.Stderr)
 	}
 	if args[0] == "version" || args[0] == "--version" || args[0] == "-v" {
 		_, err := queueCLI(os.Stdout, os.Stderr, false).Dispatch(context.Background(), "version", args[1:])
