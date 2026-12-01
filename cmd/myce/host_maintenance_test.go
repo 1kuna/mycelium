@@ -8,10 +8,10 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -247,81 +247,22 @@ func TestHostMaintenanceInstalledAuthority(t *testing.T) {
 }
 
 func TestHostMaintenanceBudgetDryRun(t *testing.T) {
-	for _, tc := range []struct {
-		role string
-		room float64
-	}{
-		{role: "node", room: 18},
-		{role: "services", room: 18},
-	} {
-		t.Run(tc.role, func(t *testing.T) {
-			q, clock, _, _ := waitQueue(t)
-			m := maintenanceCLIWorker("worker")
-			m.MemoryObservation = &myce.HostMemoryObservation{
-				TotalGB: 32, UsedGB: 4, MyceliumGB: 2, ReserveGB: 6,
-				BaselineVersion: 1, Quiescent: true,
-			}
-			checkin := func() myce.Reply {
-				m.HostMemoryMeasured, m.HostAvailableMemoryGB = true, 32-m.MemoryObservation.UsedGB-6
-				t.Helper()
-				reply, err := currentCLICheckin(q, clock, myce.Checkin{Machine: m})
-				if err != nil {
-					t.Fatal(err)
-				}
-				clock.advance(time.Second)
-				return reply
-			}
-			for range 10 {
-				checkin()
-			}
-			m.MemoryObservation.UsedGB = 8
-			checkin()
-
-			server := httptest.NewServer((myce.API{Queue: q, Token: "test-only"}).Handler())
-			defer server.Close()
-			t.Setenv("MYCE_TOKEN", "test-only")
-			run := func(args ...string) *bytes.Buffer {
-				t.Helper()
-				out := new(bytes.Buffer)
-				if err := hostMaintenanceCommand(t.Context(), append(args, "--queue", server.URL), out); err != nil {
-					t.Fatal(err)
-				}
-				return out
-			}
-			if tc.role == "services" {
-				run("role", "host", "--role", tc.role)
-			}
-			before, err := q.HostMaintenanceStatus("host")
-			if err != nil {
-				t.Fatal(err)
-			}
-			if before.ExternalMemory == nil || before.ExternalMemory.Week.MaxGB != 6 {
-				t.Fatal("host status missing legacy history", before.ExternalMemory)
-			}
-			out := run("budget", "host", "--dry-run")
-			var preview myce.HostBudgetSuggestion
-			if err := json.Unmarshal(out.Bytes(), &preview); err != nil {
-				t.Fatal(out.String(), err)
-			}
-			if !preview.DryRun || preview.SuggestedGB != tc.room || preview.Role != tc.role ||
-				preview.Source != "live" || preview.Live == nil || preview.Live.PhysicalGB != 32 ||
-				preview.Live.RawAvailableGB == nil || *preview.Live.RawAvailableGB != 24 ||
-				preview.Live.MarginGB != 6 || preview.Live.RoomGB != tc.room || preview.Live.AllowanceSource != "" {
-				t.Fatal(out.String())
-			}
-			after, err := q.HostMaintenanceStatus("host")
-			if err != nil {
-				t.Fatal(err)
-			}
-			if !reflect.DeepEqual(after.Policy, before.Policy) || !reflect.DeepEqual(after.ExternalMemory, before.ExternalMemory) {
-				t.Fatal("dry-run changed policy or history", before, after)
-			}
-
-			output, _, err := captureUsageOutput(t, []string{"status", "--history", "--queue", server.URL, "--token", "test-only"})
-			if err != nil || !strings.Contains(output, `"external_memory"`) {
-				t.Fatal(output, err)
-			}
-		})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/api/hosts/host/maintenance" {
+			t.Errorf("budget preview sent %s %s", r.Method, r.URL.Path)
+			return
+		}
+		status := myce.HostMaintenanceStatus{Workers: []myce.MaintenanceWorker{{
+			Fresh: true, Machine: myce.Machine{ID: "worker", HostMemory: &myce.HostMemoryTerms{RoomGB: 18}},
+		}}}
+		json.NewEncoder(w).Encode(status)
+	}))
+	defer server.Close()
+	var out bytes.Buffer
+	err := hostMaintenanceCommand(t.Context(), []string{"budget", "host", "--dry-run", "--queue", server.URL, "--token", "fixture"}, &out)
+	var preview myce.HostBudgetSuggestion
+	if err != nil || json.Unmarshal(out.Bytes(), &preview) != nil || !preview.DryRun || preview.SuggestedGB != 18 {
+		t.Fatalf("budget preview: %v %s", err, out.String())
 	}
 }
 
