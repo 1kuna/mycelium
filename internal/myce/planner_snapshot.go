@@ -129,6 +129,12 @@ func (q *Queue) plannerMachine(m *Machine) planner.Machine {
 	if m.HostHealth != nil && m.HostHealth.DrainReason != "" {
 		pm.InterruptionRisk++
 	}
+	for _, lease := range q.s.PreparationPlans {
+		if lease.Machine == m.ID && lease.Session == m.Session && lease.Kind == "environment" && !lease.Started && lease.StopAt == nil {
+			pm.InterruptionRisk++
+			break
+		}
+	}
 	for _, d := range m.Devices {
 		view := d.machine(*m)
 		pm.Devices = append(pm.Devices, q.plannerDevice(&view))
@@ -188,14 +194,47 @@ func projectScarcity(machines []planner.Machine) {
 	}
 }
 
-func (q *Queue) plannerJob(j *Job, reports []*Machine, targets map[string][]*Machine, offers map[plannerRoute]plannerOffer, scan *placementScan, active map[string]int) planner.Job {
-	match := q.priorityMatch(j.Spec)
+func (q *Queue) plannerDemand(j *Job, match PriorityMatch) planner.Job {
 	tier := planner.Tier(len(q.effectivePriorityPolicy().Tiers) - 1 - match.Index)
 	pj := planner.Job{ID: j.ID, Project: j.Spec.Project, Tier: tier, QueuedAt: j.Queued,
-		Front: int(j.Front), Continuation: j.Dependency != nil, AvoidUntil: make(map[string]time.Time), Estimates: make(map[string]planner.Estimate)}
+		Front: int(j.Front), Continuation: j.Dependency != nil}
 	if j.Spec.Deadline != nil {
 		pj.Deadline = *j.Spec.Deadline
 	}
+	return pj
+}
+
+func (q *Queue) plannerOrder(j *Job) planner.Job {
+	match := q.priorityMatch(j.Spec)
+	pj := q.plannerDemand(j, match)
+	key := fairUsageKey(match.Tier, fairResourceFamily(j.Spec), j.Spec.Project)
+	pj.Fairness = int(decayed(q.s.FairUsage[key], q.clock.Now()) / q.weight(j.Spec.Project))
+	return pj
+}
+
+func (q *Queue) plannerTurn(m *Machine, scan *placementScan, excluded map[string]bool) *Job {
+	candidates := q.candidates(m, scan).jobs
+	if len(candidates) == 0 {
+		return nil
+	}
+	demands := make([]planner.Job, 0, len(candidates))
+	for _, candidate := range candidates {
+		if !excluded[candidate.ID] {
+			demands = append(demands, q.plannerOrder(candidate))
+		}
+	}
+	demand := planner.Place(planner.Snapshot{Demands: demands}, q.clock).Turn
+	for _, candidate := range candidates {
+		if candidate.ID == demand {
+			return candidate
+		}
+	}
+	return nil
+}
+
+func (q *Queue) plannerJob(j *Job, reports []*Machine, targets map[string][]*Machine, offers map[plannerRoute]plannerOffer, scan *placementScan, active map[string]int) planner.Job {
+	match := q.priorityMatch(j.Spec)
+	pj := q.plannerDemand(j, match)
 	family := "cpu"
 	if j.State == "paused" || j.Pause != nil && (j.Pause.Until == nil || q.clock.Now().Before(*j.Pause.Until)) {
 		pj.Wait = planner.PausedByYou
@@ -220,6 +259,7 @@ func (q *Queue) plannerJob(j *Job, reports []*Machine, targets map[string][]*Mac
 	if pj.Wait != "" || pj.Blocker.Kind != "" || j.State != "queued" {
 		return pj
 	}
+	pj.AvoidUntil, pj.Estimates = make(map[string]time.Time), make(map[string]planner.Estimate)
 	for _, m := range reports {
 		route := j
 		var commandRetry, unavailable bool

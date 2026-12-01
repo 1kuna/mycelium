@@ -9,6 +9,8 @@ type Snapshot struct {
 	Machines []Machine
 	Jobs     []Job // Work waiting to start, including work with an upstream wait.
 	Running  []Attempt
+	Engines  []EngineRoute // Feasible routes for the model call whose turn it is.
+	Demands  []Job         // Demands competing for the next model or preparation turn.
 }
 
 // Memory quantities are bytes. A unified device uses the host's RAM pool.
@@ -196,4 +198,6 @@ type Plan struct {
 	Starts  []Start
 	Moves   []Move
 	Waiting map[string]Reason // Exactly one entry per waiting job without a start.
+	Engine  string            // Engine route selected for this call, if any.
+	Turn    string            // Demand selected for this model or preparation turn.
 }

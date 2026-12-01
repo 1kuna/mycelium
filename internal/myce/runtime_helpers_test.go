@@ -71,7 +71,7 @@ func (w Worker) prepareExtensionFiles(j *Job, stateDir string) error {
 }
 
 func (q *Queue) pick(m *Machine, scans ...*placementScan) *Job {
-	return q.immediateCandidate(q.candidate(m, nil, scans...), m)
+	return q.immediateCandidate(q.candidates(m, scans...).pick(nil), m)
 }
 
 func (q *Queue) fanOutCandidate(j *Job, m *Machine) *Job {
@@ -270,4 +270,8 @@ func (s *waitStateIndex) read(request WaitRequest) ([]WaitState, <-chan struct{}
 
 func (s *waitStateIndex) wait(ctx context.Context, request WaitRequest) (WaitReply, error) {
 	return s.waitFor(ctx, request, time.Duration(request.Seconds)*time.Second)
+}
+
+func (q *Queue) issuePreparation(m *Machine, kind, key string) HostLaunch {
+	return q.issuePreparationFor(m, kind, key, q.plannerTurn(m, q.placementScan(), nil))
 }

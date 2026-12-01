@@ -209,7 +209,7 @@ func testServerForEnvironments(t *testing.T, q *Queue) string {
 	return s.URL
 }
 
-func TestEnvironmentPlacementBuildAndAssignmentUseSameOrdering(t *testing.T) {
+func TestReadyEnvironmentStartsBeforeOptionalModelAffinity(t *testing.T) {
 	q, _ := fixture(t)
 	r := binaryRecipe(t, "fake")
 	q.ConfigureEnvironments(EnvironmentCatalog{Environments: map[string]map[string]EnvironmentRecipe{"tool": {"fake": r}}})
@@ -226,15 +226,11 @@ func TestEnvironmentPlacementBuildAndAssignmentUseSameOrdering(t *testing.T) {
 	s.Environment.Name = "tool"
 	s.Needs.Model = "model"
 	j := submit(t, q, s)
-	if check(t, q, warmSoftware, nil).Job != nil {
-		t.Fatal("software-only worker stole preferred model-ready placement")
+	if got := check(t, q, warmSoftware, nil).Job; got == nil || got.ID != j.ID {
+		t.Fatal("runnable route waited for optional model affinity", got)
 	}
-	if len(check(t, q, warmModel, nil).EnvironmentPlan) != 1 {
-		t.Fatal("cold environment placement deadlocked behind a software-ready peer")
-	}
-	warmModel.Environments = []string{r.Key}
-	if got := check(t, q, warmModel, nil).Job; got == nil || got.ID != j.ID {
-		t.Fatal("both-ready worker did not receive job", got)
+	if got := check(t, q, warmModel, nil); got.Job != nil || len(got.EnvironmentPlan) != 0 {
+		t.Fatal("running job left a duplicate build or assignment", got)
 	}
 }
 

@@ -61,6 +61,35 @@ func (suite suite) placement(t *testing.T) {
 }
 
 func (suite suite) waits(t *testing.T) {
+	t.Run("preparation follows queued demand and admits only the ready environment", func(t *testing.T) {
+		f := suite.newScenarioFleet(t, cpuNode)
+		builder := f.workers[cpuNode]
+		builder.EnvironmentBuilder = true
+		f.workers[cpuNode] = builder
+		f.noOffer(cpuNode)
+
+		cold := func(name, class, pin string) *Job {
+			s := scenarioJob()
+			s.Name, s.Class = name, class
+			s.Environment = &Environment{Backend: "uv", LockFile: "requirements.txt", Python: "3.12",
+				Files: map[string][]byte{"requirements.txt": []byte(pin + "\n")}}
+			return f.submit(s)
+		}
+		lower := cold("background", "experiment", "fixture-low==1.0.0")
+		f.advance(time.Second)
+		higher := cold("urgent", "production", "fixture-high==1.0.0")
+		reply := f.noOffer(cpuNode)
+		if len(reply.EnvironmentPlan) != 1 || reply.EnvironmentPlan[0].Launch.Demand != higher.ID {
+			t.Fatalf("expected the higher-tier demand's preparation: %+v", reply.EnvironmentPlan)
+		}
+		builder.Environments = []string{reply.EnvironmentPlan[0].Key}
+		f.workers[cpuNode] = builder
+		f.succeed(f.start(cpuNode, higher.ID), cpuNode)
+		reply = f.noOffer(cpuNode)
+		if len(reply.EnvironmentPlan) != 1 || reply.EnvironmentPlan[0].Launch.Demand != lower.ID {
+			t.Fatalf("expected the remaining demand's preparation: %+v", reply.EnvironmentPlan)
+		}
+	})
 	t.Run("previous-release worker upgrade unblocks checkpoint model continuity", func(t *testing.T) {
 		f := suite.newScenarioFleet(t, cpuNode)
 		old := f.workers[cpuNode]

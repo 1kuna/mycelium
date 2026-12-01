@@ -36,7 +36,12 @@ type pending struct {
 // Place reads the clock once. Within a pass starts debit shared headroom
 // immediately, and a move never contributes free space for a start.
 func Place(s Snapshot, clock Clock) Plan {
-	p := placement{at: clock.Now(), moving: make(map[string]bool), hosts: make(map[string][]int)}
+	at := clock.Now()
+	out := Plan{Waiting: make(map[string]Reason), Engine: chooseEngine(s.Engines), Turn: nextDemand(s.Demands)}
+	if len(s.Jobs) == 0 {
+		return out
+	}
+	p := placement{at: at, moving: make(map[string]bool), hosts: make(map[string][]int)}
 	byID := make(map[string]int, len(s.Machines))
 	for _, m := range s.Machines {
 		byID[m.ID] = len(p.rooms)
@@ -52,7 +57,6 @@ func Place(s Snapshot, clock Clock) Plan {
 		}
 	}
 
-	out := Plan{Waiting: make(map[string]Reason)}
 	p.demand = make([]int, len(p.rooms))
 	var work []*pending
 	for _, j := range s.Jobs {
