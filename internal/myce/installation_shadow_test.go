@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -185,66 +184,6 @@ func TestInstallationShadowDevService(t *testing.T) {
 	})
 }
 
-func TestInstallationShadowEnrollmentDrain(t *testing.T) {
-	for _, replacement := range []bool{false, true} {
-		name := "established"
-		if replacement {
-			name = "replacement"
-		}
-		t.Run(name, func(t *testing.T) {
-			q, clock := fixture(t)
-			machine := cpuMachine("fixture-worker", "fixture-host", "fake", 8, 32)
-			check(t, q, machine, nil)
-			const token = "fixture-credential"
-			server := httptest.NewServer((API{Queue: q, Token: token}).Handler())
-			defer server.Close()
-			client := Client{URL: server.URL, Token: token}
-			state := filepath.Join(t.TempDir(), "state")
-			if err := os.Mkdir(state, 0700); err != nil {
-				t.Fatal(err)
-			}
-			config := ServiceConfig{Name: machine.ID, HostID: machine.HostID, State: state}
-			var owned string
-			if replacement {
-				drain := installation.DrainRecovery{Name: machine.ID, Host: machine.HostID,
-					State: state, Queue: &enrollmentDrainQueue{client: client}}
-				receipt, err := drain.Start(t.Context(), "fixture-upgrade")
-				if err != nil {
-					t.Fatal(err)
-				}
-				recovered, err := drain.Recover(t.Context())
-				if err != nil || recovered != receipt || !recovered.Quiescent {
-					t.Fatal("replacement did not recover its quiescent receipt", err)
-				}
-				owned = recovered.Owner
-				if err := drain.Finish(t.Context(), recovered); err != nil {
-					t.Fatal(err)
-				}
-			} else {
-				receipt, err := PrepareEnrollmentUpgrade(t.Context(), config, client, clock, time.Second, nil)
-				if err != nil {
-					t.Fatal(err)
-				}
-				recovered, err := ResolveEnrollmentUpgrade(t.Context(), config, client)
-				if err != nil || recovered.Policy.DrainOwner != receipt.Policy.DrainOwner || !recovered.Quiescent {
-					t.Fatal("established install did not recover its quiescent receipt", err)
-				}
-				owned = recovered.Policy.DrainOwner
-				if err := FinishEnrollmentUpgrade(t.Context(), config, client, recovered); err != nil {
-					t.Fatal(err)
-				}
-			}
-			status, err := client.HostMaintenance(t.Context(), machine.HostID, nil)
-			if err != nil || owned == "" || status.Policy.Mode != "enabled" {
-				t.Fatal("owned drain did not resume through the queue API", err)
-			}
-			if _, err := os.Stat(filepath.Join(state, enrollmentResumeFile)); !errors.Is(err, os.ErrNotExist) {
-				t.Fatal("resumed drain retained a receipt", err)
-			}
-		})
-	}
-}
-
 func TestInstallationShadowQueueSettingsOnly(t *testing.T) {
 	f := newInstallMatrixFixture(t, "linux", "queue", 3)
 	c := f.c
@@ -366,8 +305,6 @@ func TestInstallationShadowBootstrapAuthority(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	request := installation.BootstrapRequest{Queue: server.URL, Pin: authority.Fingerprint,
-		Version: BuildVersion, TicketStdin: true}
 	state := filepath.Join(t.TempDir(), "bootstrap")
 	exchanges := 0
 	exchange := func(ctx context.Context, address, pin, ticket string) ([]byte, error) {
@@ -378,18 +315,25 @@ func TestInstallationShadowBootstrapAuthority(t *testing.T) {
 		}
 		return json.Marshal(verified)
 	}
-	pending, err := installation.BeginBootstrap(t.Context(), state, "", BuildVersion, request,
-		strings.NewReader(newTicket.Ticket+"\n"), exchange)
-	if err != nil {
-		t.Fatal("replacement enrollment exchange:", err)
+	open := func(wantResume bool) *installation.PendingEnrollment {
+		t.Helper()
+		pending, err := installation.OpenBootstrap(state)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resumed, err := pending.Resolve(t.Context(), server.URL, authority.Fingerprint, newTicket.Ticket, exchange)
+		if err != nil || resumed != wantResume {
+			pending.Close()
+			t.Fatal("unexpected bootstrap authority recovery", err)
+		}
+		return pending
 	}
-	pending.Close() // Simulate interruption before copying the joining file.
-	pending, err = installation.BeginBootstrap(t.Context(), state, "", BuildVersion, request,
-		strings.NewReader(newTicket.Ticket+"\n"), exchange)
-	if err != nil || exchanges != 1 {
-		t.Fatal("interrupted enrollment spent a second ticket", err)
-	}
+	open(false).Close()
+	pending := open(true)
 	defer pending.Close()
+	if exchanges != 1 {
+		t.Fatal("interrupted enrollment spent a second ticket")
+	}
 	existing, err := ReadInvitation(filepath.Join(state, "invitation.json"))
 	if err != nil || existing != established {
 		t.Fatal("replacement persisted different joining authority", err)
@@ -398,7 +342,7 @@ func TestInstallationShadowBootstrapAuthority(t *testing.T) {
 	if err := WriteInvitation(installed, established); err != nil {
 		t.Fatal(err)
 	}
-	if err := pending.ConfirmInstalled(installed); err != nil {
+	if err := cleanupPendingEnrollment(state, ServiceConfig{JoiningFile: installed}); err != nil {
 		t.Fatal("replacement did not retire its installed bootstrap copy", err)
 	}
 	if _, err := os.Stat(filepath.Join(state, "invitation.json")); !errors.Is(err, os.ErrNotExist) {

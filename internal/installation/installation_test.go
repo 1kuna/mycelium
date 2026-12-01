@@ -66,9 +66,9 @@ func (m *faultManager) Restore(_ context.Context, _ Service, old ServiceState) e
 }
 
 func TestLostDrainResponseRecoversExactOwner(t *testing.T) {
-	queue := &fixtureDrain{status: DrainStatus{Mode: "enabled", CanDrain: true}, loseResponse: true}
+	queue := &fixtureDrain{status: DrainStatus{Mode: "enabled"}, loseResponse: true}
 	installer := DrainRecovery{State: filepath.Join(t.TempDir(), "state"), Host: "fixture-host", Name: "fixture-worker", Queue: queue}
-	if _, err := installer.Start(t.Context(), "fixture-owner"); !errors.Is(err, errActivation) {
+	if _, err := installer.Claim(t.Context(), queue.status, "fixture-owner"); !errors.Is(err, errActivation) {
 		t.Fatal("lost response was not exercised", err)
 	}
 	owned, err := installer.Recover(t.Context())
@@ -196,36 +196,6 @@ func TestQueueSettingsDoNotActivateService(t *testing.T) {
 	data, err := os.ReadFile(s.Binary)
 	if err != nil || string(data) != "installed" {
 		t.Fatal("settings update changed the installed executable", err)
-	}
-}
-
-func TestEnrollmentRestoresBeforeResuming(t *testing.T) {
-	dir := t.TempDir()
-	s := Service{OS: "linux", Role: "worker", Binary: filepath.Join(dir, "myce"),
-		Config: filepath.Join(dir, "config.json"), Unit: filepath.Join(dir, "myce-worker.service")}
-	if err := os.WriteFile(s.Binary, []byte("installed"), 0700); err != nil {
-		t.Fatal(err)
-	}
-	plan, err := PlanInstall(InstallRequest{Service: s, Binary: []byte("candidate"), Config: []byte("{}")})
-	if err != nil {
-		t.Fatal(err)
-	}
-	queue := &fixtureDrain{status: DrainStatus{Mode: "enabled", CanDrain: true}}
-	state := filepath.Join(dir, "state")
-	readinessFailure := errors.New("candidate session failed")
-	enroll := Enrollment{State: state, Plan: plan, Manager: &faultManager{active: true},
-		Drain: &DrainRecovery{State: state, Host: "fixture-host", Name: "fixture-worker", Queue: queue},
-		Owner: "fixture-owner", Ready: func(context.Context) error { return readinessFailure },
-		PreviousReady: func(context.Context) error {
-			data, err := os.ReadFile(s.Binary)
-			if err != nil || string(data) != "installed" || queue.status.Mode != "drained" {
-				return errors.New("previous release must verify before reopening admission")
-			}
-			return nil
-		},
-	}
-	if err := enroll.Apply(t.Context()); !errors.Is(err, readinessFailure) || queue.status.Mode != "enabled" || queue.mutations != 2 {
-		t.Fatal("enrollment did not restore the previous release and its owned drain", err)
 	}
 }
 

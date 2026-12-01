@@ -3,6 +3,7 @@ package myce
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -11,6 +12,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"mycelium/internal/installation"
 )
 
 func TestEnrollmentUpgradeRefusesQueueProtocolBeforeDrain(t *testing.T) {
@@ -169,12 +172,13 @@ func TestEnrollmentDrainRaceTimeoutRestoresPolicy(t *testing.T) {
 	// The timeout has restored enabled policy; now fail durable receipt creation.
 	tracing.Store(false)
 	state := t.TempDir()
-	if err := os.Mkdir(filepath.Join(state, enrollmentResumeFile+".tmp"), 0700); err != nil {
+	if err := os.Chmod(state, 0500); err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = os.Chmod(state, 0700) })
 	_, err = PrepareEnrollmentUpgrade(context.Background(), ServiceConfig{Name: m.ID, HostID: m.HostID, State: state}, Client{URL: server.URL, Token: "test"}, clock, time.Second, nil)
-	if err == nil {
-		t.Fatal("upgrade permitted without durable resume authority")
+	if !errors.Is(err, installation.ErrDrainIntentWrite) {
+		t.Fatal("upgrade permitted without durable resume authority", err)
 	}
 	status, e = q.HostMaintenanceStatus(m.HostID)
 	if e != nil || status.Policy.Mode != "enabled" {

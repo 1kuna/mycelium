@@ -13,15 +13,7 @@ import (
 	"mycelium/internal/installation"
 )
 
-type enrollmentResumeReceipt struct {
-	DrainOwner string    `json:"drain_owner,omitempty"`
-	Intent     bool      `json:"intent,omitempty"`
-	Host       string    `json:"host"`
-	Name       string    `json:"name"`
-	UpdatedAt  time.Time `json:"updated_at"`
-}
-
-const enrollmentResumeFile = "enrollment-resume.json"
+const enrollmentResumeFile = installation.DrainReceiptFile
 
 // ResolveEnrollmentUpgrade recovers a submitted drain using queue-side ownership.
 func ResolveEnrollmentUpgrade(ctx context.Context, c ServiceConfig, client Client) (HostMaintenanceStatus, error) {
@@ -55,6 +47,7 @@ func (q *enrollmentDrainQueue) Drain(ctx context.Context, host string, before in
 	status, err := q.client.HostMaintenance(ctx, host, &HostMaintenanceRequest{
 		Action: "drain", IfMode: before.Mode, IfUpdatedAt: &before.Updated, DrainOwner: owner,
 	})
+	q.observed = status
 	return enrollmentDrainStatus(status), err
 }
 
@@ -67,8 +60,7 @@ func (q *enrollmentDrainQueue) Resume(ctx context.Context, host string, owned in
 
 func enrollmentDrainStatus(status HostMaintenanceStatus) installation.DrainStatus {
 	return installation.DrainStatus{Mode: status.Policy.Mode, Owner: status.Policy.DrainOwner,
-		Updated: status.Policy.UpdatedAt, Quiescent: status.Quiescent,
-		CanDrain: status.Healthy && !enrollmentHasCustody(status)}
+		Updated: status.Policy.UpdatedAt, Quiescent: status.Quiescent}
 }
 
 func enrollmentHasCustody(status HostMaintenanceStatus) bool {
@@ -134,32 +126,32 @@ func PrepareEnrollmentUpgrade(ctx context.Context, c ServiceConfig, client Clien
 		if !status.Healthy && !firstEnrollment || enrollmentHasCustody(status) {
 			return status, errors.New("upgrade refused before drain: local host still has execution custody; rerun after jobs finish")
 		}
-		// Save a unique intent before crossing the queue mutation boundary.
-		owner := ID()
-		if err = saveWorkerJSON(c.State, enrollmentResumeFile, enrollmentResumeReceipt{Intent: true, Host: c.HostID, Name: c.Name, UpdatedAt: status.Policy.UpdatedAt, DrainOwner: owner}); err != nil {
-			return status, errors.Join(errors.New("cannot persist upgrade drain intent"), err)
-		}
-		mode := "enabled"
+		before := enrollmentDrainStatus(status)
 		if firstEnrollment && status.Policy.UpdatedAt.IsZero() {
-			mode = ""
+			before.Mode = ""
 		} // A new policy is absent, not stored as enabled.
-		if err = client.Call(ctx, "POST", path, HostMaintenanceRequest{Action: "drain", IfMode: mode, IfUpdatedAt: &status.Policy.UpdatedAt, DrainOwner: owner}, &status); err != nil {
+		queue := enrollmentDrainQueue{client: client}
+		drain := installation.DrainRecovery{State: c.State, Host: c.HostID, Name: c.Name, Queue: &queue}
+		_, err = drain.Claim(ctx, before, ID())
+		switch {
+		case errors.Is(err, installation.ErrDrainIntentWrite):
+			return status, err
+		case errors.Is(err, installation.ErrDrainReceiptWrite):
+			return queue.observed, errors.Join(err, undoEnrollmentDrain(ctx, c, client, queue.observed))
+		case errors.Is(err, installation.ErrDrainChanged):
+			return queue.observed, enrollmentDrainUnproven(c, queue.observed.Policy)
+		case err != nil:
 			cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 			defer cancel()
 			recovered, resolveErr := ResolveEnrollmentUpgrade(cleanup, c, client)
 			if resolveErr == nil {
 				resolveErr = FinishEnrollmentUpgrade(cleanup, c, client, recovered)
 			}
-			return status, errors.Join(err, resolveErr)
+			return queue.observed, errors.Join(err, resolveErr)
 		}
-		if status.Policy.DrainOwner != owner {
-			return status, enrollmentDrainUnproven(c, status.Policy)
-		}
+		status = queue.observed
 		receipt = status
 		owned = true
-		if err = saveWorkerJSON(c.State, enrollmentResumeFile, enrollmentResumeReceipt{Host: c.HostID, Name: c.Name, UpdatedAt: status.Policy.UpdatedAt, DrainOwner: status.Policy.DrainOwner}); err != nil {
-			return status, errors.Join(errors.New("cannot persist upgrade resume receipt"), undoEnrollmentDrain(ctx, c, client, receipt))
-		}
 		if firstEnrollment {
 			return status, nil
 		}

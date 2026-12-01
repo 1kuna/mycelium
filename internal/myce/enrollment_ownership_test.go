@@ -12,6 +12,14 @@ import (
 )
 
 // An operator's drain is a separate decision even at the same clock timestamp.
+type enrollmentResumeReceipt struct {
+	DrainOwner string    `json:"drain_owner,omitempty"`
+	Intent     bool      `json:"intent,omitempty"`
+	Host       string    `json:"host"`
+	Name       string    `json:"name"`
+	UpdatedAt  time.Time `json:"updated_at"`
+}
+
 func TestEnrollmentRecoveryPreservesOperatorDrain(t *testing.T) {
 	for _, boundary := range []string{"before-post", "after-post", "conflict", "completed-receipt"} {
 		for _, advance := range []bool{false, true} {

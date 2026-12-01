@@ -12,10 +12,9 @@ import (
 // verified the matching local session, compatible protocols, and no custody.
 // Quiescent means the queue observed custody clear under the current policy.
 type DrainStatus struct {
-	Mode, Owner         string
-	Updated             time.Time
-	CanDrain, Quiescent bool
-	Unregistered        bool
+	Mode, Owner string
+	Updated     time.Time
+	Quiescent   bool
 }
 
 type DrainQueue interface {
@@ -30,6 +29,8 @@ type DrainRecovery struct {
 }
 
 var ErrDrainChanged = errors.New("enrollment drain ownership changed")
+var ErrDrainIntentWrite = errors.New("cannot persist upgrade drain intent")
+var ErrDrainReceiptWrite = errors.New("cannot persist upgrade resume receipt")
 
 type drainReceipt struct {
 	Host    string    `json:"host"`
@@ -39,9 +40,9 @@ type drainReceipt struct {
 	Updated time.Time `json:"updated_at"`
 }
 
-func (d DrainRecovery) path() string {
-	return filepath.Join(d.State, "enrollment-resume.json")
-}
+const DrainReceiptFile = "enrollment-resume.json"
+
+func (d DrainRecovery) path() string { return filepath.Join(d.State, DrainReceiptFile) }
 
 func (d DrainRecovery) read() (drainReceipt, error) {
 	var saved drainReceipt
@@ -85,43 +86,28 @@ func (d DrainRecovery) Recover(ctx context.Context) (DrainStatus, error) {
 	return DrainStatus{}, ErrDrainChanged
 }
 
-// Start records an intent before the compare-and-set request. A lost response
-// leaves the intent for Recover instead of minting a second owner on retry.
-func (d DrainRecovery) Start(ctx context.Context, owner string) (DrainStatus, error) {
-	if owner == "" || d.Host == "" || d.Name == "" {
+// Claim records the requested owner before mutating the observed queue
+// revision. The caller has verified the host's protocol and custody.
+func (d DrainRecovery) Claim(ctx context.Context, before DrainStatus, owner string) (DrainStatus, error) {
+	if owner == "" || d.Host == "" || d.Name == "" || d.State == "" {
 		return DrainStatus{}, errors.New("enrollment drain requires an installation identity and owner")
-	}
-	if err := privateDirectory(d.State); err != nil {
-		return DrainStatus{}, err
-	}
-	owned, err := d.Recover(ctx)
-	if err != nil || owned.Owner != "" {
-		return owned, err
-	}
-	before, err := d.Queue.Observe(ctx, d.Host)
-	if err != nil {
-		return DrainStatus{}, err
-	}
-	if before.Mode == "drained" || before.Mode == "disabled" {
-		before.Owner, before.Updated = "", time.Time{}
-		return before, nil
-	}
-	if !before.CanDrain {
-		return DrainStatus{}, errors.New("worker custody is not clear for enrollment")
 	}
 	beforeOwner := before
 	beforeOwner.Owner = owner
 	if err := d.save(beforeOwner, true); err != nil {
-		return DrainStatus{}, err
+		return DrainStatus{}, errors.Join(ErrDrainIntentWrite, err)
 	}
 	next, err := d.Queue.Drain(ctx, d.Host, before, owner)
 	if err != nil {
 		return DrainStatus{}, err
 	}
 	if next.Mode != "drained" || next.Owner != owner || next.Updated.IsZero() {
-		return DrainStatus{}, errors.New("queue did not confirm enrollment drain ownership")
+		return DrainStatus{}, ErrDrainChanged
 	}
-	return next, d.save(next, false)
+	if err := d.save(next, false); err != nil {
+		return next, errors.Join(ErrDrainReceiptWrite, err)
+	}
+	return next, nil
 }
 
 func (d DrainRecovery) save(status DrainStatus, intent bool) error {

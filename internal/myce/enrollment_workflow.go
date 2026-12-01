@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
@@ -376,14 +375,7 @@ func RunEnrollment(ctx context.Context, o EnrollmentOptions, setup SetupOptions,
 }
 
 func installedEnrollmentVersion(ctx context.Context, binary string) (string, error) {
-	cmd := exec.CommandContext(ctx, binary, "version", "--json")
-	for _, entry := range os.Environ() {
-		key, _, _ := strings.Cut(entry, "=")
-		if key != "MYCE_TOKEN" {
-			cmd.Env = append(cmd.Env, entry)
-		}
-	}
-	data, err := cmd.Output()
+	data, err := installation.LocalCommand(ctx, binary, "version", "--json")
 	if err != nil {
 		return "", errors.New("cannot inspect installed release version")
 	}
