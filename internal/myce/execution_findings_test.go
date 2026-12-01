@@ -77,6 +77,10 @@ func TestJobFindingsDeadEndPrivacyAndRepeatProjection(t *testing.T) {
 		if j.Finding == nil || strings.Count(text, "Next:") != 1 || strings.Contains(text, "private") || strings.Contains(text, "execution failed") {
 			t.Fatal(text)
 		}
+		compact := strings.Join(NewCompactStatus(Snapshot{Jobs: []*Job{&j}}).Lines(true), "\n")
+		if strings.Count(compact, j.Finding.What) != 1 || strings.Count(compact, j.Finding.Action) != 1 {
+			t.Fatal(compact)
+		}
 		again := statusJobValue(&j)
 		if JobReason(&again) != text {
 			t.Fatalf("second projection changed finding: %s -> %s", text, JobReason(&again))
