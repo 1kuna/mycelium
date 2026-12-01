@@ -2,7 +2,6 @@ package myce
 
 import (
 	"fmt"
-	"slices"
 	"strings"
 )
 
@@ -11,11 +10,6 @@ import (
 func withAction(h *Hold, owner, next string) *Hold {
 	h.Owner, h.Next = owner, next
 	return h
-}
-
-// retag moves a job hold to another kind, keeping its evidence.
-func (h *Hold) retag(kind, owner, next string) {
-	*h = *withAction(newHold(kind, h.Detail), owner, next)
 }
 
 // Resolve findings already carry the field, reading side and remedy. Keep that
@@ -169,81 +163,4 @@ func (q *Queue) nativeCheckProgress(candidate *Job, m *Machine, resolving bool) 
 
 func staleInventoryHold() *Hold {
 	return withAction(newHold("unknown_observation", "inventory is missing or stale"), "queue owner", "restore fresh worker observations")
-}
-
-// Kinds whose mechanism already says exactly why and who acts. Generic
-// capacity kinds may still be refined by target coverage.
-func (q *Queue) environmentHold(j *Job, m *Machine) *Hold {
-	live := q.s.Machines[m.ID]
-	if !q.inventoryFresh(live) {
-		return staleInventoryHold()
-	}
-	if environmentReady(j, m) {
-		return nil
-	}
-	key := environmentKey(j, m)
-	if j.CommandDiscovery != nil {
-		keys := environmentFailureKeys(j, m)
-		for _, r := range m.EnvironmentReports {
-			if environmentReportMatches(r, m) && slices.Contains(keys, r.Key) && q.environmentReportBlocked(r) {
-				key = r.Key
-				break
-			}
-		}
-	}
-	if e := qualifiedExtension(j, m); e != nil {
-		key = extensionPreparationKey(*e, m)
-	}
-	if key == "" {
-		return nil
-	}
-	label := "environment"
-	if extensionName.MatchString(key) {
-		label += " " + key
-	}
-	b := withAction(newHold("unprepared", "no builder has started"), "queue", "wait; the queue prepares the immutable environment before launch")
-	builder := m
-	for _, view := range q.placementTargets(live) {
-		if sameTarget(view, m) {
-			builder = view
-			break
-		}
-	}
-	if !q.environmentPreparationAvailable(builder) {
-		b.retag("waiting_for_builder", "queue owner", "wait for an eligible builder with a free preparation core, or restore builder availability")
-	}
-	startedAttempt := ""
-	for _, p := range q.s.PreparationPlans {
-		if p.Kind != "environment" || p.Machine != live.ID || p.Session != live.Session || p.Key != key {
-			continue
-		}
-		b.retag("waiting_for_builder", "queue", "wait for the offered builder to start; ask the queue owner if the offer makes no progress")
-		if p.Started {
-			startedAttempt = p.Attempt
-			b.retag("unknown_observation", "queue owner", "inspect the exact preparation attempt and restore its report")
-			b.Detail = "preparation attempt " + startedAttempt + " authorized; no matching builder report observed"
-			break
-		}
-	}
-	for _, r := range live.EnvironmentReports {
-		if r.Key != key || startedAttempt != "" && r.Attempt != startedAttempt || !environmentReportMatches(r, m) {
-			continue
-		}
-		switch r.State {
-		case "building":
-			b.retag("building", "builder", "wait for preparation to finish; inspect environment logs if progress stalls")
-			b.Detail = "builder reports " + r.State
-			if r.Attempt != "" {
-				b.Detail += " for preparation attempt " + r.Attempt
-			}
-		case "failed", "uploading":
-			b.retag("deterministically_failed", ownerConsumer, "inspect the recorded failure for the frozen environment build")
-			b.Detail = environmentFailureReason(r, j.Spec.Logs != "none")
-			if environmentFailureKind(r) == "transient" {
-				b.retag("waiting_for_builder", ownerQueue, "wait for the recorded retry")
-			}
-			holdSource(b, "matching environment preparation report")
-		}
-	}
-	return b
 }

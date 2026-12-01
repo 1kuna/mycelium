@@ -107,13 +107,7 @@ func failedJobFinding(j *Job, raw string) *JobFinding {
 		return f
 	}
 	if cause != nil {
-		if d := cause.Finalization; d != nil && cause.Operation == "outputs" {
-			return outputFinding(d)
-		}
-		if f := resourceStopFinding(j, cause); f != nil {
-			return f
-		}
-		if f := launchFinding(cause); f != nil {
+		if f := recordedExecutionFinding(j, cause); f != nil {
 			return f
 		}
 	}
@@ -139,8 +133,7 @@ func failedJobFinding(j *Job, raw string) *JobFinding {
 			"resubmit; if it repeats, report the job ID to the queue owner."}
 	}
 	if cause != nil && cause.Class == "command_exit" && cause.ExitCode != nil {
-		return &JobFinding{"command_exit", findingOwnerJob,
-			fmt.Sprintf("Your command exited with code %d; Mycelium recorded no guard stop or infrastructure fault for this attempt.", *cause.ExitCode),
+		return &JobFinding{"command_exit", findingOwnerJob, fmt.Sprintf("Your command exited with code %d.", *cause.ExitCode),
 			"read the job's log (`myce logs`) and fix the command."}
 	}
 	if f := signalFinding(j); f != nil {
@@ -151,9 +144,7 @@ func failedJobFinding(j *Job, raw string) *JobFinding {
 		if e := safeExecutionEvidence(j.ExecutionEvidence, j.Attempt); e != nil && e.Main == executionNotStarted {
 			boundary = " before the main command started"
 		}
-		return &JobFinding{"recorded_failure", findingOwnerUnknown,
-			fmt.Sprintf("Mycelium recorded a failure at %s (%s)%s; these facts alone do not establish who caused it.", cause.Operation, cause.Class, boundary),
-			"report the job ID and attempt to the queue owner to inspect the recorded boundary and worker lifecycle evidence."}
+		return &JobFinding{"recorded_failure", findingOwnerUnknown, "Mycelium recorded a failure at " + cause.String() + boundary + ".", reportExecution}
 	}
 	if !strings.HasPrefix(raw, "command failed: ") && !strings.HasPrefix(raw, "execution failed") {
 		return nil // Lifecycle decisions with their own plain reason (deadlines, checks).
@@ -235,68 +226,80 @@ var outputFindingActions = map[string]string{
 	"check_output_too_large": "reduce the size of %s.",
 }
 
-func outputFinding(d *FinalizationDetail) *JobFinding {
-	output := "the declared output"
-	if d.Output != "" {
-		output = strconv.Quote(d.Output)
-	}
-	ran := "Your command finished"
-	if d.CommandExitCode != nil {
-		ran = "Your command exited 0"
-	}
-	problem := finalizationErrors[d.Error]
-	if action, ok := outputFindingActions[d.Error]; ok {
-		return &JobFinding{"output_" + d.Error, findingOwnerJob,
-			fmt.Sprintf("%s, but %s broke the output contract at %s (%s), so Mycelium failed the job instead of accepting a partial result.", ran, output, strings.ReplaceAll(d.Step, "_", " "), problem),
-			fmt.Sprintf(action, output)}
-	}
-	return &JobFinding{"output_publication", findingOwnerMycelium,
-		fmt.Sprintf("%s, but Mycelium could not save %s at %s (%s).", ran, output, strings.ReplaceAll(d.Step, "_", " "), problem),
-		"resubmit; if it repeats, report the job ID to the queue owner."}
-}
+const (
+	reportExecution = "report the job ID and attempt to the queue owner to inspect worker lifecycle evidence."
+	retryExecution  = "resubmit; if it repeats, report the job ID to the queue owner."
+	memoryAction    = "declare more memory (`needs.host_memory_gb`, or `needs.memory: auto`) or reduce the job's memory use."
+)
 
-func resourceStopFinding(j *Job, c *RuntimeCause) *JobFinding {
-	switch c.Class {
-	case rssLimitExceeded:
-		what := "Mycelium stopped your command because its memory use passed the limit resolved from your declaration."
-		action := "declare more memory (`needs.host_memory_gb`, or `needs.memory: auto`) or reduce the job's memory use."
+// The attempt's sanitized cause supplies the evidence. Status and wait attach
+// the same code, owner and action without rebuilding the diagnosis from text.
+func recordedExecutionFinding(j *Job, c *RuntimeCause) *JobFinding {
+	f := JobFinding{Owner: findingOwnerJob}
+	switch {
+	case c.Operation == "outputs" && c.Finalization != nil:
+		d := c.Finalization
+		if action, ok := outputFindingActions[d.Error]; ok {
+			output := "the declared output"
+			if d.Output != "" {
+				output = strconv.Quote(d.Output)
+			}
+			return &JobFinding{"output_" + d.Error, findingOwnerJob, d.String() + ".", fmt.Sprintf(action, output)}
+		}
+		return &JobFinding{"output_publication", findingOwnerMycelium, d.String() + ".", retryExecution}
+	case c.Class == rssLimitExceeded:
+		f.Code, f.Action = "memory_limit", memoryAction
+		f.What = "Mycelium stopped your command at the resolved memory limit"
 		if e := c.RSSLimit; e != nil {
-			if d := safeMemoryRoom(e.MemoryRoom); d != nil {
-				return &JobFinding{"memory_capacity", findingOwnerMycelium,
-					fmt.Sprintf("Mycelium stopped exploratory work at its %s capacity bound: %g GiB computed room, %g GiB capacity from %s, %g GiB other charges and %g GiB pending growth.", gib(float64(e.LimitBytes)), d.RoomGB, d.CapacityGB, d.CapacitySource, d.ChargeGB, d.PendingGB),
-					"keep the same job and key; Mycelium retries with the measured demand when capacity is available."}
+			f.What += ": " + e.String()
+			if e.MemoryRoom != nil {
+				f.Code, f.Owner = "memory_capacity", findingOwnerMycelium
+				f.Action = "keep the same job and key; Mycelium retries with the measured demand when capacity is available."
 			}
-			what = fmt.Sprintf("Mycelium stopped your command because its sampled memory reached %s, above the %s limit resolved from your declaration.", gib(float64(e.ObservedBytes)), gib(float64(e.LimitBytes)))
-			action = fmt.Sprintf("declare at least %s (`needs.host_memory_gb`, or `needs.memory: auto`) or reduce the job's memory use.", gib(float64(e.ObservedBytes)))
 		}
-		return &JobFinding{"memory_limit", findingOwnerJob, what, action}
-	case wallTimeLimit:
-		limit := "its declared"
+	case c.Class == wallTimeLimit:
+		f.Code, f.What = "wall_time_limit", "Mycelium stopped your command at its declared wall_time"
 		if j.Spec.WallTime != "" {
-			limit = "its declared " + j.Spec.WallTime
+			f.What += " of " + j.Spec.WallTime
 		}
-		return &JobFinding{"wall_time_limit", findingOwnerJob,
-			fmt.Sprintf("Mycelium stopped your command when it reached %s wall_time.", limit),
-			"raise `wall_time`, or checkpoint and mark the job resumable so a retry continues."}
-	case diskLimitExceeded:
-		return &JobFinding{"disk_limit", findingOwnerJob,
-			"The host denied further writes because the attempt reached its declared disk bound.",
-			"raise `disk` (input, output or checkpoint bytes) to what the job writes, or write less."}
-	case "oom":
+		f.Action = "raise `wall_time`, or checkpoint and mark the job resumable so a retry continues."
+	case c.Class == diskLimitExceeded:
+		f.Code, f.What = "disk_limit", "The attempt reached its declared disk bound"
+		f.Action = "raise `disk` (input, output or checkpoint bytes) to what the job writes, or write less."
+	case c.Class == "oom":
+		f.Code, f.Action, f.What = "out_of_memory", memoryAction, "The host's memory guard stopped the command for running out of memory"
 		if c.Operation == "launch" {
-			action := "declare more host memory (`needs.host_memory_gb`) or reduce the job's memory use."
+			f.What = "The attempt hit its enforced memory ceiling while starting"
+			f.Action = "declare more host memory (`needs.host_memory_gb`) or reduce the job's memory use."
 			if j.Spec.Needs.cpuOnly() {
-				action = "raise `needs.memory_gb` for this CPU job or reduce its memory use, then resubmit."
+				f.Action = "raise `needs.memory_gb` for this CPU job or reduce its memory use, then resubmit."
 			}
-			return &JobFinding{"out_of_memory", findingOwnerJob,
-				"The attempt hit its enforced memory ceiling while starting your command.",
-				action}
 		}
-		return &JobFinding{"out_of_memory", findingOwnerJob,
-			"The host's memory guard stopped your command for running out of memory.",
-			"declare more memory (`needs.host_memory_gb`, or `needs.memory: auto`) or reduce the job's memory use."}
+	case c.Operation == "input_staging" && modelSnapshotMessages[c.Predicate] != "":
+		f.Code, f.What = c.Predicate, "Your command never started: "+modelSnapshotMessages[c.Predicate]
+		f.Action = "correct the snapshot declaration or source access, then resubmit."
+	case c.Operation == "input_staging" && c.Predicate == "" &&
+		(c.Class == "io_error" || c.Class == "timeout" || c.Class == "storage_full" || c.Class == "connection_refused"):
+		return stagingInfrastructureFinding(c, false)
+	case c.Operation == "input_staging" && (c.Class == "input_unavailable" || c.Class == "invalid_input"):
+		f.Code, f.What = "input_unavailable", "Mycelium could not stage a declared input before running ("+c.String()+")"
+		f.Action = "check that every declared input exists, is readable and is unchanged, then resubmit."
+	case c.Class == machoLibraryMissing:
+		f.Code, f.What = "library_missing", "Your command could not start because a non-system library is missing ("+c.String()+")"
+		f.Action = "bundle and relink the library, or build a self-contained binary."
+	case c.Class == "tools_missing" && len(c.MissingTools) > 0:
+		f.Code, f.What = "tools_missing", "Your command could not start: "+missingToolsReason(c.Host, c.MissingTools)
+		f.Action = "declare the tools in `needs.tools` so placement picks a host that has them, or bundle them."
+	case c.Predicate == "command_start" || c.Predicate == "environment_prepare" || c.Predicate == "native_workdir_containment":
+		f.Code, f.What = "launch_"+c.Predicate, "Your command never started: "+c.Reason
+		f.Action = "fix the command or environment declaration, then resubmit."
+	case c.Operation == "launch":
+		f = JobFinding{"launch_failed", findingOwnerUnknown, "Mycelium recorded a startup failure before the main command started (" + c.String() + ")", reportExecution}
+	default:
+		return nil
 	}
-	return nil
+	f.What += "."
+	return &f
 }
 
 var ceilingReason = regexp.MustCompile(`^command failed: exceeded its ([0-9.]+) GiB memory ceiling$`)
@@ -312,51 +315,13 @@ func memoryExhaustedFinding(j *Job, raw string) *JobFinding {
 			"Your command ran out of memory, and no host with more memory is available to retry it.", reduce}
 	case strings.HasPrefix(raw, "needs more memory than any eligible host allows"):
 		return &JobFinding{"memory_exceeds_hosts", findingOwnerJob,
-			"Your command ran out of memory, and the memory it needs " + strings.TrimPrefix(raw, "needs more memory than any eligible host allows ") + " exceeds every host it may run on.",
+			"Your command ran out of memory, and its inferred memory demand exceeds every eligible host.",
 			"reduce the job's memory use, or allow it on hosts with more memory."}
 	}
 	if m := ceilingReason.FindStringSubmatch(raw); m != nil {
 		return &JobFinding{"memory_limit", findingOwnerJob,
 			fmt.Sprintf("The host's memory ceiling stopped your command at its %s GiB declaration.", m[1]),
 			"declare more memory (`needs.host_memory_gb`, or `needs.memory: auto`) or reduce the job's memory use."}
-	}
-	return nil
-}
-
-func launchFinding(c *RuntimeCause) *JobFinding {
-	switch {
-	case c.Operation == "input_staging" && c.Predicate == "model_snapshot_mismatch":
-		return &JobFinding{"model_snapshot_mismatch", findingOwnerJob,
-			"The declared model snapshot is missing files or its content failed size, hash or format verification; your command never started.",
-			"repair the source snapshot or its declaration, then resubmit."}
-	case c.Operation == "input_staging" && c.Predicate != "" && modelSnapshotMessages[c.Predicate] != "":
-		return &JobFinding{c.Predicate, findingOwnerJob,
-			"Your command never started: " + modelSnapshotMessages[c.Predicate] + ".",
-			"correct the snapshot declaration or source access, then resubmit."}
-	case c.Operation == "input_staging" && c.Predicate == "" && (c.Class == "io_error" || c.Class == "timeout" || c.Class == "storage_full" || c.Class == "connection_refused"):
-		return stagingInfrastructureFinding(c, false)
-	case c.Class == machoLibraryMissing:
-		what := "Your binary needs a non-system library the host does not have, so it never started."
-		if l := c.Linkage; l != nil {
-			what = fmt.Sprintf("Your binary %q needs the non-system library %q, which the host does not have, so it never started.", l.Binary, l.Library)
-		}
-		return &JobFinding{"library_missing", findingOwnerJob, what, "bundle and relink the library, or build a self-contained binary."}
-	case c.Class == "tools_missing" && len(c.MissingTools) > 0:
-		return &JobFinding{"tools_missing", findingOwnerJob,
-			fmt.Sprintf("The host lacked the tools %s, so your command never started.", strings.Join(c.MissingTools, ", ")),
-			"declare the tools in `needs.tools` so placement picks a host that has them, or bundle them."}
-	case c.Operation == "input_staging" && (c.Class == "input_unavailable" || c.Class == "invalid_input"):
-		return &JobFinding{"input_unavailable", findingOwnerJob,
-			fmt.Sprintf("Mycelium could not stage a declared input before running (%s).", c.String()),
-			"check that every declared input exists, is readable and is unchanged, then resubmit."}
-	case c.Predicate == "command_start" || c.Predicate == "environment_prepare" || c.Predicate == "native_workdir_containment":
-		return &JobFinding{"launch_" + c.Predicate, findingOwnerJob,
-			"Your command never started: " + c.Reason + ".",
-			"fix the command or environment declaration, then resubmit."}
-	case c.Operation == "launch":
-		return &JobFinding{"launch_failed", findingOwnerUnknown,
-			fmt.Sprintf("Mycelium recorded a startup failure at %s before the main command started (%s); no payload exit is established.", c.Operation, c.Class),
-			"report the job ID and attempt to the queue owner to inspect startup and worker lifecycle evidence."}
 	}
 	return nil
 }
@@ -413,5 +378,3 @@ func plural(n int, word string) string {
 	}
 	return fmt.Sprintf("%d %ss", n, word)
 }
-
-func gib(bytes float64) string { return fmt.Sprintf("%.1f GiB", bytes/(1<<30)) }
