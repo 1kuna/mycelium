@@ -109,6 +109,8 @@ type Job struct {
 	Losses                int              `json:"losses"`
 	InfrastructureRetries int              `json:"infrastructure_retries"`
 	PreemptionCount       int              `json:"preemption_count"`
+	ReleaseConfirmed      bool             `json:"release_confirmed"`
+	Reason                string           `json:"reason"`
 	DiagnosticCode        string           `json:"diagnostic_code"`
 	Pause                 *json.RawMessage `json:"pause"`
 	PauseRevision         uint64           `json:"pause_revision"`
@@ -163,6 +165,18 @@ type Machine struct {
 	HostAvailableMemoryGB float64            `json:"host_available_memory_gb"`
 	FreeHostMemoryGB      float64            `json:"free_host_memory_gb"`
 	CapabilityProfile     *CapabilityProfile `json:"capability_profile"`
+	Devices               []Device           `json:"devices,omitempty"`
+}
+type Device struct {
+	ID            string  `json:"id"`
+	Platform      string  `json:"platform"`
+	Identity      string  `json:"identity"`
+	Fingerprint   string  `json:"fingerprint"`
+	Selector      string  `json:"selector"`
+	MemoryMode    string  `json:"memory_mode"`
+	TotalMemoryGB float64 `json:"total_memory_gb"`
+	BudgetGB      float64 `json:"budget_gb"`
+	FreeMemoryGB  float64 `json:"free_memory_gb"`
 }
 type RunningRelease struct {
 	Version string `json:"version"`

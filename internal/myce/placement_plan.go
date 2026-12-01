@@ -1,6 +1,7 @@
 package myce
 
 import (
+	"maps"
 	"slices"
 	"sort"
 
@@ -16,6 +17,7 @@ type placementPlan struct {
 	jobs             []*Job
 	slots            []*ModelSlot
 	calls            []HostObligation
+	obligations      map[string]HostObligation
 	stops            int
 	cost             int
 	preparations     bool
@@ -55,22 +57,66 @@ func (p *placementPlan) addSlot(s *ModelSlot) {
 		}
 	}
 }
-func (q *Queue) applyPlacement(p *placementPlan, demand *Job) {
+func (q *Queue) releaseMoves(p *placementPlan, demand string) []planner.Move {
+	var moves []planner.Move
 	for _, j := range p.jobs {
+		move := planner.Move{Job: j.ID, From: j.Machine, ForJob: demand, Attempt: planner.AttemptKey{Number: j.Attempt, Session: j.Session}}
 		if y := p.yields[j.ID]; y != nil {
-			q.stopForScarceYield(j, demand, y)
-		} else {
-			q.stopBatchFor(j, demand)
+			move.Destination = &planner.Start{Job: j.ID, Machine: y.Destination}
 		}
+		moves = append(moves, move)
+	}
+	add := func(o HostObligation, machine string) {
+		if p.obligations == nil {
+			p.obligations = make(map[string]HostObligation)
+		}
+		key := obligationKey(o)
+		p.obligations[key] = o
+		moves = append(moves, planner.Move{Slot: key, From: machine, ForJob: demand})
 	}
 	for _, s := range p.slots {
-		q.preemptSlot(s, demand)
+		add(HostObligation{Engine: &HostEngineExecution{Machine: s.Machine, Session: s.Session, Model: s.Model, Device: s.Device, Attempt: s.Attempt}}, s.Machine)
 	}
 	for _, c := range p.calls {
-		q.preemptObligation(c, demand)
+		add(c, c.Call.Machine)
 	}
 	if p.preparations {
-		q.preemptPreparations(p.machine, demand)
+		for _, attempt := range slices.Sorted(maps.Keys(q.s.PreparationPlans)) {
+			l := q.s.PreparationPlans[attempt]
+			if l.Machine == p.machine.ID && l.Session == p.machine.Session {
+				add(HostObligation{Launch: &l}, l.Machine)
+			}
+		}
+	}
+	return moves
+}
+
+func (q *Queue) applyPlacement(p *placementPlan, demand *Job, moves []planner.Move) {
+	for _, move := range moves {
+		if move.ForJob != demand.ID {
+			continue
+		}
+		if move.Slot != "" {
+			o, ok := p.obligations[move.Slot]
+			if !ok {
+				continue
+			}
+			if o.Launch != nil {
+				q.applyPreparationRelease(p.machine, o, demand)
+			} else {
+				q.preemptObligation(o, demand)
+			}
+			continue
+		}
+		j := q.s.Jobs[move.Job]
+		if j == nil || j.Machine != move.From || j.Session != move.Attempt.Session || j.Attempt != move.Attempt.Number {
+			continue
+		}
+		if move.Destination == nil {
+			q.stopBatchFor(j, demand)
+		} else if y := p.yields[j.ID]; y != nil && y.Destination == move.Destination.Machine {
+			q.stopForScarceYield(j, demand, y)
+		}
 	}
 }
 
@@ -197,8 +243,6 @@ func (q *Queue) ordinaryRoomPlan(j *Job, m *Machine, batch bool) (*placementPlan
 	return best, best == nil && batch
 }
 func (q *Queue) roomPlanWithBatch(j *Job, m *Machine, batch, releaseBatch bool, yieldPlans ...map[string]*ScarceHostYield) *placementPlan {
-	if batch {
-	}
 	m = q.launchCapacityProjection(j, m)
 	p := &placementPlan{machine: m, preparations: true}
 	if len(yieldPlans) > 0 {

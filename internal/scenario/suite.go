@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -789,6 +790,60 @@ func (suite suite) production(t *testing.T) {
 				f.leave(smallGPU, false)
 				f.succeed(f.resume(peerGPU, a.ID, generation, saved, progress), peerGPU)
 			}
+		})
+	}
+	for _, target := range []string{"legacy device", "reported device", "fan-out"} {
+		t.Run("release frees capacity while publishing on "+target, func(t *testing.T) {
+			role := smallGPU
+			if target == "fan-out" {
+				role = cpuNode
+			}
+			f := suite.newScenarioFleet(t, role)
+			worker := f.workers[role]
+			worker.MaxJobs = 0
+			if target == "reported device" {
+				worker.Devices = []Device{{ID: "0", Platform: worker.GPU, Identity: "fixture-device", Fingerprint: "fixture-runtime",
+					Selector: "0", MemoryMode: "fixed", TotalMemoryGB: worker.TotalMemoryGB, BudgetGB: worker.TotalMemoryGB, FreeMemoryGB: worker.TotalMemoryGB}}
+			}
+			f.workers[role] = worker
+			f.noOffer(role)
+			low, high := scenarioAccelerator(), production()
+			low.Needs.MemoryGB, high.Needs.MemoryGB = worker.TotalMemoryGB, worker.TotalMemoryGB
+			if target == "fan-out" {
+				low, high = scenarioJob(), scenarioJob()
+				high.Class = "production"
+				high.FanOut = &FanOut{Pieces: []FanOutPiece{{Key: "first"}, {Key: "second"}}}
+			}
+			low.Needs.CPUCores, high.Needs.CPUCores = worker.CapabilityProfile.LogicalCPUs, worker.CapabilityProfile.LogicalCPUs
+			a := f.start(role, f.submit(low).ID)
+			f.advance(time.Second)
+			release := scenarioResult(a)
+			release.ReleaseOnly = true
+			f.call("/api/workers/complete", release, nil)
+			pending := f.expect(a.ID, "running", "")
+			if !pending.ReleaseConfirmed || len(pending.Copies) != 1 || !pending.Copies[0].ReleaseConfirmed ||
+				len(pending.OutputRefs) != 0 || !strings.Contains(pending.Reason, "awaiting final result") {
+				t.Fatalf("release lost custody evidence or accepted a result: %+v", pending)
+			}
+
+			demand := f.submit(high)
+			var b *Job
+			if target == "fan-out" {
+				b = f.start(role, "")
+				if b.Batch == nil || b.Batch.Parent != demand.ID {
+					t.Fatalf("free capacity did not materialize a production piece: %+v", b)
+				}
+			} else {
+				b = f.start(role, demand.ID)
+			}
+			if got := f.expect(a.ID, "running", ""); got.PreemptionCount != 0 {
+				t.Fatalf("publication was preempted: %+v", got)
+			}
+			f.expectRefusal(f.client.Call(f.ctx, http.MethodPost, "/api/workers/started", scenarioResult(a), nil), http.StatusConflict)
+			launch := HostLaunch{Kind: "batch", Key: a.ID, Attempt: strconv.Itoa(a.Attempt), Machine: a.Machine, Session: a.Session}
+			f.expectRefusal(f.client.Call(f.ctx, http.MethodPost, "/api/workers/launch", launch, nil), http.StatusConflict)
+			f.succeed(a, role)
+			f.expect(b.ID, "running", role)
 		})
 	}
 	t.Run("lower class waits while production runs", func(t *testing.T) {

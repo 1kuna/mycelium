@@ -71,7 +71,7 @@ func (q *Queue) plannerTargetWait(j *Job, m *Machine, scan *placementScan) plann
 			scan.groupFences[m] = q.groupDemandFence(m)
 		}
 	}
-	candidate, reason := q.plannerCandidate(j, m, scan)
+	candidate, reason := q.plannerCandidate(j, m, scan, nil)
 	if reason.Kind != "" {
 		return reason
 	}

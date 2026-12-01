@@ -35,6 +35,7 @@ type ReleaseRoute struct {
 	Readiness          int // Ready, loading, then cold.
 	TransferSeconds    float64
 	Completion         *Completion
+	Moves              []Move
 }
 
 type Completion struct {
@@ -67,9 +68,9 @@ func CompareCompletion(a, b Completion, stable bool) (int, bool) {
 	return order, true
 }
 
-func chooseReleaseRoute(routes []ReleaseRoute) string {
+func chooseReleaseRoute(routes []ReleaseRoute) ReleaseRoute {
 	if len(routes) == 0 {
-		return ""
+		return ReleaseRoute{}
 	}
 	return slices.MinFunc(routes, func(a, b ReleaseRoute) int {
 		order := cmp.Or(prefer(!a.RecheckRAM, !b.RecheckRAM),
@@ -84,5 +85,5 @@ func chooseReleaseRoute(routes []ReleaseRoute) string {
 		}
 		return cmp.Or(cmp.Compare(a.TransferSeconds, b.TransferSeconds),
 			cmp.Compare(a.Machine, b.Machine), cmp.Compare(a.ID, b.ID))
-	}).ID
+	})
 }

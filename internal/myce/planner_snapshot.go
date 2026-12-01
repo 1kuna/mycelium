@@ -369,7 +369,7 @@ func (q *Queue) plannerJob(j *Job, reports []*Machine, targets map[string][]*Mac
 			continue
 		}
 		for _, target := range targets[m.ID] {
-			candidate, wait := q.plannerCandidate(route, target, scan)
+			candidate, wait := q.plannerCandidate(route, target, scan, nil)
 			if candidate == nil {
 				continue
 			}
@@ -498,20 +498,46 @@ func (q *Queue) enrolledRouteWait(j *Job) planner.Reason {
 	return planner.Reason{}
 }
 
-// Project the worker's current launch contract. Future release estimates do
-// not qualify an immediate offer.
-func (q *Queue) plannerCandidate(j *Job, m *Machine, scan *placementScan) (*Job, planner.Reason) {
+// Project the worker's launch contract. A release pass can choose work that
+// needs a projected release, but that capacity never authorizes an offer.
+func (q *Queue) plannerCandidate(j *Job, m *Machine, scan *placementScan, releases map[batchResourceKey]batchResourceRoom) (*Job, planner.Reason) {
+	afterRelease := releases != nil
 	if !q.preemptionPlacementAllows(j, m) {
 		return nil, planner.Reason{}
 	}
 	if fence := scan.groupFences[m]; fence != nil && fence.ID != j.ID && q.comparePriority(j.Spec, fence.Spec) >= 0 {
 		return nil, planner.Reason{}
 	}
-	if !j.Spec.extensionJob() && !j.Spec.cpuFallback() &&
+	if afterRelease {
+		if j.State != "queued" || q.environmentFailureBlocked(j, m) || !q.yieldPlacementAllows(j, m) {
+			return nil, planner.Reason{}
+		}
+		if j.Spec.childFanOut() {
+			return q.fanOutCandidateWithResources(j, m, releases), planner.Reason{}
+		}
+		if len(m.groupMembers) > 0 && !q.mayNeedCards(j, m) || !q.checkpointReady(j, m) {
+			return nil, planner.Reason{}
+		}
+	}
+	if !afterRelease && !j.Spec.extensionJob() && !j.Spec.cpuFallback() &&
 		(!memorySizingTargetShapeFits(j, m) || j.Spec.Needs.cpuOnly() && m.GPU != "cpu") {
 		return nil, planner.Reason{}
 	}
 	policy := q.offerPolicyHold(j, m)
+	if afterRelease {
+		if policy != nil {
+			return nil, planner.Reason{}
+		}
+		if scan.measuredRoutes != nil && m.GPU == "cpu" && plainCommandWork(j.Spec) {
+			if scan.measuredRoutes[m] == nil {
+				scan.measuredRoutes[m] = make(map[string]bool)
+			}
+			scan.measuredRoutes[m][j.ID] = true
+		}
+		if m.GPU == "cpu" && j.Spec.cpuFallback() && q.gpuTargetFits(j, scan) {
+			return nil, planner.Reason{}
+		}
+	}
 	if policy != nil && policy.Kind == "reservation" && j.ScarceHostYield != nil && !q.yieldPlacementAllows(j, m) {
 		reason := q.yieldWaitReason(j)
 		if reason == "" {
@@ -519,7 +545,8 @@ func (q *Queue) plannerCandidate(j *Job, m *Machine, scan *placementScan) (*Job,
 		}
 		return j, planner.Reason{Kind: planner.CannotRun, Code: scarceHostYieldCause, Summary: reason}
 	}
-	if start := q.fleetStartReservation(j); start != nil && (!q.fleetStartReserves(start, m) || !q.fleetProofFresh(m.Fleet)) {
+	start := q.fleetStartReservation(j)
+	if start != nil && (!q.fleetStartReserves(start, m) || !q.fleetProofFresh(m.Fleet) || afterRelease && !q.batchSlotFree(m, j)) {
 		return nil, planner.Reason{}
 	}
 	if j.Spec.childFanOut() {
@@ -542,7 +569,7 @@ func (q *Queue) plannerCandidate(j *Job, m *Machine, scan *placementScan) (*Job,
 	var blocked *Job
 	var wait planner.Reason
 	variants := extensionJobs(j, m, true)
-	if len(variants) == 0 && j.Spec.extensionJob() && j.Spec.ExtensionCheck == nil {
+	if !afterRelease && len(variants) == 0 && j.Spec.extensionJob() && j.Spec.ExtensionCheck == nil {
 		for _, candidate := range extensionJobs(j, m, false) {
 			if !memorySizingTargetShapeFits(candidate, m) {
 				continue
@@ -565,6 +592,17 @@ func (q *Queue) plannerCandidate(j *Job, m *Machine, scan *placementScan) (*Job,
 	}
 	for i, candidate := range variants {
 		if !memorySizingTargetShapeFits(candidate, m) || !toolsFit(candidate, m) {
+			continue
+		}
+		if afterRelease {
+			if !nativeNetworkFits(candidate, m) || !sharedInputsFit(candidate.Spec, m) || !q.batchCPUCeilingFits(candidate, m, scan) {
+				continue
+			}
+			candidate = q.sizeQualifiedCandidate(j, candidate, m, i)
+			if (start == nil || q.fits(candidate, m, m.FreeMemoryGB)) &&
+				q.capReasonFor(candidate, m) == "" && q.batchResourcesFitWithScan(candidate, m, releases) {
+				return candidate, planner.Reason{}
+			}
 			continue
 		}
 		if !nativeNetworkFits(candidate, m) {
