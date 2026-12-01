@@ -404,12 +404,6 @@ func (q *Queue) captureObservation(id string, contexts ...context.Context) (*Que
 }
 
 func (q *Queue) captureStatusObservation(id string, options *statusOptions, contexts ...context.Context) (*Queue, fileStoreObservation, error) {
-	return q.captureObservationInputs(id, options, false, contexts...)
-}
-
-// Efficiency diagnostics only mutate live jobs in their detached view. They can
-// borrow the immutable settled projections across commits, like streamed status.
-func (q *Queue) captureObservationInputs(id string, options *statusOptions, borrowSettled bool, contexts ...context.Context) (*Queue, fileStoreObservation, error) {
 	started := readWallStart(q.observeRead)
 	// Serialize just the memory copy. Parallel read-locked captures can all
 	// consume CPU while a waiting heartbeat writer must wait for every one.
@@ -435,7 +429,7 @@ func (q *Queue) captureObservationInputs(id string, options *statusOptions, borr
 	q.freezeContactView(v)
 
 	s := q.s
-	if id == "" && !borrowSettled {
+	if id == "" {
 		v.efficiencyView = q.efficiencyView
 	}
 	healthEvents, externalMemory := s.Health.Events, maps.Clone(s.ExternalMemory)
@@ -531,7 +525,7 @@ func (q *Queue) captureObservationInputs(id string, options *statusOptions, borr
 				s.Submissions[key] = r
 			}
 		}
-		if id == "" && !borrowSettled {
+		if id == "" {
 			files = q.captureFileStoreStatus()
 			// One allocation-free pass over every retained job; cheaper under
 			// q.mu than copying each envelope into the detached view (#585).
@@ -656,7 +650,7 @@ func (q *Queue) captureObservationInputs(id string, options *statusOptions, borr
 		// mutates it. Share it rather than copying and charging all retained
 		// work to every paged read, which refused pages with
 		// projection_capacity_exceeded once history outgrew a request's share.
-		if borrowSettled || options != nil && options.stream || v.observationSelection != nil && !v.observationSelection.ids[key] {
+		if options != nil && options.stream || v.observationSelection != nil && !v.observationSelection.ids[key] {
 			continue
 		}
 		if err = chargeProjectionValue(requestContext(contexts), input); err != nil {
@@ -692,9 +686,6 @@ func (q *Queue) captureObservationInputs(id string, options *statusOptions, borr
 	for key, job := range detached.State.Jobs {
 		if options != nil && options.stream {
 			continue // Project cancellation into the private row, never borrowed history.
-		}
-		if borrowSettled && frozen[key] != nil {
-			continue // Efficiency does not consume cancellation projections.
 		}
 		if original := custody.s.Jobs[key]; original != nil && (v.observationSelection == nil || v.observationSelection.ids[key]) {
 			if original.CancelledAt != nil || original.FanOut != nil {
