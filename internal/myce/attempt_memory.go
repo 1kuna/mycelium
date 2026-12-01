@@ -446,6 +446,7 @@ func (w Worker) observeAttemptMemoryWith(a *memoryAttempt, j Job, groups func() 
 		once.Do(func() {
 			cancel()
 			<-hostDone
+			var perCardPeak float64
 			peak = sampledMemoryPeak(peak, a.peak())
 			if device != nil {
 				deadline := time.NewTimer(attemptMemorySamplePeriod)
@@ -453,12 +454,16 @@ func (w Worker) observeAttemptMemoryWith(a *memoryAttempt, j Job, groups func() 
 				select {
 				case r := <-device:
 					peak = sampledMemoryPeak(peak, r.peak)
+					perCardPeak = r.perCardPeak
 				case <-deadline.C:
 					peak = sampledMemoryPeak(peak, &AttemptMemoryPeak{DeviceUnavailable: deviceMemoryTimeout})
 				}
 			}
 			if shadow != nil {
 				peak = shadow.finishPeak(peak, clock.Now(), attemptMemorySamplePeriod)
+				if perCardPeak > 0 && peak != nil && peak.Learned != nil && peak.Learned.Card.Complete {
+					peak.Learned.Card.PeakGB = perCardPeak
+				}
 			}
 		})
 		return peak
@@ -661,6 +666,7 @@ func (a *memoryAttempt) currentHostMemory(clock Clock) *CurrentHostMemory {
 
 type deviceMemoryResult struct {
 	peak               *AttemptMemoryPeak
+	perCardPeak        float64
 	unreported, shared bool
 }
 
@@ -677,6 +683,7 @@ func (w Worker) observeDeviceMemoryWith(ctx context.Context, inventory func() (m
 		peak := &AttemptMemoryPeak{DeviceUnavailable: deviceMemoryNoSample}
 		unreported := false
 		var growth processMemoryGrowth
+		var perCardPeak float64
 		sampling := deviceSampling{start: started}
 		if discreteXPU {
 			// Completion timestamps ran up to 2.93 ms past two cycles in
@@ -688,7 +695,7 @@ func (w Worker) observeDeviceMemoryWith(ctx context.Context, inventory func() (m
 				sampling.fail(deviceMemoryNoSample)
 			}
 			peak.DeviceSampling = sampling.finish(clock.Now(), period)
-			result <- deviceMemoryResult{peak: peak, unreported: unreported}
+			result <- deviceMemoryResult{peak: peak, perCardPeak: perCardPeak, unreported: unreported}
 		}()
 		var sampleTick <-chan time.Time
 		if len(ticks) > 0 {
@@ -742,7 +749,7 @@ func (w Worker) observeDeviceMemoryWith(ctx context.Context, inventory func() (m
 						cardGB[id] = reading.device
 						gb, pinned = gb+reading.device, pinned+reading.system
 						pinnedKnown = pinnedKnown && reading.systemKnown
-						sampling.cardMaxGB = max(sampling.cardMaxGB, reading.device)
+						perCardPeak = max(perCardPeak, reading.device)
 					}
 				} else {
 					gb, _, err = w.attemptDeviceMemoryReading(ctx, ids, fs, nil, known)

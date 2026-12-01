@@ -342,9 +342,6 @@ func (s *shadowFootprintSampler) finishPeak(peak *AttemptMemoryPeak, end time.Ti
 		// The card footprint is the device counter. Its terminal coverage
 		// already checks the end gap using the original sampler timestamps.
 		card = memoryRunPool{PeakGB: device.MaxGB, Complete: true}
-		if device.cardMaxGB > 0 {
-			card.PeakGB = device.cardMaxGB
-		}
 	}
 	out.Learned = &memoryRunPeaks{RAM: ram, Card: card}
 	return &out

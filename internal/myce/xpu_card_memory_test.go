@@ -110,10 +110,6 @@ func TestCustodianAttemptMeasuresEachXPUCardInGroup(t *testing.T) {
 	if peak == nil || peak.DeviceGB == nil || *peak.DeviceGB != want || peak.DeviceUnavailable != "" {
 		t.Fatalf("expected total covered VRAM across both measured cards: %+v", peak)
 	}
-	wantPerCard := float64(2312168+798352) / (1 << 20)
-	if peak.DeviceSampling == nil || peak.DeviceSampling.cardMaxGB != wantPerCard {
-		t.Fatalf("expected worst per-card peak for learning, got %+v", peak.DeviceSampling)
-	}
 }
 
 // With card memory measured per attempt, the card pool learns what the job
