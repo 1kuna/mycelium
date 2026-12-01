@@ -83,8 +83,7 @@ func CheckInstalledExtension(ctx context.Context, c Client, options InstalledExt
 // Qualification reports belong to the root checked; they are not transferred
 // to an installed worker. Inspect local configuration even with explicit queue
 // credentials, which bypass installed authority resolution.
-func ExtensionCheckRootWarning(config, root string) string {
-	workerRoot := InstalledExtensionRoot(config)
+func extensionCheckRootWarning(workerRoot, root string) string {
 	if workerRoot == "" {
 		return ""
 	}
@@ -101,17 +100,6 @@ func ExtensionCheckRootWarning(config, root string) string {
 	return fmt.Sprintf("WARNING: checking extension root %q; installed worker extension root is %q. The live worker is not qualified by this check. Rerun with --root %q to qualify the worker.\n", checkRoot, workerRoot, workerRoot)
 }
 
-// Read only local worker settings, without requiring queue credentials for
-// offline extension commands. Installed workers use their spool's extensions.
-func InstalledExtensionRoot(config string) string {
-	c, ok := ReadInstalledWorkerConfig(config)
-	if !ok || c.State == "" {
-		return ""
-	}
-	root, _ := filepath.Abs(filepath.Join(c.State, "extensions"))
-	return root
-}
-
 func ReadInstalledWorkerConfig(config string) (ServiceConfig, bool) {
 	if config == "" {
 		home, _ := os.UserHomeDir()
@@ -119,4 +107,78 @@ func ReadInstalledWorkerConfig(config string) (ServiceConfig, bool) {
 	}
 	c, err := ReadServiceConfig(config)
 	return c, err == nil && c.Role == "worker"
+}
+
+// LocalExtensionSession keeps the library root and the installed worker's
+// identity together for a single operation.
+type LocalExtensionSession struct {
+	Root         string
+	worker       ServiceConfig
+	installed    bool
+	explicitRoot bool
+}
+
+func OpenLocalExtensionSession(config, root, requestedHost string, explicitRoot, runtimeCheck bool) (LocalExtensionSession, error) {
+	session := LocalExtensionSession{Root: root, explicitRoot: explicitRoot}
+	if explicitRoot && !runtimeCheck {
+		return session, nil
+	}
+	session.worker, session.installed = ReadInstalledWorkerConfig(config)
+	if runtimeCheck && requestedHost != "" && (!session.installed || requestedHost != session.worker.HostID) {
+		return LocalExtensionSession{}, fmt.Errorf("runtime checks execute on the target host %q: run myce extension check there as the installation owner, or submit the useful job so the queue runs native qualification", requestedHost)
+	}
+	if !explicitRoot {
+		if installedRoot := session.installedRoot(); installedRoot != "" {
+			session.Root = installedRoot
+		}
+	}
+	return session, nil
+}
+
+func (s LocalExtensionSession) installedRoot() string {
+	if !s.installed || s.worker.State == "" {
+		return ""
+	}
+	root, _ := filepath.Abs(filepath.Join(s.worker.State, "extensions"))
+	return root
+}
+
+func (s LocalExtensionSession) CheckTarget(ctx context.Context, client Client, host, platform, device, cache string, notice io.Writer) (ExtensionCheckTarget, error) {
+	if s.installed {
+		if host == "" {
+			host = s.worker.HostID
+		}
+		if cache == "" {
+			cache = s.worker.EnvironmentCache
+		}
+		if platform == "" || platform != "cpu" && device == "" {
+			return ExtensionCheckTarget{}, errors.New("runtime check requires --gpu and (for GPUs) --device on an installed worker")
+		}
+	}
+	if s.explicitRoot {
+		fmt.Fprint(notice, extensionCheckRootWarning(s.installedRoot(), s.Root))
+	}
+	return ResolveExtensionCheckTarget(ctx, client, host, platform, device, cache)
+}
+
+type LocalExtensionInventory struct {
+	Extensions []Extension
+	Reports    []ExtensionReport
+}
+
+func (s LocalExtensionSession) Inventory(ctx context.Context, platform, device string) (LocalExtensionInventory, error) {
+	extensions, err := LocalExtensions(s.Root)
+	if err != nil {
+		return LocalExtensionInventory{}, err
+	}
+	if platform == "" {
+		for i := range extensions {
+			extensions[i].Files = nil
+		}
+		return LocalExtensionInventory{Extensions: extensions}, nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	fingerprint, _ := ExtensionFingerprint(ctx, platform, device)
+	cancel()
+	return LocalExtensionInventory{Reports: LocalExtensionReports(s.Root, platform, fingerprint)}, nil
 }

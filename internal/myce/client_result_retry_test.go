@@ -79,9 +79,7 @@ func TestResultRetryPacingCurrentPressure(t *testing.T) {
 				})}}
 				out := t.TempDir()
 				if recovery {
-					err = c.RetryTransient(ctx, func(ctx context.Context, one Client) error {
-						return one.FetchJobResult(ctx, "job", out, 0, "", nil)
-					}, nil)
+					err = c.FetchJobResultWithRetry(ctx, "job", out, 0, "", nil, nil)
 				} else {
 					err = c.DownloadResult(ctx, "job", "result.txt", filepath.Join(out, "result.txt"))
 				}

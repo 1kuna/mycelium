@@ -44,6 +44,25 @@ type Options struct {
 	Overrides      authoring.SubmissionOverrides
 }
 
+// RunSource loads the selected authoring source before preparing its durable intent.
+func RunSource(ctx context.Context, profile, adapter, entry string, options Options, notices io.Writer) (*Receipt, error) {
+	var err error
+	if profile != "" {
+		options.Profile, options.Root, options.Recipe, err = authoring.ReadProfile(profile)
+	} else {
+		options.Profile, options.Root, options.Recipe, err = authoring.ReadAdapterEntry(adapter, entry, options.Overrides.Platform)
+	}
+	if err != nil {
+		var invalid *authoring.InvalidProfile
+		var platform *authoring.PlatformError
+		if errors.As(err, &invalid) || errors.As(err, &platform) {
+			return nil, refuse(64, err.Error())
+		}
+		return nil, err
+	}
+	return Run(ctx, options, notices)
+}
+
 // Run reconciles the durable intent and returns the receipt after acceptance.
 // A typed failure can also return the receipt needed to resume later.
 func Run(ctx context.Context, options Options, notices io.Writer) (*Receipt, error) {
