@@ -2,7 +2,6 @@ package cli
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"flag"
 	"io"
@@ -44,9 +43,5 @@ func jobCommand(ctx context.Context, args []string, out io.Writer) error {
 		return err
 	}
 	request := myce.ResizeJobsRequest{Jobs: f.Args(), Project: *project, HostMemoryGB: *gb, RequestedBy: *by, Reason: *reason}
-	var receipt myce.ResizeJobsReceipt
-	if err := client.Call(ctx, "POST", "/api/jobs/resize", request, &receipt); err != nil {
-		return err
-	}
-	return json.NewEncoder(out).Encode(receipt)
+	return printQueueResponse[myce.ResizeJobsReceipt](ctx, client, "POST", "/api/jobs/resize", request, out)
 }

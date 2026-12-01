@@ -304,6 +304,11 @@ def select(base):
         if name == 'internal/myce/client_controls.go':
             packages.setdefault(cli_directory, set()).add('TestScenarioWorker')
             continue
+        if name == 'internal/myce/client_status_view.go':
+            packages.setdefault(cli_directory, set()).update((
+                'TestScenarioWorker', 'TestStatusJSONQueueCapabilities',
+                'TestStatusFullIDsAndOneBasedAttempts'))
+            continue
         client_tests = {
             'host_telemetry_capture.go': ('TestHostTelemetryCaptureLocalProbe', 'TestHostTelemetryCaptureAlignmentAndMissing'),
             'client_submit_files.go': ('TestStageLocalInputsRejectsEscapingSymlink',),
@@ -312,6 +317,7 @@ def select(base):
             'client_result_files.go': ('TestClientResultFilesStayUnderSelectedRoot', 'TestResultRetryPacingCurrentPressure'),
             'client_parent.go': ('TestWaitParentDeath', 'TestWaitParentAlreadyOrphaned'),
             'client_result_recovery.go': ('TestRecoveredResultRestartAndRetention',),
+            'environment_prune_client.go': ('TestEnvironmentPrune', 'TestEnvironmentPruneRetainedReferences'),
         }
         if path.parent == pathlib.Path('internal/myce') and path.name in client_tests:
             packages.setdefault(path.parent, set()).update(client_tests[path.name])

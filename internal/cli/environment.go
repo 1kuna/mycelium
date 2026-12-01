@@ -2,7 +2,6 @@ package cli
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"flag"
 	"io"
@@ -32,15 +31,7 @@ func environmentCommand(ctx context.Context, args []string, out io.Writer) error
 		defer client.HTTP.CloseIdleConnections()
 	}
 	if args[0] == "get" {
-		var entry myce.EnvironmentEntry
-		if err := client.Call(ctx, "GET", "/api/environments/"+url.PathEscape(f.Arg(0)), nil, &entry); err != nil {
-			return err
-		}
-		return json.NewEncoder(out).Encode(entry)
+		return printQueueResponse[myce.EnvironmentEntry](ctx, client, "GET", "/api/environments/"+url.PathEscape(f.Arg(0)), nil, out)
 	}
-	var entries []myce.EnvironmentEntry
-	if err := client.Call(ctx, "GET", "/api/environments", nil, &entries); err != nil {
-		return err
-	}
-	return json.NewEncoder(out).Encode(entries)
+	return printQueueResponse[[]myce.EnvironmentEntry](ctx, client, "GET", "/api/environments", nil, out)
 }

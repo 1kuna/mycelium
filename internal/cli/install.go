@@ -23,7 +23,7 @@ func setupCommand(args []string) error {
 	if err := RunSetupWithInstaller(args, myce.LocalMachineProbe(), home, myce.LookupWorkerAccount, myce.Install); err != nil {
 		return err
 	}
-	if len(args) > 0 && (args[0] == "install" || args[0] == "host") && !hasEnrollmentFlag(args[1:], "--dry-run") {
+	if len(args) > 0 && (args[0] == "install" || args[0] == "host") && !myce.HasSetupFlag(args[1:], "--dry-run") {
 		// An installed CLI carries this release's agent skill into each agent
 		// home on the machine; skill trouble never fails the installation.
 		if dirs := skillbundle.Dirs(home, os.Getenv("CODEX_HOME")); len(dirs) > 0 {
@@ -35,39 +35,17 @@ func setupCommand(args []string) error {
 	return nil
 }
 
-// Storage validation has per-operation progress bounds. Keep cancellation across
-// the install; service waits follow systemd and ordinary probes stay bounded.
-func boundedSetupProbe(probe myce.MachineProbe) myce.MachineProbe {
-	command, commandEnv := probe.Command, probe.CommandEnv
-	if command != nil {
-		probe.Command = myce.BoundSetupCommand(command)
-	}
-	if commandEnv != nil {
-		probe.CommandEnv = func(ctx context.Context, env map[string]string, name string, args ...string) ([]byte, error) {
-			return myce.BoundSetupCommand(func(ctx context.Context, name string, args ...string) ([]byte, error) {
-				return commandEnv(ctx, env, name, args...)
-			})(ctx, name, args...)
-		}
-	}
-	return probe
-}
-
-func RunSetupWithInstaller(args []string, probe myce.MachineProbe, home string, lookup func(string) (myce.WorkerAccount, error), install func(context.Context, myce.ServiceConfig, string, string, func(context.Context, string, ...string) ([]byte, error)) error) error {
+func RunSetupWithInstaller(args []string, probe myce.MachineProbe, home string, lookup func(string) (myce.WorkerAccount, error), install myce.SetupInstaller) error {
 	setupContext := myce.SetupTimeout
 	if len(args) > 0 && (args[0] == "install" || args[0] == "uninstall") {
 		setupContext = context.WithCancel
-		probe = boundedSetupProbe(probe)
+		probe = myce.BoundSetupProbe(probe)
 	}
-	return setupCommandWithInstallerTimeout(args, probe, home, lookup, func(ctx context.Context, c myce.ServiceConfig, executable, token string, command func(context.Context, string, ...string) ([]byte, error)) error {
-		if err := myce.EnsureSetupServiceSession(ctx, c, command); err != nil {
-			return err
-		}
-		return install(ctx, c, executable, token, command)
-	}, setupContext)
+	return setupCommandWithInstallerTimeout(args, probe, home, lookup, myce.SetupWithServiceSession(install), setupContext)
 }
 
-func setupCommandWithInstallerTimeout(args []string, probe myce.MachineProbe, home string, lookup func(string) (myce.WorkerAccount, error), install func(context.Context, myce.ServiceConfig, string, string, func(context.Context, string, ...string) ([]byte, error)) error, setupTimeout func(context.Context) (context.Context, context.CancelFunc)) error {
-	if len(args) >= 2 && args[0] == "install" && args[1] == "worker" && hasEnrollmentFlag(args[2:], "--enroll") {
+func setupCommandWithInstallerTimeout(args []string, probe myce.MachineProbe, home string, lookup func(string) (myce.WorkerAccount, error), install myce.SetupInstaller, setupTimeout func(context.Context) (context.Context, context.CancelFunc)) error {
+	if len(args) >= 2 && args[0] == "install" && args[1] == "worker" && myce.HasSetupFlag(args[2:], "--enroll") {
 		return enrollmentCommand(args, probe, home, lookup)
 	}
 	operator := len(args) >= 2 && args[0] == "host" && args[1] == "install"

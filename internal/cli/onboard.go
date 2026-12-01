@@ -83,19 +83,14 @@ func parseEnrollmentCLI(args []string) (myce.EnrollmentOptions, error) {
 	}
 	return o, nil
 }
-func enrollmentCommand(args []string, probe myce.MachineProbe, home string, lookup func(string) (myce.WorkerAccount, error)) (resultErr error) {
-	return enrollmentCommandWithTiming(args, boundedSetupProbe(probe), home, lookup, myce.RealClock{}, nil, context.WithCancel)
-}
-
-func enrollmentCommandWithTiming(args []string, probe myce.MachineProbe, home string, lookup func(string) (myce.WorkerAccount, error), clock myce.Clock, wait func(context.Context, time.Duration) error, setupTimeout func(context.Context) (context.Context, context.CancelFunc)) (resultErr error) {
+func enrollmentCommand(args []string, probe myce.MachineProbe, home string, lookup func(string) (myce.WorkerAccount, error)) error {
+	probe = myce.BoundSetupProbe(probe)
 	o, err := parseEnrollmentCLI(args)
 	if err != nil {
 		return err
 	}
-	return myce.RunEnrollment(o, probe, home, clock, wait, setupTimeout,
+	return myce.RunEnrollment(o, probe, home, myce.RealClock{}, nil, context.WithCancel,
 		func(args []string, installer myce.SetupInstaller) error {
-			return setupCommandWithInstallerTimeout(args, probe, home, lookup, installer, setupTimeout)
+			return setupCommandWithInstallerTimeout(args, probe, home, lookup, installer, context.WithCancel)
 		}, myce.WaitEnrollment, os.Stdin, os.Stdout)
 }
-
-func hasEnrollmentFlag(args []string, key string) bool { return myce.HasSetupFlag(args, key) }

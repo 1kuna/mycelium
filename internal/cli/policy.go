@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"strconv"
 	"time"
 
@@ -54,24 +53,8 @@ func (a CLI) policy(ctx context.Context, args []string) error {
 		if err != nil || f.NArg() != 1 {
 			return errors.New("policy set requires a file and --if-revision N")
 		}
-		file, err := os.Open(f.Arg(0))
+		record, err = client.ApplyPriorityPolicyFile(ctx, f.Arg(0), expected)
 		if err != nil {
-			return err
-		}
-		policy, err := myce.ReadPriorityPolicy(file)
-		closeErr := file.Close()
-		if err != nil {
-			return err
-		}
-		if closeErr != nil {
-			return closeErr
-		}
-		request := struct {
-			ExpectedRevision uint64              `json:"expected_revision"`
-			Policy           myce.PriorityPolicy `json:"policy"`
-		}{expected, policy}
-		// The file is authoritative for file-store limits; an older queue ignores this.
-		if err := client.Call(ctx, "PUT", "/api/policy?file_store_limits=1", request, &record); err != nil {
 			return err
 		}
 	}

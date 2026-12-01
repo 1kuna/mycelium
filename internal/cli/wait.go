@@ -36,25 +36,22 @@ func (a CLI) wait(ctx context.Context, args []string) error {
 	if f.NArg() == 0 {
 		return failure(2, "wait requires at least one job ID")
 	}
-	if !*detached && a.ParentContext != nil {
+	if !*detached {
 		var cancel context.CancelFunc
-		ctx, cancel = a.ParentContext(ctx)
+		ctx, cancel = a.parentContext(ctx)
 		defer cancel()
 	}
 	c, err := open()
 	if err != nil {
 		return &ExitError{2, err}
 	}
-	return a.WaitJobs(ctx, c, open, f.Args(), *timeout, *asJSON)
+	return a.waitJobs(ctx, c, open, f.Args(), *timeout, *asJSON)
 }
 
-func (a CLI) WaitJobs(ctx context.Context, conn Connection, reopen func() (Connection, error), ids []string, timeout time.Duration, asJSON bool) error {
-	var reconnect func() (myce.Client, error)
-	if reopen != nil {
-		reconnect = func() (myce.Client, error) {
-			fresh, err := reopen()
-			return fresh.Client, err
-		}
+func (a CLI) waitJobs(ctx context.Context, conn Connection, reopen func() (Connection, error), ids []string, timeout time.Duration, asJSON bool) error {
+	reconnect := func() (myce.Client, error) {
+		fresh, err := reopen()
+		return fresh.Client, err
 	}
 	err := conn.Client.WaitJobs(ctx, reconnect, ids, timeout, myce.WaitObserver{
 		Connection: func(err error) {

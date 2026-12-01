@@ -4,8 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net/http"
-	"net/url"
 	"strings"
 	"time"
 
@@ -53,21 +51,8 @@ func (a CLI) pause(ctx context.Context, action string, args []string) error {
 		return err
 	}
 	defer c.close()
-	id := f.Arg(0)
-	var body any = request
-	if action == "resume" || request.Yield {
-		// Keep the existing pause revision and running-attempt fences.
-		j, err := c.GetJob(ctx, id)
-		if err != nil {
-			return err
-		}
-		id = j.ID
-		if action == "resume" {
-			body = myce.ResumeJobRequest{IfRevision: j.PauseRevision}
-		} else {
-			request.IfAttempt = &j.Attempt
-			body = request
-		}
+	if action == "resume" {
+		return c.SetJobPause(ctx, f.Arg(0), nil, a.Out)
 	}
-	return c.Call(ctx, http.MethodPost, "/api/jobs/"+url.PathEscape(id)+"/"+action, body, a.Out)
+	return c.SetJobPause(ctx, f.Arg(0), &request, a.Out)
 }

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 
+	"mycelium/internal/authoring"
 	"mycelium/internal/myce"
 )
 
@@ -17,7 +18,7 @@ func (a CLI) submit(ctx context.Context, args []string) error {
 	if f.NArg() != 1 {
 		return errors.New("usage: myce submit job.yaml")
 	}
-	spec, err := a.ReadSpec(f.Arg(0))
+	spec, err := authoring.ReadJobSpec(f.Arg(0))
 	if err != nil {
 		return err
 	}

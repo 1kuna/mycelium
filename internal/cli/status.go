@@ -6,7 +6,6 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"net/http"
 	"net/url"
 
 	"mycelium/internal/myce"
@@ -94,46 +93,20 @@ func (a CLI) status(ctx context.Context, args []string) error {
 			query.Set("limit", fmt.Sprint(*limit))
 		}
 	})
-	path := "/api/status"
-	if len(query) > 0 {
-		path += "?" + query.Encode()
-	}
 	if *asJSON && (*history || myce.IsScopedQueueCredential(c.Token)) {
-		return c.Call(ctx, http.MethodGet, path, nil, a.Out)
+		return c.StreamStatus(ctx, query, a.Out)
 	}
-	var raw json.RawMessage
-	if err := c.Call(ctx, http.MethodGet, path, nil, &raw); err != nil {
+	view, err := c.ReadStatusView(ctx, query, *asJSON, *history, compactEvidence)
+	if err != nil {
 		return err
 	}
-	if *history {
-		return encoder.Encode(raw)
+	if view.Compact != nil {
+		return a.compactStatus(encoder, *view.Compact, c.Local, *asJSON, *full)
 	}
-	if len(query) == 0 {
-		var view myce.CompactStatus
-		if err := json.Unmarshal(raw, &view); err != nil {
-			return err
-		}
-		if view.Hyphas != nil {
-			return a.compactStatus(encoder, view, c.Local, *asJSON, *full)
-		}
+	if view.Idle != nil {
+		return a.lines(view.Idle.Lines())
 	}
-
-	var snapshot myce.Snapshot
-	if err := json.Unmarshal(raw, &snapshot); err != nil {
-		return err
-	}
-	if snapshot.Summary != nil || len(query) == 0 && !*asJSON {
-		return a.compactStatus(encoder, myce.NewCompactStatus(snapshot), c.Local, *asJSON, *full)
-	}
-	if compactEvidence {
-		// Retain the bounded section view when talking to the previous release.
-		myce.SummarizeStatusEvidence(&snapshot)
-		return encoder.Encode(snapshot)
-	}
-	if !*asJSON && query.Get("sections") == "idle" && snapshot.Idle != nil {
-		return a.lines(snapshot.Idle.Lines())
-	}
-	return encoder.Encode(raw)
+	return encoder.Encode(view.Evidence)
 }
 
 func (a CLI) compactStatus(encoder *json.Encoder, view myce.CompactStatus, local *myce.CompactLocal, asJSON, full bool) error {

@@ -73,23 +73,12 @@ func specCommand(args []string, out, errOut io.Writer) error {
 	if err != nil {
 		return err
 	}
-	var report myce.ResolveReport
-	if err := client.Call(context.Background(), "POST", "/api/resolve", request, &report); err != nil {
-		var h *myce.HTTPError
-		if errors.As(err, &h) && h.Status == 404 {
-			return errors.New("this queue predates resolve; upgrade it, or use myce portability")
-		}
+	if client.HTTP != nil {
+		defer client.HTTP.CloseIdleConnections()
+	}
+	report, err := authoring.ResolveLive(context.Background(), client, request, findings)
+	if err != nil {
 		return err
-	}
-	report.Linkage = findings.Linkage
-	report.Notes = append(report.Notes, findings.Notes...)
-	if report.Portability != nil {
-		report.Portability.Linkage = findings.Linkage
-	}
-	report.Resolved = append(findings.Resolved, report.Resolved...)
-	report.Findings = append(findings.Findings, report.Findings...)
-	if h := myce.ResolveFindingHold(report.Findings); h != nil {
-		report.Hold = h
 	}
 	if !*asJSON {
 		fmt.Fprintf(out, "%s: valid (static checks); resolving against the queue\n", path)

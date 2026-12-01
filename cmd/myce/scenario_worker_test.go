@@ -363,6 +363,15 @@ entries:
 				}
 			}
 			if tc.kind == "adapter" {
+				for _, args := range [][]string{
+					{"spec", "check", "--resolve", "--entry", "stage", "--json", "adapter.yaml"},
+					{"portability", "--adapter", "adapter.yaml", "--entry", "stage", "--json"},
+				} {
+					out, err := runCLI(client.URL, args...)
+					if err != nil || !json.Valid(out) {
+						t.Fatalf("%s did not return a JSON review: %v\n%s", args[0], err, out)
+					}
+				}
 				before, err := os.ReadFile(filepath.Join(root, "adapter.yaml"))
 				if err != nil {
 					t.Fatal(err)

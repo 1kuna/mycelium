@@ -153,3 +153,30 @@ func systemdTimeout(value string) (time.Duration, error) {
 type launchdLifecycleKey struct{}
 
 const launchdStopPoll = 20 * time.Millisecond
+
+// Storage validation has per-operation progress bounds. Keep cancellation across
+// the install; service waits follow systemd and ordinary probes stay bounded.
+func BoundSetupProbe(probe MachineProbe) MachineProbe {
+	command, commandEnv := probe.Command, probe.CommandEnv
+	if command != nil {
+		probe.Command = BoundSetupCommand(command)
+	}
+	if commandEnv != nil {
+		probe.CommandEnv = func(ctx context.Context, env map[string]string, name string, args ...string) ([]byte, error) {
+			return BoundSetupCommand(func(ctx context.Context, name string, args ...string) ([]byte, error) {
+				return commandEnv(ctx, env, name, args...)
+			})(ctx, name, args...)
+		}
+	}
+	return probe
+}
+
+// SetupWithServiceSession prepares the service manager immediately before activation.
+func SetupWithServiceSession(install SetupInstaller) SetupInstaller {
+	return func(ctx context.Context, c ServiceConfig, executable, token string, command func(context.Context, string, ...string) ([]byte, error)) error {
+		if err := EnsureSetupServiceSession(ctx, c, command); err != nil {
+			return err
+		}
+		return install(ctx, c, executable, token, command)
+	}
+}

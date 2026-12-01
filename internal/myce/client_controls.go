@@ -3,6 +3,7 @@ package myce
 import (
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"slices"
@@ -75,4 +76,28 @@ func (c Client) RequestWorkerLeave(ctx context.Context, name string, now bool) (
 	return slices.ContainsFunc(snapshot.Jobs, func(job *Job) bool {
 		return job.Machine == name && job.State == "running" && !job.Spec.Resumable
 	}), nil
+}
+
+// SetJobPause binds yielding and resuming to observed job state.
+func (c Client) SetJobPause(ctx context.Context, id string, request *PauseJobRequest, out io.Writer) error {
+	action := "pause"
+	var body any
+	if request == nil || request.Yield {
+		job, err := c.GetJob(ctx, id)
+		if err != nil {
+			return err
+		}
+		id = job.ID
+		if request == nil {
+			action = "resume"
+			body = ResumeJobRequest{IfRevision: job.PauseRevision}
+		} else {
+			exact := *request
+			exact.IfAttempt = &job.Attempt
+			body = exact
+		}
+	} else {
+		body = request
+	}
+	return c.Call(ctx, http.MethodPost, "/api/jobs/"+url.PathEscape(id)+"/"+action, body, out)
 }

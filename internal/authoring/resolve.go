@@ -278,3 +278,26 @@ func sourceBundleFinding(root string, src filestore.Source) (*myce.ResolveFindin
 	}
 	return &myce.ResolveFinding{Field: "source", Side: "submitter", Problem: fmt.Sprintf("source is %d MiB and %d%% of it is large members: %s. Each source change repacks them into a new archive, so the store cannot deduplicate them.", total>>20, large*100/total, strings.Join(names, ", ")), Fix: "Move each large unchanging member out of the source into shared_inputs (`myce file put PATH` or a profile `local:` import, then reference its sha256) and read it through $MYCE_INPUT_NAME. A Git source can be narrowed with source.paths; a directory source always archives every regular file in it."}, total
 }
+
+// ResolveLive merges submitter-side metadata with the queue's current review.
+func ResolveLive(ctx context.Context, client myce.Client, request myce.ResolveRequest, findings SubmitterFindings) (myce.ResolveReport, error) {
+	var report myce.ResolveReport
+	if err := client.Call(ctx, "POST", "/api/resolve", request, &report); err != nil {
+		var h *myce.HTTPError
+		if errors.As(err, &h) && h.Status == 404 {
+			return report, errors.New("this queue predates resolve; upgrade it, or use myce portability")
+		}
+		return report, err
+	}
+	report.Linkage = findings.Linkage
+	report.Notes = append(report.Notes, findings.Notes...)
+	if report.Portability != nil {
+		report.Portability.Linkage = findings.Linkage
+	}
+	report.Resolved = append(findings.Resolved, report.Resolved...)
+	report.Findings = append(findings.Findings, report.Findings...)
+	if h := myce.ResolveFindingHold(report.Findings); h != nil {
+		report.Hold = h
+	}
+	return report, nil
+}
