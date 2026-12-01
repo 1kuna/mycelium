@@ -182,7 +182,8 @@ covers failed-attempt files, large outputs and asynchronous NAS copies.
 ## Control
 
 `myce pause JOB_ID --reason TEXT`, `myce resume JOB_ID` and
-`myce cancel --wait JOB_ID` keep the job ID.
+`myce cancel --wait JOB_ID` keep the job ID. An owner pause survives worker loss and replacement. A saved
+memory-pressure pause from an older release requires an explicit resume.
 [Job control](references/control.md) covers yield, fenced automation and
 resize.
 

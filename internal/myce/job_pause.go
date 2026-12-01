@@ -12,10 +12,11 @@ type JobPause struct {
 	NativeIsolation            bool                        `json:"native_isolation,omitempty"`
 	ModelSnapshotResumeMissing *ModelSnapshotResumeMissing `json:"model_snapshot_resume_missing,omitempty"`
 	CheckpointFloor            *CheckpointFloorMissing     `json:"checkpoint_floor_missing,omitempty"`
-	MemoryPressure             bool                        `json:"memory_pressure,omitempty"`
-	Reason                     string                      `json:"reason"`
-	Until                      *time.Time                  `json:"until,omitempty"`
-	Parent                     string                      `json:"parent,omitempty"`
+	// MemoryPressure is retained for saved holds from older releases.
+	MemoryPressure bool       `json:"memory_pressure,omitempty"`
+	Reason         string     `json:"reason"`
+	Until          *time.Time `json:"until,omitempty"`
+	Parent         string     `json:"parent,omitempty"`
 }
 type PauseJobRequest struct {
 	Reason         string     `json:"reason"`
@@ -132,6 +133,11 @@ func (q *Queue) resumeJob(j *Job) {
 	q.touchJob(j.ID)
 	j.State, j.Pause, j.Reason = "queued", nil, ""
 	j.PauseRevision++
+	// A fresh placement may use the accepted checkpoint. A report from an
+	// older execution cannot restore that execution after a pause.
+	for i := range j.Copies {
+		j.Copies[i].Recoverable = false
+	}
 	if !absoluteStartBy(j) {
 		// Clear any pre-pause cutoff or saved capacity budget. Dependency
 		// binding starts the new window if the producer is still pending.
@@ -146,12 +152,22 @@ func (q *Queue) resumeJob(j *Job) {
 		}
 	}
 }
+
+// A persisted pause remains authoritative even if a retry left a stale state label.
+func jobPaused(j *Job) bool {
+	return j.State == "paused" || j.Pause != nil
+}
+
 func (q *Queue) maintainJobPause(parent *Job) {
+	if parent.State == "queued" && parent.Pause != nil {
+		q.touchJob(parent.ID)
+		parent.State, parent.Reason = "paused", parent.Pause.Reason
+	}
 	if terminal(parent.State) && parent.YieldPause != nil {
 		q.touchJob(parent.ID)
 		parent.YieldPause = nil
 	}
-	if parent.State == "paused" && parent.Pause != nil && parent.Pause.Parent == "" && (expired(parent.Pause.Until, q.clock.Now()) || parent.Pause.MemoryPressure || legacyMemoryPressurePause(parent)) {
+	if parent.State == "paused" && parent.Pause != nil && parent.Pause.Parent == "" && expired(parent.Pause.Until, q.clock.Now()) {
 		q.resumeJob(parent)
 	}
 	if parent.FanOut == nil {

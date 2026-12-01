@@ -1470,6 +1470,9 @@ func (q *Queue) retry(j *Job, why string) {
 
 // Admission refusal and planned stops do not spend infrastructure retry budgets.
 func (q *Queue) requeue(j *Job, why string, chargeInfrastructure bool) {
+	if j.State == "paused" {
+		return
+	}
 	q.touchJob(j.ID)
 	if j.YieldPause != nil && !j.ReleaseConfirmed && !cancelled(j) {
 		// Planned stop expiry and missing heartbeats cannot surrender custody.
@@ -1568,7 +1571,9 @@ func (q *Queue) requeue(j *Job, why string, chargeInfrastructure bool) {
 		now := q.clock.Now()
 		j.MaintenanceResume = &now
 	}
-	if pending := j.YieldPause; pending != nil {
+	if j.Pause != nil {
+		j.State, j.Reason = "paused", j.Pause.Reason
+	} else if pending := j.YieldPause; pending != nil {
 		j.YieldPause = nil
 		q.pauseJob(j, pending.Pause)
 	} else if len(j.NativeIsolationRefusals) != 0 {
@@ -2973,7 +2978,7 @@ func (q *Queue) startedWithCustody(ctx context.Context, request workerStartedReq
 		// An exact-current replay reconciles a lost durable Started reply. It
 		// must still pass every live fence, and markStarted never resets time or
 		// appends a second start. Acknowledgement is not a second execution.
-		if j.State != "running" || j.ReleaseConfirmed || !dependencyReady(j) || cancelled(j) {
+		if j.State != "running" || jobPaused(j) || j.ReleaseConfirmed || !dependencyReady(j) || cancelled(j) {
 			rejected = ErrStale
 			return nil
 		}
@@ -3069,7 +3074,7 @@ func (q *Queue) reconcileAttemptReport(m *Machine, report *AttemptReport, progre
 	if j != nil && j.Spec.localFirst() && j.Attempt == report.Attempt && j.Machine == m.ID && j.Session == report.Session && report.Session == m.Session {
 		j.LocalCheckpointGeneration = max(j.LocalCheckpointGeneration, report.LocalCheckpointGeneration)
 	}
-	if j != nil && (j.State == "queued" || j.State == "running" || j.State == "stopping") && !cancelled(j) &&
+	if j != nil && !jobPaused(j) && j.YieldPause == nil && (j.State == "queued" || j.State == "running" || j.State == "stopping") && !cancelled(j) &&
 		(!j.Spec.localFiles() || j.Attempt == report.Attempt) &&
 		!knownBelowCheckpointFloor(j, report.Progress) && (j.State == "queued" || j.Attempt != report.Attempt || j.Machine != m.ID || j.Session != m.Session) {
 		for _, copy := range j.Copies {
@@ -3106,7 +3111,7 @@ func (q *Queue) reconcileAttemptReport(m *Machine, report *AttemptReport, progre
 	if j != nil {
 		reply.UserCancel = cancelled(j)
 	}
-	if j == nil || j.Attempt != report.Attempt || j.Machine != m.ID || j.Session != m.Session || (j.State != "running" && j.State != "stopping") {
+	if j == nil || jobPaused(j) || j.Attempt != report.Attempt || j.Machine != m.ID || j.Session != m.Session || (j.State != "running" && j.State != "stopping") {
 		if j != nil {
 			for i := range j.Copies {
 				c := &j.Copies[i]

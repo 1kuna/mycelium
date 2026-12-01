@@ -187,7 +187,11 @@ func (q *Queue) authorizeLaunchWithCustody(ctx context.Context, request workerLa
 				reject("attempt_custody")
 				return nil
 			}
-			// The offer may have left the queue before keyed cancellation won.
+			// Control can change while the worker prepares an offered attempt.
+			if jobPaused(batch) {
+				reject("job_paused")
+				return nil
+			}
 			if cancelled(batch) {
 				reject("cancelled")
 				return nil
