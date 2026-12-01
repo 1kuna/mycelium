@@ -92,12 +92,19 @@ func TestExtensionRecheckWithoutVerdictKeepsQualification(t *testing.T) {
 						case "cancelled while queued":
 							cancelCaller() // the caller's own timeout
 						case "never admitted":
+							before, err := q.jobSnapshot(submitted.ID)
+							if err != nil {
+								t.Fatal(err)
+							}
+							if before.DiagnosticCode != memoryWaitReason || before.Attempt != 0 {
+								t.Fatalf("expected a typed memory wait before contact aged: %s (%s)", before.Reason, before.DiagnosticCode)
+							}
 							clock.Advance(time.Hour)
 							if err := q.Tick(); err != nil {
 								t.Fatal(err)
 							}
-							if waiting := job(t, q, submitted.ID); waiting.State != "queued" || waiting.StartedAt != nil || extensionCheckAdmissionReason(waiting.Reason) != "waiting for host RAM" {
-								t.Fatal("capacity wait expired or lost its original RAM diagnostic", waiting)
+							if waiting := job(t, q, submitted.ID); waiting.State != "queued" || waiting.Attempt != 0 || !waiting.StartCapacityWaiting {
+								t.Fatal("capacity wait spent the startup budget", waiting)
 							}
 							// Generated startup windows pause while the route is
 							// capacity-bound. Losing that route permits expiry
