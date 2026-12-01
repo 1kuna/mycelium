@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strconv"
 	"time"
@@ -237,12 +238,25 @@ func (q *Queue) beginWorkerCheckin(machine, session string, period time.Duration
 	return settle
 }
 
-// Active independent inputs retain s055's concurrency. Once a source is
-// withdrawn, refuse new source operations until its private writer joins. This
-// bounds detached work by the attempts already admitted, without serializing I/O.
-// Publication belongs only to the caller; no process runs in a detached writer.
 func (c *SharedInputCache) stageInput(parent context.Context, populate func(context.Context, string) error, publish func(string) error) error {
-	return c.stageInputNamed(parent, "", populate, publish)
+	parent = context.WithValue(parent, sharedInputTraceKey{}, &sharedInputTrace{detail: StagingCause{
+		Operation: "shared_input", Stage: "prepare", PathClass: "cache",
+	}})
+	_, err := c.watchBundle(parent, "fixture", func(ctx context.Context) (string, error) {
+		stage, err := os.MkdirTemp(c.cache.Root, ".stage-")
+		if err != nil {
+			return "", err
+		}
+		defer RemoveOwnedTree(stage)
+		if err := populate(ctx, stage); err != nil {
+			return "", tracedSharedError(ctx, err)
+		}
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		return "", publish(stage)
+	})
+	return err
 }
 
 func (c Client) inspectionSnapshot(ctx context.Context) (Snapshot, error) {

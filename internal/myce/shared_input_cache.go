@@ -31,7 +31,6 @@ type SharedInputCache struct {
 	beforePublish          func()
 	beforeVerify           func() // Test hook: a full re-hash of a cached entry starts.
 	beforeAdmissionMeasure func() // Test hook: reservations counted, before disk measurement.
-	afterArchiveReset      func() // Test hook: interrupted extraction removed.
 	afterStageCancel       func() // Test hook: withdrawal cancellation has reached its writer.
 	hits                   uint64
 	misses                 uint64
