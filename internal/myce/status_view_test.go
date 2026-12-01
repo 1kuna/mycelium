@@ -5,7 +5,6 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
-	"time"
 )
 
 func statusViewResponse(t *testing.T, q *Queue, path string) string {
@@ -22,44 +21,6 @@ func statusViewResponse(t *testing.T, q *Queue, path string) string {
 		t.Fatalf("%s: status HTTP %d: %s", path, w.Code, w.Body.String())
 	}
 	return w.Body.String()
-}
-
-func TestStatusViewAvailabilityAndWaiting(t *testing.T) {
-	for _, tc := range []struct{ reason, want string }{
-		{"waiting for 5 idle minutes", "hypha in use by its owner; waiting for 5 idle minutes"},
-		{"on battery", "hypha on battery; waiting for external power"},
-		{"cooling down", "hypha hot; waiting to cool down"},
-		{"owner signals stale", "hypha availability readings are out of date"},
-	} {
-		t.Run(tc.reason, func(t *testing.T) {
-			q, c := fixture(t)
-			m := machine("daily", "fake")
-			m.TotalMemoryGB = 8
-			m.CapabilityProfile = &CapabilityProfile{OS: "darwin", Arch: "arm64", LogicalCPUs: 8, MemoryLayout: "unified", SystemMemoryBytes: 16 << 30, Accelerators: []AcceleratorProfile{{Type: "fake"}}, Availability: &Availability{Mode: "daily", Reason: tc.reason, CheckedAt: c.Now(), Signals: OwnerSignals{Power: "ac"}}}
-			check(t, q, m, nil)
-			submit(t, q, spec("experiment"))
-			for _, path := range []string{"/?sections=jobs,machines", "/api/status?sections=jobs,machines"} {
-				body := statusViewResponse(t, q, path)
-				if strings.HasPrefix(path, "/api/status") {
-					var snapshot Snapshot
-					if err := json.Unmarshal([]byte(body), &snapshot); err != nil {
-						t.Fatal(err)
-					}
-					if len(snapshot.Jobs) != 1 || !strings.Contains(snapshot.Jobs[0].Reason, tc.want) {
-						t.Errorf("waiting job missing %q", tc.want)
-					}
-				}
-				if !strings.Contains(body, tc.want) {
-					t.Errorf("%s missing %q", path, tc.want)
-				}
-			}
-			// Display cannot change scheduling or the reported availability.
-			if check(t, q, m, nil).Job != nil || q.s.Machines[m.ID].CapabilityProfile.Availability.Reason != tc.reason {
-				t.Fatal("status changed admission")
-			}
-			c.Advance(time.Second)
-		})
-	}
 }
 
 func TestStatusViewReadOnlyAndTokenProtected(t *testing.T) {
@@ -156,100 +117,5 @@ func TestStatusViewReadOnlyAndTokenProtected(t *testing.T) {
 				}
 			}
 		}
-	}
-}
-
-func TestStatusViewProfilesAndRunningWork(t *testing.T) {
-	q, c := fixture(t)
-	e := fakeExtension(t)
-	if err := q.AddExtension(e); err != nil {
-		t.Fatal(err)
-	}
-	m := placementMachine("qualified-hypha", "separate", 64, 24, e)
-	m.CapabilityProfile.OS = "linux"
-	m.CapabilityProfile.Arch = "arm64"
-	for i := range m.ExtensionReports {
-		m.ExtensionReports[i].Name = e.Name
-		m.ExtensionReports[i].Version = e.Version
-	}
-	check(t, q, m, nil)
-	s := spec("experiment")
-	s.Resumable = false
-	s.Name = "running sample"
-	submit(t, q, s)
-	running := check(t, q, m, nil).Job
-	if running == nil {
-		t.Fatal("no assignment")
-	}
-	if err := q.Started(result(running, true)); err != nil {
-		t.Fatal(err)
-	}
-	m.FreeMemoryGB = 24
-	check(t, q, m, running)
-	s.Name = "needs more room"
-	s.Needs.MemoryGB = 24
-	submit(t, q, s)
-	body := statusViewResponse(t, q, "/?sections=jobs,machines")
-	for _, want := range []string{"Hyphae", "Capability profile", "separate system and accelerator memory", "64.0 GiB", "24.0 GiB", "sample@1", "kind of work sample", "qualified", "program sample-script", "running sample", "running · attempt 1", "waiting for memory"} {
-		if !strings.Contains(body, want) {
-			t.Errorf("missing %q; jobs=%v", want, func() []string {
-				snap, _ := q.publicSnapshot()
-				var reasons []string
-				for _, j := range snap.Jobs {
-					reasons = append(reasons, j.Reason)
-				}
-				return reasons
-			}())
-		}
-	}
-	c.Advance(time.Second)
-	unknown := CapabilityProfileLines(&Machine{CapabilityProfile: &CapabilityProfile{}})
-	if strings.Contains(strings.Join(unknown, " "), "0.0 GiB") {
-		t.Fatal("unknown measurement shown as zero")
-	}
-}
-
-func TestStatusViewDisabledAndResourceConstraints(t *testing.T) {
-	for _, tc := range []struct {
-		name   string
-		change func(*Machine)
-		want   string
-	}{
-		{"maintenance", func(m *Machine) {}, "needs_owner"},
-		{"offline", func(m *Machine) { m.Gone = true }, "needs_owner"},
-		{"leaving", func(m *Machine) { m.Leaving = true }, "needs_owner"},
-		{"memory", func(m *Machine) { m.TotalMemoryGB = 4; m.FreeMemoryGB = 4 }, "no_eligible_host"},
-		{"platform", func(m *Machine) { m.GPU = "metal" }, "no_eligible_host"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			q, c := fixture(t)
-			m := machine("example", "cuda")
-			m.TotalMemoryGB = 8
-			check(t, q, m, nil)
-			m.LastSeen = c.Now()
-			tc.change(&m)
-			if err := q.update(func() error { q.touchMachine(m.ID); q.s.Machines[m.ID] = &m; return nil }); err != nil {
-				t.Fatal(err)
-			}
-			if tc.name == "maintenance" {
-				if err := setMaintenance(t, q, hostID(&m), "disable"); err != nil {
-					t.Fatal(err)
-				}
-			}
-			s := spec("experiment")
-			s.Needs.Platform = Platform{Required: []string{"cuda"}}
-			if tc.name == "memory" {
-				s.Needs.MinDeviceMemoryGB = s.Needs.MemoryGB
-			}
-			submit(t, q, s)
-			snap, err := q.publicSnapshot()
-			if err != nil {
-				t.Fatal(err)
-			}
-			if len(snap.Jobs) != 1 || snap.Jobs[0].Hold == nil || snap.Jobs[0].Hold.Kind != tc.want ||
-				snap.Jobs[0].Hold.Next == "" {
-				t.Fatalf("wrong waiting reason: %+v", snap.Jobs)
-			}
-		})
 	}
 }

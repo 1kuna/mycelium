@@ -5,13 +5,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
-	"net/url"
 	"path/filepath"
-	"reflect"
 	"slices"
-	"sort"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 )
@@ -45,61 +41,6 @@ func retainedStatusFixture(tb testing.TB, retained int) *Queue {
 		q.s.Jobs[id] = &Job{ID: id, State: "running", Machine: fmt.Sprintf("worker-%02d", i), Queued: c.Now(), StartedAt: statusTestTime(c.Now()), Spec: Spec{Project: "example", Name: id}, Attempt: 1}
 	}
 	return q
-}
-
-func BenchmarkStatusRetained(b *testing.B) {
-	q := retainedStatusFixture(b, 8000)
-	for _, mode := range []string{"legacy_refresh", "refresh", "cache_hit"} {
-		b.Run(mode, func(b *testing.B) {
-			var samples []time.Duration
-			var size int
-			_, err := q.cachedStatusJSON()
-			if err != nil {
-				b.Fatal(err)
-			}
-			build := func() (string, error) {
-				if mode != "legacy_refresh" {
-					return q.cachedStatusJSON()
-				}
-				s, err := q.publicStatusSnapshot(&statusOptions{jobs: "recent", sections: []string{"jobs", "machines", "storage", "work", "health", "alerts", "efficiency", "usage", "diagnostics"}})
-				if err != nil {
-					return "", err
-				}
-				s.Freshness, s.QueueRuntime = nil, nil
-				data, err := json.Marshal(s)
-				if err != nil {
-					return "", err
-				}
-				return q.statusJSONFreshness(string(data), s.Now, false)
-			}
-			cpu := func() int64 {
-				var r syscall.Rusage
-				syscall.Getrusage(syscall.RUSAGE_SELF, &r)
-				return int64(r.Utime.Sec+r.Stime.Sec)*1e9 + int64(r.Utime.Usec+r.Stime.Usec)*1000
-			}
-			b.ReportAllocs()
-			startCPU := cpu()
-			b.ResetTimer()
-			for range b.N {
-				if mode == "refresh" {
-					q.statusCache.data = ""
-				}
-				start := time.Now()
-				data, err := build()
-				if err != nil {
-					b.Fatal(err)
-				}
-				size = len(data)
-				samples = append(samples, time.Since(start))
-			}
-			b.StopTimer()
-			b.ReportMetric(float64(cpu()-startCPU)/float64(b.N), "cpu-ns/op")
-			sort.Slice(samples, func(i, j int) bool { return samples[i] < samples[j] })
-			b.ReportMetric(float64(size), "reply-bytes/op")
-			b.ReportMetric(float64(samples[len(samples)/2].Nanoseconds()), "p50-ns/op")
-			b.ReportMetric(float64(samples[(len(samples)-1)*99/100].Nanoseconds()), "p99-ns/op")
-		})
-	}
 }
 
 func statusTestTime(t time.Time) *time.Time { return &t }
@@ -240,148 +181,5 @@ func TestStatusCompactRetainedEvidence(t *testing.T) {
 	}
 	if full := readStatusOptions(t, q, "?detail=full"); !slices.ContainsFunc(full.Machines, func(m *Machine) bool { return m.ID == "ghost" }) {
 		t.Fatal("full status hid replaced worker history")
-	}
-}
-
-func TestStatusCompactSectionsAndFull(t *testing.T) {
-	q := retainedStatusFixture(t, 3)
-	j := q.s.Jobs["current-00"]
-	j.AttemptHistory = []AttemptOutcome{{Attempt: 1, State: "failed"}}
-	m := q.s.Machines["worker-00"]
-	m.HostHealth = &HostHealth{History: []HostHealthSample{{}, {}}, Baseline: []HostHealthSample{{}}}
-	summary := readStatusOptions(t, q, "")
-	if len(summary.Jobs[0].AttemptHistory) != 0 {
-		t.Fatal("default copied attempt history")
-	}
-	for _, section := range []string{"storage", "work", "health", "alerts", "efficiency", "usage", "jobs", "machines", "diagnostics"} {
-		s := readStatusOptions(t, q, "?sections="+section)
-		switch section {
-		case "storage":
-			if len(s.StorageObservations) != 3 {
-				t.Fatal("storage omitted")
-			}
-		case "work":
-			if len(s.WorkCurves) != 3 {
-				t.Fatal("work omitted")
-			}
-		case "health", "alerts":
-			if len(s.HealthAlerts) != 3 {
-				t.Fatal("health omitted")
-			}
-		case "efficiency":
-			if s.Efficiency == nil || s.Efficiency.Metrics == nil || s.Efficiency.Metrics.UnjustifiedHostPins != 3 {
-				t.Fatal("efficiency omitted")
-			}
-		case "jobs":
-			for _, job := range s.Jobs {
-				if job.ID == j.ID && len(job.AttemptHistory) != 1 {
-					t.Fatal("job detail omitted")
-				}
-			}
-		case "machines":
-			if len(s.Machines[0].HostHealth.History) != 2 {
-				t.Fatal("machine detail omitted")
-			}
-		}
-		if section != "work" && len(s.WorkCurves) != 0 {
-			t.Fatal("unrequested work evidence returned", section)
-		}
-	}
-	compact := readStatusOptions(t, q, "?sections=machines,work,efficiency&compact_evidence=true")
-	if len(compact.WorkCurves) != 0 || compact.Efficiency == nil || len(compact.Efficiency.Restrictions) != 1 || len(compact.Machines[0].HostHealth.History) != 1 ||
-		len(compact.Machines[0].HostHealth.Baseline) != 0 || len(compact.Jobs) != 8 {
-		t.Fatal("compact sections lost live state or included retained evidence")
-	}
-	legacy, err := q.publicSnapshot()
-	if err != nil {
-		t.Fatal(err)
-	}
-	options, _ := parseStatusOptions(url.Values{"detail": {"full"}})
-	restored, err := q.publicStatusSnapshot(&options)
-	if err != nil {
-		t.Fatal(err)
-	}
-	restored.JobsPage = nil // Only pagination metadata is new in explicit full.
-	if !reflect.DeepEqual(legacy, restored) {
-		t.Fatal("full inspection differs from legacy projection")
-	}
-	full := readStatusOptions(t, q, "?detail=full")
-	if len(full.Jobs) != 11 || len(full.StorageObservations) != 3 || len(full.WorkCurves) != 3 || len(full.HealthAlerts) != 3 || full.Efficiency == nil || len(full.Machines[0].HostHealth.Baseline) != 1 {
-		t.Fatal("full inspection lost existing fields")
-	}
-}
-
-func TestStatusCompactCallsAndFilteredCapacity(t *testing.T) {
-	q := retainedStatusFixture(t, 0)
-	q.calls = map[string]*ModelCall{
-		"model-running": {ID: "model-running", Model: "sample", Machine: "worker-00", Project: "first", Priority: "experiment", Queued: q.clock.Now()},
-		"model-queued":  {ID: "model-queued", Model: "sample", Project: "second", Priority: "experiment", Queued: q.clock.Now()},
-	}
-	q.s.Machines["worker-00"].MaxJobs = 1
-	q.contacts = map[string]*workerContact{"worker-00": {allowance: time.Minute, arrivalAllowance: time.Minute, processed: q.clock.Now()}}
-	s := readStatusOptions(t, q, "?project=second&view=snapshot")
-	if len(s.Jobs) != 1 || s.Jobs[0].ID != "model-queued" || s.Jobs[0].State != "queued" {
-		t.Fatal("filtered call identity/lifecycle lost", s.Jobs)
-	}
-	if s.Machines[0].AdmissionReason != "maximum simultaneous jobs reached" {
-		t.Fatal("filter changed fleet capacity", s.Machines[0].AdmissionReason)
-	}
-	all := readStatusOptions(t, q, "")
-	for _, j := range all.Jobs {
-		if j.ID == "model-running" && (j.State != "running" || j.Machine != "worker-00") {
-			t.Fatal("running call lifecycle lost")
-		}
-	}
-}
-
-func TestStatusCompactOutstandingCustody(t *testing.T) {
-	q := retainedStatusFixture(t, 1)
-	j := q.s.Jobs["current-00"]
-	j.Spec.WallTime, j.Spec.Logs, j.Spec.AuthoringOrigin, j.Progress = "1m", "keep", OriginAdapter, 7
-	q.clock.(*fakeClock).Advance(time.Second)
-	j.Copies = []Copy{{Machine: "worker-00", Session: "previous", Attempt: 1}, {Machine: "worker-00", Session: "released", Attempt: 2, ReleaseConfirmed: true}}
-	m := q.s.Machines["worker-00"]
-	m.EnvironmentReports = []EnvironmentReport{{Key: "building", State: "building", Attempt: "prepare"}, {Key: "old", State: "ready"}}
-	m.CopyReports = []CopyReport{{Model: "copying", State: "copying", Attempt: "copy"}, {Model: "old", State: "ready"}}
-	options, _ := parseStatusOptions(url.Values{})
-	v, _, _, err := q.compactStatusObservation(&options, context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(v.s.Jobs[j.ID].Copies) != 1 || len(v.s.Machines[m.ID].EnvironmentReports) != 1 || len(v.s.Machines[m.ID].CopyReports) != 1 || len(v.hostObligations("worker-00")) != 2 || v.untrackedPreparations(v.s.Machines[m.ID]) != 2 {
-		t.Fatal("compact capture lost outstanding attempt/preparation custody")
-	}
-	got := readStatusOptions(t, q, "")
-	matched := false
-	for _, current := range got.Jobs {
-		if current.ID != j.ID {
-			continue
-		}
-		matched = true
-		if len(current.Copies) != 1 || current.WallTime == nil || current.WallTime.RemainingSeconds == nil || *current.WallTime.RemainingSeconds != 59 || current.Progress != 7 || current.Spec.Logs != "keep" || current.Spec.AuthoringOrigin != OriginAdapter {
-			t.Fatal("current lifecycle facts omitted or stale")
-		}
-	}
-	if !matched {
-		t.Fatal("current job omitted")
-	}
-	if err := q.update(func() error {
-		q.touchJob(j.ID).ReleaseConfirmed = true
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-	clock := q.clock.(*fakeClock)
-	clock.Advance(q.statusCache.expires.Sub(clock.Now()))
-	const waiting = "execution released; awaiting final result publication"
-	for _, path := range []string{"/api/jobs/" + j.ID, "/api/status", "/api/status?detail=full", "/?sections=jobs,machines"} {
-		body := statusViewResponse(t, q, path)
-		if !strings.Contains(body, waiting) {
-			t.Fatalf("%s omitted pending result publication", path)
-		}
-	}
-	compact := NewCompactStatus(readStatusOptions(t, q, ""))
-	if !strings.Contains(strings.Join(compact.Lines(false), "\n"), waiting) {
-		t.Fatal("compact text omitted pending result publication")
 	}
 }

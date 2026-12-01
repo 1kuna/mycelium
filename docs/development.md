@@ -63,6 +63,27 @@ supplies its own adapter and runs the same JSON scenarios.
 Before removing subsystem tests, deliberately break the covered behavior and
 check that its scenario fails.
 
+Outside the queue core, `internal/myce` keeps only these tests beside the
+scenarios. Add a test here only for a guarantee, a security invariant or a
+real incident that no scenario can reach.
+
+- Fake-clock loss, leave and retry: `TestControlClock*`, `TestRestartGrace*`,
+  `TestFleetReconnect*`, `TestDevClock*`, `TestProductionInfrastructureRetryLimit`,
+  `TestMaintenancePlannedStopsDoNotConsumeRetries`.
+- Custody and stale results: `TestAttemptProtocol*`, `TestStaleStagingReplay*`,
+  the prior-boot custodian tests, `TestSmallOutputPublicationChangedSourceAndFence`.
+- Checkpoint resume: `TestLocalFirst*`, `TestCheckpointMigration*`,
+  `TestDevLocalFilesStopExitsBeforeUploadAndResumesOnPeer`.
+- Memory admission and reserve: `TestMemoryAdmission*`, `TestMemoryCeiling*`
+  (Linux cgroup proofs), `TestSharedHost*Reserve*`, `TestMemoryPool*`.
+- Production priority and owner pause: `TestPriorityPreemption*`,
+  `TestProductionPause*`, `TestOwnerFreeze*`, `TestJobPause*`.
+- Token isolation and kernel boundary (MY-23): `TestJobEnvironmentAllowlist*`,
+  `TestPlainNativeJobWithholdsCredentials`, `TestNativeIsolation*SiblingAndControl`,
+  the path-escape tests.
+- Adjacent releases: `TestWireSchemas`, `TestJobRepliesSatisfyPinnedConsumerSchemas`,
+  `TestCurrentProtocol*`, `TestFleetUpgradeLiveTakeover`, plus `upgrade-compat.py`.
+
 Run the replay once per release batch before deployment on the private
 operator Mac or queue host. Use an SQLite online backup from a read-only
 connection on the queue host and record its UTC snapshot time. Holding a read
@@ -232,8 +253,8 @@ go build -o .reports/myce ./cmd/myce
 MYCE_DEV_SMOKE_BINARY="$PWD/.reports/myce" go test -race -count=3 ./cmd/myce -run '^TestDevStandaloneSmoke$'
 ```
 
-`TestMaintenance*` and `TestDevProbeQueueRestart` cover maintenance, restart
-and keyed replay with injected time.
+`TestMaintenancePlannedStopsDoNotConsumeRetries` and `TestDevProbeQueueRestart`
+cover maintenance, restart and keyed replay with injected time.
 
 ## Generated status documentation
 

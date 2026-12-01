@@ -7,7 +7,6 @@ import (
 	"os"
 	"os/exec"
 	"strings"
-	"testing"
 )
 
 type pciFixture struct {
@@ -81,120 +80,6 @@ func pciFixtureProbe(devices ...pciFixture) MachineProbe {
 	p.CommandEnv = func(ctx context.Context, _ map[string]string, name string, args ...string) ([]byte, error) {
 		if name == "python3" {
 			return json.Marshal(intel)
-		}
-		return p.Command(ctx, name, args...)
-	}
-	return p
-}
-
-func TestDetectIntelMemoryUsesPCITopology(t *testing.T) {
-	for _, name := range []string{"Intel(R) Arc(TM) Graphics", "Intel(R) Graphics [0x7d55]"} {
-		for _, verbose := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s/verbose=%v", name, verbose), func(t *testing.T) {
-				p := pciFixtureProbe(pciFixture{"0000:00:02.0", "0x8086", "0", name, "", true})
-				command := p.Command
-				p.Command = func(ctx context.Context, n string, args ...string) ([]byte, error) {
-					if !verbose && len(args) > 0 && args[0] == "--verbose" {
-						return nil, exec.ErrNotFound
-					}
-					return command(ctx, n, args...)
-				}
-				got, err := p.Detect(context.Background())
-				if err != nil || got.MemoryMode != "unified" || got.MemoryGB != 0 || got.ReserveGB != 0 {
-					t.Fatalf("%+v %v", got, err)
-				}
-			})
-		}
-	}
-}
-
-func TestOnboardingTopologyEvidenceAndAmbiguity(t *testing.T) {
-	for _, tc := range []struct{ name, localMem, link, mode, code string }{
-		{"integrated_local_memory", "0", "missing", "unified", ""},
-		{"discrete_local_memory", "17179869184", "0", "fixed", ""},
-		{"unknown_topology", "missing", "missing", "", "gpu_memory_unavailable"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			p := pciFixtureProbe(pciFixture{"0000:00:02.0", "0x8086", "0", "Intel Arc GPU", "", true})
-			read := p.ReadFile
-			p.ReadFile = func(path string) ([]byte, error) {
-				if strings.HasSuffix(path, "/local_mem") {
-					if tc.localMem == "missing" {
-						return nil, os.ErrNotExist
-					}
-					return []byte(tc.localMem), nil
-				}
-				if strings.HasSuffix(path, "/current_link_width") {
-					if tc.link == "missing" {
-						return nil, os.ErrNotExist
-					}
-					return []byte(tc.link), nil
-				}
-				return read(path)
-			}
-			got, err := PreflightHardware(context.Background(), ServiceConfig{}, p)
-			if tc.code != "" {
-				requirePreflightCode(t, err, tc.code)
-				return
-			}
-			if err != nil || got.MemoryMode != tc.mode {
-				t.Fatalf("%+v %v", got, err)
-			}
-		})
-	}
-	p := pciFixtureProbe(pciFixture{"0000:01:00.0", "0x8086", "8", "Intel GPU", "", true}, pciFixture{"0000:02:00.0", "0x8086", "8", "Intel GPU", "", true})
-	env := p.CommandEnv
-	p.CommandEnv = func(ctx context.Context, e map[string]string, n string, args ...string) ([]byte, error) {
-		if n == "python3" {
-			return []byte(`[{"identity":"a","fingerprint":"driver"},{"identity":"b","fingerprint":"driver"}]`), nil
-		}
-		return env(ctx, e, n, args...)
-	}
-	_, err := PreflightHardware(context.Background(), ServiceConfig{}, p)
-	requirePreflightCode(t, err, "gpu_inventory_invalid")
-}
-
-func TestDetectCUDAMemoryUsesPCITopology(t *testing.T) {
-	for _, tc := range []struct{ name, link, mode string }{
-		{"Generic NVIDIA", "0", "unified"},
-		{"NVIDIA GB10", "16", "dedicated"},
-	} {
-		t.Run(tc.mode, func(t *testing.T) {
-			p := pciFixtureProbe(pciFixture{"0000:01:00.0", "0x10de", tc.link, tc.name, "", true})
-			p.Command = func(_ context.Context, _ string, args ...string) ([]byte, error) {
-				if strings.Contains(strings.Join(args, " "), "uuid,driver_version") {
-					return []byte("GPU-fixture, driver, 00000000:01:00.0"), nil
-				}
-				return []byte(tc.name + ", 24576, 00000000:01:00.0"), nil
-			}
-			got, err := p.Detect(context.Background())
-			if err != nil || got.MemoryMode != tc.mode {
-				t.Fatalf("%+v %v", got, err)
-			}
-		})
-	}
-}
-
-func withDiscretePCI(p MachineProbe) MachineProbe {
-	fixture := pciFixtureProbe(pciFixture{"0000:01:00.0", "0x8086", "8", "Intel GPU", "", true})
-	p.Glob, p.ReadFile = fixture.Glob, fixture.ReadFile
-	p = withIntelRuntimeFixture(p)
-	return p
-}
-
-// Legacy detection fixtures now provide runtime UUIDs as well as memory text.
-// Their assertions stay unchanged; non-Level-Zero text cannot invent a device.
-func withIntelRuntimeFixture(p MachineProbe) MachineProbe {
-	p.CommandEnv = func(ctx context.Context, _ map[string]string, name string, args ...string) ([]byte, error) {
-		if name == "python3" {
-			b, err := p.Command(ctx, "sycl-ls")
-			if err != nil {
-				return nil, err
-			}
-			if !strings.Contains(string(b), "[level_zero:gpu") {
-				return []byte("[]"), nil
-			}
-			return []byte(`[{"identity":"intel-fixture","fingerprint":"driver:Intel GPU"}]`), nil
 		}
 		return p.Command(ctx, name, args...)
 	}

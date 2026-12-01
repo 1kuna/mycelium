@@ -1,7 +1,6 @@
 package myce
 
 import (
-	"context"
 	"slices"
 	"testing"
 	"time"
@@ -46,109 +45,4 @@ func assignedJob(r Reply) *Job {
 		}
 	}
 	return nil
-}
-
-func TestM3ReleaseCreditStaysOnDevice(t *testing.T) {
-	q, _ := fixture(t)
-	m := m3Machine()
-	m.Devices[1].FreeMemoryGB = 0
-	s := spec("experiment")
-	s.Needs.GPU = &GPUSelection{Devices: []string{"0"}}
-	first := submit(t, q, s)
-	a := assignedJob(machineCheck(t, q, m))
-	if a == nil || a.ID != first.ID {
-		t.Fatal("missing first assignment", a)
-	}
-	demand := spec("production")
-	demand.Needs.GPU = &GPUSelection{Devices: []string{"1"}}
-	winner := submit(t, q, demand)
-	if err := q.update(func() error {
-		q.stopBatchFor(q.touchJob(a.ID), q.s.Jobs[winner.ID])
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if err := q.Complete(Result{Machine: a.Machine, Session: a.Session, Execution: Execution{ID: a.ID, Attempt: a.Attempt}, Interrupted: true}); err != nil {
-		t.Fatal(err)
-	}
-
-	func() {
-		q.mu.Lock()
-		defer q.mu.Unlock()
-		if len(q.s.BatchReleases) != 1 {
-			t.Fatal("missing confirmed release credit", q.s.BatchReleases)
-		}
-		for _, target := range q.machineTargets(q.s.Machines[m.ID]) {
-			if target.Device == "1" && q.roomPlan(winner, target, true) != nil {
-				t.Fatal("release on device 0 supplied GPU capacity on device 1")
-			}
-		}
-	}()
-	machineCheck(t, q, m)
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	if len(q.s.BatchReleases) != 0 {
-		t.Fatal("fresh inventory retained speculative release credit", q.s.BatchReleases)
-	}
-}
-
-func TestM3ModelLoadWaitsForDeviceProbe(t *testing.T) {
-	m := m3Machine()
-	m.Devices[0].Reason = "device_probe_unavailable"
-	w := Worker{Machine: m, InventoryProbe: func(context.Context) ([]MachineDevice, error) { return m3Machine().Devices, nil }, MemorySource: func(context.Context) (float64, error) { return 8, nil }}
-	rt := &modelRuntime{worker: &w, models: map[string]*workerModel{}, memoryMachine: m, session: m.Session, clock: RealClock{}, config: ModelConfig{Wait: time.Minute, Models: []Model{{Name: "probe-model", Engine: "fake", Path: "fake", MemoryGB: 8}}}}
-	plan := []ModelSlot{{Model: "probe-model", Device: "0", Session: m.Session, Attempt: "same-offer", State: "loading"}}
-	rt.sync(plan)
-	rt.wg.Wait()
-	if reports, _ := rt.report(); len(reports) != 0 {
-		t.Fatalf("temporary probe withholding became a failed load: %+v", reports)
-	}
-	rt.memoryMachine = m3Machine()
-	rt.sync(plan)
-	rt.wg.Wait()
-	reports, _ := rt.report()
-	if len(reports) != 1 || reports[0].State != "ready" || reports[0].Attempt != "same-offer" {
-		t.Fatalf("matching probe did not resume the same offer: %+v", reports)
-	}
-}
-
-func TestM3LegacyCopyKeepsRecoveryExclusion(t *testing.T) {
-	q, clock := fixture(t)
-	m := machine("legacy-recovery", "fake")
-	submit(t, q, spec("experiment"))
-	a := check(t, q, m, nil).Job
-	clock.Advance(LossAfter)
-	check(t, q, observer(), nil)
-	requireState(t, q, a.ID, "queued")
-	m.Devices = m3Machine().Devices
-	r := machineCheck(t, q, m, a)
-	for _, d := range r.Attempts {
-		if d.ID == a.ID && (d.Stop || d.Hold) {
-			t.Fatal("legacy exact copy could not recover", d)
-		}
-	}
-	if got := job(t, q, a.ID); got.State != "running" || got.Attempt != a.Attempt {
-		t.Fatal("legacy custody changed", got)
-	}
-	for _, target := range q.machineTargets(q.s.Machines[m.ID]) {
-		if target.GPU != "cpu" && q.workerBatchIdle(target) {
-			t.Fatal("legacy copy without device evidence left a GPU slot free", target.Device)
-		}
-	}
-}
-
-func TestM3SettledReportsDrainBeforeNewAssignment(t *testing.T) {
-	q, _ := fixture(t)
-	m := m3Machine()
-	submit(t, q, spec("experiment"))
-	a := assignedJob(machineCheck(t, q, m))
-	if err := q.Complete(Result{Machine: a.Machine, Session: a.Session, Execution: Execution{ID: a.ID, Attempt: a.Attempt}, Interrupted: true}); err != nil {
-		t.Fatal(err)
-	}
-	if next := assignedJob(machineCheck(t, q, m, a)); next != nil {
-		t.Fatal("new assignment prevented recovered custody from draining", next.Attempt)
-	}
-	if next := assignedJob(machineCheck(t, q, m)); next == nil || next.Attempt != a.Attempt+1 {
-		t.Fatal("fresh admission did not resume after settled report drained", next)
-	}
 }

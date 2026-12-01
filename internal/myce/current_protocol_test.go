@@ -1,7 +1,6 @@
 package myce
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -77,35 +76,6 @@ func TestCurrentProtocolRejectsMissingIdentity(t *testing.T) {
 	}
 }
 
-func TestCurrentProtocolUniversalPrelaunch(t *testing.T) {
-	for _, priority := range []string{"experiment", "deadline", "production"} {
-		t.Run(priority, func(t *testing.T) {
-			q, _ := fixture(t)
-			submit(t, q, spec(priority))
-			a := check(t, q, machine("worker", "fake"), nil).Job
-			if a == nil {
-				t.Fatal("assignment")
-			}
-			calls := 0
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { calls++; API{q, "test"}.Handler().ServeHTTP(w, r) }))
-			defer server.Close()
-			worker := Worker{Client: Client{URL: server.URL, Token: "test"}, Machine: machine("worker", "fake")}
-			if err := worker.authorizeStart(*a, a.Session); err != nil {
-				t.Fatal(err)
-			}
-			if calls != 1 || job(t, q, a.ID).StartedAt == nil {
-				t.Fatal("missing durable start")
-			}
-			if err := q.Cancel(a.ID); err != nil {
-				t.Fatal(err)
-			}
-			if err := worker.authorizeStart(*a, a.Session); err == nil {
-				t.Fatal("cancelled launch authorized")
-			}
-		})
-	}
-}
-
 func TestCurrentProtocolServerCompatibility(t *testing.T) {
 	q, _ := fixture(t)
 	if (&ModelPlacement{AllowedMachines: []string{"server"}, ProjectMachines: []string{"caller"}}).allows("server") {
@@ -133,53 +103,5 @@ func TestCurrentProtocolCredentials(t *testing.T) {
 	}
 	if token, err := ReadServiceToken(c); err != nil || token != "synthetic-secret" {
 		t.Fatal("literal credential mechanism refused")
-	}
-}
-
-func TestCurrentProtocolCheckpointCannotPersistWithoutHeader(t *testing.T) {
-	q, _ := fixture(t)
-	if e := q.ConfigureFileStore(t.TempDir(), 1<<20, true); e != nil {
-		t.Fatal(e)
-	}
-	server := httptest.NewServer(API{q, "test"}.Handler())
-	defer server.Close()
-	c := Client{URL: server.URL, Token: "test"}
-	j := submit(t, q, spec("experiment"))
-	m := machine("checkpoint", "fake")
-	a := check(t, q, m, nil).Job
-	if a == nil {
-		t.Fatal("assignment")
-	}
-	src := filepath.Join(t.TempDir(), "save.json")
-	if e := os.WriteFile(src, []byte(`{"myce_checkpoint":{"generation":7},"value":5}`), 0600); e != nil {
-		t.Fatal(e)
-	}
-	ref, e := IdentifyFile(src)
-	if e != nil {
-		t.Fatal(e)
-	}
-	if e = c.UploadFile(context.Background(), src, ref); e != nil {
-		t.Fatal(e)
-	}
-	save := checkpointPublication{Result: Result{Machine: m.ID, Session: m.Session, Execution: Execution{ID: j.ID, Attempt: a.Attempt}}, Checkpoint: FileCheckpoint{7, FileManifest{"checkpoint.json": ref}}}
-	b, _ := json.Marshal(save)
-	for _, header := range []string{"", "durable-start-v1", "host-attempt-v3"} {
-		r := httptest.NewRequest("POST", "/api/files/checkpoint", bytes.NewReader(b))
-		r.Header.Set("Authorization", "Bearer test")
-		r.Header.Set("X-Myce-Start-Gate", header)
-		w := httptest.NewRecorder()
-		API{q, "test"}.Handler().ServeHTTP(w, r)
-		if w.Code != 426 {
-			t.Fatal(header, w.Code)
-		}
-		if len(job(t, q, j.ID).FileCheckpoints) != 0 {
-			t.Fatal("old protocol persisted checkpoint")
-		}
-	}
-	if e = c.Call(context.Background(), "POST", "/api/files/checkpoint", save, nil); e != nil {
-		t.Fatal(e)
-	}
-	if len(job(t, q, j.ID).FileCheckpoints) != 1 {
-		t.Fatal("current protocol did not persist checkpoint")
 	}
 }

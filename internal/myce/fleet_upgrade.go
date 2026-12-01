@@ -1054,11 +1054,6 @@ func (q *Queue) fleetInstructionWithRuntime(host, machine, session string, runti
 	return FleetUpdateInstruction{AuthorizationDiagnostics: true, StorageDiagnostics: true, StorageWarnings: true, Revision: u.Revision, Operation: u.Operation, Host: host, Machine: machine, Session: session, Release: u.Release, PublisherKey: bytes.Clone(u.PublisherKey)}, nil
 }
 
-func (q *Queue) authorizeFleetUpdate(operation, host, machine, session string) error {
-	_, err := q.authorizeFleetUpdateProof(operation, host, machine, session)
-	return err
-}
-
 func (q *Queue) authorizeFleetUpdateProof(operation, host, machine, session string) (*FleetRuntimeProof, error) {
 	runtime := q.fleetQueueSnapshot()
 	i, err := q.fleetInstructionWithRuntime(host, machine, session, runtime)

@@ -216,8 +216,8 @@ func (b *workerDiskBudget) reserve(ctx context.Context, root string, need uint64
 }
 
 // The pulse cadence is well inside the stall budget so a watcher sampling at any
-// moment sees a recent renewal. Tests shorten it.
-var ioProgressKeepalive = time.Second
+// moment sees a recent renewal.
+const ioProgressKeepalive = time.Second
 
 // keepIOProgress renews a staging caller's progress until the returned stop runs.
 // Without a progress hook in ctx it does nothing.

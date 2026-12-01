@@ -464,9 +464,7 @@ func startWorkerHealth(ctx context.Context, w Worker, root *workerStore) (*hostH
 	m.source = source
 	// A cold or restarted source must positively establish its first observation.
 	m.health.Probe = &ProbeObservation{}
-	if workerForeignConsumers != nil {
-		m.foreign = func(ctx context.Context) (foreignInventory, error) { return workerForeignConsumers(ctx, dir) }
-	}
+	m.foreign = func(ctx context.Context) (foreignInventory, error) { return localForeignConsumers(ctx, dir) }
 	m.done = make(chan struct{})
 	m.mountPeriod = checkpointMetadataInterval
 	m.readStorageRoots = w.storageRoots

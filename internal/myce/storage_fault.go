@@ -370,6 +370,6 @@ func verifyStorageReopen(path string, cycle uint64, progress func(), open func(s
 	return nil
 }
 
-var workerStorageReopen = func(path string, cycle uint64, progress func()) error {
+func workerStorageReopen(path string, cycle uint64, progress func()) error {
 	return verifyStorageReopen(path, cycle, progress, func(path string) (fs.File, error) { return os.Open(path) }, storageCacheBypass)
 }

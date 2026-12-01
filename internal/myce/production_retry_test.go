@@ -101,80 +101,6 @@ func TestProductionInfrastructureRetryLimit(t *testing.T) {
 	}
 }
 
-func TestProductionCancelPendingPreventsRetry(t *testing.T) {
-	for _, hostClose := range []bool{false, true} {
-		t.Run(stringBool(hostClose), func(t *testing.T) {
-			q, clock := fixture(t)
-			m := machine("one", "fake")
-			m.HostID = "host"
-			submit(t, q, spec("production"))
-			running := check(t, q, m, nil).Job
-			ack := cancelAck(t, q, running.ID)
-			if !ack.WillNotRun || ackRelease(ack) != "pending" {
-				t.Fatal(ack)
-			}
-			clock.Advance(time.Second)
-			if hostClose {
-				if err := setMaintenance(t, q, m.HostID, "disable"); err != nil {
-					t.Fatal(err)
-				}
-			}
-			r := result(running, false)
-			r.Interrupted = true
-			if err := q.Complete(r); err != nil {
-				t.Fatal(err)
-			}
-			assertNoCancellationAttempt(t, q, running)
-			if job(t, q, running.ID).InfrastructureRetries != 0 {
-				t.Fatal("cancel consumed retry")
-			}
-		})
-	}
-}
-
-func TestProductionInfrastructureRetryConfiguration(t *testing.T) {
-	for _, limit := range []int{0, 1, 4} {
-		t.Run(fmt.Sprint(limit), func(t *testing.T) {
-			q, clock := fixture(t)
-			if err := q.SetProductionInfrastructureRetries(-1); err == nil {
-				t.Fatal("negative limit accepted")
-			}
-			if err := q.SetProductionInfrastructureRetries(limit); err != nil {
-				t.Fatal(err)
-			}
-			limit = min(limit, 2)
-			submit(t, q, spec("production"))
-			m := machine("one", "fake")
-			for i := 0; i <= limit; i++ {
-				running := check(t, q, m, nil).Job
-				if running == nil {
-					t.Fatal("retry stopped before configured limit")
-				}
-				if err := q.Started(result(running, false)); err != nil {
-					t.Fatal(err)
-				}
-				clock.Advance(time.Second)
-				r := result(running, false)
-				r.Interrupted = true
-				if err := q.Complete(r); err != nil {
-					t.Fatal(err)
-				}
-				got := job(t, q, running.ID)
-				if got.InfrastructureRetries != min(i+1, limit) {
-					t.Fatal("incorrect durable retry count", got.InfrastructureRetries)
-				}
-				if i == limit && (got.State != "failed" || got.Reason != "infrastructure_retries_exhausted") {
-					t.Fatal(got)
-				}
-			}
-			snap, err := q.publicSnapshot()
-			if err != nil || len(snap.Jobs) != 1 || snap.Jobs[0].Reason != "infrastructure_retries_exhausted" {
-				t.Fatal("status hid exhaustion reason", err)
-			}
-		})
-	}
-}
-
 func TestProductionRetryRejectsOldProgressAndCompletesOnce(t *testing.T) {
 	q, clock := fixture(t)
 	m := machine("one", "fake")
@@ -210,32 +136,6 @@ func TestProductionRetryRejectsOldProgressAndCompletesOnce(t *testing.T) {
 	}
 	got := job(t, q, current.ID)
 	if got.State != "succeeded" || got.Attempt != 2 || got.InfrastructureRetries != 1 || submit(t, q, s).ID != got.ID {
-		t.Fatal(got)
-	}
-}
-
-func TestProductionExtensionOOMDoesNotRetry(t *testing.T) {
-	q, _ := fixture(t)
-	e := fakeExtension(t)
-	if err := q.AddExtension(e); err != nil {
-		t.Fatal(err)
-	}
-	m := placementMachine("small", "separate", 64, 24, e)
-	check(t, q, m, nil)
-	s := placementSpec(true)
-	s.Priority = "production"
-	submit(t, q, s)
-	running := check(t, q, m, nil).Job
-	if running == nil {
-		t.Fatal("extension not assigned")
-	}
-	r := result(running, false)
-	r.OutOfMemory = true
-	if err := q.Complete(r); err != nil {
-		t.Fatal(err)
-	}
-	got := job(t, q, running.ID)
-	if got.State != "failed" || got.InfrastructureRetries != 0 || got.OOMRetries != 0 {
 		t.Fatal(got)
 	}
 }

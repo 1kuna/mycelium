@@ -132,14 +132,6 @@ func (c *workerHygieneCollector) recordScratch(report AttemptFilesCollection) {
 	c.report.Scratch = &report
 }
 
-func (c *FileCache) collectionLock(ctx context.Context) (*os.File, error) {
-	cache, key, err := c.collectionLockStorage()
-	if err != nil {
-		return nil, err
-	}
-	return cache.lock(ctx, key, syscall.LOCK_EX)
-}
-
 func (c *FileCache) collectionLockStorage() (*EnvironmentCache, string, error) {
 	return c.collectionLockPath(true)
 }

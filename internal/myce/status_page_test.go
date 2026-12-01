@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"strings"
 	"testing"
-	"time"
 )
 
 func TestStatusPageRendersSnapshot(t *testing.T) {
@@ -62,54 +61,5 @@ func TestStatusPageRendersSnapshot(t *testing.T) {
 	}
 	if strings.Contains(strings.ToLower(html), "authorization") || strings.Contains(strings.ToLower(html), "myce_token") {
 		t.Error("refresh script must not read or send the fleet token")
-	}
-}
-
-func TestStatusPageShowsOneUnifiedMemoryReserve(t *testing.T) {
-	m := &Machine{GPU: "metal", UnifiedMemory: true, MemoryObservation: &HostMemoryObservation{ReserveGB: 4}}
-	var rendered bytes.Buffer
-	if err := statusPage.Execute(&rendered, Snapshot{Machines: []*Machine{m}}); err != nil {
-		t.Fatal(err)
-	}
-	html := rendered.String()
-	if strings.Count(html, "Unified memory owner reserve</span><strong>4 GiB") != 1 ||
-		strings.Contains(html, ">Reserved</span>") {
-		t.Fatal("unified machine status did not show one owner reserve")
-	}
-}
-
-func TestStatusDurationTracksCurrentAttempt(t *testing.T) {
-	q, c := fixture(t)
-	j := submit(t, q, spec("production"))
-	m := machine("one", "fake")
-	assigned := check(t, q, m, nil).Job
-	result := Result{Machine: m.ID, Session: m.Session, Execution: Execution{ID: j.ID, Attempt: assigned.Attempt}}
-	if e := q.Started(result); e != nil {
-		t.Fatal(e)
-	}
-	c.Advance(20 * time.Second)
-	snap, e := q.Snapshot()
-	if e != nil {
-		t.Fatal(e)
-	}
-	if got := JobAge(snap.Jobs[0], snap.Now); got != "running for 20s" {
-		t.Fatal(got)
-	}
-	result.Success = true
-	if e = q.Complete(result); e != nil {
-		t.Fatal(e)
-	}
-	c.Advance(10 * time.Second)
-	snap, e = q.Snapshot()
-	if e != nil {
-		t.Fatal(e)
-	}
-	if got := JobAge(snap.Jobs[0], snap.Now); got != "duration 20s" {
-		t.Fatal(got)
-	}
-	// These fields are serialized by cloneJob, just like durable queue state.
-	copy := cloneJob(snap.Jobs[0])
-	if copy.FinishedAt == nil || JobAge(&copy, snap.Now) != "duration 20s" {
-		t.Fatal(copy)
 	}
 }

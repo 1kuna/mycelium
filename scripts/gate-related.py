@@ -7,224 +7,52 @@ import subprocess
 import sys
 
 
-# Private learning writers have consumers in differently named files (#493).
-# Keep this explicit and bounded; this is not a transitive call graph.
-MEMORY_CONSUMERS = ('process_memory_test.go', 'attempt_memory_facts_test.go')
+# Sources whose tests live in differently named files. Each consumer must
+# still define tests; core sources without one rely on the scenario canaries.
 SUPPLEMENTAL_CONSUMERS = {
-    f'internal/myce/{source}.go': MEMORY_CONSUMERS
-    for source in ('attempt_memory', 'memory_learning', 'memory_envelope',
-                   'gpu_host_memory', 'capability_placement', 'work_history',
-                   'memory_observation_identity', 'queue')
+    'internal/myce/memory_planning.go': ('memory_pools_test.go',),
+    'internal/myce/memory_pools.go': ('memory_pools_test.go',),
+    'internal/myce/memory_pressure.go': ('memory_pools_test.go',),
+    'internal/myce/memory_pressure_compat.go': ('memory_pools_test.go',),
+    'internal/myce/launch_capacity.go': ('memory_pools_test.go',),
+    'internal/myce/host_backfill.go': ('memory_pools_test.go',),
+    'internal/myce/memory_room.go': ('memory_admission_test.go',),
+    'internal/myce/checkpoint_store_read.go': ('checkpoint_files_test.go',),
+    'internal/myce/native_namespace_other.go': ('native_group_test.go',),
+    'internal/myce/model_store.go': ('files_test.go',),
+    'internal/myce/file_inventory.go': ('files_test.go',),
+    'internal/myce/upload_paths.go': ('files_test.go',),
+    'internal/jobfiles/clone_darwin.go': ('blob_store_test.go',),
+    'internal/jobfiles/clone_linux.go': ('blob_store_test.go',),
+    'internal/jobfiles/clone_other.go': ('blob_store_test.go',),
+    'internal/myce/worker_file_sweep.go': ('privacy_recovery_test.go',),
+    'internal/myce/queue_contact.go': ('control_clock_test.go',),
+    'internal/myce/hold_portability.go': ('scenario_backend_test.go',),
+    'internal/myce/planner_snapshot.go': ('scenario_backend_test.go',),
+    'internal/myce/planner_status.go': ('scenario_backend_test.go',),
+    'internal/myce/candidate_set.go': ('scenario_backend_test.go',),
+    'internal/myce/model_placement.go': ('scenario_backend_test.go',),
+    'internal/planner/snapshot.go': ('place_test.go', 'fairness_test.go', 'moves_test.go'),
+    'internal/myce/worker_memory_refusal.go': ('launch_capacity_test.go',),
+    'internal/myce/owner_signals_darwin.go': ('owner_freeze_test.go',),
+    'internal/myce/worker.go': ('machine_worker_test.go',),
+    'internal/myce/observation_cache_budget.go': ('status_read_test.go',),
+    'internal/myce/telemetry_budget.go': ('request_timing_test.go', 'queue_mutex_test.go'),
+    'internal/myce/checkin_persistence_benchmark_test.go': ('queue_persistence_test.go',),
+    'internal/myce/queue_persistence_read.go': ('queue_persistence_test.go',),
+    'internal/myce/queue_startup_readahead_linux.go': ('queue_persistence_test.go',),
+    'internal/myce/queue_startup_readahead_other.go': ('queue_persistence_test.go',),
+    'internal/myce/shared_queue_rows.go': ('shared_queue_postgres_test.go', 'shared_queue_fencing_test.go'),
+    'internal/myce/install_manager.go': ('install_matrix_test.go',),
+    'internal/myce/worker_custodian.go': ('worker_custodian_unit_test.go',),
+    'internal/myce/worker_custodian_darwin.go': ('worker_custodian_unit_test.go',),
+    'internal/myce/worker_custodian_linux.go': ('worker_custodian_unit_test.go',),
+    'internal/myce/worker_custodian_gate.go': ('worker_custodian_unit_test.go',),
+    'internal/myce/custodian_descendants_darwin.go': ('worker_custodian_unit_test.go',),
+    'internal/myce/custodian_descendants_other.go': ('worker_custodian_unit_test.go',),
+    'internal/myce/fleet_adoption.go': ('fleet_normal_test.go',),
+    'internal/myce/fleet_handover.go': ('fleet_normal_test.go',),
 }
-
-# The pool replay suite exercises the shared placement, admission and memory
-# sample plumbing by way of real queue and worker entry points.
-for _source in ('memory_planning', 'memory_pools', 'memory_room', 'memory_pressure',
-                'memory_pressure_compat', 'launch_capacity', 'host_backfill'):
-    SUPPLEMENTAL_CONSUMERS[f'internal/myce/{_source}.go'] = (
-        'memory_pools_test.go', 'memory_pressure_test.go')
-
-SUPPLEMENTAL_CONSUMERS['internal/myce/memory_stop_worker.go'] = ('memory_stop_test.go', 'rss_guard_test.go')
-
-SUPPLEMENTAL_CONSUMERS['internal/myce/memory_learning.go'] = ('storage_envelope_test.go',)
-
-SUPPLEMENTAL_CONSUMERS['internal/myce/checkpoint_store_read.go'] = ('checkpoint_files_test.go',)
-
-# Compatibility guidance is exercised through the existing shared hold fixtures.
-SUPPLEMENTAL_CONSUMERS['internal/myce/compatibility_hold.go'] = ('resolve_compatibility_test.go',)
-SUPPLEMENTAL_CONSUMERS['internal/myce/host_obligations.go'] = ('host_backfill_test.go',)
-
-# The owned-session sampler is shared by Darwin and foreground Linux dev.
-SUPPLEMENTAL_CONSUMERS['internal/myce/process_memory_owned.go'] = (
-    'rss_guard_native_test.go', 'process_memory_libproc_darwin_test.go')
-
-# Platform signal capture helpers are covered by the shared native runner tests.
-SUPPLEMENTAL_CONSUMERS['internal/myce/native_namespace_other.go'] = (
-    'native_group_test.go', 'fault_evidence_test.go')
-SUPPLEMENTAL_CONSUMERS['internal/myce/signal_evidence.go'] = (
-    'fault_evidence_test.go',)
-# The build-tagged fleet stability window has no tests of its own; the rollout
-# tests wait it out (the synthetic end-to-end builds use the short one).
-for _variant in ('fake', 'real'):
-    SUPPLEMENTAL_CONSUMERS[f'internal/myce/fleet_stability_{_variant}.go'] = (
-        'fleet_upgrade_test.go',)
-
-# Privileged descriptor inspection and its CLI still exercise ordinary recovery.
-SUPPLEMENTAL_CONSUMERS['internal/myce/custodian_handles_linux.go'] = (
-    'custodian_reconcile_test.go', 'custodian_reconcile_linux_test.go')
-
-# Both platform recovery entry points share the exact-custody refusal tests.
-for platform in ('linux', 'darwin'):
-    SUPPLEMENTAL_CONSUMERS[f'internal/myce/custodian_reconcile_{platform}.go'] = (
-        'custodian_reconcile_test.go',)
-
-# The queue's own fleet runtime loop is exercised with the worker runtime (#1393).
-SUPPLEMENTAL_CONSUMERS['internal/myce/fleet_queue_runtime.go'] = (
-    'fleet_runtime_test.go', 'fleet_upgrade_test.go')
-
-# Bundle publication and custody regressions predate the retention/release split.
-for source in ('file_retention', 'file_release', 'file_capacity'):
-    SUPPLEMENTAL_CONSUMERS[f'internal/myce/{source}.go'] = ('blob_gc_test.go',)
-
-SUPPLEMENTAL_CONSUMERS['internal/myce/model_store.go'] = ('files_test.go',)
-
-for platform in ('darwin', 'linux', 'other'):
-    SUPPLEMENTAL_CONSUMERS[f'internal/jobfiles/clone_{platform}.go'] = ('blob_store_test.go',)
-
-SUPPLEMENTAL_CONSUMERS['internal/myce/worker_file_sweep.go'] = (
-    'attempt_files_retention_test.go', 'scratch_retention_test.go',
-    'owned_tree_test.go', 'privacy_recovery_test.go')
-
-# PCI facts feed onboarding, worker inventory and backend descriptor dispatch.
-SUPPLEMENTAL_CONSUMERS['internal/myce/pci_inventory.go'] = (
-    'device_detection_test.go', 'device_inventory_family_test.go',
-    'probe_consolidation_test.go', 'accelerator_backend_test.go')
-
-# Contact/loss and outage decisions have fake-clock coverage in the clock tests.
-SUPPLEMENTAL_CONSUMERS['internal/myce/queue_contact.go'] = ('control_clock_test.go',)
-# The dev-only control recorder is exercised through the real worker and API.
-SUPPLEMENTAL_CONSUMERS['internal/myce/dev_worker_trace.go'] = ('environments_cpu_test.go',)
-SUPPLEMENTAL_CONSUMERS['internal/myce/hold_portability.go'] = (
-    'holds_detail_test.go', 'scenario_backend_test.go')
-
-# The wire scenarios exercise planner decisions at the actual check-in seam.
-for source in ('planner_snapshot', 'planner_status', 'candidate_set'):
-    SUPPLEMENTAL_CONSUMERS[f'internal/myce/{source}.go'] = ('scenario_backend_test.go',)
-SUPPLEMENTAL_CONSUMERS['internal/myce/model_placement.go'] = (
-    'environments_test.go', 'completion_placement_test.go', 'scenario_backend_test.go')
-SUPPLEMENTAL_CONSUMERS['internal/planner/snapshot.go'] = (
-    'place_test.go', 'fairness_test.go', 'moves_test.go')
-SUPPLEMENTAL_CONSUMERS['internal/myce/idle_admission.go'] = ('idle_history_test.go',)
-SUPPLEMENTAL_CONSUMERS['internal/myce/placement_support.go'] = ('resolve_test.go',)
-SUPPLEMENTAL_CONSUMERS['internal/myce/placement_wait.go'] = ('environment_dead_end_test.go', 'fan_out_test.go')
-SUPPLEMENTAL_CONSUMERS['internal/myce/worker_memory_refusal.go'] = ('launch_capacity_test.go',)
-# The Linux owner probe and its constructor are exercised by the owner-signal tests.
-SUPPLEMENTAL_CONSUMERS['internal/myce/owner_signals_darwin.go'] = ('owner_freeze_test.go',)
-for source in ('owner_signals_linux', 'owner_signals_linux_probe'):
-    SUPPLEMENTAL_CONSUMERS[f'internal/myce/{source}.go'] = ('owner_signals_test.go',)
-# The worker runtime also runs through helpers that hide the receiver type.
-SUPPLEMENTAL_CONSUMERS['internal/myce/worker.go'] = ('machine_worker_test.go',)
-# The platform assertion implementations share the worker power-policy tests.
-for source in ('worker_awake_darwin', 'worker_awake_other'):
-    SUPPLEMENTAL_CONSUMERS[f'internal/myce/{source}.go'] = ('worker_awake_test.go',)
-for source in ('worker_sleep', 'worker_sleep_darwin', 'worker_sleep_other'):
-    SUPPLEMENTAL_CONSUMERS[f'internal/myce/{source}.go'] = ('worker_sleep_dev_test.go',)
-# Cold-load readiness alerts are reviewed through the readiness regressions.
-SUPPLEMENTAL_CONSUMERS['internal/myce/readiness_health.go'] = ('readiness_review_test.go',)
-# The one memory rule's charge, room and release regressions (#990).
-SUPPLEMENTAL_CONSUMERS['internal/myce/memory_room.go'] = (
-    'used_memory_charge_test.go', 'host_memory_growth_test.go', 'stale_memory_charge_test.go',
-    'declared_host_memory_test.go', 'learned_memory_guard_test.go', 'host_release_search_test.go',
-    'memory_admission_test.go', 'unified_launch_memory_test.go', 'metal_footprint_charge_test.go')
-
-# Backend accounting policy feeds these existing memory/placement regressions.
-SUPPLEMENTAL_CONSUMERS['internal/myce/memory_sizing_facts.go'] = (
-    'attempt_memory_facts_test.go', 'process_memory_test.go',
-    'memory_envelope_test.go', 'memory_observations_test.go')
-SUPPLEMENTAL_CONSUMERS['internal/myce/model_readiness_resources.go'] = (
-    'models_readiness_test.go', 'readiness_review_test.go', 'engine_probe_memory_test.go')
-
-# Device-use ranking extends the existing placement regressions.
-SUPPLEMENTAL_CONSUMERS['internal/myce/device_use.go'] = (
-    'machine_placement_test.go', 'benchmark_test.go')
-
-# Platform clone helpers are exercised through model snapshot staging.
-for source in ('shared_clone_darwin', 'shared_clone_linux', 'shared_clone_other'):
-    SUPPLEMENTAL_CONSUMERS[f'internal/myce/{source}.go'] = ('model_snapshots_test.go',)
-for platform in ('darwin', 'linux', 'other'):
-    SUPPLEMENTAL_CONSUMERS[f'internal/myce/model_snapshots_clone_{platform}_test.go'] = (
-        'model_snapshots_test.go',)
-
-# Local-volume platform probes are exercised through real installer preflight.
-for source in ('model_root_local', 'model_root_local_darwin', 'model_root_local_linux', 'model_root_local_other'):
-    SUPPLEMENTAL_CONSUMERS[f'internal/myce/{source}.go'] = ('onboarding_storage_test.go',)
-
-# The shared ledger's pressure tests exercise these private cache adapters.
-for source in ('cache_references', 'worker_compiler_cache', 'worker_disk_candidates',
-               'worker_hygiene_collection'):
-    SUPPLEMENTAL_CONSUMERS[f'internal/myce/{source}.go'] = ('worker_disk_budget_test.go',)
-SUPPLEMENTAL_CONSUMERS['internal/myce/shared_input_custody.go'] = ('model_snapshots_test.go',)
-# Shared staging and eligibility are exercised through these worker journeys.
-SUPPLEMENTAL_CONSUMERS['internal/myce/shared_inputs.go'] = (
-    'model_snapshot_resume_test.go', 'extension_shared_input_test.go')
-
-# The monitor's tests predate the source split; it has no matching test filename.
-SUPPLEMENTAL_CONSUMERS['internal/myce/engine_health.go'] = (
-    'engine_recovery_test.go', 'engine_recovery_round3_test.go')
-
-# Copy-runtime authorization is exercised through its lifecycle/maintenance
-# consumers; the implementation predates the matching test filename convention.
-SUPPLEMENTAL_CONSUMERS['internal/myce/worker_sync.go'] = (
-    'sync_test.go', 'host_maintenance_work_test.go', 'server_entries_round4_test.go')
-
-# Adaptive private budgets are exercised through their observable consumers.
-SUPPLEMENTAL_CONSUMERS['internal/myce/observation_cache_budget.go'] = (
-    'status_read_test.go',)
-SUPPLEMENTAL_CONSUMERS['internal/myce/telemetry_budget.go'] = (
-    'job_get_volume_test.go', 'request_timing_test.go', 'queue_mutex_test.go')
-SUPPLEMENTAL_CONSUMERS['internal/myce/diagnostic_budget.go'] = (
-    'evidence_budget_test.go', 'evidence_readiness_test.go')
-
-# The non-race diagnostic benchmark has its correctness regressions here.
-SUPPLEMENTAL_CONSUMERS['internal/myce/checkin_persistence_benchmark_test.go'] = (
-    'queue_persistence_test.go',)
-# Startup's private parallel reader shares the durable-state equivalence,
-# corruption, rollback and adjacent-release regressions with the writer.
-for source in ('queue_persistence_read', 'queue_startup_readahead_linux',
-               'queue_startup_readahead_other'):
-    SUPPLEMENTAL_CONSUMERS[f'internal/myce/{source}.go'] = ('queue_persistence_test.go',)
-# The host-load benchmark expands the shared candidate-cost planner fixture.
-SUPPLEMENTAL_CONSUMERS['internal/myce/host_backfill_cost_test.go'] = (
-    'checkin_candidate_cost_test.go',)
-# Platform socket helpers implement transfer progress underneath file clients.
-for source in ('file_socket_unix', 'file_socket_other'):
-    SUPPLEMENTAL_CONSUMERS[f'internal/myce/{source}.go'] = (
-        'client_adaptive_test.go', 'file_transfer_test.go')
-
-# The non-Linux Xe probe withholds telemetry; Linux exercises the read-only PMU
-# implementation; portable device and admission tests exercise missing evidence.
-SUPPLEMENTAL_CONSUMERS['internal/myce/xe_activity_other.go'] = (
-    'xe_activity_linux_test.go', 'device_telemetry_test.go', 'discrete_fanout_sharing_test.go')
-# The Xe VRAM query's platform halves have only unexported symbols; the portable
-# test checks the production probe wires them and maps the reply (#2185).
-for source in ('xe_memory_linux', 'xe_memory_other'):
-    SUPPLEMENTAL_CONSUMERS[f'internal/myce/{source}.go'] = ('xe_memory_test.go', 'device_telemetry_test.go')
-
-
-# The shared writer's row capture and turn fencing have no exported symbols;
-# the PostgreSQL proof fixtures exercise them.
-SUPPLEMENTAL_CONSUMERS['internal/myce/shared_queue_rows.go'] = (
-    'shared_queue_postgres_test.go', 'shared_queue_fencing_test.go')
-
-
-# Installer manager helpers are private; exercise transaction restoration and
-# launchd lifecycle behavior through the existing injected-manager fixtures.
-SUPPLEMENTAL_CONSUMERS['internal/myce/install_manager.go'] = (
-    'install_matrix_test.go', 'install_launchd_wait_test.go')
-
-
-# Upload path resolution and the shared member's store inventory (#2144).
-for source in ('file_inventory', 'upload_paths'):
-    SUPPLEMENTAL_CONSUMERS[f'internal/myce/{source}.go'] = (
-        'shared_store_paths_test.go', 'file_capacity_test.go', 'files_test.go')
-
-
-# Detached custody uses shared platform-independent failure/control tests plus
-# an opt-in native-manager journey. Fleet policy lives in the normal-path tests.
-for source in ('worker_custodian', 'worker_custodian_darwin',
-               'worker_custodian_linux', 'worker_custodian_gate',
-               'custodian_descendants_darwin', 'custodian_descendants_other'):
-    SUPPLEMENTAL_CONSUMERS[f'internal/myce/{source}.go'] = (
-        'worker_custodian_unit_test.go', 'worker_custodian_test.go')
-for source in ('fleet_adoption', 'fleet_handover'):
-    SUPPLEMENTAL_CONSUMERS[f'internal/myce/{source}.go'] = (
-        'fleet_normal_test.go', 'fleet_critical_test.go')
-
-
-# Warm item transport and checkpoints share queue and dev coverage.
-for source in ('warm_piece_checkpoint', 'warm_piece_worker'):
-    SUPPLEMENTAL_CONSUMERS[f'internal/myce/{source}.go'] = (
-        'warm_pieces_test.go', 'warm_pieces_dev_test.go')
 
 
 PYTHON_CLIENT = ('@python-client', 'test_client.DevTests.test_consumer_skill_examples')
@@ -296,9 +124,7 @@ def select(base):
             # Generic Run and Serve names match steady-state runtime tests
             # that never launch either of these foreground entry points.
             packages.setdefault(pathlib.Path('internal/myce'), set()).update((
-                'TestWireSchemas', 'TestSharedQueueMemberServiceRemoteAuthority',
-                'TestJoinGPUDetection', 'TestJoinDetectionPreservesExplicitOptions',
-                'TestJoinMachineDeviceAllowance', 'TestJoinNoGPUOffersCPU'))
+                'TestWireSchemas', 'TestSharedQueueMemberServiceRemoteAuthority'))
             continue
         if name in ('internal/jobfiles/source.go', 'internal/jobfiles/source_links.go', 'internal/jobfiles/identify.go'):
             packages.setdefault(pathlib.Path('internal/jobfiles'), set()).update((
@@ -323,14 +149,9 @@ def select(base):
                 'TestStatusFullIDsAndOneBasedAttempts'))
             continue
         client_tests = {
-            'host_telemetry_capture.go': ('TestHostTelemetryCaptureLocalProbe', 'TestHostTelemetryCaptureAlignmentAndMissing'),
             'client_submit_files.go': ('TestStageLocalInputsRejectsEscapingSymlink',),
             'client_wait_jobs.go': ('TestWaitJobsRejectsInvalidTLSAuthority',),
-            'client_host_maintenance.go': ('TestHostBudgetSuggestionUsesLiveTermsWithoutChangingPolicy',),
-            'client_result_files.go': ('TestClientResultFilesStayUnderSelectedRoot', 'TestResultRetryPacingCurrentPressure'),
-            'client_parent.go': ('TestWaitParentDeath', 'TestWaitParentAlreadyOrphaned'),
-            'client_result_recovery.go': ('TestRecoveredResultRestartAndRetention',),
-            'environment_prune_client.go': ('TestEnvironmentPrune', 'TestEnvironmentPruneRetainedReferences'),
+            'client_result_files.go': ('TestClientResultFilesStayUnderSelectedRoot',),
         }
         if path.parent == pathlib.Path('internal/myce') and path.name in client_tests:
             packages.setdefault(path.parent, set()).update(client_tests[path.name])
@@ -366,30 +187,19 @@ def select(base):
                 packages.setdefault(path.parent, set()).update(
                     test for source in test_files
                     for test in re.findall(r'^func (Test\w+)\(', source.read_text(), re.M))
-            tests = pathlib.Path('internal/myce/jobfiles_shadow_test.go').read_text()
             core = packages.setdefault(pathlib.Path('internal/myce'), set())
-            core.update(re.findall(r'^func (TestScenarioJobFiles\w+)\(', tests, re.M))
             core.add('TestScenario')
             if path.name in ('transfer.go', 'jobfiles_worker.go'):
                 core.update(('TestDownloadFileRelativeSymlinkedCWD',
-                             'TestInputStagingOutageSurvivesAcknowledgementAndReopen',
                              'TestLocalFilesQueueStoreAndLateMirrorFence'))
-            if path.name in ('custody.go', 'jobfiles_adapter.go'):
-                core.add('TestLocalFilesPublicationAllowsUnrelatedFileRetirement')
             if path.name == 'jobfiles_worker.go':
-                core.update(('TestSmallOutputPublicationChangedSourceAndFence',
-                             'TestSmallOutputPublicationRequestsAndResume'))
-            if path.name in ('blobs.go', 'jobfiles_adapter.go'):
-                core.add('TestStagingStorageErrorSurvivesHead')
+                core.add('TestSmallOutputPublicationChangedSourceAndFence')
             if path.name in ('checkpoint_legacy.go', 'checkpoint_legacy_compat.go'):
                 core.update(('TestCheckpointMigrationResumesBothLegacyLayouts',
                              'TestLocalFirstTornAndUnsupportedGenerations',
                              'TestStoredCheckpointDurabilityStalenessAndOutputAcceptance'))
             if path.name in ('bundle.go', 'jobfiles_bundle.go'):
-                core.update(('TestSharedInputsReuseTamperAndEviction',
-                             'TestSharedInputsNASTreeAndArchiveConfinement',
-                             'TestSharedInputCapacityDetachedCancellationRecovers',
-                             'TestEphemeralStoredSharedArchiveAndWarmCacheBypass'))
+                core.add('TestSharedInputsNASTreeAndArchiveConfinement')
             packages.setdefault(pathlib.Path('cmd/myce'), set()).add('TestScenarioWorker')
             continue
         if path.parent == pathlib.Path('internal/scenario'):
@@ -435,6 +245,10 @@ def select(base):
             # Removed implementations/tests have nothing left to execute. Keep
             # surviving symbol consumers above, and still reject unmapped live code.
             if not path.exists() or cli_client_source:
+                continue
+            # The core package is covered by its behaviour tests: the scenario
+            # canaries below run on every quick gate.
+            if path.parent == pathlib.Path('internal/myce'):
                 continue
             # A benchmark-only test file has no tests to run; vet compiles it.
             if name.endswith('_test.go') and not re.search(r'^func Test\w+\(', path.read_text(), re.M):

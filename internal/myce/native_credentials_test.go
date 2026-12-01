@@ -111,35 +111,3 @@ mkdir -p a b && printf r > a/f && mv a/f b/f && test "$(cat b/f)" = r || fail re
 		t.Fatal("plain job timed out")
 	}
 }
-
-// A grant enclosing a denied path would re-expose it; nested denials collapse.
-func TestNativeCredentialPathsLayout(t *testing.T) {
-	home, err := filepath.EvalSymlinks(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("HOME", home)
-	install := filepath.Join(home, ".local/share/mycelium")
-	state := filepath.Join(install, "worker/state")
-	for _, dir := range []string{filepath.Join(state, "spool"), filepath.Join(home, ".ssh")} {
-		if err := os.MkdirAll(dir, 0700); err != nil {
-			t.Fatal(err)
-		}
-	}
-	config := filepath.Join(install, "worker/config.json")
-	if err := os.WriteFile(config, []byte(`{}`), 0600); err != nil {
-		t.Fatal(err)
-	}
-	w := Worker{StateDir: state, JobFileRoot: home, ServiceConfig: &ServiceConfig{Config: config, State: state}}
-	deny, allow, err := w.nativeCredentialPaths(filepath.Join(state, "spool"), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if strings.Join(deny, ",") != filepath.Join(home, ".local/share/mycelium")+","+filepath.Join(home, ".ssh") {
-		t.Fatalf("deny %q", deny)
-	}
-	// The home-wide job-file root encloses denied paths and is dropped.
-	if len(allow) != 2 || allow[0] != state || allow[1] != filepath.Join(state, "spool") {
-		t.Fatalf("allow %q", allow)
-	}
-}

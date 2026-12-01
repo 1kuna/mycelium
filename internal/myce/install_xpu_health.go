@@ -10,7 +10,6 @@ import (
 	"strconv"
 )
 
-const xpuHealthRulePath = "/etc/udev/rules.d/70-mycelium-xpu-health.rules"
 const xpuHealthAccessPath = "/var/lib/mycelium/xpu-health-access/access.sh"
 
 func xpuHealthRules(gid int) string {

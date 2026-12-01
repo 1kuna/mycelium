@@ -25,16 +25,6 @@ type ExtensionCheckRequest struct {
 	Automatic *ExtensionReport `json:"automatic,omitempty" yaml:"automatic,omitempty"`
 }
 
-// CheckExtension checks a frozen local variant on this host. Host is the local
-// worker's configured physical-host identity, not a remote execution request.
-func CheckExtension(ctx context.Context, root string, e Extension, platform, device, host string, log io.Writer, cache *EnvironmentCache, c Client, executionTimeout ...time.Duration) (reports []ExtensionReport, err error) {
-	timeout := 10 * time.Minute
-	if len(executionTimeout) > 0 {
-		timeout = executionTimeout[0]
-	}
-	return checkExtension(ctx, root, e, platform, device, host, log, cache, c, timeout, nil)
-}
-
 // CheckExtensionReserved acquires each check's target reservation atomically
 // with its keyed submission. The queue, rather than the caller, releases it.
 func CheckExtensionReserved(ctx context.Context, root string, e Extension, platform, device, host string, log io.Writer, cache *EnvironmentCache, c Client, timeout time.Duration, reservation ReservationOptions) ([]ExtensionReport, error) {

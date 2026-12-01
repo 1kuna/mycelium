@@ -28,16 +28,12 @@ MEMORY_PROOFS = MEMORY_TESTS | {"TestMemoryCeilingLinuxIntegration/joint_victim_
 SERIAL_TESTS = {
     "TestCheckinWALSyncContention",
     "TestCheckpointMigrationResumesBothLegacyLayouts",
-    "TestFileSubmissionBatchMutexHold",
-    "TestProgramUsageRealRunnerLearnsWithoutHardware",
     "TestSharedQueueMemberHungStorePromotion",
     "TestSharedQueueMemberSingleSurvivor",
 }
 # Start the longest measured roots first. A process that finishes can pick up
 # another group while a slow root is still running.
 LONG_TESTS = (
-    "TestNativeManagedInputBindings",
-    "TestSmallOutputPublicationThroughput",
     "TestQueueHistoryBurst",
     "TestQueueSQLiteIdleSessionSurvivesUncleanRestart",
     "TestQueueSQLiteCustodySurvivesUncleanRestart",

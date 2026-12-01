@@ -336,42 +336,6 @@ func TestInstallSnapshotPublicationRollback(t *testing.T) {
 	}
 }
 
-func TestInstallSnapshotUnknownRecoveryStaysStopped(t *testing.T) {
-	for _, platform := range []string{"linux", "darwin"} {
-		t.Run(platform, func(t *testing.T) {
-			f := newInstallMatrixFixture(t, platform, "worker", 2)
-			primary := errors.New("injected publication failure")
-			restoreFailure := errors.New("injected restore failure")
-			recovery := false
-			f.manager.event = func(event string) error {
-				if recovery && (strings.Contains(event, "--property=UnitFileState") || strings.Contains(event, " is-active ") || strings.HasPrefix(event, "launchctl print ")) {
-					return restoreFailure
-				}
-				return nil
-			}
-			files := installFiles{before: func(op, path string) error {
-				if op == "directory-fsync" && path == f.c.Service {
-					recovery = true
-					return primary
-				}
-				if op == "restore" && path == f.c.Binary {
-					return restoreFailure
-				}
-				return nil
-			}}
-			err := installWithFiles(context.Background(), f.c, f.source, "fixture", f.manager.run, files)
-			if !errors.Is(err, primary) || !errors.Is(err, restoreFailure) || !strings.Contains(err.Error(), "manager state unknown") {
-				t.Fatal("uncertain recovery was not reported", err)
-			}
-			for unit, state := range f.manager.states {
-				if state.active || !strings.Contains(err.Error(), unit) {
-					t.Fatal("uncertain worker was not stopped/reported", unit)
-				}
-			}
-		})
-	}
-}
-
 // fixtureUnitPaths names every unit the fake manager may cache, present or not.
 func fixtureUnitPaths(c ServiceConfig) []string {
 	paths := []string{c.Service}

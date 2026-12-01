@@ -179,46 +179,27 @@ class RelatedTests(unittest.TestCase):
                 root = pathlib.Path('internal/myce')
                 root.mkdir(parents=True)
                 git('init', '-q')
-                # #490 changed private peak/complete; neither is an exported
-                # symbol, and the consumers call helpers rather than name them.
-                for source, method in [('attempt_memory', 'peak'), ('queue', 'complete')]:
-                    (root / f'{source}.go').write_text(f'package p\nfunc (q *Queue) {method}() int {{ return 1 }}\n')
-                    (root / f'{source}_test.go').write_text(f'package p\nfunc Test{source.title().replace("_", "")}(t *testing.T) {{}}\n')
-                (root / 'process_memory_test.go').write_text('package p\nfunc TestAttemptMemoryEventCountsPersist(t *testing.T) { helper(t) }\n')
-                (root / 'attempt_memory_facts_test.go').write_text('package p\nfunc TestAttemptMemoryFactsAcceptedGET(t *testing.T) { helper(t) }\n')
+                # A private method change selects the consumer that exercises it
+                # through helpers rather than naming it.
+                (root / 'memory_room.go').write_text('package p\nfunc (q *Queue) room() int { return 1 }\n')
+                (root / 'memory_admission_test.go').write_text('package p\nfunc TestMemoryAdmissionCase(t *testing.T) { helper(t) }\n')
                 (root / 'unrelated_test.go').write_text('package p\nfunc TestUnrelated(t *testing.T) {}\n')
-                (root / 'host_backfill_cost_test.go').write_text(
-                    'package p\nfunc hostBackfillLoadFixture() int { return 1 }\n')
-                (root / 'checkin_candidate_cost_test.go').write_text(
-                    'package p\nfunc TestCandidateCostPlacementEquivalence(t *testing.T) { helper(t) }\n')
-                for platform in ('darwin', 'linux', 'other'):
-                    (root / f'model_snapshots_clone_{platform}_test.go').write_text(
-                        'package p\nfunc assertSharedFileClone() int { return 1 }\n')
-                (root / 'model_snapshots_test.go').write_text(
-                    'package p\nfunc TestModelSnapshotSameVolumeClonesAndIgnoresSourceWrites(t *testing.T) { helper(t) }\n')
+                (root / 'checkin_persistence_benchmark_test.go').write_text(
+                    'package p\nfunc persistenceFixture() int { return 1 }\n')
+                (root / 'queue_persistence_test.go').write_text(
+                    'package p\nfunc TestPersistenceEquivalence(t *testing.T) { helper(t) }\n')
                 git('add', '.')
                 git('-c', 'user.name=Fixture', '-c', 'user.email=fixture-noreply@example.invalid', 'commit', '-qm', 'base')
-                for source, method in [('attempt_memory', 'peak'), ('queue', 'complete')]:
-                    (root / f'{source}.go').write_text(f'package p\nfunc (q *Queue) {method}() int {{ return 2 }}\n')
-                    selected = related.select('HEAD')
-                    self.assertEqual(len(selected), 1)
-                    self.assertIn('TestAttemptMemoryEventCountsPersist', selected[0][1])
-                    self.assertIn('TestAttemptMemoryFactsAcceptedGET', selected[0][1])
-                    self.assertNotIn('TestUnrelated', selected[0][1])
-                    git('restore', f'internal/myce/{source}.go')
-                # Benchmark-only fixture edits still select bounded planner
-                # correctness coverage rather than refusing or selecting all.
-                (root / 'host_backfill_cost_test.go').write_text(
-                    'package p\nfunc hostBackfillLoadFixture() int { return 2 }\n')
+                (root / 'memory_room.go').write_text('package p\nfunc (q *Queue) room() int { return 2 }\n')
                 self.assertEqual(related.select('HEAD'), [
-                    ('internal/myce', '^(TestCandidateCostPlacementEquivalence)$')])
-                git('restore', 'internal/myce/host_backfill_cost_test.go')
-                for platform in ('darwin', 'linux', 'other'):
-                    helper = root / f'model_snapshots_clone_{platform}_test.go'
-                    helper.write_text('package p\nfunc assertSharedFileClone() int { return 2 }\n')
-                    self.assertEqual(related.select('HEAD'), [
-                        ('internal/myce', '^(TestModelSnapshotSameVolumeClonesAndIgnoresSourceWrites)$')])
-                    git('restore', str(helper))
+                    ('internal/myce', '^(TestMemoryAdmissionCase|TestWireSchemas)$')])
+                git('restore', 'internal/myce/memory_room.go')
+                # Benchmark-only fixture edits still select bounded correctness
+                # coverage rather than refusing or selecting all.
+                (root / 'checkin_persistence_benchmark_test.go').write_text(
+                    'package p\nfunc persistenceFixture() int { return 2 }\n')
+                self.assertEqual(related.select('HEAD'), [
+                    ('internal/myce', '^(TestPersistenceEquivalence)$')])
             finally:
                 os.chdir(previous)
 
@@ -280,6 +261,12 @@ class RelatedTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'no related tests'):
                     related.select('HEAD')
                 pathlib.Path('unmapped.go').unlink()
+                # The core package's behaviour tests are the always-run scenario
+                # canaries, so its unmapped code selects nothing extra.
+                os.makedirs('internal/myce')
+                write('internal/myce/unmapped.go', 'package myce\nfunc hidden() {}\n')
+                self.assertEqual(related.select('HEAD'), [])
+                pathlib.Path('internal/myce/unmapped.go').unlink()
                 write('go.mod', 'module example.invalid/p\n')
                 git('add', 'go.mod')
                 with self.assertRaisesRegex(ValueError, 'module dependencies'):

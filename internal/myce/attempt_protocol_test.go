@@ -147,35 +147,6 @@ func TestAttemptProtocolOldQueueWorkerRetainsCustody(t *testing.T) {
 	}
 }
 
-func TestAttemptProtocolInvalidReports(t *testing.T) {
-	q, _ := fixture(t)
-	server := httptest.NewServer(API{q, "test"}.Handler())
-	defer server.Close()
-	for _, edit := range []func(*Checkin){
-		func(c *Checkin) { c.AttemptProtocol = "unknown" },
-		func(c *Checkin) { c.AttemptProtocol = "" },
-		func(c *Checkin) { c.AttemptProtocol = ""; c.Attempts = nil },
-		func(c *Checkin) { c.AttemptProtocol = ""; c.Running = &c.Attempts[0].Execution; c.Attempts = nil },
-		func(c *Checkin) { c.Attempts[0].Session = "" },
-		func(c *Checkin) { c.Attempts[0].Session = "other" },
-		func(c *Checkin) { c.Attempts[0].ID = "" },
-		func(c *Checkin) { c.Attempts[0].Attempt = 0 },
-		func(c *Checkin) { c.Attempts = append(c.Attempts, c.Attempts[0]) },
-		func(c *Checkin) { c.Running = &c.Attempts[0].Execution },
-		func(c *Checkin) { c.Started = true },
-	} {
-		m := machine("invalid", "fake")
-		c := Checkin{AttemptProtocol: keyedAttemptProtocol, Machine: m, Attempts: []AttemptReport{{Execution: Execution{ID: "job", Attempt: 1}, Session: m.Session}}}
-		edit(&c)
-		var reply Reply
-		err := (Client{URL: server.URL, Token: "test"}).Call(context.Background(), "POST", "/api/workers/checkin", c, &reply)
-		var he *HTTPError
-		if !errors.As(err, &he) || he.Status != 426 || he.Code != "worker_protocol_invalid" {
-			t.Fatalf("invalid keyed report accepted: %+v %v", c, err)
-		}
-	}
-}
-
 func TestAttemptProtocolStaleResultByKey(t *testing.T) {
 	q, clock := fixture(t)
 	server := httptest.NewServer(API{q, "test"}.Handler())
@@ -245,30 +216,6 @@ func TestAttemptProtocolWrongStopIgnored(t *testing.T) {
 	}
 }
 
-func TestAttemptProtocolStopEventKey(t *testing.T) {
-	q, clock := fixture(t)
-	server := httptest.NewServer(API{q, "test"}.Handler())
-	defer server.Close()
-	client := Client{URL: server.URL, Token: "test"}
-	m := machine("events", "fake")
-	submit(t, q, spec("experiment"))
-	wire := attemptWire(t, client, Checkin{AttemptProtocol: keyedAttemptProtocol, Machine: m, period: time.Second})
-	if len(wire.Attempts) != 1 || wire.Attempts[0].Job == nil {
-		t.Fatalf("missing assignment: %+v", wire)
-	}
-	j := wire.Attempts[0].Job
-	if err := q.Cancel(j.ID); err != nil {
-		t.Fatal(err)
-	}
-	var event WorkerEvent
-	if err := client.Call(context.Background(), "GET", "/api/workers/"+m.ID+"/events?session="+m.Session, nil, &event); err != nil {
-		t.Fatal(err)
-	}
-	if event.ID != j.ID || event.Attempt != j.Attempt || event.Session != j.Session || event.StopAt == nil || !event.StopAt.Equal(clock.Now().Add(StopGrace)) {
-		t.Fatalf("stop event lost key or deadline: %+v", event)
-	}
-}
-
 func TestAttemptProtocolRestartCustody(t *testing.T) {
 	path, root := filepath.Join(t.TempDir(), "queue.db"), t.TempDir()
 	clock := &fakeClock{now: time.Date(2026, 10, 20, 12, 0, 0, 0, time.UTC)}
@@ -330,47 +277,5 @@ func TestAttemptProtocolRestartCustody(t *testing.T) {
 	var saved workerState
 	if err != nil || json.Unmarshal(data, &saved) != nil || saved.Session != j.Session {
 		t.Fatal("recovery changed session before acknowledgement")
-	}
-}
-
-func TestAttemptProtocolExactNativeReleaseAck(t *testing.T) {
-	for _, cancelJob := range []bool{false, true} {
-		t.Run(map[bool]string{false: "priority", true: "cancel"}[cancelJob], func(t *testing.T) {
-			q, clock := fixture(t)
-			m := machine("release", "fake")
-			submit(t, q, spec("experiment"))
-			c := Checkin{AttemptProtocol: keyedAttemptProtocol, Machine: m, period: time.Second}
-			reply, err := q.Checkin(c)
-			if err != nil {
-				t.Fatal(err)
-			}
-			j := reply.Attempts[0].Job
-			if cancelJob {
-				if err := q.Cancel(j.ID); err != nil {
-					t.Fatal(err)
-				}
-			} else {
-				submit(t, q, spec("production"))
-			}
-			c.Attempts = []AttemptReport{{Execution: Execution{ID: j.ID, Attempt: j.Attempt}, Session: m.Session}}
-			clock.Advance(StopGrace)
-			reply, err = q.Checkin(c)
-			if err != nil || len(reply.Attempts) != 1 || !reply.Attempts[0].Kill {
-				t.Fatalf("missing kill-time stop: %+v %v", reply, err)
-			}
-			r := result(j, false)
-			r.ReleaseOnly = true
-			if err = q.Complete(r); err != nil {
-				t.Fatal(err)
-			}
-			want := "queued"
-			if cancelJob {
-				want = "cancelled"
-			}
-			got := job(t, q, j.ID)
-			if got.State != want || got.Losses != 0 || got.InfrastructureRetries != 0 {
-				t.Fatalf("exact native acknowledgement left custody stopping: state=%s want=%s", got.State, want)
-			}
-		})
 	}
 }

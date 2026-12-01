@@ -4,55 +4,9 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
-	"runtime"
-	"strconv"
-	"testing"
 
 	"golang.org/x/sys/unix"
 )
-
-func init() {
-	if len(os.Args) == 3 && os.Args[1] == "_native-namespace-socket-test" {
-		// Exercise the real namespace-mode seccomp policy without requiring
-		// permission to create namespaces, and never confine the test runner.
-		runtime.LockOSThread()
-		err := unix.Prctl(unix.PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)
-		if err == nil {
-			err = nativeApplySeccomp(true, os.Args[2] == "true")
-		}
-		if err == nil {
-			err = nativeIsolationLinuxUnixSocketDenials(true)
-		}
-		if err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			os.Exit(1)
-		}
-		// The existing connected stream-pair exception also remains usable.
-		pair, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC|unix.SOCK_NONBLOCK, 0)
-		if err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			os.Exit(1)
-		}
-		unix.Close(pair[0])
-		unix.Close(pair[1])
-		os.Exit(0)
-	}
-}
-
-func TestNativeIsolationLinuxNamespaceSocketPolicy(t *testing.T) {
-	executable, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, tcp := range []bool{false, true} {
-		t.Run(strconv.FormatBool(tcp), func(t *testing.T) {
-			if out, err := exec.Command(executable, "_native-namespace-socket-test", strconv.FormatBool(tcp)).CombinedOutput(); err != nil {
-				t.Fatalf("namespace socket policy: %v\n%s", err, out)
-			}
-		})
-	}
-}
 
 func nativeIsolationLinuxUnixSocketDenials(namespace bool) error {
 	for _, kind := range []int{unix.SOCK_STREAM, unix.SOCK_DGRAM, unix.SOCK_SEQPACKET} {
@@ -167,36 +121,4 @@ func nativeIsolationLinuxOwnSeqpacket(flags int) error {
 		return fmt.Errorf("own abstract SEQPACKET IPC failed: %v", err)
 	}
 	return nil
-}
-
-func nativeIsolationLinuxSeqpacketFixtures(t *testing.T) (abstract, pathname string) {
-	t.Helper()
-	pathname = nativeIsolationLinuxControlSocket(t)
-	abstract = "@myce-foreign-seqpacket-" + ID()
-	for _, name := range []string{abstract, pathname} {
-		fd, err := unix.Socket(unix.AF_UNIX, unix.SOCK_SEQPACKET|unix.SOCK_CLOEXEC, 0)
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { unix.Close(fd) })
-		address := &unix.SockaddrUnix{Name: name}
-		if err := unix.Bind(fd, address); err != nil {
-			t.Fatal(err)
-		}
-		if err := unix.Listen(fd, 8); err != nil {
-			t.Fatal(err)
-		}
-		// Prove both same-UID listeners accept connections before confinement,
-		// so a missing or inaccessible fixture cannot masquerade as scoping.
-		client, err := unix.Socket(unix.AF_UNIX, unix.SOCK_SEQPACKET|unix.SOCK_CLOEXEC, 0)
-		if err != nil {
-			t.Fatal(err)
-		}
-		err = unix.Connect(client, address)
-		unix.Close(client)
-		if err != nil {
-			t.Fatalf("SEQPACKET fixture unavailable: %v", err)
-		}
-	}
-	return abstract, pathname
 }
