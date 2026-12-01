@@ -19,6 +19,7 @@ func (suite suite) placement(t *testing.T) {
 		f.noOffer(smallGPU)
 
 		s := scenarioJob()
+		s.SubmissionKey = "portable-saver"
 		s.Needs.CPUCores = source.CapabilityProfile.LogicalCPUs
 		s.Advanced = &Advanced{Resumable: true, CheckpointPolicy: "local_files"}
 		s.ResumeCompatibility = &resumeContract{
@@ -44,7 +45,8 @@ func (suite suite) placement(t *testing.T) {
 		peer.Capabilities = append(peer.Capabilities, yieldCapability)
 		f.workers[cpuNode] = peer
 		f.noOffer(cpuNode)
-		if stop := f.stop(holder, smallGPU); !stop.SaveAndExit {
+		stop := f.stop(holder, smallGPU)
+		if !stop.SaveAndExit {
 			t.Fatal("the scarce worker did not ask to save before moving")
 		}
 		var authorization struct{ Allowed bool }
@@ -52,6 +54,7 @@ func (suite suite) placement(t *testing.T) {
 		if !authorization.Allowed {
 			t.Fatal("the exact attempt could not authorize its stop")
 		}
+		f.advance(time.Duration(stop.GraceSeconds * float64(time.Second)))
 		f.noOffer(cpuNode)
 		f.expect(demand.ID, "queued", "")
 
@@ -59,11 +62,24 @@ func (suite suite) placement(t *testing.T) {
 		final := int64(2)
 		ref := f.checkpoint(holder, final, progress)
 		release := scenarioResult(holder)
+		release.ReleaseOnly = true
+		f.call("/api/workers/complete", release, nil)
+		f.noOffer(cpuNode)
+		release.ReleaseOnly = false
 		release.PoliteStop, release.Interrupted = true, true
 		release.FinalCheckpointGeneration = &final
 		f.call("/api/workers/complete", release, nil)
 		f.succeed(f.start(smallGPU, demand.ID), smallGPU)
-		f.succeed(f.resume(cpuNode, holder.ID, final, ref, progress), cpuNode)
+		resumed := f.resume(cpuNode, holder.ID, final, ref, progress)
+		if resumed.Attempt != holder.Attempt+1 || resumed.Losses != 0 || resumed.InfrastructureRetries != 0 || resumed.PreemptionCount != 1 ||
+			f.submit(s).ID != holder.ID {
+			t.Fatalf("resuming changed the submission or retry accounting: %+v", resumed)
+		}
+		stale := scenarioResult(holder)
+		stale.Success = true
+		f.expectRefusal(f.client.Call(f.ctx, http.MethodPost, "/api/workers/complete", stale, nil), http.StatusConflict)
+		f.expect(resumed.ID, "running", cpuNode)
+		f.succeed(resumed, cpuNode)
 	})
 
 	t.Run("command retry avoids its failed host", func(t *testing.T) {
