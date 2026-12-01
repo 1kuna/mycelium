@@ -1,6 +1,7 @@
 package myce
 
 import (
+	"strings"
 	"testing"
 	"time"
 )
@@ -93,3 +94,27 @@ func TestLaunchCapacityExactReleaseAndCallerDeadlines(t *testing.T) {
 
 // Startup waiting resolves the generated-deadline backlog without rescanning
 // retained attempts per job/target or retaining evidence across mutations.
+
+func TestLaunchCapacityInitialRouteDisappeared(t *testing.T) {
+	q, clock := fixture(t)
+	m := machine("worker", "fake", "host")
+	m.HostMemoryMeasured, m.HostAvailableMemoryGB = true, 1
+	check(t, q, m, nil)
+	s := spec("production")
+	s.Needs.MinHostMemoryGB = 4
+	j := submit(t, q, s)
+	if !job(t, q, j.ID).StartCapacityWaiting {
+		t.Fatal("initial contention was not recorded")
+	}
+	clock.Advance(ProductionStartTimeout + time.Second)
+	if err := q.update(func() error {
+		q.touchMachine(m.ID).Gone = true
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got := job(t, q, j.ID)
+	if got.State != "failed" || got.StartCapacityWaiting || !strings.Contains(got.Reason, "production") {
+		t.Fatal("stale capacity flag suppressed unavailable diagnosis", got)
+	}
+}

@@ -128,9 +128,11 @@ func TestJobEnvironmentAllowlistExtensionCommand(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Setup, check, benchmark and extension runs all start through this runner.
+	// Registered extension setup runs this command with this environment
+	// (prepareRegisteredExtension).
 	out := filepath.Join(dir, "extension.env")
-	if err := runExtensionCommand(context.Background(), []string{"sh", "-c", `env > "$1"`, "dump", out}, dir, env, io.Discard); err != nil {
+	scope := commandScope{StateDir: root}
+	if err := runRecordedCommand(context.Background(), []string{"sh", "-c", `env > "$1"`, "dump", out}, dir, cleanExtensionEnv(env), io.Discard, scope, "build-state.json"); err != nil {
 		t.Fatal(err)
 	}
 	requireJobEnv(t, "extension", parseEnvDump(t, out), map[string]string{"MYCE_EXTENSION_DIR": env["MYCE_EXTENSION_DIR"], "MYCE_PLATFORM": "fake", "MYCE_PROCESS_ID": "*"})

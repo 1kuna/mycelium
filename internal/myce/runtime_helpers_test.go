@@ -2,6 +2,9 @@ package myce
 
 import (
 	"context"
+	"encoding/base64"
+	"net/http"
+	"strconv"
 	"time"
 )
 
@@ -44,4 +47,15 @@ func (q *Queue) beginWorkerCheckin(machine, session string, period time.Duration
 
 func (s *waitStateIndex) wait(ctx context.Context, request WaitRequest) (WaitReply, error) {
 	return s.waitFor(ctx, request, time.Duration(request.Seconds)*time.Second)
+}
+
+func (m *hostInventoryObserver) snapshot() ([]MachineDevice, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.snapshotLocked()
+}
+
+func setUploadHeaders(req *http.Request, ref FileRef) {
+	req.Header.Set("Upload-Length", strconv.FormatInt(ref.SizeBytes, 10))
+	req.Header.Set("Upload-Metadata", "sha256 "+base64.StdEncoding.EncodeToString([]byte(ref.SHA256)))
 }

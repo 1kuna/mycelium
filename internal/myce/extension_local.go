@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -587,31 +586,6 @@ func localExtensionReports(root, platform, fingerprint string, extensions []Exte
 		}
 	}
 	return out
-}
-func runExtensionCommand(ctx context.Context, args []string, dir string, env map[string]string, log io.Writer, scopes ...commandScope) error {
-	if len(args) == 0 {
-		return nil
-	}
-	command := args[0]
-	for _, dir := range filepath.SplitList(env["PATH"]) {
-		if strings.Contains(command, "/") {
-			break
-		}
-		candidate := filepath.Join(dir, command)
-		if st, e := os.Stat(candidate); e == nil && st.Mode().IsRegular() && st.Mode()&0111 != 0 {
-			command = candidate
-			break
-		}
-	}
-	scope := commandScope{StateDir: filepath.Join(dir, ".myce-commands")}
-	if len(scopes) > 0 {
-		scope = scopes[0]
-	}
-	if err := scope.prepare(); err != nil {
-		return err
-	}
-	argv := append([]string{command}, args[1:]...)
-	return runRecordedCommand(ctx, argv, dir, cleanExtensionEnv(env), log, scope, "attempt-command-"+ID()+".json")
 }
 
 // prepareExtensionExecution only expands a qualified plain command. The

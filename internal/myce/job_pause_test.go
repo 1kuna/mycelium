@@ -3,6 +3,7 @@ package myce
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http/httptest"
 	"path/filepath"
 	"reflect"
@@ -197,4 +198,79 @@ func TestJobPauseExpiryStaleResumeAndCancel(t *testing.T) {
 	}
 	_, err = q.ResumeJob(j.ID, second.PauseRevision)
 	pauseError(t, err, "job_pause_revision_conflict")
+}
+
+func TestJobPauseRetainsStoredPressureHold(t *testing.T) {
+	q, clock := fixture(t)
+	j := submit(t, q, spec("experiment"))
+	if err := q.update(func() error {
+		// An older release wrote this durable, untimed system hold.
+		q.pauseJob(q.s.Jobs[j.ID], JobPause{Reason: "prior memory stop", MemoryPressure: true})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	q = reopenCancellationQueue(t, q, clock)
+	if offer := check(t, q, machine("worker", "fake"), nil).Job; offer != nil {
+		t.Fatalf("stored pressure hold was offered: %+v", offer)
+	}
+	if got := job(t, q, j.ID); got.State != "paused" || got.PauseRevision != 1 {
+		t.Fatalf("stored pressure hold changed: %+v", got)
+	}
+}
+
+// A manual hold may quote a previous pressure-stop diagnostic verbatim.
+func TestJobPauseAfterLossSurvivesWorkerReturn(t *testing.T) {
+	q, clock := fixture(t)
+	worker := machine("worker", "fake")
+	submit(t, q, spec("experiment"))
+	run := check(t, q, worker, nil).Job
+	if run == nil {
+		t.Fatal("missing initial offer")
+	}
+	if err := q.Started(result(run, true)); err != nil {
+		t.Fatal(err)
+	}
+	clock.Advance(LossAfter + time.Second)
+	check(t, q, machine("peer", "cpu"), nil)
+	if got := job(t, q, run.ID); got.State != "queued" || got.Losses != 1 || len(got.Copies) != 1 || !got.Copies[0].Recoverable {
+		t.Fatalf("expected a lost execution eligible for recovery, got %+v", got)
+	}
+	// Recreate the older pressure-stop evidence the compatibility rule
+	// matched. The reason passed to PauseJob remains owner-supplied.
+	if err := q.update(func() error {
+		j := q.touchJob(run.ID)
+		j.AttemptHistory[0].PriorityStop = &PriorityPreemption{Cause: memoryPressureCause}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	reason := fmt.Sprintf("memory_capacity: attempt %d was stopped for memory_pressure while running alone; awaiting review", run.Attempt)
+	paused, err := q.PauseJob(run.ID, PauseJobRequest{Reason: reason})
+	if err != nil {
+		t.Fatal(err)
+	}
+	q = reopenCancellationQueue(t, q, clock)
+	report := AttemptReport{Execution: runExecution(run), Session: run.Session, Started: true}
+	reply, err := q.CheckinKeyed(Checkin{Machine: worker, AttemptProtocol: keyedAttemptProtocol, Attempts: []AttemptReport{report}})
+	if err != nil || len(reply.Attempts) != 1 || reply.Attempts[0].Job != nil || !reply.Attempts[0].Stop || !reply.Attempts[0].Kill || reply.Attempts[0].Execution != report.Execution {
+		t.Fatalf("returning worker did not receive exact stop: %+v, %v", reply, err)
+	}
+	if offer := check(t, q, worker, nil).Job; offer != nil {
+		t.Fatalf("paused job was offered: %+v", offer)
+	}
+	if got := job(t, q, run.ID); got.State != "paused" || got.PauseRevision != paused.PauseRevision || got.Reason != reason || got.Attempt != run.Attempt {
+		t.Fatalf("worker return changed the owner pause: %+v", got)
+	}
+	released := result(run, false)
+	released.ReleaseOnly = true
+	if err := q.Complete(released); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := q.ResumeJob(run.ID, paused.PauseRevision); err != nil {
+		t.Fatal(err)
+	}
+	if next := check(t, q, worker, nil).Job; next == nil || next.ID != run.ID || next.Attempt <= run.Attempt {
+		t.Fatalf("resume did not issue a fresh attempt: %+v", next)
+	}
 }

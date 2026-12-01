@@ -19,7 +19,10 @@ changed tests and their consumers (against the merge base with `origin/main`;
 `quick BASE` widens it), plus fixed canaries for status docs, planning, restart
 and wait outcomes. Changes under `skills/` or `clients/python/` run the
 consumer examples against a real `myce dev`. Module edits and unmapped Go
-files need full.
+files need full. A core file with no related test is mapped only when
+`TestScenario` runs every function the change touches, from
+`scripts/gate-scenario-functions.tsv`. Regenerate that list with
+`python3 scripts/gate-related.py --scenario-functions` after adding scenarios.
 
 **Full** runs every Go package under the race detector, the Python client
 suite and the adjacent-release check, in up to four parallel groups within one
@@ -65,7 +68,9 @@ check that its scenario fails.
 
 Outside the queue core, `internal/myce` keeps only these tests beside the
 scenarios. Add a test here only for a guarantee, a security invariant or a
-real incident that no scenario can reach.
+real incident that no scenario can reach. A test for a production incident
+stays, and the fix's sources map to it in `scripts/gate-related.py`
+(`INCIDENT_TESTS`) so quick selects it.
 
 - Fake-clock loss, leave and retry: `TestControlClock*`, `TestRestartGrace*`,
   `TestFleetReconnect*`, `TestDevClock*`, `TestProductionInfrastructureRetryLimit`,
@@ -81,6 +86,12 @@ real incident that no scenario can reach.
 - Token isolation and kernel boundary (MY-23): `TestJobEnvironmentAllowlist*`,
   `TestPlainNativeJobWithholdsCredentials`, `TestNativeIsolation*SiblingAndControl`,
   the path-escape tests.
+- Production incidents: idle XPU telemetry (`TestXPUTelemetryDemandInvocationCount`),
+  untimed pressure holds (`TestJobPauseRetainsStoredPressureHold`,
+  `TestJobPauseAfterLossSurvivesWorkerReturn`), unified CUDA charge floors,
+  startup OOM requeue and measured-peak floors (`TestStartupDeviceOOM*`,
+  `TestMemoryExpectedRetryKeepsPriorAttemptPeak`), container refusal and OOM
+  evidence, model RAM reclaim, cold macOS RAM custody and sampled memory waits.
 - Adjacent releases: `TestWireSchemas`, `TestJobRepliesSatisfyPinnedConsumerSchemas`,
   `TestCurrentProtocol*`, `TestFleetUpgradeLiveTakeover`, plus `upgrade-compat.py`.
 

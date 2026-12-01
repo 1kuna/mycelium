@@ -261,12 +261,26 @@ class RelatedTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'no related tests'):
                     related.select('HEAD')
                 pathlib.Path('unmapped.go').unlink()
-                # The core package's behaviour tests are the always-run scenario
-                # canaries, so its unmapped code selects nothing extra.
+                # Core code with no related test passes only when TestScenario
+                # runs every function the change touches.
                 os.makedirs('internal/myce')
-                write('internal/myce/unmapped.go', 'package myce\nfunc hidden() {}\n')
-                self.assertEqual(related.select('HEAD'), [])
-                pathlib.Path('internal/myce/unmapped.go').unlink()
+                write('internal/myce/placed.go', 'package myce\nfunc placed() int {\n\treturn 1\n}\n\nfunc unplaced() int {\n\treturn 1\n}\n')
+                git('add', '.')
+                git('-c', 'user.name=Fixture', '-c', 'user.email=fixture-noreply@example.invalid', 'commit', '-qm', 'core')
+                previous_functions = related.SCENARIO_FUNCTIONS
+                related.SCENARIO_FUNCTIONS = {('placed.go', 'placed')}
+                try:
+                    write('internal/myce/placed.go', 'package myce\nfunc placed() int {\n\treturn 2\n}\n\nfunc unplaced() int {\n\treturn 1\n}\n')
+                    self.assertEqual(related.select('HEAD'), [('internal/myce', '^(TestScenario|TestWireSchemas)$')])
+                    write('internal/myce/placed.go', 'package myce\nfunc placed() int {\n\treturn 1\n}\n\nfunc unplaced() int {\n\treturn 2\n}\n')
+                    with self.assertRaisesRegex(ValueError, 'no related tests'):
+                        related.select('HEAD')
+                    # Removing a whole function is checked by the build.
+                    write('internal/myce/placed.go', 'package myce\nfunc placed() int {\n\treturn 1\n}\n')
+                    self.assertEqual(related.select('HEAD'), [('internal/myce', '^(TestScenario|TestWireSchemas)$')])
+                finally:
+                    related.SCENARIO_FUNCTIONS = previous_functions
+                git('reset', '--hard', '-q', 'HEAD')
                 write('go.mod', 'module example.invalid/p\n')
                 git('add', 'go.mod')
                 with self.assertRaisesRegex(ValueError, 'module dependencies'):

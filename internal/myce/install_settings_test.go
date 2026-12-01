@@ -25,7 +25,10 @@ func TestSecretRootInstallConfig(t *testing.T) {
 				if err := f.Parse(args); err != nil {
 					return ServiceConfig{}, err
 				}
-				return OverlayInstallFlags(f, base, values)
+				// The installer applies only the flags the operator set.
+				explicit := map[string]bool{}
+				f.Visit(func(v *flag.Flag) { explicit[v.Name] = true })
+				return OverlayInstallConfig(base, values, explicit)
 			}
 			// This path does not exist: installation must not provision secrets.
 			root := filepath.Join(t.TempDir(), "named secrets")

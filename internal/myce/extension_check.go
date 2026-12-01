@@ -25,12 +25,6 @@ type ExtensionCheckRequest struct {
 	Automatic *ExtensionReport `json:"automatic,omitempty" yaml:"automatic,omitempty"`
 }
 
-// CheckExtensionReserved acquires each check's target reservation atomically
-// with its keyed submission. The queue, rather than the caller, releases it.
-func CheckExtensionReserved(ctx context.Context, root string, e Extension, platform, device, host string, log io.Writer, cache *EnvironmentCache, c Client, timeout time.Duration, reservation ReservationOptions) ([]ExtensionReport, error) {
-	return checkExtension(ctx, root, e, platform, device, host, log, cache, c, timeout, &reservation)
-}
-
 func checkExtension(ctx context.Context, root string, e Extension, platform, device, host string, log io.Writer, cache *EnvironmentCache, c Client, timeout time.Duration, reservation *ReservationOptions) (reports []ExtensionReport, err error) {
 	if timeout <= 0 {
 		return nil, errors.New("check timeout must be positive")

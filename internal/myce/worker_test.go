@@ -3,6 +3,7 @@ package myce
 import (
 	"context"
 	"errors"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -112,4 +113,43 @@ func startAfterFixtureInputsContext(t *testing.T, ctx context.Context, w Worker,
 
 func (w Worker) start(s *workerStore, j Job) (*process, error) {
 	return w.startContext(context.Background(), s, j)
+}
+
+// Storage journeys explicitly pass prepareCheckpoint; lifecycle fixtures use
+// the shared synthetic default installed by TestMain.
+func workerFixture(t *testing.T, q *Queue, prepare ...func(Job) (string, error)) *workerTestRun {
+	t.Helper()
+	server := httptest.NewServer(API{Queue: q, Token: "test"}.Handler())
+	ctx, cancel := context.WithCancel(context.Background())
+	run := &workerTestRun{cancel: cancel, done: make(chan struct{}), state: t.TempDir()}
+	// Stop events carry absolute queue deadlines. Use the queue's clock so a
+	// fake deadline cannot appear already expired to the worker.
+	w := Worker{EnvironmentLimit: 1 << 20, StateDir: run.state, Clock: q.clock, Client: Client{URL: server.URL, Token: "test"}, Machine: machine("worker", "fake", "fixture-worker-host"), Interval: 5 * time.Millisecond}
+	if len(prepare) > 0 {
+		w.checkpointPrepare = prepare[0]
+	}
+	go func() { run.err = w.Run(ctx); close(run.done) }()
+	t.Cleanup(func() {
+		defer server.Close()
+		cancel()
+		s, _ := q.Snapshot()
+		for _, j := range s.Jobs {
+			_ = q.Cancel(j.ID)
+		}
+		await(t, func() bool {
+			if clock, ok := q.clock.(*workerFakeClock); ok {
+				clock.Advance(time.Millisecond)
+			}
+			select {
+			case <-run.done:
+				return true
+			default:
+				return false
+			}
+		})
+		if run.err != nil {
+			t.Error(run.err)
+		}
+	})
+	return run
 }
