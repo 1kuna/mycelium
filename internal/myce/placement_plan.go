@@ -416,21 +416,17 @@ func (q *Queue) cardRoom(j *Job, m *Machine, need float64, batch, releaseBatch, 
 	}
 	release := planner.CardRelease{FreeGB: room, RequiredGB: need}
 	byID := make(map[string]*ModelSlot, len(slots))
-	possible := room
 	for _, s := range slots {
 		id := slotKey(s.Machine, s.Model, s.Device)
-		memory := q.slotMemory(s)
-		possible += memory
 		byID[id] = s
 		release.Candidates = append(release.Candidates, planner.ReleaseCandidate{
-			Move: planner.Move{Slot: id, From: s.Machine, ForJob: j.ID}, MemoryGB: memory, ActiveCalls: s.InFlight != 0,
+			Move: planner.Move{Slot: id, From: s.Machine, ForJob: j.ID}, MemoryGB: q.slotMemory(s), ActiveCalls: s.InFlight != 0,
 		})
 	}
-	if possible < need {
-		return false
-	}
 	for _, stop := range planner.Place(planner.Snapshot{CardRelease: &release}, q.clock).Moves {
-		p.addSlot(byID[stop.Slot])
+		slot := byID[stop.Slot]
+		p.addSlot(slot)
+		room += q.slotMemory(slot)
 	}
-	return true
+	return room >= need
 }
