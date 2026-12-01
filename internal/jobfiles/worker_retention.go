@@ -99,6 +99,7 @@ type WorkerFile struct {
 	Checkpoint  bool
 	Deadline    time.Time
 	Bytes       uint64
+	Keep        func(context.Context) error
 	Claim       func(context.Context, bool) (retire func() error, release func(), err error)
 }
 
@@ -107,8 +108,12 @@ type WorkerFile struct {
 // The claim maintains the mount and exact-attempt fences through retirement.
 func SweepWorker(ctx context.Context, now time.Time, listed []WorkerFile, custody WorkerCustody, need uint64) (uint64, error) {
 	entries := make([]Reclaimable, 0, len(listed))
+	var kept error
 	for _, file := range listed {
 		if file.LogPath != "" && custody.LogActive(file.LogPath) || custody.Protects(file.JobID, file.Name) {
+			if file.Keep != nil {
+				kept = errors.Join(kept, file.Keep(ctx))
+			}
 			continue
 		}
 		accepted := !file.Checkpoint && custody.Published(file.JobID, file.Name)
@@ -119,5 +124,6 @@ func SweepWorker(ctx context.Context, now time.Time, listed []WorkerFile, custod
 			},
 		})
 	}
-	return Sweep(ctx, now, entries, need)
+	freed, err := Sweep(ctx, now, entries, need)
+	return freed, errors.Join(kept, err)
 }
