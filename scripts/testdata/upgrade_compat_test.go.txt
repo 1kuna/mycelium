@@ -331,7 +331,12 @@ func serveUpgradeQueue(t *testing.T, ctx context.Context, root string, q *Queue)
 		}
 		body, err := io.ReadAll(io.LimitReader(r.Body, 10<<20))
 		if err != nil {
-			t.Error(err)
+			// Closing the worker can cancel an in-flight upload. Only complete
+			// requests reach the queue and count as compatibility evidence.
+			if r.Context().Err() == nil {
+				t.Errorf("read check-in body: %v", err)
+			}
+			http.Error(w, "incomplete check-in body", http.StatusBadRequest)
 			return
 		}
 		r.Body.Close()
