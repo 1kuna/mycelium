@@ -384,7 +384,7 @@ func TestMemoryExpectedOverECoTenant(t *testing.T) {
 		{ExpectedGB: 20, FootprintGB: shadowGB(20), HighWaterGB: 20}}
 	p.sum()
 	previous := p
-	p.forecast(&previous, 1, 11)
+	p.forecast(&previous, 1, 11, true)
 	if p.shortage() != "" || math.Abs(*p.ForecastFreeGB-1) > 0.001 {
 		t.Fatalf("clean E did not keep the victim running: %+v", p)
 	}

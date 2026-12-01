@@ -180,7 +180,7 @@ func (p *MemoryShadowPool) setSlack() {
 	p.SlackGB, p.ReachGB = &s, &reach
 }
 
-func (p *MemoryShadowPool) forecast(previous *MemoryShadowPool, elapsed, reaction float64) {
+func (p *MemoryShadowPool) forecast(previous *MemoryShadowPool, elapsed, reaction float64, forecastOwners bool) {
 	if p.SlackGB == nil || previous == nil || previous.SlackGB == nil || elapsed <= 0 {
 		return
 	}
@@ -202,7 +202,7 @@ func (p *MemoryShadowPool) forecast(previous *MemoryShadowPool, elapsed, reactio
 		loss += growth
 	}
 	var ownersLoss float64
-	if p.Name == "ram" {
+	if p.Name == "ram" && forecastOwners {
 		ownersLoss = max(0, p.OwnersGB-previous.OwnersGB) / elapsed * reaction
 		p.OwnersForecastGB = p.OwnersGB + ownersLoss
 	}

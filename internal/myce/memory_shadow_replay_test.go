@@ -56,7 +56,7 @@ func TestMemoryShadowReplay(t *testing.T) {
 				return
 			}
 			prior := p
-			p.forecast(&prior, 1, 11)
+			p.forecast(&prior, 1, 11, true)
 			if (*p.ForecastFreeGB < 0) != r.Short {
 				t.Fatalf("forecast %g", *p.ForecastFreeGB)
 			}

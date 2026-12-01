@@ -8,6 +8,38 @@ import (
 	"time"
 )
 
+func TestMemoryStopDevIgnoresOwnerGrowthForecast(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		dev  bool
+		raw  float64
+		want string
+	}{
+		{name: "installed worker forecasts owner growth", raw: 21, want: "attempt_forecast"},
+		{name: "dev keeps running", dev: true, raw: 21},
+		{name: "dev stops below reserve", dev: true, raw: 12, want: "below_reserve"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := Worker{Interval: time.Second, HostMemoryReserveGB: 13, sharedCPUDev: tc.dev}
+			m := Machine{HostMemoryMeasured: true, HostMemoryBudgetGB: 51,
+				MemoryObservation: &HostMemoryObservation{TotalGB: 64}}
+			j := Job{ID: "checkpoint-resume", Attempt: 2, Spec: cpuSpec(1, 6)}
+			at := time.Unix(100, 0)
+			var shadow workerMemoryShadow
+			shadow.reactionGrace = 10 * time.Second
+			sample := func(at time.Time, raw float64) MemoryShadowPool {
+				report := AttemptReport{Execution: Execution{ID: j.ID, Attempt: j.Attempt},
+					memoryShadow: &shadowAttemptReading{RAM: shadowMemoryReading{At: at, GB: 0.016}}}
+				return shadow.sample(w, &m, raw, []Job{j}, []AttemptReport{report}, at).Pools[0]
+			}
+			sample(at, 22)
+			if got := sample(at.Add(time.Second), tc.raw).shortage(); got != tc.want {
+				t.Fatalf("shortage = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestMemoryStopAttemptForecast(t *testing.T) {
 	for _, tc := range []struct {
 		name                 string
@@ -54,7 +86,7 @@ func TestMemoryStopAttemptForecast(t *testing.T) {
 			}}
 			p.sum()
 			prior := p
-			p.forecast(&prior, 1, 11)
+			p.forecast(&prior, 1, 11, true)
 			clock.Advance(time.Second)
 			c.Machine.MemoryShadow = &MemoryShadowReport{Pools: []MemoryShadowPool{p}, ReactionSeconds: 11, sampledAt: clock.Now()}
 			reply, err := w.checkin(t.Context(), c)
@@ -108,7 +140,7 @@ func TestMemoryStopCardUsesAttemptForecast(t *testing.T) {
 	pool := MemoryShadowPool{Name: "card/" + card.ID, CapacityGB: e, FreeGB: shadowGB(2), Attempts: []MemoryShadowAttempt{a}}
 	pool.sum()
 	prior := pool
-	pool.forecast(&prior, 1, 11)
+	pool.forecast(&prior, 1, 11, true)
 	clock.Advance(time.Second)
 	m.MemoryShadow = &MemoryShadowReport{Pools: []MemoryShadowPool{pool}, ReactionSeconds: 11, stopForecast: true}
 	used := e + 1 // The legacy budget guard would stop on this counter.
@@ -124,7 +156,7 @@ func TestMemoryStopCardUsesAttemptForecast(t *testing.T) {
 	a.FootprintGB, a.HighWaterGB = shadowGB(e+1), e+1
 	pressure := MemoryShadowPool{Name: pool.Name, CapacityGB: e, FreeGB: shadowGB(0), Attempts: []MemoryShadowAttempt{a}}
 	pressure.sum()
-	pressure.forecast(&pool, 1, 11)
+	pressure.forecast(&pool, 1, 11, true)
 	clock.Advance(time.Second)
 	c.Machine.MemoryShadow = &MemoryShadowReport{Pools: []MemoryShadowPool{pressure}, ReactionSeconds: 11, stopForecast: true}
 	if _, err := q.Checkin(c); err != nil {
