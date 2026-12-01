@@ -8,7 +8,6 @@ import (
 	"io"
 	"os"
 	"os/exec"
-	"os/signal"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -16,19 +15,19 @@ import (
 )
 
 type EnrollmentOptions struct {
-	Queue, Pin, Version, SHA    string
+	Pin, Version, SHA           string
 	Timeout                     time.Duration
-	Config, Root                string
-	Forward                     []string
 	TicketStdin, AllowDowngrade bool
 }
 
 // RunEnrollment enrolls or upgrades a local installation with pinned authority.
-func RunEnrollment(o EnrollmentOptions, probe MachineProbe, home string, clock Clock, wait func(context.Context, time.Duration) error, setupTimeout func(context.Context) (context.Context, context.CancelFunc),
-	installLocal func([]string, SetupInstaller) error, waitReadyFor func(context.Context, ServiceConfig, Client, EnrollmentWait) (EnrollmentResult, error),
-	input io.Reader, out io.Writer) (resultErr error) {
-	if HasSetupFlag(o.Forward, "--dry-run") || HasSetupFlag(o.Forward, "--joining-file") || HasSetupFlag(o.Forward, "--environment-file") || HasSetupFlag(o.Forward, "--from-worker-config") {
+func RunEnrollment(ctx context.Context, o EnrollmentOptions, setup SetupOptions, probe MachineProbe, home string, lookup func(string) (WorkerAccount, error), input io.Reader, out, notice io.Writer) (resultErr error) {
+	explicit := setup.Explicit
+	if explicit["dry-run"] || explicit["joining-file"] || explicit["environment-file"] {
 		return errors.New("enrollment owns joining authority; use the normal installer for previews")
+	}
+	if o.Timeout <= 0 {
+		return errors.New("invalid enrollment timeout")
 	}
 	if o.Version != BuildVersion {
 		return errors.New("release version mismatch before install")
@@ -56,9 +55,13 @@ func RunEnrollment(o EnrollmentOptions, probe MachineProbe, home string, clock C
 	if o.SHA != "" && o.SHA != actualHash {
 		return errors.New("release checksum refused before install")
 	}
-	config := o.Config
+	config := setup.Values.Config
+	address := ""
+	if explicit["queue"] {
+		address = setup.Values.Queue
+	}
 	if config == "" {
-		base := o.Root
+		base := setup.Root
 		if base == "" {
 			base = filepath.Join(home, ".local", "share", "mycelium")
 		}
@@ -82,15 +85,13 @@ func RunEnrollment(o EnrollmentOptions, probe MachineProbe, home string, clock C
 		return errors.New("another enrollment is active; wait for it to finish")
 	}
 	defer syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
-	signals, cancelSignals := signal.NotifyContext(context.Background(), syscall.SIGHUP, os.Interrupt, syscall.SIGTERM)
-	defer cancelSignals()
 	// Each phase owns its budget. Time spent draining never consumes the
 	// install/readiness budget; the existing installer has its own setup timeout.
-	ctx := signals
+	clock := RealClock{}
 	waitReady := func(c ServiceConfig, client Client) (EnrollmentResult, error) {
-		phase, cancel := context.WithTimeout(signals, o.Timeout)
+		phase, cancel := context.WithTimeout(ctx, o.Timeout)
 		defer cancel()
-		return waitReadyFor(phase, c, client, EnrollmentWait{Clock: clock, Wait: wait, Timeout: o.Timeout, Command: probe.Command})
+		return WaitEnrollment(phase, c, client, EnrollmentWait{Clock: clock, Timeout: o.Timeout, Command: probe.Command})
 	}
 	var old *ServiceConfig
 	if saved, e := ReadServiceConfig(config); e == nil {
@@ -120,7 +121,7 @@ func RunEnrollment(o EnrollmentOptions, probe MachineProbe, home string, clock C
 		}
 		// If final verification fails after resume, regain quiescence before rollback.
 		if resumed {
-			status, e := PrepareEnrollmentUpgrade(cleanup, *old, client, clock, o.Timeout, wait)
+			status, e := PrepareEnrollmentUpgrade(cleanup, *old, client, clock, o.Timeout, nil)
 			if e != nil {
 				recoveryFailed(e)
 				return
@@ -139,7 +140,7 @@ func RunEnrollment(o EnrollmentOptions, probe MachineProbe, home string, clock C
 			return
 		}
 		if old.Enrollment {
-			_, e = waitReadyFor(cleanup, *old, client, EnrollmentWait{Clock: clock, Wait: wait, Timeout: 2 * time.Minute, Command: probe.Command, Version: previousVersion})
+			_, e = WaitEnrollment(cleanup, *old, client, EnrollmentWait{Clock: clock, Timeout: 2 * time.Minute, Command: probe.Command, Version: previousVersion})
 			if e != nil {
 				recoveryFailed(fmt.Errorf("previous release did not become ready: %w", e))
 				return
@@ -168,7 +169,7 @@ func RunEnrollment(o EnrollmentOptions, probe MachineProbe, home string, clock C
 		if e != nil {
 			return e
 		}
-		if o.Pin != "" && o.Pin != authority.Fingerprint || o.Queue != "" && o.Queue != authority.Address {
+		if o.Pin != "" && o.Pin != authority.Fingerprint || address != "" && address != authority.Address {
 			return errors.New("enrollment cannot change the saved mycelium identity")
 		}
 		client, e = authority.Client(authority.Address)
@@ -180,7 +181,7 @@ func RunEnrollment(o EnrollmentOptions, probe MachineProbe, home string, clock C
 		if e != nil {
 			return e
 		}
-		versionCtx, cancelVersion := context.WithTimeout(signals, 10*time.Second)
+		versionCtx, cancelVersion := context.WithTimeout(ctx, 10*time.Second)
 		installedVersion, e := installedEnrollmentVersion(versionCtx, old.Binary)
 		cancelVersion()
 		if e != nil {
@@ -228,8 +229,10 @@ func RunEnrollment(o EnrollmentOptions, probe MachineProbe, home string, clock C
 			fmt.Fprintln(out, result.Summary(*old))
 			return nil
 		}
-		o.Forward = withoutEnrollmentSelection(o.Forward)
-		o.Forward = append(o.Forward, "--config", config)
+		setup.Root, setup.Values.Config = "", config
+		delete(explicit, "root")
+		delete(explicit, "queue")
+		explicit["config"] = true
 	} else {
 		// Keep redeemed authority private and durable if setup is interrupted.
 		// It is outside the worker state roots and never printed.
@@ -237,15 +240,15 @@ func RunEnrollment(o EnrollmentOptions, probe MachineProbe, home string, clock C
 		authority, e := ReadInvitation(pending)
 		resuming := e == nil
 		if e == nil {
-			if authority.Address != o.Queue || authority.Fingerprint != o.Pin {
+			if authority.Address != address || authority.Fingerprint != o.Pin {
 				return errors.New("pending enrollment belongs to another mycelium; preserve its private authority and resolve explicitly")
 			}
 		} else {
 			if !errors.Is(e, os.ErrNotExist) {
 				return e
 			}
-			phase, cancel := context.WithTimeout(signals, o.Timeout)
-			authority, e = RedeemInvitation(phase, o.Queue, o.Pin, ticket)
+			phase, cancel := context.WithTimeout(ctx, o.Timeout)
+			authority, e = RedeemInvitation(phase, address, o.Pin, ticket)
 			cancel()
 			if e != nil {
 				return e
@@ -259,12 +262,12 @@ func RunEnrollment(o EnrollmentOptions, probe MachineProbe, home string, clock C
 			return e
 		}
 		defer client.HTTP.CloseIdleConnections()
-		if resuming && authority.NASIdentity.Fingerprint == "" && !HasSetupFlag(o.Forward, "--nas") {
+		if resuming && authority.NASIdentity.Fingerprint == "" && !explicit["nas"] {
 			// Older interrupted installs saved authority before NAS metadata existed.
 			// Refresh only public selection metadata through that same pinned authority;
 			// a resumed install must not spend another one-time ticket.
 			var current EnrollmentRelease
-			phase, cancel := context.WithTimeout(signals, o.Timeout)
+			phase, cancel := context.WithTimeout(ctx, o.Timeout)
 			e = client.Call(phase, "GET", "/api/invites/release", nil, &current)
 			cancel()
 			if e != nil {
@@ -277,8 +280,8 @@ func RunEnrollment(o EnrollmentOptions, probe MachineProbe, home string, clock C
 				}
 			}
 		}
-		o.Forward = append(o.Forward, "--joining-file", pending)
-		if !HasSetupFlag(o.Forward, "--name") && !HasSetupFlag(o.Forward, "--host-id") {
+		setup.Values.JoiningFile, explicit["joining-file"] = pending, true
+		if !explicit["name"] && !explicit["host-id"] {
 			identityPath := filepath.Join(lockDir, "hypha-id")
 			id, e := os.ReadFile(identityPath)
 			if errors.Is(e, os.ErrNotExist) {
@@ -292,21 +295,20 @@ func RunEnrollment(o EnrollmentOptions, probe MachineProbe, home string, clock C
 			if e != nil {
 				return e
 			}
-			o.Forward = append(o.Forward, "--name", string(id), "--host-id", string(id))
-		} else if HasSetupFlag(o.Forward, "--name") != HasSetupFlag(o.Forward, "--host-id") {
+			setup.Values.Name, setup.Values.HostID = string(id), string(id)
+			explicit["name"], explicit["host-id"] = true, true
+		} else if explicit["name"] != explicit["host-id"] {
 			return errors.New("explicit enrollment identity requires both --name and --host-id")
 		}
 	}
-	// This dispatch is the existing installer, with B2/B3/B4 options unchanged.
-	installArgs := append([]string{"install", "worker"}, o.Forward...)
-	installArgs = append(installArgs, "--enrollment")
+	setup.Values.Enrollment, explicit["enrollment"] = true, true
 	install := func(setupCtx context.Context, c ServiceConfig, executable, token string, command func(context.Context, string, ...string) ([]byte, error)) error {
 		if err := ProbeEnrollmentCandidate(setupCtx, c, old, executable, command); err != nil {
 			return err
 		}
 		if old != nil {
-			drainCtx, cancelDrain := context.WithTimeout(signals, o.Timeout)
-			status, e := PrepareEnrollmentUpgrade(drainCtx, *old, client, clock, o.Timeout, wait)
+			drainCtx, cancelDrain := context.WithTimeout(ctx, o.Timeout)
+			status, e := PrepareEnrollmentUpgrade(drainCtx, *old, client, clock, o.Timeout, nil)
 			cancelDrain()
 			if e != nil {
 				return e
@@ -315,7 +317,7 @@ func RunEnrollment(o EnrollmentOptions, probe MachineProbe, home string, clock C
 		}
 		// Preflight's setup budget has continued ticking during drain. Installation
 		// starts a new budget under the same signal cancellation, never that context.
-		installCtx, cancelInstall := setupTimeout(signals)
+		installCtx, cancelInstall := context.WithCancel(ctx)
 		defer cancelInstall()
 		if e := EnsureSetupServiceSession(installCtx, c, command); e != nil {
 			return e
@@ -324,7 +326,7 @@ func RunEnrollment(o EnrollmentOptions, probe MachineProbe, home string, clock C
 		rollback, e = InstallWithRollback(installCtx, c, executable, token, command)
 		return e
 	}
-	if err = installLocal(installArgs, install); err != nil {
+	if err = RunSetup(ctx, setup, probe, home, lookup, install, context.WithCancel, out, notice); err != nil {
 		return err
 	}
 	c, err := ReadServiceConfig(config)
@@ -398,20 +400,6 @@ func cleanupPendingEnrollment(lockDir string, c ServiceConfig) error {
 		return errors.New("pending joining authority differs from installation; preserve private invitation")
 	}
 	return os.Remove(path)
-}
-func withoutEnrollmentSelection(args []string) []string {
-	out := []string{}
-	for i := 0; i < len(args); i++ {
-		key, _, eq := strings.Cut(args[i], "=")
-		if key == "--root" || key == "--config" || key == "--queue" {
-			if !eq {
-				i++
-			}
-			continue
-		}
-		out = append(out, args[i])
-	}
-	return out
 }
 func HasSetupFlag(args []string, key string) bool {
 	for _, arg := range args {

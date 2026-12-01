@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -21,6 +22,41 @@ import (
 
 	"mycelium/internal/myce"
 )
+
+func TestEnrollmentBootstrapArgv(t *testing.T) {
+	binary := devTestBinary(t)
+	home := t.TempDir()
+	ticket := strings.Repeat("a", 64)
+	args := []string{"install", "worker", "--enroll", "--queue", "https://queue.invalid",
+		"--pin", strings.Repeat("b", 64), "--ticket-stdin",
+		"--release-version", myce.BuildVersion, "--release-sha", strings.Repeat("0", 64)}
+	for _, tt := range []struct {
+		name  string
+		extra []string
+		want  string
+	}{
+		{"bootstrap", nil, "release checksum refused before install"},
+		{"argv ticket", []string{"--ticket=" + ticket}, "enrollment ticket requires --ticket-stdin"},
+		{"authority override", []string{"--joining-file", "other.json"}, "enrollment owns joining authority"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cmd := exec.CommandContext(t.Context(), binary, append(args, tt.extra...)...)
+			cmd.Dir = home
+			cmd.Env = []string{"HOME=" + home, "PATH=/usr/bin:/bin"}
+			cmd.Stdin = strings.NewReader(ticket + "\n")
+			data, err := cmd.CombinedOutput()
+			if strings.Contains(string(data), ticket) {
+				t.Fatal("command exposed the enrollment ticket")
+			}
+			if err == nil || !strings.Contains(string(data), tt.want) {
+				t.Fatalf("enrollment did not refuse safely: %v\n%s", err, data)
+			}
+			if _, err := os.Stat(filepath.Join(home, ".cache", "mycelium", "bootstrap")); !os.IsNotExist(err) {
+				t.Fatal("enrollment modified bootstrap state before validation", err)
+			}
+		})
+	}
+}
 
 func TestReleaseApproveUsesInstalledAuthorityWithoutReconfiguration(t *testing.T) {
 	t.Setenv("MYCE_TOKEN", "")
