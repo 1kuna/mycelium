@@ -286,8 +286,9 @@ def select(base):
             packages.setdefault(cli_directory, set()).update((
                 'TestInstalledServiceArgv', 'TestEnrollmentBootstrapArgv', 'TestFleetUpgradeRunbookArgv'))
             continue
-        if name in ('internal/myce/install_workflow.go', 'internal/myce/install_replacement.go', 'internal/myce/installed_service.go',
-                    'internal/myce/enrollment_workflow.go'):
+        if name in ('internal/myce/install_workflow.go', 'internal/myce/install_replacement.go',
+                    'internal/myce/installed_service.go', 'internal/myce/enrollment_workflow.go',
+                    'internal/myce/unit_disable_queue.go'):
             packages.setdefault(cli_directory, set()).update(('TestInstalledServiceArgv', 'TestInstallDryRunLeavesMachineAlone'))
             packages.setdefault(pathlib.Path('internal/myce'), set()).update((
                 'TestInstallQueueExecStartOverride', 'TestInstallSnapshotPublicationRollback',
