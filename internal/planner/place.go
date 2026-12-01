@@ -37,7 +37,10 @@ type pending struct {
 // immediately, and a move never contributes free space for a start.
 func Place(s Snapshot, clock Clock) Plan {
 	at := clock.Now()
-	out := Plan{Waiting: make(map[string]Reason), Engine: chooseEngine(s.Engines), Turn: nextDemand(s.Demands)}
+	out := Plan{Waiting: make(map[string]Reason), ReleaseRoute: chooseReleaseRoute(s.ReleaseRoutes), Turn: nextDemand(s.Demands)}
+	if s.ScarceHostFits != nil {
+		out.ScarceHost, out.ScarcityWait = singleCapableHost(s.ScarceHostFits)
+	}
 	if s.CardRelease != nil {
 		out.Moves = cardReleases(*s.CardRelease)
 	}

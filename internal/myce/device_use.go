@@ -43,15 +43,7 @@ func (q *Queue) deviceUseTieBetter(a, b *Machine, fallback bool) bool {
 	if hostID(a) != hostID(b) || a.GPU == "cpu" || b.GPU == "cpu" || a.Devices == nil || b.Devices == nil || len(a.group) > 0 || len(b.group) > 0 {
 		return fallback
 	}
-	use := func(m *Machine) DeviceUse {
-		for _, d := range m.Devices {
-			if d.ID == m.Device {
-				return q.s.DeviceUse[deviceUseKey(hostID(m), d)]
-			}
-		}
-		return DeviceUse{}
-	}
-	au, bu := use(a), use(b)
+	au, bu := q.deviceUseOn(a), q.deviceUseOn(b)
 	if !au.LastAssignedAt.Equal(bu.LastAssignedAt) {
 		return au.LastAssignedAt.Before(bu.LastAssignedAt)
 	}
@@ -60,6 +52,15 @@ func (q *Queue) deviceUseTieBetter(a, b *Machine, fallback bool) bool {
 		return au.Assignments < bu.Assignments
 	}
 	return fallback
+}
+
+func (q *Queue) deviceUseOn(m *Machine) DeviceUse {
+	for _, d := range m.Devices {
+		if d.ID == m.Device {
+			return q.s.DeviceUse[deviceUseKey(hostID(m), d)]
+		}
+	}
+	return DeviceUse{}
 }
 
 func (q *Queue) deviceUseStatus(host string) []DeviceUse {

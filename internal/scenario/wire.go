@@ -18,6 +18,12 @@ type resumeTarget struct {
 	ResultCheck string          `json:"result_check"`
 }
 
+type Sidecar struct {
+	Name     string   `json:"name"`
+	Command  []string `json:"command"`
+	MemoryGB float64  `json:"memory_gb"`
+}
+
 type Spec struct {
 	ResumeCompatibility *resumeContract   `json:"resume_compatibility,omitempty"`
 	RequirementReasons  map[string]string `json:"requirement_reasons,omitempty"`
@@ -41,12 +47,14 @@ type Spec struct {
 	FanOut          *FanOut                  `json:"fan_out,omitempty"`
 	After           *PieceDependency         `json:"after,omitempty"`
 	Run             struct {
-		Command []string          `json:"command"`
-		Env     map[string]string `json:"env,omitempty"`
+		Command  []string          `json:"command"`
+		Env      map[string]string `json:"env,omitempty"`
+		Sidecars []Sidecar         `json:"sidecars,omitempty"`
 	} `json:"run"`
 	Needs struct {
 		MemoryGB          float64 `json:"memory_gb,omitempty"`
 		CPUCores          int     `json:"cpu_cores,omitempty"`
+		HostMemoryGB      float64 `json:"host_memory_gb,omitempty"`
 		MinHostMemoryGB   float64 `json:"min_host_memory_gb,omitempty"`
 		MinDeviceMemoryGB float64 `json:"min_device_memory_gb,omitempty"`
 		Platform          struct {

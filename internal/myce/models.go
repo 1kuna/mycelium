@@ -569,10 +569,10 @@ func (q *Queue) planModels() {
 		// load beats interrupting a ready engine's call or another worker's build.
 		demand := callJob(c)
 		plans := make(map[string]*placementPlan)
-		var routes []planner.EngineRoute
+		var routes []planner.ReleaseRoute
 		for _, m := range routesByCall[c.ID] {
 			target := targetKey(m)
-			p, _ := q.callRoom(m, c)
+			p := q.candidates(m, scan).calls[c.ID]
 			s := q.s.ModelSlots[targetSlotKey(m, c.Model)]
 			if q.s.FleetUpgrade != nil && q.s.FleetUpgrade.State == "running" && (s == nil || !slotReservesMemory(s)) {
 				probe := *demand
@@ -581,16 +581,16 @@ func (q *Queue) planModels() {
 					continue
 				}
 			}
-			if p == nil || !q.addDeviceTierStops(p, demand) {
+			if p == nil {
 				continue
 			}
 			plans[target] = p
-			routes = append(routes, planner.EngineRoute{ID: target, Machine: m.ID, Host: plannerHostValue(q.placementValues(scan)[hostID(m)]),
+			routes = append(routes, planner.ReleaseRoute{ID: target, Machine: m.ID, Host: plannerHostValue(q.placementValues(scan)[hostID(m)]),
 				RecheckRAM: p.poolRecheck, Stops: p.stops, Disruptions: p.cost,
 				Readiness: q.modelReadiness(c.Model, m), TransferSeconds: q.loadSeconds(c.Model, m)})
 		}
 		attempted[c.ID] = true
-		best := plans[planner.Place(planner.Snapshot{Engines: routes}, q.clock).Engine]
+		best := plans[planner.Place(planner.Snapshot{ReleaseRoutes: routes}, q.clock).ReleaseRoute]
 		if best == nil {
 			continue
 		}
@@ -749,12 +749,19 @@ func (q *Queue) callRoom(m *Machine, c *ModelCall) (*placementPlan, planner.Reas
 		case "ready":
 			if limit := declaredCallLimit(c, model); limit >= 0 {
 				if room := q.callSlotPlan(m, c, s, limit); room != nil {
-					return room, planner.Reason{Kind: planner.StartingSoon}
+					if q.addDeviceTierStops(room, job) {
+						return room, planner.Reason{Kind: planner.StartingSoon}
+					}
+					return nil, planner.Reason{Kind: planner.StartingSoon, Code: "attempt_release", Detail: "waiting for exact device tier release"}
 				}
 			}
 			return nil, planner.Reason{Kind: planner.StartingSoon, Detail: "waiting for a request slot on the loaded engine"}
 		case "loading":
-			return &placementPlan{machine: m}, engineSlotWait(s)
+			room := &placementPlan{machine: m}
+			if q.addDeviceTierStops(room, job) {
+				return room, engineSlotWait(s)
+			}
+			return nil, planner.Reason{Kind: planner.StartingSoon, Code: "attempt_release", Detail: "waiting for exact device tier release"}
 		case "failed":
 			if s.RetryAt == nil || q.clock.Now().Before(*s.RetryAt) {
 				return nil, engineSlotWait(s)
@@ -1361,26 +1368,34 @@ func (q *Queue) catalogStale(m *Machine) bool {
 // Batch workers run one command at a time. Plan its release together with
 // resident models, rather than requiring either allocation alone to suffice.
 func (q *Queue) makeBatchRoom(id string, winners map[string]*Job, scan *placementScan) (string, bool) {
-	var best *placementPlan
-	var selected *Job
+	plans := make(map[string]*placementPlan)
+	var routes []planner.ReleaseRoute
 	for _, m := range scan.machines {
 		target := targetKey(m)
 		winner := winners[target]
 		if winner == nil || winner.ID != id || q.unreported[m.ID] || !q.scanPlacementAllowed(winner, m, scan) {
 			continue
 		}
-		set := q.candidates(m, scan)
-		p := set.batchPlan(winner)
-		if p != nil && p.poolReclaim {
-			if !environmentReady(winner, m) || winner.PreemptionPlacement != nil &&
-				(q.preemptionReleasesPending(winner) || q.maintenance == nil || q.maintenance.memoryCheckin != m.ID) {
-				continue // Wait for exact release and a new RAM observation before asking for more.
-			}
+		p := q.candidates(m, scan).batchPlan(winner)
+		if p == nil || p.poolReclaim && (!environmentReady(winner, m) || winner.PreemptionPlacement != nil &&
+			(q.preemptionReleasesPending(winner) || q.maintenance == nil || q.maintenance.memoryCheckin != m.ID)) {
+			continue
 		}
-		if p != nil && q.completionPlanBetter(winner, p, best, scan) {
-			best, selected = p, winner
+		plans[target] = p
+		routes = append(routes, planner.ReleaseRoute{ID: target, RecheckRAM: p.poolRecheck, Stops: p.stops, Disruptions: p.cost})
+	}
+	if len(routes) > 1 {
+		values := q.placementValues(scan)
+		for i := range routes {
+			r := &routes[i]
+			m := plans[r.ID].machine
+			r.Host = plannerHostValue(values[hostID(m)])
+			estimate := q.completionOn(winners[r.ID], m)
+			r.Completion = &estimate
 		}
 	}
+	target := planner.Place(planner.Snapshot{ReleaseRoutes: routes}, q.clock).ReleaseRoute
+	best, selected := plans[target], winners[target]
 	if best == nil {
 		return "", false
 	}

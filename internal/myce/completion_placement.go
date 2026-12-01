@@ -3,6 +3,8 @@ package myce
 import (
 	"fmt"
 	"slices"
+
+	"mycelium/internal/planner"
 )
 
 // Placement learns from its own accepted work (MY-31, MY-49). A duration
@@ -205,47 +207,23 @@ func (q *Queue) fasterMeasuredLane(j *Job, m *Machine, scan *placementScan) *Mac
 	return best
 }
 
-// Known durations precede unknowns; incomparable kinds of work have a stable
-// order. When both are unknown the caller executes its original comparator.
-func (q *Queue) completionBetter(j *Job, a, b *Machine, stableTie ...bool) (better, known bool) {
-	ae, aok := q.estimateCompletion(j, a)
-	be, bok := q.estimateCompletion(j, b)
-	if aok != bok {
-		return aok, true
+func (q *Queue) completionOn(j *Job, m *Machine) planner.Completion {
+	e, known := q.estimateCompletion(j, m)
+	seconds := e.seconds
+	if !known {
+		seconds = j.Spec.ExpectedMinutes * 60
 	}
-	if !aok {
-		seconds := j.Spec.ExpectedMinutes * 60
-		ac, bc := q.interruptionAdjustedSeconds(j, a, seconds), q.interruptionAdjustedSeconds(j, b, seconds)
-		if ac != bc {
-			return ac < bc, true
-		}
-		return false, false
+	c := planner.Completion{Known: known, Group: e.group, Seconds: q.interruptionAdjustedSeconds(j, m, seconds), Target: targetKey(m)}
+	if known && m.GPU != "cpu" && m.Devices != nil && len(m.group) == 0 {
+		use := q.deviceUseOn(m)
+		c.DeviceHost, c.LastUsed, c.Assignments = hostID(m), use.LastAssignedAt, use.Assignments
 	}
-	if ae.group != be.group {
-		return ae.group < be.group, true
-	}
-	ac, bc := q.interruptionAdjustedSeconds(j, a, ae.seconds), q.interruptionAdjustedSeconds(j, b, be.seconds)
-	if ac != bc {
-		return ac < bc, true
-	}
-	return (len(stableTie) == 0 || stableTie[0]) && q.deviceUseTieBetter(a, b, targetKey(a) < targetKey(b)), true
+	return c
 }
 
-// Keep existing useful-victim selection and disruption costs authoritative.
-// Only otherwise equivalent release plans use completion as their tie-break.
-func (q *Queue) completionPlanBetter(j *Job, p, other *placementPlan, scans ...*placementScan) bool {
-	if other != nil && p.poolRecheck != other.poolRecheck {
-		return !p.poolRecheck
-	}
-	if other != nil && p.stops == other.stops && p.cost == other.cost {
-		if value, _ := q.valueCompare(p.machine, other.machine, scans...); value != 0 {
-			return value < 0
-		}
-		if better, known := q.completionBetter(j, p.machine, other.machine); known {
-			return better
-		}
-	}
-	return p.cheaper(other)
+func (q *Queue) completionBetter(j *Job, a, b *Machine, stableTie ...bool) (better, known bool) {
+	rank, known := planner.CompareCompletion(q.completionOn(j, a), q.completionOn(j, b), len(stableTie) == 0 || stableTie[0])
+	return rank < 0, known
 }
 
 func (q *Queue) capabilityPlacementBetter(j *Job, a, b *Machine, scans ...*placementScan) bool {

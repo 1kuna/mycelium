@@ -326,7 +326,7 @@ func TestCompletionLastDurationPlacementAndStatus(t *testing.T) {
 	}
 }
 
-func TestCompletionExactEvidenceAndReleaseCosts(t *testing.T) {
+func TestCompletionExactEvidence(t *testing.T) {
 	q, _, warm, cold, s := completionFixture(t)
 	j := submit(t, q, s)
 	live := q.s.Jobs[j.ID]
@@ -356,14 +356,6 @@ func TestCompletionExactEvidenceAndReleaseCosts(t *testing.T) {
 	}
 	if _, ok := q.estimateCompletion(live, cm); ok {
 		t.Fatal("OOM record reused")
-	}
-	seedCompletion(t, q, live, cm, 1)
-	// A duration cannot override existing useful-victim disruption ordering.
-	if q.completionPlanBetter(live, &placementPlan{machine: cm, stops: 1}, &placementPlan{machine: wm}) {
-		t.Fatal("speed authorized extra victim")
-	}
-	if q.completionPlanBetter(live, &placementPlan{machine: cm, stops: 1, cost: 1}, &placementPlan{machine: wm, stops: 1}) {
-		t.Fatal("speed overrode lost work")
 	}
 	model, _, m := modelFixture(t)
 	if _, ok := model.estimateCompletion(callJob(&ModelCall{Model: "test"}), &m); ok {
