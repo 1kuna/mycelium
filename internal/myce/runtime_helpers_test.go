@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"time"
+
+	"mycelium/internal/jobfiles"
 )
 
 // Anonymous, kernel and shmem pages charged to one cgroup subtree.
@@ -295,4 +297,23 @@ func (q *Queue) reclaimInterruptedUploads(ctx context.Context, discoverLegacy bo
 	}
 	defer q.fileCollection.Unlock()
 	return q.collectInterruptedUploads(ctx, discoverLegacy)
+}
+
+func (q *Queue) markBundleUpload(hash string) {
+	setUploadMark(&q.s.BundleUploads, hash, jobfiles.UploadMark{At: q.clock.Now(), Owned: true})
+}
+
+func (q *Queue) reclaimPublishedFilesContext(requestContexts ...context.Context) error {
+	_, err := q.reclaimPublishedFilesUntil(requestContext(requestContexts), 0)
+	return err
+}
+
+func (s *FileStore) refreshUpload(hash string) error {
+	for _, suffix := range []string{"", ".info"} {
+		path := filepath.Join(s.root, "uploads", hash+suffix)
+		if err := s.refreshBlob(path); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+	}
+	return nil
 }

@@ -360,15 +360,6 @@ func (c Client) PreflightFileStore(ctx context.Context, files FileManifest) erro
 
 // Refresh progress using the queue clock, including a zero-byte tus creation.
 // Interrupted requests retain their durable offset but receive a new idle window.
-func (s *FileStore) refreshUpload(hash string) error {
-	for _, suffix := range []string{"", ".info"} {
-		path := filepath.Join(s.root, "uploads", hash+suffix)
-		if err := s.refreshBlob(path); err != nil && !os.IsNotExist(err) {
-			return err
-		}
-	}
-	return nil
-}
 
 func jobInputUpload(info tus.FileInfo, hash string) bool {
 	return info.ID == hash && info.MetaData["sha256"] == hash && info.MetaData["purpose"] == jobInputUploadPurpose && !info.SizeIsDeferred

@@ -136,10 +136,8 @@ func (q *Queue) prepareFileStore(root string, limit int64, reserve uint64, contr
 	if err = noModelSymlinks(root, false); err != nil {
 		return nil, err
 	}
-	for _, dir := range []string{root, filepath.Join(root, "blobs"), filepath.Join(root, "uploads"), filepath.Join(root, "trash")} {
-		if err = os.MkdirAll(dir, 0700); err != nil {
-			return nil, err
-		}
+	if _, err = jobfiles.OpenStore(root); err != nil {
+		return nil, err
 	}
 	s := &FileStore{inputClaim: q.inputClaimContext, checkAttempt: q.checkFileStoreAttempt, productionReserve: reserve, admit: q.admitFileUpload, admitCreation: q.admitFileCreation, explainRefusal: q.explainFileStoreRefusal, reservedOutputs: q.reservedOutputBytes, root: root, limit: limit, syncDir: syncWorkerDir, expired: q.expiredBlob, lifecycle: &q.fileLifecycle, clock: q.clock, recordUpload: q.recordFileUpload, publishUpload: q.publishFileUpload, recordBundle: q.recordBundleUpload}
 	s.controlFiles = controlFiles

@@ -193,7 +193,7 @@ func VerifyGeneration(ctx context.Context, expected Generation, open func(contex
 }
 
 // RestoreGeneration stages files in an attempt-private directory. The caller
-// exposes that directory only after this operation succeeds.
+// syncs the staged directory after writing its final acknowledgement.
 func RestoreGeneration(ctx context.Context, dir string, expected Generation, fetch func(context.Context, Ref, string) error) error {
 	if _, err := ValidateManifest(expected.Files); err != nil {
 		return err
@@ -215,12 +215,7 @@ func RestoreGeneration(ctx context.Context, dir string, expected Generation, fet
 	if !equalGeneration(marker.Checkpoint.Generation, expected) {
 		return ErrGenerationConflict
 	}
-	root, err := os.OpenRoot(dir)
-	if err != nil {
-		return err
-	}
-	defer root.Close()
-	return syncGenerationDirectories(ctx, root, expected.Files)
+	return ctx.Err()
 }
 
 func syncGenerationDirectories(ctx context.Context, root *os.Root, files Manifest) error {

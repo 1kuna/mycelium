@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -224,23 +223,11 @@ func (w Worker) restoreFileGeneration(ctx context.Context, j Job, stage string) 
 		return err
 	}
 	defer release()
-	for name, ref := range save.Files {
-		path := filepath.Join(stage, name)
-		endpoint := "/api/files/checkpoint/resume/" + ref.SHA256
-		if err = w.Client.recoverInputTransfer(ctx, ref, "checkpoint_read", func(c Client) error {
-			return c.downloadFile(ctx, ref, path, endpoint)
-		}); err != nil {
-			return err
-		}
-	}
-	restored, err := readFileGeneration(stage)
-	if err != nil {
-		return err
-	}
-	if !reflect.DeepEqual(restored, save) {
-		return errors.New("restored checkpoint does not match accepted generation")
-	}
-	return nil
+	return jobfiles.RestoreGeneration(ctx, stage, jobFileGeneration(save), func(ctx context.Context, ref jobfiles.Ref, path string) error {
+		return w.Client.recoverInputTransfer(ctx, ref, "checkpoint_read", func(c Client) error {
+			return c.downloadFile(ctx, ref, path, "/api/files/checkpoint/resume/"+ref.SHA256)
+		})
+	})
 }
 
 func (a API) checkpointGenerationDownload(w http.ResponseWriter, r *http.Request) {

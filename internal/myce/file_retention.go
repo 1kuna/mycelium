@@ -54,10 +54,6 @@ func (q *Queue) recordBundleUpload(hash string, created bool, contexts ...contex
 	})
 }
 
-func (q *Queue) markBundleUpload(hash string) {
-	setUploadMark(&q.s.BundleUploads, hash, jobfiles.UploadMark{At: q.clock.Now(), Owned: true})
-}
-
 func (q *Queue) recordFileUpload(hash, purpose string, created bool, contexts ...context.Context) error {
 	return q.changeUploadMarks(requestContext(contexts), hash, func(m jobfiles.UploadMarks) jobfiles.UploadMarks {
 		return m.Record(uploadKind(purpose), created, q.clock.Now())
@@ -646,11 +642,6 @@ func (q *Queue) reclaimJobFilesContext(requestCtx context.Context, discoverLegac
 	interrupted := q.collectInterruptedUploads(requestCtx, discoverLegacy)
 	_, published := q.collectPublishedFiles(requestCtx, 0)
 	return errors.Join(interrupted, published)
-}
-
-func (q *Queue) reclaimPublishedFilesContext(requestContexts ...context.Context) error {
-	_, err := q.reclaimPublishedFilesUntil(requestContext(requestContexts), 0)
-	return err
 }
 
 // sharedTurnCurrent reports whether this queue still holds the routable shared
