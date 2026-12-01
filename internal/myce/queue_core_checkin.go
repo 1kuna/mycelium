@@ -259,7 +259,11 @@ func reconcileCoreCheckin(tx *coreTx, config coreCheckinConfig, c Checkin, progr
 		current, _ := tx.Get(key)
 		a := AttemptDirective{Execution: report.Execution, Session: report.Session, Stop: true, Kill: true}
 		if current != nil {
+			a.UserCancel = cancelled(current.job)
+		}
+		if current != nil && coreReportHasCustody(current.job, m.ID, report) {
 			before := current.job
+			state, attempt, released := before.State, before.Attempt, before.ReleaseConfirmed
 			j := tx.Edit(key).job
 			editor := loadEditor()
 			editor.s.Jobs[j.ID] = j
@@ -269,7 +273,7 @@ func reconcileCoreCheckin(tx *coreTx, config coreCheckinConfig, c Checkin, progr
 				progress = attemptProgress{err: errCoreRecoveryChanged}
 			}
 			a = editor.reconcileAttemptReport(m, &report, progress)
-			if j.State != before.State || j.Attempt != before.Attempt || j.ReleaseConfirmed != before.ReleaseConfirmed {
+			if j.State != state || j.Attempt != attempt || j.ReleaseConfirmed != released {
 				tx.InvalidateAllPlans()
 			}
 		}
@@ -315,6 +319,19 @@ func reconcileCoreCheckin(tx *coreTx, config coreCheckinConfig, c Checkin, progr
 		tx.InvalidateAllPlans()
 	}
 	return cleanup
+}
+
+func coreReportHasCustody(j *Job, machine string, report AttemptReport) bool {
+	if j.Machine == machine && jobKey(*j) == (attemptKey{report.ID, report.Attempt, report.Session}) &&
+		(j.State == "running" || j.State == "stopping") {
+		return true
+	}
+	for _, c := range j.Copies {
+		if c.Machine == machine && c.Session == report.Session && c.Attempt == report.Attempt && !c.ReleaseConfirmed {
+			return true
+		}
+	}
+	return false
 }
 
 func applyCoreOffers(tx *coreTx, config coreCheckinConfig, plan *core.Plan, machine string, reply *Reply) error {

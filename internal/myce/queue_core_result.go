@@ -98,6 +98,7 @@ func completeCore(ctx context.Context, writer *core.Queue[coreRecord], store *co
 			return errors.Join(ErrStale, err)
 		}
 		current := coreResultCurrent(j, r)
+		wasTerminal := terminal(j.State)
 		if !current && !coreResultCopy(j, r) {
 			return ErrStale
 		}
@@ -193,7 +194,7 @@ func completeCore(ctx context.Context, writer *core.Queue[coreRecord], store *co
 		editor.s.Jobs, editor.s.Machines = nil, nil
 		root.state = editor.s
 		markCoreJobChange(tx, j)
-		if current && isSession && !r.ReleaseOnly {
+		if current && isSession && !wasTerminal {
 			return settleCoreJobRelations(tx, j)
 		}
 		return nil

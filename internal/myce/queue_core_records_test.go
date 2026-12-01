@@ -389,6 +389,15 @@ func TestQueueCorePlacementUsesCommittedContactAndExactAttempt(t *testing.T) {
 	if err := writer.Write(ctx, func(tx *coreTx) error { return markCoreStarted(tx, first) }); err != nil {
 		t.Fatal(err)
 	}
+	beforeProgress, _ := writer.View().Get(coreJobKey(first.ID))
+	badReport := c
+	badReport.Attempts = []AttemptReport{{Execution: Execution{ID: first.ID, Attempt: first.Attempt + 1, Progress: 99}, Session: first.Session}}
+	if _, err := checkinCore(timeout, writer, coreCheckinConfig{clock: clock, checkpointRoot: root, corePlanningConfig: planning}, badReport); err != nil {
+		t.Fatal(err)
+	}
+	if after, _ := writer.View().Get(coreJobKey(first.ID)); after != beforeProgress {
+		t.Fatal("unissued attempt report changed the live job")
+	}
 	if err := runtime.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -404,7 +413,7 @@ func TestQueueCorePlacementUsesCommittedContactAndExactAttempt(t *testing.T) {
 		t.Fatal("restart lost the exact committed attempt or its start time")
 	}
 	report, _ := view.Get(coreReportKey(m.ID))
-	if report != nil || !capturedContact(view, m.ID).Equal(capturedContact(pinned, m.ID)) || !restarted.restartUntil.Equal(clock.Now().Add(RestartGrace)) {
+	if report != nil || !capturedContact(view, m.ID).Equal(clock.Now()) || !restarted.restartUntil.Equal(clock.Now().Add(RestartGrace)) {
 		t.Fatal("restart did not retain contact and discard runtime report")
 	}
 }
