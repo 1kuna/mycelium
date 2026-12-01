@@ -39,6 +39,8 @@ func TestScenarioWorker(t *testing.T) {
 		switch scenarioName {
 		case "checkpoint-move":
 			runWorkerMoveScenario(t, ctx, client, root, runCLI)
+		case "cancel-by-key":
+			runWorkerCancelScenario(t, ctx, client, runCLI)
 		case "source-staging":
 			runWorkerSourceScenario(t, client, root, runCLI)
 		default:
@@ -46,7 +48,7 @@ func TestScenarioWorker(t *testing.T) {
 		}
 		return
 	}
-	for _, scenarioName := range []string{"checkpoint-move", "source-staging"} {
+	for _, scenarioName := range []string{"checkpoint-move", "source-staging", "cancel-by-key"} {
 		t.Run(scenarioName, func(t *testing.T) { runDevWorkerScenario(t, scenarioName) })
 	}
 }
@@ -278,6 +280,43 @@ else:
 	}
 	if _, err = os.Stat(filepath.Join(rejected, "result.txt")); !os.IsNotExist(err) {
 		t.Fatal("client installed a corrupt result", err)
+	}
+}
+
+func runWorkerCancelScenario(t *testing.T, ctx context.Context, client scenario.Client, runCLI func(string, ...string) ([]byte, error)) {
+	// A caller can cancel a running submission even if it lost the submit reply.
+	cancellable := scenario.Spec{Name: "cancellable-command", Project: "scenarios", SubmissionKey: "cancel-running"}
+	cancellable.Run.Command = []string{"sleep", "300"}
+	cancelled, err := client.Submit(ctx, cancellable)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for {
+		job, err := client.GetJobForStatus(ctx, cancelled.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if job.StartedAt != nil && job.State == "running" {
+			break
+		}
+		if err = waitPause(ctx, 50*time.Millisecond); err != nil {
+			t.Fatalf("cancellable job did not start (state %s): %v", job.State, err)
+		}
+	}
+	ack, err := runCLI(client.URL, "cancel", "--project", cancellable.Project, "--key", cancellable.SubmissionKey, "--wait")
+	var release struct {
+		JobID      string `json:"job_id"`
+		State      string `json:"state"`
+		Release    string `json:"release"`
+		WillNotRun bool   `json:"will_not_run"`
+	}
+	if err != nil || json.Unmarshal(ack, &release) != nil || release.JobID != cancelled.ID ||
+		release.State != "cancelled" || release.Release != "confirmed" || !release.WillNotRun {
+		t.Fatalf("cancel by key: %v\n%s", err, ack)
+	}
+	replay, err := client.Submit(ctx, cancellable)
+	if err != nil || replay.ID != cancelled.ID || replay.State != "cancelled" || replay.Attempt != 1 {
+		t.Fatalf("cancelled submission replay: %+v (%v)", replay, err)
 	}
 }
 
