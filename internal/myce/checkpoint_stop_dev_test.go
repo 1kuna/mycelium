@@ -155,7 +155,10 @@ else:
 
 	await(t, func() bool {
 		j := read()
-		return j.State == "stopping" && checkpointMirrorsPending(j)
+		mirror := j.CheckpointMirrors[checkpointMirrorKey(first.Attempt, 1)]
+		// Advance the retry clock after the failed publish records its deadline.
+		return j.State == "stopping" && mirror != nil && mirror.Delivery.State == "failed" &&
+			!mirror.Delivery.NextAttemptAt.IsZero()
 	})
 	if j := read(); j.Attempt != first.Attempt || j.Progress > 0 || j.InfrastructureRetries != 0 || exists("resumed") {
 		t.Fatalf("stall changed attempt or advanced durable progress: %+v", j)
