@@ -1699,12 +1699,7 @@ func (q *Queue) maintainPass(plan bool, checkinTiming *queueUpdateTiming) {
 	q.beginMaintenance()
 	q.maintenance.planned = plan
 	q.expireInventoryObservations()
-	previousCapture := q.memoryAdmissionCapture
-	q.memoryAdmissionCapture = &memoryAdmissionCapture{decisions: map[string]memoryAdmissionDecision{}}
-	defer func() {
-		q.retainMemoryAdmissions()
-		q.memoryAdmissionCapture = previousCapture
-	}()
+	defer q.captureMemoryAdmissions()()
 	q.maintainWallTimeLimits()
 	q.maintainFleetUpgrade()
 	q.maintainFileExpiry()
