@@ -3,6 +3,7 @@ package myce
 import (
 	"cmp"
 	"fmt"
+	"maps"
 	"math"
 	"slices"
 	"strings"
@@ -135,11 +136,11 @@ func (q *Queue) projectPlacement(reports []*Machine, offers map[plannerRoute]pla
 			active[q.fairKey(j.Spec)]++
 		}
 	}
-	if len(only) > 0 {
-		s.Jobs = append(s.Jobs, q.plannerJob(only[0], reports, targets, offers, scan, active))
-		return s, scan
+	jobs := slices.Values(only)
+	if len(only) == 0 {
+		jobs = maps.Values(q.liveJobs())
 	}
-	for _, j := range q.liveJobs() {
+	for j := range jobs {
 		if j.State == "queued" || j.State == "paused" {
 			s.Jobs = append(s.Jobs, q.plannerJob(j, reports, targets, offers, scan, active))
 		}

@@ -63,6 +63,22 @@ func Place(s Snapshot, clock Clock) Plan {
 		}
 	}
 
+	for _, start := range s.Reserved {
+		host, ok := byID[start.Machine]
+		if !ok {
+			continue
+		}
+		c := choice{start: start}
+		for _, d := range start.Devices {
+			if index := slices.IndexFunc(p.rooms[host].devices, func(device deviceRoom) bool { return device.ID == d }); index >= 0 {
+				c.devices = append(c.devices, index)
+			}
+		}
+		if len(c.devices) == len(start.Devices) {
+			p.consume(route{host, c}, 1)
+		}
+	}
+
 	p.demand = make([]int, len(p.rooms))
 	var work []*pending
 	for _, j := range s.Jobs {

@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+
+	"mycelium/internal/planner"
 )
 
 const scarceHostYieldCause = "scarce_host_yield"
@@ -226,72 +228,52 @@ func (q *Queue) yieldPlacementAllows(j *Job, m *Machine) bool {
 	return !q.yieldDemandNeedsHost(y) || hostID(m) != q.executionHost(y.Machine)
 }
 
-// Evaluate a destination without preempting its residents or reserving it. The
-// ordinary comparator preserves ready work's fair turn. Projections for several
-// selected victims debit only this local plan, never queue admission capacity.
-func (q *Queue) yieldAlternative(v *Job, scarce string, loads map[string][]*Job) (*Machine, *Job) {
-	previousCapture := q.memoryAdmissionCapture
-	q.memoryAdmissionCapture = nil // Hypothetical destinations cannot replace durable waiting evidence.
-	defer func() { q.memoryAdmissionCapture = previousCapture }()
+// Project a resume alongside waiting work, with the current source excluded.
+// Prior destinations debit this plan only. They do not reserve queue capacity.
+func (q *Queue) yieldAlternative(v *Job, scarce string, reserved []planner.Start) (*Machine, planner.Start) {
+	previous := q.memoryAdmissionCapture
+	q.memoryAdmissionCapture = nil
+	defer func() { q.memoryAdmissionCapture = previous }()
+
 	copy := *v
-	copy.State = "queued"
-	copy.Machine = ""
-	copy.Session = ""
-	copy.StartedAt = nil
-	copy.MemoryEnvelope = nil
-	copy.PreemptionPlacement = nil
-	copy.ScarceHostYield = nil
-	scan := q.placementScan()
-	live := q.placementLiveness(scan)
-	var best *Machine
-	var bestCandidate *Job
-	for _, m := range q.plannerMachines() {
-		if hostID(m) == scarce || !live[m.ID] || !q.hostLaunchAllowed(m, m.Session) || q.preparationActive(m) || q.preparationStopping(m) {
-			continue
-		}
-		projected := *m
-		for _, load := range loads[hostID(m)] {
-			projected.CPUInUseCores += jobCPUCharge(load, m)
-			projected.FreeCPUCores = max(0, projected.EffectiveCPUCores-projected.CPUInUseCores)
-			projected.FreeHostMemoryGB -= hostNeed(m, load.Spec.Needs.MemoryGB, load.Spec.Needs.HostMemoryGB)
-			if !load.Spec.Needs.cpuOnly() {
-				projected.FreeMemoryGB -= load.Spec.Needs.MemoryGB
-			}
-		}
-		for _, candidate := range q.memoryCandidates(&copy, &projected) {
-			fence := q.groupDemandFence(&projected)
-			if fence != nil && fence.ID != v.ID && q.comparePriority(candidate.Spec, fence.Spec) >= 0 {
-				continue
-			}
-			if !q.yieldContractMatches(candidate, &projected) || !q.placementAllowed(candidate, &projected) || !q.checkpointReady(candidate, &projected) || !q.workerIdle(&projected, candidate) || !environmentReady(candidate, &projected) || q.environmentFailureBlocked(candidate, &projected) || !q.fits(candidate, &projected, projected.FreeMemoryGB) || q.capReasonFor(candidate, &projected) != "" {
-				continue
-			}
-			jobs := []*Job{candidate}
-			for _, other := range q.liveJobs() {
-				if other.ID == v.ID || other.State != "queued" || !q.placementAllowed(other, &projected) || !q.preemptionPlacementAllows(other, &projected) || q.preemptionReleasesPending(other) || !q.checkpointReady(other, &projected) || q.environmentFailureBlocked(other, &projected) {
-					continue
-				}
-				for _, c := range q.memoryCandidates(other, &projected) {
-					if q.capReasonFor(c, &projected) == "" && q.fits(c, &projected, projected.FreeMemoryGB) && environmentReady(c, &projected) {
-						jobs = append(jobs, c)
-						break
-					}
-				}
-			}
-			for _, call := range q.calls {
-				if q.callCanUse(&projected, call) {
-					jobs = append(jobs, callJob(call))
-				}
-			}
-			if q.plannerCandidateTurn(jobs, nil).ID != candidate.ID {
-				continue
-			}
-			if best == nil || q.targetPlacementBetter(candidate, m, best, scan) {
-				best, bestCandidate = m, candidate
-			}
+	copy.State, copy.Machine, copy.Session, copy.StartedAt = "queued", "", "", nil
+	copy.MemoryEnvelope, copy.PreemptionPlacement, copy.ScarceHostYield = nil, nil, nil
+	jobs := []*Job{&copy}
+	for _, j := range q.liveJobs() {
+		if j.ID != copy.ID && j.State == "queued" {
+			jobs = append(jobs, j)
 		}
 	}
-	return best, bestCandidate
+	reports := q.plannerReports()
+	reports = slices.DeleteFunc(reports, func(m *Machine) bool {
+		return hostID(m) == scarce || !q.hostLaunchAllowed(m, m.Session) ||
+			q.preparationActive(m) || q.preparationStopping(m)
+	})
+	offers := make(map[plannerRoute]plannerOffer)
+	s, _ := q.projectPlacement(reports, offers, jobs...)
+	s.Reserved = reserved
+	s.Jobs[0].Variants = slices.DeleteFunc(s.Jobs[0].Variants, func(route planner.Variant) bool {
+		offer, ok := offers[plannerRoute{copy.ID, route.Machine, route.ID}]
+		return !ok || offer.prepare || !q.yieldContractMatches(offer.job, offer.target) ||
+			!q.yieldHasTurnBeforeCalls(offer.job, offer.target)
+	})
+	for _, start := range planner.Place(s, q.clock).Starts {
+		if start.Job == copy.ID {
+			offer := offers[plannerRoute{start.Job, start.Machine, start.Variant}]
+			return offer.target, start
+		}
+	}
+	return nil, planner.Start{}
+}
+
+func (q *Queue) yieldHasTurnBeforeCalls(j *Job, m *Machine) bool {
+	work := []*Job{j}
+	for _, c := range q.calls {
+		if q.callCanUse(m, c) {
+			work = append(work, callJob(c))
+		}
+	}
+	return q.plannerCandidateTurn(work, nil).ID == j.ID
 }
 
 func (q *Queue) scarceYieldPlan(d *Job, m *Machine) (*placementPlan, string) {
@@ -351,18 +333,18 @@ func (q *Queue) scarceYieldPlan(d *Job, m *Machine) (*placementPlan, string) {
 		return nil, reason
 	}
 	selected := false
-	loads := map[string][]*Job{}
+	var destinations []planner.Start
 	for _, v := range p.jobs {
 		y := yields[v.ID]
 		if y == nil {
 			continue
 		}
-		dest, candidate := q.yieldAlternative(v, host, loads)
+		dest, start := q.yieldAlternative(v, host, destinations)
 		if dest == nil {
 			return nil, "scarce_host_yield: selected victims have no simultaneous destination capacity"
 		}
 		y.Destination, y.DestinationDevice, y.DestinationTarget = dest.ID, dest.Device, machineTarget(dest)
-		loads[hostID(dest)] = append(loads[hostID(dest)], candidate)
+		destinations = append(destinations, start)
 		selected = true
 	}
 	if !selected {
