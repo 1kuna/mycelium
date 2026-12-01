@@ -332,6 +332,11 @@ def select(base):
             packages.setdefault(pathlib.Path('cmd/myce'), set()).update((
                 'TestInvitePrintsCommandWithoutCredential', 'TestInviteLANPublisherTrust'))
             continue
+        if name == 'internal/myce/client_logs.go':
+            packages.setdefault(pathlib.Path('cmd/myce'), set()).update((
+                'TestLogsFollowUsesOnlyJobReadsAndDrainsFinalLogs', 'TestLogsShedRetryAndResume',
+                'TestLogsLabelsAttemptsAndEnvironmentFailure', 'TestLogsNoneOperatorOutput', 'TestRunDevEndToEnd'))
+            continue
         if name == 'internal/myce/client_result_files.go':
             packages.setdefault(pathlib.Path('cmd/myce'), set()).update((
                 'TestInstalledClientDevResult', 'TestTerminalFindingInWaitAndResult', 'TestScenarioWorker'))
@@ -347,6 +352,8 @@ def select(base):
                 'TestSubmitInstalledCredentials', 'TestScenarioWorker'))
             continue
         if path.parent == pathlib.Path('internal/submission'):
+            packages.setdefault(pathlib.Path('internal/submission'), set()).update((
+                'TestProfileStorageFailureCause', 'TestProfileStorageNamesAuthoredInput'))
             packages.setdefault(pathlib.Path('cmd/myce'), set()).update((
                 'TestProfileImportInterruptedAndRecovered', 'TestProfilePerItemDev',
                 'TestProfileFileCapacityRefusal', 'TestProfileQueueFailurePersistsIntent',

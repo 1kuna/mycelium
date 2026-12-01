@@ -1,9 +1,9 @@
-package main
+package submission
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -12,6 +12,7 @@ import (
 	"net/http/httptrace"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -19,6 +20,38 @@ import (
 
 	"mycelium/internal/authoring"
 )
+
+func submissionFixtureRoot(t *testing.T) string {
+	t.Helper()
+	root := t.TempDir()
+	t.Setenv("HOME", root)
+	t.Setenv("MYCE_PROJECT_TOKEN_FILE", "")
+	t.Setenv("MYCE_DEV_SESSION_ROOT", "")
+	return root
+}
+
+func refusalCode(err error) int {
+	var refusal *Refusal
+	if errors.As(err, &refusal) {
+		return refusal.ExitCode()
+	}
+	return 0
+}
+
+func storageAdapterYAML() string {
+	return fmt.Sprintf(`schema: 1
+project: adapter-fixture
+default: work
+entries:
+  work:
+    source: {directory: source}
+    run: {command: [sh, run.sh]}
+    needs: {cpu_cores: 1, memory_gb: 0.25, platform: cpu}
+    targets: [{os: %s, arch: %s, platform: cpu}]
+    outputs: {result: results}
+    checks: {result: [test, -s, result]}
+`, runtime.GOOS, runtime.GOARCH)
+}
 
 type storageRetryReport func([]byte)
 
@@ -32,7 +65,7 @@ func TestProfileStorageFailureCause(t *testing.T) {
 		for _, operation := range []string{"preflight", "upload"} {
 			for _, failure := range []string{"503", "429", "401", "timeout", "refused", "reset"} {
 				t.Run(strings.Join([]string{map[bool]string{false: "profile", true: "entry"}[adapter], operation, failure}, "/"), func(t *testing.T) {
-					root := t.TempDir()
+					root := submissionFixtureRoot(t)
 					source := filepath.Join(root, "source")
 					if err := os.Mkdir(source, 0700); err != nil {
 						t.Fatal(err)
@@ -40,7 +73,7 @@ func TestProfileStorageFailureCause(t *testing.T) {
 					if err := os.WriteFile(filepath.Join(source, "run.sh"), []byte("true"), 0600); err != nil {
 						t.Fatal(err)
 					}
-					a, err := authoring.DecodeAdapter([]byte(cpuAdapterYAML("source")))
+					a, err := authoring.DecodeAdapter([]byte(storageAdapterYAML()))
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -121,7 +154,7 @@ func TestProfileStorageFailureCause(t *testing.T) {
 
 					if failure == "timeout" && operation == "upload" {
 						cancel()
-						ctx, cancel = context.WithTimeout(t.Context(), devTestTimeout)
+						ctx, cancel = context.WithTimeout(t.Context(), 60*time.Second)
 						// The upload phase begins with an input-claim request. Staging
 						// and successful preflight must not spend its 150ms budget.
 						ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{GotConn: func(info httptrace.GotConnInfo) {
@@ -154,10 +187,11 @@ func TestProfileStorageFailureCause(t *testing.T) {
 						// indefinitely; an HTTP status is not a permanent refusal.
 						cancel()
 					})
-					var out bytes.Buffer
-					err = runPreparedProfile(ctx, root, p, []byte("fixture"), nil, nil, "storage-cause", "", "", server.URL, secret, &out, report)
-					if exitCode(err) != 69 {
-						t.Fatalf("exit=%d err=%v", exitCode(err), err)
+					receipt, err := Run(ctx, Options{
+						Root: root, Profile: p, Recipe: []byte("fixture"), Key: "storage-cause", Address: server.URL, Token: secret,
+					}, report)
+					if code := refusalCode(err); code != 69 {
+						t.Fatalf("exit=%d err=%v", code, err)
 					}
 					transient := failure != "401" && (failure != "timeout" || operation == "upload")
 					if transient && reports == 0 || !transient && reports != 0 {
@@ -173,13 +207,12 @@ func TestProfileStorageFailureCause(t *testing.T) {
 							t.Errorf("unsafe diagnostic: %v", err)
 						}
 					}
-					var receipt profileReceipt
-					if e := json.Unmarshal(out.Bytes(), &receipt); e != nil {
-						t.Fatal(e)
+					if receipt == nil || receipt.Key == "" {
+						t.Fatal("submission returned no receipt")
 					}
 					saved := filepath.Join(root, ".mycelium", "receipts", authoring.Digest([]string{p.Project, "storage-cause"}), "receipt.json")
-					var retained profileReceipt
-					if e := readProfileJSON(saved, &retained); e != nil || retained.Key != receipt.Key || retained.Status != "intent" || len(retained.Uploads) == 0 {
+					var retained Receipt
+					if e := ReadJSON(saved, &retained); e != nil || retained.Key != receipt.Key || retained.Status != "intent" || len(retained.Uploads) == 0 {
 						t.Fatalf("intent not retained: %v", e)
 					}
 					if failure != "refused" && !reached.Load() {
@@ -194,7 +227,7 @@ func TestProfileStorageFailureCause(t *testing.T) {
 func TestProfileStorageNamesAuthoredInput(t *testing.T) {
 	for _, adapter := range []bool{false, true} {
 		t.Run(map[bool]string{false: "profile", true: "entry"}[adapter], func(t *testing.T) {
-			root := t.TempDir()
+			root := submissionFixtureRoot(t)
 			if err := os.Mkdir(filepath.Join(root, "source"), 0700); err != nil {
 				t.Fatal(err)
 			}
@@ -202,7 +235,7 @@ func TestProfileStorageNamesAuthoredInput(t *testing.T) {
 			if err := os.WriteFile(input, []byte("fixture"), 0600); err != nil {
 				t.Fatal(err)
 			}
-			a, err := authoring.DecodeAdapter([]byte(cpuAdapterYAML("source")))
+			a, err := authoring.DecodeAdapter([]byte(storageAdapterYAML()))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -246,9 +279,11 @@ func TestProfileStorageNamesAuthoredInput(t *testing.T) {
 			}))
 			defer server.Close()
 			for attempt := 0; attempt < 2; attempt++ {
-				var out bytes.Buffer
-				err = runPreparedProfile(context.Background(), root, p, []byte("fixture"), nil, itemInputs, "named-input", "", "", server.URL, "fixture-token", &out, io.Discard)
-				if exitCode(err) != 69 || !strings.Contains(err.Error(), `operation=upload input="dataset.json" HTTP 403`) || strings.Contains(err.Error(), input) {
+				_, err = Run(t.Context(), Options{
+					Root: root, Profile: p, Recipe: []byte("fixture"), Inputs: itemInputs,
+					Key: "named-input", Address: server.URL, Token: "fixture-token",
+				}, io.Discard)
+				if refusalCode(err) != 69 || !strings.Contains(err.Error(), `operation=upload input="dataset.json" HTTP 403`) || strings.Contains(err.Error(), input) {
 					t.Fatalf("invocation %d: wrong diagnostic: %v", attempt+1, err)
 				}
 			}

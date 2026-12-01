@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"os"
 	"path/filepath"
@@ -109,7 +110,10 @@ func (a CLI) FollowRunJob(ctx context.Context, c myce.Client, j *myce.Job, proje
 			}
 			lastStatus = line
 		}
-		return DrainLogs(observerCtx, c, j.ID, &after, a.Out, false)
+		return c.DrainJobLogs(observerCtx, j.ID, &after, func(chunk myce.Log) error {
+			_, err := io.WriteString(a.Out, chunk.Text)
+			return err
+		})
 	})
 	if ctx.Err() != nil || observerCtx.Err() != nil {
 		return DetachRunJob(id, project, key)
