@@ -19,7 +19,7 @@ func TestTmpSocketRoom(t *testing.T) {
 	bind := `import os, socket
 out = os.path.join(os.environ["NATIVE_TEST_DIR"], "socket.out")
 try:
-    socket.socket(socket.AF_UNIX).bind(os.path.join(os.environ["TMPDIR"], "u" * 36))
+    socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM).bind(os.path.join(os.environ["TMPDIR"], "u" * 36))
     open(out, "w").write("bound")
 except OSError as e:
     open(out, "w").write(os.environ["TMPDIR"] + ": " + repr(e))`
@@ -28,8 +28,8 @@ except OSError as e:
 			// Keep the fixture's spool as short as a default install's.
 			t.Setenv("TMPDIR", "/tmp")
 			s := nativeSpec(t)
-			// Sandboxes deny Unix stream sockets (MY-23); servers like this
-			// run as plain native jobs, unsandboxed by default (MY-25).
+			// Datagram sockets have the same pathname limit as streams and stay
+			// available on hosts where the runtime guard denies Unix streams.
 			s.Isolation = ""
 			s.Run.Command = []string{python, "-c", bind}
 			if !group {
