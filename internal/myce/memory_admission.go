@@ -216,6 +216,26 @@ func (q *Queue) observeMemoryAdmission(j *Job, m *Machine) {
 	c.decisions[j.ID] = memoryAdmissionDecision{snapshot: s, machine: &copy, generation: q.memoryLedgerGeneration}
 }
 
+// A reservation awaiting exact release can keep its bound job out of the
+// ordinary release candidates. Capture its RAM comparison during upkeep too.
+func (q *Queue) observeReservedMemoryAdmissions() {
+	var scan *placementScan
+	for _, r := range q.s.Reservations {
+		j := q.s.Jobs[r.Job]
+		if !r.active() || r.ExpiredAt != nil || j == nil || j.State != "queued" {
+			continue
+		}
+		if scan == nil {
+			scan = q.placementScan()
+		}
+		for _, m := range scan.machines {
+			if r.Target.matchesTarget(m) && q.jobAllowsMachine(j, m.ID) {
+				q.plannerCandidate(j, m, scan)
+			}
+		}
+	}
+}
+
 func (q *Queue) retainMemoryAdmissions() {
 	for id, d := range q.memoryAdmissionCapture.decisions {
 		j := q.s.Jobs[id]

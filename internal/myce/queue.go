@@ -1859,6 +1859,9 @@ func (q *Queue) maintainPass(plan bool, checkinTiming *queueUpdateTiming) {
 		})
 	}
 	q.settleMaintenance()
+	if checkinTiming == nil {
+		q.observeReservedMemoryAdmissions()
+	}
 }
 
 func (q *Queue) Tick() error { return q.TickContext(context.Background()) }
