@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mycelium/internal/filestore"
+	"mycelium/internal/jobfiles"
 	"os"
 	"path/filepath"
 	"sort"
@@ -521,74 +523,12 @@ func (c *ModelCache) Prepare(ctx context.Context, m Model) (string, error) {
 		now := c.Clock.Now()
 		return dest, os.Chtimes(dest, now, now)
 	}
-	in, e := os.Open(source)
-	if e != nil {
-		r.State = "paused"
-		r.Error = e.Error()
-		c.progress.Store(key, r)
-		return "", e
-	}
-	defer in.Close()
-	out, e := os.OpenFile(temp, os.O_CREATE|os.O_RDWR, 0600)
-	if e != nil {
-		r.State = "failed"
-		r.Error = e.Error()
-		c.progress.Store(key, r)
-		return "", e
-	}
-	h := sha256.New()
-	// Rehash durable prefix after restart; only a full final hash permits publication.
-	_, e = io.CopyN(h, contextReader{ctx, out}, offset)
-	if e == nil {
-		_, e = in.Seek(offset, io.SeekStart)
-	}
-	buf := make([]byte, 1024*1024)
-	n := offset
-	oversize := false
-	for e == nil {
-		if c.beforeChunk != nil {
-			c.beforeChunk(ctx)
-		}
-		if e = ctx.Err(); e != nil {
-			break
-		}
-		count, readErr := in.Read(buf[:min(int64(len(buf)), m.SizeBytes-n+1)])
-		if count > 0 {
-			if n+int64(count) > m.SizeBytes {
-				oversize = true
-				e = errors.New("NAS model exceeds declared size")
-				break
-			}
-			written, writeErr := io.MultiWriter(out, h).Write(buf[:count])
-			n += int64(written)
-			copied += int64(written)
-			r.Bytes = n
-			c.progress.Store(key, r)
-			if writeErr != nil {
-				e = writeErr
-				break
-			}
-		}
-		if readErr != nil {
-			e = readErr
-			break
-		}
-	}
-	if e == io.EOF {
-		e = nil
-	}
-	mismatch := e == nil && (n != m.SizeBytes || hex.EncodeToString(h.Sum(nil)) != strings.ToLower(m.SHA256))
-	if mismatch {
-		e = errors.New("NAS model size or SHA-256 mismatch")
-	}
-	e = errors.Join(e, out.Sync(), out.Close())
-	if e != nil {
-		r.State = "paused"
-		r.Error = e.Error()
-		if mismatch || oversize {
-			r.State = "failed"
+	ref := jobfiles.Ref{SHA256: strings.ToLower(m.SHA256), SizeBytes: m.SizeBytes}
+	if e = c.copyModelRef(ctx, source, temp, ref, &r, &copied, key); e != nil {
+		r.State, r.Error = "paused", e.Error()
+		if errors.Is(e, filestore.ErrIntegrity) {
+			r.State, r.Bytes = "failed", 0
 			e = errors.Join(e, c.discard(temp))
-			r.Bytes = 0
 		}
 		c.progress.Store(key, r)
 		return "", e

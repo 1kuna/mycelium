@@ -17,6 +17,7 @@ type InputOptions struct {
 	ResumeUnidentified bool
 	Admit              func(int64) error
 	Clone              func(*os.File, string) bool
+	Buffer             []byte
 }
 
 // CopyInput imports a confined regular source into worker-local custody. The
@@ -118,7 +119,7 @@ func CopyInput(ctx context.Context, source *os.File, dest string, expected *Ref,
 	if h.Write != nil {
 		dst = h.Write(dst)
 	}
-	ref, err := filestore.ResumeCopy(ctx, dst, src, size, io.NewSectionReader(f, 0, offset), offset)
+	ref, err := filestore.ResumeCopy(ctx, dst, src, size, io.NewSectionReader(f, 0, offset), offset, input.Buffer)
 	finish(err)
 	finish = h.stage("sync")
 	sync := f.Sync

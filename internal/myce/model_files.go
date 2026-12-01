@@ -14,6 +14,10 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
+
+	"mycelium/internal/filestore"
+	"mycelium/internal/jobfiles"
 )
 
 // ModelFilesIdentity hashes a JSON array of [path,size,lowercase SHA-256]
@@ -223,7 +227,11 @@ func (c *ModelCache) copyModelFiles(ctx context.Context, source, temp string, m 
 		if e = os.MkdirAll(filepath.Dir(dst), 0700); e != nil {
 			return e
 		}
-		if e = c.copyBundleFile(ctx, src, dst, f, r, copied, cacheKey(m)); e != nil {
+		ref := jobfiles.Ref{SHA256: strings.ToLower(f.SHA256), SizeBytes: f.SizeBytes}
+		if e = c.copyModelRef(ctx, src, dst, ref, r, copied, cacheKey(m)); e != nil {
+			if errors.Is(e, filestore.ErrIntegrity) {
+				e = errors.Join(errInvalidBundleCopy, e)
+			}
 			return e
 		}
 	}
@@ -263,69 +271,52 @@ func syncModelDirectoryContext(ctx context.Context, root string) error {
 	})
 }
 
-func (c *ModelCache) copyBundleFile(ctx context.Context, src, dst string, f ModelFile, r *CopyReport, copied *int64, key string) error {
-	in, e := os.Open(src)
-	if e != nil {
-		return e
+func (c *ModelCache) copyModelRef(ctx context.Context, src, dst string, ref jobfiles.Ref, report *CopyReport, copied *int64, key string) error {
+	in, err := os.OpenFile(src, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return err
 	}
-	defer in.Close()
-	out, e := os.OpenFile(dst, os.O_CREATE|os.O_RDWR, 0600)
-	if e != nil {
-		return e
+	hooks := jobfiles.DownloadHooks{
+		Read: func(r io.Reader) io.Reader {
+			return modelCopyReader{ctx: ctx, Reader: r, beforeRead: c.beforeChunk}
+		},
+		Write: func(w io.Writer) io.Writer {
+			return modelCopyWriter{Writer: w, wrote: func(n int) {
+				*copied += int64(n)
+				report.Bytes += int64(n)
+				c.progress.Store(key, *report)
+			}}
+		},
 	}
-	defer out.Close()
-	st, e := out.Stat()
-	if e != nil {
-		return e
+	_, err = jobfiles.CopyInput(ctx, in, dst, &ref, jobfiles.InputOptions{Hooks: hooks, Buffer: make([]byte, 1<<20)})
+	return errors.Join(err, in.Close())
+}
+
+type modelCopyReader struct {
+	io.Reader
+	ctx        context.Context
+	beforeRead func(context.Context)
+}
+
+func (r modelCopyReader) Read(p []byte) (int, error) {
+	if r.beforeRead != nil {
+		r.beforeRead(r.ctx)
 	}
-	offset := st.Size()
-	if offset > f.SizeBytes {
-		return fmt.Errorf("%w: bundle partial exceeds declared size", errInvalidBundleCopy)
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
 	}
-	h := sha256.New()
-	if _, e = io.CopyN(h, contextReader{ctx, out}, offset); e != nil {
-		return e
-	}
-	if _, e = in.Seek(offset, io.SeekStart); e != nil {
-		return e
-	}
-	buf := make([]byte, 1024*1024)
-	n := offset
-	for {
-		if c.beforeChunk != nil {
-			c.beforeChunk(ctx)
-		}
-		if e = ctx.Err(); e != nil {
-			break
-		}
-		count, readErr := in.Read(buf[:min(int64(len(buf)), f.SizeBytes-n+1)])
-		if n+int64(count) > f.SizeBytes {
-			e = fmt.Errorf("%w: NAS bundle file exceeds declared size", errInvalidBundleCopy)
-			break
-		}
-		if count > 0 {
-			written, err := io.MultiWriter(out, h).Write(buf[:count])
-			n += int64(written)
-			*copied += int64(written)
-			r.Bytes += int64(written)
-			c.progress.Store(key, *r)
-			if err != nil {
-				e = err
-				break
-			}
-		}
-		if readErr == io.EOF {
-			break
-		}
-		if readErr != nil {
-			e = readErr
-			break
-		}
-	}
-	if e == nil && (n != f.SizeBytes || hex.EncodeToString(h.Sum(nil)) != strings.ToLower(f.SHA256)) {
-		e = fmt.Errorf("%w: NAS bundle file SHA-256 mismatch", errInvalidBundleCopy)
-	}
-	return errors.Join(e, out.Sync(), out.Close())
+	return r.Reader.Read(p)
+}
+
+type modelCopyWriter struct {
+	io.Writer
+	wrote func(int)
+}
+
+func (w modelCopyWriter) Write(p []byte) (int, error) {
+	n, err := w.Writer.Write(p)
+	w.wrote(n)
+	return n, err
 }
 
 // Cross-filesystem eviction retains a verified recovery directory before mv

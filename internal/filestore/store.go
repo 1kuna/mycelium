@@ -72,7 +72,7 @@ func Copy(ctx context.Context, dst io.Writer, src io.Reader, size int64) (Ref, e
 
 // ResumeCopy verifies the retained prefix together with the new bytes. The
 // caller positions src and dst at offset and supplies a reader at prefix zero.
-func ResumeCopy(ctx context.Context, dst io.Writer, src io.Reader, size int64, prefix io.Reader, offset int64) (Ref, error) {
+func ResumeCopy(ctx context.Context, dst io.Writer, src io.Reader, size int64, prefix io.Reader, offset int64, buffers ...[]byte) (Ref, error) {
 	if offset < 0 || offset > size || offset > 0 && prefix == nil {
 		return Ref{}, ErrIntegrity
 	}
@@ -84,7 +84,11 @@ func ResumeCopy(ctx context.Context, dst io.Writer, src io.Reader, size int64, p
 	}
 	remaining := size - offset
 	reader := cancelReader{ctx, src}
-	n, err := io.Copy(io.MultiWriter(dst, h), io.LimitReader(reader, remaining))
+	var buf []byte
+	if len(buffers) != 0 && len(buffers[0]) != 0 {
+		buf = buffers[0]
+	}
+	n, err := io.CopyBuffer(io.MultiWriter(dst, h), io.LimitReader(reader, remaining), buf)
 	if err != nil {
 		return Ref{}, err
 	}
