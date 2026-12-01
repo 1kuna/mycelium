@@ -41,6 +41,11 @@ the separate qualification described there.
 - **GPU drivers already working:** for Nvidia, `nvidia-smi` lists the card. For
   Intel GPUs on Linux, the Level Zero/oneAPI runtime is installed. Apple GPUs
   need nothing. CPU-only machines are fine.
+- **Native Python builds on Linux:** provide a C compiler for jobs that build
+  C extensions at runtime. For jobs that use the distro Python, install the
+  matching development headers (on Ubuntu and Debian, `python3-dev` for the
+  distro's default `python3`). Mycelium's uv and requirements environments
+  supply their own Python headers.
 - **Hub only:** Git and Go 1.25.6 or newer (`go version`) to build `myce`.
 
 ### 2. Install the hub

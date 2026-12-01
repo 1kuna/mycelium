@@ -66,6 +66,10 @@ A job runs on every machine its `needs`, environment and targets allow.
   (`cuda:0`, `xpu:0`, `mps` or `cpu`).
 - **Environment:** lock for linux x86_64, linux aarch64 and darwin arm64 in
   `uv.lock` or `pixi.lock`. Use relative paths and portable tools.
+  For Python jobs that build native extensions at runtime, declare the
+  `uv.lock` or pinned `requirements.txt` as the job environment and run
+  `python` from its PATH. Mycelium prepares CPython with `Python.h`. A venv
+  built from the worker's system Python depends on the host's headers.
 
 For an inline command, put Mycelium flags before `--` and command arguments
 after it. `myce run --detach -- COMMAND` prints the job ID for `myce wait`.
