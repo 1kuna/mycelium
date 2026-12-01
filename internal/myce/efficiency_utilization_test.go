@@ -11,8 +11,7 @@ import (
 )
 
 // A two-card host with one attempt on card 0 and RAM-refused compatible
-// demand: card 1 is idle while work waits, the refusal is a memory wait, and
-// the job fits once the holder is charged at its measured peak (#2183).
+// demand: card 1 is idle while work waits with a memory refusal.
 func TestUtilizationCountsIdleCardBesideBusyOne(t *testing.T) {
 	q, clock := fixture(t)
 	q.evidenceMaintenance.capacity = idleTestCapacity
@@ -31,8 +30,7 @@ func TestUtilizationCountsIdleCardBesideBusyOne(t *testing.T) {
 	}
 	demandSpec := spec("experiment")
 	demandSpec.Name = "demand"
-	// Require a fixed floor so first-run sizing cannot shrink the demand
-	// to fit before the measured-fit counterfactual is evaluated.
+	// A fixed floor keeps first-run sizing from reducing the demand.
 	demandSpec.Needs.MemoryGB, demandSpec.Needs.MinHostMemoryGB = 4, 16
 	demand := submit(t, q, demandSpec)
 	// The holder has measurably used 3 GiB at its peak; the ledger still
@@ -81,7 +79,7 @@ func TestUtilizationCountsIdleCardBesideBusyOne(t *testing.T) {
 	if idle == nil || busy == nil {
 		t.Fatalf("cards=%+v", r.Cards)
 	}
-	if idle.IdleWouldFit[fitHolderGrowth] != half || idle.IdleByReason["memory"] != half ||
+	if idle.IdleByReason["memory"] != half ||
 		idle.Hours[cardIdleWorkWaiting] != half || idle.Current != cardIdleWorkWaiting {
 		t.Fatalf("idle card=%+v", idle)
 	}
@@ -95,60 +93,11 @@ func TestUtilizationCountsIdleCardBesideBusyOne(t *testing.T) {
 		math.Abs(idle.Hours[cardUnknown]+half-168) > 1e-9 {
 		t.Fatalf("unknown=%v total=%v", idle.Hours[cardUnknown], r.UnknownCardHours)
 	}
-	var fit *WouldFitRow
-	for i := range r.WouldFit {
-		if r.WouldFit[i].Blocker == fitHolderGrowth {
-			fit = &r.WouldFit[i]
-		}
-	}
-	if fit == nil || fit.Episodes != 1 || fit.JobHours != half {
-		t.Fatalf("would-fit=%+v", r.WouldFit)
-	}
 	status := readStatusOptions(t, q, "?sections=idle")
 	if !reflect.DeepEqual(status.Idle.Slots, r) {
 		t.Fatalf("idle status and efficiency differ: %+v vs %+v", status.Idle.Slots, r)
 	}
 
-}
-
-// A demand that does not fit even with holders at their measured peaks is a
-// real limit: it is counted idle-while-waiting but never as would-fit.
-func TestUtilizationRealLimitIsNotWouldFit(t *testing.T) {
-	q, clock := fixture(t)
-	q.evidenceMaintenance.capacity = idleTestCapacity
-	setStatusTestCapacity(q)
-	m := m3Machine()
-	holderSpec := spec("experiment")
-	holderSpec.Needs.MemoryGB, holderSpec.Needs.HostMemoryGB = 4, 20
-	holderSpec.Needs.GPU = &GPUSelection{Devices: []string{"0"}}
-	submit(t, q, holderSpec)
-	holder := assignedJob(machineCheck(t, q, m))
-	if err := q.Started(result(holder, false)); err != nil {
-		t.Fatal(err)
-	}
-	demandSpec := spec("experiment")
-	demandSpec.Needs.MemoryGB, demandSpec.Needs.MinHostMemoryGB = 4, 30
-	submit(t, q, demandSpec)
-	m.HostAvailableMemoryGB = 13 // The holder really uses 19 GiB.
-	for range 2 {
-		machineCheck(t, q, m, holder)
-		if err := q.update(func() error {
-			q.hostMemorySamples[m.ID][jobKey(*q.s.Jobs[holder.ID])] = hostMemorySample{id: clock.Now().UnixNano(), at: clock.Now(), receivedAt: clock.Now(), gb: 19, footprintGB: 19, peakGB: 19, growthObserved: true, started: true}
-			q.refreshHostMemory()
-			return nil
-		}); err != nil {
-			t.Fatal(err)
-		}
-		if err := q.Tick(); err != nil {
-			t.Fatal(err)
-		}
-		clock.Advance(20 * time.Second)
-	}
-	report := readEfficiencyForIdle(t, q)
-	r := report.Utilization
-	if r == nil || len(r.WouldFit) != 0 || r.IdleCardHoursWhileWait == 0 {
-		t.Fatalf("real limit counted as would-fit: %+v", r)
-	}
 }
 
 func readEfficiencyForIdle(t *testing.T, q *Queue) EfficiencyReport {

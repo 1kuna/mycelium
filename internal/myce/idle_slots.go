@@ -23,7 +23,7 @@ type idleSeries struct {
 
 const (
 	slotSeries = "s"
-	fitSeries  = "f"
+	fitSeries  = "f" // Read retained counterfactual intervals from older queues.
 )
 
 type IdleSlotIdentity struct {
@@ -72,9 +72,9 @@ type idleSlotDemand struct {
 	unknown bool
 }
 
-func (q *Queue) observeSlot(m, target *Machine, demand []idleSlotDemand, fresh bool, until time.Time, fits map[idleSeries]idleObservation, scan *placementScan) (e idleObservation) {
+func (q *Queue) observeSlot(m, target *Machine, demand []idleSlotDemand, fresh bool, until time.Time, scan *placementScan) (e idleObservation) {
 	now := q.clock.Now()
-	e = idleObservation{HostIdleEvidence: HostIdleEvidence{Class: target.GPU}, validUntil: until, inventoryUntil: until}
+	e = idleObservation{slotEvidence: slotEvidence{Class: target.GPU}, validUntil: until, inventoryUntil: until}
 	switch {
 	case q.unreported[m.ID] || m.LastSeen.IsZero():
 		e.State, e.Reason = cardUnknown, idleMissingReport
@@ -125,20 +125,6 @@ func (q *Queue) observeSlot(m, target *Machine, demand []idleSlotDemand, fresh b
 			waiting = true
 			refusal, decisionUntil := q.observeSlotRefusal(j, route.target, scan)
 			cause := refusalCause(refusal.Predicate)
-			if cause == "memory" && refusal.Predicate != predicateWorkerMemoryContract && refusal.Predicate != predicateSlotPoolCustody || refusal.Predicate == predicateHostBackfill {
-				kind := ""
-				if refusal.Predicate == predicateHostBackfill {
-					kind = "host_backfill"
-				}
-				refusal.WouldFit = q.measuredFitBlocker(j, route.target, kind)
-				if blocker := refusal.WouldFit; blocker != "" {
-					key := idleSeries{fitSeries, j.ID}
-					old := fits[key]
-					if old.State == "" || strings.Count(blocker, "+") < strings.Count(old.State, "+") {
-						fits[key] = idleObservation{HostIdleEvidence: HostIdleEvidence{State: blocker}, validUntil: minNonzeroTime(e.inventoryUntil, decisionUntil)}
-					}
-				}
-			}
 			// Prefer the first typed refusal in stable job order. A missing reason
 			// on one job cannot hide a known refusal on another job on this slot.
 			if e.slot.Predicate == "" && refusal.Predicate != "" {
@@ -169,13 +155,6 @@ func (q *Queue) observeSlot(m, target *Machine, demand []idleSlotDemand, fresh b
 		e.State = cardIdleNoDemand
 	}
 	return e
-}
-
-func minNonzeroTime(a, b time.Time) time.Time {
-	if b.IsZero() || !a.IsZero() && a.Before(b) {
-		return a
-	}
-	return b
 }
 
 const (

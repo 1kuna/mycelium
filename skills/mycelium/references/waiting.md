@@ -89,6 +89,6 @@ pause or higher class. `myce reserve list` shows them.
 `myce efficiency` prints the fleet's idle GPU-hours with compatible work waiting,
 jobs with unjustified machine names, and measured non-production GPU busy share.
 Read `idle.slots` from `myce status --sections idle --json` for the intervals and
-waiting reasons of each accelerator and CPU pool.
+recorded placement refusals for each accelerator and CPU pool.
 In `myce efficiency --json`, read the three figures under `metrics`. Use the
 job's status for its wait reason and attempt history.

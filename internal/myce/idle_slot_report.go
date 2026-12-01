@@ -28,7 +28,7 @@ func (q *Queue) efficiencyStatus(ctx context.Context, report *EfficiencyReport, 
 
 func (q *Queue) slotReport(ctx context.Context, since, through time.Time, intervals bool) (*UtilizationReport, error) {
 	r := &UtilizationReport{Since: since, Through: through, Cards: []CardUtilization{},
-		Coverage: "elapsed hours per accelerator or CPU pool; unknown spans show the reason. Measured fit is a counterfactual."}
+		Coverage: "elapsed hours per accelerator or CPU pool; unknown spans show the reason."}
 	if !through.After(since) {
 		return r, nil
 	}

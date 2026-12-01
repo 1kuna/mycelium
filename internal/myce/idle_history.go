@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
-	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -91,8 +90,13 @@ type idleCapture struct {
 	revision uint64
 }
 
+type slotEvidence struct {
+	Class, State string
+	Reason       AdmissionPredicate
+}
+
 type idleObservation struct {
-	HostIdleEvidence
+	slotEvidence
 	validUntil     time.Time
 	inventoryUntil time.Time
 	slot           SlotRefusal
@@ -248,7 +252,7 @@ func (q *Queue) idleObservations(now time.Time) map[idleSeries]idleObservation {
 		}
 		for _, t := range targets {
 			if len(t.groupMembers) == 0 {
-				result[slotIdleSeries(t)] = q.observeSlot(m, t, bySlot[t], fresh, until, result, scan)
+				result[slotIdleSeries(t)] = q.observeSlot(m, t, bySlot[t], fresh, until, scan)
 			}
 		}
 	}
@@ -334,17 +338,15 @@ func (h *idleHistory) observe(revision uint64, at time.Time, next map[idleSeries
 				stop = minTime(stop, old.validUntil)
 			}
 			h.extend(series, h.at, stop, old)
-			if series.kind != fitSeries {
-				from := maxTime(h.at, stop)
-				if !displaced && !old.inventoryUntil.IsZero() && from.Before(old.inventoryUntil) {
-					cut := minTime(at, old.inventoryUntil)
-					h.extend(series, from, cut, unknownIdleObservation(series, old.Class, idleMissingReport))
-					from = cut
-				}
-				h.extend(series, from, at, unknownIdleObservation(series, old.Class, gap))
+			from := maxTime(h.at, stop)
+			if !displaced && !old.inventoryUntil.IsZero() && from.Before(old.inventoryUntil) {
+				cut := minTime(at, old.inventoryUntil)
+				h.extend(series, from, cut, unknownIdleObservation(old.Class, idleMissingReport))
+				from = cut
 			}
+			h.extend(series, from, at, unknownIdleObservation(old.Class, gap))
 		}
-		if _, present := next[series]; valid && !present || !valid && series.kind == fitSeries {
+		if _, present := next[series]; valid && !present {
 			h.closeSpan(series)
 			delete(h.open, series)
 			delete(h.dirty, series)
@@ -353,22 +355,14 @@ func (h *idleHistory) observe(revision uint64, at time.Time, next map[idleSeries
 	if !valid {
 		next = maps.Clone(h.previous)
 		for series, old := range next {
-			if series.kind == fitSeries {
-				delete(next, series)
-			} else {
-				next[series] = unknownIdleObservation(series, old.Class, idleDisplacedCapture)
-			}
+			next[series] = unknownIdleObservation(old.Class, idleDisplacedCapture)
 		}
 	}
 	h.previous, h.at, h.revision = next, maxTime(h.at, at), revision
 }
 
-func unknownIdleObservation(series idleSeries, class, reason string) idleObservation {
-	e := idleObservation{HostIdleEvidence: HostIdleEvidence{Class: class, State: idleUnknown}}
-	if series.kind == slotSeries {
-		e.Reason = AdmissionPredicate(reason)
-	}
-	return e
+func unknownIdleObservation(class, reason string) idleObservation {
+	return idleObservation{slotEvidence: slotEvidence{Class: class, State: cardUnknown, Reason: AdmissionPredicate(reason)}}
 }
 
 func (h *idleHistory) extend(series idleSeries, start, end time.Time, e idleObservation) {
@@ -376,17 +370,12 @@ func (h *idleHistory) extend(series idleSeries, start, end time.Time, e idleObse
 		return
 	}
 	old, ok := h.open[series]
-	if ok && old.end == start.UnixNano() && old.slot == e.slot && reflect.DeepEqual(old.evidence, e.HostIdleEvidence) {
+	if ok && old.end == start.UnixNano() && old.slot == e.slot && old.evidence == e.slotEvidence {
 		old.end = end.UnixNano()
 		h.open[series], h.dirty[series] = old, true
 		return
 	}
-	var value any
-	switch series.kind {
-	case slotSeries:
-		value = e.slot
-	}
-	data, err := json.Marshal(value)
+	data, err := json.Marshal(e.slot)
 	if err != nil {
 		return
 	}
@@ -394,14 +383,12 @@ func (h *idleHistory) extend(series idleSeries, start, end time.Time, e idleObse
 		h.closeSpan(series)
 	}
 	h.open[series], h.dirty[series] = idleStored{series: series, start: start.UnixNano(), end: end.UnixNano(),
-		evidence: e.HostIdleEvidence, slot: e.slot, data: data}, true
+		evidence: e.slotEvidence, slot: e.slot, data: data}, true
 }
 
 func (h *idleHistory) closeSpan(series idleSeries) {
 	old := h.open[series]
 	if h.dirty[series] && old.size() <= h.allow-min(h.allow, h.bytes) {
-		// The decoded evidence is only needed to extend the current interval.
-		old.evidence = HostIdleEvidence{Class: old.evidence.Class, State: old.evidence.State, Reason: old.evidence.Reason}
 		h.closed = append(h.closed, old)
 		h.bytes += old.size()
 	}

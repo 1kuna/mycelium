@@ -2,7 +2,6 @@ package myce
 
 import (
 	"fmt"
-	"strings"
 	"testing"
 	"time"
 )

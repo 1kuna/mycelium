@@ -14,8 +14,8 @@ func TestIdleStorageEvictsByMeasuredBytes(t *testing.T) {
 	at := clock.Now()
 	series := slotIdleSeries(&host)
 	class := host.GPU
-	h.observe(1, at, map[idleSeries]idleObservation{series: {HostIdleEvidence: HostIdleEvidence{Class: class, State: cardBusy}}}, true)
-	h.observe(2, at.Add(time.Second), map[idleSeries]idleObservation{series: {HostIdleEvidence: HostIdleEvidence{Class: class, State: cardIdleNoDemand}}}, true)
+	h.observe(1, at, map[idleSeries]idleObservation{series: {slotEvidence: slotEvidence{Class: class, State: cardBusy}}}, true)
+	h.observe(2, at.Add(time.Second), map[idleSeries]idleObservation{series: {slotEvidence: slotEvidence{Class: class, State: cardIdleNoDemand}}}, true)
 	first := h.open[series]
 	h.observe(3, at.Add(2*time.Second), h.previous, true)
 	second := h.open[series]
