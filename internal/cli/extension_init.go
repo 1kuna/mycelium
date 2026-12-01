@@ -15,7 +15,6 @@ func extensionInit(args []string) error {
 	name := f.String("name", "example", "extension name")
 	version := f.String("version", "1", "immutable version")
 	platform := f.String("gpu", "fake", "target backend (fake for laptop CPU smoke)")
-	targetOS := f.String("os", runtime.GOOS, "target OS")
 	arch := f.String("arch", runtime.GOARCH, "target architecture")
 	command := f.String("command", `["{env.app.python}","{extension}/app.py","input.json","result.json"]`, "existing app argv as JSON array")
 	check := f.String("check", "[]", "check argv as JSON array; empty uses main smoke run")
@@ -38,7 +37,7 @@ func extensionInit(args []string) error {
 	}
 	folder := f.Arg(0)
 	if err := myce.WriteExtensionSkeleton(folder, myce.ExtensionSkeleton{
-		Name: *name, Version: *version, Target: myce.ExecutionTarget{OS: *targetOS, Arch: *arch, Platform: *platform},
+		Name: *name, Version: *version, Target: myce.ExecutionTarget{OS: runtime.GOOS, Arch: *arch, Platform: *platform},
 		Command: argv, Check: checkArgv, Outputs: outputNames,
 	}); err != nil {
 		return err

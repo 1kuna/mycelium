@@ -14,7 +14,7 @@ back verified output files. It creates no work of its own: you keep it full
 Use the installed `myce` CLI or Python `Client.from_installed()`. If `myce` is
 missing, start with [setup](setup-project.md#find-the-installed-cli).
 `myce COMMAND --help` lists each command's options. `myce dev -- COMMAND`
-runs the real queue and worker on a laptop with fake GPUs.
+runs the real queue and worker on a laptop with one fake GPU per worker.
 
 ## 1. Submit
 
@@ -36,7 +36,8 @@ myce run --entry report --out accepted
   `.mycelium/receipts/` and your output folder; other untracked files refuse
   the run.
 - Convert existing profiles with `myce adapter convert`. Use
-  `myce extension check` to prepare and qualify an extension on a worker.
+  `myce extension init FOLDER` to scaffold an extension for the local OS.
+  Run `myce extension check` on the target worker to qualify it.
 - Jobs write results as relative files in their directory and declare them
   as outputs. `--out DIR` waits, downloads each one and checks its size and
   SHA-256.

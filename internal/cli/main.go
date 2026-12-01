@@ -237,6 +237,7 @@ func runtimeCommand(args []string, probe myce.MachineProbe, joiningDiscovery myc
 	node := myce.NodeRuntime{
 		Queue:  myce.QueueServiceConfig{Probe: probe},
 		Worker: myce.WorkerStartup{Probe: probe, Discovery: joiningDiscovery},
+		Dev:    myce.DevConfig{Devices: 1},
 	}
 	queue, worker, dev := &node.Queue, &node.Worker, &node.Dev
 	w, m := &worker.Worker, &worker.Worker.Machine
@@ -276,7 +277,6 @@ func runtimeCommand(args []string, probe myce.MachineProbe, joiningDiscovery myc
 	f.DurationVar(&node.ModelWait, "model-wait", 0, "override maximum model wait")
 	f.IntVar(&m.MaxJobs, "max-jobs", 0, "optional maximum simultaneous jobs/calls per physical host (0 means unlimited)")
 	f.IntVar(&dev.Workers, "workers", 2, "fake workers in dev mode")
-	f.IntVar(&dev.Devices, "fake-gpus", 1, "GPU components per fake machine in dev mode (use --workers 1)")
 	f.Float64Var(&dev.MemoryGB, "fake-memory-gb", 0, "simulated memory per fake worker in GiB")
 	if args[0] == "dev" {
 		f.BoolVar(&dev.FakeUnifiedMemory, "fake-unified-memory", false, "simulate unified GPU memory with one fake worker")
