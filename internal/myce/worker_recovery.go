@@ -218,10 +218,22 @@ func (s *workerStore) readOperatorStop() error {
 
 // Existing spools always include these fields, even when their values are zero.
 func decodeWorkerState(data []byte, state *workerState) error {
+	// The spool envelope guards local custody. The embedded job is a saved
+	// wire snapshot and can carry fields from the adjacent release.
+	var persisted struct {
+		*workerState
+		Job json.RawMessage `json:"job"`
+	}
+	persisted.workerState = state
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(state); err != nil {
+	if err := decoder.Decode(&persisted); err != nil {
 		return err
+	}
+	if len(persisted.Job) != 0 {
+		if err := json.Unmarshal(persisted.Job, &state.Job); err != nil {
+			return err
+		}
 	}
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal(data, &fields); err != nil {
