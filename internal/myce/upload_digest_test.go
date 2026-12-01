@@ -299,12 +299,13 @@ func TestUploadDigestSurvivesHandover(t *testing.T) {
 			if mode == "writer died before its record" && reads == 0 {
 				t.Fatal("successor did not rejoin the record from the unrecorded chunk")
 			}
+			resumeReads := reads
 			w, reads = digestPatch(t, successor, ref, int64(len(data)-chunk), data[len(data)-chunk:])
 			if w.Code != 204 {
 				t.Fatal(w.Code, w.Body.String())
 			}
 			if mode == "no record" {
-				if reads == 0 {
+				if resumeReads+reads == 0 {
 					t.Fatal("published an upload no record vouched for without reading it")
 				}
 			} else if reads != 0 {

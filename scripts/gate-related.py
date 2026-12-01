@@ -352,6 +352,13 @@ def select(base):
                 'TestProjectDoctorReviewDiagnosticSecret'))
             packages.setdefault(cli_directory, set()).add('TestScenarioWorker')
             continue
+        if path.parent == pathlib.Path('internal/jobfiles') or name in (
+                'internal/myce/jobfiles_adapter.go', 'internal/myce/jobfiles_worker.go'):
+            tests = pathlib.Path('internal/myce/jobfiles_shadow_test.go').read_text()
+            packages.setdefault(pathlib.Path('internal/myce'), set()).update(
+                re.findall(r'^func (TestScenarioJobFiles\w+)\(', tests, re.M))
+            packages.setdefault(pathlib.Path('cmd/myce'), set()).add('TestScenarioWorker')
+            continue
         if path.parent == pathlib.Path('internal/scenario'):
             packages.setdefault(pathlib.Path('internal/myce'), set()).add('TestScenario')
             if path.name in ('client.go', 'wire.go'):
