@@ -56,6 +56,8 @@ myce run --entry report --out accepted
 - Leave sizes out. Mycelium learns memory and cores from each job's own
   runs. On measured-memory routes a first run starts at its minimum.
   A retained RAM peak sets a floor for later attempts on the same platform.
+  On unified CUDA, comparable completed work also sets a floor for new
+  production jobs.
   macOS jobs sized at the floor and unified CUDA jobs without a comparable
   measurement may wait for exclusive use of the memory pool. Declare a
   minimum only when it is a hard requirement.
@@ -164,6 +166,8 @@ the next action when the queue has one. Read it once and follow the action.
 
 - Keep the job and its key through every wait. A new submission only
   duplicates the work.
+- Production stays queued while eligible hosts are disabled. Explicit start
+  and give-up deadlines still apply.
 - After a command failure the placement planner prefers another compatible
   host during cooldown. If a worker-local interruption temporarily blocks a
   route, the wait can include its retry time.

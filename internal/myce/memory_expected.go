@@ -47,6 +47,32 @@ func (e *memoryEvidence) observeExpected(key memoryEvidenceKey, peak float64) {
 	e.observeExpectedInput(key, peak, "", 0)
 }
 
+func (e *memoryEvidence) observeCompletedRAM(key memoryEvidenceKey, peak float64) {
+	if !validRate(peak) {
+		return
+	}
+	key = key.v2()
+	exact, familyKey := e.exact[key], key.familyKey()
+	family := e.family[familyKey]
+	exact.CompletedRAMPeaks = appendMemoryValue(exact.CompletedRAMPeaks, peak, memoryPeakWindow)
+	family.CompletedRAMPeaks = appendMemoryValue(family.CompletedRAMPeaks, peak, memoryPeakWindow)
+	e.exact[key], e.family[familyKey] = exact, family
+	e.write(memoryEvidenceRowKey{kind: "exact", key: key}, exact)
+	e.write(memoryEvidenceRowKey{kind: "family", key: familyKey}, family)
+}
+
+func (e *memoryEvidence) completedRAMFloor(key memoryEvidenceKey) float64 {
+	key = key.v2()
+	exact, family := e.exact[key], e.family[key.familyKey()]
+	var floor float64
+	for _, peaks := range [][]float64{exact.Peaks, family.Peaks, exact.CompletedRAMPeaks, family.CompletedRAMPeaks} {
+		if len(peaks) > 0 {
+			floor = max(floor, slices.Max(peaks))
+		}
+	}
+	return floor
+}
+
 func (e *memoryEvidence) observeExpectedInput(key memoryEvidenceKey, peak float64, input string, seconds float64) {
 	key = key.v2()
 	exact := e.exact[key]
@@ -436,6 +462,9 @@ func (q *Queue) recordPoolEvidence(j *Job, r Result) bool {
 	}
 	if !r.ReleaseOnly && r.Success && !r.Interrupted && !r.Forced && p != nil && !p.constrained() &&
 		!p.PressureUnavailable && p.Learned != nil {
+		if unifiedCUDAProduction(j, m) {
+			q.stagedMemoryEvidence().observeCompletedRAM(key, memoryPools(j).RAM.PeakGB)
+		}
 		if peak := p.Learned.RAM.acceptedGB(); pools.RAM.Learned && peak != nil {
 			q.stagedMemoryEvidence().observeExpected(key, *peak)
 		}

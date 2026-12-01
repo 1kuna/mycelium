@@ -89,6 +89,9 @@ furthest below its weighted share of recent use. A project alone can use the
 whole compatible pool. On a unified-memory GPU, a work family runs one attempt
 at a time once measured overlap lowers its throughput; measured single-card
 work on discrete cards can share a card ([execution](../skills/mycelium/references/execution.md)).
+New production offers on unified CUDA reserve at least the observed peak of
+comparable completed work. A partial measurement can raise the reservation
+without qualifying the work for concurrent use of the card.
 
 ## Usage and efficiency
 

@@ -172,20 +172,21 @@ func (q *Queue) launchCapacityPending(j *Job) bool {
 }
 
 // A qualified route with occupied resources is capacity waiting even before its
-// first offer. Missing/incompatible/disabled hosts retain their existing startup
-// diagnosis. This uses the existing fit checks with only resources released.
+// first offer. Missing or incompatible hosts retain their startup diagnosis.
+// This uses the existing fit checks with only resources released.
 func (q *Queue) queuedCapacityStatus(j *Job, scans ...*placementScan) (waiting, ready bool) {
 	if !dependencyReady(j) || cancelled(j) {
 		return false, false
 	}
 	scan := q.placementScan(scans...)
 	for _, m := range scan.machines {
-		drained := q.s.HostMaintenance[hostID(m)].Mode == "drained"
-		if !q.jobAllowsMachine(j, m.ID) || q.s.HostMaintenance[hostID(m)].Mode == "disabled" || !drained && (m.Gone || m.Leaving) {
+		mode := q.s.HostMaintenance[hostID(m)].Mode
+		maintenance := mode == "drained" || mode == "disabled" && j.Spec.Priority == "production"
+		if !q.jobAllowsMachine(j, m.ID) || !maintenance && (mode == "disabled" || m.Gone || m.Leaving) {
 			continue
 		}
 		room := *m
-		if drained {
+		if maintenance {
 			// Maintenance may restart the worker; its absence is part of the
 			// drain, not evidence that this qualified route stopped existing.
 			room.Gone, room.Leaving = false, false
@@ -195,7 +196,7 @@ func (q *Queue) queuedCapacityStatus(j *Job, scans ...*placementScan) (waiting, 
 			if !q.fitsResources(c, &room, room.TotalMemoryGB) {
 				continue
 			}
-			if drained || !hostFits(m, c.Spec.Needs.MemoryGB, c.Spec.Needs.HostMemoryGB) || !cpuFits(c, m) || !q.batchSlotFree(m, c) || m.FreeMemoryGB < c.Spec.Needs.MemoryGB || !q.poolCustodyAllows(c, m) || q.workerRAMGate(c, m) != nil {
+			if maintenance || !hostFits(m, c.Spec.Needs.MemoryGB, c.Spec.Needs.HostMemoryGB) || !cpuFits(c, m) || !q.batchSlotFree(m, c) || m.FreeMemoryGB < c.Spec.Needs.MemoryGB || !q.poolCustodyAllows(c, m) || q.workerRAMGate(c, m) != nil {
 				waiting = true
 			} else if pooledMemory(c) && !q.hostBackfillAllows(c, m, q.hostBackfillFences(scan)[hostID(m)]) {
 				waiting = true
