@@ -120,8 +120,14 @@ func TestMachineRecoveryDoesNotSpendQueuedAttempts(t *testing.T) {
 				}
 				// Recovery has not spent any of the remaining two-requeue budget.
 				for n := before.InfrastructureRetries; n <= 2; n++ {
-					a := assignedJob(r)
-					if a == nil || a.ID != waiting.ID || a.Attempt != before.Attempt+1+n-before.InfrastructureRetries {
+					var a *Job
+					for _, directive := range r.Attempts {
+						if directive.ID == waiting.ID && directive.Job != nil {
+							a = directive.Job
+							break
+						}
+					}
+					if a == nil || a.Attempt != before.Attempt+1+n-before.InfrastructureRetries {
 						t.Fatal("normal placement did not resume", a)
 					}
 					if err := q.Started(result(a, false)); err != nil {
