@@ -437,3 +437,28 @@ func TestEfficiencyRetiresPredictionAlerts(t *testing.T) {
 		t.Fatal("removed unrelated host evidence")
 	}
 }
+
+func TestEfficiencyDiagnosticsReadCommittedStateDuringWriter(t *testing.T) {
+	q, clock := fixture(t)
+	if err := q.update(func() error {
+		q.putJob("wait", &Job{ID: "wait", Spec: spec("experiment"), State: "queued", Queued: clock.Now()})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := q.update(func() error {
+		q.touchJob("wait").State = "paused"
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		d, err := q.prepareEfficiencyDiagnostics(ctx)
+		if err != nil {
+			return err
+		}
+		if _, ok := d.blockers["wait"]; !ok {
+			t.Fatal("diagnostics did not see the committed queued job")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}

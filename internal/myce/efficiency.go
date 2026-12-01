@@ -709,7 +709,18 @@ func (q *Queue) prepareEfficiencyDiagnostics(ctx context.Context) (*efficiencyDi
 	if q.simulation {
 		return nil, nil
 	}
-	v, _, err := q.captureObservationInputs("", nil, true, ctx)
+	at := q.clock.Now()
+	source := q
+	if index := q.publishedReads.Load(); index != nil && !q.unpublishedRecords() {
+		// The maintenance lane can assemble its diagnostic inputs while a
+		// queue writer owns a speculative journal or waits for storage.
+		var err error
+		source, err = index.capture.readQueue(ctx, "", at, nil)
+		if err != nil {
+			return nil, err
+		}
+	}
+	v, _, err := source.captureObservationInputs("", nil, true, ctx)
 	if err != nil {
 		return nil, err
 	}
