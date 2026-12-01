@@ -21,13 +21,13 @@ func TestPlannerCoalescesAndKeepsUnrelatedMachineCurrent(t *testing.T) {
 		}
 	}()
 	var builds atomic.Int32
-	q := startTestQueue(t, store, clock, nil, func(ctx context.Context, view *View[fact], _ time.Time) (planner.Snapshot, error) {
+	q := startTestQueue(t, store, clock, nil, func(ctx context.Context, view *View[fact], _ time.Time) (PlacementInputs, error) {
 		if builds.Add(1) == 2 {
 			close(building)
 			select {
 			case <-release:
 			case <-ctx.Done():
-				return planner.Snapshot{}, ctx.Err()
+				return PlacementInputs{}, ctx.Err()
 			}
 		}
 		input := planner.Snapshot{Machines: []planner.Machine{
@@ -41,7 +41,7 @@ func TestPlannerCoalescesAndKeepsUnrelatedMachineCurrent(t *testing.T) {
 				Variants: []planner.Variant{{ID: "native", Backend: "cpu", Cores: 1, RAM: planner.Size{Peak: 8}}},
 			})
 		}
-		return input, nil
+		return PlacementInputs{Snapshot: input}, nil
 	})
 	ctx := t.Context()
 	first, err := q.WaitForPlan(ctx, "worker-a", 0)

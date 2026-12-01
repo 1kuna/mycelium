@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"iter"
+	"maps"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -24,7 +26,9 @@ type Codec[T any] struct {
 	Clone       func(*T) *T
 	Encode      func(Key, *T, *T) ([]Statement, error)
 	Index       func(*T) JobIndex
-	Fingerprint func(*T) [32]byte // Enables the published-row check in tests.
+	Retain      func(Key, *T) bool                // Durable rows omitted from the live view.
+	Finish      func(*Tx[T], iter.Seq[Key]) error // Edits derived from the final group.
+	Fingerprint func(*T) [32]byte                 // Enables the published-row check in tests.
 }
 
 type Config[T any] struct {
@@ -66,7 +70,9 @@ func New[T any](config Config[T]) *Queue[T] {
 	}
 	initial := make(map[Key]*T, len(config.Initial))
 	for key, value := range config.Initial {
-		initial[key] = q.codec.Clone(value)
+		if value != nil && (q.codec.Retain == nil || q.codec.Retain(key, value)) {
+			initial[key] = q.codec.Clone(value)
+		}
 	}
 	view := emptyView[T]().next(initial, q.codec.Index, nil, false)
 	if q.codec.Fingerprint != nil {
@@ -204,6 +210,13 @@ func (q *Queue[T]) writeGroup(requests []request[T]) (result error) {
 		}
 	}
 
+	if len(group.rows) != 0 && q.codec.Finish != nil {
+		if err := q.apply(view, &group, now, func(tx *Tx[T]) error {
+			return q.codec.Finish(tx, maps.Keys(group.rows))
+		}); err != nil {
+			return fmt.Errorf("%w: %w", ErrCommit, err)
+		}
+	}
 	if err := q.verifyPublished(view); err != nil {
 		return err
 	}
@@ -212,8 +225,17 @@ func (q *Queue[T]) writeGroup(requests []request[T]) (result error) {
 		return fmt.Errorf("%w: %w", ErrCommit, err)
 	}
 	var next *View[T]
+	published := group.rows
+	if q.codec.Retain != nil {
+		published = maps.Clone(group.rows)
+		for key, value := range group.rows {
+			if value != nil && !q.codec.Retain(key, value) {
+				published[key] = nil
+			}
+		}
+	}
 	if len(group.rows) != 0 || len(group.planChanges) != 0 || group.planChangeAll {
-		next = view.next(group.rows, q.codec.Index, group.planChanges, group.planChangeAll)
+		next = view.next(published, q.codec.Index, group.planChanges, group.planChangeAll)
 	}
 	if len(writes) > 0 || len(accepted) > 0 {
 		if err := q.store.Commit(context.Background(), writes); err != nil {
@@ -224,8 +246,9 @@ func (q *Queue[T]) writeGroup(requests []request[T]) (result error) {
 		q.deadlines.set(timer)
 	}
 	if next != nil {
-		q.updateChecksums(group.rows)
+		q.updateChecksums(published)
 		q.view.Store(next)
+		close(view.changed)
 	}
 	if q.planner != nil && (len(group.planChanges) != 0 || group.planChangeAll || q.planner.expired(now)) {
 		signal(q.planner.wake)

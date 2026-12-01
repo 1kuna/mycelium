@@ -39,6 +39,7 @@ type keySet map[string]struct{}
 // View is one committed generation. Values borrowed from it are immutable.
 type View[T any] struct {
 	sequence      uint64
+	changed       chan struct{}
 	rows          map[Key]record[T]
 	waiting       keySet
 	machineJobs   map[string]keySet
@@ -50,6 +51,7 @@ type View[T any] struct {
 
 func emptyView[T any]() *View[T] {
 	return &View[T]{
+		changed:     make(chan struct{}),
 		rows:        make(map[Key]record[T]),
 		waiting:     make(keySet),
 		machineJobs: make(map[string]keySet),
@@ -60,6 +62,10 @@ func emptyView[T any]() *View[T] {
 }
 
 func (v *View[T]) Sequence() uint64 { return v.sequence }
+
+// Changed is closed when this generation is superseded. Capturing the view
+// and its channel together avoids missing a publication between the two.
+func (v *View[T]) Changed() <-chan struct{} { return v.changed }
 
 func (v *View[T]) Get(key Key) (*T, uint64) {
 	row := v.rows[key]
@@ -93,6 +99,7 @@ func (v *View[T]) PlanRevision(machine string) uint64 {
 func (v *View[T]) next(edits map[Key]*T, index func(*T) JobIndex, invalidated keySet, all bool) *View[T] {
 	next := *v
 	next.sequence++
+	next.changed = make(chan struct{})
 	if len(edits) > 0 {
 		next.rows = maps.Clone(v.rows)
 	}

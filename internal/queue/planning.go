@@ -12,18 +12,30 @@ import (
 
 var ErrPlannerUnavailable = errors.New("queue planner unavailable")
 
-type Project[T any] func(context.Context, *View[T], time.Time) (planner.Snapshot, error)
+type PlacementInputs struct {
+	Snapshot planner.Snapshot
+	Offers   any
+}
+
+type Project[T any] func(context.Context, *View[T], time.Time) (PlacementInputs, error)
 
 // Plan is derived from one immutable committed view. The caller rechecks
 // job revisions, session and capacity before applying any proposed start.
 type Plan struct {
 	Sequence uint64
 	Decision planner.Plan
+	Inputs   PlacementInputs
+	starts   map[string][]planner.Start
 	due      time.Time
 	expires  map[string]time.Time
 }
 
-func (p *Plan) validFor(machine string, now time.Time) bool {
+func (p *Plan) StartsFor(machine string) []planner.Start { return p.starts[machine] }
+
+func (p *Plan) CurrentFor(machine string, revision uint64, now time.Time) bool {
+	if p == nil || p.Sequence < revision {
+		return false
+	}
 	for _, key := range []string{"", machine} {
 		if at := p.expires[key]; !at.IsZero() && !at.After(now) {
 			return false
@@ -79,7 +91,7 @@ func (q *Queue[T]) WaitForPlan(ctx context.Context, machine string, minimum uint
 	for {
 		publication := q.planner.current.Load()
 		need := max(minimum, q.View().PlanRevision(machine))
-		if plan := publication.plan; plan != nil && plan.Sequence >= need && plan.validFor(machine, q.clock.Now()) {
+		if plan := publication.plan; plan.CurrentFor(machine, need, q.clock.Now()) {
 			return plan, nil
 		}
 		if publication.err != nil && publication.failed >= need {
@@ -114,8 +126,14 @@ func (p *planning[T]) run(ctx context.Context) {
 			}
 			continue
 		}
-		result := planner.Place(input, planClock{at})
-		plan := &Plan{Sequence: view.Sequence(), Decision: result, expires: make(map[string]time.Time)}
+		result := planner.Place(input.Snapshot, planClock{at})
+		plan := &Plan{
+			Sequence: view.Sequence(), Decision: result, Inputs: input,
+			expires: make(map[string]time.Time), starts: make(map[string][]planner.Start),
+		}
+		for _, start := range result.Starts {
+			plan.starts[start.Machine] = append(plan.starts[start.Machine], start)
+		}
 		for _, reason := range result.Waiting {
 			if reason.Until.After(at) {
 				plan.expires[reason.Machine] = earlier(plan.expires[reason.Machine], reason.Until)

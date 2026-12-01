@@ -2,7 +2,9 @@ package queue
 
 import (
 	"context"
+	"iter"
 	"maps"
+	"slices"
 	"time"
 )
 
@@ -28,6 +30,8 @@ type Tx[T any] struct {
 }
 
 func (tx *Tx[T]) Now() time.Time { return tx.now }
+
+func (tx *Tx[T]) Before(key Key) (*T, uint64) { return tx.view.Get(key) }
 
 func (tx *Tx[T]) Get(key Key) (*T, uint64) {
 	if value, ok := tx.rows[key]; ok {
@@ -58,7 +62,24 @@ func (tx *Tx[T]) Set(key Key, value *T) {
 func (tx *Tx[T]) Delete(key Key) { tx.rows[key] = nil }
 
 func (tx *Tx[T]) ReadLocal(key string) ([]byte, error) {
-	return tx.queue.store.Read(context.Background(), key)
+	return tx.queue.store.ReadRecord(context.Background(), key)
+}
+
+// MachineJobs includes assignments and unreleased copies in earlier requests
+// from the current group, as well as those in the committed index.
+func (tx *Tx[T]) MachineJobs(machine string) iter.Seq[string] {
+	ids := maps.Clone(tx.view.machineJobs[machine])
+	if ids == nil {
+		ids = make(keySet)
+	}
+	for _, rows := range []map[Key]*T{tx.group.rows, tx.rows} {
+		for key, row := range rows {
+			if key.Kind == Job {
+				setKey(ids, key.ID, row != nil && slices.Contains(tx.queue.codec.Index(row).Machines, machine))
+			}
+		}
+	}
+	return maps.Keys(ids)
 }
 
 func (tx *Tx[T]) InvalidatePlan(machine string) { tx.planChanges[machine] = struct{}{} }
