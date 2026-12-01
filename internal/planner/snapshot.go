@@ -97,6 +97,7 @@ type Job struct {
 	QueuedAt          time.Time
 	Continuation      bool
 	ReleasedTurn      bool // This job paid for the exact placement through preemption.
+	Warm              bool // A fitting route already holds the job's resources.
 	Deadline          time.Time
 	Front             int
 	Wait              Wait // PausedByYou, WaitingUpstream, NeedsYou or Preparing, from job state.

@@ -82,6 +82,7 @@ func Place(s Snapshot, clock Clock) Plan {
 				w.refusal = betterReason(w.refusal, reason)
 			}
 			if reason.Kind == "" {
+				w.job.Warm = w.job.Warm || j.Estimates[r.ID].Cached
 				open++
 				w.only = i
 				first = c
