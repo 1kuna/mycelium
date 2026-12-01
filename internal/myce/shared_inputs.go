@@ -37,7 +37,7 @@ type SharedInputEvidence struct {
 	NASDeclaredBytes uint64 `json:"nas_declared_bytes"`
 }
 
-func (s SharedInput) ref() FileRef { return FileRef{s.SHA256, s.SizeBytes} }
+func (s SharedInput) ref() FileRef { return FileRef{SHA256: s.SHA256, SizeBytes: s.SizeBytes} }
 func (s SharedInput) key() string {
 	// Source locations are not identity: identical bytes share across NAS aliases.
 	return identityHash(struct {

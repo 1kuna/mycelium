@@ -125,7 +125,7 @@ func (s *outputTestTransport) RoundTrip(r *http.Request) (*http.Response, error)
 	if r.Method == "POST" {
 		s.newFileRequests++
 		size, _ := strconv.ParseInt(r.Header.Get("Upload-Length"), 10, 64)
-		ref := FileRef{hash, size}
+		ref := FileRef{SHA256: hash, SizeBytes: size}
 		if _, exists := s.blobs[hash]; exists {
 			return outputResponse(r, 201, nil, ""), nil // Previous queue's dedup response.
 		}
@@ -189,7 +189,7 @@ func outputFixture(t *testing.T, count int, bytes int64) (Job, FileManifest) {
 			t.Fatal(err)
 		}
 		sum := sha256.Sum256(data)
-		files[name] = FileRef{hex.EncodeToString(sum[:]), size}
+		files[name] = FileRef{SHA256: hex.EncodeToString(sum[:]), SizeBytes: size}
 	}
 	return j, files
 }

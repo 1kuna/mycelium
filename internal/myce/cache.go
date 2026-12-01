@@ -97,10 +97,10 @@ func (c *ModelCache) proveModelSource(ctx context.Context, model Model, victim s
 		return verifyModelContext(ctx, source, model)
 	}
 	if len(model.Files) == 0 {
-		return c.FileClient.HasFile(ctx, FileRef{model.SHA256, model.SizeBytes})
+		return c.FileClient.HasFile(ctx, FileRef{SHA256: model.SHA256, SizeBytes: model.SizeBytes})
 	}
 	for _, file := range model.Files {
-		if err := c.FileClient.HasFile(ctx, FileRef{file.SHA256, file.SizeBytes}); err != nil {
+		if err := c.FileClient.HasFile(ctx, FileRef{SHA256: file.SHA256, SizeBytes: file.SizeBytes}); err != nil {
 			return err
 		}
 	}
