@@ -21,14 +21,16 @@ func TestCheckinLargeModelCatalogWriterHold(t *testing.T) {
 	if err := q.ConfigureModels(catalog); err != nil {
 		t.Fatal(err)
 	}
-	planned := 0
+	offLock := map[string]int{}
 	q.observeBodyPhase = func(name string, _ time.Duration) {
-		if name != "maintain_models" {
+		switch name {
+		case "maintain_models", "efficiency", "health":
+			offLock[name]++
+		default:
 			return
 		}
-		planned++
 		if !q.mu.mu.TryRLock() {
-			t.Error("model maintenance ran with the physical queue mutex held")
+			t.Errorf("%s ran with the physical queue mutex held", name)
 			return
 		}
 		q.mu.mu.RUnlock()
@@ -53,7 +55,9 @@ func TestCheckinLargeModelCatalogWriterHold(t *testing.T) {
 			t.Fatalf("check-in held queue mutex for %s with %d registered models", span.hold, registered)
 		}
 	}
-	if planned != 4 {
-		t.Fatalf("model maintenance ran %d times, want four", planned)
+	for _, phase := range []string{"maintain_models", "efficiency", "health"} {
+		if offLock[phase] != 4 {
+			t.Errorf("%s ran %d times, want four", phase, offLock[phase])
+		}
 	}
 }

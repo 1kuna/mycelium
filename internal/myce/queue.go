@@ -929,8 +929,16 @@ func (q *Queue) updateTransactionMode(ctx context.Context, fn func() error, timi
 	// Regular queue turns already own this maintenance and its durable writes.
 	if err == nil && !observationOnly {
 		q.settleMaintenance()
-		q.refreshEfficiency()
-		q.detectHealth()
+		// Derive diagnostics from this transaction's journal. The writer turn
+		// keeps the inputs stable while readers can use the last commit.
+		_ = q.withoutQueueMutex(queueWriteJournaled, timing, true, func() error {
+			q.refreshEfficiency()
+			q.detectHealth()
+			return nil
+		})
+		if q.stopping.Load() {
+			err = queueStopping()
+		}
 	}
 	if err == nil {
 		if !observationOnly {
