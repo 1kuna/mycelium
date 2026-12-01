@@ -110,31 +110,6 @@ func affinity(j *Job, m *Machine) int {
 	}
 	return n
 }
-func beforeWithinTier(a, b *Job, m *Machine) bool {
-	if affinity(a, m) != affinity(b, m) {
-		return affinity(a, m) > affinity(b, m)
-	}
-	if modelLoaded(a, m) != modelLoaded(b, m) {
-		return modelLoaded(a, m)
-	}
-	if a.Spec.Deadline != nil && b.Spec.Deadline == nil {
-		return true
-	}
-	if a.Spec.Deadline == nil && b.Spec.Deadline != nil {
-		return false
-	}
-	if a.Spec.Deadline != nil && !a.Spec.Deadline.Equal(*b.Spec.Deadline) {
-		return a.Spec.Deadline.Before(*b.Spec.Deadline)
-	}
-	if a.Front != b.Front {
-		return a.Front > b.Front
-	}
-	if !a.Queued.Equal(b.Queued) {
-		return a.Queued.Before(b.Queued)
-	}
-	return a.ID < b.ID
-}
-
 func expired(t *time.Time, now time.Time) bool { return t != nil && !now.Before(*t) }
 
 func modelLoaded(j *Job, m *Machine) bool {

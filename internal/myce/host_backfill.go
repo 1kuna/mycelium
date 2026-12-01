@@ -12,7 +12,6 @@ import (
 type hostBackfillDemand struct {
 	job     *Job
 	machine *Machine
-	order   *candidateSet
 	pooled  bool
 	// A ready accelerator keeps its first offer against competing CPU work.
 	readyCard bool
@@ -82,7 +81,6 @@ func (q *Queue) hostBackfillFences(scan *placementScan) map[string]*hostBackfill
 	live := q.placementLiveness(scan)
 	choices := []*hostBackfillDemand{}
 	probes := map[string]*hostBackfillDemand{}
-	orders := map[string]*candidateSet{}
 	drains := map[string]*Machine{}
 	resources := map[*Machine]map[batchResourceKey]batchResourceRoom{}
 	resourceRoom := func(m *Machine) map[batchResourceKey]batchResourceRoom {
@@ -117,10 +115,6 @@ func (q *Queue) hostBackfillFences(scan *placementScan) map[string]*hostBackfill
 					continue
 				}
 				ready := q.fits(candidate, m, m.FreeMemoryGB)
-				if orders[key] == nil {
-					orders[key] = &candidateSet{q: q, scores: map[string]float64{}, actives: map[string]float64{}}
-				}
-				orders[key].jobs = append(orders[key].jobs, candidate)
 				bestReady := best != nil && q.fits(best.job, best.machine, best.machine.FreeMemoryGB)
 				if best == nil || ready && !bestReady || ready == bestReady && q.targetPlacementBetter(candidate, m, best.machine, scan) {
 					best = &hostBackfillDemand{job: candidate, machine: m, drain: drain}
@@ -140,13 +134,8 @@ func (q *Queue) hostBackfillFences(scan *placementScan) map[string]*hostBackfill
 			choices = append(choices, best)
 		}
 	}
-	// Use the existing tier/fair-turn comparator without recursively constructing
-	// candidate sets (these demands are precisely the ones ordinary fitting can
-	// omit). Only projects eligible on that target compete for its fair share;
-	// demand restricted to another host cannot change a local fair turn.
+	// Settle each host's head using the planner's demand order.
 	for _, choice := range choices {
-		set := orders[targetKey(choice.machine)]
-		choice.order = set
 		host := hostID(choice.machine)
 		if probe := probes[host]; probe != nil {
 			if jobClass(choice.job.Spec) != "production" {
@@ -157,7 +146,7 @@ func (q *Queue) hostBackfillFences(scan *placementScan) map[string]*hostBackfill
 			continue // Ordinary production reservations use the pooled rule below.
 		}
 		previous := scan.hostBackfill[host]
-		if previous == nil || q.hostBackfillBefore(choice.job, previous.job, choice.machine, set) {
+		if previous == nil || q.hostBackfillBefore(choice.job, previous.job, choice.machine) {
 			scan.hostBackfill[host] = choice
 		}
 	}
@@ -174,11 +163,11 @@ func (q *Queue) hostBackfillFences(scan *placementScan) map[string]*hostBackfill
 // ordering consistently on both, including CPU maintenance resumes. Resume
 // promotion must not refill the RAM a queued accelerator needs. Tiers and an
 // already selected preemption release retain their existing precedence.
-func (q *Queue) hostBackfillBefore(a, b *Job, m *Machine, order *candidateSet) bool {
+func (q *Queue) hostBackfillBefore(a, b *Job, m *Machine) bool {
 	if q.comparePriority(a.Spec, b.Spec) == 0 && (a.PreemptionPlacement != nil) == (b.PreemptionPlacement != nil) && a.Spec.Needs.cpuOnly() != b.Spec.Needs.cpuOnly() {
 		return !a.Spec.Needs.cpuOnly()
 	}
-	return q.beforeWithFair(a, b, m, order.score, order.active)
+	return q.plannerPrecedes(a, b, m)
 }
 
 func (q *Queue) hostBackfillAllows(j *Job, m *Machine, fence *hostBackfillDemand) bool {
@@ -214,7 +203,7 @@ func (q *Queue) hostBackfillBlocker(j *Job, m *Machine, fence *hostBackfillDeman
 		if fence.fairHead != nil && j.Spec.Project != fence.job.Spec.Project {
 			order = fence.fairHead
 		}
-		before := q.pipelineStagePrecedes(j, fence.job) || !q.pipelineStagePrecedes(fence.job, j) && q.hostBackfillBefore(j, order.job, order.machine, fence.order)
+		before := q.pipelineStagePrecedes(j, fence.job) || !q.pipelineStagePrecedes(fence.job, j) && q.hostBackfillBefore(j, order.job, order.machine)
 		if before {
 			return nil
 		}
@@ -244,7 +233,7 @@ func (q *Queue) hostBackfillBlocker(j *Job, m *Machine, fence *hostBackfillDeman
 	// Keep the existing tier and fair-turn order, including accelerator-first
 	// ordering across CPU/device views of the same worker. A demand protects
 	// capacity only against work behind it, never against its own admission.
-	if q.hostBackfillBefore(j, fence.job, m, fence.order) || q.hostBackfillFits(j, m, fence) {
+	if q.hostBackfillBefore(j, fence.job, m) || q.hostBackfillFits(j, m, fence) {
 		return nil
 	}
 	return fence.job

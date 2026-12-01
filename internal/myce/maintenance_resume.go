@@ -14,19 +14,6 @@ func maintenanceResume(j *Job) bool {
 	return j.MaintenanceResume != nil && j.State == "queued"
 }
 
-// maintenanceResumeOrder reports whether a goes before b, and whether that
-// rule decides the pair at all.
-func maintenanceResumeOrder(a, b *Job) (before, decided bool) {
-	ra, rb := maintenanceResume(a), maintenanceResume(b)
-	if ra != rb {
-		return ra, true
-	}
-	if ra && !a.Queued.Equal(b.Queued) {
-		return a.Queued.Before(b.Queued), true
-	}
-	return false, false
-}
-
 // A maintenance resume's target drains toward it. Its fence projects the
 // release of every finite batch attempt on the host, accelerator work
 // included, not only CPU work: running attempts finish under their existing

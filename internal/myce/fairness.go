@@ -494,59 +494,6 @@ func (q *Queue) waitHold(j *Job, _ ...*placementScan) *Hold {
 	return plannerHold(planner.Reason{Kind: planner.StartingSoon})
 }
 
-// Deficit uses only competing runnable projects. An absent project reserves no
-// capacity; an otherwise idle device is always available to its sole project.
-func (q *Queue) fairScore(j *Job, m *Machine) float64 {
-	if m.ID != "" {
-		return q.candidates(m).score(j, m)
-	}
-	projects := map[string]bool{j.Spec.Project: true}
-	for _, r := range q.liveJobs() {
-		if dependencyReady(r) && r.State == "queued" && q.comparePriority(r.Spec, j.Spec) == 0 && fairResourceFamily(r.Spec) == fairResourceFamily(j.Spec) && q.capReason(r) == "" {
-			projects[r.Spec.Project] = true
-		}
-	}
-	for _, c := range q.calls {
-		r := callJob(c)
-		if c.Machine == "" && c.Error == "" && q.comparePriority(r.Spec, j.Spec) == 0 && fairResourceFamily(r.Spec) == fairResourceFamily(j.Spec) && q.capReason(r) == "" && (m.ID == "" || q.callCanUse(m, c)) {
-			projects[c.Project] = true
-		}
-	}
-	return q.fairScoreProjects(j, projects)
-}
-
-func (q *Queue) fairScoreProjects(j *Job, projects map[string]bool) float64 {
-	total, weights, largest := 0.0, 0.0, 1.0
-	for p := range projects {
-		largest = max(largest, q.weight(p))
-	}
-	for p := range projects {
-		key := fairUsageKey(q.priorityMatch(j.Spec).Tier, fairResourceFamily(j.Spec), p)
-		total += decayed(q.s.FairUsage[key], q.clock.Now())
-		weights += q.weight(p) / largest
-	}
-	return decayed(q.s.FairUsage[q.fairKey(j.Spec)], q.clock.Now()) - total*(q.weight(j.Spec.Project)/largest)/weights
-}
-
-// Equal usage must also share freshly freed capacity before the clock advances.
-// This is a tie-break, not a reservation or same-tier preemption mechanism.
-func (q *Queue) fairActive(j *Job) float64 {
-	count := 0.0
-	for _, m := range q.plannerMachines() {
-		for _, row := range q.deviceUsage(m) {
-			if row.Fair > 0 && row.Project == j.Spec.Project && row.Tier == q.priorityMatch(j.Spec).Tier && row.Family == fairResourceFamily(j.Spec) {
-				if row.Family == "cpu" {
-					count += row.Fair
-				} else {
-					count++
-				}
-			}
-		}
-	}
-	return count / q.weight(j.Spec.Project)
-}
-
-// Machine restrictions are policy, independent of temporary availability or capacity.
 func machineAllowed(allowed []string, machine string) bool {
 	return len(allowed) == 0 || contains(allowed, machine)
 }

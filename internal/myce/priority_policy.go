@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"maps"
-	"math"
 	"net/http"
 	"os"
 	"path"
@@ -183,39 +182,6 @@ func (q *Queue) priorityMatch(s Spec) PriorityMatch {
 // loss-timeout classification deliberately remain independent legacy semantics.
 func (q *Queue) comparePriority(a, b Spec) int {
 	return q.priorityMatch(a).Index - q.priorityMatch(b).Index
-}
-func (q *Queue) before(a, b *Job, m *Machine) bool {
-	return q.beforeWithFair(a, b, m, q.fairScore, q.fairActive)
-}
-
-func (q *Queue) beforeWithFair(a, b *Job, m *Machine, score func(*Job, *Machine) float64, active func(*Job) float64) bool {
-	if n := q.comparePriority(a.Spec, b.Spec); n != 0 {
-		return n < 0
-	}
-	// Settle an already selected release before another same-tier demand can
-	// borrow it. Its target is retained, so borrowing strands both demands on
-	// one target instead of planning a separate release for the newcomer.
-	if (a.PreemptionPlacement != nil) != (b.PreemptionPlacement != nil) {
-		return a.PreemptionPlacement != nil
-	}
-	if before, decided := maintenanceResumeOrder(a, b); decided {
-		return before
-	}
-	// CPU commands backfill accelerator workers after same-tier GPU demand.
-	if m.GPU != "cpu" && a.Spec.Needs.cpuOnly() != b.Spec.Needs.cpuOnly() {
-		return !a.Spec.Needs.cpuOnly()
-	}
-	if a.Spec.Project != b.Spec.Project && fairResourceFamily(a.Spec) == fairResourceFamily(b.Spec) {
-		x, y := score(a, m), score(b, m)
-		if math.Abs(x-y) > 1e-6 {
-			return x < y
-		}
-		x, y = active(a), active(b)
-		if math.Abs(x-y) > 1e-6 {
-			return x < y
-		}
-	}
-	return beforeWithinTier(a, b, m)
 }
 func (q *Queue) PriorityPolicy(requestContexts ...context.Context) PriorityPolicyRecord {
 	requestCtx := requestContext(requestContexts)
