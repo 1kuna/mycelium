@@ -1,9 +1,5 @@
 package myce
 
-import (
-	"fmt"
-)
-
 // Memory needs name accelerator-reachable memory and additional system memory.
 // A profile bounds capacity; live free-memory reports still bound admission.
 func capabilityCapacity(m *Machine) (accelerator, system float64, ok bool) {
@@ -76,14 +72,6 @@ func jobCapabilityCapacity(j *Job, m *Machine) (accelerator, system float64, ok 
 		return capabilityCapacity(&copy)
 	}
 	return capabilityCapacity(m)
-}
-
-// NAS references must be immutable. Input content addressing belongs to #24.
-func capabilityWaitingReason(j *Job) string {
-	if j.OOMCapacity != nil {
-		return fmt.Sprintf("waiting for a larger qualified hypha after out of memory (at least %.1f GiB accelerator-reachable and %.1f GiB system, with one pool larger)", j.OOMCapacity.MemoryGB, j.OOMCapacity.HostMemoryGB)
-	}
-	return ""
 }
 
 // A killed peak is a lower bound, not a successful demand estimate. Retain

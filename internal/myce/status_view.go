@@ -431,10 +431,6 @@ func (q *Queue) statusWaitingReason(j *Job) string {
 	return statusWaitingText(j, j.Reason)
 }
 
-func (q *Queue) statusWaitingReasonDetail(j *Job) string {
-	return statusWaitingText(j, j.Reason)
-}
-
 func statusWaitingText(j *Job, reason string) string {
 	const legacyRequeue = "requeued: disabled by operator; "
 	const requeue = "requeued after being disabled; "
