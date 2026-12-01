@@ -6,7 +6,22 @@ import (
 )
 
 // The fixture uses just the documented wire fields it sends or observes.
+type resumeContract struct {
+	CheckpointFormat string         `json:"checkpoint_format"`
+	ResultContract   string         `json:"result_contract"`
+	Targets          []resumeTarget `json:"targets"`
+}
+
+type resumeTarget struct {
+	Target      ExecutionTarget `json:"target"`
+	Environment string          `json:"environment"`
+	ResultCheck string          `json:"result_check"`
+}
+
 type Spec struct {
+	ResumeCompatibility *resumeContract   `json:"resume_compatibility,omitempty"`
+	RequirementReasons  map[string]string `json:"requirement_reasons,omitempty"`
+
 	Name            string                   `json:"name"`
 	Project         string                   `json:"project"`
 	SubmissionKey   string                   `json:"submission_key,omitempty"`
@@ -31,10 +46,12 @@ type Spec struct {
 	} `json:"run"`
 	Needs struct {
 		MemoryGB          float64 `json:"memory_gb,omitempty"`
+		CPUCores          int     `json:"cpu_cores,omitempty"`
 		MinHostMemoryGB   float64 `json:"min_host_memory_gb,omitempty"`
 		MinDeviceMemoryGB float64 `json:"min_device_memory_gb,omitempty"`
 		Platform          struct {
-			Any bool `json:"any,omitempty"`
+			Any      bool     `json:"any,omitempty"`
+			Required []string `json:"required,omitempty"`
 		} `json:"platform"`
 	} `json:"needs"`
 }

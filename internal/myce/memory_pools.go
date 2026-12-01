@@ -503,7 +503,7 @@ func (q *Queue) addPoolBackfillHeads(scan *placementScan, demands []*Job, live m
 					// Keep all the live gates except current CPU occupancy.
 					room := *m
 					room.FreeCPUCores = m.EffectiveCPUCores
-					if candidate.Spec.Needs.cpuOnly() || !q.hostBackfillBefore(candidate, existing.job, m, existing.order) ||
+					if candidate.Spec.Needs.cpuOnly() || !q.hostBackfillBefore(candidate, existing.job, m) ||
 						q.variantParityHold(candidate, m) != nil || !q.immediateProjectionFits(candidate, &room, scan) || !q.poolCustodyAllows(candidate, m) {
 						continue
 					}
@@ -524,21 +524,19 @@ func (q *Queue) addPoolBackfillHeads(scan *placementScan, demands []*Job, live m
 		}
 	}
 	for host, choices := range byHost {
-		set := &candidateSet{q: q, scores: map[string]float64{}, actives: map[string]float64{}}
 		var stages []*hostBackfillDemand
 		choices = slices.DeleteFunc(choices, func(c *hostBackfillDemand) bool {
 			first, available := ready[c.job.ID]
 			return available && (!c.readyCard || first != host)
 		})
 		for _, c := range choices {
-			set.jobs = append(set.jobs, c.job)
 			if c.job.Spec.After != nil {
 				stages = append(stages, c)
 			}
 		}
 		var head *hostBackfillDemand
 		for _, c := range choices {
-			if head == nil || q.hostBackfillBefore(c.job, head.job, c.machine, set) {
+			if head == nil || q.hostBackfillBefore(c.job, head.job, c.machine) {
 				head = c
 			}
 		}
@@ -548,7 +546,7 @@ func (q *Queue) addPoolBackfillHeads(scan *placementScan, demands []*Job, live m
 		root := head
 		if freshPipelineRoot(root.job) {
 			for _, c := range stages {
-				if q.pipelineStagePrecedes(c.job, root.job) && (head == root || q.beforeWithFair(c.job, head.job, c.machine, set.score, set.active)) {
+				if q.pipelineStagePrecedes(c.job, root.job) && (head == root || q.plannerPrecedes(c.job, head.job, c.machine)) {
 					head = c
 				}
 			}
@@ -556,7 +554,6 @@ func (q *Queue) addPoolBackfillHeads(scan *placementScan, demands []*Job, live m
 		if head != root {
 			head.fairHead = root
 		}
-		head.order = set
 		scan.hostBackfill[host] = head
 	}
 }

@@ -1,6 +1,7 @@
 package scenario
 
 import (
+	"net/http"
 	"strconv"
 	"strings"
 	"testing"
@@ -8,6 +9,63 @@ import (
 )
 
 func (suite suite) placement(t *testing.T) {
+	t.Run("a scarce route moves a saver only to a qualified idle peer", func(t *testing.T) {
+		const yieldCapability = "scarce_host_yield_v1"
+		f := suite.newScenarioFleet(t, smallGPU)
+		source := f.workers[smallGPU]
+		source.MaxJobs = 0
+		source.Capabilities = append(source.Capabilities, yieldCapability)
+		f.workers[smallGPU] = source
+		f.noOffer(smallGPU)
+
+		s := scenarioJob()
+		s.Needs.CPUCores = source.CapabilityProfile.LogicalCPUs
+		s.Advanced = &Advanced{Resumable: true, CheckpointPolicy: "local_files"}
+		s.ResumeCompatibility = &resumeContract{
+			CheckpointFormat: "fixture-checkpoint", ResultContract: "fixture-result",
+			Targets: []resumeTarget{{
+				Target:      ExecutionTarget{OS: "linux", Arch: "amd64", Platform: "cpu"},
+				Environment: "none", ResultCheck: "fixture-result-check",
+			}},
+		}
+		holder := f.start(smallGPU, f.submit(s).ID)
+		f.checkpoint(holder, 1, "periodic checkpoint")
+		f.noOffer(smallGPU, holder)
+
+		demandSpec := scenarioAccelerator()
+		demandSpec.Needs.Platform.Any = false
+		demandSpec.Needs.Platform.Required = []string{"cuda"}
+		demandSpec.RequirementReasons = map[string]string{"backend:cuda": "requires the CUDA implementation"}
+		demand := f.submit(demandSpec)
+		f.expect(holder.ID, "running", smallGPU)
+
+		f.join(cpuNode)
+		peer := f.workers[cpuNode]
+		peer.Capabilities = append(peer.Capabilities, yieldCapability)
+		f.workers[cpuNode] = peer
+		f.noOffer(cpuNode)
+		if stop := f.stop(holder, smallGPU); !stop.SaveAndExit {
+			t.Fatal("the scarce worker did not ask to save before moving")
+		}
+		var authorization struct{ Allowed bool }
+		f.call("/api/workers/yield-stop", scenarioResult(holder), &authorization)
+		if !authorization.Allowed {
+			t.Fatal("the exact attempt could not authorize its stop")
+		}
+		f.noOffer(cpuNode)
+		f.expect(demand.ID, "queued", "")
+
+		const progress = "final checkpoint"
+		final := int64(2)
+		ref := f.checkpoint(holder, final, progress)
+		release := scenarioResult(holder)
+		release.PoliteStop, release.Interrupted = true, true
+		release.FinalCheckpointGeneration = &final
+		f.call("/api/workers/complete", release, nil)
+		f.succeed(f.start(smallGPU, demand.ID), smallGPU)
+		f.succeed(f.resume(cpuNode, holder.ID, final, ref, progress), cpuNode)
+	})
+
 	t.Run("command retry avoids its failed host", func(t *testing.T) {
 		f := suite.newScenarioFleet(t, unifiedGPU)
 		s := scenarioJob()
@@ -61,6 +119,38 @@ func (suite suite) placement(t *testing.T) {
 }
 
 func (suite suite) waits(t *testing.T) {
+	t.Run("permanent target alert follows the planner wait", func(t *testing.T) {
+		f := suite.newScenarioFleet(t, smallGPU)
+		needs := scenarioAccelerator()
+		needs.Needs.MinDeviceMemoryGB = 2 * f.workers[smallGPU].TotalMemoryGB
+		j := f.submit(needs)
+		f.advance(0)
+		expectAlert := func(state string) {
+			t.Helper()
+			var status struct {
+				Alerts []struct {
+					Kind  string `json:"kind"`
+					JobID string `json:"job_id"`
+					State string `json:"state"`
+				} `json:"health_alerts"`
+			}
+			if err := f.client.Call(f.ctx, http.MethodGet, "/api/status?sections=health", nil, &status); err != nil {
+				t.Fatal(err)
+			}
+			for _, a := range status.Alerts {
+				if a.Kind == "job_target_unsatisfied" && a.JobID == j.ID && a.State == state {
+					return
+				}
+			}
+			t.Fatalf("target alert did not become %s", state)
+		}
+		expectAlert("open")
+		f.join(largeGPU)
+		f.advance(0)
+		expectAlert("closed")
+		f.succeed(f.start(largeGPU, j.ID), largeGPU)
+	})
+
 	t.Run("preparation follows queued demand and admits only the ready environment", func(t *testing.T) {
 		f := suite.newScenarioFleet(t, cpuNode)
 		builder := f.workers[cpuNode]

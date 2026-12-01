@@ -13,8 +13,6 @@ type candidateSet struct {
 	q         *Queue
 	m         *Machine
 	jobs      []*Job
-	scores    map[string]float64
-	actives   map[string]float64
 	resources map[batchResourceKey]batchResourceRoom
 }
 
@@ -39,7 +37,7 @@ func (q *Queue) buildCandidates(m *Machine, scans ...*placementScan) *candidateS
 	previous := q.memoryPlanning
 	q.memoryPlanning = scan.memory
 	defer func() { q.memoryPlanning = previous }()
-	s := &candidateSet{q: q, m: m, jobs: make([]*Job, 0, len(q.liveJobs())), scores: map[string]float64{}, actives: map[string]float64{}}
+	s := &candidateSet{q: q, m: m, jobs: make([]*Job, 0, len(q.liveJobs()))}
 	s.resources = map[batchResourceKey]batchResourceRoom{}
 	fence := q.groupDemandFence(m)
 	for _, j := range q.liveJobs() {
@@ -123,39 +121,6 @@ func (q *Queue) cardsCanHold(m *Machine, d *Job) bool {
 		least = min(least, others[k])
 	}
 	return true
-}
-
-func (s *candidateSet) score(j *Job, m *Machine) float64 {
-	key := s.q.fairKey(j.Spec)
-	if value, ok := s.scores[key]; ok {
-		return value
-	}
-	if m.ID == "" {
-		s.scores[key] = s.q.fairScore(j, m)
-		return s.scores[key]
-	}
-	projects := s.fairProjects(j)
-	s.scores[key] = s.q.fairScoreProjects(j, projects)
-	return s.scores[key]
-}
-
-func (s *candidateSet) fairProjects(j *Job) map[string]bool {
-	projects := map[string]bool{j.Spec.Project: true}
-	for _, r := range s.jobs {
-		if r.State == "queued" && s.q.comparePriority(r.Spec, j.Spec) == 0 && fairResourceFamily(r.Spec) == fairResourceFamily(j.Spec) && s.q.capReason(r) == "" {
-			projects[r.Spec.Project] = true
-		}
-	}
-	return projects
-}
-
-func (s *candidateSet) active(j *Job) float64 {
-	key := s.q.fairKey(j.Spec)
-	if value, ok := s.actives[key]; ok {
-		return value
-	}
-	s.actives[key] = s.q.fairActive(j)
-	return s.actives[key]
 }
 
 func (s *candidateSet) batchPlan(j *Job) *placementPlan {

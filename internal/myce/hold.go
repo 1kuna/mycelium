@@ -161,14 +161,6 @@ func reasonHold(kind, reason string) *Hold {
 	return newHold(kind, reason)
 }
 
-// heldBy is a host fence's hold when one is set.
-func heldBy(h Hold) *Hold {
-	if h.Kind == "" {
-		return nil
-	}
-	return &h
-}
-
 // newHold fills the shared owner, sentence, clear condition and next action
 // for kind. Detail carries the producing mechanism's evidence.
 func newHold(kind, detail string) *Hold {

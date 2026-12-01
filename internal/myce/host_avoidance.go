@@ -63,15 +63,6 @@ func (q *Queue) hostCooldown(j *Job, m *Machine) *Hold {
 	return h
 }
 
-func repeatedHostStop(j *Job, m *Machine) bool {
-	for _, a := range j.HostAvoidance[hostID(m)] {
-		if a.Repeated {
-			return true
-		}
-	}
-	return false
-}
-
 func (q *Queue) recordSharedHostStop(j *Job, r Result) {
 	m := q.s.Machines[j.Machine]
 	if !r.Interrupted || r.Success || r.OutOfMemory || m == nil {

@@ -9,6 +9,7 @@ type Snapshot struct {
 	Machines    []Machine
 	Jobs        []Job // Work waiting to start, including work with an upstream wait.
 	Running     []Attempt
+	Reserved    []Start       // Destinations already selected in this tentative relocation pass.
 	Engines     []EngineRoute // Feasible routes for the model call whose turn it is.
 	Demands     []Job         // Demands competing for the next model, preparation or release turn.
 	CardRelease *CardRelease
@@ -97,6 +98,7 @@ type Job struct {
 	Fairness          float64
 	QueuedAt          time.Time
 	Continuation      bool
+	MaintenanceResume bool
 	ReleasedTurn      bool // This job paid for the exact placement through preemption.
 	Warm              bool // A fitting route already holds the job's resources.
 	Deadline          time.Time

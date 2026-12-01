@@ -12,10 +12,10 @@ func TestIdleStorageEvictsByMeasuredBytes(t *testing.T) {
 	check(t, q, host, nil)
 	h := &idleHistory{db: q.idleHistory.db}
 	at := clock.Now()
-	series := idleSeries{key: host.HostID}
-	class := idleMachineClass([]*Machine{&host})
-	h.observe(1, at, map[idleSeries]idleObservation{series: {HostIdleEvidence: HostIdleEvidence{Class: class, State: idleWorking}}}, true)
-	h.observe(2, at.Add(time.Second), map[idleSeries]idleObservation{series: {HostIdleEvidence: HostIdleEvidence{Class: class, State: idleNoDemand}}}, true)
+	series := slotIdleSeries(&host)
+	class := host.GPU
+	h.observe(1, at, map[idleSeries]idleObservation{series: {HostIdleEvidence: HostIdleEvidence{Class: class, State: cardBusy}}}, true)
+	h.observe(2, at.Add(time.Second), map[idleSeries]idleObservation{series: {HostIdleEvidence: HostIdleEvidence{Class: class, State: cardIdleNoDemand}}}, true)
 	first := h.open[series]
 	h.observe(3, at.Add(2*time.Second), h.previous, true)
 	second := h.open[series]
@@ -34,12 +34,12 @@ func TestIdleStorageEvictsByMeasuredBytes(t *testing.T) {
 	if err := h.persist(ctx, nil, second.size()); err != nil {
 		t.Fatal(err)
 	}
-	report, err := q.idleReport(ctx, at, at.Add(2*time.Second), true)
+	report, err := q.slotReport(ctx, at, at.Add(2*time.Second), true)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(report.Intervals) != 2 || report.Intervals[0].State != idleUnknown || report.Intervals[1].State != idleNoDemand ||
-		report.MachineHours != 0 || h.retained != second.size() {
+	if len(report.Intervals) != 2 || report.Intervals[0].State != cardUnknown || report.Intervals[1].State != cardIdleNoDemand ||
+		report.IdleCardHoursWhileWait != 0 || h.retained != second.size() {
 		t.Fatalf("byte retention did not preserve the newest interval and mark the gap: %+v (%d bytes retained)", report.Intervals, h.retained)
 	}
 }

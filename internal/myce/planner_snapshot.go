@@ -3,6 +3,7 @@ package myce
 import (
 	"cmp"
 	"fmt"
+	"maps"
 	"math"
 	"slices"
 	"strings"
@@ -135,11 +136,11 @@ func (q *Queue) projectPlacement(reports []*Machine, offers map[plannerRoute]pla
 			active[q.fairKey(j.Spec)]++
 		}
 	}
-	if len(only) > 0 {
-		s.Jobs = append(s.Jobs, q.plannerJob(only[0], reports, targets, offers, scan, active))
-		return s, scan
+	jobs := slices.Values(only)
+	if len(only) == 0 {
+		jobs = maps.Values(q.liveJobs())
 	}
-	for _, j := range q.liveJobs() {
+	for j := range jobs {
 		if j.State == "queued" || j.State == "paused" {
 			s.Jobs = append(s.Jobs, q.plannerJob(j, reports, targets, offers, scan, active))
 		}
@@ -249,7 +250,7 @@ func projectScarcity(machines []planner.Machine) {
 func (q *Queue) plannerDemand(j *Job, match PriorityMatch) planner.Job {
 	tier := planner.Tier(len(q.effectivePriorityPolicy().Tiers) - 1 - match.Index)
 	pj := planner.Job{ID: j.ID, Project: j.Spec.Project, Tier: tier, QueuedAt: j.Queued,
-		Front: int(j.Front), Continuation: j.Dependency != nil}
+		Front: int(j.Front), Continuation: j.Dependency != nil, MaintenanceResume: maintenanceResume(j)}
 	if p := j.PreemptionPlacement; p != nil && len(p.Releases) != 0 {
 		m := q.s.Machines[p.Machine]
 		pj.ReleasedTurn = m != nil && !m.Gone && m.Session == p.Session && !q.preemptionTargetLostDisk(j)
@@ -266,6 +267,12 @@ func (q *Queue) plannerOrder(j *Job) planner.Job {
 	key := fairUsageKey(match.Tier, fairResourceFamily(j.Spec), j.Spec.Project)
 	pj.Fairness = decayed(q.s.FairUsage[key], q.clock.Now()) / q.weight(j.Spec.Project)
 	return pj
+}
+
+func (q *Queue) plannerPrecedes(a, b *Job, m *Machine) bool {
+	first, second := q.plannerOrder(a), q.plannerOrder(b)
+	first.Warm, second.Warm = affinity(a, m) > 0, affinity(b, m) > 0
+	return planner.Precedes(first, second)
 }
 
 func (q *Queue) plannerTurn(m *Machine, scan *placementScan, excluded map[string]bool) *Job {

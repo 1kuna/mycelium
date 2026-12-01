@@ -5,6 +5,8 @@ import (
 	"maps"
 	"slices"
 	"time"
+
+	"mycelium/internal/planner"
 )
 
 type EfficiencyReport struct {
@@ -24,8 +26,8 @@ type ProjectRestrictions struct {
 }
 
 type efficiencyDiagnostics struct {
-	report  *EfficiencyReport
-	notices map[string]placementNoticeReceipt
+	report    *EfficiencyReport
+	placement map[string]placementReceipt
 }
 
 func (q *Queue) prepareEfficiencyDiagnostics(ctx context.Context) (*efficiencyDiagnostics, error) {
@@ -66,7 +68,9 @@ func (q *Queue) prepareEfficiencyDiagnostics(ctx context.Context) (*efficiencyDi
 			r.MemoryShadow = append(r.MemoryShadow, memoryShadowHost{Worker: id, Report: m.MemoryShadow})
 		}
 	}
-	return &efficiencyDiagnostics{report: r, notices: v.placementNotices()}, nil
+	snapshot, scan := v.projectPlacement(v.plannerReports(), make(map[plannerRoute]plannerOffer))
+	plan := planner.Place(snapshot, v.clock)
+	return &efficiencyDiagnostics{report: r, placement: v.placementDiagnostics(plan, scan)}, nil
 }
 
 func (q *Queue) publishEfficiencyDiagnostics(d *efficiencyDiagnostics) {

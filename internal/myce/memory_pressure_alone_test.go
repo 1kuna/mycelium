@@ -1,6 +1,7 @@
 package myce
 
 import (
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -170,7 +171,7 @@ func TestMemoryPressureStopWhileAloneCoolsDownHost(t *testing.T) {
 				t.Fatalf("pressure stop did not queue a retry: %s %s", got.State, got.Reason)
 			}
 			h := r.q.hostCooldown(got, &r.m)
-			if h == nil || !repeatedHostStop(got, &r.m) {
+			if h == nil || !slices.ContainsFunc(got.HostAvoidance[hostID(&r.m)], func(a HostAvoidance) bool { return a.Repeated }) {
 				t.Fatal("second pressure stop did not refresh the cooldown", h)
 			}
 		})

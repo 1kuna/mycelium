@@ -59,17 +59,35 @@ func DemandOrder(jobs []Job) []string {
 	return ids
 }
 
+// Precedes compares two demands before either one has reserved capacity.
+func Precedes(a, b Job) bool {
+	if a.Tier == b.Tier && a.Project == b.Project {
+		return compareProjectJobs(a, b) < 0
+	}
+	return compareQueueHeads(a, b, 0, 0) < 0
+}
+
 func compareProjectJobs(a, b Job) int {
-	return cmp.Or(prefer(a.ReleasedTurn, b.ReleasedTurn), prefer(a.Continuation, b.Continuation),
+	return cmp.Or(prefer(a.ReleasedTurn, b.ReleasedTurn), compareMaintenanceResumes(a, b), prefer(a.Continuation, b.Continuation),
 		prefer(!a.Deadline.IsZero(), !b.Deadline.IsZero()), a.Deadline.Compare(b.Deadline),
 		cmp.Compare(b.Front, a.Front), prefer(a.Warm, b.Warm), a.QueuedAt.Compare(b.QueuedAt), cmp.Compare(a.ID, b.ID))
 }
 
 func compareQueueHeads(a, b Job, aStarts, bStarts int) int {
 	return cmp.Or(cmp.Compare(b.Tier, a.Tier),
-		prefer(a.ReleasedTurn, b.ReleasedTurn),
+		prefer(a.ReleasedTurn, b.ReleasedTurn), compareMaintenanceResumes(a, b),
 		cmp.Compare(a.Fairness+float64(aStarts), b.Fairness+float64(bStarts)), prefer(a.Warm, b.Warm),
 		a.QueuedAt.Compare(b.QueuedAt), cmp.Compare(a.ID, b.ID))
+}
+
+func compareMaintenanceResumes(a, b Job) int {
+	if order := prefer(a.MaintenanceResume, b.MaintenanceResume); order != 0 {
+		return order
+	}
+	if a.MaintenanceResume {
+		return a.QueuedAt.Compare(b.QueuedAt)
+	}
+	return 0
 }
 
 func order(work []*pending) *fairQueue {

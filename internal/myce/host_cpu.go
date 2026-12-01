@@ -2,9 +2,6 @@ package myce
 
 import (
 	"errors"
-	"fmt"
-	"slices"
-	"strings"
 )
 
 func (n ResourceNeeds) cpuOnly() bool {
@@ -285,52 +282,6 @@ func (q *Queue) cpuAfterReleases(m *Machine, jobs []*Job, slots []*ModelSlot, pr
 	copy.CPUInUseCores = max(0, q.hostCPUInUse(m, releasedJobs, releasedSlots, preparationCores > 0))
 	copy.FreeCPUCores = max(0, copy.EffectiveCPUCores-copy.CPUInUseCores)
 	return copy
-}
-
-// CPU capacity that holds this job on every eligible host. A host that cannot
-// isolate CPU work from its accelerators makes it a CPU isolation wait.
-func cpuWait(j *Job, machines map[string]*Machine) *Hold {
-	reasons := []string{}
-	kind := "capacity"
-	for _, m := range machines {
-		if m.Gone || m.Leaving || !j.Spec.allowsMachine(m.ID) || !environmentCanRun(j, m) {
-			continue
-		}
-		if !j.Spec.Needs.cpuOnly() && !j.Spec.backendAllows(m.GPU) {
-			continue
-		}
-		if cpuFits(j, m) {
-			return nil
-		}
-		reason := m.CPUCapacityReason
-		if j.Spec.Needs.cpuOnly() && cpuTargetReason(m) != "" {
-			reason = cpuTargetReason(m)
-			if cpuIsolationDiagnostic(m.CPUIsolation) == cpuIsolationUnavailable {
-				kind = "cpu_isolation"
-			}
-		}
-		if reason == "" {
-			_, reason = cpuCapacity(m)
-		}
-		if reason == "" {
-			reason = fmt.Sprintf("%d cores unreserved of %d admitted (%d charged)", m.FreeCPUCores, m.EffectiveCPUCores, m.CPUInUseCores)
-			if configured := m.configuredCPUAllowance(); m.ControlPlaneCPUCores > 0 && configured > m.EffectiveCPUCores {
-				reason += fmt.Sprintf(", %.2f measured control-plane cores reduce the configured allowance of %d", m.ControlPlaneCPUCores, configured)
-			}
-			if m.SharedHost != nil {
-				reason += ", charge includes any measured job CPU overuse"
-			}
-		}
-		reasons = append(reasons, m.ID+": "+reason)
-	}
-	slices.Sort(reasons)
-	if len(reasons) == 0 {
-		if !j.Spec.Needs.cpuOnly() {
-			return nil
-		}
-		return newHold("capacity", "waiting for CPU capacity: no eligible Linux/macOS host online")
-	}
-	return newHold(kind, fmt.Sprintf("waiting for CPU capacity (%d cores): %s", j.Spec.Needs.cores(), strings.Join(reasons, "; ")))
 }
 
 func cpuTargetReason(m *Machine) string {

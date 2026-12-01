@@ -110,57 +110,8 @@ func affinity(j *Job, m *Machine) int {
 	}
 	return n
 }
-func beforeWithinTier(a, b *Job, m *Machine) bool {
-	if affinity(a, m) != affinity(b, m) {
-		return affinity(a, m) > affinity(b, m)
-	}
-	if modelLoaded(a, m) != modelLoaded(b, m) {
-		return modelLoaded(a, m)
-	}
-	if a.Spec.Deadline != nil && b.Spec.Deadline == nil {
-		return true
-	}
-	if a.Spec.Deadline == nil && b.Spec.Deadline != nil {
-		return false
-	}
-	if a.Spec.Deadline != nil && !a.Spec.Deadline.Equal(*b.Spec.Deadline) {
-		return a.Spec.Deadline.Before(*b.Spec.Deadline)
-	}
-	if a.Front != b.Front {
-		return a.Front > b.Front
-	}
-	if !a.Queued.Equal(b.Queued) {
-		return a.Queued.Before(b.Queued)
-	}
-	return a.ID < b.ID
-}
-
 func expired(t *time.Time, now time.Time) bool { return t != nil && !now.Before(*t) }
 
 func modelLoaded(j *Job, m *Machine) bool {
 	return j.Spec.Needs.Model != "" && slices.Contains(m.Models, j.Spec.Needs.Model)
-}
-
-// Extension checks have no job-level Environment name. Explain the frozen
-// preparation identity, including a negative-cached failure, instead of an
-// empty software label that suggests a build is still making progress.
-func environmentWaitingReason(j *Job, m *Machine) string {
-	label := j.Spec.Environment.Key()
-	if e := qualifiedExtension(j, m); e != nil {
-		label = extensionKey(*e)
-		key := extensionPreparationKey(*e, m)
-		for _, r := range m.EnvironmentReports {
-			if r.Key == key && (r.State == "failed" || r.State == "uploading") {
-				cause := r.Error
-				if cause == "" {
-					cause = "previous preparation failed; explicit setup required"
-				}
-				return "environment preparation blocked: " + label + ": " + cause
-			}
-		}
-	}
-	if label == "" {
-		label = j.Spec.workType()
-	}
-	return "building environment: " + label
 }

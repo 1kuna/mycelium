@@ -95,7 +95,6 @@ func TestExtensionMissingVariantReason(t *testing.T) {
 				if extensionCanRun(&j, &m) {
 					t.Fatal("missing target eligible")
 				}
-				assertReason(extensionWaitingReason(&j, map[string]*Machine{m.ID: &m}))
 			}
 			for _, check := range []bool{false, true} {
 				_, err = PrepareExtension(context.Background(), root, e, "fake", "0", check, io.Discard)

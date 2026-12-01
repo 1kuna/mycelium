@@ -31,3 +31,15 @@ func TestPlaceRotatesProjectsAfterEachStart(t *testing.T) {
 		t.Fatalf("release order %v, want %v", got, want)
 	}
 }
+
+func TestMaintenanceResumeKeepsItsTurnWithinTier(t *testing.T) {
+	resume, next := testJob("resume", 1), testJob("next", 1)
+	resume.QueuedAt, resume.MaintenanceResume = time.Unix(1, 0), true
+	for _, project := range []string{resume.Project, "other"} {
+		next.Project = project
+		got := DemandOrder([]Job{next, resume})
+		if got[0] != resume.ID || !Precedes(resume, next) {
+			t.Fatalf("project %q changed the maintenance resume turn: %v", project, got)
+		}
+	}
+}

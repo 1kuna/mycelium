@@ -191,7 +191,7 @@ FROM json_each(?) j JOIN host_idle_intervals i
 		}
 		retained += incoming - min(incoming, existing)
 		_, err = tx.ExecContext(ctx, `INSERT INTO host_idle_intervals(host,start,end,class,state,reason,bytes,data)
-SELECT CASE WHEN value->>'Kind'='' THEN value->>'Key' ELSE CAST(value->>'Key' AS BLOB) END,
+SELECT CAST(value->>'Key' AS BLOB),
   value->>'Start',value->>'End',value->>'Class',value->>'State',value->>'Reason',value->>'Bytes',value->'Data'
 FROM json_each(?) WHERE true
 ON CONFLICT(host,start) DO UPDATE SET end=MAX(end,excluded.end)`, data)
@@ -240,127 +240,9 @@ func (q *Queue) readIdleStatus(ctx context.Context, options *statusOptions, now 
 	if since.IsZero() {
 		since = now.Add(-idleReportWindow)
 	}
-	r, err := q.idleReport(ctx, since, now, options.idleIntervals)
+	slots, err := q.slotReport(ctx, since, now, options.idleIntervals)
 	if err != nil {
 		return nil, err
 	}
-	r.Slots, err = q.slotReport(ctx, since, now, options.idleIntervals)
-	return r, err
-}
-
-func (q *Queue) idleReport(ctx context.Context, since, through time.Time, intervals bool) (*IdleReport, error) {
-	r := &IdleReport{Since: since, Through: through, ByMachineClass: map[string]*IdleClassHours{}, ByReason: map[AdmissionPredicate]float64{}}
-	if !through.After(since) {
-		return r, nil
-	}
-	cursors := map[string]time.Time{}
-	classes := map[string]string{}
-	if db := q.idleHistory.db; db != nil {
-		if err := r.readIntervals(ctx, db, since, through, intervals, cursors, classes); err != nil {
-			return nil, err
-		}
-	}
-
-	// Current physical hosts can have no stored rows after a restart, a
-	// capture gap, or budget pruning. All such uncovered time is unknown.
-	if index := q.readIndex(ctx); index != nil {
-		state, err := index.capture.generation.controlState()
-		if err != nil {
-			return nil, err
-		}
-		hosts := map[string][]*Machine{}
-		for _, m := range state.Machines {
-			if m.Replacement == nil {
-				hosts[hostID(m)] = append(hosts[hostID(m)], m)
-			}
-		}
-		for host, members := range hosts {
-			if _, found := classes[host]; !found {
-				classes[host] = idleMachineClass(members)
-			}
-		}
-	}
-	for host, class := range classes {
-		if err := r.add(ctx, host, maxTime(since, cursors[host]), through, HostIdleEvidence{Class: class, State: idleUnknown}, intervals); err != nil {
-			return nil, err
-		}
-	}
-	return r, nil
-}
-
-func (r *IdleReport) readIntervals(ctx context.Context, db *sql.DB, since, through time.Time, intervals bool, cursors map[string]time.Time, classes map[string]string) error {
-	// Aggregate only scalar columns. Decode and charge retained payloads only
-	// for an explicit raw interval read.
-	query := "SELECT host,start,end,class,state,reason"
-	if intervals {
-		query += ",data"
-	}
-	query += " FROM host_idle_intervals WHERE typeof(host)='text' AND end>? AND start<? ORDER BY host,start"
-	rows, err := db.QueryContext(ctx, query, since.UnixNano(), through.UnixNano())
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var host, class, state string
-		var reason AdmissionPredicate
-		var start, end int64
-		var data []byte
-		columns := []any{&host, &start, &end, &class, &state, &reason}
-		if intervals {
-			columns = append(columns, &data)
-		}
-		if err := rows.Scan(columns...); err != nil {
-			return err
-		}
-		cursor := maxTime(since, cursors[host])
-		from, until := maxTime(cursor, time.Unix(0, start).UTC()), minTime(through, time.Unix(0, end).UTC())
-		if !until.After(from) {
-			continue
-		}
-		if err := r.add(ctx, host, cursor, from, HostIdleEvidence{Class: class, State: idleUnknown}, intervals); err != nil {
-			return err
-		}
-		e := HostIdleEvidence{Class: class, State: state, Reason: reason}
-		if intervals {
-			if err := json.Unmarshal(data, &e); err != nil {
-				return err
-			}
-		}
-		if err := r.add(ctx, host, from, until, e, intervals); err != nil {
-			return err
-		}
-		cursors[host], classes[host] = until, class
-	}
-	if err := rows.Err(); err != nil {
-		return err
-	}
-
-	return nil
-}
-
-func (r *IdleReport) add(ctx context.Context, host string, from, until time.Time, e HostIdleEvidence, intervals bool) error {
-	if !until.After(from) {
-		return nil
-	}
-	class := r.ByMachineClass[e.Class]
-	if class == nil {
-		class = &IdleClassHours{States: map[string]float64{}, ByReason: map[AdmissionPredicate]float64{}}
-		r.ByMachineClass[e.Class] = class
-	}
-	hours := until.Sub(from).Hours()
-	class.States[e.State] += hours
-	if e.State == idleRefused {
-		r.MachineHours += hours
-		r.ByReason[e.Reason] += hours
-		class.ByReason[e.Reason] += hours
-	}
-	if intervals {
-		interval := HostIdleInterval{Host: host, Start: from, End: until, HostIdleEvidence: e}
-		if err := chargeProjectionValue(ctx, interval); err != nil {
-			return err
-		}
-		r.Intervals = append(r.Intervals, interval)
-	}
-	return nil
+	return &IdleReport{Since: since, Through: now, Slots: slots}, nil
 }
