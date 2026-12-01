@@ -353,6 +353,10 @@ def select(base):
             packages.setdefault(pathlib.Path('cmd/myce'), set()).update((
                 'TestAdapterConvertNativeStarterAndDogfood', 'TestAdapterConvertQueueReadableInlineLock'))
             continue
+        if name == 'internal/authoring/scaffold.go':
+            packages.setdefault(pathlib.Path('cmd/myce'), set()).update((
+                'TestInitResumableTemplate', 'TestInitWritesOneEntryFromTheLock'))
+            continue
         if name == 'internal/authoring/doctor.go':
             packages.setdefault(pathlib.Path('cmd/myce'), set()).update((
                 'TestProjectDoctorReadyCPUReadOnly', 'TestProjectDoctorHolds',
