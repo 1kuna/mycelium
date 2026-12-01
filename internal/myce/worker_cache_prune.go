@@ -25,11 +25,15 @@ const (
 // Preview observes the same locks without creating lock files. If the lock
 // doesn't exist, a later apply will create it and check again.
 func (mode diskCacheEviction) lock(cache *EnvironmentCache, key string) (func(), error) {
+	return mode.lockKind(cache, key, syscall.LOCK_EX)
+}
+
+func (mode diskCacheEviction) lockKind(cache *EnvironmentCache, key string, kind int) (func(), error) {
 	flags := os.O_CREATE | os.O_RDWR
 	if mode == previewPrune {
 		flags = os.O_RDONLY
 	}
-	lock, err := cache.tryLockFile(key, flags)
+	lock, err := cache.tryLockFile(key, flags, kind)
 	if mode == previewPrune && errors.Is(err, os.ErrNotExist) {
 		return func() {}, nil
 	}

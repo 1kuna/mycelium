@@ -33,36 +33,43 @@ func (c *FileCache) budgetCandidates(ctx context.Context) (diskBudgetCandidateSe
 			bytes = uint64(stat.Blocks) * 512
 		}
 		out = append(out, diskBudgetCandidate{path: path, used: info.ModTime(), bytes: bytes, evict: func(ctx context.Context, mode diskCacheEviction) (bool, error) {
-			if !c.mu.TryLock() {
-				return false, nil
-			}
-			defer c.mu.Unlock()
-			cache, key, err := c.collectionLockPath(mode != previewPrune)
-			if err != nil {
-				return false, err
-			}
-			lock, err := mode.lock(cache, key)
-			if err != nil || lock == nil {
-				return false, err
-			}
-			defer lock()
-			current, err := os.Lstat(path)
-			if err != nil {
-				return false, err
-			}
-			if !os.SameFile(info, current) || !current.ModTime().Equal(info.ModTime()) {
-				return false, nil
-			}
-			// This cache owns disposable input copies, never result/checkpoint
-			// custody. Attempts have private materializations. Both locks exclude
-			// active readers and downloaders, including partial writers in another
-			// process. Queue expiry or a failed victim HEAD cannot make these
-			// copies unique or prevent reclaim (#720).
+			// Queue reference checks can wait for I/O. Take no shared lock
+			// while checking them, then revalidate the local candidate.
 			if mode != pressureEviction {
 				referenced, err := c.Client.fileCacheReferenced(ctx, hash)
 				if err != nil || referenced {
 					return false, err
 				}
+			}
+			if !c.mu.TryLock() {
+				return false, nil
+			}
+			cache, key, err := c.collectionLockPath(mode != previewPrune)
+			c.mu.Unlock()
+			if err != nil {
+				return false, err
+			}
+			compatibility, err := mode.lockKind(cache, key, syscall.LOCK_SH)
+			if err != nil || compatibility == nil {
+				return false, err
+			}
+			defer compatibility()
+			entryLock, err := mode.lock(cache, key+"-"+hash)
+			if err != nil || entryLock == nil {
+				return false, err
+			}
+			defer entryLock()
+			admission, err := mode.lock(cache, key+".admission")
+			if err != nil || admission == nil {
+				return false, err
+			}
+			defer admission()
+			current, err := os.Lstat(path)
+			if err != nil {
+				return false, err
+			}
+			if !os.SameFile(info, current) || !current.ModTime().Equal(info.ModTime()) || current.Size() != info.Size() {
+				return false, nil
 			}
 			if err := ctx.Err(); err != nil {
 				return false, err
@@ -214,18 +221,13 @@ func (c *SharedInputCache) budgetCandidates(ctx context.Context) (diskBudgetCand
 						return false, err
 					}
 				}
-				gate, err := mode.lock(&c.cache, "admission")
-				if err != nil || gate == nil {
-					return false, err
-				}
-				defer gate()
 				if err := ctx.Err(); err != nil {
 					return false, err
 				}
 				if mode == previewPrune {
 					return true, nil
 				}
-				return true, RemoveOwnedTree(path)
+				return true, removeOwnedTreeBelow(c.cache.Root, path)
 			}})
 			continue
 		}
@@ -277,18 +279,13 @@ func (c *SharedInputCache) budgetCandidates(ctx context.Context) (diskBudgetCand
 					return false, err
 				}
 			}
-			gate, err := mode.lock(&c.cache, "admission")
-			if err != nil || gate == nil {
-				return false, err
-			}
-			defer gate()
 			if mode == previewPrune {
 				return true, nil
 			}
 			if err := ctx.Err(); err != nil {
 				return false, err
 			}
-			if err = RemoveOwnedTree(path); err != nil {
+			if err = removeOwnedTreeBelow(c.cache.Root, path); err != nil {
 				return true, err // Removal may have freed part of the tree.
 			}
 			c.mu.Lock()
