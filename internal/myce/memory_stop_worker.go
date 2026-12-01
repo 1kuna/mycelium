@@ -25,11 +25,6 @@ func (p memoryStopProbe) keepGB() float64 {
 // memory recovered in 55.320 ms. The entire fixture took 0.20 s and recovered
 // host RAM as well. Growth rates are from real attempts on the same kind.
 var memoryStopProbes = map[string]memoryStopProbe{
-	shadowLinuxDiscrete + "/xpu/card": {
-		fastestGBPerSecond: 1.779656,
-		detection:          deviceMemorySamplePeriod + attemptMemorySamplePeriod,
-		killToFree:         60 * time.Millisecond,
-	},
 	shadowLinuxDiscrete + "/xpu/ram": {
 		fastestGBPerSecond: 1.062778,
 		detection:          deviceMemorySamplePeriod + attemptMemorySamplePeriod,
@@ -99,6 +94,14 @@ func linuxCPUStopKeep(m *Machine) float64 {
 }
 
 func cardStopKeep(platform string) float64 {
+	if platform == "xpu" {
+		// #2468: p95 of each real attempt's largest increase between
+		// five-second card readings (377 attempts). Keep the whole step.
+		// The session's largest average slope covers sampler handoff and
+		// the 55.320 ms recovery, rounded up to 60 ms, after that reading.
+		const stepGB, slope = 6.138561, 1.779656
+		return stepGB + slope*(attemptMemorySamplePeriod+60*time.Millisecond).Seconds()
+	}
 	return qualifiedStopKeep(shadowLinuxDiscrete+"/"+platform+"/card", deviceMemorySamplePeriod+attemptMemorySamplePeriod)
 }
 
