@@ -13,8 +13,9 @@ import (
 
 type plannerRoute struct{ job, machine, variant string }
 type plannerOffer struct {
-	job    *Job
-	target *Machine
+	job     *Job
+	target  *Machine
+	prepare bool
 }
 
 func (q *Queue) plannerReports() []*Machine {
@@ -62,9 +63,13 @@ func (q *Queue) checkinPlannerOffers(m *Machine, reply *Reply, timing *queueUpda
 				continue
 			}
 			o.target = targets[index]
-			if q.offerPolicyHold(job, o.target) != nil || q.plannerLaunchWait(o.job, o.target, q.placementScan()).Kind != "" {
+			if q.offerPolicyHold(o.job, o.target) != nil || q.plannerLaunchWait(o.job, o.target, q.placementScan()).Kind != "" {
 				continue
 			}
+		}
+		if o.prepare {
+			reply.EnvironmentPlan = q.environmentPlan(o.target)
+			return
 		}
 		if q.offerExtensionPreparationBeforeAssignment(m, o.target, o.job, reply) {
 			return
@@ -228,6 +233,10 @@ func (q *Queue) plannerDemand(j *Job, match PriorityMatch) planner.Job {
 	tier := planner.Tier(len(q.effectivePriorityPolicy().Tiers) - 1 - match.Index)
 	pj := planner.Job{ID: j.ID, Project: j.Spec.Project, Tier: tier, QueuedAt: j.Queued,
 		Front: int(j.Front), Continuation: j.Dependency != nil}
+	if p := j.PreemptionPlacement; p != nil && len(p.Releases) != 0 {
+		m := q.s.Machines[p.Machine]
+		pj.ReleasedTurn = m != nil && !m.Gone && m.Session == p.Session && !q.preemptionTargetLostDisk(j)
+	}
 	if j.Spec.Deadline != nil {
 		pj.Deadline = *j.Spec.Deadline
 	}
@@ -238,7 +247,7 @@ func (q *Queue) plannerOrder(j *Job) planner.Job {
 	match := q.priorityMatch(j.Spec)
 	pj := q.plannerDemand(j, match)
 	key := fairUsageKey(match.Tier, fairResourceFamily(j.Spec), j.Spec.Project)
-	pj.Fairness = int(decayed(q.s.FairUsage[key], q.clock.Now()) / q.weight(j.Spec.Project))
+	pj.Fairness = decayed(q.s.FairUsage[key], q.clock.Now()) / q.weight(j.Spec.Project)
 	return pj
 }
 
@@ -282,7 +291,7 @@ func (q *Queue) plannerJob(j *Job, reports []*Machine, targets map[string][]*Mac
 	} else if j.OutputAdmissionPending {
 		pj.Blocker = plannerPolicyReason(q.diskWait(j, ""))
 	} else if needsNASCheckpoint(j) && !q.checkpointsAvailable() {
-		pj.Blocker = planner.Reason{Kind: planner.NeedsOwner, Code: "checkpoint_root", Detail: "queue checkpoint storage is unavailable", Next: "restore the queue's checkpoint storage mount"}
+		pj.Blocker = planner.Reason{Kind: planner.NeedsOwner, Code: "checkpoint_root", Detail: "queue NAS checkpoint storage is unavailable", Next: "restore the queue's checkpoint storage mount"}
 	} else if q.sharedFileHold(j) {
 		pj.Blocker = planner.Reason{Kind: planner.NeedsOwner, Code: "file_store_capacity", Detail: "waiting for file store capacity"}
 	}
@@ -324,6 +333,12 @@ func (q *Queue) plannerJob(j *Job, reports []*Machine, targets map[string][]*Mac
 			v := plannerVariant(q, candidate, target)
 			v.PreferenceMisses, _ = placementPreferences(j, target)
 			v.Wait = wait
+			prepare := v.Preparing && wait.Kind == ""
+			// A ready, paid preparation claims this check-in's turn. Execution
+			// still needs the builder's ready report and an ordinary new offer.
+			if prepare {
+				v.Preparing = false
+			}
 			if wait.Kind == "" {
 				q.admissionTrace.record(j.ID, target, AdmissionNotSelected, predicateSelectionOrder)
 			} else if wait.Code != "" {
@@ -341,10 +356,17 @@ func (q *Queue) plannerJob(j *Job, reports []*Machine, targets map[string][]*Mac
 				scan.measuredRoutes[target][j.ID] = true
 			}
 			if wait.Kind == "" {
-				offers[plannerRoute{j.ID, m.ID, v.ID}] = plannerOffer{candidate, target}
+				offers[plannerRoute{j.ID, m.ID, v.ID}] = plannerOffer{candidate, target, prepare}
+			} else {
+				continue
 			}
 			e := pj.Estimates[m.ID]
 			e.Cached = e.Cached || affinity(candidate, target) > 0
+			e.ModelReady = e.ModelReady || modelLoaded(candidate, target)
+			setup := q.loadSeconds(candidate.Spec.Needs.Model, target) + environmentSeconds(candidate, target)
+			if setup > 0 && setup < float64(math.MaxInt64)/float64(time.Second) {
+				e.Setup = time.Duration(setup * float64(time.Second))
+			}
 			seconds := j.Spec.ExpectedMinutes * 60
 			if estimate, ok := q.estimateCompletion(j, target); ok {
 				seconds = estimate.seconds
@@ -359,7 +381,7 @@ func (q *Queue) plannerJob(j *Job, reports []*Machine, targets map[string][]*Mac
 			pj.Estimates[m.ID] = e
 		}
 	}
-	if scan != nil && scan.measuredRoutes != nil && len(pj.Estimates) > 1 && j.Spec.Needs.cpuOnly() {
+	if scan.measuredRoutes != nil && len(pj.Variants) > 1 && j.Spec.Needs.cpuOnly() {
 		q.placementLiveness(scan)
 		for i, v := range pj.Variants {
 			o, ok := offers[plannerRoute{j.ID, v.Machine, v.ID}]
@@ -372,9 +394,17 @@ func (q *Queue) plannerJob(j *Job, reports []*Machine, targets map[string][]*Mac
 		}
 	}
 	key := fairUsageKey(match.Tier, family, j.Spec.Project)
-	pj.Fairness = int((decayed(q.s.FairUsage[key], q.clock.Now()) + float64(active[key])) / q.weight(j.Spec.Project))
+	pj.Fairness = (decayed(q.s.FairUsage[key], q.clock.Now()) + float64(active[key])) / q.weight(j.Spec.Project)
 	if len(pj.Variants) == 0 {
 		pj.Blocker = q.enrolledRouteWait(j)
+		if pj.Blocker.Kind == "" && j.Spec.hardHostPin() && len(j.Spec.ExcludedMachines) > 0 {
+			pj.Blocker = planner.Reason{Kind: planner.CannotRun, Code: "excluded_machines",
+				Detail: "excluded machines: " + strings.Join(j.Spec.ExcludedMachines, ", ")}
+		}
+		if g := j.Spec.Needs.GPU; pj.Blocker.Kind == "" && g != nil && hardDevicePin(j.Spec) && len(g.Devices) > 0 {
+			pj.Blocker = planner.Reason{Kind: planner.CannotRun, Code: "no_matching_device",
+				Detail: "selected devices: " + strings.Join(g.Devices, ", ")}
+		}
 	}
 	return pj
 }
@@ -512,20 +542,36 @@ func (q *Queue) plannerCandidate(j *Job, m *Machine, scan *placementScan) (*Job,
 			}
 			continue
 		}
+		if j.Spec.extensionJob() || candidate.CPUFallbackFrom != nil {
+			policy = q.offerPolicyHold(candidate, m)
+		}
 		if policy != nil {
+			// The named reservation still owns its wait. Keep the measured
+			// comparison with its draining owners for startup expiry evidence.
+			if policy.Kind == "reservation" && q.memoryAdmissionCapture != nil {
+				for _, r := range q.s.Reservations {
+					if r.Job == j.ID && r.active() && r.Target.matchesTarget(m) {
+						candidate = q.sizeQualifiedCandidate(j, candidate, m, i)
+						break
+					}
+				}
+			}
 			if policy.Kind == hostAvoidanceHold {
 				sized := q.sizeQualifiedCandidate(j, candidate, m, i)
 				if room := q.plannerPoolCapacity(sized, m); room.Kind != "" {
 					return sized, room
 				}
 			}
-			return candidate, plannerPolicyReason(policy)
+			if blocked == nil {
+				blocked, wait = candidate, plannerPolicyReason(policy)
+			}
+			continue
 		}
 		if !sharedInputsFit(candidate.Spec, m) {
 			continue
 		}
 		if !q.checkpointReady(candidate, m) {
-			return candidate, planner.Reason{Kind: planner.NeedsOwner, Code: "checkpoint_root", Detail: "waiting for saved progress storage"}
+			return candidate, planner.Reason{Kind: planner.NeedsOwner, Code: "checkpoint_root", Detail: "waiting for NAS checkpoint storage"}
 		}
 		if need := candidate.Spec.Needs.MinDeviceMemoryGB; m.GPU != "cpu" && m.TotalMemoryGB > 0 && need > m.TotalMemoryGB {
 			return candidate, planner.Reason{Kind: planner.CannotRun, Code: "device_capacity",
@@ -591,7 +637,7 @@ func (q *Queue) plannerLaunchWait(j *Job, m *Machine, scan *placementScan) plann
 	if why := sharedInputCacheReason(j.Spec, m, false); why != "" {
 		return planner.Reason{Kind: planner.NeedsOwner, Code: "shared_input_cache", Detail: why}
 	}
-	if !environmentReady(j, m) || q.environmentFailureBlocked(j, m) {
+	if q.environmentFailureBlocked(j, m) || !environmentReady(j, m) && !q.canPrepareReleasedTurn(j, m) {
 		if h := q.environmentHold(j, m); h != nil {
 			return plannerPolicyReason(h)
 		}
@@ -604,8 +650,15 @@ func (q *Queue) plannerLaunchWait(j *Job, m *Machine, scan *placementScan) plann
 		return planner.Reason{Kind: planner.CannotRun}
 	}
 	if why := hostFitFailure(m, j.Spec.Needs.MemoryGB, j.Spec.Needs.HostMemoryGB); why != "" {
-		if room := q.plannerPoolCapacity(j, m); room.Kind != "" {
-			return room
+		if why == "host memory" {
+			allowance := q.poolAllowance(m)
+			if pooledMemory(j) && (allowance > 0 || m.hostMemoryAllowanceActive || m.HostMemoryBudgetMeasured) &&
+				j.Spec.Needs.HostMemoryGB > allowance {
+				return planner.Reason{Kind: planner.NeedsYou, Code: "memory_capacity",
+					Detail: fmt.Sprintf("RAM needs %.3f GiB (typical %.3f GiB); host allowance %.3f GiB",
+						j.Spec.Needs.HostMemoryGB, memoryPools(j).RAM.TypicalGB, allowance)}
+			}
+			why = "" // The renderer uses the measured terms below.
 		}
 		return planner.Reason{Kind: planner.WaitingForMemory, Machine: m.ID, Pool: "ram",
 			Need:      plannerBytes(hostNeed(m, j.Spec.Needs.MemoryGB, j.Spec.Needs.HostMemoryGB)),
@@ -629,12 +682,28 @@ func (q *Queue) plannerLaunchWait(j *Job, m *Machine, scan *placementScan) plann
 			Measured: m.MemoryMeasured && m.MemoryError == ""}
 	}
 	if !cpuFits(j, m) || !q.batchCPUCeilingFits(j, m, scan) {
+		reason := m.CPUCapacityReason
+		if j.Spec.Needs.cpuOnly() {
+			if why := cpuTargetReason(m); why != "" {
+				reason = why
+			}
+		}
+		if reason == "" {
+			reason = fmt.Sprintf("CPU capacity: %d cores needed, %d cores unreserved of %d admitted",
+				jobCPUCharge(j, m), m.FreeCPUCores, m.EffectiveCPUCores)
+		}
 		return planner.Reason{Kind: planner.StartingSoon, Pool: "cores", Code: "cpu_allowance",
-			Detail: fmt.Sprintf("CPU capacity: %d cores needed, %d cores unreserved of %d admitted",
-				jobCPUCharge(j, m), m.FreeCPUCores, m.EffectiveCPUCores)}
+			Detail: reason}
+	}
+	if q.preemptionReleasesPending(j) || q.launchCapacityBlocked(j, m) || q.calls[j.ID] != nil {
+		return planner.Reason{Kind: planner.StartingSoon}
 	}
 	exclusiveBatch := !j.Spec.Needs.cpuOnly() || m.Devices == nil
-	if q.preemptionReleasesPending(j) || q.launchCapacityBlocked(j, m) || q.calls[j.ID] != nil || exclusiveBatch && !q.batchSlotFree(m, j) {
+	if exclusiveBatch && !q.batchSlotFree(m, j) {
+		if q.gpuSharingBlocked(j, m) {
+			return planner.Reason{Kind: planner.StartingSoon, Code: "gpu_sharing_throughput",
+				Detail: "waiting for a GPU slot due to measured same-family throughput"}
+		}
 		return planner.Reason{Kind: planner.StartingSoon}
 	}
 	if !q.fitsResources(j, m, m.FreeMemoryGB) {
@@ -643,11 +712,18 @@ func (q *Queue) plannerLaunchWait(j *Job, m *Machine, scan *placementScan) plann
 		}
 		return planner.Reason{Kind: planner.StartingSoon}
 	}
-	if head := q.hostBackfillBlocker(j, m, q.hostBackfillFences(scan)[hostID(m)]); head != nil {
+	fence := q.hostBackfillFences(scan)[hostID(m)]
+	if head := q.hostBackfillBlocker(j, m, fence); head != nil {
 		return planner.Reason{Kind: planner.StartingSoon, Code: "backfill_reservation",
 			Detail: "waiting for capacity reserved for job " + head.ID}
 	}
 	return planner.Reason{}
+}
+
+func (q *Queue) canPrepareReleasedTurn(j *Job, m *Machine) bool {
+	p := j.PreemptionPlacement
+	return p != nil && len(p.Releases) != 0 && p.Machine == m.ID && p.Session == m.Session && p.Device == m.Device &&
+		q.sharedFilesReady() && environmentCanRun(j, m) && q.environmentPreparationAvailable(m)
 }
 
 func (q *Queue) plannerPoolCapacity(j *Job, m *Machine) planner.Reason {
@@ -708,10 +784,9 @@ func plannerVariant(q *Queue, j *Job, m *Machine) planner.Variant {
 			pools.Card = &size.card
 		}
 	}
-	v.RAM = planner.Size{Minimum: plannerBytes(pools.MinimumGB),
-		Commitment: plannerBytes(max(pools.RAM.ChargeGB, pools.RAM.TypicalGB))}
+	v.RAM = planner.Size{Minimum: plannerBytes(pools.MinimumGB), Commitment: plannerBytes(max(pools.RAM.ChargeGB, minimumHostMemoryGB))}
 	if pools.Card != nil {
-		v.DeviceRAM.Commitment = plannerBytes(max(pools.Card.ChargeGB, pools.Card.TypicalGB))
+		v.DeviceRAM.Commitment = plannerBytes(pools.Card.ChargeGB)
 		v.DeviceRAM.Minimum = plannerBytes(j.Spec.Needs.MinDeviceMemoryGB / float64(v.Devices))
 		v.DeviceRAM.CommitmentKnown = m.Devices == nil && m.TotalMemoryGB > 0
 	}

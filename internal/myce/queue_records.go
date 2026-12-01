@@ -280,7 +280,9 @@ func (q *Queue) deleteJob(id string) {
 	if j != nil && q.records != nil {
 		q.records.jobCount--
 		if record := q.s.Submissions[q.records.bindings[id]]; record != nil && record.Kind == submissionBinding {
-			record.Job = j
+			if !record.FileCustodyPruned {
+				record.Job = j
+			}
 			if record.RemovedAt == nil {
 				removed := q.clock.Now()
 				record.RemovedAt = &removed

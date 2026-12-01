@@ -160,7 +160,7 @@ func TestKindApprovalAdmitsEveryHostOfThatKind(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if held.Hold == nil || held.Hold.Kind != productionParityHostHold || held.Hold.Owner != "consumer" || !strings.Contains(held.Reason, targetLabel(machineTarget(&otherKind))+" is not a machine kind the project approved") {
+	if held.Hold == nil || held.Hold.Kind != "needs_you" || held.DiagnosticCode != productionParityHostHold || held.Hold.Owner != "consumer" || !strings.Contains(held.Reason, targetLabel(machineTarget(&otherKind))+" is not a machine kind the project approved") {
 		t.Fatalf("refusal of the other kind is unclear: reason=%q hold=%+v", held.Reason, held.Hold)
 	}
 	if assigned := check(t, q, sameKind, nil).Job; assigned == nil || assigned.ID != queued.ID {

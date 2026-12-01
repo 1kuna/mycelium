@@ -28,7 +28,7 @@ func TestMemoryShadowProperties(t *testing.T) {
 						a.Growth, a.FootprintGB, a.HighWaterGB = growth, shadowGB(used+growth), used+growth
 						grown := MemoryShadowPool{Name: pool, CapacityGB: p.CapacityGB, FreeGB: shadowGB(*p.FreeGB - growth), Attempts: []MemoryShadowAttempt{a, b}}
 						grown.sum()
-						grown.forecast(&p, 1, 11)
+						grown.forecast(&p, 1, 11, true)
 						remaining := MemoryShadowPool{Name: pool, CapacityGB: p.CapacityGB, FreeGB: shadowGB(*grown.FreeGB + *a.FootprintGB), Attempts: []MemoryShadowAttempt{b}}
 						remaining.sum()
 						if *p.SlackGB != *grown.SlackGB || *grown.ForecastFreeGB < 0 ||

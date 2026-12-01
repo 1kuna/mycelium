@@ -1029,9 +1029,13 @@ func TestExtensionQualificationProgressesThroughRestartAndBusyHost(t *testing.T)
 	if retried.ID == successor.ID {
 		t.Fatal("cancelled successor was not retried")
 	}
-	// The restart requeued the other job; it ran again and now finishes.
-	if err := q.Complete(result(job(t, q, busy.ID), true)); err != nil {
-		t.Fatal(err)
+	// A restarted worker may have picked the other job again. Complete only
+	// an actual new attempt. The loop below handles still-queued work.
+	if current := job(t, q, busy.ID); current.State == "running" {
+		if current.Session != w.Machine.Session || current.Attempt <= busy.Attempt {
+			t.Fatal("restart did not replace the busy attempt", current.State, current.Attempt)
+		}
+		finish(t, q, current, true)
 	}
 	// Bounded: other queued work may take the freed card first and finish.
 	for range 6 {

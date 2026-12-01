@@ -4,11 +4,12 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestTierFairnessSharesSimultaneousCapacity(t *testing.T) {
 	t.Parallel()
-	q, _ := fixture(t)
+	q, clock := fixture(t)
 	if _, err := q.SetPriorityPolicy(0, examplePriorityPolicy()); err != nil {
 		t.Fatal(err)
 	}
@@ -18,6 +19,9 @@ func TestTierFairnessSharesSimultaneousCapacity(t *testing.T) {
 		s.Needs.Model = "warm"
 		submit(t, q, s)
 	}
+	// Give the first turn a stable FIFO winner. Keep the clock fixed across
+	// the two offers so only active reservations break equal fair usage.
+	clock.Advance(time.Nanosecond)
 	v := submit(t, q, projectSpec("verso"))
 	a, b := machine("one", "fake"), machine("two", "fake")
 	a.Models = []string{"warm"}
@@ -69,9 +73,9 @@ func TestTierFairnessFitBackfillAndHistoryIsolation(t *testing.T) {
 	if got := q.pick(&m); got == nil || got.ID != big.ID {
 		t.Fatal("unrelated history affected sharing", got)
 	}
-	order, reasons, _ := q.queueProjection()
-	if order[big.ID] != 1 || order[v.ID] != 2 || !strings.Contains(reasons[v.ID], "atlas goes first (verso is ahead of its fair share)") {
-		t.Fatal(order, reasons)
+	order, _, holds := q.queueProjection()
+	if order[big.ID] != 1 || order[v.ID] != 0 || holds[v.ID] == nil || holds[v.ID].Kind != "waiting_for_worker" {
+		t.Fatal("planner did not award the one free slot to the under-served project", order, holds[v.ID])
 	}
 }
 

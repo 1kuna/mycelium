@@ -262,7 +262,10 @@ func (s *workerMemoryShadow) sample(w Worker, m *Machine, raw float64, jobs []Jo
 		if s.previous != nil && at.Sub(s.at) < 2*checkinPeriod(w.Interval) {
 			for _, prior := range s.previous.Pools {
 				if p.Name == prior.Name && p.KeepGB == prior.KeepGB {
-					p.forecast(&prior, at.Sub(s.at).Seconds(), reaction)
+					// Dev runs alongside independent local workloads. Keep its
+					// physical pressure checks and attempt growth forecast, but
+					// do not project unrelated host activity into a dev stop.
+					p.forecast(&prior, at.Sub(s.at).Seconds(), reaction, !w.sharedCPUDev)
 					break
 				}
 			}
