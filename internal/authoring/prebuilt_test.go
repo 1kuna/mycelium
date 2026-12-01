@@ -28,8 +28,16 @@ func TestProfileOSOnlyPrebuiltError(t *testing.T) {
 		t.Fatal(err)
 	}
 	p := Profile{Spec: myce.Spec{Name: "binary", Project: "test", Class: "experiment", Targets: []myce.ExecutionTarget{{OS: "linux"}}, Run: myce.RunSpec{Command: []string{"./program"}}}, Source: filestore.Source{Directory: "source"}, Check: []string{"true"}}
-	_, err := PlanSubmission(t.Context(), root, p, []byte("binary-fixture"), nil, nil, SubmissionOverrides{}, io.Discard)
+	plan, err := PlanSubmission(t.Context(), root, p, []byte("binary-fixture"), nil, nil, SubmissionOverrides{}, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key, err := plan.Identify(t.Context(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = plan.Freeze(t.Context(), t.TempDir(), key)
 	if err == nil || !strings.Contains(err.Error(), "declare portable: true if this runs on any arch, or name the arch") || strings.Contains(err.Error(), root) {
-		t.Fatalf("plan lost actionable or sanitized reason: %v", err)
+		t.Fatalf("freeze lost actionable or sanitized reason: %v", err)
 	}
 }
