@@ -62,6 +62,9 @@ twice is one job. Pass `--key NAME` for an intentional repeat. After
 with the same key; uploads resume where they stopped. A new key can't fix a
 deterministic failure: fix the cause.
 
+A successful submit returns the accepted job and its priority policy. Use
+`myce status JOB_ID` to see the current blockers for a queued job.
+
 ## Environments
 
 Without an environment the command uses the worker's installed tools; list

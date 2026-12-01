@@ -663,6 +663,7 @@ func (q *Queue) planModels() {
 	// so rebuild the candidate facts before planning the next stop.
 	planned, handled := map[string]bool{}, map[string]bool{}
 	scan := q.placementScan()
+	turnsByTarget := map[string][]*Job{}
 	for {
 		winners := map[string]*Job{}
 		var turns []planner.Job
@@ -672,10 +673,29 @@ func (q *Queue) planModels() {
 			if planned[target] {
 				continue
 			}
-			j := q.plannerTurn(m, scan, handled)
-			if j == nil || q.calls[j.ID] != nil {
+			ordered, built := turnsByTarget[target]
+			if !built {
+				candidates := q.candidates(m, scan).jobs
+				demands := make([]planner.Job, 0, len(candidates))
+				byID := make(map[string]*Job, len(candidates))
+				for _, j := range candidates {
+					if !handled[j.ID] {
+						demands = append(demands, q.plannerOrder(j))
+						byID[j.ID] = j
+					}
+				}
+				for _, id := range planner.DemandOrder(demands) {
+					ordered = append(ordered, byID[id])
+				}
+			}
+			for len(ordered) > 0 && handled[ordered[0].ID] {
+				ordered = ordered[1:]
+			}
+			turnsByTarget[target] = ordered
+			if len(ordered) == 0 || q.calls[ordered[0].ID] != nil {
 				continue
 			}
+			j := ordered[0]
 			winners[target] = j
 			if !seen[j.ID] {
 				seen[j.ID] = true
@@ -690,6 +710,7 @@ func (q *Queue) planModels() {
 			planned[target] = true
 			if changed {
 				scan = q.placementScan()
+				clear(turnsByTarget)
 			}
 		}
 		handled[id] = true

@@ -41,6 +41,24 @@ func nextDemand(jobs []Job) string {
 	return best.ID
 }
 
+// DemandOrder gives the successive winners when removing a demand does not
+// debit its project. Release planning follows this order until custody changes.
+func DemandOrder(jobs []Job) []string {
+	work := make([]*pending, len(jobs))
+	items := make([]pending, len(jobs))
+	for i, j := range jobs {
+		items[i].job = j
+		work[i] = &items[i]
+	}
+	queue := order(work)
+	ids := make([]string, 0, len(jobs))
+	for queue.Len() > 0 {
+		ids = append(ids, queue.next().job.ID)
+		queue.advance(false)
+	}
+	return ids
+}
+
 func compareProjectJobs(a, b Job) int {
 	return cmp.Or(prefer(a.ReleasedTurn, b.ReleasedTurn), prefer(a.Continuation, b.Continuation),
 		prefer(!a.Deadline.IsZero(), !b.Deadline.IsZero()), a.Deadline.Compare(b.Deadline),

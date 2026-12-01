@@ -25,4 +25,9 @@ func TestPlaceRotatesProjectsAfterEachStart(t *testing.T) {
 	if want := []string{"priority", "first", "other", "second"}; !slices.Equal(started, want) {
 		t.Fatalf("starts %v, want %v", started, want)
 	}
+
+	// A release-only pass removes demand without charging its project a start.
+	if got, want := DemandOrder(s.Jobs), []string{"priority", "first", "second", "other"}; !slices.Equal(got, want) {
+		t.Fatalf("release order %v, want %v", got, want)
+	}
 }
