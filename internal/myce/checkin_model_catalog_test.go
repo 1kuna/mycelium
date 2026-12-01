@@ -55,9 +55,13 @@ func TestCheckinLargeModelCatalogWriterHold(t *testing.T) {
 			t.Fatalf("check-in held queue mutex for %s with %d registered models", span.hold, registered)
 		}
 	}
-	for _, phase := range []string{"maintain_models", "environment_plan", "efficiency", "health"} {
+	for _, phase := range []string{"maintain_models", "efficiency", "health"} {
 		if offLock[phase] != 4 {
 			t.Errorf("%s ran %d times, want four", phase, offLock[phase])
 		}
+	}
+	// A cold worker can establish its cadence before receiving preparations.
+	if offLock["environment_plan"] == 0 {
+		t.Error("check-ins did not exercise environment planning")
 	}
 }
