@@ -397,16 +397,15 @@ func InstallWithRollback(ctx context.Context, c ServiceConfig, executable, token
 	return rollback, err
 }
 
-// PreflightInstall checks the installer’s shared read-only prerequisites. The
+// previewInstall checks the installer’s shared read-only prerequisites. The
 // transaction repeats them at install time and keeps its own rollback snapshot.
-func PreflightInstall(ctx context.Context, c ServiceConfig, executable, token string, command func(context.Context, string, ...string) ([]byte, error)) error {
+func previewInstall(ctx context.Context, c ServiceConfig, executable, token string, command func(context.Context, string, ...string) ([]byte, error)) (*StoragePreflightFailure, error) {
 	plan, err := prepareInstall(ctx, c, executable, token, command, installFiles{}, nil)
 	if err != nil || c.SaveSettingsOnly {
-		return err
+		return nil, err
 	}
 	mode := plan.config.installStorageMode(installStoragePreview, plan.slotConfig)
-	_, err = prepareInstallStorage(ctx, plan.config, command, mode, nil)
-	return err
+	return prepareInstallStorage(ctx, plan.config, command, mode, nil)
 }
 
 type installPreparation struct {

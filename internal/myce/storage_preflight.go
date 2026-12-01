@@ -206,7 +206,7 @@ func prepareInstallStorage(ctx context.Context, c ServiceConfig, command func(co
 	if err != nil && ctx.Err() == nil && !errors.As(err, &typed) {
 		err = storageRefusal(preflightError("nas_unreachable", "storage", "storage validation failed; check the selected roots and permissions"), err)
 	}
-	// The CLI's first observation may own an outstanding syscall. Retain its
+	// The read-only preview may own an outstanding syscall. Retain its
 	// precise diagnostic when the second check can only report "pending".
 	if warning != nil && warning.Operation == "pending" && c.storageWarning != nil {
 		warning = sanitizeStorageFailure(c.storageWarning)
