@@ -335,6 +335,13 @@ def select(base):
                 'TestOneCommandEnrollmentEndToEnd', 'TestEnrollmentDrainHasSeparateInstallBudget',
                 'TestInstalledServiceArgv'))
             continue
+        if name in ('internal/authoring/resolve.go', 'internal/authoring/source_linkage.go', 'internal/authoring/native_metadata.go'):
+            packages.setdefault(pathlib.Path('internal/authoring'), set()).add('TestSpecResolveRejectsEscapingInputMappings')
+            packages.setdefault(pathlib.Path('cmd/myce'), set()).update((
+                'TestSpecResolveNativeAdapterMetadata', 'TestMachOLinkageResolveAndPortability',
+                'TestPortabilityCLIAdapterReadOnly', 'TestPortabilityCLINativeMetadataDoesNotExecute',
+                'TestPortabilityCLIRealAPILargeLock', 'TestScenarioWorker'))
+            continue
         if name == 'internal/authoring/conversion.go':
             packages.setdefault(pathlib.Path('cmd/myce'), set()).update((
                 'TestAdapterConvertNativeStarterAndDogfood', 'TestAdapterConvertQueueReadableInlineLock'))

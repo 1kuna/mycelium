@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"mycelium/internal/authoring"
 	"mycelium/internal/myce"
 	"net/http/httptest"
 	"os"
@@ -11,23 +12,6 @@ import (
 	"strings"
 	"testing"
 )
-
-func TestSpecResolveRejectsEscapingInputMappings(t *testing.T) {
-	root := t.TempDir()
-	input := filepath.Join(root, "input")
-	if err := os.WriteFile(input, []byte("x"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	for _, source := range []string{input, "../input"} {
-		s := myce.Spec{}
-		s.Inputs = map[string]string{"data": source}
-		var found submitterFindings
-		lowerInputs(&s, root, "files-from", &found)
-		if len(found.findings) != 1 || !strings.Contains(found.findings[0].Problem, "must be relative") || len(s.Inputs) != 0 {
-			t.Fatalf("submit/resolve mismatch: %+v", found)
-		}
-	}
-}
 
 func TestSpecResolveNativeAdapterMetadata(t *testing.T) {
 	root := t.TempDir()
@@ -60,7 +44,7 @@ entries:
 	if err := os.WriteFile(path, []byte(source), 0600); err != nil {
 		t.Fatal(err)
 	}
-	request, _, err := resolveInput(path, "", "", true)
+	request, _, err := authoring.ResolveInput(path, "", "", true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -97,7 +81,7 @@ func TestSpecResolveNativeSelectedSourceStaysUnknown(t *testing.T) {
 		if err := os.WriteFile(file, []byte(text), 0600); err != nil {
 			t.Fatal(err)
 		}
-		req, _, err := resolveInput(file, "", "", true)
+		req, _, err := authoring.ResolveInput(file, "", "", true)
 		if err != nil {
 			t.Fatal(err)
 		}

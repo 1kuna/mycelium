@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"mycelium/internal/authoring"
 	"mycelium/internal/myce"
 )
 
@@ -51,7 +52,7 @@ check: [true]
 func TestAuthoringOriginJobSpecCommandAndStatus(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "job.yaml")
 	conversionWrite(t, path, validJobYAML)
-	s, err := readJobSpec(path)
+	s, err := authoring.ReadJobSpec(path)
 	if err != nil || s.AuthoringOrigin != myce.OriginJobSpec {
 		t.Fatalf("job spec origin missing: %+v %v", s, err)
 	}
