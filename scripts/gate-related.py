@@ -332,6 +332,10 @@ def select(base):
             packages.setdefault(pathlib.Path('cmd/myce'), set()).update((
                 'TestInvitePrintsCommandWithoutCredential', 'TestInviteLANPublisherTrust'))
             continue
+        if name == 'internal/myce/client_result_files.go':
+            packages.setdefault(pathlib.Path('cmd/myce'), set()).update((
+                'TestInstalledClientDevResult', 'TestTerminalFindingInWaitAndResult', 'TestScenarioWorker'))
+            continue
         if name == 'internal/myce/client_result_recovery.go':
             packages.setdefault(pathlib.Path('cmd/myce'), set()).add('TestInstalledClientDevResult')
             continue
@@ -390,10 +394,11 @@ def select(base):
             continue
         if path.parent == pathlib.Path('internal/authoring'):
             packages.setdefault(pathlib.Path('internal/authoring'), set()).update((
-                'TestAdapterQuality', 'TestAdapterDeclaredIsolation', 'TestWallTimeAdapterLowering'))
+                'TestAdapterQuality', 'TestAdapterDeclaredIsolation', 'TestWallTimeAdapterLowering',
+                'TestAdapterNativeRecipeBeforeResultWrapping', 'TestAdapterPlatformNarrowing',
+                'TestProfileRequirementReasonsResolveAndAdapterSchema'))
             packages.setdefault(pathlib.Path('cmd/myce'), set()).update((
-                'TestAdapterStrictSelectedEntryAndLiteralArgs', 'TestAdapterNativeRecipeBeforeResultWrapping',
-                'TestProfileRequirementReasonsResolveAndAdapterSchema', 'TestRequirementReasonsRawJobStaleInventory',
+                'TestAdapterStrictSelectedEntryAndLiteralArgs', 'TestRequirementReasonsRawJobStaleInventory',
                 'TestScenarioWorker'))
             continue
         if path.parent == pathlib.Path('internal/scenario'):

@@ -13,7 +13,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -515,47 +514,5 @@ func TestAdapterComposedMemoryIdentity(t *testing.T) {
 			t.Fatal("changed composed command/environment reused memory identity")
 		}
 		previous = r.Spec.ProfileMemory
-	}
-}
-
-func TestAdapterNativeRecipeBeforeResultWrapping(t *testing.T) {
-	e := authoring.Entry{Spec: myce.Spec{Run: myce.RunSpec{Command: []string{"echo", "work"}}, Needs: myce.ResourceNeeds{MemoryGB: 1, Platform: myce.Platform{Required: []string{"cuda"}}}, Targets: []myce.ExecutionTarget{{OS: "linux", Arch: "amd64", Platform: "cuda"}}}, Checks: authoring.Checks{Result: []string{"true"}, Qualification: []string{"echo", "qualification"}}, Baselines: map[string]myce.ExtensionBaseline{"extension:work": {}}}
-	lower := func(entry authoring.Entry) (authoring.Profile, error) {
-		p, _, err := authoring.SelectEntry(authoring.Adapter{Project: "fixture", Default: "work", Entries: map[string]authoring.Entry{"work": entry}}, "")
-		return p, err
-	}
-	e.Needs.GPU = &myce.GPUSelection{Devices: []string{"0"}}
-	p, err := lower(e)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if advice := p.PlacementAdvisories(); len(advice) != 1 || !strings.HasPrefix(advice[0], "Device pin") {
-		t.Fatal("lowered native device pin bypassed advice", advice)
-	}
-	if got := p.Native.Variants[0].Needs.GPU.Devices; len(got) != 1 || got[0] != "0" {
-		t.Fatal("advice changed native device restriction", got)
-	}
-	p.RequirementReasons = map[string]string{"device": "architecture: diagnostic requires this physical device"}
-	if advice := p.PlacementAdvisories(); len(advice) != 0 {
-		t.Fatal("native device exception ignored", advice)
-	}
-	conflict := e
-	conflict.Targets = append(slices.Clone(e.Targets), myce.ExecutionTarget{OS: "darwin", Arch: "arm64", Platform: "metal"})
-	if _, err := lower(conflict); err == nil {
-		t.Fatal("native lowering widened required platforms")
-	}
-	v := authoring.Entry{Variants: []authoring.Variant{{Target: e.Targets[0], Needs: myce.ResourceNeeds{MemoryGB: 1}, Checks: e.Checks, Baselines: e.Baselines}}}
-	if _, err := lower(v); err == nil {
-		t.Fatal("result check manufactured a missing native main command")
-	}
-	v.Spec.After = &myce.PieceDependency{Job: "parent", Piece: "piece"}
-	v.Variants[0].Execution.Main.Command = []string{"echo", "work"}
-	if err := authoring.ValidateEntry(v); err == nil {
-		t.Fatal("variant result check bypassed after restriction")
-	}
-	v.Spec.After = nil
-	v.Variants[0].Execution.Main.Command = []string{""}
-	if _, err := lower(v); err == nil {
-		t.Fatal("result check manufactured an empty native executable")
 	}
 }
