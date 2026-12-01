@@ -312,6 +312,9 @@ def select(base):
                 'TestProfileUrgencyOverridesFrozenReceipt', 'TestAdapterStrictSelectedEntryAndLiteralArgs',
                 'TestProfileImportInterruptedAndRecovered', 'TestProfileQueueFailurePersistsIntent'))
             continue
+        if name == 'internal/myce/client_result_recovery.go':
+            packages.setdefault(pathlib.Path('cmd/myce'), set()).add('TestInstalledClientDevResult')
+            continue
         if name == 'internal/myce/client_authority.go':
             packages.setdefault(pathlib.Path('cmd/myce'), set()).update((
                 'TestCredentialFileDoesNotFallBackToFleetAuthority', 'TestDevSessionAuthorityPrecedence',
