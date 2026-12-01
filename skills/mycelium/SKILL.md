@@ -36,11 +36,14 @@ myce run --entry report --out accepted
   `.mycelium/receipts/` and your output folder; other untracked files refuse
   the run.
 - Convert existing profiles with `myce adapter convert`. Use
-  `myce extension init FOLDER` to scaffold an extension for the local OS.
-  Run `myce extension check` on the target worker to qualify it.
+  `myce extension init FOLDER` to scaffold a version 1 extension for the
+  local OS and architecture. Set the app command, check and outputs in
+  `extension.yaml`, then run `myce extension check` on the target worker.
 - Jobs write results as relative files in their directory and declare them
   as outputs. `--out DIR` waits, downloads each one and checks its size and
   SHA-256.
+- Use `myce run --class CLASS -- COMMAND` to set the class for an inline
+  command.
 - Rerunning the same entry adopts the same job. After a failure, fix the
   cause and pass `--key NEW` if the corrected run would otherwise replay it.
 - Without `--wait` or `--out`, an entry returns at once with a JSON receipt
