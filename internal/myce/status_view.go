@@ -545,7 +545,6 @@ func (q *Queue) projectStatusJob(stored *Job, call *ModelCall, order int, reason
 
 func (q *Queue) projectJobDiagnostics(j *Job, forStatus, jobReply bool) {
 	projectCommandStarted(j)
-	q.projectEfficiency(j)
 	j.YieldPlan = q.yieldProjection(j)
 	if j.State == "queued" && j.wait != nil && j.wait.code != "" {
 		j.DiagnosticCode = j.wait.code

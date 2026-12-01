@@ -136,6 +136,5 @@ type recordUndo struct {
 	catalogs        state // Borrow map containers; touched entries have detached undo.
 	machines        map[string]*Machine
 	health          []HealthAlert
-	efficiencyJSON  json.RawMessage
 	inputClaimsJSON json.RawMessage
 }

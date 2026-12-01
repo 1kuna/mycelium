@@ -260,9 +260,6 @@ func (q *Queue) persistUsage(timing *queueUpdateTiming, observationOnly, prepare
 	if q.persisted == nil {
 		q.persisted = map[string][]byte{}
 	}
-	if !observationOnly {
-		q.commitHistories()
-	}
 	q.commitPersistenceRoot(next)
 	changedJobs := false
 	for key, value := range next.records {

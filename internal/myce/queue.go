@@ -48,10 +48,6 @@ type state struct {
 	// Frozen accepted-contact validity is only for stopped-queue conversion.
 	// A running/restarted queue always requires live session contact evidence.
 	ContactEvidence    map[string]contactEvidence    `json:"contact_evidence,omitempty"`
-	EfficiencyAt       time.Time                     `json:"efficiency_at,omitempty"`
-	EfficiencyHosts    map[string]EfficiencyHost     `json:"efficiency_hosts,omitempty"`
-	EfficiencyHealth   map[string]efficiencyBaseline `json:"efficiency_health,omitempty"`
-	StrandedDemand     []StrandedDemand              `json:"stranded_demand,omitempty"`
 	PublicationHorizon time.Duration                 `json:"publication_horizon,omitempty"`
 	PublicationTimings *filePublicationTimings       `json:"publication_timings,omitempty"`
 	ToolInventories    map[string]toolInventoryFence `json:"tool_inventories,omitempty"`
@@ -290,15 +286,11 @@ type Queue struct {
 	contactTransaction   *contactTransaction // Lazy, per-worker undo while q.mu owns a transaction.
 
 	persistencePageBytes    int
-	histories               *historySnapshot // Measurement histories as SQLite holds them (history_persistence.go).
-	historiesPending        *historySnapshot
-	efficiencyHealthJSON    json.RawMessage            // Same immutable generation as s.EfficiencyHealth; q.mu.
 	fileInputClaimsJSON     json.RawMessage            // Same immutable generation as s.FileInputClaims; q.mu.
 	fileInputClaimsRevision uint64                     // Advances on edit, including a rolled-back edit; q.mu.
 	inputClaimRows          bool                       // Selected at startup, for the life of the queue.
 	persistedStateFields    map[string]json.RawMessage // Committed fragments only; q.mu.
 	persistedStateSize      int                        // Logical JSON size for evidence accounting; q.mu.
-	flushHistoriesNow       bool
 	observePersistence      func(queuePersistenceTiming)
 	observeQueueRow         func(string, []any)
 	inLockCommit            bool // One-release fallback, set at Open.
@@ -755,11 +747,6 @@ func (q *Queue) Close() error {
 	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	if q.sharedWriter == nil || !q.sharedWriter.disabled.Load() {
-		if flushErr := q.flushHistories(); flushErr != nil {
-			err = errors.Join(err, fmt.Errorf("write measurement histories at close: %w", flushErr))
-		}
-	}
 	if q.usageReader != nil {
 		err = errors.Join(err, q.usageReader.Close())
 	}
@@ -931,7 +918,6 @@ func (q *Queue) updateTransactionMode(ctx context.Context, fn func() error, timi
 		// Derive diagnostics from this transaction's journal. The writer turn
 		// keeps the inputs stable while readers can use the last commit.
 		_ = q.withoutQueueMutex(queueWriteJournaled, timing, true, func() error {
-			q.refreshEfficiency()
 			q.detectHealth()
 			return nil
 		})
@@ -1894,7 +1880,7 @@ func (q *Queue) TickContext(requestContexts ...context.Context) error {
 			q.controlCPU = cpu
 		}
 		q.applyRequestHealth(traffic)
-		q.applyEfficiencyDiagnostics(diagnostics)
+		q.applyPlacementNotices(diagnostics)
 		q.observeHealth("queue-files", !fileAvailable, delay, HealthAlert{Kind: "checkpoint_store_unavailable", Store: "queue-file-store"})
 		q.maintain()
 		q.maintainDeadEndWaits()

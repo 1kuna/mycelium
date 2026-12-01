@@ -40,8 +40,7 @@ type publishedStateRoot struct {
 	claimsRevision uint64
 	// These generations are replaced by diagnostics and copied on the first
 	// input-claim edit, so readers may borrow them across commits.
-	baselines map[string]efficiencyBaseline
-	claims    map[string]FileInputClaim
+	claims map[string]FileInputClaim
 }
 
 func readHeight(n *readNode) int {
@@ -262,7 +261,7 @@ func (r *readRecord) decode(key string) (any, error) {
 			out := &state{}
 			r.err = json.Unmarshal(r.data, out)
 			if r.stateRoot != nil {
-				out.EfficiencyHealth, out.FileInputClaims = r.stateRoot.baselines, r.stateRoot.claims
+				out.FileInputClaims = r.stateRoot.claims
 			}
 			r.value = out
 		case "submissions":
@@ -325,9 +324,6 @@ func (q *Queue) publishReadRecordChanges(next map[string][]byte, observationOnly
 			old := readGet(q.readRoot, key)
 			if old == nil || old.stateRoot == nil || old.stateRoot.claimsRevision != q.fileInputClaimsRevision || !encoded.equal(old.stateRoot.queueStateEncoding) {
 				root := &publishedStateRoot{queueStateEncoding: encoded, claimsRevision: q.fileInputClaimsRevision}
-				if len(q.s.EfficiencyHealth) > 0 {
-					root.baselines = q.s.EfficiencyHealth
-				}
 				if len(q.s.FileInputClaims) > 0 {
 					root.claims = q.s.FileInputClaims
 				}
@@ -593,8 +589,7 @@ type readGeneration struct {
 	err       error
 }
 
-// controlState reads the committed state without decoding the appended claim
-// and efficiency histories. These can be much larger than the active queue.
+// controlState reads committed state without decoding the appended file claims.
 func (g *readGeneration) controlState() (state, error) {
 	record := readGet(g.root, "state")
 	var result state

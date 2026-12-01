@@ -3,7 +3,57 @@ package myce
 import (
 	"slices"
 	"strings"
+	"time"
 )
+
+type placementNoticeReceipt struct {
+	notice  *PlacementNotice
+	queued  time.Time
+	session string
+	attempt int
+}
+
+func (q *Queue) placementNotices() map[string]placementNoticeReceipt {
+	var pending []*Job
+	for _, j := range q.liveJobs() {
+		if j.State == "queued" && !cancelled(j) && canHavePlacementNotice(j) {
+			pending = append(pending, j)
+		}
+	}
+	if len(pending) == 0 {
+		return nil
+	}
+	defer q.memoizeExtensionQualifications(nil)()
+	_, _, holds := q.queueProjection()
+	scan := q.placementScan()
+	var notices map[string]placementNoticeReceipt
+	for _, j := range pending {
+		h := holds[j.ID]
+		if h == nil || h.Kind == "waiting_for_worker" && h.code == "" {
+			continue
+		}
+		if n := q.placementNotice(j, scan); n != nil {
+			if notices == nil {
+				notices = make(map[string]placementNoticeReceipt)
+			}
+			notices[j.ID] = placementNoticeReceipt{notice: n, queued: j.Queued, session: j.Session, attempt: j.Attempt}
+		}
+	}
+	return notices
+}
+
+func (q *Queue) applyPlacementNotices(d *efficiencyDiagnostics) {
+	if d == nil || q.efficiencyView != nil && d.report.At.Before(q.efficiencyView.At) {
+		return
+	}
+	for id, receipt := range d.notices {
+		j := q.s.Jobs[id]
+		if j != nil && j.State == "queued" && !cancelled(j) && j.PlacementNotice == nil &&
+			j.Attempt == receipt.attempt && j.Session == receipt.session && j.Queued.Equal(receipt.queued) {
+			q.touchJob(id).PlacementNotice = receipt.notice
+		}
+	}
+}
 
 // PlacementNotice is frozen on the first actionable wait. It contains
 // inventory and code-owned guidance, never commands, paths or reason prose

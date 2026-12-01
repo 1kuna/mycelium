@@ -382,7 +382,7 @@ func retiredPredictionAlert(metric string) bool {
 func (q *Queue) detectHealth() {
 	defer q.bodyPhaseFinish("health", q.bodyPhaseStart())
 	for key := range q.s.Health.Conditions {
-		if strings.HasPrefix(key, "efficiency/") && retiredPredictionAlert(key[strings.LastIndex(key, "/")+1:]) {
+		if strings.HasPrefix(key, "efficiency/") {
 			delete(q.s.Health.Conditions, key)
 		}
 	}

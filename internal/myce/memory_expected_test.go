@@ -141,10 +141,6 @@ func TestMemoryExpectedWindowAnd2086(t *testing.T) {
 	if err := q.Complete(r); err != nil {
 		t.Fatal(err)
 	}
-	predictions := efficiencyPredictions(job(t, q, a.ID))
-	if len(predictions) != 1 || predictions[0].AcceptedHostPeakGB == nil || *predictions[0].AcceptedHostPeakGB != 20.62 {
-		t.Fatalf("efficiency used a different counting rule: %+v", predictions)
-	}
 	if got := q.currentMemoryEvidence().expected(key, 46.95, 96, true, false); got.ChargeGB != 20.62 {
 		t.Fatalf("old peak did not expire: %+v", got)
 	}

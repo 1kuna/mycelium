@@ -41,19 +41,6 @@ func deviceTelemetryReady(s *DeviceTelemetry, now time.Time) bool {
 	return deviceTelemetryFresh(s, now) && s.FreeGB != nil && s.ActivePercent != nil
 }
 
-// Test/explicit maintenance entry point; ordinary Tick shares its existing commit.
-func (q *Queue) updateEfficiencyDiagnostics(ctx context.Context) error {
-	d, err := q.prepareEfficiencyDiagnostics(ctx)
-	if err != nil {
-		return err
-	}
-	err = q.updateRequest(ctx, func() error { q.applyEfficiencyDiagnostics(d); return nil }, nil)
-	if err == nil {
-		q.publishEfficiencyDiagnostics(d)
-	}
-	return err
-}
-
 func EvaluateEnrollment(receipt EnrollmentReceipt, o EnrollmentObservation) (string, error) {
 	return evaluateEnrollmentVersion(receipt, o, BuildVersion)
 }

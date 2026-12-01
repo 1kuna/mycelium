@@ -43,15 +43,11 @@ func seedQueueRootFixture(t *testing.T, q *Queue) {
 	t.Helper()
 	if err := q.update(func() error {
 		seedRetainedInputClaims(q, 64)
-		q.s.EfficiencyHealth = make(map[string]efficiencyBaseline, 80)
-		for i := range 80 {
-			q.s.EfficiencyHealth[fmt.Sprintf("baseline-%04d", i)] = efficiencyBaseline{Observed: true, At: q.clock.Now(), History: alertSeries{1, 2, 3}}
-		}
 		return nil
 	}); err != nil {
 		t.Fatal(err)
 	}
-	for _, field := range []string{"file_input_claims", "efficiency_health"} {
+	for _, field := range []string{"file_input_claims"} {
 		key := fieldPrefix("state") + base64.RawURLEncoding.EncodeToString([]byte(field))
 		var size int
 		if err := q.db.QueryRow("SELECT length(data) FROM queue_state WHERE key=?", key).Scan(&size); err != nil || size <= q.persistencePageBytes {
@@ -64,7 +60,6 @@ func replaceQueueRootFixture(q *Queue) error {
 	return q.update(func() error {
 		q.s.Front = rootFixtureFront
 		delete(q.editInputClaims(rootFixtureClaim), rootFixtureClaim)
-		q.s.EfficiencyHealth = nil
 		return nil
 	})
 }
@@ -85,12 +80,12 @@ func assertQueueRootFixture(t *testing.T, q *Queue, updated bool) {
 	}
 	for _, s := range []state{q.s, disk, *view.(*state)} {
 		_, originalClaim := s.FileInputClaims[rootFixtureClaim]
-		wantClaims, wantBaselines, wantFront := 64, 80, int64(0)
+		wantClaims, wantFront := 64, int64(0)
 		if updated {
-			wantClaims, wantBaselines, wantFront = 63, 0, rootFixtureFront
+			wantClaims, wantFront = 63, rootFixtureFront
 		}
-		if s.Front != wantFront || originalClaim == updated || len(s.FileInputClaims) != wantClaims || len(s.EfficiencyHealth) != wantBaselines {
-			t.Fatalf("mixed or missing root fragments: updated=%t front=%d original=%t claims=%d baselines=%d", updated, s.Front, originalClaim, len(s.FileInputClaims), len(s.EfficiencyHealth))
+		if s.Front != wantFront || originalClaim == updated || len(s.FileInputClaims) != wantClaims {
+			t.Fatalf("mixed or missing root fragments: updated=%t front=%d original=%t claims=%d", updated, s.Front, originalClaim, len(s.FileInputClaims))
 		}
 	}
 }
@@ -108,7 +103,7 @@ func TestQueueRootKeepsPinnedAttachments(t *testing.T) {
 	}
 	assertQueueRootFixture(t, q, true)
 	pinned := before.(*state)
-	if _, ok := pinned.FileInputClaims[rootFixtureClaim]; !ok || len(pinned.EfficiencyHealth) != 80 {
+	if _, ok := pinned.FileInputClaims[rootFixtureClaim]; !ok {
 		t.Fatal("committing new fragments changed an older read generation")
 	}
 	if err := q.update(func() error {

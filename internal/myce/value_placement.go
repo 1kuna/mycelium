@@ -165,11 +165,10 @@ type placementScan struct {
 	livenessBuilds   int
 	candidateBuilds  int
 
-	memory             *memoryPlanningCache
-	hostBackfill       map[string]*hostBackfillDemand
-	unreleasableCPU    map[batchCPUKey]int
-	completion         *completionScan
-	portabilityTargets []idlePortabilityTarget // Only populated by detached hold and efficiency observations.
+	memory          *memoryPlanningCache
+	hostBackfill    map[string]*hostBackfillDemand
+	unreleasableCPU map[batchCPUKey]int
+	completion      *completionScan
 	// Placement policy can use retained storage evidence. Reuse each CPU
 	// route's answer from candidate building when projecting a release.
 	measuredRoutes map[*Machine]map[string]bool
