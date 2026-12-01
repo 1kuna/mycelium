@@ -124,7 +124,9 @@ func TestNativeIsolationCompatibility(t *testing.T) {
 		w, root, j := nativeCompatibilityFixture(t, "sidecars")
 		nativeCompatibilityExternal(t, &w, &j)
 		nativeCompatibilitySidecars(&j)
-		nativeCompatibilityRun(t, w, root, j, 30*time.Second)
+		// The two real sidecars and main must exchange their receipts and exit.
+		// The test runner bounds the journey across all three process lifecycles.
+		nativeCompatibilityRun(t, w, root, j, 0)
 	})
 }
 

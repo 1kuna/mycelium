@@ -18,6 +18,7 @@ import (
 // receives an actual queue 409. Authorization is not payload execution proof.
 func TestStartAuthorizationRefusalAfterStarted(t *testing.T) {
 	q, clock := fixture(t)
+	workerClock := &workerFakeClock{now: clock.Now()}
 	s := nativeSpec(t)
 	s.Priority, s.SubmissionKey = "production", "start-refusal"
 	s.Run.Env["NATIVE_TEST_BLOCK"] = "0"
@@ -38,7 +39,7 @@ func TestStartAuthorizationRefusalAfterStarted(t *testing.T) {
 	}))
 	defer server.Close()
 	w := recoveryWorker(t)
-	w.Clock, w.Machine, w.Client = clock, m, Client{URL: server.URL, Token: "test"}
+	w.Clock, w.Machine, w.Client = workerClock, m, Client{URL: server.URL, Token: "test"}
 	w.HostMemorySource = func(context.Context) (float64, error) { return 64, nil }
 	w.nativeListenerProbe = func(string, int) error { return nil }
 	store, err := w.openStore()
@@ -52,16 +53,35 @@ func TestStartAuthorizationRefusalAfterStarted(t *testing.T) {
 		t.Fatal("native start", err)
 	}
 	var r Result
-	select {
-	case f := <-p.done:
-		if f.err != nil {
-			t.Fatal(f.err)
+	finished := false
+	defer func() {
+		if !finished {
+			p.stop(workerClock.Now(), 0, true)
 		}
-		r = f.result
-	case <-time.After(testWaitTimeout):
-		p.stop(clock.Now(), 0, true)
-		t.Fatal("native refusal did not finish")
-	}
+	}()
+	await(t, func() bool {
+		select {
+		case f := <-p.done:
+			finished = true
+			if f.err != nil {
+				t.Fatal(f.err)
+			}
+			r = f.result
+			return true
+		default:
+		}
+		// Leave the clock frozen through authorization. Once cleanup records
+		// its deadline, expire that grace without waiting on wall time.
+		p.mu.Lock()
+		grace := waitTimestamp(p.stopAt)
+		p.mu.Unlock()
+		if grace != nil {
+			if remaining := grace.Sub(workerClock.Now()); remaining > 0 {
+				workerClock.Advance(remaining)
+			}
+		}
+		return false
+	})
 	c := r.ExecutionCause
 	if c == nil || c.Operation != "start_authorization" || c.Class != "admission_changed" || c.Predicate != "launch_authorization" || r.Success || !r.Interrupted {
 		t.Fatalf("wrong refusal: %+v", r)

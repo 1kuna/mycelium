@@ -507,10 +507,15 @@ func TestNativeWorkerCancellationPreparation(t *testing.T) {
 	if err := q.Cancel(j.ID); err != nil {
 		t.Fatal(err)
 	}
+	// Drive the worker's delivery and sidecar grace clock while observing the
+	// result. A full queue snapshot here takes a writer turn and ties how much
+	// grace elapses to the speed of SQLite commits on the test host.
 	await(t, func() bool {
-		clock.Advance(time.Millisecond)
-		got := job(t, q, j.ID)
-		return got.State == "cancelled" && got.ReleaseConfirmed
+		clock.Advance(10 * time.Millisecond)
+		q.mu.RLock()
+		defer q.mu.RUnlock()
+		got := q.s.Jobs[j.ID]
+		return got != nil && got.State == "cancelled" && got.ReleaseConfirmed
 	})
 	if result := run.result(t); !result.Interrupted || result.ReleasePending {
 		t.Fatal(result)
