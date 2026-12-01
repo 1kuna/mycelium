@@ -33,5 +33,9 @@ jobs:
         run: |
           go build ./...
           go vet ./...
-          go test -race -count=1 ./internal/myce ./cmd/myce -run '^TestScenario'
+          # The dev worker scenario exercises live checkpoint handoff.
+          # Keep its disposable state off the runner's slow durable disk.
+          scenario_tmp=$(mktemp -d /dev/shm/myce-scenario.XXXXXXXX)
+          trap 'rmdir -- "$scenario_tmp"' EXIT
+          MYCE_TEST_SCENARIO_TMPDIR="$scenario_tmp" go test -race -count=1 ./internal/myce ./cmd/myce -run '^TestScenario'
           python3 scripts/check-doc-links.py
