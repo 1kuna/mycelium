@@ -219,6 +219,7 @@ work and must survive their own restarts, see
 | What a job can and can't reach on a machine | [Native isolation](native-isolation.md) |
 | Building and testing Mycelium itself | [Development](development.md) |
 | What gets fixed next, and in what order | [Plan](plan-magical.md) |
+| How the queue core rewrite is built and swapped | [Queue core design](design-queue-core.md) |
 | Qualifying a NAS to hold the shared queue database | [NAS qualification](shared-queue-nas-qualification.md) |
 
 For Python, install `./clients/python` into your project's Python 3.10+

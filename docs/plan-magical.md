@@ -471,7 +471,8 @@ the Macs.
 
 ### 6. Queue core: facts in, everything else computed
 
-[Tracking issue #2469](https://github.com/1kuna/mycelium/issues/2469)
+[Tracking issue #2469](https://github.com/1kuna/mycelium/issues/2469) ·
+[design](design-queue-core.md)
 
 **Problem.** Check-ins and submits queue behind one lock that also does
 bookkeeping; one job per check-in; all history in memory; 41% of stopped
