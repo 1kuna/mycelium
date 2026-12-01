@@ -159,25 +159,6 @@ func (q *Queue) launchCapacityBlocked(j *Job, m *Machine) bool {
 	return h.Evidence == q.launchCapacityEvidence(j, m)
 }
 
-// The pending launch-capacity wait. A refusal whose launching attempt carried
-// measured helper charge beyond its reservation is its own kind.
-func launchCapacityHold(j *Job) *Hold {
-	detail := "waiting for launch capacity or exact release; unchanged capacity evidence is not re-offered"
-	for _, w := range j.LaunchCapacityWait {
-		if w.Attempt != j.Attempt || w.Admission == nil {
-			continue
-		}
-		if d := w.Admission; d.Subcheck == memoryWaitReason {
-			available := "unknown"
-			if d.Available != nil {
-				available = fmt.Sprintf("%.3f GiB", *d.Available)
-			}
-			return newHold(memoryWaitReason, fmt.Sprintf("needs %.3f GiB, available %s, keep %.3f GiB, outstanding reservations %.3f GiB", d.Required, available, d.KeepGB, d.HeldGB))
-		}
-	}
-	return newHold("launch_capacity", detail)
-}
-
 func (q *Queue) launchCapacityPending(j *Job) bool {
 	if len(j.LaunchCapacityWait) == 0 {
 		return false

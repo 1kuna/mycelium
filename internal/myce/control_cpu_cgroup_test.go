@@ -160,14 +160,20 @@ func TestControlCPUReserveConstrainsCheckinAdmission(t *testing.T) {
 	if ledger.CPUInUseCores != 3 || ledger.EffectiveCPUCores != 2 {
 		t.Fatalf("subsequent measured control use did not explain the excess: %d charged, %d admitted", ledger.CPUInUseCores, ledger.EffectiveCPUCores)
 	}
-	next := submit(t, q, cpuSpec(1, 1))
+	pinned := cpuSpec(1, 1)
+	pinned.AllowedMachines = []string{local.ID}
+	pinned.RequirementReasons = map[string]string{"host": "data_residency: only the local queue host has the inputs"}
+	next := submit(t, q, pinned)
 	if got := check(t, q, local, assigned); got.Job != nil {
 		t.Fatalf("over-budget ledger admitted another job: %s", got.Job.ID)
 	}
-	h := cpuWait(next, map[string]*Machine{local.ID: ledger})
-	want := fmt.Sprintf("2 admitted (3 charged), %.2f measured control-plane cores reduce the configured allowance of 4", ledger.ControlPlaneCPUCores)
-	if h == nil || !strings.Contains(h.Detail, want) {
-		t.Fatalf("CPU hold did not explain the changed allowance: %+v", h)
+	waiting, err := q.jobSnapshot(next.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if waiting.DiagnosticCode != "cpu_allowance" || waiting.Hold == nil ||
+		!strings.Contains(waiting.Hold.Detail, "0 cores unreserved of 2 admitted") {
+		t.Fatalf("queued status did not explain the measured CPU allowance: %+v", waiting.Hold)
 	}
 	q.mu.Lock()
 	defer q.mu.Unlock()

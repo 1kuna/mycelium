@@ -114,26 +114,6 @@ func sharedEnvironmentRecipeFits(r EnvironmentRecipe) bool {
 		r.LockFile != "" && (r.Backend == "pixi" || r.Backend == "uv" || r.Backend == "")
 }
 
-// Use live pressure and retry evidence rather than the permanent-capacity
-// projection, which intentionally clears temporary pressure.
-func (q *Queue) sharedHostWaitReason(j *Job, target *Machine) string {
-	m := q.s.Machines[target.ID]
-	if why := q.sharedHostAdmissionRefusal(j, m); why != "" {
-		return why
-	}
-	if !environmentReady(j, target) {
-		if why := q.diskHeadroomReason(j, m); why != "" {
-			return why
-		}
-		if q.environmentFailureBlocked(j, target) {
-			if report := q.environmentHold(j, target); report != nil {
-				return report.Detail
-			}
-		}
-	}
-	return ""
-}
-
 // Hold the existing host CPU allowance exclusively while building. The build
 // and payload use separate turns, so their RAM charges cannot overlap.
 func (q *Queue) sharedHostEnvironmentPlan(m *Machine) []EnvironmentRecipe {

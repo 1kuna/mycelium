@@ -604,48 +604,6 @@ func extensionCandidates(j *Job, m *Machine, qualified, piece bool) ([]*Job, str
 func extensionCanRun(j *Job, m *Machine) bool {
 	return !j.Spec.extensionJob() || qualifiedExtension(j, m) != nil
 }
-func extensionWaitingReason(j *Job, machines map[string]*Machine) string {
-	if !j.Spec.extensionJob() {
-		return ""
-	}
-	if len(j.Extensions) == 0 {
-		return "waiting for an extension for " + j.Spec.workType()
-	}
-	reasons := []string{}
-	for _, m := range machines {
-		if !m.Gone && !m.Leaving && qualifiedExtension(j, m) != nil {
-			return ""
-		}
-		for _, e := range j.Extensions {
-			if reason := e.targetUnavailableReason(machineTarget(m)); reason != "" {
-				reasons = append(reasons, extensionKey(e)+": "+reason)
-				continue
-			}
-			for _, r := range m.EnvironmentReports {
-				if r.Key == extensionPreparationKey(e, m) {
-					if r.State == "failed" || r.State == "uploading" {
-						reasons = append(reasons, extensionKey(e)+": environment build failed: "+r.Error)
-					}
-					if r.State == "building" {
-						reasons = append(reasons, extensionKey(e)+": preparing environment")
-					}
-				}
-			}
-			for _, r := range m.ExtensionReports {
-				if r.Digest == e.Digest && r.Work == j.Spec.workType() && r.Reason != "" {
-					reasons = append(reasons, extensionKey(e)+": "+r.Reason)
-				}
-			}
-		}
-	}
-	slices.Sort(reasons)
-	reasons = slices.Compact(reasons)
-	message := "waiting for a qualified extension for " + j.Spec.workType()
-	if len(reasons) > 0 {
-		message += " (" + strings.Join(reasons, "; ") + ")"
-	}
-	return message
-}
 func compareExtensionOutput(actual, expected []byte, b ExtensionBaseline) error {
 	if b.Measure == "exact" {
 		if !bytes.Equal(actual, expected) {
