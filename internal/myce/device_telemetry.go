@@ -112,14 +112,12 @@ func xpuSnapshotFreeMemory(s *gpuTelemetrySnapshot) map[string]float64 {
 	return free
 }
 
+func xpuTelemetryDevice(d MachineDevice) bool {
+	return d.Platform == "xpu" && !d.UnifiedMemory && d.pciAddress != "" && d.Reason == ""
+}
+
 func (w Worker) sampleXPUTelemetry(ctx context.Context, p MachineProbe, devices []MachineDevice) {
-	if p.OS != "linux" {
-		return
-	}
-	eligible := func(d MachineDevice) bool {
-		return d.Platform == "xpu" && !d.UnifiedMemory && d.pciAddress != "" && d.Reason == ""
-	}
-	if !slices.ContainsFunc(devices, eligible) {
+	if p.OS != "linux" || !slices.ContainsFunc(devices, xpuTelemetryDevice) {
 		return
 	}
 	clock := w.Clock
@@ -135,7 +133,7 @@ func (w Worker) sampleXPUTelemetry(ctx context.Context, p MachineProbe, devices 
 	}
 	for i := range devices {
 		d := &devices[i]
-		if !eligible(*d) {
+		if !xpuTelemetryDevice(*d) {
 			continue
 		}
 		s := &DeviceTelemetry{At: at, Source: "read-only Xe broker VRAM; Xe PMU busiest hardware engine"}

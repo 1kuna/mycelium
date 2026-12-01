@@ -1252,7 +1252,6 @@ func (w Worker) runAttempts(stop context.Context, stopLocally context.CancelFunc
 				log.Print(progress.String())
 			}
 			ctx := observeCtx
-			inventory.requestTelemetry(slices.ContainsFunc(jobs, func(j Job) bool { return !j.Spec.Needs.cpuOnly() }))
 			m := cloneMachine(&w.Machine)
 			m.HygieneCollection = w.hygieneCollector.snapshot()
 			if w.modelSnapshots != nil {
@@ -1434,6 +1433,7 @@ func (w Worker) runAttempts(stop context.Context, stopLocally context.CancelFunc
 					m.Capabilities = append(m.Capabilities, measuredXPUCardCapability, measuredXPUGroupCapability)
 				}
 			}
+			inventory.requestTelemetry(&m, jobs)
 			if w.modelSnapshots != nil {
 				// Any worker with a snapshot cache fetches missing snapshots itself.
 				m.Capabilities = append(m.Capabilities, modelSnapshotsCapability, modelSnapshotResumeCapability)

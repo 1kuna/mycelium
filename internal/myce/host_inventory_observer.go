@@ -99,9 +99,12 @@ type hostInventoryObserver struct {
 	wake            chan struct{}
 }
 
-// Only sharing consumes physical XPU headroom. CPU and exclusive-device work
-// use their existing budgets/attempt counters; heartbeat is not sensor demand.
-func (m *hostInventoryObserver) requestTelemetry(demand bool) {
+// Measured XPU admission needs card headroom before the first assignment.
+// Other workers only need these samples while they hold accelerator work.
+func (m *hostInventoryObserver) requestTelemetry(machine *Machine, jobs []Job) {
+	demand := hasMeasuredXPU(machine) && slices.ContainsFunc(machine.Devices, func(d MachineDevice) bool {
+		return xpuTelemetryDevice(d) && d.MemoryMeasured
+	}) || slices.ContainsFunc(jobs, func(j Job) bool { return !j.Spec.Needs.cpuOnly() })
 	m.mu.Lock()
 	if m.telemetryDemand == demand {
 		m.mu.Unlock()
