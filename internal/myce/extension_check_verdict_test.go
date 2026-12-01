@@ -92,8 +92,12 @@ func TestExtensionRecheckWithoutVerdictKeepsQualification(t *testing.T) {
 						case "cancelled while queued":
 							cancelCaller() // the caller's own timeout
 						case "never admitted":
-							if got.Hold == nil || got.Hold.Kind != memoryWaitReason || got.Attempt != 0 {
-								t.Fatalf("expected a RAM wait before the worker contact aged: %s", got.Reason)
+							before, err := q.jobSnapshot(submitted.ID)
+							if err != nil {
+								t.Fatal(err)
+							}
+							if before.DiagnosticCode != memoryWaitReason || before.Attempt != 0 {
+								t.Fatalf("expected a typed memory wait before contact aged: %s (%s)", before.Reason, before.DiagnosticCode)
 							}
 							clock.Advance(time.Hour)
 							if err := q.Tick(); err != nil {
