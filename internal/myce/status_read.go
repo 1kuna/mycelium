@@ -434,7 +434,6 @@ func (q *Queue) captureObservationInputs(id string, options *statusOptions, borr
 	s := q.s
 	if id == "" && !borrowSettled {
 		v.efficiencyView = q.efficiencyView
-	} else if id != "" {
 	}
 	healthEvents, externalMemory := s.Health.Events, maps.Clone(s.ExternalMemory)
 	s.Health.Events, s.ExternalMemory = nil, nil
@@ -598,8 +597,6 @@ func (q *Queue) captureObservationInputs(id string, options *statusOptions, borr
 			s.Submissions[key] = &copy
 		}
 	}
-	// These diagnostic generations are replaced, never mutated in place.
-	// Their retained-fleet-sized copies do not belong under the queue mutex.
 	inputs := observationState{State: s, Models: q.models, Environments: q.environments, Calls: q.calls, Unreported: q.unreported}
 	if minimal {
 		inputs.Models, inputs.Environments, inputs.Calls, inputs.Unreported = ModelConfig{}, EnvironmentCatalog{}, nil, nil
