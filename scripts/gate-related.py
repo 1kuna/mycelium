@@ -327,6 +327,13 @@ def select(base):
             continue
         if path.parent == pathlib.Path('internal/skillbundle'):
             packages.setdefault(pathlib.Path('cmd/myce'), set()).add('TestSkillVersionAndReleaseCommandsDoNotRefresh')
+        if name in ('internal/myce/dev_command.go', 'internal/myce/client_parent.go'):
+            packages.setdefault(pathlib.Path('cmd/myce'), set()).update((
+                test for source in ('dev_command_test.go', 'dev_command_ready_test.go',
+                                    'dev_command_pty_test.go', 'wait_parent_test.go')
+                for test in re.findall(r'^func (Test\w+)\(',
+                                       (pathlib.Path('cmd/myce') / source).read_text(), re.M)))
+            continue
         if name == 'internal/myce/file_import_client.go':
             packages.setdefault(pathlib.Path('cmd/myce'), set()).add('TestProfileImportInterruptedAndRecovered')
             continue

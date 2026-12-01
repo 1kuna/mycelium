@@ -54,7 +54,7 @@ func TestDevCommandOnEnrolledMachine(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 			defer cancel()
 			var out, errOut bytes.Buffer
-			err := devCommandSession(ctx, []string{"sh", "-ec", `"$1" status; "$1" run -- echo hi; "$1" run -- sh -c 'env'`, "fixture", binary}, nil, &out, &errOut)
+			err := myce.DevCommandSession(ctx, []string{"sh", "-ec", `"$1" status; "$1" run -- echo hi; "$1" run -- sh -c 'env'`, "fixture", binary}, nil, &out, &errOut)
 			if err != nil {
 				t.Fatalf("dev run on an enrolled machine: %v\n%s%s", err, out.String(), errOut.String())
 			}

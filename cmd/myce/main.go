@@ -115,7 +115,7 @@ func runWithJoiningDiscovery(args []string, probe myce.MachineProbe, joiningDisc
 	if args[0] == "dev" && len(args) > 1 && args[1] == "--" {
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
-		return devCommandSession(ctx, args[2:], os.Stdin, os.Stdout, os.Stderr)
+		return myce.DevCommandSession(ctx, args[2:], os.Stdin, os.Stdout, os.Stderr)
 	}
 	if args[0] == "version" || args[0] == "--version" || args[0] == "-v" {
 		_, err := queueCLI(os.Stdout, os.Stderr, false).Dispatch(context.Background(), "version", args[1:])

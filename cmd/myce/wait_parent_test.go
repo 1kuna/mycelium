@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"io"
+	"mycelium/internal/myce"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -17,7 +18,7 @@ import (
 func TestWaitParentDeath(t *testing.T) {
 	var parent atomic.Int64
 	parent.Store(42)
-	ctx, cancel := waitParentContext(context.Background(), 42, time.Millisecond, func() int { return int(parent.Load()) })
+	ctx, cancel := myce.ContextUntilParentExit(context.Background(), 42, time.Millisecond, func() int { return int(parent.Load()) })
 	defer cancel()
 	if ctx.Err() != nil {
 		t.Fatal("living parent cancelled")
@@ -30,7 +31,7 @@ func TestWaitParentDeath(t *testing.T) {
 	}
 }
 func TestWaitParentAlreadyOrphaned(t *testing.T) {
-	ctx, cancel := waitParentContext(context.Background(), 1, time.Second, func() int { return 1 })
+	ctx, cancel := myce.ContextUntilParentExit(context.Background(), 1, time.Second, func() int { return 1 })
 	defer cancel()
 	if ctx.Err() == nil {
 		t.Fatal("already orphaned wait continued")

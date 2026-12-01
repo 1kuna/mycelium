@@ -1,4 +1,4 @@
-package main
+package myce
 
 import (
 	"context"
@@ -15,12 +15,21 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
-	"mycelium/internal/myce"
 )
 
+// DevCommandExit carries the child process status to the command entry point.
+type DevCommandExit struct {
+	Code  int
+	Cause error
+}
+
+func (e *DevCommandExit) Error() string { return e.Cause.Error() }
+func (e *DevCommandExit) Unwrap() error { return e.Cause }
+
+// DevCommandSession starts a command-scoped local queue and joins its teardown.
 // A command-scoped dev session needs neither an installed fleet nor a second
 // terminal. Its authority and state are private to this invocation.
-func devCommandSession(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer) (result error) {
+func DevCommandSession(ctx context.Context, args []string, in io.Reader, out, errOut io.Writer) (result error) {
 	if len(args) == 0 {
 		return errors.New("usage: myce dev -- <command> [args]")
 	}
@@ -29,25 +38,25 @@ func devCommandSession(ctx context.Context, args []string, in io.Reader, out, er
 		return err
 	}
 	token := rand.Text()
-	d, err := myce.StartDev(myce.DevConfig{Address: "127.0.0.1:0", Database: filepath.Join(root, "queue.db"),
+	d, err := StartDev(DevConfig{Address: "127.0.0.1:0", Database: filepath.Join(root, "queue.db"),
 		Checkpoints: filepath.Join(root, "checkpoints"), FileStore: filepath.Join(root, "files"),
 		Token: token, GPU: "fake", Workers: 2, MemoryGB: 8})
 	if err != nil {
-		return errors.Join(err, myce.RemoveOwnedTree(root))
+		return errors.Join(err, RemoveOwnedTree(root))
 	}
 	defer func() {
 		// Do not remove state unless all workers and the queue have joined.
 		closeErr := d.Close()
 		result = errors.Join(result, closeErr)
 		if closeErr == nil {
-			result = errors.Join(result, myce.RemoveOwnedTree(root))
+			result = errors.Join(result, RemoveOwnedTree(root))
 		}
 	}()
-	commandCtx, cancel := waitParentContext(ctx, os.Getppid(), time.Second, os.Getppid)
+	commandCtx, cancel := ContextUntilParentExit(ctx, os.Getppid(), time.Second, os.Getppid)
 	defer cancel()
 	if err := d.WaitReady(commandCtx); err != nil {
 		if commandCtx.Err() != nil {
-			return &exitError{130, err}
+			return &DevCommandExit{130, err}
 		}
 		return fmt.Errorf("dev workers did not become ready: %w", err)
 	}
@@ -103,7 +112,7 @@ func devCommandSession(ctx context.Context, args []string, in io.Reader, out, er
 			if commandCtx.Err() != nil {
 				code = 130
 			}
-			return &exitError{code, errors.New("dev command failed: " + strings.ReplaceAll(err.Error(), token, "[redacted]"))}
+			return &DevCommandExit{code, errors.New("dev command failed: " + strings.ReplaceAll(err.Error(), token, "[redacted]"))}
 		}
 		return nil
 	case err := <-d.Errors():

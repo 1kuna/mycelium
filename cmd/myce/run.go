@@ -14,7 +14,7 @@ func runCommand(ctx context.Context, args []string, out, errOut io.Writer) error
 	command := queueCLI(out, errOut, false)
 	parent := os.Getppid()
 	command.ParentContext = func(ctx context.Context) (context.Context, context.CancelFunc) {
-		return waitParentContext(ctx, parent, time.Second, os.Getppid)
+		return myce.ContextUntilParentExit(ctx, parent, time.Second, os.Getppid)
 	}
 	command.RunEntry = func(ctx context.Context, req cli.RunEntry) error {
 		overrides := profileOverrides{
