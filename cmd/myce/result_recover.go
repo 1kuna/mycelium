@@ -9,7 +9,6 @@ import (
 	"os"
 	"strings"
 
-	"mycelium/internal/cli"
 	"mycelium/internal/myce"
 )
 
@@ -42,7 +41,7 @@ func recoverResultCommand(ctx context.Context, args []string, errOut io.Writer) 
 	if c.HTTP != nil {
 		defer c.HTTP.CloseIdleConnections()
 	}
-	fail := func(err error) error { return cli.NewResultError("result_recovery_failed", err, c.Token) }
+	fail := func(err error) error { return myce.NewResultError("result_recovery_failed", err, c.Token) }
 	r, err := c.RecoverLocalResult(ctx, f.Arg(0), myce.LocalRecovery{
 		Root: *root, Key: *key, RequestedBy: *by, Reason: *reason, Attempt: *attempt,
 		Source: myce.RecoverySource{Kind: kind, Location: location}, Files: paths,

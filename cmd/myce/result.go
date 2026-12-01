@@ -4,10 +4,10 @@ import (
 	"context"
 	"io"
 
-	"mycelium/internal/cli"
+	"mycelium/internal/myce"
 )
 
-type ResultError = cli.ResultError
+type ResultError = myce.ResultError
 
 func resultCommand(ctx context.Context, args []string, errOut io.Writer) error {
 	if len(args) > 0 && args[0] == "recover" {

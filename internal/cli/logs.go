@@ -5,9 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net/url"
 	"strings"
-	"time"
 
 	"mycelium/internal/myce"
 )
@@ -30,76 +28,27 @@ func (a CLI) logs(ctx context.Context, args []string) error {
 	return LogsAfter(ctx, c.Client, f.Arg(0), *follow, *after, a.Out)
 }
 
-func LogsAfter(ctx context.Context, c myce.Client, id string, follow bool, after int64, out io.Writer) (err error) {
+func LogsAfter(ctx context.Context, c myce.Client, id string, follow bool, after int64, out io.Writer) error {
 	if after < 0 {
 		return errors.New("logs --after must be nonnegative")
 	}
-	defer func() {
-		if err != nil {
-			err = fmt.Errorf("%w; resume with: myce logs %s --after %d", err, id, after)
+	resolved, disabled, err := c.VisitJobLogs(ctx, id, &after, follow, func(chunk myce.Log) error {
+		label := fmt.Sprintf("attempt %d", chunk.Attempt)
+		if chunk.Attempt == 0 {
+			label = "attempt 0: environment failure"
 		}
-	}()
-	resolved, err := c.GetJob(ctx, id)
-	if err != nil {
+		text := "[" + label + "]\n" + chunk.Text
+		if !strings.HasSuffix(text, "\n") {
+			text += "\n"
+		}
+		_, err := io.WriteString(out, text)
 		return err
+	})
+	if err != nil {
+		return fmt.Errorf("%w; resume with: myce logs %s --after %d", err, resolved, after)
 	}
-	id = resolved.ID
-	if resolved.Spec.Logs == "none" {
+	if disabled {
 		fmt.Fprintln(out, "logs are disabled for this job (logs: none)")
-		return nil
 	}
-	for {
-		if err := DrainLogs(ctx, c, id, &after, out, true); err != nil {
-			return err
-		}
-		if !follow {
-			return nil
-		}
-		j, err := c.GetJobForWait(ctx, id)
-		if err != nil {
-			return err
-		}
-		if j.State == "succeeded" || j.State == "failed" || j.State == "cancelled" {
-			// Drain once more after observing completion, including the last
-			// worker log page published before its terminal result.
-			return DrainLogs(ctx, c, id, &after, out, true)
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(300 * time.Millisecond):
-		}
-	}
-}
-
-func DrainLogs(ctx context.Context, c myce.Client, id string, after *int64, out io.Writer, labelAttempts bool) error {
-	for {
-		var chunks []myce.Log
-		if err := c.Call(ctx, "GET", fmt.Sprintf("/api/jobs/%s/logs?after=%d", url.PathEscape(id), *after), nil, &chunks); err != nil {
-			return err
-		}
-		for _, chunk := range chunks {
-			text := chunk.Text
-			if c.Token != "" {
-				text = strings.ReplaceAll(text, c.Token, "[redacted]")
-			}
-			if labelAttempts {
-				label := fmt.Sprintf("attempt %d", chunk.Attempt)
-				if chunk.Attempt == 0 {
-					label = "attempt 0: environment failure"
-				}
-				text = "[" + label + "]\n" + text
-				if !strings.HasSuffix(text, "\n") {
-					text += "\n"
-				}
-			}
-			if _, err := io.WriteString(out, text); err != nil {
-				return err
-			}
-			*after = chunk.Seq
-		}
-		if len(chunks) < 256 {
-			return nil
-		}
-	}
+	return nil
 }

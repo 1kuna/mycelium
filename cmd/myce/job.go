@@ -27,6 +27,7 @@ func jobCommand(ctx context.Context, args []string, out io.Writer) error {
 	queue := f.String("queue", os.Getenv("MYCE_QUEUE"), "queue address")
 	joining := f.String("joining-file", os.Getenv("MYCE_JOINING_FILE"), "joining file")
 	token := f.String("token", os.Getenv("MYCE_TOKEN"), "queue token (prefer installed authority)")
+	f.Lookup("token").DefValue = ""
 	project := f.String("project", "", "owning project")
 	gb := f.Float64("host-memory-gb", 0, "host memory charge and hard limit in GiB")
 	by := f.String("by", "", "operator-asserted requester label")

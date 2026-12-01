@@ -43,7 +43,9 @@ func TestInstalledServiceArgv(t *testing.T) {
 		{"linux queue", "queue", queue},
 		{"linux card worker", "worker", cardWorker},
 		{"linux multi-device worker", "worker", multiDeviceWorker},
-		{"mac workers", "worker", nil},
+		{"mac worker 1", "worker", nil},
+		{"mac worker 2", "worker", nil},
+		{"mac worker 3", "worker", nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()
@@ -74,8 +76,6 @@ func TestInstalledServiceArgv(t *testing.T) {
 					}
 					args = append(args, value)
 				}
-				// Help is parsed after every deployed option and before service startup.
-				args = append(args, "--help")
 			}
 			ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
 			defer cancel()
@@ -85,12 +85,13 @@ func TestInstalledServiceArgv(t *testing.T) {
 			if strings.Contains(string(output), token) {
 				t.Fatal("service exposed credentials")
 			}
-			if len(tc.override) == 0 {
-				if err == nil || !strings.Contains(string(output), "heartbeat must be positive") {
-					t.Fatalf("expected the disposable worker to reach startup validation: %v\n%s", err, output)
-				}
-			} else if err != nil || !strings.Contains(string(output), "Usage of myce "+tc.override[0]) {
-				t.Fatalf("installed service argv failed to reach runtime help: %v\n%s", err, output)
+			// The disposable config reaches validation before a listener or worker starts.
+			want := "heartbeat must be positive"
+			if len(tc.override) != 0 {
+				want = "open models.yaml: no such file or directory"
+			}
+			if err == nil || !strings.Contains(string(output), want) {
+				t.Fatalf("installed service argv did not reach startup validation: %v\n%s", err, output)
 			}
 		})
 	}
