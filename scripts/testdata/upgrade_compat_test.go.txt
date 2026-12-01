@@ -26,6 +26,19 @@ import (
 	"time"
 )
 
+func TestMain(m *testing.M) {
+	// The native worker re-execs its own executable to enter the payload's
+	// isolation. Route that invocation the same way as the production CLI.
+	if len(os.Args) > 1 && os.Args[1] == "_native-exec" {
+		if err := NativeExec(os.Args[2:]); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(125)
+		}
+		os.Exit(0)
+	}
+	os.Exit(m.Run())
+}
+
 func TestUpgradeCompatProcess(t *testing.T) {
 	mode := os.Getenv("UPGRADE_MODE")
 	if mode == "" {
