@@ -2,6 +2,7 @@
 """Qualify two queue builds against a private SQLite backup on this host."""
 
 import argparse
+import base64
 import datetime
 import json
 import math
@@ -100,12 +101,14 @@ def seed_offer(backup, work, at):
     # A previous release has no live index. Removing any candidate index
     # would change the startup being measured, so use a pre-swap capture.
     with sqlite3.connect(backup) as state:
-        root = state.execute("SELECT data FROM queue_state WHERE key='state'").fetchone()
+        encoded_root = base64.urlsafe_b64encode(b"state").rstrip(b"=").decode()
+        root = state.execute("SELECT data FROM queue_state WHERE key IN ('state', ?)",
+                             (f"fields/{encoded_root}/",)).fetchone()
         if root and "live_jobs" in json.loads(root[0]):
             raise ValueError("seed the offer using a capture from the deployed pre-swap queue")
         state.execute("INSERT INTO queue_state(key,data) VALUES(?,?)",
                       ("jobs/" + SEED_ID, json.dumps(job).encode()))
-    (work / "seed-offer").write_text(SEED_WORKER)
+    (work / "seed-offer.json").write_text(json.dumps({"job": SEED_ID, "worker": SEED_WORKER}))
 
 
 def prepare_run(state, files, work, workers=None, seed_at=None):
@@ -175,6 +178,7 @@ def run_leg(binary, work, at):
             r"could not read replay custody from status|could not configure the replay catalog fingerprint|"
             r"queue maintenance loop failed during mixed replay|"
             r"snapshot has no reporting workers|snapshot workers disagree on the model catalog|"
+            r"seeded job was not offered to its worker|could not read the private offer fixture|"
             r"worker evidence could not be decoded|worker evidence does not match saved worker sessions|"
             r"check-in \d+ in sweep \d+ refused(?: \(HTTP \d+\))?)",
             result.stdout)

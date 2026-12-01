@@ -107,14 +107,17 @@ func TestReleaseQueueReplay(t *testing.T) {
 	if len(reports) == 0 {
 		t.Fatal("snapshot has no reporting workers")
 	}
-	if seed, err := os.ReadFile(filepath.Join(dir, "seed-offer")); err == nil {
-		worker := string(seed)
+	var seed struct{ Job, Worker string }
+	if raw, err := os.ReadFile(filepath.Join(dir, "seed-offer.json")); err == nil {
+		if json.Unmarshal(raw, &seed) != nil || seed.Job == "" || seed.Worker == "" {
+			t.Fatal("could not read the private offer fixture")
+		}
 		for _, m := range evidence.Machines {
-			if m.ID == worker {
+			if m.ID == seed.Worker {
 				t.Fatal("seeded worker conflicts with captured evidence")
 			}
 		}
-		m := cpuBackfillMachine(worker, 32)
+		m := cpuBackfillMachine(seed.Worker, 32)
 		m.ModelConfigHash = catalog
 		reports = append([]Checkin{{Machine: m, AttemptProtocol: keyedAttemptProtocol, period: time.Second}}, reports...)
 	} else if !errors.Is(err, os.ErrNotExist) {
@@ -176,6 +179,9 @@ func TestReleaseQueueReplay(t *testing.T) {
 		if round >= 2 && newOffers == 0 {
 			break
 		}
+	}
+	if seed.Job != "" && proof.Jobs[seed.Job] != seed.Worker {
+		t.Fatal("seeded job was not offered to its worker")
 	}
 	mixedReplayTraffic(t, q, client, reports, &proof)
 	data, err := json.Marshal(proof)
