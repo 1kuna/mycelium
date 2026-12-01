@@ -4,11 +4,12 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestTierFairnessSharesSimultaneousCapacity(t *testing.T) {
 	t.Parallel()
-	q, _ := fixture(t)
+	q, clock := fixture(t)
 	if _, err := q.SetPriorityPolicy(0, examplePriorityPolicy()); err != nil {
 		t.Fatal(err)
 	}
@@ -18,6 +19,9 @@ func TestTierFairnessSharesSimultaneousCapacity(t *testing.T) {
 		s.Needs.Model = "warm"
 		submit(t, q, s)
 	}
+	// Give the first turn a stable FIFO winner. Keep the clock fixed across
+	// the two offers so only active reservations break equal fair usage.
+	clock.Advance(time.Nanosecond)
 	v := submit(t, q, projectSpec("verso"))
 	a, b := machine("one", "fake"), machine("two", "fake")
 	a.Models = []string{"warm"}
