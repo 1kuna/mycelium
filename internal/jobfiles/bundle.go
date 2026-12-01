@@ -34,6 +34,7 @@ type BundleCache struct {
 	Fetch        func(context.Context, string, Ref, string) error
 	Admit        func(context.Context, Bundle, string) (release func(), err error)
 	BeforeBuild  func(context.Context) error
+	Progress     func(context.Context) error
 	BeforeCommit func(context.Context) error
 	DiscardTree  func(context.Context, string) error // Worker-local, mount-fenced removal.
 	OnReady      func(warm bool, files Manifest)
@@ -116,8 +117,57 @@ func (c BundleCache) prepareBundle(ctx context.Context, bundle Bundle) (string, 
 			return "", err
 		}
 	}
+	_, err = c.prepareStage(ctx, root, stage, bundle, func(files Manifest) error {
+		if c.BeforeCommit != nil {
+			if err := c.BeforeCommit(ctx); err != nil {
+				return err
+			}
+		}
+		if err := c.withMetadata(ctx, "admission", func() error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			return root.Rename(stage, bundle.Key)
+		}); err != nil {
+			return err
+		}
+		if err := syncDir(root, "."); err != nil {
+			return err
+		}
+		if c.OnReady != nil {
+			c.OnReady(false, files)
+		}
+		return nil
+	})
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(c.Dir, bundle.Key, "data"), nil
+}
+
+// PreparePrivate uses the same durable bundle record at the attempt's existing
+// private path. The attempt owns the directory and its execution fence.
+func (c BundleCache) PreparePrivate(ctx context.Context, bundle Bundle, name string) (string, error) {
+	if !relativeName(name) || filepath.Base(name) != name {
+		return "", errors.New("invalid private input name")
+	}
+	if err := os.MkdirAll(c.Dir, 0700); err != nil {
+		return "", err
+	}
+	root, err := os.OpenRoot(c.Dir)
+	if err != nil {
+		return "", err
+	}
+	defer root.Close()
+	if err := makeDirectories(root, name); err != nil {
+		return "", err
+	}
+	return c.prepareStage(ctx, root, name, bundle, nil)
+}
+
+func (c BundleCache) prepareStage(ctx context.Context, root *os.Root, stage string, bundle Bundle, publish func(Manifest) error) (string, error) {
 	ready := filepath.Join(stage, "ready.json")
-	_, err = readBundleRecord(ctx, root, ready)
+	_, err := readBundleRecord(ctx, root, ready)
 	var malformed *json.SyntaxError
 	if errors.As(err, &malformed) {
 		if err := remove(root, ready); err != nil {
@@ -164,7 +214,7 @@ func (c BundleCache) prepareBundle(ctx context.Context, bundle Bundle) (string, 
 	} else if err != nil {
 		return "", err
 	}
-	_, files, err := c.readyBundle(ctx, root, stage, bundle)
+	path, files, err := c.readyBundle(ctx, root, stage, bundle)
 	if err != nil {
 		return "", err
 	}
@@ -173,26 +223,12 @@ func (c BundleCache) prepareBundle(ctx context.Context, bundle Bundle) (string, 
 			return "", err
 		}
 	}
-	if c.BeforeCommit != nil {
-		if err := c.BeforeCommit(ctx); err != nil {
+	if publish != nil {
+		if err := publish(files); err != nil {
 			return "", err
 		}
 	}
-	if err := c.withMetadata(ctx, "admission", func() error {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		return root.Rename(stage, bundle.Key)
-	}); err != nil {
-		return "", err
-	}
-	if err := syncDir(root, "."); err != nil {
-		return "", err
-	}
-	if c.OnReady != nil {
-		c.OnReady(false, files)
-	}
-	return filepath.Join(c.Dir, bundle.Key, "data"), nil
+	return path, nil
 }
 
 func (c BundleCache) buildBundle(ctx context.Context, root *os.Root, stage string, bundle Bundle) error {
@@ -231,7 +267,7 @@ func (c BundleCache) buildBundle(ctx context.Context, root *os.Root, stage strin
 			return err
 		}
 	}
-	if err := freezeBundle(root, dir); err != nil {
+	if err := c.freezeBundle(ctx, root, dir); err != nil {
 		return err
 	}
 	signature, err := bundleSignature(filepath.Join(c.Dir, dir))
@@ -353,10 +389,13 @@ func verifyBundle(ctx context.Context, root *os.Root, dir string, files Manifest
 	return err
 }
 
-func freezeBundle(root *os.Root, dir string) error {
+func (c BundleCache) freezeBundle(ctx context.Context, root *os.Root, dir string) error {
 	dirs := []string{}
 	err := fs.WalkDir(root.FS(), dir, func(name string, entry fs.DirEntry, err error) error {
 		if err != nil {
+			return err
+		}
+		if err := c.bundleProgress(ctx); err != nil {
 			return err
 		}
 		if entry.IsDir() {
@@ -376,11 +415,21 @@ func freezeBundle(root *os.Root, dir string) error {
 		return err
 	}
 	for _, name := range slices.Backward(dirs) {
+		if err := c.bundleProgress(ctx); err != nil {
+			return err
+		}
 		if err := errors.Join(root.Chmod(name, 0500), syncDir(root, name)); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func (c BundleCache) bundleProgress(ctx context.Context) error {
+	if c.Progress != nil {
+		return c.Progress(ctx)
+	}
+	return ctx.Err()
 }
 
 func bundleSignature(dir string) (string, error) {

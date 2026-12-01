@@ -43,42 +43,42 @@ func TestSharedInputStagingArchiveProgressAndCancellation(t *testing.T) {
 					}
 					archive = compressed
 				}
-				source := filepath.Join(t.TempDir(), "archive")
-				if err := os.WriteFile(source, archive.Bytes(), 0600); err != nil {
-					t.Fatal(err)
-				}
+				nas := t.TempDir()
+				ref := sharedFixtureFile(t, nas, "archive", archive.String())
+				input := SharedInput{NAS: "archive", SHA256: ref.SHA256, SizeBytes: ref.SizeBytes,
+					Archive: format, UnpackedBytes: int64(len(payload))}
 				clock := &workerFakeClock{now: time.Date(2026, 10, 29, 12, 0, 0, 0, time.UTC)}
-				cache := &SharedInputCache{cache: EnvironmentCache{Root: t.TempDir(), Limit: 1 << 20, Clock: clock}}
-				if err := cache.cache.init(); err != nil {
-					t.Fatal(err)
-				}
 				ctx, cancel := context.WithCancel(context.Background())
 				defer cancel()
-				started := clock.Now()
-				published := false
-				err := cache.stageInput(ctx, func(ctx context.Context, stage string) error {
-					progress := ctx.Value(ioProgressKey{}).(func())
-					ctx = context.WithValue(ctx, ioProgressKey{}, func() {
-						clock.Advance(20 * time.Second)
-						progress()
-						if stopped {
-							cancel()
+				cache := &SharedInputCache{cache: EnvironmentCache{Root: t.TempDir(), Limit: 3 << 20, Clock: clock},
+					readNAS: func(f *os.File, b []byte) (int, error) {
+						n, err := f.Read(b[:min(128, len(b))])
+						if n > 0 {
+							clock.Advance(20 * time.Second)
+							if stopped {
+								cancel()
+							}
 						}
-					})
-					dest := filepath.Join(stage, "data")
-					if err := unpackSharedArchive(ctx, source, dest, format, int64(len(payload))); err != nil {
-						return err
-					}
-					_, err := identifyFileContext(ctx, filepath.Join(dest, "data"))
-					return err
-				}, func(string) error { published = true; return nil })
+						return n, err
+					}}
+				t.Cleanup(func() { _ = RemoveOwnedTree(cache.cache.Root) })
+				started := clock.Now()
+				dest, release, err := cache.Acquire(ctx, input, nas)
+				if release != nil {
+					defer release()
+				}
 				<-onlySharedStaging(t, cache).done
 				if stopped {
-					if !errors.Is(err, context.Canceled) || published {
+					if !errors.Is(err, context.Canceled) || dest != "" {
 						t.Fatal("archive ignored cancellation", err)
 					}
-				} else if err != nil || !published || clock.Now().Sub(started) <= checkpointAvailabilityStallBudget {
-					t.Fatal("active archive extraction/hashing did not renew progress", err, clock.Now().Sub(started))
+				} else {
+					if err != nil || clock.Now().Sub(started) <= checkpointAvailabilityStallBudget {
+						t.Fatal("active archive transfer did not renew progress", err, clock.Now().Sub(started))
+					}
+					if data, err := os.ReadFile(filepath.Join(dest, "data")); err != nil || !bytes.Equal(data, payload) {
+						t.Fatal("staged archive differed", err)
+					}
 				}
 			})
 		}
@@ -285,7 +285,7 @@ func TestSharedInputStagingMetadataProgressAndCancellation(t *testing.T) {
 		name string
 		run  func(context.Context, string) error
 	}{
-		{"read_only", makeSharedReadOnlyContext}, {"sync", syncModelDirectoryContext},
+		{"sync", syncModelDirectoryContext},
 	} {
 		for _, stop := range []bool{false, true} {
 			name := operation.name + map[bool]string{false: "/progress", true: "/cancel"}[stop]

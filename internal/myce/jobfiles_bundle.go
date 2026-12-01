@@ -28,10 +28,12 @@ func stageJobFileBundle(ctx context.Context, c *SharedInputCache, input SharedIn
 		}
 		stageErr = tracedSharedError(ctx, stageErr)
 	}()
+	bundle := jobFileBundle(c, input, nasRoot)
 	recovery, err := json.Marshal(sharedRecoverySource{Input: input, Root: nasRoot, Sources: input.sources, Model: input.model, Hub: input.hub})
 	if err != nil {
 		return "", err
 	}
+	bundle.Recovery = recovery
 	cache := jobfiles.BundleCache{
 		Cache: jobfiles.Cache{Dir: c.cache.Root, LockDir: filepath.Join(c.cache.Root, "locks"), Now: c.cache.Clock.Now},
 		Fetch: func(ctx context.Context, name string, ref jobfiles.Ref, dest string) error {
@@ -40,6 +42,7 @@ func stageJobFileBundle(ctx context.Context, c *SharedInputCache, input SharedIn
 		Admit: func(ctx context.Context, bundle jobfiles.Bundle, stage string) (func(), error) {
 			return c.admitJobBundle(ctx, bundle, stage)
 		},
+		Progress: sharedInputProgress,
 		BeforeBuild: func(ctx context.Context) error {
 			if c.beforeStage != nil {
 				c.beforeStage(ctx)
@@ -90,13 +93,6 @@ func stageJobFileBundle(ctx context.Context, c *SharedInputCache, input SharedIn
 			}
 		},
 	}
-	bundle := jobfiles.Bundle{Key: key, Files: jobFileManifest(input.Manifest), Source: jobfiles.Ref(input.ref()),
-		Archive: input.Archive, UnpackedBytes: input.UnpackedBytes, Recovery: recovery}
-	if input.ManifestFile != "" {
-		bundle.LoadManifest = func(ctx context.Context) (jobfiles.Manifest, error) {
-			return jobBundleManifest(ctx, c, input, nasRoot)
-		}
-	}
 	return c.watchBundle(ctx, key, func(ctx context.Context) (string, error) {
 		ctx = filestore.WithCopyProgress(ctx, ctx.Value(ioProgressKey{}).(func()))
 		dest, release, err := cache.AcquireBundle(ctx, bundle)
@@ -106,6 +102,37 @@ func stageJobFileBundle(ctx context.Context, c *SharedInputCache, input SharedIn
 		defer release() // The caller still holds the attempt's shared use lock.
 		return dest, nil
 	})
+}
+
+func jobFileBundle(c *SharedInputCache, input SharedInput, nasRoot string) jobfiles.Bundle {
+	bundle := jobfiles.Bundle{Key: input.key(), Files: jobFileManifest(input.Manifest), Source: jobfiles.Ref(input.ref()),
+		Archive: input.Archive, UnpackedBytes: input.UnpackedBytes}
+	if input.ManifestFile != "" {
+		bundle.LoadManifest = func(ctx context.Context) (jobfiles.Manifest, error) {
+			return jobBundleManifest(ctx, c, input, nasRoot)
+		}
+	}
+	return bundle
+}
+
+func stagePrivateJobBundle(ctx context.Context, w Worker, input SharedInput, nasRoot, ownerRoot, path string) (string, error) {
+	sources := SharedInputCache{Client: w.Client}
+	cache := jobfiles.BundleCache{
+		Cache:    jobfiles.Cache{Dir: filepath.Dir(path), Now: w.Client.clock().Now},
+		Progress: sharedInputProgress,
+		Fetch: func(ctx context.Context, name string, ref jobfiles.Ref, dest string) error {
+			return stageJobBundleFile(ctx, &sources, input, nasRoot, name, ref, dest)
+		},
+		Admit: func(ctx context.Context, bundle jobfiles.Bundle, path string) (func(), error) {
+			need, err := bundleSize(bundle)
+			if err != nil {
+				return nil, err
+			}
+			return w.diskBudget.reserve(ctx, path, uint64(need), 0)
+		},
+		DiscardTree: func(_ context.Context, target string) error { return removeOwnedTreeBelow(ownerRoot, target) },
+	}
+	return cache.PreparePrivate(ctx, jobFileBundle(&sources, input, nasRoot), filepath.Base(path))
 }
 
 func jobBundleManifest(ctx context.Context, c *SharedInputCache, input SharedInput, root string) (jobfiles.Manifest, error) {
@@ -160,15 +187,21 @@ func stageJobBundleFile(ctx context.Context, c *SharedInputCache, input SharedIn
 	return copyNASInput(ctx, c.Client, source, dest, &converted, c.readNAS)
 }
 
+func bundleSize(bundle jobfiles.Bundle) (int64, error) {
+	if len(bundle.Files) != 0 {
+		return jobfiles.ValidateManifest(bundle.Files)
+	}
+	size := addDiskBytes(uint64(bundle.Source.SizeBytes), uint64(bundle.UnpackedBytes))
+	if size > math.MaxInt64 {
+		return 0, errors.New("shared input size overflow")
+	}
+	return int64(size), nil
+}
+
 func (c *SharedInputCache) admitJobBundle(ctx context.Context, bundle jobfiles.Bundle, stage string) (func(), error) {
-	var need int64
-	if len(bundle.Files) == 0 {
-		need = int64(min(math.MaxInt64, addDiskBytes(uint64(bundle.Source.SizeBytes), uint64(bundle.UnpackedBytes))))
-	} else {
-		var err error
-		if need, err = jobfiles.ValidateManifest(bundle.Files); err != nil {
-			return nil, err
-		}
+	need, err := bundleSize(bundle)
+	if err != nil {
+		return nil, err
 	}
 	var written int64
 	for _, name := range []string{"archive", "data"} {
