@@ -89,6 +89,7 @@ type fleetRole string
 
 const (
 	cpuNode    fleetRole = "cpu"
+	peerCPU    fleetRole = "peer-cpu"
 	smallGPU   fleetRole = "small-accelerator"
 	largeGPU   fleetRole = "large-accelerator"
 	largeCUDA  fleetRole = "large-cuda"
@@ -149,7 +150,7 @@ func (f *scenarioFleet) join(role fleetRole) {
 	gpu, osName, arch, layout := "cuda", "linux", "amd64", "separate"
 	size := float64(unit)
 	switch role {
-	case cpuNode:
+	case cpuNode, peerCPU:
 		gpu = "cpu"
 	case largeGPU:
 		gpu, size = "xpu", 4*unit

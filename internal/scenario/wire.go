@@ -146,26 +146,33 @@ type Job struct {
 }
 
 type Machine struct {
-	ID                    string             `json:"id"`
-	HostID                string             `json:"host_id"`
-	Session               string             `json:"session"`
-	GPU                   string             `json:"gpu"`
-	MaxJobs               int                `json:"max_jobs,omitempty"`
-	CPUIsolation          string             `json:"cpu_isolation,omitempty"`
-	Capabilities          []string           `json:"capabilities,omitempty"`
-	Release               *RunningRelease    `json:"release,omitempty"`
-	Environments          []string           `json:"environments,omitempty"`
-	EnvironmentBuilder    bool               `json:"environment_builder,omitempty"`
-	FreeMemoryGB          float64            `json:"free_memory_gb"`
-	TotalMemoryGB         float64            `json:"total_memory_gb"`
-	MemoryMeasured        bool               `json:"memory_measured,omitempty"`
-	UnifiedMemory         bool               `json:"unified_memory,omitempty"`
-	HostMemoryMeasured    bool               `json:"host_memory_measured"`
-	MemoryEnforcement     string             `json:"memory_enforcement,omitempty"`
-	HostAvailableMemoryGB float64            `json:"host_available_memory_gb"`
-	FreeHostMemoryGB      float64            `json:"free_host_memory_gb"`
-	CapabilityProfile     *CapabilityProfile `json:"capability_profile"`
-	Devices               []Device           `json:"devices,omitempty"`
+	ID                    string              `json:"id"`
+	HostID                string              `json:"host_id"`
+	Session               string              `json:"session"`
+	GPU                   string              `json:"gpu"`
+	MaxJobs               int                 `json:"max_jobs,omitempty"`
+	CPUIsolation          string              `json:"cpu_isolation,omitempty"`
+	Capabilities          []string            `json:"capabilities,omitempty"`
+	Release               *RunningRelease     `json:"release,omitempty"`
+	Environments          []string            `json:"environments,omitempty"`
+	EnvironmentBuilder    bool                `json:"environment_builder,omitempty"`
+	EnvironmentReports    []EnvironmentReport `json:"environment_reports,omitempty"`
+	FreeMemoryGB          float64             `json:"free_memory_gb"`
+	TotalMemoryGB         float64             `json:"total_memory_gb"`
+	MemoryMeasured        bool                `json:"memory_measured,omitempty"`
+	UnifiedMemory         bool                `json:"unified_memory,omitempty"`
+	HostMemoryMeasured    bool                `json:"host_memory_measured"`
+	MemoryEnforcement     string              `json:"memory_enforcement,omitempty"`
+	HostAvailableMemoryGB float64             `json:"host_available_memory_gb"`
+	FreeHostMemoryGB      float64             `json:"free_host_memory_gb"`
+	CapabilityProfile     *CapabilityProfile  `json:"capability_profile"`
+	Devices               []Device            `json:"devices,omitempty"`
+}
+type EnvironmentReport struct {
+	Key         string `json:"key"`
+	Attempt     string `json:"attempt"`
+	State       string `json:"state"`
+	FailureKind string `json:"failure_kind"`
 }
 type Device struct {
 	ID            string  `json:"id"`
