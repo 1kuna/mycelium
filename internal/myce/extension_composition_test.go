@@ -242,7 +242,7 @@ while ! test -s child.pid; do sleep 0.01; done
 		t.Fatal(err)
 	}
 	zero := 0
-	e.Variants[0].Execution.Sidecars = []NativeSidecar{{Name: "helper", Command: []string{executable, "-test.run=^TestNativeCPUHelper$"}, Environment: "main", Port: &zero, Readiness: &NativeReadiness{Path: "/ready", Timeout: "5s"}, MemoryGB: .05, Env: map[string]string{"NATIVE_TEST_MODE": "side", "NATIVE_TEST_DIR": "{work}", "GORACE": "atexit_sleep_ms=0", "HELPER_ROOT": "{env.main.root}"}}}
+	e.Variants[0].Execution.Sidecars = []NativeSidecar{{Name: "helper", Command: append([]string{executable}, nativeCPUHelperArgs("{work}")...), Environment: "main", Port: &zero, Readiness: &NativeReadiness{Path: "/ready", Timeout: "5s"}, MemoryGB: .05, Env: map[string]string{"NATIVE_TEST_MODE": "side", "NATIVE_TEST_DIR": "{work}", "GORACE": "atexit_sleep_ms=0", "HELPER_ROOT": "{env.main.root}"}}}
 	e = freezeComposition(t, e)
 	root := t.TempDir()
 	if err := InstallExtension(root, e); err != nil {
@@ -354,12 +354,12 @@ while ! test -s child.pid; do sleep 0.01; done
 	if helperEnv["HELPER_ROOT"] != helperEnv["MYCE_ENVIRONMENT_DIR"] || helperEnv["MYCE_TOKEN"] != "" {
 		t.Fatal("extension helper environment mismatch")
 	}
-	// Require real positive PID records so nativeNoSurvivors cannot silently skip
-	// missing or malformed helper/grandchild evidence after completion.
+	// Prove the helper and its grandchild actually executed before asserting
+	// cleanup. The recorded PIDs may belong to the sandbox's PID namespace.
 	var side struct{ PID int }
 	data, err = os.ReadFile(filepath.Join(nativeDir, "side.json"))
 	if err != nil || json.Unmarshal(data, &side) != nil || side.PID <= 0 {
-		t.Fatal("invalid required sidecar evidence", string(data), err)
+		t.Fatal("invalid required sidecar evidence", err)
 	}
 	data, err = os.ReadFile(filepath.Join(nativeDir, "child.pid"))
 	var childPID int

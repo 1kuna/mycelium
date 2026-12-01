@@ -12,9 +12,9 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"strconv"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -70,7 +70,7 @@ func TestNativeCPUHelper(t *testing.T) {
 		return
 	}
 	exe, _ := os.Executable()
-	child := exec.Command(exe, "-test.run=^TestNativeCPUHelper$")
+	child := exec.Command(exe, nativeCPUHelperArgs(os.Getenv("NATIVE_TEST_DIR"))...)
 	child.Env = append(os.Environ(), "NATIVE_TEST_MODE=child")
 	if err := child.Start(); err != nil {
 		os.Exit(93)
@@ -88,9 +88,24 @@ func TestNativeCPUHelper(t *testing.T) {
 			w.WriteHeader(200)
 		}
 	})
+	if os.Getenv("NATIVE_TEST_SELF_TERM") == "1" {
+		go func() {
+			for {
+				if _, err := os.Stat(filepath.Join(os.Getenv("NATIVE_TEST_DIR"), "self-term")); err == nil {
+					_ = syscall.Kill(os.Getpid(), syscall.SIGTERM)
+					return
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+		}()
+	}
 	if err = http.Serve(listener, nil); err != nil {
 		os.Exit(95)
 	}
+}
+
+func nativeCPUHelperArgs(work string) []string {
+	return []string{"-test.run=^TestNativeCPUHelper$", "--", "native-test-work=" + work}
 }
 
 type nativeTestRun struct {
@@ -114,7 +129,7 @@ func nativeSpec(t *testing.T) Spec {
 	s.Isolation = "sandboxed"
 	s.Resumable = false
 	s.Needs.HostMemoryGB = 2
-	s.Run.Command = []string{exe, "-test.run=^TestNativeCPUHelper$"}
+	s.Run.Command = append([]string{exe}, nativeCPUHelperArgs("{work}")...)
 	s.Run.Env = map[string]string{"NATIVE_TEST_MODE": "main", "NATIVE_TEST_DIR": "{work}", "NATIVE_TEST_BLOCK": "1", "GORACE": "atexit_sleep_ms=0"}
 	zero := 0
 	s.Run.Sidecars = []NativeSidecar{{Name: "helper", Command: s.Run.Command, MemoryGB: 1, Port: &zero, Readiness: &NativeReadiness{Path: "/ready", Timeout: "5s"}, Env: map[string]string{"NATIVE_TEST_MODE": "side", "NATIVE_TEST_DIR": s.Run.Env["NATIVE_TEST_DIR"], "GORACE": "atexit_sleep_ms=0"}}}
@@ -206,37 +221,18 @@ func nativeNoSurvivors(t *testing.T, run *nativeTestRun) {
 	if err != nil || len(members) > 0 {
 		t.Errorf("surviving group: %v %v", members, err)
 	}
-	// Independent PID inventory checks the actual recorded member/grandchild PIDs.
-	out, err := exec.Command("ps", "-eo", "pid=,stat=").Output()
+	// The helper's self-reported PID may be namespace-local. Independently
+	// scan host processes for the attempt-specific argument, including a
+	// grandchild that might have escaped the original process group.
+	out, err := exec.Command("ps", "-ww", "-eo", "pid=,stat=,args=").Output()
 	if err != nil {
 		t.Fatal(err)
 	}
-	pids := map[int]bool{}
+	tag := "native-test-work=" + run.dir
 	for _, line := range strings.Split(string(out), "\n") {
 		f := strings.Fields(line)
-		if len(f) >= 2 && !strings.HasPrefix(f[1], "Z") {
-			pid, _ := strconv.Atoi(f[0])
-			pids[pid] = true
-		}
-	}
-	for _, name := range []string{"side.json", "main.json", "child.pid"} {
-		data, err := os.ReadFile(filepath.Join(run.dir, name))
-		if os.IsNotExist(err) {
-			continue
-		}
-		if err != nil {
-			t.Fatal(err)
-		}
-		var pid int
-		if name == "child.pid" {
-			_ = json.Unmarshal(data, &pid)
-		} else {
-			var v struct{ PID int }
-			_ = json.Unmarshal(data, &v)
-			pid = v.PID
-		}
-		if pids[pid] {
-			t.Errorf("surviving helper PID %d (%s)", pid, name)
+		if len(f) >= 4 && !strings.HasPrefix(f[1], "Z") && strings.HasSuffix(line, " "+tag) {
+			t.Errorf("surviving helper PID %s", f[0])
 		}
 	}
 }
@@ -485,13 +481,14 @@ func TestNativeWorkerCancellationPreparation(t *testing.T) {
 	s := nativeSpec(t)
 	s.Run.Sidecars[0].Env["NATIVE_TEST_UNREADY"] = "1"
 	q, _ := fixture(t)
-	q.clock = &workerFakeClock{now: q.clock.Now()}
+	clock := &workerFakeClock{now: q.clock.Now()}
+	q.clock = clock
 	j := submit(t, q, s)
 	run := workerFixture(t, q)
 	// Advance advertised sender opportunities while the real worker bootstraps.
 	// A frozen delivery clock cannot qualify a cold arrival for assignment.
 	await(t, func() bool {
-		q.clock.(*workerFakeClock).Advance(time.Millisecond)
+		clock.Advance(time.Millisecond)
 		return job(t, q, j.ID).Machine != ""
 	})
 	dir := nativeWorkerWork(t, run.state)
@@ -510,7 +507,11 @@ func TestNativeWorkerCancellationPreparation(t *testing.T) {
 	if err := q.Cancel(j.ID); err != nil {
 		t.Fatal(err)
 	}
-	await(t, func() bool { return job(t, q, j.ID).State == "cancelled" && job(t, q, j.ID).ReleaseConfirmed })
+	await(t, func() bool {
+		clock.Advance(time.Millisecond)
+		got := job(t, q, j.ID)
+		return got.State == "cancelled" && got.ReleaseConfirmed
+	})
 	if result := run.result(t); !result.Interrupted || result.ReleasePending {
 		t.Fatal(result)
 	}
