@@ -366,6 +366,10 @@ def select(base):
             core = packages.setdefault(pathlib.Path('internal/myce'), set())
             core.update(re.findall(r'^func (TestScenarioJobFiles\w+)\(', tests, re.M))
             core.add('TestScenario')
+            if path.name in ('transfer.go', 'jobfiles_worker.go'):
+                core.update(('TestDownloadFileRelativeSymlinkedCWD',
+                             'TestInputStagingOutageSurvivesAcknowledgementAndReopen',
+                             'TestLocalFilesQueueStoreAndLateMirrorFence'))
             if path.name in ('checkpoint_legacy.go', 'checkpoint_legacy_compat.go'):
                 core.update(('TestCheckpointMigrationResumesBothLegacyLayouts',
                              'TestLocalFirstTornAndUnsupportedGenerations',

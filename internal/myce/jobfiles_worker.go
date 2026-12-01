@@ -158,7 +158,7 @@ func sendJobFileCheckpoint(ctx context.Context, w Worker, j Job, save FileCheckp
 			return w.Client.Call(ctx, http.MethodPost, "/api/files/checkpoint", publication, nil)
 		},
 		Send: func(ctx context.Context, file *os.File, ref jobfiles.Ref) error {
-			return jobFilesTransfer(w.Client).Send(withFileStoreAttempt(ctx, j), file, ref, attemptOutputUploadPurpose)
+			return w.Client.uploadFileReader(withFileStoreAttempt(ctx, j), file, ref, attemptOutputUploadPurpose)
 		},
 	}
 	err := transfer.Publish(ctx, jobFileGeneration(save), migration)

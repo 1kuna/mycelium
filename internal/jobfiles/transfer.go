@@ -89,7 +89,11 @@ func (t Transfer) Download(ctx context.Context, ref Ref, dest, endpoint string) 
 	defer root.Close()
 	finish(nil)
 	finish = h.stage("open")
-	f, err := root.OpenFile(filepath.Base(dest), os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0600)
+	name := filepath.Base(dest)
+	if info, err := root.Lstat(name); err == nil && info.Mode()&os.ModeSymlink != 0 {
+		return errors.New("download destination is a symlink")
+	}
+	f, err := root.OpenFile(name, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0600)
 	if err != nil {
 		return err
 	}
