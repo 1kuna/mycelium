@@ -353,6 +353,12 @@ def select(base):
             packages.setdefault(pathlib.Path('cmd/myce'), set()).update((
                 'TestAdapterConvertNativeStarterAndDogfood', 'TestAdapterConvertQueueReadableInlineLock'))
             continue
+        if name == 'internal/authoring/doctor.go':
+            packages.setdefault(pathlib.Path('cmd/myce'), set()).update((
+                'TestProjectDoctorReadyCPUReadOnly', 'TestProjectDoctorHolds',
+                'TestProjectDoctorReviewCapacityRemedy', 'TestProjectDoctorReviewDiagnosticSecret',
+                'TestProjectDoctorReviewInvalidAdapterSecret', 'TestProjectDoctorReviewBadRequestIsConsumerFix'))
+            continue
         if path.parent == pathlib.Path('internal/authoring'):
             packages.setdefault(pathlib.Path('internal/authoring'), set()).add('TestAdapterQuality')
             packages.setdefault(pathlib.Path('cmd/myce'), set()).update((
