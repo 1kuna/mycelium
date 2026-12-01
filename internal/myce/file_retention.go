@@ -783,6 +783,10 @@ func (q *Queue) collectPublishedFiles(requestCtx context.Context, need uint64) (
 			}
 		}
 	}
+	inTrash, gone := map[string]bool{}, map[string]bool{}
+	for _, hash := range leftovers {
+		inTrash[hash] = true
+	}
 	for hash := range candidates {
 		if requestCtx.Err() != nil {
 			return 0, requestCtx.Err()
@@ -796,7 +800,14 @@ func (q *Queue) collectPublishedFiles(requestCtx context.Context, need uint64) (
 			if entry, ok := plan(jobfiles.Ref(ref), ""); ok {
 				items = append(items, entry)
 			}
-		} else if !errors.Is(err, os.ErrNotExist) {
+		} else if errors.Is(err, os.ErrNotExist) {
+			// A predecessor can finish the local unlink before losing its
+			// turn to record the receipt. Live trash still needs custody.
+			if !inTrash[hash] {
+				plan(jobfiles.Ref{SHA256: hash}, "")
+				gone[hash] = true
+			}
+		} else {
 			log.Printf("file retention deferred hash=%s error=%q; retrying next tick", hash, err)
 		}
 	}
@@ -806,7 +817,6 @@ func (q *Queue) collectPublishedFiles(requestCtx context.Context, need uint64) (
 			items = append(items, entry)
 		}
 	}
-	gone := map[string]bool{}
 	deferred, yielded := false, false
 	var reclaimedBlobs uint64
 	busy := errors.New("file publication is in progress")
@@ -890,7 +900,7 @@ func (q *Queue) collectPublishedFiles(requestCtx context.Context, need uint64) (
 		}
 		freed = addDiskBytes(freed, released)
 	}
-	store.noteCollection(q.clock.Now(), reclaimedBlobs, freed, deferred, yielded, len(items)-len(gone))
+	store.noteCollection(q.clock.Now(), reclaimedBlobs, freed, deferred, yielded, max(0, len(items)-int(reclaimedBlobs)))
 	unlock = requestLock(requestCtx, &q.mu)
 	warn := deferred && !q.fileCollectionDeferred
 	q.fileCollectionDeferred = deferred
@@ -901,7 +911,7 @@ func (q *Queue) collectPublishedFiles(requestCtx context.Context, need uint64) (
 	if len(gone) == 0 {
 		return 0, nil
 	}
-	return freed, q.updateRequest(requestCtx, func() error {
+	err = q.updateRequest(requestCtx, func() error {
 		if q.files != store {
 			return nil
 		}
@@ -910,11 +920,13 @@ func (q *Queue) collectPublishedFiles(requestCtx context.Context, need uint64) (
 			delete(q.s.RetiredJobFiles, hash)
 			// A re-publication between unlink and this transaction owns a newer
 			// marker. Never erase its eligibility/progress with an older result.
-			if q.s.JobInputUploads[hash].Equal(orphans[hash]) {
-				delete(q.s.JobInputUploads, hash)
-			}
-			if q.s.AttemptOutputUploads[hash].Equal(orphans[hash]) {
-				delete(q.s.AttemptOutputUploads, hash)
+			if at, ok := orphans[hash]; ok {
+				if q.s.JobInputUploads[hash].Equal(at) {
+					delete(q.s.JobInputUploads, hash)
+				}
+				if q.s.AttemptOutputUploads[hash].Equal(at) {
+					delete(q.s.AttemptOutputUploads, hash)
+				}
 			}
 			if q.s.BundleUploads[hash].Equal(bundles[hash]) {
 				delete(q.s.BundleUploads, hash)
@@ -935,6 +947,12 @@ func (q *Queue) collectPublishedFiles(requestCtx context.Context, need uint64) (
 		}
 		return nil
 	}, nil)
+	if errors.Is(err, errSharedTurn) {
+		// Physical retirement already passed the exact-turn fence. The
+		// successor can settle its receipts from the remaining local names.
+		err = nil
+	}
+	return freed, err
 }
 
 // The planner and collector must agree on both publication grace and the

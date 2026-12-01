@@ -28,13 +28,6 @@ func TestScenarioJobFilesWorkerResult(t *testing.T) {
 	}
 	q, _ := fixture(t)
 	j := deliveryAssignment(t, q)
-	store, err := jobfiles.OpenStore(q.files.root)
-	if err != nil {
-		t.Fatal(err)
-	}
-	q.deliveryPublish = func(j Job, previous *FileStore, dest string, progress func()) error {
-		return publishOutputDelivery(j, previous, dest, progress)
-	}
 	client := deliveryClient(t, q)
 	transfer := jobFilesTransfer(client)
 	workdir, publication := t.TempDir(), t.TempDir()

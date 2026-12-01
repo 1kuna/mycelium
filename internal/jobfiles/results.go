@@ -87,6 +87,11 @@ func outputDecl(declaration string) (base string, folder, pattern bool, err erro
 	return base, folder, pattern, err
 }
 
+func ValidOutputDeclaration(declaration string) bool {
+	_, _, _, err := outputDecl(declaration)
+	return err == nil
+}
+
 func ValidateOutputs(outputs map[string]string, files Manifest) error {
 	if _, err := ValidateManifest(files); err != nil {
 		return err
@@ -109,12 +114,15 @@ func ValidateOutputs(outputs map[string]string, files Manifest) error {
 	return nil
 }
 
-func outputNames(root *os.Root, outputs map[string]string, inputs Manifest) ([]string, error) {
+func ListOutputs(root *os.Root, outputs map[string]string, inputs Manifest) ([]string, error) {
 	names := map[string]bool{}
-	for declaration := range outputs {
+	for _, declaration := range slices.Sorted(maps.Keys(outputs)) {
+		failed := func(step string, err error) ([]string, error) {
+			return nil, &ResultManifestError{Step: step, Name: declaration, Cause: err}
+		}
 		base, folder, pattern, err := outputDecl(declaration)
 		if err != nil {
-			return nil, err
+			return failed("output_path", err)
 		}
 		if !folder && !pattern {
 			names[base] = true
@@ -124,7 +132,7 @@ func outputNames(root *os.Root, outputs map[string]string, inputs Manifest) ([]s
 		if pattern {
 			matches, err = fs.Glob(root.FS(), base)
 			if err != nil {
-				return nil, err
+				return failed("output_path", err)
 			}
 		}
 		found := false
@@ -135,10 +143,10 @@ func outputNames(root *os.Root, outputs map[string]string, inputs Manifest) ([]s
 			if folder {
 				info, err := root.Lstat(match)
 				if err != nil {
-					return nil, err
+					return failed("output_path", err)
 				}
 				if !info.IsDir() {
-					return nil, errors.New("output folder must be a directory")
+					return failed("output_validation", errors.New("output folder must be a directory"))
 				}
 			}
 			err = fs.WalkDir(root.FS(), match, func(name string, entry fs.DirEntry, err error) error {
@@ -149,7 +157,7 @@ func outputNames(root *os.Root, outputs map[string]string, inputs Manifest) ([]s
 					return nil
 				}
 				if !entry.Type().IsRegular() {
-					return errors.New("output must be a regular file")
+					return errors.New("file must be regular")
 				}
 				if _, input := inputs[name]; !input && !workerOwned(name) {
 					names[name], found = true, true
@@ -157,11 +165,11 @@ func outputNames(root *os.Root, outputs map[string]string, inputs Manifest) ([]s
 				return nil
 			})
 			if err != nil {
-				return nil, err
+				return failed("output_validation", err)
 			}
 		}
 		if !found {
-			return nil, errors.New("output folder or glob matched no files")
+			return failed("output_path", errors.New("output folder or glob matched no files"))
 		}
 	}
 	return slices.Sorted(maps.Keys(names)), nil
@@ -428,9 +436,9 @@ func (r ResultTransfer) loadResult(ctx context.Context, root *os.Root) (ResultRe
 		return ResultRecord{}, &ResultManifestError{Step: "output_path", Cause: err}
 	}
 	defer work.Close()
-	names, err := outputNames(work, record.Outputs, r.Inputs)
+	names, err := ListOutputs(work, record.Outputs, r.Inputs)
 	if err != nil {
-		return ResultRecord{}, &ResultManifestError{Step: "output_path", Cause: err}
+		return ResultRecord{}, err
 	}
 	record.Files = make(Manifest, len(names))
 	record.Metadata = make(map[string]string, len(names))
@@ -479,7 +487,7 @@ func (r ResultTransfer) checkResult(ctx context.Context, record ResultRecord) er
 			return &ResultManifestError{Step: "output_validation", Name: name, Cause: errors.New("output changed after publication began")}
 		}
 	}
-	names, err := outputNames(work, record.Outputs, r.Inputs)
+	names, err := ListOutputs(work, record.Outputs, r.Inputs)
 	if err != nil || len(names) != len(record.Files) {
 		return &ResultManifestError{Step: "output_validation", Cause: errors.New("output set changed after publication began")}
 	}

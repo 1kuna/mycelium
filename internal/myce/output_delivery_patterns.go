@@ -1,14 +1,13 @@
 package myce
 
 import (
-	"context"
 	"errors"
-	"io/fs"
 	"maps"
 	"os"
-	"path"
 	"slices"
 	"strings"
+
+	"mycelium/internal/jobfiles"
 )
 
 // Output declarations (#1341, MY-11). "name" is one regular file, "dir/" is
@@ -22,8 +21,6 @@ const (
 	outputFolder
 	outputGlob
 )
-
-var errOutputNoMatch = errors.New("output folder or glob matched no files")
 
 // The limit refusal keeps the queue's explanation in the local chain while the
 // queue-visible finalization class stays a fixed rule (see finalizationErrors).
@@ -41,17 +38,7 @@ func outputKind(decl string) (int, string) {
 	return outputFile, decl
 }
 
-func validOutputDeclaration(decl string) bool {
-	kind, base := outputKind(decl)
-	if !safeRelative(base) {
-		return false
-	}
-	if kind == outputGlob {
-		_, err := path.Match(base, "")
-		return err == nil
-	}
-	return true
-}
+func validOutputDeclaration(decl string) bool { return jobfiles.ValidOutputDeclaration(decl) }
 
 // ValidOutputDeclaration lets clients (adapter entries) accept the same folder
 // and glob declarations.
@@ -86,21 +73,7 @@ func outputPatterns(outputs map[string]string) bool {
 	return false
 }
 
-func outputCovers(decl, name string) bool {
-	kind, base := outputKind(decl)
-	switch kind {
-	case outputFolder:
-		return strings.HasPrefix(name, base+"/")
-	case outputGlob:
-		for p := name; p != "." && p != "/"; p = path.Dir(p) {
-			if ok, _ := path.Match(base, p); ok {
-				return true
-			}
-		}
-		return false
-	}
-	return name == decl
-}
+func outputCovers(decl, name string) bool { return jobfiles.CoversOutput(decl, name) }
 
 // outputDeclarationFor names the declaration that owns a result file: an exact
 // file declaration first, otherwise the first covering declaration in sorted
@@ -119,142 +92,35 @@ func outputDeclarationFor(outputs map[string]string, name string) (string, bool)
 	return "", false
 }
 
-// validateOutputManifest is pure string matching, safe under q.mu: every file
-// must belong to a declaration and every declaration must contribute a file.
-// With only file declarations this is the former exact-name bijection.
 func validateOutputManifest(outputs map[string]string, refs FileManifest) error {
-	decls := slices.Sorted(maps.Keys(outputs))
-	covered := map[string]bool{}
-	for name := range refs {
-		owned := false
-		for _, decl := range decls {
-			if outputCovers(decl, name) {
-				covered[decl], owned = true, true
-			}
-		}
-		if !owned {
-			return errors.New("complete output manifest required")
-		}
-	}
-	for _, decl := range decls {
-		if !covered[decl] {
-			return errors.New("missing output")
-		}
-	}
-	return nil
+	return jobfiles.ValidateOutputs(outputs, jobFileManifest(refs))
 }
 
-// Worker-owned attempt entries (result spool, its stage, progress files) are
-// never payload output, even under a "*" glob.
-func workerOwnedOutput(name string) bool {
-	first, _, _ := strings.Cut(name, "/")
-	return strings.HasPrefix(first, ".myce-") || strings.HasPrefix(first, ".result-spool-")
-}
-
-// collectOutputFiles resolves declarations against the attempt workdir and
-// returns workdir-relative names mapped to confined source paths. Folders and
-// glob matches are walked without following symlinks: a symlink or special
-// file inside one is refused rather than silently skipped. Patterns skip
-// declared input files and worker-owned entries. The error names the
-// declaration and finalization step.
-func collectOutputFiles(workdir string, outputs map[string]string, inputs FileManifest, directories ...map[string]bool) (map[string]string, error) {
-	files := map[string]string{}
-	noteDirectory := func(name string) {
-		for _, dirs := range directories {
-			dirs[name] = true
-		}
+func collectOutputFiles(workdir string, outputs map[string]string, inputs FileManifest) (map[string]string, error) {
+	if len(outputs) == 0 {
+		return nil, nil
 	}
-	var root *os.Root
-	defer func() {
-		if root != nil {
-			root.Close()
+	root, err := os.OpenRoot(workdir)
+	if err != nil {
+		return nil, finalizationErrorFor("output_path", "", err)
+	}
+	defer root.Close()
+	names, err := jobfiles.ListOutputs(root, outputs, jobFileManifest(inputs))
+	if err != nil {
+		var failure *jobfiles.ResultManifestError
+		if errors.As(err, &failure) {
+			return nil, finalizationErrorFor(failure.Step, failure.Name, err)
 		}
-	}()
-	for _, decl := range slices.Sorted(maps.Keys(outputs)) {
-		kind, base := outputKind(decl)
-		if kind == outputFile {
-			src, err := confinedPath(workdir, decl)
-			if err != nil {
-				return nil, finalizationErrorFor("output_path", decl, err)
-			}
-			files[decl] = src
-			continue
+		return nil, err
+	}
+	files := make(map[string]string, len(names))
+	for _, name := range names {
+		source, err := confinedPath(workdir, name)
+		if err != nil {
+			declaration, _ := outputDeclarationFor(outputs, name)
+			return nil, finalizationErrorFor("output_path", declaration, err)
 		}
-		if root == nil {
-			var err error
-			if root, err = os.OpenRoot(workdir); err != nil {
-				return nil, finalizationErrorFor("output_path", decl, err)
-			}
-		}
-		matches := []string{base}
-		if kind == outputGlob {
-			var err error
-			if matches, err = fs.Glob(root.FS(), base); err != nil {
-				return nil, finalizationErrorFor("output_path", decl, err)
-			}
-			if len(directories) > 0 {
-				// Watch even empty glob parents: a later match must invalidate the
-				// frozen manifest without rewalking it on every publication retry.
-				for pattern := path.Dir(base); ; pattern = path.Dir(pattern) {
-					parents, err := fs.Glob(root.FS(), pattern)
-					if err != nil {
-						return nil, finalizationErrorFor("output_path", decl, err)
-					}
-					for _, parent := range parents {
-						if info, err := root.Lstat(parent); err == nil && info.IsDir() {
-							noteDirectory(parent)
-						}
-					}
-					if pattern == "." {
-						break
-					}
-				}
-			}
-		}
-		found := 0
-		for _, match := range matches {
-			if workerOwnedOutput(match) {
-				continue
-			}
-			info, err := root.Lstat(match)
-			if err != nil {
-				return nil, finalizationErrorFor("output_path", decl, err)
-			}
-			if info.Mode()&fs.ModeSymlink != 0 {
-				return nil, finalizationErrorFor("output_validation", decl, errors.New("file must be regular"))
-			}
-			if kind == outputFolder && !info.IsDir() {
-				return nil, finalizationErrorFor("output_validation", decl, errors.New("output folder must be a directory"))
-			}
-			err = fs.WalkDir(root.FS(), match, func(name string, d fs.DirEntry, err error) error {
-				if err != nil {
-					return err
-				}
-				if d.IsDir() {
-					noteDirectory(name)
-					return nil
-				}
-				if !d.Type().IsRegular() {
-					return errors.New("file must be regular")
-				}
-				if _, input := inputs[name]; input || workerOwnedOutput(name) {
-					return nil
-				}
-				src, err := confinedPath(workdir, name)
-				if err != nil {
-					return err
-				}
-				files[name] = src
-				found++
-				return nil
-			})
-			if err != nil {
-				return nil, finalizationErrorFor("output_validation", decl, err)
-			}
-		}
-		if found == 0 {
-			return nil, finalizationErrorFor("output_path", decl, errOutputNoMatch)
-		}
+		files[name] = source
 	}
 	return files, nil
 }
@@ -265,32 +131,6 @@ func collectOutputFiles(workdir string, outputs map[string]string, inputs FileMa
 func fileStoreLimitRefusal(err error) bool {
 	var he *HTTPError
 	return fileStoreSpaceRefusal(err) || errors.As(err, &he) && he.Code == "request_too_large"
-}
-
-// Identify once; publication persists the manifest before attempting preflight
-// or uploads. Retry metadata includes empty output folders and glob parents.
-func (w Worker) identifyOutputFiles(ctx context.Context, j Job, step, outputName *string, directories map[string]bool) (FileManifest, bool, error) {
-	done := w.Client.publication.begin(w.Client.clock(), "filesystem/output_path")
-	*step, *outputName = "output_path", ""
-	sources, err := collectOutputFiles(j.Spec.Run.Workdir, j.Spec.Outputs, jobInputFiles(&j), directories)
-	done()
-	if err != nil {
-		return nil, true, err
-	}
-	names := slices.Sorted(maps.Keys(sources))
-	refs := FileManifest{}
-	for _, name := range names {
-		decl, _ := outputDeclarationFor(j.Spec.Outputs, name)
-		*step, *outputName = "output_validation", decl
-		done := w.Client.publication.begin(w.Client.clock(), "filesystem/output_validation")
-		ref, err := identifyFileContext(ctx, sources[name])
-		done()
-		if err != nil {
-			return nil, true, err
-		}
-		refs[name] = ref
-	}
-	return refs, false, nil
 }
 
 // Folder and glob declarations need one execution that collects from its own
