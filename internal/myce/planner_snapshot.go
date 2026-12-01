@@ -658,14 +658,16 @@ func (q *Queue) plannerLaunchWait(j *Job, m *Machine, scan *placementScan) plann
 	if why := sharedInputCacheReason(j.Spec, m, false); why != "" {
 		return planner.Reason{Kind: planner.NeedsOwner, Code: "shared_input_cache", Detail: why}
 	}
-	if q.environmentFailureBlocked(j, m) || !environmentReady(j, m) && !q.canPrepareReleasedTurn(j, m) {
-		if h := q.environmentHold(j, m); h != nil {
-			return plannerPolicyReason(h)
+	if !environmentReady(j, m) {
+		if r := q.blockedEnvironmentReport(j, m); r != nil {
+			return failedPreparationWait(j, r)
 		}
-		return planner.Reason{Kind: planner.Preparing}
+		if !q.canPrepareReleasedTurn(j, m) {
+			return q.preparationWait(j, m)
+		}
 	}
 	if q.preparationActive(m) || q.preparationStopping(m) {
-		return q.preparationPlacementWait(m)
+		return q.preparationWait(nil, m)
 	}
 	if !capabilityFits(j, m) || !environmentCanRun(j, m) || !extensionCanRun(j, m) {
 		return planner.Reason{Kind: planner.CannotRun}
@@ -761,22 +763,63 @@ func (q *Queue) plannerPoolCapacity(j *Job, m *Machine) planner.Reason {
 	return planner.Reason{Kind: planner.NeedsYou, Code: "memory_capacity", Detail: why}
 }
 
-func (q *Queue) preparationPlacementWait(m *Machine) planner.Reason {
+func failedPreparationWait(j *Job, r *EnvironmentReport) planner.Reason {
+	reason := planner.Reason{Kind: planner.NeedsYou, Code: "deterministically_failed",
+		Detail: environmentFailureReason(*r, j.Spec.Logs != "none"), Next: "inspect the recorded failure for the frozen environment build"}
+	if environmentFailureKind(*r) == "transient" {
+		reason.Kind, reason.Code, reason.Next = planner.Preparing, "waiting_for_builder", "wait for the recorded retry"
+		if r.RetryAt != nil {
+			reason.Until = *r.RetryAt
+		}
+	}
+	return reason
+}
+
+func (q *Queue) preparationWait(j *Job, m *Machine) planner.Reason {
 	r := planner.Reason{Kind: planner.Preparing, Code: "preparation_active", Detail: "waiting for exact preparation release"}
+	var key string
+	if j != nil {
+		if !q.inventoryFresh(q.s.Machines[m.ID]) {
+			return plannerPolicyReason(staleInventoryHold())
+		}
+		key = environmentKey(j, m)
+		if e := qualifiedExtension(j, m); e != nil {
+			key = extensionPreparationKey(*e, m)
+		}
+		r.Code, r.Detail = "unprepared", "no builder has started"
+		if !q.environmentPreparationAvailable(m) {
+			r.Code, r.Next = "waiting_for_builder", "wait for an eligible builder with a free preparation core"
+		}
+	}
 	for _, lease := range q.s.PreparationPlans {
-		if lease.Machine != m.ID || lease.Session != m.Session || lease.Kind != "environment" || !lease.Started {
+		if lease.Machine != m.ID || lease.Session != m.Session || lease.Kind != "environment" ||
+			j == nil && !lease.Started || j != nil && lease.Key != key {
 			continue
 		}
-		reporting := slices.ContainsFunc(m.EnvironmentReports, func(report EnvironmentReport) bool {
-			return report.Key == lease.Key && report.Attempt == lease.Attempt && report.State == "building"
-		})
-		if reporting && lease.PriorityStop == nil {
-			r.Detail = "worker reports building"
+		if !lease.Started {
+			r.Code, r.Detail = "waiting_for_builder", "waiting for the offered builder to start"
+			continue
 		}
-		r.Detail += " for preparation attempt " + lease.Attempt
-		break
+		if lease.PriorityStop == nil && preparationReported(m, lease.Key, lease.Attempt) {
+			return planner.Reason{Kind: planner.Preparing, Code: "building", Detail: "worker reports building for preparation attempt " + lease.Attempt}
+		}
+		r.Detail = "waiting for exact preparation release for attempt " + lease.Attempt
+		if j != nil && lease.PriorityStop == nil {
+			r.Detail = "preparation attempt " + lease.Attempt + " authorized; no matching builder report observed"
+		}
+		return r
+	}
+	if key != "" && preparationReported(m, key, "") {
+		r.Code, r.Detail = "building", "worker reports building"
 	}
 	return r
+}
+
+func preparationReported(m *Machine, key, attempt string) bool {
+	return slices.ContainsFunc(m.EnvironmentReports, func(report EnvironmentReport) bool {
+		return report.Key == key && (attempt == "" || report.Attempt == attempt) &&
+			report.State == "building" && environmentReportMatches(report, m)
+	})
 }
 
 func plannerVariant(q *Queue, j *Job, m *Machine) planner.Variant {

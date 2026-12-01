@@ -241,16 +241,18 @@ func (q *Queue) RetryEnvironment(worker, key string, target ExecutionTarget, con
 }
 
 func (q *Queue) environmentFailureBlocked(j *Job, m *Machine) bool {
-	if environmentReady(j, m) {
-		return false
-	}
+	return !environmentReady(j, m) && q.blockedEnvironmentReport(j, m) != nil
+}
+
+func (q *Queue) blockedEnvironmentReport(j *Job, m *Machine) *EnvironmentReport {
 	keys := environmentFailureKeys(j, m)
-	for _, r := range m.EnvironmentReports {
-		if environmentReportMatches(r, m) && slices.Contains(keys, r.Key) && q.environmentReportBlocked(r) {
-			return true
+	for i := range m.EnvironmentReports {
+		r := &m.EnvironmentReports[i]
+		if environmentReportMatches(*r, m) && slices.Contains(keys, r.Key) && q.environmentReportBlocked(*r) {
+			return r
 		}
 	}
-	return false
+	return nil
 }
 
 // A known failed sidecar still blocks this target when an earlier member has

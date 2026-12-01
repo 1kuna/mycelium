@@ -55,9 +55,9 @@ func TestActionableBlockerNativePreparationIdentity(t *testing.T) {
 	j := &Job{State: "queued", Spec: Spec{ExtensionCheck: &ExtensionCheckRequest{Work: "extension:" + e.Name}}, Extensions: []Extension{e}}
 	check(t, q, m, nil)
 	m = *q.s.Machines[m.ID]
-	b := q.environmentHold(j, &m)
-	if b == nil || b.Kind != "deterministically_failed" || !strings.Contains(b.Detail, "No solution found") {
-		t.Fatalf("%+v", b)
+	r := q.plannerLaunchWait(j, &m, q.placementScan())
+	if r.Code != "deterministically_failed" || !strings.Contains(r.Detail, "No solution found") {
+		t.Fatalf("%+v", r)
 	}
 }
 
