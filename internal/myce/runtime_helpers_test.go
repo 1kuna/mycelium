@@ -58,7 +58,12 @@ func (w Worker) prepareExtensionFiles(j *Job, stateDir string) error {
 }
 
 func (q *Queue) pick(m *Machine, scans ...*placementScan) *Job {
-	return q.immediateCandidate(q.plannerTurn(m, q.placementScan(scans...), nil), m)
+	scan := q.placementScan(scans...)
+	winner := q.plannerTurn(m, scan, nil)
+	if winner != nil && q.plannerTargetWait(winner, m, scan).Kind == "" {
+		return winner
+	}
+	return nil
 }
 
 func (q *Queue) fanOutCandidate(j *Job, m *Machine) *Job {

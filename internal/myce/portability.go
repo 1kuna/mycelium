@@ -10,6 +10,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"mycelium/internal/planner"
 )
 
 // PortabilityRequest is advice input, never a registration or submission.
@@ -305,6 +307,7 @@ func (q *Queue) portabilityWithRecipes(req PortabilityRequest, sets map[string]m
 		}
 	}
 	anyFresh, anyStale := false, false
+	scan := q.placementScan()
 	ids := sortedPortabilityKeys(q.s.Machines)
 	for index, id := range ids {
 		m := q.s.Machines[id]
@@ -451,46 +454,17 @@ func (q *Queue) portabilityWithRecipes(req PortabilityRequest, sets map[string]m
 				if normalizeResources(&j.Spec) != nil {
 					h.Admission = "incomplete resource metadata"
 				} else {
-					candidates := q.memoryCandidates(j, target)
-					h.Admission = "blocked by resources, environment or qualification"
-					if req.Spec != nil && !req.Spec.extensionJob() {
-						h.Admission = "blocked by authored requirements, resources or environments"
-					}
-					for _, candidate := range candidates {
-						fit := targetFit{}
-						q.fitsResourcesChecked(candidate, target, target.FreeMemoryGB, &fit)
-						if fit.failures > 0 {
-							h.Admission = "blocked: " + fit.first
-							if fit.first == "shared host profile" && target.SharedHostReason != "" && target.SharedHostReason == q.hostPressureReason(target) {
-								h.Admission = "temporarily unavailable: " + target.SharedHostReason
-							}
-							continue
-						}
-						if !hostFits(target, candidate.Spec.Needs.MemoryGB, candidate.Spec.Needs.HostMemoryGB) {
-							h.Admission = "blocked: host memory"
-							continue
-						}
-						if !q.placementAllowed(candidate, target) || !q.hostLaunchAllowed(target, target.Session) || !q.workerIdle(target, candidate) || !q.checkpointReady(candidate, target) {
-							h.Admission = "blocked by current capacity, maintenance, policy or release"
-							continue
-						}
-						needsPreparation := e == nil && environmentKey(candidate, target) != "" && !environmentReady(candidate, target)
-						if needsPreparation {
-							h.Admission = "can admit after environment preparation"
-							if !q.preparationAvailable(target, false) {
-								h.Admission = "blocked: environment preparation unavailable"
-							}
-							continue
-						}
-						if q.immediateCandidate(candidate, target) == nil {
-							h.Admission = "blocked by immediate launch conditions"
-							continue
-						}
+					wait := q.plannerTargetWait(j, target, scan)
+					switch {
+					case wait.Kind == "" && e != nil && req.Project == "":
+						h.Admission = "unknown: project policy not selected"
+					case wait.Kind == "":
 						h.Admission = "can admit now"
-						if e != nil && req.Project == "" {
-							h.Admission = "unknown: project policy not selected"
-						}
-						break
+					case wait.Kind == planner.Preparing && e == nil && q.preparationAvailable(target, false):
+						h.Admission = "can admit after environment preparation"
+					default:
+						// The portability report labels hosts anonymously.
+						h.Admission = "blocked: " + string(wait.Kind)
 					}
 				}
 			}

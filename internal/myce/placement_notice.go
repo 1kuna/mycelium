@@ -129,10 +129,10 @@ func (q *Queue) placementNotice(j *Job, scan *placementScan) *PlacementNotice {
 			continue
 		}
 		probe, settings, fixes := q.placementNoticeProbe(j, m)
-		if q.noticeRouteReady(j, m, scan) {
+		if q.plannerTargetWait(j, m, scan).Kind == "" {
 			return nil // A current route can take this job without an edit.
 		}
-		if len(settings) == 0 || !q.noticeRouteReady(&probe, m, scan) {
+		if len(settings) == 0 || q.plannerTargetWait(&probe, m, scan).Kind != "" {
 			continue
 		}
 		if notice == nil || len(settings) < len(notice.Settings) {
@@ -151,17 +151,6 @@ func (q *Queue) placementNotice(j *Job, scan *placementScan) *PlacementNotice {
 		}
 	}
 	return notice
-}
-
-func (q *Queue) noticeRouteReady(j *Job, m *Machine, scan *placementScan) bool {
-	candidate, wait := q.plannerCandidate(j, m, scan)
-	if candidate == nil || wait.Kind != "" || !environmentReady(candidate, m) {
-		return false
-	}
-	work := q.plannerOrder(candidate)
-	work.Variants = []planner.Variant{plannerVariant(q, candidate, m)}
-	snapshot := planner.Snapshot{Machines: []planner.Machine{q.plannerMachine(m)}, Jobs: []planner.Job{work}}
-	return len(planner.Place(snapshot, q.clock).Starts) != 0
 }
 
 // Test a counterfactual only for diagnosis. In particular a prerequisite may

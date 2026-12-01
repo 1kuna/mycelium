@@ -58,6 +58,32 @@ func (q *Queue) jobHold(j *Job, _ bool, _ ...*placementScan) *Hold {
 	return plannerHold(planner.Reason{Kind: planner.CannotRun})
 }
 
+// Evaluate one named route for placement explanations and read-only probes.
+func (q *Queue) plannerTargetWait(j *Job, m *Machine, scan *placementScan) planner.Reason {
+	if !q.jobAllowsMachine(j, m.ID) || !q.entryCoverageFits(j, m) {
+		return planner.Reason{Kind: planner.CannotRun, Code: "host_requirement"}
+	}
+	if len(m.Devices) > 1 && m.GPU != "cpu" {
+		if scan.groupFences == nil {
+			scan.groupFences = make(map[*Machine]*Job)
+		}
+		if _, known := scan.groupFences[m]; !known {
+			scan.groupFences[m] = q.groupDemandFence(m)
+		}
+	}
+	candidate, reason := q.plannerCandidate(j, m, scan)
+	if reason.Kind != "" {
+		return reason
+	}
+	if candidate == nil {
+		return planner.Reason{Kind: planner.CannotRun}
+	}
+	work := q.plannerOrder(candidate)
+	work.Variants = []planner.Variant{plannerVariant(q, candidate, m)}
+	snapshot := planner.Snapshot{Machines: []planner.Machine{q.plannerMachine(m)}, Jobs: []planner.Job{work}}
+	return planner.Place(snapshot, q.clock).Waiting[j.ID]
+}
+
 func plannerHold(r planner.Reason) *Hold {
 	h := &Hold{Owner: ownerQueue, Reason: string(r.Kind), Next: "wait for the next eligible check-in", Clears: "the required capacity becomes available", code: r.Code}
 	switch r.Kind {

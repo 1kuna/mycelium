@@ -467,21 +467,6 @@ func (q *Queue) batchReclaimableGB(j *Job, m *Machine) float64 {
 	return memory
 }
 
-func (q *Queue) immediateCandidate(best *Job, m *Machine) *Job {
-	if best != nil {
-		if !(q.workerRAMGate(best, m) == nil) {
-			return nil
-		}
-		if !(!q.preemptionReleasesPending(best)) || !(!q.preparationActive(m)) || !(!q.preparationStopping(m)) || !(q.calls[best.ID] == nil) || !(q.fits(best, m, m.FreeMemoryGB) && q.poolCustodyAllows(best, m)) {
-			return nil
-		}
-		if !(environmentReady(best, m)) {
-			return nil
-		}
-	}
-	return best
-}
-
 func (q *Queue) plannerMachines() []*Machine {
 	machines := make([]*Machine, 0, len(q.s.Machines))
 	for _, m := range q.s.Machines {
