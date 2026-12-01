@@ -456,6 +456,9 @@ func prepareInstall(ctx context.Context, c ServiceConfig, executable, token stri
 			return installPreparation{}, err
 		}
 	}
+	if err := checkWorkerUnitIdentity(ctx, c, command); err != nil {
+		return installPreparation{}, err
+	}
 	c.Version = 1
 	existing := false
 	var installed ServiceConfig
@@ -569,7 +572,7 @@ func prepareInstall(ctx context.Context, c ServiceConfig, executable, token stri
 	}
 	// Preview effective overrides before publication and check again after reload.
 	if c.Detection.OS == "linux" {
-		if err := validateInstallDropIns(ctx, c, command); err != nil {
+		if err := validateInstallDropIns(ctx, c, command, tx.legacyDropIns...); err != nil {
 			return installPreparation{}, err
 		}
 	}
@@ -735,6 +738,9 @@ func installWithFiles(ctx context.Context, c ServiceConfig, executable, token st
 		return err
 	}
 	if c.Detection.OS == "linux" {
+		if err = tx.retireLegacyUnits(ctx); err != nil {
+			return err
+		}
 		if _, err = command(ctx, "systemctl", "--user", "daemon-reload"); err != nil {
 			return err
 		}
@@ -908,25 +914,21 @@ type DoctorProbe struct {
 
 func LocalDoctorProbeWithMachine(token string, machine MachineProbe) DoctorProbe {
 	return DoctorProbe{Machine: machine, NAS: func(ctx context.Context, path string) error {
-		roots, e := MountedNASRoots(ctx, machine.OS, machine.Command)
+		// A bare autofs trigger is not a mounted share, as for the worker.
+		mounts, e := boundedNASInventory(ctx, machine.OS, machine.Command)
 		if e != nil {
 			return e
 		}
-		if !slices.ContainsFunc(roots, func(root string) bool { return withinNAS(root, path) }) {
+		if !slices.ContainsFunc(mounts, func(m nasMount) bool { return m.kind != "autofs" && withinNAS(m.root, path) }) {
 			return errors.New("NAS path is not on a visible network mount")
 		}
-		f, e := os.CreateTemp(path, ".myce-doctor-")
-		if e != nil {
-			return e
-		}
-		name := f.Name()
-		e = f.Sync()
-		e = errors.Join(e, f.Close())
-		trash := filepath.Join(path, ".Trash")
-		if err := os.MkdirAll(trash, 0700); err != nil {
-			return err
-		}
-		return errors.Join(e, os.Rename(name, filepath.Join(trash, filepath.Base(name))))
+		// The write probe shares the installer's per-operation stall bound.
+		ioCtx, abort := context.WithCancelCause(ctx)
+		defer abort(nil)
+		_, e = onboardingNASIO.runContext(ioCtx, "doctor:"+path, func() (bool, error) {
+			return false, probeNASDirectoryContext(storageRootContext(ioCtx, "nas"), abort, path)
+		})
+		return e
 	}, Disk: func(path string) (int64, error) {
 		for {
 			var st syscall.Statfs_t

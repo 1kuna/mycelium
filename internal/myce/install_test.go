@@ -257,6 +257,7 @@ func TestDoctorNASMountFormats(t *testing.T) {
 		{"linux", " cifs rw 0 0", true},
 		{"darwin", " (smbfs, rw)", true},
 		{"linux", " ext4 rw 0 0", false},
+		{"linux", " autofs rw 0 0", false}, // An untriggered automount is not a mounted share.
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()

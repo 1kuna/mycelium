@@ -210,7 +210,66 @@ func (m installManager) waitActivity(ctx context.Context, u installUnit, active 
 	}
 }
 
-func installUnitPaths(c ServiceConfig) []string { return []string{c.Service} }
+// October host units can survive a binary-only upgrade. Snapshot and retire
+// them only when present; a clean host pays no extra manager probe.
+var legacyHostUnits = []string{"myce-host-reconcile.timer", "myce-host-reconcile.service"}
+
+func installUnitPaths(c ServiceConfig) []string {
+	paths := []string{c.Service}
+	if c.Detection.OS == "linux" && c.Role == "worker" {
+		for _, name := range legacyHostUnits {
+			if path := filepath.Join(filepath.Dir(c.Service), name); fileExists(path) {
+				paths = append(paths, path)
+			}
+		}
+	}
+	return paths
+}
+
+func fileExists(path string) bool { _, err := os.Lstat(path); return err == nil }
+
+// legacyStartDropIns finds the October start-check drop-ins Mycelium wrote
+// beside its own units. Install retires them instead of refusing on them.
+func legacyStartDropIns(c ServiceConfig) ([]string, error) {
+	if c.Detection.OS != "linux" || c.Role != "worker" {
+		return nil, nil
+	}
+	paths, err := filepath.Glob(filepath.Join(filepath.Dir(c.Service), "myce-*.service.d", "*.conf"))
+	var legacy []string
+	for _, path := range paths {
+		if data, readErr := os.ReadFile(path); readErr == nil && bytes.Contains(data, []byte("_host-start-check")) {
+			legacy = append(legacy, path)
+		}
+	}
+	return legacy, err
+}
+
+// retireLegacyUnits stops, disables and retires the residue through the
+// install journal, so a failed install restores it exactly.
+func (tx *installTransaction) retireLegacyUnits(ctx context.Context) error {
+	if tx.manager.os != "linux" {
+		return nil
+	}
+	for _, u := range tx.units[1:] {
+		if err := tx.manager.activity(ctx, u, false, false); err != nil {
+			return err
+		}
+		if u.state.enabled != "not-found" {
+			if _, err := tx.manager.command(ctx, "systemctl", "--user", "disable", u.name()); err != nil {
+				return err
+			}
+		}
+		if err := tx.retire(u.path); err != nil {
+			return err
+		}
+	}
+	for _, path := range tx.legacyDropIns {
+		if err := tx.retire(path); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 
 const interimKeepAwakeLabel = "com.mycelium.keepawake"
 
@@ -248,6 +307,12 @@ func snapshotInstall(ctx context.Context, c ServiceConfig, files installFiles, c
 		tx.units = append(tx.units, u)
 		paths = append(paths, path)
 	}
+	legacy, err := legacyStartDropIns(c)
+	if err != nil {
+		return nil, err
+	}
+	tx.legacyDropIns = legacy
+	paths = append(paths, legacy...)
 	// Snapshot every possible destination before the first write, including
 	// absent files. put cannot introduce a destination outside this snapshot.
 	for _, path := range paths {
@@ -283,6 +348,13 @@ func (tx *installTransaction) restore(ctx context.Context) error {
 	recovery := context.WithoutCancel(ctx)
 	if tx.manager.os == "darwin" {
 		recovery = context.WithValue(recovery, launchdLifecycleKey{}, true)
+	} else {
+		// Recovery has no caller cancellation, so a stalled systemd client
+		// must not hold it open: bound each lifecycle job by the unit's own timeouts.
+		manager := tx.manager
+		manager.command = boundRecoveryLifecycle(manager.command)
+		defer func(previous installManager) { tx.manager = previous }(tx.manager)
+		tx.manager = manager
 	}
 	result := tx.restoreFiles()
 	reloadErr := tx.recoverManagerOperation(func() error { return tx.manager.reload(recovery, tx.units) })
@@ -439,6 +511,41 @@ func (tx *installTransaction) retireInterimKeepAwake(ctx context.Context) error 
 		if err := tx.retire(u.path); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+// ErrWorkerUnitIdentity refuses a reinstall whose loaded worker unit is not the
+// definition install writes: a shadowing FragmentPath, or legacy containment.
+// Restarting it would keep that identity, so the operator resolves it first.
+var ErrWorkerUnitIdentity = errors.New("worker_unit_identity_mismatch")
+
+func checkWorkerUnitIdentity(ctx context.Context, c ServiceConfig, command func(context.Context, string, ...string) ([]byte, error)) error {
+	if c.Detection.OS != "linux" || c.Role != "worker" || !fileExists(c.Service) {
+		return nil
+	}
+	if command == nil {
+		return errors.New("worker_unit_observation_unavailable")
+	}
+	b, err := command(ctx, "systemctl", "--user", "show", filepath.Base(c.Service))
+	if err != nil {
+		return fmt.Errorf("worker_unit_observation_unavailable: %w", err)
+	}
+	unit := map[string]string{}
+	for _, line := range strings.Split(string(b), "\n") {
+		if k, v, ok := strings.Cut(line, "="); ok {
+			unit[k] = v
+		}
+	}
+	if unit["ActiveState"] == "" || unit["Slice"] == "" || unit["OOMScoreAdjust"] == "" || unit["ActiveState"] == "active" && unit["ControlGroup"] == "" {
+		return errors.New("worker_unit_observation_unavailable: incomplete unit identity or containment properties")
+	}
+	var placement error
+	if group := unit["ControlGroup"]; group != "" {
+		_, placement = jointMemoryRoot(group, c.workerSlice())
+	}
+	if unit["FragmentPath"] != c.Service || unit["Slice"] != c.workerSlice() || unit["OOMScoreAdjust"] != "0" || placement != nil {
+		return fmt.Errorf("%w: loaded unit definition or containment differs from the installed worker unit (generated Slice=%s OOMScoreAdjust=0); preserve it and resolve before reinstalling", ErrWorkerUnitIdentity, c.workerSlice())
 	}
 	return nil
 }

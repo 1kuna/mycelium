@@ -55,3 +55,27 @@ func TestInstallSystemdLifecycleKeepsManagerTimeout(t *testing.T) {
 		})
 	}
 }
+
+func TestInstallRollbackLifecycleUsesUnitTimeouts(t *testing.T) {
+	for _, tc := range []struct {
+		properties string
+		bounded    bool
+	}{{"TimeoutStopUSec=45s\nTimeoutStartUSec=1min 30s\n", true}, {"TimeoutStopUSec=45s\nTimeoutStartUSec=infinity\n", false}, {"", false}} {
+		synctest.Test(t, func(t *testing.T) {
+			command := boundRecoveryLifecycle(func(ctx context.Context, _ string, args ...string) ([]byte, error) {
+				if contains(args, "show") {
+					time.Sleep(time.Second)
+					return []byte(tc.properties), nil
+				}
+				deadline, ok := ctx.Deadline()
+				if ok != tc.bounded || ok && deadline.Sub(time.Now()) != 135*time.Second+2*time.Second {
+					t.Fatalf("rollback deadline %v %s for %q", ok, deadline.Sub(time.Now()), tc.properties)
+				}
+				return nil, nil
+			})
+			if _, err := command(context.WithoutCancel(t.Context()), "systemctl", "--user", "restart", "fixture.service"); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}

@@ -46,3 +46,38 @@ func (m *migrationManager) command(ctx context.Context, name string, args ...str
 		return nil, errors.New("migration tried to change running work")
 	}
 }
+
+func TestInstallRefusesForeignWorkerUnitIdentity(t *testing.T) {
+	c, source := preserveWorkerFixture(t)
+	if err := Install(t.Context(), c, source, "synthetic", fakeInstallManager(c)); err != nil {
+		t.Fatal(err)
+	}
+	beforeConfig, _ := os.ReadFile(c.Config)
+	beforeUnit, _ := os.ReadFile(c.Service)
+	good := string(installUnitObservation(c))
+	for name, observed := range map[string]string{
+		"shadowed fragment": strings.Replace(good, "FragmentPath="+c.Service, "FragmentPath=/etc/systemd/user/"+filepath.Base(c.Service), 1),
+		"legacy slice":      strings.Replace(good, "Slice="+c.workerSlice(), "Slice=app.slice", 1),
+		"legacy oom score":  strings.Replace(good, "OOMScoreAdjust=0", "OOMScoreAdjust=200", 1),
+		"legacy cgroup":     strings.Replace(good, "ControlGroup=/user.slice/"+c.workerSlice(), "ControlGroup=/user.slice/app.slice", 1),
+		"incomplete":        "FragmentPath=" + c.Service + "\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			err := Install(t.Context(), c, source, "", func(_ context.Context, name string, args ...string) ([]byte, error) {
+				if name == "systemctl" && len(args) == 3 && args[1] == "show" {
+					return []byte(observed), nil
+				}
+				return nil, nil
+			})
+			if err == nil || !strings.Contains(err.Error(), "worker_unit_") {
+				t.Fatal("foreign unit identity accepted", err)
+			}
+			if got, _ := os.ReadFile(c.Config); string(got) != string(beforeConfig) {
+				t.Fatal("refusal changed config")
+			}
+			if got, _ := os.ReadFile(c.Service); string(got) != string(beforeUnit) {
+				t.Fatal("refusal changed unit")
+			}
+		})
+	}
+}
