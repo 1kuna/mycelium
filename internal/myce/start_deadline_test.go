@@ -48,7 +48,7 @@ func TestProductionStartDeadlineQualifiedRouteDiagnostic(t *testing.T) {
 		t.Fatal(err)
 	}
 	failed := job(t, q, j.ID)
-	want := m.ID + ": RAM needs 0.100 GiB, available 0.050 GiB"
+	want := m.ID + ": RAM: 0.10 GiB needed, 0.05 GiB available"
 	if failed.State != "failed" || failed.Attempt != 0 || !strings.Contains(failed.Reason, want) || strings.Contains(failed.Reason, decoy.ID) {
 		t.Errorf("wrong startup diagnostic: %+v", failed)
 	}

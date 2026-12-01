@@ -546,6 +546,16 @@ func (q *Queue) plannerCandidate(j *Job, m *Machine, scan *placementScan) (*Job,
 			policy = q.offerPolicyHold(candidate, m)
 		}
 		if policy != nil {
+			// The named reservation still owns its wait. Keep the measured
+			// comparison with its draining owners for startup expiry evidence.
+			if policy.Kind == "reservation" && q.memoryAdmissionCapture != nil {
+				for _, r := range q.s.Reservations {
+					if r.Job == j.ID && r.active() && r.Target.matchesTarget(m) {
+						candidate = q.sizeQualifiedCandidate(j, candidate, m, i)
+						break
+					}
+				}
+			}
 			if policy.Kind == hostAvoidanceHold {
 				sized := q.sizeQualifiedCandidate(j, candidate, m, i)
 				if room := q.plannerPoolCapacity(sized, m); room.Kind != "" {
@@ -641,8 +651,7 @@ func (q *Queue) plannerLaunchWait(j *Job, m *Machine, scan *placementScan) plann
 	}
 	if why := hostFitFailure(m, j.Spec.Needs.MemoryGB, j.Spec.Needs.HostMemoryGB); why != "" {
 		if why == "host memory" {
-			why = fmt.Sprintf("%s: RAM needs %.3f GiB, available %.3f GiB",
-				m.ID, hostNeed(m, j.Spec.Needs.MemoryGB, j.Spec.Needs.HostMemoryGB), m.FreeHostMemoryGB)
+			why = "" // The renderer uses the measured terms below.
 		}
 		return planner.Reason{Kind: planner.WaitingForMemory, Machine: m.ID, Pool: "ram",
 			Need:      plannerBytes(hostNeed(m, j.Spec.Needs.MemoryGB, j.Spec.Needs.HostMemoryGB)),
@@ -667,8 +676,10 @@ func (q *Queue) plannerLaunchWait(j *Job, m *Machine, scan *placementScan) plann
 	}
 	if !cpuFits(j, m) || !q.batchCPUCeilingFits(j, m, scan) {
 		reason := m.CPUCapacityReason
-		if j.Spec.Needs.cpuOnly() && cpuTargetReason(m) != "" {
-			reason = cpuTargetReason(m)
+		if j.Spec.Needs.cpuOnly() {
+			if why := cpuTargetReason(m); why != "" {
+				reason = why
+			}
 		}
 		if reason == "" {
 			reason = fmt.Sprintf("CPU capacity: %d cores needed, %d cores unreserved of %d admitted",
@@ -677,12 +688,15 @@ func (q *Queue) plannerLaunchWait(j *Job, m *Machine, scan *placementScan) plann
 		return planner.Reason{Kind: planner.StartingSoon, Pool: "cores", Code: "cpu_allowance",
 			Detail: reason}
 	}
-	if q.gpuSharingBlocked(j, m) {
-		return planner.Reason{Kind: planner.StartingSoon, Code: "gpu_sharing_throughput",
-			Detail: "waiting for a GPU slot due to measured same-family throughput"}
+	if q.preemptionReleasesPending(j) || q.launchCapacityBlocked(j, m) || q.calls[j.ID] != nil {
+		return planner.Reason{Kind: planner.StartingSoon}
 	}
 	exclusiveBatch := !j.Spec.Needs.cpuOnly() || m.Devices == nil
-	if q.preemptionReleasesPending(j) || q.launchCapacityBlocked(j, m) || q.calls[j.ID] != nil || exclusiveBatch && !q.batchSlotFree(m, j) {
+	if exclusiveBatch && !q.batchSlotFree(m, j) {
+		if q.gpuSharingBlocked(j, m) {
+			return planner.Reason{Kind: planner.StartingSoon, Code: "gpu_sharing_throughput",
+				Detail: "waiting for a GPU slot due to measured same-family throughput"}
+		}
 		return planner.Reason{Kind: planner.StartingSoon}
 	}
 	if !q.fitsResources(j, m, m.FreeMemoryGB) {
