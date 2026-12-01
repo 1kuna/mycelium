@@ -713,11 +713,6 @@ func (q *Queue) plannerLaunchWait(j *Job, m *Machine, scan *placementScan) plann
 		return planner.Reason{Kind: planner.StartingSoon}
 	}
 	fence := q.hostBackfillFences(scan)[hostID(m)]
-	if fence != nil && fence.readyCard && j.Spec.Needs.cpuOnly() && measuredLinuxRAM(m) {
-		// Both ready routes use the same live RAM in the pure planner. Let
-		// its ordering decide which spends it, while retaining drain holds.
-		fence = fence.cpuDrain
-	}
 	if head := q.hostBackfillBlocker(j, m, fence); head != nil {
 		return planner.Reason{Kind: planner.StartingSoon, Code: "backfill_reservation",
 			Detail: "waiting for capacity reserved for job " + head.ID}
