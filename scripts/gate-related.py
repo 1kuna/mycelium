@@ -314,6 +314,11 @@ def select(base):
                 'TestProfileUrgencyOverridesFrozenReceipt', 'TestAdapterStrictSelectedEntryAndLiteralArgs',
                 'TestProfileImportInterruptedAndRecovered', 'TestProfileQueueFailurePersistsIntent'))
             continue
+        if name == 'internal/myce/extension_local_workflow.go':
+            packages.setdefault(pathlib.Path('cmd/myce'), set()).update((
+                'TestExtensionCLIComposition', 'TestExtensionCLIInstalledRootDefault',
+                'TestExtensionCLIInstalledPinnedAuthority', 'TestExtensionInitAndStaticCLI'))
+            continue
         if name == 'internal/myce/client_wait_jobs.go':
             packages.setdefault(pathlib.Path('cmd/myce'), set()).update((
                 'TestCompletionTimedOutWaitKeepsWake', 'TestWaitActionableBlockerThenQuietSuccess',
