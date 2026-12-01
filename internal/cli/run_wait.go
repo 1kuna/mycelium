@@ -54,9 +54,8 @@ func (a CLI) FollowRunJob(ctx context.Context, c myce.Client, j *myce.Job, proje
 	id := j.ID
 	observerCtx, cancel := a.parentContext(ctx)
 	defer cancel()
-	var after int64
 	lastStatus := ""
-	j, err := c.WaitSubmitted(observerCtx, j, func(j *myce.Job) error {
+	j, err := c.WatchRun(observerCtx, j, func(j *myce.Job) error {
 		line := j.ID + " " + j.State + " " + myce.JobReason(j)
 		if line != lastStatus {
 			if _, e := fmt.Fprintln(a.Err, redact(line, c.Token)); e != nil {
@@ -64,10 +63,10 @@ func (a CLI) FollowRunJob(ctx context.Context, c myce.Client, j *myce.Job, proje
 			}
 			lastStatus = line
 		}
-		return c.DrainJobLogs(observerCtx, j.ID, &after, func(chunk myce.Log) error {
-			_, err := io.WriteString(a.Out, chunk.Text)
-			return err
-		})
+		return nil
+	}, func(chunk myce.Log) error {
+		_, err := io.WriteString(a.Out, chunk.Text)
+		return err
 	})
 	if ctx.Err() != nil || observerCtx.Err() != nil {
 		return DetachRunJob(id, project, key)

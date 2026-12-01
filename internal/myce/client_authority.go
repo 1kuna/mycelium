@@ -208,3 +208,37 @@ func readScopedCredentialFile(path string) (string, error) {
 	}
 	return token, nil
 }
+
+// ForegroundWorkerClient uses the authority the operator supplied to a
+// foreground worker. Installed workers resolve their saved authority instead.
+func ForegroundWorkerClient(address, token, joining string, addressExplicit bool) (Client, error) {
+	if joining != "" {
+		invite, err := ReadInvitation(joining)
+		if err != nil {
+			return Client{}, err
+		}
+		if !addressExplicit {
+			address = invite.Address
+		}
+		return invite.Client(address)
+	}
+	if address == "" {
+		address = "http://127.0.0.1:7331"
+	}
+	return Client{URL: address, Token: token}, nil
+}
+
+// StatusLocal adds queue and worker identifiers from local configuration to
+// a client's status view.
+func (authority ClientAuthority) StatusLocal(address string) *CompactLocal {
+	local := &CompactLocal{}
+	if !strings.Contains(address, ",") {
+		local.Queue = strings.TrimRight(address, "/")
+	}
+	if authority.Config != "" {
+		if config, err := ReadServiceConfig(authority.Config); err == nil && config.Role == "worker" {
+			local.Host = config.HostID
+		}
+	}
+	return local
+}
