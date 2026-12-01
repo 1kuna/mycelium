@@ -83,6 +83,8 @@ func (c WorkerCustody) Published(id, name string) bool {
 
 func (c WorkerCustody) LogActive(file string) bool { return c.logs[file] }
 
+func (c WorkerCustody) JobActive(id string) bool { return c.jobs[id] }
+
 func workerAttemptKey(id, name string) (AttemptKey, bool) {
 	if strings.HasPrefix(name, ".") && strings.HasSuffix(name, "-launch") {
 		name = strings.TrimSuffix(strings.TrimPrefix(name, "."), "-launch")

@@ -10,64 +10,34 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"mycelium/internal/jobfiles"
 )
 
-type workerFileCustody struct {
-	attempts map[string]map[int]bool
-	accepted map[string]map[int]bool
-	logs     map[string]bool
+func readWorkerFileCustody(dir string) (jobfiles.WorkerCustody, error) {
+	return jobfiles.ReadWorkerCustody(dir, fileWorkerRecord)
 }
 
-func readWorkerFileCustody(dir string) (workerFileCustody, error) {
-	c := workerFileCustody{
-		attempts: map[string]map[int]bool{},
-		accepted: map[string]map[int]bool{},
-		logs:     map[string]bool{},
+func fileWorkerRecord(data []byte) (jobfiles.WorkerRecord, error) {
+	var state workerState
+	if err := decodeWorkerState(data, &state); err != nil {
+		return jobfiles.WorkerRecord{}, err
 	}
-	paths, err := filepath.Glob(filepath.Join(dir, "state-attempt-*.json"))
-	if err != nil {
-		return c, err
+	record := jobfiles.WorkerRecord{
+		Log: state.Log,
+		HasLiveCustody: state.PID != 0 || state.LaunchPending || state.Pending != 0 ||
+			state.InputWriterPending || state.Preparation != "",
 	}
-	mark := func(set map[string]map[int]bool, id string, attempt int) {
-		if set[id] == nil {
-			set[id] = map[int]bool{}
-		}
-		set[id][attempt] = true
+	if state.Job != nil {
+		record.Job = &jobfiles.AttemptKey{ID: state.Job.ID, Attempt: state.Job.Attempt}
 	}
-	for _, path := range append(paths, filepath.Join(dir, "legacy-state.json"), filepath.Join(dir, "state.json")) {
-		data, err := os.ReadFile(path)
-		if errors.Is(err, os.ErrNotExist) {
-			continue
-		}
-		if err != nil {
-			return c, err
-		}
-		var st workerState
-		if err := decodeWorkerState(data, &st); err != nil {
-			return c, err
-		}
-		if st.Job != nil {
-			mark(c.attempts, st.Job.ID, st.Job.Attempt)
-			c.logs[st.Log] = true
-		}
-		if st.Result != nil {
-			mark(c.attempts, st.Result.ID, st.Result.Attempt)
-			c.logs[st.Log] = true
-		}
-		if e := st.PublishedAttempt; e != nil {
-			if st.PID != 0 || st.LaunchPending || st.Pending != 0 || st.InputWriterPending || st.Preparation != "" {
-				mark(c.attempts, e.ID, e.Attempt)
-			} else if st.Job == nil && st.Result == nil {
-				mark(c.accepted, e.ID, e.Attempt)
-			}
-		}
+	if state.Result != nil {
+		record.Result = &jobfiles.AttemptKey{ID: state.Result.ID, Attempt: state.Result.Attempt}
 	}
-	return c, nil
-}
-
-func (c workerFileCustody) protects(job, name string) bool {
-	attempt, ok := attemptFolderNumber(name)
-	return ok && c.attempts[job][attempt] || strings.HasPrefix(name, ".") && c.attempts[job] != nil
+	if state.PublishedAttempt != nil {
+		record.Published = &jobfiles.AttemptKey{ID: state.PublishedAttempt.ID, Attempt: state.PublishedAttempt.Attempt}
+	}
+	return record, nil
 }
 
 type listedAttemptFiles struct {
@@ -140,7 +110,7 @@ func sweepWorkerFiles(dir, pending string, now time.Time, age time.Duration, c *
 				for _, name := range job.files {
 					attempt, ok := attemptFolderNumber(name)
 					key := Execution{ID: job.name, Attempt: attempt}
-					if ok && !custody.protects(job.name, name) && !custody.accepted[job.name][attempt] && !seen[key] {
+					if ok && !custody.Protects(job.name, name) && !custody.Published(job.name, name) && !seen[key] {
 						seen[key] = true
 						queries = append(queries, key)
 					}
@@ -212,12 +182,8 @@ func (c *attemptFilesCollector) mountError(err error) error {
 	return err
 }
 
-func (root listedAttemptFiles) sweep(now time.Time, mounts []string, custody workerFileCustody, collector *attemptFilesCollector) error {
+func (root listedAttemptFiles) sweep(now time.Time, mounts []string, custody jobfiles.WorkerCustody, collector *attemptFilesCollector) error {
 	files, listed, checkpoint := root.dir, root.jobs, root.checkpoint
-	accepted := func(job, name string) bool {
-		attempt, ok := attemptFolderNumber(name)
-		return !checkpoint && ok && custody.accepted[job][attempt]
-	}
 	var result error
 	for _, candidate := range listed {
 		job := candidate.name
@@ -234,12 +200,12 @@ func (root listedAttemptFiles) sweep(now time.Time, mounts []string, custody wor
 				result = errors.Join(result, collector.mountError(err))
 				continue
 			}
-			if custody.protects(job, name) {
+			if custody.Protects(job, name) {
 				_, err := collector.record(jobDir, name, "local_custody")
 				result = errors.Join(result, collector.mountError(err))
 				continue
 			}
-			d := AttemptFilesDisposition{Reclaim: accepted(job, name), Reason: "accepted_result"}
+			d := AttemptFilesDisposition{Reclaim: !checkpoint && custody.Published(job, name), Reason: "accepted_result"}
 			if !d.Reclaim {
 				var err error
 				d, err = collector.disposition(job, name, checkpoint)
@@ -279,7 +245,7 @@ func (root listedAttemptFiles) sweep(now time.Time, mounts []string, custody wor
 			}
 		}
 		jobDir.Close()
-		if custody.attempts[job] == nil {
+		if !custody.JobActive(job) {
 			// Only an empty folder goes; a new attempt may have just created one.
 			_ = files.removeEmptyChild(job)
 		}
@@ -287,10 +253,10 @@ func (root listedAttemptFiles) sweep(now time.Time, mounts []string, custody wor
 	return result
 }
 
-func sweepWorkerLogs(files []string, pending string, cutoff time.Time, custody workerFileCustody) error {
+func sweepWorkerLogs(files []string, pending string, cutoff time.Time, custody jobfiles.WorkerCustody) error {
 	for _, path := range files {
 		name := filepath.Base(path)
-		if pending == name || custody.logs[name] {
+		if pending == name || custody.LogActive(name) {
 			continue
 		}
 		identity := strings.TrimSuffix(strings.TrimPrefix(name, "engine-"), ".log")

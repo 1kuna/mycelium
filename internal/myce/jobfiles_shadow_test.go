@@ -212,20 +212,13 @@ func TestScenarioJobFilesSweep(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	previous, err := readWorkerFileCustody(dir)
+	custody, err := readWorkerFileCustody(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	custody, err := jobfiles.ReadWorkerCustody(dir, shadowDecodeWorkerRecord)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, job := range []string{"running", "published", "absent"} {
-		for _, file := range []string{"1", "2", ".1-launch", "01", ".in-progress"} {
-			if custody.Protects(job, file) != previous.protects(job, file) {
-				t.Fatalf("local custody differs for %s/%s", job, file)
-			}
-		}
+	if !custody.Protects("running", "1") || !custody.Protects("running", ".1-launch") ||
+		custody.Protects("running", "2") || custody.Protects("published", "1") || custody.Protects("absent", "1") {
+		t.Fatal("worker state did not establish exact-attempt custody")
 	}
 	nowDue := jobfiles.Retention{Age: jobfiles.FinishedFilesRetention, FinishedAt: &now, Finished: true, HasFiles: true}.Deadline(now)
 	removed := map[string]bool{}
@@ -312,28 +305,6 @@ func TestScenarioJobFilesTrashCustody(t *testing.T) {
 	if removed, err := sweep.Retire(t.Context(), ref); err != nil || removed != uint64(ref.SizeBytes) {
 		t.Fatalf("unreferenced blob was not reclaimed: %v", err)
 	}
-}
-
-func shadowDecodeWorkerRecord(data []byte) (jobfiles.WorkerRecord, error) {
-	var state workerState
-	if err := decodeWorkerState(data, &state); err != nil {
-		return jobfiles.WorkerRecord{}, err
-	}
-	out := jobfiles.WorkerRecord{
-		Log: state.Log,
-		HasLiveCustody: state.PID != 0 || state.LaunchPending || state.Pending != 0 ||
-			state.InputWriterPending || state.Preparation != "",
-	}
-	if state.Job != nil {
-		out.Job = &jobfiles.AttemptKey{ID: state.Job.ID, Attempt: state.Job.Attempt}
-	}
-	if state.Result != nil {
-		out.Result = &jobfiles.AttemptKey{ID: state.Result.ID, Attempt: state.Result.Attempt}
-	}
-	if state.PublishedAttempt != nil {
-		out.Published = &jobfiles.AttemptKey{ID: state.PublishedAttempt.ID, Attempt: state.PublishedAttempt.Attempt}
-	}
-	return out, nil
 }
 
 func TestScenarioJobFilesStageInParallel(t *testing.T) {
