@@ -1,16 +1,20 @@
 package main
 
 import (
+	"bufio"
+	"context"
 	"encoding/json"
 	"fmt"
 	"mycelium/internal/cli"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"mycelium/internal/myce"
 )
@@ -213,5 +217,38 @@ func TestStatusJobShowsOneReasonLine(t *testing.T) {
 		if !strings.Contains(detail, want) {
 			t.Errorf("--history lost %q", want)
 		}
+	}
+}
+
+// Local health findings print before status contacts the queue, so they
+// still report this machine's broken service while the queue is down.
+func TestStatusReportsLocalHealthDuringQueueOutage(t *testing.T) {
+	home := t.TempDir()
+	dir := filepath.Join(home, ".local", "share", "mycelium", "worker")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	// A Linux unit name no manager on the test host is running.
+	config, _ := json.Marshal(myce.ServiceConfig{Role: "worker", Config: filepath.Join(dir, "config.json"),
+		Service: filepath.Join(home, "myce-worker@absent-fixture.service"), Detection: myce.Detection{OS: "linux"}})
+	if err := os.WriteFile(filepath.Join(dir, "config.json"), config, 0600); err != nil {
+		t.Fatal(err)
+	}
+	binary := devTestBinary(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, binary, "status")
+	cmd.Env = []string{"HOME=" + home, "PATH=/usr/bin:/bin", "MYCE_QUEUE=http://127.0.0.1:1", "MYCE_TOKEN=fixture"}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer cmd.Process.Kill()
+	line, err := bufio.NewReader(stdout).ReadString('\n')
+	if err != nil || !strings.HasPrefix(line, "health: worker service:") {
+		t.Fatalf("no local health finding before the queue answered: %q %v", line, err)
 	}
 }

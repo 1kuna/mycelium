@@ -93,24 +93,19 @@ type ReleaseTarget struct {
 var ReleaseTargets = []ReleaseTarget{{"linux", "amd64", false}, {"linux", "arm64", false}, {"darwin", "arm64", true}}
 
 // sameBytes is supplied when comparing installed artifacts, rather than versions alone.
-func CheckReleaseUpgrade(target, installed string, allowDowngrade bool, sameBytes ...bool) error {
+func CheckReleaseUpgrade(target, installed string, sameBytes ...bool) error {
 	if !semver.IsValid(target) {
 		return errors.New("release_version_unordered: target requires a semver release")
 	}
 	if !semver.IsValid(installed) {
-		if allowDowngrade {
-			return nil
-		}
-		return errors.New("release_version_unordered: installed version is not semver; use --allow-downgrade explicitly to replace it")
+		return errors.New("release_version_unordered: installed version is not a release; replace it by running myce install worker from the binary you want")
 	}
 	comparison := semver.Compare(target, installed)
-	if !allowDowngrade {
-		if comparison < 0 {
-			return errors.New("release_downgrade_refused: use --allow-downgrade explicitly to install an older release")
-		}
-		if comparison == 0 && len(sameBytes) > 0 && !sameBytes[0] {
-			return errors.New("release_version_reused: equal versions require identical bytes; use --allow-downgrade explicitly to replace them")
-		}
+	if comparison < 0 {
+		return errors.New("release_downgrade_refused: an older release installs only by running myce install worker from that release's binary")
+	}
+	if comparison == 0 && len(sameBytes) > 0 && !sameBytes[0] {
+		return errors.New("release_version_reused: equal versions require identical bytes")
 	}
 	return nil
 }

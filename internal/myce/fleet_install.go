@@ -304,7 +304,7 @@ func launchFleetUpdate(ctx context.Context, requested ServiceConfig, i FleetUpda
 		}
 		return err
 	}
-	if CheckReleaseUpgrade(i.Release.Manifest.Version, proof.Version, false, proof.SHA256 == a.SHA256) != nil {
+	if CheckReleaseUpgrade(i.Release.Manifest.Version, proof.Version, proof.SHA256 == a.SHA256) != nil {
 		return errors.New("fleet_version_refused")
 	}
 	before, err := FileSHA256(c.Binary)
@@ -524,7 +524,7 @@ func swapFleetBinary(ctx context.Context, c ServiceConfig, client Client, r *fle
 	if err != nil || info.Version != m.Version || info.OS != a.OS || info.Arch != a.Arch || info.StartGate != m.StartGate || info.AttemptProtocol != m.AttemptProtocol || a.NativeSensing && !info.NativeSensing {
 		return errors.New("fleet_candidate_invalid")
 	}
-	if CheckReleaseUpgrade(m.Version, r.BeforeVersion, false) != nil {
+	if CheckReleaseUpgrade(m.Version, r.BeforeVersion) != nil {
 		return errors.New("fleet_version_refused")
 	}
 	// Local publisher trust may have changed during the download.

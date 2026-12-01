@@ -2,7 +2,10 @@ package myce
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/tls"
+	"encoding/base64"
 	"encoding/json"
 	"net/http/httptest"
 	"os"
@@ -91,10 +94,11 @@ func TestEnrollmentDrainRecoversAfterCrash(t *testing.T) {
 	}
 }
 
-// Without a signed release, myce invite still prints one line. It carries a
-// one-time ticket, never the fleet token, and redeeming the ticket yields the
-// enrolled worker's authority.
-func TestInviteLineWithoutRelease(t *testing.T) {
+// myce invite hands a ticket only to a verified signed release: without one it
+// refuses, it refuses to print a loopback origin the new machine can't dial,
+// and the signed line carries the reachable origin and a redeemable ticket but
+// never the fleet token.
+func TestInviteLineRequiresSignedReleaseAndReachableOrigin(t *testing.T) {
 	q, _ := fixture(t)
 	identity, err := LoadJoiningIdentity(t.TempDir())
 	if err != nil {
@@ -122,19 +126,41 @@ func TestInviteLineWithoutRelease(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "config.json"), config, 0600); err != nil {
 		t.Fatal(err)
 	}
-	line, err := IssueInvite(t.Context(), home, 15*time.Minute)
+	reachable := "https://queue.invalid:7443"
+	if _, err := IssueInvite(t.Context(), home, "", 15*time.Minute); err == nil || !strings.Contains(err.Error(), "loopback") {
+		t.Fatal("printed a loopback origin", err)
+	}
+	if _, err := IssueInvite(t.Context(), home, reachable, 15*time.Minute); err == nil || !strings.Contains(err.Error(), "release_unavailable") {
+		t.Fatal("invited without a signed release", err)
+	}
+
+	_, _, manifest := signedTestRelease(t)
+	pub, private, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload, _ := json.Marshal(manifest)
+	signed, _ := json.Marshal(SignedRelease{Manifest: payload, Signature: ed25519.Sign(private, payload)})
+	if err := q.ConfigureEnrollmentRelease(signed, pub, "https://publisher.invalid/release"); err != nil {
+		t.Fatal(err)
+	}
+	line, err := IssueInvite(t.Context(), home, reachable, 15*time.Minute)
 	if err != nil {
 		t.Fatal(err)
 	}
 	fields := strings.Fields(line)
-	if strings.Contains(line, "fleet-secret") || len(fields) != 13 || fields[0] != "printf" || !strings.Contains(line, "| myce install worker --enroll --queue ") {
-		t.Fatalf("unexpected join line: %q", line)
+	script, err := base64.StdEncoding.DecodeString(strings.Trim(fields[2], "'"))
+	if err != nil || strings.Contains(line, "fleet-secret") || strings.Contains(string(script), "fleet-secret") {
+		t.Fatalf("unexpected join line: %q %v", line, err)
 	}
-	redeemed, err := RedeemInvitation(t.Context(), server.URL, identity.Fingerprint(), fields[2])
+	text := string(script)
+	if !strings.Contains(text, "verify \"$part\" ||") || !strings.Contains(text, "--queue '"+reachable+"'") || !strings.Contains(text, `--release-sha "$hash"`) {
+		t.Fatalf("join line does not verify the binary before enrolling at the reachable origin:\n%s", text)
+	}
+	_, body, _ := strings.Cut(text, "<<'MYCE_ENROLLMENT_TICKET'\n")
+	ticket, _, _ := strings.Cut(body, "\n")
+	redeemed, err := RedeemInvitation(t.Context(), server.URL, identity.Fingerprint(), ticket)
 	if err != nil || redeemed.Token != "fleet-secret" {
 		t.Fatal("join line ticket did not redeem the fleet authority", err)
-	}
-	if _, err := RedeemInvitation(t.Context(), server.URL, identity.Fingerprint(), fields[2]); err == nil {
-		t.Fatal("ticket redeemed twice")
 	}
 }

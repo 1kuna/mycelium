@@ -90,6 +90,8 @@ Install takes only what it can't measure:
 | `--listen ADDR` (queue) | Which network sees the queue is your choice. Default `127.0.0.1:7331`. |
 | `--file-store-bytes`, `--file-store-production-reserve` (queue) | How much disk job files get, and how much of it production keeps. |
 | `--shared-authority`, `--shared-authority-password-file` (queue) | A shared-queue member's PostgreSQL authority and its password file. |
+| `--file-store`, `--checkpoints` (queue) | The file store and checkpoint root a shared-queue cutover chose, which every member must use. |
+| `--db` (queue) | The database a shared-queue rollback restored into. |
 | `--model-config`, `--environment-config` | Where you keep the catalogs the queue and workers share. |
 | `--instance NAME`, `--device SEL` (worker) | One Linux worker per card, and which card it owns. |
 | `--reserve-host-memory-gb GB` (worker) | Host memory the owner keeps for itself. |
@@ -104,9 +106,12 @@ stay as saved and keep reaching the service.
 
 ### 3. Make the hub a worker too
 
-Put the binary on the hub's PATH as `myce`, run `myce invite` on the hub and
-paste the line it prints into a terminal on the hub. `myce invite` reads the
-hub's own joining identity and credential; nothing to pass.
+```sh
+./myce install worker --dry-run
+./myce install worker
+```
+
+It uses the same fleet credential file, so there is nothing to pass.
 
 ### 4. Add each other machine
 
@@ -117,25 +122,32 @@ hub's own joining identity and credential; nothing to pass.
 ```
 
 It prints one line. Run that exact line in a terminal on the new machine. It
-installs the worker and waits until the hub sees it. Paste it as printed. A battery or laptop chassis enables personal-machine
+downloads `myce`, checks its size, checksum and reported version against the
+approved signed release, and only then hands it a one-time ticket. It installs
+the worker and waits until the hub sees it. Paste it as printed. A battery or laptop chassis enables personal-machine
 mode, which lends when the machine is idle, plugged in and cool. A worker
 without a NAS can take regular jobs and use the queue's file store. The line has a one-time ticket that expires after 15 minutes
 (`--expires` allows up to 1h), and it never contains the fleet token.
 
-With an approved signed release ([publish and approve a release](#publish-and-approve-an-onboarding-release)),
-the line downloads and verifies `myce` itself, so the new machine needs nothing.
-Without one, the line runs the `myce` already on the new machine's PATH: build
-it there, or cross-build it on the hub (for example
-`GOOS=linux GOARCH=amd64 go build -o myce ./cmd/myce`; build a Mac binary on a
-Mac), from the same revision as the hub.
+`myce invite` needs an approved signed release
+([publish and approve a release](#publish-and-approve-an-onboarding-release));
+without one it refuses with `release_unavailable` rather than hand a ticket to
+an unverified binary. It prints the queue address this machine uses. If that is
+loopback (a local shared-queue member) or the new machine can't reach it, pass
+`--queue HTTPS_JOINING_ORIGIN`. Pasting a new line on an enrolled machine
+upgrades it in place to the approved release.
 
-Either way the line redeems the pinned invitation and activates the managed
-service on that machine. Pasting a new line on an enrolled machine upgrades it
-in place.
+**Option B: without a signed release.** Copy a `myce` binary for the new
+machine and the fleet credential file (`~/.config/myce/fleet.env`, mode
+`0600`) to it by private means such as `scp`. Build the binary on that machine,
+or cross-build it on the hub (for example `GOOS=linux GOARCH=amd64 go build -o
+myce ./cmd/myce`; build a Mac binary on a Mac). Then run `./myce install worker
+--dry-run` and `./myce install worker` there. To upgrade such a worker, run
+`install worker` again from the new binary.
 
 ### 5. Verify
 
-On the hub, with the credential loaded as in step 3:
+On the hub, with the credential loaded (`set -a; . ~/.config/myce/fleet.env; set +a`):
 
 ```sh
 ./myce status
@@ -701,8 +713,8 @@ Workers find the queue by mDNS (`_mycelium._tcp.local.`, UDP 5353) and
 authenticate it by the certificate pin in their invitation; the advertisement
 carries no names or token. On Linux, discovery uses a running Avahi daemon's
 tools; macOS uses `dns-sd`. Where multicast is blocked (other subnets, guest
-networks, WSL2 NAT), the join line already carries the queue's HTTPS origin;
-`myce join --queue HTTPS_ORIGIN` does the same for a foreground worker. Start
+networks, WSL2 NAT), pass a reachable HTTPS origin with
+`myce invite --queue HTTPS_ORIGIN` or `myce join --queue HTTPS_ORIGIN`. Start
 the queue with a fixed `--discovery-listen ADDRESS:PORT` so the saved address
 survives restarts. Workers save the last working address. On macOS, a
 launch agent may need Mycelium allowed under System Settings > Privacy &

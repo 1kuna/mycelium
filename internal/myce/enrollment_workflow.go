@@ -52,7 +52,8 @@ func RunEnrollment(ctx context.Context, o EnrollmentOptions, setup SetupOptions,
 	if err != nil {
 		return err
 	}
-	if o.SHA != "" && o.SHA != actualHash {
+	// Only the join line enrolls, and it verified this binary's checksum first.
+	if o.SHA == "" || o.SHA != actualHash {
 		return errors.New("release checksum refused before install")
 	}
 	address := ""
@@ -180,7 +181,7 @@ func RunEnrollment(ctx context.Context, o EnrollmentOptions, setup SetupOptions,
 			return e
 		}
 		previousHash, previousVersion = installedHash, installedVersion
-		if e = CheckReleaseUpgrade(o.Version, installedVersion, false, installedHash == actualHash); e != nil {
+		if e = CheckReleaseUpgrade(o.Version, installedVersion, installedHash == actualHash); e != nil {
 			return e
 		}
 		if old.State == "" {

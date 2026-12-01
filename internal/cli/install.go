@@ -75,6 +75,9 @@ func RunSetupWithInstaller(args []string, probe myce.MachineProbe, home string, 
 			f.StringVar(&v.Listen, "listen", "", "address the queue serves on (default 127.0.0.1:7331); which network sees it is your choice")
 			f.StringVar(&v.SharedAuthority, "shared-authority", "", "shared-queue PostgreSQL authority DSN, without a password")
 			f.StringVar(&v.SharedAuthorityPasswordFile, "shared-authority-password-file", "", "private file (chmod 600) holding that authority's password")
+			f.StringVar(&v.FileStore, "file-store", "", "file store every shared-queue member serves, as chosen at cutover (empty: beside the database)")
+			f.StringVar(&v.Checkpoints, "checkpoints", "", "checkpoint root the cutover used, when it isn't NAS/mycelium/checkpoints")
+			f.StringVar(&v.DB, "db", "", "database a rollback restored into")
 			f.Int64Var(&v.FileStoreBytes, "file-store-bytes", 0, "disk bytes given to job files (default 100 GiB)")
 			f.Int64Var(&v.FileStoreProductionReserve, "file-store-production-reserve", 0, "file store bytes kept for production work")
 		} else {

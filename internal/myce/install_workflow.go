@@ -88,7 +88,7 @@ func RunSetup(signals context.Context, options SetupOptions, probe MachineProbe,
 	} else if c, err = planFreshInstall(ctx, options, probe, home, lookup); err != nil {
 		return err
 	}
-	for _, p := range []*string{&values.NAS, &values.ModelCatalog, &values.EnvironmentCatalog, &values.SharedAuthorityPasswordFile} {
+	for _, p := range []*string{&values.NAS, &values.ModelCatalog, &values.EnvironmentCatalog, &values.SharedAuthorityPasswordFile, &values.FileStore, &values.Checkpoints, &values.DB} {
 		if *p != "" {
 			if *p, err = filepath.Abs(*p); err != nil {
 				return err
@@ -110,6 +110,9 @@ func RunSetup(signals context.Context, options SetupOptions, probe MachineProbe,
 		"native-exec-root":               func() { c.NativeExecuteRoots = values.NativeExecuteRoots },
 		"shared-authority":               func() { c.SharedAuthority = values.SharedAuthority },
 		"shared-authority-password-file": func() { c.SharedAuthorityPasswordFile = values.SharedAuthorityPasswordFile },
+		"file-store":                     func() { c.FileStore = values.FileStore },
+		"checkpoints":                    func() { c.Checkpoints = values.Checkpoints },
+		"db":                             func() { c.DB = values.DB },
 		"file-store-bytes":               func() { c.FileStoreBytes = values.FileStoreBytes },
 		"file-store-production-reserve":  func() { c.FileStoreProductionReserve = values.FileStoreProductionReserve },
 		"model-config":                   func() { c.ModelCatalog = values.ModelCatalog },
@@ -275,6 +278,9 @@ func planFreshInstall(ctx context.Context, options SetupOptions, probe MachinePr
 	// A private fleet credential file, when present, is the credential source.
 	if env := filepath.Join(home, ".config", "myce", "fleet.env"); fileExists(env) {
 		c.EnvironmentFile = env
+		if _, address, err := ReadFleetEnvironment(env); err == nil {
+			c.Queue = address
+		}
 	}
 	if role == "worker" {
 		kindCtx, cancel := SetupTimeout(ctx)
