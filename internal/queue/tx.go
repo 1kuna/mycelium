@@ -1,0 +1,88 @@
+package queue
+
+import (
+	"context"
+	"maps"
+	"time"
+)
+
+type edits[T any] struct {
+	rows          map[Key]*T
+	timers        map[TimerKey]deadline[T]
+	planChanges   keySet
+	planChangeAll bool
+}
+
+func newEdits[T any]() edits[T] {
+	return edits[T]{rows: make(map[Key]*T), timers: make(map[TimerKey]deadline[T]), planChanges: make(keySet)}
+}
+
+// Tx owns a private overlay. Callbacks may edit or schedule facts and read a
+// single local key. Every other I/O and fleet scan belongs outside Write.
+type Tx[T any] struct {
+	queue *Queue[T]
+	view  *View[T]
+	group *edits[T]
+	edits[T]
+	now time.Time
+}
+
+func (tx *Tx[T]) Now() time.Time { return tx.now }
+
+func (tx *Tx[T]) Get(key Key) (*T, uint64) {
+	if value, ok := tx.rows[key]; ok {
+		return value, tx.view.sequence + 1
+	}
+	if value, ok := tx.group.rows[key]; ok {
+		return value, tx.view.sequence + 1
+	}
+	return tx.view.Get(key)
+}
+
+func (tx *Tx[T]) Edit(key Key) *T {
+	if value, ok := tx.rows[key]; ok {
+		return value
+	}
+	value, _ := tx.Get(key)
+	if value != nil {
+		value = tx.queue.codec.Clone(value)
+		tx.rows[key] = value
+	}
+	return value
+}
+
+func (tx *Tx[T]) Set(key Key, value *T) {
+	tx.rows[key] = tx.queue.codec.Clone(value)
+}
+
+func (tx *Tx[T]) Delete(key Key) { tx.rows[key] = nil }
+
+func (tx *Tx[T]) ReadLocal(key string) ([]byte, error) {
+	return tx.queue.store.Read(context.Background(), key)
+}
+
+func (tx *Tx[T]) InvalidatePlan(machine string) { tx.planChanges[machine] = struct{}{} }
+
+func (tx *Tx[T]) InvalidateAllPlans() { tx.planChangeAll = true }
+
+func (tx *Tx[T]) PlanRevision(machine string) uint64 {
+	_, changed := tx.planChanges[machine]
+	_, groupChanged := tx.group.planChanges[machine]
+	if changed || groupChanged || tx.planChangeAll || tx.group.planChangeAll {
+		return tx.view.sequence + 1
+	}
+	return tx.view.PlanRevision(machine)
+}
+
+func (tx *Tx[T]) Schedule(key TimerKey, due time.Time, apply func(*Tx[T]) error) {
+	tx.timers[key] = deadline[T]{key: key, due: due, apply: apply}
+}
+
+func (tx *Tx[T]) CancelTimer(key TimerKey) { tx.timers[key] = deadline[T]{key: key} }
+
+func (tx *Tx[T]) accept() {
+	maps.Copy(tx.group.rows, tx.rows)
+	maps.Copy(tx.group.timers, tx.timers)
+	maps.Copy(tx.group.planChanges, tx.planChanges)
+	tx.group.planChangeAll = tx.group.planChangeAll || tx.planChangeAll
+}
