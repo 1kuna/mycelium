@@ -443,8 +443,7 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 		body.next("checkin_attempts")
 		reply.FleetInstructionProtocol, reply.FleetInstructionWaiting = fleetInstructionProtocol, q.fleetInstructionWaiting(hostID(&m))
 		reply.CustodianProtocol = custodianProtocol
-		defer func() {
-			body.next("checkin_plans")
+		prepareReply := func() {
 			budget, _ := q.measuredHostMemoryBudget(&m, *q.s.HostMaintenance[hostID(&m)].MemoryBudget)
 			reply.HostMemoryBudget = &budget
 			m.AdmissionReason = q.machineLimitReason(&m)
@@ -505,6 +504,15 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 			}
 			reply.ModelPlan = q.modelPlan(m.ID)
 			q.cancelUnofferedPreparations(&m, reply)
+		}
+		defer func() {
+			body.next("checkin_plans")
+			// The journal keeps exact custody and placement stable while
+			// preparing the reply. The transaction checks shutdown on return.
+			_ = q.withoutQueueMutex(queueWriteJournaled, &timing, true, func() error {
+				prepareReply()
+				return nil
+			})
 		}()
 		q.observeCheckin(&m, predicateSelectionSkipped)
 		reply.Leave = m.Leaving
