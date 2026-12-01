@@ -171,7 +171,7 @@ func RunWithJoiningDiscovery(args []string, probe myce.MachineProbe, joiningDisc
 	case "disable", "enable":
 		return errors.New("retired host control; use myce host drain|disable|resume HOST")
 	case "doctor", "install", "uninstall":
-		if name == "doctor" && hasEnrollmentFlag(options, "--project") {
+		if name == "doctor" && myce.HasSetupFlag(options, "--project") {
 			return projectDoctor(ctx, options, os.Stdout, os.Stderr)
 		}
 		return setupCommand(args)

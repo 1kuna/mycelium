@@ -2,15 +2,12 @@ package cli
 
 import (
 	"context"
-	"crypto/rand"
 	"errors"
 	"flag"
 	"fmt"
 	"math"
-	"path/filepath"
 	"strconv"
 	"strings"
-	"time"
 
 	"mycelium/internal/filestore"
 	"mycelium/internal/myce"
@@ -129,72 +126,37 @@ func (a CLI) run(ctx context.Context, args []string) (resultErr error) {
 	if err != nil {
 		return err
 	}
-	platform := "cpu"
-	if *gpu != "" {
-		if !myce.PhysicalAcceleratorPlatform(*gpu) {
-			return errors.New("gpu must be cuda, xpu or metal")
+	prepared, err := myce.PrepareInlineRun(myce.Spec{
+		Name: *name, Project: *project, Class: *class, Priority: *priority,
+		Supersedes: *supersedes, SubmissionKey: *key, Run: myce.RunSpec{Command: f.Args()},
+		Needs: myce.ResourceNeeds{CPUCores: *cpu, MemoryGB: memory},
+	}, *gpu, *deadline, hostMemory, outputs)
+	if err != nil {
+		if errors.Is(err, myce.ErrRunOutputPath) {
+			return &ExitError{64, err}
 		}
-		platform = *gpu
-	}
-	if *name == "" {
-		*name = filepath.Base(f.Arg(0))
-	}
-	s := myce.Spec{Supersedes: *supersedes, AuthoringOrigin: myce.OriginCommand, Name: *name, Project: *project, Class: *class, Priority: *priority,
-		SubmissionKey: "run-" + rand.Text(), Run: myce.RunSpec{Command: f.Args()},
-		Needs: myce.ResourceNeeds{CPUCores: *cpu, MemoryGB: memory, Platform: myce.Platform{Required: []string{platform}}}}
-	if *key != "" {
-		s.SubmissionKey = *key
-	}
-	var manifest string
-	if len(outputs) > 0 {
-		var cleanup func()
-		if manifest, cleanup, err = myce.AttachRunOutputs(&s, outputs); err != nil {
-			if errors.Is(err, myce.ErrRunOutputPath) {
-				return &ExitError{64, err}
-			}
-			return err
-		}
-		defer cleanup()
-	}
-	if *gpu != "" {
-		s.Needs.HostMemoryGB = hostMemory
-	}
-	if *deadline != "" {
-		d, e := time.Parse(time.RFC3339, *deadline)
-		if e != nil {
-			return errors.New("deadline must be RFC3339")
-		}
-		s.Deadline = &d
-	}
-	if err = s.Validate(); err != nil {
 		return err
 	}
+	defer prepared.Close()
+	s := prepared.Spec
 	client, err := a.connect(*auth)
 	if err != nil {
 		return err
 	}
 	defer client.close()
 	defer func() { resultErr = RedactRunError(resultErr, client.Token) }()
-	if manifest != "" {
-		if err = client.UploadJobInput(myce.WithFileStoreSubmission(ctx, s), manifest, s.Files[myce.RunOutputManifest]); err != nil {
-			if ctx.Err() != nil {
-				return errors.New("run interrupted before submission; nothing submitted")
-			}
-			return fmt.Errorf("output manifest upload failed: %w", err)
-		}
+	job, err := prepared.Submit(ctx, client.Client)
+	if errors.Is(err, myce.ErrInlineSubmitInterrupted) {
+		return DetachRunJob("", s.Project, s.SubmissionKey)
 	}
-	j, err := client.Submit(ctx, s)
 	if err != nil {
-		if ctx.Err() != nil {
-			return DetachRunJob("", s.Project, s.SubmissionKey)
-		}
-		return fmt.Errorf("submit failed (project %s, submission key %s): %w", s.Project, s.SubmissionKey, err)
-	}
-	if *detach {
-		_, err = fmt.Fprintln(a.Out, j.ID)
 		return err
 	}
-	return a.FollowRunJob(ctx, client.Client, j, s.Project, s.SubmissionKey, waitMode, *outDir)
+	if *detach {
+		_, err = fmt.Fprintln(a.Out, job.ID)
+		return err
+	}
+	return a.FollowRunJob(ctx, client.Client, job, s.Project, s.SubmissionKey, waitMode, *outDir)
 }
 
 func runMemory(value string) (float64, error) {

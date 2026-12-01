@@ -9,6 +9,7 @@ import (
 	"maps"
 	"math"
 	"net/http"
+	"os"
 	"path"
 	"slices"
 	"strings"
@@ -384,4 +385,25 @@ func (q *Queue) slotSpec(s *ModelSlot) Spec {
 		}
 	}
 	return best
+}
+
+// ApplyPriorityPolicyFile reads the desired policy and applies it under the
+// caller's observed revision.
+func (c Client) ApplyPriorityPolicyFile(ctx context.Context, path string, expected uint64) (PriorityPolicyRecord, error) {
+	var record PriorityPolicyRecord
+	file, err := os.Open(path)
+	if err != nil {
+		return record, err
+	}
+	policy, err := ReadPriorityPolicy(file)
+	if err = errors.Join(err, file.Close()); err != nil {
+		return record, err
+	}
+	request := struct {
+		ExpectedRevision uint64         `json:"expected_revision"`
+		Policy           PriorityPolicy `json:"policy"`
+	}{expected, policy}
+	// An older queue ignores the file-store limits switch.
+	err = c.Call(ctx, http.MethodPut, "/api/policy?file_store_limits=1", request, &record)
+	return record, err
 }

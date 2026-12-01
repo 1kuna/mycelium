@@ -28,34 +28,10 @@ func workerEnvCommand(ctx context.Context, args []string, out io.Writer) error {
 	if f.NArg() != 0 {
 		return errors.New("worker env prune accepts no positional arguments")
 	}
-	if *root == "" {
-		worker, ok := myce.ReadInstalledWorkerConfig(*config)
-		if !ok || worker.EnvironmentCache == "" {
-			return errors.New("worker env prune requires an installed worker config or --environment-cache")
-		}
-		*root = worker.EnvironmentCache
-	}
-	// Typing the wrong cache path must not create a new empty cache.
-	if st, err := os.Stat(*root); err != nil {
-		return err
-	} else if !st.IsDir() {
-		return errors.New("environment cache must be a directory")
-	}
-	client, err := runClient(*config, *joining, *address, os.Getenv("MYCE_TOKEN"))
-	if err != nil {
+	report, err := myce.PruneInstalledEnvironments(ctx, *config, *joining, *address, os.Getenv("MYCE_TOKEN"), *root, *apply)
+	if report == nil {
 		return err
 	}
-	if client.HTTP != nil {
-		defer client.HTTP.CloseIdleConnections()
-	}
-	cache := &myce.EnvironmentCache{Root: *root}
-	report, err := cache.Prune(ctx, *apply, func(ctx context.Context, key string) (bool, error) {
-		var state struct {
-			Referenced bool `json:"referenced"`
-		}
-		err := client.Call(ctx, "GET", "/api/environments/"+key+"/reference", nil, &state)
-		return state.Referenced, err
-	})
 	fmt.Fprintln(out, "KEY AGE SIZE_BYTES REFERENCED LOCKED RECENT REMOVED")
 	for _, v := range report.Entries {
 		fmt.Fprintf(out, "%s %s %d %t %t %t %t\n", v.Key, v.Age.Round(time.Second), v.Bytes, v.Referenced, v.Locked, v.Recent, v.Removed)

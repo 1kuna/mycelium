@@ -312,6 +312,7 @@ def select(base):
             'client_result_files.go': ('TestClientResultFilesStayUnderSelectedRoot', 'TestResultRetryPacingCurrentPressure'),
             'client_parent.go': ('TestWaitParentDeath', 'TestWaitParentAlreadyOrphaned'),
             'client_result_recovery.go': ('TestRecoveredResultRestartAndRetention',),
+            'environment_prune_client.go': ('TestEnvironmentPrune', 'TestEnvironmentPruneRetainedReferences'),
         }
         if path.parent == pathlib.Path('internal/myce') and path.name in client_tests:
             packages.setdefault(path.parent, set()).update(client_tests[path.name])
