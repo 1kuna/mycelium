@@ -14,7 +14,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
-	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -125,7 +124,6 @@ func (p MachineProbe) Detect(ctx context.Context) (Detection, error) {
 
 type ServiceConfig struct {
 	storageWarning           *StoragePreflightFailure // Current invocation only; never configuration authority.
-	SaveSettingsOnly         bool                     `json:"-"` // Prepare queue override retirement without activation.
 	InstalledReleaseManifest string                   `json:"-"` // Signed incumbent artifact evidence for local recovery.
 
 	DailyUse       bool            `json:"daily_use"`
@@ -402,7 +400,7 @@ func InstallWithRollback(ctx context.Context, c ServiceConfig, executable, token
 // transaction repeats them at install time and keeps its own rollback snapshot.
 func previewInstall(ctx context.Context, c ServiceConfig, executable, token string, command func(context.Context, string, ...string) ([]byte, error)) (*StoragePreflightFailure, error) {
 	plan, err := prepareInstall(ctx, c, executable, token, command, installFiles{}, nil)
-	if err != nil || c.SaveSettingsOnly {
+	if err != nil {
 		return nil, err
 	}
 	mode := plan.config.installStorageMode(installStoragePreview, plan.slotConfig)
@@ -479,13 +477,6 @@ func prepareInstall(ctx context.Context, c ServiceConfig, executable, token stri
 		installed = old
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return installPreparation{}, err
-	}
-	if c.SaveSettingsOnly {
-		if !existing {
-			return installPreparation{}, errors.New("--save-settings-only requires an existing queue installation")
-		}
-		tx, err := snapshotInstall(ctx, c, files, command)
-		return installPreparation{config: c, transaction: tx}, err
 	}
 	if c.Role == "queue" && c.SharedAuthority != "" && c.EnvironmentCatalog != "" {
 		_, err := installEnvironmentCatalogIO.runContext(ctx, c.EnvironmentCatalog, func() (bool, error) {
@@ -618,9 +609,6 @@ func installWithFiles(ctx context.Context, c ServiceConfig, executable, token st
 		return err
 	}
 	c, tx := plan.config, plan.transaction
-	if c.SaveSettingsOnly {
-		return saveQueueInstallSettings(ctx, c, tx)
-	}
 	if err := EnsureXPUHealthAccess(ctx, c, command); err != nil {
 		return err
 	}
@@ -900,134 +888,6 @@ func uninstallLocal(ctx context.Context, c ServiceConfig, dry bool, command func
 	return os.Rename(filepath.Dir(c.Config), filepath.Join(trash, ID()+"-"+c.Role))
 }
 
-type DoctorCheck struct {
-	Name   string `json:"name"`
-	OK     bool   `json:"ok"`
-	Detail string `json:"detail"`
-}
-type DoctorProbe struct {
-	Machine MachineProbe
-	NAS     func(context.Context, string) error
-	Disk    func(string) (int64, error)
-	Queue   func(context.Context, ServiceConfig) error
-}
-
-func LocalDoctorProbeWithMachine(token string, machine MachineProbe) DoctorProbe {
-	return DoctorProbe{Machine: machine, NAS: func(ctx context.Context, path string) error {
-		// A bare autofs trigger is not a mounted share, as for the worker.
-		mounts, e := boundedNASInventory(ctx, machine.OS, machine.Command)
-		if e != nil {
-			return e
-		}
-		if !slices.ContainsFunc(mounts, func(m nasMount) bool { return m.kind != "autofs" && withinNAS(m.root, path) }) {
-			return errors.New("NAS path is not on a visible network mount")
-		}
-		// The write probe shares the installer's per-operation stall bound.
-		ioCtx, abort := context.WithCancelCause(ctx)
-		defer abort(nil)
-		_, e = onboardingNASIO.runContext(ioCtx, "doctor:"+path, func() (bool, error) {
-			return false, probeNASDirectoryContext(storageRootContext(ioCtx, "nas"), abort, path)
-		})
-		return e
-	}, Disk: func(path string) (int64, error) {
-		for {
-			var st syscall.Statfs_t
-			e := syscall.Statfs(path, &st)
-			if e == nil {
-				return int64(st.Bavail) * int64(st.Bsize), nil
-			}
-			parent := filepath.Dir(path)
-			if parent == path {
-				return 0, e
-			}
-			path = parent
-		}
-	}, Queue: func(ctx context.Context, c ServiceConfig) error {
-		client := Client{URL: c.Queue, Token: token}
-		if c.JoiningFile != "" {
-			i, err := ReadInvitation(c.JoiningFile)
-			if err != nil {
-				return err
-			}
-			client, err = i.Client(i.SavedJoiningAddress(c.JoiningFile))
-			if err != nil {
-				return err
-			}
-		}
-		return client.Call(ctx, "GET", "/api/status", nil, &Snapshot{})
-	}}
-}
-func Doctor(ctx context.Context, c ServiceConfig, p DoctorProbe) []DoctorCheck {
-	out := []DoctorCheck{}
-	add := func(name string, e error, detail string) {
-		if e != nil {
-			detail = e.Error()
-		}
-		out = append(out, DoctorCheck{Name: name, OK: e == nil, Detail: detail})
-	}
-	if c.Role == "worker" {
-		status := WorkerMemoryDelegationStatus(ctx, c, p.Machine.Command)
-		// Enforcement is advisory on unsupported hosts; report its capability plainly.
-		add("memory ceilings", nil, status)
-		if c.Detection.Platform == "cpu" {
-			add("CPU target", nil, "Linux/macOS logical cores and host RAM; GPU not required")
-		} else {
-			d, e := p.Machine.DetectDevice(ctx, c.Device)
-			if e == nil && d.Platform != c.Detection.Platform {
-				e = fmt.Errorf("detected %s; configured %s", d.Platform, c.Detection.Platform)
-			}
-			add("GPU visible", e, d.Platform)
-		}
-	}
-	if c.NAS != "" {
-		if p.NAS == nil {
-			add("NAS mounted and writable", errors.New("NAS probe missing"), "")
-		} else {
-			add("NAS mounted and writable", p.NAS(ctx, c.NAS), c.NAS)
-		}
-	}
-	if p.Queue == nil {
-		add("queue reachable", errors.New("queue probe missing"), "")
-	} else {
-		add("queue reachable", p.Queue(ctx, c), c.Queue)
-	}
-	if p.Machine.Command == nil {
-		add("uv present", errors.New("command probe missing"), "")
-	} else {
-		b, e := p.Machine.Command(ctx, "uv", "--version")
-		add("uv present", e, strings.TrimSpace(string(b)))
-	}
-	if c.Detection.OS == "linux" {
-		var e error
-		detail := "enabled; user service starts at boot and survives logout"
-		if p.Machine.Command == nil {
-			e = errors.New("command probe missing")
-		} else {
-			uid := strconv.Itoa(os.Getuid())
-			b, err := p.Machine.Command(ctx, "loginctl", "show-user", uid, "--property=Linger", "--value")
-			switch {
-			case err != nil:
-				e = fmt.Errorf("cannot inspect user lingering: %w", err)
-			case strings.TrimSpace(string(b)) == "yes":
-			case strings.TrimSpace(string(b)) == "no":
-				e = fmt.Errorf("disabled; starts only at login and may stop at logout; an administrator must run loginctl enable-linger %s for boot without login", uid)
-			default:
-				e = fmt.Errorf("cannot inspect user lingering: unexpected loginctl result %q", strings.TrimSpace(string(b)))
-			}
-		}
-		add("Linux user lingering", e, detail)
-	}
-	if p.Disk == nil {
-		add("disk space", errors.New("disk probe missing"), "")
-	} else {
-		free, e := p.Disk(c.State)
-		if e == nil && free < 1024*1024*1024 {
-			e = fmt.Errorf("only %d bytes free; need at least 1 GiB", free)
-		}
-		add("disk space", e, fmt.Sprintf("%d bytes free", free))
-	}
-	return out
-}
 func ReadServiceToken(c ServiceConfig) (string, error) {
 	if c.JoiningFile != "" {
 		i, err := ReadInvitation(c.JoiningFile)

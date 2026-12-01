@@ -3,59 +3,23 @@ package myce
 import (
 	"context"
 	"errors"
-	"os"
+	"net"
+	"net/url"
 	"path/filepath"
 	"strings"
 	"time"
 )
 
-type InviteOptions struct {
-	Source, IdentityDir, Address   string
-	Private, ExplicitIdentity      bool
-	Manifest, Key, Origin, CA, Out string
-	TTL                            time.Duration
-}
-
-// IssueInvite uses the saved joining authority and returns the onboarding command.
-func IssueInvite(ctx context.Context, opts InviteOptions) (string, error) {
-	var invitation Invitation
-	var err error
-	if opts.Source != "" && !opts.ExplicitIdentity {
-		invitation, err = ReadInvitation(opts.Source)
-		invitation.Address = invitation.SavedJoiningAddress(opts.Source)
-	} else {
-		// An installed worker's private joining file is already the authority. Never
-		// read a fleet EnvironmentFile or create an identity merely to issue an invite.
-		home, e := os.UserHomeDir()
-		if e != nil {
-			return "", e
-		}
-		saved, e := ReadServiceConfig(filepath.Join(home, ".local", "share", "mycelium", "worker", "config.json"))
-		if !opts.ExplicitIdentity && e == nil && saved.JoiningFile != "" {
-			invitation, err = ReadInvitation(saved.JoiningFile)
-			invitation.Address = invitation.SavedJoiningAddress(saved.JoiningFile)
-		} else {
-			if _, err = os.Stat(filepath.Join(opts.IdentityDir, "identity.json")); err == nil {
-				var identity JoiningIdentity
-				identity, err = LoadJoiningIdentity(opts.IdentityDir)
-				invitation = Invitation{Version: 1, Fingerprint: identity.Fingerprint(), Token: os.Getenv("MYCE_TOKEN")}
-			}
-		}
-	}
+// IssueInvite returns the one line that joins another machine. It uses this
+// machine's joining authority: an enrolled worker's private invitation, or the
+// queue's own identity and credential. With an approved signed release the
+// line downloads and verifies myce; without one it runs the myce the new
+// machine already has. Either way it redeems a one-time ticket and never
+// carries the fleet token.
+func IssueInvite(ctx context.Context, home string, ttl time.Duration) (string, error) {
+	invitation, err := localJoiningAuthority(home)
 	if err != nil {
-		return "", errors.New("cannot read existing joining authority; use an installed hypha, queue identity directory or private invitation")
-	}
-	if opts.Address != "" {
-		invitation.Address = opts.Address
-	}
-	if err = invitation.Validate(); err != nil {
 		return "", err
-	}
-	if opts.Private {
-		if err = writeInviteOutput(opts.Out, nil, &invitation); err != nil {
-			return "", err
-		}
-		return "myce install worker --joining-file " + ShellQuote(filepath.Base(opts.Out)), nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
@@ -64,70 +28,69 @@ func IssueInvite(ctx context.Context, opts InviteOptions) (string, error) {
 		return "", err
 	}
 	defer client.HTTP.CloseIdleConnections()
-	var distribution EnrollmentRelease
-	if opts.Manifest != "" || opts.Key != "" || opts.Origin != "" || opts.CA != "" {
-		data, e := os.ReadFile(opts.Manifest)
-		if e != nil {
-			return "", e
+	var release EnrollmentRelease
+	var unavailable *HTTPError
+	// release_unavailable is a 503 answer, not overload: ask once.
+	once := client
+	once.singleAttempt = true
+	err = once.Call(ctx, "GET", "/api/invites/release", nil, &release)
+	signed := err == nil
+	if err != nil && !(errors.As(err, &unavailable) && unavailable.Code == "release_unavailable") {
+		return "", err
+	}
+	if signed {
+		if err = release.Validate(); err != nil {
+			return "", err
 		}
-		pub, e := ReadReleasePublicKey(opts.Key)
-		if e != nil {
-			return "", e
-		}
-		distribution.Manifest, e = VerifyRelease(data, pub)
-		if e != nil {
-			return "", e
-		}
-		distribution.Origin = opts.Origin
-		if opts.CA != "" {
-			cert, e := os.ReadFile(opts.CA)
-			if e != nil {
-				return "", e
-			}
-			distribution.CACert = string(cert)
-		}
-	} else if err = client.Call(ctx, "GET", "/api/invites/release", nil, &distribution); err != nil {
-		return "", err
-	}
-	if err = distribution.Validate(); err != nil {
-		return "", err
-	}
-	if _, err = BootstrapCommand(distribution.Manifest, distribution.Origin, invitation.Address, invitation.Fingerprint, strings.Repeat("a", 64), distribution.CACert); err != nil {
-		return "", err
-	}
-	var ticket EnrollmentTicket
-	if err = client.Call(ctx, "POST", "/api/invites", InviteRequest{TTL: opts.TTL}, &ticket); err != nil {
-		return "", err
-	}
-	command, err := BootstrapCommand(distribution.Manifest, distribution.Origin, invitation.Address, invitation.Fingerprint, ticket.Ticket, distribution.CACert)
-	if err != nil {
-		return "", err
-	}
-	if opts.Out != "" {
-		if err = writeInviteOutput(opts.Out, []byte(command+"\n"), nil); err != nil {
+		if _, err = BootstrapCommand(release.Manifest, release.Origin, invitation.Address, invitation.Fingerprint, strings.Repeat("a", 64), release.CACert); err != nil {
 			return "", err
 		}
 	}
-	return command, nil
+	var ticket EnrollmentTicket
+	if err = client.Call(ctx, "POST", "/api/invites", InviteRequest{TTL: ttl}, &ticket); err != nil {
+		return "", err
+	}
+	if signed {
+		return BootstrapCommand(release.Manifest, release.Origin, invitation.Address, invitation.Fingerprint, ticket.Ticket, release.CACert)
+	}
+	if !validPin(ticket.Ticket) {
+		return "", errors.New("invalid invite ticket")
+	}
+	// printf is a shell builtin, so the ticket never appears in a process list.
+	return "printf %s " + ticket.Ticket + " | myce install worker --enroll --queue " + ShellQuote(invitation.Address) +
+		" --pin " + invitation.Fingerprint + " --ticket-stdin", nil
 }
-func writeInviteOutput(path string, data []byte, invitation *Invitation) error {
-	path, err := filepath.Abs(path)
+
+func localJoiningAuthority(home string) (Invitation, error) {
+	root := filepath.Join(home, ".local", "share", "mycelium")
+	if c, err := ReadServiceConfig(filepath.Join(root, "worker", "config.json")); err == nil && c.JoiningFile != "" {
+		i, err := ReadInvitation(c.JoiningFile)
+		i.Address = i.SavedJoiningAddress(c.JoiningFile)
+		return i, err
+	}
+	refused := errors.New("no joining authority here; run myce invite on the queue machine or an enrolled worker")
+	c, err := ReadServiceConfig(filepath.Join(root, "queue", "config.json"))
 	if err != nil {
-		return err
+		return Invitation{}, refused
 	}
-	file, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	identity, err := LoadJoiningIdentity(c.DB + ".joining")
 	if err != nil {
-		return err
+		return Invitation{}, refused
 	}
-	if invitation != nil {
-		if err = file.Close(); err != nil {
-			return err
-		}
-		return WriteInvitation(path, *invitation)
+	token, err := ReadServiceToken(c)
+	if err != nil {
+		return Invitation{}, err
 	}
-	_, err = file.Write(data)
-	if err == nil {
-		err = file.Sync()
+	// The queue saves its joining bind; an unspecified host is reached at the
+	// queue's own address.
+	host, port, err := net.SplitHostPort(c.DiscoveryListen)
+	if err != nil {
+		return Invitation{}, errors.New("the queue has not started its joining endpoint yet")
 	}
-	return errors.Join(err, file.Close())
+	if ip := net.ParseIP(host); host == "" || ip != nil && ip.IsUnspecified() {
+		u, _ := url.Parse(c.Queue)
+		host = u.Hostname()
+	}
+	i := Invitation{Version: 1, Fingerprint: identity.Fingerprint(), Token: token, Address: "https://" + net.JoinHostPort(host, port)}
+	return i, i.Validate()
 }

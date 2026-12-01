@@ -22,7 +22,7 @@ func AutoEnvironmentCacheLimit(root string) (int64, error) {
 func environmentCacheSize(free int64) (int64, error) {
 	const floor, ceiling, reserve = int64(4 << 30), int64(80 << 30), int64(20 << 30)
 	if free < reserve+floor {
-		return 0, errors.New("environment cache auto-size requires 24 GiB free; supply an explicit --environment-cache-bytes limit")
+		return 0, errors.New("environment cache auto-size requires 24 GiB free; free disk space and install again")
 	}
 	return min(max(free/4, floor), ceiling, free-reserve), nil
 }

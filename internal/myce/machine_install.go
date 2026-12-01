@@ -7,7 +7,7 @@ import (
 	"strings"
 )
 
-var ErrUnifiedMemoryReserve = errors.New("unified memory has one reserve; use myce host install worker --reserve-host-memory-gb")
+var ErrUnifiedMemoryReserve = errors.New("unified memory has one reserve; use myce install worker --reserve-host-memory-gb")
 
 func (d Detection) unifiedMemory() bool {
 	return backendFor(d.Platform).unifiedMemory || d.MemoryMode == "unified"

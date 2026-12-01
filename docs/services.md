@@ -89,9 +89,11 @@ models:
 - llama.cpp needs a GPU-enabled `llama-server` on PATH or in a declared
   environment. Check the model card's settings and template yourself; Mycelium
   doesn't rewrite prompts or sampling.
-- A worker on another machine binds its model proxy where the queue can reach
-  it: `myce install worker --config WORKER_CONFIG --model-listen ADDR:7332
-  --model-advertise http://ADDR:7332`. Engines always bind loopback.
+- A worker serves the queue's model calls through its saved model proxy
+  address (`model_listen`, `model_advertise` in its installed config). Install
+  keeps an existing one and doesn't set a new one; whether resident models stay
+  is an open decision ([single-path item 5](single-path.md#the-items)). Engines
+  always bind loopback.
 - Queue and worker catalogs must hash the same, so a mismatch fails visibly.
   `idle_timeout` (default 10 minutes) controls how long an idle engine stays
   loaded; `ready_timeout` bounds startup.
@@ -134,8 +136,8 @@ models:
 
 `engine: vllm` is a preset of the same contract. `env` holds non-secret
 values; `secret_env` maps variable names to worker-local secret files (one
-mode-0600 file per name in a mode-0700 folder, set with
-`myce install worker --secret-root DIR`). Only names travel through the queue.
+mode-0600 file per name in the mode-0700 folder `~/.config/myce/secrets`,
+which install finds on its own). Only names travel through the queue.
 
 ### HTTP passthrough
 

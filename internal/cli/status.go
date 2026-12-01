@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"net/url"
+	"os"
 
 	"mycelium/internal/myce"
 )
@@ -101,7 +102,11 @@ func (a CLI) status(ctx context.Context, args []string) error {
 		return err
 	}
 	if view.Compact != nil {
-		return a.compactStatus(encoder, *view.Compact, c.Local, *asJSON, *full)
+		if err := a.compactStatus(encoder, *view.Compact, c.Local, *asJSON, *full); err != nil || *asJSON {
+			return err
+		}
+		home, _ := os.UserHomeDir()
+		return a.lines(myce.LocalHealthFindings(ctx, home, myce.LocalMachineProbe()))
 	}
 	if view.Idle != nil {
 		return a.lines(view.Idle.Lines())

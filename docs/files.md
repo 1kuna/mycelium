@@ -78,8 +78,8 @@ never satisfy `after:` or `wait`.
 ## Complete from queue storage, deliver to NAS later
 
 For outputs that must land on the NAS, the queue operator sets
-`--output-delivery-root PATH` (on `myce install queue`, `myce queue` or
-`myce dev`). Check `queue_capabilities` in `myce status --json` for
+`--output-delivery-root PATH` (on `myce queue` or `myce dev`; an installed
+queue keeps the one it saved). Check `queue_capabilities` in `myce status --json` for
 `async_nas_output_delivery_configured`, then:
 
 ```yaml

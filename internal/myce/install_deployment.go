@@ -3,14 +3,10 @@ package myce
 import (
 	"bufio"
 	"context"
-	"encoding/json"
 	"errors"
-	"fmt"
-	"math"
 	"net/url"
 	"os"
 	"path/filepath"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -176,77 +172,6 @@ func prepareInstallLocalNAS(ctx context.Context, abort context.CancelCauseFunc, 
 		if err := probeStorageRename(storageProbePath(dir, ".myce-install-probe-", "install"), ops); err != nil {
 			return err
 		}
-	}
-	return nil
-}
-
-func InstallConfigDiff(old, new ServiceConfig) string {
-	old.Force, new.Force = false, false
-	a, _ := json.Marshal(old)
-	b, _ := json.Marshal(new)
-	var before, after map[string]json.RawMessage
-	json.Unmarshal(a, &before)
-	json.Unmarshal(b, &after)
-	keys := map[string]bool{}
-	for key := range before {
-		keys[key] = true
-	}
-	for key := range after {
-		keys[key] = true
-	}
-	fields := make([]string, 0, len(keys))
-	for key := range keys {
-		fields = append(fields, key)
-	}
-	sort.Strings(fields)
-	out := []string{}
-	for _, key := range fields {
-		if string(before[key]) != string(after[key]) {
-			out = append(out, key+": changed")
-		}
-	}
-	return strings.Join(out, "\n")
-}
-
-func (c ServiceConfig) ValidateInstall() error {
-	if _, err := deviceAllowance(c.Device); err != nil {
-		return err
-	}
-	for _, setting := range InstallSettings() {
-		if setting.validate != nil {
-			if err := setting.validate(c); err != nil {
-				name := setting.Flag
-				if name == "" {
-					name = setting.Field
-				}
-				return fmt.Errorf("%s: %w", name, err)
-			}
-		}
-	}
-	return nil
-}
-
-func validateInstallQuota(value string) error {
-	if value == "" {
-		return nil // systemd: no CPU bandwidth limit
-	}
-	quota, err := strconv.ParseFloat(strings.TrimSuffix(value, "%"), 64)
-	if err != nil || !strings.HasSuffix(value, "%") || quota <= 0 || math.IsNaN(quota) || math.IsInf(quota, 0) {
-		return errors.New("cpu-quota must be a positive percentage")
-	}
-	return nil
-}
-func validateInstallLimit(value string, memory bool) error {
-	if value == "infinity" {
-		return nil
-	}
-	digits := value
-	if memory {
-		digits = strings.TrimRight(value, "KMGTPE")
-	}
-	n, err := strconv.ParseUint(digits, 10, 64)
-	if err != nil || n == 0 || (memory && len(value)-len(digits) > 1) {
-		return errors.New("limit must be positive, with an optional memory suffix, or infinity")
 	}
 	return nil
 }

@@ -13,7 +13,7 @@ import (
 
 func (a CLI) host(ctx context.Context, args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: myce host install|device|drain|disable|resume|status|budget|rebase-memory|placement|profile|role|clear-isolation")
+		return errors.New("usage: myce host device|drain|disable|resume|status|budget|rebase-memory|placement|profile|role|clear-isolation")
 	}
 	action := args[0]
 	if action == "device" {

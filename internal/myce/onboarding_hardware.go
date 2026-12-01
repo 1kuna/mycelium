@@ -149,25 +149,6 @@ func ApplyHardwarePreflight(c ServiceConfig, p HardwarePreflight) ServiceConfig 
 	return c
 }
 
-// OverlayHardwareSettings applies explicit scalar memory flags to each offered
-// component. An omitted flag never default-fills a saved per-device value.
-func OverlayHardwareSettings(c ServiceConfig, explicit map[string]bool) ServiceConfig {
-	c.MachineDevices = slices.Clone(c.MachineDevices)
-	for i := range c.MachineDevices {
-		d := &c.MachineDevices[i].Detection
-		if explicit["memory-mode"] {
-			d.MemoryMode = c.Detection.MemoryMode
-		}
-		if explicit["memory-gb"] {
-			d.MemoryGB = c.Detection.MemoryGB
-		}
-		if explicit["reserve-memory-gb"] {
-			d.ReserveGB = c.Detection.ReserveGB
-		}
-	}
-	return c
-}
-
 func validateServiceHardware(c ServiceConfig, p HardwarePreflight) error {
 	if p.Platform == "" || p.Platform != c.Detection.Platform {
 		return fmt.Errorf("no device matching the configured GPU platform")

@@ -94,9 +94,6 @@ func RunWithJoiningDiscovery(args []string, probe myce.MachineProbe, joiningDisc
 		return errors.New(topLevelUsage)
 	}
 	name, options := args[0], args[1:]
-	if name == "host" && len(options) > 0 && options[0] == "install" {
-		return setupCommand(args)
-	}
 	ctx := context.Background()
 	interruptible := false
 	switch name {
@@ -200,10 +197,12 @@ func RunWithJoiningDiscovery(args []string, probe myce.MachineProbe, joiningDisc
 		return resolveNativeCommand(options)
 	case "disable", "enable":
 		return errors.New("retired host control; use myce host drain|disable|resume HOST")
-	case "doctor", "install", "uninstall":
-		if name == "doctor" && myce.HasSetupFlag(options, "--project") {
-			return projectDoctor(ctx, options, os.Stdout, os.Stderr)
+	case "doctor":
+		if !myce.HasSetupFlag(options, "--project") {
+			return errors.New("myce doctor checks a project: myce doctor --project; myce status reports this machine's health")
 		}
+		return projectDoctor(ctx, options, os.Stdout, os.Stderr)
+	case "install", "uninstall":
 		return setupCommand(args)
 	case "detect":
 		return detectCommand(ctx, options, probe)
@@ -288,7 +287,7 @@ func runtimeCommand(args []string, probe myce.MachineProbe, joiningDiscovery myc
 			return err
 		})
 	}
-	myce.BindRuntimeServiceFlags(f, &settings)
+	myce.BindServiceFlags(f, &settings)
 	f = runtimeFlags(f)
 	if err := f.Parse(args[1:]); err != nil {
 		return err

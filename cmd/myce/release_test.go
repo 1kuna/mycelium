@@ -37,7 +37,7 @@ func TestEnrollmentBootstrapArgv(t *testing.T) {
 	}{
 		{"bootstrap", nil, "release checksum refused before install"},
 		{"argv ticket", []string{"--ticket=" + ticket}, "enrollment ticket requires --ticket-stdin"},
-		{"authority override", []string{"--joining-file", "other.json"}, "enrollment owns joining authority"},
+		{"preview", []string{"--dry-run"}, "enrollment owns joining authority"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			cmd := exec.CommandContext(t.Context(), binary, append(args, tt.extra...)...)
