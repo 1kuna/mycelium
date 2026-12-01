@@ -23,6 +23,7 @@ type LocalCollection struct {
 	Local   func(string) (bool, error)
 	Claim   func(context.Context, Ref) (recheck func(context.Context, os.FileInfo) (bool, error), release func(), err error)
 	Reserve func(context.Context, uint64) (func(), error)
+	Retired func(Ref)
 }
 
 func (c LocalCollection) Retire(ctx context.Context, ref Ref) (uint64, error) {
@@ -41,7 +42,7 @@ func (c LocalCollection) retire(ctx context.Context, entry TrashEntry) (uint64, 
 		return 0, err
 	}
 	for _, dir := range []string{"blobs", "trash"} {
-		local, err := c.Local(filepath.Join(c.root, dir))
+		local, err := c.Local(filepath.Join(c.Dir, dir))
 		if err != nil || !local {
 			return 0, err
 		}
@@ -53,7 +54,7 @@ func (c LocalCollection) retire(ctx context.Context, entry TrashEntry) (uint64, 
 	if err != nil || check == nil {
 		return 0, err
 	}
-	root, err := os.OpenRoot(c.root)
+	root, err := os.OpenRoot(c.Dir)
 	if err != nil {
 		return 0, err
 	}
@@ -110,6 +111,9 @@ func (c LocalCollection) retire(ctx context.Context, entry TrashEntry) (uint64, 
 	}
 	if !ok {
 		return 0, nil
+	}
+	if c.Retired != nil {
+		c.Retired(entry.Ref)
 	}
 	return uint64(info.Size()), nil
 }

@@ -77,7 +77,14 @@ func (c BundleCache) prepareBundle(ctx context.Context, bundle Bundle) (string, 
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return "", err
 	}
-	stage := bundle.Key + ".partial"
+	stageJSON, _ := json.Marshal("input-stage:" + bundle.Key)
+	stageKey := refForBytes(stageJSON).SHA256
+	stageBuild, err := c.lock(ctx, stageKey+".build", syscall.LOCK_EX, true)
+	if err != nil {
+		return "", err
+	}
+	defer stageBuild.Close()
+	stage := stageKey + ".partial"
 	if err := makeDirectories(root, stage); err != nil {
 		return "", err
 	}

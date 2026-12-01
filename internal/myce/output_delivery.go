@@ -324,7 +324,7 @@ func (q *Queue) advanceOutputDelivery(ctx context.Context) error {
 	q.mu.Unlock()
 	if publish == nil {
 		publish = func(j Job, s *FileStore, root string, progress func()) error {
-			return publishOutputDelivery(j, s, root, progress)
+			return publishCurrentJobFileMirror(j, s, root, progress)
 		}
 	}
 	go func() { next.done <- publish(next.job, store, root, func() { next.progress.Add(1) }) }()

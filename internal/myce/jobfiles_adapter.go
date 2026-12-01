@@ -47,18 +47,22 @@ func serveJobFileBlob(w http.ResponseWriter, r *http.Request, q *Queue, store jo
 		respond(w, nil, err)
 		return
 	}
+	serveStoredJobFileBlob(w, r, q.files, store, hash, meta)
+}
+
+func serveStoredJobFileBlob(w http.ResponseWriter, r *http.Request, previous *FileStore, store jobfiles.Store, hash string, meta bool) {
 	refresh := r.Method == http.MethodHead && requestScope(r.Context()) == nil
 	var err error
 	if refresh && (r.Header.Get("X-Myce-Input-Claim") != "" || r.Header.Get("X-Myce-File-Attempt") != "") {
 		r, err = fileStoreSubmissionRequest(r)
 		if err == nil {
-			err = q.files.checkAttempt(r.Context())
+			err = previous.checkAttempt(r.Context())
 		}
 		if err != nil {
 			respond(w, nil, err)
 			return
 		}
-		ctx, err := q.files.inputClaim(r.Context(), FileRef{SHA256: hash, SizeBytes: -1}, false)
+		ctx, err := previous.inputClaim(r.Context(), FileRef{SHA256: hash, SizeBytes: -1}, false)
 		if err != nil {
 			respond(w, nil, err)
 			return
@@ -67,21 +71,23 @@ func serveJobFileBlob(w http.ResponseWriter, r *http.Request, q *Queue, store jo
 	}
 	read := jobfiles.BlobRead{
 		Store: store, Hash: hash, Metadata: meta, Refresh: refresh,
-		Scoped: requestScope(r.Context()) != nil, Now: q.clock.Now, Restore: q.files.restoreMissing,
-		Expired: func(ctx context.Context, hash string) bool { return q.expiredBlob(hash, ctx) },
+		Scoped: requestScope(r.Context()) != nil, Now: previous.clock.Now, Restore: previous.restoreMissing,
+		Expired: func(ctx context.Context, hash string) bool {
+			return previous.expired != nil && previous.expired(hash, ctx)
+		},
 		AcceptHead: func(ctx context.Context, ref jobfiles.Ref) error {
-			if err := q.files.checkAttempt(ctx); err != nil {
+			if err := previous.checkAttempt(ctx); err != nil {
 				return err
 			}
 			if r.Header.Get("X-Myce-Input-Claim") != "" {
-				_, err := q.files.inputClaim(ctx, FileRef(ref), true)
+				_, err := previous.inputClaim(ctx, FileRef(ref), true)
 				return err
 			}
 			return nil
 		},
 		CommitHead: func(ctx context.Context, ref jobfiles.Ref) error {
 			if r.Header.Get("X-Myce-Upload-Purpose") == fileImportUploadPurpose {
-				return q.files.recordUpload(ref.SHA256, fileImportUploadPurpose, false, ctx)
+				return previous.recordUpload(ref.SHA256, fileImportUploadPurpose, false, ctx)
 			}
 			return nil
 		},
@@ -182,7 +188,7 @@ func jobFileManifest(files FileManifest) jobfiles.Manifest {
 }
 
 func publishJobFileMirror(j Job, previous *FileStore, store jobfiles.Store, dest string, progress func()) error {
-	if j.Delivery == nil || deliveryDigest(j) != j.Delivery.ManifestSHA256 {
+	if j.Delivery != nil && deliveryDigest(j) != j.Delivery.ManifestSHA256 {
 		return ErrStale
 	}
 	root, err := os.OpenRoot(dest)
@@ -190,11 +196,13 @@ func publishJobFileMirror(j Job, previous *FileStore, store jobfiles.Store, dest
 		return err
 	}
 	defer root.Close()
-	if err := checkDeliveryDestination(root, dest, j.Delivery.DestinationID); err != nil {
-		return err
+	if j.Delivery != nil {
+		if err := checkDeliveryDestination(root, dest, j.Delivery.DestinationID); err != nil {
+			return err
+		}
 	}
 	groups := map[string]FileManifest{}
-	resume := j.Delivery.Kind == localFilesProtocol
+	resume := j.Delivery != nil && j.Delivery.Kind == localFilesProtocol
 	policy := asyncNAS + "/1"
 	if resume {
 		policy = localFilesProtocol
@@ -214,21 +222,28 @@ func publishJobFileMirror(j Job, previous *FileStore, store jobfiles.Store, dest
 	}
 	for _, prefix := range slices.Sorted(maps.Keys(groups)) {
 		files := groups[prefix]
-		receipt, err := json.Marshal(deliveryReceipt{
-			DestinationID: j.Delivery.DestinationID, Execution: j.Delivery.Execution,
-			Machine: j.Machine, Session: j.Session, Policy: policy,
-			ManifestSHA256: j.Delivery.ManifestSHA256, Files: files,
-		})
-		if err != nil {
-			return err
+		var receipt []byte
+		receiptName := ""
+		if j.Delivery != nil {
+			receiptName = deliveryReceiptName
+			receipt, err = json.Marshal(deliveryReceipt{
+				DestinationID: j.Delivery.DestinationID, Execution: j.Delivery.Execution,
+				Machine: j.Machine, Session: j.Session, Policy: policy,
+				ManifestSHA256: j.Delivery.ManifestSHA256, Files: files,
+			})
+			if err != nil {
+				return err
+			}
 		}
 		base := filepath.Join(prefix, j.ID)
 		attempt := strconv.Itoa(j.Attempt)
 		mirror := jobfiles.Mirror{
 			Path: filepath.Join(base, attempt), Stage: filepath.Join(base, ".delivery-"+attempt),
-			ReceiptName: deliveryReceiptName, Receipt: receipt, Files: jobFileManifest(files), Resume: resume,
+			ReceiptName: receiptName, Receipt: receipt, Files: jobFileManifest(files), Resume: resume,
 			Open: func(ctx context.Context, ref jobfiles.Ref) (*os.File, error) {
-				previous.restoreMissing(ref.SHA256)
+				if previous != nil {
+					previous.restoreMissing(ref.SHA256)
+				}
 				return store.Open(ctx, ref)
 			},
 			SyncDir:  func(root *os.Root, dir string) error { return syncDeliveryDirectory(root, dir) },
@@ -285,6 +300,90 @@ func jobFileUploads(q *Queue, store jobfiles.Store) jobfiles.Uploads {
 			}
 			return nil, nil
 		},
-		Error: func(w http.ResponseWriter, err error) { respond(w, nil, err) },
+		Error:         respondJobFileUpload,
+		SyncDirectory: previous.syncDir,
+		ReadProgress: func(ctx context.Context) {
+			if report, ok := ctx.Value(ioProgressKey{}).(func()); ok {
+				report()
+			}
+		},
 	}
+}
+
+func (a API) serveJobFilesUpload(w http.ResponseWriter, r *http.Request) {
+	q := a.Queue
+	if q.files == nil {
+		respond(w, nil, sharedFileStoreUnready())
+		return
+	}
+	request, err := fileStoreSubmissionRequest(r)
+	if err != nil {
+		respond(w, nil, reject("job_spec_invalid", err))
+		return
+	}
+	jobFileUploads(q, jobfiles.Store{Dir: q.files.root}).ServeHTTP(w, request)
+}
+
+func (a API) serveJobFilesBlob(w http.ResponseWriter, r *http.Request, path string) {
+	q := a.Queue
+	if q.files == nil {
+		respond(w, nil, sharedFileStoreUnready())
+		return
+	}
+	if r.Method == http.MethodHead && requestScope(r.Context()) != nil &&
+		(r.Header.Get("X-Myce-Input-Claim") != "" || r.Header.Get("X-Myce-File-Attempt") != "" || r.Header.Get("X-Myce-Upload-Purpose") != "") {
+		respond(w, nil, queueScopeForbidden())
+		return
+	}
+	serveJobFileBlob(w, r, q, jobfiles.Store{Dir: q.files.root}, path)
+}
+
+func (q *Queue) publishCurrentJobFileGeneration(ctx context.Context, store *FileStore, p checkpointPublication) error {
+	if store == nil {
+		return sharedFileStoreUnready()
+	}
+	return publishJobFileGeneration(ctx, q, jobfiles.Store{Dir: store.root}, p)
+}
+
+func publishCurrentJobFileMirror(j Job, previous *FileStore, root string, progress func()) error {
+	if previous == nil {
+		return ErrStale
+	}
+	return publishJobFileMirror(j, previous, jobfiles.Store{Dir: previous.root}, root, progress)
+}
+
+func respondJobFileUpload(w http.ResponseWriter, err error) {
+	status, code := 0, ""
+	final, callback := jobfiles.UploadCallbackFailure(err)
+	var api *HTTPError
+	if callback && !(errors.As(err, &api) && api.Code == "queue_stopping") {
+		status, code = http.StatusInternalServerError, "file_upload_unavailable"
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			if final {
+				status = http.StatusServiceUnavailable
+			} else {
+				status, code = http.StatusRequestTimeout, "file_upload_interrupted"
+			}
+		}
+	} else if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		status, code = http.StatusRequestTimeout, "file_upload_interrupted"
+	} else if errors.As(err, &api) {
+		code = api.Code
+	} else if errors.Is(err, ErrStale) {
+		code = "request_stale"
+	}
+	if code != "" {
+		w.Header().Set("X-Myce-Error-Code", code)
+	}
+	if status != 0 {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		message := "upload storage unavailable"
+		if code == "file_upload_interrupted" {
+			message = "upload request interrupted"
+		}
+		_ = json.NewEncoder(w).Encode(map[string]string{"code": code, "error": message})
+		return
+	}
+	respond(w, nil, err)
 }

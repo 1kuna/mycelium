@@ -72,7 +72,7 @@ func (b BlobRead) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			b.Error(w, err)
 			return
 		}
-		root, err := os.OpenRoot(b.Store.root)
+		root, err := os.OpenRoot(b.Store.Dir)
 		if err != nil {
 			blobUnavailable(w, "store_refresh")
 			return

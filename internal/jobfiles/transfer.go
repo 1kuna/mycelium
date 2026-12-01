@@ -21,8 +21,9 @@ const transferChunk = 4 << 20
 // Transfer uses the existing queue transport for owner redirects, observation
 // windows and file attempt headers. It owns the application-level byte protocol.
 type Transfer struct {
-	Request func(context.Context, string, string, io.Reader, map[string]string, int64) (*http.Response, error)
-	Error   func(*http.Response, string) error
+	Request        func(context.Context, string, string, io.Reader, map[string]string, int64) (*http.Response, error)
+	Error          func(*http.Response, string) error
+	CreateWithBody bool
 }
 
 func (t Transfer) Has(ctx context.Context, ref Ref, purpose string) (present bool, err error) {
@@ -65,8 +66,10 @@ func (t Transfer) Send(ctx context.Context, source *os.File, ref Ref, purpose st
 	if actual != ref {
 		return filestore.ErrIntegrity
 	}
-	if present, err := t.Has(ctx, ref, purpose); err != nil || present {
-		return err
+	if !t.CreateWithBody || ref.SizeBytes > transferChunk {
+		if present, err := t.Has(ctx, ref, purpose); err != nil || present {
+			return err
+		}
 	}
 	meta := "sha256 " + base64.StdEncoding.EncodeToString([]byte(ref.SHA256))
 	if purpose != "" {
@@ -77,7 +80,7 @@ func (t Transfer) Send(ctx context.Context, source *os.File, ref Ref, purpose st
 		"Upload-Metadata": meta,
 	}
 	var body io.Reader
-	if ref.SizeBytes <= transferChunk {
+	if t.CreateWithBody && ref.SizeBytes <= transferChunk {
 		create["Content-Type"] = tusContent
 		body = io.NewSectionReader(source, 0, ref.SizeBytes)
 	}

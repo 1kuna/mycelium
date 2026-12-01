@@ -83,7 +83,7 @@ func (q *Queue) publishCheckpoint(ctx context.Context, p checkpointPublication) 
 		q.mu.RLock()
 		store := q.files
 		q.mu.RUnlock()
-		return q.publishFileGeneration(ctx, store, p)
+		return q.publishCurrentJobFileGeneration(ctx, store, p)
 	}
 	if p.Checkpoint.Generation < 0 || len(p.Checkpoint.Files) == 0 {
 		return errors.New("checkpoint requires a complete save")
@@ -95,7 +95,7 @@ func (q *Queue) publishCheckpoint(ctx context.Context, p checkpointPublication) 
 	store := q.files
 	q.mu.RUnlock()
 	if localFiles {
-		return q.publishFileGeneration(ctx, store, p)
+		return q.publishCurrentJobFileGeneration(ctx, store, p)
 	}
 	if err := q.verifyManifest(ctx, p.Checkpoint.Files); err != nil {
 		return err

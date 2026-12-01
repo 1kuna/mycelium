@@ -25,7 +25,7 @@ type Inventory map[string]Payload
 // Queue admission combines this snapshot and newer reservations under its
 // short metadata turn, which remains independent of filesystem inspection.
 func (s Store) Inventory(ctx context.Context) (Inventory, error) {
-	root, err := os.OpenRoot(s.root)
+	root, err := os.OpenRoot(s.Dir)
 	if err != nil {
 		return nil, err
 	}

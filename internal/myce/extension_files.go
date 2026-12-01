@@ -10,8 +10,6 @@ import (
 	"strings"
 	"sync"
 	"syscall"
-
-	"mycelium/internal/filestore"
 )
 
 // Existing shared storage is the transport in slice 1. Only relative names go
@@ -280,33 +278,7 @@ func (w Worker) publishExtensionFiles(j Job, attemptWork, stateDir string) (err 
 	if w.JobFileRoot == "" {
 		return errors.New("job files require a root and clean relative names")
 	}
-	ctx := context.Background()
-	root := filepath.Join(attemptPublicationRoot(j, stateDir), "outputs")
-	name := ""
-	p, _, err := w.outputPublication(ctx, j, stateDir, root, &step, &name)
-	if err != nil {
-		return finalizationErrorFor(step, name, err)
-	}
-	store := filestore.Store{Dir: filepath.Join(root, "blobs")}
-	if err := os.MkdirAll(store.Dir, 0700); err != nil {
-		return err
-	}
-	for name, ref := range p.Files {
-		blob, err := w.stageOutput(ctx, store, p.Workdir, name, ref)
-		if err != nil {
-			return finalizationErrorFor("output_publication", name, err)
-		}
-		if err := blob.Close(); err != nil {
-			return err
-		}
-	}
-	if err := p.check(ctx); err != nil {
-		return err
-	}
-	j.OutputRefs = p.Files
-	return mirrorOutputFiles(j, w.JobFileRoot, func(ref FileRef) (*os.File, error) {
-		return store.Open(ctx, filestore.Ref(ref))
-	}, func() {})
+	return w.publishJobFileExtension(context.Background(), j, stateDir)
 }
 
 func validateExtensionJob(s Spec) error {

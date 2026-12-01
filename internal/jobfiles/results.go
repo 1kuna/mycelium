@@ -8,6 +8,7 @@ import (
 	"io"
 	"io/fs"
 	"maps"
+	"math"
 	"os"
 	"path"
 	"path/filepath"
@@ -15,6 +16,7 @@ import (
 	"slices"
 	"strings"
 	"syscall"
+	"time"
 
 	"mycelium/internal/filestore"
 )
@@ -167,12 +169,14 @@ type ResultTransfer struct {
 	LegacySpool        string // Optional predecessor output spool, opened only for recovery.
 	Exited             bool
 	FreezeBeforeUpload bool
+	RetainStage        bool
 	Record             ResultRecord
 	Inputs             Manifest
 	Reserve            func(context.Context, string, int64) (func(), error)
 	Fence              func(context.Context, Attempt) error
-	Prepare            func(context.Context, Manifest) error // Existing result reservation and preflight.
+	Prepare            func(context.Context, Manifest, Manifest) error // Existing result reservation and preflight.
 	Upload             func(context.Context, Ref, *os.File) error
+	Now                func() time.Time
 }
 
 // Publish closes local custody over a fixed set of result files before it
@@ -223,12 +227,14 @@ func (r ResultTransfer) Publish(ctx context.Context) (Manifest, error) {
 		}
 	}
 	remaining := Manifest{}
+	seen := map[string]bool{}
 	for _, name := range slices.Sorted(maps.Keys(record.Files)) {
 		ref := record.Files[name]
-		if confirmed[ref.SHA256] {
+		if confirmed[ref.SHA256] || seen[ref.SHA256] {
 			continue
 		}
 		remaining[name] = ref
+		seen[ref.SHA256] = true
 	}
 	if !record.Frozen && (r.FreezeBeforeUpload || fromLegacy) {
 		for name, ref := range remaining {
@@ -246,37 +252,11 @@ func (r ResultTransfer) Publish(ctx context.Context) (Manifest, error) {
 			return nil, err
 		}
 	}
-	if err := r.Prepare(ctx, record.Files); err != nil {
+	if err := r.Prepare(ctx, record.Files, remaining); err != nil {
 		return nil, err
 	}
-	for _, name := range slices.Sorted(maps.Keys(remaining)) {
-		ref := remaining[name]
-		if confirmed[ref.SHA256] {
-			continue
-		}
-		if err := r.Fence(ctx, record.Owner); err != nil {
-			return nil, err
-		}
-		if !record.Frozen {
-			if err := r.freeze(ctx, local, false, sourceDir, name, ref); err != nil {
-				return nil, err
-			}
-		}
-		f, err := local.Open(ctx, ref)
-		if err != nil {
-			return nil, err
-		}
-		if err := errors.Join(r.Upload(ctx, ref, f), f.Close()); err != nil {
-			return nil, err
-		}
-		if _, err := journal.WriteString(ref.SHA256 + "\n"); err != nil {
-			return nil, err
-		}
-		if err := journal.Sync(); err != nil {
-			return nil, err
-		}
-		confirmed[ref.SHA256] = true
-		_ = root.Remove(filepath.Join("blobs", ref.SHA256))
+	if err := r.sendRemaining(ctx, root, journal, local, sourceDir, record, remaining); err != nil {
+		return nil, err
 	}
 	if !record.Frozen {
 		if err := r.checkResult(ctx, record); err != nil {
@@ -284,6 +264,107 @@ func (r ResultTransfer) Publish(ctx context.Context) (Manifest, error) {
 		}
 	}
 	return record.Files, nil
+}
+
+func (r ResultTransfer) sendRemaining(ctx context.Context, root *os.Root, journal *os.File, local filestore.Store, sourceDir string, record ResultRecord, pending Manifest) error {
+	if r.Now == nil {
+		r.Now = time.Now // Measures transfer service, independent of queue time.
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	type completed struct {
+		ref     Ref
+		service time.Duration
+		err     error
+	}
+	done := make(chan completed)
+	names := slices.Sorted(maps.Keys(pending))
+	window := uploadWindow{limit: 1, started: r.Now()}
+	var first error
+	next, active := 0, 0
+	for next < len(names) || active > 0 {
+		for first == nil && next < len(names) && active < window.limit {
+			name := names[next]
+			ref := pending[name]
+			next++
+			active++
+			go func() {
+				start := r.Now()
+				err := r.sendOutput(ctx, local, sourceDir, name, record, ref)
+				done <- completed{ref, r.Now().Sub(start), err}
+			}()
+		}
+		if active == 0 {
+			break
+		}
+		accepted := <-done
+		active--
+		err := accepted.err
+		if err == nil {
+			_, err = journal.WriteString(accepted.ref.SHA256 + "\n")
+			if err == nil {
+				err = journal.Sync()
+			}
+			if err == nil && !r.RetainStage {
+				_ = root.Remove(filepath.Join("blobs", accepted.ref.SHA256))
+			}
+			window.observe(r.Now(), accepted.service)
+		}
+		if err != nil && first == nil {
+			first = err
+			cancel()
+		}
+	}
+	return first
+}
+
+func (r ResultTransfer) sendOutput(ctx context.Context, local filestore.Store, sourceDir, name string, record ResultRecord, ref Ref) error {
+	if err := r.Fence(ctx, record.Owner); err != nil {
+		return err
+	}
+	if !record.Frozen {
+		if err := r.freeze(ctx, local, false, sourceDir, name, ref); err != nil {
+			return err
+		}
+	}
+	f, err := local.Open(ctx, ref)
+	if err != nil {
+		return err
+	}
+	return errors.Join(r.Upload(ctx, ref, f), f.Close())
+}
+
+// Increase the window while transfer service has less than one request queued.
+// Once work queues up, keep the measured bandwidth-delay product plus a probe.
+type uploadWindow struct {
+	limit, samples    int
+	baseline, service time.Duration
+	started           time.Time
+	congested         bool
+}
+
+func (w *uploadWindow) observe(now time.Time, service time.Duration) {
+	if service <= 0 {
+		return
+	}
+	if w.baseline == 0 || service < w.baseline {
+		w.baseline = service
+	}
+	w.samples++
+	w.service += service
+	if w.samples < w.limit {
+		return
+	}
+	if elapsed := now.Sub(w.started); elapsed > 0 {
+		rate := float64(w.samples) / float64(elapsed)
+		w.congested = w.congested || rate*float64(w.service/time.Duration(w.samples)-w.baseline) >= 1
+		if w.congested {
+			w.limit = max(1, int(math.Ceil(rate*float64(w.baseline)))+1)
+		} else {
+			w.limit *= 2
+		}
+	}
+	w.samples, w.service, w.started = 0, 0, now
 }
 
 func syncResultAncestors(parent, directory string) error {

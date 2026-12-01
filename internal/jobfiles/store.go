@@ -26,7 +26,7 @@ func refForBytes(data []byte) Ref {
 // Store uses the queue's existing blobs and uploads directories. The same
 // verified blob operations also work on a worker's flat cache directory.
 type Store struct {
-	root string
+	Dir string
 }
 
 func OpenStore(root string) (Store, error) {
@@ -35,11 +35,11 @@ func OpenStore(root string) (Store, error) {
 			return Store{}, err
 		}
 	}
-	return Store{root: root}, nil
+	return Store{Dir: root}, nil
 }
 
 func (s Store) blobs() filestore.Store {
-	return filestore.Store{Dir: filepath.Join(s.root, "blobs")}
+	return filestore.Store{Dir: filepath.Join(s.Dir, "blobs")}
 }
 
 func (s Store) Open(ctx context.Context, ref Ref) (*os.File, error) {

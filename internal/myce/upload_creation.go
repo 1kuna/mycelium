@@ -3,21 +3,8 @@ package myce
 import (
 	"context"
 	"maps"
-	"net/http"
-	"sync"
 	"time"
-
-	tus "github.com/tus/tusd/v2/pkg/handler"
 )
-
-type uploadCreationContextKey struct{}
-
-func creationContext(ctx context.Context) context.Context {
-	if original, ok := ctx.Value(uploadCreationContextKey{}).(context.Context); ok {
-		return original
-	}
-	return ctx
-}
 
 // A creation owns its identity until tus has finished creating the upload.
 // Reserved lengths bridge the interval before tus metadata exists on disk.
@@ -98,38 +85,6 @@ func (s *FileStore) beginCreation(ctx context.Context, hash string) (func(), err
 	}
 }
 
-// Only the filesystem pair creation is serialized with inventory. In
-// particular, tus's purpose callback runs before this lock, outside admission.
-type creationDataStore struct {
-	tus.DataStore
-	mu    *sync.RWMutex
-	store *FileStore
-}
-
-func (s creationDataStore) NewUpload(ctx context.Context, info tus.FileInfo) (tus.Upload, error) {
-	ctx = creationContext(ctx)
-	if err := lockUploadContext(ctx, s.mu.Lock, s.mu.Unlock); err != nil {
-		return nil, err
-	}
-	defer s.mu.Unlock()
-	upload, err := s.DataStore.NewUpload(ctx, info)
-	s.store.changed(info.ID) // Before readers can take the fence again.
-	if err == nil {
-		s.store.noteAllocation(info.ID, uint64(info.Size))
-	}
-	return upload, uploadFailure(ctx, "upload_create", err)
-}
-
-func uploadCancelled(w http.ResponseWriter, ctx context.Context) bool {
-	if ctx.Err() == nil {
-		return false
-	}
-	http.Error(w, "upload request cancelled", http.StatusRequestTimeout)
-	return true
-}
-
-// Disk work precedes queue acquisition. Keep allocations published since
-// this snapshot in memory until its final admission check has consumed them.
 type completedAllocation struct{ generation, length uint64 }
 type fileCapacitySnapshot struct {
 	store      *FileStore

@@ -218,11 +218,14 @@ func TestSmallOutputPublicationRequestsAndResume(t *testing.T) {
 			t.Fatalf("capacity refusal lost retry: terminal=%v err=%v", terminal, err)
 		}
 		root := filepath.Join(attemptPublicationRoot(j, parent), "outputs")
-		journal, confirmed, err := openOutputConfirmations(root, want)
+		journal, err := os.ReadFile(filepath.Join(root, "confirmed"))
 		if err != nil {
 			t.Fatal(err)
 		}
-		journal.Close()
+		confirmed := map[string]bool{}
+		for _, hash := range strings.Fields(string(journal)) {
+			confirmed[hash] = true
+		}
 		if len(confirmed) < 300 {
 			t.Fatal("lost confirmed prefix", len(confirmed))
 		}

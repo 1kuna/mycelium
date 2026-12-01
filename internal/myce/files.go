@@ -1,7 +1,6 @@
 package myce
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
@@ -12,7 +11,6 @@ import (
 	"fmt"
 	"hash"
 	"io"
-	"log"
 	"math"
 	"net"
 	"net/http"
@@ -31,7 +29,6 @@ import (
 
 	"github.com/tus/tusd/v2/pkg/filelocker"
 	tus "github.com/tus/tusd/v2/pkg/handler"
-	"golang.org/x/exp/slog"
 )
 
 // FileRef identifies immutable bytes. Names live in a separate manifest.
@@ -136,9 +133,7 @@ type FileStore struct {
 	capacitySnapshots           map[*fileCapacitySnapshot]bool
 	admitCreation               func(context.Context, *fileCapacitySnapshot, FileRef) (uint64, error)
 	explainRefusal              func(context.Context, error) error
-	handler                     http.Handler
 	uploadLocker                tus.Locker
-	syncUploadData              func(*os.File) error              // Fixtures may block the chunk durability barrier.
 	syncDir                     func(string) error                // Durability failure injection.
 	beforeTrash                 func(string)                      // Fixtures may block a collector's move.
 	claimLstat                  func(string) (os.FileInfo, error) // Fixtures may block claim metadata reads.
@@ -203,55 +198,13 @@ func (q *Queue) prepareFileStore(root string, limit int64, reserve uint64, contr
 	}
 	s := &FileStore{inputClaim: q.inputClaimContext, checkAttempt: q.checkFileStoreAttempt, productionReserve: reserve, admit: q.admitFileUpload, admitCreation: q.admitFileCreation, explainRefusal: q.explainFileStoreRefusal, reservedOutputs: q.reservedOutputBytes, root: root, limit: limit, syncDir: syncWorkerDir, expired: q.expiredBlob, lifecycle: &q.fileLifecycle, clock: q.clock, recordUpload: q.recordFileUpload, publishUpload: q.publishFileUpload, recordBundle: q.recordBundleUpload}
 	s.controlFiles = controlFiles
-	s.syncUploadData = (*os.File).Sync
 	if q.sharedWriter != nil {
 		s.inventory = &fileInventory{dirty: map[string]bool{}}
 	}
-	fs := s.uploads()
-	composer := tus.NewStoreComposer()
-	fs.UseIn(composer)
-	composer.UseCore(creationDataStore{DataStore: fs, mu: &s.uploadFilesMu, store: s})
-	s.uploadLocker = filelocker.New(fs.Path)
+	s.uploadLocker = filelocker.New(filepath.Join(s.root, "uploads"))
 	if q.uploadLocks != nil {
 		s.uploadLocker = q.uploadLocks
 	}
-	composer.UseLocker(s.uploadLocker)
-	config := tus.Config{
-		BasePath: "/api/files/uploads/", StoreComposer: composer, DisableDownload: true, DisableTermination: true, DisableConcatenation: true,
-		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
-		PreUploadCreateCallback: func(e tus.HookEvent) (tus.HTTPResponse, tus.FileInfoChanges, error) {
-			ctx := creationContext(e.Context)
-			ref := FileRef{e.Upload.MetaData["sha256"], e.Upload.Size}
-			if err := ref.validate(); err != nil || e.Upload.SizeIsDeferred {
-				return tus.HTTPResponse{}, tus.FileInfoChanges{}, errors.New("invalid file upload identity")
-			}
-			if err := s.recordUpload(ref.SHA256, e.Upload.MetaData["purpose"], true, ctx); err != nil {
-				return tus.HTTPResponse{}, tus.FileInfoChanges{}, uploadCallbackError(ctx, uploadFailure(ctx, "upload_creation_commit", err))
-			}
-			if err := ctx.Err(); err != nil {
-				return tus.HTTPResponse{}, tus.FileInfoChanges{}, uploadCallbackError(ctx, err)
-			}
-			return tus.HTTPResponse{}, tus.FileInfoChanges{ID: ref.SHA256}, nil
-		},
-		PreFinishResponseCallback: func(e tus.HookEvent) (tus.HTTPResponse, error) {
-			ctx := creationContext(e.Context)
-			var reply tus.HTTPResponse
-			err := finalizeUpload(ctx, func(ctx context.Context) error {
-				var err error
-				reply, err = s.finishUpload(ctx, e.Upload)
-				return err
-			})
-			return reply, uploadFinalizationError(ctx, err)
-		},
-	}
-	if q.configureUploads != nil {
-		q.configureUploads(&config)
-	}
-	h, err := tus.NewHandler(config)
-	if err != nil {
-		return nil, err
-	}
-	s.handler = http.StripPrefix("/api/files/uploads/", h)
 	return s, nil
 }
 
@@ -310,313 +263,7 @@ func (s *FileStore) refreshBlob(path string, contexts ...context.Context) error 
 	if err != nil {
 		return err
 	}
-	return errors.Join(uploadSync(requestContext(contexts), f.Sync), f.Close())
-}
-
-// publish reports whether the authoritative name received the bytes just
-// verified here. An existing destination has only been checked for shape.
-func (s *FileStore) publish(ctx context.Context, ref FileRef) (bool, error) {
-	if err := ref.validate(); err != nil {
-		return false, uploadFailure(ctx, "upload_verify", err)
-	}
-	source := filepath.Join(s.root, "uploads", ref.SHA256)
-	defer s.changed(ref.SHA256)
-	// Each PATCH hashed what it wrote. Only an upload without a matching
-	// digest record is read again here, on the request path (#2155).
-	// The digest is only recorded after the data fsync succeeded. Reuse that
-	// barrier just as we reuse the hash. Fallback verification still has to
-	// sync the file, and both paths sync the publication metadata below.
-	if noModelSymlinks(source, false) != nil || !uploadDigestMatches(source, ref) {
-		started := time.Now()
-		err := verifyFile(ctx, source, ref)
-		diagnostic, _ := ctx.Value(uploadDiagnosticKey{}).(*uploadDiagnostic)
-		if diagnostic != nil {
-			diagnostic.uploadVerify = time.Since(started)
-		}
-		if err != nil {
-			return false, uploadFailure(ctx, "upload_verify", err)
-		}
-		f, err := os.OpenFile(source, os.O_RDWR, 0600)
-		if err != nil {
-			return false, uploadFailure(ctx, "upload_open", err)
-		}
-		err = uploadDataSync(ctx, f.Sync)
-		if err = errors.Join(err, f.Close()); err != nil {
-			return false, uploadFailure(ctx, "upload_sync", err)
-		}
-	}
-	reportPublicationStep(ctx)
-	// The blob is now the verified upload itself: a link to it, or the file
-	// renamed. An existing blob was verified when it was placed, and HEAD and
-	// GET recheck its bytes before certifying or serving them, so only its
-	// shape is checked here. The lifecycle fence keeps it from trash meanwhile.
-	err := s.moveBlob(source, s.blob(ref), ref.SHA256)
-	fresh := err == nil
-	if os.IsExist(err) {
-		if st, e := os.Lstat(s.blob(ref)); e != nil {
-			err = e
-		} else if !st.Mode().IsRegular() || st.Size() != ref.SizeBytes {
-			err = errors.New("stored file identity mismatch")
-		} else {
-			err = nil
-		}
-		if err != nil {
-			return false, uploadFailure(ctx, "blob_verify", err)
-		}
-	} else if err != nil {
-		return false, uploadFailure(ctx, "blob_link", err)
-	}
-	reportPublicationStep(ctx)
-	if err = s.refreshBlob(s.blob(ref), ctx); err != nil {
-		return false, uploadFailure(ctx, "blob_refresh", err)
-	}
-	reportPublicationStep(ctx)
-	if err = uploadSync(ctx, func() error { return s.syncDir(filepath.Join(s.root, "blobs")) }); err != nil {
-		return false, uploadFailure(ctx, "blob_directory_sync", err)
-	}
-	reportPublicationStep(ctx)
-	// Keep only the authoritative link after publication. A later tus creation
-	// must never truncate a surviving hard link to the immutable blob.
-	if err = os.Remove(source); err != nil && !os.IsNotExist(err) {
-		return false, uploadFailure(ctx, "upload_unlink", err)
-	}
-	reportPublicationStep(ctx)
-	if err = os.Remove(source + ".info"); err != nil && !os.IsNotExist(err) {
-		return false, uploadFailure(ctx, "upload_metadata_unlink", err)
-	}
-	reportPublicationStep(ctx)
-	if err = os.Remove(source + uploadDigestSuffix); err != nil && !os.IsNotExist(err) {
-		return false, uploadFailure(ctx, "upload_digest_unlink", err)
-	}
-	reportPublicationStep(ctx)
-	if err = uploadSync(ctx, func() error { return s.syncDir(filepath.Join(s.root, "uploads")) }); err != nil {
-		return false, uploadFailure(ctx, "upload_directory_sync", err)
-	}
-	reportPublicationStep(ctx)
-	return fresh, nil
-}
-
-// reportPublicationStep reports one completed publication step (sync, rename,
-// unlink) to the request's progress observer, as each verification read is.
-// The final PATCH runs these steps before it answers, and on a busy network
-// share they outlast a window learned from plain chunks (#2171). A step that
-// hangs reports nothing, so a silent store is still abandoned one response
-// window after its last completed step.
-func reportPublicationStep(ctx context.Context) {
-	if step, ok := ctx.Value(publicationStepKey{}).(func()); ok {
-		step()
-	}
-}
-func (s *FileStore) serveUpload(w http.ResponseWriter, r *http.Request) {
-	r, diagnostic := uploadRequestDiagnostic(r)
-	response := &uploadResponse{ResponseWriter: w}
-	if r.Body == nil || r.Body == http.NoBody {
-		response.bodyDone.Store(true)
-	} else {
-		r.Body = requestBodyEnd{r.Body, &response.bodyDone}
-	}
-	w = response
-	r = s.uploadVerificationProgress(response, r)
-	r = withUploadFinalization(response, r)
-	defer response.finish()
-	defer func() { diagnostic.log(r, response.status, response.Header(), response.body.Bytes()) }()
-	var err error
-	r, err = fileStoreSubmissionRequest(r)
-	if err != nil {
-		respond(w, nil, reject("job_spec_invalid", err))
-		return
-	}
-	if err := s.checkAttempt(r.Context()); err != nil {
-		respond(w, nil, err)
-		return
-	}
-	// Fence upload publication against unlink without serializing other uploads.
-	if err := lockUploadContext(r.Context(), s.lifecycle.RLock, s.lifecycle.RUnlock); err != nil {
-		uploadCancelled(w, r.Context())
-		return
-	}
-	defer s.lifecycle.RUnlock()
-	id := strings.TrimPrefix(r.URL.Path, "/api/files/uploads/")
-	if id != "" {
-		if err := (FileRef{SHA256: id}).validate(); err != nil {
-			http.Error(w, "invalid upload", 400)
-			return
-		}
-		defer s.changed(id) // After any transfer or publication below.
-		upload, err := s.getUpload(r.Context(), id)
-		if err != nil {
-			if !errors.Is(err, tus.ErrNotFound) {
-				uploadFailure(r.Context(), "upload_metadata", err)
-			}
-			s.handler.ServeHTTP(w, r)
-			return
-		}
-		info, err := upload.GetInfo(r.Context())
-		if err != nil {
-			uploadFailure(r.Context(), "upload_metadata", err)
-			http.Error(w, "upload metadata unavailable", 503)
-			return
-		}
-		diagnostic.length, diagnostic.accepted = info.Size, info.Offset
-		claimStarted := time.Now()
-		claimCtx, err := s.uploadInputClaim(r.Context(), FileRef{SHA256: id, SizeBytes: info.Size}, true)
-		diagnostic.inputClaim = time.Since(claimStarted)
-		if err != nil {
-			respond(w, nil, err)
-			return
-		}
-		r = r.WithContext(claimCtx)
-		if r.Method == "PATCH" && info.Offset == info.Size && r.Header.Get("Tus-Resumable") == "1.0.0" &&
-			r.Header.Get("Content-Type") == "application/offset+octet-stream" && r.Header.Get("Upload-Offset") == strconv.FormatInt(info.Size, 10) {
-			s.resumeUploadPublication(w, r, id)
-			return
-		}
-		if r.Method == http.MethodHead && r.Header.Get("Tus-Resumable") == "1.0.0" {
-			serveUploadHead(w, info)
-		} else {
-			s.handler.ServeHTTP(w, r)
-		}
-		if response.status >= 400 {
-			return
-		}
-		if err := s.refreshUpload(id); err != nil {
-			log.Printf("upload freshness unavailable: %v", err)
-		}
-		return
-	}
-	if r.Method != "POST" {
-		s.handler.ServeHTTP(w, r)
-		return
-	}
-	// Parse before claiming an identity or reserving capacity.
-	length, err := strconv.ParseInt(r.Header.Get("Upload-Length"), 10, 64)
-	var hash, purpose string
-	for _, field := range strings.Split(r.Header.Get("Upload-Metadata"), ",") {
-		k, v, _ := strings.Cut(strings.TrimSpace(field), " ")
-		if k == "sha256" || k == "purpose" {
-			b, e := base64.StdEncoding.DecodeString(v)
-			if e == nil {
-				if k == "sha256" {
-					hash = string(b)
-				} else {
-					purpose = string(b)
-				}
-			}
-		}
-	}
-	ref := FileRef{hash, length}
-	diagnostic.hash, diagnostic.length = hash, length
-	if err != nil || ref.validate() != nil || r.Header.Get("Upload-Defer-Length") != "" || r.Header.Get("Upload-Concat") != "" {
-		http.Error(w, "invalid upload identity", 400)
-		return
-	}
-	finish, err := s.beginCreation(r.Context(), hash)
-	if err != nil {
-		uploadCancelled(w, r.Context())
-		return
-	}
-	defer finish()
-	// Recheck after waiting for a previous creation of this identity.
-	if uploadCancelled(w, r.Context()) {
-		return
-	}
-	claimCtx, claimErr := s.uploadInputClaim(r.Context(), ref, false)
-	if claimErr != nil {
-		respond(w, nil, claimErr)
-		return
-	}
-	r = r.WithContext(claimCtx)
-	if s.verify(r.Context(), ref) == nil {
-		if _, err := s.uploadInputClaim(r.Context(), ref, true); err != nil {
-			respond(w, nil, err)
-			return
-		}
-		if e := s.refreshBlob(s.blob(ref), r.Context()); e != nil {
-			http.Error(w, "storage freshness unavailable", 503)
-			return
-		}
-		if e := s.syncDir(filepath.Join(s.root, "blobs")); e != nil {
-			http.Error(w, "storage durability unavailable", 503)
-			return
-		}
-		if e := s.recordUpload(hash, purpose, false, r.Context()); e != nil {
-			http.Error(w, "upload purpose persistence unavailable", 503)
-			return
-		}
-		w.Header().Set("Tus-Resumable", "1.0.0")
-		w.Header().Set("Location", "/api/files/uploads/"+hash)
-		w.WriteHeader(201)
-		return
-	}
-	if uploadCancelled(w, r.Context()) {
-		return
-	}
-	if st, e := os.Stat(filepath.Join(s.root, "uploads", hash+".info")); e == nil && st.Mode().IsRegular() {
-		// A repeated create must match the immutable stored upload length.
-		upload, e := s.getUpload(r.Context(), hash)
-		if e != nil {
-			http.Error(w, "upload metadata unavailable", 503)
-			return
-		}
-		info, e := upload.GetInfo(r.Context())
-		if e != nil {
-			http.Error(w, "upload metadata unavailable", 503)
-			return
-		}
-		if info.Size != length {
-			respond(w, nil, inputClaimError())
-			return
-		}
-		if _, err := s.uploadInputClaim(r.Context(), ref, true); err != nil {
-			respond(w, nil, err)
-			return
-		}
-		if e := s.refreshUpload(hash); e != nil {
-			http.Error(w, "storage freshness unavailable", 503)
-			return
-		}
-		if e := s.recordUpload(hash, purpose, false, r.Context()); e != nil {
-			http.Error(w, "upload purpose persistence unavailable", 503)
-			return
-		}
-		w.Header().Set("Tus-Resumable", "1.0.0")
-		w.Header().Set("Location", "/api/files/uploads/"+hash)
-		w.WriteHeader(201)
-		return
-	}
-	// Disk work happens before queue acquisition. The queue admission checks
-	// current in-memory allocations and commits this reservation atomically.
-	view := s.snapshotCapacity(r.Context())
-	defer view.release()
-	unidentified, err := s.admitCreation(r.Context(), view, ref)
-	if err != nil {
-		if s.explainRefusal != nil {
-			err = s.explainRefusal(r.Context(), err)
-		}
-		respond(w, nil, err)
-		return
-	}
-	if _, e := os.Lstat(filepath.Join(s.root, "uploads", hash)); e == nil {
-		// No .info means no resumable upload authority; do not silently overwrite.
-		http.Error(w, "unindexed upload requires operator recovery", 409)
-		return
-	}
-	if uploadCancelled(w, r.Context()) {
-		return
-	}
-	if _, err := s.uploadInputClaim(r.Context(), ref, true); err != nil {
-		respond(w, nil, err)
-		return
-	}
-	// Keep immediate cancellation and the final queue-issued claim context.
-	r = r.WithContext(context.WithValue(r.Context(), uploadCreationContextKey{}, r.Context()))
-	s.handler.ServeHTTP(w, r)
-	if response.status == http.StatusCreated {
-		s.unidentifiedReserveAdmitted.Add(unidentified)
-	}
-	if err := s.refreshUpload(hash); err != nil {
-		log.Printf("upload freshness unavailable: %v", err)
-	}
+	return errors.Join(f.Sync(), f.Close())
 }
 
 func (s *FileStore) uploadInputClaim(ctx context.Context, ref FileRef, allocate bool) (context.Context, error) {
@@ -628,274 +275,6 @@ func (s *FileStore) uploadInputClaim(ctx context.Context, ref FileRef, allocate 
 	return s.inputClaim(ctx, ref, allocate)
 }
 
-// Successes stream unchanged, including ResponseController capabilities. Only
-// error bodies are held so both our refusals and tus's plain-text errors leave
-// through the same public JSON envelope. HEAD carries its code in a header.
-type uploadResponse struct {
-	http.ResponseWriter
-	bodyDone atomic.Bool
-	infoMu   sync.Mutex
-	status   int
-	body     bytes.Buffer
-}
-
-// The finalization operation and its heartbeat may both emit interim
-// responses. Final headers are only written after the operation has joined.
-func (w *uploadResponse) informational(headers ...string) {
-	w.infoMu.Lock()
-	defer w.infoMu.Unlock()
-	h := w.Header()
-	for i := 0; i < len(headers); i += 2 {
-		h.Set(headers[i], headers[i+1])
-	}
-	w.WriteHeader(http.StatusProcessing)
-	for i := 0; i < len(headers); i += 2 {
-		h.Del(headers[i])
-	}
-}
-
-// requestBodyEnd marks the end of the request body for uploadResponse.
-type requestBodyEnd struct {
-	io.ReadCloser
-	done *atomic.Bool
-}
-
-func (b requestBodyEnd) Read(p []byte) (int, error) {
-	n, err := b.ReadCloser.Read(p)
-	if err == io.EOF {
-		b.done.Store(true)
-	}
-	return n, err
-}
-
-// tusd re-arms its socket deadlines after every body read, including the
-// last, so they keep running through publication. Once the body has ended,
-// net/http's background read is the socket's only reader, and any read error
-// there cancels the connection's context: the publication still running
-// failed with 408 when the deadline passed, and every later request on that
-// keep-alive connection started already cancelled (#2156). The write
-// deadline would likewise drop the small final reply of a publication that
-// outlasts it. Only body transfer is timed; a closed client still cancels
-// through the background read's EOF.
-func (w *uploadResponse) SetReadDeadline(deadline time.Time) error {
-	if w.bodyDone.Load() {
-		deadline = time.Time{}
-	}
-	return http.NewResponseController(w.ResponseWriter).SetReadDeadline(deadline)
-}
-
-func (w *uploadResponse) SetWriteDeadline(deadline time.Time) error {
-	if w.bodyDone.Load() {
-		deadline = time.Time{}
-	}
-	return http.NewResponseController(w.ResponseWriter).SetWriteDeadline(deadline)
-}
-
-func (w *uploadResponse) Unwrap() http.ResponseWriter { return w.ResponseWriter }
-func (w *uploadResponse) WriteHeader(status int) {
-	if status < 200 {
-		w.ResponseWriter.WriteHeader(status)
-		return
-	}
-	if w.status != 0 {
-		return
-	}
-	w.status = status
-	if status < 400 {
-		w.ResponseWriter.WriteHeader(status)
-	}
-}
-func (w *uploadResponse) Write(p []byte) (int, error) {
-	if w.status == 0 {
-		w.WriteHeader(http.StatusOK)
-	}
-	if w.status >= 400 {
-		return w.body.Write(p)
-	}
-	return w.ResponseWriter.Write(p)
-}
-func (w *uploadResponse) finish() {
-	if w.status < 400 {
-		return
-	}
-	var envelope struct {
-		Code  string `json:"code"`
-		Error string `json:"error"`
-	}
-	body := w.body.Bytes()
-	if json.Unmarshal(body, &envelope) != nil || envelope.Code == "" || envelope.Error == "" {
-		// Never expose tus's internal errors (which may contain storage paths).
-		envelope.Code = "file_upload_failed"
-		envelope.Error = "file upload failed"
-		switch w.status {
-		case 400:
-			envelope.Code, envelope.Error = "file_upload_invalid", "invalid upload request"
-		case 404, 410:
-			envelope.Code, envelope.Error = "file_upload_not_found", "upload session not found; check the verified blob before resuming"
-		case 405, 501:
-			envelope.Code, envelope.Error = "file_upload_method_unsupported", "upload method is not supported"
-		case 408:
-			envelope.Code, envelope.Error = "file_upload_interrupted", "upload request interrupted"
-		case 409:
-			envelope.Code, envelope.Error = "file_upload_conflict", "upload conflicts with stored state"
-			if bytes.HasPrefix(body, []byte("ERR_MISMATCHED_OFFSET:")) {
-				envelope.Code, envelope.Error = "file_upload_offset_mismatch", "upload offset does not match accepted progress"
-			}
-		case 412:
-			envelope.Code, envelope.Error = "file_upload_version_unsupported", "missing or unsupported Tus-Resumable version"
-		case 413:
-			envelope.Code, envelope.Error = "file_upload_size_exceeded", "upload exceeds its declared size"
-		case 423:
-			envelope.Code, envelope.Error = "file_upload_locked", "upload session is locked"
-		case 500, 502, 503, 504:
-			envelope.Code, envelope.Error = "file_upload_unavailable", "upload storage unavailable"
-			if bytes.HasPrefix(body, []byte("ERR_UPLOAD_FINALIZATION_INTERRUPTED:")) {
-				envelope.Error = "upload publication interrupted; reconcile the accepted offset"
-			}
-		}
-		body, _ = json.Marshal(envelope)
-	}
-	w.Header().Del("Content-Length")
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("X-Myce-Error-Code", envelope.Code)
-	w.ResponseWriter.WriteHeader(w.status)
-	_, _ = w.ResponseWriter.Write(body)
-}
-func (s *FileStore) serveBlob(w http.ResponseWriter, r *http.Request, metadata bool) {
-	ownerUploadProbe := r.Method == http.MethodHead && requestScope(r.Context()) == nil
-	if r.Method == http.MethodHead && !ownerUploadProbe &&
-		(r.Header.Get("X-Myce-Input-Claim") != "" || r.Header.Get("X-Myce-File-Attempt") != "" || r.Header.Get("X-Myce-Upload-Purpose") != "") {
-		respond(w, nil, queueScopeForbidden())
-		return
-	}
-	if ownerUploadProbe && (r.Header.Get("X-Myce-Input-Claim") != "" || r.Header.Get("X-Myce-File-Attempt") != "") {
-		parsed, err := fileStoreSubmissionRequest(r)
-		if err != nil {
-			respond(w, nil, err)
-			return
-		}
-		r = parsed
-		if err := s.checkAttempt(r.Context()); err != nil {
-			respond(w, nil, err)
-			return
-		}
-		claimCtx, err := s.inputClaim(r.Context(), FileRef{SHA256: r.PathValue("hash"), SizeBytes: -1}, false)
-		if err != nil {
-			respond(w, nil, err)
-			return
-		}
-		r = r.WithContext(claimCtx)
-	}
-	if ownerUploadProbe {
-		// HEAD is upload deduplication authority. Fence verification and refresh
-		// together; GET needs only its open descriptor to survive collection.
-		s.lifecycle.RLock()
-		defer s.lifecycle.RUnlock()
-	}
-	hash := r.PathValue("hash")
-	if (FileRef{SHA256: hash}).validate() != nil {
-		http.Error(w, "invalid file", 400)
-		return
-	}
-	failure := func(operation string, err error) {
-		log.Printf("file read failed blob=%s operation=%s cause=%v", hash, operation, err)
-		w.Header().Set("X-Myce-Error-Code", "file_blob_unavailable")
-		w.Header().Set("X-Myce-Storage-Operation", operation)
-		w.Header().Set("X-Myce-Storage-Error", stagingErrorName(err))
-		respond(w, nil, &HTTPError{Status: 503, Code: "file_blob_unavailable", Message: "queue blob read failed: " + stagingErrorName(err)})
-	}
-	missing := func() {
-		if s.expired != nil && s.expired(hash, r.Context()) {
-			w.Header().Set("X-Myce-Error-Code", "result_expired")
-			respond(w, nil, resultExpired())
-		} else {
-			http.NotFound(w, r)
-		}
-	}
-	path := filepath.Join(s.root, "blobs", hash)
-	s.restoreMissing(hash)
-	if err := noModelSymlinks(path, false); err != nil {
-		if !errors.Is(err, os.ErrNotExist) {
-			failure("store_resolve", err)
-			return
-		}
-		missing()
-		return
-	}
-	f, err := os.Open(path)
-	if err != nil {
-		if !errors.Is(err, os.ErrNotExist) {
-			failure("store_open", err)
-			return
-		}
-		missing()
-		return
-	}
-	defer f.Close()
-	st, err := f.Stat()
-	if err != nil {
-		failure("store_stat", err)
-		return
-	}
-	if !st.Mode().IsRegular() {
-		failure("store_stat", errors.New("invalid cache entry"))
-		return
-	}
-	if metadata {
-		// This is only a size hint for the verification budget, never durability or
-		// identity authority. Callers must still verify with HEAD before eviction.
-		respond(w, FileRef{SHA256: hash, SizeBytes: st.Size()}, nil)
-		return
-	}
-	// Recheck disk bytes before serving: an ETag must never certify corrupt data.
-	h := sha256.New()
-	n, verifyErr := io.Copy(h, contextReader{r.Context(), f})
-	if verifyErr != nil || n != st.Size() || hex.EncodeToString(h.Sum(nil)) != hash {
-		if verifyErr == nil {
-			verifyErr = errors.New("stored file identity mismatch")
-		}
-		failure("store_verify", verifyErr)
-		return
-	}
-	if ownerUploadProbe {
-		if err := s.checkAttempt(r.Context()); err != nil {
-			respond(w, nil, err)
-			return
-		}
-		if r.Header.Get("X-Myce-Input-Claim") != "" {
-			if _, err := s.inputClaim(r.Context(), FileRef{SHA256: hash, SizeBytes: st.Size()}, true); err != nil {
-				respond(w, nil, err)
-				return
-			}
-		}
-		if err = s.refreshBlob(path); err != nil {
-			failure("store_refresh", err)
-			return
-		}
-	}
-	if err = s.syncDir(filepath.Join(s.root, "blobs")); err != nil {
-		failure("store_sync", err)
-		return
-	}
-	// An explicit import HEAD promotes an eligible input to an unmarked import.
-	// Ordinary HasFile/HEAD probes never change its purpose. This avoids POST's
-	// global upload-creation lock for duplicate checkpoints and other imports.
-	if ownerUploadProbe && r.Header.Get("X-Myce-Upload-Purpose") == fileImportUploadPurpose {
-		if err = s.recordUpload(hash, fileImportUploadPurpose, false, r.Context()); err != nil {
-			http.Error(w, "upload purpose persistence unavailable", 503)
-			return
-		}
-	}
-	if _, err = f.Seek(0, io.SeekStart); err != nil {
-		failure("store_seek", err)
-		return
-	}
-	w.Header().Set("ETag", `"`+hash+`"`)
-	if requestScope(r.Context()) == nil {
-		w.Header().Set("Cache-Control", "private, immutable")
-	}
-	http.ServeContent(w, r, hash, time.Time{}, f)
-}
 func (a API) registerFiles(mux *requestMux) {
 	mux.HandleFunc("GET /api/files/config", func(w http.ResponseWriter, r *http.Request) { respond(w, FileConfig{a.Queue.fileCheckpoints}, nil) })
 	if a.Queue.files == nil && a.Queue.sharedWriter == nil {
@@ -929,7 +308,7 @@ func (a API) registerFiles(mux *requestMux) {
 	mux.HandleFunc("/api/files/uploads/", func(w http.ResponseWriter, r *http.Request) {
 		started := a.Queue.clock.Now()
 		a.Queue.reportUploadQueueService(w, r)
-		a.Queue.files.serveUpload(w, r)
+		a.serveJobFilesUpload(w, r)
 		a.Queue.recordUploadService(r.Method, a.Queue.clock.Now().Sub(started))
 	})
 	mux.HandleScopedFunc("GET /api/files/blobs/{hash}", queueRead, func(w http.ResponseWriter, r *http.Request) {
@@ -937,10 +316,10 @@ func (a API) registerFiles(mux *requestMux) {
 			respond(w, nil, err)
 			return
 		}
-		a.Queue.files.serveBlob(w, r, false)
+		a.serveJobFilesBlob(w, r, r.PathValue("hash"))
 	})
 	mux.HandleFunc("GET /api/files/blobs/{hash}/metadata", func(w http.ResponseWriter, r *http.Request) {
-		a.Queue.files.serveBlob(w, r, true)
+		a.serveJobFilesBlob(w, r, r.PathValue("hash")+"/metadata")
 	})
 	mux.HandleFunc("POST /api/files/checkpoint", a.checkpointHandler)
 	mux.HandleFunc("POST /api/files/checkpoint/status", a.checkpointGenerationStatus)

@@ -3,7 +3,6 @@ package myce
 import (
 	"context"
 	"errors"
-	"io"
 	"math"
 	"os"
 	"path/filepath"
@@ -12,8 +11,6 @@ import (
 	"strings"
 	"sync"
 	"syscall"
-
-	"mycelium/internal/filestore"
 )
 
 // FileCache contains only reproducible store copies. Attempt folders hold private
@@ -30,145 +27,7 @@ type FileCache struct {
 }
 
 func (c *FileCache) copyTo(ctx context.Context, ref FileRef, dest string) (stageErr error) {
-	if err := ref.validate(); err != nil {
-		return err
-	}
-	finish := stagingMeasure(ctx, stageDiskBudget)
-	defer func() { finish(stageErr) }()
-	operation := "cache_admission"
-	defer func() { stageErr = withStagingCause("", ref, operation, stageErr) }()
-	// Reserve before any cache mutex: pressure collection only tries cache locks.
-	release, err := c.budget.reserve(ctx, c.Root, uint64(ref.SizeBytes), 0)
-	if err != nil {
-		return err
-	}
-	defer release()
-	releaseCopy, err := c.budget.reserve(ctx, filepath.Dir(dest), uint64(ref.SizeBytes), 0)
-	if err != nil {
-		return err
-	}
-	defer releaseCopy()
-	operation = "cache_init"
-	finish(nil)
-	finish = stagingMeasure(ctx, stageCacheLock)
-	c.mu.Lock()
-	initErr := PrepareStateRoots(c.Root)
-	c.mu.Unlock()
-	finish(initErr)
-	if initErr != nil {
-		return initErr
-	}
-	if !c.automatic && c.Limit <= 0 {
-		return errors.New("file exceeds local cache limit")
-	}
-	locks, key, err := c.collectionLockStorage()
-	if err != nil {
-		return err
-	}
-	finish = stagingMeasure(ctx, stageCollectionLock)
-	// Old custodians and collection use this exclusive lock. Use shared mode
-	// so a new custodian cannot race their eviction, while new custodians can
-	// stage unrelated entries together.
-	collection, err := locks.lock(ctx, key, syscall.LOCK_SH)
-	if err != nil {
-		return err
-	}
-	defer unlockEnvironment(collection)
-	entryKey := key + "-" + ref.SHA256
-	entry, err := locks.lock(ctx, entryKey, syscall.LOCK_EX)
-	if err != nil {
-		return err
-	}
-	defer unlockEnvironment(entry)
-	finish(nil)
-	finish = stagingMeasure(ctx, stageCacheLookup)
-	root, err := filepath.EvalSymlinks(c.Root)
-	if err != nil {
-		return err
-	}
-	p := filepath.Join(root, ref.SHA256)
-	store := filestore.Store{Dir: root}
-	place := func() (bool, error) {
-		done := stagingMeasure(ctx, stagePlacement)
-		placed, err := store.Materialize(ctx, filestore.Ref(ref), dest, func(input io.Reader) io.Reader {
-			return contextReader{ctx, input}
-		})
-		done(err)
-		return placed, err
-	}
-	finish(nil)
-	finish = func(error) {}
-	operation = "copy"
-	placed, err := place()
-	if err != nil {
-		return err
-	}
-	if placed {
-		stagingCount(ctx, "hit")
-		now := c.Clock.Now()
-		return os.Chtimes(p, now, now)
-	}
-	stagingCount(ctx, "miss")
-	// Never replace corrupt cache bytes as if they were complete. They are disposable
-	// only after the durable authoritative copy has been checked.
-	operation = "cache_verify"
-	if err = c.Client.recoverInputTransfer(ctx, ref, operation, func(one Client) error { return one.HasFile(ctx, ref) }); err != nil {
-		return err
-	}
-	finish = stagingMeasure(ctx, stageCacheEviction)
-	operation = "cache_admission"
-	reservation := filepath.Join(locks.Root, "locks", entryKey+".reservation")
-	admission, err := locks.lock(ctx, key+".admission", syscall.LOCK_EX)
-	if err != nil {
-		return err
-	}
-	err = c.admitFile(ctx, locks, key, root, ref, reservation)
-	unlockEnvironment(admission)
-	if err != nil {
-		return err
-	}
-	finish(nil)
-	finish = func(error) {}
-	operation = "cache_download"
-	downloadErr := c.Client.recoverInputTransfer(ctx, ref, operation, func(one Client) error {
-		return one.DownloadFile(ctx, ref, p+".partial")
-	})
-	if downloadErr == nil {
-		finish = stagingMeasure(ctx, stageCachePublish)
-	}
-	// Serialize publication and the end of the reservation with scans. A
-	// failed transfer keeps its partial for the next attempt to resume.
-	admission, err = locks.lock(context.WithoutCancel(ctx), key+".admission", syscall.LOCK_EX)
-	if err != nil {
-		return errors.Join(downloadErr, err)
-	}
-	if downloadErr == nil {
-		operation = "cache_publish"
-		err = ctx.Err()
-		if err == nil {
-			err = os.Rename(p+".partial", p)
-		}
-	}
-	removeErr := os.Remove(reservation)
-	unlockEnvironment(admission)
-	if err = errors.Join(downloadErr, err, removeErr); err != nil {
-		return err
-	}
-	if err = syncWorkerDir(root); err != nil {
-		return err
-	}
-	now := c.Clock.Now()
-	if err = os.Chtimes(p, now, now); err != nil {
-		return err
-	}
-	finish(nil)
-	finish = func(error) {}
-	operation = "copy"
-	placed, err = place()
-	if err == nil && !placed {
-		err = filestore.ErrIntegrity
-	}
-	return err
+	return stageJobFile(ctx, c, ref, dest)
 }
 
 // admitFile scans and evicts with the metadata lock held. It never waits for

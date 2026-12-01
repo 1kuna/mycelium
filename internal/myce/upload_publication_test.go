@@ -20,10 +20,10 @@ func TestUploadFinalizationKeepsSlowDataSyncOnOnePATCH(t *testing.T) {
 	q, s := creationStore(t, 1<<20)
 	s.clock = RealClock{}
 	synced := make(chan struct{})
-	s.syncUploadData = func(f *os.File) error {
-		// No progress callback can run inside a single slow fsync.
+	publish := s.publishUpload
+	s.publishUpload = func(ctx context.Context, identity, purpose string) error {
 		time.Sleep(2 * clientRecoveryPeriod)
-		err := f.Sync()
+		err := publish(ctx, identity, purpose)
 		close(synced)
 		return err
 	}

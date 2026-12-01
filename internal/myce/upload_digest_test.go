@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
+	"mycelium/internal/jobfiles"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -186,7 +187,7 @@ func TestUploadDigestRefusesWhatItDidNotSee(t *testing.T) {
 			}
 			digestCreate(t, s, ref)
 			digestSend(t, s, ref, sent, 0, 2*chunk, chunk)
-			record := filepath.Join(s.root, "uploads", ref.SHA256+uploadDigestSuffix)
+			record := filepath.Join(s.root, "uploads", ref.SHA256+".sha256")
 			switch mode {
 			case "rewritten wrong", "rewritten same":
 				// A former coordinator's late write lands behind the record.
@@ -194,15 +195,14 @@ func TestUploadDigestRefusesWhatItDidNotSee(t *testing.T) {
 				if mode == "rewritten wrong" {
 					late = bytes.Repeat([]byte{0xee}, chunk/2)
 				}
-				upload, err := s.getUpload(context.Background(), ref.SHA256)
+				path := filepath.Join(s.root, "uploads", ref.SHA256)
+				f, err := os.OpenFile(path, os.O_WRONLY, 0)
 				if err != nil {
 					t.Fatal(err)
 				}
-				if _, err := upload.WriteChunk(context.Background(), 0, bytes.NewReader(late)); err != nil {
+				_, err = f.WriteAt(late, 0)
+				if err := errors.Join(err, f.Close()); err != nil {
 					t.Fatal(err)
-				}
-				if _, err := os.Lstat(record); !os.IsNotExist(err) {
-					t.Fatal("a rewrite behind the record left it in place:", err)
 				}
 			case "damaged record":
 				b, err := os.ReadFile(record)
@@ -248,7 +248,7 @@ func TestUploadDigestSurvivesHandover(t *testing.T) {
 			size, sent := 4*chunk, 2*chunk
 			if mode == "no record" {
 				// Past what a successor would read to rejoin a record.
-				size, sent = uploadDigestCatchUp+4*chunk, uploadDigestCatchUp+2*chunk
+				size, sent = (16<<20)+4*chunk, (16<<20)+2*chunk
 			}
 			q, s := creationStore(t, 64<<20)
 			data, ref := digestContent(size)
@@ -269,7 +269,7 @@ func TestUploadDigestSurvivesHandover(t *testing.T) {
 				}
 				sent += chunk
 			case "no record":
-				if err := os.Remove(path + uploadDigestSuffix); err != nil {
+				if err := os.Remove(path + ".sha256"); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -317,11 +317,7 @@ func TestUploadDigestSurvivesHandover(t *testing.T) {
 
 func (s *FileStore) mustUploadOffset(t *testing.T, ref FileRef) int64 {
 	t.Helper()
-	upload, err := s.getUpload(context.Background(), ref.SHA256)
-	if err != nil {
-		t.Fatal(err)
-	}
-	info, err := upload.GetInfo(context.Background())
+	info, err := (jobfiles.Store{Dir: s.root}).ReadUpload(t.Context(), ref.SHA256)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -65,7 +65,7 @@ func publishJobResults(ctx context.Context, w Worker, j Job, parent, root string
 	transfer := jobfiles.ResultTransfer{
 		Directory: root, Parent: parent, Exited: true, LegacySpool: legacySpool, FreezeBeforeUpload: j.Spec.OutputDelivery == asyncNAS,
 		Record: jobfiles.ResultRecord{Owner: owner, Queue: w.Client.URL, Workdir: j.Spec.Run.Workdir, Outputs: j.Spec.Outputs},
-		Inputs: jobFileManifest(jobInputFiles(&j)),
+		Inputs: jobFileManifest(jobInputFiles(&j)), Now: w.Client.clock().Now,
 		Reserve: func(ctx context.Context, path string, size int64) (func(), error) {
 			return w.diskBudget.reserve(ctx, path, uint64(size), 0)
 		},
@@ -75,7 +75,7 @@ func publishJobResults(ctx context.Context, w Worker, j Job, parent, root string
 			}
 			return ctx.Err()
 		},
-		Prepare: func(ctx context.Context, files jobfiles.Manifest) error {
+		Prepare: func(ctx context.Context, files, pending jobfiles.Manifest) error {
 			manifest := queueFileManifest(files)
 			if j.Spec.OutputDelivery == asyncNAS {
 				result := Result{Execution: Execution{ID: j.ID, Attempt: j.Attempt}, Machine: j.Machine, Session: j.Session, Success: true, OutputRefs: manifest}
@@ -83,13 +83,19 @@ func publishJobResults(ctx context.Context, w Worker, j Job, parent, root string
 					return err
 				}
 			}
-			if j.Spec.OutputDelivery == asyncNAS || outputPatterns(j.Spec.Outputs) {
-				return w.Client.PreflightFileStore(ctx, manifest)
+			if len(pending) > 0 && (j.Spec.OutputDelivery == asyncNAS || outputPatterns(j.Spec.Outputs)) {
+				return w.Client.PreflightFileStore(ctx, queueFileManifest(pending))
 			}
 			return nil
 		},
 		Upload: func(ctx context.Context, ref jobfiles.Ref, file *os.File) error {
-			return jobFilesTransfer(w.Client).Send(ctx, file, ref, purpose)
+			transfer := jobFilesTransfer(w.Client)
+			transfer.CreateWithBody = true
+			err := transfer.Send(ctx, file, ref, purpose)
+			if err == nil {
+				w.Client.publication.confirm(FileRef(ref))
+			}
+			return err
 		},
 	}
 	files, err := transfer.Publish(ctx)
@@ -137,4 +143,34 @@ func queueFileManifest(files jobfiles.Manifest) FileManifest {
 		out[name] = FileRef(ref)
 	}
 	return out
+}
+
+func (w Worker) publishJobFileExtension(ctx context.Context, j Job, stateDir string) error {
+	if !modelRootLocalFilesystem(stateDir) {
+		return errors.New("result staging requires local worker storage")
+	}
+	root := filepath.Join(attemptPublicationRoot(j, stateDir), "outputs")
+	store := jobfiles.Store{Dir: root}
+	owner := jobfiles.Attempt{ID: j.ID, Attempt: j.Attempt, Machine: j.Machine, Session: j.Session}
+	transfer := jobfiles.ResultTransfer{
+		Directory: root, Parent: stateDir, Exited: true, FreezeBeforeUpload: true, RetainStage: true,
+		Record: jobfiles.ResultRecord{Owner: owner, Queue: w.Client.URL, Workdir: j.Spec.Run.Workdir, Outputs: j.Spec.Outputs},
+		Inputs: jobFileManifest(jobInputFiles(&j)), Now: w.Client.clock().Now,
+		Reserve: func(ctx context.Context, path string, size int64) (func(), error) {
+			return w.diskBudget.reserve(ctx, path, uint64(size), 0)
+		},
+		Fence: func(ctx context.Context, attempt jobfiles.Attempt) error {
+			if attempt != owner {
+				return ErrStale
+			}
+			return ctx.Err()
+		},
+		Prepare: func(_ context.Context, files, pending jobfiles.Manifest) error {
+			j.OutputRefs = queueFileManifest(files)
+			return publishJobFileMirror(j, nil, store, w.JobFileRoot, func() {})
+		},
+		Upload: func(context.Context, jobfiles.Ref, *os.File) error { return nil },
+	}
+	_, err := transfer.Publish(ctx)
+	return err
 }

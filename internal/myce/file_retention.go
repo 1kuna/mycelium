@@ -5,7 +5,9 @@ import (
 	"errors"
 	"log"
 	"maps"
+	"mycelium/internal/jobfiles"
 	"os"
+	"path/filepath"
 	"slices"
 	"time"
 )
@@ -290,14 +292,7 @@ func (q *Queue) jobFileRetention(j *Job) time.Duration {
 
 // Caller holds q.mu. Zero means no deadline: retained until explicit release.
 func (q *Queue) fileExpiryDeadline(j *Job) time.Time {
-	retention := q.jobFileRetention(j)
-	if retention == 0 || !terminal(j.State) || !hasJobFiles(j) || j.FilesExpired || (deliveryPending(j) || checkpointMirrorsPending(j)) || j.Spec.localFirst() && attemptReleasePending(j) {
-		return time.Time{}
-	}
-	if j.FinishedAt == nil {
-		return q.clock.Now()
-	}
-	return j.FinishedAt.Add(retention)
+	return q.jobFileRetentionDeadline(j)
 }
 
 // Runs under q.mu after a committed project-policy change. Re-derives expiry
@@ -717,15 +712,14 @@ func (q *Queue) sharedTurnCurrent(ctx context.Context) bool {
 // its need instead, and collection of already authorized bytes continues until
 // it frees that many.
 func (q *Queue) reclaimPublishedFilesUntil(requestCtx context.Context, need uint64) (freed uint64, _ error) {
-	// One pass at a time, so no pass purges an entry another is restoring.
 	if !q.fileCollection.TryLock() {
 		return 0, nil
 	}
 	defer q.fileCollection.Unlock()
-	requestUnlock1 := requestReadLock(requestCtx, &q.mu)
+	unlock := requestReadLock(requestCtx, &q.mu)
 	store := q.files
 	if store == nil {
-		requestUnlock1()
+		unlock()
 		return 0, nil
 	}
 	refs := q.captureFileReferences(true, nil, nil, false)
@@ -733,210 +727,127 @@ func (q *Queue) reclaimPublishedFilesUntil(requestCtx context.Context, need uint
 	age := q.filePublicationAge(q.clock.Now())
 	claimCutoff := age.now.Add(-q.s.PublicationHorizon)
 	markers, bundles := q.jobUploadMarkers(), maps.Clone(q.s.BundleUploads)
-	requestUnlock1()
+	unlock()
+
+	type candidate struct {
+		ref            jobfiles.Ref
+		trash          string
+		upload, bundle bool
+	}
+	current := jobfiles.Store{Dir: store.root}
+	payloads, err := current.Inventory(requestCtx)
+	if err != nil {
+		return 0, err
+	}
 	leftovers, err := store.trashEntries()
 	if err != nil {
-		log.Printf("file retention deferred: trash inventory unavailable: %v", err)
+		return 0, err
 	}
-
 	orphanCutoff := age.now.Add(-age.retention)
-	type candidate struct {
-		hash           string
-		orphan, bundle bool
-		entry          string // Set for a trash entry left by an earlier move.
-	}
-	var items []candidate
-	for hash, ref := range refs {
-		if ref.collectionEligible() && (FileRef{SHA256: hash}).validate() == nil {
-			items = append(items, candidate{hash: hash})
-		}
-	}
 	orphans := map[string]time.Time{}
-	oldOrphan := func(hash string) bool {
-		published := markers[hash]
-		return age.retention > 0 && !published.IsZero() && !published.After(orphanCutoff) && refs[hash].flags&fileReferenced == 0
+	plan := func(ref jobfiles.Ref, trash string) (candidate, bool) {
+		hash := ref.SHA256
+		c := candidate{ref: ref, trash: trash}
+		if age.retention > 0 && refs[hash].flags&fileReferenced == 0 {
+			if mark := markers[hash]; !mark.IsZero() && !mark.After(orphanCutoff) {
+				c.upload = true
+				orphans[hash] = mark
+			} else if at, ok := bundles[hash]; ok && !at.After(orphanCutoff) {
+				c.bundle = true
+			}
+		}
+		return c, c.upload || c.bundle || trash != "" || refs[hash].collectionEligible()
 	}
-	oldBundle := func(hash string) bool {
-		published, ok := bundles[hash]
-		return ok && age.retention > 0 && !published.After(orphanCutoff) && refs[hash].flags&fileReferenced == 0
-	}
-	for hash := range markers {
-		if oldOrphan(hash) {
-			orphans[hash] = markers[hash]
-			items = append(items, candidate{hash: hash, orphan: true})
+	items := []candidate{}
+	for hash, payload := range payloads {
+		if !payload.Uploading {
+			if entry, ok := plan(jobfiles.Ref{SHA256: hash, SizeBytes: int64(payload.Size)}, ""); ok {
+				items = append(items, entry)
+			}
 		}
 	}
-	for hash := range bundles {
-		if oldBundle(hash) {
-			items = append(items, candidate{hash: hash, bundle: true})
+	for path, hash := range leftovers {
+		st, err := os.Lstat(path)
+		if err == nil && st.Mode().IsRegular() {
+			entry, _ := plan(jobfiles.Ref{SHA256: hash, SizeBytes: st.Size()}, filepath.Base(path))
+			items = append(items, entry)
 		}
 	}
-	// A leftover follows the rule its digest would have as a live blob. One
-	// that no rule collects is restored.
-	for entry, hash := range leftovers {
-		c := candidate{hash: hash, entry: entry, orphan: oldOrphan(hash)}
-		if c.orphan {
-			orphans[hash] = markers[hash]
-		}
-		c.bundle = !c.orphan && oldBundle(hash)
-		items = append(items, c)
-	}
-	batch := fileCollectionBatch(len(refs) + len(markers) + len(bundles) + len(leftovers))
 	gone := map[string]bool{}
 	deferred, yielded := false, false
 	var reclaimedBlobs uint64
-	type decision struct {
-		remove, marked, expired bool
+	busy := errors.New("file publication is in progress")
+	collector := jobfiles.LocalCollection{
+		Store:   current,
+		Local:   func(path string) (bool, error) { return modelRootLocalFilesystem(path), nil },
+		Reserve: func(context.Context, uint64) (func(), error) { return func() {}, nil },
+		Retired: func(ref jobfiles.Ref) { gone[ref.SHA256] = true; reclaimedBlobs++ },
 	}
-	// Caller holds q.mu. Every queue transaction and catalog change advances the
-	// revision. Reuse the reference snapshot only while it describes custody.
-	decide := func(batch []candidate, decisions []decision) {
-		if revision != q.fileReferenceRevision {
-			refs = q.captureFileReferences(true, nil, nil, false)
-			revision = q.fileReferenceRevision
-			age = q.filePublicationAge(q.clock.Now())
-		}
-		for i, c := range batch {
-			ref := refs[c.hash]
-			expired, referenced := ref.flags&fileExpired != 0, ref.flags&fileReferenced != 0
-			remove := q.files == store && ref.collectionEligible()
-			if c.orphan {
-				published, marked := q.jobUploadMarker(c.hash)
-				remove = q.files == store && marked && published.Equal(orphans[c.hash]) && !referenced
-			}
-			if c.bundle {
-				published, marked := q.s.BundleUploads[c.hash]
-				remove = q.files == store && marked && published.Equal(bundles[c.hash]) && !referenced
-			}
-			bundleTime, trackedBundle := q.s.BundleUploads[c.hash]
-			// An expired/released job owns reclamation of its bundle bytes.
-			// Other custody still wins above; refreshed publication keeps its
-			// ordinary grace below. Only unclaimed bundles need the orphan window.
-			remove = remove && (!trackedBundle || expired || !bundleTime.After(orphanCutoff))
-			decisions[i] = decision{remove: remove, marked: c.orphan || trackedBundle, expired: expired}
-		}
-	}
-	// Reports false when the batch could not be verified. Its moved entries
-	// then wait in trash for a later pass, and readers restore them on demand.
-	reclaimBatch := func(batch []candidate) bool {
-		// A busy fence means a publication is between verification and commit.
-		// Defer before moving anything; Tick retries later.
-		if !q.fileLifecycle.TryLock() {
-			return false
-		}
-		q.fileLifecycle.Unlock()
-		decisions := make([]decision, len(batch))
-		requestUnlock2 := requestReadLock(requestCtx, &q.mu)
-		decide(batch, decisions)
-		requestUnlock2()
-		entries := make([]string, len(batch))
-		var moving uint64
-		for i, c := range batch {
-			if c.entry != "" {
-				entries[i] = c.entry
-				continue
-			}
-			if need > 0 && freed+moving >= need {
-				break
-			}
-			if !decisions[i].remove || gone[c.hash] {
-				continue
-			}
-			st, err := os.Lstat(store.blob(FileRef{SHA256: c.hash}))
-			if err == nil && age.payloadEligible(st, decisions[i].marked, decisions[i].expired) {
-				entries[i], err = store.trashBlob(c.hash)
-				if err == nil {
-					moving = addDiskBytes(moving, uint64(st.Size()))
-				} else {
-					entries[i] = ""
-				}
-			}
-			if errors.Is(err, os.ErrNotExist) {
-				gone[c.hash] = true
-				err = nil
-			}
-			if err != nil {
-				log.Printf("file retention deferred hash=%s error=%q; retrying next tick", c.hash, err)
-			}
-		}
-		// A publication that verified bytes before a move holds the fence until
-		// its reference commits. A free fence afterwards therefore means the
-		// state read below includes every such reference. A later publication
-		// finds the blob missing and restores it from trash or uploads it again.
-		verified := q.fileLifecycle.TryLock()
-		if verified {
-			q.fileLifecycle.Unlock()
-			verified = q.sharedTurnCurrent(requestCtx)
-		}
-		if !verified {
-			return false
-		}
-		// Rename keeps the mtime, so a HEAD refresh before the move is visible here.
-		stats := make([]os.FileInfo, len(batch))
-		for i := range batch {
-			if entries[i] != "" {
-				stats[i], _ = os.Lstat(entries[i])
-			}
-		}
-		requestUnlock3 := requestReadLock(requestCtx, &q.mu)
-		decide(batch, decisions)
-		requestUnlock3()
-		for i, c := range batch {
-			st := stats[i]
-			if st == nil {
-				continue
-			}
-			if decisions[i].remove && age.payloadEligible(st, decisions[i].marked, decisions[i].expired) {
-				err := os.Remove(entries[i])
-				if err == nil {
-					gone[c.hash] = true
-					reclaimedBlobs++
-					freed = addDiskBytes(freed, uint64(st.Size()))
-				} else if !errors.Is(err, os.ErrNotExist) {
-					log.Printf("file retention deferred hash=%s error=%q; retrying next tick", c.hash, err)
-				}
-				continue
-			}
-			// Still in custody: copy the bytes back unless a blob exists, then
-			// drop this unique name.
-			err := store.restoreFrom(c.hash, entries[i])
-			if err == nil {
-				err = os.Remove(entries[i])
-			}
-			if err != nil && !errors.Is(err, os.ErrNotExist) {
-				log.Printf("file restore deferred hash=%s error=%q; retrying next tick", c.hash, err)
-			}
-		}
-		return true
-	}
-	for start := 0; start < len(items); start += batch {
+	batch := fileCollectionBatch(len(refs) + len(markers) + len(bundles) + len(leftovers))
+	for i, entry := range items {
 		if requestCtx.Err() != nil || need > 0 && freed >= need {
 			break
 		}
-		if start > 0 && need == 0 && q.fileReclaimUnderPressure() {
+		if i >= batch && i%batch == 0 && need == 0 && q.fileReclaimUnderPressure() {
 			yielded = true
 			break
 		}
-		if !reclaimBatch(items[start:min(start+batch, len(items))]) {
+		collector.Claim = func(ctx context.Context, ref jobfiles.Ref) (func(context.Context, os.FileInfo) (bool, error), func(), error) {
+			if !q.fileLifecycle.TryLock() {
+				return nil, nil, busy
+			}
+			q.fileLifecycle.Unlock()
+			return func(ctx context.Context, st os.FileInfo) (bool, error) {
+				if !q.fileLifecycle.TryLock() {
+					return false, busy
+				}
+				q.fileLifecycle.Unlock()
+				if !q.sharedTurnCurrent(ctx) {
+					return false, busy
+				}
+				unlock := requestReadLock(ctx, &q.mu)
+				defer unlock()
+				if revision != q.fileReferenceRevision {
+					refs = q.captureFileReferences(true, nil, nil, false)
+					revision = q.fileReferenceRevision
+					age = q.filePublicationAge(q.clock.Now())
+				}
+				hash := ref.SHA256
+				r := refs[hash]
+				removed := r.collectionEligible()
+				if entry.upload {
+					at, marked := q.jobUploadMarker(hash)
+					removed = marked && at.Equal(orphans[hash]) && r.flags&fileReferenced == 0
+				} else if entry.bundle {
+					at, marked := q.s.BundleUploads[hash]
+					removed = marked && at.Equal(bundles[hash]) && r.flags&fileReferenced == 0
+				}
+				bundleTime, tracked := q.s.BundleUploads[hash]
+				expired := r.flags&fileExpired != 0
+				return q.files == store && removed && (!tracked || expired || !bundleTime.After(orphanCutoff)) &&
+					age.payloadEligible(st, entry.upload || tracked, expired), nil
+			}, nil, nil
+		}
+		var released uint64
+		if entry.trash == "" {
+			released, err = collector.Retire(requestCtx, entry.ref)
+		} else {
+			released, err = collector.Finish(requestCtx, jobfiles.TrashEntry{Name: entry.trash, Ref: entry.ref})
+		}
+		if errors.Is(err, busy) {
 			deferred = true
 			break
 		}
-	}
-	left := map[string]bool{}
-	for _, c := range items {
-		if !gone[c.hash] {
-			left[c.hash] = true
+		if err != nil {
+			log.Printf("file retention deferred: %v", err)
+			continue
 		}
+		freed = addDiskBytes(freed, released)
 	}
-	remaining := len(left)
-	store.noteCollection(q.clock.Now(), reclaimedBlobs, freed, deferred, yielded, remaining)
-	requestUnlock3 := requestLock(requestCtx, &q.mu)
-	warn := deferred && !q.fileCollectionDeferred
+	store.noteCollection(q.clock.Now(), reclaimedBlobs, freed, deferred, yielded, len(items)-len(gone))
+	unlock = requestLock(requestCtx, &q.mu)
 	q.fileCollectionDeferred = deferred
-	requestUnlock3()
-	if warn {
-		log.Printf("file retention deferred: publication or reference verification in progress; retrying next tick")
-	}
+	unlock()
 	if len(gone) == 0 {
 		return 0, nil
 	}

@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"mycelium/internal/filestore"
+	"mycelium/internal/jobfiles"
 )
 
 // A verified local copy is the normal resume source. Releases that discarded
@@ -14,7 +15,7 @@ import (
 func serveAcceptedCheckpoint(w http.ResponseWriter, r *http.Request, store *FileStore, root, mirror, destination string, ref FileRef) {
 	if store != nil {
 		if mirror == "" {
-			store.serveBlob(w, r, false)
+			serveStoredJobFileBlob(w, r, store, jobfiles.Store{Dir: store.root}, ref.SHA256, false)
 			return
 		}
 		store.restoreMissing(ref.SHA256)

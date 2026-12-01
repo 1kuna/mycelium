@@ -297,34 +297,7 @@ func (w Worker) publishFileGenerationWithStopReceipt(ctx context.Context, j Job,
 }
 
 func (w Worker) sendFileGeneration(ctx context.Context, j Job, save FileCheckpoint, migration bool) error {
-	p := checkpointPublication{Result: Result{Machine: w.Machine.ID, Session: j.Session, Execution: Execution{ID: j.ID, Attempt: j.Attempt}}, Checkpoint: save, Migration: migration}
-	probe := func() (state string, err error) {
-		err = w.Client.Call(ctx, "POST", "/api/files/checkpoint/status", p, &state)
-		return state, err
-	}
-	state, err := probe()
-	if err != nil {
-		return err
-	}
-	if state == generationUpload {
-		if err = w.uploadFileGeneration(withFileStoreAttempt(ctx, j), attemptCheckpoint(j), save); err != nil {
-			return err
-		}
-		if err = w.Client.Call(ctx, "POST", "/api/files/checkpoint", p, nil); err != nil {
-			return err
-		}
-		state, err = probe()
-		if err != nil {
-			return err
-		}
-	}
-	if state == generationPending {
-		return errCheckpointMirrorPending
-	}
-	if state != generationAccepted {
-		return errors.New("file generation acceptance is unconfirmed")
-	}
-	return nil
+	return sendJobFileCheckpoint(ctx, w, j, save, migration)
 }
 
 func (w Worker) uploadFileGeneration(ctx context.Context, path string, save FileCheckpoint) error {

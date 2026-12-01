@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"maps"
+	"mycelium/internal/jobfiles"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -152,12 +153,8 @@ func (s *FileStore) storedPayloadAt(ctx context.Context, dir, hash string, st os
 	} else if err != nil {
 		return p, err
 	}
-	upload, err := s.getUpload(ctx, hash)
+	info, err := (jobfiles.Store{Dir: s.root}).ReadUpload(ctx, hash)
 	if err == nil {
-		info, err := upload.GetInfo(ctx)
-		if err != nil {
-			return p, err
-		}
 		if info.Size < st.Size() {
 			return p, errors.New("invalid upload length")
 		}
@@ -660,15 +657,11 @@ func (q *Queue) reclaimInterruptedUpload(ctx context.Context, store *FileStore, 
 		}
 	}
 	if !marked {
-		upload, err := store.getUpload(ctx, hash)
+		info, err := (jobfiles.Store{Dir: store.root}).ReadUpload(ctx, hash)
 		if errors.Is(err, tus.ErrNotFound) {
 			delete(store.legacyUnclaimedUploads, hash)
 			return nil
 		}
-		if err != nil {
-			return err
-		}
-		info, err := upload.GetInfo(ctx)
 		if err != nil {
 			return err
 		}
@@ -693,7 +686,7 @@ func (q *Queue) reclaimInterruptedUpload(ctx context.Context, store *FileStore, 
 	}
 	// Remove metadata first so leftover data cannot be resumed or refreshed.
 	defer store.changed(hash)
-	for _, suffix := range []string{".info", "", uploadDigestSuffix} {
+	for _, suffix := range []string{".info", "", ".sha256"} {
 		if err := os.Remove(path + suffix); err != nil && !os.IsNotExist(err) {
 			return err
 		}

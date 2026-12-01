@@ -31,11 +31,13 @@ type Uploads struct {
 	Locks tus.Locker
 	Now   func() time.Time
 
-	Authorize func(context.Context, Ref, bool) (context.Context, error)
-	Admit     func(context.Context, Ref) (finish func(created bool), err error)
-	Record    func(context.Context, Ref, string, bool) error
-	Commit    func(context.Context, Ref, string) (http.Header, error)
-	Error     func(http.ResponseWriter, error)
+	Authorize     func(context.Context, Ref, bool) (context.Context, error)
+	Admit         func(context.Context, Ref) (finish func(created bool), err error)
+	Record        func(context.Context, Ref, string, bool) error
+	Commit        func(context.Context, Ref, string) (http.Header, error)
+	Error         func(http.ResponseWriter, error)
+	ReadProgress  func(context.Context)
+	SyncDirectory func(string) error
 }
 
 func (u Uploads) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -52,6 +54,14 @@ func (u Uploads) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	id := strings.TrimPrefix(r.URL.Path, uploadPath)
+	if id != "" && (Ref{SHA256: id}).Validate() != nil {
+		invalidUpload(w)
+		return
+	}
+	if r.Context().Err() != nil {
+		interruptedUpload(w)
+		return
+	}
 	var info tus.FileInfo
 	var err error
 	switch {
@@ -63,10 +73,6 @@ func (u Uploads) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		id = info.ID
 	case id != "" && (r.Method == http.MethodHead || r.Method == http.MethodPatch):
-		if (Ref{SHA256: id}).Validate() != nil {
-			invalidUpload(w)
-			return
-		}
 	default:
 		writeFailure(w, http.StatusMethodNotAllowed, "file_upload_method_unsupported", "upload method is not supported")
 		return
@@ -74,6 +80,9 @@ func (u Uploads) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
+	if u.ReadProgress != nil {
+		ctx = context.WithValue(ctx, verificationReadKey{}, u.ReadProgress)
+	}
 	if r.Method != http.MethodHead {
 		lock, err := u.Locks.NewLock(id)
 		if err != nil {
@@ -86,7 +95,7 @@ func (u Uploads) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		defer lock.Unlock()
 	}
-	root, err := os.OpenRoot(u.Store.root)
+	root, err := os.OpenRoot(u.Store.Dir)
 	if err != nil {
 		unavailableUpload(w)
 		return
@@ -102,7 +111,7 @@ func (u Uploads) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if errors.Is(err, os.ErrNotExist) {
 			writeFailure(w, http.StatusNotFound, "file_upload_not_found", "upload session not found; check the verified blob before resuming")
 		} else {
-			unavailableUpload(w)
+			storageFailure(w, http.StatusInternalServerError)
 		}
 		return
 	}
@@ -112,6 +121,8 @@ func (u Uploads) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.Method == http.MethodHead {
+		now := u.Now()
+		_ = root.Chtimes(dataPath(info.ID)+".info", now, now)
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("Upload-Offset", strconv.FormatInt(info.Offset, 10))
 		w.Header().Set("Upload-Length", strconv.FormatInt(info.Size, 10))
@@ -203,18 +214,22 @@ func (u Uploads) create(w http.ResponseWriter, r *http.Request, root *os.Root, i
 			return
 		}
 		ctx, err = u.Authorize(ctx, ref, true)
-		if err == nil {
+		if err != nil {
+			u.Error(w, err)
+			return
+		}
+		{
 			path := dataPath(info.ID)
 			if blobErr == nil {
 				path = filepath.Join("blobs", info.ID)
 			}
-			err = errors.Join(touch(root, path, u.Now()), syncDir(root, filepath.Dir(path)))
+			err = errors.Join(touch(root, path, u.Now()), u.sync(root, filepath.Dir(path)))
 		}
 		if err == nil {
 			err = u.Record(ctx, ref, purpose, false)
 		}
 		if err != nil {
-			u.Error(w, err)
+			unavailableUpload(w)
 			return
 		}
 		// With no acknowledged body offset, even a one-request worker
@@ -234,11 +249,12 @@ func (u Uploads) create(w http.ResponseWriter, r *http.Request, root *os.Root, i
 	created := false
 	defer func() { finish(created) }()
 	ctx, err = u.Authorize(ctx, ref, true)
-	if err == nil {
-		err = u.Record(ctx, ref, purpose, true)
-	}
 	if err != nil {
 		u.Error(w, err)
+		return
+	}
+	if err := u.Record(ctx, ref, purpose, true); err != nil {
+		u.Error(w, callbackFailure{err, false})
 		return
 	}
 	if err := createUpload(root, info); err != nil {
@@ -250,6 +266,11 @@ func (u Uploads) create(w http.ResponseWriter, r *http.Request, root *os.Root, i
 		return
 	}
 	created = true
+	now := u.Now()
+	if err := errors.Join(root.Chtimes(dataPath(info.ID), now, now), root.Chtimes(dataPath(info.ID)+".info", now, now)); err != nil {
+		unavailableUpload(w)
+		return
+	}
 	if info.Size == 0 || r.Header.Get("Content-Type") == tusContent {
 		u.write(w, r.WithContext(ctx), root, info, http.StatusCreated)
 		return
@@ -285,7 +306,7 @@ func (u Uploads) write(w http.ResponseWriter, r *http.Request, root *os.Root, in
 	}
 	ctx := r.Context()
 	finish := func(work func() error) error { return uploadFinalization(w, r, work) }
-	end, err := appendUpload(ctx, root, info, r.Body, finish)
+	end, err := appendUpload(ctx, root, info, r.Body, u.Now(), finish)
 	if err != nil {
 		switch {
 		case errors.Is(err, errExcessUpload):
@@ -307,13 +328,16 @@ func (u Uploads) write(w http.ResponseWriter, r *http.Request, root *os.Root, in
 		var headers http.Header
 		var commitErr error
 		err := finish(func() error {
-			if err := publishUpload(ctx, root, ref, u.Now()); err != nil {
+			if err := publishUpload(ctx, root, ref, u.Now(), u.sync); err != nil {
 				return err
 			}
 			authorized, authErr := u.Authorize(ctx, ref, true)
 			commitErr = authErr
 			if commitErr == nil {
 				headers, commitErr = u.Commit(authorized, ref, info.MetaData["purpose"])
+				if commitErr != nil {
+					commitErr = callbackFailure{commitErr, true}
+				}
 			}
 			if commitErr != nil {
 				return commitErr
@@ -322,7 +346,7 @@ func (u Uploads) write(w http.ResponseWriter, r *http.Request, root *os.Root, in
 		})
 		if err != nil {
 			if commitErr == nil {
-				unavailableUpload(w)
+				storageFailure(w, http.StatusInternalServerError)
 			} else {
 				u.Error(w, commitErr)
 			}
@@ -367,8 +391,34 @@ func invalidUpload(w http.ResponseWriter) {
 	writeFailure(w, http.StatusBadRequest, "file_upload_invalid", "invalid upload request")
 }
 
-func unavailableUpload(w http.ResponseWriter) {
-	writeFailure(w, http.StatusServiceUnavailable, "file_upload_unavailable", "upload storage unavailable")
+func unavailableUpload(w http.ResponseWriter) { storageFailure(w, http.StatusServiceUnavailable) }
+
+func storageFailure(w http.ResponseWriter, status int) {
+	writeFailure(w, status, "file_upload_unavailable", "upload storage unavailable")
+}
+
+func interruptedUpload(w http.ResponseWriter) {
+	writeFailure(w, http.StatusRequestTimeout, "file_upload_interrupted", "upload request interrupted")
+}
+
+func (u Uploads) sync(root *os.Root, dir string) error {
+	if u.SyncDirectory != nil {
+		return u.SyncDirectory(filepath.Join(u.Store.Dir, dir))
+	}
+	return syncDir(root, dir)
+}
+
+type callbackFailure struct {
+	cause error
+	final bool
+}
+
+func (f callbackFailure) Error() string { return f.cause.Error() }
+func (f callbackFailure) Unwrap() error { return f.cause }
+func UploadCallbackFailure(err error) (final, callback bool) {
+	var failure callbackFailure
+	callback = errors.As(err, &failure)
+	return failure.final, callback
 }
 
 func tooLarge(w http.ResponseWriter) {
@@ -380,4 +430,25 @@ func writeFailure(w http.ResponseWriter, status int, code, message string) {
 	w.Header().Set("X-Myce-Error-Code", code)
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(map[string]string{"code": code, "error": message})
+}
+
+// ReadUpload observes an existing resumable upload without opening its payload
+// for a writer. Size and offset keep the predecessor's TUS representation.
+func (s Store) ReadUpload(ctx context.Context, hash string) (tus.FileInfo, error) {
+	if err := ctx.Err(); err != nil {
+		return tus.FileInfo{}, err
+	}
+	if err := (Ref{SHA256: hash}).Validate(); err != nil {
+		return tus.FileInfo{}, err
+	}
+	root, err := os.OpenRoot(s.Dir)
+	if err != nil {
+		return tus.FileInfo{}, err
+	}
+	defer root.Close()
+	info, err := readUploadInfo(root, hash)
+	if errors.Is(err, os.ErrNotExist) {
+		return info, tus.ErrNotFound
+	}
+	return info, err
 }

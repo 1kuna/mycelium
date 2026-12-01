@@ -51,7 +51,7 @@ func TestScenarioJobFilesWorkerResult(t *testing.T) {
 		},
 		Reserve: func(context.Context, string, int64) (func(), error) { return func() {}, nil },
 		Fence:   func(ctx context.Context, _ jobfiles.Attempt) error { return q.checkFileStoreAttempt(ctx) },
-		Prepare: func(ctx context.Context, files jobfiles.Manifest) error {
+		Prepare: func(ctx context.Context, files, pending jobfiles.Manifest) error {
 			receipt.OutputRefs = make(FileManifest, len(files))
 			for name, ref := range files {
 				receipt.OutputRefs[name] = FileRef(ref)
