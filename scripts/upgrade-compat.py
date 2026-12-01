@@ -3,11 +3,13 @@
 import argparse
 import contextlib
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
 import shutil
 import signal
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -456,6 +458,13 @@ def running_checkpoint_upgrade(candidate, previous, scratch, tools):
             (save.parent / "proceed").touch()
             finished = wait_job(request, lambda job: job["state"] == "succeeded" and job.get("release_confirmed"))
             assert finished["attempt"] == before["attempt"] and json.loads(save.read_bytes())["value"] == 8
+            # Worker shutdown can interrupt a check-in during the body upload.
+            with contextlib.closing(http.client.HTTPConnection(address, timeout=5)) as connection:
+                connection.request("POST", "/api/workers/checkin", b"{",
+                                   {"Content-Length": "2", "Authorization": "Bearer upgrade-fixture"})
+                connection.sock.shutdown(socket.SHUT_WR)
+                with connection.getresponse() as response:
+                    assert response.status == 400, "fixture accepted an interrupted check-in"
     print("upgrade-compat: PASS previous legacy writer continued on the exact attempt across queue replacement", flush=True)
 
 
