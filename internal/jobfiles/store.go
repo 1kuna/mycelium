@@ -82,6 +82,10 @@ func writeRecord(root *os.Root, path string, data []byte) error {
 }
 
 func replaceRecord(root *os.Root, path string, data []byte, durable bool) error {
+	return replaceRecordMode(root, path, data, durable, 0600)
+}
+
+func replaceRecordMode(root *os.Root, path string, data []byte, durable bool, mode os.FileMode) error {
 	stage := filepath.Join(filepath.Dir(path), ".record-"+rand.Text()+".tmp")
 	f, err := root.OpenFile(stage, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 	if err != nil {
@@ -89,6 +93,9 @@ func replaceRecord(root *os.Root, path string, data []byte, durable bool) error 
 	}
 	defer root.Remove(stage)
 	_, err = f.Write(data)
+	if err == nil && mode != 0600 {
+		err = f.Chmod(mode)
+	}
 	if err == nil && durable {
 		err = f.Sync()
 	}

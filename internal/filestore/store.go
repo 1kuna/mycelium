@@ -106,11 +106,25 @@ type cancelReader struct {
 	src io.Reader
 }
 
+type copyProgressKey struct{}
+
+// WithCopyProgress reports successful reads to the owner of a long copy or
+// verification. Its existing context still controls cancellation.
+func WithCopyProgress(ctx context.Context, progress func()) context.Context {
+	return context.WithValue(ctx, copyProgressKey{}, progress)
+}
+
 func (r cancelReader) Read(p []byte) (int, error) {
 	if err := r.ctx.Err(); err != nil {
 		return 0, err
 	}
-	return r.src.Read(p)
+	n, err := r.src.Read(p)
+	if n > 0 {
+		if progress, ok := r.ctx.Value(copyProgressKey{}).(func()); ok {
+			progress()
+		}
+	}
+	return n, err
 }
 
 // Store keeps blobs directly in Dir. The owner controls directory lifetime,

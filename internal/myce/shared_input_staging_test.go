@@ -250,13 +250,13 @@ func TestWorkerStagingCancellationAndPreemption(t *testing.T) {
 					t.Fatal("production could not reclaim reservation", next)
 				}
 			}
-			for _, key := range []string{input.key() + ".use", input.key() + ".build", "admission"} {
-				lock, err := cache.cache.tryLock(key)
-				if err != nil || lock == nil {
-					t.Fatalf("cancel retained %s lock: %v", key, err)
-				}
-				unlockEnvironment(lock)
+			// The detached writer can keep identity custody until its syscall
+			// returns, but admission must remain available to other attempts.
+			lock, err := cache.cache.tryLock("admission")
+			if err != nil || lock == nil {
+				t.Fatalf("cancel retained admission: %v", err)
 			}
+			unlockEnvironment(lock)
 			// Another attempt must not start duplicate source I/O while the old
 			// syscall is detached. Its own reservation remains cancellable.
 			if _, done, err := cache.Acquire(context.Background(), input, nas); !errors.Is(err, errCheckpointIOPending) {

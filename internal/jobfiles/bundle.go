@@ -26,14 +26,18 @@ type Bundle struct {
 	Archive       string
 	UnpackedBytes int64
 	Recovery      json.RawMessage
+	LoadManifest  func(context.Context) (Manifest, error) // Source manifest, loaded on a cold build only.
 }
 
 type BundleCache struct {
 	Cache
 	Fetch        func(context.Context, string, Ref, string) error
 	Admit        func(context.Context, Bundle, string) (release func(), err error)
+	BeforeBuild  func(context.Context) error
 	BeforeCommit func(context.Context) error
 	DiscardTree  func(context.Context, string) error // Worker-local, mount-fenced removal.
+	OnReady      func(warm bool, files Manifest)
+	CheckChanged func() error // Called before replacing a verification witness.
 }
 
 type bundleRecord struct {
@@ -73,8 +77,24 @@ func (c BundleCache) prepareBundle(ctx context.Context, bundle Bundle) (string, 
 	}
 	defer root.Close()
 	if _, err := root.Lstat(bundle.Key); err == nil {
-		return c.readyBundle(ctx, root, bundle.Key, bundle)
+		dir, files, err := c.readyBundle(ctx, root, bundle.Key, bundle)
+		if err == nil && len(bundle.Recovery) != 0 {
+			err = writeRecord(root, filepath.Join(bundle.Key, "recovery.json"), bundle.Recovery)
+		}
+		if err == nil && c.OnReady != nil {
+			c.OnReady(true, files)
+		}
+		return dir, err
 	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", err
+	}
+	// Older workers used a disposable directory named after the bundle.
+	// Its build lock is the one already held above.
+	if _, err := root.Lstat(bundle.Key + ".partial"); err == nil && c.DiscardTree != nil {
+		if err := c.DiscardTree(ctx, filepath.Join(c.Dir, bundle.Key+".partial")); err != nil {
+			return "", err
+		}
+	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return "", err
 	}
 	stageJSON, _ := json.Marshal("input-stage:" + bundle.Key)
@@ -88,23 +108,64 @@ func (c BundleCache) prepareBundle(ctx context.Context, bundle Bundle) (string, 
 	if err := makeDirectories(root, stage); err != nil {
 		return "", err
 	}
-	var release func()
-	if err := c.withMetadata(ctx, "admission", func() error {
-		var err error
-		release, err = c.Admit(ctx, bundle, filepath.Join(c.Dir, stage))
-		return err
-	}); err != nil {
+	if err := writeRecord(root, filepath.Join(stage, "resume"), []byte(bundle.Key)); err != nil {
 		return "", err
 	}
-	defer release()
-	if _, err := root.Lstat(filepath.Join(stage, "ready.json")); errors.Is(err, os.ErrNotExist) {
+	if len(bundle.Recovery) != 0 {
+		if err := writeRecord(root, filepath.Join(stage, "recovery.json"), bundle.Recovery); err != nil {
+			return "", err
+		}
+	}
+	ready := filepath.Join(stage, "ready.json")
+	_, err = readBundleRecord(ctx, root, ready)
+	var malformed *json.SyntaxError
+	if errors.As(err, &malformed) {
+		if err := remove(root, ready); err != nil {
+			return "", err
+		}
+		err = os.ErrNotExist
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		if bundle.LoadManifest != nil {
+			bundle.Files, err = bundle.LoadManifest(ctx)
+			if err != nil {
+				return "", err
+			}
+		}
+		if bundle.Archive != "" {
+			// A discarded extraction must never count toward the reservation.
+			dir := filepath.Join(stage, "data")
+			if _, err := root.Lstat(dir); err == nil {
+				if err := c.DiscardTree(ctx, filepath.Join(c.Dir, dir)); err != nil {
+					return "", err
+				}
+			} else if !errors.Is(err, os.ErrNotExist) {
+				return "", err
+			}
+		}
+		if c.Admit != nil {
+			release, err := c.Admit(ctx, bundle, filepath.Join(c.Dir, stage))
+			if err != nil {
+				return "", err
+			}
+			defer release()
+		}
+		if c.BeforeBuild != nil {
+			if err := c.BeforeBuild(ctx); err != nil {
+				return "", err
+			}
+		}
 		if err := c.buildBundle(ctx, root, stage, bundle); err != nil {
+			if errors.Is(err, filestore.ErrIntegrity) && c.DiscardTree != nil {
+				err = errors.Join(err, c.DiscardTree(context.WithoutCancel(ctx), filepath.Join(c.Dir, stage)))
+			}
 			return "", err
 		}
 	} else if err != nil {
 		return "", err
 	}
-	if _, err := c.readyBundle(ctx, root, stage, bundle); err != nil {
+	_, files, err := c.readyBundle(ctx, root, stage, bundle)
+	if err != nil {
 		return "", err
 	}
 	if bundle.Archive != "" {
@@ -112,14 +173,24 @@ func (c BundleCache) prepareBundle(ctx context.Context, bundle Bundle) (string, 
 			return "", err
 		}
 	}
-	if err := c.BeforeCommit(ctx); err != nil {
-		return "", err
+	if c.BeforeCommit != nil {
+		if err := c.BeforeCommit(ctx); err != nil {
+			return "", err
+		}
 	}
-	if err := c.withMetadata(ctx, "admission", func() error { return root.Rename(stage, bundle.Key) }); err != nil {
+	if err := c.withMetadata(ctx, "admission", func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return root.Rename(stage, bundle.Key)
+	}); err != nil {
 		return "", err
 	}
 	if err := syncDir(root, "."); err != nil {
 		return "", err
+	}
+	if c.OnReady != nil {
+		c.OnReady(false, files)
 	}
 	return filepath.Join(c.Dir, bundle.Key, "data"), nil
 }
@@ -154,32 +225,30 @@ func (c BundleCache) buildBundle(ctx context.Context, root *os.Root, stage strin
 		if err := verifyAt(ctx, root, archive, bundle.Source); err != nil {
 			return err
 		}
-		// Extraction has no resumable boundary. Its unpublished local tree is
-		// rebuildable from the verified archive, which remains in this stage.
-		if _, err := root.Lstat(dir); err == nil {
-			if err := c.DiscardTree(ctx, filepath.Join(c.Dir, dir)); err != nil {
-				return err
-			}
-		} else if !errors.Is(err, os.ErrNotExist) {
-			return err
-		}
 		var err error
 		files, err = extractBundle(ctx, root, archive, dir, bundle.Archive, bundle.UnpackedBytes)
 		if err != nil {
 			return err
 		}
 	}
+	if err := freezeBundle(root, dir); err != nil {
+		return err
+	}
+	signature, err := bundleSignature(filepath.Join(c.Dir, dir))
+	if err != nil {
+		return err
+	}
 	if err := verifyBundle(ctx, root, dir, files); err != nil {
 		return err
 	}
-	if err := freezeBundle(root, dir); err != nil {
+	if err := writeRecord(root, filepath.Join(stage, "verified.json"), []byte(signature)); err != nil {
 		return err
 	}
 	data, err := json.Marshal(bundleRecord{Files: files, Recovery: bundle.Recovery})
 	if err != nil {
 		return err
 	}
-	return writeRecord(root, filepath.Join(stage, "ready.json"), data)
+	return replaceRecordMode(root, filepath.Join(stage, "ready.json"), data, true, 0400)
 }
 
 func (c BundleCache) fetchBundleFile(ctx context.Context, root *os.Root, name, target string, ref Ref) error {
@@ -189,41 +258,55 @@ func (c BundleCache) fetchBundleFile(ctx context.Context, root *os.Root, name, t
 	return c.Fetch(ctx, name, ref, filepath.Join(c.Dir, target))
 }
 
-func (c BundleCache) readyBundle(ctx context.Context, root *os.Root, dir string, bundle Bundle) (string, error) {
-	record, err := filestore.OpenRegular(root, filepath.Join(dir, "ready.json"))
+func readBundleRecord(ctx context.Context, root *os.Root, name string) (bundleRecord, error) {
+	var ready bundleRecord
+	record, err := filestore.OpenRegular(root, name)
 	if err != nil {
-		return "", err
+		return ready, err
 	}
 	data, err := io.ReadAll(contextReader{ctx, record})
 	if err := errors.Join(err, record.Close()); err != nil {
-		return "", err
+		return ready, err
 	}
-	var ready bundleRecord
-	if err := json.Unmarshal(data, &ready); err != nil || ready.Files == nil ||
+	err = json.Unmarshal(data, &ready)
+	return ready, err
+}
+
+func (c BundleCache) readyBundle(ctx context.Context, root *os.Root, dir string, bundle Bundle) (string, Manifest, error) {
+	ready, err := readBundleRecord(ctx, root, filepath.Join(dir, "ready.json"))
+	if err != nil {
+		return "", nil, err
+	}
+	if ready.Files == nil ||
 		len(bundle.Files) > 0 && !maps.Equal(bundle.Files, ready.Files) ||
-		len(bundle.Files) == 0 && bundle.Archive == "" && !maps.Equal(ready.Files, Manifest{".": bundle.Source}) {
-		return "", filestore.ErrIntegrity
+		len(bundle.Files) == 0 && bundle.Archive == "" && bundle.LoadManifest == nil && !maps.Equal(ready.Files, Manifest{".": bundle.Source}) {
+		return "", nil, filestore.ErrIntegrity
 	}
 	payload := filepath.Join(dir, "data")
 	signature, err := bundleSignature(filepath.Join(c.Dir, payload))
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	name := filepath.Join(dir, "verified.json")
 	witness, err := openMirrorRecord(root, name, 256)
 	if err != nil || string(witness) != signature {
+		if dir == bundle.Key && c.CheckChanged != nil {
+			if err := c.CheckChanged(); err != nil {
+				return "", nil, err
+			}
+		}
 		if err := verifyBundle(ctx, root, payload, ready.Files); err != nil {
-			return "", err
+			return "", nil, err
 		}
 		if err := writeRecord(root, name, []byte(signature)); err != nil {
-			return "", err
+			return "", nil, err
 		}
 	}
 	now := c.Now()
 	if err := root.Chtimes(filepath.Join(dir, "ready.json"), now, now); err != nil {
-		return "", err
+		return "", nil, err
 	}
-	return filepath.Join(c.Dir, payload), nil
+	return filepath.Join(c.Dir, payload), ready.Files, nil
 }
 
 func verifyAt(ctx context.Context, root *os.Root, name string, ref Ref) error {
@@ -320,7 +403,7 @@ func bundleSignature(dir string) (string, error) {
 			return err
 		}
 		stat, ok := info.Sys().(*syscall.Stat_t)
-		if !ok || d.Type()&os.ModeSymlink != 0 {
+		if !ok || !info.IsDir() && !info.Mode().IsRegular() || info.Mode().Perm()&0222 != 0 {
 			return filestore.ErrIntegrity
 		}
 		fields := reflect.ValueOf(stat).Elem()
