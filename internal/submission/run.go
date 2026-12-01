@@ -108,7 +108,13 @@ func Run(ctx context.Context, options Options, notices io.Writer) (*Receipt, err
 		dir = filepath.Join(receipts, authoring.Digest([]string{p.Project, key}))
 		err = ReadJSON(filepath.Join(dir, "receipt.json"), &r)
 		if err == nil && r.Intent != plan.Intent {
-			return nil, refuse(65, "submission_key_conflict: local intent differs; use a new key")
+			message := "submission_key_conflict: local intent differs; to recover this submission, repeat the original entry, arguments, inputs and overrides with the same --key"
+			if r.Spec.Supersedes != "" {
+				message += fmt.Sprintf(" and --supersedes %q from the saved receipt", r.Spec.Supersedes)
+			} else if plan.Profile.Supersedes != "" {
+				message += " without --supersedes, as in the saved receipt"
+			}
+			return nil, refuse(65, message+"; use a new --key to create another job")
 		}
 		if err != nil && !os.IsNotExist(err) {
 			return nil, err

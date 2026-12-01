@@ -59,8 +59,15 @@ frozen separately, so uncommitted edits to it are fine.
 The default key comes from the entry, source and arguments, so the same run
 twice is one job. Pass `--key NAME` for an intentional repeat. After
 `submission unconfirmed` or `input_import_failed`, rerun the original command
-with the same key; uploads resume where they stopped. A new key can't fix a
-deterministic failure: fix the cause.
+with the same key and intent, including any `--supersedes` value saved as
+`spec.supersedes` in the local receipt. Uploads resume where they stopped.
+
+Once the job is `failed`, replaying the key returns that same failed job.
+To execute again, rerun the entry with its arguments and inputs, applying
+any needed fix, and pass `--key NEW --supersedes FAILED_JOB_ID`. Use the
+failed job's ID even if it had already superseded an earlier job. This links
+the replacement for completion notification. Save the new key so any
+uncertain submission can be retried without starting a duplicate.
 
 A successful submit returns the accepted job and its priority policy. Use
 `myce status JOB_ID` to see the current blockers for a queued job.

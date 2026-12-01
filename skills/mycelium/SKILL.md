@@ -44,8 +44,11 @@ myce run --entry report --out accepted
   SHA-256.
 - Use `myce run --class CLASS -- COMMAND` to set the class for an inline
   command.
-- Rerunning the same entry adopts the same job. After a failure, fix the
-  cause and pass `--key NEW` if the corrected run would otherwise replay it.
+- Recover an unconfirmed submission by repeating the original command and
+  key, including any `--supersedes` value in the receipt. To run again after
+  a job fails, use `--key NEW --supersedes FAILED_JOB_ID` with the original
+  entry and inputs, applying any needed fix. Keep that new key for retries
+  of the submission itself.
 - Without `--wait` or `--out`, an entry returns at once with a JSON receipt
   naming its `job_id`. For an inline command, `--detach` prints the job ID.
 - Use `--class` (default `experiment`) and, for a real deadline,
