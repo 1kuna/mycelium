@@ -9,7 +9,6 @@ import (
 	"io"
 	"net/url"
 	"os"
-	"path/filepath"
 
 	"mycelium/internal/myce"
 )
@@ -51,11 +50,8 @@ func fileCommand(args []string) error {
 		if f.NArg() != 1 {
 			return errors.New("put requires one file")
 		}
-		ref, err := myce.IdentifyFile(f.Arg(0))
+		ref, err := c.UploadLocalFile(ctx, f.Arg(0))
 		if err != nil {
-			return err
-		}
-		if err = c.UploadFile(ctx, f.Arg(0), ref); err != nil {
 			return err
 		}
 		return json.NewEncoder(os.Stdout).Encode(ref)
@@ -63,27 +59,7 @@ func fileCommand(args []string) error {
 		if f.NArg() != 2 || *size < 0 {
 			return errors.New("get requires --size-bytes, SHA256 and a new destination")
 		}
-		dest := f.Arg(1)
-		if _, err := os.Lstat(dest); err == nil {
-			return errors.New("destination exists")
-		} else if !os.IsNotExist(err) {
-			return err
-		}
-		partial := dest + ".myce-partial"
-		if err := c.DownloadFile(ctx, myce.FileRef{SHA256: f.Arg(0), SizeBytes: *size}, partial); err != nil {
-			return err
-		}
-		if err := os.Link(partial, dest); err != nil {
-			return err
-		}
-		if err := os.Remove(partial); err != nil {
-			return err
-		}
-		dir, err := os.Open(filepath.Dir(dest))
-		if err != nil {
-			return err
-		}
-		return errors.Join(dir.Sync(), dir.Close())
+		return c.DownloadNewFile(ctx, myce.FileRef{SHA256: f.Arg(0), SizeBytes: *size}, f.Arg(1))
 	}
 	return errors.New(usage)
 }

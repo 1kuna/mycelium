@@ -6,7 +6,6 @@ import (
 	"errors"
 	"flag"
 	"io"
-	"os"
 
 	"mycelium/internal/myce"
 )
@@ -64,19 +63,9 @@ func fileReleaseCommand(ctx context.Context, args []string, out io.Writer) error
 		}
 		return enc.Encode(result)
 	}
-	file, err := os.Open(f.Arg(0))
+	plan, err := myce.ReadFileReleasePlan(f.Arg(0))
 	if err != nil {
 		return err
-	}
-	defer file.Close()
-	var plan myce.FileReleasePlan
-	decoder := json.NewDecoder(file)
-	if err = decoder.Decode(&plan); err != nil {
-		return err
-	}
-	var extra any
-	if err = decoder.Decode(&extra); err != io.EOF {
-		return errors.New("expected one release plan")
 	}
 	var result myce.FileReleaseResult
 	err = c.Call(ctx, "POST", "/api/files/release/apply", myce.FileReleaseApply{
