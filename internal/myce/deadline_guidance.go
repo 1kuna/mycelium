@@ -21,22 +21,6 @@ type DeadlineGuidance struct {
 	Message          string        `json:"message"`
 }
 
-// Caller owns a detached planner view. The accepted receipt retains all of its
-// submission fields; waiting reasons and blocker mutations stay on a local copy.
-func (q *Queue) submissionDeadlineGuidance(j *Job, timing *submissionAdviceTiming) {
-	timing.next(adviceWaitReason)
-	copy := *j
-	if copy.State == "queued" {
-		copy.wait = q.waitHold(&copy)
-		copy.Reason = copy.wait.Detail
-		timing.next(adviceStatusReason)
-		copy.Reason = q.statusWaitingReason(&copy)
-	}
-	timing.next(adviceDeadline)
-	j.PriorityPolicy = q.priorityMatch(j.Spec)
-	j.DeadlineGuidance = q.deadlineGuidance(&copy)
-}
-
 // Caller holds q.mu or owns a detached observation. Only reads planner facts.
 func (q *Queue) deadlineGuidance(j *Job) *DeadlineGuidance {
 	candidate := j.Spec

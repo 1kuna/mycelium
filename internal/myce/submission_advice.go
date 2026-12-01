@@ -2,58 +2,28 @@ package myce
 
 import (
 	"context"
-	"log"
 	"maps"
 	"reflect"
 )
 
-// Pin the committed generation inside the submission transaction. No live
-// queue lock is taken after submitContext returns, including on key replay.
+// Pin the policy of the accepted commit. Job detail computes placement
+// blockers from committed state if the caller asks for them.
 func (q *Queue) submitWithDeadlineGuidance(ctx context.Context, s Spec) (*Job, error) {
-	var snapshot *submissionAdviceSnapshot
-	j, err := q.submitContext(ctx, s, func() { snapshot = q.captureSubmissionAdvice() })
+	var policy *PriorityPolicyRecord
+	j, err := q.submitContext(ctx, s, func() { policy = q.s.PriorityPolicy })
 	if err != nil {
 		return j, err
 	}
-	// Production acceptance must not wait for a second planner pass over retained
-	// history (or another physical-memory probe) after its durable commit. Return
-	// the committed receipt and policy advice; the normal job GET owns full
-	// blocker diagnostics. The snapshot pins the exact accepted policy on replay.
-	if v := snapshot.view; j.State != "queued" || v.priorityMatch(j.Spec).Tier == "production" {
-		j.PriorityPolicy = v.priorityMatch(j.Spec)
-		j.DeadlineGuidance = v.deadlineGuidance(j)
-		j.DeadlineGuidance.DetailsDeferred = j.State == "queued"
-		return j, nil
-	}
-	timing := newSubmissionAdviceTiming()
-	defer func() { timing.finish(q.observeSubmissionAdvice) }()
-	// Acceptance is already durable. Request cancellation cannot turn it into
-	// an unaccepted submission or omit the existing response advice fields.
-	adviceCtx, release, err := q.requestBudgets.projectionContext(context.WithoutCancel(ctx))
-	defer release()
-	var v *Queue
-	if err == nil {
-		v, err = snapshot.planner(adviceCtx)
-	}
-	if err != nil {
-		// The durable receipt is authoritative even if measured headroom cannot
-		// accommodate optional diagnostics. Never encourage duplicate work with
-		// a post-commit failure. Preserve policy/guidance fields, explicitly
-		// marking unavailable blocker detail rather than implying no blockers.
-		v = snapshot.view
-		copy := *j
-		copy.State = "advice_unavailable"
-		j.PriorityPolicy = v.priorityMatch(j.Spec)
-		j.DeadlineGuidance = v.deadlineGuidance(&copy)
-		j.DeadlineGuidance.Blockers = []string{"waiting details unavailable within measured queue memory capacity; inspect this accepted job after headroom recovers"}
-		log.Print("event=submission_advice_unavailable code=projection_unavailable accepted=true")
-		return j, nil
-	}
-	v.submissionDeadlineGuidance(j, &timing)
+	view := Queue{s: state{PriorityPolicy: policy}}
+	j.PriorityPolicy = view.priorityMatch(j.Spec)
+	receipt := *j
+	receipt.Reason = ""
+	j.DeadlineGuidance = view.deadlineGuidance(&receipt)
+	j.DeadlineGuidance.DetailsDeferred = j.State == "queued"
 	return j, nil
 }
 
-type submissionAdviceSnapshot struct {
+type resolveSnapshot struct {
 	generation *readGeneration
 	view       *Queue
 	ledgers    map[string]observationMachineLedger
@@ -62,17 +32,15 @@ type submissionAdviceSnapshot struct {
 
 // q.mu is held. Only pin immutable records/configuration and small per-worker
 // scalar ledgers/contact timestamps; never walk jobs or decode/copy payloads.
-func (q *Queue) captureSubmissionAdvice() *submissionAdviceSnapshot {
+func (q *Queue) captureResolveSnapshot() *resolveSnapshot {
 	v := &Queue{clock: observationClock{q.clock.Now()}, nasAvailable: q.nasAvailable,
 		simulation: q.simulation, lossTimeouts: q.lossTimeouts,
 		productionInfrastructureRetries: q.productionInfrastructureRetries,
 		networkQuiet:                    q.networkQuiet, root: q.root,
 		hostMemorySamples: q.readSamples, hostMemoryLedgers: q.hostMemoryLedgers,
 		memoryEvidence: q.memoryEvidence, detachedRead: true}
-	// Policy records are replaced, never mutated. Keep this small fallback even
-	// when cold decoding cannot fit the post-commit request allowance.
 	v.s.PriorityPolicy = q.s.PriorityPolicy
-	snapshot := &submissionAdviceSnapshot{generation: q.readGeneration, view: v,
+	snapshot := &resolveSnapshot{generation: q.readGeneration, view: v,
 		ledgers: make(map[string]observationMachineLedger, len(q.s.Machines))}
 	for key, m := range q.s.Machines {
 		snapshot.ledgers[key] = observationMachineLedger{healthDelivery: q.freezeHostHealthDelivery(m),
@@ -92,10 +60,10 @@ func (q *Queue) captureSubmissionAdvice() *submissionAdviceSnapshot {
 	return snapshot
 }
 
-// Full retained execution facts matter for cold-memory advice. The selected
+// Full retained execution facts matter for cold-memory sizing. The selected
 // job read's minimized context is insufficient here. Retained records remain
 // borrowed read-only; own active jobs, machine ledgers and all planner caches.
-func (s *submissionAdviceSnapshot) planner(ctx context.Context) (*Queue, error) {
+func (s *resolveSnapshot) planner(ctx context.Context) (*Queue, error) {
 	v := s.view
 	if s.generation != nil {
 		inputs, _, err := s.generation.inputs(ctx)
@@ -163,7 +131,7 @@ func (s *submissionAdviceSnapshot) planner(ctx context.Context) (*Queue, error) 
 }
 
 // Resolve plans one hypothetical job, the same question submission advice
-// answers. The full status capture copied and charged every retained execution
+// explains. The full status capture copied and charged every retained execution
 // into one request lane, so a read-only check could be refused with
 // projection_capacity_exceeded once history outgrew that lane. Share
 // the committed generation instead: retained records stay borrowed read-only
@@ -181,7 +149,7 @@ func (q *Queue) captureResolveView(ctx context.Context) (*Queue, error) {
 		v, _, err := q.captureObservation("", ctx)
 		return v, err
 	}
-	snapshot := q.captureSubmissionAdvice()
+	snapshot := q.captureResolveSnapshot()
 	snapshot.view.evidenceRetention = q.evidenceRetention
 	if !q.simulation {
 		// Configuration setters do not commit, so the published copies can lag

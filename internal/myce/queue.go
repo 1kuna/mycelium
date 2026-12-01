@@ -307,8 +307,7 @@ type Queue struct {
 	observeBodyPhase        func(string, time.Duration) // Optional diagnostic observer; never changes decisions.
 	activeHold              *queueHoldPhases            // Accessed only while holding q.mu.
 	observeUpdatePhases     func([5]time.Duration)      // Optional transaction phase observer.
-	observeSubmissionAdvice func(submissionAdviceTiming)
-	observeMemoryHistory    func(int, bool) // Test observer: jobs visited by a full evidence scan.
+	observeMemoryHistory    func(int, bool)             // Test observer: jobs visited by a full evidence scan.
 
 	memoryPlanning        *memoryPlanningCache // Only while a read-only placement scan is active.
 	memoryEvidence        *memoryEvidence      // Immutable committed estimates and calibration.
@@ -1008,7 +1007,7 @@ func (q *Queue) SubmitContext(ctx context.Context, s Spec) (*Job, error) {
 	return q.submitContext(ctx, s, nil)
 }
 
-// committed pins immutable advice inputs before releasing the commit lock.
+// committed runs with the accepted state under the writer lock.
 func (q *Queue) submitContext(ctx context.Context, s Spec, committed func()) (_ *Job, err error) {
 	if err := authorizeScopedSpec(ctx, s); err != nil {
 		return nil, err
