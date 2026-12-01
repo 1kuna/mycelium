@@ -194,8 +194,10 @@ no fleet token.
 
 An extension teaches Mycelium a **kind of work** or **program type** with one
 native implementation per target, each qualified against a recorded baseline
-before it gets real work. `myce extension init FOLDER` writes a skeleton for
-the local OS.
+before it gets real work. `myce extension init FOLDER` writes a version 1
+skeleton for the local OS and architecture. Use `--name` and `--gpu` to set
+its name and backend. Edit the generated `extension.yaml` to describe the
+app's command, check and outputs.
 
 ```yaml
 name: example

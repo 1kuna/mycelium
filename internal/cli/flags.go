@@ -1,9 +1,20 @@
 package cli
 
 import (
+	"errors"
 	"flag"
 	"strings"
 )
+
+func parseExactArgs(f *flag.FlagSet, args []string, count int, usage string) error {
+	if err := f.Parse(args); err != nil {
+		return err
+	}
+	if f.NArg() != count {
+		return errors.New(usage)
+	}
+	return nil
+}
 
 // ParseFlags accepts job selectors and options in either order. The FlagSet still owns
 // option values, validation and help. A standalone -- ends option parsing.

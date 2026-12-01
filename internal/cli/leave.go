@@ -15,11 +15,8 @@ func (a CLI) leave(ctx context.Context, args []string) error {
 	hostname, _ := os.Hostname()
 	name := f.String("name", hostname, "worker to stop lending")
 	now := f.Bool("now", false, "stop all running attempts")
-	if err := f.Parse(args); err != nil {
+	if err := parseExactArgs(f, args, 0, "leave accepts flags only"); err != nil {
 		return err
-	}
-	if f.NArg() != 0 {
-		return errors.New("leave accepts flags only")
 	}
 	auth.ForegroundWorker = true
 	explicitName := false

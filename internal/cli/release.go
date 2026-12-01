@@ -22,11 +22,8 @@ func (a CLI) version(_ context.Context, args []string) error {
 	attempt := f.String("expect-attempt-protocol", "", "require this attempt protocol")
 	native := f.Bool("require-native-sensing", false, "require native owner signals on macOS")
 	f.Bool("json", false, "print version as JSON")
-	if err := f.Parse(args); err != nil {
+	if err := parseExactArgs(f, args, 0, "version accepts flags only"); err != nil {
 		return err
-	}
-	if f.NArg() != 0 {
-		return errors.New("version accepts flags only")
 	}
 	info := myce.Version()
 	if *v != "" && info.Version != *v || *goos != "" && info.OS != *goos || *arch != "" && info.Arch != *arch || *start != "" && info.StartGate != *start || *attempt != "" && info.AttemptProtocol != *attempt || *native && info.OS == "darwin" && !info.NativeSensing {

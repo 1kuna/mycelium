@@ -31,7 +31,6 @@ func (a CLI) run(ctx context.Context, args []string) (resultErr error) {
 	hostMem := f.String("host-mem", "", "additional host RAM hint for GPU jobs")
 	project := f.String("project", "default", "project")
 	class := f.String("class", "", "job class (default: experiment)")
-	priority := f.String("priority", "", "legacy priority: production, deadline or experiment")
 	deadline := f.String("deadline", "", "RFC3339 deadline (required for deadline priority/class)")
 	name := f.String("name", "", "job name (default: command basename)")
 	detach := f.Bool("detach", false, "print job ID and return without waiting")
@@ -95,7 +94,7 @@ func (a CLI) run(ctx context.Context, args []string) (resultErr error) {
 				entryArgs.Class = class
 			case "deadline":
 				entryArgs.Deadline = deadline
-			case "gpu", "cpu", "mem", "host-mem", "project", "priority", "name", "detach", "output":
+			case "gpu", "cpu", "mem", "host-mem", "project", "name", "detach", "output":
 				unsupported = v.Name
 			}
 		})
@@ -127,7 +126,7 @@ func (a CLI) run(ctx context.Context, args []string) (resultErr error) {
 		return err
 	}
 	prepared, err := myce.PrepareInlineRun(myce.Spec{
-		Name: *name, Project: *project, Class: *class, Priority: *priority,
+		Name: *name, Project: *project, Class: *class,
 		Supersedes: *supersedes, SubmissionKey: *key, Run: myce.RunSpec{Command: f.Args()},
 		Needs: myce.ResourceNeeds{CPUCores: *cpu, MemoryGB: memory},
 	}, *gpu, *deadline, hostMemory, outputs)

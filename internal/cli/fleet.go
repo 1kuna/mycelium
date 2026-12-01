@@ -28,11 +28,8 @@ func fleetCommand(ctx context.Context, args []string, out io.Writer) error {
 	release := f.String("release", "", "approved signed release (default: current approval)")
 	urgency := f.String("urgency", "normal", "normal: take over running work or defer the worker update; critical: may stop work when takeover is impossible")
 	host := f.String("host", "", "update only this host's worker service; the queue service and other hosts stay as they are")
-	if err := f.Parse(args[1:]); err != nil {
+	if err := parseExactArgs(f, args[1:], 0, fleetUsage); err != nil {
 		return err
-	}
-	if f.NArg() != 0 {
-		return errors.New(fleetUsage)
 	}
 	client, err := authority.client()
 	if err != nil {
@@ -57,11 +54,8 @@ func fleetLeaseCommand(ctx context.Context, args []string, out io.Writer) error 
 	platform := f.String("platform", "", "comma-separated accelerator platforms a stage requires")
 	memory := f.Float64("memory-gb", 0, "device memory a stage needs")
 	stages := f.String("stages", "", "JSON array of stages ({needs, allowed_machines, excluded_machines}) instead of --platform/--memory-gb")
-	if err := f.Parse(args[1:]); err != nil {
+	if err := parseExactArgs(f, args[1:], 0, "usage: "+fleetLeaseUsage); err != nil {
 		return err
-	}
-	if f.NArg() != 0 {
-		return errors.New("usage: " + fleetLeaseUsage)
 	}
 	open := args[0] == "open"
 	if args[0] != "list" && (*project == "" || *key == "") || open && *ttl == "" || !open && (*ttl != "" || *platform != "" || *memory != 0 || *stages != "") {

@@ -22,11 +22,8 @@ func workerEnvCommand(ctx context.Context, args []string, out io.Writer) error {
 	address := f.String("queue", os.Getenv("MYCE_QUEUE"), "queue address (default: installed authority)")
 	joining := f.String("joining-file", os.Getenv("MYCE_JOINING_FILE"), "private pinned joining authority")
 	apply := f.Bool("apply", false, "remove unlocked, unreferenced environments unused for at least 24h")
-	if err := f.Parse(args[2:]); err != nil {
+	if err := parseExactArgs(f, args[2:], 0, "worker env prune accepts no positional arguments"); err != nil {
 		return err
-	}
-	if f.NArg() != 0 {
-		return errors.New("worker env prune accepts no positional arguments")
 	}
 	report, err := myce.PruneInstalledEnvironments(ctx, *config, *joining, *address, os.Getenv("MYCE_TOKEN"), *root, *apply)
 	if report == nil {

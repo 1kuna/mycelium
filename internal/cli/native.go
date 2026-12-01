@@ -50,11 +50,8 @@ func inspectCustodianHandlesCommand(args []string) error {
 	dir := f.String("state-dir", "", "exact worker spool")
 	id := f.String("custodian-id", "", "exact owner ID")
 	uid := f.Int("owner-uid", 0, "ordinary owner UID")
-	if err := f.Parse(args); err != nil {
+	if err := parseExactArgs(f, args, 0, "unexpected inspector arguments"); err != nil {
 		return err
-	}
-	if f.NArg() != 0 {
-		return errors.New("unexpected inspector arguments")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()

@@ -24,11 +24,8 @@ func devClockCommand(args []string, out io.Writer) error {
 	if len(flags) > 0 && !strings.HasPrefix(flags[0], "-") {
 		flags = append(append([]string{}, flags[1:]...), flags[0])
 	}
-	if err := f.Parse(flags); err != nil {
+	if err := parseExactArgs(f, flags, 1, "dev clock advance requires one duration"); err != nil {
 		return err
-	}
-	if f.NArg() != 1 {
-		return errors.New("dev clock advance requires one duration")
 	}
 	// Reuse the existing bounded day/Go-duration parser (up to 90d).
 	delta, err := ParseDuration(f.Arg(0))
