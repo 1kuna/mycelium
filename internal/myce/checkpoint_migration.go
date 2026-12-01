@@ -8,6 +8,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"mycelium/internal/jobfiles"
 )
 
 const checkpointMigrationCapability = "checkpoint_migration_v1"
@@ -183,12 +185,24 @@ func (w Worker) prepareMigratedCheckpoint(ctx context.Context, old, local Job, s
 			return err
 		}
 		if err == nil && source.generation >= 0 {
-			captured, save, err = w.captureLegacyCheckpoint(ctx, source.path, stage, implicitCheckpointLayout, source.path == old.Checkpoint)
+			legacy, err := jobfiles.ReadLegacy(ctx, source.path, jobfiles.LegacyImplicit, source.path == old.Checkpoint)
 			if err != nil {
 				return err
 			}
-			if save.Generation != source.generation {
+			if legacy.Number != source.generation {
 				return checkpointRefusal("checkpoint_generation_invalid", "legacy checkpoint changed during migration")
+			}
+			save = FileCheckpoint{Generation: legacy.Number, Files: queueFileManifest(legacy.Files)}
+			if belowCheckpointFloor(&old, save.Generation) {
+				return &CheckpointFloorMissing{Required: checkpointResumeFloor(&old), Observed: save.Generation}
+			}
+			release, err := w.diskBudget.reserve(ctx, stage, manifestDiskBytes(save.Files), 0)
+			if err != nil {
+				return err
+			}
+			defer release()
+			if _, err := jobfiles.ConvertLegacy(ctx, source.path, stage, jobfiles.LegacyImplicit, legacy); err != nil {
+				return err
 			}
 		}
 	}
