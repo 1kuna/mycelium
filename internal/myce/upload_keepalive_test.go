@@ -13,8 +13,6 @@ import (
 	"strconv"
 	"testing"
 	"time"
-
-	tus "github.com/tus/tusd/v2/pkg/handler"
 )
 
 // keepAliveConn sends every request over one client connection, as a
@@ -74,9 +72,6 @@ func (c *keepAliveConn) do(method, path string, header http.Header, body []byte)
 // the 408 out before it, as these do.
 func slowUploadPublication(q *Queue) func(*FileStore) {
 	const timeout = 200 * time.Millisecond
-	q.configureUploads = func(c *tus.Config) {
-		c.NetworkTimeout, c.GracefulRequestCompletionTimeout = timeout, timeout/4
-	}
 	return func(s *FileStore) {
 		record := s.recordUpload
 		s.recordUpload = func(hash, purpose string, created bool, contexts ...context.Context) error {

@@ -50,7 +50,7 @@ func localGeneration(t *testing.T, j Job, generation int64) FileCheckpoint {
 	if err = os.WriteFile(filepath.Join(dir, generationMarker), marker, 0600); err != nil {
 		t.Fatal(err)
 	}
-	stage, save, err := captureLocalFirst(dir, t.TempDir())
+	stage, save, err := captureLegacyCheckpoint(t.Context(), dir, t.TempDir(), "local_first")
 	if err != nil {
 		t.Fatal(err)
 	}

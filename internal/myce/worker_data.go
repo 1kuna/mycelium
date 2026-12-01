@@ -206,37 +206,11 @@ func (w Worker) acquireEphemeralInputs(ctx context.Context, j Job) (map[string]s
 	// StateDir is canonical in the running worker. No shared cache methods run.
 	for name, input := range j.Spec.SharedInputs {
 		stage := filepath.Join(root, "shared", name)
-		ready, err := completedSharedStage(ctx, stage)
+		path, err := stagePrivateJobBundle(ctx, w, input, w.CheckpointRoot, owner.dir, stage)
 		if err != nil {
 			return nil, err
 		}
-		if ready {
-			env["MYCE_INPUT_"+strings.ToUpper(name)] = filepath.Join(stage, "data")
-			continue
-		}
-		// No detached writer or payload owns this private stage yet. Reset an
-		// interrupted extraction rather than copying over a read-only partial tree.
-		if err := removeOwnedTreeBelow(owner.dir, stage); err != nil {
-			return nil, err
-		}
-		if err := os.MkdirAll(stage, 0700); err != nil {
-			return nil, err
-		}
-		c := SharedInputCache{Client: w.Client}
-		bytes := uint64(input.bytes())
-		if input.Archive != "" {
-			bytes = addDiskBytes(bytes, uint64(input.SizeBytes))
-		}
-		release, err := w.diskBudget.reserve(ctx, stage, bytes, 0)
-		if err != nil {
-			return nil, err
-		}
-		err = c.populateInput(ctx, input, w.CheckpointRoot, stage)
-		release()
-		if err != nil {
-			return nil, err
-		}
-		env["MYCE_INPUT_"+strings.ToUpper(name)] = filepath.Join(stage, "data")
+		env["MYCE_INPUT_"+strings.ToUpper(name)] = path
 	}
 	return env, nil
 }

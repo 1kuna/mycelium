@@ -10,8 +10,6 @@ import (
 	"strings"
 	"sync"
 	"syscall"
-
-	"mycelium/internal/filestore"
 )
 
 // Existing shared storage is the transport in slice 1. Only relative names go
@@ -37,37 +35,6 @@ func confinedPath(root, relative string) (string, error) {
 		return "", errors.New("job file escapes shared root")
 	}
 	return p, nil
-}
-func copyJobFileContext(ctx context.Context, src, dst string) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if err := os.MkdirAll(filepath.Dir(dst), 0700); err != nil {
-		return err
-	}
-	f, err := os.OpenFile(src, os.O_RDONLY|syscall.O_NONBLOCK, 0)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	info, err := f.Stat()
-	if err != nil {
-		return err
-	}
-	if !info.Mode().IsRegular() {
-		return errors.New("job input/output must be a regular file")
-	}
-	out, err := os.OpenFile(dst, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
-	if err != nil {
-		return err
-	}
-	copied, copyErr := io.Copy(out, contextReader{ctx, f})
-	if copyErr == nil && copied < info.Size() {
-		copyErr = &os.PathError{Op: "read", Path: src, Err: io.ErrUnexpectedEOF}
-		observeStorageContext(ctx, copyErr)
-	}
-	syncErr := out.Sync()
-	return errors.Join(copyErr, syncErr, out.Close())
 }
 func (w Worker) prepareExtensionFilesContext(ctx context.Context, j *Job, stateDir string) (stageErr error) {
 	ctx = w.storageIOContext(ctx)
@@ -280,33 +247,7 @@ func (w Worker) publishExtensionFiles(j Job, attemptWork, stateDir string) (err 
 	if w.JobFileRoot == "" {
 		return errors.New("job files require a root and clean relative names")
 	}
-	ctx := context.Background()
-	root := filepath.Join(attemptPublicationRoot(j, stateDir), "outputs")
-	name := ""
-	p, _, err := w.outputPublication(ctx, j, stateDir, root, &step, &name)
-	if err != nil {
-		return finalizationErrorFor(step, name, err)
-	}
-	store := filestore.Store{Dir: filepath.Join(root, "blobs")}
-	if err := os.MkdirAll(store.Dir, 0700); err != nil {
-		return err
-	}
-	for name, ref := range p.Files {
-		blob, err := w.stageOutput(ctx, store, p.Workdir, name, ref)
-		if err != nil {
-			return finalizationErrorFor("output_publication", name, err)
-		}
-		if err := blob.Close(); err != nil {
-			return err
-		}
-	}
-	if err := p.check(ctx); err != nil {
-		return err
-	}
-	j.OutputRefs = p.Files
-	return mirrorOutputFiles(j, w.JobFileRoot, func(ref FileRef) (*os.File, error) {
-		return store.Open(ctx, filestore.Ref(ref))
-	}, func() {})
+	return w.publishJobFileExtension(context.Background(), j, stateDir)
 }
 
 func validateExtensionJob(s Spec) error {

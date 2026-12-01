@@ -132,7 +132,6 @@ type Queue struct {
 	scopedCredentials       scopedCredentialStore
 	sharedWriter            *sharedQueueWriter // Set only for an active shared-queue proof turn.
 	uploadLocks             tus.Locker         // A shared member's in-memory tus locks; nil uses lock files.
-	configureUploads        func(*tus.Config)  // Tests shorten tusd's socket timeouts; nil keeps its defaults.
 	diskHost                string             // Physical hostname for co-located disk relief.
 	controlCPUSampler       *controlCPUSampler
 	walCheckpoint           queueWALCheckpoint

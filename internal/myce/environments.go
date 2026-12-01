@@ -882,15 +882,15 @@ func (c *EnvironmentCache) retire(path string) (string, error) {
 
 // tryLock skips live attempts/preparations without waiting for them to finish.
 func (c *EnvironmentCache) tryLock(key string) (*os.File, error) {
-	return c.tryLockFile(key, os.O_CREATE|os.O_RDWR)
+	return c.tryLockFile(key, os.O_CREATE|os.O_RDWR, syscall.LOCK_EX)
 }
 
-func (c *EnvironmentCache) tryLockFile(key string, flags int) (*os.File, error) {
+func (c *EnvironmentCache) tryLockFile(key string, flags, kind int) (*os.File, error) {
 	f, err := os.OpenFile(filepath.Join(c.Root, "locks", key), flags, 0600)
 	if err != nil {
 		return nil, err
 	}
-	if err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+	if err = syscall.Flock(int(f.Fd()), kind|syscall.LOCK_NB); err != nil {
 		f.Close()
 		if err == syscall.EWOULDBLOCK || err == syscall.EAGAIN {
 			return nil, nil

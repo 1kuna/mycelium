@@ -60,14 +60,7 @@ func TestSharedInputAdmissionReclaimsVerifiedLegacyEntryAtCacheLimit(t *testing.
 	if err := os.WriteFile(filepath.Join(root, writer+".reservation"), []byte(strconv.FormatInt(limit-available-used, 10)), 0600); err != nil {
 		t.Fatal(err)
 	}
-	admit := func() error {
-		gate, err := c.cache.lock(ctx, "admission", syscall.LOCK_EX)
-		if err != nil {
-			return err
-		}
-		defer unlockEnvironment(gate)
-		return c.admit(ctx, strings.Repeat("b", 64), required)
-	}
+	admit := func() error { return c.admit(ctx, strings.Repeat("b", 64), required) }
 
 	clock.Advance(time.Minute)
 	// Protect the entry exactly as a concurrent reader would.
@@ -111,6 +104,11 @@ func TestLegacySharedInputEvictionRequiresVerifiedIndependentSource(t *testing.T
 	ctx := t.Context()
 	nas := t.TempDir()
 	root := t.TempDir()
+	t.Cleanup(func() {
+		if err := RemoveOwnedTree(root); err != nil {
+			t.Error(err)
+		}
+	})
 	client := retentionClient(t, q)
 	c := &SharedInputCache{
 		cache:  EnvironmentCache{Root: root, Limit: 1 << 20, Clock: clock},
@@ -136,6 +134,9 @@ func TestLegacySharedInputEvictionRequiresVerifiedIndependentSource(t *testing.T
 			saved = record.Files
 		}
 		if err := saveWorkerJSON(dir, "ready.json", sharedEntry{Files: saved}); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(filepath.Join(dir, "recovery.json")); err != nil && !os.IsNotExist(err) {
 			t.Fatal(err)
 		}
 		ready := filepath.Join(dir, "ready.json")

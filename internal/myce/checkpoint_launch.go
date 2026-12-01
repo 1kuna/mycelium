@@ -104,6 +104,9 @@ func (w Worker) cleanupRefusedCheckpoint(ctx context.Context, s *workerStore) er
 	if !filepath.IsAbs(j.Checkpoint) || j.Attempt < 1 {
 		return errors.New("invalid refused checkpoint path")
 	}
+	if !modelRootLocalFilesystem(j.Checkpoint) {
+		return nil
+	}
 	_, err := s.nasCleanup.runBounded(ctx, attemptCheckpoint(*j), func() (bool, error) {
 		info, err := os.Lstat(j.Checkpoint)
 		if errors.Is(err, os.ErrNotExist) {

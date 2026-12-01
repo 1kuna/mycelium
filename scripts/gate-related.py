@@ -352,6 +352,23 @@ def select(base):
                 'TestProjectDoctorReviewDiagnosticSecret'))
             packages.setdefault(cli_directory, set()).add('TestScenarioWorker')
             continue
+        if path.parent == pathlib.Path('internal/jobfiles') or name in (
+                'internal/myce/jobfiles_adapter.go', 'internal/myce/jobfiles_bundle.go',
+                'internal/myce/jobfiles_worker.go', 'internal/myce/checkpoint_legacy_compat.go'):
+            tests = pathlib.Path('internal/myce/jobfiles_shadow_test.go').read_text()
+            core = packages.setdefault(pathlib.Path('internal/myce'), set())
+            core.update(re.findall(r'^func (TestScenarioJobFiles\w+)\(', tests, re.M))
+            core.add('TestScenario')
+            if path.name in ('checkpoint_legacy.go', 'checkpoint_legacy_compat.go'):
+                core.update(('TestCheckpointMigrationResumesBothLegacyLayouts',
+                             'TestLocalFirstTornAndUnsupportedGenerations',
+                             'TestStoredCheckpointDurabilityStalenessAndOutputAcceptance'))
+            if path.name in ('bundle.go', 'jobfiles_bundle.go'):
+                core.update(('TestSharedInputsNASTreeAndArchiveConfinement',
+                             'TestSharedInputCapacityDetachedCancellationRecovers',
+                             'TestEphemeralStoredSharedArchiveAndWarmCacheBypass'))
+            packages.setdefault(pathlib.Path('cmd/myce'), set()).add('TestScenarioWorker')
+            continue
         if path.parent == pathlib.Path('internal/scenario'):
             packages.setdefault(pathlib.Path('internal/myce'), set()).add('TestScenario')
             if path.name in ('client.go', 'wire.go'):

@@ -72,7 +72,7 @@ func Copy(ctx context.Context, dst io.Writer, src io.Reader, size int64) (Ref, e
 
 // ResumeCopy verifies the retained prefix together with the new bytes. The
 // caller positions src and dst at offset and supplies a reader at prefix zero.
-func ResumeCopy(ctx context.Context, dst io.Writer, src io.Reader, size int64, prefix io.Reader, offset int64) (Ref, error) {
+func ResumeCopy(ctx context.Context, dst io.Writer, src io.Reader, size int64, prefix io.Reader, offset int64, buffers ...[]byte) (Ref, error) {
 	if offset < 0 || offset > size || offset > 0 && prefix == nil {
 		return Ref{}, ErrIntegrity
 	}
@@ -84,7 +84,11 @@ func ResumeCopy(ctx context.Context, dst io.Writer, src io.Reader, size int64, p
 	}
 	remaining := size - offset
 	reader := cancelReader{ctx, src}
-	n, err := io.Copy(io.MultiWriter(dst, h), io.LimitReader(reader, remaining))
+	var buf []byte
+	if len(buffers) != 0 && len(buffers[0]) != 0 {
+		buf = buffers[0]
+	}
+	n, err := io.CopyBuffer(io.MultiWriter(dst, h), io.LimitReader(reader, remaining), buf)
 	if err != nil {
 		return Ref{}, err
 	}
@@ -106,11 +110,25 @@ type cancelReader struct {
 	src io.Reader
 }
 
+type copyProgressKey struct{}
+
+// WithCopyProgress reports successful reads to the owner of a long copy or
+// verification. Its existing context still controls cancellation.
+func WithCopyProgress(ctx context.Context, progress func()) context.Context {
+	return context.WithValue(ctx, copyProgressKey{}, progress)
+}
+
 func (r cancelReader) Read(p []byte) (int, error) {
 	if err := r.ctx.Err(); err != nil {
 		return 0, err
 	}
-	return r.src.Read(p)
+	n, err := r.src.Read(p)
+	if n > 0 {
+		if progress, ok := r.ctx.Value(copyProgressKey{}).(func()); ok {
+			progress()
+		}
+	}
+	return n, err
 }
 
 // Store keeps blobs directly in Dir. The owner controls directory lifetime,
@@ -145,6 +163,19 @@ func openVerified(ctx context.Context, root *os.Root, name string, ref Ref) (*os
 		return nil, errors.Join(err, f.Close())
 	}
 	return f, nil
+}
+
+// Put verifies streamed bytes before publishing them under their digest.
+func (s Store) Put(ctx context.Context, ref Ref, src io.Reader) error {
+	if err := ref.Validate(); err != nil {
+		return err
+	}
+	root, err := os.OpenRoot(s.Dir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	return put(ctx, root, ref, src)
 }
 
 // Import prefers a copy-on-write snapshot when the filesystem supports it.

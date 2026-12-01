@@ -11,19 +11,45 @@ import (
 	"syscall"
 )
 
+var (
+	errFileCacheReferences = errors.New("file cache reference lookup failed")
+	errFileCacheChanged    = errors.New("file cache entry changed")
+)
+
 func (c *FileCache) budgetCandidates(ctx context.Context) (diskBudgetCandidateSet, error) {
+	set, _, err := c.cacheCandidates(ctx, false)
+	return set, err
+}
+
+func (c *FileCache) cacheCandidates(ctx context.Context, timed bool) (diskBudgetCandidateSet, CacheCollection, error) {
+	var report CacheCollection
 	entries, err := os.ReadDir(c.Root)
 	if err != nil {
-		return diskBudgetCandidateSet{}, err
+		return diskBudgetCandidateSet{}, report, err
 	}
 	var out []diskBudgetCandidate
 	for _, entry := range entries {
-		hash := strings.TrimSuffix(entry.Name(), ".partial")
-		if (FileRef{SHA256: hash}).validate() != nil {
+		if err := ctx.Err(); err != nil {
+			return diskBudgetCandidateSet{}, report, err
+		}
+		name := entry.Name()
+		if name == FormatMarker || entry.IsDir() && (name == "shared-inputs" || name == "model-snapshots") {
 			continue
 		}
+		hash, partial := strings.CutSuffix(name, ".partial")
 		info, err := entry.Info()
-		if err != nil || !info.Mode().IsRegular() {
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return diskBudgetCandidateSet{}, report, err
+		}
+		regular := info.Mode().IsRegular()
+		if regular {
+			report.Bytes += info.Size()
+		}
+		if !regular || timed && partial || (FileRef{SHA256: hash}).validate() != nil {
+			report.Protected = true
 			continue
 		}
 		path := filepath.Join(c.Root, entry.Name())
@@ -32,37 +58,50 @@ func (c *FileCache) budgetCandidates(ctx context.Context) (diskBudgetCandidateSe
 		if stat.Nlink == 1 && stat.Blocks > 0 {
 			bytes = uint64(stat.Blocks) * 512
 		}
-		out = append(out, diskBudgetCandidate{path: path, used: info.ModTime(), bytes: bytes, evict: func(ctx context.Context, mode diskCacheEviction) (bool, error) {
+		out = append(out, diskBudgetCandidate{path: path, used: info.ModTime(), bytes: bytes, logicalBytes: info.Size(), evict: func(ctx context.Context, mode diskCacheEviction) (bool, error) {
+			// Queue reference checks can wait for I/O. Take no shared lock
+			// while checking them, then revalidate the local candidate.
+			if mode != pressureEviction && (!timed || c.budget != nil) {
+				referenced, err := c.Client.fileCacheReferenced(ctx, hash)
+				if err != nil {
+					return false, errors.Join(errFileCacheReferences, err)
+				}
+				if referenced {
+					return false, nil
+				}
+			}
 			if !c.mu.TryLock() {
 				return false, nil
 			}
-			defer c.mu.Unlock()
 			cache, key, err := c.collectionLockPath(mode != previewPrune)
+			c.mu.Unlock()
 			if err != nil {
 				return false, err
 			}
-			lock, err := mode.lock(cache, key)
-			if err != nil || lock == nil {
+			compatibility, err := mode.lockKind(cache, key, syscall.LOCK_SH)
+			if err != nil || compatibility == nil {
 				return false, err
 			}
-			defer lock()
+			defer compatibility()
+			entryLock, err := mode.lock(cache, key+"-"+hash)
+			if err != nil || entryLock == nil {
+				return false, err
+			}
+			defer entryLock()
+			admission, err := mode.lock(cache, key+".admission")
+			if err != nil || admission == nil {
+				return false, err
+			}
+			defer admission()
 			current, err := os.Lstat(path)
 			if err != nil {
 				return false, err
 			}
-			if !os.SameFile(info, current) || !current.ModTime().Equal(info.ModTime()) {
-				return false, nil
-			}
-			// This cache owns disposable input copies, never result/checkpoint
-			// custody. Attempts have private materializations. Both locks exclude
-			// active readers and downloaders, including partial writers in another
-			// process. Queue expiry or a failed victim HEAD cannot make these
-			// copies unique or prevent reclaim (#720).
-			if mode != pressureEviction {
-				referenced, err := c.Client.fileCacheReferenced(ctx, hash)
-				if err != nil || referenced {
-					return false, err
+			if !os.SameFile(info, current) || !current.ModTime().Equal(info.ModTime()) || current.Size() != info.Size() {
+				if timed {
+					return false, errFileCacheChanged
 				}
+				return false, nil
 			}
 			if err := ctx.Err(); err != nil {
 				return false, err
@@ -73,7 +112,7 @@ func (c *FileCache) budgetCandidates(ctx context.Context) (diskBudgetCandidateSe
 			return true, os.Remove(path)
 		}})
 	}
-	return diskBudgetCandidateSet{entries: out}, nil
+	return diskBudgetCandidateSet{entries: out}, report, nil
 }
 
 // Local-only provenance accompanies the existing integrity record. This is
@@ -197,35 +236,32 @@ func (c *SharedInputCache) budgetCandidates(ctx context.Context) (diskBudgetCand
 				if err != nil || pinned {
 					return false, err
 				}
-				data, err = os.ReadFile(filepath.Join(path, "recovery.json"))
-				if err != nil {
-					return false, err
-				}
-				var recovery sharedRecoverySource
-				if err = json.Unmarshal(data, &recovery); err != nil {
-					return false, err
-				}
-				if err = c.recoverable(ctx, &recovery, path); err != nil {
-					return false, err
-				}
-				if c.budget != nil || mode != pressureEviction {
-					referenced, err := c.queueReferenced(ctx, key, &recovery)
-					if err != nil || referenced {
+				if c.budget != nil || mode != budgetEviction {
+					data, err = os.ReadFile(filepath.Join(path, "recovery.json"))
+					if err != nil {
 						return false, err
 					}
+					var recovery sharedRecoverySource
+					if err = json.Unmarshal(data, &recovery); err != nil {
+						return false, err
+					}
+					if err = c.recoverable(ctx, &recovery, path); err != nil {
+						return false, err
+					}
+					if c.budget != nil || mode != pressureEviction {
+						referenced, err := c.queueReferenced(ctx, key, &recovery)
+						if err != nil || referenced {
+							return false, err
+						}
+					}
 				}
-				gate, err := mode.lock(&c.cache, "admission")
-				if err != nil || gate == nil {
-					return false, err
-				}
-				defer gate()
 				if err := ctx.Err(); err != nil {
 					return false, err
 				}
 				if mode == previewPrune {
 					return true, nil
 				}
-				return true, RemoveOwnedTree(path)
+				return true, removeOwnedTreeBelow(c.cache.Root, path)
 			}})
 			continue
 		}
@@ -259,36 +295,33 @@ func (c *SharedInputCache) budgetCandidates(ctx context.Context) (diskBudgetCand
 			if !os.SameFile(info, current) || !info.ModTime().Equal(current.ModTime()) {
 				return false, nil
 			}
-			data, err := os.ReadFile(filepath.Join(path, "ready.json"))
-			if err != nil {
-				return false, err
-			}
-			var record sharedEntry
-			if err = json.Unmarshal(data, &record); err != nil {
-				return false, err
-			}
-			recovery, err := c.verifySharedRecovery(ctx, path, key, record, mode)
-			if err != nil {
-				return false, err
-			}
-			if c.budget != nil || mode != pressureEviction {
-				referenced, err := c.queueReferenced(ctx, key, recovery)
-				if err != nil || referenced {
+			if c.budget != nil || mode != budgetEviction {
+				data, err := os.ReadFile(filepath.Join(path, "ready.json"))
+				if err != nil {
 					return false, err
 				}
+				var record sharedEntry
+				if err = json.Unmarshal(data, &record); err != nil {
+					return false, err
+				}
+				recovery, err := c.verifySharedRecovery(ctx, path, key, record, mode)
+				if err != nil {
+					return false, err
+				}
+				if c.budget != nil || mode != pressureEviction {
+					referenced, err := c.queueReferenced(ctx, key, recovery)
+					if err != nil || referenced {
+						return false, err
+					}
+				}
 			}
-			gate, err := mode.lock(&c.cache, "admission")
-			if err != nil || gate == nil {
-				return false, err
-			}
-			defer gate()
 			if mode == previewPrune {
 				return true, nil
 			}
 			if err := ctx.Err(); err != nil {
 				return false, err
 			}
-			if err = RemoveOwnedTree(path); err != nil {
+			if err = removeOwnedTreeBelow(c.cache.Root, path); err != nil {
 				return true, err // Removal may have freed part of the tree.
 			}
 			c.mu.Lock()
@@ -393,41 +426,16 @@ func (c *ModelCache) budgetCandidates(ctx context.Context) (diskBudgetCandidateS
 		}
 		path := filepath.Join(c.Root, entry.Name())
 		out = append(out, diskBudgetCandidate{path: path, used: info.ModTime(), class: transferDiskCache, tree: true, evict: func(ctx context.Context, mode diskCacheEviction) (bool, error) {
-			if !c.mu.TryLock() {
+			release := c.claimEviction(key)
+			if release == nil {
 				return false, nil
 			}
-			defer c.mu.Unlock()
-			if c.active[key] != nil || c.Protected != nil && c.Protected(key) {
-				return false, nil
-			}
+			defer release()
 			if mode != pressureEviction && c.references == nil {
 				return false, errors.New("model references unavailable")
 			}
 			model := m.(Model)
-			if model.FileStore {
-				if c.FileClient == nil {
-					return false, errors.New("model source unavailable")
-				}
-				if len(model.Files) == 0 {
-					err = c.FileClient.HasFile(ctx, FileRef{model.SHA256, model.SizeBytes})
-				} else {
-					for _, file := range model.Files {
-						if err = c.FileClient.HasFile(ctx, FileRef{file.SHA256, file.SizeBytes}); err != nil {
-							break
-						}
-					}
-				}
-			} else {
-				source, e := c.source(model)
-				err = e
-				if err == nil && !independentCacheSource(source, path) {
-					return false, errors.New("source is the cache copy")
-				}
-				if err == nil {
-					err = verifyModelContext(ctx, source, model)
-				}
-			}
-			if err != nil {
+			if err := c.proveModelSource(ctx, model, path); err != nil {
 				return false, err
 			}
 			current, err := os.Lstat(path)
@@ -445,6 +453,9 @@ func (c *ModelCache) budgetCandidates(ctx context.Context) (diskBudgetCandidateS
 			}
 			if err := ctx.Err(); err != nil {
 				return false, err
+			}
+			if c.Protected != nil && c.Protected(key) {
+				return false, nil
 			}
 			if mode == previewPrune {
 				return true, nil

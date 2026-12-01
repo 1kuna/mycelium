@@ -95,12 +95,8 @@ func TestModelBundlePrepareInventoryProtectionAndEviction(t *testing.T) {
 	if _, e = os.Stat(p); !os.IsNotExist(e) {
 		t.Fatal("bundle not evicted", e)
 	}
-	trash, e := filepath.Glob(filepath.Join(c.NASRoot, ".Trash", "myce-model-cache", "*"))
-	if e != nil || len(trash) != 1 {
-		t.Fatal(trash, e)
-	}
-	if e = verifyModel(trash[0], m); e != nil {
-		t.Fatal("bundle recovery failed", e)
+	if e = verifyModel(filepath.Join(c.NASRoot, m.Path), m); e != nil {
+		t.Fatal("eviction lost its verified source", e)
 	}
 }
 
@@ -189,24 +185,13 @@ func TestModelBundleRejectsCorruptionAndSymlinks(t *testing.T) {
 	}
 }
 
-func TestModelBundleDirectNASAndRecoveryCopy(t *testing.T) {
+func TestModelBundleDirectNAS(t *testing.T) {
 	c := modelBundleCacheFixture(t)
 	m := bundleFixture(t, c, "bundle")
 	m.DirectNAS = true
 	p, e := c.Prepare(context.Background(), m)
 	if e != nil || p != filepath.Join(c.NASRoot, m.Path) {
 		t.Fatal(p, e)
-	}
-	recoveryRoot, e := filepath.EvalSymlinks(t.TempDir())
-	if e != nil {
-		t.Fatal(e)
-	}
-	recovery := filepath.Join(recoveryRoot, "recovery")
-	if e = c.recoverModelDirectory(context.Background(), p, recovery); e != nil {
-		t.Fatal(e)
-	}
-	if e = verifyModel(recovery, m); e != nil {
-		t.Fatal(e)
 	}
 	if e = verifyModel(p, m); e != nil {
 		t.Fatal("source changed", e)
@@ -275,7 +260,7 @@ func TestModelBundleActiveReservationAndActualResume(t *testing.T) {
 	}
 }
 
-func TestModelBundleCorruptPrefixPreservedAndRetry(t *testing.T) {
+func TestModelBundleCorruptPrefixRetriesFromVerifiedSource(t *testing.T) {
 	c := modelBundleCacheFixture(t)
 	m := bundleFixture(t, c, "bundle")
 	partial := filepath.Join(c.Root, cacheKey(m)+".partial")
@@ -288,15 +273,10 @@ func TestModelBundleCorruptPrefixPreservedAndRetry(t *testing.T) {
 	if _, e := c.Prepare(context.Background(), m); e == nil {
 		t.Fatal("corrupt prefix accepted")
 	}
-	trash, _ := filepath.Glob(filepath.Join(c.NASRoot, ".Trash", "myce-model-cache", "*"))
-	if len(trash) != 1 {
-		t.Fatal("corrupt prefix not recoverable", trash)
+	if _, e := os.Lstat(partial); !os.IsNotExist(e) {
+		t.Fatal("verified recovery source did not release the corrupt partial", e)
 	}
-	data, e := os.ReadFile(filepath.Join(trash[0], "config.json"))
-	if e != nil || string(data) != "xx" {
-		t.Fatal("corrupt evidence lost", e)
-	}
-	if _, e = c.Prepare(context.Background(), m); e != nil {
+	if _, e := c.Prepare(context.Background(), m); e != nil {
 		t.Fatal("fresh retry failed", e)
 	}
 }

@@ -266,11 +266,11 @@ func TestOutputDeliveryDestinationAcrossPaths(t *testing.T) {
 	if err := os.Rename(q.deliveryRoot, moved); err != nil {
 		t.Fatal(err)
 	}
-	if err := publishOutputDelivery(*accepted, q.files, moved); err != nil {
+	if err := publishOutputDelivery(*accepted, q.files, moved, nil); err != nil {
 		t.Fatalf("the same destination at another path: %v", err)
 	}
 	other := t.TempDir()
-	if err := publishOutputDelivery(*accepted, q.files, other); !errors.Is(err, errDeliveryDestination) {
+	if err := publishOutputDelivery(*accepted, q.files, other, nil); !errors.Is(err, errDeliveryDestination) {
 		t.Fatalf("another destination: %v", err)
 	}
 	// Through the queue: a changed destination fails with its cause and retries.

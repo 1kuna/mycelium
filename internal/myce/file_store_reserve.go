@@ -238,8 +238,8 @@ func (q *Queue) admitFileCreation(ctx context.Context, view *fileCapacitySnapsho
 	s := view.store
 	s.mu.Lock()
 	status, payloads := view.current()
-	growth := uint64(ref.SizeBytes) - min(uint64(ref.SizeBytes), payloads[ref.SHA256].length)
-	payloads[ref.SHA256] = storedPayload{length: uint64(ref.SizeBytes)}
+	growth := uint64(ref.SizeBytes) - min(uint64(ref.SizeBytes), payloads[ref.SHA256].Size)
+	payloads[ref.SHA256] = storedPayload{Size: uint64(ref.SizeBytes)}
 	need := addDiskBytes(growth, q.outputReservations(payloads, ""))
 	files := FileManifest{"upload": ref}
 	ordinary, err := q.fileUploadAdmission(ctx, status, payloads, files, need, growth)

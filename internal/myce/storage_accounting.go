@@ -80,7 +80,7 @@ func (s *FileStore) physicalStorageStatus(ctx context.Context, status FileStoreS
 		return v
 	}
 	for _, p := range payloads {
-		v.RemainingUploadBytes = addDiskBytes(v.RemainingUploadBytes, p.length-p.size)
+		v.RemainingUploadBytes = addDiskBytes(v.RemainingUploadBytes, p.Size-p.Written)
 	}
 	remaining := addDiskBytes(v.RemainingUploadBytes, v.ReservedOutputBytes)
 	v.UncommittedBytes = v.DiskFreeBytes - min(v.DiskFreeBytes, remaining)
@@ -105,7 +105,7 @@ func (s *FileStore) physicalStorageStatus(ctx context.Context, status FileStoreS
 	}
 	if err == nil {
 		for hash, p := range payloads {
-			if !p.upload {
+			if !p.Uploading {
 				continue
 			}
 			var bytes uint64

@@ -65,9 +65,8 @@ func TestCacheCopyVerifyReuseAndLRU(t *testing.T) {
 	if e != nil || len(names) != 2 || free != 0 {
 		t.Fatalf("report %v %d %v", names, free, e)
 	}
-	trash, _ := filepath.Glob(filepath.Join(c.NASRoot, ".Trash", "myce-model-cache", "*"))
-	if len(trash) != 1 {
-		t.Fatal("eviction not recoverable")
+	if err := verifyModel(filepath.Join(c.NASRoot, b.Path), b); err != nil {
+		t.Fatal("eviction lost its verified source", err)
 	}
 }
 func TestCacheInterruptedCopyRetainedChecksumAndDirect(t *testing.T) {

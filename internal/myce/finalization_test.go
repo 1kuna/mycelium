@@ -12,6 +12,8 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+
+	"mycelium/internal/jobfiles"
 	"time"
 )
 
@@ -153,7 +155,9 @@ func TestFinalizationPublicationFailure(t *testing.T) {
 	}
 	original := &os.PathError{Op: "write", Path: "private-output-root", Err: syscall.EACCES}
 	j.OutputRefs = FileManifest{"output": ref}
-	err := mirrorOutputFiles(*j, t.TempDir(), func(FileRef) (*os.File, error) { return nil, original }, func() {})
+	err := publishJobFileMirror(*j, t.TempDir(), func(context.Context, jobfiles.Ref) (*os.File, error) {
+		return nil, original
+	}, nil)
 	if !errors.Is(err, syscall.EACCES) {
 		t.Fatalf("local error identity lost: %v", err)
 	}

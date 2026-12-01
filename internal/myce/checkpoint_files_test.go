@@ -114,7 +114,7 @@ func TestLocalFilesMirrorResumeAndWorkerMigration(t *testing.T) {
 		return job(t, q, j.ID).CheckpointMirrors[checkpointMirrorKey(j.Attempt, 1)].Delivery.State == "failed"
 	})
 	m := job(t, q, j.ID).CheckpointMirrors[checkpointMirrorKey(j.Attempt, 1)]
-	dest := fileGenerationMirrorPath(m.Prefix, j.ID, j.Attempt)
+	dest := filepath.Join(m.Prefix, j.ID, strconv.Itoa(j.Attempt))
 	stage := filepath.Join(q.root, filepath.Dir(dest), ".delivery-1")
 	staged, err := os.Stat(filepath.Join(stage, model))
 	if err != nil {
@@ -367,7 +367,7 @@ func TestLocalFilesStopPublishesOnlyAcknowledgementRequestedByWriter(t *testing.
 }
 
 func captureCheckpoint(root, parent string, observers ...*storageObserver) (string, FileCheckpoint, error) {
-	return captureCheckpointContext(context.Background(), root, parent, observers...)
+	return captureLegacyCheckpoint(context.Background(), root, parent, implicitCheckpointLayout, observers...)
 }
 
 func (w Worker) publishFileCheckpoint(j Job, parent string) (int64, error) {

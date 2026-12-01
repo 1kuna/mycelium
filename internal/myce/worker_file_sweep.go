@@ -1,6 +1,7 @@
 package myce
 
 import (
+	"context"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -10,64 +11,34 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"mycelium/internal/jobfiles"
 )
 
-type workerFileCustody struct {
-	attempts map[string]map[int]bool
-	accepted map[string]map[int]bool
-	logs     map[string]bool
+func readWorkerFileCustody(dir string) (jobfiles.WorkerCustody, error) {
+	return jobfiles.ReadWorkerCustody(dir, fileWorkerRecord)
 }
 
-func readWorkerFileCustody(dir string) (workerFileCustody, error) {
-	c := workerFileCustody{
-		attempts: map[string]map[int]bool{},
-		accepted: map[string]map[int]bool{},
-		logs:     map[string]bool{},
+func fileWorkerRecord(data []byte) (jobfiles.WorkerRecord, error) {
+	var state workerState
+	if err := decodeWorkerState(data, &state); err != nil {
+		return jobfiles.WorkerRecord{}, err
 	}
-	paths, err := filepath.Glob(filepath.Join(dir, "state-attempt-*.json"))
-	if err != nil {
-		return c, err
+	record := jobfiles.WorkerRecord{
+		Log: state.Log,
+		HasLiveCustody: state.PID != 0 || state.LaunchPending || state.Pending != 0 ||
+			state.InputWriterPending || state.Preparation != "",
 	}
-	mark := func(set map[string]map[int]bool, id string, attempt int) {
-		if set[id] == nil {
-			set[id] = map[int]bool{}
-		}
-		set[id][attempt] = true
+	if state.Job != nil {
+		record.Job = &jobfiles.AttemptKey{ID: state.Job.ID, Attempt: state.Job.Attempt}
 	}
-	for _, path := range append(paths, filepath.Join(dir, "legacy-state.json"), filepath.Join(dir, "state.json")) {
-		data, err := os.ReadFile(path)
-		if errors.Is(err, os.ErrNotExist) {
-			continue
-		}
-		if err != nil {
-			return c, err
-		}
-		var st workerState
-		if err := decodeWorkerState(data, &st); err != nil {
-			return c, err
-		}
-		if st.Job != nil {
-			mark(c.attempts, st.Job.ID, st.Job.Attempt)
-			c.logs[st.Log] = true
-		}
-		if st.Result != nil {
-			mark(c.attempts, st.Result.ID, st.Result.Attempt)
-			c.logs[st.Log] = true
-		}
-		if e := st.PublishedAttempt; e != nil {
-			if st.PID != 0 || st.LaunchPending || st.Pending != 0 || st.InputWriterPending || st.Preparation != "" {
-				mark(c.attempts, e.ID, e.Attempt)
-			} else if st.Job == nil && st.Result == nil {
-				mark(c.accepted, e.ID, e.Attempt)
-			}
-		}
+	if state.Result != nil {
+		record.Result = &jobfiles.AttemptKey{ID: state.Result.ID, Attempt: state.Result.Attempt}
 	}
-	return c, nil
-}
-
-func (c workerFileCustody) protects(job, name string) bool {
-	attempt, ok := attemptFolderNumber(name)
-	return ok && c.attempts[job][attempt] || strings.HasPrefix(name, ".") && c.attempts[job] != nil
+	if state.PublishedAttempt != nil {
+		record.Published = &jobfiles.AttemptKey{ID: state.PublishedAttempt.ID, Attempt: state.PublishedAttempt.Attempt}
+	}
+	return record, nil
 }
 
 type listedAttemptFiles struct {
@@ -128,7 +99,6 @@ func sweepWorkerFiles(dir, pending string, now time.Time, age time.Duration, c *
 	if err != nil {
 		return errors.Join(result, err)
 	}
-	result = errors.Join(result, sweepWorkerLogs(logs, pending, now.Add(-age), custody))
 	if c != nil && c.batch != nil {
 		var queries []Execution
 		seen := map[Execution]bool{}
@@ -140,7 +110,7 @@ func sweepWorkerFiles(dir, pending string, now time.Time, age time.Duration, c *
 				for _, name := range job.files {
 					attempt, ok := attemptFolderNumber(name)
 					key := Execution{ID: job.name, Attempt: attempt}
-					if ok && !custody.protects(job.name, name) && !custody.accepted[job.name][attempt] && !seen[key] {
+					if ok && !custody.Protects(job.name, name) && !custody.Published(job.name, name) && !seen[key] {
 						seen[key] = true
 						queries = append(queries, key)
 					}
@@ -149,10 +119,38 @@ func sweepWorkerFiles(dir, pending string, now time.Time, age time.Duration, c *
 		}
 		result = errors.Join(result, c.prefetch(queries))
 	}
-	for _, root := range roots {
-		result = errors.Join(result, root.sweep(now, mounts, custody, c))
+	var files []jobfiles.WorkerFile
+	for _, path := range logs {
+		if filepath.Base(path) == pending {
+			continue
+		}
+		files = append(files, jobfiles.WorkerFile{
+			LogPath: filepath.Base(path), Deadline: now,
+			Claim: func(ctx context.Context, _ bool) (func() error, func(), error) {
+				return claimWorkerLog(ctx, path, now.Add(-age))
+			},
+		})
 	}
-	return result
+	for _, root := range roots {
+		for _, job := range root.jobs {
+			for _, name := range job.files {
+				files = append(files, root.collectFile(job.name, name, now, mounts, c))
+			}
+		}
+	}
+	ctx := context.Background()
+	if c != nil && c.ctx != nil {
+		ctx = c.ctx
+	}
+	_, err = jobfiles.SweepWorker(ctx, now, files, custody, 0)
+	for _, root := range roots {
+		for _, job := range root.jobs {
+			if !custody.JobActive(job.name) {
+				_ = root.dir.removeEmptyChild(job.name)
+			}
+		}
+	}
+	return errors.Join(result, err)
 }
 
 type listedJobFiles struct {
@@ -212,118 +210,119 @@ func (c *attemptFilesCollector) mountError(err error) error {
 	return err
 }
 
-func (root listedAttemptFiles) sweep(now time.Time, mounts []string, custody workerFileCustody, collector *attemptFilesCollector) error {
-	files, listed, checkpoint := root.dir, root.jobs, root.checkpoint
-	accepted := func(job, name string) bool {
-		attempt, ok := attemptFolderNumber(name)
-		return !checkpoint && ok && custody.accepted[job][attempt]
-	}
-	var result error
-	for _, candidate := range listed {
-		job := candidate.name
-		jobDir, err := files.openChild(job)
-		if errors.Is(err, os.ErrNotExist) {
-			continue
-		}
+func (root listedAttemptFiles) collectFile(id, name string, now time.Time, mounts []string, c *attemptFilesCollector) jobfiles.WorkerFile {
+	open := func() (cleanupDir, error) {
+		job, err := root.dir.openChild(id)
 		if err != nil {
-			result = errors.Join(result, collector.mountError(err))
-			continue
+			return cleanupDir{}, err
 		}
-		for _, name := range candidate.files {
-			if err := jobDir.checkMounts(name, mounts, true); err != nil {
-				result = errors.Join(result, collector.mountError(err))
-				continue
-			}
-			if custody.protects(job, name) {
-				_, err := collector.record(jobDir, name, "local_custody")
-				result = errors.Join(result, collector.mountError(err))
-				continue
-			}
-			d := AttemptFilesDisposition{Reclaim: accepted(job, name), Reason: "accepted_result"}
-			if !d.Reclaim {
-				var err error
-				d, err = collector.disposition(job, name, checkpoint)
-				if err != nil {
-					d = AttemptFilesDisposition{Reason: "queue_unavailable"}
-					result = errors.Join(result, err)
-				}
-			}
-			reason := d.Reason
-			if d.Reclaim {
-				reason = "removal_pending"
-			}
-			bytes, err := collector.record(jobDir, name, reason)
-			result = errors.Join(result, collector.mountError(err))
-			if errors.Is(err, errMountBoundary) {
-				continue
-			}
-			if !d.Reclaim {
-				result = errors.Join(result, collector.mountError(jobDir.markUnclaimed(name, now)))
-				continue
-			}
-			// Only exact custody and release authority reach the remover.
-			if err := jobDir.removeChild(name); err != nil {
-				result = errors.Join(result, collector.mountError(err))
-				if collector != nil {
-					collector.report.Reasons[reason] -= bytes
-					failure := "collection_failed"
-					if errors.Is(err, errMountBoundary) {
-						failure = "mount_boundary"
-					}
-					collector.report.Reasons[failure] += bytes
-				}
-			} else if collector != nil {
-				collector.report.RetainedBytes -= bytes
-				collector.report.Reasons[reason] -= bytes
-				collector.report.ReclaimedBytes += bytes
-			}
+		if err := job.checkMounts(name, mounts, true); err != nil {
+			job.Close()
+			return cleanupDir{}, err
 		}
-		jobDir.Close()
-		if custody.attempts[job] == nil {
-			// Only an empty folder goes; a new attempt may have just created one.
-			_ = files.removeEmptyChild(job)
-		}
+		return job, nil
 	}
-	return result
-}
-
-func sweepWorkerLogs(files []string, pending string, cutoff time.Time, custody workerFileCustody) error {
-	for _, path := range files {
-		name := filepath.Base(path)
-		if pending == name || custody.logs[name] {
-			continue
-		}
-		identity := strings.TrimSuffix(strings.TrimPrefix(name, "engine-"), ".log")
-		if !validAttemptIdentity(identity) {
-			continue
-		}
-		info, err := os.Lstat(path)
-		if err != nil {
-			return err
-		}
-		if !info.Mode().IsRegular() || info.ModTime().After(cutoff) {
-			continue
-		}
-		if strings.HasPrefix(name, "engine-") {
-			data, err := os.ReadFile(strings.TrimSuffix(path, ".log") + ".json")
-			if err != nil && !errors.Is(err, os.ErrNotExist) {
+	return jobfiles.WorkerFile{
+		JobID: id, Name: name, Checkpoint: root.checkpoint, Deadline: now,
+		Keep: func(ctx context.Context) error {
+			if err := ctx.Err(); err != nil {
 				return err
 			}
-			if err == nil {
-				var st workerState
-				if err := decodeWorkerJSON(data, &st); err != nil {
-					return err
-				}
-				if st.PID != 0 || st.LaunchPending {
-					continue
+			job, err := open()
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			if err != nil {
+				return c.mountError(err)
+			}
+			defer job.Close()
+			_, err = c.record(job, name, "local_custody")
+			return c.mountError(err)
+		},
+		Claim: func(ctx context.Context, accepted bool) (func() error, func(), error) {
+			if err := ctx.Err(); err != nil {
+				return nil, nil, err
+			}
+			job, err := open()
+			if errors.Is(err, os.ErrNotExist) {
+				return nil, nil, nil
+			}
+			if err != nil {
+				return nil, nil, c.mountError(err)
+			}
+			release := func() { job.Close() }
+			d := AttemptFilesDisposition{Reclaim: accepted, Reason: "accepted_result"}
+			if !d.Reclaim {
+				d, err = c.disposition(id, name, root.checkpoint)
+				if err != nil {
+					d = AttemptFilesDisposition{Reason: "queue_unavailable"}
 				}
 			}
+			if d.Reclaim {
+				d.Reason = "removal_pending"
+			}
+			bytes, measureErr := c.record(job, name, d.Reason)
+			if errors.Is(measureErr, errMountBoundary) {
+				return nil, release, c.mountError(measureErr)
+			}
+			if !d.Reclaim {
+				return nil, release, errors.Join(err, c.mountError(measureErr), c.mountError(job.markUnclaimed(name, now)))
+			}
+			return func() error {
+				removeErr := job.removeChild(name)
+				if c != nil {
+					c.report.Reasons[d.Reason] -= bytes
+					switch {
+					case removeErr == nil:
+						c.report.RetainedBytes -= bytes
+						c.report.ReclaimedBytes += bytes
+					case errors.Is(removeErr, errMountBoundary):
+						c.report.Reasons["mount_boundary"] += bytes
+					default:
+						c.report.Reasons["collection_failed"] += bytes
+					}
+				}
+				return errors.Join(c.mountError(measureErr), c.mountError(removeErr))
+			}, release, nil
+		},
+	}
+}
+
+func claimWorkerLog(ctx context.Context, path string, cutoff time.Time) (func() error, func(), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	name := filepath.Base(path)
+	identity := strings.TrimSuffix(strings.TrimPrefix(name, "engine-"), ".log")
+	if !validAttemptIdentity(identity) {
+		return nil, nil, nil
+	}
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil, nil
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	if !info.Mode().IsRegular() || info.ModTime().After(cutoff) {
+		return nil, nil, nil
+	}
+	if strings.HasPrefix(name, "engine-") {
+		data, err := os.ReadFile(strings.TrimSuffix(path, ".log") + ".json")
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return nil, nil, err
 		}
-		if err := os.Remove(path); err != nil {
-			return err
+		if err == nil {
+			var state workerState
+			if err := decodeWorkerJSON(data, &state); err != nil {
+				return nil, nil, err
+			}
+			if state.PID != 0 || state.LaunchPending {
+				return nil, nil, nil
+			}
 		}
 	}
-	return nil
+	return func() error { return os.Remove(path) }, nil, nil
 }
 
 // A marker records first observation. It is not a source of release authority.

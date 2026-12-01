@@ -223,8 +223,8 @@ func summarizeProjectFileHoldings(project string, snapshot fileHoldingsSnapshot)
 		if p.err != nil {
 			item.State = "unknown"
 		} else if p.present {
-			item.StoredBytes, item.State = p.payload.size, "published"
-			if p.payload.upload {
+			item.StoredBytes, item.State = p.payload.Written, "published"
+			if p.payload.Uploading {
 				item.State = "uploading"
 			}
 		}
