@@ -54,7 +54,7 @@ func runCommand(ctx context.Context, args []string, out, errOut io.Writer) (resu
 		inputFlags = append(inputFlags, value)
 		return nil
 	})
-	notify := f.String("notify", os.Getenv("MYCE_NOTIFY"), "local notifier executable; must support --check and JSON on stdin")
+	notify := f.String("notify", os.Getenv("MYCE_NOTIFY"), "completion destination: myce:t3-webhook:/absolute/binding-file or local notifier executable")
 	if err := f.Parse(args); err != nil {
 		return err
 	}

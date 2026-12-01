@@ -17,8 +17,7 @@ import (
 	"mycelium/internal/myce"
 )
 
-// --notify is an executable, never shell text. Its configuration stays private
-// to the caller. --check must fail closed if its receiver is not configured.
+// --notify names a built-in binding or executable, never shell text.
 func profileNotifier(ctx context.Context, path string) (string, error) {
 	if path == "" {
 		return "", nil
@@ -29,6 +28,9 @@ func profileNotifier(ctx context.Context, path string) (string, error) {
 	resolved, err := resolveProfileNotifier(path)
 	if err != nil {
 		return "", err
+	}
+	if strings.HasPrefix(resolved, webhookNotifierPrefix) {
+		return resolved, nil
 	}
 	checkCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
@@ -43,6 +45,10 @@ func profileNotifier(ctx context.Context, path string) (string, error) {
 // resolveProfileNotifier shares executable lookup with read-only diagnosis;
 // only profileNotifier executes the receiver's configuration check.
 func resolveProfileNotifier(path string) (string, error) {
+	if strings.HasPrefix(path, webhookNotifierPrefix) {
+		_, err := webhookNotifierURL(path)
+		return path, err
+	}
 	resolved, err := exec.LookPath(path)
 	if err != nil {
 		return "", err
@@ -83,11 +89,8 @@ func armProfileObserver(ctx context.Context, dir string, r *profileReceipt, cfg 
 		// --check on a hook this observer will never use.
 		if cfg.Notify != "" {
 			resolved, err := cfg.Notify, error(nil)
-			if !isHarnessWake(resolved) {
-				resolved, err = exec.LookPath(cfg.Notify)
-			}
-			if err == nil && !isHarnessWake(resolved) {
-				resolved, err = filepath.Abs(resolved)
+			if !isHarnessWake(resolved) && !strings.HasPrefix(resolved, webhookNotifierPrefix) {
+				resolved, err = resolveProfileNotifier(cfg.Notify)
 			}
 			if err != nil || resolved != saved.Notify {
 				// This is the caller's view; preserve the owner's receipt and hook.
@@ -122,7 +125,7 @@ func armProfileObserver(ctx context.Context, dir string, r *profileReceipt, cfg 
 	if defaultWake && cfg.Notify == "" {
 		cfg.Notify = detectHarnessWake(notifierEnvironment())
 		if cfg.Notify == "" {
-			fmt.Fprintf(errOut, "wake: this shell exports no wake channel; to be woken when job %s finishes, run `myce wait %s` once as a background task (its exit wakes you)\n", r.JobID, r.JobID)
+			fmt.Fprintf(errOut, "wake: no receiver for job %s; rerun with the same key and --notify to arm your orchestrator's notifier\n", r.JobID)
 		}
 	}
 	cfg.Notify, err = profileNotifier(ctx, cfg.Notify)
@@ -288,6 +291,9 @@ func invokeProfileNotifier(ctx context.Context, name string, env []string, notif
 		return deliverHarnessWake(ctx, name, env, notification)
 	}
 	b, _ := json.Marshal(notification)
+	if strings.HasPrefix(name, webhookNotifierPrefix) {
+		return deliverWebhookNotification(ctx, name, b, nil)
+	}
 	cmd := exec.CommandContext(ctx, name)
 	cmd.Stdin = strings.NewReader(string(b))
 	cmd.Env = env

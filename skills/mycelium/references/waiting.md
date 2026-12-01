@@ -5,7 +5,10 @@ A field your queue doesn't return is unknown, not false.
 
 ## Wait
 
-`myce wait JOB_A JOB_B` follows up to 256 jobs; Python uses `client.wait(id)`
+Submit with `--notify` to your orchestrator's notifier and hand back with the job IDs. Workers never wait on, tail or re-check a running job.
+
+[T3 sends the event to the orchestrator's thread](../t3-binding.md).
+For interactive use, `myce wait JOB_A JOB_B` follows up to 256 jobs. Python uses `client.wait(id)`
 or `client.wait_many([...])`. `--timeout` and interrupts stop watching only;
 the job keeps running.
 
@@ -15,13 +18,9 @@ the job keeps running.
   `queue_stalled` only when the queue stops making progress. Read status once,
   then repeat: reads are safe, and submission is safe with the same key. Honor
   `Retry-After` on 429.
-- **Detached completion:** in a T3 thread, a submit without `--wait` wakes the
-  thread when the job ends ([T3 binding](../t3-binding.md)). One managed
-  observer per user delivers wakes; never start your own detached waits.
+- **Detached completion:** one managed observer per user delivers wakes.
   `myce wait --observer-status` shows its health; `--observer-arms` lists
   registrations and `--observer-retire SNAPSHOT_ID` removes a settled one.
-- **Long detached job without a wake:** set one check at about twice
-  `runtime.last_accepted_seconds`, verifying state or log growth.
 
 A wake or notification is not accepted output; fetch and check results.
 

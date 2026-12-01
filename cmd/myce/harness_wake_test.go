@@ -41,7 +41,7 @@ func TestHarnessWakeDetection(t *testing.T) {
 
 // MY-52/#1504: a default submit from an agent's shell wakes that agent once
 // when its job finishes, with no notifier setup; a shell with no wake channel
-// is told to hold one background `myce wait`. Laptop-only: `myce dev`.
+// is told to arm its orchestrator's notifier. Laptop-only: `myce dev`.
 func TestDevSubmitWakesSubmitterOnce(t *testing.T) {
 	binary := devTestBinary(t)
 	source, err := filepath.Abs("../..")
@@ -107,7 +107,7 @@ env -u T3CODE_THREAD_ID "$2" run --profile "$profile" --key unbound-fixture > un
 	if strings.Count(wake, "argv:") != 1 || strings.Count(wake, `"delivery_id":`) != 1 {
 		t.Fatalf("want exactly one wake:\n%s", wake)
 	}
-	for _, want := range []string{"argv:thread send thread-under-test -", receipt.JobID, `"status":"succeeded"`, "--wait --out DIR"} {
+	for _, want := range []string{"argv:thread send thread-under-test -", receipt.JobID, `"status":"succeeded"`, "myce result " + receipt.JobID + " --out DIR"} {
 		if !strings.Contains(wake, want) {
 			t.Fatalf("wake lacks %q:\n%s", want, wake)
 		}
@@ -119,7 +119,7 @@ env -u T3CODE_THREAD_ID "$2" run --profile "$profile" --key unbound-fixture > un
 		t.Fatalf("shell without a wake channel armed one: %+v", unbound)
 	}
 	hint, err := os.ReadFile(filepath.Join(project, "unbound.err"))
-	if err != nil || !strings.Contains(string(hint), "run `myce wait "+unbound.JobID+"` once as a background task") {
-		t.Fatalf("no single-wait guidance: %v\n%s", err, hint)
+	if err != nil || !strings.Contains(string(hint), "no receiver for job "+unbound.JobID+"; rerun with the same key and --notify") {
+		t.Fatalf("no notifier guidance: %v\n%s", err, hint)
 	}
 }

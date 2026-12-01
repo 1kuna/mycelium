@@ -39,7 +39,7 @@ func projectDoctorWithAuthority(ctx context.Context, args []string, out, errOut 
 	project := f.Bool("project", false, "diagnose a consumer project, read-only; no installation checks or changes")
 	adapter := f.String("adapter", ".mycelium/adapter.yaml", "project adapter (paths resolve from the current project directory, as with run)")
 	entry := f.String("entry", "", "adapter entry (default: adapter default)")
-	notify := f.String("notify", os.Getenv("MYCE_NOTIFY"), "optional completion notifier executable; checked but never executed")
+	notify := f.String("notify", os.Getenv("MYCE_NOTIFY"), "optional completion destination; checked without sending an event")
 	asJSON := f.Bool("json", false, "structured checks and next action")
 	credentials := installedClientFlags(f)
 	if err := f.Parse(args); err != nil {
@@ -50,7 +50,7 @@ func projectDoctorWithAuthority(ctx context.Context, args []string, out, errOut 
 		return waitError(2, "invalid project doctor options; use myce doctor --project --help")
 	}
 	if !*project || f.NArg() != 0 {
-		return waitError(2, "usage: myce doctor --project [--adapter FILE] [--entry NAME] [--notify EXECUTABLE] [--json]")
+		return waitError(2, "usage: myce doctor --project [--adapter FILE] [--entry NAME] [--notify DESTINATION] [--json]")
 	}
 	checks := []projectDoctorCheck{{Name: "client support", State: "ready", Action: "project doctor, adapter schema 1 and read-only resolve are supported"}}
 	add := func(name, state, owner, action string) {
@@ -169,9 +169,11 @@ func projectDoctorWithAuthority(ctx context.Context, args []string, out, errOut 
 		add("source cleanliness", "ready", "", "source satisfies run's source contract")
 	}
 	if *notify == "" {
-		add("completion", "ready", "", "foreground myce wait is available; notifier is not configured (no delivery will be sent)")
+		add("completion", "ready", "", "no explicit completion destination; workers should use their orchestrator's --notify binding")
 	} else if _, err := resolveProfileNotifier(*notify); err != nil {
-		add("completion", "blocked", "consumer", "provide an executable notifier owned by this thread, or omit --notify and use foreground myce wait")
+		add("completion", "blocked", "consumer", "provide your orchestrator's private webhook binding or executable notifier")
+	} else if strings.HasPrefix(*notify, webhookNotifierPrefix) {
+		add("completion", "ready", "", "private webhook binding is readable and valid; doctor does not send an event")
 	} else {
 		add("completion", "ready", "", "notifier executable exists; delivery and application result checks are not executed by doctor")
 	}

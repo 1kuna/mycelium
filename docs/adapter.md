@@ -176,9 +176,10 @@ profiles to entries with [`myce adapter convert`](#convert-profiles-and-extensio
 
 ## Completion notification
 
-A `myce run` that doesn't wait wakes its submitter once when the job ends,
-through the harness's wake channel (T3 threads: no setup); otherwise it prints
-a `wake:` line naming the one background `myce wait JOB_ID` to hold.
+A detached entry or profile can wake its orchestrator with
+`--notify myce:t3-webhook:/absolute/path/to/binding-file`. Keep the HTTPS
+webhook URL in that private file. See the [T3 binding guide](../skills/mycelium/t3-binding.md).
+A T3 shell with no explicit destination can wake its own thread.
 `--notify=` opts out.
 
 To deliver elsewhere, set `MYCE_NOTIFY` or `--notify EXECUTABLE`: one local
