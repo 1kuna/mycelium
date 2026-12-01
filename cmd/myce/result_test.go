@@ -59,36 +59,14 @@ func TestInstalledClientDevResult(t *testing.T) {
 	backend, _ := url.Parse(d.URL)
 	proxy := httputil.NewSingleHostReverseProxy(backend)
 	var mode atomic.Int32
-	var fileRequests, retryReads, retryDownloads atomic.Int32
+	var retryReads, retryDownloads atomic.Int32
 	retryData := []byte("accepted gate result\n")
 	retryHash := sha256.Sum256(retryData)
 	retryRef := myce.FileRef{SHA256: hex.EncodeToString(retryHash[:]), SizeBytes: int64(len(retryData))}
 	tls := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if mode.Load() == 8 {
-			t.Error("TLS identity failure must prevent authenticated HTTP requests")
-			return
-		}
 		if r.Header.Get("Authorization") != "Bearer "+token {
 			t.Error("missing installed authority")
 			w.WriteHeader(401)
-			return
-		}
-		if mode.Load() == 5 {
-			if r.URL.Path == "/api/jobs/job/recovery-plan" {
-				_ = json.NewEncoder(w).Encode(myce.RecoveryPlan{Execution: myce.Execution{ID: "job", Attempt: 1}, Machine: "worker", Session: "session", Outputs: []string{"nested/out.txt"}})
-				return
-			}
-			fileRequests.Add(1)
-			http.Error(w, "unexpected file transfer", http.StatusBadRequest)
-			return
-		}
-		if mode.Load() == 6 {
-			if r.URL.Path == "/api/jobs/job" {
-				json.NewEncoder(w).Encode(myce.Job{ID: "job", State: "succeeded", OutputRefs: myce.FileManifest{"nested/out.txt": {SHA256: strings.Repeat("a", 64), SizeBytes: 1}}})
-				return
-			}
-			fileRequests.Add(1)
-			http.Error(w, "unexpected transfer", 500)
 			return
 		}
 		if mode.Load() == 7 {
@@ -120,15 +98,6 @@ func TestInstalledClientDevResult(t *testing.T) {
 		if mode.Load() == 3 {
 			w.WriteHeader(410) // Generic expiry, without any #156 dependency.
 			io.WriteString(w, "expired")
-			return
-		}
-		if strings.HasPrefix(r.URL.Path, "/api/files/blobs/") && mode.Load() != 0 {
-			w.Header().Set("ETag", `"`+j.OutputRefs["output"].SHA256+`"`)
-			data := "corrupt! result" // Same length; only SHA-256 can reject it.
-			if mode.Load() == 2 {
-				data = "short"
-			}
-			fmt.Fprint(w, data)
 			return
 		}
 		proxy.ServeHTTP(w, r)
@@ -197,7 +166,7 @@ assert Path(sys.argv[2]).read_text() == "verified result"
 	if output, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("Python installed authority: %v %s", err, strings.ReplaceAll(string(output), token, "[redacted]"))
 	}
-	for _, state := range []int32{1, 2, 3, 4} {
+	for _, state := range []int32{3, 4} {
 		mode.Store(state)
 		dest := filepath.Join(root, fmt.Sprint("rejected-", state))
 		code := "result_download_failed"
@@ -218,37 +187,6 @@ assert Path(sys.argv[2]).read_text() == "verified result"
 		}
 		if _, err := os.Stat(filepath.Join(dest, "output")); !os.IsNotExist(err) {
 			t.Fatal("unverified artifact published")
-		}
-	}
-	mode.Store(5)
-	fileRequests.Store(0)
-	{
-		root, outside := t.TempDir(), t.TempDir()
-		if err := os.WriteFile(filepath.Join(outside, "out.txt"), []byte("outside source root"), 0600); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Symlink(outside, filepath.Join(root, "nested")); err != nil {
-			t.Fatal(err)
-		}
-		err := resultCommand(context.Background(), []string{"recover", "job", "--queue", tls.URL, "--token", token, "--files-from", root, "--key", "containment", "--by", "owner", "--reason", "retained bytes"}, io.Discard)
-		if err == nil || fileRequests.Load() != 0 {
-			t.Fatalf("source escaped --files-from: err=%v file requests=%d", err, fileRequests.Load())
-		}
-	}
-	mode.Store(6)
-	fileRequests.Store(0)
-	{
-		root := t.TempDir()
-		outside := t.TempDir()
-		if err := os.Symlink(outside, filepath.Join(root, "nested")); err != nil {
-			t.Fatal(err)
-		}
-		err := resultCommand(context.Background(), []string{"job", "--queue", tls.URL, "--token", token, "--out", root}, io.Discard)
-		if err == nil || !strings.Contains(err.Error(), "directory") || fileRequests.Load() != 0 {
-			t.Fatalf("link accepted: %v, transfers %d", err, fileRequests.Load())
-		}
-		if files, err := os.ReadDir(outside); err != nil || len(files) != 0 {
-			t.Fatal("outside destination changed", err)
 		}
 	}
 	mode.Store(7)
@@ -272,33 +210,6 @@ assert Path(sys.argv[2]).read_text() == "verified result"
 		}
 		if strings.Contains(diagnostics.String(), "fixture") {
 			t.Fatal("credential printed")
-		}
-	}
-	mode.Store(8)
-	{
-		pinned, err := (myce.Invitation{Version: 1, Fingerprint: strings.Repeat("00", 32), Token: "private-fixture-token"}).Client(tls.URL)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer pinned.HTTP.CloseIdleConnections()
-		for name, client := range map[string]myce.Client{
-			"certificate": {URL: tls.URL, Token: "private-fixture-token"},
-			"pin":         pinned,
-		} {
-			t.Run(name, func(t *testing.T) {
-				ctx, cancel := context.WithTimeout(context.Background(), devTestTimeout)
-				defer cancel()
-				var diagnostics strings.Builder
-				err := waitJobs(ctx, client, []string{"fixture"}, 0, io.Discard, &diagnostics, myce.RealClock{}, waitPause)
-				if exitCode(err) != 2 || ctx.Err() != nil || !strings.Contains(err.Error(), "tls_identity") {
-					t.Fatal("wait did not report a TLS identity failure", err, ctx.Err())
-				}
-				for _, private := range []string{client.Token, tls.URL, "x509"} {
-					if strings.Contains(err.Error()+diagnostics.String(), private) {
-						t.Fatal("wait leaked authority diagnostics")
-					}
-				}
-			})
 		}
 	}
 	mode.Store(0)

@@ -120,7 +120,7 @@ func TestClientResultAtomicReplacement(t *testing.T) {
 	body := []byte("new-result")
 	h := sha256.Sum256(body)
 	ref := FileRef{SHA256: hex.EncodeToString(h[:]), SizeBytes: int64(len(body))}
-	var corrupt atomic.Bool
+	var corruption atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/api/jobs/job" {
 			json.NewEncoder(w).Encode(Job{ID: "job", State: "succeeded", OutputRefs: FileManifest{"result": ref}})
@@ -130,9 +130,12 @@ func TestClientResultAtomicReplacement(t *testing.T) {
 			t.Error("application output used as a resumable partial")
 		}
 		w.Header().Set("ETag", `"`+ref.SHA256+`"`)
-		if corrupt.Load() {
+		switch corruption.Load() {
+		case 1:
 			w.Write([]byte("bad-result"))
-		} else {
+		case 2:
+			w.Write([]byte("short"))
+		default:
 			w.Write(body)
 		}
 	}))
@@ -158,11 +161,13 @@ func TestClientResultAtomicReplacement(t *testing.T) {
 					t.Fatal("wrong result", string(b), err)
 				}
 			}
-			corrupt.Store(true)
-			if err := c.DownloadResult(context.Background(), "job", "result", dest); err == nil {
-				t.Fatal("accepted corrupt result")
+			for _, bad := range []int32{1, 2} {
+				corruption.Store(bad)
+				if err := c.DownloadResult(context.Background(), "job", "result", dest); err == nil {
+					t.Fatal("accepted corrupt or truncated result")
+				}
 			}
-			corrupt.Store(false)
+			corruption.Store(0)
 			b, err := os.ReadFile(dest)
 			if err != nil || string(b) != string(body) {
 				t.Fatal("failed download replaced output", string(b), err)

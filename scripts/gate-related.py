@@ -324,6 +324,7 @@ def select(base):
             packages.setdefault(pathlib.Path('internal/myce'), set()).add('TestStageLocalInputsRejectsEscapingSymlink')
             continue
         if name == 'internal/myce/client_wait_jobs.go':
+            packages.setdefault(pathlib.Path('internal/myce'), set()).add('TestWaitJobsRejectsInvalidTLSAuthority')
             packages.setdefault(pathlib.Path('cmd/myce'), set()).update((
                 'TestCompletionTimedOutWaitKeepsWake', 'TestWaitActionableBlockerThenQuietSuccess',
                 'TestTerminalFindingInWaitAndResult', 'TestScenarioWorker'))
@@ -338,6 +339,7 @@ def select(base):
                 'TestLogsLabelsAttemptsAndEnvironmentFailure', 'TestLogsNoneOperatorOutput', 'TestRunDevEndToEnd'))
             continue
         if name == 'internal/myce/client_result_files.go':
+            packages.setdefault(pathlib.Path('internal/myce'), set()).add('TestClientResultFilesStayUnderSelectedRoot')
             packages.setdefault(pathlib.Path('cmd/myce'), set()).update((
                 'TestInstalledClientDevResult', 'TestTerminalFindingInWaitAndResult', 'TestScenarioWorker'))
             continue
