@@ -12,7 +12,7 @@ import (
 	"os"
 	"path/filepath"
 
-	"mycelium/internal/filestore"
+	"mycelium/internal/jobfiles"
 )
 
 // Bundle maps use the same canonical JSON as Extension.Digest. The existing
@@ -76,8 +76,8 @@ func (s *FileStore) freezeFiles(files *map[string][]byte, ref **FileRef, digest 
 	if err != nil {
 		s.uploadFilesMu.Lock()
 		defer s.uploadFilesMu.Unlock()
-		blobs := filestore.Store{Dir: filepath.Join(s.root, "blobs")}
-		if err := blobs.Put(requestContext(contexts), filestore.Ref(next), bytes.NewReader(data)); err != nil {
+		blobs := jobfiles.Store{Dir: s.root}
+		if err := blobs.Put(requestContext(contexts), jobfiles.Ref(next), bytes.NewReader(data)); err != nil {
 			return err
 		}
 		s.changed(next.SHA256) // Inside the fence, like the allocation.
@@ -130,7 +130,7 @@ func (s *FileStore) hydrateFiles(files *map[string][]byte, ref *FileRef) error {
 	if ref == nil {
 		return nil
 	}
-	if err := ref.validate(); err != nil {
+	if err := ref.Validate(); err != nil {
 		return err
 	}
 	s.restoreMissing(ref.SHA256)

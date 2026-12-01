@@ -12,7 +12,6 @@ import (
 	"strings"
 	"syscall"
 
-	"mycelium/internal/filestore"
 	"mycelium/internal/jobfiles"
 )
 
@@ -94,7 +93,7 @@ func stageJobFileBundle(ctx context.Context, c *SharedInputCache, input SharedIn
 		},
 	}
 	return c.watchBundle(ctx, key, func(ctx context.Context) (string, error) {
-		ctx = filestore.WithCopyProgress(ctx, ctx.Value(ioProgressKey{}).(func()))
+		ctx = jobfiles.WithCopyProgress(ctx, ctx.Value(ioProgressKey{}).(func()))
 		dest, release, err := cache.AcquireBundle(ctx, bundle)
 		if err != nil {
 			return "", err
@@ -105,7 +104,7 @@ func stageJobFileBundle(ctx context.Context, c *SharedInputCache, input SharedIn
 }
 
 func jobFileBundle(c *SharedInputCache, input SharedInput, nasRoot string) jobfiles.Bundle {
-	bundle := jobfiles.Bundle{Key: input.key(), Files: jobFileManifest(input.Manifest), Source: jobfiles.Ref(input.ref()),
+	bundle := jobfiles.Bundle{Key: input.key(), Files: input.Manifest, Source: jobfiles.Ref(input.ref()),
 		Archive: input.Archive, UnpackedBytes: input.UnpackedBytes}
 	if input.ManifestFile != "" {
 		bundle.LoadManifest = func(ctx context.Context) (jobfiles.Manifest, error) {
@@ -147,12 +146,12 @@ func jobBundleManifest(ctx context.Context, c *SharedInputCache, input SharedInp
 	}
 	defer manifest.Close()
 	var data bytes.Buffer
-	actual, err := filestore.Copy(ctx, &data, manifest, input.SizeBytes)
+	actual, err := jobfiles.Copy(ctx, &data, manifest, input.SizeBytes)
 	if err != nil {
 		return nil, err
 	}
 	if actual != jobfiles.Ref(input.ref()) {
-		return nil, filestore.ErrIntegrity
+		return nil, jobfiles.ErrIntegrity
 	}
 	var files jobfiles.Manifest
 	if err := json.Unmarshal(data.Bytes(), &files); err != nil {

@@ -145,7 +145,7 @@ func TestSharedFileInventoryReadsOnlyChanges(t *testing.T) {
 		t.Fatal(err)
 	}
 	matches("interrupted upload resumed")
-	if _, err := store.trashBlob(published.SHA256); err != nil {
+	if _, err := moveBlobToTrashFixture(store, published); err != nil {
 		t.Fatal(err)
 	}
 	matches("blob moved to trash")

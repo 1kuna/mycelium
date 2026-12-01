@@ -97,7 +97,7 @@ func (q *Queue) recoverResult(ctx context.Context, p RecoveryRequest) (*Recovere
 	if !recoveryText(p.Key) || !recoveryText(p.RequestedBy) || !recoveryText(p.Reason) || !recoveryText(p.Source.Location) || (p.Source.Kind != "upload" && p.Source.Kind != "nas") || !safeRelative(p.Source.Location) || len(p.Files) == 0 {
 		return nil, recoveryError(400, "recovery_invalid", "recovery requires key, requester, reason, upload/nas relative source label and named files")
 	}
-	if err := p.Files.validate(); err != nil {
+	if err := p.Files.Validate(); err != nil {
 		return nil, recoveryError(400, "recovery_invalid", err.Error())
 	}
 	p.Files = maps.Clone(p.Files)
@@ -206,7 +206,7 @@ func (a API) registerRecoveredResults(mux *requestMux) {
 }
 
 func (c Client) RecoverResult(ctx context.Context, p RecoveryRequest) (*RecoveredResult, error) {
-	if err := p.Files.validate(); err != nil {
+	if err := p.Files.Validate(); err != nil {
 		return nil, err
 	}
 	var total int64

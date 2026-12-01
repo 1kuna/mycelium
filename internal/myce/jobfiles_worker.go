@@ -10,7 +10,7 @@ import (
 	"mycelium/internal/jobfiles"
 )
 
-func stageJobFile(ctx context.Context, c *FileCache, ref FileRef, dest string) error {
+func (c *FileCache) copyTo(ctx context.Context, ref FileRef, dest string) error {
 	c.mu.Lock()
 	locks, key, err := c.collectionLockStorage()
 	c.mu.Unlock()
@@ -61,7 +61,8 @@ func stageJobFile(ctx context.Context, c *FileCache, ref FileRef, dest string) e
 	return withStagingCause("", ref, "cache_staging", err)
 }
 
-func publishJobResults(ctx context.Context, w Worker, j Job, parent, root string, step, outputName *string) (FileManifest, bool, error) {
+func (w Worker) publishOutputFiles(ctx context.Context, j Job, parent string, step, outputName *string) (FileManifest, bool, error) {
+	root := filepath.Join(attemptPublicationRoot(j, parent), "outputs")
 	*step, *outputName = "output_upload", ""
 	if !modelRootLocalFilesystem(parent) {
 		return nil, false, errors.New("result staging requires local worker storage")
@@ -77,7 +78,7 @@ func publishJobResults(ctx context.Context, w Worker, j Job, parent, root string
 	transfer := jobfiles.ResultTransfer{
 		Directory: root, Parent: parent, Exited: true, LegacySpool: legacySpool, FreezeBeforeUpload: j.Spec.OutputDelivery == asyncNAS,
 		Record: jobfiles.ResultRecord{Owner: owner, Queue: w.Client.URL, Workdir: j.Spec.Run.Workdir, Outputs: j.Spec.Outputs},
-		Inputs: jobFileManifest(jobInputFiles(&j)), Now: w.Client.clock().Now,
+		Inputs: jobInputFiles(&j), Now: w.Client.clock().Now,
 		Reserve: func(ctx context.Context, path string, size int64) (func(), error) {
 			return w.diskBudget.reserve(ctx, path, uint64(size), 0)
 		},
@@ -88,7 +89,7 @@ func publishJobResults(ctx context.Context, w Worker, j Job, parent, root string
 			return ctx.Err()
 		},
 		Prepare: func(ctx context.Context, files, pending jobfiles.Manifest) error {
-			manifest := queueFileManifest(files)
+			manifest := files
 			if j.Spec.OutputDelivery == asyncNAS {
 				*step = "output_reservation"
 				result := Result{Execution: Execution{ID: j.ID, Attempt: j.Attempt}, Machine: j.Machine, Session: j.Session, Success: true, OutputRefs: manifest}
@@ -98,7 +99,7 @@ func publishJobResults(ctx context.Context, w Worker, j Job, parent, root string
 			}
 			if len(pending) > 0 && (j.Spec.OutputDelivery == asyncNAS || outputPatterns(j.Spec.Outputs)) {
 				*step = "output_preflight"
-				err := w.Client.PreflightFileStore(ctx, queueFileManifest(pending))
+				err := w.Client.PreflightFileStore(ctx, pending)
 				// The pending set is deduplicated by digest. A refusal can end
 				// an ordinary attempt only before any digest has been accepted.
 				if j.Spec.OutputDelivery != asyncNAS && fileStoreLimitRefusal(err) {
@@ -139,7 +140,7 @@ func publishJobResults(ctx context.Context, w Worker, j Job, parent, root string
 	if errors.As(err, &upload) {
 		*outputName, _ = outputDeclarationFor(j.Spec.Outputs, upload.Name)
 	}
-	return queueFileManifest(files), false, err
+	return files, false, err
 }
 
 func sendJobFileCheckpoint(ctx context.Context, w Worker, j Job, save FileCheckpoint, migration bool) error {
@@ -158,7 +159,7 @@ func sendJobFileCheckpoint(ctx context.Context, w Worker, j Job, save FileCheckp
 			return w.Client.Call(ctx, http.MethodPost, "/api/files/checkpoint", publication, nil)
 		},
 		Send: func(ctx context.Context, file *os.File, ref jobfiles.Ref) error {
-			return jobFilesTransfer(w.Client).Send(withFileStoreAttempt(ctx, j), file, ref, attemptOutputUploadPurpose)
+			return w.Client.uploadFileReader(withFileStoreAttempt(ctx, j), file, ref, attemptOutputUploadPurpose)
 		},
 	}
 	err := transfer.Publish(ctx, jobFileGeneration(save), migration)
@@ -166,17 +167,6 @@ func sendJobFileCheckpoint(ctx context.Context, w Worker, j Job, save FileCheckp
 		return errCheckpointMirrorPending
 	}
 	return err
-}
-
-func queueFileManifest(files jobfiles.Manifest) FileManifest {
-	if files == nil {
-		return nil
-	}
-	out := make(FileManifest, len(files))
-	for name, ref := range files {
-		out[name] = FileRef(ref)
-	}
-	return out
 }
 
 func (w Worker) publishJobFileExtension(ctx context.Context, j Job, stateDir string) error {
@@ -189,7 +179,7 @@ func (w Worker) publishJobFileExtension(ctx context.Context, j Job, stateDir str
 	transfer := jobfiles.ResultTransfer{
 		Directory: root, Parent: stateDir, Exited: true, FreezeBeforeUpload: true, RetainStage: true,
 		Record: jobfiles.ResultRecord{Owner: owner, Queue: w.Client.URL, Workdir: j.Spec.Run.Workdir, Outputs: j.Spec.Outputs},
-		Inputs: jobFileManifest(jobInputFiles(&j)), Now: w.Client.clock().Now,
+		Inputs: jobInputFiles(&j), Now: w.Client.clock().Now,
 		Reserve: func(ctx context.Context, path string, size int64) (func(), error) {
 			return w.diskBudget.reserve(ctx, path, uint64(size), 0)
 		},
@@ -200,7 +190,7 @@ func (w Worker) publishJobFileExtension(ctx context.Context, j Job, stateDir str
 			return ctx.Err()
 		},
 		Prepare: func(_ context.Context, files, pending jobfiles.Manifest) error {
-			j.OutputRefs = queueFileManifest(files)
+			j.OutputRefs = files
 			return publishJobFileMirror(j, w.JobFileRoot, store.Open, nil)
 		},
 		Upload: func(context.Context, jobfiles.Ref, *os.File) error { return nil },

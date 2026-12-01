@@ -918,7 +918,7 @@ func (c *EnvironmentCache) purgeRetiredKey(onlyKey string) (int64, error) {
 		if onlyKey != "" && key != onlyKey {
 			continue
 		}
-		if !ok || (FileRef{SHA256: key}).validate() != nil {
+		if !ok || (FileRef{SHA256: key}).Validate() != nil {
 			continue
 		}
 		use, err := c.tryLock(key + ".use")
@@ -1144,7 +1144,7 @@ func (c *EnvironmentCache) Acquire(ctx context.Context, r EnvironmentRecipe) (st
 	if r.Target != nil && (r.Target.OS != runtime.GOOS || r.Target.Arch != runtime.GOARCH) {
 		return "", nil, errors.New("environment target does not match this host")
 	}
-	if (FileRef{SHA256: r.Key}).validate() != nil {
+	if (FileRef{SHA256: r.Key}).Validate() != nil {
 		return "", nil, errors.New("invalid environment hash")
 	}
 	if e := c.init(); e != nil {

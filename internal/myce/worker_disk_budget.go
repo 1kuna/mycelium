@@ -10,6 +10,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"mycelium/internal/jobfiles"
 )
 
 // The worker has one ledger, keyed by physical filesystem rather than cache.
@@ -291,15 +293,8 @@ func (b *workerDiskBudget) reclaim(ctx context.Context, volume, path string, nee
 	return errors.Join(refused, err)
 }
 
-// cacheFreeFloorBytes is the free space Mycelium's rebuildable caches leave on
-// their volume so the host can still install and update software (maintainer,
-// 2026-11-26: about 40 GiB on every fleet Mac). On a volume under 160 GiB a
-// quarter of it is the floor instead, so the caches stay usable there; never
-// below the admission floor. Admission does not refuse work because of it.
-const cacheFreeFloorBytes = 40 << 30
-
 func cacheFreeFloor(total uint64) uint64 {
-	return max(min(cacheFreeFloorBytes, total/4), diskFreeFloor(total))
+	return jobfiles.DiskFloor(total)
 }
 
 // evictionCandidates inventories a single volume and borrows any open cache

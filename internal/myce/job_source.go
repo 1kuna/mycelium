@@ -9,7 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"mycelium/internal/filestore"
+	"mycelium/internal/jobfiles"
 )
 
 // Walk each ancestry before replacing a source file. An explicit input must
@@ -102,7 +102,7 @@ func extractJobSourceContext(ctx context.Context, archive, root string) error {
 			return errors.New("source archive contains unsupported file type")
 		}
 	}
-	if err = filestore.ValidateSourceNames(seen, links); err != nil {
+	if err = jobfiles.ValidateSourceNames(seen, links); err != nil {
 		return err
 	}
 	// Publish links after regular files, so no archive member can traverse one.

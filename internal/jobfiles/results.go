@@ -18,8 +18,6 @@ import (
 	"strings"
 	"syscall"
 	"time"
-
-	"mycelium/internal/filestore"
 )
 
 type Attempt struct {
@@ -236,7 +234,7 @@ func (r ResultTransfer) Publish(ctx context.Context) (Manifest, error) {
 		return nil, err
 	}
 	defer journal.Close()
-	local := filestore.Store{Dir: filepath.Join(r.Directory, "blobs")}
+	local := blobStore{Dir: filepath.Join(r.Directory, "blobs")}
 	sourceDir := record.Workdir
 	fromLegacy := false
 	if !record.Frozen && r.LegacySpool != "" {
@@ -288,7 +286,7 @@ func (r ResultTransfer) Publish(ctx context.Context) (Manifest, error) {
 	return record.Files, nil
 }
 
-func (r ResultTransfer) sendRemaining(ctx context.Context, root *os.Root, journal *os.File, local filestore.Store, sourceDir string, record ResultRecord, pending Manifest) error {
+func (r ResultTransfer) sendRemaining(ctx context.Context, root *os.Root, journal *os.File, local blobStore, sourceDir string, record ResultRecord, pending Manifest) error {
 	if r.Now == nil {
 		r.Now = time.Now // Measures transfer service, independent of queue time.
 	}
@@ -341,7 +339,7 @@ func (r ResultTransfer) sendRemaining(ctx context.Context, root *os.Root, journa
 	return first
 }
 
-func (r ResultTransfer) sendOutput(ctx context.Context, local filestore.Store, sourceDir, name string, record ResultRecord, ref Ref) error {
+func (r ResultTransfer) sendOutput(ctx context.Context, local blobStore, sourceDir, name string, record ResultRecord, ref Ref) error {
 	if err := r.Fence(ctx, record.Owner); err != nil {
 		return err
 	}
@@ -448,11 +446,11 @@ func (r ResultTransfer) loadResult(ctx context.Context, root *os.Root) (ResultRe
 	record.Files = make(Manifest, len(names))
 	record.Metadata = make(map[string]string, len(names))
 	for _, name := range names {
-		f, err := filestore.OpenRegular(work, name)
+		f, err := OpenRegular(work, name)
 		if err != nil {
 			return ResultRecord{}, &ResultManifestError{Step: "output_validation", Name: name, Cause: err}
 		}
-		ref, err := filestore.IdentifyOpen(ctx, f)
+		ref, err := IdentifyOpen(ctx, f)
 		if err := errors.Join(err, f.Close()); err != nil {
 			return ResultRecord{}, &ResultManifestError{Step: "output_validation", Name: name, Cause: err}
 		}
@@ -538,7 +536,7 @@ func (r ResultTransfer) readLegacyResult() (Manifest, error) {
 		return nil, err
 	}
 	defer root.Close()
-	f, err := filestore.OpenRegular(root, "manifest.json")
+	f, err := OpenRegular(root, "manifest.json")
 	if err != nil {
 		return nil, err
 	}
@@ -554,12 +552,12 @@ func (r ResultTransfer) readLegacyResult() (Manifest, error) {
 	return saved.Files, ValidateOutputs(r.Record.Outputs, saved.Files)
 }
 
-func (r ResultTransfer) freeze(ctx context.Context, store filestore.Store, frozen bool, sourceDir, name string, ref Ref) error {
+func (r ResultTransfer) freeze(ctx context.Context, store blobStore, frozen bool, sourceDir, name string, ref Ref) error {
 	blob, err := store.Open(ctx, ref)
 	if err == nil {
 		return blob.Close()
 	}
-	if frozen || !errors.Is(err, os.ErrNotExist) && !errors.Is(err, filestore.ErrIntegrity) {
+	if frozen || !errors.Is(err, os.ErrNotExist) && !errors.Is(err, ErrIntegrity) {
 		return err
 	}
 	work, err := os.OpenRoot(sourceDir)
@@ -567,7 +565,7 @@ func (r ResultTransfer) freeze(ctx context.Context, store filestore.Store, froze
 		return err
 	}
 	defer work.Close()
-	source, err := filestore.OpenRegular(work, name)
+	source, err := OpenRegular(work, name)
 	if err != nil {
 		return err
 	}

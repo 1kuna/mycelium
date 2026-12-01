@@ -7,8 +7,6 @@ import (
 	"os"
 	"path/filepath"
 	"time"
-
-	"mycelium/internal/filestore"
 )
 
 type Payload struct {
@@ -90,7 +88,7 @@ func inventoryEntry(root *os.Root, dir, hash string) (Payload, error) {
 		return Payload{}, err
 	}
 	if !info.Mode().IsRegular() {
-		return Payload{}, filestore.ErrIntegrity
+		return Payload{}, ErrIntegrity
 	}
 	payload := Payload{Written: uint64(info.Size()), Size: uint64(info.Size()), Modified: info.ModTime()}
 	if dir != "uploads" {
@@ -115,7 +113,7 @@ func inventoryEntry(root *os.Root, dir, hash string) (Payload, error) {
 		return Payload{}, err
 	}
 	if !meta.Mode().IsRegular() {
-		return Payload{}, filestore.ErrIntegrity
+		return Payload{}, ErrIntegrity
 	}
 	if meta.ModTime().After(payload.Modified) {
 		payload.Modified = meta.ModTime()

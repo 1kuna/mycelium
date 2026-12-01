@@ -5,12 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"mycelium/internal/jobfiles"
 	"net/http"
 	"os"
 	"path/filepath"
 	"sync/atomic"
 	"time"
+
+	"mycelium/internal/jobfiles"
 
 	tus "github.com/tus/tusd/v2/pkg/handler"
 )
@@ -65,7 +66,7 @@ func (q *Queue) claimFileInput(ctx context.Context, s Spec, ref FileRef) (FileIn
 	if !validFileProject(s.Project) {
 		return out, errors.New("input claim requires project")
 	}
-	if err := ref.validate(); err != nil {
+	if err := ref.Validate(); err != nil {
 		return out, err
 	}
 	// Serialize receipt issuance with removal of the matching interrupted upload.
@@ -495,7 +496,7 @@ func (p claimPayloadObservation) lastActivity(claim FileInputClaim) time.Time {
 // upload paths. A release validates the observation before acting on it.
 func (s *FileStore) observeClaimPayload(ref FileRef) (claimPayloadObservation, error) {
 	var out claimPayloadObservation
-	if err := ref.validate(); err != nil {
+	if err := ref.Validate(); err != nil {
 		return out, err
 	}
 	upload := filepath.Join(s.root, "uploads", ref.SHA256)
@@ -529,7 +530,7 @@ func (s *FileStore) statClaimPayload(path string) (os.FileInfo, error) {
 }
 
 func (s *FileStore) legacyPartialInput(ctx context.Context, ref FileRef) (bool, error) {
-	if err := ref.validate(); err != nil {
+	if err := ref.Validate(); err != nil {
 		return false, err
 	}
 	if _, err := s.statClaimPayload(s.blob(ref)); !os.IsNotExist(err) {

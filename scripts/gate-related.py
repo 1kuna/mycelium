@@ -66,8 +66,10 @@ SUPPLEMENTAL_CONSUMERS['internal/myce/fleet_queue_runtime.go'] = (
 for source in ('file_retention', 'file_release', 'file_capacity'):
     SUPPLEMENTAL_CONSUMERS[f'internal/myce/{source}.go'] = ('blob_gc_test.go',)
 
+SUPPLEMENTAL_CONSUMERS['internal/myce/model_store.go'] = ('files_test.go',)
+
 for platform in ('darwin', 'linux', 'other'):
-    SUPPLEMENTAL_CONSUMERS[f'internal/filestore/clone_{platform}.go'] = ('store_test.go',)
+    SUPPLEMENTAL_CONSUMERS[f'internal/jobfiles/clone_{platform}.go'] = ('blob_store_test.go',)
 
 SUPPLEMENTAL_CONSUMERS['internal/myce/worker_file_sweep.go'] = (
     'attempt_files_retention_test.go', 'scratch_retention_test.go',
@@ -261,6 +263,8 @@ def select(base):
         if not name.endswith('.go'):
             continue
         path = pathlib.Path(name)
+        if path.parent == pathlib.Path('internal/filestore') and not path.exists():
+            continue  # The package moved to jobfiles, which selects the replacement tests.
         cli_directory = pathlib.Path('cmd/myce')
         if path.parent == cli_directory or path.parent == pathlib.Path('internal/cli'):
             packages.setdefault(cli_directory, set()).update(
@@ -294,12 +298,12 @@ def select(base):
                 'TestJoinGPUDetection', 'TestJoinDetectionPreservesExplicitOptions',
                 'TestJoinMachineDeviceAllowance', 'TestJoinNoGPUOffersCPU'))
             continue
-        if name in ('internal/filestore/source.go', 'internal/filestore/source_links.go', 'internal/filestore/identify.go'):
-            packages.setdefault(pathlib.Path('internal/filestore'), set()).update((
+        if name in ('internal/jobfiles/source.go', 'internal/jobfiles/source_links.go', 'internal/jobfiles/identify.go'):
+            packages.setdefault(pathlib.Path('internal/jobfiles'), set()).update((
                 'TestProfileSourceExplicitAndStable', 'TestProfileSourceKeepsInTreeSymlinks',
                 'TestProfileSourceBoundsBranchingSymlinks'))
             if path.name == 'identify.go':
-                packages.setdefault(pathlib.Path('internal/filestore'), set()).add('TestFreezePathVerifiesAndCleansPartialFile')
+                packages.setdefault(pathlib.Path('internal/jobfiles'), set()).add('TestFreezePathVerifiesAndCleansPartialFile')
             packages.setdefault(pathlib.Path('internal/myce'), set()).add('TestJobSourceExtractionAndInputCustody')
             packages.setdefault(cli_directory, set()).add('TestScenarioWorker')
             continue
@@ -355,16 +359,33 @@ def select(base):
         if path.parent == pathlib.Path('internal/jobfiles') or name in (
                 'internal/myce/jobfiles_adapter.go', 'internal/myce/jobfiles_bundle.go',
                 'internal/myce/jobfiles_worker.go', 'internal/myce/checkpoint_legacy_compat.go'):
+            if path.parent == pathlib.Path('internal/jobfiles'):
+                test_files = path.parent.glob('*_test.go')
+                packages.setdefault(path.parent, set()).update(
+                    test for source in test_files
+                    for test in re.findall(r'^func (Test\w+)\(', source.read_text(), re.M))
             tests = pathlib.Path('internal/myce/jobfiles_shadow_test.go').read_text()
             core = packages.setdefault(pathlib.Path('internal/myce'), set())
             core.update(re.findall(r'^func (TestScenarioJobFiles\w+)\(', tests, re.M))
             core.add('TestScenario')
+            if path.name in ('transfer.go', 'jobfiles_worker.go'):
+                core.update(('TestDownloadFileRelativeSymlinkedCWD',
+                             'TestInputStagingOutageSurvivesAcknowledgementAndReopen',
+                             'TestLocalFilesQueueStoreAndLateMirrorFence'))
+            if path.name in ('custody.go', 'jobfiles_adapter.go'):
+                core.add('TestLocalFilesPublicationAllowsUnrelatedFileRetirement')
+            if path.name == 'jobfiles_worker.go':
+                core.update(('TestSmallOutputPublicationChangedSourceAndFence',
+                             'TestSmallOutputPublicationRequestsAndResume'))
+            if path.name in ('blobs.go', 'jobfiles_adapter.go'):
+                core.add('TestStagingStorageErrorSurvivesHead')
             if path.name in ('checkpoint_legacy.go', 'checkpoint_legacy_compat.go'):
                 core.update(('TestCheckpointMigrationResumesBothLegacyLayouts',
                              'TestLocalFirstTornAndUnsupportedGenerations',
                              'TestStoredCheckpointDurabilityStalenessAndOutputAcceptance'))
             if path.name in ('bundle.go', 'jobfiles_bundle.go'):
-                core.update(('TestSharedInputsNASTreeAndArchiveConfinement',
+                core.update(('TestSharedInputsReuseTamperAndEviction',
+                             'TestSharedInputsNASTreeAndArchiveConfinement',
                              'TestSharedInputCapacityDetachedCancellationRecovers',
                              'TestEphemeralStoredSharedArchiveAndWarmCacheBypass'))
             packages.setdefault(pathlib.Path('cmd/myce'), set()).add('TestScenarioWorker')

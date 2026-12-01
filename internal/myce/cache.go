@@ -7,14 +7,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"mycelium/internal/filestore"
-	"mycelium/internal/jobfiles"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
 	"syscall"
+
+	"mycelium/internal/jobfiles"
 )
 
 // ModelCache reserves complete copy sizes under one admission lock.
@@ -97,10 +97,10 @@ func (c *ModelCache) proveModelSource(ctx context.Context, model Model, victim s
 		return verifyModelContext(ctx, source, model)
 	}
 	if len(model.Files) == 0 {
-		return c.FileClient.HasFile(ctx, FileRef{model.SHA256, model.SizeBytes})
+		return c.FileClient.HasFile(ctx, FileRef{SHA256: model.SHA256, SizeBytes: model.SizeBytes})
 	}
 	for _, file := range model.Files {
-		if err := c.FileClient.HasFile(ctx, FileRef{file.SHA256, file.SizeBytes}); err != nil {
+		if err := c.FileClient.HasFile(ctx, FileRef{SHA256: file.SHA256, SizeBytes: file.SizeBytes}); err != nil {
 			return err
 		}
 	}
@@ -331,7 +331,7 @@ func (c *ModelCache) Prepare(ctx context.Context, m Model) (string, error) {
 	}
 	if copyErr != nil {
 		r.State, r.Error = "paused", copyErr.Error()
-		if !m.FileStore && (errors.Is(copyErr, filestore.ErrIntegrity) || errors.Is(copyErr, errInvalidBundleCopy)) {
+		if !m.FileStore && (errors.Is(copyErr, jobfiles.ErrIntegrity) || errors.Is(copyErr, errInvalidBundleCopy)) {
 			r.State = "failed"
 			discardErr := c.discard(temp)
 			if discardErr == nil {

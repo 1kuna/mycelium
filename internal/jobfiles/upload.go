@@ -13,8 +13,6 @@ import (
 	"strings"
 	"time"
 
-	"mycelium/internal/filestore"
-
 	tus "github.com/tus/tusd/v2/pkg/handler"
 )
 
@@ -182,7 +180,7 @@ func dataPath(id string) string { return filepath.Join("uploads", id) }
 
 func readUploadInfo(root *os.Root, id string) (tus.FileInfo, error) {
 	path := dataPath(id)
-	f, err := filestore.OpenRegular(root, path+".info")
+	f, err := OpenRegular(root, path+".info")
 	if err != nil {
 		return tus.FileInfo{}, err
 	}
@@ -192,7 +190,7 @@ func readUploadInfo(root *os.Root, id string) (tus.FileInfo, error) {
 		return tus.FileInfo{}, err
 	}
 	if info.ID != id || info.MetaData["sha256"] != id || info.Size < 0 || info.SizeIsDeferred {
-		return tus.FileInfo{}, filestore.ErrIntegrity
+		return tus.FileInfo{}, ErrIntegrity
 	}
 	data, err := root.Lstat(path)
 	if errors.Is(err, os.ErrNotExist) {
@@ -200,14 +198,14 @@ func readUploadInfo(root *os.Root, id string) (tus.FileInfo, error) {
 		// this record until the retry has synced and committed the blob.
 		data, err = root.Lstat(filepath.Join("blobs", id))
 		if err == nil && data.Size() != info.Size {
-			return tus.FileInfo{}, filestore.ErrIntegrity
+			return tus.FileInfo{}, ErrIntegrity
 		}
 	}
 	if err != nil {
 		return tus.FileInfo{}, err
 	}
 	if !data.Mode().IsRegular() || data.Size() > info.Size {
-		return tus.FileInfo{}, filestore.ErrIntegrity
+		return tus.FileInfo{}, ErrIntegrity
 	}
 	info.Offset = data.Size()
 	return info, nil

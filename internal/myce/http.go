@@ -80,7 +80,7 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 	})
 	mux.HandleFunc("GET /api/environments/{key}/reference", func(w http.ResponseWriter, r *http.Request) {
 		key := r.PathValue("key")
-		if (FileRef{SHA256: key}).validate() != nil {
+		if (FileRef{SHA256: key}).Validate() != nil {
 			respond(w, nil, errors.New("invalid environment key"))
 			return
 		}

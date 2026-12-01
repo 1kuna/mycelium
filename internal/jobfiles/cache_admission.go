@@ -12,8 +12,6 @@ import (
 	"strings"
 	"syscall"
 	"time"
-
-	"mycelium/internal/filestore"
 )
 
 type CacheCapacityError struct {
@@ -94,7 +92,7 @@ func (c Cache) admit(ctx context.Context, ref Ref) error {
 			return err
 		}
 		if !info.Mode().IsRegular() || info.Size() > math.MaxInt64-used {
-			return filestore.ErrIntegrity
+			return ErrIntegrity
 		}
 		used += info.Size()
 		if partial && hash == ref.SHA256 {
@@ -108,7 +106,7 @@ func (c Cache) admit(ctx context.Context, ref Ref) error {
 			}
 			if active {
 				if size > math.MaxInt64-held {
-					return filestore.ErrIntegrity
+					return ErrIntegrity
 				}
 				held += size
 				growth += max(0, size-info.Size())
@@ -118,7 +116,7 @@ func (c Cache) admit(ctx context.Context, ref Ref) error {
 		candidates = append(candidates, cacheEntry{name, hash, info.Size(), info.ModTime()})
 	}
 	if prefix > ref.SizeBytes {
-		return filestore.ErrIntegrity
+		return ErrIntegrity
 	}
 	need := ref.SizeBytes - prefix
 	limit, free, err := c.Budget(used)
@@ -184,7 +182,7 @@ func (c Cache) activeReservation(ctx context.Context, hash string) (int64, bool,
 	}
 	value, err := strconv.ParseInt(string(data), 10, 64)
 	if err != nil || value < 0 {
-		return 0, false, filestore.ErrIntegrity
+		return 0, false, ErrIntegrity
 	}
 	return value, true, nil
 }

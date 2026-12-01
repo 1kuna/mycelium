@@ -10,7 +10,7 @@ import (
 	"slices"
 	"strings"
 
-	"mycelium/internal/filestore"
+	"mycelium/internal/jobfiles"
 	"mycelium/internal/myce"
 )
 
@@ -111,11 +111,11 @@ func DiagnoseProject(ctx context.Context, adapter, entry string, authority func(
 		return finish()
 	}
 	adapterPath, _ := filepath.Abs(adapter)
-	if rel, err := filepath.Rel(root, adapterPath); err == nil && filestore.PortablePath(rel) {
+	if rel, err := filepath.Rel(root, adapterPath); err == nil && jobfiles.PortablePath(rel) {
 		p.Source.AdapterFile = rel
 	}
 	add("adapter", "ready", "", "selected entry is valid")
-	if _, _, err := filestore.IdentifySource(ctx, root, p.Source); err != nil {
+	if _, _, err := jobfiles.IdentifySource(ctx, root, p.Source); err != nil {
 		add("source cleanliness", "blocked", "consumer", "commit selected Git HEAD source changes, or fix the declared readable source; live adapter edits and receipts are excluded as in run")
 		checks[len(checks)-1].Evidence = err.Error()
 	} else {

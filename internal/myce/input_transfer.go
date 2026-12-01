@@ -76,7 +76,12 @@ func (c Client) recoverInputTransfer(ctx context.Context, ref FileRef, operation
 		transient := retryTransient(err)
 		var transport *net.OpError
 		if errors.Is(err, errFileTransferDial) || errors.As(err, &transport) && transport.Op == "dial" {
-			unreachable := fmt.Errorf("%w: %w", errInputTransferUnreachable, err)
+			unreachable := withStagingCause("", ref, operation, err).(*stagingError)
+			unreachable.cause = fmt.Errorf("%w: %w", errInputTransferUnreachable, err)
+			unreachable.detail.Error = "storage_unreachable"
+			if contains(stagingOperations, operation) {
+				unreachable.detail.Operation = operation
+			}
 			if pending == nil || operation == "nas_read" || !transient && !errors.Is(err, context.DeadlineExceeded) {
 				return unreachable
 			}

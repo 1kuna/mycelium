@@ -163,27 +163,6 @@ func checkpointModelWriter(j *Job, generation int64, attempt int, tied bool) int
 	return attempt
 }
 
-// Before the start-gate receipt, only the checkpoint writer has legacy
-// usage evidence. Prefer it when eligible. Other routes can still give the
-// consumer an actionable hold.
-func modelResumeWriter(j *Job) string {
-	if !j.Spec.Resumable || len(j.Spec.ModelSnapshots) == 0 || len(j.ResolvedModelSnapshots) > 0 || len(j.Copies) == 0 {
-		return ""
-	}
-	var writer int
-	if j.FileTransport {
-		writer = fileCheckpointModelWriter(j)
-	} else if c := j.CheckpointTarget; c != nil {
-		writer = c.Attempt
-	}
-	for _, copy := range j.Copies {
-		if copy.Attempt == writer && copy.ReleaseConfirmed {
-			return copy.Machine
-		}
-	}
-	return ""
-}
-
 // Older releases retained a cache-use receipt and a release result linked by
 // the worker's attempt spool. Require that exact chain for legacy resumes.
 // Merely finding a declaration or a superset in the cache proves no usage.

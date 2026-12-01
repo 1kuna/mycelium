@@ -8,8 +8,6 @@ import (
 	"path/filepath"
 	"syscall"
 	"time"
-
-	"mycelium/internal/filestore"
 )
 
 // Cache owns disposable worker copies. Destination files are private to the
@@ -57,7 +55,7 @@ func (c Cache) Stage(ctx context.Context, ref Ref, dest string) error {
 		return err
 	}
 	defer releaseCopy()
-	cache := filestore.Store{Dir: c.Dir}
+	cache := blobStore{Dir: c.Dir}
 	materialize := func() (bool, error) {
 		finish := c.measure(ctx, "placement")
 		found, err := cache.Materialize(ctx, ref, dest, func(r io.Reader) io.Reader {
@@ -142,7 +140,7 @@ func (c Cache) Stage(ctx context.Context, ref Ref, dest string) error {
 	}
 	found, err = materialize()
 	if err == nil && !found {
-		err = filestore.ErrIntegrity
+		err = ErrIntegrity
 	}
 	return errors.Join(err, c.used(ref, found))
 }
@@ -160,16 +158,16 @@ func (c Cache) download(ctx context.Context, ref Ref, partial string) (result er
 	defer root.Close()
 	// Download is a transport, so verify its bytes before installing the
 	// canonical cache name. The opened partial survives any subsequent rename.
-	f, err := filestore.OpenRegular(root, filepath.Base(partial))
+	f, err := OpenRegular(root, filepath.Base(partial))
 	if err != nil {
 		return err
 	}
-	actual, verifyErr := filestore.Copy(ctx, io.Discard, f, ref.SizeBytes)
+	actual, verifyErr := Copy(ctx, io.Discard, f, ref.SizeBytes)
 	if err := errors.Join(verifyErr, f.Sync(), f.Close()); err != nil {
 		return err
 	}
 	if actual != ref {
-		return filestore.ErrIntegrity
+		return ErrIntegrity
 	}
 	return ctx.Err()
 }

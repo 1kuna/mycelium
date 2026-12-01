@@ -898,7 +898,7 @@ func TestFileRetentionRetriesRemovalFailure(t *testing.T) {
 		t.Fatal("one removal failure blocked another candidate", err)
 	}
 	// The move succeeded; the purge of its unique trash name failed.
-	entries, err := filepath.Glob(filepath.Join(q.files.trashDir(), a.SHA256+".*"))
+	entries, err := filepath.Glob(filepath.Join(q.files.root, "trash", a.SHA256+".*"))
 	if err != nil || len(entries) != 1 {
 		t.Fatal("failed purge left no trash entry", entries, err)
 	}

@@ -8,13 +8,11 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"reflect"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
 
-	"mycelium/internal/filestore"
 	"mycelium/internal/jobfiles"
 )
 
@@ -24,7 +22,7 @@ func generationDirectory(generation int64) string {
 
 func readFileGeneration(root string) (FileCheckpoint, error) {
 	marker, err := readTimedFileGeneration(root)
-	return FileCheckpoint{Generation: marker.Checkpoint.Number, Files: queueFileManifest(marker.Checkpoint.Files)}, err
+	return FileCheckpoint{Generation: marker.Checkpoint.Number, Files: marker.Checkpoint.Files}, err
 }
 
 func readTimedFileGeneration(root string) (jobfiles.Marker, error) {
@@ -147,7 +145,7 @@ func (w Worker) sendFileGeneration(ctx context.Context, j Job, save FileCheckpoi
 }
 
 func openGenerationFile(root *os.Root, name string, ref FileRef) (*os.File, error) {
-	f, err := filestore.OpenRegular(root, name)
+	f, err := jobfiles.OpenRegular(root, name)
 	if err != nil {
 		return nil, err
 	}
@@ -212,7 +210,7 @@ func disposableFileGeneration(ctx context.Context, path string, save FileCheckpo
 
 func (w Worker) restoreFileGeneration(ctx context.Context, j Job, stage string) error {
 	save := *j.ResumeFiles
-	if err := save.Files.validate(); err != nil {
+	if err := save.Files.Validate(); err != nil {
 		return err
 	}
 	ctx = withFileStoreAttempt(ctx, j)
@@ -225,23 +223,11 @@ func (w Worker) restoreFileGeneration(ctx context.Context, j Job, stage string) 
 		return err
 	}
 	defer release()
-	for name, ref := range save.Files {
-		path := filepath.Join(stage, name)
-		endpoint := "/api/files/checkpoint/resume/" + ref.SHA256
-		if err = w.Client.recoverInputTransfer(ctx, ref, "checkpoint_read", func(c Client) error {
-			return c.downloadFile(ctx, ref, path, endpoint)
-		}); err != nil {
-			return err
-		}
-	}
-	restored, err := readFileGeneration(stage)
-	if err != nil {
-		return err
-	}
-	if !reflect.DeepEqual(restored, save) {
-		return errors.New("restored checkpoint does not match accepted generation")
-	}
-	return nil
+	return jobfiles.RestoreGeneration(ctx, stage, jobFileGeneration(save), func(ctx context.Context, ref jobfiles.Ref, path string) error {
+		return w.Client.recoverInputTransfer(ctx, ref, "checkpoint_read", func(c Client) error {
+			return c.downloadFile(ctx, ref, path, "/api/files/checkpoint/resume/"+ref.SHA256)
+		})
+	})
 }
 
 func (a API) checkpointGenerationDownload(w http.ResponseWriter, r *http.Request) {

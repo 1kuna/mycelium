@@ -1,4 +1,4 @@
-package filestore
+package jobfiles
 
 import (
 	"errors"

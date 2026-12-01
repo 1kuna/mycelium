@@ -11,8 +11,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-
-	"mycelium/internal/filestore"
 )
 
 const (
@@ -75,7 +73,7 @@ func ReadMarker(dir string) (Marker, error) {
 		return Marker{}, err
 	}
 	defer root.Close()
-	file, err := filestore.OpenRegular(root, GenerationMarker)
+	file, err := OpenRegular(root, GenerationMarker)
 	if err != nil {
 		return Marker{}, err
 	}
@@ -195,7 +193,7 @@ func VerifyGeneration(ctx context.Context, expected Generation, open func(contex
 }
 
 // RestoreGeneration stages files in an attempt-private directory. The caller
-// exposes that directory only after this operation succeeds.
+// syncs the staged directory after writing its final acknowledgement.
 func RestoreGeneration(ctx context.Context, dir string, expected Generation, fetch func(context.Context, Ref, string) error) error {
 	if _, err := ValidateManifest(expected.Files); err != nil {
 		return err
@@ -217,12 +215,7 @@ func RestoreGeneration(ctx context.Context, dir string, expected Generation, fet
 	if !equalGeneration(marker.Checkpoint.Generation, expected) {
 		return ErrGenerationConflict
 	}
-	root, err := os.OpenRoot(dir)
-	if err != nil {
-		return err
-	}
-	defer root.Close()
-	return syncGenerationDirectories(ctx, root, expected.Files)
+	return ctx.Err()
 }
 
 func syncGenerationDirectories(ctx context.Context, root *os.Root, files Manifest) error {
@@ -300,7 +293,7 @@ func (x CheckpointTransfer) send(ctx context.Context, generation Generation) err
 	defer root.Close()
 	for _, name := range slices.Sorted(maps.Keys(generation.Files)) {
 		ref := generation.Files[name]
-		f, err := filestore.OpenRegular(root, name)
+		f, err := OpenRegular(root, name)
 		if err != nil {
 			return err
 		}

@@ -97,49 +97,6 @@ func (q *Queue) checkpointOwners(ctx context.Context) (CheckpointOwners, error) 
 	return out, walkErr
 }
 
-// CheckpointControlFile recognizes bounded Mycelium bookkeeping files, not
-// arbitrary contents of a reserved directory or files with probe-like names.
-func CheckpointControlFile(name string, size uint64) bool {
-	if name == checkpointShardMarker {
-		return size <= uint64(len("v1\n"))
-	}
-	if alias, ok := strings.CutPrefix(name, deliveryAliases+"/"); ok {
-		if size != 0 || len(alias) != 64 {
-			return false
-		}
-		for i := range len(alias) {
-			if !lowerHex(alias[i]) {
-				return false
-			}
-		}
-		return true
-	}
-	if strings.Contains(name, "/") || size > uint64(len(storageProbePrefix)+16+1) {
-		return false
-	}
-	if host, ok := strings.CutPrefix(name, ".myce-probe-"); ok {
-		return probeHostSuffix(host, "-queue") || probeHostSuffix(host, "-worker")
-	}
-	if host, ok := strings.CutPrefix(name, ".myce-install-probe-"); ok {
-		return probeHostSuffix(host, "-install") ||
-			size == 0 && (probeHostSuffix(host, "-install.rename") || probeHostSuffix(host, "-install.renamed"))
-	}
-	return false
-}
-
-func probeHostSuffix(value, suffix string) bool {
-	host, ok := strings.CutSuffix(value, suffix)
-	if !ok || host == "" {
-		return false
-	}
-	for _, c := range host {
-		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || strings.ContainsRune("-._", c)) {
-			return false
-		}
-	}
-	return true
-}
-
 const checkpointPurgeDirectory = ".myce-expired-checkpoints"
 
 // DefaultCheckpointExpiryGrace is the grace used in legacy ownership reports.

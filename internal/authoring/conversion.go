@@ -12,9 +12,10 @@ import (
 	"slices"
 	"strings"
 
-	"gopkg.in/yaml.v3"
-	"mycelium/internal/filestore"
+	"mycelium/internal/jobfiles"
 	"mycelium/internal/myce"
+
+	"gopkg.in/yaml.v3"
 )
 
 type ConversionSource struct {
@@ -265,7 +266,7 @@ func convertAdapterProfile(root, path string, keepTargets bool) (string, string,
 	if _, ok := entry["needs"]; ok && reflect.DeepEqual(p.Needs, DefaultNeeds()) {
 		delete(entry, "needs")
 	}
-	if reflect.DeepEqual(p.Source, filestore.Source{Git: "HEAD"}) {
+	if reflect.DeepEqual(p.Source, jobfiles.Source{Git: "HEAD"}) {
 		delete(entry, "source")
 	} else if modes == 0 {
 		notes = append(notes, "no source -> git HEAD (adapter default)")
@@ -476,7 +477,7 @@ func missingConversionBytes(folder string, e myce.Extension) []error {
 	slices.Sort(ordered)
 	var problems []error
 	for _, name := range ordered {
-		if !filestore.PortablePath(name) {
+		if !jobfiles.PortablePath(name) {
 			problems = append(problems, fmt.Errorf("native reference %q must name bundled relative bytes", name))
 			continue
 		}

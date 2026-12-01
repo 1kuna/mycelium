@@ -27,20 +27,7 @@ func preservesLegacyCheckpoint(j *Job, old *FileCheckpoint, save FileCheckpoint)
 	if save.Generation != max(1, old.Generation) {
 		return false
 	}
-	return sameLegacyPayload(*old, save)
-}
-
-func sameLegacyPayload(old, save FileCheckpoint) bool {
-	if len(save.Files) != len(old.Files)+1 {
-		return false
-	}
-	prefix := filepath.Join(generationDirectory(save.Generation), legacyCheckpointFiles)
-	for name, ref := range old.Files {
-		if save.Files[filepath.Join(prefix, name)] != ref {
-			return false
-		}
-	}
-	return true
+	return jobfiles.SameLegacyPayload(jobFileGeneration(*old), jobFileGeneration(save))
 }
 
 func localCheckpointRoot(stateDir string, j Job) string {
@@ -97,7 +84,7 @@ func (w Worker) prepareCheckpointApp(ctx context.Context, j Job) (string, error)
 			return "", err
 		}
 		defer release()
-		if err := jobfiles.MaterializeFiles(ctx, filepath.Join(root, prefix), stage, jobFileManifest(files)); err != nil {
+		if err := jobfiles.MaterializeFiles(ctx, filepath.Join(root, prefix), stage, files); err != nil {
 			return "", err
 		}
 		if j.LegacyCheckpointLayout == "local_first" {
@@ -186,7 +173,7 @@ func (w Worker) prepareMigratedCheckpoint(ctx context.Context, old, local Job, s
 			if legacy.Number != source.generation {
 				return checkpointRefusal("checkpoint_generation_invalid", "legacy checkpoint changed during migration")
 			}
-			save = FileCheckpoint{Generation: legacy.Number, Files: queueFileManifest(legacy.Files)}
+			save = FileCheckpoint{Generation: legacy.Number, Files: legacy.Files}
 			if belowCheckpointFloor(&old, save.Generation) {
 				return &CheckpointFloorMissing{Required: checkpointResumeFloor(&old), Observed: save.Generation}
 			}
@@ -223,7 +210,7 @@ func (w Worker) publishCompatibleCheckpoint(ctx context.Context, j Job) (int64, 
 	if err != nil {
 		return 0, err
 	}
-	current := FileCheckpoint{Generation: marker.Checkpoint.Number, Files: queueFileManifest(marker.Checkpoint.Files)}
+	current := FileCheckpoint{Generation: marker.Checkpoint.Number, Files: marker.Checkpoint.Files}
 	previousLegacy := current.Generation
 	if marker.Checkpoint.LegacyNumber != nil {
 		previousLegacy = *marker.Checkpoint.LegacyNumber
@@ -242,8 +229,8 @@ func (w Worker) publishCompatibleCheckpoint(ctx context.Context, j Job) (int64, 
 		if err != nil {
 			return 0, err
 		}
-		save := FileCheckpoint{Generation: legacy.Number, Files: queueFileManifest(legacy.Files)}
-		if save.Generation >= previousLegacy && !sameLegacyPayload(save, current) {
+		save := FileCheckpoint{Generation: legacy.Number, Files: legacy.Files}
+		if save.Generation >= previousLegacy && !jobfiles.SameLegacyPayload(legacy, marker.Checkpoint.Generation) {
 			if current.Generation == math.MaxInt64 {
 				return 0, errInvalidCheckpointGeneration
 			}

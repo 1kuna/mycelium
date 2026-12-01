@@ -15,6 +15,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"mycelium/internal/jobfiles"
 )
 
 const (
@@ -551,7 +553,7 @@ func TestModelSnapshotSameVolumeClonesAndIgnoresSourceWrites(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	clones := cloneSharedFile(probe, filepath.Join(t.TempDir(), "probe"))
+	clones := jobfiles.CloneFile(probe, filepath.Join(t.TempDir(), "probe"))
 	probe.Close()
 	if err := PrepareStateRoots(w.modelSnapshots.cache.Root); err != nil {
 		t.Fatal(err)

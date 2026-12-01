@@ -1,4 +1,4 @@
-package filestore
+package jobfiles
 
 import (
 	"context"
@@ -32,6 +32,30 @@ func openRegularPath(path string) (*os.File, error) {
 	}
 	defer root.Close()
 	return OpenRegular(root, filepath.Base(path))
+}
+
+// VerifyPath verifies a regular file beneath its resolved parent.
+func VerifyPath(ctx context.Context, path string, expected Ref) error {
+	if err := expected.Validate(); err != nil {
+		return err
+	}
+	f, err := openRegularPath(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if info.Size() != expected.SizeBytes {
+		return ErrIntegrity
+	}
+	actual, err := Copy(ctx, io.Discard, f, expected.SizeBytes)
+	if err == nil && actual != expected {
+		return ErrIntegrity
+	}
+	return err
 }
 
 // FreezePath copies an identified regular file to a new private path. It

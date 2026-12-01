@@ -5,7 +5,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 )
@@ -73,28 +72,5 @@ func TestCheckpointOwnersUseCommittedJobCustody(t *testing.T) {
 	}
 	if len(owners.Jobs) != 3 || owners.Jobs[purged.ID].JobID != "" || owners.Jobs[fileOnly.ID].JobID != "" || owners.Jobs[unstarted.ID].JobID != "" {
 		t.Fatalf("unexpected ownership claims: %+v", owners.Jobs)
-	}
-}
-
-func TestCheckpointControlFileDoesNotHideStrayPayload(t *testing.T) {
-	alias := deliveryAliases + "/" + strings.Repeat("a", 64)
-	for _, entry := range []struct {
-		name string
-		size uint64
-		want bool
-	}{
-		{checkpointShardMarker, 3, true},
-		{checkpointShardMarker, 100, false},
-		{alias, 0, true},
-		{alias, 1, false},
-		{deliveryAliases + "/payload", 0, false},
-		{".myce-probe-fixture-worker", 1, true},
-		{".myce-probe-fixture-worker", 1024, false},
-		{".myce-probe-fixture-worker/data", 0, false},
-		{".myce-install-probe-fixture-install.renamed", 0, true},
-	} {
-		if got := CheckpointControlFile(entry.name, entry.size); got != entry.want {
-			t.Errorf("control file %q (%d bytes) = %t, want %t", entry.name, entry.size, got, entry.want)
-		}
 	}
 }

@@ -127,7 +127,7 @@ func validateWorkerData(s Spec) error {
 		}
 		paths[name] = FileRef{SHA256: strings.Repeat("0", 64)}
 	}
-	if err := paths.validate(); err != nil {
+	if err := paths.Validate(); err != nil {
 		return err
 	}
 	return nil

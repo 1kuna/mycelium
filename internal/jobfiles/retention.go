@@ -31,8 +31,8 @@ func (r Retention) Deadline(now time.Time) time.Time {
 	return r.FinishedAt.Add(r.Age)
 }
 
-// DiskFloor leaves operational room on workers and still lets small local
-// volumes serve tests and portable hosts.
+// DiskFloor is the worker cache floor. On disks below 160 GiB it uses a
+// quarter of the volume, with the same minimum as disk admission.
 func DiskFloor(total uint64) uint64 {
 	return max(min(40<<30, total/4), max(total/100, 256<<20))
 }

@@ -12,8 +12,6 @@ import (
 	"net/http"
 	"strconv"
 	"sync"
-
-	"mycelium/internal/filestore"
 )
 
 const VerifiedUploadHeader = "X-Myce-Verified-Upload"
@@ -239,7 +237,7 @@ func (s *uploadSource) start(offset int64) error {
 	s.started = true
 	if _, err := io.CopyN(io.Discard, s, offset); err != nil {
 		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-			return fmt.Errorf("upload source size or SHA-256 mismatch: %w", filestore.ErrIntegrity)
+			return fmt.Errorf("upload source size or SHA-256 mismatch: %w", ErrIntegrity)
 		}
 		return err
 	}
@@ -256,7 +254,7 @@ func (s *uploadSource) verify(ref Ref) error {
 		return err
 	}
 	if s.short || s.size != ref.SizeBytes || hex.EncodeToString(s.digest.Sum(nil)) != ref.SHA256 {
-		return fmt.Errorf("upload source size or SHA-256 mismatch: %w", filestore.ErrIntegrity)
+		return fmt.Errorf("upload source size or SHA-256 mismatch: %w", ErrIntegrity)
 	}
 	return nil
 }

@@ -11,7 +11,7 @@ import (
 func (c *ModelCache) copyStoredModel(ctx context.Context, temp string, m Model, r *CopyReport, copied *int64) error {
 	before := r.Bytes
 	if len(m.Files) == 0 {
-		if err := c.FileClient.DownloadFile(ctx, FileRef{m.SHA256, m.SizeBytes}, temp); err != nil {
+		if err := c.FileClient.DownloadFile(ctx, FileRef{SHA256: m.SHA256, SizeBytes: m.SizeBytes}, temp); err != nil {
 			return err
 		}
 	} else {
@@ -23,7 +23,7 @@ func (c *ModelCache) copyStoredModel(ctx context.Context, temp string, m Model, 
 			if err := noModelSymlinks(dest, true); err != nil {
 				return err
 			}
-			if err := c.FileClient.DownloadFile(ctx, FileRef{file.SHA256, file.SizeBytes}, dest); err != nil {
+			if err := c.FileClient.DownloadFile(ctx, FileRef{SHA256: file.SHA256, SizeBytes: file.SizeBytes}, dest); err != nil {
 				return err
 			}
 		}

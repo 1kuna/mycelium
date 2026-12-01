@@ -3,9 +3,12 @@ package myce
 import (
 	"context"
 	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
+
+	"mycelium/internal/jobfiles"
 )
 
 // A collector that stops between a move and its verification leaves trash
@@ -19,7 +22,7 @@ func TestFileTrashSweepAfterInterruptedPass(t *testing.T) {
 	submit(t, q, s)
 	clock.Advance(testFileRetention + time.Nanosecond)
 	for _, ref := range []FileRef{orphan, input} {
-		if _, err := q.files.trashBlob(ref.SHA256); err != nil {
+		if _, err := moveBlobToTrashFixture(q.files, ref); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -32,7 +35,7 @@ func TestFileTrashSweepAfterInterruptedPass(t *testing.T) {
 	if _, err := os.Stat(q.files.blob(orphan)); !os.IsNotExist(err) {
 		t.Fatal("unreferenced bytes were restored", err)
 	}
-	if entries, err := q.files.trashEntries(); err != nil || len(entries) != 0 {
+	if entries, err := (jobfiles.Store{Dir: q.files.root}).TrashEntries(); err != nil || len(entries) != 0 {
 		t.Fatal("trash entries remain", entries, err)
 	}
 }
@@ -72,4 +75,11 @@ func TestFileTrashBlockedMoveDoesNotBlockSubmit(t *testing.T) {
 	if _, err := os.Stat(q.files.blob(orphan)); !os.IsNotExist(err) {
 		t.Fatal("unreferenced bytes were not purged", err)
 	}
+}
+
+func moveBlobToTrashFixture(store *FileStore, ref FileRef) (string, error) {
+	entry := filepath.Join(store.root, "trash", ref.SHA256+"."+ID())
+	err := os.Rename(store.blob(ref), entry)
+	store.changed(ref.SHA256)
+	return entry, err
 }

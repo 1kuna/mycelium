@@ -9,24 +9,23 @@ import (
 	"os"
 	"path/filepath"
 	"time"
-
-	"mycelium/internal/filestore"
 )
 
 type BlobRead struct {
-	Store       Store
-	Hash        string
-	Metadata    bool
-	Refresh     bool
-	Scoped      bool
-	Now         func() time.Time
-	Restore     func(string)
-	Expired     func(context.Context, string) bool
-	AcceptHead  func(context.Context, Ref) error
-	RefreshHead func(context.Context, Ref) error
-	Sync        func() error
-	CommitHead  func(context.Context, Ref) error
-	Error       func(http.ResponseWriter, error)
+	Store        Store
+	Hash         string
+	Metadata     bool
+	Refresh      bool
+	Scoped       bool
+	Now          func() time.Time
+	Restore      func(string)
+	Expired      func(context.Context, string) bool
+	AcceptHead   func(context.Context, Ref) error
+	RefreshHead  func(context.Context, Ref) error
+	Sync         func() error
+	CommitHead   func(context.Context, Ref) error
+	Error        func(http.ResponseWriter, error)
+	StorageError func(http.ResponseWriter, string, error)
 }
 
 func (b BlobRead) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -45,13 +44,13 @@ func (b BlobRead) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		blobUnavailable(w, "store_open")
+		b.StorageError(w, "store_open", err)
 		return
 	}
 	defer f.Close()
 	info, err := f.Stat()
 	if err != nil {
-		blobUnavailable(w, "store_stat")
+		b.StorageError(w, "store_stat", err)
 		return
 	}
 	ref := Ref{SHA256: b.Hash, SizeBytes: info.Size()}
@@ -60,13 +59,16 @@ func (b BlobRead) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(ref)
 		return
 	}
-	actual, err := filestore.Copy(r.Context(), io.Discard, f, ref.SizeBytes)
-	if err != nil || actual != ref {
-		blobUnavailable(w, "store_verify")
+	actual, err := Copy(r.Context(), io.Discard, f, ref.SizeBytes)
+	if err == nil && actual != ref {
+		err = ErrIntegrity
+	}
+	if err != nil {
+		b.StorageError(w, "store_verify", err)
 		return
 	}
 	if _, err := f.Seek(0, io.SeekStart); err != nil {
-		blobUnavailable(w, "store_seek")
+		b.StorageError(w, "store_seek", err)
 		return
 	}
 	if b.Refresh {
@@ -80,13 +82,13 @@ func (b BlobRead) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			err = b.refresh(ref)
 		}
 		if err != nil {
-			blobUnavailable(w, "store_sync")
+			b.StorageError(w, "store_sync", err)
 			return
 		}
 	}
 	if b.Sync != nil {
 		if err := b.Sync(); err != nil {
-			blobUnavailable(w, "store_sync")
+			b.StorageError(w, "store_sync", err)
 			return
 		}
 	}
@@ -109,9 +111,4 @@ func (b BlobRead) refresh(ref Ref) error {
 		return err
 	}
 	return errors.Join(touch(root, filepath.Join("blobs", ref.SHA256), b.Now()), syncDir(root, "blobs"), root.Close())
-}
-
-func blobUnavailable(w http.ResponseWriter, operation string) {
-	w.Header().Set("X-Myce-Storage-Operation", operation)
-	writeFailure(w, http.StatusServiceUnavailable, "file_blob_unavailable", "queue blob read failed")
 }

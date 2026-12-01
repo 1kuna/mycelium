@@ -55,7 +55,7 @@ func verifyStoredManifest(ctx context.Context, store *FileStore, ready bool, m F
 	if store == nil {
 		return errors.New("file store unavailable")
 	}
-	if err := m.validate(); err != nil {
+	if err := m.Validate(); err != nil {
 		return err
 	}
 	for _, ref := range m {
@@ -74,22 +74,16 @@ func verifyStoredManifest(ctx context.Context, store *FileStore, ready bool, m F
 	return ctx.Err()
 }
 func (q *Queue) publishCheckpoint(ctx context.Context, p checkpointPublication) error {
-	q.fileLifecycle.RLock()
-	defer q.fileLifecycle.RUnlock()
-	if p.Migration {
-		q.mu.RLock()
-		store := q.files
-		q.mu.RUnlock()
-		return q.publishCurrentJobFileGeneration(ctx, store, p)
-	}
 	q.mu.RLock()
 	j, store := q.s.Jobs[p.ID], q.files
 	localFiles := j != nil && j.Spec.localFiles()
 	localFirst := j != nil && j.Spec.localFirst()
 	q.mu.RUnlock()
-	if localFiles {
-		return q.publishCurrentJobFileGeneration(ctx, store, p)
+	if p.Migration || localFiles {
+		return q.publishJobFileGeneration(ctx, store, p)
 	}
+	q.fileLifecycle.RLock()
+	defer q.fileLifecycle.RUnlock()
 	return q.publishLegacyCheckpoint(ctx, p, localFirst)
 }
 
@@ -149,7 +143,7 @@ func (w Worker) prepareFileCheckpoint(j Job, stateDir string) (string, error) {
 			return "", err
 		}
 	} else if j.ResumeFiles != nil {
-		if err = j.ResumeFiles.Files.validate(); err != nil {
+		if err = j.ResumeFiles.Files.Validate(); err != nil {
 			return "", err
 		}
 		for name, ref := range j.ResumeFiles.Files {

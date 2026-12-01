@@ -5,7 +5,7 @@ import (
 	"os"
 	"path/filepath"
 
-	"mycelium/internal/filestore"
+	"mycelium/internal/jobfiles"
 )
 
 // ReadAdapterEntry selects the recipe and tracks the authored file separately
@@ -42,7 +42,7 @@ func ReadAdapterEntry(file, entry string, platform *string) (Profile, string, []
 		}
 		return Profile{}, "", nil, err
 	}
-	if rel, err := filepath.Rel(root, abs); err == nil && filestore.PortablePath(rel) {
+	if rel, err := filepath.Rel(root, abs); err == nil && jobfiles.PortablePath(rel) {
 		p.Source.AdapterFile = rel
 	}
 	return p, root, selected, nil

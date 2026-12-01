@@ -71,7 +71,7 @@ func (x *modelSnapshotIndex) load(c *SharedInputCache) {
 	x.entries, x.sizes = map[string]SharedInput{}, map[string]uint64{}
 	dirs, _ := os.ReadDir(c.cache.Root)
 	for _, d := range dirs {
-		if !d.IsDir() || (FileRef{SHA256: d.Name()}).validate() != nil {
+		if !d.IsDir() || (FileRef{SHA256: d.Name()}).Validate() != nil {
 			continue
 		}
 		dir := filepath.Join(c.cache.Root, d.Name())

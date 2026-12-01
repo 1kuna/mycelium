@@ -6,7 +6,7 @@ import (
 	"os"
 	"path/filepath"
 
-	"mycelium/internal/filestore"
+	"mycelium/internal/jobfiles"
 )
 
 // StageLocalInputs uploads declared mappings and replaces them with content IDs.
@@ -41,7 +41,7 @@ func (c Client) StageLocalInputs(ctx context.Context, spec *Spec, folder string)
 		if err != nil || !filepath.IsLocal(relative) {
 			return errors.New("input escapes files-from folder")
 		}
-		file, err := filestore.OpenRegular(root, relative)
+		file, err := jobfiles.OpenRegular(root, relative)
 		if err != nil {
 			return err
 		}

@@ -16,7 +16,6 @@ import (
 	"strings"
 	"syscall"
 
-	"mycelium/internal/filestore"
 	"mycelium/internal/jobfiles"
 )
 
@@ -229,7 +228,7 @@ func (c *ModelCache) copyModelFiles(ctx context.Context, source, temp string, m 
 		}
 		ref := jobfiles.Ref{SHA256: strings.ToLower(f.SHA256), SizeBytes: f.SizeBytes}
 		if e = c.copyModelRef(ctx, src, dst, ref, r, copied, cacheKey(m)); e != nil {
-			if errors.Is(e, filestore.ErrIntegrity) {
+			if errors.Is(e, jobfiles.ErrIntegrity) {
 				e = errors.Join(errInvalidBundleCopy, e)
 			}
 			return e

@@ -5,11 +5,12 @@ import (
 	"errors"
 	"log"
 	"maps"
-	"mycelium/internal/jobfiles"
 	"os"
 	"path/filepath"
 	"slices"
 	"time"
+
+	"mycelium/internal/jobfiles"
 )
 
 // Finished jobs' files are kept for 3 days, then reclaimed (MY-47). An explicit
@@ -51,10 +52,6 @@ func (q *Queue) recordBundleUpload(hash string, created bool, contexts ...contex
 	return q.changeUploadMarks(requestContext(contexts), hash, func(m jobfiles.UploadMarks) jobfiles.UploadMarks {
 		return m.Record(jobfiles.BundleUpload, created, q.clock.Now())
 	})
-}
-
-func (q *Queue) markBundleUpload(hash string) {
-	setUploadMark(&q.s.BundleUploads, hash, jobfiles.UploadMark{At: q.clock.Now(), Owned: true})
 }
 
 func (q *Queue) recordFileUpload(hash, purpose string, created bool, contexts ...context.Context) error {
@@ -647,11 +644,6 @@ func (q *Queue) reclaimJobFilesContext(requestCtx context.Context, discoverLegac
 	return errors.Join(interrupted, published)
 }
 
-func (q *Queue) reclaimPublishedFilesContext(requestContexts ...context.Context) error {
-	_, err := q.reclaimPublishedFilesUntil(requestContext(requestContexts), 0)
-	return err
-}
-
 // sharedTurnCurrent reports whether this queue still holds the routable shared
 // turn, so its state is the committed state. A single queue always does.
 func (q *Queue) sharedTurnCurrent(ctx context.Context) bool {
@@ -706,7 +698,7 @@ func (q *Queue) collectPublishedFiles(requestCtx context.Context, need uint64) (
 		upload, bundle bool
 	}
 	current := jobfiles.Store{Dir: store.root}
-	leftovers, err := store.trashEntries()
+	leftovers, err := current.TrashEntries()
 	if err != nil {
 		return 0, err
 	}
@@ -753,7 +745,7 @@ func (q *Queue) collectPublishedFiles(requestCtx context.Context, need uint64) (
 			return 0, requestCtx.Err()
 		}
 		ref := FileRef{SHA256: hash}
-		if ref.validate() != nil {
+		if ref.Validate() != nil {
 			continue
 		}
 		if st, err := os.Lstat(store.blob(ref)); err == nil {

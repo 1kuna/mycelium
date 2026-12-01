@@ -282,7 +282,7 @@ func (s Spec) Validate() error {
 			return reject("job_files_invalid", errors.New("prepared source requires a frozen source archive"))
 		}
 	}
-	if s.ProfileMemory != "" && (!profileMemoryWork(s) || (FileRef{SHA256: s.ProfileMemory}).validate() != nil) {
+	if s.ProfileMemory != "" && (!profileMemoryWork(s) || (FileRef{SHA256: s.ProfileMemory}).Validate() != nil) {
 		return reject("job_profile_invalid", errors.New("profile_memory requires a profile and SHA-256 identity"))
 	}
 	if err := validateDiagnosticSpec(s); err != nil {

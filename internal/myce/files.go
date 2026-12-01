@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"math"
 	"net"
 	"net/http"
@@ -21,7 +22,6 @@ import (
 	"syscall"
 	"time"
 
-	"mycelium/internal/filestore"
 	"mycelium/internal/jobfiles"
 
 	"github.com/tus/tusd/v2/pkg/filelocker"
@@ -29,80 +29,27 @@ import (
 )
 
 // FileRef identifies immutable bytes. Names live in a separate manifest.
-type FileRef struct {
-	SHA256    string `json:"sha256" yaml:"sha256"`
-	SizeBytes int64  `json:"size_bytes" yaml:"size_bytes"`
-}
-type FileManifest map[string]FileRef
+type FileRef = jobfiles.FileRef
+type FileManifest = jobfiles.FileManifest
 
-func (f FileRef) validate() error {
-	return filestore.Ref(f).Validate()
-}
-func (m FileManifest) validate() error {
-	files := make([]ModelFile, 0, len(m))
-	for name, f := range m {
-		if err := f.validate(); err != nil {
-			return err
-		}
-		if !safeRelative(name) {
-			return errors.New("file manifest requires clean relative names")
-		}
-		files = append(files, ModelFile{Path: name, SHA256: f.SHA256, SizeBytes: f.SizeBytes})
-	}
-	if len(files) == 0 {
-		return nil
-	}
-	_, _, err := ModelFilesIdentity(files)
-	return err
-}
 func IdentifyFile(path string) (FileRef, error) {
 	return identifyFileContext(context.Background(), path)
 }
 
 func identifyFileContext(ctx context.Context, path string) (FileRef, error) {
-	ref, err := filestore.IdentifyPath(ctx, path)
+	ref, err := jobfiles.IdentifyPath(ctx, path)
 	return FileRef(ref), err
 }
 
 // IdentifyOpenFile hashes a regular file through its already-open handle.
 func IdentifyOpenFile(ctx context.Context, f *os.File) (FileRef, error) {
-	ref, err := filestore.IdentifyOpen(ctx, f)
+	ref, err := jobfiles.IdentifyOpen(ctx, f)
 	return FileRef(ref), err
 }
 func verifyFile(ctx context.Context, path string, ref FileRef) (verifyErr error) {
 	done := stagingMeasure(ctx, stageVerify)
 	defer func() { done(verifyErr) }()
-	if err := ref.validate(); err != nil {
-		return err
-	}
-	parent, err := filepath.EvalSymlinks(filepath.Dir(path))
-	if err != nil {
-		return err
-	}
-	path = filepath.Join(parent, filepath.Base(path))
-	if err := noModelSymlinks(path, false); err != nil {
-		return err
-	}
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	st, err := f.Stat()
-	if err != nil {
-		return err
-	}
-	if !st.Mode().IsRegular() {
-		return errors.New("file must be regular")
-	}
-	if st.Size() != ref.SizeBytes {
-		return filestore.ErrIntegrity
-	}
-	actual, err := filestore.Copy(ctx, io.Discard, contextReader{ctx, f}, ref.SizeBytes)
-	if err == nil && FileRef(actual) != ref {
-		err = filestore.ErrIntegrity
-	}
-	return err
+	return jobfiles.VerifyPath(ctx, path, ref)
 }
 
 type FileStore struct {
@@ -189,10 +136,8 @@ func (q *Queue) prepareFileStore(root string, limit int64, reserve uint64, contr
 	if err = noModelSymlinks(root, false); err != nil {
 		return nil, err
 	}
-	for _, dir := range []string{root, filepath.Join(root, "blobs"), filepath.Join(root, "uploads"), filepath.Join(root, "trash")} {
-		if err = os.MkdirAll(dir, 0700); err != nil {
-			return nil, err
-		}
+	if _, err = jobfiles.OpenStore(root); err != nil {
+		return nil, err
 	}
 	s := &FileStore{inputClaim: q.inputClaimContext, checkAttempt: q.checkFileStoreAttempt, productionReserve: reserve, admit: q.admitFileUpload, admitCreation: q.admitFileCreation, explainRefusal: q.explainFileStoreRefusal, reservedOutputs: q.reservedOutputBytes, root: root, limit: limit, syncDir: syncWorkerDir, expired: q.expiredBlob, lifecycle: &q.fileLifecycle, clock: q.clock, recordUpload: q.recordFileUpload, publishUpload: q.publishFileUpload, recordBundle: q.recordBundleUpload}
 	s.controlFiles = controlFiles
@@ -262,6 +207,42 @@ func (s *FileStore) refreshBlob(path string, contexts ...context.Context) error 
 		return err
 	}
 	return errors.Join(f.Sync(), f.Close())
+}
+
+// Readers restore an interrupted move's bytes before opening a committed blob.
+func (s *FileStore) restoreMissing(hash string) {
+	if _, err := os.Lstat(s.blob(FileRef{SHA256: hash})); errors.Is(err, os.ErrNotExist) {
+		if err := s.restoreBlob(context.Background(), hash); err != nil && !errors.Is(err, os.ErrNotExist) {
+			log.Printf("file restore failed hash=%s error=%q", hash, err)
+		}
+	}
+}
+
+func (s *FileStore) restoreBlob(ctx context.Context, hash string) error {
+	err := (jobfiles.Store{Dir: s.root}).Restore(ctx, hash)
+	if err == nil {
+		s.changed(hash)
+	}
+	return err
+}
+
+func (s *FileStore) openVerifiedBlob(ctx context.Context, ref FileRef) (*os.File, error) {
+	store := jobfiles.Store{Dir: s.root}
+	f, err := store.Open(ctx, ref)
+	if errors.Is(err, os.ErrNotExist) && s.restoreBlob(ctx, ref.SHA256) == nil {
+		return store.Open(ctx, ref)
+	}
+	return f, err
+}
+
+func (s *FileStore) verify(ctx context.Context, ref FileRef) (verifyErr error) {
+	done := stagingMeasure(ctx, stageVerify)
+	defer func() { done(verifyErr) }()
+	f, err := s.openVerifiedBlob(ctx, ref)
+	if err != nil {
+		return err
+	}
+	return f.Close()
 }
 
 func (s *FileStore) uploadInputClaim(ctx context.Context, ref FileRef, allocate bool) (context.Context, error) {
@@ -920,7 +901,7 @@ func (c Client) HasFile(ctx context.Context, ref FileRef) error {
 func (c Client) hasFile(ctx context.Context, ref FileRef, purpose string) (headErr error) {
 	done := stagingMeasure(ctx, stageBlobHead)
 	defer func() { done(headErr) }()
-	if err := ref.validate(); err != nil {
+	if err := ref.Validate(); err != nil {
 		return err
 	}
 	var headers map[string]string

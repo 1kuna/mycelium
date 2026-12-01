@@ -4,10 +4,8 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"errors"
 	"os"
 	"path/filepath"
-	"reflect"
 	"sort"
 	"sync"
 	"syscall"
@@ -129,48 +127,4 @@ func (c *SharedInputCache) ensure(ctx context.Context, input SharedInput, nasRoo
 	return stageJobFileBundle(ctx, c, input, nasRoot)
 }
 
-// Compare inode/ctime as well as size/mtime: restoring a tampered file's mtime
-// cannot evade detection. Access time is excluded because jobs read these files.
-func sharedSignature(root string) (string, error) {
-	type entry struct {
-		Name   string
-		Size   int64
-		Mode   os.FileMode
-		MTime  int64
-		Inode  uint64
-		Change any
-	}
-	entries := []entry{}
-	err := filepath.WalkDir(root, func(p string, d os.DirEntry, e error) error {
-		if e != nil {
-			return e
-		}
-		info, e := d.Info()
-		if e != nil {
-			return e
-		}
-		if info.Mode()&os.ModeSymlink != 0 {
-			return errors.New("shared cache contains a link")
-		}
-		stat, ok := info.Sys().(*syscall.Stat_t)
-		if !ok {
-			return errors.New("shared cache metadata unavailable")
-		}
-		v := reflect.ValueOf(stat).Elem()
-		ct := v.FieldByName("Ctim")
-		if !ct.IsValid() {
-			ct = v.FieldByName("Ctimespec")
-		}
-		if !ct.IsValid() {
-			return errors.New("shared cache change time unavailable")
-		}
-		name, e := filepath.Rel(root, p)
-		if e != nil {
-			return e
-		}
-		entries = append(entries, entry{name, info.Size(), info.Mode(), info.ModTime().UnixNano(), stat.Ino, ct.Interface()})
-		return nil
-	})
-	return identityHash(entries), err
-}
 func digestBytes(b []byte) string { h := sha256.Sum256(b); return hex.EncodeToString(h[:]) }

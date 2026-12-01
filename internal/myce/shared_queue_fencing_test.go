@@ -18,6 +18,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"mycelium/internal/jobfiles"
 )
 
 func TestSharedQueueMemberReconcilesReleaseBeforeReplacement(t *testing.T) {
@@ -942,7 +944,7 @@ func proofSharedQueueReclaimRestoresLateMove(t *testing.T, store string) {
 	if _, err := os.Stat(next.files.blob(unreferenced)); !os.IsNotExist(err) {
 		t.Fatalf("unreferenced bytes were not purged: %v", err)
 	}
-	if entries, err := next.files.trashEntries(); err != nil || len(entries) != 0 {
+	if entries, err := (jobfiles.Store{Dir: next.files.root}).TrashEntries(); err != nil || len(entries) != 0 {
 		t.Fatalf("trash entries remain: %v %v", entries, err)
 	}
 	if err := next.files.verify(ctx, kept); err != nil {

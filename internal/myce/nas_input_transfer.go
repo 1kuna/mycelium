@@ -6,7 +6,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-
 	"syscall"
 
 	"mycelium/internal/jobfiles"
@@ -62,7 +61,7 @@ func copyNASInput(ctx context.Context, client Client, source, target string, exp
 		hooks := jobFilesTransfer(client, ctx).DownloadHooks
 		hooks.Read = func(io.Reader) io.Reader { return sharedInputReader{ctx, nasInputReader{in, read}, "source"} }
 		opts := jobfiles.InputOptions{
-			Hooks: hooks, Original: original, ResumeUnidentified: resume,
+			Hooks: hooks, Original: original, ResumeUnidentified: resume, TryClone: read == nil,
 			Admit: func(need int64) error {
 				_, free, err := inputCacheBudget(filepath.Dir(target), 0, 0, nil, 0)
 				if err == nil && need > free {
@@ -70,9 +69,6 @@ func copyNASInput(ctx context.Context, client Client, source, target string, exp
 				}
 				return err
 			},
-		}
-		if read == nil {
-			opts.Clone = cloneSharedFile
 		}
 		resume = true
 		_, err = jobfiles.CopyInput(ctx, in, target, declared, opts)

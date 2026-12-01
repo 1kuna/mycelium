@@ -15,8 +15,6 @@ import (
 	"slices"
 	"strings"
 	"syscall"
-
-	"mycelium/internal/filestore"
 )
 
 type Bundle struct {
@@ -213,7 +211,7 @@ func (c BundleCache) prepareStage(ctx context.Context, root *os.Root, stage stri
 			}
 		}
 		if err := c.buildBundle(ctx, root, stage, bundle); err != nil {
-			if errors.Is(err, filestore.ErrIntegrity) && c.DiscardTree != nil {
+			if errors.Is(err, ErrIntegrity) && c.DiscardTree != nil {
 				err = errors.Join(err, c.DiscardTree(context.WithoutCancel(ctx), filepath.Join(c.Dir, stage)))
 			}
 			return "", err
@@ -277,7 +275,7 @@ func (c BundleCache) buildBundle(ctx context.Context, root *os.Root, stage strin
 	if err := c.freezeBundle(ctx, root, dir); err != nil {
 		return err
 	}
-	signature, err := bundleSignature(filepath.Join(c.Dir, dir))
+	signature, err := TreeSignature(filepath.Join(c.Dir, dir), true)
 	if err != nil {
 		return err
 	}
@@ -303,7 +301,7 @@ func (c BundleCache) fetchBundleFile(ctx context.Context, root *os.Root, name, t
 
 func readBundleRecord(ctx context.Context, root *os.Root, name string) (bundleRecord, error) {
 	var ready bundleRecord
-	record, err := filestore.OpenRegular(root, name)
+	record, err := OpenRegular(root, name)
 	if err != nil {
 		return ready, err
 	}
@@ -323,10 +321,10 @@ func (c BundleCache) readyBundle(ctx context.Context, root *os.Root, dir string,
 	if ready.Files == nil ||
 		len(bundle.Files) > 0 && !maps.Equal(bundle.Files, ready.Files) ||
 		len(bundle.Files) == 0 && bundle.Archive == "" && bundle.LoadManifest == nil && !maps.Equal(ready.Files, Manifest{".": bundle.Source}) {
-		return "", nil, filestore.ErrIntegrity
+		return "", nil, ErrIntegrity
 	}
 	payload := filepath.Join(dir, "data")
-	signature, err := bundleSignature(filepath.Join(c.Dir, payload))
+	signature, err := TreeSignature(filepath.Join(c.Dir, payload), true)
 	if err != nil {
 		return "", nil, err
 	}
@@ -353,16 +351,16 @@ func (c BundleCache) readyBundle(ctx context.Context, root *os.Root, dir string,
 }
 
 func verifyAt(ctx context.Context, root *os.Root, name string, ref Ref) error {
-	f, err := filestore.OpenRegular(root, name)
+	f, err := OpenRegular(root, name)
 	if err != nil {
 		return err
 	}
-	actual, err := filestore.Copy(ctx, io.Discard, f, ref.SizeBytes)
+	actual, err := Copy(ctx, io.Discard, f, ref.SizeBytes)
 	if err := errors.Join(err, f.Close()); err != nil {
 		return err
 	}
 	if actual != ref {
-		return filestore.ErrIntegrity
+		return ErrIntegrity
 	}
 	return nil
 }
@@ -385,13 +383,13 @@ func verifyBundle(ctx context.Context, root *os.Root, dir string, files Manifest
 		}
 		ref, ok := files[rel]
 		if !ok {
-			return filestore.ErrIntegrity
+			return ErrIntegrity
 		}
 		seen++
 		return verifyAt(ctx, root, name, ref)
 	})
 	if seen != len(files) && err == nil {
-		return filestore.ErrIntegrity
+		return ErrIntegrity
 	}
 	return err
 }
@@ -410,7 +408,7 @@ func (c BundleCache) freezeBundle(ctx context.Context, root *os.Root, dir string
 			return nil
 		}
 		if !entry.Type().IsRegular() {
-			return filestore.ErrIntegrity
+			return ErrIntegrity
 		}
 		info, err := entry.Info()
 		if err != nil {
@@ -439,8 +437,9 @@ func (c BundleCache) bundleProgress(ctx context.Context) error {
 	return ctx.Err()
 }
 
-func bundleSignature(dir string) (string, error) {
-	// Preserve the predecessor's verification witness format.
+// TreeSignature records inode and change time as well as size and mtime.
+// It preserves the predecessor's on-disk witness format for immutable bundles.
+func TreeSignature(dir string, immutable bool) (string, error) {
 	type entry struct {
 		Name   string
 		Size   int64
@@ -459,8 +458,9 @@ func bundleSignature(dir string) (string, error) {
 			return err
 		}
 		stat, ok := info.Sys().(*syscall.Stat_t)
-		if !ok || !info.IsDir() && !info.Mode().IsRegular() || info.Mode().Perm()&0222 != 0 {
-			return filestore.ErrIntegrity
+		if !ok || info.Mode()&os.ModeSymlink != 0 || immutable &&
+			(!info.IsDir() && !info.Mode().IsRegular() || info.Mode().Perm()&0222 != 0) {
+			return ErrIntegrity
 		}
 		fields := reflect.ValueOf(stat).Elem()
 		change := fields.FieldByName("Ctim")
@@ -485,7 +485,7 @@ func bundleSignature(dir string) (string, error) {
 }
 
 func extractBundle(ctx context.Context, root *os.Root, source, dir, format string, limit int64) (Manifest, error) {
-	f, err := filestore.OpenRegular(root, source)
+	f, err := OpenRegular(root, source)
 	if err != nil {
 		return nil, err
 	}
@@ -542,7 +542,7 @@ func extractBundle(ctx context.Context, root *os.Root, source, dir, format strin
 		if err != nil {
 			return nil, err
 		}
-		ref, err := filestore.Copy(ctx, out, reader, h.Size)
+		ref, err := Copy(ctx, out, reader, h.Size)
 		if err := errors.Join(err, out.Sync(), out.Close()); err != nil {
 			return nil, err
 		}

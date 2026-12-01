@@ -260,7 +260,7 @@ func (q *Queue) fileReleaseMetadata(selection FileReleaseSelection, includeRefer
 	}
 	refs := q.captureFileReferences(true, releasing, hashes, includeReferences)
 	for hash := range hashes {
-		if (FileRef{SHA256: hash}).validate() != nil {
+		if (FileRef{SHA256: hash}).Validate() != nil {
 			return plan, fileReleaseInvalid("invalid retained content identity")
 		}
 		entry := refs[hash]
