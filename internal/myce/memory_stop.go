@@ -46,6 +46,18 @@ func (q *Queue) stopShortMemoryPool(m *Machine, received time.Time, period time.
 		if trigger == "" || !usesAttemptStopForecast(m, pool.Name) {
 			continue
 		}
+		if trigger == "attempt_forecast" && pool.Name == "ram" && q.dedicatedDarwinMemory(m) && len(pool.Attempts) == 1 {
+			// There is no co-resident workload to protect when the one
+			// sampled attempt is the only custodian. The native guard has
+			// a qualified immediate stop at the reserve. Keep actual
+			// shortages actionable, without projecting startup growth or
+			// the unattributed OS residual for a queue round trip and grace.
+			owners := q.hostObligations(host)
+			if len(owners) == 1 && owners[0].Result.Machine == m.ID && owners[0].Result.Session == m.Session &&
+				owners[0].Result.ID == pool.Attempts[0].ID && owners[0].Result.Attempt == pool.Attempts[0].Attempt {
+				continue
+			}
+		}
 		for _, j := range q.liveJobs() {
 			if owner := q.s.Machines[j.Machine]; owner != nil && hostID(owner) == host &&
 				j.State == "stopping" && batchReservesCapacity(j) {

@@ -3,7 +3,6 @@ package myce
 import (
 	"context"
 	"fmt"
-	"runtime"
 	"slices"
 	"strings"
 	"time"
@@ -301,6 +300,9 @@ func (q *Queue) resolvePooledSize(j *Job, m *Machine) pooledCandidateSize {
 		pools.RAM = memoryPoolEstimate{TypicalGB: gb, ChargeGB: gb, Learned: pools.RAM.Learned}
 	}
 	pools.RAM.applyMinimum(pools.MinimumGB)
+	if measuredDarwinMemory(m) && darwinFloorRAM(&pools) {
+		pools.RAM.Alone = true
+	}
 	if learn && !n.cpuOnly() && unifiedCUDA(m) && ramStopKeep(m, "linux") == 0 {
 		// A platform prior or authored hint is not a bound on this work.
 		// Device allocations escape Linux RAM containment on unified CUDA.
@@ -455,6 +457,11 @@ func (q *Queue) pooledBaseKeep(m *Machine) float64 {
 func (q *Queue) pooledKeep(m *Machine) float64 {
 	keep := q.pooledBaseKeep(m)
 	if measuredDarwinMemory(m) {
+		if q.dedicatedDarwinMemory(m) {
+			// Dedicated nodes keep one margin (MY-63). The measured
+			// recovery term covers the node when it exceeds idle variation.
+			return max(keep, darwinStopKeep(m))
+		}
 		return max(keep, darwinStopKeep(m)+m.hostMemoryIdleBurstGB)
 	}
 	if measuredLinuxRAM(m) {
@@ -794,15 +801,19 @@ func (q *Queue) poolCustodyAllows(j *Job, m *Machine) bool {
 	if !pooledMemory(j) {
 		return true
 	}
-	if memoryPools(j).MeasuredRAM && measuredDarwinMemory(m) {
-		return true
-	}
 	for _, obligation := range q.hostObligations(hostID(m)) {
 		if q.poolCustodyConflicts(j, m, obligation) {
 			return false
 		}
 	}
 	return true
+}
+
+// Offers from before the exclusivity rule may still hold the floor without
+// having set Alone. Use the frozen sizing evidence until that attempt releases.
+func darwinFloorRAM(p *MemoryPools) bool {
+	return p != nil && p.MeasuredRAM && p.RAM.ChargeGB == minimumHostMemoryGB &&
+		(p.RAM.Evidence.Level == "unknown" || p.RAM.Evidence.Level == "platform")
 }
 
 func (q *Queue) poolCustodyConflicts(j *Job, m *Machine, obligation HostObligation) bool {
@@ -813,6 +824,25 @@ func (q *Queue) poolCustodyConflicts(j *Job, m *Machine, obligation HostObligati
 		return false // A preparation offer or background copy holds no execution pool.
 	}
 	pools := memoryPools(j)
+	if pools.MeasuredRAM && measuredDarwinMemory(m) {
+		if pools.RAM.Alone || darwinFloorRAM(&pools) {
+			return true
+		}
+		if obligation.Engine != nil || obligation.Preparation {
+			return false
+		}
+		r := obligation.Result
+		peer := q.s.Jobs[r.ID]
+		if peer == nil {
+			return true // No frozen sizing for this unreleased execution.
+		}
+		for _, c := range peer.Copies {
+			if c.Attempt == r.Attempt && c.Machine == r.Machine && c.Session == r.Session {
+				return darwinFloorRAM(c.Memory)
+			}
+		}
+		return r.Attempt != peer.Attempt || r.Machine != peer.Machine || r.Session != peer.Session || darwinFloorRAM(peer.Memory)
+	}
 	if e := obligation.Engine; e != nil {
 		return pools.RAM.Alone || pools.Card != nil && pools.Card.Alone && e.Machine == m.ID && (e.Device == "" || slices.Contains(targetDevices(m), e.Device))
 	}
@@ -824,9 +854,6 @@ func (q *Queue) poolCustodyConflicts(j *Job, m *Machine, obligation HostObligati
 // Exclusivity is part of the ordinary release plan. The final offer still
 // checks real custody and waits for each selected release to be confirmed.
 func (q *Queue) planPoolCustody(j *Job, m *Machine, plan *placementPlan) bool {
-	if pooledMemory(j) && memoryPools(j).MeasuredRAM && measuredDarwinMemory(m) {
-		return true
-	}
 	for _, obligation := range q.hostObligations(hostID(m)) {
 		// The ordinary planner handles preparation releases and the final
 		// admission gate still checks their custody.
@@ -1123,6 +1150,7 @@ func checkMemoryPool(typical, available, keep, pending float64, known bool) erro
 func localPooledAdmission(w Worker, jobs []Job, next Job, models []ModelReport, preparationCores []int) error {
 	pools := memoryPools(&next)
 	nextTarget := localJobMachine(w, next)
+	darwin := pools.MeasuredRAM && machineTarget(&nextTarget).OS == "darwin"
 	cores := frozenCPUCharge(&next)
 	for _, n := range preparationCores {
 		cores += n
@@ -1142,7 +1170,8 @@ func localPooledAdmission(w Worker, jobs []Job, next Job, models []ModelReport, 
 			slices.ContainsFunc(attemptCards(next, w.Machine), func(id string) bool { return slices.Contains(attemptCards(j, w.Machine), id) }) {
 			return refuseAdmission("local_device_reservation", "slots", 1, 0, false)
 		}
-		if (!pools.MeasuredRAM || runtime.GOOS != "darwin") && (pools.RAM.Alone || pooledMemory(&j) && memoryPools(&j).RAM.Alone) {
+		if pools.RAM.Alone || darwin && (darwinFloorRAM(&pools) || darwinFloorRAM(j.Memory)) ||
+			!darwin && pooledMemory(&j) && memoryPools(&j).RAM.Alone {
 			return checkMemoryPool(pools.RAM.TypicalGB, 0, 0, pending, false)
 		}
 	}

@@ -1149,6 +1149,13 @@ func (rt *modelRuntime) checkBatchLaunchMemory(ctx context.Context, launch HostL
 		Worker{Machine: rt.memoryMachine}.acceptMemoryOffer(&job)
 	}
 	pools := memoryPools(&job)
+	if pools.MeasuredRAM && machineTarget(&rt.memoryMachine).OS == "darwin" {
+		for peerKey, peer := range rt.batchSupervisors {
+			if peerKey != key && !peer.admissionReleased.Load() && (darwinFloorRAM(&pools) || darwinFloorRAM(peer.job.Memory)) {
+				return checkMemoryPool(pools.launchRAMGB(), 0, pools.KeepGB, 0, false)
+			}
+		}
+	}
 	if ledger := rt.hostLedger.Load(); ledger != nil {
 		if capacity, reason := cpuCapacity(&rt.memoryMachine); reason == "" && ledger.cores > capacity {
 			return refuseAdmission("aggregate_cpu_allowance", "cores", float64(ledger.cores), float64(capacity), false)
