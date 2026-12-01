@@ -85,3 +85,46 @@ func TestFileCacheCurrentHeadroomAndExplicitLimit(t *testing.T) {
 		t.Fatal("explicit ceiling changed", limit, err)
 	}
 }
+
+func TestWorkerStagesInputsLargerThanConfiguredCacheRetention(t *testing.T) {
+	q, clock := fixture(t)
+	ctx := t.Context()
+	nas := t.TempDir()
+	const body = "input larger than the configured retention ceiling"
+	ref := sharedFixtureFile(t, nas, "input", body)
+	client := Client{URL: testServerForEnvironments(t, q), Token: "test", Clock: clock}
+	if err := client.UploadFile(ctx, filepath.Join(nas, "input"), ref); err != nil {
+		t.Fatal(err)
+	}
+	w := Worker{
+		Clock: clock, Client: client, FileCacheLimit: 1, CheckpointRoot: nas,
+		DiskProbe: func(string) (DiskReading, error) {
+			return DiskReading{TotalBytes: 1 << 30, FreeBytes: 1 << 29}, nil
+		},
+	}
+	state := t.TempDir()
+	if err := PrepareStateRoots(filepath.Join(state, "file-cache")); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.initFileTransfers(ctx, &workerStore{dir: state}); err != nil {
+		t.Fatal(err)
+	}
+	if report := w.sharedInputs.capacityReport(); report == nil || report.FreeBytes < uint64(ref.SizeBytes) {
+		t.Fatalf("worker report still constrained by retention setting: %+v", report)
+	}
+	input := SharedInput{NAS: "input", SHA256: ref.SHA256, SizeBytes: ref.SizeBytes}
+	path, release, err := w.sharedInputs.Acquire(ctx, input, nas)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	dest := filepath.Join(t.TempDir(), "copy")
+	if err := w.fileCache.copyTo(ctx, ref, dest); err != nil {
+		t.Fatal(err)
+	}
+	for _, staged := range []string{path, dest} {
+		if contents, err := os.ReadFile(staged); err != nil || string(contents) != body {
+			t.Fatalf("staged input = %q, err = %v", contents, err)
+		}
+	}
+}

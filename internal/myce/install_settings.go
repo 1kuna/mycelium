@@ -254,7 +254,7 @@ func InstallSettings() []InstallSetting {
 		installSetting("native-exec-root", "NativeExecuteRoots", "operator-granted native read/execute root (absolute; repeat; empty clears)", func(c *ServiceConfig) *[]string { return &c.NativeExecuteRoots }, validateNativeRootPaths),
 		installSetting("gpu-telemetry-helper", "GPUTelemetryHelper", "optional read-only GPU telemetry executable (absolute path; empty disables helper)", func(c *ServiceConfig) *string { return &c.GPUTelemetryHelper }, validateGPUTelemetryHelper),
 		installPath("environment-root", "EnvironmentRoot", "NAS environment root", func(c *ServiceConfig) *string { return &c.EnvironmentRoot }, false),
-		installSetting("file-cache-bytes", "FileCacheBytes", "private file and shared-input cache bytes each (0: automatic)", func(c *ServiceConfig) *int64 { return &c.FileCacheBytes }, func(v int64) error {
+		installSetting("file-cache-bytes", "FileCacheBytes", "combined cache retention ceiling in bytes on shared hosts (0: automatic)", func(c *ServiceConfig) *int64 { return &c.FileCacheBytes }, func(v int64) error {
 			if v < 0 {
 				return errors.New("byte limit must be nonnegative")
 			}

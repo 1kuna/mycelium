@@ -132,7 +132,9 @@ project root, frozen and verified with the job. For large reusable data, put
 an immutable copy on the NAS and declare `shared_inputs.NAME` with `nas`
 (relative to the checkpoint root), `sha256` and `size_bytes`; the worker
 verifies it, stages it locally and sets `$MYCE_INPUT_NAME`. Archives add
-`archive: tar.gz` and `unpacked_bytes`.
+`archive: tar.gz` and `unpacked_bytes`. The worker needs local disk headroom
+for the download and its expansion together. If staging reports insufficient
+space, reduce the input size or ask the host operator to free disk space.
 
 ## Pieces and stages
 

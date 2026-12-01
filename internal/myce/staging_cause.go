@@ -51,6 +51,10 @@ func (d StagingCause) String() string {
 	}
 	if d.Capacity != "" {
 		text += fmt.Sprintf(" capacity=%s required_bytes=%d available_bytes=%d limit_bytes=%d", d.Capacity, d.RequiredBytes, d.AvailableBytes, d.LimitBytes)
+		switch d.Capacity {
+		case "file_cache", "shared_input_cache", "disk_free_floor":
+			text += "; free space on the worker storage volume, use a worker with more disk headroom, or reduce the input size"
+		}
 	}
 	return text
 }

@@ -13,16 +13,15 @@ func (w *Worker) initFileTransfers(ctx context.Context, s *workerStore) error {
 	if root == "" {
 		root = filepath.Join(s.dir, "file-cache")
 	}
-	limit := w.FileCacheLimit
-	if limit < 0 {
-		return errors.New("file cache limit must be positive")
+	if w.FileCacheLimit < 0 {
+		return errors.New("file cache retention limit must be nonnegative")
 	}
-	// Positive EnvironmentCache Limit initializes storage/locks only; automatic
-	// input admission computes the effective budget on every scan.
-	w.fileCache = &FileCache{Root: root, Limit: limit, automatic: limit == 0, Clock: w.Clock, Client: w.Client}
+	// The configured retention ceiling is separate from admission. Stage
+	// against live disk headroom even on workers with an older fixed setting.
+	w.fileCache = &FileCache{Root: root, automatic: true, Clock: w.Clock, Client: w.Client}
 	w.fileCache.budget = w.diskBudget
 	w.fileCache.diskProbe = w.DiskProbe
-	w.sharedInputs = &SharedInputCache{cache: EnvironmentCache{Root: filepath.Join(root, "shared-inputs"), Limit: max(1, limit), Clock: w.Clock}, automatic: limit == 0, Client: w.Client}
+	w.sharedInputs = &SharedInputCache{cache: EnvironmentCache{Root: filepath.Join(root, "shared-inputs"), Limit: 1, Clock: w.Clock}, automatic: true, Client: w.Client}
 	w.sharedInputs.budget = w.diskBudget
 	w.sharedInputs.diskProbe = w.DiskProbe
 	nasRoot := w.CheckpointRoot
