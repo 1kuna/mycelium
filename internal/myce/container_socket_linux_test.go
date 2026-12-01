@@ -88,7 +88,17 @@ func testConnectRuntimeSocket(path string, guarded bool) error {
 }
 
 func TestNativeContainerSocketGuard(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "docker.sock")
+	// Managed test jobs can inherit a TMPDIR longer than Unix sun_path.
+	dir, err := os.MkdirTemp("/tmp", "myce-runtime-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := os.RemoveAll(dir); err != nil {
+			t.Error(err)
+		}
+	})
+	path := filepath.Join(dir, "docker.sock")
 	listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
 	if err != nil {
 		t.Fatal(err)
