@@ -70,9 +70,10 @@ type launchLogWriter struct {
 }
 
 func (w *launchLogWriter) Write(b []byte) (int, error) {
-	if strings.Contains(string(b), "event=slow_launch_authorization") || strings.Contains(string(b), "event=slow_queue_mutex_hold") {
+	line := string(b)
+	if strings.Contains(line, "event=slow_launch_authorization") || strings.Contains(line, "event=slow_queue_mutex_hold") || strings.Contains(line, "event=launch_rejected") {
 		if !w.q.mu.TryLock() {
-			w.t.Error("slow launch logging held the queue lock")
+			w.t.Error("launch logging held the queue lock")
 		} else {
 			w.q.mu.Unlock()
 		}
