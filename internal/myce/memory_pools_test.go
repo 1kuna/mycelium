@@ -115,22 +115,39 @@ func TestMemoryPoolChargeAboveAllowance(t *testing.T) {
 	}
 }
 
-func TestMemoryPoolUnifiedAcceleratorSharesWithoutPrior(t *testing.T) {
+func TestMemoryPoolUnifiedAcceleratorLearnsBeforeSharing(t *testing.T) {
 	q, clock := fixture(t)
 	m := sharedUnifiedMachine()
-	holder := submit(t, q, sharedSpec("experiment", 2))
-	first := assignedJob(machineCheck(t, q, m))
+	checkMemory := func(runs ...*Job) Reply {
+		return r5Check(t, q, m, r5RAM(112, 90), runs...)
+	}
+	checkMemory()
+	known := sharedSpec("experiment", 2)
+	cold := sharedSpec("experiment", 0)
+	cold.Name, cold.Needs.HostMemoryGB, cold.Needs.Memory = "cold", 0, "auto"
+	e := q.currentMemoryEvidence()
+	target := m.Devices[0].machine(m)
+	e.observeExpected(pooledEvidenceKey(&Job{Spec: known}, &target), 23)
+	holder := submit(t, q, known)
+	first := assignedJob(checkMemory())
 	if first == nil || first.ID != holder.ID {
 		t.Fatal("fixture did not admit holder")
 	}
-	cold := sharedSpec("experiment", 0)
-	cold.Name, cold.Needs.HostMemoryGB, cold.Needs.Memory = "cold", 0, "auto"
 	waiter := submit(t, q, cold)
-	second := assignedJob(machineCheck(t, q, m, first))
-	if second == nil || second.ID != waiter.ID || second.Memory.Card != nil || second.Memory.RAM.Alone {
-		t.Fatalf("cold unified job did not share: %+v, %s", second, job(t, q, waiter.ID).Reason)
+	if got := assignedJob(checkMemory(first)); got != nil {
+		t.Fatal("a platform prior was used to share uncontained RAM", got.ID)
 	}
-	if err := localAttemptAdmission(sharedWorker(m, clock), []Job{*first}, *second, nil); err != nil {
+	finish(t, q, first, true)
+	second := assignedJob(checkMemory())
+	if second == nil || second.ID != waiter.ID || second.Memory.Card != nil ||
+		!second.Memory.RAM.Alone || second.Memory.RAM.Evidence.Level != "platform" {
+		t.Fatalf("cold work could not learn on an idle pool: %+v", second)
+	}
+	w := sharedWorker(m, clock)
+	if err := localAttemptAdmission(w, []Job{*first}, *second, nil); err == nil {
+		t.Fatal("launch gate allowed a concurrent attempt")
+	}
+	if err := localAttemptAdmission(w, nil, *second, nil); err != nil {
 		t.Fatal(err)
 	}
 }

@@ -301,6 +301,17 @@ func (q *Queue) resolvePooledSize(j *Job, m *Machine) pooledCandidateSize {
 		pools.RAM = memoryPoolEstimate{TypicalGB: gb, ChargeGB: gb, Learned: pools.RAM.Learned}
 	}
 	pools.RAM.applyMinimum(pools.MinimumGB)
+	if learn && !n.cpuOnly() && unifiedCUDA(m) && ramStopKeep(m, "linux") == 0 {
+		// A platform prior or authored hint is not a bound on this work.
+		// Device allocations escape Linux RAM containment on unified CUDA.
+		// Keep the existing exclusive pool custody until this work has a
+		// measured peak or the worker has qualified immediate stops.
+		switch pools.RAM.Evidence.Level {
+		case "exact", "family":
+		default:
+			pools.RAM.Alone = true
+		}
+	}
 	pools.RAM.capacityAt(ramReach, ramKnown)
 	size := pooledCandidateSize{pools: pools}
 	if !n.cpuOnly() && !m.UnifiedMemory {
