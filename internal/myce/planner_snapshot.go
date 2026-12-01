@@ -651,6 +651,13 @@ func (q *Queue) plannerLaunchWait(j *Job, m *Machine, scan *placementScan) plann
 	}
 	if why := hostFitFailure(m, j.Spec.Needs.MemoryGB, j.Spec.Needs.HostMemoryGB); why != "" {
 		if why == "host memory" {
+			allowance := q.poolAllowance(m)
+			if pooledMemory(j) && (allowance > 0 || m.hostMemoryAllowanceActive || m.HostMemoryBudgetMeasured) &&
+				j.Spec.Needs.HostMemoryGB > allowance {
+				return planner.Reason{Kind: planner.NeedsYou, Code: "memory_capacity",
+					Detail: fmt.Sprintf("RAM needs %.3f GiB (typical %.3f GiB); host allowance %.3f GiB",
+						j.Spec.Needs.HostMemoryGB, memoryPools(j).RAM.TypicalGB, allowance)}
+			}
 			why = "" // The renderer uses the measured terms below.
 		}
 		return planner.Reason{Kind: planner.WaitingForMemory, Machine: m.ID, Pool: "ram",
