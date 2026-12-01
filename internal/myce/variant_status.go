@@ -350,3 +350,11 @@ func (q *Queue) missingVariantAdvice(j *Job) []string {
 	slices.Sort(advice)
 	return slices.Compact(advice)
 }
+
+func (q *Queue) portabilityGapAllowed(j *Job) bool {
+	s := j.Spec
+	return len(s.RequirementReasons) == 0 && len(s.AllowedMachines) == 0 &&
+		len(s.ExcludedMachines) == 0 && len(q.s.Policies[s.Project].AllowedMachines) == 0 &&
+		(s.Needs.GPU == nil || len(s.Needs.GPU.Devices) == 0) &&
+		jobClass(s) != "production" && s.Priority != "production"
+}

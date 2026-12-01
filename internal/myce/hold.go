@@ -179,31 +179,6 @@ func newHold(kind, detail string) *Hold {
 	return &Hold{Kind: kind, Owner: k.owner, Reason: k.reason, Clears: k.clears, Next: k.next, Detail: detail}
 }
 
-func (h *Hold) efficiencyCategory() string {
-	switch h.code {
-	case string(predicateProjectCapacity):
-		return "priority_fairness"
-	case hostAvoidanceHold, checkpointTargetHold, hostMaintenanceJobHold:
-		return "holds"
-	}
-	switch h.Kind {
-	case memoryWaitReason, "memory", "host_memory_headroom", "memory_capacity":
-		return "memory_reservation"
-	case "paused", "needs_owner":
-		return "holds"
-	case "upstream":
-		return "dependency"
-	case "unprepared":
-		return "preparation"
-	case "needs_you", "no_eligible_host":
-		return "authored_platform_targets"
-	case "waiting_for_worker", "model_engine":
-		return "capacity"
-	default:
-		return "unknown"
-	}
-}
-
 // A host or device fence: the kind's defaults, with the operator owning it
 // whenever the producing mechanism says no automatic path will clear it.
 func scopedHold(kind, scope, detail string, operator bool) Hold {

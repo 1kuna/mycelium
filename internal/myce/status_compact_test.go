@@ -28,7 +28,7 @@ func retainedStatusFixture(tb testing.TB, retained int) *Queue {
 	tb.Cleanup(func() { q.Close() })
 	q.s.WorkObservations = map[string]WorkObservation{}
 	q.s.StorageObservations = map[string]StorageObservation{}
-	q.efficiencyView = &EfficiencyReport{At: c.Now(), Coverage: "measured"}
+	q.efficiencyView = &EfficiencyReport{At: c.Now(), Restrictions: []ProjectRestrictions{{Project: "example", UnjustifiedHostPins: 3}}}
 	for i := 0; i < 16; i++ {
 		id := fmt.Sprintf("worker-%02d", i)
 		q.s.Machines[id] = &Machine{ID: id, HostID: id, GPU: "fake", LastSeen: c.Now(), TotalMemoryGB: 24, FreeMemoryGB: 16, HostAvailableMemoryGB: 32, FreeHostMemoryGB: 24}
@@ -39,7 +39,6 @@ func retainedStatusFixture(tb testing.TB, retained int) *Queue {
 		q.s.WorkObservations[id] = WorkObservation{Job: id, Machine: "worker-00", Attempt: 1, Samples: 8, LastSeconds: 20, RecordedAt: c.Now(), Key: ObservationKey{Work: id, Hardware: strings.Repeat("h", 64), Fingerprint: strings.Repeat("f", 64), Environment: strings.Repeat("e", 64), Configuration: strings.Repeat("c", 64)}}
 		q.s.StorageObservations[id] = StorageObservation{RecordedAt: c.Now(), Execution: Execution{ID: id, Attempt: 1}, LowerBoundReason: strings.Repeat("retained evidence ", 32)}
 		q.s.Health.Events = append(q.s.Health.Events, HealthAlert{DeliveryID: id, Kind: "production_attempt_lost", JobID: id, At: c.Now(), Delivered: true})
-		q.efficiencyView.Jobs = append(q.efficiencyView.Jobs, EfficiencyWait{JobID: id, Project: "example", Seconds: map[string]float64{"memory": 30}})
 	}
 	for i := 0; i < 8; i++ {
 		id := fmt.Sprintf("current-%02d", i)
@@ -270,7 +269,7 @@ func TestStatusCompactSectionsAndFull(t *testing.T) {
 				t.Fatal("health omitted")
 			}
 		case "efficiency":
-			if s.Efficiency == nil || len(s.Efficiency.Jobs) != 3 {
+			if s.Efficiency == nil || s.Efficiency.Metrics == nil || s.Efficiency.Metrics.UnjustifiedHostPins != 3 {
 				t.Fatal("efficiency omitted")
 			}
 		case "jobs":
@@ -289,8 +288,7 @@ func TestStatusCompactSectionsAndFull(t *testing.T) {
 		}
 	}
 	compact := readStatusOptions(t, q, "?sections=machines,work,efficiency&compact_evidence=true")
-	if len(compact.WorkCurves) != 0 || compact.Efficiency == nil || compact.Efficiency.Coverage != "measured" ||
-		len(compact.Efficiency.Jobs) != 0 || len(compact.Machines[0].HostHealth.History) != 1 ||
+	if len(compact.WorkCurves) != 0 || compact.Efficiency == nil || len(compact.Efficiency.Restrictions) != 1 || len(compact.Machines[0].HostHealth.History) != 1 ||
 		len(compact.Machines[0].HostHealth.Baseline) != 0 || len(compact.Jobs) != 8 {
 		t.Fatal("compact sections lost live state or included retained evidence")
 	}

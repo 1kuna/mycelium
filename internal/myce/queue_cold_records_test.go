@@ -82,7 +82,7 @@ func TestCompactSettledJobSharesPinnedProjection(t *testing.T) {
 		stored := q.touchJob(j.ID)
 		now := clock.Now()
 		stored.State, stored.ReleaseConfirmed, stored.FinishedAt = "succeeded", true, &now
-		stored.Efficiency = &JobEfficiency{WaitSeconds: map[string]float64{"capacity": 2}}
+		stored.ResourceAttemptsDropped = 2
 		return nil
 	}); err != nil {
 		t.Fatal(err)
@@ -102,7 +102,7 @@ func TestCompactSettledJobSharesPinnedProjection(t *testing.T) {
 	}
 	abort := errors.New("abort")
 	if err := q.update(func() error {
-		q.touchJob(j.ID).Efficiency.WaitSeconds["capacity"] = 4
+		q.touchJob(j.ID).ResourceAttemptsDropped = 4
 		return abort
 	}); err != abort {
 		t.Fatal(err)
@@ -111,13 +111,13 @@ func TestCompactSettledJobSharesPinnedProjection(t *testing.T) {
 		t.Fatal("rollback did not restore the writer index to the pinned projection")
 	}
 	if err := q.update(func() error {
-		q.touchJob(j.ID).Efficiency.WaitSeconds["capacity"] = 3
+		q.touchJob(j.ID).ResourceAttemptsDropped = 3
 		return nil
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if old, latest := published.history.inputs.Efficiency.WaitSeconds["capacity"], q.records.statusHistory[j.ID].inputs.Efficiency.WaitSeconds["capacity"]; old != 2 || latest != 3 {
-		t.Fatalf("pinned and current wait seconds = %v and %v", old, latest)
+	if old, latest := published.history.inputs.ResourceAttemptsDropped, q.records.statusHistory[j.ID].inputs.ResourceAttemptsDropped; old != 2 || latest != 3 {
+		t.Fatalf("pinned and current dropped attempt counts = %v and %v", old, latest)
 	}
 	var count int
 	if err := q.db.QueryRow("SELECT COUNT(*) FROM queue_state WHERE key=?", key).Scan(&count); err != nil || count != 1 {

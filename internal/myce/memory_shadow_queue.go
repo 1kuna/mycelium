@@ -373,8 +373,10 @@ func (q *Queue) observeCurrentMemoryStops(week *MemoryShadowWeek) {
 					break
 				}
 			}
-			if _, burn := attemptBurn(j, a, resources); burn != nil {
-				week.CurrentAttemptHours += *burn / 3600
+			if t := a.LaunchTimings; t != nil && t.CommandStartAt != nil {
+				week.CurrentAttemptHours += max(0, a.EndedAt.Sub(*t.CommandStartAt).Hours())
+			} else if resources != nil {
+				week.CurrentAttemptHours += max(0, resources.ElapsedSeconds) / 3600
 			}
 		}
 	}

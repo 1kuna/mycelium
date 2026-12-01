@@ -492,7 +492,6 @@ type Job struct {
 	CPUObservation          *SharedCPUObservation  `json:"cpu_observation,omitempty"`
 	ResourceAttempts        []AttemptResourceFacts `json:"resource_attempts,omitempty"`
 	ResourceAttemptsDropped int                    `json:"resource_attempts_dropped,omitempty"`
-	Efficiency              *JobEfficiency         `json:"efficiency,omitempty"`
 	Hold                    *Hold                  `json:"hold,omitempty"`
 	// Finding is derived on each read and never persisted; see JobFinding.
 	Finding             *JobFinding            `json:"finding,omitempty"`

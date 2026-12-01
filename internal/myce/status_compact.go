@@ -596,11 +596,6 @@ func trimStatusSections(s *Snapshot, o *statusOptions) {
 // Copy each edited layer because published status can share its evidence.
 func SummarizeStatusEvidence(s *Snapshot) {
 	s.WorkCurves = nil
-	if s.Efficiency != nil {
-		report := *s.Efficiency
-		report.Programs, report.Jobs, report.Predictions, report.Wasted = nil, nil, nil, nil
-		s.Efficiency = &report
-	}
 	s.Machines = slices.Clone(s.Machines)
 	for i, machine := range s.Machines {
 		m := *machine

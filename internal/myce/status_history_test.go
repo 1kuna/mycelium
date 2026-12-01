@@ -87,7 +87,7 @@ func TestStatusHistoryEquivalentAndPinned(t *testing.T) {
 		}
 		q.s.Jobs[j.ID] = j
 	}
-	q.efficiencyView = &EfficiencyReport{Jobs: []EfficiencyWait{}}
+	q.efficiencyView = &EfficiencyReport{}
 	q.calls = map[string]*ModelCall{
 		"call-running": {ID: "call-running", Class: "experiment", Machine: m.ID, Queued: clock.Now()},
 		"call-failed":  {ID: "call-failed", Class: "experiment", Error: "failed", Queued: clock.Now()},

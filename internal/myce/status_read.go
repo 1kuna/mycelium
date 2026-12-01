@@ -434,9 +434,6 @@ func (q *Queue) captureObservationInputs(id string, options *statusOptions, borr
 	s := q.s
 	if id == "" && !borrowSettled {
 		v.efficiencyView = q.efficiencyView
-	} else if id != "" {
-		// Job-only reads never return fleet diagnostics or their baselines.
-		s.EfficiencyHosts, s.EfficiencyHealth, s.StrandedDemand = nil, nil, nil
 	}
 	healthEvents, externalMemory := s.Health.Events, maps.Clone(s.ExternalMemory)
 	s.Health.Events, s.ExternalMemory = nil, nil
@@ -600,10 +597,6 @@ func (q *Queue) captureObservationInputs(id string, options *statusOptions, borr
 			s.Submissions[key] = &copy
 		}
 	}
-	// These diagnostic generations are replaced, never mutated in place.
-	// Their retained-fleet-sized copies do not belong under the queue mutex.
-	efficiencyHealth, strandedDemand := s.EfficiencyHealth, s.StrandedDemand
-	s.EfficiencyHealth, s.StrandedDemand = nil, nil
 	inputs := observationState{State: s, Models: q.models, Environments: q.environments, Calls: q.calls, Unreported: q.unreported}
 	if minimal {
 		inputs.Models, inputs.Environments, inputs.Calls, inputs.Unreported = ModelConfig{}, EnvironmentCatalog{}, nil, nil
@@ -636,12 +629,6 @@ func (q *Queue) captureObservationInputs(id string, options *statusOptions, borr
 	}
 	duration := queueHoldDuration(hold)
 	unlockRequest()
-	if efficiencyHealth != nil {
-		detached.State.EfficiencyHealth = copyObservationValue(reflect.ValueOf(efficiencyHealth)).Interface().(map[string]efficiencyBaseline)
-	}
-	if strandedDemand != nil {
-		detached.State.StrandedDemand = copyObservationValue(reflect.ValueOf(strandedDemand)).Interface().([]StrandedDemand)
-	}
 	if v.efficiencyView != nil {
 		v.efficiencyView = copyObservationValue(reflect.ValueOf(v.efficiencyView)).Interface().(*EfficiencyReport)
 	}
