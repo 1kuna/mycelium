@@ -364,10 +364,12 @@ func resourceKey(j *Job, target ...*Machine) batchResourceKey {
 		id = j.ID
 	}
 	cores := frozenCPUCharge(j)
+	platform := ""
 	if len(target) > 0 {
 		cores = jobCPUCharge(j, target[0])
+		platform = target[0].GPU
 	}
-	return batchResourceKey{j.Spec.Project, j.Spec.Class, j.Spec.Priority, id, j.Spec.Needs.MemoryGB, j.Spec.Needs.HostMemoryGB, cores, sharesDevice(j), pooledMemory(j) && memoryPools(j).RAM.Alone, gpuSharingKey{}}
+	return batchResourceKey{j.Spec.Project, j.Spec.Class, j.Spec.Priority, id, j.Spec.Needs.MemoryGB, j.Spec.Needs.HostMemoryGB, cores, sharesDevice(j, platform), pooledMemory(j) && memoryPools(j).RAM.Alone, gpuSharingKey{}}
 }
 
 func (q *Queue) batchResourcesFitWithScan(j *Job, m *Machine, resources map[batchResourceKey]batchResourceRoom) bool {

@@ -181,7 +181,7 @@ func (w Worker) immediateCardStop(j Job, d MachineDevice) immediateMemoryStop {
 	if d.UnifiedMemory || !validRate(d.TotalMemoryGB) {
 		return immediateMemoryStop{}
 	}
-	if d.Platform == "xpu" && (!pooledMemory(&j) || !measuredCardOffer(memoryPools(&j))) {
+	if d.Platform == "xpu" && (!pooledMemory(&j) || !measuredCardOffer(memoryPools(&j), d.Platform)) {
 		return immediateMemoryStop{}
 	}
 	term := cardStopKeep(d.Platform)

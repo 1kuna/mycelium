@@ -371,7 +371,7 @@ func memoryHintsFit(j *Job, m *Machine) bool {
 			return false
 		}
 	}
-	return p.Card == nil || measuredCardOffer(p) || !memoryHintApplies(*p.Card) || device <= m.FreeMemoryGB
+	return p.Card == nil || measuredCardOffer(p, m.GPU) || !memoryHintApplies(*p.Card) || device <= m.FreeMemoryGB
 }
 
 // Preserve legacy sizing and its retry floor for assignments without
@@ -1114,6 +1114,7 @@ func checkMemoryPool(typical, available, keep, pending float64, known bool) erro
 
 func localPooledAdmission(w Worker, jobs []Job, next Job, models []ModelReport, preparationCores []int) error {
 	pools := memoryPools(&next)
+	nextTarget := localJobMachine(w, next)
 	cores := frozenCPUCharge(&next)
 	for _, n := range preparationCores {
 		cores += n
@@ -1129,7 +1130,7 @@ func localPooledAdmission(w Worker, jobs []Job, next Job, models []ModelReport, 
 		charge, growth := attemptRAMCommitment(&j, owner, sample, now, localJobHostNeed(w, j))
 		held += charge
 		pending += growth
-		if !next.Spec.Needs.cpuOnly() && !j.Spec.Needs.cpuOnly() && (!sharesDevice(&next) || !sharesDevice(&j)) &&
+		if !next.Spec.Needs.cpuOnly() && !j.Spec.Needs.cpuOnly() && (!sharesDevice(&next, nextTarget.GPU) || !sharesDevice(&j, owner.GPU)) &&
 			slices.ContainsFunc(attemptCards(next, w.Machine), func(id string) bool { return slices.Contains(attemptCards(j, w.Machine), id) }) {
 			return refuseAdmission("local_device_reservation", "slots", 1, 0, false)
 		}
@@ -1167,7 +1168,7 @@ func localPooledAdmission(w Worker, jobs []Job, next Job, models []ModelReport, 
 	}
 	for _, id := range attemptCards(next, w.Machine) {
 		var used, held float64
-		measured := measuredCardOffer(pools)
+		measured := measuredCardOffer(pools, nextTarget.GPU)
 		for _, j := range jobs {
 			if !j.ReleaseConfirmed && !j.Spec.Needs.cpuOnly() && slices.Contains(attemptCards(j, w.Machine), id) {
 				sample := w.hostMemorySamples[jobKey(j)]

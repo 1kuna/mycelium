@@ -738,7 +738,7 @@ func (w Worker) startContext(ctx context.Context, s *workerStore, j Job) (starte
 	}
 	if pooledMemory(&j) {
 		pools := memoryPools(&j)
-		if card := pools.Card; measuredCardOffer(pools) {
+		if card := pools.Card; measuredCardOffer(pools, w.Machine.GPU) {
 			cards := w.boundCards()
 			if len(cards) == 0 {
 				return nil, s.recordMemoryWait(j, checkMemoryPool(card.TypicalGB, 0, 0, 0, false))

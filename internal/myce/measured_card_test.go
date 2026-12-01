@@ -6,6 +6,13 @@ import (
 	"time"
 )
 
+func TestMeasuredCardOfferRequiresXPU(t *testing.T) {
+	p := MemoryPools{MeasuredRAM: true, Card: &memoryPoolEstimate{TypicalGB: 1}}
+	if measuredCardOffer(p, "fake") || !measuredCardOffer(p, "xpu") {
+		t.Fatal("measured host RAM must use the live card probe only on XPU")
+	}
+}
+
 func TestMeasuredXPUOfferUsesLiveCardSlackAndStartsAtFloor(t *testing.T) {
 	q, clock := fixture(t)
 	m := r5Machine(0)
@@ -45,7 +52,7 @@ func TestMeasuredXPUOfferUsesLiveCardSlackAndStartsAtFloor(t *testing.T) {
 		t.Fatal(err)
 	}
 	first := assignedJob(r)
-	if first == nil || first.ID != j.ID || first.Memory == nil || !measuredCardOffer(*first.Memory) {
+	if first == nil || first.ID != j.ID || first.Memory == nil || !measuredCardOffer(*first.Memory, m.GPU) {
 		t.Fatalf("expected a measured XPU offer, job hold %+v", job(t, q, j.ID).Hold)
 	}
 	p := first.Memory
@@ -105,7 +112,7 @@ func TestMeasuredXPUGroupSharesOnTheCardWithSlack(t *testing.T) {
 	owner := q.s.Machines[m.ID]
 	seed(groupJob, allocationMachine(owner, []string{"0", "1"}), 18)
 	group := r5Start(t, q, machineCheck(t, q, m), groupJob.ID)
-	if len(group.AllocatedDevices) != 2 || group.Memory == nil || !measuredCardOffer(*group.Memory) || !sharesDevice(group) {
+	if len(group.AllocatedDevices) != 2 || group.Memory == nil || !measuredCardOffer(*group.Memory, m.GPU) || !sharesDevice(group, m.GPU) {
 		t.Fatalf("expected a measured two-card holder, got %v, %+v", group.AllocatedDevices, group.Memory)
 	}
 
