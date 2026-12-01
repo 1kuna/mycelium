@@ -11,7 +11,6 @@ import (
 	"os/signal"
 	"os/user"
 	"path/filepath"
-	"strings"
 	"syscall"
 	"time"
 
@@ -95,21 +94,15 @@ func extensionCommand(args []string) error {
 		if f.NArg() != 1 {
 			return errors.New("extension add requires a small folder")
 		}
-		e, err := myce.ReadExtension(f.Arg(0))
-		if err != nil {
-			return err
-		}
-		// Queue first: a frozen-version refusal must not leave a misleading local add.
+		var publisher *myce.Client
 		if !*local {
-			var registration myce.ExtensionRegistration
-			if err := client.Call(ctx, "POST", "/api/extensions", e, &registration); err != nil {
-				return err
-			}
-			for _, warning := range registration.Warnings {
-				fmt.Fprintln(os.Stderr, "portability advisory: "+warning)
-			}
+			publisher = &client
 		}
-		if err := myce.InstallExtension(*root, e); err != nil {
+		e, warnings, err := myce.AddLocalExtension(ctx, *root, f.Arg(0), publisher)
+		for _, warning := range warnings {
+			fmt.Fprintln(os.Stderr, "portability advisory: "+warning)
+		}
+		if err != nil {
 			return err
 		}
 		fmt.Printf("added %s@%s %s\n", e.Name, e.Version, e.Digest)
@@ -140,15 +133,9 @@ func extensionCommand(args []string) error {
 			if f.NArg() != 1 {
 				return errors.New("check --static requires a folder")
 			}
-			e, err := myce.ReadExtension(f.Arg(0))
+			e, err := myce.CheckExtensionFolder(f.Arg(0), *digest)
 			if err != nil {
 				return fmt.Errorf("FAIL static: %w", err)
-			}
-			if err := myce.StaticCheckExtension(e); err != nil {
-				return fmt.Errorf("FAIL static: %w", err)
-			}
-			if *digest != "" && e.Digest != *digest {
-				return errors.New("FAIL static: digest mismatch")
 			}
 			fmt.Printf("PASS static %s@%s %s (not qualified)\n", e.Name, e.Version, e.Digest)
 			return nil
@@ -171,53 +158,28 @@ func extensionCommand(args []string) error {
 		if err != nil {
 			return err
 		}
-		*host, *platform, *device, *environmentRoot = target.Host, target.Platform, target.Device, target.EnvironmentCache
-		if f.NArg() != 1 || *platform == "" || *timeout <= 0 {
+		if f.NArg() != 1 || target.Platform == "" || *timeout <= 0 {
 			return errors.New("check requires --gpu, positive --timeout and name@version")
 		}
-		extensions, err := myce.LocalExtensions(*root)
+		var reservation *myce.ReservationOptions
+		if *reserve {
+			reservation = &myce.ReservationOptions{Owner: *reserveOwner, Reason: *reserveReason, MaxLifetime: reserveLifetime.String()}
+		}
+		reports, err := myce.CheckInstalledExtension(ctx, client, myce.InstalledExtensionCheck{
+			Root: *root, Selector: f.Arg(0), Digest: *digest, Target: target,
+			EnvironmentLimit: *environmentLimit, Timeout: *timeout, Reservation: reservation,
+		}, os.Stderr)
+		for _, r := range reports {
+			fmt.Println(myce.FormatExtensionReport(r))
+			if r.CheckID != "" {
+				fmt.Printf("check ID %s (queue submission key)\n", r.CheckID)
+			}
+		}
 		if err != nil {
 			return err
 		}
-		for _, e := range extensions {
-			if e.Name+"@"+e.Version != f.Arg(0) {
-				continue
-			}
-			var cache *myce.EnvironmentCache
-			if *environmentRoot != "" {
-				cache = &myce.EnvironmentCache{Root: *environmentRoot, Limit: *environmentLimit}
-			}
-			if *digest != "" && e.Digest != *digest {
-				return errors.New("FAIL: digest mismatch")
-			}
-			var reports []myce.ExtensionReport
-			cache.Fetch = client.DownloadFile
-			if *reserve {
-				reports, err = myce.CheckExtensionReserved(ctx, *root, e, *platform, *device, *host, os.Stderr, cache, client, *timeout, myce.ReservationOptions{Owner: *reserveOwner, Reason: *reserveReason, MaxLifetime: reserveLifetime.String()})
-			} else {
-				reports, err = myce.CheckExtension(ctx, *root, e, *platform, *device, *host, os.Stderr, cache, client, *timeout)
-			}
-			for _, r := range reports {
-				fmt.Println(myce.FormatExtensionReport(r))
-				if r.CheckID != "" {
-					fmt.Printf("check ID %s (queue submission key)\n", r.CheckID)
-				}
-			}
-			if err != nil {
-				if strings.HasPrefix(err.Error(), "never started: ") {
-					return err
-				}
-				return fmt.Errorf("FAIL %s: %w", args[0], err)
-			}
-			for _, r := range reports {
-				if !r.Qualified {
-					return fmt.Errorf("check %s@%s: %s", e.Name, e.Version, r.Reason)
-				}
-			}
-			fmt.Printf("PASS %s %s@%s\n", args[0], e.Name, e.Version)
-			return nil
-		}
-		return errors.New("extension not installed")
+		fmt.Printf("PASS check %s\n", f.Arg(0))
+		return nil
 	default:
 		return errors.New("unknown extension command")
 	}

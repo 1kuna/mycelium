@@ -275,8 +275,10 @@ def select(base):
                 'TestWaitExitsAfterRealParentExit'))
             continue
         if path.parent == pathlib.Path('internal/release') or name == 'internal/cli/release.go':
+            packages.setdefault(pathlib.Path('internal/release'), set()).update((
+                'TestReleaseVerifiedAssemblySigning', 'TestReleaseBuildProfile', 'TestReleaseSignsDarwinBeforeManifest'))
             packages.setdefault(pathlib.Path('cmd/myce'), set()).update((
-                'TestReleaseVerifiedAssemblySigning', 'TestReleaseBuildTargetsList',
+                'TestReleaseBuildTargetsList',
                 'TestReleaseApproveUsesInstalledAuthorityWithoutReconfiguration',
                 'TestReleaseVersionRefusesWrongArtifactProtocolOrTarget'))
             continue
@@ -311,6 +313,27 @@ def select(base):
                 'TestProfilePerItemDev', 'TestProfileLocalSharedInputIdentity',
                 'TestProfileUrgencyOverridesFrozenReceipt', 'TestAdapterStrictSelectedEntryAndLiteralArgs',
                 'TestProfileImportInterruptedAndRecovered', 'TestProfileQueueFailurePersistsIntent'))
+            continue
+        if name == 'internal/myce/extension_local_workflow.go':
+            packages.setdefault(pathlib.Path('cmd/myce'), set()).update((
+                'TestExtensionCLIComposition', 'TestExtensionCLIInstalledRootDefault',
+                'TestExtensionCLIInstalledPinnedAuthority', 'TestExtensionInitAndStaticCLI'))
+            continue
+        if name == 'internal/myce/client_submit_files.go':
+            packages.setdefault(pathlib.Path('cmd/myce'), set()).add('TestScenarioWorker')
+            packages.setdefault(pathlib.Path('internal/myce'), set()).add('TestStageLocalInputsRejectsEscapingSymlink')
+            continue
+        if name == 'internal/myce/client_wait_jobs.go':
+            packages.setdefault(pathlib.Path('cmd/myce'), set()).update((
+                'TestCompletionTimedOutWaitKeepsWake', 'TestWaitActionableBlockerThenQuietSuccess',
+                'TestTerminalFindingInWaitAndResult', 'TestScenarioWorker'))
+            continue
+        if name == 'internal/myce/invite_creation.go':
+            packages.setdefault(pathlib.Path('cmd/myce'), set()).update((
+                'TestInvitePrintsCommandWithoutCredential', 'TestInviteLANPublisherTrust'))
+            continue
+        if name == 'internal/myce/client_result_recovery.go':
+            packages.setdefault(pathlib.Path('cmd/myce'), set()).add('TestInstalledClientDevResult')
             continue
         if name == 'internal/myce/client_authority.go':
             packages.setdefault(pathlib.Path('cmd/myce'), set()).update((
@@ -353,8 +376,21 @@ def select(base):
             packages.setdefault(pathlib.Path('cmd/myce'), set()).update((
                 'TestAdapterConvertNativeStarterAndDogfood', 'TestAdapterConvertQueueReadableInlineLock'))
             continue
+        if name == 'internal/authoring/scaffold.go':
+            packages.setdefault(pathlib.Path('cmd/myce'), set()).update((
+                'TestInitResumableTemplate', 'TestInitWritesOneEntryFromTheLock'))
+            continue
+        if name == 'internal/authoring/doctor.go':
+            packages.setdefault(pathlib.Path('internal/authoring'), set()).update((
+                'TestProjectDoctorHolds', 'TestProjectDoctorReviewCapacityRemedy',
+                'TestProjectDoctorReviewDiagnosticSecret', 'TestProjectDoctorReviewInvalidAdapterSecret',
+                'TestProjectDoctorReviewBadRequestIsConsumerFix'))
+            packages.setdefault(pathlib.Path('cmd/myce'), set()).update((
+                'TestProjectDoctorHelpDoesNotProbe', 'TestScenarioWorker'))
+            continue
         if path.parent == pathlib.Path('internal/authoring'):
-            packages.setdefault(pathlib.Path('internal/authoring'), set()).add('TestAdapterQuality')
+            packages.setdefault(pathlib.Path('internal/authoring'), set()).update((
+                'TestAdapterQuality', 'TestAdapterDeclaredIsolation', 'TestWallTimeAdapterLowering'))
             packages.setdefault(pathlib.Path('cmd/myce'), set()).update((
                 'TestAdapterStrictSelectedEntryAndLiteralArgs', 'TestAdapterNativeRecipeBeforeResultWrapping',
                 'TestProfileRequirementReasonsResolveAndAdapterSchema', 'TestRequirementReasonsRawJobStaleInventory',

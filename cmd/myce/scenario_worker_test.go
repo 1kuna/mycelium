@@ -39,6 +39,8 @@ func TestScenarioWorker(t *testing.T) {
 		switch scenarioName {
 		case "checkpoint-move":
 			runWorkerMoveScenario(t, ctx, client, root, runCLI)
+		case "cancel-by-key":
+			runWorkerCancelScenario(t, ctx, client, runCLI)
 		case "source-staging":
 			runWorkerSourceScenario(t, client, root, runCLI)
 		default:
@@ -46,7 +48,7 @@ func TestScenarioWorker(t *testing.T) {
 		}
 		return
 	}
-	for _, scenarioName := range []string{"checkpoint-move", "source-staging"} {
+	for _, scenarioName := range []string{"checkpoint-move", "source-staging", "cancel-by-key"} {
 		t.Run(scenarioName, func(t *testing.T) { runDevWorkerScenario(t, scenarioName) })
 	}
 }
@@ -281,6 +283,43 @@ else:
 	}
 }
 
+func runWorkerCancelScenario(t *testing.T, ctx context.Context, client scenario.Client, runCLI func(string, ...string) ([]byte, error)) {
+	// A caller can cancel a running submission even if it lost the submit reply.
+	cancellable := scenario.Spec{Name: "cancellable-command", Project: "scenarios", SubmissionKey: "cancel-running"}
+	cancellable.Run.Command = []string{"sleep", "300"}
+	cancelled, err := client.Submit(ctx, cancellable)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for {
+		job, err := client.GetJobForStatus(ctx, cancelled.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if job.StartedAt != nil && job.State == "running" {
+			break
+		}
+		if err = waitPause(ctx, 50*time.Millisecond); err != nil {
+			t.Fatalf("cancellable job did not start (state %s): %v", job.State, err)
+		}
+	}
+	ack, err := runCLI(client.URL, "cancel", "--project", cancellable.Project, "--key", cancellable.SubmissionKey, "--wait")
+	var release struct {
+		JobID      string `json:"job_id"`
+		State      string `json:"state"`
+		Release    string `json:"release"`
+		WillNotRun bool   `json:"will_not_run"`
+	}
+	if err != nil || json.Unmarshal(ack, &release) != nil || release.JobID != cancelled.ID ||
+		release.State != "cancelled" || release.Release != "confirmed" || !release.WillNotRun {
+		t.Fatalf("cancel by key: %v\n%s", err, ack)
+	}
+	replay, err := client.Submit(ctx, cancellable)
+	if err != nil || replay.ID != cancelled.ID || replay.State != "cancelled" || replay.Attempt != 1 {
+		t.Fatalf("cancelled submission replay: %+v (%v)", replay, err)
+	}
+}
+
 func runWorkerSourceScenario(t *testing.T, client scenario.Client, root string, runCLI func(string, ...string) ([]byte, error)) {
 	for _, tc := range []struct{ kind, document string }{
 		{
@@ -323,6 +362,35 @@ entries:
 					t.Fatal(err)
 				}
 			}
+			if tc.kind == "adapter" {
+				before, err := os.ReadFile(filepath.Join(root, "adapter.yaml"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				upstream, err := url.Parse(client.URL)
+				if err != nil {
+					t.Fatal(err)
+				}
+				proxy := httputil.NewSingleHostReverseProxy(upstream)
+				readOnly := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.Method == http.MethodGet && r.URL.Path == "/api/ping" || r.Method == http.MethodPost && r.URL.Path == "/api/resolve" {
+						proxy.ServeHTTP(w, r)
+						return
+					}
+					t.Errorf("doctor sent an unexpected request: %s %s", r.Method, r.URL.Path)
+					http.Error(w, "expected read-only diagnosis", http.StatusBadRequest)
+				}))
+				defer readOnly.Close()
+				out, err := runCLI(readOnly.URL, "doctor", "--project", "--adapter", "adapter.yaml", "--json")
+				var report struct{ State string }
+				if err != nil || json.Unmarshal(out, &report) != nil || report.State != "ready" {
+					t.Fatalf("project doctor: %v\n%s", err, out)
+				}
+				after, err := os.ReadFile(filepath.Join(root, "adapter.yaml"))
+				if err != nil || string(before) != string(after) {
+					t.Fatal("doctor changed adapter", err)
+				}
+			}
 			dest := filepath.Join(root, tc.kind+"-outputs")
 			out, err := runCLI(client.URL, "run", "--"+tc.kind, tc.kind+".yaml", "--wait", "--out", dest)
 			if err != nil {
@@ -333,6 +401,32 @@ entries:
 			}
 		})
 	}
+	t.Run("submit-files", func(t *testing.T) {
+		job := `name: submit-files
+project: scenarios
+run: {command: [sh, -c, 'test -z "$MYCE_TOKEN" && cat payload > result.txt']}
+inputs: {payload: fixture.txt}
+outputs: {result.txt: results}
+`
+		if err := os.WriteFile(filepath.Join(root, "job.yaml"), []byte(job), 0600); err != nil {
+			t.Fatal(err)
+		}
+		out, err := runCLI(client.URL, "submit", "job.yaml", "--files-from", root)
+		if err != nil {
+			t.Fatalf("submit local inputs: %v\n%s", err, out)
+		}
+		id := strings.TrimSpace(string(out))
+		if out, err = runCLI(client.URL, "wait", id); err != nil {
+			t.Fatalf("wait for submitted job: %v\n%s", err, out)
+		}
+		dest := filepath.Join(root, "submitted-outputs")
+		if out, err = runCLI(client.URL, "result", id, "--out", dest); err != nil {
+			t.Fatalf("fetch submitted result: %v\n%s", err, out)
+		}
+		if data, err := os.ReadFile(filepath.Join(dest, "result.txt")); err != nil || string(data) != "staged input" {
+			t.Fatalf("staged submission result = %q (%v)", data, err)
+		}
+	})
 }
 
 func exitStatus(err error) int {

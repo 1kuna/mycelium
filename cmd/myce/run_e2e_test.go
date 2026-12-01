@@ -141,80 +141,6 @@ func TestRunDevEndToEnd(t *testing.T) {
 		t.Fatal("real command effect missing", string(output))
 	}
 
-	t.Run("tagged-synthetic-resource-probes", func(t *testing.T) {
-		assertSyntheticResourceTelemetry(t, ctx, client, strings.Fields(string(output))[0])
-	})
-	t.Run("declaration-free-repeat", func(t *testing.T) {
-		path := filepath.Join(root, "declaration-free.yaml")
-		spec := "name: declaration-free\nproject: demo\nrun:\n  command: [sh, -c, 'dd if=/dev/zero of=scratch bs=1048576 count=1']\n"
-		if err := os.WriteFile(path, []byte(spec), 0600); err != nil {
-			t.Fatal(err)
-		}
-		for _, basis := range []string{"exploratory", "exact"} {
-			submit := exec.CommandContext(ctx, binary, "submit", "--queue", client.URL, path)
-			submit.Dir, submit.Env = root, environment
-			id, err := submit.Output()
-			if err != nil {
-				if failure, ok := err.(*exec.ExitError); ok {
-					t.Fatalf("submit without resources: %v %s", failure, failure.Stderr)
-				}
-				t.Fatal(err)
-			}
-			jobID := strings.TrimSpace(string(id))
-			finished, err := client.Wait(ctx, jobID)
-			if err != nil || finished.State != "succeeded" {
-				t.Fatalf("declaration-free attempt: %+v %v", finished, err)
-			}
-			got, err := client.GetJob(ctx, jobID)
-			if err != nil {
-				t.Fatal(err)
-			}
-			envelope := got.StorageEnvelope
-			if envelope == nil || envelope.Basis != basis || envelope.ScratchChargeBytes == nil ||
-				basis == "exact" && (*envelope.ScratchChargeBytes < 1<<20 || envelope.Samples != 1) {
-				t.Fatalf("want %s scratch charge: envelope %+v, observations %+v", basis, envelope, got.StorageAttempts)
-			}
-		}
-	})
-	t.Run("overdeclared-first-run", func(t *testing.T) {
-		path := filepath.Join(root, "overdeclared.yaml")
-		spec := `name: overdeclared
-project: demo
-run:
-  command: [sh, -c, 'dd if=/dev/zero of=scratch bs=1048576 count=1']
-needs:
-  host_memory_gb: 1024
-advanced:
-  disk:
-    scratch_bytes: 1099511627776
-`
-		if err := os.WriteFile(path, []byte(spec), 0600); err != nil {
-			t.Fatal(err)
-		}
-		startCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		defer cancel()
-		submit := exec.CommandContext(startCtx, binary, "submit", "--queue", client.URL, path)
-		submit.Dir, submit.Env = root, environment
-		id, err := submit.Output()
-		if err != nil {
-			if failure, ok := err.(*exec.ExitError); ok {
-				t.Fatalf("overdeclared submit: %v %s", failure, failure.Stderr)
-			}
-			t.Fatal(err)
-		}
-		jobID := strings.TrimSpace(string(id))
-		if finished, err := client.Wait(startCtx, jobID); err != nil || finished.State != "succeeded" {
-			t.Fatalf("overdeclared first attempt: %+v %v", finished, err)
-		}
-		got, err := client.GetJob(startCtx, jobID)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if got.Attempt != 1 || got.Memory == nil || got.Memory.RAM.ChargeGB >= 1024 ||
-			got.StorageEnvelope == nil || got.StorageEnvelope.Basis != "exploratory" {
-			t.Fatalf("overdeclared attempt did not use baseline sizing: RAM %+v, disk %+v", got.Memory, got.StorageEnvelope)
-		}
-	})
 	// Profiles upload a frozen source and explicit inputs even with NAS checkpoints.
 	profileDir := filepath.Join(root, ".mycelium", "profiles")
 	if err := os.MkdirAll(profileDir, 0700); err != nil {
@@ -285,14 +211,6 @@ check: [test, -s, result]
 	var exit *exec.ExitError
 	if !errors.As(err, &exit) || exit.ExitCode() != 7 || !strings.Contains(string(output), "failure") {
 		t.Fatalf("exit propagation: %v %s", err, output)
-	}
-	output, err = command(ctx, "--detach", "--", "echo", "detached").Output()
-	if err != nil {
-		t.Fatal(err)
-	}
-	id := strings.TrimSpace(string(output))
-	if j, err := client.Wait(ctx, id); err != nil || j.State != "succeeded" {
-		t.Fatalf("detached job: %+v %v", j, err)
 	}
 	running := command(ctx, "--", "sh", "-c", "echo cancel-ready; sleep 30")
 	var logs enrollmentLogBuffer
@@ -462,5 +380,5 @@ entries:
 		cancelAndWait(t, cancel, interruptedID, "confirmed")
 
 	})
-	t.Log("real dev: CPU command effect/logs, NAS-mode profile source/input upload and verified output, no inherited token, exit 7, detach, Ctrl-C detach and explicit cancellation/release, --wait/--out entry and inline outputs, exit 9 and typed refusal 64, SIGTERM detach; owned dev joined and listener closed")
+	t.Log("real dev: CPU command effect/logs, NAS-mode profile source/input upload and verified output, no inherited token, exit 7, Ctrl-C detach and explicit cancellation/release, --wait/--out entry and inline outputs, exit 9 and typed refusal 64, SIGTERM detach; owned dev joined and listener closed")
 }

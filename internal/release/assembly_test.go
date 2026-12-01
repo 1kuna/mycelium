@@ -1,4 +1,4 @@
-package main
+package release
 
 import (
 	"bytes"
@@ -109,7 +109,6 @@ func TestReleaseVerifiedAssemblySigning(t *testing.T) {
 	}
 	publicPath := filepath.Join(dir, "fake-public.pem")
 	write(publicPath, pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der}))
-	args := []string{"manifest", "--dir", dir, "--version", version, "--commit", commit, "--assembly-receipt", receiptPath, "--assembly-sha256", receiptHash, "--signing-key", keyPath}
 	// Assembly needs Go; the publisher only needs myce. Keep Go unavailable
 	// for signing, verify-only and every tampering refusal below.
 	t.Setenv("PATH", t.TempDir())
@@ -170,7 +169,7 @@ func TestReleaseVerifiedAssemblySigning(t *testing.T) {
 				return
 			}
 		}()
-		err := releaseCommand([]string{"manifest", "--dir", dir, "--version", version, "--commit", commit, "--assembly-receipt", fifo, "--assembly-sha256", fmt.Sprintf("%x", sha256.Sum256(pinned)), "--signing-key", keyPath})
+		err := WriteManifest(dir, version, keyPath, commit, fifo, fmt.Sprintf("%x", sha256.Sum256(pinned)))
 		close(stop)
 		if writerErr := <-done; writerErr != nil {
 			t.Fatal(writerErr)
@@ -179,7 +178,7 @@ func TestReleaseVerifiedAssemblySigning(t *testing.T) {
 			t.Fatal("signed proof from unauthenticated second receipt read")
 		}
 	})
-	if err := releaseCommand(args); err != nil {
+	if err := WriteManifest(dir, version, keyPath, commit, receiptPath, receiptHash); err != nil {
 		t.Fatal(err)
 	}
 	signedPath := filepath.Join(dir, "release.json")
@@ -190,7 +189,6 @@ func TestReleaseVerifiedAssemblySigning(t *testing.T) {
 	if _, err := myce.VerifyRelease(signed, pub); err != nil {
 		t.Fatal("newline assembly signature refused", err)
 	}
-	approve := []string{"approve", "--verify-only", "--config", filepath.Join(dir, "does-not-exist"), "--release-manifest", signedPath, "--release-key", publicPath, "--release-url", "https://publisher.invalid/release"}
 	before, err := os.ReadDir(dir)
 	if err != nil {
 		t.Fatal(err)
@@ -203,7 +201,9 @@ func TestReleaseVerifiedAssemblySigning(t *testing.T) {
 		}
 		snapshot[e.Name()] = b
 	}
-	captureJoiningOutput(t, func() error { return releaseCommand(approve) })
+	if _, gotVersion, err := ReadApproval(signedPath, publicPath, "https://publisher.invalid/release", "", false); err != nil || gotVersion != version {
+		t.Fatalf("read signed approval: version=%s, err=%v", gotVersion, err)
+	}
 	after, err := os.ReadDir(dir)
 	if err != nil || len(after) != len(before) {
 		t.Fatal("verify-only created files", err)
@@ -216,7 +216,7 @@ func TestReleaseVerifiedAssemblySigning(t *testing.T) {
 	}
 	for _, mode := range []string{"signature", "matrix", "trust", "ca"} {
 		t.Run("verify-"+mode, func(t *testing.T) {
-			badArgs := append([]string{}, approve...)
+			origin, caPath := "https://publisher.invalid/release", ""
 			switch mode {
 			case "signature":
 				write(signedPath, bytes.Replace(signed, []byte(version), []byte("v3.9.0-test"), 1))
@@ -229,13 +229,12 @@ func TestReleaseVerifiedAssemblySigning(t *testing.T) {
 				write(signedPath, b)
 				defer write(signedPath, signed)
 			case "trust":
-				badArgs[len(badArgs)-1] = "http://publisher.invalid/release"
+				origin = "http://publisher.invalid/release"
 			case "ca":
-				caPath := filepath.Join(dir, "bad-ca.pem")
+				caPath = filepath.Join(dir, "bad-ca.pem")
 				write(caPath, []byte("invalid"))
-				badArgs = append(badArgs, "--release-ca", caPath)
 			}
-			if err := releaseCommand(badArgs); err == nil {
+			if _, _, err := ReadApproval(signedPath, publicPath, origin, caPath, false); err == nil {
 				t.Fatal("bad release accepted")
 			}
 		})
@@ -246,7 +245,7 @@ func TestReleaseVerifiedAssemblySigning(t *testing.T) {
 			write(manifestPath, unsigned)
 			defer write(receiptPath, receiptBytes)
 			defer write(manifestPath, unsigned)
-			badArgs := append([]string{}, args...)
+			expectedCommit, expectedHash := commit, receiptHash
 			switch mode {
 			case "receipt":
 				write(receiptPath, append(receiptBytes, ' '))
@@ -263,7 +262,7 @@ func TestReleaseVerifiedAssemblySigning(t *testing.T) {
 				write(path, changed)
 				defer write(path, original)
 			case "source":
-				badArgs[6] = strings.Repeat("b", 40)
+				expectedCommit = strings.Repeat("b", 40)
 			default:
 				var changed map[string]any
 				if err := json.Unmarshal(receiptBytes, &changed); err != nil {
@@ -283,9 +282,9 @@ func TestReleaseVerifiedAssemblySigning(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				badArgs[10] = hash
+				expectedHash = hash
 			}
-			if err := releaseCommand(badArgs); err == nil {
+			if err := WriteManifest(dir, version, keyPath, expectedCommit, receiptPath, expectedHash); err == nil {
 				t.Fatal("mismatched assembly accepted")
 			}
 		})

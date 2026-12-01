@@ -1,12 +1,14 @@
-package main
+package release
 
 import (
 	"os/exec"
 	"testing"
+
+	"mycelium/internal/authoring"
 )
 
 func TestReleaseBuildProfile(t *testing.T) {
-	profile, _, _, err := readProfile("../../.mycelium/profiles/release-build.yaml")
+	profile, _, _, err := authoring.ReadProfile("../../.mycelium/profiles/release-build.yaml")
 	if err != nil {
 		t.Fatal(err)
 	}

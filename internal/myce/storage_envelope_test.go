@@ -4,11 +4,67 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
 	"time"
 )
+
+func TestStorageEnvelopeLearnsFromRealAttempts(t *testing.T) {
+	root := t.TempDir()
+	dev, err := startTestDev(t, DevConfig{
+		Address: "127.0.0.1:0", Database: filepath.Join(root, "queue.db"),
+		FileStore: filepath.Join(root, "files"), Checkpoints: filepath.Join(root, "checkpoints"),
+		EnvironmentCacheLimit: 1 << 30, GPU: "cpu", Workers: 1, Interval: 50 * time.Millisecond,
+		Token: "storage-envelope-test",
+		configureWorker: func(w *Worker) {
+			w.DiskProbe = func(string) (DiskReading, error) {
+				return DiskReading{Volume: "fixture", TotalBytes: 1 << 40, FreeBytes: 1 << 39, BlockBytes: 4096}, nil
+			}
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := dev.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	client := dev.Client()
+	writeScratch := RunSpec{Command: []string{"sh", "-c", "dd if=/dev/zero of=scratch bs=1048576 count=1"}}
+	for _, tc := range []struct {
+		name, key, basis string
+		needs            ResourceNeeds
+		disk             *DiskNeeds
+	}{
+		{name: "declaration-free", key: "first", basis: "exploratory"},
+		{name: "declaration-free", key: "second", basis: "exact"},
+		{name: "overdeclared", key: "third", basis: "exploratory", needs: ResourceNeeds{HostMemoryGB: 1024}, disk: &DiskNeeds{ScratchBytes: 1 << 40}},
+	} {
+		job, err := client.SubmitAndWait(ctx, Spec{
+			Name: tc.name, Project: "storage-fixture", SubmissionKey: tc.key, Run: writeScratch, Needs: tc.needs, Disk: tc.disk,
+		})
+		if err != nil || job.State != "succeeded" {
+			t.Fatalf("%s: %+v (%v)", tc.key, job, err)
+		}
+		job, err = client.GetJob(ctx, job.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		envelope := job.StorageEnvelope
+		if envelope == nil || envelope.Basis != tc.basis ||
+			tc.disk == nil && (envelope.ScratchChargeBytes == nil || tc.basis == "exact" && (*envelope.ScratchChargeBytes < 1<<20 || envelope.Samples != 1)) {
+			t.Fatalf("%s: want %s sizing from attempts, got %+v", tc.key, tc.basis, envelope)
+		}
+		if tc.disk != nil && (job.Attempt != 1 || job.Memory == nil || job.Memory.RAM.ChargeGB >= tc.needs.HostMemoryGB) {
+			t.Fatalf("overdeclared first attempt did not use baseline RAM sizing: %+v", job.Memory)
+		}
+	}
+}
 
 func storageFixture(t *testing.T) (*Queue, *fakeClock, Machine, Spec, FileRef) {
 	t.Helper()
