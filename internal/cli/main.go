@@ -115,18 +115,49 @@ func RunWithJoiningDiscovery(args []string, probe myce.MachineProbe, joiningDisc
 		ctx, stop = signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 		defer stop()
 	}
+	a := CLI{In: os.Stdin, Out: os.Stdout, Err: os.Stderr, parentPID: os.Getppid(), localStatus: name == "status"}
 	switch name {
 	case "_command-exec":
 		return myce.CommandExec(options)
 	case "help", "--help", "-h":
 		fmt.Fprintln(os.Stdout, topLevelUsage)
 		return nil
-	case "--version", "-v":
-		name = "version"
-		fallthrough
-	case "version", "release", "status", "pause", "resume", "submit", "cancel", "leave", "usage", "efficiency", "ledger", "logs", "policy", "reserve", "exclude", "host", "run", "wait", "result":
-		_, err := queueCLI(os.Stdout, os.Stderr, name == "status").Dispatch(ctx, name, options)
-		return err
+	case "version", "--version", "-v":
+		return a.version(ctx, options)
+	case "release":
+		return a.release(ctx, options)
+	case "status":
+		return a.status(ctx, options)
+	case "pause", "resume":
+		return a.pause(ctx, name, options)
+	case "submit":
+		return a.submit(ctx, options)
+	case "cancel":
+		return a.cancel(ctx, options)
+	case "leave":
+		return a.leave(ctx, options)
+	case "usage":
+		return a.usage(ctx, options)
+	case "efficiency":
+		return a.efficiency(ctx, options)
+	case "ledger":
+		return a.ledger(ctx, options)
+	case "logs":
+		return a.logs(ctx, options)
+	case "policy":
+		return a.policy(ctx, options)
+	case "reserve":
+		return a.reserve(ctx, options)
+	case "exclude":
+		return a.exclude(ctx, options)
+	case "host":
+		return a.host(ctx, options)
+	case "run":
+		return a.run(ctx, options)
+	case "wait":
+		return a.wait(ctx, options)
+	case "result":
+		return a.result(ctx, options)
 	case "job":
 		return jobCommand(ctx, options, os.Stdout)
 	case "telemetry":

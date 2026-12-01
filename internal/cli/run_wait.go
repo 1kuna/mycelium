@@ -52,12 +52,8 @@ func redact(message, token string) string {
 // the command's exit code.
 func (a CLI) FollowRunJob(ctx context.Context, c myce.Client, j *myce.Job, project, key string, contract bool, outDir string) error {
 	id := j.ID
-	observerCtx := ctx
-	if a.ParentContext != nil {
-		var cancel context.CancelFunc
-		observerCtx, cancel = a.ParentContext(ctx)
-		defer cancel()
-	}
+	observerCtx, cancel := a.parentContext(ctx)
+	defer cancel()
 	var after int64
 	lastStatus := ""
 	j, err := c.WaitSubmitted(observerCtx, j, func(j *myce.Job) error {
