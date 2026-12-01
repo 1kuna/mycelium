@@ -401,6 +401,32 @@ entries:
 			}
 		})
 	}
+	t.Run("submit-files", func(t *testing.T) {
+		job := `name: submit-files
+project: scenarios
+run: {command: [sh, -c, 'test -z "$MYCE_TOKEN" && cat payload > result.txt']}
+inputs: {payload: fixture.txt}
+outputs: {result.txt: results}
+`
+		if err := os.WriteFile(filepath.Join(root, "job.yaml"), []byte(job), 0600); err != nil {
+			t.Fatal(err)
+		}
+		out, err := runCLI(client.URL, "submit", "job.yaml", "--files-from", root)
+		if err != nil {
+			t.Fatalf("submit local inputs: %v\n%s", err, out)
+		}
+		id := strings.TrimSpace(string(out))
+		if out, err = runCLI(client.URL, "wait", id); err != nil {
+			t.Fatalf("wait for submitted job: %v\n%s", err, out)
+		}
+		dest := filepath.Join(root, "submitted-outputs")
+		if out, err = runCLI(client.URL, "result", id, "--out", dest); err != nil {
+			t.Fatalf("fetch submitted result: %v\n%s", err, out)
+		}
+		if data, err := os.ReadFile(filepath.Join(dest, "result.txt")); err != nil || string(data) != "staged input" {
+			t.Fatalf("staged submission result = %q (%v)", data, err)
+		}
+	})
 }
 
 func exitStatus(err error) int {

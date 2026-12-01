@@ -319,6 +319,10 @@ def select(base):
                 'TestExtensionCLIComposition', 'TestExtensionCLIInstalledRootDefault',
                 'TestExtensionCLIInstalledPinnedAuthority', 'TestExtensionInitAndStaticCLI'))
             continue
+        if name == 'internal/myce/client_submit_files.go':
+            packages.setdefault(pathlib.Path('cmd/myce'), set()).add('TestScenarioWorker')
+            packages.setdefault(pathlib.Path('internal/myce'), set()).add('TestStageLocalInputsRejectsEscapingSymlink')
+            continue
         if name == 'internal/myce/client_wait_jobs.go':
             packages.setdefault(pathlib.Path('cmd/myce'), set()).update((
                 'TestCompletionTimedOutWaitKeepsWake', 'TestWaitActionableBlockerThenQuietSuccess',
@@ -385,7 +389,8 @@ def select(base):
                 'TestProjectDoctorHelpDoesNotProbe', 'TestScenarioWorker'))
             continue
         if path.parent == pathlib.Path('internal/authoring'):
-            packages.setdefault(pathlib.Path('internal/authoring'), set()).add('TestAdapterQuality')
+            packages.setdefault(pathlib.Path('internal/authoring'), set()).update((
+                'TestAdapterQuality', 'TestAdapterDeclaredIsolation', 'TestWallTimeAdapterLowering'))
             packages.setdefault(pathlib.Path('cmd/myce'), set()).update((
                 'TestAdapterStrictSelectedEntryAndLiteralArgs', 'TestAdapterNativeRecipeBeforeResultWrapping',
                 'TestProfileRequirementReasonsResolveAndAdapterSchema', 'TestRequirementReasonsRawJobStaleInventory',
