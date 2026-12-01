@@ -104,6 +104,11 @@ func TestLegacySharedInputEvictionRequiresVerifiedIndependentSource(t *testing.T
 	ctx := t.Context()
 	nas := t.TempDir()
 	root := t.TempDir()
+	t.Cleanup(func() {
+		if err := RemoveOwnedTree(root); err != nil {
+			t.Error(err)
+		}
+	})
 	client := retentionClient(t, q)
 	c := &SharedInputCache{
 		cache:  EnvironmentCache{Root: root, Limit: 1 << 20, Clock: clock},
@@ -129,6 +134,9 @@ func TestLegacySharedInputEvictionRequiresVerifiedIndependentSource(t *testing.T
 			saved = record.Files
 		}
 		if err := saveWorkerJSON(dir, "ready.json", sharedEntry{Files: saved}); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(filepath.Join(dir, "recovery.json")); err != nil && !os.IsNotExist(err) {
 			t.Fatal(err)
 		}
 		ready := filepath.Join(dir, "ready.json")

@@ -296,6 +296,12 @@ func createUpload(root *os.Root, info tus.FileInfo) error {
 	if err := errors.Join(f.Sync(), f.Close(), remove(root, path+digestSuffix)); err != nil {
 		return errors.Join(err, remove(root, path))
 	}
+	// Keep the predecessor's record shape for a queue handover. Readers
+	// always resolve data beside the record on the current member's mount.
+	info.Storage = map[string]string{
+		"Type": "filestore", "Path": filepath.Join(root.Name(), path),
+		"InfoPath": filepath.Join(root.Name(), path+".info"),
+	}
 	data, err := json.Marshal(info)
 	if err == nil {
 		err = writeRecord(root, path+".info", data)

@@ -363,7 +363,11 @@ func TestScenarioJobFilesStageInParallel(t *testing.T) {
 	if err := client.UploadFile(ctx, secondPath, second); err != nil {
 		t.Fatal(err)
 	}
-	cache := FileCache{Root: filepath.Join(root, "worker-cache"), Clock: RealClock{}, Limit: 1 << 20, Client: client}
+	clock := RealClock{}
+	budget := newWorkerDiskBudget(clock, func(string) (DiskReading, error) {
+		return DiskReading{Volume: "fixture", TotalBytes: 100 << 30, FreeBytes: 80 << 30}, nil
+	})
+	cache := FileCache{Root: filepath.Join(root, "worker-cache"), Clock: clock, Limit: 1 << 20, Client: client, budget: budget}
 	stage := func(attempt string, ref FileRef, expected string) <-chan error {
 		finished := make(chan error, 1)
 		go func() {
