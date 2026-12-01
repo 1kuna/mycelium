@@ -546,6 +546,12 @@ func plannerPolicyReason(h *Hold) planner.Reason {
 }
 
 func (q *Queue) plannerLaunchWait(j *Job, m *Machine, scan *placementScan) planner.Reason {
+	for _, copy := range j.Copies {
+		if copy.ProcessID != "" && !copy.ReleaseConfirmed && q.executionHost(copy.Machine) == hostID(m) {
+			return planner.Reason{Kind: planner.StartingSoon, Code: "attempt_release",
+				Detail: "waiting for exact release of the previous execution on this host"}
+		}
+	}
 	if j.Spec.Needs.cpuOnly() && cpuIsolationDiagnostic(m.CPUIsolation) == cpuIsolationUnavailable {
 		return planner.Reason{Kind: planner.NeedsOwner, Code: cpuIsolationUnavailable,
 			Summary: cpuTargetReason(m), Next: "qualify CPU isolation on the worker"}
