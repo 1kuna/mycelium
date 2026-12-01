@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
@@ -544,4 +545,63 @@ func (h *queueShadowHandover) Restart(context.Context) error {
 	}
 	return h.q.AckFleetUpgrade(FleetUpgradeAck{Operation: r.Operation, Revision: r.Revision,
 		Host: r.Host, Machine: r.Machine, Session: r.Session, Phase: r.Phase})
+}
+
+func TestInstallationShadowBootstrapAuthority(t *testing.T) {
+	q, _ := fixture(t)
+	var handler http.Handler
+	server, authority := joiningTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		handler.ServeHTTP(w, r)
+	}))
+	handler = (API{Queue: q, Token: authority.Token}).HandlerWithJoiningIdentity(authority.Fingerprint)
+	oldTicket, err := q.MintEnrollmentTicket(authority.Fingerprint, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	established, err := RedeemInvitation(t.Context(), server.URL, authority.Fingerprint, oldTicket.Ticket)
+	if err != nil {
+		t.Fatal("established enrollment:", err)
+	}
+	newTicket, err := q.MintEnrollmentTicket(authority.Fingerprint, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := installation.BootstrapRequest{Queue: server.URL, Pin: authority.Fingerprint,
+		Version: BuildVersion, TicketStdin: true}
+	state := filepath.Join(t.TempDir(), "bootstrap")
+	exchanges := 0
+	exchange := func(ctx context.Context, address, pin, ticket string) ([]byte, error) {
+		exchanges++
+		verified, err := RedeemInvitation(ctx, address, pin, ticket)
+		if err != nil {
+			return nil, err
+		}
+		return json.Marshal(verified)
+	}
+	pending, err := installation.BeginBootstrap(t.Context(), state, "", BuildVersion, request,
+		strings.NewReader(newTicket.Ticket+"\n"), exchange)
+	if err != nil {
+		t.Fatal("replacement enrollment exchange:", err)
+	}
+	pending.Close() // Simulate interruption before copying the joining file.
+	pending, err = installation.BeginBootstrap(t.Context(), state, "", BuildVersion, request,
+		strings.NewReader(newTicket.Ticket+"\n"), exchange)
+	if err != nil || exchanges != 1 {
+		t.Fatal("interrupted enrollment spent a second ticket", err)
+	}
+	defer pending.Close()
+	existing, err := ReadInvitation(filepath.Join(state, "invitation.json"))
+	if err != nil || existing != established {
+		t.Fatal("replacement persisted different joining authority", err)
+	}
+	installed := filepath.Join(t.TempDir(), "joining.json")
+	if err := WriteInvitation(installed, established); err != nil {
+		t.Fatal(err)
+	}
+	if err := pending.ConfirmInstalled(installed); err != nil {
+		t.Fatal("replacement did not retire its installed bootstrap copy", err)
+	}
+	if _, err := os.Stat(filepath.Join(state, "invitation.json")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("verified bootstrap copy remained after install", err)
+	}
 }

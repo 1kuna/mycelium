@@ -275,6 +275,17 @@ def select(base):
                 'TestReleaseApproveUsesInstalledAuthorityWithoutReconfiguration',
                 'TestReleaseVersionRefusesWrongArtifactProtocolOrTarget'))
             continue
+        if path.parent == pathlib.Path('internal/installation'):
+            packages.setdefault(path.parent, set()).update(
+                test for source in path.parent.glob('*_test.go')
+                for test in re.findall(r'^func (Test\w+)\(', source.read_text(), re.M))
+            shadow = pathlib.Path('internal/myce/installation_shadow_test.go')
+            packages.setdefault(shadow.parent, set()).update(
+                re.findall(r'^func (TestInstallationShadow\w+)\(', shadow.read_text(), re.M))
+            packages[shadow.parent].add('TestFleetUpgradeLiveTakeover')
+            packages.setdefault(cli_directory, set()).update((
+                'TestInstalledServiceArgv', 'TestEnrollmentBootstrapArgv', 'TestFleetUpgradeRunbookArgv'))
+            continue
         if name in ('internal/myce/install_workflow.go', 'internal/myce/installed_service.go',
                     'internal/myce/enrollment_workflow.go'):
             packages.setdefault(cli_directory, set()).update(('TestInstalledServiceArgv', 'TestInstallDryRunLeavesMachineAlone'))
