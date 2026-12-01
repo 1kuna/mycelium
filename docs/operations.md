@@ -684,8 +684,10 @@ catalog. Inspect checkpoint evidence with `myce status JOB_ID --history`.
 Submission resolves the selected entry or profile to a job spec, then archives
 its selected source. Use
 `myce init` for new entries and `myce adapter convert` for existing
-profiles. On the target worker, `myce extension check` prepares and qualifies
-an extension.
+profiles. Use `myce dev --workers N` to vary worker count in a disposable queue
+with one fake GPU per worker. `myce extension init FOLDER` scaffolds an
+extension for the local OS. Run `myce extension check` on the target worker
+to qualify it.
 
 ### Shared interactive hosts
 

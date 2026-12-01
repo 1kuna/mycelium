@@ -12,7 +12,6 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
-	"time"
 
 	"mycelium/internal/myce"
 	"mycelium/internal/skillbundle"
@@ -238,101 +237,46 @@ func runtimeCommand(args []string, probe myce.MachineProbe, joiningDiscovery myc
 	node := myce.NodeRuntime{
 		Queue:  myce.QueueServiceConfig{Probe: probe},
 		Worker: myce.WorkerStartup{Probe: probe, Discovery: joiningDiscovery},
+		Dev:    myce.DevConfig{Devices: 1},
 	}
 	queue, worker, dev := &node.Queue, &node.Worker, &node.Dev
 	w, m := &worker.Worker, &worker.Worker.Machine
+	settings := myce.RuntimeServiceDefaults()
 	f := flag.NewFlagSet(args[0], flag.ContinueOnError)
 	f.StringVar(&queue.ServiceConfigPath, "service-config", "", "saved installed service configuration")
 	f.StringVar(&w.Custodian, "attempt-custodian", "", "internal detached attempt owner")
-	f.StringVar(&worker.JoiningFile, "joining-file", env("MYCE_JOINING_FILE", ""), "privately supplied invitation (discovery plus saved address)")
 	f.BoolVar(&queue.Discovery, "discovery", true, "advertise a pinned TLS joining endpoint over DNS-SD")
-	f.StringVar(&queue.DiscoveryListen, "discovery-listen", "", "TLS joining listen address (default saved port, or select and save an automatic port)")
 	f.BoolVar(&queue.AllowReleaseDowngrade, "allow-downgrade", false, "explicitly re-approve an equal or older enrollment release")
 	f.StringVar(&queue.ReleaseManifest, "release-manifest", "", "approved signed enrollment release manifest")
 	f.StringVar(&queue.ReleaseKey, "release-key", "", "provisioned publisher Ed25519 public key PEM")
 	f.StringVar(&queue.ReleaseURL, "release-url", "", "approved HTTPS release directory")
 	f.StringVar(&queue.ReleaseCA, "release-ca", "", "provisioned publisher CA PEM (default ordinary HTTPS trust)")
 	f.StringVar(&queue.IdentityDir, "identity-dir", "", "durable joining identity directory (default DB.joining)")
-	f.StringVar(&queue.HostConfigPath, "host-config", "", "physical-host production hold policy YAML")
-	f.StringVar(&queue.ProjectConfigPath, "project-config", "", "initial project policy YAML (later edits: myce policy set)")
-	f.StringVar(&queue.Endpoint, "queue", env("MYCE_QUEUE", "http://127.0.0.1:7331"), "queue address")
 	f.StringVar(&queue.Token, "token", env("MYCE_TOKEN", ""), "shared fleet token (prefer MYCE_TOKEN)")
 	// DefValue is only help text; keep the actual environment default private.
 	f.Lookup("token").DefValue = ""
 	f.StringVar(&queue.DebugListen, "debug-listen", "", "optional loopback-only queue profiling address (disabled by default)")
-	f.StringVar(&queue.Address, "listen", "127.0.0.1:7331", "queue listen address")
-	f.StringVar(&queue.Database, "db", "myce-state/myce.db", "SQLite database file")
 	f.BoolVar(&node.SharedQueueProof, "shared-queue-proof", false, "opt in to the loopback PostgreSQL laptop proof (queue or join)")
-	f.StringVar(&queue.SharedAuthority, "shared-authority", "", "queue: run as a shared-queue member of this PostgreSQL authority (DSN without a password; docs/operations.md#shared-queue-cutover-and-rollback)")
-	f.StringVar(&queue.SharedAuthorityPasswordFile, "shared-authority-password-file", "", "queue: private file (chmod 600) holding the shared authority password")
 	f.BoolVar(&queue.CommitUnderLock, "queue-commit-under-lock", false, "temporarily commit queue state under the lock")
-	f.StringVar(&queue.UploadSpoolDir, "upload-spool-dir", "", "queue model-upload directory (default private directory beside DB)")
-	f.DurationVar(&queue.LogRetention, "log-retention", myce.DefaultLogRetention, "retention of completed batch and inactive model-server logs")
-	f.Int64Var(&queue.UploadSpoolBytes, "upload-spool-bytes", myce.DefaultUploadSpoolBytes, "total model-upload bytes (-1: measured free disk capacity)")
-	f.StringVar(&queue.OutputDeliveryRoot, "output-delivery-root", "", "queue NAS destination root for opt-in async_nas outputs")
-	f.StringVar(&queue.FileStore, "file-store", "", "authoritative file storage folder (default beside database)")
 	f.StringVar(&queue.HealthNotify, "health-notify", os.Getenv("MYCE_HEALTH_NOTIFY"), "queue health notifier executable (--check and JSON stdin)")
 	f.DurationVar(&queue.HealthStorageDelay, "health-storage-delay", myce.DefaultHealthStorageDelay, "storage unavailability duration before health alert")
 	f.DurationVar(&queue.CheckpointExpiryGrace, "checkpoint-expiry-grace", myce.DefaultCheckpointExpiryGrace, "legacy NAS checkpoint ownership reporting grace")
 	f.DurationVar(&queue.FileRetention, "file-retention", myce.DefaultFileRetention, "terminal job input/result retention, default 72h (0 retains until explicit release)")
-	f.Int64Var(&queue.FileStoreProductionReserve, "file-store-production-reserve", 0, "file-store bytes reserved for production-tier submissions")
-	f.Int64Var(&queue.FileStoreBytes, "file-store-bytes", 100<<30, "authoritative files plus upload reservations limit")
 	f.StringVar(&w.FileCacheRoot, "file-cache", "", "local reproducible file cache folder")
-	f.Int64Var(&w.FileCacheLimit, "file-cache-bytes", 0, "local file/shared-input cache bytes each (0: automatic from disk headroom)")
 	f.StringVar(&queue.Checkpoints, "checkpoints", "./checkpoints", "queue NAS checkpoint root")
 	f.StringVar(&w.CheckpointRoot, "checkpoint-root", env("MYCE_CHECKPOINT_ROOT", ""), "worker-local NAS root (may differ from queue mount path)")
 	f.StringVar(&node.ExtensionRoot, "extension-root", "", "local extension library/cache (opt in)")
 	f.StringVar(&node.JobFileRoot, "job-file-root", "", "local shared-storage root for extension job inputs/outputs")
-	f.StringVar(&w.CacheRoot, "model-cache", "", "worker local model cache directory")
-	f.StringVar(&w.SecretRoot, "secret-root", "", "worker-local directory of mode-0600 named secrets")
-	f.StringVar(&w.ModelRoot, "model-root", "", "worker model source/acquisition root on NAS or local disk")
 	f.Var((*myce.NativeRootPaths)(&w.NativeReadRoots), "native-read-root", "operator-granted native read-only root (absolute; repeat; empty clears)")
 	f.Var((*myce.NativeRootPaths)(&w.NativeExecuteRoots), "native-exec-root", "operator-granted native read/execute root (absolute; repeat; empty clears)")
 	f.IntVar(&w.CopyParallel, "model-copy-parallel", 1, "maximum concurrent NAS copies per worker")
-	f.Int64Var(&w.CacheLimit, "model-cache-bytes", 100*1024*1024*1024, "maximum active model cache bytes; also the model snapshot cache budget")
-	f.DurationVar(&node.Heartbeat, "heartbeat", time.Second, "worker check-in interval")
-	f.StringVar(&worker.MemoryMode, "memory-mode", "auto", "memory source: auto, unified, dedicated, or fixed")
-	f.IntVar(&m.CPUReserveCores, "reserve-cpu-cores", 0, "logical cores reserved for the owner")
-	f.IntVar(&m.CPUBudgetCores, "cpu-budget-cores", 0, "initial host CPU allowance; zero uses logical cores minus reserve")
-	f.Float64Var(&m.HostMemoryBudgetGB, "host-memory-budget-gb", 0, "explicit initial RAM cap in GiB; zero uses live RAM for dedicated hosts")
-	f.BoolVar(&m.HostMemoryBudgetMeasured, "host-memory-budget-measured", false, "legacy shared-host measured allowance setting; queue policy is authoritative")
-	f.Float64Var(&m.MemoryCeilingSlackGB, "memory-ceiling-slack-gb", 0, "extra GiB per declared RAM ceiling (counts against host budget)")
-	f.BoolVar(&w.RequireMemoryCeilings, "require-memory-ceilings", false, "refuse startup unless per-attempt cgroup v2 memory ceilings are enforceable; require host_memory_gb")
-	f.Int64Var(&w.MemorySwapMaxBytes, "memory-swap-max-bytes", 0, "swap allowance per memory ceiling in bytes")
-	f.StringVar(&w.GPUTelemetryHelper, "gpu-telemetry-helper", "", "optional read-only GPU telemetry executable (absolute path; empty disables helper)")
-	f.Float64Var(&w.HostMemoryReserveGB, "reserve-host-memory-gb", 0, "host RAM reserve in GiB")
-	f.Float64Var(&m.ReservedMemoryGB, "reserve-memory-gb", 0, "discrete GPU memory to keep outside Mycelium")
-	f.IntVar(&queue.ProductionRetries, "production-infrastructure-retries", myce.DefaultProductionInfrastructureRetries, "maximum infrastructure requeues per production job")
-	f.DurationVar(&queue.ProductionLossTimeout, "production-loss-timeout", 0, "minimum production silence allowance; zero learns check-in timing")
-	f.DurationVar(&queue.DeadlineLossTimeout, "deadline-loss-timeout", 0, "minimum deadline silence allowance; zero learns check-in timing")
-	f.DurationVar(&queue.ExperimentLossTimeout, "experiment-loss-timeout", 0, "minimum experiment silence allowance; zero learns check-in timing")
-	f.DurationVar(&queue.RestartGrace, "restart-grace", myce.RestartGrace, "worker recovery grace after queue restart")
-	f.StringVar(&w.StateDir, "state-dir", "", "durable local worker spool directory")
-	hostname, _ := os.Hostname()
-	f.StringVar(&m.ID, "name", hostname, "unique machine name")
-	f.StringVar(&node.HostID, "host-id", hostname, "physical host identity shared by every per-card worker")
 	f.StringVar(&worker.DeviceSettings, "device-settings", "", "saved per-device selector/capacity settings (JSON)")
-	f.StringVar(&m.Device, "device", "", "comma-separated cards offered by this machine worker (omitted offers all)")
-	f.StringVar(&node.GPU, "gpu", "", "GPU override: cuda, xpu, metal, or fake (join auto-detects when omitted)")
-	f.Float64Var(&m.FreeMemoryGB, "memory-gb", 0, "memory cap in GiB (required for fixed/XPU/fake budgets)")
 	environments := f.String("environments", "", "comma-separated ready environment names or lock-file paths")
 	models := f.String("models", "", "comma-separated already loaded model names")
-	f.StringVar(&node.EnvironmentFile, "environment-config", "", "shared NAS environment catalog")
-	f.StringVar(&w.EnvironmentSourceRoot, "environment-root", "", "worker-local NAS environment catalog directory")
-	f.StringVar(&w.EnvironmentRoot, "environment-cache", "", "local environment cache directory")
-	f.Int64Var(&node.EnvironmentLimit, "environment-cache-bytes", 0, "active environment cache bytes (omitted: auto-size from cache disk)")
-	f.StringVar(&node.ModelFile, "model-config", "", "model YAML config shared by queue and workers")
 	f.DurationVar(&node.ModelIdle, "model-idle", 0, "override model idle timeout")
 	f.DurationVar(&node.ModelWait, "model-wait", 0, "override maximum model wait")
-	f.StringVar(&w.ModelListen, "model-listen", "127.0.0.1:0", "worker model proxy listen address")
-	f.StringVar(&w.ModelAdvertise, "model-advertise", "", "worker model proxy URL reachable by queue")
-	f.BoolVar(&w.Enrollment, "enrollment", false, "record small runner smoke and exact-session enrollment")
-	f.BoolVar(&w.DailyUse, "daily-use", false, "take work only after 5 idle minutes, on external power, with known safe heat signals")
-	f.BoolVar(&w.Laptop, "laptop", false, "require external power even in dedicated mode")
-	f.BoolVar(&w.Desktop, "desktop", false, "declare a desktop; allow GPU-only thermal coverage on external power")
 	f.IntVar(&m.MaxJobs, "max-jobs", 0, "optional maximum simultaneous jobs/calls per physical host (0 means unlimited)")
 	f.IntVar(&dev.Workers, "workers", 2, "fake workers in dev mode")
-	f.IntVar(&dev.Devices, "fake-gpus", 1, "GPU components per fake machine in dev mode (use --workers 1)")
 	f.Float64Var(&dev.MemoryGB, "fake-memory-gb", 0, "simulated memory per fake worker in GiB")
 	if args[0] == "dev" {
 		f.BoolVar(&dev.FakeUnifiedMemory, "fake-unified-memory", false, "simulate unified GPU memory with one fake worker")
@@ -343,6 +287,7 @@ func runtimeCommand(args []string, probe myce.MachineProbe, joiningDiscovery myc
 			return err
 		})
 	}
+	myce.BindRuntimeServiceFlags(f, &settings)
 	f = runtimeFlags(f)
 	if err := f.Parse(args[1:]); err != nil {
 		return err
@@ -351,7 +296,7 @@ func runtimeCommand(args []string, probe myce.MachineProbe, joiningDiscovery myc
 		if f.NArg() != 0 {
 			return errors.New("join accepts flags only")
 		}
-		config, err := loadJoinSettings(f, queue.ServiceConfigPath, m.ID, os.Stderr)
+		config, err := loadJoinSettings(f, queue.ServiceConfigPath, settings.Name, os.Stderr)
 		if err != nil {
 			return err
 		}
@@ -359,6 +304,7 @@ func runtimeCommand(args []string, probe myce.MachineProbe, joiningDiscovery myc
 	}
 	explicit := map[string]bool{}
 	f.Visit(func(option *flag.Flag) { explicit[option.Name] = true })
+	node.Settings = settings
 	node.Environments, node.Models = split(*environments), split(*models)
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()

@@ -301,6 +301,11 @@ def select(base):
             packages.setdefault(pathlib.Path('internal/myce'), set()).add('TestJobSourceExtractionAndInputCustody')
             packages.setdefault(cli_directory, set()).add('TestScenarioWorker')
             continue
+        if name == 'internal/myce/client_run_outputs.go':
+            # The dev scenario preflights, uploads, runs, and verifies an inline
+            # output. PreparedRun.Close and Submit are too broad for text matching.
+            packages.setdefault(cli_directory, set()).add('TestScenarioWorker')
+            continue
         if name == 'internal/myce/client_controls.go':
             packages.setdefault(cli_directory, set()).add('TestScenarioWorker')
             continue
@@ -324,7 +329,7 @@ def select(base):
             packages.setdefault(cli_directory, set()).update(('TestScenarioWorker', 'TestWaitExitsAfterRealParentExit'))
             continue
         cli_client_source = path.parent == pathlib.Path('internal/myce') and path.name in (
-            'client_authority.go', 'client_local_files.go', 'client_logs.go', 'client_run_outputs.go',
+            'client_authority.go', 'client_local_files.go', 'client_logs.go',
             'dev_command.go', 'extension_skeleton.go', 'extension_local_workflow.go', 'file_import_client.go',
             'invite_creation.go',
         )
@@ -434,7 +439,7 @@ CANARIES = {
                       'TestEntryCoverageResourceFailuresKeepTypeEligible',
                       'TestInventoryObservationRestartAdmission',
                       'TestScarceHostYieldAdvisoryDoesNotMaskMemoryRelease'),
-    'cmd/myce': ('TestCompactStatusIsSmallAndKeepsWhatMatters', 'TestStatusFullIDsAndOneBasedAttempts',
+    'cmd/myce': ('TestStatusFullIDsAndOneBasedAttempts',
                  'TestStatusJobShowsOneReasonLine',
                  'TestScenarioWorker'),
 }

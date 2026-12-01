@@ -367,9 +367,19 @@ func InstallSettings() []InstallSetting {
 }
 
 func RegisterInstallFlags(f *flag.FlagSet, values *ServiceConfig) {
-	for _, s := range InstallSettings() {
-		if s.Flag != "" {
-			s.bind(f, values)
+	bindInstallSettings(f, values, false)
+}
+
+// BindRuntimeServiceFlags shares stored setting names and types with foreground
+// startup. Startup-only bindings already in the flag set take precedence.
+func BindRuntimeServiceFlags(f *flag.FlagSet, values *ServiceConfig) {
+	bindInstallSettings(f, values, true)
+}
+
+func bindInstallSettings(f *flag.FlagSet, values *ServiceConfig, reuse bool) {
+	for _, setting := range InstallSettings() {
+		if setting.Flag != "" && (!reuse || f.Lookup(setting.Flag) == nil) {
+			setting.bind(f, values)
 		}
 	}
 }

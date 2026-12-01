@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"os"
 	"runtime"
-	"strings"
 	"time"
 
 	"mycelium/internal/myce"
@@ -25,22 +24,8 @@ func (a CLI) connect(options Authority) (Connection, error) {
 		return Connection{Client: client}, err
 	}
 	if options.ForegroundWorker && options.Config == "" && (options.Token != "" || options.Joining != "") {
-		address, token := options.Address, options.Token
-		if options.Joining != "" {
-			invite, err := myce.ReadInvitation(options.Joining)
-			if err != nil {
-				return Connection{}, err
-			}
-			if !options.ExplicitAddress {
-				address = invite.Address
-			}
-			client, err := invite.Client(address)
-			return Connection{Client: client}, err
-		}
-		if address == "" {
-			address = "http://127.0.0.1:7331"
-		}
-		return Connection{Client: myce.Client{URL: address, Token: token}}, nil
+		client, err := myce.ForegroundWorkerClient(options.Address, options.Token, options.Joining, options.ExplicitAddress)
+		return Connection{Client: client}, err
 	}
 	client, err := auth.Client(options.Address, options.Token)
 	var local *myce.CompactLocal
@@ -49,24 +34,8 @@ func (a CLI) connect(options Authority) (Connection, error) {
 			fmt.Fprintln(a.Err, myce.JoiningLocalNetworkHint)
 		}
 		if err == nil {
-			local = localStatus(auth, client)
+			local = auth.StatusLocal(client.URL)
 		}
 	}
 	return Connection{Client: client, Local: local, Worker: auth.WorkerName}, err
-}
-
-// localStatus tells a local reader, such as the macOS menu-bar app, which queue
-// serves the status page at its root and which host this machine's installed
-// worker reports as. The CLI fills it; the queue never does. No credential.
-func localStatus(authority myce.ClientAuthority, client myce.Client) *myce.CompactLocal {
-	local := &myce.CompactLocal{}
-	if !strings.Contains(client.URL, ",") {
-		local.Queue = strings.TrimRight(client.URL, "/")
-	}
-	if authority.Config != "" {
-		if c, err := myce.ReadServiceConfig(authority.Config); err == nil && c.Role == "worker" {
-			local.Host = c.HostID
-		}
-	}
-	return local
 }

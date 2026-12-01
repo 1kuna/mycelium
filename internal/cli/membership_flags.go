@@ -51,7 +51,7 @@ func runtimeFlags(source *flag.FlagSet) *flag.FlagSet {
 			"shared-authority shared-authority-password-file token upload-spool-bytes upload-spool-dir"
 		hidden = "service-config shared-queue-proof queue-commit-under-lock"
 	case "dev":
-		visible = "checkpoints db environment-cache-bytes environment-config environments extension-root fake-gpus fake-memory-gb " +
+		visible = "checkpoints db environment-cache-bytes environment-config environments extension-root fake-memory-gb " +
 			"fake-unified-memory file-retention file-store file-store-bytes file-store-production-reserve gpu heartbeat host-config " +
 			"host-id job-file-root listen model-config model-idle model-wait models output-delivery-root " +
 			"production-infrastructure-retries project-config token workers"
