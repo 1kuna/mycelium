@@ -73,6 +73,9 @@ func ReadWorkerCustody(dir string, decode func([]byte) (WorkerRecord, error)) (W
 
 func (c WorkerCustody) Protects(id, name string) bool {
 	key, ok := workerAttemptKey(id, name)
+	if ok && strings.HasPrefix(name, ".inputs-") {
+		return c.active[key]
+	}
 	return ok && c.active[key] || strings.HasPrefix(name, ".") && c.jobs[id]
 }
 
@@ -86,11 +89,33 @@ func (c WorkerCustody) LogActive(file string) bool { return c.logs[file] }
 func (c WorkerCustody) JobActive(id string) bool { return c.jobs[id] }
 
 func workerAttemptKey(id, name string) (AttemptKey, bool) {
+	n, ok := WorkerAttemptNumber(name)
+	return AttemptKey{id, n}, ok
+}
+
+// InputStagePattern keeps atomic input staging beside the workdir and names
+// its owning attempt even if the worker exits before publication.
+func InputStagePattern(attempt int) string {
+	return ".inputs-" + strconv.Itoa(attempt) + "-"
+}
+
+// WorkerAttemptNumber recognizes workdirs and their private staging and
+// launch siblings. Legacy .inputs-RANDOM names carry no attempt identity.
+func WorkerAttemptNumber(name string) (int, bool) {
 	if strings.HasPrefix(name, ".") && strings.HasSuffix(name, "-launch") {
 		name = strings.TrimSuffix(strings.TrimPrefix(name, "."), "-launch")
+	} else if stage, ok := strings.CutPrefix(name, ".inputs-"); ok {
+		attempt, nonce, ok := strings.Cut(stage, "-")
+		if !ok {
+			return 0, false
+		}
+		if n, err := strconv.ParseUint(nonce, 10, 32); err != nil || strconv.FormatUint(n, 10) != nonce {
+			return 0, false
+		}
+		name = attempt
 	}
 	n, err := strconv.Atoi(name)
-	return AttemptKey{id, n}, err == nil && n > 0 && strconv.Itoa(n) == name
+	return n, err == nil && n > 0 && strconv.Itoa(n) == name
 }
 
 type WorkerFile struct {

@@ -113,6 +113,11 @@ checkpoints. A stale plan returns `file_release_stale`; make a new one. A
 `file_store_capacity` refusal names the limit and the bytes held by finished
 jobs.
 
+Worker scratch for a released, superseded attempt is collected promptly once
+it has no local custody or recovery obligations. A failed job's final attempt
+normally keeps its scratch for the configured file-retention window. An old
+folder with no verifiable attempt identity stays protected.
+
 ## Ephemeral worker data
 
 `advanced: {worker_data: ephemeral}` removes an attempt's private payload, logs
