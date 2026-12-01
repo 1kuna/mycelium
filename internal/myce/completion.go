@@ -14,11 +14,14 @@ const completionCollectHeader = "X-Myce-Collect-Completion"
 // DeliveryID is frozen before invoking a receiver: interrupted delivery always
 // reuses it, including from a different local receipt or observer process.
 type CompletionState struct {
-	CollectedAt    *time.Time `json:"collected_at,omitempty"`
-	SupersededBy   string     `json:"superseded_by,omitempty"`
-	DeliveryID     string     `json:"delivery_id,omitempty"`
-	DeliveredAt    *time.Time `json:"delivered_at,omitempty"`
-	PlacementClaim string     `json:"placement_claim,omitempty"`
+	CollectedAt     *time.Time `json:"collected_at,omitempty"`
+	SupersededBy    string     `json:"superseded_by,omitempty"`
+	DeliveryID      string     `json:"delivery_id,omitempty"`
+	DeliveredAt     *time.Time `json:"delivered_at,omitempty"`
+	PlacementClaim  string     `json:"placement_claim,omitempty"`
+	WebhookTarget   string     `json:"webhook_target,omitempty"`
+	WebhookFailures int        `json:"webhook_failures,omitempty"`
+	WebhookRetryAt  *time.Time `json:"webhook_retry_at,omitempty"`
 }
 
 type CompletionRequest struct {
@@ -35,6 +38,13 @@ func completionState(j *Job) *CompletionState {
 		j.Completion = &CompletionState{}
 	}
 	return j.Completion
+}
+
+func claimCompletionID(state *CompletionState, id string) string {
+	if state.DeliveryID == "" {
+		state.DeliveryID = id
+	}
+	return state.DeliveryID
 }
 
 func (q *Queue) completionJob(id string) (*Job, error) {
@@ -136,6 +146,9 @@ func (q *Queue) ChangeCompletion(ctx context.Context, id string, request Complet
 				return &HTTPError{Status: 400, Code: "completion_invalid", Message: "delivery_id is required"}
 			}
 			state := completionState(j)
+			if state.WebhookTarget != "" {
+				return &HTTPError{Status: 409, Code: "completion_conflict", Message: "completion delivery is owned by the queue"}
+			}
 			if request.Operation == "delivered" {
 				if state.DeliveryID != request.DeliveryID {
 					return &HTTPError{Status: 409, Code: "completion_conflict", Message: "delivery_id does not match the claimed completion"}
@@ -145,9 +158,7 @@ func (q *Queue) ChangeCompletion(ctx context.Context, id string, request Complet
 					state.DeliveredAt = &now
 				}
 			} else if terminal(j.State) && !cancelled(j) && state.CollectedAt == nil && state.SupersededBy == "" && state.DeliveredAt == nil {
-				if state.DeliveryID == "" {
-					state.DeliveryID = request.DeliveryID
-				}
+				claimCompletionID(state, request.DeliveryID)
 				out.Allowed = true
 			}
 			out.DeliveryID = state.DeliveryID

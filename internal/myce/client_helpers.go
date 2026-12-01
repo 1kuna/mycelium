@@ -35,10 +35,14 @@ func (c Client) Submit(ctx context.Context, spec Spec) (*Job, error) {
 	ctx, cancel := c.apiContext(ctx)
 	defer cancel()
 	var j Job
+	path := "/api/jobs"
+	if CompletionTarget(ctx) != "" {
+		path = completionSubmitPath
+	}
 	pace := ClientPace{}
 	for {
 		started := c.clock().Now()
-		err := c.callOnce(ctx, "POST", "/api/jobs", spec, &j)
+		err := c.callOnce(ctx, "POST", path, spec, &j)
 		if err == nil {
 			return &j, nil
 		}

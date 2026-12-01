@@ -151,6 +151,19 @@ func (s *waitStateIndex) set(id string, j *Job) {
 // Called under q.mu, before transaction records are discarded. Cold retained
 // history is never rescanned for each waiter or each commit.
 func (q *Queue) publishWaitStates(oldCalls map[string]*ModelCall) {
+	if q.completionPending != nil {
+		for id := range q.records.jobs {
+			q.indexCompletionWebhook(id)
+		}
+		for digest, old := range q.records.submissions {
+			if old != nil && old.JobID != "" {
+				q.indexCompletionWebhook(old.JobID)
+			}
+			if current := q.s.Submissions[digest]; current != nil && current.JobID != "" {
+				q.indexCompletionWebhook(current.JobID)
+			}
+		}
+	}
 	s := q.waitStates
 	if s == nil {
 		return

@@ -192,6 +192,8 @@ type Queue struct {
 	requestHealthAt                 time.Time
 	healthStoreProbe                checkpointAvailability
 	healthNotifier                  string
+	completionWebhooks              map[string]map[string]string // Immutable operator configuration, never stored in a job.
+	completionPending               map[string]struct{}          // Terminal jobs with a pending queue webhook, protected by q.mu.
 	healthStorageDelay              time.Duration
 	fleetRuntimeMu                  sync.Mutex // Runtime observation and committed instruction eligibility.
 	fleetQueue                      *fleetQueueRuntime
@@ -997,6 +999,7 @@ func (q *Queue) submitContext(ctx context.Context, s Spec, committed func()) (_ 
 		return nil, err
 	}
 	ctx = context.WithValue(ctx, writerTurnClassKey{}, writerSubmission)
+	target := CompletionTarget(ctx)
 	q.fileLifecycle.RLock()
 	defer q.fileLifecycle.RUnlock()
 	defer func() {
@@ -1152,9 +1155,15 @@ func (q *Queue) submitContext(ctx context.Context, s Spec, committed func()) (_ 
 			return err
 		}
 		if existing != nil {
+			if target != "" && (existing.Completion == nil || existing.Completion.WebhookTarget != target) {
+				return &HTTPError{Status: 409, Code: "completion_target_conflict", Message: "this submission key already belongs to a different completion binding"}
+			}
 			out = *existing
 			out.SubmissionReused = true
 			return nil
+		}
+		if target != "" && q.completionWebhooks[s.Project][target] == "" {
+			return &HTTPError{Status: 400, Code: "completion_target_unknown", Message: "completion target is not registered for the submitting project"}
 		}
 		if s.StartBy != nil && s.StartBy.Before(q.clock.Now()) {
 			return rejectFieldRule("job_deadline_invalid", errors.New("start_by is already past"))
@@ -1320,6 +1329,9 @@ func (q *Queue) submitContext(ctx context.Context, s Spec, committed func()) (_ 
 			id = ID()
 		}
 		j := &Job{EntryCoverage: entryCoverage, CommandDiscovery: discovery, PriorityPolicy: q.priorityMatch(s), FileTransport: q.fileCheckpoints || s.localFirst(), Extensions: extensions, SidecarEnvironmentRecipes: sidecarRecipes, EnvironmentRecipes: recipes, ID: id, Spec: s, State: "queued", Queued: q.clock.Now(), WaitingSince: q.clock.Now(), Checkpoint: q.checkpointPath(id)}
+		if target != "" {
+			j.Completion = &CompletionState{WebhookTarget: target}
+		}
 		j.CheckpointInputExpiries = inputExpiries
 		// Uploaded lock bytes are frozen in EnvironmentRecipes (with their digest);
 		// do not keep a second copy in every stored job spec.

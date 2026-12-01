@@ -175,10 +175,18 @@ profiles to entries with [`myce adapter convert`](#convert-profiles-and-extensio
 
 ## Completion notification
 
-After an accepted detached entry or profile, `myce run` prints a JSON receipt
-and a `wake: myce wait JOB_ID` line while the job is active. Run that command as
-one background task in the submitting thread. Its exit wakes the thread. Fetch
-verified outputs with `myce result JOB_ID --out DIR`.
+Submit with `myce run --entry NAME --notify TARGET` (or `MYCE_NOTIFY`) and
+keep the returned job ID. The target must be registered for the job's project.
+The queue posts the terminal event and retries receiver failures with the same
+`delivery_id`. See the [T3 binding guide](../skills/mycelium/t3-binding.md).
+Fetch verified outputs with `myce result JOB_ID --out DIR`.
+
+The queue operator supplies `--completion-webhooks FILE` or
+`MYCE_COMPLETION_WEBHOOKS` pointing to a private JSON file, nested by project
+and target name, with one HTTPS bearer URL per target. Use mode `0600` or
+`0400`. For a shared queue, provision the same bindings on eligible
+coordinator hosts. Use a new name when changing the receiving thread, and
+keep the old binding while its jobs can still complete.
 
 ## Queue health notification
 

@@ -1304,6 +1304,16 @@
         },
         "superseded_by": {
           "type": "string"
+        },
+        "webhook_failures": {
+          "type": "integer"
+        },
+        "webhook_retry_at": {
+          "format": "date-time",
+          "type": "string"
+        },
+        "webhook_target": {
+          "type": "string"
         }
       },
       "type": "object"

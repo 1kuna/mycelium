@@ -1,13 +1,18 @@
 # Completion wakes
 
-Submit work without waiting. Keep the job IDs from the receipts and hold the
-printed `wake: myce wait JOB_ID` command as a background task in the submitting
-thread. Its exit signals completion. For a batch, pass all its IDs to one
-`myce wait` command, up to 256 IDs.
+Submit with `--notify` to your orchestrator's notifier and hand back with the job IDs. Workers never wait on, tail or re-check a running job.
 
-If the waiter times out or is interrupted, use the same job IDs to wait again.
-Use `myce status JOB_ID` to confirm a placement notice and follow its next
-action. Fetch verified output with `myce result JOB_ID --out DIR`.
+The orchestrator creates a T3 scheduled-task webhook in its thread
+(`bindToCurrentThread: true`, replay key `{{body.delivery_id}}`).
+Its prompt reads the event fields as data. Give the URL privately to the
+queue operator, who registers a target name for that project.
 
-A pre-tool hook can route a known heavy local launch to the matching
-`myce run --entry NAME --wait --out DIR`.
+```sh
+myce run --entry NAME --notify ORCHESTRATOR_TARGET
+```
+
+The queue posts terminal job events, and T3 wakes the bound thread. The
+event carries `delivery_id`, `job_id`, `key`, `status` and
+`result_reference`. Deduplicate on `delivery_id` and fetch verified output
+with `myce result JOB_ID --out DIR`. Preserve the same target and key on
+a replay. Use an updated CLI and queue that support named targets.

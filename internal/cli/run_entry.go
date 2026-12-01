@@ -30,6 +30,9 @@ func (a CLI) runAuthored(ctx context.Context, req runEntry) (resultErr error) {
 		if err != nil || writeErr != nil {
 			return errors.Join(err, writeErr)
 		}
+		if req.Notify != "" {
+			return nil
+		}
 		switch receipt.Status {
 		case "queued", "running", "stopping", "paused":
 			fmt.Fprintf(a.Err, "wake: myce wait %s\n", receipt.JobID)
