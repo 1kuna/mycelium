@@ -183,7 +183,8 @@ func TestCheckinBodyPhaseTelemetry(t *testing.T) {
 	logQueueHold(measured.last.Sub(measured.started), operation, nil, &measured)
 	line := logs.String()
 	for _, field := range []string{
-		"fn_body_ms=600.000", "body_checkin_inventory_ms=0.000",
+		"duration_ms=600.000", "mutex_hold_ms=300.000", "off_lock_prepare_ms=300.000",
+		"fn_body_ms=300.000", "body_checkin_inventory_ms=0.000",
 		"body_checkin_memory_ms=0.000", "body_checkin_reconcile_ms=0.000",
 		"body_checkin_maintain_ms=300.000", "body_checkin_attempts_ms=0.000",
 		"body_checkin_plans_ms=200.000", "body_transaction_tail_ms=100.000",
