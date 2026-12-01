@@ -2,8 +2,9 @@ package myce
 
 import (
 	"fmt"
-	"sort"
 	"time"
+
+	"mycelium/internal/planner"
 )
 
 func slotReservesMemory(s *ModelSlot) bool { return s.State != "failed" }
@@ -201,37 +202,20 @@ func (q *Queue) beginEngineAttempt(s *ModelSlot, priority string) {
 	s.HealthySince = nil
 }
 
-func (q *Queue) engineWaitReason(c *ModelCall) string {
-	if c.Machine != "" {
-		return ""
+func engineSlotWait(s *ModelSlot) planner.Reason {
+	wait := planner.Reason{Kind: planner.Preparing, Code: "model_engine", Machine: s.Machine}
+	switch {
+	case s.State == "unload_failed":
+		wait.Kind, wait.Detail = planner.NeedsOwner, "engine cleanup failed on "+s.Machine+"; memory remains reserved"
+	case s.State == "failed" && s.RetryAt != nil:
+		wait.Until = *s.RetryAt
+		wait.Detail = fmt.Sprintf("engine restarting on %s, retry at %s", s.Machine, s.RetryAt.UTC().Format(time.RFC3339Nano))
+	case s.State == "loading" && s.CrashCount > 0:
+		wait.Detail = "engine restarting on " + s.Machine + "; loading"
+	case s.State == "loading":
+		wait.Detail = "loading the model on " + s.Machine
+	default:
+		wait.Detail = "waiting for the engine on " + s.Machine + " to release custody"
 	}
-	keys := make([]string, 0, len(q.s.ModelSlots))
-	for key := range q.s.ModelSlots {
-		keys = append(keys, key)
-	}
-	sort.Strings(keys)
-	for _, key := range keys {
-		s := q.s.ModelSlots[key]
-		m := q.s.Machines[s.Machine]
-		model, _ := q.model(c.Model)
-		if s.Model != c.Model || m == nil || m.Gone || m.Leaving || !q.callPlacementAllowed(c, m) || !q.modelFitsMachine(model, m) {
-			continue
-		}
-		if s.State == "unload_failed" {
-			return "engine cleanup failed on " + m.ID + "; memory remains reserved"
-		}
-		if s.CrashCount > 0 && (s.State == "failed" || s.State == "loading" || s.State == "unloading") {
-			if s.State == "unloading" {
-				return "engine stopped on " + m.ID + "; cleanup pending"
-			}
-			if s.RetryAt != nil && s.State == "failed" {
-				return fmt.Sprintf("engine restarting on %s, retry at %s", m.ID, s.RetryAt.UTC().Format(time.RFC3339Nano))
-			}
-			return "engine restarting on " + m.ID + "; loading"
-		}
-	}
-	if c.Exclude != "" {
-		return "waiting for another engine attempt; failed attempt excluded on " + c.Exclude
-	}
-	return ""
+	return wait
 }

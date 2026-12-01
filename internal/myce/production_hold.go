@@ -337,17 +337,6 @@ func (q *Queue) demandPolicyHold(j *Job, m *Machine) *Hold {
 	return q.productionAdmissionHold(j, m)
 }
 
-func (q *Queue) holdWait(j *Job) *Hold {
-	for _, m := range q.plannerMachines() {
-		if q.jobAllowsMachine(j, m.ID) && q.fitsWithoutHostMemory(j, m, m.TotalMemoryGB) {
-			if h := q.productionAdmissionHold(j, m); h != nil {
-				return h
-			}
-		}
-	}
-	return q.diskWait(j, "", q.placementScan())
-}
-
 // Host maintenance settles a preparation release only once no background
 // build or non-production model copy remains on the worker.
 func (q *Queue) backgroundPreparing(m *Machine) bool {

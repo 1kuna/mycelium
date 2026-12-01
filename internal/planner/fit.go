@@ -68,7 +68,7 @@ func (r machineRoom) fits(j Job, v Variant, unified bool) (choice, Reason) {
 			need := d.size(v.DeviceRAM)
 			if !(d.measured || d.Memory.Fixed) || d.slack() < need || need == 0 && !v.DeviceRAM.CommitmentKnown ||
 				v.DeviceRAM.Raised > 0 && need <= v.DeviceRAM.RetryFloor {
-				deviceWait = betterReason(deviceWait, memoryReason(r.ID, d.ID, d.pool, need, d.slack()))
+				deviceWait = EarlierWait(deviceWait, memoryReason(r.ID, d.ID, d.pool, need, d.slack()))
 				continue
 			}
 			c.devices = append(c.devices, i)
@@ -139,7 +139,8 @@ func memoryReason(machine, id string, p pool, need, slack int64) Reason {
 		Need: need, Free: p.free, Margin: p.margin, Held: p.held, Available: slack, Measured: p.measured}
 }
 
-func betterReason(a, b Reason) Reason {
+// EarlierWait returns the reason for the route nearest an offer.
+func EarlierWait(a, b Reason) Reason {
 	order := func(kind Wait) int {
 		switch kind {
 		case StartingSoon:

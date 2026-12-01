@@ -57,7 +57,7 @@ func (q *Queue) buildCandidates(m *Machine, scans ...*placementScan) *candidateS
 		}
 	}
 	for _, c := range q.calls {
-		if !q.callCanUse(m, c) {
+		if room, _ := q.callRoom(m, c); room == nil {
 			continue
 		}
 		j := callJob(c)

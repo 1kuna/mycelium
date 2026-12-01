@@ -93,16 +93,19 @@ type PieceDependency struct {
 	Outputs map[string]string `json:"outputs"`
 }
 type Job struct {
-	ID             string           `json:"id"`
-	State          string           `json:"state"`
-	Machine        string           `json:"machine"`
-	Session        string           `json:"session"`
-	Attempt        int              `json:"attempt"`
-	DiagnosticCode string           `json:"diagnostic_code"`
-	Pause          *json.RawMessage `json:"pause"`
-	PauseRevision  uint64           `json:"pause_revision"`
-	StartedAt      *time.Time       `json:"started_at"`
-	HostAvoidance  map[string][]struct {
+	ID                    string           `json:"id"`
+	State                 string           `json:"state"`
+	Machine               string           `json:"machine"`
+	Session               string           `json:"session"`
+	Attempt               int              `json:"attempt"`
+	Losses                int              `json:"losses"`
+	InfrastructureRetries int              `json:"infrastructure_retries"`
+	PreemptionCount       int              `json:"preemption_count"`
+	DiagnosticCode        string           `json:"diagnostic_code"`
+	Pause                 *json.RawMessage `json:"pause"`
+	PauseRevision         uint64           `json:"pause_revision"`
+	StartedAt             *time.Time       `json:"started_at"`
+	HostAvoidance         map[string][]struct {
 		Cause string    `json:"cause"`
 		Until time.Time `json:"until"`
 	} `json:"host_avoidance"`
@@ -199,6 +202,7 @@ type AttemptDirective struct {
 	Stop         bool             `json:"stop"`
 	Kill         bool             `json:"kill"`
 	UserCancel   bool             `json:"user_cancel"`
+	GraceSeconds float64          `json:"grace_seconds"`
 	SaveAndExit  bool             `json:"save_and_exit"`
 	PriorityStop *json.RawMessage `json:"priority_stop"`
 }
@@ -219,6 +223,7 @@ type Result struct {
 	Error                     string            `json:"error,omitempty"`
 	ExecutionCause            *RuntimeCause     `json:"execution_cause,omitempty"`
 	OutputRefs                FileManifest      `json:"output_refs,omitempty"`
+	ReleaseOnly               bool              `json:"release_only,omitempty"`
 	PoliteStop                bool              `json:"polite_stop,omitempty"`
 	Interrupted               bool              `json:"interrupted,omitempty"`
 	FinalCheckpointGeneration *int64            `json:"final_checkpoint_generation,omitempty"`

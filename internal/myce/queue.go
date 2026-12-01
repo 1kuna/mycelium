@@ -2675,7 +2675,7 @@ func (q *Queue) projectSnapshot(forStatus bool, budgets ...*requestBudgets) Snap
 			q.projectRuntime(&copy)
 			out.Jobs = append(out.Jobs, &copy)
 		} else {
-			out.Jobs = append(out.Jobs, q.projectCall(c, order[c.ID], reasons[c.ID]))
+			out.Jobs = append(out.Jobs, q.projectCall(c, order[c.ID], holds[c.ID]))
 		}
 	}
 	finishJobWork()
@@ -2696,7 +2696,7 @@ func (q *Queue) projectSnapshot(forStatus bool, budgets ...*requestBudgets) Snap
 	return out
 }
 
-func (q *Queue) projectCall(c *ModelCall, order int, reason string) *Job {
+func (q *Queue) projectCall(c *ModelCall, order int, wait *Hold) *Job {
 	call := q.callView(c)
 	call.QueueOrder = order
 	switch {
@@ -2705,12 +2705,10 @@ func (q *Queue) projectCall(c *ModelCall, order int, reason string) *Job {
 	case c.Machine != "":
 		call.State, call.Reason = "running", "model call in flight"
 	default:
-		h := q.waitHold(call)
-		call.Reason, call.wait = h.Detail, h
-		// The queue-order explanation refines only the call's generic waits.
-		if reason != "" && (h.Kind == "no_eligible_host" || h.Kind == "model_engine" || h.Kind == "waiting_for_worker") {
-			call.Reason = reason
+		if wait == nil {
+			wait = q.callWait(c)
 		}
+		call.Reason, call.wait = holdReason(wait), wait
 	}
 	call.Spec.Class = jobClass(call.Spec)
 	call.PriorityPolicy = q.priorityMatch(call.Spec)
@@ -2729,57 +2727,6 @@ func (q *Queue) callView(c *ModelCall) *Job {
 	call.Machine = c.Machine
 	call.State = "queued"
 	return call
-}
-
-// callWait is the scheduler's wait for a model call, in the call's precedence:
-// storage roots, host RAM, production/disk fences, project cap, model
-// placement, engine recovery, then an ordinary wait for a worker.
-func (q *Queue) callWait(c *ModelCall) *Hold {
-	call := q.callView(c)
-	model, _ := q.model(c.Model)
-	if c.Machine == "" {
-		if hold := q.hostRetryStorageWait(call); hold != nil {
-			return hold
-		}
-	}
-	if c.Machine == "" && model.HostMemoryGB > 0 {
-		eligible, room := false, false
-		for _, m := range q.s.Machines {
-			if m.Gone || m.Leaving || q.callExcludes(c, m.ID) || m.ModelURL == "" || !q.modelFitsMachine(model, m) {
-				continue
-			}
-			eligible = true
-			slot := q.s.ModelSlots[targetSlotKey(m, c.Model)]
-			if slot != nil && (slot.State == "ready" || slot.State == "loading") || hostFits(m, model.MemoryGB, model.HostMemoryGB) {
-				room = true
-			}
-		}
-		if eligible && !room {
-			return newHold("host_memory_headroom", fmt.Sprintf("waiting for RAM: model %s needs %.1f GiB host memory (or telemetry unavailable)", c.Model, model.HostMemoryGB))
-		}
-	}
-	if h := q.holdWait(call); h != nil {
-		return h
-	}
-	if reason := q.capReason(call); reason != "" {
-		return newHold("project_cap", reason)
-	}
-	if c.Machine == "" && (model.Project != "" || len(model.AllowedMachines) > 0) {
-		eligible := false
-		for _, worker := range q.s.Machines {
-			if q.projectAllows(c.Project, worker.ID) && q.modelFitsMachine(model, worker) && !worker.Gone && !worker.Leaving {
-				eligible = true
-				break
-			}
-		}
-		if !eligible {
-			return newHold("no_eligible_host", "waiting for model placement: entry/owner/caller allowed_machines excludes available workers")
-		}
-	}
-	if reason := q.engineWaitReason(c); reason != "" {
-		return newHold("model_engine", reason)
-	}
-	return newHold("waiting_for_worker", "waiting for model "+c.Model+" on an eligible worker")
 }
 
 func (q *Queue) AppendLog(l LogChunk, requestContexts ...context.Context) error {
