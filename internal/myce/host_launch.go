@@ -157,8 +157,10 @@ func (q *Queue) authorizeLaunchWithCustody(ctx context.Context, request workerLa
 	timing := newQueueUpdateTiming()
 	var rejected error
 	var batch *Job
+	var rejectionFence, rejectionReason string
+	var placementCPUFits bool
 	reject := func(fence string) {
-		log.Printf("event=launch_rejected fence=%s", fence)
+		rejectionFence = fence
 		if fence == "host_launch" || fence == "preparation_stopping" {
 			q.recordStartRefusal(batch, fence)
 		}
@@ -238,13 +240,14 @@ func (q *Queue) authorizeLaunchWithCustody(ctx context.Context, request workerLa
 				if predicate == "" {
 					q.clearStartRefusal(j)
 					if request.Custody != nil {
+						rejectionFence = "native_custody"
 						return q.recordNativeLaunchCustody(j, *request.Custody)
 					}
 					break
 				}
 				m := allocationMachine(q.s.Machines[j.Machine], j.AllocatedDevices)
-				cpu := m != nil && cpuFits(j, m)
-				log.Printf("event=launch_placement_rejected job=%s attempt=%d predicate=%s cpu_fits=%t", j.ID, j.Attempt, predicate, cpu)
+				placementCPUFits = m != nil && cpuFits(j, m)
+				rejectionReason = predicate
 				q.recordStartRefusal(j, predicate)
 				reject("start_placement")
 			}
@@ -259,7 +262,15 @@ func (q *Queue) authorizeLaunchWithCustody(ctx context.Context, request workerLa
 			return nil
 		}
 		p, ok := q.s.PreparationPlans[l.Attempt]
-		if !ok || p.PriorityStop != nil || p.Machine != l.Machine || p.Session != l.Session || p.Kind != l.Kind || p.Key != l.Key {
+		switch {
+		case !ok:
+			rejectionReason = "attempt_missing"
+		case p.PriorityStop != nil:
+			rejectionReason = "priority_stop"
+		case p.Machine != l.Machine || p.Session != l.Session || p.Kind != l.Kind || p.Key != l.Key:
+			rejectionReason = "identity_mismatch"
+		}
+		if rejectionReason != "" {
 			reject("preparation_custody")
 			return nil
 		}
@@ -295,6 +306,7 @@ func (q *Queue) authorizeLaunchWithCustody(ctx context.Context, request workerLa
 			}
 		}
 		if !p.Started && p.Kind == "environment" && q.preparationActive(m) {
+			rejectionReason = "another_preparation_active"
 			reject("preparation_custody")
 			return nil
 		}
@@ -336,12 +348,20 @@ func (q *Queue) authorizeLaunchWithCustody(ctx context.Context, request workerLa
 		q.s.PreparationPlans[l.Attempt] = p
 		return nil
 	}, timing)
-	// updateTimed has released q.mu; logging never extends the transaction.
-	timing.logLaunch(err == nil && rejected == nil)
-	if err != nil {
-		return err
+	// The transaction has released q.mu, including on a rollback.
+	if err == nil {
+		err = rejected
 	}
-	return rejected
+	timing.logLaunch(err == nil)
+	if errors.Is(err, ErrStale) || stale(err) {
+		if rejectionFence == "start_placement" {
+			attempt, _ := strconv.Atoi(l.Attempt)
+			log.Printf("event=launch_placement_rejected job=%s attempt=%d predicate=%s cpu_fits=%t",
+				safeLogID(l.Key), attempt, rejectionReason, placementCPUFits)
+		}
+		logLaunchConflict(l, rejectionFence, rejectionReason)
+	}
+	return err
 }
 
 // Planning never creates the exact job, slot or preparation attempt a stale

@@ -2,7 +2,9 @@ package myce
 
 import (
 	"errors"
+	"log"
 	"net/http"
+	"strconv"
 )
 
 const (
@@ -33,6 +35,30 @@ type batchLaunchConflict struct{ boundary string }
 
 func (e *batchLaunchConflict) Error() string { return ErrStale.Error() }
 func (e *batchLaunchConflict) Unwrap() error { return ErrStale }
+
+// Launch identities come from request data. Only queue-generated opaque IDs
+// and normalized batch attempt numbers belong in the journal.
+func logLaunchConflict(l HostLaunch, fence, reason string) {
+	kind, job, attempt := l.Kind, "", safeLogID(l.Attempt)
+	switch kind {
+	case "batch":
+		job, attempt = safeLogID(l.Key), ""
+		if n, err := strconv.Atoi(l.Attempt); err == nil && n > 0 {
+			attempt = strconv.Itoa(n)
+		}
+	case "engine", "environment", "copy", "benchmark":
+	default:
+		kind = "unknown"
+	}
+	if fence == "" {
+		fence = "conflict"
+	}
+	if reason == "" {
+		reason = fence
+	}
+	log.Printf("event=launch_rejected fence=%s status=409 kind=%s job=%q attempt=%q reason=%s",
+		fence, kind, job, attempt, reason)
+}
 
 // Only /api/workers/launch supplies this wrapper. Started and custody reports
 // share errWorkerStartAuthorization but cannot supply launch RPC evidence.

@@ -4,13 +4,70 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
+
+func TestLaunchConflictLogsAttemptAndReason(t *testing.T) {
+	q, _ := fixture(t)
+	m := machine("private-machine", "fake", "private-host")
+	check(t, q, m, nil)
+	check(t, q, m, nil)
+	var launch HostLaunch
+	if err := q.update(func() error {
+		launch = q.issuePreparationFor(q.s.Machines[m.ID], "environment", "private-recipe", nil)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(API{q, "test"}.Handler())
+	defer server.Close()
+	client := Client{URL: server.URL, Token: "test"}
+	logs := &launchLogWriter{q: q, t: t}
+	old := log.Writer()
+	log.SetOutput(logs)
+	defer log.SetOutput(old)
+	call := func(l HostLaunch) error {
+		return client.Call(t.Context(), http.MethodPost, "/api/workers/launch", l, nil)
+	}
+	assertConflict := func(l HostLaunch, fence, reason, job string) {
+		t.Helper()
+		logs.Reset()
+		if err := call(l); !stale(err) {
+			t.Fatalf("expected launch conflict, got %v", err)
+		}
+		output := logs.String()
+		want := fmt.Sprintf("event=launch_rejected fence=%s status=409 kind=%s job=%q attempt=%q reason=%s",
+			fence, l.Kind, job, l.Attempt, reason)
+		if strings.Count(output, "event=launch_rejected") != 1 || !strings.Contains(output, want) || strings.Contains(output, "private-") {
+			t.Fatalf("missing or unsafe launch conflict evidence: %s", output)
+		}
+	}
+
+	missing := launch
+	missing.Attempt = ID()
+	assertConflict(missing, "preparation_custody", "attempt_missing", "")
+	mismatched := launch
+	mismatched.Key = "private-other-recipe"
+	assertConflict(mismatched, "preparation_custody", "identity_mismatch", "")
+	job := ID()
+	assertConflict(HostLaunch{Machine: m.ID, Session: m.Session, Kind: "batch", Key: job, Attempt: "17"},
+		"attempt_custody", "attempt_custody", job)
+
+	logs.Reset()
+	if err := call(launch); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(logs.String(), "event=launch_rejected") {
+		t.Fatal("healthy authorization logged a conflict")
+	}
+}
 
 // Deliver the exact checkin reply after drain, including a build already waiting
 // behind cache/preparation work. The final supervisor gate must deny the payload.
