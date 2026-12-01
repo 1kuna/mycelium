@@ -108,7 +108,7 @@ func sweepWorkerFiles(dir, pending string, now time.Time, age time.Duration, c *
 			}
 			for _, job := range root.jobs {
 				for _, name := range job.files {
-					attempt, ok := attemptFolderNumber(name)
+					attempt, ok := jobfiles.WorkerAttemptNumber(name)
 					key := Execution{ID: job.name, Attempt: attempt}
 					if ok && !custody.Protects(job.name, name) && !custody.Published(job.name, name) && !seen[key] {
 						seen[key] = true

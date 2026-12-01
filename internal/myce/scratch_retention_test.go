@@ -12,6 +12,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"mycelium/internal/jobfiles"
 )
 
 func TestAttemptFilesBatchUsesOneWriterTurn(t *testing.T) {
@@ -158,6 +160,10 @@ func TestScratchRetentionQueueAuthority(t *testing.T) {
 			if err := os.WriteFile(payload, []byte("unique unless explicitly accepted or released"), 0600); err != nil {
 				t.Fatal(err)
 			}
+			stage, err := os.MkdirTemp(filepath.Dir(path), jobfiles.InputStagePattern(1))
+			if err != nil {
+				t.Fatal(err)
+			}
 			writeUnclaimedMarker(t, path, clock.Now().Add(-40*24*time.Hour))
 			if tc.pending {
 				// Even an already accepted completion must keep its exact local
@@ -179,6 +185,10 @@ func TestScratchRetentionQueueAuthority(t *testing.T) {
 				_, err := os.Stat(payload)
 				if removed := errors.Is(err, os.ErrNotExist); removed != wantRemoved || err != nil && !removed {
 					t.Fatalf("removed=%t want=%t: %v", removed, wantRemoved, err)
+				}
+				_, err = os.Stat(stage)
+				if removed := errors.Is(err, os.ErrNotExist); removed != wantRemoved || err != nil && !removed {
+					t.Fatalf("stage removed=%t want=%t: %v", removed, wantRemoved, err)
 				}
 				if wantRemoved {
 					if _, err := os.Stat(filepath.Join(path, unclaimedMarker)); !errors.Is(err, os.ErrNotExist) {

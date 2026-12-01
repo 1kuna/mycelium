@@ -9,8 +9,9 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
-	"strings"
 	"time"
+
+	"mycelium/internal/jobfiles"
 )
 
 // AttemptFilesRequest identifies an exact worker copy, including legacy folders
@@ -272,7 +273,7 @@ func (c *attemptFilesCollector) disposition(job, name string, checkpoint bool) (
 	if c == nil {
 		return AttemptFilesDisposition{Reason: "unique_unreleased"}, nil
 	}
-	attempt, ok := attemptFolderNumber(name)
+	attempt, ok := jobfiles.WorkerAttemptNumber(name)
 	if !ok {
 		return AttemptFilesDisposition{Reason: "unknown_folder"}, nil
 	}
@@ -289,14 +290,4 @@ func (c *attemptFilesCollector) disposition(job, name string, checkpoint bool) (
 		return AttemptFilesDisposition{Reason: "queue_unavailable"}, nil
 	}
 	return c.resolve(job, attempt)
-}
-
-// Launch metadata lives beside the writable workdir, under the same exact
-// attempt's custody and collection authority.
-func attemptFolderNumber(name string) (int, bool) {
-	if strings.HasPrefix(name, ".") && strings.HasSuffix(name, "-launch") {
-		name = strings.TrimSuffix(strings.TrimPrefix(name, "."), "-launch")
-	}
-	attempt, err := strconv.Atoi(name)
-	return attempt, err == nil && attempt >= 1 && strconv.Itoa(attempt) == name
 }
