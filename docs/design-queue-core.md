@@ -297,14 +297,13 @@ job, attempt and session; `apply` compares them with the row and rejects a
 stale execution before any edit. Requests in one group apply in arrival
 order, each seeing the ones before it.
 
-**How `Place` is fed.** Today `projectPlacement` (`planner_snapshot.go`)
-builds the snapshot inside the turn from `q.s`, calling the old admission
-code (`plannerCandidate`, `plannerLaunchWait`, `offerPolicyHold`) and
-writing `q.memoryPlanning`. The queue core needs it as a pure function of
-a view. Per-job results are cached by the job row's and the machine
-inventory's revision, so a new snapshot re-projects only what changed.
-Making it pure is the tail of item 4 and a precondition of this swap; the
-core does not reimplement it.
+**How `Place` is fed.** `projectPlacement` builds placement facts and offer
+inputs from one immutable publication and an explicit clock reading. It uses
+the same projection as the existing check-in. The background loop keeps
+per-job results keyed by the job and machine inventory revisions. The writer
+checks row and session fences separately, then calls `planner.Fit` with current
+facts and the starts already applied in its turn. The fit check needs the
+machine's resource pools, including sibling workers that share host RAM.
 
 ### What a job row holds
 
@@ -523,9 +522,6 @@ to the route seam.
   `fileReferenceRevision`, the `fileLifecycle` lock, and the file sweeps in
   `TickContext`.
 - The swap itself. One swap per release, files first.
-
-**Waits for item 4's tail:** `projectPlacement` as a pure function of a
-view, and the fit check exported from the planner.
 
 ## Risks
 

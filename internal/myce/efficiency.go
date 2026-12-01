@@ -68,7 +68,7 @@ func (q *Queue) prepareEfficiencyDiagnostics(ctx context.Context) (*efficiencyDi
 			r.MemoryShadow = append(r.MemoryShadow, memoryShadowHost{Worker: id, Report: m.MemoryShadow})
 		}
 	}
-	snapshot, scan := v.projectPlacement(v.plannerReports(), make(map[plannerRoute]plannerOffer))
+	snapshot, scan := v.buildPlacement(v.plannerReports(), make(map[plannerRoute]plannerOffer))
 	plan := planner.Place(snapshot, v.clock)
 	return &efficiencyDiagnostics{report: r, placement: v.placementDiagnostics(plan, scan)}, nil
 }

@@ -356,14 +356,17 @@ type observationState struct {
 // Capture it by value alongside the public inputs, then restore only into the
 // detached machines. Probe facts and runtime preparation/secrets are worker-only.
 type observationMachineLedger struct {
-	memoryShadow             *MemoryShadowReport
-	ramOwners                ramOwnersSample
-	healthDelivery           *hostHealthDelivery
-	toolInventory            *toolInventory
-	cpuLedger                bool
-	cpuCapacityBeforeControl int
-	modelReservationDebtGB   float64
-	hostReservationDebtGB    float64
+	memoryShadow              *MemoryShadowReport
+	ramOwners                 ramOwnersSample
+	healthDelivery            *hostHealthDelivery
+	toolInventory             *toolInventory
+	cpuLedger                 bool
+	cpuCapacityBeforeControl  int
+	modelReservationDebtGB    float64
+	hostReservationDebtGB     float64
+	hostMemoryIdleBurstGB     float64
+	hostMemoryAllowanceActive bool
+	hostRAMGateSeen           map[attemptKey]bool
 }
 
 // A committed cold job changes only through the record journal. Keep its

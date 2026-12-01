@@ -230,7 +230,7 @@ func (q *Queue) yieldAlternative(v *Job, scarce string, reserved []planner.Start
 			q.preparationActive(m) || q.preparationStopping(m)
 	})
 	offers := make(map[plannerRoute]plannerOffer)
-	s, _ := q.projectPlacement(reports, offers, jobs...)
+	s, _ := q.buildPlacement(reports, offers, jobs...)
 	s.Reserved = reserved
 	s.Jobs[0].Variants = slices.DeleteFunc(s.Jobs[0].Variants, func(route planner.Variant) bool {
 		offer, ok := offers[plannerRoute{copy.ID, route.Machine, route.ID}]

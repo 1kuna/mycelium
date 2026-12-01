@@ -232,7 +232,7 @@ func BenchmarkCompletionAssignment(b *testing.B) {
 				b.ReportAllocs()
 				b.ResetTimer()
 				for b.Loop() {
-					snapshot, _ := q.projectPlacement(q.plannerReports(), make(map[plannerRoute]plannerOffer))
+					snapshot, _ := q.buildPlacement(q.plannerReports(), make(map[plannerRoute]plannerOffer))
 					planner.Place(snapshot, q.clock)
 				}
 			})

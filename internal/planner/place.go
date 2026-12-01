@@ -50,38 +50,8 @@ func Place(s Snapshot, clock Clock) Plan {
 	if len(s.Jobs) == 0 {
 		return out
 	}
-	p := placement{at: at, moving: make(map[string]bool), hosts: make(map[string][]int)}
-	byID := make(map[string]int, len(s.Machines))
-	for _, m := range s.Machines {
-		byID[m.ID] = len(p.rooms)
-		if m.Host != "" {
-			p.hosts[m.Host] = append(p.hosts[m.Host], len(p.rooms))
-		}
-		p.rooms = append(p.rooms, roomFor(m))
-	}
-	for _, a := range s.Running {
-		if i, ok := byID[a.Machine]; ok {
-			p.rooms[i].account(a, 1)
-			p.rooms[i].attempts = append(p.rooms[i].attempts, a)
-		}
-	}
-
-	for _, start := range s.Reserved {
-		host, ok := byID[start.Machine]
-		if !ok {
-			continue
-		}
-		c := choice{start: start}
-		for _, d := range start.Devices {
-			if index := slices.IndexFunc(p.rooms[host].devices, func(device deviceRoom) bool { return device.ID == d }); index >= 0 {
-				c.devices = append(c.devices, index)
-			}
-		}
-		if len(c.devices) == len(start.Devices) {
-			p.consume(route{host, c}, 1)
-		}
-	}
-
+	p, _ := placementRooms(s)
+	p.at, p.moving = at, make(map[string]bool)
 	p.demand = make([]int, len(p.rooms))
 	var work []*pending
 	for _, j := range s.Jobs {
@@ -210,6 +180,43 @@ func (p *placement) rehomeStart(w *pending, starts []plannedStart) (route, bool)
 		}
 	}
 	return route{}, false
+}
+
+// placementRooms initializes the same room for planning and rechecking offers.
+func placementRooms(s Snapshot) (placement, map[string]int) {
+	p := placement{hosts: make(map[string][]int)}
+	byID := make(map[string]int, len(s.Machines))
+	for _, m := range s.Machines {
+		byID[m.ID] = len(p.rooms)
+		if m.Host != "" {
+			p.hosts[m.Host] = append(p.hosts[m.Host], len(p.rooms))
+		}
+		p.rooms = append(p.rooms, roomFor(m))
+	}
+	for _, a := range s.Running {
+		if i, ok := byID[a.Machine]; ok {
+			p.rooms[i].account(a, 1)
+			p.rooms[i].attempts = append(p.rooms[i].attempts, a)
+		}
+	}
+
+	for _, start := range s.Reserved {
+		host, ok := byID[start.Machine]
+		if !ok {
+			continue
+		}
+		c := choice{start: start, variant: Variant{DiskBytes: start.DiskBytes}}
+		for _, d := range start.Devices {
+			if index := slices.IndexFunc(p.rooms[host].devices, func(device deviceRoom) bool { return device.ID == d }); index >= 0 {
+				c.devices = append(c.devices, index)
+			}
+		}
+		if len(c.devices) == len(start.Devices) {
+			p.consume(route{host, c}, 1)
+		}
+	}
+
+	return p, byID
 }
 
 func (p *placement) consume(r route, sign int64) {

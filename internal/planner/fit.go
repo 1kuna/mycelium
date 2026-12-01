@@ -2,9 +2,82 @@ package planner
 
 import (
 	"cmp"
+	"maps"
 	"slices"
 	"strings"
 )
+
+// Fit rechecks an exact start against current planner facts and provisional
+// starts already applied in the same turn. An empty reason permits the
+// original start. The caller checks row revisions, sessions and custody.
+func Fit(s Snapshot, start Start) Reason {
+	miss := Reason{Kind: CannotRun, Machine: start.Machine, Code: "planned_route_missing"}
+	jIndex := slices.IndexFunc(s.Jobs, func(j Job) bool { return j.ID == start.Job })
+	if jIndex < 0 {
+		return miss
+	}
+	j := s.Jobs[jIndex]
+	if j.Blocker.Kind != "" {
+		return j.Blocker
+	}
+	if j.Wait != "" {
+		return Reason{Kind: j.Wait}
+	}
+	p, machines := placementRooms(s)
+	i, ok := machines[start.Machine]
+	if !ok || len(start.DeviceRAM) != 0 && len(start.DeviceRAM) != len(start.Devices) {
+		return miss
+	}
+	room := p.rooms[i]
+	var wait Reason
+	for _, v := range j.Variants {
+		if v.ID != start.Variant || v.Machine != "" && v.Machine != room.ID || !devicesAllowed(v, start.Devices) {
+			continue
+		}
+		v.DeviceIDs = start.Devices
+		c, reason := room.fits(j, v, len(start.Devices) != 0 && len(start.DeviceRAM) == 0)
+		if reason.Kind == "" {
+			if sameStartResources(start, c.start) {
+				return Reason{}
+			}
+			reason = Reason{Kind: StartingSoon, Machine: start.Machine, Code: "planned_resources_changed"}
+		}
+		wait = EarlierWait(wait, reason)
+	}
+	if wait.Kind == "" {
+		return miss
+	}
+	return wait
+}
+
+func devicesAllowed(v Variant, devices []string) bool {
+	if v.Backend == "cpu" {
+		return len(devices) == 0
+	}
+	if len(devices) != max(1, v.Devices) {
+		return false
+	}
+	for i, device := range devices {
+		if !allows(v.DeviceIDs, device) || slices.Contains(devices[:i], device) {
+			return false
+		}
+	}
+	return true
+}
+
+func sameStartResources(a, b Start) bool {
+	if a.Cores != b.Cores || a.RAM != b.RAM || !maps.Equal(a.DiskBytes, b.DiskBytes) ||
+		len(a.Devices) != len(b.Devices) || len(a.DeviceRAM) != len(b.DeviceRAM) {
+		return false
+	}
+	for i, id := range a.Devices {
+		j := slices.Index(b.Devices, id)
+		if j < 0 || len(a.DeviceRAM) > 0 && a.DeviceRAM[i] != b.DeviceRAM[j] {
+			return false
+		}
+	}
+	return true
+}
 
 type choice struct {
 	start   Start
@@ -48,7 +121,7 @@ func (r machineRoom) fits(j Job, v Variant, unified bool) (choice, Reason) {
 	if r.SingleBatch && r.starts > 0 {
 		return choice{}, Reason{Kind: StartingSoon, Machine: r.ID}
 	}
-	c := choice{variant: v, start: Start{Job: j.ID, Machine: r.ID, Variant: v.ID, Cores: max(1, v.Cores)}}
+	c := choice{variant: v, start: Start{Job: j.ID, Machine: r.ID, Variant: v.ID, Cores: max(1, v.Cores), DiskBytes: v.DiskBytes}}
 	var deviceWait Reason
 	if v.Backend != "cpu" {
 		count := max(1, v.Devices)

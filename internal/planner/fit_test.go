@@ -60,3 +60,43 @@ func TestPlaceDecidesFromFacts(t *testing.T) {
 		})
 	}
 }
+
+func TestFitRechecksExactStartAndLocalReservations(t *testing.T) {
+	m, j := testHost("worker"), testJob("work", 40)
+	m.Host = "physical"
+	sibling := testHost("sibling")
+	sibling.Host = m.Host
+	m.Devices = []Device{
+		{ID: "0", Backend: "gpu", Memory: Memory{Total: 16, Free: 16, Fixed: true}},
+		{ID: "1", Backend: "gpu", Memory: Memory{Total: 16, Free: 16, Fixed: true}},
+	}
+	j.Variants[0].Backend = "gpu"
+	j.Variants[0].DeviceRAM = Size{Peak: 8}
+	j.Variants[0].DiskBytes = map[string]int64{"work": 20}
+	s := Snapshot{Machines: []Machine{m, sibling}, Jobs: []Job{j}}
+	plan := Place(s, &testClock{})
+	if len(plan.Starts) != 1 {
+		t.Fatalf("expected a start: %+v", plan)
+	}
+	start := plan.Starts[0]
+	if wait := Fit(s, start); wait.Kind != "" {
+		t.Fatalf("unchanged facts refused: %+v", wait)
+	}
+	device := &s.Machines[0].Devices[0]
+	if device.ID != start.Devices[0] {
+		t.Fatalf("expected stable device tie: %+v", start)
+	}
+	device.Memory.Free = 2
+	if wait := Fit(s, start); wait.Kind != WaitingForMemory || wait.Pool != "0" {
+		t.Fatalf("selected card shortage lost: %+v", wait)
+	}
+	device.Memory.Free = 16
+	s.Reserved = []Start{{Machine: sibling.ID, Cores: 1, RAM: 60}}
+	if wait := Fit(s, start); wait.Kind != WaitingForMemory || wait.Pool != "ram" {
+		t.Fatalf("sibling reservation not charged: %+v", wait)
+	}
+	s.Reserved = []Start{{Machine: m.ID, Cores: 1, DiskBytes: map[string]int64{"work": 50}}}
+	if wait := Fit(s, start); wait.Kind != NeedsOwner || wait.Pool != "disk" {
+		t.Fatalf("reserved output bytes not charged: %+v", wait)
+	}
+}
