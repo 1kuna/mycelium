@@ -22,8 +22,9 @@ type writeRequest struct {
 	ctx             context.Context
 	fn              func() error
 	committed       func()
+	cancelWait      bool // An upload request: cancellation before its turn skips it.
 	observationOnly bool
-	available       bool // Checkpoint availability, probed by the caller.
+	available       bool         // Checkpoint availability, probed by the caller.
 	state           atomic.Int32 // writeWaiting, writeTaken or writeAbandoned
 	err             error
 	done            chan struct{}
@@ -73,7 +74,7 @@ func (q *Queue) updateTransactionMode(ctx context.Context, fn func() error, canc
 			available = q.recentCheckpointAvailability()
 		}
 	}
-	r := &writeRequest{ctx: ctx, fn: fn, committed: committed, observationOnly: observationOnly, available: available, done: make(chan struct{})}
+	r := &writeRequest{ctx: ctx, fn: fn, committed: committed, cancelWait: cancelWait, observationOnly: observationOnly, available: available, done: make(chan struct{})}
 	w := &q.writer
 	q.mu.waiting.Add(1) // Queue progress counts requests waiting for the writer.
 	w.mu.Lock()
@@ -220,8 +221,10 @@ func (q *Queue) mergeWriteMember(g *writeUndo, m *writeUndo) *writeUndo {
 	maps.Copy(g.inputClaims, r.inputClaims)
 	maps.Copy(g.referenceAdds, r.referenceAdds)
 	g.editingClaims = g.editingClaims || r.editingInputClaims
-	// The next member's beginRecords compares these to detect imported rows.
-	r.catalogCounts, r.machineCount = q.catalogCounts(), len(q.s.Machines)
+	// Later members read this member's rows through the indexes, and the next
+	// beginRecords compares the counts to detect imported rows. Reference adds
+	// stay pending until the commit: only the commit phase reads them.
+	q.indexTouchedRecords()
 	return g
 }
 
@@ -240,19 +243,18 @@ func (q *Queue) installWriteGroup(g *writeUndo) {
 	q.contactTransaction = g.contacts
 }
 
-// Returns the requests it took; one abandoned before the writer turn is skipped.
+// Returns the requests it took. Each is taken at its own turn, so one
+// abandoned while earlier members ran is skipped and commits nothing.
 func (q *Queue) applyWriteGroup(pending []*writeRequest) (group []*writeRequest) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	for _, r := range pending {
-		if r.state.CompareAndSwap(writeWaiting, writeTaken) {
-			q.mu.waiting.Add(-1)
-			group = append(group, r)
+	take := func(r *writeRequest) bool {
+		if !r.state.CompareAndSwap(writeWaiting, writeTaken) {
+			return false
 		}
-	}
-	observationOnly := true
-	for _, r := range group {
-		observationOnly = observationOnly && r.observationOnly
+		q.mu.waiting.Add(-1)
+		group = append(group, r)
+		return true
 	}
 	var idle idleCapture
 	defer func() {
@@ -263,9 +265,10 @@ func (q *Queue) applyWriteGroup(pending []*writeRequest) (group []*writeRequest)
 	defer func() { q.maintenance = nil; q.contactTransaction = nil }()
 	q.usageWrites = nil
 	// Each member is its own transaction at its own clock reading: its own
-	// checkpoint probe, usage accounting, maintenance pass and frozen
-	// qualification predicates. Nothing one member computed is a fence for
-	// the next; only the commit is shared.
+	// cancellation, checkpoint probe, usage accounting, maintenance pass and
+	// frozen qualification predicates. Nothing one member computed is a fence
+	// for the next, and each sees the members before it as committed; only
+	// the SQLite commit is shared.
 	enter := func(r *writeRequest) func() {
 		if !r.observationOnly {
 			q.nasAvailable = r.available
@@ -278,7 +281,10 @@ func (q *Queue) applyWriteGroup(pending []*writeRequest) (group []*writeRequest)
 		return done
 	}
 	if q.simulation {
-		for _, r := range group {
+		for _, r := range pending {
+			if !take(r) {
+				continue
+			}
 			// Simulation aborts on any error; it never resumes a failed mutation.
 			done := enter(r)
 			if r.err = r.fn(); r.err == nil {
@@ -294,10 +300,20 @@ func (q *Queue) applyWriteGroup(pending []*writeRequest) (group []*writeRequest)
 	var audit func() error
 	var g *writeUndo
 	var applied []*writeRequest
-	for _, r := range group {
+	observationOnly := true
+	for _, r := range pending {
+		if !take(r) {
+			continue
+		}
 		if q.stopping.Load() {
 			r.err = queueStopping()
 			continue
+		}
+		// The caller may lose the abandon race to take; the turn still honours it.
+		if r.cancelWait {
+			if r.err = r.ctx.Err(); r.err != nil {
+				continue
+			}
 		}
 		// Revocation uses this same writer. A scoped operation queued before
 		// revocation cannot commit after it.
@@ -335,6 +351,7 @@ func (q *Queue) applyWriteGroup(pending []*writeRequest) (group []*writeRequest)
 		// before the group no longer matches the rows this member changed.
 		q.fileReferenceRevision++
 		applied = append(applied, r)
+		observationOnly = observationOnly && r.observationOnly
 	}
 	if g == nil {
 		return

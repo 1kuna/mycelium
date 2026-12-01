@@ -61,12 +61,15 @@ type gpuSharingHistory struct {
 
 // This is evidence about a new placement only. Existing attempts keep their
 // custody, including when a queue or worker restarts during an overlap.
+// It reads staged evidence, so a grouped writer member sees what earlier
+// members learned.
 func (q *Queue) gpuSharingRestriction(j *Job, m *Machine) gpuSharingKey {
-	if q.memoryEvidence == nil || len(q.memoryEvidence.gpuSharing) == 0 {
+	learned := q.currentMemoryEvidence().gpuSharing
+	if len(learned) == 0 {
 		return gpuSharingKey{}
 	}
 	key, ok := sharingKey(j, m)
-	if ok && q.memoryEvidence.gpuSharing[key].Exclusive {
+	if ok && learned[key].Exclusive {
 		return key
 	}
 	return gpuSharingKey{}

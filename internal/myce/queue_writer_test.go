@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -502,5 +503,158 @@ func TestWriteGroupCancelledHistorySweepWritesNothing(t *testing.T) {
 	}
 	if summaries() != 1 || q.s.Jobs[j.ID] != nil {
 		t.Fatalf("sweep after cancellation: summaries=%d retained=%t", summaries(), q.s.Jobs[j.ID] != nil)
+	}
+}
+
+// An upload request cancelled while an earlier member of its group runs
+// answers cancelled and commits nothing.
+func TestWriteGroupSkipsUploadCancelledBeforeItsTurn(t *testing.T) {
+	q, clock := fixture(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	claim := FileInputClaim{ID: "cancelled", Project: "test", At: clock.Now()}
+	errs := enqueueTogether(t, q,
+		func() error { return q.update(func() error { cancel(); return nil }) },
+		func() error {
+			return q.updateUploadRequest(ctx, func() error { q.editInputClaims(claim.ID)[claim.ID] = claim; return nil })
+		},
+	)
+	if errs[0] != nil || !errors.Is(errs[1], context.Canceled) {
+		t.Fatalf("errors = %v, want the upload cancelled", errs)
+	}
+	q = reopenQueue(t, q, clock)
+	if got, ok := q.s.FileInputClaims[claim.ID]; ok {
+		t.Fatalf("cancelled upload claim survived reopening: %+v", got)
+	}
+}
+
+// A later member's placement sees an exclusive-sharing restriction an
+// earlier member of its group learned.
+func TestWriteGroupMemberSeesEarlierLearnedSharing(t *testing.T) {
+	q, _ := fixture(t)
+	m := machine("worker", "xpu")
+	m.UnifiedMemory, m.Device = true, "gpu0"
+	m.Devices = []MachineDevice{{ID: "gpu0", Identity: "card-0", Fingerprint: "driver-1"}}
+	j := &Job{ID: "pair", Spec: spec("experiment")}
+	key, ok := sharingKey(j, &m)
+	if !ok {
+		t.Fatal("fixture has no sharing key")
+	}
+	var restricted bool
+	errs := enqueueTogether(t, q,
+		func() error {
+			return q.update(func() error {
+				q.observeGPUSharing(key, 10, false)
+				q.observeGPUSharing(key, 30, true)
+				return nil
+			})
+		},
+		func() error {
+			return q.update(func() error { restricted = q.gpuSharingRestriction(j, &m) == key; return nil })
+		},
+	)
+	if errs[0] != nil || errs[1] != nil || !restricted {
+		t.Fatalf("errors = %v, later member restricted = %t", errs, restricted)
+	}
+}
+
+// A later member reads the record indexes as committed: a child an earlier
+// member added keeps its after: parent from expiring.
+func TestWriteGroupMemberSeesEarlierDependents(t *testing.T) {
+	q, clock := fixture(t)
+	if err := q.ConfigureLogRetention(0); err != nil {
+		t.Fatal(err)
+	}
+	parent := submit(t, q, spec("experiment"))
+	if err := q.Cancel(parent.ID); err != nil {
+		t.Fatal(err)
+	}
+	clock.Advance(jobRecordRetention + time.Second)
+	check(t, q, machine("worker", "fake"), nil)
+	if q.expiryBlocked(parent.ID, q.s.Jobs[parent.ID], clock.Now()) {
+		t.Fatal("fixture parent is not yet expirable")
+	}
+	child := spec("experiment")
+	child.After = &PieceDependency{Job: parent.ID}
+	var blocked bool
+	errs := enqueueTogether(t, q,
+		func() error {
+			return q.update(func() error {
+				q.putJob("child", &Job{ID: "child", State: "queued", Queued: clock.Now(), Spec: child})
+				return nil
+			})
+		},
+		func() error {
+			return q.update(func() error {
+				blocked = q.expiryBlocked(parent.ID, q.s.Jobs[parent.ID], q.clock.Now())
+				return nil
+			})
+		},
+	)
+	if errs[0] != nil || errs[1] != nil || !blocked {
+		t.Fatalf("errors = %v, parent kept for its child = %t", errs, blocked)
+	}
+}
+
+// A control commit progresses while a reader is blocked decoding a cold job
+// record, and the next published root exposes it.
+func TestWriteGroupControlCommitProgressesDuringColdDecode(t *testing.T) {
+	q, clock := fixture(t)
+	disableIdleCaptureForReadTest(q)
+	q.s.Jobs["retained-000"] = &Job{ID: "retained-000", State: "paused", Queued: clock.Now(), Spec: spec("experiment")}
+	if err := q.update(func() error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	record := readGet(q.readRoot, "jobs/retained-000")
+	if record.decoded.Load() {
+		t.Fatal("fixture needs a lazy job publication")
+	}
+	decoding, resume := make(chan struct{}), make(chan struct{})
+	go record.once.Do(func() { close(decoding); <-resume; record.value, _ = decodeReadJob(record.data) })
+	<-decoding
+	captured := make(chan struct{})
+	observed := sync.OnceFunc(func() { close(captured) })
+	q.observeRead = func(string) { observed() }
+	ctx, cancel := context.WithTimeout(t.Context(), testWaitTimeout)
+	defer cancel()
+	readDone := make(chan error, 1)
+	go func() { _, _, err := q.captureReadObservation("retained-000", nil, ctx); readDone <- err }()
+	<-captured
+	writeDone := make(chan error, 1)
+	go func() {
+		if _, err := q.Checkin(Checkin{Machine: machine("control", "fake")}); err != nil {
+			writeDone <- err
+			return
+		}
+		writeDone <- q.update(func() error { q.touchJob("retained-000").Spec.Name = "committed"; return nil })
+	}()
+	select {
+	case err := <-writeDone:
+		if err != nil {
+			t.Error(err)
+		}
+	case <-ctx.Done():
+		t.Error("a cold record decode blocked a control commit")
+	}
+	close(resume)
+	if err := <-readDone; err != nil {
+		t.Fatal(err)
+	}
+	q.observeRead = nil
+	if got, err := q.jobSnapshot("retained-000"); err != nil || got.Spec.Name != "committed" {
+		t.Fatal("the new root did not expose the commit", got, err)
+	}
+}
+
+// Offer hydration runs off the writer; an environment offer whose files are
+// missing is dropped rather than sent undeliverable.
+func TestHydrateReplyDropsUnhydratableEnvironmentOffer(t *testing.T) {
+	q, _ := fixture(t)
+	reply := Reply{EnvironmentPlan: []EnvironmentRecipe{{Key: "missing", FilesRef: &FileRef{SHA256: strings.Repeat("a", 64), SizeBytes: 1}, Launch: &HostLaunch{Attempt: "missing"}}}}
+	if err := q.hydrateReply(&reply); err != nil {
+		t.Fatal(err)
+	}
+	if len(reply.EnvironmentPlan) != 0 {
+		t.Fatalf("undeliverable environment offer kept: %+v", reply.EnvironmentPlan)
 	}
 }

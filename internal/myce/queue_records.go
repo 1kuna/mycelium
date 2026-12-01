@@ -448,6 +448,24 @@ func (q *Queue) rollbackRecords(old recordUndo) {
 func (q *Queue) commitRecords() {
 	q.records.healthCount = len(q.s.Health.Events)
 	q.records.healthChanged = nil
+	q.indexTouchedRecords()
+	for hash := range q.records.referenceAdds {
+		q.records.references[hash] = true
+	}
+	q.records.referenceAdds = nil
+	q.records.catalogUndo = nil
+	q.records.machines, q.records.staleness = nil, nil
+	q.records.updating = false
+	q.records.editingInputClaims = false
+	q.records.inputClaims = nil
+	q.records.jobs = nil
+	q.records.submissions = nil
+}
+
+// Re-derive the indexes of the rows the open journal touched, keeping the
+// journal open. A grouped writer member calls it after it applies, so later
+// members read bindings, dependents and live jobs as committed.
+func (q *Queue) indexTouchedRecords() {
 	q.records.catalogCounts = q.catalogCounts()
 	q.records.machineCount = len(q.s.Machines)
 	for id := range q.records.jobs {
@@ -472,17 +490,6 @@ func (q *Queue) commitRecords() {
 			}
 		}
 	}
-	for hash := range q.records.referenceAdds {
-		q.records.references[hash] = true
-	}
-	q.records.referenceAdds = nil
-	q.records.catalogUndo = nil
-	q.records.machines, q.records.staleness = nil, nil
-	q.records.updating = false
-	q.records.editingInputClaims = false
-	q.records.inputClaims = nil
-	q.records.jobs = nil
-	q.records.submissions = nil
 }
 
 func (q *Queue) touchedJobs() map[string]*Job {
