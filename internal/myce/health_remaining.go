@@ -25,13 +25,8 @@ func (q *Queue) observeCurrentHealth(key string, bad bool, e HealthAlert) {
 // attempt outcomes. No filesystem probes, hashes, network or manifest reads.
 // #834 owns host pressure, silence, mount health and collector diagnostics.
 func (q *Queue) detectRemainingHealth() {
-	previous := q.memoryPlanning
-	q.memoryPlanning = newMemoryPlanningCache()
-	defer func() { q.memoryPlanning = previous }()
 	seen := map[string]bool{}
 	toolNeeded := map[string]bool{}
-	failedRecipes := map[string][]EnvironmentReport{}
-	requestedRecipes := map[string]bool{}
 	observe := func(key string, bad bool, e HealthAlert) { seen[key] = true; q.observeCurrentHealth(key, bad, e) }
 	for _, m := range q.s.Machines {
 		if m.Replacement != nil {
@@ -58,13 +53,6 @@ func (q *Queue) detectRemainingHealth() {
 		for reason, bad := range reasons {
 			observe("reports/"+m.ID+"/"+reason, !intentional && bad, HealthAlert{Kind: "worker_reports_missing", Host: hostID(m), Reason: reason})
 		}
-		if !intentional {
-			for _, r := range m.EnvironmentReports {
-				if r.State == "failed" && environmentFailureKind(r) == "deterministic" {
-					failedRecipes[m.ID] = append(failedRecipes[m.ID], r)
-				}
-			}
-		}
 		// Actual copy/staging refusals, never cache occupancy or mere coldness.
 		transferRefused := m.FileTransferError != "" && m.FileTransferError != inputTransferRecoveringReason
 		observe("cache/"+m.ID, !intentional && (m.CacheError != "" || transferRefused || slices.ContainsFunc(m.CopyReports, func(r CopyReport) bool { return r.State == "failed" })), HealthAlert{Kind: "staging_cache_refused", Host: hostID(m), Reason: "worker_transfer_refused"})
@@ -84,33 +72,6 @@ func (q *Queue) detectRemainingHealth() {
 			return (r.Constraint == "host" || r.Constraint == "device") && r.ReasonSource == "missing"
 		})
 		observe("pin-reason/"+j.ID, missing, HealthAlert{Kind: "pin_reason_missing", Project: j.Spec.Project, JobID: j.ID, Reason: "requirement_reason_missing"})
-		if j.State != "queued" {
-			continue
-		}
-		checkRecipe := len(failedRecipes) > 0 && j.Pause == nil &&
-			(j.Spec.Environment.Key() != "" || len(j.EnvironmentRecipes) > 0 || len(j.Extensions) > 0)
-		if checkRecipe {
-			q.evaluateTargets(j, func(f targetFit, candidate *Job, m *Machine) bool {
-				reports := failedRecipes[m.ID]
-				if len(reports) == 0 || f.failures != 0 || environmentReady(candidate, m) {
-					return true
-				}
-				keys := environmentFailureKeys(candidate, m)
-				for _, report := range reports {
-					if slices.Contains(keys, report.Key) && environmentReportMatches(report, m) {
-						requestedRecipes["recipe/"+m.ID+"/"+report.Key] = true
-					}
-				}
-				return true
-			})
-		}
-	}
-	for id, reports := range failedRecipes {
-		host := hostID(q.s.Machines[id])
-		for _, report := range reports {
-			key := "recipe/" + id + "/" + report.Key
-			observe(key, requestedRecipes[key], HealthAlert{Kind: "environment_recipe_failed", Host: host, Reason: "deterministic_recipe_failure"})
-		}
 	}
 	for _, m := range q.s.Machines {
 		if m.Replacement != nil {
@@ -131,7 +92,7 @@ func (q *Queue) detectRemainingHealth() {
 		}
 	}
 	for key := range q.s.Health.Conditions {
-		managed := strings.HasPrefix(key, "reports/") || strings.HasPrefix(key, "recipe/") || strings.HasPrefix(key, "cache/") || strings.HasPrefix(key, "pin-reason/") || strings.HasPrefix(key, "update/") || strings.HasPrefix(key, "stalled/")
+		managed := strings.HasPrefix(key, "reports/") || strings.HasPrefix(key, "cache/") || strings.HasPrefix(key, "pin-reason/") || strings.HasPrefix(key, "update/") || strings.HasPrefix(key, "stalled/")
 		if managed && !seen[key] {
 			q.observeCurrentHealth(key, false, HealthAlert{})
 		}

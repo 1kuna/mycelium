@@ -215,6 +215,7 @@ type Reason struct {
 	Kind                                Wait
 	Machine, Pool                       string
 	Code, Summary, Detail               string
+	Recipe                              string // Exact preparation failure evidence, when reported.
 	Next                                string
 	Until                               time.Time
 	Need, Free, Margin, Held, Available int64

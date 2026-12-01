@@ -69,7 +69,7 @@ func (q *Queue) prepareEfficiencyDiagnostics(ctx context.Context) (*efficiencyDi
 	}
 	snapshot, scan := v.buildPlacement(v.plannerReports(), make(map[plannerRoute]plannerOffer))
 	plan := planner.Place(snapshot, v.clock)
-	return &efficiencyDiagnostics{report: r, placement: v.placementDiagnostics(plan, scan)}, nil
+	return &efficiencyDiagnostics{report: r, placement: v.placementDiagnostics(snapshot, plan, scan)}, nil
 }
 
 func (q *Queue) publishEfficiencyDiagnostics(d *efficiencyDiagnostics) {

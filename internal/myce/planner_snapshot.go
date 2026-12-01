@@ -819,7 +819,7 @@ func (q *Queue) plannerPoolCapacity(j *Job, m *Machine) planner.Reason {
 }
 
 func failedPreparationWait(j *Job, r *EnvironmentReport) planner.Reason {
-	reason := planner.Reason{Kind: planner.NeedsYou, Code: "deterministically_failed",
+	reason := planner.Reason{Kind: planner.NeedsYou, Code: "deterministically_failed", Recipe: r.Key,
 		Detail: environmentFailureReason(*r, j.Spec.Logs != "none"), Next: "inspect the recorded failure for the frozen environment build"}
 	if environmentFailureKind(*r) == "transient" {
 		reason.Kind, reason.Code, reason.Next = planner.Preparing, "waiting_for_builder", "wait for the recorded retry"
