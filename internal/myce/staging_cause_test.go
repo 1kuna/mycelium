@@ -225,11 +225,17 @@ func TestStagingStorageErrorSurvivesHead(t *testing.T) {
 	}
 }
 
-// #720's incident shape: a shared input larger than an explicit cache limit fails
-// admission before any source archive, plan blob, NAS read or environment launch.
+// An input that cannot fit the disk fails admission before any source archive,
+// plan blob, NAS read or environment launch.
 func TestStagingSharedInputCapacityBeforeSourceReads(t *testing.T) {
 	_, clock := fixture(t)
-	w := Worker{StateDir: newTestStateRoot(t), Clock: clock, FileCacheLimit: 10 << 30}
+	const total = 100 << 30
+	w := Worker{
+		StateDir: newTestStateRoot(t), Clock: clock,
+		DiskProbe: func(string) (DiskReading, error) {
+			return DiskReading{TotalBytes: total, FreeBytes: diskFreeFloor(total) + 10<<30}, nil
+		},
+	}
 	store, err := w.openStore()
 	if err != nil {
 		t.Fatal(err)
@@ -253,8 +259,11 @@ func TestStagingSharedInputCapacityBeforeSourceReads(t *testing.T) {
 	}
 	cause := runtimeDiagnostic(runtimeErrorFor("input_staging", err))
 	d := cause.Staging
-	if cause.Class != "resource_limit" || d == nil || d.Input != "shared_inputs/large" || d.Blob != input.SHA256 || d.Operation != "shared_input_admission" || d.Error != "cache_space" || d.RequiredBytes != 11<<30 || d.LimitBytes != 10<<30 || d.AvailableBytes > 10<<30 || !stagingRetryable(err) {
+	if cause.Class != "resource_limit" || d == nil || d.Input != "shared_inputs/large" || d.Blob != input.SHA256 || d.Operation != "shared_input_admission" || d.Error != "cache_space" || d.RequiredBytes != 11<<30 || d.LimitBytes < d.AvailableBytes || d.AvailableBytes != 10<<30 || !stagingRetryable(err) {
 		t.Fatalf("lost actual capacity failure: %+v %v", d, err)
+	}
+	if !strings.Contains(d.String(), "free space on the worker storage volume") {
+		t.Fatalf("missing disk shortage guidance: %s", d)
 	}
 }
 
