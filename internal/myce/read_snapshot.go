@@ -294,10 +294,33 @@ func (r *readRecord) decode(key string) (any, error) {
 // Only successful commits publish. Rollback neither advances the root nor
 // discards a reader's lazy decoded records. Snapshot readers use no SQLite I/O.
 func (q *Queue) publishReadRecords(next map[string][]byte) {
-	q.publishReadRecordChanges(next, false)
+	q.publishReadRecordChanges(next, q.preparePublishedStateRoot())
 }
 
-func (q *Queue) publishReadRecordChanges(next map[string][]byte, observationOnly bool) {
+// The writer turn keeps the captured state stable while encoding. Installation
+// happens only after the SQLite write succeeds.
+func (q *Queue) preparePublishedStateRoot() *readRecord {
+	defer q.bodyPhaseFinish("encode_read_state", q.bodyPhaseStart())
+	base := queueBase(q.s, true)
+	if q.inputClaimRows {
+		base.FileInputClaims = nil
+	}
+	encoded, err := q.encodeStateRoot(base)
+	if err != nil {
+		return nil
+	}
+	old := readGet(q.readRoot, "state")
+	if old != nil && old.stateRoot != nil && old.stateRoot.claimsRevision == q.fileInputClaimsRevision && encoded.equal(old.stateRoot.queueStateEncoding) {
+		return old
+	}
+	root := &publishedStateRoot{queueStateEncoding: encoded, claimsRevision: q.fileInputClaimsRevision}
+	if len(q.s.FileInputClaims) > 0 {
+		root.claims = q.s.FileInputClaims
+	}
+	return &readRecord{data: encoded.base, stateRoot: root}
+}
+
+func (q *Queue) publishReadRecordChanges(next map[string][]byte, stateRecord *readRecord) {
 	if q.records != nil && len(q.records.staleness) > 0 {
 		next = maps.Clone(next)
 		for id := range q.records.staleness {
@@ -312,22 +335,8 @@ func (q *Queue) publishReadRecordChanges(next map[string][]byte, observationOnly
 			continue
 		}
 		if key == "state" {
-			base := queueBase(q.s, true)
-			if q.inputClaimRows {
-				base.FileInputClaims = nil
-			}
-			encoded, err := q.encodeStateRoot(base)
-			if err != nil {
-				q.readRoot = readPut(q.readRoot, key, nil)
-				continue
-			}
-			old := readGet(q.readRoot, key)
-			if old == nil || old.stateRoot == nil || old.stateRoot.claimsRevision != q.fileInputClaimsRevision || !encoded.equal(old.stateRoot.queueStateEncoding) {
-				root := &publishedStateRoot{queueStateEncoding: encoded, claimsRevision: q.fileInputClaimsRevision}
-				if len(q.s.FileInputClaims) > 0 {
-					root.claims = q.s.FileInputClaims
-				}
-				q.readRoot = readPut(q.readRoot, key, &readRecord{data: encoded.base, stateRoot: root})
+			if stateRecord != readGet(q.readRoot, key) {
+				q.readRoot = readPut(q.readRoot, key, stateRecord)
 			}
 			continue
 		}

@@ -278,8 +278,7 @@ func TestModelSnapshotsNativeDevJourney(t *testing.T) {
 	t.Cleanup(func() {
 		_ = RemoveOwnedTree(filepath.Join(state, "workers", "fake-1", "file-cache", "model-snapshots"))
 	})
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
+	ctx := t.Context()
 	c := d.Client()
 	declare := func(repo, revision, command string, files ...string) Spec {
 		return Spec{Name: "model", Project: "test", Run: RunSpec{Command: []string{"sh", "-ec", command}}, Needs: ResourceNeeds{CPUCores: 1, MemoryGB: 0.1}, ModelSnapshots: map[string]ModelSnapshot{"base": {Repo: repo, Revision: revision, Files: files}}, Outputs: map[string]string{"result": "results"}}

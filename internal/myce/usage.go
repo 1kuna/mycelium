@@ -229,6 +229,7 @@ func (q *Queue) persistUsage(timing *queueUpdateTiming, observationOnly, prepare
 	}()
 	var batch queueWriteBatch
 	var next *queuePersistenceUpdate
+	var stateRecord *readRecord
 	prepare := func() error {
 		for _, r := range q.usageWrites {
 			batch.add(`INSERT INTO usage_samples VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(at,span,machine,device,project,job,model) DO UPDATE SET busy=busy+excluded.busy,idle=idle+excluded.idle,pinned=pinned+excluded.pinned,memory_seconds=memory_seconds+excluded.memory_seconds,observed=observed+excluded.observed`, r.At, r.Span, r.Machine, r.Device, r.Project, r.Job, r.Model, r.Busy, r.Idle, r.Pinned, r.Memory, r.Observed)
@@ -238,6 +239,11 @@ func (q *Queue) persistUsage(timing *queueUpdateTiming, observationOnly, prepare
 		}
 		var err error
 		next, err = q.prepareStateWrite(&batch, &measured, observationOnly)
+		if err == nil && q.readRoot != nil {
+			if _, changed := next.records["state"]; changed {
+				stateRecord = q.preparePublishedStateRoot()
+			}
+		}
 		return err
 	}
 	var err error
@@ -295,7 +301,7 @@ func (q *Queue) persistUsage(timing *queueUpdateTiming, observationOnly, prepare
 	if q.readRoot == nil {
 		q.publishReadRecords(q.persisted)
 	} else {
-		q.publishReadRecordChanges(next.records, observationOnly)
+		q.publishReadRecordChanges(next.records, stateRecord)
 	}
 	return nil
 }
