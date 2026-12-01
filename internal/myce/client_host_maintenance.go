@@ -3,6 +3,7 @@ package myce
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/url"
 	"time"
@@ -52,4 +53,31 @@ func (c Client) WaitHostMaintenance(ctx context.Context, host string, timeout ti
 			return status, err
 		}
 	}
+}
+
+// ObserveHostMaintenance bounds the control request and optionally reads
+// until the queue reports that custody has cleared.
+func (c Client) ObserveHostMaintenance(ctx context.Context, host string, request *HostMaintenanceRequest, wait time.Duration) (*HostMaintenanceStatus, error) {
+	callCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	status, err := c.HostMaintenance(callCtx, host, request)
+	cancel()
+	if err != nil {
+		return nil, err
+	}
+	if wait > 0 {
+		status, err = c.WaitHostMaintenance(ctx, host, wait)
+	}
+	return &status, err
+}
+
+func (c Client) PreviewHostBudget(ctx context.Context, host string) (HostBudgetSuggestion, error) {
+	status, err := c.ObserveHostMaintenance(ctx, host, nil, 0)
+	if err != nil {
+		return HostBudgetSuggestion{}, err
+	}
+	suggestion, err := status.MeasuredBudgetSuggestion()
+	if err != nil {
+		return HostBudgetSuggestion{}, fmt.Errorf("budget suggestion: %w", err)
+	}
+	return suggestion, nil
 }

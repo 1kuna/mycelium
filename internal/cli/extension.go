@@ -46,13 +46,12 @@ func extensionCommand(args []string) error {
 	if err := f.Parse(args[1:]); err != nil {
 		return err
 	}
-	var worker myce.ServiceConfig
-	var installedWorker bool
-	if args[0] == "check" && !*static {
-		worker, installedWorker = myce.ReadInstalledWorkerConfig(*config)
-		if *host != "" && (!installedWorker || *host != worker.HostID) {
-			return fmt.Errorf("runtime checks execute on the target host %q: run myce extension check there as the installation owner, or submit the useful job so the queue runs native qualification", *host)
-		}
+	runtimeCheck := args[0] == "check" && !*static
+	explicitRoot := false
+	f.Visit(func(option *flag.Flag) { explicitRoot = explicitRoot || option.Name == "root" })
+	session, err := myce.OpenLocalExtensionSession(*config, *root, *host, explicitRoot, runtimeCheck)
+	if err != nil {
+		return err
 	}
 	if *reserve && (args[0] != "check" || *static || *reserveLifetime <= 0 || *reserveLifetime > myce.MaxReservationLifetime) {
 		return errors.New("--reserve requires a runtime check and --max-lifetime in (0, 24h]")
@@ -64,23 +63,12 @@ func extensionCommand(args []string) error {
 		}
 		*reserveOwner = u.Username
 	}
-	explicitRoot := false
-	f.Visit(func(flag *flag.Flag) {
-		if flag.Name == "root" {
-			explicitRoot = true
-		}
-	})
-	if !explicitRoot {
-		if installed := myce.InstalledExtensionRoot(*config); installed != "" {
-			*root = installed
-		}
-	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	// Local operations remain usable without installed authority. Resolve the
 	// shared pinned client only for operations that contact the queue.
 	var client myce.Client
-	if args[0] == "add" && !*local || args[0] == "check" && !*static {
+	if args[0] == "add" && !*local || runtimeCheck {
 		var err error
 		client, err = runClient(*config, *joining, *queue, *token)
 		if err != nil {
@@ -96,7 +84,7 @@ func extensionCommand(args []string) error {
 		if !*local {
 			publisher = &client
 		}
-		e, warnings, err := myce.AddLocalExtension(ctx, *root, f.Arg(0), publisher)
+		e, warnings, err := myce.AddLocalExtension(ctx, session.Root, f.Arg(0), publisher)
 		for _, warning := range warnings {
 			fmt.Fprintln(os.Stderr, "portability advisory: "+warning)
 		}
@@ -109,21 +97,15 @@ func extensionCommand(args []string) error {
 		if f.NArg() != 0 {
 			return errors.New("extension list accepts no positional arguments")
 		}
-		extensions, err := myce.LocalExtensions(*root)
+		inventory, err := session.Inventory(ctx, *platform, *device)
 		if err != nil {
 			return err
 		}
 		if *platform == "" {
-			for i := range extensions {
-				extensions[i].Files = nil
-			}
-			return json.NewEncoder(os.Stdout).Encode(extensions)
+			return json.NewEncoder(os.Stdout).Encode(inventory.Extensions)
 		}
-		probe, cancel := context.WithTimeout(ctx, 15*time.Second)
-		fingerprint, _ := myce.ExtensionFingerprint(probe, *platform, *device)
-		cancel()
-		for _, r := range myce.LocalExtensionReports(*root, *platform, fingerprint) {
-			fmt.Println(myce.FormatExtensionReport(r))
+		for _, report := range inventory.Reports {
+			fmt.Println(myce.FormatExtensionReport(report))
 		}
 		return nil
 	case "check":
@@ -138,21 +120,7 @@ func extensionCommand(args []string) error {
 			fmt.Printf("PASS static %s@%s %s (not qualified)\n", e.Name, e.Version, e.Digest)
 			return nil
 		}
-		if installedWorker {
-			if *host == "" {
-				*host = worker.HostID
-			}
-			if *environmentRoot == "" {
-				*environmentRoot = worker.EnvironmentCache
-			}
-			if *platform == "" || *platform != "cpu" && *device == "" {
-				return errors.New("runtime check requires --gpu and (for GPUs) --device on an installed worker")
-			}
-		}
-		if explicitRoot {
-			fmt.Fprint(os.Stderr, myce.ExtensionCheckRootWarning(*config, *root))
-		}
-		target, err := myce.ResolveExtensionCheckTarget(ctx, client, *host, *platform, *device, *environmentRoot)
+		target, err := session.CheckTarget(ctx, client, *host, *platform, *device, *environmentRoot, os.Stderr)
 		if err != nil {
 			return err
 		}
@@ -164,7 +132,7 @@ func extensionCommand(args []string) error {
 			reservation = &myce.ReservationOptions{Owner: *reserveOwner, Reason: *reserveReason, MaxLifetime: reserveLifetime.String()}
 		}
 		reports, err := myce.CheckInstalledExtension(ctx, client, myce.InstalledExtensionCheck{
-			Root: *root, Selector: f.Arg(0), Digest: *digest, Target: target,
+			Root: session.Root, Selector: f.Arg(0), Digest: *digest, Target: target,
 			EnvironmentLimit: *environmentLimit, Timeout: *timeout, Reservation: reservation,
 		}, os.Stderr)
 		for _, r := range reports {

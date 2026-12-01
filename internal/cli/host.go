@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"flag"
-	"fmt"
 	"strings"
 	"time"
 
@@ -113,28 +112,26 @@ func (a CLI) host(ctx context.Context, args []string) error {
 	}
 	defer c.close()
 	host := f.Arg(0)
-	input := &request
-	if action == "status" || dryRun {
-		input = nil
-	}
-	callCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	status, err := c.HostMaintenance(callCtx, host, input)
-	cancel()
-	if err != nil {
-		return err
-	}
 	if dryRun {
-		suggestion, e := status.MeasuredBudgetSuggestion()
-		if e != nil {
-			return fmt.Errorf("budget suggestion: %w", e)
+		suggestion, err := c.PreviewHostBudget(ctx, host)
+		if err != nil {
+			return err
 		}
 		return json.NewEncoder(a.Out).Encode(suggestion)
 	}
-	if wait {
-		status, err = c.WaitHostMaintenance(ctx, host, timeout)
+	input := &request
+	if action == "status" {
+		input = nil
+	}
+	if !wait {
+		timeout = 0
+	}
+	status, err := c.ObserveHostMaintenance(ctx, host, input, timeout)
+	if status == nil {
+		return err
 	}
 	if action == "status" && !wait && !status.Healthy {
-		err = hostStatusError(status)
+		err = hostStatusError(*status)
 	}
 	if encodeErr := json.NewEncoder(a.Out).Encode(status); encodeErr != nil {
 		return encodeErr
