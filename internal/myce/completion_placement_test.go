@@ -18,7 +18,7 @@ func measuredCPUWorker(id string, cores int, ram float64) Machine {
 	return m
 }
 
-func measuredCPUPull(t *testing.T, q *Queue, m Machine, active []*Job) *Job {
+func measuredCPUPull(t *testing.T, q *Queue, m Machine, active []*Job) []*Job {
 	t.Helper()
 	c := Checkin{Machine: m, period: time.Second, AttemptProtocol: keyedAttemptProtocol}
 	for _, j := range active {
@@ -28,15 +28,16 @@ func measuredCPUPull(t *testing.T, q *Queue, m Machine, active []*Job) *Job {
 	if err != nil {
 		t.Fatal(err)
 	}
+	var started []*Job
 	for _, a := range reply.Attempts {
 		if a.Job != nil && a.Job.StartedAt == nil {
 			if err := q.Started(result(a.Job, true)); err != nil {
 				t.Fatal(err)
 			}
-			return a.Job
+			started = append(started, a.Job)
 		}
 	}
-	return nil
+	return started
 }
 
 func replayMeasuredCPUBacklog(t *testing.T, measured bool) (time.Duration, [3]int) {
@@ -79,19 +80,23 @@ func replayMeasuredCPUBacklog(t *testing.T, measured bool) (time.Duration, [3]in
 	start := clock.Now()
 	for finished < pieces && clock.Now().Sub(start) < 2*durations[1] {
 		for i := range workers {
-			var reports []*Job
 			pending := active[i][:0]
 			for _, attempt := range active[i] {
 				if clock.Now().Before(attempt.end) {
 					pending = append(pending, attempt)
-					reports = append(reports, attempt.job)
 				} else {
 					finish(t, q, attempt.job, true)
 					finished++
 				}
 			}
 			active[i] = pending
-			if j := measuredCPUPull(t, q, workers[i], reports); j != nil {
+		}
+		for i := range workers {
+			var reports []*Job
+			for _, attempt := range active[i] {
+				reports = append(reports, attempt.job)
+			}
+			for _, j := range measuredCPUPull(t, q, workers[i], reports) {
 				placements[i]++
 				started++
 				active[i] = append(active[i], running{j, clock.Now().Add(durations[i])})
@@ -114,7 +119,7 @@ func TestCompletionMeasuredCPUBacklog(t *testing.T) {
 	if legacyPlacements[0] == 0 || legacy > 215*time.Second {
 		t.Fatal("unmeasured backlog lost smaller-host capacity or took longer", legacy, legacyPlacements)
 	}
-	if measured >= legacy || measuredPlacements != [3]int{1, 0, 5} {
+	if measured >= legacy || measuredPlacements != [3]int{0, 0, 6} {
 		t.Fatal("measured placement did not improve the backlog", measured, measuredPlacements)
 	}
 }
@@ -132,7 +137,7 @@ func TestCompletionSlowCPUFinishesBeforeFastRelease(t *testing.T) {
 	_ = startObservation(t, q, fast, long)
 	j := submit(t, q, short)
 	run := measuredCPUPull(t, q, slow, nil)
-	if run == nil || run.ID != j.ID {
+	if len(run) != 1 || run[0].ID != j.ID {
 		t.Fatal("slow host should take work it can finish before the fast slot is free", run)
 	}
 }
@@ -149,12 +154,12 @@ func TestCompletionCPUWaitsOnlyForFutureMeasuredRelease(t *testing.T) {
 	holder := startObservation(t, q, fast, pinned)
 	check(t, q, fast, &holder)
 	j := submit(t, q, pinned)
-	if got := measuredCPUPull(t, q, slow, nil); got != nil {
-		t.Fatal("slow worker took a piece that would finish sooner after the fast release", got.ID)
+	if got := measuredCPUPull(t, q, slow, nil); len(got) != 0 {
+		t.Fatal("slow worker took a piece that would finish sooner after the fast release", got[0].ID)
 	}
 	clock.Advance(10 * time.Second)
 	check(t, q, fast, &holder)
-	if got := measuredCPUPull(t, q, slow, nil); got == nil || got.ID != j.ID {
+	if got := measuredCPUPull(t, q, slow, nil); len(got) != 1 || got[0].ID != j.ID {
 		t.Fatal("missed release estimate continued to withhold work", got)
 	}
 }
@@ -227,7 +232,8 @@ func BenchmarkCompletionAssignment(b *testing.B) {
 				b.ReportAllocs()
 				b.ResetTimer()
 				for b.Loop() {
-					planner.Place(q.projectPlacement(q.plannerReports(), make(map[plannerRoute]plannerOffer)), q.clock)
+					snapshot, _ := q.projectPlacement(q.plannerReports(), make(map[plannerRoute]plannerOffer))
+					planner.Place(snapshot, q.clock)
 				}
 			})
 		}

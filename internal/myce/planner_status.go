@@ -9,7 +9,8 @@ import (
 func (q *Queue) queueProjection() (map[string]int, map[string]string, map[string]*Hold) {
 	order, reasons, holds := map[string]int{}, map[string]string{}, map[string]*Hold{}
 	offers := make(map[plannerRoute]plannerOffer)
-	plan := planner.Place(q.projectPlacement(q.plannerReports(), offers), q.clock)
+	snapshot, _ := q.projectPlacement(q.plannerReports(), offers)
+	plan := planner.Place(snapshot, q.clock)
 	for _, start := range plan.Starts {
 		if offers[plannerRoute{start.Job, start.Machine, start.Variant}].prepare {
 			holds[start.Job] = plannerHold(planner.Reason{Kind: planner.Preparing, Machine: start.Machine})
@@ -41,7 +42,7 @@ func (q *Queue) jobHold(j *Job, _ bool, _ ...*placementScan) *Hold {
 		return nil
 	}
 	offers := make(map[plannerRoute]plannerOffer)
-	snapshot := q.projectPlacement(q.plannerReports(), offers, j)
+	snapshot, _ := q.projectPlacement(q.plannerReports(), offers, j)
 	plan := planner.Place(snapshot, q.clock)
 	if r, waiting := plan.Waiting[j.ID]; waiting {
 		return plannerHold(r)

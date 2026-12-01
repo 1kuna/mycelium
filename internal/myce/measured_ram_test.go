@@ -103,7 +103,7 @@ func TestMeasuredLinuxCPUUsesSharedLiveRAM(t *testing.T) {
 	if got := owner.FreeHostMemoryGB; math.Abs(got-(10-minimumHostMemoryGB)) > 1e-9 {
 		t.Fatalf("unreported CPU floor was not deducted from shared room: %.6f", got)
 	}
-	snapshot := q.projectPlacement([]*Machine{owner}, make(map[plannerRoute]plannerOffer))
+	snapshot, _ := q.projectPlacement([]*Machine{owner}, make(map[plannerRoute]plannerOffer))
 	plan := planner.Place(snapshot, clock)
 	if wait := plan.Waiting[gpu.ID]; len(plan.Starts) != 0 || wait.Kind != planner.WaitingForMemory || wait.Pool != "ram" {
 		t.Fatalf("expected the pending CPU offer to fence the accelerator's RAM: %+v", plan)

@@ -35,10 +35,13 @@ func (q *Queue) checkinPlannerOffers(m *Machine, reply *Reply, timing *queueUpda
 	}
 	offers := make(map[plannerRoute]plannerOffer)
 	var plan planner.Plan
+	var projected *placementScan
 	// The current report belongs to the transaction's journal. Preserve its
 	// exclusive turn while projecting and leave offer mutation to the lock.
 	_ = q.withoutQueueMutex(queueWriteJournaled, timing, true, func() error {
-		plan = planner.Place(q.projectPlacement(q.plannerReports(), offers), q.clock)
+		var snapshot planner.Snapshot
+		snapshot, projected = q.projectPlacement(q.plannerReports(), offers)
+		plan = planner.Place(snapshot, q.clock)
 		return nil
 	})
 	assigned := false
@@ -63,8 +66,19 @@ func (q *Queue) checkinPlannerOffers(m *Machine, reply *Reply, timing *queueUpda
 				continue
 			}
 			o.target = targets[index]
-			if q.offerPolicyHold(o.job, o.target) != nil || q.plannerLaunchWait(o.job, o.target, q.placementScan()).Kind != "" {
+			scan := q.placementScan()
+			if q.offerPolicyHold(o.job, o.target) != nil || q.plannerLaunchWait(o.job, o.target, scan).Kind != "" {
 				continue
+			}
+			if o.target.GPU == "cpu" && len(projected.measuredRoutes) > 1 {
+				// Earlier offers changed this backlog and only this host's
+				// capacity. Keep the other hosts' eligible routes and refresh
+				// the completion comparison against the remaining work.
+				measured := &placementScan{machines: projected.machines, live: projected.live,
+					measuredRoutes: projected.measuredRoutes, hostBackfill: scan.hostBackfill}
+				if q.fasterMeasuredLane(o.job, o.target, measured) != nil {
+					continue
+				}
 			}
 		}
 		if o.prepare {
@@ -86,7 +100,7 @@ func (q *Queue) checkinPlannerOffers(m *Machine, reply *Reply, timing *queueUpda
 	}
 }
 
-func (q *Queue) projectPlacement(reports []*Machine, offers map[plannerRoute]plannerOffer, only ...*Job) planner.Snapshot {
+func (q *Queue) projectPlacement(reports []*Machine, offers map[plannerRoute]plannerOffer, only ...*Job) (planner.Snapshot, *placementScan) {
 	var s planner.Snapshot
 	targets := make(map[string][]*Machine, len(reports))
 	previous := q.memoryPlanning
@@ -123,14 +137,14 @@ func (q *Queue) projectPlacement(reports []*Machine, offers map[plannerRoute]pla
 	}
 	if len(only) > 0 {
 		s.Jobs = append(s.Jobs, q.plannerJob(only[0], reports, targets, offers, scan, active))
-		return s
+		return s, scan
 	}
 	for _, j := range q.liveJobs() {
 		if j.State == "queued" || j.State == "paused" {
 			s.Jobs = append(s.Jobs, q.plannerJob(j, reports, targets, offers, scan, active))
 		}
 	}
-	return s
+	return s, scan
 }
 
 // The current ledger already debits every execution and unreleased holder.

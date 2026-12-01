@@ -154,8 +154,7 @@ func (q *Queue) fasterMeasuredLane(j *Job, m *Machine, scan *placementScan) *Mac
 		if !ok || e.group != slow.group {
 			continue
 		}
-		end := float64(len(p.waiting)) * q.interruptionAdjustedSeconds(j, fast, e.seconds)
-		if end >= bestEnd || !p.comparableBacklog(j, slow.work) {
+		if !p.comparableBacklog(j, slow.work) {
 			continue
 		}
 		candidate := q.memoryCandidate(j, fast)
@@ -166,11 +165,11 @@ func (q *Queue) fasterMeasuredLane(j *Job, m *Machine, scan *placementScan) *Mac
 			continue
 		}
 		room := fast
-		slotFree := q.batchSlotFree(fast, candidate)
+		wait := 0.0
+		slotFree := fast.Devices != nil || q.batchSlotFree(fast, candidate)
 		if !slotFree || !q.fits(candidate, fast, fast.FreeMemoryGB) {
 			release := p.releases[fast.ID]
-			end += release.in
-			if release.job == nil || end >= bestEnd {
+			if release.job == nil || release.in >= bestEnd {
 				continue
 			}
 			if !slotFree && !q.workerBatchIdleExcept(fast, &HostRelease{Job: release.job.ID, Machine: fast.ID, Session: fast.Session, Attempt: release.job.Attempt}) {
@@ -185,8 +184,20 @@ func (q *Queue) fasterMeasuredLane(j *Job, m *Machine, scan *placementScan) *Mac
 			}
 			projected := q.drainProjection(fast, []*Job{release.job})
 			room = &projected
+			wait = release.in
 		}
-		if q.fits(candidate, room, room.FreeMemoryGB) &&
+		lanes := 1
+		if room.Devices != nil {
+			cores := max(1, jobCPUCharge(candidate, room))
+			lanes = max(1, min(len(p.waiting), room.FreeCPUCores/cores))
+			charge := max(hostNeed(room, candidate.Spec.Needs.MemoryGB, candidate.Spec.Needs.HostMemoryGB), memoryPools(candidate).RAM.ChargeGB)
+			if charge > 0 && room.FreeHostMemoryGB < float64(lanes)*charge {
+				lanes = max(1, int(room.FreeHostMemoryGB/charge))
+			}
+		}
+		waves := (len(p.waiting) + lanes - 1) / lanes
+		end := wait + float64(waves)*q.interruptionAdjustedSeconds(j, fast, e.seconds)
+		if end < bestEnd && q.fits(candidate, room, room.FreeMemoryGB) &&
 			q.hostBackfillAllows(candidate, room, q.hostBackfillFences(scan)[hostID(fast)]) {
 			best, bestEnd = fast, end
 		}

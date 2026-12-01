@@ -22,11 +22,12 @@ MEMORY_TESTS = {
     "TestMemoryCgroupChildrenLinuxIntegration",
 }
 MEMORY_PROOFS = MEMORY_TESTS | {"TestMemoryCeilingLinuxIntegration/joint_victim_order"}
-# These assert lock, WAL or lease timings under their own controlled load.
+# These assert lock, WAL, lease or sampler timings under controlled load.
 # Concurrent race shards can add unrelated contention to those measurements.
 SERIAL_TESTS = {
     "TestCheckinWALSyncContention",
     "TestFileSubmissionBatchMutexHold",
+    "TestProgramUsageRealRunnerLearnsWithoutHardware",
     "TestSharedQueueMemberHungStorePromotion",
 }
 # Start the longest measured roots first. A process that finishes can pick up
