@@ -304,6 +304,11 @@ def select(base):
         if name == 'internal/myce/client_controls.go':
             packages.setdefault(cli_directory, set()).add('TestScenarioWorker')
             continue
+        if name == 'internal/myce/client_status_view.go':
+            packages.setdefault(cli_directory, set()).update((
+                'TestScenarioWorker', 'TestStatusJSONQueueCapabilities',
+                'TestStatusFullIDsAndOneBasedAttempts'))
+            continue
         client_tests = {
             'host_telemetry_capture.go': ('TestHostTelemetryCaptureLocalProbe', 'TestHostTelemetryCaptureAlignmentAndMissing'),
             'client_submit_files.go': ('TestStageLocalInputsRejectsEscapingSymlink',),
