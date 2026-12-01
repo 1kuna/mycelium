@@ -214,7 +214,7 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 		if m.MemoryShadow != nil && m.MemoryShadow.stopForecast {
 			for i := range m.Devices {
 				d := &m.Devices[i]
-				if !d.UnifiedMemory {
+				if !d.UnifiedMemory && d.Platform != "xpu" {
 					d.FreeMemoryGB = max(0, d.FreeMemoryGB-cardStopKeep(d.Platform))
 				}
 			}

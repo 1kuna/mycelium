@@ -25,7 +25,8 @@ func usesMeasuredRAM(m *Machine) bool {
 }
 
 func measuredRAMOffer(m *Machine, n ResourceNeeds) bool {
-	return measuredDarwinMemory(m) || n.cpuOnly() && measuredLinuxRAM(m)
+	return measuredDarwinMemory(m) || n.cpuOnly() && measuredLinuxRAM(m) ||
+		!n.cpuOnly() && measuredXPUCard(m) && (len(m.groupMembers) == 0 || measuredXPUGroup(m))
 }
 
 func expectedRAM(j *Job, m *Machine) float64 {
@@ -37,8 +38,9 @@ func expectedRAM(j *Job, m *Machine) float64 {
 
 func measuredRAMCommitment(j *Job, m *Machine, s hostMemorySample, now time.Time) (commitment, hold float64) {
 	footprint := s.footprintGB
-	if m != nil && machineTarget(m).OS == "linux" && j.Spec.Needs.cpuOnly() {
-		// CPU cgroup telemetry reports anon, shmem and kernel in gb.
+	if m != nil && machineTarget(m).OS == "linux" {
+		// Cgroup telemetry reports anon, shmem and kernel. For XPU it also
+		// includes the driver's out-of-cgroup system memory.
 		footprint = s.gb
 	}
 	commitment = max(expectedRAM(j, m), s.peakGB, footprint)
@@ -60,9 +62,9 @@ func (q *Queue) unsampledRAMCommitment(j *Job, owner *Machine) float64 {
 	return commitment
 }
 
-func ramPoolAttempt(m *Machine, e Execution, session string) *MemoryShadowAttempt {
+func sampledPoolAttempt(m *Machine, name string, e Execution, session string) *MemoryShadowAttempt {
 	if m.Session == session {
-		if pool := memoryPoolReading(m, "ram"); pool != nil {
+		if pool := memoryPoolReading(m, name); pool != nil {
 			for i := range pool.Attempts {
 				a := &pool.Attempts[i]
 				if a.ID == e.ID && a.Attempt == e.Attempt {
@@ -74,13 +76,17 @@ func ramPoolAttempt(m *Machine, e Execution, session string) *MemoryShadowAttemp
 	return nil
 }
 
+func (q *Queue) freshMemoryPools(m *Machine, now time.Time) bool {
+	r := m.MemoryShadow
+	return r != nil && r.stopForecast && r.sampleAge >= 0 && !r.sampledAt.IsZero() &&
+		!now.Before(r.sampledAt) && now.Sub(r.sampledAt) < r.freshFor && q.workerFresh(m, now)
+}
+
 func (q *Queue) applyMeasuredRAMRoom(m *Machine) {
 	m.FreeHostMemoryGB, m.HostMemoryInUseGB, m.hostReservationDebtGB, m.HostMemory = 0, 0, 0, nil
-	report, pool := m.MemoryShadow, memoryPoolReading(m, "ram")
+	pool := memoryPoolReading(m, "ram")
 	now := q.clock.Now()
-	if report == nil || !report.stopForecast || report.sampleAge < 0 ||
-		report.sampledAt.IsZero() || now.Before(report.sampledAt) || now.Sub(report.sampledAt) >= report.freshFor ||
-		!q.workerFresh(m, now) || pool == nil || pool.SlackGB == nil || pool.FreeGB == nil ||
+	if !q.freshMemoryPools(m, now) || pool == nil || pool.SlackGB == nil || pool.FreeGB == nil ||
 		!m.HostMemoryMeasured || m.HostMemoryError != "" {
 		return
 	}
@@ -107,7 +113,7 @@ func (q *Queue) applyMeasuredRAMRoom(m *Machine) {
 			}
 			continue
 		}
-		if r.Machine == m.ID && ramPoolAttempt(m, r.Execution, r.Session) != nil {
+		if r.Machine == m.ID && sampledPoolAttempt(m, "ram", r.Execution, r.Session) != nil {
 			continue
 		}
 		if j := q.s.Jobs[r.ID]; j != nil && j.Machine == r.Machine && j.Attempt == r.Attempt && j.Session == r.Session && batchReservesCapacity(j) {

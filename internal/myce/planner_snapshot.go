@@ -172,6 +172,9 @@ func (q *Queue) plannerMachine(m *Machine) planner.Machine {
 	}
 	for _, d := range m.Devices {
 		view := d.machine(*m)
+		if measuredXPUCard(&view) {
+			q.applyMeasuredCardRoom(&view, d)
+		}
 		pm.Devices = append(pm.Devices, q.plannerDevice(&view))
 	}
 	if m.Devices == nil && m.GPU != "" && m.GPU != "cpu" {
@@ -788,7 +791,7 @@ func plannerVariant(q *Queue, j *Job, m *Machine) planner.Variant {
 	if pools.Card != nil {
 		v.DeviceRAM.Commitment = plannerBytes(pools.Card.ChargeGB)
 		v.DeviceRAM.Minimum = plannerBytes(j.Spec.Needs.MinDeviceMemoryGB / float64(v.Devices))
-		v.DeviceRAM.CommitmentKnown = m.Devices == nil && m.TotalMemoryGB > 0
+		v.DeviceRAM.CommitmentKnown = measuredXPUCard(m) || m.Devices == nil && m.TotalMemoryGB > 0
 	}
 	work := q.diskWork(j, m)
 	for _, disk := range m.DiskVolumes {

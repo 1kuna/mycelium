@@ -79,8 +79,9 @@ func (s shadowMemoryReading) fresh(at time.Time, period time.Duration) bool {
 }
 
 type shadowAttemptReading struct {
-	RAM  shadowMemoryReading `json:"ram"`
-	Card shadowMemoryReading `json:"card"`
+	RAM   shadowMemoryReading            `json:"ram"`
+	Card  shadowMemoryReading            `json:"card"`
+	Cards map[string]shadowMemoryReading `json:"cards,omitempty"`
 }
 
 type MemoryShadowReport struct {

@@ -187,7 +187,7 @@ func (q *Queue) jobRelease(m *Machine, j *Job) float64 {
 		if m.HostMemory == nil {
 			return 0
 		}
-		if a := ramPoolAttempt(owner, Execution{ID: j.ID, Attempt: j.Attempt}, j.Session); a != nil && a.CommitmentGB != nil && owner.ID == m.ID {
+		if a := sampledPoolAttempt(owner, "ram", Execution{ID: j.ID, Attempt: j.Attempt}, j.Session); a != nil && a.CommitmentGB != nil && owner.ID == m.ID {
 			return *a.CommitmentGB
 		}
 		if measuredLinuxRAM(m) {

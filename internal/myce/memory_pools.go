@@ -309,7 +309,7 @@ func (q *Queue) resolvePooledSize(j *Job, m *Machine) pooledCandidateSize {
 		reach, known := q.cardMemoryReach(m)
 		var card memoryPoolEstimate
 		switch {
-		case !learn || count > 1:
+		case !learn || count > 1 && !pools.MeasuredRAM:
 			seed := deviceHint / float64(count)
 			if known && seed > min(reach, m.FreeMemoryGB/float64(count)) {
 				seed = min(reach, m.FreeMemoryGB/float64(count))
@@ -323,6 +323,10 @@ func (q *Queue) resolvePooledSize(j *Job, m *Machine) pooledCandidateSize {
 			} else {
 				card = evidence.expected(key, 0, raiseReach, raiseKnown, false)
 			}
+		}
+		if pools.MeasuredRAM && card.Evidence.Level == "unknown" && card.RetryFloorGB == 0 {
+			// Start a cold card attempt at its floor while it owns the card.
+			card.TypicalGB, card.ChargeGB = minimumHostMemoryGB, minimumHostMemoryGB
 		}
 		card.applyMinimum(n.MinDeviceMemoryGB / float64(count))
 		card.capacityAt(reach, known)
@@ -367,7 +371,7 @@ func memoryHintsFit(j *Job, m *Machine) bool {
 			return false
 		}
 	}
-	return p.Card == nil || !memoryHintApplies(*p.Card) || device <= m.FreeMemoryGB
+	return p.Card == nil || measuredCardOffer(p) || !memoryHintApplies(*p.Card) || device <= m.FreeMemoryGB
 }
 
 // Preserve legacy sizing and its retry floor for assignments without
@@ -407,7 +411,9 @@ func (q *Queue) applyPooledSize(j *Job, m *Machine, size pooledCandidateSize) *J
 	j.MemoryEnvelope = &JobMemoryEnvelope{Machine: m.ID, Device: m.Device, Basis: pooledMemoryCapability,
 		Source: "memory pool estimate", HostGB: pools.RAM.ChargeGB, DeviceGB: n.MemoryGB, LimitHostGB: pools.LimitGB}
 	j.CPUDemand = q.cpuDemandFor(j, m)
-	q.observeMemoryAdmission(j, m)
+	if !pools.MeasuredRAM {
+		q.observeMemoryAdmission(j, m)
+	}
 	return j
 }
 
@@ -441,7 +447,7 @@ func (q *Queue) pooledKeep(m *Machine) float64 {
 		return max(keep, darwinStopKeep(m)+m.hostMemoryIdleBurstGB)
 	}
 	if measuredLinuxRAM(m) {
-		keep = max(keep, linuxCPUStopKeep(m)+m.hostMemoryIdleBurstGB)
+		keep = max(keep, max(linuxCPUStopKeep(m), ramStopKeep(m, "linux"))+m.hostMemoryIdleBurstGB)
 	}
 	if m.CapabilityProfile != nil && usesAttemptStopForecast(m, "ram") {
 		keep = max(keep, ramStopKeep(m, m.CapabilityProfile.OS))
@@ -1160,10 +1166,17 @@ func localPooledAdmission(w Worker, jobs []Job, next Job, models []ModelReport, 
 		return nil
 	}
 	for _, id := range attemptCards(next, w.Machine) {
-		var used float64
+		var used, held float64
+		measured := measuredCardOffer(pools)
 		for _, j := range jobs {
 			if !j.ReleaseConfirmed && !j.Spec.Needs.cpuOnly() && slices.Contains(attemptCards(j, w.Machine), id) {
-				used += max(deviceShareGB(&j), w.hostMemorySamples[jobKey(j)].devicePeakGB)
+				sample := w.hostMemorySamples[jobKey(j)]
+				if measured {
+					commitment, pending := sampledCardCommitment(&j, sample, id, w.Clock.Now())
+					used, held = used+commitment, held+pending
+				} else {
+					used += max(deviceShareGB(&j), sample.devicePeakGB)
+				}
 			}
 		}
 		for _, model := range models {
@@ -1173,6 +1186,7 @@ func localPooledAdmission(w Worker, jobs []Job, next Job, models []ModelReport, 
 				}
 				if budget, ok := w.localModelBudget(model); ok {
 					used += budget.MemoryGB
+					held += budget.MemoryGB
 				}
 			}
 		}
@@ -1181,6 +1195,12 @@ func localPooledAdmission(w Worker, jobs []Job, next Job, models []ModelReport, 
 			return checkMemoryPool(pools.Card.TypicalGB, 0, 0, used, false)
 		}
 		card := w.Machine.Devices[index]
+		if measured {
+			if err := w.checkMeasuredCard(context.Background(), card, pools.Card.TypicalGB, used, held); err != nil {
+				return err
+			}
+			continue
+		}
 		free := max(0, card.BudgetGB-used)
 		if card.MemoryMeasured {
 			free = min(free, card.FreeMemoryGB)

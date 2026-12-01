@@ -41,6 +41,13 @@ func (s *shadowFootprintSampler) observe(at time.Time, host *float64, device *ho
 			if device.at.After(s.deviceAt) {
 				s.ramMissing = s.ramMissing || ram == nil
 				current.Card = current.Card.observe(device.at, card, period)
+				if len(device.cardGB) != 0 {
+					byCard := make(map[string]shadowMemoryReading, len(device.cardGB))
+					for id, gb := range device.cardGB {
+						byCard[id] = current.Cards[id].observe(device.at, &gb, period)
+					}
+					current.Cards = byCard
+				}
 				s.pairedRAM = s.pairedRAM.observe(at, ram, period)
 				s.deviceAt = device.at
 			}
@@ -137,8 +144,12 @@ func (s *workerMemoryShadow) sample(w Worker, m *Machine, raw float64, jobs []Jo
 			continue
 		}
 		pool := MemoryShadowPool{Name: "card/" + card.ID, CapacityGB: card.TotalMemoryGB}
+		target := card.machine(*m)
+		measured := measuredXPUCard(&target)
 		if card.Reason == "" && card.TotalMemoryGB > 0 {
-			pool.FreeGB = card.rawFreeGB
+			if !measured {
+				pool.FreeGB = card.rawFreeGB
+			}
 			if deviceTelemetryFresh(card.Telemetry, at) && card.Telemetry.rawFreeGB != nil {
 				pool.FreeGB = card.Telemetry.rawFreeGB
 			}
@@ -148,7 +159,7 @@ func (s *workerMemoryShadow) sample(w Worker, m *Machine, raw float64, jobs []Jo
 			pool.FreeGB = &free
 		}
 		pool.KeepGB = card.ReserveMemoryGB
-		if w.supportsMemoryStops() {
+		if w.supportsMemoryStops() && (card.Platform != "xpu" || measured) {
 			pool.KeepGB += cardStopKeep(card.Platform)
 		}
 		if pool.FreeGB != nil {
@@ -222,7 +233,7 @@ func (s *workerMemoryShadow) sample(w Worker, m *Machine, raw float64, jobs []Jo
 				// A per-attempt total is not evidence for any one of several cards.
 				card := readings.Card
 				if len(j.AllocatedDevices) > 1 {
-					card = shadowMemoryReading{}
+					card = readings.Cards[id]
 				}
 				p := &report.Pools[index]
 				p.Attempts = append(p.Attempts, shadowAttempt(j, stopExpectedCard(j, p.CapacityGB), card, at, deviceMemorySamplePeriod))

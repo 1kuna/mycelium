@@ -737,7 +737,18 @@ func (w Worker) startContext(ctx context.Context, s *workerStore, j Job) (starte
 		return nil, ceilingErr
 	}
 	if pooledMemory(&j) {
-		if card := memoryPools(&j).Card; card != nil {
+		pools := memoryPools(&j)
+		if card := pools.Card; measuredCardOffer(pools) {
+			cards := w.boundCards()
+			if len(cards) == 0 {
+				return nil, s.recordMemoryWait(j, checkMemoryPool(card.TypicalGB, 0, 0, 0, false))
+			}
+			for _, d := range cards {
+				if err := w.checkMeasuredCard(ctx, d, card.TypicalGB, 0, 0); err != nil {
+					return nil, s.recordMemoryWait(j, err)
+				}
+			}
+		} else if card != nil {
 			free, known := 0.0, false
 			if w.MemorySource != nil {
 				value, err := w.MemorySource(ctx)
