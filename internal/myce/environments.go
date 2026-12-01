@@ -561,7 +561,9 @@ type environmentOffer struct {
 
 func (q *Queue) issueEnvironmentOffer(offer environmentOffer) []EnvironmentRecipe {
 	r := offer.recipe
-	if r.Key == "" {
+	if r.Key == "" || !offer.exclusiveCPU && q.hasProductionHold(offer.target) &&
+		offer.demand != nil && offer.demand.Spec.Priority == "production" &&
+		(!q.preemptionPlacementAllows(offer.demand, offer.target) || q.preemptionReleasesPending(offer.demand)) {
 		return nil
 	}
 	if r.Launch == nil {
@@ -578,6 +580,9 @@ func (q *Queue) issueEnvironmentOffer(offer environmentOffer) []EnvironmentRecip
 
 func (q *Queue) checkinEnvironmentOffer(m *Machine) environmentOffer {
 	if q.sharedFilesReady() {
+		if offer := q.productionEnvironmentOffer(m); offer.recipe.Key != "" {
+			return offer
+		}
 		for _, target := range q.machineTargets(m) {
 			if offer := q.environmentRoute(target); offer.recipe.Key != "" {
 				return offer

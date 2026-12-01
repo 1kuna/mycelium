@@ -20,6 +20,7 @@ type placementPlan struct {
 	obligations      map[string]HostObligation
 	stops            int
 	cost             int
+	environment      *HostLaunch
 	preparations     bool
 	preparationCores int
 	poolReclaim      bool
@@ -79,6 +80,9 @@ func (q *Queue) releaseMoves(p *placementPlan, demand string) []planner.Move {
 	}
 	for _, c := range p.calls {
 		add(c, c.Call.Machine)
+	}
+	if p.environment != nil {
+		add(HostObligation{Launch: p.environment}, p.environment.Machine)
 	}
 	if p.preparations {
 		for _, attempt := range slices.Sorted(maps.Keys(q.s.PreparationPlans)) {

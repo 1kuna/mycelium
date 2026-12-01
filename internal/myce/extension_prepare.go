@@ -97,6 +97,13 @@ func (q *Queue) extensionPreparationRecipe(e Extension, m *Machine) EnvironmentR
 // A setup demand that would lose its device window can use the check-in first
 // if it precedes the command. Only the selected route issues a launch.
 func (q *Queue) offerExtensionPreparationBeforeAssignment(m, target *Machine, next *Job, reply *Reply) bool {
+	if offer := q.productionEnvironmentOffer(m); offer.demand != nil &&
+		q.comparePriority(next.Spec, offer.demand.Spec) > 0 &&
+		(offer.needsPreparationDevice() && !next.Spec.Needs.cpuOnly() ||
+			!cpuAllocationFits(target, 1+jobCPUCharge(next, target))) {
+		reply.EnvironmentPlan = q.issueEnvironmentOffer(offer)
+		return len(reply.EnvironmentPlan) != 0
+	}
 	if next.Spec.Needs.cpuOnly() || !q.environmentPreparationAvailable(target) {
 		return false
 	}
@@ -113,7 +120,7 @@ func (q *Queue) offerExtensionPreparationBeforeAssignment(m, target *Machine, ne
 		return false
 	}
 	reply.EnvironmentPlan = q.issueEnvironmentOffer(offer)
-	return true
+	return len(reply.EnvironmentPlan) != 0
 }
 
 // Registry bytes are fetched by their frozen digest, then reparsed and verified.

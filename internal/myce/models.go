@@ -649,6 +649,8 @@ func (q *Queue) planModels() {
 		q.refreshHostMemory()
 	}
 
+	q.makeProductionPreparationRoom()
+
 	// Each target release covers one batch. An applied release changes custody,
 	// so rebuild the candidate facts before planning the next stop.
 	planned, handled := map[string]bool{}, map[string]bool{}
@@ -1383,6 +1385,9 @@ func (q *Queue) makeBatchRoom(id string, winners map[string]*Job, scan *placemen
 		winner := winners[target]
 		if winner == nil || winner.ID != id || q.unreported[m.ID] || !q.scanPlacementAllowed(winner, m, scan) {
 			continue
+		}
+		if q.hasProductionHold(m) && q.productionPreparationRoute(q.s.Jobs[id], m).recipe.Key != "" {
+			continue // The builder gets its own release plan before the command.
 		}
 		p := q.candidates(m, scan).batchPlan(winner)
 		if p == nil || p.poolReclaim && (!environmentReady(winner, m) || winner.PreemptionPlacement != nil &&
