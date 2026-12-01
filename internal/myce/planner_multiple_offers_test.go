@@ -41,3 +41,26 @@ func TestCheckinOffersAllFittingJobs(t *testing.T) {
 		t.Fatalf("check-in failed to redeliver %d reservations", len(offered))
 	}
 }
+
+func TestCheckinBatchesOffersAfterRestoredPeersReport(t *testing.T) {
+	q, clock := fixture(t)
+	worker := cpuBackfillMachine("worker", 32)
+	peer := cpuBackfillMachine("peer", 32)
+	check(t, q, worker, nil)
+	check(t, q, peer, nil)
+	for range 3 {
+		job := spec("experiment")
+		job.Resumable = false
+		job.Needs = ResourceNeeds{CPUCores: 1, HostMemoryGB: 1, Platform: Platform{Required: []string{"cpu"}}}
+		job.AllowedMachines = []string{worker.ID}
+		submit(t, q, job)
+	}
+	q = reopenQueue(t, q, clock)
+	if first := check(t, q, worker, nil); len(first.Attempts) != 1 {
+		t.Fatalf("first report during peer reconciliation offered %d jobs", len(first.Attempts))
+	}
+	check(t, q, peer, nil)
+	if next := check(t, q, worker, nil); len(next.Attempts) != 3 {
+		t.Fatalf("check-in after reconciliation offered %d of three jobs", len(next.Attempts))
+	}
+}
