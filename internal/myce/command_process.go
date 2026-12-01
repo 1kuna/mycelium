@@ -20,16 +20,6 @@ type commandScope struct {
 	beforeStart func(int) error // Runs with the supervisor still behind its gate.
 }
 
-func (s *commandScope) prepare() error {
-	if s.Clock == nil {
-		s.Clock = RealClock{}
-	}
-	if s.StateDir == "" {
-		return errors.New("command state directory required")
-	}
-	return os.MkdirAll(s.StateDir, 0700)
-}
-
 // The ordinary build/extension command supervisor persists custody before
 // releasing its payload gate. Cancellation and recovery retain exact process-group ownership.
 func runRecordedCommand(ctx context.Context, argv []string, dir string, env []string, out io.Writer, scope commandScope, record string) error {

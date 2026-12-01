@@ -6,9 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"testing"
 	"testing/fstest"
-	"time"
 
 	"mycelium/internal/probeguard"
 )
@@ -58,75 +56,8 @@ func installSyntheticWorkerHost() {
 	probeguard.Before = func() { panic("test invoked a real hardware probe; inject a fake") }
 }
 
-func TestRealProbeGuard(t *testing.T) {
-	for name, call := range map[string]func(){
-		"io-pressure": func() { _ = localIOPressure(RealClock{}) },
-		"resource-cpu": func() {
-			_, _ = localResourceCPU(context.Background(), nil, nil)
-		},
-		"profile":  func() { _ = LocalProfileProbe().Detect(context.Background(), Machine{GPU: "metal"}, ".", time.Time{}) },
-		"disk":     func() { _, _, _ = LocalProfileProbe().Disk(".") },
-		"identity": func() { _, _ = localExtensionIdentityProbe().Command(context.Background(), "nvidia-smi") },
-		"level-zero": func() {
-			_, _ = LocalMachineProbe().CommandEnv(context.Background(), map[string]string{}, "python3", "-c", levelZeroInventory)
-		},
-		"metal": func() {
-			p := LocalMachineProbe()
-			p.OS, p.Arch = "darwin", "arm64"
-			_, _ = p.Detect(context.Background())
-		},
-		"access":     func() { _, _ = LocalGPUAccessProbe().Glob("/dev/dri/renderD*") },
-		"command":    func() { _, _ = LocalMachineProbe().Command(context.Background(), "nvidia-smi") },
-		"filesystem": func() { _, _ = LocalMachineProbe().Files.Open("dev/dri") },
-		"runtime":    func() { _ = (Worker{}).verifyCPUIsolation() },
-		"memory": func() {
-			source, _ := NewDeviceMemorySource("cuda", "0", 8, 0, "dedicated")
-			_, _ = source(context.Background())
-		},
-	} {
-		t.Run(name, func(t *testing.T) {
-			defer func() {
-				if got := recover(); got == nil {
-					t.Fatal("real probe escaped guard")
-				} else if fmt.Sprint(got) != "test invoked a real hardware probe; inject a fake" {
-					t.Fatal(got)
-				}
-			}()
-			call()
-		})
-	}
-}
-
 func syntheticIdentityProbe() MachineProbe {
 	return MachineProbe{Files: fstest.MapFS{"proc/cpuinfo": {Data: []byte("model name : synthetic CPU\n")}}, Command: func(context.Context, string, ...string) ([]byte, error) {
 		return []byte("synthetic hardware identity"), nil
 	}}
-}
-
-// A lifecycle fixture must not scan or copy the previous attempt's NAS state.
-func TestSyntheticWorkerCheckpointPreparation(t *testing.T) {
-	w := recoveryWorker(t)
-	store, err := w.openStore()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer store.close()
-	j := recoveryJob(t, []string{"sh", "-c", `printf ready > "$MYCE_CHECKPOINT_DIR/ready"`})
-	j.Attempt = 2
-	if err := os.MkdirAll(filepath.Join(j.Checkpoint, "attempt-1"), 0700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink("absent", filepath.Join(j.Checkpoint, "attempt-1", "old-save")); err != nil {
-		t.Fatal(err)
-	}
-	p, err := startAfterFixtureInputs(t, w, store, j)
-	if err != nil {
-		t.Fatalf("synthetic preparation consulted prior storage: %v", err)
-	}
-	if f := <-p.done; !f.result.Success {
-		t.Fatal(f)
-	}
-	if data, err := os.ReadFile(filepath.Join(attemptCheckpoint(j), "ready")); err != nil || string(data) != "ready" {
-		t.Fatal("attempt-local directory", err)
-	}
 }

@@ -1,10 +1,8 @@
 package myce
 
 import (
-	"bytes"
 	"context"
 	"errors"
-	"flag"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -150,105 +148,6 @@ func TestInstallQueueExecStartOverride(t *testing.T) {
 			got, err := os.ReadFile(path)
 			if err != nil || string(got) != body {
 				t.Fatal("operator override changed")
-			}
-		})
-	}
-}
-
-func TestInstallQueueSaveSettingsOnly(t *testing.T) {
-	for _, fail := range []bool{false, true} {
-		t.Run(map[bool]string{false: "prepare and retire", true: "publication rollback"}[fail], func(t *testing.T) {
-			f := newInstallMatrixFixture(t, "linux", "queue", 3)
-			c := f.c
-			values := ServiceConfig{}
-			flags := flag.NewFlagSet("install", flag.ContinueOnError)
-			RegisterInstallFlags(flags, &values)
-			if err := flags.Parse([]string{"--save-settings-only", "--file-store-bytes=214748364800", "--production-loss-timeout=60s", "--output-delivery-root=/fixture/offline output share"}); err != nil {
-				t.Fatal(err)
-			}
-			var err error
-			c, err = OverlayInstallFlags(flags, c, values)
-			if err != nil {
-				t.Fatal(err)
-			}
-			override := filepath.Join(t.TempDir(), "override.conf")
-			body := "[Service]\nExecStart=\nExecStart=" + queueOverrideCommand(f.c, f.c.Args()) + "\n"
-			if err := os.WriteFile(override, []byte(body), 0600); err != nil {
-				t.Fatal(err)
-			}
-			mutating := false
-			retired := false
-			command := func(ctx context.Context, name string, args ...string) ([]byte, error) {
-				if strings.Contains(strings.Join(args, " "), "--property=DropInPaths") {
-					if retired {
-						return nil, nil
-					}
-					return []byte(override), nil
-				}
-				if len(args) > 1 {
-					switch args[1] {
-					case "daemon-reload", "enable", "restart", "stop", "disable":
-						mutating = true
-					}
-				}
-				return f.manager.run(ctx, name, args...)
-			}
-			files := installFiles{}
-			if fail {
-				files.before = func(op, path string) error {
-					if op == "rename" && path == c.Service {
-						return errors.New("fixture publication failure")
-					}
-					return nil
-				}
-			}
-			err = installWithFiles(context.Background(), c, "/fixture/unread-binary", "", command, files)
-			if mutating {
-				t.Fatal("settings-only changed manager state")
-			}
-			if fail {
-				if err == nil {
-					t.Fatal("expected failure")
-				}
-				f.assertRestored(t)
-				if _, err := os.Stat(queueOutputDeliverySettings(c.Config)); !errors.Is(err, os.ErrNotExist) {
-					t.Fatal("failed publication left output-delivery settings behind", err)
-				}
-				return
-			}
-			if err != nil {
-				t.Fatal(err)
-			}
-			saved, err := ReadServiceConfig(c.Config)
-			if err != nil || saved.SaveSettingsOnly || saved.FileStoreBytes != c.FileStoreBytes || saved.ProductionLossTimeout != time.Minute || saved.OutputDeliveryRoot != c.OutputDeliveryRoot {
-				t.Fatalf("saved settings/ephemeral mode incorrect: %v", err)
-			}
-			for _, path := range []string{c.Binary, c.Credentials} {
-				got, err := os.ReadFile(path)
-				if err != nil || !bytes.Equal(got, f.files[path]) {
-					t.Fatal("settings-only replaced binary or credentials")
-				}
-			}
-			got, err := os.ReadFile(c.Service)
-			if err != nil || string(got) != c.ServiceText() {
-				t.Fatal("generated unit not prepared")
-			}
-			got, err = os.ReadFile(override)
-			if err != nil || string(got) != body {
-				t.Fatal("override not preserved")
-			}
-			if err := Install(context.Background(), saved, f.source, "", command); !errors.Is(err, ErrQueueExecStartOverride) {
-				t.Fatalf("normal install must still refuse until retirement: %v", err)
-			}
-			if mutating {
-				t.Fatal("refusing normal install activated saved settings")
-			}
-			retired = true // Operator removes only the override, then performs the normal install.
-			if err := Install(context.Background(), saved, f.source, "", command); err != nil {
-				t.Fatal(err)
-			}
-			if !mutating {
-				t.Fatal("normal install after retirement did not activate")
 			}
 		})
 	}

@@ -564,18 +564,6 @@ func cudaAttemptMemoryReading(b []byte, selector string, ids map[int]bool, resid
 	return total, foreign, nil
 }
 
-func drmAttemptMemory(b []byte, pci string) (string, float64, float64, error) {
-	pci = normalizePCIAddress(pci)
-	pdev, client, device, host, err := drmClientMemory(b)
-	if pdev != "" && pdev != pci {
-		return "", 0, 0, errAttemptMemoryPending
-	}
-	if err != nil {
-		return "", 0, 0, err
-	}
-	return pdev + "/" + client, device, host, nil
-}
-
 func drmClientMemory(b []byte) (string, string, float64, float64, error) {
 	client, pdev := "", ""
 	var invalid bool

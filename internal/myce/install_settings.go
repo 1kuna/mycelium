@@ -458,15 +458,6 @@ func (c ServiceConfig) ModelProxyWarning() string {
 	return ""
 }
 
-// OverlayInstallFlags applies only Visit's explicit flags, even empty/zero/false.
-// The base is either the saved config or a fresh plan; it is never default-filled
-// after overlay. On a usage error the returned config still contains the input.
-func OverlayInstallFlags(f *flag.FlagSet, base, values ServiceConfig) (ServiceConfig, error) {
-	explicit := map[string]bool{}
-	f.Visit(func(v *flag.Flag) { explicit[v.Name] = true })
-	return OverlayInstallConfig(base, values, explicit)
-}
-
 // OverlayInstallConfig applies explicitly selected settings to a local plan.
 func OverlayInstallConfig(base, values ServiceConfig, explicit map[string]bool) (ServiceConfig, error) {
 	fields := map[string]string{}

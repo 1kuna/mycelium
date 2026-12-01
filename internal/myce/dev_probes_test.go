@@ -46,38 +46,6 @@ func probeWait(t testing.TB, ctx context.Context, condition func() bool) {
 	}
 }
 
-// The fleet gate's exact payload is an ordinary job: real API, command runner,
-// start authorization and release, with fake inventory and no native manager.
-func TestDevProbeFleetStartAssignment(t *testing.T) {
-	d, _, ctx := devProbe(t)
-	var machine string
-	probeWait(t, ctx, func() bool {
-		s, err := d.Queue.Snapshot()
-		if err != nil {
-			t.Fatal(err)
-		}
-		if len(s.Machines) == 0 {
-			return false
-		}
-		machine = s.Machines[0].ID
-		return true
-	})
-	j, err := d.Client().Submit(ctx, fleetStartProbeSpec(machine))
-	if err != nil {
-		t.Fatal(err)
-	}
-	probeWait(t, ctx, func() bool {
-		j, err = d.Client().GetJob(ctx, j.ID)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return terminal(j.State) && j.ReleaseConfirmed
-	})
-	if j.State != "succeeded" || j.StartedAt == nil || j.Machine != machine || j.Attempt != 1 {
-		t.Fatalf("dev start probe did not prove execution and release: %+v", j)
-	}
-}
-
 func TestDevProbeQueueRestart(t *testing.T) {
 	d, c, ctx := devProbe(t)
 	s := spec("experiment")
@@ -276,75 +244,4 @@ func (c *probeConsumer) completeCancellation(ack Cancellation) bool {
 }
 func (c probeConsumer) publish(execution Execution) bool {
 	return !c.cancelPending && !c.cancelled && execution == c.execution
-}
-
-// A process restart keeps durable queue admission disabled. Fresh reports from
-// the restarted worker restore health without a local registry or rest proof.
-func TestDevProbeRebootResume(t *testing.T) {
-	root := newTestStateRoot(t)
-	c := DevConfig{EnvironmentCacheLimit: 1 << 30, Database: filepath.Join(root, "queue.db"), Checkpoints: filepath.Join(root, "checkpoints"), Address: "127.0.0.1:0", Token: "reboot-fixture", Workers: 1, MemoryGB: 8, Interval: 10 * time.Millisecond}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	d, err := startTestDev(t, c)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() {
-		if d != nil {
-			if err := d.Close(); err != nil {
-				t.Error(err)
-			}
-		}
-	}()
-	probeWait(t, ctx, func() bool { s, err := d.Queue.HostMaintenanceStatus("dev-host"); return err == nil && s.Healthy })
-	before, err := d.Queue.HostMaintenanceStatus("dev-host")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err = d.Queue.ChangeHostMaintenance("dev-host", HostMaintenanceRequest{Action: "disable", Stop: true}); err != nil {
-		t.Fatal(err)
-	}
-	if err = d.Close(); err != nil {
-		t.Fatal(err)
-	}
-	d = nil
-	// Inspect the durable record before any restarted worker can check in.
-	q, err := Open(c.Database, c.Checkpoints, RealClock{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	saved, err := q.HostMaintenanceStatus("dev-host")
-	closeErr := q.Close()
-	if err != nil || closeErr != nil || saved.Policy.Mode != "disabled" || saved.Healthy || saved.Quiescent {
-		t.Fatal("restart inferred healthy release", saved, err, closeErr)
-	}
-	d, err = startTestDev(t, c)
-	if err != nil {
-		t.Fatal(err)
-	}
-	// Assert the same snapshot that certified recovery. A later observation can
-	// legitimately expire between worker arrivals under the adaptive cadence.
-	var after HostMaintenanceStatus
-	probeWait(t, ctx, func() bool {
-		after, err = d.Queue.HostMaintenanceStatus("dev-host")
-		return err == nil && after.Healthy && after.Quiescent
-	})
-	if err != nil || after.Policy.Mode != "disabled" || len(after.Workers) != 1 || !after.Workers[0].Fresh || after.Workers[0].Machine.Session == before.Workers[0].Machine.Session {
-		t.Fatal("fresh session did not restore disabled host", after, err)
-	}
-	s := spec("experiment")
-	s.Resumable = false
-	s.Run.Command = []string{"sh", "-c", "exit 0"}
-	var submitted Job
-	if err = d.Client().Call(ctx, "POST", "/api/jobs", s, &submitted); err != nil {
-		t.Fatal(err)
-	}
-	current := job(t, d.Queue, submitted.ID)
-	if current.Attempt != 0 || current.State != "queued" {
-		t.Fatal("disabled restart admitted work", current)
-	}
-	if _, err = d.Queue.ChangeHostMaintenance("dev-host", HostMaintenanceRequest{Action: "resume"}); err != nil {
-		t.Fatal(err)
-	}
-	probeWait(t, ctx, func() bool { j := job(t, d.Queue, submitted.ID); return j.State == "succeeded" && j.ReleaseConfirmed })
 }

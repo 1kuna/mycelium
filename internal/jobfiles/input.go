@@ -147,17 +147,6 @@ func sameInput(a, b os.FileInfo) bool {
 	return b.Mode().IsRegular() && a.Size() == b.Size() && a.ModTime().Equal(b.ModTime()) && os.SameFile(a, b)
 }
 
-// CloneFile makes a verified-copy candidate using filesystem copy-on-write.
-// It reports false when the paths cannot be cloned or flushed.
-func CloneFile(source *os.File, dest string) bool {
-	root, err := os.OpenRoot(filepath.Dir(dest))
-	if err != nil {
-		return false
-	}
-	defer root.Close()
-	return cloneInput(root, filepath.Base(dest), source)
-}
-
 func cloneInput(root *os.Root, name string, source *os.File) bool {
 	if err := cloneFrom(root, name, source); err != nil {
 		return false

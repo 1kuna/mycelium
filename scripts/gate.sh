@@ -82,7 +82,7 @@ go_tests() {
 }
 go_core_tests() {
   go test -c -race -vet=off -o "$scratch/myce.test" ./internal/myce || return
-  python3 "$repo/scripts/gate-core-tests.py" "$scratch/myce.test" "${memory_cgroup[@]}" | python3 "$repo/scripts/gate-test-output.py"
+  python3 "$repo/scripts/gate-core-tests.py" "$scratch/myce.test" ${memory_cgroup[@]+"${memory_cgroup[@]}"} | python3 "$repo/scripts/gate-test-output.py"
 }
 go_other_tests() {
   local packages package

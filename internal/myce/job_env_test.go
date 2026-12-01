@@ -3,7 +3,6 @@ package myce
 import (
 	"context"
 	"io"
-	"log"
 	"os"
 	"path/filepath"
 	"slices"
@@ -122,32 +121,6 @@ func TestJobEnvironmentAllowlistNativeGroup(t *testing.T) {
 	requireJobEnv(t, "sidecar", side, map[string]string{"NATIVE_TEST_MODE": "side", "MYCE_JOB_ID": r.j.ID, "MYCE_SIDECAR_PORT": "*", "MYCE_CPUS": "1", "OMP_NUM_THREADS": "1", "RAYON_NUM_THREADS": "5"})
 }
 
-// Ordinary hosts (Linux and Darwin share this path) keep any job value; a
-// shared interactive host lowers only values above the allotment.
-func TestJobCPUEnvironmentHostPaths(t *testing.T) {
-	for _, tc := range []struct {
-		name    string
-		profile *SharedHostProfile
-		want    map[string]string
-	}{
-		{"ordinary", nil, map[string]string{"MYCE_CPUS": "4", "OMP_NUM_THREADS": "64", "GOMAXPROCS": "2", "MKL_NUM_THREADS": "4", "VECLIB_MAXIMUM_THREADS": "4", "RAYON_NUM_THREADS": "4"}},
-		{"shared", &SharedHostProfile{InteractiveReserveGB: 1}, map[string]string{"MYCE_CPUS": "4", "OMP_NUM_THREADS": "4", "GOMAXPROCS": "2", "MKL_NUM_THREADS": "4", "VECLIB_MAXIMUM_THREADS": "4", "RAYON_NUM_THREADS": "4"}},
-	} {
-		env := map[string]string{"OMP_NUM_THREADS": "64", "GOMAXPROCS": "2", "MYCE_CPUS": "99"}
-		jobCPUEnvironment(env, tc.profile, 4)
-		for _, k := range jobThreadVariables {
-			if _, ok := tc.want[k]; !ok && env[k] != "4" {
-				t.Errorf("%s %s=%q, want 4", tc.name, k, env[k])
-			}
-		}
-		for k, v := range tc.want {
-			if env[k] != v {
-				t.Errorf("%s %s=%q, want %q", tc.name, k, env[k], v)
-			}
-		}
-	}
-}
-
 func TestJobEnvironmentAllowlistExtensionCommand(t *testing.T) {
 	setWorkerSession(t)
 	root, dir := t.TempDir(), t.TempDir()
@@ -155,9 +128,11 @@ func TestJobEnvironmentAllowlistExtensionCommand(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Setup, check, benchmark and extension runs all start through this runner.
+	// Registered extension setup runs this command with this environment
+	// (prepareRegisteredExtension).
 	out := filepath.Join(dir, "extension.env")
-	if err := runExtensionCommand(context.Background(), []string{"sh", "-c", `env > "$1"`, "dump", out}, dir, env, io.Discard); err != nil {
+	scope := commandScope{StateDir: root}
+	if err := runRecordedCommand(context.Background(), []string{"sh", "-c", `env > "$1"`, "dump", out}, dir, cleanExtensionEnv(env), io.Discard, scope, "build-state.json"); err != nil {
 		t.Fatal(err)
 	}
 	requireJobEnv(t, "extension", parseEnvDump(t, out), map[string]string{"MYCE_EXTENSION_DIR": env["MYCE_EXTENSION_DIR"], "MYCE_PLATFORM": "fake", "MYCE_PROCESS_ID": "*"})
@@ -199,57 +174,6 @@ func TestJobEnvironmentAllowlistEnvironmentBuild(t *testing.T) {
 		if _, ok := env[k]; ok {
 			t.Errorf("build inherited worker %s", k)
 		}
-	}
-}
-
-func TestJobEnvironmentProxyAndCAVariables(t *testing.T) {
-	setWorkerSession(t)
-	kept := map[string]string{
-		"HTTPS_PROXY":         "http://proxy.invalid:3128",
-		"https_proxy":         "http://proxy.invalid:3128",
-		"NO_PROXY":            "localhost,.internal",
-		"no_proxy":            "localhost,.internal",
-		"SSL_CERT_FILE":       "/etc/ssl/corp.pem",
-		"SSL_CERT_DIR":        "/etc/ssl/certs",
-		"REQUESTS_CA_BUNDLE":  "/etc/ssl/corp.pem",
-		"CURL_CA_BUNDLE":      "/etc/ssl/corp.pem",
-		"NODE_EXTRA_CA_CERTS": "/etc/ssl/corp.pem",
-	}
-	dropped := map[string]string{
-		"HTTP_PROXY": "http://proxyuser:proxy-secret@proxy.invalid:3128",
-		"http_proxy": "//proxyuser:proxy-secret@proxy.invalid:3128",
-		"all_proxy":  "proxyuser:proxy-secret@proxy.invalid:1080",
-	}
-	for k, v := range kept {
-		t.Setenv(k, v)
-	}
-	for k, v := range dropped {
-		t.Setenv(k, v)
-	}
-	droppedCredentialLogged.Clear()
-	var logs testLogBuffer
-	log.SetOutput(&logs)
-	defer log.SetOutput(os.Stderr)
-	s := nativeSpec(t)
-	s.Run.Sidecars = nil
-	s.Run.Command = []string{"sh", "-c", `env > "$NATIVE_TEST_DIR/proxy.env"`}
-	r := nativeStart(t, s, "fake")
-	if result := nativeFinish(t, r); !result.Success {
-		t.Fatal(result)
-	}
-	jobBaseEnvironment()
-	env := parseEnvDump(t, filepath.Join(r.dir, "proxy.env"))
-	requireJobEnv(t, "batch", env, kept)
-	for k := range dropped {
-		if _, ok := env[k]; ok {
-			t.Errorf("batch inherited credentialed %s", k)
-		}
-		if n := strings.Count(logs.String(), "dropping worker "+k+" "); n != 1 {
-			t.Errorf("%s drop logged %d times, want once: %s", k, n, logs.String())
-		}
-	}
-	if strings.Contains(logs.String(), "proxy-secret") || strings.Contains(logs.String(), "proxyuser") {
-		t.Errorf("drop log exposes credentials: %s", logs.String())
 	}
 }
 

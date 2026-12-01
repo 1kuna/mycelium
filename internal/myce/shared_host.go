@@ -242,7 +242,7 @@ func sharedHostCommand(argv []string, p *SharedHostProfile) []string {
 	return append([]string{"/usr/bin/nice", "-n", "10", "/usr/sbin/taskpolicy", "-b"}, argv...)
 }
 
-var sharedHostSetBackgroundPriority = func(pid int) error {
+func sharedHostSetBackgroundPriority(pid int) error {
 	// Darwin sys/resource.h: PRIO_DARWIN_PROCESS, PRIO_DARWIN_BG.
 	return syscall.Setpriority(4, pid, 0x1000)
 }

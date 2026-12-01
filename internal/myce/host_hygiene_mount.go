@@ -14,7 +14,7 @@ import (
 
 // Idle mount health checks metadata only. Actual payload/cache I/O supplies
 // data-path failures and recovery evidence; metadata success cannot clear those.
-var workerHealthMountProbe = func(path string, progress func()) error {
+func workerHealthMountProbe(path string, progress func()) error {
 	probeguard.Check()
 	return statHealthMount(path, os.Stat, progress)
 }
@@ -22,7 +22,7 @@ var workerHealthMountProbe = func(path string, progress func()) error {
 // Reuse checkpoint admission's exclusive create/close/remove access check.
 // ReadDir(1) can enumerate a large SMB directory while opening its stream on
 // macOS; health sampling must not repeatedly scan active checkpoint entries.
-var workerHealthCheckpointProbe = func(path string, progress func()) error {
+func workerHealthCheckpointProbe(path string, progress func()) error {
 	probeguard.Check()
 	return workerCheckpointAvailable(path, progress)
 }

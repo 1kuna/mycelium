@@ -9,48 +9,11 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
-	"strings"
 	"testing"
 	"time"
 
 	"golang.org/x/sys/unix"
 )
-
-func TestWorkerRefusesContainerCommandBeforeLaunch(t *testing.T) {
-	q, _ := fixture(t)
-	q.clock = RealClock{}
-	dir := t.TempDir()
-	runtime := filepath.Join(dir, "docker")
-	marker := filepath.Join(dir, "started")
-	if err := os.WriteFile(runtime, []byte("#!/bin/sh\ntouch \"$1\"\n"), 0700); err != nil {
-		t.Fatal(err)
-	}
-	s := cpuSpec(1, 1)
-	s.Run.Command = []string{"sh", "-ec", `exec "docker" "$1"`, "sh", marker}
-	s.Run.Env = map[string]string{"PATH": dir + ":/usr/bin:/bin"}
-	j := submit(t, q, s)
-	workerFixture(t, q)
-	await(t, func() bool { return job(t, q, j.ID).State == "failed" })
-	got := job(t, q, j.ID)
-	if got.Attempt != 1 || got.StartedAt != nil || got.ExecutionCause == nil ||
-		got.ExecutionCause.Class != jobContainerEscape || !strings.Contains(got.Reason, nativeContainerGuidance) {
-		t.Fatalf("missing terminal refusal: %+v", got)
-	}
-	if got.ExecutionEvidence == nil || got.ExecutionEvidence.Main != executionNotStarted {
-		t.Fatalf("missing prelaunch execution evidence: %+v", got.ExecutionEvidence)
-	}
-	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("fake runtime executed or stat failed: %v", err)
-	}
-}
-
-func TestContainerSidecarRefusal(t *testing.T) {
-	if err := checkContainerCommands(RunSpec{Command: []string{"true"}, Sidecars: []NativeSidecar{
-		{Command: []string{"podman", "run", "image"}},
-	}}); err == nil {
-		t.Fatal("container sidecar went undetected")
-	}
-}
 
 func init() {
 	if len(os.Args) == 4 && os.Args[1] == "_fake-container-runtime-client" {

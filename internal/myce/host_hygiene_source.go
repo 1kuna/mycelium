@@ -18,7 +18,6 @@ import (
 )
 
 var workerHostHealthSource = localHostHealth
-var workerForeignConsumers = localForeignConsumers
 
 func localHostHealth(ctx context.Context) (HostHealthReading, error) {
 	probeguard.Check()

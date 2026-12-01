@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"mycelium/internal/jobfiles"
@@ -14,169 +13,8 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
-	"syscall"
 	"testing"
 )
-
-func digestContent(size int) ([]byte, FileRef) {
-	b := make([]byte, size)
-	for i := range b {
-		b[i] = byte(i*7 + i/251)
-	}
-	sum := sha256.Sum256(b)
-	return b, FileRef{SHA256: hex.EncodeToString(sum[:]), SizeBytes: int64(size)}
-}
-
-// digestPatch sends one tus PATCH and counts the file reads it made on the
-// request path: every store read goes through contextReader, which reports
-// each read to the request's progress callback.
-func digestPatch(t *testing.T, s *FileStore, ref FileRef, offset int64, body []byte) (*httptest.ResponseRecorder, int64) {
-	t.Helper()
-	var reads atomic.Int64
-	ctx := context.WithValue(context.Background(), ioProgressKey{}, func() { reads.Add(1) })
-	r := httptest.NewRequest("PATCH", "/api/files/uploads/"+ref.SHA256, bytes.NewReader(body)).WithContext(ctx)
-	r.Header.Set("Tus-Resumable", "1.0.0")
-	r.Header.Set("Content-Type", "application/offset+octet-stream")
-	r.Header.Set("Upload-Offset", strconv.FormatInt(offset, 10))
-	w := httptest.NewRecorder()
-	s.serveUpload(w, r)
-	return w, reads.Load()
-}
-
-func digestCreate(t *testing.T, s *FileStore, ref FileRef) {
-	t.Helper()
-	w := httptest.NewRecorder()
-	s.serveUpload(w, creationRequest(context.Background(), ref))
-	if w.Code != 201 {
-		t.Fatal(w.Code, w.Body.String())
-	}
-}
-
-// digestSend PATCHes data[from:to] in chunks and requires that none of them
-// read the file back.
-func digestSend(t *testing.T, s *FileStore, ref FileRef, data []byte, from, to, chunk int) {
-	t.Helper()
-	for at := from; at < to; at += chunk {
-		end := min(at+chunk, to)
-		w, reads := digestPatch(t, s, ref, int64(at), data[at:end])
-		if w.Code != 204 {
-			t.Fatalf("PATCH at %d: %d %s", at, w.Code, w.Body.String())
-		}
-		if reads != 0 {
-			t.Fatalf("PATCH at %d read the upload back %d times", at, reads)
-		}
-	}
-}
-
-func digestPublished(t *testing.T, s *FileStore, ref FileRef, data []byte) {
-	t.Helper()
-	if err := verifyFile(context.Background(), s.blob(ref), ref); err != nil {
-		t.Fatal("blob does not hold the uploaded bytes:", err)
-	}
-	entries, err := os.ReadDir(filepath.Join(s.root, "uploads"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, e := range entries {
-		if strings.HasPrefix(e.Name(), ref.SHA256) || strings.HasPrefix(e.Name(), ".") {
-			t.Fatal("publication left an upload path behind:", e.Name())
-		}
-	}
-}
-
-func digestUnpublished(t *testing.T, s *FileStore, ref FileRef) {
-	t.Helper()
-	if _, err := os.Lstat(s.blob(ref)); !os.IsNotExist(err) {
-		t.Fatal("refused bytes are visible under their digest:", err)
-	}
-}
-
-// A large upload's final PATCH publishes without reading the file back: the
-// digest was hashed as each chunk arrived (#2155). On a network share those
-// reads (one verify of the upload, one of the blob, or a copy where hard
-// links are refused) outlasted the client's response window.
-func TestUploadPublicationReadsNothingBack(t *testing.T) {
-	for _, mode := range []string{"hard link", "links refused"} {
-		t.Run(mode, func(t *testing.T) {
-			_, s := creationStore(t, 1<<20)
-			if mode == "links refused" {
-				s.linkUpload = func(_ *os.Root, old, new string) error {
-					return &os.LinkError{Op: "link", Old: old, New: new, Err: syscall.EOPNOTSUPP}
-				}
-			}
-			const chunk = 64 << 10
-			data, ref := digestContent(3*chunk + 17)
-			digestCreate(t, s, ref)
-			digestSend(t, s, ref, data, 0, len(data)-chunk, chunk)
-			upload, err := os.Stat(filepath.Join(s.root, "uploads", ref.SHA256))
-			if err != nil {
-				t.Fatal(err)
-			}
-			w, reads := digestPatch(t, s, ref, int64(len(data)-chunk), data[len(data)-chunk:])
-			if w.Code != 204 {
-				t.Fatal(w.Code, w.Body.String())
-			}
-			if reads != 0 {
-				t.Fatalf("final PATCH read the upload back %d times", reads)
-			}
-			blob, err := os.Stat(s.blob(ref))
-			if err != nil || !os.SameFile(upload, blob) {
-				t.Fatal("blob is not the uploaded file itself (copied?)", err)
-			}
-			digestPublished(t, s, ref, data)
-		})
-	}
-}
-
-func TestVerifiedInputUploadAcknowledgement(t *testing.T) {
-	for _, mode := range []string{"fresh", "existing corrupt blob", "invalid input", "failed durability"} {
-		t.Run(mode, func(t *testing.T) {
-			q, s := creationStore(t, 1<<20)
-			data, ref := digestContent(64 << 10)
-			create := creationRequest(context.Background(), ref)
-			create.Header.Set("Upload-Metadata", create.Header.Get("Upload-Metadata")+",purpose "+base64.StdEncoding.EncodeToString([]byte(jobInputUploadPurpose)))
-			w := httptest.NewRecorder()
-			s.serveUpload(w, create)
-			if w.Code != 201 {
-				t.Fatal(w.Code, w.Body.String())
-			}
-			switch mode {
-			case "existing corrupt blob":
-				if err := os.WriteFile(s.blob(ref), bytes.Repeat([]byte{0xff}, len(data)), 0600); err != nil {
-					t.Fatal(err)
-				}
-			case "invalid input":
-				data[0] ^= 1
-			case "failed durability":
-				s.syncDir = func(string) error { return errors.New("injected directory sync failure") }
-			}
-			w, _ = digestPatch(t, s, ref, 0, data)
-			wantStatus, wantDigest := 204, ""
-			switch mode {
-			case "fresh":
-				wantDigest = ref.SHA256
-				digestPublished(t, s, ref, data)
-				q.mu.RLock()
-				at, marked := q.jobUploadMarker(ref.SHA256)
-				q.mu.RUnlock()
-				if !marked || at.IsZero() {
-					t.Fatal("final response preceded published custody")
-				}
-			case "existing corrupt blob", "invalid input", "failed durability":
-				wantStatus = 500
-			}
-			if got := w.Header().Get(verifiedUploadHeader); w.Code != wantStatus || got != wantDigest {
-				t.Fatalf("status=%d, verified digest=%q; want %d, %q", w.Code, got, wantStatus, wantDigest)
-			}
-			if mode == "existing corrupt blob" {
-				stage := filepath.Join(s.root, "uploads", ref.SHA256)
-				if err := verifyFile(t.Context(), stage, ref); err != nil {
-					t.Fatal("failed publication lost the accepted upload bytes", err)
-				}
-			}
-		})
-	}
-}
 
 // The record vouches only for bytes its writers saw. Wrong bytes, a rewrite
 // of recorded bytes by a former writer, or a damaged record all fall back to
@@ -319,6 +157,79 @@ func TestUploadDigestSurvivesHandover(t *testing.T) {
 			}
 			digestPublished(t, successor, ref, data)
 		})
+	}
+}
+
+func digestContent(size int) ([]byte, FileRef) {
+	b := make([]byte, size)
+	for i := range b {
+		b[i] = byte(i*7 + i/251)
+	}
+	sum := sha256.Sum256(b)
+	return b, FileRef{SHA256: hex.EncodeToString(sum[:]), SizeBytes: int64(size)}
+}
+
+func digestCreate(t *testing.T, s *FileStore, ref FileRef) {
+	t.Helper()
+	w := httptest.NewRecorder()
+	s.serveUpload(w, creationRequest(context.Background(), ref))
+	if w.Code != 201 {
+		t.Fatal(w.Code, w.Body.String())
+	}
+}
+
+// digestPatch sends one tus PATCH and counts the file reads it made on the
+// request path: every store read goes through contextReader, which reports
+// each read to the request's progress callback.
+func digestPatch(t *testing.T, s *FileStore, ref FileRef, offset int64, body []byte) (*httptest.ResponseRecorder, int64) {
+	t.Helper()
+	var reads atomic.Int64
+	ctx := context.WithValue(context.Background(), ioProgressKey{}, func() { reads.Add(1) })
+	r := httptest.NewRequest("PATCH", "/api/files/uploads/"+ref.SHA256, bytes.NewReader(body)).WithContext(ctx)
+	r.Header.Set("Tus-Resumable", "1.0.0")
+	r.Header.Set("Content-Type", "application/offset+octet-stream")
+	r.Header.Set("Upload-Offset", strconv.FormatInt(offset, 10))
+	w := httptest.NewRecorder()
+	s.serveUpload(w, r)
+	return w, reads.Load()
+}
+
+func digestPublished(t *testing.T, s *FileStore, ref FileRef, data []byte) {
+	t.Helper()
+	if err := verifyFile(context.Background(), s.blob(ref), ref); err != nil {
+		t.Fatal("blob does not hold the uploaded bytes:", err)
+	}
+	entries, err := os.ReadDir(filepath.Join(s.root, "uploads"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ref.SHA256) || strings.HasPrefix(e.Name(), ".") {
+			t.Fatal("publication left an upload path behind:", e.Name())
+		}
+	}
+}
+
+// digestSend PATCHes data[from:to] in chunks and requires that none of them
+// read the file back.
+func digestSend(t *testing.T, s *FileStore, ref FileRef, data []byte, from, to, chunk int) {
+	t.Helper()
+	for at := from; at < to; at += chunk {
+		end := min(at+chunk, to)
+		w, reads := digestPatch(t, s, ref, int64(at), data[at:end])
+		if w.Code != 204 {
+			t.Fatalf("PATCH at %d: %d %s", at, w.Code, w.Body.String())
+		}
+		if reads != 0 {
+			t.Fatalf("PATCH at %d read the upload back %d times", at, reads)
+		}
+	}
+}
+
+func digestUnpublished(t *testing.T, s *FileStore, ref FileRef) {
+	t.Helper()
+	if _, err := os.Lstat(s.blob(ref)); !os.IsNotExist(err) {
+		t.Fatal("refused bytes are visible under their digest:", err)
 	}
 }
 

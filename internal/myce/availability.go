@@ -10,8 +10,6 @@ import (
 	"time"
 )
 
-// Legacy observation protocol: retained only for workers without timing evidence.
-const signalRefresh = 5 * time.Second
 const signalMaxAge = 15 * time.Second
 
 // OwnerSignals contains only aggregate OS state, never input or screen contents.

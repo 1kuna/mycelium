@@ -1,10 +1,7 @@
 package myce
 
 import (
-	"fmt"
-	"maps"
 	"slices"
-	"strings"
 	"sync"
 	"time"
 )
@@ -342,18 +339,6 @@ func (s *shadowQueueMonitor) week(at time.Time) *MemoryShadowWeek {
 		}
 	}
 	return out
-}
-
-func (w MemoryShadowWeek) line() string {
-	repeats := []string{}
-	for _, key := range slices.Sorted(maps.Keys(w.Repeat)) {
-		repeats = append(repeats, fmt.Sprintf("%s %d", key, w.Repeat[key]))
-	}
-	if len(repeats) == 0 {
-		repeats = append(repeats, "0")
-	}
-	return fmt.Sprintf("memory v2 shadow (last week, observed since %s): R4 over-E %d, victim %d (%.2f attempt-hours); current memory_pressure %d (%.2f attempt-hours); repeat %s; raises %d (%.3f GiB-hours), owners' holds %d (%.3f GiB-hours); victims after lending %d",
-		w.Since.Format(time.RFC3339), w.OverE, w.Victim, w.AttemptHours, w.CurrentStops, w.CurrentAttemptHours, strings.Join(repeats, ", "), w.Raises, w.RaiseGiBHours, w.OwnersHolds, w.OwnersGiBHours, w.LendingVictims)
 }
 
 func (q *Queue) observeCurrentMemoryStops(week *MemoryShadowWeek) {

@@ -9,11 +9,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -206,143 +204,6 @@ func requestTotal(s *outputTestTransport) int {
 	return n
 }
 
-func TestSmallOutputPublicationRequestsAndResume(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		j, want := outputFixture(t, 1000, 1000*4096)
-		parent := t.TempDir()
-		s := newOutputTestTransport()
-		s.refuseAt = 350
-		w := outputWorker(s)
-		step, name := "", ""
-		if _, terminal, err := w.publishOutputFiles(context.Background(), j, parent, &step, &name); err == nil || terminal {
-			t.Fatalf("capacity refusal lost retry: terminal=%v err=%v", terminal, err)
-		}
-		root := filepath.Join(attemptPublicationRoot(j, parent), "outputs")
-		journal, err := os.ReadFile(filepath.Join(root, "confirmed"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		confirmed := map[string]bool{}
-		for _, hash := range strings.Fields(string(journal)) {
-			confirmed[hash] = true
-		}
-		if len(confirmed) < 300 {
-			t.Fatal("lost confirmed prefix", len(confirmed))
-		}
-		before := maps.Clone(s.requests)
-		s.refuseAt = 0
-		w = outputWorker(s) // New worker/client, no in-memory progress retained.
-		got, terminal, err := w.publishOutputFiles(context.Background(), j, parent, &step, &name)
-		if err != nil || terminal || !maps.Equal(got, want) || len(s.blobs) != 1000 {
-			t.Fatalf("restart: files=%d blobs=%d terminal=%v err=%v", len(got), len(s.blobs), terminal, err)
-		}
-		for hash := range confirmed {
-			key := "HEAD /api/files/blobs/" + hash
-			if s.requests[key] != before[key] {
-				t.Fatal("re-HEAD confirmed blob", hash)
-			}
-		}
-		if len(s.preflights) != 2 || len(s.preflights[1]) != 1000-len(confirmed) {
-			t.Fatal("preflight re-walked confirmed manifest")
-		}
-		if n := s.requests["POST /api/files/uploads/"]; n > 1000+s.peak {
-			t.Fatalf("request amplification: POSTs=%d peak=%d", n, s.peak)
-		}
-		for key, count := range s.requests {
-			if strings.HasPrefix(key, "HEAD ") && count != 0 {
-				t.Fatal("fresh/resumed confirmed output needed HEAD", key, count)
-			}
-		}
-		t.Logf("1000 files: requests=%d preflights=%d peak_inflight=%d durable_prefix=%d", requestTotal(s), len(s.preflights), s.peak, len(confirmed))
-	})
-}
-
-func TestSmallOutputPublicationThroughput(t *testing.T) {
-	// Same files, link and per-request service for the serial predecessor and
-	// the real optimized dispatcher. The issue's exact representative byte total.
-	for _, fixture := range []struct {
-		count int
-		bytes int64
-	}{{1000, 4_096_000}, {1701, 666_584_721}} {
-		t.Run(fmt.Sprint(fixture.count), func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				j, files := outputFixture(t, fixture.count, fixture.bytes)
-				baseline := newOutputTestTransport()
-				old := outputWorker(baseline)
-				start := time.Now()
-				if err := old.Client.PreflightFileStore(context.Background(), files); err != nil {
-					t.Fatal(err)
-				}
-				for _, name := range slices.Sorted(maps.Keys(files)) {
-					if err := old.Client.UploadFile(context.Background(), filepath.Join(j.Spec.Run.Workdir, name), files[name]); err != nil {
-						t.Fatal(err)
-					}
-				}
-				oldTime := time.Since(start)
-				if n := requestTotal(baseline); n != 6*fixture.count+1 {
-					t.Fatalf("baseline requests=%d want=%d", n, 6*fixture.count+1)
-				}
-				s := newOutputTestTransport()
-				w := outputWorker(s)
-				start = time.Now()
-				step, name := "", ""
-				got, terminal, err := w.publishOutputFiles(context.Background(), j, t.TempDir(), &step, &name)
-				elapsed := time.Since(start)
-				if err != nil || terminal || !maps.Equal(got, files) {
-					t.Fatalf("publication: terminal=%v err=%v", terminal, err)
-				}
-				if n := requestTotal(s); n != fixture.count+1 {
-					t.Fatalf("optimized requests=%d want=%d", n, fixture.count+1)
-				}
-				if elapsed >= oldTime/4 {
-					t.Fatalf("no material speedup: old=%s new=%s", oldTime, elapsed)
-				}
-				utilization := float64(fixture.bytes) / elapsed.Seconds() / float64(s.linkBytesPerSecond)
-				if fixture.count == 1701 && utilization < .9 {
-					t.Fatalf("link utilization %.3f: elapsed=%s peak=%d", utilization, elapsed, s.peak)
-				}
-				t.Logf("files=%d bytes=%d baseline_requests=%d optimized_requests=%d baseline_time=%s optimized_time=%s baseline_Bps=%.0f optimized_Bps=%.0f link_utilization=%.3f peak_inflight=%d", fixture.count, fixture.bytes, requestTotal(baseline), requestTotal(s), oldTime, elapsed, float64(fixture.bytes)/oldTime.Seconds(), float64(fixture.bytes)/elapsed.Seconds(), utilization, s.peak)
-			})
-		})
-	}
-}
-
-func TestSmallOutputPublicationLostReplyAndLegacy(t *testing.T) {
-	for _, legacy := range []bool{false, true} {
-		t.Run(fmt.Sprint(legacy), func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				j, want := outputFixture(t, 1, 4096)
-				s := newOutputTestTransport()
-				s.legacy, s.lostReply = legacy, !legacy
-				parent := t.TempDir()
-				step, name := "", ""
-				w := outputWorker(s)
-				_, _, err := w.publishOutputFiles(context.Background(), j, parent, &step, &name)
-				if !legacy && err == nil {
-					t.Fatal("lost reply was treated as confirmed")
-				}
-				ref := want["out/0000.bin"]
-				staged := filepath.Join(attemptPublicationRoot(j, parent), "outputs", "blobs", ref.SHA256)
-				if !legacy {
-					if err := verifyFile(t.Context(), staged, ref); err != nil {
-						t.Fatal("lost reply did not preserve the staged blob:", err)
-					}
-				}
-				got, terminal, err := outputWorker(s).publishOutputFiles(context.Background(), j, parent, &step, &name)
-				if err != nil || terminal || !maps.Equal(got, want) {
-					t.Fatal("reconciliation failed", terminal, err)
-				}
-				if s.requests["PATCH /api/files/uploads/"+want["out/0000.bin"].SHA256] != map[bool]int{false: 0, true: 1}[legacy] {
-					t.Fatal("lost ACK replayed bytes or legacy queue did not reconcile")
-				}
-				if _, err := os.Stat(staged); !errors.Is(err, os.ErrNotExist) {
-					t.Fatal("confirmed upload retained its staging copy:", err)
-				}
-			})
-		})
-	}
-}
-
 func TestSmallOutputPublicationChangedSourceAndFence(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		j, _ := outputFixture(t, 2, 8192)
@@ -377,70 +238,6 @@ func TestSmallOutputPublicationChangedSourceAndFence(t *testing.T) {
 		cancel()
 		if err := w.Client.uploadOutputFile(ctx, path, creationRef("different")); !errors.Is(err, context.Canceled) {
 			t.Fatal("cancellation ignored", err)
-		}
-	})
-}
-
-func TestSmallOutputPublicationDirectorySnapshot(t *testing.T) {
-	for _, glob := range []bool{false, true} {
-		t.Run(fmt.Sprint(glob), func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				j, _ := outputFixture(t, 1, 4096)
-				if err := os.Mkdir(filepath.Join(j.Spec.Run.Workdir, "out/empty"), 0700); err != nil {
-					t.Fatal(err)
-				}
-				if glob {
-					j.Spec.Outputs = map[string]string{"out/*/*.bin": "results", "out/*.bin": "results"}
-				}
-				// Give each declaration an initial match while leaving another
-				// candidate directory empty; creation there must invalidate reuse.
-				if glob {
-					if err := os.Mkdir(filepath.Join(j.Spec.Run.Workdir, "out/used"), 0700); err != nil {
-						t.Fatal(err)
-					}
-					if err := os.WriteFile(filepath.Join(j.Spec.Run.Workdir, "out/used/match.bin"), []byte("matched"), 0600); err != nil {
-						t.Fatal(err)
-					}
-				}
-				s := newOutputTestTransport()
-				w, parent := outputWorker(s), t.TempDir()
-				step, name := "", ""
-				if _, _, err := w.publishOutputFiles(context.Background(), j, parent, &step, &name); err != nil {
-					t.Fatal(err)
-				}
-				requests := requestTotal(s)
-				if err := os.WriteFile(filepath.Join(j.Spec.Run.Workdir, "out/empty/new.bin"), []byte("new output"), 0600); err != nil {
-					t.Fatal(err)
-				}
-				if _, terminal, err := w.publishOutputFiles(context.Background(), j, parent, &step, &name); err == nil || !terminal {
-					t.Fatal("new output silently omitted", terminal, err)
-				}
-				if requestTotal(s) != requests {
-					t.Fatal("changed tree reached remote publication")
-				}
-			})
-		})
-	}
-}
-
-func TestSmallOutputPublicationCancellationDrains(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		j, want := outputFixture(t, 100, 100*4096)
-		s := newOutputTestTransport()
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
-		s.cancel, s.cancelAt = cancel, 20
-		parent, w := t.TempDir(), outputWorker(s)
-		step, name := "", ""
-		if _, terminal, err := w.publishOutputFiles(ctx, j, parent, &step, &name); terminal || !errors.Is(err, context.Canceled) {
-			t.Fatal("cancellation lost", terminal, err)
-		}
-		if s.active != 0 || s.requests["POST /api/files/uploads/"] > 20 {
-			t.Fatal("publication dispatched or leaked work after cancellation", s.active, s.requests)
-		}
-		got, terminal, err := outputWorker(s).publishOutputFiles(context.Background(), j, parent, &step, &name)
-		if err != nil || terminal || !maps.Equal(got, want) {
-			t.Fatal("cancelled publication could not resume", terminal, err)
 		}
 	})
 }

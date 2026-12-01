@@ -104,7 +104,6 @@ type workerStore struct {
 	deviceHealth          checkpointIO[map[string]deviceHealthObservation]
 	stateName             string
 	environmentLogs       checkpointIO[bool]
-	inventory             checkpointIO[[]MachineDevice]
 	fileError             string
 	fileProgress          checkpointIO[int64]
 	fileFinish            checkpointIO[Result]
