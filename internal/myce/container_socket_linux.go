@@ -1,15 +1,57 @@
 package myce
 
 import (
+	"context"
 	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
+	"sync"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
+
+type nativeContainerSocketIsolation struct {
+	paths []string
+	bwrap string
+}
+
+func hostNativeContainerSocketIsolation() (nativeContainerSocketIsolation, error) {
+	paths, err := hostContainerSocketPaths()
+	isolation := nativeContainerSocketIsolation{paths: paths}
+	if len(paths) > 0 {
+		isolation.bwrap = nativeContainerNamespaceLauncher()
+	}
+	return isolation, err
+}
+
+func (s nativeContainerSocketIsolation) reportCapability(caps []string) []string {
+	if len(s.paths) > 0 && s.bwrap == "" {
+		return append(caps, containerSocketIsolationUnavailable)
+	}
+	return caps
+}
+
+// Probe from the worker service, whose policy may differ from a login shell.
+// Plain jobs keep host networking and need only this namespace configuration.
+var nativeContainerNamespaceLauncher = sync.OnceValue(func() string {
+	bwrap, err := exec.LookPath("bwrap")
+	if err != nil || !probeNativeContainerNamespace(bwrap) {
+		return ""
+	}
+	return bwrap
+})
+
+func probeNativeContainerNamespace(bwrap string) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bwrap, append(nativeContainerNamespaceBase(), "--", "/bin/true")...)
+	cmd.Env = environmentList(jobBaseEnvironment())
+	return cmd.Run() == nil
+}
 
 func hostContainerSocketPaths() ([]string, error) {
 	userRun := filepath.Join("/run/user", strconv.Itoa(os.Geteuid()))
@@ -110,14 +152,10 @@ func appendContainerSocketMounts(options *[]string, dir string, paths []string) 
 	return nil
 }
 
-func nativeContainerSocketPayload(args, paths []string, work string) ([]string, error) {
-	bwrap, err := exec.LookPath("bwrap")
+func (s nativeContainerSocketIsolation) wrapPayload(args []string, work string) ([]string, error) {
+	options, err := nativeContainerNamespaceOptions(s.paths)
 	if err != nil {
 		return nil, err
 	}
-	options, err := nativeContainerNamespaceOptions(paths)
-	if err != nil {
-		return nil, err
-	}
-	return nativeNamespaceMonitorFileArgs(bwrap, options, args, work)
+	return nativeNamespaceMonitorFileArgs(s.bwrap, options, args, work)
 }

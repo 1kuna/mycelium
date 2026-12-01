@@ -44,11 +44,15 @@ jobs; pass any access a job needs as a declared input.
 Linux workers refuse direct container-runtime commands, including simple
 inline shell invocations, with `job_container_escape`. Plain jobs can use
 Unix sockets in their workspace. When the worker can access a standard local
-container-runtime socket, it hides that endpoint in the job's mount namespace.
-This requires bubblewrap with user, PID and mount namespace permissions. If
-setup fails, the job does not start. On a host that restricts unprivileged
-user namespaces, an administrator can [allow them for the launcher](#optional-administrator-action-per-host-apparmor-user-namespaces)
-or remove the worker account's access to the runtime socket.
+container-runtime socket, it uses bubblewrap to hide that endpoint in the job's
+mount namespace. If the worker's namespace probe fails, plain jobs run with
+their usual credential protection and Unix socket access. The `findings`
+field in `myce host status HOST` reports that the runtime socket is reachable
+from jobs. An administrator can [grant user namespace access to bubblewrap
+through AppArmor](#optional-administrator-action-per-host-apparmor-user-namespaces)
+or remove the worker account's access to the runtime socket. The worker caches
+the namespace probe for its service lifetime, so restart it after a launcher
+or namespace policy change.
 
 ### Platform details
 

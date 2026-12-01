@@ -34,18 +34,23 @@ func (w Worker) withholdNativeCredentials(cmd *exec.Cmd, spool, work string, env
 	if err := nativeWrapPayloadCheck(cmd); err != nil {
 		return err
 	}
-	runtimeSockets, err := hostContainerSocketPaths()
+	isolation, err := hostNativeContainerSocketIsolation()
 	if err != nil {
 		return nativeIsolationRefusal("native_isolation_container_sockets", err)
 	}
-	p := nativeLinuxPolicy{Plain: true, Namespace: len(runtimeSockets) > 0}
+	return w.protectPlainNativePayload(cmd, spool, work, env, isolation)
+}
+
+func (w Worker) protectPlainNativePayload(cmd *exec.Cmd, spool, work string, env map[string]string, isolation nativeContainerSocketIsolation) error {
+	p := nativeLinuxPolicy{Plain: true, Namespace: isolation.bwrap != ""}
+	var err error
 	if nativeCredentialSupport() {
 		p.Deny, p.Read, err = w.nativeCredentialPaths(spool, []string{work, env["MYCE_CHECKPOINT_DIR"], env["MYCE_USAGE_FILE"]})
 		if err != nil {
 			return err
 		}
 	}
-	if len(p.Deny) == 0 && len(runtimeSockets) == 0 {
+	if len(p.Deny) == 0 && !p.Namespace {
 		return nil
 	}
 	p.Env = cmd.Env
@@ -57,7 +62,7 @@ func (w Worker) withholdNativeCredentials(cmd *exec.Cmd, spool, work string, env
 		return err
 	}
 	if p.Namespace {
-		args, err = nativeContainerSocketPayload(args, runtimeSockets, work)
+		args, err = isolation.wrapPayload(args, work)
 		if err != nil {
 			return nativeIsolationRefusal("native_isolation_container_sockets", err)
 		}
