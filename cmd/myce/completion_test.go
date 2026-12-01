@@ -11,7 +11,6 @@ import (
 	"testing"
 	"time"
 
-	"mycelium/internal/cli"
 	"mycelium/internal/myce"
 )
 
@@ -44,12 +43,12 @@ func TestCompletionResultCollectionAfterVerifiedDownload(t *testing.T) {
 	defer cancel()
 	c := d.Client()
 	s := myce.Spec{Name: "result", Project: "fixture", SubmissionKey: "result", Run: myce.RunSpec{Command: []string{"sh", "-c", "mkdir second && printf accepted > answer && printf verified > second/detail"}}, Needs: myce.ResourceNeeds{CPUCores: 1, MemoryGB: 1, Platform: myce.Platform{Required: []string{"cpu"}}}}
-	manifest, cleanup, err := cli.AttachRunOutputs(&s, []string{"answer", "second/detail"})
+	manifest, cleanup, err := myce.AttachRunOutputs(&s, []string{"answer", "second/detail"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer cleanup()
-	if err := c.UploadJobInput(myce.WithFileStoreSubmission(ctx, s), manifest, s.Files[cli.RunOutputManifest]); err != nil {
+	if err := c.UploadJobInput(myce.WithFileStoreSubmission(ctx, s), manifest, s.Files[myce.RunOutputManifest]); err != nil {
 		t.Fatal(err)
 	}
 	j, err := c.Submit(ctx, s)

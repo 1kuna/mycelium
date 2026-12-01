@@ -342,6 +342,10 @@ def select(base):
             packages.setdefault(pathlib.Path('cmd/myce'), set()).update((
                 'TestInvitePrintsCommandWithoutCredential', 'TestInviteLANPublisherTrust'))
             continue
+        if name == 'internal/myce/client_run_outputs.go':
+            packages.setdefault(pathlib.Path('cmd/myce'), set()).update((
+                'TestCompletionTimedOutWaitKeepsWake', 'TestRunDevEndToEnd'))
+            continue
         if name == 'internal/myce/client_host_maintenance.go':
             packages.setdefault(pathlib.Path('cmd/myce'), set()).update((
                 'TestHostMaintenanceCLIAndWaitCustody', 'TestHostMaintenanceBudgetDryRun', 'TestHostMaintenanceInstalledAuthority'))

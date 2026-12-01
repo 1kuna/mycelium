@@ -148,7 +148,10 @@ func (a CLI) run(ctx context.Context, args []string) (resultErr error) {
 	var manifest string
 	if len(outputs) > 0 {
 		var cleanup func()
-		if manifest, cleanup, err = AttachRunOutputs(&s, outputs); err != nil {
+		if manifest, cleanup, err = myce.AttachRunOutputs(&s, outputs); err != nil {
+			if errors.Is(err, myce.ErrRunOutputPath) {
+				return &ExitError{64, err}
+			}
 			return err
 		}
 		defer cleanup()
@@ -173,7 +176,7 @@ func (a CLI) run(ctx context.Context, args []string) (resultErr error) {
 	defer client.close()
 	defer func() { resultErr = RedactRunError(resultErr, client.Token) }()
 	if manifest != "" {
-		if err = client.UploadJobInput(myce.WithFileStoreSubmission(ctx, s), manifest, s.Files[RunOutputManifest]); err != nil {
+		if err = client.UploadJobInput(myce.WithFileStoreSubmission(ctx, s), manifest, s.Files[myce.RunOutputManifest]); err != nil {
 			if ctx.Err() != nil {
 				return errors.New("run interrupted before submission; nothing submitted")
 			}
