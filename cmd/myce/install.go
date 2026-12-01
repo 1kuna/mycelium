@@ -12,6 +12,7 @@ import (
 	"syscall"
 
 	"mycelium/internal/myce"
+	"mycelium/internal/skillbundle"
 )
 
 func setupCommand(args []string) error {
@@ -25,8 +26,8 @@ func setupCommand(args []string) error {
 	if len(args) > 0 && (args[0] == "install" || args[0] == "host") && !hasEnrollmentFlag(args[1:], "--dry-run") {
 		// An installed CLI carries this release's agent skill into each agent
 		// home on the machine; skill trouble never fails the installation.
-		if dirs := defaultSkillDirs(home, os.Getenv("CODEX_HOME")); len(dirs) > 0 {
-			if err := localSkillInstaller(os.Stdout).install(dirs, false, false); err != nil {
+		if dirs := skillbundle.Dirs(home, os.Getenv("CODEX_HOME")); len(dirs) > 0 {
+			if err := skillbundle.New(myce.BuildVersion, os.Stdout).Install(dirs, false, false); err != nil {
 				fmt.Fprintln(os.Stderr, err)
 			}
 		}

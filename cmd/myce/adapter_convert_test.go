@@ -122,9 +122,16 @@ func TestAdapterConvertNativeStarterAndDogfood(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var original myce.Extension
-	raw, err := readConversionYAML("examples/extensions/http-stage/extension.yaml", &original)
+	originalYAML, err := os.ReadFile("examples/extensions/http-stage/extension.yaml")
 	if err != nil {
+		t.Fatal(err)
+	}
+	var original myce.Extension
+	if err := yaml.Unmarshal(originalYAML, &original); err != nil {
+		t.Fatal(err)
+	}
+	var raw map[string]any
+	if err := yaml.Unmarshal(originalYAML, &raw); err != nil {
 		t.Fatal(err)
 	}
 	want := original.Variants[0]

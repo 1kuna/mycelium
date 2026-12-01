@@ -325,6 +325,8 @@ def select(base):
                 'TestProfileFileCapacityRefusal', 'TestProfileQueueFailurePersistsIntent',
                 'TestProfileDevReceiptRecoveryAndWait', 'TestScenarioWorker'))
             continue
+        if path.parent == pathlib.Path('internal/skillbundle'):
+            packages.setdefault(pathlib.Path('cmd/myce'), set()).add('TestSkillVersionAndReleaseCommandsDoNotRefresh')
         if name == 'internal/myce/file_import_client.go':
             packages.setdefault(pathlib.Path('cmd/myce'), set()).add('TestProfileImportInterruptedAndRecovered')
             continue
@@ -332,6 +334,10 @@ def select(base):
             packages.setdefault(pathlib.Path('cmd/myce'), set()).update((
                 'TestOneCommandEnrollmentEndToEnd', 'TestEnrollmentDrainHasSeparateInstallBudget',
                 'TestInstalledServiceArgv'))
+            continue
+        if name == 'internal/authoring/conversion.go':
+            packages.setdefault(pathlib.Path('cmd/myce'), set()).update((
+                'TestAdapterConvertNativeStarterAndDogfood', 'TestAdapterConvertQueueReadableInlineLock'))
             continue
         if path.parent == pathlib.Path('internal/authoring'):
             packages.setdefault(pathlib.Path('internal/authoring'), set()).add('TestAdapterQuality')
