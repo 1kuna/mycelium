@@ -47,72 +47,37 @@ func (m *migrationManager) command(ctx context.Context, name string, args ...str
 	}
 }
 
-func TestInstallWorkerUnitLegacyCatalogPlan(t *testing.T) {
-	t.Run("darwin-without-systemd-properties", func(t *testing.T) {
-		c := ServiceConfig{Role: "worker", Detection: Detection{OS: "darwin"}, Service: filepath.Join(t.TempDir(), "worker.plist")}
-		const plist = "synthetic existing launchd definition"
-		if err := os.WriteFile(c.Service, []byte(plist), 0600); err != nil {
-			t.Fatal(err)
-		}
-		plan, err := InstallUnitPlan(t.Context(), c, func(context.Context, string, ...string) ([]byte, error) {
-			t.Fatal("Darwin plan queried Linux service-manager properties")
-			return nil, nil
-		})
-		if err != nil || plan != "" {
-			t.Fatalf("Darwin plan required Linux properties: %q %v", plan, err)
-		}
-		if got, err := os.ReadFile(c.Service); err != nil || string(got) != plist {
-			t.Fatal("Darwin plan changed the launchd definition", err)
-		}
-	})
+func TestInstallRefusesForeignWorkerUnitIdentity(t *testing.T) {
 	c, source := preserveWorkerFixture(t)
 	if err := Install(t.Context(), c, source, "synthetic", fakeInstallManager(c)); err != nil {
 		t.Fatal(err)
 	}
-	m := migrationFixture(t)
-	m.c = c
-	m.properties = "KillMode=process\nDelegateControllers=cpu memory\nRestartUSec=3000000us\n"
-	legacy := strings.ReplaceAll(strings.ReplaceAll(c.ServiceText(), "Slice="+c.workerSlice(), "Slice=app.slice"), "OOMScoreAdjust=0", "OOMScoreAdjust=200")
-	legacy = strings.ReplaceAll(legacy, "KillMode=mixed", "KillMode=control-group")
-	if err := os.WriteFile(c.Service, []byte(legacy), 0600); err != nil {
-		t.Fatal(err)
-	}
 	beforeConfig, _ := os.ReadFile(c.Config)
-	c.ModelCatalog = filepath.Join(c.NAS, "replacement-catalog.yaml")
-	for _, staged := range []bool{false, true} {
-		if staged {
-			if _, err := StageWorkerUnitMigration(t.Context(), c, m.command); err != nil {
-				t.Fatal(err)
+	beforeUnit, _ := os.ReadFile(c.Service)
+	good := string(installUnitObservation(c))
+	for name, observed := range map[string]string{
+		"shadowed fragment": strings.Replace(good, "FragmentPath="+c.Service, "FragmentPath=/etc/systemd/user/"+filepath.Base(c.Service), 1),
+		"legacy slice":      strings.Replace(good, "Slice="+c.workerSlice(), "Slice=app.slice", 1),
+		"legacy oom score":  strings.Replace(good, "OOMScoreAdjust=0", "OOMScoreAdjust=200", 1),
+		"legacy cgroup":     strings.Replace(good, "ControlGroup=/user.slice/"+c.workerSlice(), "ControlGroup=/user.slice/app.slice", 1),
+		"incomplete":        "FragmentPath=" + c.Service + "\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			err := Install(t.Context(), c, source, "", func(_ context.Context, name string, args ...string) ([]byte, error) {
+				if name == "systemctl" && len(args) == 3 && args[1] == "show" {
+					return []byte(observed), nil
+				}
+				return nil, nil
+			})
+			if err == nil || !strings.Contains(err.Error(), "worker_unit_") {
+				t.Fatal("foreign unit identity accepted", err)
 			}
-		}
-		plan, err := InstallUnitPlan(t.Context(), c, m.command)
-		if !errors.Is(err, ErrWorkerUnitMigrationRequired) || !strings.Contains(err.Error(), "myce migrate worker-unit") || !strings.Contains(err.Error(), "normal myce fleet upgrade") {
-			t.Fatal(plan, err)
-		}
-		if !staged && (!strings.Contains(plan, `Slice: "app.slice" -> "myce.slice"`) || !strings.Contains(plan, `OOMScoreAdjust: "200" -> "0"`)) {
-			t.Fatal(plan)
-		}
-		if !strings.Contains(plan, `KillMode: "process" -> "mixed"`) || !strings.Contains(plan, "Active ControlGroup") {
-			t.Fatal(plan)
-		}
-		if strings.Contains(plan, "[Service] Delegate:") || strings.Contains(plan, "[Service] RestartSec:") {
-			t.Fatal("equivalent effective settings reported as changes", plan)
-		}
-		if err := Install(t.Context(), c, source, "", m.command); !errors.Is(err, ErrWorkerUnitMigrationRequired) {
-			t.Fatal(err)
-		}
-		if got, _ := os.ReadFile(c.Config); string(got) != string(beforeConfig) {
-			t.Fatal("refusal changed config")
-		}
-		if got, _ := os.ReadFile(c.Service); string(got) != legacy {
-			t.Fatal("refusal changed unit")
-		}
-		if m.group != "/user.slice/app.slice/myce-worker.service" {
-			t.Fatal("moved active worker")
-		}
-	}
-	m.group = "/user.slice/myce.slice/myce-worker.service"
-	if _, err := InstallUnitPlan(t.Context(), c, m.command); err != nil {
-		t.Fatal("activated migration remains refused", err)
+			if got, _ := os.ReadFile(c.Config); string(got) != string(beforeConfig) {
+				t.Fatal("refusal changed config")
+			}
+			if got, _ := os.ReadFile(c.Service); string(got) != string(beforeUnit) {
+				t.Fatal("refusal changed unit")
+			}
+		})
 	}
 }

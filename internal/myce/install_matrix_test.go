@@ -71,7 +71,7 @@ func (m *installMatrixManager) run(ctx context.Context, name string, args ...str
 				result = installTestExit(3)
 			}
 		case "daemon-reload":
-			for _, path := range installUnitPaths(m.c) {
+			for _, path := range fixtureUnitPaths(m.c) {
 				unit := filepath.Base(path)
 				m.cached[unit] = m.read(path)
 				state := m.states[unit]
@@ -203,7 +203,7 @@ func newInstallMatrixFixture(t *testing.T, platform, role string, prior int) ins
 		t.Fatal(err)
 	}
 	m := &installMatrixManager{t: t, c: c, states: map[string]installUnitState{}, cached: map[string][]byte{}}
-	paths := append([]string{c.Binary, c.Config, c.Credentials}, installUnitPaths(c)...)
+	paths := append([]string{c.Binary, c.Config, c.Credentials}, fixtureUnitPaths(c)...)
 	if platform == "linux" && role == "worker" {
 		paths = append(paths, c.GPUEnvironmentFile())
 	}
@@ -245,7 +245,7 @@ func newInstallMatrixFixture(t *testing.T, platform, role string, prior int) ins
 		f.c = c
 		m.c = c
 	}
-	for i, path := range installUnitPaths(c) {
+	for i, path := range fixtureUnitPaths(c) {
 		unit := filepath.Base(path)
 		s := installUnitState{}
 		if platform == "linux" {
@@ -370,4 +370,15 @@ func TestInstallSnapshotUnknownRecoveryStaysStopped(t *testing.T) {
 			}
 		})
 	}
+}
+
+// fixtureUnitPaths names every unit the fake manager may cache, present or not.
+func fixtureUnitPaths(c ServiceConfig) []string {
+	paths := []string{c.Service}
+	if c.Detection.OS == "linux" && c.Role == "worker" {
+		for _, name := range legacyHostUnits {
+			paths = append(paths, filepath.Join(filepath.Dir(c.Service), name))
+		}
+	}
+	return paths
 }

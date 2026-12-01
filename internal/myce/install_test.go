@@ -75,9 +75,9 @@ func TestInstallAndUninstallTempOnly(t *testing.T) {
 	if e = Install(context.Background(), c, executable, "private-test-secret", runner); e != nil {
 		t.Fatal(e)
 	}
-	// Snapshot the current unit and both obsolete units, then verify effective
-	// drop-ins before publication and again after reloading the manager.
-	if len(commands) != 13 {
+	// Snapshot the unit, then verify effective drop-ins before publication and
+	// again after reloading the manager.
+	if len(commands) != 8 {
 		t.Fatal(commands)
 	}
 	if commands[1] != "systemctl --user is-active --quiet myce-worker.service" {
@@ -253,10 +253,11 @@ func TestDoctorNASMountFormats(t *testing.T) {
 		name, suffix string
 		ok           bool
 	}{
-		{"Linux NFS", " type nfs (rw)", true},
-		{"Linux SMB", " type cifs (rw)", true},
-		{"macOS SMB", " (smbfs, rw)", true},
-		{"local filesystem", " type ext4 (rw)", false},
+		{"linux", " nfs rw 0 0", true},
+		{"linux", " cifs rw 0 0", true},
+		{"darwin", " (smbfs, rw)", true},
+		{"linux", " ext4 rw 0 0", false},
+		{"linux", " autofs rw 0 0", false}, // An untriggered automount is not a mounted share.
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()
@@ -264,9 +265,9 @@ func TestDoctorNASMountFormats(t *testing.T) {
 			if err := os.Mkdir(path, 0700); err != nil {
 				t.Fatal(err)
 			}
-			p := LocalDoctorProbeWithMachine("", MachineProbe{Command: func(ctx context.Context, name string, args ...string) ([]byte, error) {
-				if name != "mount" {
-					t.Fatalf("unexpected command %s", name)
+			p := LocalDoctorProbeWithMachine("", MachineProbe{OS: tc.name, Command: func(ctx context.Context, name string, args ...string) ([]byte, error) {
+				if tc.name == "linux" {
+					return []byte("server:/share " + root + tc.suffix), nil
 				}
 				return []byte("server:/share on " + root + tc.suffix), nil
 			}})

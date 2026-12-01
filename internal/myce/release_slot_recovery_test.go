@@ -103,12 +103,6 @@ func TestReleaseSlotProoflessWorkerInstall(t *testing.T) {
 			t.Fatalf("unexpected manager command %s %v", name, args)
 		}
 		text := strings.Join(args, " ")
-		if strings.Contains(text, "myce-host-reconcile.") {
-			if args[1] == "is-active" {
-				return nil, installTestExit(4)
-			}
-			return fakeInstallManager(c)(ctx, name, args...)
-		}
 		switch {
 		case strings.Contains(text, "MainPID"):
 			return []byte(fmt.Sprintf("ActiveState=active\nSubState=running\nMainPID=%d\nNRestarts=0\nResult=success\n", pid)), nil

@@ -194,9 +194,6 @@ func DetectServiceHardware(ctx context.Context, c ServiceConfig, p MachineProbe,
 		d, err := DetectService(ctx, c, p, access)
 		return HardwarePreflight{Detection: d}, err
 	}
-	if err := os.Setenv("PATH", c.Path); err != nil {
-		return HardwarePreflight{}, err
-	}
 	if p.OS == "linux" {
 		for _, s := range c.MachineDevices {
 			if err := access.Check(s.Detection.Platform); err != nil {
