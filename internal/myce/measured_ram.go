@@ -26,7 +26,7 @@ func usesMeasuredRAM(m *Machine) bool {
 
 func measuredRAMOffer(m *Machine, n ResourceNeeds) bool {
 	return measuredDarwinMemory(m) || n.cpuOnly() && measuredLinuxRAM(m) ||
-		!n.cpuOnly() && measuredXPUCard(m) && len(m.groupMembers) == 0
+		!n.cpuOnly() && measuredXPUCard(m) && (len(m.groupMembers) == 0 || measuredXPUGroup(m))
 }
 
 func expectedRAM(j *Job, m *Machine) float64 {

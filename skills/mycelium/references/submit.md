@@ -46,7 +46,8 @@ On routes with measured admission, a first run starts at its memory floor.
 Later runs use the measured peak of comparable work. Jobs wait when the
 worker's live memory cannot cover that peak above the reserve. A first run on
 a measured discrete card keeps the card to itself until the work has a
-measured device peak.
+measured device peak. On a worker that measures a multi-card attempt, each
+selected card must have enough live memory to admit another job beside it.
 
 ## Source and keys
 

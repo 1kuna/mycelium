@@ -1427,7 +1427,7 @@ func (w Worker) runAttempts(stop context.Context, stopLocally context.CancelFunc
 				w.Client.measuredLinuxRAM != nil && w.Client.measuredLinuxRAM.Load() {
 				m.Capabilities = append(m.Capabilities, measuredLinuxRAMCapability)
 				if w.supportsMemoryStops() && cardStopKeep("xpu") > 0 {
-					m.Capabilities = append(m.Capabilities, measuredXPUCardCapability)
+					m.Capabilities = append(m.Capabilities, measuredXPUCardCapability, measuredXPUGroupCapability)
 				}
 			}
 			if w.modelSnapshots != nil {

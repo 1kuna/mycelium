@@ -22,7 +22,7 @@ func xeAttemptFD(client, pci string, vramKiB, gttKiB int) string {
 // The worker hands each attempt to a detached custodian as a saved request.
 // The custodian, not the worker, samples the card, so the request round trip
 // is the boundary under test. Returns that attempt's measured peak.
-func custodianXPUAttemptPeak(t *testing.T) *AttemptMemoryPeak {
+func custodianXPUAttemptPeak(t *testing.T, group bool) *AttemptMemoryPeak {
 	t.Helper()
 	m := Machine{ID: "xpu-host", GPU: "xpu", Devices: []MachineDevice{
 		{ID: "0", Platform: "xpu", Identity: "card-a", Selector: "0", MemoryMode: "fixed", TotalMemoryGB: 30.3, BudgetGB: 30.05, FreeMemoryGB: 30.05, pciAddress: "0000:03:00.0"},
@@ -41,6 +41,9 @@ func custodianXPUAttemptPeak(t *testing.T) *AttemptMemoryPeak {
 	i := slices.IndexFunc(w.Machine.Devices, func(d MachineDevice) bool { return d.ID == "1" })
 	d := w.Machine.Devices[i]
 	w.selectedDevice, w.Machine = &d, d.machine(w.Machine)
+	if group {
+		w.selectedDevices = w.Machine.Devices
+	}
 
 	a, err := fakeCeilings(t).create("attempt-xpu-card", 24<<30, 0)
 	if err != nil {
@@ -50,6 +53,7 @@ func custodianXPUAttemptPeak(t *testing.T) *AttemptMemoryPeak {
 	for name, body := range map[string]string{
 		"7/fdinfo/3": xeAttemptFD("1071305", "0000:07:00.0", 2312168, 82088),
 		"7/fdinfo/5": xeAttemptFD("1071272", "0000:07:00.0", 798352, 83176),
+		"7/fdinfo/8": xeAttemptFD("1071305", "0000:07:00.0", 2312168, 82088),
 		"7/fdinfo/6": xeAttemptFD("1071297", "0000:03:00.0", 65628, 40),
 		"7/fdinfo/0": "pos:\t0\nflags:\t02\nmnt_id:\t25\nino:\t4\n",
 	} {
@@ -65,6 +69,14 @@ func custodianXPUAttemptPeak(t *testing.T) *AttemptMemoryPeak {
 		t.Fatal(err)
 	}
 	a.fs = gpuHostFS{memoryFS: a.fs, proc: proc}
+	if group {
+		cards, err := xpuAttemptCardSamples(w, map[int]bool{7: true}, a.fs)
+		if err != nil || len(cards) != 2 ||
+			cards["0"].device != float64(65628)/(1<<20) ||
+			cards["1"].device != float64(2312168+798352)/(1<<20) {
+			t.Fatalf("group fdinfo was not separated and deduplicated by card: %+v, %v", cards, err)
+		}
+	}
 	s := cpuSpec(1, 0)
 	s.Needs.Platform, s.Needs.Memory = Platform{Required: []string{"xpu"}}, "auto"
 	// A short period reaches a sample without the five-second production cadence.
@@ -85,10 +97,22 @@ func custodianXPUAttemptPeak(t *testing.T) *AttemptMemoryPeak {
 }
 
 func TestCustodianAttemptMeasuresXPUCardMemory(t *testing.T) {
-	peak := custodianXPUAttemptPeak(t)
+	peak := custodianXPUAttemptPeak(t, false)
 	want := float64(2312168+798352) / (1 << 20)
 	if peak == nil || peak.DeviceGB == nil || math.Abs(*peak.DeviceGB-want) > 1e-9 || peak.DeviceUnavailable != "" {
 		t.Fatalf("detached XPU attempt card memory = %+v, want %.4f GiB from its own card's clients", peak, want)
+	}
+}
+
+func TestCustodianAttemptMeasuresEachXPUCardInGroup(t *testing.T) {
+	peak := custodianXPUAttemptPeak(t, true)
+	want := float64(2312168+798352+65628) / (1 << 20)
+	if peak == nil || peak.DeviceGB == nil || *peak.DeviceGB != want || peak.DeviceUnavailable != "" {
+		t.Fatalf("expected total covered VRAM across both measured cards: %+v", peak)
+	}
+	wantPerCard := float64(2312168+798352) / (1 << 20)
+	if peak.DeviceSampling == nil || peak.DeviceSampling.cardMaxGB != wantPerCard {
+		t.Fatalf("expected worst per-card peak for learning, got %+v", peak.DeviceSampling)
 	}
 }
 
@@ -96,7 +120,7 @@ func TestCustodianAttemptMeasuresXPUCardMemory(t *testing.T) {
 // uses. Typed whole-card jobs (memory_gb 30 on a 30.05 GiB card) then share one
 // card within its unchanged budget (#2123), as they never could unmeasured.
 func TestXPUCardSharesFromCustodianMeasuredPeaks(t *testing.T) {
-	measured := custodianXPUAttemptPeak(t)
+	measured := custodianXPUAttemptPeak(t, false)
 	q, _ := fixture(t)
 	m := sharedDiscreteMachine("xpu")
 	d := &m.Devices[0]

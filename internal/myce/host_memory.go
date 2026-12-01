@@ -480,6 +480,8 @@ type hostMemorySample struct {
 	residentGB               float64
 	pinnedGB                 float64
 	pinnedKnown              bool
+	cardGB                   map[string]float64
+	cardReadings             map[string]shadowMemoryReading
 	growthGB, deviceGrowthGB float64
 	rateGB, deviceRateGB     float64
 	at, deviceAt             time.Time
@@ -499,11 +501,15 @@ func updateHostMemorySamples(reports []AttemptReport, now time.Time, previous ma
 		key := attemptKey{r.ID, r.Attempt, r.Session}
 		old := previous[key]
 		sample, s := r.CurrentHostMemory, hostMemorySample{started: r.Started}
+		if r.memoryShadow != nil {
+			s.cardReadings = r.memoryShadow.Cards
+		}
 		// Native helpers acquire physical custody before main Starts. Their
 		// exact-attempt memory is occupancy evidence, never main-start evidence.
 		if sample == nil || !validMemoryValue(sample.GrowthGB) || !validMemoryValue(sample.GrowthRateGB) || !validMemoryValue(sample.DeviceGrowthGB) || !validMemoryValue(sample.DeviceGrowthRateGB) {
 			// A missing reading keeps the forecast the last one supported.
-			samples[key] = hostMemorySample{id: old.id, at: old.at, receivedAt: old.receivedAt, period: old.period, peakGB: old.peakGB, devicePeakGB: old.devicePeakGB, retainedGB: old.retainedGB}
+			samples[key] = hostMemorySample{id: old.id, at: old.at, receivedAt: old.receivedAt, period: old.period, peakGB: old.peakGB, devicePeakGB: old.devicePeakGB, retainedGB: old.retainedGB,
+				cardReadings: s.cardReadings}
 			continue
 		}
 		if validMemoryValue(sample.NonreclaimableGB) && validMemoryValue(sample.AgeSeconds) {

@@ -222,22 +222,21 @@ func batchOnTarget(j *Job, m *Machine) bool {
 	return !j.Spec.Needs.cpuOnly() && m.GPU != "cpu" && (len(j.AllocatedDevices) == 0 || slices.ContainsFunc(targetDevices(m), func(id string) bool { return slices.Contains(j.AllocatedDevices, id) }))
 }
 
-// A single-card batch attempt with a declared or learned memory vector may share
-// its card when memory fits (MY-30/31, #538). Model-server,
-// extension-check, default fan-out, exploratory and multi-card work keeps the card, as
-// does a hint naming no device memory: its device figure is only a default.
-// advanced.exclusive_device keeps the card on any platform (#2197).
+// A batch attempt with a measured or declared capacity can share a card.
+// Grouped work shares only with per-card measurements. Explicit exclusive
+// device custody remains an attempt contract (#2197).
 
 func sharesDevice(j *Job) bool {
 	n := j.Spec.Needs
-	if n.cpuOnly() || n.Model != "" || len(j.AllocatedDevices) > 1 || j.Spec.ExclusiveDevice {
+	if n.cpuOnly() || n.Model != "" || j.Spec.ExclusiveDevice {
 		return false
 	}
 	if !pooledMemory(j) {
 		return false // Recovered envelope holders keep exclusive card custody.
 	}
 	p := memoryPools(j)
-	return !p.RAM.Alone && (p.Card == nil || !p.Card.Alone)
+	return !p.RAM.Alone && (p.Card == nil || !p.Card.Alone) &&
+		(len(j.AllocatedDevices) <= 1 || measuredCardOffer(p))
 }
 
 // XPU teardown can reset shared engines (#652). CUDA co-tenants can grow past
@@ -253,7 +252,7 @@ func isolatesDeviceTiers(m *Machine) bool {
 // higher tier's attempt. Tier-isolated newcomers require equal tiers. Recovery
 // re-adopts custody it already held.
 func (q *Queue) deviceCoTenants(m *Machine, demand *Job, joining bool) (int, bool) {
-	if m.Devices == nil || m.GPU == "cpu" || len(m.groupMembers) > 0 || !sharesDevice(demand) {
+	if m.Devices == nil || m.GPU == "cpu" || len(m.groupMembers) > 0 && !measuredXPUGroup(m) || !sharesDevice(demand) {
 		return 0, false
 	}
 	n := 0
@@ -282,7 +281,10 @@ func (q *Queue) deviceCoTenants(m *Machine, demand *Job, joining bool) (int, boo
 				}
 			}
 		}
-		if j == nil || r.Device == "" || len(r.Devices) > 1 || !sharesDevice(j) {
+		if j == nil || !sharesDevice(j) {
+			return 0, false
+		}
+		if (r.Device == "" || len(r.Devices) > 1) && (len(r.Devices) == 0 || !measuredCardOffer(memoryPools(j))) {
 			return 0, false
 		}
 	}

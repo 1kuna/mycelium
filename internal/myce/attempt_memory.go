@@ -372,11 +372,21 @@ func (w Worker) observeAttemptMemoryWith(a *memoryAttempt, j Job, groups func() 
 		clock = RealClock{}
 	}
 	var shadow *shadowFootprintSampler
-	var immediateRAM, immediateCard immediateMemoryStop
+	var immediateRAM immediateMemoryStop
+	var cardStops map[string]immediateMemoryStop
 	if len(attempts) != 0 && attempts[0] != nil {
 		shadow = &attempts[0].shadowMemory
 		shadow.platform = shadowPlatform(w, j, true)
-		immediateRAM, immediateCard = w.immediateRAMStop(j), w.immediateCardStop(j)
+		immediateRAM = w.immediateRAMStop(j)
+		for _, d := range w.boundCards() {
+			stop := w.immediateCardStop(j, d)
+			if stop.free != nil {
+				if cardStops == nil {
+					cardStops = map[string]immediateMemoryStop{}
+				}
+				cardStops[d.ID] = stop
+			}
+		}
 	}
 	peak := a.peak()
 	if shadow != nil && peak != nil {
@@ -403,7 +413,15 @@ func (w Worker) observeAttemptMemoryWith(a *memoryAttempt, j Job, groups func() 
 					shadow.observe(clock.Now(), host, a.device.Load(), attemptMemorySamplePeriod)
 					reading := shadow.state.Load()
 					if !immediateRAM.sample(ctx, clock, attempts[0], reading.RAM) && shadow.deviceAt.After(deviceAt) {
-						immediateCard.sample(ctx, clock, attempts[0], reading.Card)
+						for id, stop := range cardStops {
+							card := reading.Card
+							if len(reading.Cards) != 0 || len(w.selectedDevices) > 1 {
+								card = reading.Cards[id]
+							}
+							if stop.sample(ctx, clock, attempts[0], card) {
+								break
+							}
+						}
 					}
 				}
 				peak = sampledMemoryPeak(peak, sample)
@@ -542,8 +560,19 @@ func cudaAttemptMemoryReading(b []byte, selector string, ids map[int]bool, resid
 }
 
 func drmAttemptMemory(b []byte, pci string) (string, float64, float64, error) {
-	client, pdev := "", ""
 	pci = normalizePCIAddress(pci)
+	pdev, client, device, host, err := drmClientMemory(b)
+	if pdev != "" && pdev != pci {
+		return "", 0, 0, errAttemptMemoryPending
+	}
+	if err != nil {
+		return "", 0, 0, err
+	}
+	return pdev + "/" + client, device, host, nil
+}
+
+func drmClientMemory(b []byte) (string, string, float64, float64, error) {
+	client, pdev := "", ""
 	var invalid bool
 	var total float64
 	host := -1.0
@@ -574,16 +603,16 @@ func drmAttemptMemory(b []byte, pci string) (string, float64, float64, error) {
 		}
 	}
 	pdev = normalizePCIAddress(pdev)
-	if !drm || pdev != "" && pdev != pci {
-		return "", 0, 0, errAttemptMemoryPending
+	if !drm {
+		return "", "", 0, 0, errAttemptMemoryPending
 	}
 	if invalid {
-		return "", 0, 0, errAttemptMemoryUnsupported
+		return pdev, "", 0, 0, errAttemptMemoryUnsupported
 	}
 	if !found || client == "" || pdev == "" {
-		return "", 0, 0, errDeviceMemoryNotReported
+		return pdev, "", 0, 0, errDeviceMemoryNotReported
 	}
-	return pdev + "/" + client, total, host, nil
+	return pdev, client, total, host, nil
 }
 
 func drmMemoryGB(value string) (float64, bool) {
@@ -640,7 +669,7 @@ type deviceMemoryResult struct {
 func (w Worker) observeDeviceMemoryWith(ctx context.Context, inventory func() (map[int]bool, map[int]bool, error), fs memoryFS, period time.Duration, clock Clock, a *memoryAttempt, sink attemptMemorySampleSink, ticks ...<-chan time.Time) <-chan deviceMemoryResult {
 	result := make(chan deviceMemoryResult, 1)
 	started := clock.Now()
-	discreteXPU := w.Machine.GPU == "xpu" && !w.Machine.UnifiedMemory && len(w.selectedDevices) <= 1
+	discreteXPU := w.Machine.GPU == "xpu" && !w.Machine.UnifiedMemory
 	if discreteXPU && a != nil && !a.payloadStartedAt.IsZero() {
 		started = a.payloadStartedAt
 	}
@@ -704,8 +733,17 @@ func (w Worker) observeDeviceMemoryWith(ctx context.Context, inventory func() (m
 
 				var gb, pinned float64
 				pinnedKnown := true
+				var cardGB map[string]float64
 				if discreteXPU {
-					gb, pinned, pinnedKnown, err = xpuAttemptDeviceSample(w, ids, fs)
+					var readings map[string]xpuDeviceSample
+					readings, err = xpuAttemptCardSamples(w, ids, fs)
+					cardGB = make(map[string]float64, len(readings))
+					for id, reading := range readings {
+						cardGB[id] = reading.device
+						gb, pinned = gb+reading.device, pinned+reading.system
+						pinnedKnown = pinnedKnown && reading.systemKnown
+						sampling.cardMaxGB = max(sampling.cardMaxGB, reading.device)
+					}
 				} else {
 					gb, _, err = w.attemptDeviceMemoryReading(ctx, ids, fs, nil, known)
 				}
@@ -750,7 +788,7 @@ func (w Worker) observeDeviceMemoryWith(ctx context.Context, inventory func() (m
 				margin := growth.observe(now, gb)
 				peak = sampledMemoryPeak(peak, &AttemptMemoryPeak{DeviceGB: &gb, DeviceGrowthGB: &margin})
 				if a != nil {
-					a.device.Store(&hostMemorySample{gb: gb, pinnedGB: pinned, pinnedKnown: pinnedKnown, at: now})
+					a.device.Store(&hostMemorySample{gb: gb, pinnedGB: pinned, pinnedKnown: pinnedKnown, at: now, cardGB: cardGB})
 				}
 
 			}
@@ -800,46 +838,80 @@ func xpuAttemptDeviceMemory(w Worker, _ context.Context, ids map[int]bool, fs me
 	return device, false, err
 }
 
-func xpuAttemptDeviceSample(w Worker, ids map[int]bool, fs memoryFS) (device, host float64, hostKnown bool, err error) {
-	if w.selectedDevice == nil || w.selectedDevice.pciAddress == "" {
-		return 0, 0, false, errAttemptMemoryUnsupported
-	}
+type xpuDeviceSample struct {
+	device, system float64
+	systemKnown    bool
+}
 
-	clients := map[string]float64{}
-	system := map[string]float64{}
+func xpuAttemptDeviceSample(w Worker, ids map[int]bool, fs memoryFS) (device, host float64, hostKnown bool, err error) {
+	samples, err := xpuAttemptCardSamples(w, ids, fs)
+	if err != nil {
+		return 0, 0, false, err
+	}
+	hostKnown = true
+	for _, sample := range samples {
+		device += sample.device
+		host += sample.system
+		hostKnown = hostKnown && sample.systemKnown
+	}
+	return device, host, hostKnown, nil
+}
+
+// One walk covers every selected PCI device. A shared file descriptor counts
+// once per PCI identity and DRM client, including when inherited across PIDs.
+func xpuAttemptCardSamples(w Worker, ids map[int]bool, fs memoryFS) (map[string]xpuDeviceSample, error) {
+	cards := w.boundCards()
+	if len(cards) == 0 {
+		return nil, errAttemptMemoryUnsupported
+	}
+	bindings := make(map[string]string, len(cards))
+	samples := make(map[string]xpuDeviceSample, len(cards))
+	for _, d := range cards {
+		pci := normalizePCIAddress(d.pciAddress)
+		if pci == "" {
+			return nil, errAttemptMemoryUnsupported
+		}
+		bindings[pci] = d.ID
+		samples[d.ID] = xpuDeviceSample{systemKnown: true}
+	}
+	type clientKey struct{ card, client string }
+	clients := map[clientKey]xpuDeviceSample{}
 	for pid := range ids {
 		dir := filepath.Join("/proc", strconv.Itoa(pid), "fdinfo")
 		entries, err := fs.ReadDir(dir)
 		if err != nil {
-			return 0, 0, false, errAttemptDRMRead
+			return nil, errAttemptDRMRead
 		}
 		for _, entry := range entries {
 			b, err := fs.ReadFile(filepath.Join(dir, entry.Name()))
 			if err != nil {
-				return 0, 0, false, errAttemptDRMRead
+				return nil, errAttemptDRMRead
 			}
-			key, gb, pinned, err := drmAttemptMemory(b, w.selectedDevice.pciAddress)
-			if err == errAttemptMemoryPending {
+			pci, client, device, system, err := drmClientMemory(b)
+			card, selected := bindings[pci]
+			if err == errAttemptMemoryPending || pci != "" && !selected {
 				continue
 			}
 			if err != nil {
-				return 0, 0, false, err
+				return nil, err
 			}
-			clients[key] = max(clients[key], gb)
-			if pinned >= 0 {
-				system[key] = max(system[key], pinned)
+			key := clientKey{card, client}
+			sample := clients[key]
+			sample.device = max(sample.device, device)
+			if system >= 0 {
+				sample.system, sample.systemKnown = max(sample.system, system), true
 			}
+			clients[key] = sample
 		}
 	}
-	for _, gb := range clients {
-		device += gb
+	for key, client := range clients {
+		sample := samples[key.card]
+		sample.device += client.device
+		sample.system += client.system
+		sample.systemKnown = sample.systemKnown && client.systemKnown
+		samples[key.card] = sample
 	}
-	for _, gb := range system {
-		host += gb
-	}
-	// A readable inventory with no client on the assigned card measures zero.
-	// A partial inventory returns above and cannot become a zero or partial sum.
-	return device, host, len(system) == len(clients), nil
+	return samples, nil
 }
 
 const deviceUnifiedResidentSource = "unified RSS/cgroup upper estimate with host reconciliation"

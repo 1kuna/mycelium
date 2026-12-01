@@ -11,6 +11,7 @@ type DeviceMemorySampling struct {
 	Complete            bool    `json:"complete"`
 	MinGB               float64 `json:"min_gb"`
 	MaxGB               float64 `json:"max_gb"`
+	cardMaxGB           float64
 	LastGB              float64 `json:"last_gb"`
 	MaxStepGB           float64 `json:"max_step_gb"`
 	LastStepGB          float64 `json:"last_step_gb"`

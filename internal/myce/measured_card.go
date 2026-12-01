@@ -6,10 +6,17 @@ import (
 	"time"
 )
 
-const measuredXPUCardCapability = "measured_xpu_card_v1"
+const (
+	measuredXPUCardCapability  = "measured_xpu_card_v1"
+	measuredXPUGroupCapability = "measured_xpu_group_v1"
+)
 
 func measuredXPUCard(m *Machine) bool {
 	return hasMeasuredXPU(m) && m.GPU == "xpu" && !m.UnifiedMemory
+}
+
+func measuredXPUGroup(m *Machine) bool {
+	return measuredXPUCard(m) && slices.Contains(m.Capabilities, measuredXPUGroupCapability)
 }
 
 func hasMeasuredXPU(m *Machine) bool {
@@ -19,6 +26,16 @@ func hasMeasuredXPU(m *Machine) bool {
 
 func measuredCardOffer(p MemoryPools) bool {
 	return p.MeasuredRAM && p.Card != nil
+}
+
+func (w Worker) boundCards() []MachineDevice {
+	if len(w.selectedDevices) != 0 {
+		return w.selectedDevices
+	}
+	if w.selectedDevice == nil {
+		return nil
+	}
+	return []MachineDevice{*w.selectedDevice}
 }
 
 // The worker's slack has already debited the remaining growth of attempts
@@ -79,8 +96,15 @@ func (w Worker) checkMeasuredCard(ctx context.Context, d MachineDevice, need, co
 	return checkMemoryPool(need, available, keep, hold, err == nil && validMemoryValue(raw))
 }
 
-func sampledCardCommitment(j *Job, s hostMemorySample, now time.Time) (commitment, hold float64) {
+func sampledCardCommitment(j *Job, s hostMemorySample, id string, now time.Time) (commitment, hold float64) {
 	commitment = deviceShareGB(j)
+	if reading, ok := s.cardReadings[id]; ok {
+		commitment = max(commitment, reading.PeakGB, reading.GB)
+		if reading.fresh(now, deviceMemorySamplePeriod) {
+			return commitment, commitment - reading.GB
+		}
+		return commitment, commitment
+	}
 	if len(j.AllocatedDevices) > 1 {
 		return commitment, commitment
 	}

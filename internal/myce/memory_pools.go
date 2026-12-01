@@ -309,7 +309,7 @@ func (q *Queue) resolvePooledSize(j *Job, m *Machine) pooledCandidateSize {
 		reach, known := q.cardMemoryReach(m)
 		var card memoryPoolEstimate
 		switch {
-		case !learn || count > 1:
+		case !learn || count > 1 && !pools.MeasuredRAM:
 			seed := deviceHint / float64(count)
 			if known && seed > min(reach, m.FreeMemoryGB/float64(count)) {
 				seed = min(reach, m.FreeMemoryGB/float64(count))
@@ -1172,7 +1172,7 @@ func localPooledAdmission(w Worker, jobs []Job, next Job, models []ModelReport, 
 			if !j.ReleaseConfirmed && !j.Spec.Needs.cpuOnly() && slices.Contains(attemptCards(j, w.Machine), id) {
 				sample := w.hostMemorySamples[jobKey(j)]
 				if measured {
-					commitment, pending := sampledCardCommitment(&j, sample, w.Clock.Now())
+					commitment, pending := sampledCardCommitment(&j, sample, id, w.Clock.Now())
 					used, held = used+commitment, held+pending
 				} else {
 					used += max(deviceShareGB(&j), sample.devicePeakGB)

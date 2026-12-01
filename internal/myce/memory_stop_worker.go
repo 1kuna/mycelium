@@ -177,9 +177,8 @@ func (w Worker) cardStopReserve(d MachineDevice) float64 {
 	return 0
 }
 
-func (w Worker) immediateCardStop(j Job) immediateMemoryStop {
-	d := w.selectedDevice
-	if d == nil || d.UnifiedMemory || len(w.selectedDevices) > 1 || !validRate(d.TotalMemoryGB) {
+func (w Worker) immediateCardStop(j Job, d MachineDevice) immediateMemoryStop {
+	if d.UnifiedMemory || !validRate(d.TotalMemoryGB) {
 		return immediateMemoryStop{}
 	}
 	if d.Platform == "xpu" && (!pooledMemory(&j) || !measuredCardOffer(memoryPools(&j))) {
