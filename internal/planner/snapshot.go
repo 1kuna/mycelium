@@ -197,10 +197,12 @@ type ReleaseCandidate struct {
 	MemoryGB            float64
 	Tier                Tier
 	Stopping, Resumable bool
+	ActiveCalls         bool
 }
 
 type Move struct {
 	Job, From, ForJob string
+	Slot              string
 	Attempt           AttemptKey
 	Destination       *Start // Nil releases the attempt back to the queue.
 }

@@ -411,47 +411,26 @@ func (q *Queue) cardRoom(j *Job, m *Machine, need float64, batch, releaseBatch, 
 		}
 	}
 	room = q.planCardReleases(j, m, victims, room, need, p)
-	sort.Slice(slots, func(a, b int) bool {
-		if q.slotMemory(slots[a]) != q.slotMemory(slots[b]) {
-			return q.slotMemory(slots[a]) > q.slotMemory(slots[b])
-		}
-		return slots[a].Model < slots[b].Model
-	})
-	possible, count := room, 0
-	for _, s := range slots {
-		if possible >= need {
-			break
-		}
-		possible += q.slotMemory(s)
-		count++
+	if room >= need {
+		return true
 	}
-
+	release := planner.CardRelease{FreeGB: room, RequiredGB: need}
+	byID := make(map[string]*ModelSlot, len(slots))
+	possible := room
+	for _, s := range slots {
+		id := slotKey(s.Machine, s.Model, s.Device)
+		memory := q.slotMemory(s)
+		possible += memory
+		byID[id] = s
+		release.Candidates = append(release.Candidates, planner.ReleaseCandidate{
+			Move: planner.Move{Slot: id, From: s.Machine, ForJob: j.ID}, MemoryGB: memory, ActiveCalls: s.InFlight != 0,
+		})
+	}
 	if possible < need {
 		return false
 	}
-	for count > 0 && room < need {
-		chosen := 0
-		for i, s := range slots {
-			if s.InFlight != 0 {
-				continue
-			}
-			capacity, n := room+q.slotMemory(s), 0
-			for k, other := range slots {
-				if k != i && n < count-1 {
-					capacity += q.slotMemory(other)
-					n++
-				}
-			}
-			if capacity >= need {
-				chosen = i
-				break
-			}
-		}
-		s := slots[chosen]
-		room += q.slotMemory(s)
-		p.addSlot(s)
-		slots = append(slots[:chosen], slots[chosen+1:]...)
-		count--
+	for _, stop := range planner.Place(planner.Snapshot{CardRelease: &release}, q.clock).Moves {
+		p.addSlot(byID[stop.Slot])
 	}
 	return true
 }
