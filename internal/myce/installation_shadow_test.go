@@ -106,10 +106,10 @@ func shadowInstallPlan(t *testing.T, fixture installMatrixFixture, token string)
 		if err != nil {
 			t.Fatal(err)
 		}
-	} else if c.EnvironmentFile == "" {
+	} else if c.EnvironmentFile == "" && fixture.files[c.Config] == nil {
 		private[c.Credentials] = []byte("MYCE_TOKEN=" + strconv.Quote(token) + "\nMYCE_QUEUE=" + strconv.Quote(c.Queue) + "\n")
 	}
-	if c.Detection.OS == "linux" && c.Role == "worker" {
+	if c.Detection.OS == "linux" && c.Role == "worker" && fixture.files[c.GPUEnvironmentFile()] == nil {
 		private[c.GPUEnvironmentFile()] = []byte(gpuRuntimeEnvironment(os.Environ()))
 	}
 	config, err := json.MarshalIndent(c, "", "  ")
@@ -603,5 +603,46 @@ func TestInstallationShadowBootstrapAuthority(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(state, "invitation.json")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("verified bootstrap copy remained after install", err)
+	}
+}
+
+func TestInstallationShadowActivationRollback(t *testing.T) {
+	for _, platform := range []string{"linux", "darwin"} {
+		for _, replacement := range []bool{false, true} {
+			name := "established"
+			if replacement {
+				name = "replacement"
+			}
+			t.Run(platform+"/"+name, func(t *testing.T) {
+				fixture := newInstallMatrixFixture(t, platform, "worker", 2)
+				fixture.c.Heartbeat = 2 * time.Second
+				interrupted := errors.New("fixture lost activation reply")
+				fired := false
+				fixture.manager.event = func(event string) error {
+					activation := platform == "linux" && strings.Contains(event, " restart ") ||
+						platform == "darwin" && strings.HasPrefix(event, "launchctl bootstrap ") && strings.HasSuffix(event, fixture.c.Service)
+					if !fired && activation {
+						fired = true
+						return interrupted
+					}
+					return nil
+				}
+				var err error
+				if replacement {
+					plan := shadowInstallPlan(t, fixture, "")
+					manager := installation.UserManager{
+						Command:   fixture.manager.run,
+						CheckStop: func(context.Context, installation.Service) error { return nil },
+					}
+					err = installation.Apply(t.Context(), filepath.Join(t.TempDir(), "state"), plan, manager)
+				} else {
+					err = Install(t.Context(), fixture.c, fixture.source, "", fixture.manager.run)
+				}
+				if !fired || !errors.Is(err, interrupted) {
+					t.Fatal("activation interruption not exercised:", err)
+				}
+				fixture.assertRestored(t)
+			})
+		}
 	}
 }

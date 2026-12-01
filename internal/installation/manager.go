@@ -166,7 +166,7 @@ func (m UserManager) Restore(ctx context.Context, service Service, before Servic
 		}
 	}
 	if before.Active {
-		_, err := m.Command(ctx, "systemctl", "--user", "start", unit)
+		_, err := m.Command(ctx, "systemctl", "--user", "restart", unit)
 		return err
 	}
 	return nil

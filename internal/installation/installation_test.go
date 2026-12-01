@@ -228,3 +228,27 @@ func TestEnrollmentRestoresBeforeResuming(t *testing.T) {
 		t.Fatal("enrollment did not restore the previous release and its owned drain", err)
 	}
 }
+
+func TestInstallKeepsOnePreviousGeneration(t *testing.T) {
+	dir := t.TempDir()
+	service := Service{OS: "linux", Role: "worker", Binary: filepath.Join(dir, "myce"),
+		Config: filepath.Join(dir, "config.json"), Unit: filepath.Join(dir, "myce-worker.service")}
+	manager := &faultManager{}
+	for _, version := range []string{"first", "second", "third"} {
+		plan, err := PlanInstall(InstallRequest{Service: service, Binary: []byte(version), Config: []byte("{}")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := Apply(t.Context(), filepath.Join(dir, "state"), plan, manager); err != nil {
+			t.Fatal(err)
+		}
+	}
+	backups, err := filepath.Glob(filepath.Join(dir, ".Trash", "*-myce"))
+	if err != nil || len(backups) != 1 {
+		t.Fatal("previous binary retention differs", err)
+	}
+	data, err := os.ReadFile(backups[0])
+	if err != nil || string(data) != "second" {
+		t.Fatal("previous binary was lost", err)
+	}
+}

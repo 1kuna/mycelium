@@ -39,7 +39,7 @@ type backup struct {
 }
 
 type journal struct {
-	Service               string
+	Service, Generation   string
 	Before                ServiceState
 	Files                 []backup
 	Activating, Committed bool
@@ -104,7 +104,7 @@ func Begin(ctx context.Context, stateDir string, plan Plan, manager Manager) (ap
 			return nil, err
 		}
 	}
-	record := journal{Service: plan.Service.Unit, Before: before}
+	record := journal{Service: plan.Service.Unit, Before: before, Generation: newGeneration()}
 	for _, artifact := range plan.Artifacts {
 		old, err := capture(artifact.Path)
 		if err != nil {
@@ -124,8 +124,11 @@ func Begin(ctx context.Context, stateDir string, plan Plan, manager Manager) (ap
 			result = errors.Join(result, recoverInstall(context.WithoutCancel(ctx), path, plan, manager))
 		}
 	}()
-	for _, file := range plan.Artifacts {
+	for i, file := range plan.Artifacts {
 		if err = ctx.Err(); err != nil {
+			return nil, err
+		}
+		if err = keepPrevious(record.Generation, record.Files[i]); err != nil {
 			return nil, err
 		}
 		if err = publish(file); err != nil {
@@ -150,7 +153,11 @@ func (install *AppliedInstall) Commit() error {
 		return errors.New("installation transaction already finished")
 	}
 	defer install.release()
-	return finishInstall(install.path, install.record)
+	err := finishInstall(install.path, install.record)
+	if err != nil {
+		return err
+	}
+	return prunePrevious(install.record.Generation, install.record.Files)
 }
 
 func (install *AppliedInstall) Rollback(ctx context.Context) error {
