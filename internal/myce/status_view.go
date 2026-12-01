@@ -531,7 +531,7 @@ func (q *Queue) projectCompactJob(stored *Job) *Job {
 func (q *Queue) projectStatusJob(stored *Job, call *ModelCall, order int, reason string, wait *Hold, receipt bool) *Job {
 	var j *Job
 	if call != nil {
-		j = q.projectCall(call, order, reason)
+		j = q.projectCall(call, order, wait)
 	} else {
 		j = q.projectJob(stored, order, reason, true)
 		j.wait = wait

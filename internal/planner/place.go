@@ -98,7 +98,7 @@ func Place(s Snapshot, clock Clock) Plan {
 			if reason.Kind != CannotRun {
 				w.hosts = append(w.hosts, i)
 			} else if reason.Code != "" {
-				w.refusal = betterReason(w.refusal, reason)
+				w.refusal = EarlierWait(w.refusal, reason)
 			}
 			if reason.Kind == "" {
 				w.job.Warm = w.job.Warm || j.Estimates[r.ID].Cached
@@ -247,7 +247,7 @@ func (p *placement) bestRoute(j Job, hosts, blocked []int) (route, Reason) {
 		}
 		c, reason := p.bestVariant(j, p.rooms[i])
 		if reason.Kind != "" {
-			wait = betterReason(wait, reason)
+			wait = EarlierWait(wait, reason)
 			continue
 		}
 		r := route{i, c}
@@ -272,7 +272,7 @@ func (p *placement) bestVariant(j Job, r machineRoom) (choice, Reason) {
 		for _, unified := range []bool{false, true} {
 			c, reason := r.fits(j, v, unified)
 			if reason.Kind != "" {
-				wait = betterReason(wait, reason)
+				wait = EarlierWait(wait, reason)
 				continue
 			}
 			if !found || compareVariants(c, best) < 0 {

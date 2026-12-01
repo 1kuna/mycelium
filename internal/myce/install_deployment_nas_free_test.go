@@ -143,7 +143,7 @@ func TestInstalledWorkerNASFreeSiblingModelRoot(t *testing.T) {
 	check(t, q, m, nil)
 	call := addModelCall(t, q, "experiment")
 	held, err := q.jobSnapshot(call.ID)
-	if err != nil || held.State != "queued" || held.Hold == nil || held.Hold.Kind != "storage_root" ||
+	if err != nil || held.State != "queued" || held.Hold == nil || held.Hold.Kind != "needs_owner" || held.DiagnosticCode != "storage_root" ||
 		!strings.Contains(held.Hold.Detail, "model unavailable") {
 		t.Fatalf("expected model storage wait: %+v, %v", held, err)
 	}

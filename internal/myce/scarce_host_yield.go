@@ -269,7 +269,7 @@ func (q *Queue) yieldAlternative(v *Job, scarce string, reserved []planner.Start
 func (q *Queue) yieldHasTurnBeforeCalls(j *Job, m *Machine) bool {
 	work := []*Job{j}
 	for _, c := range q.calls {
-		if q.callRoom(m, c) != nil {
+		if room, _ := q.callRoom(m, c); room != nil {
 			work = append(work, callJob(c))
 		}
 	}

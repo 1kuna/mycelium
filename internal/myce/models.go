@@ -572,7 +572,7 @@ func (q *Queue) planModels() {
 		var routes []planner.EngineRoute
 		for _, m := range routesByCall[c.ID] {
 			target := targetKey(m)
-			p := q.callRoom(m, c)
+			p, _ := q.callRoom(m, c)
 			s := q.s.ModelSlots[targetSlotKey(m, c.Model)]
 			if q.s.FleetUpgrade != nil && q.s.FleetUpgrade.State == "running" && (s == nil || !slotReservesMemory(s)) {
 				probe := *demand
@@ -721,32 +721,59 @@ func callJob(c *ModelCall) *Job {
 	return j
 }
 
-// A pending request may precede a batch only on a worker where it can actually
-// run or make room. Counting every resident model incorrectly blocks batches
-// behind requests that cannot reclaim higher-priority work.
-func (q *Queue) callRoom(m *Machine, c *ModelCall) *placementPlan {
+// A model call competes for a target only when this projection can make room.
+func (q *Queue) callRoom(m *Machine, c *ModelCall) (*placementPlan, planner.Reason) {
 	model, ok := q.model(c.Model)
-	if !ok || !q.callPlacementAllowed(c, m) || c.Machine != "" || c.Error != "" || q.capReasonFor(callJob(c), m) != "" || m.MemoryError != "" || m.Gone || m.Leaving || q.callExcludes(c, m.ID, targetDevice(m)) || m.ModelURL == "" || !q.modelFitsMachine(model, m) || q.unreported[m.ID] {
-		return nil
+	job := callJob(c)
+	if !ok || c.Machine != "" || c.Error != "" || m.ModelURL == "" || len(m.group) != 0 ||
+		!q.modelFitsMachine(model, m) || !q.jobAllowsMachine(job, m.ID) {
+		return nil, planner.Reason{Kind: planner.CannotRun}
+	}
+	if q.callExcludes(c, m.ID, targetDevice(m)) {
+		return nil, planner.Reason{Kind: planner.Preparing, Code: "model_engine", Detail: "waiting for another engine attempt"}
+	}
+	if m.Gone || m.Leaving || q.unreported[m.ID] || q.deviceAdmissionBlocked(m) || m.MemoryError != "" {
+		return nil, planner.Reason{Kind: planner.NeedsOwner, Detail: "waiting for the model worker and its inventory"}
+	}
+	if !q.reservationAllows(job, m) {
+		return nil, planner.Reason{Kind: planner.StartingSoon, Code: "reservation"}
+	}
+	if h := q.executionPolicyHold(job, m); h != nil {
+		return nil, plannerPolicyReason(h)
+	}
+	if why := q.capReasonFor(job, m); why != "" {
+		return nil, planner.Reason{Kind: planner.StartingSoon, Code: string(predicateProjectCapacity), Detail: why}
 	}
 	if s := q.s.ModelSlots[targetSlotKey(m, c.Model)]; s != nil {
 		switch s.State {
 		case "ready":
 			if limit := declaredCallLimit(c, model); limit >= 0 {
-				return q.callSlotPlan(m, c, s, limit)
+				if room := q.callSlotPlan(m, c, s, limit); room != nil {
+					return room, planner.Reason{Kind: planner.StartingSoon}
+				}
 			}
-			return nil
+			return nil, planner.Reason{Kind: planner.StartingSoon, Detail: "waiting for a request slot on the loaded engine"}
 		case "loading":
-			return &placementPlan{machine: m}
+			return &placementPlan{machine: m}, engineSlotWait(s)
 		case "failed":
 			if s.RetryAt == nil || q.clock.Now().Before(*s.RetryAt) {
-				return nil
+				return nil, engineSlotWait(s)
 			}
 		default:
-			return nil // The old engine still holds its exact unload turn.
+			return nil, engineSlotWait(s) // Exact unload is still owed.
 		}
 	}
-	return q.roomPlan(callJob(c), m, false)
+	if room := q.roomPlan(job, m, false); room != nil {
+		return room, planner.Reason{Kind: planner.Preparing, Detail: "waiting to load the model"}
+	}
+	if why := q.modelLoadDiskHeadroomReason(model, m); why != "" {
+		return nil, planner.Reason{Kind: planner.NeedsOwner, Code: "disk_headroom", Pool: "disk", Detail: why}
+	}
+	if !hostFits(m, model.MemoryGB, model.HostMemoryGB) {
+		return nil, planner.Reason{Kind: planner.WaitingForMemory, Pool: "ram", Measured: m.HostMemoryMeasured,
+			Need: plannerBytes(hostNeed(m, model.MemoryGB, model.HostMemoryGB)), Available: plannerBytes(m.FreeHostMemoryGB)}
+	}
+	return nil, planner.Reason{Kind: planner.StartingSoon}
 }
 
 // Idle cache residency must not outrank runnable same-tier demand. Reuse this

@@ -84,6 +84,18 @@ func (q *Queue) plannerTargetWait(j *Job, m *Machine, scan *placementScan) plann
 	return planner.Place(snapshot, q.clock).Waiting[j.ID]
 }
 
+func (q *Queue) callWait(c *ModelCall) *Hold {
+	wait := planner.Reason{Kind: planner.CannotRun, Code: "model_placement", Detail: "waiting for an eligible worker for model " + c.Model}
+	for _, target := range q.plannerMachines() {
+		_, observed := q.callRoom(target, c)
+		if observed.Kind != planner.CannotRun {
+			observed.Machine = target.ID
+			wait = planner.EarlierWait(wait, observed)
+		}
+	}
+	return plannerHold(wait)
+}
+
 func plannerHold(r planner.Reason) *Hold {
 	h := &Hold{Owner: ownerQueue, Reason: string(r.Kind), Next: "wait for the next eligible check-in", Clears: "the required capacity becomes available", code: r.Code}
 	switch r.Kind {
