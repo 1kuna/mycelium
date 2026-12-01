@@ -43,7 +43,7 @@ func ValidateManifest(files Manifest) (int64, error) {
 	return size, nil
 }
 
-func (m Manifest) Validate() error {
+func (m FileManifest) Validate() error {
 	_, err := ValidateManifest(m)
 	return err
 }

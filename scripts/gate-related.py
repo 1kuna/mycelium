@@ -370,6 +370,8 @@ def select(base):
                 core.update(('TestDownloadFileRelativeSymlinkedCWD',
                              'TestInputStagingOutageSurvivesAcknowledgementAndReopen',
                              'TestLocalFilesQueueStoreAndLateMirrorFence'))
+            if path.name in ('blobs.go', 'jobfiles_adapter.go'):
+                core.add('TestStagingStorageErrorSurvivesHead')
             if path.name in ('checkpoint_legacy.go', 'checkpoint_legacy_compat.go'):
                 core.update(('TestCheckpointMigrationResumesBothLegacyLayouts',
                              'TestLocalFirstTornAndUnsupportedGenerations',

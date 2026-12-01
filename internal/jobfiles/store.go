@@ -13,7 +13,9 @@ import (
 	"time"
 )
 
-type Manifest map[string]Ref
+type FileManifest map[string]FileRef
+
+type Manifest = FileManifest
 
 func refForBytes(data []byte) Ref {
 	sum := sha256.Sum256(data)

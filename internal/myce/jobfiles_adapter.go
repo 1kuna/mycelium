@@ -145,6 +145,13 @@ func serveStoredJobFileBlob(w http.ResponseWriter, r *http.Request, previous *Fi
 			return nil
 		},
 		Error: func(w http.ResponseWriter, err error) { respond(w, nil, err) },
+		StorageError: func(w http.ResponseWriter, operation string, err error) {
+			reason := stagingErrorName(err)
+			w.Header().Set("X-Myce-Error-Code", "file_blob_unavailable")
+			w.Header().Set("X-Myce-Storage-Operation", operation)
+			w.Header().Set("X-Myce-Storage-Error", reason)
+			respond(w, nil, &HTTPError{Status: http.StatusServiceUnavailable, Code: "file_blob_unavailable", Message: "queue blob read failed: " + reason})
+		},
 	}
 	read.ServeHTTP(w, r)
 }

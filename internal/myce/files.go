@@ -29,8 +29,8 @@ import (
 )
 
 // FileRef identifies immutable bytes. Names live in a separate manifest.
-type FileRef = jobfiles.Ref
-type FileManifest = jobfiles.Manifest
+type FileRef = jobfiles.FileRef
+type FileManifest = jobfiles.FileManifest
 
 func IdentifyFile(path string) (FileRef, error) {
 	return identifyFileContext(context.Background(), path)
