@@ -59,6 +59,17 @@ func TestPlaceKeepsConstrainedCapacityAndOrdersWork(t *testing.T) {
 	}
 }
 
+func TestPlaceDebitsAReservedYieldDestination(t *testing.T) {
+	host := testHost("worker")
+	job := testJob("waiting", 10)
+	s := Snapshot{Machines: []Machine{host}, Jobs: []Job{job},
+		Reserved: []Start{{Machine: host.ID, RAM: 75}}}
+	got := Place(s, &testClock{})
+	if len(got.Starts) != 0 || got.Waiting[job.ID].Kind != WaitingForMemory {
+		t.Fatalf("used room promised to a destination: %+v", got)
+	}
+}
+
 func TestPlaceAvoidanceOrdersAndExpires(t *testing.T) {
 	a, b := testHost("a"), testHost("b")
 	j := testJob("job", 1)
