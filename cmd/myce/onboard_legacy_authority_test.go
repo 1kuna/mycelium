@@ -26,7 +26,7 @@ func TestEnrollmentLegacyEnvironmentFileUpgradePath(t *testing.T) {
 	}
 	args := []string{"install", "worker", "--enroll", "--config", c.Config}
 	err := enrollmentCommand(args, probe, c.NAS, nil)
-	if err == nil || !strings.Contains(err.Error(), "legacy EnvironmentFile authority") || !strings.Contains(err.Error(), "install worker --config "+shellQuote(c.Config)+" --dry-run") || strings.Contains(err.Error(), secret) {
+	if err == nil || !strings.Contains(err.Error(), "legacy EnvironmentFile authority") || !strings.Contains(err.Error(), "install worker --config "+myce.ShellQuote(c.Config)+" --dry-run") || strings.Contains(err.Error(), secret) {
 		t.Fatalf("missing safe supported upgrade instruction: %v", err)
 	}
 	// A real platform mismatch must not suggest using this incompatible candidate.
