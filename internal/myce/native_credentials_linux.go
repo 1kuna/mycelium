@@ -34,18 +34,27 @@ func (w Worker) withholdNativeCredentials(cmd *exec.Cmd, spool, work string, env
 	if err := nativeWrapPayloadCheck(cmd); err != nil {
 		return err
 	}
-	if !nativeCredentialSupport() {
+	guard := hostContainerSocketAvailable()
+	withhold := nativeCredentialSupport()
+	if !withhold && !guard {
 		return nil
 	}
-	deny, allow, err := w.nativeCredentialPaths(spool, []string{work, env["MYCE_CHECKPOINT_DIR"], env["MYCE_USAGE_FILE"]})
-	if err != nil || len(deny) == 0 {
-		return err
+	p := nativeLinuxPolicy{Plain: true, GuardContainerSockets: guard}
+	if withhold {
+		var err error
+		p.Deny, p.Read, err = w.nativeCredentialPaths(spool, []string{work, env["MYCE_CHECKPOINT_DIR"], env["MYCE_USAGE_FILE"]})
+		if err != nil {
+			return err
+		}
 	}
-	payloadEnv := cmd.Env
-	if payloadEnv == nil {
-		payloadEnv = os.Environ()
+	if len(p.Deny) == 0 && !guard {
+		return nil
 	}
-	args, err := nativePolicyFileArgs(nativeLinuxPolicy{Plain: true, Deny: deny, Read: allow, Env: payloadEnv}, cmd.Args[4:], work)
+	p.Env = cmd.Env
+	if p.Env == nil {
+		p.Env = os.Environ()
+	}
+	args, err := nativePolicyFileArgs(p, cmd.Args[4:], work)
 	if err != nil {
 		return err
 	}

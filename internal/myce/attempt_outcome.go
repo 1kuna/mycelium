@@ -203,6 +203,10 @@ func startFailureOutcome(owner Result, err error) Result {
 		owner.ExecutionCause = &RuntimeCause{Operation: "launch", Class: "oom"}
 	}
 	owner = classifyAttemptOutcome(owner, attemptCause{memberOutcome: facts, OutOfMemory: oom != nil})
+	if !owner.OutOfMemory && errors.As(err, &rejection) && rejection.code == jobContainerEscape {
+		owner.Interrupted = false
+		owner.ExecutionCause = safeRuntimeCause(&RuntimeCause{Operation: "launch", Class: jobContainerEscape})
+	}
 	var admission *admissionError
 	if !owner.OutOfMemory && errors.As(err, &admission) && admission.detail.Subcheck == memoryWaitReason {
 		owner.Interrupted = true

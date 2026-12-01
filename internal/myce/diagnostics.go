@@ -66,6 +66,7 @@ var rejectionMessages = map[string]string{
 	"job_memory_invalid":                    "needs.memory_gb must be positive and needs.host_memory_gb finite and nonnegative",
 	"job_platform_invalid":                  "needs.platform requires one valid platform string, list, or required/preferred/any mapping",
 	"job_docker_retired":                    "managed Docker was retired; use a native environment and native sidecars (docs/services.md)",
+	jobContainerEscape:                      nativeContainerGuidance,
 	"job_environment_invalid":               "environment must identify one configured environment or supported lock_file recipe",
 	"job_environment_platform_mismatch":     "job platform and environment recipes have no compatible execution platform",
 	"job_placement_invalid":                 "allowed_machines must satisfy the project's placement policy",
@@ -169,6 +170,9 @@ type RuntimeCause struct {
 }
 
 func (c RuntimeCause) String() string {
+	if c.Operation == "launch" && c.Class == jobContainerEscape {
+		return jobContainerEscape + ": " + nativeContainerGuidance
+	}
 	text := c.Operation + ": " + c.Class
 	text += capacityText(&c)
 	if e := safeCheckpointStorage(c.CheckpointStorage); c.Operation == "checkpoint" && e != nil {
@@ -352,6 +356,7 @@ func safeRuntimeCause(c *RuntimeCause) *RuntimeCause {
 		classes["http_error"] = true
 	}
 	classes["host_unavailable"] = c.Operation == "launch"
+	classes[jobContainerEscape] = c.Operation == "launch"
 	classes[errNativeNamespaceAnchor.Error()] = c.Operation == "launch"
 	classes[machoLibraryMissing] = true
 	classes[diskLimitExceeded] = true
