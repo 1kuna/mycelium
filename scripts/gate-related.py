@@ -281,7 +281,8 @@ def select(base):
                 'TestInstallRepairsJoiningAddressWithSavedPin', 'TestEnrollmentReleaseSignedUpdatePreservesCatalogs'))
             continue
         if name in ('internal/myce/queue_service.go', 'internal/myce/queue_service_shared.go',
-                    'internal/myce/queue_startup.go', 'internal/myce/worker_startup.go'):
+                    'internal/myce/queue_startup.go', 'internal/myce/worker_startup.go',
+                    'internal/myce/node_runtime.go'):
             packages.setdefault(cli_directory, set()).update((
                 'TestDevStandaloneSmoke', 'TestInstalledServiceArgv', 'TestQueueBindStopIsSuccessful'))
             # Generic Run and Serve names match steady-state runtime tests
