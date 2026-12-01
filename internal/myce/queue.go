@@ -1880,7 +1880,7 @@ func (q *Queue) TickContext(requestContexts ...context.Context) error {
 			q.controlCPU = cpu
 		}
 		q.applyRequestHealth(traffic)
-		q.applyPlacementNotices(diagnostics)
+		q.applyPlacementDiagnostics(diagnostics)
 		q.observeHealth("queue-files", !fileAvailable, delay, HealthAlert{Kind: "checkpoint_store_unavailable", Store: "queue-file-store"})
 		q.maintain()
 		q.maintainDeadEndWaits()

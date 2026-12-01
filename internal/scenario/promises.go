@@ -1,6 +1,7 @@
 package scenario
 
 import (
+	"net/http"
 	"strconv"
 	"strings"
 	"testing"
@@ -61,6 +62,38 @@ func (suite suite) placement(t *testing.T) {
 }
 
 func (suite suite) waits(t *testing.T) {
+	t.Run("permanent target alert follows the planner wait", func(t *testing.T) {
+		f := suite.newScenarioFleet(t, smallGPU)
+		needs := scenarioAccelerator()
+		needs.Needs.MinDeviceMemoryGB = 2 * f.workers[smallGPU].TotalMemoryGB
+		j := f.submit(needs)
+		f.advance(0)
+		expectAlert := func(state string) {
+			t.Helper()
+			var status struct {
+				Alerts []struct {
+					Kind  string `json:"kind"`
+					JobID string `json:"job_id"`
+					State string `json:"state"`
+				} `json:"health_alerts"`
+			}
+			if err := f.client.Call(f.ctx, http.MethodGet, "/api/status?sections=health", nil, &status); err != nil {
+				t.Fatal(err)
+			}
+			for _, a := range status.Alerts {
+				if a.Kind == "job_target_unsatisfied" && a.JobID == j.ID && a.State == state {
+					return
+				}
+			}
+			t.Fatalf("target alert did not become %s", state)
+		}
+		expectAlert("open")
+		f.join(largeGPU)
+		f.advance(0)
+		expectAlert("closed")
+		f.succeed(f.start(largeGPU, j.ID), largeGPU)
+	})
+
 	t.Run("preparation follows queued demand and admits only the ready environment", func(t *testing.T) {
 		f := suite.newScenarioFleet(t, cpuNode)
 		builder := f.workers[cpuNode]

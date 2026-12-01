@@ -4,53 +4,78 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"mycelium/internal/planner"
 )
 
-type placementNoticeReceipt struct {
-	notice  *PlacementNotice
-	queued  time.Time
-	session string
-	attempt int
+type placementReceipt struct {
+	notice    *PlacementNotice
+	queued    time.Time
+	session   string
+	attempt   int
+	cannotRun bool
 }
 
-func (q *Queue) placementNotices() map[string]placementNoticeReceipt {
-	var pending []*Job
-	for _, j := range q.liveJobs() {
-		if j.State == "queued" && !cancelled(j) && canHavePlacementNotice(j) {
-			pending = append(pending, j)
-		}
-	}
-	if len(pending) == 0 {
-		return nil
-	}
+func (q *Queue) placementDiagnostics(plan planner.Plan, scan *placementScan) map[string]placementReceipt {
 	defer q.memoizeExtensionQualifications(nil)()
-	_, _, holds := q.queueProjection()
-	scan := q.placementScan()
-	var notices map[string]placementNoticeReceipt
-	for _, j := range pending {
-		h := holds[j.ID]
-		if h == nil || h.Kind == "waiting_for_worker" && h.code == "" {
+	readable := false
+	for _, m := range scan.machines {
+		if m.Replacement != nil || q.maintenanceBlocked(hostID(m)) {
 			continue
 		}
-		if n := q.placementNotice(j, scan); n != nil {
-			if notices == nil {
-				notices = make(map[string]placementNoticeReceipt)
-			}
-			notices[j.ID] = placementNoticeReceipt{notice: n, queued: j.Queued, session: j.Session, attempt: j.Attempt}
+		if m.CapabilityProfile == nil || !m.HostMemoryMeasured {
+			readable = false
+			break
 		}
+		readable = true
 	}
-	return notices
+	var receipts map[string]placementReceipt
+	for id, r := range plan.Waiting {
+		j := q.s.Jobs[id]
+		if j == nil || j.State != "queued" || cancelled(j) {
+			continue
+		}
+		cannotRun := readable && r.Kind == planner.CannotRun &&
+			(len(j.Spec.Needs.Tools) == 0 ||
+				!slices.ContainsFunc(scan.machines, func(m *Machine) bool { return toolInventoryUnknown(j, m) }))
+		var notice *PlacementNotice
+		if !(r.Kind == planner.StartingSoon && r.Code == "") && canHavePlacementNotice(j) {
+			notice = q.placementNotice(j, scan)
+		}
+		if notice == nil && !cannotRun {
+			continue
+		}
+		if receipts == nil {
+			receipts = make(map[string]placementReceipt)
+		}
+		receipts[id] = placementReceipt{notice: notice, queued: j.Queued, session: j.Session, attempt: j.Attempt, cannotRun: cannotRun}
+	}
+	return receipts
 }
 
-func (q *Queue) applyPlacementNotices(d *efficiencyDiagnostics) {
+func (q *Queue) applyPlacementDiagnostics(d *efficiencyDiagnostics) {
 	if d == nil || q.efficiencyView != nil && d.report.At.Before(q.efficiencyView.At) {
 		return
 	}
-	for id, receipt := range d.notices {
+	active := map[string]bool{}
+	for id, receipt := range d.placement {
 		j := q.s.Jobs[id]
-		if j != nil && j.State == "queued" && !cancelled(j) && j.PlacementNotice == nil &&
-			j.Attempt == receipt.attempt && j.Session == receipt.session && j.Queued.Equal(receipt.queued) {
+		if j == nil || j.State != "queued" || cancelled(j) || j.Attempt != receipt.attempt ||
+			j.Session != receipt.session || !j.Queued.Equal(receipt.queued) {
+			continue
+		}
+		if receipt.notice != nil && j.PlacementNotice == nil {
 			q.touchJob(id).PlacementNotice = receipt.notice
+		}
+		if receipt.cannotRun {
+			key := "target/" + id
+			active[key] = true
+			q.observeCurrentHealth(key, true, HealthAlert{Kind: "job_target_unsatisfied", Project: j.Spec.Project, JobID: id, Reason: "no_enabled_target"})
+		}
+	}
+	for key := range q.s.Health.Conditions {
+		if strings.HasPrefix(key, "target/") && !active[key] {
+			q.observeCurrentHealth(key, false, HealthAlert{})
 		}
 	}
 }
@@ -129,12 +154,14 @@ func (q *Queue) placementNotice(j *Job, scan *placementScan) *PlacementNotice {
 }
 
 func (q *Queue) noticeRouteReady(j *Job, m *Machine, scan *placementScan) bool {
-	if !q.placementAllowed(j, m) || !q.workerIdle(m, j) || !q.checkpointReady(j, m) {
+	candidate, wait := q.plannerCandidate(j, m, scan)
+	if candidate == nil || wait.Kind != "" || !environmentReady(candidate, m) {
 		return false
 	}
-	candidate := q.batchCandidateWithResources(j, m, nil)
-	return candidate != nil && q.immediateCandidate(candidate, m) != nil &&
-		q.hostBackfillAllows(candidate, m, q.hostBackfillFences(scan)[hostID(m)])
+	work := q.plannerOrder(candidate)
+	work.Variants = []planner.Variant{plannerVariant(q, candidate, m)}
+	snapshot := planner.Snapshot{Machines: []planner.Machine{q.plannerMachine(m)}, Jobs: []planner.Job{work}}
+	return len(planner.Place(snapshot, q.clock).Starts) != 0
 }
 
 // Test a counterfactual only for diagnosis. In particular a prerequisite may
