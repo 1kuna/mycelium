@@ -83,13 +83,12 @@ func (q *Queue) checkinPlannerOffers(m *Machine, reply *Reply, timing *queueUpda
 			}
 		}
 		if o.prepare {
-			reply.EnvironmentPlan = q.offerJobEnvironment(o.job, o.target)
+			reply.EnvironmentPlan = q.issueEnvironmentOffer(q.jobEnvironmentRoute(o.job, o.target))
 			return
 		}
 		if q.offerExtensionPreparationBeforeAssignment(m, o.target, o.job, reply) {
 			return
 		}
-		q.admissionTrace.record(start.Job, o.target, AdmissionSelected, predicateSelected)
 		out := q.assign(o.job, o.target)
 		reply.Attempts = append(reply.Attempts, attemptOffer(&out))
 		// During restart reconciliation, peer routes have not been restored.
@@ -365,11 +364,6 @@ func (q *Queue) plannerJob(j *Job, reports []*Machine, targets map[string][]*Mac
 			// still needs the builder's ready report and an ordinary new offer.
 			if prepare {
 				v.Preparing = false
-			}
-			if wait.Kind == "" {
-				q.admissionTrace.record(j.ID, target, AdmissionNotSelected, predicateSelectionOrder)
-			} else if wait.Code != "" {
-				q.admissionTrace.record(j.ID, target, AdmissionRejected, AdmissionPredicate(wait.Code))
 			}
 			if target.GPU != "cpu" && !target.UnifiedMemory {
 				family = "gpu"
