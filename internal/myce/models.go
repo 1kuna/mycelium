@@ -564,12 +564,7 @@ func (q *Queue) planModels() {
 		if c == nil {
 			break
 		}
-		model, ok := q.model(c.Model)
-		if !ok {
-			c.Error = "unknown model"
-			attempted[c.ID] = true
-			continue
-		}
+		model, _ := q.model(c.Model)
 		// Compare every compatible placement before mutating any victim. A free
 		// load beats interrupting a ready engine's call or another worker's build.
 		demand := callJob(c)
@@ -577,7 +572,7 @@ func (q *Queue) planModels() {
 		var routes []planner.EngineRoute
 		for _, m := range routesByCall[c.ID] {
 			target := targetKey(m)
-			var p *placementPlan
+			p := q.callRoom(m, c)
 			s := q.s.ModelSlots[targetSlotKey(m, c.Model)]
 			if q.s.FleetUpgrade != nil && q.s.FleetUpgrade.State == "running" && (s == nil || !slotReservesMemory(s)) {
 				probe := *demand
@@ -585,16 +580,6 @@ func (q *Queue) planModels() {
 				if !q.fleetProbeBackfillAllows(&probe, m, scan) {
 					continue
 				}
-			}
-			switch {
-			case s != nil && s.State == "ready":
-				if limit := declaredCallLimit(c, model); limit >= 0 {
-					p = q.callSlotPlan(m, c, s, limit)
-				}
-			case s != nil && s.State == "loading":
-				p = &placementPlan{machine: m}
-			case s == nil || s.State == "failed" && s.RetryAt != nil && !now.Before(*s.RetryAt):
-				p = q.roomPlan(demand, m, false)
 			}
 			if p == nil || !q.addDeviceTierStops(p, demand) {
 				continue
@@ -739,22 +724,29 @@ func callJob(c *ModelCall) *Job {
 // A pending request may precede a batch only on a worker where it can actually
 // run or make room. Counting every resident model incorrectly blocks batches
 // behind requests that cannot reclaim higher-priority work.
-func (q *Queue) callCanUse(m *Machine, c *ModelCall) bool {
+func (q *Queue) callRoom(m *Machine, c *ModelCall) *placementPlan {
 	model, ok := q.model(c.Model)
 	if !ok || !q.callPlacementAllowed(c, m) || c.Machine != "" || c.Error != "" || q.capReasonFor(callJob(c), m) != "" || m.MemoryError != "" || m.Gone || m.Leaving || q.callExcludes(c, m.ID, targetDevice(m)) || m.ModelURL == "" || !q.modelFitsMachine(model, m) || q.unreported[m.ID] {
-		return false
+		return nil
 	}
-	if s := q.s.ModelSlots[targetSlotKey(m, c.Model)]; s != nil && s.State == "ready" {
-		limit := declaredCallLimit(c, model)
-		return limit >= 0 && q.callSlotPlan(m, c, s, limit) != nil
+	if s := q.s.ModelSlots[targetSlotKey(m, c.Model)]; s != nil {
+		switch s.State {
+		case "ready":
+			if limit := declaredCallLimit(c, model); limit >= 0 {
+				return q.callSlotPlan(m, c, s, limit)
+			}
+			return nil
+		case "loading":
+			return &placementPlan{machine: m}
+		case "failed":
+			if s.RetryAt == nil || q.clock.Now().Before(*s.RetryAt) {
+				return nil
+			}
+		default:
+			return nil // The old engine still holds its exact unload turn.
+		}
 	}
-	if s := q.s.ModelSlots[targetSlotKey(m, c.Model)]; s != nil && s.State == "failed" && (s.RetryAt == nil || q.clock.Now().Before(*s.RetryAt)) {
-		return false
-	}
-	if s := q.s.ModelSlots[targetSlotKey(m, c.Model)]; s != nil && s.State == "loading" {
-		return true
-	}
-	return q.roomPlan(callJob(c), m, false) != nil
+	return q.roomPlan(callJob(c), m, false)
 }
 
 // Idle cache residency must not outrank runnable same-tier demand. Reuse this

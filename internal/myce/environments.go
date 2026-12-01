@@ -591,9 +591,7 @@ func (q *Queue) environmentPlan(m *Machine) []EnvironmentRecipe {
 	scan := q.placementScan()
 	j := q.plannerTurn(m, scan, nil)
 	if j != nil && j.Spec.extensionJob() && !environmentReady(j, m) {
-		if e := qualifiedExtension(j, m); e != nil {
-			return q.extensionPreparationOffer(*e, m, j)
-		}
+		return q.offerJobEnvironment(j, m)
 	}
 	if j == nil || environmentReady(j, m) {
 		if plans := q.extensionPreparationPlan(m); len(plans) > 0 {
@@ -610,6 +608,17 @@ func (q *Queue) environmentPlan(m *Machine) []EnvironmentRecipe {
 		if winner := q.plannerTurn(other, scan, nil); winner != nil && winner.ID == j.ID && q.placementBetterWithTie(j, other, m, !q.preparationActive(other), scan) {
 			return nil
 		}
+	}
+	return q.offerJobEnvironment(j, m)
+}
+
+// Issue the recipe for the demand already selected for this preparation turn.
+func (q *Queue) offerJobEnvironment(j *Job, m *Machine) []EnvironmentRecipe {
+	if j.Spec.extensionJob() {
+		if e := qualifiedExtension(j, m); e != nil {
+			return q.extensionPreparationOffer(*e, m, j)
+		}
+		return nil
 	}
 	r := j.EnvironmentRecipes[m.GPU]
 	if j.CommandDiscovery != nil {
@@ -671,13 +680,7 @@ func (q *Queue) backgroundEnvironmentPlan(m *Machine) []EnvironmentRecipe {
 	if best == nil {
 		return nil
 	}
-	r := best.EnvironmentRecipes[m.GPU]
-	if best.CommandDiscovery != nil {
-		r = commandPreparationRecipe(best, m)
-	}
-	l := q.issuePreparationFor(m, "environment", r.Key, best)
-	r.Launch = &l
-	return []EnvironmentRecipe{r}
+	return q.offerJobEnvironment(best, m)
 }
 
 func (q *Queue) buildsAhead(j *Job, m *Machine) bool {

@@ -83,7 +83,7 @@ func (q *Queue) checkinPlannerOffers(m *Machine, reply *Reply, timing *queueUpda
 			}
 		}
 		if o.prepare {
-			reply.EnvironmentPlan = q.environmentPlan(o.target)
+			reply.EnvironmentPlan = q.offerJobEnvironment(o.job, o.target)
 			return
 		}
 		if q.offerExtensionPreparationBeforeAssignment(m, o.target, o.job, reply) {
