@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"syscall"
+	"time"
 
 	"mycelium/internal/myce"
 	"mycelium/internal/skillbundle"
@@ -45,9 +46,6 @@ func RunSetupWithInstaller(args []string, probe myce.MachineProbe, home string, 
 }
 
 func setupCommandWithInstallerTimeout(args []string, probe myce.MachineProbe, home string, lookup func(string) (myce.WorkerAccount, error), install myce.SetupInstaller, setupTimeout func(context.Context) (context.Context, context.CancelFunc)) error {
-	if len(args) >= 2 && args[0] == "install" && args[1] == "worker" && myce.HasSetupFlag(args[2:], "--enroll") {
-		return enrollmentCommand(args, probe, home, lookup)
-	}
 	operator := len(args) >= 2 && args[0] == "host" && args[1] == "install"
 	if operator {
 		if len(args) < 3 || args[2] != "worker" {
@@ -114,9 +112,23 @@ func setupCommandWithInstallerTimeout(args []string, probe myce.MachineProbe, ho
 	// used only for a fresh plan, after saved-config discovery has failed.
 	values := myce.DefaultInstallConfig(home, probe.OS, env("MYCE_QUEUE", "http://127.0.0.1:7331"))
 	defaults := values
+	var enrollment *myce.EnrollmentOptions
 	if action == "install" {
 		myce.RegisterInstallFlags(f, &values)
 		f = installFlags(f, role, operator)
+		if role == "worker" && !operator && myce.HasSetupFlag(flags, "--enroll") {
+			if myce.HasSetupFlag(flags, "--ticket") {
+				return errors.New("enrollment ticket requires --ticket-stdin; argv tickets are refused")
+			}
+			enrollment = &myce.EnrollmentOptions{}
+			f.BoolFunc("enroll", "enroll with pinned authority", requireEnrollment)
+			f.StringVar(&enrollment.Pin, "pin", "", "joining authority fingerprint")
+			f.StringVar(&enrollment.Version, "release-version", myce.BuildVersion, "expected release version")
+			f.StringVar(&enrollment.SHA, "release-sha", "", "expected release checksum")
+			f.DurationVar(&enrollment.Timeout, "enrollment-timeout", 2*time.Minute, "timeout per enrollment phase")
+			f.BoolVar(&enrollment.TicketStdin, "ticket-stdin", false, "read the private enrollment ticket from stdin")
+			f.BoolVar(&enrollment.AllowDowngrade, "allow-downgrade", false, "allow an older enrollment release")
+		}
 	} else {
 		f.StringVar(&values.Config, "config", "", "installed config path")
 	}
@@ -130,11 +142,22 @@ func setupCommandWithInstallerTimeout(args []string, probe myce.MachineProbe, ho
 	defer stopSignals()
 	explicit := map[string]bool{}
 	f.Visit(func(v *flag.Flag) { explicit[v.Name] = true })
-	return myce.RunSetup(signals, myce.SetupOptions{
+	options := myce.SetupOptions{
 		Action: action, Role: role, Root: *root, Instance: instance, InstalledReleaseManifest: installedReleaseManifest,
 		Operator: operator, DryRun: dry, Redetect: redetect, UninstallNow: uninstallNow,
 		Values: values, Defaults: defaults, Explicit: explicit,
-	}, probe, home, lookup, install, setupTimeout, os.Stdout, os.Stderr)
+	}
+	if enrollment != nil && explicit["enroll"] {
+		return myce.RunEnrollment(signals, *enrollment, options, probe, home, lookup, os.Stdin, os.Stdout, os.Stderr)
+	}
+	return myce.RunSetup(signals, options, probe, home, lookup, install, setupTimeout, os.Stdout, os.Stderr)
+}
+
+func requireEnrollment(value string) error {
+	if value != "true" {
+		return errors.New("--enroll must be true")
+	}
+	return nil
 }
 
 func installFlags(source *flag.FlagSet, role string, operator bool) *flag.FlagSet {
