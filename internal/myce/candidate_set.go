@@ -13,6 +13,7 @@ type candidateSet struct {
 	q         *Queue
 	m         *Machine
 	jobs      []*Job
+	calls     map[string]*placementPlan
 	resources map[batchResourceKey]batchResourceRoom
 }
 
@@ -57,9 +58,14 @@ func (q *Queue) buildCandidates(m *Machine, scans ...*placementScan) *candidateS
 		}
 	}
 	for _, c := range q.calls {
-		if room, _ := q.callRoom(m, c); room == nil {
+		room, _ := q.callRoom(m, c)
+		if room == nil {
 			continue
 		}
+		if s.calls == nil {
+			s.calls = make(map[string]*placementPlan)
+		}
+		s.calls[c.ID] = room
 		j := callJob(c)
 		j.State = "queued"
 		j.Spec.Name = "model call: " + c.Model

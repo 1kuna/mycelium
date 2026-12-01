@@ -729,35 +729,68 @@ func (suite suite) production(t *testing.T) {
 		f.succeed(f.start(peerGPU, b.ID), peerGPU)
 		f.succeed(a, smallGPU)
 	})
-	t.Run("preemption waits for release and keeps saved progress", func(t *testing.T) {
-		f := suite.newScenarioFleet(t, smallGPU)
-		worker := f.workers[smallGPU]
-		worker.MaxJobs = 0 // Let measured capacity, not a slot limit, decide admission.
-		f.workers[smallGPU] = worker
-		f.check(smallGPU)
-		low := scenarioAccelerator()
-		low.Needs.MemoryGB = f.workers[smallGPU].TotalMemoryGB
-		low.Advanced = &Advanced{Resumable: true, CheckpointPolicy: "local_files"}
-		a := f.start(smallGPU, f.submit(low).ID)
-		const progress = "saved before preemption"
-		saved := f.checkpoint(a, 1, progress)
-		high := production()
-		high.Needs.MemoryGB = low.Needs.MemoryGB
-		b := f.submit(high)
-		f.advance(time.Second)
-		f.stop(a, smallGPU)
-		f.expectResult(a.ID, "stopping", smallGPU, nil)
-		f.expectResult(b.ID, "queued", "", nil)
-		release := scenarioResult(a)
-		generation := int64(1)
-		release.PoliteStop, release.Interrupted = true, true
-		release.FinalCheckpointGeneration = &generation
-		f.call("/api/workers/complete", release, nil)
-		f.succeed(f.start(smallGPU, b.ID), smallGPU)
-		f.join(peerGPU)
-		f.leave(smallGPU, false)
-		f.succeed(f.resume(peerGPU, a.ID, generation, saved, progress), peerGPU)
-	})
+	for _, tc := range []struct {
+		name      string
+		resumable bool
+		sidecars  []Sidecar
+	}{
+		{name: "resumes a saver", resumable: true},
+		{name: "releases an ordinary command"},
+		{name: "releases a command with its sidecar", sidecars: []Sidecar{{Name: "helper", Command: []string{"helper"}, MemoryGB: 1}}},
+	} {
+		t.Run("preemption waits for exact release and "+tc.name, func(t *testing.T) {
+			f := suite.newScenarioFleet(t, smallGPU)
+			worker := f.workers[smallGPU]
+			worker.MaxJobs = 0
+			f.workers[smallGPU] = worker
+			f.check(smallGPU)
+			low := scenarioAccelerator()
+			low.Needs.MemoryGB, low.Run.Sidecars = worker.TotalMemoryGB, tc.sidecars
+			if len(tc.sidecars) != 0 {
+				low.Needs.HostMemoryGB = 2
+			}
+			if tc.resumable {
+				low.Advanced = &Advanced{Resumable: true, CheckpointPolicy: "local_files"}
+			}
+			a := f.start(smallGPU, f.submit(low).ID)
+			const progress = "saved before preemption"
+			var saved FileRef
+			if tc.resumable {
+				saved = f.checkpoint(a, 1, progress)
+			}
+			same := f.submit(low)
+			for _, d := range f.noOffer(smallGPU, a).Attempts {
+				if d.ID == a.ID && (d.Stop || d.Kill || d.PriorityStop != nil) {
+					t.Fatal("equal-class work stopped the current attempt")
+				}
+			}
+			high := production()
+			high.Needs.MemoryGB = low.Needs.MemoryGB
+			at := f.now()
+			b := f.submit(high)
+			f.advance(time.Second)
+			stop := f.stop(a, smallGPU)
+			if grace := f.now().Sub(at).Seconds() + stop.GraceSeconds; !tc.resumable && grace != 10 {
+				t.Fatalf("accelerator stop grace %g, want 10 seconds", grace)
+			}
+			f.expect(a.ID, "stopping", smallGPU)
+			f.expect(b.ID, "queued", "")
+			release := scenarioResult(a)
+			release.Interrupted = true
+			generation := int64(1)
+			if tc.resumable {
+				release.PoliteStop, release.FinalCheckpointGeneration = true, &generation
+			}
+			f.call("/api/workers/complete", release, nil)
+			f.succeed(f.start(smallGPU, b.ID), smallGPU)
+			f.expect(same.ID, "queued", "")
+			if tc.resumable {
+				f.join(peerGPU)
+				f.leave(smallGPU, false)
+				f.succeed(f.resume(peerGPU, a.ID, generation, saved, progress), peerGPU)
+			}
+		})
+	}
 	t.Run("lower class waits while production runs", func(t *testing.T) {
 		f := suite.newScenarioFleet(t, smallGPU)
 		b := f.start(smallGPU, f.submit(production()).ID)

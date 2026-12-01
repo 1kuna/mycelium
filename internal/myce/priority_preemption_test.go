@@ -14,46 +14,18 @@ import (
 	"time"
 )
 
-func TestPriorityPreemptionEveryBatchKind(t *testing.T) {
-	// Every kind is preempted by a higher tier; one same-tier row covers the
-	// shared no-preemption path for all kinds (#1086).
-	for _, kind := range []string{"resumable", "restart", "native-group"} {
-		for _, higher := range []bool{false, true} {
-			if !higher && kind != "restart" {
-				continue
-			}
-			t.Run(kind+"/higher="+map[bool]string{false: "no", true: "yes"}[higher], func(t *testing.T) {
-				q, _ := fixture(t)
-				victim := spec("experiment")
-				victim.Resumable = kind != "restart"
-				if kind == "native-group" {
-					victim.Run.Sidecars = []NativeSidecar{{Name: "helper", Command: []string{"helper"}, MemoryGB: 1}}
-					victim.Needs.HostMemoryGB = 2
-				}
-				submit(t, q, victim)
-				m := machine("one", "fake")
-				m.HostMemoryMeasured, m.HostAvailableMemoryGB = true, 32
-				batch := check(t, q, m, nil).Job
-				if batch == nil {
-					t.Fatal("no victim")
-				}
-				tier := "experiment"
-				if higher {
-					tier = "production"
-				}
-				submit(t, q, spec(tier))
-				got := job(t, q, batch.ID)
-				if (got.State == "stopping" || got.State == "queued") != higher {
-					t.Fatalf("victim state %s", got.State)
-				}
-				if higher && got.State == "stopping" {
-					want := 10 * time.Second
-					if got.StopAt == nil || got.StopAt.Sub(q.clock.Now()) != want {
-						t.Fatal("tier grace", got.StopAt)
-					}
-				}
-			})
-		}
+func TestPriorityPreemptionRevokesUnstartedOffer(t *testing.T) {
+	q, _ := fixture(t)
+	submitted := submit(t, q, spec("experiment"))
+	m := machine("one", "fake")
+	m.HostMemoryMeasured, m.HostAvailableMemoryGB = true, 32
+	offer := check(t, q, m, nil).Job
+	if offer == nil || offer.ID != submitted.ID {
+		t.Fatal("missing attempt offer")
+	}
+	submit(t, q, spec("production"))
+	if got := job(t, q, offer.ID); got.State != "stopping" && got.State != "queued" {
+		t.Fatalf("unstarted offer still owns the turn: %s", got.State)
 	}
 }
 

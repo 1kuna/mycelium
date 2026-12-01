@@ -5,6 +5,31 @@ import (
 	"slices"
 )
 
+type HostFit struct {
+	Host  string
+	Known bool
+	Fits  bool
+}
+
+func singleCapableHost(routes []HostFit) (string, Reason) {
+	var host string
+	for _, r := range routes {
+		if !r.Known {
+			return "", Reason{Kind: NeedsOwner, Detail: "hardware compatibility unknown"}
+		}
+		if r.Fits && host != "" && r.Host != host {
+			return "", Reason{Kind: CannotRun, Detail: "demand has more than one structurally capable host (occupancy or unknown software support is not uniqueness)"}
+		}
+		if r.Fits {
+			host = r.Host
+		}
+	}
+	if host == "" {
+		return "", Reason{Kind: CannotRun, Detail: "hard single-host requirement not established"}
+	}
+	return host, Reason{}
+}
+
 type relocation struct {
 	Attempt
 	to route

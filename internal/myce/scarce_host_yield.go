@@ -116,83 +116,63 @@ func (q *Queue) scarceDemandHost(j *Job) (string, string) {
 			reasons = e.RequirementReasons
 		}
 	}
-	if len(reasons) == 0 {
-		return "", ""
-	}
+	var os, arch []string
 	hard := false
 	for k, v := range reasons {
-		if strings.TrimSpace(v) != "" && (k == "host" || k == "device" || strings.HasPrefix(k, "backend:") || strings.HasPrefix(k, "os:") || strings.HasPrefix(k, "arch:")) {
+		if strings.TrimSpace(v) == "" {
+			continue
+		}
+		switch {
+		case strings.HasPrefix(k, "os:"):
+			os = append(os, strings.TrimPrefix(k, "os:"))
+		case strings.HasPrefix(k, "arch:"):
+			arch = append(arch, strings.TrimPrefix(k, "arch:"))
+		case k == "host", k == "device", strings.HasPrefix(k, "backend:"):
 			hard = true
 		}
 	}
-	if !hard {
+	if !hard && len(os)+len(arch) == 0 {
 		return "", ""
 	}
-	hosts := map[string]bool{}
+	physical := Job{Spec: Spec{Needs: j.Spec.Needs, RequirementReasons: reasons}}
+	if hardPlacementReason(reasons["host"]) || j.Spec.hardHostPin() {
+		physical.Spec.AllowedMachines, physical.Spec.ExcludedMachines = j.Spec.AllowedMachines, j.Spec.ExcludedMachines
+	}
+	n := &physical.Spec.Needs
+	n.Tools, n.Network = nil, false
+	if n.Memory == "auto" {
+		n.HostMemoryGB, n.MemoryGB = max(n.MinHostMemoryGB, minimumHostMemoryGB), n.MinDeviceMemoryGB
+	}
+	if n.GPU != nil && strings.TrimSpace(reasons["device"]) == "" {
+		gpu := *n.GPU
+		gpu.Devices = nil
+		n.GPU = &gpu
+	}
+	fits := make([]planner.HostFit, 0)
 	for _, m := range q.plannerMachines() {
 		if m.CapabilityProfile == nil {
-			return "", "scarce_host_yield: hardware compatibility unknown"
+			fits = append(fits, planner.HostFit{})
+			break
 		}
-		if !q.projectAllows(j.Spec.Project, m.ID) {
-			continue
-		}
-		copy := *j
-		if !hardPlacementReason(reasons["host"]) && !copy.Spec.hardHostPin() {
-			copy.Spec.AllowedMachines = nil
-			copy.Spec.ExcludedMachines = nil
-		}
-		if !machineAllowed(copy.Spec.AllowedMachines, m.ID) || contains(copy.Spec.ExcludedMachines, m.ID) {
-			continue
-		}
-		capacity := q.qualificationCapacity(m)
-		// Start from only hardware/resource constraints. Copying the full job
-		// and removing known software fields lets future protocol/recipe fields
-		// accidentally turn a mixed-version rollout into hardware uniqueness.
-		physical := Job{Spec: Spec{Needs: copy.Spec.Needs, RequirementReasons: reasons, AllowedMachines: copy.Spec.AllowedMachines, ExcludedMachines: copy.Spec.ExcludedMachines}}
-		physical.Spec.Needs.Tools = nil // Missing software is not a hardware exclusion.
-		physical.Spec.Needs.Network = false
-		if n := &physical.Spec.Needs; n.Memory == "auto" {
-			// Auto sizing always supplies a positive RAM declaration. Compare
-			// hard floors here; the sized candidate still has to pass readiness
-			// and the release planner before any stop can be authorized.
-			n.HostMemoryGB = max(n.MinHostMemoryGB, minimumHostMemoryGB)
-			n.MemoryGB = n.MinDeviceMemoryGB
-		}
-		if gpu := physical.Spec.Needs.GPU; gpu != nil && strings.TrimSpace(reasons["device"]) == "" {
-			selection := *gpu
-			selection.Devices = nil
-			physical.Spec.Needs.GPU = &selection
-		}
-		if !fitsTargetResourcesChecked(&physical, &capacity, capacity.TotalMemoryGB, nil) || !hostFits(&capacity, physical.Spec.Needs.MemoryGB, physical.Spec.Needs.HostMemoryGB) {
+		if !q.projectAllows(j.Spec.Project, m.ID) || !machineAllowed(physical.Spec.AllowedMachines, m.ID) ||
+			contains(physical.Spec.ExcludedMachines, m.ID) {
 			continue
 		}
 		target := machineTarget(m)
-		excluded := false
-		for _, dimension := range []struct{ key, value string }{{"os:", target.OS}, {"arch:", target.Arch}} {
-			constrained := false
-			matches := false
-			for k, v := range reasons {
-				if strings.HasPrefix(k, dimension.key) && strings.TrimSpace(v) != "" {
-					constrained = true
-					matches = matches || k == dimension.key+dimension.value
-				}
-			}
-			excluded = excluded || constrained && !matches
-		}
-		if excluded {
+		if len(os) > 0 && !slices.Contains(os, target.OS) || len(arch) > 0 && !slices.Contains(arch, target.Arch) {
 			continue
 		}
-		// An unqualified peer or a missing target recipe is unknown, not a hard
-		// hardware exclusion. Count it so it cannot create a single-host claim.
-		hosts[hostID(m)] = true
-		if len(hosts) > 1 {
-			return "", "scarce_host_yield: demand has more than one structurally capable host (occupancy or unknown software support is not uniqueness)"
+		capacity := q.qualificationCapacity(m)
+		if fitsTargetResourcesChecked(&physical, &capacity, capacity.TotalMemoryGB, nil) &&
+			hostFits(&capacity, n.MemoryGB, n.HostMemoryGB) {
+			fits = append(fits, planner.HostFit{Host: hostID(m), Known: true, Fits: true})
 		}
 	}
-	for host := range hosts {
-		return host, ""
+	plan := planner.Place(planner.Snapshot{ScarceHostFits: fits}, q.clock)
+	if plan.ScarcityWait.Kind != "" {
+		return "", "scarce_host_yield: " + plan.ScarcityWait.Detail
 	}
-	return "", "scarce_host_yield: hard single-host requirement not established"
+	return plan.ScarceHost, ""
 }
 
 func yieldMatches(j *Job) bool {
