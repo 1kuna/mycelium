@@ -99,7 +99,7 @@ check: [test, -s, result]
 		t.Helper()
 		cmd := exec.CommandContext(ctx, binary, "run", "--profile", "items", "--queue", server.URL, "--input", "item="+filepath.Join(checkout, "items", item), "--", arg)
 		cmd.Dir = checkout
-		cmd.Env = append(os.Environ(), "MYCE_TOKEN="+token, "MYCE_NOTIFY=")
+		cmd.Env = append(os.Environ(), "MYCE_TOKEN="+token)
 		var stderr bytes.Buffer
 		cmd.Stderr = &stderr
 		out, err := cmd.Output()
@@ -305,7 +305,7 @@ check: [true]
 		t.Fatal(err)
 	}
 	for _, name := range []string{"common", "common/child"} {
-		err := runProfile(context.Background(), path, nil, map[string]string{name: "file"}, "", "", "", "", "http://127.0.0.1:1", "fixture", io.Discard, io.Discard)
+		err := runProfile(context.Background(), path, nil, map[string]string{name: "file"}, "", "", "", "http://127.0.0.1:1", "fixture", io.Discard, io.Discard)
 		if exitCode(err) != 64 {
 			t.Errorf("overlap %q: %v", name, err)
 		}
@@ -315,7 +315,7 @@ check: [true]
 	var out bytes.Buffer
 	server := httptest.NewServer(http.HandlerFunc(refuseProfilePreparation))
 	defer server.Close()
-	err := runProfile(context.Background(), path, []string{"literal"}, map[string]string{"item": "file"}, "frozen", "", "", "", server.URL, "fixture", &out, io.Discard)
+	err := runProfile(context.Background(), path, []string{"literal"}, map[string]string{"item": "file"}, "frozen", "", "", server.URL, "fixture", &out, io.Discard)
 	if exitCode(err) != 69 {
 		t.Fatal(err)
 	}

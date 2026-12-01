@@ -15,7 +15,6 @@ import (
 	"testing"
 	"time"
 
-	"mycelium/internal/authoring"
 	"mycelium/internal/myce"
 )
 
@@ -277,11 +276,11 @@ check: [test, -s, result]
 	if data, err := os.ReadFile(dest); err != nil || string(data) != "profile on NAS" {
 		t.Fatalf("profile result: %s %v", data, err)
 	}
-	receiptPath := filepath.Join(root, ".mycelium", "receipts", authoring.Digest([]string{"demo", receipt.Key}), "receipt.json")
-	wait(t, ctx, func() bool {
-		var observed profileReceipt
-		return readProfileJSON(receiptPath, &observed) == nil && observed.Status == "succeeded" && observed.Observation == "not_armed"
-	})
+	output, err = command(ctx, "--profile", profilePath, "--key", "nas-profile").Output()
+	var observed profileReceipt
+	if err != nil || json.Unmarshal(output, &observed) != nil || observed.Status != "succeeded" || observed.JobID != receipt.JobID {
+		t.Fatalf("profile replay did not refresh the original receipt: %s %v", output, err)
+	}
 	output, err = command(ctx, "--", "sh", "-c", "echo failure >&2; exit 7").CombinedOutput()
 	var exit *exec.ExitError
 	if !errors.As(err, &exit) || exit.ExitCode() != 7 || !strings.Contains(string(output), "failure") {

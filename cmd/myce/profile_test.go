@@ -6,7 +6,6 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -16,7 +15,6 @@ import (
 	"runtime"
 	"strings"
 	"sync"
-	"syscall"
 	"testing"
 	"time"
 
@@ -91,7 +89,7 @@ check: [true]
 	}
 }
 
-func TestProfileDevReceiptRecoveryAndNotification(t *testing.T) {
+func TestProfileDevReceiptRecoveryAndWait(t *testing.T) {
 	root := t.TempDir()
 	profileDir := filepath.Join(root, ".mycelium", "profiles")
 	if err := os.MkdirAll(profileDir, 0700); err != nil {
@@ -117,36 +115,6 @@ check: [test, -s, result]
 `
 	path := filepath.Join(profileDir, "fixture.yaml")
 	if err := os.WriteFile(path, []byte(profile), 0600); err != nil {
-		t.Fatal(err)
-	}
-	notifierFIFO := filepath.Join(root, "notifier-fifo")
-	if err := syscall.Mkfifo(notifierFIFO, 0600); err != nil {
-		t.Fatal(err)
-	}
-	notifierPID := filepath.Join(root, "notifier-child")
-	defer func() {
-		if b, e := os.ReadFile(notifierPID); e == nil {
-			var pid int
-			if _, e = fmt.Sscanf(string(b), "%d", &pid); e == nil {
-				_ = syscall.Kill(pid, syscall.SIGTERM)
-			}
-		}
-	}()
-	notificationFile := filepath.Join(root, "notifications")
-	notifier := filepath.Join(root, "notify")
-	if err := os.WriteFile(notifier, []byte(fmt.Sprintf(`#!/bin/sh
-notification=%s
-pid_file=%s
-fifo=%s
-if [ "${1:-}" = --check ]; then test -p "$fifo"; exit $?; fi
-test -z "${MYCE_TOKEN:-}" || exit 99
-if [ ! -f "$pid_file" ]; then
- sh -c 'read value < "$1"' sh "$fifo" &
- echo "$!" > "$pid_file"
-fi
-cat >> "$notification"
-printf '\n' >> "$notification"
-`, shellArg(notificationFile), shellArg(notifierPID), shellArg(notifierFIFO))), 0700); err != nil {
 		t.Fatal(err)
 	}
 	binary := devTestBinary(t)
@@ -175,6 +143,11 @@ printf '\n' >> "$notification"
 		}
 		if e != nil {
 			t.Logf("profile exit: %v %s", e, stderr.String())
+		}
+		wantWake := r.Status == "queued" || r.Status == "running" || r.Status == "stopping" || r.Status == "paused"
+		if wantWake && (strings.Count(stderr.String(), "wake:") != 1 || !strings.Contains(stderr.String(), "wake: myce wait "+r.JobID+"\n")) ||
+			!wantWake && strings.Contains(stderr.String(), "wake:") {
+			t.Errorf("wake line for %s: %q", r.Status, stderr.String())
 		}
 		if bytes.Contains(out, []byte(token)) {
 			t.Fatal("receipt leaked credential")
@@ -216,43 +189,39 @@ printf '\n' >> "$notification"
 	if err != nil || queued.Spec.Class != urgent.Spec.Class || queued.Spec.Deadline == nil || !queued.Spec.Deadline.Equal(*urgent.Spec.Deadline) {
 		t.Fatalf("urgent queued spec: %+v %v", queued, err)
 	}
-	// A supplied notifier that is absent must never report armed.
-	missing, err := invoke("--key", "missing", "--notify", filepath.Join(root, "absent"), "--", "literal")
-	if exitCodeForTest(err) != 74 || missing.Delivery != "not_configured" || missing.Observation != "not_armed" {
-		t.Fatal("missing notifier armed", missing, err)
+	initial, err := invoke("--key", "initial", "--", "literal")
+	if err != nil || initial.JobID == "" {
+		t.Fatal("initial receipt", initial, err)
 	}
-	unchanged, err := d.Client().GetJob(ctx, missing.JobID)
-	if err != nil || unchanged.Spec.Class != "experiment" || unchanged.Spec.Deadline != nil || missing.Spec.Class != unchanged.Spec.Class || missing.Spec.Deadline != nil {
-		t.Fatalf("authored urgency: receipt=%+v job=%+v err=%v", missing.Spec, unchanged, err)
+	unchanged, err := d.Client().GetJob(ctx, initial.JobID)
+	if err != nil || unchanged.Spec.Class != "experiment" || unchanged.Spec.Deadline != nil || initial.Spec.Class != unchanged.Spec.Class || initial.Spec.Deadline != nil {
+		t.Fatalf("authored urgency: receipt=%+v job=%+v err=%v", initial.Spec, unchanged, err)
 	}
-	for _, upload := range missing.Uploads {
+	for _, upload := range initial.Uploads {
 		t.Fatal("accepted upload retained in receipt", upload)
 	}
-	dir := filepath.Join(root, ".mycelium", "receipts", authoring.Digest([]string{"test", missing.Key}))
+	dir := filepath.Join(root, ".mycelium", "receipts", authoring.Digest([]string{"test", initial.Key}))
 	if _, e := os.Stat(filepath.Join(dir, "source.tar")); !os.IsNotExist(e) {
 		t.Fatal("accepted upload copy retained", e)
 	}
-	// Recover that exact job with configured delivery and literal argv.
-	r, err := invoke("--key", "missing", "--notify", notifier, "--", "literal")
-	if err != nil || r.JobID != missing.JobID || r.Delivery == "not_configured" || r.Nonce == "" {
+	// Recover that exact job using its key and literal argv.
+	r, err := invoke("--key", "initial", "--", "literal")
+	if err != nil || r.JobID != initial.JobID || r.Nonce == "" {
 		t.Fatal("recovery", r, err)
 	}
-	recovered, err := invoke("--key", "missing", "--notify", notifier, "--", "literal")
+	recovered, err := invoke("--key", "initial", "--", "literal")
 	if err != nil || recovered.JobID != r.JobID {
 		t.Fatal("duplicate submit", recovered, err)
 	}
-	receiptPath := filepath.Join(root, ".mycelium", "receipts", authoring.Digest([]string{"test", r.Key}), "receipt.json")
-	wait(t, ctx, func() bool {
-		var current profileReceipt
-		return readProfileJSON(receiptPath, &current) == nil && current.DeliveryStatus == "delivered"
-	})
-	var delivered profileReceipt
-	if err = readProfileJSON(receiptPath, &delivered); err != nil {
-		t.Fatal(err)
+	waitJob := func(id string, code int) {
+		t.Helper()
+		cmd := exec.CommandContext(ctx, binary, "wait", "--queue", d.URL, id)
+		cmd.Env = append(os.Environ(), "MYCE_TOKEN="+token)
+		if output, err := cmd.CombinedOutput(); exitCodeForTest(err) != code {
+			t.Fatalf("wait on %s: %s %v", id, output, err)
+		}
 	}
-	if delivered.Status != "succeeded" || len(delivered.ResultReference) != 1 {
-		t.Fatal("result missing", delivered)
-	}
+	waitJob(r.JobID, 0)
 	dest := filepath.Join(root, "downloaded")
 	if err = d.Client().DownloadResult(ctx, r.JobID, "result", dest); err != nil {
 		t.Fatal(err)
@@ -261,35 +230,10 @@ printf '\n' >> "$notification"
 	if string(result) != "literal" {
 		t.Fatal("bad result", string(result))
 	}
-	wait(t, ctx, func() bool {
-		lock, e := profileLock(filepath.Join(dir, "watch.lock"))
-		if e != nil {
-			return false
-		}
-		lock.Close()
-		return true
-	})
-	childBytes, e := os.ReadFile(notifierPID)
-	if e != nil {
-		t.Fatal(e)
-	}
-	var childPID int
-	if _, e = fmt.Sscanf(string(childBytes), "%d", &childPID); e != nil || syscall.Kill(childPID, 0) != nil {
-		t.Fatal("notifier child did not survive for descriptor regression", e)
-	}
-	replay, err := invoke("--key", "missing", "--notify", notifier, "--", "literal")
-	if err != nil || replay.JobID != r.JobID {
+	replay, err := invoke("--key", "initial", "--", "literal")
+	if err != nil || replay.JobID != r.JobID || replay.Status != "succeeded" {
 		t.Fatal("completed replay", replay, err)
 	}
-	notifications, _ := os.ReadFile(notificationFile)
-	if bytes.Count(notifications, []byte("\n")) != 1 {
-		t.Fatal("duplicate notifier", string(notifications))
-	}
-	var n profileNotification
-	if err = json.Unmarshal(bytes.TrimSpace(notifications), &n); err != nil || n.Status != "succeeded" || n.JobID != r.JobID || n.DeliveryID == "" {
-		t.Fatal("notification", n, err)
-	}
-	// No notifier remains an honest not_configured, while observation is started.
 
 	// A new receipt root for the same intent adopts the terminal queue binding.
 	other := t.TempDir()
@@ -313,53 +257,20 @@ printf '\n' >> "$notification"
 	}
 	originalPath := path
 	path = otherPath
-	adopted, err := invoke("--key", "missing", "--notify", notifier, "--", "literal")
+	adopted, err := invoke("--key", "initial", "--", "literal")
 	path = originalPath
 	if err != nil || !adopted.SubmissionReused || adopted.JobID != r.JobID || adopted.Nonce == r.Nonce {
 		t.Fatal("cross-root terminal adoption", adopted, err)
 	}
-	adoptedReceipt := filepath.Join(other, ".mycelium", "receipts", authoring.Digest([]string{"test", "missing"}), "receipt.json")
-	wait(t, ctx, func() bool {
-		var saved profileReceipt
-		return readProfileJSON(adoptedReceipt, &saved) == nil && saved.DeliveryStatus == "suppressed" && saved.SubmissionReused
-	})
-	notifications, err = os.ReadFile(notificationFile)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var events []profileNotification
-	for _, line := range bytes.Split(bytes.TrimSpace(notifications), []byte("\n")) {
-		var event profileNotification
-		if err = json.Unmarshal(line, &event); err != nil {
-			t.Fatal(err)
-		}
-		events = append(events, event)
-	}
-	// Completion belongs to the queue job, not each checkout's receipt. This
-	// job was already delivered and collected before cross-root adoption.
-	if len(events) != 1 || events[0].DeliveryID != n.DeliveryID || events[0].JobID != r.JobID {
-		t.Fatal("cross-root replay repeated a collected completion", events)
-	}
-	unconfigured, err := invoke("--key", "no-notifier", "--", "literal")
-	if err != nil || unconfigured.Delivery != "not_configured" {
-		t.Fatal(unconfigured, err)
-	}
-	wait(t, ctx, func() bool {
-		var current profileReceipt
-		return readProfileJSON(filepath.Join(root, ".mycelium", "receipts", authoring.Digest([]string{"test", unconfigured.Key}), "receipt.json"), &current) == nil && current.Status == "succeeded"
-	})
-	// A result check failure must become a failed job and failed notification.
+	// A failed result check must make the ordinary waiter exit 1.
 	if err = os.WriteFile(path, []byte(strings.Replace(profile, "check: [test, -s, result]", "check: [false]", 1)), 0600); err != nil {
 		t.Fatal(err)
 	}
-	failed, err := invoke("--key", "bad-result", "--notify", notifier, "--", "literal")
+	failed, err := invoke("--key", "bad-result", "--", "literal")
 	if err != nil {
 		t.Fatal(err)
 	}
-	wait(t, ctx, func() bool {
-		var current profileReceipt
-		return readProfileJSON(filepath.Join(root, ".mycelium", "receipts", authoring.Digest([]string{"test", failed.Key}), "receipt.json"), &current) == nil && current.DeliveryStatus == "delivered" && current.Status == "failed"
-	})
+	waitJob(failed.JobID, 1)
 	if err = os.WriteFile(path, []byte(strings.Replace(profile, "os: "+runtime.GOOS, "os: plan9", 1)), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -387,7 +298,7 @@ printf '\n' >> "$notification"
 	}
 	job, err := d.Client().GetJob(ctx, r.JobID)
 	if err != nil || !job.FilesExpired {
-		t.Fatal("expiry status missing", job, err)
+		t.Fatal("expiry status initial", job, err)
 	}
 	for _, ref := range job.Spec.Files {
 		expired = nil
@@ -398,35 +309,11 @@ printf '\n' >> "$notification"
 	if err = os.WriteFile(path, []byte(profile), 0600); err != nil {
 		t.Fatal(err)
 	}
-	expiredReceipt, err := invoke("--key", "missing", "--notify", notifier, "--", "literal")
+	expiredReceipt, err := invoke("--key", "initial", "--", "literal")
 	if exitCodeForTest(err) != 65 || !expiredReceipt.FilesExpired || expiredReceipt.JobID != r.JobID {
 		t.Fatal("expired profile replay", expiredReceipt, err)
 	}
-	t.Log("local dev: frozen source, result check/download, receipt recovery, notification and fake-clock result expiry")
-	{
-		dir := filepath.Join(root, "failed-delivery")
-		if err := os.Mkdir(dir, 0700); err != nil {
-			t.Fatal(err)
-		}
-		hook := filepath.Join(dir, "notify")
-		if err := os.WriteFile(hook, []byte("#!/bin/sh\nexit 7\n"), 0700); err != nil {
-			t.Fatal(err)
-		}
-		// Rejection needs a fresh, unobserved job; the earlier job was already
-		// delivered and collected, so its notifier must no longer run.
-		fresh, err := d.Client().Submit(context.Background(), myce.Spec{Name: "unobserved", Project: "test", Run: myce.RunSpec{Command: []string{"true"}}, Needs: myce.ResourceNeeds{CPUCores: 1, MemoryGB: 1, Platform: myce.Platform{Required: []string{"cpu"}}}})
-		if err != nil {
-			t.Fatal(err)
-		}
-		receipt := profileReceipt{Key: "key", Project: "test", JobID: fresh.ID, Status: "running", Observation: "armed", Delivery: "armed"}
-		if err := observeProfile(context.Background(), d.Client(), dir, receipt, profileObserver{Notify: hook}); err == nil {
-			t.Fatal("delivery rejection hidden")
-		}
-		var saved profileReceipt
-		if err := readProfileJSON(filepath.Join(dir, "receipt.json"), &saved); err != nil || saved.Status != "succeeded" || saved.DeliveryStatus != "failed" || saved.Observation != "not_armed" || saved.Delivery == "armed" {
-			t.Fatal("delivery rejection changed computation state", saved, err)
-		}
-	}
+	t.Log("local dev: frozen source, result check/download, receipt recovery, wait and fake-clock result expiry")
 }
 
 func exitCodeForTest(err error) int {
@@ -490,14 +377,14 @@ check: [true]
 	}
 	short, cancelShort := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	var waitLog bytes.Buffer
-	err = runProfile(short, path, nil, nil, "stable", "", "", "", server.URL, "fixture", io.Discard, &waitLog)
+	err = runProfile(short, path, nil, nil, "stable", "", "", server.URL, "fixture", io.Discard, &waitLog)
 	cancelShort()
 	if exitCode(err) != 75 || !strings.Contains(err.Error(), "submission_busy") || !strings.Contains(err.Error(), "fixture holder") || !strings.Contains(waitLog.String(), "fixture holder") {
 		t.Fatal("held lock not waited for and named", err, waitLog.String())
 	}
 	held.Close()
 	var out bytes.Buffer
-	err = runProfile(context.Background(), path, nil, nil, "stable", "", "", "", server.URL, "fixture", &out, io.Discard)
+	err = runProfile(context.Background(), path, nil, nil, "stable", "", "", server.URL, "fixture", &out, io.Discard)
 	if exitCode(err) != 69 {
 		t.Fatal(err)
 	}
@@ -516,7 +403,7 @@ check: [true]
 		t.Fatal("stale preparation retained", err)
 	}
 	out.Reset()
-	if err = runProfile(context.Background(), path, nil, nil, "", "", "", "", server.URL, "fixture", &out, io.Discard); exitCode(err) != 69 {
+	if err = runProfile(context.Background(), path, nil, nil, "", "", "", server.URL, "fixture", &out, io.Discard); exitCode(err) != 69 {
 		t.Fatal(err)
 	}
 	var generated profileReceipt
@@ -528,7 +415,7 @@ check: [true]
 	}
 	defer os.Chmod(receipts, 0700)
 	out.Reset()
-	err = runProfile(context.Background(), path, nil, nil, "", "", "", "", server.URL, "fixture", &out, io.Discard)
+	err = runProfile(context.Background(), path, nil, nil, "", "", "", server.URL, "fixture", &out, io.Discard)
 	if exitCode(err) != 69 {
 		t.Fatal("existing automatic key attempted to stage again", err)
 	}
@@ -554,7 +441,7 @@ func TestProfileOSOnlyPrebuiltError(t *testing.T) {
 		t.Fatal(err)
 	}
 	p := authoring.Profile{Spec: myce.Spec{Name: "binary", Project: "test", Class: "experiment", Targets: []myce.ExecutionTarget{{OS: "linux"}}, Run: myce.RunSpec{Command: []string{"./program"}}}, Source: profileSource{Directory: "source"}, Check: []string{"true"}}
-	err := runPreparedProfile(context.Background(), root, p, []byte("binary-fixture"), nil, nil, "", "", "", "", "", "", io.Discard, io.Discard)
+	err := runPreparedProfile(context.Background(), root, p, []byte("binary-fixture"), nil, nil, "", "", "", "", "", io.Discard, io.Discard)
 	if err == nil || !strings.Contains(err.Error(), "declare portable: true if this runs on any arch, or name the arch") || strings.Contains(err.Error(), root) {
 		t.Fatalf("CLI lost actionable/sanitized reason: %v", err)
 	}
@@ -586,7 +473,7 @@ func TestProfileSubmissionRejectionCause(t *testing.T) {
 		t.Fatal("resolve API/client hid the dependency cause", err)
 	}
 	var out, diagnostics bytes.Buffer
-	err = runPreparedProfile(context.Background(), root, p, frozen, nil, nil, "rejected", "", "", "", server.URL, "rejection-token", &out, &diagnostics)
+	err = runPreparedProfile(context.Background(), root, p, frozen, nil, nil, "rejected", "", "", server.URL, "rejection-token", &out, &diagnostics)
 	want := "after.job must be a full producer job ID in the same project"
 	if exitCode(err) != 65 || !strings.Contains(err.Error(), "submission_rejected: job_files_invalid: "+want) {
 		t.Fatal("submission hid the typed cause", err, &diagnostics)

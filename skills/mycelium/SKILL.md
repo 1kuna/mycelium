@@ -83,7 +83,7 @@ to fix, not a setting. Host, device, target and platform selectors are
 preferences. Pin only for architecture or data residency, by setting
 `advanced.requirement_reasons.host` (or `device`, `target`, `platform`) to
 `"architecture: WHY"` or `"data_residency: WHY"`. A `placement_blocked`
-notice in status, wait or your wake names the setting to fix and a requeue
+notice in status or wait names the setting to fix and a requeue
 command.
 [Make a job portable](references/portability.md) has the recipes.
 
@@ -137,11 +137,9 @@ has the rest. Checkpoints hold job progress only, not results or caches.
 code. `myce wait JOB_A JOB_B` follows up to 256 jobs. Ctrl-C or `--timeout`
 stops watching while the jobs keep running. `wait --json` prints queue
 observations. Use `myce status JOB_ID --history` for detailed evidence.
-For long work, submit without
-waiting: in a T3 thread the job [wakes you](t3-binding.md) when it ends.
-If wake delivery stops, rerun the original submission with the same key.
-[Waiting](references/waiting.md#wait) covers stalled calls, observers and
-progress.
+For long work, submit without waiting and start the receipt's `wake:` command
+as one [background wait](t3-binding.md) in the submitting thread.
+[Waiting](references/waiting.md#wait) covers stalled calls and progress.
 
 ## 5. Status and holds
 
@@ -197,7 +195,7 @@ resize.
   Owner writes use installed authority (`--config QUEUE_CONFIG` on the queue
   host); the [operations runbook](https://github.com/1kuna/mycelium/blob/main/docs/operations.md)
   covers reservations, exclusions, queue policy, and publisher-side release signing.
-- [Other harnesses](t3-binding.md#other-harnesses) and the
+- [Completion wakes](t3-binding.md) and the
   [Python client](https://github.com/1kuna/mycelium/blob/main/clients/python/README.md).
 
 Keep the fleet credential private; jobs never inherit it. Report an

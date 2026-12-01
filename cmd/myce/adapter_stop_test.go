@@ -120,7 +120,7 @@ entries:
 		t.Fatal(err)
 	}
 	var out, diagnostics bytes.Buffer
-	err = runPreparedProfile(ctx, root, p, selected, nil, nil, "stop-fixture", filepath.Join(root, "absent-notifier"), "", "", d.URL, "adapter-stop-fixture", &out, &diagnostics)
+	err = runPreparedProfile(ctx, root, p, selected, nil, nil, "stop-fixture", "", "", d.URL, "adapter-stop-fixture", &out, &diagnostics)
 	if exitCode(err) != 74 {
 		t.Fatalf("submit: %v %s %s", err, &out, &diagnostics)
 	}

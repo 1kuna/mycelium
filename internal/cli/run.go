@@ -7,7 +7,6 @@ import (
 	"flag"
 	"fmt"
 	"math"
-	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -19,11 +18,11 @@ import (
 
 type RunEntry struct {
 	Authority
-	Profile, Adapter, Entry, Key, Notify, OutDir string
-	Args                                         []string
-	Inputs                                       map[string]string
-	Platform, Supersedes, Class, Deadline        *string
-	Wait, NotifySet                              bool
+	Profile, Adapter, Entry, Key, OutDir  string
+	Args                                  []string
+	Inputs                                map[string]string
+	Platform, Supersedes, Class, Deadline *string
+	Wait                                  bool
 }
 
 func (a CLI) run(ctx context.Context, args []string) (resultErr error) {
@@ -56,7 +55,6 @@ func (a CLI) run(ctx context.Context, args []string) (resultErr error) {
 		inputFlags = append(inputFlags, value)
 		return nil
 	})
-	notify := f.String("notify", os.Getenv("MYCE_NOTIFY"), "local notifier executable; must support --check and JSON on stdin")
 	if err := f.Parse(args); err != nil {
 		return err
 	}
@@ -82,7 +80,7 @@ func (a CLI) run(ctx context.Context, args []string) (resultErr error) {
 	if *profile != "" || *adapter != "" || *entry != "" || f.NArg() == 0 {
 		entryArgs := RunEntry{
 			Profile: *profile, Adapter: *adapter, Entry: *entry, Args: f.Args(),
-			Inputs: itemInputs, Key: *key, Notify: *notify, OutDir: *outDir, Wait: waitMode,
+			Inputs: itemInputs, Key: *key, OutDir: *outDir, Wait: waitMode,
 			Authority: *auth,
 		}
 		var unsupported string
@@ -102,8 +100,6 @@ func (a CLI) run(ctx context.Context, args []string) (resultErr error) {
 				entryArgs.Deadline = deadline
 			case "gpu", "cpu", "mem", "host-mem", "project", "priority", "name", "detach", "output":
 				unsupported = v.Name
-			case "notify":
-				entryArgs.NotifySet = true
 			}
 		})
 		if unsupported != "" {
@@ -116,8 +112,8 @@ func (a CLI) run(ctx context.Context, args []string) (resultErr error) {
 	if set["platform"] {
 		return errors.New("--platform requires an adapter entry")
 	}
-	if set["notify"] || len(itemInputs) > 0 {
-		return errors.New("--notify and --input require --profile or an adapter entry")
+	if len(itemInputs) > 0 {
+		return errors.New("--input requires --profile or an adapter entry")
 	}
 	if (*outDir == "") != (len(outputs) == 0) {
 		return failure(64, "--out and --output go together: myce run --out DIR --output NAME -- <command>")

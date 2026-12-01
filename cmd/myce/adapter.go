@@ -11,7 +11,7 @@ import (
 	"mycelium/internal/filestore"
 )
 
-func runAdapter(ctx context.Context, file, entry string, args []string, inputs map[string]string, key, notify, config, joining, address, token string, out, errOut io.Writer, overrides ...profileOverrides) error {
+func runAdapter(ctx context.Context, file, entry string, args []string, inputs map[string]string, key, config, joining, address, token string, out, errOut io.Writer, overrides ...profileOverrides) error {
 	root, err := os.Getwd()
 	if err != nil {
 		return err
@@ -46,5 +46,5 @@ func runAdapter(ctx context.Context, file, entry string, args []string, inputs m
 	if rel, e := filepath.Rel(root, abs); e == nil && filestore.PortablePath(rel) {
 		p.Source.AdapterFile = rel
 	}
-	return runPreparedProfile(ctx, root, p, selected, args, inputs, key, notify, config, joining, address, token, out, errOut, overrides...)
+	return runPreparedProfile(ctx, root, p, selected, args, inputs, key, config, joining, address, token, out, errOut, overrides...)
 }

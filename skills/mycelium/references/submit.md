@@ -144,7 +144,7 @@ preferences: Mycelium may still use another compatible worker. To make one a
 hard pin, set `advanced.requirement_reasons` with key `host`, `device`,
 `target` or `platform` and a value of `"architecture: WHY"` or
 `"data_residency: WHY"`. Waiting, urgency, a past incident or a familiar
-machine are not reasons. If a setting blocks placement, status and your wake
+machine are not reasons. If a setting blocks placement, status and wait
 show `placement_blocked` with the fix and a requeue command. Never set
 `MYCE_DEVICE` yourself.
 

@@ -130,7 +130,7 @@ func TestAdapterWholeParentFanOutGraph(t *testing.T) {
 		var out, diagnostics bytes.Buffer
 		// Missing notification configuration returns 74 after durable submit,
 		// keeping this queue test free of detached observer processes.
-		if err := runPreparedProfile(ctx, root, p, data, nil, nil, key, filepath.Join(root, "absent-notifier"), "", "", server.URL, "fanout-fixture", &out, &diagnostics); exitCode(err) != 74 {
+		if err := runPreparedProfile(ctx, root, p, data, nil, nil, key, "", "", server.URL, "fanout-fixture", &out, &diagnostics); exitCode(err) != 74 {
 			t.Fatalf("adapter submit: %v %s %s", err, &out, &diagnostics)
 		}
 		var receipt profileReceipt

@@ -243,7 +243,7 @@ const adapterDogfoodTimeout = 3 * time.Minute
 func adapterDogfoodRun(t *testing.T, ctx context.Context, d *myce.Dev, binary, root string, args ...string) *myce.Job {
 	t.Helper()
 	cmd := exec.CommandContext(ctx, binary, append([]string{"run", "--queue", d.URL}, args...)...)
-	cmd.Dir, cmd.Env = root, append(os.Environ(), "MYCE_TOKEN="+adapterDogfoodToken, "MYCE_NOTIFY=")
+	cmd.Dir, cmd.Env = root, append(os.Environ(), "MYCE_TOKEN="+adapterDogfoodToken)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()

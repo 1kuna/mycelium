@@ -47,7 +47,7 @@ shared_inputs:
 	server := httptest.NewServer(http.HandlerFunc(refuseProfilePreparation))
 	defer server.Close()
 	var out bytes.Buffer
-	err := runProfile(context.Background(), path, nil, nil, "shared", "", "", "", server.URL, "test", &out, io.Discard)
+	err := runProfile(context.Background(), path, nil, nil, "shared", "", "", server.URL, "test", &out, io.Discard)
 	if exitCode(err) != 69 {
 		t.Fatal(err)
 	}
@@ -72,7 +72,7 @@ shared_inputs:
 		t.Fatal(err)
 	}
 	out.Reset()
-	if err = runProfile(context.Background(), path, nil, nil, "shared", "", "", "", server.URL, "test", &out, io.Discard); exitCode(err) != 69 {
+	if err = runProfile(context.Background(), path, nil, nil, "shared", "", "", server.URL, "test", &out, io.Discard); exitCode(err) != 69 {
 		t.Fatal(err)
 	}
 	{
@@ -98,7 +98,7 @@ check: [true]
 			t.Fatal(err)
 		}
 		var out bytes.Buffer
-		err := runProfile(context.Background(), file, nil, nil, "legacy-prelaunch", "", "", "", server.URL, "fixture", &out, io.Discard)
+		err := runProfile(context.Background(), file, nil, nil, "legacy-prelaunch", "", "", server.URL, "fixture", &out, io.Discard)
 		if exitCode(err) != 69 {
 			t.Fatal(err, out.String())
 		}
@@ -151,7 +151,7 @@ check: [true]
 	invoke := func(arg string) profileReceipt {
 		t.Helper()
 		var out bytes.Buffer
-		err := runProfile(context.Background(), path, []string{arg}, map[string]string{"item": "item"}, "", "", "", "", server.URL, "test", &out, io.Discard)
+		err := runProfile(context.Background(), path, []string{arg}, map[string]string{"item": "item"}, "", "", "", server.URL, "test", &out, io.Discard)
 		if exitCode(err) != 69 {
 			t.Fatalf("prepare: %v %s", err, out.String())
 		}
@@ -238,7 +238,7 @@ shared_inputs: {runtime: {local: runtime, sha256: "` + tc.hash + `"` + tc.size +
 				t.Fatalf("resolve: %+v", findings)
 			}
 			var out bytes.Buffer
-			err = runProfile(context.Background(), path, nil, nil, "", "", "", "", server.URL, "test", &out, io.Discard)
+			err = runProfile(context.Background(), path, nil, nil, "", "", "", server.URL, "test", &out, io.Discard)
 			if tc.want != "" {
 				if err == nil || !strings.Contains(err.Error(), tc.want) {
 					t.Fatalf("got %v", err)
