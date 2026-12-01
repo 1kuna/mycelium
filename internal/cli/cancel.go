@@ -6,7 +6,6 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"time"
 
 	"mycelium/internal/myce"
 )
@@ -39,37 +38,7 @@ func (a CLI) cancel(ctx context.Context, args []string) error {
 		ctx, cancel = context.WithTimeout(ctx, *timeout)
 		defer cancel()
 	}
-	send := func() (myce.Cancellation, error) {
-		if keyed {
-			return c.CancelSubmission(ctx, *project, *key)
-		}
-		return c.Cancel(ctx, f.Arg(0))
-	}
-	ack, err := send()
-	if err != nil {
-		return err
-	}
-	for delay := time.Duration(0); *wait && ack.Release != nil && !released(ack); delay = min(3*time.Second, max(100*time.Millisecond, 2*delay)) {
-		if err = ctx.Err(); err != nil {
-			break
-		}
-		if err = sleep(ctx, delay); err != nil {
-			break
-		}
-		if ack.JobID != nil {
-			j, readErr := c.GetJob(ctx, *ack.JobID)
-			if readErr == nil && j.Cancellation != nil {
-				ack = *j.Cancellation
-				continue
-			}
-		}
-		next, sendErr := send()
-		if sendErr != nil {
-			err = sendErr
-			break
-		}
-		ack = next
-	}
+	ack, err := c.CancelAndConfirm(ctx, myce.CancelTarget{Job: f.Arg(0), Project: *project, Key: *key}, *wait)
 	if err != nil && !(ack.WillNotRun && errors.Is(err, ctx.Err())) {
 		return err
 	}
@@ -78,7 +47,7 @@ func (a CLI) cancel(ctx context.Context, args []string) error {
 			return err
 		}
 	}
-	if released(ack) {
+	if ack.Released() {
 		return nil
 	}
 	release := "unknown"
@@ -90,8 +59,4 @@ func (a CLI) cancel(ctx context.Context, args []string) error {
 		message = "timed out waiting for release"
 	}
 	return failure(75, fmt.Sprintf("cancel acknowledged but %s (release=%s). Run myce cancel --wait.", message, release))
-}
-
-func released(ack myce.Cancellation) bool {
-	return ack.WillNotRun && ack.Release != nil && (*ack.Release == "confirmed" || *ack.Release == "not_applicable")
 }

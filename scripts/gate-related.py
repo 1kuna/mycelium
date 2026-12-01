@@ -281,7 +281,8 @@ def select(base):
                 'TestInstallRepairsJoiningAddressWithSavedPin', 'TestEnrollmentReleaseSignedUpdatePreservesCatalogs'))
             continue
         if name in ('internal/myce/queue_service.go', 'internal/myce/queue_service_shared.go',
-                    'internal/myce/queue_startup.go', 'internal/myce/worker_startup.go'):
+                    'internal/myce/queue_startup.go', 'internal/myce/worker_startup.go',
+                    'internal/myce/node_runtime.go'):
             packages.setdefault(cli_directory, set()).update((
                 'TestDevStandaloneSmoke', 'TestInstalledServiceArgv', 'TestQueueBindStopIsSuccessful'))
             # Generic Run and Serve names match steady-state runtime tests
@@ -298,6 +299,9 @@ def select(base):
             if path.name == 'identify.go':
                 packages.setdefault(pathlib.Path('internal/filestore'), set()).add('TestFreezePathVerifiesAndCleansPartialFile')
             packages.setdefault(pathlib.Path('internal/myce'), set()).add('TestJobSourceExtractionAndInputCustody')
+            packages.setdefault(cli_directory, set()).add('TestScenarioWorker')
+            continue
+        if name == 'internal/myce/client_controls.go':
             packages.setdefault(cli_directory, set()).add('TestScenarioWorker')
             continue
         client_tests = {

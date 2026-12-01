@@ -4,6 +4,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"mycelium/internal/cli"
 	"os"
 	"path/filepath"
 	"strings"
@@ -72,7 +73,7 @@ func TestCommandUsageDoesNotExposeSecrets(t *testing.T) {
 // Temp files avoid blocking on a pipe when a command prints a large FlagSet.
 func captureUsageOutput(t *testing.T, args []string) (string, string, error) {
 	t.Helper()
-	return captureCLIOutput(t, func() error { return run(args) })
+	return captureCLIOutput(t, func() error { return cli.Run(args) })
 }
 
 func captureJoiningOutput(t *testing.T, command func() error) string {

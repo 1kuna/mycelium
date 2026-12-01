@@ -2,7 +2,6 @@ package main
 
 import (
 	"bytes"
-	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
@@ -10,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
+	"mycelium/internal/cli"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -113,11 +113,11 @@ func TestReleaseVersionRefusesWrongArtifactProtocolOrTarget(t *testing.T) {
 }
 
 func versionCommand(args []string) error {
-	_, err := queueCLI(os.Stdout, os.Stderr, false).Dispatch(context.Background(), "version", args)
+	err := cli.Run(append([]string{"version"}, args...))
 	return err
 }
 
 func releaseCommand(args []string) error {
-	_, err := queueCLI(os.Stdout, os.Stderr, false).Dispatch(context.Background(), "release", args)
+	err := cli.Run(append([]string{"release"}, args...))
 	return err
 }

@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"io"
 	"mycelium/internal/cli"
 	"net/http"
@@ -36,19 +35,15 @@ func TestWaitParentProcessHelper(t *testing.T) {
 		}
 		t.Fatal("child never read job")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	command := queueCLI(io.Discard, io.Discard, false)
 	auth := []string{"--queue", os.Getenv("MYCE_PARENT_TEST_QUEUE"), "--token", "fixture"}
-	var err error
+	args := append([]string{"wait"}, append(auth, "job", "--timeout", "5s")...)
 	if os.Getenv("MYCE_PARENT_TEST_COMMAND") == "run" {
-		_, err = command.Dispatch(ctx, "run", append(auth, "--", "true"))
-	} else {
-		_, err = command.Dispatch(ctx, "wait", append(auth, "job", "--timeout", "5s"))
+		args = append([]string{"run"}, append(auth, "--", "true")...)
 	}
+	err := cli.Run(args)
 	// Publish only complete contents; the parent reads as soon as exit exists.
 	exit := filepath.Join(dir, "exit")
-	if e := os.WriteFile(exit+".tmp", []byte(strconv.Itoa(exitCode(err))), 0600); e != nil {
+	if e := os.WriteFile(exit+".tmp", []byte(strconv.Itoa(cli.ExitStatus(err))), 0600); e != nil {
 		t.Fatal(e)
 	}
 	if e := os.Rename(exit+".tmp", exit); e != nil {

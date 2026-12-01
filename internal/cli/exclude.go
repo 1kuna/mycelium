@@ -4,9 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"net/url"
-	"os/user"
-	"time"
 
 	"mycelium/internal/myce"
 )
@@ -37,39 +34,17 @@ func (a CLI) exclude(ctx context.Context, args []string) error {
 	}
 	defer c.close()
 	if args[0] == "list" {
-		var records []myce.ComponentExclusion
-		readCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		defer cancel()
-		if err := c.Call(readCtx, "GET", "/api/exclusions", nil, &records); err != nil {
-			return err
-		}
-		active := []myce.ComponentExclusion{}
-		for _, p := range records {
-			if p.Active {
-				active = append(active, p)
-			}
-		}
-		return json.NewEncoder(a.Out).Encode(active)
-	}
-	if by == "" {
-		u, err := user.Current()
+		records, err := c.ActiveExclusions(ctx)
 		if err != nil {
 			return err
 		}
-		by = u.Username
+		return json.NewEncoder(a.Out).Encode(records)
 	}
-	var p myce.ComponentExclusion
-	readCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	err = c.Call(readCtx, "GET", "/api/exclusions/resolve?selector="+url.QueryEscape(f.Arg(0)), nil, &p)
-	cancel()
+	record, err := c.UpdateExclusion(ctx, myce.ComponentExclusionRequest{
+		Action: args[0], Selector: f.Arg(0), Reason: reason, SetBy: by,
+	})
 	if err != nil {
 		return err
 	}
-	r := myce.ComponentExclusionRequest{Action: args[0], Selector: p.Selector, Reason: reason, SetBy: by, IfRevision: &p.Revision}
-	writeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	if err := c.Call(writeCtx, "POST", "/api/exclusions", r, &p); err != nil {
-		return err
-	}
-	return json.NewEncoder(a.Out).Encode(p)
+	return json.NewEncoder(a.Out).Encode(record)
 }
