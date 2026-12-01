@@ -52,9 +52,9 @@ myce run --entry report --out accepted
   `--deadline RFC3339`.
 - Leave sizes out. Mycelium learns memory and cores from each job's own
   runs. On measured-memory routes a first run starts at its minimum.
-  Unified CUDA jobs without a comparable memory measurement may wait for
-  exclusive use of the memory pool. Declare a minimum only when it is a hard
-  requirement.
+  macOS jobs sized at the floor and unified CUDA jobs without a comparable
+  measurement may wait for exclusive use of the memory pool. Declare a
+  minimum only when it is a hard requirement.
 - Submit everything you know about now: `pieces:` for many items of one
   command, `after:` for later stages.
 

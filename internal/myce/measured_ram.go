@@ -14,6 +14,11 @@ func measuredDarwinMemory(m *Machine) bool {
 		slices.Contains(m.Capabilities, measuredDarwinMemoryCapability)
 }
 
+func (q *Queue) dedicatedDarwinMemory(m *Machine) bool {
+	return measuredDarwinMemory(m) && !ownerGated(m) &&
+		q.s.HostMaintenance[hostID(m)].role() == hostRoleNode
+}
+
 func measuredLinuxRAM(m *Machine) bool {
 	return m != nil && machineTarget(m).OS == "linux" &&
 		m.MemoryContainment != nil && m.MemoryContainment.State == "available" &&
