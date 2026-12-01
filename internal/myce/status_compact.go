@@ -218,6 +218,19 @@ func compactStatusJob(j *Job) Job {
 		RequirementReasons: compactRequirementReasons(j)}
 }
 
+func (q *Queue) compactStartupReason(stored *Job, reason string) string {
+	if reason == "recomputing admission diagnostics" {
+		reason = ""
+	}
+	if budget := q.startStatusBudget(stored); budget != "" {
+		if reason != "" {
+			reason += "; "
+		}
+		reason += budget
+	}
+	return reason
+}
+
 func compactRequirementReasons(j *Job) []RequirementReasonStatus {
 	if j.RequirementReasons != nil {
 		return j.RequirementReasons
@@ -448,6 +461,7 @@ func (q *Queue) compactStatusView(o *statusOptions, ctx context.Context, retaine
 			s.Jobs[id] = j
 		} else {
 			copy := compactStatusJob(j)
+			copy.Reason = q.compactStartupReason(j, copy.Reason)
 			s.Jobs[id] = &copy
 		}
 		// Filters affect returned rows, never the fleet's capacity/hold context.

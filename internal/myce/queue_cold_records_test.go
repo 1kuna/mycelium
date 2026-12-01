@@ -80,7 +80,6 @@ func TestCompactSettledJobSharesPinnedProjection(t *testing.T) {
 	key := "jobs/" + j.ID
 	if err := q.update(func() error {
 		stored := q.touchJob(j.ID)
-		q.touchJobReason(stored)
 		now := clock.Now()
 		stored.State, stored.ReleaseConfirmed, stored.FinishedAt = "succeeded", true, &now
 		stored.Efficiency = &JobEfficiency{WaitSeconds: map[string]float64{"capacity": 2}}
@@ -96,7 +95,7 @@ func TestCompactSettledJobSharesPinnedProjection(t *testing.T) {
 	}
 	var durable []byte
 	if err := q.db.QueryRow("SELECT data FROM queue_state WHERE key=?", key).Scan(&durable); err != nil || !cold.matches(durable) {
-		t.Fatalf("settled digest must match the durable row even with a view update: %v", err)
+		t.Fatalf("settled digest must match the durable row: %v", err)
 	}
 	if published.history.inputs != q.records.statusHistory[j.ID].inputs {
 		t.Fatal("writer and pinned reader have separate settled projections")

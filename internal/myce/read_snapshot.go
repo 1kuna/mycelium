@@ -299,13 +299,8 @@ func (q *Queue) publishReadRecords(next map[string][]byte) {
 }
 
 func (q *Queue) publishReadRecordChanges(next map[string][]byte, observationOnly bool) {
-	if q.records != nil && (len(q.records.reasons) > 0 || len(q.records.staleness) > 0) {
+	if q.records != nil && len(q.records.staleness) > 0 {
 		next = maps.Clone(next)
-		for id := range q.records.reasons {
-			if q.s.Jobs[id] != nil {
-				next["jobs/"+id] = []byte("view")
-			}
-		}
 		for id := range q.records.staleness {
 			if _, ok := q.s.WorkObservations[id]; ok {
 				next["work_observations/"+id] = []byte("view")
@@ -356,13 +351,6 @@ func (q *Queue) publishReadRecordChanges(next map[string][]byte, observationOnly
 		// Read snapshots include recomputable diagnostics; SQLite keeps decisions.
 		// Encode only the records already selected by the transaction journal.
 		if len(data) > 0 {
-			if id, ok := strings.CutPrefix(key, "jobs/"); ok {
-				_, view := q.records.reasons[id]
-				if j := q.s.Jobs[id]; j != nil && (view || q.startupPending(j) || q.startCapacityPaused(j)) {
-					q.invalidateJobSnapshot(id)
-					data, _ = json.Marshal(j)
-				}
-			}
 			if id, ok := strings.CutPrefix(key, "work_observations/"); ok {
 				_, view := q.records.staleness[id]
 				if p, exists := q.s.WorkObservations[id]; exists && (view || p.StaleReason != "") {

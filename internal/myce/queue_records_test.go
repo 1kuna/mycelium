@@ -39,23 +39,18 @@ func TestQueueRecordsViewAndDecisionRollback(t *testing.T) {
 	for _, viewFirst := range []bool{false, true} {
 		t.Run(map[bool]string{true: "view-first", false: "decision-first"}[viewFirst], func(t *testing.T) {
 			q, _ := fixture(t)
-			j := submit(t, q, spec("experiment"))
 			if err := q.update(func() error {
 				q.putWorkObservation("curve", WorkObservation{StaleReason: "original identity changed"})
 				return nil
 			}); err != nil {
 				t.Fatal(err)
 			}
-			reason := q.s.Jobs[j.ID].Reason
 			rejected := errors.New("reject mixed journals")
 			if err := q.update(func() error {
 				decision := func() {
-					q.touchJob(j.ID).DiagnosticCode = "decision"
 					q.touchCatalog("work_observations/curve")
 				}
 				view := func() {
-					q.touchJobReason(q.s.Jobs[j.ID])
-					q.s.Jobs[j.ID].Reason = "diagnostic"
 					q.touchCurveLabel("curve")
 					p := q.s.WorkObservations["curve"]
 					p.StaleReason = "component unavailable"
@@ -72,7 +67,7 @@ func TestQueueRecordsViewAndDecisionRollback(t *testing.T) {
 			}); !errors.Is(err, rejected) {
 				t.Fatal(err)
 			}
-			if q.s.Jobs[j.ID].Reason != reason || q.s.Jobs[j.ID].DiagnosticCode != "" || q.s.WorkObservations["curve"].StaleReason != "original identity changed" {
+			if q.s.WorkObservations["curve"].StaleReason != "original identity changed" {
 				t.Fatal("mixed diagnostic and decision rollback lost the original")
 			}
 		})

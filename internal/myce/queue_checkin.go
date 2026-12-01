@@ -437,8 +437,6 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 		}
 		body.next("checkin_maintain")
 		q.observeRestartService(c.contact)
-		// The periodic tick refreshes compact startup explanations. Detailed
-		// reads project their own explanation from the latest committed state.
 		q.maintainPass(true, &timing)
 		body.next("checkin_attempts")
 		reply.FleetInstructionProtocol, reply.FleetInstructionWaiting = fleetInstructionProtocol, q.fleetInstructionWaiting(hostID(&m))
