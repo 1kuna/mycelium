@@ -97,182 +97,125 @@ func runWithJoiningDiscovery(args []string, probe myce.MachineProbe, joiningDisc
 	if err := myce.GuardRootStartup(); err != nil {
 		return err
 	}
-	if len(args) > 0 && args[0] == "_command-exec" {
-		return myce.CommandExec(args[1:])
-	}
-
-	const usage = topLevelUsage
 	if len(args) == 0 {
-		return errors.New(usage)
+		return errors.New(topLevelUsage)
 	}
-	if args[0] == "help" || args[0] == "--help" || args[0] == "-h" {
-		fmt.Fprintln(os.Stdout, usage)
-		return nil
-	}
-	if args[0] == "dev" && len(args) > 1 && args[1] == "clock" {
-		return devClockCommand(args[2:], os.Stdout)
-	}
-	if args[0] == "dev" && len(args) > 1 && args[1] == "--" {
-		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-		defer stop()
-		return myce.DevCommandSession(ctx, args[2:], os.Stdin, os.Stdout, os.Stderr)
-	}
-	if args[0] == "version" || args[0] == "--version" || args[0] == "-v" {
-		_, err := queueCLI(os.Stdout, os.Stderr, false).Dispatch(context.Background(), "version", args[1:])
-		return err
-	}
-	if args[0] == "telemetry" {
-		return hostTelemetryCommand(context.Background(), args[1:], probe, os.Stdout)
-	}
-	if args[0] == "gpu-telemetry-client" {
-		return gpuTelemetryClientCommand(context.Background(), args[1:], os.Stdout)
-	}
-	if args[0] == "resident" {
-		return &myce.HTTPError{Code: "job_resident_retired", Message: "call a catalog model through /v1 or start a native sidecar (docs/services.md)"}
-	}
-	if args[0] == "fleet" {
-		return fleetCommand(context.Background(), args[1:], os.Stdout)
-	}
-	if args[0] == "fleet-apply" {
-		return runFleetApply(context.Background(), args[1:])
-	}
-	if args[0] == "skill" {
-		return skillCommand(args[1:], os.Stdout)
-	}
-	if args[0] == "release" {
-		_, err := queueCLI(os.Stdout, os.Stderr, false).Dispatch(context.Background(), "release", args[1:])
-		return err
-	}
-	if args[0] == "invite" {
-		return inviteCommand(args[1:])
-	}
-	if args[0] == "spec" {
-		return specCommand(args[1:], os.Stdout, os.Stderr)
-	}
-	if args[0] == "file" {
-		return fileCommand(args[1:])
-	}
-	if args[0] == "parity" {
-		return parityCommand(context.Background(), args[1:], os.Stdout)
-	}
-	if args[0] == "env" {
-		return environmentCommand(context.Background(), args[1:], os.Stdout)
-	}
-	if args[0] == "portability" {
-		return portabilityCommand(context.Background(), args[1:], os.Stdout)
-	}
-	if args[0] == "adapter" {
-		return adapterCommand(context.Background(), args[1:], os.Stdout, os.Stderr)
-	}
-	if args[0] == "extension" {
-		return extensionCommand(args[1:])
-	}
-	if args[0] == "worker" {
-		if len(args) > 1 && args[1] == "cache" {
-			ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-			defer stop()
-			return workerCacheCommand(ctx, args[2:], os.Stdout)
-		}
-		return workerEnvCommand(context.Background(), args[1:], os.Stdout)
-	}
-	if args[0] == "device" {
-		return deviceCommand(args[1:], os.Stdout)
-	}
-	if args[0] == "host" {
-		if len(args) > 1 && args[1] == "install" {
-			return setupCommand(args)
-		}
-		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-		defer stop()
-		_, err := queueCLI(os.Stdout, os.Stderr, false).Dispatch(ctx, args[0], args[1:])
-		return err
-	}
-	if args[0] == "resolve-custodian-startup" {
-		return resolveCustodianStartupCommand(args[1:])
-	}
-	if args[0] == "resolve-native" {
-		return resolveNativeCommand(args[1:])
-	}
-	if args[0] == "disable" || args[0] == "enable" {
-		return errors.New("retired host control; use myce host drain|disable|resume HOST")
-	}
-	if args[0] == "doctor" && hasEnrollmentFlag(args[1:], "--project") {
-		return projectDoctor(context.Background(), args[1:], os.Stdout, os.Stderr)
-	}
-	if args[0] == "install" || args[0] == "uninstall" || args[0] == "doctor" {
+	name, options := args[0], args[1:]
+	if name == "host" && len(options) > 0 && options[0] == "install" {
 		return setupCommand(args)
 	}
-	if args[0] == "detect" {
-		f := flag.NewFlagSet("detect", flag.ContinueOnError)
-		path := f.String("config", "", "installed worker config (no credentials read)")
-		if err := f.Parse(args[1:]); err != nil {
-			return err
-		}
-		if f.NArg() != 0 || *path == "" {
-			return errors.New("detect requires --config")
-		}
-		c, err := myce.ReadServiceConfig(*path)
-		if err != nil {
-			return err
-		}
-		ctx, cancel := myce.SetupTimeout(context.Background())
-		defer cancel()
-		d, err := myce.DetectServiceHardware(ctx, c, probe, myce.LocalGPUAccessProbe())
-		if err != nil {
-			return err
-		}
-		return json.NewEncoder(os.Stdout).Encode(d)
+	ctx := context.Background()
+	interruptible := false
+	switch name {
+	case "status", "pause", "resume", "wait", "submit", "cancel", "leave", "usage", "efficiency", "ledger", "logs", "policy", "reserve", "exclude", "host", "run", "result", "job":
+		interruptible = true
+	case "worker":
+		interruptible = len(options) > 0 && options[0] == "cache"
+	case "dev":
+		interruptible = len(options) > 0 && options[0] == "--"
+	case "queue":
+		interruptible = len(options) > 0 && (options[0] == "cutover" || options[0] == "rollback")
 	}
-	if args[0] == "credential" {
-		return credentialCommand(context.Background(), args[1:], os.Stdout)
-	}
-	if args[0] == "service" {
-		return serviceCommand(args[1:])
-	}
-
-	switch args[0] {
-	case "status", "pause", "resume", "wait", "submit", "cancel", "leave", "usage", "efficiency", "ledger", "logs", "policy", "reserve", "exclude":
-		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	if interruptible {
+		var stop context.CancelFunc
+		ctx, stop = signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 		defer stop()
-		if args[0] == "wait" {
-			return waitCommand(ctx, args[1:], os.Stdout, os.Stderr)
-		}
-		_, err := queueCLI(os.Stdout, os.Stderr, args[0] == "status").Dispatch(ctx, args[0], args[1:])
+	}
+	switch name {
+	case "_command-exec":
+		return myce.CommandExec(options)
+	case "help", "--help", "-h":
+		fmt.Fprintln(os.Stdout, topLevelUsage)
+		return nil
+	case "--version", "-v":
+		name = "version"
+		fallthrough
+	case "version", "release", "status", "pause", "resume", "submit", "cancel", "leave", "usage", "efficiency", "ledger", "logs", "policy", "reserve", "exclude", "host":
+		_, err := queueCLI(os.Stdout, os.Stderr, name == "status").Dispatch(ctx, name, options)
 		return err
-	}
-	if args[0] == "run" {
-		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-		defer stop()
-		return runCommand(ctx, args[1:], os.Stdout, os.Stderr)
-	}
-	if args[0] == "init" {
-		return initCommand(args[1:], os.Stdout, os.Stderr)
-	}
-	if args[0] == "result" {
-		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-		defer stop()
-		return resultCommand(ctx, args[1:], os.Stderr)
-	}
-
-	if args[0] == "job" {
-		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-		defer stop()
-		return jobCommand(ctx, args[1:], os.Stdout)
-	}
-
-	if args[0] == "model" {
-		return modelCommand(args[1:])
-	}
-	if args[0] == "queue" && len(args) > 1 && (args[1] == "cutover" || args[1] == "rollback") {
-		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-		defer stop()
-		return sharedQueueMigrationCommand(ctx, args[1], args[2:], os.Stdout)
-	}
-	switch args[0] {
-	case "dev", "queue", "join":
+	case "wait":
+		return waitCommand(ctx, options, os.Stdout, os.Stderr)
+	case "run":
+		return runCommand(ctx, options, os.Stdout, os.Stderr)
+	case "result":
+		return resultCommand(ctx, options, os.Stderr)
+	case "job":
+		return jobCommand(ctx, options, os.Stdout)
+	case "telemetry":
+		return hostTelemetryCommand(ctx, options, probe, os.Stdout)
+	case "gpu-telemetry-client":
+		return gpuTelemetryClientCommand(ctx, options, os.Stdout)
+	case "resident":
+		return &myce.HTTPError{Code: "job_resident_retired", Message: "call a catalog model through /v1 or start a native sidecar (docs/services.md)"}
+	case "fleet":
+		return fleetCommand(ctx, options, os.Stdout)
+	case "fleet-apply":
+		return runFleetApply(ctx, options)
+	case "skill":
+		return skillCommand(options, os.Stdout)
+	case "invite":
+		return inviteCommand(options)
+	case "spec":
+		return specCommand(options, os.Stdout, os.Stderr)
+	case "file":
+		return fileCommand(options)
+	case "parity":
+		return parityCommand(ctx, options, os.Stdout)
+	case "env":
+		return environmentCommand(ctx, options, os.Stdout)
+	case "portability":
+		return portabilityCommand(ctx, options, os.Stdout)
+	case "adapter":
+		return adapterCommand(ctx, options, os.Stdout, os.Stderr)
+	case "extension":
+		return extensionCommand(options)
+	case "worker":
+		if interruptible {
+			return workerCacheCommand(ctx, options[1:], os.Stdout)
+		}
+		return workerEnvCommand(ctx, options, os.Stdout)
+	case "device":
+		return deviceCommand(options, os.Stdout)
+	case "resolve-custodian-startup":
+		return resolveCustodianStartupCommand(options)
+	case "resolve-native":
+		return resolveNativeCommand(options)
+	case "disable", "enable":
+		return errors.New("retired host control; use myce host drain|disable|resume HOST")
+	case "doctor", "install", "uninstall":
+		if name == "doctor" && hasEnrollmentFlag(options, "--project") {
+			return projectDoctor(ctx, options, os.Stdout, os.Stderr)
+		}
+		return setupCommand(args)
+	case "detect":
+		return detectCommand(ctx, options, probe)
+	case "credential":
+		return credentialCommand(ctx, options, os.Stdout)
+	case "service":
+		return serviceCommand(options)
+	case "init":
+		return initCommand(options, os.Stdout, os.Stderr)
+	case "model":
+		return modelCommand(options)
+	case "dev":
+		if interruptible {
+			return myce.DevCommandSession(ctx, options[1:], os.Stdin, os.Stdout, os.Stderr)
+		}
+		if len(options) > 0 && options[0] == "clock" {
+			return devClockCommand(options[1:], os.Stdout)
+		}
+	case "queue":
+		if interruptible {
+			return sharedQueueMigrationCommand(ctx, options[0], options[1:], os.Stdout)
+		}
+	case "join":
 	default:
-		return &exitError{2, fmt.Errorf("unknown command %q\n%s", args[0], usage)}
+		return &exitError{2, fmt.Errorf("unknown command %q\n%s", name, topLevelUsage)}
 	}
+	return runtimeCommand(args, probe, joiningDiscovery)
+}
+
+func runtimeCommand(args []string, probe myce.MachineProbe, joiningDiscovery myce.Discovery) error {
 	f := flag.NewFlagSet(args[0], flag.ContinueOnError)
 	serviceConfigPath := f.String("service-config", "", "saved installed service configuration")
 	custodian := f.String("attempt-custodian", "", "internal detached attempt owner")
@@ -597,6 +540,28 @@ func runWithJoiningDiscovery(args []string, probe myce.MachineProbe, joiningDisc
 		return fmt.Errorf("unknown command %q", args[0])
 	}
 }
+func detectCommand(ctx context.Context, args []string, probe myce.MachineProbe) error {
+	f := flag.NewFlagSet("detect", flag.ContinueOnError)
+	path := f.String("config", "", "installed worker config (no credentials read)")
+	if err := f.Parse(args); err != nil {
+		return err
+	}
+	if f.NArg() != 0 || *path == "" {
+		return errors.New("detect requires --config")
+	}
+	c, err := myce.ReadServiceConfig(*path)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := myce.SetupTimeout(ctx)
+	defer cancel()
+	d, err := myce.DetectServiceHardware(ctx, c, probe, myce.LocalGPUAccessProbe())
+	if err != nil {
+		return err
+	}
+	return json.NewEncoder(os.Stdout).Encode(d)
+}
+
 func split(v string) []string {
 	out := []string{}
 	for _, v := range strings.Split(v, ",") {
