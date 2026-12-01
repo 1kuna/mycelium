@@ -729,8 +729,12 @@ func (q *Queue) plannerLaunchWait(j *Job, m *Machine, scan *placementScan) plann
 	}
 	if why := hostFitFailure(m, j.Spec.Needs.MemoryGB, j.Spec.Needs.HostMemoryGB); why != "" {
 		if why == "host memory" {
-			if room := q.plannerPoolCapacity(j, m); room.Kind != "" {
-				return room
+			// Preserve the capacity diagnosis for a measured pressure retry.
+			// An ordinary learned charge can exceed today's room and still fit the host.
+			if pooledMemory(j) && memoryPools(j).RAM.RetryFloorGB > 0 {
+				if room := q.plannerPoolCapacity(j, m); room.Kind != "" {
+					return room
+				}
 			}
 			allowance := q.poolAllowance(m)
 			if pooledMemory(j) && (allowance > 0 || m.hostMemoryAllowanceActive || m.HostMemoryBudgetMeasured) &&
