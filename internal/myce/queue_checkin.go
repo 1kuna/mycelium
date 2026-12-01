@@ -517,7 +517,7 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 			}
 		}
 		if m.Devices != nil {
-			q.checkinMachineAttempts(&m, reports, progresses, c.Recovering, &reply)
+			q.checkinMachineAttempts(&m, reports, progresses, c.Recovering, &reply, &timing)
 			q.settleMaintenance()
 			return nil
 		}
@@ -574,7 +574,7 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 			}
 		}
 		if !m.Leaving && !c.Recovering && workerMemoryHold(&m) == nil {
-			q.checkinPlannerOffers(&m, &reply)
+			q.checkinPlannerOffers(&m, &reply, &timing)
 		}
 		if m.Leaving && len(q.modelPlan(m.ID)) == 0 {
 			q.touchMachine(m.ID)

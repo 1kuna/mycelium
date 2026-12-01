@@ -36,7 +36,7 @@ type submissionRecord struct {
 	Created     *time.Time `json:"created,omitempty"`
 	RemovedAt   *time.Time `json:"removed_at,omitempty"`
 	CancelledAt *time.Time `json:"cancelled_at,omitempty"`
-	// Last durable answer, retained for 30 days after transactional job removal.
+	// Last durable answer, retained after transactional job removal.
 	Job *Job `json:"job,omitempty"`
 	// The history transaction left only a replay receipt and transferred any
 	// remaining collection to RetiredJobFiles.
@@ -69,42 +69,6 @@ func submissionFailure(expired bool) *HTTPError {
 	return &HTTPError{Status: 409, Code: "submission_key_conflict", Message: "submission key is already bound to a different job spec"}
 }
 
-// Called under the update lock before lookup, from maintenance, and before
-// persistence so the retained answer includes every committed job mutation.
-func (q *Queue) maintainSubmissions() {
-	if q.records == nil {
-		q.rebuildRecords()
-	}
-	now := q.clock.Now()
-	for id := range q.records.jobs {
-		if digest := q.records.bindings[id]; digest != "" {
-			record := q.touchSubmission(digest)
-			if record == nil || record.Kind != submissionBinding {
-				continue
-			}
-			if j := q.s.Jobs[id]; j != nil {
-				record.Job = j
-				record.RemovedAt = nil
-			} else if record.RemovedAt == nil {
-				removed := now
-				record.RemovedAt = &removed
-				q.records.keys.set(digest, time.Time{})
-			}
-		}
-	}
-	for _, digest := range q.records.keys.due(now) {
-		record := q.s.Submissions[digest]
-		if record == nil {
-			continue
-		}
-		if record.Kind == submissionBinding && q.s.Jobs[record.JobID] != nil {
-			continue
-		}
-		q.putSubmission(digest, &submissionRecord{Kind: submissionExpired})
-	}
-
-}
-
 // The caller holds the queue's update lock. CancelledAt remains set after a
 // reservation binds, so subsequent POSTs retain its spec-independent precedence.
 func (q *Queue) existingSubmission(s Spec, fingerprint string) (*Job, error) {
@@ -112,7 +76,6 @@ func (q *Queue) existingSubmission(s Spec, fingerprint string) (*Job, error) {
 		return nil, nil
 	}
 	digest := submissionDigest(s.Project, s.SubmissionKey)
-	q.expireSubmission(digest)
 	record := q.touchSubmission(digest)
 	if record == nil {
 		return nil, nil
@@ -139,15 +102,4 @@ func (q *Queue) existingSubmission(s Spec, fingerprint string) (*Job, error) {
 	}
 	copy := cloneJob(j)
 	return &copy, nil
-}
-
-// Lookup observes exact retention even while a large background expiry wave is
-// drained in small transactions. This uses only the requested record.
-func (q *Queue) expireSubmission(digest string) {
-	r := q.s.Submissions[digest]
-	if r == nil {
-		return
-	}
-	// The digest and durable answer are still read by replay/cancellation.
-	// Time alone cannot prove that a client has stopped depending on them.
 }
