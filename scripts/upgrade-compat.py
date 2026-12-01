@@ -305,6 +305,7 @@ def run(args):
             # Workers upgrade first. Previous workers can check in for custody,
             # and the queue refuses to give them fresh assignments.
             ("current worker completes previous work", lambda: first_work(previous[0], candidate[0], scratch / "current-work", tools, allow_additive_retry=True)),
+            ("previous worker spool", lambda: previous_worker_spool(candidate[0], scratch / "worker-spool")),
             ("saved config downgrade", lambda: downgrade(previous, candidate, scratch, tools)),
             ("worker + current/previous queue restarts", lambda: inventory_restarts(candidate, previous, scratch, tools)),
             ("running legacy checkpoint across queue upgrade", lambda: running_checkpoint_upgrade(candidate, previous, scratch, tools)),
@@ -598,6 +599,29 @@ def first_work(queue_binary, worker_binary, root, tools, *, allow_additive_retry
                        lambda value: not json.loads(value).get("attempts"))
             print("upgrade-compat: PASS adjacent-release command completed with confirmed release", flush=True)
 
+
+
+def previous_worker_spool(candidate, root):
+    spool = root / "worker"
+    spool.mkdir(parents=True)
+    (spool / ".myce-format").write_text("v3\n")
+    job_id = "a" * 32
+    session = "b" * 32
+    custodian = "c" * 32
+    name = f"state-attempt-{job_id}-1.json"
+    envelope = {"session": session, "fresh": False, "offset": 0, "schema_version": 1}
+    (spool / "state.json").write_text(json.dumps({**envelope, "attempts": [name]}))
+    # The previous worker persisted the whole assigned Job, including this
+    # queue-owned diagnostic. A running attempt can keep it until takeover.
+    child = {
+        **envelope, "custodian": custodian,
+        "job": {"id": job_id, "session": session, "machine": "spool-worker", "attempt": 1,
+                "state": "running", "admission_wait": {"capture_gaps": 1}},
+    }
+    (spool / name).write_text(json.dumps(child))
+    with process(candidate, "worker-spool", root) as reader:
+        reader.wait(timeout=20)
+    print("upgrade-compat: PASS previous worker spool reopened with exact attempt custody", flush=True)
 
 
 def downgrade(previous, candidate, scratch, tools):
