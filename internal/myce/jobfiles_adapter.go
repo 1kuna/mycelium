@@ -219,18 +219,7 @@ func publishJobFileGeneration(ctx context.Context, q *Queue, store jobfiles.Stor
 }
 
 func jobFileGeneration(save FileCheckpoint) jobfiles.Generation {
-	return jobfiles.Generation{Number: save.Generation, Files: jobFileManifest(save.Files)}
-}
-
-func jobFileManifest(files FileManifest) jobfiles.Manifest {
-	if files == nil {
-		return nil
-	}
-	out := make(jobfiles.Manifest, len(files))
-	for name, ref := range files {
-		out[name] = jobfiles.Ref(ref)
-	}
-	return out
+	return jobfiles.Generation{Number: save.Generation, Files: save.Files}
 }
 
 func publishJobFileMirror(j Job, dest string, open func(context.Context, jobfiles.Ref) (*os.File, error), progress func()) error {
@@ -285,7 +274,7 @@ func publishJobFileMirror(j Job, dest string, open func(context.Context, jobfile
 		attempt := strconv.Itoa(j.Attempt)
 		mirror := jobfiles.Mirror{
 			Path: filepath.Join(base, attempt), Stage: filepath.Join(base, ".delivery-"+attempt),
-			ReceiptName: receiptName, Receipt: receipt, Files: jobFileManifest(files), Resume: resume,
+			ReceiptName: receiptName, Receipt: receipt, Files: files, Resume: resume,
 			Open: open, SyncDir: syncDeliveryDirectory, Progress: progress,
 		}
 		if err := mirror.Publish(context.Background(), root); err != nil {

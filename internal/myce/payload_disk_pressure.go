@@ -57,7 +57,7 @@ type PayloadDiskPressure struct {
 }
 
 func (e *PayloadDiskPressure) valid() bool {
-	return e != nil && (FileRef{SHA256: e.Volume}).validate() == nil && e.TotalBytes > 0 && e.FreeBytes <= cacheFreeFloor(e.TotalBytes)
+	return e != nil && (FileRef{SHA256: e.Volume}).Validate() == nil && e.TotalBytes > 0 && e.FreeBytes <= cacheFreeFloor(e.TotalBytes)
 }
 
 type payloadDiskWait struct {

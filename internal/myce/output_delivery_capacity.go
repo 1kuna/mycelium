@@ -67,7 +67,7 @@ func (q *Queue) reserveDeliveryResult(ctx context.Context, r Result) (err error)
 			pressureStore.noteBlockedWrite(attemptCtx, r.OutputRefs, r.ID, pressureStatus.diskVolume, err)
 		}
 	}()
-	if err := r.OutputRefs.validate(); err != nil {
+	if err := r.OutputRefs.Validate(); err != nil {
 		return err
 	}
 	q.fileLifecycle.RLock()

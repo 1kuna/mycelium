@@ -13,18 +13,19 @@ import (
 	"strings"
 	"sync"
 
-	"gopkg.in/yaml.v3"
-	"mycelium/internal/filestore"
+	"mycelium/internal/jobfiles"
 	"mycelium/internal/myce"
+
+	"gopkg.in/yaml.v3"
 )
 
 type Profile struct {
 	myce.Spec   `yaml:",inline"`
-	Source      filestore.Source `yaml:"source"`
-	Check       []string         `yaml:"check"`
-	MemoryClass string           `yaml:"memory_class,omitempty"`
-	Adapter     bool             `yaml:"-"`
-	Native      *myce.Extension  `yaml:"-"`
+	Source      jobfiles.Source `yaml:"source"`
+	Check       []string        `yaml:"check"`
+	MemoryClass string          `yaml:"memory_class,omitempty"`
+	Adapter     bool            `yaml:"-"`
+	Native      *myce.Extension `yaml:"-"`
 }
 
 var advancedNoted sync.Map

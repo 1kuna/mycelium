@@ -185,7 +185,7 @@ func captureLegacyCheckpoint(ctx context.Context, root, parent, layout string, o
 	if err != nil {
 		return "", FileCheckpoint{}, errors.Join(err, RemoveOwnedTree(stage))
 	}
-	return stage, FileCheckpoint{Generation: generation.Number, Files: queueFileManifest(generation.Files)}, nil
+	return stage, FileCheckpoint{Generation: generation.Number, Files: generation.Files}, nil
 }
 
 func (w Worker) publishLegacyFileCheckpoint(ctx context.Context, j Job, parent string) (int64, error) {

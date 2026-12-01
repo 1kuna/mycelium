@@ -105,7 +105,7 @@ func collectOutputFiles(workdir string, outputs map[string]string, inputs FileMa
 		return nil, finalizationErrorFor("output_path", "", err)
 	}
 	defer root.Close()
-	names, err := jobfiles.ListOutputs(root, outputs, jobFileManifest(inputs))
+	names, err := jobfiles.ListOutputs(root, outputs, inputs)
 	if err != nil {
 		var failure *jobfiles.ResultManifestError
 		if errors.As(err, &failure) {

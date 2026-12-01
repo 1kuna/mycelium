@@ -153,7 +153,7 @@ func (q *Queue) storageKey(j *Job, m *Machine) *StorageKey {
 		key.Environment = extensionEnvironmentIdentity(*e, m)
 	} else {
 		source, ok := s.Files[".myce-source.tar"]
-		if s.Name == "" || s.Project == "" || ok && source.validate() != nil ||
+		if s.Name == "" || s.Project == "" || ok && source.Validate() != nil ||
 			!ok && (!plainCommandWork(s) || s.Run.Workdir != "") {
 			return nil
 		}
@@ -177,7 +177,7 @@ func (q *Queue) storageKey(j *Job, m *Machine) *StorageKey {
 	programSource := FileRef{}
 	if s.Program != nil {
 		programSource = s.Files[s.Program.File]
-		if programSource.validate() != nil {
+		if programSource.Validate() != nil {
 			return nil
 		}
 	}

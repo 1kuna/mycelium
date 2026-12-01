@@ -9,8 +9,6 @@ import (
 	"os"
 	"path/filepath"
 	"time"
-
-	"mycelium/internal/filestore"
 )
 
 type BlobRead struct {
@@ -60,7 +58,7 @@ func (b BlobRead) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(ref)
 		return
 	}
-	actual, err := filestore.Copy(r.Context(), io.Discard, f, ref.SizeBytes)
+	actual, err := Copy(r.Context(), io.Discard, f, ref.SizeBytes)
 	if err != nil || actual != ref {
 		blobUnavailable(w, "store_verify")
 		return

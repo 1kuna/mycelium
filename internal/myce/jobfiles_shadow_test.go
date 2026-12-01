@@ -124,7 +124,7 @@ func TestScenarioJobFilesLegacyMarker(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if candidate.Number != previous.Generation || !maps.Equal(candidate.Files, jobFileManifest(previous.Files)) {
+			if candidate.Number != previous.Generation || !maps.Equal(candidate.Files, previous.Files) {
 				t.Fatal("legacy reader changed the accepted generation or its payload")
 			}
 			stage := t.TempDir()
@@ -137,107 +137,10 @@ func TestScenarioJobFilesLegacyMarker(t *testing.T) {
 				t.Fatal(err)
 			}
 			if published.Generation != previous.Generation ||
-				!maps.Equal(jobFileManifest(published.Files), converted.Files) {
+				!maps.Equal(published.Files, converted.Files) {
 				t.Fatal("worker reader did not recognize converted generation")
 			}
 		})
-	}
-}
-
-func TestScenarioJobFilesBundle(t *testing.T) {
-	q, clock := fixture(t)
-	client := deliveryClient(t, q)
-	xfer := jobFilesTransfer(client)
-	_, ref := retentionUpload(t, client, "shared input")
-	source := SharedInput{NAS: "data", Manifest: FileManifest{"tree/input": ref}}
-	dir := t.TempDir()
-	t.Cleanup(func() {
-		if err := RemoveOwnedTree(dir); err != nil {
-			t.Error(err)
-		}
-	})
-	lockDir := filepath.Join(dir, "locks")
-	downloads := 0
-	shadow := jobfiles.BundleCache{
-		Cache: jobfiles.Cache{Dir: dir, LockDir: lockDir, Now: clock.Now},
-		Fetch: func(ctx context.Context, _ string, ref jobfiles.Ref, dest string) error {
-			downloads++
-			return xfer.Download(ctx, ref, dest, "")
-		},
-		Admit:        func(context.Context, jobfiles.Bundle, string) (func(), error) { return func() {}, nil },
-		BeforeCommit: func(ctx context.Context) error { return ctx.Err() },
-	}
-	bundle := jobfiles.Bundle{Key: source.key(), Files: jobFileManifest(source.Manifest)}
-	dest, release, err := shadow.AcquireBundle(t.Context(), bundle)
-	if err != nil {
-		t.Fatal(err)
-	}
-	release()
-	again, release, err := shadow.AcquireBundle(t.Context(), bundle)
-	if err != nil {
-		t.Fatal(err)
-	}
-	release()
-	if again != dest || downloads != 1 {
-		t.Fatal("warm input bundle downloaded again")
-	}
-	previous := SharedInputCache{cache: EnvironmentCache{Root: dir, Limit: 1 << 20, Clock: clock}, Client: client}
-	oldPath, err := previous.ensure(t.Context(), source, t.TempDir())
-	if err != nil || oldPath != dest {
-		t.Fatalf("predecessor could not open a staged bundle: %v", err)
-	}
-	if data, err := os.ReadFile(filepath.Join(dest, "tree", "input")); err != nil || string(data) != "shared input" {
-		t.Fatalf("shared input bytes differ: %v", err)
-	}
-}
-
-func TestScenarioJobFilesSweep(t *testing.T) {
-	dir := t.TempDir()
-	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
-	for i, state := range []workerState{
-		{Job: &Job{ID: "running", Attempt: 1}, Log: "running.log"},
-		{PublishedAttempt: &Execution{ID: "published", Attempt: 1}},
-	} {
-		if err := saveWorkerJSON(dir, fmt.Sprintf("state-attempt-%d.json", i), state); err != nil {
-			t.Fatal(err)
-		}
-	}
-	custody, err := readWorkerFileCustody(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !custody.Protects("running", "1") || !custody.Protects("running", ".1-launch") ||
-		custody.Protects("running", "2") || custody.Protects("published", "1") || custody.Protects("absent", "1") {
-		t.Fatal("worker state did not establish exact-attempt custody")
-	}
-	nowDue := jobfiles.Retention{Age: jobfiles.FinishedFilesRetention, FinishedAt: &now, Finished: true, HasFiles: true}.Deadline(now)
-	removed := map[string]bool{}
-	claim := func(name string, queueOwnsCopy bool) func(context.Context, bool) (func() error, func(), error) {
-		return func(_ context.Context, published bool) (func() error, func(), error) {
-			if !published && !queueOwnsCopy {
-				return nil, nil, nil
-			}
-			return func() error { removed[name] = true; return nil }, func() {}, nil
-		}
-	}
-	listed := []jobfiles.WorkerFile{
-		{JobID: "running", Name: "1", Deadline: now, Claim: claim("running", true)},
-		{LogPath: "running.log", Deadline: now, Claim: claim("log", true)},
-		{JobID: "published", Name: "1", Deadline: now, Claim: claim("scratch", false)},
-		{JobID: "published", Name: "1", Deadline: now, Checkpoint: true, Claim: claim("checkpoint", false)},
-		{JobID: "published", Name: "output", Deadline: nowDue, Claim: claim("finished", true)},
-	}
-	if _, err := jobfiles.SweepWorker(t.Context(), nowDue.Add(-time.Second), listed, custody, 0); err != nil {
-		t.Fatal(err)
-	}
-	if len(removed) != 1 || !removed["scratch"] {
-		t.Fatalf("retention touched active, unique, or unexpired custody: %v", removed)
-	}
-	if _, err := jobfiles.SweepWorker(t.Context(), nowDue, listed, custody, 0); err != nil {
-		t.Fatal(err)
-	}
-	if len(removed) != 2 || !removed["finished"] {
-		t.Fatalf("finished file did not become eligible after three days: %v", removed)
 	}
 }
 

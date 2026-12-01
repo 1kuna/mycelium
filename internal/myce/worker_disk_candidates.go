@@ -48,7 +48,7 @@ func (c *FileCache) cacheCandidates(ctx context.Context, timed bool) (diskBudget
 		if regular {
 			report.Bytes += info.Size()
 		}
-		if !regular || timed && partial || (FileRef{SHA256: hash}).validate() != nil {
+		if !regular || timed && partial || (FileRef{SHA256: hash}).Validate() != nil {
 			report.Protected = true
 			continue
 		}
@@ -201,7 +201,7 @@ func (c *SharedInputCache) budgetCandidates(ctx context.Context) (diskBudgetCand
 		key := entry.Name()
 		if entry.IsDir() && strings.HasSuffix(key, ".partial") {
 			stageKey := strings.TrimSuffix(key, ".partial")
-			if (FileRef{SHA256: stageKey}).validate() != nil {
+			if (FileRef{SHA256: stageKey}).Validate() != nil {
 				continue
 			}
 			path := filepath.Join(c.cache.Root, key)
@@ -224,7 +224,7 @@ func (c *SharedInputCache) budgetCandidates(ctx context.Context) (diskBudgetCand
 					return false, err
 				}
 				key := string(data)
-				if (FileRef{SHA256: key}).validate() != nil {
+				if (FileRef{SHA256: key}).Validate() != nil {
 					return false, errors.New("unknown partial owner")
 				}
 				use, err := mode.lock(&c.cache, key+".use")
@@ -265,7 +265,7 @@ func (c *SharedInputCache) budgetCandidates(ctx context.Context) (diskBudgetCand
 			}})
 			continue
 		}
-		if !entry.IsDir() || (FileRef{SHA256: key}).validate() != nil {
+		if !entry.IsDir() || (FileRef{SHA256: key}).Validate() != nil {
 			continue
 		}
 		path := filepath.Join(c.cache.Root, key)

@@ -31,7 +31,7 @@ func validateJobFiles(s Spec) error {
 	if err := validateModelSnapshots(s); err != nil {
 		return err
 	}
-	if err := s.Files.validate(); err != nil {
+	if err := s.Files.Validate(); err != nil {
 		return err
 	}
 	if len(s.Files) > 0 && (len(s.Inputs) > 0 || s.Run.Workdir != "") {
@@ -56,5 +56,5 @@ func validateJobFiles(s Spec) error {
 		}
 		all[n] = FileRef{SHA256: strings.Repeat("0", 64)}
 	}
-	return all.validate()
+	return all.Validate()
 }

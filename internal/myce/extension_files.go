@@ -169,9 +169,6 @@ func (w Worker) prepareExtensionFilesContext(ctx context.Context, j *Job, stateD
 	return nil
 }
 
-func stageJobFiles(files map[string]string, stage func(name, source string) error) error {
-	return stageJobFilesContext(context.Background(), files, stage)
-}
 func stageJobFilesContext(ctx context.Context, files map[string]string, stage func(name, source string) error) error {
 	// Two copies overlap the independent NAS reads/writes seen in dependent jobs,
 	// while bounding added load on shared storage. Join every active copy

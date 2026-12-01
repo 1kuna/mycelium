@@ -7,8 +7,6 @@ import (
 	"os"
 	"path/filepath"
 	"syscall"
-
-	"mycelium/internal/filestore"
 )
 
 type InputOptions struct {
@@ -16,7 +14,7 @@ type InputOptions struct {
 	Original           os.FileInfo
 	ResumeUnidentified bool
 	Admit              func(int64) error
-	Clone              func(*os.File, string) bool
+	TryClone           bool
 	Buffer             []byte
 }
 
@@ -36,7 +34,7 @@ func CopyInput(ctx context.Context, source *os.File, dest string, expected *Ref,
 		return Ref{}, err
 	}
 	if !before.Mode().IsRegular() || input.Original != nil && !sameInput(input.Original, before) {
-		return Ref{}, filestore.ErrIntegrity
+		return Ref{}, ErrIntegrity
 	}
 	size := before.Size()
 	if expected != nil {
@@ -44,7 +42,7 @@ func CopyInput(ctx context.Context, source *os.File, dest string, expected *Ref,
 			return Ref{}, err
 		}
 		if size != expected.SizeBytes {
-			return Ref{}, filestore.ErrIntegrity
+			return Ref{}, ErrIntegrity
 		}
 	}
 	finish(nil)
@@ -62,7 +60,7 @@ func CopyInput(ctx context.Context, source *os.File, dest string, expected *Ref,
 	var offset int64
 	if info, err := root.Lstat(name); err == nil {
 		if !info.Mode().IsRegular() || info.Size() > size || os.SameFile(info, before) {
-			return Ref{}, filestore.ErrIntegrity
+			return Ref{}, ErrIntegrity
 		}
 		if expected != nil || input.ResumeUnidentified {
 			offset = info.Size()
@@ -76,7 +74,7 @@ func CopyInput(ctx context.Context, source *os.File, dest string, expected *Ref,
 		}
 	}
 	mode := os.FileMode(0600) | before.Mode().Perm()&0111
-	if expected != nil && offset == 0 && input.Clone != nil && input.Clone(source, dest) {
+	if expected != nil && offset == 0 && input.TryClone && cloneInput(root, name, source) {
 		finish(nil)
 		finish = h.stage("verify")
 		if err := verifyAt(ctx, root, name, *expected); err != nil {
@@ -96,7 +94,7 @@ func CopyInput(ctx context.Context, source *os.File, dest string, expected *Ref,
 		return Ref{}, err
 	}
 	if !info.Mode().IsRegular() || info.Size() > size || os.SameFile(info, before) || offset != 0 && info.Size() != offset {
-		return Ref{}, filestore.ErrIntegrity
+		return Ref{}, ErrIntegrity
 	}
 	if offset == 0 && info.Size() != 0 {
 		if err := f.Truncate(0); err != nil {
@@ -119,7 +117,7 @@ func CopyInput(ctx context.Context, source *os.File, dest string, expected *Ref,
 	if h.Write != nil {
 		dst = h.Write(dst)
 	}
-	ref, err := filestore.ResumeCopy(ctx, dst, src, size, io.NewSectionReader(f, 0, offset), offset, input.Buffer)
+	ref, err := ResumeCopy(ctx, dst, src, size, io.NewSectionReader(f, 0, offset), offset, input.Buffer)
 	finish(err)
 	finish = h.stage("sync")
 	sync := f.Sync
@@ -136,15 +134,41 @@ func CopyInput(ctx context.Context, source *os.File, dest string, expected *Ref,
 		return Ref{}, err
 	}
 	if !sameInput(before, after) || expected != nil && ref != *expected {
-		return Ref{}, filestore.ErrIntegrity
+		return Ref{}, ErrIntegrity
 	}
-	copied, err := filestore.IdentifyOpen(ctx, f)
+	copied, err := IdentifyOpen(ctx, f)
 	if err != nil || copied != ref {
-		return Ref{}, errors.Join(err, filestore.ErrIntegrity)
+		return Ref{}, errors.Join(err, ErrIntegrity)
 	}
 	return ref, errors.Join(f.Chmod(mode), sync(), syncDir(root, "."))
 }
 
 func sameInput(a, b os.FileInfo) bool {
 	return b.Mode().IsRegular() && a.Size() == b.Size() && a.ModTime().Equal(b.ModTime()) && os.SameFile(a, b)
+}
+
+// CloneFile makes a verified-copy candidate using filesystem copy-on-write.
+// It reports false when the paths cannot be cloned or flushed.
+func CloneFile(source *os.File, dest string) bool {
+	root, err := os.OpenRoot(filepath.Dir(dest))
+	if err != nil {
+		return false
+	}
+	defer root.Close()
+	return cloneInput(root, filepath.Base(dest), source)
+}
+
+func cloneInput(root *os.Root, name string, source *os.File) bool {
+	if err := cloneFrom(root, name, source); err != nil {
+		return false
+	}
+	f, err := root.Open(name)
+	if err == nil {
+		err = errors.Join(f.Sync(), f.Close())
+	}
+	if err != nil {
+		_ = root.Remove(name)
+		return false
+	}
+	return true
 }

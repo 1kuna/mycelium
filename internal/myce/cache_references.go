@@ -46,7 +46,7 @@ func (a API) registerCacheReferences(mux *requestMux) {
 			return
 		}
 		if request.FileSHA != "" {
-			if request.Key != "" || request.Model != nil || request.ResidentModel != "" || (FileRef{SHA256: request.FileSHA}).validate() != nil {
+			if request.Key != "" || request.Model != nil || request.ResidentModel != "" || (FileRef{SHA256: request.FileSHA}).Validate() != nil {
 				respond(w, nil, errors.New("invalid file cache reference"))
 				return
 			}
@@ -59,7 +59,7 @@ func (a API) registerCacheReferences(mux *requestMux) {
 				respond(w, nil, errors.New("resident model reference cannot include a shared cache key or snapshot"))
 				return
 			}
-		} else if (FileRef{SHA256: request.Key}).validate() != nil {
+		} else if (FileRef{SHA256: request.Key}).Validate() != nil {
 			respond(w, nil, errors.New("invalid cache key"))
 			return
 		}

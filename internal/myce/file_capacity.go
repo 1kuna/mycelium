@@ -6,12 +6,13 @@ import (
 	"fmt"
 	"log"
 	"maps"
-	"mycelium/internal/jobfiles"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
+
+	"mycelium/internal/jobfiles"
 
 	tus "github.com/tus/tusd/v2/pkg/handler"
 )
@@ -289,7 +290,7 @@ func (v fileStoreObservation) status(ctx context.Context) *FileStoreStatus {
 // complete blobs and the already-declared part of tus uploads need no new space.
 // This is advisory, not a reservation; POST upload creation repeats admission.
 func (q *Queue) PreflightFileStore(ctx context.Context, files FileManifest) error {
-	if err := files.validate(); err != nil {
+	if err := files.Validate(); err != nil {
 		return err
 	}
 	if err := q.reclaimJobFilesContext(ctx, false); err != nil {
@@ -475,7 +476,7 @@ func (q *Queue) collectInterruptedUploads(requestCtx context.Context, discoverLe
 	}
 	attempted := false
 	for hash := range candidates {
-		if (FileRef{SHA256: hash}).validate() != nil {
+		if (FileRef{SHA256: hash}).Validate() != nil {
 			continue
 		}
 		if requestCtx.Err() != nil || attempted && q.fileReclaimUnderPressure() {
@@ -524,7 +525,7 @@ func (s *FileStore) findLegacyUnclaimedUploads(ctx context.Context, entries []os
 			return nil, err
 		}
 		hash, meta := strings.CutSuffix(entry.Name(), ".info")
-		if !meta || !entry.Type().IsRegular() || (FileRef{SHA256: hash}).validate() != nil {
+		if !meta || !entry.Type().IsRegular() || (FileRef{SHA256: hash}).Validate() != nil {
 			continue
 		}
 		if _, marked := markers[hash]; marked {

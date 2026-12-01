@@ -68,17 +68,17 @@ func (s SharedInput) validate() error {
 		if s.NAS == "" || !safeRelative(s.ManifestFile) || len(s.Manifest) > 0 || s.Archive != "" || s.UnpackedBytes <= 0 {
 			return errors.New("manifest_file requires NAS-relative tree and manifest paths, a manifest identity and unpacked_bytes")
 		}
-		return s.ref().validate()
+		return s.ref().Validate()
 	}
 	if len(s.Manifest) > 0 {
 		if s.NAS == "" || s.Archive != "" || s.SHA256 != "" || s.SizeBytes != 0 || s.UnpackedBytes != 0 {
 			return errors.New("tree manifest requires only a NAS path and file manifest")
 		}
-		if err := s.Manifest.validate(); err != nil {
+		if err := s.Manifest.Validate(); err != nil {
 			return err
 		}
 	} else {
-		if err := s.ref().validate(); err != nil {
+		if err := s.ref().Validate(); err != nil {
 			return err
 		}
 		if s.Archive != "" && s.Archive != "tar" && s.Archive != "tar.gz" {

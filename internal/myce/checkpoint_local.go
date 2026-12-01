@@ -50,7 +50,7 @@ type checkpointGeneration struct {
 // qualified allocation/custody protocol; never fall back to directory capture.
 func decodeGeneration(data []byte) (checkpointGeneration, error) {
 	var g checkpointGeneration
-	if len(data) > 1<<20 || json.Unmarshal(data, &g) != nil || g.Protocol != localFirstProtocol || g.Checkpoint.Generation <= 0 || len(g.Checkpoint.Files) != 1 || g.Checkpoint.Files.validate() != nil {
+	if len(data) > 1<<20 || json.Unmarshal(data, &g) != nil || g.Protocol != localFirstProtocol || g.Checkpoint.Generation <= 0 || len(g.Checkpoint.Files) != 1 || g.Checkpoint.Files.Validate() != nil {
 		return g, checkpointRefusal("checkpoint_generation_invalid", "expected a complete local-first-v1 generation manifest")
 	}
 	for name, ref := range g.Checkpoint.Files {

@@ -1,5 +1,4 @@
-// Package filestore publishes and opens immutable, content-addressed files.
-package filestore
+package jobfiles
 
 import (
 	"context"
@@ -14,16 +13,18 @@ import (
 	"syscall"
 )
 
-// Ref identifies bytes independently of their name or owner.
-type Ref struct {
+// FileRef identifies bytes independently of their name or owner.
+type FileRef struct {
 	SHA256    string `json:"sha256" yaml:"sha256"`
 	SizeBytes int64  `json:"size_bytes" yaml:"size_bytes"`
 }
 
+type Ref = FileRef
+
 var ErrIntegrity = errors.New("file does not match its SHA-256 and size")
 var errNotRegular = errors.New("file must be regular")
 
-func (r Ref) Validate() error {
+func (r FileRef) Validate() error {
 	hash, err := hex.DecodeString(r.SHA256)
 	if err != nil || len(hash) != sha256.Size || r.SHA256 != strings.ToLower(r.SHA256) || r.SizeBytes < 0 {
 		return errors.New("file requires lowercase SHA-256 and nonnegative size")
@@ -131,11 +132,11 @@ func (r cancelReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
-// Store keeps blobs directly in Dir. The owner controls directory lifetime,
+// blobStore keeps blobs directly in Dir. The owner controls directory lifetime,
 // admission, and collection. Readers own their returned descriptors.
-type Store struct{ Dir string }
+type blobStore struct{ Dir string }
 
-func (s Store) Open(ctx context.Context, ref Ref) (*os.File, error) {
+func (s blobStore) Open(ctx context.Context, ref Ref) (*os.File, error) {
 	if err := ref.Validate(); err != nil {
 		return nil, err
 	}
@@ -166,7 +167,7 @@ func openVerified(ctx context.Context, root *os.Root, name string, ref Ref) (*os
 }
 
 // Put verifies streamed bytes before publishing them under their digest.
-func (s Store) Put(ctx context.Context, ref Ref, src io.Reader) error {
+func (s blobStore) Put(ctx context.Context, ref Ref, src io.Reader) error {
 	if err := ref.Validate(); err != nil {
 		return err
 	}
@@ -180,7 +181,7 @@ func (s Store) Put(ctx context.Context, ref Ref, src io.Reader) error {
 
 // Import prefers a copy-on-write snapshot when the filesystem supports it.
 // reserve accounts for a full copy on filesystems that require one.
-func (s Store) Import(ctx context.Context, ref Ref, src *os.File, reserve func() (func(), error)) (*os.File, error) {
+func (s blobStore) Import(ctx context.Context, ref Ref, src *os.File, reserve func() (func(), error)) (*os.File, error) {
 	if err := ref.Validate(); err != nil {
 		return nil, err
 	}
@@ -220,7 +221,7 @@ func (s Store) Import(ctx context.Context, ref Ref, src *os.File, reserve func()
 
 // Materialize copies a cached blob into a private destination while verifying
 // the bytes that reach it. A miss or corrupt source leaves dest uncreated.
-func (s Store) Materialize(ctx context.Context, ref Ref, dest string, observe func(io.Reader) io.Reader) (bool, error) {
+func (s blobStore) Materialize(ctx context.Context, ref Ref, dest string, observe func(io.Reader) io.Reader) (bool, error) {
 	if err := ref.Validate(); err != nil {
 		return false, err
 	}
@@ -274,7 +275,7 @@ func (s Store) Materialize(ctx context.Context, ref Ref, dest string, observe fu
 	if err := target.Remove(name); err != nil {
 		return false, err
 	}
-	return true, syncDirectory(target)
+	return true, syncDir(target, ".")
 }
 
 // Verify before renaming so a bad write leaves any existing blob intact.
@@ -316,13 +317,5 @@ func publish(ctx context.Context, root *os.Root, name string, ref Ref) error {
 	if err := root.Rename(name, ref.SHA256); err != nil {
 		return err
 	}
-	return syncDirectory(root)
-}
-
-func syncDirectory(root *os.Root) error {
-	dir, err := root.Open(".")
-	if err != nil {
-		return err
-	}
-	return errors.Join(dir.Sync(), dir.Close())
+	return syncDir(root, ".")
 }

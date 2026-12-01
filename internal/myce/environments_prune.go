@@ -38,7 +38,7 @@ func (c *EnvironmentCache) evictionCandidates(exclude string) ([]EnvironmentPrun
 	out := []EnvironmentPruneEntry{}
 	for _, d := range entries {
 		key := d.Name()
-		if !d.IsDir() || key == exclude || (FileRef{SHA256: key}).validate() != nil {
+		if !d.IsDir() || key == exclude || (FileRef{SHA256: key}).Validate() != nil {
 			continue
 		}
 		st, err := os.Stat(filepath.Join(c.Root, key, "ready.json"))

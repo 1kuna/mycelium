@@ -55,7 +55,7 @@ func verifyStoredManifest(ctx context.Context, store *FileStore, ready bool, m F
 	if store == nil {
 		return errors.New("file store unavailable")
 	}
-	if err := m.validate(); err != nil {
+	if err := m.Validate(); err != nil {
 		return err
 	}
 	for _, ref := range m {
@@ -149,7 +149,7 @@ func (w Worker) prepareFileCheckpoint(j Job, stateDir string) (string, error) {
 			return "", err
 		}
 	} else if j.ResumeFiles != nil {
-		if err = j.ResumeFiles.Files.validate(); err != nil {
+		if err = j.ResumeFiles.Files.Validate(); err != nil {
 			return "", err
 		}
 		for name, ref := range j.ResumeFiles.Files {

@@ -3,11 +3,12 @@ package myce
 import (
 	"archive/tar"
 	"context"
-	"mycelium/internal/filestore"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"mycelium/internal/jobfiles"
 )
 
 func TestJobSourceExtractionAndInputCustody(t *testing.T) {
@@ -56,7 +57,7 @@ func TestJobSourceExtractionAndInputCustody(t *testing.T) {
 	if err = removeSourceInput(root, "dir-link/run"); err == nil {
 		t.Fatal("explicit input traversed source symlink")
 	}
-	if err = filestore.ValidateSourceNames(map[string]bool{"a": true, "b": true}, map[string]string{"a": ".", "b": "a/../escape"}); err == nil || !strings.Contains(err.Error(), "leaves") {
+	if err = jobfiles.ValidateSourceNames(map[string]bool{"a": true, "b": true}, map[string]string{"a": ".", "b": "a/../escape"}); err == nil || !strings.Contains(err.Error(), "leaves") {
 		t.Fatalf("escaped chained link: %v", err)
 	}
 }

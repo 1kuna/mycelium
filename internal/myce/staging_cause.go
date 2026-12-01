@@ -12,7 +12,7 @@ import (
 	"strings"
 	"syscall"
 
-	"mycelium/internal/filestore"
+	"mycelium/internal/jobfiles"
 )
 
 // StagingCause names logical inputs and operations, never expanded worker paths
@@ -84,7 +84,7 @@ func stagingErrorName(err error) string {
 		err  error
 		name string
 	}{
-		{filestore.ErrIntegrity, "identity_mismatch"},
+		{jobfiles.ErrIntegrity, "identity_mismatch"},
 		{errInputTransferUnreachable, "storage_unreachable"},
 		{context.DeadlineExceeded, "timeout"}, {errFileTransferStalled, "timeout"}, {errCheckpointIOTimeout, "timeout"}, {context.Canceled, "cancelled"},
 		{io.ErrUnexpectedEOF, "unexpected_EOF"}, {io.EOF, "EOF"},
@@ -178,7 +178,7 @@ func safeStagingCause(d *StagingCause) *StagingCause {
 	if d.Input != "" && !safeRelative(d.Input) {
 		return nil
 	}
-	if d.Blob != "" && (FileRef{SHA256: d.Blob}).validate() != nil {
+	if d.Blob != "" && (FileRef{SHA256: d.Blob}).Validate() != nil {
 		return nil
 	}
 	out := *d

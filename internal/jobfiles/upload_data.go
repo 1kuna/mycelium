@@ -15,8 +15,6 @@ import (
 	"syscall"
 	"time"
 
-	"mycelium/internal/filestore"
-
 	tus "github.com/tus/tusd/v2/pkg/handler"
 )
 
@@ -29,7 +27,7 @@ var errExcessUpload = errors.New("upload exceeds declared length")
 // only cost hashing the retained prefix. The staged bytes are authoritative.
 func loadDigest(root *os.Root, path string, data *os.File) (int64, hash.Hash) {
 	h := sha256.New()
-	f, err := filestore.OpenRegular(root, path+digestSuffix)
+	f, err := OpenRegular(root, path+digestSuffix)
 	if err != nil {
 		return 0, h
 	}
@@ -98,7 +96,7 @@ func appendUpload(ctx context.Context, root *os.Root, info tus.FileInfo, body io
 		return 0, err
 	}
 	if !before.Mode().IsRegular() || before.Size() != info.Offset {
-		return 0, filestore.ErrIntegrity
+		return 0, ErrIntegrity
 	}
 	f, err := root.OpenFile(path, os.O_RDWR, 0)
 	if err != nil {
@@ -110,7 +108,7 @@ func appendUpload(ctx context.Context, root *os.Root, info tus.FileInfo, body io
 		return 0, err
 	}
 	if !os.SameFile(before, opened) || opened.Size() != info.Offset {
-		return 0, filestore.ErrIntegrity
+		return 0, ErrIntegrity
 	}
 	h, err := digestThrough(ctx, root, path, f, info.Offset)
 	if err != nil {
@@ -146,7 +144,7 @@ func appendUpload(ctx context.Context, root *os.Root, info tus.FileInfo, body io
 func (u Uploads) publishUpload(ctx context.Context, root *os.Root, ref Ref) (bool, error) {
 	path := dataPath(ref.SHA256)
 	dest := filepath.Join("blobs", ref.SHA256)
-	f, err := filestore.OpenRegular(root, path)
+	f, err := OpenRegular(root, path)
 	fresh := false
 	switch {
 	case errors.Is(err, os.ErrNotExist):
@@ -161,7 +159,7 @@ func (u Uploads) publishUpload(ctx context.Context, root *os.Root, ref Ref) (boo
 			return false, uploadStorageError{"upload_verify", err}
 		}
 		if hex.EncodeToString(digest.Sum(nil)) != ref.SHA256 {
-			return false, uploadStorageError{"upload_verify", filestore.ErrIntegrity}
+			return false, uploadStorageError{"upload_verify", ErrIntegrity}
 		}
 		fresh, err = u.placeUpload(ctx, root, path, dest, ref, f)
 		if err != nil {

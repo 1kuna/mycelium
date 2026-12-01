@@ -16,8 +16,6 @@ import (
 	"slices"
 	"strings"
 	"syscall"
-
-	"mycelium/internal/filestore"
 )
 
 // Mirror is a single delivery attempt selected by the queue. Its receipt
@@ -77,7 +75,7 @@ func (m Mirror) Publish(ctx context.Context, root *os.Root) error {
 		}
 	}
 	if m.Progress != nil {
-		ctx = filestore.WithCopyProgress(ctx, m.Progress)
+		ctx = WithCopyProgress(ctx, m.Progress)
 	}
 	dirs := map[string]bool{m.Stage: true}
 	for _, name := range slices.Sorted(maps.Keys(m.Files)) {
@@ -184,22 +182,22 @@ func (m Mirror) verify(ctx context.Context, root *os.Root, dir string) error {
 		if !ok {
 			return errors.New("unexpected delivery file")
 		}
-		f, err := filestore.OpenRegular(root, path)
+		f, err := OpenRegular(root, path)
 		if err != nil {
 			return err
 		}
-		actual, err := filestore.Copy(ctx, mirrorProgress{io.Discard, m.Progress}, f, ref.SizeBytes)
+		actual, err := Copy(ctx, mirrorProgress{io.Discard, m.Progress}, f, ref.SizeBytes)
 		if err := errors.Join(err, f.Sync(), f.Close()); err != nil {
 			return err
 		}
 		if ref != actual {
-			return filestore.ErrIntegrity
+			return ErrIntegrity
 		}
 		count++
 		return nil
 	})
 	if err == nil && count != len(m.Files) {
-		err = filestore.ErrIntegrity
+		err = ErrIntegrity
 	}
 	return err
 }
@@ -277,14 +275,14 @@ func (m Mirror) copy(ctx context.Context, root *os.Root, src *os.File, dest, led
 
 func (m Mirror) resetOffset(root *os.Root, ledger string) error {
 	if ledger == "" {
-		return filestore.ErrIntegrity
+		return ErrIntegrity
 	}
 	digest, err := sha256.New().(encoding.BinaryMarshaler).MarshalBinary()
 	if err != nil {
-		return errors.Join(filestore.ErrIntegrity, err)
+		return errors.Join(ErrIntegrity, err)
 	}
 	data, _ := json.Marshal(mirrorOffset{Digest: digest})
-	return errors.Join(filestore.ErrIntegrity, m.writeRecord(root, ledger, data))
+	return errors.Join(ErrIntegrity, m.writeRecord(root, ledger, data))
 }
 
 func (m Mirror) writeRecord(root *os.Root, path string, data []byte) error {
@@ -320,7 +318,7 @@ func writeStageRecord(root *os.Root, path string, data []byte) error {
 }
 
 func openMirrorRecord(root *os.Root, name string, limit int64) ([]byte, error) {
-	f, err := filestore.OpenRegular(root, name)
+	f, err := OpenRegular(root, name)
 	if err != nil {
 		return nil, err
 	}

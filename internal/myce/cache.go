@@ -7,14 +7,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"mycelium/internal/filestore"
-	"mycelium/internal/jobfiles"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
 	"syscall"
+
+	"mycelium/internal/jobfiles"
 )
 
 // ModelCache reserves complete copy sizes under one admission lock.
@@ -331,7 +331,7 @@ func (c *ModelCache) Prepare(ctx context.Context, m Model) (string, error) {
 	}
 	if copyErr != nil {
 		r.State, r.Error = "paused", copyErr.Error()
-		if !m.FileStore && (errors.Is(copyErr, filestore.ErrIntegrity) || errors.Is(copyErr, errInvalidBundleCopy)) {
+		if !m.FileStore && (errors.Is(copyErr, jobfiles.ErrIntegrity) || errors.Is(copyErr, errInvalidBundleCopy)) {
 			r.State = "failed"
 			discardErr := c.discard(temp)
 			if discardErr == nil {

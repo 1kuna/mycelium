@@ -4,9 +4,9 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"mycelium/internal/filestore"
 	"strings"
 
+	"mycelium/internal/jobfiles"
 	"mycelium/internal/myce"
 )
 
@@ -51,7 +51,7 @@ func lowerAdapterPieces(p *Profile, pieces []Piece) error {
 		}
 		seen[piece.Key] = true
 		for dest, local := range piece.Inputs {
-			if !filestore.SourceInputName(dest) || strings.HasPrefix(dest, myce.PlainPiecePrefix) || local == "" {
+			if !jobfiles.SourceInputName(dest) || strings.HasPrefix(dest, myce.PlainPiecePrefix) || local == "" {
 				return fmt.Errorf("piece %s inputs require clean destination names and local paths", piece.Key)
 			}
 			inputs[myce.PlainPiecePrefix+piece.Key+"/"+dest] = local

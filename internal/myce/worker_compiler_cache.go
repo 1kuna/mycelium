@@ -174,7 +174,7 @@ func (c *workerCompilerCache) compilerObjects(ctx context.Context, root *os.Root
 			}
 			file := entry.Name()
 			if len(file) != 66 || file[:2] != name || file[64:] != "-a" && file[64:] != "-d" ||
-				(FileRef{SHA256: file[:64]}).validate() != nil || !entry.Type().IsRegular() {
+				(FileRef{SHA256: file[:64]}).Validate() != nil || !entry.Type().IsRegular() {
 				continue
 			}
 			info, err := entry.Info()

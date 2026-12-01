@@ -11,8 +11,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-
-	"mycelium/internal/filestore"
 )
 
 const (
@@ -75,7 +73,7 @@ func ReadMarker(dir string) (Marker, error) {
 		return Marker{}, err
 	}
 	defer root.Close()
-	file, err := filestore.OpenRegular(root, GenerationMarker)
+	file, err := OpenRegular(root, GenerationMarker)
 	if err != nil {
 		return Marker{}, err
 	}
@@ -300,7 +298,7 @@ func (x CheckpointTransfer) send(ctx context.Context, generation Generation) err
 	defer root.Close()
 	for _, name := range slices.Sorted(maps.Keys(generation.Files)) {
 		ref := generation.Files[name]
-		f, err := filestore.OpenRegular(root, name)
+		f, err := OpenRegular(root, name)
 		if err != nil {
 			return err
 		}

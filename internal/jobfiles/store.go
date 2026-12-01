@@ -11,12 +11,9 @@ import (
 	"os"
 	"path/filepath"
 	"time"
-
-	"mycelium/internal/filestore"
 )
 
-type Ref = filestore.Ref
-type Manifest = map[string]Ref
+type Manifest map[string]Ref
 
 func refForBytes(data []byte) Ref {
 	sum := sha256.Sum256(data)
@@ -38,12 +35,16 @@ func OpenStore(root string) (Store, error) {
 	return Store{Dir: root}, nil
 }
 
-func (s Store) blobs() filestore.Store {
-	return filestore.Store{Dir: filepath.Join(s.Dir, "blobs")}
+func (s Store) blobs() blobStore {
+	return blobStore{Dir: filepath.Join(s.Dir, "blobs")}
 }
 
 func (s Store) Open(ctx context.Context, ref Ref) (*os.File, error) {
 	return s.blobs().Open(ctx, ref)
+}
+
+func (s Store) Put(ctx context.Context, ref Ref, src io.Reader) error {
+	return s.blobs().Put(ctx, ref, src)
 }
 
 func (s Store) openBlob(hash string) (*os.File, error) {
@@ -55,7 +56,7 @@ func (s Store) openBlob(hash string) (*os.File, error) {
 		return nil, err
 	}
 	defer root.Close()
-	return filestore.OpenRegular(root, hash)
+	return OpenRegular(root, hash)
 }
 
 func syncDir(root *os.Root, path string) error {

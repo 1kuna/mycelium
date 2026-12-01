@@ -6,7 +6,6 @@ import (
 	"path/filepath"
 	"time"
 
-	"mycelium/internal/filestore"
 	"mycelium/internal/jobfiles"
 )
 
@@ -19,8 +18,8 @@ func serveAcceptedCheckpoint(w http.ResponseWriter, r *http.Request, store *File
 			return
 		}
 		store.restoreMissing(ref.SHA256)
-		blobs := filestore.Store{Dir: filepath.Join(store.root, "blobs")}
-		f, err := blobs.Open(r.Context(), filestore.Ref(ref))
+		blobs := jobfiles.Store{Dir: store.root}
+		f, err := blobs.Open(r.Context(), jobfiles.Ref(ref))
 		if err == nil {
 			defer f.Close()
 			serveAcceptedCheckpointBlob(w, r, f, ref)

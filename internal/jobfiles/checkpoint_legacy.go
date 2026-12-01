@@ -14,8 +14,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-
-	"mycelium/internal/filestore"
 )
 
 const (
@@ -30,7 +28,12 @@ func preservesLegacy(old *Generation, next Generation, floor int64) bool {
 	if old == nil {
 		return next.Number >= floor
 	}
-	if next.Number != max(1, old.Number) || len(next.Files) != len(old.Files)+1 {
+	return next.Number == max(1, old.Number) && SameLegacyPayload(*old, next)
+}
+
+// SameLegacyPayload compares the application files embedded in a generation.
+func SameLegacyPayload(old, next Generation) bool {
+	if len(next.Files) != len(old.Files)+1 {
 		return false
 	}
 	prefix := GenerationDir(next.Number) + "/legacy"
@@ -62,7 +65,7 @@ func ReadLegacy(ctx context.Context, dir, layout string, jobRoot bool) (Generati
 }
 
 func readLegacyLocalFirst(ctx context.Context, root *os.Root) (Generation, error) {
-	f, err := filestore.OpenRegular(root, GenerationMarker)
+	f, err := OpenRegular(root, GenerationMarker)
 	if err != nil {
 		return Generation{}, err
 	}
@@ -84,7 +87,7 @@ func readLegacyLocalFirst(ctx context.Context, root *os.Root) (Generation, error
 	if !ok || expected.SizeBytes > maxMarkerBytes || expected.Validate() != nil {
 		return Generation{}, ErrGenerationInvalid
 	}
-	f, err = filestore.OpenRegular(root, name)
+	f, err = OpenRegular(root, name)
 	if err != nil {
 		return Generation{}, err
 	}
@@ -93,7 +96,7 @@ func readLegacyLocalFirst(ctx context.Context, root *os.Root) (Generation, error
 		return Generation{}, err
 	}
 	if refForBytes(payload) != expected {
-		return Generation{}, filestore.ErrIntegrity
+		return Generation{}, ErrIntegrity
 	}
 	var saved struct {
 		Meta struct {
@@ -149,13 +152,13 @@ func readLegacyImplicit(ctx context.Context, root *os.Root, jobRoot bool) (Gener
 }
 
 func readLegacyFile(ctx context.Context, root *os.Root, name string) (Ref, int64, error) {
-	f, err := filestore.OpenRegular(root, name)
+	f, err := OpenRegular(root, name)
 	if err != nil {
 		return Ref{}, 0, err
 	}
 	defer f.Close()
 	if !strings.HasSuffix(name, ".json") {
-		ref, err := filestore.IdentifyOpen(ctx, f)
+		ref, err := IdentifyOpen(ctx, f)
 		return ref, 0, err
 	}
 	data, err := io.ReadAll(contextReader{ctx, f})
@@ -300,7 +303,7 @@ func copyLegacyFiles(ctx context.Context, src, dst *os.Root, stage string, files
 		if err := makeDirectories(dst, path.Dir(target)); err != nil {
 			return err
 		}
-		f, err := filestore.OpenRegular(src, name)
+		f, err := OpenRegular(src, name)
 		if err != nil {
 			return err
 		}

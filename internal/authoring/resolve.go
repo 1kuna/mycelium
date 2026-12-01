@@ -16,9 +16,10 @@ import (
 	"strconv"
 	"strings"
 
-	"gopkg.in/yaml.v3"
-	"mycelium/internal/filestore"
+	"mycelium/internal/jobfiles"
 	"mycelium/internal/myce"
+
+	"gopkg.in/yaml.v3"
 )
 
 // ReadJobSpec is the strict author-file decoder shared by submit and spec check.
@@ -185,7 +186,7 @@ func lowerInputs(s *myce.Spec, root, base string, found *SubmitterFindings) {
 		found.unstaged = append(found.unstaged, "files/"+name)
 		source := s.Inputs[name]
 		local := source
-		if base == "files-from" && !filestore.PortablePath(source) {
+		if base == "files-from" && !jobfiles.PortablePath(source) {
 			found.missing("inputs."+name, "input source must be relative and stay within "+base, "Use a relative input mapping under "+base+".", nil)
 			files[name] = placeholderRef(name, 1)
 			continue
@@ -225,7 +226,7 @@ const largeSourceMember = 16 << 20
 
 // sourceBundleFinding warns when large members dominate a source archive. It
 // lists the existing inventory (directory walk or Git tree) without hashing.
-func sourceBundleFinding(root string, src filestore.Source) (*myce.ResolveFinding, int64) {
+func sourceBundleFinding(root string, src jobfiles.Source) (*myce.ResolveFinding, int64) {
 	type member struct {
 		name string
 		size int64
@@ -240,7 +241,7 @@ func sourceBundleFinding(root string, src filestore.Source) (*myce.ResolveFindin
 	}
 	switch {
 	case src.Directory != "":
-		_ = filestore.WalkSourceDirectory(context.Background(), root, src.Directory, func(name, _ string, info os.FileInfo) error {
+		_ = jobfiles.WalkSourceDirectory(context.Background(), root, src.Directory, func(name, _ string, info os.FileInfo) error {
 			add(name, info.Size())
 			return nil
 		})

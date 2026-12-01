@@ -1,4 +1,4 @@
-package filestore
+package jobfiles
 
 import (
 	"errors"
@@ -12,5 +12,9 @@ func cloneFrom(root *os.Root, name string, src *os.File) error {
 	if err != nil {
 		return err
 	}
-	return errors.Join(unix.IoctlFileClone(int(f.Fd()), int(src.Fd())), f.Close())
+	err = errors.Join(unix.IoctlFileClone(int(f.Fd()), int(src.Fd())), f.Close())
+	if err != nil {
+		return errors.Join(err, root.Remove(name))
+	}
+	return nil
 }

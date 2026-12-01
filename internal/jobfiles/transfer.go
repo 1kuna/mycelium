@@ -9,8 +9,6 @@ import (
 	"os"
 	"path/filepath"
 	"syscall"
-
-	"mycelium/internal/filestore"
 )
 
 const blobPath = "/api/files/blobs/"
@@ -41,7 +39,7 @@ func (t Transfer) Has(ctx context.Context, ref Ref, purpose string) (present boo
 	switch response.StatusCode {
 	case http.StatusOK:
 		if response.ContentLength != ref.SizeBytes || response.Header.Get("ETag") != expectedTag(ref) {
-			return false, filestore.ErrIntegrity
+			return false, ErrIntegrity
 		}
 		return true, nil
 	case http.StatusNotFound, http.StatusGone:
@@ -103,21 +101,21 @@ func (t Transfer) Download(ctx context.Context, ref Ref, dest, endpoint string) 
 		return err
 	}
 	if !info.Mode().IsRegular() || info.Size() > ref.SizeBytes {
-		return filestore.ErrIntegrity
+		return ErrIntegrity
 	}
 	offset := info.Size()
 	finish(nil)
 	finish = func(error) {}
 	if offset == ref.SizeBytes && offset != 0 {
 		finish = h.stage("verify")
-		actual, err := filestore.IdentifyOpen(ctx, f)
+		actual, err := IdentifyOpen(ctx, f)
 		if err != nil {
 			return err
 		}
 		if actual == ref {
 			return nil
 		}
-		return filestore.ErrIntegrity
+		return ErrIntegrity
 	}
 	tag := expectedTag(ref)
 	headers := map[string]string{"If-Range": tag}
@@ -142,7 +140,7 @@ func (t Transfer) Download(ctx context.Context, ref Ref, dest, endpoint string) 
 		return t.Error(response, "download failed")
 	}
 	if response.Header.Get("ETag") != tag || response.ContentLength != ref.SizeBytes-offset {
-		return filestore.ErrIntegrity
+		return ErrIntegrity
 	}
 	finish(nil)
 	finish = h.stage("write")
@@ -162,7 +160,7 @@ func (t Transfer) Download(ctx context.Context, ref Ref, dest, endpoint string) 
 	if h.Write != nil {
 		dst = h.Write(dst)
 	}
-	actual, copyErr := filestore.ResumeCopy(ctx, dst, src, ref.SizeBytes, io.NewSectionReader(f, 0, offset), offset)
+	actual, copyErr := ResumeCopy(ctx, dst, src, ref.SizeBytes, io.NewSectionReader(f, 0, offset), offset)
 	finish(copyErr)
 	finish = h.stage("sync")
 	sync := f.Sync
@@ -175,7 +173,7 @@ func (t Transfer) Download(ctx context.Context, ref Ref, dest, endpoint string) 
 	finish(nil)
 	finish = h.stage("verify")
 	if actual != ref {
-		return errors.Join(filestore.ErrIntegrity, f.Truncate(0), sync())
+		return errors.Join(ErrIntegrity, f.Truncate(0), sync())
 	}
 	return nil
 }

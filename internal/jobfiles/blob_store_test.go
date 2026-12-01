@@ -1,4 +1,4 @@
-package filestore
+package jobfiles
 
 import (
 	"bytes"
@@ -12,7 +12,7 @@ import (
 )
 
 func TestPublishVerifiedBlob(t *testing.T) {
-	store := Store{Dir: t.TempDir()}
+	store := blobStore{Dir: t.TempDir()}
 	root, err := os.OpenRoot(store.Dir)
 	if err != nil {
 		t.Fatal(err)

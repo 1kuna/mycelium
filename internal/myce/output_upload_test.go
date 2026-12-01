@@ -364,7 +364,7 @@ func (c Client) uploadOutputFile(ctx context.Context, path string, ref FileRef) 
 	if ref.SizeBytes > fileUploadChunkSize {
 		return c.UploadFile(ctx, path, ref)
 	}
-	if err := ref.validate(); err != nil {
+	if err := ref.Validate(); err != nil {
 		return err
 	}
 	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)

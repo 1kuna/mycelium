@@ -148,7 +148,7 @@ func (e Extension) validate() error {
 	if err := validateExtensionJob(Spec{Outputs: names}); err != nil {
 		return err
 	}
-	if err := e.Assets.validate(); err != nil {
+	if err := e.Assets.Validate(); err != nil {
 		return err
 	}
 	if strings.Contains(e.DefaultClass, "/") {

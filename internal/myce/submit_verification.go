@@ -43,7 +43,7 @@ func verifySubmissionManifest(ctx context.Context, store *FileStore, manifest Fi
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := manifest.validate(); err != nil {
+	if err := manifest.Validate(); err != nil {
 		return err
 	}
 	if store == nil {

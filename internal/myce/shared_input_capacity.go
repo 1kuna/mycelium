@@ -92,7 +92,7 @@ func (c *SharedInputCache) refreshCapacityLocked() {
 			}
 			continue
 		}
-		if !entry.IsDir() || (FileRef{SHA256: key}).validate() != nil {
+		if !entry.IsDir() || (FileRef{SHA256: key}).Validate() != nil {
 			continue
 		}
 		n, err := environmentDiskUsage(filepath.Join(c.cache.Root, key))

@@ -8,8 +8,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-
-	"mycelium/internal/filestore"
 )
 
 type TrashEntry struct {
@@ -63,7 +61,7 @@ func (c Collection) retire(ctx context.Context, entry TrashEntry) (uint64, error
 			return 0, err
 		}
 		if info.Size() != entry.Ref.SizeBytes {
-			return 0, filestore.ErrIntegrity
+			return 0, ErrIntegrity
 		}
 		ok, err := check(ctx, info)
 		if err != nil || !ok {
@@ -90,7 +88,7 @@ func (c Collection) retire(ctx context.Context, entry TrashEntry) (uint64, error
 		return 0, err
 	}
 	if info.Size() != entry.Ref.SizeBytes {
-		return 0, filestore.ErrIntegrity
+		return 0, ErrIntegrity
 	}
 	ok, err := check(ctx, info)
 	if err != nil {
@@ -127,7 +125,7 @@ func (s Store) restoreTrash(ctx context.Context, root *os.Root, name string, ref
 	if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	f, err := filestore.OpenRegular(root, name)
+	f, err := OpenRegular(root, name)
 	if err != nil {
 		return err
 	}
@@ -139,6 +137,26 @@ func (s Store) restoreTrash(ctx context.Context, root *os.Root, name string, ref
 		return err
 	}
 	return restored.Close()
+}
+
+// TrashEntries indexes unique recovery names by path, without opening blobs.
+func (s Store) TrashEntries() (map[string]string, error) {
+	dir := filepath.Join(s.Dir, "trash")
+	entries, err := os.ReadDir(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]string{}
+	for _, entry := range entries {
+		hash, _, ok := strings.Cut(entry.Name(), ".")
+		if ok && (Ref{SHA256: hash}).Validate() == nil {
+			out[filepath.Join(dir, entry.Name())] = hash
+		}
+	}
+	return out, nil
 }
 
 // Restore recovers a predecessor or interrupted sweep's unique trash entry

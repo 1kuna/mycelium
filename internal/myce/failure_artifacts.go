@@ -387,7 +387,7 @@ func validateDiagnosticManifest(keep []KeepFile, d *AttemptDiagnostics) error {
 	if d == nil {
 		return nil
 	}
-	if err := d.Files.validate(); err != nil {
+	if err := d.Files.Validate(); err != nil {
 		return err
 	}
 	if len(d.Files) < 2 {

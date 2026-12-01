@@ -19,7 +19,7 @@ const sharedInputBlobRecoveryPath = "/api/workers/shared-input-blob-recovery"
 func (a API) registerSharedInputRecovery(mux *requestMux) {
 	mux.HandleFunc("GET /api/workers/shared-input-recovery", func(w http.ResponseWriter, r *http.Request) {
 		key := r.URL.Query().Get("key")
-		if (FileRef{SHA256: key}).validate() != nil {
+		if (FileRef{SHA256: key}).Validate() != nil {
 			respond(w, nil, errors.New("invalid shared input key"))
 			return
 		}
@@ -30,7 +30,7 @@ func (a API) registerSharedInputRecovery(mux *requestMux) {
 		query := r.URL.Query()
 		size, err := strconv.ParseInt(query.Get("size"), 10, 64)
 		ref := FileRef{SHA256: query.Get("hash"), SizeBytes: size}
-		if err != nil || ref.validate() != nil {
+		if err != nil || ref.Validate() != nil {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
@@ -93,7 +93,7 @@ func (q *Queue) sharedInputBlobRecoverable(ctx context.Context, ref FileRef) boo
 }
 
 func (c Client) verifySharedInputBlob(ctx context.Context, ref FileRef) error {
-	if err := ref.validate(); err != nil {
+	if err := ref.Validate(); err != nil {
 		return err
 	}
 	path := sharedInputBlobRecoveryPath + "?hash=" + ref.SHA256 + "&size=" + strconv.FormatInt(ref.SizeBytes, 10)

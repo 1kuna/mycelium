@@ -5,11 +5,12 @@ import (
 	"errors"
 	"log"
 	"maps"
-	"mycelium/internal/jobfiles"
 	"os"
 	"path/filepath"
 	"slices"
 	"time"
+
+	"mycelium/internal/jobfiles"
 )
 
 // Finished jobs' files are kept for 3 days, then reclaimed (MY-47). An explicit
@@ -706,7 +707,7 @@ func (q *Queue) collectPublishedFiles(requestCtx context.Context, need uint64) (
 		upload, bundle bool
 	}
 	current := jobfiles.Store{Dir: store.root}
-	leftovers, err := store.trashEntries()
+	leftovers, err := current.TrashEntries()
 	if err != nil {
 		return 0, err
 	}
@@ -753,7 +754,7 @@ func (q *Queue) collectPublishedFiles(requestCtx context.Context, need uint64) (
 			return 0, requestCtx.Err()
 		}
 		ref := FileRef{SHA256: hash}
-		if ref.validate() != nil {
+		if ref.Validate() != nil {
 			continue
 		}
 		if st, err := os.Lstat(store.blob(ref)); err == nil {
