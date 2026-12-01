@@ -1,11 +1,11 @@
 package myce
 
 import (
-	"slices"
-	"sort"
 	"strings"
 	"sync/atomic"
 	"time"
+
+	"mycelium/internal/planner"
 )
 
 func hostID(m *Machine) string {
@@ -124,242 +124,117 @@ func (q *Queue) hostReleases(m *Machine, gpu, host float64, priority string, ide
 // m's host: RAM through hostRoomAfter, cores through cpuAfterReleases. The
 // caller's already planned releases are credited the same way, once.
 func (q *Queue) hostReleasesWithVictims(m *Machine, gpu, host float64, demand Spec, releasedJobs map[*Job]bool, releasedSlots map[*ModelSlot]bool, releasePreparation bool, pooledReclaim *placementPlan, canStop func(*Job) bool) ([]*Job, []*ModelSlot, bool) {
-	// A reduced allowance or growing holder may leave the host over budget.
-	// Its signed ledger debt must be repaid by releases, not used to disable
-	// the very release plan that can make higher-tier demand fit (MY-56).
+	// Preserve the worker's admission facts. The planner may project release
+	// capacity but can't authorize an offer until the exact release arrives.
 	if host == 0 && (strings.HasPrefix(m.MemoryEnforcement, "memory ceilings enforced") || m.HostMemoryBudgetGB > 0 || m.EffectiveHostMemoryBudgetGB > 0) {
 		return nil, nil, false
 	}
-	cores := demand.Needs.cores()
-	// Only legacy preparations inherit a core when a worker loses its last
-	// execution. Independently charged builds retain their core throughout.
-	executions, builds := map[string]int{}, map[string]int{}
-	for _, p := range q.s.PreparationPlans {
-		if owner := q.s.Machines[p.Machine]; p.Started && p.CPUCores == 0 && !(releasePreparation && p.Machine == m.ID) && owner != nil && hostID(owner) == hostID(m) {
-			builds[p.Machine]++
-		}
-	}
-	selected := map[string]int{}
-	freedCPU := func(jobs []*Job, slots []*ModelSlot) int {
-		clear(selected)
-		freed := 0
-		for _, j := range jobs {
-			freed += jobCPUCharge(j, m)
-			if builds[j.Machine] > 0 {
-				selected[j.Machine]++
-			}
-		}
-		for _, s := range slots {
-			freed++
-			if builds[s.Machine] > 0 {
-				selected[s.Machine]++
-			}
-		}
-		for worker, count := range selected {
-			if count == executions[worker] {
-				freed--
-			}
-		}
-		return freed
-	}
-	cpuOK := func(jobs []*Job, slots []*ModelSlot) bool {
-		copy := *m
-		copy.CPUInUseCores = max(0, m.CPUInUseCores-freedCPU(jobs, slots))
-		copy.FreeCPUCores = max(0, copy.EffectiveCPUCores-copy.CPUInUseCores)
-		return cores == 0 || cpuAllocationFits(&copy, cores)
-	}
-	// Room after the caller's releases; each candidate adds its own return.
-	unreleasedRoom := m.FreeHostMemoryGB - m.hostReservationDebtGB
-	base := unreleasedRoom
-	for j := range releasedJobs {
-		base += q.jobRelease(m, j)
-	}
-	for s := range releasedSlots {
-		base += q.slotRelease(m, s)
-	}
-	jobRAM, slotRAM := map[*Job]float64{}, map[*ModelSlot]float64{}
-	ramAfter := func(jobs []*Job, slots []*ModelSlot) float64 {
-		room := base
-		for _, j := range jobs {
-			room += jobRAM[j]
-		}
-		for _, s := range slots {
-			room += slotRAM[s]
-		}
-		return room
-	}
-	room := ramAfter(nil, nil)
 	if host > 0 && (!m.HostMemoryMeasured || m.HostMemoryError != "") {
 		return nil, nil, false
 	}
-	need := 0.0
-	if host > 0 {
-		need = hostNeed(m, gpu, host)
+	cores := demand.Needs.cores()
+	if !m.cpuLedger && !cpuAllocationFits(m, cores) ||
+		m.cpuLedger && (m.CapabilityProfile == nil || m.CapabilityProfile.LogicalCPUs <= 0 || m.CPUCapacityReason != "" || cores > m.EffectiveCPUCores) {
+		return nil, nil, false
 	}
-	if (host == 0 || room >= need) && cpuOK(nil, nil) {
+	room := m.FreeHostMemoryGB - m.hostReservationDebtGB
+	h := planner.HostRelease{FreeGB: room, RAMCapacityGB: m.HostAvailableMemoryGB, CoreCapacity: m.EffectiveCPUCores,
+		AlreadyReleasing: len(releasedJobs)+len(releasedSlots) > 0}
+	if m.cpuLedger {
+		h.CoreDeficit = max(0, m.CPUInUseCores+cores-m.EffectiveCPUCores)
+	}
+	if m.EffectiveHostMemoryBudgetGB > 0 {
+		h.RAMCapacityGB = min(h.RAMCapacityGB, m.EffectiveHostMemoryBudgetGB)
+	}
+	if host > 0 {
+		h.NeedGB = hostNeed(m, gpu, host)
+	}
+	for j := range releasedJobs {
+		h.FreeGB += q.jobRelease(m, j)
+	}
+	for s := range releasedSlots {
+		h.FreeGB += q.slotRelease(m, s)
+	}
+	if (host == 0 || h.FreeGB >= h.NeedGB) && h.CoreDeficit == 0 {
 		return nil, nil, true
 	}
-	var jobs []*Job
-	var slots []*ModelSlot
+	h.PoolReclaim = pooledReclaim != nil && h.FreeGB < h.NeedGB
+
+	// A legacy preparation inherits one core once its last co-located
+	// execution leaves. Independently charged preparations keep their cores.
+	h.BuildHandBack = make(map[string]int)
+	for _, p := range q.s.PreparationPlans {
+		if owner := q.s.Machines[p.Machine]; p.Started && p.CPUCores == 0 && !(releasePreparation && p.Machine == m.ID) && owner != nil && hostID(owner) == hostID(m) {
+			h.BuildHandBack[p.Machine] = 0
+		}
+	}
+	jobs, slots := make(map[string]*Job), make(map[string]*ModelSlot)
 	for _, j := range q.liveJobs() {
 		owner := q.planningAllocationMachine(q.s.Machines[j.Machine], j.AllocatedDevices)
-		if !releasedJobs[j] && !j.ReleaseConfirmed && owner != nil && hostID(owner) == hostID(m) && (j.State == "running" || j.State == "stopping") {
-			executions[j.Machine]++
-		}
-		if releasedJobs[j] || j.ReleaseConfirmed || owner == nil || owner.Gone || hostID(owner) != hostID(m) || !canStop(j) {
+		if releasedJobs[j] || j.ReleaseConfirmed || owner == nil || hostID(owner) != hostID(m) || j.State != "running" && j.State != "stopping" {
 			continue
 		}
-		if j.State == "running" || j.State == "stopping" {
-			jobs = append(jobs, j)
-			jobRAM[j] = q.jobRelease(m, j)
+		if count, tracked := h.BuildHandBack[j.Machine]; tracked {
+			h.BuildHandBack[j.Machine] = count + 1
 		}
+		if owner.Gone || !canStop(j) {
+			continue
+		}
+		v := planner.HostReleaseCandidate{ID: "job/" + j.ID, Machine: j.Machine, Tier: planner.Tier(-q.priorityMatch(j.Spec).Index),
+			RAM: q.jobRelease(m, j), Cores: jobCPUCharge(j, m), Stopping: j.State == "stopping", Resumable: j.Spec.Resumable}
+		if h.PoolReclaim {
+			v.Overage = q.poolReleaseOverage(j)
+			if j.StartedAt != nil {
+				v.Started = *j.StartedAt
+			}
+		}
+		h.Candidates = append(h.Candidates, v)
+		jobs[v.ID] = j
 	}
 	for _, s := range q.s.ModelSlots {
 		owner := slotMachine(q.s.Machines[s.Machine], s)
-		if !releasedSlots[s] && slotReservesMemory(s) && owner != nil && hostID(owner) == hostID(m) {
-			executions[s.Machine]++
+		if releasedSlots[s] || !slotReservesMemory(s) || owner == nil || hostID(owner) != hostID(m) {
+			continue
 		}
-		if !releasedSlots[s] && slotReservesMemory(s) && owner != nil && !owner.Gone && hostID(owner) == hostID(m) && q.slotReclaimableFor(s, demand) {
-			slots = append(slots, s)
-			slotRAM[s] = q.slotRelease(m, s)
+		if count, tracked := h.BuildHandBack[s.Machine]; tracked {
+			h.BuildHandBack[s.Machine] = count + 1
 		}
+		if owner.Gone || !q.slotReclaimableFor(s, demand) {
+			continue
+		}
+		v := planner.HostReleaseCandidate{ID: "slot/" + slotKey(s.Machine, s.Model, s.Device), Machine: s.Machine,
+			Tier: planner.Tier(-q.priorityMatch(q.slotSpec(s)).Index), RAM: q.slotRelease(m, s), Cores: 1, Calls: s.InFlight, Engine: true,
+			Stopping: s.State == "draining" || s.State == "unloading"}
+		h.Candidates = append(h.Candidates, v)
+		slots[v.ID] = s
 	}
-	sort.Slice(slots, func(i, j int) bool {
-		if slots[i].InFlight != slots[j].InFlight {
-			return slots[i].InFlight < slots[j].InFlight
-		}
-		return slotKey(slots[i].Machine, slots[i].Model, slots[i].Device) < slotKey(slots[j].Machine, slots[j].Model, slots[j].Device)
-	})
-	// Exclude victims that free neither RAM nor cores, including build hand-back.
-	jobs = slices.DeleteFunc(jobs, func(j *Job) bool { return jobRAM[j] == 0 && freedCPU([]*Job{j}, nil) == 0 })
-	slots = slices.DeleteFunc(slots, func(s *ModelSlot) bool { return slotRAM[s] == 0 && freedCPU(nil, []*ModelSlot{s}) == 0 })
-	fits := func(js []*Job, ss []*ModelSlot) bool { return ramAfter(js, ss) >= need && cpuOK(js, ss) }
-	if pooledReclaim != nil && room < need {
-		// The allowance can establish a reclaimable commitment even while
-		// unattributed unified use makes the physical release estimate too low.
-		// Keep every charge that would survive an eligible release, including
-		// production and retained custody. Admission still needs live room.
-		ledger := q.hostMemoryLedgers[m.ID]
-		if ledger == nil || !ledger.AvailableKnown || !cpuOK(jobs, slots) {
-			return nil, nil, false
-		}
-		reclaimable := ramAfter(jobs, slots) - unreleasedRoom
-		remaining := max(0, ledger.ReservedGB-reclaimable)
-		if allowance := q.poolAllowance(m); q.sharedHostRoom(m, allowance-remaining, remaining) < need {
-			return nil, nil, false
-		}
-		alreadyReleasing := len(releasedJobs)+len(releasedSlots) > 0
-		var chosenJobs []*Job
-		var chosenSlots []*ModelSlot
-		if !alreadyReleasing || !cpuOK(nil, nil) {
-			sort.Slice(jobs, func(i, j int) bool { return q.poolPressureBefore(jobs[i], jobs[j]) })
-			sort.SliceStable(slots, func(i, j int) bool { return q.comparePriority(q.slotSpec(slots[i]), q.slotSpec(slots[j])) > 0 })
-			for len(jobs)+len(slots) > 0 {
-				coresFit := cpuOK(chosenJobs, chosenSlots)
-				if len(slots) == 0 || len(jobs) > 0 && q.comparePriority(jobs[0].Spec, q.slotSpec(slots[0])) >= 0 {
-					if jobRAM[jobs[0]] > 0 || !coresFit {
-						chosenJobs = append(chosenJobs, jobs[0])
-					}
-					jobs = jobs[1:]
-				} else {
-					if slotRAM[slots[0]] > 0 || !coresFit {
-						chosenSlots = append(chosenSlots, slots[0])
-					}
-					slots = slots[1:]
-				}
-				if (ramAfter(chosenJobs, chosenSlots) > room || alreadyReleasing) && cpuOK(chosenJobs, chosenSlots) {
-					break
-				}
+	if h.PoolReclaim {
+		if ledger := q.hostMemoryLedgers[m.ID]; ledger != nil && ledger.AvailableKnown {
+			reclaimable := h.FreeGB - room
+			for _, v := range h.Candidates {
+				reclaimable += v.RAM
 			}
+			remaining := max(0, ledger.ReservedGB-reclaimable)
+			h.PoolAllowsRelease = q.sharedHostRoom(m, q.poolAllowance(m)-remaining, remaining) >= h.NeedGB
 		}
-		pooledReclaim.poolReclaim = true
-		pooledReclaim.poolRecheck = !fits(chosenJobs, chosenSlots)
-		return chosenJobs, chosenSlots, alreadyReleasing || ramAfter(chosenJobs, chosenSlots) > room
 	}
-	// Ordinary work requires a release projection that covers every deficit.
-	if !fits(jobs, slots) {
+	result := planner.Place(planner.Snapshot{HostRelease: &h}, q.clock).HostRelease
+	if result == nil {
 		return nil, nil, false
 	}
-	sort.Slice(jobs, func(i, j int) bool {
-		if tier := q.comparePriority(jobs[i].Spec, jobs[j].Spec); tier != 0 {
-			return tier > 0
-		}
-		return jobs[i].ID < jobs[j].ID
-	})
-	// This single-victim check plus greedy/reverse prune is a heuristic, not
-	// always optimal; #100 accepts this tradeoff to keep check-ins inexpensive.
-	ramCapacity := m.HostAvailableMemoryGB
-	if m.EffectiveHostMemoryBudgetGB > 0 {
-		ramCapacity = min(ramCapacity, m.EffectiveHostMemoryBudgetGB)
+	if h.PoolReclaim {
+		pooledReclaim.poolReclaim, pooledReclaim.poolRecheck = true, result.Recheck
 	}
-	coreDeficit := max(0, m.CPUInUseCores+cores-m.EffectiveCPUCores)
-	var bestJobs []*Job
-	var bestSlots []*ModelSlot
-	var bestTiers []int
-	bestStops, bestExcess, bestID := 0, 0.0, ""
-	consider := func(js []*Job, ss []*ModelSlot, spec Spec, stops int, id string) {
-		if !fits(js, ss) {
-			return
-		}
-		tiers := make([]int, len(q.effectivePriorityPolicy().Tiers))
-		tiers[q.priorityMatch(spec).Index] = stops
-		// RAM freed beyond the shortfall, over what the host can hold.
-		excess := max(0, ramAfter(js, ss)-max(room, need))/max(1, ramCapacity) + float64(max(0, freedCPU(js, ss)-coreDeficit))/float64(max(1, m.EffectiveCPUCores))
-		order := slices.Compare(tiers, bestTiers)
-		if bestTiers == nil || order < 0 || order == 0 && (stops < bestStops || stops == bestStops && (excess < bestExcess || excess == bestExcess && id < bestID)) {
-			bestJobs, bestSlots, bestTiers = js, ss, tiers
-			bestStops, bestExcess, bestID = stops, excess, id
-		}
-	}
-	for _, j := range jobs {
-		stops := 0
-		if j.State == "running" {
-			stops = 1
-		}
-		consider([]*Job{j}, nil, j.Spec, stops, "job/"+j.ID)
-	}
-	for _, s := range slots {
-		stops := 0
-		if s.State != "draining" && s.State != "unloading" {
-			stops = 1
-		}
-		consider(nil, []*ModelSlot{s}, q.slotSpec(s), stops, "slot/"+slotKey(s.Machine, s.Model, s.Device))
-	}
-	if bestTiers != nil {
-		return bestJobs, bestSlots, true
-	}
-	// Prefer releasing model residency before interrupting commands.
-	chosenSlots := []*ModelSlot{}
-	for _, s := range slots {
-		if fits(nil, chosenSlots) {
-			break
-		}
-		if ramAfter(nil, chosenSlots) < need && slotRAM[s] > 0 || !cpuOK(nil, chosenSlots) && slotReservesMemory(s) {
-			chosenSlots = append(chosenSlots, s)
-		}
-	}
-	chosenJobs := []*Job{}
-	for _, j := range jobs {
-		if fits(chosenJobs, chosenSlots) {
-			break
-		}
-		if ramAfter(chosenJobs, chosenSlots) < need && jobRAM[j] > 0 || !cpuOK(chosenJobs, chosenSlots) && !j.ReleaseConfirmed {
+	var chosenJobs []*Job
+	var chosenSlots []*ModelSlot
+	for _, id := range result.Stops {
+		if j := jobs[id]; j != nil {
 			chosenJobs = append(chosenJobs, j)
+		} else {
+			chosenSlots = append(chosenSlots, slots[id])
 		}
 	}
-	// A later RAM release can also cover cores freed by an earlier pick.
-	// Prune in reverse preference order, retaining the cheaper victims first.
-	for i := len(chosenJobs) - 1; i >= 0; i-- {
-		if remaining := slices.Delete(slices.Clone(chosenJobs), i, i+1); fits(remaining, chosenSlots) {
-			chosenJobs = remaining
-		}
-	}
-	for i := len(chosenSlots) - 1; i >= 0; i-- {
-		if remaining := slices.Delete(slices.Clone(chosenSlots), i, i+1); fits(chosenJobs, remaining) {
-			chosenSlots = remaining
-		}
-	}
-	return chosenJobs, chosenSlots, fits(chosenJobs, chosenSlots)
+	return chosenJobs, chosenSlots, true
 }
 
 func (q *Queue) reclaimableGPUMemory(m *Machine, priority string, identity ...Spec) float64 {
@@ -652,29 +527,11 @@ func (q *Queue) hostJobChargeGrowth(j *Job) (charge, growth float64) {
 	sample, now := q.hostMemorySamples[j.Machine][jobKey(*j)], q.clock.Now()
 	return attemptRAMCommitment(j, m, sample, now, hostNeed(m, j.Spec.Needs.MemoryGB, j.Spec.Needs.HostMemoryGB))
 }
-func (q *Queue) poolPressureBefore(a, b *Job) bool {
-	if tier := q.comparePriority(a.Spec, b.Spec); tier != 0 {
-		return tier > 0
+func (q *Queue) poolReleaseOverage(j *Job) float64 {
+	sample := q.hostMemorySamples[j.Machine][jobKey(*j)]
+	m := q.planningAllocationMachine(q.s.Machines[j.Machine], j.AllocatedDevices)
+	if m == nil || !sample.freshAt(q.clock.Now()) {
+		return 0
 	}
-	overage := func(j *Job) float64 {
-		sample := q.hostMemorySamples[j.Machine][jobKey(*j)]
-		m := q.planningAllocationMachine(q.s.Machines[j.Machine], j.AllocatedDevices)
-		if m == nil || !sample.freshAt(q.clock.Now()) {
-			return 0
-		}
-		return max(0, pooledFootprint(sample, unifiedCUDA(m))-hostNeed(m, j.Spec.Needs.MemoryGB, j.Spec.Needs.HostMemoryGB))
-	}
-	if av, bv := overage(a), overage(b); av != bv {
-		return av > bv
-	}
-	if a.Spec.Resumable != b.Spec.Resumable {
-		return a.Spec.Resumable
-	}
-	if a.StartedAt != nil && b.StartedAt != nil && !a.StartedAt.Equal(*b.StartedAt) {
-		return a.StartedAt.After(*b.StartedAt)
-	}
-	if (a.StartedAt == nil) != (b.StartedAt == nil) {
-		return a.StartedAt == nil
-	}
-	return a.ID < b.ID
+	return max(0, pooledFootprint(sample, unifiedCUDA(m))-hostNeed(m, j.Spec.Needs.MemoryGB, j.Spec.Needs.HostMemoryGB))
 }

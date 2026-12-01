@@ -41,6 +41,9 @@ func Place(s Snapshot, clock Clock) Plan {
 	if s.CardRelease != nil {
 		out.Moves = cardReleases(*s.CardRelease)
 	}
+	if s.HostRelease != nil {
+		out.HostRelease = hostReleases(*s.HostRelease)
+	}
 	if len(s.Jobs) == 0 {
 		return out
 	}
