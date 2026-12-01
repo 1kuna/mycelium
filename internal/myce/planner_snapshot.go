@@ -72,6 +72,11 @@ func (q *Queue) checkinPlannerOffers(m *Machine, reply *Reply, timing *queueUpda
 		q.admissionTrace.record(start.Job, o.target, AdmissionSelected, predicateSelected)
 		out := q.assign(o.job, o.target)
 		reply.Attempts = append(reply.Attempts, attemptOffer(&out))
+		// During restart reconciliation, peer routes have not been restored.
+		// Bound early reservations until the planner sees the reporting fleet.
+		if len(q.unreported) > 0 {
+			return
+		}
 		assigned = true
 	}
 }
