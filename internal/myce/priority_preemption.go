@@ -71,6 +71,9 @@ func (q *Queue) retainPlacementReleases(p *placementPlan, demand *Job) {
 	for _, c := range p.calls {
 		add(c)
 	}
+	if p.environment != nil {
+		add(HostObligation{Launch: p.environment})
+	}
 	if p.preparations {
 		for _, l := range q.s.PreparationPlans {
 			if l.Machine == p.machine.ID && l.Session == p.machine.Session && l.Started && l.PriorityStop != nil && l.PriorityStop.Demand == demand.ID {
