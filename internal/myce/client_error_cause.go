@@ -12,6 +12,9 @@ func ClientErrorCause(err error) string {
 	if errors.As(err, &stopped) {
 		return ClientErrorCause(stopped.last)
 	}
+	if IsTLSIdentityError(err) {
+		return "tls_identity"
+	}
 	var stalled *QueueStalledError
 	if errors.As(err, &stalled) {
 		return "queue_stalled"
