@@ -38,11 +38,8 @@ func fleetCommand(ctx context.Context, args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	var status myce.FleetUpgradeStatus
-	if err = client.Call(ctx, "POST", "/api/fleet/upgrade", myce.FleetUpgradeRequest{Urgency: *urgency, Release: *release, Host: *host}, &status); err != nil {
-		return err
-	}
-	return json.NewEncoder(out).Encode(status)
+	request := myce.FleetUpgradeRequest{Urgency: *urgency, Release: *release, Host: *host}
+	return printQueueResponse[myce.FleetUpgradeStatus](ctx, client, "POST", "/api/fleet/upgrade", request, out)
 }
 
 // A project declares open production work, including stages it has not
