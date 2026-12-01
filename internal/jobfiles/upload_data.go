@@ -143,40 +143,73 @@ func appendUpload(ctx context.Context, root *os.Root, info tus.FileInfo, body io
 	return end, errors.Join(readErr, sync())
 }
 
-func publishUpload(ctx context.Context, root *os.Root, ref Ref, at time.Time, sync func(*os.Root, string) error) (bool, error) {
+func (u Uploads) publishUpload(ctx context.Context, root *os.Root, ref Ref) (bool, error) {
 	path := dataPath(ref.SHA256)
+	dest := filepath.Join("blobs", ref.SHA256)
 	f, err := filestore.OpenRegular(root, path)
-	if err != nil {
-		return false, err
-	}
-	defer f.Close()
-	h, err := digestThrough(ctx, root, path, f, ref.SizeBytes)
-	if err != nil {
-		return false, err
-	}
-	if hex.EncodeToString(h.Sum(nil)) != ref.SHA256 {
-		return false, filestore.ErrIntegrity
-	}
-	dst := filepath.Join("blobs", ref.SHA256)
-	fresh := true
-	switch err := root.Link(path, dst); {
-	case errors.Is(err, os.ErrExist):
-		fresh = false
-		existing, err := filestore.OpenRegular(root, dst)
-		if err != nil {
-			return false, err
-		}
-		actual, copyErr := filestore.Copy(ctx, io.Discard, existing, ref.SizeBytes)
-		if err := errors.Join(copyErr, existing.Close()); err != nil {
-			return false, err
-		}
-		if actual != ref {
-			return false, filestore.ErrIntegrity
-		}
+	fresh := false
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		// A predecessor or this store already moved the verified payload.
+		// Authenticate the blob again before allowing a lost commit to finish.
 	case err != nil:
+		return false, uploadStorageError{"upload_open", err}
+	default:
+		defer f.Close()
+		digest, err := digestThrough(ctx, root, path, f, ref.SizeBytes)
+		if err != nil {
+			return false, uploadStorageError{"upload_verify", err}
+		}
+		if hex.EncodeToString(digest.Sum(nil)) != ref.SHA256 {
+			return false, uploadStorageError{"upload_verify", filestore.ErrIntegrity}
+		}
+		fresh, err = u.placeUpload(ctx, root, path, dest, ref, f)
+		if err != nil {
+			return false, uploadStorageError{"blob_link", err}
+		}
+	}
+	if !fresh {
+		existing, err := u.Store.Open(ctx, ref)
+		if err != nil {
+			return false, uploadStorageError{"blob_verify", err}
+		}
+		if err := existing.Close(); err != nil {
+			return false, uploadStorageError{"blob_verify", err}
+		}
+	}
+	if err := touch(root, dest, u.Now()); err != nil {
+		return false, uploadStorageError{"blob_refresh", err}
+	}
+	if err := u.sync(root, "blobs"); err != nil {
+		return false, uploadStorageError{"blob_directory_sync", err}
+	}
+	return fresh, nil
+}
+
+func (u Uploads) placeUpload(ctx context.Context, root *os.Root, path, dest string, ref Ref, data *os.File) (bool, error) {
+	link := (*os.Root).Link
+	if u.Link != nil {
+		link = u.Link
+	}
+	err := link(root, path, dest)
+	switch {
+	case err == nil:
+		return true, nil
+	case errors.Is(err, os.ErrExist):
+		return false, nil
+	case !errors.Is(err, syscall.EOPNOTSUPP) && !errors.Is(err, syscall.EPERM) && !errors.Is(err, syscall.EXDEV):
 		return false, err
 	}
-	return fresh, errors.Join(touch(root, dst, at), sync(root, "blobs"))
+	// The digest's upload lock fences publication across workers. Keep an
+	// existing destination even on mounts that cannot provide an atomic link.
+	if _, err := root.Lstat(dest); !errors.Is(err, os.ErrNotExist) {
+		return false, err
+	}
+	if err := root.Rename(path, dest); !errors.Is(err, syscall.EXDEV) {
+		return err == nil, err
+	}
+	err = u.Store.blobs().Put(ctx, ref, data)
+	return err == nil, err
 }
 
 func clearUpload(root *os.Root, id string) error {

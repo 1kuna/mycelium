@@ -14,7 +14,7 @@ import (
 
 // Finished jobs' files are kept for 3 days, then reclaimed (MY-47). An explicit
 // zero retains unique file bytes until explicit release.
-const DefaultFileRetention = 72 * time.Hour
+const DefaultFileRetention = jobfiles.FinishedFilesRetention
 
 // Publication/reference lifecycle locks and revision fences, rather than an
 // elapsed grace, protect concurrent writes. Unclaimed unique bytes stay pinned
@@ -812,9 +812,9 @@ func (q *Queue) collectPublishedFiles(requestCtx context.Context, need uint64) (
 	busy := errors.New("file publication is in progress")
 	held := errors.New("digest publication is in progress")
 	collector := jobfiles.LocalCollection{
-		Store:   current,
-		Local:   func(path string) (bool, error) { return modelRootLocalFilesystem(path), nil },
-		Reserve: func(context.Context, uint64) (func(), error) { return func() {}, nil },
+		Store:      current,
+		Local:      func(path string) (bool, error) { return modelRootLocalFilesystem(path), nil },
+		BeforeMove: store.beforeTrash,
 		Retired: func(ref jobfiles.Ref) {
 			store.changed(ref.SHA256)
 			gone[ref.SHA256] = true

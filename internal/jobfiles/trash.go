@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -20,10 +21,10 @@ type TrashEntry struct {
 // claim fences this digest through move, custody recheck, and retirement.
 type LocalCollection struct {
 	Store
-	Local   func(string) (bool, error)
-	Claim   func(context.Context, Ref) (recheck func(context.Context, os.FileInfo) (bool, error), release func(), err error)
-	Reserve func(context.Context, uint64) (func(), error)
-	Retired func(Ref)
+	Local      func(string) (bool, error)
+	Claim      func(context.Context, Ref) (recheck func(context.Context, os.FileInfo) (bool, error), release func(), err error)
+	BeforeMove func(string)
+	Retired    func(Ref)
 }
 
 func (c LocalCollection) Retire(ctx context.Context, ref Ref) (uint64, error) {
@@ -76,7 +77,11 @@ func (c LocalCollection) retire(ctx context.Context, entry TrashEntry) (uint64, 
 			return 0, err
 		}
 		entry.Name = entry.Ref.SHA256 + "." + rand.Text()
-		if err := root.Rename(blob, filepath.Join("trash", entry.Name)); err != nil {
+		dest := filepath.Join("trash", entry.Name)
+		if c.BeforeMove != nil {
+			c.BeforeMove(filepath.Join(c.Dir, dest))
+		}
+		if err := root.Rename(blob, dest); err != nil {
 			return 0, err
 		}
 		if err := errors.Join(syncDir(root, "trash"), syncDir(root, "blobs")); err != nil {
@@ -99,7 +104,7 @@ func (c LocalCollection) retire(ctx context.Context, entry TrashEntry) (uint64, 
 		return 0, err // The unchanged trash name remains recoverable.
 	}
 	if !ok {
-		if err := c.restore(ctx, root, path, entry.Ref); err != nil {
+		if err := c.restoreTrash(ctx, root, path, entry.Ref); err != nil {
 			return 0, err
 		}
 	}
@@ -121,8 +126,8 @@ func (c LocalCollection) retire(ctx context.Context, entry TrashEntry) (uint64, 
 	return uint64(info.Size()), nil
 }
 
-func (c LocalCollection) restore(ctx context.Context, root *os.Root, name string, ref Ref) error {
-	existing, err := c.Store.Open(ctx, ref)
+func (s Store) restoreTrash(ctx context.Context, root *os.Root, name string, ref Ref) error {
+	existing, err := s.Open(ctx, ref)
 	if err == nil {
 		return existing.Close()
 	}
@@ -134,11 +139,46 @@ func (c LocalCollection) restore(ctx context.Context, root *os.Root, name string
 		return err
 	}
 	defer f.Close()
-	restored, err := c.blobs().Import(ctx, ref, f, func() (func(), error) {
-		return c.Reserve(ctx, uint64(ref.SizeBytes))
+	restored, err := s.blobs().Import(ctx, ref, f, func() (func(), error) {
+		return func() {}, nil
 	})
 	if err != nil {
 		return err
 	}
 	return restored.Close()
+}
+
+// Restore recovers a predecessor or interrupted sweep's unique trash entry
+// without moving it back. A purge of that entry cannot remove the new blob.
+func (s Store) Restore(ctx context.Context, hash string) error {
+	if err := (Ref{SHA256: hash}).Validate(); err != nil {
+		return err
+	}
+	root, err := os.OpenRoot(s.Dir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	if _, err := root.Lstat(filepath.Join("blobs", hash)); !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	entries, err := fs.Glob(root.FS(), filepath.Join("trash", hash+".*"))
+	if err != nil {
+		return err
+	}
+	for _, name := range entries {
+		info, statErr := root.Lstat(name)
+		if statErr == nil {
+			err = s.restoreTrash(ctx, root, name, Ref{SHA256: hash, SizeBytes: info.Size()})
+			if err == nil {
+				return nil
+			}
+		} else {
+			err = statErr
+		}
+	}
+	if err == nil {
+		err = os.ErrNotExist
+	}
+	return err
 }

@@ -100,7 +100,7 @@ func TestUploadPublicationReadsNothingBack(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			_, s := creationStore(t, 1<<20)
 			if mode == "links refused" {
-				s.link = func(old, new string) error {
+				s.linkUpload = func(_ *os.Root, old, new string) error {
 					return &os.LinkError{Op: "link", Old: old, New: new, Err: syscall.EOPNOTSUPP}
 				}
 			}

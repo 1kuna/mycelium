@@ -394,17 +394,16 @@ func (c *ModelCache) budgetCandidates(ctx context.Context) (diskBudgetCandidateS
 		}
 		path := filepath.Join(c.Root, entry.Name())
 		out = append(out, diskBudgetCandidate{path: path, used: info.ModTime(), class: transferDiskCache, tree: true, evict: func(ctx context.Context, mode diskCacheEviction) (bool, error) {
-			if !c.mu.TryLock() {
+			release := c.claimEviction(key)
+			if release == nil {
 				return false, nil
 			}
-			defer c.mu.Unlock()
-			if c.active[key] != nil || c.Protected != nil && c.Protected(key) {
-				return false, nil
-			}
+			defer release()
 			if mode != pressureEviction && c.references == nil {
 				return false, errors.New("model references unavailable")
 			}
 			model := m.(Model)
+			var err error
 			if model.FileStore {
 				if c.FileClient == nil {
 					return false, errors.New("model source unavailable")
@@ -446,6 +445,9 @@ func (c *ModelCache) budgetCandidates(ctx context.Context) (diskBudgetCandidateS
 			}
 			if err := ctx.Err(); err != nil {
 				return false, err
+			}
+			if c.Protected != nil && c.Protected(key) {
+				return false, nil
 			}
 			if mode == previewPrune {
 				return true, nil

@@ -139,13 +139,13 @@ func TestScenarioJobFilesLegacyMarker(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			fromPrevious, err := readTimedFileGeneration(stage)
+			published, err := readFileGeneration(stage)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if fromPrevious.Checkpoint.Generation != previous.Generation ||
-				!maps.Equal(jobFileManifest(fromPrevious.Checkpoint.Files), converted.Files) {
-				t.Fatal("predecessor reader did not recognize converted generation")
+			if published.Generation != previous.Generation ||
+				!maps.Equal(jobFileManifest(published.Files), converted.Files) {
+				t.Fatal("worker reader did not recognize converted generation")
 			}
 		})
 	}
@@ -282,7 +282,6 @@ func TestScenarioJobFilesTrashCustody(t *testing.T) {
 				return checks == 1 || !replaceCustody, nil
 			}, func() {}, nil
 		},
-		Reserve: func(context.Context, uint64) (func(), error) { return func() {}, nil },
 	}
 	if bytes, err := sweep.Retire(t.Context(), ref); err != nil || bytes != 0 || claims != 0 {
 		t.Fatalf("collection acted without local volume authority: %v", err)
@@ -408,127 +407,5 @@ func TestScenarioJobFilesStageInParallel(t *testing.T) {
 		}
 	case <-ctx.Done():
 		t.Fatal("first attempt did not finish after its download was released")
-	}
-}
-
-func shadowCheckInventory(t *testing.T, q *Queue, store jobfiles.Store) {
-	t.Helper()
-	previous, err := q.files.inventoryUnlocked(t.Context())
-	if err != nil {
-		t.Error("reading predecessor inventory failed")
-		return
-	}
-	candidate, err := store.Inventory(t.Context())
-	if err != nil {
-		t.Error("reading replacement inventory failed")
-		return
-	}
-	if len(previous) != len(candidate) {
-		t.Errorf("inventory sizes differ: previous %d, candidate %d", len(previous), len(candidate))
-		return
-	}
-	diff := 0
-	for hash, value := range previous {
-		item := candidate[hash]
-		if item.Written != value.size || item.Size != value.length || item.Uploading != value.upload ||
-			!item.Modified.Equal(value.modified) {
-			diff++
-		}
-	}
-	if diff != 0 {
-		t.Errorf("inventory differs for %d digests", diff)
-	}
-}
-
-func shadowCheckRetention(t *testing.T, q *Queue) {
-	t.Helper()
-	q.mu.RLock()
-	defer q.mu.RUnlock()
-	mismatches := 0
-	for _, j := range q.s.Jobs {
-		previous := q.fileExpiryDeadline(j)
-		if !previous.Equal(q.jobFileRetentionDeadline(j)) {
-			mismatches++
-		}
-	}
-	if mismatches != 0 {
-		t.Errorf("file expiry deadlines differ for %d jobs", mismatches)
-	}
-}
-
-type jobFilesReplayClock struct{ at time.Time }
-
-func (c jobFilesReplayClock) Now() time.Time { return c.at }
-
-// The release replay sandbox supplies a private clone. This leg compares
-// file-relevant decisions and frozen bytes alongside the check-in timing gate.
-func TestJobFilesFrozenShadow(t *testing.T) {
-	dir := os.Getenv("MYCE_REPLAY_DIR")
-	if dir == "" {
-		t.Skip("requires the isolated release replay fixture")
-	}
-	at, err := time.Parse(time.RFC3339Nano, os.Getenv("MYCE_REPLAY_AT"))
-	if err != nil {
-		t.Fatal("invalid snapshot clock")
-	}
-	clock := jobFilesReplayClock{at: at}
-	files := filepath.Join(dir, "files")
-	q, err := Open(filepath.Join(dir, "queue.db"), filepath.Join(dir, "checkpoints"), clock,
-		WithFileStore(files, 100<<30, false))
-	if err != nil {
-		t.Fatal("opening private snapshot failed")
-	}
-	defer func() {
-		if q.Close() != nil {
-			t.Error("closing private snapshot failed")
-		}
-	}()
-	store, err := jobfiles.OpenStore(files)
-	if err != nil {
-		t.Fatal("opening frozen file store failed")
-	}
-	shadowCheckRetention(t, q)
-	shadowCheckInventory(t, q, store)
-	entries, err := os.ReadDir(filepath.Join(files, "blobs"))
-	if err != nil || len(entries) == 0 {
-		t.Fatal("opening frozen blobs failed")
-	}
-	mismatches := 0
-	for _, entry := range entries {
-		info, err := entry.Info()
-		if err != nil {
-			t.Fatal("reading frozen blob attributes failed")
-		}
-		ref := FileRef{SHA256: entry.Name(), SizeBytes: info.Size()}
-		previous := q.files.verify(t.Context(), ref)
-		opened, candidate := store.Open(t.Context(), jobfiles.Ref(ref))
-		if candidate == nil {
-			candidate = opened.Close()
-		}
-		if previous != nil || candidate != nil {
-			mismatches++
-		}
-	}
-	if mismatches != 0 {
-		t.Fatalf("frozen bytes did not verify in both implementations for %d blobs", mismatches)
-	}
-	t.Logf("matched retention deadlines for %d restored jobs and verified %d frozen blobs", len(q.s.Jobs), len(entries))
-}
-
-func shadowGenerationError(err error) string {
-	var api *HTTPError
-	switch {
-	case err == nil:
-		return ""
-	case errors.Is(err, ErrStale), errors.Is(err, jobfiles.ErrGenerationStale):
-		return "request_stale"
-	case errors.Is(err, jobfiles.ErrGenerationConflict):
-		return "checkpoint_generation_conflict"
-	case errors.Is(err, jobfiles.ErrGenerationInvalid):
-		return "checkpoint_generation_invalid"
-	case errors.As(err, &api):
-		return api.Code
-	default:
-		return err.Error()
 	}
 }

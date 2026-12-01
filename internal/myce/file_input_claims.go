@@ -514,7 +514,7 @@ func (s *FileStore) observeClaimPayload(ref FileRef) (claimPayloadObservation, e
 			out.latest = st.ModTime()
 		}
 		if i != 0 {
-			out.payload = storedPayload{size: uint64(st.Size()), upload: i == 1}
+			out.payload = storedPayload{Written: uint64(st.Size()), Uploading: i == 1}
 			out.present = true
 		}
 	}
@@ -603,7 +603,7 @@ func (q *Queue) projectFileReservationRefusal(ctx context.Context, status FileSt
 		if l := q.captureProjectFileLedger(project, jobs); l != nil {
 			for hash, size := range l.retained {
 				if p, ok := payloads[hash]; ok {
-					covered[hash] = min(size, p.length)
+					covered[hash] = min(size, p.Size)
 				}
 			}
 			used = addDiskBytes(used, l.reserved)

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
 	"maps"
 	"net/http"
 	"os"
@@ -179,13 +180,6 @@ func jobFileGenerationStateLocked(q *Queue, j *Job, p checkpointPublication) (jo
 	return state, err
 }
 
-func isJobFileCheckpoint(q *Queue, p checkpointPublication) bool {
-	q.mu.RLock()
-	defer q.mu.RUnlock()
-	j := q.s.Jobs[p.ID]
-	return p.Migration || j != nil && j.Spec.localFiles()
-}
-
 func publishJobFileGeneration(ctx context.Context, q *Queue, store jobfiles.Store, p checkpointPublication) error {
 	q.mu.RLock()
 	state, err := jobFileGenerationStateLocked(q, q.s.Jobs[p.ID], p)
@@ -298,7 +292,7 @@ func publishJobFileMirror(j Job, previous *FileStore, store jobfiles.Store, dest
 				}
 				return store.Open(ctx, ref)
 			},
-			SyncDir:  func(root *os.Root, dir string) error { return syncDeliveryDirectory(root, dir) },
+			SyncDir:  syncDeliveryDirectory,
 			Progress: progress,
 		}
 		if err := mirror.Publish(context.Background(), root); err != nil {
@@ -354,6 +348,11 @@ func jobFileUploads(q *Queue, store jobfiles.Store) jobfiles.Uploads {
 		},
 		Error:         respondJobFileUpload,
 		SyncDirectory: previous.syncDir,
+		Link:          previous.linkUpload,
+		ReportFailure: func(method, digest, operation string, status int, offset, length int64, err error) {
+			log.Printf("event=file_upload method=%s upload=%s status=%d accepted_offset=%d length=%d operation=%s error_class=%s",
+				method, digest, status, offset, length, operation, stagingErrorName(err))
+		},
 		ReadProgress: func(ctx context.Context) {
 			if report, ok := ctx.Value(ioProgressKey{}).(func()); ok {
 				report()
@@ -397,7 +396,7 @@ func (q *Queue) publishCurrentJobFileGeneration(ctx context.Context, store *File
 	return publishJobFileGeneration(ctx, q, jobfiles.Store{Dir: store.root}, p)
 }
 
-func publishCurrentJobFileMirror(j Job, previous *FileStore, root string, progress func()) error {
+func publishOutputDelivery(j Job, previous *FileStore, root string, progress func()) error {
 	if previous == nil {
 		return ErrStale
 	}

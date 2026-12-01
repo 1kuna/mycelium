@@ -3,6 +3,7 @@ package myce
 import (
 	"context"
 	"maps"
+	"mycelium/internal/jobfiles"
 	"time"
 )
 
@@ -144,7 +145,7 @@ func (v *fileCapacitySnapshot) current() (FileStoreStatus, map[string]storedPayl
 	}
 	include := func(hash string, length uint64) {
 		p := payloads[hash]
-		p.length = max(p.length, length)
+		p.Size = max(p.Size, length)
 		payloads[hash] = p
 	}
 	for hash, allocation := range s.completedAllocations {
@@ -157,15 +158,10 @@ func (v *fileCapacitySnapshot) current() (FileStoreStatus, map[string]storedPayl
 			include(hash, creation.length)
 		}
 	}
-	var allocated, remaining uint64
-	status.UsedBytes = 0
-	for _, p := range payloads {
-		status.UsedBytes = addDiskBytes(status.UsedBytes, p.size)
-		allocated = addDiskBytes(allocated, p.length)
-		remaining = addDiskBytes(remaining, p.length-p.size)
-	}
+	usage := jobfiles.Inventory(payloads).Usage()
+	status.UsedBytes = usage.Written
+	allocated, remaining := usage.Allocated, usage.Unwritten
 	unavailable := addDiskBytes(status.FloorBytes, remaining)
-	// Preserve the exact in-memory commitment overlay in diagnostic operands.
 	status.allowanceFree = status.LimitBytes - min(status.LimitBytes, allocated)
 	status.volumeFree = status.DiskFreeBytes - min(status.DiskFreeBytes, unavailable)
 	status.uploadRemaining = remaining

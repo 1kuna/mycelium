@@ -167,9 +167,9 @@ func (q *Queue) localFileStorePressure(ctx context.Context, machine, session, vo
 		projected := maps.Clone(payloads)
 		for _, ref := range demand.files {
 			size := uint64(ref.SizeBytes)
-			old := projected[ref.SHA256].length
+			old := projected[ref.SHA256].Size
 			growth = addDiskBytes(growth, size-min(size, old))
-			projected[ref.SHA256] = storedPayload{length: max(size, old)}
+			projected[ref.SHA256] = storedPayload{Size: max(size, old)}
 		}
 		if growth > 0 && source.blockedFileStoreWriteStillOrdinary(ctx, demand, growth) {
 			writeNeed = source.storeNeedWithReserve(projected, growth, demand.exclude, store.productionReserve)

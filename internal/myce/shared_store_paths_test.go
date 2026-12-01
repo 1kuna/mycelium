@@ -149,7 +149,7 @@ func TestSharedFileInventoryReadsOnlyChanges(t *testing.T) {
 		t.Fatal(err)
 	}
 	matches("blob moved to trash")
-	if err := store.restoreBlob(published.SHA256); err != nil {
+	if err := store.restoreBlob(t.Context(), published.SHA256); err != nil {
 		t.Fatal(err)
 	}
 	matches("blob restored")

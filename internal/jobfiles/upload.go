@@ -39,6 +39,8 @@ type Uploads struct {
 	Error         func(http.ResponseWriter, error)
 	ReadProgress  func(context.Context)
 	SyncDirectory func(string) error
+	Link          func(*os.Root, string, string) error
+	ReportFailure func(method, digest, operation string, status int, offset, length int64, err error)
 }
 
 func (u Uploads) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -193,6 +195,14 @@ func readUploadInfo(root *os.Root, id string) (tus.FileInfo, error) {
 		return tus.FileInfo{}, filestore.ErrIntegrity
 	}
 	data, err := root.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		// Some mounts publish by rename. A crash after that rename can leave
+		// this record until the retry has synced and committed the blob.
+		data, err = root.Lstat(filepath.Join("blobs", id))
+		if err == nil && data.Size() != info.Size {
+			return tus.FileInfo{}, filestore.ErrIntegrity
+		}
+	}
 	if err != nil {
 		return tus.FileInfo{}, err
 	}
@@ -321,7 +331,18 @@ func (u Uploads) write(w http.ResponseWriter, r *http.Request, root *os.Root, in
 	}
 	ctx := r.Context()
 	finish := func(work func() error) error { return uploadFinalization(w, r, work) }
-	end, err := appendUpload(ctx, root, info, r.Body, u.Now(), finish)
+	end := info.Offset
+	var err error
+	if _, statErr := root.Lstat(dataPath(info.ID)); !errors.Is(statErr, os.ErrNotExist) || info.Offset != info.Size {
+		end, err = appendUpload(ctx, root, info, r.Body, u.Now(), finish)
+	} else {
+		_, err = io.CopyN(io.Discard, r.Body, 1)
+		if err == nil {
+			err = errExcessUpload
+		} else if err == io.EOF {
+			err = nil
+		}
+	}
 	if err != nil {
 		switch {
 		case errors.Is(err, errExcessUpload):
@@ -329,7 +350,7 @@ func (u Uploads) write(w http.ResponseWriter, r *http.Request, root *os.Root, in
 		case ctx.Err() != nil || errors.Is(err, io.ErrUnexpectedEOF):
 			writeFailure(w, http.StatusRequestTimeout, "file_upload_interrupted", "upload request interrupted")
 		default:
-			unavailableUpload(w)
+			u.writeFailure(w, r, info, end, http.StatusServiceUnavailable, uploadStorageError{"upload_write", err})
 		}
 		return
 	}
@@ -343,7 +364,7 @@ func (u Uploads) write(w http.ResponseWriter, r *http.Request, root *os.Root, in
 		var headers http.Header
 		var commitErr error
 		err := finish(func() error {
-			fresh, err := publishUpload(ctx, root, ref, u.Now(), u.sync)
+			fresh, err := u.publishUpload(ctx, root, ref)
 			if err != nil {
 				return err
 			}
@@ -361,11 +382,14 @@ func (u Uploads) write(w http.ResponseWriter, r *http.Request, root *os.Root, in
 			if !fresh {
 				headers.Del(VerifiedUploadHeader)
 			}
-			return clearUpload(root, info.ID)
+			if err := clearUpload(root, info.ID); err != nil {
+				return uploadStorageError{"upload_cleanup", err}
+			}
+			return nil
 		})
 		if err != nil {
 			if commitErr == nil {
-				storageFailure(w, http.StatusInternalServerError)
+				u.writeFailure(w, r, info, end, http.StatusInternalServerError, err)
 			} else {
 				u.Error(w, commitErr)
 			}
@@ -377,6 +401,26 @@ func (u Uploads) write(w http.ResponseWriter, r *http.Request, root *os.Root, in
 	}
 	w.Header().Set("Upload-Offset", strconv.FormatInt(end, 10))
 	w.WriteHeader(status)
+}
+
+type uploadStorageError struct {
+	operation string
+	err       error
+}
+
+func (e uploadStorageError) Error() string { return e.err.Error() }
+func (e uploadStorageError) Unwrap() error { return e.err }
+
+func (u Uploads) writeFailure(w http.ResponseWriter, r *http.Request, info tus.FileInfo, end int64, status int, err error) {
+	if u.ReportFailure != nil {
+		operation := "upload_finalize"
+		var failure uploadStorageError
+		if errors.As(err, &failure) {
+			operation = failure.operation
+		}
+		u.ReportFailure(r.Method, info.ID, operation, status, end, info.Size, err)
+	}
+	storageFailure(w, status)
 }
 
 func uploadFinalization(w http.ResponseWriter, r *http.Request, work func() error) error {

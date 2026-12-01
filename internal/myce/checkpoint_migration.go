@@ -247,10 +247,10 @@ func (w Worker) publishCompatibleCheckpoint(ctx context.Context, j Job) (int64, 
 	if err != nil {
 		return 0, err
 	}
-	current := marker.Checkpoint.FileCheckpoint
+	current := FileCheckpoint{Generation: marker.Checkpoint.Number, Files: queueFileManifest(marker.Checkpoint.Files)}
 	previousLegacy := current.Generation
-	if marker.Checkpoint.LegacyGeneration != nil {
-		previousLegacy = *marker.Checkpoint.LegacyGeneration
+	if marker.Checkpoint.LegacyNumber != nil {
+		previousLegacy = *marker.Checkpoint.LegacyNumber
 	}
 	var newest int64
 	if j.LegacyCheckpointLayout == "local_first" {
@@ -325,9 +325,9 @@ func stageConvertedGeneration(ctx context.Context, dir, captured string, save Fi
 	for name, ref := range save.Files {
 		files[filepath.Join(generation, legacyCheckpointFiles, name)] = ref
 	}
-	marker := timedFileGeneration{Protocol: localFilesProtocol}
-	marker.Checkpoint.FileCheckpoint = FileCheckpoint{Generation: n, Files: files}
-	marker.Checkpoint.LegacyGeneration = &save.Generation
+	marker := jobfiles.Marker{Protocol: localFilesProtocol}
+	marker.Checkpoint.Generation = jobFileGeneration(FileCheckpoint{Generation: n, Files: files})
+	marker.Checkpoint.LegacyNumber = &save.Generation
 	marker.Checkpoint.LegacyLayout = layout
 	if err := syncModelDirectoryContext(ctx, parent); err != nil {
 		return err

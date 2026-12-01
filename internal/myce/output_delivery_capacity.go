@@ -35,7 +35,7 @@ func (q *Queue) outputReservationsFor(payloads map[string]storedPayload, exclude
 				continue
 			}
 			seen[ref.SHA256] = true
-			if p, ok := payloads[ref.SHA256]; !ok || p.length != uint64(ref.SizeBytes) {
+			if p, ok := payloads[ref.SHA256]; !ok || p.Size != uint64(ref.SizeBytes) {
 				bytes = addDiskBytes(bytes, uint64(ref.SizeBytes))
 			}
 		}
@@ -125,10 +125,10 @@ func (q *Queue) reserveDeliveryResult(ctx context.Context, r Result) (err error)
 				continue
 			}
 			seen[ref.SHA256] = true
-			if p, ok := payloads[ref.SHA256]; !ok || p.length != uint64(ref.SizeBytes) {
+			if p, ok := payloads[ref.SHA256]; !ok || p.Size != uint64(ref.SizeBytes) {
 				need = addDiskBytes(need, uint64(ref.SizeBytes))
 			}
-			projected[ref.SHA256] = storedPayload{length: uint64(ref.SizeBytes)}
+			projected[ref.SHA256] = storedPayload{Size: uint64(ref.SizeBytes)}
 		}
 		pressureStore, pressureStatus, pressurePayloads, pressureGrowth, measured = store, status, projected, need, true
 		growth := need

@@ -165,6 +165,19 @@ func openVerified(ctx context.Context, root *os.Root, name string, ref Ref) (*os
 	return f, nil
 }
 
+// Put verifies streamed bytes before publishing them under their digest.
+func (s Store) Put(ctx context.Context, ref Ref, src io.Reader) error {
+	if err := ref.Validate(); err != nil {
+		return err
+	}
+	root, err := os.OpenRoot(s.Dir)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	return put(ctx, root, ref, src)
+}
+
 // Import prefers a copy-on-write snapshot when the filesystem supports it.
 // reserve accounts for a full copy on filesystems that require one.
 func (s Store) Import(ctx context.Context, ref Ref, src *os.File, reserve func() (func(), error)) (*os.File, error) {

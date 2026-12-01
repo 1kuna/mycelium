@@ -76,6 +76,9 @@ func (m Mirror) Publish(ctx context.Context, root *os.Root) error {
 			return err
 		}
 	}
+	if m.Progress != nil {
+		ctx = filestore.WithCopyProgress(ctx, m.Progress)
+	}
 	dirs := map[string]bool{m.Stage: true}
 	for _, name := range slices.Sorted(maps.Keys(m.Files)) {
 		ref := m.Files[name]

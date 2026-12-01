@@ -32,6 +32,7 @@ type ModelCache struct {
 	references    func(context.Context, string) (bool, error)
 	Parallel      int
 	active        map[string]chan struct{}
+	evicting      map[string]chan struct{}
 	reservations  sync.Map
 	verified      sync.Map
 	progress      sync.Map
@@ -264,6 +265,9 @@ func (c *ModelCache) Prepare(ctx context.Context, m Model) (string, error) {
 		}
 		parallel := max(1, c.Parallel)
 		wait := c.active[key]
+		if wait == nil {
+			wait = c.evicting[key]
+		}
 		if wait == nil && len(c.active) >= parallel {
 			for _, ch := range c.active {
 				wait = ch
@@ -289,168 +293,72 @@ func (c *ModelCache) Prepare(ctx context.Context, m Model) (string, error) {
 	if !m.DirectNAS {
 		c.reservations.Store(key, m.SizeBytes)
 	}
-	defer func() { c.mu.Lock(); delete(c.active, key); c.reservations.Delete(key); close(done); c.mu.Unlock() }()
-	source, e := c.source(m)
-	if e != nil {
+	c.mu.Unlock()
+	defer func() {
+		c.mu.Lock()
+		delete(c.active, key)
+		c.reservations.Delete(key)
+		close(done)
 		c.mu.Unlock()
-		return "", e
+	}()
+	source, err := c.source(m)
+	if err != nil {
+		return "", err
 	}
 	if m.DirectNAS {
-		c.mu.Unlock()
 		return source, verifyModelContext(ctx, source, m)
 	}
 	if m.SizeBytes <= 0 || m.SizeBytes > c.Limit {
-		c.mu.Unlock()
 		return "", fmt.Errorf("model %s exceeds cache size limit or has no verified size", m.Name)
 	}
 	dest := filepath.Join(c.Root, key)
-	// Verify outside the admission lock. Only this key's owner can publish it.
-	c.mu.Unlock()
 	cached := verifyModelContext(ctx, dest, m) == nil
-	if e := ctx.Err(); e != nil {
-		return "", e
+	if err := ctx.Err(); err != nil {
+		return "", err
 	}
-	needWrite := uint64(max(0, m.SizeBytes))
-	if cached {
-		needWrite = 0
-	}
-	release, e := c.budget.reserve(ctx, c.Root, needWrite, 0)
-	if e != nil {
-		return "", e
-	}
-	defer release()
-	c.mu.Lock()
-	if _, e = os.Lstat(dest); e == nil && !cached {
-		c.verified.Delete(key)
-		if c.Protected != nil && c.Protected(key) {
-			c.mu.Unlock()
-			return "", errors.New("corrupt protected cache copy")
-		}
-		if e = c.discardContext(ctx, dest); e != nil {
-			c.mu.Unlock()
-			return "", e
-		}
-	}
-	temp := dest + ".partial"
-	offset := int64(0)
-	if _, err := os.Lstat(temp); err == nil {
-		offset, e = cacheEntrySize(temp)
-		if e != nil {
-			c.mu.Unlock()
-			return "", e
-		}
-	}
-	if offset > m.SizeBytes {
-		if e = c.discardContext(ctx, temp); e != nil {
-			c.mu.Unlock()
-			return "", e
-		}
-		offset = 0
-	}
-	type entry struct {
-		path, key  string
-		size, used int64
-	}
-	entries, e := os.ReadDir(c.Root)
-	if e != nil {
-		c.mu.Unlock()
-		return "", e
-	}
-	var used, reserved int64
-	var victims []entry
-	for _, ent := range entries {
-		if !strings.HasSuffix(ent.Name(), ".model") && !strings.HasSuffix(ent.Name(), ".partial") {
-			continue
-		}
-		st, err := ent.Info()
-		if err != nil {
-			c.mu.Unlock()
-			return "", err
-		}
-		k := strings.TrimSuffix(ent.Name(), ".partial")
-		if k != key && c.active[k] != nil {
-			continue
-		}
-		entrySize, err := cacheEntrySize(filepath.Join(c.Root, ent.Name()))
-		if err != nil {
-			c.mu.Unlock()
-			return "", err
-		}
-		used += entrySize
-		if k == key || c.active[k] != nil || c.Protected != nil && c.Protected(k) {
-			continue
-		}
-		victims = append(victims, entry{filepath.Join(c.Root, ent.Name()), k, entrySize, st.ModTime().UnixNano()})
-	}
-	// Reserve other active models in full. Disk admission is deliberately
-	// conservative so in-flight writes cannot race the filesystem free snapshot.
-	c.reservations.Range(func(k, size any) bool {
-		if k.(string) != key {
-			reserved += size.(int64)
-		}
-		return true
-	})
-	free, e := c.Free(c.Root)
-	if e != nil {
-		c.mu.Unlock()
-		return "", e
-	}
-	need := m.SizeBytes - offset
+	need := uint64(m.SizeBytes)
 	if cached {
 		need = 0
 	}
-	sort.Slice(victims, func(i, j int) bool {
-		if victims[i].used == victims[j].used {
-			return victims[i].path < victims[j].path
-		}
-		return victims[i].used < victims[j].used
-	})
-	reclaim := int64(0)
-	for _, v := range victims {
-		reclaim += v.size
+	release, err := c.budget.reserve(ctx, c.Root, need, 0)
+	if err != nil {
+		return "", err
 	}
-	if used+reserved+need-reclaim > c.Limit {
-		c.mu.Unlock()
-		return "", errors.New("insufficient local model cache space (protected or more-used copies)")
-	}
-	for _, v := range victims {
-		if used+reserved+need <= c.Limit && free-reserved >= need {
-			break
-		}
-		if e = ctx.Err(); e != nil {
-			c.mu.Unlock()
-			return "", e
-		}
-		// Protection may have changed since the candidate scan.
-		if c.Protected != nil && c.Protected(v.key) {
-			continue
-		}
-		if e = c.discardContext(ctx, v.path); e != nil {
-			c.mu.Unlock()
-			return "", e
-		}
-		c.verified.Delete(v.key)
-		c.progress.Delete(v.key)
-		used -= v.size
-		free, e = c.Free(c.Root)
-		if e != nil {
-			c.mu.Unlock()
-			return "", e
-		}
-	}
-	if used+reserved+need > c.Limit || free-reserved < need {
-		c.mu.Unlock()
-		return "", errors.New("insufficient local model cache space")
-	}
+	defer release()
 	if cached {
-		c.mu.Unlock()
 		c.verified.Store(key, true)
 		now := c.Clock.Now()
 		return dest, os.Chtimes(dest, now, now)
 	}
+	if _, err := os.Lstat(dest); err == nil {
+		c.verified.Delete(key)
+		if c.Protected != nil && c.Protected(key) {
+			return "", errors.New("corrupt protected cache copy")
+		}
+		if err := c.discardContext(ctx, dest); err != nil {
+			return "", err
+		}
+	} else if !os.IsNotExist(err) {
+		return "", err
+	}
+	temp := dest + ".partial"
+	offset, err := cacheEntrySize(temp)
+	if os.IsNotExist(err) {
+		offset = 0
+	} else if err != nil {
+		return "", err
+	}
+	if offset > m.SizeBytes {
+		if err := c.discardContext(ctx, temp); err != nil {
+			return "", err
+		}
+		offset = 0
+	}
+	if err := c.admitCopy(ctx, key, m.SizeBytes-offset); err != nil {
+		return "", err
+	}
 	r := CopyReport{Model: m.Name, State: "copying", Bytes: offset, Total: m.SizeBytes}
 	c.progress.Store(key, r)
-	c.mu.Unlock()
 	if err := checkLaunchGate(ctx); err != nil {
 		r.State, r.Error = "paused", err.Error()
 		c.progress.Store(key, r)
@@ -468,88 +376,172 @@ func (c *ModelCache) Prepare(ctx context.Context, m Model) (string, error) {
 		}
 		c.speedMu.Unlock()
 	}()
-	if m.FileStore {
-		e = c.copyStoredModel(ctx, temp, m, &r, &copied)
-		if e != nil {
-			r.State = "paused"
-			r.Error = e.Error()
-			c.progress.Store(key, r)
-			return "", e
-		}
-		if e = renameStoragePath(ctx, temp, dest); e != nil {
-			return "", e
-		}
-		if e = syncWorkerDir(c.Root); e != nil {
-			return "", e
-		}
-		c.verified.Store(key, true)
-		r.State = "ready"
-		r.Error = ""
-		r.Bytes = m.SizeBytes
-		c.progress.Store(key, r)
-		now := c.Clock.Now()
-		return dest, os.Chtimes(dest, now, now)
+	var copyErr error
+	switch {
+	case m.FileStore:
+		copyErr = c.copyStoredModel(ctx, temp, m, &r, &copied)
+	case len(m.Files) > 0:
+		copyErr = c.copyModelFiles(ctx, source, temp, m, &r, &copied)
+	default:
+		ref := jobfiles.Ref{SHA256: strings.ToLower(m.SHA256), SizeBytes: m.SizeBytes}
+		copyErr = c.copyModelRef(ctx, source, temp, ref, &r, &copied, key)
 	}
-	if len(m.Files) > 0 {
-		e = c.copyModelFiles(ctx, source, temp, m, &r, &copied)
-		if e != nil {
-			r.State = "paused"
-			r.Error = e.Error()
-			if errors.Is(e, errInvalidBundleCopy) {
-				r.State = "failed"
-				discardErr := c.discard(temp)
-				e = errors.Join(e, discardErr)
-				if discardErr == nil {
-					r.Bytes = 0
-				}
+	if copyErr != nil {
+		r.State, r.Error = "paused", copyErr.Error()
+		if !m.FileStore && (errors.Is(copyErr, filestore.ErrIntegrity) || errors.Is(copyErr, errInvalidBundleCopy)) {
+			r.State = "failed"
+			discardErr := c.discard(temp)
+			if discardErr == nil {
+				r.Bytes = 0
 			}
-			c.progress.Store(key, r)
-			return "", e
-		}
-		if e = renameStoragePath(ctx, temp, dest); e != nil {
-			return "", e
-		}
-		dir, err := os.Open(c.Root)
-		if err != nil {
-			return "", err
-		}
-		if e = errors.Join(dir.Sync(), dir.Close()); e != nil {
-			return "", e
-		}
-		c.verified.Store(key, true)
-		r.State = "ready"
-		r.Error = ""
-		c.progress.Store(key, r)
-		now := c.Clock.Now()
-		return dest, os.Chtimes(dest, now, now)
-	}
-	ref := jobfiles.Ref{SHA256: strings.ToLower(m.SHA256), SizeBytes: m.SizeBytes}
-	if e = c.copyModelRef(ctx, source, temp, ref, &r, &copied, key); e != nil {
-		r.State, r.Error = "paused", e.Error()
-		if errors.Is(e, filestore.ErrIntegrity) {
-			r.State, r.Bytes = "failed", 0
-			e = errors.Join(e, c.discard(temp))
+			copyErr = errors.Join(copyErr, discardErr)
 		}
 		c.progress.Store(key, r)
-		return "", e
+		return "", copyErr
 	}
-	if e = renameStoragePath(ctx, temp, dest); e != nil {
-		return "", e
+	if err := renameStoragePath(ctx, temp, dest); err != nil {
+		return "", err
 	}
-	// Sync the directory so atomic publication survives a power failure.
-	dir, e := os.Open(c.Root)
-	if e == nil {
-		e = errors.Join(dir.Sync(), dir.Close())
-	}
-	if e != nil {
-		return "", e
+	if err := syncWorkerDir(c.Root); err != nil {
+		return "", err
 	}
 	c.verified.Store(key, true)
-	r.State = "ready"
-	r.Error = ""
+	r.State, r.Error, r.Bytes = "ready", "", m.SizeBytes
 	c.progress.Store(key, r)
 	now := c.Clock.Now()
 	return dest, os.Chtimes(dest, now, now)
+}
+
+// Snapshot the other reservations before reading any files. A copy that starts
+// after this snapshot sees our full reservation before it can claim space.
+func (c *ModelCache) admitCopy(ctx context.Context, key string, need int64) error {
+	c.mu.Lock()
+	reserved := int64(0)
+	active := make(map[string]bool, len(c.active))
+	c.reservations.Range(func(k, size any) bool {
+		if other := k.(string); other != key {
+			active[other] = true
+			reserved += size.(int64)
+		}
+		return true
+	})
+	c.mu.Unlock()
+	entries, err := os.ReadDir(c.Root)
+	if err != nil {
+		return err
+	}
+	type entry struct {
+		path, key string
+		info      os.FileInfo
+		size      int64
+	}
+	var used int64
+	var victims []entry
+	for _, ent := range entries {
+		if !strings.HasSuffix(ent.Name(), ".model") && !strings.HasSuffix(ent.Name(), ".partial") {
+			continue
+		}
+		other := strings.TrimSuffix(ent.Name(), ".partial")
+		if active[other] {
+			continue
+		}
+		info, err := ent.Info()
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		p := filepath.Join(c.Root, ent.Name())
+		size, err := cacheEntrySize(p)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		used += size
+		if other != key {
+			victims = append(victims, entry{p, other, info, size})
+		}
+	}
+	free, err := c.Free(c.Root)
+	if err != nil {
+		return err
+	}
+	fits := func() bool { return used+reserved+need <= c.Limit && free-reserved >= need }
+	sort.Slice(victims, func(i, j int) bool {
+		a, b := victims[i], victims[j]
+		if a.info.ModTime().Equal(b.info.ModTime()) {
+			return a.path < b.path
+		}
+		return a.info.ModTime().Before(b.info.ModTime())
+	})
+	for _, victim := range victims {
+		if fits() {
+			break
+		}
+		removed, err := c.evictForCopy(ctx, victim.path, victim.key, victim.info)
+		if err != nil {
+			return err
+		}
+		if !removed {
+			continue
+		}
+		used -= victim.size
+		free, err = c.Free(c.Root)
+		if err != nil {
+			return err
+		}
+	}
+	if !fits() {
+		return errors.New("insufficient local model cache space (protected or more-used copies)")
+	}
+	return nil
+}
+
+func (c *ModelCache) claimEviction(key string) func() {
+	if c.Protected != nil && c.Protected(key) {
+		return nil
+	}
+	c.mu.Lock()
+	if c.active[key] != nil || c.evicting[key] != nil {
+		c.mu.Unlock()
+		return nil
+	}
+	if c.evicting == nil {
+		c.evicting = make(map[string]chan struct{})
+	}
+	done := make(chan struct{})
+	c.evicting[key] = done
+	c.mu.Unlock()
+	return func() {
+		c.mu.Lock()
+		delete(c.evicting, key)
+		close(done)
+		c.mu.Unlock()
+	}
+}
+
+func (c *ModelCache) evictForCopy(ctx context.Context, path, key string, info os.FileInfo) (bool, error) {
+	release := c.claimEviction(key)
+	if release == nil {
+		return false, nil
+	}
+	defer release()
+	current, err := os.Lstat(path)
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	if err != nil || !os.SameFile(info, current) || !info.ModTime().Equal(current.ModTime()) {
+		return false, err
+	}
+	if err := c.discardContext(ctx, path); err != nil {
+		return false, err
+	}
+	c.verified.Delete(key)
+	c.progress.Delete(key)
+	return true, nil
 }
 
 // Inventory only trusts copies verified in this worker session. Startup validation

@@ -61,6 +61,28 @@ func (s Store) Inventory(ctx context.Context) (Inventory, error) {
 	return result, nil
 }
 
+// Payload uses the same precedence as a full inventory for one digest.
+func (s Store) Payload(ctx context.Context, hash string) (Payload, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return Payload{}, false, err
+	}
+	if err := (Ref{SHA256: hash}).Validate(); err != nil {
+		return Payload{}, false, err
+	}
+	root, err := os.OpenRoot(s.Dir)
+	if err != nil {
+		return Payload{}, false, err
+	}
+	defer root.Close()
+	for _, dir := range []string{"blobs", "uploads"} {
+		entry, err := inventoryEntry(root, dir, hash)
+		if !errors.Is(err, os.ErrNotExist) {
+			return entry, err == nil, err
+		}
+	}
+	return Payload{}, false, nil
+}
+
 func inventoryEntry(root *os.Root, dir, hash string) (Payload, error) {
 	path := filepath.Join(dir, hash)
 	info, err := root.Lstat(path)
@@ -92,6 +114,9 @@ func inventoryEntry(root *os.Root, dir, hash string) (Payload, error) {
 	if err != nil {
 		return Payload{}, err
 	}
+	if !meta.Mode().IsRegular() {
+		return Payload{}, filestore.ErrIntegrity
+	}
 	if meta.ModTime().After(payload.Modified) {
 		payload.Modified = meta.ModTime()
 	}
@@ -101,39 +126,17 @@ func inventoryEntry(root *os.Root, dir, hash string) (Payload, error) {
 	return payload, nil
 }
 
-type Space struct {
-	Limit, FreeOnDisk, Floor, ControlGrowth uint64
-	ProductionReserve, ProductionPending    uint64
-}
-
 type SpaceUsage struct {
-	Written, Allocated, Interrupted uint64
+	Written, Allocated, Unwritten uint64
 }
 
 func (i Inventory) Usage() (usage SpaceUsage) {
 	for _, payload := range i {
 		usage.Written = sum(usage.Written, payload.Written)
 		usage.Allocated = sum(usage.Allocated, payload.Size)
-		if payload.Uploading {
-			usage.Interrupted = sum(usage.Interrupted, payload.Written)
-		}
+		usage.Unwritten = sum(usage.Unwritten, payload.Size-min(payload.Written, payload.Size))
 	}
 	return usage
 }
 
-// Available counts unwritten commitments against physical headroom and all
-// allocated lengths against the store allowance. Production claims use the
-// unallocated reserve. Ordinary writes can only use what's left.
-func (s Space) Available(usage SpaceUsage, outputPending uint64, production bool) uint64 {
-	unwritten := subtract(usage.Allocated, usage.Written)
-	physical := subtract(s.FreeOnDisk, sum(s.Floor, sum(s.ControlGrowth, unwritten)))
-	allowance := subtract(s.Limit, usage.Allocated)
-	free := min(physical, allowance)
-	if !production {
-		free = subtract(free, subtract(s.ProductionReserve, s.ProductionPending))
-	}
-	return subtract(free, outputPending)
-}
-
-func sum(a, b uint64) uint64      { return a + min(b, math.MaxUint64-a) }
-func subtract(a, b uint64) uint64 { return a - min(a, b) }
+func sum(a, b uint64) uint64 { return a + min(b, math.MaxUint64-a) }

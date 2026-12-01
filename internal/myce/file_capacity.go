@@ -93,101 +93,11 @@ func (s *FileStore) collectionStatus() *FileCollectionStatus {
 	return &c
 }
 
-type storedPayload struct {
-	size, length uint64
-	modified     time.Time
-	upload       bool
-	jobInput     bool
-}
+type storedPayload = jobfiles.Payload
 
-// Caller fences file-pair creation and internal bundle writes, or is the
-// background re-walk, whose window currentInventory re-reads.
 func (s *FileStore) inventoryUnlocked(ctx context.Context) (map[string]storedPayload, error) {
 	s.inventoryWalks.Add(1)
-	out := map[string]storedPayload{}
-	for _, dir := range []string{"blobs", "uploads"} {
-		entries, err := os.ReadDir(filepath.Join(s.root, dir))
-		if err != nil {
-			return nil, err
-		}
-		for _, entry := range entries {
-			hash := entry.Name()
-			if (FileRef{SHA256: hash}).validate() != nil {
-				continue
-			}
-			st, err := entry.Info()
-			if os.IsNotExist(err) {
-				continue
-			}
-			if err != nil {
-				return nil, err
-			}
-			if !st.Mode().IsRegular() {
-				return nil, errors.New("invalid store payload")
-			}
-			// Published uploads can briefly retain a second hard link. Count once.
-			if _, ok := out[hash]; ok {
-				continue
-			}
-			p, err := s.storedPayloadAt(ctx, dir, hash, st)
-			if err != nil {
-				return nil, err
-			}
-			out[hash] = p
-		}
-	}
-	return out, nil
-}
-
-// st is the regular file dir/hash.
-func (s *FileStore) storedPayloadAt(ctx context.Context, dir, hash string, st os.FileInfo) (storedPayload, error) {
-	p := storedPayload{size: uint64(st.Size()), length: uint64(st.Size()), modified: st.ModTime(), upload: dir == "uploads"}
-	if !p.upload {
-		return p, nil
-	}
-	if _, err := os.Lstat(filepath.Join(s.root, dir, hash+".info")); os.IsNotExist(err) {
-		if blob, e := os.Lstat(s.blob(FileRef{SHA256: hash})); e == nil && blob.Mode().IsRegular() {
-			p = storedPayload{size: uint64(blob.Size()), length: uint64(blob.Size()), modified: blob.ModTime()}
-		}
-		return p, nil
-	} else if err != nil {
-		return p, err
-	}
-	info, err := (jobfiles.Store{Dir: s.root}).ReadUpload(ctx, hash)
-	if err == nil {
-		if info.Size < st.Size() {
-			return p, errors.New("invalid upload length")
-		}
-		p.length = uint64(info.Size)
-		p.jobInput = jobInputUpload(info, hash)
-		meta, err := os.Lstat(filepath.Join(s.root, dir, hash+".info"))
-		if os.IsNotExist(err) {
-			if blob, e := os.Lstat(s.blob(FileRef{SHA256: hash})); e == nil && blob.Mode().IsRegular() {
-				return storedPayload{size: uint64(blob.Size()), length: uint64(blob.Size()), modified: blob.ModTime()}, nil
-			}
-		}
-		if err != nil {
-			return p, err
-		}
-		if !meta.Mode().IsRegular() {
-			return p, errors.New("invalid upload metadata")
-		}
-		if meta.ModTime().After(p.modified) {
-			p.modified = meta.ModTime()
-		}
-	} else if !os.IsNotExist(err) {
-		// Publication may have removed the tus paths after the directory
-		// snapshot. Its authoritative blob must exist before that removal.
-		if !errors.Is(err, tus.ErrNotFound) {
-			return p, err
-		}
-		blob, statErr := os.Lstat(s.blob(FileRef{SHA256: hash}))
-		if statErr != nil || !blob.Mode().IsRegular() {
-			return p, err
-		}
-		p = storedPayload{size: uint64(blob.Size()), length: uint64(blob.Size()), modified: blob.ModTime()}
-	}
-	return p, nil
+	return (jobfiles.Store{Dir: s.root}).Inventory(ctx)
 }
 
 func (s *FileStore) diskCapacity(ctx context.Context) (FileStoreStatus, map[string]storedPayload, error) {
@@ -203,12 +113,9 @@ func (s *FileStore) diskCapacity(ctx context.Context) (FileStoreStatus, map[stri
 	if err != nil {
 		return status, nil, err
 	}
-	var allocated, remaining uint64
-	for _, p := range payloads {
-		status.UsedBytes = addDiskBytes(status.UsedBytes, p.size)
-		allocated = addDiskBytes(allocated, p.length)
-		remaining = addDiskBytes(remaining, p.length-p.size)
-	}
+	usage := jobfiles.Inventory(payloads).Usage()
+	status.UsedBytes = usage.Written
+	allocated, remaining := usage.Allocated, usage.Unwritten
 	probe := s.diskProbe
 	if probe == nil {
 		probe = workerDiskProbe
@@ -324,17 +231,17 @@ func (v fileStoreObservation) status(ctx context.Context) *FileStoreStatus {
 	for hash, p := range payloads {
 		at, marked := markers[hash]
 		claims := v.claims[hash]
-		if p.upload {
-			status.OpenUploadBytes = addDiskBytes(status.OpenUploadBytes, p.size)
+		if p.Uploading {
+			status.OpenUploadBytes = addDiskBytes(status.OpenUploadBytes, p.Written)
 			_, output := v.outputMarkers[hash]
-			owned := marked && at.IsZero() || !marked && p.jobInput && legacyInputAllocation(claims, int64(p.length))
-			if owned && !keep[hash] && (!output || len(claims) == 0) && v.age.interruptedUploadIdle(p.modified, claims) {
-				status.ReclaimableBytes = addDiskBytes(status.ReclaimableBytes, p.size)
+			owned := marked && at.IsZero() || !marked && p.Purpose == jobInputUploadPurpose && legacyInputAllocation(claims, int64(p.Size))
+			if owned && !keep[hash] && (!output || len(claims) == 0) && v.age.interruptedUploadIdle(p.Modified, claims) {
+				status.ReclaimableBytes = addDiskBytes(status.ReclaimableBytes, p.Written)
 			}
 			continue
 		}
 		if keep[hash] || len(claims) != 0 {
-			status.HeldPublishedBytes = addDiskBytes(status.HeldPublishedBytes, p.size)
+			status.HeldPublishedBytes = addDiskBytes(status.HeldPublishedBytes, p.Written)
 			continue
 		}
 		// Mirror the collector's candidate enrollment separately from its age
@@ -347,14 +254,14 @@ func (v fileStoreObservation) status(ctx context.Context) *FileStoreStatus {
 		orphan := retention > 0 && !referenced[hash] &&
 			(marked && !at.IsZero() && !at.After(cutoff) || bundle && !bundleAt.After(cutoff))
 		if !expired[hash] && !orphan {
-			status.UnreferencedPublishedBytes = addDiskBytes(status.UnreferencedPublishedBytes, p.size)
+			status.UnreferencedPublishedBytes = addDiskBytes(status.UnreferencedPublishedBytes, p.Written)
 			continue
 		}
-		status.PendingCollectionBytes = addDiskBytes(status.PendingCollectionBytes, p.size)
+		status.PendingCollectionBytes = addDiskBytes(status.PendingCollectionBytes, p.Written)
 		markedCandidate := bundle || orphan
-		if !v.age.protects(p.modified, !markedCandidate) &&
-			(!markedCandidate || expired[hash] || !p.modified.After(cutoff)) {
-			status.ReclaimableBytes = addDiskBytes(status.ReclaimableBytes, p.size)
+		if !v.age.protects(p.Modified, !markedCandidate) &&
+			(!markedCandidate || expired[hash] || !p.Modified.After(cutoff)) {
+			status.ReclaimableBytes = addDiskBytes(status.ReclaimableBytes, p.Written)
 		}
 	}
 	seen := map[string]bool{}
@@ -368,7 +275,7 @@ func (v fileStoreObservation) status(ctx context.Context) *FileStoreStatus {
 				continue
 			}
 			seen[ref.SHA256] = true
-			if p, ok := payloads[ref.SHA256]; !ok || p.length != uint64(ref.SizeBytes) {
+			if p, ok := payloads[ref.SHA256]; !ok || p.Size != uint64(ref.SizeBytes) {
 				status.ReservedOutputBytes = addDiskBytes(status.ReservedOutputBytes, uint64(ref.SizeBytes))
 			}
 		}
@@ -425,7 +332,7 @@ func (q *Queue) preflightAdmission(ctx context.Context, store *FileStore, files 
 		}
 		seen[ref.SHA256] = true
 		p, exists := payloads[ref.SHA256]
-		if exists && p.length == uint64(ref.SizeBytes) {
+		if exists && p.Size == uint64(ref.SizeBytes) {
 			continue
 		}
 		need = addDiskBytes(need, uint64(ref.SizeBytes))
@@ -436,7 +343,7 @@ func (q *Queue) preflightAdmission(ctx context.Context, store *FileStore, files 
 		payloads = map[string]storedPayload{}
 	}
 	for _, ref := range files {
-		payloads[ref.SHA256] = storedPayload{length: uint64(ref.SizeBytes)}
+		payloads[ref.SHA256] = storedPayload{Size: uint64(ref.SizeBytes)}
 	}
 	growth := need
 	need = addDiskBytes(need, store.reservedOutputs(payloads))
@@ -623,12 +530,9 @@ func (s *FileStore) findLegacyUnclaimedUploads(ctx context.Context, entries []os
 		if _, marked := markers[hash]; marked {
 			continue
 		}
-		path := filepath.Join(s.root, "uploads", hash)
-		if st, err := os.Lstat(path); err == nil && st.Mode().IsRegular() {
-			payload, err := s.storedPayloadAt(ctx, "uploads", hash, st)
-			if err == nil && payload.upload && payload.jobInput {
-				out[hash] = true
-			}
+		store := jobfiles.Store{Dir: s.root}
+		if upload, err := store.ReadUpload(ctx, hash); err == nil && jobInputUpload(upload, hash) {
+			out[hash] = true
 		}
 	}
 	return out, nil

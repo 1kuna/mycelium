@@ -131,11 +131,11 @@ type FileStore struct {
 	admitCreation               func(context.Context, *fileCapacitySnapshot, FileRef) (uint64, error)
 	explainRefusal              func(context.Context, error) error
 	uploadLocker                tus.Locker
-	syncDir                     func(string) error                // Durability failure injection.
-	beforeTrash                 func(string)                      // Fixtures may block a collector's move.
+	syncDir                     func(string) error // Durability failure injection.
+	beforeTrash                 func(string)       // Fixtures may block a collector's move.
+	linkUpload                  func(*os.Root, string, string) error
 	claimLstat                  func(string) (os.FileInfo, error) // Fixtures may block claim metadata reads.
 	claimReleaseObservations    sync.Map                          // Digest to *atomic.Bool, only during a release probe.
-	link                        func(string, string) error        // Fixtures may refuse hard links; nil is os.Link.
 	expired                     func(string, ...context.Context) bool
 	publication                 jobfiles.Custody
 	lifecycle                   *sync.RWMutex
