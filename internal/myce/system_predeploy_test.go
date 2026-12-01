@@ -11,7 +11,8 @@ import (
 	"time"
 )
 
-// The API/SQLite/command smoke retains the cross-mount resume assertion.
+// The API/SQLite/command smoke resumes a legacy save through a second NAS
+// mount and runs the resumed command on the verified local checkpoint.
 // Preemption, offline replay, restart and stale attempts have focused coverage in
 // priority_preemption_test.go, network_test.go, recovery_test.go and checkpoint_nas_test.go.
 func TestPreDeployFullSystem(t *testing.T) {
@@ -64,7 +65,7 @@ func TestPreDeployFullSystem(t *testing.T) {
 		workerCtx, stop := context.WithCancel(ctx)
 		done := make(chan error, 1)
 		stateDir := filepath.Join(base, id+"-state")
-		w := Worker{EnvironmentLimit: 1 << 30, checkpointPrepare: prepareCheckpoint, CheckpointRoot: alias,
+		w := Worker{EnvironmentLimit: 1 << 30, CheckpointRoot: alias,
 			StateDir: stateDir, Clock: RealClock{}, Interval: 5 * time.Millisecond,
 			Machine: machine(id, "fake", id), Client: client}
 		go func() { done <- w.Run(workerCtx); close(done) }()
@@ -125,16 +126,20 @@ while :; do sleep .01; done`}
 	if !removal.Ready {
 		t.Fatal("uninstall did not retire the released worker")
 	}
-	secondAlias, secondDone, _ := start("second")
+	_, secondDone, secondState := start("second")
+	expectedRoot := localCheckpointRoot(secondState, Job{ID: submitted.ID, Attempt: 2})
+	await(t, func() bool {
+		if err := q.TickContext(ctx); err != nil {
+			t.Fatal(err)
+		}
+		return strings.Contains(logs(submitted.ID), "RESUMED root="+expectedRoot+string(os.PathSeparator))
+	})
 	completed, err := client.Wait(ctx, submitted.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if completed.State != "succeeded" || completed.Attempt != 2 || completed.Losses != 0 || completed.InfrastructureRetries != 0 {
 		t.Fatalf("cross-mount resume: %+v", completed)
-	}
-	if text := logs(submitted.ID); !strings.Contains(text, "RESUMED root="+secondAlias) {
-		t.Fatal("checkpoint did not resume through the second mount", text)
 	}
 	call("POST", "/api/workers/second/leave", map[string]bool{"now": false}, nil)
 	select {

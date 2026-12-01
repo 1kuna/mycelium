@@ -223,9 +223,7 @@ type Queue struct {
 	nasProbeIO                 func(root string, progress func()) bool // Test seam; checkpointAvailable by default.
 	nasProgress                checkpointProgressReader
 	shards                     checkpointShards
-	checkpointClaims           map[string]checkpointExpiryClaim // Under q.mu; in memory, reissued after restart.
 	checkpointGrace            time.Duration
-	checkpointExpiryStatus     *atomic.Pointer[CheckpointExpiryStatus] // Shared by detached views; counts are published at commit, after read capture.
 	nasAvailable               bool
 
 	nextApprovalWarning time.Time
@@ -584,9 +582,6 @@ func openQueue(path, root string, clock Clock, shared *sharedQueueWriter, lock *
 		q.walCheckpoint.start(q.shutdownContext, checkpointPath, q.persistencePageBytes)
 	}
 	success = true
-	if q.checkpointExpiryStatus == nil {
-		q.checkpointExpiryStatus = &atomic.Pointer[CheckpointExpiryStatus]{}
-	}
 	q.kickCheckpointShards()
 	return q, nil
 }
@@ -2574,7 +2569,7 @@ func (q *Queue) projectSnapshot(forStatus bool, budgets ...*requestBudgets) Snap
 	defer q.memoizeExtensionQualifications(nil)()
 	compact := q.observationSelection != nil && q.observationSelection.compact
 	detailMachines := !compact || q.observationSelection.detailMachines
-	out := Snapshot{CheckpointExpiry: q.checkpointExpiryCounts(), EvidenceRetention: q.evidenceRetention, Efficiency: q.efficiencyView, HealthAlerts: append([]HealthAlert(nil), q.s.Health.Events...), FleetUpgrade: q.fleetUpgradeStatus(), QueueRelease: CurrentRelease(), Holds: []Hold{}, Jobs: []*Job{}, Machines: []*Machine{}, LoadedModels: []ModelSlot{}}
+	out := Snapshot{EvidenceRetention: q.evidenceRetention, Efficiency: q.efficiencyView, HealthAlerts: append([]HealthAlert(nil), q.s.Health.Events...), FleetUpgrade: q.fleetUpgradeStatus(), QueueRelease: CurrentRelease(), Holds: []Hold{}, Jobs: []*Job{}, Machines: []*Machine{}, LoadedModels: []ModelSlot{}}
 	out.HealthAlertDelivery = q.healthAlertDelivery()
 	if compact {
 		out.FleetUpgrade = q.observationSelection.upgrade

@@ -1548,9 +1548,6 @@ func (w Worker) runAttempts(stop context.Context, stopLocally context.CancelFunc
 				w.compactNativeLaunch = reply.NativeLaunchProtocol == nativeLaunchProtocol
 				w.fleet.noteReply(reply)
 				w.inspectNASPaths(reply.NASPathChecks, root.state.CheckpointRoot)
-				if reply.CheckpointExpiryProtocol == checkpointExpiryProtocol {
-					w.expireCheckpoints(reply.CheckpointExpiries, root.state.CheckpointRoot)
-				}
 				if reply.SharedHost != nil {
 					w.Machine.SharedHost = cloneSharedHost(reply.SharedHost)
 					if reply.SharedHost.InteractiveReserveGB == 0 {

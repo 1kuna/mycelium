@@ -37,7 +37,6 @@ type Worker struct {
 	hygieneCollector     *workerHygieneCollector
 	HostHealthSource     func(context.Context) (HostHealthReading, error)
 	diskBudgetWire       *workerDiskBudgetWire
-	checkpointExpiry     *workerCheckpointExpiry
 	ownerFreezeWire      *atomic.Bool
 	toolReport           *workerToolReport // Serial check-in negotiation, shared by value copies.
 	nasInspection        *workerNASInspection
@@ -1631,7 +1630,6 @@ func (w Worker) Run(stop context.Context) error {
 	w.toolReport = &workerToolReport{}
 	w.ownerFreezeWire = &atomic.Bool{}
 	w.diskBudgetWire = &workerDiskBudgetWire{}
-	w.checkpointExpiry = newWorkerCheckpointExpiry()
 	if w.rootMonitor == nil {
 		w.rootMonitor = &workerRootMonitor{expected: map[string]string{}}
 	}

@@ -42,10 +42,8 @@ type queueRecords struct {
 	updating                  bool
 	editingInputClaims        bool
 	inputClaims               map[string]struct{}
-	checkpointExpiry          map[string]checkpointExpiryEntry // Settled job ID -> folder and earliest expiry (#894).
-	checkpointUndated         map[string]bool                  // Settled jobs with no timestamp to start a grace period.
-	after                     map[string][]string              // Job ID -> the parents its after: bindings name.
-	dependents                map[string]int                   // Parent ID -> retained jobs naming it in after:.
+	after                     map[string][]string // Job ID -> the parents its after: bindings name.
+	dependents                map[string]int      // Parent ID -> retained jobs naming it in after:.
 }
 
 type recordDeadline struct {
@@ -122,7 +120,6 @@ func (q *Queue) indexJob(id string, j *Job) {
 	if j == nil || terminal(j.State) {
 		q.evidenceGeneration++
 	}
-	q.indexCheckpointExpiry(id, j)
 	q.indexDependency(id, j)
 	if j != nil && workerStopEventJob(j) {
 		if q.records.stopEvents == nil {

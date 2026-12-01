@@ -28,10 +28,6 @@ func (e CheckpointInputExpiry) removedMessage() string {
 	return fmt.Sprintf("%s references a NAS checkpoint whose removal was confirmed at %s", e.Field, e.ExpiredAt.UTC().Format(time.RFC3339))
 }
 
-func (e CheckpointInputExpiry) dueMessage() string {
-	return fmt.Sprintf("%s references a NAS checkpoint eligible for removal since %s", e.Field, e.Deadline.UTC().Format(time.RFC3339))
-}
-
 func CheckpointInputAdvisories(j *Job) []string {
 	var messages []string
 	for _, e := range j.CheckpointInputExpiries {
@@ -82,20 +78,8 @@ func (q *Queue) checkpointInputExpiries(s Spec) []CheckpointInputExpiry {
 			return
 		}
 		source := q.checkpointInputSource(nas)
-		if source == nil {
-			return
-		}
-		e := CheckpointInputExpiry{Field: field}
-		if source.CheckpointExpired != nil {
-			e.ExpiredAt = *source.CheckpointExpired
-		} else if _, ok := checkpointExpirable(q.root, source); q.fileCheckpoints || !ok {
-			return
-		}
-		if end, ok := checkpointEndTime(source); ok {
-			e.Deadline = end.Add(q.expiryGrace())
-		}
-		if !e.Deadline.IsZero() || !e.ExpiredAt.IsZero() {
-			expiries = append(expiries, e)
+		if source != nil && source.CheckpointExpired != nil {
+			expiries = append(expiries, CheckpointInputExpiry{Field: field, ExpiredAt: *source.CheckpointExpired})
 		}
 	}
 	for name, input := range s.SharedInputs {
@@ -147,13 +131,9 @@ func (q *Queue) checkpointInputHold(j *Job) *Hold {
 	if j.State != "queued" || len(j.CheckpointInputExpiries) == 0 {
 		return nil
 	}
-	now := q.clock.Now()
 	for _, e := range j.CheckpointInputExpiries {
 		if !e.ExpiredAt.IsZero() {
 			return newHold(checkpointInputExpiryDue, e.removedMessage())
-		}
-		if !e.Deadline.IsZero() && !now.Before(e.Deadline) {
-			return newHold(checkpointInputExpiryDue, e.dueMessage())
 		}
 	}
 	return nil

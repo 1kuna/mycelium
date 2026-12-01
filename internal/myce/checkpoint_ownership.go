@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"path"
+	"path/filepath"
 	"strings"
 	"time"
 )
@@ -137,4 +138,102 @@ func probeHostSuffix(value, suffix string) bool {
 		}
 	}
 	return true
+}
+
+const checkpointPurgeDirectory = ".myce-expired-checkpoints"
+
+// DefaultCheckpointExpiryGrace is the grace used in legacy ownership reports.
+const DefaultCheckpointExpiryGrace = DefaultFileRetention
+
+func WithCheckpointExpiryGrace(grace time.Duration) QueueOption {
+	return func(q *Queue) {
+		if grace > 0 {
+			q.checkpointGrace = grace
+		}
+	}
+}
+
+// Only the job's own folder, flat or in its shard, can ever be named.
+func validCheckpointExpiryPath(id, path string) bool {
+	if id == "" || strings.ContainsAny(id, `/\:`) || strings.HasPrefix(id, ".") {
+		return false
+	}
+	if path == id {
+		return true
+	}
+	shard := checkpointShard(id)
+	return shard != "" && path == shard+"/"+id
+}
+
+// checkpointExpirable reports the root-relative folder of a settled job.
+// Terminal alone is not enough: undelivered outputs, unreleased attempts and
+// parked storage custody keep the job mutable, and an unreleased attempt could
+// still write its folder. Terminal jobs never resume (reconcileAttemptReport
+// only recovers queued, running or stopping jobs), and retries, fan-out waves
+// and resubmissions use new job IDs and folders.
+func checkpointExpirable(root string, j *Job) (string, bool) {
+	if j == nil || j.FileTransport && !j.Spec.localFirst() || j.CheckpointExpired != nil || j.Attempt == 0 || j.Checkpoint == "" || mutableJob(j) {
+		return "", false
+	}
+	return checkpointRecordFolder(root, j)
+}
+
+func checkpointRecordFolder(root string, j *Job) (string, bool) {
+	rel, err := filepath.Rel(root, j.Checkpoint)
+	if err != nil {
+		return "", false
+	}
+	rel = filepath.ToSlash(rel)
+	return rel, validCheckpointExpiryPath(j.ID, rel)
+}
+
+// checkpointEndTime is the time the grace period counts from. It is the
+// recorded terminal time when present. Some historical terminal paths never
+// stamped finished_at; for those it is the latest timestamp anywhere in the
+// job's own record: attempt ends, stops and releases, cancellation and ledger
+// events, then starts, assignment, waiting and submission. Taking the latest
+// of all of them never places the end before any recorded activity. A record
+// with no timestamp at all has no basis and is kept.
+func checkpointEndTime(j *Job) (time.Time, bool) {
+	if j.FinishedAt != nil {
+		return *j.FinishedAt, true
+	}
+	var end time.Time
+	at := func(t *time.Time) {
+		if t != nil && t.After(end) {
+			end = *t
+		}
+	}
+	for i := range j.AttemptHistory {
+		at(&j.AttemptHistory[i].EndedAt)
+	}
+	for i := range j.Copies {
+		at(j.Copies[i].StoppedAt)
+		at(j.Copies[i].ReleasedAt)
+		at(j.Copies[i].StartedAt)
+	}
+	at(j.CancelledAt)
+	if j.Cancellation != nil {
+		at(j.Cancellation.AcknowledgedAt)
+	}
+	for i := range j.LedgerEntries {
+		at(&j.LedgerEntries[i].At)
+	}
+	at(j.StartedAt)
+	at(j.AssignedAt)
+	at(&j.WaitingSince)
+	at(&j.Queued)
+	return end, !end.IsZero()
+}
+
+func (q *Queue) retainsLegacyCheckpoint(j *Job) bool {
+	_, ok := checkpointExpirable(q.root, j)
+	return !q.fileCheckpoints && ok
+}
+
+func (q *Queue) expiryGrace() time.Duration {
+	if q.checkpointGrace > 0 {
+		return q.checkpointGrace
+	}
+	return DefaultCheckpointExpiryGrace
 }

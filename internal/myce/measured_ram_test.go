@@ -77,10 +77,6 @@ func TestMeasuredLinuxCPUUsesSharedLiveRAM(t *testing.T) {
 	keep := linuxCPUStopKeep(&m)
 	m.HostAvailableMemoryGB = 10 + keep
 	cpu := submit(t, q, cpuSpec(1, 20))
-	clock.Advance(time.Millisecond)
-	gpu := submit(t, q, Spec{Name: "gpu", Project: "cpu-project", Run: RunSpec{Command: []string{"echo", "done"}}, Needs: ResourceNeeds{
-		Platform: Platform{Required: []string{"xpu"}}, MinHostMemoryGB: 10,
-	}})
 	worker := Worker{Machine: m, HostMemoryReserveGB: 2}
 	var sampler workerMemoryShadow
 	heartbeat := Checkin{Machine: m, period: time.Second}
@@ -98,16 +94,19 @@ func TestMeasuredLinuxCPUUsesSharedLiveRAM(t *testing.T) {
 	if q.hostMemoryLedgers[m.ID] != nil || owner.HostMemory == nil || owner.HostMemory.MarginGB != keep {
 		t.Fatalf("expected measured RAM without the queue ledger: %+v", owner.HostMemory)
 	}
-	if placed := job(t, q, gpu.ID); placed.Machine != "" {
-		t.Fatalf("a card offer spent the same reading: %+v", placed)
-	}
+	// Test the effect of an issued CPU offer, independent of placement order.
+	clock.Advance(time.Millisecond)
+	gpu := submit(t, q, Spec{Name: "gpu", Project: "cpu-project", Run: RunSpec{Command: []string{"echo", "done"}}, Needs: ResourceNeeds{
+		Platform: Platform{Required: []string{"xpu"}}, MinHostMemoryGB: 10,
+	}})
 	q.refreshHostMemory()
 	if got := owner.FreeHostMemoryGB; math.Abs(got-(10-minimumHostMemoryGB)) > 1e-9 {
 		t.Fatalf("unreported CPU floor was not deducted from shared room: %.6f", got)
 	}
 	snapshot := q.projectPlacement([]*Machine{owner}, make(map[plannerRoute]plannerOffer))
-	if wait := planner.Place(snapshot, clock).Waiting[gpu.ID]; wait.Kind != planner.WaitingForMemory || wait.Pool != "ram" {
-		t.Fatalf("expected the pending CPU offer to fence the accelerator's RAM: %+v", wait)
+	plan := planner.Place(snapshot, clock)
+	if wait := plan.Waiting[gpu.ID]; len(plan.Starts) != 0 || wait.Kind != planner.WaitingForMemory || wait.Pool != "ram" {
+		t.Fatalf("expected the pending CPU offer to fence the accelerator's RAM: %+v", plan)
 	}
 }
 

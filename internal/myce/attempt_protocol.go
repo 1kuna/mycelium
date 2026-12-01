@@ -61,7 +61,6 @@ func (w Worker) checkin(ctx context.Context, c Checkin) (Reply, error) {
 		c = w.toolReport.checkin(c)
 	}
 	c = w.diskBudgetCheckin(c)
-	c, expirySent := w.checkpointExpiryCheckin(c)
 	// Client.Call sends the gate only to a queue that advertised it.
 	gateSent := c.Machine.HostRAMGate != nil && w.Client.hostRAMGateWire != nil && w.Client.hostRAMGateWire.Load()
 	shadowSent := c.Machine.MemoryShadow != nil && w.Client.memoryShadowWire != nil && w.Client.memoryShadowWire.Load()
@@ -101,11 +100,10 @@ func (w Worker) checkin(ctx context.Context, c Checkin) (Reply, error) {
 		}
 		err = w.Client.Call(ctx, "POST", "/api/workers/checkin", c, &reply)
 	}
-	if (hasDiskBudgetWireFields(c) || hasForeignDetailFields(c) || c.CheckpointExpiryProtocol != "") && errors.As(err, &refusal) && refusal.Status == 400 && refusal.Code == "request_invalid" {
+	if (hasDiskBudgetWireFields(c) || hasForeignDetailFields(c)) && errors.As(err, &refusal) && refusal.Status == 400 && refusal.Code == "request_invalid" {
 		// A strict predecessor queue (for example after a queue rollback)
 		// refuses the additive field sets; retry once with none.
-		c = withoutCheckpointExpiryFields(withoutForeignDetailFields(withoutDiskBudgetFields(c)))
-		expirySent = 0
+		c = withoutForeignDetailFields(withoutDiskBudgetFields(c))
 		if w.diskBudgetWire != nil {
 			w.diskBudgetWire.supported, w.diskBudgetWire.foreign = false, false
 		}
@@ -134,7 +132,6 @@ func (w Worker) checkin(ctx context.Context, c Checkin) (Reply, error) {
 	if w.toolReport != nil {
 		w.toolReport.accept(c, reply)
 	}
-	w.acceptCheckpointExpiryReply(expirySent, reply)
 	if w.ownerFreezeWire != nil {
 		w.ownerFreezeWire.Store(reply.OwnerFreeze)
 	}

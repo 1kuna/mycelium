@@ -90,7 +90,7 @@ func (q *Queue) expiryBlocked(id string, j *Job, now time.Time) bool {
 		j.Spec.ExtensionCheck != nil || // Native qualification reads the accepted check job.
 		hasJobFiles(j) && (!j.FilesExpired || j.FileReclamation == nil) ||
 		!q.records.logs.scheduled[id].IsZero() ||
-		q.records.checkpointExpiry[id].path != "" || q.records.checkpointUndated[id] ||
+		q.retainsLegacyCheckpoint(j) ||
 		q.records.dependents[id] > 0
 }
 
@@ -196,14 +196,13 @@ func (q *Queue) pruneJobHistory(requestContexts ...context.Context) error {
 					q.s.RetiredJobFiles[hash] = true
 				}
 			}
-			// A keyed answer keeps replaying the same job ID and final state,
-			// not the full record it would otherwise retain.
+			q.deleteJob(id)
+			// Deletion records the last job answer. Keep the compact replay.
 			if digest := q.records.bindings[id]; digest != "" {
 				if r := q.touchSubmission(digest); r != nil && r.Kind == submissionBinding {
 					r.Job, r.FileCustodyPruned = replayJob(c.job), true
 				}
 			}
-			q.deleteJob(id)
 			expired = append(expired, c.row)
 		}
 		return nil

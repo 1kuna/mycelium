@@ -1,6 +1,7 @@
 package myce
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -864,18 +865,18 @@ type Checkin struct {
 	ToolInventoryHash    string           `json:"tool_inventory_hash,omitempty"`
 	ToolInventoryVersion uint64           `json:"tool_inventory_version,omitempty"`
 	NASPathReports       []NASPathReport  `json:"nas_path_reports,omitempty"`
-	// Sent only after the queue advertises checkpointExpiryProtocol (#894).
-	CheckpointExpiryProtocol string                   `json:"checkpoint_expiry_protocol,omitempty"`
-	CheckpointExpiryReports  []CheckpointExpiryReport `json:"checkpoint_expiry_reports,omitempty"`
-	AttemptProtocol          string                   `json:"attempt_protocol,omitempty"`
-	Attempts                 []AttemptReport          `json:"attempts,omitempty"`
-	Recovering               bool                     `json:"recovering,omitempty"` // Reconcile custody without offering new work.
-	Started                  bool                     `json:"started,omitempty"`
-	ModelReports             []ModelReport            `json:"model_reports,omitempty"`
-	PreviousSession          string                   `json:"previous_session,omitempty"`
-	Fresh                    bool                     `json:"fresh,omitempty"`
-	Machine                  Machine                  `json:"machine"`
-	Running                  *Execution               `json:"running,omitempty"`
+	// Decode in-flight reports from an adjacent worker during queue replacement.
+	CheckpointExpiryProtocol string          `json:"checkpoint_expiry_protocol,omitempty"`
+	CheckpointExpiryReports  json.RawMessage `json:"checkpoint_expiry_reports,omitempty"`
+	AttemptProtocol          string          `json:"attempt_protocol,omitempty"`
+	Attempts                 []AttemptReport `json:"attempts,omitempty"`
+	Recovering               bool            `json:"recovering,omitempty"` // Reconcile custody without offering new work.
+	Started                  bool            `json:"started,omitempty"`
+	ModelReports             []ModelReport   `json:"model_reports,omitempty"`
+	PreviousSession          string          `json:"previous_session,omitempty"`
+	Fresh                    bool            `json:"fresh,omitempty"`
+	Machine                  Machine         `json:"machine"`
+	Running                  *Execution      `json:"running,omitempty"`
 }
 type Reply struct {
 	OwnerFreeze                bool                         `json:"owner_freeze,omitempty"`
@@ -900,8 +901,6 @@ type Reply struct {
 	ToolInventoryHash          string                       `json:"tool_inventory_hash,omitempty"`
 	ToolInventoryVersion       uint64                       `json:"tool_inventory_version,omitempty"`
 	NASPathChecks              []NASPathCheck               `json:"nas_path_checks,omitempty"`
-	CheckpointExpiryProtocol   string                       `json:"checkpoint_expiry_protocol,omitempty"`
-	CheckpointExpiries         []CheckpointExpiry           `json:"checkpoint_expiries,omitempty"`
 	SharedHost                 *SharedHostProfile           `json:"shared_host,omitempty"`
 	ExtensionQualificationPlan []ExtensionQualificationPlan `json:"extension_qualification_plan,omitempty"`
 
@@ -1034,18 +1033,16 @@ type Snapshot struct {
 
 	HealthAlertDelivery *HealthAlertDelivery `json:"health_alert_delivery,omitempty"`
 
-	HealthAlerts      []HealthAlert       `json:"health_alerts,omitempty"`
-	QueueRelease      RunningRelease      `json:"queue_release"`
-	QueueRuntime      *QueueRuntimeStatus `json:"queue_runtime,omitempty"`
-	QueueCapabilities []string            `json:"queue_capabilities,omitempty"`
-	FleetUpgrade      *FleetUpgradeStatus `json:"fleet_upgrade,omitempty"`
-	FileStore         *FileStoreStatus    `json:"file_store,omitempty"`
-	// Settled NAS checkpoint folders still held (#894); storage section.
-	CheckpointExpiry *CheckpointExpiryStatus `json:"checkpoint_expiry,omitempty"`
-	HostStates       map[string]string       `json:"host_states,omitempty"`
-	Admissions       []HostAdmissions        `json:"admissions,omitempty"`
-	WorkCurves       []WorkObservation       `json:"work_curves"`
-	PriorityPolicy   PriorityPolicyRecord    `json:"priority_policy"`
+	HealthAlerts      []HealthAlert        `json:"health_alerts,omitempty"`
+	QueueRelease      RunningRelease       `json:"queue_release"`
+	QueueRuntime      *QueueRuntimeStatus  `json:"queue_runtime,omitempty"`
+	QueueCapabilities []string             `json:"queue_capabilities,omitempty"`
+	FleetUpgrade      *FleetUpgradeStatus  `json:"fleet_upgrade,omitempty"`
+	FileStore         *FileStoreStatus     `json:"file_store,omitempty"`
+	HostStates        map[string]string    `json:"host_states,omitempty"`
+	Admissions        []HostAdmissions     `json:"admissions,omitempty"`
+	WorkCurves        []WorkObservation    `json:"work_curves"`
+	PriorityPolicy    PriorityPolicyRecord `json:"priority_policy"`
 	// Host and device fences, each one hold record.
 	Holds        []Hold      `json:"holds"`
 	Now          time.Time   `json:"now"`
