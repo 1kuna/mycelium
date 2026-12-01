@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 )
@@ -76,4 +78,45 @@ func CheckInstalledExtension(ctx context.Context, c Client, options InstalledExt
 		return reports, nil
 	}
 	return nil, errors.New("extension not installed")
+}
+
+// Qualification reports belong to the root checked; they are not transferred
+// to an installed worker. Inspect local configuration even with explicit queue
+// credentials, which bypass installed authority resolution.
+func ExtensionCheckRootWarning(config, root string) string {
+	workerRoot := InstalledExtensionRoot(config)
+	if workerRoot == "" {
+		return ""
+	}
+	checkRoot, err := filepath.Abs(root)
+	if err != nil || checkRoot == workerRoot {
+		return ""
+	}
+	// Relative paths and symlink aliases to the same directory are safe.
+	checkInfo, checkErr := os.Stat(checkRoot)
+	workerInfo, workerErr := os.Stat(workerRoot)
+	if checkErr == nil && workerErr == nil && os.SameFile(checkInfo, workerInfo) {
+		return ""
+	}
+	return fmt.Sprintf("WARNING: checking extension root %q; installed worker extension root is %q. The live worker is not qualified by this check. Rerun with --root %q to qualify the worker.\n", checkRoot, workerRoot, workerRoot)
+}
+
+// Read only local worker settings, without requiring queue credentials for
+// offline extension commands. Installed workers use their spool's extensions.
+func InstalledExtensionRoot(config string) string {
+	c, ok := ReadInstalledWorkerConfig(config)
+	if !ok || c.State == "" {
+		return ""
+	}
+	root, _ := filepath.Abs(filepath.Join(c.State, "extensions"))
+	return root
+}
+
+func ReadInstalledWorkerConfig(config string) (ServiceConfig, bool) {
+	if config == "" {
+		home, _ := os.UserHomeDir()
+		config = filepath.Join(home, ".local", "share", "mycelium", "worker", "config.json")
+	}
+	c, err := ReadServiceConfig(config)
+	return c, err == nil && c.Role == "worker"
 }

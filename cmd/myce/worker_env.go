@@ -29,7 +29,7 @@ func workerEnvCommand(ctx context.Context, args []string, out io.Writer) error {
 		return errors.New("worker env prune accepts no positional arguments")
 	}
 	if *root == "" {
-		worker, ok := installedExtensionWorker(*config)
+		worker, ok := myce.ReadInstalledWorkerConfig(*config)
 		if !ok || worker.EnvironmentCache == "" {
 			return errors.New("worker env prune requires an installed worker config or --environment-cache")
 		}

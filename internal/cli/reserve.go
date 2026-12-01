@@ -5,15 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"flag"
-	"fmt"
 	"net/url"
-	"slices"
 	"time"
 
 	"mycelium/internal/myce"
 )
-
-var ErrReservationResponseInvalid = errors.New("reservation_response_invalid")
 
 func (a CLI) reserve(ctx context.Context, args []string) error {
 	usage := errors.New("usage: myce reserve add SELECTOR --job ID --owner OWNER --reason TEXT [--whole-host] [--id ID] [--max-lifetime 2h] | list [--history] [--id ID] | release ID --if-revision N --reason TEXT")
@@ -66,52 +62,17 @@ func (a CLI) reserve(ctx context.Context, args []string) error {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	if args[0] == "list" {
-		path := "/api/reservations"
-		query := url.Values{}
-		unreleasedOnly := !history && id == ""
-		if unreleasedOnly {
-			query.Set("view", "unreleased")
-		}
-		if id != "" {
-			query.Set("id", id)
-		}
-		if len(query) != 0 {
-			path += "?" + query.Encode()
-		}
-		var records []myce.Reservation
-		if err := c.Call(ctx, "GET", path, nil, &records); err != nil {
+		records, err := c.ListValidationReservations(ctx, history, id)
+		if err != nil {
 			return err
 		}
-		// The previous queue ignores the filters and returns the same array.
-		records = slices.DeleteFunc(records, func(r myce.Reservation) bool {
-			return unreleasedOnly && r.ReleasedAt != nil || id != "" && r.ID != id
-		})
 		return json.NewEncoder(a.Out).Encode(records)
 	}
 	var record myce.Reservation
 	if args[0] == "add" {
-		bound, err := c.GetJob(ctx, job)
-		if err != nil {
-			return err
-		}
-		selector, err := myce.ValidationReservationSelector(f.Arg(0), bound.Spec, wholeHost)
-		if err != nil {
-			return err
-		}
-		if id == "" {
-			id = myce.ID()
-		}
-		request := myce.ReservationRequest{ReservationOptions: myce.ReservationOptions{ID: id, Selector: selector, Owner: owner, Reason: reason, MaxLifetime: lifetime.String()}, Job: job}
-		if err := c.Call(ctx, "POST", "/api/reservations", request, &record); err != nil {
-			var api *myce.HTTPError
-			if errors.As(err, &api) {
-				return err
-			}
-			return fmt.Errorf("%w: reservation add was not confirmed: %v", ErrReservationResponseInvalid, err)
-		}
-		if record.ID != request.ID || record.Selector == "" || record.Job != bound.ID || record.Revision < 1 || record.State == "" {
-			return fmt.Errorf("%w: queue did not return the persisted reservation for this binding", ErrReservationResponseInvalid)
-		}
+		record, err = c.AddValidationReservation(ctx, myce.ReservationOptions{
+			ID: id, Selector: f.Arg(0), Owner: owner, Reason: reason, MaxLifetime: lifetime.String(),
+		}, job, wholeHost)
 	} else {
 		err = c.Call(ctx, "POST", "/api/reservations/"+url.PathEscape(f.Arg(0))+"/release", map[string]any{"if_revision": revision, "reason": reason}, &record)
 	}

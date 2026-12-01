@@ -5,10 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"flag"
-	"fmt"
 	"io"
 	"net/http"
-	"os"
 	"strings"
 
 	"mycelium/internal/myce"
@@ -36,9 +34,15 @@ func credentialCommand(ctx context.Context, args []string, out io.Writer) error 
 		if err != nil {
 			return err
 		}
-		return issueCredentialFile(ctx, client, myce.QueueCredentialRequest{
+		id, err := client.IssueCredentialFile(ctx, myce.QueueCredentialRequest{
 			Project: *project, Capabilities: strings.Split(*capabilities, ","),
-		}, *path, out)
+		}, *path)
+		if err != nil {
+			return err
+		}
+		return json.NewEncoder(out).Encode(struct {
+			ID string `json:"id"`
+		}{id})
 	case "revoke":
 		if err := f.Parse(args[1:]); err != nil {
 			return err
@@ -54,25 +58,4 @@ func credentialCommand(ctx context.Context, args []string, out io.Writer) error 
 	default:
 		return errors.New(usage)
 	}
-}
-
-func issueCredentialFile(ctx context.Context, client myce.Client, request myce.QueueCredentialRequest, path string, out io.Writer) error {
-	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
-	if err != nil {
-		return fmt.Errorf("cannot create private credential output: %w", err)
-	}
-	var issue myce.QueueCredentialIssue
-	if err := client.Call(ctx, http.MethodPost, "/api/credentials", request, &issue); err != nil {
-		return errors.Join(err, file.Close(), os.Remove(path))
-	}
-	if !myce.ValidQueueCredentialID(issue.ID) || !myce.IsScopedQueueCredential(issue.Token) {
-		return errors.Join(errors.New("invalid queue credential receipt"), file.Close(), os.Remove(path))
-	}
-	_, err = io.WriteString(file, issue.Token+"\n")
-	if err = errors.Join(err, file.Sync(), file.Close()); err != nil {
-		return errors.Join(fmt.Errorf("cannot save credential. Revoke ID %s", issue.ID), os.Remove(path))
-	}
-	return json.NewEncoder(out).Encode(struct {
-		ID string `json:"id"`
-	}{issue.ID})
 }

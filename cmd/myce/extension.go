@@ -6,11 +6,9 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"io"
 	"os"
 	"os/signal"
 	"os/user"
-	"path/filepath"
 	"syscall"
 	"time"
 
@@ -51,7 +49,7 @@ func extensionCommand(args []string) error {
 	var worker myce.ServiceConfig
 	var installedWorker bool
 	if args[0] == "check" && !*static {
-		worker, installedWorker = installedExtensionWorker(*config)
+		worker, installedWorker = myce.ReadInstalledWorkerConfig(*config)
 		if *host != "" && (!installedWorker || *host != worker.HostID) {
 			return fmt.Errorf("runtime checks execute on the target host %q: run myce extension check there as the installation owner, or submit the useful job so the queue runs native qualification", *host)
 		}
@@ -73,7 +71,7 @@ func extensionCommand(args []string) error {
 		}
 	})
 	if !explicitRoot {
-		if installed := installedExtensionRoot(*config); installed != "" {
+		if installed := myce.InstalledExtensionRoot(*config); installed != "" {
 			*root = installed
 		}
 	}
@@ -152,7 +150,7 @@ func extensionCommand(args []string) error {
 			}
 		}
 		if explicitRoot {
-			warnExtensionCheckRoot(os.Stderr, *config, *root)
+			fmt.Fprint(os.Stderr, myce.ExtensionCheckRootWarning(*config, *root))
 		}
 		target, err := myce.ResolveExtensionCheckTarget(ctx, client, *host, *platform, *device, *environmentRoot)
 		if err != nil {
@@ -183,45 +181,4 @@ func extensionCommand(args []string) error {
 	default:
 		return errors.New("unknown extension command")
 	}
-}
-
-// Qualification reports belong to the root checked; they are not transferred
-// to an installed worker. Inspect local configuration even with explicit queue
-// credentials, which bypass installed authority resolution.
-func warnExtensionCheckRoot(out io.Writer, config, root string) {
-	workerRoot := installedExtensionRoot(config)
-	if workerRoot == "" {
-		return
-	}
-	checkRoot, err := filepath.Abs(root)
-	if err != nil || checkRoot == workerRoot {
-		return
-	}
-	// Relative paths and symlink aliases to the same directory are safe.
-	checkInfo, checkErr := os.Stat(checkRoot)
-	workerInfo, workerErr := os.Stat(workerRoot)
-	if checkErr == nil && workerErr == nil && os.SameFile(checkInfo, workerInfo) {
-		return
-	}
-	fmt.Fprintf(out, "WARNING: checking extension root %q; installed worker extension root is %q. The live worker is not qualified by this check. Rerun with --root %q to qualify the worker.\n", checkRoot, workerRoot, workerRoot)
-}
-
-// Read only local worker settings, without requiring queue credentials for
-// offline extension commands. Installed workers use their spool's extensions.
-func installedExtensionRoot(config string) string {
-	c, ok := installedExtensionWorker(config)
-	if !ok || c.State == "" {
-		return ""
-	}
-	root, _ := filepath.Abs(filepath.Join(c.State, "extensions"))
-	return root
-}
-
-func installedExtensionWorker(config string) (myce.ServiceConfig, bool) {
-	if config == "" {
-		home, _ := os.UserHomeDir()
-		config = filepath.Join(home, ".local", "share", "mycelium", "worker", "config.json")
-	}
-	c, err := myce.ReadServiceConfig(config)
-	return c, err == nil && c.Role == "worker"
 }
