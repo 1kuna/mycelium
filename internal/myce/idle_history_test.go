@@ -81,7 +81,7 @@ func TestIdleHistoryJoinsPhysicalOccupancyAndAdmission(t *testing.T) {
 	}
 	refused := func(row SlotIdleInterval) bool {
 		return row.Host == idle.HostID && row.Device == "cpu" && row.State == cardIdleWorkWaiting &&
-			row.Reason == "fairness" && row.Predicate == predicateProjectCapacity && row.Source == "checkin" &&
+			row.Reason == "fairness" && row.Predicate == predicateProjectCapacity && row.Source == "target_resources" &&
 			row.End.Sub(row.Start) == 10*time.Second
 	}
 	if slots := s.Idle.Slots; slots == nil || !slices.ContainsFunc(slots.Intervals, refused) {
@@ -118,14 +118,14 @@ func BenchmarkIdleIntervalTick(b *testing.B) {
 	index := q.publishedReads.Load()
 	c := idleCapture{index: index}
 	at := index.capture.source.clock.Now()
-	previous, err := projectIdleCapture(c, at, nil)
+	previous, err := projectIdleCapture(c, at)
 	if err != nil {
 		b.Fatal(err)
 	}
 	b.Run("projection", func(b *testing.B) {
 		b.ReportAllocs()
 		for range b.N {
-			if _, err := projectIdleCapture(c, at, previous); err != nil {
+			if _, err := projectIdleCapture(c, at); err != nil {
 				b.Fatal(err)
 			}
 		}
@@ -134,9 +134,6 @@ func BenchmarkIdleIntervalTick(b *testing.B) {
 		b.ReportAllocs()
 		batch := make([]idleStored, 0, len(previous))
 		for host, observed := range previous {
-			if host.kind == "" {
-				continue
-			}
 			h := idleHistory{}
 			next := map[idleSeries]idleObservation{host: observed}
 			h.observe(1, at, next, true)

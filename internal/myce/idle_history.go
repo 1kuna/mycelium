@@ -88,7 +88,6 @@ const (
 
 type idleCapture struct {
 	index    *publishedReadIndex
-	trace    *admissionTrace
 	revision uint64
 }
 
@@ -168,14 +167,14 @@ func (h *idleHistory) build() {
 		h.captureMu.Unlock()
 
 		at := c.index.capture.source.clock.Now()
-		next, err := projectIdleCapture(c, at, h.previous)
+		next, err := projectIdleCapture(c, at)
 		h.mu.Lock()
 		h.observe(c.revision, at, next, err == nil)
 		h.mu.Unlock()
 	}
 }
 
-func projectIdleCapture(c idleCapture, at time.Time, previous map[idleSeries]idleObservation) (map[idleSeries]idleObservation, error) {
+func projectIdleCapture(c idleCapture, at time.Time) (map[idleSeries]idleObservation, error) {
 	source, err := c.index.capture.detachedQueue(context.Background(), at, nil, func(g *readGeneration) (state, *queueRecords, error) {
 		s, err := g.controlState()
 		if err != nil {
@@ -198,24 +197,12 @@ func projectIdleCapture(c idleCapture, at time.Time, previous map[idleSeries]idl
 	if err != nil {
 		return nil, err
 	}
-	return source.idleObservations(c.trace, at, previous), nil
+	return source.idleObservations(at), nil
 }
 
-func (q *Queue) idleObservations(trace *admissionTrace, now time.Time, previous map[idleSeries]idleObservation) map[idleSeries]idleObservation {
-	hosts := map[string][]*Machine{}
-	inFlight, releases := map[string]int{}, map[string]int{}
+func (q *Queue) idleObservations(now time.Time) map[idleSeries]idleObservation {
 	var demand []*Job
-	for _, m := range q.s.Machines {
-		if m.Replacement == nil {
-			host := hostID(m)
-			hosts[host] = append(hosts[host], m)
-			inFlight[host] += q.untrackedPreparations(m)
-		}
-	}
 	for _, j := range q.liveJobs() {
-		if batchReservesCapacity(j) {
-			inFlight[q.executionHost(j.Machine)]++
-		}
 		if (j.State == "queued" || j.State == "paused" && j.Pause != nil) && !cancelled(j) &&
 			dependencyReady(j) && !expired(j.Spec.GiveUpAt, now) &&
 			(!j.Spec.childFanOut() || j.FanOut == nil || j.FanOut.Next < len(j.Spec.FanOut.Pieces)) {
@@ -223,147 +210,49 @@ func (q *Queue) idleObservations(trace *admissionTrace, now time.Time, previous 
 		}
 	}
 	for _, c := range q.calls {
-		if c.Error != "" {
-			continue
-		}
-		if c.Machine != "" {
-			inFlight[q.executionHost(c.Machine)]++
-		} else {
+		if c.Machine == "" && c.Error == "" {
 			j := callJob(c)
 			j.State = "queued"
 			demand = append(demand, j)
 		}
 	}
-	for _, slot := range q.s.ModelSlots {
-		host := q.executionHost(slot.Machine)
-		if slot.State == "loading" {
-			inFlight[host]++
-		}
-		if slot.State != "failed" {
-			releases[host]++
-		}
-	}
-	for _, plan := range q.s.PreparationPlans {
-		inFlight[q.executionHost(plan.Machine)]++
-	}
-	for _, release := range q.s.HostReleases {
-		releases[release.Host]++
-	}
 	slices.SortFunc(demand, func(a, b *Job) int { return strings.Compare(a.ID, b.ID) })
-	ready := 0
-	for _, j := range demand {
-		if j.State == "queued" {
-			ready++
-		}
-	}
-
-	result := make(map[idleSeries]idleObservation, len(hosts))
-	jobs := make(map[string]*Job, len(demand))
-	for _, j := range demand {
-		jobs[j.ID] = j
-	}
+	result := make(map[idleSeries]idleObservation, len(q.s.Machines))
 	q.memoryPlanning = newMemoryPlanningCache()
 	defer q.memoizeExtensionQualifications(nil)()
 	scan := q.placementScan()
-	for _, host := range slices.Sorted(maps.Keys(hosts)) {
-		members := hosts[host]
-		slices.SortFunc(members, func(a, b *Machine) int { return strings.Compare(a.ID, b.ID) })
-		busy, custody := inFlight[host], releases[host]
-		e := idleObservation{HostIdleEvidence: HostIdleEvidence{
-			Maintenance: q.s.HostMaintenance[host].Mode,
-			ReadyDemand: &ready, InFlight: &busy, ReleaseCustody: &custody,
-		}}
-		targets := map[string]*Machine{}
-		validUntil := map[string]time.Time{}
-		readyWorker := map[string]bool{}
-		for _, m := range members {
-			until := m.LastSeen.Add(q.machineLossTimeout(m.ID))
-			fresh := !q.unreported[m.ID] && now.Before(until) && q.workerFresh(m, now)
-			validUntil[m.ID], readyWorker[m.ID] = until, fresh
-			for _, t := range q.placementTargets(m) {
-				e.Targets = append(e.Targets, q.idleTarget(t, fresh, demand, trace))
-				targets[targetKey(t)] = t
+	for _, id := range slices.Sorted(maps.Keys(q.s.Machines)) {
+		m := q.s.Machines[id]
+		if m.Replacement != nil {
+			continue
+		}
+		until := m.LastSeen.Add(q.machineLossTimeout(m.ID))
+		fresh := !q.unreported[m.ID] && now.Before(until) && q.workerFresh(m, now)
+		targets := q.placementTargets(m)
+		bySlot := make(map[*Machine][]idleSlotDemand, len(targets))
+		for _, t := range targets {
+			route := idleSlotDemand{target: t}
+			for _, job := range demand {
+				compatibility, qualification := q.idleCompatibility(job, t, fresh)
+				route.unknown = route.unknown || compatibility == "unknown"
+				if compatibility == "compatible" && qualification == "accepted" {
+					route.jobs = append(route.jobs, job)
+				}
+			}
+			if len(t.groupMembers) == 0 {
+				bySlot[t] = append(bySlot[t], route)
+			}
+			for _, card := range t.groupMembers {
+				bySlot[card] = append(bySlot[card], route)
 			}
 		}
-		slices.SortFunc(e.Targets, func(a, b IdleTarget) int {
-			if a.Machine != b.Machine {
-				return strings.Compare(a.Machine, b.Machine)
-			}
-			return strings.Compare(a.Device, b.Device)
-		})
-		key := idleSeries{key: host}
-		e.keepDecisions(previous[key], trace, now)
-		result[key] = e
-		slotDemand := make(map[*Machine][]idleSlotDemand, len(e.Targets))
-		for _, row := range e.Targets {
-			t := targets[row.Machine+"/"+row.Device]
-			route := idleSlotDemand{target: t, rows: row.Demand}
+		for _, t := range targets {
 			if len(t.groupMembers) == 0 {
-				slotDemand[t] = append(slotDemand[t], route)
-				continue
-			}
-			for _, member := range t.groupMembers {
-				slotDemand[member] = append(slotDemand[member], route)
-			}
-		}
-		// A card group contributes demand to its members without adding a slot.
-		for _, row := range e.Targets {
-			t := targets[row.Machine+"/"+row.Device]
-			if len(t.groupMembers) == 0 {
-				result[slotIdleSeries(t)] = q.observeSlot(q.s.Machines[t.ID], t, slotDemand[t], jobs, readyWorker[t.ID], validUntil[t.ID], result, scan)
+				result[slotIdleSeries(t)] = q.observeSlot(m, t, bySlot[t], fresh, until, result, scan)
 			}
 		}
 	}
 	return result
-}
-
-func (q *Queue) idleTarget(m *Machine, fresh bool, demand []*Job, trace *admissionTrace) IdleTarget {
-	row := IdleTarget{Machine: m.ID, Session: m.Session, Device: m.Device, Platform: m.GPU}
-	if fresh && m.EffectiveCPUCores > 0 && m.CPUCapacityReason == "" {
-		row.FreeCores = &m.FreeCPUCores
-	}
-	if fresh && m.HostMemoryMeasured && m.HostMemoryError == "" {
-		row.FreeHostGB = &m.FreeHostMemoryGB
-	}
-	if fresh && m.GPU != "cpu" && m.MemoryMeasured && m.MemoryError == "" {
-		row.FreeDeviceGB = &m.FreeMemoryGB
-	}
-	for _, j := range demand {
-		d := IdleDemand{Job: j.ID, Attempt: j.Attempt, ConsumerPaused: j.State == "paused"}
-		d.NeedsDevice = m.GPU != "cpu" && !j.Spec.Needs.cpuOnly()
-		if j.FanOut != nil {
-			d.Piece = j.FanOut.Next
-		}
-		d.Compatibility, d.Qualification = q.idleCompatibility(j, m, fresh)
-		if trace != nil && trace.machine == m.ID && trace.session == m.Session {
-			if !d.ConsumerPaused {
-				decision, ok := trace.jobs[j.ID][targetKey(m)]
-				if !ok && !j.Queued.After(trace.at) && !j.WaitingSince.After(trace.at) {
-					decision = trace.decision(AdmissionNotConsidered, AdmissionCheckin, trace.skipped)
-				}
-				if !decision.At.IsZero() {
-					d.Decision = &decision
-				}
-			}
-		}
-		row.Demand = append(row.Demand, d)
-	}
-	// Keep a real selection even though the post-commit attempt is no longer
-	// queued. Its assignment already accounts for the occupied host.
-	if trace != nil && trace.machine == m.ID && trace.session == m.Session {
-		for id, targets := range trace.jobs {
-			d, ok := targets[targetKey(m)]
-			if !ok || d.Outcome != AdmissionSelected {
-				continue
-			}
-			if j := q.s.Jobs[id]; j != nil && j.State == "running" {
-				row.Demand = append(row.Demand, IdleDemand{Job: id, Attempt: j.Attempt,
-					Compatibility: "compatible", Qualification: "accepted", Decision: &d})
-			}
-		}
-	}
-	slices.SortFunc(row.Demand, func(a, b IdleDemand) int { return strings.Compare(a.Job, b.Job) })
-	return row
 }
 
 func (q *Queue) idleCompatibility(j *Job, m *Machine, fresh bool) (string, string) {
@@ -431,60 +320,12 @@ func (e *idleObservation) expire(at time.Time) {
 	}
 }
 
-// Unrelated commits may carry the latest real decision within its measured
-// opportunity only. Changed resources, demand or worker session invalidate it.
-func (e *idleObservation) keepDecisions(previous idleObservation, trace *admissionTrace, now time.Time) {
-	if e.Maintenance != previous.Maintenance || !reflect.DeepEqual(e.ReadyDemand, previous.ReadyDemand) ||
-		!reflect.DeepEqual(e.InFlight, previous.InFlight) || !reflect.DeepEqual(e.ReleaseCustody, previous.ReleaseCustody) {
-		return
-	}
-	for i := range e.Targets {
-		row := &e.Targets[i]
-		if i >= len(previous.Targets) || trace != nil && trace.machine == row.Machine {
-			continue
-		}
-		old := previous.Targets[i]
-		demand, oldDemand := row.Demand, old.Demand
-		probe := *row
-		probe.Demand, old.Demand = nil, nil
-		if !reflect.DeepEqual(probe, old) || len(demand) != len(oldDemand) {
-			continue
-		}
-		same := true
-		for j, before := range oldDemand {
-			before.Decision = nil
-			if before != demand[j] {
-				same = false
-				break
-			}
-		}
-		if same {
-			for j, before := range oldDemand {
-				if d := before.Decision; d != nil && d.ExpiresAt.After(now) {
-					demand[j].Decision = d
-				}
-			}
-		}
-	}
-}
-
-func (d IdleDecision) refused() bool {
-	switch d.Predicate {
-	case predicateCandidateUnavailable, predicateSelectionSkipped, predicateSelectionNotReached, predicateSelectionOrder:
-		return false
-	}
-	return d.Outcome == AdmissionRejected || d.Outcome == AdmissionNotConsidered || d.Predicate == predicatePlacementElsewhere
-}
-
 func (h *idleHistory) observe(revision uint64, at time.Time, next map[idleSeries]idleObservation, valid bool) {
 	if h.open == nil {
 		h.open, h.dirty = map[idleSeries]idleStored{}, map[idleSeries]bool{}
 	}
 	displaced := !valid || revision != h.revision+1
 	for series, old := range h.previous {
-		if series.kind == "" {
-			continue // Targets retain fresh check-in decisions across captures.
-		}
 		if at.After(h.at) {
 			stop, gap := at, idleStaleInventory
 			if displaced {

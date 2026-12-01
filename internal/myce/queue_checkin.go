@@ -498,7 +498,7 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 			}
 			boundPreparationStops()
 			if len(reply.EnvironmentPlan) == 0 {
-				reply.EnvironmentPlan = q.checkinEnvironmentPlan(&m)
+				reply.EnvironmentPlan = q.issueEnvironmentOffer(q.checkinEnvironmentOffer(&m))
 			}
 			for _, target := range q.machineTargets(&m) {
 				reply.ExtensionQualificationPlan = append(reply.ExtensionQualificationPlan, q.extensionQualificationPlan(target)...)
@@ -515,7 +515,6 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 				return nil
 			})
 		}()
-		q.observeCheckin(&m, predicateSelectionSkipped)
 		reply.Leave = m.Leaving
 		if m.Leaving {
 			for _, j := range q.liveJobs() {
