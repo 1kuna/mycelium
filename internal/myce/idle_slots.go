@@ -67,11 +67,12 @@ type SlotIdleInterval struct {
 }
 
 type idleSlotDemand struct {
-	target *Machine
-	rows   []IdleDemand
+	target  *Machine
+	jobs    []*Job
+	unknown bool
 }
 
-func (q *Queue) observeSlot(m, target *Machine, demand []idleSlotDemand, jobs map[string]*Job, fresh bool, until time.Time, fits map[idleSeries]idleObservation, scan *placementScan) (e idleObservation) {
+func (q *Queue) observeSlot(m, target *Machine, demand []idleSlotDemand, fresh bool, until time.Time, fits map[idleSeries]idleObservation, scan *placementScan) (e idleObservation) {
 	now := q.clock.Now()
 	e = idleObservation{HostIdleEvidence: HostIdleEvidence{Class: target.GPU}, validUntil: until, inventoryUntil: until}
 	switch {
@@ -114,28 +115,15 @@ func (q *Queue) observeSlot(m, target *Machine, demand []idleSlotDemand, jobs ma
 	}
 
 	var waiting, unknown, paused bool
-	var portability SlotRefusal
-	var portabilityUntil time.Time
 	for _, route := range demand {
-		for _, d := range route.rows {
-			unknown = unknown || d.Compatibility == "unknown"
-			if d.Compatibility != "compatible" || d.Qualification != "accepted" {
-				if a := d.Decision; a != nil && a.ExpiresAt.After(now) && refusalCause(a.Predicate) == "target_portability" {
-					portability = SlotRefusal{Predicate: a.Predicate, HoldKind: a.HoldKind, Source: "checkin"}
-					portabilityUntil = a.ExpiresAt
-				}
-				continue
-			}
-			j := jobs[d.Job]
-			if j == nil { // A selection is now occupancy, no longer demand.
-				continue
-			}
-			if d.ConsumerPaused {
+		unknown = unknown || route.unknown
+		for _, j := range route.jobs {
+			if j.State == "paused" {
 				paused = true
 				continue
 			}
 			waiting = true
-			refusal, decisionUntil := q.observeSlotRefusal(j, route.target, d.Decision, scan)
+			refusal, decisionUntil := q.observeSlotRefusal(j, route.target, scan)
 			cause := refusalCause(refusal.Predicate)
 			if cause == "memory" && refusal.Predicate != predicateWorkerMemoryContract && refusal.Predicate != predicateSlotPoolCustody || refusal.Predicate == predicateHostBackfill {
 				kind := ""
@@ -179,10 +167,6 @@ func (q *Queue) observeSlot(m, target *Machine, demand []idleSlotDemand, jobs ma
 		e.State, e.Reason = cardHeld, "consumer_paused"
 	default:
 		e.State = cardIdleNoDemand
-		if portability.Predicate != "" {
-			e.slot, e.Reason = portability, "target_portability"
-			e.expire(portabilityUntil)
-		}
 	}
 	return e
 }
@@ -241,34 +225,17 @@ func refusalCause(p AdmissionPredicate) string {
 	}
 }
 
-func (q *Queue) observeSlotRefusal(j *Job, m *Machine, decision *IdleDecision, scan *placementScan) (SlotRefusal, time.Time) {
+func (q *Queue) observeSlotRefusal(j *Job, m *Machine, scan *placementScan) (SlotRefusal, time.Time) {
 	wait, ok := j.LaunchCapacityWait[targetKey(m)]
 	if ok && wait.Session == m.Session && wait.Attempt == j.Attempt && wait.Admission != nil &&
 		q.launchCapacityBlocked(j, m) {
 		return SlotRefusal{Predicate: AdmissionPredicate(wait.Admission.Subcheck), Source: "worker_report"}, time.Time{}
 	}
-	if decision != nil && decision.ExpiresAt.After(q.clock.Now()) {
-		switch decision.Predicate {
-		case predicateHostCooldown:
-			if h := q.hostCooldown(j, m); h != nil {
-				return SlotRefusal{Predicate: predicateHostCooldown, HoldKind: h.Kind, Source: "target_resources"}, *h.Expires
-			}
-		case predicateResources, predicateReleasePlan:
-			if p := slotPredicate(q.plannerTargetWait(j, m, scan)); p != "" {
-				return SlotRefusal{Predicate: p, Source: "target_resources"}, time.Time{}
-			}
-			return SlotRefusal{Predicate: decision.Predicate, Source: "checkin"}, decision.ExpiresAt
-		default:
-			if decision.refused() || decision.Predicate == predicateSelectionOrder {
-				p := decision.Predicate
-				if p == predicateCheckpoint && j.Spec.localFirst() {
-					p = predicateCheckpointTarget
-				}
-				return SlotRefusal{Predicate: p, HoldKind: decision.HoldKind, Source: "checkin"}, decision.ExpiresAt
-			}
-		}
+	reason := q.plannerTargetWait(j, m, scan)
+	if reason.Code == hostAvoidanceHold {
+		return SlotRefusal{Predicate: predicateHostCooldown, HoldKind: hostAvoidanceHold, Source: "target_resources"}, reason.Until
 	}
-	if p := slotPredicate(q.plannerTargetWait(j, m, scan)); p != "" {
+	if p := slotPredicate(reason); p != "" {
 		return SlotRefusal{Predicate: p, Source: "target_resources"}, time.Time{}
 	}
 	return SlotRefusal{}, time.Time{}

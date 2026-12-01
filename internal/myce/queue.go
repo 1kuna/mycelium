@@ -176,7 +176,6 @@ type Queue struct {
 	deliveryActive       *deliveryOperation                          // q.mu; one outstanding NAS publication per root.
 	deliveryPublish      func(Job, *FileStore, string, func()) error // Test seam; set before use.
 	// Ephemeral exact-attempt samples: restart cannot renew a cached credit.
-	admissionTrace         *admissionTrace
 	idleHistory            idleHistory
 	idleRevision           uint64 // Protected by q.mu, advances on scheduling commits only.
 	hostMemorySamples      map[string]map[attemptKey]hostMemorySample
@@ -871,7 +870,6 @@ func (q *Queue) updateTransactionMode(ctx context.Context, fn func() error, timi
 		}
 		return err
 	}
-	q.admissionTrace = nil
 	defer func() { q.memoryEvidencePending = nil }()
 	old, err := q.beginRecords()
 	if err != nil {
@@ -974,7 +972,7 @@ func (q *Queue) updateTransactionMode(ctx context.Context, fn func() error, timi
 		q.publishFleetQueueInstructionGate()
 		if !observationOnly && q.idleHistory.db != nil {
 			q.idleRevision++
-			idle = idleCapture{index: q.publishedReads.Load(), trace: q.admissionTrace, revision: q.idleRevision}
+			idle = idleCapture{index: q.publishedReads.Load(), revision: q.idleRevision}
 		}
 		if committed != nil {
 			committed()
