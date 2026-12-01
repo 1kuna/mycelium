@@ -20,6 +20,7 @@ import (
 // nonblocking cache locks, so admission never waits for another budget owner.
 type workerDiskBudget struct {
 	pruneMu         sync.Mutex
+	collectionMu    sync.Mutex
 	mu              sync.Mutex
 	clock           Clock
 	probe           func(string) (DiskReading, error)
@@ -30,6 +31,7 @@ type workerDiskBudget struct {
 	controlPrevious map[string]uint64
 	declines        map[string]diskDecline
 	cacheFloorRetry map[string]time.Time
+	trimming        map[string]bool
 	inventoryDir    string
 	fileStoreSample fileStoreDiskSample // Accessed only by the serialized hygiene lane.
 	// Read by cache sizing under cache locks, so it has its own short lock
@@ -176,21 +178,30 @@ func (b *workerDiskBudget) reserve(ctx context.Context, root string, need uint64
 	// and an unrenewed pulse here timed out a 9.3 GB input with no byte copied
 	// on every retry. Cancellation still stops reclaim between candidates.
 	defer keepIOProgress(ctx)()
-	b.mu.Lock()
-	defer b.mu.Unlock()
 	r, err := b.probe(root)
 	if err != nil || r.TotalBytes == 0 {
 		return nil, errors.New("disk_headroom: filesystem measurement unavailable")
 	}
-	// A model-copy policy is a condition on this admission, not physical
-	// headroom for every writer on the volume. Share pending bytes, but derive
-	// other admissions and collection floors from their own live measurements.
-	floor = max(floor, addDiskBytes(addDiskBytes(diskFreeFloor(r.TotalBytes), b.controlGrowth[r.Volume]), b.foreignHeadroomFor(r.Volume)))
+	// Reclaim may have to contact a cache's source to prove recoverability.
+	// Only the final local capacity measurement and reservation share the mutex.
 	b.trimCacheFloor(ctx, root, r, need)
-	if err = b.reclaim(ctx, r.Volume, root, need, floor); err != nil {
+	if err := b.reclaim(ctx, r.Volume, root, need, floor); err != nil {
 		return nil, err
 	}
-	b.reservations[r.Volume] = addDiskBytes(b.reservations[r.Volume], need)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	current, err := b.probe(root)
+	if err != nil || current.Volume != r.Volume || current.TotalBytes == 0 {
+		return nil, errors.New("disk_headroom: filesystem measurement unavailable")
+	}
+	floor = max(floor, b.admissionFloor(current, b.controlGrowth[r.Volume]))
+	if err := diskReservationRefusal(current, need, floor, b.reservations[r.Volume]); err != nil {
+		return nil, err
+	}
+	b.reservations[r.Volume] += need
 	var once sync.Once
 	return func() {
 		once.Do(func() {
@@ -232,34 +243,51 @@ func keepIOProgress(ctx context.Context) func() {
 	return func() { close(done); <-joined; progress() }
 }
 
+func (b *workerDiskBudget) diskCommitments(volume string) (growth, reserved uint64) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.controlGrowth[volume], b.reservations[volume]
+}
+
+func (b *workerDiskBudget) admissionFloor(r DiskReading, growth uint64) uint64 {
+	return addDiskBytes(addDiskBytes(diskFreeFloor(r.TotalBytes), growth), b.foreignHeadroomFor(r.Volume))
+}
+
+func diskReservationRefusal(r DiskReading, need, floor, reserved uint64) error {
+	protected := addDiskBytes(reserved, floor)
+	available := r.FreeBytes - min(r.FreeBytes, protected)
+	if available >= need && r.FreeBytes >= protected {
+		return nil
+	}
+	return &stagingCapacityError{required: int64(min(need, math.MaxInt64)), available: int64(min(available, math.MaxInt64)), limit: int64(min(r.TotalBytes-min(r.TotalBytes, floor), math.MaxInt64)), capacity: "disk_free_floor"}
+}
+
 func (b *workerDiskBudget) reclaim(ctx context.Context, volume, path string, need, floor uint64) error {
-	enough := func() (bool, error) {
+	check := func() (refused, err error) {
+		growth, reserved := b.diskCommitments(volume)
 		r, err := b.probe(path)
 		if err != nil {
-			return false, err
+			return nil, err
 		}
-		demand := addDiskBytes(addDiskBytes(b.reservations[volume], need), floor)
-		return r.FreeBytes >= demand, nil
+		if r.Volume != volume || r.TotalBytes == 0 {
+			return nil, errors.New("disk_headroom: filesystem measurement unavailable")
+		}
+		return diskReservationRefusal(r, need, max(floor, b.admissionFloor(r, growth)), reserved), nil
 	}
-	if ok, err := enough(); ok || err != nil {
+	if refused, err := check(); refused == nil || err != nil {
 		return err
 	}
 	candidates, close := b.evictionCandidates(ctx, volume, false)
 	defer close()
 	sortDiskCandidates(candidates, true)
-	if err := evictDiskCandidates(ctx, candidates, enough, 0, false); err != nil {
+	if err := evictDiskCandidates(ctx, candidates, func() (bool, error) {
+		refused, err := check()
+		return refused == nil, err
+	}, 0, false); err != nil {
 		return err
 	}
-	if ok, err := enough(); ok || err != nil {
-		return err
-	}
-	r, err := b.probe(path)
-	if err != nil {
-		return err
-	}
-	protected := addDiskBytes(b.reservations[volume], floor)
-	available := r.FreeBytes - min(r.FreeBytes, protected)
-	return &stagingCapacityError{required: int64(min(need, math.MaxInt64)), available: int64(min(available, math.MaxInt64)), limit: int64(min(r.TotalBytes-min(r.TotalBytes, floor), math.MaxInt64)), capacity: "disk_free_floor"}
+	refused, err := check()
+	return errors.Join(refused, err)
 }
 
 // cacheFreeFloorBytes is the free space Mycelium's rebuildable caches leave on
@@ -278,7 +306,7 @@ func cacheFreeFloor(total uint64) uint64 {
 func (b *workerDiskBudget) evictionCandidates(ctx context.Context, volume string, cacheFloor bool) ([]diskBudgetCandidate, func()) {
 	var candidates []diskBudgetCandidate
 	var closing []func()
-	for _, root := range b.roots {
+	for _, root := range b.rootSnapshot() {
 		if root.candidates == nil || cacheFloor && !root.cacheFloor {
 			continue
 		}
@@ -364,17 +392,24 @@ func roundDiskShortfall(limit, block uint64) uint64 {
 // Forecast space already promised to writers and measured competing use;
 // a full filesystem block above the floor keeps an idle pass proactive at
 // the boundary. If protected entries prevent trimming, ordinary admission
-// still uses its separate physical floor. The caller holds b.mu.
+// still uses its separate physical floor.
 func (b *workerDiskBudget) trimCacheFloor(ctx context.Context, path string, r DiskReading, need uint64) {
+	b.mu.Lock()
 	floor := max(cacheFreeFloor(r.TotalBytes), addDiskBytes(diskFreeFloor(r.TotalBytes), b.controlGrowth[r.Volume]))
 	target := addDiskBytes(floor, max(r.BlockBytes, b.foreignHeadroomFor(r.Volume)))
 	target = min(r.TotalBytes, addDiskBytes(target, b.reservations[r.Volume]))
 	if need <= r.TotalBytes-target {
 		target += need
 	}
-	if r.FreeBytes >= target || b.clock.Now().Before(b.cacheFloorRetry[r.Volume]) {
+	if r.FreeBytes >= target || b.trimming[r.Volume] || b.clock.Now().Before(b.cacheFloorRetry[r.Volume]) {
+		b.mu.Unlock()
 		return
 	}
+	if b.trimming == nil {
+		b.trimming = map[string]bool{}
+	}
+	b.trimming[r.Volume] = true
+	b.mu.Unlock()
 	limit := roundDiskShortfall(target-r.FreeBytes, r.BlockBytes)
 	enough := func() (bool, error) {
 		d, err := b.probe(path)
@@ -384,7 +419,11 @@ func (b *workerDiskBudget) trimCacheFloor(ctx context.Context, path string, r Di
 	defer close()
 	sortDiskCandidates(candidates, false)
 	_ = evictDiskCandidates(ctx, candidates, enough, limit, true)
-	if ok, err := enough(); !ok || err != nil {
+	ok, err := enough()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	delete(b.trimming, r.Volume)
+	if !ok || err != nil {
 		if b.cacheFloorRetry == nil {
 			b.cacheFloorRetry = map[string]time.Time{}
 		}
@@ -400,18 +439,17 @@ func (b *workerDiskBudget) reclaimPressure(ctx context.Context) {
 	if b == nil {
 		return
 	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
 	seen := map[string]bool{}
-	for _, root := range b.roots {
+	for _, root := range b.rootSnapshot() {
 		r, err := b.probe(root.path)
 		if err != nil || r.TotalBytes == 0 || seen[r.Volume] {
 			continue
 		}
 		seen[r.Volume] = true
 		b.trimCacheFloor(ctx, root.path, r, 0)
-		floor := addDiskBytes(addDiskBytes(diskFreeFloor(r.TotalBytes), b.controlGrowth[r.Volume]), b.foreignHeadroomFor(r.Volume))
-		if r.FreeBytes < addDiskBytes(floor, b.reservations[r.Volume]) {
+		growth, reserved := b.diskCommitments(r.Volume)
+		floor := b.admissionFloor(r, growth)
+		if r.FreeBytes < addDiskBytes(floor, reserved) {
 			_ = b.reclaim(ctx, r.Volume, root.path, 0, floor)
 		}
 	}
@@ -436,10 +474,13 @@ func (b *workerDiskBudget) collect(ctx context.Context) []DiskBudgetVolume {
 	if b == nil {
 		return nil
 	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
+	if !b.collectionMu.TryLock() {
+		return nil
+	}
+	defer b.collectionMu.Unlock()
+	allRoots := b.rootSnapshot()
 	groups := map[string][]diskBudgetRoot{}
-	for _, root := range b.roots {
+	for _, root := range allRoots {
 		r, err := b.probe(root.path)
 		if err == nil && r.TotalBytes > 0 {
 			groups[r.Volume] = append(groups[r.Volume], root)
@@ -453,14 +494,15 @@ func (b *workerDiskBudget) collect(ctx context.Context) []DiskBudgetVolume {
 		}
 		before := r.FreeBytes
 		b.trimCacheFloor(ctx, roots[0].path, r, 0)
-		base := addDiskBytes(diskFreeFloor(r.TotalBytes), b.controlGrowth[volume])
+		growth, reserved := b.diskCommitments(volume)
+		base := addDiskBytes(diskFreeFloor(r.TotalBytes), growth)
 		floor := addDiskBytes(base, b.foreignHeadroomFor(volume))
 		_ = b.reclaim(ctx, volume, roots[0].path, 0, floor)
 		r, err = b.probe(roots[0].path)
 		if err != nil {
 			continue
 		}
-		v := DiskBudgetVolume{ID: identityHash(volume), At: b.clock.Now(), FreeBytes: r.FreeBytes, FloorBytes: floor, ReservedBytes: b.reservations[volume], ControlGrowthBytes: b.controlGrowth[volume]}
+		v := DiskBudgetVolume{ID: identityHash(volume), At: b.clock.Now(), FreeBytes: r.FreeBytes, FloorBytes: floor, ReservedBytes: reserved, ControlGrowthBytes: growth}
 		if r.FreeBytes > before {
 			v.ReclaimedBytes = r.FreeBytes - before
 		}
@@ -524,10 +566,12 @@ func (b *workerDiskBudget) collect(ctx context.Context) []DiskBudgetVolume {
 						}
 					}
 					if size, err := collectionAllocatedBytes(ctx, paths...); err == nil {
+						b.mu.Lock()
 						if old, ok := b.controlPrevious[volume]; ok {
 							b.controlGrowth[volume] = uint64(max(0, size-int64(old)))
 						}
 						b.controlPrevious[volume] = uint64(size)
+						b.mu.Unlock()
 					}
 				}
 			}
@@ -544,7 +588,7 @@ func (b *workerDiskBudget) collect(ctx context.Context) []DiskBudgetVolume {
 			Volumes []DiskBudgetVolume `json:"volumes"`
 			Roots   []localRoot        `json:"roots"`
 		}{Volumes: out}
-		for _, root := range b.roots {
+		for _, root := range allRoots {
 			inventory.Roots = append(inventory.Roots, localRoot{root.name, root.path})
 		}
 		_ = saveWorkerJSON(b.inventoryDir, "disk-inventory.json", inventory)

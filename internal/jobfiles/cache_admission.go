@@ -142,6 +142,7 @@ func (c Cache) admit(ctx context.Context, ref Ref) error {
 			return err
 		}
 		if removed {
+			c.count(ctx, "evicted")
 			used -= entry.size
 			limit, free, err = c.Budget(used)
 			if err != nil {

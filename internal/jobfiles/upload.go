@@ -337,7 +337,8 @@ func (u Uploads) write(w http.ResponseWriter, r *http.Request, root *os.Root, in
 		var headers http.Header
 		var commitErr error
 		err := finish(func() error {
-			if err := publishUpload(ctx, root, ref, u.Now(), u.sync); err != nil {
+			fresh, err := publishUpload(ctx, root, ref, u.Now(), u.sync)
+			if err != nil {
 				return err
 			}
 			authorized, authErr := u.Authorize(ctx, ref, true)
@@ -350,6 +351,9 @@ func (u Uploads) write(w http.ResponseWriter, r *http.Request, root *os.Root, in
 			}
 			if commitErr != nil {
 				return commitErr
+			}
+			if !fresh {
+				headers.Del(VerifiedUploadHeader)
 			}
 			return clearUpload(root, info.ID)
 		})

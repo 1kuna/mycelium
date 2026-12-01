@@ -197,7 +197,7 @@ func TestUploadDuplicateFinalizeAndLateRetry(t *testing.T) {
 	api := httptest.NewServer(http.HandlerFunc(s.serveUpload))
 	defer api.Close()
 	c := Client{URL: api.URL}
-	_, err := c.uploadOffset(context.Background(), r.URL.Path, ref.SizeBytes)
+	_, err := jobFilesTransfer(c).Offset(context.Background(), r.URL.Path, ref.SizeBytes)
 	var missing *HTTPError
 	if !errors.As(err, &missing) || missing.Status != 404 || missing.Code != "file_upload_not_found" {
 		t.Fatal("HEAD lost typed error on the wire", err)

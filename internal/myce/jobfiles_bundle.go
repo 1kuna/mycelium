@@ -147,7 +147,7 @@ func stageJobBundleFile(ctx context.Context, c *SharedInputCache, input SharedIn
 		return input.fetch(ctx, name, dest, FileRef(ref))
 	case source == "" && input.NAS == "":
 		return c.Client.recoverInputTransfer(ctx, FileRef(ref), "shared_input", func(one Client) error {
-			return jobFilesTransfer(one).Download(ctx, ref, dest, "")
+			return one.DownloadFile(ctx, FileRef(ref), dest)
 		})
 	case source == "":
 		path, err := c.nasPathContext(ctx, root, filepath.ToSlash(filepath.Join(input.NAS, name)))

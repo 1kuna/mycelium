@@ -23,6 +23,21 @@ type Cache struct {
 	Download func(context.Context, Ref, string) error
 	Reserve  func(context.Context, string, int64) (func(), error)
 	Budget   func(used int64) (limit, free int64, err error)
+	Measure  func(context.Context, string) func(error)
+	Count    func(context.Context, string)
+}
+
+func (c Cache) measure(ctx context.Context, name string) func(error) {
+	if c.Measure != nil {
+		return c.Measure(ctx, name)
+	}
+	return func(error) {}
+}
+
+func (c Cache) count(ctx context.Context, name string) {
+	if c.Count != nil {
+		c.Count(ctx, name)
+	}
 }
 
 func (c Cache) Stage(ctx context.Context, ref Ref, dest string) error {
@@ -35,48 +50,69 @@ func (c Cache) Stage(ctx context.Context, ref Ref, dest string) error {
 	if err := os.MkdirAll(c.LockDir, 0700); err != nil {
 		return err
 	}
-	// Admission can run collection. Take it before holding an entry.
+	finish := c.measure(ctx, "disk_budget")
 	releaseCopy, err := c.Reserve(ctx, filepath.Dir(dest), ref.SizeBytes)
+	finish(err)
 	if err != nil {
 		return err
 	}
 	defer releaseCopy()
 	cache := filestore.Store{Dir: c.Dir}
 	materialize := func() (bool, error) {
-		return cache.Materialize(ctx, ref, dest, func(r io.Reader) io.Reader {
+		finish := c.measure(ctx, "placement")
+		found, err := cache.Materialize(ctx, ref, dest, func(r io.Reader) io.Reader {
 			return contextReader{ctx, r}
 		})
+		finish(err)
+		return found, err
 	}
 
-	releaseDownload, err := c.Reserve(ctx, c.Dir, ref.SizeBytes)
-	if err != nil {
-		return err
-	}
-	defer releaseDownload()
 	// During takeover old custodians and collectors use the exclusive form
 	// of this fence. New staging shares it and serializes only the same digest.
+	finish = c.measure(ctx, "collection_lock")
 	legacy, err := c.lock(ctx, c.LockKey, syscall.LOCK_SH, true)
+	finish(err)
 	if err != nil {
 		return err
 	}
 	defer legacy.Close()
+	finish = c.measure(ctx, "cache_lock")
 	entry, err := c.lock(ctx, c.entryKey(ref.SHA256), syscall.LOCK_EX, true)
+	finish(err)
 	if err != nil {
 		return err
 	}
 	defer entry.Close()
-	if found, err := materialize(); err != nil || found {
-		return errors.Join(err, c.used(ref, found))
+	finish = c.measure(ctx, "cache_lookup")
+	found, err := materialize()
+	finish(err)
+	if err != nil {
+		return err
 	}
-
+	if found {
+		c.count(ctx, "hit")
+		return c.used(ref, true)
+	}
+	c.count(ctx, "miss")
 	if err := c.Verify(ctx, ref); err != nil {
 		return err
 	}
-	if err := c.withAdmission(ctx, func() error { return c.admit(ctx, ref) }); err != nil {
+	finish = c.measure(ctx, "disk_budget")
+	releaseDownload, err := c.Reserve(ctx, c.Dir, ref.SizeBytes)
+	finish(err)
+	if err != nil {
+		return err
+	}
+	defer releaseDownload()
+	finish = c.measure(ctx, "cache_eviction")
+	err = c.withAdmission(ctx, func() error { return c.admit(ctx, ref) })
+	finish(err)
+	if err != nil {
 		return err
 	}
 	partial := filepath.Join(c.Dir, ref.SHA256+".partial")
 	downloadErr := c.download(ctx, ref, partial)
+	finish = c.measure(ctx, "cache_publish")
 	publishErr := c.withAdmission(context.WithoutCancel(ctx), func() error {
 		var err error
 		if downloadErr == nil {
@@ -93,26 +129,30 @@ func (c Cache) Stage(ctx context.Context, ref Ref, dest string) error {
 		return errors.Join(err, removed)
 	})
 	if err := errors.Join(downloadErr, publishErr); err != nil {
+		finish(err)
 		return err
 	}
 	dir, err := os.Open(c.Dir)
+	if err == nil {
+		err = errors.Join(dir.Sync(), dir.Close())
+	}
+	finish(err)
 	if err != nil {
 		return err
 	}
-	if err := errors.Join(dir.Sync(), dir.Close()); err != nil {
-		return err
-	}
-	found, err := materialize()
+	found, err = materialize()
 	if err == nil && !found {
 		err = filestore.ErrIntegrity
 	}
 	return errors.Join(err, c.used(ref, found))
 }
 
-func (c Cache) download(ctx context.Context, ref Ref, partial string) error {
+func (c Cache) download(ctx context.Context, ref Ref, partial string) (result error) {
 	if err := c.Download(ctx, ref, partial); err != nil {
 		return err
 	}
+	finish := c.measure(ctx, "verify")
+	defer func() { finish(result) }()
 	root, err := os.OpenRoot(c.Dir)
 	if err != nil {
 		return err

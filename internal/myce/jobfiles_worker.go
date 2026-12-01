@@ -11,7 +11,9 @@ import (
 )
 
 func stageJobFile(ctx context.Context, c *FileCache, ref FileRef, dest string) error {
+	c.mu.Lock()
 	locks, key, err := c.collectionLockStorage()
+	c.mu.Unlock()
 	if err != nil {
 		return err
 	}
@@ -21,6 +23,15 @@ func stageJobFile(ctx context.Context, c *FileCache, ref FileRef, dest string) e
 	}
 	cache := jobfiles.Cache{
 		Dir: dir, LockDir: filepath.Join(locks.Root, "locks"), LockKey: key, Now: c.Clock.Now,
+		Count: stagingCount,
+		Measure: func(ctx context.Context, name string) func(error) {
+			for phase, stage := range stagingPhaseNames {
+				if stage == name {
+					return stagingMeasure(ctx, stagingPhase(phase))
+				}
+			}
+			return func(error) {}
+		},
 		Verify: func(ctx context.Context, ref jobfiles.Ref) error {
 			return c.Client.recoverInputTransfer(ctx, FileRef(ref), "cache_verify", func(one Client) error {
 				return one.HasFile(ctx, FileRef(ref))
@@ -28,7 +39,7 @@ func stageJobFile(ctx context.Context, c *FileCache, ref FileRef, dest string) e
 		},
 		Download: func(ctx context.Context, ref jobfiles.Ref, dest string) error {
 			return c.Client.recoverInputTransfer(ctx, FileRef(ref), "cache_download", func(one Client) error {
-				return jobFilesTransfer(one).Download(ctx, ref, dest, "")
+				return one.DownloadFile(ctx, FileRef(ref), dest)
 			})
 		},
 		Reserve: func(ctx context.Context, path string, size int64) (func(), error) {
@@ -111,13 +122,7 @@ func publishJobResults(ctx context.Context, w Worker, j Job, parent, root string
 			return nil
 		},
 		Upload: func(ctx context.Context, ref jobfiles.Ref, file *os.File) error {
-			transfer := jobFilesTransfer(w.Client)
-			transfer.CreateWithBody = true
-			err := transfer.Send(ctx, file, ref, purpose)
-			if err == nil {
-				w.Client.publication.confirm(FileRef(ref))
-			}
-			return err
+			return w.Client.uploadOutputFileReader(ctx, file, FileRef(ref), purpose)
 		},
 	}
 	files, err := transfer.Publish(ctx)

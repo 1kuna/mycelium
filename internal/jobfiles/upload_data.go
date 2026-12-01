@@ -143,38 +143,40 @@ func appendUpload(ctx context.Context, root *os.Root, info tus.FileInfo, body io
 	return end, errors.Join(readErr, sync())
 }
 
-func publishUpload(ctx context.Context, root *os.Root, ref Ref, at time.Time, sync func(*os.Root, string) error) error {
+func publishUpload(ctx context.Context, root *os.Root, ref Ref, at time.Time, sync func(*os.Root, string) error) (bool, error) {
 	path := dataPath(ref.SHA256)
 	f, err := filestore.OpenRegular(root, path)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer f.Close()
 	h, err := digestThrough(ctx, root, path, f, ref.SizeBytes)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if hex.EncodeToString(h.Sum(nil)) != ref.SHA256 {
-		return filestore.ErrIntegrity
+		return false, filestore.ErrIntegrity
 	}
 	dst := filepath.Join("blobs", ref.SHA256)
+	fresh := true
 	switch err := root.Link(path, dst); {
 	case errors.Is(err, os.ErrExist):
+		fresh = false
 		existing, err := filestore.OpenRegular(root, dst)
 		if err != nil {
-			return err
+			return false, err
 		}
 		actual, copyErr := filestore.Copy(ctx, io.Discard, existing, ref.SizeBytes)
 		if err := errors.Join(copyErr, existing.Close()); err != nil {
-			return err
+			return false, err
 		}
 		if actual != ref {
-			return filestore.ErrIntegrity
+			return false, filestore.ErrIntegrity
 		}
 	case err != nil:
-		return err
+		return false, err
 	}
-	return errors.Join(touch(root, dst, at), sync(root, "blobs"))
+	return fresh, errors.Join(touch(root, dst, at), sync(root, "blobs"))
 }
 
 func clearUpload(root *os.Root, id string) error {

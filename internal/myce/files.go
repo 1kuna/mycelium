@@ -2,14 +2,10 @@ package myce
 
 import (
 	"context"
-	"crypto/sha256"
 	"crypto/tls"
-	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"hash"
 	"io"
 	"math"
 	"net"
@@ -1028,13 +1024,14 @@ func (c Client) uploadFileReader(ctx context.Context, f io.ReadSeeker, ref FileR
 	}
 }
 
-// Every retry rechecks publication and the server's accepted tus offset. Never
-// replay a PATCH whose acknowledgement was lost, even if socket writes succeeded.
-func (c Client) uploadFileAttempt(ctx context.Context, f io.ReadSeeker, ref FileRef, purpose string) (result error) {
-	source := &uploadSource{ctx: ctx, reader: f, digest: sha256.New(), expected: ref.SizeBytes}
-	var progress JobInputUploadProgress
+func (c Client) uploadFileAttempt(ctx context.Context, f io.ReadSeeker, ref FileRef, purpose string) error {
+	return c.sendFileAttempt(ctx, f, ref, purpose, false)
+}
+
+func (c Client) sendFileAttempt(ctx context.Context, f io.ReadSeeker, ref FileRef, purpose string, small bool) error {
+	var options jobfiles.UploadOption
 	if report, ok := ctx.Value(jobInputUploadProgressKey{}).(func(JobInputUploadProgress)); ok && report != nil {
-		defer func() { report(progress) }()
+		options.Progress = func(progress jobfiles.UploadProgress) { report(JobInputUploadProgress(progress)) }
 	}
 	if s, ok := ctx.Value(fileStoreSubmissionKey{}).(Spec); ok && ctx.Value(fileStoreAttemptKey{}) == nil {
 		var claim FileInputClaim
@@ -1044,228 +1041,30 @@ func (c Client) uploadFileAttempt(ctx context.Context, f io.ReadSeeker, ref File
 		}
 		ctx = context.WithValue(ctx, fileInputClaimKey{}, claim.ID)
 	}
-	headPurpose := purpose
-	if headPurpose == "" {
-		headPurpose = fileImportUploadPurpose
+	if purpose == "" {
+		options.ProbePurpose = fileImportUploadPurpose
 	}
-	hasFile := func() error {
-		err := c.hasFile(ctx, ref, headPurpose)
-		if err == nil {
-			progress.ConfirmedOffset = &ref.SizeBytes
-		}
-		return err
+	options.Stream = purpose == jobInputUploadPurpose && ctx.Value(fileStoreAttemptKey{}) == nil
+	if options.Stream && c.uploadTiming != nil {
+		options.BodyProgress = func() { c.uploadTiming.noteBodyRead(c.clock().Now()) }
 	}
-	defer func() {
-		if result == nil || missingUpload(result) || retryTransient(result) {
-			// Verify the bytes this attempt actually read, not a fresh read that
-			// could hide a changed PATCH after the source was restored in place.
-			if err := source.verify(ref); err != nil {
-				result = err
-				return
-			}
-		}
-		if !missingUpload(result) {
-			return
-		}
-		// A duplicate final PATCH or late HEAD may find that publication removed
-		// the session. Only the hash-verified blob proves completion.
-		if err := hasFile(); missingUpload(err) {
-			result = &uploadPendingError{result}
-		} else {
-			result = err
-		}
-	}()
-	if err := hasFile(); err == nil {
-		return nil
-	} else {
-		var he *HTTPError
-		if !errors.As(err, &he) || (he.Status != 404 && he.Status != 410) {
-			return err
-		}
+	options.Retryable = retryTransient
+	transfer := jobFilesTransfer(c)
+	transfer.CreateWithBody = small
+	err := transfer.Send(ctx, f, jobfiles.Ref(ref), purpose, options)
+	switch {
+	case err == nil:
+		c.publication.confirm(ref)
+	case errors.Is(err, jobfiles.ErrUploadMissing):
+		return &uploadPendingError{err}
 	}
-	headers := map[string]string{"Tus-Resumable": "1.0.0", "Upload-Length": strconv.FormatInt(ref.SizeBytes, 10), "Upload-Metadata": "sha256 " + base64.StdEncoding.EncodeToString([]byte(ref.SHA256))}
-	if purpose != "" {
-		headers["Upload-Metadata"] += ",purpose " + base64.StdEncoding.EncodeToString([]byte(purpose))
-	}
-	res, err := c.fileRequest(ctx, "POST", "/api/files/uploads/", nil, headers, ref.SizeBytes)
-	if err != nil {
-		return err
-	}
-	if err = fileResponse(res, 201, c.clock().Now()); err != nil {
-		return err
-	}
-	if err = hasFile(); err == nil {
-		return nil
-	} else {
-		var he *HTTPError
-		if !errors.As(err, &he) || (he.Status != 404 && he.Status != 410) {
-			return err
-		}
-	}
-	endpoint := "/api/files/uploads/" + ref.SHA256
-	offset, err := c.uploadOffset(ctx, endpoint, ref.SizeBytes)
-	if err != nil {
-		return err
-	}
-	confirmed := offset
-	progress.ConfirmedOffset = &confirmed
-	if err = source.start(offset); err != nil {
-		return err
-	}
-	streamInput := purpose == jobInputUploadPurpose && ctx.Value(fileStoreAttemptKey{}) == nil
-	for {
-		if err := c.ownerError(ctx); err != nil {
-			return err
-		}
-		n := min(int64(fileUploadChunkSize), ref.SizeBytes-offset)
-		if streamInput {
-			// tus resumes from the accepted byte offset even when a request is
-			// interrupted mid-body. Stream job inputs without a queue turn and
-			// filesystem sync every 4 MiB. Worker publications keep their
-			// existing request windows and measured progress cadence.
-			n = ref.SizeBytes - offset
-		}
-		// Close synchronizes with any late net/http body reader before a retry
-		// seeks the caller's handle. A failed response may race the writer goroutine.
-		body := &uploadBody{reader: io.LimitReader(source, n)}
-		if streamInput {
-			body.progress = func() { c.uploadTiming.noteBodyRead(c.clock().Now()) }
-		}
-		res, err = c.fileRequest(ctx, "PATCH", endpoint, body, map[string]string{"Tus-Resumable": "1.0.0", "Upload-Offset": strconv.FormatInt(offset, 10), "Content-Type": "application/offset+octet-stream"}, ref.SizeBytes)
-		body.Close()
-		if source.size > offset {
-			progress.ReadThrough = source.size
-		}
-		if err != nil {
-			return err
-		}
-		next, e := strconv.ParseInt(res.Header.Get("Upload-Offset"), 10, 64)
-		verifiedDigest := res.Header.Get(verifiedUploadHeader)
-		if err = fileResponse(res, 204, c.clock().Now()); err != nil {
-			return err
-		}
-		if e != nil || next != offset+n {
-			return errors.New("invalid upload acknowledgement")
-		}
-		offset = next
-		confirmed = next
-		if offset == ref.SizeBytes {
-			if streamInput && verifiedDigest == ref.SHA256 {
-				return nil // The final response already verified the stored bytes.
-			}
-			break
-		}
-	}
-
-	return hasFile()
-}
-
-// One attempt hashes its resumed prefix and the exact bytes read by HTTP. After
-// uploadBody.Close fences late transport reads, verify consumes any unread tail
-// (including unexpected growth). This is client I/O, never queue-mutex work.
-type uploadSource struct {
-	ctx      context.Context
-	reader   io.ReadSeeker
-	digest   hash.Hash
-	size     int64
-	expected int64
-	short    bool
-	started  bool
-}
-
-func (s *uploadSource) Read(p []byte) (int, error) {
-	n, err := io.ReadFull(contextReader{s.ctx, s.reader}, p)
-	_, _ = s.digest.Write(p[:n])
-	s.size += int64(n)
-	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-		s.short = s.short || s.size < s.expected
-		err = io.EOF
-	}
-	return n, err
-}
-
-func (s *uploadSource) start(offset int64) error {
-	if _, err := s.reader.Seek(0, io.SeekStart); err != nil {
-		return err
-	}
-	s.started = true
-	if _, err := io.CopyN(io.Discard, s, offset); err != nil {
-		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-			return errors.New("upload source size or SHA-256 mismatch")
-		}
-		return err
-	}
-	return nil
-}
-
-func (s *uploadSource) verify(ref FileRef) error {
-	if !s.started {
-		if err := s.start(0); err != nil {
-			return err
-		}
-	}
-	if _, err := io.Copy(io.Discard, s); err != nil {
-		return err
-	}
-	if s.short || s.size != ref.SizeBytes || hex.EncodeToString(s.digest.Sum(nil)) != ref.SHA256 {
-		return errors.New("upload source size or SHA-256 mismatch")
-	}
-	return nil
-}
-
-func missingUpload(err error) bool {
-	var failure *HTTPError
-	return errors.As(err, &failure) && (failure.Status == 404 || failure.Status == 410)
+	return err
 }
 
 // Scoped to upload reconciliation: missing sessions elsewhere remain permanent.
 type uploadPendingError struct{ error }
 
 func (e *uploadPendingError) Unwrap() error { return e.error }
-
-// net/http may close a request body asynchronously after RoundTrip returns.
-// Fence reads so the next attempt can safely seek the same open source handle.
-type uploadBody struct {
-	mu       sync.Mutex
-	reader   io.Reader
-	progress func()
-}
-
-func (b *uploadBody) Read(p []byte) (int, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.reader == nil {
-		return 0, io.EOF
-	}
-	n, err := b.reader.Read(p)
-	if n > 0 && b.progress != nil {
-		b.progress()
-	}
-	return n, err
-}
-func (b *uploadBody) Close() error {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	b.reader = nil
-	return nil
-}
-
-// tus HEAD is authoritative; local socket writes are not accepted progress.
-func (c Client) uploadOffset(ctx context.Context, endpoint string, size int64) (int64, error) {
-	res, err := c.fileRequest(ctx, "HEAD", endpoint, nil, map[string]string{"Tus-Resumable": "1.0.0"})
-	if err != nil {
-		return 0, err
-	}
-	offset, oe := strconv.ParseInt(res.Header.Get("Upload-Offset"), 10, 64)
-	length, le := strconv.ParseInt(res.Header.Get("Upload-Length"), 10, 64)
-	if err = fileResponse(res, 200, c.clock().Now()); err != nil {
-		return 0, err
-	}
-	if oe != nil || le != nil || length != size || offset < 0 || offset > size {
-		return 0, errors.New("invalid resumable upload offset/size")
-	}
-	return offset, nil
-}
 
 func (c Client) DownloadFile(ctx context.Context, ref FileRef, dest string) (stageErr error) {
 	return c.downloadFile(ctx, ref, dest, "/api/files/blobs/"+ref.SHA256)
@@ -1274,116 +1073,7 @@ func (c Client) DownloadFile(ctx context.Context, ref FileRef, dest string) (sta
 func (c Client) downloadFile(ctx context.Context, ref FileRef, dest, endpoint string) (stageErr error) {
 	traceSharedFile(ctx, ref)
 	defer func() { stageErr = tracedSharedError(ctx, stageErr) }()
-	traceSharedInput(ctx, "prepare", "cache")
-	if err := ref.validate(); err != nil {
-		return err
-	}
-	if err := os.MkdirAll(filepath.Dir(dest), 0700); err != nil {
-		return err
-	}
-	// EvalSymlinks preserves relative paths. Make the user-selected parent
-	// absolute first so logical cwd ancestors (e.g. macOS /tmp) resolve too.
-	// Keep the leaf unresolved: noModelSymlinks must still reject a link there.
-	dest, err := filepath.Abs(dest)
-	if err != nil {
-		return err
-	}
-	parent, err := filepath.EvalSymlinks(filepath.Dir(dest))
-	if err != nil {
-		return err
-	}
-	dest = filepath.Join(parent, filepath.Base(dest))
-	if err := noModelSymlinks(dest, true); err != nil {
-		return err
-	}
-	traceSharedInput(ctx, "open", "cache")
-	f, err := os.OpenFile(dest, os.O_CREATE|os.O_RDWR, 0600)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	traceSharedInput(ctx, "stat", "cache")
-	st, err := f.Stat()
-	if err != nil {
-		return err
-	}
-	offset := st.Size()
-	if offset > ref.SizeBytes {
-		return errors.New("file partial exceeds declared size")
-	}
-	if offset == ref.SizeBytes && ref.SizeBytes != 0 {
-		traceSharedInput(ctx, "verify", "cache")
-		return verifyFile(ctx, dest, ref)
-	}
-	headers := map[string]string{"If-Range": `"` + ref.SHA256 + `"`}
-	if offset > 0 {
-		headers["Range"] = fmt.Sprintf("bytes=%d-", offset)
-	}
-	traceSharedInput(ctx, "headers", "store")
-	headersDone := stagingMeasure(ctx, stageBlobHeaders)
-	res, err := c.fileRequest(ctx, "GET", endpoint, nil, headers, ref.SizeBytes)
-	headerErr := err
-	if headerErr == nil && res.StatusCode != 200 && res.StatusCode != 206 {
-		headerErr = &HTTPError{Status: res.StatusCode}
-	}
-	headersDone(headerErr)
-	if err != nil {
-		return err
-	}
-	defer res.Body.Close()
-	if res.StatusCode != 200 && res.StatusCode != 206 {
-		return fileTransferError(res, "download failed", c.clock().Now())
-	}
-	if res.Header.Get("ETag") != `"`+ref.SHA256+`"` {
-		return errors.New("download identity mismatch")
-	}
-	if res.StatusCode == 200 {
-		if err = f.Truncate(0); err != nil {
-			return err
-		}
-		offset = 0
-	} else if res.StatusCode == 206 && offset > 0 {
-		expected := fmt.Sprintf("bytes %d-%d/%d", offset, ref.SizeBytes-1, ref.SizeBytes)
-		if res.Header.Get("Content-Range") != expected {
-			return errors.New("invalid download range")
-		}
-	} else {
-		return &HTTPError{Status: res.StatusCode, Message: "download failed"}
-	}
-	if res.ContentLength != ref.SizeBytes-offset {
-		return errors.New("download size mismatch")
-	}
-	if _, err = f.Seek(offset, io.SeekStart); err != nil {
-		return err
-	}
-	var output io.Writer = f
-	var input io.Reader = res.Body
-	if t, ok := ctx.Value(sharedInputTraceKey{}).(*sharedInputTrace); ok {
-		t.mu.Lock()
-		t.detail.BytesCopied = offset
-		t.mu.Unlock()
-		output, input = sharedInputWriter{ctx, f}, sharedInputReader{ctx, res.Body, "store"}
-	}
-	downloadDone := stagingMeasure(ctx, stageDownload)
-	n, copyErr := io.Copy(fileDownloadWriter{output}, io.LimitReader(contextReader{ctx, input}, ref.SizeBytes-offset+1))
-	downloadDone(copyErr)
-	copyErr = tracedSharedCopyError(ctx, copyErr)
-	traceSharedInput(ctx, "sync", "cache")
-	err = copyErr
-	syncDone := stagingMeasure(ctx, stageCachePublish)
-	syncErr := syncSharedInput(ctx, f.Sync)
-	syncDone(syncErr)
-	if syncErr != nil {
-		err = fmt.Errorf("%w: %w", errFileTransferLocal, tracedSharedError(ctx, syncErr))
-	}
-	if err != nil {
-		return err
-	}
-	if n != ref.SizeBytes-offset {
-		return errors.New("download interrupted or oversized")
-	}
-	traceSharedInput(ctx, "verify", "cache")
-	return verifyFile(ctx, dest, ref)
+	return jobFilesTransfer(c, ctx).Download(ctx, jobfiles.Ref(ref), dest, endpoint)
 }
 
 type fileDownloadWriter struct{ io.Writer }

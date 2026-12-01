@@ -360,41 +360,18 @@ func TestScenarioJobFilesStageInParallel(t *testing.T) {
 	}
 	defer release()
 	client := Client{URL: server.URL, Token: scenario.Token, HTTP: server.Client()}
-	transfer := jobFilesTransfer(client)
 	if err := client.UploadFile(ctx, firstPath, first); err != nil {
 		t.Fatal(err)
 	}
 	if err := client.UploadFile(ctx, secondPath, second); err != nil {
 		t.Fatal(err)
 	}
-	cacheDir := filepath.Join(root, "worker-cache")
-	previous := &FileCache{Root: cacheDir}
-	lockStore, lockKey, err := previous.collectionLockStorage()
-	if err != nil {
-		t.Fatal(err)
-	}
-	cache := jobfiles.Cache{
-		Dir: cacheDir, LockDir: filepath.Join(lockStore.Root, "locks"), LockKey: lockKey, Now: RealClock{}.Now,
-		Verify: func(ctx context.Context, ref jobfiles.Ref) error {
-			present, err := transfer.Has(ctx, ref, "")
-			if err == nil && !present {
-				err = errors.New("queue input is unavailable")
-			}
-			return err
-		},
-		Download: func(ctx context.Context, ref jobfiles.Ref, dest string) error {
-			return transfer.Download(ctx, ref, dest, "")
-		},
-		Reserve: func(context.Context, string, int64) (func(), error) {
-			return func() {}, nil
-		},
-		Budget: func(int64) (int64, int64, error) { return 1 << 20, 1 << 20, nil },
-	}
+	cache := FileCache{Root: filepath.Join(root, "worker-cache"), Clock: RealClock{}, Limit: 1 << 20, Client: client}
 	stage := func(attempt string, ref FileRef, expected string) <-chan error {
 		finished := make(chan error, 1)
 		go func() {
 			dest := filepath.Join(root, attempt, "input")
-			if err := cache.Stage(ctx, jobfiles.Ref(ref), dest); err != nil {
+			if err := cache.copyTo(ctx, ref, dest); err != nil {
 				finished <- err
 				return
 			}

@@ -30,8 +30,8 @@ func (q *Queue) jobFileRetentionDeadline(j *Job) time.Time {
 	return retention.Deadline(q.clock.Now())
 }
 
-func jobFilesTransfer(client Client) jobfiles.Transfer {
-	return jobfiles.Transfer{
+func jobFilesTransfer(client Client, downloadContext ...context.Context) jobfiles.Transfer {
+	transfer := jobfiles.Transfer{
 		Request: func(ctx context.Context, method, path string, body io.Reader, headers map[string]string, size int64) (*http.Response, error) {
 			return client.fileRequest(ctx, method, path, body, headers, size)
 		},
@@ -39,6 +39,46 @@ func jobFilesTransfer(client Client) jobfiles.Transfer {
 			return fileTransferError(response, message, client.clock().Now())
 		},
 	}
+	if len(downloadContext) != 0 {
+		ctx := downloadContext[0]
+		transfer.DownloadHooks = jobfiles.DownloadHooks{
+			Stage: func(stage string) func(error) {
+				switch stage {
+				case "headers":
+					traceSharedInput(ctx, stage, "store")
+					return stagingMeasure(ctx, stageBlobHeaders)
+				case "write":
+					traceSharedInput(ctx, stage, "cache")
+					return stagingMeasure(ctx, stageDownload)
+				case "sync":
+					traceSharedInput(ctx, stage, "cache")
+					return stagingMeasure(ctx, stageCachePublish)
+				case "verify":
+					traceSharedInput(ctx, stage, "cache")
+					return stagingMeasure(ctx, stageVerify)
+				default:
+					traceSharedInput(ctx, stage, "cache")
+					return func(error) {}
+				}
+			},
+			Offset: func(offset int64) {
+				if trace, ok := ctx.Value(sharedInputTraceKey{}).(*sharedInputTrace); ok {
+					trace.mu.Lock()
+					trace.detail.BytesCopied = offset
+					trace.mu.Unlock()
+				}
+			},
+			Read:  func(in io.Reader) io.Reader { return sharedInputReader{ctx, in, "store"} },
+			Write: func(out io.Writer) io.Writer { return fileDownloadWriter{sharedInputWriter{ctx, out}} },
+			Sync: func(sync func() error) error {
+				if err := syncSharedInput(ctx, sync); err != nil {
+					return errors.Join(errFileTransferLocal, tracedSharedError(ctx, err))
+				}
+				return nil
+			},
+		}
+	}
+	return transfer
 }
 
 func serveJobFileBlob(w http.ResponseWriter, r *http.Request, q *Queue, store jobfiles.Store, path string) {

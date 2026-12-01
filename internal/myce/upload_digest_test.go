@@ -162,11 +162,17 @@ func TestVerifiedInputUploadAcknowledgement(t *testing.T) {
 				if !marked || at.IsZero() {
 					t.Fatal("final response preceded published custody")
 				}
-			case "invalid input", "failed durability":
+			case "existing corrupt blob", "invalid input", "failed durability":
 				wantStatus = 500
 			}
 			if got := w.Header().Get(verifiedUploadHeader); w.Code != wantStatus || got != wantDigest {
 				t.Fatalf("status=%d, verified digest=%q; want %d, %q", w.Code, got, wantStatus, wantDigest)
+			}
+			if mode == "existing corrupt blob" {
+				stage := filepath.Join(s.root, "uploads", ref.SHA256)
+				if err := verifyFile(t.Context(), stage, ref); err != nil {
+					t.Fatal("failed publication lost the accepted upload bytes", err)
+				}
 			}
 		})
 	}
