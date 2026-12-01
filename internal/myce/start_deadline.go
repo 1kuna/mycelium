@@ -292,13 +292,16 @@ func pausedStartBudget(j *Job) string {
 	return fmt.Sprintf("%.0fs left to start (paused for capacity)", startCapacityBudget(j).Seconds())
 }
 
-func (q *Queue) startStatusReason(j *Job, scans ...*placementScan) string {
+// startStatusBudget uses only lifecycle facts. Compact status can show the
+// clock without diagnosing placement for every waiting job.
+func (q *Queue) startStatusBudget(j *Job) string {
 	if q.startCapacityPaused(j) {
-		// Assignment restores the saved relative budget. The old saved
-		// cutoff is suspended, so subtracting wall time would report zero.
-		return q.startWaitingReason(j, scans...) + "; " + pausedStartBudget(j)
+		return pausedStartBudget(j)
 	}
-	return q.startWaitingReason(j, scans...) + fmt.Sprintf("; %.0fs left to start", max(0, j.Spec.StartBy.Sub(q.clock.Now()).Seconds()))
+	if q.startupPending(j) {
+		return fmt.Sprintf("%.0fs left to start", max(0, j.Spec.StartBy.Sub(q.clock.Now()).Seconds()))
+	}
+	return ""
 }
 
 // An unknown fleet may still join; an explicit operator disable is not incoming room.

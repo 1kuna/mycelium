@@ -780,11 +780,6 @@ func readQueueRecordRows(rows queueRecordRows, visit func(string, []byte)) (map[
 
 // Dirty records are encoded exactly once. No whole-state comparison caches.
 func (q *Queue) marshalPersistenceValue(key string, value any) ([]byte, error) {
-	if j, ok := value.(*Job); ok && j != nil && (q.startupPending(j) || q.startCapacityPaused(j)) {
-		copy := *j
-		copy.Reason = "recomputing admission diagnostics"
-		value = &copy
-	}
 	data, err := json.Marshal(value)
 	if j, ok := value.(*Job); ok && err == nil && q.slimJobRecords && strings.HasPrefix(key, "jobs/") && !mutableJob(j) {
 		data = slimJobRecord(data)

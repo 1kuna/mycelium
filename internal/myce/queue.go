@@ -1859,30 +1859,8 @@ func (q *Queue) maintainPass(plan bool, checkinTiming *queueUpdateTiming) {
 		})
 	}
 	q.settleMaintenance()
-	if checkinTiming == nil {
-		q.refreshStartReasons()
-	}
 }
 
-func (q *Queue) refreshStartReasons() {
-	// Only display reasons change in this final read-only planning pass.
-	// Share memory evidence across the backlog, then discard it before the
-	// next mutation. Subsequent decisions settle only affected relations.
-	previous := q.memoryPlanning
-	q.memoryPlanning = newMemoryPlanningCache()
-	defer func() { q.memoryPlanning = previous }()
-	scan := q.placementScan()
-	scan.memory = q.memoryPlanning
-	for _, j := range q.liveJobs() {
-		if q.startupPending(j) || q.startCapacityPaused(j) {
-			reason := q.startStatusReason(j, scan)
-			if reason != j.Reason {
-				q.touchJobReason(j)
-				j.Reason = reason
-			}
-		}
-	}
-}
 func (q *Queue) Tick() error { return q.TickContext(context.Background()) }
 
 func (q *Queue) TickContext(requestContexts ...context.Context) error {
@@ -2693,6 +2671,7 @@ func (q *Queue) projectSnapshot(forStatus bool, budgets ...*requestBudgets) Snap
 		if compact {
 			if detailMachines {
 				job := compactStatusJob(stored)
+				job.Reason = q.compactStartupReason(stored, job.Reason)
 				if job.State == "paused" {
 					job.Hold = pauseHold(stored)
 				}

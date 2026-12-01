@@ -22,7 +22,6 @@ type queueRecords struct {
 	statusHistory             map[string]statusHistoryEntry
 	catalogUndo               map[string]catalogPrevious
 	machines                  map[string]*Machine
-	reasons                   map[string]string
 	staleness                 map[string]string
 	catalogCounts             [4]int
 	machineCount              int
@@ -240,9 +239,6 @@ func (q *Queue) touchJob(id string) *Job {
 				v := cloneJob(j)
 				v.planningMemoryIdentity = j.planningMemoryIdentity
 				v.planningMemoryConfiguration = j.planningMemoryConfiguration
-				if reason, ok := q.records.reasons[id]; ok {
-					v.Reason = reason
-				}
 				old = &v
 			}
 			q.records.jobs[id] = old
@@ -361,7 +357,6 @@ func (q *Queue) beginRecords() (recordUndo, error) {
 	q.records.submissions = map[string]*submissionRecord{}
 	q.records.catalogUndo = map[string]catalogPrevious{}
 	q.records.machines = map[string]*Machine{}
-	q.records.reasons = map[string]string{}
 	q.records.staleness = map[string]string{}
 	if imported {
 		for id := range q.s.Jobs {
@@ -437,14 +432,6 @@ func (q *Queue) rollbackRecords(old recordUndo) {
 			submissions[id] = r
 		}
 	}
-	for id, reason := range q.records.reasons {
-		if _, durable := q.records.jobs[id]; durable {
-			continue
-		}
-		if j := jobs[id]; j != nil {
-			j.Reason = reason
-		}
-	}
 	for id, reason := range q.records.staleness {
 		if _, durable := q.records.catalogUndo["work_observations/"+id]; durable {
 			continue
@@ -492,7 +479,7 @@ func (q *Queue) commitRecords() {
 	}
 	q.records.referenceAdds = nil
 	q.records.catalogUndo = nil
-	q.records.machines, q.records.reasons, q.records.staleness = nil, nil, nil
+	q.records.machines, q.records.staleness = nil, nil
 	q.records.updating = false
 	q.records.editingInputClaims = false
 	q.records.inputClaims = nil

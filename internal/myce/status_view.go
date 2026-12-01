@@ -414,16 +414,12 @@ func (q *Queue) statusWaitingReason(j *Job) string {
 		j.Hold = q.jobHold(j, false)
 	}
 	if j.Hold != nil {
-		if q.startCapacityPaused(j) || q.startupPending(j) {
+		if budget := q.startStatusBudget(j); budget != "" {
 			hold := *j.Hold
 			if hold.Detail != "" {
 				hold.Detail += "; "
 			}
-			if q.startCapacityPaused(j) {
-				hold.Detail += pausedStartBudget(j)
-			} else {
-				hold.Detail += fmt.Sprintf("%.0fs left to start", max(0, j.Spec.StartBy.Sub(q.clock.Now()).Seconds()))
-			}
+			hold.Detail += budget
 			j.Hold = &hold
 		}
 		return holdReason(j.Hold)
@@ -491,8 +487,8 @@ func (q *Queue) projectJob(stored *Job, order int, reason string, forStatus bool
 			j.Reason = "requeued: disabled by operator; " + j.Reason
 		}
 	}
-	if q.startupPending(j) || q.startCapacityPaused(j) {
-		j.Reason = q.startStatusReason(j)
+	if budget := q.startStatusBudget(j); budget != "" {
+		j.Reason = q.startWaitingReason(j) + "; " + budget
 	}
 	projectReleasedJobReason(j)
 	j.QueueOrder = order

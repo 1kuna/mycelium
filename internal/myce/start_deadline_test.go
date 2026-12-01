@@ -115,7 +115,7 @@ func TestProductionStartDeadlineBlockers(t *testing.T) {
 	}
 }
 
-func TestCheckinDefersStartupReasonsButEnforcesDeadline(t *testing.T) {
+func TestStatusProjectsStartupReasonAndCheckinEnforcesDeadline(t *testing.T) {
 	q, clock := fixture(t)
 	m := machine("worker", "cpu")
 	check(t, q, m, nil)
@@ -124,30 +124,18 @@ func TestCheckinDefersStartupReasonsButEnforcesDeadline(t *testing.T) {
 	deadline := clock.Now().Add(10 * time.Second)
 	s.StartBy = &deadline
 	j := submit(t, q, s)
-	if err := q.Tick(); err != nil {
-		t.Fatal(err)
-	}
 	stored := func() Job {
 		q.mu.RLock()
 		defer q.mu.RUnlock()
 		return *q.s.Jobs[j.ID]
 	}
-	if reason := stored().Reason; !strings.Contains(reason, "10s left to start") {
-		t.Fatalf("initial compact reason %q", reason)
-	}
 	clock.Advance(time.Second)
 	check(t, q, m, nil)
-	if reason := stored().Reason; !strings.Contains(reason, "10s left to start") {
-		t.Fatalf("check-in rebuilt compact startup advice: %q", reason)
-	}
 	if detail, err := q.jobSnapshot(j.ID); err != nil || !strings.Contains(detail.Reason, "9s left to start") {
 		t.Fatalf("detailed status did not project the current startup budget: %+v %v", detail, err)
 	}
-	if err := q.Tick(); err != nil {
-		t.Fatal(err)
-	}
-	if reason := stored().Reason; !strings.Contains(reason, "9s left to start") {
-		t.Fatalf("tick did not refresh compact startup advice: %q", reason)
+	if compact, err := q.cachedCompactStatusJSON(t.Context()); err != nil || !strings.Contains(compact, "9s left to start") {
+		t.Fatalf("compact status did not show the current startup budget: %v", err)
 	}
 	clock.Advance(9 * time.Second)
 	check(t, q, m, nil)
