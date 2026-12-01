@@ -82,48 +82,6 @@ func TestExecutionEvidencePreparationCancellation(t *testing.T) {
 	}
 }
 
-func TestExecutionEvidenceDisabledHost(t *testing.T) {
-	q, _ := fixture(t)
-	m := machine("worker", "fake")
-	check(t, q, m, nil)
-	if err := setMaintenance(t, q, m.ID, "disable"); err != nil {
-		t.Fatal(err)
-	}
-	j := submit(t, q, spec("production"))
-	server := httptest.NewServer(API{Queue: q, Token: "test"}.Handler())
-	defer server.Close()
-	client := Client{URL: server.URL, Token: "test"}
-	assert := func(j *Job) {
-		t.Helper()
-		c := j.ExecutionCause
-		if j.State != "failed" || j.DiagnosticCode != "host_unavailable" || c == nil || c.Operation != "launch" || c.Class != "host_unavailable" || c.Predicate != "no_eligible_host_enabled" || !reflect.DeepEqual(j.ExecutionEvidence, unstartedExecution(0)) {
-			t.Fatalf("missing no-host evidence: %+v cause=%+v evidence=%+v", j, c, j.ExecutionEvidence)
-		}
-		if j.Reason != "production cannot start: no eligible host is enabled" {
-			t.Fatal("changed reason", j.Reason)
-		}
-	}
-	got, err := client.GetJob(context.Background(), j.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	assert(got)
-	var snapshot Snapshot
-	if err := client.Call(context.Background(), "GET", "/api/status?jobs=recent&sections=jobs", nil, &snapshot); err != nil {
-		t.Fatal(err)
-	}
-	found := false
-	for _, j := range snapshot.Jobs {
-		if j.ID == got.ID {
-			assert(j)
-			found = true
-		}
-	}
-	if !found {
-		t.Fatal("job omitted from status")
-	}
-}
-
 // Real helper and main commands leave distinct markers. Refuse before any
 // helper, after helper execution, or after an authored environment build.
 func TestExecutionEvidenceMemoryRefusal(t *testing.T) {

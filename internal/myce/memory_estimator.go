@@ -52,6 +52,9 @@ type memoryEvidenceSeries struct {
 	Lower     float64
 	Raise     *memoryRaise `json:",omitempty"`
 	HighWater float64      `json:",omitempty"`
+	// Completed production footprints can bound demand even when sampling
+	// gaps prevent the run from qualifying shared-device custody.
+	CompletedRAMPeaks []float64 `json:",omitempty"`
 	// Trailing entries of Peaks, with an empty identity for an unbound sample.
 	// Older queues can still use Peaks without input coverage.
 	CardInputs []string `json:",omitempty"`

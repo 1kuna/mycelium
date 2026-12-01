@@ -711,6 +711,20 @@ func (suite suite) production(t *testing.T) {
 		s.Class = "production"
 		return s
 	}
+	t.Run("a disabled host keeps production queued until resumed", func(t *testing.T) {
+		f := suite.newScenarioFleet(t, smallGPU)
+		path := "/api/hosts/" + string(smallGPU) + "/maintenance"
+		j := f.submit(production())
+		f.call(path, map[string]string{"action": "disable"}, nil)
+		f.noOffer(smallGPU)
+		f.advance(3 * time.Minute)
+		f.noOffer(smallGPU)
+		if waiting := f.expect(j.ID, "queued", ""); waiting.Attempt != 0 {
+			t.Fatalf("disabled host acquired production custody: %+v", waiting)
+		}
+		f.call(path, map[string]string{"action": "resume"}, nil)
+		f.succeed(f.start(smallGPU, j.ID), smallGPU)
+	})
 	t.Run("takes the next offer before lower class", func(t *testing.T) {
 		f := suite.newScenarioFleet(t, smallGPU)
 		a, b := f.submit(scenarioAccelerator()), f.submit(production())

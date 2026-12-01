@@ -179,13 +179,6 @@ func (q *Queue) maintainStartDeadlines() {
 		}
 		return status
 	}()
-	anyDisabled := false
-	for _, h := range q.s.HostMaintenance {
-		if h.Mode == "disabled" {
-			anyDisabled = true
-			break
-		}
-	}
 	for _, j := range q.liveJobs() {
 		if status, ok := capacity[j]; ok {
 			if j.StartCapacityWaiting != status.waiting || j.StartCapacityWaiting && status.ready || status.rearm {
@@ -200,23 +193,19 @@ func (q *Queue) maintainStartDeadlines() {
 			}
 			j.StartCapacityWaiting = status.waiting
 		}
-		// Disabled-host rejection is an admission decision, independent of the
-		// relative timeout exemption for logical fan-out capacity waits.
 		pending := q.startupPending(j)
-		firstWave := j.Spec.childFanOut() && j.FanOut != nil && j.FanOut.Next == 0
-		disabled := anyDisabled && (pending || firstWave) && j.Spec.Priority == "production" && j.Spec.StartBy != nil && !cancelled(j) && dependencyReady(j) && j.State == "queued" && j.Attempt == 0 && q.allStartHostsDisabled(j)
 		executionExpired := false
 		if check := j.Spec.ExtensionCheck; check != nil && check.Timeout != "" && j.StartedAt != nil && !terminal(j.State) && !cancelled(j) {
 			timeout, _ := time.ParseDuration(check.Timeout) // validated at submission
 			executionExpired = !now.Before(j.StartedAt.Add(timeout))
 		}
-		if !pending && !disabled && !executionExpired {
+		if !pending && !executionExpired {
 			continue
 		}
-		if pending && !disabled && !executionExpired && j.State == "running" && absoluteStartBy(j) && recordedStartRefusal(j) != "" {
+		if pending && !executionExpired && j.State == "running" && absoluteStartBy(j) && recordedStartRefusal(j) != "" {
 			continue // The refusal report requeues it and restores the caller's remainder.
 		}
-		if !expired(j.Spec.StartBy, now) && !disabled && !executionExpired {
+		if !expired(j.Spec.StartBy, now) && !executionExpired {
 			continue
 		}
 		q.touchJob(j.ID)
@@ -248,14 +237,6 @@ func (q *Queue) maintainStartDeadlines() {
 			if executionExpired {
 				j.Reason = "check execution timeout exceeded"
 			}
-		}
-		if disabled && (!pending || !expired(j.Spec.StartBy, now)) {
-			j.Reason = "production cannot start: no eligible host is enabled; " + reason
-		}
-		if disabled {
-			j.DiagnosticCode = "host_unavailable"
-			j.ExecutionCause = &RuntimeCause{Operation: "launch", Class: "host_unavailable", Predicate: "no_eligible_host_enabled"}
-			j.ExecutionEvidence = unstartedExecution(0)
 		}
 		j.FinishedAt = &now
 		for i := range j.Copies {
@@ -302,19 +283,6 @@ func (q *Queue) startStatusBudget(j *Job) string {
 		return fmt.Sprintf("%.0fs left to start", max(0, j.Spec.StartBy.Sub(q.clock.Now()).Seconds()))
 	}
 	return ""
-}
-
-// An unknown fleet may still join; an explicit operator disable is not incoming room.
-// Drains are temporary capacity waits, regardless of who owns them. Taking a
-// host out of service indefinitely requires an explicit disable.
-func (q *Queue) allStartHostsDisabled(j *Job) bool {
-	hosts := q.startEligibleHosts(j)
-	for _, host := range hosts {
-		if q.s.HostMaintenance[host].Mode != "disabled" {
-			return false
-		}
-	}
-	return len(hosts) > 0
 }
 
 // startEligibleHosts lists the physical hosts whose policy and capacity could

@@ -611,8 +611,9 @@ myce host device disable HOST DEVICE --reason TEXT
 myce host device enable HOST DEVICE
 ```
 
-Resume only maintenance you created. Change a budget while the host is
-drained. With `--wait`, host maintenance reports whether the queue has
+Production waits when its eligible hosts are disabled. Explicit start and
+give-up deadlines still apply. Resume only maintenance you created. Change a
+budget while the host is drained. With `--wait`, host maintenance reports whether the queue has
 confirmed that the host is quiescent. A timeout leaves custody as recorded by
 the queue.
 

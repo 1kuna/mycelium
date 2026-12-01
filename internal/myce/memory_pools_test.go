@@ -152,6 +152,46 @@ func TestMemoryPoolUnifiedAcceleratorLearnsBeforeSharing(t *testing.T) {
 	}
 }
 
+func TestMemoryPoolUnifiedProductionUsesComparableCompletedPeak(t *testing.T) {
+	q, clock := fixture(t)
+	m := sharedUnifiedMachine()
+	const allowance, previousEstimate, completedPeak = 44, 7.7, 24.4
+	m.HostMemoryBudgetGB = allowance
+	pool := r5RAM(allowance, allowance)
+	r5Check(t, q, m, pool)
+
+	s := sharedSpec("production", 0)
+	s.Needs.HostMemoryGB, s.Needs.Memory = 0, "auto"
+	target := m.Devices[0].machine(m)
+	key := pooledEvidenceKey(&Job{Spec: s}, &target)
+	q.currentMemoryEvidence().observeExpected(key, previousEstimate)
+
+	calibration := submit(t, q, s)
+	first := r5Start(t, q, r5Check(t, q, m, pool), calibration.ID)
+	if first.Memory.RAM.ChargeGB != previousEstimate {
+		t.Fatalf("fixture did not start at the previous estimate: %+v", first.Memory)
+	}
+	// A sampling gap does not erase the observed footprint. It still cannot
+	// replace the qualified series used to permit device sharing.
+	r5Clean(t, q, first, memoryRunPool{PeakGB: completedPeak}, memoryRunPool{})
+	if peaks := q.currentMemoryEvidence().exact[key.v2()].Peaks; !slices.Equal(peaks, []float64{previousEstimate}) {
+		t.Fatalf("incomplete measurement qualified sharing: %v", peaks)
+	}
+
+	a := submit(t, q, s)
+	clock.Advance(time.Second)
+	b := submit(t, q, s)
+	next := r5Start(t, q, r5Check(t, q, m, pool), a.ID)
+	if ram := next.Memory.RAM; ram.ChargeGB != completedPeak || ram.TypicalGB != completedPeak || ram.PriorPeakGB != 0 {
+		t.Fatalf("new job did not inherit the comparable completed peak: %+v", ram)
+	}
+	if got := assignedJob(r5Check(t, q, m, pool, next)); got != nil {
+		t.Fatalf("offered overlapping production before measuring the running attempt: %s", got.ID)
+	}
+	finish(t, q, next, true)
+	r5Start(t, q, r5Check(t, q, m, pool), b.ID)
+}
+
 func TestMemoryPoolColdDiscreteCardAndSharedRAM(t *testing.T) {
 	q, _ := fixture(t)
 	m := m3Machine()

@@ -291,6 +291,9 @@ func (q *Queue) resolvePooledSize(j *Job, m *Machine) pooledCandidateSize {
 	}
 	pools.RAM.PriorPeakGB = q.priorAttemptRAMPeak(j, key.Platform)
 	pools.RAM.applyMinimum(pools.RAM.PriorPeakGB)
+	if unifiedCUDAProduction(j, m) {
+		pools.RAM.applyMinimum(evidence.completedRAMFloor(key))
+	}
 	if j.Spec.MemoryLimitGB != nil {
 		pools.LimitGB = *j.Spec.MemoryLimitGB
 		if !pools.RAM.Learned || n.cpuOnly() && strings.HasPrefix(key.Platform, "linux/") {
@@ -350,6 +353,10 @@ func (q *Queue) resolvePooledSize(j *Job, m *Machine) pooledCandidateSize {
 		size.card, size.cardGB, size.hasCard = card, card.ChargeGB*float64(count), true
 	}
 	return size
+}
+
+func unifiedCUDAProduction(j *Job, m *Machine) bool {
+	return j.Spec.Priority == "production" && !j.Spec.Needs.cpuOnly() && unifiedCUDA(m)
 }
 
 // An interrupted or partially sampled attempt can establish what this job
