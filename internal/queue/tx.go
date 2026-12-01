@@ -33,6 +33,12 @@ func (tx *Tx[T]) Now() time.Time { return tx.now }
 
 func (tx *Tx[T]) Before(key Key) (*T, uint64) { return tx.view.Get(key) }
 
+// UnchangedSince fences a decision prepared from an aggregate view. A
+// previous request in the group may have already changed that aggregate.
+func (tx *Tx[T]) UnchangedSince(sequence uint64) bool {
+	return tx.view.sequence == sequence && len(tx.group.rows) == 0
+}
+
 func (tx *Tx[T]) Get(key Key) (*T, uint64) {
 	if value, ok := tx.rows[key]; ok {
 		return value, tx.view.sequence + 1
@@ -68,14 +74,24 @@ func (tx *Tx[T]) ReadLocal(key string) ([]byte, error) {
 // MachineJobs includes assignments and unreleased copies in earlier requests
 // from the current group, as well as those in the committed index.
 func (tx *Tx[T]) MachineJobs(machine string) iter.Seq[string] {
-	ids := maps.Clone(tx.view.machineJobs[machine])
+	return tx.indexedJobs(tx.view.machineJobs[machine], func(index JobIndex) bool {
+		return slices.Contains(index.Machines, machine)
+	})
+}
+
+func (tx *Tx[T]) Pieces(parent string) iter.Seq[string] {
+	return tx.indexedJobs(tx.view.pieces[parent], func(index JobIndex) bool { return index.Parent == parent })
+}
+
+func (tx *Tx[T]) indexedJobs(members keySet, belongs func(JobIndex) bool) iter.Seq[string] {
+	ids := maps.Clone(members)
 	if ids == nil {
 		ids = make(keySet)
 	}
 	for _, rows := range []map[Key]*T{tx.group.rows, tx.rows} {
 		for key, row := range rows {
 			if key.Kind == Job {
-				setKey(ids, key.ID, row != nil && slices.Contains(tx.queue.codec.Index(row).Machines, machine))
+				setKey(ids, key.ID, row != nil && belongs(tx.queue.codec.Index(row)))
 			}
 		}
 	}

@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -18,6 +19,8 @@ import tempfile
 REPO = Path(__file__).resolve().parents[1]
 PROBE = Path(__file__).with_name("release-replay.go.txt").resolve()
 PUBLIC_REPO = "https://github.com/1kuna/mycelium.git"
+SEED_ID = "46bca2c07a15447b8e576f38be11cacc"
+SEED_WORKER = "00-queue-replay-worker"
 
 
 def private_copy(path, directory=False, sqlite=True):
@@ -82,7 +85,30 @@ def copy_backup(source, dest):
     shutil.copyfile(source, dest)
 
 
-def prepare_run(state, files, work, workers=None):
+def seed_offer(backup, work, at):
+    job = {
+        "id": SEED_ID, "state": "queued", "queued": at, "waiting_since": at,
+        "checkpoint": str(work / "checkpoints" / SEED_ID),
+        "spec": {
+            "name": "release replay offer", "project": "queue-replay-fixture",
+            "priority": "experiment", "class": "experiment",
+            "run": {"command": ["echo", "replay"]},
+            "needs": {"cpu_cores": 1, "host_memory_gb": 1, "platform": {"required": ["cpu"]}},
+            "allowed_machines": [SEED_WORKER],
+        },
+    }
+    # A previous release has no live index. Removing any candidate index
+    # would change the startup being measured, so use a pre-swap capture.
+    with sqlite3.connect(backup) as state:
+        root = state.execute("SELECT data FROM queue_state WHERE key='state'").fetchone()
+        if root and "live_jobs" in json.loads(root[0]):
+            raise ValueError("seed the offer using a capture from the deployed pre-swap queue")
+        state.execute("INSERT INTO queue_state(key,data) VALUES(?,?)",
+                      ("jobs/" + SEED_ID, json.dumps(job).encode()))
+    (work / "seed-offer").write_text(SEED_WORKER)
+
+
+def prepare_run(state, files, work, workers=None, seed_at=None):
     work.mkdir(mode=0o700)
     if workers:
         shutil.copyfile(workers, work / "workers.json")
@@ -91,6 +117,8 @@ def prepare_run(state, files, work, workers=None):
     # by a v3 install before opening a directory that already has data.
     (work / ".myce-format").write_text("v3\n")
     copy_backup(state, backup)
+    if seed_at is not None:
+        seed_offer(backup, work, seed_at)
     # Evict only this leg's copy, when supported. The live DB and host cache
     # settings are untouched. APFS uses a clone instead of warming by copying.
     if hasattr(os, "posix_fadvise"):
@@ -261,6 +289,8 @@ def main():
     parser.add_argument("--workers", type=Path, required=True, help="private machine-detail JSON captured with the backup")
     parser.add_argument("--queue-core", action="store_true",
                         help="require queue-core swap latency and restart targets in both pairs")
+    parser.add_argument("--seed-offer", action="store_true",
+                        help="stage a fitting job and idle worker in each disposable leg")
     parser.add_argument("--at", required=True, help="UTC RFC3339 time when the SQLite snapshot was taken")
     args = parser.parse_args()
     try:
@@ -286,7 +316,7 @@ def main():
             for index, (label, binary) in enumerate(legs + legs[::-1], start=1):
                 print(f"replaying leg {index}: {label}", flush=True)
                 work = scratch / f"leg-{index}"
-                prepare_run(state, files, work, workers=workers)
+                prepare_run(state, files, work, workers=workers, seed_at=at if args.seed_offer else None)
                 results.append(run_leg(binary, work, at))
                 shutil.rmtree(work)
             passed = []

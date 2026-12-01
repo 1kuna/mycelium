@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"slices"
 	"time"
@@ -21,6 +22,62 @@ type coreFiles struct {
 	custody      jobfiles.Custody
 	verification chan struct{}
 	shared       bool
+}
+
+// Cold jobs and retired receipts still own files. Load the ledger outside
+// the writer and use it only while the submission's view fence holds.
+func coreSubmissionQuota(ctx context.Context, store *core.Store, q *Queue, spec Spec, files FileManifest) error {
+	policy := q.s.Policies[spec.Project]
+	if policy.MaxRetainedFileBytes == 0 && policy.MaxAddedFileBytes24h == 0 || q.priorityMatch(spec).Tier == "production" {
+		return nil
+	}
+	ledger := &Queue{s: q.s, clock: q.clock}
+	ledger.s.Jobs = maps.Clone(q.s.Jobs)
+	ledger.s.Submissions = make(map[string]*submissionRecord)
+	ledger.s.FileInputClaims = make(map[string]FileInputClaim)
+	if err := store.VisitSplitRecords(ctx, "jobs/", func(id string, data []byte) error {
+		if ledger.s.Jobs[id] != nil {
+			return nil
+		}
+		job, err := decodeCoreJob(data)
+		if err != nil {
+			return err
+		}
+		if job.ID != id || id == "" {
+			return errors.New("invalid queue job identity")
+		}
+		ledger.s.Jobs[id] = job
+		return nil
+	}); err != nil {
+		return err
+	}
+	if err := store.VisitSplitRecords(ctx, "submissions/", func(id string, data []byte) error {
+		var receipt *submissionRecord
+		if err := json.Unmarshal(data, &receipt); err != nil {
+			return err
+		}
+		if receipt == nil {
+			return errors.New("invalid queue submission receipt")
+		}
+		if receipt.Job != nil && ledger.s.Jobs[receipt.Job.ID] == nil {
+			ledger.s.Submissions[id] = receipt
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	if err := visitCoreInputClaims(ctx, store, func(claim FileInputClaim) {
+		if claim.Project == spec.Project {
+			ledger.s.FileInputClaims[claim.ID] = claim
+		}
+	}); err != nil {
+		return err
+	}
+	var declared uint64
+	if spec.Disk != nil {
+		declared = spec.Disk.OutputBytes
+	}
+	return ledger.projectFileQuotaRefusal(spec.Project, files, declared)
 }
 
 func newCoreFiles(store jobfiles.Store, shared bool) *coreFiles {
@@ -162,6 +219,33 @@ func editCoreUploadMarks(tx *coreTx, hash string, change func(jobfiles.UploadMar
 
 func coreInputClaimKey(id string) core.Key {
 	return core.Key{Kind: core.Catalog, ID: inputClaimRowPrefix + id}
+}
+
+func prepareCoreInputClaims(ctx context.Context, store *core.Store, project string, digests map[FileRef]bool) ([]string, error) {
+	if len(digests) == 0 {
+		return nil, nil
+	}
+	var ids []string
+	err := visitCoreInputClaims(ctx, store, func(claim FileInputClaim) {
+		if !claim.Released && claim.SettledAt.IsZero() && claim.Project == project && digests[claim.File] {
+			ids = append(ids, claim.ID)
+		}
+	})
+	return ids, err
+}
+
+func visitCoreInputClaims(ctx context.Context, store *core.Store, visit func(FileInputClaim)) error {
+	return store.VisitRecords(ctx, inputClaimRowPrefix, func(id string, data []byte) error {
+		var claim FileInputClaim
+		if err := json.Unmarshal(data, &claim); err != nil {
+			return err
+		}
+		if claim.ID != id || id == "" {
+			return errors.New("invalid input claim identity")
+		}
+		visit(claim)
+		return nil
+	})
 }
 
 func coreInputClaim(tx *coreTx, id string) (*FileInputClaim, error) {

@@ -27,6 +27,8 @@ func TestQueueCoreReopensLegacyRowsAndWritesLiveIndex(t *testing.T) {
 	}
 	req := spec("experiment")
 	req.SubmissionKey = "kept"
+	giveUp := clock.Now().Add(time.Minute)
+	req.GiveUpAt = &giveUp
 	live, err := legacy.Submit(req)
 	if err != nil {
 		legacy.Close()
@@ -149,10 +151,23 @@ func TestQueueCoreReopensLegacyRowsAndWritesLiveIndex(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = db.Close() })
 	store = core.NewStore(db, nil)
-	if _, err := loadCoreRecords(ctx, db, store, root, pageBytes); err != nil {
+	initial, err = loadCoreRecords(ctx, db, store, root, pageBytes)
+	if err != nil {
 		t.Fatal(err)
 	}
 	assertCoreIndex(t, store, []string{live.ID})
+	clock.Advance(time.Minute)
+	writer = core.New(core.Config[coreRecord]{Store: store, Codec: coreCodec(pageBytes, true), Clock: clock, Initial: initial})
+	defer writer.Close()
+	if err := writer.Write(ctx, func(tx *coreTx) error {
+		job, err := coreJobInTx(tx, live.ID)
+		if err == nil && (job == nil || job.State != "failed" || job.FinishedAt == nil || !job.FinishedAt.Equal(giveUp)) {
+			t.Errorf("first request after restart did not see the due give-up transition: %+v", job)
+		}
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func assertCoreIndex(t *testing.T, store *core.Store, want []string) {

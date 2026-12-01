@@ -88,18 +88,33 @@ func (s *Store) VisitRecords(ctx context.Context, prefix string, visit func(stri
 // needed to decide whether to hydrate a job. Unselected detached values are
 // never copied out of SQLite. A nil/corrupt header fails at the caller.
 func (s *Store) VisitJobHeaders(ctx context.Context, fields []string, visit func(string, []byte) error) error {
-	if err := s.VisitRecords(ctx, "jobs/", visit); err != nil {
+	return s.visitSplitRecords(ctx, "jobs/", fields, visit)
+}
+
+// VisitSplitRecords reads complete logical rows in a split namespace. Use
+// VisitJobHeaders when the caller needs only a few detached job fields.
+func (s *Store) VisitSplitRecords(ctx context.Context, prefix string, visit func(string, []byte) error) error {
+	return s.visitSplitRecords(ctx, prefix, nil, visit)
+}
+
+func (s *Store) visitSplitRecords(ctx context.Context, prefix string, fields []string, visit func(string, []byte) error) error {
+	if err := s.VisitRecords(ctx, prefix, visit); err != nil {
 		return err
 	}
 	// Only complete base64 groups are a literal prefix of the encoded key.
-	// "job" bounds the indexed scan. The decoded prefix filters its results.
-	pattern := "fields/" + base64.RawURLEncoding.EncodeToString([]byte("job")) + "*"
-	clauses, args := []string{"key GLOB '*/'"}, []any{pattern}
-	for _, field := range fields {
-		clauses = append(clauses, "key GLOB ?")
-		args = append(args, "*/"+base64.RawURLEncoding.EncodeToString([]byte(field)))
+	// Use those groups to bound the scan and check the decoded prefix below.
+	pattern := "fields/" + base64.RawURLEncoding.EncodeToString([]byte(prefix[:len(prefix)/3*3])) + "*"
+	args := []any{pattern}
+	query := "SELECT key,data FROM queue_state WHERE key GLOB ?"
+	if fields != nil {
+		clauses := []string{"key GLOB '*/'"}
+		for _, field := range fields {
+			clauses = append(clauses, "key GLOB ?")
+			args = append(args, "*/"+base64.RawURLEncoding.EncodeToString([]byte(field)))
+		}
+		query += " AND (" + strings.Join(clauses, " OR ") + ")"
 	}
-	query := "SELECT key,data FROM queue_state WHERE key GLOB ? AND (" + strings.Join(clauses, " OR ") + ") ORDER BY key"
+	query += " ORDER BY key"
 	var previous string
 	var root []byte
 	members := make(map[string]json.RawMessage)
@@ -122,12 +137,12 @@ func (s *Store) VisitJobHeaders(ctx context.Context, fields []string, visit func
 		if err != nil {
 			return err
 		}
-		id, job := strings.CutPrefix(string(logical), "jobs/")
-		if !job {
+		id, matches := strings.CutPrefix(string(logical), prefix)
+		if !matches {
 			return nil
 		}
 		if id == "" {
-			return errors.New("missing queue job id")
+			return errors.New("missing queue record id")
 		}
 		if previous != id {
 			if err := flush(); err != nil {

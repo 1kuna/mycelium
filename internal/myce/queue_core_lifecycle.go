@@ -5,9 +5,108 @@ package myce
 import (
 	"context"
 	"errors"
+	"fmt"
+	"time"
 
 	core "mycelium/internal/queue"
 )
+
+type coreLiveness struct {
+	restartUntil       time.Time
+	workerRestartGrace time.Duration
+	lossMinimums       [3]time.Duration
+	productionRetries  int
+}
+
+func coreFleetContactUntil(view *core.View[coreRecord]) time.Time {
+	var until time.Time
+	for _, record := range view.Records(core.Machine) {
+		m, contact := record.machine, record.contact
+		if m.Gone || m.Leaving || contact.ArrivalAllowance <= 0 {
+			continue
+		}
+		until = maxTime(until, contact.Seen.Add(contact.ArrivalAllowance))
+	}
+	return until
+}
+
+// A silence timer can withhold offers. Confirming loss also requires a peer
+// that the queue has served, so a storage outage cannot duplicate custody.
+// The first accepted report after fleet-wide silence starts a fresh window.
+func confirmCoreLosses(ctx context.Context, writer *core.Queue[coreRecord], config coreLiveness, now time.Time) error {
+	view := writer.View()
+	if !now.Before(coreFleetContactUntil(view)) {
+		return nil
+	}
+	root, _ := view.Get(coreRootKey)
+	recovery := root.root.NetworkRecoveryAt
+	type loss struct {
+		id       string
+		evidence contactEvidence
+		timeout  time.Duration
+	}
+	var confirmed []loss
+	recoveryPending := false
+	for id, record := range view.Records(core.Machine) {
+		m, contact := record.machine, record.contact
+		if m.Gone {
+			continue
+		}
+		seen := contact.Seen
+		recoveryPending = recoveryPending || !m.Leaving && seen.Before(recovery)
+		if !m.Suspect || contact.Allowance <= 0 {
+			continue
+		}
+		report, _ := view.Get(coreReportKey(id))
+		if (report == nil || report.machine.Session != m.Session) && now.Before(config.restartUntil) {
+			continue
+		}
+		if handover, ok := root.root.WorkerHandovers[id]; ok && handover.Session == m.Session {
+			continue
+		}
+		if notice := root.root.WorkerRestarts[id]; notice.Session == m.Session && now.Before(notice.At.Add(config.workerRestartGrace)) {
+			continue
+		}
+		minimum := time.Duration(-1)
+		for jobID := range view.MachineJobs(id) {
+			row, _ := view.Get(coreJobKey(jobID))
+			j := row.job
+			if j.Machine == id && j.Session == m.Session && (j.State == "running" || j.State == "stopping") {
+				d := config.lossMinimums[min(2, legacyRank(j.Spec.Priority))]
+				if minimum < 0 || d < minimum {
+					minimum = d
+				}
+			}
+		}
+		if minimum < 0 {
+			minimum = config.lossMinimums[2]
+		}
+		timeout := max(contact.Allowance, contact.ArrivalAllowance, minimum)
+		seen = maxTime(seen, recovery)
+		if !now.Before(seen.Add(timeout)) {
+			confirmed = append(confirmed, loss{id, contact, timeout})
+		}
+	}
+	clearRecovery := !recovery.IsZero() && !recoveryPending
+	if len(confirmed) == 0 && !clearRecovery {
+		return nil
+	}
+	return writer.Write(ctx, func(tx *coreTx) error {
+		if !tx.UnchangedSince(view.Sequence()) {
+			return nil
+		}
+		if clearRecovery {
+			tx.Edit(coreRootKey).root.NetworkRecoveryAt = time.Time{}
+		}
+		for _, loss := range confirmed {
+			reason := fmt.Sprintf("machine quiet for %s", loss.timeout)
+			if err := applyCoreWorkerLoss(tx, loss.id, loss.evidence, reason, config.productionRetries); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
 
 // coreAttemptEditor borrows the explicitly supplied machine and private job.
 // The caller also owns root if a transition writes a durable root field.

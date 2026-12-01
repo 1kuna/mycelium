@@ -28,6 +28,7 @@ type Codec[T any] struct {
 	Index       func(*T) JobIndex
 	Retain      func(Key, *T) bool                // Durable rows omitted from the live view.
 	Finish      func(*Tx[T], iter.Seq[Key]) error // Edits derived from the final group.
+	Restore     func(*Tx[T], Key, *T)             // Rebuild timers from a durable row.
 	Fingerprint func(*T) [32]byte                 // Enables the published-row check in tests.
 }
 
@@ -80,6 +81,15 @@ func New[T any](config Config[T]) *Queue[T] {
 		q.updateChecksums(initial)
 	}
 	q.view.Store(view)
+	if q.codec.Restore != nil {
+		tx := &Tx[T]{queue: q, view: view, now: q.clock.Now(), edits: newEdits[T]()}
+		for key, value := range initial {
+			q.codec.Restore(tx, key, value)
+		}
+		for _, timer := range tx.timers {
+			q.deadlines.set(timer)
+		}
+	}
 	if config.Project != nil {
 		q.planner = q.startPlanner(config.Project)
 	}

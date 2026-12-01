@@ -164,6 +164,14 @@ func finishCoreGroup(tx *core.Tx[coreRecord], changed iter.Seq[core.Key]) error 
 func coreCodec(pageBytes int, checkReads bool) core.Codec[coreRecord] {
 	codec := core.Codec[coreRecord]{
 		Clone: cloneCoreRecord, Retain: retainCoreRecord, Finish: finishCoreGroup, Index: indexCoreJob,
+		Restore: func(tx *coreTx, key core.Key, record *coreRecord) {
+			switch key.Kind {
+			case core.Job:
+				scheduleCoreJobDeadlines(tx, key, record)
+			case core.Machine:
+				scheduleCoreContactDeadline(tx, key, record)
+			}
+		},
 		Encode: func(key core.Key, before, after *coreRecord) ([]core.Statement, error) {
 			if key.Kind == core.Report {
 				return nil, nil

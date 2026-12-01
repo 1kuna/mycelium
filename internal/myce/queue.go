@@ -2103,49 +2103,7 @@ func (q *Queue) complete(r Result, filesVerified bool, checkFailure NativeCheckF
 		}
 		q.settleRelease(r, true)
 		if j := q.touchJob(r.ID); j != nil && j.Attempt == r.Attempt && j.Machine == r.Machine && j.Session == r.Session {
-			timeline := stopTimeline(j, r)
-			if cause := safeAttemptRuntimeCause(j, r.ExecutionCause); !terminal(j.State) && cause != nil && cause.Finalization != nil {
-				j.ExecutionCause = cause
-				j.CleanupCause = safeAttemptRuntimeCause(j, r.CleanupCause)
-				j.Reason = "finalization pending: " + cause.String()
-			}
-			q.recordAttemptMemory(j, r)
-			q.retainAttemptResources(j, r.Resources)
-			j.ReleaseConfirmed, j.OwnerFrozen = true, false
-			if j.Reason == ownerFrozenReason || j.Reason == ownerSignalsFrozen {
-				j.Reason = ""
-			}
-			if r.Forced {
-				j.LastStopOutcome = "forced"
-			} else if j.LastStopOutcome == "release pending" {
-				j.LastStopOutcome = "released"
-			}
-			// Native kill-time reports can carry cleanup only. Advance the
-			// recorded stop on this exact acknowledgement, rather than using
-			// an omitted attempt in the next heartbeat as release evidence.
-			if j.State == "stopping" {
-				if cancelled(j) {
-					q.finishCancellation(j)
-				} else {
-					if automaticExtensionCheck(j) != nil && plannedMaintenanceStop(j) && unheldNeverLaunched(j, r) {
-						j.ExecutionEvidence = unstartedExecution(j.Attempt)
-					}
-					q.recordSharedHostStop(j, r)
-					// A release can settle a pressure stop before its result.
-					r = classifyAttemptResourceFailure(j, r)
-					learned := q.recordPoolEvidence(j, r)
-					if r.OutOfMemory && pooledMemory(j) && memoryPools(j).LimitGB > 0 {
-						j.State, j.Reason = "failed", "command exceeded explicit memory limit"
-						now := q.clock.Now()
-						j.FinishedAt = &now
-					} else if learned || j.Reason == memoryPressureCause {
-						q.retryMemoryStop(j, learned)
-					} else {
-						q.retry(j, j.Reason)
-					}
-				}
-			}
-			retainAttemptStopTimeline(j, r, timeline)
+			q.completeCurrentRelease(j, r)
 		}
 		if j := q.s.Jobs[r.ID]; j != nil && j.storedFileResults() && j.State == "running" && j.Attempt == r.Attempt && j.Machine == r.Machine && j.Session == r.Session && r.Success && !r.Interrupted {
 			// Stored outputs can follow a release in either checkpoint mode.
@@ -2221,6 +2179,18 @@ func (q *Queue) complete(r Result, filesVerified bool, checkFailure NativeCheckF
 	if err != nil {
 		return err
 	}
+	return q.completeCurrentAttempt(j, r, filesVerified, checkFailure, timings, started, func() {
+		if filesVerified && j.State == "succeeded" && j.ReleaseConfirmed {
+			q.maintainGate(false)
+		} else {
+			q.maintain()
+		}
+	})
+}
+
+// The current attempt and its publication evidence are already fenced. This
+// transition edits job and queue facts; the caller settles related records.
+func (q *Queue) completeCurrentAttempt(j *Job, r Result, filesVerified bool, checkFailure NativeCheckFailure, timings *PublicationTimings, started time.Time, settle func()) error {
 	r = classifyAttemptResourceFailure(j, r)
 	wallFailure := r.ExecutionCause != nil && r.ExecutionCause.Class == wallTimeLimit
 	wallFailure = (wallFailure || wallTimeStopped(j) && (r.Success || r.Interrupted)) && !r.OutOfMemory && !attemptDiskLimitFailure(r)
@@ -2472,16 +2442,60 @@ func (q *Queue) complete(r Result, filesVerified bool, checkFailure NativeCheckF
 	}
 	q.recordAttemptOutcome(j, outcome)
 	q.recordAttemptAvoidance(j, outcome)
-	if filesVerified && j.State == "succeeded" && j.ReleaseConfirmed {
-		q.maintainGate(false)
-	} else {
-		q.maintain()
+	if settle != nil {
+		settle()
 	}
 	// Requeues may clear the current attempt's fields. Attach the observation
 	// to the exact outcome and expose it on the job only for a terminal result.
 	q.finishPublicationTimings(j, timings, started, r)
 	return nil
 }
+func (q *Queue) completeCurrentRelease(j *Job, r Result) {
+	timeline := stopTimeline(j, r)
+	if cause := safeAttemptRuntimeCause(j, r.ExecutionCause); !terminal(j.State) && cause != nil && cause.Finalization != nil {
+		j.ExecutionCause = cause
+		j.CleanupCause = safeAttemptRuntimeCause(j, r.CleanupCause)
+		j.Reason = "finalization pending: " + cause.String()
+	}
+	q.recordAttemptMemory(j, r)
+	q.retainAttemptResources(j, r.Resources)
+	j.ReleaseConfirmed, j.OwnerFrozen = true, false
+	if j.Reason == ownerFrozenReason || j.Reason == ownerSignalsFrozen {
+		j.Reason = ""
+	}
+	if r.Forced {
+		j.LastStopOutcome = "forced"
+	} else if j.LastStopOutcome == "release pending" {
+		j.LastStopOutcome = "released"
+	}
+	// Native kill-time reports can carry cleanup only. Advance the
+	// recorded stop on this exact acknowledgement, rather than using
+	// an omitted attempt in the next heartbeat as release evidence.
+	if j.State == "stopping" {
+		if cancelled(j) {
+			q.finishCancellation(j)
+		} else {
+			if automaticExtensionCheck(j) != nil && plannedMaintenanceStop(j) && unheldNeverLaunched(j, r) {
+				j.ExecutionEvidence = unstartedExecution(j.Attempt)
+			}
+			q.recordSharedHostStop(j, r)
+			// A release can settle a pressure stop before its result.
+			r = classifyAttemptResourceFailure(j, r)
+			learned := q.recordPoolEvidence(j, r)
+			if r.OutOfMemory && pooledMemory(j) && memoryPools(j).LimitGB > 0 {
+				j.State, j.Reason = "failed", "command exceeded explicit memory limit"
+				now := q.clock.Now()
+				j.FinishedAt = &now
+			} else if learned || j.Reason == memoryPressureCause {
+				q.retryMemoryStop(j, learned)
+			} else {
+				q.retry(j, j.Reason)
+			}
+		}
+	}
+	retainAttemptStopTimeline(j, r, timeline)
+}
+
 func (q *Queue) Leave(id string, now bool, contexts ...context.Context) error {
 	_, err := q.leave(requestContext(contexts), id, now)
 	return err

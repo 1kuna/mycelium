@@ -40,6 +40,10 @@ func TestQueueCoreLeaveLossAndRetry(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	peer, err := prepareCoreContact(keyedFixtureCheckin(Checkin{Machine: cpuBackfillMachine("peer", 32)}), clock.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
 	current := func(id string) *Job {
 		record, _ := writer.View().Get(coreJobKey(id))
 		if record == nil {
@@ -50,6 +54,9 @@ func TestQueueCoreLeaveLossAndRetry(t *testing.T) {
 	report := func(tx *coreTx) error { return acceptCoreContact(tx, c, time.Minute, time.Minute, false) }
 	if err := writer.Write(ctx, func(tx *coreTx) error {
 		if err := report(tx); err != nil {
+			return err
+		}
+		if err := acceptCoreContact(tx, peer, 3*time.Minute, 3*time.Minute, false); err != nil {
 			return err
 		}
 		for _, id := range []string{"resumable", "batch"} {
@@ -94,9 +101,10 @@ func TestQueueCoreLeaveLossAndRetry(t *testing.T) {
 		t.Fatal("accepted contact dropped leave or retained suspicion")
 	}
 	clock.Advance(time.Minute)
-	if err := writer.Write(ctx, func(tx *coreTx) error {
-		return applyCoreWorkerLoss(tx, m.ID, fresh.contact, "machine quiet for 1m0s", DefaultProductionInfrastructureRetries)
-	}); err != nil {
+	if err := writer.Tick(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := confirmCoreLosses(ctx, writer, coreLiveness{productionRetries: DefaultProductionInfrastructureRetries}, clock.Now()); err != nil {
 		t.Fatal(err)
 	}
 	batch, resume := current("batch"), current("resumable")
@@ -132,4 +140,58 @@ func TestQueueCoreAppliesDeadlinesBeforeRequests(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertCoreIndex(t, store, []string{})
+}
+
+func TestQueueCoreCompletesOnlyCurrentAttempt(t *testing.T) {
+	writer, clock, store := openCoreTestWriter(t, nil)
+	ctx := t.Context()
+	m := cpuBackfillMachine("worker", 32)
+	checkin, err := prepareCoreContact(keyedFixtureCheckin(Checkin{Machine: m}), clock.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	job := &Job{
+		ID: "result", State: "running", Queued: clock.Now(),
+		Machine: m.ID, Session: m.Session, Attempt: 2,
+		Copies: []Copy{
+			{Attempt: 1, Machine: m.ID, Session: m.Session},
+			{Attempt: 2, Machine: m.ID, Session: m.Session},
+		},
+		Spec: Spec{Project: "test", Priority: "experiment"},
+	}
+	if err := writer.Write(ctx, func(tx *coreTx) error {
+		tx.Set(coreJobKey(job.ID), &coreRecord{job: job})
+		return acceptCoreContact(tx, checkin, time.Minute, time.Minute, true)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	config := coreResultConfig{coreCheckinConfig: coreCheckinConfig{clock: clock}}
+	current := result(job, true)
+	stale := current
+	stale.Attempt--
+	if err := completeCore(ctx, writer, store, config, stale); !errors.Is(err, ErrStale) {
+		t.Fatalf("superseded payload got %v", err)
+	}
+	row, _ := writer.View().Get(coreJobKey(job.ID))
+	if j := row.job; j.State != "running" || !j.Copies[0].ReleaseConfirmed || j.Copies[1].ReleaseConfirmed {
+		t.Fatalf("superseded release changed live execution: %s, copies %+v", j.State, j.Copies)
+	}
+	stale = current
+	stale.Session = "another-session"
+	if err := completeCore(ctx, writer, store, config, stale); !errors.Is(err, ErrStale) {
+		t.Fatalf("other session got %v", err)
+	}
+	if latest, _ := writer.View().Get(coreJobKey(job.ID)); latest != row {
+		t.Fatal("unknown session changed the live row")
+	}
+	if err := completeCore(ctx, writer, store, config, current); err != nil {
+		t.Fatal(err)
+	}
+	finished, err := readCoreJob(ctx, store, job.ID)
+	if err != nil || finished == nil || finished.State != "succeeded" || !finished.ReleaseConfirmed {
+		t.Fatalf("current result was not durable: %+v, %v", finished, err)
+	}
+	if err := completeCore(ctx, writer, store, config, current); err != nil {
+		t.Fatalf("terminal result replay got %v", err)
+	}
 }

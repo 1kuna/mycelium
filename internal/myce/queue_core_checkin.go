@@ -6,7 +6,11 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
 	"slices"
+	"strings"
 	"time"
 
 	"mycelium/internal/planner"
@@ -19,6 +23,8 @@ type coreCheckinConfig struct {
 	checkpointRoot string
 	fileTransport  bool
 	bundles        *FileStore
+	nasProgress    *checkpointProgressReader
+	liveness       coreLiveness
 }
 
 func checkinCore(ctx context.Context, writer *core.Queue[coreRecord], config coreCheckinConfig, input Checkin) (Reply, error) {
@@ -35,7 +41,9 @@ func checkinCore(ctx context.Context, writer *core.Queue[coreRecord], config cor
 		return Reply{}, err
 	}
 	c.Machine.ToolInventory, c.Machine.toolInventory = nil, nil
-	progresses := prepareCoreAttemptProgress(ctx, writer.View(), c)
+	before := writer.View()
+	progresses := prepareCoreAttemptProgress(ctx, before, config, c)
+	healthyThrough := coreFleetContactUntil(before)
 	reply := queueCheckinReply(config.checkpointRoot, config.fileTransport)
 	machine := c.Machine.ID
 	plan := writer.CurrentPlan()
@@ -74,6 +82,9 @@ func checkinCore(ctx context.Context, writer *core.Queue[coreRecord], config cor
 		if err := acceptCoreContact(tx, c, allowance, allowance, changed); err != nil {
 			return err
 		}
+		if !healthyThrough.IsZero() && !tx.Now().Before(healthyThrough) && root.root.NetworkRecoveryAt.IsZero() {
+			tx.Edit(coreRootKey).root.NetworkRecoveryAt = tx.Now()
+		}
 		current := tx.Edit(coreReportKey(machine))
 		current.reportHash = hash
 		if changed {
@@ -93,6 +104,12 @@ func checkinCore(ctx context.Context, writer *core.Queue[coreRecord], config cor
 		return applyCoreOffers(tx, config, plan, machine, &reply)
 	})
 	if err != nil {
+		return Reply{}, err
+	}
+	if err := confirmCoreLosses(ctx, writer, config.liveness, config.clock.Now()); err != nil {
+		return Reply{}, err
+	}
+	if err := recordCoreLaunchBaselines(ctx, writer, config, c.Machine.ID, c.Machine.Session); err != nil {
 		return Reply{}, err
 	}
 	if _, waiting := firstCoreWaiter(writer.View()); waitForPlacement && waiting {
@@ -122,6 +139,70 @@ func checkinCore(ctx context.Context, writer *core.Queue[coreRecord], config cor
 		}
 	}
 	return reply, nil
+}
+
+// A refusal received before a worker reports after queue restart has no
+// baseline. Establish one from the first available committed host facts.
+// Concurrent custody or telemetry changes leave the refusal held for retry.
+func recordCoreLaunchBaselines(ctx context.Context, writer *core.Queue[coreRecord], config coreCheckinConfig, machine, session string) error {
+	view := writer.View()
+	type baseline struct {
+		id, target, evidence string
+	}
+	var pending []baseline
+	for id := range view.MachineJobs(machine) {
+		record, _ := view.Get(coreJobKey(id))
+		job := record.job
+		if slices.ContainsFunc(job.Copies, func(copy Copy) bool { return !copy.ReleaseConfirmed }) {
+			continue
+		}
+		for target, h := range job.LaunchCapacityWait {
+			if h.Machine == machine && h.Session == session && h.Evidence == "" {
+				pending = append(pending, baseline{id: id, target: target})
+			}
+		}
+	}
+	if len(pending) == 0 {
+		return nil
+	}
+	s, _ := corePlacementInputs(view)
+	m := s.Machines[machine]
+	if m == nil || m.Session != session || m.Gone {
+		return nil
+	}
+	q := &Queue{s: s, clock: config.clock, memoryEvidence: config.memory, models: config.models, detachedRead: true}
+	q.refreshHostMemory()
+	m = q.s.Machines[machine]
+	for i := range pending {
+		p := &pending[i]
+		job := s.Jobs[p.id]
+		device, _ := strings.CutPrefix(p.target, machine+"/")
+		target := m
+		if job.Spec.Needs.cpuOnly() {
+			target = cpuMachineView(m)
+		} else if device != "" {
+			target = allocationMachine(m, strings.Split(device, ","))
+		}
+		if target != nil && targetKey(target) == p.target {
+			p.evidence = q.launchCapacityEvidence(job, target)
+		}
+	}
+	return writer.Write(ctx, func(tx *coreTx) error {
+		if !tx.UnchangedSince(view.Sequence()) {
+			return nil
+		}
+		for _, p := range pending {
+			if p.evidence == "" {
+				continue
+			}
+			j := tx.Edit(coreJobKey(p.id)).job
+			h := j.LaunchCapacityWait[p.target]
+			h.Evidence = p.evidence
+			j.LaunchCapacityWait[p.target] = h
+			markCoreJobChange(tx, j)
+		}
+		return nil
+	})
 }
 
 func firstCoreWaiter(view *core.View[coreRecord]) (string, bool) {
@@ -181,7 +262,12 @@ func reconcileCoreCheckin(tx *coreTx, config coreCheckinConfig, c Checkin, progr
 			j := tx.Edit(key).job
 			editor := loadEditor()
 			editor.s.Jobs[j.ID] = j
-			a = editor.reconcileAttemptReport(m, &report, progresses[i])
+			progress := progresses[i]
+			path, event := coreRecoveryProgress(before, c.Machine.ID, report)
+			if path != "" && (path != progress.path || event != progress.event) {
+				progress = attemptProgress{err: errCoreRecoveryChanged}
+			}
+			a = editor.reconcileAttemptReport(m, &report, progress)
 			if j.State != before.State || j.Attempt != before.Attempt || j.ReleaseConfirmed != before.ReleaseConfirmed {
 				tx.InvalidateAllPlans()
 			}
@@ -285,7 +371,7 @@ func applyCoreOffers(tx *coreTx, config coreCheckinConfig, plan *core.Plan, mach
 }
 
 // Only a recoverable legacy attempt can require a NAS progress read.
-func prepareCoreAttemptProgress(ctx context.Context, view *core.View[coreRecord], c Checkin) []attemptProgress {
+func prepareCoreAttemptProgress(ctx context.Context, view *core.View[coreRecord], config coreCheckinConfig, c Checkin) []attemptProgress {
 	progresses := make([]attemptProgress, len(c.Attempts))
 	for i, report := range c.Attempts {
 		if ctx.Err() != nil {
@@ -295,18 +381,40 @@ func prepareCoreAttemptProgress(ctx context.Context, view *core.View[coreRecord]
 		if record == nil {
 			continue
 		}
-		j := record.job
-		if j.FileTransport || !j.Spec.Resumable || j.Attempt == report.Attempt || knownBelowCheckpointFloor(j, report.Progress) {
+		path, event := coreRecoveryProgress(record.job, c.Machine.ID, report)
+		if path == "" {
 			continue
 		}
-		for _, copy := range j.Copies {
-			if copy.Recoverable && copy.Attempt == report.Attempt && copy.Machine == c.Machine.ID && copy.Session == report.Session {
-				path := attemptCheckpoint(*j)
-				progress, err := checkpointProgress(path)
-				progresses[i] = attemptProgress{path: path, durable: progress, err: err}
-				break
-			}
+		progress := attemptProgress{path: path, event: event}
+		if reader := config.nasProgress; reader != nil {
+			progress.durable, progress.err = reader.event(config.clock, event, path, func() (int64, error) {
+				if reader.scan != nil {
+					return reader.scan(path)
+				}
+				return checkpointProgress(path)
+			})
+		} else {
+			progress.err = errors.New("legacy checkpoint reader unavailable")
 		}
+		if errors.Is(progress.err, os.ErrNotExist) {
+			progress.durable, progress.err = 0, nil
+		}
+		progresses[i] = progress
 	}
 	return progresses
+}
+
+var errCoreRecoveryChanged = errors.New("checkpoint recovery evidence changed during check-in")
+
+func coreRecoveryProgress(j *Job, machine string, report AttemptReport) (path, event string) {
+	if j.FileTransport || !j.Spec.Resumable || j.Attempt == report.Attempt ||
+		(j.State != "queued" && j.State != "running" && j.State != "stopping") || knownBelowCheckpointFloor(j, report.Progress) {
+		return "", ""
+	}
+	for _, copy := range j.Copies {
+		if copy.Recoverable && copy.Attempt == report.Attempt && copy.Machine == machine && copy.Session == report.Session {
+			return attemptCheckpoint(*j), fmt.Sprintf("recovery:%d:%d:%s:%d", j.Attempt, report.Attempt, report.Session, report.Progress)
+		}
+	}
+	return "", ""
 }
