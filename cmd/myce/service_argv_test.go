@@ -4,10 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"mycelium/internal/cli"
+	"mycelium/internal/installation"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -78,6 +81,11 @@ func TestInstalledServiceArgv(t *testing.T) {
 					}
 					args = append(args, value)
 				}
+			}
+			parsed, err := installation.ParseService(args[1:], io.Discard)
+			if err != nil || parsed.Config != config || parsed.Custodian != "" ||
+				len(args) > 3 && !slices.Equal(parsed.Runtime, args[4:]) || len(args) == 3 && len(parsed.Runtime) != 0 {
+				t.Fatal("replacement parser changed installed service argv", err)
 			}
 			ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
 			defer cancel()

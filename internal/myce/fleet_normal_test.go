@@ -93,7 +93,7 @@ func TestFleetUpgradeDefersUnadoptableBatch(t *testing.T) {
 func runExecution(j *Job) Execution { return Execution{ID: j.ID, Attempt: j.Attempt} }
 
 func TestFleetUpgradeLiveTakeover(t *testing.T) {
-	for _, kind := range []string{"normal", "critical", "preparing", "finalizing"} {
+	for _, kind := range []string{"normal", "replacement", "critical", "preparing", "finalizing"} {
 		t.Run(kind, func(t *testing.T) {
 			q, c, workers := fleetFixture(t, "q", "a")
 			m := workers[0]
@@ -102,7 +102,7 @@ func TestFleetUpgradeLiveTakeover(t *testing.T) {
 			s.Resumable = false
 			run := fleetRun(t, q, m, s)
 			urgency := kind
-			if kind == "preparing" || kind == "finalizing" {
+			if kind == "preparing" || kind == "finalizing" || kind == "replacement" {
 				urgency = "normal"
 			}
 			if kind == "preparing" {
@@ -160,7 +160,9 @@ func TestFleetUpgradeLiveTakeover(t *testing.T) {
 			updated.Devices = m3Machine().Devices[:1]
 			updated.Fleet = fleetTestProof(c, m.Session, 777, true)
 			updated.Fleet.Adoption = &WorkerAdoptionProof{Protocol: custodianProtocol, Attempts: []Execution{runExecution(run)}}
-			if err := q.AckFleetUpgrade(FleetUpgradeAck{Operation: i.Operation, Revision: i.Revision, Host: i.Host, Machine: i.Machine, Session: i.Session, Phase: "restarting"}); err != nil {
+			if kind == "replacement" {
+				shadowQueueHandover(t, q, i)
+			} else if err := q.AckFleetUpgrade(FleetUpgradeAck{Operation: i.Operation, Revision: i.Revision, Host: i.Host, Machine: i.Machine, Session: i.Session, Phase: "restarting"}); err != nil {
 				t.Fatal(err)
 			}
 			var final Result

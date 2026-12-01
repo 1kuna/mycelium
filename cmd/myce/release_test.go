@@ -9,7 +9,9 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
+	"io"
 	"mycelium/internal/cli"
+	"mycelium/internal/installation"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -30,6 +32,14 @@ func TestEnrollmentBootstrapArgv(t *testing.T) {
 	args := []string{"install", "worker", "--enroll", "--queue", "https://queue.invalid",
 		"--pin", strings.Repeat("b", 64), "--ticket-stdin",
 		"--release-version", myce.BuildVersion, "--release-sha", strings.Repeat("0", 64)}
+	shadow, err := installation.ParseBootstrap(args[2:], myce.BuildVersion, io.Discard)
+	if err != nil || !shadow.TicketStdin || shadow.Queue != "https://queue.invalid" ||
+		shadow.Pin != strings.Repeat("b", 64) || shadow.Version != myce.BuildVersion || shadow.Digest != strings.Repeat("0", 64) {
+		t.Fatal("replacement parser changed the release bootstrap request", err)
+	}
+	if got, err := shadow.ReadTicket(strings.NewReader(ticket + "\n")); err != nil || got != ticket {
+		t.Fatal("replacement installer did not read the ticket from stdin", err)
+	}
 	for _, tt := range []struct {
 		name  string
 		extra []string
