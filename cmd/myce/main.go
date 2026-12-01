@@ -216,103 +216,105 @@ func runWithJoiningDiscovery(args []string, probe myce.MachineProbe, joiningDisc
 }
 
 func runtimeCommand(args []string, probe myce.MachineProbe, joiningDiscovery myce.Discovery) error {
+	queue := myce.QueueServiceConfig{Probe: probe}
+	worker := myce.WorkerStartup{Probe: probe, Discovery: joiningDiscovery}
+	w, m := &worker.Worker, &worker.Worker.Machine
+	var dev myce.DevConfig
 	f := flag.NewFlagSet(args[0], flag.ContinueOnError)
-	serviceConfigPath := f.String("service-config", "", "saved installed service configuration")
-	custodian := f.String("attempt-custodian", "", "internal detached attempt owner")
-	joiningFile := f.String("joining-file", env("MYCE_JOINING_FILE", ""), "privately supplied invitation (discovery plus saved address)")
-	discovery := f.Bool("discovery", true, "advertise a pinned TLS joining endpoint over DNS-SD")
-	discoveryListen := f.String("discovery-listen", "", "TLS joining listen address (default saved port, or select and save an automatic port)")
-	allowReleaseDowngrade := f.Bool("allow-downgrade", false, "explicitly re-approve an equal or older enrollment release")
-	releaseManifest := f.String("release-manifest", "", "approved signed enrollment release manifest")
-	releaseKey := f.String("release-key", "", "provisioned publisher Ed25519 public key PEM")
-	releaseURL := f.String("release-url", "", "approved HTTPS release directory")
-	releaseCA := f.String("release-ca", "", "provisioned publisher CA PEM (default ordinary HTTPS trust)")
-	identityDir := f.String("identity-dir", "", "durable joining identity directory (default DB.joining)")
-	hostConfig := f.String("host-config", "", "physical-host production hold policy YAML")
-	projectConfig := f.String("project-config", "", "initial project policy YAML (later edits: myce policy set)")
-	url := f.String("queue", env("MYCE_QUEUE", "http://127.0.0.1:7331"), "queue address")
-	token := f.String("token", env("MYCE_TOKEN", ""), "shared fleet token (prefer MYCE_TOKEN)")
+	f.StringVar(&queue.ServiceConfigPath, "service-config", "", "saved installed service configuration")
+	f.StringVar(&w.Custodian, "attempt-custodian", "", "internal detached attempt owner")
+	f.StringVar(&worker.JoiningFile, "joining-file", env("MYCE_JOINING_FILE", ""), "privately supplied invitation (discovery plus saved address)")
+	f.BoolVar(&queue.Discovery, "discovery", true, "advertise a pinned TLS joining endpoint over DNS-SD")
+	f.StringVar(&queue.DiscoveryListen, "discovery-listen", "", "TLS joining listen address (default saved port, or select and save an automatic port)")
+	f.BoolVar(&queue.AllowReleaseDowngrade, "allow-downgrade", false, "explicitly re-approve an equal or older enrollment release")
+	f.StringVar(&queue.ReleaseManifest, "release-manifest", "", "approved signed enrollment release manifest")
+	f.StringVar(&queue.ReleaseKey, "release-key", "", "provisioned publisher Ed25519 public key PEM")
+	f.StringVar(&queue.ReleaseURL, "release-url", "", "approved HTTPS release directory")
+	f.StringVar(&queue.ReleaseCA, "release-ca", "", "provisioned publisher CA PEM (default ordinary HTTPS trust)")
+	f.StringVar(&queue.IdentityDir, "identity-dir", "", "durable joining identity directory (default DB.joining)")
+	f.StringVar(&queue.HostConfigPath, "host-config", "", "physical-host production hold policy YAML")
+	f.StringVar(&queue.ProjectConfigPath, "project-config", "", "initial project policy YAML (later edits: myce policy set)")
+	f.StringVar(&queue.Endpoint, "queue", env("MYCE_QUEUE", "http://127.0.0.1:7331"), "queue address")
+	f.StringVar(&queue.Token, "token", env("MYCE_TOKEN", ""), "shared fleet token (prefer MYCE_TOKEN)")
 	// DefValue is only help text; keep the actual environment default private.
 	f.Lookup("token").DefValue = ""
-	debugListen := f.String("debug-listen", "", "optional loopback-only queue profiling address (disabled by default)")
-	address := f.String("listen", "127.0.0.1:7331", "queue listen address")
-	db := f.String("db", "myce-state/myce.db", "SQLite database file")
+	f.StringVar(&queue.DebugListen, "debug-listen", "", "optional loopback-only queue profiling address (disabled by default)")
+	f.StringVar(&queue.Address, "listen", "127.0.0.1:7331", "queue listen address")
+	f.StringVar(&queue.Database, "db", "myce-state/myce.db", "SQLite database file")
 	sharedQueueProof := f.Bool("shared-queue-proof", false, "opt in to the loopback PostgreSQL laptop proof (queue or join)")
-	sharedAuthority := f.String("shared-authority", "", "queue: run as a shared-queue member of this PostgreSQL authority (DSN without a password; docs/operations.md#shared-queue-cutover-and-rollback)")
-	sharedPasswordFile := f.String("shared-authority-password-file", "", "queue: private file (chmod 600) holding the shared authority password")
-	queueCommitUnderLock := f.Bool("queue-commit-under-lock", false, "temporarily commit queue state under the lock")
-	uploadSpoolDir := f.String("upload-spool-dir", "", "queue model-upload directory (default private directory beside DB)")
-	logRetention := f.Duration("log-retention", myce.DefaultLogRetention, "retention of completed batch and inactive model-server logs")
-	uploadSpoolBytes := f.Int64("upload-spool-bytes", myce.DefaultUploadSpoolBytes, "total model-upload bytes (-1: measured free disk capacity)")
-	outputDeliveryRoot := f.String("output-delivery-root", "", "queue NAS destination root for opt-in async_nas outputs")
-	fileStore := f.String("file-store", "", "authoritative file storage folder (default beside database)")
-	healthNotify := f.String("health-notify", os.Getenv("MYCE_HEALTH_NOTIFY"), "queue health notifier executable (--check and JSON stdin)")
-	healthStorageDelay := f.Duration("health-storage-delay", myce.DefaultHealthStorageDelay, "storage unavailability duration before health alert")
-	checkpointExpiryGrace := f.Duration("checkpoint-expiry-grace", myce.DefaultCheckpointExpiryGrace, "legacy NAS checkpoint ownership reporting grace")
-	fileRetention := f.Duration("file-retention", myce.DefaultFileRetention, "terminal job input/result retention, default 72h (0 retains until explicit release)")
-	fileStoreProductionReserve := f.Int64("file-store-production-reserve", 0, "file-store bytes reserved for production-tier submissions")
-	fileStoreLimit := f.Int64("file-store-bytes", 100<<30, "authoritative files plus upload reservations limit")
-	fileCache := f.String("file-cache", "", "local reproducible file cache folder")
-	fileCacheLimit := f.Int64("file-cache-bytes", 0, "local file/shared-input cache bytes each (0: automatic from disk headroom)")
-	checkpoint := f.String("checkpoints", "./checkpoints", "queue NAS checkpoint root")
-	workerCheckpoint := f.String("checkpoint-root", env("MYCE_CHECKPOINT_ROOT", ""), "worker-local NAS root (may differ from queue mount path)")
+	f.StringVar(&queue.SharedAuthority, "shared-authority", "", "queue: run as a shared-queue member of this PostgreSQL authority (DSN without a password; docs/operations.md#shared-queue-cutover-and-rollback)")
+	f.StringVar(&queue.SharedAuthorityPasswordFile, "shared-authority-password-file", "", "queue: private file (chmod 600) holding the shared authority password")
+	f.BoolVar(&queue.CommitUnderLock, "queue-commit-under-lock", false, "temporarily commit queue state under the lock")
+	f.StringVar(&queue.UploadSpoolDir, "upload-spool-dir", "", "queue model-upload directory (default private directory beside DB)")
+	f.DurationVar(&queue.LogRetention, "log-retention", myce.DefaultLogRetention, "retention of completed batch and inactive model-server logs")
+	f.Int64Var(&queue.UploadSpoolBytes, "upload-spool-bytes", myce.DefaultUploadSpoolBytes, "total model-upload bytes (-1: measured free disk capacity)")
+	f.StringVar(&queue.OutputDeliveryRoot, "output-delivery-root", "", "queue NAS destination root for opt-in async_nas outputs")
+	f.StringVar(&queue.FileStore, "file-store", "", "authoritative file storage folder (default beside database)")
+	f.StringVar(&queue.HealthNotify, "health-notify", os.Getenv("MYCE_HEALTH_NOTIFY"), "queue health notifier executable (--check and JSON stdin)")
+	f.DurationVar(&queue.HealthStorageDelay, "health-storage-delay", myce.DefaultHealthStorageDelay, "storage unavailability duration before health alert")
+	f.DurationVar(&queue.CheckpointExpiryGrace, "checkpoint-expiry-grace", myce.DefaultCheckpointExpiryGrace, "legacy NAS checkpoint ownership reporting grace")
+	f.DurationVar(&queue.FileRetention, "file-retention", myce.DefaultFileRetention, "terminal job input/result retention, default 72h (0 retains until explicit release)")
+	f.Int64Var(&queue.FileStoreProductionReserve, "file-store-production-reserve", 0, "file-store bytes reserved for production-tier submissions")
+	f.Int64Var(&queue.FileStoreBytes, "file-store-bytes", 100<<30, "authoritative files plus upload reservations limit")
+	f.StringVar(&w.FileCacheRoot, "file-cache", "", "local reproducible file cache folder")
+	f.Int64Var(&w.FileCacheLimit, "file-cache-bytes", 0, "local file/shared-input cache bytes each (0: automatic from disk headroom)")
+	f.StringVar(&queue.Checkpoints, "checkpoints", "./checkpoints", "queue NAS checkpoint root")
+	f.StringVar(&w.CheckpointRoot, "checkpoint-root", env("MYCE_CHECKPOINT_ROOT", ""), "worker-local NAS root (may differ from queue mount path)")
 	extensionRoot := f.String("extension-root", "", "local extension library/cache (opt in)")
 	jobFileRoot := f.String("job-file-root", "", "local shared-storage root for extension job inputs/outputs")
-	cacheRoot := f.String("model-cache", "", "worker local model cache directory")
-	secretRoot := f.String("secret-root", "", "worker-local directory of mode-0600 named secrets")
-	modelRoot := f.String("model-root", "", "worker model source/acquisition root on NAS or local disk")
-	var nativeReadRoots, nativeExecuteRoots myce.NativeRootPaths
-	f.Var(&nativeReadRoots, "native-read-root", "operator-granted native read-only root (absolute; repeat; empty clears)")
-	f.Var(&nativeExecuteRoots, "native-exec-root", "operator-granted native read/execute root (absolute; repeat; empty clears)")
-	copyParallel := f.Int("model-copy-parallel", 1, "maximum concurrent NAS copies per worker")
-	cacheLimit := f.Int64("model-cache-bytes", 100*1024*1024*1024, "maximum active model cache bytes; also the model snapshot cache budget")
+	f.StringVar(&w.CacheRoot, "model-cache", "", "worker local model cache directory")
+	f.StringVar(&w.SecretRoot, "secret-root", "", "worker-local directory of mode-0600 named secrets")
+	f.StringVar(&w.ModelRoot, "model-root", "", "worker model source/acquisition root on NAS or local disk")
+	f.Var((*myce.NativeRootPaths)(&w.NativeReadRoots), "native-read-root", "operator-granted native read-only root (absolute; repeat; empty clears)")
+	f.Var((*myce.NativeRootPaths)(&w.NativeExecuteRoots), "native-exec-root", "operator-granted native read/execute root (absolute; repeat; empty clears)")
+	f.IntVar(&w.CopyParallel, "model-copy-parallel", 1, "maximum concurrent NAS copies per worker")
+	f.Int64Var(&w.CacheLimit, "model-cache-bytes", 100*1024*1024*1024, "maximum active model cache bytes; also the model snapshot cache budget")
 	heartbeat := f.Duration("heartbeat", time.Second, "worker check-in interval")
-	memoryMode := f.String("memory-mode", "auto", "memory source: auto, unified, dedicated, or fixed")
-	cpuReserve := f.Int("reserve-cpu-cores", 0, "logical cores reserved for the owner")
-	cpuBudget := f.Int("cpu-budget-cores", 0, "initial host CPU allowance; zero uses logical cores minus reserve")
-	hostBudget := f.Float64("host-memory-budget-gb", 0, "explicit initial RAM cap in GiB; zero uses live RAM for dedicated hosts")
-	hostBudgetMeasured := f.Bool("host-memory-budget-measured", false, "legacy shared-host measured allowance setting; queue policy is authoritative")
-	memorySlack := f.Float64("memory-ceiling-slack-gb", 0, "extra GiB per declared RAM ceiling (counts against host budget)")
-	requireCeilings := f.Bool("require-memory-ceilings", false, "refuse startup unless per-attempt cgroup v2 memory ceilings are enforceable; require host_memory_gb")
-	memorySwap := f.Int64("memory-swap-max-bytes", 0, "swap allowance per memory ceiling in bytes")
-	gpuTelemetryHelper := f.String("gpu-telemetry-helper", "", "optional read-only GPU telemetry executable (absolute path; empty disables helper)")
-	hostReserve := f.Float64("reserve-host-memory-gb", 0, "host RAM reserve in GiB")
-	reserve := f.Float64("reserve-memory-gb", 0, "discrete GPU memory to keep outside Mycelium")
-	productionRetries := f.Int("production-infrastructure-retries", myce.DefaultProductionInfrastructureRetries, "maximum infrastructure requeues per production job")
-	productionLoss := f.Duration("production-loss-timeout", 0, "minimum production silence allowance; zero learns check-in timing")
-	deadlineLoss := f.Duration("deadline-loss-timeout", 0, "minimum deadline silence allowance; zero learns check-in timing")
-	experimentLoss := f.Duration("experiment-loss-timeout", 0, "minimum experiment silence allowance; zero learns check-in timing")
-	restartGrace := f.Duration("restart-grace", myce.RestartGrace, "worker recovery grace after queue restart")
-	stateDir := f.String("state-dir", "", "durable local worker spool directory")
+	f.StringVar(&worker.MemoryMode, "memory-mode", "auto", "memory source: auto, unified, dedicated, or fixed")
+	f.IntVar(&m.CPUReserveCores, "reserve-cpu-cores", 0, "logical cores reserved for the owner")
+	f.IntVar(&m.CPUBudgetCores, "cpu-budget-cores", 0, "initial host CPU allowance; zero uses logical cores minus reserve")
+	f.Float64Var(&m.HostMemoryBudgetGB, "host-memory-budget-gb", 0, "explicit initial RAM cap in GiB; zero uses live RAM for dedicated hosts")
+	f.BoolVar(&m.HostMemoryBudgetMeasured, "host-memory-budget-measured", false, "legacy shared-host measured allowance setting; queue policy is authoritative")
+	f.Float64Var(&m.MemoryCeilingSlackGB, "memory-ceiling-slack-gb", 0, "extra GiB per declared RAM ceiling (counts against host budget)")
+	f.BoolVar(&w.RequireMemoryCeilings, "require-memory-ceilings", false, "refuse startup unless per-attempt cgroup v2 memory ceilings are enforceable; require host_memory_gb")
+	f.Int64Var(&w.MemorySwapMaxBytes, "memory-swap-max-bytes", 0, "swap allowance per memory ceiling in bytes")
+	f.StringVar(&w.GPUTelemetryHelper, "gpu-telemetry-helper", "", "optional read-only GPU telemetry executable (absolute path; empty disables helper)")
+	f.Float64Var(&w.HostMemoryReserveGB, "reserve-host-memory-gb", 0, "host RAM reserve in GiB")
+	f.Float64Var(&m.ReservedMemoryGB, "reserve-memory-gb", 0, "discrete GPU memory to keep outside Mycelium")
+	f.IntVar(&queue.ProductionRetries, "production-infrastructure-retries", myce.DefaultProductionInfrastructureRetries, "maximum infrastructure requeues per production job")
+	f.DurationVar(&queue.ProductionLossTimeout, "production-loss-timeout", 0, "minimum production silence allowance; zero learns check-in timing")
+	f.DurationVar(&queue.DeadlineLossTimeout, "deadline-loss-timeout", 0, "minimum deadline silence allowance; zero learns check-in timing")
+	f.DurationVar(&queue.ExperimentLossTimeout, "experiment-loss-timeout", 0, "minimum experiment silence allowance; zero learns check-in timing")
+	f.DurationVar(&queue.RestartGrace, "restart-grace", myce.RestartGrace, "worker recovery grace after queue restart")
+	f.StringVar(&w.StateDir, "state-dir", "", "durable local worker spool directory")
 	hostname, _ := os.Hostname()
-	name := f.String("name", hostname, "unique machine name")
+	f.StringVar(&m.ID, "name", hostname, "unique machine name")
 	hostID := f.String("host-id", hostname, "physical host identity shared by every per-card worker")
-	deviceSettings := f.String("device-settings", "", "saved per-device selector/capacity settings (JSON)")
-	device := f.String("device", "", "comma-separated cards offered by this machine worker (omitted offers all)")
+	f.StringVar(&worker.DeviceSettings, "device-settings", "", "saved per-device selector/capacity settings (JSON)")
+	f.StringVar(&m.Device, "device", "", "comma-separated cards offered by this machine worker (omitted offers all)")
 	gpu := f.String("gpu", "", "GPU override: cuda, xpu, metal, or fake (join auto-detects when omitted)")
-	memory := f.Float64("memory-gb", 0, "memory cap in GiB (required for fixed/XPU/fake budgets)")
+	f.Float64Var(&m.FreeMemoryGB, "memory-gb", 0, "memory cap in GiB (required for fixed/XPU/fake budgets)")
 	environments := f.String("environments", "", "comma-separated ready environment names or lock-file paths")
 	models := f.String("models", "", "comma-separated already loaded model names")
 	environmentFile := f.String("environment-config", "", "shared NAS environment catalog")
-	environmentSourceRoot := f.String("environment-root", "", "worker-local NAS environment catalog directory")
-	environmentRoot := f.String("environment-cache", "", "local environment cache directory")
+	f.StringVar(&w.EnvironmentSourceRoot, "environment-root", "", "worker-local NAS environment catalog directory")
+	f.StringVar(&w.EnvironmentRoot, "environment-cache", "", "local environment cache directory")
 	environmentLimit := f.Int64("environment-cache-bytes", 0, "active environment cache bytes (omitted: auto-size from cache disk)")
 	modelFile := f.String("model-config", "", "model YAML config shared by queue and workers")
 	modelIdle := f.Duration("model-idle", 0, "override model idle timeout")
 	modelWait := f.Duration("model-wait", 0, "override maximum model wait")
-	modelListen := f.String("model-listen", "127.0.0.1:0", "worker model proxy listen address")
-	modelAdvertise := f.String("model-advertise", "", "worker model proxy URL reachable by queue")
-	enrollment := f.Bool("enrollment", false, "record small runner smoke and exact-session enrollment")
-	dailyUse := f.Bool("daily-use", false, "take work only after 5 idle minutes, on external power, with known safe heat signals")
-	laptop := f.Bool("laptop", false, "require external power even in dedicated mode")
-	desktop := f.Bool("desktop", false, "declare a desktop; allow GPU-only thermal coverage on external power")
-	maxJobs := f.Int("max-jobs", 0, "optional maximum simultaneous jobs/calls per physical host (0 means unlimited)")
-	workers := f.Int("workers", 2, "fake workers in dev mode")
-	fakeGPUs := f.Int("fake-gpus", 1, "GPU components per fake machine in dev mode (use --workers 1)")
-	fakeMemory := f.Float64("fake-memory-gb", 0, "simulated memory per fake worker in GiB")
-	fakeUnifiedMemory := new(bool)
+	f.StringVar(&w.ModelListen, "model-listen", "127.0.0.1:0", "worker model proxy listen address")
+	f.StringVar(&w.ModelAdvertise, "model-advertise", "", "worker model proxy URL reachable by queue")
+	f.BoolVar(&w.Enrollment, "enrollment", false, "record small runner smoke and exact-session enrollment")
+	f.BoolVar(&w.DailyUse, "daily-use", false, "take work only after 5 idle minutes, on external power, with known safe heat signals")
+	f.BoolVar(&w.Laptop, "laptop", false, "require external power even in dedicated mode")
+	f.BoolVar(&w.Desktop, "desktop", false, "declare a desktop; allow GPU-only thermal coverage on external power")
+	f.IntVar(&m.MaxJobs, "max-jobs", 0, "optional maximum simultaneous jobs/calls per physical host (0 means unlimited)")
+	f.IntVar(&dev.Workers, "workers", 2, "fake workers in dev mode")
+	f.IntVar(&dev.Devices, "fake-gpus", 1, "GPU components per fake machine in dev mode (use --workers 1)")
+	f.Float64Var(&dev.MemoryGB, "fake-memory-gb", 0, "simulated memory per fake worker in GiB")
 	if args[0] == "dev" {
-		f.BoolVar(fakeUnifiedMemory, "fake-unified-memory", false, "simulate unified GPU memory with one fake worker")
+		f.BoolVar(&dev.FakeUnifiedMemory, "fake-unified-memory", false, "simulate unified GPU memory with one fake worker")
 	}
 	if args[0] == "join" {
 		f.BoolFunc("onboarding-benchmark", "", func(value string) error {
@@ -327,40 +329,35 @@ func runtimeCommand(args []string, probe myce.MachineProbe, joiningDiscovery myc
 	if args[0] == "join" && f.NArg() != 0 {
 		return fmt.Errorf("%s accepts flags only", args[0])
 	}
-	var workerConfig *myce.ServiceConfig
 	if args[0] == "join" {
 		var err error
-		workerConfig, err = loadJoinSettings(f, *serviceConfigPath, *name, os.Stderr)
+		w.ServiceConfig, err = loadJoinSettings(f, queue.ServiceConfigPath, m.ID, os.Stderr)
 		if err != nil {
 			return err
 		}
-		if workerConfig == nil {
-			if *fakeMemory != 0 && *gpu != "fake" {
+		if w.ServiceConfig == nil {
+			if dev.MemoryGB != 0 && *gpu != "fake" {
 				return errors.New("--fake-memory-gb requires --gpu fake")
 			}
-			*memory = *fakeMemory
-		} else if *desktop && *laptop {
+			m.FreeMemoryGB = dev.MemoryGB
+		} else if w.Desktop && w.Laptop {
 			return errors.New("installed worker cannot be both a desktop and a laptop")
 		}
 	}
-	if args[0] == "dev" && *token == "" {
-		*token = "dev-token"
+	if args[0] == "dev" && queue.Token == "" {
+		queue.Token = "dev-token"
 	}
-	workerUnit := ""
 	if args[0] == "join" {
 		var e error
-		workerUnit, e = myce.CurrentWorkerUnit(*custodian)
+		w.Unit, e = myce.CurrentWorkerUnit(w.Custodian)
 		if e != nil {
 			return e
 		}
-		if workerUnit != "" {
-			if !myce.ValidWorkerUnit(workerUnit) {
-				return errors.New("invalid worker unit")
-			}
+		if w.Unit != "" && !myce.ValidWorkerUnit(w.Unit) {
+			return errors.New("invalid worker unit")
 		}
-
 	}
-	if *sharedAuthority != "" && args[0] != "queue" || *sharedPasswordFile != "" && *sharedAuthority == "" {
+	if queue.SharedAuthority != "" && args[0] != "queue" || queue.SharedAuthorityPasswordFile != "" && queue.SharedAuthority == "" {
 		return errors.New("--shared-authority applies to myce queue; --shared-authority-password-file requires it")
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -384,48 +381,48 @@ func runtimeCommand(args []string, probe myce.MachineProbe, joiningDiscovery myc
 				unsupported = option.Name
 			}
 		})
-		if !explicitToken || *token == "" || *serviceConfigPath != "" || *joiningFile != "" {
+		if !explicitToken || queue.Token == "" || queue.ServiceConfigPath != "" || worker.JoiningFile != "" {
 			return errors.New("shared queue proof requires an explicit disposable --token and no installed configuration")
 		}
 		if args[0] == "queue" {
-			if unsupported != "" || f.NArg() != 0 || !explicitDB || !explicitCheckpoints || *fileStore == "" {
+			if unsupported != "" || f.NArg() != 0 || !explicitDB || !explicitCheckpoints || queue.FileStore == "" {
 				return errors.New("shared queue proof uses only --listen, --db, --checkpoints, --file-store and --token, with explicit disposable paths")
 			}
-			listener, err := net.Listen("tcp", *address)
+			listener, err := net.Listen("tcp", queue.Address)
 			if err != nil {
 				return err
 			}
 			defer listener.Close()
 			return myce.ServeSharedQueueProof(ctx, listener, myce.SharedQueueMemberConfig{
 				Postgres: os.Getenv("MYCE_SHARED_QUEUE_PG_DSN"),
-				Database: *db, Checkpoints: *checkpoint, FileStore: *fileStore,
-				Token: *token, Clock: myce.RealClock{},
+				Database: queue.Database, Checkpoints: queue.Checkpoints, FileStore: queue.FileStore,
+				Token: queue.Token, Clock: myce.RealClock{},
 			})
 		}
-		endpoint, err := neturl.Parse(*url)
-		if err != nil || endpoint.Scheme != "http" || !net.ParseIP(endpoint.Hostname()).IsLoopback() || *stateDir == "" {
+		endpoint, err := neturl.Parse(queue.Endpoint)
+		if err != nil || endpoint.Scheme != "http" || !net.ParseIP(endpoint.Hostname()).IsLoopback() || w.StateDir == "" {
 			return errors.New("shared queue proof worker requires a loopback queue URL and a disposable --state-dir")
 		}
 	}
 	var client myce.Client
 	var invitation *myce.Invitation
-	if *joiningFile != "" {
-		i, e := myce.ReadInvitation(*joiningFile)
+	if worker.JoiningFile != "" {
+		i, e := myce.ReadInvitation(worker.JoiningFile)
 		if e != nil {
 			return e
 		}
 		invitation = &i
-		*token = i.Token
+		queue.Token = i.Token
 	}
-	if *token == "" {
+	if queue.Token == "" {
 		return errors.New("set MYCE_TOKEN to the shared fleet token (dev defaults to dev-token)")
 	}
-	client = myce.Client{URL: *url, Token: *token, SharedQueueProof: *sharedQueueProof}
+	client = myce.Client{URL: queue.Endpoint, Token: queue.Token, SharedQueueProof: *sharedQueueProof}
 	if invitation != nil && args[0] != "join" {
 		explicit := ""
 		f.Visit(func(v *flag.Flag) {
 			if v.Name == "queue" {
-				explicit = *url
+				explicit = queue.Endpoint
 			}
 		})
 		if explicit == "" {
@@ -448,7 +445,7 @@ func runtimeCommand(args []string, probe myce.MachineProbe, joiningDiscovery myc
 	if *modelWait > 0 {
 		mc.Wait = *modelWait
 	}
-	hosts, err := myce.ReadHostPolicies(*hostConfig)
+	hosts, err := myce.ReadHostPolicies(queue.HostConfigPath)
 	if err != nil {
 		return err
 	}
@@ -456,86 +453,44 @@ func runtimeCommand(args []string, probe myce.MachineProbe, joiningDiscovery myc
 	if err != nil {
 		return err
 	}
-	nasConfigured := false
-	f.Visit(func(value *flag.Flag) {
-		if value.Name == "checkpoints" {
-			nasConfigured = true
-		}
-	})
+	explicit := map[string]bool{}
+	f.Visit(func(option *flag.Flag) { explicit[option.Name] = true })
 	switch args[0] {
 	case "dev":
-		if *fileRetention < 0 {
+		if queue.FileRetention < 0 {
 			return errors.New("file-retention must be nonnegative")
 		}
 		if f.NArg() != 0 {
 			return errors.New("unexpected dev arguments; use myce dev clock advance <duration>")
 		}
-		if *fakeMemory == 0 {
-			*fakeMemory = 64
+		if dev.MemoryGB == 0 {
+			dev.MemoryGB = 64
 		}
-		policies, e := myce.ReadProjectPolicies(*projectConfig)
-		if e != nil {
-			return e
-		}
-		d, err := myce.StartDev(myce.DevConfig{EnvironmentCacheLimit: *environmentLimit, OutputDeliveryRoot: *outputDeliveryRoot, Devices: *fakeGPUs, FakeUnifiedMemory: *fakeUnifiedMemory, ProductionInfrastructureRetries: productionRetries, FileStore: *fileStore, FileStoreLimit: *fileStoreLimit, FileStoreProductionReserve: *fileStoreProductionReserve, FileRetention: *fileRetention, NASCheckpoints: nasConfigured, ExtensionRoot: *extensionRoot, JobFileRoot: *jobFileRoot, HostPolicies: hosts, HostID: *hostID, ProjectPolicies: policies, EnvironmentConfig: ec, ModelConfig: mc, Address: *address, Database: *db, Checkpoints: *checkpoint, Token: *token, GPU: *gpu, Environments: split(*environments), Models: split(*models), Workers: *workers, MemoryGB: *fakeMemory, Interval: *heartbeat})
+		dev.ProjectPolicies, err = myce.ReadProjectPolicies(queue.ProjectConfigPath)
 		if err != nil {
 			return err
 		}
-		fmt.Printf("Mycelium dev: %s · %d fake workers · token dev-token unless overridden\n", d.URL, *workers)
-		select {
-		case <-ctx.Done():
-			return d.Close()
-		case err := <-d.Errors():
-			return errors.Join(err, d.Close())
-		}
+		dev.HostPolicies, dev.EnvironmentConfig, dev.ModelConfig = hosts, ec, mc
+		dev.Address, dev.Database, dev.Checkpoints, dev.Token = queue.Address, queue.Database, queue.Checkpoints, queue.Token
+		dev.GPU, dev.HostID, dev.Environments, dev.Models = *gpu, *hostID, split(*environments), split(*models)
+		dev.FileStore, dev.FileStoreLimit, dev.FileStoreProductionReserve = queue.FileStore, queue.FileStoreBytes, queue.FileStoreProductionReserve
+		dev.FileRetention, dev.NASCheckpoints, dev.OutputDeliveryRoot = queue.FileRetention, explicit["checkpoints"], queue.OutputDeliveryRoot
+		dev.ExtensionRoot, dev.JobFileRoot, dev.EnvironmentCacheLimit = *extensionRoot, *jobFileRoot, *environmentLimit
+		dev.ProductionInfrastructureRetries, dev.Interval = &queue.ProductionRetries, *heartbeat
+		return dev.Serve(ctx, os.Stdout)
 	case "queue":
 		if f.NArg() != 0 {
 			return errors.New("queue accepts flags only")
 		}
-		return (myce.QueueServiceConfig{
-			Address: *address, Database: *db, Checkpoints: *checkpoint, Endpoint: *url, Token: *token,
-			FileStore: *fileStore, FileStoreBytes: *fileStoreLimit, FileRetention: *fileRetention,
-			FileStoreProductionReserve: *fileStoreProductionReserve, OutputDeliveryRoot: *outputDeliveryRoot,
-			UploadSpoolDir: *uploadSpoolDir, UploadSpoolBytes: *uploadSpoolBytes,
-			IdentityDir: *identityDir, DiscoveryListen: *discoveryListen, Discovery: *discovery,
-			DebugListen: *debugListen, HealthNotify: *healthNotify, HealthStorageDelay: *healthStorageDelay,
-			CheckpointExpiryGrace: *checkpointExpiryGrace, ServiceConfigPath: *serviceConfigPath,
-			HostConfigPath: *hostConfig, ProjectConfigPath: *projectConfig, ReleaseManifest: *releaseManifest,
-			ReleaseKey: *releaseKey, ReleaseURL: *releaseURL, ReleaseCA: *releaseCA,
-			AllowReleaseDowngrade: *allowReleaseDowngrade, NASConfigured: nasConfigured,
-			SharedAuthority: *sharedAuthority, SharedAuthorityPasswordFile: *sharedPasswordFile,
-			LogRetention: *logRetention, ProductionRetries: *productionRetries, CommitUnderLock: *queueCommitUnderLock,
-			ProductionLossTimeout: *productionLoss, DeadlineLossTimeout: *deadlineLoss,
-			ExperimentLossTimeout: *experimentLoss, RestartGrace: *restartGrace,
-			Probe: probe, HostPolicies: hosts, Environments: ec, Models: mc,
-		}).Serve(ctx, os.Stdout, os.Stderr)
+		queue.NASConfigured = explicit["checkpoints"]
+		queue.HostPolicies, queue.Environments, queue.Models = hosts, ec, mc
+		return queue.Serve(ctx, os.Stdout, os.Stderr)
 	case "join":
-		explicit := map[string]bool{}
-		f.Visit(func(v *flag.Flag) { explicit[v.Name] = true })
-		return (myce.WorkerStartup{
-			Probe: probe, Discovery: joiningDiscovery, Invitation: invitation, JoiningFile: *joiningFile,
-			QueueAddressExplicit: explicit["queue"], MemoryMode: *memoryMode,
-			ExplicitGPUOptions: explicit, DeviceSettings: *deviceSettings,
-			Worker: myce.Worker{
-				ServiceConfig: workerConfig, Custodian: *custodian, Unit: workerUnit,
-				NativeReadRoots: []string(nativeReadRoots), NativeExecuteRoots: []string(nativeExecuteRoots),
-				Enrollment: *enrollment, FileCacheRoot: *fileCache, FileCacheLimit: *fileCacheLimit,
-				DailyUse: *dailyUse, Laptop: *laptop, Desktop: *desktop, ExtensionRoot: *extensionRoot,
-				HostMemoryReserveGB: *hostReserve,
-				JobFileRoot:         *jobFileRoot, RequireMemoryCeilings: *requireCeilings, MemorySwapMaxBytes: *memorySwap,
-				GPUTelemetryHelper: *gpuTelemetryHelper, LogRetention: *logRetention, SuperviseProcess: true,
-				EnvironmentSourceRoot: *environmentSourceRoot, EnvironmentRoot: *environmentRoot, EnvironmentLimit: *environmentLimit,
-				SecretRoot: *secretRoot, CopyParallel: *copyParallel, CacheRoot: *cacheRoot, ModelRoot: *modelRoot, CacheLimit: *cacheLimit,
-				CheckpointRoot: *workerCheckpoint, Interval: *heartbeat, ModelConfig: mc, ModelListen: *modelListen,
-				ModelAdvertise: *modelAdvertise, StateDir: *stateDir, Client: client,
-				Machine: myce.Machine{
-					CPUReserveCores: *cpuReserve, CPUBudgetCores: *cpuBudget, MaxJobs: *maxJobs,
-					HostMemoryBudgetGB: *hostBudget, HostMemoryBudgetMeasured: *hostBudgetMeasured, MemoryCeilingSlackGB: *memorySlack,
-					HostID: *hostID, ID: *name, GPU: *gpu, Device: *device, FreeMemoryGB: *memory, ReservedMemoryGB: *reserve,
-					Environments: split(*environments), Models: split(*models),
-				},
-			},
-		}).Run(ctx, os.Stdout, os.Stderr)
+		worker.Invitation, worker.QueueAddressExplicit, worker.ExplicitGPUOptions = invitation, explicit["queue"], explicit
+		w.ExtensionRoot, w.JobFileRoot, w.EnvironmentLimit = *extensionRoot, *jobFileRoot, *environmentLimit
+		w.LogRetention, w.SuperviseProcess, w.Interval, w.ModelConfig, w.Client = queue.LogRetention, true, *heartbeat, mc, client
+		m.HostID, m.GPU, m.Environments, m.Models = *hostID, *gpu, split(*environments), split(*models)
+		return worker.Run(ctx, os.Stdout, os.Stderr)
 	default:
 		return fmt.Errorf("unknown command %q", args[0])
 	}
