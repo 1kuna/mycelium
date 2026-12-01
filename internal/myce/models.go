@@ -473,18 +473,22 @@ func (q *Queue) reconcileModels(m *Machine, reports []ModelReport) {
 			}
 		}
 	}
-	hints := []string{}
+	for _, s := range q.s.ModelSlots {
+		if s.Machine == m.ID && s.State == "ready" {
+			m.Models = append(m.Models, s.Model)
+		}
+	}
+}
+
+func (q *Queue) filterModelHints(m *Machine) {
+	defer q.bodyPhaseFinish("filter_model_hints", q.bodyPhaseStart())
+	hints := make([]string, 0, len(m.Models))
 	for _, name := range m.Models {
 		if _, managed := q.model(name); !managed {
 			hints = append(hints, name)
 		}
 	}
 	m.Models = hints
-	for _, s := range q.s.ModelSlots {
-		if s.Machine == m.ID && s.State == "ready" {
-			m.Models = append(m.Models, s.Model)
-		}
-	}
 }
 func (q *Queue) maintainModels() {
 	defer q.bodyPhaseFinish("maintain_models", q.bodyPhaseStart())

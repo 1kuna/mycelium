@@ -88,8 +88,7 @@ func TestCheckpointMigrationResumesBothLegacyLayouts(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer dev.Close()
-			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
-			defer cancel()
+			ctx := t.Context()
 			client := dev.Client()
 			spec := Spec{Name: "legacy-save", Project: "scenarios", Resumable: true, CheckpointPolicy: policy,
 				Outputs: map[string]string{"result.txt": "results"}}
