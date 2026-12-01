@@ -1139,7 +1139,6 @@ func (q *Queue) submitContext(ctx context.Context, s Spec, committed func()) (_ 
 	}
 
 	var out Job
-	var refusedHealthDemand *Job
 	var claimsRevision uint64
 	var nextClaims map[string]FileInputClaim
 	var settledClaims []string
@@ -1383,7 +1382,6 @@ func (q *Queue) submitContext(ctx context.Context, s Spec, committed func()) (_ 
 		j = &copy
 		if s.RequireTarget || nativeNetworkRequired(j) {
 			if ok, reason := q.qualifiedTarget(j); !ok {
-				refusedHealthDemand = j
 				return &HTTPError{Status: 409, Code: "no_qualified_target", Message: reason + "; intent retained locally"}
 			}
 		}
@@ -1391,7 +1389,6 @@ func (q *Queue) submitContext(ctx context.Context, s Spec, committed func()) (_ 
 		// do not reclassify temporary holds through the legacy capacity diagnostic.
 		if !s.RequireTarget {
 			if e := q.validateProjectCapacity(j); e != nil {
-				refusedHealthDemand = j
 				return rejectFieldRule("job_capacity_invalid", e)
 			}
 		}
@@ -1441,17 +1438,6 @@ func (q *Queue) submitContext(ctx context.Context, s Spec, committed func()) (_ 
 		}
 		if err = ctx.Err(); err != nil {
 			break
-		}
-	}
-	if err != nil && refusedHealthDemand != nil {
-		// The refused submission rolls back. Record only a rechecked health
-		// observation in its own transaction, never create or admit the job.
-		healthErr := q.update(func() error {
-			q.observeEnvelopeHealth(refusedHealthDemand, true)
-			return nil
-		})
-		if healthErr != nil {
-			return &out, errors.Join(err, healthErr)
 		}
 	}
 	if err == nil && (q.sharedWriter == nil || ready && !q.sharedWriter.storageFault.Load()) {
