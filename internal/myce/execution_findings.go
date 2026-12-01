@@ -40,12 +40,12 @@ func (f *JobFinding) Text() string {
 }
 
 // jobFinding runs inside statusJobValue on a detached copy, after runtime
-// causes are sanitized but before the public reason is redacted. rawReason is
+// causes are sanitized but before the public reason is redacted. The reason is
 // matched only against fixed queue-owned strings; no worker text is copied.
-func jobFinding(j *Job, rawReason string) *JobFinding {
+func jobFinding(j *Job) *JobFinding {
 	switch j.State {
 	case "failed":
-		return failedJobFinding(j, rawReason)
+		return failedJobFinding(j, j.Reason)
 	case "queued", "running", "stopping", "paused":
 		if driver := startupDeviceOOMDriver(j.ExecutionCause); driver != "" {
 			return &JobFinding{startupDeviceOOM, findingOwnerMycelium,
@@ -86,7 +86,7 @@ func jobFinding(j *Job, rawReason string) *JobFinding {
 func terminalJobFinding(stored *Job) *JobFinding {
 	j := *stored
 	j.ExecutionCause, j.CleanupCause = safeRuntimeCause(j.ExecutionCause), safeRuntimeCause(j.CleanupCause)
-	return jobFinding(&j, j.Reason)
+	return jobFinding(&j)
 }
 
 func failedJobFinding(j *Job, raw string) *JobFinding {

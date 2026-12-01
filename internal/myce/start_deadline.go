@@ -138,7 +138,7 @@ func (q *Queue) startWaitingReason(j *Job, scans ...*placementScan) string {
 		}
 		return "waiting for command start on " + m.ID + " (preparing environment or command)"
 	}
-	return q.waitReason(j, scans...)
+	return q.waitReason(j)
 }
 
 // Expire before planning any new reclaim or assignment. Release custody is independent.

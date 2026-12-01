@@ -879,14 +879,12 @@ func (q *Queue) jobSnapshotCapture(id string, contexts ...context.Context) (*Job
 		return nil, time.Time{}, err
 	}
 	var wait *Hold
-	var reason string
 	if j.State == "queued" {
 		// A receipt explains this job; fleet ordering belongs to status.
 		v.initStatusPlanning()
 		wait = v.waitHold(j)
-		reason = wait.Detail
 	}
-	j = v.projectStatusJob(j, v.calls[j.ID], 0, reason, wait, true)
+	j = v.projectStatusJob(j, v.calls[j.ID], queuePlacement{hold: wait}, true)
 	j.DeadlineGuidance = v.deadlineGuidance(j)
 	return j, readCommitted(v.clock), nil
 }

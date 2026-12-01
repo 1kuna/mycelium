@@ -73,9 +73,9 @@ func TestTierFairnessFitBackfillAndHistoryIsolation(t *testing.T) {
 	if got := q.pick(&m); got == nil || got.ID != big.ID {
 		t.Fatal("unrelated history affected sharing", got)
 	}
-	order, _, holds := q.queueProjection()
-	if order[big.ID] != 1 || order[v.ID] != 0 || holds[v.ID] == nil || holds[v.ID].Kind != "waiting_for_worker" {
-		t.Fatal("planner did not award the one free slot to the under-served project", order, holds[v.ID])
+	rows := q.queueProjection()
+	if rows[big.ID].order != 1 || rows[v.ID].order != 0 || rows[v.ID].hold == nil || rows[v.ID].hold.Kind != "waiting_for_worker" {
+		t.Fatal("planner did not award the one free slot to the under-served project", rows)
 	}
 }
 

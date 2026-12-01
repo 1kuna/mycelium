@@ -206,7 +206,7 @@ func BenchmarkReadStages(b *testing.B) {
 							if err != nil {
 								b.Fatal(err)
 							}
-							var reasons map[string]string
+							var wait *Hold
 							if j.State == "queued" {
 								if mode == "published" {
 									v.memoryPlanning = newMemoryPlanningCache()
@@ -216,13 +216,9 @@ func BenchmarkReadStages(b *testing.B) {
 									v.observationScan.observationOwner = v
 									v.observationScan.memory = v.memoryPlanning
 								}
-								reasons = map[string]string{j.ID: v.waitReason(j)}
+								wait = v.waitHold(j)
 							}
-							j = v.projectJob(j, 0, reasons[j.ID], true)
-							if j.Resources == nil {
-								j.Resources = jobResources(j)
-							}
-							v.projectJobDiagnostics(j, true, true)
+							j = v.projectStatusJob(j, v.calls[j.ID], queuePlacement{hold: wait}, true)
 							j.DeadlineGuidance = v.deadlineGuidance(j)
 							out = j
 						}

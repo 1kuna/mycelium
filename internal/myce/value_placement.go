@@ -136,14 +136,6 @@ func (q *Queue) hostValues() map[string]*hostValue {
 	return hosts
 }
 
-// Ordinary hosts precede last-resort hosts. Within each group, equal known
-// values leave measured completion/affinity to the existing planner.
-// Unknown inventory is never treated as an empty (cheap) vector.
-func compareHostValue(values map[string]*hostValue, a, b *Machine) (int, bool) {
-	av, bv := plannerHostValue(values[hostID(a)]), plannerHostValue(values[hostID(b)])
-	return planner.CompareHostValue(av, bv), av.LastResort != bv.LastResort || av.Known || bv.Known
-}
-
 func plannerHostValue(value *hostValue) planner.HostValue {
 	if value == nil {
 		return planner.HostValue{}
@@ -161,9 +153,6 @@ type placementScan struct {
 	sets             map[string]*candidateSet
 	groupFences      map[*Machine]*Job
 	live             map[string]bool
-	rankingBuilds    int
-	livenessBuilds   int
-	candidateBuilds  int
 
 	memory          *memoryPlanningCache
 	hostBackfill    map[string]*hostBackfillDemand
@@ -196,7 +185,6 @@ func (q *Queue) planningMachines(scans ...*placementScan) []*Machine {
 func (q *Queue) placementValues(scan *placementScan) map[string]*hostValue {
 	if scan.values == nil {
 		scan.values = q.hostValues()
-		scan.rankingBuilds++
 	}
 	return scan.values
 }
@@ -207,7 +195,6 @@ func (q *Queue) placementLiveness(scan *placementScan) map[string]bool {
 	if scan.live != nil {
 		return scan.live
 	}
-	scan.livenessBuilds++
 	timeouts := map[string]time.Duration{}
 	add := func(id, priority string) {
 		d := q.lossTimeouts[min(2, legacyRank(priority))]

@@ -408,10 +408,10 @@ func JobWork(j *Job) string {
 
 // Called on a detached status copy. The scheduler's reason
 // is authoritative; status only words it for readers.
-func (q *Queue) statusWaitingReason(j *Job) string {
-	j.Hold = j.wait
+func (q *Queue) statusWaitingReason(j *Job, wait *Hold) string {
+	j.Hold = wait
 	if j.Hold == nil {
-		j.Hold = q.jobHold(j, false)
+		j.Hold = q.jobHold(j)
 	}
 	if j.Hold != nil {
 		if budget := q.startStatusBudget(j); budget != "" {
@@ -471,7 +471,7 @@ func statusWorkType(j *Job) string {
 	return "kind of work"
 }
 
-func (q *Queue) projectJob(stored *Job, order int, reason string, forStatus bool) *Job {
+func (q *Queue) projectJob(stored *Job, placement queuePlacement, forStatus bool) *Job {
 	value := *stored
 	if !forStatus {
 		value = cloneJob(stored)
@@ -482,16 +482,21 @@ func (q *Queue) projectJob(stored *Job, order int, reason string, forStatus bool
 	}
 	j := &value
 	if j.State == "queued" {
-		j.Reason = reason
+		j.Reason = ""
+		if !forStatus {
+			j.Reason = holdReason(placement.hold)
+		}
 		if j.RequeuedByOperator {
 			j.Reason = "requeued: disabled by operator; " + j.Reason
 		}
 	}
-	if budget := q.startStatusBudget(j); budget != "" {
-		j.Reason = q.startWaitingReason(j) + "; " + budget
+	if !forStatus || j.State != "queued" {
+		if budget := q.startStatusBudget(j); budget != "" {
+			j.Reason = q.startWaitingReason(j) + "; " + budget
+		}
 	}
 	projectReleasedJobReason(j)
-	j.QueueOrder = order
+	j.QueueOrder = placement.order
 	q.projectStatusLifecycle(j)
 	if terminal(j.State) && j.LastStopOutcome == "release pending" {
 		j.Reason += "; release pending"
@@ -528,39 +533,40 @@ func (q *Queue) projectCompactJob(stored *Job) *Job {
 
 // projectStatusJob projects a selected detail or history row. The captured
 // context owns the facts, and projection leaves the stored row intact.
-func (q *Queue) projectStatusJob(stored *Job, call *ModelCall, order int, reason string, wait *Hold, receipt bool) *Job {
+func (q *Queue) projectStatusJob(stored *Job, call *ModelCall, placement queuePlacement, receipt bool) *Job {
 	var j *Job
 	if call != nil {
-		j = q.projectCall(call, order, wait)
+		j = q.projectCall(call)
+		if j.State == "queued" && placement.hold == nil {
+			placement.hold = q.callWait(call)
+		}
 	} else {
-		j = q.projectJob(stored, order, reason, true)
-		j.wait = wait
+		j = q.projectJob(stored, placement, true)
 	}
 	if receipt && j.Resources == nil {
 		j.Resources = jobResources(j)
 	}
-	q.projectJobDiagnostics(j, true, receipt)
+	q.projectJobDiagnostics(j, placement.hold, true, receipt)
 	return j
 }
 
-func (q *Queue) projectJobDiagnostics(j *Job, forStatus, jobReply bool) {
+func (q *Queue) projectJobDiagnostics(j *Job, wait *Hold, forStatus, jobReply bool) {
 	projectCommandStarted(j)
 	j.YieldPlan = q.yieldProjection(j)
-	if j.State == "queued" && j.wait != nil && j.wait.code != "" {
-		j.DiagnosticCode = j.wait.code
-	}
-	if j.State != "queued" && j.ExecutionCause != nil && j.ExecutionCause.Class == cpuIsolationUnavailable {
+	if j.State == "queued" {
+		if forStatus {
+			j.Reason = q.statusWaitingReason(j, wait)
+			wait = j.Hold
+		}
+		if wait != nil && wait.code != "" {
+			j.DiagnosticCode = wait.code
+		}
+	} else if j.ExecutionCause != nil && j.ExecutionCause.Class == cpuIsolationUnavailable {
 		j.DiagnosticCode = cpuIsolationUnavailable
 	}
 	if forStatus {
 		q.statusEligibility(j)
 		q.projectVariantEligibility(j)
-		if j.State == "queued" {
-			j.Reason = q.statusWaitingReason(j)
-			if j.Hold != nil && j.Hold.code != "" {
-				j.DiagnosticCode = j.Hold.code
-			}
-		}
 		if j.State == "paused" {
 			j.Hold = pauseHold(j)
 		}

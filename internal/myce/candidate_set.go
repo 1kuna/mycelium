@@ -25,7 +25,6 @@ func (q *Queue) candidates(m *Machine, scans ...*placementScan) *candidateSet {
 	}
 	s := q.buildCandidates(m, scan)
 	scan.sets[key] = s
-	scan.candidateBuilds++
 	return s
 }
 

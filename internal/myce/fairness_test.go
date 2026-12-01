@@ -29,10 +29,10 @@ func BenchmarkQueueMutexProjection(b *testing.B) {
 			b.ResetTimer()
 			for range b.N {
 				q.mu.RLock()
-				order, _, _ := q.queueProjection()
+				rows := q.queueProjection()
 				q.mu.RUnlock()
-				if len(order) != count {
-					b.Fatalf("projected %d of %d jobs", len(order), count)
+				if len(rows) != count {
+					b.Fatalf("projected %d of %d jobs", len(rows), count)
 				}
 			}
 		})
@@ -117,10 +117,10 @@ func TestProjectionPlansTheAvailableSlotWithoutMutatingJobs(t *testing.T) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	q.s.Machines[m.ID] = &m
-	order, _, holds := q.queueProjection()
-	if order[a.ID] != 1 || order[b.ID] != 0 ||
-		holds[b.ID] == nil || holds[b.ID].Kind != "waiting_for_worker" ||
+	rows := q.queueProjection()
+	if rows[a.ID].order != 1 || rows[b.ID].order != 0 ||
+		rows[b.ID].hold == nil || rows[b.ID].hold.Kind != "waiting_for_worker" ||
 		q.s.Jobs[a.ID].State != "queued" || q.s.Jobs[b.ID].State != "queued" {
-		t.Fatal(order, holds)
+		t.Fatal(rows)
 	}
 }

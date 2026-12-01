@@ -428,19 +428,19 @@ func (q *Queue) plannerMachines() []*Machine {
 	return machines
 }
 
-func (q *Queue) waitReason(j *Job, scans ...*placementScan) string {
-	h := q.waitHold(j, scans...)
+func (q *Queue) waitReason(j *Job) string {
+	h := q.waitHold(j)
 	if h.Detail != "" {
 		return h.Detail
 	}
 	return h.Reason
 }
 
-func (q *Queue) waitHold(j *Job, _ ...*placementScan) *Hold {
+func (q *Queue) waitHold(j *Job) *Hold {
 	if c := q.calls[j.ID]; c != nil {
 		return q.callWait(c)
 	}
-	if h := q.jobHold(j, false); h != nil {
+	if h := q.jobHold(j); h != nil {
 		return h
 	}
 	return plannerHold(planner.Reason{Kind: planner.StartingSoon})

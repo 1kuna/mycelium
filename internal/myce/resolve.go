@@ -202,7 +202,7 @@ func (q *Queue) ResolveContext(ctx context.Context, req ResolveRequest) (Resolve
 	}
 	r.Hold = dependencyHold
 	if r.Hold == nil {
-		r.Hold = view.jobHold(j, true)
+		r.Hold = view.jobHold(j)
 	}
 	if r.Hold != nil && r.Hold.code == "native_qualification" {
 		r.Hold.Kind = r.Hold.code

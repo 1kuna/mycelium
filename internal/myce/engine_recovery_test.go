@@ -31,6 +31,9 @@ func recoveryReport(t *testing.T, q *Queue, m Machine, s *ModelSlot, state strin
 func TestEngineRecoveryCrashLoopClockAndFreshAttempt(t *testing.T) {
 	q, clock, m := modelFixture(t)
 	q.models.Wait = time.Hour
+	server := httptest.NewServer(API{Queue: q, Token: "test"}.Handler())
+	defer server.Close()
+	client := Client{URL: server.URL, Token: "test"}
 	pending := addModelCall(t, q, "experiment")
 	s := q.s.ModelSlots[slotKey(m.ID, "test")]
 	recoveryReport(t, q, m, s, "ready")
@@ -61,13 +64,37 @@ func TestEngineRecoveryCrashLoopClockAndFreshAttempt(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		var status *Job
 		for _, job := range snap.Jobs {
-			if job.ID == pending.ID && !strings.Contains(job.Reason, "engine restarting on "+m.ID+", retry at ") {
-				t.Fatalf("missing restart reason: %s", job.Reason)
+			if job.ID == pending.ID {
+				status = job
+				break
 			}
-			if job.ID == pending.ID && (job.wait == nil || job.wait.code != "model_engine") {
-				t.Fatalf("call wait is not the planner's engine recovery reason: %+v", job.wait)
-			}
+		}
+		if status == nil {
+			t.Fatal("pending model call missing from status")
+		}
+		want := "engine restarting on " + m.ID + ", retry at " + s.RetryAt.UTC().Format(time.RFC3339Nano)
+		if status.DiagnosticCode != "model_engine" || !strings.Contains(status.Reason, want) {
+			t.Fatalf("missing engine recovery reason: %s (%s)", status.Reason, status.DiagnosticCode)
+		}
+		var receipt Job
+		if err := client.Call(t.Context(), http.MethodGet, "/api/jobs/"+pending.ID, nil, &receipt); err != nil {
+			t.Fatal(err)
+		}
+		if receipt.State != "queued" || receipt.DiagnosticCode != status.DiagnosticCode || receipt.Reason != status.Reason {
+			t.Fatalf("queued receipt: state %q, reason %q (%q), want %q (%q)", receipt.State, receipt.Reason, receipt.DiagnosticCode, status.Reason, status.DiagnosticCode)
+		}
+		var history Snapshot
+		if err := client.Call(t.Context(), http.MethodGet, "/api/status?detail=full", nil, &history); err != nil {
+			t.Fatal(err)
+		}
+		row, err := FindJob(history.Jobs, pending.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if row.DiagnosticCode != receipt.DiagnosticCode || row.Reason != receipt.Reason {
+			t.Fatalf("streamed status: reason %q (%q), want %q (%q)", row.Reason, row.DiagnosticCode, receipt.Reason, receipt.DiagnosticCode)
 		}
 		clock.Advance(delay - time.Nanosecond)
 		recoveryReport(t, q, m, s, "failed")
