@@ -12,6 +12,7 @@ type Snapshot struct {
 	Engines     []EngineRoute // Feasible routes for the model call whose turn it is.
 	Demands     []Job         // Demands competing for the next model, preparation or release turn.
 	CardRelease *CardRelease
+	HostRelease *HostRelease
 }
 
 // Memory quantities are bytes. A unified device uses the host's RAM pool.
@@ -196,10 +197,12 @@ type ReleaseCandidate struct {
 	MemoryGB            float64
 	Tier                Tier
 	Stopping, Resumable bool
+	ActiveCalls         bool
 }
 
 type Move struct {
 	Job, From, ForJob string
+	Slot              string
 	Attempt           AttemptKey
 	Destination       *Start // Nil releases the attempt back to the queue.
 }
@@ -215,9 +218,10 @@ type Reason struct {
 }
 
 type Plan struct {
-	Starts  []Start
-	Moves   []Move
-	Waiting map[string]Reason // Exactly one entry per waiting job without a start.
-	Engine  string            // Engine route selected for this call, if any.
-	Turn    string            // Demand selected for this model or preparation turn.
+	HostRelease *HostReleasePlan
+	Starts      []Start
+	Moves       []Move
+	Waiting     map[string]Reason // Exactly one entry per waiting job without a start.
+	Engine      string            // Engine route selected for this call, if any.
+	Turn        string            // Demand selected for this model or preparation turn.
 }

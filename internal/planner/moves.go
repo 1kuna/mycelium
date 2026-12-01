@@ -164,37 +164,37 @@ func cardReleases(c CardRelease) []Move {
 	}
 	victims := slices.Clone(c.Candidates)
 	slices.SortFunc(victims, func(a, b ReleaseCandidate) int {
-		return cmp.Or(prefer(a.Stopping, b.Stopping), prefer(a.Resumable, b.Resumable),
+		if a.Slot != "" && b.Slot != "" {
+			return cmp.Or(prefer(!a.ActiveCalls, !b.ActiveCalls), cmp.Compare(b.MemoryGB, a.MemoryGB),
+				cmp.Compare(a.Slot, b.Slot))
+		}
+		return cmp.Or(prefer(a.Slot == "", b.Slot == ""), prefer(a.Stopping, b.Stopping), prefer(a.Resumable, b.Resumable),
 			cmp.Compare(a.Tier, b.Tier), cmp.Compare(a.MemoryGB, b.MemoryGB), cmp.Compare(a.Job, b.Job))
 	})
-	largest := func(skip, count int) float64 {
-		if count == 0 {
-			return 0
-		}
-		shares := make([]float64, 0, len(victims))
-		for i, victim := range victims {
-			if i != skip {
-				shares = append(shares, victim.MemoryGB)
-			}
-		}
-		slices.Sort(shares)
-		total := 0.0
-		for i := len(shares) - 1; i >= max(0, len(shares)-count); i-- {
-			total += shares[i]
-		}
-		return total
-	}
 	var moves []Move
 	for c.FreeGB < c.RequiredGB && len(victims) > 0 {
-		count := 1
-		for count < len(victims) && c.FreeGB+largest(-1, count) < c.RequiredGB {
-			count++
+		shares := make([]float64, len(victims))
+		for i, v := range victims {
+			shares[i] = v.MemoryGB
 		}
-		pick := 0
-		for i, victim := range victims {
-			if c.FreeGB+victim.MemoryGB+largest(i, count-1) >= c.RequiredGB {
-				pick = i
+		slices.Sort(shares)
+		largest, total, last := 0.0, 0.0, 0.0
+		for i := len(shares) - 1; i >= 0; i-- {
+			last = shares[i]
+			largest, total = total, total+last
+			if c.FreeGB+total >= c.RequiredGB {
 				break
+			}
+		}
+		// The minimum count is the number of largest shares needed. A preferred
+		// victim can take the last of those places if its share is sufficient.
+		pick := 0
+		if c.FreeGB+total >= c.RequiredGB {
+			for i, victim := range victims {
+				if victim.MemoryGB >= last || c.FreeGB+victim.MemoryGB+largest >= c.RequiredGB {
+					pick = i
+					break
+				}
 			}
 		}
 		moves = append(moves, victims[pick].Move)
