@@ -78,12 +78,16 @@ type HostMaintenanceStatus struct {
 	MemoryDebtGB    float64              `json:"memory_debt_gb"`
 	// ProductionBlocker names open production work a planned drain of this
 	// enabled host would strand; drain is refused while it is set.
-	ProductionBlocker string `json:"production_blocker,omitempty"`
+	ProductionBlocker string   `json:"production_blocker,omitempty"`
+	Findings          []string `json:"findings,omitempty"`
 	// Healthy retains the legacy all-workers/all-devices health contract.
 	Healthy   bool   `json:"healthy"`
 	State     string `json:"state"`
 	Quiescent bool   `json:"quiescent"`
 }
+
+// Use the capability list to carry this advisory through older queues.
+const containerSocketIsolationUnavailable = "native_isolation_container_sockets_unavailable"
 
 func (q *Queue) maintenanceKnown(host string) bool {
 	_, ok := q.s.HostMaintenance[host]
@@ -319,6 +323,11 @@ func (q *Queue) hostMaintenanceStatus(host string) HostMaintenanceStatus {
 		}
 	}
 	sort.Slice(out.Workers, func(i, j int) bool { return out.Workers[i].Machine.ID < out.Workers[j].Machine.ID })
+	for _, worker := range out.Workers {
+		if worker.Fresh && slices.Contains(worker.Machine.Capabilities, containerSocketIsolationUnavailable) {
+			out.Findings = append(out.Findings, "worker "+worker.Machine.ID+": container runtime reachable from jobs; namespace isolation unavailable. Grant the bubblewrap launcher user namespace access through AppArmor, or remove the worker account's access to the runtime socket.")
+		}
+	}
 	sort.Slice(out.PendingReleases, func(i, j int) bool { return releaseKey(out.PendingReleases[i]) < releaseKey(out.PendingReleases[j]) })
 	operational = operational && len(out.Workers) > 0 && out.Policy.MemoryBudget != nil
 	out.Healthy = out.Healthy && operational
