@@ -42,10 +42,13 @@ jobs; pass any access a job needs as a declared input.
   `~/.gitconfig` rewritten by rename) aren't readable by that job.
 
 Linux workers refuse direct container-runtime commands, including simple
-inline shell invocations, with `job_container_escape`. When a plain job would otherwise have access to a
-standard local container daemon socket, the worker also withholds new Unix
-stream sockets from the job and its descendants, including connections made
-from scripts or SDKs. Use native commands and the job's native sidecars.
+inline shell invocations, with `job_container_escape`. Plain jobs can use
+Unix sockets in their workspace. When the worker can access a standard local
+container-runtime socket, it hides that endpoint in the job's mount namespace.
+This requires bubblewrap with user, PID and mount namespace permissions. If
+setup fails, the job does not start. On a host that restricts unprivileged
+user namespaces, an administrator can [allow them for the launcher](#optional-administrator-action-per-host-apparmor-user-namespaces)
+or remove the worker account's access to the runtime socket.
 
 ### Platform details
 
@@ -85,8 +88,9 @@ and input preparation happen outside the payload and keep network access.
 ## Optional administrator action: per-host AppArmor user namespaces
 
 On a host with `kernel.apparmor_restrict_unprivileged_userns=1`, an
-administrator may allow user namespaces for the installed `myce` binary only,
-keeping the global restriction. This is a privileged, per-host change that
+administrator may allow user namespaces for the launcher binary, keeping the
+global restriction. Apply the profile to `bwrap` for mount namespaces created
+by bubblewrap. This is a privileged, per-host change that
 needs its own authorization; never disable the global sysctl.
 
 ```text

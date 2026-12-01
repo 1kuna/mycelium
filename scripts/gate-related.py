@@ -30,6 +30,11 @@ SUPPLEMENTAL_CONSUMERS['internal/myce/memory_learning.go'] = ('storage_envelope_
 
 SUPPLEMENTAL_CONSUMERS['internal/myce/checkpoint_store_read.go'] = ('checkpoint_files_test.go',)
 
+# Native container refusal and socket isolation cover these platform helpers.
+for _source in ('container_command', 'container_socket_linux', 'native_credentials_linux',
+                'native_exec_linux', 'native_isolation_linux', 'native_isolation_refusal'):
+    SUPPLEMENTAL_CONSUMERS[f'internal/myce/{_source}.go'] = ('container_refusal_linux_test.go',)
+
 # Compatibility guidance is exercised through the existing shared hold fixtures.
 SUPPLEMENTAL_CONSUMERS['internal/myce/compatibility_hold.go'] = ('resolve_compatibility_test.go',)
 SUPPLEMENTAL_CONSUMERS['internal/myce/host_obligations.go'] = ('host_backfill_test.go',)

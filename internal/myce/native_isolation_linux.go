@@ -30,8 +30,6 @@ type nativeLinuxPolicy struct {
 	// allowed paths inside it (#1309).
 	Plain bool
 	Deny  []string
-	// A host runtime socket would place the payload's work outside its cgroup.
-	GuardContainerSockets bool
 }
 
 type nativeLinuxSupport struct{ mode, reason, bwrap, nsenter string }
