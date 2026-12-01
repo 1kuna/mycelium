@@ -103,6 +103,18 @@ func (u Uploads) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		defer lock.Unlock()
+		// Cancellation alone cannot wake an HTTP read already in progress.
+		// Release the digest only after that read and the prefix sync finish.
+		interrupted := make(chan struct{})
+		stop := context.AfterFunc(ctx, func() {
+			defer close(interrupted)
+			_ = http.NewResponseController(w).SetReadDeadline(time.Now())
+		})
+		defer func() {
+			if !stop() {
+				<-interrupted
+			}
+		}()
 	}
 	root, err := os.OpenRoot(u.Store.Dir)
 	if err != nil {
