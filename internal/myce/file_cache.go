@@ -4,11 +4,14 @@ import (
 	"context"
 	"errors"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 
 	"mycelium/internal/filestore"
 )
@@ -49,22 +52,34 @@ func (c *FileCache) copyTo(ctx context.Context, ref FileRef, dest string) (stage
 	finish(nil)
 	finish = stagingMeasure(ctx, stageCacheLock)
 	c.mu.Lock()
-	finish(nil)
-	finish = stagingMeasure(ctx, stageCacheLookup)
-	defer c.mu.Unlock()
+	initErr := PrepareStateRoots(c.Root)
+	c.mu.Unlock()
+	finish(initErr)
+	if initErr != nil {
+		return initErr
+	}
 	if !c.automatic && c.Limit <= 0 {
 		return errors.New("file exceeds local cache limit")
 	}
-	if err := PrepareStateRoots(c.Root); err != nil {
-		return err
-	}
-	finish(nil)
-	finish = stagingMeasure(ctx, stageCollectionLock)
-	lock, err := c.collectionLock(ctx)
+	locks, key, err := c.collectionLockStorage()
 	if err != nil {
 		return err
 	}
-	defer unlockEnvironment(lock)
+	finish = stagingMeasure(ctx, stageCollectionLock)
+	// Old custodians and collection use this exclusive lock. Use shared mode
+	// so a new custodian cannot race their eviction, while new custodians can
+	// stage unrelated entries together.
+	collection, err := locks.lock(ctx, key, syscall.LOCK_SH)
+	if err != nil {
+		return err
+	}
+	defer unlockEnvironment(collection)
+	entryKey := key + "-" + ref.SHA256
+	entry, err := locks.lock(ctx, entryKey, syscall.LOCK_EX)
+	if err != nil {
+		return err
+	}
+	defer unlockEnvironment(entry)
 	finish(nil)
 	finish = stagingMeasure(ctx, stageCacheLookup)
 	root, err := filepath.EvalSymlinks(c.Root)
@@ -101,97 +116,42 @@ func (c *FileCache) copyTo(ctx context.Context, ref FileRef, dest string) (stage
 		return err
 	}
 	finish = stagingMeasure(ctx, stageCacheEviction)
-	if _, err = os.Lstat(p); err == nil {
-		if err = os.Remove(p); err != nil {
-			return err
-		}
-	}
-	partial := p + ".partial"
-	type victim struct {
-		name string
-		size int64
-		used int64
-	}
-	var victims []victim
-	operation = "cache_scan"
-	entries, err := os.ReadDir(root)
-	if err != nil {
-		return err
-	}
-	used := int64(0)
-	prefix := int64(0)
-	for _, entry := range entries {
-		if entry.Name() == FormatMarker || (entry.Name() == "shared-inputs" || entry.Name() == "model-snapshots") && entry.IsDir() {
-			continue
-		}
-		info, e := entry.Info()
-		if e != nil {
-			return e
-		}
-		if !info.Mode().IsRegular() {
-			return errors.New("invalid cache entry")
-		}
-		used += info.Size()
-		if entry.Name() == ref.SHA256+".partial" {
-			prefix = info.Size()
-			continue
-		}
-		victims = append(victims, victim{entry.Name(), info.Size(), info.ModTime().UnixNano()})
-	}
-	if prefix > ref.SizeBytes {
-		return errors.New("file partial exceeds declared size")
-	}
-	explicit := c.Limit
-	if c.automatic {
-		explicit = 0
-	}
-	limit, free, err := inputCacheBudget(root, used, explicit, c.diskProbe, c.budget.foreignHeadroom(root))
-	if err != nil {
-		return err
-	}
-	need := ref.SizeBytes - prefix
-	sort.Slice(victims, func(i, j int) bool {
-		if victims[i].used == victims[j].used {
-			return victims[i].name < victims[j].name
-		}
-		return victims[i].used < victims[j].used
-	})
-	for _, v := range victims {
-		if used+need <= limit && free >= need {
-			break
-		}
-		hash := strings.TrimSuffix(v.name, ".partial")
-		if (FileRef{SHA256: hash}).validate() != nil {
-			return errors.New("unknown file in cache; refusing eviction")
-		}
-		// These are disposable cache copies, never checkpoint/result custody.
-		// Each attempt owns a private materialization. Queue expiry or a
-		// transient HEAD failure for an unrelated victim must not block new
-		// inputs. The requested blob was verified above before any eviction.
-		operation = "cache_evict"
-		if err = os.Remove(filepath.Join(root, v.name)); err != nil {
-			return err
-		}
-		stagingCount(ctx, "evicted")
-		used -= v.size
-		limit, free, err = inputCacheBudget(root, used, explicit, c.diskProbe, c.budget.foreignHeadroom(root))
-		if err != nil {
-			return err
-		}
-	}
 	operation = "cache_admission"
-	if used+need > limit || free < need {
-		return &stagingCapacityError{required: need, available: max(0, min(limit-used, free)), limit: limit, capacity: "file_cache"}
+	reservation := filepath.Join(locks.Root, "locks", entryKey+".reservation")
+	admission, err := locks.lock(ctx, key+".admission", syscall.LOCK_EX)
+	if err != nil {
+		return err
+	}
+	err = c.admitFile(ctx, locks, key, root, ref, reservation)
+	unlockEnvironment(admission)
+	if err != nil {
+		return err
 	}
 	finish(nil)
 	finish = func(error) {}
 	operation = "cache_download"
-	if err = c.Client.recoverInputTransfer(ctx, ref, operation, func(one Client) error { return one.DownloadFile(ctx, ref, partial) }); err != nil {
-		return err
+	downloadErr := c.Client.recoverInputTransfer(ctx, ref, operation, func(one Client) error {
+		return one.DownloadFile(ctx, ref, p+".partial")
+	})
+	if downloadErr == nil {
+		finish = stagingMeasure(ctx, stageCachePublish)
 	}
-	finish = stagingMeasure(ctx, stageCachePublish)
-	operation = "cache_publish"
-	if err = os.Rename(partial, p); err != nil {
+	// Serialize publication and the end of the reservation with scans. A
+	// failed transfer keeps its partial for the next attempt to resume.
+	admission, err = locks.lock(context.WithoutCancel(ctx), key+".admission", syscall.LOCK_EX)
+	if err != nil {
+		return errors.Join(downloadErr, err)
+	}
+	if downloadErr == nil {
+		operation = "cache_publish"
+		err = ctx.Err()
+		if err == nil {
+			err = os.Rename(p+".partial", p)
+		}
+	}
+	removeErr := os.Remove(reservation)
+	unlockEnvironment(admission)
+	if err = errors.Join(downloadErr, err, removeErr); err != nil {
 		return err
 	}
 	if err = syncWorkerDir(root); err != nil {
@@ -209,6 +169,147 @@ func (c *FileCache) copyTo(ctx context.Context, ref FileRef, dest string) (stage
 		err = filestore.ErrIntegrity
 	}
 	return err
+}
+
+// admitFile scans and evicts with the metadata lock held. It never waits for
+// another entry owner. The reservation declares full logical size and protects
+// the unreceived suffix across custodians with separate disk ledgers.
+func (c *FileCache) admitFile(ctx context.Context, locks *EnvironmentCache, key, root string, ref FileRef, reservation string) error {
+	p := filepath.Join(root, ref.SHA256)
+	if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	type victim struct {
+		name string
+		size int64
+		used int64
+		hash string
+	}
+	var victims []victim
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return err
+	}
+	used := int64(0)
+	prefix := int64(0)
+	reserved := int64(0)
+	reservedGrowth := int64(0)
+	for _, entry := range entries {
+		if entry.Name() == FormatMarker || (entry.Name() == "shared-inputs" || entry.Name() == "model-snapshots") && entry.IsDir() {
+			continue
+		}
+		info, e := entry.Info()
+		if e != nil {
+			return e
+		}
+		if !info.Mode().IsRegular() {
+			return errors.New("invalid cache entry")
+		}
+		used += info.Size()
+		if entry.Name() == ref.SHA256+".partial" {
+			prefix = info.Size()
+			continue
+		}
+		hash := strings.TrimSuffix(entry.Name(), ".partial")
+		victims = append(victims, victim{entry.Name(), info.Size(), info.ModTime().UnixNano(), hash})
+		if hash == entry.Name() || (FileRef{SHA256: hash}).validate() != nil {
+			continue
+		}
+		reservationKey := key + "-" + hash
+		reservationPath := filepath.Join(locks.Root, "locks", reservationKey+".reservation")
+		data, err := os.ReadFile(reservationPath)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		owner, err := locks.tryLock(reservationKey)
+		if err != nil {
+			return err
+		}
+		if owner != nil {
+			// A process may have exited without cleaning up its reservation.
+			_ = os.Remove(reservationPath)
+			current, err := entry.Info()
+			unlockEnvironment(owner)
+			if err != nil {
+				return err
+			}
+			used += current.Size() - info.Size()
+			victims[len(victims)-1].size = current.Size()
+			continue
+		}
+		size, err := strconv.ParseInt(string(data), 10, 64)
+		if err != nil || size < 0 || math.MaxInt64-reserved < size {
+			return errors.New("invalid file cache reservation")
+		}
+		// Count the full reservation against free space. A resumed transfer
+		// may truncate the prefix if the server returns a full response.
+		reserved += size
+		reservedGrowth += max(0, size-info.Size())
+	}
+	if prefix > ref.SizeBytes {
+		return errors.New("file partial exceeds declared size")
+	}
+	explicit := c.Limit
+	if c.automatic {
+		explicit = 0
+	}
+	limit, free, err := inputCacheBudget(root, used, explicit, c.diskProbe, c.budget.foreignHeadroom(root))
+	if err != nil {
+		return err
+	}
+	need := ref.SizeBytes - prefix
+	fits := func() bool { return need <= limit-used-reservedGrowth && need <= free-reserved }
+	sort.Slice(victims, func(i, j int) bool {
+		if victims[i].used == victims[j].used {
+			return victims[i].name < victims[j].name
+		}
+		return victims[i].used < victims[j].used
+	})
+	for _, v := range victims {
+		if fits() {
+			break
+		}
+		if (FileRef{SHA256: v.hash}).validate() != nil {
+			return errors.New("unknown file in cache; refusing eviction")
+		}
+		// These are disposable cache copies, never checkpoint/result custody.
+		// Each attempt owns a private materialization. Queue expiry or a
+		// transient HEAD failure for an unrelated victim must not block new
+		// inputs. The requested blob was verified above before any eviction.
+		owner, err := locks.tryLock(key + "-" + v.hash)
+		if err != nil {
+			return err
+		}
+		if owner == nil {
+			continue
+		}
+		removeErr := os.Remove(filepath.Join(root, v.name))
+		unlockEnvironment(owner)
+		if removeErr != nil {
+			return removeErr
+		}
+		stagingCount(ctx, "evicted")
+		used -= v.size
+		limit, free, err = inputCacheBudget(root, used, explicit, c.diskProbe, c.budget.foreignHeadroom(root))
+		if err != nil {
+			return err
+		}
+	}
+	if !fits() {
+		return &stagingCapacityError{required: need, available: max(0, min(limit-used-reservedGrowth, free-reserved)), limit: limit, capacity: "file_cache"}
+	}
+	// Make the partial visible to the next scan before dropping admission.
+	partial, err := os.OpenFile(p+".partial", os.O_CREATE|os.O_RDONLY|syscall.O_NOFOLLOW, 0600)
+	if err != nil {
+		return err
+	}
+	if err = partial.Close(); err != nil {
+		return err
+	}
+	return os.WriteFile(reservation, []byte(strconv.FormatInt(ref.SizeBytes, 10)), 0600)
 }
 
 func validateJobFiles(s Spec) error {
