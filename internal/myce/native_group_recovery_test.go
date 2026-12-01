@@ -295,18 +295,16 @@ func TestNativeGroupProductionOutcomes(t *testing.T) {
 				s.Run.Sidecars[0].Readiness.Timeout = "150ms"
 				s.Run.Sidecars[0].Env["NATIVE_TEST_UNREADY"] = "1"
 			}
+			if mode == "self-exit" {
+				s.Run.Sidecars[0].Env["NATIVE_TEST_SELF_TERM"] = "1"
+			}
 			r := nativeStart(t, s, "fake")
 			if mode != "timeout" {
 				nativeFile(t, r.dir, "main-ready")
 				if mode == "infrastructure" {
 					r.p.stop(r.w.Clock.Now(), time.Second, false)
 				} else {
-					data, _ := os.ReadFile(filepath.Join(r.dir, "side.json"))
-					var v struct{ PID int }
-					_ = json.Unmarshal(data, &v)
-					if err := syscall.Kill(v.PID, syscall.SIGTERM); err != nil {
-						t.Fatal(err)
-					}
+					nativeTouch(t, r.dir, "self-term")
 				}
 			}
 			result := nativeFinish(t, r)

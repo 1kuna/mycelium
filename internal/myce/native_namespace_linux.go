@@ -506,7 +506,9 @@ func (n *nativeNamespace) probe(ctx context.Context, port string, group int, pat
 		args = append(args, path)
 	}
 	cmd.Args = args
-	cmd.Env = environmentList(jobBaseEnvironment())
+	// The trusted probe is joined before we accept its result. Race builds
+	// must not spend the entire probe budget in the race runtime's exit delay.
+	cmd.Env = append(environmentList(jobBaseEnvironment()), "GORACE=atexit_sleep_ms=0")
 	out, err := cmd.Output()
 	if anchorErr := n.checkAnchor(); anchorErr != nil {
 		return true, false, anchorErr
