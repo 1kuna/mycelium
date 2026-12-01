@@ -36,118 +36,79 @@ const attemptOutputUploadPurpose = "attempt-output"
 const jobInputUploadPurpose = "job-input"
 const fileImportUploadPurpose = "import"
 
-// Persist eligibility before creating internal bytes, so rejected submissions
-// and crashes before the reference commit still have a cleanup owner. Existing
-// unmarked imports are never enrolled merely because a recipe reuses them.
-func (q *Queue) recordBundleUpload(hash string, created bool, requestContexts ...context.Context) error {
-	requestCtx := requestContext(requestContexts)
-	if !created {
-		return nil
+func uploadKind(purpose string) jobfiles.UploadKind {
+	switch purpose {
+	case jobInputUploadPurpose:
+		return jobfiles.InputUpload
+	case attemptOutputUploadPurpose:
+		return jobfiles.OutputUpload
+	default:
+		return jobfiles.ImportUpload
 	}
-	if err := lockUploadContext(requestCtx, q.mu.RLock, q.mu.RUnlock); err != nil {
-		return err
-	}
-	unlockRequest := q.mu.RUnlock
-	_, marked := q.s.BundleUploads[hash]
-	unlockRequest()
-	if marked {
-		return nil
-	}
-	return q.updateUploadRequest(requestCtx, func() error { q.markBundleUpload(hash); return nil }, nil)
+}
+
+func (q *Queue) recordBundleUpload(hash string, created bool, contexts ...context.Context) error {
+	return q.changeUploadMarks(requestContext(contexts), hash, func(m jobfiles.UploadMarks) jobfiles.UploadMarks {
+		return m.Record(jobfiles.BundleUpload, created, q.clock.Now())
+	})
 }
 
 func (q *Queue) markBundleUpload(hash string) {
-	if q.s.BundleUploads == nil {
-		q.s.BundleUploads = map[string]time.Time{}
-	}
-	q.s.BundleUploads[hash] = q.clock.Now()
+	setUploadMark(&q.s.BundleUploads, hash, jobfiles.UploadMark{At: q.clock.Now(), Owned: true})
 }
 
-// Callers hold the file lifecycle fence. Creation records new job-input
-// identities and interrupted-upload recovery restores verified legacy markers.
-// Reusing an unmarked import never enrolls it for published-blob collection.
-func (q *Queue) recordFileUpload(hash, purpose string, created bool, requestContexts ...context.Context) error {
-	requestCtx := requestContext(requestContexts)
-	if purpose == attemptOutputUploadPurpose {
-		return q.recordAttemptOutputUpload(hash, created, requestCtx)
-	}
-	unlockRequest, err := q.lockUploadRead(requestCtx)
-	if err != nil {
-		return err
-	}
-	_, output := q.s.AttemptOutputUploads[hash]
-	_, marked := q.s.JobInputUploads[hash]
-	_, bundle := q.s.BundleUploads[hash]
-	change := purpose != jobInputUploadPurpose && marked || purpose == jobInputUploadPurpose && created && !marked
-	change = change || purpose != jobInputUploadPurpose && (bundle || output)
-	unlockRequest()
-	if !change {
-		return nil
-	}
-	return q.updateUploadRequest(requestCtx, func() error {
-		if purpose != jobInputUploadPurpose {
-			delete(q.s.JobInputUploads, hash)
-			delete(q.s.AttemptOutputUploads, hash)
-			delete(q.s.BundleUploads, hash)
-		} else if _, marked := q.s.JobInputUploads[hash]; created && !marked {
-			if q.s.JobInputUploads == nil {
-				q.s.JobInputUploads = map[string]time.Time{}
-			}
-			q.s.JobInputUploads[hash] = time.Time{}
-		}
-		return nil
-	}, nil)
+func (q *Queue) recordFileUpload(hash, purpose string, created bool, contexts ...context.Context) error {
+	return q.changeUploadMarks(requestContext(contexts), hash, func(m jobfiles.UploadMarks) jobfiles.UploadMarks {
+		return m.Record(uploadKind(purpose), created, q.clock.Now())
+	})
 }
 
-// Check purpose and publication in one queue read. Unmarked worker blobs
-// have no bookkeeping to commit, and creating a job input already marked it.
 func (q *Queue) publishFileUpload(ctx context.Context, hash, purpose string) error {
-	unlockRequest, err := q.lockUploadRead(ctx)
+	return q.changeUploadMarks(ctx, hash, func(m jobfiles.UploadMarks) jobfiles.UploadMarks {
+		return m.Publish(uploadKind(purpose), q.clock.Now())
+	})
+}
+
+func (q *Queue) changeUploadMarks(ctx context.Context, hash string, transition func(jobfiles.UploadMarks) jobfiles.UploadMarks) error {
+	unlock, err := q.lockUploadRead(ctx)
 	if err != nil {
 		return err
 	}
-	published, marked := q.jobUploadMarker(hash)
-	_, input := q.s.JobInputUploads[hash]
-	_, output := q.s.AttemptOutputUploads[hash]
-	_, bundle := q.s.BundleUploads[hash]
-	keep := purpose == jobInputUploadPurpose || purpose == attemptOutputUploadPurpose
-	change := marked && !published.Equal(q.clock.Now())
-	if !keep {
-		change = marked || bundle
-	} else if purpose == attemptOutputUploadPurpose && input && !output {
-		change = true
-	}
-	unlockRequest()
-	if !change {
+	prior := q.uploadMarks(hash)
+	changed := transition(prior) != prior
+	unlock()
+	if !changed {
 		return nil
 	}
 	return q.updateUploadRequest(ctx, func() error {
-		if !keep {
-			delete(q.s.JobInputUploads, hash)
-			delete(q.s.AttemptOutputUploads, hash)
-			delete(q.s.BundleUploads, hash)
-			return nil
-		}
-		now := q.clock.Now()
-		if purpose == attemptOutputUploadPurpose {
-			_, input := q.s.JobInputUploads[hash]
-			_, output := q.s.AttemptOutputUploads[hash]
-			if input && !output {
-				if q.s.AttemptOutputUploads == nil {
-					q.s.AttemptOutputUploads = map[string]time.Time{}
-				}
-				q.s.AttemptOutputUploads[hash] = now
-				delete(q.s.JobInputUploads, hash)
-			}
-		}
-		if _, marked := q.s.JobInputUploads[hash]; marked {
-			q.s.JobInputUploads[hash] = now
-		}
-		if _, marked := q.s.AttemptOutputUploads[hash]; marked {
-			q.s.AttemptOutputUploads[hash] = now
-		}
+		next := transition(q.uploadMarks(hash))
+		setUploadMark(&q.s.JobInputUploads, hash, next.Input)
+		setUploadMark(&q.s.AttemptOutputUploads, hash, next.Output)
+		setUploadMark(&q.s.BundleUploads, hash, next.Bundle)
 		return nil
 	}, nil)
+}
+
+func (q *Queue) uploadMarks(hash string) jobfiles.UploadMarks {
+	at, input := q.s.JobInputUploads[hash]
+	outputAt, output := q.s.AttemptOutputUploads[hash]
+	bundleAt, bundle := q.s.BundleUploads[hash]
+	return jobfiles.UploadMarks{
+		Input:  jobfiles.UploadMark{At: at, Owned: input},
+		Output: jobfiles.UploadMark{At: outputAt, Owned: output},
+		Bundle: jobfiles.UploadMark{At: bundleAt, Owned: bundle},
+	}
+}
+
+func setUploadMark(owners *map[string]time.Time, hash string, mark jobfiles.UploadMark) {
+	if !mark.Owned {
+		delete(*owners, hash)
+		return
+	}
+	if *owners == nil {
+		*owners = map[string]time.Time{}
+	}
+	(*owners)[hash] = mark.At
 }
 
 // Called before the transaction commits a job/reference. Durable references

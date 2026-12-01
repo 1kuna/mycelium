@@ -97,14 +97,8 @@ func (w Worker) prepareCheckpointApp(ctx context.Context, j Job) (string, error)
 			return "", err
 		}
 		defer release()
-		for name, ref := range files {
-			path := filepath.Join(stage, name)
-			if err := copyJobFileContext(ctx, filepath.Join(root, prefix, name), path); err != nil {
-				return "", err
-			}
-			if err := verifyFile(ctx, path, ref); err != nil {
-				return "", err
-			}
+		if err := jobfiles.MaterializeFiles(ctx, filepath.Join(root, prefix), stage, jobFileManifest(files)); err != nil {
+			return "", err
 		}
 		if j.LegacyCheckpointLayout == "local_first" {
 			if err := writeCheckpointAck(stage, localFirstProtocol, FileCheckpoint{Generation: save.Generation, Files: files}); err != nil {

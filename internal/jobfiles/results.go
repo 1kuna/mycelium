@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"io/fs"
+	"iter"
 	"maps"
 	"math"
 	"os"
@@ -96,8 +97,12 @@ func ValidateOutputs(outputs map[string]string, files Manifest) error {
 	if _, err := ValidateManifest(files); err != nil {
 		return err
 	}
+	return MatchOutputNames(outputs, maps.Keys(files))
+}
+
+func MatchOutputNames(outputs map[string]string, names iter.Seq[string]) error {
 	covered := make(map[string]bool, len(outputs))
-	for name := range files {
+	for name := range names {
 		found := false
 		for declaration := range outputs {
 			if CoversOutput(declaration, name) {

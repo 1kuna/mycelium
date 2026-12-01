@@ -577,9 +577,6 @@ func startModels(w Worker, dir string) (*modelRuntime, error) {
 		return nil, e
 	}
 	rt.cache.ValidateInventory(w.ModelConfig.Models)
-	for _, model := range w.ModelConfig.Models {
-		rt.cache.knownModels.Store(cacheKey(model), model)
-	}
 	if w.diskBudget != nil {
 		w.diskBudget.add(diskBudgetRoot{name: "models", path: root, candidates: rt.cache.budgetCandidates, cacheFloor: true})
 	}

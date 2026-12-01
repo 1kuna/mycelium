@@ -36,37 +36,6 @@ func confinedPath(root, relative string) (string, error) {
 	}
 	return p, nil
 }
-func copyJobFileContext(ctx context.Context, src, dst string) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if err := os.MkdirAll(filepath.Dir(dst), 0700); err != nil {
-		return err
-	}
-	f, err := os.OpenFile(src, os.O_RDONLY|syscall.O_NONBLOCK, 0)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	info, err := f.Stat()
-	if err != nil {
-		return err
-	}
-	if !info.Mode().IsRegular() {
-		return errors.New("job input/output must be a regular file")
-	}
-	out, err := os.OpenFile(dst, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
-	if err != nil {
-		return err
-	}
-	copied, copyErr := io.Copy(out, contextReader{ctx, f})
-	if copyErr == nil && copied < info.Size() {
-		copyErr = &os.PathError{Op: "read", Path: src, Err: io.ErrUnexpectedEOF}
-		observeStorageContext(ctx, copyErr)
-	}
-	syncErr := out.Sync()
-	return errors.Join(copyErr, syncErr, out.Close())
-}
 func (w Worker) prepareExtensionFilesContext(ctx context.Context, j *Job, stateDir string) (stageErr error) {
 	ctx = w.storageIOContext(ctx)
 	defer func() { observeStorageContext(ctx, stageErr) }()

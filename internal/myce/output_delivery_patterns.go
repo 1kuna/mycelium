@@ -93,7 +93,7 @@ func outputDeclarationFor(outputs map[string]string, name string) (string, bool)
 }
 
 func validateOutputManifest(outputs map[string]string, refs FileManifest) error {
-	return jobfiles.ValidateOutputs(outputs, jobFileManifest(refs))
+	return jobfiles.MatchOutputNames(outputs, maps.Keys(refs))
 }
 
 func collectOutputFiles(workdir string, outputs map[string]string, inputs FileManifest) (map[string]string, error) {

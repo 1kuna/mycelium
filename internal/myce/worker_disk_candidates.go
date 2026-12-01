@@ -61,7 +61,7 @@ func (c *FileCache) cacheCandidates(ctx context.Context, timed bool) (diskBudget
 		out = append(out, diskBudgetCandidate{path: path, used: info.ModTime(), bytes: bytes, logicalBytes: info.Size(), evict: func(ctx context.Context, mode diskCacheEviction) (bool, error) {
 			// Queue reference checks can wait for I/O. Take no shared lock
 			// while checking them, then revalidate the local candidate.
-			if mode != pressureEviction && (c.budget != nil || mode != budgetEviction) {
+			if mode != pressureEviction && (!timed || c.budget != nil) {
 				referenced, err := c.Client.fileCacheReferenced(ctx, hash)
 				if err != nil {
 					return false, errors.Join(errFileCacheReferences, err)
@@ -435,31 +435,7 @@ func (c *ModelCache) budgetCandidates(ctx context.Context) (diskBudgetCandidateS
 				return false, errors.New("model references unavailable")
 			}
 			model := m.(Model)
-			var err error
-			if model.FileStore {
-				if c.FileClient == nil {
-					return false, errors.New("model source unavailable")
-				}
-				if len(model.Files) == 0 {
-					err = c.FileClient.HasFile(ctx, FileRef{model.SHA256, model.SizeBytes})
-				} else {
-					for _, file := range model.Files {
-						if err = c.FileClient.HasFile(ctx, FileRef{file.SHA256, file.SizeBytes}); err != nil {
-							break
-						}
-					}
-				}
-			} else {
-				source, e := c.source(model)
-				err = e
-				if err == nil && !independentCacheSource(source, path) {
-					return false, errors.New("source is the cache copy")
-				}
-				if err == nil {
-					err = verifyModelContext(ctx, source, model)
-				}
-			}
-			if err != nil {
+			if err := c.proveModelSource(ctx, model, path); err != nil {
 				return false, err
 			}
 			current, err := os.Lstat(path)

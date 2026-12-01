@@ -260,17 +260,7 @@ func installLegacyFiles(ctx context.Context, src, dst *os.Root, dir, prefix stri
 // CaptureLegacy copies exactly the named generation and confirms that its
 // old-format manifest still describes the source before offering the copy.
 func CaptureLegacy(ctx context.Context, source, stage, layout string, save Generation) error {
-	src, err := os.OpenRoot(source)
-	if err != nil {
-		return err
-	}
-	defer src.Close()
-	dst, err := os.OpenRoot(stage)
-	if err != nil {
-		return err
-	}
-	defer dst.Close()
-	if err := copyLegacyFiles(ctx, src, dst, ".", save.Files); err != nil {
+	if err := MaterializeFiles(ctx, source, stage, save.Files); err != nil {
 		return err
 	}
 	latest, err := ReadLegacy(ctx, source, layout, false)
@@ -281,6 +271,25 @@ func CaptureLegacy(ctx context.Context, source, stage, layout string, save Gener
 		return errors.New("checkpoint changed during capture; retry")
 	}
 	return nil
+}
+
+// MaterializeFiles fills an attempt-private directory using the verified
+// identities of named files beneath the supplied source.
+func MaterializeFiles(ctx context.Context, source, stage string, files Manifest) error {
+	if _, err := ValidateManifest(files); err != nil {
+		return err
+	}
+	src, err := os.OpenRoot(source)
+	if err != nil {
+		return err
+	}
+	defer src.Close()
+	dst, err := os.OpenRoot(stage)
+	if err != nil {
+		return err
+	}
+	defer dst.Close()
+	return copyLegacyFiles(ctx, src, dst, ".", files)
 }
 
 func copyLegacyFiles(ctx context.Context, src, dst *os.Root, stage string, files Manifest) error {

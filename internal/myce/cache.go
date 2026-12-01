@@ -21,7 +21,6 @@ import (
 type ModelCache struct {
 	budget        *workerDiskBudget
 	knownModels   sync.Map
-	storedModels  sync.Map
 	FileClient    *Client
 	mu            sync.Mutex
 	Root, NASRoot string
@@ -67,100 +66,47 @@ func (c *ModelCache) init() error {
 	return nil
 }
 
-// Move evictions to NAS Trash when a NAS root is configured. This preserves
-// recoverability while releasing local blocks on a separate filesystem.
 func (c *ModelCache) discard(path string) error {
 	return c.discardContext(context.Background(), path)
 }
+
 func (c *ModelCache) discardContext(ctx context.Context, path string) error {
-	if e := ctx.Err(); e != nil {
-		return e
+	key := strings.TrimSuffix(filepath.Base(path), ".partial")
+	known, ok := c.knownModels.Load(key)
+	if !ok {
+		return errors.New("model source unknown; preserving cache copy")
 	}
-	if c.budget != nil {
-		key := strings.TrimSuffix(filepath.Base(path), ".partial")
-		known, ok := c.knownModels.Load(key)
-		if !ok {
-			return errors.New("model source unknown; preserving cache copy")
-		}
-		model := known.(Model)
-		if !model.FileStore {
-			source, err := c.source(model)
-			if err != nil {
-				return err
-			}
-			if !independentCacheSource(source, path) {
-				return errors.New("source is the cache copy")
-			}
-			if err = verifyModelContext(ctx, source, model); err != nil {
-				return err
-			}
-			return RemoveOwnedTree(path)
-		}
-	}
-	if model, ok := c.storedModels.Load(strings.TrimSuffix(filepath.Base(path), ".partial")); ok && c.FileClient != nil {
-		m := model.(Model)
-		if len(m.Files) == 0 {
-			if e := c.FileClient.HasFile(ctx, FileRef{m.SHA256, m.SizeBytes}); e != nil {
-				return e
-			}
-		} else {
-			for _, f := range m.Files {
-				if e := c.FileClient.HasFile(ctx, FileRef{f.SHA256, f.SizeBytes}); e != nil {
-					return e
-				}
-			}
-		}
-		return RemoveOwnedTree(path) // Disposable, hash-verified authoritative bytes remain in the store.
-	}
-	home, e := os.UserHomeDir()
-	if e != nil {
-		return e
-	}
-	trash := filepath.Join(home, ".Trash", "myce-model-cache")
-	if c.NASRoot != "" {
-		trash = filepath.Join(c.NASRoot, ".Trash", "myce-model-cache")
-	}
-	if e = os.MkdirAll(trash, 0700); e != nil {
-		return e
-	}
-	dest := filepath.Join(trash, ID()+"-"+filepath.Base(path))
-	if e = renameStoragePath(ctx, path, dest); e == nil {
-		return nil
-	} else if !errors.Is(e, syscall.EXDEV) {
-		return e
-	}
-	// Save and verify the recovery copy before confined local removal.
-	if st, err := os.Lstat(path); err != nil {
+	if err := c.proveModelSource(ctx, known.(Model), path); err != nil {
 		return err
-	} else if st.IsDir() {
-		if err = c.recoverModelDirectory(ctx, path, dest); err != nil {
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return RemoveOwnedTree(path)
+}
+
+func (c *ModelCache) proveModelSource(ctx context.Context, model Model, victim string) error {
+	source, err := c.source(model)
+	if err != nil {
+		return err
+	}
+	if !model.FileStore {
+		if !independentCacheSource(source, victim) {
+			return errors.New("source is the cache copy")
+		}
+		return verifyModelContext(ctx, source, model)
+	}
+	if len(model.Files) == 0 {
+		return c.FileClient.HasFile(ctx, FileRef{model.SHA256, model.SizeBytes})
+	}
+	for _, file := range model.Files {
+		if err := c.FileClient.HasFile(ctx, FileRef{file.SHA256, file.SizeBytes}); err != nil {
 			return err
 		}
-		return RemoveOwnedTree(path)
 	}
-	in, e := os.Open(path)
-	if e != nil {
-		return e
-	}
-	defer in.Close()
-	out, e := os.OpenFile(dest, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
-	if e != nil {
-		return e
-	}
-	hash := sha256.New()
-	n, e := io.Copy(io.MultiWriter(out, hash), contextReader{ctx, in})
-	if e == nil {
-		e = out.Sync()
-	}
-	e = errors.Join(e, out.Close())
-	if e != nil {
-		return e
-	}
-	if e = verifyModelContext(ctx, dest, Model{Name: "evicted cache copy", SizeBytes: n, SHA256: hex.EncodeToString(hash.Sum(nil))}); e != nil {
-		return e
-	}
-	return os.Remove(path)
+	return nil
 }
+
 func cacheKey(m Model) string {
 	h := sha256.Sum256([]byte(m.Name))
 	return fmt.Sprintf("%x-%s.model", h[:8], m.SHA256)
@@ -253,9 +199,6 @@ func (c *ModelCache) Prepare(ctx context.Context, m Model) (string, error) {
 	}
 	key := cacheKey(m)
 	c.knownModels.Store(key, m)
-	if m.FileStore {
-		c.storedModels.Store(key, m)
-	}
 	// Admission, reservations, and eviction share one short lock. File I/O does
 	// not hold it, so independent copies can run with an explicit parallel limit.
 	for {
@@ -548,9 +491,7 @@ func (c *ModelCache) evictForCopy(ctx context.Context, path, key string, info os
 // happens before joining; it cannot block heartbeats behind a large NAS copy.
 func (c *ModelCache) ValidateInventory(models []Model) {
 	for _, m := range models {
-		if m.FileStore {
-			c.storedModels.Store(cacheKey(m), m)
-		}
+		c.knownModels.Store(cacheKey(m), m)
 		c.verified.Delete(cacheKey(m))
 		if size, e := cacheEntrySize(filepath.Join(c.Root, cacheKey(m)+".partial")); e == nil {
 			c.progress.Store(cacheKey(m), CopyReport{Model: m.Name, State: "paused", Bytes: size, Total: m.SizeBytes})

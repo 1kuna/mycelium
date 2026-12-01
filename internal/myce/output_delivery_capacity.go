@@ -211,34 +211,6 @@ func (q *Queue) admitOutputRetries(ctx context.Context) error {
 	}, nil)
 }
 
-// Positive ownership is recorded only on creation, or transferred from an
-// already eligible input upload. Existing unmarked imports are never adopted.
-// Unlike input markers, this marker survives the provisional manifest reference:
-// it remains the cleanup owner if a failed/lost attempt discards that manifest.
-func (q *Queue) recordAttemptOutputUpload(hash string, created bool, ctx context.Context) error {
-	if err := lockUploadContext(ctx, q.mu.RLock, q.mu.RUnlock); err != nil {
-		return err
-	}
-	_, input := q.s.JobInputUploads[hash]
-	_, output := q.s.AttemptOutputUploads[hash]
-	q.mu.RUnlock()
-	if output || !created && !input {
-		return nil
-	}
-	return q.updateUploadRequest(ctx, func() error {
-		_, input := q.s.JobInputUploads[hash]
-		_, output := q.s.AttemptOutputUploads[hash]
-		if !output && (created || input) {
-			if q.s.AttemptOutputUploads == nil {
-				q.s.AttemptOutputUploads = map[string]time.Time{}
-			}
-			q.s.AttemptOutputUploads[hash] = q.s.JobInputUploads[hash]
-			delete(q.s.JobInputUploads, hash)
-		}
-		return nil
-	}, nil)
-}
-
 func (q *Queue) jobUploadMarker(hash string) (time.Time, bool) {
 	if at, ok := q.s.AttemptOutputUploads[hash]; ok {
 		return at, true
