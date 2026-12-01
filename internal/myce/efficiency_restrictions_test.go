@@ -61,7 +61,12 @@ func TestEfficiencyRestrictionCost(t *testing.T) {
 		t.Fatalf("restrictions=%+v", q.efficiencyView.Restrictions)
 	}
 	// Once the excluded host has no room, the stranded clock stops.
-	q.s.Machines["idle"].FreeCPUCores = 0
+	if err := q.update(func() error {
+		q.touchMachine("idle").FreeCPUCores = 0
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 	if err := q.updateEfficiencyDiagnostics(context.Background()); err != nil {
 		t.Fatal(err)
 	}
