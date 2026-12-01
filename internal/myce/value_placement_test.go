@@ -184,7 +184,7 @@ func TestValueUnifiedAndUnknownInventory(t *testing.T) {
 	unknown.Devices[0].BudgetGB = 0
 	unknown.Devices[0].FreeMemoryGB = 0
 	machineCheck(t, q, unknown)
-	if c, known := q.valueCompare(&small, &unknown); !known || c >= 0 {
+	if c, known := compareHostValue(q.hostValues(), &small, &unknown); !known || c >= 0 {
 		t.Fatal("unknown ranked as cheap", c, known)
 	}
 	s := cpuSpec(1, 1)

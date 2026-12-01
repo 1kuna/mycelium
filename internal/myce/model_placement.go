@@ -2,6 +2,8 @@ package myce
 
 import (
 	"math"
+
+	"mycelium/internal/planner"
 )
 
 type CopyReport struct {
@@ -82,49 +84,21 @@ func (q *Queue) workerBatchIdleExcept(m *Machine, own *HostRelease) bool {
 	return true
 }
 
-// placementBetter applies the same rule to foreground placement and build plans.
-func (q *Queue) placementBetter(j *Job, a, b *Machine, scans ...*placementScan) bool {
-	return q.placementBetterWithTie(j, a, b, true, scans...)
-}
-
-func (q *Queue) placementBetterWithTie(j *Job, a, b *Machine, allowTie bool, scans ...*placementScan) bool {
-	value, knownValue := q.valueCompare(a, b, scans...)
-	if value != 0 {
-		return value < 0
-	}
-	if j.Spec.Needs.cpuOnly() && (a.GPU == "cpu") != (b.GPU == "cpu") {
-		return a.GPU == "cpu"
-	}
-	if a.batchTenants != b.batchTenants {
-		return a.batchTenants < b.batchTenants // An idle card beats sharing a busy one (#538).
-	}
-	aa, bb := affinity(j, a), affinity(j, b)
-	if aa != bb {
-		return aa > bb
-	}
-	if len(j.Spec.Needs.Platform.Preferred) > 0 {
-		ap, bp := contains(j.Spec.Needs.Platform.Preferred, a.GPU), contains(j.Spec.Needs.Platform.Preferred, b.GPU)
-		if ap != bp {
-			return ap
+func (q *Queue) preferPreparationTarget(j *Job, a, b *Machine, stable bool, scan *placementScan) bool {
+	values := q.placementValues(scan)
+	extension := j.Spec.extensionJob()
+	knownHost := plannerHostValue(values[hostID(a)]).Known || plannerHostValue(values[hostID(b)]).Known
+	route := func(m *Machine) planner.PreparationRoute {
+		r := planner.PreparationRoute{Host: plannerHostValue(values[hostID(m)]), NativeCPU: j.Spec.Needs.cpuOnly() && m.GPU == "cpu",
+			Tenants: m.batchTenants, Completion: q.completionOn(j, m)}
+		if !extension {
+			r.Affinity, r.Preferred = affinity(j, m), contains(j.Spec.Needs.Platform.Preferred, m.GPU)
+			r.ModelReady = modelLoaded(j, m)
+			r.Setup = q.loadSeconds(j.Spec.Needs.Model, m) + environmentSeconds(j, m)
+		} else if !r.Completion.Known && !knownHost {
+			r.Completion.DeviceHost = ""
 		}
+		return r
 	}
-	if better, known := q.completionBetter(j, a, b, allowTie); known {
-		return better
-	}
-	if modelLoaded(j, a) != modelLoaded(j, b) {
-		return modelLoaded(j, a)
-	}
-	ac, bc := q.loadSeconds(j.Spec.Needs.Model, a)+environmentSeconds(j, a), q.loadSeconds(j.Spec.Needs.Model, b)+environmentSeconds(j, b)
-	if ac != bc {
-		return ac < bc
-	}
-	return allowTie && q.deviceUseTieBetter(a, b, knownValue && targetKey(a) < targetKey(b))
-}
-
-// Keep all target projections on the same qualified-work comparator.
-func (q *Queue) targetPlacementBetter(j *Job, a, b *Machine, scans ...*placementScan) bool {
-	if j.Spec.extensionJob() {
-		return q.capabilityPlacementBetter(j, a, b, scans...)
-	}
-	return q.placementBetter(j, a, b, scans...)
+	return planner.PreferPreparation(route(a), route(b), stable)
 }

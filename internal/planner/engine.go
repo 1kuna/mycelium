@@ -68,6 +68,43 @@ func CompareCompletion(a, b Completion, stable bool) (int, bool) {
 	return order, true
 }
 
+// PreparationRoute ranks already qualified targets for setup and drain
+// backfill. Held capacity never becomes an immediate offer.
+type PreparationRoute struct {
+	Host       HostValue
+	NativeCPU  bool
+	Tenants    int
+	Affinity   int
+	Preferred  bool
+	Completion Completion
+	ModelReady bool
+	Setup      float64
+}
+
+// PreferPreparation compares qualified routes. An unstable tie leaves the current preparation in place.
+func PreferPreparation(a, b PreparationRoute, stable bool) bool {
+	if rank := cmp.Or(CompareHostValue(a.Host, b.Host), prefer(a.NativeCPU, b.NativeCPU),
+		cmp.Compare(a.Tenants, b.Tenants), cmp.Compare(b.Affinity, a.Affinity), prefer(a.Preferred, b.Preferred)); rank != 0 {
+		return rank < 0
+	}
+	if rank, known := CompareCompletion(a.Completion, b.Completion, stable); known {
+		return rank < 0
+	}
+	if rank := cmp.Or(prefer(a.ModelReady, b.ModelReady), cmp.Compare(a.Setup, b.Setup)); rank != 0 {
+		return rank < 0
+	}
+	if !stable {
+		return false
+	}
+	x, y := a.Completion, b.Completion
+	if x.DeviceHost != "" && x.DeviceHost == y.DeviceHost {
+		if rank := cmp.Or(x.LastUsed.Compare(y.LastUsed), cmp.Compare(x.Assignments, y.Assignments)); rank != 0 {
+			return rank < 0
+		}
+	}
+	return (a.Host.Known || b.Host.Known) && x.Target < y.Target
+}
+
 func chooseReleaseRoute(routes []ReleaseRoute) ReleaseRoute {
 	if len(routes) == 0 {
 		return ReleaseRoute{}

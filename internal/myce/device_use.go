@@ -37,23 +37,6 @@ func (q *Queue) recordDeviceUse(m *Machine) {
 	}
 }
 
-// Only break a true tie between single accelerators on the same host. Existing
-// cross-host ordering and strict placement preferences remain authoritative.
-func (q *Queue) deviceUseTieBetter(a, b *Machine, fallback bool) bool {
-	if hostID(a) != hostID(b) || a.GPU == "cpu" || b.GPU == "cpu" || a.Devices == nil || b.Devices == nil || len(a.group) > 0 || len(b.group) > 0 {
-		return fallback
-	}
-	au, bu := q.deviceUseOn(a), q.deviceUseOn(b)
-	if !au.LastAssignedAt.Equal(bu.LastAssignedAt) {
-		return au.LastAssignedAt.Before(bu.LastAssignedAt)
-	}
-	// Assignments distinguish serialized offers made in the same clock instant.
-	if au.Assignments != bu.Assignments {
-		return au.Assignments < bu.Assignments
-	}
-	return fallback
-}
-
 func (q *Queue) deviceUseOn(m *Machine) DeviceUse {
 	for _, d := range m.Devices {
 		if d.ID == m.Device {

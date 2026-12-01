@@ -201,10 +201,6 @@ func (q *Queue) placementValues(scan *placementScan) map[string]*hostValue {
 	return scan.values
 }
 
-func (q *Queue) valueCompare(a, b *Machine, scans ...*placementScan) (int, bool) {
-	return compareHostValue(q.placementValues(q.placementScan(scans...)), a, b)
-}
-
 // One queue walk collects the shortest workload-specific loss threshold for
 // each worker. Temporary occupancy affects admission, never the value ranking.
 func (q *Queue) placementLiveness(scan *placementScan) map[string]bool {

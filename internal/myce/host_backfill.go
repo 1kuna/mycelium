@@ -116,7 +116,7 @@ func (q *Queue) hostBackfillFences(scan *placementScan) map[string]*hostBackfill
 				}
 				ready := q.fits(candidate, m, m.FreeMemoryGB)
 				bestReady := best != nil && q.fits(best.job, best.machine, best.machine.FreeMemoryGB)
-				if best == nil || ready && !bestReady || ready == bestReady && q.targetPlacementBetter(candidate, m, best.machine, scan) {
+				if best == nil || ready && !bestReady || ready == bestReady && q.preferPreparationTarget(candidate, m, best.machine, true, scan) {
 					best = &hostBackfillDemand{job: candidate, machine: m, drain: drain}
 				}
 			}
