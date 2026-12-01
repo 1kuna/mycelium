@@ -314,6 +314,15 @@ def select(base):
                 'TestProfileUrgencyOverridesFrozenReceipt', 'TestAdapterStrictSelectedEntryAndLiteralArgs',
                 'TestProfileImportInterruptedAndRecovered', 'TestProfileQueueFailurePersistsIntent'))
             continue
+        if name == 'internal/myce/host_telemetry_capture.go':
+            packages.setdefault(pathlib.Path('cmd/myce'), set()).update((
+                'TestHostTelemetryInterruptedFinalSample', 'TestHostTelemetryLocalCapture', 'TestHostTelemetryWorkerOnlyCapture'))
+            packages.setdefault(pathlib.Path('internal/myce'), set()).update((
+                'TestHostTelemetryCaptureLocalProbe', 'TestHostTelemetryCaptureAlignmentAndMissing'))
+            continue
+        if name == 'internal/myce/extension_skeleton.go':
+            packages.setdefault(pathlib.Path('cmd/myce'), set()).add('TestExtensionInitAndStaticCLI')
+            continue
         if name == 'internal/myce/extension_local_workflow.go':
             packages.setdefault(pathlib.Path('cmd/myce'), set()).update((
                 'TestExtensionCLIComposition', 'TestExtensionCLIInstalledRootDefault',

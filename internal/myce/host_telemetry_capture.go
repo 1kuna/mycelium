@@ -115,6 +115,40 @@ func (c *HostTelemetryCapture) Init() error {
 	return nil
 }
 
+// Capture samples at the requested cadence with a fixed overall and per-sample budget.
+func (c *HostTelemetryCapture) Capture(ctx context.Context, duration, interval time.Duration, emit func(HostTelemetrySample) error) error {
+	start := time.Now()
+	end := start.Add(duration)
+	ctx, cancel := context.WithDeadline(ctx, end)
+	defer cancel()
+	for sequence, due := 0, start; due.Before(end); sequence, due = sequence+1, due.Add(interval) {
+		timer := time.NewTimer(max(0, time.Until(due)))
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+		// The interval is also this slot's sensor-time budget. Slow/missing
+		// tools cannot turn a bounded diagnostic into an unbounded observer.
+		slot, cancelSlot := context.WithDeadline(ctx, minTime(due.Add(interval), end))
+		r, err := c.Sample(slot)
+		cancelSlot()
+		r.Sequence, r.IntervalSeconds = sequence, interval.Seconds()
+		r.CaptureWindow = TelemetryWindow{Start: start.UTC(), End: end.UTC()}
+		if encodeErr := emit(r); encodeErr != nil {
+			return encodeErr
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (c *HostTelemetryCapture) reading(unit, source string, start time.Time, value *float64, reason string) TelemetryReading {
 	end := c.Clock.Now().UTC()
 	r := TelemetryReading{Value: value, Missing: reason, Unit: unit, Source: source, Window: TelemetryWindow{Start: start.UTC(), End: end}}
