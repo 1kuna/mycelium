@@ -34,12 +34,23 @@ type CLI struct {
 func (a CLI) flags(name string) (*flag.FlagSet, *Authority) {
 	f := flag.NewFlagSet(name, flag.ContinueOnError)
 	f.SetOutput(a.Err)
+	return f, bindAuthority(f)
+}
+
+func bindAuthority(f *flag.FlagSet) *Authority {
 	auth := new(Authority)
 	f.StringVar(&auth.Config, "config", "", "installed config (default: installed worker, then queue)")
 	f.StringVar(&auth.Joining, "joining-file", os.Getenv("MYCE_JOINING_FILE"), "private pinned joining authority")
 	f.StringVar(&auth.Address, "queue", os.Getenv("MYCE_QUEUE"), "queue address (default: installed config)")
 	f.StringVar(&auth.Token, "token", "", "fleet token (prefer installed config or MYCE_TOKEN)")
-	return f, auth
+	return auth
+}
+
+func (auth Authority) client() (myce.Client, error) {
+	if auth.Token == "" {
+		auth.Token = os.Getenv("MYCE_TOKEN")
+	}
+	return runClient(auth.Config, auth.Joining, auth.Address, auth.Token)
 }
 
 func (a CLI) connect(auth Authority) (Connection, error) {

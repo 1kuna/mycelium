@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"mycelium/internal/cli"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -119,7 +120,7 @@ func TestInstallDryRunLeavesMachineAlone(t *testing.T) {
 		return nil, fmt.Errorf("unexpected preview probe %s", name)
 	}}
 	out := captureJoiningOutput(t, func() error {
-		return setupCommandWithInstaller([]string{"install", "queue", "--nas", filepath.Join(home, "nas"), "--dry-run"},
+		return cli.RunSetupWithInstaller([]string{"install", "queue", "--nas", filepath.Join(home, "nas"), "--dry-run"},
 			probe, home, myce.LookupWorkerAccount,
 			func(context.Context, myce.ServiceConfig, string, string, func(context.Context, string, ...string) ([]byte, error)) error {
 				t.Fatal("dry run reached activation")

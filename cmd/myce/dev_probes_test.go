@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"mycelium/internal/cli"
 	"net"
 	"net/http"
 	"net/http/httputil"
@@ -284,7 +285,7 @@ func TestDevJoiningWorkerFixture(t *testing.T) {
 		t.Fatal("missing worker arguments")
 	}
 	probe := myce.MachineProbe{OS: runtime.GOOS, Arch: runtime.GOARCH}
-	err := runWithJoiningDiscovery(os.Args[at+1:], probe, unavailableJoiningDiscovery{})
+	err := cli.RunWithJoiningDiscovery(os.Args[at+1:], probe, unavailableJoiningDiscovery{})
 	if err != nil {
 		t.Fatal(err)
 	}

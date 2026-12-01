@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"mycelium/internal/cli"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -107,7 +108,7 @@ func TestStatusFullIDsAndOneBasedAttempts(t *testing.T) {
 		if full {
 			args = append(args, "--full")
 		}
-		if e = run(args); e != nil {
+		if e = cli.Run(args); e != nil {
 			t.Fatal(e)
 		}
 		f.Close()
@@ -160,13 +161,13 @@ func TestStatusJobShowsMissingCheckpointFloor(t *testing.T) {
 	}))
 	defer server.Close()
 	args := []string{"status", "--queue", server.URL, "--token", "test-only"}
-	out := captureJoiningOutput(t, func() error { return run(append(args, job.ID)) })
+	out := captureJoiningOutput(t, func() error { return cli.Run(append(args, job.ID)) })
 	for _, want := range []string{"generation 6 is below accepted generation 7", "myce resume checkpoint-job", "new submission key"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("status missing %q: %s", want, out)
 		}
 	}
-	out = captureJoiningOutput(t, func() error { return run(append(args, "--json", job.ID)) })
+	out = captureJoiningOutput(t, func() error { return cli.Run(append(args, "--json", job.ID)) })
 	var got myce.Job
 	if err := json.Unmarshal([]byte(out), &got); err != nil || got.Hold == nil || got.Hold.Kind != "checkpoint_floor_missing" {
 		t.Fatalf("JSON status missing checkpoint_floor_missing: %v %s", err, out)
@@ -192,7 +193,7 @@ func TestStatusJobShowsOneReasonLine(t *testing.T) {
 			t.Fatal(err)
 		}
 		os.Stdout = f
-		if err = run(append([]string{"status", "--queue", server.URL, "--token", "test-only"}, args...)); err != nil {
+		if err = cli.Run(append([]string{"status", "--queue", server.URL, "--token", "test-only"}, args...)); err != nil {
 			t.Fatal(err)
 		}
 		f.Close()

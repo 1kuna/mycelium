@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"fmt"
+	"mycelium/internal/cli"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -22,11 +23,11 @@ func queueBindStopHelper() int {
 	} else {
 		args = append(args, "--listen", "192.0.2.1:0", "--discovery=false")
 	}
-	err := run(args)
+	err := cli.Run(args)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 	}
-	return exitCode(err)
+	return cli.ExitStatus(err)
 }
 
 func TestQueueBindStopIsSuccessful(t *testing.T) {

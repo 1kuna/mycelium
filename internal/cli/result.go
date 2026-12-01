@@ -11,6 +11,9 @@ import (
 )
 
 func (a CLI) result(ctx context.Context, args []string) error {
+	if len(args) > 0 && args[0] == "recover" {
+		return recoverResultCommand(ctx, args[1:], a.Err)
+	}
 	f, auth := a.flags("result")
 	out := f.String("out", "", "directory for verified artifacts")
 	attempt := f.Int("attempt", 0, "download failed-attempt diagnostics")
