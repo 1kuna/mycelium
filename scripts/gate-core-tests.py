@@ -22,13 +22,16 @@ MEMORY_TESTS = {
     "TestMemoryCgroupChildrenLinuxIntegration",
 }
 MEMORY_PROOFS = MEMORY_TESTS | {"TestMemoryCeilingLinuxIntegration/joint_victim_order"}
-# These assert lock, WAL, lease or sampler timings under controlled load.
-# Concurrent race shards can add unrelated contention to those measurements.
+# These measure lock, WAL or sampler timing, or exercise lease and
+# checkpoint handovers on durable storage with bounded observation windows.
+# Concurrent race shards add disk contention outside those fixtures.
 SERIAL_TESTS = {
     "TestCheckinWALSyncContention",
+    "TestCheckpointMigrationResumesBothLegacyLayouts",
     "TestFileSubmissionBatchMutexHold",
     "TestProgramUsageRealRunnerLearnsWithoutHardware",
     "TestSharedQueueMemberHungStorePromotion",
+    "TestSharedQueueMemberSingleSurvivor",
 }
 # Start the longest measured roots first. A process that finishes can pick up
 # another group while a slow root is still running.
