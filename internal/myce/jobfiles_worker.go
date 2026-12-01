@@ -1,0 +1,140 @@
+package myce
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"os"
+	"path/filepath"
+
+	"mycelium/internal/jobfiles"
+)
+
+func stageJobFile(ctx context.Context, c *FileCache, ref FileRef, dest string) error {
+	locks, key, err := c.collectionLockStorage()
+	if err != nil {
+		return err
+	}
+	dir, err := filepath.EvalSymlinks(c.Root)
+	if err != nil {
+		return err
+	}
+	cache := jobfiles.Cache{
+		Dir: dir, LockDir: filepath.Join(locks.Root, "locks"), LockKey: key, Now: c.Clock.Now,
+		Verify: func(ctx context.Context, ref jobfiles.Ref) error {
+			return c.Client.recoverInputTransfer(ctx, FileRef(ref), "cache_verify", func(one Client) error {
+				return one.HasFile(ctx, FileRef(ref))
+			})
+		},
+		Download: func(ctx context.Context, ref jobfiles.Ref, dest string) error {
+			return c.Client.recoverInputTransfer(ctx, FileRef(ref), "cache_download", func(one Client) error {
+				return jobFilesTransfer(one).Download(ctx, ref, dest, "")
+			})
+		},
+		Reserve: func(ctx context.Context, path string, size int64) (func(), error) {
+			return c.budget.reserve(ctx, path, uint64(size), 0)
+		},
+		Budget: func(used int64) (int64, int64, error) {
+			limit := c.Limit
+			if c.automatic {
+				limit = 0
+			}
+			return inputCacheBudget(dir, used, limit, c.diskProbe, c.budget.foreignHeadroom(dir))
+		},
+	}
+	err = cache.Stage(ctx, jobfiles.Ref(ref), dest)
+	var capacity *jobfiles.CacheCapacityError
+	if errors.As(err, &capacity) {
+		err = &stagingCapacityError{required: capacity.Required, available: capacity.Available, limit: capacity.Limit, capacity: "file_cache"}
+	}
+	return withStagingCause("", ref, "cache_staging", err)
+}
+
+func publishJobResults(ctx context.Context, w Worker, j Job, parent, root string, step, outputName *string) (FileManifest, bool, error) {
+	*step, *outputName = "output_upload", ""
+	if !modelRootLocalFilesystem(parent) {
+		return nil, false, errors.New("result staging requires local worker storage")
+	}
+	ctx = withFileStoreAttempt(ctx, j)
+	owner := jobfiles.Attempt{ID: j.ID, Attempt: j.Attempt, Machine: j.Machine, Session: j.Session}
+	purpose, legacySpool := "", ""
+	if j.Spec.OutputDelivery == asyncNAS {
+		purpose = attemptOutputUploadPurpose
+		legacySpool = filepath.Join(attemptStorageRoot(j, parent), ".myce-result-spool")
+	}
+	transfer := jobfiles.ResultTransfer{
+		Directory: root, Parent: parent, Exited: true, LegacySpool: legacySpool, FreezeBeforeUpload: j.Spec.OutputDelivery == asyncNAS,
+		Record: jobfiles.ResultRecord{Owner: owner, Queue: w.Client.URL, Workdir: j.Spec.Run.Workdir, Outputs: j.Spec.Outputs},
+		Inputs: jobFileManifest(jobInputFiles(&j)),
+		Reserve: func(ctx context.Context, path string, size int64) (func(), error) {
+			return w.diskBudget.reserve(ctx, path, uint64(size), 0)
+		},
+		Fence: func(ctx context.Context, attempt jobfiles.Attempt) error {
+			if attempt != owner {
+				return ErrStale
+			}
+			return ctx.Err()
+		},
+		Prepare: func(ctx context.Context, files jobfiles.Manifest) error {
+			manifest := queueFileManifest(files)
+			if j.Spec.OutputDelivery == asyncNAS {
+				result := Result{Execution: Execution{ID: j.ID, Attempt: j.Attempt}, Machine: j.Machine, Session: j.Session, Success: true, OutputRefs: manifest}
+				if err := w.Client.Call(ctx, http.MethodPost, "/api/files/result", result, nil); err != nil {
+					return err
+				}
+			}
+			if j.Spec.OutputDelivery == asyncNAS || outputPatterns(j.Spec.Outputs) {
+				return w.Client.PreflightFileStore(ctx, manifest)
+			}
+			return nil
+		},
+		Upload: func(ctx context.Context, ref jobfiles.Ref, file *os.File) error {
+			return jobFilesTransfer(w.Client).Send(ctx, file, ref, purpose)
+		},
+	}
+	files, err := transfer.Publish(ctx)
+	var manifest *jobfiles.ResultManifestError
+	if errors.As(err, &manifest) {
+		*step = manifest.Step
+		*outputName, _ = outputDeclarationFor(j.Spec.Outputs, manifest.Name)
+		return nil, ctx.Err() == nil, err
+	}
+	return queueFileManifest(files), false, err
+}
+
+func sendJobFileCheckpoint(ctx context.Context, w Worker, j Job, save FileCheckpoint, migration bool) error {
+	publication := checkpointPublication{
+		Result:     Result{Machine: w.Machine.ID, Session: j.Session, Execution: Execution{ID: j.ID, Attempt: j.Attempt}},
+		Checkpoint: save, Migration: migration,
+	}
+	transfer := jobfiles.CheckpointTransfer{
+		Dir: attemptCheckpoint(j), Attempt: jobfiles.Attempt{ID: j.ID, Attempt: j.Attempt, Machine: w.Machine.ID, Session: j.Session},
+		Status: func(ctx context.Context, _ jobfiles.Attempt, _ jobfiles.Generation, _ bool) (jobfiles.GenerationState, error) {
+			var status jobfiles.GenerationState
+			err := w.Client.Call(ctx, http.MethodPost, "/api/files/checkpoint/status", publication, &status)
+			return status, err
+		},
+		Offer: func(ctx context.Context, _ jobfiles.Attempt, _ jobfiles.Generation, _ bool) error {
+			return w.Client.Call(ctx, http.MethodPost, "/api/files/checkpoint", publication, nil)
+		},
+		Send: func(ctx context.Context, file *os.File, ref jobfiles.Ref) error {
+			return jobFilesTransfer(w.Client).Send(withFileStoreAttempt(ctx, j), file, ref, attemptOutputUploadPurpose)
+		},
+	}
+	err := transfer.Publish(ctx, jobFileGeneration(save), migration)
+	if errors.Is(err, jobfiles.ErrGenerationPending) {
+		return errCheckpointMirrorPending
+	}
+	return err
+}
+
+func queueFileManifest(files jobfiles.Manifest) FileManifest {
+	if files == nil {
+		return nil
+	}
+	out := make(FileManifest, len(files))
+	for name, ref := range files {
+		out[name] = FileRef(ref)
+	}
+	return out
+}

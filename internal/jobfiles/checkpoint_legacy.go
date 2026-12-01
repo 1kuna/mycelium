@@ -1,0 +1,230 @@
+package jobfiles
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"io/fs"
+	"maps"
+	"os"
+	"path"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+
+	"mycelium/internal/filestore"
+)
+
+const (
+	LegacyImplicit   = "implicit"
+	LegacyLocalFirst = "local_first"
+	legacyProtocol   = "checkpoint-local-first-v1"
+)
+
+// The old app directory is embedded beneath the accepted generation. Keep
+// the names and digests so old commands can resume with their original layout.
+func preservesLegacy(old *Generation, next Generation, floor int64) bool {
+	if old == nil {
+		return next.Number >= floor
+	}
+	if next.Number != max(1, old.Number) || len(next.Files) != len(old.Files)+1 {
+		return false
+	}
+	prefix := GenerationDir(next.Number) + "/legacy"
+	for name, ref := range old.Files {
+		if next.Files[path.Join(prefix, name)] != ref {
+			return false
+		}
+	}
+	return true
+}
+
+// ReadLegacy describes the exact bytes to migrate from a selected predecessor
+// attempt or its verified store copy. Its caller still verifies the declared
+// identities during the transfer and applies the accepted floor.
+func ReadLegacy(ctx context.Context, dir, layout string, jobRoot bool) (Generation, error) {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return Generation{}, err
+	}
+	defer root.Close()
+	switch layout {
+	case LegacyLocalFirst:
+		return readLegacyLocalFirst(ctx, root)
+	case LegacyImplicit:
+		return readLegacyImplicit(ctx, root, jobRoot)
+	default:
+		return Generation{}, ErrGenerationInvalid
+	}
+}
+
+func readLegacyLocalFirst(ctx context.Context, root *os.Root) (Generation, error) {
+	f, err := filestore.OpenRegular(root, GenerationMarker)
+	if err != nil {
+		return Generation{}, err
+	}
+	data, err := readMarker(f)
+	if err != nil {
+		return Generation{}, err
+	}
+	var marker struct {
+		Protocol   string     `json:"protocol"`
+		Checkpoint Generation `json:"myce_checkpoint"`
+	}
+	save := &marker.Checkpoint
+	if len(data) > maxMarkerBytes || json.Unmarshal(data, &marker) != nil ||
+		marker.Protocol != legacyProtocol || save.Number <= 0 || len(save.Files) != 1 {
+		return Generation{}, ErrGenerationInvalid
+	}
+	name := GenerationDir(save.Number) + ".json"
+	expected, ok := save.Files[name]
+	if !ok || expected.SizeBytes > maxMarkerBytes || expected.Validate() != nil {
+		return Generation{}, ErrGenerationInvalid
+	}
+	f, err = filestore.OpenRegular(root, name)
+	if err != nil {
+		return Generation{}, err
+	}
+	payload, err := readMarker(f)
+	if err != nil {
+		return Generation{}, err
+	}
+	if refForBytes(payload) != expected {
+		return Generation{}, filestore.ErrIntegrity
+	}
+	var saved struct {
+		Meta struct {
+			Number int64 `json:"generation"`
+		} `json:"myce_checkpoint"`
+		Value json.RawMessage `json:"value"`
+	}
+	if json.Unmarshal(payload, &saved) != nil || saved.Meta.Number != save.Number || saved.Value == nil {
+		return Generation{}, ErrGenerationInvalid
+	}
+	if err := ctx.Err(); err != nil {
+		return Generation{}, err
+	}
+	save.Files[GenerationMarker] = refForBytes(data)
+	return *save, nil
+}
+
+func readLegacyImplicit(ctx context.Context, root *os.Root, jobRoot bool) (Generation, error) {
+	save := Generation{Number: -1, Files: Manifest{}}
+	err := fs.WalkDir(root.FS(), ".", func(name string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if entry.IsDir() {
+			if name == "output" || jobRoot && path.Dir(name) == "." && strings.HasPrefix(name, "attempt-") ||
+				strings.HasSuffix(name, ".tmp") {
+				return fs.SkipDir
+			}
+			return nil
+		}
+		if strings.HasSuffix(name, ".tmp") {
+			return nil
+		}
+		if !entry.Type().IsRegular() || len(save.Files) >= 1024 {
+			return ErrGenerationInvalid
+		}
+		ref, number, err := readLegacyFile(ctx, root, name)
+		if err != nil {
+			return err
+		}
+		save.Files[name] = ref
+		save.Number = max(save.Number, number)
+		return nil
+	})
+	if err != nil {
+		return Generation{}, err
+	}
+	_, err = ValidateManifest(save.Files)
+	return save, err
+}
+
+func readLegacyFile(ctx context.Context, root *os.Root, name string) (Ref, int64, error) {
+	f, err := filestore.OpenRegular(root, name)
+	if err != nil {
+		return Ref{}, 0, err
+	}
+	defer f.Close()
+	if !strings.HasSuffix(name, ".json") {
+		ref, err := filestore.IdentifyOpen(ctx, f)
+		return ref, 0, err
+	}
+	data, err := io.ReadAll(contextReader{ctx, f})
+	if err != nil {
+		return Ref{}, 0, err
+	}
+	ref := refForBytes(data)
+	var save map[string]json.RawMessage
+	if json.Unmarshal(data, &save) != nil {
+		return ref, 0, nil // Ordinary legacy JSON need not report a generation.
+	}
+	var metadata map[string]json.RawMessage
+	if json.Unmarshal(save["myce_checkpoint"], &metadata) != nil || metadata["generation"] == nil {
+		return ref, 0, nil
+	}
+	number, err := strconv.ParseInt(string(metadata["generation"]), 10, 64)
+	if err != nil || number <= 0 {
+		return Ref{}, 0, ErrGenerationInvalid
+	}
+	return ref, number, nil
+}
+
+// ConvertLegacy writes a canonical generation into a private, exact-attempt
+// stage. The source remains the resume floor until the queue accepts it.
+func ConvertLegacy(ctx context.Context, source, stage, layout string, save Generation) (Generation, error) {
+	if len(save.Files) == 0 || layout != LegacyImplicit && layout != LegacyLocalFirst {
+		return Generation{}, ErrGenerationInvalid
+	}
+	if _, err := ValidateManifest(save.Files); err != nil {
+		return Generation{}, err
+	}
+	src, err := os.OpenRoot(source)
+	if err != nil {
+		return Generation{}, err
+	}
+	defer src.Close()
+	dst, err := os.OpenRoot(stage)
+	if err != nil {
+		return Generation{}, err
+	}
+	defer dst.Close()
+	number := max(1, save.Number)
+	prefix := path.Join(GenerationDir(number), "legacy")
+	files := Manifest{}
+	for _, name := range slices.Sorted(maps.Keys(save.Files)) {
+		ref := save.Files[name]
+		target := path.Join(prefix, name)
+		f, err := filestore.OpenRegular(src, name)
+		if err != nil {
+			return Generation{}, err
+		}
+		_, err = CopyInput(ctx, f, filepath.Join(stage, target), &ref)
+		if err := errors.Join(err, f.Close()); err != nil {
+			return Generation{}, err
+		}
+		files[target] = ref
+	}
+	marker := Marker{Protocol: CheckpointProtocol}
+	marker.Checkpoint.Generation = Generation{Number: number, Files: files}
+	marker.Checkpoint.LegacyNumber, marker.Checkpoint.LegacyLayout = &save.Number, layout
+	if err := syncGenerationDirectories(ctx, dst, files); err != nil {
+		return Generation{}, err
+	}
+	data, err := json.Marshal(marker)
+	if err != nil {
+		return Generation{}, err
+	}
+	if err := writeRecord(dst, GenerationMarker, data); err != nil {
+		return Generation{}, err
+	}
+	files[GenerationMarker] = refForBytes(data)
+	return marker.Checkpoint.Generation, nil
+}
