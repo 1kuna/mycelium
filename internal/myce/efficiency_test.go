@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -138,6 +139,9 @@ func TestEfficiencyNovemberReplay(t *testing.T) {
 		}
 		if snapshot.Efficiency == nil || !snapshot.Efficiency.At.Equal(report.At) || len(snapshot.Efficiency.Stranded) != 1 {
 			t.Fatalf("%s omitted the maintenance report", path)
+		}
+		if path == "/api/status?sections=efficiency" && (got.Metrics == nil || !reflect.DeepEqual(snapshot.Efficiency.Metrics, got.Metrics)) {
+			t.Fatalf("status and efficiency disagree on the fleet metrics: status=%+v efficiency=%+v", snapshot.Efficiency.Metrics, got.Metrics)
 		}
 	}
 	jobView, _, err := q.captureObservation(waiting.ID)
