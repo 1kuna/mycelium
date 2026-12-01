@@ -172,17 +172,6 @@ const onboardingFilesystemSlowThreshold = 10 * time.Second
 var onboardingNASIO = checkpointIO[bool]{timeout: -1} // Each operation cancels the sequence on stall; no aggregate cap.
 var errInstalledNASAbsent = errors.New("saved worker NAS is not mounted")
 
-// PrepareOnboardingStorage validates an already resolved selection. One checkpointIO
-// guards the complete filesystem sequence, including cleanup. A blocked syscall
-// may outlive the caller, but no second sequence is launched while it is pending.
-func PrepareOnboardingStorage(ctx context.Context, c ServiceConfig, discover bool, command func(context.Context, string, ...string) ([]byte, error)) (ServiceConfig, error) {
-	c, err := prepareOnboardingStorageFS(ctx, c, discover, command, onboardingStorageFS{lstat: os.Lstat, mkdir: os.Mkdir, probeContext: probeNASDirectoryContext})
-	c.storageWarning, err = installStorageOutcome(ctx, err)
-	if err == nil {
-		c.RequireMountedNAS = true
-	}
-	return c, err
-}
 func prepareOnboardingStorageFS(ctx context.Context, c ServiceConfig, discover bool, command func(context.Context, string, ...string) ([]byte, error), fs onboardingStorageFS) (ServiceConfig, error) {
 	if err := ctx.Err(); err != nil {
 		return c, err

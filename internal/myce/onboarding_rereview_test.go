@@ -12,7 +12,7 @@ func TestRereviewCancelledNAS(t *testing.T) {
 	c, command := onboardingNAS(t, "linux")
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	_, err := PrepareOnboardingStorage(ctx, c, false, command)
+	_, err := prepareInstallStorage(ctx, c, command, installStorageWrite, nil)
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("Ctrl-C must retain cancellation: %v", err)
 	}
@@ -76,7 +76,7 @@ func TestRereviewCancellationDuringMountInventory(t *testing.T) {
 		<-ctx.Done()
 		return nil, ctx.Err()
 	}
-	go func() { _, err := PrepareOnboardingStorage(ctx, c, false, command); result <- err }()
+	go func() { _, err := prepareInstallStorage(ctx, c, command, installStorageWrite, nil); result <- err }()
 	<-entered
 	cancel()
 	if err := <-result; !errors.Is(err, context.Canceled) {

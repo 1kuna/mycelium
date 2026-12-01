@@ -394,19 +394,13 @@ func RunSetup(signals context.Context, options SetupOptions, probe MachineProbe,
 		}
 	}
 	token := os.Getenv("MYCE_TOKEN")
-	if e = PreflightInstall(ctx, c, executable, token, probe.Command); e != nil {
+	if c.storageWarning, e = previewInstall(ctx, c, executable, token, probe.Command); e != nil {
 		return e
 	}
 	if dry {
 		fmt.Fprintln(out, "Dry run: read-only checks passed. Deferred to install: directory creation and storage write/sync/rename probes, service-session changes, GPU access provisioning, transient service hardware checks, publication and activation.")
 		fmt.Fprint(out, c.ServiceText())
 		return nil
-	}
-	if role == "worker" && c.Detection.Platform != "fake" && c.NAS != "" && !c.Enrollment && !preservesWorkerStorage {
-		c, e = PrepareOnboardingStorage(ctx, c, installed == nil && !explicit["nas"], probe.Command)
-		if e != nil {
-			return e
-		}
 	}
 	if e = install(ctx, c, executable, token, probe.Command); e != nil {
 		return e
