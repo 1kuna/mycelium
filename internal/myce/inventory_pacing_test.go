@@ -149,7 +149,8 @@ func TestXPUTelemetryDemandInvocationCount(t *testing.T) {
 		return nil, errors.New("vendor initialization forbidden")
 	}, XeActivity: func(context.Context, string) (float64, error) { return 20, nil }}
 	w := Worker{Clock: clock}
-	card := MachineDevice{ID: "0", Platform: "xpu", Identity: "card", Selector: "0", pciAddress: "0000:01:00.0", MemoryMeasured: true}
+	card := MachineDevice{ID: "0", Platform: "xpu", Identity: "card", Selector: "0", pciAddress: "0000:01:00.0",
+		MemoryMode: "fixed", TotalMemoryGB: 16, BudgetGB: 12, FreeMemoryGB: 12}
 	machine := Machine{
 		GPU: "xpu", Devices: []MachineDevice{card},
 		CapabilityProfile: &CapabilityProfile{OS: "linux", Arch: "amd64"},
@@ -199,7 +200,7 @@ func TestXPUTelemetryDemandInvocationCount(t *testing.T) {
 		t.Fatal("withdrawn demand continued polling", reads, vendors)
 	}
 	got, _ = observer.snapshot()
-	if got[0].Telemetry != nil {
+	if got[0].Telemetry != nil || got[0].MemoryMeasured {
 		t.Fatal("withdrawn demand renewed stale sharing evidence")
 	}
 
@@ -211,5 +212,13 @@ func TestXPUTelemetryDemandInvocationCount(t *testing.T) {
 		!deviceTelemetryFresh(got[0].Telemetry, clock.Now()) ||
 		got[0].Telemetry.rawFreeGB == nil || *got[0].Telemetry.rawFreeGB != 4 {
 		t.Fatalf("measured admission needs a device reading before the first assignment: devices=%+v reads=%d vendors=%d err=%v", got, reads, vendors, err)
+	}
+	if !got[0].MemoryMeasured || got[0].FreeMemoryGB != 4 || got[0].BudgetGB != 12 || got[0].MemoryMode != "fixed" {
+		t.Fatalf("fresh evidence must measure physical headroom and preserve the fixed allowance: %+v", got[0])
+	}
+	clock.Advance(deviceMemorySampleFreshFor)
+	got, _ = observer.snapshot()
+	if got[0].MemoryMeasured {
+		t.Fatal("stale telemetry marked the fixed allowance as measured")
 	}
 }

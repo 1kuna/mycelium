@@ -102,9 +102,8 @@ type hostInventoryObserver struct {
 // Measured XPU admission needs card headroom before the first assignment.
 // Other workers only need these samples while they hold accelerator work.
 func (m *hostInventoryObserver) requestTelemetry(machine *Machine, jobs []Job) {
-	demand := hasMeasuredXPU(machine) && slices.ContainsFunc(machine.Devices, func(d MachineDevice) bool {
-		return xpuTelemetryDevice(d) && d.MemoryMeasured
-	}) || slices.ContainsFunc(jobs, func(j Job) bool { return !j.Spec.Needs.cpuOnly() })
+	demand := hasMeasuredXPU(machine) && slices.ContainsFunc(machine.Devices, xpuTelemetryDevice) ||
+		slices.ContainsFunc(jobs, func(j Job) bool { return !j.Spec.Needs.cpuOnly() })
 	m.mu.Lock()
 	if m.telemetryDemand == demand {
 		m.mu.Unlock()
@@ -154,6 +153,11 @@ func (m *hostInventoryObserver) snapshotLocked() ([]MachineDevice, error) {
 					devices[i].Telemetry = sampled.Telemetry
 					if deviceTelemetryFresh(sampled.Telemetry, m.lane.clock.Now()) && sampled.Telemetry.FreeGB != nil {
 						devices[i].FreeMemoryGB = min(devices[i].FreeMemoryGB, *sampled.Telemetry.FreeGB)
+						// A fixed XPU allowance caps admission. A fresh device-wide
+						// reading still measures the physical headroom below that cap.
+						if xpuTelemetryDevice(devices[i]) {
+							devices[i].MemoryMeasured = true
+						}
 					}
 				}
 			}
