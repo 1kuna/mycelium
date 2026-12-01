@@ -101,4 +101,11 @@ func TestEfficiencyNumbersUseMeasuredSlotHours(t *testing.T) {
 		lines[2] != "60.0% GPU busy share outside production activity" {
 		t.Fatal(lines)
 	}
+	// Older queues return slot totals and restrictions without activity spans.
+	efficiency.Metrics = nil
+	report.nonProductionHours, report.nonProductionBusyHours = 0, 0
+	legacy := efficiency.EfficiencyLines("")
+	if legacy[0] != lines[0] || legacy[1] != lines[1] || legacy[2] != "unknown GPU busy share outside production activity" {
+		t.Fatal(legacy)
+	}
 }

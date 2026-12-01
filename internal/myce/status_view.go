@@ -264,36 +264,34 @@ func JobReasonDetail(j *Job) string {
 // JobStatusLine presents the current state and its most relevant reason and action.
 func JobStatusLine(j *Job) string {
 	blocker := observeJobReason(j)
-	reason, next := blocker.reason, ""
-	switch {
-	case blocker.hold != nil && blocker.hold.TargetLimit != nil:
-		limit := blocker.hold.TargetLimit
-		reason, next = limit.Reason, limit.Next
-	case j.Finding != nil && (j.DiagnosticCode == deadEndWait || blocker.hold == nil):
-		reason, next = j.Finding.What, j.Finding.Action
-	case blocker.hold != nil:
-		next = blocker.hold.Next
-	case j.HealthRecovery != nil:
-		reason, next = j.HealthRecovery.Summary, j.HealthRecovery.NextStep
-	}
 	line := JobState(j)
 	if j.Machine != "" {
 		line += " on " + j.Machine
 	}
-	if reason != "" {
-		line += ". " + strings.Join(strings.Fields(reason), " ")
+	if blocker.reason != "" {
+		line += ". " + strings.Join(strings.Fields(blocker.reason), " ")
 	}
-	if next != "" {
-		line += "; next: " + strings.Join(strings.Fields(next), " ")
+	if blocker.next != "" {
+		line += "; next: " + strings.Join(strings.Fields(blocker.next), " ")
 	}
 	return line
 }
 
 func jobReason(j *Job, detail bool) string {
-	if j.DiagnosticCode == deadEndWait && j.Finding != nil {
-		return j.Finding.Text()
+	blocker := observeJobReason(j)
+	if blocker.finding != nil && j.DiagnosticCode == deadEndWait {
+		return blocker.finding.Text()
 	}
-	reason := observeJobReason(j).text(j, true, detail)
+	reason := blocker.text(detail)
+	if recovery := j.HealthRecovery; recovery != nil && !blocker.recovery {
+		if reason != "" {
+			reason += "; "
+		}
+		reason += recovery.Summary
+		if recovery.NextStep != "" {
+			reason += "; " + recovery.NextStep
+		}
+	}
 	if j.State == "queued" && len(j.NativeIsolationRefusals) != 0 {
 		if reason != "" {
 			reason += "; "
@@ -312,7 +310,7 @@ func jobReason(j *Job, detail bool) string {
 		}
 		reason += isolation
 	}
-	if j.Finding != nil {
+	if detail && j.Finding != nil && blocker.finding == nil {
 		if reason != "" {
 			reason += "; "
 		}
@@ -339,15 +337,27 @@ func JobHold(j *Job) *Hold {
 // jobStatusReason selects the public blocker once. Its owner, next action and
 // evidence travel with the hold; formatting only decides which to show.
 type jobStatusReason struct {
-	hold   *Hold
-	reason string
+	hold         *Hold
+	finding      *JobFinding
+	reason, next string
+	recovery     bool
 }
 
 func observeJobReason(j *Job) jobStatusReason {
 	hold := JobHold(j)
+	switch {
+	case hold != nil && hold.TargetLimit != nil:
+		return jobStatusReason{hold: hold, reason: hold.TargetLimit.Reason, next: hold.TargetLimit.Next}
+	case j.Finding != nil && (hold == nil || j.DiagnosticCode == deadEndWait):
+		return jobStatusReason{finding: j.Finding, reason: j.Finding.What, next: j.Finding.Action}
+	case hold != nil && hold.Reason != "":
+		return jobStatusReason{hold: hold, reason: hold.Reason, next: hold.Next}
+	case hold == nil && j.HealthRecovery != nil:
+		return jobStatusReason{reason: j.HealthRecovery.Summary, next: j.HealthRecovery.NextStep, recovery: true}
+	}
 	reason := j.Reason
 	if hold != nil {
-		reason = hold.Reason
+		reason = ""
 	}
 	if reason == "" {
 		switch j.State {
@@ -359,30 +369,25 @@ func observeJobReason(j *Job) jobStatusReason {
 			reason = "waiting for this attempt to stop"
 		}
 	}
-	return jobStatusReason{hold, reason}
+	return jobStatusReason{hold: hold, reason: reason}
 }
 
-func (r jobStatusReason) text(j *Job, next, detail bool) string {
-	reason := r.reason
-	if r.hold != nil && next {
-		reason = r.hold.Text()
+func (r jobStatusReason) text(detail bool) string {
+	if r.finding != nil {
+		return r.finding.Text()
+	}
+	if r.hold != nil {
 		if detail {
-			reason = r.hold.FullText()
+			return r.hold.FullText()
 		}
-		if reason == "" {
-			reason = r.reason
-		}
-	}
-	if j.HealthRecovery != nil {
-		if reason != "" {
-			reason += "; "
-		}
-		reason += j.HealthRecovery.Summary
-		if j.HealthRecovery.NextStep != "" {
-			reason += "; " + j.HealthRecovery.NextStep
+		if text := r.hold.Text(); text != "" {
+			return text
 		}
 	}
-	return reason
+	if r.next != "" {
+		return r.reason + "; next: " + r.next
+	}
+	return r.reason
 }
 
 func JobWork(j *Job) string {
@@ -423,10 +428,6 @@ func (q *Queue) statusWaitingReason(j *Job) string {
 		}
 		return holdReason(j.Hold)
 	}
-	return statusWaitingText(j, j.Reason)
-}
-
-func (q *Queue) statusWaitingReasonDetail(j *Job) string {
 	return statusWaitingText(j, j.Reason)
 }
 
@@ -682,11 +683,16 @@ func (r *EfficiencyReport) efficiencyMetrics() EfficiencyMetrics {
 
 func (r *EfficiencyReport) EfficiencyLines(project string) []string {
 	idle, pins, busy := "unknown", "unknown", "unknown"
-	if r != nil && r.Metrics != nil {
-		if hours := r.Metrics.IdleCompatibleGPUHours; hours != nil {
+	if r != nil {
+		metrics := r.Metrics
+		if metrics == nil {
+			legacy := r.efficiencyMetrics()
+			metrics = &legacy
+		}
+		if hours := metrics.IdleCompatibleGPUHours; hours != nil {
 			idle = fmt.Sprintf("%.1f", *hours)
 		}
-		count := r.Metrics.UnjustifiedHostPins
+		count := metrics.UnjustifiedHostPins
 		if project != "" {
 			count = 0
 			for _, p := range r.Restrictions {
@@ -697,7 +703,7 @@ func (r *EfficiencyReport) EfficiencyLines(project string) []string {
 			}
 		}
 		pins = fmt.Sprint(count)
-		if share := r.Metrics.NonProductionGPUBusyShare; share != nil {
+		if share := metrics.NonProductionGPUBusyShare; share != nil {
 			busy = fmt.Sprintf("%.1f%%", *share*100)
 		}
 	}

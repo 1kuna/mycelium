@@ -194,10 +194,7 @@ func NewCompactStatus(s Snapshot) CompactStatus {
 	}
 	for _, j := range s.Jobs {
 		blocker := observeJobReason(j)
-		reason, next := blocker.text(j, false, false), ""
-		if blocker.hold != nil {
-			next = blocker.hold.Next
-		}
+		reason, next := blocker.reason, blocker.next
 		if compactJobGroup(j) == "paused" {
 			i := slices.IndexFunc(c.Paused, func(p CompactPaused) bool { return p.Project == j.Spec.Project && p.Reason == reason })
 			if i < 0 {
@@ -299,7 +296,8 @@ func (c CompactStatus) Lines(full bool) []string {
 		} else if j.Since != nil && (j.State == "running" || j.State == "stopping") {
 			line += " running for " + elapsed(*j.Since, c.Now)
 		}
-		if j.Reason != "" {
+		findingIsReason := j.Finding != nil && j.Finding.What == j.Reason && j.Finding.Action == j.Next
+		if j.Reason != "" && !findingIsReason {
 			line += "; " + compactLine(j.Reason)
 		}
 		if j.Stall != nil {
@@ -311,7 +309,7 @@ func (c CompactStatus) Lines(full bool) []string {
 		out = append(out, line)
 		if j.PlacementNotice != nil {
 			out = append(out, "  placement notice: "+j.PlacementNotice.String())
-		} else if j.Next != "" {
+		} else if j.Next != "" && !findingIsReason {
 			// Never clipped: the one action for this wait.
 			out = append(out, "  next: "+j.Next)
 		}

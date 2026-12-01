@@ -104,32 +104,6 @@ func (q *Queue) parityHostListHolds(j *Job, m *Machine) bool {
 	return !q.commandDiscoveryProduction(j) && j.Spec.ExtensionCheck == nil && production && !q.productionParityAllowed(j, m)
 }
 
-// Variant parity that holds this job on every qualified host, from the first
-// such host's reason.
-func (q *Queue) variantParityWait(j *Job) *Hold {
-	if q.commandDiscoveryProduction(j) {
-		return newHold("production_parity", commandDiscoveryParityAction)
-	}
-	_, hasPolicy := q.parityApprovals(j.Spec.Project, j.Spec.workType())
-	if !jobHasVariants(j) && !hasPolicy {
-		return nil
-	}
-	var first *Hold
-	for _, m := range q.plannerMachines() {
-		if !q.jobAllowsMachine(j, m.ID) || qualifiedExtension(j, m) == nil {
-			continue
-		}
-		h := q.variantParityHold(j, m)
-		if h == nil {
-			return nil
-		}
-		if first == nil {
-			first = h
-		}
-	}
-	return first
-}
-
 // variantParityHold is the per-target parity check: the owner's host list
 // holds, or the variant needs reference-output parity.
 func (q *Queue) variantParityHold(j *Job, m *Machine) *Hold {

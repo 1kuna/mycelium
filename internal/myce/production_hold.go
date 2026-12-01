@@ -265,10 +265,6 @@ func (q *Queue) placementPolicyAllowed(j *Job, m *Machine, _ bool) bool {
 	return q.reservationAllows(j, m) && q.executionPolicyHold(j, m) == nil
 }
 
-func (q *Queue) placementPolicyWithoutReservation(j *Job, m *Machine) bool {
-	return q.executionPolicyHold(j, m) == nil
-}
-
 func (q *Queue) executionPolicyHold(j *Job, m *Machine) *Hold {
 	if q.workerSuspect(m, q.clock.Now()) && !currentExecutionOn(j, m) && !q.maintenanceBlocked(hostID(m)) {
 		return newHold("host_unavailable", "worker contact is stale")
