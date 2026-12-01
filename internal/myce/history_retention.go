@@ -196,14 +196,13 @@ func (q *Queue) pruneJobHistory(requestContexts ...context.Context) error {
 					q.s.RetiredJobFiles[hash] = true
 				}
 			}
-			// A keyed answer keeps replaying the same job ID and final state,
-			// not the full record it would otherwise retain.
+			q.deleteJob(id)
+			// Deletion records the last job answer. Keep the compact replay.
 			if digest := q.records.bindings[id]; digest != "" {
 				if r := q.touchSubmission(digest); r != nil && r.Kind == submissionBinding {
 					r.Job, r.FileCustodyPruned = replayJob(c.job), true
 				}
 			}
-			q.deleteJob(id)
 			expired = append(expired, c.row)
 		}
 		return nil
