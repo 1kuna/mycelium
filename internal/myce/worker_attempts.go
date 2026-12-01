@@ -1426,6 +1426,9 @@ func (w Worker) runAttempts(stop context.Context, stopLocally context.CancelFunc
 			if runtime.GOOS == "linux" && w.memoryCeilings != nil &&
 				w.Client.measuredLinuxRAM != nil && w.Client.measuredLinuxRAM.Load() {
 				m.Capabilities = append(m.Capabilities, measuredLinuxRAMCapability)
+				if w.supportsMemoryStops() && cardStopKeep("xpu") > 0 {
+					m.Capabilities = append(m.Capabilities, measuredXPUCardCapability)
+				}
 			}
 			if w.modelSnapshots != nil {
 				// Any worker with a snapshot cache fetches missing snapshots itself.

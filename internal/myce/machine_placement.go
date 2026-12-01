@@ -31,13 +31,26 @@ func (q *Queue) machineTargets(m *Machine) []*Machine {
 	out := []*Machine{cpuMachineView(m)}
 	for _, d := range m.Devices {
 		target := d.machine(*m)
+		target.Models = nil
 		reserved := 0.0
+		measured := measuredXPUCard(&target)
 		for _, j := range q.liveJobs() {
 			if batchReservesCapacity(j) && batchOnTarget(j, &target) {
-				charge := max(deviceShareGB(j), q.hostMemorySamples[j.Machine][jobKey(*j)].devicePeakGB)
-				reserved += charge
 				target.batchTenants++
+				if !measured {
+					reserved += max(deviceShareGB(j), q.hostMemorySamples[j.Machine][jobKey(*j)].devicePeakGB)
+				}
 			}
+		}
+		if measured {
+			q.applyMeasuredCardRoom(&target, d)
+			for _, slot := range q.s.ModelSlots {
+				if slotOnTarget(slot, &target) && slot.State == "ready" {
+					target.Models = append(target.Models, slot.Model)
+				}
+			}
+			out = append(out, &target)
+			continue
 		}
 		for _, r := range q.s.HostReleases {
 			if r.Machine != m.ID || !r.onDevice(d.ID) {
@@ -49,7 +62,6 @@ func (q *Queue) machineTargets(m *Machine) []*Machine {
 			}
 			reserved += r.MemoryGB
 		}
-		target.Models = nil
 		for _, slot := range q.s.ModelSlots {
 			if slotOnTarget(slot, &target) {
 				if slotReservesMemory(slot) {

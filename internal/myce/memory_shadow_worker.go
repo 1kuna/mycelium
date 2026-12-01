@@ -137,8 +137,12 @@ func (s *workerMemoryShadow) sample(w Worker, m *Machine, raw float64, jobs []Jo
 			continue
 		}
 		pool := MemoryShadowPool{Name: "card/" + card.ID, CapacityGB: card.TotalMemoryGB}
+		target := card.machine(*m)
+		measured := measuredXPUCard(&target)
 		if card.Reason == "" && card.TotalMemoryGB > 0 {
-			pool.FreeGB = card.rawFreeGB
+			if !measured {
+				pool.FreeGB = card.rawFreeGB
+			}
 			if deviceTelemetryFresh(card.Telemetry, at) && card.Telemetry.rawFreeGB != nil {
 				pool.FreeGB = card.Telemetry.rawFreeGB
 			}
@@ -148,7 +152,7 @@ func (s *workerMemoryShadow) sample(w Worker, m *Machine, raw float64, jobs []Jo
 			pool.FreeGB = &free
 		}
 		pool.KeepGB = card.ReserveMemoryGB
-		if w.supportsMemoryStops() {
+		if w.supportsMemoryStops() && (card.Platform != "xpu" || measured) {
 			pool.KeepGB += cardStopKeep(card.Platform)
 		}
 		if pool.FreeGB != nil {
