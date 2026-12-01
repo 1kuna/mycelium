@@ -17,9 +17,7 @@ func serveAcceptedCheckpoint(w http.ResponseWriter, r *http.Request, store *File
 			serveStoredJobFileBlob(w, r, store, jobfiles.Store{Dir: store.root}, ref.SHA256, false)
 			return
 		}
-		store.restoreMissing(ref.SHA256)
-		blobs := jobfiles.Store{Dir: store.root}
-		f, err := blobs.Open(r.Context(), jobfiles.Ref(ref))
+		f, err := store.openVerifiedBlob(r.Context(), ref)
 		if err == nil {
 			defer f.Close()
 			serveAcceptedCheckpointBlob(w, r, f, ref)

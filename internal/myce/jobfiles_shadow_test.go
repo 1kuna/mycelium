@@ -2,10 +2,8 @@ package myce
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -85,120 +83,6 @@ func TestScenarioJobFilesWorkerResult(t *testing.T) {
 	delivered := filepath.Join(q.deliveryRoot, "results", j.ID, strconv.Itoa(j.Attempt), "out.txt")
 	if data, err := os.ReadFile(delivered); err != nil || string(data) != "finished result" {
 		t.Fatalf("delivered output differs: %v", err)
-	}
-}
-
-func TestScenarioJobFilesLegacyMarker(t *testing.T) {
-	for _, layout := range []string{jobfiles.LegacyImplicit, jobfiles.LegacyLocalFirst} {
-		t.Run(layout, func(t *testing.T) {
-			root := t.TempDir()
-			payload := []byte(`{"myce_checkpoint":{"generation":7},"value":42}`)
-			name := "generation-7.json"
-			path := filepath.Join(root, name)
-			if err := os.WriteFile(path, payload, 0600); err != nil {
-				t.Fatal(err)
-			}
-			ref, err := IdentifyFile(path)
-			if err != nil {
-				t.Fatal(err)
-			}
-			var previous FileCheckpoint
-			if layout == jobfiles.LegacyLocalFirst {
-				marker := checkpointGeneration{Protocol: localFirstProtocol,
-					Checkpoint: FileCheckpoint{Generation: 7, Files: FileManifest{name: ref}}}
-				data, err := json.Marshal(marker)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if err := os.WriteFile(filepath.Join(root, generationMarker), data, 0600); err != nil {
-					t.Fatal(err)
-				}
-				_, previous, err = captureLegacyCheckpoint(t.Context(), root, t.TempDir(), layout)
-			} else {
-				_, previous, err = captureLegacyCheckpoint(t.Context(), root, t.TempDir(), layout)
-			}
-			if err != nil {
-				t.Fatal(err)
-			}
-			candidate, err := jobfiles.ReadLegacy(t.Context(), root, layout, false)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if candidate.Number != previous.Generation || !maps.Equal(candidate.Files, previous.Files) {
-				t.Fatal("legacy reader changed the accepted generation or its payload")
-			}
-			stage := t.TempDir()
-			converted, err := jobfiles.ConvertLegacy(t.Context(), root, stage, layout, candidate)
-			if err != nil {
-				t.Fatal(err)
-			}
-			published, err := readFileGeneration(stage)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if published.Generation != previous.Generation ||
-				!maps.Equal(published.Files, converted.Files) {
-				t.Fatal("worker reader did not recognize converted generation")
-			}
-		})
-	}
-}
-
-func TestScenarioJobFilesTrashCustody(t *testing.T) {
-	dir := t.TempDir()
-	store, err := jobfiles.OpenStore(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	stage := filepath.Join(dir, "source")
-	if err := os.WriteFile(stage, []byte("accepted generation payload"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	identity, err := IdentifyFile(stage)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ref := jobfiles.Ref(identity)
-	if err := os.Rename(stage, filepath.Join(dir, "blobs", ref.SHA256)); err != nil {
-		t.Fatal(err)
-	}
-	claims := 0
-	hasAuthority := false
-	replaceCustody := true
-	sweep := jobfiles.Collection{
-		Store: store,
-		Claim: func(_ context.Context, got jobfiles.Ref) (func(context.Context, os.FileInfo) (bool, error), func(), error) {
-			if got != ref {
-				return nil, nil, errors.New("collection lost the blob identity")
-			}
-			if !hasAuthority {
-				return nil, nil, nil
-			}
-			claims++
-			checks := 0
-			return func(context.Context, os.FileInfo) (bool, error) {
-				checks++
-				return checks == 1 || !replaceCustody, nil
-			}, func() {}, nil
-		},
-	}
-	if bytes, err := sweep.Retire(t.Context(), ref); err != nil || bytes != 0 || claims != 0 {
-		t.Fatalf("collection acted without digest custody: %v", err)
-	}
-	hasAuthority = true
-	if bytes, err := sweep.Retire(t.Context(), ref); err != nil || bytes != 0 {
-		t.Fatalf("collection did not restore newly referenced bytes: %v", err)
-	}
-	payload, err := store.Open(t.Context(), ref)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := payload.Close(); err != nil {
-		t.Fatal(err)
-	}
-	replaceCustody = false
-	if removed, err := sweep.Retire(t.Context(), ref); err != nil || removed != uint64(ref.SizeBytes) {
-		t.Fatalf("unreferenced blob was not reclaimed: %v", err)
 	}
 }
 

@@ -372,6 +372,11 @@ def select(base):
                 core.update(('TestDownloadFileRelativeSymlinkedCWD',
                              'TestInputStagingOutageSurvivesAcknowledgementAndReopen',
                              'TestLocalFilesQueueStoreAndLateMirrorFence'))
+            if path.name in ('custody.go', 'jobfiles_adapter.go'):
+                core.add('TestLocalFilesPublicationAllowsUnrelatedFileRetirement')
+            if path.name == 'jobfiles_worker.go':
+                core.update(('TestSmallOutputPublicationChangedSourceAndFence',
+                             'TestSmallOutputPublicationRequestsAndResume'))
             if path.name in ('blobs.go', 'jobfiles_adapter.go'):
                 core.add('TestStagingStorageErrorSurvivesHead')
             if path.name in ('checkpoint_legacy.go', 'checkpoint_legacy_compat.go'):

@@ -1,7 +1,6 @@
 package myce
 
 import (
-	"context"
 	"errors"
 	"strings"
 	"sync"
@@ -18,10 +17,6 @@ type FileCache struct {
 	automatic bool
 	diskProbe func(string) (DiskReading, error)
 	mu        sync.Mutex
-}
-
-func (c *FileCache) copyTo(ctx context.Context, ref FileRef, dest string) (stageErr error) {
-	return stageJobFile(ctx, c, ref, dest)
 }
 
 func validateJobFiles(s Spec) error {

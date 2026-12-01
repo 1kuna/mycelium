@@ -296,6 +296,66 @@ func TestLocalFilesQueueStoreAndLateMirrorFence(t *testing.T) {
 	}
 }
 
+func TestLocalFilesPublicationAllowsUnrelatedFileRetirement(t *testing.T) {
+	q, clock, client := retentionFixture(t)
+	if err := q.ConfigureFileStore(t.TempDir(), 64<<20, true); err != nil {
+		t.Fatal(err)
+	}
+	j, _ := fileGenerationAssignment(t, q)
+	save := writeFileGeneration(t, j, 1)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	for name, ref := range save.Files {
+		if err := client.UploadJobInput(ctx, filepath.Join(attemptCheckpoint(j), name), ref); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, orphan := retentionJobInput(t, client, "unrelated expired upload")
+	clock.Advance(testFileRetention + time.Nanosecond)
+	paused := make(chan struct{})
+	resume := make(chan struct{})
+	q.files.syncDir = func(dir string) error {
+		close(paused)
+		select {
+		case <-resume:
+			return syncWorkerDir(dir)
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	done := make(chan error, 1)
+	joined := make(chan struct{})
+	defer func() {
+		cancel()
+		<-joined
+	}()
+	go func() {
+		defer close(joined)
+		done <- client.Call(ctx, "POST", "/api/files/checkpoint", checkpointPublication{Result: result(&j, true), Checkpoint: save}, nil)
+	}()
+	select {
+	case <-paused:
+	case err := <-done:
+		t.Fatalf("checkpoint publication did not reach its durability barrier: %v", err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	err := q.reclaimPublishedFilesContext(ctx)
+	_, orphanErr := os.Lstat(q.files.blob(orphan))
+	close(resume)
+	if publishErr := <-done; publishErr != nil {
+		t.Fatal(publishErr)
+	}
+	if err != nil || !errors.Is(orphanErr, os.ErrNotExist) {
+		t.Fatalf("checkpoint delayed unrelated retirement: %v %v", err, orphanErr)
+	}
+	for name, ref := range save.Files {
+		if err := q.files.verify(ctx, ref); err != nil {
+			t.Fatalf("retirement removed checkpoint file %s: %v", name, err)
+		}
+	}
+}
+
 func TestLocalFilesExpiredStopRetainsPublicationFence(t *testing.T) {
 	q, clock := fixture(t)
 	j, _ := fileGenerationAssignment(t, q)

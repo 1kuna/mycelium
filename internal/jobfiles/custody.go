@@ -51,6 +51,28 @@ func (c *Custody) Protect(ctx context.Context, digest string) (func(), error) {
 	}
 }
 
+// ProtectManifest keeps each unique digest stable through verification and commit.
+func (c *Custody) ProtectManifest(ctx context.Context, files Manifest) (func(), error) {
+	releases := make(map[string]func(), len(files))
+	releaseAll := func() {
+		for _, release := range releases {
+			release()
+		}
+	}
+	for _, ref := range files {
+		if releases[ref.SHA256] != nil {
+			continue
+		}
+		release, err := c.Protect(ctx, ref.SHA256)
+		if err != nil {
+			releaseAll()
+			return nil, err
+		}
+		releases[ref.SHA256] = release
+	}
+	return releaseAll, nil
+}
+
 func (c *Custody) TryRetire(digest string) (release func()) {
 	c.mu.Lock()
 	defer c.mu.Unlock()

@@ -187,7 +187,10 @@ func jobFileGenerationStateLocked(q *Queue, j *Job, p checkpointPublication) (jo
 	return state, err
 }
 
-func publishJobFileGeneration(ctx context.Context, q *Queue, store jobfiles.Store, p checkpointPublication) error {
+func (q *Queue) publishJobFileGeneration(ctx context.Context, store *FileStore, p checkpointPublication) error {
+	if store == nil {
+		return sharedFileStoreUnready()
+	}
 	q.mu.RLock()
 	state, err := jobFileGenerationStateLocked(q, q.s.Jobs[p.ID], p)
 	q.mu.RUnlock()
@@ -196,19 +199,23 @@ func publishJobFileGeneration(ctx context.Context, q *Queue, store jobfiles.Stor
 	}
 	var seconds float64
 	if len(p.Checkpoint.Files) != 0 {
-		seconds, err = jobfiles.VerifyGeneration(ctx, jobFileGeneration(p.Checkpoint),
-			func(ctx context.Context, ref jobfiles.Ref) (*os.File, error) {
-				q.files.restoreMissing(ref.SHA256)
-				return store.Open(ctx, ref)
-			})
+		release, err := store.publication.ProtectManifest(ctx, p.Checkpoint.Files)
 		if err != nil {
 			return err
 		}
-		if err := q.files.syncDir(filepath.Join(q.files.root, "blobs")); err != nil {
+		defer release()
+		seconds, err = jobfiles.VerifyGeneration(ctx, jobFileGeneration(p.Checkpoint), store.openVerifiedBlob)
+		if err != nil {
+			return err
+		}
+		if err := store.syncDir(filepath.Join(store.root, "blobs")); err != nil {
 			return err
 		}
 	}
 	return q.updateRequest(ctx, func() error {
+		if q.files != store {
+			return ErrStale
+		}
 		j := q.touchJob(p.ID)
 		state, err := jobFileGenerationStateLocked(q, j, p)
 		if err != nil || state != jobfiles.GenerationUpload {
@@ -383,22 +390,11 @@ func (a API) serveJobFilesBlob(w http.ResponseWriter, r *http.Request, path stri
 	serveJobFileBlob(w, r, q, jobfiles.Store{Dir: q.files.root}, path)
 }
 
-func (q *Queue) publishCurrentJobFileGeneration(ctx context.Context, store *FileStore, p checkpointPublication) error {
-	if store == nil {
-		return sharedFileStoreUnready()
-	}
-	return publishJobFileGeneration(ctx, q, jobfiles.Store{Dir: store.root}, p)
-}
-
 func publishOutputDelivery(j Job, previous *FileStore, root string, progress func()) error {
 	if previous == nil {
 		return ErrStale
 	}
-	store := jobfiles.Store{Dir: previous.root}
-	return publishJobFileMirror(j, root, func(ctx context.Context, ref jobfiles.Ref) (*os.File, error) {
-		previous.restoreMissing(ref.SHA256)
-		return store.Open(ctx, ref)
-	}, progress)
+	return publishJobFileMirror(j, root, previous.openVerifiedBlob, progress)
 }
 
 func respondJobFileUpload(w http.ResponseWriter, err error) {

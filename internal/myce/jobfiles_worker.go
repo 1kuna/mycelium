@@ -10,7 +10,7 @@ import (
 	"mycelium/internal/jobfiles"
 )
 
-func stageJobFile(ctx context.Context, c *FileCache, ref FileRef, dest string) error {
+func (c *FileCache) copyTo(ctx context.Context, ref FileRef, dest string) error {
 	c.mu.Lock()
 	locks, key, err := c.collectionLockStorage()
 	c.mu.Unlock()
@@ -61,7 +61,8 @@ func stageJobFile(ctx context.Context, c *FileCache, ref FileRef, dest string) e
 	return withStagingCause("", ref, "cache_staging", err)
 }
 
-func publishJobResults(ctx context.Context, w Worker, j Job, parent, root string, step, outputName *string) (FileManifest, bool, error) {
+func (w Worker) publishOutputFiles(ctx context.Context, j Job, parent string, step, outputName *string) (FileManifest, bool, error) {
+	root := filepath.Join(attemptPublicationRoot(j, parent), "outputs")
 	*step, *outputName = "output_upload", ""
 	if !modelRootLocalFilesystem(parent) {
 		return nil, false, errors.New("result staging requires local worker storage")

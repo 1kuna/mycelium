@@ -228,12 +228,23 @@ func (s *FileStore) restoreBlob(ctx context.Context, hash string) error {
 	return err
 }
 
-func (s *FileStore) verify(ctx context.Context, ref FileRef) error {
-	err := verifyFile(ctx, s.blob(ref), ref)
+func (s *FileStore) openVerifiedBlob(ctx context.Context, ref FileRef) (*os.File, error) {
+	store := jobfiles.Store{Dir: s.root}
+	f, err := store.Open(ctx, ref)
 	if errors.Is(err, os.ErrNotExist) && s.restoreBlob(ctx, ref.SHA256) == nil {
-		err = verifyFile(ctx, s.blob(ref), ref)
+		return store.Open(ctx, ref)
 	}
-	return err
+	return f, err
+}
+
+func (s *FileStore) verify(ctx context.Context, ref FileRef) (verifyErr error) {
+	done := stagingMeasure(ctx, stageVerify)
+	defer func() { done(verifyErr) }()
+	f, err := s.openVerifiedBlob(ctx, ref)
+	if err != nil {
+		return err
+	}
+	return f.Close()
 }
 
 func (s *FileStore) uploadInputClaim(ctx context.Context, ref FileRef, allocate bool) (context.Context, error) {
