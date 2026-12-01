@@ -771,15 +771,18 @@ func (q *Queue) callRoom(m *Machine, c *ModelCall) (*placementPlan, planner.Reas
 			return nil, engineSlotWait(s) // Exact unload is still owed.
 		}
 	}
-	if room := q.roomPlan(job, m, false); room != nil {
-		return room, planner.Reason{Kind: planner.Preparing, Detail: "waiting to load the model"}
-	}
-	if why := q.modelLoadDiskHeadroomReason(model, m); why != "" {
-		return nil, planner.Reason{Kind: planner.NeedsOwner, Code: "disk_headroom", Pool: "disk", Detail: why}
+	room := q.roomPlan(job, m, false)
+	if room == nil {
+		if why := q.modelLoadDiskHeadroomReason(model, m); why != "" {
+			return nil, planner.Reason{Kind: planner.NeedsOwner, Code: "disk_headroom", Pool: "disk", Detail: why}
+		}
 	}
 	if !hostFits(m, model.MemoryGB, model.HostMemoryGB) {
-		return nil, planner.Reason{Kind: planner.WaitingForMemory, Pool: "ram", Measured: m.HostMemoryMeasured,
+		return room, planner.Reason{Kind: planner.WaitingForMemory, Pool: "ram", Measured: m.HostMemoryMeasured,
 			Need: plannerBytes(hostNeed(m, model.MemoryGB, model.HostMemoryGB)), Available: plannerBytes(m.FreeHostMemoryGB)}
+	}
+	if room != nil {
+		return room, planner.Reason{Kind: planner.Preparing, Detail: "waiting to load the model"}
 	}
 	return nil, planner.Reason{Kind: planner.StartingSoon}
 }

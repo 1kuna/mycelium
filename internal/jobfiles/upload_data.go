@@ -42,7 +42,8 @@ func loadDigest(root *os.Root, path string, data *os.File) (int64, hash.Hash) {
 	}
 	lastWrite, known := uploadChangeTime(before)
 	recorded, stamped := uploadChangeTime(record)
-	if !known || !stamped || lastWrite.After(recorded) {
+	// A write in the sidecar's clock tick can have the same change time.
+	if !known || !stamped || !lastWrite.Before(recorded) {
 		return 0, h
 	}
 	b, err := io.ReadAll(io.LimitReader(f, 512))
