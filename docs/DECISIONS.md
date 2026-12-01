@@ -51,7 +51,7 @@ The [approved design](design-proposal.md) is the product spec. This file holds o
 </details>
 
 ### 3. Mycelium owns placement
-<a id="my-31"></a><a id="my-07"></a><a id="my-18"></a><a id="my-19"></a><a id="my-30"></a><a id="my-50"></a><a id="my-51"></a><a id="my-56"></a>
+<a id="my-31"></a><a id="my-07"></a><a id="my-18"></a><a id="my-19"></a><a id="my-30"></a><a id="my-50"></a><a id="my-51"></a><a id="my-56"></a><a id="my-68"></a>
 
 - Telemetry is integral. Mycelium alone decides which machine runs work, which and how many devices it uses, and when work moves, and improves from its own measurements. Host and device pins are an optional, situational feature. (MY-31)
 - Place work on the least valuable machine that fits; keep scarce machines for work only they can do. (MY-18) When work can run only on a scarce machine, portable work there moves elsewhere through checkpoint/requeue. (MY-26)
@@ -63,6 +63,7 @@ The [approved design](design-proposal.md) is the product spec. This file holds o
 - When production needs a machine, Mycelium pauses lower-priority work there or moves it, so production doesn't wait. The consumer skill tells agents to save progress and explains the risk of not doing so. (MY-56)
 - Within one project and tier, work whose earlier stages are done goes ahead of that project's new root work.
 - Production approval names what the work needs or is compatible with (Mac, CUDA, Arm, x86), never a specific machine. (MY-51)
+- The robotics consumer's work ranks above the social-media consumer's; the queue policy weights it higher (revision 108). (MY-68)
 
 <details><summary>Sources</summary>
 
@@ -74,6 +75,7 @@ The [approved design](design-proposal.md) is the product spec. This file holds o
 - MY-56, 2026-11-16: “we can pause other projects or move them to other machines when [the production consumer] needs to run so we don't spend time waiting.” 2026-11-23: “we should encourage agents to always add a way to make their work saved in case of stoppage with them being made known of the risk of not doing so in their skill file.”
 - Stage ordering, 2026-11-23: “uhh, yes? but i don't really understand”.
 - MY-51, 2026-11-12: “something like just naming what it needs. mac, cuda, arm, x86, whatever. … definitely not naming specific boxes absolutely not.”
+- MY-68, 2026-12-01, relayed by the robotics orchestrator: “your work takes priority over [the social-media consumer]'s stuff so set your jobs higher than it”. Applied as project weight 4 versus 1 in queue policy revision 108; other projects unchanged.
 
 </details>
 
