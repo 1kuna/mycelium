@@ -187,8 +187,8 @@ func (q *Queue) queuedCapacityStatus(j *Job, scans ...*placementScan) (waiting, 
 		}
 		room := *m
 		if maintenance {
-			// Maintenance may restart the worker; its absence is part of the
-			// drain, not evidence that this qualified route stopped existing.
+			// The inventory may go stale during maintenance. Keep using the
+			// qualified route to detect a temporary capacity wait.
 			room.Gone, room.Leaving = false, false
 		}
 		room.FreeCPUCores, room.CPUInUseCores = room.EffectiveCPUCores, 0
