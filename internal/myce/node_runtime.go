@@ -13,9 +13,10 @@ import (
 
 // NodeRuntime starts the foreground worker, queue or disposable dev runtime.
 type NodeRuntime struct {
-	Queue  QueueServiceConfig
-	Worker WorkerStartup
-	Dev    DevConfig
+	Settings ServiceConfig
+	Queue    QueueServiceConfig
+	Worker   WorkerStartup
+	Dev      DevConfig
 
 	SharedQueueProof                        bool
 	EnvironmentFile, ModelFile              string
@@ -26,6 +27,7 @@ type NodeRuntime struct {
 }
 
 func (opts NodeRuntime) Start(ctx context.Context, command string, positionals int, explicit map[string]bool, out, notice io.Writer) error {
+	opts.applyServiceSettings()
 	queue, worker, dev := opts.Queue, opts.Worker, opts.Dev
 	w, m := &worker.Worker, &worker.Worker.Machine
 	if command == "join" {
@@ -172,4 +174,82 @@ func (opts NodeRuntime) Start(ctx context.Context, command string, positionals i
 	default:
 		return fmt.Errorf("unknown command %q", command)
 	}
+}
+
+// RuntimeServiceDefaults are the defaults for caller-started processes.
+func RuntimeServiceDefaults() ServiceConfig {
+	host, _ := os.Hostname()
+	queue := os.Getenv("MYCE_QUEUE")
+	if queue == "" {
+		queue = "http://127.0.0.1:7331"
+	}
+	return ServiceConfig{
+		Name: host, HostID: host, Queue: queue, JoiningFile: os.Getenv("MYCE_JOINING_FILE"),
+		Listen: "127.0.0.1:7331", DB: "myce-state/myce.db", ModelListen: "127.0.0.1:0",
+		LogRetention: DefaultLogRetention, UploadSpoolBytes: DefaultUploadSpoolBytes,
+		FileStoreBytes: 100 << 30, ModelCacheBytes: 100 << 30, Heartbeat: time.Second,
+		Detection: Detection{MemoryMode: "auto"}, ProductionInfrastructureRetries: DefaultProductionInfrastructureRetries,
+		RestartGrace: RestartGrace,
+	}
+}
+
+func (opts *NodeRuntime) applyServiceSettings() {
+	c := opts.Settings
+	queue, worker := &opts.Queue, &opts.Worker
+	w, m := &worker.Worker, &worker.Worker.Machine
+	worker.JoiningFile = c.JoiningFile
+	queue.DiscoveryListen = c.DiscoveryListen
+	queue.HostConfigPath = c.HostConfig
+	queue.ProjectConfigPath = c.ProjectConfig
+	queue.Endpoint = c.Queue
+	queue.Address = c.Listen
+	queue.Database = c.DB
+	queue.SharedAuthority = c.SharedAuthority
+	queue.SharedAuthorityPasswordFile = c.SharedAuthorityPasswordFile
+	queue.UploadSpoolDir = c.UploadSpoolDir
+	queue.LogRetention = c.LogRetention
+	queue.UploadSpoolBytes = c.UploadSpoolBytes
+	queue.OutputDeliveryRoot = c.OutputDeliveryRoot
+	queue.FileStore = c.FileStore
+	queue.FileStoreProductionReserve = c.FileStoreProductionReserve
+	queue.FileStoreBytes = c.FileStoreBytes
+	w.FileCacheLimit = c.FileCacheBytes
+	w.CacheRoot = c.ModelCache
+	w.SecretRoot = c.SecretRoot
+	w.ModelRoot = c.ModelRoot
+	w.CacheLimit = c.ModelCacheBytes
+	opts.Heartbeat = c.Heartbeat
+	worker.MemoryMode = c.Detection.MemoryMode
+	m.CPUReserveCores = c.CPUReserveCores
+	m.CPUBudgetCores = c.CPUBudgetCores
+	m.HostMemoryBudgetGB = c.HostMemoryBudgetGB
+	m.HostMemoryBudgetMeasured = c.HostMemoryBudgetMeasured
+	m.MemoryCeilingSlackGB = c.MemoryCeilingSlackGB
+	w.RequireMemoryCeilings = c.RequireMemoryCeilings
+	w.MemorySwapMaxBytes = c.MemorySwapMaxBytes
+	w.GPUTelemetryHelper = c.GPUTelemetryHelper
+	w.HostMemoryReserveGB = c.ReserveHostMemoryGB
+	m.ReservedMemoryGB = c.Detection.ReserveGB
+	queue.ProductionRetries = c.ProductionInfrastructureRetries
+	queue.ProductionLossTimeout = c.ProductionLossTimeout
+	queue.DeadlineLossTimeout = c.DeadlineLossTimeout
+	queue.ExperimentLossTimeout = c.ExperimentLossTimeout
+	queue.RestartGrace = c.RestartGrace
+	w.StateDir = c.State
+	m.ID = c.Name
+	opts.HostID = c.HostID
+	m.Device = c.Device
+	opts.GPU = c.Detection.Platform
+	m.FreeMemoryGB = c.Detection.MemoryGB
+	opts.EnvironmentFile = c.EnvironmentCatalog
+	w.EnvironmentSourceRoot = c.EnvironmentRoot
+	w.EnvironmentRoot = c.EnvironmentCache
+	opts.EnvironmentLimit = c.EnvironmentCacheBytes
+	opts.ModelFile = c.ModelCatalog
+	w.ModelListen = c.ModelListen
+	w.ModelAdvertise = c.ModelAdvertise
+	w.Enrollment = c.Enrollment
+	w.DailyUse = c.DailyUse
+	w.Laptop = c.Laptop
+	w.Desktop = c.Desktop
 }
