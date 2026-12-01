@@ -264,6 +264,7 @@ func (q *Queue) idleObservations(trace *admissionTrace, now time.Time, previous 
 	}
 	q.memoryPlanning = newMemoryPlanningCache()
 	defer q.memoizeExtensionQualifications(nil)()
+	scan := q.placementScan()
 	for _, host := range slices.Sorted(maps.Keys(hosts)) {
 		members := hosts[host]
 		slices.SortFunc(members, func(a, b *Machine) int { return strings.Compare(a.ID, b.ID) })
@@ -309,7 +310,7 @@ func (q *Queue) idleObservations(trace *admissionTrace, now time.Time, previous 
 		for _, row := range e.Targets {
 			t := targets[row.Machine+"/"+row.Device]
 			if len(t.groupMembers) == 0 {
-				result[slotIdleSeries(t)] = q.observeSlot(q.s.Machines[t.ID], t, slotDemand[t], jobs, readyWorker[t.ID], validUntil[t.ID], result)
+				result[slotIdleSeries(t)] = q.observeSlot(q.s.Machines[t.ID], t, slotDemand[t], jobs, readyWorker[t.ID], validUntil[t.ID], result, scan)
 			}
 		}
 	}

@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"strings"
 	"time"
+
+	"mycelium/internal/planner"
 )
 
 const (
@@ -69,7 +71,7 @@ type idleSlotDemand struct {
 	rows   []IdleDemand
 }
 
-func (q *Queue) observeSlot(m, target *Machine, demand []idleSlotDemand, jobs map[string]*Job, fresh bool, until time.Time, fits map[idleSeries]idleObservation) (e idleObservation) {
+func (q *Queue) observeSlot(m, target *Machine, demand []idleSlotDemand, jobs map[string]*Job, fresh bool, until time.Time, fits map[idleSeries]idleObservation, scan *placementScan) (e idleObservation) {
 	now := q.clock.Now()
 	e = idleObservation{HostIdleEvidence: HostIdleEvidence{Class: target.GPU}, validUntil: until, inventoryUntil: until}
 	switch {
@@ -133,7 +135,7 @@ func (q *Queue) observeSlot(m, target *Machine, demand []idleSlotDemand, jobs ma
 				continue
 			}
 			waiting = true
-			refusal, decisionUntil := q.observeSlotRefusal(j, route.target, d.Decision)
+			refusal, decisionUntil := q.observeSlotRefusal(j, route.target, d.Decision, scan)
 			cause := refusalCause(refusal.Predicate)
 			if cause == "memory" && refusal.Predicate != predicateWorkerMemoryContract && refusal.Predicate != predicateSlotPoolCustody || refusal.Predicate == predicateHostBackfill {
 				kind := ""
@@ -205,7 +207,7 @@ func refusalCause(p AdmissionPredicate) string {
 	switch p {
 	case "":
 		return ""
-	case predicateSlotHostMemory, predicateSlotDeviceMemory, predicateSlotPoolCustody, predicateWorkerMemoryContract, predicateLaunchCapacity,
+	case predicateSlotHostMemory, predicateSlotDeviceMemory, predicateSlotPoolCustody, predicateWorkerMemoryContract, predicateLaunchCapacity, "memory_capacity",
 		"device_budget", "aggregate_host_allowance", "configured_host_allowance", "live_host_ram", "live_host_growth",
 		"live_gpu_memory", memoryWaitReason, "exploratory_capacity_unavailable", "custodian_ledger_read_failed",
 		"exploratory_host_memory_unavailable", "exploratory_memory_room":
@@ -216,12 +218,12 @@ func refusalCause(p AdmissionPredicate) string {
 		return "scratch_disk"
 	case predicateSlotInputCache:
 		return "staging"
-	case predicateStorageRoot, predicateCheckpoint:
+	case predicateStorageRoot, predicateCheckpoint, "checkpoint_root":
 		return "nas_storage"
 	case predicatePreparationActive, predicatePreparationStopping, predicateSlotPreparation, predicateEnvironmentFailure,
-		predicateCleanup, predicateReleasePending, predicateStartupRelease, predicateAttemptReports, predicateRecovering:
+		predicateCleanup, predicateReleasePending, predicateStartupRelease, predicateAttemptReports, predicateRecovering, "attempt_release":
 		return "preparation"
-	case predicateLeaving, predicateMaintenance, predicateDeviceAdmission, predicateAvailability, predicateSharedHostPressure:
+	case predicateLeaving, predicateMaintenance, predicateDeviceAdmission, predicateAvailability, predicateSharedHostPressure, hostMaintenanceJobHold:
 		return "drain_maintenance"
 	case predicateAllowedMachine, predicateCheckpointTarget, predicateCPUFallback, predicateCardGroup,
 		predicateExtensionCandidates, predicateEnvironment, predicateTargetMismatch,
@@ -239,7 +241,7 @@ func refusalCause(p AdmissionPredicate) string {
 	}
 }
 
-func (q *Queue) observeSlotRefusal(j *Job, m *Machine, decision *IdleDecision) (SlotRefusal, time.Time) {
+func (q *Queue) observeSlotRefusal(j *Job, m *Machine, decision *IdleDecision, scan *placementScan) (SlotRefusal, time.Time) {
 	wait, ok := j.LaunchCapacityWait[targetKey(m)]
 	if ok && wait.Session == m.Session && wait.Attempt == j.Attempt && wait.Admission != nil &&
 		q.launchCapacityBlocked(j, m) {
@@ -252,7 +254,7 @@ func (q *Queue) observeSlotRefusal(j *Job, m *Machine, decision *IdleDecision) (
 				return SlotRefusal{Predicate: predicateHostCooldown, HoldKind: h.Kind, Source: "target_resources"}, *h.Expires
 			}
 		case predicateResources, predicateReleasePlan:
-			if p := q.slotResourceRefusal(j, m); p != "" {
+			if p := slotPredicate(q.plannerTargetWait(j, m, scan)); p != "" {
 				return SlotRefusal{Predicate: p, Source: "target_resources"}, time.Time{}
 			}
 			return SlotRefusal{Predicate: decision.Predicate, Source: "checkin"}, decision.ExpiresAt
@@ -266,79 +268,26 @@ func (q *Queue) observeSlotRefusal(j *Job, m *Machine, decision *IdleDecision) (
 			}
 		}
 	}
-	if p := q.slotResourceRefusal(j, m); p != "" {
+	if p := slotPredicate(q.plannerTargetWait(j, m, scan)); p != "" {
 		return SlotRefusal{Predicate: p, Source: "target_resources"}, time.Time{}
 	}
 	return SlotRefusal{}, time.Time{}
 }
 
-// A check-in can stop at the release-plan or generic resource gate. Use this
-// target's current operands to explain the wait. A projection says what
-// prevents an immediate placement and does not claim a failed scheduler turn.
-func (q *Queue) slotResourceRefusal(j *Job, m *Machine) AdmissionPredicate {
-	if j.Spec.childFanOut() {
-		j = q.fanOutTemplate(j)
-	}
-	if j == nil {
-		return ""
-	}
-	if q.deviceAdmissionBlocked(m) {
-		return predicateDeviceAdmission
-	}
-	if q.machineCapacityReason(m) != "" {
-		if q.fleetTakeoverFence(hostID(m)) || q.hostHygieneReason(m) != "" {
-			return predicateMaintenance
-		}
-		return predicateMachineCapacity
-	}
-	if q.preemptionReleasesPending(j) {
-		return predicateReleasePending
-	}
-	if q.preparationStopping(m) {
-		return predicatePreparationStopping
-	}
-	if q.preparationActive(m) {
-		return predicatePreparationActive
-	}
-	if q.hostCooldown(j, m) != nil {
-		return predicateHostCooldown
-	}
-	if q.storageRootReason(j, m) != "" {
-		return predicateStorageRoot
-	}
-	if !q.checkpointReady(j, m) {
-		if j.Spec.localFirst() {
-			return predicateCheckpointTarget
-		}
-		return predicateCheckpoint
-	}
-	if sharedInputCacheReason(j.Spec, m, false) != "" {
-		return predicateSlotInputCache
-	}
-	if q.diskHeadroomReason(j, m) != "" {
-		return predicateDiskHeadroom
-	}
-	if q.capReasonFor(j, m) != "" {
-		return predicateProjectCapacity
-	}
-
-	candidates := q.memoryCandidates(j, m)
-	if len(candidates) == 0 {
-		return ""
-	}
-	c := candidates[0]
+func slotPredicate(wait planner.Reason) AdmissionPredicate {
 	switch {
-	case !cpuFits(c, m):
-		return predicateSlotCPU
-	case !hostFits(m, c.Spec.Needs.MemoryGB, c.Spec.Needs.HostMemoryGB) || q.workerRAMShortfall(c, m) > 0 ||
-		c.MemoryEnvelope != nil && c.MemoryEnvelope.Refusal != "" || pooledMemory(c) && memoryPools(c).capacityWait():
-		return predicateSlotHostMemory
-	case !c.Spec.Needs.cpuOnly() && (c.Spec.Needs.MemoryGB > m.FreeMemoryGB || !q.batchSlotFree(m, c)):
+	case wait.Code != "":
+		return AdmissionPredicate(wait.Code)
+	case wait.Kind == planner.WaitingForMemory && strings.HasPrefix(wait.Pool, "card/"):
 		return predicateSlotDeviceMemory
-	case !q.poolCustodyAllows(c, m):
-		return predicateSlotPoolCustody
-	case !environmentReady(c, m):
+	case wait.Kind == planner.WaitingForMemory:
+		return predicateSlotHostMemory
+	case wait.Kind == planner.Preparing:
 		return predicateSlotPreparation
+	case wait.Pool == "cores":
+		return predicateSlotCPU
+	case wait.Pool == "disk":
+		return predicateDiskHeadroom
 	}
 	return ""
 }
