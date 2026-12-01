@@ -22,10 +22,36 @@ import (
 )
 
 func TestScenarioWorker(t *testing.T) {
-	if os.Getenv("TEST_MYCE_WORKER_SCENARIO") == "1" {
-		runWorkerScenario(t)
+	if scenarioName := os.Getenv("TEST_MYCE_WORKER_SCENARIO"); scenarioName != "" {
+		ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+		defer cancel()
+		client := scenario.Client{URL: os.Getenv("MYCE_QUEUE"), Token: os.Getenv("MYCE_TOKEN")}
+		root := t.TempDir()
+		runCLI := func(endpoint string, args ...string) ([]byte, error) {
+			cmd := exec.CommandContext(ctx, os.Getenv("TEST_MYCE_SCENARIO_BINARY"), args...)
+			cmd.Dir = root
+			// We join each subprocess. Race reports still fail the command;
+			// omit the runtime's one-second sleep on every successful exit.
+			cmd.Env = []string{"HOME=" + root, "PATH=/usr/bin:/bin", "GORACE=atexit_sleep_ms=0",
+				"MYCE_QUEUE=" + endpoint, "MYCE_TOKEN=" + client.Token}
+			return cmd.CombinedOutput()
+		}
+		switch scenarioName {
+		case "checkpoint-move":
+			runWorkerMoveScenario(t, ctx, client, root, runCLI)
+		case "source-staging":
+			runWorkerSourceScenario(t, client, root, runCLI)
+		default:
+			t.Fatalf("unknown dev worker scenario %q", scenarioName)
+		}
 		return
 	}
+	for _, scenarioName := range []string{"checkpoint-move", "source-staging"} {
+		t.Run(scenarioName, func(t *testing.T) { runDevWorkerScenario(t, scenarioName) })
+	}
+}
+
+func runDevWorkerScenario(t *testing.T, scenarioName string) {
 	helper, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -43,22 +69,10 @@ func TestScenarioWorker(t *testing.T) {
 	defer cancel()
 	cmd := exec.CommandContext(ctx, binary, "dev", "--", helper, "-test.run=^TestScenarioWorker$")
 	root := t.TempDir()
-	state := root
-	if scratch := os.Getenv("MYCE_TEST_SCENARIO_TMPDIR"); scratch != "" {
-		state, err = os.MkdirTemp(scratch, "myce-worker-")
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() {
-			if err := os.RemoveAll(state); err != nil {
-				t.Error(err)
-			}
-		})
-	}
 	cmd.Dir = root
 	cmd.Env = []string{
-		"HOME=" + root, "TMPDIR=" + state, "PATH=/usr/bin:/bin", "GORACE=atexit_sleep_ms=0",
-		"TEST_MYCE_WORKER_SCENARIO=1", "TEST_MYCE_SCENARIO_PYTHON=" + python,
+		"HOME=" + root, "TMPDIR=" + root, "PATH=/usr/bin:/bin", "GORACE=atexit_sleep_ms=0",
+		"TEST_MYCE_WORKER_SCENARIO=" + scenarioName, "TEST_MYCE_SCENARIO_PYTHON=" + python,
 		"TEST_MYCE_SCENARIO_MODULE=" + module, "TEST_MYCE_SCENARIO_BINARY=" + binary,
 	}
 	cmd.WaitDelay = 5 * time.Second
@@ -70,20 +84,7 @@ func TestScenarioWorker(t *testing.T) {
 	t.Logf("dev worker scenario completed in %s", time.Since(started).Round(time.Millisecond))
 }
 
-func runWorkerScenario(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
-	defer cancel()
-	client := scenario.Client{URL: os.Getenv("MYCE_QUEUE"), Token: os.Getenv("MYCE_TOKEN")}
-	root := t.TempDir()
-	runCLI := func(endpoint string, args ...string) ([]byte, error) {
-		cmd := exec.CommandContext(ctx, os.Getenv("TEST_MYCE_SCENARIO_BINARY"), args...)
-		cmd.Dir = root
-		// We join each subprocess. Race reports still fail the command;
-		// omit the runtime's one-second sleep on every successful exit.
-		cmd.Env = []string{"HOME=" + root, "PATH=/usr/bin:/bin", "GORACE=atexit_sleep_ms=0",
-			"MYCE_QUEUE=" + endpoint, "MYCE_TOKEN=" + client.Token}
-		return cmd.CombinedOutput()
-	}
+func runWorkerMoveScenario(t *testing.T, ctx context.Context, client scenario.Client, root string, runCLI func(string, ...string) ([]byte, error)) {
 	inline, err := runCLI(client.URL, "run", "--detach", "--", "echo", "scenario")
 	if err != nil {
 		t.Fatalf("detached run: %v\n%s", err, inline)
@@ -278,6 +279,9 @@ else:
 	if _, err = os.Stat(filepath.Join(rejected, "result.txt")); !os.IsNotExist(err) {
 		t.Fatal("client installed a corrupt result", err)
 	}
+}
+
+func runWorkerSourceScenario(t *testing.T, client scenario.Client, root string, runCLI func(string, ...string) ([]byte, error)) {
 	for _, tc := range []struct{ kind, document string }{
 		{
 			"profile",
