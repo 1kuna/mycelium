@@ -309,6 +309,25 @@ func (q *Queue) authorizeLaunchWithCustody(ctx context.Context, request workerLa
 				return nil
 			}
 		}
+		if !p.Started && p.Kind == "environment" && p.PreparationMemoryGB == 0 &&
+			p.Spec != nil && p.Spec.Priority == "production" && q.hasProductionHold(m) {
+			if m.Devices != nil && p.Device == "" {
+				target = cpuMachineView(m)
+			}
+			j := q.s.Jobs[p.Demand]
+			if j == nil || j.State != "queued" || cancelled(j) || j.Pause != nil ||
+				!q.preemptionPlacementAllows(j, target) || q.preemptionReleasesPending(j) {
+				reject("production_preparation_release")
+				return nil
+			}
+			exclusive := target.GPU != "cpu" && slices.ContainsFunc(j.Extensions, func(e Extension) bool {
+				return extensionPreparationKey(e, target) == p.Key
+			})
+			if !q.preparationAvailable(target, exclusive) {
+				reject("production_preparation_capacity")
+				return nil
+			}
+		}
 		if !p.Started && p.Kind == "environment" && q.preparationActive(m) {
 			rejectionReason = "another_preparation_active"
 			reject("preparation_custody")
