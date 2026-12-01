@@ -102,7 +102,8 @@ func (q *Queue) changeJobPause(id string, request *PauseJobRequest, revision uin
 		copy := cloneJob(j)
 		out = &copy
 		return nil
-	}, nil)
+	})
+
 	return out, err
 }
 func (q *Queue) pauseJob(j *Job, pause JobPause) {

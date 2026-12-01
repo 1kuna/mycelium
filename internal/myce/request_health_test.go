@@ -93,8 +93,7 @@ func TestRequestHealthHTTPWiring(t *testing.T) {
 	// time, while interval/lifecycle decisions use the injected queue clock.
 	measured := q.measureRequests(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		r.Pattern = "POST /api/workers/{id}/checkin"
-		s := spanFrom(r.Context())
-		s.started = s.started.Add(-time.Second)
+		time.Sleep(50 * time.Millisecond) // 50x this route's taught healthy cost.
 		w.WriteHeader(http.StatusOK)
 	}), map[string]struct{}{"POST /api/workers/{id}/checkin": {}})
 	// First teach this route's independent healthy cost.

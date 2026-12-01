@@ -79,7 +79,6 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 	preparedMachine := cloneMachine(&c.Machine)
 	preparedMachine.EphemeralRefusal = c.ephemeralRefusal
 	preparedMachine.FleetProofIssue = c.fleetProofIssue
-	ctx = context.WithValue(ctx, writerTurnClassKey{}, writerCheckin)
 	reply := Reply{OwnerFreeze: true, NativeLaunchProtocol: nativeLaunchProtocol, AttemptProtocol: keyedAttemptProtocol, WorkerDiskBudgetProtocol: workerDiskBudgetProtocol, WorkerDiskHeadroomProtocol: workerDiskHeadroomProtocol, WorkerDiskTrendProtocol: workerDiskTrendProtocol, DeviceHealthProtocol: deviceHealthProtocol, DeviceRecoveryProtocol: deviceRecoveryProtocol, HostMountProgressProtocol: hostMountProgressProtocol, DeviceTelemetryProtocol: deviceTelemetryProtocol, HostProbeProtocol: hostProbeProtocol, ProbeMemoryProtocol: probeMemoryProtocol, HostMemorySampleProtocol: hostMemorySampleProtocol, UnifiedMemoryProtocol: unifiedMemoryProtocol, HostCollectionProtocol: hostCollectionProtocol, HostHygieneProtocol: hostHygieneProtocol, HostForeignProtocol: hostForeignProtocol, ToolInventoryProtocol: toolInventoryProtocol, FileCheckpoints: q.fileCheckpoints, CheckpointRoot: q.root}
 	q.kickCheckpointShards()
 	reports := c.Attempts
@@ -87,7 +86,7 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 	if q.mayReadLegacyCheckpoint(reports) {
 		// Only NAS recovery needs a separate snapshot before reading files.
 		// File-backed progress is resolved in the check-in transaction itself.
-		unlock := requestLock(ctx, classifiedQueueMutex{&q.mu, writerCheckin})
+		unlock := requestLock(ctx, &q.mu)
 		for i := range reports {
 			report, progress := &reports[i], &progresses[i]
 			if j := q.s.Jobs[report.ID]; j != nil && !j.FileTransport && (j.State == "queued" || j.State == "running" || j.State == "stopping") && j.Spec.Resumable && j.Attempt != report.Attempt && !knownBelowCheckpointFloor(j, report.Progress) {
@@ -123,10 +122,7 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 	var shadow shadowObservation
 	var controlReply []byte
 	var controlReplyErr error
-	var timing queueUpdateTiming
 	err = q.updateTransaction(ctx, func() error {
-		body := q.startBodyPhase("checkin_inventory")
-		defer body.finish()
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -394,7 +390,6 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 			}
 			return nil
 		}
-		body.next("checkin_memory")
 		idleQualification := q.recordExternalMemory(&m)
 		if m.memoryShadowOrder == healthReportOrder {
 			if !measuredDarwinMemory(&m) {
@@ -415,7 +410,6 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 		q.hostMemorySamples[m.ID] = updateHostMemorySamples(reports, memoryReceivedAt, q.hostMemorySamples[m.ID])
 		q.retainHostMemoryCharges(m.ID, q.clock.Now())
 		q.refreshHostMemory()
-		body.next("checkin_reconcile")
 		q.reconcilePreparationPlans(c)
 		q.s.LastWorkerContact = m.LastSeen
 		delete(q.s.BatchReleases, m.ID) // This report supersedes acknowledgement credit.
@@ -423,10 +417,11 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 			delete(q.s.BatchReleases, m.ID+"/"+d.ID)
 		}
 		if m.ModelURL != "" && len(m.Models) != 0 {
-			_ = q.withoutQueueMutex(queueWriteJournaled, &timing, true, func() error {
+			_ = q.withoutQueueMutex(func() error {
 				q.filterModelHints(&m)
 				return nil
 			})
+
 		}
 		q.reconcileModels(&m, c.ModelReports)
 		if e := q.reconcileEnvironments(&m); e != nil {
@@ -441,13 +436,11 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 		if m.memoryShadowOrder == healthReportOrder {
 			q.stopShortMemoryPool(&m, memoryReceivedAt, c.period)
 		}
-		body.next("checkin_maintain")
 		q.observeRestartService(c.contact)
 		// Reservation accounting and offers share a writer's comparisons.
 		// A detached status projection does not persist admission evidence.
 		defer q.captureMemoryAdmissions()()
-		q.maintainPass(true, &timing)
-		body.next("checkin_attempts")
+		q.maintainPass(true)
 		reply.FleetInstructionProtocol, reply.FleetInstructionWaiting = fleetInstructionProtocol, q.fleetInstructionWaiting(hostID(&m))
 		reply.CustodianProtocol = custodianProtocol
 		prepareReply := func() {
@@ -513,13 +506,13 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 			q.cancelUnofferedPreparations(&m, reply)
 		}
 		defer func() {
-			body.next("checkin_plans")
 			// The journal keeps exact custody and placement stable while
 			// preparing the reply. The transaction checks shutdown on return.
-			_ = q.withoutQueueMutex(queueWriteJournaled, &timing, true, func() error {
+			_ = q.withoutQueueMutex(func() error {
 				prepareReply()
 				return nil
 			})
+
 		}()
 		reply.Leave = m.Leaving
 		if m.Leaving {
@@ -530,7 +523,7 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 			}
 		}
 		if m.Devices != nil {
-			q.checkinMachineAttempts(&m, reports, progresses, c.Recovering, &reply, &timing)
+			q.checkinMachineAttempts(&m, reports, progresses, c.Recovering, &reply)
 			q.settleMaintenance()
 			return nil
 		}
@@ -587,7 +580,7 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 			}
 		}
 		if !m.Leaving && !c.Recovering && workerMemoryHold(&m) == nil {
-			q.checkinPlannerOffers(&m, &reply, &timing)
+			q.checkinPlannerOffers(&m, &reply)
 		}
 		if m.Leaving && len(q.modelPlan(m.ID)) == 0 {
 			q.touchMachine(m.ID)
@@ -596,7 +589,7 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 		}
 		q.settleMaintenance()
 		return nil
-	}, &timing, false, func() {
+	}, false, func() {
 		if q.sharedWriter != nil || len(reply.EnvironmentPlan) != 0 || len(reply.ModelPlan) != 0 ||
 			slices.ContainsFunc(reply.Attempts, func(d AttemptDirective) bool { return d.Job != nil }) {
 			return

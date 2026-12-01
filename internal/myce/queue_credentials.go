@@ -159,7 +159,7 @@ func (q *Queue) issueScopedCredential(ctx context.Context, request QueueCredenti
 	batch.add("DELETE FROM scoped_credentials WHERE NOT EXISTS(SELECT 1 FROM scoped_credential_format WHERE id=1)")
 	batch.add("INSERT INTO scoped_credential_format(id) VALUES(1) ON CONFLICT DO NOTHING")
 	batch.add("INSERT INTO scoped_credentials(id,digest,project,capabilities) VALUES(?,?,?,?)", out.ID, digest[:], request.Project, grants)
-	if err := q.applyQueueWrite(ctx, &batch, nil, nil, queueWriteDetached); err != nil {
+	if err := q.commitRows(ctx, &batch, false); err != nil {
 		return QueueCredentialIssue{}, err
 	}
 	q.scopedCredentials.publish(out.ID, digest, &scopedCredential{project: request.Project, grants: grants, revoked: make(chan struct{})})
@@ -178,7 +178,7 @@ func (q *Queue) revokeScopedCredential(ctx context.Context, id string) error {
 	}
 	var batch queueWriteBatch
 	batch.add("DELETE FROM scoped_credentials WHERE id=?", id)
-	if err := q.applyQueueWrite(ctx, &batch, nil, nil, queueWriteDetached); err != nil {
+	if err := q.commitRows(ctx, &batch, false); err != nil {
 		return err
 	}
 	value, _ := s.byDigest.Load(digest)

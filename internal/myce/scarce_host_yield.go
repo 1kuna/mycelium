@@ -406,7 +406,8 @@ func (q *Queue) authorizeYieldStop(ctx context.Context, r Result) (bool, error) 
 		y.Authorized = true
 		allowed = true
 		return nil
-	}, nil)
+	})
+
 	return allowed, err
 }
 

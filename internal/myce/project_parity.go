@@ -545,7 +545,8 @@ func (q *Queue) AddParity(r ParityRequest, requestContexts ...context.Context) (
 			out.Warnings = append(out.Warnings, hostFieldWarning(kind.String()))
 		}
 		return nil
-	}, nil)
+	})
+
 	return out, err
 }
 
@@ -563,8 +564,7 @@ func (q *Queue) RemoveParity(r ParityRequest, requestContexts ...context.Context
 	err = q.updateRequest(requestContext(requestContexts), func() error {
 		q.migrateParityKinds()
 		approvals, ok := q.s.ParityKinds.Projects[r.Project][r.Work]
-		// A previous-release client names a host: withdraw that host's
-		// pending approval and the exact kinds it runs as.
+
 		hostKinds := q.hostKinds(r.Host, r.Work)
 		match := func(a ParityApproval) bool {
 			if r.Host != "" {
@@ -588,7 +588,8 @@ func (q *Queue) RemoveParity(r ParityRequest, requestContexts ...context.Context
 			out.Warnings = append(out.Warnings, "host-named removal withdrew that host's machine kinds ("+strings.Join(labels, ", ")+") (MY-51); the host field is accepted for one release; remove by --kind")
 		}
 		return nil
-	}, nil)
+	})
+
 	return out, err
 }
 

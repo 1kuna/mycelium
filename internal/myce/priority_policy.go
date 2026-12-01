@@ -296,8 +296,9 @@ func (q *Queue) setPriorityPolicy(expected uint64, p PriorityPolicy, keepFileLim
 			q.replaceHostPolicies(hosts)
 		}
 		out = q.priorityPolicyRecord()
-		return nil // Normal planner reevaluates on its next decision; no bulk stop here.
-	}, nil, false, func() { q.reindexProjectFileDeadlines(previous) })
+		return nil
+	}, false, func() { q.reindexProjectFileDeadlines(previous) })
+
 	return out, err
 }
 

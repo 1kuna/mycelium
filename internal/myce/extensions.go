@@ -386,7 +386,8 @@ func (q *Queue) AddExtension(e Extension, requestContexts ...context.Context) er
 			}
 		}
 		return nil
-	}, nil)
+	})
+
 }
 func (q *Queue) Extensions(requestContexts ...context.Context) []Extension {
 	requestCtx := requestContext(requestContexts)

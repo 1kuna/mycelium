@@ -199,15 +199,13 @@ func (q *Queue) commitPersistenceRoot(next *queuePersistenceUpdate) {
 
 // Immutable history stays in SQLite but is not rewritten by each heartbeat.
 // Encode only journaled decisions; SQLite sees only changed logical records.
-func (q *Queue) prepareStateWrite(batch *queueWriteBatch, measured *queuePersistenceTiming, observationOnly bool) (*queuePersistenceUpdate, error) {
+func (q *Queue) prepareStateWrite(batch *queueWriteBatch, observationOnly bool) (*queuePersistenceUpdate, error) {
 	if q.persistencePageBytes <= 0 {
 		return nil, fmt.Errorf("queue persistence page size is not initialized")
 	}
 	update := &queuePersistenceUpdate{records: map[string][]byte{}}
 	next := update.records
 	putCompact := func(key string, data []byte) {
-		measured.Bytes += int64(len(data))
-		measured.Records++
 		batch.add(upsertQueueState, key, data)
 	}
 	putData := func(key string, data []byte) error {
@@ -225,15 +223,13 @@ func (q *Queue) prepareStateWrite(batch *queueWriteBatch, measured *queuePersist
 		// No fragment preparation or extra B-tree keys are needed for them.
 		compact := len(data) <= q.persistencePageBytes && max(len(old), cold.size) <= q.persistencePageBytes
 		if splitPersistenceKey(key) && !compact {
-			return q.writeFields(key, old, data, measured, batch, nil)
+			return q.writeFields(key, old, data, batch, nil)
 		}
 		putCompact(key, data)
 		return nil
 	}
 	put := func(key string, value any) error {
-		started := holdNow(q.holdClock)
 		data, err := q.marshalPersistenceValue(key, value)
-		measured.Marshal += holdNow(q.holdClock).Sub(started)
 		if err != nil {
 			return err
 		}
@@ -247,7 +243,6 @@ func (q *Queue) prepareStateWrite(batch *queueWriteBatch, measured *queuePersist
 	if observationOnly {
 		update.stateSize, update.stateFields = q.persistedStateSize, q.persistedStateFields
 	} else {
-		started := holdNow(q.holdClock)
 		stateRoot := queueBase(q.s, false)
 		if q.inputClaimRows {
 			stateRoot.FileInputClaims = nil
@@ -267,12 +262,11 @@ func (q *Queue) prepareStateWrite(batch *queueWriteBatch, measured *queuePersist
 		if len(update.stateFields) <= 1 {
 			stateData = base.assemble()
 		}
-		measured.Marshal += holdNow(q.holdClock).Sub(started)
 		// Only the small SQLite root belongs in the record journal. Keep its
 		// detached fields and logical size in the same pending commit instead.
 		next["state"] = stateData
 		if len(update.stateFields) > 1 || len(q.persistedStateFields) > 1 {
-			err = q.writeFields("state", q.persisted["state"], stateData, measured, batch, update.stateFields)
+			err = q.writeFields("state", q.persisted["state"], stateData, batch, update.stateFields)
 		} else if bytes.Equal(stateData, q.persisted["state"]) {
 			next["state"] = q.persisted["state"]
 		} else {
@@ -292,7 +286,6 @@ func (q *Queue) prepareStateWrite(batch *queueWriteBatch, measured *queuePersist
 				return nil, err
 			}
 		} else if q.persisted[key] != nil {
-			measured.Records++
 			next[key] = nil
 			batch.add("DELETE FROM queue_state WHERE key=?", key)
 		}
@@ -595,8 +588,7 @@ func (b *queueWriteBatch) deleteFields(key string) {
 	// Base64url contains no GLOB metacharacters.
 	b.add("DELETE FROM queue_state WHERE key GLOB ?", fieldPrefix(key)+"*")
 }
-func (q *Queue) writeFields(key string, old, data []byte, measured *queuePersistenceTiming, batch *queueWriteBatch, next map[string]json.RawMessage) error {
-	started := holdNow(q.holdClock)
+func (q *Queue) writeFields(key string, old, data []byte, batch *queueWriteBatch, next map[string]json.RawMessage) error {
 	var err error
 	if next == nil {
 		next, err = persistenceFields(data, q.persistencePageBytes)
@@ -613,7 +605,6 @@ func (q *Queue) writeFields(key string, old, data []byte, measured *queuePersist
 		}
 	}
 
-	measured.Marshal += holdNow(q.holdClock).Sub(started)
 	if err != nil {
 		return err
 	}
@@ -621,8 +612,6 @@ func (q *Queue) writeFields(key string, old, data []byte, measured *queuePersist
 		// There is no multi-page field to isolate. Keep the ordinary logical row,
 		// including when a formerly large field shrinks or is removed.
 		batch.deleteFields(key)
-		measured.Bytes += int64(len(data))
-		measured.Records++
 		batch.add(upsertQueueState, key, data)
 		return nil
 	}
@@ -640,19 +629,15 @@ func (q *Queue) writeFields(key string, old, data []byte, measured *queuePersist
 		if bytes.Equal(before[field], value) || cold.fieldMatches(field, value) {
 			continue
 		}
-		measured.Bytes += int64(len(value))
-		measured.Records++
 		batch.add(upsertQueueState, prefix+field, value)
 	}
 	for field := range before {
 		if _, ok := next[field]; !ok {
-			measured.Records++
 			batch.add("DELETE FROM queue_state WHERE key=?", prefix+field)
 		}
 	}
 	for field := range cold.fields {
 		if _, ok := next[field]; !ok {
-			measured.Records++
 			batch.add("DELETE FROM queue_state WHERE key=?", prefix+field)
 		}
 	}

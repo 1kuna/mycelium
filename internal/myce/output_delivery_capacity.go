@@ -148,7 +148,8 @@ func (q *Queue) reserveDeliveryResult(ctx context.Context, r Result) (err error)
 		}
 		j.PendingOutputRefs = maps.Clone(r.OutputRefs)
 		return nil
-	}, nil)
+	})
+
 }
 
 func (a API) deliveryResultHandler(w http.ResponseWriter, r *http.Request) {
@@ -208,7 +209,8 @@ func (q *Queue) admitOutputRetries(ctx context.Context) error {
 			j.OutputAdmissionPending = false
 		}
 		return nil
-	}, nil)
+	})
+
 }
 
 func (q *Queue) jobUploadMarker(hash string) (time.Time, bool) {

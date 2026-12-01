@@ -425,8 +425,7 @@ func (q *Queue) ApplyFileRelease(ctx context.Context, req FileReleaseApply) (Fil
 		if e != nil || q.files != snapshot.store || fileReleaseDigest(current.Jobs) != snapshot.jobsDigest {
 			return stale
 		}
-		// Equal job manifests yield the same sorted blob identities. This
-		// transaction can narrow the inspected scope while it holds q.mu.
+
 		for i, b := range current.Blobs {
 			if b.CollectionEligible && (!plan.Blobs[i].CollectionEligible || b.BundleTracked != plan.Blobs[i].BundleTracked) {
 				return stale
@@ -441,7 +440,8 @@ func (q *Queue) ApplyFileRelease(ctx context.Context, req FileReleaseApply) (Fil
 		}
 		result, replayErr = q.fileReleaseReplay(selection, req.PlanID, selectionSHA256)
 		return replayErr
-	}, nil)
+	})
+
 	return result, err
 }
 

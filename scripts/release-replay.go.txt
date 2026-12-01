@@ -2,6 +2,7 @@
 package myce
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -12,18 +13,23 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
 
 type releaseReplayReport struct {
-	LoadNS     int64             `json:"load_ns"`
-	Phases     map[string]int64  `json:"phases_ns"`
-	CheckinNS  []int64           `json:"checkin_ns"`
-	Jobs       map[string]string `json:"jobs"` // Empty destination means no start offer.
-	OfferRound map[string]int    `json:"offer_round"`
-	Paused     map[string]bool   `json:"paused,omitempty"`
-	Workers    int               `json:"workers"`
+	FirstOfferNS   int64             `json:"first_offer_ns"`
+	MixedCheckinNS []int64           `json:"mixed_checkin_ns"`
+	MixedSubmitNS  []int64           `json:"mixed_submit_ns"`
+	MixedRefusals  int               `json:"mixed_refusals"`
+	LoadNS         int64             `json:"load_ns"`
+	Phases         map[string]int64  `json:"phases_ns"`
+	CheckinNS      []int64           `json:"checkin_ns"`
+	Jobs           map[string]string `json:"jobs"` // Empty destination means no start offer.
+	OfferRound     map[string]int    `json:"offer_round"`
+	Paused         map[string]bool   `json:"paused,omitempty"`
+	Workers        int               `json:"workers"`
 }
 
 type releaseReplayClock struct{ at time.Time }
@@ -86,19 +92,52 @@ func TestReleaseQueueReplay(t *testing.T) {
 			t.Error("could not close the private queue")
 		}
 	}()
-	reports, err := replayWorkerReports(q, evidence.Machines, &proof)
-	if err != nil {
-		t.Fatal(err)
-	}
-	proof.Workers = len(reports)
-	if proof.Workers == 0 {
-		t.Fatal("snapshot has no reporting workers")
-	}
-
 	const token = "offline-queue-replay"
 	handler := API{Queue: q, Token: token}.Handler()
 	client := Client{URL: "http://replay.invalid", Token: token, Clock: clock,
 		HTTP: &http.Client{Transport: releaseReplayTransport{handler}}}
+	var snapshot Snapshot
+	if err := client.Call(t.Context(), http.MethodGet, "/api/status?view=snapshot&sections=jobs,machines&detail=full&jobs=active", nil, &snapshot); err != nil {
+		t.Fatal("could not read replay custody from status")
+	}
+	reports, catalog, err := replayWorkerReports(snapshot, evidence.Machines, &proof)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(reports) == 0 {
+		t.Fatal("snapshot has no reporting workers")
+	}
+	var seed struct{ Job, Worker string }
+	if raw, err := os.ReadFile(filepath.Join(dir, "seed-offer.json")); err == nil {
+		if json.Unmarshal(raw, &seed) != nil || seed.Job == "" || seed.Worker == "" {
+			t.Fatal("could not read the private offer fixture")
+		}
+		for _, m := range evidence.Machines {
+			if m.ID == seed.Worker {
+				t.Fatal("seeded worker conflicts with captured evidence")
+			}
+		}
+		// An idle modern CPU worker with room for the seeded job.
+		m := cpuMachine(seed.Worker, seed.Worker, "cpu", 8, 32)
+		m.CapabilityProfile.SystemMemoryBytes = 64 << 30
+		m.HostMemoryBudgetGB = 32
+		m.Devices = []MachineDevice{}
+		m.ModelConfigHash = catalog
+		reports = append([]Checkin{{Machine: m, AttemptProtocol: keyedAttemptProtocol, period: time.Second}}, reports...)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("could not read the private offer fixture")
+	}
+	proof.Workers = len(reports)
+	// Configure only the reported catalog fingerprint. The fixture never
+	// imports site configuration or runs a model.
+	if catalog != "" {
+		begin := time.Now()
+		if err := q.ConfigureModels(ModelConfig{legacyHash: catalog}); err != nil {
+			t.Fatal("could not configure the replay catalog fingerprint")
+		}
+		proof.LoadNS += time.Since(begin).Nanoseconds()
+	}
+	firstSweep := time.Now()
 	// Measure three full sweeps: reconciliation and two ordinary rounds.
 	// Keep going while offers make progress, within the waiting-job count.
 	// No job, model or preparation is ever executed.
@@ -134,73 +173,143 @@ func TestReleaseQueueReplay(t *testing.T) {
 					proof.Jobs[j.ID] = destination
 					proof.OfferRound[j.ID] = round + 1
 					newOffers++
-				}
-				// Acknowledge assignments as staged. Never claim a payload
-				// started or released just to make space for the next job.
-				if !slices.ContainsFunc(report.Attempts, func(a AttemptReport) bool {
-					return a.ID == offer.ID && a.Attempt == offer.Attempt
-				}) {
-					report.Attempts = append(report.Attempts, AttemptReport{
-						Execution: offer.Execution, Session: report.Machine.Session,
-					})
+					if proof.FirstOfferNS == 0 {
+						proof.FirstOfferNS = proof.LoadNS + time.Since(firstSweep).Nanoseconds()
+					}
 				}
 			}
+			stageReplayOffers(report, reply)
 		}
 		if round >= 2 && newOffers == 0 {
 			break
 		}
 	}
+	if seed.Job != "" && proof.Jobs[seed.Job] != seed.Worker {
+		t.Fatal("seeded job was not offered to its worker")
+	}
+	mixedReplayTraffic(t, q, client, reports, &proof)
 	data, err := json.Marshal(proof)
 	if err != nil || os.WriteFile(filepath.Join(dir, "report.json"), data, 0600) != nil {
 		t.Fatal("could not write the private comparison report")
 	}
 }
 
+// Acknowledge assignments as staged. No payload is started or released.
+func stageReplayOffers(report *Checkin, reply Reply) {
+	for _, offer := range reply.Attempts {
+		if offer.Job != nil && !slices.ContainsFunc(report.Attempts, func(a AttemptReport) bool {
+			return a.ID == offer.ID && a.Attempt == offer.Attempt
+		}) {
+			report.Attempts = append(report.Attempts, AttemptReport{
+				Execution: offer.Execution, Session: report.Machine.Session,
+			})
+		}
+	}
+}
+
+// Workers report at twice the fixture's ordinary cadence alongside the real
+// upkeep loop and one submitter. Each client has at most one request in flight.
+func mixedReplayTraffic(t *testing.T, q *Queue, client Client, reports []Checkin, proof *releaseReplayReport) {
+	ctx, stop := context.WithCancel(t.Context())
+	upkeep := make(chan error, 1)
+	go func() { upkeep <- q.Run(ctx) }()
+	defer func() {
+		stop()
+		if <-upkeep != nil {
+			t.Error("queue maintenance loop failed during mixed replay")
+		}
+	}()
+
+	type sample struct {
+		submit, refused bool
+		elapsed         int64
+	}
+	const submits = 15
+	const checkins = 2 * submits
+	samples := make(chan sample, checkins*len(reports)+submits)
+	start := time.Now().Add(100 * time.Millisecond)
+	var traffic sync.WaitGroup
+	for _, report := range reports {
+		traffic.Go(func() {
+			report.period = 500 * time.Millisecond
+			for step := range checkins {
+				time.Sleep(time.Until(start.Add(time.Duration(step) * report.period)))
+				begin := time.Now()
+				var reply Reply
+				err := client.Call(ctx, http.MethodPost, "/api/workers/checkin", report, &reply)
+				samples <- sample{refused: err != nil, elapsed: time.Since(begin).Nanoseconds()}
+				if err == nil {
+					stageReplayOffers(&report, reply)
+				}
+			}
+		})
+	}
+	traffic.Go(func() {
+		spec := Spec{
+			Name: "traffic fixture", Project: "replay", Run: RunSpec{Command: []string{"true"}},
+			Needs: ResourceNeeds{CPUCores: 1, Platform: Platform{Required: []string{"cpu"}}},
+		}
+		for step := range submits {
+			time.Sleep(time.Until(start.Add(time.Duration(step) * time.Second)))
+			begin := time.Now()
+			_, err := client.Submit(ctx, spec)
+			samples <- sample{submit: true, refused: err != nil, elapsed: time.Since(begin).Nanoseconds()}
+		}
+	})
+	traffic.Wait()
+	close(samples)
+	for sample := range samples {
+		if sample.refused {
+			proof.MixedRefusals++
+		}
+		if sample.submit {
+			proof.MixedSubmitNS = append(proof.MixedSubmitNS, sample.elapsed)
+		} else {
+			proof.MixedCheckinNS = append(proof.MixedCheckinNS, sample.elapsed)
+		}
+	}
+}
+
 // The DB restores custody and identity but intentionally drops volatile
 // measurements. Both legs use the same captured operator observations.
-func replayWorkerReports(q *Queue, evidence []Machine, proof *releaseReplayReport) ([]Checkin, error) {
-	q.mu.Lock()
-	defer q.mu.Unlock()
+func replayWorkerReports(snapshot Snapshot, evidence []Machine, proof *releaseReplayReport) ([]Checkin, string, error) {
 	var reports []Checkin
 	var catalog string
 	observed := make(map[string]Machine, len(evidence))
 	for _, machine := range evidence {
 		if machine.ID == "" || observed[machine.ID].ID != "" {
-			return nil, errors.New("worker evidence does not match saved worker sessions")
+			return nil, "", errors.New("worker evidence does not match saved worker sessions")
 		}
 		observed[machine.ID] = machine
 	}
-	for id, saved := range q.s.Machines {
+	for _, saved := range snapshot.Machines {
 		if saved.Gone || saved.Session == "" || saved.Replacement != nil {
 			continue
 		}
-		m, ok := observed[id]
+		m, ok := observed[saved.ID]
 		if !ok || m.Session != saved.Session {
-			return nil, errors.New("worker evidence does not match saved worker sessions")
+			return nil, "", errors.New("worker evidence does not match saved worker sessions")
 		}
 		if m.Gone || m.Suspect {
 			continue
 		}
 		if m.ModelConfigHash != "" {
 			if catalog != "" && catalog != m.ModelConfigHash {
-				return nil, errors.New("snapshot workers disagree on the model catalog")
+				return nil, "", errors.New("snapshot workers disagree on the model catalog")
 			}
 			catalog = m.ModelConfigHash
 		}
 		reports = append(reports, Checkin{Machine: m, Recovering: m.Recovering, AttemptProtocol: keyedAttemptProtocol, period: time.Second})
 	}
-	// Restore the catalog fingerprint agreed by the saved inventory.
-	// The sandbox never loads the installed model catalog or runs a model.
-	q.models.legacyHash = catalog
 	slices.SortFunc(reports, func(a, b Checkin) int { return strings.Compare(a.Machine.ID, b.Machine.ID) })
 	byMachine := make(map[string]*Checkin, len(reports))
 	for i := range reports {
 		byMachine[reports[i].Machine.ID] = &reports[i]
 	}
-	for _, j := range q.s.Jobs {
+	for _, j := range snapshot.Jobs {
 		if j.State == "queued" || j.State == "paused" {
 			proof.Jobs[j.ID] = ""
-			if j.State == "paused" || j.Pause != nil && (j.Pause.Until == nil || q.clock.Now().Before(*j.Pause.Until)) {
+			if j.State == "paused" || j.Pause != nil && (j.Pause.Until == nil || snapshot.Now.Before(*j.Pause.Until)) {
 				proof.Paused[j.ID] = true
 			}
 		}
@@ -223,5 +332,5 @@ func replayWorkerReports(q *Queue, evidence []Machine, proof *releaseReplayRepor
 			return a.Attempt - b.Attempt
 		})
 	}
-	return reports, nil
+	return reports, catalog, nil
 }

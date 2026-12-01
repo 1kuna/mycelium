@@ -120,12 +120,13 @@ func (q *Queue) approveEnrollmentRelease(approval EnrollmentReleaseApproval, req
 		return err
 	}
 	return q.updateRequest(requestCtx, func() error {
-		// Verification is outside q.mu; local rotation must invalidate the snapshot.
+
 		if !bytes.Equal(key, q.s.EnrollmentReleaseKey) {
 			return reject("release_publisher_key_mismatch", nil)
 		}
 		return q.applyEnrollmentRelease(approved, approval.AllowDowngrade)
-	}, nil)
+	})
+
 }
 func (a API) registerEnrollmentRelease(mux *requestMux) {
 	mux.HandleFunc("POST /api/invites/release", func(w http.ResponseWriter, r *http.Request) {

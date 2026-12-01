@@ -216,7 +216,8 @@ func (q *Queue) ChangeHostMaintenance(host string, request HostMaintenanceReques
 		q.maintain()
 		out = q.hostMaintenanceStatus(host)
 		return nil
-	}, nil)
+	})
+
 	return out, err
 }
 

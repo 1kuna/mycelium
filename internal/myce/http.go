@@ -531,13 +531,14 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 		}
 		c.contact = contact
 		defer func() { settle(accepted) }()
+		started := time.Now()
 		_, _ = a.Queue.checkinResponseContext(r.Context(), c, func(v Reply, err error) {
 			if request, ok := r.Context().Value(devWorkerRequestKey{}).(devWorkerRequest); ok {
 				request.trace.record(request.id, fmt.Sprintf("checkin reply accepted=%t builders=%d assigned=%t", err == nil, len(v.EnvironmentPlan), v.Job != nil))
 			}
 			accepted = err == nil
 			if err == nil {
-				a.Queue.recordCheckinService(r.Context())
+				a.Queue.checkinService.record(a.Queue.clock, time.Since(started))
 				v.NASPathChecks = nas.checkin(c)
 			}
 			respondOperation(w, v, err, "worker_checkin_invalid")
@@ -585,12 +586,6 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 		if !decode(w, r, &c) {
 			return
 		}
-		if s := spanFrom(r.Context()); s != nil {
-			s.mu.Lock()
-			s.completion = Execution{ID: safeLogID(c.ID), Attempt: c.Attempt}
-			s.releaseOnly = c.ReleaseOnly
-			s.mu.Unlock()
-		}
 		if c.PayloadDiskPressure == nil {
 			c.PayloadDiskPressure = decodePayloadDiskPressure(r.Header.Get(payloadDiskPressureHeader))
 		}
@@ -612,7 +607,6 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 		if !decode(w, r, &c) {
 			return
 		}
-		setLogRequestEvidence(r, []LogChunk{c})
 		respondOperation(w, map[string]bool{"ok": true}, a.Queue.AppendLog(c, r.Context()), "worker_log_invalid")
 	})
 	mux.HandleFunc("POST /api/workers/log-batch", func(w http.ResponseWriter, r *http.Request) {
@@ -620,7 +614,6 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 		if !decode(w, r, &batch) {
 			return
 		}
-		setLogRequestEvidence(r, batch.Chunks)
 		respondOperation(w, map[string]bool{"ok": true}, a.Queue.appendLogBatch(batch, r.Context()), "worker_log_invalid")
 	})
 	mux.HandleFunc("POST /api/workers/{id}"+workerRestartPath, func(w http.ResponseWriter, r *http.Request) {

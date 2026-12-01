@@ -81,7 +81,8 @@ func (q *Queue) recordStorageWritePressure(ctx context.Context, status FileStore
 		reason := q.storagePressureReason(demand, status, need)
 		q.observeHealth(key, bad, 0, HealthAlert{Kind: "production_storage_capacity", Store: "queue-file-store", JobID: demand.ID, Attempt: demand.Attempt, Project: demand.Spec.Project, Reason: reason, Recipients: []string{"operator", "project"}})
 		return nil
-	}, nil)
+	})
+
 }
 
 func (q *Queue) outputDeliveryHealth() string {

@@ -229,7 +229,8 @@ func (q *Queue) publishJobFileGeneration(ctx context.Context, store *FileStore, 
 		}
 		q.recordFileGeneration(j, p)
 		return nil
-	}, nil)
+	})
+
 }
 
 func jobFileGeneration(save FileCheckpoint) jobfiles.Generation {

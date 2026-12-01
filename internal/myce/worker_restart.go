@@ -72,14 +72,15 @@ func (q *Queue) AnnounceRestart(id, session string, requestContexts ...context.C
 			return errors.New("machine session is not in the fleet")
 		}
 		if q.workerRestartGrace <= 0 {
-			return nil // The operator turned restart grace off.
+			return nil
 		}
 		if q.s.WorkerRestarts == nil {
 			q.s.WorkerRestarts = map[string]workerRestart{}
 		}
 		q.s.WorkerRestarts[id] = workerRestart{Session: session, At: q.clock.Now()}
 		return nil
-	}, nil)
+	})
+
 }
 
 // workerRestartHeld reports whether m's current session announced a restart

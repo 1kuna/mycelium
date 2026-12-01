@@ -70,7 +70,7 @@ func (c QueueServiceConfig) Serve(ctx context.Context, out, errOut io.Writer) er
 	if c.CheckpointExpiryGrace <= 0 {
 		return errors.New("checkpoint-expiry-grace must be positive")
 	}
-	queueOptions := []QueueOption{WithQueueCommitUnderLock(c.CommitUnderLock), WithCheckpointShards(), WithFileStoreProductionReserve(c.FileStoreProductionReserve), WithFileStore(c.FileStore, c.FileStoreBytes, !c.NASConfigured), WithOutputDeliveryRoot(c.OutputDeliveryRoot), WithHealthStorageDelay(c.HealthStorageDelay), WithCheckpointExpiryGrace(c.CheckpointExpiryGrace)}
+	queueOptions := []QueueOption{WithCheckpointShards(), WithFileStoreProductionReserve(c.FileStoreProductionReserve), WithFileStore(c.FileStore, c.FileStoreBytes, !c.NASConfigured), WithOutputDeliveryRoot(c.OutputDeliveryRoot), WithHealthStorageDelay(c.HealthStorageDelay), WithCheckpointExpiryGrace(c.CheckpointExpiryGrace)}
 	// The single queue applies these settings once. A shared member
 	// applies them to the queue that each of its coordinator turns opens.
 	configureQueue := func(ctx context.Context, q *Queue, shared bool) (err error) {

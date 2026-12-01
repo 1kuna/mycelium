@@ -385,10 +385,9 @@ func (g *readGeneration) compactInputs(ctx context.Context, detailMachines bool)
 // records are decoded. Retained file-store accounting is available through
 // the storage section.
 func (q *Queue) compactStatusObservation(o *statusOptions, ctx context.Context) (*Queue, *StatusSummary, *HealthAlertDelivery, error) {
-	started := readWallStart(q.observeRead)
 	if index := q.readIndex(ctx); index != nil && index.capture != nil && index.capture.generation != nil && !q.simulation && !q.unpublishedRecords() {
 		source, err := index.capture.statusQueue(ctx, q.clock.Now(), q, o.machinesOnly())
-		observeRead(q.observeRead, "", started, started)
+		q.capturedRead("")
 		if err != nil {
 			return nil, nil, nil, err
 		}
@@ -404,14 +403,7 @@ func (q *Queue) compactStatusObservation(o *statusOptions, ctx context.Context) 
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	locked := readWallStart(q.observeRead)
-	hold := q.statusHolds.start()
-	defer func() {
-		duration := queueHoldDuration(hold)
-		unlock()
-		observeRead(q.observeRead, "", started, locked)
-		logQueueHold(duration, "compactStatusObservation", nil)
-	}()
+	defer unlock()
 	return q.compactStatusView(o, ctx, len(q.s.Jobs)+len(q.calls), q.healthAlertDelivery())
 }
 

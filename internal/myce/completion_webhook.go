@@ -135,7 +135,8 @@ func (q *Queue) claimCompletionWebhook(ctx context.Context, id string) (completi
 		event = completionWebhookEvent{deliveryID, j.ID, j.Spec.SubmissionKey, j.State, maps.Clone(j.OutputRefs)}
 		receiver = target
 		return nil
-	}, nil)
+	})
+
 	return event, receiver, err
 }
 
@@ -161,7 +162,8 @@ func (q *Queue) recordCompletionWebhook(ctx context.Context, event completionWeb
 			}
 		}
 		return nil
-	}, nil)
+	})
+
 }
 
 func (q *Queue) runCompletionWebhooks(ctx context.Context) {

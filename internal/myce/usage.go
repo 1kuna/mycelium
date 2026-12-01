@@ -217,16 +217,9 @@ func maxTime(a, b time.Time) time.Time {
 	}
 	return b
 }
-func (q *Queue) persistUsage(timing *queueUpdateTiming, observationOnly, prepareOutsideLock bool) error {
-	measured := queuePersistenceTiming{}
-	defer func() {
-		if timing != nil {
-			timing.persistence = measured
-		}
-		if q.observePersistence != nil {
-			q.observePersistence(measured)
-		}
-	}()
+
+// Encode the group's changed rows off the physical lock, then commit them.
+func (q *Queue) persistUsage(observationOnly bool) error {
 	var batch queueWriteBatch
 	var next *queuePersistenceUpdate
 	var stateRecord *readRecord
@@ -238,7 +231,7 @@ func (q *Queue) persistUsage(timing *queueUpdateTiming, observationOnly, prepare
 			return err
 		}
 		var err error
-		next, err = q.prepareStateWrite(&batch, &measured, observationOnly)
+		next, err = q.prepareStateWrite(&batch, observationOnly)
 		if err == nil && q.readRoot != nil {
 			if _, changed := next.records["state"]; changed {
 				stateRecord = q.preparePublishedStateRoot()
@@ -246,16 +239,10 @@ func (q *Queue) persistUsage(timing *queueUpdateTiming, observationOnly, prepare
 		}
 		return err
 	}
-	var err error
-	if prepareOutsideLock {
-		err = q.withoutQueueMutex(queueWriteJournaled, timing, true, prepare)
-	} else {
-		err = prepare()
-	}
-	if err != nil {
+	if err := q.withoutQueueMutex(prepare); err != nil {
 		return err
 	}
-	if err := q.writeQueue(&batch, timing, &measured, queueWriteJournaled); err != nil {
+	if err := q.commitRows(context.Background(), &batch, true); err != nil {
 		return err
 	}
 	if q.memoryEvidencePending != nil {

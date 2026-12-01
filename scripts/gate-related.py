@@ -31,6 +31,7 @@ SUPPLEMENTAL_CONSUMERS = {
     'internal/jobfiles/clone_other.go': ('blob_store_test.go',),
     'internal/myce/worker_file_sweep.go': ('privacy_recovery_test.go',),
     'internal/myce/queue_contact.go': ('control_clock_test.go',),
+    'internal/myce/queue_http_request.go': ('request_health_test.go', 'output_upload_test.go'),
     'internal/myce/hold_portability.go': ('scenario_backend_test.go',),
     'internal/myce/planner_snapshot.go': ('scenario_backend_test.go',),
     'internal/myce/planner_status.go': ('scenario_backend_test.go',),

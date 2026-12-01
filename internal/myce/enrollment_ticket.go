@@ -52,7 +52,7 @@ func (q *Queue) MintEnrollmentTicket(pin string, ttl time.Duration, requestConte
 	var batch queueWriteBatch
 	batch.add("DELETE FROM enrollment_tickets WHERE used=1 OR expires<=?", now.UnixNano())
 	batch.add("INSERT INTO enrollment_tickets (digest,pin,expires,used) VALUES (?,?,?,0)", ticketHash(out.Ticket), pin, out.ExpiresAt.UnixNano())
-	return out, q.writeQueue(&batch, nil, nil, queueWriteLocked)
+	return out, q.writeQueue(&batch)
 }
 
 func (q *Queue) RedeemEnrollmentTicket(ticket, pin string, requestContexts ...context.Context) error {
@@ -69,7 +69,7 @@ func (q *Queue) RedeemEnrollmentTicket(ticket, pin string, requestContexts ...co
 		miss:  enrollmentTicketRejected(),
 	}}}
 	batch.add("DELETE FROM enrollment_tickets WHERE used=1 OR expires<=?", now)
-	return q.writeQueue(&batch, nil, nil, queueWriteLocked)
+	return q.writeQueue(&batch)
 }
 func enrollmentTicketRejected() error {
 	return &HTTPError{Status: 403, Code: "invite_rejected", Message: "invite expired, already used, or does not match this queue"}

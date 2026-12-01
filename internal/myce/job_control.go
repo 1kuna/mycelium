@@ -121,6 +121,7 @@ func (q *Queue) changeFencedJobControl(ctx context.Context, id string, change fu
 		copy := cloneJob(j)
 		out = &copy
 		return nil
-	}, nil)
+	})
+
 	return out, err
 }

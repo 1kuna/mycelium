@@ -2,6 +2,7 @@ package myce
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -35,8 +36,17 @@ func TestColdJobRecordKeepsCommittedHistory(t *testing.T) {
 		}
 	}
 	sample(before, reason)
-	var timing queuePersistenceTiming
-	q.observePersistence = func(observed queuePersistenceTiming) { timing = observed }
+	var written int
+	q.observeQueueRow = func(query string, args []any) {
+		if query == upsertQueueState {
+			switch data := args[1].(type) {
+			case []byte:
+				written += len(data)
+			case json.RawMessage:
+				written += len(data)
+			}
+		}
+	}
 	if err := q.update(func() error {
 		current := q.touchJob(j.ID)
 		current.Reason = "small receipt"
@@ -44,8 +54,8 @@ func TestColdJobRecordKeepsCommittedHistory(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if timing.Bytes >= int64(len(reason)) {
-		t.Fatalf("scalars rewrote unchanged split history: %d bytes", timing.Bytes)
+	if written >= len(reason) {
+		t.Fatalf("scalars rewrote unchanged split history: %d bytes", written)
 	}
 	sample(before, reason)
 	sample(q.readGeneration, "small receipt")

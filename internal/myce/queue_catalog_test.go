@@ -1,12 +1,10 @@
 package myce
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"syscall"
 	"testing"
-	"time"
 )
 
 // Catalog values contain mutable nested facts. Exercise reuse, a failed body,
@@ -106,40 +104,4 @@ func benchmarkCPU() int64 {
 	var r syscall.Rusage
 	_ = syscall.Getrusage(syscall.RUSAGE_SELF, &r)
 	return int64(r.Utime.Sec+r.Stime.Sec)*1e9 + int64(r.Utime.Usec+r.Stime.Usec)*1000
-}
-
-func BenchmarkQueueRecordsFleetCheckin(b *testing.B) {
-	q, workers := queueRecordsCostFixture(b)
-	var holds time.Duration
-	q.observeUpdate = func(_, hold time.Duration) { holds += hold }
-	b.ReportAllocs()
-	b.ResetTimer()
-	cpu := benchmarkCPU()
-	for range b.N {
-		m := workers[0]
-		_, err := q.CheckinContext(context.Background(), Checkin{Machine: m, AttemptProtocol: keyedAttemptProtocol, Attempts: []AttemptReport{{Execution: Execution{ID: "running-0", Attempt: 1}, Session: m.Session, Started: true}}})
-		if err != nil {
-			b.Fatal(err)
-		}
-	}
-	b.StopTimer()
-	b.ReportMetric(float64(benchmarkCPU()-cpu)/float64(b.N), "cpu-ns/op")
-	b.ReportMetric(float64(holds.Nanoseconds())/float64(b.N), "hold-ns/op")
-}
-
-func BenchmarkQueueCatalogTransaction(b *testing.B) {
-	q, _ := queueRecordsCostFixture(b)
-	var holds time.Duration
-	q.observeUpdate = func(_, hold time.Duration) { holds += hold }
-	b.ReportAllocs()
-	b.ResetTimer()
-	cpu := benchmarkCPU()
-	for range b.N {
-		if err := q.update(func() error { return nil }); err != nil {
-			b.Fatal(err)
-		}
-	}
-	b.StopTimer()
-	b.ReportMetric(float64(benchmarkCPU()-cpu)/float64(b.N), "cpu-ns/op")
-	b.ReportMetric(float64(holds.Nanoseconds())/float64(b.N), "hold-ns/op")
 }

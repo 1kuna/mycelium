@@ -2,6 +2,7 @@
 """Qualify two queue builds against a private SQLite backup on this host."""
 
 import argparse
+import base64
 import datetime
 import json
 import math
@@ -9,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -18,6 +20,8 @@ import tempfile
 REPO = Path(__file__).resolve().parents[1]
 PROBE = Path(__file__).with_name("release-replay.go.txt").resolve()
 PUBLIC_REPO = "https://github.com/1kuna/mycelium.git"
+SEED_ID = "46bca2c07a15447b8e576f38be11cacc"
+SEED_WORKER = "00-queue-replay-worker"
 
 
 def private_copy(path, directory=False, sqlite=True):
@@ -82,7 +86,32 @@ def copy_backup(source, dest):
     shutil.copyfile(source, dest)
 
 
-def prepare_run(state, files, work, workers=None):
+def seed_offer(backup, work, at):
+    job = {
+        "id": SEED_ID, "state": "queued", "queued": at, "waiting_since": at,
+        "checkpoint": str(work / "checkpoints" / SEED_ID),
+        "spec": {
+            "name": "release replay offer", "project": "queue-replay-fixture",
+            "priority": "experiment", "class": "experiment",
+            "run": {"command": ["echo", "replay"]},
+            "needs": {"cpu_cores": 1, "host_memory_gb": 1, "platform": {"required": ["cpu"]}},
+            "allowed_machines": [SEED_WORKER],
+        },
+    }
+    # A previous release has no live index. Removing any candidate index
+    # would change the startup being measured, so use a pre-swap capture.
+    with sqlite3.connect(backup) as state:
+        encoded_root = base64.urlsafe_b64encode(b"state").rstrip(b"=").decode()
+        root = state.execute("SELECT data FROM queue_state WHERE key IN ('state', ?)",
+                             (f"fields/{encoded_root}/",)).fetchone()
+        if root and "live_jobs" in json.loads(root[0]):
+            raise ValueError("seed the offer using a capture from the deployed pre-swap queue")
+        state.execute("INSERT INTO queue_state(key,data) VALUES(?,?)",
+                      ("jobs/" + SEED_ID, json.dumps(job).encode()))
+    (work / "seed-offer.json").write_text(json.dumps({"job": SEED_ID, "worker": SEED_WORKER}))
+
+
+def prepare_run(state, files, work, workers=None, seed_at=None):
     work.mkdir(mode=0o700)
     if workers:
         shutil.copyfile(workers, work / "workers.json")
@@ -91,6 +120,8 @@ def prepare_run(state, files, work, workers=None):
     # by a v3 install before opening a directory that already has data.
     (work / ".myce-format").write_text("v3\n")
     copy_backup(state, backup)
+    if seed_at is not None:
+        seed_offer(backup, work, seed_at)
     # Evict only this leg's copy, when supported. The live DB and host cache
     # settings are untouched. APFS uses a clone instead of warming by copying.
     if hasattr(os, "posix_fadvise"):
@@ -144,7 +175,10 @@ def run_leg(binary, work, at):
             r"release_replay_test\.go:\d+: (startup elapsed [0-9.]+s|"
             r"startup could not verify frozen bundles in the private file store|"
             r"could not (?:open|close) the private queue(?: state)?|"
+            r"could not read replay custody from status|could not configure the replay catalog fingerprint|"
+            r"queue maintenance loop failed during mixed replay|"
             r"snapshot has no reporting workers|snapshot workers disagree on the model catalog|"
+            r"seeded job was not offered to its worker|could not read the private offer fixture|"
             r"worker evidence could not be decoded|worker evidence does not match saved worker sessions|"
             r"check-in \d+ in sweep \d+ refused(?: \(HTTP \d+\))?)",
             result.stdout)
@@ -155,11 +189,11 @@ def run_leg(binary, work, at):
 
 def percentile(values, fraction):
     if not values or any(v <= 0 for v in values):
-        raise ValueError("replay produced no valid check-in latencies")
+        raise ValueError("replay produced no valid request latencies")
     return sorted(values)[math.ceil(fraction * len(values)) - 1]
 
 
-def compare(deployed, candidate, report):
+def compare(deployed, candidate, report, *, queue_core=False):
     passed = True
 
     def metric(label, old, new, unit, threshold):
@@ -171,7 +205,14 @@ def compare(deployed, candidate, report):
         print(f"{label}: {old / unit:.3f} -> {new / unit:.3f} ({new / old:.2f}x)"
               + (" REGRESSION" if regressed else ""), file=report)
 
-    metric("load (s)", deployed["load_ns"], candidate["load_ns"], 1e9, deployed["load_ns"] * 1.5)
+    load_limit = deployed["load_ns"] * (1 if queue_core else 1.5)
+    metric("load (s)", deployed["load_ns"], candidate["load_ns"], 1e9, load_limit)
+    old_offer, new_offer = (leg.get("first_offer_ns", 0) for leg in (deployed, candidate))
+    if old_offer and new_offer:
+        metric("restart to first offer (s)", old_offer, new_offer, 1e9, old_offer if queue_core else math.inf)
+    else:
+        print("restart to first offer: missing sample" + (" FAIL" if queue_core else ""), file=report)
+        passed &= not queue_core
     for phase in sorted(deployed["phases_ns"].keys() | candidate["phases_ns"].keys()):
         old = deployed["phases_ns"].get(phase)
         new = candidate["phases_ns"].get(phase)
@@ -187,6 +228,30 @@ def compare(deployed, candidate, report):
         # Millisecond-scale fsync jitter on the private host is not a
         # regression. Keep a 10 ms margin below the relative decision bound.
         metric(f"check-in {name} (ms)", old, new, 1e6, max(old * 1.5, old + 10_000_000))
+
+    # Both legs must contain the entire workload. An absolute latency gate
+    # also needs at least five worker streams (150 samples at 30 per worker).
+    for route, count, minimum, limit in (
+        ("checkin", lambda leg: leg["workers"] * 30, 150, 250),
+        ("submit", lambda leg: 15, 15, 1000),
+    ):
+        legs = (deployed, candidate)
+        key = f"mixed_{route}_ns"
+        samples = [leg.get(key, []) for leg in legs]
+        sizes = [len(series) for series in samples]
+        complete = all(size == count(leg) and size > 0 for size, leg in zip(sizes, legs))
+        if queue_core:
+            complete &= min(sizes) >= minimum
+        print(f"mixed {route} samples: {sizes[0]} -> {sizes[1]}" + (" FAIL" if not complete else ""), file=report)
+        passed &= complete
+        if all(samples):
+            old_p99, new_p99 = (percentile(series, 0.99) for series in samples)
+            # The acceptance target is strict. Timings are integer nanoseconds.
+            threshold = limit * 1_000_000 - 1 if queue_core else math.inf
+            metric(f"mixed {route} p99 (ms)", old_p99, new_p99, 1e6, threshold)
+    refusals = [leg.get("mixed_refusals", -1) for leg in (deployed, candidate)]
+    print(f"mixed refusals: {refusals[0]} -> {refusals[1]}", file=report)
+    passed &= refusals == [0, 0]
 
     old, new = deployed["jobs"], candidate["jobs"]
     old_round = deployed["offer_round"]
@@ -226,6 +291,10 @@ def main():
     parser.add_argument("--candidate", help="full candidate commit SHA (default: current checkout)")
     parser.add_argument("--files", type=Path, help="private directory containing copied blobs/ for frozen bundles")
     parser.add_argument("--workers", type=Path, required=True, help="private machine-detail JSON captured with the backup")
+    parser.add_argument("--queue-core", action="store_true",
+                        help="require queue-core swap latency and restart targets in both pairs")
+    parser.add_argument("--seed-offer", action="store_true",
+                        help="stage a fitting job and idle worker in each disposable leg")
     parser.add_argument("--at", required=True, help="UTC RFC3339 time when the SQLite snapshot was taken")
     args = parser.parse_args()
     try:
@@ -248,12 +317,17 @@ def main():
                 build(source, binary)
                 legs.append((label, binary))
             results = []
-            for label, binary in legs:
-                print(f"replaying {label}", flush=True)
-                work = scratch / label
-                prepare_run(state, files, work, workers=workers)
+            for index, (label, binary) in enumerate(legs + legs[::-1], start=1):
+                print(f"replaying leg {index}: {label}", flush=True)
+                work = scratch / f"leg-{index}"
+                prepare_run(state, files, work, workers=workers, seed_at=at if args.seed_offer else None)
                 results.append(run_leg(binary, work, at))
-            return 0 if compare(*results, sys.stdout) else 1
+                shutil.rmtree(work)
+            passed = []
+            for index, (deployed, candidate) in enumerate(((results[0], results[1]), (results[3], results[2])), start=1):
+                print(f"\npair {index}", flush=True)
+                passed.append(compare(deployed, candidate, sys.stdout, queue_core=args.queue_core))
+            return 0 if all(passed) else 1
     except (ValueError, OSError, subprocess.SubprocessError) as exc:
         print(f"Replay FAIL: {exc}", file=sys.stderr)
         return 1

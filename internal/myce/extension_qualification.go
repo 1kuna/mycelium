@@ -300,7 +300,6 @@ func (q *Queue) structuralDemandPolicyIgnoringMaintenance(j *Job, m *Machine) bo
 }
 
 func (q *Queue) extensionQualificationPlan(m *Machine) []ExtensionQualificationPlan {
-	defer q.bodyPhaseFinish("qualification_plan", q.bodyPhaseStart())
 	if !q.reservationAllows(nil, m) || q.deviceAdmissionBlocked(m) || !q.hostLaunchAllowed(m, m.Session) {
 		return nil
 	}

@@ -82,7 +82,8 @@ func (q *Queue) ResizeJobs(ctx context.Context, req ResizeJobsRequest) (ResizeJo
 			}
 		}
 		return nil
-	}, nil)
+	})
+
 	if err != nil {
 		return ResizeJobsReceipt{}, err
 	}

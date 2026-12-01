@@ -154,7 +154,6 @@ func (q *Queue) authorizeLaunchWithCustody(ctx context.Context, request workerLa
 	if request.Custody != nil && (l.Kind != "batch" || !request.Custody.valid()) {
 		return invalidNativeCustody()
 	}
-	timing := newQueueUpdateTiming()
 	var rejected error
 	var batch *Job
 	var rejectionFence, rejectionReason string
@@ -351,12 +350,11 @@ func (q *Queue) authorizeLaunchWithCustody(ctx context.Context, request workerLa
 		}
 		q.s.PreparationPlans[l.Attempt] = p
 		return nil
-	}, timing)
+	})
 	// The transaction has released q.mu, including on a rollback.
 	if err == nil {
 		err = rejected
 	}
-	timing.logLaunch(err == nil)
 	if errors.Is(err, ErrStale) || stale(err) {
 		if rejectionFence == "start_placement" {
 			attempt, _ := strconv.Atoi(l.Attempt)

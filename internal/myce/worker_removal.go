@@ -60,8 +60,7 @@ func (q *Queue) removeWorker(ctx context.Context, id string, req workerRemovalRe
 		m := q.s.Machines[id]
 		r, exists := q.s.WorkerRemovals[id]
 		sameRemoval := exists && r.Host == req.Host && r.Session == req.Session
-		// An unregistered service can write its first session while uninstall
-		// is disabling it. The pending receipt bars that check-in until stop.
+
 		unregistered := exists && m == nil && !r.Retired && r.Host == req.Host && r.Session == ""
 		if m == nil && sameRemoval && r.Retired {
 			ready = true
@@ -103,7 +102,7 @@ func (q *Queue) removeWorker(ctx context.Context, id string, req workerRemovalRe
 		delete(q.s.ContactEvidence, id)
 		delete(q.unreported, id)
 		q.contactMu.Lock()
-		q.editContact(id) // Journal the deletion for a failed queue commit.
+		q.editContact(id)
 		delete(q.contacts, id)
 		q.contactMu.Unlock()
 		q.clearPreemptionPlacements(id, req.Session)
@@ -117,6 +116,7 @@ func (q *Queue) removeWorker(ctx context.Context, id string, req workerRemovalRe
 			delete(q.s.DeviceMaintenance, req.Host)
 		}
 		return nil
-	}, nil)
+	})
+
 	return ready, err
 }

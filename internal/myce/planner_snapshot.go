@@ -31,7 +31,7 @@ func (q *Queue) plannerReports() []*Machine {
 	return reports
 }
 
-func (q *Queue) checkinPlannerOffers(m *Machine, reply *Reply, timing *queueUpdateTiming) {
+func (q *Queue) checkinPlannerOffers(m *Machine, reply *Reply) {
 	if q.networkQuiet {
 		return
 	}
@@ -40,12 +40,13 @@ func (q *Queue) checkinPlannerOffers(m *Machine, reply *Reply, timing *queueUpda
 	var projected *placementScan
 	// The current report belongs to the transaction's journal. Preserve its
 	// exclusive turn while projecting and leave offer mutation to the lock.
-	_ = q.withoutQueueMutex(queueWriteJournaled, timing, true, func() error {
+	_ = q.withoutQueueMutex(func() error {
 		var snapshot planner.Snapshot
 		snapshot, projected = q.buildPlacement(q.plannerReports(), offers)
 		plan = planner.Place(snapshot, q.clock)
 		return nil
 	})
+
 	assigned := false
 	for _, start := range plan.Starts {
 		if start.Machine != m.ID {

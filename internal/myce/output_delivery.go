@@ -245,7 +245,8 @@ func (q *Queue) advanceOutputDelivery(ctx context.Context) error {
 					}
 				}
 				return nil
-			}, nil)
+			})
+
 			if err != nil {
 				// Preserve the observed answer for a transaction retry (including lost ack).
 				active.done <- publishErr
@@ -270,7 +271,8 @@ func (q *Queue) advanceOutputDelivery(ctx context.Context) error {
 					j.Delivery.Cause = "NAS publication stalled; outstanding operation retained"
 				}
 				return nil
-			}, nil)
+			})
+
 			if err == nil {
 				active.observed = progress
 			}
@@ -279,7 +281,7 @@ func (q *Queue) advanceOutputDelivery(ctx context.Context) error {
 	}
 	var next *deliveryOperation
 	err := q.updateRequest(ctx, func() error {
-		// Stable oldest-first ordering, without letting a failed task block others.
+
 		jobs := []*Job{}
 		for _, j := range q.deliveryJobs() {
 			if deliveryPending(j) && !q.clock.Now().Before(j.Delivery.NextAttemptAt) {
@@ -293,7 +295,7 @@ func (q *Queue) advanceOutputDelivery(ctx context.Context) error {
 			return strings.Compare(a.ID, b.ID)
 		})
 		for _, candidate := range jobs {
-			// The publisher checks the destination's identity on the share (#2148).
+
 			if q.deliveryPath(candidate) == "" {
 				j := q.touchDelivery(candidate)
 				j.Delivery.State, j.Delivery.Cause = "failed", "NAS destination configuration missing or changed; restore the original output-delivery-root"
@@ -311,7 +313,8 @@ func (q *Queue) advanceOutputDelivery(ctx context.Context) error {
 			break
 		}
 		return nil
-	}, nil)
+	})
+
 	if err != nil || next == nil {
 		return err
 	}

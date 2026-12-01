@@ -1,7 +1,6 @@
 package myce
 
 import (
-	"context"
 	"net/http"
 	"sync"
 	"time"
@@ -50,19 +49,6 @@ func (s *recentCheckinService) peak(clock Clock) time.Duration {
 	defer s.mu.Unlock()
 	s.advance(clock.Now())
 	return max(s.current, s.previous)
-}
-
-func (q *Queue) recordCheckinService(ctx context.Context) {
-	span := spanFrom(ctx)
-	if span == nil {
-		return
-	}
-	span.mu.Lock()
-	service := span.wait + max(0, span.hold-span.writerWait)
-	span.mu.Unlock()
-	// This runs before NAS checks and the HTTP reply. Body reads and reply
-	// writes never contribute to the mutex intervals or refresh their age.
-	q.checkinService.record(q.clock, service)
 }
 
 // The store's service time for each upload route, measured here over whole

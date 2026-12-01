@@ -214,7 +214,9 @@ func runQueueRootFragmentCrash(t *testing.T, dir, phase string) {
 		}
 	}
 	if phase == "after-commit" {
-		q.observePersistence = func(_ queuePersistenceTiming) { crash() }
+		// The writer closes the wake channel only after SQLite commits.
+		committed := q.wake
+		go func() { <-committed; crash() }()
 	}
 	info, err := os.Stat(wal)
 	if err != nil {

@@ -285,12 +285,13 @@ func (q *Queue) NativeCustody(r NativeCustodyReport, requestContexts ...context.
 			if predicate != "" {
 				q.recordStartRefusal(j, predicate)
 				refused = ErrStale
-				return nil // Commit the refusal before returning HTTP 409.
+				return nil
 			}
 			q.clearStartRefusal(j)
 		}
 		return q.recordNativeCustody(j, r, old)
-	}, nil)
+	})
+
 	if err != nil {
 		return err
 	}

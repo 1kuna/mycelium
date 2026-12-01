@@ -156,7 +156,7 @@ func (q *Queue) pruneJobHistory(requestContexts ...context.Context) error {
 				}
 			}
 			return nil
-		}, nil, true, nil); err != nil {
+		}, true, nil); err != nil {
 			return err
 		}
 	}
@@ -197,7 +197,7 @@ func (q *Queue) pruneJobHistory(requestContexts ...context.Context) error {
 				}
 			}
 			q.deleteJob(id)
-			// Deletion records the last job answer. Keep the compact replay.
+
 			if digest := q.records.bindings[id]; digest != "" {
 				if r := q.touchSubmission(digest); r != nil && r.Kind == submissionBinding {
 					r.Job, r.FileCustodyPruned = replayJob(c.job), true
@@ -206,11 +206,12 @@ func (q *Queue) pruneJobHistory(requestContexts ...context.Context) error {
 			expired = append(expired, c.row)
 		}
 		return nil
-	}, nil, true, func() {
+	}, true, func() {
 		for _, row := range expired {
 			q.learnExpired(row.learning)
 		}
 	})
+
 	if err != nil {
 		return err
 	}

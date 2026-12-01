@@ -70,7 +70,8 @@ func TestScopedQueueCredentialsRevocationFencesQueuedWork(t *testing.T) {
 	err := q.updateRequest(pending, func() error {
 		t.Error("a revoked credential ran a queued write")
 		return nil
-	}, nil)
+	})
+
 	requireScopeStatus(t, err, http.StatusUnauthorized)
 }
 

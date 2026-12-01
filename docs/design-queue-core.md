@@ -337,10 +337,10 @@ ledger route answers from attempt records: one entry per attempt
 transition, plus the current reason. Reasons a job waited in the past are
 not kept. That is an intended difference, named in the swap.
 
-This table sorts families, not all 211 fields. The implementer's first
-deliverable is the full table, checked against item 1's census of which
-fields consumers read. A response field a consumer reads stays in the
-response, computed. Dropping one is a separate change at the route seam.
+This table sorts families. The [implementation field inventory](queue-core-job-fields.md)
+covers the direct fields and the scope of item 1's census. A response field a
+consumer reads stays in the response, computed. Dropping one is a separate
+change at the route seam.
 
 **On disk.** Rows keep their keys and JSON shape. The new writer omits
 computed fields. The new reader ignores them and still expands the

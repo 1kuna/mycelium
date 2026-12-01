@@ -76,7 +76,7 @@ func (a API) registerFleetUpgrade(mux *requestMux) {
 				}
 			}
 			return e
-		}, &queueUpdateTiming{measureWriter: true})
+		})
 		respond(w, out, err)
 	})
 	mux.HandleFunc("GET "+fleetAuthorizePath, func(w http.ResponseWriter, r *http.Request) {
