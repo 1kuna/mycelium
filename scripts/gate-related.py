@@ -319,6 +319,12 @@ def select(base):
                 'TestOwnerWritesInstalledQueueEnvironment', 'TestRunInstalledPinnedAuthority',
                 'TestSubmitInstalledCredentials', 'TestScenarioWorker'))
             continue
+        if path.parent == pathlib.Path('internal/submission'):
+            packages.setdefault(pathlib.Path('cmd/myce'), set()).update((
+                'TestProfileImportInterruptedAndRecovered', 'TestProfilePerItemDev',
+                'TestProfileFileCapacityRefusal', 'TestProfileQueueFailurePersistsIntent',
+                'TestProfileDevReceiptRecoveryAndWait', 'TestScenarioWorker'))
+            continue
         if name == 'internal/myce/file_import_client.go':
             packages.setdefault(pathlib.Path('cmd/myce'), set()).add('TestProfileImportInterruptedAndRecovered')
             continue

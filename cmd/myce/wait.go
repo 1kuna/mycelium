@@ -10,6 +10,7 @@ import (
 	"mycelium/internal/authoring"
 	"mycelium/internal/cli"
 	"mycelium/internal/myce"
+	"mycelium/internal/submission"
 )
 
 // Preserve the other commands' exit behavior while giving wait a shell contract.
@@ -35,6 +36,10 @@ func exitCode(err error) int {
 	var refusal *authoring.SubmissionRefusal
 	if errors.As(err, &refusal) {
 		return refusal.ExitCode()
+	}
+	var submitRefusal *submission.Refusal
+	if errors.As(err, &submitRefusal) {
+		return submitRefusal.ExitCode()
 	}
 	var e *exitError
 	if errors.As(err, &e) {
