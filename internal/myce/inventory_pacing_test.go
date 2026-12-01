@@ -149,7 +149,12 @@ func TestXPUTelemetryDemandInvocationCount(t *testing.T) {
 		return nil, errors.New("vendor initialization forbidden")
 	}, XeActivity: func(context.Context, string) (float64, error) { return 20, nil }}
 	w := Worker{Clock: clock}
-	card := MachineDevice{ID: "0", Platform: "xpu", Identity: "card", Selector: "0", pciAddress: "0000:01:00.0"}
+	card := MachineDevice{ID: "0", Platform: "xpu", Identity: "card", Selector: "0", pciAddress: "0000:01:00.0", MemoryMeasured: true}
+	machine := Machine{
+		GPU: "xpu", Devices: []MachineDevice{card},
+		CapabilityProfile: &CapabilityProfile{OS: "linux", Arch: "amd64"},
+		MemoryContainment: &MemoryContainment{State: "available"},
+	}
 	observer := hostInventoryObserver{
 		lane:      hostProbeLane[[]MachineDevice]{clock: clock, known: true, at: clock.Now(), value: []MachineDevice{card}, observation: &ProbeObservation{PeriodSeconds: 3600, CostSeconds: 1, ValidSeconds: 3601}},
 		telemetry: hostProbeLane[[]MachineDevice]{clock: clock, timing: probeTiming{base: deviceMemorySampleFreshFor}},
@@ -172,7 +177,7 @@ func TestXPUTelemetryDemandInvocationCount(t *testing.T) {
 	if reads != 0 {
 		t.Fatal("idle/CPU heartbeat polled memory", reads)
 	}
-	observer.requestTelemetry(true)
+	observer.requestTelemetry(&machine, []Job{{Spec: Spec{Needs: ResourceNeeds{Platform: Platform{Required: []string{"xpu"}}}}}})
 	start := clock.Now()
 	for range 600 {
 		step()
@@ -181,11 +186,11 @@ func TestXPUTelemetryDemandInvocationCount(t *testing.T) {
 	if reads != 6 || vendors != 0 {
 		t.Fatal("sharing did not reuse the freshness window", reads, vendors)
 	}
-	got, _ := observer.snapshot()
+	got, err := observer.snapshot()
 	if len(got) != 1 || got[0].Telemetry == nil || !got[0].Telemetry.At.Equal(start.Add(50*time.Second)) {
-		t.Fatal("snapshot renewed or lost the original sample time", got)
+		t.Fatal("snapshot renewed or lost the original sample time", got, err)
 	}
-	observer.requestTelemetry(false)
+	observer.requestTelemetry(&machine, nil)
 	for range 600 {
 		step()
 		clock.Advance(100 * time.Millisecond)
@@ -196,5 +201,15 @@ func TestXPUTelemetryDemandInvocationCount(t *testing.T) {
 	got, _ = observer.snapshot()
 	if got[0].Telemetry != nil {
 		t.Fatal("withdrawn demand renewed stale sharing evidence")
+	}
+
+	machine.Capabilities = []string{measuredLinuxRAMCapability, measuredXPUCardCapability}
+	observer.requestTelemetry(&machine, nil)
+	step()
+	got, err = observer.snapshot()
+	if err != nil || len(got) != 1 || reads != 7 || vendors != 0 ||
+		!deviceTelemetryFresh(got[0].Telemetry, clock.Now()) ||
+		got[0].Telemetry.rawFreeGB == nil || *got[0].Telemetry.rawFreeGB != 4 {
+		t.Fatalf("measured admission needs a device reading before the first assignment: devices=%+v reads=%d vendors=%d err=%v", got, reads, vendors, err)
 	}
 }
