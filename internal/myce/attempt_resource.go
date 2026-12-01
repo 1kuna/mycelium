@@ -15,7 +15,8 @@ func classifyAttemptResourceFailure(j *Job, r Result) Result {
 	}
 	ceiling := strings.HasPrefix(ceilingDiagnostic(r.Error, ""), "exceeded its ")
 	rss := r.ExecutionCause != nil && r.ExecutionCause.Class == rssLimitExceeded && safeRSSLimit(r.ExecutionCause.RSSLimit) != nil
-	if p := r.MemoryPeak; p != nil && p.Source != processGroupMemorySource && p.Events != nil && memoryConstraintResult(j.StartedAt != nil, r) {
+	startupOOM := startupDeviceOOMDriver(r.ExecutionCause) != ""
+	if p := r.MemoryPeak; p != nil && p.Source != processGroupMemorySource && p.Events != nil && (memoryConstraintResult(j.StartedAt != nil, r) || startupOOM) {
 		e := p.Events
 		killed := e.OOMKill > 0 || e.OOMGroupKill > 0
 		limit := 0.0
@@ -36,7 +37,7 @@ func classifyAttemptResourceFailure(j *Job, r Result) Result {
 	}
 	if ceiling || rss {
 		r.OutOfMemory, r.Interrupted = true, false
-		if r.ExecutionCause == nil || r.ExecutionCause.Class == "command_exit" {
+		if r.ExecutionCause == nil || r.ExecutionCause.Class == "command_exit" || startupOOM {
 			cause := RuntimeCause{Operation: "command", Class: "resource_limit"}
 			if r.ExecutionCause != nil {
 				cause.ExitCode = r.ExecutionCause.ExitCode

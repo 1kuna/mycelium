@@ -30,6 +30,7 @@ type nativeMember struct {
 	PayloadPID       int       `json:"payload_pid,omitempty"`
 	PayloadBirth     string    `json:"payload_birth,omitempty"`
 	PayloadStartedAt time.Time `json:"payload_started_at"`
+	startupLogOffset int64
 	exitObservation  *nativeExitObservation
 	execReleased     bool   // guarded by p.mu; true only after the payload gate opened
 	Name             string `json:"name"`
@@ -250,7 +251,7 @@ func (g *nativeGroup) recordSignalLocked(member *nativeMember, signal syscall.Si
 }
 
 // Snapshot the member that ended execution before cleanup signals any sibling.
-func (g *nativeGroup) outcomeLocked(runErr error, stage bool) (facts memberOutcome) {
+func (g *nativeGroup) outcomeLocked(runErr error, stage bool) (facts memberOutcome, member *nativeMember) {
 	defer func() {
 		facts.Infrastructure = append(append([]infrastructureFact(nil), facts.Infrastructure...), g.p.outcome.Infrastructure...)
 		facts.RSSLimit = g.p.outcome.RSSLimit
@@ -259,12 +260,12 @@ func (g *nativeGroup) outcomeLocked(runErr error, stage bool) (facts memberOutco
 		if m.Name != "main" && m.Exit != nil && (g.main == nil || g.main.Exit == nil || m.Exit.ObservedAt.Before(g.main.Exit.ObservedAt)) {
 			r := classifyAttemptOutcome(Result{}, attemptCause{memberOutcome: m.memberOutcome})
 			if !r.Interrupted {
-				return m.memberOutcome
+				return m.memberOutcome, m
 			}
 		}
 	}
 	if g.main != nil && g.main.Exit != nil {
-		return g.main.memberOutcome
+		return g.main.memberOutcome, g.main
 	}
 	facts = g.p.outcome
 	facts.Infrastructure = nil
@@ -274,7 +275,7 @@ func (g *nativeGroup) outcomeLocked(runErr error, stage bool) (facts memberOutco
 			facts.Signals = nil
 		}
 	}
-	return facts
+	return facts, nil
 }
 
 func (g *nativeGroup) recordInfrastructure(kind, member, port string, cause error) error {
@@ -407,11 +408,19 @@ func (w Worker) startNativeGroup(s *workerStore, j Job, reservation nativeLaunch
 		independentFailure := g.independentMemberFailureLocked()
 		forced, polite := p.killed, p.polite
 		stage = stage || g.stageFailure
-		facts := g.outcomeLocked(runErr, stage)
+		facts, member := g.outcomeLocked(runErr, stage)
+		oomLogOffset := int64(-1)
+		var started time.Time
+		if member != nil && member.execReleased {
+			oomLogOffset, started = member.startupLogOffset, member.PayloadStartedAt
+		}
 		if independentFailure && errors.Is(runErr, errWorkerMemory) {
 			facts.Infrastructure = slices.DeleteFunc(facts.Infrastructure, func(f infrastructureFact) bool { return f.Kind == launchRefused && f.Predicate == "memory_capacity" })
 		}
 		p.mu.Unlock()
+		if runErr != nil {
+			facts.StartupDeviceOOM = startupDeviceOOMLog(output, oomLogOffset, startupDeviceBackend(w, j), started, facts.Exit)
+		}
 		groupErr := g.cleanupProcesses(writer, false)
 		p.mu.Lock()
 		forced = forced || p.killed
@@ -903,6 +912,7 @@ func (g *nativeGroup) launch(m *nativeMember, argv []string, env map[string]stri
 		return err
 	}
 	m.PayloadStartedAt = g.worker.Clock.Now()
+	m.startupLogOffset = startupLogOffset(output, startupDeviceBackend(g.worker, g.p.job))
 	if err = cmd.Start(); err != nil {
 		return g.recordInfrastructureLocked(launchFailed, m.Name, "", err)
 	}

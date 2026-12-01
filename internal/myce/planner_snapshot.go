@@ -729,6 +729,9 @@ func (q *Queue) plannerLaunchWait(j *Job, m *Machine, scan *placementScan) plann
 	}
 	if why := hostFitFailure(m, j.Spec.Needs.MemoryGB, j.Spec.Needs.HostMemoryGB); why != "" {
 		if why == "host memory" {
+			if room := q.plannerPoolCapacity(j, m); room.Kind != "" {
+				return room
+			}
 			allowance := q.poolAllowance(m)
 			if pooledMemory(j) && (allowance > 0 || m.hostMemoryAllowanceActive || m.HostMemoryBudgetMeasured) &&
 				j.Spec.Needs.HostMemoryGB > allowance {

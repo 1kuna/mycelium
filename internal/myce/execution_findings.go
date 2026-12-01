@@ -47,6 +47,11 @@ func jobFinding(j *Job, rawReason string) *JobFinding {
 	case "failed":
 		return failedJobFinding(j, rawReason)
 	case "queued", "running", "stopping", "paused":
+		if driver := startupDeviceOOMDriver(j.ExecutionCause); driver != "" {
+			return &JobFinding{startupDeviceOOM, findingOwnerMycelium,
+				"The startup log recorded a " + driver + " device out-of-memory error after admission. Mycelium requeued the job without charging an infrastructure loss.",
+				"keep the same job and key. Mycelium retries automatically."}
+		}
 		if j.Hold != nil && j.DiagnosticCode == hostAvoidanceHold {
 			return &JobFinding{hostAvoidanceHold, findingOwnerMycelium, j.Hold.Reason + ".", j.Hold.Next + "."}
 		}

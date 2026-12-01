@@ -4755,6 +4755,9 @@
         "minimum_gb": {
           "type": "number"
         },
+        "platform": {
+          "type": "string"
+        },
         "ram": {
           "$ref": "#/$defs/memoryPoolEstimate"
         }
@@ -7418,6 +7421,9 @@
           "type": "boolean"
         },
         "peak_gb": {
+          "type": "number"
+        },
+        "prior_peak_gb": {
           "type": "number"
         },
         "typical_gb": {

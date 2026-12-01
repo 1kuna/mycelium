@@ -1504,7 +1504,7 @@ func (q *Queue) requeue(j *Job, why string, chargeInfrastructure bool) {
 		}
 		return
 	}
-	if automaticExtensionCheck(j) != nil && why != launchCapacityWaitReason {
+	if automaticExtensionCheck(j) != nil && why != launchCapacityWaitReason && why != startupDeviceOOM {
 		now := q.clock.Now()
 		j.State, j.Reason, j.FinishedAt = "failed", "native check interrupted: "+why, &now
 		j.StopAt = nil
@@ -2347,6 +2347,8 @@ func (q *Queue) complete(r Result, filesVerified bool, checkFailure NativeCheckF
 		q.requeue(j, "requeued: "+j.ExecutionCause.String(), false)
 	} else if !r.Success && !oomFailure && q.restartControlBeforeExecution(r) {
 		q.requeue(j, "requeued: queue restart interrupted authorization before execution: "+j.ExecutionCause.String(), false)
+	} else if !r.Success && r.Interrupted && !oomFailure && startupDeviceOOMDriver(j.ExecutionCause) != "" {
+		q.requeue(j, startupDeviceOOM, false)
 	} else if !r.Success && automaticExtensionCheck(j) != nil {
 		j.State, j.Reason = "failed", "native check failed: "+r.Error
 		if checkFailure.JobID != "" {

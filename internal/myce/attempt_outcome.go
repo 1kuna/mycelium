@@ -75,6 +75,7 @@ const (
 
 type memberOutcome struct {
 	CheckpointStorage *CheckpointStorageEvidence `json:"checkpoint_storage,omitempty"`
+	StartupDeviceOOM  string                     `json:"startup_device_oom,omitempty"`
 	RSSLimit          *RSSLimitEvidence          `json:"rss_limit,omitempty"`
 	Infrastructure    []infrastructureFact       `json:"infrastructure_facts,omitempty"`
 	Signals           []deliveredSignal          `json:"delivered_signals,omitempty"`
@@ -298,6 +299,15 @@ func classifyAttemptOutcome(result Result, facts attemptCause) Result {
 				result.ExecutionCause = &RuntimeCause{Operation: "checkpoint", Class: "storage_interrupted", CheckpointStorage: evidence}
 				result.Error = result.ExecutionCause.String()
 			}
+			if !result.Interrupted {
+				code := facts.Exit.Status
+				cause := &RuntimeCause{Operation: "command", Class: startupDeviceOOM, Predicate: facts.StartupDeviceOOM, ExitCode: &code}
+				if startupDeviceOOMDriver(cause) != "" {
+					result.Interrupted = true
+					result.ExecutionCause = safeRuntimeCause(cause)
+					result.Error = result.ExecutionCause.String()
+				}
+			}
 		}
 	}
 	if !result.Interrupted {
@@ -409,6 +419,8 @@ func operatorOutcome(result Result, stopped bool) Result {
 // Only these fixed predicates/messages cross the worker boundary. Never derive
 // public text from Error(), paths, submitted commands or environment values.
 var launchPredicateMessages = map[string]string{
+	cudaStartupOOM:                          "startup log recorded a CUDA device out-of-memory error",
+	xpuStartupOOM:                           "startup log recorded an XPU device out-of-memory error",
 	"preparation_cancelled":                 "worker preparation was cancelled before the main command started",
 	"device_fault_recovery_timeout":         "no eligible device recovery within the maximum production start window",
 	"no_eligible_host_enabled":              "no eligible host is enabled",
