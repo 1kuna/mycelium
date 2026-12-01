@@ -106,6 +106,13 @@ func (c BundleCache) prepareBundle(ctx context.Context, bundle Bundle) (string, 
 	}
 	defer stageBuild.Close()
 	stage := stageKey + ".partial"
+	// A crashed predecessor's reservation no longer owns these bytes. Retire
+	// it before any extraction resets the prefix another admission can measure.
+	if err := c.withMetadata(ctx, "admission", func() error {
+		return remove(root, stageKey+".reservation")
+	}); err != nil {
+		return "", err
+	}
 	if err := makeDirectories(root, stage); err != nil {
 		return "", err
 	}

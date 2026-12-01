@@ -204,21 +204,23 @@ func (c *SharedInputCache) budgetCandidates(ctx context.Context) (diskBudgetCand
 				if err != nil || pinned {
 					return false, err
 				}
-				data, err = os.ReadFile(filepath.Join(path, "recovery.json"))
-				if err != nil {
-					return false, err
-				}
-				var recovery sharedRecoverySource
-				if err = json.Unmarshal(data, &recovery); err != nil {
-					return false, err
-				}
-				if err = c.recoverable(ctx, &recovery, path); err != nil {
-					return false, err
-				}
-				if c.budget != nil || mode != pressureEviction {
-					referenced, err := c.queueReferenced(ctx, key, &recovery)
-					if err != nil || referenced {
+				if c.budget != nil || mode != budgetEviction {
+					data, err = os.ReadFile(filepath.Join(path, "recovery.json"))
+					if err != nil {
 						return false, err
+					}
+					var recovery sharedRecoverySource
+					if err = json.Unmarshal(data, &recovery); err != nil {
+						return false, err
+					}
+					if err = c.recoverable(ctx, &recovery, path); err != nil {
+						return false, err
+					}
+					if c.budget != nil || mode != pressureEviction {
+						referenced, err := c.queueReferenced(ctx, key, &recovery)
+						if err != nil || referenced {
+							return false, err
+						}
 					}
 				}
 				if err := ctx.Err(); err != nil {
@@ -261,22 +263,24 @@ func (c *SharedInputCache) budgetCandidates(ctx context.Context) (diskBudgetCand
 			if !os.SameFile(info, current) || !info.ModTime().Equal(current.ModTime()) {
 				return false, nil
 			}
-			data, err := os.ReadFile(filepath.Join(path, "ready.json"))
-			if err != nil {
-				return false, err
-			}
-			var record sharedEntry
-			if err = json.Unmarshal(data, &record); err != nil {
-				return false, err
-			}
-			recovery, err := c.verifySharedRecovery(ctx, path, key, record, mode)
-			if err != nil {
-				return false, err
-			}
-			if c.budget != nil || mode != pressureEviction {
-				referenced, err := c.queueReferenced(ctx, key, recovery)
-				if err != nil || referenced {
+			if c.budget != nil || mode != budgetEviction {
+				data, err := os.ReadFile(filepath.Join(path, "ready.json"))
+				if err != nil {
 					return false, err
+				}
+				var record sharedEntry
+				if err = json.Unmarshal(data, &record); err != nil {
+					return false, err
+				}
+				recovery, err := c.verifySharedRecovery(ctx, path, key, record, mode)
+				if err != nil {
+					return false, err
+				}
+				if c.budget != nil || mode != pressureEviction {
+					referenced, err := c.queueReferenced(ctx, key, recovery)
+					if err != nil || referenced {
+						return false, err
+					}
 				}
 			}
 			if mode == previewPrune {

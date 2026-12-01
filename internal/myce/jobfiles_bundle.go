@@ -241,15 +241,23 @@ func (c *SharedInputCache) commitBundleReservation(ctx context.Context, path str
 			return err
 		}
 		defer unlockEnvironment(gate)
-		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return err
+		if path != "" {
+			if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
 		}
-		limit, available, err := c.sharedSpace(ctx)
+		limit, available, free, err := c.sharedSpace(ctx)
 		if err != nil {
 			return err
 		}
 		if required > available {
-			return &stagingCapacityError{required: required, available: available, limit: limit, capacity: "shared_input_cache"}
+			return &stagingCapacityError{required: required, available: max(0, min(available, free)), limit: limit, capacity: "shared_input_cache"}
+		}
+		if required > free {
+			return &stagingCapacityError{required: required, available: max(0, free), capacity: "disk_free_floor"}
+		}
+		if path == "" {
+			return nil
 		}
 		return os.WriteFile(path, []byte(strconv.FormatInt(total, 10)), 0600)
 	}
@@ -280,11 +288,7 @@ func (c *SharedInputCache) commitBundleReservation(ctx context.Context, path str
 
 // Shared admission accounts predecessor reservations. Active partials can only
 // grow, so reading their logical size before the allocation/free scan is safe.
-func (c *SharedInputCache) sharedSpace(ctx context.Context) (limit, available int64, err error) {
-	entries, err := os.ReadDir(c.cache.Root)
-	if err != nil {
-		return 0, 0, err
-	}
+func (c *SharedInputCache) bundleReservations(ctx context.Context, entries []os.DirEntry) (uint64, error) {
 	var held uint64
 	for _, entry := range entries {
 		key, ok := strings.CutSuffix(entry.Name(), ".reservation")
@@ -292,48 +296,64 @@ func (c *SharedInputCache) sharedSpace(ctx context.Context) (limit, available in
 			continue
 		}
 		if err := ctx.Err(); err != nil {
-			return 0, 0, err
+			return 0, err
 		}
 		path := filepath.Join(c.cache.Root, entry.Name())
 		build, err := c.cache.tryLock(key + ".build")
 		if err != nil {
-			return 0, 0, err
+			return 0, err
 		}
 		if build != nil {
 			err := os.Remove(path)
 			unlockEnvironment(build)
 			if err != nil && !errors.Is(err, os.ErrNotExist) {
-				return 0, 0, err
+				return 0, err
 			}
 			continue
 		}
 		data, err := os.ReadFile(path)
 		if err != nil {
-			return 0, 0, err
+			return 0, err
 		}
 		total, err := strconv.ParseUint(string(data), 10, 63)
 		if err != nil {
-			return 0, 0, err
+			return 0, err
 		}
 		var written uint64
 		for _, part := range []string{"data", "archive"} {
 			size, err := environmentSize(filepath.Join(c.cache.Root, key+".partial", part))
 			if err != nil && !errors.Is(err, os.ErrNotExist) {
-				return 0, 0, err
+				return 0, err
 			}
 			written = addDiskBytes(written, uint64(size))
 		}
 		held = addDiskBytes(held, total-min(total, written))
 	}
+	return held, nil
+}
+
+func (c *SharedInputCache) sharedSpace(ctx context.Context) (limit, available, free int64, err error) {
+	entries, err := os.ReadDir(c.cache.Root)
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	held, err := c.bundleReservations(ctx, entries)
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	if c.beforeAdmissionMeasure != nil {
+		c.beforeAdmissionMeasure()
+	}
 	used, err := c.cache.DiskUsage()
 	if err != nil {
-		return 0, 0, err
+		return 0, 0, 0, err
 	}
 	explicit := c.cache.Limit
 	if c.automatic {
 		explicit = 0
 	}
-	limit, free, err := inputCacheBudget(c.cache.Root, used, explicit, c.diskProbe, c.budget.foreignHeadroom(c.cache.Root))
-	available = max(0, min(limit-used, free))
-	return limit, available - int64(min(held, uint64(available))), err
+	limit, free, err = inputCacheBudget(c.cache.Root, used, explicit, c.diskProbe, c.budget.foreignHeadroom(c.cache.Root))
+	reserved := int64(min(held, math.MaxInt64))
+	// Keep a negative value for an already overfull cache.
+	return limit, max(-math.MaxInt64+reserved, limit-used) - reserved, free - reserved, err
 }

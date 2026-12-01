@@ -267,3 +267,18 @@ func (s *waitStateIndex) wait(ctx context.Context, request WaitRequest) (WaitRep
 func (q *Queue) issuePreparation(m *Machine, kind, key string) HostLaunch {
 	return q.issuePreparationFor(m, kind, key, q.plannerTurn(m, q.placementScan(), nil))
 }
+
+func (c *SharedInputCache) admit(ctx context.Context, _ string, need int64) error {
+	if err := c.cache.init(); err != nil {
+		return err
+	}
+	return c.commitBundleReservation(ctx, "", need, 0)
+}
+
+func (q *Queue) reclaimInterruptedUploads(ctx context.Context, discoverLegacy bool) error {
+	if !q.fileCollection.TryLock() {
+		return nil
+	}
+	defer q.fileCollection.Unlock()
+	return q.collectInterruptedUploads(ctx, discoverLegacy)
+}

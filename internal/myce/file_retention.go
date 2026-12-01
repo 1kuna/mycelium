@@ -677,7 +677,13 @@ func (q *Queue) sweepQueueFiles(ctx context.Context, filesAvailable bool) error 
 // q.mu for filesystem access. Only positively marked job-input uploads can be
 // orphans. In shared mode only the current turn holder purges.
 func (q *Queue) reclaimJobFilesContext(requestCtx context.Context, discoverLegacy bool) error {
-	return errors.Join(q.reclaimInterruptedUploads(requestCtx, discoverLegacy), q.reclaimPublishedFilesContext(requestCtx))
+	if !q.fileCollection.TryLock() {
+		return nil
+	}
+	defer q.fileCollection.Unlock()
+	interrupted := q.collectInterruptedUploads(requestCtx, discoverLegacy)
+	_, published := q.collectPublishedFiles(requestCtx, 0)
+	return errors.Join(interrupted, published)
 }
 
 func (q *Queue) reclaimPublishedFilesContext(requestContexts ...context.Context) error {
@@ -716,6 +722,10 @@ func (q *Queue) reclaimPublishedFilesUntil(requestCtx context.Context, need uint
 		return 0, nil
 	}
 	defer q.fileCollection.Unlock()
+	return q.collectPublishedFiles(requestCtx, need)
+}
+
+func (q *Queue) collectPublishedFiles(requestCtx context.Context, need uint64) (freed uint64, _ error) {
 	unlock := requestReadLock(requestCtx, &q.mu)
 	store := q.files
 	if store == nil {

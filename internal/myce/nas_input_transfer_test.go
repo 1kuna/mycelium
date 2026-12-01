@@ -381,12 +381,7 @@ func TestNASInputArchiveResetCannotDoubleCreditConcurrentAdmission(t *testing.T)
 	}
 	peerDone := make(chan error, 1)
 	go func() {
-		gate, err := peer.cache.lock(context.Background(), "admission", syscall.LOCK_EX)
-		if err == nil {
-			err = peer.admit(context.Background(), identityHash("competing-input"), expansion/2)
-			unlockEnvironment(gate)
-		}
-		peerDone <- err
+		peerDone <- peer.admit(context.Background(), identityHash("competing-input"), expansion/2)
 	}()
 	select { // Peer freezes remaining-byte reservations before reading disk.
 	case <-measured:

@@ -491,11 +491,8 @@ func (a filePublicationAge) interruptedUploadIdle(modified time.Time, claims []F
 // syscall (#2117). A transfer that resumes in that gap had been idle past its
 // window; it fails and the client uploads again. Only upload paths are
 // removed here, never a blob.
-func (q *Queue) reclaimInterruptedUploads(requestCtx context.Context, discoverLegacy bool) error {
-	if !q.fileCollection.TryLock() {
-		return nil
-	}
-	defer q.fileCollection.Unlock()
+// Caller owns fileCollection through the queue sweep.
+func (q *Queue) collectInterruptedUploads(requestCtx context.Context, discoverLegacy bool) error {
 
 	requestUnlock1 := requestReadLock(requestCtx, &q.mu)
 	store := q.files
@@ -540,6 +537,9 @@ func (q *Queue) reclaimInterruptedUploads(requestCtx context.Context, discoverLe
 		}
 	}
 	requestUnlock1()
+	if !modelRootLocalFilesystem(filepath.Join(store.root, "uploads")) {
+		return nil
+	}
 	// Completed legacy claims can outnumber interrupted transfers. Intersect
 	// with the upload directory before taking the write fence for any of them.
 	// Discover uploads whose older claim and marker have both gone once per
