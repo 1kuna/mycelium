@@ -659,42 +659,40 @@ func (q *Queue) planModels() {
 		q.refreshHostMemory()
 	}
 
-	// Each worker release covers one batch. Remove both that worker and its
-	// winner before selecting the next release through the shared planner.
-	planned := map[string]bool{}
-	handled := map[string]bool{}
+	// Each target release covers one batch. An applied release changes custody,
+	// so rebuild the candidate facts before planning the next stop.
+	planned, handled := map[string]bool{}, map[string]bool{}
 	scan := q.placementScan()
-	candidates := map[string]*candidateSet{}
 	for {
-		var j *Job
+		winners := map[string]*Job{}
+		var turns []planner.Job
+		seen := map[string]bool{}
 		for _, m := range scan.machines {
-			if planned[targetKey(m)] {
+			target := targetKey(m)
+			if planned[target] {
 				continue
 			}
-			set := candidates[targetKey(m)]
-			if set == nil {
-				set = q.candidates(m, scan)
-				candidates[targetKey(m)] = set
+			j := q.plannerTurn(m, scan, handled)
+			if j == nil || q.calls[j.ID] != nil {
+				continue
 			}
-			winner := set.pick(handled)
-			if winner != nil && q.calls[winner.ID] == nil && (j == nil || set.before(winner, j)) {
-				j = winner
+			winners[target] = j
+			if !seen[j.ID] {
+				seen[j.ID] = true
+				turns = append(turns, q.plannerOrder(j))
 			}
 		}
-		if j == nil {
+		id := planner.Place(planner.Snapshot{Demands: turns}, q.clock).Turn
+		if id == "" {
 			break
 		}
-		if machine, changed := q.makeBatchRoom(j, planned, handled, candidates, scan); machine != "" {
-			planned[machine] = true
-			// Applying releases changes eligibility and active fair-share usage.
-			// An already-free target changes neither: keep the same immutable
-			// pass for the next target instead of sizing the backlog again.
+		if target, changed := q.makeBatchRoom(id, winners, scan); target != "" {
+			planned[target] = true
 			if changed {
-				candidates = map[string]*candidateSet{}
 				scan = q.placementScan()
 			}
 		}
-		handled[j.ID] = true
+		handled[id] = true
 	}
 }
 
@@ -1322,22 +1320,16 @@ func (q *Queue) catalogStale(m *Machine) bool {
 
 // Batch workers run one command at a time. Plan its release together with
 // resident models, rather than requiring either allocation alone to suffice.
-func (q *Queue) makeBatchRoom(j *Job, planned, handled map[string]bool, candidates map[string]*candidateSet, scan *placementScan) (string, bool) {
+func (q *Queue) makeBatchRoom(id string, winners map[string]*Job, scan *placementScan) (string, bool) {
 	var best *placementPlan
 	var selected *Job
 	for _, m := range scan.machines {
-		if !q.scanPlacementAllowed(j, m, scan) || q.unreported[m.ID] || planned[targetKey(m)] {
+		target := targetKey(m)
+		winner := winners[target]
+		if winner == nil || winner.ID != id || q.unreported[m.ID] || !q.scanPlacementAllowed(winner, m, scan) {
 			continue
 		}
-		set := candidates[targetKey(m)]
-		if set == nil {
-			set = q.candidates(m, scan)
-			candidates[targetKey(m)] = set
-		}
-		winner := set.pick(handled)
-		if winner == nil || winner.ID != j.ID {
-			continue
-		}
+		set := q.candidates(m, scan)
 		p := set.batchPlan(winner)
 		if p != nil && p.poolReclaim {
 			if !environmentReady(winner, m) || winner.PreemptionPlacement != nil &&
@@ -1356,16 +1348,16 @@ func (q *Queue) makeBatchRoom(j *Job, planned, handled map[string]bool, candidat
 	// Any victim, preparation or retained placement can mutate eligibility;
 	// conservatively rebuild after those, including already-stopping victims.
 	changed := len(best.jobs) > 0 || len(best.slots) > 0 || len(best.calls) > 0 ||
-		best.preparations && len(q.s.PreparationPlans) > 0 || q.s.Jobs[j.ID].PreemptionPlacement != nil
+		best.preparations && len(q.s.PreparationPlans) > 0 || q.s.Jobs[id].PreemptionPlacement != nil
 	if best.stops > 0 {
-		live := q.touchJob(j.ID)
+		live := q.touchJob(id)
 		if live.PreemptionPlacement == nil {
 			live.PreemptionPlacement = &PreemptionPlacement{Machine: best.machine.ID, Session: best.machine.Session, Device: best.machine.Device}
 		}
 	}
 	q.applyPlacement(best, selected)
 	if changed {
-		q.retainPlacementReleases(best, q.touchJob(j.ID))
+		q.retainPlacementReleases(best, q.touchJob(id))
 	}
 	return targetKey(best.machine), changed
 }

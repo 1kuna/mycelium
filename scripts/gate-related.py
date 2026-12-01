@@ -95,7 +95,7 @@ SUPPLEMENTAL_CONSUMERS['internal/myce/history_persistence.go'] = (
     'control_clock_test.go', 'efficiency_test.go', 'queue_write_test.go')
 
 # The wire scenarios exercise planner decisions at the actual check-in seam.
-for source in ('planner_snapshot', 'planner_status'):
+for source in ('planner_snapshot', 'planner_status', 'candidate_set'):
     SUPPLEMENTAL_CONSUMERS[f'internal/myce/{source}.go'] = ('scenario_backend_test.go',)
 SUPPLEMENTAL_CONSUMERS['internal/myce/idle_admission.go'] = ('idle_history_test.go',)
 SUPPLEMENTAL_CONSUMERS['internal/myce/placement_support.go'] = ('resolve_test.go',)

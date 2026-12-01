@@ -6,11 +6,12 @@ import "time"
 type Clock interface{ Now() time.Time }
 
 type Snapshot struct {
-	Machines []Machine
-	Jobs     []Job // Work waiting to start, including work with an upstream wait.
-	Running  []Attempt
-	Engines  []EngineRoute // Feasible routes for the model call whose turn it is.
-	Demands  []Job         // Demands competing for the next model or preparation turn.
+	Machines    []Machine
+	Jobs        []Job // Work waiting to start, including work with an upstream wait.
+	Running     []Attempt
+	Engines     []EngineRoute // Feasible routes for the model call whose turn it is.
+	Demands     []Job         // Demands competing for the next model, preparation or release turn.
+	CardRelease *CardRelease
 }
 
 // Memory quantities are bytes. A unified device uses the host's RAM pool.
@@ -96,6 +97,7 @@ type Job struct {
 	QueuedAt          time.Time
 	Continuation      bool
 	ReleasedTurn      bool // This job paid for the exact placement through preemption.
+	Warm              bool // A fitting route already holds the job's resources.
 	Deadline          time.Time
 	Front             int
 	Wait              Wait // PausedByYou, WaitingUpstream, NeedsYou or Preparing, from job state.
@@ -179,6 +181,21 @@ type Start struct {
 	Cores                 int
 	RAM                   int64
 	DeviceRAM             []int64 // Parallel to Devices on discrete hardware.
+}
+
+// CardRelease selects eligible co-tenants whose exact stops free a card.
+// The queue supplies measured room and a reservation in GiB for its current
+// worker contract. No released room is credited to an immediate start.
+type CardRelease struct {
+	FreeGB, RequiredGB float64
+	Candidates         []ReleaseCandidate
+}
+
+type ReleaseCandidate struct {
+	Move
+	MemoryGB            float64
+	Tier                Tier
+	Stopping, Resumable bool
 }
 
 type Move struct {

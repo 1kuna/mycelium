@@ -157,3 +157,49 @@ func (r *machineRoom) reserveAfterRelease(c choice, projected machineRoom) {
 	}
 	r.consume(reservation, 1)
 }
+
+func cardReleases(c CardRelease) []Move {
+	if c.FreeGB >= c.RequiredGB {
+		return nil
+	}
+	victims := slices.Clone(c.Candidates)
+	slices.SortFunc(victims, func(a, b ReleaseCandidate) int {
+		return cmp.Or(prefer(a.Stopping, b.Stopping), prefer(a.Resumable, b.Resumable),
+			cmp.Compare(a.Tier, b.Tier), cmp.Compare(a.MemoryGB, b.MemoryGB), cmp.Compare(a.Job, b.Job))
+	})
+	largest := func(skip, count int) float64 {
+		if count == 0 {
+			return 0
+		}
+		shares := make([]float64, 0, len(victims))
+		for i, victim := range victims {
+			if i != skip {
+				shares = append(shares, victim.MemoryGB)
+			}
+		}
+		slices.Sort(shares)
+		total := 0.0
+		for i := len(shares) - 1; i >= max(0, len(shares)-count); i-- {
+			total += shares[i]
+		}
+		return total
+	}
+	var moves []Move
+	for c.FreeGB < c.RequiredGB && len(victims) > 0 {
+		count := 1
+		for count < len(victims) && c.FreeGB+largest(-1, count) < c.RequiredGB {
+			count++
+		}
+		pick := 0
+		for i, victim := range victims {
+			if c.FreeGB+victim.MemoryGB+largest(i, count-1) >= c.RequiredGB {
+				pick = i
+				break
+			}
+		}
+		moves = append(moves, victims[pick].Move)
+		c.FreeGB += victims[pick].MemoryGB
+		victims = slices.Delete(victims, pick, pick+1)
+	}
+	return moves
+}
