@@ -66,6 +66,8 @@ SUPPLEMENTAL_CONSUMERS['internal/myce/fleet_queue_runtime.go'] = (
 for source in ('file_retention', 'file_release', 'file_capacity'):
     SUPPLEMENTAL_CONSUMERS[f'internal/myce/{source}.go'] = ('blob_gc_test.go',)
 
+SUPPLEMENTAL_CONSUMERS['internal/myce/model_store.go'] = ('files_test.go',)
+
 for platform in ('darwin', 'linux', 'other'):
     SUPPLEMENTAL_CONSUMERS[f'internal/jobfiles/clone_{platform}.go'] = ('blob_store_test.go',)
 
