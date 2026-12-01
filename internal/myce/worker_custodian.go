@@ -115,6 +115,7 @@ type custodianSnapshot struct {
 	OwnerFrozen    bool                  `json:"owner_frozen,omitempty"`
 	SaveAndExit    bool                  `json:"save_and_exit,omitempty"`
 	Finished       bool                  `json:"finished"`
+	PriorBoot      bool                  `json:"prior_boot,omitempty"`
 	State          workerState           `json:"state"`
 	Memory         *CurrentHostMemory    `json:"memory,omitempty"`
 	Resources      *AttemptResources     `json:"resources,omitempty"`
@@ -321,7 +322,7 @@ func (w Worker) adoptCustodian(s *workerStore) (*process, error) {
 	}
 	g := &attemptCustodian{dir: custodianDir(s.dir), id: id, spool: s.dir}
 	if err := g.read(*s.state.Job); err != nil {
-		if recoveryErr := w.recoverUnstartedCustodian(s); recoveryErr != nil {
+		if recoveryErr := w.recoverDetachedCustodian(s); recoveryErr != nil {
 			return nil, fmt.Errorf("detached attempt adoption unconfirmed; custody retained: %w", errors.Join(err, recoveryErr))
 		}
 		if err := g.read(*s.state.Job); err != nil {
@@ -329,6 +330,9 @@ func (w Worker) adoptCustodian(s *workerStore) (*process, error) {
 		}
 	}
 	v := g.snapshot()
+	if v.PriorBoot && v.Finished && !v.State.Result.ReleasePending {
+		s.priorBootRelease = true
+	}
 	if s.state.Result != nil {
 		if !v.Finished || !a.ownsResult(s.state.Result) || v.State.Identity != s.state.Identity {
 			return nil, errors.New("saved publication conflicts with detached custody")
