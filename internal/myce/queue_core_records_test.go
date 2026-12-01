@@ -40,7 +40,7 @@ func TestQueueCoreReopensLegacyRowsAndWritesLiveIndex(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	store := core.NewStore(db, nil)
+	store := core.NewStore(db, db, nil)
 	var pageBytes int
 	if err := db.QueryRow("PRAGMA page_size").Scan(&pageBytes); err != nil {
 		t.Fatal(err)
@@ -93,7 +93,7 @@ func TestQueueCoreReopensLegacyRowsAndWritesLiveIndex(t *testing.T) {
 
 	fail := errors.New("forced commit failure")
 	writer := core.New(core.Config[coreRecord]{
-		Store: core.NewStore(db, func(context.Context, []core.Statement) error { return fail }),
+		Store: core.NewStore(db, db, func(context.Context, []core.Statement) error { return fail }),
 		Codec: coreCodec(pageBytes, true), Clock: clock, Initial: initial,
 	})
 	deliver := func(tx *core.Tx[coreRecord]) error {
@@ -142,7 +142,7 @@ func TestQueueCoreReopensLegacyRowsAndWritesLiveIndex(t *testing.T) {
 		legacy.Close()
 		t.Fatalf("legacy queue did not replay its key, error %v", err)
 	}
-	assertCoreIndex(t, core.NewStore(legacy.db, nil), nil)
+	assertCoreIndex(t, core.NewStore(legacy.db, legacy.db, nil), nil)
 	legacy.Close()
 
 	db, err = openQueueSQLite(path)
@@ -150,7 +150,7 @@ func TestQueueCoreReopensLegacyRowsAndWritesLiveIndex(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = db.Close() })
-	store = core.NewStore(db, nil)
+	store = core.NewStore(db, db, nil)
 	initial, err = loadCoreRecords(ctx, db, store, root, pageBytes)
 	if err != nil {
 		t.Fatal(err)
@@ -222,7 +222,7 @@ func TestQueueCoreReceiptAndWebhookRetryAreDurable(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = db.Close() })
-	store := core.NewStore(db, nil)
+	store := core.NewStore(db, db, nil)
 	clock := &fakeClock{now: time.Date(2026, 10, 8, 12, 0, 0, 0, time.UTC)}
 	const pageBytes = 4096
 	open := func() *core.Queue[coreRecord] {
@@ -310,23 +310,19 @@ func TestQueueCoreReceiptAndWebhookRetryAreDurable(t *testing.T) {
 func TestQueueCorePlacementUsesCommittedContactAndExactAttempt(t *testing.T) {
 	ctx := t.Context()
 	root := t.TempDir()
-	db, err := openQueueSQLite(filepath.Join(root, "queue.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = db.Close() })
-	store := core.NewStore(db, nil)
+	path := filepath.Join(root, "queue.db")
 	clock := &fakeClock{now: time.Date(2026, 10, 8, 12, 0, 0, 0, time.UTC)}
-	const pageBytes = 4096
-	initial, err := loadCoreRecords(ctx, db, store, root, pageBytes)
+	planning := corePlanningConfig{nasAvailable: true}
+	runtime, err := openCoreRuntime(ctx, path, root, clock, planning, nil, nil, true)
 	if err != nil {
 		t.Fatal(err)
 	}
-	writer := core.New(core.Config[coreRecord]{
-		Store: store, Codec: coreCodec(pageBytes, true), Clock: clock, Initial: initial,
-		Project: projectCorePlacement(corePlanningConfig{nasAvailable: true}),
-	})
-	t.Cleanup(writer.Close)
+	t.Cleanup(func() { _ = runtime.Close() })
+	if duplicate, err := openCoreRuntime(ctx, path, root, clock, planning, nil, nil, true); err == nil {
+		_ = duplicate.Close()
+		t.Fatal("another writer opened the active database")
+	}
+	writer := runtime.writer
 	m := cpuBackfillMachine("worker", 32)
 	c, err := prepareCoreContact(keyedFixtureCheckin(Checkin{Machine: m}), clock.Now())
 	if err != nil {
@@ -358,8 +354,7 @@ func TestQueueCorePlacementUsesCommittedContactAndExactAttempt(t *testing.T) {
 		t.Fatalf("committed idle worker did not get three starts: %+v", plan.Decision)
 	}
 	c.period = time.Second
-	reply, err := checkinCore(timeout, writer, coreCheckinConfig{clock: clock, checkpointRoot: root,
-		corePlanningConfig: corePlanningConfig{nasAvailable: true}}, c)
+	reply, err := checkinCore(timeout, writer, coreCheckinConfig{clock: clock, checkpointRoot: root, corePlanningConfig: planning}, c)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -394,16 +389,22 @@ func TestQueueCorePlacementUsesCommittedContactAndExactAttempt(t *testing.T) {
 	if err := writer.Write(ctx, func(tx *coreTx) error { return markCoreStarted(tx, first) }); err != nil {
 		t.Fatal(err)
 	}
-	writer.Close()
-	initial, err = loadCoreRecords(ctx, db, store, root, pageBytes)
+	if err := runtime.Close(); err != nil {
+		t.Fatal(err)
+	}
+	restarted, err := openCoreRuntime(ctx, path, root, clock, planning, nil, nil, true)
 	if err != nil {
 		t.Fatal(err)
 	}
-	j := initial[coreJobKey(first.ID)].job
+	t.Cleanup(func() { _ = restarted.Close() })
+	view := restarted.writer.View()
+	stored, _ := view.Get(coreJobKey(first.ID))
+	j := stored.job
 	if j.Attempt != first.Attempt || j.Session != first.Session || !j.StartedAt.Equal(startedAt) || !j.Copies[0].StartedAt.Equal(startedAt) {
 		t.Fatal("restart lost the exact committed attempt or its start time")
 	}
-	if initial[coreReportKey(m.ID)] != nil || !initial[coreMachineKey(m.ID)].machine.LastSeen.Equal(capturedContact(pinned, m.ID)) {
+	report, _ := view.Get(coreReportKey(m.ID))
+	if report != nil || !capturedContact(view, m.ID).Equal(capturedContact(pinned, m.ID)) || !restarted.restartUntil.Equal(clock.Now().Add(RestartGrace)) {
 		t.Fatal("restart did not retain contact and discard runtime report")
 	}
 }

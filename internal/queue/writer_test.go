@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -29,16 +30,58 @@ type fact struct {
 
 func testStore(t *testing.T) *Store {
 	t.Helper()
-	db, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "queue.db"))
+	path := filepath.Join(t.TempDir(), "queue.db")
+	db, err := sql.Open("sqlite", path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = db.Close() })
+	db.SetMaxOpenConns(1)
 	if _, err := db.Exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
 		CREATE TABLE queue_state (key TEXT PRIMARY KEY, data BLOB NOT NULL)`); err != nil {
 		t.Fatal(err)
 	}
-	return NewStore(db, nil)
+	reader, err := sql.Open("sqlite", "file:"+path+"?mode=ro")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = reader.Close() })
+	return NewStore(db, reader, nil)
+}
+
+func TestRecordWalkKeepsOneWALSnapshot(t *testing.T) {
+	store := testStore(t)
+	ctx := t.Context()
+	key := "jobs/a"
+	compact := []byte(`{"state":"queued"}`)
+	large, err := json.Marshal(map[string]string{"state": "running", "detail": strings.Repeat("x", 2048)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	write := func(data []byte) error {
+		rows, err := WriteRecord(key, data, 512)
+		if err != nil {
+			return err
+		}
+		return store.Commit(ctx, rows)
+	}
+	if err := write(compact); err != nil {
+		t.Fatal(err)
+	}
+	var records []string
+	if err := store.VisitSplitRecords(ctx, "jobs/", func(id string, data []byte) error {
+		records = append(records, id+":"+string(data))
+		// Move the row to the other representation between the two scans.
+		return write(large)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(records, []string{"a:" + string(compact)}) {
+		t.Fatalf("walk did not use one generation: %d records", len(records))
+	}
+	if current, err := store.ReadRecord(ctx, key); err != nil || string(current) != string(large) {
+		t.Fatalf("the writer did not publish the new representation, error %v", err)
+	}
 }
 
 func testCodec() Codec[fact] {
@@ -109,7 +152,7 @@ func TestGroupCommitPublishesOnlyDurableOverlays(t *testing.T) {
 	failure := errors.New("refused request")
 	clock := &fakeClock{}
 	calls := 0
-	store := NewStore(local.db, func(ctx context.Context, rows []Statement) error {
+	store := NewStore(local.db, local.reader, func(ctx context.Context, rows []Statement) error {
 		calls++
 		switch calls {
 		case 1:
@@ -210,7 +253,7 @@ func TestGroupCommitPublishesOnlyDurableOverlays(t *testing.T) {
 		!slices.Equal(slices.Collect(view.Pieces("parent")), []string{"job"}) || view.Submission("key") != job.ID {
 		t.Fatal("committed job indexes are inconsistent")
 	}
-	persisted, err := store.Read(t.Context(), job.ID)
+	persisted, err := store.ReadRecord(t.Context(), job.ID)
 	if err != nil || !json.Valid(persisted) {
 		t.Fatalf("acknowledged job absent from SQLite: %v", err)
 	}
@@ -241,7 +284,7 @@ func TestGroupCommitRollsBackSQLiteAndView(t *testing.T) {
 	if !errors.Is(err, ErrCommit) || view != q.View() {
 		t.Fatalf("failed commit returned %v, published = %t", err, view != q.View())
 	}
-	if _, err := store.Read(t.Context(), "fail"); !errors.Is(err, sql.ErrNoRows) {
+	if _, err := store.ReadRecord(t.Context(), "fail"); !errors.Is(err, sql.ErrNoRows) {
 		t.Fatalf("failed commit reached SQLite: %v", err)
 	}
 }

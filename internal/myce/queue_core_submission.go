@@ -422,6 +422,13 @@ func commitCorePreparedJob(tx *coreTx, job *Job, children map[string]*Job, finge
 	if after := job.Spec.After; after != nil {
 		job.WaitingSince = time.Time{}
 		job.Dependency = &PieceBinding{Job: after.Job, Piece: after.Piece, State: "blocked"}
+		producer, err := coreJobInTx(tx, after.Job)
+		if err != nil {
+			return err
+		}
+		if err := bindCoreDependency(tx, job, producer); err != nil {
+			return err
+		}
 	}
 	if err := putCoreSubmission(tx, job, fingerprint); err != nil {
 		return err
@@ -431,6 +438,10 @@ func commitCorePreparedJob(tx *coreTx, job *Job, children map[string]*Job, finge
 		child.StartByExplicit, child.StartWindow = job.StartByExplicit, job.StartWindow
 		child.Spec.StartBy = job.Spec.StartBy
 		child.Dependency = job.Dependency
+		if terminal(job.State) {
+			child.State, child.Reason, child.FinishedAt = job.State, job.Reason, job.FinishedAt
+			child.CancelledAt, child.DiagnosticCode = job.CancelledAt, job.DiagnosticCode
+		}
 		child.preparePlanningIdentities()
 		tx.Set(coreJobKey(child.ID), &coreRecord{job: child})
 	}

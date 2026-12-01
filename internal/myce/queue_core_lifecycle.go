@@ -221,19 +221,31 @@ func applyCoreWorkerLoss(tx *coreTx, id string, evidence contactEvidence, reason
 		}
 		editor.s.Jobs, editor.s.Machines = nil, nil
 		root.state = editor.s
+		if terminal(j.State) {
+			if err := settleCoreJobRelations(tx, j); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }
 
 func scheduleCoreJobDeadlines(tx *coreTx, key core.Key, record *coreRecord) {
+	start := core.TimerKey{Record: key, Event: "command_start"}
 	giveUp := core.TimerKey{Record: key, Event: "give_up"}
+	pause := core.TimerKey{Record: key, Event: "pause"}
 	wall := core.TimerKey{Record: key, Event: "wall_time"}
+	tx.CancelTimer(start)
 	tx.CancelTimer(giveUp)
+	tx.CancelTimer(pause)
 	tx.CancelTimer(wall)
 	if record == nil {
 		return
 	}
 	j := record.job
+	if due := coreCommandDeadline(j); due != nil {
+		tx.Schedule(start, *due, func(tx *coreTx) error { return expireCoreCommand(tx, key) })
+	}
 	if coreCanGiveUp(j) && j.Spec.GiveUpAt != nil {
 		at := *j.Spec.GiveUpAt
 		tx.Schedule(giveUp, at, func(tx *coreTx) error {
@@ -244,6 +256,33 @@ func scheduleCoreJobDeadlines(tx *coreTx, key core.Key, record *coreRecord) {
 			j := tx.Edit(key).job
 			now := tx.Now()
 			j.State, j.Reason, j.FinishedAt = "failed", "give-up time reached", &now
+			markCoreJobChange(tx, j)
+			return settleCoreJobRelations(tx, j)
+		})
+	}
+	if j.State == "paused" && j.Pause != nil && j.Pause.Parent == "" && j.Pause.Until != nil {
+		revision := j.PauseRevision
+		tx.Schedule(pause, *j.Pause.Until, func(tx *coreTx) error {
+			row, _ := tx.Get(key)
+			if row == nil || row.job.State != "paused" || row.job.Pause == nil || row.job.Pause.Parent != "" ||
+				row.job.PauseRevision != revision || !expired(row.job.Pause.Until, tx.Now()) {
+				return nil
+			}
+			root, _ := tx.Get(coreRootKey)
+			j := tx.Edit(key).job
+			editor := coreAttemptEditor(tx, root.root.state, j, nil)
+			editor.resumeJob(j)
+			if j.FanOut != nil {
+				for _, id := range j.FanOut.Children {
+					childKey := coreJobKey(id)
+					child, _ := tx.Get(childKey)
+					if child != nil && child.job.State == "paused" && child.job.Pause != nil && child.job.Pause.Parent == j.ID {
+						child := tx.Edit(childKey).job
+						editor.resumeJob(child)
+						markCoreJobChange(tx, child)
+					}
+				}
+			}
 			markCoreJobChange(tx, j)
 			return nil
 		})
@@ -267,6 +306,58 @@ func scheduleCoreJobDeadlines(tx *coreTx, key core.Key, record *coreRecord) {
 			return nil
 		})
 	}
+}
+
+func coreCommandDeadline(j *Job) *time.Time {
+	if terminal(j.State) || cancelled(j) {
+		return nil
+	}
+	if check := j.Spec.ExtensionCheck; check != nil && check.Timeout != "" && j.StartedAt != nil {
+		if timeout, err := time.ParseDuration(check.Timeout); err == nil {
+			until := j.StartedAt.Add(timeout)
+			return &until
+		}
+	}
+	if j.StartedAt == nil || j.State == "queued" {
+		return j.Spec.StartBy
+	}
+	return nil
+}
+
+func expireCoreCommand(tx *coreTx, key core.Key) error {
+	row, _ := tx.Get(key)
+	if row == nil || !expired(coreCommandDeadline(row.job), tx.Now()) {
+		return nil
+	}
+	j := row.job
+	m, _ := tx.Get(coreMachineKey(j.Machine))
+	root, _ := tx.Get(coreRootKey)
+	editor := coreAttemptEditor(tx, root.root.state, j, m)
+	if j.FanOut != nil {
+		for _, id := range j.FanOut.Children {
+			if child, _ := tx.Get(coreJobKey(id)); child != nil {
+				editor.s.Jobs[id] = child.job
+			}
+		}
+	}
+	executionExpired := j.StartedAt != nil && j.Spec.ExtensionCheck != nil
+	if !executionExpired && (!editor.startupPending(j) || j.State == "running" && absoluteStartBy(j) && recordedStartRefusal(j) != "") {
+		return nil
+	}
+	// The timer has no placement scan. The recorded launch refusal and
+	// current plan remain the source for route-specific explanations.
+	reason := recordedStartRefusal(j)
+	if reason == "" {
+		reason = "command did not start in time"
+	}
+	edit := tx.Edit(coreRootKey).root
+	editor.s.HostReleases, editor.s.Health = edit.HostReleases, edit.Health
+	j = tx.Edit(key).job
+	editor.s.Jobs[j.ID] = j
+	editor.finishStartDeadline(j, tx.Now(), reason, true, false, executionExpired)
+	edit.HostReleases, edit.Health = editor.s.HostReleases, editor.s.Health
+	markCoreJobChange(tx, j)
+	return settleCoreJobRelations(tx, j)
 }
 
 func coreCanGiveUp(j *Job) bool {

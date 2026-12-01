@@ -193,6 +193,9 @@ func completeCore(ctx context.Context, writer *core.Queue[coreRecord], store *co
 		editor.s.Jobs, editor.s.Machines = nil, nil
 		root.state = editor.s
 		markCoreJobChange(tx, j)
+		if current && isSession && !r.ReleaseOnly {
+			return settleCoreJobRelations(tx, j)
+		}
 		return nil
 	})
 	if err != nil {

@@ -19,12 +19,13 @@ import (
 
 type coreCheckinConfig struct {
 	corePlanningConfig
-	clock          Clock
-	checkpointRoot string
-	fileTransport  bool
-	bundles        *FileStore
-	nasProgress    *checkpointProgressReader
-	liveness       coreLiveness
+	clock            Clock
+	checkpointRoot   string
+	checkpointShards bool
+	fileTransport    bool
+	bundles          *FileStore
+	nasProgress      *checkpointProgressReader
+	liveness         coreLiveness
 }
 
 func checkinCore(ctx context.Context, writer *core.Queue[coreRecord], config coreCheckinConfig, input Checkin) (Reply, error) {
@@ -351,6 +352,20 @@ func applyCoreOffers(tx *coreTx, config coreCheckinConfig, plan *core.Plan, mach
 		selected := cloneJob(offer.job)
 		editor := coreAttemptEditor(tx, root.root.state, j, record)
 		editor.models, editor.environments = config.models, config.environments
+		var child *Job
+		if selected.Spec.childFanOut() {
+			if selected.Batch == nil || j.FanOut == nil ||
+				j.FanOut.Next+len(selected.Batch.Pieces) > len(j.Spec.FanOut.Pieces) {
+				return false, nil
+			}
+			editor.root, editor.fileCheckpoints = config.checkpointRoot, config.fileTransport
+			editor.shards.ready.Store(config.checkpointShards)
+			placement := j.PreemptionPlacement
+			j.PreemptionPlacement = nil
+			child = editor.assignFanOut(&selected, offer.target)
+			child.PreemptionPlacement = placement
+			j, selected = child, *child
+		}
 		editor.assignAttemptFacts(j, &selected, offer.target)
 		if !j.Spec.Needs.cpuOnly() {
 			edit := tx.Edit(coreRootKey).root
@@ -359,6 +374,10 @@ func applyCoreOffers(tx *coreTx, config coreCheckinConfig, plan *core.Plan, mach
 			edit.DeviceUse = editor.s.DeviceUse
 		}
 		editor.appendJobLedger(j, ledgerAttempt(j, "assigned", "scheduled"))
+		if child != nil {
+			child.preparePlanningIdentities()
+			tx.Set(coreJobKey(child.ID), &coreRecord{job: child})
+		}
 		reply.Attempts = append(reply.Attempts, attemptOffer(j))
 		projectUse[project], hostJobs = use.add(j), hostJobs+1
 		assigned = true

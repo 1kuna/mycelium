@@ -103,8 +103,8 @@ func retainCoreRecord(key core.Key, record *coreRecord) bool {
 func indexCoreJob(record *coreRecord) core.JobIndex {
 	j := record.job
 	index := core.JobIndex{Waiting: j.State == "queued" || j.State == "paused"}
-	if j.Dependency != nil {
-		index.Parent = j.Dependency.Job
+	if j.Spec.After != nil {
+		index.Parent = j.Spec.After.Job
 	}
 	if j.Spec.SubmissionKey != "" {
 		index.SubmissionKey = submissionDigest(j.Spec.Project, j.Spec.SubmissionKey)
@@ -132,6 +132,14 @@ func finishCoreGroup(tx *core.Tx[coreRecord], changed iter.Seq[core.Key]) error 
 		switch key.Kind {
 		case core.Job:
 			scheduleCoreJobDeadlines(tx, key, after)
+			if after != nil && terminal(after.job.State) && after.job.FanOut != nil {
+				for _, id := range after.job.FanOut.Children {
+					outcome := corePieceOutcomeKey(id)
+					if row, _ := tx.Get(outcome); row != nil {
+						tx.Delete(outcome)
+					}
+				}
+			}
 			live := after != nil && retainCoreRecord(key, after)
 			if (before != nil) == live {
 				continue
@@ -173,7 +181,7 @@ func coreCodec(pageBytes int, checkReads bool) core.Codec[coreRecord] {
 			}
 		},
 		Encode: func(key core.Key, before, after *coreRecord) ([]core.Statement, error) {
-			if key.Kind == core.Report {
+			if key.Kind == core.Report || key.Kind == core.PieceOutcome {
 				return nil, nil
 			}
 			path, data, err := encodeCoreRecord(key, after)
@@ -398,6 +406,24 @@ func loadCoreRecords(ctx context.Context, db *sql.DB, store *core.Store, rootDir
 		rebaseCheckpoint(rootDir, job)
 		job.preparePlanningIdentities()
 		initial[key], root.liveJobs[id] = record, struct{}{}
+	}
+	for _, id := range live {
+		record := initial[coreJobKey(id)]
+		if record == nil || record.job.FanOut == nil || terminal(record.job.State) {
+			continue
+		}
+		for _, childID := range record.job.FanOut.Children {
+			if initial[coreJobKey(childID)] != nil {
+				continue
+			}
+			child, err := readCoreJob(ctx, store, childID)
+			if err != nil {
+				return nil, err
+			}
+			if child != nil && terminal(child.State) {
+				initial[corePieceOutcomeKey(childID)] = corePieceOutcome(child)
+			}
+		}
 	}
 	if rebuild {
 		if err := writeCoreIndex(ctx, store, pageBytes, initial[coreRootKey], false); err != nil {

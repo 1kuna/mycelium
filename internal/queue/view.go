@@ -14,6 +14,7 @@ const (
 	Report
 	Job
 	Catalog
+	PieceOutcome
 )
 
 // Key identifies a logical record. The codec owns its physical SQLite keys.

@@ -21,15 +21,25 @@ func fieldPrefix(key string) string {
 	return "fields/" + base64.RawURLEncoding.EncodeToString([]byte(key)) + "/"
 }
 
+type recordQueryer interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}
+
 // ReadRecord reads one logical row, including records the previous queue
 // split at field boundaries. One query pins the same generation for every
 // fragment even when another connection commits concurrently.
 func (s *Store) ReadRecord(ctx context.Context, key string) ([]byte, error) {
+	return readRecord(ctx, s.reader, key)
+}
+
+func readRecord(ctx context.Context, db *sql.DB, key string) ([]byte, error) {
 	if !splitRecord(key) {
-		return s.Read(ctx, key)
+		var data []byte
+		err := db.QueryRowContext(ctx, "SELECT data FROM queue_state WHERE key = ?", key).Scan(&data)
+		return data, err
 	}
 	prefix := fieldPrefix(key)
-	rows, err := s.db.QueryContext(ctx, "SELECT key,data FROM queue_state WHERE key=? OR key GLOB ?", key, prefix+"*")
+	rows, err := db.QueryContext(ctx, "SELECT key,data FROM queue_state WHERE key=? OR key GLOB ?", key, prefix+"*")
 	if err != nil {
 		return nil, err
 	}
@@ -79,7 +89,11 @@ func (s *Store) ReadRecord(ctx context.Context, key string) ([]byte, error) {
 // VisitRecords walks an existing compact namespace, such as machines or
 // extensions. Prefixes are schema constants ending in a slash.
 func (s *Store) VisitRecords(ctx context.Context, prefix string, visit func(string, []byte) error) error {
-	return s.visit(ctx, "SELECT key,data FROM queue_state WHERE key GLOB ? ORDER BY key", []any{prefix + "*"}, func(key string, data []byte) error {
+	return visitRecords(ctx, s.reader, prefix, visit)
+}
+
+func visitRecords(ctx context.Context, db recordQueryer, prefix string, visit func(string, []byte) error) error {
+	return visitRows(ctx, db, "SELECT key,data FROM queue_state WHERE key GLOB ? ORDER BY key", []any{prefix + "*"}, func(key string, data []byte) error {
 		return visit(strings.TrimPrefix(key, prefix), data)
 	})
 }
@@ -98,7 +112,14 @@ func (s *Store) VisitSplitRecords(ctx context.Context, prefix string, visit func
 }
 
 func (s *Store) visitSplitRecords(ctx context.Context, prefix string, fields []string, visit func(string, []byte) error) error {
-	if err := s.VisitRecords(ctx, prefix, visit); err != nil {
+	// A writer can move a row between representations. The two key ranges
+	// must come from the same WAL snapshot to see each logical row once.
+	tx, err := s.reader.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := visitRecords(ctx, tx, prefix, visit); err != nil {
 		return err
 	}
 	// Only complete base64 groups are a literal prefix of the encoded key.
@@ -128,7 +149,7 @@ func (s *Store) visitSplitRecords(ctx context.Context, prefix string, fields []s
 		}
 		return visit(previous, data)
 	}
-	err := s.visit(ctx, query, args, func(key string, data []byte) error {
+	err = visitRows(ctx, tx, query, args, func(key string, data []byte) error {
 		record, field, ok := strings.Cut(strings.TrimPrefix(key, "fields/"), "/")
 		if !ok {
 			return errors.New("invalid queue field key")
@@ -191,8 +212,8 @@ func assembleRecord(root []byte, fields map[string]json.RawMessage) ([]byte, err
 	return json.Marshal(object)
 }
 
-func (s *Store) visit(ctx context.Context, query string, args []any, visit func(string, []byte) error) error {
-	rows, err := s.db.QueryContext(ctx, query, args...)
+func visitRows(ctx context.Context, db recordQueryer, query string, args []any, visit func(string, []byte) error) error {
+	rows, err := db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return err
 	}

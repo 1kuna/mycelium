@@ -68,7 +68,7 @@ func (tx *Tx[T]) Set(key Key, value *T) {
 func (tx *Tx[T]) Delete(key Key) { tx.rows[key] = nil }
 
 func (tx *Tx[T]) ReadLocal(key string) ([]byte, error) {
-	return tx.queue.store.ReadRecord(context.Background(), key)
+	return readRecord(context.Background(), tx.queue.store.db, key)
 }
 
 // MachineJobs includes assignments and unreleased copies in earlier requests

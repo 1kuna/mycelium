@@ -18,17 +18,12 @@ type Committer func(context.Context, []Statement) error
 // committer owns both the durable authority append and the local commit.
 type Store struct {
 	db     *sql.DB
+	reader *sql.DB
 	shared Committer
 }
 
-func NewStore(db *sql.DB, shared Committer) *Store {
-	return &Store{db: db, shared: shared}
-}
-
-func (s *Store) Read(ctx context.Context, key string) ([]byte, error) {
-	var data []byte
-	err := s.db.QueryRowContext(ctx, "SELECT data FROM queue_state WHERE key = ?", key).Scan(&data)
-	return data, err
+func NewStore(db, reader *sql.DB, shared Committer) *Store {
+	return &Store{db: db, reader: reader, shared: shared}
 }
 
 func (s *Store) Commit(ctx context.Context, rows []Statement) error {

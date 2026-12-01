@@ -28,7 +28,7 @@ func TestQueueCoreCommitsOneExistingSharedChange(t *testing.T) {
 		t.Fatal(err)
 	}
 	writer := &sharedQueueWriter{authority: authority, turn: turn, timeout: 5 * time.Second}
-	store := queuecore.NewStore(db, func(ctx context.Context, statements []queuecore.Statement) error {
+	store := queuecore.NewStore(db, db, func(ctx context.Context, statements []queuecore.Statement) error {
 		var batch queueWriteBatch
 		for _, statement := range statements {
 			batch.add(statement.SQL, statement.Args...)
@@ -60,7 +60,7 @@ func TestQueueCoreCommitsOneExistingSharedChange(t *testing.T) {
 	}
 	for _, key := range []queuecore.Key{one, two} {
 		row, _ := initial.Get(key)
-		saved, err := store.Read(ctx, key.ID)
+		saved, err := store.ReadRecord(ctx, key.ID)
 		if row == nil || *row != value || err != nil || string(saved) != value {
 			t.Fatalf("%s was acknowledged before publication and durable commit: %v", key.ID, err)
 		}
@@ -78,7 +78,7 @@ func TestQueueCoreCommitsOneExistingSharedChange(t *testing.T) {
 	if q.View() != initial || writer.sequence != 1 {
 		t.Fatal("unconfirmed append changed the published generation")
 	}
-	if _, err := store.Read(ctx, absent.ID); !errors.Is(err, sql.ErrNoRows) {
+	if _, err := store.ReadRecord(ctx, absent.ID); !errors.Is(err, sql.ErrNoRows) {
 		t.Fatalf("unconfirmed append reached SQLite: %v", err)
 	}
 }
