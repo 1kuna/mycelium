@@ -202,8 +202,7 @@ func (q *Queue) StartFleetUpgrade(request FleetUpgradeRequest, requestContexts .
 		u := &fleetUpgrade{Scope: request.Host, Urgency: request.Urgency, Operation: ID(), Revision: 1, Release: *approved, PublisherKey: bytes.Clone(q.s.EnrollmentReleaseKey), State: "running", CreatedAt: q.clock.Now()}
 		byHost := map[string]*fleetUpgradeHost{queue.Host: {FleetHostStatus: FleetHostStatus{Host: queue.Host, Phase: "pending"}, Queue: true, QueueDone: q.fleetCurrent(queue.Proof, queue.OS, queue.Arch)}}
 		if request.Host != "" {
-			// A scoped operation never replaces the queue service, even on the
-			// selected host. The queue's own update stays with a full rollout.
+
 			if queue.Host == request.Host {
 				byHost[queue.Host].Queue, byHost[queue.Host].QueueDone = false, false
 			} else {
@@ -228,8 +227,7 @@ func (q *Queue) StartFleetUpgrade(request FleetUpgradeRequest, requestContexts .
 				continue
 			}
 			if reason := q.fleetWorkerFailure(m, approved); reason != "" && request.Host != "" {
-				// A scoped request names this worker: report why it cannot be
-				// updated now instead of parking it deferred or skipped.
+
 				why := q.fleetProofGap(m.Fleet)
 				if reason == "worker_runtime_unavailable" {
 					why = q.fleetInitialRuntimeReason(m)
@@ -252,15 +250,13 @@ func (q *Queue) StartFleetUpgrade(request FleetUpgradeRequest, requestContexts .
 					}
 					return fleetError("fleet_" + reason)
 				}
-				// An out-of-service host the operator drained or disabled is
-				// left alone, visibly; rerun once it is back.
+
 				h.Phase, h.Failure = "skipped", reason
 				h.Wait = "out of service without a usable runtime proof; rerun myce fleet upgrade once it is back"
 				continue
 			}
 			h.WorkerDone = q.fleetCurrent(m.Fleet, m.CapabilityProfile.OS, m.CapabilityProfile.Arch)
-			// A stopped start check is not acceptance. Rerunning the same
-			// release must prove this worker, even though its bytes are current.
+
 			if h.WorkerDone && previous != nil {
 				for _, old := range previous.Hosts {
 					if old.Host == h.Host && old.StartIdentity != "" && !old.WorkerDone {
@@ -270,8 +266,7 @@ func (q *Queue) StartFleetUpgrade(request FleetUpgradeRequest, requestContexts .
 				}
 			}
 		}
-		// Abandoned operations' drains belong to this operation now: it
-		// verifies those hosts and then resumes them.
+
 		abandoned := map[string]bool{}
 		if previous != nil && previous.State != "complete" {
 			abandoned[previous.Operation] = true
@@ -306,7 +301,8 @@ func (q *Queue) StartFleetUpgrade(request FleetUpgradeRequest, requestContexts .
 		q.s.FleetUpgrade = u
 		out = q.fleetUpgradeStatus()
 		return nil
-	}, nil)
+	})
+
 	return out, err
 }
 
@@ -1117,7 +1113,8 @@ func (q *Queue) AckFleetUpgrade(ack FleetUpgradeAck, requestContexts ...context.
 			return errors.New("invalid fleet acknowledgement")
 		}
 		return nil
-	}, nil)
+	})
+
 }
 
 // fleetOperationRefusal names the running operation a different request

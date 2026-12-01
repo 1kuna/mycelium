@@ -55,7 +55,7 @@ func (q *Queue) workerSleeping(ctx context.Context, notice workerSleepNotice) er
 			return ErrStale
 		}
 		if notice.Epoch == epoch {
-			return nil // A repeated notice has already fenced this session.
+			return nil
 		}
 		q.setWorkerPowerEpoch(m.ID, notice.Epoch)
 		q.touchMachine(m.ID)
@@ -66,8 +66,7 @@ func (q *Queue) workerSleeping(ctx context.Context, notice workerSleepNotice) er
 
 		now := q.clock.Now()
 		for _, j := range q.liveJobs() {
-			// Earlier quiet detection may have left a recoverable copy on
-			// this session. A planned sleep moves from accepted progress.
+
 			for i, c := range j.Copies {
 				if c.Machine == m.ID && c.Session == m.Session && c.Recoverable {
 					q.touchJob(j.ID)
@@ -93,5 +92,6 @@ func (q *Queue) workerSleeping(ctx context.Context, notice workerSleepNotice) er
 			}
 		}
 		return nil
-	}, nil)
+	})
+
 }

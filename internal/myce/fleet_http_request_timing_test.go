@@ -11,23 +11,7 @@ import (
 	"strings"
 	"testing"
 	"testing/synctest"
-	"time"
 )
-
-func TestFleetHTTPRequestTiming(t *testing.T) {
-	q, _ := fixture(t)
-	mux := newRequestMux()
-	API{Queue: q}.registerFleetUpgrade(mux)
-	for _, path := range []string{"/api/fleet/publisher", "/api/fleet/instruction", "/api/fleet/artifact"} {
-		q.measureRequests(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			mux.ServeHTTP(w, r)
-			s := spanFrom(r.Context())
-			if !s.measured || s.hold <= 0 {
-				t.Errorf("missing queue phases for %s", path)
-			}
-		}), mux.patterns).ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", path, nil))
-	}
-}
 
 // #1710: the authorization predicate and returned proof need no SQLite write.
 // A log prune holding the sole connection must not stall authorization or reads.
@@ -267,43 +251,4 @@ func TestFleetInstructionPruneAndQueueWrite(t *testing.T) {
 			})
 		})
 	}
-}
-
-func TestFleetInstructionSlowSpanWriterPhases(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		q, c, _ := fleetFixture(t, "host", "host")
-		q.requestLatencies.record("GET /api/fleet/instruction", time.Millisecond)
-		if _, err := q.StartFleetUpgrade(FleetUpgradeRequest{}); err != nil {
-			t.Fatal(err)
-		}
-		var logs testLogBuffer
-		old := log.Writer()
-		log.SetOutput(&logs)
-		defer log.SetOutput(old)
-		writer, err := q.db.Conn(context.Background())
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer writer.Close()
-		mux := newRequestMux()
-		API{Queue: q}.registerFleetUpgrade(mux)
-		done := make(chan struct{})
-		go func() {
-			defer close(done)
-			q.measureRequests(mux, mux.patterns).ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/api/fleet/instruction?host=private-host", nil))
-		}()
-		synctest.Wait()
-		// Advance the injected writer clock and synctest's virtual span time;
-		// neither clock requires a real sleep.
-		c.Advance(2 * time.Second)
-		<-time.After(2 * time.Second)
-		if err := writer.Close(); err != nil {
-			t.Fatal(err)
-		}
-		<-done
-		line := logs.String()
-		if strings.Count(line, "event=slow_request") != 1 || !strings.Contains(line, "writer_wait_ms=2000.000 work_ms=0.000 caller=worker") || !strings.Contains(line, "mutex_wait_ms=0.000") || strings.Contains(line, "private-host") {
-			t.Fatal(line)
-		}
-	})
 }

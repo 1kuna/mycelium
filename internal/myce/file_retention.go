@@ -83,7 +83,8 @@ func (q *Queue) changeUploadMarks(ctx context.Context, hash string, transition f
 		setUploadMark(&q.s.AttemptOutputUploads, hash, next.Output)
 		setUploadMark(&q.s.BundleUploads, hash, next.Bundle)
 		return nil
-	}, nil)
+	})
+
 }
 
 func (q *Queue) uploadMarks(hash string) jobfiles.UploadMarks {
@@ -870,8 +871,7 @@ func (q *Queue) collectPublishedFiles(requestCtx context.Context, need uint64) (
 		for hash := range gone {
 			q.forgetFileInputClaims(hash, claimCutoff)
 			delete(q.s.RetiredJobFiles, hash)
-			// A re-publication between unlink and this transaction owns a newer
-			// marker. Never erase its eligibility/progress with an older result.
+
 			if at, ok := orphans[hash]; ok {
 				if q.s.JobInputUploads[hash].Equal(at) {
 					delete(q.s.JobInputUploads, hash)
@@ -898,7 +898,8 @@ func (q *Queue) collectPublishedFiles(requestCtx context.Context, need uint64) (
 			mark(record.Job)
 		}
 		return nil
-	}, nil)
+	})
+
 	if errors.Is(err, errSharedTurn) {
 		// Physical retirement already passed the exact-turn fence. The
 		// successor can settle its receipts from the remaining local names.

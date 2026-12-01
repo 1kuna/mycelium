@@ -404,7 +404,6 @@ func (q *Queue) captureObservation(id string, contexts ...context.Context) (*Que
 }
 
 func (q *Queue) captureStatusObservation(id string, options *statusOptions, contexts ...context.Context) (*Queue, fileStoreObservation, error) {
-	started := readWallStart(q.observeRead)
 	// Serialize just the memory copy. Parallel read-locked captures can all
 	// consume CPU while a waiting heartbeat writer must wait for every one.
 	// Projection/encoding below remain concurrent outside the queue lock.
@@ -415,11 +414,6 @@ func (q *Queue) captureStatusObservation(id string, options *statusOptions, cont
 	}
 	if lockErr != nil {
 		return nil, fileStoreObservation{}, lockErr
-	}
-	locked := readWallStart(q.observeRead)
-	var hold time.Time
-	if !q.detachedRead {
-		hold = q.statusHolds.start()
 	}
 	var files fileStoreObservation
 	v := &Queue{clock: q.detachedClock(q.clock.Now()), nasAvailable: q.nasAvailable,
@@ -624,14 +618,10 @@ func (q *Queue) captureStatusObservation(id string, options *statusOptions, cont
 			detached = copyObservation(inputs)
 		}
 	}
-	duration := queueHoldDuration(hold)
 	unlockRequest()
+	q.capturedRead(id)
 	if v.efficiencyView != nil {
 		v.efficiencyView = copyObservationValue(reflect.ValueOf(v.efficiencyView)).Interface().(*EfficiencyReport)
-	}
-	observeRead(q.observeRead, id, started, locked)
-	if !q.detachedRead {
-		logQueueHold(duration, "captureObservation", nil)
 	}
 	if err == nil {
 		err = requestContext(contexts).Err()

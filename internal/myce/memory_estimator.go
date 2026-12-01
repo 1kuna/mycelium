@@ -314,3 +314,13 @@ func (p *memoryPoolEstimate) applyMinimum(gb float64) {
 	p.TypicalGB = max(p.TypicalGB, gb)
 	p.ChargeGB = max(p.ChargeGB, gb)
 }
+
+// A staged copy that also carries the pending rows, so one writer group can
+// undo a failed request without losing the rows of the requests before it.
+func (e *memoryEvidence) restage() *memoryEvidence {
+	s := e.stage()
+	s.feedback = slices.Clone(e.feedback)
+	s.gpuSharing = maps.Clone(e.gpuSharing)
+	s.writes, s.gpuSharingWrites = maps.Clone(e.writes), maps.Clone(e.gpuSharingWrites)
+	return s
+}

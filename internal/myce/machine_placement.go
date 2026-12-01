@@ -445,8 +445,7 @@ func buildAllocationMachine(m *Machine, devices []string, cache *memoryPlanningC
 	return m
 }
 
-func (q *Queue) checkinMachineAttempts(m *Machine, reports []AttemptReport, progresses []attemptProgress, recovering bool, reply *Reply, timing *queueUpdateTiming) {
-	defer q.bodyPhaseFinish("placement", q.bodyPhaseStart())
+func (q *Queue) checkinMachineAttempts(m *Machine, reports []AttemptReport, progresses []attemptProgress, recovering bool, reply *Reply) {
 	seen := map[attemptKey]bool{}
 	cleanup := false
 	for i := range reports {
@@ -500,7 +499,7 @@ func (q *Queue) checkinMachineAttempts(m *Machine, reports []AttemptReport, prog
 	if recovering || cleanup {
 		return
 	}
-	q.checkinPlannerOffers(m, reply, timing)
+	q.checkinPlannerOffers(m, reply)
 }
 
 // Historical records carry explicit migration guidance; names are never parsed

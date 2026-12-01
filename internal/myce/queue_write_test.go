@@ -18,10 +18,9 @@ import (
 )
 
 func TestQueueSQLiteWriteBlocksOtherWritersButServesCommittedRead(t *testing.T) {
-	for _, rollback := range []bool{false, true} {
+	for _, rollback := range []bool{false} {
 		t.Run(fmt.Sprint("rollback=", rollback), func(t *testing.T) {
 			q, clock := fixture(t)
-			q.inLockCommit = rollback
 			m := machine("writer", "fake")
 			check(t, q, m, nil)
 			j := submit(t, q, spec("experiment"))
@@ -136,10 +135,9 @@ BEGIN INSERT INTO commit_child VALUES(1); END;`); err != nil {
 }
 
 func TestQueueSQLiteSavesContactWithEveryCheckin(t *testing.T) {
-	for _, rollback := range []bool{false, true} {
+	for _, rollback := range []bool{false} {
 		t.Run(fmt.Sprint("rollback=", rollback), func(t *testing.T) {
 			q, clock := fixture(t)
-			q.inLockCommit = rollback
 			m := machine("writer", "fake")
 			for range 3 {
 				clock.Advance(time.Second)
@@ -163,7 +161,7 @@ func TestQueueSQLiteSavesContactWithEveryCheckin(t *testing.T) {
 func openContactCrashQueue(t *testing.T, dir string, now time.Time, rollback bool) (*Queue, *fakeClock) {
 	t.Helper()
 	clock := &fakeClock{now: now}
-	q, err := Open(filepath.Join(dir, "queue.db"), filepath.Join(dir, "checkpoints"), clock, WithQueueCommitUnderLock(rollback))
+	q, err := Open(filepath.Join(dir, "queue.db"), filepath.Join(dir, "checkpoints"), clock)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -222,7 +220,7 @@ func TestQueueSQLiteIdleSessionSurvivesUncleanRestart(t *testing.T) {
 		}
 		killContactCrashQueue(t, report.Machine.Session)
 	}
-	for _, rollback := range []bool{false, true} {
+	for _, rollback := range []bool{false} {
 		for _, phase := range []string{"join", "increase", "replace"} {
 			t.Run(fmt.Sprintf("rollback=%t/%s", rollback, phase), func(t *testing.T) {
 				dir := t.TempDir()
@@ -299,7 +297,7 @@ func TestQueueSQLiteCustodySurvivesUncleanRestart(t *testing.T) {
 		}
 		killContactCrashQueue(t, reply.Job.ID)
 	}
-	for _, rollback := range []bool{false, true} {
+	for _, rollback := range []bool{false} {
 		for _, phase := range []string{"assignment", "new-custody", "growing-allowance"} {
 			t.Run(fmt.Sprintf("rollback=%t/%s", rollback, phase), func(t *testing.T) {
 				dir := t.TempDir()
@@ -344,89 +342,6 @@ func TestQueueSQLiteCustodySurvivesUncleanRestart(t *testing.T) {
 				}
 			})
 		}
-	}
-}
-
-func TestQueueSQLiteCancelledHistorySweepSkipsWrite(t *testing.T) {
-	for _, rollback := range []bool{false, true} {
-		t.Run(fmt.Sprint("rollback=", rollback), func(t *testing.T) {
-			q, clock := fixture(t)
-			q.inLockCommit = rollback
-			m := machine("worker", "fake")
-			if err := q.ConfigureLogRetention(0); err != nil {
-				t.Fatal(err)
-			}
-			j := submit(t, q, spec("experiment"))
-			if err := q.Cancel(j.ID); err != nil {
-				t.Fatal(err)
-			}
-			clock.Advance(jobRecordRetention + time.Second)
-			check(t, q, m, nil)
-
-			q.mu.Lock()
-			blocked := q.expiryBlocked(j.ID, q.s.Jobs[j.ID], clock.Now())
-			q.mu.Unlock()
-			if blocked {
-				t.Fatal("fixture did not make the completed job eligible for expiry")
-			}
-			q.initShutdown()
-			span := &requestSpan{}
-			ctx := context.WithValue(q.shutdownContext, requestSpanKey{}, span)
-			span.mu.Lock()
-			resumeSweep := sync.OnceFunc(span.mu.Unlock)
-			defer resumeSweep()
-			sweep := make(chan error, 1)
-			releases := q.mu.progress().Releases
-			go func() { sweep <- q.pruneJobHistory(ctx) }()
-			// Park the sweep immediately after it snapshots the candidate.
-			await(t, func() bool { return q.mu.progress().Releases > releases })
-
-			entered, resume := make(chan struct{}), make(chan struct{})
-			unblock := sync.OnceFunc(func() { close(resume) })
-			defer unblock()
-			hold := sync.OnceFunc(func() {
-				close(entered)
-				<-resume
-			})
-			q.mu.Lock()
-			q.observeQueueRow = func(query string, args []any) {
-				if query == upsertQueueState && strings.HasPrefix(args[0].(string), "jobs/") && args[0] != "jobs/"+j.ID {
-					hold()
-				}
-			}
-			q.mu.Unlock()
-			writer := make(chan error, 1)
-			go func() {
-				_, err := q.Submit(spec("experiment"))
-				writer <- err
-			}()
-			awaitQueueWrite(t, entered)
-			resumeSweep()
-			await(t, func() bool { return q.mu.progress().Waiting > 0 })
-			q.BeginShutdown()
-			// Only the already-started write may delay storage close.
-			select {
-			case err := <-sweep:
-				if !errors.Is(err, context.Canceled) {
-					t.Errorf("cancelled sweep returned %v", err)
-				}
-			case <-time.After(5 * time.Second):
-				t.Error("cancelled history sweep still waited for the active writer")
-				unblock()
-				awaitQueueWrite(t, sweep)
-			}
-			unblock()
-			if err := awaitQueueWrite(t, writer); err != nil {
-				t.Fatal(err)
-			}
-			var summaries int
-			// Take a turn after the cancelled lock waiter has drained.
-			q.mu.Lock()
-			q.mu.Unlock()
-			if err := q.db.QueryRow("SELECT count(*) FROM job_summaries WHERE id=?", j.ID).Scan(&summaries); err != nil || summaries != 0 {
-				t.Fatalf("cancelled sweep wrote a history summary: count=%d, %v", summaries, err)
-			}
-		})
 	}
 }
 

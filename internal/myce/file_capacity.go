@@ -610,7 +610,8 @@ func (q *Queue) reclaimInterruptedUpload(ctx context.Context, store *FileStore, 
 			q.s.JobInputUploads[hash] = published
 		}
 		return nil
-	}, nil)
+	})
+
 }
 
 // Match public capacity codes without relaying arbitrary upstream bodies.

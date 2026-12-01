@@ -62,8 +62,7 @@ func (q *Queue) publishLegacyCheckpoint(ctx context.Context, p checkpointPublica
 		if j == nil || !j.FileTransport || !j.Spec.Resumable || terminal(j.State) || cancelled(j) {
 			return ErrStale
 		}
-		// Verification ran outside the writer turn. A migration offer freezes
-		// the legacy floor and a committed migration replaces its format.
+
 		if j.CheckpointMigration || j.Spec.localFiles() {
 			return ErrStale
 		}
@@ -109,7 +108,8 @@ func (q *Queue) publishLegacyCheckpoint(ctx context.Context, p checkpointPublica
 		j.FileCheckpoints[p.Attempt] = p.Checkpoint
 		noteCheckpointTarget(j, allocationMachine(q.s.Machines[p.Machine], devices), p.Attempt, p.Checkpoint.Generation)
 		return nil
-	}, nil)
+	})
+
 }
 func verifyLocalFirstStore(store *FileStore, save FileCheckpoint) error {
 	ref, ok := save.Files[generationMarker]

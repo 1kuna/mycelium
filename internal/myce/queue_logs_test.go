@@ -98,26 +98,3 @@ func TestQueueLogsReadDoesNotOccupyWriter(t *testing.T) {
 		t.Fatalf("fallback replay = %q, %v", logs, err)
 	}
 }
-
-func BenchmarkQueueLogReadPage(b *testing.B) {
-	q, _ := fixture(b)
-	job, err := q.Submit(spec("experiment"))
-	if err != nil {
-		b.Fatal(err)
-	}
-	seedQueueLogPage(b, q, job.ID)
-	var lock time.Duration
-	b.ReportAllocs()
-	b.ResetTimer()
-	for range b.N {
-		var span requestSpan
-		ctx := context.WithValue(b.Context(), requestSpanKey{}, &span)
-		logs, err := q.Logs(job.ID, 0, ctx)
-		if err != nil || len(logs) != 256 {
-			b.Fatalf("log page had %d records: %v", len(logs), err)
-		}
-		lock += span.hold
-	}
-	b.ReportMetric(float64(lock.Nanoseconds())/float64(b.N), "lock-ns/op")
-	b.ReportMetric(256*logReplayRecordSize, "log-bytes/op")
-}

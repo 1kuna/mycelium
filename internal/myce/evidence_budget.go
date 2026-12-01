@@ -352,6 +352,9 @@ func (q *Queue) maintainEvidence(ctx context.Context) error {
 			unlock()
 		}
 		if apply != nil {
+			if observeEvidenceApply != nil {
+				observeEvidenceApply(key)
+			}
 			applied := false
 			if e := q.updateRequest(ctx, func() error {
 				if q.fileReferenceRevision != revision {
@@ -361,7 +364,7 @@ func (q *Queue) maintainEvidence(ctx context.Context) error {
 				apply()
 				applied = true
 				return nil
-			}, nil); e != nil {
+			}); e != nil {
 				unlock = requestLock(ctx, &q.mu)
 				q.enqueueEvidence(key)
 				unlock()
@@ -507,3 +510,6 @@ func mergeExternalMemoryBucket(a, b *externalMemoryBucket) *externalMemoryBucket
 	}
 	return a
 }
+
+// Test seam: runs after evidence maintenance plans a rewrite, before applying it.
+var observeEvidenceApply func(string)

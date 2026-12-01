@@ -183,10 +183,10 @@ func TestCheckinWALSyncContention(t *testing.T) {
 	}
 }
 
-// A mixed writer backlog with retained jobs, claims and live work. An
-// in-flight FULL commit cannot be preempted, but later heartbeats should
-// advance ahead of queued ordinary work. Measure every lock acquisition
-// through the HTTP handler, including work after the durable commit.
+// A mixed writer backlog with retained jobs, claims and live work queues
+// behind a held FULL WAL sync. Every waiting request joins the next write
+// group, so each check-in waits for the sync in progress plus one, answers
+// under 2 s, and its contact is in SQLite when it is acknowledged.
 func TestCheckinWALSyncBacklog(t *testing.T) {
 	if !checkinWALSyncChild(t) {
 		return
@@ -234,16 +234,11 @@ func TestCheckinWALSyncBacklog(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	type checkinTiming struct{ duration, wait time.Duration }
-	checkinTimings := make(chan checkinTiming, len(workers))
+	checkinTimings := make(chan time.Duration, len(workers))
 	const writers, observations = 8, 2
-	batchHolds := make(chan time.Duration, observations)
-	q.observeRequest = func(route string, duration, wait, hold, _ time.Duration) {
-		switch route {
-		case "POST /api/workers/checkin":
-			checkinTimings <- checkinTiming{duration, wait}
-		case "POST /api/workers/attempt-files/batch":
-			batchHolds <- hold
+	q.observeRequest = func(route string, duration time.Duration) {
+		if route == "POST /api/workers/checkin" {
+			checkinTimings <- duration
 		}
 	}
 	h := API{Queue: q, Token: "test"}.Handler()
@@ -272,15 +267,8 @@ func TestCheckinWALSyncBacklog(t *testing.T) {
 	}
 
 	results := make(chan error, 1+writers+observations+len(workers))
-	write := func(queued bool) {
+	write := func() {
 		results <- q.update(func() error {
-			if queued {
-				for _, m := range workers {
-					if contact := q.s.ContactEvidence[m.ID]; !contact.Seen.Equal(q.clock.Now()) {
-						return fmt.Errorf("queued writer ran before worker %s published its contact", m.ID)
-					}
-				}
-			}
 			q.s.Front++
 			return nil
 		})
@@ -288,10 +276,10 @@ func TestCheckinWALSyncBacklog(t *testing.T) {
 	clock := q.clock.(*fakeClock)
 	clock.Advance(time.Second)
 	armed.Store(true)
-	go write(false)
+	go write()
 	awaitQueueWrite(t, firstSync)
 	for range writers {
-		go write(true)
+		go write()
 	}
 	for range observations {
 		go func() { results <- post("/api/workers/attempt-files/batch", batch) }()
@@ -308,18 +296,14 @@ func TestCheckinWALSyncBacklog(t *testing.T) {
 		}
 	}
 	armed.Store(false)
-	var maxWait, maxDuration, maxBatchHold time.Duration
+	var maxDuration time.Duration
 	for range workers {
-		timing := awaitQueueWrite(t, checkinTimings)
-		maxWait, maxDuration = max(maxWait, timing.wait), max(maxDuration, timing.duration)
+		maxDuration = max(maxDuration, awaitQueueWrite(t, checkinTimings))
 	}
-	for range observations {
-		maxBatchHold = max(maxBatchHold, awaitQueueWrite(t, batchHolds))
-	}
-	t.Logf("%d retained jobs, %d folders per batch, %d check-ins, %d FULL WAL syncs, max check-in wait %s, max request duration %s, max batch hold %s",
-		10200, len(attempts), len(workers), syncs.Load(), maxWait, maxDuration, maxBatchHold)
-	if got, want := syncs.Load(), int64(1+writers+len(workers)); got < want {
-		t.Errorf("exercised %d WAL syncs, want at least %d", got, want)
+	t.Logf("%d retained jobs, %d folders per batch, %d check-ins, %d FULL WAL syncs, max check-in duration %s",
+		10200, len(attempts), len(workers), syncs.Load(), maxDuration)
+	if maxDuration >= 2*time.Second {
+		t.Errorf("a check-in behind the held sync took %s, want under 2s", maxDuration)
 	}
 	var saved state
 	if err := json.Unmarshal(durableQueueRecord(t, q.db, "state"), &saved); err != nil {

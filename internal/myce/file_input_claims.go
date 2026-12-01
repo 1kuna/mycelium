@@ -74,7 +74,6 @@ func (q *Queue) claimFileInput(ctx context.Context, s Spec, ref FileRef) (FileIn
 		return out, err
 	}
 	defer q.fileLifecycle.RUnlock()
-	ctx = context.WithValue(ctx, writerTurnClassKey{}, writerSubmission)
 	for {
 		unlock, err := q.lockUploadRead(ctx)
 		if err != nil {
@@ -115,7 +114,6 @@ func (q *Queue) claimFileInput(ctx context.Context, s Spec, ref FileRef) (FileIn
 		if id == "" {
 			id = ID()
 		}
-		timing := &queueUpdateTiming{}
 		err = q.updateUploadRequest(ctx, func() error {
 			if q.fileInputClaimsRevision != revision || s.Class == "" && q.s.Policies[s.Project].DefaultCallPriority != defaultClass {
 				return errInputClaimsChanged
@@ -135,14 +133,14 @@ func (q *Queue) claimFileInput(ctx context.Context, s Spec, ref FileRef) (FileIn
 				out = matching
 				return nil
 			}
-			if err := q.submissionFileQuotaRefusal(candidate, FileManifest{"input": ref}, 0, timing); err != nil {
+			if err := q.submissionFileQuotaRefusal(candidate, FileManifest{"input": ref}, 0); err != nil {
 				return err
 			}
 			out = FileInputClaim{ID: id, Project: candidate.Project, Class: candidate.Class, File: ref, At: now}
 			next[id] = out
 			q.replaceInputClaims(next, id)
 			return nil
-		}, timing)
+		})
 		if err != errInputClaimsChanged {
 			return out, err
 		}
@@ -289,7 +287,7 @@ func (q *Queue) inputClaimContext(ctx context.Context, ref FileRef, allocate boo
 			current.Allocated = true
 			q.editInputClaims(id)[id] = current
 			return nil
-		}, nil); err != nil {
+		}); err != nil {
 			return ctx, err
 		}
 	}
@@ -456,9 +454,7 @@ func (q *Queue) ReleaseFileInputClaim(ctx context.Context, req FileInputClaimRel
 		if q.files != store || !found || !current.equal(claim) || q.inputClaimNeedsLegacyCustody(current) != needsLegacy || changed.Load() {
 			return fileReleaseError("file_release_stale", "claim custody changed; inspect holdings again")
 		}
-		// The configured interrupted-upload idle window and measured
-		// upload-to-submission grace both have to elapse. Lifecycle exclusion
-		// alone would cover each request but miss the gaps between them.
+
 		if reason, _ := q.filePublicationAge(q.clock.Now()).inputClaimReleaseAge(payload.lastActivity(claim)); reason != claimReleaseAgeElapsed {
 			return fileReleaseError("file_release_protected", "input claim is within the upload idle window or publication grace")
 		}
@@ -474,7 +470,8 @@ func (q *Queue) ReleaseFileInputClaim(ctx context.Context, req FileInputClaimRel
 		q.editInputClaims(claim.ID)[claim.ID] = claim
 		result = FileInputClaimReleaseResult{claim.ID, claim.SettledAt}
 		return nil
-	}, nil)
+	})
+
 	return result, err
 }
 

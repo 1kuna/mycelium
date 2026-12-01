@@ -98,14 +98,14 @@ func (c *queueWALCheckpoint) start(ctx context.Context, path string, pageBytes i
 // PASSIVE does not wait for writers or pinned readers. A short or busy pass
 // leaves the remaining frames durable in the WAL for the next pass.
 func checkpointQueueWAL(ctx context.Context, db *sql.DB) (pending bool) {
-	started := holdNow(nil)
+	started := time.Now()
 	var busy, frames, copied int
 	err := db.QueryRowContext(ctx, "PRAGMA wal_checkpoint(PASSIVE)").Scan(&busy, &frames, &copied)
-	ended := holdNow(nil)
+	ended := time.Now()
 	duration := ended.Sub(started)
 	budget := holdTelemetry("queue_wal_checkpoint")
 	slow := budget.admit(duration)
-	if ctx.Err() == nil && (err != nil || slow || duration >= slowQueueAttribution) {
+	if ctx.Err() == nil && (err != nil || slow || duration >= time.Second) {
 		log.Printf("event=queue_wal_checkpoint duration_ms=%.3f busy=%d wal_frames=%d checkpointed_frames=%d failed=%t started_unix_ns=%d ended_unix_ns=%d", holdMS(duration), busy, frames, copied, err != nil, started.UnixNano(), ended.UnixNano())
 	}
 	// SQLite returns -1/-1 when no WAL has been opened. Another writer can

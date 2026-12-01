@@ -84,7 +84,8 @@ func (q *Queue) OpenProductionLease(request ProductionLeaseRequest, requestConte
 		}
 		q.s.ProductionLeases[productionLeaseID(out.Project, out.Key)] = out
 		return nil
-	}, nil)
+	})
+
 	return out, err
 }
 
@@ -93,7 +94,8 @@ func (q *Queue) CloseProductionLease(project, key string, requestContexts ...con
 	return q.updateRequest(requestContext(requestContexts), func() error {
 		delete(q.s.ProductionLeases, productionLeaseID(project, key))
 		return nil
-	}, nil)
+	})
+
 }
 
 func (q *Queue) ProductionLeases(requestContexts ...context.Context) []ProductionLease {

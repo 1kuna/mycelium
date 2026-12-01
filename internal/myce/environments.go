@@ -588,7 +588,6 @@ func (q *Queue) checkinEnvironmentOffer(m *Machine) environmentOffer {
 }
 
 func (q *Queue) environmentRoute(m *Machine) environmentOffer {
-	defer q.bodyPhaseFinish("environment_plan", q.bodyPhaseStart())
 	if q.s.HostMaintenance[hostID(m)].SharedHost != nil {
 		return q.sharedHostEnvironmentRoute(m)
 	}
@@ -1878,7 +1877,7 @@ func (q *Queue) AppendEnvironmentLog(l EnvironmentLog, requestContexts ...contex
 			}
 		}
 	}
-	return q.writeQueue(&batch, nil, nil, queueWriteLocked)
+	return q.writeQueue(&batch)
 }
 
 func syncEnvironmentFiles(root string) error {

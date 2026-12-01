@@ -359,9 +359,8 @@ func (q *Queue) hydrateReply(reply *Reply, requestContexts ...context.Context) e
 			j, err := q.current(Result{Execution: Execution{ID: offered.ID, Attempt: offered.Attempt}, Machine: offered.Machine, Session: offered.Session})
 			if err != nil {
 				continue
-			} // Never stop a replacement execution.
-			// An older response might already have reached the worker. Preserve
-			// custody until exact release acknowledgement, using ordinary stops.
+			}
+
 			q.stop(j, "assignment files unavailable")
 			a := AttemptDirective{Execution: Execution{ID: j.ID, Attempt: j.Attempt}, Session: j.Session, Stop: true, Kill: expired(j.StopAt, q.clock.Now()), GraceSeconds: j.StopAt.Sub(q.clock.Now()).Seconds(), PriorityStop: priorityStop(j), UserCancel: cancelled(j)}
 			for i := range reply.Attempts {
@@ -371,7 +370,8 @@ func (q *Queue) hydrateReply(reply *Reply, requestContexts ...context.Context) e
 			}
 		}
 		return nil
-	}, nil)
+	})
+
 }
 
 // Snapshot frozen references under q.mu when the queue is open. Startup

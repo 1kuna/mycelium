@@ -122,12 +122,31 @@ there are no frozen bundles. The gate opens separate copies under a filesystem
 and network sandbox. On Linux, the sandbox uses bubblewrap with namespaces
 enabled. Prefer the queue host for a cold-storage comparison.
 
-Both builds receive the same saved worker evidence and replay check-ins in a
-fixed order. The gate reports startup phases, check-in p50 and p99, and each
-waiting job's first worker, device and offer sweep. It fails if load takes more than 1.5× the deployed
-build, check-in latency exceeds both 1.5× and a 10 ms increase, or a deployed
-offer disappears, arrives in a later sweep or changes worker or device. A new offer for paused work
-also fails. The report shows other new offers for review.
+Replay runs in deployed/candidate/candidate/deployed order. Each leg opens
+its own copy, rebuilds attempt reports from the status route, and replays
+placement in fixed worker order. Then it runs one check-in loop per captured
+worker at a 500 ms cadence, 15 submits at a one-second cadence, and the queue's
+ordinary upkeep loop. Five captured workers produce 150 mixed check-ins.
+Replay removes each working copy after its leg. Delete the captured inputs
+after the comparison.
+
+The gate reports startup phases, restart to first offer when observed,
+serial check-in p50 and p99, mixed check-in and submit p99, and each waiting
+job's first worker, device and offer sweep. The restart measurement adds queue
+load to the time from the first replay check-in to the first new offer.
+It excludes the harness's status read that reconstructs the reports.
+Both pairs must pass. The default release gate fails on refused or missing
+requests, load over 1.5× deployed, serial check-in latency over both 1.5× and
+a 10 ms increase, or a deployed offer that disappears, arrives later, or
+changes worker or device. An offer for paused work also fails.
+
+For the queue-core swap, add `--queue-core` to require at least 150 mixed
+check-ins per leg, mixed check-in p99 below 250 ms, mixed submit p99 below 1 s,
+and both load and restart to first offer no slower than deployed. Use a
+capture that can produce an offer. For the storage proof, run on the queue
+host with `TMPDIR` on the same filesystem as the production queue database
+and point the gate at a private backup.
+
 The replay models placement at startup with saved inventory and current attempt
 custody. Native launches, live memory and driver behavior, remote mounts and
 worker-side publication still need their own evidence.

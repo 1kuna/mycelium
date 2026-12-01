@@ -199,7 +199,7 @@ func (w queueSQLiteWriter) loadMemoryEvidence(s state) (*memoryEvidence, error) 
 		return nil, err
 	}
 	batch.add(`INSERT INTO memory_evidence(kind,key,data) VALUES ('projection','v1','true'), ('projection','v2','true'), ('projection','v3','true')`)
-	if err := w.apply(context.Background(), &batch, nil, nil); err != nil {
+	if err := w.apply(context.Background(), &batch); err != nil {
 		return nil, err
 	}
 	evidence.writes = nil
@@ -257,7 +257,7 @@ func (w queueSQLiteWriter) seedXPUHighWater(s state, evidence *memoryEvidence) (
 		return nil, err
 	}
 	batch.add(`INSERT INTO memory_evidence(kind,key,data) VALUES ('projection','xpu-ram-v2','true')`)
-	if err := w.apply(context.Background(), &batch, nil, nil); err != nil {
+	if err := w.apply(context.Background(), &batch); err != nil {
 		return nil, err
 	}
 	e.writes = nil

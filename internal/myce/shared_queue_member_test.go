@@ -573,7 +573,7 @@ func TestSharedQueueMemberWrongStartedDuringRetirement(t *testing.T) {
 		FileStore: filepath.Join(dir, "files"), Checkpoints: filepath.Join(dir, "checkpoints"),
 		Token: proofToken, Clock: proofClock(), Endpoint: "http://" + server.Listener.Addr().String(),
 		Options: []QueueOption{func(q *Queue) {
-			q.observeRequest = func(route string, _, _, _, _ time.Duration) {
+			q.observeRequest = func(route string, _ time.Duration) {
 				if route == "POST /api/workers/started" && armed.CompareAndSwap(true, false) {
 					replyReady <- q.sharedWriter
 					<-releaseReply

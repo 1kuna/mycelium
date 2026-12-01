@@ -300,7 +300,6 @@ func (q *Queue) publishReadRecords(next map[string][]byte) {
 // The writer turn keeps the captured state stable while encoding. Installation
 // happens only after the SQLite write succeeds.
 func (q *Queue) preparePublishedStateRoot() *readRecord {
-	defer q.bodyPhaseFinish("encode_read_state", q.bodyPhaseStart())
 	base := queueBase(q.s, true)
 	if q.inputClaimRows {
 		base.FileInputClaims = nil
@@ -939,7 +938,6 @@ func (q *Queue) freezeReadCapture() *committedReadCapture {
 // an immutable private source after releasing the live queue mutex.
 func (q *Queue) captureReadObservation(id string, options *statusOptions, contexts ...context.Context) (*Queue, fileStoreObservation, error) {
 	ctx := requestContext(contexts)
-	started := readWallStart(q.observeRead)
 	var capture *committedReadCapture
 	if published := q.readIndex(ctx); published != nil {
 		capture = published.capture
@@ -961,7 +959,7 @@ func (q *Queue) captureReadObservation(id string, options *statusOptions, contex
 	// Published inputs use the current injected read time rather than the older
 	// commit's runtime clock; freshness reports the commit's age separately.
 	readAt := q.clock.Now()
-	observeRead(q.observeRead, id, started, started)
+	q.capturedRead(id)
 	if err := ctx.Err(); err != nil {
 		return nil, fileStoreObservation{}, err
 	}

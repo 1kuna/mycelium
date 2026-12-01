@@ -202,7 +202,8 @@ func (q *Queue) configureProjects(p map[string]ProjectPolicy, seedOnly bool) err
 		q.seedProjectParity(copy)
 		q.mirrorProjectParity()
 		return nil
-	}, nil, false, func() { q.reindexProjectFileDeadlines(previous) })
+	}, false, func() { q.reindexProjectFileDeadlines(previous) })
+
 }
 func (q *Queue) capReason(j *Job) string { return q.capReasonFor(j, nil) }
 func (q *Queue) capReasonFor(j *Job, target *Machine) string {

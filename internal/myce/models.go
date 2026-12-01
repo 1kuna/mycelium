@@ -481,7 +481,6 @@ func (q *Queue) reconcileModels(m *Machine, reports []ModelReport) {
 }
 
 func (q *Queue) filterModelHints(m *Machine) {
-	defer q.bodyPhaseFinish("filter_model_hints", q.bodyPhaseStart())
 	hints := make([]string, 0, len(m.Models))
 	for _, name := range m.Models {
 		if _, managed := q.model(name); !managed {
@@ -491,7 +490,6 @@ func (q *Queue) filterModelHints(m *Machine) {
 	m.Models = hints
 }
 func (q *Queue) maintainModels() {
-	defer q.bodyPhaseFinish("maintain_models", q.bodyPhaseStart())
 	q.maintainModelSlots()
 	if q.networkQuiet {
 		return
@@ -806,7 +804,6 @@ func (q *Queue) slotReclaimableFor(s *ModelSlot, demand Spec) bool {
 }
 
 func (q *Queue) modelPlan(machine string) []ModelSlot {
-	defer q.bodyPhaseFinish("model_plan", q.bodyPhaseStart())
 	out := []ModelSlot{}
 	for _, s := range q.s.ModelSlots {
 		if s.Machine == machine {
@@ -854,7 +851,8 @@ func (q *Queue) addCall(c *ModelCall, requestContexts ...context.Context) error 
 		q.calls[c.ID] = c
 		q.maintain()
 		return nil
-	}, nil)
+	})
+
 }
 func (q *Queue) finishCallWithMemory(id string, memory *ModelMemoryWindow, ctx context.Context) error {
 	return q.updateRequest(ctx, func() error {
@@ -877,7 +875,8 @@ func (q *Queue) finishCallWithMemory(id string, memory *ModelMemoryWindow, ctx c
 		}
 		q.maintain()
 		return nil
-	}, nil)
+	})
+
 }
 
 // Only current use protects a model from reclamation. A completed high-priority
@@ -1044,7 +1043,8 @@ func (a API) modelCall(w http.ResponseWriter, r *http.Request) {
 				target = m.ModelURL
 			}
 			return nil
-		}, nil)
+		})
+
 		if e != nil {
 			modelError(w, 503, "model call failed")
 			return
@@ -1350,7 +1350,8 @@ func (q *Queue) retryCall(id string, requestContexts ...context.Context) error {
 		q.refreshModelPriority(&previous)
 		q.maintain()
 		return nil
-	}, nil)
+	})
+
 }
 
 func modelConfigHash(c ModelConfig) string {

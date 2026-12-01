@@ -26,7 +26,7 @@ func (q *Queue) reclaimForAdmission(ctx context.Context, need uint64) bool {
 		need = 1
 	}
 	var expired uint64
-	if err := q.updateRequest(ctx, func() error { expired = q.expireDueFiles(need); return nil }, nil); err != nil {
+	if err := q.updateRequest(ctx, func() error { expired = q.expireDueFiles(need); return nil }); err != nil {
 		log.Printf("file retention deferred: %v", err)
 	}
 	freed, err := q.reclaimPublishedFilesUntil(ctx, need)

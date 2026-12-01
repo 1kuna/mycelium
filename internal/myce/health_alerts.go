@@ -379,7 +379,6 @@ func retiredPredictionAlert(metric string) bool {
 }
 
 func (q *Queue) detectHealth() {
-	defer q.bodyPhaseFinish("health", q.bodyPhaseStart())
 	for key := range q.s.Health.Conditions {
 		if strings.HasPrefix(key, "efficiency/") || strings.HasPrefix(key, "learned-envelope/") {
 			delete(q.s.Health.Conditions, key)
@@ -594,7 +593,8 @@ func (q *Queue) ackHealthDelivery(ctx context.Context, d healthDelivery) error {
 		q.s.Health.Events = events
 		q.healthEventChanged(i)
 		return nil
-	}, nil)
+	})
+
 }
 
 // Recovery uses the same measured host evidence window as sustained openings.
@@ -616,7 +616,7 @@ func (q *Queue) beginHealthDelivery(ctx context.Context, wanted healthDelivery) 
 	var current healthDelivery
 	var found bool
 	err := q.updateRequest(ctx, func() error {
-		q.detectHealth() // refresh current conditions before taking delivery custody
+		q.detectHealth()
 		for _, d := range q.pendingHealthDeliveries() {
 			if d.key != wanted.key || d.episode != wanted.episode || d.closing != wanted.closing {
 				continue
@@ -638,6 +638,7 @@ func (q *Queue) beginHealthDelivery(ctx context.Context, wanted healthDelivery) 
 			break
 		}
 		return nil
-	}, nil)
+	})
+
 	return current, found, err
 }

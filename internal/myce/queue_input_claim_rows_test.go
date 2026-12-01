@@ -2,15 +2,10 @@ package myce
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
-	"fmt"
 	"maps"
-	"os"
 	"path/filepath"
-	"strings"
-	"sync"
 	"testing"
 	"time"
 )
@@ -114,116 +109,4 @@ func TestQueueInputClaimRowsSurviveReopen(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertRows(true)
-}
-
-func TestQueueInputClaimRowsBoundWriterTurn(t *testing.T) {
-	root := t.TempDir()
-	clock := &fakeClock{now: time.Date(2026, 11, 22, 0, 0, 0, 0, time.UTC)}
-	q, err := Open(filepath.Join(root, "queue.db"), root, clock, func(q *Queue) { q.inputClaimRows = true })
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = q.Close() })
-	fakeCheckpointAvailability(t, q, true)
-	if err := q.update(func() error { seedRetainedInputClaims(q, 14000); return nil }); err != nil {
-		t.Fatal(err)
-	}
-	s := spec("production")
-	s.Files = FileManifest{}
-	const batchSize = 16
-	refs := make([]FileRef, 0, batchSize)
-	for i := range batchSize {
-		data := []byte(fmt.Sprintf("synthetic claim payload %d", i))
-		ref := FileRef{SHA256: fmt.Sprintf("%x", sha256.Sum256(data)), SizeBytes: int64(len(data))}
-		if err := os.WriteFile(q.files.blob(ref), data, 0600); err != nil {
-			t.Fatal(err)
-		}
-		refs = append(refs, ref)
-		for alias := range 8 {
-			s.Files[fmt.Sprintf("inputs/%02d/%d", i, alias)] = ref
-		}
-	}
-	observational := &fakeClock{now: clock.Now()}
-	q.holdClock = observational
-	entered, resume := make(chan struct{}), make(chan struct{})
-	resumeWriter := sync.OnceFunc(func() { close(resume) })
-	defer resumeWriter()
-	firstClaim := sync.OnceFunc(func() { close(entered); <-resume })
-	var order []string
-	var claimBytes, turnClaimRows, maxClaimBytes, maxClaimRows int
-	var maxTurn time.Duration
-	q.observeQueueRow = func(query string, args []any) {
-		if query != upsertQueueState {
-			return
-		}
-		key := args[0].(string)
-		var bytes int
-		switch data := args[1].(type) {
-		case []byte:
-			bytes = len(data)
-		case json.RawMessage:
-			bytes = len(data)
-		default:
-			t.Errorf("unexpected SQLite payload %T", data)
-		}
-		// Replay the statement cost of 24.5 s for 3.58 MB in #2257. This
-		// models byte-sensitive writer occupation, not the host's fsync tail.
-		observational.Advance(time.Duration(bytes) * 7 * time.Microsecond)
-		if strings.HasPrefix(key, inputClaimRowPrefix) || key == legacyInputClaimField() {
-			order = append(order, "claim")
-			claimBytes += bytes
-			turnClaimRows++
-			firstClaim()
-		}
-		if key == "machines/checkin" {
-			order = append(order, "checkin")
-		}
-	}
-	q.observePersistenceHold = func(hold queueHoldPhases) {
-		if turnClaimRows > 0 {
-			maxTurn = max(maxTurn, hold.duration())
-			maxClaimBytes = max(maxClaimBytes, claimBytes)
-			maxClaimRows = max(maxClaimRows, turnClaimRows)
-			claimBytes, turnClaimRows = 0, 0
-		}
-	}
-	batch := make(chan error, 1)
-	go func() {
-		for _, ref := range refs {
-			if _, err := q.claimFileInput(t.Context(), Spec{Project: s.Project}, ref); err != nil {
-				batch <- err
-				return
-			}
-		}
-		batch <- nil
-	}()
-	awaitQueueWrite(t, entered)
-	checkin := make(chan error, 1)
-	go func() {
-		_, err := q.Checkin(Checkin{Machine: machine("checkin", "fake"), period: time.Second})
-		checkin <- err
-	}()
-	await(t, func() bool { return q.mu.progress().Waiting > 0 })
-	resumeWriter()
-	if err := awaitQueueWrite(t, checkin); err != nil {
-		t.Fatal(err)
-	}
-	if err := awaitQueueWrite(t, batch); err != nil {
-		t.Fatal(err)
-	}
-	if len(order) != batchSize+1 || order[0] != "claim" || order[1] != "checkin" {
-		t.Fatalf("check-in writer did not proceed between claim writes: %v", order)
-	}
-	if maxClaimRows != 1 || maxClaimBytes > 512 || maxTurn <= 0 || maxTurn >= 250*time.Millisecond {
-		t.Fatalf("issuance max writer turn %s, changed claim rows %d, bytes %d", maxTurn, maxClaimRows, maxClaimBytes)
-	}
-	t.Logf("issuance max modeled writer turn %s, claim payload %d bytes", maxTurn, maxClaimBytes)
-	maxTurn, maxClaimBytes, maxClaimRows = 0, 0, 0
-	if _, err := q.Submit(s); err != nil {
-		t.Fatal(err)
-	}
-	if maxClaimRows != batchSize || maxClaimBytes > batchSize*512 || maxTurn <= 0 || maxTurn >= 250*time.Millisecond {
-		t.Fatalf("settlement writer turn %s, changed claim rows %d, bytes %d", maxTurn, maxClaimRows, maxClaimBytes)
-	}
-	t.Logf("settlement modeled writer turn %s, claim payload %d bytes across %d rows", maxTurn, maxClaimBytes, maxClaimRows)
 }

@@ -91,7 +91,7 @@ func (q *Queue) collectCompletions(ctx context.Context, states []WaitState) erro
 	}
 	return q.updateRequest(ctx, func() error {
 		for _, id := range ids {
-			// Model calls have no detached job notifier to disarm.
+
 			if q.calls[id] != nil {
 				continue
 			}
@@ -102,7 +102,8 @@ func (q *Queue) collectCompletions(ctx context.Context, states []WaitState) erro
 			q.collectCompletion(j)
 		}
 		return nil
-	}, nil)
+	})
+
 }
 func (q *Queue) collectCompletion(j *Job) {
 	if !terminal(j.State) {
@@ -166,7 +167,8 @@ func (q *Queue) ChangeCompletion(ctx context.Context, id string, request Complet
 			return &HTTPError{Status: 400, Code: "completion_invalid", Message: "unknown completion operation"}
 		}
 		return nil
-	}, nil)
+	})
+
 	return out, err
 }
 

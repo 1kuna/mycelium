@@ -70,7 +70,8 @@ func (q *Queue) CancelJob(id string, requestContexts ...context.Context) (Cancel
 			return nil
 		}
 		return &HTTPError{Status: 404, Code: "job_unknown", Message: "job is unknown", JobID: id}
-	}, nil)
+	})
+
 	return out, err
 }
 
@@ -120,7 +121,8 @@ func (q *Queue) CancelSubmission(project, key string, requestContexts ...context
 		q.maintainExtensionQualifications()
 		out = q.cancellation(j, removed)
 		return nil
-	}, nil)
+	})
+
 	return out, err
 }
 

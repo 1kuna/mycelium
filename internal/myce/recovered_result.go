@@ -144,7 +144,8 @@ func (q *Queue) recoverResult(ctx context.Context, p RecoveryRequest) (*Recovere
 		r.Files = maps.Clone(r.Files)
 		out = &r
 		return nil
-	}, nil)
+	})
+
 	return out, err
 }
 

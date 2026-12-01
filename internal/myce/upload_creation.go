@@ -4,7 +4,6 @@ import (
 	"context"
 	"maps"
 	"mycelium/internal/jobfiles"
-	"time"
 )
 
 // A creation owns its identity until tus has finished creating the upload.
@@ -46,19 +45,10 @@ func lockUploadContext(ctx context.Context, lock, unlock func()) error {
 }
 
 func (q *Queue) lockUploadRead(ctx context.Context) (func(), error) {
-	started := time.Now()
-	var turn queueTurnWait
-	if err := lockUploadContext(ctx, func() { turn = q.mu.rlockTraced() }, q.mu.RUnlock); err != nil {
+	if err := lockUploadContext(ctx, q.mu.RLock, q.mu.RUnlock); err != nil {
 		return nil, err
 	}
-	locked := time.Now()
-	return func() {
-		done := time.Now()
-		q.mu.RUnlock()
-		if span := spanFrom(ctx); span != nil {
-			span.observeTurn(locked.Sub(started), done.Sub(locked), done, turn)
-		}
-	}, nil
+	return q.mu.RUnlock, nil
 }
 
 func (s *FileStore) beginCreation(ctx context.Context, hash string) (func(), error) {

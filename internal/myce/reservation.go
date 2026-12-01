@@ -195,7 +195,8 @@ func (q *Queue) CreateReservation(request ReservationRequest, contexts ...contex
 		q.maintain()
 		out = q.projectReservation(q.s.Reservations[out.ID])
 		return nil
-	}, nil)
+	})
+
 	return out, err
 }
 
@@ -223,14 +224,14 @@ func (q *Queue) ReleaseReservation(id string, revision uint64, reason string, co
 		q.maintain()
 		out = q.projectReservation(q.s.Reservations[id])
 		return nil
-	}, nil)
+	})
+
 	return out, err
 }
 
 const reservationStopCause = "validation_reservation_withdrawal"
 
 func (q *Queue) maintainReservations() {
-	defer q.bodyPhaseFinish("maintain_reservations", q.bodyPhaseStart())
 	now := q.clock.Now()
 	for _, r := range q.s.Reservations {
 		if r.ReleasedAt != nil {

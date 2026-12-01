@@ -53,39 +53,31 @@ func TestQueueMaintenanceClosureRollbackRestart(t *testing.T) {
 		}
 	}
 	clock.Advance(time.Second)
-	calls := 0
-	q.observeBodyPhase = func(name string, _ time.Duration) {
-		if name == "maintain" {
-			calls++
+	// A full pass installs a new pass record; a repeated request in the same
+	// transaction keeps it and settles only changed relations.
+	onePass := func() error {
+		q.maintain()
+		first := q.maintenance
+		q.touchJob(wave.ID).State = "failed"
+		q.maintain()
+		if q.maintenance != first {
+			t.Fatal("full maintenance ran twice in one transaction")
 		}
+		return nil
 	}
 	abort := errors.New("reject propagated decision")
 	if err := q.update(func() error {
-		q.maintain()
-		q.touchJob(wave.ID).State = "failed"
-		q.maintain() // A repeated request settles only changed relations.
+		_ = onePass()
 		assertStates("failed")
 		return abort
 	}); !errors.Is(err, abort) {
 		t.Fatal(err)
 	}
-	if calls != 1 {
-		t.Fatalf("full maintenance ran %d times in one rejected transaction", calls)
-	}
 	assertStates("queued")
 	q = reopenQueue(t, q, clock)
 	assertStates("queued")
-	calls = 0
-	q.observeBodyPhase = func(name string, _ time.Duration) {
-		if name == "maintain" {
-			calls++
-		}
-	}
-	if err := q.update(func() error { q.maintain(); q.touchJob(wave.ID).State = "failed"; return nil }); err != nil {
+	if err := q.update(onePass); err != nil {
 		t.Fatal(err)
-	}
-	if calls != 1 {
-		t.Fatalf("full maintenance ran %d times in one committed transaction", calls)
 	}
 	assertStates("failed")
 	q = reopenQueue(t, q, clock)

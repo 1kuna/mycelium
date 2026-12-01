@@ -237,7 +237,8 @@ func (q *Queue) RetryEnvironment(worker, key string, target ExecutionTarget, con
 			return nil
 		}
 		return errors.New("no failed environment build for worker, key and target")
-	}, nil)
+	})
+
 }
 
 func (q *Queue) environmentFailureBlocked(j *Job, m *Machine) bool {

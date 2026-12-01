@@ -253,21 +253,18 @@ type Queue struct {
 	contacts        map[string]*workerContact
 	workerPolls     map[string]map[string]*workerPoll              // contactMu; machine -> session; request lifecycle, not transactional.
 	healthPreparing map[string]map[*hostHealthPreparation]struct{} // contactMu; request lifecycle, not transactional.
-	holdClock       Clock                                          // Optional observational clock; never used for queue decisions.
-	updateHolds     queueHoldSampler
-	statusHolds     queueHoldSampler
 	statusCache     statusCache
 	jobSnapshotsMu  sync.Mutex // Only cache metadata; never acquired across projection or q.mu acquisition.
 	jobSnapshots    map[string]*jobSnapshotCache
-	observeRead     func(string, time.Duration, time.Duration)
-	observeRequest  func(string, time.Duration, time.Duration, time.Duration, time.Duration)
+	observeRequest  func(string, time.Duration)
+	observeRead     func(kind string) // Test seam: runs after a capture, before its projection.
+	writer          queueWriter
 	usageReader     *sql.DB
 	db              *sql.DB
 	persisted       map[string][]byte
 	coldRecords     map[string]coldQueueRecord
 	slimJobRecords  bool // Write settled job rows with shared values; see job_record_codec.go.
 	records         *queueRecords
-	observeUpdate   func(time.Duration, time.Duration)
 	clock           Clock
 	root            string
 	restartUntil    time.Time
@@ -292,21 +289,25 @@ type Queue struct {
 	inputClaimRows          bool                       // Selected at startup, for the life of the queue.
 	persistedStateFields    map[string]json.RawMessage // Committed fragments only; q.mu.
 	persistedStateSize      int                        // Logical JSON size for evidence accounting; q.mu.
-	observePersistence      func(queuePersistenceTiming)
 	observeQueueRow         func(string, []any)
-	inLockCommit            bool // One-release fallback, set at Open.
-	observePersistenceHold  func(queueHoldPhases)
 	maintenance             *queueMaintenance
-	observeBodyPhase        func(string, time.Duration) // Optional diagnostic observer; never changes decisions.
-	activeHold              *queueHoldPhases            // Accessed only while holding q.mu.
-	observeUpdatePhases     func([5]time.Duration)      // Optional transaction phase observer.
-	observeMemoryHistory    func(int, bool)             // Test observer: jobs visited by a full evidence scan.
+	observeMemoryHistory    func(int, bool) // Test observer: jobs visited by a full evidence scan.
 
 	memoryPlanning        *memoryPlanningCache // Only while a read-only placement scan is active.
 	memoryEvidence        *memoryEvidence      // Immutable committed estimates and calibration.
 	memoryEvidencePending *memoryEvidence      // Staged with the result transaction.
 	poolLastStop          map[string]time.Time
 	memoryShadow          shadowQueueMonitor
+}
+
+func (q *Queue) capturedRead(id string) {
+	if q.observeRead != nil {
+		kind := "status"
+		if id != "" {
+			kind = "job"
+		}
+		q.observeRead(kind)
+	}
 }
 
 func ID() string {
@@ -324,12 +325,6 @@ type QueueOption func(*Queue)
 // The observer runs before serving requests, outside queue transactions.
 func WithStartupTrace(trace func(string)) QueueOption {
 	return func(q *Queue) { q.startupTrace = trace }
-}
-
-// WithQueueCommitUnderLock selects the one-release SQLite rollback path.
-// Queue state commits under the lock. Both paths can open the same database.
-func WithQueueCommitUnderLock(enabled bool) QueueOption {
-	return func(q *Queue) { q.inLockCommit = enabled }
 }
 
 func (q *Queue) traceStartup(phase string) {
@@ -446,7 +441,6 @@ func openQueue(path, root string, clock Clock, shared *sharedQueueWriter, lock *
 	}
 	q := &Queue{sharedWriter: shared, startupReadWorkers: startupQueueReadWorkers, slimJobRecords: slimJobRecordsDefault, inputClaimRows: inputClaimRowsDefault, fileRetention: DefaultFileRetention, logRetention: DefaultLogRetention, uploadSpool: uploadSpool{limit: DefaultUploadSpoolBytes, defaultDir: path + ".uploads"}, productionInfrastructureRetries: DefaultProductionInfrastructureRetries, wake: make(chan struct{}), lock: lock, borrowedLock: borrowed, db: db, clock: clock, root: abs, s: state{Schema: persistedSchema, FairUsageVersion: 1, Jobs: map[string]*Job{}, Machines: map[string]*Machine{}}}
 	q.diskHost, _ = os.Hostname()
-	q.mu.traceTurns = true
 	q.mu.control = &controlClock{clock: func() time.Time { return q.clock.Now() }, at: clock.Now()}
 	q.healthStoreProbe.timeout = heartbeatFilesystemBudget
 	q.nasProbe.timeout = heartbeatFilesystemBudget
@@ -766,223 +760,6 @@ func (q *Queue) Close() error {
 	return err
 }
 
-// Every mutation is atomic and durable; failed writes restore the previous state.
-func (q *Queue) update(fn func() error) error {
-	return q.updateTimed(fn, nil)
-}
-
-func (q *Queue) updateTimed(fn func() error, timing *queueUpdateTiming) error {
-	return q.updateRequest(context.Background(), fn, timing)
-}
-
-func (q *Queue) updateRequest(ctx context.Context, fn func() error, timing *queueUpdateTiming) error {
-	return q.updateTransaction(ctx, fn, timing, false, nil)
-}
-
-// Upload persistence may abandon a pending transaction before it owns q.mu.
-// Ordinary transactions must still run cleanup when their request is cancelled.
-func (q *Queue) updateUploadRequest(ctx context.Context, fn func() error, timing *queueUpdateTiming) error {
-	return q.updateTransaction(ctx, fn, timing, true, nil)
-}
-
-func (q *Queue) updateTransaction(ctx context.Context, fn func() error, timing *queueUpdateTiming, cancelWait bool, committed func()) error {
-	return q.updateTransactionMode(ctx, fn, timing, cancelWait, committed, false)
-}
-
-func (q *Queue) updateTransactionMode(ctx context.Context, fn func() error, timing *queueUpdateTiming, cancelWait bool, committed func(), observationOnly bool) error {
-	if q.stopping.Load() {
-		return queueStopping()
-	}
-	var idle idleCapture
-	available := true
-	if !q.simulation && !observationOnly && q.sharedWriter == nil {
-		if q.checkpointProbe != nil {
-			available = q.checkpointProbe()
-		} else {
-			available = q.recentCheckpointAvailability()
-		}
-	}
-	if timing == nil {
-		timing = &queueUpdateTiming{}
-	}
-	timing.clock = q.holdClock
-	var writer sync.Locker = &q.mu
-	class, _ := ctx.Value(writerTurnClassKey{}).(queueWriterClass)
-	if class != writerControl {
-		writer = classifiedQueueMutex{&q.mu, class}
-	}
-	if cancelWait {
-		if err := timing.lockContext(ctx, writer); err != nil {
-			return err
-		}
-	} else {
-		timing.lock(writer)
-	}
-	hold := newQueueHoldPhases(q.updateHolds.startClock(q.holdClock), q.holdClock)
-	hold.turn = timing.turn.turn
-	q.activeHold = &hold
-	if !observationOnly {
-		q.nasAvailable = available
-	}
-	defer func() {
-		duration := hold.finish()
-		if q.observePersistenceHold != nil {
-			q.observePersistenceHold(hold)
-		}
-		if q.observeUpdatePhases != nil {
-			q.observeUpdatePhases(hold.phases)
-		}
-		hold.persistence = timing.persistence
-		if q.mu.traceTurns {
-			q.mu.turn.pc = reflect.ValueOf(fn).Pointer()
-		}
-		timing.observe(q.observeUpdate)
-		q.activeHold = nil
-		unlockTimedRequest(ctx, &q.mu, timing)
-		logQueueHold(duration, "update", fn, &hold)
-		if idle.index != nil {
-			q.offerIdleCapture(idle)
-		}
-	}()
-	if q.stopping.Load() {
-		return queueStopping()
-	}
-	// Revocation uses this same writer turn. A scoped operation queued before
-	// revocation cannot commit after it if it has yet to acquire the turn.
-	if err := credentialStillActive(ctx); err != nil {
-		return err
-	}
-	// All qualification consumers in this writer share the same frozen
-	// extension/report predicates, including projection and persistence tails.
-	// The complete inventory/report key fences changes during maintenance.
-	defer q.memoizeExtensionQualifications(nil)()
-	previousMaintenance := q.maintenance
-	q.maintenance = &queueMaintenance{}
-	defer func() { q.maintenance = previousMaintenance }()
-	if q.simulation {
-		hold.next(holdUsage)
-		q.usageWrites = nil
-		q.accountUsage(q.clock.Now())
-		hold.next(holdBody)
-		err := fn() // Simulation aborts on any error; it never resumes a failed mutation.
-		if err == nil {
-			q.settleMaintenance()
-		}
-		if err == nil && committed != nil {
-			committed()
-		}
-		return err
-	}
-	defer func() { q.memoryEvidencePending = nil }()
-	old, err := q.beginRecords()
-	if err != nil {
-		return err
-	}
-	var audit func() error
-	if auditQueueRecords != nil {
-		audit = auditQueueRecords(q)
-	}
-	oldCalls := map[string]*ModelCall{}
-	for id, c := range q.calls {
-		copy := *c
-		oldCalls[id] = &copy
-	}
-	oldUnreported := map[string]bool{}
-	for id, v := range q.unreported {
-		oldUnreported[id] = v
-	}
-	oldQuiet := q.networkQuiet
-	oldRestartService := q.restartService
-	contacts := &contactTransaction{}
-	q.contactTransaction = contacts
-	defer func() { q.contactTransaction = nil }()
-	oldModels, oldEnvironments := q.models, q.environments
-	oldEnvironmentRevision := q.environmentRevision
-	hold.next(holdUsage)
-	q.usageWrites = nil
-	if !observationOnly {
-		q.accountUsage(q.clock.Now())
-	}
-	hold.next(holdBody)
-	err = fn()
-	tail := q.startBodyPhase("transaction_tail")
-	// A request that loses the shutdown race retries from durable worker state.
-	// Do not publish its speculative loss/maintenance decisions after the fence.
-	if err == nil && q.stopping.Load() {
-		err = queueStopping()
-	}
-	// Admission evidence changes no accounting, scheduling or custody inputs.
-	// Regular queue turns already own this maintenance and its durable writes.
-	if err == nil && !observationOnly {
-		q.settleMaintenance()
-		// Derive diagnostics from this transaction's journal. The writer turn
-		// keeps the inputs stable while readers can use the last commit.
-		_ = q.withoutQueueMutex(queueWriteJournaled, timing, true, func() error {
-			q.detectHealth()
-			return nil
-		})
-		if q.stopping.Load() {
-			err = queueStopping()
-		}
-	}
-	if err == nil {
-		if !observationOnly {
-			q.releaseFileUploadMarkers()
-		}
-		tail.finish()
-		hold.next(holdPersist)
-		if err == nil && audit != nil {
-			err = audit()
-		}
-		if err == nil {
-			err = q.persistUsage(timing, observationOnly, class == writerSubmission || class == writerCheckin)
-		}
-	}
-	if err != nil {
-		tail.finish()
-	}
-	if err == nil {
-		q.fileReferenceRevision++
-		q.observationCacheBudget.mutation(q.clock.Now())
-	}
-	hold.next(holdNotify)
-	if err == nil && q.wake != nil {
-		close(q.wake)
-		q.wake = make(chan struct{})
-	}
-	if err != nil {
-		q.models, q.environments = oldModels, oldEnvironments
-		q.environmentRevision = oldEnvironmentRevision
-		q.calls = oldCalls
-		q.unreported = oldUnreported
-		q.networkQuiet = oldQuiet
-		q.restartService = oldRestartService
-		q.rollbackContacts(contacts)
-		q.rollbackRecords(old)
-		q.hostMemoryLedgers = nil // Never retain diagnostic inputs from an aborted writer.
-	}
-
-	if err == nil {
-		q.publishWaitStates(oldCalls)
-		q.invalidateCallSnapshots(oldCalls)
-		q.invalidateReleaseSnapshots(old.base.HostReleases)
-		q.invalidateTerminalStatus()
-		// Freeze contact while the transaction's active-job index is still
-		// selected. After commitRecords ends the journal, liveJobs includes
-		// retained history for callers that may mutate records directly.
-		q.publishReadRuntime()
-		q.commitRecords()
-		q.publishFleetQueueInstructionGate()
-		if !observationOnly && q.idleHistory.db != nil {
-			q.idleRevision++
-			idle = idleCapture{index: q.publishedReads.Load(), revision: q.idleRevision}
-		}
-		if committed != nil {
-			committed()
-		}
-	}
-	return err
-}
 func (q *Queue) Submit(s Spec) (*Job, error) {
 	return q.SubmitContext(context.Background(), s)
 }
@@ -998,7 +775,6 @@ func (q *Queue) submitContext(ctx context.Context, s Spec, committed func()) (_ 
 	if err := authorizeScopedSpec(ctx, s); err != nil {
 		return nil, err
 	}
-	ctx = context.WithValue(ctx, writerTurnClassKey{}, writerSubmission)
 	target := CompletionTarget(ctx)
 	q.fileLifecycle.RLock()
 	defer q.fileLifecycle.RUnlock()
@@ -1053,7 +829,7 @@ func (q *Queue) submitContext(ctx context.Context, s Spec, committed func()) (_ 
 	for _, ref := range files {
 		fileRefs[ref] = true
 	}
-	unlockRequest := requestLock(ctx, classifiedQueueMutex{&q.mu, writerSubmission})
+	unlockRequest := requestLock(ctx, &q.mu)
 	store, ready := q.files, q.sharedFilesReady()
 	catalog := q.environments
 	environmentRevision := q.environmentRevision
@@ -1142,7 +918,6 @@ func (q *Queue) submitContext(ctx context.Context, s Spec, committed func()) (_ 
 	var claimsRevision uint64
 	var nextClaims map[string]FileInputClaim
 	var settledClaims []string
-	var timing queueUpdateTiming
 	commit := func() error {
 		// A changed claim generation must be prepared again without the writer
 		// turn. The verified blobs remain protected by fileLifecycle.
@@ -1255,7 +1030,7 @@ func (q *Queue) submitContext(ctx context.Context, s Spec, committed func()) (_ 
 			if store == nil {
 				return &HTTPError{Status: 503, Code: "file_store_unavailable", Message: "queue-file-store is not configured"}
 			}
-			if err := q.withoutQueueMutex(queueWriteJournaled, &timing, true, func() error {
+			if err := q.withoutQueueMutex(func() error {
 				var capacity FileStoreStatus
 				var payloads map[string]storedPayload
 				if resultView != nil {
@@ -1285,7 +1060,7 @@ func (q *Queue) submitContext(ctx context.Context, s Spec, committed func()) (_ 
 		if s.Disk != nil {
 			declared = s.Disk.OutputBytes
 		}
-		if err := q.submissionFileQuotaRefusal(s, files, declared, &timing); err != nil {
+		if err := q.submissionFileQuotaRefusal(s, files, declared); err != nil {
 			return err
 		}
 		modelLimits, err := q.modelLimits(s)
@@ -1374,11 +1149,12 @@ func (q *Queue) submitContext(ctx context.Context, s Spec, committed func()) (_ 
 			return rejectFieldRule("job_placement_invalid", errors.New("production entries declare explicit targets (MY-19 parity); only non-production entries may omit them"))
 		}
 		var copy Job
-		_ = q.withoutQueueMutex(queueWriteJournaled, &timing, true, func() error {
+		_ = q.withoutQueueMutex(func() error {
 			copy = cloneJob(j)
 			copy.preparePlanningIdentities()
 			return nil
 		})
+
 		j = &copy
 		if s.RequireTarget || nativeNetworkRequired(j) {
 			if ok, reason := q.qualifiedTarget(j); !ok {
@@ -1418,10 +1194,11 @@ func (q *Queue) submitContext(ctx context.Context, s Spec, committed func()) (_ 
 			}
 		}
 		q.maintain()
-		return q.withoutQueueMutex(queueWriteJournaled, &timing, true, func() error {
+		return q.withoutQueueMutex(func() error {
 			out = cloneJob(j)
 			return nil
 		})
+
 	}
 	for {
 		if len(fileRefs) > 0 {
@@ -1431,8 +1208,7 @@ func (q *Queue) submitContext(ctx context.Context, s Spec, committed func()) (_ 
 			unlock()
 			nextClaims, settledClaims = prepareInputClaimSettlement(claims, s.Project, fileRefs)
 		}
-		timing = queueUpdateTiming{}
-		err = q.updateTransaction(ctx, commit, &timing, false, committed)
+		err = q.updateTransaction(ctx, commit, false, committed)
 		if err != errInputClaimsChanged {
 			break
 		}
@@ -1635,7 +1411,7 @@ func (q *Queue) fleetQuiet(now time.Time, includePending bool) bool {
 // Run time/custody fences before offering work. Later mutations close only
 // affected relations; the transaction settles them again before persistence.
 func (q *Queue) maintain() {
-	q.maintainPass(true, nil)
+	q.maintainPass(true)
 }
 
 // An exact launch or Started gate needs every time and custody fence fresh.
@@ -1650,7 +1426,7 @@ func (q *Queue) maintainGate(plan bool) {
 		q.maintain()
 		return
 	}
-	q.maintainPass(false, nil)
+	q.maintainPass(false)
 }
 
 func (q *Queue) gatePlanningMatters(attempt Spec) bool {
@@ -1667,7 +1443,7 @@ func (q *Queue) gatePlanningMatters(attempt Spec) bool {
 	return false
 }
 
-func (q *Queue) maintainPass(plan bool, checkinTiming *queueUpdateTiming) {
+func (q *Queue) maintainPass(plan bool) {
 	if q.stopping.Load() {
 		return
 	}
@@ -1681,7 +1457,6 @@ func (q *Queue) maintainPass(plan bool, checkinTiming *queueUpdateTiming) {
 		defer func() { q.maintenance = nil }()
 	}
 	defer q.memoizeExtensionQualifications(nil)()
-	defer q.bodyPhaseFinish("maintain", q.bodyPhaseStart())
 	q.beginMaintenance()
 	q.maintenance.planned = plan
 	q.expireInventoryObservations()
@@ -1826,19 +1601,12 @@ func (q *Queue) maintainPass(plan bool, checkinTiming *queueUpdateTiming) {
 		q.settleMaintenance()
 		return
 	}
-	if checkinTiming == nil {
+	// Planning can scan the full waiting set. Keep the journal and the writer
+	// turn while releasing the physical mutex; only committed views read now.
+	_ = q.withoutQueueMutex(func() error {
 		q.maintainModels()
-	} else {
-		// Check-in planning can scan the full waiting set. Keep the active
-		// journal and its exclusive writer turn, as for SQLite preparation,
-		// while releasing the physical mutex. Only committed views can read
-		// during this pass. The transaction still owns rollback and checks
-		// shutdown before it publishes any planned release or assignment.
-		_ = q.withoutQueueMutex(queueWriteJournaled, checkinTiming, true, func() error {
-			q.maintainModels()
-			return nil
-		})
-	}
+		return nil
+	})
 	q.settleMaintenance()
 }
 
@@ -1889,11 +1657,12 @@ func (q *Queue) TickContext(requestContexts ...context.Context) error {
 		if q.simulation {
 			return nil
 		}
-		return q.withoutQueueMutex(queueWriteJournaled, nil, true, func() error {
+		return q.withoutQueueMutex(func() error {
 			q.detectRemainingHealth()
 			return nil
 		})
-	}, nil); err != nil {
+
+	}); err != nil {
 		return err
 	}
 	q.publishEfficiencyDiagnostics(diagnostics)
@@ -1933,7 +1702,7 @@ func (q *Queue) completeContext(ctx context.Context, r Result, worker *workerPub
 		if err := q.updateRequest(ctx, func() error {
 			q.retainLaunchCapacityRefusal(r)
 			return nil
-		}, nil); err != nil {
+		}); err != nil {
 			return err
 		}
 	}
@@ -2054,8 +1823,7 @@ func (q *Queue) completeContext(ctx context.Context, r Result, worker *workerPub
 				return err
 			}
 		}
-		// Release evidence still settles custody. Every superseded result is
-		// rejected after committing that settlement, without publishing its payload.
+
 		if j := q.s.Jobs[r.ID]; j != nil && !r.ReleaseOnly &&
 			(j.Attempt != r.Attempt || j.Machine != r.Machine || j.Session != r.Session || !terminal(j.State) && j.State != "running" && j.State != "stopping") {
 			rejected = ErrStale
@@ -2065,13 +1833,13 @@ func (q *Queue) completeContext(ctx context.Context, r Result, worker *workerPub
 			rejected = ErrStale
 		}
 		return q.complete(r, verify, checkFailure, &timings, started)
-	}, nil, false, func() {
-		// Snapshot committed state on the existing writer turn. Cache cleanup
-		// takes a different mutex and runs after releasing q.mu.
+	}, false, func() {
+
 		if j := q.s.Jobs[r.ID]; j != nil && terminal(j.State) {
 			settledCheckpoint = j.Checkpoint
 		}
 	})
+
 	if err != nil {
 		return err
 	}
@@ -2505,7 +2273,8 @@ func (q *Queue) leave(ctx context.Context, id string, now bool) (waiting bool, e
 		}
 		waiting = q.leaveMachine(m, now)
 		return nil
-	}, nil)
+	})
+
 	return waiting, err
 }
 
@@ -2531,7 +2300,7 @@ func (q *Queue) snapshot(forStatus bool, contexts ...context.Context) (Snapshot,
 		return q.statusSnapshot(contexts...)
 	}
 	var out Snapshot
-	err := q.updateRequest(requestContext(contexts), func() error { q.maintain(); out = q.projectSnapshot(false); return nil }, nil)
+	err := q.updateRequest(requestContext(contexts), func() error { q.maintain(); out = q.projectSnapshot(false); return nil })
 	if err == nil {
 		out.QueueCapabilities = q.queueCapabilities()
 		out.Usage, err = q.usageSnapshot(out.Now.Add(-7*24*time.Hour), requestContext(contexts))
@@ -2783,7 +2552,7 @@ func (q *Queue) appendLogs(chunks []LogChunk, requestCtx context.Context) error 
 			batch.add("INSERT INTO logs(job,attempt,text) VALUES(?,?,?)", l.ID, l.Attempt, l.Text)
 		}
 	}
-	if err := q.writeQueue(&batch, nil, nil, queueWriteLocked); err != nil {
+	if err := q.writeQueue(&batch); err != nil {
 		return err
 	}
 	if j.canObserveStall() && j.Attempt == l.Attempt && j.Machine == l.Machine && j.Session == l.Session {
@@ -2969,7 +2738,7 @@ func (q *Queue) startedWithCustody(ctx context.Context, request workerStartedReq
 	var remaining *float64
 	var rejected error
 	err := q.updateRequest(ctx, func() error {
-		// A missing job refuses whatever planning decides.
+
 		live := q.s.Jobs[r.ID]
 		q.maintainGate(live != nil && q.gatePlanningMatters(live.Spec))
 		j, e := q.current(r)
@@ -2977,9 +2746,7 @@ func (q *Queue) startedWithCustody(ctx context.Context, request workerStartedReq
 			rejected = e
 			return nil
 		}
-		// An exact-current replay reconciles a lost durable Started reply. It
-		// must still pass every live fence, and markStarted never resets time or
-		// appends a second start. Acknowledgement is not a second execution.
+
 		if j.State != "running" || jobPaused(j) || j.ReleaseConfirmed || !dependencyReady(j) || cancelled(j) {
 			rejected = ErrStale
 			return nil
@@ -3023,7 +2790,8 @@ func (q *Queue) startedWithCustody(ctx context.Context, request workerStartedReq
 			remaining = &left
 		}
 		return nil
-	}, nil)
+	})
+
 	if err != nil {
 		return nil, err
 	}
