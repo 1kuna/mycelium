@@ -132,8 +132,7 @@ func TestProfileUploadsRelativePixiLock(t *testing.T) {
 	profile := filepath.Join(project, ".mycelium", "profiles", "sample.yaml")
 	// The fixture queue has no workers. It resolves and freezes the uploaded
 	// environment, then refuses only at target qualification (a queue-side
-	// lock read would refuse first with job_environment_invalid). Accepted
-	// submissions start a receipt observer, which this test must not spawn.
+	// lock read would refuse first with job_environment_invalid).
 	var out bytes.Buffer
 	if err := runProfile(context.Background(), profile, nil, nil, "", "", "", server.URL, "fixture", &out, io.Discard); err == nil || !strings.Contains(err.Error(), "no_qualified_target") {
 		t.Fatal(err, out.String())

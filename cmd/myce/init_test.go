@@ -180,8 +180,7 @@ func TestCommandOnlyEntrySubmitsWithoutTargets(t *testing.T) {
 		t.Fatal(err)
 	}
 	var out, diagnostics bytes.Buffer
-	// Missing notification configuration returns 74 after a durable submit.
-	if err := runPreparedProfile(t.Context(), root, p, data, nil, nil, "smallest", "", "", server.URL, "entry-fixture", &out, &diagnostics); exitCode(err) != 74 {
+	if err := runPreparedProfile(t.Context(), root, p, data, nil, nil, "smallest", "", "", server.URL, "entry-fixture", &out, &diagnostics); err != nil {
 		t.Fatalf("submit: %v %s %s", err, &out, &diagnostics)
 	}
 	var receipt profileReceipt

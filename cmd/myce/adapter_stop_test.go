@@ -121,7 +121,7 @@ entries:
 	}
 	var out, diagnostics bytes.Buffer
 	err = runPreparedProfile(ctx, root, p, selected, nil, nil, "stop-fixture", "", "", d.URL, "adapter-stop-fixture", &out, &diagnostics)
-	if exitCode(err) != 74 {
+	if err != nil {
 		t.Fatalf("submit: %v %s %s", err, &out, &diagnostics)
 	}
 	if err := json.Unmarshal(out.Bytes(), &receipt); err != nil {

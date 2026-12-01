@@ -61,7 +61,7 @@ func TestCompletionResultCollectionAfterVerifiedDownload(t *testing.T) {
 		t.Fatal(err)
 	}
 	if j.Completion == nil || j.Completion.CollectedAt != nil {
-		t.Fatal("read-only observer collected result")
+		t.Fatal("a read-only wait collected the result")
 	}
 	// A verified first artifact cannot suppress a wake if another artifact fails.
 	blocked := filepath.Join(root, "blocked")

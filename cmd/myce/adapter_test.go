@@ -326,7 +326,6 @@ func TestAdapterSharedInputUploadNamespaces(t *testing.T) {
 				}
 			}
 			online.Store(true)
-			// An absent notifier returns 74 after submission, without starting a watcher.
 			receipt := invoke(0)
 			if receipt.JobID == "" || receipt.Key != frozen.Key || len(receipt.Uploads) != 0 {
 				t.Fatalf("saved submission not recovered: %+v", receipt)
