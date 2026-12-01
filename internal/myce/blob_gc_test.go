@@ -142,10 +142,13 @@ func TestBlobGCConcurrentUploadAndReferences(t *testing.T) {
 	go func() { done <- c.UploadJobInput(context.Background(), source, *r.FilesRef) }()
 	submitVerificationWait(t, "concurrent upload durability", entered)
 	submitVerificationProgress(t, "GC during upload", q.reclaimPublishedFiles)
-	for _, recipe := range []EnvironmentRecipe{r, kept, orphan} {
+	for _, recipe := range []EnvironmentRecipe{r, kept} {
 		if err := q.files.verify(context.Background(), *recipe.FilesRef); err != nil {
 			t.Fatal("GC crossed publication fence", err)
 		}
+	}
+	if _, err := os.Stat(q.files.blob(*orphan.FilesRef)); !os.IsNotExist(err) {
+		t.Fatal("unrelated collection waited for publication", err)
 	}
 	unblock()
 	if err := submitVerificationWait(t, "upload", done); err != nil {

@@ -14,17 +14,19 @@ import (
 )
 
 type BlobRead struct {
-	Store      Store
-	Hash       string
-	Metadata   bool
-	Refresh    bool
-	Scoped     bool
-	Now        func() time.Time
-	Restore    func(string)
-	Expired    func(context.Context, string) bool
-	AcceptHead func(context.Context, Ref) error
-	CommitHead func(context.Context, Ref) error
-	Error      func(http.ResponseWriter, error)
+	Store       Store
+	Hash        string
+	Metadata    bool
+	Refresh     bool
+	Scoped      bool
+	Now         func() time.Time
+	Restore     func(string)
+	Expired     func(context.Context, string) bool
+	AcceptHead  func(context.Context, Ref) error
+	RefreshHead func(context.Context, Ref) error
+	Sync        func() error
+	CommitHead  func(context.Context, Ref) error
+	Error       func(http.ResponseWriter, error)
 }
 
 func (b BlobRead) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -72,16 +74,23 @@ func (b BlobRead) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			b.Error(w, err)
 			return
 		}
-		root, err := os.OpenRoot(b.Store.Dir)
-		if err != nil {
-			blobUnavailable(w, "store_refresh")
-			return
+		if b.RefreshHead != nil {
+			err = b.RefreshHead(r.Context(), ref)
+		} else {
+			err = b.refresh(ref)
 		}
-		err = errors.Join(touch(root, filepath.Join("blobs", b.Hash), b.Now()), syncDir(root, "blobs"), root.Close())
 		if err != nil {
 			blobUnavailable(w, "store_sync")
 			return
 		}
+	}
+	if b.Sync != nil {
+		if err := b.Sync(); err != nil {
+			blobUnavailable(w, "store_sync")
+			return
+		}
+	}
+	if b.Refresh {
 		if err := b.CommitHead(r.Context(), ref); err != nil {
 			b.Error(w, err)
 			return
@@ -92,6 +101,14 @@ func (b BlobRead) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "private, immutable")
 	}
 	http.ServeContent(w, r, b.Hash, time.Time{}, f)
+}
+
+func (b BlobRead) refresh(ref Ref) error {
+	root, err := os.OpenRoot(b.Store.Dir)
+	if err != nil {
+		return err
+	}
+	return errors.Join(touch(root, filepath.Join("blobs", ref.SHA256), b.Now()), syncDir(root, "blobs"), root.Close())
 }
 
 func blobUnavailable(w http.ResponseWriter, operation string) {

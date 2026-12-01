@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"mycelium/internal/filestore"
+	"mycelium/internal/jobfiles"
 
 	"github.com/tus/tusd/v2/pkg/filelocker"
 	tus "github.com/tus/tusd/v2/pkg/handler"
@@ -140,6 +141,7 @@ type FileStore struct {
 	claimReleaseObservations    sync.Map                          // Digest to *atomic.Bool, only during a release probe.
 	link                        func(string, string) error        // Fixtures may refuse hard links; nil is os.Link.
 	expired                     func(string, ...context.Context) bool
+	publication                 jobfiles.Custody
 	lifecycle                   *sync.RWMutex
 	clock                       Clock
 	recordUpload                func(hash, purpose string, created bool, contexts ...context.Context) error

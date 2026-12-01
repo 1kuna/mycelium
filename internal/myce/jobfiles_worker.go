@@ -57,6 +57,7 @@ func publishJobResults(ctx context.Context, w Worker, j Job, parent, root string
 	}
 	ctx = withFileStoreAttempt(ctx, j)
 	owner := jobfiles.Attempt{ID: j.ID, Attempt: j.Attempt, Machine: j.Machine, Session: j.Session}
+	preflightLimit := false
 	purpose, legacySpool := "", ""
 	if j.Spec.OutputDelivery == asyncNAS {
 		purpose = attemptOutputUploadPurpose
@@ -78,14 +79,35 @@ func publishJobResults(ctx context.Context, w Worker, j Job, parent, root string
 		Prepare: func(ctx context.Context, files, pending jobfiles.Manifest) error {
 			manifest := queueFileManifest(files)
 			if j.Spec.OutputDelivery == asyncNAS {
+				*step = "output_reservation"
 				result := Result{Execution: Execution{ID: j.ID, Attempt: j.Attempt}, Machine: j.Machine, Session: j.Session, Success: true, OutputRefs: manifest}
 				if err := w.Client.Call(ctx, http.MethodPost, "/api/files/result", result, nil); err != nil {
 					return err
 				}
 			}
 			if len(pending) > 0 && (j.Spec.OutputDelivery == asyncNAS || outputPatterns(j.Spec.Outputs)) {
-				return w.Client.PreflightFileStore(ctx, queueFileManifest(pending))
+				*step = "output_preflight"
+				err := w.Client.PreflightFileStore(ctx, queueFileManifest(pending))
+				// The pending set is deduplicated by digest. A refusal can end
+				// an ordinary attempt only before any digest has been accepted.
+				if j.Spec.OutputDelivery != asyncNAS && fileStoreLimitRefusal(err) {
+					preflightLimit = true
+					digests := make(map[jobfiles.Ref]bool, len(pending))
+					for _, ref := range pending {
+						digests[ref] = true
+					}
+					for _, ref := range files {
+						if !digests[ref] {
+							preflightLimit = false
+							break
+						}
+					}
+				}
+				if err != nil {
+					return err
+				}
 			}
+			*step = "output_upload"
 			return nil
 		},
 		Upload: func(ctx context.Context, ref jobfiles.Ref, file *os.File) error {
@@ -99,6 +121,9 @@ func publishJobResults(ctx context.Context, w Worker, j Job, parent, root string
 		},
 	}
 	files, err := transfer.Publish(ctx)
+	if preflightLimit {
+		return nil, true, outputLimitError{err}
+	}
 	var manifest *jobfiles.ResultManifestError
 	if errors.As(err, &manifest) {
 		*step = manifest.Step

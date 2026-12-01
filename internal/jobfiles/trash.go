@@ -68,7 +68,7 @@ func (c LocalCollection) retire(ctx context.Context, entry TrashEntry) (uint64, 
 		if err != nil {
 			return 0, err
 		}
-		if !info.Mode().IsRegular() || info.Size() != entry.Ref.SizeBytes {
+		if info.Size() != entry.Ref.SizeBytes {
 			return 0, filestore.ErrIntegrity
 		}
 		ok, err := check(ctx, info)
@@ -91,7 +91,7 @@ func (c LocalCollection) retire(ctx context.Context, entry TrashEntry) (uint64, 
 	if err != nil {
 		return 0, err
 	}
-	if !info.Mode().IsRegular() || info.Size() != entry.Ref.SizeBytes {
+	if info.Size() != entry.Ref.SizeBytes {
 		return 0, filestore.ErrIntegrity
 	}
 	ok, err := check(ctx, info)
@@ -114,6 +114,9 @@ func (c LocalCollection) retire(ctx context.Context, entry TrashEntry) (uint64, 
 	}
 	if c.Retired != nil {
 		c.Retired(entry.Ref)
+	}
+	if !info.Mode().IsRegular() {
+		return 0, nil
 	}
 	return uint64(info.Size()), nil
 }

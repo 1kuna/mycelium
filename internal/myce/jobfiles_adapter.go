@@ -52,6 +52,14 @@ func serveJobFileBlob(w http.ResponseWriter, r *http.Request, q *Queue, store jo
 
 func serveStoredJobFileBlob(w http.ResponseWriter, r *http.Request, previous *FileStore, store jobfiles.Store, hash string, meta bool) {
 	refresh := r.Method == http.MethodHead && requestScope(r.Context()) == nil
+	if refresh {
+		release, err := previous.publication.Protect(r.Context(), hash)
+		if err != nil {
+			respond(w, nil, err)
+			return
+		}
+		defer release()
+	}
 	var err error
 	if refresh && (r.Header.Get("X-Myce-Input-Claim") != "" || r.Header.Get("X-Myce-File-Attempt") != "") {
 		r, err = fileStoreSubmissionRequest(r)
@@ -85,6 +93,10 @@ func serveStoredJobFileBlob(w http.ResponseWriter, r *http.Request, previous *Fi
 			}
 			return nil
 		},
+		RefreshHead: func(ctx context.Context, ref jobfiles.Ref) error {
+			return previous.refreshBlob(previous.blob(FileRef(ref)), ctx)
+		},
+		Sync: func() error { return previous.syncDir(filepath.Join(previous.root, "blobs")) },
 		CommitHead: func(ctx context.Context, ref jobfiles.Ref) error {
 			if r.Header.Get("X-Myce-Upload-Purpose") == fileImportUploadPurpose {
 				return previous.recordUpload(ref.SHA256, fileImportUploadPurpose, false, ctx)
@@ -259,7 +271,7 @@ func publishJobFileMirror(j Job, previous *FileStore, store jobfiles.Store, dest
 func jobFileUploads(q *Queue, store jobfiles.Store) jobfiles.Uploads {
 	previous := q.files
 	return jobfiles.Uploads{
-		Store: store, Locks: previous.uploadLocker, Now: q.clock.Now,
+		Store: store, Locks: previous.uploadLocker, Now: q.clock.Now, Protect: previous.publication.Protect,
 		Authorize: func(ctx context.Context, ref jobfiles.Ref, allocate bool) (context.Context, error) {
 			if err := previous.checkAttempt(ctx); err != nil {
 				return ctx, err

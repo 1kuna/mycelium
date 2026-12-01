@@ -31,6 +31,7 @@ type Uploads struct {
 	Locks tus.Locker
 	Now   func() time.Time
 
+	Protect       func(context.Context, string) (func(), error)
 	Authorize     func(context.Context, Ref, bool) (context.Context, error)
 	Admit         func(context.Context, Ref) (finish func(created bool), err error)
 	Record        func(context.Context, Ref, string, bool) error
@@ -82,6 +83,14 @@ func (u Uploads) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	if u.ReadProgress != nil {
 		ctx = context.WithValue(ctx, verificationReadKey{}, u.ReadProgress)
+	}
+	if u.Protect != nil {
+		release, err := u.Protect(ctx, id)
+		if err != nil {
+			u.Error(w, err)
+			return
+		}
+		defer release()
 	}
 	if r.Method != http.MethodHead {
 		lock, err := u.Locks.NewLock(id)

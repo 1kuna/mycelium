@@ -571,14 +571,17 @@ func (q *Queue) reclaimInterruptedUploads(requestCtx context.Context, discoverLe
 		if (FileRef{SHA256: hash}).validate() != nil {
 			continue
 		}
-		// Each upload commits its own transaction; under control pressure a pass
-		// still settles one before yielding, so a busy queue cannot stall it.
 		if requestCtx.Err() != nil || attempted && q.fileReclaimUnderPressure() {
 			break
 		}
+		release := store.publication.TryRetire(hash)
+		if release == nil {
+			continue
+		}
 		attempted = true
 		if !q.fileLifecycle.TryLock() {
-			return nil
+			release()
+			break
 		}
 		requestUnlock2 := requestReadLock(requestCtx, &q.mu)
 		if revision != q.fileReferenceRevision {
@@ -599,6 +602,7 @@ func (q *Queue) reclaimInterruptedUploads(requestCtx context.Context, discoverLe
 				log.Printf("file retention deferred upload=%s error=%q; retrying next tick", hash, err)
 			}
 		}
+		release()
 	}
 	return nil
 }
@@ -652,7 +656,7 @@ func (q *Queue) reclaimInterruptedUpload(ctx context.Context, store *FileStore, 
 		if err != nil {
 			return err
 		}
-		if !st.Mode().IsRegular() || !age.interruptedUploadIdle(st.ModTime(), claims) {
+		if !st.Mode().IsRegular() || published.IsZero() && !age.interruptedUploadIdle(st.ModTime(), claims) {
 			return nil
 		}
 	}
