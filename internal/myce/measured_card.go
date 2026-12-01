@@ -24,8 +24,8 @@ func hasMeasuredXPU(m *Machine) bool {
 		cardStopKeep("xpu") > 0 && slices.Contains(m.Capabilities, measuredXPUCardCapability)
 }
 
-func measuredCardOffer(p MemoryPools) bool {
-	return p.MeasuredRAM && p.Card != nil
+func measuredCardOffer(p MemoryPools, platform string) bool {
+	return platform == "xpu" && p.MeasuredRAM && p.Card != nil
 }
 
 func (w Worker) boundCards() []MachineDevice {

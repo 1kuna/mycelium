@@ -226,7 +226,7 @@ func batchOnTarget(j *Job, m *Machine) bool {
 // Grouped work shares only with per-card measurements. Explicit exclusive
 // device custody remains an attempt contract (#2197).
 
-func sharesDevice(j *Job) bool {
+func sharesDevice(j *Job, platform string) bool {
 	n := j.Spec.Needs
 	if n.cpuOnly() || n.Model != "" || j.Spec.ExclusiveDevice {
 		return false
@@ -236,7 +236,7 @@ func sharesDevice(j *Job) bool {
 	}
 	p := memoryPools(j)
 	return !p.RAM.Alone && (p.Card == nil || !p.Card.Alone) &&
-		(len(j.AllocatedDevices) <= 1 || measuredCardOffer(p))
+		(len(j.AllocatedDevices) <= 1 || measuredCardOffer(p, platform))
 }
 
 // XPU teardown can reset shared engines (#652). CUDA co-tenants can grow past
@@ -252,7 +252,7 @@ func isolatesDeviceTiers(m *Machine) bool {
 // higher tier's attempt. Tier-isolated newcomers require equal tiers. Recovery
 // re-adopts custody it already held.
 func (q *Queue) deviceCoTenants(m *Machine, demand *Job, joining bool) (int, bool) {
-	if m.Devices == nil || m.GPU == "cpu" || len(m.groupMembers) > 0 && !measuredXPUGroup(m) || !sharesDevice(demand) {
+	if m.Devices == nil || m.GPU == "cpu" || len(m.groupMembers) > 0 && !measuredXPUGroup(m) || !sharesDevice(demand, m.GPU) {
 		return 0, false
 	}
 	n := 0
@@ -261,7 +261,7 @@ func (q *Queue) deviceCoTenants(m *Machine, demand *Job, joining bool) (int, boo
 			continue
 		}
 		tier := q.comparePriority(j.Spec, demand.Spec)
-		if !sharesDevice(j) || joining && (tier < 0 || isolatesDeviceTiers(m) && tier != 0) {
+		if !sharesDevice(j, m.GPU) || joining && (tier < 0 || isolatesDeviceTiers(m) && tier != 0) {
 			return 0, false
 		}
 		n++
@@ -281,10 +281,10 @@ func (q *Queue) deviceCoTenants(m *Machine, demand *Job, joining bool) (int, boo
 				}
 			}
 		}
-		if j == nil || !sharesDevice(j) {
+		if j == nil || !sharesDevice(j, m.GPU) {
 			return 0, false
 		}
-		if (r.Device == "" || len(r.Devices) > 1) && (len(r.Devices) == 0 || !measuredCardOffer(memoryPools(j))) {
+		if (r.Device == "" || len(r.Devices) > 1) && (len(r.Devices) == 0 || !measuredCardOffer(memoryPools(j), m.GPU)) {
 			return 0, false
 		}
 	}
