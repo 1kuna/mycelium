@@ -460,6 +460,8 @@ func (q *Queue) portabilityWithRecipes(req PortabilityRequest, sets map[string]m
 						h.Admission = "unknown: project policy not selected"
 					case wait.Kind == "":
 						h.Admission = "can admit now"
+					case wait.Code == string(predicateSharedHostPressure):
+						h.Admission = "temporarily unavailable: " + strings.TrimPrefix(wait.Detail, "shared host temporarily unavailable: ")
 					case wait.Kind == planner.Preparing && e == nil && q.preparationAvailable(target, false):
 						h.Admission = "can admit after environment preparation"
 					default:
