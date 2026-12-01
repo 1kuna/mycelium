@@ -33,15 +33,9 @@ func (a CLI) result(ctx context.Context, args []string) error {
 }
 
 func RetryResult(ctx context.Context, c myce.Client, id, out string, attempt int, recovered string, errOut io.Writer) error {
-	return c.RetryTransient(ctx, func(attemptCtx context.Context, one myce.Client) error {
-		return FetchResult(attemptCtx, one, id, out, attempt, recovered, errOut)
+	return c.FetchJobResultWithRetry(ctx, id, out, attempt, recovered, func(id, state string) {
+		fmt.Fprintf(errOut, "recovered result %s; original job state: %s\n", id, state)
 	}, func(cause error, delay time.Duration) {
 		fmt.Fprintf(errOut, "result: retrying accepted retrieval %s; next attempt in %s\n", myce.ClientErrorCause(cause), delay)
-	})
-}
-
-func FetchResult(ctx context.Context, c myce.Client, id, out string, attempt int, recovered string, errOut io.Writer) error {
-	return c.FetchJobResult(ctx, id, out, attempt, recovered, func(id, state string) {
-		fmt.Fprintf(errOut, "recovered result %s; original job state: %s\n", id, state)
 	})
 }

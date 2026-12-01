@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 )
 
 // ResultError gives shell consumers a stable failure code while preserving the cause.
@@ -29,6 +30,13 @@ func (e *ResultError) Unwrap() error { return e.Err }
 // NewResultError keeps authority material out of terminal diagnostics.
 func NewResultError(code string, err error, token string) *ResultError {
 	return &ResultError{Code: code, Err: err, token: token}
+}
+
+// FetchJobResultWithRetry retries transient failures during verified retrieval.
+func (c Client) FetchJobResultWithRetry(ctx context.Context, id, out string, attempt int, recovered string, notice func(id, state string), retry func(error, time.Duration)) error {
+	return c.RetryTransient(ctx, func(ctx context.Context, one Client) error {
+		return one.FetchJobResult(ctx, id, out, attempt, recovered, notice)
+	}, retry)
 }
 
 // FetchJobResult verifies and retrieves the selected result set, then collects completion.
