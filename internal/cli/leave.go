@@ -6,13 +6,8 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"net/http"
-	"net/url"
 	"os"
-	"slices"
 	"strings"
-
-	"mycelium/internal/myce"
 )
 
 func (a CLI) leave(ctx context.Context, args []string) error {
@@ -40,26 +35,9 @@ func (a CLI) leave(ctx context.Context, args []string) error {
 	if !explicitName && c.Worker != "" {
 		*name = c.Worker
 	}
-	path := "/api/workers/" + url.PathEscape(*name) + "/leave"
-	var reply struct {
-		Waiting *bool `json:"waiting_for_non_resumable"`
-	}
-	if err := c.Call(ctx, http.MethodPost, path, map[string]bool{"now": *now}, &reply); err != nil || *now {
+	waiting, err := c.RequestWorkerLeave(ctx, *name, *now)
+	if err != nil || !waiting {
 		return err
-	}
-	if reply.Waiting == nil {
-		// The supported previous release only replies with its acknowledgement.
-		var snapshot myce.Snapshot
-		if err := c.Call(ctx, http.MethodGet, "/api/status?view=snapshot", nil, &snapshot); err != nil {
-			return fmt.Errorf("worker is leaving but its running jobs could not be checked: %w", err)
-		}
-		waiting := slices.ContainsFunc(snapshot.Jobs, func(j *myce.Job) bool {
-			return j.Machine == *name && j.State == "running" && !j.Spec.Resumable
-		})
-		reply.Waiting = &waiting
-	}
-	if !*reply.Waiting {
-		return nil
 	}
 	if _, err := fmt.Fprint(a.Out, "A non-resumable job is running. Wait for it to finish, or stop and restart it? [wait/stop]: "); err != nil {
 		return err
@@ -72,7 +50,8 @@ func (a CLI) leave(ctx context.Context, args []string) error {
 	case "wait", "":
 		return nil
 	case "stop":
-		return c.Call(ctx, http.MethodPost, path, map[string]bool{"now": true}, nil)
+		_, err := c.RequestWorkerLeave(ctx, *name, true)
+		return err
 	default:
 		return errors.New("expected wait or stop. Worker remains leaving and waiting")
 	}

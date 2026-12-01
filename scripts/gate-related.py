@@ -301,6 +301,9 @@ def select(base):
             packages.setdefault(pathlib.Path('internal/myce'), set()).add('TestJobSourceExtractionAndInputCustody')
             packages.setdefault(cli_directory, set()).add('TestScenarioWorker')
             continue
+        if name == 'internal/myce/client_controls.go':
+            packages.setdefault(cli_directory, set()).add('TestScenarioWorker')
+            continue
         client_tests = {
             'host_telemetry_capture.go': ('TestHostTelemetryCaptureLocalProbe', 'TestHostTelemetryCaptureAlignmentAndMissing'),
             'client_submit_files.go': ('TestStageLocalInputsRejectsEscapingSymlink',),
