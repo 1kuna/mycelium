@@ -233,7 +233,7 @@ func jobFileManifest(files FileManifest) jobfiles.Manifest {
 	return out
 }
 
-func publishJobFileMirror(j Job, previous *FileStore, store jobfiles.Store, dest string, progress func()) error {
+func publishJobFileMirror(j Job, dest string, open func(context.Context, jobfiles.Ref) (*os.File, error), progress func()) error {
 	if j.Delivery != nil && deliveryDigest(j) != j.Delivery.ManifestSHA256 {
 		return ErrStale
 	}
@@ -286,16 +286,14 @@ func publishJobFileMirror(j Job, previous *FileStore, store jobfiles.Store, dest
 		mirror := jobfiles.Mirror{
 			Path: filepath.Join(base, attempt), Stage: filepath.Join(base, ".delivery-"+attempt),
 			ReceiptName: receiptName, Receipt: receipt, Files: jobFileManifest(files), Resume: resume,
-			Open: func(ctx context.Context, ref jobfiles.Ref) (*os.File, error) {
-				if previous != nil {
-					previous.restoreMissing(ref.SHA256)
-				}
-				return store.Open(ctx, ref)
-			},
-			SyncDir:  syncDeliveryDirectory,
-			Progress: progress,
+			Open: open, SyncDir: syncDeliveryDirectory, Progress: progress,
 		}
 		if err := mirror.Publish(context.Background(), root); err != nil {
+			var failed *jobfiles.ResultTransferError
+			if j.Delivery == nil && errors.As(err, &failed) {
+				name, _ := outputDeclarationFor(j.Spec.Outputs, failed.Name)
+				return finalizationErrorFor("output_publication", name, err)
+			}
 			return err
 		}
 	}
@@ -400,7 +398,11 @@ func publishOutputDelivery(j Job, previous *FileStore, root string, progress fun
 	if previous == nil {
 		return ErrStale
 	}
-	return publishJobFileMirror(j, previous, jobfiles.Store{Dir: previous.root}, root, progress)
+	store := jobfiles.Store{Dir: previous.root}
+	return publishJobFileMirror(j, root, func(ctx context.Context, ref jobfiles.Ref) (*os.File, error) {
+		previous.restoreMissing(ref.SHA256)
+		return store.Open(ctx, ref)
+	}, progress)
 }
 
 func respondJobFileUpload(w http.ResponseWriter, err error) {

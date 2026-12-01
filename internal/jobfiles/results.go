@@ -51,6 +51,15 @@ type ResultManifestError struct {
 func (e *ResultManifestError) Error() string { return e.Cause.Error() }
 func (e *ResultManifestError) Unwrap() error { return e.Cause }
 
+// ResultTransferError identifies the declared file whose delivery needs retry.
+type ResultTransferError struct {
+	Name  string
+	Cause error
+}
+
+func (e *ResultTransferError) Error() string { return e.Cause.Error() }
+func (e *ResultTransferError) Unwrap() error { return e.Cause }
+
 func CoversOutput(declaration, name string) bool {
 	if base, folder := strings.CutSuffix(declaration, "/"); folder {
 		return strings.HasPrefix(name, base+"/")
@@ -239,7 +248,7 @@ func (r ResultTransfer) Publish(ctx context.Context) (Manifest, error) {
 	if !record.Frozen && (r.FreezeBeforeUpload || fromLegacy) {
 		for name, ref := range remaining {
 			if err := r.freeze(ctx, local, false, sourceDir, name, ref); err != nil {
-				return nil, err
+				return nil, &ResultTransferError{Name: name, Cause: err}
 			}
 		}
 		if !fromLegacy {
@@ -273,6 +282,7 @@ func (r ResultTransfer) sendRemaining(ctx context.Context, root *os.Root, journa
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	type completed struct {
+		name    string
 		ref     Ref
 		service time.Duration
 		err     error
@@ -291,7 +301,7 @@ func (r ResultTransfer) sendRemaining(ctx context.Context, root *os.Root, journa
 			go func() {
 				start := r.Now()
 				err := r.sendOutput(ctx, local, sourceDir, name, record, ref)
-				done <- completed{ref, r.Now().Sub(start), err}
+				done <- completed{name, ref, r.Now().Sub(start), err}
 			}()
 		}
 		if active == 0 {
@@ -311,7 +321,7 @@ func (r ResultTransfer) sendRemaining(ctx context.Context, root *os.Root, journa
 			window.observe(r.Now(), accepted.service)
 		}
 		if err != nil && first == nil {
-			first = err
+			first = &ResultTransferError{Name: accepted.name, Cause: err}
 			cancel()
 		}
 	}

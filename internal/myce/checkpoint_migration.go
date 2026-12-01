@@ -223,24 +223,6 @@ func (w Worker) prepareMigratedCheckpoint(ctx context.Context, old, local Job, s
 	return syncWorkerDir(local.Checkpoint)
 }
 
-func walkLegacyCheckpoint(root string, jobRoot bool, visit func(string, os.DirEntry) error) error {
-	return filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if entry.IsDir() && filepath.Dir(path) == root && (entry.Name() == "output" || jobRoot && strings.HasPrefix(entry.Name(), "attempt-")) {
-			return filepath.SkipDir
-		}
-		if strings.HasSuffix(entry.Name(), ".tmp") {
-			if entry.IsDir() {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		return visit(path, entry)
-	})
-}
-
 func (w Worker) publishCompatibleCheckpoint(ctx context.Context, j Job) (int64, error) {
 	root, view := attemptCheckpoint(j), checkpointAppDirectory(j)
 	marker, err := readTimedFileGeneration(root)

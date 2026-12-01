@@ -33,7 +33,7 @@ func TestScenarioJobFilesWorkerResult(t *testing.T) {
 		t.Fatal(err)
 	}
 	q.deliveryPublish = func(j Job, previous *FileStore, dest string, progress func()) error {
-		return publishJobFileMirror(j, previous, store, dest, progress)
+		return publishOutputDelivery(j, previous, dest, progress)
 	}
 	client := deliveryClient(t, q)
 	transfer := jobFilesTransfer(client)
@@ -120,9 +120,9 @@ func TestScenarioJobFilesLegacyMarker(t *testing.T) {
 				if err := os.WriteFile(filepath.Join(root, generationMarker), data, 0600); err != nil {
 					t.Fatal(err)
 				}
-				_, previous, err = captureLocalFirst(root, t.TempDir())
+				_, previous, err = captureLegacyCheckpoint(t.Context(), root, t.TempDir(), layout)
 			} else {
-				_, previous, err = captureCheckpointContext(t.Context(), root, t.TempDir())
+				_, previous, err = captureLegacyCheckpoint(t.Context(), root, t.TempDir(), layout)
 			}
 			if err != nil {
 				t.Fatal(err)

@@ -248,6 +248,42 @@ func installLegacyFiles(ctx context.Context, src, dst *os.Root, dir, prefix stri
 		return err
 	}
 	defer dst.RemoveAll(stage)
+	if err := copyLegacyFiles(ctx, src, dst, stage, files); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return dst.Rename(stage, prefix)
+}
+
+// CaptureLegacy copies exactly the named generation and confirms that its
+// old-format manifest still describes the source before offering the copy.
+func CaptureLegacy(ctx context.Context, source, stage, layout string, save Generation) error {
+	src, err := os.OpenRoot(source)
+	if err != nil {
+		return err
+	}
+	defer src.Close()
+	dst, err := os.OpenRoot(stage)
+	if err != nil {
+		return err
+	}
+	defer dst.Close()
+	if err := copyLegacyFiles(ctx, src, dst, ".", save.Files); err != nil {
+		return err
+	}
+	latest, err := ReadLegacy(ctx, source, layout, false)
+	if err != nil {
+		return err
+	}
+	if !equalGeneration(save, latest) {
+		return errors.New("checkpoint changed during capture; retry")
+	}
+	return nil
+}
+
+func copyLegacyFiles(ctx context.Context, src, dst *os.Root, stage string, files Manifest) error {
 	staged := Manifest{}
 	for _, name := range slices.Sorted(maps.Keys(files)) {
 		ref := files[name]
@@ -265,11 +301,5 @@ func installLegacyFiles(ctx context.Context, src, dst *os.Root, dir, prefix stri
 		}
 		staged[target] = ref
 	}
-	if err := syncGenerationDirectories(ctx, dst, staged); err != nil {
-		return err
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	return dst.Rename(stage, prefix)
+	return syncGenerationDirectories(ctx, dst, staged)
 }

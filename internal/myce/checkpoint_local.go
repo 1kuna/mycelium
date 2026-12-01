@@ -1,7 +1,6 @@
 package myce
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,6 +10,8 @@ import (
 	"reflect"
 	"strconv"
 	"syscall"
+
+	"mycelium/internal/jobfiles"
 )
 
 const localFirstProtocol = "checkpoint-local-first-v1"
@@ -60,122 +61,6 @@ func decodeGeneration(data []byte) (checkpointGeneration, error) {
 	return g, nil
 }
 
-func verifyLocalFirstStore(store *FileStore, save FileCheckpoint) error {
-	ref, ok := save.Files[generationMarker]
-	if !ok || ref.SizeBytes > 1<<20 {
-		return checkpointRefusal("checkpoint_generation_invalid", "generation manifest missing")
-	}
-	store.restoreMissing(ref.SHA256)
-	data, err := os.ReadFile(store.blob(ref))
-	if err != nil {
-		return err
-	}
-	g, err := decodeGeneration(data)
-	if err != nil {
-		return err
-	}
-	expected := g.Checkpoint.Files
-	expected[generationMarker] = ref
-	if save.Generation != g.Checkpoint.Generation || !reflect.DeepEqual(save.Files, expected) {
-		return checkpointRefusal("checkpoint_generation_invalid", "generation does not match immutable manifest")
-	}
-	// Check the payload's own sequence, not only the manifest's claim.
-	for name, ref := range g.Checkpoint.Files {
-		if name == generationMarker {
-			continue
-		}
-		store.restoreMissing(ref.SHA256)
-		data, err = os.ReadFile(store.blob(ref))
-		if err != nil {
-			return err
-		}
-		var payload struct {
-			Meta struct {
-				Generation int64 `json:"generation"`
-			} `json:"myce_checkpoint"`
-			Value json.RawMessage `json:"value"`
-		}
-		if json.Unmarshal(data, &payload) != nil || payload.Meta.Generation != save.Generation || payload.Value == nil {
-			return checkpointRefusal("checkpoint_generation_invalid", "payload generation mismatch")
-		}
-	}
-	return nil
-}
-
-func captureLocalFirst(root, parent string, observers ...*storageObserver) (stage string, save FileCheckpoint, err error) {
-	marker := filepath.Join(root, generationMarker)
-	st, err := os.Lstat(marker)
-	if os.IsNotExist(err) {
-		entries, e := os.ReadDir(root)
-		if e != nil && !os.IsNotExist(e) {
-			return "", save, e
-		}
-		for _, entry := range entries {
-			if filepath.Ext(entry.Name()) == ".json" {
-				return "", save, checkpointRefusal("checkpoint_protocol_unsupported", "save must publish generation.json; legacy directory saves are not captured")
-			}
-		}
-		return "", FileCheckpoint{Generation: -1}, nil
-	}
-	if err != nil {
-		return "", save, err
-	}
-	if !st.Mode().IsRegular() || st.Size() > 1<<20 {
-		return "", save, checkpointRefusal("checkpoint_generation_invalid", "invalid generation marker")
-	}
-	data, err := readLocalGeneration(root, generationMarker, 1<<20)
-	if err != nil {
-		return "", save, err
-	}
-	g, err := decodeGeneration(data)
-	if err != nil {
-		return "", save, err
-	}
-	stage, err = os.MkdirTemp(parent, ".file-checkpoint-")
-	if err != nil {
-		return "", save, err
-	}
-	defer func() {
-		for _, o := range observers {
-			o.sample()
-		}
-		if err != nil {
-			_ = RemoveOwnedTree(stage)
-		}
-	}()
-	save = g.Checkpoint
-	// Only named, immutable bytes are read; unrelated partial or mutable files
-	// can never enter the transport. Recheck marker and payload identities.
-	for name, ref := range save.Files {
-		payload, e := readLocalGeneration(root, name, ref.SizeBytes)
-		if e != nil {
-			err = e
-			return stage, save, err
-		}
-		if err = writeGenerationCopy(filepath.Join(stage, name), payload); err != nil {
-			return stage, save, err
-		}
-		if err = verifyFile(context.Background(), filepath.Join(stage, name), ref); err != nil {
-			return stage, save, err
-		}
-	}
-	if err = writeGenerationCopy(filepath.Join(stage, generationMarker), data); err != nil {
-		return stage, save, err
-	}
-	if err = syncModelDirectory(stage); err != nil {
-		return stage, save, err
-	}
-	ref, err := IdentifyFile(filepath.Join(stage, generationMarker))
-	if err != nil {
-		return stage, save, err
-	}
-	if err = verifyFile(context.Background(), marker, ref); err != nil {
-		return stage, save, err
-	}
-	save.Files[generationMarker] = ref
-	return stage, save, nil
-}
-
 func writeLocalFirstAck(j Job, save FileCheckpoint) error {
 	return writeCheckpointAck(attemptCheckpoint(j), j.Spec.checkpointProtocol(), save)
 }
@@ -187,21 +72,7 @@ type checkpointAcknowledgement struct {
 }
 
 func writeCheckpointAck(root, protocol string, save FileCheckpoint) error {
-	data, _ := json.Marshal(checkpointAcknowledgement{protocol, save.Generation, save.Files[generationMarker]})
-	f, err := os.CreateTemp(root, ".accepted-*.tmp")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(f.Name())
-	_, err = f.Write(data)
-	err = errors.Join(err, f.Sync(), f.Close())
-	if err != nil {
-		return err
-	}
-	if err = os.Rename(f.Name(), filepath.Join(root, checkpointAck)); err != nil {
-		return err
-	}
-	return syncWorkerDir(root)
+	return jobfiles.WriteGenerationAck(root, protocol, jobFileGeneration(save))
 }
 
 // CheckpointMirror retains accepted-generation custody independently of compute
@@ -357,12 +228,4 @@ func readGenerationRecord(r *os.Root, name string, limit int64) ([]byte, error) 
 		return nil, checkpointRefusal("checkpoint_generation_invalid", "generation grew during capture")
 	}
 	return data, nil
-}
-func writeGenerationCopy(path string, data []byte) error {
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
-	if err != nil {
-		return err
-	}
-	_, err = f.Write(data)
-	return errors.Join(err, f.Sync(), f.Close())
 }

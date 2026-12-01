@@ -92,7 +92,7 @@ func (m Mirror) Publish(ctx context.Context, root *os.Root) error {
 		}
 		source, err := m.Open(ctx, ref)
 		if err != nil {
-			return err
+			return &ResultTransferError{Name: name, Cause: err}
 		}
 		offset := ""
 		if m.Resume {
@@ -101,7 +101,7 @@ func (m Mirror) Publish(ctx context.Context, root *os.Root) error {
 			offset = filepath.Join(offsets, hex.EncodeToString(sum[:]))
 		}
 		if err := errors.Join(m.copy(ctx, root, source, dest, offset, ref), source.Close()); err != nil {
-			return err
+			return &ResultTransferError{Name: name, Cause: err}
 		}
 	}
 	if m.ReceiptName != "" {

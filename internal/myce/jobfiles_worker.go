@@ -135,6 +135,10 @@ func publishJobResults(ctx context.Context, w Worker, j Job, parent, root string
 		*outputName, _ = outputDeclarationFor(j.Spec.Outputs, manifest.Name)
 		return nil, ctx.Err() == nil, err
 	}
+	var upload *jobfiles.ResultTransferError
+	if errors.As(err, &upload) {
+		*outputName, _ = outputDeclarationFor(j.Spec.Outputs, upload.Name)
+	}
 	return queueFileManifest(files), false, err
 }
 
@@ -197,7 +201,7 @@ func (w Worker) publishJobFileExtension(ctx context.Context, j Job, stateDir str
 		},
 		Prepare: func(_ context.Context, files, pending jobfiles.Manifest) error {
 			j.OutputRefs = queueFileManifest(files)
-			return publishJobFileMirror(j, nil, store, w.JobFileRoot, func() {})
+			return publishJobFileMirror(j, w.JobFileRoot, store.Open, nil)
 		},
 		Upload: func(context.Context, jobfiles.Ref, *os.File) error { return nil },
 	}
