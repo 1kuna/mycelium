@@ -19,15 +19,14 @@ var devBinary struct {
 }
 
 // All dev journeys use the same race-instrumented CLI. Its executable belongs
-// to the suite so observer teardown can prove custody before removing HOME.
+// to the suite.
 func devTestBinary(t *testing.T) string {
 	t.Helper()
 	devBinary.Do(func() {
 		devBinary.path = filepath.Join(os.Getenv("MYCE_TEST_ROOT"), "myce-dev-test")
 		if binary := os.Getenv("GATE_TEST_CLI_BINARY"); binary != "" {
 			// Reuse the compiled bytes, with the same path and independent inode
-			// as an ordinary go test. A gate-owned image outside this suite is
-			// deliberately excluded by stopCLIObserverFixtures.
+			// as an ordinary go test.
 			devBinary.err = copyTestBinary(binary, devBinary.path)
 			if devBinary.err == nil {
 				devBinary.err = os.Chmod(devBinary.path, 0700)

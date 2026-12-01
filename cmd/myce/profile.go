@@ -22,37 +22,22 @@ import (
 )
 
 type profileReceipt struct {
-	PendingNotification     *profileNotification `json:"pending_notification,omitempty"`
-	PlacementDeliveryStatus string               `json:"placement_delivery_status,omitempty"`
-	PathDiagnostic          *myce.PathDiagnostic `json:"path_diagnostic,omitempty"`
-	ImportFailure           *profileInputFailure `json:"input_import_failure,omitempty"`
-	SubmitUnconfirmed       string               `json:"submission_unconfirmed,omitempty"`
-	SubmissionReused        bool                 `json:"submission_reused"`
-	Nonce                   string               `json:"nonce"`
-	ArmNonce                string               `json:"arm_nonce,omitempty"`
-	Key                     string               `json:"key"`
-	Project                 string               `json:"project"`
-	Intent                  string               `json:"intent"`
-	JobID                   string               `json:"job_id,omitempty"`
-	Status                  string               `json:"status"`
-	Observation             string               `json:"observation"`
-	Delivery                string               `json:"delivery"`
-	ObservationError        string               `json:"observation_error,omitempty"`
-	DeliveryStatus          string               `json:"delivery_status,omitempty"`
-	DeliveryID              string               `json:"delivery_id,omitempty"`
-	FilesExpired            bool                 `json:"files_expired,omitempty"`
-	RefusalCode             string               `json:"refusal_code,omitempty"`
-	RefusalReason           string               `json:"refusal_reason,omitempty"`
-	ResultReference         myce.FileManifest    `json:"result_reference,omitempty"`
-	Spec                    myce.Spec            `json:"spec"`
-	Uploads                 map[string]string    `json:"uploads"`
-}
-
-type profileObserver struct {
-	Queue   string `json:"queue,omitempty"`
-	Config  string `json:"config,omitempty"`
-	Joining string `json:"joining,omitempty"`
-	Notify  string `json:"notify,omitempty"`
+	PathDiagnostic    *myce.PathDiagnostic `json:"path_diagnostic,omitempty"`
+	ImportFailure     *profileInputFailure `json:"input_import_failure,omitempty"`
+	SubmitUnconfirmed string               `json:"submission_unconfirmed,omitempty"`
+	SubmissionReused  bool                 `json:"submission_reused"`
+	Nonce             string               `json:"nonce"`
+	Key               string               `json:"key"`
+	Project           string               `json:"project"`
+	Intent            string               `json:"intent"`
+	JobID             string               `json:"job_id,omitempty"`
+	Status            string               `json:"status"`
+	FilesExpired      bool                 `json:"files_expired,omitempty"`
+	RefusalCode       string               `json:"refusal_code,omitempty"`
+	RefusalReason     string               `json:"refusal_reason,omitempty"`
+	ResultReference   myce.FileManifest    `json:"result_reference,omitempty"`
+	Spec              myce.Spec            `json:"spec"`
+	Uploads           map[string]string    `json:"uploads"`
 }
 
 var profileJSONSync = (*os.File).Sync
@@ -210,12 +195,12 @@ func profileFailure(out io.Writer, r *profileReceipt, code int, reason string) e
 
 type profileOverrides = authoring.SubmissionOverrides
 
-func runProfile(ctx context.Context, name string, args []string, itemInputs map[string]string, key, notify, config, joining, address, token string, out, errOut io.Writer, overrides ...profileOverrides) error {
+func runProfile(ctx context.Context, name string, args []string, itemInputs map[string]string, key, config, joining, address, token string, out, errOut io.Writer, overrides ...profileOverrides) error {
 	p, root, data, err := readProfile(name)
 	if err != nil {
 		return err
 	}
-	return runPreparedProfile(ctx, root, p, data, args, itemInputs, key, notify, config, joining, address, token, out, errOut, overrides...)
+	return runPreparedProfile(ctx, root, p, data, args, itemInputs, key, config, joining, address, token, out, errOut, overrides...)
 }
 
 // readProfile locates, strictly decodes and validates a profile; run and
@@ -229,7 +214,7 @@ func readProfile(name string) (authoring.Profile, string, []byte, error) {
 	return profile, root, data, err
 }
 
-func runPreparedProfile(ctx context.Context, root string, p authoring.Profile, data []byte, args []string, itemInputs map[string]string, key, notify, config, joining, address, token string, out, errOut io.Writer, overrides ...profileOverrides) error {
+func runPreparedProfile(ctx context.Context, root string, p authoring.Profile, data []byte, args []string, itemInputs map[string]string, key, config, joining, address, token string, out, errOut io.Writer, overrides ...profileOverrides) error {
 	var override profileOverrides
 	if len(overrides) > 0 {
 		override = overrides[0]
@@ -305,7 +290,7 @@ func runPreparedProfile(ctx context.Context, root string, p authoring.Profile, d
 				return err
 			}
 		}
-		r = profileReceipt{Key: key, Nonce: rand.Text(), Project: p.Project, Intent: plan.Intent, Status: "intent", Observation: "not_armed", Delivery: "not_configured", Spec: frozen.Spec, Uploads: frozen.Uploads}
+		r = profileReceipt{Key: key, Nonce: rand.Text(), Project: p.Project, Intent: plan.Intent, Status: "intent", Spec: frozen.Spec, Uploads: frozen.Uploads}
 		if err = saveProfileJSON(filepath.Join(stage, "receipt.json"), r); err != nil {
 			return err
 		}
@@ -333,6 +318,7 @@ func runPreparedProfile(ctx context.Context, root string, p authoring.Profile, d
 	if c.HTTP != nil {
 		defer c.HTTP.CloseIdleConnections()
 	}
+	replaying := r.JobID != ""
 	if r.JobID == "" {
 		receiptPath := filepath.Join(dir, "receipt.json")
 		inputs := make(map[string]myce.StagedInput, len(r.Uploads))
@@ -430,35 +416,30 @@ func runPreparedProfile(ctx context.Context, root string, p authoring.Profile, d
 			return err
 		}
 	}
-	// Receipts can outlive the store's recovery window. Refresh the retained
-	// answer even when terminal notification was already delivered.
-	if r.Status == "succeeded" || r.Status == "failed" || r.Status == "cancelled" {
+	// The receipt records acceptance. Refresh it on replay to pick up a
+	// terminal result and its current retention state.
+	if replaying || r.Status == "succeeded" || r.Status == "failed" || r.Status == "cancelled" {
 		current, err := c.GetJob(ctx, r.JobID)
 		if err != nil {
-			return profileFailure(out, &r, 69, "queue_unavailable: retained job unavailable; terminal receipt retained")
+			return profileFailure(out, &r, 69, "queue_unavailable: retained job unavailable; receipt retained")
 		}
-		r.Status, r.FilesExpired = current.State, current.FilesExpired
-		if r.FilesExpired {
+		if r.Status != current.State || r.FilesExpired != current.FilesExpired {
+			r.Status, r.FilesExpired = current.State, current.FilesExpired
 			if err = saveProfileJSON(filepath.Join(dir, "receipt.json"), r); err != nil {
 				return err
 			}
+		}
+		if r.FilesExpired {
 			return profileFailure(out, &r, 65, "result_expired: stored job files exceeded the queue retention window")
 		}
 	}
-	if override.Foreground {
-		return json.NewEncoder(out).Encode(r)
+	if err := json.NewEncoder(out).Encode(r); err != nil {
+		return err
 	}
-	// Observer configuration is private caller state, never part of the job.
-	observer := profileObserver{Queue: c.URL, Config: authority.Config, Joining: authority.Joining, Notify: notify}
-	observerToken := ""
-	if token != "" && authority.Joining == "" {
-		// Direct credentials cannot be reopened from an installed authority.
-		observerToken = c.Token
+	if !override.Foreground && (r.Status == "queued" || r.Status == "running" || r.Status == "stopping" || r.Status == "paused") {
+		fmt.Fprintf(errOut, "wake: myce wait %s\n", r.JobID)
 	}
-	if err = armProfileObserver(ctx, dir, &r, observer, observerToken, errOut); err != nil {
-		return profileFailure(out, &r, 74, "wakeup_not_armed: job retained; check notifier configuration and retry")
-	}
-	return json.NewEncoder(out).Encode(r)
+	return nil
 }
 
 func profileUploadRef(s myce.Spec, name string) myce.FileRef {

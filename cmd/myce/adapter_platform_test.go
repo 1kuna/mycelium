@@ -154,7 +154,7 @@ func TestAdapterPlatformDev(t *testing.T) {
 	invoke := func(args ...string) (string, error) {
 		command := exec.CommandContext(ctx, binary, args...)
 		command.Dir = root
-		command.Env = append(os.Environ(), "MYCE_TOKEN=platform-fixture", "MYCE_NOTIFY=")
+		command.Env = append(os.Environ(), "MYCE_TOKEN=platform-fixture")
 		var out, diagnostics bytes.Buffer
 		command.Stdout, command.Stderr = &out, &diagnostics
 		err := command.Run()

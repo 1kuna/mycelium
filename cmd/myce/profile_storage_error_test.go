@@ -155,7 +155,7 @@ func TestProfileStorageFailureCause(t *testing.T) {
 						cancel()
 					})
 					var out bytes.Buffer
-					err = runPreparedProfile(ctx, root, p, []byte("fixture"), nil, nil, "storage-cause", "", "", "", server.URL, secret, &out, report)
+					err = runPreparedProfile(ctx, root, p, []byte("fixture"), nil, nil, "storage-cause", "", "", server.URL, secret, &out, report)
 					if exitCode(err) != 69 {
 						t.Fatalf("exit=%d err=%v", exitCode(err), err)
 					}
@@ -247,7 +247,7 @@ func TestProfileStorageNamesAuthoredInput(t *testing.T) {
 			defer server.Close()
 			for attempt := 0; attempt < 2; attempt++ {
 				var out bytes.Buffer
-				err = runPreparedProfile(context.Background(), root, p, []byte("fixture"), nil, itemInputs, "named-input", "", "", "", server.URL, "fixture-token", &out, io.Discard)
+				err = runPreparedProfile(context.Background(), root, p, []byte("fixture"), nil, itemInputs, "named-input", "", "", server.URL, "fixture-token", &out, io.Discard)
 				if exitCode(err) != 69 || !strings.Contains(err.Error(), `operation=upload input="dataset.json" HTTP 403`) || strings.Contains(err.Error(), input) {
 					t.Fatalf("invocation %d: wrong diagnostic: %v", attempt+1, err)
 				}

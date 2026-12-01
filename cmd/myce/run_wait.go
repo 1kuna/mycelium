@@ -28,7 +28,7 @@ func runReceiptWait(ctx context.Context, submit func(io.Writer) error, parentPID
 		token = os.Getenv("MYCE_TOKEN")
 	}
 	importFailed := parsed && r.ImportFailure != nil
-	if submitErr != nil && (importFailed || ctx.Err() == nil && !(exitCode(submitErr) == 74 && parsed && r.JobID != "")) {
+	if submitErr != nil && (importFailed || ctx.Err() == nil) {
 		// Keep stdout for command logs; the retained receipt explains recovery.
 		_, _ = errOut.Write(receipt.Bytes())
 		return submitErr
@@ -50,10 +50,6 @@ func runReceiptWait(ctx context.Context, submit func(io.Writer) error, parentPID
 		defer c.HTTP.CloseIdleConnections()
 	}
 	defer func() { resultErr = cli.RedactRunError(resultErr, c.Token) }()
-	if submitErr != nil {
-		// Only the optional detached observer failed; this foreground wait replaces it.
-		fmt.Fprintln(errOut, "run: "+submitErr.Error()+"; waiting in the foreground")
-	}
 	reused := ""
 	if r.SubmissionReused {
 		reused = " (reused)"

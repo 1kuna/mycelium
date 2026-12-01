@@ -29,7 +29,7 @@ type projectDoctorCheck struct {
 
 // Project diagnosis shares run's decoder/source contract and resolve's read-only
 // request. It never invokes installation probes, commands from the adapter,
-// result checks, notifiers, uploads or worker NAS inspections.
+// result checks, uploads or worker NAS inspections.
 func projectDoctor(ctx context.Context, args []string, out, errOut io.Writer) error {
 	return projectDoctorWithAuthority(ctx, args, out, errOut, func(f clientFlags) (myce.Client, error) { return f.client() })
 }
@@ -41,7 +41,6 @@ func projectDoctorWithAuthority(ctx context.Context, args []string, out, errOut 
 	project := f.Bool("project", false, "diagnose a consumer project, read-only; no installation checks or changes")
 	adapter := f.String("adapter", ".mycelium/adapter.yaml", "project adapter (paths resolve from the current project directory, as with run)")
 	entry := f.String("entry", "", "adapter entry (default: adapter default)")
-	notify := f.String("notify", os.Getenv("MYCE_NOTIFY"), "optional completion notifier executable; checked but never executed")
 	asJSON := f.Bool("json", false, "structured checks and next action")
 	credentials := installedClientFlags(f)
 	if err := f.Parse(args); err != nil {
@@ -52,7 +51,7 @@ func projectDoctorWithAuthority(ctx context.Context, args []string, out, errOut 
 		return waitError(2, "invalid project doctor options; use myce doctor --project --help")
 	}
 	if !*project || f.NArg() != 0 {
-		return waitError(2, "usage: myce doctor --project [--adapter FILE] [--entry NAME] [--notify EXECUTABLE] [--json]")
+		return waitError(2, "usage: myce doctor --project [--adapter FILE] [--entry NAME] [--json]")
 	}
 	checks := []projectDoctorCheck{{Name: "client support", State: "ready", Action: "project doctor, adapter schema 1 and read-only resolve are supported"}}
 	add := func(name, state, owner, action string) {
@@ -170,13 +169,6 @@ func projectDoctorWithAuthority(ctx context.Context, args []string, out, errOut 
 	} else {
 		add("source cleanliness", "ready", "", "source satisfies run's source contract")
 	}
-	if *notify == "" {
-		add("completion", "ready", "", "foreground myce wait is available; notifier is not configured (no delivery will be sent)")
-	} else if _, err := resolveProfileNotifier(*notify); err != nil {
-		add("completion", "blocked", "consumer", "provide an executable notifier owned by this thread, or omit --notify and use foreground myce wait")
-	} else {
-		add("completion", "ready", "", "notifier executable exists; delivery and application result checks are not executed by doctor")
-	}
 	if len(p.Check) == 0 && p.Native == nil {
 		add("result acceptance", "advice", "consumer", "declare checks.result to verify application output after download; doctor does not execute it")
 	} else {
@@ -286,7 +278,7 @@ func projectDoctorWithAuthority(ctx context.Context, args []string, out, errOut 
 		add("target coverage", "ready", "", "at least one eligible target; current load may delay launch and submit revalidates")
 	}
 	// Resolve findings are the source of remedies; never render arbitrary remote
-	// errors, installed addresses, command/environment bytes or notifier paths.
+	// errors, installed addresses, command/environment bytes.
 	return finish()
 }
 

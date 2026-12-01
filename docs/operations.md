@@ -563,11 +563,10 @@ The single SQLite queue stays authoritative until stage 3 of the
   unreadable (add the account to `systemd-journal`). After the driver or card is
   repaired, clear it on that host with
   `myce device clear-quarantine --state-dir WORKER_STATE --device ID`.
-- **Completion notifications stopped:** run `myce wait --observer-status`.
-  Rerun the original `myce run` with the same key to recover the shared
-  observer registration. Use `myce wait JOB_ID` for an immediate foreground wait.
-  Its stdout contains terminal job states by default. `--json` streams
-  queue observations, and `myce status JOB_ID --history` shows retained detail.
+- **Wait interrupted:** use the job ID from the saved receipt to run
+  `myce wait JOB_ID` again. Its stdout contains terminal job states by default.
+  `--json` streams queue observations, and `myce status JOB_ID --history`
+  shows retained detail.
 - **Fleet upgrade stopped:** [failure codes and repairs](reference/fleet-upgrades.md#failure-codes-and-repairs),
   then [rerun](#rolling-fleet-upgrades).
 - **Queue check-ins slow under disk load:** keep the queue database on its own

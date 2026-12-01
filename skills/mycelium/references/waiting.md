@@ -15,15 +15,13 @@ the job keeps running.
   `queue_stalled` only when the queue stops making progress. Read status once,
   then repeat: reads are safe, and submission is safe with the same key. Honor
   `Retry-After` on 429.
-- **Detached completion:** in a T3 thread, a submit without `--wait` wakes the
-  thread when the job ends ([T3 binding](../t3-binding.md)). One managed
-  observer per user delivers wakes; never start your own detached waits.
-  `myce wait --observer-status` shows its health; `--observer-arms` lists
-  registrations and `--observer-retire SNAPSHOT_ID` removes a settled one.
+- **Detached completion:** hold the receipt's `wake: myce wait JOB_ID` command
+  as one background task. Use one `myce wait` for up to 256 IDs in a batch.
+  Its exit wakes the submitting thread ([T3 binding](../t3-binding.md)).
 - **Long detached job without a wake:** set one check at about twice
   `runtime.last_accepted_seconds`, verifying state or log growth.
 
-A wake or notification is not accepted output; fetch and check results.
+After the waiter exits, fetch and check accepted outputs.
 
 ## Holds
 

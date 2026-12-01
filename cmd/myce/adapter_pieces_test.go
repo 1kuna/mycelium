@@ -88,8 +88,7 @@ func TestAdapterPiecesDevResultsByKey(t *testing.T) {
 		t.Fatal(err)
 	}
 	var out, diagnostics bytes.Buffer
-	// Missing notification configuration returns 74 after durable submit.
-	if err := runPreparedProfile(ctx, root, p, data, nil, nil, "pieces", filepath.Join(root, "absent-notifier"), "", "", d.URL, "pieces-fixture-token", &out, &diagnostics); exitCode(err) != 74 {
+	if err := runPreparedProfile(ctx, root, p, data, nil, nil, "pieces", "", "", d.URL, "pieces-fixture-token", &out, &diagnostics); err != nil {
 		t.Fatalf("submit: %v %s %s", err, &out, &diagnostics)
 	}
 	var receipt profileReceipt

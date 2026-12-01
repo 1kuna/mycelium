@@ -19,17 +19,6 @@ from mycelium import APIError, Checkpoint, Client, EntryFailedError, EntryInterr
 
 ROOT = Path(__file__).resolve().parents[3]
 
-# #1557: a default `myce run` wakes the agent whose harness variables it sees
-# (cmd/myce/harness_wake.go). Every myce these tests start inherits os.environ,
-# so drop those variables or a finished test job wakes the agent running them.
-HARNESS_WAKE_ENV = sorted({name for block in re.findall(r"env:\s*\[\]string\{([^}]*)\}",
-                                                         (ROOT / "cmd/myce/harness_wake.go").read_text())
-                           for name in re.findall(r'"([A-Z0-9_]+)"', block)})
-assert HARNESS_WAKE_ENV, "harness wake variables moved; update this parser"
-for _name in HARNESS_WAKE_ENV:
-    os.environ.pop(_name, None)
-
-
 class Reply(io.BytesIO):
     def __init__(self, body=b"", length=None):
         super().__init__(body)
@@ -546,19 +535,6 @@ class CheckpointTests(unittest.TestCase):
         self.assertEqual(signal.getsignal(signal.SIGTERM), previous)
 
 
-def process_alive(pid):
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    try:  # A zombie has exited; Linux reports it in /proc until it is reaped.
-        return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] != "Z"
-    except (OSError, IndexError):
-        return True
-
-
 class DevTests(unittest.TestCase):
     def test_local_files_stop_and_resume(self):
         source = """import os
@@ -679,33 +655,6 @@ print('queue accepted local generation', flush=True)
         cls.output.close()
         cls.directory.cleanup()
 
-    def wait_observers(self, home):
-        # myce run arms a detached receipt observer under HOME. Once every job is
-        # terminal it exits on its own, but only while the queue is reachable, and
-        # it writes under HOME until then, so wait before HOME is removed.
-        observers = home / ("Library/Caches" if sys.platform == "darwin" else ".cache") / "myce/observers"
-        end = time.monotonic() + 30
-        while list(observers.glob("*.json")) and time.monotonic() < end:
-            time.sleep(0.1)
-        self.assertEqual(list(observers.glob("*.json")), [], "receipt observers did not finish")
-        # The registry empties before the processes exit: the child observer then
-        # records its final status through a temporary file and the supervisor
-        # its supervision state, which raced HOME's removal ("Directory not
-        # empty: 'observers'", #1401). Wait for every recorded process to exit.
-        seen, live = set(), []
-        while time.monotonic() < end:
-            for name, keys in (("observer.status", ("pid",)), ("observer.supervision", ("pid", "child_pid"))):
-                try:
-                    state = json.loads((observers / name).read_text())
-                except (OSError, ValueError):
-                    continue
-                seen.update(state[key] for key in keys if state.get(key))
-            live = [pid for pid in seen if process_alive(pid)]
-            if not live:
-                break
-            time.sleep(0.05)
-        self.assertEqual(live, [], "receipt observer processes did not exit")
-
     def spec(self, command, **extra):
         return {"name": "python-test", "project": "test", "priority": "experiment", "run": {"command": command}, "needs": {"memory_gb": 1, "platform": ["fake"]}, "resumable": False, **extra}
 
@@ -758,7 +707,6 @@ print('queue accepted local generation', flush=True)
                                     env={**environment, "PYTHONPATH": str(ROOT / "clients/python/src")},
                                     capture_output=True, text=True, timeout=90)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            self.wait_observers(root)
 
     def test_consumer_skill_relative_pixi_lock(self):
         # The submit reference's relative Pixi lock example: the CLI uploads the
@@ -790,46 +738,32 @@ print('queue accepted local generation', flush=True)
                              hashlib.sha256((root / "env/pixi.lock").read_bytes()).hexdigest())
             self.client.cancel(job)
             self.client.wait(job, timeout=30)
-            self.wait_observers(root)
 
-    def test_harness_wake_never_reaches_runner(self):
-        # #1557: a myce run started by these tests, under a parent whose harness
-        # variables name a reachable agent, must deliver no wake to that agent.
+    def test_detached_profile_uses_the_cli_waiter(self):
         home = self.root / "wake-home"
         project = home / "project"
-        # Only a profile or adapter submit arms the default wake (cmd/myce/run.go).
         for name in (".mycelium/profiles/quickstart.yaml", "examples/quickstart-input/hello.txt"):
             (project / name).parent.mkdir(parents=True, exist_ok=True)
             (project / name).write_bytes((ROOT / name).read_bytes())
-        woken = home / "woken"
         cli = home / "fake-harness-cli"
-        cli.write_text(f"#!/bin/sh\necho \"$@\" >> '{woken}'\ncat >> '{woken}'\n")
+        cli.write_text('#!/bin/sh\ntouch "$HOME/woken"\n')
         cli.chmod(0o755)
-        parent = {**os.environ, "HOME": str(home), "XDG_CACHE_HOME": str(home / ".cache"),
-                  "MYCE_TOKEN": "dev-token", "PYTHONPATH": str(ROOT / "clients/python/src")}
-        parent.update({"T3CODE_THREAD_ID": "fixture-thread", "T3CODE_CLI_PATH": str(cli)})
-        def submit(strip, key):
-            child = ("import subprocess, sys\n"
-                     f"sys.path.insert(0, {str(Path(__file__).parent)!r})\n"
-                     + ("import test_client\n" if strip else "") +
-                     f"r = subprocess.run([{str(self.root / 'myce')!r}, 'run', '--queue', {self.client.url!r}, "
-                     "'--profile', '.mycelium/profiles/quickstart.yaml', '--key', " + repr(key) + "], capture_output=True, text=True, timeout=60)\n"
-                     "sys.stdout.write(r.stdout + r.stderr)\nsys.exit(r.returncode)\n")
-            result = subprocess.run([sys.executable, "-c", child], cwd=project, env=parent,
-                                    capture_output=True, text=True, timeout=90)
-            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            job = re.search(r'"job_id":"([^"]+)"', result.stdout)[1]
-            # Let the detached control deliver before foreground collection,
-            # which intentionally suppresses an automatic wake (#1630).
-            self.wait_observers(home)
-            self.assertEqual(self.client.wait(job, timeout=30)["state"], "succeeded")
-
-        submit(strip=True, key="wake-stripped")
-        self.assertFalse(woken.exists(), woken.read_text() if woken.exists() else "")
-        # Control: without this module's cleanup the same run does wake the
-        # fake harness, so the assertion above can fail.
-        submit(strip=False, key="wake-control")
-        self.assertIn("thread send fixture-thread -", woken.read_text())
+        environment = {**os.environ, "HOME": str(home), "XDG_CACHE_HOME": str(home / ".cache"),
+                       "MYCE_QUEUE": self.client.url, "MYCE_TOKEN": "dev-token",
+                       "T3CODE_THREAD_ID": "fixture-thread", "T3CODE_CLI_PATH": str(cli)}
+        myce = self.root / "myce"
+        run = subprocess.run([myce, "run", "--profile", ".mycelium/profiles/quickstart.yaml",
+                              "--key", "wake-wait"], cwd=project, env=environment,
+                             capture_output=True, text=True, timeout=60)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        job = json.loads(run.stdout)["job_id"]
+        wake_lines = [line for line in run.stderr.splitlines() if line.startswith("wake:")]
+        self.assertEqual(wake_lines, [f"wake: myce wait {job}"])
+        waited = subprocess.run([myce, *wake_lines[0].split()[2:]], cwd=project, env=environment,
+                                capture_output=True, text=True, timeout=60)
+        self.assertEqual(waited.returncode, 0, waited.stdout + waited.stderr)
+        self.assertEqual(self.client.get(job)["state"], "succeeded")
+        self.assertFalse((home / "woken").exists())
 
     def test_run_entry_matches_cli_trip(self):
         # #1341: run_entry submits through myce run --entry (same source, key and
@@ -920,7 +854,6 @@ entries:
             with self.assertRaises(EntryPreparationError) as refused:
                 client.run_entry("absent", out=project / "x", root=project, myce=myce)
             self.assertEqual(refused.exception.exit_code, 64)
-        self.wait_observers(home)
         with self.assertRaisesRegex(ValueError, "installed authority"):
             self.client.run_entry(out=project / "x", root=project, myce=myce)
 

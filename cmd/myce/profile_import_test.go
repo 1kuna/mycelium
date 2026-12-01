@@ -134,7 +134,7 @@ shared_inputs: {data: {local: dataset}}
 		}))
 		defer server.Close()
 		var out, stderr bytes.Buffer
-		args := []string{"--profile", profilePath, "--key", "import", "--queue", server.URL, "--token", token, "--joining-file=", "--notify="}
+		args := []string{"--profile", profilePath, "--key", "import", "--queue", server.URL, "--token", token, "--joining-file="}
 		if interrupt == "" || interrupt == "preflight" {
 			args = append(args, "--wait")
 		}
@@ -172,7 +172,7 @@ shared_inputs: {data: {local: dataset}}
 	receipt, diagnostic := run("upload", 69)
 	failure := receipt.ImportFailure
 	if !prefixStored.Load() || submitted.Load() != 0 || receipt.JobID != "" ||
-		receipt.Status != "intent" || receipt.Observation != "not_armed" || receipt.SubmitUnconfirmed != "" ||
+		receipt.Status != "intent" || receipt.SubmitUnconfirmed != "" ||
 		failure == nil || failure.Code != "input_import_failed" || failure.Phase != "upload" ||
 		failure.Input != "shared/data" || failure.Cause != "cancelled" || failure.ElapsedSeconds <= 0 ||
 		failure.Transfer == nil || failure.Transfer.SizeBytes != size ||

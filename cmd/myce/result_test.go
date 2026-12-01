@@ -197,9 +197,6 @@ assert Path(sys.argv[2]).read_text() == "verified result"
 	if output, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("Python installed authority: %v %s", err, strings.ReplaceAll(string(output), token, "[redacted]"))
 	}
-	t.Run("profile_observer", func(t *testing.T) {
-		testProfileInstalledObserverNotification(t, ctx, binary, root)
-	})
 	for _, state := range []int32{1, 2, 3, 4} {
 		mode.Store(state)
 		dest := filepath.Join(root, fmt.Sprint("rejected-", state))
@@ -289,29 +286,17 @@ assert Path(sys.argv[2]).read_text() == "verified result"
 			"pin":         pinned,
 		} {
 			t.Run(name, func(t *testing.T) {
-				dir := t.TempDir()
-				payload := filepath.Join(dir, "notification.json")
-				hook := filepath.Join(dir, "notify")
-				if err := os.WriteFile(hook, []byte("#!/bin/sh\ncat > "+shellArg(payload)+"\n"), 0700); err != nil {
-					t.Fatal(err)
-				}
 				ctx, cancel := context.WithTimeout(context.Background(), devTestTimeout)
 				defer cancel()
-				r := profileReceipt{Key: "key", Project: "test", JobID: "fixture", Status: "queued", Observation: "armed", Delivery: "armed"}
-				if err := observeProfile(ctx, client, dir, r, profileObserver{Notify: hook}); err == nil || ctx.Err() != nil {
-					t.Fatal("TLS identity failure did not promptly end observation", err, ctx.Err())
+				var diagnostics strings.Builder
+				err := waitJobs(ctx, client, []string{"fixture"}, 0, io.Discard, &diagnostics, myce.RealClock{}, waitPause)
+				if exitCode(err) != 2 || ctx.Err() != nil || !strings.Contains(err.Error(), "tls_identity") {
+					t.Fatal("wait did not report a TLS identity failure", err, ctx.Err())
 				}
-				var saved profileReceipt
-				if err := readProfileJSON(filepath.Join(dir, "receipt.json"), &saved); err != nil || saved.Status != "queued" || saved.Observation != "not_armed" || saved.ObservationError != "tls_identity" || saved.DeliveryStatus != "delivered" {
-					t.Fatal(saved, err)
-				}
-				var event profileNotification
-				if err := readProfileJSON(payload, &event); err != nil || event.Status != "observation_failed" || event.ObservationError != "tls_identity" || event.DeliveryID == "" {
-					t.Fatal("TLS failure wake missing or unsanitized", event, err)
-				}
-				data, err := os.ReadFile(payload)
-				if err != nil || strings.Contains(string(data), client.Token) || strings.Contains(string(data), tls.URL) || strings.Contains(string(data), "x509") {
-					t.Fatal("notification leaked authority diagnostics", err)
+				for _, private := range []string{client.Token, tls.URL, "x509"} {
+					if strings.Contains(err.Error()+diagnostics.String(), private) {
+						t.Fatal("wait leaked authority diagnostics")
+					}
 				}
 			})
 		}

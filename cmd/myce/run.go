@@ -21,20 +21,15 @@ func runCommand(ctx context.Context, args []string, out, errOut io.Writer) error
 		return waitParentContext(ctx, parent, time.Second, os.Getppid)
 	}
 	command.RunEntry = func(ctx context.Context, req cli.RunEntry) error {
-		// Detached submissions wake their submitter by default (MY-52).
-		// A foreground waiter already returns the result.
-		if !req.NotifySet && req.Notify == "" && !req.Wait {
-			req.Notify = harnessWakeDefault
-		}
 		overrides := profileOverrides{
 			Foreground: req.Wait, Platform: req.Platform, Supersedes: req.Supersedes,
 			Class: req.Class, Deadline: req.Deadline,
 		}
 		submit := func(receipt io.Writer) error {
 			if req.Profile == "" {
-				return runAdapter(ctx, req.Adapter, req.Entry, req.Args, req.Inputs, req.Key, req.Notify, req.Config, req.Joining, req.Address, req.Token, receipt, errOut, overrides)
+				return runAdapter(ctx, req.Adapter, req.Entry, req.Args, req.Inputs, req.Key, req.Config, req.Joining, req.Address, req.Token, receipt, errOut, overrides)
 			}
-			return runProfile(ctx, req.Profile, req.Args, req.Inputs, req.Key, req.Notify, req.Config, req.Joining, req.Address, req.Token, receipt, errOut, overrides)
+			return runProfile(ctx, req.Profile, req.Args, req.Inputs, req.Key, req.Config, req.Joining, req.Address, req.Token, receipt, errOut, overrides)
 		}
 		if req.Wait {
 			return runReceiptWait(ctx, submit, parent, req.OutDir, req.Config, req.Joining, req.Address, req.Token, out, errOut)
@@ -52,8 +47,7 @@ func runClient(config, joining, address, token string) (myce.Client, error) {
 	return authority.client(address, token)
 }
 
-// Retain only private authority references for detached observers, never credentials.
-// Both foreground and detached clients resolve through this same implementation.
+// Both foreground and detached clients resolve through this implementation.
 type runAuthority struct {
 	Config, Joining string
 	workerName      string
@@ -76,8 +70,7 @@ func (authority *runAuthority) client(address, token string) (myce.Client, error
 }
 
 // devSessionQueue reports a `myce dev -- COMMAND` session and the queue it
-// exported. Detached observers keep only the marker and carry their own
-// registered dev authority.
+// exported.
 func devSessionQueue() (queue, token string, ok bool) {
 	if os.Getenv("MYCE_DEV_SESSION_ROOT") == "" {
 		return "", "", false

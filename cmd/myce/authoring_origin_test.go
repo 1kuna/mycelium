@@ -33,13 +33,13 @@ needs: {cpu_cores: 1, memory_gb: 1}
 targets: [{os: linux, arch: amd64, platform: cpu}]
 check: [true]
 `)
-				err = runProfile(t.Context(), "profile.yaml", nil, nil, "origin", "", "", "", server.URL, "fixture", &out, io.Discard)
+				err = runProfile(t.Context(), "profile.yaml", nil, nil, "origin", "", "", server.URL, "fixture", &out, io.Discard)
 			} else {
 				conversionWrite(t, "adapter.yaml", cpuAdapterYAML(filepath.Join(root, "source")))
-				err = runAdapter(t.Context(), "adapter.yaml", "", nil, nil, "origin", "", "", "", server.URL, "fixture", &out, io.Discard)
+				err = runAdapter(t.Context(), "adapter.yaml", "", nil, nil, "origin", "", "", server.URL, "fixture", &out, io.Discard)
 			}
 			// The unavailable queue leaves the exact prepared submission in its
-			// receipt for recovery. No observer or job is created by this test.
+			// receipt for recovery. A rejected submit creates no job.
 			var receipt profileReceipt
 			if exitCode(err) != 69 || json.Unmarshal(out.Bytes(), &receipt) != nil || receipt.Spec.AuthoringOrigin != origin {
 				t.Fatalf("reader lost frozen origin: %v %s", err, &out)

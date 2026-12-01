@@ -144,7 +144,6 @@ Rerunning the same command adopts the same job and fetches again. Exit codes
 | `64` | Invalid flags, profile or source |
 | `65` | Intent conflict or queue refusal |
 | `69` | Queue, upload or authority unavailable (including `input_import_failed`) |
-| `74` | Observer or notifier failure |
 | `75` | Temporarily busy (for example `submission_busy`) |
 | `78` | No qualified target |
 | `125` | Accepted, but waiting, transport or output verification failed |
@@ -176,18 +175,10 @@ profiles to entries with [`myce adapter convert`](#convert-profiles-and-extensio
 
 ## Completion notification
 
-A `myce run` that doesn't wait wakes its submitter once when the job ends,
-through the harness's wake channel (T3 threads: no setup); otherwise it prints
-a `wake:` line naming the one background `myce wait JOB_ID` to hold.
-`--notify=` opts out.
-
-To deliver elsewhere, set `MYCE_NOTIFY` or `--notify EXECUTABLE`: one local
-executable that exits nonzero from `--check` when unconfigured, and otherwise
-reads the notification JSON on stdin and exits 0 only after delivery. Retries
-keep the same `delivery_id`; deduplicate on it. A notification with
-`status: observation_failed` means rerun the original command with its key, not
-that the job failed. One managed observer per user delivers notifications; the
-receipt shows `observation` and `delivery` state.
+After an accepted detached entry or profile, `myce run` prints a JSON receipt
+and a `wake: myce wait JOB_ID` line while the job is active. Run that command as
+one background task in the submitting thread. Its exit wakes the thread. Fetch
+verified outputs with `myce result JOB_ID --out DIR`.
 
 ## Queue health notification
 

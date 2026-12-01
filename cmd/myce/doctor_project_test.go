@@ -22,7 +22,6 @@ func doctorCPUProject(t *testing.T) string {
 	t.Helper()
 	root := t.TempDir()
 	t.Chdir(root)
-	t.Setenv("MYCE_NOTIFY", "")
 	if err := os.MkdirAll("source", 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -60,7 +59,7 @@ func TestProjectDoctorReadyCPUReadOnly(t *testing.T) {
 	err = projectDoctorWithAuthority(context.Background(), []string{"--project"}, &out, io.Discard, func(clientFlags) (myce.Client, error) {
 		return myce.Client{URL: server.URL, Token: "fixture-secret"}, nil
 	})
-	if err != nil || !strings.HasPrefix(out.String(), "Project ready;") || !strings.Contains(out.String(), "notifier is not configured") {
+	if err != nil || !strings.HasPrefix(out.String(), "Project ready;") {
 		t.Fatalf("%v\n%s", err, &out)
 	}
 	if strings.Join(requests, ",") != "GET /api/ping,POST /api/resolve" {
@@ -78,17 +77,13 @@ func TestProjectDoctorReadyCPUReadOnly(t *testing.T) {
 	}
 }
 
-func TestProjectDoctorHoldsAndCompletion(t *testing.T) {
-	for _, scenario := range []string{"missing authority", "queue lock", "missing notifier", "old server", "missing input", "dirty source", "failed preparation", "resource pressure", "cold environment", "unknown observation", "NAS unverified", "target constraint"} {
+func TestProjectDoctorHolds(t *testing.T) {
+	for _, scenario := range []string{"missing authority", "queue lock", "old server", "missing input", "dirty source", "failed preparation", "resource pressure", "cold environment", "unknown observation", "NAS unverified", "target constraint"} {
 		t.Run(scenario, func(t *testing.T) {
 			doctorCPUProject(t)
 			body, _ := os.ReadFile(".mycelium/adapter.yaml")
 			args := []string{"--project", "--json"}
 			want := "queue owner"
-			if scenario == "missing notifier" {
-				args = append(args, "--notify", "missing-hook")
-				want = "consumer"
-			}
 			if scenario == "NAS unverified" {
 				body = []byte(strings.Replace(string(body), "    run:", "    shared_inputs: {data: {nas: data.bin, sha256: '"+strings.Repeat("a", 64)+"', size_bytes: 3}}\n    run:", 1))
 				want = "storage owner"
@@ -208,21 +203,6 @@ func doctorReviewFixture(t *testing.T, args []string, resolve func(http.Response
 }
 func doctorReadyReport(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(myce.ResolveReport{Targets: []myce.ResolveTarget{{Eligible: true}}})
-}
-func TestProjectDoctorReviewPathNotifier(t *testing.T) {
-	doctorCPUProject(t)
-	bin := t.TempDir()
-	if err := os.WriteFile(filepath.Join(bin, "review-hook"), []byte("#!/bin/sh\necho invoked > unexpected-notifier-execution\nexit 0\n"), 0700); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
-	out, err := doctorReviewFixture(t, []string{"--notify", "review-hook"}, doctorReadyReport)
-	if err != nil {
-		t.Fatalf("PATH executable accepted by run is rejected: %v\n%s", err, out)
-	}
-	if _, err := os.Stat("unexpected-notifier-execution"); !os.IsNotExist(err) {
-		t.Fatal("doctor executed notifier")
-	}
 }
 func TestProjectDoctorReviewCapacityRemedy(t *testing.T) {
 	doctorCPUProject(t)

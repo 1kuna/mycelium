@@ -130,7 +130,7 @@ func TestDevCommandQuickstart(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(filepath.Dir(profilePath), "interrupt.yaml"), []byte(strings.Replace(string(profile), "cat hello.txt", "sleep 60; cat hello.txt", 1)), 0600); err != nil {
 		t.Fatal(err)
 	}
-	script := `set -eu; ./myce run --profile interrupt --key interrupt-fixture > receipt.json; sleep 60 & echo $! > child.pid; printf '%s' "$MYCE_DEV_SESSION_ROOT" > dev-root; printf '%s' "$MYCE_QUEUE" > endpoint; wait`
+	script := `set -eu; ./myce run --profile interrupt --key interrupt-fixture > receipt.json; sleep 60 & echo $! > child.pid; printf '%s' "$MYCE_QUEUE" > endpoint; wait`
 	cmd = exec.CommandContext(ctx, "./myce", "dev", "--", "sh", "-c", script)
 	cmd.Dir, cmd.Env = filepath.Join(root, "mycelium"), env
 	var helperErrors bytes.Buffer
@@ -160,25 +160,6 @@ func TestDevCommandQuickstart(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	sessionRoot, err := os.ReadFile(filepath.Join(cmd.Dir, "dev-root"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	observerRoot := filepath.Join(string(sessionRoot), "observers")
-	registrations, err := filepath.Glob(filepath.Join(observerRoot, "*.json"))
-	if err != nil || len(registrations) != 1 {
-		t.Fatal("missing isolated observer registration", err)
-	}
-	processes := run(root, os.Environ(), "ps", "-axo", "pid=,command=")
-	observerPID := 0
-	for _, line := range strings.Split(processes, "\n") {
-		if strings.Contains(line, "--observer-dir "+observerRoot+" --detached") {
-			_, _ = fmt.Sscan(line, &observerPID)
-		}
-	}
-	if observerPID == 0 {
-		t.Fatal("missing isolated observer process")
-	}
 	if err := cmd.Process.Signal(os.Interrupt); err != nil {
 		t.Fatal(err)
 	}
@@ -203,10 +184,6 @@ func TestDevCommandQuickstart(t *testing.T) {
 	state := string(stateBytes)
 	if state != "" && !strings.HasPrefix(strings.TrimSpace(state), "Z") {
 		t.Fatalf("helper survived: %s", state)
-	}
-	observerState, _ := exec.Command("ps", "-o", "stat=", "-p", fmt.Sprint(observerPID)).Output()
-	if state := strings.TrimSpace(string(observerState)); state != "" && !strings.HasPrefix(state, "Z") {
-		t.Fatalf("observer survived: %s", state)
 	}
 	conn, err := net.DialTimeout("tcp", strings.TrimPrefix(string(endpoint), "http://"), time.Second)
 	if err == nil {

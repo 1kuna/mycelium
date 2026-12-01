@@ -57,7 +57,7 @@ func TestRequirementReasonsAdapterAndProfileSubmission(t *testing.T) {
 			}
 			command := exec.CommandContext(ctx, binary, "run", "--"+format, file, "--queue", d.URL, "--key", "reason-"+format)
 			command.Dir = root
-			command.Env = append(os.Environ(), "MYCE_TOKEN=reasons-fixture", "MYCE_NOTIFY=")
+			command.Env = append(os.Environ(), "MYCE_TOKEN=reasons-fixture")
 			var stderr bytes.Buffer
 			command.Stderr = &stderr
 			out, err := command.Output()
