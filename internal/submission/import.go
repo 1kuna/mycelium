@@ -1,16 +1,15 @@
-package main
+package submission
 
 import (
 	"errors"
 	"fmt"
-	"io"
 	"strings"
 	"time"
 
 	"mycelium/internal/myce"
 )
 
-type profileInputFailure struct {
+type InputFailure struct {
 	Code           string                    `json:"code"`
 	Phase          string                    `json:"phase"`
 	Input          string                    `json:"input"`
@@ -27,8 +26,8 @@ func redactProfileToken(text, token string) string {
 	return text
 }
 
-func failProfileImport(out io.Writer, r *profileReceipt, receiptPath, token string, progress myce.InputImportProgress, cause error) error {
-	failure := &profileInputFailure{
+func failProfileImport(r *Receipt, receiptPath, token string, progress myce.InputImportProgress, cause error) (*Receipt, error) {
+	failure := &InputFailure{
 		Code: "input_import_failed", Phase: progress.Phase, Input: redactProfileToken(progress.Input, token),
 		Cause: myce.ClientErrorCause(cause), ElapsedSeconds: time.Since(progress.Started).Seconds(), Transfer: progress.Transfer,
 		NextStep: "intent retained; rerunning the same command resumes from the receipt without duplicating anything",
@@ -55,8 +54,8 @@ func failProfileImport(out io.Writer, r *profileReceipt, receiptPath, token stri
 		}
 		detail += fmt.Sprintf(" size=%d bytes client_read_through=%d bytes queue_confirmed_offset=%s", transfer.SizeBytes, transfer.ReadThrough, confirmed)
 	}
-	if err := saveProfileJSON(receiptPath, r); err != nil {
-		return err
+	if err := save(receiptPath, r); err != nil {
+		return nil, err
 	}
-	return profileFailure(out, r, exit, failure.Code+": "+detail+capacity+"; "+failure.NextStep)
+	return retained(r, exit, failure.Code+": "+detail+capacity+"; "+failure.NextStep)
 }

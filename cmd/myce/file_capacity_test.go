@@ -58,9 +58,10 @@ targets: [{os: ` + runtime.GOOS + `, arch: ` + runtime.GOARCH + `, platform: cpu
 		handler.ServeHTTP(w, r)
 	}))
 	defer server.Close()
+	binary := devTestBinary(t)
 	ctx, cancel := context.WithTimeout(context.Background(), devTestTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, devTestBinary(t), "run", "--profile", path, "--queue", server.URL, "--key", "capacity-refusal")
+	cmd := exec.CommandContext(ctx, binary, "run", "--profile", path, "--queue", server.URL, "--key", "capacity-refusal")
 	cmd.Dir = root
 	cmd.Env = append(os.Environ(), "MYCE_TOKEN=test")
 	var stderr bytes.Buffer

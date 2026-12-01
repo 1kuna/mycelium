@@ -13,8 +13,9 @@ import (
 
 func queueCLI(out, errOut io.Writer, status bool) cli.CLI {
 	return cli.CLI{ReadSpec: readJobSpec, In: os.Stdin, Out: out, Err: errOut, Open: func(options cli.Authority) (cli.Connection, error) {
+		auth := myce.ClientAuthority{Config: options.Config, Joining: options.Joining}
 		if options.Owner {
-			client, err := (clientFlags{&options.Config, &options.Joining, &options.Address, &options.Token}).ownerClient()
+			client, err := auth.OwnerClient(options.Address, options.Token)
 			return cli.Connection{Client: client}, err
 		}
 		if options.ForegroundWorker && options.Config == "" && (options.Token != "" || options.Joining != "") {
@@ -35,8 +36,7 @@ func queueCLI(out, errOut io.Writer, status bool) cli.CLI {
 			}
 			return cli.Connection{Client: myce.Client{URL: address, Token: token}}, nil
 		}
-		auth := runAuthority{Config: options.Config, Joining: options.Joining}
-		client, err := auth.client(options.Address, options.Token)
+		client, err := auth.Client(options.Address, options.Token)
 		var local *myce.CompactLocal
 		if status {
 			if runtime.GOOS == "darwin" && myce.JoiningLocalNetworkBlocked(auth.Joining) {
@@ -46,14 +46,14 @@ func queueCLI(out, errOut io.Writer, status bool) cli.CLI {
 				local = localStatus(auth, client)
 			}
 		}
-		return cli.Connection{Client: client, Local: local, Worker: auth.workerName}, err
+		return cli.Connection{Client: client, Local: local, Worker: auth.WorkerName}, err
 	}}
 }
 
 // localStatus tells a local reader, such as the macOS menu-bar app, which queue
 // serves the status page at its root and which host this machine's installed
 // worker reports as. The CLI fills it; the queue never does. No credential.
-func localStatus(authority runAuthority, client myce.Client) *myce.CompactLocal {
+func localStatus(authority myce.ClientAuthority, client myce.Client) *myce.CompactLocal {
 	local := &myce.CompactLocal{}
 	if !strings.Contains(client.URL, ",") {
 		local.Queue = strings.TrimRight(client.URL, "/")

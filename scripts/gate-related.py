@@ -312,6 +312,19 @@ def select(base):
                 'TestProfileUrgencyOverridesFrozenReceipt', 'TestAdapterStrictSelectedEntryAndLiteralArgs',
                 'TestProfileImportInterruptedAndRecovered', 'TestProfileQueueFailurePersistsIntent'))
             continue
+        if name == 'internal/myce/client_authority.go':
+            packages.setdefault(pathlib.Path('cmd/myce'), set()).update((
+                'TestCredentialFileDoesNotFallBackToFleetAuthority', 'TestDevSessionAuthorityPrecedence',
+                'TestInstalledFleetEnvironmentListsMembers', 'TestOwnerWritesInstalledPinnedAuthority',
+                'TestOwnerWritesInstalledQueueEnvironment', 'TestRunInstalledPinnedAuthority',
+                'TestSubmitInstalledCredentials', 'TestScenarioWorker'))
+            continue
+        if path.parent == pathlib.Path('internal/submission'):
+            packages.setdefault(pathlib.Path('cmd/myce'), set()).update((
+                'TestProfileImportInterruptedAndRecovered', 'TestProfilePerItemDev',
+                'TestProfileFileCapacityRefusal', 'TestProfileQueueFailurePersistsIntent',
+                'TestProfileDevReceiptRecoveryAndWait', 'TestScenarioWorker'))
+            continue
         if name == 'internal/myce/file_import_client.go':
             packages.setdefault(pathlib.Path('cmd/myce'), set()).add('TestProfileImportInterruptedAndRecovered')
             continue

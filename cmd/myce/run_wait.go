@@ -11,6 +11,7 @@ import (
 
 	"mycelium/internal/cli"
 	"mycelium/internal/myce"
+	"mycelium/internal/submission"
 )
 
 const runInfraExit = cli.RunInfraExit
@@ -22,7 +23,7 @@ const runDetachedExit = cli.RunDetachedExit
 func runReceiptWait(ctx context.Context, submit func(io.Writer) error, parentPID int, outDir, config, joining, address, token string, out, errOut io.Writer) (resultErr error) {
 	var receipt bytes.Buffer
 	submitErr := submit(&receipt)
-	var r profileReceipt
+	var r submission.Receipt
 	parsed := json.Unmarshal(receipt.Bytes(), &r) == nil && r.Key != "" && r.Project != ""
 	if token == "" {
 		token = os.Getenv("MYCE_TOKEN")
