@@ -95,7 +95,7 @@ func enrollmentCommandWithTiming(args []string, probe myce.MachineProbe, home st
 	return myce.RunEnrollment(o, probe, home, clock, wait, setupTimeout,
 		func(args []string, installer myce.SetupInstaller) error {
 			return setupCommandWithInstallerTimeout(args, probe, home, lookup, installer, setupTimeout)
-		}, waitEnrollment, os.Stdin, os.Stdout)
+		}, myce.WaitEnrollment, os.Stdin, os.Stdout)
 }
 
 func hasEnrollmentFlag(args []string, key string) bool { return myce.HasSetupFlag(args, key) }
