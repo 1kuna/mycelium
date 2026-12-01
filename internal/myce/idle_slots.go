@@ -41,7 +41,14 @@ func slotIdleSeries(m *Machine) idleSeries {
 	return idleSeries{slotSeries, string(data)}
 }
 
+const (
+	slotIdle       = "idle"
+	slotRunning    = "running"
+	slotProduction = "production"
+)
+
 type SlotRefusal struct {
+	Activity  string             `json:"activity,omitempty"`
 	Predicate AdmissionPredicate `json:"predicate,omitempty"`
 	HoldKind  string             `json:"hold_kind,omitempty"`
 	Source    string             `json:"source,omitempty"`
@@ -62,9 +69,9 @@ type idleSlotDemand struct {
 	rows   []IdleDemand
 }
 
-func (q *Queue) observeSlot(m, target *Machine, demand []idleSlotDemand, jobs map[string]*Job, fresh bool, until time.Time, fits map[idleSeries]idleObservation) idleObservation {
+func (q *Queue) observeSlot(m, target *Machine, demand []idleSlotDemand, jobs map[string]*Job, fresh bool, until time.Time, fits map[idleSeries]idleObservation) (e idleObservation) {
 	now := q.clock.Now()
-	e := idleObservation{HostIdleEvidence: HostIdleEvidence{Class: target.GPU}, validUntil: until, inventoryUntil: until}
+	e = idleObservation{HostIdleEvidence: HostIdleEvidence{Class: target.GPU}, validUntil: until, inventoryUntil: until}
 	switch {
 	case q.unreported[m.ID] || m.LastSeen.IsZero():
 		e.State, e.Reason = cardUnknown, idleMissingReport
@@ -84,7 +91,10 @@ func (q *Queue) observeSlot(m, target *Machine, demand []idleSlotDemand, jobs ma
 			return e
 		}
 	}
-	busy := q.targetOccupied(target)
+	busy, activity := q.targetActivity(target)
+	if target.GPU != "cpu" {
+		defer func() { e.slot.Activity = activity }()
+	}
 	switch {
 	case m.Leaving:
 		e.slot.Predicate = predicateLeaving
@@ -252,7 +262,7 @@ func (q *Queue) observeSlotRefusal(j *Job, m *Machine, decision *IdleDecision) (
 				if p == predicateCheckpoint && j.Spec.localFirst() {
 					p = predicateCheckpointTarget
 				}
-				return SlotRefusal{p, decision.HoldKind, "checkin", ""}, decision.ExpiresAt
+				return SlotRefusal{Predicate: p, HoldKind: decision.HoldKind, Source: "checkin"}, decision.ExpiresAt
 			}
 		}
 	}

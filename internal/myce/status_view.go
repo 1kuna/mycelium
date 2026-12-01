@@ -640,3 +640,64 @@ func (q *Queue) projectStatusMachine(m *Machine, compact bool) Machine {
 	}
 	return copy
 }
+
+type EfficiencyMetrics struct {
+	IdleCompatibleGPUHours    *float64 `json:"idle_compatible_gpu_hours"`
+	UnjustifiedHostPins       int      `json:"unjustified_host_pins"`
+	NonProductionGPUBusyShare *float64 `json:"non_production_gpu_busy_share"`
+}
+
+func (r *EfficiencyReport) efficiencyMetrics() EfficiencyMetrics {
+	var m EfficiencyMetrics
+	for _, p := range r.Restrictions {
+		m.UnjustifiedHostPins += p.UnjustifiedHostPins
+	}
+	if u := r.Utilization; u != nil {
+		var idle, observed float64
+		for _, c := range u.Cards {
+			if c.Platform == "cpu" {
+				continue
+			}
+			for state, hours := range c.Hours {
+				if state != cardUnknown {
+					observed += hours
+				}
+			}
+			idle += c.Hours[cardIdleWorkWaiting]
+		}
+		if observed > 0 {
+			m.IdleCompatibleGPUHours = &idle
+		}
+		if u.nonProductionHours > 0 {
+			share := u.nonProductionBusyHours / u.nonProductionHours
+			m.NonProductionGPUBusyShare = &share
+		}
+	}
+	return m
+}
+
+func (r *EfficiencyReport) EfficiencyLines(project string) []string {
+	idle, pins, busy := "unknown", "unknown", "unknown"
+	if r != nil && r.Metrics != nil {
+		if hours := r.Metrics.IdleCompatibleGPUHours; hours != nil {
+			idle = fmt.Sprintf("%.1f", *hours)
+		}
+		count := r.Metrics.UnjustifiedHostPins
+		if project != "" {
+			count = 0
+			for _, p := range r.Restrictions {
+				if p.Project == project {
+					count = p.UnjustifiedHostPins
+					break
+				}
+			}
+		}
+		pins = fmt.Sprint(count)
+		if share := r.Metrics.NonProductionGPUBusyShare; share != nil {
+			busy = fmt.Sprintf("%.1f%%", *share*100)
+		}
+	}
+	return []string{idle + " idle GPU-hours while compatible work waited",
+		pins + " jobs naming a machine without a qualifying placement reason",
+		busy + " GPU busy share outside production activity"}
+}

@@ -276,6 +276,8 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 		now := a.Queue.clock.Now()
 		var err error
 		out.Utilization, err = a.Queue.slotReport(r.Context(), now.Add(-idleReportWindow), now, false)
+		metrics := out.efficiencyMetrics()
+		out.Metrics = &metrics
 		respondOperation(w, &out, err, "efficiency_unavailable")
 	})
 	mux.HandleFunc("GET /api/inspection", func(w http.ResponseWriter, r *http.Request) {

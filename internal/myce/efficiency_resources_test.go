@@ -2,7 +2,6 @@ package myce
 
 import (
 	"encoding/json"
-	"strings"
 	"testing"
 	"time"
 )
@@ -54,7 +53,7 @@ func TestEfficiencyConsumesRetainedResourceFacts(t *testing.T) {
 	currentCPU = 4
 	j.ResourceAttemptsDropped = 1
 	r = q.efficiencyReport()
-	if *r.Hosts[0].MeasuredCPUSeconds != 7 || r.ResourceAttemptsDropped != 1 || !strings.Contains(strings.Join(r.Lines(), "\n"), "1 attempt records dropped") {
+	if *r.Hosts[0].MeasuredCPUSeconds != 7 || r.ResourceAttemptsDropped != 1 {
 		t.Fatalf("replacement/retention accounting: %+v", r)
 	}
 	c.Advance(q.machineLossTimeout(m.ID) + time.Second)

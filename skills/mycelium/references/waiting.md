@@ -89,3 +89,7 @@ capacity. Python: `client.open_production_lease(...)` and
 For isolated validation, use `myce extension check --reserve` or
 `myce reserve add SELECTOR --job JOB_ID --owner OWNER --reason TEXT`, not a
 pause or higher class. `myce reserve list` shows them.
+
+`myce efficiency` prints the fleet's idle GPU-hours with compatible work waiting,
+jobs with unjustified machine names, and measured non-production GPU busy share.
+Use `myce status --sections idle --json` for the slot-level evidence.

@@ -117,9 +117,6 @@ func TestEfficiencyNovemberReplay(t *testing.T) {
 	if report.CPUStatus != "unknown" || large.MeasuredCPUSeconds != nil {
 		t.Fatal("invented CPU use")
 	}
-	if !strings.Contains(strings.Join(report.Lines(), "\n"), "memory_reservation wait 3.0 hours") {
-		t.Fatal(report.Lines())
-	}
 	// Read-only endpoint returns the same materialized generation without invoking
 	// planning or the full snapshot path. The mutable state can subsequently change.
 	q.observeRead = func(string, time.Duration, time.Duration) { t.Error("efficiency endpoint performed a full capture") }

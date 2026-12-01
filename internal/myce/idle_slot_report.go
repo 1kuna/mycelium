@@ -179,6 +179,12 @@ func (r *UtilizationReport) addSlot(ctx context.Context, c *CardUtilization, fro
 	}
 	hours := until.Sub(from).Hours()
 	c.Hours[state] += hours
+	if c.Platform != "cpu" && (detail.Activity == slotIdle || detail.Activity == slotRunning) {
+		r.nonProductionHours += hours
+		if detail.Activity == slotRunning {
+			r.nonProductionBusyHours += hours
+		}
+	}
 	switch state {
 	case cardIdleWorkWaiting:
 		addSlotHours(&c.IdleByReason, reason, hours)
