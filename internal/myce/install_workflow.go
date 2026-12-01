@@ -301,7 +301,6 @@ func planFreshInstall(ctx context.Context, options SetupOptions, probe MachinePr
 		}
 		client.HTTP.CloseIdleConnections()
 		c.Queue, c.JoiningFile, c.EnvironmentFile = client.URL, values.JoiningFile, ""
-		delete(explicit, "queue")
 	}
 	return c, nil
 }
