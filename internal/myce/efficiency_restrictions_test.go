@@ -2,7 +2,6 @@ package myce
 
 import (
 	"context"
-	"strings"
 	"testing"
 	"time"
 )
@@ -61,15 +60,6 @@ func TestEfficiencyRestrictionCost(t *testing.T) {
 	if p == nil || p.Jobs != 2 || p.HostRestricted != 1 || p.HostWaitSeconds != 2*3600 || p.HostStrandedJobs != 1 || p.Restricted != 1 || p.RestrictedWaitSeconds != 2*3600 || p.StrandedJobs != 1 || p.StrandedSeconds != 2*3600 || p.TypedMemory != 2 || p.TypedCores != 2 {
 		t.Fatalf("restrictions=%+v", q.efficiencyView.Restrictions)
 	}
-	text := strings.Join(q.efficiencyView.ProjectLines(waiting.Spec.Project), "\n")
-	for _, want := range []string{"named-host lists (pins): 1/2 (50%)", "plain queue wait 2.0 hours", "review allowed_machines and excluded_machines", "a linux/arm64 host has room", "stop typing host_memory_gb"} {
-		if !strings.Contains(text, want) {
-			t.Fatalf("missing %q in\n%s", want, text)
-		}
-	}
-	if strings.Contains(text, "idle") || strings.Contains(text, "busy") {
-		t.Fatalf("project view names a host:\n%s", text)
-	}
 	// Once the excluded host has no room, the stranded clock stops.
 	q.s.Machines["idle"].FreeCPUCores = 0
 	if err := q.updateEfficiencyDiagnostics(context.Background()); err != nil {
@@ -112,14 +102,5 @@ func TestEfficiencyRestrictionCountsAndPlainWait(t *testing.T) {
 	if q.s.Jobs["both"].Efficiency.Allocations[0].Seconds != 10 {
 		t.Fatal("wait report mutated resource accounting")
 	}
-	other := strings.Join((&EfficiencyReport{Restrictions: rows}).ProjectLines("other"), "\n")
-	if !strings.Contains(other, "named-host lists (pins): 0/1 (0%)") || !strings.Contains(other, "plain queue wait 0.0 hours") || strings.Contains(other, "drop targets") || strings.Contains(other, "targets cost") {
-		t.Fatalf("platform compatibility reported as pin cost: %s", other)
-	}
-	text := strings.Join((&EfficiencyReport{Restrictions: rows}).ProjectLines("demo"), "\n")
-	for _, want := range []string{"named-host lists (pins): 2/3 (67%)", "platform targets (software compatibility): 2/3 (67%)", "plain queue wait 2.0 hours", "1 stranded jobs now", "named-host counterfactual wait saving unavailable"} {
-		if !strings.Contains(text, want) {
-			t.Fatalf("missing %q in\n%s", want, text)
-		}
-	}
+
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -117,9 +118,6 @@ func TestEfficiencyNovemberReplay(t *testing.T) {
 	if report.CPUStatus != "unknown" || large.MeasuredCPUSeconds != nil {
 		t.Fatal("invented CPU use")
 	}
-	if !strings.Contains(strings.Join(report.Lines(), "\n"), "memory_reservation wait 3.0 hours") {
-		t.Fatal(report.Lines())
-	}
 	// Read-only endpoint returns the same materialized generation without invoking
 	// planning or the full snapshot path. The mutable state can subsequently change.
 	q.observeRead = func(string, time.Duration, time.Duration) { t.Error("efficiency endpoint performed a full capture") }
@@ -141,6 +139,9 @@ func TestEfficiencyNovemberReplay(t *testing.T) {
 		}
 		if snapshot.Efficiency == nil || !snapshot.Efficiency.At.Equal(report.At) || len(snapshot.Efficiency.Stranded) != 1 {
 			t.Fatalf("%s omitted the maintenance report", path)
+		}
+		if path == "/api/status?sections=efficiency" && (got.Metrics == nil || !reflect.DeepEqual(snapshot.Efficiency.Metrics, got.Metrics)) {
+			t.Fatalf("status and efficiency disagree on the fleet metrics: status=%+v efficiency=%+v", snapshot.Efficiency.Metrics, got.Metrics)
 		}
 	}
 	jobView, _, err := q.captureObservation(waiting.ID)

@@ -1,7 +1,6 @@
 package myce
 
 import (
-	"fmt"
 	"maps"
 	"slices"
 	"strings"
@@ -16,7 +15,8 @@ type ProjectRestrictions struct {
 	Project string `json:"project"`
 	Jobs    int    `json:"jobs"`
 	// Jobs naming hosts (allowed_machines or excluded_machines).
-	HostRestricted int `json:"host_restricted"`
+	HostRestricted      int `json:"host_restricted"`
+	UnjustifiedHostPins int `json:"unjustified_host_pins"`
 	// Plain wait for named-host jobs only, not software compatibility targets.
 	HostWaitSeconds float64 `json:"host_wait_seconds"`
 	// Distinct jobs with current capacity excluded only by named-host lists.
@@ -65,6 +65,9 @@ func (q *Queue) projectRestrictions(now time.Time, stranded []StrandedDemand) []
 		}
 		if len(s.AllowedMachines) > 0 || len(s.ExcludedMachines) > 0 {
 			p.HostRestricted++
+			if !s.hardHostPin() {
+				p.UnjustifiedHostPins++
+			}
 			p.HostWaitSeconds += restrictionQueueWait(j, now)
 		}
 		if len(s.Targets) > 0 {
@@ -192,63 +195,6 @@ func (p *ProjectRestrictions) advice() []string {
 	return advice
 }
 
-func (p ProjectRestrictions) lines(indent string) []string {
-	if p.Jobs == 0 {
-		return nil
-	}
-	share := func(n int) string { return fmt.Sprintf("%d/%d (%.0f%%)", n, p.Jobs, 100*float64(n)/float64(p.Jobs)) }
-	memory, cores := "no learned peak yet", "no observed peak yet"
-	if p.MemoryOverPeakGB != nil {
-		memory = fmt.Sprintf("%+.1f GiB from learned peak over %d", *p.MemoryOverPeakGB, p.MemoryCompared)
-	}
-	if p.CoresOverPeakCores != nil {
-		cores = fmt.Sprintf("%+.1f from observed peak over %d", *p.CoresOverPeakCores, p.CoresCompared)
-	}
-	lines := []string{
-		fmt.Sprintf("%sproject %s named-host lists (pins): %s retained jobs; plain queue wait %.1f hours; %d stranded jobs now (capacity fits with host lists removed, platform targets preserved)", indent, p.Project, share(p.HostRestricted), p.HostWaitSeconds/3600, p.HostStrandedJobs),
-		fmt.Sprintf("%sproject %s platform targets (software compatibility): %s; counted separately from named-host pins", indent, p.Project, share(p.Targeted)),
-		fmt.Sprintf("%sproject %s typed sizing: host_memory_gb %s, %s; cpu_cores %s, %s", indent, p.Project, share(p.TypedMemory), memory, share(p.TypedCores), cores),
-	}
-	lines = append(lines, indent+"  named-host counterfactual wait saving unavailable; plain wait does not establish pin cost")
-	for _, a := range p.Advice {
-		lines = append(lines, indent+"  advice: "+a)
-	}
-	return lines
-}
-
-// ProjectLines is the compact per-project view: waits, steering cost and
-// advice, without host rows.
-func (r *EfficiencyReport) ProjectLines(project string) []string {
-	if r == nil {
-		return nil
-	}
-	lines := []string{fmt.Sprintf("efficiency for project %s at %s", project, r.At.UTC().Format(time.RFC3339))}
-	for _, p := range r.Projects {
-		if p.Project != project {
-			continue
-		}
-		for _, category := range slices.Sorted(maps.Keys(p.Seconds)) {
-			lines = append(lines, fmt.Sprintf("  %s wait %.1f hours", category, p.Seconds[category]/3600))
-		}
-	}
-	found := false
-	for _, p := range r.Restrictions {
-		if p.Project == project {
-			found = true
-			lines = append(lines, p.lines("  ")...)
-		}
-	}
-	if !found {
-		lines = append(lines, "  no retained jobs for this project")
-	}
-	for _, p := range r.Portability {
-		if p.Project == project {
-			lines = append(lines, p.line())
-		}
-	}
-	return lines
-}
-
 // ProjectPortability counts jobs that could use an idle target after a port.
 // Room describes one host, since competing jobs cannot each claim it in full.
 type ProjectPortability struct {
@@ -261,11 +207,6 @@ type projectPortabilityKey struct {
 	project string
 	target  ExecutionTarget
 	change  string
-}
-
-func (p ProjectPortability) line() string {
-	return fmt.Sprintf("  project %s: %d waiting jobs could use idle %s with a qualified %s (%s on one host)",
-		p.Project, p.WaitingJobs, p.Room.idlePlatform(), p.Room.Change, p.Room.room())
 }
 
 // A platform label for advice: operating system, architecture and

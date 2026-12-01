@@ -1009,10 +1009,8 @@ func (q *Queue) statusSnapshotGeneration(options *statusOptions, contexts ...con
 	if err == nil && options != nil && contains(options.sections, "idle") {
 		out.Idle, err = q.readIdleStatus(ctx, options, out.Now)
 	}
-	if err == nil && options != nil && contains(options.sections, "efficiency") && out.Efficiency != nil {
-		report := *out.Efficiency
-		report.Utilization, err = q.slotReport(ctx, out.Now.Add(-idleReportWindow), out.Now, false)
-		out.Efficiency = &report
+	if err == nil && options != nil && contains(options.sections, "efficiency") {
+		out.Efficiency, err = q.efficiencyStatus(ctx, out.Efficiency, out.Now)
 	}
 	trimStatusSections(&out, options)
 	if options != nil && !options.full {

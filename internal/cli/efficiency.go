@@ -11,7 +11,7 @@ import (
 
 func (a CLI) efficiency(ctx context.Context, args []string) error {
 	f, auth := a.flags("efficiency")
-	project := f.String("project", "", "show one project's waits and advice")
+	project := f.String("project", "", "count named-machine jobs for one project")
 	asJSON := f.Bool("json", false, "write JSON")
 	if err := f.Parse(args); err != nil {
 		return err
@@ -31,11 +31,5 @@ func (a CLI) efficiency(ctx context.Context, args []string) error {
 	if *asJSON {
 		return json.NewEncoder(a.Out).Encode(report)
 	}
-	if report == nil {
-		return a.lines([]string{"efficiency: unknown (awaiting maintenance observation)"})
-	}
-	if *project != "" {
-		return a.lines(report.ProjectLines(*project))
-	}
-	return a.lines(report.Lines())
+	return a.lines(report.EfficiencyLines(*project))
 }

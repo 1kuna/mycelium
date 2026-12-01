@@ -1,7 +1,6 @@
 package myce
 
 import (
-	"fmt"
 	"time"
 )
 
@@ -87,31 +86,4 @@ func (q *Queue) efficiencyIOPressure(now time.Time) map[string]*IOPressure {
 		byHost[host] = &p
 	}
 	return byHost
-}
-
-func efficiencyCPUWords(a ResourceIntegral) string {
-	if a.MeasuredCPUSeconds == nil {
-		return "CPU use unknown"
-	}
-	bound := ""
-	if a.CPULowerBound {
-		bound = " (lower bound)"
-	}
-	return fmt.Sprintf("CPU %.1f core-s%s over %.1fs in %d observed attempt windows; reservation %.1f core-s since accounting began",
-		*a.MeasuredCPUSeconds, bound, a.CPUObservedElapsedSeconds, a.CPUObservedAttempts, a.ReservedCPUSeconds)
-}
-
-func efficiencyIOWords(a ResourceIntegral) string {
-	read, write := "unknown", "unknown"
-	if a.ReadBytes != nil {
-		read = fmt.Sprintf("%d B", *a.ReadBytes)
-	}
-	if a.WriteBytes != nil {
-		write = fmt.Sprintf("%d B", *a.WriteBytes)
-	}
-	bound := ""
-	if a.IOLowerBound {
-		bound = " (lower bound)"
-	}
-	return fmt.Sprintf("I/O read %s, write %s%s", read, write, bound)
 }
