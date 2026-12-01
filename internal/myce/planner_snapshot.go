@@ -2,6 +2,7 @@ package myce
 
 import (
 	"cmp"
+	"context"
 	"fmt"
 	"maps"
 	"math"
@@ -41,7 +42,7 @@ func (q *Queue) checkinPlannerOffers(m *Machine, reply *Reply, timing *queueUpda
 	// exclusive turn while projecting and leave offer mutation to the lock.
 	_ = q.withoutQueueMutex(queueWriteJournaled, timing, true, func() error {
 		var snapshot planner.Snapshot
-		snapshot, projected = q.projectPlacement(q.plannerReports(), offers)
+		snapshot, projected = q.buildPlacement(q.plannerReports(), offers)
 		plan = planner.Place(snapshot, q.clock)
 		return nil
 	})
@@ -100,7 +101,23 @@ func (q *Queue) checkinPlannerOffers(m *Machine, reply *Reply, timing *queueUpda
 	}
 }
 
-func (q *Queue) projectPlacement(reports []*Machine, offers map[plannerRoute]plannerOffer, only ...*Job) (planner.Snapshot, *placementScan) {
+// projectPlacement gives the background planner one committed generation and
+// one clock reading. Admission helpers use a projection-local sizing cache.
+func projectPlacement(ctx context.Context, view *publishedReadIndex, at time.Time) (planner.Snapshot, map[plannerRoute]plannerOffer, error) {
+	q, err := view.capture.detachedQueue(ctx, at, nil, func(g *readGeneration) (state, *queueRecords, error) {
+		s, err := g.liveInputs(ctx)
+		return s, nil, err
+	})
+	if err != nil {
+		return planner.Snapshot{}, nil, err
+	}
+	offers := make(map[plannerRoute]plannerOffer)
+	snapshot, _ := q.buildPlacement(q.plannerReports(), offers)
+	slices.SortFunc(snapshot.Jobs, func(a, b planner.Job) int { return cmp.Compare(a.ID, b.ID) })
+	return snapshot, offers, ctx.Err()
+}
+
+func (q *Queue) buildPlacement(reports []*Machine, offers map[plannerRoute]plannerOffer, only ...*Job) (planner.Snapshot, *placementScan) {
 	var s planner.Snapshot
 	targets := make(map[string][]*Machine, len(reports))
 	previous := q.memoryPlanning

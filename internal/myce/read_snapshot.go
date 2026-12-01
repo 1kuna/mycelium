@@ -901,13 +901,24 @@ func (q *Queue) freezeReadCapture() *committedReadCapture {
 		simulation: q.simulation, lossTimeouts: q.lossTimeouts, productionInfrastructureRetries: q.productionInfrastructureRetries,
 		networkQuiet: q.networkQuiet, root: q.root, files: q.files, fileCheckpoints: q.fileCheckpoints, diskHost: q.diskHost, controlCPU: q.controlCPU, fileRetention: q.fileRetention, hostMemorySamples: q.readSamples, memoryEvidence: q.memoryEvidence, detachedRead: true}
 	source.hostMemoryLedgers = q.hostMemoryLedgers
+	source.sharedFilesBlocked = !q.sharedFilesReady()
+	q.fleetCadenceMu.Lock()
+	if len(q.fleetCadence) > 0 {
+		source.fleetCadence = make(map[string]*fleetProofCadence, len(q.fleetCadence))
+		for session, cadence := range q.fleetCadence {
+			copy := *cadence
+			source.fleetCadence[session] = &copy
+		}
+	}
+	q.fleetCadenceMu.Unlock()
 	ledgers := make(map[string]observationMachineLedger, len(q.s.Machines))
 	fresh := make(map[string]readFreshness, len(q.s.Machines))
 	for key, m := range q.s.Machines {
 		ledgers[key] = observationMachineLedger{healthDelivery: q.freezeHostHealthDelivery(m),
 			toolInventory: m.toolInventory, cpuLedger: m.cpuLedger, cpuCapacityBeforeControl: m.cpuCapacityBeforeControl,
 			memoryShadow: m.MemoryShadow, ramOwners: m.ramOwners,
-			modelReservationDebtGB: m.modelReservationDebtGB, hostReservationDebtGB: m.hostReservationDebtGB}
+			modelReservationDebtGB: m.modelReservationDebtGB, hostReservationDebtGB: m.hostReservationDebtGB, hostMemoryIdleBurstGB: m.hostMemoryIdleBurstGB,
+			hostMemoryAllowanceActive: m.hostMemoryAllowanceActive, hostRAMGateSeen: m.hostRAMGateSeen}
 		fresh[key] = readFreshness{m.LastSeen, q.unreported[key]}
 	}
 	return &committedReadCapture{generation: generation, models: models, environments: environments, runtime: runtime, source: source,
@@ -1064,6 +1075,9 @@ func (capture *committedReadCapture) detachedQueue(ctx context.Context, readAt t
 		restartUntil: contact.restartUntil, restartGraceDuration: contact.restartGraceDuration, restartService: contact.restartService, networkQuiet: base.networkQuiet, root: base.root, files: base.files, fileRetention: base.fileRetention, hostMemorySamples: base.hostMemorySamples,
 		contacts: contact.contacts, memoryEvidence: base.memoryEvidence, detachedRead: true}
 	source.hostMemoryLedgers = base.hostMemoryLedgers
+	source.sharedFilesBlocked = base.sharedFilesBlocked
+	source.fileCheckpoints, source.diskHost = base.fileCheckpoints, base.diskHost
+	source.fleetCadence = base.fleetCadence
 	if contact.mu.control != nil {
 		source.mu.control = &controlClock{clock: source.clock.Now, at: source.clock.Now(), opportunity: contact.controlNow()}
 	}
@@ -1095,6 +1109,8 @@ func (capture *committedReadCapture) detachedQueue(ctx context.Context, readAt t
 		copy.MemoryShadow, copy.ramOwners = l.memoryShadow, l.ramOwners
 		copy.modelReservationDebtGB = l.modelReservationDebtGB
 		copy.hostReservationDebtGB = l.hostReservationDebtGB
+		copy.hostMemoryIdleBurstGB, copy.hostMemoryAllowanceActive = l.hostMemoryIdleBurstGB, l.hostMemoryAllowanceActive
+		copy.hostRAMGateSeen = l.hostRAMGateSeen
 		source.s.Machines[key] = &copy
 	}
 	return source, nil

@@ -1,6 +1,11 @@
 package myce
 
-import "testing"
+import (
+	"reflect"
+	"testing"
+
+	"mycelium/internal/planner"
+)
 
 func TestCheckinOffersAllFittingJobs(t *testing.T) {
 	q, _ := fixture(t)
@@ -62,5 +67,48 @@ func TestCheckinBatchesOffersAfterRestoredPeersReport(t *testing.T) {
 	check(t, q, peer, nil)
 	if next := check(t, q, worker, nil); len(next.Attempts) != 3 {
 		t.Fatalf("check-in after reconciliation offered %d of three jobs", len(next.Attempts))
+	}
+}
+
+func TestProjectPlacementUsesPinnedCommit(t *testing.T) {
+	q, clock := fixture(t)
+	worker := cpuBackfillMachine("worker", 32)
+	check(t, q, worker, nil)
+	spec := spec("experiment")
+	spec.Resumable = false
+	spec.Needs = ResourceNeeds{CPUCores: 1, HostMemoryGB: 1, Platform: Platform{Required: []string{"cpu"}}}
+	j := submit(t, q, spec)
+	view := q.publishedReads.Load()
+	at := clock.Now()
+	read := func(view *publishedReadIndex) planner.Plan {
+		t.Helper()
+		s, offers, err := projectPlacement(t.Context(), view, at)
+		if err != nil {
+			t.Fatal(err)
+		}
+		plan := planner.Place(s, observationClock{at})
+		for _, start := range plan.Starts {
+			if offer := offers[plannerRoute{start.Job, start.Machine, start.Variant}]; offer.job == nil || offer.target == nil {
+				t.Fatalf("no projected offer for %+v", start)
+			}
+		}
+		return plan
+	}
+
+	pinned := read(view)
+	if len(pinned.Starts) != 1 || pinned.Starts[0].Job != j.ID {
+		t.Fatalf("published waiting job has no offer: %+v", pinned)
+	}
+	reply := check(t, q, worker, nil)
+	if len(reply.Attempts) != 1 || reply.Attempts[0].ID != j.ID {
+		t.Fatalf("check-in did not agree with projection: %+v", reply.Attempts)
+	}
+	if latest := read(q.publishedReads.Load()); len(latest.Starts) != 0 {
+		t.Fatalf("published assignment is still waiting: %+v", latest)
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if again := read(view); !reflect.DeepEqual(again, pinned) {
+		t.Fatalf("pinned plan changed during a later writer turn: %+v", again)
 	}
 }

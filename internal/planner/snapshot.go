@@ -185,6 +185,7 @@ type Start struct {
 	Cores                 int
 	RAM                   int64
 	DeviceRAM             []int64 // Parallel to Devices on discrete hardware.
+	DiskBytes             map[string]int64
 }
 
 // CardRelease selects eligible co-tenants whose exact stops free a card.

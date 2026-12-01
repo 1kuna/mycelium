@@ -150,6 +150,7 @@ type Queue struct {
 	readRuntime          *observationState
 	readSamples          map[string]map[attemptKey]hostMemorySample
 	detachedRead         bool          // Private immutable source: never owns the live writer mutex.
+	sharedFilesBlocked   bool          // Committed file-store availability for a detached reader.
 	hostHealthReports    atomic.Uint64 // Queue receipt order; never worker wall time.
 	requestBudgets       requestBudgets
 	checkinService       recentCheckinService
@@ -689,7 +690,7 @@ func (q *Queue) checkpointsAvailable() bool { return q.simulation || q.nasAvaila
 // Caller holds q.mu. A plain job can use authority during a file-store
 // outage. Jobs depending on bulk custody wait before the first payload start.
 func (q *Queue) sharedFilesReady() bool {
-	return q.sharedWriter == nil || q.files != nil && !q.sharedWriter.storageFault.Load()
+	return !q.sharedFilesBlocked && (q.sharedWriter == nil || q.files != nil && !q.sharedWriter.storageFault.Load())
 }
 
 func (q *Queue) sharedFileHold(j *Job) bool { return !q.sharedFilesReady() && jobNeedsSharedFiles(j) }
