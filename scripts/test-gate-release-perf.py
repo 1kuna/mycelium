@@ -20,13 +20,17 @@ def report(load, checkins=(5, 7, 10), jobs=None, offer_round=None):
             "checkin_ns": [ms * 1_000_000 for ms in checkins],
             "jobs": jobs,
             "offer_round": {job: 1 for job, dest in jobs.items() if dest} if offer_round is None else offer_round,
-            "workers": 1}
+            "workers": 5,
+            "first_offer_ns": (load + 1) * 1_000_000_000,
+            "mixed_checkin_ns": [100_000_000] * 150,
+            "mixed_submit_ns": [400_000_000] * 15,
+            "mixed_refusals": 0}
 
 
 class ReplayGate(unittest.TestCase):
-    def verdict(self, old, new):
+    def verdict(self, old, new, *, queue_core=False):
         output = io.StringIO()
-        passed = gate.compare(old, new, output)
+        passed = gate.compare(old, new, output, queue_core=queue_core)
         return passed, output.getvalue()
 
     def test_incident_startup_regression_fails(self):
@@ -73,6 +77,27 @@ class ReplayGate(unittest.TestCase):
         passed, output = self.verdict(old, report(14, offer_round={"job-1": 3}))
         self.assertFalse(passed)
         self.assertIn("worker-a (2) -> worker-a (3) REGRESSION (later offer)", output)
+
+    def test_swap_demands_absolute_mixed_targets_and_restart(self):
+        old = report(14)
+        new = report(14)
+        self.assertTrue(self.verdict(old, new, queue_core=True)[0])
+        for key, invalid in (
+            ("mixed_checkin_ns", [250_000_000] * 150),
+            ("mixed_submit_ns", [1_000_000_000] * 15),
+            ("first_offer_ns", old["first_offer_ns"] + 1),
+            ("first_offer_ns", 0),
+        ):
+            with self.subTest(key=key, invalid=invalid[:1] if isinstance(invalid, list) else invalid):
+                candidate = {**new, key: invalid}
+                self.assertTrue(self.verdict(old, candidate)[0])
+                self.assertFalse(self.verdict(old, candidate, queue_core=True)[0])
+
+    def test_incomplete_or_refused_mixed_traffic_fails_any_release(self):
+        old = report(14)
+        for update in ({"mixed_submit_ns": [1] * 14}, {"mixed_refusals": 1}):
+            with self.subTest(update=update):
+                self.assertFalse(self.verdict(old, {**old, **update})[0])
 
     def test_input_refuses_active_checkout_and_open_databases(self):
         with tempfile.TemporaryDirectory() as d:
