@@ -277,26 +277,21 @@ func (q *Queue) recordEnginePreemption(s *ModelSlot, demand *Job) {
 	}
 	s.PriorityStop = q.preemption(demand, obligationKey(HostObligation{Engine: &HostEngineExecution{Machine: s.Machine, Session: s.Session, Model: s.Model, Device: s.Device, Attempt: s.Attempt}}))
 }
-func (q *Queue) preemptSlot(s *ModelSlot, demand *Job) {
-	q.preemptObligation(HostObligation{Engine: &HostEngineExecution{Machine: s.Machine, Session: s.Session, Model: s.Model, Device: s.Device, Attempt: s.Attempt}}, demand)
-}
-func (q *Queue) preemptPreparations(m *Machine, demand *Job) {
-	for _, p := range q.hostObligations(hostID(m)) {
-		if p.Launch != nil && p.Launch.Machine == m.ID && p.Launch.Session == m.Session {
-			l := *p.Launch
-			// Preparation shared with the winner inherits its tier. Stopping a
-			// build that the replacement also needs cannot release useful capacity.
-			if q.preparationShared(m, demand, &l) && l.PriorityStop == nil {
-				if l.Spec == nil || q.comparePriority(demand.Spec, *l.Spec) < 0 {
-					spec := Spec{Project: demand.Spec.Project, Class: demand.Spec.Class, Priority: demand.Spec.Priority}
-					l.Spec, l.Demand = &spec, demand.ID
-					q.s.PreparationPlans[l.Attempt] = l
-				}
-				continue
-			}
-			q.preemptObligation(p, demand)
-		}
+func (q *Queue) applyPreparationRelease(m *Machine, o HostObligation, demand *Job) {
+	l, ok := q.s.PreparationPlans[o.Launch.Attempt]
+	if !ok || l.Session != m.Session || l.Machine != m.ID {
+		return
 	}
+	// A preparation shared with the winning demand inherits its tier.
+	if q.preparationShared(m, demand, &l) && l.PriorityStop == nil {
+		if l.Spec == nil || q.comparePriority(demand.Spec, *l.Spec) < 0 {
+			l.Spec = &Spec{Project: demand.Spec.Project, Class: demand.Spec.Class, Priority: demand.Spec.Priority}
+			l.Demand = demand.ID
+			q.s.PreparationPlans[l.Attempt] = l
+		}
+		return
+	}
+	q.preemptObligation(o, demand)
 }
 func (q *Queue) preparationStopping(m *Machine) bool {
 	for _, l := range q.s.PreparationPlans {

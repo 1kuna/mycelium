@@ -40,15 +40,14 @@ func (q *Queue) buildCandidates(m *Machine, scans ...*placementScan) *candidateS
 	defer func() { q.memoryPlanning = previous }()
 	s := &candidateSet{q: q, m: m, jobs: make([]*Job, 0, len(q.liveJobs()))}
 	s.resources = map[batchResourceKey]batchResourceRoom{}
-	fence := q.groupDemandFence(m)
+	if scan.groupFences == nil {
+		scan.groupFences = make(map[*Machine]*Job)
+	}
+	if _, known := scan.groupFences[m]; !known {
+		scan.groupFences[m] = q.groupDemandFence(m)
+	}
 	for _, j := range q.liveJobs() {
-		if fence != nil && j.ID != fence.ID && q.comparePriority(j.Spec, fence.Spec) >= 0 {
-
-			continue
-		}
-		// A host fence can only withhold an otherwise fitting candidate. Fully
-		// occupied targets need no global backlog/target memory-sizing pass.
-		candidate := q.batchCandidateWithResources(j, m, s.resources, scan)
+		candidate, _ := q.plannerCandidate(j, m, scan, s.resources)
 		if candidate != nil && !(q.hostBackfillAllows(candidate, m, q.hostBackfillFences(scan)[hostID(m)])) {
 			candidate = nil
 		}

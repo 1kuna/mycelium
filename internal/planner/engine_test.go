@@ -3,13 +3,13 @@ package planner
 import "testing"
 
 func TestPlaceEnginePrefersFreeLoadThenReadyEngine(t *testing.T) {
-	ready := ReleaseRoute{ID: "ready", Machine: "a", Stops: 1, Disruptions: 1}
+	ready := ReleaseRoute{ID: "ready", Machine: "a", Stops: 1, Disruptions: 1, Moves: []Move{{Job: "victim"}}}
 	cold := ReleaseRoute{ID: "cold", Machine: "b", Readiness: 2}
 	p := Place(Snapshot{ReleaseRoutes: []ReleaseRoute{ready, cold}}, &testClock{})
-	if p.ReleaseRoute != cold.ID {
+	if p.ReleaseRoute != cold.ID || len(p.Moves) != 0 {
 		t.Fatalf("free load displaced by an interrupting call: %+v", p)
 	}
-	ready.Stops, ready.Disruptions = 0, 0
+	ready.Stops, ready.Disruptions, ready.Moves = 0, 0, nil
 	p = Place(Snapshot{ReleaseRoutes: []ReleaseRoute{cold, ready}}, &testClock{})
 	if p.ReleaseRoute != ready.ID {
 		t.Fatalf("ready engine did not win among free routes: %+v", p)
@@ -33,5 +33,22 @@ func TestReleaseRoutePrioritizesCustodyOverCompletion(t *testing.T) {
 				t.Fatalf("selected %q, want %q", got, test.want)
 			}
 		})
+	}
+}
+
+func TestPreferPreparation(t *testing.T) {
+	a := PreparationRoute{Completion: Completion{Known: true, Target: "a", Seconds: 10}}
+	b := PreparationRoute{Completion: Completion{Known: true, Target: "b", Seconds: 10}}
+	if PreferPreparation(a, b, false) || !PreferPreparation(a, b, true) {
+		t.Fatal("an active preparation must survive a stable-key tie")
+	}
+	a.Completion.Seconds = 20
+	a.Host.Known = true
+	if !PreferPreparation(a, b, false) {
+		t.Fatal("known, cheaper hardware should precede measured completion")
+	}
+	b.Host.Known = true
+	if PreferPreparation(a, b, true) {
+		t.Fatal("measured completion should break an otherwise equal route")
 	}
 }

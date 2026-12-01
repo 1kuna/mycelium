@@ -587,14 +587,15 @@ func (q *Queue) planModels() {
 			plans[target] = p
 			routes = append(routes, planner.ReleaseRoute{ID: target, Machine: m.ID, Host: plannerHostValue(q.placementValues(scan)[hostID(m)]),
 				RecheckRAM: p.poolRecheck, Stops: p.stops, Disruptions: p.cost,
-				Readiness: q.modelReadiness(c.Model, m), TransferSeconds: q.loadSeconds(c.Model, m)})
+				Readiness: q.modelReadiness(c.Model, m), TransferSeconds: q.loadSeconds(c.Model, m), Moves: q.releaseMoves(p, c.ID)})
 		}
 		attempted[c.ID] = true
-		best := plans[planner.Place(planner.Snapshot{ReleaseRoutes: routes}, q.clock).ReleaseRoute]
+		plan := planner.Place(planner.Snapshot{ReleaseRoutes: routes}, q.clock)
+		best := plans[plan.ReleaseRoute]
 		if best == nil {
 			continue
 		}
-		q.applyPlacement(best, demand)
+		q.applyPlacement(best, demand, plan.Moves)
 		m := best.machine
 		if !q.deviceTiersSettled(m, demand, true) {
 			continue
@@ -1382,7 +1383,7 @@ func (q *Queue) makeBatchRoom(id string, winners map[string]*Job, scan *placemen
 			continue
 		}
 		plans[target] = p
-		routes = append(routes, planner.ReleaseRoute{ID: target, RecheckRAM: p.poolRecheck, Stops: p.stops, Disruptions: p.cost})
+		routes = append(routes, planner.ReleaseRoute{ID: target, RecheckRAM: p.poolRecheck, Stops: p.stops, Disruptions: p.cost, Moves: q.releaseMoves(p, winner.ID)})
 	}
 	if len(routes) > 1 {
 		values := q.placementValues(scan)
@@ -1394,8 +1395,8 @@ func (q *Queue) makeBatchRoom(id string, winners map[string]*Job, scan *placemen
 			r.Completion = &estimate
 		}
 	}
-	target := planner.Place(planner.Snapshot{ReleaseRoutes: routes}, q.clock).ReleaseRoute
-	best, selected := plans[target], winners[target]
+	plan := planner.Place(planner.Snapshot{ReleaseRoutes: routes}, q.clock)
+	best, selected := plans[plan.ReleaseRoute], winners[plan.ReleaseRoute]
 	if best == nil {
 		return "", false
 	}
@@ -1410,7 +1411,7 @@ func (q *Queue) makeBatchRoom(id string, winners map[string]*Job, scan *placemen
 			live.PreemptionPlacement = &PreemptionPlacement{Machine: best.machine.ID, Session: best.machine.Session, Device: best.machine.Device}
 		}
 	}
-	q.applyPlacement(best, selected)
+	q.applyPlacement(best, selected, plan.Moves)
 	if changed {
 		q.retainPlacementReleases(best, q.touchJob(id))
 	}

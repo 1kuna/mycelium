@@ -297,7 +297,7 @@ func BenchmarkQueueIdleMaintenance(b *testing.B) {
 	b.Run("efficiency_capture", func(b *testing.B) {
 		b.ReportAllocs()
 		for b.Loop() {
-			if _, _, err := q.captureObservationInputs("", nil, true, ctx); err != nil {
+			if _, err := q.prepareEfficiencyDiagnostics(ctx); err != nil {
 				b.Fatal(err)
 			}
 		}

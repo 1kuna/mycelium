@@ -214,38 +214,9 @@ func (q *Queue) completionOn(j *Job, m *Machine) planner.Completion {
 		seconds = j.Spec.ExpectedMinutes * 60
 	}
 	c := planner.Completion{Known: known, Group: e.group, Seconds: q.interruptionAdjustedSeconds(j, m, seconds), Target: targetKey(m)}
-	if known && m.GPU != "cpu" && m.Devices != nil && len(m.group) == 0 {
+	if m.GPU != "cpu" && m.Devices != nil && len(m.group) == 0 {
 		use := q.deviceUseOn(m)
 		c.DeviceHost, c.LastUsed, c.Assignments = hostID(m), use.LastAssignedAt, use.Assignments
 	}
 	return c
-}
-
-func (q *Queue) completionBetter(j *Job, a, b *Machine, stableTie ...bool) (better, known bool) {
-	rank, known := planner.CompareCompletion(q.completionOn(j, a), q.completionOn(j, b), len(stableTie) == 0 || stableTie[0])
-	return rank < 0, known
-}
-
-func (q *Queue) capabilityPlacementBetter(j *Job, a, b *Machine, scans ...*placementScan) bool {
-	return q.capabilityPlacementBetterWithTie(j, a, b, true, scans...)
-}
-
-func (q *Queue) capabilityPlacementBetterWithTie(j *Job, a, b *Machine, allowTie bool, scans ...*placementScan) bool {
-	value, knownValue := q.valueCompare(a, b, scans...)
-	if value != 0 {
-		return value < 0
-	}
-	if j.Spec.Needs.cpuOnly() && (a.GPU == "cpu") != (b.GPU == "cpu") {
-		return a.GPU == "cpu"
-	}
-	if a.batchTenants != b.batchTenants {
-		return a.batchTenants < b.batchTenants // An idle card beats sharing a busy one (#538).
-	}
-	if better, known := q.completionBetter(j, a, b, allowTie); known {
-		return better
-	}
-	if knownValue {
-		return allowTie && q.deviceUseTieBetter(a, b, targetKey(a) < targetKey(b))
-	}
-	return false
 }

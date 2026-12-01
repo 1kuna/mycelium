@@ -35,17 +35,16 @@ func (q *Queue) prepareEfficiencyDiagnostics(ctx context.Context) (*efficiencyDi
 		return nil, nil
 	}
 	at := q.clock.Now()
-	source := q
+	var v *Queue
+	var err error
 	if index := q.publishedReads.Load(); index != nil && !q.unpublishedRecords() {
-		// Read the committed generation even if a writer holds a speculative
-		// journal. The report owns its derived values.
-		var err error
-		source, err = index.capture.readQueue(ctx, "", at, nil)
-		if err != nil {
-			return nil, err
+		v, err = index.capture.readQueue(ctx, "", at, nil)
+		if err == nil {
+			v.observationLive = v.records.live
 		}
+	} else {
+		v, _, err = q.captureObservation("", ctx)
 	}
-	v, _, err := source.captureObservationInputs("", nil, true, ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -70,7 +69,7 @@ func (q *Queue) prepareEfficiencyDiagnostics(ctx context.Context) (*efficiencyDi
 	}
 	snapshot, scan := v.buildPlacement(v.plannerReports(), make(map[plannerRoute]plannerOffer))
 	plan := planner.Place(snapshot, v.clock)
-	return &efficiencyDiagnostics{report: r, placement: v.placementDiagnostics(plan, scan)}, nil
+	return &efficiencyDiagnostics{report: r, placement: v.placementDiagnostics(snapshot, plan, scan)}, nil
 }
 
 func (q *Queue) publishEfficiencyDiagnostics(d *efficiencyDiagnostics) {

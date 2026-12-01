@@ -115,93 +115,10 @@ func (q *Queue) detectIncidentHealth() {
 		q.observeHealth(key, r.active() && r.ReadyAt == nil && !now.Before(r.ExpiresAt), 0,
 			HealthAlert{Kind: "reservation_never_ready", Host: r.Target.Host, Reservation: id, JobID: r.Job})
 	}
-	// The envelope pass changes health conditions only. Share retained
-	// evidence across its permanent-capacity views, then discard it before
-	// another queue mutation can change history or inventory.
-	previous := q.memoryPlanning
-	q.memoryPlanning = newMemoryPlanningCache()
-	defer func() { q.memoryPlanning = previous }()
-	for _, j := range q.liveJobs() {
-		if j.State == "queued" && !cancelled(j) && (j.Spec.Needs.Memory == "auto" || j.Spec.extensionJob()) {
-			key := envelopeHealthKey(j)
-			if seen[key] {
-				continue
-			}
-			seen[key] = true
-			q.observeEnvelopeHealth(j, false)
+	for key := range q.s.Health.Conditions {
+		if !seen[key] && (strings.HasPrefix(key, "stale-flaps/") || strings.HasPrefix(key, "teardown-faults/") ||
+			strings.HasPrefix(key, "reservation-never-ready/")) {
+			q.observeHealth(key, false, 0, HealthAlert{})
 		}
 	}
-	for key, c := range q.s.Health.Conditions {
-		switch {
-		case strings.HasPrefix(key, "learned-envelope/"):
-			if !seen[key] && c.Envelope != nil {
-				q.observeEnvelopeHealth(c.Envelope, true)
-			} else if !seen[key] {
-				q.observeHealth(key, false, 0, HealthAlert{})
-				delete(q.s.Health.Conditions, key)
-			}
-		case strings.HasPrefix(key, "stale-flaps/"), strings.HasPrefix(key, "teardown-faults/"), strings.HasPrefix(key, "reservation-never-ready/"):
-			if !seen[key] {
-				q.observeHealth(key, false, 0, HealthAlert{})
-			}
-		}
-	}
-}
-
-func envelopeHealthKey(j *Job) string {
-	s := j.Spec
-	s.SubmissionKey, s.RequireTarget = "", false
-	return "learned-envelope/" + identityHash(s)
-}
-
-// Reuse permanent target qualification. A memory-free probe must pass every
-// other predicate: wrong platforms, missing tools/recipes and cores are not
-// learned-envelope incidents. A fitting peer excludes temporary occupancy.
-func (q *Queue) learnedEnvelopeOversized(j *Job) bool {
-	eligible, allOversized := false, true
-	q.evaluateTargets(j, func(_ targetFit, candidate *Job, m *Machine) bool {
-		if !q.jobAllowsMachine(j, m.ID) {
-			return true
-		}
-		probe := *candidate
-		probe.MemoryEnvelope = nil
-		probe.Spec.Needs.MemoryGB, probe.Spec.Needs.HostMemoryGB = 0, minimumHostMemoryGB
-		if len(m.groupMembers) > 0 {
-			probe.Spec.Needs.MemoryGB = m.groupFloorGB + minimumHostMemoryGB
-		}
-		if !q.fitsResources(&probe, m, m.TotalMemoryGB) || !hostFits(m, 0, minimumHostMemoryGB) {
-			return true
-		}
-		eligible = true
-
-		pool := memoryPools(candidate)
-		learned := pool.RAM.Evidence.Runs > 0 || pool.Card != nil && pool.Card.Evidence.Runs > 0
-		oversized := learned && (!hostFits(m, candidate.Spec.Needs.MemoryGB, candidate.Spec.Needs.HostMemoryGB) ||
-			candidate.Spec.Needs.MemoryGB > m.TotalMemoryGB || !capabilityFits(candidate, m))
-		allOversized = allOversized && oversized
-		return allOversized
-	})
-	return eligible && allOversized
-}
-
-func (q *Queue) observeEnvelopeHealth(j *Job, refused bool) {
-	key := envelopeHealthKey(j)
-	bad := q.learnedEnvelopeOversized(j)
-	if !bad {
-		delete(q.s.Health.Conditions, key)
-		return
-	}
-	e := HealthAlert{Kind: "learned_envelope_exceeds_allowances", Project: j.Spec.Project}
-	if !refused {
-		e.JobID = j.ID
-	}
-	q.observeHealth(key, bad, 0, e)
-	c := q.s.Health.Conditions[key]
-	if bad && refused && c.Envelope == nil {
-		copy := cloneJob(j)
-		c.Envelope = &copy
-	} else if !bad || !refused {
-		c.Envelope = nil
-	}
-	q.s.Health.Conditions[key] = c
 }

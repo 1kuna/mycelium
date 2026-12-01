@@ -616,7 +616,7 @@ func (q *Queue) environmentRoute(m *Machine) environmentOffer {
 						continue
 					}
 					if winner := q.plannerTurn(other, scan, nil); winner != nil && winner.ID == j.ID &&
-						q.placementBetterWithTie(j, other, m, !q.preparationActive(other), scan) {
+						q.preferPreparationTarget(j, other, m, !q.preparationActive(other), scan) {
 						return environmentOffer{}
 					}
 				}

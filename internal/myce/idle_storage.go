@@ -68,7 +68,7 @@ func (q *Queue) openIdleHistory(path string) {
 type idleStored struct {
 	series     idleSeries
 	start, end int64
-	evidence   HostIdleEvidence
+	evidence   slotEvidence
 	slot       SlotRefusal
 	data       []byte
 }

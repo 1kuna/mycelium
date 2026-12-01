@@ -10,13 +10,18 @@ import (
 
 type placementReceipt struct {
 	notice    *PlacementNotice
+	recipes   []recipeAlert
 	queued    time.Time
 	session   string
 	attempt   int
 	cannotRun bool
 }
 
-func (q *Queue) placementDiagnostics(plan planner.Plan, scan *placementScan) map[string]placementReceipt {
+type recipeAlert struct {
+	machine, key string
+}
+
+func (q *Queue) placementDiagnostics(snapshot planner.Snapshot, plan planner.Plan, scan *placementScan) map[string]placementReceipt {
 	defer q.memoizeExtensionQualifications(nil)()
 	readable := false
 	for _, m := range scan.machines {
@@ -30,25 +35,33 @@ func (q *Queue) placementDiagnostics(plan planner.Plan, scan *placementScan) map
 		readable = true
 	}
 	var receipts map[string]placementReceipt
-	for id, r := range plan.Waiting {
+	for _, projected := range snapshot.Jobs {
+		id := projected.ID
 		j := q.s.Jobs[id]
 		if j == nil || j.State != "queued" || cancelled(j) {
 			continue
+		}
+		r, waiting := plan.Waiting[id]
+		var recipes []recipeAlert
+		for _, variant := range projected.Variants {
+			if v := variant.Wait; v.Code == "deterministically_failed" && v.Recipe != "" {
+				recipes = append(recipes, recipeAlert{variant.Machine, v.Recipe})
+			}
 		}
 		cannotRun := readable && r.Kind == planner.CannotRun &&
 			(len(j.Spec.Needs.Tools) == 0 ||
 				!slices.ContainsFunc(scan.machines, func(m *Machine) bool { return toolInventoryUnknown(j, m) }))
 		var notice *PlacementNotice
-		if !(r.Kind == planner.StartingSoon && r.Code == "") && canHavePlacementNotice(j) {
+		if waiting && !(r.Kind == planner.StartingSoon && r.Code == "") && canHavePlacementNotice(j) {
 			notice = q.placementNotice(j, scan)
 		}
-		if notice == nil && !cannotRun {
+		if notice == nil && !cannotRun && len(recipes) == 0 {
 			continue
 		}
 		if receipts == nil {
 			receipts = make(map[string]placementReceipt)
 		}
-		receipts[id] = placementReceipt{notice: notice, queued: j.Queued, session: j.Session, attempt: j.Attempt, cannotRun: cannotRun}
+		receipts[id] = placementReceipt{notice: notice, recipes: recipes, queued: j.Queued, session: j.Session, attempt: j.Attempt, cannotRun: cannotRun}
 	}
 	return receipts
 }
@@ -67,6 +80,21 @@ func (q *Queue) applyPlacementDiagnostics(d *efficiencyDiagnostics) {
 		if receipt.notice != nil && j.PlacementNotice == nil {
 			q.touchJob(id).PlacementNotice = receipt.notice
 		}
+		for _, r := range receipt.recipes {
+			m := q.s.Machines[r.machine]
+			if m == nil || m.Leaving || q.maintenanceBlocked(hostID(m)) {
+				continue
+			}
+			if !slices.ContainsFunc(m.EnvironmentReports, func(report EnvironmentReport) bool {
+				return report.Key == r.key && environmentReportMatches(report, m) &&
+					q.environmentReportBlocked(report) && environmentFailureKind(report) == "deterministic"
+			}) {
+				continue
+			}
+			key := "recipe/" + r.machine + "/" + r.key
+			active[key] = true
+			q.observeCurrentHealth(key, true, HealthAlert{Kind: "environment_recipe_failed", Host: hostID(m), Reason: "deterministic_recipe_failure"})
+		}
 		if receipt.cannotRun {
 			key := "target/" + id
 			active[key] = true
@@ -74,7 +102,7 @@ func (q *Queue) applyPlacementDiagnostics(d *efficiencyDiagnostics) {
 		}
 	}
 	for key := range q.s.Health.Conditions {
-		if strings.HasPrefix(key, "target/") && !active[key] {
+		if (strings.HasPrefix(key, "target/") || strings.HasPrefix(key, "recipe/")) && !active[key] {
 			q.observeCurrentHealth(key, false, HealthAlert{})
 		}
 	}

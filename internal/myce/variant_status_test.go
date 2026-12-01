@@ -176,7 +176,7 @@ func TestVariantStatusMixedRegistrationParity(t *testing.T) {
 	}
 }
 
-func TestVariantStatusMissingVariantAdvice(t *testing.T) {
+func TestVariantStatusMarksStaleInventory(t *testing.T) {
 	q, clock := fixture(t)
 	e, a, b := variantsFixture(t, false)
 	if err := q.AddExtension(e); err != nil {
@@ -192,25 +192,13 @@ func TestVariantStatusMissingVariantAdvice(t *testing.T) {
 		t.Fatal("contention fixture not assigned")
 	}
 	j := submit(t, q, variantSpec(e, "experiment"))
-	got, err := q.jobSnapshot(j.ID)
-	if err != nil || len(got.VariantAdvice) != 1 || !strings.Contains(got.VariantAdvice[0], "linux/amd64/cpu") || !strings.Contains(got.VariantAdvice[0], "MY-19") {
-		t.Fatal("missing CPU variant blocker advice", got, err)
-	}
-	large := variantSpec(e, "experiment")
-	large.SizeHint.HostMemoryGB = 20 // scarce host fits, the idle CPU host cannot
-	largeJob := submit(t, q, large)
-	largeStatus, err := q.jobSnapshot(largeJob.ID)
-	if err != nil || len(largeStatus.VariantAdvice) != 0 {
-		t.Fatal("nonfitting RAM alternative advised", largeStatus, err)
-	}
-	// Large CPU envelopes and stale inventory must not suggest unsupported
-	// destinations or treat old inventory as idle capacity.
 	clock.Advance(LossAfter + time.Second)
 	check(t, q, a, running)
-	got, err = q.jobSnapshot(j.ID)
-	if err != nil || len(got.VariantAdvice) != 0 {
-		t.Fatal("stale destination advised", got, err)
+	got, err := q.jobSnapshot(j.ID)
+	if err != nil {
+		t.Fatal(err)
 	}
+
 	for _, r := range got.VariantEligibility {
 		if r.Host == b.HostID && (r.Eligible || r.Freshness == "fresh") {
 			t.Fatal("stale host eligible", r)

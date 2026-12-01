@@ -271,54 +271,6 @@ func (q *Queue) capReasonFor(j *Job, target *Machine) string {
 	return ""
 }
 
-func (q *Queue) batchCandidateWithResources(j *Job, m *Machine, resources map[batchResourceKey]batchResourceRoom, scans ...*placementScan) *Job {
-	if !(!q.environmentFailureBlocked(j, m)) {
-		return nil
-	}
-	if !(q.preemptionPlacementAllows(j, m)) || !(q.yieldPlacementAllows(j, m)) {
-		return nil
-	}
-	if j.Spec.childFanOut() {
-		return q.fanOutCandidateWithResources(j, m, resources)
-	}
-	if j.State != "queued" || len(m.groupMembers) > 0 && !(q.mayNeedCards(j, m)) || !q.placementAllowed(j, m) || !(q.checkpointReady(j, m)) {
-		return nil
-	}
-	if len(scans) > 0 && scans[0].measuredRoutes != nil && m.GPU == "cpu" && plainCommandWork(j.Spec) {
-		routes := scans[0].measuredRoutes
-		if routes[m] == nil {
-			routes[m] = map[string]bool{}
-		}
-		routes[m][j.ID] = true
-	}
-	start := q.fleetStartReservation(j)
-	if start != nil && (!q.fleetStartReserves(start, m) || !q.fleetProofFresh(m.Fleet) || !q.batchSlotFree(m, j)) {
-		return nil
-	}
-	// Opted-in GPU work takes a CPU target only while no GPU target fits it (MY-54).
-	if m.GPU == "cpu" && j.Spec.cpuFallback() && !(!q.gpuTargetFits(j, scans...)) {
-		return nil
-	}
-	variants := extensionJobs(j, m, true)
-
-	for i, candidate := range variants {
-		// These final eligibility predicates cannot be changed by memory
-		// sizing. Reject incompatible routes before reducing their evidence;
-		// live room, reclaim, fairness and all remaining checks still follow.
-		if !(memorySizingTargetFits(candidate, m)) || !(toolsFit(candidate, m)) || !(nativeNetworkFits(candidate, m)) || !(q.batchCPUCeilingFits(candidate, m, scans...)) {
-			continue
-		}
-		candidate = q.sizeQualifiedCandidate(j, candidate, m, i)
-		if start != nil && !q.fits(candidate, m, m.FreeMemoryGB) {
-			continue
-		}
-		if (q.capReasonFor(candidate, m) == "") && q.batchResourcesFitWithScan(candidate, m, resources) {
-			return candidate
-		}
-	}
-	return nil
-}
-
 // A card group takes only work no single card holds. Decide that before the
 // costly placement checks, which every queued job would otherwise pay again
 // for each multi-card host. A declared plain need is final; learned and

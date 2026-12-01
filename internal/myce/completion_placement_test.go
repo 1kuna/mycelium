@@ -301,8 +301,8 @@ func TestCompletionLastDurationPlacementAndStatus(t *testing.T) {
 	seedCompletion(t, q, q.s.Jobs[j.ID], wm, 10)
 	seedCompletion(t, q, q.s.Jobs[j.ID], cm, 1)
 	clock.Advance(time.Second)
-	if better, known := q.completionBetter(q.s.Jobs[j.ID], cm, wm); !known || !better {
-		t.Fatal("shorter last accepted duration did not win", better, known)
+	if rank, known := planner.CompareCompletion(q.completionOn(q.s.Jobs[j.ID], cm), q.completionOn(q.s.Jobs[j.ID], wm), true); !known || rank >= 0 {
+		t.Fatal("shorter last accepted duration did not win", rank, known)
 	}
 	// Once preparation finishes, the faster route can take the work.
 	cold.Environments = warm.Environments
@@ -343,7 +343,7 @@ func TestCompletionExactEvidence(t *testing.T) {
 		p.StaleReason = "driver or backend fingerprint changed"
 		q.s.WorkObservations[id] = p
 	}
-	if _, ok := q.completionBetter(live, cm, wm); ok {
+	if _, ok := planner.CompareCompletion(q.completionOn(live, cm), q.completionOn(live, wm), true); ok {
 		t.Fatal("stale durations ranked")
 	}
 	seedCompletion(t, q, live, wm, 10)

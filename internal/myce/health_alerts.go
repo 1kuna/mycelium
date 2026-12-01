@@ -126,7 +126,6 @@ type healthCondition struct {
 	SeenHealthy bool           `json:"seen_healthy,omitempty"`
 	// Only rejected, oversized auto-memory demand needs a retained probe.
 	// Accepted jobs already live in the queue. Drop the probe on recovery.
-	Envelope *Job `json:"envelope,omitempty"`
 	// Record is the healthAlertKey this active condition keeps open.
 	Record string `json:"record,omitempty"`
 }
@@ -382,7 +381,7 @@ func retiredPredictionAlert(metric string) bool {
 func (q *Queue) detectHealth() {
 	defer q.bodyPhaseFinish("health", q.bodyPhaseStart())
 	for key := range q.s.Health.Conditions {
-		if strings.HasPrefix(key, "efficiency/") {
+		if strings.HasPrefix(key, "efficiency/") || strings.HasPrefix(key, "learned-envelope/") {
 			delete(q.s.Health.Conditions, key)
 		}
 	}

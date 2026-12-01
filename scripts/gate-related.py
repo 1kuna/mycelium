@@ -90,6 +90,8 @@ SUPPLEMENTAL_CONSUMERS['internal/myce/hold_portability.go'] = (
 # The wire scenarios exercise planner decisions at the actual check-in seam.
 for source in ('planner_snapshot', 'planner_status', 'candidate_set'):
     SUPPLEMENTAL_CONSUMERS[f'internal/myce/{source}.go'] = ('scenario_backend_test.go',)
+SUPPLEMENTAL_CONSUMERS['internal/myce/model_placement.go'] = (
+    'environments_test.go', 'completion_placement_test.go', 'scenario_backend_test.go')
 SUPPLEMENTAL_CONSUMERS['internal/planner/snapshot.go'] = (
     'place_test.go', 'fairness_test.go', 'moves_test.go')
 SUPPLEMENTAL_CONSUMERS['internal/myce/idle_admission.go'] = ('idle_history_test.go',)
