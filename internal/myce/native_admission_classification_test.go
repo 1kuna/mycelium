@@ -150,7 +150,7 @@ func TestNativeAdmissionPendingExitObservation(t *testing.T) {
 		g := &nativeGroup{p: &process{}, members: []*nativeMember{m}}
 		g.p.mu.Lock()
 		independent := g.independentMemberFailureLocked()
-		facts := g.outcomeLocked(errWorkerMemory, true)
+		facts, _ := g.outcomeLocked(errWorkerMemory, true)
 		g.p.mu.Unlock()
 		if independent != released || m.Exit != exit || facts.Exit != exit {
 			t.Fatalf("pending exit not in consistent snapshot: independent=%v released=%v exit=%+v facts=%+v", independent, released, m.Exit, facts)

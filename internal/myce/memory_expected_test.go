@@ -182,6 +182,72 @@ func TestMemoryExpectedQualifiedUnifiedCUDA(t *testing.T) {
 	}
 }
 
+func TestMemoryExpectedRetryKeepsPriorAttemptPeak(t *testing.T) {
+	for _, legacy := range []bool{false, true} {
+		t.Run(fmt.Sprintf("legacy-copy=%t", legacy), func(t *testing.T) {
+			q, clock := fixture(t)
+			m := sharedUnifiedMachine()
+			m.HostMemoryBudgetGB = 96
+			m.Capabilities = append(m.Capabilities, pooledMemoryCapability, sampledMemoryCapability)
+			pool := r5RAM(96, 96)
+			r5Check(t, q, m, pool)
+			prior := sharedSpec("experiment", 1)
+			prior.Run.Command = []string{"unrelated-work"}
+			seed := submit(t, q, prior)
+			a := r5Start(t, q, r5Check(t, q, m, pool), seed.ID)
+			r5Clean(t, q, a, memoryRunPool{PeakGB: 7.71, Complete: true}, memoryRunPool{})
+
+			j := submit(t, q, sharedSpec("experiment", 8))
+			first := r5Start(t, q, r5Check(t, q, m, pool), j.ID)
+			if ram := first.Memory.RAM; ram.ChargeGB != 7.71 || ram.Evidence.Level != "platform" || !ram.Alone {
+				t.Fatalf("expected exclusive placement on the platform prior: %+v", ram)
+			}
+			r := result(first, false)
+			r.Interrupted = true
+			if legacy {
+				// A reboot can leave only the check-in's retained footprint
+				// and a legacy allocation without a frozen platform field.
+				if err := q.update(func() error {
+					stored := q.touchJob(j.ID)
+					pools := *stored.Memory
+					pools.Platform = ""
+					stored.Memory = &pools
+					retainPoolPeaks(stored, 26, 0)
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				r.MemoryPeak = &AttemptMemoryPeak{Learned: &memoryRunPeaks{RAM: memoryRunPool{PeakGB: 26}}}
+			}
+			if err := q.Complete(r); err != nil {
+				t.Fatal(err)
+			}
+			q = reopenCancellationQueue(t, q, clock)
+			queued := job(t, q, j.ID)
+			if queued.State != "queued" || len(queued.Copies) != 1 || queued.Copies[0].Memory.RAM.PeakGB != 26 {
+				t.Fatalf("retry lost prior memory evidence: state=%s copies=%+v", queued.State, queued.Copies)
+			}
+			discrete := sharedDiscreteMachine("xpu")
+			xpu := discrete.Devices[0].machine(discrete)
+			if got := q.resolvePooledSize(queued, &xpu).pools.RAM.PriorPeakGB; got != 0 {
+				t.Fatalf("unified CUDA peak leaked to a different platform: %g", got)
+			}
+			peer := m
+			peer.ID, peer.HostID, peer.Session = "peer", "peer-host", "peer-session"
+			second := r5Start(t, q, r5Check(t, q, peer, pool), j.ID)
+			if ram := second.Memory.RAM; second.Attempt != first.Attempt+1 || ram.ChargeGB != 26 || ram.PriorPeakGB != 26 || ram.Evidence.Level != "platform" || !ram.Alone {
+				t.Fatalf("retry needs its own measured floor with exclusive custody: %+v", ram)
+			}
+			unrelated := submit(t, q, sharedSpec("experiment", 9))
+			other := r5Start(t, q, r5Check(t, q, m, pool), unrelated.ID)
+			if ram := other.Memory.RAM; ram.ChargeGB != 7.71 || ram.PriorPeakGB != 0 {
+				t.Fatalf("one job's partial sample changed another job's estimate: %+v", ram)
+			}
+		})
+	}
+}
+
 func TestMemoryExpectedReachAndKernelKill(t *testing.T) {
 	q, clock := fixture(t)
 	m := r5Machine(96)

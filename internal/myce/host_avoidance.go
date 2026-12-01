@@ -100,6 +100,9 @@ func (q *Queue) recordAttemptAvoidance(j *Job, o AttemptOutcome) {
 	}
 	var seconds float64
 	switch {
+	case startupDeviceOOMDriver(cause) != "":
+		q.avoidHost(j, m, startupDeviceOOM, 0)
+		return
 	case checkpointStorageInterruption(cause):
 		seconds = cause.CheckpointStorage.OperationAgeSeconds
 	case cause.Operation == "input_staging":

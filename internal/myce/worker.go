@@ -1135,6 +1135,8 @@ func (w Worker) startContext(ctx context.Context, s *workerStore, j Job) (starte
 	if j.Spec.Logs == "none" {
 		logName = ""
 	}
+	backend := startupDeviceBackend(w, j)
+	oomLogOffset := startupLogOffset(output, backend)
 	childReader, childWriter, err := os.Pipe()
 	if err != nil {
 		output.Close()
@@ -1403,14 +1405,19 @@ func (w Worker) startContext(ctx context.Context, s *workerStore, j Job) (starte
 		observed := p.exitObservation.observe(cmd, w.Clock)
 		diskStop := finishDisk()
 		var checkpointStorage *CheckpointStorageEvidence
+		var startupOOM string
 		if observed.Status != 0 {
 			checkpointStorage = w.checkpointFailure(checkpoint, commandStartedAt, w.Clock.Now())
+			if launchErr == nil {
+				startupOOM = startupDeviceOOMLog(output, oomLogOffset, backend, payloadStartedAt, observed)
+			}
 		}
 		observationErr := collectPublishedExit(observed, func(exit *memberExit) error {
 			p.mu.Lock()
 			defer p.mu.Unlock()
 			p.outcome.Exit = exit
 			p.outcome.CheckpointStorage = checkpointStorage
+			p.outcome.StartupDeviceOOM = startupOOM
 			return p.saveOutcome(p.outcome)
 		}, func(exit *memberExit) { w.captureSignalEvidencePID(childPID, cmd.Dir, exit, true, signalScope) })
 		if !j.Spec.Needs.cpuOnly() {

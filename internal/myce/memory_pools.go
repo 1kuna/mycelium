@@ -16,6 +16,7 @@ const sampledMemoryCapability = "sampled_memory_pool_v1"
 type MemoryPools struct {
 	RAM         memoryPoolEstimate  `json:"ram"`
 	Card        *memoryPoolEstimate `json:"card,omitempty"`
+	Platform    string              `json:"platform,omitempty"`
 	KeepGB      float64             `json:"keep_gb"`
 	LimitGB     float64             `json:"limit_gb,omitempty"`
 	MinimumGB   float64             `json:"minimum_gb,omitempty"`
@@ -34,7 +35,7 @@ func (p MemoryPools) launchRAMGB() float64 {
 		// R6 reserves the entire sampled reach for the first run. With no
 		// measured or typed demand, the hand-off only needs startup room
 		// above keep and pending growth. The ledger still holds the reach.
-		return max(p.MinimumGB, min(p.RAM.TypicalGB, minimumHostMemoryGB))
+		return max(p.MinimumGB, p.RAM.PriorPeakGB, min(p.RAM.TypicalGB, minimumHostMemoryGB))
 	}
 	return p.RAM.TypicalGB
 }
@@ -220,7 +221,7 @@ func (q *Queue) resolvePooledSize(j *Job, m *Machine) pooledCandidateSize {
 	}
 	evidence := q.currentMemoryEvidence()
 	ramReach, _, ramKnown := q.memoryReach(m, "ram")
-	pools := MemoryPools{KeepGB: q.pooledKeep(m), MinimumGB: n.MinHostMemoryGB, MeasuredRAM: measuredRAMOffer(m, n)}
+	pools := MemoryPools{Platform: key.Platform, KeepGB: q.pooledKeep(m), MinimumGB: n.MinHostMemoryGB, MeasuredRAM: measuredRAMOffer(m, n)}
 	if extension != nil {
 		if v := extension.variant(machineTarget(m)); v != nil {
 			// The worker lowers this frozen variant against the resolved
@@ -288,11 +289,14 @@ func (q *Queue) resolvePooledSize(j *Job, m *Machine) pooledCandidateSize {
 			pools.RAM.ChargeGB = max(pools.RAM.ChargeGB, room)
 		}
 	}
+	pools.RAM.PriorPeakGB = q.priorAttemptRAMPeak(j, key.Platform)
+	pools.RAM.applyMinimum(pools.RAM.PriorPeakGB)
 	if j.Spec.MemoryLimitGB != nil {
 		pools.LimitGB = *j.Spec.MemoryLimitGB
 		if !pools.RAM.Learned || n.cpuOnly() && strings.HasPrefix(key.Platform, "linux/") {
 			pools.RAM.TypicalGB = min(pools.RAM.TypicalGB, pools.LimitGB)
 			pools.RAM.ChargeGB = min(pools.RAM.ChargeGB, pools.LimitGB)
+			pools.RAM.PriorPeakGB = min(pools.RAM.PriorPeakGB, pools.LimitGB)
 		}
 	}
 	if gb := j.HostMemoryOverrideGB; gb > 0 {
@@ -346,6 +350,39 @@ func (q *Queue) resolvePooledSize(j *Job, m *Machine) pooledCandidateSize {
 		size.card, size.cardGB, size.hasCard = card, card.ChargeGB*float64(count), true
 	}
 	return size
+}
+
+// An interrupted or partially sampled attempt can establish what this job
+// already used. It cannot train the comparable-workload estimator or qualify
+// another job for shared custody.
+func (q *Queue) priorAttemptRAMPeak(j *Job, platform string) float64 {
+	var peak float64
+	for _, c := range j.Copies {
+		if c.StartedAt == nil || c.Memory == nil || !validRate(c.Memory.RAM.PeakGB) {
+			continue
+		}
+		observedPlatform := c.Memory.Platform
+		if observedPlatform == "" {
+			// Older copies retain the allocated devices and their RAM peak.
+			// Resolve only when the original allocation is still identifiable.
+			owner := q.s.Machines[c.Machine]
+			if owner == nil {
+				continue
+			}
+			m := q.planningAllocationMachine(owner, c.AllocatedDevices)
+			target := machineTarget(m)
+			if j.Spec.Needs.cpuOnly() || len(c.AllocatedDevices) == 0 && owner.Devices != nil {
+				target.Platform = "cpu"
+			} else if len(c.AllocatedDevices) > 0 && m == owner && owner.Devices != nil {
+				continue
+			}
+			observedPlatform = memoryPlatform(target, m.UnifiedMemory)
+		}
+		if observedPlatform == platform {
+			peak = max(peak, c.Memory.RAM.PeakGB)
+		}
+	}
+	return peak
 }
 
 func admissionMemoryHints(j *Job) (host, device float64) {

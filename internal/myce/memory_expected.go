@@ -326,7 +326,7 @@ func (p *memoryPoolEstimate) capacityAt(reach float64, known bool) {
 
 func memoryCapacityReason(name string, estimate memoryPoolEstimate, reach, owners float64) string {
 	return fmt.Sprintf("%s needs %.3f GiB; measured peak or previous E %.3f GiB, owners' peak %.3f GiB, reach %.3f GiB",
-		name, estimate.ChargeGB, max(estimate.PeakGB, estimate.RetryFloorGB), owners, reach)
+		name, estimate.ChargeGB, max(estimate.PeakGB, estimate.PriorPeakGB, estimate.RetryFloorGB), owners, reach)
 }
 
 func (q *Queue) cardMemoryReach(m *Machine) (float64, bool) {
@@ -423,6 +423,10 @@ func (q *Queue) recordPoolEvidence(j *Job, r Result) bool {
 	}
 	pools := memoryPools(j)
 	key, ref := pooledEvidenceReference(j, m)
+	p := r.MemoryPeak
+	if p != nil && p.Learned != nil && validRate(p.Learned.RAM.PeakGB) {
+		retainPoolPeaks(j, p.Learned.RAM.PeakGB, 0)
+	}
 	stop := priorityStop(j)
 	pressure := j.Reason == memoryPressureCause || r.ExecutionCause != nil && r.ExecutionCause.Class == memoryPressureCause
 	if !r.Success {
@@ -430,12 +434,10 @@ func (q *Queue) recordPoolEvidence(j *Job, r Result) bool {
 			return q.learnMemoryStop(j, r, m, key, pools, stop)
 		}
 	}
-	p := r.MemoryPeak
 	if !r.ReleaseOnly && r.Success && !r.Interrupted && !r.Forced && p != nil && !p.constrained() &&
 		!p.PressureUnavailable && p.Learned != nil {
 		if peak := p.Learned.RAM.acceptedGB(); pools.RAM.Learned && peak != nil {
 			q.stagedMemoryEvidence().observeExpected(key, *peak)
-			retainPoolPeaks(j, *peak, 0)
 		}
 		// A run that never exercised the XPU can have complete zero coverage.
 		// It cannot establish how much card memory this work needs.

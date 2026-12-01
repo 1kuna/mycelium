@@ -55,6 +55,7 @@ myce run --entry report --out accepted
   `--deadline RFC3339`.
 - Leave sizes out. Mycelium learns memory and cores from each job's own
   runs. On measured-memory routes a first run starts at its minimum.
+  A retained RAM peak sets a floor for later attempts on the same platform.
   macOS jobs sized at the floor and unified CUDA jobs without a comparable
   measurement may wait for exclusive use of the memory pool. Declare a
   minimum only when it is a hard requirement.
@@ -164,6 +165,9 @@ the next action when the queue has one. Read it once and follow the action.
 - After a command failure the placement planner prefers another compatible
   host during cooldown. If a worker-local interruption temporarily blocks a
   route, the wait can include its retry time.
+- `startup_device_oom` means the job log recorded a CUDA or XPU device
+  out-of-memory error during startup after admission. Mycelium requeues the
+  same job and tries another eligible host when one is available.
 - Fix what's yours: your needs, inputs, lock or recipe. Send operator-owned
   holds to the host owner with the job ID, attempt and typed reason.
 - Run heavy work through the queue, not locally around a hold.
