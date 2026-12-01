@@ -8,7 +8,7 @@ import (
 	"strings"
 )
 
-func serviceDefinition(s Service) string {
+func (s Service) Definition() string {
 	var unit strings.Builder
 	if s.OS == "darwin" {
 		argv := []string{s.Binary, "service", "--config", s.Config}
@@ -30,6 +30,7 @@ func serviceDefinition(s Service) string {
 		fmt.Fprintf(&unit, " %s", quoteUnitArg(arg))
 	}
 	unit.WriteByte('\n')
+	// Relative service-subtree policy. Detached attempts use the jobs slice.
 	if s.IOWeight != 0 {
 		fmt.Fprintf(&unit, "IOAccounting=yes\nIOWeight=%d\n", s.IOWeight)
 	}
@@ -37,6 +38,7 @@ func serviceDefinition(s Service) string {
 		fmt.Fprintf(&unit, "EnvironmentFile=%s\n", unitValue(s.EnvironmentFile))
 	}
 	if s.Role == "queue" {
+		// Retained-state recovery can exceed systemd’s default start timeout.
 		unit.WriteString("Type=notify\nNotifyAccess=main\nTimeoutStartSec=infinity\n")
 		fmt.Fprintf(&unit, "PrivateDevices=%s\nNoNewPrivileges=%s\nNice=%d\nCPUQuota=%s\nMemoryMax=%s\nTasksMax=%s\nTimeoutStopSec=150\n",
 			unitBool(s.PrivateDevices), unitBool(s.NoNewPrivileges), s.Nice, s.CPUQuota, s.MemoryMax, s.TasksMax)
@@ -45,6 +47,8 @@ func serviceDefinition(s Service) string {
 		unit.WriteString("RestartPreventExitStatus=78\n")
 	}
 	if s.Role == "worker" {
+		// TERM goes to the worker first so it records the stop before systemd
+		// kills remaining descendants at the end of the stop allowance.
 		fmt.Fprintf(&unit, "EnvironmentFile=%s\nOOMScoreAdjust=0\nSlice=%s\n", unitValue(s.GPUFile), s.Slice)
 		unit.WriteString("MemoryAccounting=yes\nOOMPolicy=continue\nDelegate=memory cpu\nKillMode=mixed\nSendSIGKILL=yes\nTimeoutStopSec=45s\n")
 	}

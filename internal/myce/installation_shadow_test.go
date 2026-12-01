@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -50,7 +51,7 @@ func TestInstallationShadowFreshService(t *testing.T) {
 				}
 				states := fixture.manager.states
 				fixture.manager.states, fixture.manager.cached = fixture.states, fixture.cached
-				manager := installation.UserManager{Command: fixture.manager.run}
+				manager := replacementManager(fixture.c, fixture.manager.run)
 				if err := installation.Apply(t.Context(), filepath.Join(t.TempDir(), "state"), plan, manager); err != nil {
 					t.Fatal("replacement install:", err)
 				}
@@ -121,14 +122,8 @@ func shadowInstallPlan(t *testing.T, fixture installMatrixFixture, token string)
 		t.Fatal(err)
 	}
 	plan, err := installation.PlanInstall(installation.InstallRequest{
-		Service: installation.Service{
-			OS: c.Detection.OS, Role: c.Role, Binary: c.Binary, Config: c.Config, Unit: c.Service,
-			Args: c.Args(), EnvironmentFile: c.EnvironmentFile, GPUFile: c.GPUEnvironmentFile(), Slice: c.workerSlice(),
-			MemoryCeilings: c.RequireMemoryCeilings, OutputDeliveryRoot: c.OutputDeliveryRoot,
-			IOWeight: c.IOWeight, Nice: c.Nice, PrivateDevices: c.PrivateDevices, NoNewPrivileges: c.NoNewPrivileges,
-			CPUQuota: c.CPUQuota, MemoryMax: c.MemoryMax, TasksMax: c.TasksMax,
-		},
-		Binary: binary, Config: config, Private: private,
+		Service: c.installService(),
+		Binary:  binary, Config: config, Private: private,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -173,7 +168,7 @@ func TestInstallationShadowDevService(t *testing.T) {
 			if replacement {
 				plan := shadowInstallPlan(t, f, token)
 				err = installation.Apply(t.Context(), filepath.Join(t.TempDir(), "state"), plan,
-					installation.UserManager{Command: f.manager.run})
+					replacementManager(*c, f.manager.run))
 			} else {
 				err = Install(t.Context(), *c, binary, token, f.manager.run)
 			}
@@ -356,7 +351,7 @@ func TestInstallationShadowEnrollmentDrain(t *testing.T) {
 			var owned string
 			if replacement {
 				drain := installation.DrainRecovery{Name: machine.ID, Host: machine.HostID,
-					State: state, Queue: shadowDrainQueue{client}}
+					State: state, Queue: &enrollmentDrainQueue{client: client}}
 				receipt, err := drain.Start(t.Context(), "fixture-upgrade")
 				if err != nil {
 					t.Fatal(err)
@@ -392,33 +387,6 @@ func TestInstallationShadowEnrollmentDrain(t *testing.T) {
 			}
 		})
 	}
-}
-
-type shadowDrainQueue struct{ client Client }
-
-func (q shadowDrainQueue) Observe(ctx context.Context, host string) (installation.DrainStatus, error) {
-	status, err := q.client.HostMaintenance(ctx, host, nil)
-	return shadowDrainStatus(status), err
-}
-func (q shadowDrainQueue) Drain(ctx context.Context, host string, before installation.DrainStatus, owner string) (installation.DrainStatus, error) {
-	status, err := q.client.HostMaintenance(ctx, host, &HostMaintenanceRequest{
-		Action: "drain", IfMode: before.Mode, IfUpdatedAt: &before.Updated, DrainOwner: owner,
-	})
-	return shadowDrainStatus(status), err
-}
-func (q shadowDrainQueue) Resume(ctx context.Context, host string, owned installation.DrainStatus) error {
-	_, err := q.client.HostMaintenance(ctx, host, &HostMaintenanceRequest{
-		Action: "resume", IfMode: "drained", IfUpdatedAt: &owned.Updated, IfDrainOwner: owned.Owner,
-	})
-	return err
-}
-
-func shadowDrainStatus(status HostMaintenanceStatus) installation.DrainStatus {
-	return installation.DrainStatus{Mode: status.Policy.Mode, Owner: status.Policy.DrainOwner,
-		Updated: status.Policy.UpdatedAt, Quiescent: status.Quiescent,
-		CanDrain: status.Healthy && len(status.Attempts) == 0 && status.Calls == 0 &&
-			status.Preparations == 0 && status.Sidecars == 0 && len(status.PendingReleases) == 0 &&
-			status.MemoryInUseGB == 0 && status.MemoryDebtGB == 0}
 }
 
 func TestInstallationShadowQueueSettingsOnly(t *testing.T) {
@@ -467,7 +435,7 @@ func TestInstallationShadowQueueSettingsOnly(t *testing.T) {
 		return errors.New("settings-only changed the service manager")
 	}
 	if err := installation.Apply(t.Context(), filepath.Join(t.TempDir(), "state"), plan,
-		installation.UserManager{Command: f.manager.run}); err != nil {
+		replacementManager(c, f.manager.run)); err != nil {
 		t.Fatal("replacement settings-only install:", err)
 	}
 	for path, expected := range want {
@@ -630,10 +598,8 @@ func TestInstallationShadowActivationRollback(t *testing.T) {
 				var err error
 				if replacement {
 					plan := shadowInstallPlan(t, fixture, "")
-					manager := installation.UserManager{
-						Command:   fixture.manager.run,
-						CheckStop: func(context.Context, installation.Service) error { return nil },
-					}
+					manager := replacementManager(fixture.c, fixture.manager.run)
+					manager.CheckStop = func(context.Context, installation.Service) error { return nil }
 					err = installation.Apply(t.Context(), filepath.Join(t.TempDir(), "state"), plan, manager)
 				} else {
 					err = Install(t.Context(), fixture.c, fixture.source, "", fixture.manager.run)
@@ -642,6 +608,93 @@ func TestInstallationShadowActivationRollback(t *testing.T) {
 					t.Fatal("activation interruption not exercised:", err)
 				}
 				fixture.assertRestored(t)
+			})
+		}
+	}
+}
+
+func TestInstallationShadowEffectiveExecStart(t *testing.T) {
+	for _, shape := range []string{"equivalent", "wrapped", "conflict", "conflict-after-reload"} {
+		for _, replacement := range []bool{false, true} {
+			name := "established"
+			if replacement {
+				name = "replacement"
+			}
+			t.Run(shape+"/"+name, func(t *testing.T) {
+				f := newInstallMatrixFixture(t, "linux", "queue", 3)
+				before := f.c
+				next := before
+				next.FileStoreBytes = 12
+				next.ExperimentLossTimeout = time.Minute
+				override := filepath.Join(t.TempDir(), "override.conf")
+				writeOverride := func(c ServiceConfig) error {
+					args := c.Args()
+					if shape == "wrapped" {
+						args = []string{"service", "--config", c.Config}
+					}
+					text := "[Service]\nExecStart=\nExecStart=" + queueOverrideCommand(c, args) + "\n"
+					return os.WriteFile(override, []byte(text), 0600)
+				}
+				config := next
+				if shape == "conflict" {
+					config = before
+				}
+				if err := writeOverride(config); err != nil {
+					t.Fatal(err)
+				}
+				restarts, activations, inspected := 0, 0, 0
+				changed := false
+				command := func(ctx context.Context, tool string, argv ...string) ([]byte, error) {
+					if strings.Contains(strings.Join(argv, " "), "--property=DropInPaths") {
+						inspected++
+						if shape == "conflict" {
+							for _, path := range []string{before.Binary, before.Config, before.Service} {
+								data, err := os.ReadFile(path)
+								if err != nil || !bytes.Equal(data, f.files[path]) {
+									t.Fatal("publication preceded the effective ExecStart check")
+								}
+							}
+						}
+						return []byte(override), nil
+					}
+					if len(argv) > 1 {
+						if argv[1] == "restart" {
+							restarts++
+						}
+						if argv[1] == "enable" && slices.Contains(argv, "--now") {
+							activations++
+						}
+						if shape == "conflict-after-reload" && argv[1] == "daemon-reload" && !changed {
+							changed = true
+							if err := writeOverride(before); err != nil {
+								return nil, err
+							}
+						}
+					}
+					return f.manager.run(ctx, tool, argv...)
+				}
+				var err error
+				if replacement {
+					f.c = next
+					plan := shadowInstallPlan(t, f, "")
+					err = installation.Apply(t.Context(), filepath.Join(t.TempDir(), "state"), plan, replacementManager(next, command))
+				} else {
+					err = Install(t.Context(), next, f.source, "", command)
+				}
+				switch shape {
+				case "conflict", "conflict-after-reload":
+					if !errors.Is(err, ErrQueueExecStartOverride) || activations != 0 {
+						t.Fatal("conflicting ExecStart reached activation:", err)
+					}
+					if shape == "conflict" && restarts != 0 {
+						t.Fatal("prepublication refusal restarted the service")
+					}
+					f.assertRestored(t)
+				default:
+					if err != nil || activations != 1 || restarts != 1 || inspected < 2 {
+						t.Fatal("equivalent override did not install with both checks:", err)
+					}
+				}
 			})
 		}
 	}

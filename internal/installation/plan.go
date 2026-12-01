@@ -65,7 +65,7 @@ func PlanInstall(request InstallRequest) (Plan, error) {
 	}
 	plan := Plan{Service: s, SettingsOnly: request.SettingsOnly, Artifacts: []Artifact{
 		{Path: s.Config, Data: request.Config, Mode: 0600},
-		{Path: s.Unit, Data: []byte(serviceDefinition(s)), Mode: 0600},
+		{Path: s.Unit, Data: []byte(s.Definition()), Mode: 0600},
 	}}
 	if !request.SettingsOnly {
 		plan.Artifacts = append([]Artifact{{Path: s.Binary, Data: request.Binary, Mode: 0700}}, plan.Artifacts...)

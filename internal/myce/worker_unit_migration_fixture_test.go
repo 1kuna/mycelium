@@ -62,7 +62,7 @@ func StageWorkerUnitMigration(ctx context.Context, c ServiceConfig, command func
 		return refuse("worker_unit_migration_identity_unconfirmed")
 	}
 	path := filepath.Join(c.Service+".d", workerUnitMigrationDropIn)
-	text := []byte("# Managed by myce migrate worker-unit; activate through fleet upgrade.\n[Service]\n" + c.workerContainmentSettings())
+	text := []byte("# Managed by myce migrate worker-unit; activate through fleet upgrade.\n[Service]\n" + "OOMScoreAdjust=0\nSlice=" + c.workerSlice() + "\n")
 	read := func(path string) ([]byte, error) {
 		st, err := os.Lstat(path)
 		if err != nil || !st.Mode().IsRegular() || st.Size() > 1<<20 {

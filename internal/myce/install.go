@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"html"
 	"io/fs"
 	"log"
 	"net/url"
@@ -19,6 +18,7 @@ import (
 	"syscall"
 	"time"
 
+	"mycelium/internal/installation"
 	"mycelium/internal/probeguard"
 )
 
@@ -322,65 +322,18 @@ func (c *ServiceConfig) WorkerInstance(instance string) error {
 	c.Service = filepath.Join(filepath.Dir(c.Service), unit)
 	return nil
 }
-func unitQuote(v string) string { v = strings.ReplaceAll(v, "%", "%%"); return strconv.Quote(v) }
-
-// Condition paths consume the whole value, not ExecStart's quoted argument syntax.
-func unitConditionPath(v string) string {
-	return strings.NewReplacer("%", "%%", "\n", "\\x0a", "\r", "\\x0d").Replace(v)
-}
-func (c ServiceConfig) workerContainmentSettings() string {
-	return "OOMScoreAdjust=0\nSlice=" + c.workerSlice() + "\n"
-}
-
 func (c ServiceConfig) ServiceText() string {
-	if c.Detection.OS == "linux" {
-		stopSettings := ""
-		if c.Role == "worker" {
-			// TERM must go through the worker's recorded stop path. Direct TERM
-			// to payloads races their exit observation and looks like command failure.
-			// mixed retains the bounded final KILL of every delegated descendant.
-			stopSettings = "EnvironmentFile=" + unitConditionPath(c.GPUEnvironmentFile()) + "\n" + c.workerContainmentSettings() + "MemoryAccounting=yes\nOOMPolicy=continue\nDelegate=memory cpu\nKillMode=mixed\nSendSIGKILL=yes\nTimeoutStopSec=45s\n"
-		}
-		settings := ""
-		if c.IOWeight != 0 {
-			// Relative service-subtree policy. Installed detached attempts live
-			// in a separate jobs slice. Native I/O qualification is separate.
-			settings += fmt.Sprintf("IOAccounting=yes\nIOWeight=%d\n", c.IOWeight)
-		}
-		if c.EnvironmentFile != "" {
-			settings += "EnvironmentFile=" + unitConditionPath(c.EnvironmentFile) + "\n"
-		}
-		if c.Role == "queue" {
-			// Retained-state startup has exceeded systemd's usual 90-second
-			// default. Readiness must not introduce a kill during a valid load;
-			// the installer retains explicit caller cancellation.
-			settings += "Type=notify\nNotifyAccess=main\nTimeoutStartSec=infinity\n"
-			yesno := func(v bool) string {
-				if v {
-					return "yes"
-				}
-				return "no"
-			}
-			settings += fmt.Sprintf("PrivateDevices=%s\nNoNewPrivileges=%s\nNice=%d\nCPUQuota=%s\nMemoryMax=%s\nTasksMax=%s\nTimeoutStopSec=150\n", yesno(c.PrivateDevices), yesno(c.NoNewPrivileges), c.Nice, c.CPUQuota, c.MemoryMax, c.TasksMax)
-		}
-		if c.RequireMemoryCeilings {
-			settings += "RestartPreventExitStatus=78\n"
-		}
-		argv := ""
-		for _, arg := range c.Args() {
-			argv += " " + unitQuote(arg)
-		}
-		return "[Unit]\nDescription=Mycelium " + c.Role + "\nAfter=network-online.target\n\n[Service]\n" + "ExecStart=:" + unitQuote(c.Binary) + " service --config " + unitQuote(c.Config) + " --" + argv + "\n" + settings + stopSettings + "Restart=on-failure\nRestartSec=3\nUMask=0077\n\n[Install]\nWantedBy=default.target\n"
+	return c.installService().Definition()
+}
+
+func (c ServiceConfig) installService() installation.Service {
+	return installation.Service{
+		OS: c.Detection.OS, Role: c.Role, Binary: c.Binary, Config: c.Config, Unit: c.Service,
+		Args: c.Args(), EnvironmentFile: c.EnvironmentFile, GPUFile: c.GPUEnvironmentFile(), Slice: c.workerSlice(),
+		MemoryCeilings: c.RequireMemoryCeilings, OutputDeliveryRoot: c.OutputDeliveryRoot,
+		IOWeight: c.IOWeight, Nice: c.Nice, PrivateDevices: c.PrivateDevices, NoNewPrivileges: c.NoNewPrivileges,
+		CPUQuota: c.CPUQuota, MemoryMax: c.MemoryMax, TasksMax: c.TasksMax,
 	}
-	vals := []string{c.Binary, "service", "--config", c.Config}
-	if c.Role == "queue" && c.OutputDeliveryRoot != "" {
-		vals = append(append(vals, "--"), c.Args()...)
-	}
-	args := ""
-	for _, v := range vals {
-		args += "<string>" + html.EscapeString(v) + "</string>"
-	}
-	return "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict><key>Label</key><string>local.mycelium." + c.Role + "</string><key>ProgramArguments</key><array>" + args + "</array><key>RunAtLoad</key><true/><key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict><key>StandardOutPath</key><string>" + html.EscapeString(filepath.Join(filepath.Dir(c.Config), "service.log")) + "</string><key>StandardErrorPath</key><string>" + html.EscapeString(filepath.Join(filepath.Dir(c.Config), "service.log")) + "</string></dict></plist>\n"
 }
 
 // Install is only called by an explicit install invocation. Tests use plans or

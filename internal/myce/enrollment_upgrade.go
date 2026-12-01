@@ -2,7 +2,6 @@ package myce
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -10,6 +9,8 @@ import (
 	"os"
 	"path/filepath"
 	"time"
+
+	"mycelium/internal/installation"
 )
 
 type enrollmentResumeReceipt struct {
@@ -22,58 +23,57 @@ type enrollmentResumeReceipt struct {
 
 const enrollmentResumeFile = "enrollment-resume.json"
 
-// ReadEnrollmentUpgrade reads the private drain or pre-POST intent fence.
-// ResolveEnrollmentUpgrade observes intents before granting resume authority.
-func ReadEnrollmentUpgrade(c ServiceConfig) (HostMaintenanceStatus, error) {
-	var status HostMaintenanceStatus
-	b, err := os.ReadFile(filepath.Join(c.State, enrollmentResumeFile))
-	if errors.Is(err, os.ErrNotExist) {
-		return status, nil
+// ResolveEnrollmentUpgrade recovers a submitted drain using queue-side ownership.
+func ResolveEnrollmentUpgrade(ctx context.Context, c ServiceConfig, client Client) (HostMaintenanceStatus, error) {
+	queue := enrollmentDrainQueue{client: client}
+	drain := installation.DrainRecovery{State: c.State, Host: c.HostID, Name: c.Name, Queue: &queue}
+	status, err := drain.Recover(ctx)
+	if errors.Is(err, installation.ErrDrainChanged) {
+		err = enrollmentDrainUnproven(c, queue.observed.Policy)
 	}
-	if err != nil {
-		return status, err
+	if status.Mode == "drained" {
+		return queue.observed, err
 	}
-	var r enrollmentResumeReceipt
-	if json.Unmarshal(b, &r) != nil || r.Host != c.HostID || r.Name != c.Name || r.UpdatedAt.IsZero() && (!r.Intent || r.DrainOwner == "") {
-		return status, errors.New("invalid enrollment resume receipt; preserve maintenance and inspect installation")
+	if err == nil && queue.observed.Policy.Mode != "" {
+		log.Printf("Retired stale enrollment resume receipt: queue confirms host is %s; no drain to resume.", queue.observed.Policy.Mode)
 	}
-	status.Host = r.Host
-	mode := "drained"
-	if r.Intent {
-		mode = "enabled"
-	}
-	status.Policy = HostMaintenance{Mode: mode, UpdatedAt: r.UpdatedAt, DrainOwner: r.DrainOwner}
-	return status, nil
+	return HostMaintenanceStatus{}, err
 }
 
-// ResolveEnrollmentUpgrade promotes a durable drain intent after a crash between
-// the request and recording its response, using queue-side ownership proof.
-// Enabled/disabled queue state retires stale receipts. While drained, completed
-// receipts retain both their owner and timestamp CAS fences.
-func ResolveEnrollmentUpgrade(ctx context.Context, c ServiceConfig, client Client) (HostMaintenanceStatus, error) {
-	receipt, err := ReadEnrollmentUpgrade(c)
-	if err != nil || receipt.Policy.Mode == "" {
-		return receipt, err
-	}
-	var observed HostMaintenanceStatus
-	if err = client.Call(ctx, "GET", "/api/hosts/"+url.PathEscape(c.HostID)+"/maintenance", nil, &observed); err != nil {
-		return receipt, err
-	}
-	if observed.Policy.Mode == "enabled" || observed.Policy.Mode == "disabled" {
-		if err := os.Remove(filepath.Join(c.State, enrollmentResumeFile)); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return HostMaintenanceStatus{}, fmt.Errorf("retire stale enrollment resume receipt: %w", err)
-		}
-		log.Printf("Retired stale enrollment resume receipt: queue confirms host is %s; no drain to resume.", observed.Policy.Mode)
-		return HostMaintenanceStatus{}, nil
-	}
-	if receipt.Policy.DrainOwner == "" || observed.Policy.Mode != "drained" || observed.Policy.DrainOwner != receipt.Policy.DrainOwner || receipt.Policy.Mode == "drained" && !receipt.Policy.UpdatedAt.Equal(observed.Policy.UpdatedAt) {
-		return HostMaintenanceStatus{}, enrollmentDrainUnproven(c, observed.Policy)
-	}
-	if receipt.Policy.Mode == "drained" {
-		return observed, nil
-	}
-	err = saveWorkerJSON(c.State, enrollmentResumeFile, enrollmentResumeReceipt{Host: c.HostID, Name: c.Name, UpdatedAt: observed.Policy.UpdatedAt, DrainOwner: observed.Policy.DrainOwner})
-	return observed, err
+type enrollmentDrainQueue struct {
+	client   Client
+	observed HostMaintenanceStatus
+}
+
+func (q *enrollmentDrainQueue) Observe(ctx context.Context, host string) (installation.DrainStatus, error) {
+	status, err := q.client.HostMaintenance(ctx, host, nil)
+	q.observed = status
+	return enrollmentDrainStatus(status), err
+}
+
+func (q *enrollmentDrainQueue) Drain(ctx context.Context, host string, before installation.DrainStatus, owner string) (installation.DrainStatus, error) {
+	status, err := q.client.HostMaintenance(ctx, host, &HostMaintenanceRequest{
+		Action: "drain", IfMode: before.Mode, IfUpdatedAt: &before.Updated, DrainOwner: owner,
+	})
+	return enrollmentDrainStatus(status), err
+}
+
+func (q *enrollmentDrainQueue) Resume(ctx context.Context, host string, owned installation.DrainStatus) error {
+	_, err := q.client.HostMaintenance(ctx, host, &HostMaintenanceRequest{
+		Action: "resume", IfMode: "drained", IfUpdatedAt: &owned.Updated, IfDrainOwner: owned.Owner,
+	})
+	return err
+}
+
+func enrollmentDrainStatus(status HostMaintenanceStatus) installation.DrainStatus {
+	return installation.DrainStatus{Mode: status.Policy.Mode, Owner: status.Policy.DrainOwner,
+		Updated: status.Policy.UpdatedAt, Quiescent: status.Quiescent,
+		CanDrain: status.Healthy && !enrollmentHasCustody(status)}
+}
+
+func enrollmentHasCustody(status HostMaintenanceStatus) bool {
+	return len(status.Attempts) > 0 || status.Calls > 0 || status.Preparations > 0 ||
+		status.Sidecars > 0 || len(status.PendingReleases) > 0 || status.MemoryInUseGB > 0 || status.MemoryDebtGB > 0
 }
 
 // PrepareEnrollmentUpgrade refuses busy hosts before changing policy. If work
@@ -131,7 +131,7 @@ func PrepareEnrollmentUpgrade(ctx context.Context, c ServiceConfig, client Clien
 		}
 	}
 	if status.Policy.Mode == "enabled" {
-		if !status.Healthy && !firstEnrollment || len(status.Attempts) > 0 || status.Calls > 0 || status.Preparations > 0 || status.Sidecars > 0 || len(status.PendingReleases) > 0 || status.MemoryInUseGB > 0 || status.MemoryDebtGB > 0 {
+		if !status.Healthy && !firstEnrollment || enrollmentHasCustody(status) {
 			return status, errors.New("upgrade refused before drain: local host still has execution custody; rerun after jobs finish")
 		}
 		// Save a unique intent before crossing the queue mutation boundary.

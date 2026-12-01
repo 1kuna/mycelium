@@ -12,6 +12,7 @@ import (
 	"syscall"
 	"time"
 
+	"mycelium/internal/installation"
 	"mycelium/internal/myce"
 	"mycelium/internal/skillbundle"
 )
@@ -189,19 +190,9 @@ func installFlags(source *flag.FlagSet, role string, operator bool) *flag.FlagSe
 }
 
 func serviceCommand(args []string) error {
-	f := flag.NewFlagSet("service", flag.ContinueOnError)
-	path := f.String("config", "", "private installed configuration")
-	custodian := f.String("attempt-custodian", "", "internal detached attempt owner")
-	if e := f.Parse(args); e != nil {
-		return e
+	request, err := installation.ParseService(args, os.Stderr)
+	if err != nil {
+		return err
 	}
-	if *path == "" {
-		return errors.New("service requires --config")
-	}
-	for _, arg := range f.Args() {
-		if arg == "--local-disable-receipts" || strings.HasPrefix(arg, "--local-disable-receipts=") {
-			return myce.ErrLegacyLocalDisableReceipts
-		}
-	}
-	return myce.RunInstalledService(*path, *custodian, f.Args(), Run)
+	return myce.RunInstalledService(request.Config, request.Custodian, request.Runtime, Run)
 }

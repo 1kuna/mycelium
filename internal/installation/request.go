@@ -15,6 +15,8 @@ type ServiceRequest struct {
 	Runtime           []string
 }
 
+var ErrLegacyLocalDisableReceipts = errors.New("--local-disable-receipts is retired; reinstall the queue without this option using myce install queue")
+
 func ParseService(args []string, diagnostics io.Writer) (ServiceRequest, error) {
 	var request ServiceRequest
 	flags := flag.NewFlagSet("service", flag.ContinueOnError)
@@ -31,7 +33,7 @@ func ParseService(args []string, diagnostics io.Writer) (ServiceRequest, error) 
 	for _, arg := range request.Runtime {
 		name, _, _ := strings.Cut(arg, "=")
 		if name == "--local-disable-receipts" {
-			return request, errors.New("legacy local disable receipts require service reinstallation")
+			return request, ErrLegacyLocalDisableReceipts
 		}
 	}
 	return request, nil

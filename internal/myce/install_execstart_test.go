@@ -8,10 +8,15 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 )
+
+func unitQuote(value string) string {
+	return strconv.Quote(strings.ReplaceAll(value, "%", "%%"))
+}
 
 func queueOverrideCommand(c ServiceConfig, args []string) string {
 	words := append([]string{c.Binary}, args...)

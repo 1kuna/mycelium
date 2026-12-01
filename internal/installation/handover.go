@@ -47,6 +47,16 @@ func ApplyHandover(ctx context.Context, stateDir, binary string, candidate []byt
 		return err
 	}
 	defer unlock()
+	return ApplyLockedHandover(ctx, host, func(context.Context) ([]byte, error) {
+		return candidate, nil
+	}, func(data []byte) error {
+		return publish(Artifact{binary, data, 0700})
+	})
+}
+
+// ApplyLockedHandover shares the helper's lock across receipt validation, signed
+// artifact staging and restart. A recovered publication needs no download.
+func ApplyLockedHandover(ctx context.Context, host HandoverHost, stage func(context.Context) ([]byte, error), publishBinary func([]byte) error) error {
 	record, err := host.Load()
 	if err != nil {
 		return err
@@ -62,21 +72,38 @@ func ApplyHandover(ctx context.Context, stateDir, binary string, candidate []byt
 	default:
 		return errors.New("invalid managed handover phase")
 	}
-	if len(candidate) == 0 || sha256.Sum256(candidate) != record.Candidate {
-		return errors.New("candidate bytes do not match the approved release")
-	}
 	current, err := checkedWorker(ctx, record, host)
 	if err != nil {
 		return err
 	}
+	if err := host.Authorize(ctx, record); err != nil {
+		return err
+	}
 	if current.Binary != record.Candidate {
 		if record.Phase != "prepared" || current.Binary != record.Before {
-			return errors.New("installed executable changed before handover")
+			return errors.New("fleet_install_changed")
+		}
+		candidate, err := stage(ctx)
+		if err != nil {
+			return err
+		}
+		if len(candidate) == 0 || sha256.Sum256(candidate) != record.Candidate {
+			return errors.New("fleet_artifact_refused")
+		}
+		if err := host.Authorize(ctx, record); err != nil {
+			return err
+		}
+		current, err := checkedWorker(ctx, record, host)
+		if err != nil {
+			return err
+		}
+		if current.Binary != record.Before {
+			return errors.New("fleet_install_changed")
 		}
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := publish(Artifact{binary, candidate, 0700}); err != nil {
+		if err := publishBinary(candidate); err != nil {
 			return err
 		}
 	}
@@ -91,7 +118,7 @@ func ApplyHandover(ctx context.Context, stateDir, binary string, candidate []byt
 		return err
 	}
 	if current.Binary != record.Candidate {
-		return errors.New("installed executable changed before restart")
+		return errors.New("fleet_install_changed")
 	}
 	record.Phase = "restarting"
 	if err := ctx.Err(); err != nil {
@@ -108,8 +135,11 @@ func checkedWorker(ctx context.Context, record HandoverRecord, host HandoverHost
 	if err != nil {
 		return current, err
 	}
-	if current.Config != record.Config || current.Process != record.Process {
-		return current, errors.New("managed worker changed since handover was approved")
+	if current.Config != record.Config {
+		return current, errors.New("fleet_install_changed")
 	}
-	return current, host.Authorize(ctx, record)
+	if current.Process != record.Process {
+		return current, errors.New("fleet_recovery_runtime_changed")
+	}
+	return current, nil
 }

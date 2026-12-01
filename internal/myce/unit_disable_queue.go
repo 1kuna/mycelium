@@ -1,5 +1,5 @@
 package myce
 
-import "errors"
+import "mycelium/internal/installation"
 
-var ErrLegacyLocalDisableReceipts = errors.New("--local-disable-receipts is retired; reinstall the queue without this option using myce install queue")
+var ErrLegacyLocalDisableReceipts = installation.ErrLegacyLocalDisableReceipts

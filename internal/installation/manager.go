@@ -14,10 +14,11 @@ type Command func(ctx context.Context, name string, args ...string) ([]byte, err
 // UserManager operates on a single systemd user unit or launchd user agent.
 // CheckStop proves that changing an existing worker is safe under queue policy.
 type UserManager struct {
-	Command   Command
-	UID       int
-	CheckStop func(context.Context, Service) error
-	Wait      func(context.Context) error
+	Command      Command
+	UID          int
+	CheckDropIns func(context.Context) error
+	CheckStop    func(context.Context, Service) error
+	Wait         func(context.Context) error
 }
 
 func (m UserManager) Observe(ctx context.Context, service Service) (ServiceState, error) {
@@ -75,6 +76,23 @@ func (m UserManager) Observe(ctx context.Context, service Service) (ServiceState
 }
 
 func (m UserManager) CanReplace(ctx context.Context, service Service, before ServiceState) error {
+	if err := m.checkDropIns(ctx, service); err != nil {
+		return err
+	}
+	return m.canStop(ctx, service, before)
+}
+
+func (m UserManager) checkDropIns(ctx context.Context, service Service) error {
+	if service.OS != "linux" {
+		return nil
+	}
+	if m.CheckDropIns == nil {
+		return errors.New("systemd activation requires an effective definition check")
+	}
+	return m.CheckDropIns(ctx)
+}
+
+func (m UserManager) canStop(ctx context.Context, service Service, before ServiceState) error {
 	if !before.Active || service.Role == "queue" {
 		return nil
 	}
@@ -85,11 +103,14 @@ func (m UserManager) CanReplace(ctx context.Context, service Service, before Ser
 }
 
 func (m UserManager) Activate(ctx context.Context, service Service, before ServiceState) error {
-	if err := m.CanReplace(ctx, service, before); err != nil {
+	if err := m.canStop(ctx, service, before); err != nil {
 		return err
 	}
 	if service.OS == "linux" {
 		if _, err := m.Command(ctx, "systemctl", "--user", "daemon-reload"); err != nil {
+			return err
+		}
+		if err := m.checkDropIns(ctx, service); err != nil {
 			return err
 		}
 		unit := filepath.Base(service.Unit)
@@ -115,7 +136,7 @@ func (m UserManager) FenceRestore(ctx context.Context, service Service, previous
 	if err != nil {
 		return err
 	}
-	if err = m.CanReplace(ctx, service, current); err != nil {
+	if err = m.canStop(ctx, service, current); err != nil {
 		return err
 	}
 	if service.OS == "darwin" && current.Registration == "loaded" {

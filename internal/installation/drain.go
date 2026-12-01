@@ -29,6 +29,8 @@ type DrainRecovery struct {
 	Queue             DrainQueue
 }
 
+var ErrDrainChanged = errors.New("enrollment drain ownership changed")
+
 type drainReceipt struct {
 	Host    string    `json:"host"`
 	Name    string    `json:"name"`
@@ -50,9 +52,9 @@ func (d DrainRecovery) read() (drainReceipt, error) {
 	if err != nil {
 		return saved, err
 	}
-	if saved.Host != d.Host || saved.Name != d.Name || saved.Owner == "" ||
-		!saved.Intent && saved.Updated.IsZero() {
-		return saved, errors.New("enrollment drain ownership is unproven")
+	if saved.Host != d.Host || saved.Name != d.Name ||
+		saved.Intent && saved.Owner == "" || !saved.Intent && saved.Updated.IsZero() {
+		return saved, errors.New("invalid enrollment resume receipt; preserve maintenance and inspect installation")
 	}
 	return saved, nil
 }
@@ -61,7 +63,7 @@ func (d DrainRecovery) read() (drainReceipt, error) {
 // and, for a completed receipt, its exact revision.
 func (d DrainRecovery) Recover(ctx context.Context) (DrainStatus, error) {
 	saved, err := d.read()
-	if err != nil || saved.Owner == "" {
+	if err != nil || saved.Host == "" {
 		return DrainStatus{}, err
 	}
 	current, err := d.Queue.Observe(ctx, d.Host)
@@ -69,10 +71,10 @@ func (d DrainRecovery) Recover(ctx context.Context) (DrainStatus, error) {
 		return DrainStatus{}, err
 	}
 	switch current.Mode {
-	case "", "enabled", "disabled":
+	case "enabled", "disabled":
 		return DrainStatus{}, removeDurable(d.path())
 	case "drained":
-		if current.Owner == saved.Owner && !current.Updated.IsZero() &&
+		if saved.Owner != "" && current.Owner == saved.Owner && !current.Updated.IsZero() &&
 			(saved.Intent || saved.Updated.Equal(current.Updated)) {
 			if saved.Intent {
 				return current, d.save(current, false)
@@ -80,7 +82,7 @@ func (d DrainRecovery) Recover(ctx context.Context) (DrainStatus, error) {
 			return current, nil
 		}
 	}
-	return DrainStatus{}, errors.New("enrollment drain ownership changed")
+	return DrainStatus{}, ErrDrainChanged
 }
 
 // Start records an intent before the compare-and-set request. A lost response

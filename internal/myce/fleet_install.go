@@ -21,6 +21,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"mycelium/internal/installation"
 )
 
 // FleetUpdateInstruction authorizes no local trust changes. PublisherKey must
@@ -457,90 +459,119 @@ func applyFleetUpdate(ctx context.Context, configPath, receiptPath string, d fle
 	if err != nil || !state.active || c.Detection.OS == "linux" && state.enabled == "not-found" || c.Detection.OS == "darwin" && !state.loaded {
 		return fail("fleet_existing_service_unavailable")
 	}
-	before, err := FileSHA256(c.Binary)
+	worker := fleetHandover{c, client, &r, a, d, diagnostics}
+	err = installation.ApplyLockedHandover(ctx, &worker, worker.stage, worker.publish)
 	if err != nil {
-		return fail("fleet_binary_unavailable")
-	}
-	// This operation, process and drain still hold. When the bytes are already
-	// in place (an earlier helper stopped before its restart), this is the
-	// last check before the restart.
-	if _, err := fleetAuthorizeWithLog(ctx, client, r.Instruction, d.health.Wait, diagnostics); err != nil {
 		r.AuthorizationCause = fleetAuthorizationDetail(err)
 		return fail(err.Error())
-	}
-	if before != a.SHA256 {
-		if before != r.BeforeSHA256 {
-			return fail("fleet_install_changed")
-		}
-		if err := swapFleetBinary(ctx, c, client, &r, a, d, diagnostics); err != nil {
-			r.AuthorizationCause = fleetAuthorizationDetail(err)
-			return fail(err.Error())
-		}
-		r.Phase = "installed"
-		if writeFleetReceipt(c, r) != nil {
-			return fail("fleet_receipt_write_failed")
-		}
-	}
-	// Nothing else changed the installed settings or bytes.
-	current, currentConfig, configErr := fleetConfig(configPath)
-	currentHash, hashErr := FileSHA256(c.Binary)
-	if configErr != nil || currentConfig != configHash || ValidateInstallIdentity(c, current) != nil || hashErr != nil || currentHash != a.SHA256 {
-		return fail("fleet_install_changed")
-	}
-	identity, err := EnrollmentServiceHealth(ctx, c, d.command)
-	if pid, _, _ := strings.Cut(identity, "/"); err != nil || pid != strconv.Itoa(r.BeforePID) {
-		return fail("fleet_recovery_runtime_changed")
-	}
-	r.Phase = "restarting"
-	if writeFleetReceipt(c, r) != nil {
-		return fail("fleet_receipt_write_failed")
-	}
-	_ = fleetAck(ctx, client, r) // Informational: the queue verifies the new process itself.
-	if manager.activity(ctx, unit, true, true) != nil {
-		return fail("fleet_restart_failed")
-	}
-	if waitFleetManager(ctx, c, r.BeforePID, d) != nil {
-		return fail("fleet_health_failed")
 	}
 	return nil
 }
 
-// swapFleetBinary downloads the release through the queue, checks its size,
-// hash, signature identity and reported version, asks the queue once more,
-// then publishes it over the installed binary with the installer's atomic
-// same-directory write. The restart follows immediately.
-func swapFleetBinary(ctx context.Context, c ServiceConfig, client Client, r *fleetInstallReceipt, a ReleaseArtifact, d fleetInstallDeps, diagnostics *log.Logger) error {
+type fleetHandover struct {
+	config   ServiceConfig
+	client   Client
+	receipt  *fleetInstallReceipt
+	artifact ReleaseArtifact
+	deps     fleetInstallDeps
+	log      *log.Logger
+}
+
+func (h *fleetHandover) Load() (installation.HandoverRecord, error) {
+	r := h.receipt
+	return installation.HandoverRecord{
+		Operation: r.Instruction.Operation, Host: r.Instruction.Host,
+		Machine: r.Instruction.Machine, Session: r.Instruction.Session, Revision: r.Instruction.Revision,
+		Phase: r.Phase, Config: fleetDigest(r.ConfigSHA256), Before: fleetDigest(r.BeforeSHA256),
+		Candidate: fleetDigest(h.artifact.SHA256), Process: r.BeforePID,
+	}, nil
+}
+
+func fleetDigest(hash string) [sha256.Size]byte {
+	var digest [sha256.Size]byte
+	_, _ = hex.Decode(digest[:], []byte(hash))
+	return digest
+}
+
+func (h *fleetHandover) Observe(ctx context.Context) (installation.InstalledWorker, error) {
+	var worker installation.InstalledWorker
+	current, configHash, err := fleetConfig(h.config.Config)
+	if err != nil || ValidateInstallIdentity(h.config, current) != nil {
+		return worker, errors.New("fleet_install_changed")
+	}
+	binary, err := FileSHA256(h.config.Binary)
+	if err != nil {
+		return worker, errors.New("fleet_binary_unavailable")
+	}
+	identity, err := EnrollmentServiceHealth(ctx, h.config, h.deps.command)
+	if err != nil {
+		return worker, errors.New("fleet_recovery_runtime_changed")
+	}
+	pid, _, _ := strings.Cut(identity, "/")
+	worker.Process, _ = strconv.Atoi(pid)
+	worker.Binary, worker.Config = fleetDigest(binary), fleetDigest(configHash)
+	return worker, nil
+}
+
+func (h *fleetHandover) Authorize(ctx context.Context, _ installation.HandoverRecord) error {
+	_, err := fleetAuthorizeWithLog(ctx, h.client, h.receipt.Instruction, h.deps.health.Wait, h.log)
+	return err
+}
+
+func (h *fleetHandover) Save(record installation.HandoverRecord) error {
+	h.receipt.Phase = record.Phase
+	if err := writeFleetReceipt(h.config, *h.receipt); err != nil {
+		return errors.New("fleet_receipt_write_failed")
+	}
+	return nil
+}
+
+func (h *fleetHandover) Restart(ctx context.Context) error {
+	c := h.config
+	_ = fleetAck(ctx, h.client, *h.receipt)
+	manager := installManager{c.Detection.OS, h.deps.command}
+	unit := installUnit{path: c.Service, label: "local.mycelium." + c.Role}
+	if manager.activity(ctx, unit, true, true) != nil {
+		return errors.New("fleet_restart_failed")
+	}
+	if waitFleetManager(ctx, c, h.receipt.BeforePID, h.deps) != nil {
+		return errors.New("fleet_health_failed")
+	}
+	return nil
+}
+
+func (h *fleetHandover) stage(ctx context.Context) ([]byte, error) {
+	c, client, r, a, d := h.config, h.client, h.receipt, h.artifact, h.deps
 	staged, err := fetchFleetArtifact(ctx, c, client, r.Instruction, a)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer os.Remove(staged)
 	if c.Detection.OS == "darwin" && (!nativeMachO(c.Binary) || !nativeMachO(staged) || validateDarwinUpgradeIdentity(ctx, c.Binary, staged, d.command) != nil) {
-		return errors.New("fleet_darwin_identity_refused")
+		return nil, errors.New("fleet_darwin_identity_refused")
 	}
 	info, diagnostic, err := fleetVersion(ctx, staged, d.versionCommand)
 	r.VersionStderr = diagnostic
 	m := r.Instruction.Release.Manifest
 	if err != nil || info.Version != m.Version || info.OS != a.OS || info.Arch != a.Arch || info.StartGate != m.StartGate || info.AttemptProtocol != m.AttemptProtocol || a.NativeSensing && !info.NativeSensing {
-		return errors.New("fleet_candidate_invalid")
+		return nil, errors.New("fleet_candidate_invalid")
 	}
 	if CheckReleaseUpgrade(m.Version, r.BeforeVersion, false) != nil {
-		return errors.New("fleet_version_refused")
+		return nil, errors.New("fleet_version_refused")
 	}
 	// Local publisher trust may have changed during the download.
 	if _, err := fleetArtifact(c, r.Instruction); err != nil {
-		return err
+		return nil, err
 	}
 	data, err := os.ReadFile(staged)
 	if err != nil || fleetBytesHash(data) != a.SHA256 || int64(len(data)) != a.Size {
-		return errors.New("fleet_artifact_refused")
+		return nil, errors.New("fleet_artifact_refused")
 	}
-	if _, err := fleetAuthorizeWithLog(ctx, client, r.Instruction, d.health.Wait, diagnostics); err != nil {
-		return err
-	}
-	if current, err := FileSHA256(c.Binary); err != nil || current != r.BeforeSHA256 {
-		return errors.New("fleet_install_changed")
-	}
+	return data, nil
+}
+
+func (h *fleetHandover) publish(data []byte) error {
+	c := h.config
 	st, err := os.Lstat(c.Binary)
 	if err != nil {
 		return errors.New("fleet_publish_failed")
