@@ -286,12 +286,13 @@ def select(base):
             packages.setdefault(cli_directory, set()).update((
                 'TestInstalledServiceArgv', 'TestEnrollmentBootstrapArgv', 'TestFleetUpgradeRunbookArgv'))
             continue
-        if name in ('internal/myce/install_workflow.go', 'internal/myce/installed_service.go',
+        if name in ('internal/myce/install_workflow.go', 'internal/myce/install_replacement.go', 'internal/myce/installed_service.go',
                     'internal/myce/enrollment_workflow.go'):
             packages.setdefault(cli_directory, set()).update(('TestInstalledServiceArgv', 'TestInstallDryRunLeavesMachineAlone'))
             packages.setdefault(pathlib.Path('internal/myce'), set()).update((
                 'TestInstallQueueExecStartOverride', 'TestInstallSnapshotPublicationRollback',
-                'TestInstallRepairsJoiningAddressWithSavedPin', 'TestEnrollmentReleaseSignedUpdatePreservesCatalogs'))
+                'TestInstallRepairsJoiningAddressWithSavedPin', 'TestEnrollmentReleaseSignedUpdatePreservesCatalogs',
+                'TestReleaseSlotProoflessWorkerInstall', 'TestInstallLaunchdRetiresInterimKeepAwake'))
             continue
         if name in ('internal/myce/queue_service.go', 'internal/myce/queue_service_shared.go',
                     'internal/myce/queue_startup.go', 'internal/myce/worker_startup.go',
