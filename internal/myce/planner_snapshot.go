@@ -40,20 +40,39 @@ func (q *Queue) checkinPlannerOffers(m *Machine, reply *Reply, timing *queueUpda
 		plan = planner.Place(q.projectPlacement(q.plannerReports(), offers), q.clock)
 		return nil
 	})
+	assigned := false
 	for _, start := range plan.Starts {
 		if start.Machine != m.ID {
 			continue
 		}
 		o, ok := offers[plannerRoute{start.Job, start.Machine, start.Variant}]
-		if !ok || q.s.Jobs[start.Job].State != "queued" {
+		job := q.s.Jobs[start.Job]
+		if !ok || job == nil || job.State != "queued" {
 			continue
 		}
-		if !q.offerExtensionPreparationBeforeAssignment(m, o.target, o.job, reply) {
-			q.admissionTrace.record(start.Job, o.target, AdmissionSelected, predicateSelected)
-			out := q.assign(o.job, o.target)
-			reply.Attempts = append(reply.Attempts, attemptOffer(&out))
+		if assigned {
+			// The plan accounts for shared resources. The live queue still
+			// fences launches on project limits, exact release and card sharing.
+			key, gpu := targetKey(o.target), o.target.GPU
+			targets := q.placementTargets(m)
+			index := slices.IndexFunc(targets, func(target *Machine) bool {
+				return target.GPU == gpu && targetKey(target) == key
+			})
+			if index == -1 {
+				continue
+			}
+			o.target = targets[index]
+			if q.offerPolicyHold(job, o.target) != nil || q.plannerLaunchWait(o.job, o.target, q.placementScan()).Kind != "" {
+				continue
+			}
 		}
-		return
+		if q.offerExtensionPreparationBeforeAssignment(m, o.target, o.job, reply) {
+			return
+		}
+		q.admissionTrace.record(start.Job, o.target, AdmissionSelected, predicateSelected)
+		out := q.assign(o.job, o.target)
+		reply.Attempts = append(reply.Attempts, attemptOffer(&out))
+		assigned = true
 	}
 }
 
@@ -609,7 +628,8 @@ func (q *Queue) plannerLaunchWait(j *Job, m *Machine, scan *placementScan) plann
 			Detail: fmt.Sprintf("CPU capacity: %d cores needed, %d cores unreserved of %d admitted",
 				jobCPUCharge(j, m), m.FreeCPUCores, m.EffectiveCPUCores)}
 	}
-	if q.preemptionReleasesPending(j) || q.launchCapacityBlocked(j, m) || q.calls[j.ID] != nil || !q.batchSlotFree(m, j) {
+	exclusiveBatch := !j.Spec.Needs.cpuOnly() || m.Devices == nil
+	if q.preemptionReleasesPending(j) || q.launchCapacityBlocked(j, m) || q.calls[j.ID] != nil || exclusiveBatch && !q.batchSlotFree(m, j) {
 		return planner.Reason{Kind: planner.StartingSoon}
 	}
 	if !q.fitsResources(j, m, m.FreeMemoryGB) {
