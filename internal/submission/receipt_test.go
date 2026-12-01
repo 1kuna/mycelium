@@ -40,8 +40,13 @@ check: [true]
 		t.Fatal(err)
 	}
 	p, callerRoot, recipe, err := authoring.ReadProfile(path)
-	if err != nil || callerRoot != root {
-		t.Fatalf("read fixture: root=%s err=%v", callerRoot, err)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootInfo, rootErr := os.Stat(root)
+	callerInfo, callerErr := os.Stat(callerRoot)
+	if rootErr != nil || callerErr != nil || !os.SameFile(rootInfo, callerInfo) {
+		t.Fatalf("profile resolved outside its fixture root: %v %v", rootErr, callerErr)
 	}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusServiceUnavailable)
