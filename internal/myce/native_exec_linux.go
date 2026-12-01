@@ -75,11 +75,6 @@ func NativeExec(args []string) error {
 				return fmt.Errorf("native credential Landlock: %w", err)
 			}
 		}
-		if p.GuardContainerSockets {
-			if err := nativeApplyContainerSocketGuard(); err != nil {
-				return fmt.Errorf("%s: %s: %w", jobContainerEscape, nativeContainerGuidance, err)
-			}
-		}
 	} else {
 		// Membership is meaningful only here, after the worker's attachment gate
 		// and any namespace join. Authored environment paths never select grants.

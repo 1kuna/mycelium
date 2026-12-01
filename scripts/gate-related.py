@@ -70,8 +70,8 @@ INCIDENT_TESTS = {
     'profile_target_test.go': ('planner_snapshot.go',),  # #2592
     'container_refusal_linux_test.go': ('attempt_outcome.go', 'container_command.go', 'container_socket_linux.go',
                                         'diagnostics.go', 'memory_envelope.go', 'native_credentials_linux.go',
-                                        'native_exec_linux.go', 'native_isolation_linux.go', 'worker.go'),  # #2597
-    'container_socket_linux_test.go': ('container_socket_linux.go', 'native_exec_linux.go'),  # #2597
+                                        'native_exec_linux.go', 'native_isolation_linux.go',
+                                        'native_isolation_refusal.go', 'worker.go'),  # #2597
     'memory_pools_test.go': ('memory_estimator.go', 'memory_expected.go', 'start_deadline.go'),  # #2599
     'launch_capacity_test.go': ('launch_capacity.go', 'start_deadline.go'),  # #2599
 }
