@@ -147,9 +147,6 @@ else:
             (folder / "state.bin").write_bytes(b"final-save" * 1000000)
         while not (root / "permit-exit").exists():
             time.sleep(.01)
-        # This was a partial run. Distinguish a handled TERM from a payload
-        # that completed successfully while a leave request was in flight.
-        sys.exit(143)
 `, root}
 	var submitted Job
 	call("POST", "/api/jobs", s, &submitted)
