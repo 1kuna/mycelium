@@ -1,4 +1,4 @@
-"""Regression for #139: unmatched prefixes select direct tests, never a package."""
+"""Regression tests for the quick gate selector."""
 import importlib.util
 import os
 import pathlib
@@ -258,13 +258,25 @@ class RelatedTests(unittest.TestCase):
                 self.assertEqual(related.select('HEAD'), [('.', '^(TestStatus)$')])
                 git('reset', '--hard', '-q', 'HEAD')
                 write('unmapped.go', 'package p\nfunc hidden() {}\n')
+                write('indirect_test.go', 'package p\nfunc TestHidden(t *testing.T) { hidden() }\n')
+                self.assertEqual(related.select('HEAD'), [('.', '^(TestHidden)$')])
+                pathlib.Path('indirect_test.go').unlink()
+                self.assertEqual(related.select('HEAD'), [
+                    ('.', '^(TestCache|TestOtherSnapshot|TestRelated|TestStatus|TestUnrelated)$')])
+                pathlib.Path('unmapped.go').unlink()
+                os.makedirs('untested')
+                write('untested/unmapped.go', 'package untested\nfunc hidden() {}\n')
+                write('untested/fixture_test.go', 'package untested\nfunc TestMain(m *testing.M) {}\n')
                 with self.assertRaisesRegex(ValueError, 'no related tests'):
                     related.select('HEAD')
-                pathlib.Path('unmapped.go').unlink()
-                # Core code with no related test passes only when TestScenario
-                # runs every function the change touches.
+                pathlib.Path('untested/unmapped.go').unlink()
+                pathlib.Path('untested/fixture_test.go').unlink()
+                # Coverage can map an edit before falling back to other tests.
                 os.makedirs('internal/myce')
                 write('internal/myce/placed.go', 'package myce\nfunc placed() int {\n\treturn 1\n}\n\nfunc unplaced() int {\n\treturn 1\n}\n')
+                write('internal/myce/consumer_test.go',
+                      'package myce\nfunc TestConsumer(t *testing.T) { unplaced() }\n'
+                      'func TestPlaced(t *testing.T) { placed() }\n')
                 git('add', '.')
                 git('-c', 'user.name=Fixture', '-c', 'user.email=fixture-noreply@example.invalid', 'commit', '-qm', 'core')
                 previous_functions = related.SCENARIO_FUNCTIONS
@@ -273,14 +285,17 @@ class RelatedTests(unittest.TestCase):
                     write('internal/myce/placed.go', 'package myce\nfunc placed() int {\n\treturn 2\n}\n\nfunc unplaced() int {\n\treturn 1\n}\n')
                     self.assertEqual(related.select('HEAD'), [('internal/myce', '^(TestScenario|TestWireSchemas)$')])
                     write('internal/myce/placed.go', 'package myce\nfunc placed() int {\n\treturn 1\n}\n\nfunc unplaced() int {\n\treturn 2\n}\n')
-                    with self.assertRaisesRegex(ValueError, 'no related tests'):
-                        related.select('HEAD')
+                    self.assertEqual(related.select('HEAD'), [('internal/myce', '^(TestConsumer|TestWireSchemas)$')])
                     # Removing a whole function is checked by the build.
                     write('internal/myce/placed.go', 'package myce\nfunc placed() int {\n\treturn 1\n}\n')
                     self.assertEqual(related.select('HEAD'), [('internal/myce', '^(TestScenario|TestWireSchemas)$')])
                 finally:
                     related.SCENARIO_FUNCTIONS = previous_functions
                 git('reset', '--hard', '-q', 'HEAD')
+                write('internal/myce/new.go', 'package myce\nfunc newHelper() {}\n')
+                self.assertEqual(related.select('HEAD'), [
+                    ('internal/myce', '^(TestConsumer|TestPlaced|TestWireSchemas)$')])
+                pathlib.Path('internal/myce/new.go').unlink()
                 write('go.mod', 'module example.invalid/p\n')
                 git('add', 'go.mod')
                 with self.assertRaisesRegex(ValueError, 'module dependencies'):

@@ -14,6 +14,36 @@ import (
 	"time"
 )
 
+func TestSetupCommandKeepsLifecycleCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	for _, tc := range []struct {
+		name    string
+		args    []string
+		bounded bool
+	}{
+		{name: "systemctl", args: []string{"--user", "restart", "myce.service"}},
+		{name: "launchctl", args: []string{"bootout", "gui/501/myce"}},
+		{name: "systemctl", args: []string{"--user", "show", "myce.service"}, bounded: true},
+		{name: "launchctl", args: []string{"print", "gui/501/myce"}, bounded: true},
+	} {
+		t.Run(tc.name+"/"+strings.Join(tc.args, " "), func(t *testing.T) {
+			command := BoundSetupCommand(func(got context.Context, _ string, _ ...string) ([]byte, error) {
+				if _, bounded := got.Deadline(); bounded != tc.bounded {
+					t.Fatalf("command deadline present = %t, want %t", bounded, tc.bounded)
+				}
+				if !tc.bounded && got != ctx {
+					t.Fatal("lifecycle command lost its caller context")
+				}
+				return nil, nil
+			})
+			if _, err := command(ctx, tc.name, tc.args...); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
 type installTestExit int
 
 func (e installTestExit) Error() string { return fmt.Sprintf("fixture exit %d", e) }
