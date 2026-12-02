@@ -41,6 +41,7 @@ type Spec struct {
 	Files           FileManifest             `json:"files,omitempty"`
 	Outputs         map[string]string        `json:"outputs,omitempty"`
 	Advanced        *Advanced                `json:"advanced,omitempty"`
+	SizeHint        *SizeHint                `json:"size_hint,omitempty"`
 	Environment     *Environment             `json:"environment,omitempty"`
 	ModelSnapshots  map[string]ModelSnapshot `json:"model_snapshots,omitempty"`
 	FanOut          *FanOut                  `json:"fan_out,omitempty"`
@@ -63,6 +64,15 @@ type Spec struct {
 	} `json:"needs"`
 }
 
+type SizeHint struct {
+	HostMemoryGB float64 `json:"host_memory_gb,omitempty"`
+	MemoryGB     float64 `json:"memory_gb,omitempty"`
+}
+
+type DiskNeeds struct {
+	MinScratchBytes uint64 `json:"min_scratch_bytes,omitempty"`
+}
+
 type Environment struct {
 	Backend  string            `json:"backend"`
 	LockFile string            `json:"lock_file"`
@@ -82,10 +92,21 @@ type ExecutionTarget struct {
 }
 
 type Advanced struct {
-	OutputDelivery   string `json:"output_delivery,omitempty"`
-	Resumable        bool   `json:"resumable,omitempty"`
-	CheckpointPolicy string `json:"checkpoint,omitempty"`
+	Pin              *Pin       `json:"pin,omitempty"`
+	Disk             *DiskNeeds `json:"disk,omitempty"`
+	OutputDelivery   string     `json:"output_delivery,omitempty"`
+	Resumable        bool       `json:"resumable,omitempty"`
+	CheckpointPolicy string     `json:"checkpoint,omitempty"`
 }
+
+// Pin is the one reasoned way to require a host, device or target.
+type Pin struct {
+	Host   string `json:"host,omitempty"`
+	Device string `json:"device,omitempty"`
+	Target string `json:"target,omitempty"`
+	Reason string `json:"reason"`
+}
+
 type FanOut struct {
 	Pieces []FanOutPiece `json:"pieces"`
 }
@@ -98,8 +119,10 @@ type PieceDependency struct {
 }
 type Job struct {
 	ID                    string           `json:"id"`
+	Memory                json.RawMessage  `json:"memory,omitempty"`
 	State                 string           `json:"state"`
 	Machine               string           `json:"machine"`
+	AllocatedDevices      []string         `json:"allocated_devices"`
 	Session               string           `json:"session"`
 	Attempt               int              `json:"attempt"`
 	Losses                int              `json:"losses"`
@@ -160,6 +183,57 @@ type Machine struct {
 	FreeHostMemoryGB      float64             `json:"free_host_memory_gb"`
 	CapabilityProfile     *CapabilityProfile  `json:"capability_profile"`
 	Devices               []Device            `json:"devices,omitempty"`
+	HostMemoryBudgetGB    float64             `json:"host_memory_budget_gb,omitempty"`
+	MemoryObservation     *MemoryObservation  `json:"memory_observation,omitempty"`
+	MemoryShadow          *MemoryReport       `json:"memory_shadow,omitempty"`
+	DiskVolumes           []DiskVolume        `json:"disk_volumes,omitempty"`
+}
+
+// MemoryObservation is the worker's simultaneous physical RAM reading.
+type MemoryObservation struct {
+	TotalGB   float64 `json:"total_gb"`
+	UsedGB    float64 `json:"used_gb"`
+	ReserveGB float64 `json:"reserve_gb,omitempty"`
+}
+
+// MemoryReport is the worker's sampled memory pools and their attempts.
+type MemoryReport struct {
+	Pools           []MemoryPool  `json:"pools"`
+	ReactionSeconds float64       `json:"reaction_seconds"`
+	Age             time.Duration `json:"-"` // Sample age when sent.
+}
+
+type MemoryPool struct {
+	Name           string          `json:"pool"`
+	CapacityGB     float64         `json:"capacity_gb"`
+	KeepGB         float64         `json:"keep_gb"`
+	FreeGB         *float64        `json:"free_gb,omitempty"`
+	FootprintGB    float64         `json:"footprint_gb"`
+	HeldGB         float64         `json:"held_gb"`
+	CommitmentGB   float64         `json:"commitment_gb"`
+	SlackGB        *float64        `json:"slack_gb,omitempty"`
+	ForecastFreeGB *float64        `json:"forecast_free_gb,omitempty"`
+	OwnersGB       float64         `json:"owners_gb"`
+	Attempts       []MemoryAttempt `json:"attempts,omitempty"`
+}
+
+type MemoryAttempt struct {
+	ID           string   `json:"id"`
+	Attempt      int      `json:"attempt"`
+	ExpectedGB   float64  `json:"expected_gb"`
+	FootprintGB  *float64 `json:"footprint_gb,omitempty"`
+	HighWaterGB  float64  `json:"high_water_gb"`
+	HoldGB       *float64 `json:"hold_gb,omitempty"`
+	CommitmentGB *float64 `json:"commitment_gb,omitempty"`
+}
+
+type DiskVolume struct {
+	ID                string    `json:"id"`
+	Roots             []string  `json:"roots,omitempty"`
+	TotalBytes        uint64    `json:"total_bytes"`
+	FreeBytes         uint64    `json:"free_bytes"`
+	PayloadFloorBytes uint64    `json:"payload_floor_bytes,omitempty"`
+	SampledAt         time.Time `json:"sampled_at"`
 }
 type EnvironmentReport struct {
 	Key         string `json:"key"`
@@ -177,6 +251,10 @@ type Device struct {
 	TotalMemoryGB float64 `json:"total_memory_gb"`
 	BudgetGB      float64 `json:"budget_gb"`
 	FreeMemoryGB  float64 `json:"free_memory_gb"`
+	ReserveGB     float64 `json:"reserve_memory_gb,omitempty"`
+	Unified       bool    `json:"unified_memory,omitempty"`
+	Measured      bool    `json:"memory_measured,omitempty"`
+	Reason        string  `json:"reason,omitempty"` // A worker-quarantined device names its fault.
 }
 type RunningRelease struct {
 	Version string `json:"version"`
@@ -208,8 +286,17 @@ type Execution struct {
 }
 type AttemptReport struct {
 	Execution
-	Session string `json:"session"`
-	Started bool   `json:"started"`
+	Session string             `json:"session"`
+	Started bool               `json:"started"`
+	Memory  *CurrentHostMemory `json:"current_host_memory,omitempty"`
+}
+
+// CurrentHostMemory is one attempt's sampled footprint.
+type CurrentHostMemory struct {
+	SampleID         int64    `json:"sample_id,omitempty"`
+	FootprintGB      *float64 `json:"footprint_gb,omitempty"`
+	NonreclaimableGB float64  `json:"nonreclaimable_gb"`
+	DeviceGB         *float64 `json:"device_gb,omitempty"`
 }
 type Reply struct {
 	Attempts        []AttemptDirective `json:"attempts"`
@@ -256,7 +343,19 @@ type RuntimeCause struct {
 	Class     string `json:"class"`
 }
 type MemoryPeak struct {
-	HostGB float64 `json:"host_gb"`
+	HostGB  float64      `json:"host_gb"`
+	Learned *LearnedPeak `json:"pool_peaks,omitempty"`
+}
+
+// LearnedPeak is a complete run's peak per pool, which later runs size from.
+type LearnedPeak struct {
+	RAM  PoolPeak `json:"ram"`
+	Card PoolPeak `json:"card"`
+}
+
+type PoolPeak struct {
+	PeakGB   float64 `json:"peak_gb"`
+	Complete bool    `json:"complete"`
 }
 
 type FileRef struct {
