@@ -237,3 +237,12 @@ func TestRankReclaimStarvationGuard(t *testing.T) {
 		})
 	}
 }
+
+func attemptDirective(r Reply, j *Job) *AttemptDirective {
+	for i := range r.Attempts {
+		if a := &r.Attempts[i]; a.ID == j.ID && a.Attempt == j.Attempt {
+			return a
+		}
+	}
+	return nil
+}
