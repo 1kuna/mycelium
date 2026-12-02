@@ -42,7 +42,7 @@ func (e *ConversionRefused) Error() string {
 
 // ConvertAdapter plans a conversion of explicitly named authoring inputs.
 func ConvertAdapter(ctx context.Context, options ConversionOptions) (Conversion, error) {
-	root, output := options.Root, options.Output
+	root, output := filepath.Clean(options.Root), options.Output
 	project, def := options.Project, options.Default
 	sources, targets := slices.Clone(options.Sources), slices.Clone(options.Targets)
 	// Sort both sources and supplied legacy alternatives so flag order cannot
