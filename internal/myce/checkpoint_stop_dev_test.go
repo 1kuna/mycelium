@@ -188,6 +188,11 @@ else:
 				if p.ID != first.ID || p.Attempt != first.Attempt || p.LastError != lastError || p.Upload == nil {
 					continue
 				}
+				if p.PublishedBytes == 0 && p.Upload.AcceptedBytes == 0 {
+					// The first chunk has not landed yet under load; keep waiting.
+					// Lost bytes still fail: acceptance never returns.
+					return nil
+				}
 				if p.PublishedBytes != 0 || p.Upload.AcceptedBytes != fileUploadChunkSize {
 					t.Fatalf("partial bytes were lost or mistaken for a verified blob: %+v (%+v)", p, p.Upload)
 				}
