@@ -255,6 +255,18 @@ func devStandaloneSmoke(t *testing.T, backend string) {
 	if out, err := host("on", "smoke-host"); err != nil {
 		t.Fatalf("host on: %v %s", err, out)
 	}
+	for _, action := range []string{"off", "on"} {
+		if out, err := host(action, "smoke-host", "--device="); err == nil || !strings.Contains(string(out), "--device needs a device") {
+			t.Fatalf("empty --device on host %s: %v %s", action, err, out)
+		}
+	}
+	// The previous release's menu-bar app: Not now and Lend again keep working.
+	if out, err := host("drain", "smoke-host", "--reason", myce.MenuBarNotNowReason); err != nil || json.Unmarshal(out, &maintenance) != nil || maintenance.Policy.Mode != "drained" || maintenance.Policy.Reason != myce.MenuBarNotNowReason {
+		t.Fatalf("previous menu Not now: %v %s", err, out)
+	}
+	if out, err := host("resume", "smoke-host"); err != nil || json.Unmarshal(out, &maintenance) != nil || maintenance.Policy.Mode != "enabled" {
+		t.Fatalf("previous menu Lend again: %v %s", err, out)
+	}
 	if backend == "fake" {
 		// One card off and on through the same switch.
 		for _, action := range []string{"off", "on"} {

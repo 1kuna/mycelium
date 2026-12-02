@@ -19,7 +19,9 @@ func (a CLI) host(ctx context.Context, args []string) error {
 	switch action {
 	case "off", "on":
 		return a.hostSwitch(ctx, action, args[1:])
-	case "drain", "disable", "resume":
+	case "drain", "resume":
+		return a.previousMenuBar(ctx, action, args[1:])
+	case "disable":
 		return myce.RemovedHostControl("myce host " + action)
 	case "device":
 		return myce.RemovedHostControl("myce host device")
@@ -153,6 +155,11 @@ func (a CLI) hostSwitch(ctx context.Context, action string, args []string) error
 	if f.NArg() != 1 {
 		return usage
 	}
+	selected := false
+	f.Visit(func(v *flag.Flag) { selected = selected || v.Name == "device" })
+	if selected && strings.TrimSpace(device) == "" {
+		return errors.New("--device needs a device ID or identity; omit it to switch the whole machine")
+	}
 	if device != "" && (expectedReturn != "" || wait) {
 		return errors.New("--expected-return and --wait apply to a whole machine, not --device")
 	}
@@ -195,6 +202,38 @@ func (a CLI) hostSwitch(ctx context.Context, action string, args []string) error
 		return encodeErr
 	}
 	return err
+}
+
+// previousMenuBar serves, for one release, the exact requests the previous
+// release's menu-bar app sends: Not now (`host drain HOST --reason` with its
+// reason) and Lend again (`host resume HOST`). Not now keeps the drained state
+// that app reads as its own pause, owned by the menu bar instead of an
+// operator, so its toggle keeps working until it is updated. Every other
+// drain or resume is refused with the replacement.
+func (a CLI) previousMenuBar(ctx context.Context, action string, args []string) error {
+	f, authority := a.flags("host " + action)
+	var reason string
+	if action == "drain" {
+		f.StringVar(&reason, "reason", "", "")
+	}
+	if err := ParseFlags(f, args); err != nil || f.NArg() != 1 || action == "drain" && reason != myce.MenuBarNotNowReason {
+		return myce.RemovedHostControl("myce host " + action)
+	}
+	request := myce.HostMaintenanceRequest{Action: "resume"}
+	if action == "drain" {
+		request = myce.HostMaintenanceRequest{Action: "drain", DrainOwner: myce.MenuBarDrainOwner, Reason: reason}
+	}
+	authority.Owner = true
+	c, err := a.connect(*authority)
+	if err != nil {
+		return err
+	}
+	defer c.close()
+	status, err := c.ObserveHostMaintenance(ctx, f.Arg(0), &request, 0)
+	if status == nil {
+		return err
+	}
+	return json.NewEncoder(a.Out).Encode(status)
 }
 
 // Exit contract (#1187, docs/status.md): 0 healthy; 3 degraded, meaning fresh,

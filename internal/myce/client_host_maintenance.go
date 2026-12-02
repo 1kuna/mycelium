@@ -106,6 +106,16 @@ func (c Client) SwitchDevice(ctx context.Context, host, device string, off bool,
 	request := DeviceMaintenanceRequest{Action: "enable", Platform: d.Platform, Identity: d.Identity, IfRevision: &revision}
 	if off {
 		request.Action, request.Reason = "disable", reason
+	} else {
+		// Clear exactly the quarantine this read showed, never a later one.
+		for _, w := range status.Workers {
+			for _, reported := range w.Machine.Devices {
+				if reported.Platform == d.Platform && reported.Identity == d.Identity && reported.Fault != nil {
+					fault := *reported.Fault
+					request.ClearFault = &fault
+				}
+			}
+		}
 	}
 	writeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()

@@ -12,6 +12,13 @@ import (
 
 const maintenanceStopCause = "planned_host_maintenance"
 
+// The previous release's menu-bar app pauses lending with this drain reason.
+// For one release its Not now is served as a drain owned by the menu bar.
+const (
+	MenuBarNotNowReason = "owner chose Not now in the menu bar"
+	MenuBarDrainOwner   = "menu-bar-not-now"
+)
+
 // Queue-owned policy, keyed by physical host identity, never by worker session.
 // A nil budget is possible before the first worker report; zero is uncapped.
 // Existing hosts bootstrap their allowance once, then worker reports cannot edit it.
@@ -106,7 +113,13 @@ func (q *Queue) maintenanceHold(host string) *Hold {
 	}
 	h.Next = "operator: run myce host on " + host + " when maintenance is done"
 	reason := policy.Reason
-	if policy.DrainOwner != "" {
+	if selector, ok := strings.CutPrefix(policy.DrainOwner, "exclusion:"); ok {
+		h.Reason += " (stored component exclusion " + selector + ")"
+		h.Clears = "an operator turns the host on"
+		reason = q.s.ComponentExclusions[selector].Reason
+	} else if policy.DrainOwner == MenuBarDrainOwner {
+		h.Clears = "the owner chooses Lend again in the menu bar, or an operator turns the host on"
+	} else if policy.DrainOwner != "" {
 		operation, state := "", ""
 		if u := q.s.FleetUpgrade; u != nil {
 			operation, state = u.Operation, u.State
@@ -374,8 +387,10 @@ func (q *Queue) maintainHostObligationFor(p HostObligation, deadline *time.Time,
 		if j == nil || j.Attempt != r.Attempt || j.Machine != r.Machine || j.Session != r.Session || j.State != "running" && j.State != "stopping" {
 			return
 		}
-		if !cancelled(j) && (deadline != nil || j.StartedAt == nil) {
+		if !cancelled(j) && deadline != nil {
 			q.moveAttempt(j, moveOrder{cause: cause, why: maintenanceStopCause})
+		} else if !cancelled(j) && j.StartedAt == nil {
+			q.withdrawOffer(j, cause, maintenanceStopCause)
 		}
 		q.retainRelease(j)
 	}
@@ -441,6 +456,7 @@ func (q *Queue) changeHostMaintenance(host string, request HostMaintenanceReques
 		policy.Mode = "disabled"
 	case "resume":
 		q.cancelHostMemoryRebase(host)
+		q.clearStoredHostExclusions(host)
 		policy.Mode = "enabled"
 	case "budget":
 	case "rebase-memory":

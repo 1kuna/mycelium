@@ -415,7 +415,7 @@ func (q *Queue) compactStatusView(o *statusOptions, ctx context.Context, retaine
 	s := state{Jobs: map[string]*Job{}, Machines: map[string]*Machine{}, Hosts: q.s.Hosts,
 		HostReleases: q.s.HostReleases, HostMaintenance: q.s.HostMaintenance, DeviceMaintenance: q.s.DeviceMaintenance,
 		Policies: q.s.Policies, PriorityPolicy: q.s.PriorityPolicy,
-		Reservations:     map[string]Reservation{},
+		Reservations: map[string]Reservation{}, ComponentExclusions: map[string]ComponentExclusion{},
 		PreparationPlans: q.s.PreparationPlans}
 	detailMachines := o.machinesOnly()
 	if detailMachines {
@@ -430,6 +430,11 @@ func (q *Queue) compactStatusView(o *statusOptions, ctx context.Context, retaine
 	for key, r := range q.s.Reservations {
 		if detailMachines || r.active() || q.reservationCleanupPending(r, q.retainedJob(r.Job)) {
 			s.Reservations[key] = r
+		}
+	}
+	for key, p := range q.s.ComponentExclusions {
+		if p.Active {
+			s.ComponentExclusions[key] = p
 		}
 	}
 	jobs := q.s.Jobs

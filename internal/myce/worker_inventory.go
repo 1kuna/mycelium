@@ -44,6 +44,7 @@ type MachineDevice struct {
 	MemoryMeasured        bool               `json:"memory_measured,omitempty"`
 	UnifiedMemory         bool               `json:"unified_memory,omitempty"`
 	Reason                string             `json:"reason,omitempty"`
+	Fault                 *FaultIdentity     `json:"fault,omitempty"` // The current quarantine; sent only with deviceFaultClearProtocol.
 	RepeatedTeardownFault bool               `json:"repeated_teardown_fault,omitempty"`
 	CapabilityProfile     *CapabilityProfile `json:"capability_profile,omitempty"`
 }

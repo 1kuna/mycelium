@@ -143,8 +143,10 @@ func (w *Worker) applyDeviceQuarantine() {
 			d.UnsupportedOnDevice = slices.Clone(w.faults.Unsupported[deviceFaultKey(*d)])
 		}
 		d.RepeatedTeardownFault = w.faults.Devices[deviceFaultKey(*d)].RepeatedTeardown
+		d.Fault = nil
 		if fault := w.faults.Devices[deviceFaultKey(*d)]; fault.Reason != "" {
 			d.Reason, d.FreeMemoryGB = fault.Reason, 0
+			d.Fault = &FaultIdentity{Event: fault.Event, BootID: w.faults.BootID}
 			if h := w.faultRejected[deviceFaultKey(*d)]; !fault.RepeatedTeardown && h.event == fault.Event && h.failure != nil {
 				failure := *h.failure
 				failure.ObservedAt = h.at
@@ -336,11 +338,12 @@ func (w *Worker) refreshDeviceFaults(ctx context.Context, root *workerStore) err
 	if w.autoClearDeviceFaults(&next, health, snapshot, root.faultTiming.controlPeriod()) {
 		changed = true
 	}
-	// Apply the queue's clears only after observing the log, and only to a
-	// fault the operator saw when turning the device on. Seen hashes retain
-	// acknowledged historical faults so a restart/fallback cannot replay them.
+	// Apply the queue's clears only after observing the log, and only to the
+	// exact fault (event on this boot) the operator saw when turning the
+	// device on. Seen hashes retain acknowledged historical faults so a
+	// restart/fallback cannot replay them.
 	for _, c := range w.faultClears {
-		if fault, ok := next.Devices[c.Device]; ok && fault.Reason != "" && slices.Contains(c.Events, fault.Event) {
+		if fault, ok := next.Devices[c.Device]; ok && fault.Reason != "" && fault.Event == c.Fault.Event && next.BootID == c.Fault.BootID {
 			delete(next.Devices, c.Device)
 			changed = true
 		}

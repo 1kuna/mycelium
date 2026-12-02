@@ -38,6 +38,7 @@ type Worker struct {
 	HostHealthSource     func(context.Context) (HostHealthReading, error)
 	diskBudgetWire       *workerDiskBudgetWire
 	ownerFreezeWire      *atomic.Bool
+	faultClearWire       *atomic.Bool      // The queue accepts MachineDevice.Fault.
 	toolReport           *workerToolReport // Serial check-in negotiation, shared by value copies.
 	nasInspection        *workerNASInspection
 	storageObserver      *storageObserver
@@ -1650,6 +1651,7 @@ func (w Worker) Run(stop context.Context) error {
 	w.controlLatency = &workerControlLatency{}
 	w.toolReport = &workerToolReport{}
 	w.ownerFreezeWire = &atomic.Bool{}
+	w.faultClearWire = &atomic.Bool{}
 	w.diskBudgetWire = &workerDiskBudgetWire{}
 	if w.rootMonitor == nil {
 		w.rootMonitor = &workerRootMonitor{expected: map[string]string{}}

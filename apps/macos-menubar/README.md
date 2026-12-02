@@ -59,7 +59,9 @@ it never shows a credential.
 - **Not now** runs `myce host off HOST --reason "owner chose Not now in the
   menu bar"`: running jobs finish and nothing new starts. **Lend again** runs
   `myce host on HOST`, and only when that reason is the current one, so the
-  menu never turns on a host someone else turned off.
+  menu never turns on a host someone else turned off. An explicit production
+  `start_by` can still expire while lending is off. The previous release's
+  app, which drains and resumes, keeps working for one release.
 - **Join This Mac…** takes the one line `myce invite` prints on a fleet machine.
   It runs only a line of exactly that shape whose script enrolls a worker. The
   line goes to the shell's standard input and is never shown, logged or saved.

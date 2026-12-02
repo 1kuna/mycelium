@@ -636,13 +636,26 @@ myce host role HOST --role node|services|interactive
 ```
 
 Off withdraws offers that have not started and never stops a running attempt;
-cancel or pause a job to stop it. Production waits when its eligible hosts are
-off. Explicit start and give-up deadlines still apply. Turn on only what you
-turned off. Change a budget while the host is off. With `--wait`, off reports
+cancel or pause a job to stop it. Production waits when its eligible hosts or
+cards are off, including while a withdrawn offer is being released; its start
+window doesn't run down meanwhile. A caller's explicit `start_by` and give-up
+time still apply, so such a job can expire while its only host is off; nothing
+refuses the off. Turn on only what you turned off. `host on --device` on a
+quarantined card clears only the fault that `host status` showed; a newer fault
+stays. Change a budget while the host is off. With `--wait`, off reports
 whether the queue has confirmed that the host is quiescent. A timeout leaves
-custody as recorded by the queue. `myce host drain|disable|resume`,
-`myce host device`, `myce exclude` and `myce device clear-quarantine` were
-removed (MY-69) and return `host_control_removed` for one release.
+custody as recorded by the queue.
+
+`myce host drain|disable|resume`, `myce host device`, `myce exclude` and
+`myce device clear-quarantine` were removed (MY-69) and return
+`host_control_removed` for one release. Two exceptions keep the previous
+menu-bar app working until it is updated: its exact Not now (`host drain HOST
+--reason "owner chose Not now in the menu bar"`) still drains the host for the
+menu bar, and `host resume HOST` turns the host on. Exclusions stored by the
+previous release stay enforced for one release and show as
+`component_exclusion` holds: `myce host on HOST` clears a host's, and
+`myce host on HOST --device ID` takes a card off a card list. A fleet-wide
+kind or platform exclusion names no host or card, so it stays this release.
 
 ### Reservations
 

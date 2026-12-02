@@ -123,6 +123,7 @@ var holdKinds = map[string]holdKind{
 	"host_disabled":        {ownerOperator, "the host is off for maintenance", "an operator turns the host on", "myce host on HOST when maintenance is done"},
 	"reservation_active":   {ownerConsumer, "components are reserved for one job", "the reservation is released or expires", "myce reserve release ID when the reserved work is done"},
 	"device_maintenance":   {ownerOperator, "a device is off by an operator", "an operator turns the device on", "myce host on HOST --device DEVICE when it should run work"},
+	"component_exclusion":  {ownerOperator, "a stored exclusion from the previous release keeps new work off matching components", "an operator turns the host or card on", "myce host on HOST [--device ID] where the exclusion names a host or card"},
 	"host_unavailable":     {ownerQueue, "eligible hosts are unavailable", "an eligible host is available again", "wait; check host status if this persists"},
 	"execution_coverage":   {ownerConsumer, "no registered implementation covers an eligible target", "an implementation covers a supported target", "run myce portability and add an implementation for a supported target"},
 	"native_qualification": {ownerQueue, "the queue is qualifying the implementation on compatible hardware", "the native check passes, or fails the job with its action", "wait; nothing to do"},
