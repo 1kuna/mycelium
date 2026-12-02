@@ -25,6 +25,7 @@ type UploadOption struct {
 	Stream       bool
 	ProbePurpose string
 	Progress     func(UploadProgress)
+	Acknowledge  func(int64) // Observes each server-confirmed tus offset as it arrives.
 	BodyProgress func()
 	Retryable    func(error) bool
 }
@@ -42,6 +43,12 @@ func (t Transfer) Send(ctx context.Context, file io.ReadSeeker, ref Ref, purpose
 		mode = options[0]
 	}
 	var progress UploadProgress
+	acknowledge := func(offset int64) {
+		progress.ConfirmedOffset = &offset
+		if mode.Acknowledge != nil {
+			mode.Acknowledge(offset)
+		}
+	}
 	if mode.Progress != nil {
 		defer func() { mode.Progress(progress) }()
 	}
@@ -126,7 +133,7 @@ func (t Transfer) Send(ctx context.Context, file io.ReadSeeker, ref Ref, purpose
 	if err != nil {
 		return err
 	}
-	progress.ConfirmedOffset = &offset
+	acknowledge(offset)
 	if err := source.start(offset); err != nil {
 		return err
 	}
@@ -156,6 +163,7 @@ func (t Transfer) Send(ctx context.Context, file io.ReadSeeker, ref Ref, purpose
 			return errors.New("invalid upload acknowledgement")
 		}
 		offset = next
+		acknowledge(offset)
 		if offset == ref.SizeBytes {
 			if mode.Stream && verified == ref.SHA256 {
 				return nil

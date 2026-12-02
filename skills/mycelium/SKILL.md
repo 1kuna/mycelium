@@ -159,6 +159,11 @@ covers interactive use and stalled calls.
 
 ## 5. Status and holds
 
+When a result or checkpoint is uploading, the worker's row in `myce status`
+shows acknowledged bytes, including partial files, and how long those bytes
+have been unchanged. A blob ETA estimates the remaining transfer for a single
+file. `upload_stalled` means the transfer timed out and is retrying.
+
 `myce status JOB_ID` prints one line with the state, the current reason and
 the next action when the queue has one. Read it once and follow the action.
 `--history` shows the retained evidence as JSON, including attempt history.
