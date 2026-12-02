@@ -101,7 +101,9 @@ func TestReviewSweepCustodyTransitions(t *testing.T) {
 			if err := evictDiskCandidates(t.Context(), c.retained, func() (bool, error) { return false, nil }, 16<<10, true); err != nil {
 				t.Fatal(err)
 			}
-			reviewExists(t, old, name != "resumed-next-attempt")
+			// The resumed job's fresh disposition no longer grants attempt 1
+			// (its release isn't recorded), so the revalidated delete skips it.
+			reviewExists(t, old, true)
 			reviewExists(t, checkpoint, true)
 			if newest != "" {
 				reviewExists(t, newest, true)

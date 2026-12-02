@@ -117,10 +117,10 @@ Each machine runs one disk sweep. It collects worker scratch for a released,
 superseded or succeeded attempt promptly once it has no local custody or
 recovery obligations. A failed job's final attempt keeps its scratch for the
 file-retention window, unless the disk drops below its floor (about 40 GiB
-free): then the sweep reclaims the oldest failures first, by when they
-failed, before any cache, and stops once the floor holds. Only the floor
-does this; space for a waiting job or the queue's own store comes from
-caches. Live and resumable attempts, local checkpoint jobs' scratch,
+free) and removing caches can't restore it: then the sweep reclaims the
+oldest failures, by when they failed, asking the queue again just before
+each removal, and stops once the floor holds. Space for a waiting job or the
+queue's own store comes from caches only. Live and resumable attempts, local checkpoint jobs' scratch,
 `--file-retention 0` holds and unreleased files are never candidates. An old folder
 with no verifiable attempt identity stays protected. The queue's copies keep
 their full retention.

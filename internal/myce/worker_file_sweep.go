@@ -255,6 +255,11 @@ func (root listedAttemptFiles) collectFile(id, name string, now time.Time, mount
 			d := AttemptFilesDisposition{Reclaim: accepted, Reason: "accepted_result"}
 			if !d.Reclaim {
 				d, err = c.disposition(id, name, root.checkpoint)
+				// An expiry read at the start of the pass is rechecked before the
+				// unlink, so a hold committed since then keeps the folder.
+				if err == nil && d.Reclaim && d.Reason == "file_retention" && !root.checkpoint {
+					d, err = c.fresh(id, name)
+				}
 				if err != nil {
 					d = AttemptFilesDisposition{Reason: "queue_unavailable"}
 				}
@@ -293,9 +298,10 @@ func (root listedAttemptFiles) collectFile(id, name string, now time.Time, mount
 }
 
 // removeRetainedAttemptFiles reopens one retained attempt folder from the
-// worker directory with the sweep's mount fences, rereads local custody, and
-// removes the folder only if no live attempt has claimed it since.
-func removeRetainedAttemptFiles(dir, folder, id, name string, readMounts func() ([]string, error)) (bool, error) {
+// worker directory with the sweep's mount fences, asks the queue again
+// (allowed), rereads local custody, and removes the folder only if a fresh
+// disposition still grants it and no live attempt has claimed it since.
+func removeRetainedAttemptFiles(dir, folder, id, name string, readMounts func() ([]string, error), allowed func() (bool, error)) (bool, error) {
 	worker, err := os.Open(dir)
 	if err != nil {
 		return false, err
@@ -335,6 +341,9 @@ func removeRetainedAttemptFiles(dir, folder, id, name string, readMounts func() 
 	if err := unix.Fstatat(int(job.Fd()), name, &stat, unix.AT_SYMLINK_NOFOLLOW); errors.Is(err, os.ErrNotExist) {
 		return false, nil // Already gone: nothing to reclaim or count.
 	} else if err != nil {
+		return false, err
+	}
+	if ok, err := allowed(); !ok || err != nil {
 		return false, err
 	}
 	custody, err := readWorkerFileCustody(dir)

@@ -6,6 +6,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"sync"
 	"syscall"
@@ -325,16 +326,17 @@ type evictionRequest struct {
 	// While free space is below hard, a second pass removes caches without
 	// the cap, package caches included. Zero, or more than the volume, skips it.
 	hard uint64
-	// Retained failures, oldest first, go ahead of the caches in the first
-	// pass. Only the floor sweep passes them.
-	first []diskBudgetCandidate
+	// Retained failures, oldest first, follow every rebuildable cache in the
+	// first pass, so one is taken only when the caches can't cover the
+	// shortfall. Only the floor sweep passes them.
+	last []diskBudgetCandidate
 	// A whole entry may supply the final increment past the cap.
 	whole bool
 }
 
 // free is the one eviction pass. It removes disposable bytes on one volume:
-// req.first, then every cache on that volume, cheapest to rebuild first and
-// least recently used within a class. Each candidate rechecks its own locks,
+// every cache on that volume, cheapest to rebuild first and least recently
+// used within a class, then req.last. Each candidate rechecks its own locks,
 // references and recoverability before removal; anything unknown stays. A
 // first pass that cannot reach its target waits a minute before inventorying
 // the same volume's caches again for the same or a smaller target.
@@ -367,7 +369,7 @@ func (b *workerDiskBudget) free(ctx context.Context, volume, path string, req ev
 	}
 	missed := b.shortfall[volume]
 	b.mu.Unlock()
-	if len(req.first) == 0 && !hardShort && req.target <= missed.target && b.clock.Now().Before(missed.until) {
+	if len(req.last) == 0 && !hardShort && req.target <= missed.target && b.clock.Now().Before(missed.until) {
 		return nil
 	}
 	lane.Lock()
@@ -389,7 +391,7 @@ func (b *workerDiskBudget) free(ctx context.Context, volume, path string, req ev
 	defer close()
 	sortDiskCandidates(candidates)
 	if targetShort {
-		err = evictDiskCandidates(ctx, append(req.first, candidates...), reached(req.target), roundDiskShortfall(req.target-r.FreeBytes, r.BlockBytes), req.whole)
+		err = evictDiskCandidates(ctx, append(slices.Clip(candidates), req.last...), reached(req.target), roundDiskShortfall(req.target-r.FreeBytes, r.BlockBytes), req.whole)
 		ok, probeErr := reached(req.target)()
 		b.mu.Lock()
 		if ok || probeErr != nil {

@@ -142,6 +142,9 @@ func (q *Queue) attemptFilesDispositionWithReleaseCheck(r AttemptFilesRequest, r
 		if !j.Spec.localFirst() || !terminal(j.State) || releasePending(j) || checkpointMirrorsPending(j) || j.FinishedAt == nil {
 			return keep("checkpoint_custody")
 		}
+		if q.jobFileRetention(j) == 0 {
+			return keep("unique_unreleased") // A zero hold outlasts the checkpoint grace.
+		}
 		until := j.FinishedAt.Add(q.expiryGrace())
 		return AttemptFilesDisposition{Reclaim: !q.clock.Now().Before(until), Reason: "checkpoint_retention", Until: &until}
 	}
@@ -253,7 +256,10 @@ func (c *attemptFilesCollector) record(dir cleanupDir, name, reason string) (int
 func (c *attemptFilesCollector) retainedCandidate(folder, id, name string, finished time.Time, bytes int64) diskBudgetCandidate {
 	return diskBudgetCandidate{path: filepath.Join(c.dir, folder, id, name), used: finished, bytes: uint64(max(0, bytes)),
 		evict: func(context.Context, diskCacheEviction) (bool, error) {
-			removed, err := removeRetainedAttemptFiles(c.dir, folder, id, name, c.mountPoints)
+			removed, err := removeRetainedAttemptFiles(c.dir, folder, id, name, c.mountPoints, func() (bool, error) {
+				d, err := c.fresh(id, name)
+				return err == nil && (d.Reclaim || d.Reason == "file_retention" && d.RetainedSince != nil), err
+			})
 			if removed {
 				c.report.Reasons["file_retention"] -= bytes
 				if err != nil {
@@ -304,6 +310,25 @@ func (w Worker) retainWorkerFiles(ctx context.Context, dir string, now time.Time
 	err := sweepWorkerFiles(dir, "", now, w.LogRetention, c, "job-files", "attempt-publication", "local-checkpoints")
 	slices.SortFunc(c.retained, func(a, b diskBudgetCandidate) int { return a.used.Compare(b.used) })
 	return c, err
+}
+
+// fresh asks the queue again about one folder immediately before a delete
+// that an earlier answer in this pass allowed. A policy or state change in
+// between (a new hold, a resume) then wins; any failure keeps the folder.
+func (c *attemptFilesCollector) fresh(job, name string) (AttemptFilesDisposition, error) {
+	keep := AttemptFilesDisposition{Reason: "queue_unavailable"}
+	attempt, ok := jobfiles.WorkerAttemptNumber(name)
+	if c == nil || c.batch == nil || !ok {
+		return keep, nil
+	}
+	answers, err := c.batch([]Execution{{ID: job, Attempt: attempt}})
+	if err == nil && len(answers) != 1 {
+		err = errors.New("attempt files batch reply does not match the request")
+	}
+	if err != nil {
+		return keep, err
+	}
+	return answers[0], nil
 }
 
 func (c *attemptFilesCollector) disposition(job, name string, checkpoint bool) (AttemptFilesDisposition, error) {

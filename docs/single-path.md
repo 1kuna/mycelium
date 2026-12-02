@@ -107,7 +107,8 @@ environments, finished files) until the floor holds, and one queue pass for
 cache-size flags go. *Done on workers:* one sweep (`disk_sweep.go`) replaced
 the hygiene collector, cache-floor trim, pressure reclaim, shared-host cache
 share, file-store compiler trim, queue disk-demand relief and both prune
-commands; retained failures now shrink first under pressure. *Left:* the
+commands; retained failures now shrink under pressure once caches can't
+hold the floor. *Left:* the
 queue-side file-store quota, reserve and pressure, which `queue.go` calls,
 and per-cache admission limits with their install flags.
 
