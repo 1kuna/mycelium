@@ -196,7 +196,7 @@ func (q *Queue) hostBackfillBlocker(j *Job, m *Machine, fence *hostBackfillDeman
 		return nil
 	}
 	if fence.pooled {
-		if fence.readyCard && !j.Spec.Needs.cpuOnly() {
+		if fence.readyCard && !j.Spec.Needs.cpuOnly() && !hostHasUnifiedCUDA(m) {
 			return nil
 		}
 		order := fence
@@ -300,7 +300,7 @@ func (q *Queue) hostBackfillWaitingReason(j *Job, scan *placementScan) string {
 	if demand != nil {
 		if poolFence {
 			pool := memoryPools(demand).RAM
-			if pool.Alone {
+			if exclusiveRAM(memoryPools(demand)) {
 				return fmt.Sprintf("memory_wait: waiting for job %s to acquire exclusive RAM pool custody", demand.ID)
 			}
 			return fmt.Sprintf("memory_wait: waiting for job %s to acquire its reserved pool capacity of %.3f GiB RAM. Backfill can use surplus RAM and cores or finish before the estimated start", demand.ID, pool.ChargeGB)

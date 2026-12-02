@@ -781,7 +781,10 @@ func (w Worker) startContext(ctx context.Context, s *workerStore, j Job) (starte
 		prepare = func(value Job) (string, error) { return w.prepareFileCheckpoint(value, s.dir) }
 	}
 	if j.CheckpointMigration {
-		prepare = func(value Job) (string, error) { return w.migrateLegacyCheckpoint(w.launchCtx, value, s.dir) }
+		// The bounded observation can return pending while migration still
+		// copies or publishes. Only the attempt's preparation owner can
+		// cancel that work, just as for the other retained input writers.
+		prepare = func(value Job) (string, error) { return w.migrateLegacyCheckpoint(ctx, value, s.dir) }
 	}
 	if w.checkpointPrepare != nil {
 		prepare = w.checkpointPrepare
@@ -810,11 +813,10 @@ func (w Worker) startContext(ctx context.Context, s *workerStore, j Job) (starte
 		}
 		// A still-running copy is preparation, not evidence of a failed NAS.
 		// The independent root probe fences actual storage stalls.
-		s.checkpointUnavailable = err != nil && !errors.Is(err, errCheckpointIOPending) &&
-			!errors.Is(err, errCheckpointMirrorPending) && !errors.Is(err, context.Canceled)
 		if err != nil {
-			return nil, fmt.Errorf("%w: %v", errWorkerCheckpoint, err)
+			return nil, s.checkpointPreparationError(err)
 		}
+		s.checkpointUnavailable = false
 		if j.CheckpointMigration {
 			j.LegacyCheckpointLayout = checkpointAppLayout(j)
 			j.Checkpoint = filepath.Dir(checkpoint)
@@ -832,14 +834,14 @@ func (w Worker) startContext(ctx context.Context, s *workerStore, j Job) (starte
 			// knowing the job's additive layout field. Recover it from the save.
 			saved, err := readTimedFileGeneration(checkpoint)
 			if err != nil {
-				return nil, fmt.Errorf("%w: %v", errWorkerCheckpoint, err)
+				return nil, s.checkpointPreparationError(err)
 			}
 			j.LegacyCheckpointLayout = saved.Checkpoint.LegacyLayout
 		}
 		if j.LegacyCheckpointLayout != "" {
 			checkpoint, err = w.prepareCheckpointApp(ctx, j)
 			if err != nil {
-				return nil, fmt.Errorf("%w: %v", errWorkerCheckpoint, err)
+				return nil, s.checkpointPreparationError(err)
 			}
 		}
 	} else {

@@ -235,7 +235,7 @@ func sharesDevice(j *Job, platform string) bool {
 		return false // Recovered envelope holders keep exclusive card custody.
 	}
 	p := memoryPools(j)
-	return !p.RAM.Alone && (p.Card == nil || !p.Card.Alone) &&
+	return !exclusiveRAM(p) && (p.Card == nil || !p.Card.Alone) &&
 		(len(j.AllocatedDevices) <= 1 || measuredCardOffer(p, platform))
 }
 

@@ -13,6 +13,18 @@ func retryableAttemptStart(err error) bool {
 		(errors.Is(err, errWorkerCheckpoint) || errors.Is(err, errWorkerUnavailable))
 }
 
+func (s *workerStore) checkpointPreparationError(err error) error {
+	s.checkpointUnavailable = false
+	if errors.Is(err, context.Canceled) {
+		return err
+	}
+	s.checkpointUnavailable = !errors.Is(err, errCheckpointIOPending) && !errors.Is(err, errCheckpointMirrorPending)
+	if s.checkpointUnavailable {
+		err = runtimeErrorFor("checkpoint", err)
+	}
+	return fmt.Errorf("%w: %w", errWorkerCheckpoint, err)
+}
+
 // A preparation observation can expire while its uncancellable filesystem
 // writer still runs. Join that owner before repeating preflight or discovery:
 // probing during our own bulk copy can refuse the attempt and abandon the copy.
