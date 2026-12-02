@@ -108,7 +108,9 @@ file-retention window, unless the disk drops below its floor (about 40 GiB
 free) and removing caches can't restore it: then the sweep reclaims the
 oldest failures, by when they failed, asking the queue again just before
 each removal, and stops once the floor holds. Space for a waiting job or the
-queue's own store comes from caches only. Live and resumable attempts, local checkpoint jobs' scratch,
+queue's own store comes from caches only. A waiting job asks for space once its
+need doesn't fit above the floor placement uses, so the sweep frees what
+placement requires. Live and resumable attempts, local checkpoint jobs' scratch,
 `--file-retention 0` holds and unreleased files are never candidates. An old folder
 with no verifiable attempt identity stays protected. The queue's copies keep
 their full retention.

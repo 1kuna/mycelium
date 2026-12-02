@@ -218,7 +218,7 @@ func (q *Queue) plannerMachine(m *Machine) planner.Machine {
 	})
 	for _, disk := range disks {
 		d := q.currentDiskVolume(disk, m.DiskReceivedAt)
-		floor := max(diskFreeFloor(d.TotalBytes), d.PayloadFloorBytes)
+		floor := d.placementFloor()
 		pm.Disks = append(pm.Disks, planner.Disk{ID: d.ID, Free: int64(min(d.FreeBytes, math.MaxInt64)),
 			Floor: int64(min(floor, math.MaxInt64)), Measured: d.TotalBytes > 0 && (d.Error == "" || d.Retained)})
 	}
@@ -548,8 +548,22 @@ func (q *Queue) plannerCandidate(j *Job, m *Machine, scan *placementScan, releas
 		return nil, planner.Reason{}
 	}
 	if j.Spec.childFanOut() {
+		// A held route names its hold, as a single job's does. Dropping it
+		// read as "can't run anywhere" on a host short of disk (#2655).
 		if policy != nil || !q.checkpointReady(j, m) {
-			return nil, planner.Reason{}
+			var piece *Job
+			for candidate := range q.fanOutShapes(j, m, false) {
+				piece = fanOutBatch(j, candidate)
+				break
+			}
+			switch {
+			case piece == nil:
+				return nil, planner.Reason{}
+			case policy != nil:
+				return piece, plannerPolicyReason(policy)
+			default:
+				return piece, planner.Reason{Kind: planner.NeedsOwner, Code: "checkpoint_root", Detail: "waiting for NAS checkpoint storage"}
+			}
 		}
 		var blocked *Job
 		var wait planner.Reason

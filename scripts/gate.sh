@@ -38,6 +38,14 @@ trap 'rm -rf -- "$scratch"' EXIT
 export GOTOOLCHAIN=local GOTELEMETRY=off GOENV=off GOWORK=off
 shared_build=$(go env GOCACHE)
 shared_modules=$(go env GOMODCACHE)
+# Parallel worktrees grew the shared build cache by ~55 GB in three hours
+# (2026-11-25), and fleet gate jobs left 50.9 GB in a worker's home cache
+# (#2655). Trim it before and after every run, failed or interrupted ones
+# too; the next start trims what a killed run left. Trimming never changes
+# the gate result.
+trim_build_cache() { python3 "$repo/scripts/trim-go-cache.py" "$shared_build" || true; }
+trim_build_cache
+trap 'trim_build_cache; rm -rf -- "$scratch"' EXIT
 python_client=python3.11
 if ! command -v "$python_client" >/dev/null; then
   python_client=$(uv python find --offline --no-python-downloads 3.11 2>/dev/null) || python_client=python3.11
@@ -119,6 +127,7 @@ os.execv(sys.executable, [sys.executable, *sys.argv[1:]])
 step docs-links python3 scripts/check-doc-links.py
 step docs-links-regressions python3 scripts/test-check-doc-links.py
 step selector-regressions python3 scripts/test-gate-related.py
+step profile-regressions python3 scripts/test-go-test-profile.py
 step release-replay-verdict python3 scripts/test-gate-release-perf.py
 step build go build -o "$scratch/myce" ./cmd/myce
 if [[ -x $scratch/myce ]]; then
@@ -153,8 +162,5 @@ else
     esac
   done < "$selection"
 fi
-# Parallel worktrees grew the shared build cache by ~55 GB in three hours
-# (2026-11-25). Keep it bounded; trimming never changes the gate result.
-python3 scripts/trim-go-cache.py "$shared_build" || true
 printf 'gate %s: exit=%s\n' "$mode" "$status"
 exit "$status"

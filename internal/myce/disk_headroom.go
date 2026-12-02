@@ -360,12 +360,20 @@ func diskFreeFloor(total uint64) uint64 {
 	// at least 256 MiB for control logs/state. This is headroom, not a job-size cap.
 	return max(total/100, 256<<20)
 }
+
+// placementFloor is the free space placement keeps on a volume: the
+// filesystem margin, or the fleet payload floor (MY-58) on the worker's data
+// volume. The worker's disk demand uses it too, so the sweep frees what
+// placement requires (#2655).
+func (v DiskVolume) placementFloor() uint64 {
+	return max(diskFreeFloor(v.TotalBytes), v.PayloadFloorBytes)
+}
 func diskVolumeReason(m *Machine, v DiskVolume, need uint64) string {
 	label := fmt.Sprintf("disk_headroom: host %s %s", hostID(m), strings.Join(v.Roots, "+"))
 	if v.Error != "" && !v.Retained || v.TotalBytes == 0 {
 		return fmt.Sprintf("%s disk reading unavailable (last sample age %.1fs); need=%d bytes", label, v.AgeSeconds, need)
 	}
-	floor := max(diskFreeFloor(v.TotalBytes), v.PayloadFloorBytes)
+	floor := v.placementFloor()
 	if v.FreeBytes < floor || need > v.FreeBytes-floor {
 		usable := v.FreeBytes - min(v.FreeBytes, floor)
 		return fmt.Sprintf("%s disk: %.1f GiB needed, %.1f GiB free on %s; free=%d bytes floor=%d bytes need=%d bytes total=%d bytes", label, float64(need)/(1<<30), float64(usable)/(1<<30), hostID(m), v.FreeBytes, floor, need, v.TotalBytes)

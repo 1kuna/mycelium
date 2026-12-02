@@ -223,8 +223,18 @@ func (q *Queue) fanOutCandidateWithResources(j *Job, m *Machine, resources map[b
 }
 
 func (q *Queue) fanOutPieces(j *Job, m *Machine) func(func(*Job) bool) {
+	return q.fanOutShapes(j, m, true)
+}
+
+// fanOutShapes yields the next piece's candidates on m. With placeable, only
+// when the route's policy and checkpoint storage admit it; without, also to
+// explain a held route.
+func (q *Queue) fanOutShapes(j *Job, m *Machine, placeable bool) func(func(*Job) bool) {
 	return func(yield func(*Job) bool) {
-		if j.State != "queued" || absoluteStartBy(j) && expired(j.Spec.StartBy, q.clock.Now()) || !dependencyReady(j) || cancelled(j) || j.FanOut == nil || j.FanOut.Next >= len(j.Spec.FanOut.Pieces) || q.fanOutCapHold(j) != nil || !q.placementAllowed(j, m) || !q.checkpointReady(j, m) {
+		if j.State != "queued" || absoluteStartBy(j) && expired(j.Spec.StartBy, q.clock.Now()) || !dependencyReady(j) || cancelled(j) || j.FanOut == nil || j.FanOut.Next >= len(j.Spec.FanOut.Pieces) || q.fanOutCapHold(j) != nil {
+			return
+		}
+		if placeable && (!q.placementAllowed(j, m) || !q.checkpointReady(j, m)) {
 			return
 		}
 		// Each piece is an ordinary serial job: reuse ordinary eligibility and
