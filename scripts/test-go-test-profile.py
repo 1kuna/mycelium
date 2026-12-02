@@ -1,9 +1,28 @@
-"""The profile supplies a timeout, permits overrides and preserves Go's exit."""
+"""The profile supplies a timeout, permits overrides and preserves Go's exit.
+Gate and test runs keep the shared Go build cache bounded (#2655)."""
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import unittest
+
+OLD = 946684800  # 2000-01-01, far outside the trim grace period.
+
+
+def old_cache_entry(cache, name):
+    """Add a stale build-cache object, as a finished run leaves behind."""
+    path = Path(cache) / '00' / name
+    path.write_bytes(b'x' * 4096)
+    os.utime(path, (OLD, OLD))
+    return path
+
+
+def fake_cache(root):
+    cache = root / 'go-build'
+    for shard in ('00', '7f', 'ff'):
+        (cache / shard).mkdir(parents=True)
+    return cache
 
 
 class GoTestProfileTests(unittest.TestCase):
@@ -48,17 +67,21 @@ class GoTestProfileTests(unittest.TestCase):
         script = Path(__file__).resolve().with_name('go-test-profile.sh')
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
-            for tool in ('go', 'git', 'python3', 'uv'):
+            for tool in ('git', 'uv'):
                 stub = root / tool
                 stub.write_text('#!/bin/sh\nexit 0\n')
                 stub.chmod(0o755)
-            (root / 'go').write_text('''#!/bin/sh
+            cache = fake_cache(root)
+            (root / 'go').write_text(f'''#!/bin/sh
+if [ "$1" = env ]; then echo {cache}; exit 0; fi
 if [ "$1" = mod ]; then exit 0; fi
 printf '%s\\n' "$@" > args
 printf 'fixture output\\n'
+printf x > {cache}/00/written-by-run; touch -t 200001010000 {cache}/00/written-by-run
 exit 7
 ''')
-            env = dict(os.environ, PATH=str(root) + os.pathsep + os.environ['PATH'])
+            (root / 'go').chmod(0o755)
+            env = dict(os.environ, PATH=str(root) + os.pathsep + os.environ['PATH'], GATE_GOCACHE_CAP_GB='0')
             for args in (['./...'], ['-timeout', '22m', './...'], ['-timeout=22m', './...']):
                 with self.subTest(args=args):
                     forwarded = [*args, '-args', 'dogfood argument with spaces']
@@ -72,6 +95,38 @@ exit 7
                     self.assertEqual(timeouts[-1], '15m' if len(args) == 1 else '22m')
                     self.assertIn('fixture output', (root / 'go-test-log.jsonl').read_text())
                     self.assertEqual((root / 'go-test-result.txt').read_text(), 'go test: exit=7\n')
+                    self.assertEqual(list(cache.rglob('*-by-run')), [], 'a failed run left its build cache growth')
+
+    def test_gate_bounds_build_cache(self):
+        """A failing gate trims stale cache before it builds and after it exits."""
+        source = Path(__file__).resolve().parent
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / 'scripts').mkdir()
+            for name in ('gate.sh', 'trim-go-cache.py'):
+                shutil.copy(source / name, root / 'scripts' / name)
+            cache = fake_cache(root)
+            stale = old_cache_entry(cache, 'stale')
+            (root / 'bin').mkdir()
+            (root / 'bin/uv').write_text('#!/bin/sh\nexit 1\n')
+            (root / 'bin/go').write_text(f'''#!/bin/sh
+case "$1" in
+env) if [ "$2" = GOCACHE ]; then echo {cache}; else echo {root}/mod; fi ;;
+build) if [ -e {stale} ]; then echo kept; else echo trimmed; fi > {root}/build-saw
+       printf x > {cache}/00/written-by-run; touch -t 200001010000 {cache}/00/written-by-run; exit 1 ;;
+*) exit 1 ;;
+esac
+''')
+            for tool in ('uv', 'go'):
+                (root / 'bin' / tool).chmod(0o755)
+            (root / 'selection.tsv').write_text('internal/none\tTestNone\n')
+            env = {k: v for k, v in os.environ.items() if k != 'GATE_FAILURE_REPORT'}
+            env.update(PATH=str(root / 'bin') + os.pathsep + os.environ['PATH'], GATE_GOCACHE_CAP_GB='0')
+            run = subprocess.run(['bash', str(root / 'scripts/gate.sh'), 'quick', '--selection', str(root / 'selection.tsv')],
+                                 cwd=root, env=env, capture_output=True, text=True)
+            self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
+            self.assertEqual((root / 'build-saw').read_text(), 'trimmed\n')
+            self.assertEqual(list(cache.rglob('*-by-run')), [], 'the failed gate left its build cache growth')
 
 
 if __name__ == '__main__':

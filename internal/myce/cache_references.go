@@ -87,7 +87,7 @@ func (q *Queue) workerDiskDemand(ctx context.Context, request workerDiskDemandRe
 func (q *Queue) pendingDiskDemand(m *Machine) []workerDiskDemand {
 	var out []workerDiskDemand
 	for _, volume := range m.DiskVolumes {
-		floor := diskFreeFloor(volume.TotalBytes)
+		floor := volume.placementFloor()
 		if volume.TotalBytes <= floor {
 			continue
 		}
