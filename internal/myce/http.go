@@ -156,15 +156,20 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 	})
 	mux.HandleFunc("GET /api/workers/{id}/events", a.workerEvent)
 	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
-		var s Snapshot
+		var view statusPageView
 		var err error
 		if len(r.URL.Query()) == 0 {
-			s, err = a.Queue.cachedPublicSnapshot(r.Context())
+			var data string
+			if data, err = a.Queue.cachedCompactStatusJSON(r.Context()); err == nil {
+				err = json.Unmarshal([]byte(data), &view.CompactStatus)
+			}
 		} else {
 			var options statusOptions
-			options, err = parseStatusOptions(r.URL.Query())
-			if err == nil {
-				s, err = a.Queue.publicStatusSnapshot(&options, r.Context())
+			if options, err = parseStatusOptions(r.URL.Query()); err == nil {
+				var s Snapshot
+				if s, err = a.Queue.publicStatusSnapshot(&options, r.Context()); err == nil {
+					view.CompactStatus, view.Usage = newCompactStatus(s), s.Usage
+				}
 			}
 		}
 		if err != nil {
@@ -173,7 +178,7 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
-		_ = statusPage.Execute(w, s)
+		_ = statusPage.Execute(w, view)
 	})
 	mux.HandleFunc("GET /api/status", func(w http.ResponseWriter, r *http.Request) {
 		options, err := parseStatusOptions(r.URL.Query())
@@ -208,10 +213,10 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 			snapshot, err = a.Queue.publicStatusSnapshot(&options, r.Context())
 			var encoded []byte
 			if err == nil && view == "" && options.compact() {
-				encoded, err = json.Marshal(NewCompactStatus(snapshot))
+				encoded, err = json.Marshal(newCompactStatus(snapshot))
 			} else if err == nil {
 				if options.compactEvidence {
-					SummarizeStatusEvidence(&snapshot)
+					summarizeStatusEvidence(&snapshot)
 				}
 				encoded, err = json.Marshal(snapshot)
 			}

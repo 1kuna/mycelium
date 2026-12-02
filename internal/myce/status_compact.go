@@ -579,10 +579,10 @@ func trimStatusSections(s *Snapshot, o *statusOptions) {
 	}
 }
 
-// SummarizeStatusEvidence keeps current machine state and the efficiency
+// summarizeStatusEvidence keeps current machine state and the efficiency
 // rollups. Full section reads retain the underlying diagnostic collections.
 // Copy each edited layer because published status can share its evidence.
-func SummarizeStatusEvidence(s *Snapshot) {
+func summarizeStatusEvidence(s *Snapshot) {
 	s.WorkCurves = nil
 	s.Machines = slices.Clone(s.Machines)
 	for i, machine := range s.Machines {

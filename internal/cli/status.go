@@ -6,6 +6,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"net/http"
 	"net/url"
 	"os"
 
@@ -86,8 +87,7 @@ func (a CLI) status(ctx context.Context, args []string) error {
 		return err
 	}
 
-	compactEvidence := *asJSON && query.Get("sections") != "" && !*history && !*sectionDetail
-	if compactEvidence {
+	if *asJSON && query.Get("sections") != "" && !*history && !*sectionDetail {
 		query.Set("compact_evidence", "true")
 	}
 	if *history {
@@ -101,28 +101,37 @@ func (a CLI) status(ctx context.Context, args []string) error {
 			query.Set("limit", fmt.Sprint(*limit))
 		}
 	})
-	if *asJSON && *history {
-		return c.StreamStatus(ctx, query, a.Out)
+	path := "/api/status"
+	if len(query) != 0 {
+		path += "?" + query.Encode()
 	}
-	view, err := c.ReadStatusView(ctx, query, *asJSON, *history, compactEvidence)
-	if err != nil {
+	if *asJSON && *history {
+		return c.Call(ctx, http.MethodGet, path, nil, a.Out)
+	}
+	var raw json.RawMessage
+	if err := c.Call(ctx, http.MethodGet, path, nil, &raw); err != nil {
 		return err
 	}
-	if view.Compact != nil {
-		return a.compactStatus(encoder, *view.Compact, c.Local, *asJSON, *full)
+	// The queue projects every view. The CLI only picks how to print it.
+	if !*history {
+		var view myce.CompactStatus
+		if err := json.Unmarshal(raw, &view); err == nil && view.Hyphas != nil {
+			if *asJSON {
+				view.Local = c.Local
+				return encoder.Encode(view)
+			}
+			return a.lines(view.Lines(*full))
+		}
+		if !*asJSON && query.Get("sections") == "idle" {
+			var idle struct {
+				Idle *myce.IdleReport `json:"idle"`
+			}
+			if err := json.Unmarshal(raw, &idle); err == nil && idle.Idle != nil {
+				return a.lines(idle.Idle.Lines())
+			}
+		}
 	}
-	if view.Idle != nil {
-		return a.lines(view.Idle.Lines())
-	}
-	return encoder.Encode(view.Evidence)
-}
-
-func (a CLI) compactStatus(encoder *json.Encoder, view myce.CompactStatus, local *myce.CompactLocal, asJSON, full bool) error {
-	if asJSON {
-		view.Local = local
-		return encoder.Encode(view)
-	}
-	return a.lines(view.Lines(full))
+	return encoder.Encode(raw)
 }
 
 func (a CLI) lines(lines []string) error {

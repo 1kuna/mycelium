@@ -1,9 +1,5 @@
 package myce
 
-import (
-	"fmt"
-)
-
 // Runtime is a read-only execution projection, never a scheduling input.
 type JobRuntime struct {
 	ElapsedSeconds *float64 `json:"elapsed_seconds,omitempty"`
@@ -57,58 +53,4 @@ func (q *Queue) projectRuntime(j *Job) {
 	case t.Key != nil:
 		r.Reason = "last accepted duration unknown: no accepted matching measurement"
 	}
-}
-
-func runtimeText(j *Job) string {
-	text := wallTimeText(j)
-	if j.Stall != nil {
-		text += "; " + j.Stall.String()
-	}
-	if j.Liveness != nil {
-		text += "; " + livenessText(j.Liveness)
-	}
-	if r := j.Runtime; r != nil {
-		if r.ElapsedSeconds != nil {
-			text += fmt.Sprintf("; elapsed %.2fs", *r.ElapsedSeconds)
-		}
-		if r.LastAcceptedSeconds != nil {
-			text += fmt.Sprintf("; last accepted duration %.2fs", *r.LastAcceptedSeconds)
-		} else if r.Reason != "" {
-			text += "; " + r.Reason
-		}
-	}
-	if p := j.ApplicationProgress; p != nil {
-		text += "; stage "
-		if p.StageIndex == nil {
-			text += "unknown"
-		} else {
-			text += fmt.Sprint(*p.StageIndex)
-		}
-		if p.StageCount == nil {
-			text += "/unknown"
-		} else {
-			text += fmt.Sprintf("/%d", *p.StageCount)
-		}
-		text += fmt.Sprintf("; reported stage progress %g/%g %s (attempt %d; age %.1fs", p.Completed, p.Total, p.Unit, p.Attempt, p.AgeSeconds)
-		if p.Stale {
-			text += "; stale"
-		}
-		text += "; advisory)"
-		text += fmt.Sprintf("; total work known: %t", p.TotalWorkKnown)
-		if p.TotalWorkKnown && p.StageCount != nil && *p.StageCount == 1 && !p.Stale {
-			text += fmt.Sprintf("; whole-job reported progress %g/%g %s (advisory; job state decides completion)", p.Completed, p.Total, p.Unit)
-		} else {
-			text += "; whole-job progress unknown (stage-local counts)"
-		}
-	} else if j.Runtime != nil {
-		text += "; stage unknown/unknown; total work known: unknown; whole-job progress unknown (no application report)"
-	}
-	if j.Runtime != nil || j.ApplicationProgress != nil {
-		if j.Progress > 0 {
-			text += fmt.Sprintf("; checkpoint generation %d (recovery evidence, not work progress)", j.Progress)
-		} else {
-			text += "; checkpoint evidence: none reported"
-		}
-	}
-	return text
 }

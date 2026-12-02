@@ -3,8 +3,6 @@ package myce
 import (
 	"fmt"
 	"html/template"
-	"math"
-	"sort"
 	"strings"
 	"time"
 )
@@ -73,136 +71,12 @@ func statusJobSince(j *Job) *time.Time {
 	return j.AssignedAt
 }
 
-func JobAge(j *Job, now time.Time) string {
-	start := statusJobSince(j)
-	if start == nil {
-		return ""
-	}
-	if j.State == "queued" {
-		return "waited " + elapsed(*start, now)
-	}
-	if j.FinishedAt != nil {
-		return "duration " + elapsed(*start, *j.FinishedAt)
-	}
-	if j.State == "running" || j.State == "stopping" {
-		return "running for " + elapsed(*start, now)
-	}
-	return ""
-}
 func elapsed(start, end time.Time) string {
 	d := max(0, end.Sub(start))
 	if d > 0 && d < time.Second {
 		return "<1s"
 	}
 	return (d / time.Second * time.Second).String()
-}
-
-func activeJobs(jobs []*Job, priority string) []*Job {
-	out := make([]*Job, 0, len(jobs))
-	for _, job := range jobs {
-		if job != nil && job.Spec.Priority == priority && !terminal(job.State) {
-			out = append(out, job)
-		}
-	}
-	sort.SliceStable(out, func(i, j int) bool { return statusBefore(out[i], out[j]) })
-	return out
-}
-
-func statusTiers(s Snapshot) []PriorityTier {
-	if len(s.PriorityPolicy.Policy.Tiers) > 0 {
-		return s.PriorityPolicy.Policy.Tiers
-	}
-	return defaultPriorityPolicy().Tiers
-}
-func activeTierJobs(jobs []*Job, tier string) []*Job {
-	out := []*Job{}
-	for _, j := range jobs {
-		if j == nil || terminal(j.State) {
-			continue
-		}
-		name := j.PriorityPolicy.Tier
-		if name == "" {
-			name = (&Queue{}).priorityMatch(j.Spec).Tier
-		}
-		if name == tier {
-			out = append(out, j)
-		}
-	}
-	sort.SliceStable(out, func(i, j int) bool { return statusBefore(out[i], out[j]) })
-	return out
-}
-
-func machineJobs(jobs []*Job, machine string) []*Job {
-	out := make([]*Job, 0, 1)
-	for _, job := range jobs {
-		if job != nil && job.Machine == machine && (job.State == "running" || job.State == "stopping") {
-			out = append(out, job)
-		}
-	}
-	return out
-}
-
-func failedJobs(jobs []*Job) []*Job {
-	out := make([]*Job, 0)
-	for _, job := range jobs {
-		if job != nil && job.State == "failed" {
-			out = append(out, job)
-		}
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Queued.After(out[j].Queued) })
-	if len(out) > 5 {
-		out = out[:5]
-	}
-	return out
-}
-
-func recentFinishedJobs(jobs []*Job) []*Job {
-	out := make([]*Job, 0)
-	for _, job := range jobs {
-		if job != nil && terminal(job.State) {
-			out = append(out, job)
-		}
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Queued.After(out[j].Queued) })
-	if len(out) > 5 {
-		out = out[:5]
-	}
-	return out
-}
-
-func lostMachines(machines []*Machine) []*Machine {
-	out := make([]*Machine, 0)
-	for _, machine := range machines {
-		if machine != nil && machine.Gone {
-			out = append(out, machine)
-		}
-	}
-	return out
-}
-
-func checkpointWarnings(machines []*Machine) []*Machine {
-	out := make([]*Machine, 0)
-	for _, machine := range machines {
-		if machine != nil && machine.CheckpointUnavailable {
-			out = append(out, machine)
-		}
-	}
-	return out
-}
-
-func bytesLabel(n int64) string {
-	if n <= 0 {
-		return "0 B"
-	}
-	const unit = 1024
-	if n < unit {
-		return fmt.Sprintf("%d B", n)
-	}
-	exp := int(math.Log(float64(n)) / math.Log(unit))
-	if exp > 4 {
-		exp = 4
-	}
-	return fmt.Sprintf("%.1f %ciB", float64(n)/math.Pow(unit, float64(exp)), "KMGT"[exp-1])
 }
 
 func displayState(state string) string {
@@ -212,35 +86,45 @@ func displayState(state string) string {
 	return strings.ReplaceAll(state, "_", " ")
 }
 
-func stringsList(values ...string) []string { return values }
+// statusPageView is what the web page shows: the default status document,
+// plus seven days of usage when the page asks for the usage section.
+type statusPageView struct {
+	CompactStatus
+	Usage UsageReport
+}
 
-var statusPage = template.Must(template.New("status").Funcs(template.FuncMap{
-	"statusTiers": statusTiers, "activeTierJobs": activeTierJobs, "activeJobs": activeJobs,
-	"hyphaAvailability":  HyphaAvailability,
-	"profileLines":       CapabilityProfileLines,
-	"extensionStatus":    ExtensionStatus,
-	"jobWork":            JobWork,
-	"jobTiming":          JobTiming,
-	"jobReason":          JobReasonDetail,
-	"shortID":            ShortID,
-	"jobState":           JobState,
-	"jobAge":             JobAge,
-	"bytes":              bytesLabel,
-	"checkpointWarnings": checkpointWarnings,
-	"displayState":       displayState,
-	"failedJobs":         failedJobs,
-	"list":               stringsList,
-	"lostMachines":       lostMachines,
-	"machineJobs":        machineJobs,
-	"deviceMemoryInUse":  deviceMemoryInUse,
-	"unifiedMemoryReserve": func(m *Machine) string {
-		if reserve, unified := m.UnifiedMemoryOwnerReserve(); unified {
-			return fmt.Sprintf("%g GiB", reserve)
-		}
-		return ""
-	},
-	"recentFinishedJobs": recentFinishedJobs,
-}).Parse(`<!doctype html>
+type statusPageJob struct {
+	CompactJob
+	Lines []string
+}
+
+type statusPageHypha struct {
+	CompactHypha
+	Summary string
+	Details []string
+}
+
+func (v statusPageView) PageJobs() []statusPageJob {
+	out := make([]statusPageJob, 0, len(v.Jobs))
+	for _, j := range v.Jobs {
+		out = append(out, statusPageJob{CompactJob: j, Lines: j.lines(true, v.Now)})
+	}
+	return out
+}
+
+func (v statusPageView) PageHyphas() []statusPageHypha {
+	out := make([]statusPageHypha, 0, len(v.Hyphas))
+	for _, h := range v.Hyphas {
+		out = append(out, statusPageHypha{CompactHypha: h, Summary: h.summary(), Details: h.details()})
+	}
+	return out
+}
+
+func (v statusPageView) Header() string    { return v.header() }
+func (v statusPageView) Notices() []string { return v.noticeLines() }
+func (v statusPageView) Footer() []string  { return v.footerLines() }
+
+var statusPage = template.Must(template.New("status").Parse(`<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
@@ -259,85 +143,42 @@ var statusPage = template.Must(template.New("status").Funcs(template.FuncMap{
 <body>
 <main id="status-root" class="shell">
   <header class="topbar">
-    <div><div class="eyebrow">Your mycelium</div><h1>Mycelium</h1><p class="muted">Work across your hyphae</p></div>
+    <div><div class="eyebrow">Your mycelium</div><h1>Mycelium</h1><p class="muted">{{.Header}}</p></div>
     <div class="refresh-state" data-refresh-state role="status" aria-live="polite"><span class="refresh-dot"></span><span data-refresh-copy>Live · every 5s</span></div>
   </header>
 
-  {{if .HealthAlertDelivery}}<p class="muted" role="status">{{.HealthAlertDelivery.Summary}}</p>{{end}}
-  {{$failed := failedJobs .Jobs}}{{$lost := lostMachines .Machines}}{{$nas := checkpointWarnings .Machines}}
-  {{if or .Warning .Holds $failed $lost $nas}}<div class="alerts" aria-label="Recent problems">
-    {{range .Holds}}<div class="alert" role="status">{{.Line}}</div>{{end}}
-    {{if .Warning}}<div class="alert" role="alert">{{.Warning}}</div>{{end}}
-    {{range $nas}}<div class="alert" role="alert"><strong>NAS unavailable on {{.ID}}.</strong> New checkpointed work will wait until access returns.</div>{{end}}
-    {{range $lost}}<div class="alert bad" role="alert"><strong>{{.ID}} is offline.</strong> Its work may be reassigned.</div>{{end}}
-    {{range $failed}}<div class="alert bad" role="alert"><strong>{{.Spec.Name}} failed.</strong> {{if .Reason}}{{.Reason}}{{else}}Check its logs for details.{{end}}</div>{{end}}
-  </div>{{end}}
+  {{with .Notices}}<div class="alerts" aria-label="Fleet notices">{{range .}}<div class="alert" role="status">{{.}}</div>{{end}}</div>{{end}}
 
   <section aria-labelledby="fleet-title">
-    <div class="section-head"><h2 id="fleet-title">Hyphae</h2><p>{{len .Machines}} in your mycelium</p></div>
-    {{if .Machines}}<div class="fleet">
-    {{range .Machines}}{{$machine := .}}{{$jobs := machineJobs $.Jobs .ID}}
-      <article class="card machine">
-        <div class="card-head"><div class="identity"><h3>{{.ID}}</h3><div class="platform">{{if .GPU}}{{.GPU}}{{else}}platform unknown{{end}}{{if .Device}} · {{.Device}}{{end}}</div></div>
-          <span class="badge {{if or .Disabled .Gone}}offline{{else if or .Leaving .AdmissionReason}}leaving{{end}}">{{hyphaAvailability .}}</span>
-        </div>
-        {{if .Replacement}}<div class="detail">Historical worker; replaced by {{.Replacement.Machine}} device {{.Replacement.Device}}</div>{{end}}
-        {{if .LastResort}}<div class="detail">Last-resort placement: used when no ordinary host can admit the work</div>{{end}}
-        {{range .Devices}}<div class="detail"><div class="label">Device {{.ID}} · {{.Platform}}</div><div class="value">{{printf "%.1f" .FreeMemoryGB}} / {{printf "%.1f" .BudgetGB}} GiB free · {{len .Attempts}} batch attempts · {{len .Releases}} outstanding releases{{if .Reason}} · {{.Reason}}{{end}}{{range .ExtensionReports}}<div>{{extensionStatus .}}</div>{{end}}</div></div>{{end}}
-        {{if .Devices}}<div class="detail"><div class="label">Shared CPU capacity</div><div class="value">{{.CPUInUseCores}} cores reserved · {{.FreeCPUCores}} unreserved · {{.EffectiveCPUCores}} admitted · CPU utilization unknown</div></div>{{end}}
-        {{if eq .GPU "cpu"}}<div class="metrics" aria-label="CPU capacity">
-          <div class="metric"><span class="label">Reserved</span><strong>{{.CPUInUseCores}} cores</strong></div>
-          <div class="metric"><span class="label">Unreserved</span><strong>{{.FreeCPUCores}} cores</strong></div>
-          <div class="metric"><span class="label">Admitted</span><strong>{{.EffectiveCPUCores}} cores</strong></div>
-        </div>{{else}}
-        <div class="metrics" aria-label="GPU memory">
-          <div class="metric"><span class="label">Unavailable for admission</span><strong>{{printf "%.1f" (deviceMemoryInUse .)}} GB</strong></div>
-          <div class="metric"><span class="label">Free</span><strong>{{printf "%.1f" .FreeMemoryGB}} GB</strong></div>
-          {{with unifiedMemoryReserve .}}<div class="metric"><span class="label">Unified memory owner reserve</span><strong>{{.}}</strong></div>{{else}}<div class="metric"><span class="label">Reserved</span><strong>{{printf "%.1f" .ReservedMemoryGB}} GB</strong></div>{{end}}
-        </div>
-        {{end}}
-        {{with .HostMemory}}<div class="detail"><div class="label">Host RAM (GiB)</div><div class="value">physical {{printf "%.1f" .PhysicalGB}} · live {{printf "%.1f" .LiveGB}} · margin {{printf "%.1f" .MarginGB}} · owners' hold {{printf "%.1f" .OwnersHoldGB}} · charged {{printf "%.1f" .ChargedGB}} · room {{printf "%.1f" .RoomGB}}{{if .AllowanceSource}} · cap {{printf "%.1f" .AllowanceGB}} ({{.AllowanceSource}}){{end}}</div></div>{{end}}
-        {{if .MemoryContainment}}<div class="detail"><div class="label">Memory containment</div><div class="value">{{.MemoryContainment}}</div></div>{{end}}
-        {{if or .MemoryEnforcement .HostMemoryBudgetGB}}<div class="detail"><div class="label">RAM ceiling</div><div class="value">{{.MemoryEnforcement}}{{if and .HostMemoryBudgetGB (not .EffectiveHostMemoryBudgetGB)}}<div>Host ceiling budget (last reported): {{printf "%g" .HostMemoryBudgetGB}} GiB</div>{{end}}{{if .HostMemoryBudgetStatus}}<div>{{.HostMemoryBudgetStatus}}</div>{{end}}</div></div>{{end}}
-        <div class="detail"><div class="label">Capability profile</div><div class="value">{{range profileLines .}}<div>{{.}}</div>{{end}}</div></div>
-        <div class="detail"><div class="label">Availability</div><div class="value">{{hyphaAvailability .}}</div></div>
-        <div class="detail"><div class="label">Extensions</div><div class="value">{{range .ExtensionReports}}<div>{{extensionStatus .}}</div>{{else}}<span class="empty-inline">No qualification reported</span>{{end}}</div></div>
-        {{if .MaxJobs}}<div class="detail"><div class="label">Job limit</div><div class="value">{{.MaxJobs}} simultaneous jobs per hypha</div></div>{{end}}
-        {{if .InventoryReason}}<div class="alert bad">Device inventory: {{.InventoryReason}}</div>{{end}}
-        {{if .MemoryError}}<div class="alert bad">Memory unavailable: {{.MemoryError}}</div>{{end}}
-        <div class="detail"><div class="label">Current</div><div class="value">{{range $jobs}}<div><strong>{{.Spec.Name}}</strong> · {{jobState .}}{{if .Progress}} · progress {{.Progress}}{{end}}{{with jobAge . $.Now}} · {{.}}{{end}}</div>{{else}}<span class="empty-inline">Idle</span>{{end}}</div></div>
-        <div class="detail"><div class="label">Environments</div><div class="value chips">{{range .Environments}}<span class="chip">{{.}}</span>{{else}}<span class="empty-inline">None ready</span>{{end}}</div></div>
-        {{if .EnvironmentReports}}<div class="detail"><div class="label">Activity</div><div class="value progress-list">
-          {{range .EnvironmentReports}}<div class="progress-row"><div class="progress-copy"><span>{{if eq .Kind "extension-setup"}}Extension preparation{{else}}Build{{end}} {{.Key}}</span><span>{{displayState .State}}{{if .BuildSeconds}} · {{printf "%.0f" .BuildSeconds}}s{{end}}</span></div>{{if .Error}}<div class="muted">{{.Error}}</div>{{end}}</div>{{end}}
-        </div></div>{{end}}
+    <div class="section-head"><h2 id="fleet-title">Hyphae</h2><p>{{len .Hyphas}} in your mycelium</p></div>
+    {{with .PageHyphas}}<div class="fleet">
+    {{range .}}<article class="card machine">
+        <div class="card-head"><div class="identity"><h3>{{.ID}}</h3><div class="platform">{{if .GPU}}{{.GPU}}{{else}}platform unknown{{end}}</div></div><span class="badge">{{.Availability}}</span></div>
+        <div class="value">{{.Summary}}</div>
+        {{range .Details}}<div class="detail"><div class="value">{{.}}</div></div>{{end}}
       </article>
     {{end}}</div>{{else}}<div class="empty">No hyphae have joined your mycelium.</div>{{end}}
   </section>
 
-  {{if .StorageObservations}}<section aria-labelledby="storage-evidence-title"><div class="section-head"><h2 id="storage-evidence-title">Storage evidence</h2></div>{{range .StorageObservations}}<div class="card">{{.Summary}}</div>{{end}}</section>{{end}}
-  {{if .WorkCurves}}<section aria-labelledby="curves-title"><div class="section-head"><h2 id="curves-title">Work curves</h2></div>{{range .WorkCurves}}<div class="card">{{.SummaryAt $.Now}}</div>{{end}}</section>{{end}}
   <section aria-labelledby="queue-title">
-    <div class="section-head"><h2 id="queue-title">Queue</h2><p>Grouped by scheduling priority · policy revision {{.PriorityPolicy.Revision}}</p></div>
-    <div class="queue">
-    {{range $tier := statusTiers .}}{{$priority := $tier.Name}}{{$jobs := activeTierJobs $.Jobs $priority}}
-      <div class="card priority"><div class="priority-head"><h3>{{$priority}}</h3><span class="count">{{len $jobs}} active</span></div>
-      {{range $jobs}}<div class="job"><div><div class="job-name">{{.Spec.Name}}</div><div class="muted">{{jobWork .}}</div><div class="muted">{{jobTiming .}}</div><div class="muted">authoring origin: {{.Spec.Origin}}</div><div class="muted">{{.Spec.Project}}/{{.Spec.Class}} · tier {{.PriorityPolicy.Tier}} · {{.PriorityPolicy.Selector}} · revision {{.PriorityPolicy.Revision}}</div><code title="{{.ID}}">{{shortID .ID}}</code></div><div><div class="state">{{jobState .}}</div>{{with jobAge . $.Now}}<div class="muted">{{.}}</div>{{end}}</div><div class="machine-cell">{{if .Machine}}{{.Machine}}{{else}}Unassigned{{end}}</div><div class="reason {{if .Reason}}important{{end}}">{{jobReason .}}{{with .RequirementReasons}}<details><summary>Requirement reasons (raw text omitted)</summary>{{range .}}<div>{{.Summary}}</div>{{end}}</details>{{end}}{{if .VariantEligibility}}<details><summary>Variant eligibility by host</summary>{{range .VariantEligibility}}<div>{{.Summary}}</div>{{end}}</details>{{end}}{{range .VariantAdvice}}<div>{{.}}</div>{{end}}</div></div>
-      {{else}}<div class="job"><span class="muted">No {{$priority}} work.</span></div>{{end}}</div>
-    {{end}}
-	{{$finished := recentFinishedJobs .Jobs}}{{if $finished}}<div class="card priority"><div class="priority-head"><h3>Recent outcomes</h3><span class="count">{{len $finished}} shown</span></div>
-	  {{range $finished}}<div class="job"><div><div class="job-name">{{.Spec.Name}}</div><div class="muted">{{jobWork .}}</div><div class="muted">{{jobTiming .}}</div><div class="muted">authoring origin: {{.Spec.Origin}}</div><div class="muted">{{.Spec.Project}}/{{.Spec.Class}} · tier {{.PriorityPolicy.Tier}} · {{.PriorityPolicy.Selector}} · revision {{.PriorityPolicy.Revision}}</div><code title="{{.ID}}">{{shortID .ID}}</code></div><div><div class="state">{{jobState .}}</div>{{with jobAge . $.Now}}<div class="muted">{{.}}</div>{{end}}</div><div class="machine-cell">{{if .Machine}}{{.Machine}}{{else}}Unassigned{{end}}</div><div class="reason">{{.Reason}}{{with .RequirementReasons}}<details><summary>Requirement reasons (raw text omitted)</summary>{{range .}}<div>{{.Summary}}</div>{{end}}</details>{{end}}</div></div>{{end}}
-	</div>{{end}}
+    <div class="section-head"><h2 id="queue-title">Queue</h2><p>{{.Detail}}</p></div>
+    <div class="card priority">
+    {{range .PageJobs}}<div class="job"><div><div class="job-name">{{.Name}}</div><div class="muted">{{.Project}}/{{.Class}}</div><code title="{{.ID}}">{{.ID}}</code></div><div class="state">{{.State}}</div><div class="machine-cell">{{if .Machine}}{{.Machine}}{{else}}Unassigned{{end}}</div><div class="reason{{if or .Reason .Finding}} important{{end}}">{{range .Lines}}<div>{{.}}</div>{{end}}</div></div>
+    {{end}}{{range .Paused}}<div class="job"><div><div class="job-name">{{.Count}} paused</div><div class="muted">{{.Project}}</div></div><div class="state">paused</div><div class="machine-cell"></div><div class="reason">{{.Reason}}{{if .Next}}<div>next: {{.Next}}</div>{{end}}</div></div>
+    {{end}}{{if not (or .Jobs .Paused)}}<div class="job"><span class="muted">No jobs yet.</span></div>{{end}}
     </div>
   </section>
 
-  <section aria-labelledby="usage-title">
-    <div class="section-head"><h2 id="usage-title">Last 7 days</h2><p>{{if .Summary}}Retained diagnostics are opt-in{{else}}Observed usage samples{{end}}</p></div>
+  {{if or .Usage.Projects .Usage.Machines}}<section aria-labelledby="usage-title">
+    <div class="section-head"><h2 id="usage-title">Last 7 days</h2><p>Observed usage samples</p></div>
     <div class="samples" aria-hidden="true">{{range .Usage.Daily}}<i data-day="{{.Date}}" data-project="{{.Project}}" data-machine="{{.Machine}}" data-gpu-hours="{{.GPUHours}}" data-busy-percent="{{with .BusyPercent}}{{.}}{{end}}"></i>{{end}}</div>
-    {{if or .Usage.Projects .Usage.Machines}}<div class="usage-grid">
-	      {{range .Usage.Projects}}<article class="card chart-card" data-chart-kind="project" data-chart-name="{{.Name}}"><div class="chart-meta"><div><h3>{{.Name}}</h3><span class="muted">Project GPU time</span></div><strong>{{printf "%.1f" .GPUHours}}h</strong></div><div class="chart-wrap"><svg class="chart" viewBox="0 0 280 105" role="img" aria-label="Seven day usage for {{.Name}}"></svg></div></article>{{end}}
-	      {{range .Usage.Machines}}<article class="card chart-card" data-chart-kind="machine" data-chart-name="{{.Name}}"><div class="chart-meta"><div><h3>{{.Name}}</h3><span class="muted">Allocation occupancy</span></div><strong>{{printf "%.0f" .BusyPercent}}%</strong></div><div class="chart-wrap"><svg class="chart" viewBox="0 0 280 105" role="img" aria-label="Seven day usage for {{.Name}}"></svg></div></article>{{end}}
-    </div>{{else}}<div class="empty">{{if .Summary}}Usage is omitted from this compact view. Use myce status --sections usage or --history.{{else}}No usage samples yet. Charts appear after the first recorded interval.{{end}}</div>{{end}}
-  </section>
+    <div class="usage-grid">
+      {{range .Usage.Projects}}<article class="card chart-card" data-chart-kind="project" data-chart-name="{{.Name}}"><div class="chart-meta"><div><h3>{{.Name}}</h3><span class="muted">Project GPU time</span></div><strong>{{printf "%.1f" .GPUHours}}h</strong></div><div class="chart-wrap"><svg class="chart" viewBox="0 0 280 105" role="img" aria-label="Seven day usage for {{.Name}}"></svg></div></article>{{end}}
+      {{range .Usage.Machines}}<article class="card chart-card" data-chart-kind="machine" data-chart-name="{{.Name}}"><div class="chart-meta"><div><h3>{{.Name}}</h3><span class="muted">Allocation occupancy</span></div><strong>{{printf "%.0f" .BusyPercent}}%</strong></div><div class="chart-wrap"><svg class="chart" viewBox="0 0 280 105" role="img" aria-label="Seven day usage for {{.Name}}"></svg></div></article>{{end}}
+    </div>
+  </section>{{end}}
+
+  {{with .Footer}}<section aria-label="Queue"><p class="muted">{{range .}}<span>{{.}}</span><br>{{end}}</p></section>{{end}}
 </main>
 <script type="module">
 (() => {
@@ -380,6 +221,3 @@ var statusPage = template.Must(template.New("status").Funcs(template.FuncMap{
 </script>
 </body>
 </html>`))
-
-// deviceMemoryInUse is accelerator memory unavailable for admission.
-func deviceMemoryInUse(m *Machine) float64 { return max(0, m.TotalMemoryGB-m.FreeMemoryGB) }

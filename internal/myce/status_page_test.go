@@ -4,50 +4,47 @@ import (
 	"bytes"
 	"strings"
 	"testing"
+	"time"
 )
 
-func TestStatusPageRendersSnapshot(t *testing.T) {
-	job := &Job{ID: "job-1", State: "queued", Reason: "atlas is ahead of its fair share; verso goes first"}
-	job.Spec.Name = "index backlog"
-	job.Spec.Project = "atlas"
-	job.Spec.Priority = "experiment"
-	machine := &Machine{
-		ID:                 "spark",
-		Disabled:           "planned host maintenance",
-		MemoryEnforcement:  "memory ceiling not enforced on this host (requires Linux cgroup v2)",
-		HostMemoryBudgetGB: 5,
-		GPU:                "cuda",
-		Device:             "0",
-		TotalMemoryGB:      60, // 21.5 GiB in use.
-		FreeMemoryGB:       38.5,
-		ReservedMemoryGB:   4,
-		Environments:       []string{"torch-cuda"},
-	}
-	snapshot := Snapshot{
-		Holds:    []Hold{scopedHold("host_disabled", "b70", "host b70 disabled by operator; operator action required", true)},
-		Jobs:     []*Job{job},
-		Machines: []*Machine{machine},
-		Usage: UsageReport{
-			Projects: []ProjectUsage{{Name: "atlas", GPUHours: 9.5}},
-			Machines: []UsageSummary{{Name: "spark", BusyPercent: 72, IdleHours: 2}},
-			Daily: []DailyUsage{
-				{Date: "2026-10-08", Project: "atlas", GPUHours: 2.25},
-				{Date: "2026-10-08", Machine: "spark", BusyPercent: &[]float64{72}[0]},
-			},
+// The page shows the default status document's own lines, so the page and
+// `myce status` cannot disagree.
+func TestStatusPageRendersCompactStatus(t *testing.T) {
+	now := time.Date(2026, 10, 8, 12, 0, 0, 0, time.UTC)
+	since := now.Add(-90 * time.Second)
+	free, total, ram := 6, 8, 21.5
+	view := statusPageView{CompactStatus: CompactStatus{
+		Now:    now,
+		Counts: map[string]int{"waiting": 1},
+		Holds:  []Hold{scopedHold("host_disabled", "b70", "host b70 disabled by operator; operator action required", true)},
+		Hyphas: []CompactHypha{{ID: "spark", GPU: "cuda", FreeMemoryGB: 38.5, Availability: "available", HostRAMGB: &ram, FreeCPU: &free, CPU: &total}},
+		Jobs: []CompactJob{{ID: "job-1", Name: "index backlog", Project: "atlas", Class: "experiment", State: "queued", Since: &since,
+			Reason: "atlas is ahead of its fair share; verso goes first", Next: "wait"}},
+		Detail: compactStatusDetail,
+	}, Usage: UsageReport{
+		Projects: []ProjectUsage{{Name: "atlas", GPUHours: 9.5}},
+		Machines: []UsageSummary{{Name: "spark", BusyPercent: 72, IdleHours: 2}},
+		Daily: []DailyUsage{
+			{Date: "2026-10-08", Project: "atlas", GPUHours: 2.25},
+			{Date: "2026-10-08", Machine: "spark", BusyPercent: &[]float64{72}[0]},
 		},
-	}
+	}}
 
 	var rendered bytes.Buffer
-	if err := statusPage.Execute(&rendered, snapshot); err != nil {
+	if err := statusPage.Execute(&rendered, view); err != nil {
 		t.Fatal(err)
 	}
 	html := rendered.String()
+	text := strings.Join(view.Lines(true), "\n")
 	for _, want := range []string{
-		"disabled by operator", "Mycelium", "spark", "cuda", "21.5", "38.5", "torch-cuda",
-		"memory ceiling not enforced on this host (requires Linux cgroup v2)", "Host ceiling budget", "5 GiB",
-		"index backlog", "atlas is ahead of its fair share; verso goes first", "operator action required",
-		`<svg class="chart"`, `data-project="atlas"`, `setInterval(refresh, 5000)`,
+		"disabled by operator", "spark", "cuda", "38.5", "host RAM 21.5 GiB", "CPU 6/8 cores free",
+		"index backlog", "atlas is ahead of its fair share; verso goes first", "next: wait", "waited 1m30s",
 	} {
+		if !strings.Contains(html, want) || !strings.Contains(text, want) {
+			t.Errorf("page or text lacks %q", want)
+		}
+	}
+	for _, want := range []string{`<svg class="chart"`, `data-project="atlas"`, `setInterval(refresh, 5000)`} {
 		if !strings.Contains(html, want) {
 			t.Errorf("rendered page does not contain %q", want)
 		}

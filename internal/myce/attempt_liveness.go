@@ -1,7 +1,6 @@
 package myce
 
 import (
-	"fmt"
 	"slices"
 	"sync"
 	"time"
@@ -118,27 +117,6 @@ func (q *Queue) projectLiveness(j *Job) {
 			c.Liveness.Attempt, c.Liveness.Machine, c.Liveness.Session = c.Attempt, c.Machine, c.Session
 		}
 	}
-}
-
-func livenessText(v *AttemptLiveness) string {
-	state := "liveness unknown"
-	if v.State == "advancing" {
-		state = "alive and advancing"
-	}
-	if v.State == "idle" && v.IdleSeconds != nil {
-		state = fmt.Sprintf("alive but idle for %.1f min", *v.IdleSeconds/60)
-	}
-	signal := func(s LivenessSignal, unit string) string {
-		if s.Value == nil {
-			return "unknown"
-		}
-		text := fmt.Sprintf("%g%s age %.1fs", *s.Value, unit, s.AgeSeconds)
-		if s.Unavailable || s.AgeSeconds > attemptLivenessMaxAge.Seconds() {
-			text += " unavailable/stale"
-		}
-		return text
-	}
-	return fmt.Sprintf("%s (CPU %s; work-dir %s; activity is not useful-progress proof)", state, signal(v.CPU, "s"), signal(v.WorkDir, "B"))
 }
 
 // Tracks only successive successful observations. A counter reset, failed scan

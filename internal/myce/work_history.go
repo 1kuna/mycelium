@@ -395,42 +395,6 @@ func (q *Queue) recordWorkObservation(j *Job, r Result, _ ...any) {
 	q.recordWorkLearning(j, old, exists, point)
 }
 
-func JobTiming(j *Job) string {
-	envelope := ""
-	if j.CPUDemand != nil {
-		cpu := jobCPUResources(j)
-		envelope += fmt.Sprintf("; CPU charge %.0f cores (%s), %s", *cpu.Used, cpu.Basis, cpu.Note)
-	}
-	if j.StorageEnvelope != nil {
-		envelope += "; " + j.StorageEnvelope.Summary()
-	}
-	if j.MemoryEnvelope != nil {
-		envelope += fmt.Sprintf("; memory %.2f GiB (%s; %s)", j.MemoryEnvelope.HostGB, j.MemoryEnvelope.Origin(), j.MemoryEnvelope.Enforcement)
-	}
-	t := j.Timing
-	if t == nil {
-		return "last accepted duration unknown; actual unknown" + envelope + runtimeText(j)
-	}
-	last, actual := "unknown", "unknown"
-	if t.LastAcceptedSeconds != nil {
-		last = fmt.Sprintf("%.2fs", *t.LastAcceptedSeconds)
-	}
-	if t.ActualSeconds != nil {
-		actual = fmt.Sprintf("%.2fs", *t.ActualSeconds)
-	}
-	text := "last accepted duration " + last + "; actual " + actual
-	if t.Reason != "" {
-		text += "; " + t.Reason
-	}
-	if t.LastAcceptedSeconds == nil && t.HistoryReason != "" {
-		text += "; " + t.HistoryReason
-	}
-	if t.PlacementReason != "" {
-		text += "; " + t.PlacementReason
-	}
-	return text + envelope + runtimeText(j)
-}
-
 func (p WorkObservation) Summary() string { return p.SummaryAt(p.RecordedAt) }
 
 // SummaryAt shows the kind of work's record: its last accepted duration and

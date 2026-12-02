@@ -1,7 +1,6 @@
 package myce
 
 import (
-	"fmt"
 	"maps"
 	"strings"
 	"time"
@@ -160,107 +159,6 @@ func mountStatusWords(reason string) string {
 	}
 }
 
-func resourceWords(platform string) string {
-	if name := backendFor(platform).resourceName; name != "" {
-		return name
-	}
-	return "unknown resource"
-}
-func profileSize(n uint64) string {
-	if n == 0 {
-		return "unknown"
-	}
-	return fmt.Sprintf("%.1f GiB", float64(n)/(1<<30))
-}
-
-// CapabilityProfileLines is additive: benchmark/ranking code owns the profile.
-func CapabilityProfileLines(m *Machine) []string {
-	p := m.CapabilityProfile
-	if p == nil {
-		return []string{"capability profile not reported"}
-	}
-	layout := "memory layout unknown"
-	switch p.MemoryLayout {
-	case "unified":
-		layout = "unified memory (shared by CPU and accelerators)"
-	case "separate":
-		layout = "separate system and accelerator memory"
-	}
-	cpus := "CPU count unknown"
-	if p.LogicalCPUs > 0 {
-		cpus = fmt.Sprintf("%d logical CPUs", p.LogicalCPUs)
-	}
-	platform := p.OS + "/" + p.Arch
-	if p.OS == "" || p.Arch == "" {
-		platform = "operating system or architecture unknown"
-	}
-	lines := []string{fmt.Sprintf("%s; %s; %s", platform, cpus, layout), "system memory: " + profileSize(p.SystemMemoryBytes)}
-	for _, a := range p.Accelerators {
-		resource := resourceWords(a.Type)
-		if a.Name != "" {
-			resource += " (" + a.Name + ")"
-		}
-		lines = append(lines, resource+": "+profileSize(a.MemoryBytes))
-	}
-	if m.GPU == "cpu" {
-		lines = append(lines, fmt.Sprintf("CPU admission: %d unreserved / %d admitted logical cores (%d reserved for owner); utilization unknown; no accelerator required", m.FreeCPUCores, m.EffectiveCPUCores, m.CPUReserveCores))
-	} else if len(p.Accelerators) == 0 {
-		lines = append(lines, "accelerator measurements not reported")
-	}
-	if len(m.DiskVolumes) == 0 {
-		lines = append(lines, "local storage: "+profileSize(p.DiskFreeBytes)+" free / "+profileSize(p.DiskTotalBytes)+" total (startup)")
-	} else {
-		for _, v := range m.DiskVolumes {
-			label := strings.Join(v.Roots, "+") + " disk: "
-			if v.Error != "" {
-				if !v.SampledAt.IsZero() {
-					lines = append(lines, fmt.Sprintf("%sdisk reading unavailable; last reported %.1f / %.1f GiB free (age %.1fs)", label, float64(v.FreeBytes)/(1<<30), float64(v.TotalBytes)/(1<<30), v.AgeSeconds))
-				} else {
-					lines = append(lines, label+"disk reading unavailable")
-				}
-				continue
-			}
-			rate := "change unknown"
-			if v.ChangeBytesPerHour != nil {
-				rate = fmt.Sprintf("%+.2f GiB/h", *v.ChangeBytesPerHour/(1<<30))
-			}
-			lines = append(lines, fmt.Sprintf("%s%.1f / %.1f GiB free; %s", label, float64(v.FreeBytes)/(1<<30), float64(v.TotalBytes)/(1<<30), rate)+fmt.Sprintf(" (age %.1fs)", v.AgeSeconds))
-		}
-	}
-	return lines
-}
-func ExtensionStatus(r ExtensionReport) string {
-	work := "kind of work"
-	name := strings.TrimPrefix(r.Work, "kind:")
-	if strings.HasPrefix(r.Work, "program:") {
-		work = "program"
-		name = strings.TrimPrefix(r.Work, "program:")
-	}
-	state := "qualified"
-	if !r.Qualified {
-		state = "not qualified; setup and check required"
-		if r.CheckState != "" {
-			state = "not qualified; native check " + r.CheckState
-		}
-		if reason := extensionReportDiagnostic(r.Reason); reason != "" && (r.CheckState == "" || reason != "setup and check required") {
-			state = "not qualified; " + reason
-		}
-	}
-	return fmt.Sprintf("%s@%s · %s %s · %s", r.Name, r.Version, work, name, state)
-}
-
-// JobReason is the job's one current reason and its next action, as default
-// status, wait and run print it. JobReasonDetail adds the evidence.
-func JobReason(j *Job) string {
-	return jobReason(j, false)
-}
-
-// JobReasonDetail adds the hold's evidence and the isolation note, for detail
-// views (status --history and the status page).
-func JobReasonDetail(j *Job) string {
-	return jobReason(j, true)
-}
-
 // JobStatusLine presents the current state and its most relevant reason and action.
 func JobStatusLine(j *Job) string {
 	blocker := observeJobReason(j)
@@ -277,12 +175,14 @@ func JobStatusLine(j *Job) string {
 	return line
 }
 
-func jobReason(j *Job, detail bool) string {
+// JobReason is the job's one current reason and its next action, as default
+// status, wait and run print it.
+func JobReason(j *Job) string {
 	blocker := observeJobReason(j)
 	if blocker.finding != nil && j.DiagnosticCode == deadEndWait {
 		return blocker.finding.Text()
 	}
-	reason := blocker.text(detail)
+	reason := blocker.text()
 	if recovery := j.HealthRecovery; recovery != nil && !blocker.recovery {
 		if reason != "" {
 			reason += "; "
@@ -303,18 +203,6 @@ func jobReason(j *Job, detail bool) string {
 			reason += "; "
 		}
 		reason += "worker data cleanup: " + c.State
-	}
-	if isolation := jobNativeIsolationStatus(j); detail && isolation != "" {
-		if reason != "" {
-			reason += "; "
-		}
-		reason += isolation
-	}
-	if detail && j.Finding != nil && blocker.finding == nil {
-		if reason != "" {
-			reason += "; "
-		}
-		reason += j.Finding.Text()
 	}
 	return reason
 }
@@ -372,14 +260,11 @@ func observeJobReason(j *Job) jobStatusReason {
 	return jobStatusReason{hold: hold, reason: reason}
 }
 
-func (r jobStatusReason) text(detail bool) string {
+func (r jobStatusReason) text() string {
 	if r.finding != nil {
 		return r.finding.Text()
 	}
 	if r.hold != nil {
-		if detail {
-			return r.hold.FullText()
-		}
 		if text := r.hold.Text(); text != "" {
 			return text
 		}
@@ -388,22 +273,6 @@ func (r jobStatusReason) text(detail bool) string {
 		return r.reason + "; next: " + r.next
 	}
 	return r.reason
-}
-
-func JobWork(j *Job) string {
-	if j.Spec.ExtensionCheck != nil {
-		return "checking extension: " + j.Spec.Extension + " (" + j.Spec.ExtensionCheck.Work + ")"
-	}
-	if j.Spec.Extension != "" {
-		return "extension: " + j.Spec.Extension
-	}
-	if j.Spec.Kind != "" {
-		return "kind of work: " + j.Spec.Kind
-	}
-	if j.Spec.Program != nil {
-		return "program: " + j.Spec.Program.Type
-	}
-	return "program"
 }
 
 // Called on a detached status copy. The scheduler's reason
@@ -638,70 +507,4 @@ func (q *Queue) projectStatusMachine(m *Machine, compact bool) Machine {
 	copy.ReservedMemoryGB, copy.MemoryUsedGB = 0, 0 // Used is total − free.
 	copy.retiredModelReports = retiredModelReports{}
 	return copy
-}
-
-type EfficiencyMetrics struct {
-	IdleCompatibleGPUHours    *float64 `json:"idle_compatible_gpu_hours"`
-	UnjustifiedHostPins       int      `json:"unjustified_host_pins"`
-	NonProductionGPUBusyShare *float64 `json:"non_production_gpu_busy_share"`
-}
-
-func (r *EfficiencyReport) efficiencyMetrics() EfficiencyMetrics {
-	var m EfficiencyMetrics
-	for _, p := range r.Restrictions {
-		m.UnjustifiedHostPins += p.UnjustifiedHostPins
-	}
-	if u := r.Utilization; u != nil {
-		var idle, observed float64
-		for _, c := range u.Cards {
-			if c.Platform == "cpu" {
-				continue
-			}
-			for state, hours := range c.Hours {
-				if state != cardUnknown {
-					observed += hours
-				}
-			}
-			idle += c.Hours[cardIdleWorkWaiting]
-		}
-		if observed > 0 {
-			m.IdleCompatibleGPUHours = &idle
-		}
-		if u.nonProductionHours > 0 {
-			share := u.nonProductionBusyHours / u.nonProductionHours
-			m.NonProductionGPUBusyShare = &share
-		}
-	}
-	return m
-}
-
-func (r *EfficiencyReport) EfficiencyLines(project string) []string {
-	idle, pins, busy := "unknown", "unknown", "unknown"
-	if r != nil {
-		metrics := r.Metrics
-		if metrics == nil {
-			legacy := r.efficiencyMetrics()
-			metrics = &legacy
-		}
-		if hours := metrics.IdleCompatibleGPUHours; hours != nil {
-			idle = fmt.Sprintf("%.1f", *hours)
-		}
-		count := metrics.UnjustifiedHostPins
-		if project != "" {
-			count = 0
-			for _, p := range r.Restrictions {
-				if p.Project == project {
-					count = p.UnjustifiedHostPins
-					break
-				}
-			}
-		}
-		pins = fmt.Sprint(count)
-		if share := metrics.NonProductionGPUBusyShare; share != nil {
-			busy = fmt.Sprintf("%.1f%%", *share*100)
-		}
-	}
-	return []string{idle + " idle GPU-hours while compatible work waited",
-		pins + " jobs naming a machine without a qualifying placement reason",
-		busy + " GPU busy share outside production activity"}
 }

@@ -29,10 +29,6 @@ func TestStatusJSONQueueCapabilities(t *testing.T) {
 	current := httptest.NewServer(myce.API{Queue: q, Token: "test-only"}.Handler())
 	defer current.Close()
 	older := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Query().Get("sections") != "" {
-			fmt.Fprint(w, `{"machines":[],"summary":{}}`)
-			return
-		}
 		fmt.Fprint(w, `{"hyphas":[]}`)
 	}))
 	defer older.Close()
@@ -52,7 +48,6 @@ func TestStatusJSONQueueCapabilities(t *testing.T) {
 		{name: "full", queue: current.URL, flags: []string{"--history"}, frozen: true, fenced: true},
 		{name: "legacy frozen windows", queue: frozenOnly.URL, frozen: true},
 		{name: "legacy compact", queue: older.URL},
-		{name: "legacy snapshot projection", queue: older.URL, flags: []string{"--sections", "machines"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			args := append([]string{"status", "--json", "--queue", tc.queue, "--token", "test-only"}, tc.flags...)
@@ -75,7 +70,7 @@ func TestStatusJSONQueueCapabilities(t *testing.T) {
 
 func TestStatusFullIDsAndOneBasedAttempts(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprint(w, `{"machines":[{"id":"sample-worker","disabled":"planned host maintenance"}],"jobs":[{"id":"12345678abcdef","state":"running","attempt":1,"spec":{"name":"work","priority":"production"}},{"id":"abcdefgh123456","state":"queued","attempt":0,"spec":{"name":"waiting","priority":"experiment"}}]}`)
+		fmt.Fprint(w, `{"hyphas":[{"id":"sample-worker","gpu":"cpu","free_memory_gb":0,"availability":"disabled by operator"}],"counts":{"running":1,"waiting":1},"jobs":[{"id":"12345678abcdef","name":"work","project":"p","state":"running","attempt":1,"command_started":true},{"id":"abcdefgh123456","name":"waiting","project":"p","state":"queued","command_started":false}]}`)
 	}))
 	defer server.Close()
 	saved := os.Stdout
