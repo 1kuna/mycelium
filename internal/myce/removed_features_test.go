@@ -3,7 +3,6 @@ package myce
 import (
 	"bytes"
 	"encoding/json"
-	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -90,27 +89,5 @@ func TestPreviousReleaseCheckinModelReportsDecode(t *testing.T) {
 	}
 	if m := q.s.Machines["w"]; m == nil || m.RetiredModelURL != nil {
 		t.Fatal("retired model report was retained", m)
-	}
-}
-
-// A client configured with a retired project credential file is refused by
-// every resolver rather than silently falling back to fleet authority. A
-// token's shape alone is never refused.
-func TestClientRefusesConfiguredProjectCredential(t *testing.T) {
-	project := "myce_project_" + strings.Repeat("A", 43)
-	authority := ClientAuthority{}
-	if c, err := authority.Client("http://127.0.0.1:1", project); err != nil || c.Token != project {
-		t.Fatalf("fleet token shaped like a project token refused: %v", err)
-	}
-	t.Setenv("MYCE_PROJECT_TOKEN_FILE", "/fixture/project-token")
-	for name, resolve := range map[string]func() error{
-		"client":     func() error { _, err := authority.Client("http://127.0.0.1:1", "fleet"); return err },
-		"owner":      func() error { _, err := authority.OwnerClient("http://127.0.0.1:1", "fleet"); return err },
-		"foreground": func() error { _, err := ForegroundWorkerClient("http://127.0.0.1:1", "fleet", "", true); return err },
-	} {
-		var refusal *HTTPError
-		if err := resolve(); !errors.As(err, &refusal) || refusal.Code != "scoped_credential_removed" || !strings.Contains(refusal.Message, "MYCE_PROJECT_TOKEN_FILE") {
-			t.Errorf("%s resolver with a configured project file = %v, want scoped_credential_removed", name, err)
-		}
 	}
 }

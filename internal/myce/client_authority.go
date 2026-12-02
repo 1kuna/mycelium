@@ -15,9 +15,6 @@ type ClientAuthority struct {
 }
 
 func (authority *ClientAuthority) Client(address, token string) (Client, error) {
-	if err := configuredProjectCredential(); err != nil {
-		return Client{}, err
-	}
 	client, err := authority.resolve(address, token)
 	if err != nil {
 		return client, err
@@ -162,9 +159,6 @@ func directQueueClient(address, token string) (Client, error) {
 // OwnerClient preserves installed certificate trust for writes. It supports
 // the configured HTTP endpoint and requires provisioned trust for HTTPS.
 func (authority *ClientAuthority) OwnerClient(address, token string) (Client, error) {
-	if err := configuredProjectCredential(); err != nil {
-		return Client{}, err
-	}
 	if strings.Contains(address, ",") {
 		return Client{}, &HTTPError{Status: 403, Code: "owner_authority_unavailable", Message: "owner operations require the installed queue authority"}
 	}
@@ -182,9 +176,6 @@ func (authority *ClientAuthority) OwnerClient(address, token string) (Client, er
 // ForegroundWorkerClient uses the authority the operator supplied to a
 // foreground worker. Installed workers resolve their saved authority instead.
 func ForegroundWorkerClient(address, token, joining string, addressExplicit bool) (Client, error) {
-	if err := configuredProjectCredential(); err != nil {
-		return Client{}, err
-	}
 	if joining != "" {
 		invite, err := ReadInvitation(joining)
 		if err != nil {

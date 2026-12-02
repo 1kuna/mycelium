@@ -2,7 +2,6 @@ package myce
 
 import (
 	"net/http"
-	"os"
 	"strings"
 )
 
@@ -32,19 +31,6 @@ func RemovedOutputDelivery() *HTTPError {
 // RemovedScopedCredential refuses a project token from `myce credential issue`.
 func RemovedScopedCredential() *HTTPError {
 	return &HTTPError{Status: http.StatusUnauthorized, Code: "scoped_credential_removed", Message: "scoped project credentials were removed; use the fleet credential (myce status --json works with it)"}
-}
-
-// configuredProjectCredential refuses a client whose environment still
-// configures a project credential file, instead of falling back to fleet
-// authority. Every CLI resolver calls it first: ClientAuthority.Client
-// (and resolve behind it), ClientAuthority.OwnerClient and
-// ForegroundWorkerClient. A token's shape is never a reason to refuse: an
-// operator may choose a fleet token that looks like a project token.
-func configuredProjectCredential() error {
-	if os.Getenv("MYCE_PROJECT_TOKEN_FILE") == "" {
-		return nil
-	}
-	return &HTTPError{Status: http.StatusUnauthorized, Code: "scoped_credential_removed", Message: "scoped project credentials were removed; unset MYCE_PROJECT_TOKEN_FILE and use the fleet credential: MYCE_TOKEN or the installed authority"}
 }
 
 // removedScopedCredential recognises the retired project token's shape

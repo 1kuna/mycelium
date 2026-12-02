@@ -309,6 +309,10 @@ Mixed versions behave differently in each direction:
   worker on this release publishes it to the queue store after the upgrade.
 - **This worker, previous-release queue:** the previous queue refuses the
   completion with `worker_complete_invalid`, because no reservation was made.
+- **Upload already acknowledged before the upgrade:** this release no longer
+  holds pending outputs, so the queue may collect that copy. The worker still
+  has the frozen bytes in the attempt's result folder, and an operator can
+  recover them from there by hand.
 
 ### Preserve accepted work evidence across a release
 

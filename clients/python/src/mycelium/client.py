@@ -46,24 +46,6 @@ class UnsupportedTLSRuntimeError(RuntimeError):
     """The Python TLS runtime cannot use installed queue authority."""
 
 
-class ScopedCredentialRemovedError(ValueError):
-    """A project token is configured; scoped project credentials were removed."""
-
-    code = "scoped_credential_removed"
-
-    def __init__(self) -> None:
-        super().__init__("scoped_credential_removed: scoped project credentials were removed; unset "
-                         "MYCE_PROJECT_TOKEN_FILE and use the fleet credential: MYCE_TOKEN or "
-                         "Client.from_installed()")
-
-
-def _refuse_project_credential() -> None:
-    # Refuse rather than silently fall back to fleet authority (MY-69). A
-    # token's shape is never the reason: a fleet token may look like anything.
-    if os.environ.get("MYCE_PROJECT_TOKEN_FILE"):
-        raise ScopedCredentialRemovedError()
-
-
 class IncompleteReplyError(ConnectionError):
     """A Job reply ended early, as during a queue restart; the read may be retried."""
 
@@ -281,7 +263,6 @@ class Client:
     def __init__(self, url: str | None = None, token: str | None = None,
                  *, timeout: float | None = None, poll_interval: float | None = None,
                  transfer_timeout: float | None = None):
-        _refuse_project_credential()
         address = url or os.environ.get("MYCE_QUEUE", "http://127.0.0.1:7331")
         self._origins = ([part.strip().rstrip("/") for part in address.split(",")]
                          if "," in address else [address.rstrip("/")])
@@ -330,7 +311,6 @@ class Client:
         Inside `myce dev -- COMMAND`, the dev session's queue outranks the
         installed authority, and no installed file or fleet token is read.
         """
-        _refuse_project_credential()
         if (config is None and os.environ.get("MYCE_DEV_SESSION_ROOT")
                 and os.environ.get("MYCE_QUEUE") and os.environ.get("MYCE_TOKEN")):
             return cls(timeout=timeout, poll_interval=poll_interval, transfer_timeout=transfer_timeout)
