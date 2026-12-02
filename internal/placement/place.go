@@ -165,6 +165,8 @@ func (p *pass) place(j *Job, plan *Plan) {
 	}
 	if r := p.release(j, routes, reasons, plan); r != nil {
 		why = Reason{Kind: StartingSoon, Code: "release", Machine: r.m.ID, Detail: "lower-tier work is releasing its room"}
+	} else if r := p.yield(j, routes, reasons, plan); r != nil {
+		why = Reason{Kind: StartingSoon, Code: "move", Machine: r.m.ID, Detail: "portable work is moving off the only machine that can run it"}
 	} else {
 		p.fence(j, routes, reasons)
 	}
@@ -183,15 +185,10 @@ func weight(k Wait) int {
 	return 1
 }
 
-// better prefers routes that are not avoided, need no preparation and use
-// the least valuable machine (MY-18).
+// better prefers routes that need no preparation and use the least valuable
+// machine (MY-18).
 func (p *pass) better(j *Job, a, b *route) bool {
-	return cmp.Or(prefer(!p.avoided(j, a.r.m.ID), !p.avoided(j, b.r.m.ID)), prefer(!a.prepare, !b.prepare),
-		cmp.Compare(a.r.value(), b.r.value()), cmp.Compare(a.r.m.ID, b.r.m.ID)) < 0
-}
-
-func (p *pass) avoided(j *Job, machine string) bool {
-	return j.Needs.AvoidUntil[machine].After(p.now)
+	return cmp.Or(prefer(!a.prepare, !b.prepare), cmp.Compare(a.r.value(), b.r.value()), cmp.Compare(a.r.m.ID, b.r.m.ID)) < 0
 }
 
 func (p *pass) apply(j *Job, rt *route, plan *Plan) {
@@ -199,6 +196,7 @@ func (p *pass) apply(j *Job, rt *route, plan *Plan) {
 	p.active[j.Project]++
 	if rt.prepare {
 		r.cores -= rt.cores
+		r.slots--
 		r.preparing[j.Environment] = true
 		plan.Prepares = append(plan.Prepares, Prepare{Job: j.ID, Machine: r.m.ID, Environment: j.Environment, Cores: rt.cores})
 		plan.Waiting[j.ID] = Reason{Kind: Preparing, Code: "preparing", Machine: r.m.ID, Detail: "its environment is being prepared"}
@@ -293,8 +291,14 @@ func (p *pass) fit(j *Job, r *room) (*route, Reason) {
 			}
 			rt.cardN = min(len(usable), max(1, int(math.Ceil(n.CardHint/largest))))
 		}
-		if !slices.ContainsFunc(usable, func(c *cardRoom) bool { return c.Capacity >= max(n.MinCard, known(rt.size.card, rt.size.cardKnown)) }) {
-			return nil, cannot("card_capacity", m.ID, "no card is large enough")
+		physical := 0.0
+		for _, c := range r.cards {
+			if accepts(n.Backends, c.Backend) {
+				physical += c.Capacity
+			}
+		}
+		if n.CardHint > physical || !slices.ContainsFunc(usable, func(c *cardRoom) bool { return c.Capacity >= max(n.MinCard, known(rt.size.card, rt.size.cardKnown)) }) {
+			return nil, cannot("card_capacity", m.ID, "its cards are too small")
 		}
 	}
 	if j.Environment != "" && !slices.Contains(m.Environments, j.Environment) {
@@ -305,6 +309,9 @@ func (p *pass) fit(j *Job, r *room) (*route, Reason) {
 	}
 	if m.Gone {
 		return rt, Reason{Kind: NeedsOwner, Code: "machine_off", Machine: m.ID, Detail: "the machine is off limits"}
+	}
+	if until := n.AvoidUntil[m.ID]; until.After(p.now) {
+		return rt, Reason{Kind: WaitingForRoom, Code: "host_cooldown", Machine: m.ID, Until: until, Detail: "it failed here; retries elsewhere first"}
 	}
 	if reason := p.room(j, rt, usable); reason.Kind != "" {
 		return rt, reason
@@ -371,7 +378,7 @@ func (p *pass) room(j *Job, rt *route, usable []*cardRoom) Reason {
 		if c.exclusive || n.Exclusive == "device" && c.holders > 0 {
 			continue
 		}
-		if rt.size.cardKnown && c.slack >= max(rt.size.card, n.MinCard) || !rt.size.cardKnown && c.holders == 0 {
+		if rt.size.cardKnown && c.slack >= max(rt.size.card, n.MinCard) || !rt.size.cardKnown && c.holders == 0 && c.slack > 0 && c.slack >= n.MinCard {
 			fits = append(fits, c)
 		}
 	}

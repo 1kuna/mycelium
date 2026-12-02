@@ -44,6 +44,7 @@ type facts struct {
 	PolicyRev uint64
 	Disabled  map[string]string // host/identity -> reason
 	DeviceRev uint64
+	HostOff   map[string]bool
 }
 
 type job struct {
@@ -56,13 +57,21 @@ type job struct {
 	Rev      uint64
 	Outputs  scenario.FileManifest
 	Attempts []attempt
+	Avoid    map[string][]avoidance
+}
+
+type avoidance struct {
+	Cause string    `json:"cause"`
+	Until time.Time `json:"until"`
 }
 
 type attempt struct {
 	placement.Attempt
-	Session string
-	StopAt  time.Time
-	Save    bool
+	Session  string
+	StopAt   time.Time
+	Save     bool
+	Launched bool
+	Released bool // The worker released its resources; the result is still to come.
 }
 
 type machine struct {
@@ -80,7 +89,7 @@ type upload struct {
 func openHarness(root string, clock *scenario.Clock) (scenario.Backend, error) {
 	h := &harness{path: filepath.Join(root, "facts.json"), clock: clock}
 	h.facts = facts{Jobs: map[string]*job{}, Machines: map[string]*machine{}, History: map[string][]placement.Run{},
-		Blobs: map[string][]byte{}, Uploads: map[string]upload{}, Disabled: map[string]string{}}
+		Blobs: map[string][]byte{}, Uploads: map[string]upload{}, Disabled: map[string]string{}, HostOff: map[string]bool{}}
 	if data, err := os.ReadFile(h.path); err == nil {
 		if err := json.Unmarshal(data, &h.facts); err != nil {
 			return scenario.Backend{}, err
@@ -124,7 +133,7 @@ func openHarness(root string, clock *scenario.Clock) (scenario.Backend, error) {
 	route("POST /api/jobs/{id}/{action}", h.control)
 	route("POST /api/wait", h.wait)
 	route("POST /api/workers/checkin", h.checkin)
-	route("POST /api/workers/launch", func(*http.Request) (any, error) { return nil, nil })
+	route("POST /api/workers/launch", h.launch)
 	route("POST /api/workers/started", h.started)
 	route("POST /api/workers/complete", h.complete)
 	route("GET /api/policy", func(*http.Request) (any, error) {
@@ -132,11 +141,18 @@ func openHarness(root string, clock *scenario.Clock) (scenario.Backend, error) {
 	})
 	route("PUT /api/policy", h.putPolicy)
 	route("POST /api/hosts/{host}/devices/maintenance", h.maintenance)
+	route("POST /api/hosts/{host}/maintenance", h.hostMaintenance)
 	route("HEAD /api/files/blobs/{sha}", h.blob)
 	route("GET /api/files/blobs/{sha}", h.blob)
 	route("POST /api/files/uploads/", h.createUpload)
 	route("PATCH /api/files/uploads/{id}", h.patchUpload)
-	return scenario.Backend{Handler: mux, Tick: func() error { return nil }, Close: func() error { return nil }}, nil
+	tick := func() error {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		h.stops(placement.Place(h.snapshot(), h.clock))
+		return h.save()
+	}
+	return scenario.Backend{Handler: mux, Tick: tick, Close: func() error { return nil }}, nil
 }
 
 type httpStatus int
@@ -178,11 +194,16 @@ func (h *harness) submit(r *http.Request) (any, error) {
 	h.Seq++
 	j := &job{ID: fmt.Sprintf("%032x", h.Seq), Spec: s, State: "queued", Queued: h.clock.Now(), Rev: 1}
 	h.Jobs[j.ID] = j
+	h.stops(placement.Place(h.snapshot(), h.clock))
 	return h.view(j), nil
 }
 
 func (h *harness) view(j *job) scenario.Job {
 	out := scenario.Job{ID: j.ID, State: j.State, PauseRevision: j.PauseRev, OutputRefs: j.Outputs}
+	if len(j.Avoid) > 0 {
+		data, _ := json.Marshal(j.Avoid)
+		_ = json.Unmarshal(data, &out.HostAvoidance)
+	}
 	if n := len(j.Attempts); n > 0 {
 		a := j.Attempts[n-1]
 		out.Attempt, out.Session = a.Number, a.Session
@@ -203,6 +224,14 @@ func (h *harness) view(j *job) scenario.Job {
 		if j.State == "succeeded" {
 			out.Machine = a.Machine
 		}
+		if a.Released {
+			out.ReleaseConfirmed, out.Reason = true, "released; awaiting final result"
+			out.Copies = append(out.Copies, struct {
+				Attempt          int    `json:"attempt"`
+				Machine          string `json:"machine"`
+				ReleaseConfirmed bool   `json:"release_confirmed"`
+			}{a.Number, a.Machine, true})
+		}
 	}
 	return out
 }
@@ -221,7 +250,7 @@ func (h *harness) status(id string) (any, error) {
 			Kind  string `json:"kind"`
 			Owner string `json:"owner"`
 			Next  string `json:"next"`
-		}{Kind: reason.Code, Next: string(reason.Kind)}
+		}{Kind: reason.Code, Owner: reason.Owner(), Next: reason.Next()}
 	}
 	return out, nil
 }
@@ -309,6 +338,15 @@ func (h *harness) maintenance(r *http.Request) (any, error) {
 	return nil, nil
 }
 
+func (h *harness) hostMaintenance(r *http.Request) (any, error) {
+	var in struct{ Action string }
+	if err := decode(r, &in); err != nil {
+		return nil, err
+	}
+	h.HostOff[r.PathValue("host")] = in.Action == "disable"
+	return nil, nil
+}
+
 func (h *harness) blob(r *http.Request) (any, error) {
 	data, ok := h.Blobs[r.PathValue("sha")]
 	if !ok {
@@ -365,10 +403,22 @@ func (h *harness) live(e scenario.Execution) (*job, *attempt) {
 		return nil, nil
 	}
 	a := &j.Attempts[len(j.Attempts)-1]
-	if a.Number != e.Attempt || !a.Live {
+	if a.Number != e.Attempt || !a.Live && !a.Released {
 		return nil, nil
 	}
 	return j, a
+}
+
+func (h *harness) launch(r *http.Request) (any, error) {
+	var in scenario.HostLaunch
+	if err := decode(r, &in); err != nil {
+		return nil, err
+	}
+	n, _ := strconv.Atoi(in.Attempt)
+	if _, a := h.live(scenario.Execution{ID: in.Key, Attempt: n}); a == nil || a.Released {
+		return nil, httpStatus(http.StatusConflict)
+	}
+	return nil, nil
 }
 
 func (h *harness) started(r *http.Request) (any, error) {
@@ -377,10 +427,10 @@ func (h *harness) started(r *http.Request) (any, error) {
 		return nil, err
 	}
 	j, a := h.live(in.Execution)
-	if a == nil {
+	if a == nil || a.Released {
 		return nil, httpStatus(http.StatusConflict)
 	}
-	a.Started, j.State = h.clock.Now(), "running"
+	a.Started, a.Launched, j.State = h.clock.Now(), true, "running"
 	j.Rev++
 	return nil, nil
 }
@@ -394,14 +444,20 @@ func (h *harness) complete(r *http.Request) (any, error) {
 	if a == nil {
 		return nil, httpStatus(http.StatusConflict)
 	}
+	now := h.clock.Now()
 	a.Live = false
 	switch {
+	case in.ReleaseOnly:
+		a.Released = true
 	case in.Success:
-		j.State, j.Outputs = "succeeded", in.OutputRefs
-		if p := in.MemoryPeak; p != nil && p.Learned != nil && p.Learned.RAM.Complete {
-			run := placement.Run{Platform: a.Platform, RAM: p.Learned.RAM.PeakGB, Took: h.clock.Now().Sub(a.Started)}
-			if p.Learned.Card.Complete {
-				run.Card = p.Learned.Card.PeakGB
+		j.State, j.Outputs, a.Released = "succeeded", in.OutputRefs, false
+		if p := in.MemoryPeak; p != nil && (p.Learned != nil && p.Learned.RAM.Complete || p.Learned == nil && p.HostGB > 0) {
+			run := placement.Run{Platform: a.Platform, RAM: p.HostGB, Took: now.Sub(a.Started)}
+			if p.Learned != nil {
+				run.RAM = p.Learned.RAM.PeakGB
+				if p.Learned.Card.Complete {
+					run.Card = p.Learned.Card.PeakGB
+				}
 			}
 			key := workKey(j.Spec)
 			h.History[key] = append(h.History[key], run)
@@ -409,6 +465,14 @@ func (h *harness) complete(r *http.Request) (any, error) {
 	case a.Stopping:
 		// A confirmed release requeues the work without charging it.
 		j.State, a.Ended = "queued", a.StopCause
+	case in.ExecutionCause != nil && in.ExecutionCause.Class == "command_exit":
+		// A failed command retries elsewhere first, avoiding this machine
+		// for as long as the attempt ran (the queue's existing rule).
+		if j.Avoid == nil {
+			j.Avoid = map[string][]avoidance{}
+		}
+		j.Avoid[a.Machine] = append(j.Avoid[a.Machine], avoidance{Cause: "command_exit", Until: now.Add(max(time.Second, now.Sub(a.Started)))})
+		j.State = "queued"
 	default:
 		j.State = "failed"
 	}
@@ -476,15 +540,22 @@ func (h *harness) checkin(r *http.Request) (any, error) {
 			}
 		}
 	}
-	plan := placement.Place(h.snapshot(), h.clock)
 	var reply scenario.Reply
-	for _, s := range plan.Stops {
-		j := h.Jobs[s.Job]
-		a := &j.Attempts[len(j.Attempts)-1]
-		a.Stopping, a.StopCause, a.StopFor, a.StopAt, a.Save = true, s.Cause, s.For, now.Add(s.Grace), s.Save
-		j.State = "stopping"
-		j.Rev++
+	// Re-deliver an assignment whose offer the worker never acted on.
+	for _, j := range h.Jobs {
+		n := len(j.Attempts)
+		if n == 0 {
+			continue
+		}
+		a := j.Attempts[n-1]
+		if a.Live && !a.Launched && !a.Stopping && a.Machine == id && a.Session == c.Machine.Session &&
+			!slices.ContainsFunc(c.Attempts, func(r scenario.AttemptReport) bool { return r.ID == j.ID }) {
+			out := h.view(j)
+			reply.Attempts = append(reply.Attempts, scenario.AttemptDirective{Execution: scenario.Execution{ID: j.ID, Attempt: a.Number}, Job: &out})
+		}
 	}
+	plan := placement.Place(h.snapshot(), h.clock)
+	h.stops(plan)
 	for _, s := range plan.Starts {
 		if s.Machine != id {
 			continue
@@ -520,6 +591,16 @@ func (h *harness) checkin(r *http.Request) (any, error) {
 			Stop: true, Kill: !now.Before(a.StopAt), GraceSeconds: max(0, a.StopAt.Sub(now).Seconds()), SaveAndExit: a.Save, PriorityStop: &raw})
 	}
 	return reply, nil
+}
+
+func (h *harness) stops(plan placement.Plan) {
+	for _, s := range plan.Stops {
+		j := h.Jobs[s.Job]
+		a := &j.Attempts[len(j.Attempts)-1]
+		a.Stopping, a.StopCause, a.StopFor, a.StopAt, a.Save = true, s.Cause, s.For, h.clock.Now().Add(s.Grace), s.Save
+		j.State = "stopping"
+		j.Rev++
+	}
 }
 
 // snapshot turns the stored facts into the planner's input.
@@ -571,7 +652,7 @@ const gib = 1 << 30
 func (h *harness) machine(m *machine) placement.Machine {
 	rep := m.Report
 	pm := placement.Machine{ID: rep.ID, Slots: rep.MaxJobs, Builder: rep.EnvironmentBuilder, Environments: rep.Environments,
-		Preparing: m.Preparing}
+		Preparing: m.Preparing, Gone: h.HostOff[rep.HostID]}
 	if p := rep.CapabilityProfile; p != nil {
 		pm.OS, pm.Arch, pm.Cores = p.OS, p.Arch, p.LogicalCPUs
 	}
@@ -679,6 +760,16 @@ func (h *harness) job(j *job) placement.Job {
 	}
 	for _, a := range j.Attempts {
 		pj.Attempts = append(pj.Attempts, a.Attempt)
+	}
+	for machine, spans := range j.Avoid {
+		for _, s := range spans {
+			if n.AvoidUntil == nil {
+				n.AvoidUntil = map[string]time.Time{}
+			}
+			if s.Until.After(n.AvoidUntil[machine]) {
+				n.AvoidUntil[machine] = s.Until
+			}
+		}
 	}
 	return pj
 }

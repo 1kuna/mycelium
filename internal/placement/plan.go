@@ -82,6 +82,31 @@ func (r Reason) String() string {
 	return s
 }
 
+// Owner is who acts next, and Next what they do.
+func (r Reason) Owner() string {
+	switch r.Kind {
+	case CannotRun, NeedsYou, PausedByYou:
+		return "you"
+	case NeedsOwner:
+		return "machine owner"
+	}
+	return "mycelium"
+}
+
+func (r Reason) Next() string {
+	switch r.Kind {
+	case CannotRun:
+		return "change what the job needs, or add a machine that can run it"
+	case NeedsYou:
+		return "fix the job and resubmit it"
+	case PausedByYou:
+		return "resume the job"
+	case NeedsOwner:
+		return "turn the machine or card back on"
+	}
+	return "wait"
+}
+
 func waitFor(code, machine string, need, free float64, unit string) Reason {
 	return Reason{Kind: WaitingForRoom, Code: code, Machine: machine, Need: need, Free: free,
 		Detail: fmt.Sprintf("needs %s %s, %s free", trim(need), unit, trim(free))}

@@ -100,13 +100,13 @@ func (p *pass) tstar(r *room, need demand) time.Time {
 }
 
 func (p *pass) allows(f fence, j *Job, rt *route) bool {
-	if f.strict {
+	if f.strict || rt.prepare {
 		return false
 	}
 	if rt.size.durationKnow && !p.now.Add(rt.size.duration).After(f.tstar) {
 		return true
 	}
-	return !rt.prepare && p.covers(rt.r, f.tstar, rt, f.need)
+	return p.covers(rt.r, f.tstar, rt, f.need)
 }
 
 // fence picks the one machine where the waiting job would start soonest and
@@ -119,7 +119,7 @@ func (p *pass) fence(j *Job, routes map[*room]*route, reasons map[*room]Reason) 
 	whole := j.Needs.Exclusive == "host"
 	for _, r := range p.rooms {
 		rt, reason := routes[r], reasons[r]
-		if rt == nil || reason.Kind != WaitingForRoom || reason.Code == "project_limit" || reason.Code == "disk_floor" {
+		if rt == nil || !freedByStops(reason) && reason.Code != "ranked_ahead" {
 			continue
 		}
 		need := p.demand(j, rt)
@@ -151,7 +151,7 @@ func (p *pass) release(j *Job, routes map[*room]*route, reasons map[*room]Reason
 	var bestVictims []*holder
 	for _, r := range p.rooms {
 		rt, reason := routes[r], reasons[r]
-		if rt == nil || reason.Kind != WaitingForRoom || reason.Code == "project_limit" || reason.Code == "disk_floor" {
+		if rt == nil || !freedByStops(reason) {
 			continue
 		}
 		var lower []*holder
@@ -187,6 +187,60 @@ func (p *pass) release(j *Job, routes map[*room]*route, reasons map[*room]Reason
 	return best
 }
 
+// yield moves portable work off the only machine a waiting job can use
+// (MY-26): resumable attempts there save and continue on a machine where
+// they fit now, until the job would fit. Nothing moves unless that frees
+// enough room.
+func (p *pass) yield(j *Job, routes map[*room]*route, reasons map[*room]Reason, plan *Plan) *room {
+	var only *room
+	for _, r := range p.rooms {
+		if routes[r] == nil || reasons[r].Kind == NeedsOwner {
+			continue
+		}
+		if only != nil {
+			return nil
+		}
+		only = r
+	}
+	if only == nil || !freedByStops(reasons[only]) {
+		return nil
+	}
+	var movers []*holder
+	for _, h := range only.holders {
+		if h.pass || h.stopping || !h.job.Resumable || h.whole {
+			continue
+		}
+		for _, r := range p.rooms {
+			if r == only {
+				continue
+			}
+			if _, reason := p.fit(h.job, r); reason.Kind == "" {
+				movers = append(movers, h)
+				break
+			}
+		}
+	}
+	for k := 1; k <= len(movers); k++ {
+		if p.fitsWithout(j, only, movers[:k]) {
+			for _, h := range movers[:k] {
+				plan.Stops = append(plan.Stops, Stop{Job: h.job.ID, Attempt: h.attempt, Machine: only.m.ID, Cause: "move", For: j.ID, Save: true, Grace: stopGrace})
+			}
+			only.fences = append(only.fences, fence{job: j, strict: true, tstar: never})
+			return only
+		}
+	}
+	return nil
+}
+
+// freedByStops reports whether stopping attempts there could clear the wait.
+func freedByStops(r Reason) bool {
+	switch r.Code {
+	case "memory", "cores", "slots", "card", "whole_host":
+		return true
+	}
+	return false
+}
+
 func stops(hs []*holder) int {
 	n := 0
 	for _, h := range hs {
@@ -212,6 +266,12 @@ func (p *pass) fitsWithout(j *Job, r *room, gone []*holder) bool {
 		case slices.Contains(gone, h):
 		case h.pass:
 			trial.ram -= h.ram
+			for _, c := range trial.cards {
+				if e, ok := h.cards[c.ID]; ok {
+					c.slack -= e
+					c.holders++
+				}
+			}
 			trial.debit(h)
 		default:
 			trial.hold(h.job, h.job.live(), h.tier, p.now)

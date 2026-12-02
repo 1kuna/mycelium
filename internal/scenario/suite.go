@@ -67,7 +67,8 @@ func Run(t *testing.T, open Open) {
 // rewrite implements until its swap.
 func RunPlacement(t *testing.T, open Open) {
 	s := suite{open: open}
-	for _, m := range []method{{"Admission", s.admission}, {"Custody", s.custody}, {"Exclusive", s.exclusive}} {
+	for _, m := range []method{{"Admission", s.admission}, {"Custody", s.custody}, {"Exclusive", s.exclusive},
+		{"RunAnywhere", s.runAnywhere}, {"Memory", s.memory}, {"Production", s.production}, {"Placement", s.placement}, {"Waits", s.waits}} {
 		t.Run(m.name, m.run)
 	}
 }

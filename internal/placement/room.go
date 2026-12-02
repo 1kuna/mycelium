@@ -60,6 +60,7 @@ func newRoom(m *Machine) *room {
 	}
 	for _, p := range m.Preparing {
 		r.cores -= p.Cores
+		r.slots--
 		r.preparing[p.Environment] = true
 	}
 	return r

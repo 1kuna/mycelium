@@ -121,7 +121,7 @@ type Needs struct {
 	Exclusive  string // "", "device" or "host".
 	Scratch    float64
 	Isolation  []string
-	AvoidUntil map[string]time.Time // Machines to try last until then.
+	AvoidUntil map[string]time.Time // Machines it failed on, avoided until then.
 }
 
 type Target struct{ OS, Arch string }
