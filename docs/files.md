@@ -213,8 +213,10 @@ free a scarce host.
 ### Checkpoint ownership
 
 Use checkpoint paths for job progress. The file store keeps finished checkpoint
-files for 72 hours by default. Workers leave shared checkpoint mirror folders
-in place. Keep project data in its own storage. For project data under the
+files for 72 hours by default. When a failed job qualifies for same-ID resume
+after an infrastructure failure during preparation, the queue protects its
+checkpoint and job record until resume or cancellation. Workers leave shared
+checkpoint mirror folders in place. Keep project data in its own storage. For project data under the
 shared checkpoint root, have the storage owner provision `projects/PROJECT/`
 with a retention period.
 

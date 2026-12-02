@@ -274,6 +274,10 @@ func runtimeErrorFor(operation string, err error) error {
 	var rejection *rejectionError
 	var response *HTTPError
 	switch {
+	case operation == "checkpoint" && errors.Is(err, errCheckpointQueueUnavailable):
+		c.Class = checkpointQueueUnavailable
+	case operation == "checkpoint" && errors.As(err, &response) && response.Code == "file_store_capacity":
+		c.Class = "file_store_capacity"
 	case errors.Is(err, errWorkerControlUnreachable):
 		c.Class = "control_unreachable"
 	case errors.Is(err, errNativeNamespaceAnchor):
@@ -369,6 +373,8 @@ func safeRuntimeCause(c *RuntimeCause) *RuntimeCause {
 	operations["start_handoff"] = true
 	operations["input_staging"] = true
 	operations["checkpoint"] = true
+	classes[checkpointQueueUnavailable] = c.Operation == "checkpoint"
+	classes["file_store_capacity"] = c.Operation == "checkpoint"
 	classes["storage_interrupted"] = c.Operation == "checkpoint" && safeCheckpointStorage(c.CheckpointStorage) != nil
 	if !operations[c.Operation] || !classes[c.Class] {
 		if c.Operation != "launch" || (c.Class != launchRefused && c.Class != launchFailed && c.Class != environmentFailed) {

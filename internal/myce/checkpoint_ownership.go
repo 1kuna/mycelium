@@ -125,11 +125,11 @@ func validCheckpointExpiryPath(id, path string) bool {
 // checkpointExpirable reports the root-relative folder of a settled job.
 // Terminal alone is not enough: undelivered outputs, unreleased attempts and
 // parked storage custody keep the job mutable, and an unreleased attempt could
-// still write its folder. Terminal jobs never resume (reconcileAttemptReport
-// only recovers queued, running or stopping jobs), and retries, fan-out waves
-// and resubmissions use new job IDs and folders.
+// still write its folder. A failed preparation with a recoverable checkpoint
+// also keeps its folder for explicit resume.
 func checkpointExpirable(root string, j *Job) (string, bool) {
-	if j == nil || j.FileTransport && !j.Spec.localFirst() || j.CheckpointExpired != nil || j.Attempt == 0 || j.Checkpoint == "" || mutableJob(j) {
+	if j == nil || j.FileTransport && !j.Spec.localFirst() || j.CheckpointExpired != nil || j.Attempt == 0 || j.Checkpoint == "" ||
+		mutableJob(j) || recoverableFailedCheckpoint(j) {
 		return "", false
 	}
 	return checkpointRecordFolder(root, j)

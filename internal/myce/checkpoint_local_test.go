@@ -106,9 +106,11 @@ func TestLocalFirstLostCommitAckAndStaleAttempt(t *testing.T) {
 		handler.ServeHTTP(rw, r)
 	}))
 	defer server.Close()
-	w := Worker{Client: Client{URL: server.URL, Token: "test"}, Machine: machine(j.Machine, "fake")}
-	if _, err := w.publishFileCheckpoint(j, t.TempDir()); err == nil {
-		t.Fatal("lost ack not injected")
+	w := Worker{Client: Client{URL: server.URL, Token: "test", Pause: func(ctx context.Context, _ time.Duration) error {
+		return ctx.Err()
+	}}, Machine: machine(j.Machine, "fake")}
+	if generation, err := w.publishFileCheckpoint(j, t.TempDir()); err != nil || generation != save.Generation || !lost.Load() {
+		t.Fatal("publication did not recover a lost acknowledgement", generation, err)
 	}
 	if bestFileCheckpoint(job(t, q, j.ID)) == nil {
 		t.Fatal("commit not durable")

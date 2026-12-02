@@ -147,7 +147,7 @@ func (w Worker) prepareMigratedCheckpoint(ctx context.Context, old, local Job, s
 		// The queue and the legacy attempt directory remain untouched.
 		source := old
 		source.Checkpoint = filepath.Join(stage, "source")
-		captured, err = w.prepareFileCheckpoint(source, stateDir)
+		captured, err = w.prepareFileCheckpoint(ctx, source, stateDir)
 		if err != nil {
 			return err
 		}

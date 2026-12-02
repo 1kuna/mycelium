@@ -1379,6 +1379,9 @@ func (q *Queue) requeue(j *Job, why string, chargeInfrastructure bool) {
 			j.Copies[i].Recoverable = false
 		}
 		if chargeInfrastructure && j.InfrastructureRetries >= q.productionInfrastructureRetries {
+			if q.pauseExhaustedCheckpointRetry(j) {
+				return
+			}
 			j.State, j.Reason = "failed", "infrastructure_retries_exhausted"
 			j.StopAt = nil
 			now := q.clock.Now()
@@ -1417,6 +1420,9 @@ func (q *Queue) requeue(j *Job, why string, chargeInfrastructure bool) {
 	j.FinishedAt = nil
 	j.Reason = why
 	if chargeInfrastructure && j.Spec.Priority != "production" && j.Losses >= 3 {
+		if q.pauseExhaustedCheckpointRetry(j) {
+			return
+		}
 		j.State = "failed"
 		j.Reason = "failed after 3 infrastructure losses: " + why
 		return
@@ -2161,6 +2167,8 @@ func (q *Queue) complete(r Result, filesVerified bool, checkFailure NativeCheckF
 		q.requeue(j, "requeued: "+j.ExecutionCause.String(), false)
 	} else if !r.Success && !oomFailure && q.restartControlBeforeExecution(r) {
 		q.requeue(j, "requeued: queue restart interrupted authorization before execution: "+j.ExecutionCause.String(), false)
+	} else if !r.Success && !oomFailure && checkpointPreparationInfrastructure(j) {
+		q.endAttempt(j, causeInterrupted, "checkpoint preparation interrupted: "+j.ExecutionCause.String())
 	} else if !r.Success && r.Interrupted && !oomFailure && startupDeviceOOMDriver(j.ExecutionCause) != "" {
 		q.endAttempt(j, startupDeviceOOM, startupDeviceOOM)
 	} else if !r.Success && automaticExtensionCheck(j) != nil {
