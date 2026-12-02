@@ -229,3 +229,63 @@ func TestOffLimitsReleaseWaitIsBounded(t *testing.T) {
 		t.Fatal("absolute start_by did not expire", got.State, got.Reason)
 	}
 }
+
+// give_up_at and an explicit start_by bind a withdrawn offer whether or not its
+// window is paused, including after the route returns and the window rearms.
+func TestOffLimitsCutoffsBindOnEveryPath(t *testing.T) {
+	for _, scope := range []string{"host", "device"} {
+		t.Run(scope+"/route returns just before give_up_at", func(t *testing.T) {
+			q, c := fixture(t)
+			s := spec("production")
+			giveUp := c.Now().Add(5 * time.Minute)
+			s.GiveUpAt = &giveUp
+			m, offer := singleRouteOffer(t, q, s)
+			authorize(t, q, offer)
+			takeOffLimits(t, q, m, scope)
+			checkinFor(t, q, c, m, 4*time.Minute)
+			bringBack(t, q, m, scope)
+			if got := job(t, q, offer.ID); got.State != "stopping" {
+				t.Fatalf("expected pending release before give_up_at, got %s: %s", got.State, got.Reason)
+			}
+			checkinFor(t, q, c, m, time.Minute)
+			if got := job(t, q, offer.ID); got.State != "failed" || !strings.HasPrefix(got.Reason, "give-up time reached") {
+				t.Errorf("at give_up_at: state=%s start_by=%s reason=%q", got.State, got.Spec.StartBy, got.Reason)
+			}
+		})
+		t.Run(scope+"/give_up_at before explicit start_by", func(t *testing.T) {
+			q, c := fixture(t)
+			s := spec("production")
+			giveUp := c.Now().Add(time.Minute)
+			startBy := giveUp.Add(4 * time.Minute)
+			s.GiveUpAt, s.StartBy = &giveUp, &startBy
+			m, offer := singleRouteOffer(t, q, s)
+			authorize(t, q, offer)
+			takeOffLimits(t, q, m, scope)
+			checkinFor(t, q, c, m, time.Minute)
+			if got := job(t, q, offer.ID); got.State != "failed" || !strings.HasPrefix(got.Reason, "give-up time reached") {
+				t.Errorf("at give_up_at: state=%s start_by=%s reason=%q", got.State, got.Spec.StartBy, got.Reason)
+			}
+		})
+	}
+}
+
+// The one-hour pause bound runs from the stop request; a route that returns
+// after it cannot give the release a fresh window.
+func TestOffLimitsReturnAfterBoundDoesNotRearm(t *testing.T) {
+	for _, scope := range []string{"host", "device"} {
+		t.Run(scope, func(t *testing.T) {
+			q, c := fixture(t)
+			m, offer := singleRouteOffer(t, q, spec("production"))
+			authorize(t, q, offer)
+			takeOffLimits(t, q, m, scope)
+			checkinFor(t, q, c, m, 59*time.Minute)
+			c.Advance(59 * time.Second)
+			machineCheck(t, q, m)
+			c.Advance(2 * time.Second)
+			bringBack(t, q, m, scope)
+			if got := job(t, q, offer.ID); got.State != "failed" || !strings.Contains(got.Reason, "release pending") {
+				t.Errorf("after 1h with release still pending: state=%s start_by=%s reason=%q", got.State, got.Spec.StartBy, got.Reason)
+			}
+		})
+	}
+}

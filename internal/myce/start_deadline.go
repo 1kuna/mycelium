@@ -120,11 +120,21 @@ func (q *Queue) offLimitsReleaseWait(j *Job, now time.Time) bool {
 	if j.State != "stopping" || j.StartedAt != nil || j.Spec.Priority != "production" || j.Spec.StartBy == nil || absoluteStartBy(j) || cancelled(j) {
 		return false
 	}
+	return withinReleaseWaitBound(j, now) && q.offLimitsRoute(j)
+}
+
+// withinReleaseWaitBound reports whether now is less than
+// MaxProductionStartWindow after the current attempt's stop request.
+func withinReleaseWaitBound(j *Job, now time.Time) bool {
 	c := currentAttemptCopy(j)
-	if c == nil || c.StopRequestedAt == nil || !now.Before(c.StopRequestedAt.Add(MaxProductionStartWindow)) {
-		return false
-	}
-	return q.offLimitsRoute(j)
+	return c != nil && c.StopRequestedAt != nil && now.Before(c.StopRequestedAt.Add(MaxProductionStartWindow))
+}
+
+// withdrawnOfferGivenUp reports whether a withdrawn, never-started production
+// offer has reached give_up_at. Like a queued job, it has not started, so
+// give_up_at binds it whether or not its relative window is paused.
+func withdrawnOfferGivenUp(j *Job, now time.Time) bool {
+	return j.State == "stopping" && j.StartedAt == nil && j.Spec.Priority == "production" && !cancelled(j) && expired(j.Spec.GiveUpAt, now)
 }
 
 func (q *Queue) startWaitingReason(j *Job, scans ...*placementScan) string {
@@ -219,17 +229,18 @@ func (q *Queue) maintainStartDeadlines() {
 			waiting := q.offLimitsReleaseWait(j, now)
 			if j.StartCapacityWaiting != waiting {
 				q.touchJob(j.ID)
-				if j.StartCapacityWaiting && !q.offLimitsRoute(j) && j.Spec.StartBy != nil {
-					// The route came back before the release arrived. Give the
-					// release the relative budget again, as a queued wait gets.
+				if j.StartCapacityWaiting && !q.offLimitsRoute(j) && j.Spec.StartBy != nil && withinReleaseWaitBound(j, now) {
+					// The route came back before the release arrived and within
+					// the pause bound. Give the release the relative budget
+					// again, as a queued wait gets. Past the bound, the expired
+					// window stands and the job fails below.
 					deadline := now.Add(startCapacityBudget(j))
 					j.Spec.StartBy = &deadline
 				}
 				j.StartCapacityWaiting = waiting
 			}
 		}
-		// A paused withdrawn offer has not started, so give_up_at binds it.
-		giveUp := j.State == "stopping" && q.offLimitsReleaseWait(j, now) && expired(j.Spec.GiveUpAt, now)
+		giveUp := withdrawnOfferGivenUp(j, now)
 		pending := q.startupPending(j) || giveUp
 		executionExpired := false
 		if check := j.Spec.ExtensionCheck; check != nil && check.Timeout != "" && j.StartedAt != nil && !terminal(j.State) && !cancelled(j) {
