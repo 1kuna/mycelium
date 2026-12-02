@@ -20,7 +20,7 @@ func xpuMachine(free float64, forecast *float64, stale bool, use Usage) Machine 
 	key := AttemptKey{"a", 1}
 	return Machine{ID: "x", OS: "linux", Arch: "amd64", Cores: 8,
 		RAM:   Pool{Free: 60, Capacity: 64, Usage: map[AttemptKey]Usage{}},
-		Cards: []Card{{ID: "0", Backend: "xpu", Pool: Pool{Free: free, Capacity: 32, Forecast: forecast, Stale: stale, Usage: map[AttemptKey]Usage{key: use}}}}}
+		Cards: []Card{{ID: "0", Backend: "xpu", Pool: Pool{Free: free, Keep: 6, Capacity: 32, Forecast: forecast, Stale: stale, Usage: map[AttemptKey]Usage{key: use}}}}}
 }
 
 func running(id string, e, card float64, started time.Time, platform string, devices ...string) Job {

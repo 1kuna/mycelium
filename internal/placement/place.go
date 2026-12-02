@@ -1,8 +1,6 @@
 package placement
 
 import (
-	"fmt"
-	"os"
 	"cmp"
 	"math"
 	"slices"
@@ -210,14 +208,6 @@ func (p *pass) place(j *Job, plan *Plan) {
 		p.fence(j, routes, reasons)
 	}
 	plan.Waiting[j.ID] = why
-	if os.Getenv("PLACE_DEBUG") != "" {
-		for _, r := range p.rooms {
-			for _, f := range r.fences {
-				fmt.Fprintf(os.Stderr, "fence %s on %s tstar=%v need=%+v\n", f.job.ID[28:], r.m.ID, f.tstar, f.need)
-			}
-		}
-		fmt.Fprintf(os.Stderr, "wait %s: %+v\n", j.ID[28:], why)
-	}
 }
 
 func weight(k Wait) int {
@@ -389,7 +379,7 @@ func (p *pass) fit(j *Job, r *room) (*route, Reason) {
 // room checks what is free now and fills the sizes the route starts with.
 func (p *pass) room(j *Job, rt *route) Reason {
 	r, m, n := rt.r, rt.r.m, j.Needs
-	if h := r.whole(); h != nil {
+	if h := r.whole(); h != nil && !(rt.prepare && !h.whole) {
 		if h.alone && !h.whole {
 			return Reason{Kind: WaitingForRoom, Code: "solitary", Machine: m.ID, Detail: "a first run holds it alone until it is measured"}
 		}
