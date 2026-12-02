@@ -212,6 +212,12 @@ func convertAdapterProfile(root, path string) (string, string, map[string]any, [
 	}
 	var problems []error
 	var notes []string
+	// Fold advanced values as the old reader did, so every decision below
+	// sees the effective field; nestAdvancedKeys keeps that precedence.
+	nested := p.Spec.Advanced
+	if _, err := p.Spec.FoldAdvanced(); err != nil {
+		problems = append(problems, err)
+	}
 	// The entry key is the lowercased job name; an entry name: keeps the exact
 	// job name, so learned memory and status history carry over.
 	key := strings.ToLower(p.Name)
@@ -264,6 +270,13 @@ func convertAdapterProfile(root, path string) (string, string, map[string]any, [
 				relocate(inputs, name)
 			}
 		}
+		if shared, ok := entry["shared_inputs"].(map[string]any); ok {
+			for _, input := range shared {
+				if input, ok := input.(map[string]any); ok {
+					relocate(input, "local")
+				}
+			}
+		}
 	}
 	delete(entry, "project")
 	delete(entry, "check")
@@ -284,7 +297,7 @@ func convertAdapterProfile(root, path string) (string, string, map[string]any, [
 	} else if modes == 0 {
 		notes = append(notes, "no source -> git HEAD (adapter default)")
 	}
-	nestAdvancedKeys(entry)
+	nestAdvancedKeys(entry, nested)
 	if err := validateConvertedEntry(entry); err != nil {
 		problems = append(problems, err)
 	}
@@ -375,7 +388,7 @@ func convertAdapterExtension(root, folder string, targets []myce.ExecutionTarget
 			delete(entry, field)
 		}
 	}
-	nestAdvancedKeys(entry)
+	nestAdvancedKeys(entry, nil)
 	if err := validateConvertedEntry(entry); err != nil {
 		problems = append(problems, err)
 	}
@@ -383,16 +396,23 @@ func convertAdapterExtension(root, folder string, targets []myce.ExecutionTarget
 }
 
 // Converted entries write settings with good defaults under advanced (MY-54).
-func nestAdvancedKeys(entry map[string]any) {
+// As in myce.Spec.FoldAdvanced, a set advanced value wins over the top-level
+// one (a conflicting pair was already refused), and a zero one yields to it.
+func nestAdvancedKeys(entry map[string]any, nested *myce.Advanced) {
 	advanced, _ := entry["advanced"].(map[string]any)
-	for _, key := range myce.AdvancedKeys() {
-		if value, ok := entry[key]; ok {
-			if advanced == nil {
-				advanced = map[string]any{}
-			}
-			advanced[key] = value
-			delete(entry, key)
+	for i, key := range myce.AdvancedKeys() {
+		value, ok := entry[key]
+		if !ok {
+			continue
 		}
+		delete(entry, key)
+		if nested != nil && !reflect.ValueOf(*nested).Field(i).IsZero() {
+			continue
+		}
+		if advanced == nil {
+			advanced = map[string]any{}
+		}
+		advanced[key] = value
 	}
 	if advanced != nil {
 		entry["advanced"] = advanced

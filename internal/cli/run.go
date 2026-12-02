@@ -87,7 +87,7 @@ func (a CLI) run(ctx context.Context, args []string) (resultErr error) {
 		if !strings.ContainsAny(path, "/\\") && !strings.HasSuffix(path, ".yaml") && !strings.HasSuffix(path, ".yml") {
 			path = ".mycelium/profiles/" + path + ".yaml"
 		}
-		return failure(64, "profiles were removed: convert once with `myce adapter convert --profile "+path+" --out FILE --apply`, move its entries into .mycelium/adapter.yaml, then run `myce run --entry NAME` with the same arguments and flags")
+		return failure(64, "profiles were removed: convert once with `myce adapter convert --profile "+myce.ShellQuote(path)+" --out FILE --apply`, move its entries into .mycelium/adapter.yaml, then run `myce run --entry NAME` with the same arguments and flags (a generated profile can stay a file: `myce run --adapter FILE --entry NAME` from the same directory)")
 	}
 	if *adapter != "" || *entry != "" || f.NArg() == 0 {
 		entryArgs := runEntry{

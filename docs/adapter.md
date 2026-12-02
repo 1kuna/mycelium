@@ -300,7 +300,13 @@ Profiles (`.mycelium/profiles/NAME.yaml`, `myce run --profile`) are retired
 Each project still holding profiles makes this one change, from the project
 root:
 
-1. Convert every profile into one new file. The first command prints the
+1. First, with the old CLI and the original profile, rerun any submission
+   whose outcome you don't know (`submission unconfirmed` or
+   `input_import_failed`) with its original key until it returns a job.
+   Conversion changes the default key, and reusing an old key from the same
+   checkout refuses with `submission_key_conflict` (exit 65), because the
+   local receipt holds the profile's intent.
+2. Convert every profile into one new file. The first command prints the
    plan, the second writes it:
 
    ```sh
@@ -313,10 +319,10 @@ root:
    Every field carries over, targets included, so each job places as it
    did. Remove targets afterwards only where the job really runs anywhere
    ([MY-26](DECISIONS.md#my-26)).
-2. Move the converted entries under `entries:` in `.mycelium/adapter.yaml`,
+3. Move the converted entries under `entries:` in `.mycelium/adapter.yaml`,
    skipping any entry that file already has, then delete `converted.yaml` and
    `.mycelium/profiles/`.
-3. Replace each caller:
+4. Replace each caller:
 
    | Before | After |
    | --- | --- |
@@ -329,10 +335,18 @@ root:
    `--supersedes`, `--wait` and `--out` work the same.
 
 Job names and projects are unchanged, so learned memory and history carry
-over. A converted entry gets a new default key, and an explicit `--key` that a
-profile already used refuses with `submission_key_conflict`; use a new key.
-Recover any unconfirmed profile submission before you switch. Queued and
-running jobs are not affected.
+over. After the switch, use new keys: a converted entry gets a new default
+key, and an old explicit `--key` refuses as in step 1. Queued and running jobs
+are not affected.
+
+**Generated profiles.** A tool that writes a profile file per run (YAML or
+JSON, anywhere on disk) and submits it with `myce run --profile FILE` should
+write an adapter file instead. Use the same fields, with `project` at the
+top, the job under `entries: {KEY: ...}`, and `check` renamed to
+`checks: {result: [...]}`. Submit it with `myce run --adapter FILE --entry KEY`
+from the same working directory as before, since relative paths resolve
+from there. Until the tool changes, `myce adapter convert --profile FILE --out
+FILE.adapter.yaml --apply` converts one generated file the same way.
 
 `myce adapter convert --extension DIR` turns an extension folder into an
 entry the same way. Extension-only conversion needs `--project`. Conversion
