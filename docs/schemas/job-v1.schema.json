@@ -1346,6 +1346,10 @@
           "format": "date-time",
           "type": "string"
         },
+        "save_stop_sent_at": {
+          "format": "date-time",
+          "type": "string"
+        },
         "session": {
           "type": "string"
         },
