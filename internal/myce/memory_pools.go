@@ -876,7 +876,21 @@ func (q *Queue) poolCustodyWaitingReason(j *Job, m *Machine) string {
 		return ""
 	}
 	slices.Sort(holders)
-	return "memory pool custody held by " + strings.Join(slices.Compact(holders), ", ")
+	waiting := strings.Join(slices.Compact(holders), ", ")
+	// Name the side that needs the pool alone (#2652): this job, or a holder.
+	if q.poolCustodyCandidateAlone(j, m) {
+		return "memory pool custody: this job needs its memory pool alone until it has a comparable memory measurement; waiting for " + waiting + " to release it"
+	}
+	return "memory pool custody held alone by " + waiting
+}
+
+// poolCustodyCandidateAlone mirrors the candidate side of poolCustodyConflicts.
+func (q *Queue) poolCustodyCandidateAlone(j *Job, m *Machine) bool {
+	pools := memoryPools(j)
+	if pools.MeasuredRAM && measuredDarwinMemory(m) {
+		return pools.RAM.Alone || darwinFloorRAM(&pools)
+	}
+	return exclusiveRAM(pools) || pools.Card != nil && pools.Card.Alone
 }
 
 func (q *Queue) poolCustodyAllows(j *Job, m *Machine) bool {
