@@ -535,10 +535,11 @@ func prepareInstall(ctx context.Context, c ServiceConfig, executable, token stri
 		}
 	}
 	var reconciliation *slotReconciliation
+	slotConfig := installed
 	if existing {
-		installed.Queue = c.Queue // Address repair already verified the saved certificate pin.
-		installed.InstalledReleaseManifest = c.InstalledReleaseManifest
-		reconciliation, err = preflightInstallSlot(ctx, installed, command, files.imageProbe)
+		slotConfig.Queue = c.Queue // Address repair already verified the saved certificate pin.
+		slotConfig.InstalledReleaseManifest = c.InstalledReleaseManifest
+		reconciliation, err = preflightInstallSlot(ctx, slotConfig, command, files.imageProbe)
 		if err != nil {
 			return installPreparation{}, err
 		}
@@ -561,6 +562,11 @@ func prepareInstall(ctx context.Context, c ServiceConfig, executable, token stri
 	if err != nil {
 		return installPreparation{}, err
 	}
+	if original := tx.originals[c.Service]; existing && c.Role == "worker" && original.existed {
+		if err := validateWorkerUnitArgv(installed, original.data); err != nil {
+			return installPreparation{}, err
+		}
+	}
 	// Preview effective overrides before publication and check again after reload.
 	if c.Detection.OS == "linux" {
 		if err := validateInstallDropIns(ctx, c, command, tx.legacyDropIns...); err != nil {
@@ -575,7 +581,7 @@ func prepareInstall(ctx context.Context, c ServiceConfig, executable, token stri
 		}
 	}
 	return installPreparation{
-		config: c, slotConfig: installed, transaction: tx, roots: roots, existing: existing,
+		config: c, slotConfig: slotConfig, transaction: tx, roots: roots, existing: existing,
 		invitation: invitation, reconciliation: reconciliation, executable: data,
 	}, nil
 }
@@ -641,6 +647,9 @@ func installWithFiles(ctx context.Context, c ServiceConfig, executable, token st
 	receipt, err := json.Marshal(installStorageReceipt{Warning: warning})
 	if err != nil {
 		return err
+	}
+	if existing && c.Role == "worker" && (!tx.fileMatches(c.Config) || !tx.fileMatches(c.Service)) {
+		return errors.New("worker config or unit changed during install; retry after resolving the change")
 	}
 	if recovery {
 		// Recheck the original drain, local process and slot after storage work.

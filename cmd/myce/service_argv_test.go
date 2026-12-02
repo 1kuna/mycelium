@@ -143,6 +143,19 @@ func TestInstallDryRunLeavesMachineAlone(t *testing.T) {
 	if out := plan(); !strings.Contains(out, "EnvironmentFile="+credential) {
 		t.Fatalf("install plan did not use the fleet credential file:\n%s", out)
 	}
+	const queueURL = "https://fixture-user:fixture-password@queue.invalid/base?access_token=fixture-query#fixture-fragment"
+	const displayURL = "https://queue.invalid/base"
+	hasPrivateURL := func(out string) bool {
+		return strings.Contains(out, "fixture-user") || strings.Contains(out, "fixture-password") ||
+			strings.Contains(out, "fixture-query") || strings.Contains(out, "fixture-fragment")
+	}
+	checkPreview := func(out string) {
+		t.Helper()
+		if strings.Count(out, displayURL) != 3 || hasPrivateURL(out) {
+			t.Fatal("install preview must redact credentials in the queue summary, command and unit")
+		}
+	}
+	checkPreview(plan("--queue", queueURL))
 	// A fresh shared-queue member takes the cutover's file store and checkpoint
 	// root, which the member refuses to start without (MY-40 runbook).
 	store, checkpoints := filepath.Join(nas, "files"), filepath.Join(nas, "cutover-checkpoints")
@@ -156,4 +169,34 @@ func TestInstallDryRunLeavesMachineAlone(t *testing.T) {
 	if entries, err := os.ReadDir(home); err != nil || len(entries) != 1 {
 		t.Fatal("dry run changed the installation root", err)
 	}
+
+	saved, err := myce.PlanInstall("queue", home, "", nas, queueURL, "fixture", myce.Detection{OS: probe.OS, Arch: probe.Arch})
+	if err != nil {
+		t.Fatal(err)
+	}
+	saved.EnvironmentFile = credential
+	if err := os.MkdirAll(filepath.Dir(saved.Config), 0700); err != nil {
+		t.Fatal(err)
+	}
+	data, err := json.Marshal(saved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(saved.Config, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	checkPreview(plan())
+	t.Setenv("MYCE_PROJECT_TOKEN_FILE", "")
+	t.Setenv("MYCE_DEV_SESSION_ROOT", "")
+	t.Setenv("MYCE_QUEUE", "")
+	t.Setenv("MYCE_TOKEN", "synthetic-fleet-fixture")
+	out, stderr, err := captureUsageOutput(t, []string{"status", "--json", "--config", saved.Config})
+	if err == nil || !strings.Contains(err.Error(), "without credentials") || hasPrivateURL(out+stderr) {
+		t.Fatal("status must reject the saved credential-bearing URL without displaying it")
+	}
+	local, err := json.Marshal((myce.ClientAuthority{}).StatusLocal(queueURL))
+	if err != nil || !strings.Contains(string(local), displayURL) || hasPrivateURL(string(local)) {
+		t.Fatal("local status JSON must redact queue URL credentials")
+	}
+
 }

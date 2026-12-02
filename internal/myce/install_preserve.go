@@ -111,25 +111,33 @@ func (e *InstallExecStartOverrideError) Error() string {
 }
 func (e *InstallExecStartOverrideError) Unwrap() error { return ErrQueueExecStartOverride }
 
-func compareQueueExecStart(c ServiceConfig, start string) error {
-	refuse := func(flags ...string) error { return &InstallExecStartOverrideError{Flags: flags} }
+func systemdExecStartWords(start string) []string {
 	// Only ':' has the generated unit's ordinary execution semantics. Other
 	// executable prefixes change identity, argv or error handling.
 	literal := strings.HasPrefix(start, ":")
 	start = strings.TrimPrefix(start, ":")
 	words, err := installEnvironmentWords(start)
 	if err != nil || len(words) < 2 {
-		return refuse("ExecStart")
+		return nil
 	}
 	for i, word := range words {
 		if !literal && strings.Contains(word, "$") {
-			return refuse("ExecStart") // Environment expansion cannot prove equivalence.
+			return nil // Environment expansion cannot prove equivalence.
 		}
 		withoutEscapes := strings.ReplaceAll(word, "%%", "")
 		if strings.Contains(withoutEscapes, "%") {
-			return refuse("ExecStart") // Unknown systemd specifier.
+			return nil // Unknown systemd specifier.
 		}
 		words[i] = strings.ReplaceAll(word, "%%", "%")
+	}
+	return words
+}
+
+func compareQueueExecStart(c ServiceConfig, start string) error {
+	refuse := func(flags ...string) error { return &InstallExecStartOverrideError{Flags: flags} }
+	words := systemdExecStartWords(start)
+	if len(words) < 2 {
+		return refuse("ExecStart")
 	}
 	if words[0] != c.Binary {
 		return refuse("executable")

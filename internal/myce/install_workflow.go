@@ -187,8 +187,10 @@ func RunSetup(signals context.Context, options SetupOptions, probe MachineProbe,
 	}
 	c.InstalledReleaseManifest = options.InstalledReleaseManifest
 	d := c.Detection
+	display := c
+	display.Queue = queueDisplayURL(c.Queue)
 	fmt.Fprintf(out, "%s %s/%s: platform=%s memory=%s\nQueue: %s\nNAS: %s\nConfig: %s\nBoot service: %s\nCommand: myce %s\n",
-		role, d.OS, d.Arch, d.Platform, d.MemoryMode, c.Queue, c.NAS, c.Config, c.Service, strings.Join(c.Args(), " "))
+		role, d.OS, d.Arch, d.Platform, d.MemoryMode, display.Queue, c.NAS, c.Config, c.Service, strings.Join(display.Args(), " "))
 	if d.OS == "linux" && role == "queue" && probe.Command != nil {
 		if b, err := probe.Command(ctx, "loginctl", "show-user", fmt.Sprint(os.Getuid()), "--property=Linger", "--value"); err == nil && strings.TrimSpace(string(b)) == "no" {
 			fmt.Fprintf(out, "Starts at login; for boot without login, an administrator must run loginctl enable-linger %d.\n", os.Getuid())
@@ -209,7 +211,7 @@ func RunSetup(signals context.Context, options SetupOptions, probe MachineProbe,
 	}
 	if options.DryRun {
 		fmt.Fprintln(out, "Dry run: read-only checks passed. Install creates directories, probes storage, sets up the service session and GPU access, then publishes and starts the service.")
-		fmt.Fprint(out, c.ServiceText())
+		fmt.Fprint(out, display.ServiceText())
 		return nil
 	}
 	if err = install(ctx, c, executable, token, probe.Command); err != nil {

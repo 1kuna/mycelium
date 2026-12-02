@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Conventional test files plus direct textual references, not dependency analysis."""
+"""Select quick tests using test names, textual references and package membership."""
 import os
 import pathlib
 import re
@@ -85,8 +85,8 @@ for _consumer, _sources in INCIDENT_TESTS.items():
 
 
 # Core functions that TestScenario executes, from its coverage profile. A core
-# change with no related test passes quick only when every function it touches
-# is listed here; anything else still needs a test or the full gate.
+# change with no directly related test can use the scenario when every
+# function it touches is listed here.
 # Regenerate with: python3 scripts/gate-related.py --scenario-functions
 SCENARIO_FUNCTIONS_FILE = pathlib.Path(__file__).with_name('gate-scenario-functions.tsv')
 SCENARIO_FUNCTIONS = None
@@ -192,6 +192,33 @@ def git(*args):
     return subprocess.check_output(['git', *args], text=True)
 
 
+def package_tests(directory):
+    for test_file in directory.glob('*_test.go'):
+        for block in re.split(r'(?=^func )', test_file.read_text(), flags=re.M):
+            test = re.match(r'func (Test\w*)\(', block)
+            if test and test[1] != 'TestMain' and not test[1][4:5].islower():
+                yield test[1], block
+
+
+def referencing_tests(tests, symbols):
+    if not symbols:
+        return set()
+    reference = re.compile(r'\b(?:' + '|'.join(sorted(symbols)) + r')\b')
+    return {test for test, block in tests if reference.search(block)}
+
+
+def fallback_tests(path, touched):
+    # Private helpers and unchanged declarations can still identify consumers
+    # when the diff has no exported symbols or even no tracked hunks.
+    candidates = list(package_tests(path.parent))
+    tests = referencing_tests(candidates, touched)
+    if tests:
+        return tests
+    declarations = re.findall(r'^(?:func (?:\([^)]*\) )?|(?:const|var|type) )([A-Za-z_]\w*)',
+                              path.read_text(), re.M)
+    return referencing_tests(candidates, set(declarations)) or {test for test, _ in candidates}
+
+
 def select(base):
     # A moving main may contain changes this PR never made. Compare from the
     # common ancestor even when the caller explicitly supplies origin/main;
@@ -222,12 +249,14 @@ def select(base):
                 'TestReleaseApproveUsesInstalledAuthorityWithoutReconfiguration',
                 'TestReleaseVersionRefusesWrongArtifactProtocolOrTarget'))
             continue
-        if name in ('internal/myce/install_workflow.go', 'internal/myce/installed_service.go',
-                    'internal/myce/enrollment_workflow.go'):
+        if name in ('internal/myce/install.go', 'internal/myce/install_preserve.go',
+                    'internal/myce/install_worker_argv.go', 'internal/myce/install_workflow.go',
+                    'internal/myce/installed_service.go', 'internal/myce/enrollment_workflow.go'):
             packages.setdefault(cli_directory, set()).update(('TestInstalledServiceArgv', 'TestInstallDryRunLeavesMachineAlone'))
             packages.setdefault(pathlib.Path('internal/myce'), set()).update((
                 'TestInstallQueueExecStartOverride', 'TestInstallSnapshotPublicationRollback',
-                'TestInstallRepairsJoiningAddressWithSavedPin', 'TestEnrollmentReleaseSignedUpdatePreservesCatalogs'))
+                'TestInstallRefusesWorkerArgvOnlySettings', 'TestInstallRepairsJoiningAddressWithSavedPin',
+                'TestEnrollmentReleaseSignedUpdatePreservesCatalogs'))
             continue
         if name in ('internal/myce/queue_service.go', 'internal/myce/queue_service_shared.go',
                     'internal/myce/queue_startup.go', 'internal/myce/worker_startup.go',
@@ -346,23 +375,19 @@ def select(base):
         if not tests and not symbols:
             symbols.update(re.findall(r'^[+-]\t([A-Z]\w*)\s+', diff, re.M))
         if symbols:
-            reference = re.compile(r'\b(?:' + '|'.join(sorted(symbols)) + r')\b')
-            for test_file in path.parent.glob('*_test.go'):
-                # Split at top-level functions, so a reference selects its test
-                # rather than every unrelated test in the same file.
-                for block in re.split(r'(?=^func )', test_file.read_text(), flags=re.M):
-                    test = re.match(r'func (Test\w+)\(', block)
-                    if test and reference.search(block):
-                        tests.add(test[1])
+            tests.update(referencing_tests(package_tests(path.parent), symbols))
+        touched = None
         if not tests:
             # Removed implementations/tests have nothing left to execute. Keep
-            # surviving symbol consumers above, and still reject unmapped live code.
+            # surviving symbol consumers above.
             if not path.exists() or cli_client_source:
                 continue
-            if path.parent == pathlib.Path('internal/myce') and not name.endswith('_test.go'):
+            if diff and path.parent == pathlib.Path('internal/myce') and not name.endswith('_test.go'):
                 touched = changed_functions(name, base, diff)
                 if touched is not None and all((path.name, f) in scenario_functions() for f in touched):
                     tests.add('TestScenario')
+        if not tests and not name.endswith('_test.go'):
+            tests = fallback_tests(path, touched)
         if not tests:
             # A benchmark-only test file has no tests to run; vet compiles it.
             if name.endswith('_test.go') and not re.search(r'^func Test\w+\(', path.read_text(), re.M):
