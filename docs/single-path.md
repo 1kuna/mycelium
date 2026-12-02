@@ -113,6 +113,7 @@ queue-side file-store quota, reserve and pressure, which `queue.go` calls,
 and per-cache admission limits with their install flags.
 
 **5. Four proposed removals.** Each is a spec promise, so each needs a yes.
+*Done:* approved under MY-69 and removed in #2645.
 
 | Feature | Use | Removes |
 | --- | --- | ---: |
