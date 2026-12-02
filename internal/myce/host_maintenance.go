@@ -29,21 +29,22 @@ type HostMaintenance struct {
 }
 
 type HostMaintenanceRequest struct {
-	SharedHost     *SharedHostProfile `json:"shared_host,omitempty"`
-	LastResort     *bool              `json:"last_resort,omitempty"`
-	DrainOwner     string             `json:"drain_owner,omitempty"`
-	Reason         string             `json:"reason,omitempty"`
-	ExpectedReturn *time.Time         `json:"expected_return,omitempty"`
-	IfDrainOwner   string             `json:"if_drain_owner,omitempty"`
-	IfMode         string             `json:"if_mode,omitempty"`
-	IfUpdatedAt    *time.Time         `json:"if_updated_at,omitempty"`
-	CPUBudgetCores *int               `json:"cpu_budget_cores,omitempty"`
-	Action         string             `json:"action"`
+	SharedHost           *SharedHostProfile `json:"shared_host,omitempty"`
+	LastResort           *bool              `json:"last_resort,omitempty"`
+	DrainOwner           string             `json:"drain_owner,omitempty"`
+	Reason               string             `json:"reason,omitempty"`
+	ExpectedReturn       *time.Time         `json:"expected_return,omitempty"`
+	IfDrainOwner         string             `json:"if_drain_owner,omitempty"`
+	IfMode               string             `json:"if_mode,omitempty"`
+	IfUpdatedAt          *time.Time         `json:"if_updated_at,omitempty"`
+	CPUBudgetCores       *int               `json:"cpu_budget_cores,omitempty"`
+	Action               string             `json:"action"`
+	MemoryBudgetGB       *float64           `json:"memory_budget_gb,omitempty"`
+	MemoryBudgetMeasured *bool              `json:"memory_budget_measured,omitempty"`
+	Role                 *string            `json:"role,omitempty"`
+
 	// Stop is the previous release's disable --stop, refused for one release.
-	Stop                 bool     `json:"stop,omitempty"`
-	MemoryBudgetGB       *float64 `json:"memory_budget_gb,omitempty"`
-	MemoryBudgetMeasured *bool    `json:"memory_budget_measured,omitempty"`
-	Role                 *string  `json:"role,omitempty"`
+	Stop bool `json:"stop,omitempty"`
 }
 
 type MaintenanceWorker struct {
