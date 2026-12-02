@@ -14,6 +14,7 @@ advanced.go	AdvancedStatus
 advanced.go	FoldAdvanced
 advanced.go	backendAllows
 advanced.go	cpuFallback
+advanced.go	exclusive
 advanced.go	platformFits
 advanced.go	restoreCPUFallback
 advanced.go	validateCPUFallback
@@ -1335,7 +1336,6 @@ request_projection.go	rewind
 requirement_reasons.go	requirementConstraint
 requirement_reasons.go	requirementReasonStatus
 reservation.go	maintainReservations
-reservation.go	registerReservations
 reservation.go	reservationAllows
 reservation.go	reservations
 reservation.go	resultIdentity
