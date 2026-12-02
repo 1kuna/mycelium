@@ -112,14 +112,6 @@ func TestRankReclaimMovesToAnotherHost(t *testing.T) {
 		t.Fatal("moved job did not continue on the other host", resumed)
 	}
 }
-func attemptDirective(r Reply, j *Job) *AttemptDirective {
-	for i := range r.Attempts {
-		if a := &r.Attempts[i]; a.ID == j.ID && a.Attempt == j.Attempt {
-			return a
-		}
-	}
-	return nil
-}
 
 // Replay of the measured 2026-12-02 situation on a unified CUDA host: two
 // lower-weight jobs with measured 26 GiB peaks share the pool, and a
@@ -189,5 +181,59 @@ func TestRankReclaimUnifiedPoolReplay(t *testing.T) {
 	r5Start(t, q, r5Check(t, q, m, r5RAM(116, 116), kept), high.ID)
 	if got := job(t, q, kept.ID); got.State != "running" {
 		t.Fatalf("the job that still fits beside the demand was stopped: %s", got.State)
+	}
+}
+
+// Starvation guard: an attempt that follows a rank-reclaim move is not moved
+// by rank reclaim again until it has run as long as the attempt it lost (and
+// at least rankReclaimMinRun), however long a higher-weight job waits.
+func TestRankReclaimStarvationGuard(t *testing.T) {
+	for _, mode := range []string{"long-segment", "short-segment"} {
+		t.Run(mode, func(t *testing.T) {
+			q, clock := fixture(t)
+			weighProjects(q, map[string]float64{"high": 4, "low": 1})
+			m := machine("one", "fake")
+			submit(t, q, projectSpec("low", true))
+			low := check(t, q, m, nil).Job
+			if err := q.Started(result(low, false)); err != nil {
+				t.Fatal(err)
+			}
+			segment := 2 * time.Hour
+			if mode == "short-segment" {
+				segment = 10 * time.Minute
+			}
+			clock.Advance(segment - ProductionStartTimeout)
+			first := submit(t, q, projectSpec("high", true))
+			clock.Advance(ProductionStartTimeout)
+			if d := attemptDirective(machineCheck(t, q, m, low), low); d == nil || !d.Stop {
+				t.Fatalf("first reclaim did not move the holder: %+v", d)
+			}
+			finishInterrupted(t, q, low)
+			high := check(t, q, m, nil).Job
+			if high == nil || high.ID != first.ID {
+				t.Fatal("first waiter did not start", high)
+			}
+			if err := q.Started(result(high, false)); err != nil {
+				t.Fatal(err)
+			}
+			finish(t, q, high, true)
+			resumed := check(t, q, m, nil).Job
+			if resumed == nil || resumed.ID != low.ID {
+				t.Fatal("moved job did not resume", resumed)
+			}
+			if err := q.Started(result(resumed, false)); err != nil {
+				t.Fatal(err)
+			}
+			submit(t, q, projectSpec("high", true))
+			protected := max(rankReclaimMinRun, segment)
+			clock.Advance(protected - time.Second)
+			if d := attemptDirective(machineCheck(t, q, m, resumed), resumed); d != nil && d.Stop {
+				t.Fatalf("moved job interrupted again after %s of a %s guard", protected-time.Second, protected)
+			}
+			clock.Advance(time.Second)
+			if d := attemptDirective(machineCheck(t, q, m, resumed), resumed); d == nil || !d.Stop {
+				t.Fatalf("guard did not lapse after %s: %+v", protected, d)
+			}
+		})
 	}
 }

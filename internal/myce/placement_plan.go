@@ -28,6 +28,16 @@ type placementPlan struct {
 // movable reports a victim this plan may stop beyond ordinary tier preemption.
 func (p *placementPlan) movable(j *Job) bool { return p.yields[j.ID] != nil || p.reclaim[j.ID] }
 
+// canStop reports whether this plan may release v for demand. A rank reclaim
+// plan stops only its own same-tier resumable victims: it never widens the
+// ordinary lower-tier victim set.
+func (q *Queue) planCanStop(p *placementPlan, v *Job, demand Spec) bool {
+	if p.reclaim != nil {
+		return p.reclaim[v.ID]
+	}
+	return q.batchPreemptible(v, demand) || p.movable(v)
+}
+
 func (p *placementPlan) addJob(j *Job) {
 	for _, old := range p.jobs {
 		if old == j {
@@ -203,7 +213,7 @@ func (q *Queue) roomPlanWith(j *Job, m *Machine, yields map[string]*ScarceHostYi
 		}
 		p.preparationCores = max(1, l.CPUCores)
 		if l.PriorityStop == nil {
-			if l.Spec == nil || q.comparePriority(*l.Spec, j.Spec) <= 0 {
+			if p.reclaim != nil || l.Spec == nil || q.comparePriority(*l.Spec, j.Spec) <= 0 {
 				return nil
 			}
 			if owner := q.s.Jobs[l.Demand]; owner != nil && q.preemptionProtected(owner.PreemptionCount, l.StartedAt) {
@@ -241,7 +251,7 @@ func (q *Queue) roomPlanWith(j *Job, m *Machine, yields map[string]*ScarceHostYi
 	for _, r := range p.jobs {
 		releasedJobs[r] = true
 	}
-	hostJobs, ok := q.hostReleasesWithVictims(&projected, need, host, cpuAdmissionSpec(j, m), releasedJobs, p.preparationCores > 0, pooledReclaim, func(v *Job) bool { return q.batchPreemptible(v, j.Spec) || p.movable(v) })
+	hostJobs, ok := q.hostReleasesWithVictims(&projected, need, host, cpuAdmissionSpec(j, m), releasedJobs, p.preparationCores > 0, pooledReclaim, func(v *Job) bool { return q.planCanStop(p, v, j.Spec) })
 	if !ok {
 		return nil
 	}
@@ -333,7 +343,7 @@ func (q *Queue) cardRoom(j *Job, m *Machine, need float64, shared bool, p *place
 		}
 		isolateTier := isolatesDeviceTiers(m) && !j.Spec.Needs.cpuOnly() && !r.Spec.Needs.cpuOnly() && q.comparePriority(r.Spec, j.Spec) != 0
 		mustRelease := isolateTier || sharingRestriction.conflicts(r, m)
-		if !q.batchPreemptible(r, j.Spec) && !p.movable(r) {
+		if !q.planCanStop(p, r, j.Spec) {
 			if !shared || mustRelease {
 				return false
 			}
