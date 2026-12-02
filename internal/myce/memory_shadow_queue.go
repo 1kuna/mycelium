@@ -41,6 +41,7 @@ type shadowObservation struct {
 	at                    time.Time
 	report                *MemoryShadowReport
 	candidates            map[Execution]shadowCandidate
+	newestFirst           bool
 }
 
 func (q *Queue) shadowObservation(m *Machine, at time.Time) shadowObservation {
@@ -75,7 +76,11 @@ func (o shadowObservation) victim(pool MemoryShadowPool) (MemoryShadowAttempt, s
 			continue
 		}
 		over := max(0, *a.FootprintGB-a.ExpectedGB)
-		if victim.ID == "" || candidate.before(rank, over, overshoot) {
+		preferred := candidate.before(rank, over, overshoot)
+		if o.newestFirst && !candidate.started.Equal(rank.started) {
+			preferred = candidate.started.After(rank.started)
+		}
+		if victim.ID == "" || preferred {
 			victim, rank, overshoot = a, candidate, over
 		}
 	}

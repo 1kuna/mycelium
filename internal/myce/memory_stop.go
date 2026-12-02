@@ -64,7 +64,10 @@ func (q *Queue) stopShortMemoryPool(m *Machine, received time.Time, period time.
 				return
 			}
 		}
-		o := shadowObservation{candidates: make(map[Execution]shadowCandidate, len(pool.Attempts))}
+		o := shadowObservation{
+			candidates:  make(map[Execution]shadowCandidate, len(pool.Attempts)),
+			newestFirst: pool.Name == "ram" && hostHasUnifiedCUDA(m),
+		}
 		production := 0
 		for _, a := range pool.Attempts {
 			j := q.s.Jobs[a.ID]
@@ -80,6 +83,13 @@ func (q *Queue) stopShortMemoryPool(m *Machine, received time.Time, period time.
 			}
 			if !cancelled(j) && !plannedStop(j) {
 				o.candidates[Execution{ID: j.ID, Attempt: j.Attempt}] = shadowCandidate{q.priorityMatch(j.Spec).Index, j.Spec.Resumable, *j.StartedAt}
+			}
+		}
+		if o.newestFirst && production < 2 {
+			for key := range o.candidates {
+				if jobClass(q.s.Jobs[key.ID].Spec) == "production" {
+					delete(o.candidates, key)
+				}
 			}
 		}
 		a, _, ok := o.victim(pool)

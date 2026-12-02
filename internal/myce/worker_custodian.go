@@ -165,6 +165,7 @@ type attemptCustodian struct {
 	mu           sync.Mutex
 	last         custodianSnapshot
 	observed     bool
+	snapshotFile os.FileInfo // Only the adoption reader updates this.
 	control      custodianControl
 	controlSaved bool
 	teardown     []time.Time
@@ -386,9 +387,21 @@ func (w Worker) adoptCustodian(s *workerStore) (*process, error) {
 }
 
 func (g *attemptCustodian) read(j Job) error {
-	var v custodianSnapshot
-	if err := readCustodianJSON(g.dir, custodianName(g.id, "snapshot"), &v); err != nil {
+	name := custodianName(g.id, "snapshot")
+	file, err := os.Stat(filepath.Join(g.dir, name))
+	if err != nil {
 		return err
+	}
+	previous := g.snapshot()
+	v := previous
+	// Control and launch gates run more often than snapshot publication.
+	// Snapshot writes always replace the file atomically, so an unchanged
+	// inode needs the PID fence below but no second decode of job history.
+	if g.snapshotFile == nil || !os.SameFile(g.snapshotFile, file) || !g.snapshotFile.ModTime().Equal(file.ModTime()) {
+		v = custodianSnapshot{}
+		if err := readCustodianJSON(g.dir, name, &v); err != nil {
+			return err
+		}
 	}
 	if v.Finished {
 		return g.acceptFinished(v, j)
@@ -401,18 +414,18 @@ func (g *attemptCustodian) read(j Job) error {
 		// Completion is committed before exit. The read may have raced
 		// that atomic rename; require the exact finished result on reread.
 		var final custodianSnapshot
-		if readCustodianJSON(g.dir, custodianName(g.id, "snapshot"), &final) == nil && final.Finished {
+		if readCustodianJSON(g.dir, name, &final) == nil && final.Finished {
 			return g.acceptFinished(final, j)
 		}
 		return errors.New("detached custodian process birth unconfirmed")
 	}
-	previous := g.snapshot()
 	if previous.PID != v.PID || previous.Birth != v.Birth || previous.Cgroup != v.Cgroup {
 		if err := verifyCustodianIsolation(g.id, v.PID, v.Cgroup); err != nil {
 			return err
 		}
 	}
 	g.observe(v)
+	g.snapshotFile = file
 	return nil
 }
 
@@ -698,6 +711,7 @@ func (w Worker) runCustodian(stop context.Context, probeDescendants func() (func
 		}
 	}
 	s := &workerStore{dir: spool, stateName: custodianName(id, "state"), state: req.State, liveEvidence: unstartedExecution(req.State.Job.Attempt), liveEvidenceKey: jobKey(*req.State.Job)}
+	s.nasPrepare.timeout = checkpointPreparationBudget
 	timing := s.launchRecorder(w.Clock)
 	// The detached process starts with a serialized same-host timestamp.
 	// Reattach the local monotonic clock at the first available observation.
@@ -877,14 +891,13 @@ func (w Worker) runCustodian(stop context.Context, probeDescendants func() (func
 	for p == nil && s.state.Result == nil {
 		stopHeartbeat := w.keepCustodianPreparationLive(dir, id)
 		p, err = w.startAssignedAttempt(prepareCtx, s, *req.State.Job)
-		stopHeartbeat()
-		if err != nil && !retryableAttemptStart(err) {
-			r := startFailureOutcome(Result{Machine: w.Machine.ID, Session: req.State.Session, Execution: Execution{ID: req.State.Job.ID, Attempt: req.State.Job.Attempt}, Error: err.Error(), ExtensionUnavailable: errors.Is(err, errExtensionUnavailable), ReleasePending: errors.Is(err, errWorkerReleasePending)}, err)
+		if r := custodianStartFailure(s, *req.State.Job, err, cancelPreparation); r != nil {
 			if cause := safeRuntimeCause(r.ExecutionCause); cause != nil {
 				log.Printf("event=attempt_start_failed job=%s attempt=%d cause=%s", r.ID, r.Attempt, cause.String())
 			}
-			s.state.Result = &r
+			s.state.Result = r
 		}
+		stopHeartbeat()
 		if p == nil && s.state.Result == nil {
 			if e := publish(nil, false); e != nil {
 				return e
@@ -897,16 +910,16 @@ func (w Worker) runCustodian(stop context.Context, probeDescendants func() (func
 	mu.Unlock()
 	if p != nil {
 		for {
-			if err := publish(p, false); err != nil {
-				// Do not discard the sole process waiter when a metadata write
-				// fails. Continue guarding and retry on the existing cadence.
-				<-tick.C
-				continue
-			}
+			_ = publish(p, false)
 			select {
 			case f := <-p.done:
+				if !attemptRecordFor(req.State.Job, w.Machine.ID).ownsResult(&f.result) {
+					return errors.New("mismatched detached command result; custody retained")
+				}
 				if f.err != nil {
-					return f.err
+					// Publish the exact exit in the finished snapshot even
+					// when the separate runner receipt could not be saved.
+					log.Printf("event=attempt_result_receipt_failed job=%s attempt=%d", f.result.ID, f.result.Attempt)
 				}
 				s.state.Result = &f.result
 				return finish(p)
@@ -915,6 +928,18 @@ func (w Worker) runCustodian(stop context.Context, probeDescendants func() (func
 		}
 	}
 	return finish(nil)
+}
+
+func custodianStartFailure(s *workerStore, j Job, err error, cancelPreparation context.CancelFunc) *Result {
+	if err == nil || retryableAttemptStart(err) && !s.checkpointUnavailable {
+		return nil
+	}
+	// Keep the preparation heartbeat active until its writers relinquish custody.
+	cancelPreparation()
+	s.extensionFiles.waitPending()
+	s.nasPrepare.waitPending()
+	r := startFailureOutcome(Result{Machine: j.Machine, Session: j.Session, Execution: Execution{ID: j.ID, Attempt: j.Attempt}, Error: err.Error(), ExtensionUnavailable: errors.Is(err, errExtensionUnavailable), ReleasePending: errors.Is(err, errWorkerReleasePending)}, err)
+	return &r
 }
 
 // Only the publishing worker retires control records, after exact release and
