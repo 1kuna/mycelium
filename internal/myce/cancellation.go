@@ -29,14 +29,8 @@ type CancelSubmissionRequest struct {
 
 func cancelled(j *Job) bool { return j.CancelledAt != nil || j.State == "cancelled" }
 
-const explicitNativeCheckCancel = "native check cancelled by request"
-
 func (q *Queue) cancelRequestedJob(j *Job) {
-	explicitNativeCheck := automaticExtensionCheck(j) != nil && !terminal(j.State)
 	q.cancelJob(j)
-	if explicitNativeCheck {
-		j.Reason = explicitNativeCheckCancel
-	}
 }
 
 // Cancel preserves the queue's original Go interface for existing callers.
@@ -65,7 +59,6 @@ func (q *Queue) CancelJob(id string, requestContexts ...context.Context) (Cancel
 		}
 		if j := q.retainedJob(id); j != nil {
 			q.cancelRequestedJob(j)
-			q.maintainExtensionQualifications()
 			out = q.cancellation(j, q.s.Jobs[id] == nil)
 			return nil
 		}
@@ -118,7 +111,6 @@ func (q *Queue) CancelSubmission(project, key string, requestContexts ...context
 			return errors.New("submission binding has no retained job")
 		}
 		q.cancelRequestedJob(j)
-		q.maintainExtensionQualifications()
 		out = q.cancellation(j, removed)
 		return nil
 	})
@@ -159,9 +151,7 @@ func (q *Queue) finishCancellation(j *Job) {
 	}
 	outcome := attemptOutcome(j, Result{Interrupted: true})
 	j.State, j.StopAt = "cancelled", nil
-	if j.Reason != explicitNativeCheckCancel {
-		j.Reason = "cancel requested"
-	}
+	j.Reason = "cancel requested"
 	if j.FinishedAt == nil {
 		now := q.clock.Now()
 		j.FinishedAt = &now

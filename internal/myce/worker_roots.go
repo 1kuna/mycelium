@@ -209,7 +209,7 @@ func storageRootBlock(j *Job, m *Machine) UnavailableRoot {
 				return recipe.BinaryRelative != "" && !slices.Contains(m.Environments, recipe.Key)
 			}
 			missing := missingRelativeSource(j.EnvironmentRecipes[m.GPU]) ||
-				slices.ContainsFunc(extensionEnvironmentRecipes(j, m), missingRelativeSource)
+				slices.ContainsFunc(variantEnvironmentRecipes(j, m), missingRelativeSource)
 			for _, recipes := range j.SidecarEnvironmentRecipes {
 				missing = missing || missingRelativeSource(recipes[m.GPU])
 			}
@@ -225,7 +225,7 @@ func storageRootBlock(j *Job, m *Machine) UnavailableRoot {
 		case "data":
 			needs = true
 		case "extension":
-			needs = j.Spec.extensionJob() || len(j.Extensions) > 0
+			needs = j.Spec.hasVariants()
 		case "checkpoint":
 			needs = needsNASCheckpoint(j)
 			for _, input := range j.Spec.SharedInputs {
@@ -242,14 +242,14 @@ func storageRootBlock(j *Job, m *Machine) UnavailableRoot {
 			needs = len(jobInputFiles(j)) > 0 || len(j.Spec.SharedInputs) > 0 || len(j.Spec.ModelSnapshots) > 0 || j.ResumeFiles != nil
 		case "environment-source":
 			needs = environmentRecipeNeedsSource(j.EnvironmentRecipes[m.GPU], m)
-			for _, recipe := range extensionEnvironmentRecipes(j, m) {
+			for _, recipe := range variantEnvironmentRecipes(j, m) {
 				needs = needs || environmentRecipeNeedsSource(recipe, m)
 			}
 			for _, recipes := range j.SidecarEnvironmentRecipes {
 				needs = needs || environmentRecipeNeedsSource(recipes[m.GPU], m)
 			}
 		case "environment":
-			needs = j.Spec.Environment.Key() != "" || len(j.EnvironmentRecipes) > 0 || len(j.SidecarEnvironmentRecipes) > 0 || j.Spec.Extension != "" || len(j.Extensions) > 0
+			needs = j.Spec.Environment.Key() != "" || len(j.EnvironmentRecipes) > 0 || len(j.SidecarEnvironmentRecipes) > 0 || j.Spec.hasVariants()
 		}
 		if !needs {
 			continue

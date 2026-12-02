@@ -103,7 +103,7 @@ func (e ExecutionSpec) validate() error {
 	names := map[string]bool{}
 	for _, s := range e.Sidecars {
 		normalized := strings.ToUpper(strings.NewReplacer("-", "_", ".", "_").Replace(s.Name))
-		if s.Name == "main" || !extensionName.MatchString(s.Name) || names[normalized] || len(s.Command) == 0 || s.Command[0] == "" || !validMemoryValue(s.MemoryGB) {
+		if s.Name == "main" || !workName.MatchString(s.Name) || names[normalized] || len(s.Command) == 0 || s.Command[0] == "" || !validMemoryValue(s.MemoryGB) {
 			return errors.New("sidecars require unique names, commands and finite nonnegative RAM caps")
 		}
 		names[normalized] = true

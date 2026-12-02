@@ -86,7 +86,7 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 		respond(w, map[string]bool{"referenced": a.Queue.environmentReferenced(r.Context(), key)}, nil)
 	})
 	mux.HandleFunc("GET /api/portability", func(w http.ResponseWriter, r *http.Request) {
-		report, err := a.Queue.Portability(PortabilityRequest{Extension: r.URL.Query().Get("extension"), Project: r.URL.Query().Get("project")}, r.Context())
+		report, err := a.Queue.Portability(PortabilityRequest{Project: r.URL.Query().Get("project")}, r.Context())
 		respondOperation(w, report, err, "portability_invalid")
 	})
 	mux.HandleFunc("POST /api/portability", func(w http.ResponseWriter, r *http.Request) {
@@ -129,22 +129,21 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 		respond(w, owners, err)
 	})
 	a.registerAttemptFiles(mux)
+	// For one release, a translatable registration is stored with the
+	// extension_deprecated finding; the queue reads only its folder files.
 	mux.HandleFunc("POST /api/extensions", func(w http.ResponseWriter, r *http.Request) {
-		var e Extension
-		if !decode(w, r, &e) {
+		var body map[string]json.RawMessage
+		if !decode(w, r, &body) {
 			return
 		}
-		if err := a.Queue.AddExtension(e, r.Context()); err != nil {
-			respondOperation(w, nil, err, "extension_invalid")
+		var files map[string][]byte
+		if err := json.Unmarshal(body["files"], &files); err != nil || len(files) == 0 {
+			respond(w, nil, rejectFieldRule("extension_invalid", errors.New("registration requires the extension folder files")))
 			return
 		}
-		respond(w, ExtensionRegistration{OK: true, Warnings: a.Queue.extensionRegistrationWarnings(e, r.Context())}, nil)
+		registration, err := a.Queue.RegisterLegacyExtension(files, r.Context())
+		respondOperation(w, registration, err, "extension_invalid")
 	})
-	mux.HandleFunc("GET /api/extensions/{digest}", func(w http.ResponseWriter, r *http.Request) {
-		e, err := a.Queue.extensionByDigest(r.PathValue("digest"), r.Context())
-		respondOperation(w, e, err, "extension_unknown")
-	})
-	mux.HandleFunc("GET /api/extensions", func(w http.ResponseWriter, r *http.Request) { respond(w, a.Queue.Extensions(r.Context()), nil) })
 	mux.HandleFunc("GET /api/usage", func(w http.ResponseWriter, r *http.Request) {
 		d, e := time.ParseDuration(r.URL.Query().Get("since"))
 		if e != nil || d <= 0 {
@@ -1171,7 +1170,7 @@ func (c Client) callOnceShared(ctx context.Context, method, path string, in, out
 			// These endpoints return their own sanitized validation reasons.
 			specificValidation := method == http.MethodPost && (path == "/api/jobs" || path == completionSubmitPath || path == "/api/resolve" ||
 				body.Code == "file_release_invalid" && (path == "/api/files/release/plan" || path == "/api/files/release/apply" || path == "/api/files/release/claim"))
-			if message := rejectionMessages[body.Code]; message != "" && body.Code != "extension_version_conflict" && body.Code != "policy_revision_conflict" && body.Code != "shared_input_cache_capacity" && !specificValidation {
+			if message := rejectionMessages[body.Code]; message != "" && body.Code != "extension_retired" && body.Code != "extension_version_conflict" && body.Code != "policy_revision_conflict" && body.Code != "shared_input_cache_capacity" && !specificValidation {
 				e.Message = message
 			}
 		}

@@ -3,13 +3,10 @@ package myce
 import (
 	"context"
 	"errors"
-	"io"
 	"os"
 	"path/filepath"
 	"strconv"
-	"strings"
 	"sync"
-	"syscall"
 
 	"mycelium/internal/jobfiles"
 )
@@ -76,18 +73,12 @@ func (w Worker) prepareExtensionFilesContext(ctx context.Context, j *Job, stateD
 	defer RemoveOwnedTree(staged)
 	inputRoot := staged
 	operation = "extension_write"
-	if j.Extension != nil {
-		var files map[string][]byte
-		for _, extension := range j.Extensions {
-			if extension.Digest == j.Extension.Digest {
-				files = extension.Files
-				break
-			}
-		}
-		if len(files) == 0 {
+	if j.Spec.SourceBundle != nil {
+		// A translated registration's source (extension_legacy.go).
+		if len(j.SourceFiles) == 0 {
 			return errors.New("frozen native extension source missing")
 		}
-		for name, data := range files {
+		for name, data := range j.SourceFiles {
 			if err := sharedInputProgress(ctx); err != nil {
 				return err
 			}
@@ -210,165 +201,17 @@ func outputRelative(j Job, name, prefix string) string {
 	return filepath.Join(prefix, j.ID, strconv.Itoa(j.Attempt), name)
 }
 func (j Job) publishesNASOutputs() bool {
-	return !j.storedFileResults() && (j.Spec.extensionJob() || j.Spec.After != nil) && len(j.Spec.Outputs) > 0
+	return !j.storedFileResults() && (j.Spec.hasVariants() || j.Spec.After != nil) && len(j.Spec.Outputs) > 0
 }
 
 func (w Worker) publishExtensionFiles(j Job, attemptWork, stateDir string) (err error) {
-	step := "output_check"
+	step := "output_publication"
 	defer func() { err = finalizationErrorFor(step, "", err) }()
-	if check := j.Spec.ExtensionCheck; check != nil && j.Spec.Run.Env["MYCE_CHECK_OUTPUT"] != "" {
-		// Only the worker publishes the bounded check result into the CLI's
-		// scratch folder. Payloads never receive write access to shared caches.
-		actual, err := readExtensionCheckOutputAt(attemptWork, filepath.Join(".myce-check", "actual"))
-		if err != nil {
-			return err
-		}
-		f, err := os.CreateTemp(check.Directory, ".actual-")
-		if err != nil {
-			return err
-		}
-		defer os.Remove(f.Name())
-		_, writeErr := f.Write(actual)
-		if err := errors.Join(writeErr, f.Close()); err != nil {
-			return err
-		}
-		if err := os.Rename(f.Name(), filepath.Join(check.Directory, "actual")); err != nil {
-			return err
-		}
-	}
-	if err := w.validateExtensionCheckOutput(j); err != nil {
-		return err
-	}
 	if !j.publishesNASOutputs() {
 		return nil
 	}
-	step = "output_publication"
 	if w.JobFileRoot == "" {
 		return errors.New("job files require a root and clean relative names")
 	}
 	return w.publishJobFileExtension(context.Background(), j, stateDir)
-}
-
-func validateExtensionJob(s Spec) error {
-	if err := validateExtensionSelector(s); err != nil {
-		return err
-	}
-	if c := s.ExtensionCheck; c != nil {
-		if s.Extension == "" || s.ExtensionDigest == "" || len(s.AllowedMachines) != 1 || !filepath.IsAbs(c.Directory) || c.Work == "" || s.Kind != "" || s.Program != nil || len(s.Args)+len(s.Inputs)+len(s.Outputs)+len(s.Files) != 0 || s.Resumable {
-			return errors.New("extension checks require an exact extension, one local worker, a check work type and an absolute scratch directory")
-		}
-	}
-	if s.Kind != "" && s.Program != nil {
-		return errors.New("choose kind or program, not both")
-	}
-	if s.Kind != "" && !extensionName.MatchString(s.Kind) {
-		return errors.New("invalid kind of work")
-	}
-	if s.Program != nil {
-		if !extensionName.MatchString(s.Program.Type) || !safeRelative(s.Program.File) {
-			return errors.New("program requires type and an input file name")
-		}
-		_, nas := s.Inputs[s.Program.File]
-		_, stored := s.Files[s.Program.File]
-		if !nas && !stored {
-			return errors.New("program file must name an input")
-		}
-		if len(s.Args) > 0 {
-			return errors.New("program arguments belong in program.args")
-		}
-	}
-	if s.Execution != nil || (s.Kind == "" && s.Program == nil && len(s.Run.Env) > 0) || len(s.Run.Sidecars) > 0 || len(s.Run.Command) > 0 || s.Run.Workdir != "" || s.Environment.Key() != "" || s.Needs.CPUCores != 0 || s.Needs.MemoryGB != 0 || s.Needs.HostMemoryGB != 0 || s.Needs.Model != "" {
-		return errors.New("kind/program jobs use extension-owned commands, environments and hardware reservations; use size_hint")
-	}
-	if !validMemoryValue(s.SizeHint.MemoryGB) || !validMemoryValue(s.SizeHint.HostMemoryGB) {
-		return errors.New("size hints must be finite and nonnegative")
-	}
-	names := []string{}
-	for name := range s.Files {
-		names = append(names, name)
-	}
-	for name, p := range s.Inputs {
-		if !safeRelative(name) || !safeRelative(p) {
-			return errors.New("inputs require clean relative local names and shared paths")
-		}
-		names = append(names, name)
-	}
-	for name, p := range s.Outputs {
-		if !safeRelative(name) || !safeRelative(p) {
-			return errors.New("outputs require clean relative local names and shared prefixes")
-		}
-		names = append(names, name)
-	}
-	for i, a := range names {
-		for k, b := range names {
-			if i != k && (a == b || strings.HasPrefix(a, b+"/")) {
-				return errors.New("job file names overlap")
-			}
-		}
-	}
-	return nil
-}
-
-// Baseline correctness belongs to the attempt result, so status and qualification
-// agree even when the command exits zero with incorrect output.
-func (w Worker) validateExtensionCheckOutput(j Job) error {
-	check := j.Spec.ExtensionCheck
-	if check == nil || j.Extension == nil {
-		return nil
-	}
-	for _, e := range j.Extensions {
-		if e.Digest != j.Extension.Digest {
-			continue
-		}
-		view, ok := e.forMachine(&w.Machine)
-		if !ok {
-			return errors.New("check target unavailable")
-		}
-		b, ok := view.baseline(check.Work, w.Machine.GPU)
-		if !ok {
-			return nil
-		}
-		actual, err := readExtensionCheckOutput(check.Directory)
-		if err != nil {
-			return err
-		}
-		return compareExtensionOutput(actual, e.Files[b.Output], b)
-	}
-	return errors.New("frozen check extension missing")
-}
-
-func readExtensionCheckOutput(directory string) ([]byte, error) {
-	return readExtensionCheckOutputAt(directory, "actual")
-}
-
-// Root traversal rejects escaping ancestor/leaf symlinks even during replacement.
-// Nonblocking open lets us reject FIFOs before any read can wait for a writer.
-func readExtensionCheckOutputAt(directory, relative string) ([]byte, error) {
-	root, err := os.OpenRoot(directory)
-	if err != nil {
-		return nil, err
-	}
-	defer root.Close()
-	f, err := root.OpenFile(relative, os.O_RDONLY|syscall.O_NONBLOCK, 0)
-	if err != nil {
-		return nil, err
-	}
-	info, err := f.Stat()
-	if err != nil || !info.Mode().IsRegular() {
-		f.Close()
-		return nil, errors.Join(err, errors.New("check output must be a regular file beneath its attempt directory"))
-	}
-	limit, err := extensionByteLimit()
-	if err != nil {
-		return nil, errors.Join(err, f.Close())
-	}
-	actual, err := io.ReadAll(io.LimitReader(f, int64(limit)+1))
-	err = errors.Join(err, f.Close())
-	if err != nil {
-		return nil, err
-	}
-	if len(actual) > limit {
-		return nil, errors.New("check output too large")
-	}
-	return actual, nil
 }

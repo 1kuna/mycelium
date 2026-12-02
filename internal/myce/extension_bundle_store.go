@@ -112,20 +112,6 @@ func (s *FileStore) freezeRecipes(recipes map[string]EnvironmentRecipe, verified
 	}
 	return nil
 }
-func (s *FileStore) freezeExtension(e *Extension, contexts ...context.Context) error {
-	if err := s.freezeFiles(&e.Files, &e.FilesRef, e.Digest, nil, contexts...); err != nil {
-		return err
-	}
-	for i := range e.Variants {
-		for name, r := range e.Variants[i].Environments {
-			if err := s.freezeRecipe(&r, nil, contexts...); err != nil {
-				return err
-			}
-			e.Variants[i].Environments[name] = r
-		}
-	}
-	return nil
-}
 func (s *FileStore) hydrateFiles(files *map[string][]byte, ref *FileRef) error {
 	if ref == nil {
 		return nil
@@ -154,31 +140,24 @@ func (s *FileStore) hydrateRecipe(r *EnvironmentRecipe) error {
 	r.FilesRef = nil // Keep hydrated transport/identity identical to the frozen input.
 	return nil
 }
-func (s *FileStore) hydrateExtension(e *Extension) error {
-	if e.FilesRef != nil && e.FilesRef.SHA256 != e.Digest {
-		return errors.New("extension bundle digest mismatch")
-	}
-	if err := s.hydrateFiles(&e.Files, e.FilesRef); err != nil {
-		return err
-	}
-	e.FilesRef = nil
-	for i := range e.Variants {
-		for name, r := range e.Variants[i].Environments {
-			if err := s.hydrateRecipe(&r); err != nil {
-				return err
-			}
-			e.Variants[i].Environments[name] = r
-		}
-	}
-	return nil
-}
 func (s *FileStore) hydrateJob(j *Job) error {
 	if j == nil {
 		return nil
 	}
-	for i := range j.Extensions {
-		if err := s.hydrateExtension(&j.Extensions[i]); err != nil {
+	if j.Spec.SourceBundle != nil {
+		if err := s.hydrateFiles(&j.SourceFiles, j.Spec.SourceBundle); err != nil {
 			return err
+		}
+	}
+	if err := s.hydrateLegacyOffer(j); err != nil {
+		return err
+	}
+	for i := range j.Spec.Variants {
+		for name, r := range j.Spec.Variants[i].Environments {
+			if err := s.hydrateRecipe(&r); err != nil {
+				return err
+			}
+			j.Spec.Variants[i].Environments[name] = r
 		}
 	}
 	for name, r := range j.EnvironmentRecipes {
@@ -216,14 +195,12 @@ func jobHasFrozenFiles(j *Job) bool {
 			return true
 		}
 	}
-	for _, e := range j.Extensions {
-		if e.FilesRef != nil {
+	if j.Spec.SourceBundle != nil {
+		return true
+	}
+	for _, v := range j.Spec.Variants {
+		if recipesNeedFreeze(v.Environments) {
 			return true
-		}
-		for _, v := range e.Variants {
-			if recipesNeedFreeze(v.Environments) {
-				return true
-			}
 		}
 	}
 	return false
@@ -245,7 +222,7 @@ func replyHasFrozenFiles(reply *Reply) bool {
 
 func deferSharedFileOffers(reply *Reply) {
 	reply.FilePlansDeferred = true
-	reply.EnvironmentPlan, reply.ExtensionQualificationPlan = nil, nil
+	reply.EnvironmentPlan = nil
 	attempts := reply.Attempts[:0]
 	for _, d := range reply.Attempts {
 		if d.Job == nil || !jobNeedsSharedFiles(d.Job) {
@@ -391,9 +368,12 @@ func (q *Queue) frozenBundleFiles() (map[FileRef]bool, error) {
 		if j == nil {
 			return nil
 		}
-		for i := range j.Extensions {
-			if err := extension(&j.Extensions[i]); err != nil {
-				return err
+		note(j.Spec.SourceBundle)
+		for _, v := range j.Spec.Variants {
+			for _, r := range v.Environments {
+				if err := recipe(&r); err != nil {
+					return err
+				}
 			}
 		}
 		for _, r := range j.EnvironmentRecipes {
@@ -472,8 +452,11 @@ func (q *Queue) bundleReferences(subset ...map[string]*Job) map[string]bool {
 		if j == nil {
 			return
 		}
-		for _, e := range j.Extensions {
-			extension(e)
+		add(j.Spec.SourceBundle)
+		for _, v := range j.Spec.Variants {
+			for _, r := range v.Environments {
+				add(r.FilesRef)
+			}
 		}
 		for _, r := range j.EnvironmentRecipes {
 			add(r.FilesRef)

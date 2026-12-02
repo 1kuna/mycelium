@@ -2,151 +2,49 @@ package cli
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
-	"os"
-	"os/signal"
-	"os/user"
-	"syscall"
+	"io"
 	"time"
 
 	"mycelium/internal/myce"
 )
 
-func extensionCommand(args []string) error {
-	if len(args) == 0 {
-		return errors.New("usage: myce extension init|add|list|check [flags] [folder|name@version]")
+const extensionConvert = "convert each folder once with myce adapter convert --extension DIR --project PROJECT --out .mycelium/converted.yaml --apply, then run it with myce run --entry NAME (docs/adapter.md#move-extensions-to-entries)"
+
+// extensionCommand keeps registration working for one release (MY-69): a
+// translatable version is stored and its jobs run as entry jobs. Everything
+// else in the retired command refuses with the convert steps.
+func extensionCommand(args []string, out, errOut io.Writer) error {
+	if len(args) == 0 || args[0] != "add" {
+		return errors.New("myce extension is retired: adapter entries with variants replace extensions (MY-22); " + extensionConvert)
 	}
-	if args[0] == "init" {
-		return extensionInit(args[1:])
-	}
-	f := flag.NewFlagSet("extension "+args[0], flag.ContinueOnError)
-	root := f.String("root", myce.DefaultExtensionRoot(), "local extension library and download cache (default: installed worker root, then user cache)")
-	environmentRoot := f.String("environment-cache", "", "existing local environment cache for variant checks (default: installed worker cache)")
-	environmentLimit := f.Int64("environment-cache-bytes", 0, "environment cache bytes (omitted: auto-size from cache disk)")
-	queue := f.String("queue", env("MYCE_QUEUE", ""), "queue address")
-	token := f.String("token", env("MYCE_TOKEN", ""), "queue token (prefer MYCE_TOKEN)")
-	// DefValue is only help text; keep the actual environment default private.
-	f.Lookup("token").DefValue = ""
-	config := f.String("config", "", "installed config (default: installed worker, then queue)")
-	joining := f.String("joining-file", env("MYCE_JOINING_FILE", ""), "privately supplied invitation (discovery plus saved address)")
-	reserve := f.Bool("reserve", false, "reserve the target device (CPU check: host) until each check is terminal and physically released")
-	reserveOwner := f.String("owner", "", "reservation owner attribution (default: OS username)")
-	reserveReason := f.String("reason", "extension qualification", "reservation reason")
-	reserveLifetime := f.Duration("max-lifetime", myce.DefaultReservationLifetime, "reservation lost-binding backstop, at most 24h; live jobs and pending cleanup retain the fence")
-	static := f.Bool("static", false, "validate folder without executing or qualifying")
-	host := f.String("host", "", "this host's configured worker host ID (default: installed worker; local execution only)")
-	digest := f.String("digest", "", "require exact extension SHA-256")
-	local := f.Bool("local", false, "add locally without registering with the queue")
-	platform := f.String("gpu", "", "qualification platform: cpu, cuda, xpu, metal or fake")
-	device := f.String("device", "", "same selector as join --device")
-	timeout := f.Duration("timeout", 10*time.Minute, "check execution time limit per command (excludes waiting to start)")
+	f := flag.NewFlagSet("extension add", flag.ContinueOnError)
+	authority := bindAuthority(f)
 	if err := f.Parse(args[1:]); err != nil {
 		return err
 	}
-	runtimeCheck := args[0] == "check" && !*static
-	explicitRoot := false
-	f.Visit(func(option *flag.Flag) { explicitRoot = explicitRoot || option.Name == "root" })
-	session, err := myce.OpenLocalExtensionSession(*config, *root, *host, explicitRoot, runtimeCheck)
+	if f.NArg() != 1 {
+		return errors.New("usage: myce extension add FOLDER")
+	}
+	files, err := myce.ReadExtensionFolder(f.Arg(0))
 	if err != nil {
 		return err
 	}
-	if *reserve && (args[0] != "check" || *static || *reserveLifetime <= 0 || *reserveLifetime > myce.MaxReservationLifetime) {
-		return errors.New("--reserve requires a runtime check and --max-lifetime in (0, 24h]")
+	client, err := authority.client()
+	if err != nil {
+		return err
 	}
-	if *reserve && *reserveOwner == "" {
-		u, err := user.Current()
-		if err != nil {
-			return err
-		}
-		*reserveOwner = u.Username
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	var registration myce.ExtensionRegistration
+	if err := client.Call(ctx, "POST", "/api/extensions", map[string]any{"files": files}, &registration); err != nil {
+		return err
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	// Local operations remain usable without installed authority. Resolve the
-	// shared pinned client only for operations that contact the queue.
-	var client myce.Client
-	if args[0] == "add" && !*local || runtimeCheck {
-		var err error
-		client, err = runClient(*config, *joining, *queue, *token)
-		if err != nil {
-			return err
-		}
+	for _, warning := range registration.Warnings {
+		fmt.Fprintln(errOut, warning)
 	}
-	switch args[0] {
-	case "add":
-		if f.NArg() != 1 {
-			return errors.New("extension add requires a small folder")
-		}
-		var publisher *myce.Client
-		if !*local {
-			publisher = &client
-		}
-		e, warnings, err := myce.AddLocalExtension(ctx, session.Root, f.Arg(0), publisher)
-		for _, warning := range warnings {
-			fmt.Fprintln(os.Stderr, "portability advisory: "+warning)
-		}
-		if err != nil {
-			return err
-		}
-		fmt.Printf("added %s@%s %s\n", e.Name, e.Version, e.Digest)
-		return nil
-	case "list":
-		if f.NArg() != 0 {
-			return errors.New("extension list accepts no positional arguments")
-		}
-		inventory, err := session.Inventory(ctx, *platform, *device)
-		if err != nil {
-			return err
-		}
-		if *platform == "" {
-			return json.NewEncoder(os.Stdout).Encode(inventory.Extensions)
-		}
-		for _, report := range inventory.Reports {
-			fmt.Println(myce.FormatExtensionReport(report))
-		}
-		return nil
-	case "check":
-		if *static {
-			if f.NArg() != 1 {
-				return errors.New("check --static requires a folder")
-			}
-			e, err := myce.CheckExtensionFolder(f.Arg(0), *digest)
-			if err != nil {
-				return fmt.Errorf("FAIL static: %w", err)
-			}
-			fmt.Printf("PASS static %s@%s %s (not qualified)\n", e.Name, e.Version, e.Digest)
-			return nil
-		}
-		target, err := session.CheckTarget(ctx, client, *host, *platform, *device, *environmentRoot, os.Stderr)
-		if err != nil {
-			return err
-		}
-		if f.NArg() != 1 || target.Platform == "" || *timeout <= 0 {
-			return errors.New("check requires --gpu, positive --timeout and name@version")
-		}
-		var reservation *myce.ReservationOptions
-		if *reserve {
-			reservation = &myce.ReservationOptions{Owner: *reserveOwner, Reason: *reserveReason, MaxLifetime: reserveLifetime.String()}
-		}
-		reports, err := myce.CheckInstalledExtension(ctx, client, myce.InstalledExtensionCheck{
-			Root: session.Root, Selector: f.Arg(0), Digest: *digest, Target: target,
-			EnvironmentLimit: *environmentLimit, Timeout: *timeout, Reservation: reservation,
-		}, os.Stderr)
-		for _, r := range reports {
-			fmt.Println(myce.FormatExtensionReport(r))
-			if r.CheckID != "" {
-				fmt.Printf("check ID %s (queue submission key)\n", r.CheckID)
-			}
-		}
-		if err != nil {
-			return err
-		}
-		fmt.Printf("PASS check %s\n", f.Arg(0))
-		return nil
-	default:
-		return errors.New("unknown extension command")
-	}
+	fmt.Fprintf(out, "registered %s (deprecated: %s)\n", f.Arg(0), extensionConvert)
+	return nil
 }

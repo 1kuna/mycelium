@@ -6,8 +6,6 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -114,20 +112,6 @@ func TestRequestBudgetCachedPeerAndUnavailableRefusals(t *testing.T) {
 	w := request(false)
 	if w.Code != 503 || !strings.Contains(w.Body.String(), "request_capacity_unavailable") || !strings.Contains(w.Body.String(), "fitting bytes=0") || strings.Contains(w.Body.String(), "private") {
 		t.Fatal("capacity refusal lost or unsanitized", w.Code, w.Body.String())
-	}
-}
-
-func TestRequestBudgetGrowingFolderUsesActualBytes(t *testing.T) {
-	folder := t.TempDir()
-	for _, name := range []string{"a", "b"} {
-		if err := os.WriteFile(filepath.Join(folder, name), []byte("x"), 0600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	reads := 0
-	_, err := readExtensionFolder(folder, 100, func(_ string, remaining int64) ([]byte, error) { reads++; return make([]byte, remaining), nil }, nil)
-	if err == nil || reads != 1 {
-		t.Fatal("second growing file exceeded aggregate allowance", reads, err)
 	}
 }
 

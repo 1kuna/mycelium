@@ -54,7 +54,7 @@ a folder too large for the store (`limit_exceeded`).
 
 ### Folder and glob outputs
 
-`after` stages, `output_destination` and extension jobs still name individual
+`after` stages, `output_destination` and entries with variants still name individual
 files. Results always list individual files.
 
 ### Keep files from a failed attempt
@@ -118,7 +118,7 @@ their full retention.
 `advanced: {worker_data: ephemeral}` removes an attempt's private payload, logs
 and scratch on the worker right after its results are accepted, before the
 machine is released. It supports offline, non-resumable commands and
-extensions (with sidecars, environments, `after` and pieces) on Linux workers
+entries with variants (with sidecars, environments, `after` and pieces) on Linux workers
 advertising `worker_data_ephemeral_v2`; unsupported combinations return
 `job_worker_data_unsupported`. Confirm `worker_data_cleanup.state: complete` in
 `myce status JOB_ID --history --json`. Removal is an unlink, not secure

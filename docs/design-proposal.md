@@ -60,8 +60,8 @@ stays on the fleet's own machines.
 
 ## Jobs
 
-A job is a plain command, an entry in the project's instruction file, or a
-qualified extension. Start with [START-HERE](START-HERE.md); the
+A job is a plain command or an entry in the project's instruction file,
+optionally with one variant per backend. Start with [START-HERE](START-HERE.md); the
 [jobs guide](jobs.md) lists every field and command.
 
 - **Needs, not hosts.** A job states the CPU, memory and accelerator it needs and
@@ -272,12 +272,12 @@ Setup and limits: [personal and shared hosts](operations.md#shared-interactive-h
 Jobs never see the fleet token, and `MYCE_TOKEN` never reaches a payload (MY-23).
 Every attempt gets a managed work and temp directory and a filtered environment.
 
-- New extension registrations run inside a kernel sandbox by default: rootless
+- Entries with variants run inside a kernel sandbox by default: rootless
   bubblewrap namespaces on Linux (with a narrower Landlock and seccomp fallback
   only when namespaces are refused by policy), and Seatbelt on macOS. Sandboxed
   stages are offline unless the job declares `needs.network: true` and a capable
   host exists; otherwise submission is refused at once.
-- An extension or entry may declare `isolation: unsandboxed` with a nonempty
+- An entry may declare `isolation: unsandboxed` with a nonempty
   reason (MY-24). Plain native jobs are unsandboxed by default in v1 and opt in
   with `isolation: sandboxed` (MY-25). Status, job GET and a once-per-attempt
   worker warning show which applies.
@@ -287,28 +287,29 @@ Every attempt gets a managed work and temp directory and a filtered environment.
 This is not hostile multitenancy. The guarantee table, limits and options are in
 [native isolation](native-isolation.md).
 
-## Software: one instruction file, environments, extensions
+## Software: one instruction file, environments, variants
 
 Any software plugs in when an agent writes one file, `.mycelium/adapter.yaml`
 (MY-17, MY-22, MY-20). It is strict YAML with named entries: command, needs,
 targets, environment, source, inputs, outputs, checks and optional pieces.
-Profiles and extensions are the same kind of file. `myce run --entry NAME --wait
+Profiles and extensions became entries (MY-22, MY-69). `myce run --entry NAME --wait
 --out DIR` freezes the committed source, submits, waits and downloads verified
 outputs; a repeat with the same code and arguments returns the same job. See
 the [adapter guide](adapter.md).
 
-- **Extensions wrap existing software** (MY-12). Their author owns packages,
-  variants and correctness; Mycelium provides environments, qualification and
-  placement, never application rewrites. A variant names an exact OS,
-  architecture and backend with its own environments, needs and checks, with no
-  inheritance or fallback between variants.
+- **Entries wrap existing software** (MY-12). Their author owns packages,
+  variants and correctness; Mycelium provides environments, setup, placement
+  and production parity, never application rewrites. A variant names an exact
+  OS, architecture and backend with its own environments, needs, command and
+  setup, with no inheritance or fallback between variants. The source travels
+  as job files.
 - **Integration.** Applications keep their own setup and connect through submit
   and wait or the model endpoint. Features are proven on Mycelium's own
   workloads before a consumer integrates (MY-09).
-- **Qualification.** A variant runs useful work on a machine only after that
-  machine's own preparation and native check match the bundled baseline. The
-  first demand triggers this automatically; no SSH or manual setup is involved.
-  Hardware facts or benchmark timing alone never qualify.
+- **One parity check.** Non-production work runs wherever a variant matches.
+  Production runs on the machine kinds the project approved for the entry's
+  work after a passing comparison there (MY-19); there is no separate
+  per-machine qualification.
 - **Sidecars.** A job can run helper processes beside its main command, sharing
   its resources and loopback ports. See [services](services.md).
 
@@ -328,10 +329,9 @@ Agents can run any software on any machine except under hard requirements, and
 Mycelium does as much of the porting work as it can (MY-26, MY-27).
 
 - `myce portability` reads live inventory and the job's metadata and says which
-  targets work, which lack a recipe or qualification, and when adding a variant
+  targets work, which lack a recipe or parity approval, and when adding a variant
   would widen placement or relieve a scarce machine. Advice never runs, qualifies
   or moves work.
-- Status and job GET show each variant's eligibility against current machines.
 - **Production approval** (MY-19, MY-51). A variant joins production, or a split,
   only after its outputs match the reference within the project's accuracy
   criteria on a machine of that kind. The project then approves that kind of
@@ -442,7 +442,7 @@ memory enforcement and reboots need separately authorized native acceptance. See
 
 Implemented: plain batch commands,
 software environments, fair sharing, memory ceilings, native sidecars,
-authenticated joining, personal-machine lending, qualified extensions, measured
+authenticated joining, personal-machine lending, entries with variants, measured
 placement and verified file transport.
 
 Later: one job across several machines (#69), wider resource vision (#17, #22),

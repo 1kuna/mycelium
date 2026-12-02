@@ -1016,7 +1016,6 @@ func (w Worker) runAttempts(stop context.Context, stopLocally context.CancelFunc
 	}
 	// Worker.Run starts the shared health owner before launch capture.
 	health := w.storageHealth
-	var qualification checkpointIO[bool]
 	var ioProbe checkpointIO[*IOPressure]
 	source := w.SharedPressureSource
 	if source == nil {
@@ -1121,7 +1120,6 @@ func (w Worker) runAttempts(stop context.Context, stopLocally context.CancelFunc
 		powerWake = w.power.wake
 	}
 	joiningFailures := 0
-	var extensionLibrary extensionReportLibrary
 	var nextRetention time.Time
 	leaving, leaveSent := stop.Err() != nil, false
 	stopCh := stop.Done()
@@ -1383,11 +1381,6 @@ func (w Worker) runAttempts(stop context.Context, stopLocally context.CancelFunc
 				profile.Availability = &a
 				m.CapabilityProfile = &profile
 			}
-			if w.ExtensionRoot != "" {
-				collectWorkerExtensionReports(w.ExtensionRoot, w.Clock.Now(), w.ExtensionRetention, &m, &extensionLibrary)
-				w.Machine.ExtensionReports = m.ExtensionReports
-				w.Machine.Devices = slices.Clone(m.Devices)
-			}
 			uploadMachine, uploadClient := m, w.Client
 			_, _ = root.environmentLogs.run("environment-logs", func() (bool, error) { return true, environments.upload(ctx, uploadClient, uploadMachine) })
 			ready, envReports, envTimes, envBytes := environments.report()
@@ -1396,7 +1389,7 @@ func (w Worker) runAttempts(stop context.Context, stopLocally context.CancelFunc
 			m.DarwinDeveloperTools = xcodeIssue
 			m.EnvironmentBuilder = true
 			m.EnvironmentReports, m.EnvironmentBuildSeconds, m.EnvironmentBytes = envReports, envTimes, envBytes
-			m.Capabilities = append(slices.Clone(w.Machine.Capabilities), "logs_none", "shared_inputs_v1", "extension_shared_inputs_v1", "nas_inspection_v1", scarceHostYieldCapability, localFirstProtocol, localFilesProtocol, saveAndExitCapability)
+			m.Capabilities = append(slices.Clone(w.Machine.Capabilities), "logs_none", "shared_inputs_v1", "extension_shared_inputs_v1", entryVariantsCapability, "nas_inspection_v1", scarceHostYieldCapability, localFirstProtocol, localFilesProtocol, saveAndExitCapability)
 			// A substituted legacy checkpoint preparer cannot convert and
 			// publish a generation through the migration protocol.
 			if w.checkpointPrepare == nil {
@@ -1545,15 +1538,6 @@ func (w Worker) runAttempts(stop context.Context, stopLocally context.CancelFunc
 					w.Machine.HostMemoryBudgetMeasured = reply.HostMemoryBudget.Measured
 				}
 				fresh = false
-				qualificationWorker := w
-				qualificationPlans := slices.Clone(reply.ExtensionQualificationPlan)
-				_, _ = qualification.run("extension-qualification", func() (bool, error) {
-					var errs []error
-					for _, plan := range qualificationPlans {
-						errs = append(errs, qualificationWorker.reconcileExtensionQualification(ctx, plan))
-					}
-					return true, errors.Join(errs...)
-				})
 				root.state.Fresh = false
 				if reply.FileCheckpoints {
 					if w.CheckpointRoot != "" {
@@ -1653,9 +1637,9 @@ func (w Worker) runAttempts(stop context.Context, stopLocally context.CancelFunc
 					}
 				}
 				unavailable := leaving || recovering || reply.AdmissionBlocked || w.checkAvailability() != nil
-				// A plain build (no extension setup) never touches the device,
-				// so it runs beside device work like a CPU-scoped build (#1486).
-				cpuPreparation := len(reply.EnvironmentPlan) > 0 && (reply.EnvironmentPlan[0].Platform == "cpu" || reply.EnvironmentPlan[0].Preparation == nil)
+				// An environment build never touches the device, so it runs
+				// beside device work like a CPU-scoped build (#1486).
+				cpuPreparation := len(reply.EnvironmentPlan) > 0
 				environmentBusy := unavailable || !localEnvironmentPreparationFits(w, activeJobs(), cpuPreparation)
 				for i := range reply.EnvironmentPlan {
 					r := &reply.EnvironmentPlan[i]
@@ -1666,7 +1650,6 @@ func (w Worker) runAttempts(stop context.Context, stopLocally context.CancelFunc
 				keep := (reply.HostMaintenance == "drained" || reply.HostMaintenance == "disabled" || reply.FilePlansDeferred && !leaving) && reply.PreparationStopAt == nil
 				prepareWorker := w
 				environments.mu.Lock()
-				environments.prepare = prepareWorker.prepareRegisteredExtension
 				environments.shared = nil
 				if w.Machine.SharedHost != nil {
 					environments.shared = &prepareWorker

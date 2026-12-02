@@ -178,34 +178,46 @@ type Spec struct {
 	Workload      *Workload         `json:"workload,omitempty" yaml:"workload,omitempty"`
 	SubmissionKey string            `json:"submission_key,omitempty" yaml:"submission_key,omitempty"`
 
-	Files            FileManifest           `json:"files,omitempty" yaml:"files,omitempty"`
-	Kind             string                 `json:"kind,omitempty" yaml:"kind,omitempty"`
-	Program          *Program               `json:"program,omitempty" yaml:"program,omitempty"`
-	Args             []string               `json:"args,omitempty" yaml:"args,omitempty"`
-	SizeHint         SizeHint               `json:"size_hint,omitempty" yaml:"size_hint,omitempty"`
-	MemoryLimitGB    *float64               `json:"memory_limit_gb,omitempty" yaml:"memory_limit_gb,omitempty"`
-	Inputs           map[string]string      `json:"inputs,omitempty" yaml:"inputs,omitempty"`
-	Outputs          map[string]string      `json:"outputs,omitempty" yaml:"outputs,omitempty"`
-	Name             string                 `json:"name" yaml:"name"`
-	Project          string                 `json:"project" yaml:"project"`
-	Priority         string                 `json:"priority" yaml:"priority"`
-	Class            string                 `json:"class,omitempty" yaml:"class,omitempty"`
-	Logs             string                 `json:"logs,omitempty" yaml:"logs,omitempty"`
-	Deadline         *time.Time             `json:"deadline,omitempty" yaml:"deadline,omitempty"`
-	Run              RunSpec                `json:"run" yaml:"run"`
-	Needs            ResourceNeeds          `json:"needs" yaml:"needs"`
-	Execution        *ExecutionSpec         `json:"execution,omitempty" yaml:"execution,omitempty"`
-	Extension        string                 `json:"extension,omitempty" yaml:"extension,omitempty"`
-	ExtensionDigest  string                 `json:"extension_digest,omitempty" yaml:"extension_digest,omitempty"`
-	ExtensionCheck   *ExtensionCheckRequest `json:"extension_check,omitempty" yaml:"extension_check,omitempty"`
-	Environment      Environment            `json:"environment,omitempty" yaml:"environment,omitempty"`
-	ExcludedMachines []string               `json:"excluded_machines,omitempty" yaml:"excluded_machines,omitempty"`
-	AllowedMachines  []string               `json:"allowed_machines,omitempty" yaml:"allowed_machines,omitempty"`
-	StartBy          *time.Time             `json:"start_by,omitempty" yaml:"start_by,omitempty"`
-	StartWindow      string                 `json:"start_window,omitempty" yaml:"start_window,omitempty"`
-	GiveUpAt         *time.Time             `json:"give_up_at,omitempty" yaml:"give_up_at,omitempty"`
-	ExpectedMinutes  float64                `json:"expected_minutes,omitempty" yaml:"expected_minutes,omitempty"`
-	Resumable        bool                   `json:"resumable" yaml:"resumable"`
+	// Field order is part of submission fingerprints: keep the retired
+	// selectors where the previous release declared them (extension_legacy.go).
+	Files   FileManifest    `json:"files,omitempty" yaml:"files,omitempty"`
+	Kind    string          `json:"kind,omitempty" yaml:"kind,omitempty"`
+	Program *retiredProgram `json:"program,omitempty" yaml:"program,omitempty"`
+
+	Args          []string          `json:"args,omitempty" yaml:"args,omitempty"`
+	SizeHint      SizeHint          `json:"size_hint,omitempty" yaml:"size_hint,omitempty"`
+	MemoryLimitGB *float64          `json:"memory_limit_gb,omitempty" yaml:"memory_limit_gb,omitempty"`
+	Inputs        map[string]string `json:"inputs,omitempty" yaml:"inputs,omitempty"`
+	Outputs       map[string]string `json:"outputs,omitempty" yaml:"outputs,omitempty"`
+	Name          string            `json:"name" yaml:"name"`
+	Project       string            `json:"project" yaml:"project"`
+	Priority      string            `json:"priority" yaml:"priority"`
+	Class         string            `json:"class,omitempty" yaml:"class,omitempty"`
+	Logs          string            `json:"logs,omitempty" yaml:"logs,omitempty"`
+	Deadline      *time.Time        `json:"deadline,omitempty" yaml:"deadline,omitempty"`
+	Run           RunSpec           `json:"run" yaml:"run"`
+	Needs         ResourceNeeds     `json:"needs" yaml:"needs"`
+	Execution     *ExecutionSpec    `json:"execution,omitempty" yaml:"execution,omitempty"`
+	// Retired extension selectors, accepted on the wire for one release so old
+	// callers are translated or get the convert command.
+	Extension       string        `json:"extension,omitempty" yaml:"extension,omitempty"`
+	ExtensionDigest string        `json:"extension_digest,omitempty" yaml:"extension_digest,omitempty"`
+	ExtensionCheck  *retiredCheck `json:"extension_check,omitempty" yaml:"extension_check,omitempty"`
+	// Variants are an adapter entry's per-backend recipes (MY-22); Work names
+	// the entry's work for parity approvals and learned needs.
+	Variants []Variant `json:"variants,omitempty" yaml:"-"`
+	Work     string    `json:"work,omitempty" yaml:"-"`
+	// Server-owned, set only when translating a previous-release registration.
+	SourceBundle     *FileRef    `json:"source_bundle,omitempty" yaml:"-"`
+	VariantDigest    string      `json:"variant_digest,omitempty" yaml:"-"`
+	Environment      Environment `json:"environment,omitempty" yaml:"environment,omitempty"`
+	ExcludedMachines []string    `json:"excluded_machines,omitempty" yaml:"excluded_machines,omitempty"`
+	AllowedMachines  []string    `json:"allowed_machines,omitempty" yaml:"allowed_machines,omitempty"`
+	StartBy          *time.Time  `json:"start_by,omitempty" yaml:"start_by,omitempty"`
+	StartWindow      string      `json:"start_window,omitempty" yaml:"start_window,omitempty"`
+	GiveUpAt         *time.Time  `json:"give_up_at,omitempty" yaml:"give_up_at,omitempty"`
+	ExpectedMinutes  float64     `json:"expected_minutes,omitempty" yaml:"expected_minutes,omitempty"`
+	Resumable        bool        `json:"resumable" yaml:"resumable"`
 
 	ResumeCompatibility *ResumeCompatibility `json:"resume_compatibility,omitempty" yaml:"resume_compatibility,omitempty"`
 	Preemptible         bool                 `json:"preemptible,omitempty" yaml:"preemptible,omitempty"`
@@ -276,8 +288,8 @@ func (s Spec) Validate() error {
 	if err := ValidateNativeIsolation(s.Isolation, s.Reason); err != nil {
 		return reject("job_execution_invalid", err)
 	}
-	if s.extensionJob() && (s.Isolation != "" || s.Reason != "") {
-		return reject("job_execution_invalid", errors.New("extension registration owns isolation; job overrides are not allowed"))
+	if legacySelector(s) {
+		return reject("job_program_invalid", errors.New("extension selectors are retired; "+convertCommand(s.Project, s.Work)))
 	}
 	if s.PrepareSource {
 		if _, ok := s.Files[".myce-source.tar"]; !ok {
@@ -291,7 +303,7 @@ func (s Spec) Validate() error {
 		return reject("job_diagnostics_invalid", err)
 	}
 	for _, target := range s.Targets {
-		if !extensionName.MatchString(target.OS) || target.Arch != "" && !extensionName.MatchString(target.Arch) || target.Platform != "" && !validGPU(target.Platform) {
+		if !workName.MatchString(target.OS) || target.Arch != "" && !workName.MatchString(target.Arch) || target.Platform != "" && !validGPU(target.Platform) {
 			return reject("job_placement_invalid", errors.New("targets require an OS; arch and platform may be omitted for portable payloads"))
 		}
 	}
@@ -304,13 +316,13 @@ func (s Spec) Validate() error {
 	if err := validateFanOut(s); err != nil {
 		return err
 	}
-	if s.Workload != nil && (!s.extensionJob() || !s.Workload.valid()) {
-		return errors.New("workload requires extension work, input_shape and positive units")
+	if s.Workload != nil && (!s.hasVariants() || !s.Workload.valid()) {
+		return errors.New("workload requires variant work, input_shape and positive units")
 	}
 	if err := normalizeResources(&s); err != nil {
 		return err
 	}
-	if !s.extensionJob() {
+	if !s.hasVariants() {
 		if err := lowerExecution(&s); err != nil {
 			return reject("job_execution_invalid", err)
 		}
@@ -321,17 +333,11 @@ func (s Spec) Validate() error {
 	if s.Logs != "" && s.Logs != "keep" && s.Logs != "none" {
 		return reject("job_logs_invalid", errors.New("logs must be keep or none"))
 	}
-	if s.Name == "" || s.Project == "" || (!s.extensionJob() && (len(s.Run.Command) == 0 || s.Run.Command[0] == "")) {
+	if s.Name == "" || s.Project == "" || (!s.hasVariants() && (len(s.Run.Command) == 0 || s.Run.Command[0] == "")) {
 		return reject("job_fields_required", errors.New("name, project and run.command are required"))
 	}
 	if s.Priority != "" && legacyRank(s.Priority) == 3 {
 		return reject("job_priority_invalid", errors.New("priority must be production, deadline or experiment"))
-	}
-	if s.ExtensionCheck != nil && s.ExtensionCheck.Timeout != "" {
-		timeout, err := time.ParseDuration(s.ExtensionCheck.Timeout)
-		if err != nil || timeout <= 0 {
-			return reject("job_deadline_invalid", errors.New("extension check timeout must be a positive duration"))
-		}
 	}
 	if s.StartBy != nil && s.Priority != "production" {
 		return reject("job_deadline_invalid", errors.New("start_by is only supported for production"))
@@ -348,14 +354,14 @@ func (s Spec) Validate() error {
 	if err := validateJobFiles(s); err != nil {
 		return reject("job_files_invalid", err)
 	}
-	if s.extensionJob() {
+	if s.hasVariants() {
 		if err := s.Needs.Platform.validate(true); err != nil {
 			return err
 		}
-		return rejectIf("job_program_invalid", validateExtensionJob(s))
+		return rejectIf("job_program_invalid", validateVariantJob(s))
 	}
-	if s.Kind == "" && !s.ephemeral() && (len(s.Inputs)+len(s.Args) > 0 || (len(s.Outputs) > 0 && len(s.Files) == 0 && !sharedReaders(s) && s.After == nil && s.OutputDelivery == "") || s.SizeHint.MemoryGB != 0 || s.SizeHint.HostMemoryGB != 0) {
-		return reject("job_program_invalid", errors.New("inputs, outputs, args and size_hint require a kind/program job"))
+	if !s.ephemeral() && (len(s.Inputs)+len(s.Args) > 0 || (len(s.Outputs) > 0 && len(s.Files) == 0 && !sharedReaders(s) && s.After == nil && s.OutputDelivery == "") || s.SizeHint.MemoryGB != 0 || s.SizeHint.HostMemoryGB != 0) {
+		return reject("job_program_invalid", errors.New("inputs, outputs, args and size_hint require an entry with variants"))
 	}
 	// A missing figure is estimated by the queue, not a
 	// static error: the CLI cannot see that local policy (#585).
@@ -391,8 +397,8 @@ func (s Spec) Validate() error {
 	return nil
 }
 
-// A registered extension owns its resource vector. Its caller may omit
-// platform, or supply a placement preference among implemented variants.
+// A variant job takes its resource vector from each variant. Its caller may
+// omit platform, or supply a placement preference among its variants.
 func (p Platform) validate(optional bool) error {
 	modes := 0
 	if len(p.Required) > 0 {
@@ -443,7 +449,7 @@ type Copy struct {
 	AllocatedDevices      []string            `json:"allocated_devices,omitempty"`
 	PriorityStop          *PriorityPreemption `json:"priority_stop,omitempty"`
 	StopCause             string              `json:"stop_cause,omitempty"`
-	Extension             *ExtensionSelection `json:"extension,omitempty"`
+	Variant               *ExecutionTarget    `json:"variant,omitempty"`
 	LossCharged           bool                `json:"loss_charged,omitempty"`
 	Recoverable           bool                `json:"recoverable"`
 	Machine               string              `json:"machine"`
@@ -499,12 +505,11 @@ type Job struct {
 	ResourceAttemptsDropped int                    `json:"resource_attempts_dropped,omitempty"`
 	Hold                    *Hold                  `json:"hold,omitempty"`
 	// Finding is derived on each read and never persisted; see JobFinding.
-	Finding             *JobFinding            `json:"finding,omitempty"`
-	NativeCheckFailures []NativeCheckFailure   `json:"native_check_failures,omitempty"`
-	WallTime            *WallTimeStatus        `json:"wall_time,omitempty"`
-	YieldPlan           *ScarceYieldProjection `json:"yield_plan,omitempty"`
-	ScarceHostYield     *ScarceHostYield       `json:"scarce_host_yield,omitempty"`
-	YieldGeneration     int64                  `json:"yield_generation,omitempty"`
+	Finding         *JobFinding            `json:"finding,omitempty"`
+	WallTime        *WallTimeStatus        `json:"wall_time,omitempty"`
+	YieldPlan       *ScarceYieldProjection `json:"yield_plan,omitempty"`
+	ScarceHostYield *ScarceHostYield       `json:"scarce_host_yield,omitempty"`
+	YieldGeneration int64                  `json:"yield_generation,omitempty"`
 	// The target that wrote the newest accepted checkpoint generation (#1437).
 	CheckpointTarget *CheckpointOrigin `json:"checkpoint_target,omitempty"`
 	FaultEvidence    []*FaultEvidence  `json:"fault_evidence,omitempty"`
@@ -539,8 +544,6 @@ type Job struct {
 
 	RecoveredResults    []RecoveredResult    `json:"recovered_results,omitempty"`
 	PlacementIntent     *PlacementIntent     `json:"placement_intent,omitempty"`
-	VariantEligibility  []VariantEligibility `json:"variant_eligibility,omitempty"`
-	VariantAdvice       []string             `json:"variant_advice,omitempty"`
 	Placement           *PlacementDecision   `json:"placement,omitempty"`
 	PlacementNotice     *PlacementNotice     `json:"placement_notice,omitempty"`
 	Runtime             *JobRuntime          `json:"runtime,omitempty"`
@@ -629,11 +632,18 @@ type Job struct {
 	MeasuredNeeds             *SizeHint                    `json:"measured_needs,omitempty"`
 	OOMCapacity               *SizeHint                    `json:"oom_capacity,omitempty"`
 	OOMRetries                int                          `json:"oom_retries,omitempty"`
-	Extensions                []Extension                  `json:"extensions,omitempty"`
-	Extension                 *ExtensionSelection          `json:"extension,omitempty"`
-	OutputFiles               map[string]string            `json:"output_files,omitempty"`
-	ReleaseConfirmed          bool                         `json:"release_confirmed,omitempty"`
-	RequeuedByOperator        bool                         `json:"requeued_by_operator,omitempty"`
+	// Variant is the exact target of the variant this attempt runs.
+	Variant *ExecutionTarget `json:"variant,omitempty"`
+	// SourceFiles carries a translated registration's source to the worker
+	// in an assignment; never stored.
+	SourceFiles map[string][]byte `json:"source_files,omitempty"`
+	// Previous-release registration copies and selection, read once at load
+	// (extension_legacy.go). Remove next release.
+	LegacyExtensions   []Extension       `json:"extensions,omitempty"`
+	LegacyExtension    *legacySelection  `json:"extension,omitempty"`
+	OutputFiles        map[string]string `json:"output_files,omitempty"`
+	ReleaseConfirmed   bool              `json:"release_confirmed,omitempty"`
+	RequeuedByOperator bool              `json:"requeued_by_operator,omitempty"`
 	// MaintenanceResume is when Mycelium's own maintenance (host or device
 	// maintenance, a rollout drain or a critical update) stopped the attempt
 	// this queued job resumes. Cleared when the resumed attempt starts.
@@ -684,8 +694,7 @@ type Machine struct {
 	MemoryShadow      *MemoryShadowReport `json:"memory_shadow,omitempty"`
 	memoryShadowOrder uint64
 	ramOwners         ramOwnersSample
-	qualificationMemo map[extensionQualificationKey]string // One scheduling/observation pass; never persisted.
-	InventoryProbe    *InventoryObservation                `json:"inventory_probe,omitempty"`
+	InventoryProbe    *InventoryObservation `json:"inventory_probe,omitempty"`
 	// Durable identity, enrolment, settings and session fence, plus the
 	// reported half each check-in replaces; durableMachine is the stored split.
 	Suspect           bool                     `json:"suspect,omitempty"` // Status-only; uncertainty never proves loss.
@@ -736,17 +745,18 @@ type Machine struct {
 	SharedInputEvidence *SharedInputEvidence `json:"shared_input_evidence,omitempty"`
 	SharedInputCache    *SharedInputCapacity `json:"shared_input_cache,omitempty"`
 
-	Capabilities                []string              `json:"capabilities,omitempty"`
-	EphemeralRefusal            ephemeralRefusal      `json:"ephemeral_refusal,omitempty"`
-	NativeIsolationWarning      string                `json:"native_isolation_warning,omitempty"`
-	MaxJobs                     int                   `json:"max_jobs,omitempty"`
-	AdmissionReason             string                `json:"admission_reason,omitempty"`
-	FileTransferError           string                `json:"file_transfer_error,omitempty"`
-	ResultPublications          []ResultPublication   `json:"result_publications,omitempty"`
-	FaultMonitorError           string                `json:"fault_monitor_error,omitempty"`
-	CapabilityProfile           *CapabilityProfile    `json:"capability_profile,omitempty"`
-	CPUExtensionFingerprint     string                `json:"cpu_extension_fingerprint,omitempty"`
-	ExtensionFingerprint        string                `json:"extension_fingerprint,omitempty"`
+	Capabilities            []string            `json:"capabilities,omitempty"`
+	EphemeralRefusal        ephemeralRefusal    `json:"ephemeral_refusal,omitempty"`
+	NativeIsolationWarning  string              `json:"native_isolation_warning,omitempty"`
+	MaxJobs                 int                 `json:"max_jobs,omitempty"`
+	AdmissionReason         string              `json:"admission_reason,omitempty"`
+	FileTransferError       string              `json:"file_transfer_error,omitempty"`
+	ResultPublications      []ResultPublication `json:"result_publications,omitempty"`
+	FaultMonitorError       string              `json:"fault_monitor_error,omitempty"`
+	CapabilityProfile       *CapabilityProfile  `json:"capability_profile,omitempty"`
+	CPUExtensionFingerprint string              `json:"cpu_extension_fingerprint,omitempty"`
+	ExtensionFingerprint    string              `json:"extension_fingerprint,omitempty"`
+	// Previous-release workers still report qualification; ignored, dropped at check-in.
 	ExtensionReports            []ExtensionReport     `json:"extension_reports,omitempty"`
 	HostMemory                  *HostMemoryTerms      `json:"host_memory,omitempty"`            // Status-only: the one memory rule's terms.
 	HostMemoryAllowanceBytes    int64                 `json:"memory_allowance_bytes,omitempty"` // Deprecated in status (host_memory); see docs/status.md.
@@ -867,30 +877,29 @@ type Checkin struct {
 	Running                  *Execution      `json:"running,omitempty"`
 }
 type Reply struct {
-	OwnerFreeze                bool                         `json:"owner_freeze,omitempty"`
-	MemoryShadowSettings       *memoryShadowSettings        `json:"memory_shadow_settings,omitempty"`
-	NativeLaunchProtocol       string                       `json:"native_launch_protocol,omitempty"`
-	DeviceRecoveryProtocol     string                       `json:"device_recovery_protocol,omitempty"`
-	DeviceHealthProtocol       string                       `json:"device_health_protocol,omitempty"`
-	DeviceTelemetryProtocol    string                       `json:"device_telemetry_protocol,omitempty"`
-	UnifiedMemoryProtocol      string                       `json:"unified_memory_protocol,omitempty"`
-	HostMemorySampleProtocol   string                       `json:"host_memory_sample_protocol,omitempty"`
-	ProbeMemoryProtocol        string                       `json:"probe_memory_protocol,omitempty"`
-	HostCollectionProtocol     string                       `json:"hygiene_collection_protocol,omitempty"`
-	WorkerDiskBudgetProtocol   string                       `json:"worker_disk_budget_protocol,omitempty"`
-	WorkerDiskHeadroomProtocol string                       `json:"worker_disk_headroom_protocol,omitempty"`
-	WorkerDiskTrendProtocol    string                       `json:"worker_disk_trend_protocol,omitempty"`
-	HostProbeProtocol          string                       `json:"host_probe_protocol,omitempty"`
-	HostHygieneProtocol        string                       `json:"host_hygiene_protocol,omitempty"`
-	HostForeignProtocol        string                       `json:"host_foreign_protocol,omitempty"`
-	HostMountProgressProtocol  string                       `json:"host_mount_progress_protocol,omitempty"`
-	ToolInventoryProtocol      string                       `json:"tool_inventory_protocol,omitempty"`
-	ToolInventoryRequired      bool                         `json:"tool_inventory_required,omitempty"`
-	ToolInventoryHash          string                       `json:"tool_inventory_hash,omitempty"`
-	ToolInventoryVersion       uint64                       `json:"tool_inventory_version,omitempty"`
-	NASPathChecks              []NASPathCheck               `json:"nas_path_checks,omitempty"`
-	SharedHost                 *SharedHostProfile           `json:"shared_host,omitempty"`
-	ExtensionQualificationPlan []ExtensionQualificationPlan `json:"extension_qualification_plan,omitempty"`
+	OwnerFreeze                bool                  `json:"owner_freeze,omitempty"`
+	MemoryShadowSettings       *memoryShadowSettings `json:"memory_shadow_settings,omitempty"`
+	NativeLaunchProtocol       string                `json:"native_launch_protocol,omitempty"`
+	DeviceRecoveryProtocol     string                `json:"device_recovery_protocol,omitempty"`
+	DeviceHealthProtocol       string                `json:"device_health_protocol,omitempty"`
+	DeviceTelemetryProtocol    string                `json:"device_telemetry_protocol,omitempty"`
+	UnifiedMemoryProtocol      string                `json:"unified_memory_protocol,omitempty"`
+	HostMemorySampleProtocol   string                `json:"host_memory_sample_protocol,omitempty"`
+	ProbeMemoryProtocol        string                `json:"probe_memory_protocol,omitempty"`
+	HostCollectionProtocol     string                `json:"hygiene_collection_protocol,omitempty"`
+	WorkerDiskBudgetProtocol   string                `json:"worker_disk_budget_protocol,omitempty"`
+	WorkerDiskHeadroomProtocol string                `json:"worker_disk_headroom_protocol,omitempty"`
+	WorkerDiskTrendProtocol    string                `json:"worker_disk_trend_protocol,omitempty"`
+	HostProbeProtocol          string                `json:"host_probe_protocol,omitempty"`
+	HostHygieneProtocol        string                `json:"host_hygiene_protocol,omitempty"`
+	HostForeignProtocol        string                `json:"host_foreign_protocol,omitempty"`
+	HostMountProgressProtocol  string                `json:"host_mount_progress_protocol,omitempty"`
+	ToolInventoryProtocol      string                `json:"tool_inventory_protocol,omitempty"`
+	ToolInventoryRequired      bool                  `json:"tool_inventory_required,omitempty"`
+	ToolInventoryHash          string                `json:"tool_inventory_hash,omitempty"`
+	ToolInventoryVersion       uint64                `json:"tool_inventory_version,omitempty"`
+	NASPathChecks              []NASPathCheck        `json:"nas_path_checks,omitempty"`
+	SharedHost                 *SharedHostProfile    `json:"shared_host,omitempty"`
 
 	AttemptProtocol   string              `json:"attempt_protocol,omitempty"`
 	Attempts          []AttemptDirective  `json:"attempts,omitempty"`
@@ -1048,6 +1057,15 @@ type SnapshotFreshness struct {
 }
 
 func terminal(s string) bool { return s == "succeeded" || s == "failed" || s == "cancelled" }
+
+type SizeHint struct {
+	MemoryGB     float64 `json:"memory_gb,omitempty" yaml:"memory_gb,omitempty"`
+	HostMemoryGB float64 `json:"host_memory_gb,omitempty" yaml:"host_memory_gb,omitempty"`
+}
+
+func (s SizeHint) valid() bool {
+	return validMemoryValue(s.MemoryGB) && validMemoryValue(s.HostMemoryGB) && (s.MemoryGB > 0 || s.HostMemoryGB > 0)
+}
 
 // retiredModelReports are the catalog-model keys a previous-release worker
 // sends in its machine report (MY-69). They are decoded and discarded.

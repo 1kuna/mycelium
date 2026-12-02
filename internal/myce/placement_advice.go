@@ -3,10 +3,8 @@ package myce
 // PlacementAdvisories explains authored pins without changing frozen intent or
 // claiming that a selector proves a hardware requirement. Never echo identifiers
 // or free-form reasons: advice can be copied into public support reports.
-func PlacementAdvisories(s Spec, reasons map[string]string, variants ...ExtensionVariant) []string {
-	if s.ExtensionCheck != nil {
-		return nil // Qualification intentionally selects exact hardware.
-	}
+func PlacementAdvisories(s Spec, reasons map[string]string) []string {
+	variants := s.Variants
 	var advice []string
 	if len(s.AllowedMachines) > 0 && !hardPlacementReason(reasons["host"]) {
 		if workerLocalPlacementPath(s) != "" {

@@ -22,8 +22,8 @@ func (e *PlatformError) Error() string {
 // same boundary. Explicit targets remain constraints, including their OS/arch.
 func narrowEntryPlatform(p *SelectedEntry, platform string) error {
 	allows := func(candidate string) bool {
-		if p.Native != nil {
-			return slices.ContainsFunc(p.Native.Variants, func(v myce.ExtensionVariant) bool { return v.Target.Platform == candidate })
+		if len(p.Variants) > 0 {
+			return slices.ContainsFunc(p.Variants, func(v myce.Variant) bool { return v.Target.Platform == candidate })
 		}
 		n := p.Needs
 		cpu := slices.Equal(n.Platform.Required, []string{"cpu"}) || n.CPUCores > 0 && !n.Platform.Any && len(n.Platform.Required)+len(n.Platform.Preferred) == 0
@@ -46,10 +46,8 @@ func narrowEntryPlatform(p *SelectedEntry, platform string) error {
 		return &PlatformError{platform, allowed}
 	}
 	p.Targets = slices.DeleteFunc(slices.Clone(p.Targets), func(t myce.ExecutionTarget) bool { return t.Platform != "" && t.Platform != platform })
-	if p.Native != nil {
-		x := *p.Native
-		x.Variants = slices.DeleteFunc(slices.Clone(x.Variants), func(v myce.ExtensionVariant) bool { return v.Target.Platform != platform })
-		p.Native = &x
+	if len(p.Variants) > 0 {
+		p.Variants = slices.DeleteFunc(slices.Clone(p.Variants), func(v myce.Variant) bool { return v.Target.Platform != platform })
 	} else {
 		p.Needs.Platform = myce.Platform{Required: []string{platform}}
 		// A GPU-narrowed test must stay on that GPU even if the entry opted

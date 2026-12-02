@@ -2,9 +2,9 @@ package myce
 
 import (
 	"context"
-	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -107,21 +107,24 @@ func TestJobEnvironmentAllowlistNativeGroup(t *testing.T) {
 	requireJobEnv(t, "sidecar", side, map[string]string{"NATIVE_TEST_MODE": "side", "MYCE_JOB_ID": r.j.ID, "MYCE_SIDECAR_PORT": "*", "MYCE_CPUS": "1", "OMP_NUM_THREADS": "1", "RAYON_NUM_THREADS": "5"})
 }
 
-func TestJobEnvironmentAllowlistExtensionCommand(t *testing.T) {
+// A variant's setup runs once per machine and source, with the allowlisted
+// job environment, before the first command that needs it.
+func TestJobEnvironmentAllowlistVariantSetup(t *testing.T) {
 	setWorkerSession(t)
-	root, dir := t.TempDir(), t.TempDir()
-	env, err := extensionEnvironment(root, fakeExtension(t), "fake", "")
-	if err != nil {
-		t.Fatal(err)
+	source, cache := t.TempDir(), t.TempDir()
+	w := Worker{Machine: Machine{GPU: "fake", CapabilityProfile: &CapabilityProfile{OS: runtime.GOOS, Arch: runtime.GOARCH}}}
+	target := machineTarget(&w.Machine)
+	j := Job{Spec: Spec{Work: "sample", Variants: []Variant{{Target: target, Execution: ExecutionSpec{Main: ExecutionMember{Command: []string{"true"}}}, Setup: []string{"sh", "-c", `env > "$1"; echo run >> "$2"`, "dump", "{cache}/setup.env", "{cache}/runs"}}}}}
+	env := map[string]string{"MYCE_SOURCE_DIR": source, "MYCE_CACHE_DIR": cache, "MYCE_PLATFORM": "fake"}
+	for range 2 {
+		if err := w.runVariantSetup(context.Background(), &j, env); err != nil {
+			t.Fatal(err)
+		}
 	}
-	// Registered extension setup runs this command with this environment
-	// (prepareRegisteredExtension).
-	out := filepath.Join(dir, "extension.env")
-	scope := commandScope{StateDir: root}
-	if err := runRecordedCommand(context.Background(), []string{"sh", "-c", `env > "$1"`, "dump", out}, dir, cleanExtensionEnv(env), io.Discard, scope, "build-state.json"); err != nil {
-		t.Fatal(err)
+	requireJobEnv(t, "setup", parseEnvDump(t, filepath.Join(cache, "setup.env")), map[string]string{"MYCE_SOURCE_DIR": source, "MYCE_CACHE_DIR": cache, "MYCE_PLATFORM": "fake", "MYCE_PROCESS_ID": "*"})
+	if runs, err := os.ReadFile(filepath.Join(cache, "runs")); err != nil || string(runs) != "run\n" {
+		t.Fatalf("setup must run exactly once per identity: %q %v", runs, err)
 	}
-	requireJobEnv(t, "extension", parseEnvDump(t, out), map[string]string{"MYCE_EXTENSION_DIR": env["MYCE_EXTENSION_DIR"], "MYCE_PLATFORM": "fake", "MYCE_PROCESS_ID": "*"})
 }
 
 func TestJobEnvironmentAllowlistEnvironmentBuild(t *testing.T) {

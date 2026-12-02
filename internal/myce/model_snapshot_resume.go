@@ -30,11 +30,16 @@ func missingModelSnapshotCapability(s Spec, m *Machine) string {
 
 // Capabilities can change when an enrolled worker upgrades or its owner
 // configures it. Physical target compatibility is evaluated separately.
-func workerCapabilityHold(s Spec, m *Machine) *Hold {
+func workerCapabilityHold(j *Job, m *Machine) *Hold {
+	s := j.Spec
 	if h := workerMemoryHold(m); h != nil {
 		return h
 	}
-	if capability := missingModelSnapshotCapability(s, m); capability != "" {
+	capability := missingModelSnapshotCapability(s, m)
+	if !workerRunsJob(j, m) {
+		capability = entryVariantsCapability // A previous-release worker that has not qualified it.
+	}
+	if capability != "" {
 		return &Hold{Kind: "worker_capability_pending", Owner: ownerOperator, Reason: "waiting for a worker capability",
 			Detail: capability, Clears: "a compatible worker reports the required capability",
 			Next: "upgrade or configure an eligible worker"}

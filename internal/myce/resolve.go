@@ -18,7 +18,7 @@ type ResolveRequest struct {
 	SourceUnverified   bool              `json:"source_unverified,omitempty"`
 	UnstagedInputs     []string          `json:"unstaged_inputs,omitempty"`
 	InspectNAS         bool              `json:"inspect_nas,omitempty"`
-	Recipe             *Extension        `json:"recipe,omitempty"`
+	Recipe             any               `json:"recipe,omitempty"` // Previous-release CLIs; refused.
 	Spec               Spec              `json:"spec"`
 	RequirementReasons map[string]string `json:"requirement_reasons,omitempty"`
 }
@@ -81,7 +81,7 @@ func (q *Queue) ResolveContext(ctx context.Context, req ResolveRequest) (Resolve
 		req.RequirementReasons = req.Spec.RequirementReasons
 	}
 	if req.Recipe != nil {
-		return q.resolveNative(req, ctx)
+		return ResolveReport{}, extensionRetired(req.Spec.Project, req.Spec.Name, "this myce sends a native recipe; update myce, whose entries carry variants")
 	}
 	view, err := q.captureResolveView(ctx)
 	if err != nil {
@@ -104,7 +104,7 @@ func (q *Queue) ResolveContext(ctx context.Context, req ResolveRequest) (Resolve
 	if err := normalizeResources(&s); err != nil {
 		return ResolveReport{}, specRejection(err)
 	}
-	if !s.extensionJob() {
+	if !s.hasVariants() {
 		if err := lowerExecution(&s); err != nil {
 			return ResolveReport{}, specRejection(err)
 		}
@@ -123,11 +123,16 @@ func (q *Queue) ResolveContext(ctx context.Context, req ResolveRequest) (Resolve
 	if err := view.validateJobExclusions(s); err != nil {
 		r.Findings = append(r.Findings, ResolveFinding{Field: "excluded_machines", Side: "submitter", Problem: err.Error(), Fix: "Use current machine names and leave a machine permitted by the project policy."})
 	}
-	// Extension jobs resolve against the captured registry, as submit does.
+	// A previous-release extension reference translates as submit does.
 	authored := s
-	extensions, err := view.resolveExtensions(&s)
+	_, err = view.translateLegacyExtension(&s)
 	if err != nil {
-		r.Findings = append(r.Findings, ResolveFinding{Field: "extension", Side: "queue", Problem: err.Error(), Fix: "Reference exactly one registered extension (name@version or extension_digest); `myce portability --extension NAME@VERSION` shows its targets."})
+		r.Findings = append(r.Findings, ResolveFinding{Field: "extension", Side: "submitter", Problem: err.Error(), Fix: "Convert the extension into an adapter entry with variants (docs/adapter.md#move-extensions-to-entries)."})
+	} else if s.hasVariants() {
+		normalizeVariantJob(&s)
+		if err = snapshotVariantEnvironments(&s); err != nil {
+			r.Findings = append(r.Findings, ResolveFinding{Field: "variants", Side: "submitter", Problem: err.Error(), Fix: "Give each variant environment a lock file from the entry source."})
+		}
 	}
 	recipes, sidecars, ok := view.resolveRecipes(s, &r)
 	r.Findings = append(r.Findings, resolvePathFindings(s)...)
@@ -148,7 +153,7 @@ func (q *Queue) ResolveContext(ctx context.Context, req ResolveRequest) (Resolve
 	}
 	if !ok || err != nil {
 		r.Hold = ResolveFindingHold(r.Findings)
-		r.Notes = append(r.Notes, "Targets are evaluated once the environment and extension resolve.")
+		r.Notes = append(r.Notes, "Targets are evaluated once the environment and variants resolve.")
 		return r, nil
 	}
 	if len(s.Files) > 0 {
@@ -164,10 +169,10 @@ func (q *Queue) ResolveContext(ctx context.Context, req ResolveRequest) (Resolve
 		}
 	}
 	job := func(s Spec) *Job {
-		j := &Job{ID: "resolve", State: "queued", Spec: s, Extensions: extensions, EnvironmentRecipes: recipes, SidecarEnvironmentRecipes: sidecars, CommandDiscovery: discovery}
+		j := &Job{ID: "resolve", State: "queued", Spec: s, EnvironmentRecipes: recipes, SidecarEnvironmentRecipes: sidecars, CommandDiscovery: discovery}
 		_ = normalizeJobClass(&j.Spec)
 		_ = normalizeResources(&j.Spec)
-		if !j.Spec.extensionJob() {
+		if !j.Spec.hasVariants() {
 			_ = lowerExecution(&j.Spec)
 		}
 		return j
@@ -186,7 +191,7 @@ func (q *Queue) ResolveContext(ctx context.Context, req ResolveRequest) (Resolve
 		r.Findings = append(r.Findings, ResolveFinding{Field: "environment.platforms", Side: "queue", Problem: "the environment has no recipe for the platform this job's needs select", Fix: "Add a recipe for that platform (for CPU work, a cpu recipe), or change needs to match an existing recipe."})
 	}
 	r.Targets = view.resolveTargets(j)
-	if !s.extensionJob() {
+	if !s.hasVariants() {
 		sets := map[string]map[string]EnvironmentRecipe{}
 		if s.Environment.Key() != "" {
 			sets["main"] = recipes
@@ -366,10 +371,8 @@ func (q *Queue) resolveTargets(j *Job) []ResolveTarget {
 				state = "ready"
 			}
 			r := candidate.EnvironmentRecipes[m.GPU]
-			if extension := qualifiedExtension(candidate, m); extension != nil {
-				if recipe, ok := extensionRecipe(*extension, m); ok {
-					r = recipe
-				}
+			if recipe, ok := variantMainRecipe(jobVariant(candidate, m)); ok {
+				r = recipe
 			}
 			backend := r.Backend
 			if backend == "" {
@@ -413,14 +416,14 @@ func (q *Queue) resolveTargets(j *Job) []ResolveTarget {
 		if row.Freshness != "fresh" && row.Eligible {
 			row.Eligible, row.Reason = false, "unknown: worker inventory "+row.Freshness
 		}
-		if j.Spec.extensionJob() {
+		if j.Spec.hasVariants() {
 			switch {
 			case row.Freshness != "fresh":
 				row.Qualification = "unknown"
 			case row.Eligible:
 				row.Qualification = "ready"
-			case fit.first == "extension":
-				row.Qualification, row.Reason = q.resolveQualification(j, m)
+			case fit.first == "variant":
+				row.Qualification, row.Reason = "unavailable", "no variant for "+targetLabel(portabilityTarget(jobTargetOn(j, m)))
 			default:
 				row.Qualification = "unavailable"
 			}

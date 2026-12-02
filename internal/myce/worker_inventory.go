@@ -30,7 +30,7 @@ type MachineDevice struct {
 	RetiredModels         json.RawMessage    `json:"models,omitempty"` // Previous-release catalog engines (MY-69); ignored.
 	Releases              []HostRelease      `json:"releases,omitempty"`
 	ExtensionFingerprint  string             `json:"extension_fingerprint,omitempty"`
-	ExtensionReports      []ExtensionReport  `json:"extension_reports,omitempty"`
+	ExtensionReports      []ExtensionReport  `json:"extension_reports,omitempty"` // Previous-release workers (one release).
 	ID                    string             `json:"id"`
 	Platform              string             `json:"platform"`
 	Identity              string             `json:"identity"`

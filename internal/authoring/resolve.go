@@ -80,7 +80,7 @@ func ResolveInput(path, filesFrom, entry string, live bool, platform ...string) 
 		}
 		if filesFrom != "" {
 			lowerInputs(&s, filesFrom, "files-from", &found)
-		} else if live && len(s.Inputs) > 0 && s.Kind == "" && s.Program == nil {
+		} else if live && len(s.Inputs) > 0 && len(s.Variants) == 0 {
 			found.missing("inputs", "plain-command inputs are uploaded from a local folder, but no --files-from was given", "Pass the same --files-from DIR you will give myce submit.", nil)
 			lowerInputs(&s, "", "files-from", &found)
 		} else if len(s.Inputs) > 0 {
@@ -106,13 +106,25 @@ func ResolveInput(path, filesFrom, entry string, live bool, platform ...string) 
 		return myce.ResolveRequest{}, found, err
 	}
 	InspectSourceLinkage(root, p.Source, &found)
-	if p.Native != nil {
-		sourceUnverified := !BundleNativeMetadata(p.Native, p.Source, root)
+	if len(p.Variants) > 0 {
+		// Variant environments are keyed by lock bytes from the selected source.
 		finding, _ := sourceBundleFinding(root, p.Source)
 		if finding != nil {
 			found.Findings = append(found.Findings, *finding)
 		}
-		return myce.ResolveRequest{Spec: p.Spec, Recipe: p.Native, SourceUnverified: sourceUnverified, RequirementReasons: p.RequirementReasons}, found, nil
+		stage, err := os.MkdirTemp("", "myce-resolve-")
+		if err != nil {
+			return myce.ResolveRequest{}, found, err
+		}
+		defer os.RemoveAll(stage)
+		archive := filepath.Join(stage, "source.tar")
+		if _, err := jobfiles.FreezeSource(context.Background(), root, p.Source, archive); err != nil {
+			found.missing("source", "", "Make the declared source readable (committed Git paths, a directory or a snapshot).", err)
+		} else if err := attachVariantLocksFromArchive(&p.Spec, archive); err != nil {
+			found.missing("variants.environments", "", "Put each variant environment's lock file and its companion in the entry source.", err)
+		}
+		lowerInputs(&p.Spec, root, "project-root", &found)
+		return myce.ResolveRequest{Spec: p.Spec, UnstagedInputs: found.unstaged, RequirementReasons: p.RequirementReasons}, found, nil
 	}
 	lowerInputs(&p.Spec, root, "project-root", &found)
 	if err := AttachEnvironmentLock(&p.Spec, root); err != nil {

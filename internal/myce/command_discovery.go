@@ -14,7 +14,7 @@ type CommandDiscovery struct {
 }
 
 func WantsCommandDiscovery(s Spec) bool {
-	return s.Portable && len(s.Targets) == 0 && !s.extensionJob()
+	return s.Portable && len(s.Targets) == 0 && !s.hasVariants()
 }
 
 // validateCommandDiscovery checks declarations only, never paths or payloads.

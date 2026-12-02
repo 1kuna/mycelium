@@ -225,20 +225,15 @@ func (w queueSQLiteWriter) seedXPUHighWater(s state, evidence *memoryEvidence) (
 		if m == nil {
 			continue
 		}
-		var extension *Extension
-		if j.Spec.extensionJob() {
-			// The selected digest and the frozen variant describe the
-			// attempt even when today's qualification has been withdrawn.
-			if j.Extension == nil || j.Extension.Digest == "" {
+		var variant *Variant
+		if j.Spec.hasVariants() {
+			// The selected variant describes the attempt.
+			if j.Variant == nil || *j.Variant != machineTarget(m) {
 				continue
 			}
-			i := slices.IndexFunc(j.Extensions, func(e Extension) bool { return e.Digest == j.Extension.Digest })
-			if i < 0 || !j.Extensions[i].matchesTarget(m) {
-				continue
-			}
-			extension = &j.Extensions[i]
+			variant = j.Spec.variant(*j.Variant)
 		}
-		key, _ := pooledEvidenceKeyForExtension(j, m, extension)
+		key, _ := pooledEvidenceKeyForVariant(j, m, variant)
 		if !xpuAutoRAM(j, key, len(j.AllocatedDevices)) {
 			continue
 		}
@@ -278,9 +273,9 @@ func retainedXPUAllocation(j *Job, worker *Machine) *Machine {
 	// A worker restart can change the session without changing the card.
 	// Require the recorded attempt, selection and physical card to agree.
 	t := j.Timing
-	if j.Extension == nil || t == nil || t.Key == nil || t.Machine != j.Machine || t.Session != j.Session ||
+	if j.Variant == nil || t == nil || t.Key == nil || t.Machine != j.Machine || t.Session != j.Session ||
 		t.Execution.ID != j.ID || t.Execution.Attempt != j.Attempt || t.Key.Target != machineTarget(m) ||
-		t.Key.ExtensionDigest != j.Extension.Digest || t.Key.Component != m.Device || t.Key.Hardware == "" {
+		t.Key.ExtensionDigest != variantDigest(j.Spec) || t.Key.Component != m.Device || t.Key.Hardware == "" {
 		return nil
 	}
 	if slices.ContainsFunc(worker.Devices, func(d MachineDevice) bool {

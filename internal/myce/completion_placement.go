@@ -26,8 +26,8 @@ func (q *Queue) estimateCompletion(j *Job, m *Machine) (completionEstimate, bool
 		return completionEstimate{}, false
 	}
 	candidates := []*Job{j}
-	if j.Spec.extensionJob() {
-		candidates = extensionJobs(j, m, true)
+	if j.Spec.hasVariants() {
+		candidates = variantJobs(j, m)
 	} else if !plainCommandWork(j.Spec) {
 		return completionEstimate{}, false
 	}

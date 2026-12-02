@@ -43,12 +43,15 @@ func TestScenarioWorker(t *testing.T) {
 			runWorkerCancelScenario(t, ctx, client, runCLI)
 		case "source-staging":
 			runWorkerSourceScenario(t, client, root, runCLI)
+		case "production-variant":
+			runWorkerVariantScenario(t, root, runCLI, client.URL)
+			runWorkerRegisteredExtension(t, root, runCLI, client.URL)
 		default:
 			t.Fatalf("unknown dev worker scenario %q", scenarioName)
 		}
 		return
 	}
-	for _, scenarioName := range []string{"checkpoint-move", "source-staging", "cancel-by-key"} {
+	for _, scenarioName := range []string{"checkpoint-move", "source-staging", "cancel-by-key", "production-variant"} {
 		t.Run(scenarioName, func(t *testing.T) { runDevWorkerScenario(t, scenarioName) })
 	}
 }
@@ -439,6 +442,153 @@ outputs: {result.txt: results}
 			t.Fatalf("staged submission result = %q (%v)", data, err)
 		}
 	})
+}
+
+// An extension-style production job runs as an adapter entry with variants:
+// its setup fills a per-machine cache once, an experiment run is the parity
+// evidence, and production runs on the kind that evidence approved (MY-19).
+func runWorkerVariantScenario(t *testing.T, root string, runCLI func(string, ...string) ([]byte, error), queue string) {
+	adapter := fmt.Sprintf(`project: scenarios
+entries:
+  render:
+    source: {directory: source}
+    inputs: {input.txt: fixture.txt}
+    outputs: {result.txt: results}
+    variants:
+      - target: {os: %s, arch: %s, platform: cpu}
+        needs: {cpu_cores: 1, memory_gb: 1}
+        setup: [sh, '{source}/setup.sh', '{cache}']
+        execution:
+          main:
+            command: [sh, '{source}/run.sh']
+            env: {FONTS: '{cache}/fonts'}
+`, runtime.GOOS, runtime.GOARCH)
+	if err := os.MkdirAll(filepath.Join(root, "source"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	for path, contents := range map[string]string{
+		"source/setup.sh": `echo installed >> "$1/fonts"`,
+		"source/run.sh":   `test -z "$MYCE_TOKEN" && test "$(cat "$FONTS")" = installed && cat input.txt > result.txt`,
+		"fixture.txt":     "rendered",
+		"adapter.yaml":    adapter,
+	} {
+		if err := os.WriteFile(filepath.Join(root, path), []byte(contents), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run := func(class string) string {
+		t.Helper()
+		dest := filepath.Join(root, class+"-outputs")
+		out, err := runCLI(queue, "run", "--adapter", "adapter.yaml", "--class", class, "--key", class, "--wait", "--out", dest)
+		if err != nil {
+			t.Fatalf("%s run: %v\n%s", class, err, out)
+		}
+		if data, err := os.ReadFile(filepath.Join(dest, "result.txt")); err != nil || string(data) != "rendered" {
+			t.Fatalf("%s result = %q (%v)", class, data, err)
+		}
+		var receipt struct {
+			JobID string `json:"job_id"`
+		}
+		data, err := os.ReadFile(filepath.Join(root, ".mycelium", "receipts", class+".json"))
+		if err == nil {
+			_ = json.Unmarshal(data, &receipt)
+		}
+		return receipt.JobID
+	}
+	evidence := run("experiment")
+	if evidence == "" {
+		out, err := runCLI(queue, "status", "--history", "--json")
+		if err != nil {
+			t.Fatalf("status: %v\n%s", err, out)
+		}
+		var snap struct {
+			Jobs []struct {
+				ID    string `json:"id"`
+				State string `json:"state"`
+				Spec  struct {
+					Class string `json:"class"`
+					Work  string `json:"work"`
+				} `json:"spec"`
+			} `json:"jobs"`
+		}
+		if err := json.Unmarshal(out, &snap); err != nil {
+			t.Fatal(err)
+		}
+		for _, j := range snap.Jobs {
+			if j.Spec.Work == "render" && j.Spec.Class == "experiment" && j.State == "succeeded" {
+				evidence = j.ID
+			}
+		}
+	}
+	if out, err := runCLI(queue, "parity", "add", "--project", "scenarios", "--work", "extension:render", "--evidence", evidence); err != nil || !strings.Contains(string(out), "extension:render") {
+		t.Fatalf("parity add from the experiment: %v\n%s", err, out)
+	}
+	run("production")
+	out, err := runCLI(queue, "parity", "list", "--project", "scenarios")
+	var parity struct {
+		Kinds map[string][]struct {
+			Kind     string `json:"kind"`
+			Evidence struct {
+				Job string `json:"job"`
+			} `json:"evidence"`
+		} `json:"kinds"`
+	}
+	if err != nil || json.Unmarshal(out, &parity) != nil || len(parity.Kinds["extension:render"]) != 1 || parity.Kinds["extension:render"][0].Evidence.Job != evidence {
+		t.Fatalf("approval keyed by the entry's work identity: %v\n%s", err, out)
+	}
+	if data, err := os.ReadFile(filepath.Join(root, "production-outputs", "result.txt")); err != nil || string(data) != "rendered" {
+		t.Fatal("production output", string(data), err)
+	}
+}
+
+// For one release a previous-release extension folder still registers, with
+// the extension_deprecated finding, and a job naming it runs as an entry job.
+func runWorkerRegisteredExtension(t *testing.T, root string, runCLI func(string, ...string) ([]byte, error), queue string) {
+	folder := filepath.Join(root, "legacy")
+	if err := os.MkdirAll(folder, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for name, contents := range map[string]string{
+		"extension.yaml": fmt.Sprintf(`name: legacy-render
+version: '1'
+purpose: Previous-release folder
+outputs: [result.txt]
+variants:
+  - target: {os: %s, arch: %s, platform: cpu}
+    needs: {cpu_cores: 1, memory_gb: 1}
+    setup: [sh, '{extension}/setup.sh', '{cache}']
+    execution: {main: {command: [sh, '{extension}/run.sh']}}
+`, runtime.GOOS, runtime.GOARCH),
+		"setup.sh": `echo installed >> "$1/fonts"`,
+		"run.sh":   `test -z "$MYCE_TOKEN" && test "$(cat "$MYCE_EXTENSION_CACHE/fonts")" = installed && cat input.txt > result.txt`,
+	} {
+		if err := os.WriteFile(filepath.Join(folder, name), []byte(contents), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	out, err := runCLI(queue, "extension", "add", folder)
+	if err != nil || !strings.Contains(string(out), "extension_deprecated") || !strings.Contains(string(out), "myce adapter convert --extension") {
+		t.Fatalf("extension add: %v\n%s", err, out)
+	}
+	job := "name: legacy-page\nproject: scenarios\nextension: legacy-render@1\ninputs: {input.txt: fixture.txt}\n"
+	if err := os.WriteFile(filepath.Join(root, "legacy-job.yaml"), []byte(job), 0600); err != nil {
+		t.Fatal(err)
+	}
+	out, err = runCLI(queue, "submit", "legacy-job.yaml", "--files-from", root)
+	if err != nil {
+		t.Fatalf("submit naming the registration: %v\n%s", err, out)
+	}
+	id := strings.TrimSpace(string(out))
+	if out, err = runCLI(queue, "wait", id); err != nil {
+		t.Fatalf("wait: %v\n%s", err, out)
+	}
+	dest := filepath.Join(root, "legacy-outputs")
+	if out, err = runCLI(queue, "result", id, "--out", dest); err != nil {
+		t.Fatalf("result: %v\n%s", err, out)
+	}
+	if data, err := os.ReadFile(filepath.Join(dest, "result.txt")); err != nil || string(data) != "rendered" {
+		t.Fatalf("registered extension result = %q (%v)", data, err)
+	}
 }
 
 func exitStatus(err error) int {

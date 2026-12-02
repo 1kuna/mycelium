@@ -56,11 +56,9 @@ func nativeNetworkRequired(j *Job) bool {
 	if j.Spec.Needs.Network {
 		return true
 	}
-	for _, e := range j.Extensions {
-		for _, v := range e.Variants {
-			if v.Needs.Network {
-				return true
-			}
+	for _, v := range j.Spec.Variants {
+		if v.Needs.Network {
+			return true
 		}
 	}
 	return false

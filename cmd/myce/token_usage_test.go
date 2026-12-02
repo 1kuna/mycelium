@@ -29,7 +29,7 @@ func TestCommandUsageDoesNotExposeSecrets(t *testing.T) {
 		"disable", "enable", "detect", "service", "wait", "job resize",
 		"invite", "install worker", "install queue", "uninstall",
 		"file put", "file get", "model fetch", "model sync", "fleet lease", "credential issue",
-		"extension add", "extension list", "extension setup", "extension check",
+		"extension add",
 		"host drain", "host disable", "host resume", "host status", "host budget",
 		"exclude add", "exclude remove", "exclude list",
 	}

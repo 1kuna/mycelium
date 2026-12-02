@@ -94,15 +94,6 @@ func TestRequestBudgetMeasurementRetiresAfterLastWaiter(t *testing.T) {
 	})
 }
 
-func TestExtensionMeasurementFailureIsNotPayloadRefusal(t *testing.T) {
-	b := requestBudgets{memory: func(context.Context) (int64, error) { return 0, errors.New("private unavailable source") }}
-	n, err := extensionByteLimitFrom(&b)
-	var api *HTTPError
-	if n != 0 || !errors.As(err, &api) || api.Status != 503 || api.Code != "request_capacity_unavailable" {
-		t.Fatalf("measurement failure became a payload size: %d %v", n, err)
-	}
-}
-
 func TestRequestBudgetRowSampleExcludesFleetEnvelope(t *testing.T) {
 	q, c := fixture(t)
 	budgetHost(q, 256<<20, 1)

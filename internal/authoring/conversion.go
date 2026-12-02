@@ -97,7 +97,7 @@ func ConvertAdapter(ctx context.Context, options ConversionOptions) (Conversion,
 			}
 			report = append(report, fmt.Sprintf("profile %s -> entry %s: project -> header; check -> checks.result; default-valued fields omitted%s; remaining fields preserved. Caller: %s --entry %s (same appended argv and --input).", source.Path, name, extra, caller, name))
 		} else {
-			report = append(report, fmt.Sprintf("extension %s -> entry %s: directory source; default_class -> class; outputs -> filename: results; check -> checks.qualification; complete native recipes preserved. Caller: %s --entry %s with explicit caller inputs. Frozen bundle identity changes: fresh native qualification required; no reports migrated.", source.Path, name, caller, name))
+			report = append(report, fmt.Sprintf("extension %s -> entry %s: directory source; default_class -> class; outputs -> filename: results; variants, environments and setup preserved, {extension} -> {source}; check, baselines and quality dropped (per-host qualification is retired; production approvals for work extension:%s carry over unchanged). Caller: %s --entry %s with explicit caller inputs. The new source digest starts fresh learned memory.", source.Path, name, name, caller, name))
 		}
 	}
 	for _, target := range targets {
@@ -307,18 +307,22 @@ func convertAdapterProfile(root, path string) (string, string, map[string]any, [
 	return key, p.Project, entry, notes, problems
 }
 
+// convertAdapterExtension writes the entry an extension folder describes. The
+// entry key is the extension's name, so its work identity (extension:NAME),
+// and the production approvals keyed by it, stay the same.
 func convertAdapterExtension(root, folder string, targets []myce.ExecutionTarget, used map[myce.ExecutionTarget]bool) (string, map[string]any, []error) {
-	var e myce.Extension
+	var e myce.LegacyExtensionFile
 	entry, err := readConversionYAML(filepath.Join(folder, "extension.yaml"), &e)
 	if err != nil {
 		return "", nil, []error{err}
 	}
 	var problems []error
-	if _, err := myce.ReadExtension(folder); err != nil {
-		problems = append(problems, err)
+	if !ValidName(e.Name) {
+		problems = append(problems, errors.New("extension name must be a valid entry name"))
 	}
-	// ReadExtension validates the frozen schema/closure but normalizes and
-	// snapshots environments. Keep its returned values out of authored YAML.
+	if len(e.Assets) > 0 {
+		problems = append(problems, errors.New("assets are retired; declare those files as entry inputs, then convert"))
+	}
 	problems = append(problems, missingConversionBytes(folder, e)...)
 	abs, err := filepath.Abs(folder)
 	if err != nil {
@@ -332,7 +336,6 @@ func convertAdapterExtension(root, folder string, targets []myce.ExecutionTarget
 	if class, ok := entry["default_class"]; ok {
 		entry["class"] = class
 	}
-	delete(entry, "default_class")
 	if _, ok := entry["outputs"]; ok {
 		outputs := map[string]string{}
 		for _, name := range e.Outputs {
@@ -340,21 +343,28 @@ func convertAdapterExtension(root, folder string, targets []myce.ExecutionTarget
 		}
 		entry["outputs"] = outputs
 	}
-	if len(e.Variants) > 0 {
-		for _, value := range entry["variants"].([]any) {
-			v := value.(map[string]any)
-			if check, ok := v["check"]; ok {
-				v["checks"] = map[string]any{"qualification": check}
-				delete(v, "check")
-			}
+	work := "extension:" + e.Name
+	variant := func(target myce.ExecutionTarget, needs, execution any, setup []string, references map[string]myce.WorkReference) map[string]any {
+		v := map[string]any{"target": target, "needs": needs, "execution": execution}
+		if len(setup) > 0 {
+			v["setup"] = expandAll(setup, legacySource)
 		}
-		// These may be explicitly empty in serialized composed author files.
-		// ReadExtension rejects nonempty legacy fields mixed with variants.
-		for _, field := range []string{"platforms", "memory_gb", "host_memory_gb", "run", "setup", "check", "baselines", "platform_baselines", "benchmark"} {
-			delete(entry, field)
+		if ref, ok := references[work]; ok {
+			v["reference"] = ref
+		}
+		return v
+	}
+	var variants []any
+	if len(e.Variants) > 0 {
+		authored, _ := entry["variants"].([]any)
+		for i, lv := range e.Variants {
+			v := variant(lv.Target, authored[i].(map[string]any)["needs"], sourcePlaceholders(lv.Execution), lv.Setup, lv.References)
+			if environments, ok := authored[i].(map[string]any)["environments"]; ok {
+				v["environments"] = environments
+			}
+			variants = append(variants, v)
 		}
 	} else {
-		var variants []any
 		for _, platform := range e.Platforms {
 			matched := false
 			for _, target := range targets {
@@ -362,31 +372,17 @@ func convertAdapterExtension(root, folder string, targets []myce.ExecutionTarget
 					continue
 				}
 				matched, used[target] = true, true
-				v := map[string]any{"target": target, "needs": map[string]any{"memory_gb": e.MemoryGB, "host_memory_gb": e.HostMemoryGB}, "execution": map[string]any{"main": map[string]any{"command": e.Run}}}
-				for _, field := range []string{"setup", "check", "baselines"} {
-					if value, ok := entry[field]; ok {
-						v[field] = value
-					}
-				}
-				if check, ok := v["check"]; ok {
-					v["checks"] = map[string]any{"qualification": check}
-					delete(v, "check")
-				}
-				if len(e.PlatformBaselines) > 0 {
-					if baselines, ok := e.PlatformBaselines[platform]; ok {
-						v["baselines"] = baselines
-					}
-				}
-				variants = append(variants, v)
+				variants = append(variants, variant(target, map[string]any{"memory_gb": e.MemoryGB, "host_memory_gb": e.HostMemoryGB}, map[string]any{"main": map[string]any{"command": expandAll(e.Run, legacySource)}}, e.Setup, nil))
 			}
 			if !matched {
 				problems = append(problems, fmt.Errorf("legacy platform %s has no exact OS/arch: supply --target OS/ARCH/%s for each intended alternative", platform, platform))
 			}
 		}
-		entry["variants"] = variants
-		for _, field := range []string{"platforms", "memory_gb", "host_memory_gb", "run", "setup", "check", "baselines", "platform_baselines", "benchmark"} {
-			delete(entry, field)
-		}
+	}
+	entry["variants"] = variants
+	// Retired registration fields: identity, per-host qualification and kinds.
+	for _, field := range []string{"name", "version", "purpose", "notes", "kinds", "program_types", "default_class", "platforms", "memory_gb", "host_memory_gb", "run", "setup", "check", "baselines", "platform_baselines", "benchmark"} {
+		delete(entry, field)
 	}
 	nestAdvancedKeys(entry, nil)
 	if err := validateConvertedEntry(entry); err != nil {
@@ -443,7 +439,7 @@ func validateConvertedEntry(entry map[string]any) error {
 // Check every explicit native file reference, collecting missing bytes rather
 // than allowing the first missing baseline/lock to hide the rest. Command names
 // and arbitrary argv are never interpreted as guessed filenames.
-func missingConversionBytes(folder string, e myce.Extension) []error {
+func missingConversionBytes(folder string, e myce.LegacyExtensionFile) []error {
 	names := map[string]bool{}
 	command := func(argv []string) {
 		for _, value := range argv {
@@ -454,7 +450,7 @@ func missingConversionBytes(folder string, e myce.Extension) []error {
 			}
 		}
 	}
-	baselines := func(values map[string]myce.ExtensionBaseline) {
+	baselines := func(values map[string]myce.LegacyBaseline) {
 		for _, b := range values {
 			names[b.Input], names[b.Output] = true, true
 		}

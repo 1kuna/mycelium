@@ -100,7 +100,7 @@ func (e *memoryEvidence) observeExpectedInput(key memoryEvidenceKey, peak float6
 }
 
 func needsXPUCardInputEvidence(j *Job, key memoryEvidenceKey) bool {
-	return key.Platform == "linux/xpu/discrete" && j.Spec.extensionJob() &&
+	return key.Platform == "linux/xpu/discrete" && j.Spec.hasVariants() &&
 		j.Spec.Workload != nil
 }
 
@@ -382,7 +382,7 @@ func (q *Queue) raiseReach(j *Job, current *Machine, key memoryEvidenceKey, reac
 		}
 		consider := func(target *Machine) {
 			if !memorySizingTargetFits(j, target) || !toolsFit(j, target) || !nativeNetworkFits(j, target) ||
-				!environmentCanRun(j, target) || !extensionCanRun(j, target) {
+				!environmentCanRun(j, target) || !variantCanRun(j, target) {
 				return
 			}
 			profile := machineTarget(target)

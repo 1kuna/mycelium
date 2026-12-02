@@ -76,7 +76,7 @@ able to start them. Production leases were removed; `myce fleet lease` returns
 
 ## Reservations
 
-For isolated validation, use `myce extension check --reserve` or
+For isolated validation, use
 `myce reserve add SELECTOR --job JOB_ID --owner OWNER --reason TEXT`, not a
 pause or higher class. `myce reserve list` shows them.
 

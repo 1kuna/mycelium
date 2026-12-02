@@ -15,9 +15,8 @@ func hardPlacementReason(reason string) bool {
 }
 
 func (s Spec) hardHostPin() bool {
-	// Exact-machine system probes and hardware qualification must run on the
-	// machine being tested, including jobs accepted by older queues.
-	return hardPlacementReason(s.RequirementReasons["host"]) || s.ExtensionCheck != nil ||
+	// Exact-machine system probes must run on the machine being tested.
+	return hardPlacementReason(s.RequirementReasons["host"]) ||
 		s.Name == fleetStartProbeName && s.Project == "mycelium" && s.Class == "maintenance" ||
 		len(s.AllowedMachines)+len(s.ExcludedMachines) > 0 && workerLocalPlacementPath(s) != ""
 }
@@ -71,7 +70,7 @@ func workerLocalPlacementPath(s Spec) string {
 			}
 		}
 	}
-	if slices.ContainsFunc(s.Args, local) || s.Program != nil && slices.ContainsFunc(s.Program.Args, local) {
+	if slices.ContainsFunc(s.Args, local) {
 		return "job arguments"
 	}
 	return ""
@@ -101,14 +100,14 @@ func authoredBackends(j *Job) []string {
 // A qualified variant can supply its own backend and target. A plain command
 // has no alternate backend implementation for the queue to select. Its
 // existing CPU fallback opt-in remains the only exception.
-func extensionBackendAllowed(j *Job, gpu string) bool {
+func variantBackendAllowed(j *Job, gpu string) bool {
 	backends := authoredBackends(j)
 	return !j.Spec.hardBackendPin(backends) || len(backends) == 0 || slices.Contains(backends, gpu)
 }
 
 func jobBackendAllows(j *Job, gpu string) bool {
-	if j.Spec.extensionJob() {
-		return extensionBackendAllowed(j, gpu)
+	if j.Spec.hasVariants() {
+		return variantBackendAllowed(j, gpu)
 	}
 	return j.Spec.backendAllows(gpu)
 }
@@ -122,12 +121,12 @@ func jobTargetShapeMatches(j *Job, m *Machine) bool {
 	if executionTargetShapeMatches(s, m) {
 		return true
 	}
-	if s.ExtensionCheck != nil || hardPlacementReason(s.RequirementReasons["target"]) {
+	if hardPlacementReason(s.RequirementReasons["target"]) {
 		return false
 	}
 	target := machineTarget(m)
-	if s.extensionJob() {
-		return slices.ContainsFunc(j.Extensions, func(e Extension) bool { return e.variant(target) != nil })
+	if s.hasVariants() {
+		return s.variant(target) != nil
 	}
 	if !s.Portable || !s.Needs.cpuOnly() || workerLocalPlacementPath(s) != "" {
 		return false
@@ -147,10 +146,10 @@ func matchesDevices(devices []string, m *Machine) bool {
 	})
 }
 
-// Extension recipe device selectors are part of the qualified implementation.
-// The caller's selector is a separate preference unless justified.
+// A variant's device selector is part of its recipe. The caller's selector is
+// a separate preference unless justified.
 func hardDevicePin(s Spec) bool {
-	return s.ExtensionCheck != nil || hardPlacementReason(s.RequirementReasons["device"])
+	return hardPlacementReason(s.RequirementReasons["device"])
 }
 
 func callerDeviceAllowed(j *Job, m *Machine) bool {
@@ -190,7 +189,7 @@ func placementPreferences(j *Job, m *Machine) (misses int, relaxed []string) {
 		}
 	}
 	backends := authoredBackends(j)
-	if s.extensionJob() {
+	if s.hasVariants() {
 		if len(backends) > 0 && !s.hardBackendPin(backends) && !slices.Contains(backends, m.GPU) {
 			misses++
 			relaxed = append(relaxed, "needs.platform")

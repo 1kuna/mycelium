@@ -113,13 +113,14 @@ func validParityWork(work string) bool {
 	return (prefix == "kind" || prefix == "program" || prefix == "extension") && strings.TrimSpace(name) != "" && work == strings.TrimSpace(work)
 }
 
-// workRunsAs reports whether registered extensions provide work through
-// declared variants, and whether any of them runs as target t. Unknown work
-// runs anywhere, so conversion keeps every kind for it.
+// workRunsAs reports whether the previous release's registrations provide
+// work through declared variants, and whether any of them runs as target t,
+// for converting host-named approvals. Unknown work runs anywhere, so
+// conversion keeps every kind for it.
 func (q *Queue) workRunsAs(work string, t ExecutionTarget) (variants, runs bool) {
 	known := false
 	for _, e := range q.s.Extensions {
-		if !slices.Contains(extensionWorks(e), work) {
+		if !slices.Contains(legacyExtensionWorks(e), work) {
 			continue
 		}
 		known = true
@@ -128,7 +129,7 @@ func (q *Queue) workRunsAs(work string, t ExecutionTarget) (variants, runs bool)
 			continue
 		}
 		variants = true
-		runs = runs || e.variant(t) != nil
+		runs = runs || slices.ContainsFunc(e.Variants, func(v legacyVariant) bool { return v.Target == t })
 	}
 	return variants, runs || !known
 }
@@ -613,7 +614,7 @@ func (q *Queue) parityEvidence(r ParityRequest) (ParityEvidence, ExecutionTarget
 		return refuse(fmt.Sprintf("evidence job %s belongs to another project", r.Evidence))
 	case j.Spec.workType() != r.Work:
 		return refuse(fmt.Sprintf("evidence job %s ran %s, not %s", r.Evidence, j.Spec.workType(), r.Work))
-	case j.Spec.ExtensionCheck == nil && (j.Spec.Priority == "production" || jobClass(j.Spec) == "production"):
+	case j.Spec.Priority == "production" || jobClass(j.Spec) == "production":
 		return refuse(fmt.Sprintf("evidence job %s is production work, not a comparison check or experiment", r.Evidence))
 	case j.State != "succeeded" || cancelled(j):
 		return refuse(fmt.Sprintf("evidence job %s is %s; only a succeeded comparison counts", r.Evidence, JobState(j)))

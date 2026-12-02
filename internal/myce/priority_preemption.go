@@ -244,8 +244,8 @@ func (q *Queue) preparationActive(m *Machine) bool {
 
 func (q *Queue) preparationShared(m *Machine, demand *Job, l *HostLaunch) bool {
 	key := environmentKey(demand, m)
-	if e := qualifiedExtension(demand, m); e != nil {
-		key = extensionPreparationKey(*e, m)
+	if r, ok := pendingVariantRecipe(demand, m); ok {
+		key = r.Key
 	}
 	return l.Kind == "environment" && l.PreparationMemoryGB == 0 && l.Key == key
 }

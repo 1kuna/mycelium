@@ -37,9 +37,15 @@ myce run --entry report --out accepted
   the run.
 - Profiles are retired: `myce run --profile` refuses. Move them to entries
   once, as [setup](setup-project.md#existing-project) says.
-- Use `myce extension init FOLDER` to scaffold a version 1 extension for the
-  local OS and architecture. Set the app command, check and outputs in
-  `extension.yaml`, then run `myce extension check` on the target worker.
+- Native software with a recipe per backend is one entry with `variants`
+  ([adapter](https://github.com/1kuna/mycelium/blob/main/docs/adapter.md#entries-with-variants)).
+  Extensions are retired: `myce extension add` still registers a translatable
+  version for one release, with `extension_deprecated`. Convert each once with
+  `myce adapter convert --extension DIR --project PROJECT`, then run it with
+  `myce run --entry NAME`
+  ([steps](https://github.com/1kuna/mycelium/blob/main/docs/adapter.md#move-extensions-to-entries)).
+- Production on a new kind of machine needs a passing experiment there, then
+  `myce parity add --project PROJECT --work extension:NAME --evidence JOB_ID`.
 - Jobs write results as relative files in their directory and declare them
   as outputs. `--out DIR` waits, downloads each one and checks its size and
   SHA-256.
@@ -230,7 +236,7 @@ resize.
   `output_delivery_removed` or `scoped_credential_removed`. Submit later stages
   with `after:`, run model servers as sidecars, fetch outputs with
   `myce result`, and use the fleet credential.
-- Card sharing and extension checks:
+- Card sharing:
   [execution](references/execution.md).
 - Machines: `myce invite` prints one line to enroll a new machine; paste it on that machine.
   `myce leave` stops accepting new work and prompts if a running job cannot save.

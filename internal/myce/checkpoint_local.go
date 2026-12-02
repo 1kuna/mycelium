@@ -34,7 +34,7 @@ func validateLocalFirst(s Spec) error {
 	if s.CheckpointPolicy == "" {
 		return nil
 	}
-	if !s.localFirst() || !s.Resumable || s.extensionJob() || s.FanOut != nil || s.After != nil || s.WorkerData != "" {
+	if !s.localFirst() || !s.Resumable || s.hasVariants() || s.FanOut != nil || s.After != nil || s.WorkerData != "" {
 		return rejectFieldRule("checkpoint_policy_unsupported", errors.New("local checkpoint policies require an individual resumable plain command"))
 	}
 	return nil

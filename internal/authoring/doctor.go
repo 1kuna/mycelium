@@ -121,7 +121,7 @@ func DiagnoseProject(ctx context.Context, adapter, entry string, authority func(
 	} else {
 		add("source cleanliness", "ready", "", "source satisfies run's source contract")
 	}
-	if len(p.Check) == 0 && p.Native == nil {
+	if len(p.Check) == 0 && len(p.Variants) == 0 {
 		add("result acceptance", "advice", "consumer", "declare checks.result to verify application output after download; doctor does not execute it")
 	} else {
 		add("result acceptance", "ready", "", "result checks are declared; doctor does not execute them")
@@ -144,11 +144,9 @@ func DiagnoseProject(ctx context.Context, adapter, entry string, authority func(
 		checks[len(checks)-1].Evidence = err.Error()
 		return finish()
 	}
-	if request.Recipe == nil {
-		if err := request.Spec.Validate(); err != nil {
-			add("adapter", "blocked", "consumer", "correct the entry job fields: "+err.Error())
-			return finish()
-		}
+	if err := request.Spec.Validate(); err != nil {
+		add("adapter", "blocked", "consumer", "correct the entry job fields: "+err.Error())
+		return finish()
 	}
 	for _, finding := range local.Findings {
 		addFinding("dependencies: ", finding)

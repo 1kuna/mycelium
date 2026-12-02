@@ -136,31 +136,29 @@ func pooledEvidenceKey(j *Job, m *Machine) memoryEvidenceKey {
 }
 
 func pooledEvidenceReference(j *Job, m *Machine) (memoryEvidenceKey, WorkReference) {
-	var extension *Extension
-	if j.Spec.extensionJob() {
-		extension = qualifiedExtension(j, m)
-	}
-	return pooledEvidenceKeyForExtension(j, m, extension)
+	return pooledEvidenceKeyForVariant(j, m, jobVariant(j, m))
 }
 
-func pooledEvidenceKeyForExtension(j *Job, m *Machine, extension *Extension) (memoryEvidenceKey, WorkReference) {
+// Learned memory for a variant job is keyed by its recipe digest, work and
+// variant reference; a translated registration keeps its previous keys.
+func pooledEvidenceKeyForVariant(j *Job, m *Machine, v *Variant) (memoryEvidenceKey, WorkReference) {
 	target := machineTarget(m)
 	if j.Spec.Needs.cpuOnly() {
 		target.Platform = "cpu"
 	}
-	configuration := memoryConfiguration(j.Spec.Needs, j.Spec.Args, j.Spec.Program)
+	configuration := memoryConfiguration(j.Spec.Needs, j.Spec.Args)
 	key := ObservationKey{Concurrency: 1, BatchSize: 1}
 	identity := *j
-	if j.Spec.extensionJob() {
-		if e := extension; e != nil {
-			identity.Extension = &ExtensionSelection{Digest: e.Digest}
-			key.ExtensionDigest = e.Digest
-			if variant := e.variant(target); variant != nil {
-				key.Reference = variant.References[j.Spec.workType()]
+	if j.Spec.hasVariants() {
+		if v != nil {
+			t := v.Target
+			identity.Variant = &t
+			key.ExtensionDigest = variantDigest(j.Spec)
+			if v.Reference != nil {
+				key.Reference = *v.Reference
 			}
 		}
 		key.Work = j.Spec.workType()
-		key.Check = j.Spec.ExtensionCheck != nil
 	} else {
 		key.Work = profileMemoryIdentityForConfiguration(j, configuration)
 	}
@@ -210,11 +208,8 @@ func (q *Queue) resolvePooledSize(j *Job, m *Machine) pooledCandidateSize {
 	if n.MinHostMemoryGB < fleetStartProbeRAM && q.fleetStartReservation(j) != nil {
 		n.MinHostMemoryGB = fleetStartProbeRAM
 	}
-	var extension *Extension
-	if j.Spec.extensionJob() {
-		extension = qualifiedExtension(j, m)
-	}
-	key, ref := pooledEvidenceKeyForExtension(j, m, extension)
+	variant := jobVariant(j, m)
+	key, ref := pooledEvidenceKeyForVariant(j, m, variant)
 	hostHint, deviceHint := admissionMemoryHints(j)
 	if !n.cpuOnly() && m.UnifiedMemory {
 		hostHint += deviceHint
@@ -222,14 +217,12 @@ func (q *Queue) resolvePooledSize(j *Job, m *Machine) pooledCandidateSize {
 	evidence := q.currentMemoryEvidence()
 	ramReach, _, ramKnown := q.memoryReach(m, "ram")
 	pools := MemoryPools{Platform: key.Platform, KeepGB: q.pooledKeep(m), MinimumGB: n.MinHostMemoryGB, MeasuredRAM: measuredRAMOffer(m, n)}
-	if extension != nil {
-		if v := extension.variant(machineTarget(m)); v != nil {
-			// The worker lowers this frozen variant against the resolved
-			// reservation. Its biggest member cap must fit that envelope.
-			pools.MinimumGB = max(pools.MinimumGB, v.Execution.Main.MemoryGB)
-			for _, sidecar := range v.Execution.Sidecars {
-				pools.MinimumGB = max(pools.MinimumGB, sidecar.MemoryGB)
-			}
+	if v := variant; v != nil {
+		// The worker lowers this frozen variant against the resolved
+		// reservation. Its biggest member cap must fit that envelope.
+		pools.MinimumGB = max(pools.MinimumGB, v.Execution.Main.MemoryGB)
+		for _, sidecar := range v.Execution.Sidecars {
+			pools.MinimumGB = max(pools.MinimumGB, sidecar.MemoryGB)
 		}
 	}
 	if m.UnifiedMemory {
@@ -1318,7 +1311,7 @@ func (s Spec) memoryOmitted() bool {
 		return false // Submission reports the invalid field itself.
 	}
 	n := s.Needs
-	return !s.extensionJob() && n.Memory == "" && (!n.cpuOnly() && n.MemoryGB <= 0 || n.cpuOnly() && n.HostMemoryGB <= 0)
+	return !s.hasVariants() && n.Memory == "" && (!n.cpuOnly() && n.MemoryGB <= 0 || n.cpuOnly() && n.HostMemoryGB <= 0)
 }
 
 // Omitted memory means auto: agents state needs, Mycelium learns footprints.
@@ -1331,19 +1324,15 @@ func (q *Queue) defaultMemory(s *Spec) error {
 	return nil
 }
 
-// Plain jobs share memory evidence by project and name, extension jobs by
-// extension and work type, across configurations. It only bounds a first run.
+// Plain jobs share memory evidence by project and name, variant jobs by
+// recipe digest and work, across configurations. It only bounds a first run.
 func memoryFamily(j *Job) string {
-	if j.Spec.extensionJob() {
+	if j.Spec.hasVariants() {
 		digest := ""
-		if j.Extension != nil {
-			digest = j.Extension.Digest
+		if j.Variant != nil {
+			digest = variantDigest(j.Spec)
 		}
-		work := j.Spec.workType()
-		if j.Spec.ExtensionCheck != nil {
-			work = "check:" + work // checks and workloads learn separately (#618)
-		}
-		return identityHash(struct{ Extension, Work string }{digest, work})
+		return identityHash(struct{ Extension, Work string }{digest, j.Spec.workType()})
 	}
 	return identityHash(struct{ Project, Name string }{j.Spec.Project, j.Spec.Name})
 }

@@ -311,10 +311,7 @@ func (q *Queue) authorizeLaunchWithCustody(ctx context.Context, request workerLa
 				reject("production_preparation_release")
 				return nil
 			}
-			exclusive := target.GPU != "cpu" && slices.ContainsFunc(j.Extensions, func(e Extension) bool {
-				return extensionPreparationKey(e, target) == p.Key
-			})
-			if !q.preparationAvailable(target, exclusive) {
+			if !q.preparationAvailable(target, false) {
 				reject("production_preparation_capacity")
 				return nil
 			}

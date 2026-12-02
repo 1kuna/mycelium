@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"runtime"
 	"sync"
 	"time"
 
@@ -174,21 +173,6 @@ func startDev(c DevConfig, configureQueue func(*Queue)) (*Dev, error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	d := &Dev{Queue: q, URL: "http://" + listener.Addr().String(), cancel: cancel, errors: make(chan error, c.Workers+2), workers: make(map[string]time.Time), stopped: ctx.Done()}
 	d.client = Client{URL: d.URL, Token: c.Token}
-	targets := []ExtensionCheckTarget{}
-	for i := 0; i < c.Workers; i++ {
-		cache, err := filepath.Abs(filepath.Join(filepath.Dir(c.Database), "workers", fmt.Sprintf("fake-%d", i+1), "environment-cache"))
-		if err != nil {
-			listener.Close()
-			memoryGuard.Close()
-			q.Close()
-			cancel()
-			return nil, err
-		}
-		for device := 0; device < c.Devices; device++ {
-			targets = append(targets, ExtensionCheckTarget{Host: c.HostID, Platform: c.GPU, Device: fmt.Sprint(device), EnvironmentCache: cache, OS: runtime.GOOS, Arch: runtime.GOARCH})
-		}
-	}
-	clock.targets = targets
 	handler := API{Queue: q, Token: c.Token}.Handler()
 	if c.WorkerTrace != nil {
 		handler = c.WorkerTrace.wrap(handler)

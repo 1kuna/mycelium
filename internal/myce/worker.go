@@ -121,9 +121,7 @@ type Worker struct {
 	nativeListenerProbe     func(port string, group int) error
 
 	LogRetention time.Duration
-	// Zero uses DefaultExtensionRetention; negative keeps every registration.
-	ExtensionRetention time.Duration
-	Unit               string
+	Unit         string
 
 	SuperviseProcess bool
 	// Restart ends a foreground worker the way an installed service stop does:
@@ -593,7 +591,7 @@ func (w Worker) startContext(ctx context.Context, s *workerStore, j Job) (starte
 	if j.Spec.Needs.cpuOnly() {
 		w.Machine.GPU, w.Machine.Device, w.DeviceBinding = "cpu", "0", ""
 	}
-	if !j.Spec.extensionJob() {
+	if !j.Spec.hasVariants() {
 		if err := lowerExecution(&j.Spec); err != nil {
 			return nil, err
 		}
@@ -612,10 +610,11 @@ func (w Worker) startContext(ctx context.Context, s *workerStore, j Job) (starte
 	}
 	phaseDone(nil)
 	phaseDone = stagingMeasure(ctx, stageExtensionEnvironment)
-	extensionEnv, extensionRelease, extensionErr := w.prepareExtensionExecution(&j)
+	extensionEnv, extensionErr := w.prepareVariantExecution(&j)
 	if extensionErr != nil {
 		return nil, s.startFailure(j, environmentFailed, extensionErr)
 	}
+	var extensionRelease func()
 	extensionStarted := false
 	defer func() {
 		if !extensionStarted && extensionRelease != nil {
@@ -716,7 +715,7 @@ func (w Worker) startContext(ctx context.Context, s *workerStore, j Job) (starte
 	if err := checkPayloadMachOLinkage(ctx, machineTarget(&w.Machine), executionWork); err != nil {
 		return nil, err
 	}
-	executionWorkdir, extensionErr = privateNativeExtension(&j, extensionEnv, executionWork, executionWorkdir)
+	extensionRelease, extensionErr = w.bindVariantSource(&j, extensionEnv, executionWork, &executionWorkdir)
 	if extensionErr != nil {
 		return nil, s.startFailure(j, environmentFailed, extensionErr)
 	}
@@ -768,6 +767,11 @@ func (w Worker) startContext(ctx context.Context, s *workerStore, j Job) (starte
 	}
 	if err != nil {
 		return nil, s.startFailure(j, launchRefused, err)
+	}
+	if err := w.runVariantSetup(withLaunchGate(w.launchContext(), func(ctx context.Context) error {
+		return w.authorizeLaunchContext(ctx, launch)
+	}), &j, extensionEnv); err != nil {
+		return nil, s.startFailure(j, environmentFailed, err)
 	}
 	timing.enter(launchCheckpoint)
 	prepare := workerCheckpointPrepare
@@ -867,7 +871,7 @@ func (w Worker) startContext(ctx context.Context, s *workerStore, j Job) (starte
 		if w.environmentCache == nil {
 			return nil, s.startFailure(j, environmentFailed, errors.New("environment builder unavailable"))
 		}
-		r.readyOnly = j.CommandDiscovery != nil || j.Spec.extensionJob() || w.Machine.SharedHost != nil
+		r.readyOnly = j.CommandDiscovery != nil || j.Spec.hasVariants() || w.Machine.SharedHost != nil
 		buildCtx := context.WithValue(ctx, preparationCustodyKey{}, s.retainPreparation)
 		j.ExecutionEvidence.EnvironmentPreparation = executionMayHaveRun
 		environmentPath, release, err = w.environmentCache.Acquire(withLaunchGate(buildCtx, func(ctx context.Context) error {
@@ -1055,11 +1059,7 @@ func (w Worker) startContext(ctx context.Context, s *workerStore, j Job) (starte
 		env["MYCE_CHECKPOINT_INTERRUPTION_SECONDS"] = strconv.FormatFloat(j.CheckpointInterruptionSeconds, 'g', -1, 64)
 	}
 	env["MYCE_PROGRESS_FILE"] = applicationProgressFile(s.dir, j)
-	if j.Spec.Program != nil {
-		env["MYCE_USAGE_FILE"] = programUsageFile(s.dir, identity)
-	} else {
-		delete(env, "MYCE_USAGE_FILE")
-	}
+	delete(env, "MYCE_USAGE_FILE")
 	delete(env, "MYCE_TOKEN")
 	jobCPUEnvironment(env, w.Machine.SharedHost, j.Spec.Needs.cores())
 	// TMPDIR is worker-owned, even when run.env or activation supplied one.
@@ -1453,10 +1453,6 @@ func (w Worker) startContext(ctx context.Context, s *workerStore, j Job) (starte
 		// Payload success is independent of physical release. Uncertain cleanup
 		// retains custody while normal output checks and publication proceed.
 		result.Success = oomErr == nil && launchErr == nil && waitErr == nil && syncErr == nil && closeErr == nil
-		if j.Spec.Program != nil {
-			collectProgramUsage(&result, cmd.ProcessState, programUsageFile(s.dir, identity))
-			result.OutOfMemory = result.OutOfMemory || (oomErr != nil && strings.HasPrefix(ceilingDiagnostic(oomErr.Error(), ""), "exceeded its "))
-		}
 		if errors.Is(oomErr, errMemoryPoolExhausted) {
 			result.ExecutionCause = &RuntimeCause{Operation: "command", Class: "memory_pressure"}
 			result.Interrupted = true
@@ -1769,9 +1765,6 @@ func (w Worker) Run(stop context.Context) error {
 	w.batchMemory = &atomic.Uint64{}
 	if s.state.Job != nil {
 		w.batchMemory.Store(math.Float64bits(s.state.Job.Spec.Needs.MemoryGB))
-	}
-	if w.ExtensionRetention == 0 {
-		w.ExtensionRetention = DefaultExtensionRetention
 	}
 	if w.LogRetention == 0 {
 		w.LogRetention = DefaultLogRetention

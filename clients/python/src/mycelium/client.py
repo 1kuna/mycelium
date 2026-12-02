@@ -471,7 +471,7 @@ class Client:
             "User-Agent": USER_AGENT})
         budget = self.timeout if timeout is None else timeout
         end = None if budget is None else self._clock.monotonic() + budget
-        replay_safe = method == "POST" and (path in {"/api/wait", "/api/resolve", "/api/files/preflight", "/api/extensions"}
+        replay_safe = method == "POST" and (path in {"/api/wait", "/api/resolve", "/api/files/preflight"}
                                             or path == "/api/jobs" and bool(body and body.get("submission_key")))
         def attempt(remaining: float | None) -> Any:
             def run() -> Any:
@@ -613,8 +613,11 @@ class Client:
             outputs: str | Path, key: str, project: str, class_: str = "",
             after: Mapping[str, Any] | None = None,
             timeout: float | None = None) -> dict[str, Any]:
-        """Upload, submit/wait by key, and download the extension's declared outputs.
+        """Upload, submit/wait by key, and download a registered extension's outputs.
 
+        Deprecated, for one release: the queue translates the previous release's
+        registered extension into an entry job. Convert the extension once with
+        ``myce adapter convert --extension DIR`` and use ``run_entry``.
         Retry identical inputs/extension/project/class/key after a lost response.
         Returns the accepted job; failures include a short-ID log command.
         """

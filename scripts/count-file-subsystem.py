@@ -8,7 +8,7 @@ from pathlib import PurePosixPath
 
 
 QUEUE_FILES = re.compile(
-    r"blob|cache|checkpoint|disk_headroom|extension_files|failure_artifacts|"
+    r"blob|cache|checkpoint|disk_headroom|attempt_files|failure_artifacts|"
     r"file|input_staging|jobfiles_|log_retention|model_files|model_snapshot|"
     r"nas_input|output|scratch_retention|shared_input|storage_accounting|"
     r"storage_pressure|upload|worker_cache|worker_data|worker_disk|worker_file"

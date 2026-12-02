@@ -48,7 +48,7 @@ func cpuWorkIdentity(j *Job) string {
 		Run                      RunSpec
 		Execution                *ExecutionSpec
 		Args                     []string
-		Program                  *Program
+		Program                  *struct{} // Retired program jobs; null keeps learned identities.
 		Files                    FileManifest
 		Shared                   map[string]SharedInput
 		Models                   map[string]ModelSnapshot
@@ -57,7 +57,7 @@ func cpuWorkIdentity(j *Job) string {
 		Outputs                  map[string]string
 		MemoryLimit              *float64
 		PrepareSource, Resumable bool
-	}{s.Project, s.Name, s.Isolation, s.Run, s.Execution, s.Args, s.Program, s.Files, s.SharedInputs,
+	}{s.Project, s.Name, s.Isolation, s.Run, s.Execution, s.Args, nil, s.Files, s.SharedInputs,
 		s.ModelSnapshots, s.Environment, j.EnvironmentRecipes, s.Outputs, s.MemoryLimitGB, s.PrepareSource, s.Resumable})
 }
 
@@ -82,7 +82,7 @@ func (q *Queue) cpuDemandKey(j *Job, m *Machine) *ObservationKey {
 	if j.MemoryFallback != nil {
 		needs.HostMemoryGB, needs.MemoryGB = j.MemoryFallback.HostMemoryGB, j.MemoryFallback.MemoryGB
 	}
-	key, _ := referenceObservationKey(Extension{}, m, WorkReference{}, "cpu-demand:"+work, needs, nil, nil, "cpu", m.ExtensionFingerprint)
+	key, _ := referenceObservationKey("", nil, m, WorkReference{}, "cpu-demand:"+work, needs, nil, "cpu", m.ExtensionFingerprint)
 	key.RepeatedWork = work
 	key.Environment = environmentKey(j, m)
 	key.Configuration = identityHash(struct {

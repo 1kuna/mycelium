@@ -311,7 +311,7 @@ def select(base):
             continue
         cli_client_source = path.parent == pathlib.Path('internal/myce') and path.name in (
             'client_authority.go', 'client_local_files.go', 'client_logs.go',
-            'dev_command.go', 'extension_skeleton.go', 'extension_local_workflow.go', 'file_import_client.go',
+            'dev_command.go', 'file_import_client.go', 'variant_launch.go',
             'invite_creation.go',
         )
         if cli_client_source:

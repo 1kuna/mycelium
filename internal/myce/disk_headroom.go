@@ -347,7 +347,7 @@ func diskVolumeDemand(j *Job, v DiskVolume, work diskWork, machines ...*Machine)
 				demand.add(diskCheckpoint, max(checkpointDiskBytes(j, work.useHints), work.checkpoint))
 			}
 		case "environment":
-			relevant = relevant || j.Spec.Environment.Key() != "" || j.Spec.extensionJob() || work.environment > 0
+			relevant = relevant || j.Spec.Environment.Key() != "" || j.Spec.hasVariants() || work.environment > 0
 			demand.add(diskEnvironment, work.environment)
 		case "model-cache":
 			relevant = relevant || j.Spec.Needs.Model != ""

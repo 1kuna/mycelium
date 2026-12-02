@@ -55,7 +55,7 @@ func (q *Queue) recordNativeIsolationRefusal(j *Job, r Result) {
 	j.NativeIsolationRefusals[host] = NativeIsolationRefusal{Check: j.ExecutionCause.LaunchRefusal, Machine: r.Machine, Attempt: r.Attempt, At: q.clock.Now()}
 }
 
-// A busy host or one still qualifying a compatible extension is a route.
+// A busy host is a route.
 // Use the existing permanent-capacity view so that temporary load does not
 // turn a host-local refusal into an operator pause.
 func (q *Queue) nativeIsolationAlternative(j *Job) bool {
@@ -71,10 +71,6 @@ func (q *Queue) nativeIsolationAlternative(j *Job) bool {
 			return true
 		}
 		alternate = fit.failures == 0 || fit.failures == 1 && fit.first == "shared input cache" && target.SharedInputCache == nil
-		if !alternate && fit.first == "extension" {
-			state, _ := q.resolveQualification(&probe, target)
-			alternate = state != "unavailable"
-		}
 		return !alternate
 	})
 	return alternate

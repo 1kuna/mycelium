@@ -18,7 +18,7 @@ func (c *EnvironmentCache) installPixi(ctx context.Context, r EnvironmentRecipe,
 	if name == "" {
 		name = "default"
 	}
-	if !extensionName.MatchString(name) {
+	if !workName.MatchString(name) {
 		return errors.New("invalid pixi environment name")
 	}
 	manifest := filepath.Join(dir, "pixi.toml")

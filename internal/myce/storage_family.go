@@ -29,7 +29,7 @@ func (q *Queue) hasStorageProgram(j *Job) bool {
 }
 
 func storageProgram(s Spec) string {
-	if s.extensionJob() {
+	if s.hasVariants() {
 		return s.workType()
 	}
 	if _, ok := s.Files[".myce-source.tar"]; ok {

@@ -74,7 +74,7 @@ func PlanSubmission(ctx context.Context, root string, p SelectedEntry, data []by
 		}
 		p.Deadline = &d
 	}
-	if p.Native == nil && len(p.Targets) == 0 && !myce.WantsCommandDiscovery(p.Spec) && IsProduction(p.Spec) {
+	if len(p.Variants) == 0 && len(p.Targets) == 0 && !myce.WantsCommandDiscovery(p.Spec) && IsProduction(p.Spec) {
 		return SubmissionPlan{}, submissionError(64, "entry_invalid: "+ProductionTargetsRequired)
 	}
 	for _, advice := range p.PlacementAdvisories() {
@@ -224,9 +224,8 @@ func (plan *SubmissionPlan) Identify(ctx context.Context, key string) (string, e
 }
 
 type FrozenSubmission struct {
-	Spec      myce.Spec
-	Uploads   map[string]string
-	Extension *myce.Extension
+	Spec    myce.Spec
+	Uploads map[string]string
 }
 
 // Freeze writes verified upload bytes into a private staging directory owned by
@@ -245,7 +244,7 @@ func (plan SubmissionPlan) Freeze(ctx context.Context, stage, key string) (Froze
 	s := p.Spec
 	s.SharedInputs = maps.Clone(s.SharedInputs)
 	s.AuthoringOrigin = myce.OriginAdapter
-	s.RequireTarget = p.Native == nil
+	s.RequireTarget = len(p.Variants) == 0
 	s.Files = myce.FileManifest{".myce-source.tar": myce.FileRef(ref)}
 	// Every frozen entry prepares source and input overlays on the worker
 	// before prelaunch. Existing receipts retain their frozen wire spec.
@@ -281,13 +280,11 @@ func (plan SubmissionPlan) Freeze(ctx context.Context, stage, key string) (Froze
 		s.SharedInputs[name] = input
 		uploads["shared/"+name] = filepath.Base(frozen)
 	}
-	if p.Native != nil {
-		e, err := FreezeExtension(*p.Native, source)
-		if err != nil {
+	if len(s.Variants) > 0 {
+		s.Variants = slices.Clone(s.Variants)
+		if err := attachVariantLocksFromArchive(&s, source); err != nil {
 			return FrozenSubmission{}, submissionError(64, "adapter_invalid: "+err.Error())
 		}
-		p.Native = &e
-		s.Extension, s.ExtensionDigest = e.Name+"@"+e.Version, e.Digest
 	}
 	s.ProfileMemory = Digest(struct {
 		Run    myce.RunSpec
@@ -320,7 +317,7 @@ func (plan SubmissionPlan) Freeze(ctx context.Context, stage, key string) (Froze
 	// Reuse native staging: extract once, then replace source paths with
 	// explicit inputs before linkage checks and before any member launches.
 	s.PrepareSource = true
-	if p.Native != nil {
+	if len(s.Variants) > 0 {
 		s.ProfileMemory = ""
 		s.Args = append(slices.Clone(s.Args), args...)
 		s.Run = myce.RunSpec{}
@@ -339,7 +336,7 @@ func (plan SubmissionPlan) Freeze(ctx context.Context, stage, key string) (Froze
 	if err = s.Validate(); err != nil {
 		return FrozenSubmission{}, submissionError(64, "entry_invalid: "+err.Error())
 	}
-	return FrozenSubmission{Spec: s, Uploads: uploads, Extension: p.Native}, nil
+	return FrozenSubmission{Spec: s, Uploads: uploads}, nil
 }
 
 func identifySubmissionFile(ctx context.Context, path string) (myce.FileRef, error) {

@@ -281,7 +281,7 @@ func (q *Queue) sharedInputClaims(m *Machine) map[string]SharedInput {
 // target is relevant. The unresolved platform union is not a CPU-only test.
 func sharedInputCandidates(j *Job, m *Machine) []*Job {
 	var out []*Job
-	for _, candidate := range extensionJobs(j, m, false) {
+	for _, candidate := range variantJobs(j, m) {
 		s := candidate.Spec
 		if !jobTargetMatches(candidate, m) || !deviceAllowed(candidate, m) {
 			continue

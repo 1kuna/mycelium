@@ -708,11 +708,7 @@ its selected source. Use `myce run --class CLASS -- COMMAND` to set a job
 class for an inline command. Use
 `myce init` for new entries and `myce adapter convert` for existing
 profiles. Use `myce dev --workers N` to vary worker count in a disposable queue
-with one fake GPU per worker. `myce extension init FOLDER` scaffolds an
-version 1 extension for the local OS and architecture. Use `--name` and
-`--gpu` to set its name and backend, then edit the command, check and outputs
-in `extension.yaml`. Run `myce extension check` on the target worker to
-qualify it.
+with one fake GPU per worker.
 
 ### Shared interactive hosts
 

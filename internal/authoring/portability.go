@@ -4,14 +4,15 @@ import (
 	"context"
 	"errors"
 	"os"
+	"path/filepath"
 	"slices"
 
 	"mycelium/internal/myce"
 )
 
 // ReadPortability combines the queue view with local adapter metadata.
-func ReadPortability(ctx context.Context, open func() (myce.Client, error), adapter, entry, extension, project string) (myce.PortabilityReport, error) {
-	request := myce.PortabilityRequest{Extension: extension, Project: project}
+func ReadPortability(ctx context.Context, open func() (myce.Client, error), adapter, entry, project string) (myce.PortabilityReport, error) {
+	request := myce.PortabilityRequest{Project: project}
 	var placementAdvice []string
 	var linkage SubmitterFindings
 	var report myce.PortabilityReport
@@ -41,15 +42,30 @@ func ReadPortability(ctx context.Context, open func() (myce.Client, error), adap
 			return report, err
 		}
 		InspectSourceLinkage(root, p.Source, &linkage)
-		if p.Native != nil {
-			request.Recipe = p.Native
-			request.SourceUnverified = !BundleNativeMetadata(p.Native, p.Source, root)
+		if len(p.Variants) > 0 {
+			// Advice reads lock bytes from a declared directory source only;
+			// other sources stay unverified rather than reading working-tree bytes.
+			request.SourceUnverified = p.Source.Directory == ""
+			if !request.SourceUnverified {
+				directory := p.Source.Directory
+				if !filepath.IsAbs(directory) {
+					directory = filepath.Join(root, directory)
+				}
+				read := func(name string) ([]byte, bool) {
+					b, err := os.ReadFile(filepath.Join(directory, filepath.FromSlash(name)))
+					return b, err == nil
+				}
+				all := func() (map[string][]byte, error) {
+					return nil, errors.New("whole-source environments are not inspected by advice")
+				}
+				_ = attachVariantLocks(&p.Spec, read, all)
+			}
 		} else {
 			// Plain commands submit these project-root lock bytes independently
 			// of the source archive. Diagnose missing bytes in the report.
 			_ = AttachEnvironmentLock(&p.Spec, root)
-			request.Spec = &p.Spec
 		}
+		request.Spec = &p.Spec
 	}
 	client, err := open()
 	if err != nil {

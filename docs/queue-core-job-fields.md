@@ -19,7 +19,7 @@ reopen, write-back and worker checks pass.
 
 | Treatment | Source or purpose | Fields |
 | --- | --- | --- |
-| Fact | Submission identity and execution contract | `Batch`, `CommandDiscovery`, `Dependency`, `EntryCoverage`, `EnvironmentLock`, `EnvironmentRecipes`, `ExecutionRelease`, `Extensions`, `FanOut`, `Front`, `ID`, `ModelEnvironmentKey`, `ModelEnvironmentNeedsSource`, `OwnerFrozen`, `Queued`, `ResolvedModelSnapshots`, `SidecarEnvironmentRecipes`, `Spec`, `StartByExplicit`, `StartWindow` |
+| Fact | Submission identity and execution contract | `Batch`, `CommandDiscovery`, `Dependency`, `EntryCoverage`, `EnvironmentLock`, `EnvironmentRecipes`, `ExecutionRelease`, `FanOut`, `Front`, `ID`, `ModelEnvironmentKey`, `ModelEnvironmentNeedsSource`, `OwnerFrozen`, `Queued`, `ResolvedModelSnapshots`, `SidecarEnvironmentRecipes`, `Spec`, `StartByExplicit`, `StartWindow` |
 | Fact | Job and attempt state. Store assignment facts on the attempt when the current field duplicates them. | `AllocatedDevices`, `AssignedAt`, `Attempt`, `CleanupCause`, `Completion`, `Copies`, `DiagnosticCode`, `ExecutionCause`, `ExecutionEvidence`, `Extension`, `FaultEvidence`, `FinishedAt`, `HealthRecovery`, `LastHealthAlertAttempt`, `LastStopOutcome`, `Machine`, `NativeCheckFailures`, `Progress`, `Reason`, `ReleaseConfirmed`, `Session`, `StartedAt`, `State`, `StopAt`, `WorkerDataCleanup` |
 | Fact | Owner requests, retry counts, backoffs and launch fences | `AdmissionRequeues`, `CancellationScope`, `CancelledAt`, `Control`, `HostAvoidance`, `InfrastructureRetries`, `LaunchCapacityWait`, `Losses`, `MaintenanceResume`, `NativeIsolationRefusals`, `OOMRetries`, `Pause`, `PauseRevision`, `PayloadDiskWait`, `PreemptionCount`, `ProductionBackoff`, `RequeuedByOperator`, `ScarceHostYield`, `StartCapacityBudget`, `StartCapacityWaiting`, `Starts`, `YieldGeneration`, `YieldPause` |
 | Fact | Accepted references, file custody or retained compatibility state | `Checkpoint`, `CheckpointExpired`, `CheckpointInputExpiries`, `CheckpointMigration`, `CheckpointMirrors`, `CheckpointTarget`, `Delivery`, `EnvironmentFailureLog`, `FileCheckpoints`, `FileReclamation`, `FileTransport`, `FilesExpired`, `LegacyCheckpointLayout`, `LocalCheckpointGeneration`, `OutputAdmissionPending`, `OutputFiles`, `OutputRefs`, `OutputReservationBytes`, `PendingOutputRefs`, `RecoveredResults`, `ResumeFiles` |
@@ -37,7 +37,7 @@ copy can hold capacity even when the job has a later attempt.
 
 | Treatment | Source or purpose | Fields |
 | --- | --- | --- |
-| Fact | Attempt identity and custody | `AllocatedDevices`, `Attempt`, `Extension`, `Machine`, `ProcessID`, `Recoverable`, `Session` |
+| Fact | Attempt identity and custody | `AllocatedDevices`, `Attempt`, `Machine`, `ProcessID`, `Recoverable`, `Session`, `Variant` |
 | Fact | Transitions, causes and loss | `LossCharged`, `MoveReason`, `PriorityStop`, `ReleaseConfirmed`, `ReleaseReason`, `ReleasedAt`, `StartedAt`, `StopBackoffUntil`, `StopCause`, `StopRequestedAt`, `StoppedAt` |
 | Fact | Progress and measurements | `CPUDemand`, `CheckpointSaveSeconds`, `Liveness`, `Memory`, `Progress` |
 

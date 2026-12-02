@@ -136,11 +136,6 @@ func Run(ctx context.Context, options Options, notices io.Writer) (*Receipt, err
 		if err != nil {
 			return nil, err
 		}
-		if frozen.Extension != nil {
-			if err = save(filepath.Join(stage, "extension.json"), frozen.Extension); err != nil {
-				return nil, err
-			}
-		}
 		r = Receipt{Key: key, Nonce: rand.Text(), Project: p.Project, Intent: plan.Intent, Status: "intent", Spec: frozen.Spec, Uploads: frozen.Uploads}
 		if err = save(filepath.Join(stage, "receipt.json"), r); err != nil {
 			return nil, err
@@ -192,19 +187,6 @@ func Run(ctx context.Context, options Options, notices io.Writer) (*Receipt, err
 			r.ImportFailure = nil
 			if err = save(receiptPath, r); err != nil {
 				return nil, err
-			}
-		}
-		if r.Spec.Extension != "" {
-			var e myce.Extension
-			if err = ReadJSON(filepath.Join(dir, "extension.json"), &e); err != nil {
-				return nil, err
-			}
-			var registration myce.ExtensionRegistration
-			if err = c.Call(ctx, "POST", "/api/extensions", e, &registration); err != nil {
-				return retained(&r, 69, "queue_unavailable: frozen adapter registration unconfirmed; intent retained")
-			}
-			for _, warning := range registration.Warnings {
-				fmt.Fprintln(notices, "portability advisory: "+warning)
 			}
 		}
 		j, e := c.Submit(ctx, r.Spec)

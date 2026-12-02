@@ -126,7 +126,7 @@ func AdvancedStatus(s *Spec) *Advanced {
 // cpuFallback reports the MY-54 opt-in for plain GPU work. Extension work runs
 // only on its declared variants; a CPU variant is how it runs on CPU.
 func (s Spec) cpuFallback() bool {
-	return s.AllowCPUFallback && !s.Needs.cpuOnly() && !s.extensionJob() && !s.hardBackendPin(s.Needs.Platform.Required)
+	return s.AllowCPUFallback && !s.Needs.cpuOnly() && !s.hasVariants() && !s.hardBackendPin(s.Needs.Platform.Required)
 }
 
 // platformFits is the structural backend test for one target. GPU work never
@@ -152,7 +152,7 @@ func validateCPUFallback(s Spec) error {
 		return nil
 	}
 	switch {
-	case s.extensionJob():
+	case s.hasVariants():
 		return errors.New("advanced.allow_cpu_fallback applies to plain commands; extension work runs on CPU through a declared cpu variant")
 	case s.Needs.MinDeviceMemoryGB > 0:
 		return errors.New("advanced.allow_cpu_fallback cannot accompany a hard device memory minimum")

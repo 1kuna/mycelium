@@ -1,0 +1,4 @@
+{
+  "code": "extension_retired",
+  "error": "extensions are retired; adapter entries with variants replace them (MY-22): kind and program selectors no longer pick an implementation; convert it once: myce adapter convert --extension EXTENSION_FOLDER --project example --out .mycelium/converted.yaml --apply, move the entry into .mycelium/adapter.yaml, then submit with myce run --entry sample (docs/adapter.md#move-extensions-to-entries)"
+}

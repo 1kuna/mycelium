@@ -129,6 +129,9 @@ type state struct {
 	Front    int64               `json:"front"`
 }
 type Queue struct {
+	// Live previous-release jobs translated at load, settled at startup.
+	legacyTranslated        []string
+	legacyFailures          map[string]string
 	sharedWriter            *sharedQueueWriter // Set only for an active shared-queue proof turn.
 	uploadLocks             tus.Locker         // A shared member's in-memory tus locks; nil uses lock files.
 	diskHost                string             // Physical hostname for co-located disk relief.
@@ -559,6 +562,7 @@ func openQueue(path, root string, clock Clock, shared *sharedQueueWriter, lock *
 		db.Close()
 		return nil, err
 	}
+	q.translateStoredJobs()
 	if shared == nil {
 		q.memoryEvidence, err = loadMemoryEvidence(db, q.s)
 	} else {
@@ -607,6 +611,7 @@ func openQueue(path, root string, clock Clock, shared *sharedQueueWriter, lock *
 	var migratedMemoryBudgets []string
 	if err = q.update(func() error {
 		migratedMemoryBudgets = q.migrateDedicatedMemoryBudgets()
+		q.settleTranslatedJobs()
 		return nil
 	}); err != nil {
 		db.Close()
@@ -746,7 +751,7 @@ func (q *Queue) sharedFileHold(j *Job) bool { return !q.sharedFilesReady() && jo
 
 func jobNeedsSharedFiles(j *Job) bool {
 	return needsCheckpoint(j) || j.Spec.ephemeral() ||
-		len(j.Spec.Files)+len(j.Spec.SharedInputs)+len(j.Spec.ModelSnapshots) != 0 || j.Spec.extensionJob() ||
+		len(j.Spec.Files)+len(j.Spec.SharedInputs)+len(j.Spec.ModelSnapshots) != 0 || j.Spec.hasVariants() ||
 		j.storedFileResults() && len(j.Spec.Outputs) != 0 || jobHasFrozenFiles(j)
 }
 
@@ -875,11 +880,18 @@ func (q *Queue) submitContext(ctx context.Context, s Spec, committed func()) (_ 
 	for _, ref := range files {
 		fileRefs[ref] = true
 	}
+	// Only translation of a previous-release registration sets these.
+	s.SourceBundle, s.VariantDigest = nil, ""
 	unlockRequest := requestLock(ctx, &q.mu)
 	store, ready := q.files, q.sharedFilesReady()
 	catalog := q.environments
 	environmentRevision := q.environmentRevision
 	replay := s.SubmissionKey != "" && q.s.Submissions[submissionDigest(s.Project, s.SubmissionKey)] != nil
+	legacy, err := q.translateLegacyExtension(&s)
+	if err != nil && !replay {
+		unlockRequest()
+		return nil, err
+	}
 	if len(files) > 0 && !replay && ready && q.submitVerificationSlot == nil {
 		q.submitVerificationSlot = make(chan struct{}, 1)
 	}
@@ -899,14 +911,16 @@ func (q *Queue) submitContext(ctx context.Context, s Spec, committed func()) (_ 
 	prepared := cloneJob(&Job{Spec: s}).Spec
 	normalizationErr := normalizeResources(&prepared)
 	var executionErr error
-	if !prepared.extensionJob() {
+	if !prepared.hasVariants() {
 		executionErr = lowerExecution(&prepared)
+	} else {
+		normalizeVariantJob(&s)
 	}
 	// Plain-command validation and payload normalization need no queue state.
 	// Keep their original error ordering inside the commit: replay/cancellation
 	// and live policy/custody fences still win over preparation failures.
 	var plainValidationErr error
-	if !s.extensionJob() {
+	if !s.hasVariants() {
 		validation := s
 		if validation.memoryOmitted() {
 			validation.Needs.Memory = "auto"
@@ -939,9 +953,15 @@ func (q *Queue) submitContext(ctx context.Context, s Spec, committed func()) (_ 
 			entryCoverage = deriveEntryCoverage(prepared, recipes, discovery)
 			lockTargets, lockTargetsKnown = frozenCommandLockCoverage(prepared, recipes, sidecarRecipes)
 		}
+		if recipeErr == nil && s.hasVariants() {
+			recipeErr = snapshotVariantEnvironments(&s)
+		}
 		requiresStore = requiresStore || recipesNeedFreeze(recipes)
 		for _, side := range sidecarRecipes {
 			requiresStore = requiresStore || recipesNeedFreeze(side)
+		}
+		for _, v := range s.Variants {
+			requiresStore = requiresStore || recipesNeedFreeze(v.Environments)
 		}
 		if recipeErr == nil && !q.simulation && (ready || !requiresStore) {
 			verified := map[FileRef]bool{}
@@ -951,6 +971,12 @@ func (q *Queue) submitContext(ctx context.Context, s Spec, committed func()) (_ 
 					break
 				}
 				recipeErr = store.freezeRecipes(side, verified, ctx)
+			}
+			for _, v := range s.Variants {
+				if recipeErr != nil {
+					break
+				}
+				recipeErr = store.freezeRecipes(v.Environments, verified, ctx)
 			}
 		}
 	}
@@ -1007,16 +1033,6 @@ func (q *Queue) submitContext(ctx context.Context, s Spec, committed func()) (_ 
 			return specRejection(err)
 		}
 		submitted := s
-		extensions, e := q.resolveExtensions(&s)
-		if e != nil {
-			return rejectFieldRule("job_program_invalid", e)
-		}
-		if err := q.validateAutomaticExtensionCheck(s, extensions); err != nil {
-			return err
-		}
-		// Validate the original execution/needs, with the resolved class default.
-		// Resolution must not hide forbidden overrides or bypass deadline rules.
-		submitted.Class = s.Class
 		q.maintainFileExpiry()
 		if err := q.validatePieceSource(submitted); err != nil {
 			if isResultExpired(err) {
@@ -1025,8 +1041,11 @@ func (q *Queue) submitContext(ctx context.Context, s Spec, committed func()) (_ 
 			return rejectFieldRule("job_files_invalid", err)
 		}
 		validationErr := plainValidationErr
-		if s.extensionJob() {
+		if s.hasVariants() {
 			validationErr = submitted.Validate()
+			if _, source := s.Files[".myce-source.tar"]; validationErr == nil && s.SourceBundle == nil && (!s.PrepareSource || !source) {
+				validationErr = reject("job_files_invalid", errors.New("variant jobs carry their source as the .myce-source.tar job file (myce run --entry)"))
+			}
 		}
 		if err := validationErr; err != nil {
 			return specRejection(err)
@@ -1038,7 +1057,7 @@ func (q *Queue) submitContext(ctx context.Context, s Spec, committed func()) (_ 
 			}
 		}
 		if s.ephemeral() {
-			if err := validateEphemeralExtensions(s, extensions); err != nil {
+			if err := validateEphemeralVariants(s); err != nil {
 				return rejectFieldRule("job_worker_data_unsupported", err)
 			}
 			if store == nil {
@@ -1086,7 +1105,7 @@ func (q *Queue) submitContext(ctx context.Context, s Spec, committed func()) (_ 
 		if err != nil {
 			return err
 		}
-		if s.extensionJob() {
+		if s.hasVariants() {
 			if err := normalizeResources(&s); err != nil {
 				return err
 			}
@@ -1121,7 +1140,11 @@ func (q *Queue) submitContext(ctx context.Context, s Spec, committed func()) (_ 
 		} else {
 			id = ID()
 		}
-		j := &Job{EntryCoverage: entryCoverage, CommandDiscovery: discovery, PriorityPolicy: q.priorityMatch(s), FileTransport: q.fileCheckpoints || s.localFirst(), Extensions: extensions, SidecarEnvironmentRecipes: sidecarRecipes, EnvironmentRecipes: recipes, ID: id, Spec: s, State: "queued", Queued: q.clock.Now(), WaitingSince: q.clock.Now(), Checkpoint: q.checkpointPath(id)}
+		j := &Job{EntryCoverage: entryCoverage, CommandDiscovery: discovery, PriorityPolicy: q.priorityMatch(s), FileTransport: q.fileCheckpoints || s.localFirst(), SidecarEnvironmentRecipes: sidecarRecipes, EnvironmentRecipes: recipes, ID: id, Spec: s, State: "queued", Queued: q.clock.Now(), WaitingSince: q.clock.Now(), Checkpoint: q.checkpointPath(id)}
+		if legacy != nil {
+			// The previous release's frozen copy, kept for a queue-only rollback.
+			j.LegacyExtensions = []Extension{*legacy}
+		}
 		if target != "" {
 			j.Completion = &CompletionState{WebhookTarget: target}
 		}
@@ -1147,9 +1170,6 @@ func (q *Queue) submitContext(ctx context.Context, s Spec, committed func()) (_ 
 			if s.After == nil {
 				initializeStartDeadline(j, j.Queued)
 			}
-		}
-		if s.ExtensionCheck != nil && s.ExtensionCheck.Timeout != "" {
-			initializeStartDeadline(j, j.Queued)
 		}
 		if submitted.Needs.Memory == "auto" {
 			// Capture only submitter hints, before recipe defaults can mask an
@@ -1206,11 +1226,6 @@ func (q *Queue) submitContext(ctx context.Context, s Spec, committed func()) (_ 
 			}
 			created := q.clock.Now()
 			q.putSubmission(submissionDigest(s.Project, s.SubmissionKey), &submissionRecord{Kind: submissionBinding, Project: s.Project, Key: s.SubmissionKey, Fingerprint: fingerprint, JobID: id, Created: &created, Job: j})
-		}
-		if check := s.ExtensionCheck; check != nil && check.Reserve != nil {
-			if _, err := q.acquireReservation(ReservationRequest{ReservationOptions: *check.Reserve, Job: j.ID}); err != nil {
-				return err
-			}
 		}
 		q.maintain()
 		return q.withoutQueueMutex(func() error {
@@ -1290,12 +1305,6 @@ func (q *Queue) requeue(j *Job, why string, chargeInfrastructure bool) {
 		if !terminal(j.State) {
 			q.finishCancellation(j)
 		}
-		return
-	}
-	if automaticExtensionCheck(j) != nil && why != launchCapacityWaitReason && why != startupDeviceOOM {
-		now := q.clock.Now()
-		j.State, j.Reason, j.FinishedAt = "failed", "native check interrupted: "+why, &now
-		j.StopAt = nil
 		return
 	}
 	if j.Spec.Priority == "production" {
@@ -1444,7 +1453,6 @@ func (q *Queue) maintainPass(plan bool) {
 	if q.maintenance == nil {
 		defer func() { q.maintenance = nil }()
 	}
-	defer q.memoizeExtensionQualifications(nil)()
 	q.beginMaintenance()
 	q.maintenance.planned = plan
 	q.expireInventoryObservations()
@@ -1456,7 +1464,6 @@ func (q *Queue) maintainPass(plan bool) {
 	q.maintainSharedHosts()
 
 	q.maintainDeviceMaintenance()
-	q.maintainExtensionQualifications()
 	now := q.clock.Now()
 	for _, j := range q.liveJobs() {
 		if j.State == "queued" {
@@ -1689,7 +1696,6 @@ func (q *Queue) completeContext(ctx context.Context, r Result, worker *workerPub
 	quotaFailure := attemptDiskLimitFailure(r)
 	unlockRequest := requestReadLock(ctx, &q.mu)
 	j, err := q.completionVerificationJob(r)
-	readCheckFailure := err == nil && !terminal(j.State) && automaticExtensionCheck(j) != nil && !r.Success && !r.ReleaseOnly
 	// A quota failure remains terminal when a stop races it. Verify its opt-in
 	// diagnostics in either live state, with the same identity fences as outputs.
 	verify := err == nil && !(r.Success && wallTimeExpired(j, q.clock.Now())) && j.storedFileResults() && completionStateAllowsVerification(j, r, quotaFailure) && !cancelled(j) && (r.Success && !r.Interrupted || !r.Success && r.Diagnostics != nil && j.Spec.capturesFailure()) && !r.ReleaseOnly
@@ -1715,10 +1721,6 @@ func (q *Queue) completeContext(ctx context.Context, r Result, worker *workerPub
 		}
 	}
 	unlockRequest()
-	var checkFailure NativeCheckFailure
-	if readCheckFailure {
-		checkFailure = q.readNativeCheckFailure(ctx, r)
-	}
 	// Arbitrary checkpoint writers do not report live progress. Finalization
 	// discovers their last save before recording its resume origin or retrying.
 	var finalGeneration int64 = -1
@@ -1804,7 +1806,7 @@ func (q *Queue) completeContext(ctx context.Context, r Result, worker *workerPub
 		if j := q.s.Jobs[r.ID]; j != nil && j.Attempt == r.Attempt && j.Machine == r.Machine && j.Session == r.Session && wallTimeStopped(j) && r.Success && !r.ReleaseOnly {
 			rejected = ErrStale
 		}
-		return q.complete(r, verify, checkFailure, &timings, started)
+		return q.complete(r, verify, &timings, started)
 	}, false, func() {
 
 		if j := q.s.Jobs[r.ID]; j != nil && terminal(j.State) {
@@ -1828,7 +1830,7 @@ func (q *Queue) retainLaunchCapacityRefusal(r Result) {
 	}
 }
 
-func (q *Queue) complete(r Result, filesVerified bool, checkFailure NativeCheckFailure, timings *PublicationTimings, started time.Time) error {
+func (q *Queue) complete(r Result, filesVerified bool, timings *PublicationTimings, started time.Time) error {
 	if err := q.retainWorkerDataCleanup(r); err != nil {
 		return err
 	}
@@ -1840,7 +1842,6 @@ func (q *Queue) complete(r Result, filesVerified bool, checkFailure NativeCheckF
 		r.MemoryPeak = &peak
 	}
 	q.maintainStartDeadlines()
-	q.maintainExtensionQualifications()
 	operatorMatched := q.refundOperatorStop(r)
 	if r.ReleaseOnly {
 		if r.ReleasePending {
@@ -1872,9 +1873,6 @@ func (q *Queue) complete(r Result, filesVerified bool, checkFailure NativeCheckF
 				if cancelled(j) {
 					q.finishCancellation(j)
 				} else {
-					if automaticExtensionCheck(j) != nil && plannedMaintenanceStop(j) && unheldNeverLaunched(j, r) {
-						j.ExecutionEvidence = unstartedExecution(j.Attempt)
-					}
 					q.recordSharedHostStop(j, r)
 					// A release can settle a pressure stop before its result.
 					r = classifyAttemptResourceFailure(j, r)
@@ -2014,7 +2012,7 @@ func (q *Queue) complete(r Result, filesVerified bool, checkFailure NativeCheckF
 	ceilingFailure := !r.Success && strings.HasPrefix(ceilingDiagnostic(r.Error, ""), "exceeded its ")
 	oomFailure := !r.Success && (r.OutOfMemory || ceilingFailure)
 	outcome.OutOfMemory = oomFailure
-	stageFailure := (j.Spec.Priority == "production" || plannedPriorityStop(j) || automaticExtensionCheck(j) != nil) && !r.Success && !r.Interrupted
+	stageFailure := (j.Spec.Priority == "production" || plannedPriorityStop(j)) && !r.Success && !r.Interrupted
 	poolPressure := j.Reason == memoryPressureCause || r.ExecutionCause != nil && r.ExecutionCause.Class == memoryPressureCause
 	// Bridge cleanup-to-inventory telemetry with the same absolute bound as
 	// pending cleanup. Completion and heartbeats cannot renew planning credit.
@@ -2046,7 +2044,7 @@ func (q *Queue) complete(r Result, filesVerified bool, checkFailure NativeCheckF
 			q.pauseJob(j, JobPause{Reason: floor.Error(), CheckpointFloor: floor})
 			admissionRequeueOutcome(&outcome)
 		}
-	} else if !cancelled(j) && !oomFailure && !diskFailure && !wallFailure && automaticExtensionCheck(j) == nil && confirmedNativeIsolationRefusal(j, r) {
+	} else if !cancelled(j) && !oomFailure && !diskFailure && !wallFailure && confirmedNativeIsolationRefusal(j, r) {
 		q.recordNativeIsolationRefusal(j, r)
 		q.requeue(j, "requeued after a host refused native isolation setup", false)
 	} else if cancelled(j) || j.State == "stopping" && !(r.Success && plannedPriorityStop(j) || successfulLeaveResult(j, r)) && !oomFailure && !stageFailure && !diskFailure && !wallFailure && !wallTimeStopped(j) && !launchCapacityRefusal(r) && !poolPressure && !payloadDiskInterrupted(r) {
@@ -2085,11 +2083,6 @@ func (q *Queue) complete(r Result, filesVerified bool, checkFailure NativeCheckF
 		q.endAttempt(j, causeInterrupted, "checkpoint preparation interrupted: "+j.ExecutionCause.String())
 	} else if !r.Success && r.Interrupted && !oomFailure && startupDeviceOOMDriver(j.ExecutionCause) != "" {
 		q.endAttempt(j, startupDeviceOOM, startupDeviceOOM)
-	} else if !r.Success && automaticExtensionCheck(j) != nil {
-		j.State, j.Reason = "failed", "native check failed: "+r.Error
-		if checkFailure.JobID != "" {
-			j.NativeCheckFailures = []NativeCheckFailure{checkFailure}
-		}
 	} else if !r.Success && !oomFailure && j.StartedAt == nil && j.ExecutionCause != nil && (j.ExecutionCause.Operation == "launch" && j.ExecutionCause.Class == launchRefused || r.Interrupted && j.ExecutionCause.Operation == "input_staging") {
 		q.noteInventoryRefusal(j)
 		// A prelaunch refusal or staging interruption is not a lost execution,
@@ -2123,18 +2116,14 @@ func (q *Queue) complete(r Result, filesVerified bool, checkFailure NativeCheckF
 		}
 	} else if (j.Spec.Priority == "production" || plannedPriorityStop(j)) && stageFailure {
 		j.State, j.Reason = "failed", "command failed: "+r.Error
-	} else if r.ExtensionUnavailable && j.Spec.extensionJob() && j.StartedAt == nil && j.Extension != nil {
-		if m := q.s.Machines[r.Machine]; m != nil {
-			q.touchMachine(m.ID)
-			for i := range m.ExtensionReports {
-				report := &m.ExtensionReports[i]
-				if report.Digest == j.Extension.Digest && report.Work == j.Spec.workType() {
-					report.Qualified = false
-					report.Reason = "qualification unavailable; setup/check required"
-				}
-			}
-		}
+	} else if m := q.s.Machines[r.Machine]; r.ExtensionUnavailable && j.Spec.hasVariants() && j.StartedAt == nil && m != nil && !contains(m.Capabilities, entryVariantsCapability) {
+		// A previous-release worker found its qualification gone, exactly as
+		// the previous queue handled it: withdraw that report and retry.
+		q.touchMachine(m.ID)
+		withdrawLegacyQualification(m, j)
 		q.retry(j, "waiting for a qualified extension")
+	} else if r.ExtensionUnavailable && j.Spec.hasVariants() && j.StartedAt == nil {
+		q.retry(j, "variant could not be prepared on "+r.Machine+": "+r.Error)
 	} else if !r.Success && j.StartedAt == nil && j.ExecutionCause != nil && j.ExecutionCause.Operation == "launch" && j.ExecutionCause.Class == cpuIsolationUnavailable {
 		// Qualification may change after admission. Withdraw CPU readiness and
 		// wait for fresh evidence rather than exhausting infrastructure retries.
@@ -2185,9 +2174,6 @@ func (q *Queue) complete(r Result, filesVerified bool, checkFailure NativeCheckF
 		q.recordHostRun(j, q.clock.Now(), false)
 		q.recordAttemptLearning(j, r)
 		q.recordEntryCoverageSuccess(j, r.Machine)
-		if m := q.s.Machines[r.Machine]; j.Spec.ExtensionCheck != nil && !r.Interrupted && j.ReleaseConfirmed && m != nil && m.Session == r.Session {
-			q.clearNativeIsolationRefusals(hostID(m), j)
-		}
 		j.State = "succeeded"
 	} else if q.entryCoverageFailure(j, r) {
 		// A coverage finding requeued the job onto another machine type, or
@@ -2266,7 +2252,6 @@ func (q *Queue) snapshot(forStatus bool, contexts ...context.Context) (Snapshot,
 
 // Projection runs against either the locked queue or a fully detached read view.
 func (q *Queue) projectSnapshot(forStatus bool, budgets ...*requestBudgets) Snapshot {
-	defer q.memoizeExtensionQualifications(nil)()
 	compact := q.observationSelection != nil && q.observationSelection.compact
 	detailMachines := !compact || q.observationSelection.detailMachines
 	out := Snapshot{EvidenceRetention: q.evidenceRetention, Efficiency: q.efficiencyView, HealthAlerts: append([]HealthAlert(nil), q.s.Health.Events...), FleetUpgrade: q.fleetUpgradeStatus(), QueueRelease: CurrentRelease(), Holds: []Hold{}, Jobs: []*Job{}, Machines: []*Machine{}}
@@ -2938,9 +2923,12 @@ func (q *Queue) assign(j *Job, m *Machine, scans ...*placementScan) Job {
 	if selected.Batch != nil {
 		j.Batch = selected.Batch
 	}
-	if e := qualifiedExtension(selected, m); e != nil {
-		j.Extension = &ExtensionSelection{Name: e.Name, Version: e.Version, Digest: e.Digest}
+	j.Variant = nil
+	if v := jobVariant(selected, m); v != nil {
+		t := v.Target
+		j.Variant = &t
 	}
+	selectLegacyOffer(j, m)
 	if (j.StartCapacityWaiting || q.launchCapacityPending(j) || j.Attempt == 0 && j.Spec.Priority == "production") && !absoluteStartBy(j) && j.Spec.StartBy != nil {
 		// First assignment establishes a route: give preparation the whole
 		// relative budget. Unstarted retries retain their existing cutoff.
@@ -2990,7 +2978,7 @@ func (q *Queue) assign(j *Job, m *Machine, scans ...*placementScan) Job {
 		j.ResumeFiles = bestFileCheckpoint(j)
 		j.LocalCheckpointGeneration = 0
 	}
-	if (j.Spec.extensionJob() || j.Spec.After != nil) && !j.storedFileResults() {
+	if (j.Spec.hasVariants() || j.Spec.After != nil) && !j.storedFileResults() {
 		j.OutputFiles = map[string]string{}
 		for name, prefix := range j.Spec.Outputs {
 			j.OutputFiles[name] = outputRelative(*j, name, prefix)
@@ -3012,7 +3000,7 @@ func (q *Queue) assign(j *Job, m *Machine, scans ...*placementScan) Job {
 	if m.Devices != nil && !j.Spec.Needs.cpuOnly() {
 		j.AllocatedDevices = slices.Clone(targetDevices(m))
 	}
-	j.Copies = append(j.Copies, Copy{AllocatedDevices: slices.Clone(j.AllocatedDevices), Machine: m.ID, Session: m.Session, Attempt: j.Attempt, Extension: j.Extension, Memory: j.Memory, CPUDemand: j.CPUDemand, ReleaseReason: "awaiting_release"})
+	j.Copies = append(j.Copies, Copy{AllocatedDevices: slices.Clone(j.AllocatedDevices), Machine: m.ID, Session: m.Session, Attempt: j.Attempt, Variant: j.Variant, Memory: j.Memory, CPUDemand: j.CPUDemand, ReleaseReason: "awaiting_release"})
 	j.Session = m.Session
 	if j.Spec.ephemeral() {
 		j.WorkerDataCleanup = &WorkerDataCleanup{Execution: Execution{ID: j.ID, Attempt: j.Attempt}, Machine: j.Machine, Session: j.Session, State: "pending", CheckedAt: q.clock.Now()}

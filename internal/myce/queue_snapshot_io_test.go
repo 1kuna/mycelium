@@ -2,6 +2,7 @@ package myce
 
 import (
 	"fmt"
+	"maps"
 	"os"
 	"reflect"
 	"testing"
@@ -22,19 +23,15 @@ func TestQueueHistoryDoesNotAmplifyControlWrites(t *testing.T) {
 	q.s.Extensions = map[string]Extension{}
 	for i := 0; i < 32; i++ {
 		name := fmt.Sprintf("fixture-%d", i)
-		e := fakeExtension(t)
-		e.Name = name
-		e.Files["fixture"] = make([]byte, 600<<10)
-		e = freezeComposition(t, e)
-		if err := q.files.freezeExtension(&e); err != nil {
+		e := Extension{Name: name, Version: "1", Files: map[string][]byte{"fixture": make([]byte, 600<<10), "name": []byte(name)}}
+		if err := q.files.freezeFiles(&e.Files, &e.FilesRef, "", nil); err != nil {
 			t.Fatal(err)
 		}
-		q.s.Extensions[extensionKey(e)] = e
+		e.Digest = e.FilesRef.SHA256
+		q.s.Extensions[name+"@1"] = e
 	}
-	want := map[string]Extension{}
-	for key := range q.s.Extensions {
-		want[key] = registeredExtension(t, q, key)
-	}
+	want := maps.Clone(q.s.Extensions)
+	registeredExtension := func(t *testing.T, q *Queue, key string) Extension { return q.s.Extensions[key] }
 	if err := q.update(func() error { return nil }); err != nil {
 		t.Fatal(err)
 	}

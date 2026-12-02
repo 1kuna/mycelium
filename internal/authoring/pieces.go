@@ -25,8 +25,8 @@ func lowerAdapterPieces(p *SelectedEntry, pieces []Piece) error {
 	if len(pieces) == 0 {
 		return nil
 	}
-	if p.Native != nil {
-		return errors.New("pieces are for plain commands; native entries declare fan_out")
+	if len(p.Variants) > 0 {
+		return errors.New("pieces are for plain commands; entries with variants declare fan_out")
 	}
 	if p.FanOut != nil {
 		return errors.New("choose pieces or fan_out")

@@ -1,13 +1,10 @@
 package authoring
 
 import (
-	"archive/tar"
 	"bytes"
 	"errors"
 	"fmt"
 	"io"
-	"os"
-	"path/filepath"
 	"reflect"
 	"regexp"
 	"slices"
@@ -19,8 +16,8 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// Adapter recipes reuse the job and native recipe contracts. Only the selected
-// entry is frozen: unrelated entries never become submission identity.
+// Adapter recipes reuse the job contract. Only the selected entry is frozen:
+// unrelated entries never become submission identity.
 type Adapter struct {
 	Schema  int              `yaml:"schema"`
 	Project string           `yaml:"project"`
@@ -28,41 +25,55 @@ type Adapter struct {
 	Entries map[string]Entry `yaml:"entries"`
 }
 type Checks struct {
-	Result        []string `yaml:"result,omitempty"`
+	Result []string `yaml:"result,omitempty"`
+	// Retired with per-host qualification (MY-69); ignored with a warning for
+	// one release. Production parity replaces it.
 	Qualification []string `yaml:"qualification,omitempty"`
 }
-type Variant struct {
-	Quality map[string]map[string]myce.QualityMeasurement `yaml:"quality,omitempty"`
 
-	Target       myce.ExecutionTarget              `yaml:"target"`
-	Environments map[string]myce.EnvironmentRecipe `yaml:"environments,omitempty"`
-	Needs        myce.ResourceNeeds                `yaml:"needs"`
-	Execution    myce.ExecutionSpec                `yaml:"execution"`
-	Setup        []string                          `yaml:"setup,omitempty"`
-	Checks       Checks                            `yaml:"checks,omitempty"`
-	Baselines    map[string]myce.ExtensionBaseline `yaml:"baselines,omitempty"`
-	References   map[string]myce.WorkReference     `yaml:"references,omitempty"`
+// Variant is one backend's complete recipe for an entry (MY-22, MY-27).
+type Variant struct {
+	Target               myce.ExecutionTarget              `yaml:"target"`
+	Environments         map[string]myce.EnvironmentRecipe `yaml:"environments,omitempty"`
+	Needs                myce.ResourceNeeds                `yaml:"needs"`
+	Execution            myce.ExecutionSpec                `yaml:"execution"`
+	Setup                []string                          `yaml:"setup,omitempty"`
+	Checks               Checks                            `yaml:"checks,omitempty"`
+	Reference            *myce.WorkReference               `yaml:"reference,omitempty"`
+	retiredVariantFields `yaml:",inline"`
 }
+
+// Retired native-registration fields, accepted and ignored with a warning for
+// one release so existing adapters keep running (MY-69). Delete next release.
+type retiredVariantFields struct {
+	Quality    any                           `yaml:"quality,omitempty"`
+	Baselines  any                           `yaml:"baselines,omitempty"`
+	References map[string]myce.WorkReference `yaml:"references,omitempty"`
+}
+type retiredEntryFields struct {
+	retiredVariantFields `yaml:",inline"`
+	Version              string            `yaml:"version,omitempty"`
+	Purpose              string            `yaml:"purpose,omitempty"`
+	Kinds                []string          `yaml:"kinds,omitempty"`
+	ProgramTypes         []string          `yaml:"program_types,omitempty"`
+	Assets               myce.FileManifest `yaml:"assets,omitempty"`
+	Notes                string            `yaml:"notes,omitempty"`
+}
+
 type Entry struct {
-	myce.Spec    `yaml:",inline"`
-	Source       jobfiles.Source   `yaml:"source,omitempty"`
-	Checks       Checks            `yaml:"checks,omitempty"`
-	MemoryClass  string            `yaml:"memory_class,omitempty"`
-	Variants     []Variant         `yaml:"variants,omitempty"`
-	Version      string            `yaml:"version,omitempty"`
-	Purpose      string            `yaml:"purpose,omitempty"`
-	Kinds        []string          `yaml:"kinds,omitempty"`
-	ProgramTypes []string          `yaml:"program_types,omitempty"`
-	Assets       myce.FileManifest `yaml:"assets,omitempty"`
-	Notes        string            `yaml:"notes,omitempty"`
+	myce.Spec   `yaml:",inline"`
+	Source      jobfiles.Source `yaml:"source,omitempty"`
+	Checks      Checks          `yaml:"checks,omitempty"`
+	MemoryClass string          `yaml:"memory_class,omitempty"`
+	Variants    []Variant       `yaml:"variants,omitempty"`
 	// Plain-command pieces (#1341): see adapter_pieces.go.
 	Pieces []Piece `yaml:"pieces,omitempty"`
-	// Legacy native recipes are converted to exact variants. These shared fields
-	// also make a flat native recipe possible, using the same recipe types.
-	Environments map[string]myce.EnvironmentRecipe `yaml:"environments,omitempty"`
-	Setup        []string                          `yaml:"setup,omitempty"`
-	Baselines    map[string]myce.ExtensionBaseline `yaml:"baselines,omitempty"`
-	References   map[string]myce.WorkReference     `yaml:"references,omitempty"`
+	// A flat native recipe (targets with environments or setup) lowers to one
+	// exact variant per target, using the same recipe types.
+	Environments       map[string]myce.EnvironmentRecipe `yaml:"environments,omitempty"`
+	Setup              []string                          `yaml:"setup,omitempty"`
+	Reference          *myce.WorkReference               `yaml:"reference,omitempty"`
+	retiredEntryFields `yaml:",inline"`
 }
 
 var adapterName = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
@@ -119,7 +130,7 @@ func DecodeAdapter(data []byte) (Adapter, error) {
 				return a, errors.New("choose environment or environments")
 			}
 			if present["variants"] {
-				for _, key := range []string{"run", "execution", "needs", "targets", "environment", "environments", "setup", "checks", "baselines", "references"} {
+				for _, key := range []string{"run", "execution", "needs", "targets", "environment", "environments", "setup", "checks", "baselines", "references", "reference"} {
 					if present[key] {
 						return a, fmt.Errorf("variants cannot accompany flat %s", key)
 					}
@@ -149,10 +160,10 @@ func ValidateEntry(e Entry) error {
 	if err := myce.ValidateNativeIsolation(s.Isolation, s.Reason); err != nil {
 		return err
 	}
-	if e.Version != "" && !adapterName.MatchString(e.Version) {
-		return errors.New("version must be a native version label of at most 64 characters")
+	if len(e.Assets) > 0 {
+		return errors.New("assets are retired with extensions; declare large files as inputs (docs/adapter.md#move-extensions-to-entries)")
 	}
-	if s.Project != "" || s.SubmissionKey != "" || s.Extension != "" || s.ExtensionDigest != "" || s.ExtensionCheck != nil || s.RequireTarget || len(s.Files) > 0 {
+	if s.Project != "" || s.SubmissionKey != "" || s.Extension != "" || s.ExtensionDigest != "" || s.ExtensionCheck != nil || s.RequireTarget || len(s.Files) > 0 || len(s.Variants) > 0 || s.Work != "" {
 		return errors.New("project belongs to the header; persisted selectors/files/keys are not author fields")
 	}
 	if e.MemoryClass != "" && e.MemoryClass != "per_item" {
@@ -165,7 +176,7 @@ func ValidateEntry(e Entry) error {
 		return errors.New("source entries use an isolated attempt directory and native commands")
 	}
 	if len(e.Variants) > 0 {
-		if !reflect.ValueOf(s.Run).IsZero() || s.Execution != nil || !reflect.ValueOf(s.Needs).IsZero() || len(s.Targets) > 0 || !reflect.ValueOf(s.Environment).IsZero() || len(e.Environments) > 0 || len(e.Setup) > 0 || len(e.Checks.Result)+len(e.Checks.Qualification)+len(e.Baselines)+len(e.References) > 0 {
+		if !reflect.ValueOf(s.Run).IsZero() || s.Execution != nil || !reflect.ValueOf(s.Needs).IsZero() || len(s.Targets) > 0 || !reflect.ValueOf(s.Environment).IsZero() || len(e.Environments) > 0 || len(e.Setup) > 0 || len(e.Checks.Result)+len(e.Checks.Qualification)+len(e.References) > 0 || e.Baselines != nil || e.Reference != nil {
 			return errors.New("variants are complete recipes; flat recipe fields cannot accompany variants")
 		}
 	} else {
@@ -192,7 +203,7 @@ func ValidateEntry(e Entry) error {
 	if s.After != nil && s.FanOut != nil && s.After.Piece != "" {
 		return errors.New("fan_out consumers require the whole parent (omit after.piece)")
 	}
-	if s.After != nil && (len(e.Checks.Result) > 0 || s.Program != nil) {
+	if s.After != nil && len(e.Checks.Result) > 0 {
 		return errors.New("unsupported after/check/program combination (#180)")
 	}
 	if s.After != nil {
@@ -203,7 +214,7 @@ func ValidateEntry(e Entry) error {
 		}
 	}
 	if s.Kind != "" || s.Program != nil {
-		return errors.New("kind/program are low-level selectors; declare kinds/program_types on the native recipe")
+		return errors.New("kind/program selectors are retired with extensions; name the entry instead")
 	}
 	for dest, local := range s.Inputs {
 		if !jobfiles.SourceInputName(dest) || local == "" {
@@ -242,62 +253,15 @@ func SelectEntry(a Adapter, name string, platform ...string) (SelectedEntry, []b
 	if reflect.ValueOf(p.Source).IsZero() {
 		p.Source.Git = "HEAD"
 	}
-	native := len(e.Variants) > 0 || len(e.Checks.Qualification) > 0 || len(e.Baselines) > 0 || len(e.Environments) > 0 || len(e.Setup) > 0 || len(e.Kinds)+len(e.ProgramTypes)+len(e.Assets)+len(e.References) > 0
-	if native {
-		x := myce.Extension{RequirementReasons: e.RequirementReasons, Name: p.Name, Version: e.Version, Purpose: e.Purpose, DefaultClass: p.Class, Resumable: p.Resumable, Kinds: e.Kinds, ProgramTypes: e.ProgramTypes, Assets: e.Assets, Notes: e.Notes, Isolation: e.Isolation, Reason: e.Reason}
-		for name := range e.Outputs {
-			x.Outputs = append(x.Outputs, name)
-		}
-		slices.Sort(x.Outputs)
-		if x.Version == "" {
-			x.Version = "1"
-		}
-		if x.Purpose == "" {
-			x.Purpose = "Project entry " + name
-		}
-		variants := e.Variants
-		if len(variants) == 0 {
-			execution := e.Execution
-			if execution == nil {
-				execution = &myce.ExecutionSpec{Main: myce.ExecutionMember{Command: e.Run.Command, Env: e.Run.Env, MemoryGB: e.Run.MemoryGB}, Sidecars: e.Run.Sidecars}
-			}
-			if e.Environment.Key() != "" {
-				return p, nil, errors.New("native recipes use existing named environments, not a flat catalog override")
-			}
-			if len(e.Targets) == 0 {
-				return p, nil, errors.New("native recipes declare targets or complete variants")
-			}
-			for _, target := range e.Targets {
-				needs := e.Needs
-				if len(needs.Platform.Preferred) > 0 {
-					return p, nil, errors.New("flat native platform preferences cannot be retained; declare complete variants with explicit targets")
-				}
-				if len(needs.Platform.Required) > 0 && !slices.Contains(needs.Platform.Required, target.Platform) {
-					return p, nil, errors.New("flat native targets conflict with needs.platform requirements")
-				}
-				needs.Platform = myce.Platform{}
-				variants = append(variants, Variant{Target: target, Needs: needs, Execution: *execution, Environments: e.Environments, Setup: e.Setup, Checks: e.Checks, Baselines: e.Baselines, References: e.References})
-			}
-		}
-		for _, v := range variants {
-			if len(v.Execution.Main.Command) == 0 || v.Execution.Main.Command[0] == "" {
-				return p, nil, errors.New("native execution.main requires application argv before result checks")
-			}
-			if _, ok := v.Baselines["extension:"+x.Name]; !ok {
-				return p, nil, fmt.Errorf("direct native entry requires its authored extension:%s baseline; kind/program-only recipes retain their low-level registry callers", x.Name)
-			}
-			execution := v.Execution
-			execution.Main.Command = CheckedCommand(execution.Main.Command, v.Checks.Result)
-			x.Variants = append(x.Variants, myce.ExtensionVariant{Quality: v.Quality, Target: v.Target, Needs: v.Needs, Environments: v.Environments, Execution: execution, Setup: v.Setup, Check: v.Checks.Qualification, Baselines: v.Baselines, References: v.References})
-			p.Targets = append(p.Targets, v.Target)
-		}
-		p.Targets = slices.Compact(p.Targets)
-		p.Native = &x
-		p.Isolation, p.Reason = "", "" // The frozen registration owns native policy.
+	if variants, err := lowerEntryVariants(name, e); err != nil {
+		return p, nil, err
+	} else if len(variants) > 0 {
+		p.Variants, p.Work = variants, name
 		p.Execution = nil
 		p.Run = myce.RunSpec{}
 		p.Needs = myce.ResourceNeeds{}
 		p.Environment = myce.Environment{}
+		p.Targets = nil
 		p.Check = nil
 	} else if n := &p.Needs; reflect.ValueOf(n.Platform).IsZero() && n.GPU == nil && n.Model == "" && n.MinDeviceMemoryGB == 0 {
 		n.Platform = DefaultNeeds().Platform
@@ -356,76 +320,6 @@ func CheckedCommand(command, check []string) []string {
 	}
 	argv := []string{"sh", "-ec", script.String(), "myce-result"}
 	return append(append(argv, check...), command...)
-}
-
-// Native descriptions retain the existing 1 MiB bundled-description contract.
-// Large immutable assets continue to use explicit file references.
-func FreezeExtension(e myce.Extension, archive string) (myce.Extension, error) {
-	f, err := os.Open(archive)
-	if err != nil {
-		return e, err
-	}
-	defer f.Close()
-	e.Files = map[string][]byte{}
-	tr := tar.NewReader(f)
-	total := 0
-	for {
-		h, err := tr.Next()
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			return e, err
-		}
-		if h.Name == "extension.yaml" || h.Name == ".mycelium/adapter.yaml" {
-			continue
-		}
-		if h.Typeflag != tar.TypeReg {
-			return e, errors.New("native description sources require regular files")
-		}
-		total += int(h.Size)
-		if total > 1<<20 {
-			return e, errors.New("native source exceeds the existing 1 MiB bundle limit; select its small description closure and use assets for large inputs")
-		}
-		b, err := io.ReadAll(io.LimitReader(tr, (1<<20)+1))
-		if err != nil {
-			return e, err
-		}
-		e.Files[h.Name] = b
-	}
-	// The content suffix permits edited entries to register a new immutable plan.
-	b, err := yaml.Marshal(e)
-	if err != nil {
-		return e, err
-	}
-	label := e.Version
-	if len(label) > 47 {
-		label = label[:47]
-	}
-	e.Version = label + "-" + Digest(struct {
-		Recipe string
-		Files  map[string][]byte
-	}{string(b), e.Files})[:16]
-	b, err = yaml.Marshal(e)
-	if err != nil {
-		return e, err
-	}
-	e.Files["extension.yaml"] = b
-	folder, err := os.MkdirTemp(filepath.Dir(archive), "native-")
-	if err != nil {
-		return e, err
-	}
-	defer os.RemoveAll(folder)
-	for name, data := range e.Files {
-		p := filepath.Join(folder, name)
-		if err = os.MkdirAll(filepath.Dir(p), 0700); err != nil {
-			return e, err
-		}
-		if err = os.WriteFile(p, data, 0600); err != nil {
-			return e, err
-		}
-	}
-	return myce.ReadExtension(folder)
 }
 
 func ValidName(name string) bool { return adapterName.MatchString(name) }

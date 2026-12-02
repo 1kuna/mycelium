@@ -1306,9 +1306,6 @@
         "cpu_demand": {
           "$ref": "#/$defs/JobCPUDemand"
         },
-        "extension": {
-          "$ref": "#/$defs/ExtensionSelection"
-        },
         "liveness": {
           "$ref": "#/$defs/AttemptLiveness"
         },
@@ -1367,6 +1364,9 @@
         "stopped_at": {
           "format": "date-time",
           "type": "string"
+        },
+        "variant": {
+          "$ref": "#/$defs/ExecutionTarget"
         }
       },
       "required": [
@@ -1783,9 +1783,6 @@
         "platform": {
           "type": "string"
         },
-        "preparation": {
-          "$ref": "#/$defs/ExtensionSelection"
-        },
         "python": {
           "type": "string"
         },
@@ -1919,15 +1916,7 @@
         "assets": {
           "$ref": "#/$defs/FileManifest"
         },
-        "baselines": {
-          "additionalProperties": {
-            "$ref": "#/$defs/ExtensionBaseline"
-          },
-          "type": [
-            "object",
-            "null"
-          ]
-        },
+        "baselines": true,
         "check": {
           "items": {
             "type": "string"
@@ -1989,21 +1978,7 @@
             "null"
           ]
         },
-        "platform_baselines": {
-          "additionalProperties": {
-            "additionalProperties": {
-              "$ref": "#/$defs/ExtensionBaseline"
-            },
-            "type": [
-              "object",
-              "null"
-            ]
-          },
-          "type": [
-            "object",
-            "null"
-          ]
-        },
+        "platform_baselines": true,
         "platforms": {
           "items": {
             "type": "string"
@@ -2066,7 +2041,7 @@
         },
         "variants": {
           "items": {
-            "$ref": "#/$defs/ExtensionVariant"
+            "$ref": "#/$defs/legacyVariant"
           },
           "type": [
             "array",
@@ -2085,224 +2060,6 @@
         "memory_gb",
         "run",
         "digest"
-      ],
-      "type": "object"
-    },
-    "ExtensionBaseline": {
-      "properties": {
-        "absolute": {
-          "type": "number"
-        },
-        "input": {
-          "type": "string"
-        },
-        "measure": {
-          "type": "string"
-        },
-        "native": {
-          "type": "string"
-        },
-        "output": {
-          "type": "string"
-        },
-        "relative": {
-          "type": "number"
-        },
-        "variation": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "input",
-        "output",
-        "measure",
-        "native",
-        "variation"
-      ],
-      "type": "object"
-    },
-    "ExtensionCheckRequest": {
-      "properties": {
-        "automatic": {
-          "$ref": "#/$defs/ExtensionReport"
-        },
-        "directory": {
-          "type": "string"
-        },
-        "reserve": {
-          "$ref": "#/$defs/ReservationOptions"
-        },
-        "timeout": {
-          "type": "string"
-        },
-        "work": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "work",
-        "directory"
-      ],
-      "type": "object"
-    },
-    "ExtensionReport": {
-      "properties": {
-        "check_digest": {
-          "type": "string"
-        },
-        "check_id": {
-          "type": "string"
-        },
-        "check_state": {
-          "type": "string"
-        },
-        "device": {
-          "type": "string"
-        },
-        "digest": {
-          "type": "string"
-        },
-        "environment_identity": {
-          "type": "string"
-        },
-        "fingerprint": {
-          "type": "string"
-        },
-        "host": {
-          "type": "string"
-        },
-        "name": {
-          "type": "string"
-        },
-        "platform": {
-          "type": "string"
-        },
-        "qualified": {
-          "type": "boolean"
-        },
-        "reason": {
-          "type": "string"
-        },
-        "setup": {
-          "type": "boolean"
-        },
-        "target": {
-          "$ref": "#/$defs/ExecutionTarget"
-        },
-        "version": {
-          "type": "string"
-        },
-        "work": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "name",
-        "version",
-        "digest",
-        "platform",
-        "work",
-        "fingerprint",
-        "setup",
-        "qualified"
-      ],
-      "type": "object"
-    },
-    "ExtensionSelection": {
-      "properties": {
-        "digest": {
-          "type": "string"
-        },
-        "name": {
-          "type": "string"
-        },
-        "version": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "name",
-        "version",
-        "digest"
-      ],
-      "type": "object"
-    },
-    "ExtensionVariant": {
-      "properties": {
-        "baselines": {
-          "additionalProperties": {
-            "$ref": "#/$defs/ExtensionBaseline"
-          },
-          "type": [
-            "object",
-            "null"
-          ]
-        },
-        "check": {
-          "items": {
-            "type": "string"
-          },
-          "type": [
-            "array",
-            "null"
-          ]
-        },
-        "environments": {
-          "additionalProperties": {
-            "$ref": "#/$defs/EnvironmentRecipe"
-          },
-          "type": [
-            "object",
-            "null"
-          ]
-        },
-        "execution": {
-          "$ref": "#/$defs/ExecutionSpec"
-        },
-        "needs": {
-          "$ref": "#/$defs/ResourceNeeds"
-        },
-        "quality": {
-          "additionalProperties": {
-            "additionalProperties": {
-              "$ref": "#/$defs/QualityMeasurement"
-            },
-            "type": [
-              "object",
-              "null"
-            ]
-          },
-          "type": [
-            "object",
-            "null"
-          ]
-        },
-        "references": {
-          "additionalProperties": {
-            "$ref": "#/$defs/WorkReference"
-          },
-          "type": [
-            "object",
-            "null"
-          ]
-        },
-        "setup": {
-          "items": {
-            "type": "string"
-          },
-          "type": [
-            "array",
-            "null"
-          ]
-        },
-        "target": {
-          "$ref": "#/$defs/ExecutionTarget"
-        }
-      },
-      "required": [
-        "target",
-        "needs",
-        "execution"
       ],
       "type": "object"
     },
@@ -3433,7 +3190,7 @@
           "x-contract": "stable"
         },
         "extension": {
-          "$ref": "#/$defs/ExtensionSelection",
+          "$ref": "#/$defs/legacySelection",
           "x-contract": "diagnostic"
         },
         "extensions": {
@@ -3653,16 +3410,6 @@
           "$ref": "#/$defs/ModelLimits",
           "x-contract": "diagnostic"
         },
-        "native_check_failures": {
-          "items": {
-            "$ref": "#/$defs/NativeCheckFailure"
-          },
-          "type": [
-            "array",
-            "null"
-          ],
-          "x-contract": "diagnostic"
-        },
         "native_isolation_refusals": {
           "additionalProperties": {
             "$ref": "#/$defs/NativeIsolationRefusal"
@@ -3872,6 +3619,17 @@
           ],
           "x-contract": "diagnostic"
         },
+        "source_files": {
+          "additionalProperties": {
+            "contentEncoding": "base64",
+            "type": "string"
+          },
+          "type": [
+            "object",
+            "null"
+          ],
+          "x-contract": "diagnostic"
+        },
         "spec": {
           "$ref": "#/$defs/Spec",
           "x-contract": "stable"
@@ -3965,24 +3723,8 @@
           "$ref": "#/$defs/WorkTiming",
           "x-contract": "diagnostic"
         },
-        "variant_advice": {
-          "items": {
-            "type": "string"
-          },
-          "type": [
-            "array",
-            "null"
-          ],
-          "x-contract": "diagnostic"
-        },
-        "variant_eligibility": {
-          "items": {
-            "$ref": "#/$defs/VariantEligibility"
-          },
-          "type": [
-            "array",
-            "null"
-          ],
+        "variant": {
+          "$ref": "#/$defs/ExecutionTarget",
           "x-contract": "diagnostic"
         },
         "waiting_since": {
@@ -4923,30 +4665,6 @@
       ],
       "type": "object"
     },
-    "NativeCheckFailure": {
-      "properties": {
-        "attempt": {
-          "type": "integer"
-        },
-        "code": {
-          "type": "string"
-        },
-        "exception_type": {
-          "type": "string"
-        },
-        "job_id": {
-          "type": "string"
-        },
-        "missing_module": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "job_id",
-        "attempt"
-      ],
-      "type": "object"
-    },
     "NativeIsolationRefusal": {
       "properties": {
         "at": {
@@ -5710,30 +5428,6 @@
       ],
       "type": "object"
     },
-    "Program": {
-      "properties": {
-        "args": {
-          "items": {
-            "type": "string"
-          },
-          "type": [
-            "array",
-            "null"
-          ]
-        },
-        "file": {
-          "type": "string"
-        },
-        "type": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "type",
-        "file"
-      ],
-      "type": "object"
-    },
     "PublicationTimings": {
       "properties": {
         "completion_queue_seconds": {
@@ -5751,50 +5445,6 @@
       },
       "required": [
         "completion_queue_seconds"
-      ],
-      "type": "object"
-    },
-    "QualityMeasurement": {
-      "properties": {
-        "margin_of_error": {
-          "oneOf": [
-            {
-              "type": "number"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "reference": {
-          "type": "string"
-        },
-        "reference_value": {
-          "oneOf": [
-            {
-              "type": "number"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "value": {
-          "oneOf": [
-            {
-              "type": "number"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        }
-      },
-      "required": [
-        "reference",
-        "value",
-        "reference_value",
-        "margin_of_error"
       ],
       "type": "object"
     },
@@ -6551,7 +6201,7 @@
           "x-contract": "diagnostic"
         },
         "extension_check": {
-          "$ref": "#/$defs/ExtensionCheckRequest",
+          "$ref": "#/$defs/retiredCheck",
           "x-contract": "diagnostic"
         },
         "extension_digest": {
@@ -6669,7 +6319,7 @@
           "x-contract": "diagnostic"
         },
         "program": {
-          "$ref": "#/$defs/Program",
+          "$ref": "#/$defs/retiredProgram",
           "x-contract": "diagnostic"
         },
         "project": {
@@ -6721,6 +6371,10 @@
           "$ref": "#/$defs/SizeHint",
           "x-contract": "diagnostic"
         },
+        "source_bundle": {
+          "$ref": "#/$defs/FileRef",
+          "x-contract": "diagnostic"
+        },
         "start_by": {
           "format": "date-time",
           "type": "string",
@@ -6753,8 +6407,26 @@
           ],
           "x-contract": "diagnostic"
         },
+        "variant_digest": {
+          "type": "string",
+          "x-contract": "diagnostic"
+        },
+        "variants": {
+          "items": {
+            "$ref": "#/$defs/Variant"
+          },
+          "type": [
+            "array",
+            "null"
+          ],
+          "x-contract": "diagnostic"
+        },
         "wall_time": {
           "description": "Optional positive per-attempt Go duration from accepted Started; omission is unlimited. Expiry follows ordinary command-failure policy, never infrastructure loss.",
+          "type": "string",
+          "x-contract": "diagnostic"
+        },
+        "work": {
           "type": "string",
           "x-contract": "diagnostic"
         },
@@ -7071,30 +6743,27 @@
       ],
       "type": "object"
     },
-    "VariantEligibility": {
+    "Variant": {
       "properties": {
-        "device": {
-          "type": "string"
+        "environments": {
+          "additionalProperties": {
+            "$ref": "#/$defs/EnvironmentRecipe"
+          },
+          "type": [
+            "object",
+            "null"
+          ]
         },
-        "digest": {
-          "type": "string"
+        "execution": {
+          "$ref": "#/$defs/ExecutionSpec"
         },
-        "eligible": {
-          "type": "boolean"
+        "needs": {
+          "$ref": "#/$defs/ResourceNeeds"
         },
-        "extension": {
-          "type": "string"
+        "reference": {
+          "$ref": "#/$defs/WorkReference"
         },
-        "freshness": {
-          "type": "string"
-        },
-        "host": {
-          "type": "string"
-        },
-        "qualified": {
-          "type": "boolean"
-        },
-        "reasons": {
+        "setup": {
           "items": {
             "type": "string"
           },
@@ -7105,21 +6774,12 @@
         },
         "target": {
           "$ref": "#/$defs/ExecutionTarget"
-        },
-        "variant": {
-          "$ref": "#/$defs/ExecutionTarget"
         }
       },
       "required": [
-        "extension",
-        "digest",
-        "variant",
-        "host",
         "target",
-        "freshness",
-        "qualified",
-        "eligible",
-        "reasons"
+        "needs",
+        "execution"
       ],
       "type": "object"
     },
@@ -7352,6 +7012,82 @@
       ],
       "type": "object"
     },
+    "legacySelection": {
+      "properties": {
+        "digest": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "version": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "version",
+        "digest"
+      ],
+      "type": "object"
+    },
+    "legacyVariant": {
+      "properties": {
+        "baselines": true,
+        "check": {
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "environments": {
+          "additionalProperties": {
+            "$ref": "#/$defs/EnvironmentRecipe"
+          },
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "execution": {
+          "$ref": "#/$defs/ExecutionSpec"
+        },
+        "needs": {
+          "$ref": "#/$defs/ResourceNeeds"
+        },
+        "quality": true,
+        "references": {
+          "additionalProperties": {
+            "$ref": "#/$defs/WorkReference"
+          },
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "setup": {
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "target": {
+          "$ref": "#/$defs/ExecutionTarget"
+        }
+      },
+      "required": [
+        "target",
+        "needs",
+        "execution"
+      ],
+      "type": "object"
+    },
     "memoryEstimateEvidence": {
       "properties": {
         "level": {
@@ -7486,6 +7222,52 @@
         "allocation_unit",
         "session",
         "sampled_at"
+      ],
+      "type": "object"
+    },
+    "retiredCheck": {
+      "properties": {
+        "automatic": true,
+        "directory": {
+          "type": "string"
+        },
+        "reserve": {
+          "$ref": "#/$defs/ReservationOptions"
+        },
+        "timeout": {
+          "type": "string"
+        },
+        "work": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "work",
+        "directory"
+      ],
+      "type": "object"
+    },
+    "retiredProgram": {
+      "properties": {
+        "args": {
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "file": {
+          "type": "string"
+        },
+        "type": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "file"
       ],
       "type": "object"
     },

@@ -78,22 +78,13 @@ func requirementReasonStatus(j *Job) []RequirementReasonStatus {
 	if d := j.Spec.Disk; d != nil && d.MinScratchBytes > 0 {
 		resourceMinimums = append(resourceMinimums, "min_scratch_bytes")
 	}
-	if len(j.Extensions) == 0 {
-		add("spec.requirement_reasons", j.Spec.RequirementReasons, append(required, resourceMinimums...))
-	} else {
-		add("spec.requirement_reasons", j.Spec.RequirementReasons, resourceMinimums)
-		for _, e := range j.Extensions {
-			constraints := slices.Clone(required)
-			for _, v := range e.Variants {
-				if v.Needs.GPU != nil && len(v.Needs.GPU.Devices) > 0 {
-					constraints = append(constraints, "device")
-				}
-			}
-			// Frozen bundle digests identify the source without publishing an
-			// authored path, arbitrary key or extension recipe content.
-			add("extensions[digest="+e.Digest+"].requirement_reasons", e.RequirementReasons, constraints)
+	constraints := append(required, resourceMinimums...)
+	for _, v := range j.Spec.Variants {
+		if v.Needs.GPU != nil && len(v.Needs.GPU.Devices) > 0 && !slices.Contains(constraints, "device") {
+			constraints = append(constraints, "device")
 		}
 	}
+	add("spec.requirement_reasons", j.Spec.RequirementReasons, constraints)
 	slices.SortFunc(rows, func(a, b RequirementReasonStatus) int {
 		return strings.Compare(a.Source, b.Source)
 	})

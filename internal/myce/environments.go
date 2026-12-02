@@ -32,24 +32,22 @@ const maxEnvironmentInput = 1 << 20
 // destination is substituted in binary build arguments; no implicit shell.
 type EnvironmentRecipe struct {
 	FilesRef       *FileRef `json:"files_ref,omitempty" yaml:"-"`
-	prepare        func(context.Context, string, io.Writer) error
 	readyOnly      bool
-	Launch         *HostLaunch         `json:"launch,omitempty" yaml:"-"`
-	Preparation    *ExtensionSelection `json:"preparation,omitempty" yaml:"-"`
-	Assets         FileManifest        `json:"assets,omitempty" yaml:"-"`
-	InputDigest    string              `json:"input_digest,omitempty" yaml:"-"`
-	Manifest       string              `json:"manifest,omitempty" yaml:"manifest,omitempty"`
-	Environment    string              `json:"environment,omitempty" yaml:"environment,omitempty"`
-	Backend        string              `json:"backend,omitempty" yaml:"backend,omitempty"`
-	Target         *ExecutionTarget    `json:"target,omitempty" yaml:"-"`
-	Python         string              `json:"python,omitempty" yaml:"python,omitempty"`
-	LockFile       string              `json:"lock_file,omitempty" yaml:"lock_file,omitempty"`
-	Binary         string              `json:"binary,omitempty" yaml:"binary,omitempty"`
-	BinaryRelative string              `json:"binary_relative,omitempty" yaml:"-"`
-	Build          []string            `json:"build,omitempty" yaml:"build,omitempty"`
-	Files          map[string][]byte   `json:"files,omitempty" yaml:"-"`
-	Key            string              `json:"key" yaml:"-"`
-	Platform       string              `json:"platform" yaml:"-"`
+	Launch         *HostLaunch       `json:"launch,omitempty" yaml:"-"`
+	Assets         FileManifest      `json:"assets,omitempty" yaml:"-"`
+	InputDigest    string            `json:"input_digest,omitempty" yaml:"-"`
+	Manifest       string            `json:"manifest,omitempty" yaml:"manifest,omitempty"`
+	Environment    string            `json:"environment,omitempty" yaml:"environment,omitempty"`
+	Backend        string            `json:"backend,omitempty" yaml:"backend,omitempty"`
+	Target         *ExecutionTarget  `json:"target,omitempty" yaml:"-"`
+	Python         string            `json:"python,omitempty" yaml:"python,omitempty"`
+	LockFile       string            `json:"lock_file,omitempty" yaml:"lock_file,omitempty"`
+	Binary         string            `json:"binary,omitempty" yaml:"binary,omitempty"`
+	BinaryRelative string            `json:"binary_relative,omitempty" yaml:"-"`
+	Build          []string          `json:"build,omitempty" yaml:"build,omitempty"`
+	Files          map[string][]byte `json:"files,omitempty" yaml:"-"`
+	Key            string            `json:"key" yaml:"-"`
+	Platform       string            `json:"platform" yaml:"-"`
 
 	// Known target coverage from the bundled npm Node layer's default Pixi lock.
 	NodeLayerTargets []ExecutionTarget `json:"node_layer_targets,omitempty" yaml:"-"`
@@ -381,43 +379,32 @@ func environmentKey(j *Job, m *Machine) string {
 	if j.CommandDiscovery != nil {
 		return commandPreparationRecipe(j, m).Key
 	}
-	if j.Spec.extensionJob() {
-		if e := qualifiedExtension(j, m); e != nil {
-			if r, ok := extensionRecipe(*e, m); ok {
-				return r.Key
-			}
+	if v := jobVariant(j, m); v != nil {
+		if r, ok := variantMainRecipe(v); ok {
+			return r.Key
 		}
+		return ""
 	}
 	if len(j.EnvironmentRecipes) > 0 {
 		return j.EnvironmentRecipes[m.GPU].Key
 	}
 	return j.Spec.Environment.Key()
 }
-func extensionEnvironmentRecipes(j *Job, m *Machine) []EnvironmentRecipe {
-	e := qualifiedExtension(j, m)
-	if e == nil {
-		return nil
-	}
-	v := e.variant(machineTarget(m))
-	if v == nil {
-		if j.Spec.ExtensionCheck != nil && (len(e.Assets) > 0 || len(e.Setup) > 0) {
-			return []EnvironmentRecipe{{Key: extensionPreparationKey(*e, m)}}
+
+// variantEnvironmentRecipes are every environment the job's variant on m
+// uses (main and sidecars), in name order.
+func variantEnvironmentRecipes(j *Job, m *Machine) []EnvironmentRecipe {
+	return j.Spec.variantRecipes(jobVariant(j, m))
+}
+
+// pendingVariantRecipe is the first environment the variant still needs on m.
+func pendingVariantRecipe(j *Job, m *Machine) (EnvironmentRecipe, bool) {
+	for _, r := range variantEnvironmentRecipes(j, m) {
+		if !slices.Contains(m.Environments, r.Key) {
+			return r, true
 		}
-		return nil
 	}
-	names := make([]string, 0, len(v.Environments))
-	for n := range v.Environments {
-		names = append(names, n)
-	}
-	slices.Sort(names)
-	out := []EnvironmentRecipe{}
-	for _, n := range names {
-		out = append(out, v.Environments[n])
-	}
-	if len(e.Assets) > 0 || j.Spec.ExtensionCheck != nil && len(v.Setup) > 0 {
-		out = append(out, EnvironmentRecipe{Key: extensionPreparationKey(*e, m)})
-	}
-	return out
+	return EnvironmentRecipe{}, false
 }
 func environmentReady(j *Job, m *Machine) bool {
 	if !npmNodeLayersAllow(j, m) {
@@ -434,24 +421,9 @@ func environmentReady(j *Job, m *Machine) bool {
 		}
 		return len(commandEnvironmentRecipes(j, m)) > 0
 	}
-	// Checks can run before qualification, but never before worker preparation.
-	// A no-environment/no-setup variant still needs its installed frozen files.
-	if e := qualifiedExtension(j, m); e != nil && j.Spec.ExtensionCheck != nil {
-		prepared := false
-		for _, r := range m.ExtensionReports {
-			if r.Digest == e.Digest && r.Setup && (len(e.Variants) == 0 || r.Host == hostID(m) && r.Fingerprint == m.ExtensionFingerprint && r.EnvironmentIdentity == extensionEnvironmentIdentity(*e, m)) {
-				prepared = true
-				break
-			}
-		}
-		if !prepared {
-			return false
-		}
-	}
-	for _, r := range extensionEnvironmentRecipes(j, m) {
-		if !slices.Contains(m.Environments, r.Key) {
-			return false
-		}
+	if j.Spec.hasVariants() {
+		_, pending := pendingVariantRecipe(j, m)
+		return jobVariant(j, m) != nil && !pending
 	}
 	k := environmentKey(j, m)
 	return k == "" && j.Spec.Environment.Key() == "" || k != "" && slices.Contains(m.Environments, k)
@@ -463,6 +435,9 @@ func environmentCanRun(j *Job, m *Machine) bool {
 	if j.CommandDiscovery != nil {
 		return commandDiscoveryAllows(j, m) && (environmentReady(j, m) || m.EnvironmentBuilder)
 	}
+	if j.Spec.hasVariants() && len(variantEnvironmentRecipes(j, m)) == 0 {
+		return jobVariant(j, m) != nil
+	}
 	if j.Spec.Environment.Key() == "" && environmentKey(j, m) == "" {
 		return true
 	}
@@ -473,10 +448,8 @@ func environmentCanRun(j *Job, m *Machine) bool {
 	if slices.Contains(m.Environments, k) {
 		return true
 	}
-	if e := qualifiedExtension(j, m); e != nil {
-		if _, ok := extensionRecipe(*e, m); ok {
-			return m.EnvironmentBuilder
-		}
+	if j.Spec.hasVariants() {
+		return jobVariant(j, m) != nil && m.EnvironmentBuilder
 	}
 	return len(j.EnvironmentRecipes) > 0 && m.EnvironmentBuilder
 }
@@ -608,7 +581,7 @@ func (q *Queue) environmentRoute(m *Machine) environmentOffer {
 	if deviceAvailable {
 		scan := q.placementScan()
 		if j := q.plannerTurn(m, scan, nil); j != nil && !environmentReady(j, m) {
-			if !j.Spec.extensionJob() {
+			if !j.Spec.hasVariants() {
 				for _, other := range q.plannerMachines() {
 					if sameTarget(other, m) || !q.environmentPreparationAvailable(other) || !q.workerIdle(other, j) ||
 						!q.placementAllowed(j, other) || !q.fits(j, other, other.FreeMemoryGB) {
@@ -628,10 +601,9 @@ func (q *Queue) environmentRoute(m *Machine) environmentOffer {
 
 func (q *Queue) jobEnvironmentRoute(j *Job, m *Machine) environmentOffer {
 	r := j.EnvironmentRecipes[m.GPU]
-	if j.Spec.extensionJob() {
-		if e := qualifiedExtension(j, m); e != nil {
-			r = q.extensionPreparationRecipe(*e, m)
-		} else {
+	if j.Spec.hasVariants() {
+		var ok bool
+		if r, ok = pendingVariantRecipe(j, m); !ok {
 			return environmentOffer{}
 		}
 	} else if j.CommandDiscovery != nil {
@@ -646,15 +618,10 @@ func (q *Queue) startedEnvironmentRoute(m *Machine, l HostLaunch) environmentOff
 		return environmentOffer{} // Withdraw the offer; exact worker release settles custody.
 	}
 	r := j.EnvironmentRecipes[m.GPU]
-	for _, e := range j.Extensions {
-		if extensionPreparationKey(e, m) != l.Key {
-			continue
+	for _, recipe := range variantEnvironmentRecipes(j, m) {
+		if recipe.Key == l.Key {
+			r = recipe
 		}
-		if !q.environmentPreparationAvailable(m) {
-			return environmentOffer{}
-		}
-		r = q.extensionPreparationRecipe(e, m)
-		break
 	}
 	if j.CommandDiscovery != nil && r.Key != l.Key {
 		for _, recipe := range commandEnvironmentRecipes(j, m) {
@@ -672,40 +639,31 @@ func (q *Queue) startedEnvironmentRoute(m *Machine, l HostLaunch) environmentOff
 }
 
 // Preparation can use an idle build core while execution memory is occupied.
-// Accelerator setup needs the full device turn. Project its competing demands
-// together with ordinary builds, then issue only the planner's selection.
+// Project competing builds, then issue only the planner's selection.
 func (q *Queue) backgroundEnvironmentRoute(m *Machine, deviceAvailable bool) environmentOffer {
-	var setup, builds []planner.Job
+	var builds []planner.Job
 	offers := make(map[string]environmentOffer)
 	for _, j := range q.liveJobs() {
-		if deviceAvailable {
-			if r := q.pendingExtensionPreparation(j, m); r.Key != "" {
-				offers[j.ID] = environmentOffer{target: m, demand: j, recipe: r}
-				setup = append(setup, q.plannerOrder(j))
-				continue
-			}
-		}
 		if q.buildsAhead(j, m) {
 			builds = append(builds, q.plannerOrder(j))
 			offers[j.ID] = q.jobEnvironmentRoute(j, m)
 		}
 	}
-	if len(setup) != 0 {
-		builds = setup
-	}
 	return offers[planner.Place(planner.Snapshot{Demands: builds}, q.clock).Turn]
 }
 
 func (q *Queue) buildsAhead(j *Job, m *Machine) bool {
-	if j.State != "queued" || cancelled(j) || j.Pause != nil || j.Spec.extensionJob() || j.Spec.ExtensionCheck != nil || j.Spec.Needs.cpuOnly() != (m.GPU == "cpu") {
+	if j.State != "queued" || cancelled(j) || j.Pause != nil || !j.Spec.hasVariants() && j.Spec.Needs.cpuOnly() != (m.GPU == "cpu") {
 		return false
 	}
 	r, ok := j.EnvironmentRecipes[m.GPU]
 	if j.CommandDiscovery != nil {
 		r = commandPreparationRecipe(j, m)
 		ok = r.Key != ""
+	} else if j.Spec.hasVariants() {
+		r, ok = pendingVariantRecipe(j, m)
 	}
-	if !ok || r.Key == "" || r.Preparation != nil || environmentReady(j, m) || !environmentCanRun(j, m) || q.environmentFailureBlocked(j, m) {
+	if !ok || r.Key == "" || environmentReady(j, m) || !environmentCanRun(j, m) || q.environmentFailureBlocked(j, m) {
 		return false
 	}
 	for _, report := range m.EnvironmentReports {
@@ -1476,9 +1434,6 @@ func (c *EnvironmentCache) ensure(ctx context.Context, r EnvironmentRecipe) (ens
 		bindEnvironment(buildEnv, partial)
 		e = run(buildCtx, argv, partial, cleanExtensionEnv(buildEnv), output, output)
 	}
-	if e == nil && r.prepare != nil {
-		e = r.prepare(buildCtx, partial, output)
-	}
 	stopMonitor()
 	e = errors.Join(e, budgetErr)
 	if err := c.recordDownloadNeed(ctx, downloadsBefore); err != nil {
@@ -1604,7 +1559,6 @@ type environmentRuntime struct {
 	dir       string
 	cache     *EnvironmentCache
 	shared    *Worker
-	prepare   func(context.Context, EnvironmentRecipe) error
 	mu        sync.Mutex
 	reports   map[string]EnvironmentReport
 	offsets   map[string]int64
@@ -1647,7 +1601,6 @@ func (rt *environmentRuntime) sync(plan []EnvironmentRecipe, busy bool, keepActi
 		return
 	}
 	r := plan[0]
-	prepare := rt.prepare
 	ctx, cancel := context.WithCancel(context.Background())
 	if rt.authorize != nil {
 		ctx = withLaunchGate(ctx, func(ctx context.Context) error {
@@ -1664,9 +1617,6 @@ func (rt *environmentRuntime) sync(plan []EnvironmentRecipe, busy bool, keepActi
 	rt.done = make(chan struct{})
 	rt.key = r.Key
 	kind := ""
-	if r.Preparation != nil {
-		kind = "extension-setup"
-	}
 	rt.reports[r.Key] = EnvironmentReport{Key: r.Key, State: "building", Kind: kind, Attempt: launchAttempt(r.Launch)}
 	if e := saveWorkerJSON(rt.dir, "environment-reports.json", rt.reports); e != nil {
 		log.Printf("persist environment build intent: %v", e)
@@ -1688,15 +1638,7 @@ func (rt *environmentRuntime) sync(plan []EnvironmentRecipe, busy bool, keepActi
 			e = checkLaunchGate(ctx)
 		}
 		if e == nil {
-			if r.Preparation != nil {
-				if prepare == nil {
-					e = errors.New("extension preparation unavailable")
-				} else {
-					e = prepare(ctx, r)
-				}
-			} else {
-				_, release, e = rt.cache.Acquire(ctx, r)
-			}
+			_, release, e = rt.cache.Acquire(ctx, r)
 		}
 		if release != nil {
 			release()

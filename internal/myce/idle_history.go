@@ -216,7 +216,6 @@ func (q *Queue) idleObservations(now time.Time) map[idleSeries]idleObservation {
 	slices.SortFunc(demand, func(a, b *Job) int { return strings.Compare(a.ID, b.ID) })
 	result := make(map[idleSeries]idleObservation, len(q.s.Machines))
 	q.memoryPlanning = newMemoryPlanningCache()
-	defer q.memoizeExtensionQualifications(nil)()
 	scan := q.placementScan()
 	for _, id := range slices.Sorted(maps.Keys(q.s.Machines)) {
 		m := q.s.Machines[id]
@@ -278,13 +277,13 @@ func (q *Queue) idleCompatibility(j *Job, m *Machine, fresh bool) (string, strin
 		return unknown, unknown
 	}
 	matched, unqualified := false, false
-	for _, candidate := range extensionJobs(j, m, false) {
+	for _, candidate := range variantJobs(j, m) {
 		if !memorySizingTargetFits(candidate, m) || !groupFits(candidate, m) ||
 			!toolsFit(candidate, m) || !nativeNetworkFits(candidate, m) {
 			continue
 		}
 		matched = true
-		if candidate.Spec.extensionJob() && !extensionCanRun(candidate, m) || q.variantParityHold(candidate, m) != nil {
+		if candidate.Spec.hasVariants() && !variantCanRun(candidate, m) || q.variantParityHold(candidate, m) != nil {
 			unqualified = true
 			continue
 		}

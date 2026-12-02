@@ -312,7 +312,8 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 		if err := q.acceptToolInventory(c, &m, old, preparedInventory, &reply); err != nil {
 			return err
 		}
-		q.acceptExtensionQualifications(&m)
+		// Previous-release workers report extension qualification; upgraded
+		// workers report none (legacyQualified reads them, one release).
 		processedAt := q.clock.Now()
 		ageHostObservations(&m, memoryReceivedAt, processedAt)
 		q.acceptHostHealthDelivery(&m, old, healthReportOrder, reportedHealthAge, healthPreparation)
@@ -434,9 +435,6 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 			boundPreparationStops()
 			if len(reply.EnvironmentPlan) == 0 {
 				reply.EnvironmentPlan = q.issueEnvironmentOffer(q.checkinEnvironmentOffer(&m))
-			}
-			for _, target := range q.machineTargets(&m) {
-				reply.ExtensionQualificationPlan = append(reply.ExtensionQualificationPlan, q.extensionQualificationPlan(target)...)
 			}
 			q.cancelUnofferedPreparations(&m, reply)
 		}

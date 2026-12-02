@@ -109,7 +109,7 @@ func (j Job) storedFileResults() bool {
 		return true
 	}
 	for _, input := range j.Spec.SharedInputs {
-		if !j.Spec.extensionJob() || input.NAS == "" {
+		if !j.Spec.hasVariants() || input.NAS == "" {
 			return true
 		}
 	}

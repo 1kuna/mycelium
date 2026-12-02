@@ -151,6 +151,11 @@ travels as job files. A first run on a new machine kind is compared against
 the reference through parity ([MY-19](DECISIONS.md#my-19)). *Consumers:* `extension.yaml`
 becomes entry variants, through a converter. The consumer's agents run it
 once. **Recommend yes, for timing only.**
+*Status:* done. Jobs carry their variants and source; the registry, check
+jobs, per-machine qualification and `myce extension` are gone, and production
+follows parity approvals for `extension:NAME`. For one release the queue
+translates jobs naming a registered extension and `myce adapter convert
+--extension` writes the entry ([steps](adapter.md#move-extensions-to-entries)).
 
 **8. Stop and move paths.** *Paths:* owner freeze, scarce-host yield,
 shared-host yield, priority preemption, memory stop, attempt move, critical

@@ -43,7 +43,7 @@ type ApplicationProgress struct {
 }
 
 func (p *ProgressReport) valid() bool {
-	return p != nil && p.Completed != nil && p.Total != nil && validMemoryValue(*p.Completed) && validMemoryValue(*p.Total) && *p.Completed <= *p.Total && len(p.Unit) <= 64 && extensionName.MatchString(p.Unit) && !math.IsNaN(p.AgeSeconds) && !math.IsInf(p.AgeSeconds, 0) && p.AgeSeconds >= 0 &&
+	return p != nil && p.Completed != nil && p.Total != nil && validMemoryValue(*p.Completed) && validMemoryValue(*p.Total) && *p.Completed <= *p.Total && len(p.Unit) <= 64 && workName.MatchString(p.Unit) && !math.IsNaN(p.AgeSeconds) && !math.IsInf(p.AgeSeconds, 0) && p.AgeSeconds >= 0 &&
 		(p.StageIndex == nil || *p.StageIndex > 0) &&
 		(p.StageCount == nil || (*p.StageCount > 0 && p.StageIndex != nil && *p.StageIndex <= *p.StageCount))
 }
