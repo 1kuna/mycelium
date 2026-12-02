@@ -152,7 +152,9 @@ func (w Worker) sampleHeartbeatHostMemory(ctx context.Context, m *Machine, guard
 	return gate
 }
 func (a *attemptSupervisor) update(w Worker, d AttemptDirective, connected, admissionBlocked bool) {
-	if d.Stop {
+	// A previous-release queue may withdraw a scarce-host yield until the
+	// worker asks to deliver it, while the process continues normally.
+	if d.Stop && (d.UserCancel || !scarceYieldStop(d.PriorityStop)) {
 		a.stopAdmission()
 	}
 	w.stopAdmission = a.stopAdmission
@@ -167,6 +169,22 @@ func (a *attemptSupervisor) update(w Worker, d AttemptDirective, connected, admi
 	case a.wake <- struct{}{}:
 	default:
 	}
+}
+
+// A previous-release queue authorizes a scarce-host stop just before delivery;
+// the current queue allows the exact attempt it is stopping.
+func (a *attemptSupervisor) authorizeYieldStop(ctx context.Context, w Worker) (bool, error) {
+	var authorization struct {
+		Allowed bool `json:"allowed"`
+	}
+	identity := Result{Machine: w.Machine.ID, Session: a.job.Session, Execution: Execution{ID: a.job.ID, Attempt: a.job.Attempt}}
+	err := w.Client.Call(ctx, "POST", "/api/workers/yield-stop", identity, &authorization)
+	if err == nil && authorization.Allowed {
+		// Authorization is durable stop custody, before persistence or signal
+		// delivery can block. Reconnect never clears this latch.
+		a.stopAdmission()
+	}
+	return err == nil && authorization.Allowed, err
 }
 
 func (a *attemptSupervisor) run(ctx context.Context) {
@@ -411,6 +429,11 @@ func (a *attemptSupervisor) run(ctx context.Context) {
 				if err := s.save(); err != nil {
 					finish(err)
 					return
+				}
+			}
+			if p != nil && d.Stop && !d.UserCancel && scarceYieldStop(d.PriorityStop) && s.state.PriorityStop == nil {
+				if allowed, e := a.authorizeYieldStop(ioCtx, w); e != nil || !allowed {
+					d.Stop = false
 				}
 			}
 			if p != nil && d.Stop {

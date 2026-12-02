@@ -46,6 +46,7 @@ type ScarceHostYield struct {
 	Destination       string          `json:"destination"`
 	DestinationDevice string          `json:"destination_device"`
 	DestinationTarget ExecutionTarget `json:"destination_target"`
+	Generation        int64           `json:"generation"` // the victim's verified save when it was chosen
 	// Always true. The previous release's reader holds a yield until both are
 	// set; drop them once no supported release reads them.
 	Authorized    bool `json:"authorized"`
@@ -298,7 +299,7 @@ func (q *Queue) scarceYieldPlan(d *Job, m *Machine) (*placementPlan, string) {
 			reason = "scarce_host_yield: no qualified currently admissible destination (resources, readiness or fair turn)"
 			continue
 		}
-		yields[v.ID] = &ScarceHostYield{Cause: scarceHostYieldCause, Demand: d.ID, Victim: v.ID, Attempt: v.Attempt, Machine: v.Machine, Session: v.Session, Authorized: true, FinalReceived: true, Destination: dest.ID, DestinationDevice: dest.Device, DestinationTarget: machineTarget(dest)}
+		yields[v.ID] = &ScarceHostYield{Cause: scarceHostYieldCause, Demand: d.ID, Victim: v.ID, Attempt: v.Attempt, Machine: v.Machine, Session: v.Session, Generation: generation, Authorized: true, FinalReceived: true, Destination: dest.ID, DestinationDevice: dest.Device, DestinationTarget: machineTarget(dest)}
 	}
 	if len(yields) == 0 {
 		return nil, reason

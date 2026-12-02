@@ -197,10 +197,21 @@ func (w Worker) finishFileResultContext(ctx context.Context, j Job, result Resul
 			finished.StoragePeak = w.storageObserver.snapshot()
 		}()
 	}
-	_, err = w.publishFileCheckpointContext(ctx, j, parent)
+	generation, err := w.publishFileCheckpointContext(ctx, j, parent)
 	done()
 	if err != nil && !stale(err) {
 		return result, err
+	}
+	// A previous-release queue resumes a scarce-host yield only from this
+	// reported final generation; the current queue does not read it.
+	if scarceYieldStop(result.PriorityStop) && j.Spec.Resumable && !result.ReleasePending {
+		if !j.FileTransport {
+			generation, err = checkpointProgress(attemptCheckpoint(j))
+			if err != nil {
+				generation = -1
+			}
+		}
+		result.FinalCheckpointGeneration = &generation
 	}
 	if !result.Success || result.Interrupted || len(j.Spec.Outputs) == 0 || !j.storedFileResults() {
 		return result, nil

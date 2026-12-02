@@ -1855,7 +1855,7 @@ func (q *Queue) complete(r Result, filesVerified bool, checkFailure NativeCheckF
 						j.FinishedAt = &now
 					} else if learned || j.Reason == memoryPressureCause {
 						q.retryMemoryStop(j, learned)
-					} else {
+					} else if !stopCause(j).awaitFinal {
 						q.retry(j, j.Reason)
 					}
 				}

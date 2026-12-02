@@ -245,17 +245,18 @@ type HostLaunch struct {
 }
 type Result struct {
 	Execution
-	ResolvedModelSnapshots map[string]string `json:"resolved_model_snapshots,omitempty"`
-	Machine                string            `json:"machine"`
-	Session                string            `json:"session"`
-	Success                bool              `json:"success"`
-	Error                  string            `json:"error,omitempty"`
-	ExecutionCause         *RuntimeCause     `json:"execution_cause,omitempty"`
-	OutputRefs             FileManifest      `json:"output_refs,omitempty"`
-	ReleaseOnly            bool              `json:"release_only,omitempty"`
-	PoliteStop             bool              `json:"polite_stop,omitempty"`
-	Interrupted            bool              `json:"interrupted,omitempty"`
-	MemoryPeak             *MemoryPeak       `json:"memory_peak,omitempty"`
+	ResolvedModelSnapshots    map[string]string `json:"resolved_model_snapshots,omitempty"`
+	Machine                   string            `json:"machine"`
+	Session                   string            `json:"session"`
+	Success                   bool              `json:"success"`
+	Error                     string            `json:"error,omitempty"`
+	ExecutionCause            *RuntimeCause     `json:"execution_cause,omitempty"`
+	OutputRefs                FileManifest      `json:"output_refs,omitempty"`
+	ReleaseOnly               bool              `json:"release_only,omitempty"`
+	PoliteStop                bool              `json:"polite_stop,omitempty"`
+	Interrupted               bool              `json:"interrupted,omitempty"`
+	FinalCheckpointGeneration *int64            `json:"final_checkpoint_generation,omitempty"`
+	MemoryPeak                *MemoryPeak       `json:"memory_peak,omitempty"`
 }
 type RuntimeCause struct {
 	Operation string `json:"operation"`

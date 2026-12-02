@@ -84,18 +84,19 @@ type moveCause struct {
 	fence       moveFence
 	awaitResult bool // a launch-capacity refusal can still report; hold instead of requeueing
 	released    bool // the replacing worker session already confirmed the old one's cleanup
+	awaitFinal  bool // a release alone does not requeue: wait for the result that publishes the final save
 }
 
 var moveCauses = map[string]moveCause{
 	priorityPreemptionCause:    {move: movePreemption, retry: retryPlanned, tiered: true},
-	scarceHostYieldCause:       {move: moveScarceHost, retry: retryPlanned, tiered: true},
+	scarceHostYieldCause:       {move: moveScarceHost, retry: retryPlanned, tiered: true, awaitFinal: true},
 	sharedHostPressureCause:    {move: moveSharedPressure, retry: retryPlanned},
 	memoryPressureCause:        {move: movePoolPressure, retry: retryPlanned},
 	maintenanceStopCause:       {move: moveMaintenance, retry: retryPlanned, operator: true},
 	reservationStopCause:       {move: moveMaintenance, retry: retryPlanned, operator: true},
 	causeUpgrade:               {move: moveUpgradeDrain, retry: retryPlanned, operator: true},
 	deviceMaintenanceStopCause: {grace: graceStop, retry: retryPlanned, operator: true},
-	causeLeave:                 {move: moveLeave, polite: true},
+	causeLeave:                 {move: moveLeave, retry: retryFree, polite: true},
 	causeOwnerReturn:           {move: moveOwnerReturn, retry: retryFree, polite: true},
 	causeUnavailable:           {move: moveUnavailable, grace: graceControl, polite: true},
 	causeSleep:                 {move: moveSleep, grace: graceNone, retry: retryFree},
@@ -109,8 +110,9 @@ var moveCauses = map[string]moveCause{
 	startupDeviceOOM:           {retry: retryFree},
 }
 
-// stopCause is the row for the current attempt's recorded cause. A priority
-// record without a cause predates the table and is a planned stop.
+// stopCause is the row for the current attempt's recorded cause. The previous
+// queue recorded only what it told the worker for leave, owner return, sleep
+// and availability moves, and only a priority record for some planned stops.
 func stopCause(j *Job) moveCause {
 	c := currentAttemptCopy(j)
 	if c == nil {
@@ -121,6 +123,11 @@ func stopCause(j *Job) moveCause {
 	}
 	if c.PriorityStop != nil {
 		return moveCause{retry: retryPlanned, tiered: true}
+	}
+	for _, row := range moveCauses {
+		if c.MoveReason != "" && row.move == c.MoveReason {
+			return row
+		}
 	}
 	return moveCause{}
 }
@@ -192,13 +199,15 @@ type moveOrder struct {
 
 // moveAttempt asks a running attempt to save and stop. The stop is intent,
 // never release: the worker's receipt still decides when its resources are
-// free. A stopping attempt keeps its first cause; a cancelled one only gets
-// the earlier of the two deadlines. It reports whether the attempt moved.
+// free. A stopping attempt keeps its cause and deadline, except that demand
+// asking for the room may bring a cancelled attempt's deadline forward. An XPU
+// kernel has no safe point we can prove, so its deadline is never shortened.
+// It reports whether the attempt moved.
 func (q *Queue) moveAttempt(j *Job, o moveOrder) bool {
 	row := moveCauses[o.cause]
 	q.touchJob(j.ID)
 	now := q.clock.Now()
-	if j.State == "stopping" && cancelled(j) {
+	if j.State == "stopping" && cancelled(j) && row.tiered && !xpuAttempt(q.s.Machines[j.Machine], j) {
 		boundStop(&j.StopAt, now.Add(q.moveGrace(j, row.grace)))
 		return false
 	}
@@ -234,6 +243,11 @@ func (q *Queue) moveAttempt(j *Job, o moveOrder) bool {
 	j.State = "stopping"
 	j.Reason = o.why
 	return true
+}
+
+func xpuAttempt(m *Machine, j *Job) bool {
+	m = allocationMachine(m, j.AllocatedDevices)
+	return m != nil && m.GPU == "xpu" && !j.Spec.Needs.cpuOnly()
 }
 
 // settleGone ends an attempt without waiting for its result: the execution is
@@ -284,12 +298,14 @@ func (q *Queue) settleGone(j *Job, cause, why string) {
 	}
 }
 
-// recordCause writes the attempt's first stop cause, and what the worker is
-// told, to its copy.
+// recordCause writes the attempt's stop cause, and what the worker is told, to
+// its copy. A stopping attempt keeps its first cause, so a later cause cannot
+// change its accounting. A running attempt has no live stop: a cause left on
+// its copy is from a loss the worker came back from, and the new cause wins.
 func recordCause(j *Job, cause string) *Copy {
 	c := currentAttemptCopy(j)
 	if c != nil {
-		if c.StopCause == "" {
+		if c.StopCause == "" || j.State == "running" {
 			c.StopCause = cause
 		}
 		if move := moveCauses[cause].move; move != "" {

@@ -62,8 +62,8 @@ func TestMovePathCauses(t *testing.T) {
 				t.Fatal(err)
 			}
 		}},
-		{cause: causeLeave, grace: save, end: "queued", retries: 1, trigger: func(t *testing.T, q *Queue, _ *fakeClock, m Machine, _ *Job) {
-			if err := q.Leave(m.ID, false); err != nil {
+		{cause: causeLeave, grace: save, end: "queued", trigger: func(t *testing.T, q *Queue, _ *fakeClock, m Machine, _ *Job) {
+			if err := q.Leave(m.ID, true); err != nil {
 				t.Fatal(err)
 			}
 		}},
@@ -165,14 +165,130 @@ func TestMovePathCauses(t *testing.T) {
 			if got.State != tc.end || got.InfrastructureRetries != tc.retries || got.Losses != tc.losses {
 				t.Fatalf("state=%s reason=%q retries=%d losses=%d", got.State, got.Reason, got.InfrastructureRetries, got.Losses)
 			}
-			// The old attempt's late result never counts: it is stale, or only a
-			// release receipt for a cancelled job.
+			// The old attempt's late success never counts, even once the next
+			// attempt runs elsewhere: it is refused and commits no outcome. A
+			// cancelled job takes it only as a release receipt.
+			if tc.end == "queued" {
+				if next := check(t, q, machine("two", "fake"), nil).Job; next == nil || next.ID != run.ID || next.Attempt == run.Attempt {
+					t.Fatalf("no next attempt: %+v", next)
+				}
+			}
+			want := job(t, q, run.ID)
 			if err := q.Complete(result(run, true)); !errors.Is(err, ErrStale) && (tc.end != "cancelled" || err != nil) {
 				t.Fatal("old attempt's result", err)
 			}
-			if late := job(t, q, run.ID); late.State != tc.end || late.Attempt != got.Attempt {
-				t.Fatalf("late result changed the job: %s attempt %d", late.State, late.Attempt)
+			if late := job(t, q, run.ID); late.State != want.State || late.Attempt != want.Attempt || len(late.AttemptHistory) != len(want.AttemptHistory) || late.OutputRefs != nil {
+				t.Fatalf("stale success committed: %s attempt %d, %d endings", late.State, late.Attempt, len(late.AttemptHistory))
 			}
 		})
+	}
+}
+
+func startedProduction(t *testing.T, q *Queue, m Machine, s Spec) *Job {
+	t.Helper()
+	submit(t, q, s)
+	run := check(t, q, m, nil).Job
+	if run == nil {
+		t.Fatal("no assignment")
+	}
+	if err := q.Started(result(run, false)); err != nil {
+		t.Fatal(err)
+	}
+	return run
+}
+
+// The previous queue recorded a leave only as what it told the worker. Its
+// in-flight leave is still free once this queue takes over.
+func TestMovePathPreviousQueueLeaveIsFree(t *testing.T) {
+	q, _ := fixture(t)
+	run := startedProduction(t, q, machine("one", "fake"), spec("production"))
+	if err := q.update(func() error {
+		j := q.touchJob(run.ID)
+		currentAttemptCopy(j).MoveReason = moveLeave
+		at := q.clock.Now().Add(time.Minute)
+		j.State, j.Reason, j.StopAt = "stopping", "machine leaving", &at
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	finishInterrupted(t, q, run)
+	if got := job(t, q, run.ID); got.State != "queued" || got.InfrastructureRetries != 0 {
+		t.Fatalf("previous-queue leave spent a retry: %s retries=%d", got.State, got.InfrastructureRetries)
+	}
+}
+
+// A worker that comes back from a loss keeps its attempt. Its later wall-time
+// stop is a terminal cause, not the stale loss, so the release fails the job.
+func TestMovePathWallTimeAfterRecoveredLoss(t *testing.T) {
+	q, clock := fixture(t)
+	m := machine("one", "fake")
+	s := spec("experiment")
+	s.WallTime = "1h"
+	submit(t, q, s)
+	run := check(t, q, m, nil).Job
+	if err := q.Started(result(run, false)); err != nil {
+		t.Fatal(err)
+	}
+	clock.Advance(LossAfter)
+	check(t, q, observer(), nil)
+	check(t, q, m, run)
+	if got := job(t, q, run.ID); got.State != "running" || got.Attempt != run.Attempt {
+		t.Fatalf("worker did not recover its attempt: %s attempt %d", got.State, got.Attempt)
+	}
+	if err := q.Started(result(run, false)); err != nil {
+		t.Fatal(err)
+	}
+	clock.Advance(time.Hour)
+	if err := q.Tick(); err != nil {
+		t.Fatal(err)
+	}
+	r := result(run, false)
+	r.ReleaseOnly = true
+	if err := q.Complete(r); err != nil {
+		t.Fatal(err)
+	}
+	if got := job(t, q, run.ID); got.State != "failed" {
+		t.Fatalf("wall-time stop after a recovered loss ended %s: %s", got.State, got.Reason)
+	}
+}
+
+// A cancelled XPU attempt keeps its stop deadline: a later leave or preemption
+// cannot bring a kill forward into a running kernel.
+func TestMovePathKeepsCancelledXPUDeadline(t *testing.T) {
+	q, _ := fixture(t)
+	preemptionPolicy(t, q)
+	m := machine("one", "xpu")
+	run := startedProduction(t, q, m, spec("production"))
+	recordSaveTimeForTest(t, q, run, 1)
+	if err := q.Cancel(run.ID); err != nil {
+		t.Fatal(err)
+	}
+	deadline := *job(t, q, run.ID).StopAt
+	if err := q.Leave(m.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	urgent := spec("experiment")
+	urgent.Project = "urgent"
+	if err := q.update(func() error { q.stopBatchFor(q.touchJob(run.ID), &Job{ID: "demand", Spec: urgent}); return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if got := job(t, q, run.ID); got.StopAt == nil || !got.StopAt.Equal(deadline) {
+		t.Fatalf("XPU cancel deadline moved from %s to %v", deadline, got.StopAt)
+	}
+}
+
+// The worker's cancel branch is not a stop group, so it carries its own XPU
+// floor: a short or killing directive still waits the full stop grace.
+func TestWorkerCancelKeepsXPUStopGrace(t *testing.T) {
+	now := time.Date(2026, 10, 8, 12, 0, 0, 0, time.UTC)
+	var deadlines []time.Time
+	p := &process{xpu: true, job: Job{ID: "xpu", Spec: spec("experiment")}, saveStopIntent: func(at *time.Time, _ bool) error {
+		deadlines = append(deadlines, *at)
+		return nil
+	}}
+	p.deliver(now, workerStop{grace: time.Second, userCancel: true})
+	p.deliver(now.Add(time.Second), workerStop{kill: true})
+	if len(deadlines) != 2 || !deadlines[0].Equal(now.Add(StopGrace)) || !deadlines[1].Equal(now.Add(StopGrace)) {
+		t.Fatalf("XPU cancel deadlines %v, want both at %s", deadlines, now.Add(StopGrace))
 	}
 }

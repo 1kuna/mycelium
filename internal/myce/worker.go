@@ -305,6 +305,18 @@ func (p *process) deliverLocked(now time.Time, s workerStop) {
 		p.stopAdmission()
 	}
 	grace, kill := s.grace, s.kill
+	if p.xpu && (s.userCancel || p.userCancel) {
+		// A cancel is not a stop group, so stopLocked's accelerator grace does
+		// not cover it. An XPU kernel has no safe point we can prove: give it
+		// the full stop grace from the first request, however short a later
+		// deadline is.
+		first := now
+		if !p.stopRequested.IsZero() {
+			first = p.stopRequested
+		}
+		grace = max(grace, first.Add(StopGrace).Sub(now))
+		kill = kill && grace <= 0
+	}
 	if s.service || s.userCancel || s.reason == "" && !s.save {
 		p.shutdown = p.shutdown || s.service
 		p.userCancel = p.userCancel || s.userCancel
