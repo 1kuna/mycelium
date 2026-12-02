@@ -75,7 +75,7 @@ func compareProjectJobs(a, b Job) int {
 
 func compareQueueHeads(a, b Job, aStarts, bStarts int) int {
 	return cmp.Or(cmp.Compare(b.Tier, a.Tier),
-		prefer(a.ReleasedTurn, b.ReleasedTurn), compareMaintenanceResumes(a, b),
+		prefer(a.ReleasedTurn, b.ReleasedTurn), compareMaintenanceResumes(a, b), cmp.Compare(b.Rank, a.Rank),
 		cmp.Compare(a.Fairness+float64(aStarts), b.Fairness+float64(bStarts)), prefer(a.Warm, b.Warm),
 		a.QueuedAt.Compare(b.QueuedAt), cmp.Compare(a.ID, b.ID))
 }

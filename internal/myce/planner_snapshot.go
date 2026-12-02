@@ -266,7 +266,7 @@ func projectScarcity(machines []planner.Machine) {
 
 func (q *Queue) plannerDemand(j *Job, match PriorityMatch) planner.Job {
 	tier := planner.Tier(len(q.effectivePriorityPolicy().Tiers) - 1 - match.Index)
-	pj := planner.Job{ID: j.ID, Project: j.Spec.Project, Tier: tier, QueuedAt: j.Queued,
+	pj := planner.Job{ID: j.ID, Project: j.Spec.Project, Tier: tier, Rank: q.weight(j.Spec.Project), QueuedAt: j.Queued,
 		Front: int(j.Front), Continuation: j.Dependency != nil, MaintenanceResume: maintenanceResume(j)}
 	if p := j.PreemptionPlacement; p != nil && len(p.Releases) != 0 {
 		m := q.s.Machines[p.Machine]
