@@ -104,8 +104,13 @@ type PortabilityHost struct {
 // lock parsing, qualification and planner checks all happen after q.mu releases.
 func (q *Queue) Portability(req PortabilityRequest, contexts ...context.Context) (PortabilityReport, error) {
 	ctx := requestContext(contexts)
-	if req.RequirementReasons == nil && req.Spec != nil {
-		req.RequirementReasons = req.Spec.RequirementReasons
+	if req.Spec != nil {
+		s := *req.Spec
+		reasons, err := foldRequestPin(&s, req.RequirementReasons)
+		if err != nil {
+			return PortabilityReport{}, err
+		}
+		req.Spec, req.RequirementReasons = &s, reasons
 	}
 	if req.Extension != "" && (req.Recipe != nil || req.Spec != nil) || req.Recipe != nil && req.Spec != nil {
 		return PortabilityReport{}, errors.New("choose extension, recipe or spec")
@@ -208,11 +213,6 @@ func (q *Queue) portabilityWithRecipes(req PortabilityRequest, sets map[string]m
 		"Shared orchestration/interactive hosts are usable for fitting light native CPU commands within their profile; submit normally, respect maintenance, and let last-resort placement choose. CPU priority/reservations are not hard shares or pressure-triggered migration.",
 		"MY-19: obtain owner-accepted output parity before splitting work across variants; preserve checkpoint compatibility.",
 	}}
-	if req.Spec != nil {
-		report.Notes = append(report.Notes, PlacementAdvisories(*req.Spec, req.RequirementReasons)...)
-	} else if req.Recipe != nil {
-		report.Notes = append(report.Notes, PlacementAdvisories(Spec{}, req.RequirementReasons, req.Recipe.Variants...)...)
-	}
 	rows := map[ExecutionTarget]*PortabilityTarget{}
 	row := func(t ExecutionTarget) *PortabilityTarget {
 		t = portabilityTarget(t)

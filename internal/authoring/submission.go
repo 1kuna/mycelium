@@ -3,8 +3,6 @@ package authoring
 import (
 	"context"
 	"errors"
-	"fmt"
-	"io"
 	"maps"
 	"path/filepath"
 	"slices"
@@ -47,7 +45,7 @@ type SubmissionPlan struct {
 
 // PlanSubmission identifies the parts of an intent that must be compared even
 // when a previous preparation already holds a frozen snapshot.
-func PlanSubmission(ctx context.Context, root string, p SelectedEntry, data []byte, args []string, itemInputs map[string]string, override SubmissionOverrides, notices io.Writer) (SubmissionPlan, error) {
+func PlanSubmission(ctx context.Context, root string, p SelectedEntry, data []byte, args []string, itemInputs map[string]string, override SubmissionOverrides) (SubmissionPlan, error) {
 	if override.Supersedes != nil {
 		p.Supersedes = *override.Supersedes
 	}
@@ -76,9 +74,6 @@ func PlanSubmission(ctx context.Context, root string, p SelectedEntry, data []by
 	}
 	if p.Native == nil && len(p.Targets) == 0 && !myce.WantsCommandDiscovery(p.Spec) && IsProduction(p.Spec) {
 		return SubmissionPlan{}, submissionError(64, "entry_invalid: "+ProductionTargetsRequired)
-	}
-	for _, advice := range p.PlacementAdvisories() {
-		fmt.Fprintln(notices, "placement advisory: "+advice)
 	}
 	var err error
 	itemRefs := myce.FileManifest{}

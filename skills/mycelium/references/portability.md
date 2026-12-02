@@ -19,7 +19,7 @@ For a CPU entry with a uv or Pixi lock, set `advanced: {portable: true}` and
 omit `targets`. Usual restrictions, most common first:
 
 - **Authored targets or host lists.** Delete `targets`, `allowed_machines`
-  and `excluded_machines` unless they record a hard requirement.
+  and `excluded_machines`. Write a hard requirement as `advanced.pin`.
 - **A single-platform Pixi lock.** List every platform in `pixi.toml`, run
   `pixi lock` and commit both:
 
@@ -80,16 +80,13 @@ lock, tools or platform change.
 
 ## Hard requirements
 
-Targets, host lists and device selectors are preferences. Make one a hard pin
-only for architecture or data residency, and say why:
+Pin only for architecture or data residency, and say why:
 
 ```yaml
-targets: [{os: linux, arch: amd64, platform: cuda}]
 advanced:
-  requirement_reasons:
-    platform: "architecture: custom CUDA kernels with no XPU, Metal or CPU build yet"
+  pin: {target: linux/amd64/cuda, reason: "architecture: custom CUDA kernels with no XPU, Metal or CPU build yet"}
 ```
 
-Keys are `host`, `device`, `target` or `platform`; values start with
+A pin names one `host`, `device` or `target`; the reason starts with
 `architecture:` or `data_residency:`. Open an issue in your project to port
 the work, so the pin has an owner.

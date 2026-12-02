@@ -2,7 +2,6 @@ package authoring
 
 import (
 	"encoding/json"
-	"io"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -249,7 +248,7 @@ entries:
 	if err != nil {
 		t.Fatal(err)
 	}
-	plan, err := PlanSubmission(t.Context(), projectRoot, selected, recipe, []string{}, nil, SubmissionOverrides{}, io.Discard)
+	plan, err := PlanSubmission(t.Context(), projectRoot, selected, recipe, []string{}, nil, SubmissionOverrides{})
 	if err != nil {
 		t.Fatal(err)
 	}

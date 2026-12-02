@@ -71,7 +71,7 @@ output parity (MY-19, MY-51).
 Before authoring, `myce portability --adapter .mycelium/adapter.yaml --entry
 NAME` shows coverage, and `myce spec check --resolve --entry NAME
 .mycelium/adapter.yaml` shows which machines can take it now. Record any hard
-restriction in `advanced.requirement_reasons`.
+requirement as `advanced.pin`.
 
 ### Probe a software capability instead of pinning a host
 

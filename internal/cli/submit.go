@@ -32,9 +32,6 @@ func (a CLI) submit(ctx context.Context, args []string) error {
 			return err
 		}
 	}
-	for _, advice := range myce.PlacementAdvisories(spec, spec.RequirementReasons) {
-		fmt.Fprintln(a.Err, "placement advisory:", advice)
-	}
 	job, err := c.Submit(ctx, spec)
 	if err != nil {
 		return err

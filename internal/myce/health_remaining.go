@@ -68,10 +68,6 @@ func (q *Queue) detectRemainingHealth() {
 			}
 			observe("stalled/"+j.ID, true, HealthAlert{Kind: stall.Kind, Host: host, Project: j.Spec.Project, JobID: j.ID, Attempt: j.Attempt, Stall: stall})
 		}
-		missing := slices.ContainsFunc(requirementReasonStatus(j), func(r RequirementReasonStatus) bool {
-			return (r.Constraint == "host" || r.Constraint == "device") && r.ReasonSource == "missing"
-		})
-		observe("pin-reason/"+j.ID, missing, HealthAlert{Kind: "pin_reason_missing", Project: j.Spec.Project, JobID: j.ID, Reason: "requirement_reason_missing"})
 	}
 	for _, m := range q.s.Machines {
 		if m.Replacement != nil {
@@ -91,6 +87,8 @@ func (q *Queue) detectRemainingHealth() {
 			observe("update/"+h.Host, h.Failure != "" && h.Phase != "skipped", HealthAlert{Kind: "update_failed", Host: h.Host, Reason: reason})
 		}
 	}
+	// pin-reason/ conditions are no longer raised; the prefix clears the ones
+	// a previous release stored.
 	for key := range q.s.Health.Conditions {
 		managed := strings.HasPrefix(key, "reports/") || strings.HasPrefix(key, "cache/") || strings.HasPrefix(key, "pin-reason/") || strings.HasPrefix(key, "update/") || strings.HasPrefix(key, "stalled/")
 		if managed && !seen[key] {

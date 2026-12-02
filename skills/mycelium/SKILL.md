@@ -101,10 +101,9 @@ myce spec check --resolve --entry NAME .mycelium/adapter.yaml
 ```
 
 Close every gap each prints. A job only one machine kind can run is a gap
-to fix, not a setting. Host, device, target and platform selectors are
-preferences. Pin only for architecture or data residency, by setting
-`advanced.requirement_reasons.host` (or `device`, `target`, `platform`) to
-`"architecture: WHY"` or `"data_residency: WHY"`. A `placement_blocked`
+to fix, not a setting. Pin only for architecture or data residency, with
+`advanced.pin: {host: NAME, reason: "architecture: WHY"}` (or `device`, or
+`target: os/arch/platform`, instead of `host`). A `placement_blocked`
 notice in status or wait names the setting to fix and a requeue
 command.
 [Make a job portable](references/portability.md) has the recipes.

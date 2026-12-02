@@ -174,6 +174,16 @@ already does at run time. *Consumers:* host lists and `require_target` leave
 specs; the submitter drops them with a warning for one release. **Recommend
 yes.**
 
+*Stages.* Stage 1 ([#2658](https://github.com/1kuna/mycelium/pull/2658)) adds
+`advanced.pin`, which lowers to the reasoned fields every release already
+enforces, plus deprecation notes and the docs; host lists are still sent
+exactly as before, so offers, arguments and default submission keys don't
+change. Stage 2 drops reasonless host lists at the submitter, only after
+consumers that rely on a list (a replay tool that checks the execution host
+for data residency) have moved to a `data_residency:` pin. Dropping first
+moved fan-out pieces whose worker-local paths are added after the list is
+read, and changed default submission keys, which bypassed receipts.
+
 **10. Taking a machine out.** *Paths:* `leave`, `uninstall`, `host drain`,
 `host disable`/`resume`, `disable`/`enable`, `device disable`/`enable`,
 `device clear-quarantine`, component exclusions and maintenance budgets. 10

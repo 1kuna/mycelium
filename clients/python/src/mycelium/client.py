@@ -254,7 +254,59 @@ def _normalize(spec: Mapping[str, Any]) -> dict[str, Any]:
         needs["platform"] = {"any": True}
     if isinstance(result.get("environment"), str):
         result["environment"] = {"name": result["environment"]}
+    _lower_pin(result)
     return result
+
+
+_PIN_LEGACY = {"host": "allowed_machines, excluded_machines", "device": "needs.gpu.devices", "target": "targets"}
+
+
+def _lower_pin(spec: dict[str, Any]) -> None:
+    """Send advanced.pin in the form every queue release reads, as the CLI does.
+
+    The pin becomes the host list, device selector or target it names plus its
+    reason, which is exactly the hard pin a previous-release queue enforces.
+    The checks and messages mirror the queue's pinRule; a refused pin raises
+    ValueError("job_placement_invalid: ...") before anything is sent.
+    """
+    advanced = spec.get("advanced")
+    pin = advanced.get("pin") if isinstance(advanced, dict) else None
+    if not isinstance(pin, Mapping):
+        return
+
+    def refuse(message: str) -> None:
+        raise ValueError("job_placement_invalid: " + message)
+
+    named = [key for key in ("host", "device", "target") if pin.get(key)]
+    if len(named) != 1:
+        refuse("advanced.pin names exactly one of host, device or target")
+    reason = str(pin.get("reason") or "")
+    category, colon, detail = reason.strip().partition(":")
+    if not colon or not detail.strip() or category not in ("architecture", "data_residency"):
+        refuse('advanced.pin.reason starts with "architecture:" or "data_residency:" and says why')
+    key, value = named[0], str(pin[named[0]])
+    gpu = (spec.get("needs") or {}).get("gpu") or {}
+    holders = [place for place in (advanced, spec) if isinstance(place.get("requirement_reasons"), Mapping)]
+    listed = {"host": any(place.get(field) for place in (advanced, spec) for field in ("allowed_machines", "excluded_machines")),
+              "device": bool(gpu.get("devices")), "target": bool(spec.get("targets"))}[key]
+    if listed or any(key in place["requirement_reasons"] for place in holders):
+        refuse(f"advanced.pin.{key} cannot be combined with {_PIN_LEGACY[key]} or requirement_reasons.{key}; keep only the pin")
+    target = value.split("/")
+    if key == "target" and (len(target) > 3 or not target[0]):
+        refuse("advanced.pin.target is os/arch/platform, for example linux/amd64/cuda")
+    del advanced["pin"]
+    # requirement_reasons may sit at top level, under advanced, or both.
+    for place in holders or [advanced]:
+        place["requirement_reasons"] = {**place.get("requirement_reasons", {}), key: reason}
+    if key == "host":
+        advanced["allowed_machines"] = [value]
+    elif key == "device":
+        spec.setdefault("needs", {})["gpu"] = {**gpu, "devices": [value]}
+    else:
+        os_name, arch, platform = (target + ["", ""])[:3]
+        spec["targets"] = [{"os": os_name, "arch": arch, "platform": platform}]
+    if not advanced:
+        del spec["advanced"]
 
 
 class Client:

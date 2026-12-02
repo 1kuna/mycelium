@@ -2,7 +2,6 @@ package authoring
 
 import (
 	"encoding/binary"
-	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -28,7 +27,7 @@ func TestEntryOSOnlyPrebuiltError(t *testing.T) {
 		t.Fatal(err)
 	}
 	p := SelectedEntry{Spec: myce.Spec{Name: "binary", Project: "test", Class: "experiment", Targets: []myce.ExecutionTarget{{OS: "linux"}}, Run: myce.RunSpec{Command: []string{"./program"}}}, Source: jobfiles.Source{Directory: "source"}, Check: []string{"true"}}
-	plan, err := PlanSubmission(t.Context(), root, p, []byte("binary-fixture"), nil, nil, SubmissionOverrides{}, io.Discard)
+	plan, err := PlanSubmission(t.Context(), root, p, []byte("binary-fixture"), nil, nil, SubmissionOverrides{})
 	if err != nil {
 		t.Fatal(err)
 	}
