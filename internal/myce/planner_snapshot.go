@@ -466,7 +466,7 @@ func (q *Queue) enrolledRouteWait(j *Job) planner.Reason {
 				if !memorySizingTargetShapeFits(candidate, target) || candidate.Spec.Needs.cpuOnly() != (target.GPU == "cpu") {
 					continue
 				}
-				if h := workerCapabilityHold(candidate.Spec, target); h != nil {
+				if h := workerCapabilityHold(candidate, target); h != nil {
 					if pending.Machine == "" || m.ID < pending.Machine {
 						pending = plannerPolicyReason(h)
 						pending.Machine = m.ID

@@ -149,6 +149,9 @@ func (s *FileStore) hydrateJob(j *Job) error {
 			return err
 		}
 	}
+	if err := s.hydrateLegacyOffer(j); err != nil {
+		return err
+	}
 	for i := range j.Spec.Variants {
 		for name, r := range j.Spec.Variants[i].Environments {
 			if err := s.hydrateRecipe(&r); err != nil {

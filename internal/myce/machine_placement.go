@@ -441,8 +441,6 @@ func (q *Queue) checkinMachineAttempts(m *Machine, reports []AttemptReport, prog
 				continue
 			}
 			reply.Attempts = append(reply.Attempts, q.stoppingAttemptDirective(j))
-		} else if q.releaseOldWorkerAttempt(j, m) {
-			reply.Attempts = append(reply.Attempts, q.stoppingAttemptDirective(j))
 		} else if !recovering && j.State == "running" && !jobPaused(j) && !j.ReleaseConfirmed && !q.maintenanceBlocked(hostID(m)) && workerDataFits(j.Spec, m) && sharedInputsFit(j.Spec, m) && q.checkpointReady(j, m) {
 			out := cloneJob(j)
 			out.LedgerEntries = nil

@@ -285,7 +285,7 @@ func (q *Queue) placementDemandPolicy(j *Job, m *Machine) bool {
 
 func (q *Queue) demandPolicyHold(j *Job, m *Machine) *Hold {
 	if j.State != "running" && j.State != "stopping" {
-		if h := workerCapabilityHold(j.Spec, m); h != nil {
+		if h := workerCapabilityHold(j, m); h != nil {
 			return h
 		}
 	}

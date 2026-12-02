@@ -757,7 +757,7 @@ type Machine struct {
 	CPUExtensionFingerprint string              `json:"cpu_extension_fingerprint,omitempty"`
 	ExtensionFingerprint    string              `json:"extension_fingerprint,omitempty"`
 	// Previous-release workers still report qualification; ignored, dropped at check-in.
-	ExtensionReports            []json.RawMessage     `json:"extension_reports,omitempty"`
+	ExtensionReports            []ExtensionReport     `json:"extension_reports,omitempty"`
 	HostMemory                  *HostMemoryTerms      `json:"host_memory,omitempty"`            // Status-only: the one memory rule's terms.
 	HostMemoryAllowanceBytes    int64                 `json:"memory_allowance_bytes,omitempty"` // Deprecated in status (host_memory); see docs/status.md.
 	HostMemoryQualification     string                `json:"memory_allowance_qualification,omitempty"`

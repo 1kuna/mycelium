@@ -312,11 +312,8 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 		if err := q.acceptToolInventory(c, &m, old, preparedInventory, &reply); err != nil {
 			return err
 		}
-		// Previous-release workers still report extension qualification.
-		m.ExtensionReports = nil
-		for i := range m.Devices {
-			m.Devices[i].ExtensionReports = nil
-		}
+		// Previous-release workers report extension qualification; upgraded
+		// workers report none (legacyQualified reads them, one release).
 		processedAt := q.clock.Now()
 		ageHostObservations(&m, memoryReceivedAt, processedAt)
 		q.acceptHostHealthDelivery(&m, old, healthReportOrder, reportedHealthAge, healthPreparation)
@@ -507,10 +504,6 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 					break
 				}
 				if jobPaused(j) || c.Recovering || q.maintenanceBlocked(hostID(&m)) || !workerDataFits(j.Spec, &m) || !sharedInputsFit(j.Spec, &m) || !q.checkpointReady(j, &m) {
-					return nil
-				}
-				if q.releaseOldWorkerAttempt(j, &m) {
-					reply.Attempts = append(reply.Attempts, q.stoppingAttemptDirective(j))
 					return nil
 				}
 				out := cloneJob(j)

@@ -2116,10 +2116,12 @@ func (q *Queue) complete(r Result, filesVerified bool, timings *PublicationTimin
 		}
 	} else if (j.Spec.Priority == "production" || plannedPriorityStop(j)) && stageFailure {
 		j.State, j.Reason = "failed", "command failed: "+r.Error
-	} else if r.ExtensionUnavailable && j.Spec.hasVariants() && j.StartedAt == nil && !variantsSupported(j, q.s.Machines[r.Machine]) {
-		// A previous-release worker refused a translated offer before its
-		// payload started: no retry charge; an upgraded worker runs it.
-		q.requeue(j, "requeued: "+variantWorkerPending, false)
+	} else if m := q.s.Machines[r.Machine]; r.ExtensionUnavailable && j.Spec.hasVariants() && j.StartedAt == nil && m != nil && !contains(m.Capabilities, entryVariantsCapability) {
+		// A previous-release worker found its qualification gone, exactly as
+		// the previous queue handled it: withdraw that report and retry.
+		q.touchMachine(m.ID)
+		withdrawLegacyQualification(m, j)
+		q.retry(j, "waiting for a qualified extension")
 	} else if r.ExtensionUnavailable && j.Spec.hasVariants() && j.StartedAt == nil {
 		q.retry(j, "variant could not be prepared on "+r.Machine+": "+r.Error)
 	} else if !r.Success && j.StartedAt == nil && j.ExecutionCause != nil && j.ExecutionCause.Operation == "launch" && j.ExecutionCause.Class == cpuIsolationUnavailable {
@@ -2634,10 +2636,6 @@ func (q *Queue) startedWithCustody(ctx context.Context, request workerStartedReq
 			return nil
 		}
 		m := q.s.Machines[r.Machine]
-		if q.releaseOldWorkerAttempt(j, m) {
-			rejected = ErrStale
-			return nil
-		}
 		if q.workerAwaitingLaunchCheckin(m, r.Session, true) {
 			return sharedQueueControlRetry()
 		}
@@ -2786,9 +2784,6 @@ func (q *Queue) reconcileAttemptReport(m *Machine, report *AttemptReport, progre
 		reply.Kill = true
 		return reply
 	}
-	if !report.Started && q.releaseOldWorkerAttempt(j, m) {
-		return q.stoppingAttemptDirective(j)
-	}
 	if !j.FileTransport && j.Spec.ResumeCompatibility != nil && report.Progress > 0 {
 		// Worker-local publication evidence; final yield still verifies the
 		// durable save at the stop/finalization event, never on status.
@@ -2933,6 +2928,7 @@ func (q *Queue) assign(j *Job, m *Machine, scans ...*placementScan) Job {
 		t := v.Target
 		j.Variant = &t
 	}
+	selectLegacyOffer(j, m)
 	if (j.StartCapacityWaiting || q.launchCapacityPending(j) || j.Attempt == 0 && j.Spec.Priority == "production") && !absoluteStartBy(j) && j.Spec.StartBy != nil {
 		// First assignment establishes a route: give preparation the whole
 		// relative budget. Unstarted retries retain their existing cutoff.

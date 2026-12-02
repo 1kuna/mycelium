@@ -31,7 +31,7 @@ func (q *Queue) environmentDeadEnd(j *Job) string {
 				if !memorySizingTargetShapeFits(&probe, m) || probe.Spec.Needs.cpuOnly() != (m.GPU == "cpu") {
 					continue
 				}
-				if workerCapabilityHold(probe.Spec, m) != nil {
+				if workerCapabilityHold(&probe, m) != nil {
 					return ""
 				}
 				if !sharedInputsFit(probe.Spec, m) {

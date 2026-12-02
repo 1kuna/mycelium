@@ -23,48 +23,11 @@ var workName = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
 // Workers that lower variants, stage their source and run their setup.
 const entryVariantsCapability = "entry_variants_v1"
 
-const variantWorkerPending = "assigned worker cannot run entry variants; waiting for an upgraded worker"
-
-// variantsSupported reports whether worker m can run job j's shape.
-func variantsSupported(j *Job, m *Machine) bool {
-	return !j.Spec.hasVariants() || m != nil && contains(m.Capabilities, entryVariantsCapability)
-}
-
-// releaseOldWorkerAttempt releases an unstarted variant attempt held by a
-// previous-release worker without a retry charge, so the job waits for an
-// upgraded worker. Every path that hands an attempt to a worker (assignment
-// replay, attempt reports, launch) calls it; started attempts stay put.
-// Delete with extension_legacy.go.
-func (q *Queue) releaseOldWorkerAttempt(j *Job, m *Machine) bool {
-	if j.StartedAt != nil || j.State != "running" || j.ReleaseConfirmed || variantsSupported(j, m) {
-		return false
-	}
-	// upgrade_drain: a planned, uncharged stop the previous release also knows,
-	// so a queue-only rollback before the release settles charges nothing.
-	q.moveAttempt(j, moveOrder{cause: causeUpgrade, why: variantWorkerPending})
-	if j.Spec.StartBy != nil && !absoluteStartBy(j) && j.StartWindow > 0 {
-		// The revoked offer was not a failed start; the requeue gets a full
-		// relative window. A caller's absolute start_by still binds.
-		deadline := q.clock.Now().Add(j.StartWindow)
-		j.Spec.StartBy = &deadline
-		j.StartCapacityBudget = nil
-	}
-	return true
-}
-
-// variantsHostSupported reports whether any worker on host can run j's shape.
-// Upgrading a host that cannot is what unblocks j, so a fleet drain never waits
-// for it there.
-func (q *Queue) variantsHostSupported(j *Job, host string) bool {
-	if !j.Spec.hasVariants() {
-		return true
-	}
-	for _, m := range q.s.Machines {
-		if hostID(m) == host && !m.Gone && variantsSupported(j, m) {
-			return true
-		}
-	}
-	return false
+// workerRunsJob reports whether worker m can run job j: an upgraded worker runs
+// its variants; for one release a previous-release worker runs a translated job
+// as the legacy extension it already qualified (extension_legacy.go).
+func workerRunsJob(j *Job, m *Machine) bool {
+	return !j.Spec.hasVariants() || m != nil && (contains(m.Capabilities, entryVariantsCapability) || legacyQualified(j, m) != nil)
 }
 
 // ExecutionTarget is an exact variant target, or a job target that may omit

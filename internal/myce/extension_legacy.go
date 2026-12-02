@@ -588,3 +588,140 @@ func rawJSON[T any](v T) json.RawMessage {
 	}
 	return b
 }
+
+// ExtensionReport is a previous-release worker's own qualification of one
+// registration, in that release's wire form. For one release the queue reads it
+// to serve that worker the legacy offer of a translated job it already qualified.
+type ExtensionReport struct {
+	Device              string           `json:"device,omitempty"`
+	Host                string           `json:"host,omitempty"`
+	EnvironmentIdentity string           `json:"environment_identity,omitempty"`
+	CheckDigest         string           `json:"check_digest,omitempty"`
+	CheckID             string           `json:"check_id,omitempty"`
+	CheckState          string           `json:"check_state,omitempty"`
+	Target              *ExecutionTarget `json:"target,omitempty"`
+	Name                string           `json:"name"`
+	Version             string           `json:"version"`
+	Digest              string           `json:"digest"`
+	Platform            string           `json:"platform"`
+	Work                string           `json:"work"`
+	Fingerprint         string           `json:"fingerprint"`
+	Setup               bool             `json:"setup"`
+	Qualified           bool             `json:"qualified"`
+	Reason              string           `json:"reason,omitempty"`
+}
+
+// The previous release names the single fake GPU device 0 and CPU no device.
+func extensionReportDevice(platform, device string) string {
+	if platform == "cpu" {
+		return ""
+	}
+	if platform == "fake" && device == "" {
+		return "0"
+	}
+	return device
+}
+
+// legacyQualified returns the frozen registration that previous-release worker
+// m reports qualified for translated job j, or nil. It follows the previous
+// release's own check of a worker's reports, so the worker accepts the legacy
+// offer it is served: same digest, work, platform, exact target, host, device
+// and hardware fingerprint, with setup done and the check passed. Upgraded
+// workers send no reports.
+func legacyQualified(j *Job, m *Machine) *Extension {
+	if len(j.LegacyExtensions) == 0 || m == nil || !jobBackendAllows(j, m.GPU) {
+		return nil
+	}
+	if len(m.groupMembers) > 0 {
+		var out *Extension
+		for _, card := range m.groupMembers {
+			e := legacyQualified(j, card)
+			if e == nil || out != nil && e.Digest != out.Digest {
+				return nil
+			}
+			out = e
+		}
+		return out
+	}
+	target := machineTarget(m)
+	for i := range j.LegacyExtensions {
+		e := &j.LegacyExtensions[i]
+		if (j.State == "running" || j.State == "stopping") && j.LegacyExtension != nil && j.LegacyExtension.Digest != e.Digest {
+			continue
+		}
+		if j.Spec.Resumable && !e.Resumable || !slices.ContainsFunc(e.Variants, func(v legacyVariant) bool { return v.Target == target }) {
+			continue
+		}
+		for _, r := range m.ExtensionReports {
+			if r.Work == j.Spec.workType() && r.Digest == e.Digest && r.Platform == m.GPU && r.Qualified && r.Setup &&
+				r.Target != nil && *r.Target == target && r.Host != "" && r.Host == hostID(m) &&
+				r.Fingerprint != "" && r.Fingerprint == m.ExtensionFingerprint &&
+				(m.Devices == nil || extensionReportDevice(r.Platform, r.Device) == extensionReportDevice(m.GPU, m.Device)) {
+				return e
+			}
+		}
+	}
+	return nil
+}
+
+// selectLegacyOffer records which frozen registration a previous-release
+// worker runs, as the previous queue did at assignment. Replays carry it.
+func selectLegacyOffer(j *Job, m *Machine) {
+	if m == nil || contains(m.Capabilities, entryVariantsCapability) {
+		return
+	}
+	if e := legacyQualified(j, m); e != nil {
+		j.LegacyExtension = &legacySelection{Name: e.Name, Version: e.Version, Digest: e.Digest}
+	}
+}
+
+// withdrawLegacyQualification marks m's report for j unqualified after the
+// worker refused it, as the previous queue did, so it is not offered again.
+func withdrawLegacyQualification(m *Machine, j *Job) {
+	if j.LegacyExtension == nil {
+		return
+	}
+	withdraw := func(reports []ExtensionReport) {
+		for i := range reports {
+			if reports[i].Digest == j.LegacyExtension.Digest && reports[i].Work == j.Spec.workType() {
+				reports[i].Qualified = false
+				reports[i].Reason = "qualification unavailable; setup/check required"
+			}
+		}
+	}
+	withdraw(m.ExtensionReports)
+	for i := range m.Devices {
+		withdraw(m.Devices[i].ExtensionReports)
+	}
+}
+
+// hydrateLegacyOffer fills the frozen registration a previous-release worker
+// was assigned with its bundle and recipes, as the previous queue delivered
+// it: that worker stages the extension from these bytes.
+func (s *FileStore) hydrateLegacyOffer(j *Job) error {
+	if j.LegacyExtension == nil {
+		return nil
+	}
+	for i := range j.LegacyExtensions {
+		e := &j.LegacyExtensions[i]
+		if e.Digest != j.LegacyExtension.Digest {
+			continue
+		}
+		if e.FilesRef != nil && e.FilesRef.SHA256 != e.Digest {
+			return errors.New("extension bundle digest mismatch")
+		}
+		if err := s.hydrateFiles(&e.Files, e.FilesRef); err != nil {
+			return err
+		}
+		e.FilesRef = nil
+		for v := range e.Variants {
+			for name, r := range e.Variants[v].Environments {
+				if err := s.hydrateRecipe(&r); err != nil {
+					return err
+				}
+				e.Variants[v].Environments[name] = r
+			}
+		}
+	}
+	return nil
+}

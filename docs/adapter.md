@@ -342,6 +342,8 @@ keep working where they can translate:
   Python client's `run`) runs as the entry job that registration describes,
   keeping its environments, setup cache, learned memory and production
   approvals. Its `setup` runs once more on each machine after the upgrade.
+  While the fleet upgrades, a worker still on the previous release keeps
+  running the registrations it has already qualified.
 - Refused with `extension_retired` and the convert command: a registration
   without exact variants or with `assets`, any `kind`, `program` or
   `extension_check` selector, and `myce extension check|list|init`. Production

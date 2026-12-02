@@ -1,8 +1,8 @@
 package myce
 
 import (
+	"encoding/json"
 	"errors"
-	"fmt"
 	"maps"
 	"os"
 	"os/exec"
@@ -173,23 +173,70 @@ func TestSeveralVariantsNeedProductionParity(t *testing.T) {
 	}
 }
 
-// A previous-release worker cannot lower variants, so variant jobs wait for
-// an upgraded worker during a rolling upgrade instead of failing there.
-func TestVariantJobsNeedAnUpgradedWorker(t *testing.T) {
+// For one release a previous-release worker runs a translated job as the legacy
+// extension it already qualified: it is offered (and replayed) the previous
+// release's job shape, and a worker without that qualification is held. An
+// upgraded worker runs the variant.
+func TestPreviousWorkerGetsLegacyOffer(t *testing.T) {
 	q, _ := fixture(t)
-	legacyRegistration(t, q, "render", "2", cpuVariant(t, q))
-	j := q.s.Jobs[submit(t, q, Spec{Name: "page", Project: "consumer", Extension: "render@2"}).ID]
-	old := cpuMachine("old", "old-host", "cpu", 4, 16)
-	old.CapabilityProfile.OS, old.CapabilityProfile.Arch = runtime.GOOS, runtime.GOARCH
-	old.Capabilities = slices.DeleteFunc(slices.Clone(old.Capabilities), func(c string) bool { return c == entryVariantsCapability })
-	if h := workerCapabilityHold(j.Spec, &old); h == nil || h.Detail != entryVariantsCapability {
-		t.Fatal("previous-release worker accepted a variant job", h)
+	e := legacyRegistration(t, q, "render", "2", cpuVariant(t, q))
+	id := submit(t, q, Spec{Name: "page", Project: "consumer", Priority: "production", Extension: "render@2"}).ID
+	unqualified := variantWorker("unqualified", false)
+	if h := workerCapabilityHold(q.s.Jobs[id], &unqualified); h == nil || h.Detail != entryVariantsCapability {
+		t.Fatal("previous-release worker without the qualification was not held", h)
 	}
-	current := old
-	current.Capabilities = append(slices.Clone(old.Capabilities), entryVariantsCapability)
-	if h := workerCapabilityHold(j.Spec, &current); h != nil {
-		t.Fatal("upgraded worker held", h)
+	if offer := assignedJob(machineCheck(t, q, unqualified)); offer != nil {
+		t.Fatal("unqualified previous-release worker got an offer")
 	}
+	old := legacyQualifiedWorker("old", e)
+	offer := assignedJob(machineCheck(t, q, old))
+	if offer == nil || offer.ID != id {
+		t.Fatal("qualified previous-release worker got no offer")
+	}
+	// The previous release's worker reads these fields; the variant fields are
+	// unknown to it and ignored.
+	var wire struct {
+		Extension  *legacySelection `json:"extension"`
+		Extensions []Extension      `json:"extensions"`
+		Spec       struct {
+			Extension       string `json:"extension"`
+			ExtensionDigest string `json:"extension_digest"`
+		} `json:"spec"`
+	}
+	data, _ := json.Marshal(offer)
+	if err := json.Unmarshal(data, &wire); err != nil {
+		t.Fatal(err)
+	}
+	if wire.Extension == nil || *wire.Extension != (legacySelection{Name: "render", Version: "2", Digest: e.Digest}) ||
+		len(wire.Extensions) != 1 || wire.Extensions[0].Digest != e.Digest || wire.Spec.Extension != "render@2" || wire.Spec.ExtensionDigest != e.Digest {
+		t.Fatalf("offer is not the previous release's shape: %s", data)
+	}
+	if replay := assignedJob(machineCheck(t, q, old)); replay == nil || replay.LegacyExtension == nil || replay.LegacyExtension.Digest != e.Digest {
+		t.Fatal("lost-response replay dropped the legacy shape")
+	}
+	r := result(offer, false)
+	r.Interrupted, r.ExtensionUnavailable = true, true // as a previous-release worker refuses
+	if err := q.Complete(r); err != nil {
+		t.Fatal(err)
+	}
+	if j := q.s.Jobs[id]; j.State != "queued" || q.s.Machines[old.ID].ExtensionReports[0].Qualified {
+		t.Fatalf("refusal did not withdraw the worker's qualification: %s", j.State)
+	}
+	upgraded := variantWorker("upgraded", true)
+	if again := assignedJob(machineCheck(t, q, upgraded)); again == nil || again.ID != id {
+		t.Fatal("upgraded worker did not get the variant job")
+	}
+}
+
+// legacyQualifiedWorker is a previous-release CPU worker on this host that has
+// qualified registration e, reporting it as that release did.
+func legacyQualifiedWorker(id string, e Extension) Machine {
+	m := variantWorker(id, false)
+	m.ExtensionFingerprint = "fixture"
+	target := machineTarget(&m)
+	m.ExtensionReports = []ExtensionReport{{Name: e.Name, Version: e.Version, Digest: e.Digest, Work: "extension:" + e.Name, Platform: m.GPU,
+		Target: &target, Host: hostID(&m), Fingerprint: m.ExtensionFingerprint, CheckID: "proof", Setup: true, Qualified: true}}
+	return m
 }
 
 // Jobs the previous release stored with a registration, live or retained,
@@ -313,179 +360,6 @@ func variantWorker(id string, upgraded bool) Machine {
 	return m
 }
 
-// Review round 1, finding 1: during a queue-first upgrade, an unstarted offer
-// that a previous-release worker cannot run is released without spending an
-// infrastructure retry, never replayed to it, and waits for an upgraded worker.
-func TestOldWorkerOfferReleasesWithoutRetryCharge(t *testing.T) {
-	// Previous-release CPU workers report devices: [] and take the device
-	// check-in branch; GPU-less fixtures without devices take the other one.
-	for _, path := range []string{"replay", "inventory replay", "held report", "launch", "started", "native custody", "refusal"} {
-		t.Run(path, func(t *testing.T) {
-			q, clock := fixture(t)
-			legacyRegistration(t, q, "render", "2", cpuVariant(t, q))
-			id := submit(t, q, Spec{Name: "page", Project: "consumer", Class: "production", Priority: "production", Extension: "render@2"}).ID
-			upgraded := variantWorker("worker", true)
-			offered := assignedJob(machineCheck(t, q, upgraded))
-			if offered == nil || offered.ID != id {
-				t.Fatal("no offer")
-			}
-			clock.Advance(q.s.Jobs[id].StartWindow - time.Second) // most of the first window spent
-			// The same worker comes back on the previous release (an upgrade
-			// rollback of the worker, or an offer stored before the upgrade).
-			old := variantWorker("worker", false)
-			old.Session = upgraded.Session
-			if err := q.update(func() error {
-				q.touchMachine(old.ID).Capabilities = slices.Clone(old.Capabilities)
-				q.s.Jobs[id].InfrastructureRetries = 2 // a retry charge would now fail it
-				return nil
-			}); err != nil {
-				t.Fatal(err)
-			}
-			if path != "replay" {
-				old.Devices = []MachineDevice{}
-			}
-			stopped := func(reply Reply) {
-				t.Helper()
-				for _, a := range reply.Attempts {
-					if a.ID == id && (a.Job != nil || !a.Stop) {
-						t.Fatalf("translated offer handed to a previous-release worker: %+v", a)
-					}
-				}
-				if q.s.Jobs[id].State != "stopping" || q.s.Jobs[id].StartedAt != nil {
-					t.Fatalf("unstarted attempt kept on a previous-release worker: %s", q.s.Jobs[id].State)
-				}
-				// upgrade_drain is a planned stop the previous release also
-				// charges nothing for, so a queue-only rollback before the
-				// release settles requeues the job instead of failing it.
-				if c := currentAttemptCopy(q.s.Jobs[id]); c == nil || c.StopCause != causeUpgrade {
-					t.Fatalf("release recorded a stop cause the previous release would charge: %+v", c)
-				}
-				// A revoked offer is not a failed start: a full window again.
-				if j := q.s.Jobs[id]; !j.Spec.StartBy.Equal(clock.Now().Add(j.StartWindow)) {
-					t.Fatalf("revoked offer kept the spent start window: %v", j.Spec.StartBy.Sub(clock.Now()))
-				}
-			}
-			switch path {
-			case "replay", "inventory replay":
-				stopped(machineCheck(t, q, old))
-				finishInterrupted(t, q, offered)
-			case "held report":
-				reply, err := q.Checkin(Checkin{Machine: old, AttemptProtocol: keyedAttemptProtocol, Attempts: []AttemptReport{{Execution: Execution{ID: id, Attempt: offered.Attempt}, Session: offered.Session}}})
-				if err != nil {
-					t.Fatal(err)
-				}
-				stopped(reply)
-				finishInterrupted(t, q, offered)
-			case "launch":
-				if err := q.AuthorizeLaunch(HostLaunch{Machine: old.ID, Session: old.Session, Kind: "batch", Key: id, Attempt: fmt.Sprint(offered.Attempt)}); err == nil {
-					t.Fatal("previous-release worker passed the launch gate for a translated job")
-				}
-				stopped(Reply{})
-				finishInterrupted(t, q, offered)
-			case "started", "native custody":
-				r := Result{Execution: Execution{ID: id, Attempt: offered.Attempt}, Machine: old.ID, Session: offered.Session}
-				err := q.Started(r)
-				if path == "native custody" {
-					err = q.NativeCustody(nativeLaunchCustody{ProcessID: "p", CustodyID: "c", Phase: "reserved"}.report(r))
-				}
-				if err == nil {
-					t.Fatalf("previous-release worker passed %s for a translated job", path)
-				}
-				stopped(Reply{})
-				finishInterrupted(t, q, offered)
-			default:
-				r := result(offered, false)
-				r.Interrupted, r.ExtensionUnavailable = true, true
-				if err := q.Complete(r); err != nil {
-					t.Fatal(err)
-				}
-			}
-			j := q.s.Jobs[id]
-			if j.State != "queued" || j.InfrastructureRetries != 2 {
-				t.Fatalf("old-worker refusal charged a retry: %s retries=%d reason=%q", j.State, j.InfrastructureRetries, j.Reason)
-			}
-			if h := workerCapabilityHold(j.Spec, &old); h == nil || h.Detail != entryVariantsCapability {
-				t.Fatal("requeued job not held for an upgraded worker", h)
-			}
-			if again := assignedJob(machineCheck(t, q, upgraded)); again == nil || again.ID != id {
-				t.Fatal("upgraded worker did not get the requeued job")
-			}
-		})
-	}
-}
-
-// Review round 4: while only previous-release workers could run it, a
-// translated production job waits for an upgraded worker without spending its
-// relative start window. A caller's absolute start_by still binds.
-func TestCapabilityPendingKeepsStartWindow(t *testing.T) {
-	for _, absolute := range []bool{false, true} {
-		t.Run(fmt.Sprint("absolute=", absolute), func(t *testing.T) {
-			q, clock := fixture(t)
-			legacyRegistration(t, q, "render", "2", cpuVariant(t, q))
-			old := variantWorker("worker", false)
-			old.Devices = []MachineDevice{}
-			machineCheck(t, q, old)
-			s := Spec{Name: "render", Project: "consumer", Priority: "production", Extension: "render@2"}
-			if absolute {
-				at := clock.Now().Add(ProductionStartTimeout)
-				s.StartBy = &at
-			}
-			id := submit(t, q, s).ID
-			if offer := assignedJob(machineCheck(t, q, old)); offer != nil {
-				t.Fatal("previous-release worker got a variant offer")
-			}
-			clock.Advance(q.s.Jobs[id].Spec.StartBy.Sub(clock.Now()) + time.Second)
-			machineCheck(t, q, old)
-			if absolute {
-				if j := job(t, q, id); j.State != "failed" {
-					t.Fatalf("absolute start_by did not bind: %s", j.State)
-				}
-				return
-			}
-			if j := job(t, q, id); j.State != "queued" {
-				t.Fatalf("capability wait spent the start window: %s %q", j.State, j.Reason)
-			}
-			upgraded := variantWorker("worker", true)
-			upgraded.Devices = []MachineDevice{}
-			if offer := assignedJob(machineCheck(t, q, upgraded)); offer == nil || offer.ID != id {
-				t.Fatal("upgraded worker did not get the waiting job")
-			}
-		})
-	}
-}
-
-// Review round 4: a fleet upgrade does not wait on production work that only
-// waits for this host's upgrade.
-func TestFleetUpgradeSkipsCapabilityPendingJob(t *testing.T) {
-	q, clock, _ := fleetFixture(t, "queue")
-	legacyRegistration(t, q, "render", "2", cpuVariant(t, q))
-	old := variantWorker("worker", false)
-	old.Devices = []MachineDevice{}
-	old.Fleet = fleetTestProof(clock, old.Session, 200, false)
-	machineCheck(t, q, old)
-	id := submit(t, q, Spec{Name: "render", Project: "consumer", Priority: "production", Extension: "render@2"}).ID
-	if blocker := q.productionDrainBlocker(old.HostID); blocker != "" {
-		t.Fatalf("capability-pending job blocks the drain: %s", blocker)
-	}
-	if _, err := q.StartFleetUpgrade(FleetUpgradeRequest{Host: old.HostID}); err != nil {
-		t.Fatal(err)
-	}
-	fleetTick(t, q)
-	q.mu.Lock()
-	for _, h := range q.s.FleetUpgrade.Hosts {
-		if h.Host == old.HostID && strings.Contains(h.Wait, "open production work") {
-			t.Errorf("upgrade waits on the job that waits for it: %q", h.Wait)
-		}
-	}
-	q.mu.Unlock()
-	clock.Advance(job(t, q, id).Spec.StartBy.Sub(clock.Now()) + time.Second)
-	old.Fleet = fleetTestProof(clock, old.Session, 200, false)
-	machineCheck(t, q, old)
-	if j := job(t, q, id); j.State != "queued" {
-		t.Fatalf("job failed while the upgrade was pending: %s %q", j.State, j.Reason)
-	}
-}
-
 // A partial sweep removes the setup marker before any output, so setup runs
 // again rather than vouching for output the sweep already removed.
 func TestPartialCacheSweepRerunsSetup(t *testing.T) {
@@ -555,27 +429,6 @@ func TestPartialCacheSweepRerunsSetup(t *testing.T) {
 	}
 	if got, err := os.ReadFile(runs); err != nil || string(got) != "run\nrun\n" {
 		t.Fatalf("setup did not run again after a partial sweep: %q %v", got, err)
-	}
-}
-
-// A previous-release worker that already started its attempt keeps it.
-func TestOldWorkerStartedAttemptStays(t *testing.T) {
-	q, _ := fixture(t)
-	legacyRegistration(t, q, "render", "2", cpuVariant(t, q))
-	id := submit(t, q, Spec{Name: "page", Project: "consumer", Class: "production", Priority: "production", Extension: "render@2"}).ID
-	upgraded := variantWorker("worker", true)
-	offered := assignedJob(machineCheck(t, q, upgraded))
-	if offered == nil || offered.ID != id {
-		t.Fatal("no offer")
-	}
-	old := variantWorker("worker", false)
-	old.Session, old.Devices = upgraded.Session, []MachineDevice{}
-	reply, err := q.Checkin(Checkin{Machine: old, AttemptProtocol: keyedAttemptProtocol, Attempts: []AttemptReport{{Execution: Execution{ID: id, Attempt: offered.Attempt}, Session: offered.Session, Started: true}}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(reply.Attempts) != 1 || reply.Attempts[0].Stop || q.s.Jobs[id].State != "running" {
-		t.Fatalf("started attempt lost its worker: %+v %s", reply.Attempts, q.s.Jobs[id].State)
 	}
 }
 
