@@ -58,16 +58,13 @@ func (suite suite) placement(t *testing.T) {
 		f.noOffer(cpuNode)
 		f.expect(demand.ID, "queued", "")
 
+		// Like every move, the worker publishes the final save before its
+		// release, and the release requeues the work on the scarce host's peer.
 		const progress = "final checkpoint"
 		final := int64(2)
 		ref := f.checkpoint(holder, final, progress)
 		release := scenarioResult(holder)
-		release.ReleaseOnly = true
-		f.call("/api/workers/complete", release, nil)
-		f.noOffer(cpuNode)
-		release.ReleaseOnly = false
 		release.PoliteStop, release.Interrupted = true, true
-		release.FinalCheckpointGeneration = &final
 		f.call("/api/workers/complete", release, nil)
 		f.succeed(f.start(smallGPU, demand.ID), smallGPU)
 		resumed := f.resume(cpuNode, holder.ID, final, ref, progress)

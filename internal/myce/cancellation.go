@@ -148,9 +148,7 @@ func (q *Queue) cancelJob(j *Job) {
 	if j.State == "queued" || j.State == "paused" || j.State == "waiting" {
 		q.finishCancellation(j)
 	} else if !terminal(j.State) {
-		if j.State == "running" {
-			q.stop(j, "cancel requested")
-		}
+		q.moveAttempt(j, moveOrder{cause: causeCancel, why: "cancel requested"})
 		j.Reason = "cancel requested"
 	}
 }

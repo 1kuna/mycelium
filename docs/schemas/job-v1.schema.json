@@ -6288,12 +6288,6 @@
         "final_received": {
           "type": "boolean"
         },
-        "generation": {
-          "type": "integer"
-        },
-        "hold": {
-          "type": "string"
-        },
         "machine": {
           "type": "string"
         },
@@ -6314,7 +6308,6 @@
         "destination",
         "destination_device",
         "destination_target",
-        "generation",
         "authorized",
         "final_received"
       ],

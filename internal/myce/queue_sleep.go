@@ -79,7 +79,8 @@ func (q *Queue) workerSleeping(ctx context.Context, notice workerSleepNotice) er
 			if j.State == "running" {
 				q.recordHostRun(j, now, true)
 			}
-			q.requestMove(j, moveSleep, workerSleepingReason)
+			q.moveAttempt(j, moveOrder{cause: causeSleep, why: workerSleepingReason})
+			q.settleGone(j, causeSleep, workerSleepingReason)
 		}
 		for _, call := range q.calls {
 			if call.Machine == m.ID && call.Session == m.Session && call.Error == "" {

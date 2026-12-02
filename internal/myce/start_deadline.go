@@ -381,7 +381,7 @@ func (q *Queue) startPlacementPolicyRejection(j *Job) string {
 		return "preparation_stopping"
 	}
 	switch {
-	case j.StartedAt == nil && j.ScarceHostYield != nil && !q.yieldResumeStartAllowed(j, m):
+	case j.StartedAt == nil && j.ScarceHostYield != nil && !q.yieldPlacementAllows(j, m):
 		return "scarce_host_yield"
 	case j.StartedAt == nil && q.sharedHostAdmissionRefusal(j, m) != "":
 		return "shared_host_profile"

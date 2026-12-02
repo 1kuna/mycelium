@@ -793,17 +793,14 @@ func (suite suite) production(t *testing.T) {
 			f.expect(b.ID, "queued", "")
 			release := scenarioResult(a)
 			release.Interrupted = true
-			generation := int64(1)
-			if tc.resumable {
-				release.PoliteStop, release.FinalCheckpointGeneration = true, &generation
-			}
+			release.PoliteStop = tc.resumable
 			f.call("/api/workers/complete", release, nil)
 			f.succeed(f.start(smallGPU, b.ID), smallGPU)
 			f.expect(same.ID, "queued", "")
 			if tc.resumable {
 				f.join(peerGPU)
 				f.leave(smallGPU, false)
-				f.succeed(f.resume(peerGPU, a.ID, generation, saved, progress), peerGPU)
+				f.succeed(f.resume(peerGPU, a.ID, 1, saved, progress), peerGPU)
 			}
 		})
 	}
@@ -900,7 +897,6 @@ func (suite suite) saveAndMove(t *testing.T) {
 			}
 			r := scenarioResult(a)
 			r.PoliteStop, r.Interrupted = true, true
-			r.FinalCheckpointGeneration = &generation
 			f.call("/api/workers/complete", r, nil)
 			f.expectResult(a.ID, "queued", "", nil)
 			b := f.resume(peerGPU, a.ID, generation, ref, data)

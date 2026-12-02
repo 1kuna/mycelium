@@ -64,7 +64,7 @@ func enforceWorkerWallTime(dir string, j Job, p *process, now time.Time) error {
 	}
 	// Existing group/container shutdown records delivered-before-exit evidence,
 	// preserves checkpoints, and escalates with the existing cleanup grace.
-	p.stopService(now, StopGrace)
+	p.deliver(now, workerStop{grace: StopGrace, service: true})
 	return nil
 }
 func applyWorkerWallTime(dir string, j Job, r Result) (Result, error) {

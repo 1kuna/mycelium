@@ -1236,12 +1236,7 @@ func (q *Queue) retry(j *Job, why string) {
 		q.finishWallTime(j)
 		return
 	}
-	if yieldMatches(j) && !j.ScarceHostYield.FinalReceived && !cancelled(j) {
-		j.ScarceHostYield.Hold = "final checkpoint/transport pending; release alone cannot resume work"
-		j.Reason = "scarce_host_yield: " + j.ScarceHostYield.Hold
-		return
-	}
-	q.requeue(j, why, !plannedStop(j))
+	q.requeue(j, why, stopCause(j).retry == retryCharged)
 }
 
 // Admission refusal and planned stops do not spend infrastructure retry budgets.
@@ -1357,31 +1352,6 @@ func (q *Queue) requeue(j *Job, why string, chargeInfrastructure bool) {
 	}
 	j.CheckpointInputExpiries = q.checkpointInputExpiries(j.Spec)
 }
-func (q *Queue) stop(j *Job, why string) {
-	q.beginStop(j, why, StopGrace)
-}
-
-func (q *Queue) beginStop(j *Job, why string, grace time.Duration) {
-	q.touchJob(j.ID)
-	if j.State != "running" {
-		return
-	}
-	now := q.clock.Now()
-	if c := currentAttemptCopy(j); c != nil {
-		if c.StoppedAt == nil {
-			c.StoppedAt = &now
-		}
-		if c.StopRequestedAt == nil {
-			c.StopRequestedAt = &now
-		}
-	}
-	t := now.Add(grace)
-	j.StopAt = &t
-	j.OwnerFrozen = false
-	j.State = "stopping"
-	j.Reason = why
-}
-
 func currentAttemptCopy(j *Job) *Copy {
 	for i := range j.Copies {
 		c := &j.Copies[i]
@@ -1506,44 +1476,20 @@ func (q *Queue) maintainPass(plan bool) {
 			q.clearPreemptionPlacements(m.ID, m.Session)
 			delete(q.unreported, m.ID)
 			m.Models = nil
+			reason := queueRestartLossReason
+			if !restartExpired {
+				quiet := q.machineLossTimeout(m.ID)
+				if restartLapsed {
+					quiet = max(quiet, q.workerRestartGrace)
+				}
+				reason = fmt.Sprintf("machine quiet for %s", quiet)
+			}
 			for _, j := range q.liveJobs() {
 				if j.Machine == m.ID && j.Session == m.Session && (j.State == "running" || j.State == "stopping") {
-					q.touchJob(j.ID)
-					if cancelled(j) {
-						q.finishCancellation(j)
-					} else {
-						if q.launchCapacityPending(j) {
-							// A validated refusal may still be verifying diagnostics
-							// outside the lock. Its stopped execution is known; quiet
-							// contact adds no infrastructure loss or release proof.
-							for i := range j.Copies {
-								j.Copies[i].Recoverable = false
-							}
-							q.retainRelease(j)
-							continue
-						}
-						for i := range j.Copies {
-							if j.Copies[i].Attempt == j.Attempt {
-								j.Copies[i].Recoverable = j.State == "running"
-							}
-						}
-						if j.State == "running" {
-							if !restartExpired {
-								q.recordHostRun(j, m.LastSeen, true)
-							}
-							j.Losses++
-							q.chargeLoss(j)
-						}
-						reason := queueRestartLossReason
-						if !restartExpired {
-							quiet := q.machineLossTimeout(m.ID)
-							if restartLapsed {
-								quiet = max(quiet, q.workerRestartGrace)
-							}
-							reason = fmt.Sprintf("machine quiet for %s", quiet)
-						}
-						q.retry(j, reason)
+					if j.State == "running" && !restartExpired && !cancelled(j) && !q.launchCapacityPending(j) {
+						q.recordHostRun(j, m.LastSeen, true)
 					}
+					q.settleGone(j, causeWorkerLoss, reason)
 				}
 			}
 		}
@@ -1714,7 +1660,6 @@ func (q *Queue) completeContext(ctx context.Context, r Result, worker *workerPub
 	// diagnostics in either live state, with the same identity fences as outputs.
 	verify := err == nil && !(r.Success && wallTimeExpired(j, q.clock.Now())) && j.storedFileResults() && (j.State == "running" || j.State == "stopping" && (quotaFailure || plannedPriorityStop(j) || wallTimeStopped(j)) || wallTimeDiagnosticsAllowed(j, r)) && !cancelled(j) && (r.Success && !r.Interrupted || !r.Success && r.Diagnostics != nil && j.Spec.capturesFailure()) && !r.ReleaseOnly
 	var finalPath string
-	verifyFinalGeneration := err == nil && !j.FileTransport && r.FinalCheckpointGeneration != nil
 	if err == nil && j != nil && (j.State == "running" || j.State == "stopping") && j.Spec.Resumable && !j.FileTransport && !r.ReleasePending && missingCheckpointFloor(j, r) == nil {
 		finalPath = attemptCheckpoint(*j)
 	}
@@ -1764,9 +1709,6 @@ func (q *Queue) completeContext(ctx context.Context, r Result, worker *workerPub
 		if e != nil {
 			finalGeneration = -1
 		}
-	}
-	if verifyFinalGeneration && finalGeneration != *r.FinalCheckpointGeneration {
-		r.FinalCheckpointGeneration = nil
 	}
 	if verify {
 		verifyStarted := q.clock.Now()
@@ -2026,7 +1968,6 @@ func (q *Queue) complete(r Result, filesVerified bool, checkFailure NativeCheckF
 		r.Interrupted, r.PriorityStop = false, nil
 	}
 	r = withStopProvenance(r, priorityStop(j))
-	q.retainYieldFinal(j, r)
 	outcome := attemptOutcome(j, r)
 	q.recordAttemptStorage(j, r)
 	q.recordAttemptMemory(j, r) // Preserve facts before retry clears the envelope.
@@ -2060,21 +2001,13 @@ func (q *Queue) complete(r Result, filesVerified bool, checkFailure NativeCheckF
 	}
 	if missing := missingModelSnapshotResume(j, r); missing != nil && !cancelled(j) && !oomFailure && !diskFailure && !wallFailure && !wallTimeStopped(j) && j.YieldPause == nil {
 		q.requeue(j, missing.Error(), false)
-		if j.State == "queued" {
-			if j.Starts > 0 {
-				j.Starts--
-				j.AdmissionRequeues++
-			}
+		if refundStart(j) {
 			q.pauseJob(j, JobPause{Reason: missing.Error(), ModelSnapshotResumeMissing: missing})
 			admissionRequeueOutcome(&outcome)
 		}
 	} else if floor := missingCheckpointFloor(j, r); floor != nil && !cancelled(j) && !oomFailure && !diskFailure && !wallFailure && !wallTimeStopped(j) && j.YieldPause == nil {
 		q.requeue(j, floor.Error(), false)
-		if j.State == "queued" {
-			if j.Starts > 0 {
-				j.Starts--
-				j.AdmissionRequeues++
-			}
+		if refundStart(j) {
 			q.pauseJob(j, JobPause{Reason: floor.Error(), CheckpointFloor: floor})
 			admissionRequeueOutcome(&outcome)
 		}
@@ -2097,11 +2030,7 @@ func (q *Queue) complete(r Result, filesVerified bool, checkFailure NativeCheckF
 	} else if payloadDiskInterrupted(r) {
 		q.recordPayloadDiskWait(j, r.PayloadDiskPressure, r.StoragePeak)
 		q.requeue(j, "requeued: measured payload disk pressure", false)
-		if j.State == "queued" {
-			if j.Starts > 0 {
-				j.Starts--
-				j.AdmissionRequeues++
-			}
+		if refundStart(j) {
 			admissionRequeueOutcome(&outcome)
 		}
 	} else if launchCapacityRefusal(r) {
@@ -2118,7 +2047,7 @@ func (q *Queue) complete(r Result, filesVerified bool, checkFailure NativeCheckF
 	} else if !r.Success && !oomFailure && q.restartControlBeforeExecution(r) {
 		q.requeue(j, "requeued: queue restart interrupted authorization before execution: "+j.ExecutionCause.String(), false)
 	} else if !r.Success && r.Interrupted && !oomFailure && startupDeviceOOMDriver(j.ExecutionCause) != "" {
-		q.requeue(j, startupDeviceOOM, false)
+		q.endAttempt(j, startupDeviceOOM, startupDeviceOOM)
 	} else if !r.Success && automaticExtensionCheck(j) != nil {
 		j.State, j.Reason = "failed", "native check failed: "+r.Error
 		if checkFailure.JobID != "" {
@@ -2184,31 +2113,26 @@ func (q *Queue) complete(r Result, filesVerified bool, checkFailure NativeCheckF
 	} else if reason := r.ownerStopReason(); reason != "" && j.State == "running" &&
 		(j.Spec.Resumable && reason == ownerCheckpointStop || !j.Spec.Resumable && reason == ownerPressureStop) {
 		// The sender waits for release and publication before completion.
-		if copy := currentAttemptCopy(j); copy != nil {
-			copy.MoveReason = moveOwnerReturn
-			if reason == ownerPressureStop {
-				copy.MoveReason = moveSharedPressure
-			}
-			copy.Recoverable = false
+		cause := causeOwnerReturn
+		if reason == ownerPressureStop {
+			cause = sharedHostPressureCause
 		}
 		q.recordHostRun(j, q.clock.Now(), true)
-		q.requeue(j, reason, false)
+		q.endAttempt(j, cause, reason)
 	} else if r.Interrupted && r.PoliteStop {
 		if strings.HasPrefix(j.Reason, "hypha waiting: ") {
 			q.recordHostRun(j, q.clock.Now(), true)
 		}
-		q.retry(j, "requeued: hypha availability withdrawn")
+		q.endAttempt(j, causeUnavailable, "requeued: hypha availability withdrawn")
 	} else if r.Interrupted && r.OperatorStop {
 		q.retry(j, "requeued: stopped by operator")
 		j.RequeuedByOperator = true
 	} else if r.Interrupted {
-		j.Losses++
-		q.chargeLoss(j)
 		reason := "execution interrupted; cause unconfirmed"
 		if j.ExecutionCause != nil {
 			reason = "execution interrupted: " + j.ExecutionCause.String()
 		}
-		q.retry(j, reason)
+		q.endAttempt(j, causeInterrupted, reason)
 	} else if r.Success {
 		if j.storedFileResults() {
 			if !filesVerified {
@@ -2286,7 +2210,7 @@ func (q *Queue) leaveMachine(m *Machine, now bool) (waiting bool) {
 			continue
 		}
 		if j.Spec.Resumable || now {
-			q.requestMove(j, moveLeave, "machine leaving")
+			q.moveAttempt(j, moveOrder{cause: causeLeave, why: "machine leaving"})
 		} else if j.State == "running" {
 			waiting = true
 		}

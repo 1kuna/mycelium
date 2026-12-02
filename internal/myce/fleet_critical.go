@@ -57,7 +57,7 @@ func (q *Queue) maintainFleetCriticalStops(h *fleetUpgradeHost) bool {
 			h.StopRequests = append(h.StopRequests, request)
 			seen[key] = true
 		}
-		q.maintainHostObligationFor(obligation, h.CriticalStopAt, moveUpgradeDrain)
+		q.maintainHostObligationFor(obligation, h.CriticalStopAt, causeUpgrade)
 	}
 	return true
 }

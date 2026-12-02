@@ -5,8 +5,17 @@ import (
 	"time"
 )
 
-// MoveReason identifies interruption intent independently of the display reason
-// and of the priority, cancellation and exact-release evidence.
+// One move path. Every cause that stops or moves an attempt is a row in
+// moveCauses. moveAttempt asks a live process to save, waits a bounded grace
+// and stops it. settleGone ends an execution that is already gone (worker
+// loss, device fault) or frozen with its host (sleep). Both leave exact
+// release to the worker's release receipt (retainRelease) and end in
+// retry/requeue, which owns retry accounting, owner pauses, launch-capacity
+// holds and attempt fencing. The cause is written to the attempt's copy, so
+// the outcome reads the same row after a queue restart. A cause keeps only
+// what is truly different about it here, as data.
+
+// MoveReason is what the worker is told. Its values are the worker protocol.
 type MoveReason string
 
 const legacyMoveControlWindow = 2 * workerEventPollWindow
@@ -23,6 +32,106 @@ const (
 	moveMaintenance    MoveReason = "maintenance"
 	movePoolPressure   MoveReason = "memory_pool_pressure"
 )
+
+// Causes not named by their own subsystem. Copy.StopCause holds the key.
+const (
+	causeLeave       = "leave"
+	causeOwnerReturn = "owner_return"
+	causeUnavailable = "availability_withdrawn"
+	causeSleep       = "sleep"
+	causeUpgrade     = "upgrade_drain"
+	causeCancel      = "cancel"
+	causeAssignment  = "assignment_unavailable"
+	causeDeviceFault = "device_fault"
+	causeWorkerLoss  = "worker_loss"
+	causeRestart     = "worker_restart"
+	causeInterrupted = "execution_interrupted"
+)
+
+type moveGrace uint8
+
+const (
+	graceSave    moveGrace = iota // the job's measured save time, else graceControl
+	graceControl                  // no save asked: deliver TERM and report release
+	graceStop                     // StopGrace: TERM, then KILL
+	graceNone                     // the host is going now; the last accepted save counts
+)
+
+type moveRetry uint8
+
+const (
+	retryCharged moveRetry = iota // its requeue spends an infrastructure retry
+	retryFree                     // its requeue spends nothing
+	retryPlanned                  // a planned stop: spends nothing and keeps the recovery window
+)
+
+type moveFence uint8
+
+const (
+	fenceExecution   moveFence = iota // the gone execution's copies on its worker session
+	fenceAll                          // every copy: no execution of this job may be adopted again
+	fenceKeepRunning                  // the lost worker may come back with the running execution
+)
+
+type moveCause struct {
+	move        MoveReason // told to the worker; "" is a plain stop that asks for no save
+	grace       moveGrace
+	retry       moveRetry
+	tiered      bool // demand asked for the room: counted, and refused when the policy ranks that demand lower
+	operator    bool // operator-planned maintenance: history marks an operator stop and the requeue resumes first
+	polite      bool // history marks a polite stop
+	lost        bool // a failure took the execution: a running attempt is charged a loss
+	fence       moveFence
+	awaitResult bool // a launch-capacity refusal can still report; hold instead of requeueing
+}
+
+var moveCauses = map[string]moveCause{
+	priorityPreemptionCause:    {move: movePreemption, retry: retryPlanned, tiered: true},
+	scarceHostYieldCause:       {move: moveScarceHost, retry: retryPlanned, tiered: true},
+	sharedHostPressureCause:    {move: moveSharedPressure, retry: retryPlanned},
+	memoryPressureCause:        {move: movePoolPressure, retry: retryPlanned},
+	maintenanceStopCause:       {move: moveMaintenance, retry: retryPlanned, operator: true},
+	reservationStopCause:       {move: moveMaintenance, retry: retryPlanned, operator: true},
+	causeUpgrade:               {move: moveUpgradeDrain, retry: retryPlanned, operator: true},
+	deviceMaintenanceStopCause: {grace: graceStop, retry: retryPlanned, operator: true},
+	causeLeave:                 {move: moveLeave, polite: true},
+	causeOwnerReturn:           {move: moveOwnerReturn, retry: retryFree, polite: true},
+	causeUnavailable:           {move: moveUnavailable, grace: graceControl, polite: true},
+	causeSleep:                 {move: moveSleep, grace: graceNone, retry: retryFree},
+	causeCancel:                {grace: graceStop},
+	wallTimeLimit:              {grace: graceStop},
+	causeAssignment:            {grace: graceStop},
+	causeDeviceFault:           {lost: true, fence: fenceAll, awaitResult: true},
+	causeWorkerLoss:            {lost: true, fence: fenceKeepRunning, awaitResult: true},
+	causeRestart:               {lost: true},
+	causeInterrupted:           {lost: true},
+	startupDeviceOOM:           {retry: retryFree},
+}
+
+// stopCause is the row for the current attempt's recorded cause. A priority
+// record without a cause predates the table and is a planned stop.
+func stopCause(j *Job) moveCause {
+	c := currentAttemptCopy(j)
+	if c == nil {
+		return moveCause{}
+	}
+	if row, ok := moveCauses[c.StopCause]; ok {
+		return row
+	}
+	if c.PriorityStop != nil {
+		return moveCause{retry: retryPlanned, tiered: true}
+	}
+	return moveCause{}
+}
+
+func plannedStop(j *Job) bool            { return stopCause(j).retry == retryPlanned }
+func plannedMaintenanceStop(j *Job) bool { return stopCause(j).operator }
+
+// These are queue-written stop records, not worker error text. This diagnostic
+// provenance does not establish signal delivery or change retry charging.
+func historyPlannedStop(j *Job) bool {
+	return j.State == "stopping" && stopCause(j).polite
+}
 
 func attemptMove(j *Job) MoveReason {
 	if c := currentAttemptCopy(j); c != nil {
@@ -48,12 +157,14 @@ func measuredMoveGrace(j *Job) time.Duration {
 	return 0
 }
 
-func (q *Queue) moveGrace(j *Job, reason MoveReason) time.Duration {
-	if reason == moveSleep {
-		return 0 // The OS is taking this host away; use the last accepted save.
-	}
-	if j.Spec.Resumable && reason != moveUnavailable {
-		if g := measuredMoveGrace(j); g > 0 {
+func (q *Queue) moveGrace(j *Job, grace moveGrace) time.Duration {
+	switch grace {
+	case graceNone:
+		return 0
+	case graceStop:
+		return StopGrace
+	case graceSave:
+		if g := measuredMoveGrace(j); j.Spec.Resumable && g > 0 {
 			return g
 		}
 	}
@@ -68,27 +179,88 @@ func (q *Queue) moveGrace(j *Job, reason MoveReason) time.Duration {
 	return legacyMoveControlWindow
 }
 
-func (q *Queue) requestMove(j *Job, reason MoveReason, detail string) {
-	if j.State == "running" {
-		q.beginStop(j, detail, q.moveGrace(j, reason))
-	} else if reason != moveSleep || j.State != "stopping" {
-		return
-	}
-	if c := currentAttemptCopy(j); c != nil {
-		c.MoveReason = reason
-		c.Recoverable = false
-	}
-	if reason == moveSleep {
-		q.finishSleepingAttempt(j)
-	}
+// moveOrder is one request to move an attempt. stop and demand are set when
+// another demand asked for the room; asker labels it in the preemption log.
+type moveOrder struct {
+	cause  string
+	why    string
+	stop   *PriorityPreemption
+	demand *Spec
+	asker  string
 }
 
-func (q *Queue) finishSleepingAttempt(j *Job) {
-	now := q.clock.Now()
+// moveAttempt asks a running attempt to save and stop. The stop is intent,
+// never release: the worker's receipt still decides when its resources are
+// free. A stopping attempt keeps its first cause; a cancelled one only gets
+// the earlier of the two deadlines. It reports whether the attempt moved.
+func (q *Queue) moveAttempt(j *Job, o moveOrder) bool {
+	row := moveCauses[o.cause]
 	q.touchJob(j.ID)
-	// Preserve an earlier stop (including cancellation) but fence this copy
-	// immediately. Its charge remains until its own release arrives.
-	j.StopAt = &now
+	now := q.clock.Now()
+	if j.State == "stopping" && cancelled(j) {
+		boundStop(&j.StopAt, now.Add(q.moveGrace(j, row.grace)))
+		return false
+	}
+	if j.State != "running" {
+		return false
+	}
+	// Demand that the priority policy ranks lower never stops a running attempt.
+	if row.tiered && (o.demand == nil || q.comparePriority(*o.demand, j.Spec) > 0) {
+		return false
+	}
+	if c := recordCause(j, o.cause); c != nil {
+		if o.stop != nil {
+			c.PriorityStop = o.stop
+		}
+		c.Recoverable = false
+		if c.StoppedAt == nil {
+			c.StoppedAt = &now
+		}
+		if c.StopRequestedAt == nil {
+			c.StopRequestedAt = &now
+		}
+	}
+	if o.stop != nil {
+		j.PriorityPolicy = q.priorityMatch(j.Spec)
+		q.s.Preemptions = append(q.s.Preemptions, Preemption{At: now, Job: j.ID, Project: j.Spec.Project, For: o.asker})
+	}
+	if row.tiered {
+		j.PreemptionCount++
+	}
+	at := now.Add(q.moveGrace(j, row.grace))
+	j.StopAt = &at
+	j.OwnerFrozen = false
+	j.State = "stopping"
+	j.Reason = o.why
+	return true
+}
+
+// settleGone ends an attempt without waiting for its result: the execution is
+// gone, or frozen with a host that is going to sleep. Custody stays retained
+// until the worker reports the exact release.
+func (q *Queue) settleGone(j *Job, cause, why string) {
+	row := moveCauses[cause]
+	q.touchJob(j.ID)
+	now := q.clock.Now()
+	running := j.State == "running"
+	recordCause(j, cause)
+	for i := range j.Copies {
+		c := &j.Copies[i]
+		switch row.fence {
+		case fenceKeepRunning:
+			if c.Attempt == j.Attempt {
+				c.Recoverable = running
+			}
+		case fenceAll:
+			c.Recoverable = false
+		default:
+			c.Recoverable = c.Recoverable && (c.Machine != j.Machine || c.Session != j.Session)
+		}
+	}
+	if !row.lost {
+		// Fence this copy now. Its charge remains until its own release arrives.
+		j.StopAt = &now
+	}
 	q.retainRelease(j)
 	switch {
 	case cancelled(j):
@@ -96,8 +268,60 @@ func (q *Queue) finishSleepingAttempt(j *Job) {
 	case wallTimeStopped(j) || wallTimeExpired(j, now):
 		q.finishWallTime(j)
 	case q.launchCapacityPending(j):
-		q.requeueLaunchCapacity(j)
+		// A validated refusal is not a loss. Wait for its result where one can
+		// still arrive; otherwise wait for capacity now.
+		for i := range j.Copies {
+			j.Copies[i].Recoverable = false
+		}
+		if !row.awaitResult {
+			q.requeue(j, launchCapacityWaitReason, false)
+		}
 	default:
-		q.requeue(j, workerSleepingReason, false)
+		q.requeueFor(j, row, why, running)
 	}
+}
+
+// recordCause writes the attempt's first stop cause, and what the worker is
+// told, to its copy.
+func recordCause(j *Job, cause string) *Copy {
+	c := currentAttemptCopy(j)
+	if c != nil {
+		if c.StopCause == "" {
+			c.StopCause = cause
+		}
+		if move := moveCauses[cause].move; move != "" {
+			c.MoveReason = move
+		}
+	}
+	return c
+}
+
+// endAttempt requeues an attempt whose process already exited for cause, as
+// its result reports. The process ran to that exit, so a loss is charged.
+func (q *Queue) endAttempt(j *Job, cause, why string) {
+	if c := recordCause(j, cause); c != nil {
+		c.Recoverable = false
+	}
+	q.requeueFor(j, moveCauses[cause], why, true)
+}
+
+// requeueFor is the tail of every move. A stopping attempt was already being
+// stopped when its execution went away, so only a live one is charged a loss.
+func (q *Queue) requeueFor(j *Job, row moveCause, why string, live bool) {
+	if !row.lost {
+		q.requeue(j, why, row.retry == retryCharged)
+		return
+	}
+	if live {
+		j.Losses++
+		q.chargeLoss(j)
+	}
+	q.retry(j, why)
+}
+
+// stopPreparation records a planned stop of a started preparation launch.
+func (q *Queue) stopPreparation(l *HostLaunch, stop *PriorityPreemption) {
+	l.PriorityStop = stop
+	boundStop(&l.StopAt, q.clock.Now())
+	q.s.PreparationPlans[l.Attempt] = *l
 }

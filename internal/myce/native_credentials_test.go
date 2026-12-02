@@ -100,7 +100,7 @@ mkdir -p a b && printf r > a/f && mv a/f b/f && test "$(cat b/f)" = r || fail re
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { p.stop(w.Clock.Now(), 0, true) })
+	t.Cleanup(func() { p.deliver(w.Clock.Now(), workerStop{kill: true}) })
 	select {
 	case finish := <-p.done:
 		out, _ := os.ReadFile(filepath.Join(store.dir, store.state.Log))

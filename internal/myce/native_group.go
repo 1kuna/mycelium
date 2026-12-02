@@ -724,7 +724,7 @@ func (g *nativeGroup) cleanupProcesses(writer *os.File, retry bool) error {
 		}
 		tick.Stop()
 	} else if graceful {
-		g.p.stop(g.worker.Clock.Now(), acceleratorStopGrace(g.worker.AcceleratorStopGrace), false)
+		g.p.deliver(g.worker.Clock.Now(), workerStop{grace: acceleratorStopGrace(g.worker.AcceleratorStopGrace)})
 		g.p.waitStopGrace(g.worker.Clock, g.supervisor.Process.Pid, g.supervisor.Process.Pid)
 	}
 	// Cancellation may arrive while the normal completion path starts its
@@ -1437,7 +1437,7 @@ func (s *workerStore) recoverNativeCause(machine string, fs memoryFS) error {
 // Cancellation keeps helpers available while main drains. Only after main's
 // exit do surviving helpers receive TERM and their own full accelerator grace.
 func (g *nativeGroup) drainCancelledSidecars() error {
-	g.p.stop(g.worker.Clock.Now(), acceleratorStopGrace(g.worker.AcceleratorStopGrace), false)
+	g.p.deliver(g.worker.Clock.Now(), workerStop{grace: acceleratorStopGrace(g.worker.AcceleratorStopGrace)})
 	tick := time.NewTicker(10 * time.Millisecond)
 	defer tick.Stop()
 	for {

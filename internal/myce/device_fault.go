@@ -614,29 +614,17 @@ func (q *Queue) quarantineDeviceAttempts(m *Machine) {
 		}) {
 			continue
 		}
-		q.touchJob(j.ID)
-		q.retainRelease(j)
-		if q.launchCapacityPending(j) {
-			// Diagnostic verification may still be outside the queue lock. A
-			// later device fault cannot turn its known refusal into a loss.
-			for i := range j.Copies {
-				j.Copies[i].Recoverable = false
-			}
-			continue
-		}
-		j.Losses++
-		q.chargeLoss(j)
-		for i := range j.Copies {
-			j.Copies[i].Recoverable = false
-		}
 		losses := []DeviceFaultLoss{}
 		for _, d := range m.Devices {
 			if deviceFaultReason(d.Reason) && slices.Contains(j.AllocatedDevices, d.ID) {
 				losses = append(losses, DeviceFaultLoss{Host: hostID(m), Platform: d.Platform, Devices: []string{d.Identity}, At: q.clock.Now()})
 			}
 		}
-		attempt := j.Attempt
-		q.requeue(j, "accelerator driver fault; device quarantined", true)
+		attempt, held := j.Attempt, q.launchCapacityPending(j)
+		q.settleGone(j, causeDeviceFault, "accelerator driver fault; device quarantined")
+		if held {
+			continue
+		}
 		if j.State == "queued" {
 			q.avoidHost(j, m, "accelerator driver fault", 0)
 		}

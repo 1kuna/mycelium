@@ -3,7 +3,6 @@ package myce
 import (
 	"context"
 	"errors"
-	"fmt"
 	"slices"
 	"strings"
 
@@ -34,8 +33,9 @@ type ResumeTarget struct {
 	ResultCheck string          `json:"result_check" yaml:"result_check"`
 }
 
-// Intent belongs to exactly one victim attempt. Authorized means the worker
-// may deliver the stop, never that a signal, final save or release happened.
+// Intent belongs to exactly one victim attempt. The stop itself is an ordinary
+// move; this record keeps the resume off the scarce host while its demand
+// needs it.
 type ScarceHostYield struct {
 	Cause             string          `json:"cause"`
 	Demand            string          `json:"demand"`
@@ -46,10 +46,10 @@ type ScarceHostYield struct {
 	Destination       string          `json:"destination"`
 	DestinationDevice string          `json:"destination_device"`
 	DestinationTarget ExecutionTarget `json:"destination_target"`
-	Generation        int64           `json:"generation"`
-	Authorized        bool            `json:"authorized"`
-	FinalReceived     bool            `json:"final_received"`
-	Hold              string          `json:"hold,omitempty"`
+	// Always true. The previous release's reader holds a yield until both are
+	// set; drop them once no supported release reads them.
+	Authorized    bool `json:"authorized"`
+	FinalReceived bool `json:"final_received"`
 }
 
 func validateYieldContract(s Spec) error {
@@ -191,21 +191,16 @@ func (q *Queue) yieldDemandNeedsHost(y *ScarceHostYield) bool {
 	return host != "" && host == q.executionHost(y.Machine)
 }
 
-// A held final save never becomes a restart. Route only while the recorded
-// demand still needs the scarce host; cancellation immediately removes that
-// routing exclusion. Saved compatibility remains required on every target.
+// Resume only after the exact release, on a target the saved compatibility
+// names, and off the scarce host while its recorded demand still needs it.
+// Cancelling the demand removes that routing exclusion at once.
 func (q *Queue) yieldPlacementAllows(j *Job, m *Machine) bool {
 	y := j.ScarceHostYield
 	if y == nil {
 		return true
 	}
-	if y.Hold != "" || !y.FinalReceived || q.yieldReleasePending(y) {
-		return false
-	}
-	if !q.yieldContractMatches(j, m) {
-		return false
-	}
-	return !q.yieldDemandNeedsHost(y) || hostID(m) != q.executionHost(y.Machine)
+	return !q.yieldReleasePending(y) && q.yieldContractMatches(j, m) &&
+		(!q.yieldDemandNeedsHost(y) || hostID(m) != q.executionHost(y.Machine))
 }
 
 // Project a resume alongside waiting work, with the current source excluded.
@@ -303,7 +298,7 @@ func (q *Queue) scarceYieldPlan(d *Job, m *Machine) (*placementPlan, string) {
 			reason = "scarce_host_yield: no qualified currently admissible destination (resources, readiness or fair turn)"
 			continue
 		}
-		yields[v.ID] = &ScarceHostYield{Cause: scarceHostYieldCause, Demand: d.ID, Victim: v.ID, Attempt: v.Attempt, Machine: v.Machine, Session: v.Session, Generation: generation, Destination: dest.ID, DestinationDevice: dest.Device, DestinationTarget: machineTarget(dest)}
+		yields[v.ID] = &ScarceHostYield{Cause: scarceHostYieldCause, Demand: d.ID, Victim: v.ID, Attempt: v.Attempt, Machine: v.Machine, Session: v.Session, Authorized: true, FinalReceived: true, Destination: dest.ID, DestinationDevice: dest.Device, DestinationTarget: machineTarget(dest)}
 	}
 	if len(yields) == 0 {
 		return nil, reason
@@ -337,100 +332,27 @@ func (q *Queue) stopForScarceYield(v, d *Job, y *ScarceHostYield) {
 	if v.State != "running" || cancelled(v) || v.Attempt != y.Attempt || v.Machine != y.Machine || v.Session != y.Session {
 		return
 	}
-	v.ScarceHostYield = y
-	for i := range v.Copies {
-		c := &v.Copies[i]
-		if c.Attempt == v.Attempt && c.Machine == v.Machine && c.Session == v.Session {
-			c.StopCause = scarceHostYieldCause
-			c.PriorityStop = q.preemption(d, v.ID)
-			c.PriorityStop.Cause = scarceHostYieldCause
-			c.Recoverable = false
-		}
+	stop := q.preemption(d, v.ID)
+	stop.Cause = scarceHostYieldCause
+	if q.moveAttempt(v, moveOrder{cause: scarceHostYieldCause, why: "scarce_host_yield: checkpoint and exact release for " + d.ID + "; alternative " + y.Destination,
+		stop: stop, demand: &d.Spec, asker: d.Spec.Priority}) {
+		v.ScarceHostYield = y
 	}
-	v.PreemptionCount++
-	q.stopForDemand(v, moveScarceHost, d.Spec.Priority, "scarce_host_yield: checkpoint and exact release for "+d.ID+"; alternative "+y.Destination)
 }
 
-// Recheck immediately before delivery. A successful authorization is durable
-// stop custody; cancellation thereafter cannot undo a potentially delivered stop.
+// authorizeYieldStop answers previous-release workers, which ask before they
+// deliver a scarce-host stop. The stop is an ordinary move now: it is allowed
+// for the exact attempt the queue is stopping.
 func (q *Queue) authorizeYieldStop(ctx context.Context, r Result) (bool, error) {
 	allowed := false
 	err := q.updateRequest(ctx, func() error {
 		v, err := q.current(r)
-		if err != nil {
-			return err
+		if err == nil {
+			allowed = yieldMatches(v) && v.State == "stopping" && !cancelled(v)
 		}
-		if !yieldMatches(v) || v.State != "stopping" || cancelled(v) {
-			return nil
-		}
-		y := v.ScarceHostYield
-		if y.Authorized {
-			allowed = true
-			return nil
-		}
-		d := q.s.Jobs[y.Demand]
-		destination, _ := q.yieldAlternative(v, q.executionHost(y.Machine), nil)
-		if d == nil || !q.yieldDemandNeedsHost(y) || !q.yieldDemandReady(d, y) || destination == nil {
-			if d != nil && d.PreemptionPlacement != nil {
-				key := obligationKey(HostObligation{Result: resultIdentity(v)})
-				d.PreemptionPlacement.Releases = slices.DeleteFunc(d.PreemptionPlacement.Releases, func(s string) bool { return s == key })
-				if len(d.PreemptionPlacement.Releases) == 0 {
-					d.PreemptionPlacement = nil
-				}
-			}
-			v.State = "running"
-			v.StopAt = nil
-			v.Reason = "scarce_host_yield: stop withdrawn before delivery; demand or destination unavailable"
-			v.PreemptionCount = max(0, v.PreemptionCount-1)
-			for i := range v.Copies {
-				c := &v.Copies[i]
-				if c.Attempt == v.Attempt && c.Machine == v.Machine && c.Session == v.Session {
-					c.PriorityStop = nil
-					c.StopCause = ""
-					c.MoveReason = ""
-					c.StoppedAt = nil
-					c.StopRequestedAt = nil
-				}
-			}
-			v.ScarceHostYield = nil
-			return nil
-		}
-		y.Destination, y.DestinationDevice, y.DestinationTarget = destination.ID, destination.Device, machineTarget(destination)
-		if v.FileTransport {
-			if save, ok := v.FileCheckpoints[v.Attempt]; ok {
-				y.Generation = max(y.Generation, save.Generation)
-			}
-		} else {
-			y.Generation = max(y.Generation, v.YieldGeneration)
-		}
-		y.Authorized = true
-		allowed = true
-		return nil
+		return err
 	})
-
 	return allowed, err
-}
-
-// The demand can lose readiness independently of its structural uniqueness
-// (maintenance, owner return, qualification or environment changes). Stop
-// authorization reuses admission fences on its committed exact target, without
-// claiming that the still-occupied capacity has already been released.
-func (q *Queue) yieldDemandReady(d *Job, y *ScarceHostYield) bool {
-	if d.State != "queued" || cancelled(d) {
-		return false
-	}
-	live := q.placementLiveness(q.placementScan())
-	for _, m := range q.plannerMachines() {
-		if hostID(m) != q.executionHost(y.Machine) || !live[m.ID] || !q.hostLaunchAllowed(m, m.Session) || !q.preemptionPlacementAllows(d, m) {
-			continue
-		}
-		for _, candidate := range q.memoryCandidates(d, m) {
-			if q.yieldDemandTargetReady(candidate, m) {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 func (q *Queue) yieldDemandTargetReady(d *Job, m *Machine) bool {
@@ -445,17 +367,8 @@ func (q *Queue) yieldDemandTargetReady(d *Job, m *Machine) bool {
 }
 
 func (q *Queue) yieldWaitReason(j *Job) string {
-	y := j.ScarceHostYield
-	if y != nil {
-		if y.Hold != "" {
-			return "scarce_host_yield: " + y.Hold
-		}
-		if !y.FinalReceived {
-			return "scarce_host_yield: final checkpoint/transport pending; exact release tracked separately"
-		}
-		if q.yieldDemandNeedsHost(y) {
-			return fmt.Sprintf("scarce_host_yield: durable generation %d retained; waiting for a qualified alternative to %s", y.Generation, q.executionHost(y.Machine))
-		}
+	if y := j.ScarceHostYield; y != nil && q.yieldDemandNeedsHost(y) {
+		return "scarce_host_yield: waiting for a qualified alternative to " + q.executionHost(y.Machine)
 	}
 	return ""
 }
@@ -465,39 +378,6 @@ func (q *Queue) yieldReleasePending(y *ScarceHostYield) bool {
 	_, ok := q.s.HostReleases[releaseKey(HostRelease{Job: y.Victim, Machine: y.Machine, Session: y.Session, Attempt: y.Attempt})]
 	return ok
 }
-func (q *Queue) yieldResumeStartAllowed(j *Job, m *Machine) bool {
-	y := j.ScarceHostYield
-	return y == nil || y.FinalReceived && y.Hold == "" && !q.yieldReleasePending(y) && q.yieldContractMatches(j, m) && (!q.yieldDemandNeedsHost(y) || hostID(m) != q.executionHost(y.Machine))
-}
-func (q *Queue) retainYieldFinal(j *Job, r Result) {
-	if !yieldMatches(j) {
-		return
-	}
-	if r.ReleasePending && r.Interrupted {
-		return // Cleanup custody must retain the identity for its final receipt.
-	}
-	y := j.ScarceHostYield
-	y.FinalReceived = true
-	if r.Success || !r.Interrupted {
-		return
-	} // Preserve independent outcomes.
-	if !j.Spec.Resumable && j.Spec.Preemptible {
-		y.Hold = ""
-		return
-	}
-	valid := y.Authorized && !r.Forced && r.FinalCheckpointGeneration != nil && *r.FinalCheckpointGeneration > y.Generation
-	if valid && j.FileTransport {
-		save, ok := j.FileCheckpoints[y.Attempt]
-		valid = ok && save.Generation == *r.FinalCheckpointGeneration
-	}
-	if valid {
-		y.Hold = ""
-		y.Generation = *r.FinalCheckpointGeneration
-	} else {
-		y.Hold = "final checkpoint incomplete, forced or unverified; committed generations retained; repair checkpoint before resume"
-	}
-}
-
 func (q *Queue) yieldProjection(j *Job) *ScarceYieldProjection {
 	if j.State != "queued" || j.ScarceHostYield != nil {
 		return nil
