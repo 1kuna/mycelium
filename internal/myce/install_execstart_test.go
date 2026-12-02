@@ -152,3 +152,71 @@ func TestInstallQueueExecStartOverride(t *testing.T) {
 		})
 	}
 }
+
+// An override that systemd loads only at the install's reload is checked too:
+// the install refuses before starting the service and restores the old one.
+func TestInstallQueueExecStartOverrideAfterReload(t *testing.T) {
+	f := newInstallMatrixFixture(t, "linux", "queue", 3)
+	path := filepath.Join(t.TempDir(), "override.conf")
+	body := "[Service]\nExecStart=\nExecStart=" + queueOverrideCommand(f.c, append(f.c.Args(), "--model-config", "/fixture/other.yaml")) + "\n"
+	if err := os.WriteFile(path, []byte(body), 0600); err != nil {
+		t.Fatal(err)
+	}
+	// Rollback restarts the previous service after the refusal; only a start
+	// before the post-reload check would be wrong.
+	reloaded, checked, started := false, false, false
+	command := func(ctx context.Context, name string, argv ...string) ([]byte, error) {
+		if strings.Contains(strings.Join(argv, " "), "--property=DropInPaths") {
+			if reloaded {
+				checked = true
+				return []byte(path), nil
+			}
+			return nil, nil
+		}
+		if len(argv) > 1 && argv[1] == "daemon-reload" {
+			reloaded = true
+		}
+		if len(argv) > 1 && (argv[1] == "enable" || argv[1] == "restart") && !checked {
+			started = true
+		}
+		return f.manager.run(ctx, name, argv...)
+	}
+	err := Install(context.Background(), f.c, f.source, "synthetic-fixture", command)
+	if !errors.Is(err, ErrQueueExecStartOverride) || !reloaded || started {
+		t.Fatalf("override loaded at reload was not refused before start: %v", err)
+	}
+	f.assertRestored(t)
+}
+
+// A reinstall refuses a worker whose loaded unit isn't the one install writes,
+// before it publishes anything or touches the service manager.
+func TestInstallRefusesForeignWorkerUnit(t *testing.T) {
+	for name, observed := range map[string]func(ServiceConfig) string{
+		"shadowing definition": func(c ServiceConfig) string {
+			return strings.Replace(string(installUnitObservation(c)), "FragmentPath="+c.Service, "FragmentPath=/etc/systemd/user/"+filepath.Base(c.Service), 1)
+		},
+		"legacy containment": func(c ServiceConfig) string {
+			return strings.Replace(string(installUnitObservation(c)), "OOMScoreAdjust=0", "OOMScoreAdjust=500", 1)
+		},
+		"unobservable": func(ServiceConfig) string { return "ActiveState=active\n" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newInstallMatrixFixture(t, "linux", "worker", 2)
+			changed := false
+			command := func(ctx context.Context, cmd string, argv ...string) ([]byte, error) {
+				if len(argv) == 3 && argv[1] == "show" {
+					return []byte(observed(f.c)), nil
+				}
+				if len(argv) > 1 && argv[1] != "show" && argv[1] != "is-active" {
+					changed = true
+				}
+				return f.manager.run(ctx, cmd, argv...)
+			}
+			err := Install(context.Background(), f.c, f.source, "synthetic-fixture", command)
+			if err == nil || !strings.Contains(err.Error(), "worker_unit_") || changed {
+				t.Fatalf("foreign unit not refused before changes: %v", err)
+			}
+			f.assertRestored(t)
+		})
+	}
+}

@@ -101,7 +101,7 @@ func loadJoinSettings(f *flag.FlagSet, config, name string, notice io.Writer) (*
 		return nil, fmt.Errorf("installed worker identity mismatch")
 	}
 	// Explicit values in older service files still take precedence.
-	saved := c.InstallFlags()
+	saved := c.ServiceFlagValues()
 	for _, name := range legacyJoinFlags {
 		if value := saved[name]; !explicit[name] && value != "" {
 			if err := f.Set(name, value); err != nil {

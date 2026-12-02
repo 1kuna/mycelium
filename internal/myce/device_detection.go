@@ -139,7 +139,7 @@ func detectXPUAccelerator(p MachineProbe, ctx context.Context, device MachineDev
 		}
 	}
 	if budget <= 0 {
-		return d, preflightError("gpu_memory_unavailable", "xpu", "discrete Intel GPU memory unavailable: specify --gpu xpu --memory-mode fixed --memory-gb with an explicit device budget")
+		return d, preflightError("gpu_memory_unavailable", "xpu", "discrete Intel GPU memory unavailable: state the card's memory with myce install worker --memory-gb N")
 	}
 	d.MemoryMode, d.MemoryGB, d.ReserveGB = "fixed", budget, 0
 	return d, nil

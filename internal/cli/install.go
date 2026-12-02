@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
-	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -24,7 +23,7 @@ func setupCommand(args []string) error {
 	if err := RunSetupWithInstaller(args, myce.LocalMachineProbe(), home, myce.LookupWorkerAccount, myce.Install); err != nil {
 		return err
 	}
-	if len(args) > 0 && (args[0] == "install" || args[0] == "host") && !myce.HasSetupFlag(args[1:], "--dry-run") {
+	if args[0] == "install" && !myce.HasSetupFlag(args[1:], "--dry-run") {
 		// An installed CLI carries this release's agent skill into each agent
 		// home on the machine; skill trouble never fails the installation.
 		if dirs := skillbundle.Dirs(home, os.Getenv("CODEX_HOME")); len(dirs) > 0 {
@@ -36,156 +35,89 @@ func setupCommand(args []string) error {
 	return nil
 }
 
-func RunSetupWithInstaller(args []string, probe myce.MachineProbe, home string, lookup func(string) (myce.WorkerAccount, error), install myce.SetupInstaller) error {
-	setupContext := myce.SetupTimeout
-	if len(args) > 0 && (args[0] == "install" || args[0] == "uninstall") {
-		setupContext = context.WithCancel
-		probe = myce.BoundSetupProbe(probe)
-	}
-	return setupCommandWithInstallerTimeout(args, probe, home, lookup, myce.SetupWithServiceSession(install), setupContext)
-}
+const installUsage = "usage: myce install worker|queue [--dry-run] [options]"
 
-func setupCommandWithInstallerTimeout(args []string, probe myce.MachineProbe, home string, lookup func(string) (myce.WorkerAccount, error), install myce.SetupInstaller, setupTimeout func(context.Context) (context.Context, context.CancelFunc)) error {
-	operator := len(args) >= 2 && args[0] == "host" && args[1] == "install"
-	if operator {
-		if len(args) < 3 || args[2] != "worker" {
-			return errors.New("usage: myce host install worker [flags]")
-		}
-		args = args[1:]
+// RunSetupWithInstaller parses install and uninstall. Install measures the
+// machine; each option is a fact it can't measure.
+func RunSetupWithInstaller(args []string, probe myce.MachineProbe, home string, lookup func(string) (myce.WorkerAccount, error), install myce.SetupInstaller) error {
+	if len(args) == 0 || args[0] != "install" && args[0] != "uninstall" {
+		return errors.New("usage: myce install|uninstall")
 	}
-	var e error
-	if len(args) == 0 || (args[0] != "install" && args[0] != "uninstall" && args[0] != "doctor") {
-		return errors.New("usage: myce install|uninstall|doctor")
-	}
-	action := args[0]
-	role := "worker"
+	options := myce.SetupOptions{Action: args[0], Role: "worker", Explicit: map[string]bool{}}
 	flags := args[1:]
-	if action == "install" {
+	if options.Action == "install" {
 		if len(flags) == 1 && (flags[0] == "--help" || flags[0] == "-h") {
-			fmt.Fprintln(os.Stderr, "Usage: myce install worker|queue [flags]\nRun myce install worker --help or myce install queue --help for options.")
+			fmt.Fprintln(os.Stderr, installUsage+"\nRun myce install worker --help or myce install queue --help for options.")
 			return flag.ErrHelp
 		}
-		if len(flags) == 0 {
-			return errors.New("usage: myce install worker|queue [flags]")
+		if len(flags) == 0 || flags[0] != "worker" && flags[0] != "queue" {
+			return errors.New(installUsage)
 		}
-		role = flags[0]
-		if role != "worker" && role != "queue" {
-			return errors.New("usage: myce install worker|queue [flags]")
-		}
-		flags = flags[1:]
+		options.Role, flags = flags[0], flags[1:]
 	}
-	command := action
-	if action == "install" {
-		command += " " + role
-		if operator {
-			command = "host " + command
-		}
+	name := options.Action
+	if name == "install" {
+		name += " " + options.Role
 	}
-	f := flag.NewFlagSet(command, flag.ContinueOnError)
-	if action == "doctor" {
-		f.Usage = func() {
-			fmt.Fprintln(f.Output(), "Usage of doctor:")
-			fmt.Fprintln(f.Output(), "Consumer diagnosis (read-only): myce doctor --project [--adapter FILE] [--entry NAME] [--json]")
-			fmt.Fprintln(f.Output(), "Installation diagnosis: myce doctor [options] (installed config)")
-			f.PrintDefaults()
-		}
-	}
-	root := f.String("root", "", "installation root")
-	var instance, installedReleaseManifest string
-	var dry, redetect, uninstallNow bool
-	if action != "doctor" {
-		f.BoolVar(&dry, "dry-run", false, "print the plan without applying it")
-	}
-	if action == "uninstall" {
-		f.BoolVar(&uninstallNow, "now", false, "stop and restart non-resumable jobs elsewhere instead of waiting for them")
-	}
-	if action == "install" {
-		if role == "worker" {
-			f.StringVar(&instance, "instance", "", "Linux worker instance")
-			f.StringVar(&installedReleaseManifest, "installed-release-manifest", "", "signed manifest for the installed release when its executable mapping is private")
-			f.BoolVar(&redetect, "redetect", false, "re-detect hardware without changing saved selectors or per-device budgets")
-		}
-		f.Bool("force", false, "deprecated compatibility option; explicit flags authorize changes")
-		f.BoolFunc("local-disable-receipts", "retired; reinstall without this option", func(string) error { return myce.ErrLegacyLocalDisableReceipts })
-	}
-	// Parsed values are separate from the effective config. These defaults are
-	// used only for a fresh plan, after saved-config discovery has failed.
-	values := myce.DefaultInstallConfig(home, probe.OS, env("MYCE_QUEUE", "http://127.0.0.1:7331"))
-	defaults := values
-	var enrollment *myce.EnrollmentOptions
-	if action == "install" {
-		myce.RegisterInstallFlags(f, &values)
-		f = installFlags(f, role, operator)
-		if role == "worker" && !operator && myce.HasSetupFlag(flags, "--enroll") {
-			if myce.HasSetupFlag(flags, "--ticket") {
-				return errors.New("enrollment ticket requires --ticket-stdin; argv tickets are refused")
-			}
-			enrollment = &myce.EnrollmentOptions{}
-			f.BoolFunc("enroll", "enroll with pinned authority", requireEnrollment)
-			f.StringVar(&enrollment.Pin, "pin", "", "joining authority fingerprint")
-			f.StringVar(&enrollment.Version, "release-version", myce.BuildVersion, "expected release version")
-			f.StringVar(&enrollment.SHA, "release-sha", "", "expected release checksum")
-			f.DurationVar(&enrollment.Timeout, "enrollment-timeout", 2*time.Minute, "timeout per enrollment phase")
-			f.BoolVar(&enrollment.TicketStdin, "ticket-stdin", false, "read the private enrollment ticket from stdin")
-			f.BoolVar(&enrollment.AllowDowngrade, "allow-downgrade", false, "allow an older enrollment release")
-		}
+	f := flag.NewFlagSet(name, flag.ContinueOnError)
+	v := &options.Values
+	f.StringVar(&options.Config, "config", "", "existing installation's config, when it isn't in the default place")
+	f.BoolVar(&options.DryRun, "dry-run", false, "check and print the plan without changing anything")
+	var enrollment myce.EnrollmentOptions
+	if options.Action == "uninstall" {
+		f.BoolVar(&options.UninstallNow, "now", false, "stop and restart non-resumable jobs elsewhere instead of waiting for them")
 	} else {
-		f.StringVar(&values.Config, "config", "", "installed config path")
+		f.StringVar(&v.Queue, "queue", "", "queue address, when it moved or can't be discovered")
+		f.StringVar(&v.NAS, "nas", "", "the fleet NAS mount, when more than one share is mounted or it isn't found")
+		f.StringVar(&v.ModelCatalog, "model-config", "", "model catalog the queue and workers share")
+		f.StringVar(&v.EnvironmentCatalog, "environment-config", "", "environment catalog the queue and workers share")
+		if options.Role == "queue" {
+			f.StringVar(&v.Listen, "listen", "", "address the queue serves on (default 127.0.0.1:7331); which network sees it is your choice")
+			f.StringVar(&v.SharedAuthority, "shared-authority", "", "shared-queue PostgreSQL authority DSN, without a password")
+			f.StringVar(&v.SharedAuthorityPasswordFile, "shared-authority-password-file", "", "private file (chmod 600) holding that authority's password")
+			f.StringVar(&v.FileStore, "file-store", "", "file store every shared-queue member serves, as chosen at cutover (empty: beside the database)")
+			f.StringVar(&v.Checkpoints, "checkpoints", "", "checkpoint root the cutover used, when it isn't NAS/mycelium/checkpoints")
+			f.StringVar(&v.DB, "db", "", "database a rollback restored into")
+			f.Int64Var(&v.FileStoreBytes, "file-store-bytes", 0, "disk bytes given to job files (default 100 GiB)")
+			f.Int64Var(&v.FileStoreProductionReserve, "file-store-production-reserve", 0, "file store bytes kept for production work")
+		} else {
+			f.StringVar(&options.Instance, "instance", "", "Linux worker instance name, for one worker per card")
+			f.StringVar(&v.Device, "device", "", "card this instance owns")
+			f.Float64Var(&v.ReserveHostMemoryGB, "reserve-host-memory-gb", 0, "host RAM the owner keeps for itself")
+			f.Float64Var(&v.Detection.MemoryGB, "memory-gb", 0, "memory of a card that can't report it")
+			f.Var((*myce.NativeRootPaths)(&v.NativeReadRoots), "native-read-root", "folder native jobs may read (repeat; empty clears)")
+			f.Var((*myce.NativeRootPaths)(&v.NativeExecuteRoots), "native-exec-root", "folder native jobs may read and execute (repeat; empty clears)")
+			f.StringVar(&options.InstalledReleaseManifest, "installed-release-manifest", "", "signed manifest of the installed release, when recovery asks for it")
+			// The pasted join line supplies these; nobody types them.
+			f.Bool("enroll", false, "")
+			f.StringVar(&enrollment.Pin, "pin", "", "")
+			f.BoolVar(&enrollment.TicketStdin, "ticket-stdin", false, "")
+			f.StringVar(&enrollment.Version, "release-version", myce.BuildVersion, "")
+			f.StringVar(&enrollment.SHA, "release-sha", "", "")
+			hideFlags(f, "enroll", "pin", "ticket-stdin", "release-version", "release-sha")
+		}
 	}
-	if e = f.Parse(flags); e != nil {
-		return e
+	if myce.HasSetupFlag(flags, "--ticket") {
+		return errors.New("enrollment ticket requires --ticket-stdin; argv tickets are refused")
+	}
+	if err := f.Parse(flags); err != nil {
+		return err
 	}
 	if f.NArg() != 0 {
 		return errors.New("unexpected setup arguments")
 	}
+	f.Visit(func(v *flag.Flag) { options.Explicit[v.Name] = true })
 	signals, stopSignals := signal.NotifyContext(context.Background(), syscall.SIGHUP, os.Interrupt, syscall.SIGTERM)
 	defer stopSignals()
-	explicit := map[string]bool{}
-	f.Visit(func(v *flag.Flag) { explicit[v.Name] = true })
-	options := myce.SetupOptions{
-		Action: action, Role: role, Root: *root, Instance: instance, InstalledReleaseManifest: installedReleaseManifest,
-		Operator: operator, DryRun: dry, Redetect: redetect, UninstallNow: uninstallNow,
-		Values: values, Defaults: defaults, Explicit: explicit,
+	if options.Action == "uninstall" {
+		return myce.RunUninstall(signals, options, myce.BoundSetupProbe(probe), home, os.Stdout)
 	}
-	if enrollment != nil && explicit["enroll"] {
-		return myce.RunEnrollment(signals, *enrollment, options, probe, home, lookup, os.Stdin, os.Stdout, os.Stderr)
+	probe = myce.BoundSetupProbe(probe)
+	if options.Explicit["enroll"] {
+		enrollment.Timeout = 2 * time.Minute
+		return myce.RunEnrollment(signals, enrollment, options, probe, home, lookup, os.Stdin, os.Stdout, os.Stderr)
 	}
-	return myce.RunSetup(signals, options, probe, home, lookup, install, setupTimeout, os.Stdout, os.Stderr)
-}
-
-func requireEnrollment(value string) error {
-	if value != "true" {
-		return errors.New("--enroll must be true")
-	}
-	return nil
-}
-
-func installFlags(source *flag.FlagSet, role string, operator bool) *flag.FlagSet {
-	common := "config dry-run environment-config environment-file io-weight log-retention model-config name nas queue require-mounted-nas root state-dir "
-	visible := common
-	hidden := "force local-disable-receipts"
-	if role == "worker" {
-		visible += "allow-deviceless checkpoint-root device environment-cache environment-cache-bytes environment-root fake-memory-gb " +
-			"file-cache-bytes gpu gpu-telemetry-helper heartbeat host-id installed-release-manifest instance joining-file " +
-			"model-advertise model-cache model-cache-bytes model-listen model-root native-read-root native-exec-root redetect secret-root"
-		hidden += " enrollment memory-swap-max-bytes"
-		if operator {
-			visible += " reserve-memory-gb reserve-host-memory-gb"
-		} else {
-			hidden += " reserve-memory-gb"
-		}
-	} else {
-		visible += "checkpoints cpu-quota db deadline-loss-timeout discovery-listen experiment-loss-timeout file-retention file-store " +
-			"file-store-bytes file-store-production-reserve host-config listen memory-max nice no-new-privileges output-delivery-root " +
-			"private-devices production-infrastructure-retries production-loss-timeout project-config restart-grace " +
-			"save-settings-only shared-authority shared-authority-password-file tasks-max upload-spool-bytes upload-spool-dir"
-	}
-	visibleNames, hiddenNames := strings.Fields(visible), strings.Fields(hidden)
-	flags := filteredFlags(source, func(name string) bool {
-		return slices.Contains(visibleNames, name) || slices.Contains(hiddenNames, name)
-	})
-	hideFlags(flags, hiddenNames...)
-	return flags
+	return myce.RunSetup(signals, options, probe, home, lookup, myce.SetupWithServiceSession(install), context.WithCancel, os.Stdout, os.Stderr)
 }
 
 func serviceCommand(args []string) error {

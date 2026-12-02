@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"net/url"
+	"os"
 
 	"mycelium/internal/myce"
 )
@@ -47,6 +48,13 @@ func (a CLI) status(ctx context.Context, args []string) error {
 	}
 	if *sectionDetail && (query.Get("sections") == "" || f.NArg() != 0 || *history) {
 		return errors.New("--section-detail requires --sections without a job ID or --history")
+	}
+	if !*asJSON && !*history && f.NArg() == 0 {
+		// Local checks come first, so they still report during a queue outage.
+		home, _ := os.UserHomeDir()
+		if err := a.lines(myce.LocalHealthFindings(ctx, home, myce.LocalMachineProbe())); err != nil {
+			return err
+		}
 	}
 	c, err := a.connect(*auth)
 	if err != nil {

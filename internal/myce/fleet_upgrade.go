@@ -182,7 +182,7 @@ func (q *Queue) StartFleetUpgrade(request FleetUpgradeRequest, requestContexts .
 			}
 			return q.fleetOperationRefusal(previous)
 		}
-		if previous != nil && CheckReleaseUpgrade(approved.Manifest.Version, previous.Release.Manifest.Version, false) != nil {
+		if previous != nil && CheckReleaseUpgrade(approved.Manifest.Version, previous.Release.Manifest.Version) != nil {
 			return fleetError("fleet_downgrade_refused")
 		}
 		queue := q.fleetQueueSnapshot()
@@ -193,7 +193,7 @@ func (q *Queue) StartFleetUpgrade(request FleetUpgradeRequest, requestContexts .
 		if err != nil {
 			return fleetError("fleet_queue_target_incompatible")
 		}
-		if CheckReleaseUpgrade(approved.Manifest.Version, queue.Proof.Version, false, queue.Proof.SHA256 == a.SHA256) != nil {
+		if CheckReleaseUpgrade(approved.Manifest.Version, queue.Proof.Version, queue.Proof.SHA256 == a.SHA256) != nil {
 			return fleetError("fleet_queue_downgrade_refused")
 		}
 		if request.Host != "" && !q.fleetHostHasWorker(request.Host) {
@@ -383,7 +383,7 @@ func (q *Queue) fleetWorkerFailure(m *Machine, release *EnrollmentRelease) strin
 	if err != nil {
 		return "worker_target_incompatible"
 	}
-	if CheckReleaseUpgrade(release.Manifest.Version, m.Fleet.Version, false, m.Fleet.SHA256 == artifact.SHA256) != nil {
+	if CheckReleaseUpgrade(release.Manifest.Version, m.Fleet.Version, m.Fleet.SHA256 == artifact.SHA256) != nil {
 		return "worker_downgrade_refused"
 	}
 	if !q.fleetProofFresh(m.Fleet) {

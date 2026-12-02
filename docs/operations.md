@@ -75,36 +75,43 @@ Install the hub service, which listens on the local network, so other machines c
 ```
 
 Both install commands act on the local machine. The dry run checks prerequisites
-and prints the installation plan. Then run `./myce doctor` to check prerequisites. On Linux, if the installer
-reports `lingering_permission_required`, ask the user to run
-`sudo loginctl enable-linger USER` once, then repeat the install.
+and prints the installation plan. Install measures the rest: hardware, chassis,
+the mounted NAS, and the credential in `~/.config/myce/fleet.env`. Afterwards,
+`myce status` lists anything wrong with this machine's services as `health:`
+lines. On Linux, if the installer reports `lingering_permission_required`, ask
+the user to run `sudo loginctl enable-linger USER` once, then repeat the install.
 
-### 3. Create the first invitation
+Install takes only what it can't measure:
 
-Load the credential into the environment without printing it, then write a
-private invitation file. This bootstraps the first worker without requiring a
-signed release; later workers can use the one-time invitations in step 4:
+| Option | Why it is asked |
+| --- | --- |
+| `--queue URL` | The queue's address, when it moved or can't be discovered. |
+| `--nas PATH` | The fleet NAS, when more than one share is mounted or none matches. |
+| `--listen ADDR` (queue) | Which network sees the queue is your choice. Default `127.0.0.1:7331`. |
+| `--file-store-bytes`, `--file-store-production-reserve` (queue) | How much disk job files get, and how much of it production keeps. |
+| `--shared-authority`, `--shared-authority-password-file` (queue) | A shared-queue member's PostgreSQL authority and its password file. |
+| `--file-store`, `--checkpoints` (queue) | The file store and checkpoint root a shared-queue cutover chose, which every member must use. |
+| `--db` (queue) | The database a shared-queue rollback restored into. |
+| `--model-config`, `--environment-config` | Where you keep the catalogs the queue and workers share. |
+| `--instance NAME`, `--device SEL` (worker) | One Linux worker per card, and which card it owns. |
+| `--reserve-host-memory-gb GB` (worker) | Host memory the owner keeps for itself. |
+| `--memory-gb GB` (worker) | Memory of a card that can't report it. |
+| `--native-read-root`, `--native-exec-root` (worker) | Folders native jobs may read or run: a permission. |
+| `--config PATH` | An existing installation outside the default place. |
+| `--installed-release-manifest FILE` (worker) | Signed evidence recovery asks for when Linux hides the running binary. |
+
+An existing installation keeps its saved settings; rerunning install upgrades it
+in place. Settings an older installer saved as options, such as a cache size,
+stay as saved and keep reaching the service.
+
+### 3. Make the hub a worker too
 
 ```sh
-set -a; . ~/.config/myce/fleet.env; set +a
-./myce invite --identity-dir ~/.local/share/mycelium/queue/state/myce.db.joining \
-  --private-file --out invitation.json
+./myce install worker --dry-run
+./myce install worker
 ```
 
-The identity directory is the hub database path (shown in the
-`install queue` plan) plus `.joining`. `invitation.json` contains the fleet
-token: keep it mode `0600`, move it only by private means such as `scp`, and
-delete every copy once installs are done.
-
-Install a worker on the hub with it, so the hub also runs jobs.
-
-```sh
-./myce install worker --joining-file invitation.json --nas NAS_PATH --dry-run
-./myce install worker --joining-file invitation.json --nas NAS_PATH
-```
-
-The new worker finds the hub on the local network by itself. If it can't (for
-example, across subnets), see [network and discovery](#network-and-discovery).
+It uses the same fleet credential file, so there is nothing to pass.
 
 ### 4. Add each other machine
 
@@ -115,33 +122,32 @@ example, across subnets), see [network and discovery](#network-and-discovery).
 ```
 
 It prints one line. Run that exact line in a terminal on the new machine. It
-downloads and verifies `myce`, installs the worker and waits until the hub sees
-it. Paste it as printed. A battery or laptop chassis enables personal-machine
+downloads `myce`, checks its size, checksum and reported version against the
+approved signed release, and only then hands it a one-time ticket. It installs
+the worker and waits until the hub sees it. Paste it as printed. A battery or laptop chassis enables personal-machine
 mode, which lends when the machine is idle, plugged in and cool. A worker
 without a NAS can take regular jobs and use the queue's file store. The line has a one-time ticket that expires after 15 minutes
-(`--expires` allows up to 1h). It needs no Go or Git on the new machine, and it
-never contains the fleet token. If it fails with `release_unavailable`, the hub
-has no approved signed release. Either set one up with the user
-([publish and approve a release](#publish-and-approve-an-onboarding-release)), or use option B.
+(`--expires` allows up to 1h), and it never contains the fleet token.
 
-The pasted command redeems the pinned invitation and activates the managed
-service on that machine.
+`myce invite` needs an approved signed release
+([publish and approve a release](#publish-and-approve-an-onboarding-release));
+without one it refuses with `release_unavailable` rather than hand a ticket to
+an unverified binary. It prints the queue address this machine uses. If that is
+loopback (a local shared-queue member) or the new machine can't reach it, pass
+`--queue HTTPS_JOINING_ORIGIN`. Pasting a new line on an enrolled machine
+upgrades it in place to the approved release.
 
-**Option B: copy the invitation file.** This option needs no release. Copy
-`invitation.json` and a `myce` binary for the new machine privately. Build the
-binary on that machine, or cross-build it on the hub, for example
-`GOOS=linux GOARCH=amd64 go build -o myce ./cmd/myce`. Build a Mac binary on a
-Mac. On the new machine:
-
-```sh
-./myce install worker --joining-file invitation.json --dry-run
-./myce install worker --joining-file invitation.json
-rm invitation.json   # the installer keeps its own private copy
-```
+**Option B: without a signed release.** Copy a `myce` binary for the new
+machine and the fleet credential file (`~/.config/myce/fleet.env`, mode
+`0600`) to it by private means such as `scp`. Build the binary on that machine,
+or cross-build it on the hub (for example `GOOS=linux GOARCH=amd64 go build -o
+myce ./cmd/myce`; build a Mac binary on a Mac). Then run `./myce install worker
+--dry-run` and `./myce install worker` there. To upgrade such a worker, run
+`install worker` again from the new binary.
 
 ### 5. Verify
 
-On the hub, with the credential loaded as in step 3:
+On the hub, with the credential loaded (`set -a; . ~/.config/myce/fleet.env; set +a`):
 
 ```sh
 ./myce status
@@ -473,28 +479,18 @@ distinct; `--queue` is not a TLS listener flag. Preserve the certificate identit
 the pin is SHA-256 of certificate DER, not an SPKI pin. Discovery supplies
 candidate addresses; the existing pin and credential authenticate them.
 
-Direct-endpoint workers can use the supported saved-config overlay:
+Point a worker at the moved queue with its saved config:
 
 ```sh
 myce install worker --config WORKER_CONFIG --queue NEW_QUEUE_ORIGIN --dry-run
 myce install worker --config WORKER_CONFIG --queue NEW_QUEUE_ORIGIN
 ```
 
-For pinned workers, changing saved `queue` alone is insufficient: their service
-uses `--joining-file`. Discovery can locate the preserved identity during a
-running worker's reconnect or on restart. Rehearse with discovery unavailable
-too: export a mode-0600 private invitation from the preserved identity
-using `myce invite --private-file --identity-dir IDENTITY_DIR --queue NEW_TLS_ORIGIN
---out NEW_AUTHORITY`, transfer it privately to a persistent worker-local path,
-and verify before installation:
-
-```sh
-myce status --joining-file NEW_AUTHORITY --queue NEW_TLS_ORIGIN
-myce install worker --config WORKER_CONFIG --joining-file NEW_AUTHORITY --queue NEW_TLS_ORIGIN --dry-run
-myce install worker --config WORKER_CONFIG --joining-file NEW_AUTHORITY --queue NEW_TLS_ORIGIN
-```
-
-Keep the original authority until recovery is verified. Refresh saved CLI,
+A pinned worker repairs its saved joining address with the saved certificate
+pin, so pass the new HTTPS joining origin. Discovery can also locate the
+preserved identity during a running worker's reconnect or on restart. A queue
+with a new identity needs each worker removed (`myce uninstall`) and joined
+again with a new line. Refresh saved CLI,
 environment and consumer endpoints too; discovery does not retarget an already
 running client on every check-in. Do not disable pin checking, hand-edit authority
 JSON or reuse a spent bootstrap ticket to force migration.
@@ -575,9 +571,7 @@ The single SQLite queue stays authoritative until stage 3 of the
 - **Fleet upgrade stopped:** [failure codes and repairs](reference/fleet-upgrades.md#failure-codes-and-repairs),
   then [rerun](#rolling-fleet-upgrades).
 - **Queue check-ins slow under disk load:** keep the queue database on its own
-  local disk. On Linux, `myce install queue|worker --io-weight N` sets
-  `IOWeight` on the service (it needs a cgroup-v2 I/O controller with BFQ or
-  io.cost). To cap detached job writes, set
+  local disk. To cap detached job writes, set
   `IOWriteBandwidthMax` on the worker's jobs slice with
   `systemctl --user set-property --runtime`.
 - **Shared host under owner pressure:** expected; see
@@ -720,9 +714,9 @@ authenticate it by the certificate pin in their invitation; the advertisement
 carries no names or token. On Linux, discovery uses a running Avahi daemon's
 tools; macOS uses `dns-sd`. Where multicast is blocked (other subnets, guest
 networks, WSL2 NAT), pass a reachable HTTPS origin with
-`myce invite --queue HTTPS_ORIGIN` or `myce join --queue HTTPS_ORIGIN`, and
-start the queue with a fixed `--discovery-listen ADDRESS:PORT` so the saved
-address survives restarts. Workers save the last working address. On macOS, a
+`myce invite --queue HTTPS_ORIGIN` or `myce join --queue HTTPS_ORIGIN`. Start
+the queue with a fixed `--discovery-listen ADDRESS:PORT` so the saved address
+survives restarts. Workers save the last working address. On macOS, a
 launch agent may need Mycelium allowed under System Settings > Privacy &
 Security > Local Network; the worker log says so, and rerunning the install
 waits again. Don't disable firewalls to fix discovery.
@@ -749,4 +743,3 @@ the NAS asynchronously ([files](files.md)).
 - [Read-only GPU telemetry broker](../deploy/gpu-telemetry/README.md) for
   Intel GPU memory readings that need root.
 - [xe preemption timeout](../deploy/xe-preempt-timeout/README.md).
-- A local model acquisition root: `myce install worker --config CONFIG --model-root DIR`.

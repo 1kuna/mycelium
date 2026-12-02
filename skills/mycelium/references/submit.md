@@ -124,8 +124,8 @@ Declare the snapshot (`repo` and a full 40-character `revision`) under
 `model_snapshots` and submit. Never pre-download it. The worker that gets the
 job fetches and verifies it, and hosts that already hold it are preferred.
 Gated or private repositories need the hub token as the worker's local secret
-`hf_token` (`myce install worker --secret-root DIR`); never put a token in a
-job. Refusals: `model_snapshot_revision`, `model_snapshot_access`,
+`hf_token` (a mode-0600 file in the worker's `~/.config/myce/secrets` folder,
+found at install); never put a token in a job. Refusals: `model_snapshot_revision`, `model_snapshot_access`,
 `model_snapshot_mismatch`.
 
 Catalog models load on demand through `/v1` and unload after their idle

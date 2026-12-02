@@ -15,16 +15,16 @@ import (
 )
 
 type EnrollmentOptions struct {
-	Pin, Version, SHA           string
-	Timeout                     time.Duration
-	TicketStdin, AllowDowngrade bool
+	Pin, Version, SHA string
+	Timeout           time.Duration
+	TicketStdin       bool
 }
 
 // RunEnrollment enrolls or upgrades a local installation with pinned authority.
 func RunEnrollment(ctx context.Context, o EnrollmentOptions, setup SetupOptions, probe MachineProbe, home string, lookup func(string) (WorkerAccount, error), input io.Reader, out, notice io.Writer) (resultErr error) {
 	explicit := setup.Explicit
-	if explicit["dry-run"] || explicit["joining-file"] || explicit["environment-file"] {
-		return errors.New("enrollment owns joining authority; use the normal installer for previews")
+	if setup.DryRun {
+		return errors.New("enrollment owns joining authority; preview with myce install worker --dry-run")
 	}
 	if o.Timeout <= 0 {
 		return errors.New("invalid enrollment timeout")
@@ -52,22 +52,15 @@ func RunEnrollment(ctx context.Context, o EnrollmentOptions, setup SetupOptions,
 	if err != nil {
 		return err
 	}
-	if o.SHA != "" && o.SHA != actualHash {
+	// Only the join line enrolls, and it verified this binary's checksum first.
+	if o.SHA == "" || o.SHA != actualHash {
 		return errors.New("release checksum refused before install")
 	}
-	config := setup.Values.Config
 	address := ""
 	if explicit["queue"] {
 		address = setup.Values.Queue
 	}
-	if config == "" {
-		base := setup.Root
-		if base == "" {
-			base = filepath.Join(home, ".local", "share", "mycelium")
-		}
-		config = filepath.Join(base, "worker", "config.json")
-	}
-	config, err = filepath.Abs(config)
+	config, err := InstallConfigPath(home, "worker", setup.Config, "")
 	if err != nil {
 		return err
 	}
@@ -188,7 +181,7 @@ func RunEnrollment(ctx context.Context, o EnrollmentOptions, setup SetupOptions,
 			return e
 		}
 		previousHash, previousVersion = installedHash, installedVersion
-		if e = CheckReleaseUpgrade(o.Version, installedVersion, o.AllowDowngrade, installedHash == actualHash); e != nil {
+		if e = CheckReleaseUpgrade(o.Version, installedVersion, installedHash == actualHash); e != nil {
 			return e
 		}
 		if old.State == "" {
@@ -225,20 +218,17 @@ func RunEnrollment(ctx context.Context, o EnrollmentOptions, setup SetupOptions,
 			if e = cleanupPendingEnrollment(lockDir, *old); e != nil {
 				return e
 			}
-			fmt.Fprintln(out, "Same release: installer flags are not reapplied; use myce install worker --config with the desired flags to change settings.")
+			fmt.Fprintln(out, "Same release: nothing to install.")
 			fmt.Fprintln(out, result.Summary(*old))
 			return nil
 		}
-		setup.Root, setup.Values.Config = "", config
-		delete(explicit, "root")
+		setup.Config = config
 		delete(explicit, "queue")
-		explicit["config"] = true
 	} else {
 		// Keep redeemed authority private and durable if setup is interrupted.
 		// It is outside the worker state roots and never printed.
 		pending := filepath.Join(lockDir, "invitation.json")
 		authority, e := ReadInvitation(pending)
-		resuming := e == nil
 		if e == nil {
 			if authority.Address != address || authority.Fingerprint != o.Pin {
 				return errors.New("pending enrollment belongs to another mycelium; preserve its private authority and resolve explicitly")
@@ -262,44 +252,22 @@ func RunEnrollment(ctx context.Context, o EnrollmentOptions, setup SetupOptions,
 			return e
 		}
 		defer client.HTTP.CloseIdleConnections()
-		if resuming && authority.NASIdentity.Fingerprint == "" && !explicit["nas"] {
-			// Older interrupted installs saved authority before NAS metadata existed.
-			// Refresh only public selection metadata through that same pinned authority;
-			// a resumed install must not spend another one-time ticket.
-			var current EnrollmentRelease
-			phase, cancel := context.WithTimeout(ctx, o.Timeout)
-			e = client.Call(phase, "GET", "/api/invites/release", nil, &current)
-			cancel()
-			if e != nil {
-				return e
-			}
-			if current.NASIdentity.Fingerprint != "" {
-				authority.NASIdentity = current.NASIdentity
-				if e = WriteInvitation(pending, authority); e != nil {
-					return e
-				}
-			}
-		}
 		setup.Values.JoiningFile, explicit["joining-file"] = pending, true
-		if !explicit["name"] && !explicit["host-id"] {
-			identityPath := filepath.Join(lockDir, "hypha-id")
-			id, e := os.ReadFile(identityPath)
-			if errors.Is(e, os.ErrNotExist) {
-				name, _ := os.Hostname()
-				if name == "" {
-					name = "hypha"
-				}
-				id = []byte(name + "-" + ID()[:12])
-				e = os.WriteFile(identityPath, id, 0600)
+		identityPath := filepath.Join(lockDir, "hypha-id")
+		id, e := os.ReadFile(identityPath)
+		if errors.Is(e, os.ErrNotExist) {
+			name, _ := os.Hostname()
+			if name == "" {
+				name = "hypha"
 			}
-			if e != nil {
-				return e
-			}
-			setup.Values.Name, setup.Values.HostID = string(id), string(id)
-			explicit["name"], explicit["host-id"] = true, true
-		} else if explicit["name"] != explicit["host-id"] {
-			return errors.New("explicit enrollment identity requires both --name and --host-id")
+			id = []byte(name + "-" + ID()[:12])
+			e = os.WriteFile(identityPath, id, 0600)
 		}
+		if e != nil {
+			return e
+		}
+		setup.Values.Name, setup.Values.HostID = string(id), string(id)
+		explicit["name"], explicit["host-id"] = true, true
 	}
 	setup.Values.Enrollment, explicit["enrollment"] = true, true
 	install := func(setupCtx context.Context, c ServiceConfig, executable, token string, command func(context.Context, string, ...string) ([]byte, error)) error {

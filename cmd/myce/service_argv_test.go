@@ -99,8 +99,18 @@ func TestInstalledServiceArgv(t *testing.T) {
 	}
 }
 
+// A fresh install finds the private fleet credential file by itself, and a
+// dry run changes nothing.
 func TestInstallDryRunLeavesMachineAlone(t *testing.T) {
 	home := t.TempDir()
+	t.Setenv("MYCE_TOKEN", "")
+	credential := filepath.Join(home, ".config", "myce", "fleet.env")
+	if err := os.MkdirAll(filepath.Dir(credential), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(credential, []byte("MYCE_TOKEN=fixture\nMYCE_QUEUE=http://queue.invalid\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
 	probe := myce.MachineProbe{OS: "linux", Arch: "arm64", Command: func(_ context.Context, name string, args ...string) ([]byte, error) {
 		if name == "systemctl" && len(args) >= 2 && args[0] == "--user" {
 			switch args[1] {
@@ -119,18 +129,31 @@ func TestInstallDryRunLeavesMachineAlone(t *testing.T) {
 		}
 		return nil, fmt.Errorf("unexpected preview probe %s", name)
 	}}
-	out := captureJoiningOutput(t, func() error {
-		return cli.RunSetupWithInstaller([]string{"install", "queue", "--nas", filepath.Join(home, "nas"), "--dry-run"},
-			probe, home, myce.LookupWorkerAccount,
-			func(context.Context, myce.ServiceConfig, string, string, func(context.Context, string, ...string) ([]byte, error)) error {
-				t.Fatal("dry run reached activation")
-				return nil
-			})
-	})
-	if len(out) == 0 {
-		t.Fatal("missing install plan")
+	nas := filepath.Join(home, "nas")
+	plan := func(extra ...string) string {
+		return captureJoiningOutput(t, func() error {
+			return cli.RunSetupWithInstaller(append([]string{"install", "queue", "--nas", nas, "--dry-run"}, extra...),
+				probe, home, myce.LookupWorkerAccount,
+				func(context.Context, myce.ServiceConfig, string, string, func(context.Context, string, ...string) ([]byte, error)) error {
+					t.Fatal("dry run reached activation")
+					return nil
+				})
+		})
 	}
-	if entries, err := os.ReadDir(home); err != nil || len(entries) != 0 {
+	if out := plan(); !strings.Contains(out, "EnvironmentFile="+credential) {
+		t.Fatalf("install plan did not use the fleet credential file:\n%s", out)
+	}
+	// A fresh shared-queue member takes the cutover's file store and checkpoint
+	// root, which the member refuses to start without (MY-40 runbook).
+	store, checkpoints := filepath.Join(nas, "files"), filepath.Join(nas, "cutover-checkpoints")
+	out := plan("--file-store", store, "--checkpoints", checkpoints,
+		"--shared-authority", "host=db.invalid dbname=queue user=member", "--shared-authority-password-file", filepath.Join(nas, "password"))
+	for _, want := range []string{"--file-store " + store, "--checkpoints " + checkpoints, "--shared-authority host=db.invalid"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("member plan lacks %q:\n%s", want, out)
+		}
+	}
+	if entries, err := os.ReadDir(home); err != nil || len(entries) != 1 {
 		t.Fatal("dry run changed the installation root", err)
 	}
 }
