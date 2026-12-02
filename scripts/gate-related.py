@@ -82,6 +82,7 @@ INCIDENT_TESTS = {
         'checkpoint_ownership.go', 'checkpoint_recovery.go', 'checkpoint_transfer.go', 'diagnostics.go',
         'file_checkpoint.go', 'file_release.go', 'file_retention.go', 'history_retention.go',
         'job_pause.go', 'jobfiles_worker.go', 'queue.go', 'worker.go'),  # #2635
+    'checkpoint_stop_dev_test.go': ('queue.go',),  # #2637
 }
 for _consumer, _sources in INCIDENT_TESTS.items():
     for _source in _sources:
