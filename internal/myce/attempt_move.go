@@ -42,6 +42,7 @@ const (
 	causeUpgrade     = "upgrade_drain"
 	causeCancel      = "cancel"
 	causeAssignment  = "assignment_unavailable"
+	causeOldWorker   = "variant_worker_pending" // previous-release worker, translated job (one release)
 	causeDeviceFault = "device_fault"
 	causeWorkerLoss  = "worker_loss"
 	causeRestart     = "worker_restart"
@@ -103,6 +104,7 @@ var moveCauses = map[string]moveCause{
 	causeCancel:                {grace: graceStop},
 	wallTimeLimit:              {grace: graceStop},
 	causeAssignment:            {grace: graceStop},
+	causeOldWorker:             {grace: graceStop, retry: retryFree},
 	causeDeviceFault:           {lost: true, fence: fenceAll, awaitResult: true},
 	causeWorkerLoss:            {lost: true, fence: fenceKeepRunning, awaitResult: true},
 	causeRestart:               {lost: true, released: true},

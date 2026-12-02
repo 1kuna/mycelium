@@ -933,7 +933,8 @@ func (q *Queue) submitContext(ctx context.Context, s Spec, committed func()) (_ 
 	catalog := q.environments
 	environmentRevision := q.environmentRevision
 	replay := s.SubmissionKey != "" && q.s.Submissions[submissionDigest(s.Project, s.SubmissionKey)] != nil
-	if err := q.translateLegacyExtension(&s); err != nil && !replay {
+	legacy, err := q.translateLegacyExtension(&s)
+	if err != nil && !replay {
 		unlockRequest()
 		return nil, err
 	}
@@ -1213,6 +1214,10 @@ func (q *Queue) submitContext(ctx context.Context, s Spec, committed func()) (_ 
 			id = ID()
 		}
 		j := &Job{EntryCoverage: entryCoverage, CommandDiscovery: discovery, PriorityPolicy: q.priorityMatch(s), FileTransport: q.fileCheckpoints || s.localFirst(), SidecarEnvironmentRecipes: sidecarRecipes, EnvironmentRecipes: recipes, ID: id, Spec: s, State: "queued", Queued: q.clock.Now(), WaitingSince: q.clock.Now(), Checkpoint: q.checkpointPath(id)}
+		if legacy != nil {
+			// The previous release's frozen copy, kept for a queue-only rollback.
+			j.LegacyExtensions = []Extension{*legacy}
+		}
 		if target != "" {
 			j.Completion = &CompletionState{WebhookTarget: target}
 		}
@@ -2178,6 +2183,10 @@ func (q *Queue) complete(r Result, filesVerified bool, timings *PublicationTimin
 		}
 	} else if (j.Spec.Priority == "production" || plannedPriorityStop(j)) && stageFailure {
 		j.State, j.Reason = "failed", "command failed: "+r.Error
+	} else if r.ExtensionUnavailable && j.Spec.hasVariants() && j.StartedAt == nil && !variantsSupported(j, q.s.Machines[r.Machine]) {
+		// A previous-release worker refused a translated offer before its
+		// payload started: no retry charge; an upgraded worker runs it.
+		q.requeue(j, "requeued: "+variantWorkerPending, false)
 	} else if r.ExtensionUnavailable && j.Spec.hasVariants() && j.StartedAt == nil {
 		q.retry(j, "variant could not be prepared on "+r.Machine+": "+r.Error)
 	} else if !r.Success && j.StartedAt == nil && j.ExecutionCause != nil && j.ExecutionCause.Operation == "launch" && j.ExecutionCause.Class == cpuIsolationUnavailable {

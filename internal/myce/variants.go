@@ -23,6 +23,13 @@ var workName = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
 // Workers that lower variants, stage their source and run their setup.
 const entryVariantsCapability = "entry_variants_v1"
 
+const variantWorkerPending = "assigned worker cannot run entry variants; waiting for an upgraded worker"
+
+// variantsSupported reports whether worker m can run job j's shape.
+func variantsSupported(j *Job, m *Machine) bool {
+	return !j.Spec.hasVariants() || m != nil && contains(m.Capabilities, entryVariantsCapability)
+}
+
 // ExecutionTarget is an exact variant target, or a job target that may omit
 // arch/platform to declare portable requirements. Platform is the accelerator
 // backend (or cpu), not an OS package set.

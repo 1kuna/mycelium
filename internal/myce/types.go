@@ -179,44 +179,46 @@ type Spec struct {
 	Workload      *Workload         `json:"workload,omitempty" yaml:"workload,omitempty"`
 	SubmissionKey string            `json:"submission_key,omitempty" yaml:"submission_key,omitempty"`
 
-	Files FileManifest `json:"files,omitempty" yaml:"files,omitempty"`
+	// Field order is part of submission fingerprints: keep the retired
+	// selectors where the previous release declared them (extension_legacy.go).
+	Files   FileManifest    `json:"files,omitempty" yaml:"files,omitempty"`
+	Kind    string          `json:"kind,omitempty" yaml:"kind,omitempty"`
+	Program retiredSelector `json:"program,omitempty" yaml:"program,omitempty"`
+
+	Args          []string          `json:"args,omitempty" yaml:"args,omitempty"`
+	SizeHint      SizeHint          `json:"size_hint,omitempty" yaml:"size_hint,omitempty"`
+	MemoryLimitGB *float64          `json:"memory_limit_gb,omitempty" yaml:"memory_limit_gb,omitempty"`
+	Inputs        map[string]string `json:"inputs,omitempty" yaml:"inputs,omitempty"`
+	Outputs       map[string]string `json:"outputs,omitempty" yaml:"outputs,omitempty"`
+	Name          string            `json:"name" yaml:"name"`
+	Project       string            `json:"project" yaml:"project"`
+	Priority      string            `json:"priority" yaml:"priority"`
+	Class         string            `json:"class,omitempty" yaml:"class,omitempty"`
+	Logs          string            `json:"logs,omitempty" yaml:"logs,omitempty"`
+	Deadline      *time.Time        `json:"deadline,omitempty" yaml:"deadline,omitempty"`
+	Run           RunSpec           `json:"run" yaml:"run"`
+	Needs         ResourceNeeds     `json:"needs" yaml:"needs"`
+	Execution     *ExecutionSpec    `json:"execution,omitempty" yaml:"execution,omitempty"`
+	// Retired extension selectors, accepted on the wire for one release so old
+	// callers are translated or get the convert command.
+	Extension       string          `json:"extension,omitempty" yaml:"extension,omitempty"`
+	ExtensionDigest string          `json:"extension_digest,omitempty" yaml:"extension_digest,omitempty"`
+	ExtensionCheck  retiredSelector `json:"extension_check,omitempty" yaml:"extension_check,omitempty"`
 	// Variants are an adapter entry's per-backend recipes (MY-22); Work names
 	// the entry's work for parity approvals and learned needs.
 	Variants []Variant `json:"variants,omitempty" yaml:"-"`
 	Work     string    `json:"work,omitempty" yaml:"-"`
 	// Server-owned, set only when translating a previous-release registration.
-	SourceBundle  *FileRef `json:"source_bundle,omitempty" yaml:"-"`
-	VariantDigest string   `json:"variant_digest,omitempty" yaml:"-"`
-	// Retired extension selectors, accepted on the wire for one release so old
-	// callers are translated or get the convert command (extension_legacy.go).
-	Extension       string          `json:"extension,omitempty" yaml:"extension,omitempty"`
-	ExtensionDigest string          `json:"extension_digest,omitempty" yaml:"extension_digest,omitempty"`
-	Kind            string          `json:"kind,omitempty" yaml:"kind,omitempty"`
-	Program         retiredSelector `json:"program,omitempty" yaml:"program,omitempty"`
-	ExtensionCheck  retiredSelector `json:"extension_check,omitempty" yaml:"extension_check,omitempty"`
-
-	Args             []string          `json:"args,omitempty" yaml:"args,omitempty"`
-	SizeHint         SizeHint          `json:"size_hint,omitempty" yaml:"size_hint,omitempty"`
-	MemoryLimitGB    *float64          `json:"memory_limit_gb,omitempty" yaml:"memory_limit_gb,omitempty"`
-	Inputs           map[string]string `json:"inputs,omitempty" yaml:"inputs,omitempty"`
-	Outputs          map[string]string `json:"outputs,omitempty" yaml:"outputs,omitempty"`
-	Name             string            `json:"name" yaml:"name"`
-	Project          string            `json:"project" yaml:"project"`
-	Priority         string            `json:"priority" yaml:"priority"`
-	Class            string            `json:"class,omitempty" yaml:"class,omitempty"`
-	Logs             string            `json:"logs,omitempty" yaml:"logs,omitempty"`
-	Deadline         *time.Time        `json:"deadline,omitempty" yaml:"deadline,omitempty"`
-	Run              RunSpec           `json:"run" yaml:"run"`
-	Needs            ResourceNeeds     `json:"needs" yaml:"needs"`
-	Execution        *ExecutionSpec    `json:"execution,omitempty" yaml:"execution,omitempty"`
-	Environment      Environment       `json:"environment,omitempty" yaml:"environment,omitempty"`
-	ExcludedMachines []string          `json:"excluded_machines,omitempty" yaml:"excluded_machines,omitempty"`
-	AllowedMachines  []string          `json:"allowed_machines,omitempty" yaml:"allowed_machines,omitempty"`
-	StartBy          *time.Time        `json:"start_by,omitempty" yaml:"start_by,omitempty"`
-	StartWindow      string            `json:"start_window,omitempty" yaml:"start_window,omitempty"`
-	GiveUpAt         *time.Time        `json:"give_up_at,omitempty" yaml:"give_up_at,omitempty"`
-	ExpectedMinutes  float64           `json:"expected_minutes,omitempty" yaml:"expected_minutes,omitempty"`
-	Resumable        bool              `json:"resumable" yaml:"resumable"`
+	SourceBundle     *FileRef    `json:"source_bundle,omitempty" yaml:"-"`
+	VariantDigest    string      `json:"variant_digest,omitempty" yaml:"-"`
+	Environment      Environment `json:"environment,omitempty" yaml:"environment,omitempty"`
+	ExcludedMachines []string    `json:"excluded_machines,omitempty" yaml:"excluded_machines,omitempty"`
+	AllowedMachines  []string    `json:"allowed_machines,omitempty" yaml:"allowed_machines,omitempty"`
+	StartBy          *time.Time  `json:"start_by,omitempty" yaml:"start_by,omitempty"`
+	StartWindow      string      `json:"start_window,omitempty" yaml:"start_window,omitempty"`
+	GiveUpAt         *time.Time  `json:"give_up_at,omitempty" yaml:"give_up_at,omitempty"`
+	ExpectedMinutes  float64     `json:"expected_minutes,omitempty" yaml:"expected_minutes,omitempty"`
+	Resumable        bool        `json:"resumable" yaml:"resumable"`
 
 	ResumeCompatibility *ResumeCompatibility `json:"resume_compatibility,omitempty" yaml:"resume_compatibility,omitempty"`
 	Preemptible         bool                 `json:"preemptible,omitempty" yaml:"preemptible,omitempty"`

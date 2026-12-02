@@ -128,7 +128,7 @@ func (q *Queue) ResolveContext(ctx context.Context, req ResolveRequest) (Resolve
 	}
 	// A previous-release extension reference translates as submit does.
 	authored := s
-	err = view.translateLegacyExtension(&s)
+	_, err = view.translateLegacyExtension(&s)
 	if err != nil {
 		r.Findings = append(r.Findings, ResolveFinding{Field: "extension", Side: "submitter", Problem: err.Error(), Fix: "Convert the extension into an adapter entry with variants (docs/adapter.md#move-extensions-to-entries)."})
 	} else if s.hasVariants() {

@@ -28,7 +28,8 @@ import (
 // Delete this file, Spec.Extension/ExtensionDigest/Kind/Program/
 // ExtensionCheck and Spec.SourceBundle in the next release.
 
-// Extension is a stored registration from the previous release.
+// Extension is a stored registration in the previous release's wire form,
+// kept whole so a queue-only rollback still places and qualifies its jobs.
 type Extension struct {
 	RequirementReasons map[string]string `json:"requirement_reasons,omitempty"`
 	Isolation          string            `json:"isolation,omitempty"`
@@ -40,23 +41,36 @@ type Extension struct {
 	Variants           []legacyVariant   `json:"variants,omitempty"`
 	Name               string            `json:"name"`
 	Version            string            `json:"version"`
+	Purpose            string            `json:"purpose"`
 	Platforms          []string          `json:"platforms"`
 	Kinds              []string          `json:"kinds,omitempty"`
 	ProgramTypes       []string          `json:"program_types,omitempty"`
+	MemoryGB           float64           `json:"memory_gb"`
+	HostMemoryGB       float64           `json:"host_memory_gb,omitempty"`
 	Resumable          bool              `json:"resumable,omitempty"`
+	Setup              []string          `json:"setup,omitempty"`
 	Run                []string          `json:"run"`
+	Check              []string          `json:"check,omitempty"`
+	Baselines          json.RawMessage   `json:"baselines,omitempty"`
+	PlatformBaselines  json.RawMessage   `json:"platform_baselines,omitempty"`
+	Notes              string            `json:"notes,omitempty"`
 	Files              map[string][]byte `json:"files,omitempty"`
 	FilesRef           *FileRef          `json:"files_ref,omitempty"`
 	Digest             string            `json:"digest"`
+
+	ProductionParityRequired bool `json:"production_parity_required,omitempty"`
 }
 
 type legacyVariant struct {
+	Quality      json.RawMessage              `json:"quality,omitempty"`
 	References   map[string]WorkReference     `json:"references,omitempty"`
 	Target       ExecutionTarget              `json:"target"`
 	Environments map[string]EnvironmentRecipe `json:"environments,omitempty"`
 	Needs        ResourceNeeds                `json:"needs"`
 	Execution    ExecutionSpec                `json:"execution"`
 	Setup        []string                     `json:"setup,omitempty"`
+	Check        []string                     `json:"check,omitempty"`
+	Baselines    json.RawMessage              `json:"baselines,omitempty"`
 }
 
 // legacySelector reports a job that still names a registration. A translated
@@ -70,7 +84,9 @@ func legacySelector(s Spec) bool {
 type retiredSelector map[string]any
 
 type legacySelection struct {
-	Digest string `json:"digest"`
+	Name    string `json:"name"`
+	Version string `json:"version"`
+	Digest  string `json:"digest"`
 }
 
 func legacyExtensionWorks(e Extension) []string {
@@ -103,18 +119,18 @@ func extensionRetired(project, name, why string) error {
 
 // translateLegacyExtension rewrites a job that names a registration into the
 // entry job that registration describes. Caller holds q.mu (read).
-func (q *Queue) translateLegacyExtension(s *Spec) error {
+func (q *Queue) translateLegacyExtension(s *Spec) (*Extension, error) {
 	if !legacySelector(*s) {
-		return nil
+		return nil, nil
 	}
 	name, _, _ := strings.Cut(s.Extension, "@")
 	switch {
 	case s.Kind != "" || len(s.Program) > 0:
-		return extensionRetired(s.Project, name, "kind and program selectors no longer pick an implementation")
+		return nil, extensionRetired(s.Project, name, "kind and program selectors no longer pick an implementation")
 	case len(s.ExtensionCheck) > 0:
-		return extensionRetired(s.Project, name, "per-host qualification checks are replaced by production parity (myce parity add)")
+		return nil, extensionRetired(s.Project, name, "per-host qualification checks are replaced by production parity (myce parity add)")
 	case s.Variants != nil || s.Work != "":
-		return extensionRetired(s.Project, name, "a job names an extension or carries variants, not both")
+		return nil, extensionRetired(s.Project, name, "a job names an extension or carries variants, not both")
 	}
 	var match *Extension
 	for key, e := range q.s.Extensions {
@@ -123,15 +139,15 @@ func (q *Queue) translateLegacyExtension(s *Spec) error {
 			continue
 		}
 		if match != nil {
-			return extensionRetired(s.Project, name, "the reference matches several registered versions; name one with name@version")
+			return nil, extensionRetired(s.Project, name, "the reference matches several registered versions; name one with name@version")
 		}
 		e := e
 		match = &e
 	}
 	if match == nil {
-		return extensionRetired(s.Project, name, "no registered version matches "+s.Extension+s.ExtensionDigest)
+		return nil, extensionRetired(s.Project, name, "no registered version matches "+s.Extension+s.ExtensionDigest)
 	}
-	return translateFromRegistration(s, *match)
+	return match, translateFromRegistration(s, *match)
 }
 
 // translateFromRegistration rewrites the spec into the entry job registration
@@ -162,7 +178,8 @@ func translateFromRegistration(s *Spec, e Extension) error {
 	}
 	ref := *e.FilesRef
 	s.SourceBundle, s.VariantDigest = &ref, e.Digest
-	s.Extension, s.ExtensionDigest = e.Name+"@"+e.Version, ""
+	// The selector stays as the previous release stored it, for rollback.
+	s.Extension, s.ExtensionDigest = e.Name+"@"+e.Version, e.Digest
 	s.Isolation, s.Reason = e.Isolation, e.Reason
 	if e.Isolation == "" {
 		if e.SandboxDefault {
@@ -227,7 +244,7 @@ func replaceValues(m map[string]string, r *strings.Replacer) map[string]string {
 // settleTranslatedJobs in the first startup transaction.
 func (q *Queue) translateStoredJobs() {
 	visit := func(j *Job) {
-		if j == nil || !legacySelector(j.Spec) && len(j.LegacyExtensions) == 0 {
+		if j == nil || !legacySelector(j.Spec) {
 			return
 		}
 		var source *Extension
@@ -240,11 +257,10 @@ func (q *Queue) translateStoredJobs() {
 		spec := j.Spec
 		var err error
 		switch {
-		case !legacySelector(spec):
 		case source != nil && spec.Kind == "" && len(spec.Program) == 0 && len(spec.ExtensionCheck) == 0:
 			err = translateFromRegistration(&spec, *source)
 		default:
-			err = q.translateLegacyExtension(&spec)
+			_, err = q.translateLegacyExtension(&spec)
 		}
 		if err == nil {
 			j.Spec = spec
@@ -255,7 +271,9 @@ func (q *Queue) translateStoredJobs() {
 			}
 			q.legacyFailures[j.ID] = err.Error()
 		}
-		j.LegacyExtensions, j.LegacyExtension = nil, nil
+		// The frozen copy stays for one release so a queue-only rollback
+		// (MY-42) still places the job; the release that removes translation
+		// deletes it.
 		if !terminal(j.State) {
 			q.legacyTranslated = append(q.legacyTranslated, j.ID)
 		}
@@ -349,13 +367,13 @@ type LegacyExtensionVariant struct {
 }
 
 type LegacyBaseline struct {
-	Input     string  `yaml:"input"`
-	Output    string  `yaml:"output"`
-	Measure   string  `yaml:"measure"`
-	Absolute  float64 `yaml:"absolute,omitempty"`
-	Relative  float64 `yaml:"relative,omitempty"`
-	Native    string  `yaml:"native"`
-	Variation string  `yaml:"variation"`
+	Input     string  `json:"input" yaml:"input"`
+	Output    string  `json:"output" yaml:"output"`
+	Measure   string  `json:"measure" yaml:"measure"`
+	Absolute  float64 `json:"absolute,omitempty" yaml:"absolute,omitempty"`
+	Relative  float64 `json:"relative,omitempty" yaml:"relative,omitempty"`
+	Native    string  `json:"native" yaml:"native"`
+	Variation string  `json:"variation" yaml:"variation"`
 }
 
 // ExtensionRegistration answers a previous-release registration: accepted,
@@ -463,7 +481,9 @@ func parseLegacyRegistration(files map[string][]byte) (Extension, error) {
 	}
 	sum := sha256.Sum256(data)
 	e := Extension{RequirementReasons: f.RequirementReasons, Isolation: f.Isolation, Reason: f.Reason, SandboxDefault: true, Outputs: f.Outputs, Assets: f.Assets,
-		DefaultClass: f.DefaultClass, Name: f.Name, Version: f.Version, Platforms: f.Platforms, Kinds: f.Kinds, ProgramTypes: f.ProgramTypes, Resumable: f.Resumable, Run: f.Run, Digest: hex.EncodeToString(sum[:])}
+		DefaultClass: f.DefaultClass, Name: f.Name, Version: f.Version, Purpose: f.Purpose, Platforms: f.Platforms, Kinds: f.Kinds, ProgramTypes: f.ProgramTypes,
+		MemoryGB: f.MemoryGB, HostMemoryGB: f.HostMemoryGB, Resumable: f.Resumable, Setup: f.Setup, Run: f.Run, Check: f.Check, Notes: f.Notes,
+		Baselines: rawJSON(f.Baselines), PlatformBaselines: rawJSON(f.PlatformBaselines), ProductionParityRequired: len(f.Variants) > 1, Digest: hex.EncodeToString(sum[:])}
 	if err := ValidateNativeIsolation(e.Isolation, e.Reason); err != nil {
 		return Extension{}, rejectFieldRule("extension_invalid", err)
 	}
@@ -472,7 +492,7 @@ func parseLegacyRegistration(files map[string][]byte) (Extension, error) {
 		if err != nil {
 			return Extension{}, rejectFieldRule("extension_invalid", err)
 		}
-		e.Variants = append(e.Variants, legacyVariant{References: v.References, Target: v.Target, Environments: recipes, Needs: v.Needs, Execution: v.Execution, Setup: v.Setup})
+		e.Variants = append(e.Variants, legacyVariant{Quality: rawJSON(v.Quality), References: v.References, Target: v.Target, Environments: recipes, Needs: v.Needs, Execution: v.Execution, Setup: v.Setup, Check: v.Check, Baselines: rawJSON(v.Baselines)})
 	}
 	// Register only what jobs can run as: the translated entry job must be valid.
 	e.FilesRef = &FileRef{SHA256: e.Digest, SizeBytes: int64(len(data))}
@@ -544,4 +564,13 @@ func legacyVariantRecipes(v LegacyExtensionVariant, files map[string][]byte, dig
 		out[name] = r
 	}
 	return out, nil
+}
+
+// rawJSON keeps an authored map in the previous release's wire form.
+func rawJSON[T any](v T) json.RawMessage {
+	b, err := json.Marshal(v)
+	if err != nil || string(b) == "null" || string(b) == "{}" {
+		return nil
+	}
+	return b
 }

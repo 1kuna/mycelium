@@ -1916,6 +1916,16 @@
         "assets": {
           "$ref": "#/$defs/FileManifest"
         },
+        "baselines": true,
+        "check": {
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
         "default_class": {
           "type": "string"
         },
@@ -1935,6 +1945,9 @@
         "files_ref": {
           "$ref": "#/$defs/FileRef"
         },
+        "host_memory_gb": {
+          "type": "number"
+        },
         "isolation": {
           "type": "string"
         },
@@ -1947,7 +1960,13 @@
             "null"
           ]
         },
+        "memory_gb": {
+          "type": "number"
+        },
         "name": {
+          "type": "string"
+        },
+        "notes": {
           "type": "string"
         },
         "outputs": {
@@ -1959,6 +1978,7 @@
             "null"
           ]
         },
+        "platform_baselines": true,
         "platforms": {
           "items": {
             "type": "string"
@@ -1968,6 +1988,9 @@
             "null"
           ]
         },
+        "production_parity_required": {
+          "type": "boolean"
+        },
         "program_types": {
           "items": {
             "type": "string"
@@ -1976,6 +1999,9 @@
             "array",
             "null"
           ]
+        },
+        "purpose": {
+          "type": "string"
         },
         "reason": {
           "type": "string"
@@ -2004,6 +2030,15 @@
         "sandbox_default": {
           "type": "boolean"
         },
+        "setup": {
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
         "variants": {
           "items": {
             "$ref": "#/$defs/legacyVariant"
@@ -2020,7 +2055,9 @@
       "required": [
         "name",
         "version",
+        "purpose",
         "platforms",
+        "memory_gb",
         "run",
         "digest"
       ],
@@ -6983,15 +7020,33 @@
       "properties": {
         "digest": {
           "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "version": {
+          "type": "string"
         }
       },
       "required": [
+        "name",
+        "version",
         "digest"
       ],
       "type": "object"
     },
     "legacyVariant": {
       "properties": {
+        "baselines": true,
+        "check": {
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
         "environments": {
           "additionalProperties": {
             "$ref": "#/$defs/EnvironmentRecipe"
@@ -7007,6 +7062,7 @@
         "needs": {
           "$ref": "#/$defs/ResourceNeeds"
         },
+        "quality": true,
         "references": {
           "additionalProperties": {
             "$ref": "#/$defs/WorkReference"

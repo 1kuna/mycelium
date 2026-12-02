@@ -136,6 +136,10 @@ func (w Worker) runVariantSetup(ctx context.Context, j *Job, env map[string]stri
 	if _, err := os.Stat(done); err == nil {
 		return nil
 	}
+	if j.Spec.SourceBundle != nil && w.environmentCache != nil && w.environmentCache.ready(legacySetupKey(j.Spec, &w.Machine)) {
+		// The previous release already ran this registration's setup here.
+		return writeFileAtomic(done, nil)
+	}
 	f, err := os.OpenFile(filepath.Join(cache, "setup.lock"), os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
 		return err
@@ -344,4 +348,14 @@ func workerNow(c Clock) time.Time {
 		return RealClock{}.Now()
 	}
 	return c.Now()
+}
+
+// legacySetupKey is the previous release's setup receipt for a registration
+// on this machine: its prepared key in the environment cache (one release).
+func legacySetupKey(s Spec, m *Machine) string {
+	return identityHash(struct {
+		Digest      string
+		Target      ExecutionTarget
+		Fingerprint string
+	}{s.VariantDigest, machineTarget(m), m.ExtensionFingerprint})
 }

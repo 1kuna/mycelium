@@ -1,12 +1,17 @@
 package myce
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
 	"maps"
+	"os"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 // localTarget is the exact target of a machine on this host's OS/arch.
@@ -86,6 +91,9 @@ func TestLegacyExtensionJobBecomesEntryJob(t *testing.T) {
 	}
 	if s.Isolation != "unsandboxed" || s.Reason == "" || s.Outputs["output"] != "results" || s.Class != "experiment" {
 		t.Fatalf("registration policy not carried over: %+v", s)
+	}
+	if frozen := q.s.Jobs[j.ID].LegacyExtensions; len(frozen) != 1 || frozen[0].Digest != e.Digest || s.ExtensionDigest != e.Digest {
+		t.Fatal("submit-time translation dropped the rollback payload", frozen)
 	}
 	// Learned memory keeps the registration's digest and reference.
 	m := cpuMachine("worker", "host", "cpu", 4, 16)
@@ -204,8 +212,13 @@ func TestStoredLegacyJobsTranslateAtLoad(t *testing.T) {
 	q = reopenQueue(t, q, clock)
 	for _, id := range []string{"live", "retained"} {
 		s := q.s.Jobs[id].Spec
-		if s.Work != "render" || s.VariantDigest != e.Digest || len(s.Variants) != 1 || q.s.Jobs[id].LegacyExtensions != nil {
+		if s.Work != "render" || s.VariantDigest != e.Digest || len(s.Variants) != 1 {
 			t.Fatalf("%s not translated: %+v", id, s)
+		}
+		// Review round 1, finding 3: the previous release's frozen copy and
+		// selector stay for one release, so a queue-only rollback still places it.
+		if j := q.s.Jobs[id]; len(j.LegacyExtensions) != 1 || j.LegacyExtensions[0].Digest != e.Digest || s.Extension != "render@2" || s.ExtensionDigest != e.Digest {
+			t.Fatalf("%s lost its rollback payload: %+v", id, j.LegacyExtensions)
 		}
 	}
 	if j := q.s.Jobs["kind"]; j.State != "failed" || !strings.Contains(j.Reason, "myce adapter convert") {
@@ -286,5 +299,117 @@ func TestUntranslatableRegistrationGetsTheConvertCommand(t *testing.T) {
 	}
 	if len(q.s.Extensions) != 0 {
 		t.Fatal("refused registration stored")
+	}
+}
+
+func variantWorker(id string, upgraded bool) Machine {
+	m := cpuMachine(id, id+"-host", "cpu", 4, 16)
+	m.CapabilityProfile.OS, m.CapabilityProfile.Arch = runtime.GOOS, runtime.GOARCH
+	m.Environments = []string{strings.Repeat("e", 64)} // cpuVariant's prepared environment
+	if !upgraded {
+		m.Capabilities = slices.DeleteFunc(slices.Clone(m.Capabilities), func(c string) bool { return c == entryVariantsCapability })
+	}
+	return m
+}
+
+// Review round 1, finding 1: during a queue-first upgrade, an unstarted offer
+// that a previous-release worker cannot run is released without spending an
+// infrastructure retry, never replayed to it, and waits for an upgraded worker.
+func TestOldWorkerOfferReleasesWithoutRetryCharge(t *testing.T) {
+	for _, path := range []string{"replay", "refusal"} {
+		t.Run(path, func(t *testing.T) {
+			q, _ := fixture(t)
+			legacyRegistration(t, q, "render", "2", cpuVariant(t, q))
+			id := submit(t, q, Spec{Name: "page", Project: "consumer", Class: "production", Priority: "production", Extension: "render@2"}).ID
+			upgraded := variantWorker("worker", true)
+			offered := assignedJob(machineCheck(t, q, upgraded))
+			if offered == nil || offered.ID != id {
+				t.Fatal("no offer")
+			}
+			// The same worker comes back on the previous release (an upgrade
+			// rollback of the worker, or an offer stored before the upgrade).
+			old := variantWorker("worker", false)
+			old.Session = upgraded.Session
+			if err := q.update(func() error {
+				q.touchMachine(old.ID).Capabilities = slices.Clone(old.Capabilities)
+				q.s.Jobs[id].InfrastructureRetries = 2 // a retry charge would now fail it
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if path == "replay" {
+				reply := machineCheck(t, q, old)
+				for _, a := range reply.Attempts {
+					if a.ID == id && (a.Job != nil || !a.Stop) {
+						t.Fatalf("translated offer replayed to a previous-release worker: %+v", a)
+					}
+				}
+				finishInterrupted(t, q, offered)
+			} else {
+				r := result(offered, false)
+				r.Interrupted, r.ExtensionUnavailable = true, true
+				if err := q.Complete(r); err != nil {
+					t.Fatal(err)
+				}
+			}
+			j := q.s.Jobs[id]
+			if j.State != "queued" || j.InfrastructureRetries != 2 {
+				t.Fatalf("old-worker refusal charged a retry: %s retries=%d reason=%q", j.State, j.InfrastructureRetries, j.Reason)
+			}
+			if h := workerCapabilityHold(j.Spec, &old); h == nil || h.Detail != entryVariantsCapability {
+				t.Fatal("requeued job not held for an upgraded worker", h)
+			}
+			if again := assignedJob(machineCheck(t, q, upgraded)); again == nil || again.ID != id {
+				t.Fatal("upgraded worker did not get the requeued job")
+			}
+		})
+	}
+}
+
+// Review round 1, finding 2: an identical keyed submission from a previous
+// release fingerprints to the same bytes, so a lost-ack replay returns the
+// committed job. The hashes were computed by the previous release.
+func TestLegacySubmissionFingerprintIsStable(t *testing.T) {
+	d := time.Date(2026, 12, 2, 8, 0, 0, 0, time.UTC)
+	for want, s := range map[string]Spec{
+		"7d378faf79772a0122983c10b9c83df0fb97c589299c13b1672da7c8a9db304b": {Name: "queued", Project: "review", Priority: "production", Extension: "review-render@1", SubmissionKey: "queued", Workload: &Workload{InputShape: "page", Units: 1}},
+		"5864b4c2ca398b383cd737688c1bf5e35089f7edcf0d0b52e1c9e98514911f09": {Name: "piece", Project: "consumer", Class: "production", Extension: "render@2", ExtensionDigest: "abc", Args: []string{"--x"}, Inputs: map[string]string{"a": "b"}, Files: FileManifest{"in": {SHA256: "aa", SizeBytes: 1}}, StartBy: &d, FanOut: &FanOut{Pieces: []FanOutPiece{{Key: "k", Args: []string{"1"}}}, MaxConcurrency: 2}},
+	} {
+		if got, err := submissionFingerprint(s); err != nil || got != want {
+			t.Errorf("fingerprint changed for %s: %s (%v)", s.Name, got, err)
+		}
+	}
+	q, _ := fixture(t)
+	legacyRegistration(t, q, "render", "2", cpuVariant(t, q))
+	s := Spec{Name: "page", Project: "consumer", Extension: "render@2", SubmissionKey: "page"}
+	first := submit(t, q, s)
+	again := submit(t, q, s)
+	if again.ID != first.ID || !again.SubmissionReused {
+		t.Fatal("identical keyed submission did not replay", again.ID, first.ID)
+	}
+}
+
+// Review round 1, finding 4: a translated registration's setup that the
+// previous release already completed on this machine does not run again.
+func TestPreviousSetupReceiptSkipsSetup(t *testing.T) {
+	setWorkerSession(t)
+	source, cache, environments := t.TempDir(), t.TempDir(), t.TempDir()
+	w := Worker{Machine: Machine{GPU: "cpu", ExtensionFingerprint: "fixture", CapabilityProfile: &CapabilityProfile{OS: runtime.GOOS, Arch: runtime.GOARCH}}, environmentCache: &EnvironmentCache{Root: environments}}
+	j := Job{Spec: Spec{Work: "render", Extension: "render@2", VariantDigest: strings.Repeat("d", 64), SourceBundle: &FileRef{SHA256: strings.Repeat("d", 64), SizeBytes: 1},
+		Variants: []Variant{{Target: localTarget("cpu"), Execution: ExecutionSpec{Main: ExecutionMember{Command: []string{"true"}}}, Setup: []string{"sh", "-c", `echo run >> "$1"`, "setup", "{cache}/runs"}}}}}
+	key := legacySetupKey(j.Spec, &w.Machine)
+	if err := os.MkdirAll(filepath.Join(environments, key), 0700); err != nil {
+		t.Fatal(err)
+	}
+	ready, _ := json.Marshal(EnvironmentReport{Key: key, State: "ready"})
+	if err := os.WriteFile(filepath.Join(environments, key, "ready.json"), ready, 0600); err != nil {
+		t.Fatal(err)
+	}
+	env := map[string]string{"MYCE_SOURCE_DIR": source, "MYCE_CACHE_DIR": cache}
+	if err := w.runVariantSetup(context.Background(), &j, env); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(cache, "runs")); !os.IsNotExist(err) {
+		t.Fatal("completed setup ran again after upgrade", err)
 	}
 }
