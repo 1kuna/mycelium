@@ -1730,7 +1730,15 @@ func (q *Queue) CompleteContext(ctx context.Context, r Result) error {
 }
 
 func successfulLeaveResult(j *Job, r Result) bool {
-	return j.State == "stopping" && attemptMove(j) == moveLeave && r.Success && !r.Interrupted
+	return j.State == "stopping" && attemptMove(j) == moveLeave && r.Success && !r.Interrupted && !localFilesSignalBeforeExit(j, r)
+}
+
+// A local-files payload can save after TERM and exit zero. The worker's
+// signal and exit observations share a clock and identify that stopped attempt.
+func localFilesSignalBeforeExit(j *Job, r Result) bool {
+	t := r.StopTimeline
+	return j.Spec.localFiles() && t != nil && t.SignalSentAt != nil && t.ExitedAt != nil &&
+		!t.SignalSentAt.IsZero() && t.SignalSentAt.Before(*t.ExitedAt)
 }
 
 func completionStateAllowsVerification(j *Job, r Result, quotaFailure bool) bool {
@@ -2039,6 +2047,9 @@ func (q *Queue) complete(r Result, filesVerified bool, checkFailure NativeCheckF
 	j, err := q.current(r)
 	if err != nil {
 		return err
+	}
+	if j.State == "stopping" && attemptMove(j) == moveLeave && r.Success && localFilesSignalBeforeExit(j, r) {
+		r.Success, r.Interrupted = false, true
 	}
 	r = classifyAttemptResourceFailure(j, r)
 	wallFailure := r.ExecutionCause != nil && r.ExecutionCause.Class == wallTimeLimit
