@@ -200,11 +200,15 @@ func startedProduction(t *testing.T, q *Queue, m Machine, s Spec) *Job {
 }
 
 func TestMovePathLeaveAcceptsIndependentSuccess(t *testing.T) {
-	for _, mode := range []string{"plain", "stored", "leave-during-verification", "release-before-publication"} {
+	for _, mode := range []string{"plain", "stored", "leave-during-verification", "release-before-publication", "local-files-exit-before-signal"} {
 		t.Run(mode, func(t *testing.T) {
-			q, _ := fixture(t)
+			q, clock := fixture(t)
 			m := machine("one", "fake")
 			s := spec("production")
+			if mode == "local-files-exit-before-signal" {
+				m.Capabilities = append(m.Capabilities, localFilesProtocol, saveAndExitCapability)
+				s.Advanced = &Advanced{Resumable: true, CheckpointPolicy: "local_files"}
+			}
 			var refs FileManifest
 			if mode != "plain" {
 				if err := q.ConfigureFileStore(t.TempDir(), 1<<20, true); err != nil {
@@ -223,6 +227,10 @@ func TestMovePathLeaveAcceptsIndependentSuccess(t *testing.T) {
 			}
 			r := result(run, true)
 			r.OutputRefs = refs
+			if mode == "local-files-exit-before-signal" {
+				exited, signalled := clock.Now(), clock.Now().Add(time.Second)
+				r.StopTimeline = &AttemptStopTimeline{ExitedAt: &exited, SignalSentAt: &signalled}
+			}
 			leave := func(ctx context.Context) {
 				t.Helper()
 				if err := q.Leave(m.ID, true, ctx); err != nil {
