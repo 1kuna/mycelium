@@ -144,7 +144,7 @@ func (v view) fits(r *room, need demand) bool {
 func (p *pass) tstar(r *room, need demand, since time.Time) time.Time {
 	ends := []time.Time{p.now}
 	for _, h := range r.holders {
-		if !h.end.IsZero() && h.start.Before(since) {
+		if !h.end.IsZero() && (since.IsZero() || h.start.Before(since)) {
 			ends = append(ends, h.end)
 		}
 	}
