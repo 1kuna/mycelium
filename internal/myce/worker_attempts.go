@@ -441,7 +441,7 @@ func (a *attemptSupervisor) run(ctx context.Context) {
 					finish(err)
 					return
 				}
-				p.deliver(now, workerStop{grace: time.Duration(max(0, d.GraceSeconds) * float64(time.Second)), kill: d.Kill, userCancel: d.UserCancel, save: d.SaveAndExit, reason: d.MoveReason})
+				p.deliver(now, workerStop{grace: time.Duration(max(0, d.GraceSeconds) * float64(time.Second)), kill: d.Kill, userCancel: d.UserCancel, save: d.SaveAndExit, saveDeadline: d.SaveDeadline, reason: d.MoveReason})
 			}
 		}
 		activeJob := a.job
@@ -477,6 +477,9 @@ func (a *attemptSupervisor) run(ctx context.Context) {
 			s.state.Result = &r
 		}
 		report := AttemptReport{Execution: Execution{ID: a.job.ID, Attempt: a.job.Attempt}, Session: a.job.Session, Started: p != nil && p.started()}
+		if p != nil {
+			report.SaveDeadline = p.queueSaveDeadline() // Fixes the queue's deadline to the one held here (#2653).
+		}
 
 		if report.Started {
 			report.OwnerFrozen = p.frozenForOwner()
@@ -572,13 +575,19 @@ func (a *attemptSupervisor) run(ctx context.Context) {
 			wait()
 			continue
 		}
-		if connected && !d.Hold && !now.Before(publicationRetryAt) {
+		// An abandoned final save releases at once, whatever publication
+		// backoff is pending (#2653).
+		abandon := d.Stop && d.Kill && d.AbandonFinalSave
+		if connected && !d.Hold && (!now.Before(publicationRetryAt) || abandon) {
 			publicationStarted = w.Clock.Now()
 			var err error
 			resultReady := p == nil && s.state.Result != nil
 			move := resultReady && (d.MoveReason != "" || s.state.Result.ownerStopReason() != "")
 			finalFileGeneration := activeJob.Spec.localFiles() && !d.UserCancel
-			stopWithoutPublication := d.Stop && d.Kill && !move && !finalFileGeneration
+			// A killed move's final generation that outlived its publication
+			// window is abandoned (#2653): confirm the exact release, and the
+			// queue resumes from the last accepted save.
+			stopWithoutPublication := d.Stop && d.Kill && (!move && !finalFileGeneration || d.AbandonFinalSave)
 			var resultAcknowledged, discarded bool
 			if stopWithoutPublication {
 				if canRelease {

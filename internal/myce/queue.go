@@ -1880,7 +1880,9 @@ func (q *Queue) complete(r Result, filesVerified bool, checkFailure NativeCheckF
 					r = classifyAttemptResourceFailure(j, r)
 					learned := q.recordPoolEvidence(j, r)
 					// A success receipt during leave still owes its verified outputs.
-					awaitFinal := stopCause(j).awaitFinal || j.storedFileResults() && successfulLeaveResult(j, r)
+					// An abandoned save is fenced: its release requeues at once (#2653).
+					awaitFinal := !saveAbandoned(j, r.Attempt, r.Machine, r.Session) &&
+						(stopCause(j).awaitFinal || j.storedFileResults() && successfulLeaveResult(j, r))
 					if r.OutOfMemory && pooledMemory(j) && memoryPools(j).LimitGB > 0 {
 						j.State, j.Reason = "failed", "command exceeded explicit memory limit"
 						now := q.clock.Now()
@@ -2828,6 +2830,9 @@ func (q *Queue) reconcileAttemptReport(m *Machine, report *AttemptReport, progre
 		q.markStarted(j)
 	}
 	j.Progress = report.Progress
+	if report.SaveDeadline != nil {
+		q.fixSaveDeadline(j, *report.SaveDeadline) // The worker holds this save deadline (#2653).
+	}
 	noteCheckpointTarget(j, allocationMachine(m, j.AllocatedDevices), j.Attempt, report.Progress)
 	oldApp := j.ApplicationProgress
 	q.retainApplicationProgress(j, report, m)

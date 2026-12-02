@@ -136,6 +136,7 @@ type custodianControl struct {
 	StopAt       *time.Time          `json:"stop_at,omitempty"`
 	Kill         bool                `json:"kill,omitempty"`
 	SaveAndExit  bool                `json:"save_and_exit,omitempty"`
+	SaveDeadline *time.Time          `json:"save_deadline,omitempty"` // the queue's fixed save deadline (#2653)
 	UserCancel   bool                `json:"user_cancel,omitempty"`
 	PriorityStop *PriorityPreemption `json:"priority_stop,omitempty"`
 }
@@ -149,11 +150,28 @@ func attemptControl(dir, id string, key attemptKey) (custodianControl, bool) {
 	return expected, false
 }
 
-func (c *custodianControl) requestStop(deadline time.Time, kill, userCancel, saveAndExit bool, priority *PriorityPreemption, reason MoveReason) {
-	// An explicit bounded or forced stop supersedes a cooperative stop.
-	if c.StopAt == nil || c.SaveAndExit && !saveAndExit || c.SaveAndExit == saveAndExit && deadline.Before(*c.StopAt) {
-		c.SaveAndExit = saveAndExit
-		c.StopAt = &deadline
+func (c *custodianControl) requestStop(deadline time.Time, kill, userCancel, saveAndExit bool, saveDeadline *time.Time, priority *PriorityPreemption, reason MoveReason) {
+	replace := func(at time.Time, queue *time.Time) {
+		c.SaveAndExit, c.SaveDeadline, c.StopAt = saveAndExit, nil, &at
+		if saveAndExit && queue != nil {
+			fixed := *queue
+			c.SaveDeadline = &fixed
+		}
+	}
+	switch {
+	case c.StopAt == nil, c.SaveAndExit && !saveAndExit:
+		// An explicit bounded or forced stop supersedes a cooperative stop.
+		if saveAndExit && saveDeadline != nil {
+			deadline = *saveDeadline
+		}
+		replace(deadline, saveDeadline)
+	case saveAndExit && saveDeadline != nil && c.SaveDeadline == nil:
+		// The queue's save deadline replaces a local timer (#2653).
+		replace(*saveDeadline, saveDeadline)
+	case saveAndExit && c.SaveDeadline != nil:
+		// Nothing local shortens or extends the queue's fixed deadline.
+	case c.SaveAndExit == saveAndExit && deadline.Before(*c.StopAt):
+		replace(deadline, nil)
 	}
 	c.Kill, c.UserCancel = c.Kill || kill, c.UserCancel || userCancel
 	c.PriorityStop, c.MoveReason = priority, reason
@@ -308,7 +326,7 @@ func persistUnadoptedCustodianStop(s *workerStore, j Job, d AttemptDirective, no
 	control, _ := attemptControl(dir, id, jobKey(j))
 	deadline := now.Add(time.Duration(max(0, d.GraceSeconds) * float64(time.Second)))
 	saveAndExit := d.SaveAndExit && !d.UserCancel
-	control.requestStop(deadline, d.Kill && !saveAndExit, d.UserCancel, saveAndExit, d.PriorityStop, d.MoveReason)
+	control.requestStop(deadline, d.Kill && !saveAndExit, d.UserCancel, saveAndExit, d.SaveDeadline, d.PriorityStop, d.MoveReason)
 	return saveWorkerJSON(dir, custodianName(id, "control"), control)
 }
 
@@ -564,7 +582,7 @@ func (g *attemptCustodian) stopLocked(p *process, now time.Time, grace time.Dura
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	previous := g.control
-	g.control.requestStop(now.Add(max(0, grace)), kill, p.userCancel, p.moveSave, p.priorityStop, p.moveReason)
+	g.control.requestStop(now.Add(max(0, grace)), kill, p.userCancel, p.moveSave, p.saveDeadline, p.priorityStop, p.moveReason)
 	// Failed persistence retains stop intent for the next control-loop retry.
 	if g.controlSaved && reflect.DeepEqual(previous, g.control) {
 		return
@@ -826,7 +844,7 @@ func (w Worker) runCustodian(stop context.Context, probeDescendants func() (func
 			if p != nil {
 				now := w.Clock.Now()
 				if c.StopAt != nil && p.recordPriorityStop(nil, c.PriorityStop) == nil {
-					p.deliver(now, workerStop{grace: max(0, c.StopAt.Sub(now)), kill: c.Kill, userCancel: c.UserCancel, save: c.SaveAndExit, reason: c.MoveReason})
+					p.deliver(now, workerStop{grace: max(0, c.StopAt.Sub(now)), kill: c.Kill, userCancel: c.UserCancel, save: c.SaveAndExit, saveDeadline: c.SaveDeadline, reason: c.MoveReason})
 				}
 				if stop.Err() != nil {
 					p.deliver(now, workerStop{grace: StopGrace, service: true})

@@ -1349,6 +1349,17 @@
           "format": "date-time",
           "type": "string"
         },
+        "save_abandon_at": {
+          "format": "date-time",
+          "type": "string"
+        },
+        "save_abandoned": {
+          "type": "boolean"
+        },
+        "save_deadline": {
+          "format": "date-time",
+          "type": "string"
+        },
         "session": {
           "type": "string"
         },

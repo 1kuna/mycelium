@@ -435,21 +435,27 @@ type Copy struct {
 	StoppedAt  *time.Time       `json:"stopped_at,omitempty"`
 	ReleasedAt *time.Time       `json:"released_at,omitempty"`
 	// StoppedAt can also be set on release. These fields capture stop intent and save timing.
-	MoveReason            MoveReason          `json:"move_reason,omitempty"`
-	CheckpointSaveSeconds float64             `json:"checkpoint_save_seconds,omitempty"`
-	StopRequestedAt       *time.Time          `json:"stop_requested_at,omitempty"`
-	StopBackoffUntil      *time.Time          `json:"stop_backoff_until,omitempty"`
-	ProcessID             string              `json:"process_id,omitempty"`
-	AllocatedDevices      []string            `json:"allocated_devices,omitempty"`
-	PriorityStop          *PriorityPreemption `json:"priority_stop,omitempty"`
-	StopCause             string              `json:"stop_cause,omitempty"`
-	Extension             *ExtensionSelection `json:"extension,omitempty"`
-	LossCharged           bool                `json:"loss_charged,omitempty"`
-	Recoverable           bool                `json:"recoverable"`
-	Machine               string              `json:"machine"`
-	Session               string              `json:"session"`
-	Attempt               int                 `json:"attempt"`
-	Progress              int64               `json:"progress"`
+	MoveReason            MoveReason `json:"move_reason,omitempty"`
+	CheckpointSaveSeconds float64    `json:"checkpoint_save_seconds,omitempty"`
+	// The save-and-exit deadline, fixed once when the worker has the save, the
+	// moment its final publication is abandoned, and the abandonment fence
+	// (#2653). All are queue-clock values.
+	SaveDeadline     *time.Time          `json:"save_deadline,omitempty"`
+	SaveAbandonAt    *time.Time          `json:"save_abandon_at,omitempty"`
+	SaveAbandoned    bool                `json:"save_abandoned,omitempty"`
+	StopRequestedAt  *time.Time          `json:"stop_requested_at,omitempty"`
+	StopBackoffUntil *time.Time          `json:"stop_backoff_until,omitempty"`
+	ProcessID        string              `json:"process_id,omitempty"`
+	AllocatedDevices []string            `json:"allocated_devices,omitempty"`
+	PriorityStop     *PriorityPreemption `json:"priority_stop,omitempty"`
+	StopCause        string              `json:"stop_cause,omitempty"`
+	Extension        *ExtensionSelection `json:"extension,omitempty"`
+	LossCharged      bool                `json:"loss_charged,omitempty"`
+	Recoverable      bool                `json:"recoverable"`
+	Machine          string              `json:"machine"`
+	Session          string              `json:"session"`
+	Attempt          int                 `json:"attempt"`
+	Progress         int64               `json:"progress"`
 
 	// Exact cleanup evidence, retained even after another attempt is assigned.
 	ReleaseConfirmed bool   `json:"release_confirmed,omitempty"`
@@ -923,11 +929,13 @@ type Reply struct {
 type AttemptReport struct {
 	OwnerFrozen               bool `json:"owner_frozen,omitempty"`
 	memoryShadow              *shadowAttemptReading
-	LocalCheckpointGeneration int64             `json:"local_checkpoint_generation,omitempty"`
-	Resources                 *AttemptResources `json:"resources,omitempty"`
-	Liveness                  *LivenessReport   `json:"liveness,omitempty"`
-	OutputDeliveryProgress    uint64            `json:"output_delivery_progress,omitempty"`
-	ApplicationProgress       *ProgressReport   `json:"application_progress,omitempty"`
+	LocalCheckpointGeneration int64 `json:"local_checkpoint_generation,omitempty"`
+	// SaveDeadline echoes the queue save deadline this worker holds (#2653).
+	SaveDeadline           *time.Time        `json:"save_deadline,omitempty"`
+	Resources              *AttemptResources `json:"resources,omitempty"`
+	Liveness               *LivenessReport   `json:"liveness,omitempty"`
+	OutputDeliveryProgress uint64            `json:"output_delivery_progress,omitempty"`
+	ApplicationProgress    *ProgressReport   `json:"application_progress,omitempty"`
 
 	CurrentHostMemory *CurrentHostMemory `json:"current_host_memory,omitempty"`
 	Execution
@@ -942,16 +950,22 @@ type AttemptReport struct {
 // Job retains the ordinary job-v1 assignment shape and must match that key.
 type AttemptDirective struct {
 	Execution
-	Session      string              `json:"session"`
-	Job          *Job                `json:"job,omitempty"`
-	Hold         bool                `json:"hold,omitempty"`
-	Stop         bool                `json:"stop,omitempty"`
-	Kill         bool                `json:"kill,omitempty"`
-	UserCancel   bool                `json:"user_cancel,omitempty"`
-	GraceSeconds float64             `json:"grace_seconds,omitempty"`
-	SaveAndExit  bool                `json:"save_and_exit,omitempty"`
-	MoveReason   MoveReason          `json:"move_reason,omitempty"`
-	PriorityStop *PriorityPreemption `json:"priority_stop,omitempty"`
+	Session      string  `json:"session"`
+	Job          *Job    `json:"job,omitempty"`
+	Hold         bool    `json:"hold,omitempty"`
+	Stop         bool    `json:"stop,omitempty"`
+	Kill         bool    `json:"kill,omitempty"`
+	UserCancel   bool    `json:"user_cancel,omitempty"`
+	GraceSeconds float64 `json:"grace_seconds,omitempty"`
+	SaveAndExit  bool    `json:"save_and_exit,omitempty"`
+	// SaveDeadline is the queue's absolute save deadline, which a worker
+	// enforces instead of its own measurement (#2653).
+	SaveDeadline *time.Time `json:"save_deadline,omitempty"`
+	// AbandonFinalSave lets a killed attempt confirm release without
+	// publishing its unaccepted final generation (#2653).
+	AbandonFinalSave bool                `json:"abandon_final_save,omitempty"`
+	MoveReason       MoveReason          `json:"move_reason,omitempty"`
+	PriorityStop     *PriorityPreemption `json:"priority_stop,omitempty"`
 }
 type Result struct {
 	ResolvedModelSnapshots     map[string]string           `json:"resolved_model_snapshots,omitempty"`
