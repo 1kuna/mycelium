@@ -993,7 +993,7 @@ func (q *Queue) planPoolCustody(j *Job, m *Machine, plan *placementPlan) bool {
 		r := obligation.Result
 		peer := q.s.Jobs[r.ID]
 		if peer == nil || peer.Attempt != r.Attempt || peer.Session != r.Session || peer.Machine != r.Machine ||
-			!batchReservesCapacity(peer) || !q.batchPreemptible(peer, j.Spec) && plan.yields[peer.ID] == nil {
+			!batchReservesCapacity(peer) || !q.batchPreemptible(peer, j.Spec) && !plan.movable(peer) {
 			return false
 		}
 		plan.addJob(peer)
