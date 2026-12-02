@@ -104,7 +104,7 @@ func TestLocalFilesRestoreSurvivesQueueRestart(t *testing.T) {
 	store.state.Session = next.Session
 	ctx, cancel := context.WithTimeout(t.Context(), testWaitTimeout)
 	defer cancel()
-	p, err := w.startContext(ctx, store, *next)
+	p, err := startAfterFixtureInputsContext(t, ctx, w, store, *next)
 	if err != nil {
 		r := custodianStartFailure(store, *next, err, cancel)
 		t.Fatalf("restore did not start the assigned attempt: %v; custodian result: %+v", err, r)
