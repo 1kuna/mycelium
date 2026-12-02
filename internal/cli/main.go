@@ -285,6 +285,7 @@ func runtimeCommand(args []string, probe myce.MachineProbe, joiningDiscovery myc
 		})
 	}
 	myce.BindServiceFlags(f, &settings)
+	myce.BindRetiredServiceFlags(f)
 	f = runtimeFlags(f)
 	if err := f.Parse(args[1:]); err != nil {
 		return err

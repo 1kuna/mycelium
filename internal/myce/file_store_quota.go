@@ -23,7 +23,6 @@ type ProjectFileStoreUsage struct {
 	// inputs at submission, results at completion. Release does not refund them.
 	AddedBytes24h uint64 `json:"added_bytes_24h"`
 	// Declared async result sizes of queued/running jobs not yet reported.
-	ReservedOutputBytes  uint64 `json:"reserved_output_bytes,omitempty"`
 	MaxRetainedFileBytes uint64 `json:"max_retained_file_bytes,omitempty"`
 	MaxAddedFileBytes24h uint64 `json:"max_added_file_bytes_24h,omitempty"`
 	ReservedFileBytes    uint64 `json:"reserved_file_bytes,omitempty"`
@@ -35,7 +34,6 @@ type projectFileLedger struct {
 	retained map[string]uint64
 	first    map[string]time.Time
 	size     map[string]uint64
-	reserved uint64
 }
 
 type projectFileFact struct {
@@ -48,7 +46,6 @@ type projectFileFact struct {
 // the ledgers after unlocking, so the queue lock pays one reference walk (#80).
 type projectFileFacts struct {
 	retained, added []projectFileFact
-	reserved        map[string]uint64
 	limits          map[string]ProjectPolicy
 }
 
@@ -70,9 +67,6 @@ func projectFileCharge(owner FileKeepingReference) bool {
 // q.mu held. Inputs count at submission, results at completion.
 func (q *Queue) noteProjectFileAdditions(f *projectFileFacts, jobs map[string]*Job) {
 	now := q.clock.Now()
-	if f.reserved == nil {
-		f.reserved = map[string]uint64{}
-	}
 	f.added = slices.Grow(f.added, 4*len(jobs))
 	note := func(project string, at time.Time, files FileManifest) {
 		for _, ref := range files {
@@ -106,9 +100,6 @@ func (q *Queue) noteProjectFileAdditions(f *projectFileFacts, jobs map[string]*J
 			for _, r := range j.FanOut.Results {
 				note(project, finished, r.OutputRefs)
 			}
-		}
-		if !terminal(j.State) && !cancelled(j) && !j.OutputAdmissionPending && j.Spec.OutputDelivery == asyncNAS && j.PendingOutputRefs == nil && j.Spec.Disk != nil {
-			f.reserved[project] = addDiskBytes(f.reserved[project], j.Spec.Disk.OutputBytes)
 		}
 	}
 }
@@ -156,9 +147,6 @@ func (f projectFileFacts) ledgers() map[string]*projectFileLedger {
 			l.first[a.hash] = a.at
 		}
 		l.size[a.hash] = a.size
-	}
-	for name, bytes := range f.reserved {
-		ledger(name).reserved = bytes
 	}
 	return ledgers
 }
@@ -251,7 +239,7 @@ func (q *Queue) projectFileQuotaRefusal(project string, incoming FileManifest, d
 		l = &projectFileLedger{}
 	}
 	retained, added := l.usage(q.clock.Now().Add(-fileStoreQuotaWindow), incoming)
-	pending := addDiskBytes(l.reserved, declared)
+	pending := declared
 	if reason := fileStoreQuotaReason(project, p, addDiskBytes(retained, pending), addDiskBytes(added, pending)); reason != "" {
 		return &HTTPError{Status: http.StatusInsufficientStorage, Code: "project_file_store_quota", Message: reason}
 	}
@@ -271,13 +259,13 @@ func (f projectFileFacts) usage(now time.Time) []ProjectFileStoreUsage {
 	var out []ProjectFileStoreUsage
 	for _, name := range slices.Sorted(maps.Keys(ledgers)) {
 		l, p := ledgers[name], f.limits[name]
-		u := ProjectFileStoreUsage{Project: name, ReservedOutputBytes: l.reserved, MaxRetainedFileBytes: p.MaxRetainedFileBytes, MaxAddedFileBytes24h: p.MaxAddedFileBytes24h}
+		u := ProjectFileStoreUsage{Project: name, MaxRetainedFileBytes: p.MaxRetainedFileBytes, MaxAddedFileBytes24h: p.MaxAddedFileBytes24h}
 		u.ReservedFileBytes = p.ReservedFileBytes
 		u.RetainedBytes, u.AddedBytes24h = l.usage(since, nil)
-		if u.RetainedBytes == 0 && u.AddedBytes24h == 0 && l.reserved == 0 && p.MaxRetainedFileBytes == 0 && p.MaxAddedFileBytes24h == 0 && p.ReservedFileBytes == 0 {
+		if u.RetainedBytes == 0 && u.AddedBytes24h == 0 && p.MaxRetainedFileBytes == 0 && p.MaxAddedFileBytes24h == 0 && p.ReservedFileBytes == 0 {
 			continue
 		}
-		u.Refusal = fileStoreQuotaReason(name, p, addDiskBytes(u.RetainedBytes, l.reserved), addDiskBytes(u.AddedBytes24h, l.reserved))
+		u.Refusal = fileStoreQuotaReason(name, p, u.RetainedBytes, u.AddedBytes24h)
 		out = append(out, u)
 	}
 	return out

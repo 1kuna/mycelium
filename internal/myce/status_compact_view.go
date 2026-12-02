@@ -81,8 +81,7 @@ type CompactJob struct {
 	Stall           *AttemptStall    `json:"stall,omitempty"`
 	PlacementNotice *PlacementNotice `json:"placement_notice,omitempty"`
 	// Next is the waiting or paused job's one next action, from its hold.
-	Next     string `json:"next,omitempty"`
-	Delivery string `json:"delivery,omitempty"`
+	Next string `json:"next,omitempty"`
 	// CommandStarted is false only when no attempt's command began.
 	CommandStarted bool `json:"command_started"`
 	// Finding is the failed or requeued job's plain-language cause and action.
@@ -214,9 +213,6 @@ func NewCompactStatus(s Snapshot) CompactStatus {
 			row.PlacementNotice = j.PlacementNotice
 		}
 		row.Since = statusJobSince(j)
-		if d := j.Delivery; d != nil {
-			row.Delivery = strings.TrimSpace(fmt.Sprintf("attempt=%d: %s bytes=%d attempts=%d %s", d.Attempt, d.State, d.Bytes, d.Attempts, d.Cause))
-		}
 		c.Jobs = append(c.Jobs, row)
 	}
 	slices.SortStableFunc(c.Paused, func(a, b CompactPaused) int { return b.Count - a.Count })
@@ -316,9 +312,6 @@ func (c CompactStatus) Lines(full bool) []string {
 		if j.Finding != nil {
 			// Never clipped: the action is the part an agent needs.
 			out = append(out, "  "+j.Finding.Text())
-		}
-		if j.Delivery != "" {
-			out = append(out, "  delivery "+j.Delivery)
 		}
 	}
 	for _, p := range c.Paused {

@@ -66,6 +66,7 @@ var rejectionMessages = map[string]string{
 	"job_memory_invalid":                    "needs.memory_gb must be positive and needs.host_memory_gb finite and nonnegative",
 	"job_platform_invalid":                  "needs.platform requires one valid platform string, list, or required/preferred/any mapping",
 	"job_docker_retired":                    "managed Docker was retired; use a native environment and native sidecars (docs/services.md)",
+	"output_delivery_removed":               outputDeliveryRemoved,
 	jobContainerEscape:                      nativeContainerGuidance,
 	"job_environment_invalid":               "environment must identify one configured environment or supported lock_file recipe",
 	"job_environment_platform_mismatch":     "job platform and environment recipes have no compatible execution platform",

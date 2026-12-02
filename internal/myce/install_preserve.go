@@ -2,7 +2,6 @@ package myce
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -170,7 +169,7 @@ func compareQueueExecStart(c ServiceConfig, start string) error {
 		"restart-grace": RestartGrace.String(), "production-infrastructure-retries": strconv.Itoa(DefaultProductionInfrastructureRetries),
 		"production-loss-timeout": "0s", "deadline-loss-timeout": "0s", "experiment-loss-timeout": "0s",
 		"model-config": "", "environment-config": "", "project-config": "", "host-config": "",
-		"discovery-listen": "", "discovery": "true", "output-delivery-root": "",
+		"discovery-listen": "", "discovery": "true",
 	}
 	parse := func(argv []string) (map[string]string, error) {
 		values := make(map[string]string, len(defaults))
@@ -208,6 +207,9 @@ func compareQueueExecStart(c ServiceConfig, start string) error {
 				values["discovery-listen"] = c.DiscoveryListen
 			}
 			delete(values, "service-config")
+		}
+		for _, name := range RetiredServiceFlags {
+			delete(values, name)
 		}
 		// The runtime's own flag types canonicalize 60s/1m0s and numeric spellings.
 		f := flag.NewFlagSet("queue-override", flag.ContinueOnError)
@@ -396,24 +398,7 @@ type installTransaction struct {
 	legacyDropIns []string
 }
 
-func queueOutputDeliverySettings(configPath string) string {
-	return configPath + ".output-delivery-root"
-}
-
 func (tx *installTransaction) putServiceDefinition(c ServiceConfig) error {
-	if c.Role == "queue" {
-		path := queueOutputDeliverySettings(c.Config)
-		old := tx.originals[path]
-		if c.OutputDeliveryRoot != "" || old.existed {
-			data, err := json.Marshal(c.OutputDeliveryRoot)
-			if err != nil {
-				return err
-			}
-			if err := tx.put(path, data, 0600); err != nil {
-				return err
-			}
-		}
-	}
 	return tx.put(c.Service, []byte(c.ServiceText()), 0600)
 }
 

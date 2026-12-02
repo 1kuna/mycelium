@@ -154,7 +154,7 @@ func (opts NodeRuntime) Start(ctx context.Context, command string, positionals i
 		dev.Address, dev.Database, dev.Checkpoints, dev.Token = queue.Address, queue.Database, queue.Checkpoints, queue.Token
 		dev.GPU, dev.HostID, dev.Environments, dev.Models = opts.GPU, opts.HostID, opts.Environments, opts.Models
 		dev.FileStore, dev.FileStoreLimit, dev.FileStoreProductionReserve = queue.FileStore, queue.FileStoreBytes, queue.FileStoreProductionReserve
-		dev.FileRetention, dev.NASCheckpoints, dev.OutputDeliveryRoot = queue.FileRetention, explicit["checkpoints"], queue.OutputDeliveryRoot
+		dev.FileRetention, dev.NASCheckpoints = queue.FileRetention, explicit["checkpoints"]
 		dev.ExtensionRoot, dev.JobFileRoot, dev.EnvironmentCacheLimit = opts.ExtensionRoot, opts.JobFileRoot, opts.EnvironmentLimit
 		dev.ProductionInfrastructureRetries, dev.Interval = &queue.ProductionRetries, opts.Heartbeat
 		return dev.Serve(ctx, out)
@@ -209,7 +209,6 @@ func (opts *NodeRuntime) applyServiceSettings() {
 	queue.UploadSpoolDir = c.UploadSpoolDir
 	queue.LogRetention = c.LogRetention
 	queue.UploadSpoolBytes = c.UploadSpoolBytes
-	queue.OutputDeliveryRoot = c.OutputDeliveryRoot
 	queue.FileStore = c.FileStore
 	queue.FileStoreProductionReserve = c.FileStoreProductionReserve
 	queue.FileStoreBytes = c.FileStoreBytes

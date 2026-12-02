@@ -226,8 +226,6 @@ func TestQueueShutdownCancelsPortability(t *testing.T) {
 	}
 }
 
-// Reservation projection no longer takes q.mu. Its captured-state contract is
-// covered by TestOutputDeliveryCapacityPreservesSpoolAndReservations.
 func TestQueueShutdownCancelsFileStatus(t *testing.T) {
 	q, _ := fixture(t)
 	if err := q.ConfigureFileStore(t.TempDir(), 1<<20, true); err != nil {

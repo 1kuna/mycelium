@@ -288,9 +288,6 @@ func diskVolumeDemand(j *Job, v DiskVolume, work diskWork, machines ...*Machine)
 	input, output := diskInputOutput(j, work.useHints)
 	output = max(output, work.output)
 	spool := uint64(0)
-	if j.Spec.OutputDelivery == asyncNAS {
-		spool = max(output, work.spool) // Immutable unaccepted spool beside the work files.
-	}
 	// File generations always live on the worker data volume. The legacy
 	// local-first estimate switches volumes only during a NAS outage.
 	localCheckpoint := j.Spec.localFiles() || j.Spec.localFirst() && len(machines) > 0 && machines[0] != nil && storageRootUnavailable(machines[0], "nas")
@@ -379,9 +376,6 @@ func diskHeadroomReason(j *Job, m *Machine) string {
 	return diskHeadroomReasonWith(j, m, declaredDiskWork(j))
 }
 func diskHeadroomReasonWith(j *Job, m *Machine, work diskWork) string {
-	if j.OutputAdmissionPending {
-		return outputRetryHold
-	}
 	if m == nil {
 		return ""
 	}
@@ -423,9 +417,6 @@ func (q *Queue) currentDiskVolume(v DiskVolume, receivedAt time.Time) DiskVolume
 func (q *Queue) diskHeadroomReason(j *Job, m *Machine) string {
 	if q == nil {
 		return diskHeadroomReason(j, m)
-	}
-	if j.OutputAdmissionPending {
-		return outputRetryHold
 	}
 	if m == nil || len(m.DiskVolumes) == 0 {
 		return ""
@@ -525,9 +516,6 @@ func (q *Queue) diskCapacityRefusal(j *Job) string {
 
 // Disk and output-storage space that holds this job, on host when one is named.
 func (q *Queue) diskWait(j *Job, host string, scans ...*placementScan) *Hold {
-	if j.OutputAdmissionPending {
-		return newHold("file_store_capacity", outputRetryHold)
-	}
 	if !q.hasDiskReports(host) {
 		return nil
 	}

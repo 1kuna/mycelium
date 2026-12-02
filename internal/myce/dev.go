@@ -22,7 +22,6 @@ type DevConfig struct {
 	EnvironmentCacheLimit           int64                       // Optional explicit limit for isolated dev workers.
 	environmentSizeLimit            func(string) (int64, error) // Test seam for worker cache headroom.
 	SharedPressureSource            func(context.Context) (SharedHostPressure, error)
-	OutputDeliveryRoot              string
 	Devices                         int
 	FakeUnifiedMemory               bool
 	ProductionInfrastructureRetries *int
@@ -127,7 +126,7 @@ func startDev(c DevConfig, configureQueue func(*Queue)) (*Dev, error) {
 	if limit == 0 {
 		limit = 100 << 30
 	}
-	q, err := Open(c.Database, c.Checkpoints, clock, WithLoopbackReceivers(), WithCheckpointShards(), WithFileStoreProductionReserve(c.FileStoreProductionReserve), WithOutputDeliveryRoot(c.OutputDeliveryRoot), WithFileStore(c.FileStore, limit, c.FileStore != "" && !c.NASCheckpoints))
+	q, err := Open(c.Database, c.Checkpoints, clock, WithLoopbackReceivers(), WithCheckpointShards(), WithFileStoreProductionReserve(c.FileStoreProductionReserve), WithFileStore(c.FileStore, limit, c.FileStore != "" && !c.NASCheckpoints))
 	if err != nil {
 		return nil, err
 	}

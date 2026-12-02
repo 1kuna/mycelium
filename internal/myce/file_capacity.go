@@ -25,7 +25,6 @@ type FileStoreStatus struct {
 	UnidentifiedWritesMayUseReserve  bool                    `json:"unidentified_writes_may_use_reserve"`
 	UnidentifiedReserveAdmittedBytes uint64                  `json:"unidentified_reserve_admitted_bytes"`
 	ProductionReserveBytes           uint64                  `json:"production_reserve_bytes"`
-	ReservedOutputBytes              uint64                  `json:"reserved_output_bytes,omitempty"`
 	Projects                         []ProjectFileStoreUsage `json:"projects,omitempty"`
 	Store                            string                  `json:"store"`
 	UsedBytes                        uint64                  `json:"used_bytes"`
@@ -170,12 +169,6 @@ type fileStoreObservation struct {
 	claims                    map[string][]FileInputClaim
 	age                       filePublicationAge
 	projects                  projectFileFacts
-	outputs                   []statusOutputReservation
-}
-
-type statusOutputReservation struct {
-	bytes uint64
-	refs  FileManifest
 }
 
 // The caller holds q.mu. Reference maps are newly allocated and timestamps are
@@ -195,18 +188,11 @@ func (q *Queue) captureFileStoreStatus() fileStoreObservation {
 			projects.limits[name] = p
 		}
 	}
-	var outputs []statusOutputReservation
-	for _, j := range q.liveJobs() {
-		if j.OutputAdmissionPending || terminal(j.State) || j.Spec.OutputDelivery != asyncNAS {
-			continue
-		}
-		outputs = append(outputs, statusOutputReservation{j.Spec.Disk.OutputBytes, maps.Clone(j.PendingOutputRefs)})
-	}
 	now := q.clock.Now()
 	return fileStoreObservation{
 		store: q.files, expired: expired, keep: keep, referenced: referenced,
 		markers: q.jobUploadMarkers(), outputMarkers: maps.Clone(q.s.AttemptOutputUploads), bundles: maps.Clone(q.s.BundleUploads),
-		claims: q.unsettledInputClaims(), age: q.filePublicationAge(now), projects: projects, outputs: outputs,
+		claims: q.unsettledInputClaims(), age: q.filePublicationAge(now), projects: projects,
 	}
 }
 
@@ -265,23 +251,6 @@ func (v fileStoreObservation) status(ctx context.Context) *FileStoreStatus {
 			status.ReclaimableBytes = addDiskBytes(status.ReclaimableBytes, p.Written)
 		}
 	}
-	seen := map[string]bool{}
-	for _, output := range v.outputs {
-		if output.refs == nil {
-			status.ReservedOutputBytes = addDiskBytes(status.ReservedOutputBytes, output.bytes)
-			continue
-		}
-		for _, ref := range output.refs {
-			if seen[ref.SHA256] {
-				continue
-			}
-			seen[ref.SHA256] = true
-			if p, ok := payloads[ref.SHA256]; !ok || p.Size != uint64(ref.SizeBytes) {
-				status.ReservedOutputBytes = addDiskBytes(status.ReservedOutputBytes, uint64(ref.SizeBytes))
-			}
-		}
-	}
-	status.FreeBytes -= min(status.FreeBytes, status.ReservedOutputBytes)
 	status.Physical = store.physicalStorageStatus(ctx, status, payloads, now)
 	return &status
 }
@@ -347,7 +316,6 @@ func (q *Queue) preflightAdmission(ctx context.Context, store *FileStore, files 
 		payloads[ref.SHA256] = storedPayload{Size: uint64(ref.SizeBytes)}
 	}
 	growth := need
-	need = addDiskBytes(need, store.reservedOutputs(payloads))
 	// Admission also refuses an over-quota project before it uploads inputs
 	// submit would refuse.
 	_, err = store.admit(ctx, status, payloads, files, need, growth)

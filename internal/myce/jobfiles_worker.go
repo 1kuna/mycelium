@@ -76,13 +76,9 @@ func (w Worker) publishOutputFiles(ctx context.Context, j Job, parent string, st
 	ctx = withFileStoreAttempt(ctx, j)
 	owner := jobfiles.Attempt{ID: j.ID, Attempt: j.Attempt, Machine: j.Machine, Session: j.Session}
 	preflightLimit := false
-	purpose, legacySpool := "", ""
-	if j.Spec.OutputDelivery == asyncNAS {
-		purpose = attemptOutputUploadPurpose
-		legacySpool = filepath.Join(attemptStorageRoot(j, parent), ".myce-result-spool")
-	}
+	purpose := ""
 	transfer := jobfiles.ResultTransfer{
-		Directory: root, Parent: parent, Exited: true, LegacySpool: legacySpool, FreezeBeforeUpload: j.Spec.OutputDelivery == asyncNAS,
+		Directory: root, Parent: parent, Exited: true,
 		Record: jobfiles.ResultRecord{Owner: owner, Queue: w.Client.URL, Workdir: j.Spec.Run.Workdir, Outputs: j.Spec.Outputs},
 		Inputs: jobInputFiles(&j), Now: w.Client.clock().Now,
 		Reserve: func(ctx context.Context, path string, size int64) (func(), error) {
@@ -95,20 +91,12 @@ func (w Worker) publishOutputFiles(ctx context.Context, j Job, parent string, st
 			return ctx.Err()
 		},
 		Prepare: func(ctx context.Context, files, pending jobfiles.Manifest) error {
-			manifest := files
-			if j.Spec.OutputDelivery == asyncNAS {
-				*step = "output_reservation"
-				result := Result{Execution: Execution{ID: j.ID, Attempt: j.Attempt}, Machine: j.Machine, Session: j.Session, Success: true, OutputRefs: manifest}
-				if err := w.Client.Call(ctx, http.MethodPost, "/api/files/result", result, nil); err != nil {
-					return err
-				}
-			}
-			if len(pending) > 0 && (j.Spec.OutputDelivery == asyncNAS || outputPatterns(j.Spec.Outputs)) {
+			if len(pending) > 0 && outputPatterns(j.Spec.Outputs) {
 				*step = "output_preflight"
 				err := w.Client.PreflightFileStore(ctx, pending)
 				// The pending set is deduplicated by digest. A refusal can end
 				// an ordinary attempt only before any digest has been accepted.
-				if j.Spec.OutputDelivery != asyncNAS && fileStoreLimitRefusal(err) {
+				if fileStoreLimitRefusal(err) {
 					preflightLimit = true
 					digests := make(map[jobfiles.Ref]bool, len(pending))
 					for _, ref := range pending {

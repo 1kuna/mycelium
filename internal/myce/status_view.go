@@ -476,9 +476,6 @@ func (q *Queue) projectJob(stored *Job, placement queuePlacement, forStatus bool
 	if !forStatus {
 		value = cloneJob(stored)
 		q.projectCancellation(&value, stored)
-	} else if stored.Delivery != nil {
-		delivery := *stored.Delivery
-		value.Delivery = &delivery
 	}
 	j := &value
 	if j.State == "queued" {

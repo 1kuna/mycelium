@@ -16,7 +16,7 @@ import (
 // QueueServiceConfig contains the foreground queue's startup settings.
 type QueueServiceConfig struct {
 	Address, Database, Checkpoints, Endpoint, Token                                 string
-	FileStore, OutputDeliveryRoot, UploadSpoolDir                                   string
+	FileStore, UploadSpoolDir                                                       string
 	FileStoreBytes, FileStoreProductionReserve, UploadSpoolBytes                    int64
 	IdentityDir, DiscoveryListen, DebugListen, HealthNotify                         string
 	ServiceConfigPath, HostConfigPath, ProjectConfigPath                            string
@@ -74,7 +74,7 @@ func (c QueueServiceConfig) Serve(ctx context.Context, out, errOut io.Writer) er
 	if err != nil {
 		return err
 	}
-	queueOptions := []QueueOption{WithNotifyDestinations(destinations), WithRetiredCompletionWebhooks(c.RetiredCompletionWebhooks), WithCheckpointShards(), WithFileStoreProductionReserve(c.FileStoreProductionReserve), WithFileStore(c.FileStore, c.FileStoreBytes, !c.NASConfigured), WithOutputDeliveryRoot(c.OutputDeliveryRoot), WithHealthStorageDelay(c.HealthStorageDelay), WithCheckpointExpiryGrace(c.CheckpointExpiryGrace)}
+	queueOptions := []QueueOption{WithNotifyDestinations(destinations), WithRetiredCompletionWebhooks(c.RetiredCompletionWebhooks), WithCheckpointShards(), WithFileStoreProductionReserve(c.FileStoreProductionReserve), WithFileStore(c.FileStore, c.FileStoreBytes, !c.NASConfigured), WithHealthStorageDelay(c.HealthStorageDelay), WithCheckpointExpiryGrace(c.CheckpointExpiryGrace)}
 	// The single queue applies these settings once. A shared member
 	// applies them to the queue that each of its coordinator turns opens.
 	configureQueue := func(ctx context.Context, q *Queue, shared bool) (err error) {

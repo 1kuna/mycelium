@@ -156,7 +156,7 @@ type Spec struct {
 	RequirementReasons map[string]string `json:"requirement_reasons,omitempty" yaml:"requirement_reasons,omitempty"`
 
 	Portable       bool                   `json:"portable,omitempty" yaml:"portable,omitempty"`
-	OutputDelivery string                 `json:"output_delivery,omitempty" yaml:"output_delivery,omitempty"`
+	OutputDelivery string                 `json:"output_delivery,omitempty" yaml:"output_delivery,omitempty"` // Removed (MY-69); refused at submission for one release.
 	Isolation      string                 `json:"isolation,omitempty" yaml:"isolation,omitempty"`
 	Reason         string                 `json:"reason,omitempty" yaml:"reason,omitempty"`
 	SharedInputs   map[string]SharedInput `json:"shared_inputs,omitempty" yaml:"shared_inputs,omitempty"`
@@ -267,8 +267,8 @@ func (s Spec) Validate() error {
 	if err := validateLocalFirst(s); err != nil {
 		return err
 	}
-	if err := validateOutputDelivery(s); err != nil {
-		return reject("job_files_invalid", err)
+	if s.OutputDelivery != "" {
+		return reject("output_delivery_removed", nil)
 	}
 	if err := ValidateNativeIsolation(s.Isolation, s.Reason); err != nil {
 		return reject("job_execution_invalid", err)
@@ -546,12 +546,9 @@ type Job struct {
 	Stall               *AttemptStall        `json:"stall,omitempty"`
 	stallProgress       stallProgress
 
-	OutputReservationBytes *uint64          `json:"output_reservation_bytes,omitempty"`
-	OutputAdmissionPending bool             `json:"output_admission_pending,omitempty"`
-	PendingOutputRefs      FileManifest     `json:"pending_output_refs,omitempty"`
-	Delivery               *OutputDelivery  `json:"delivery,omitempty"`
-	Ledger                 *JobLedgerInfo   `json:"ledger,omitempty"`
-	LedgerEntries          []JobLedgerEntry `json:"ledger_entries,omitempty"`
+	mirror        *OutputDelivery  // A checkpoint mirror's delivery, set only on the publisher's job view.
+	Ledger        *JobLedgerInfo   `json:"ledger,omitempty"`
+	LedgerEntries []JobLedgerEntry `json:"ledger_entries,omitempty"`
 	// Read-only diagnostic retained when execution payloads are redacted.
 	Isolation string `json:"isolation,omitempty"`
 	// Advanced is derived on read: the advanced settings that differ from
