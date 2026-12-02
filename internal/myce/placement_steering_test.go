@@ -1,6 +1,7 @@
 package myce
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"reflect"
@@ -205,26 +206,6 @@ func TestPinLowersToTheReasonedForm(t *testing.T) {
 			t.Errorf("%s: pin stored %+v, legacy form %+v", c.name, pinned, legacy)
 		}
 	}
-	for _, bad := range []Pin{
-		{Reason: steeringReason},
-		{Host: "b", Device: "0", Reason: steeringReason},
-		{Host: "b"},
-		{Host: "b", Reason: "waiting: it was free last time"},
-		{Target: "linux/amd64/cuda/extra", Reason: steeringReason},
-	} {
-		s := spec("experiment")
-		pinOf(bad)(&s)
-		s.Advanced.Pin.Reason = bad.Reason
-		if _, err := s.FoldAdvanced(); err == nil {
-			t.Errorf("accepted pin %+v", bad)
-		}
-	}
-	s := spec("experiment")
-	s.AllowedMachines = []string{"a"}
-	pinOf(Pin{Host: "b"})(&s)
-	if _, err := s.FoldAdvanced(); err == nil {
-		t.Error("accepted a pin beside a host list")
-	}
 }
 
 // Resolve answers for a pinned spec as submission would: the pin's reason
@@ -248,5 +229,114 @@ func TestResolveKeepsPinReason(t *testing.T) {
 	}
 	if strings.Join(eligible, ",") != "b" {
 		t.Fatalf("resolve eligible %v, want only the pinned machine", eligible)
+	}
+}
+
+// pinLowering is what a pin case lowers to, in the shape testdata/pin_cases.json uses.
+type pinLowering struct {
+	AllowedMachines  []string          `json:"allowed_machines,omitempty"`
+	ExcludedMachines []string          `json:"excluded_machines,omitempty"`
+	Devices          []string          `json:"devices,omitempty"`
+	Targets          []ExecutionTarget `json:"targets,omitempty"`
+	Reasons          map[string]string `json:"requirement_reasons,omitempty"`
+}
+
+func mergeJSON(base, over map[string]any) {
+	for k, v := range over {
+		if sub, ok := v.(map[string]any); ok {
+			if into, ok := base[k].(map[string]any); ok {
+				mergeJSON(into, sub)
+				continue
+			}
+		}
+		base[k] = v
+	}
+}
+
+// The shared table (also run by clients/python/tests/test_pin.py) sends each
+// pin case through submission folding and resolve, with legacy reasons in the
+// spec and sent beside it, and requires the same lowering or refusal.
+func TestPinCasesAgreeAcrossPaths(t *testing.T) {
+	raw, err := os.ReadFile("testdata/pin_cases.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var table struct {
+		Reason string `json:"reason"`
+	}
+	if err := json.Unmarshal(raw, &table); err != nil {
+		t.Fatal(err)
+	}
+	var cases struct {
+		Cases []struct {
+			Name     string         `json:"name"`
+			Spec     map[string]any `json:"spec"`
+			Lowered  *pinLowering   `json:"lowered"`
+			Eligible []string       `json:"eligible"`
+			Error    string         `json:"error"`
+		} `json:"cases"`
+	}
+	if err := json.Unmarshal([]byte(strings.ReplaceAll(string(raw), "$R", table.Reason)), &cases); err != nil {
+		t.Fatal(err)
+	}
+	q, _ := fixture(t)
+	for _, id := range []string{"a", "b"} {
+		check(t, q, machine(id, "fake", "host-"+id), nil)
+	}
+	build := func(over map[string]any) Spec {
+		var base map[string]any
+		b, _ := json.Marshal(spec("experiment"))
+		_ = json.Unmarshal(b, &base)
+		mergeJSON(base, over)
+		b, _ = json.Marshal(base)
+		var s Spec
+		if err := json.Unmarshal(b, &s); err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	refused := func(path string, err error, want string) {
+		if want == "" && err != nil || want != "" && (err == nil || !strings.Contains(err.Error(), want)) {
+			t.Errorf("%s: error %v, want %q", path, err, want)
+		}
+	}
+	for _, c := range cases.Cases {
+		// Submission folding, as the CLI and the queue's submit do.
+		s := build(c.Spec)
+		_, err := s.FoldAdvanced()
+		refused(c.Name+"/submit", err, c.Error)
+		if err == nil && c.Lowered != nil {
+			got := pinLowering{AllowedMachines: s.AllowedMachines, ExcludedMachines: s.ExcludedMachines, Targets: s.Targets, Reasons: s.RequirementReasons}
+			if s.Needs.GPU != nil {
+				got.Devices = s.Needs.GPU.Devices
+			}
+			if !reflect.DeepEqual(got, *c.Lowered) {
+				t.Errorf("%s/submit: lowered %+v, want %+v", c.Name, got, *c.Lowered)
+			}
+		}
+		// Resolve, with legacy reasons in the spec and then sent beside it.
+		inSpec := build(c.Spec)
+		beside := build(c.Spec)
+		var reasons map[string]string
+		reasons, beside.RequirementReasons = beside.RequirementReasons, nil
+		if beside.Advanced != nil && beside.Advanced.RequirementReasons != nil {
+			reasons, beside.Advanced.RequirementReasons = beside.Advanced.RequirementReasons, nil
+		}
+		for path, req := range map[string]ResolveRequest{"resolve": {Spec: inSpec}, "resolve-beside": {Spec: beside, RequirementReasons: reasons}} {
+			r, err := q.Resolve(req)
+			refused(c.Name+"/"+path, err, c.Error)
+			if err != nil || c.Error != "" {
+				continue
+			}
+			var eligible []string
+			for _, target := range r.Targets {
+				if target.Eligible {
+					eligible = append(eligible, target.Machine)
+				}
+			}
+			if strings.Join(eligible, ",") != strings.Join(c.Eligible, ",") {
+				t.Errorf("%s/%s: eligible %v, want %v", c.Name, path, eligible, c.Eligible)
+			}
+		}
 	}
 }

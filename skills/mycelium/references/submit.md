@@ -164,7 +164,8 @@ advanced:
 A pin names exactly one of `host`, `device` or `target` (`os/arch/platform`,
 such as `linux/amd64/cuda`). The reason starts with `architecture:` or
 `data_residency:`. Waiting, urgency, a past incident or a familiar machine are
-not reasons. `allowed_machines`, `excluded_machines` and the `host`,
+not reasons. A pin replaces the old fields for its kind: a spec that also sets
+them, or a `requirement_reasons` entry for that kind, is refused. `allowed_machines`, `excluded_machines` and the `host`,
 `device` and `target` keys of `requirement_reasons` still work but are
 deprecated; the submitter notes each one. A host list without a reason only
 steers placement. If a setting blocks placement, status and wait

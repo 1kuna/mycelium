@@ -21,49 +21,60 @@ type Pin struct {
 
 const pinExample = `advanced.pin: {host: NAME, reason: "architecture: WHY"}`
 
-func (s *Spec) lowerPin(p Pin) error {
-	key, value := "", ""
-	for k, v := range map[string]string{"host": p.Host, "device": p.Device, "target": p.Target} {
-		if v != "" {
+// pinLegacy names, per pin kind, the legacy fields a pin replaces.
+var pinLegacy = map[string]string{"host": "allowed_machines, excluded_machines", "device": "needs.gpu.devices", "target": "targets"}
+
+// pinRule is the one check of an authored pin, shared by submission and
+// resolve and mirrored by the Python client: exactly one kind, a hard reason,
+// no legacy list or requirement_reasons entry for the same kind (in the spec
+// or sent beside it as extra), and a well-formed target. It returns the kind
+// and value to lower.
+func pinRule(p Pin, s *Spec, extra map[string]string) (key, value string, err error) {
+	for _, kv := range [][2]string{{"host", p.Host}, {"device", p.Device}, {"target", p.Target}} {
+		if kv[1] != "" {
 			if key != "" {
-				return errors.New("advanced.pin names exactly one of host, device or target")
+				return "", "", errors.New("advanced.pin names exactly one of host, device or target")
 			}
-			key, value = k, v
+			key, value = kv[0], kv[1]
 		}
 	}
-	switch {
-	case key == "":
-		return errors.New("advanced.pin names exactly one of host, device or target")
-	case !hardPlacementReason(p.Reason):
-		return errors.New(`advanced.pin.reason starts with "architecture:" or "data_residency:" and says why`)
-	case s.RequirementReasons[key] != "" && s.RequirementReasons[key] != p.Reason:
-		return errors.New("advanced.pin replaces requirement_reasons." + key + "; keep only the pin")
+	if key == "" {
+		return "", "", errors.New("advanced.pin names exactly one of host, device or target")
+	}
+	if !hardPlacementReason(p.Reason) {
+		return "", "", errors.New(`advanced.pin.reason starts with "architecture:" or "data_residency:" and says why`)
+	}
+	_, inSpec := s.RequirementReasons[key]
+	_, beside := extra[key]
+	listed := key == "host" && len(s.AllowedMachines)+len(s.ExcludedMachines) > 0 ||
+		key == "device" && s.Needs.GPU != nil && len(s.Needs.GPU.Devices) > 0 ||
+		key == "target" && len(s.Targets) > 0
+	if inSpec || beside || listed {
+		return "", "", errors.New("advanced.pin." + key + " cannot be combined with " + pinLegacy[key] + " or requirement_reasons." + key + "; keep only the pin")
+	}
+	if parts := strings.Split(value, "/"); key == "target" && (len(parts) > 3 || parts[0] == "") {
+		return "", "", errors.New("advanced.pin.target is os/arch/platform, for example linux/amd64/cuda")
+	}
+	return key, value, nil
+}
+
+func (s *Spec) lowerPin(p Pin, extra map[string]string) error {
+	key, value, err := pinRule(p, s, extra)
+	if err != nil {
+		return err
 	}
 	switch key {
 	case "host":
-		if len(s.AllowedMachines)+len(s.ExcludedMachines) > 0 {
-			return errors.New("advanced.pin.host replaces allowed_machines and excluded_machines; keep only the pin")
-		}
 		s.AllowedMachines = []string{value}
 	case "device":
 		gpu := GPUSelection{}
 		if s.Needs.GPU != nil {
 			gpu = *s.Needs.GPU
 		}
-		if len(gpu.Devices) > 0 {
-			return errors.New("advanced.pin.device replaces needs.gpu.devices; keep only the pin")
-		}
 		gpu.Devices = []string{value}
 		s.Needs.GPU = &gpu
 	case "target":
-		if len(s.Targets) > 0 {
-			return errors.New("advanced.pin.target replaces targets; keep only the pin")
-		}
-		parts := strings.Split(value, "/")
-		if len(parts) > 3 || parts[0] == "" {
-			return errors.New("advanced.pin.target is os/arch/platform, for example linux/amd64/cuda")
-		}
-		parts = append(parts, "", "")
+		parts := append(strings.Split(value, "/"), "", "")
 		s.Targets = []ExecutionTarget{{OS: parts[0], Arch: parts[1], Platform: parts[2]}}
 	}
 	reasons := maps.Clone(s.RequirementReasons)
@@ -104,10 +115,10 @@ func (s *Spec) PlacementNotes(pin *Pin) []string {
 }
 
 // foldRequestPin lowers an authored pin in a read-only resolve or portability
-// request, as submission does, and keeps its reason beside any requirement
-// reasons the caller supplied separately.
+// request with the same rule as submission. Reasons the caller sends beside
+// the spec count as the spec's own: one for the pinned kind is refused.
 func foldRequestPin(s *Spec, reasons map[string]string) (map[string]string, error) {
-	if _, err := s.FoldAdvanced(); err != nil {
+	if _, err := s.foldAdvanced(reasons); err != nil {
 		return nil, specRejection(err)
 	}
 	if reasons == nil {

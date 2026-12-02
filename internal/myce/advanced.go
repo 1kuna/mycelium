@@ -80,7 +80,11 @@ func AdvancedKeys() []string { return advancedKeys() }
 // clears Advanced. It returns the advanced fields this spec still sets at top
 // level, which authoring tools report as deprecated. A field set in both
 // places with different values is refused. Folding twice is harmless.
-func (s *Spec) FoldAdvanced() ([]string, error) {
+func (s *Spec) FoldAdvanced() ([]string, error) { return s.foldAdvanced(nil) }
+
+// foldAdvanced also checks a pin against requirement reasons a read-only
+// request sends beside the spec.
+func (s *Spec) foldAdvanced(extraReasons map[string]string) ([]string, error) {
 	flat := reflect.ValueOf(s).Elem()
 	var nested reflect.Value
 	if s.Advanced != nil {
@@ -116,7 +120,7 @@ func (s *Spec) FoldAdvanced() ([]string, error) {
 	}
 	s.Advanced = nil
 	if pin != nil {
-		if err := s.lowerPin(*pin); err != nil {
+		if err := s.lowerPin(*pin, extraReasons); err != nil {
 			return nil, rejectFieldRule("job_placement_invalid", err)
 		}
 	}
