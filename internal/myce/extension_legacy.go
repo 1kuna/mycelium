@@ -1,15 +1,30 @@
 package myce
 
 import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"log"
+	"maps"
 	"net/http"
+	"os"
+	"path"
+	"path/filepath"
+	"slices"
 	"strings"
+
+	"gopkg.in/yaml.v3"
 )
 
-// One release only (MY-69, MY-42): the previous release's registered
-// extensions are kept read-only so jobs that still name one keep running,
-// translated into an entry job with variants. Nothing registers new ones.
+// One release only (MY-69, MY-42): registered extensions keep working where
+// they translate. A translatable version still registers (with the
+// extension_deprecated finding), and jobs naming one run as the entry job it
+// describes.
 // Delete this file, Spec.Extension/ExtensionDigest/Kind/Program/
 // ExtensionCheck and Spec.SourceBundle in the next release.
 
@@ -292,4 +307,241 @@ func (q *Queue) settleTranslatedJobs() {
 		}
 	}
 	q.legacyTranslated, q.legacyFailures = nil, nil
+}
+
+// LegacyExtensionFile is the retired extension.yaml grammar, read only to
+// register a translatable version and to convert folders for one release.
+type LegacyExtensionFile struct {
+	RequirementReasons map[string]string                    `yaml:"requirement_reasons,omitempty"`
+	Isolation          string                               `yaml:"isolation,omitempty"`
+	Reason             string                               `yaml:"reason,omitempty"`
+	Outputs            []string                             `yaml:"outputs,omitempty"`
+	Assets             FileManifest                         `yaml:"assets,omitempty"`
+	DefaultClass       string                               `yaml:"default_class,omitempty"`
+	Variants           []LegacyExtensionVariant             `yaml:"variants,omitempty"`
+	Name               string                               `yaml:"name"`
+	Version            string                               `yaml:"version"`
+	Purpose            string                               `yaml:"purpose"`
+	Platforms          []string                             `yaml:"platforms"`
+	Kinds              []string                             `yaml:"kinds,omitempty"`
+	ProgramTypes       []string                             `yaml:"program_types,omitempty"`
+	MemoryGB           float64                              `yaml:"memory_gb"`
+	HostMemoryGB       float64                              `yaml:"host_memory_gb,omitempty"`
+	Resumable          bool                                 `yaml:"resumable,omitempty"`
+	Setup              []string                             `yaml:"setup,omitempty"`
+	Run                []string                             `yaml:"run"`
+	Check              []string                             `yaml:"check,omitempty"`
+	Baselines          map[string]LegacyBaseline            `yaml:"baselines,omitempty"`
+	PlatformBaselines  map[string]map[string]LegacyBaseline `yaml:"platform_baselines,omitempty"`
+	Notes              string                               `yaml:"notes,omitempty"`
+}
+
+type LegacyExtensionVariant struct {
+	Quality      any                          `yaml:"quality,omitempty"`
+	References   map[string]WorkReference     `yaml:"references,omitempty"`
+	Target       ExecutionTarget              `yaml:"target"`
+	Environments map[string]EnvironmentRecipe `yaml:"environments,omitempty"`
+	Needs        ResourceNeeds                `yaml:"needs"`
+	Execution    ExecutionSpec                `yaml:"execution"`
+	Setup        []string                     `yaml:"setup,omitempty"`
+	Check        []string                     `yaml:"check,omitempty"`
+	Baselines    map[string]LegacyBaseline    `yaml:"baselines,omitempty"`
+}
+
+type LegacyBaseline struct {
+	Input     string  `yaml:"input"`
+	Output    string  `yaml:"output"`
+	Measure   string  `yaml:"measure"`
+	Absolute  float64 `yaml:"absolute,omitempty"`
+	Relative  float64 `yaml:"relative,omitempty"`
+	Native    string  `yaml:"native"`
+	Variation string  `yaml:"variation"`
+}
+
+// ExtensionRegistration answers a previous-release registration: accepted,
+// with the extension_deprecated finding and the convert command.
+type ExtensionRegistration struct {
+	OK       bool     `json:"ok"`
+	Finding  string   `json:"finding,omitempty"`
+	Warnings []string `json:"warnings,omitempty"`
+}
+
+// ReadExtensionFolder reads an extension folder's regular files by relative
+// name, for myce extension add.
+func ReadExtensionFolder(folder string) (map[string][]byte, error) {
+	files := map[string][]byte{}
+	err := filepath.WalkDir(folder, func(p string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		if !d.Type().IsRegular() {
+			return errors.New("extension files must be regular (no symlinks)")
+		}
+		name, err := filepath.Rel(folder, p)
+		if err != nil {
+			return err
+		}
+		b, err := os.ReadFile(p)
+		files[filepath.ToSlash(name)] = b
+		return err
+	})
+	return files, err
+}
+
+// RegisterLegacyExtension keeps a previous-release registration working for
+// one release when it can translate: the version is stored, frozen, and jobs
+// naming it run as entry jobs. Anything else gets the convert command.
+func (q *Queue) RegisterLegacyExtension(files map[string][]byte, requestContexts ...context.Context) (ExtensionRegistration, error) {
+	ctx := requestContext(requestContexts)
+	e, err := parseLegacyRegistration(files)
+	if err != nil {
+		return ExtensionRegistration{}, err
+	}
+	key := e.Name + "@" + e.Version
+	q.fileLifecycle.RLock()
+	defer q.fileLifecycle.RUnlock()
+	unlock := requestReadLock(ctx, &q.mu)
+	store, ready := q.files, q.sharedFilesReady()
+	unlock()
+	if store == nil || !ready {
+		return ExtensionRegistration{}, sharedFileStoreUnready()
+	}
+	// Bulk store writes stay outside q.mu; the commit rechecks the store.
+	bundle := maps.Clone(files)
+	if err := store.freezeFiles(&bundle, &e.FilesRef, e.Digest, nil, ctx); err != nil {
+		return ExtensionRegistration{}, err
+	}
+	for i := range e.Variants {
+		if err := store.freezeRecipes(e.Variants[i].Environments, nil, ctx); err != nil {
+			return ExtensionRegistration{}, err
+		}
+	}
+	err = q.updateRequest(ctx, func() error {
+		if q.files != store {
+			return ErrStale
+		}
+		if old, ok := q.s.Extensions[key]; ok {
+			if old.Digest != e.Digest {
+				return &HTTPError{Status: http.StatusConflict, Code: "extension_version_conflict", Message: fmt.Sprintf("%s is frozen with digest %s; incoming digest %s conflicts; bump the version", key, old.Digest, e.Digest)}
+			}
+			return nil // An identical re-add is a no-op.
+		}
+		if q.s.Extensions == nil {
+			q.s.Extensions = map[string]Extension{}
+		}
+		q.touchCatalog("extensions/" + key)
+		q.s.Extensions[key] = e
+		return nil
+	})
+	if err != nil {
+		return ExtensionRegistration{}, err
+	}
+	why := "extension_deprecated: " + key + " is registered and its jobs run as an adapter entry with variants for one release; convert it once: " + convertCommand("PROJECT", e.Name)
+	return ExtensionRegistration{OK: true, Finding: "extension_deprecated", Warnings: []string{why}}, nil
+}
+
+// parseLegacyRegistration parses and checks one folder as the previous release
+// did, then requires that its jobs can translate into an entry job.
+func parseLegacyRegistration(files map[string][]byte) (Extension, error) {
+	for name := range files {
+		if !safeRelative(name) {
+			return Extension{}, extensionRetired("", "", "invalid extension file path")
+		}
+	}
+	var f LegacyExtensionFile
+	d := yaml.NewDecoder(bytes.NewReader(files["extension.yaml"]))
+	d.KnownFields(true)
+	if err := d.Decode(&f); err != nil {
+		return Extension{}, rejectFieldRule("extension_invalid", fmt.Errorf("extension.yaml: %w", err))
+	}
+	if !workName.MatchString(f.Name) || !workName.MatchString(f.Version) {
+		return Extension{}, rejectFieldRule("extension_invalid", errors.New("extension requires a valid name and version"))
+	}
+	data, err := json.Marshal(files)
+	if err != nil {
+		return Extension{}, err
+	}
+	sum := sha256.Sum256(data)
+	e := Extension{RequirementReasons: f.RequirementReasons, Isolation: f.Isolation, Reason: f.Reason, SandboxDefault: true, Outputs: f.Outputs, Assets: f.Assets,
+		DefaultClass: f.DefaultClass, Name: f.Name, Version: f.Version, Platforms: f.Platforms, Kinds: f.Kinds, ProgramTypes: f.ProgramTypes, Resumable: f.Resumable, Run: f.Run, Digest: hex.EncodeToString(sum[:])}
+	if err := ValidateNativeIsolation(e.Isolation, e.Reason); err != nil {
+		return Extension{}, rejectFieldRule("extension_invalid", err)
+	}
+	for _, v := range f.Variants {
+		recipes, err := legacyVariantRecipes(v, files, e.Digest)
+		if err != nil {
+			return Extension{}, rejectFieldRule("extension_invalid", err)
+		}
+		e.Variants = append(e.Variants, legacyVariant{References: v.References, Target: v.Target, Environments: recipes, Needs: v.Needs, Execution: v.Execution, Setup: v.Setup})
+	}
+	// Register only what jobs can run as: the translated entry job must be valid.
+	e.FilesRef = &FileRef{SHA256: e.Digest, SizeBytes: int64(len(data))}
+	trial := Spec{Name: e.Name, Project: "registration", Extension: e.Name + "@" + e.Version}
+	if err := translateFromRegistration(&trial, e); err != nil {
+		return Extension{}, err
+	}
+	if err := validateVariants(trial); err != nil {
+		return Extension{}, extensionRetired("", e.Name, err.Error())
+	}
+	e.FilesRef = nil
+	return e, nil
+}
+
+// legacyVariantRecipes binds a variant's environments to the lock bytes in
+// the folder, exactly as the previous release keyed them, so machines reuse
+// what they already prepared.
+func legacyVariantRecipes(v LegacyExtensionVariant, files map[string][]byte, digest string) (map[string]EnvironmentRecipe, error) {
+	out := map[string]EnvironmentRecipe{}
+	for name, r := range v.Environments {
+		if r.Backend == "" {
+			r.Backend = "uv"
+		}
+		if r.Backend != "uv" && r.Backend != "pixi" {
+			return nil, errors.New("unsupported environment backend")
+		}
+		if !safeRelative(r.LockFile) || r.Binary != "" {
+			return nil, errors.New("environment requires a bundled lock_file")
+		}
+		filenames := []string{"requirements.txt"}
+		if r.Backend == "pixi" {
+			if path.Base(r.LockFile) != "pixi.lock" || (r.Manifest != "" && r.Manifest != path.Join(path.Dir(r.LockFile), "pixi.toml")) {
+				return nil, errors.New("pixi requires pixi.toml beside pixi.lock")
+			}
+			filenames = []string{"pixi.toml", "pixi.lock"}
+		} else {
+			if r.Python == "" {
+				return nil, errors.New("uv requires python version")
+			}
+			switch path.Base(r.LockFile) {
+			case "uv.lock", "pyproject.toml":
+				filenames = []string{"uv.lock", "pyproject.toml"}
+			case "requirements.txt":
+			default:
+				return nil, errors.New("unsupported uv lock file")
+			}
+		}
+		r.Files = map[string][]byte{}
+		for _, file := range filenames {
+			b, ok := files[path.Join(path.Dir(r.LockFile), file)]
+			if !ok {
+				return nil, fmt.Errorf("environment %s: missing bundled %s", name, file)
+			}
+			if r.Backend != "pixi" {
+				r.Files[file] = slices.Clone(b)
+			}
+		}
+		if r.Backend == "pixi" || len(r.Build) > 0 {
+			for file, b := range files {
+				r.Files["extension/"+file] = slices.Clone(b)
+			}
+		}
+		r.InputDigest = digest
+		target := v.Target
+		r.Target, r.Platform, r.Key = &target, target.Platform, ""
+		identity := r
+		identity.InputDigest, identity.LockFile, identity.Manifest = "", "", ""
+		r.Key = identityHash(identity)
+		out[name] = r
+	}
+	return out, nil
 }

@@ -39,8 +39,10 @@ myce run --entry report --out accepted
   once, as [setup](setup-project.md#existing-project) says.
 - Native software with a recipe per backend is one entry with `variants`
   ([adapter](https://github.com/1kuna/mycelium/blob/main/docs/adapter.md#entries-with-variants)).
-  Extensions are retired: convert each once with `myce adapter convert
-  --extension DIR --project PROJECT`, then run it with `myce run --entry NAME`
+  Extensions are retired: `myce extension add` still registers a translatable
+  version for one release, with `extension_deprecated`. Convert each once with
+  `myce adapter convert --extension DIR --project PROJECT`, then run it with
+  `myce run --entry NAME`
   ([steps](https://github.com/1kuna/mycelium/blob/main/docs/adapter.md#move-extensions-to-entries)).
 - Production on a new kind of machine needs a passing experiment there, then
   `myce parity add --project PROJECT --work extension:NAME --evidence JOB_ID`.

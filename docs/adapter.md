@@ -332,15 +332,23 @@ Conversion never overwrites a file, switches callers or changes saved jobs.
 
 ## Move extensions to entries
 
-Extensions are retired ([MY-69](DECISIONS.md#my-69)): `myce extension` no
-longer exists and the queue registers nothing. For one release, a job that
-names an already registered extension (`extension: NAME@VERSION`, or the
-Python client's `run`) still runs: the queue translates it into the entry job
-that registration describes, keeping its environments, learned memory and
-production approvals. A registration without exact OS/arch/platform variants,
-one with `assets`, and any `kind`, `program` or `extension_check` selector
-are refused with `extension_retired` and the convert command. Convert each
-extension once, from the project root:
+Extensions are retired ([MY-69](DECISIONS.md#my-69)). For one release they
+keep working where they can translate:
+
+- `myce extension add DIR` (and a previous release's CLI) still registers a
+  version whose variants name exact OS/arch/platform targets. The answer
+  carries the `extension_deprecated` finding and the convert command.
+- A job that names a registered version (`extension: NAME@VERSION`, or the
+  Python client's `run`) runs as the entry job that registration describes,
+  keeping its environments, setup cache, learned memory and production
+  approvals.
+- Refused with `extension_retired` and the convert command: a registration
+  without exact variants or with `assets`, any `kind`, `program` or
+  `extension_check` selector, and `myce extension check|list|init`. Production
+  parity replaces per-machine checks: drop `extension check` from release
+  scripts.
+
+Convert each extension once, from the project root:
 
 1. Convert the folder. The first command prints the plan, the second writes
    it:

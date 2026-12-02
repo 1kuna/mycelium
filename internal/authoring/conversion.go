@@ -307,60 +307,11 @@ func convertAdapterProfile(root, path string) (string, string, map[string]any, [
 	return key, p.Project, entry, notes, problems
 }
 
-// legacyExtensionFile is the retired extension.yaml grammar, read only to
-// convert it. Delete it with the converter's --extension source next release.
-type legacyExtensionFile struct {
-	RequirementReasons map[string]string                    `yaml:"requirement_reasons,omitempty"`
-	Isolation          string                               `yaml:"isolation,omitempty"`
-	Reason             string                               `yaml:"reason,omitempty"`
-	Outputs            []string                             `yaml:"outputs,omitempty"`
-	Assets             myce.FileManifest                    `yaml:"assets,omitempty"`
-	DefaultClass       string                               `yaml:"default_class,omitempty"`
-	Variants           []legacyExtensionVariant             `yaml:"variants,omitempty"`
-	Name               string                               `yaml:"name"`
-	Version            string                               `yaml:"version"`
-	Purpose            string                               `yaml:"purpose"`
-	Platforms          []string                             `yaml:"platforms"`
-	Kinds              []string                             `yaml:"kinds,omitempty"`
-	ProgramTypes       []string                             `yaml:"program_types,omitempty"`
-	MemoryGB           float64                              `yaml:"memory_gb"`
-	HostMemoryGB       float64                              `yaml:"host_memory_gb,omitempty"`
-	Resumable          bool                                 `yaml:"resumable,omitempty"`
-	Setup              []string                             `yaml:"setup,omitempty"`
-	Run                []string                             `yaml:"run"`
-	Check              []string                             `yaml:"check,omitempty"`
-	Baselines          map[string]legacyBaseline            `yaml:"baselines,omitempty"`
-	PlatformBaselines  map[string]map[string]legacyBaseline `yaml:"platform_baselines,omitempty"`
-	Notes              string                               `yaml:"notes,omitempty"`
-}
-
-type legacyExtensionVariant struct {
-	Quality      any                               `yaml:"quality,omitempty"`
-	References   map[string]myce.WorkReference     `yaml:"references,omitempty"`
-	Target       myce.ExecutionTarget              `yaml:"target"`
-	Environments map[string]myce.EnvironmentRecipe `yaml:"environments,omitempty"`
-	Needs        myce.ResourceNeeds                `yaml:"needs"`
-	Execution    myce.ExecutionSpec                `yaml:"execution"`
-	Setup        []string                          `yaml:"setup,omitempty"`
-	Check        []string                          `yaml:"check,omitempty"`
-	Baselines    map[string]legacyBaseline         `yaml:"baselines,omitempty"`
-}
-
-type legacyBaseline struct {
-	Input     string  `yaml:"input"`
-	Output    string  `yaml:"output"`
-	Measure   string  `yaml:"measure"`
-	Absolute  float64 `yaml:"absolute,omitempty"`
-	Relative  float64 `yaml:"relative,omitempty"`
-	Native    string  `yaml:"native"`
-	Variation string  `yaml:"variation"`
-}
-
 // convertAdapterExtension writes the entry an extension folder describes. The
 // entry key is the extension's name, so its work identity (extension:NAME),
 // and the production approvals keyed by it, stay the same.
 func convertAdapterExtension(root, folder string, targets []myce.ExecutionTarget, used map[myce.ExecutionTarget]bool) (string, map[string]any, []error) {
-	var e legacyExtensionFile
+	var e myce.LegacyExtensionFile
 	entry, err := readConversionYAML(filepath.Join(folder, "extension.yaml"), &e)
 	if err != nil {
 		return "", nil, []error{err}
@@ -488,7 +439,7 @@ func validateConvertedEntry(entry map[string]any) error {
 // Check every explicit native file reference, collecting missing bytes rather
 // than allowing the first missing baseline/lock to hide the rest. Command names
 // and arbitrary argv are never interpreted as guessed filenames.
-func missingConversionBytes(folder string, e legacyExtensionFile) []error {
+func missingConversionBytes(folder string, e myce.LegacyExtensionFile) []error {
 	names := map[string]bool{}
 	command := func(argv []string) {
 		for _, value := range argv {
@@ -499,7 +450,7 @@ func missingConversionBytes(folder string, e legacyExtensionFile) []error {
 			}
 		}
 	}
-	baselines := func(values map[string]legacyBaseline) {
+	baselines := func(values map[string]myce.LegacyBaseline) {
 		for _, b := range values {
 			names[b.Input], names[b.Output] = true, true
 		}

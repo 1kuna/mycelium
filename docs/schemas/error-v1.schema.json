@@ -43,6 +43,8 @@
         "artifact_unknown",
         "result_expired",
         "extension_retired",
+        "extension_version_conflict",
+        "extension_invalid",
         "environment_unknown",
         "job_id_ambiguous",
         "policy_revision_conflict",

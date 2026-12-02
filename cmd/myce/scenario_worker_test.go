@@ -45,6 +45,7 @@ func TestScenarioWorker(t *testing.T) {
 			runWorkerSourceScenario(t, client, root, runCLI)
 		case "production-variant":
 			runWorkerVariantScenario(t, root, runCLI, client.URL)
+			runWorkerRegisteredExtension(t, root, runCLI, client.URL)
 		default:
 			t.Fatalf("unknown dev worker scenario %q", scenarioName)
 		}
@@ -537,6 +538,56 @@ entries:
 	}
 	if data, err := os.ReadFile(filepath.Join(root, "production-outputs", "result.txt")); err != nil || string(data) != "rendered" {
 		t.Fatal("production output", string(data), err)
+	}
+}
+
+// For one release a previous-release extension folder still registers, with
+// the extension_deprecated finding, and a job naming it runs as an entry job.
+func runWorkerRegisteredExtension(t *testing.T, root string, runCLI func(string, ...string) ([]byte, error), queue string) {
+	folder := filepath.Join(root, "legacy")
+	if err := os.MkdirAll(folder, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for name, contents := range map[string]string{
+		"extension.yaml": fmt.Sprintf(`name: legacy-render
+version: '1'
+purpose: Previous-release folder
+outputs: [result.txt]
+variants:
+  - target: {os: %s, arch: %s, platform: cpu}
+    needs: {cpu_cores: 1, memory_gb: 1}
+    setup: [sh, '{extension}/setup.sh', '{cache}']
+    execution: {main: {command: [sh, '{extension}/run.sh']}}
+`, runtime.GOOS, runtime.GOARCH),
+		"setup.sh": `echo installed >> "$1/fonts"`,
+		"run.sh":   `test -z "$MYCE_TOKEN" && test "$(cat "$MYCE_EXTENSION_CACHE/fonts")" = installed && cat input.txt > result.txt`,
+	} {
+		if err := os.WriteFile(filepath.Join(folder, name), []byte(contents), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	out, err := runCLI(queue, "extension", "add", folder)
+	if err != nil || !strings.Contains(string(out), "extension_deprecated") || !strings.Contains(string(out), "myce adapter convert --extension") {
+		t.Fatalf("extension add: %v\n%s", err, out)
+	}
+	job := "name: legacy-page\nproject: scenarios\nextension: legacy-render@1\ninputs: {input.txt: fixture.txt}\n"
+	if err := os.WriteFile(filepath.Join(root, "legacy-job.yaml"), []byte(job), 0600); err != nil {
+		t.Fatal(err)
+	}
+	out, err = runCLI(queue, "submit", "legacy-job.yaml", "--files-from", root)
+	if err != nil {
+		t.Fatalf("submit naming the registration: %v\n%s", err, out)
+	}
+	id := strings.TrimSpace(string(out))
+	if out, err = runCLI(queue, "wait", id); err != nil {
+		t.Fatalf("wait: %v\n%s", err, out)
+	}
+	dest := filepath.Join(root, "legacy-outputs")
+	if out, err = runCLI(queue, "result", id, "--out", dest); err != nil {
+		t.Fatalf("result: %v\n%s", err, out)
+	}
+	if data, err := os.ReadFile(filepath.Join(dest, "result.txt")); err != nil || string(data) != "rendered" {
+		t.Fatalf("registered extension result = %q (%v)", data, err)
 	}
 }
 

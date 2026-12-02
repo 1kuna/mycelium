@@ -130,9 +130,20 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 		respond(w, owners, err)
 	})
 	a.registerAttemptFiles(mux)
-	// Previous-release clients registering an extension get the convert command.
+	// For one release, a translatable registration is stored with the
+	// extension_deprecated finding; the queue reads only its folder files.
 	mux.HandleFunc("POST /api/extensions", func(w http.ResponseWriter, r *http.Request) {
-		respond(w, nil, extensionRetired("", "", "nothing registers extensions any more"))
+		var body map[string]json.RawMessage
+		if !decode(w, r, &body) {
+			return
+		}
+		var files map[string][]byte
+		if err := json.Unmarshal(body["files"], &files); err != nil || len(files) == 0 {
+			respond(w, nil, rejectFieldRule("extension_invalid", errors.New("registration requires the extension folder files")))
+			return
+		}
+		registration, err := a.Queue.RegisterLegacyExtension(files, r.Context())
+		respondOperation(w, registration, err, "extension_invalid")
 	})
 	mux.HandleFunc("GET /api/usage", func(w http.ResponseWriter, r *http.Request) {
 		d, e := time.ParseDuration(r.URL.Query().Get("since"))
@@ -1028,7 +1039,7 @@ func requestDecodeRefused(err error) bool {
 
 // These POSTs change nothing, or replay identically (an extension registration
 // is keyed by its digest), so overload refusals retry under Retry-After.
-var replaySafePost = map[string]bool{"/api/resolve": true, "/api/files/preflight": true}
+var replaySafePost = map[string]bool{"/api/resolve": true, "/api/files/preflight": true, "/api/extensions": true}
 
 func (c Client) callOnce(ctx context.Context, method, path string, in, out any) error {
 	return c.queueRequestClient().callOnceShared(ctx, method, path, in, out, "")
@@ -1234,7 +1245,7 @@ func (c Client) callOnceShared(ctx context.Context, method, path string, in, out
 			// These endpoints return their own sanitized validation reasons.
 			specificValidation := method == http.MethodPost && (path == "/api/jobs" || path == completionSubmitPath || path == "/api/resolve" ||
 				body.Code == "file_release_invalid" && (path == "/api/files/release/plan" || path == "/api/files/release/apply" || path == "/api/files/release/claim"))
-			if message := rejectionMessages[body.Code]; message != "" && body.Code != "extension_retired" && body.Code != "policy_revision_conflict" && body.Code != "shared_input_cache_capacity" && !specificValidation {
+			if message := rejectionMessages[body.Code]; message != "" && body.Code != "extension_retired" && body.Code != "extension_version_conflict" && body.Code != "policy_revision_conflict" && body.Code != "shared_input_cache_capacity" && !specificValidation {
 				e.Message = message
 			}
 		}

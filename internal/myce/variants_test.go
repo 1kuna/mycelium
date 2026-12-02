@@ -2,6 +2,7 @@ package myce
 
 import (
 	"errors"
+	"maps"
 	"runtime"
 	"slices"
 	"strings"
@@ -214,5 +215,76 @@ func TestStoredLegacyJobsTranslateAtLoad(t *testing.T) {
 	q = reopenQueue(t, q, clock)
 	if q.s.Jobs["live"].Spec.Work != "render" {
 		t.Fatal("translation not persisted")
+	}
+}
+
+func registrationFolder(target ExecutionTarget, extra string) map[string][]byte {
+	return map[string][]byte{
+		"extension.yaml": []byte(`name: render
+version: '307'
+purpose: Render pieces
+isolation: unsandboxed
+reason: needs host fonts
+default_class: experiment
+outputs: [result.json]
+` + extra + `variants:
+  - target: {os: ` + target.OS + `, arch: ` + target.Arch + `, platform: ` + target.Platform + `}
+    references:
+      extension:render: {input_shape: page, unit: pages, units: 1}
+    environments:
+      app: {backend: uv, python: '3.12', lock_file: env/requirements.txt}
+    needs: {cpu_cores: 1, memory_gb: 1}
+    execution:
+      main: {command: ['{env.app.python}', '{extension}/run.py'], environment: app}
+    check: ['{env.app.python}', '{extension}/check.py']
+    baselines:
+      extension:render: {input: in.json, output: out.json, measure: exact, native: fixture, variation: exact}
+`),
+		"run.py": []byte("print('ok')\n"), "check.py": []byte(""), "in.json": []byte("{}"), "out.json": []byte("{}"), "env/requirements.txt": []byte("pip==24.0\n"),
+	}
+}
+
+// For one release a translatable registration is stored, with the
+// extension_deprecated finding, and jobs naming it run as entry jobs.
+func TestTranslatableRegistrationIsKeptForOneRelease(t *testing.T) {
+	q, _ := fixture(t)
+	files := registrationFolder(localTarget("cpu"), "")
+	got, err := q.RegisterLegacyExtension(files)
+	if err != nil || !got.OK || got.Finding != "extension_deprecated" || len(got.Warnings) != 1 || !strings.Contains(got.Warnings[0], "myce adapter convert --extension") {
+		t.Fatalf("registration: %+v %v", got, err)
+	}
+	e := q.s.Extensions["render@307"]
+	if e.FilesRef == nil || e.Digest == "" || len(e.Variants) != 1 || e.Variants[0].Environments["app"].FilesRef == nil {
+		t.Fatalf("registration not frozen: %+v", e)
+	}
+	key := e.Variants[0].Environments["app"].Key
+	j := q.s.Jobs[submit(t, q, Spec{Name: "page", Project: "consumer", Extension: "render@307"}).ID]
+	if j.Spec.Work != "render" || j.Spec.VariantDigest != e.Digest || j.Spec.Variants[0].Environments["app"].Key != key {
+		t.Fatalf("job did not translate from the new registration: %+v", j.Spec)
+	}
+	if again, err := q.RegisterLegacyExtension(files); err != nil || !again.OK {
+		t.Fatal("identical re-add refused", err)
+	}
+	changed := maps.Clone(files)
+	changed["run.py"] = []byte("print('changed')\n")
+	var h *HTTPError
+	if _, err := q.RegisterLegacyExtension(changed); !errors.As(err, &h) || h.Code != "extension_version_conflict" {
+		t.Fatal("changed bytes under a frozen version accepted", err)
+	}
+}
+
+func TestUntranslatableRegistrationGetsTheConvertCommand(t *testing.T) {
+	q, _ := fixture(t)
+	assets := registrationFolder(localTarget("cpu"), "assets: {model.bin: {sha256: "+strings.Repeat("a", 64)+", size_bytes: 1}}\n")
+	flat := map[string][]byte{"extension.yaml": []byte("name: flat\nversion: '1'\npurpose: p\nplatforms: [cpu]\nkinds: [sample]\nmemory_gb: 1\nrun: [sh, run.sh]\n"), "run.sh": []byte("")}
+	for name, files := range map[string]map[string][]byte{"assets": assets, "flat": flat} {
+		_, err := q.RegisterLegacyExtension(files)
+		var h *HTTPError
+		if !errors.As(err, &h) || h.Code != "extension_retired" || !strings.Contains(h.Message, "myce adapter convert --extension") {
+			t.Errorf("%s: want extension_retired with the convert command, got %v", name, err)
+		}
+	}
+	if len(q.s.Extensions) != 0 {
+		t.Fatal("refused registration stored")
 	}
 }

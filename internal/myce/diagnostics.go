@@ -78,6 +78,8 @@ var rejectionMessages = map[string]string{
 	"request_failed":                        "request failed",
 	"file_release_invalid":                  "could not commit file expiry",
 	"extension_retired":                     "extensions are retired; convert the extension to an adapter entry with variants",
+	"extension_version_conflict":            "extension version is frozen; bump the version",
+	"extension_invalid":                     "extension folder or schema is invalid",
 	"environment_unknown":                   "unknown environment",
 	"job_id_ambiguous":                      "job ID prefix is ambiguous; use a longer ID",
 	"policy_revision_conflict":              "policy revision changed",

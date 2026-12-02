@@ -181,7 +181,7 @@ func RunWithJoiningDiscovery(args []string, probe myce.MachineProbe, joiningDisc
 	case "adapter":
 		return adapterCommand(ctx, options, os.Stdout, os.Stderr)
 	case "extension":
-		return errors.New("myce extension is retired: adapter entries with variants replace extensions (MY-22); convert each folder once with myce adapter convert --extension DIR --project PROJECT --out .mycelium/converted.yaml --apply, then run it with myce run --entry NAME (docs/adapter.md#move-extensions-to-entries)")
+		return extensionCommand(options, os.Stdout, os.Stderr)
 	case "device":
 		return deviceCommand(options, os.Stdout)
 	case "resolve-custodian-startup":
