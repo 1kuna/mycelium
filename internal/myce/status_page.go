@@ -205,7 +205,7 @@ var statusPage = template.Must(template.New("status").Parse(`<!doctype html>
     if (refreshing || document.hidden) return;
     refreshing = true;
     try {
-      const response = await fetch("/", {cache:"no-store", credentials:"same-origin"});
+      const response = await fetch(location.pathname + location.search, {cache:"no-store", credentials:"same-origin"});
 	      if (!response.ok) throw new Error("HTTP " + response.status);
       const doc = new DOMParser().parseFromString(await response.text(), "text/html");
       const next = doc.querySelector("#status-root"), current = document.querySelector("#status-root");

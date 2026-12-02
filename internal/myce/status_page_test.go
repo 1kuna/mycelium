@@ -53,3 +53,25 @@ func TestStatusPageRendersCompactStatus(t *testing.T) {
 		t.Error("refresh script must not read or send the fleet token")
 	}
 }
+
+// The usage page is the default page plus charts: same document and counts,
+// and its refresh reloads the selected URL rather than the plain page.
+func TestStatusPageUsageKeepsDocumentAndRefreshesItsURL(t *testing.T) {
+	q, _ := fixture(t)
+	submit(t, q, spec("experiment"))
+	header := func(body string) string {
+		start := strings.Index(body, "jobs: ")
+		if start < 0 {
+			t.Fatalf("page has no status header: %.400s", body)
+		}
+		return body[start : start+strings.Index(body[start:], "<")]
+	}
+	plain := statusViewResponse(t, q, "/")
+	usage := statusViewResponse(t, q, "/?sections=usage")
+	if header(usage) != header(plain) || !strings.Contains(header(plain), "1 current / 1 retained") {
+		t.Errorf("usage page header %q, default page header %q", header(usage), header(plain))
+	}
+	if !strings.Contains(usage, "fetch(location.pathname + location.search") {
+		t.Error("refresh must reload the selected page URL")
+	}
+}

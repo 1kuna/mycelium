@@ -87,7 +87,8 @@ func (a CLI) status(ctx context.Context, args []string) error {
 		return err
 	}
 
-	if *asJSON && query.Get("sections") != "" && !*history && !*sectionDetail {
+	compactEvidence := *asJSON && query.Get("sections") != "" && !*history && !*sectionDetail
+	if compactEvidence {
 		query.Set("compact_evidence", "true")
 	}
 	if *history {
@@ -121,6 +122,16 @@ func (a CLI) status(ctx context.Context, args []string) error {
 				return encoder.Encode(view)
 			}
 			return a.lines(view.Lines(*full))
+		}
+		if compactEvidence {
+			// Section JSON is the typed snapshot, so fields this release omits
+			// stay omitted whichever supported queue answered.
+			var snapshot myce.Snapshot
+			if err := json.Unmarshal(raw, &snapshot); err != nil {
+				return err
+			}
+			myce.SummarizeStatusEvidence(&snapshot)
+			return encoder.Encode(snapshot)
 		}
 		if !*asJSON && query.Get("sections") == "idle" {
 			var idle struct {

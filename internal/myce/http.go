@@ -156,20 +156,20 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 	})
 	mux.HandleFunc("GET /api/workers/{id}/events", a.workerEvent)
 	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
+		// Every page view is the default status document. A usage request adds
+		// the seven-day charts; it never replaces the document or its counts.
 		var view statusPageView
-		var err error
-		if len(r.URL.Query()) == 0 {
+		options, err := parseStatusOptions(r.URL.Query())
+		if err == nil {
 			var data string
 			if data, err = a.Queue.cachedCompactStatusJSON(r.Context()); err == nil {
 				err = json.Unmarshal([]byte(data), &view.CompactStatus)
 			}
-		} else {
-			var options statusOptions
-			if options, err = parseStatusOptions(r.URL.Query()); err == nil {
-				var s Snapshot
-				if s, err = a.Queue.publicStatusSnapshot(&options, r.Context()); err == nil {
-					view.CompactStatus, view.Usage = newCompactStatus(s), s.Usage
-				}
+		}
+		if err == nil && len(r.URL.Query()) != 0 && options.includes("usage") {
+			var s Snapshot
+			if s, err = a.Queue.publicStatusSnapshot(&statusOptions{jobs: "active", sections: []string{"usage"}}, r.Context()); err == nil {
+				view.Usage = s.Usage
 			}
 		}
 		if err != nil {
@@ -216,7 +216,7 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 				encoded, err = json.Marshal(newCompactStatus(snapshot))
 			} else if err == nil {
 				if options.compactEvidence {
-					summarizeStatusEvidence(&snapshot)
+					SummarizeStatusEvidence(&snapshot)
 				}
 				encoded, err = json.Marshal(snapshot)
 			}
