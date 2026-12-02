@@ -94,6 +94,7 @@ type ExecutionTarget struct {
 type Advanced struct {
 	Pin              *Pin       `json:"pin,omitempty"`
 	Disk             *DiskNeeds `json:"disk,omitempty"`
+	Exclusive        string     `json:"exclusive,omitempty"`
 	OutputDelivery   string     `json:"output_delivery,omitempty"`
 	Resumable        bool       `json:"resumable,omitempty"`
 	CheckpointPolicy string     `json:"checkpoint,omitempty"`

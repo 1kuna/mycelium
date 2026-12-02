@@ -1,0 +1,692 @@
+package placement_test
+
+import (
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"mycelium/internal/placement"
+	"mycelium/internal/scenario"
+)
+
+// harness is a stand-in queue over the consumer and worker HTTP seam. It
+// stores only facts (specs, states, attempts, reports, measurements and
+// files) and asks placement.Place for every start, stop, preparation and
+// waiting reason. It exists to drive the scenarios against the new planner
+// before the planner is wired into the queue.
+type harness struct {
+	mu    sync.Mutex
+	path  string
+	clock *scenario.Clock
+	facts
+}
+
+type facts struct {
+	Seq       int
+	Jobs      map[string]*job
+	Machines  map[string]*machine
+	History   map[string][]placement.Run
+	Blobs     map[string][]byte
+	Uploads   map[string]upload
+	Policy    json.RawMessage
+	PolicyRev uint64
+	Disabled  map[string]string // host/identity -> reason
+	DeviceRev uint64
+}
+
+type job struct {
+	ID       string
+	Spec     scenario.Spec
+	State    string
+	Queued   time.Time
+	Paused   bool
+	PauseRev uint64
+	Rev      uint64
+	Outputs  scenario.FileManifest
+	Attempts []attempt
+}
+
+type attempt struct {
+	placement.Attempt
+	Session string
+	StopAt  time.Time
+	Save    bool
+}
+
+type machine struct {
+	Report    scenario.Machine
+	Age       time.Duration
+	Preparing []placement.Preparation
+	Attempts  []scenario.AttemptReport
+}
+
+type upload struct {
+	SHA    string
+	Length int64
+}
+
+func openHarness(root string, clock *scenario.Clock) (scenario.Backend, error) {
+	h := &harness{path: filepath.Join(root, "facts.json"), clock: clock}
+	h.facts = facts{Jobs: map[string]*job{}, Machines: map[string]*machine{}, History: map[string][]placement.Run{},
+		Blobs: map[string][]byte{}, Uploads: map[string]upload{}, Disabled: map[string]string{}}
+	if data, err := os.ReadFile(h.path); err == nil {
+		if err := json.Unmarshal(data, &h.facts); err != nil {
+			return scenario.Backend{}, err
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return scenario.Backend{}, err
+	}
+	mux := http.NewServeMux()
+	route := func(pattern string, f func(*http.Request) (any, error)) {
+		mux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
+			h.mu.Lock()
+			out, err := f(r)
+			if err == nil {
+				err = h.save()
+			}
+			h.mu.Unlock()
+			var status httpStatus
+			switch {
+			case errors.As(err, &status):
+				w.WriteHeader(int(status))
+				return
+			case err != nil:
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(map[string]string{"code": "request_invalid", "error": err.Error()})
+				return
+			}
+			if raw, ok := out.(rawReply); ok {
+				for k, v := range raw.headers {
+					w.Header().Set(k, v)
+				}
+				w.WriteHeader(raw.status)
+				_, _ = w.Write(raw.body)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(out)
+		})
+	}
+	route("POST /api/jobs", h.submit)
+	route("GET /api/jobs/{id}", func(r *http.Request) (any, error) { return h.status(r.PathValue("id")) })
+	route("POST /api/jobs/{id}/{action}", h.control)
+	route("POST /api/wait", h.wait)
+	route("POST /api/workers/checkin", h.checkin)
+	route("POST /api/workers/launch", func(*http.Request) (any, error) { return nil, nil })
+	route("POST /api/workers/started", h.started)
+	route("POST /api/workers/complete", h.complete)
+	route("GET /api/policy", func(*http.Request) (any, error) {
+		return map[string]any{"revision": h.PolicyRev, "policy": h.Policy}, nil
+	})
+	route("PUT /api/policy", h.putPolicy)
+	route("POST /api/hosts/{host}/devices/maintenance", h.maintenance)
+	route("HEAD /api/files/blobs/{sha}", h.blob)
+	route("GET /api/files/blobs/{sha}", h.blob)
+	route("POST /api/files/uploads/", h.createUpload)
+	route("PATCH /api/files/uploads/{id}", h.patchUpload)
+	return scenario.Backend{Handler: mux, Tick: func() error { return nil }, Close: func() error { return nil }}, nil
+}
+
+type httpStatus int
+
+func (s httpStatus) Error() string { return http.StatusText(int(s)) }
+
+type rawReply struct {
+	status  int
+	headers map[string]string
+	body    []byte
+}
+
+func (h *harness) save() error {
+	data, err := json.Marshal(h.facts)
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(h.path, data, 0o600)
+}
+
+func decode(r *http.Request, v any) error { return json.NewDecoder(r.Body).Decode(v) }
+
+func (h *harness) submit(r *http.Request) (any, error) {
+	var s scenario.Spec
+	if err := decode(r, &s); err != nil {
+		return nil, err
+	}
+	// Submit validation belongs to the queue core, not the planner. These are
+	// just the refusals the placement scenarios exercise.
+	if s.Needs.HostMemoryGB < 0 || s.SizeHint != nil {
+		return nil, httpStatus(http.StatusBadRequest)
+	}
+	if p := s.Advanced; p != nil && p.Pin != nil {
+		category, detail, ok := strings.Cut(p.Pin.Reason, ":")
+		if !ok || strings.TrimSpace(detail) == "" || category != "architecture" && category != "data_residency" {
+			return nil, httpStatus(http.StatusBadRequest)
+		}
+	}
+	h.Seq++
+	j := &job{ID: fmt.Sprintf("%032x", h.Seq), Spec: s, State: "queued", Queued: h.clock.Now(), Rev: 1}
+	h.Jobs[j.ID] = j
+	return h.view(j), nil
+}
+
+func (h *harness) view(j *job) scenario.Job {
+	out := scenario.Job{ID: j.ID, State: j.State, PauseRevision: j.PauseRev, OutputRefs: j.Outputs}
+	if n := len(j.Attempts); n > 0 {
+		a := j.Attempts[n-1]
+		out.Attempt, out.Session = a.Number, a.Session
+		if a.Live {
+			out.Machine, out.AllocatedDevices = a.Machine, a.Devices
+			prior := 0.0
+			for _, earlier := range j.Attempts[:n-1] {
+				if earlier.Platform == a.Platform {
+					prior = max(prior, earlier.HighWaterRAM)
+				}
+			}
+			memory := map[string]any{"ram": map[string]any{"charge_gb": a.RAM, "prior_peak_gb": prior}}
+			if a.Card > 0 {
+				memory["card"] = map[string]any{"charge_gb": a.Card}
+			}
+			out.Memory, _ = json.Marshal(memory)
+		}
+		if j.State == "succeeded" {
+			out.Machine = a.Machine
+		}
+	}
+	return out
+}
+
+func (h *harness) status(id string) (any, error) {
+	j := h.Jobs[id]
+	if j == nil {
+		return nil, httpStatus(http.StatusNotFound)
+	}
+	out := h.view(j)
+	if j.State == "queued" || j.State == "paused" {
+		// Status is computed when asked, from the same plan.
+		reason := placement.Place(h.snapshot(), h.clock).Waiting[id]
+		out.Reason = reason.String()
+		out.Hold = &struct {
+			Kind  string `json:"kind"`
+			Owner string `json:"owner"`
+			Next  string `json:"next"`
+		}{Kind: reason.Code, Next: string(reason.Kind)}
+	}
+	return out, nil
+}
+
+func (h *harness) control(r *http.Request) (any, error) {
+	j := h.Jobs[r.PathValue("id")]
+	if j == nil {
+		return nil, httpStatus(http.StatusNotFound)
+	}
+	switch r.PathValue("action") {
+	case "pause":
+		if j.State != "queued" {
+			return nil, httpStatus(http.StatusConflict)
+		}
+		j.Paused, j.State = true, "paused"
+		j.PauseRev++
+	case "resume":
+		var in scenario.ResumeJobRequest
+		if err := decode(r, &in); err != nil {
+			return nil, err
+		}
+		if !j.Paused || in.IfRevision != j.PauseRev {
+			return nil, httpStatus(http.StatusConflict)
+		}
+		j.Paused, j.State = false, "queued"
+		j.PauseRev++
+	default:
+		return nil, httpStatus(http.StatusNotFound)
+	}
+	j.Rev++
+	return h.view(j), nil
+}
+
+func (h *harness) wait(r *http.Request) (any, error) {
+	var in scenario.WaitRequest
+	if err := decode(r, &in); err != nil {
+		return nil, err
+	}
+	var out scenario.WaitReply
+	for _, id := range in.IDs {
+		if j := h.Jobs[id]; j != nil {
+			out.Jobs = append(out.Jobs, scenario.WaitState{ID: id, State: j.State, Revision: j.Rev})
+		}
+	}
+	return out, nil
+}
+
+func (h *harness) putPolicy(r *http.Request) (any, error) {
+	var in struct {
+		Expected uint64          `json:"expected_revision"`
+		Policy   json.RawMessage `json:"policy"`
+	}
+	if err := decode(r, &in); err != nil {
+		return nil, err
+	}
+	if in.Expected != h.PolicyRev {
+		return nil, httpStatus(http.StatusConflict)
+	}
+	h.Policy = in.Policy
+	h.PolicyRev++
+	return nil, nil
+}
+
+func (h *harness) maintenance(r *http.Request) (any, error) {
+	var in struct {
+		Action, Platform, Identity, Reason string
+		IfRevision                         *uint64 `json:"if_revision"`
+	}
+	if err := decode(r, &in); err != nil {
+		return nil, err
+	}
+	if in.IfRevision == nil || *in.IfRevision != h.DeviceRev {
+		return nil, httpStatus(http.StatusConflict)
+	}
+	key := r.PathValue("host") + "/" + in.Identity
+	switch in.Action {
+	case "disable":
+		h.Disabled[key] = "disabled: " + in.Reason
+	case "enable":
+		delete(h.Disabled, key)
+	default:
+		return nil, httpStatus(http.StatusBadRequest)
+	}
+	h.DeviceRev++
+	return nil, nil
+}
+
+func (h *harness) blob(r *http.Request) (any, error) {
+	data, ok := h.Blobs[r.PathValue("sha")]
+	if !ok {
+		return nil, httpStatus(http.StatusNotFound)
+	}
+	if r.Method == http.MethodHead {
+		return rawReply{status: http.StatusOK}, nil
+	}
+	return rawReply{status: http.StatusOK, body: data}, nil
+}
+
+func (h *harness) createUpload(r *http.Request) (any, error) {
+	length, err := strconv.ParseInt(r.Header.Get("Upload-Length"), 10, 64)
+	if err != nil {
+		return nil, err
+	}
+	var sha string
+	for _, pair := range strings.Split(r.Header.Get("Upload-Metadata"), ",") {
+		if k, v, ok := strings.Cut(pair, " "); ok && k == "sha256" {
+			sha = string(mustBase64(v))
+		}
+	}
+	h.Seq++
+	id := strconv.Itoa(h.Seq)
+	h.Uploads[id] = upload{SHA: sha, Length: length}
+	if length == 0 {
+		h.Blobs[sha] = nil
+	}
+	return rawReply{status: http.StatusCreated, headers: map[string]string{"Location": "/api/files/uploads/" + id}}, nil
+}
+
+func (h *harness) patchUpload(r *http.Request) (any, error) {
+	u, ok := h.Uploads[r.PathValue("id")]
+	if !ok {
+		return nil, httpStatus(http.StatusNotFound)
+	}
+	data, err := io.ReadAll(r.Body)
+	if err != nil {
+		return nil, err
+	}
+	sum := sha256.Sum256(data)
+	if hex.EncodeToString(sum[:]) != u.SHA || int64(len(data)) != u.Length {
+		return nil, httpStatus(http.StatusBadRequest)
+	}
+	h.Blobs[u.SHA] = data
+	delete(h.Uploads, r.PathValue("id"))
+	return rawReply{status: http.StatusNoContent}, nil
+}
+
+// live finds the job's live attempt for a worker's execution report.
+func (h *harness) live(e scenario.Execution) (*job, *attempt) {
+	j := h.Jobs[e.ID]
+	if j == nil || len(j.Attempts) == 0 {
+		return nil, nil
+	}
+	a := &j.Attempts[len(j.Attempts)-1]
+	if a.Number != e.Attempt || !a.Live {
+		return nil, nil
+	}
+	return j, a
+}
+
+func (h *harness) started(r *http.Request) (any, error) {
+	var in scenario.Result
+	if err := decode(r, &in); err != nil {
+		return nil, err
+	}
+	j, a := h.live(in.Execution)
+	if a == nil {
+		return nil, httpStatus(http.StatusConflict)
+	}
+	a.Started, j.State = h.clock.Now(), "running"
+	j.Rev++
+	return nil, nil
+}
+
+func (h *harness) complete(r *http.Request) (any, error) {
+	var in scenario.Result
+	if err := decode(r, &in); err != nil {
+		return nil, err
+	}
+	j, a := h.live(in.Execution)
+	if a == nil {
+		return nil, httpStatus(http.StatusConflict)
+	}
+	a.Live = false
+	switch {
+	case in.Success:
+		j.State, j.Outputs = "succeeded", in.OutputRefs
+		if p := in.MemoryPeak; p != nil && p.Learned != nil && p.Learned.RAM.Complete {
+			run := placement.Run{Platform: a.Platform, RAM: p.Learned.RAM.PeakGB, Took: h.clock.Now().Sub(a.Started)}
+			if p.Learned.Card.Complete {
+				run.Card = p.Learned.Card.PeakGB
+			}
+			key := workKey(j.Spec)
+			h.History[key] = append(h.History[key], run)
+		}
+	case a.Stopping:
+		// A confirmed release requeues the work without charging it.
+		j.State, a.Ended = "queued", a.StopCause
+	default:
+		j.State = "failed"
+	}
+	a.Stopping = false
+	j.Rev++
+	return nil, nil
+}
+
+func workKey(s scenario.Spec) string {
+	return strings.Join(append([]string{s.Project, s.Name}, s.Run.Command...), "\x00")
+}
+
+func (h *harness) checkin(r *http.Request) (any, error) {
+	var c scenario.Checkin
+	if err := decode(r, &c); err != nil {
+		return nil, err
+	}
+	now := h.clock.Now()
+	id := c.Machine.ID
+	m := h.Machines[id]
+	if m == nil {
+		m = &machine{}
+		h.Machines[id] = m
+	}
+	if c.Fresh {
+		// A fresh worker process lost every attempt of its previous session.
+		for _, j := range h.Jobs {
+			if n := len(j.Attempts); n > 0 && j.Attempts[n-1].Live && j.Attempts[n-1].Machine == id && j.Attempts[n-1].Session != c.Machine.Session {
+				j.Attempts[n-1].Live, j.Attempts[n-1].Ended, j.State = false, "lost", "queued"
+				j.Rev++
+			}
+		}
+	}
+	m.Report, m.Age, m.Attempts = c.Machine, 0, c.Attempts
+	if c.Machine.MemoryShadow != nil {
+		m.Age = c.Machine.MemoryShadow.Age
+		if v := r.Header.Get("X-Myce-Memory-Stop-Sample-Age"); v != "" {
+			m.Age, _ = time.ParseDuration(v)
+		}
+	}
+	m.Preparing = slices.DeleteFunc(m.Preparing, func(p placement.Preparation) bool {
+		return slices.Contains(c.Machine.Environments, p.Environment)
+	})
+	snapshot := h.snapshot()
+	// Attempt high-waters are facts: keep the largest each pool has shown.
+	for i := range snapshot.Machines {
+		pm := &snapshot.Machines[i]
+		if pm.ID != id {
+			continue
+		}
+		for _, j := range h.Jobs {
+			n := len(j.Attempts)
+			if n == 0 || !j.Attempts[n-1].Live || j.Attempts[n-1].Machine != id {
+				continue
+			}
+			a := &j.Attempts[n-1]
+			key := placement.AttemptKey{Job: j.ID, Attempt: a.Number}
+			if u := pm.RAM.Usage[key]; u.Sampled {
+				a.HighWaterRAM = max(a.HighWaterRAM, u.HighWater, u.Footprint)
+			}
+			for _, card := range pm.Cards {
+				if u := card.Usage[key]; u.Sampled && slices.Contains(a.Devices, card.ID) {
+					a.HighWaterCard = max(a.HighWaterCard, u.HighWater, u.Footprint)
+				}
+			}
+		}
+	}
+	plan := placement.Place(h.snapshot(), h.clock)
+	var reply scenario.Reply
+	for _, s := range plan.Stops {
+		j := h.Jobs[s.Job]
+		a := &j.Attempts[len(j.Attempts)-1]
+		a.Stopping, a.StopCause, a.StopFor, a.StopAt, a.Save = true, s.Cause, s.For, now.Add(s.Grace), s.Save
+		j.State = "stopping"
+		j.Rev++
+	}
+	for _, s := range plan.Starts {
+		if s.Machine != id {
+			continue
+		}
+		j := h.Jobs[s.Job]
+		a := attempt{Session: c.Machine.Session, Attempt: placement.Attempt{Number: len(j.Attempts) + 1, Machine: id, Platform: s.Platform,
+			Devices: s.Devices, Cores: s.Cores, RAM: s.RAM, Card: s.Card, Started: now, Live: true}}
+		j.Attempts = append(j.Attempts, a)
+		j.State = "running"
+		j.Rev++
+		out := h.view(j)
+		reply.Attempts = append(reply.Attempts, scenario.AttemptDirective{Execution: scenario.Execution{ID: j.ID, Attempt: a.Number}, Job: &out})
+	}
+	for _, p := range plan.Prepares {
+		if p.Machine != id {
+			continue
+		}
+		m.Preparing = append(m.Preparing, placement.Preparation{Environment: p.Environment, Job: p.Job, Cores: p.Cores})
+		reply.EnvironmentPlan = append(reply.EnvironmentPlan, struct {
+			Key    string              `json:"key"`
+			Launch scenario.HostLaunch `json:"launch"`
+		}{p.Environment, scenario.HostLaunch{Kind: "environment", Key: p.Environment, Attempt: "1", Machine: id, Session: c.Machine.Session, Demand: p.Job}})
+	}
+	for _, j := range h.Jobs {
+		n := len(j.Attempts)
+		if n == 0 || !j.Attempts[n-1].Live || !j.Attempts[n-1].Stopping || j.Attempts[n-1].Machine != id {
+			continue
+		}
+		a := j.Attempts[n-1]
+		stop, _ := json.Marshal(map[string]string{"cause": a.StopCause, "demand": a.StopFor, "victim": j.ID})
+		raw := json.RawMessage(stop)
+		reply.Attempts = append(reply.Attempts, scenario.AttemptDirective{Execution: scenario.Execution{ID: j.ID, Attempt: a.Number},
+			Stop: true, Kill: !now.Before(a.StopAt), GraceSeconds: max(0, a.StopAt.Sub(now).Seconds()), SaveAndExit: a.Save, PriorityStop: &raw})
+	}
+	return reply, nil
+}
+
+// snapshot turns the stored facts into the planner's input.
+func (h *harness) snapshot() placement.Snapshot {
+	var s placement.Snapshot
+	var policy struct {
+		Tiers []struct {
+			Name      string   `json:"name"`
+			Selectors []string `json:"selectors"`
+		} `json:"tiers"`
+		Projects map[string]struct {
+			Weight        float64 `json:"weight"`
+			MaxConcurrent int     `json:"max_concurrent"`
+		} `json:"projects"`
+	}
+	_ = json.Unmarshal(h.Policy, &policy)
+	for _, t := range policy.Tiers {
+		s.Policy.Tiers = append(s.Policy.Tiers, placement.Tier{Name: t.Name, Selectors: t.Selectors})
+	}
+	s.Policy.Projects = map[string]placement.Project{}
+	for name, p := range policy.Projects {
+		s.Policy.Projects[name] = placement.Project{Weight: p.Weight, MaxConcurrent: p.MaxConcurrent}
+	}
+	ids := make([]string, 0, len(h.Machines))
+	for id := range h.Machines {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	for _, id := range ids {
+		s.Machines = append(s.Machines, h.machine(h.Machines[id]))
+	}
+	jobs := make([]string, 0, len(h.Jobs))
+	for id := range h.Jobs {
+		jobs = append(jobs, id)
+	}
+	slices.Sort(jobs)
+	for _, id := range jobs {
+		j := h.Jobs[id]
+		if j.State == "succeeded" || j.State == "failed" {
+			continue
+		}
+		s.Jobs = append(s.Jobs, h.job(j))
+	}
+	return s
+}
+
+const gib = 1 << 30
+
+func (h *harness) machine(m *machine) placement.Machine {
+	rep := m.Report
+	pm := placement.Machine{ID: rep.ID, Slots: rep.MaxJobs, Builder: rep.EnvironmentBuilder, Environments: rep.Environments,
+		Preparing: m.Preparing}
+	if p := rep.CapabilityProfile; p != nil {
+		pm.OS, pm.Arch, pm.Cores = p.OS, p.Arch, p.LogicalCPUs
+	}
+	pm.RAM = placement.Pool{Free: rep.HostAvailableMemoryGB, Capacity: rep.HostMemoryBudgetGB, Usage: map[placement.AttemptKey]placement.Usage{},
+		Unknown: !rep.HostMemoryMeasured || rep.MemoryShadow == nil && slices.Contains(rep.Capabilities, "sampled_memory_pool_v1")}
+	if pm.RAM.Capacity == 0 && rep.CapabilityProfile != nil {
+		pm.RAM.Capacity = float64(rep.CapabilityProfile.SystemMemoryBytes) / gib
+	}
+	for _, a := range m.Attempts {
+		if u := a.Memory; u != nil && u.FootprintGB != nil {
+			pm.RAM.Usage[placement.AttemptKey{Job: a.ID, Attempt: a.Attempt}] = placement.Usage{Footprint: *u.FootprintGB, HighWater: *u.FootprintGB, Sampled: true}
+		}
+	}
+	pools := map[string]scenario.MemoryPool{}
+	if rep.MemoryShadow != nil {
+		for _, p := range rep.MemoryShadow.Pools {
+			pools[p.Name] = p
+		}
+	}
+	// The worker's check-in period is one second; an older sample is stale.
+	stale := m.Age > time.Second
+	pool := func(dst *placement.Pool, p scenario.MemoryPool) {
+		dst.Capacity, dst.Stale = p.CapacityGB, stale
+		if p.FreeGB != nil && !stale {
+			dst.Free, dst.Forecast = *p.FreeGB, p.ForecastFreeGB
+		} else {
+			dst.Free -= p.KeepGB
+		}
+		for _, a := range p.Attempts {
+			if a.FootprintGB != nil {
+				dst.Usage[placement.AttemptKey{Job: a.ID, Attempt: a.Attempt}] = placement.Usage{Footprint: *a.FootprintGB, HighWater: max(a.HighWaterGB, *a.FootprintGB), Sampled: true}
+			}
+		}
+	}
+	if p, ok := pools["ram"]; ok {
+		pool(&pm.RAM, p)
+	}
+	devices := rep.Devices
+	if len(devices) == 0 && rep.GPU != "" && rep.GPU != "cpu" {
+		devices = []scenario.Device{{ID: "0", Platform: rep.GPU, Unified: rep.UnifiedMemory, TotalMemoryGB: rep.TotalMemoryGB, FreeMemoryGB: rep.FreeMemoryGB}}
+	}
+	for _, d := range devices {
+		c := placement.Card{ID: d.ID, Backend: d.Platform, Unified: d.Unified || d.MemoryMode == "unified", OffReason: d.Reason}
+		if reason, ok := h.Disabled[rep.HostID+"/"+d.Identity]; ok {
+			c.OffReason = reason
+		}
+		c.Off = c.OffReason != ""
+		c.Pool = placement.Pool{Free: d.FreeMemoryGB - d.ReserveGB, Capacity: d.BudgetGB, Usage: map[placement.AttemptKey]placement.Usage{}}
+		if c.Capacity == 0 {
+			c.Capacity = d.TotalMemoryGB
+		}
+		for _, a := range m.Attempts {
+			if u := a.Memory; u != nil && u.DeviceGB != nil {
+				c.Usage[placement.AttemptKey{Job: a.ID, Attempt: a.Attempt}] = placement.Usage{Footprint: *u.DeviceGB, HighWater: *u.DeviceGB, Sampled: true}
+			}
+		}
+		if p, ok := pools["card/"+d.ID]; ok {
+			pool(&c.Pool, p)
+		}
+		pm.Cards = append(pm.Cards, c)
+	}
+	for _, v := range rep.DiskVolumes {
+		pm.Disks = append(pm.Disks, placement.Disk{ID: v.ID, Free: float64(v.FreeBytes) / gib, Floor: float64(v.PayloadFloorBytes) / gib})
+	}
+	return pm
+}
+
+func (h *harness) job(j *job) placement.Job {
+	s := j.Spec
+	pj := placement.Job{ID: j.ID, Project: s.Project, Class: s.Class, QueuedAt: j.Queued, Paused: j.Paused, History: h.History[workKey(s)]}
+	if pj.Class == "" {
+		pj.Class = "experiment"
+	}
+	n := &pj.Needs
+	switch {
+	case len(s.Needs.Platform.Required) > 0:
+		n.Backends = s.Needs.Platform.Required
+	case s.Needs.Platform.Any:
+		n.Backends = []string{"any"}
+	}
+	n.Cores, n.MinRAM, n.MinCard, n.CardHint = s.Needs.CPUCores, s.Needs.MinHostMemoryGB, s.Needs.MinDeviceMemoryGB, s.Needs.MemoryGB
+	for _, t := range s.Targets {
+		n.Targets = append(n.Targets, placement.Target{OS: t.OS, Arch: t.Arch})
+	}
+	if a := s.Advanced; a != nil {
+		pj.Resumable = a.Resumable
+		n.Exclusive = a.Exclusive
+		if a.Pin != nil {
+			n.Pin = placement.Pin{Machine: a.Pin.Host, Device: a.Pin.Device, Target: a.Pin.Target}
+		}
+		if a.Disk != nil {
+			n.Scratch = float64(a.Disk.MinScratchBytes) / gib
+		}
+	}
+	if s.Environment != nil {
+		data, _ := json.Marshal(s.Environment)
+		sum := sha256.Sum256(data)
+		pj.Environment = hex.EncodeToString(sum[:8])
+	}
+	if s.After != nil {
+		pj.Continuation = true
+		if up := h.Jobs[s.After.Job]; up == nil || up.State != "succeeded" {
+			pj.Upstream = s.After.Job
+		}
+	}
+	for _, a := range j.Attempts {
+		pj.Attempts = append(pj.Attempts, a.Attempt)
+	}
+	return pj
+}
+
+func mustBase64(v string) []byte {
+	data, err := base64.StdEncoding.DecodeString(v)
+	if err != nil {
+		panic(err)
+	}
+	return data
+}

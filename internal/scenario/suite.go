@@ -42,13 +42,15 @@ func (c *Clock) Advance(d time.Duration) {
 type Open func(root string, clock *Clock) (Backend, error)
 type suite struct{ open Open }
 
+type method struct {
+	name string
+	run  func(*testing.T)
+}
+
 // Run checks the same consumer and worker HTTP journeys against any backend.
 func Run(t *testing.T, open Open) {
 	s := suite{open: open}
-	for _, method := range []struct {
-		name string
-		run  func(*testing.T)
-	}{
+	for _, m := range []method{
 		{"Submit", s.submit}, {"RunAnywhere", s.runAnywhere}, {"Wait", s.wait},
 		{"Results", s.results}, {"Cancel", s.cancel}, {"Leave", s.leave},
 		{"Production", s.production}, {"SaveAndMove", s.saveAndMove},
@@ -56,7 +58,17 @@ func Run(t *testing.T, open Open) {
 		{"Placement", s.placement}, {"Waits", s.waits}, {"Memory", s.memory},
 		{"Files", s.files}, {"Efficiency", s.efficiency}, {"Admission", s.admission}, {"Custody", s.custody},
 	} {
-		t.Run(method.name, method.run)
+		t.Run(m.name, m.run)
+	}
+}
+
+// RunPlacement checks the placement, memory and custody promises the planner
+// rewrite keeps (plan item 4), plus whole-host exclusivity, which only the
+// rewrite implements until its swap.
+func RunPlacement(t *testing.T, open Open) {
+	s := suite{open: open}
+	for _, m := range []method{{"Admission", s.admission}, {"Custody", s.custody}, {"Exclusive", s.exclusive}} {
+		t.Run(m.name, m.run)
 	}
 }
 
