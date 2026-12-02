@@ -860,6 +860,7 @@ func (q *Queue) poolCapacityFailure(j *Job, m *Machine) string {
 }
 
 func (q *Queue) poolCustodyWaitingReason(j *Job, m *Machine) string {
+	candidateAlone := q.poolCustodyCandidateAlone(j, m)
 	var holders []string
 	for _, o := range q.hostObligations(hostID(m)) {
 		if !q.poolCustodyConflicts(j, m, o) {
@@ -868,8 +869,10 @@ func (q *Queue) poolCustodyWaitingReason(j *Job, m *Machine) string {
 		switch {
 		case o.Preparation:
 			holders = append(holders, "worker preparation")
-		default:
+		case candidateAlone:
 			holders = append(holders, fmt.Sprintf("job %s attempt %d", o.Result.ID, o.Result.Attempt))
+		default:
+			holders = append(holders, fmt.Sprintf("job %s attempt %d (%s)", o.Result.ID, o.Result.Attempt, q.poolCustodyHolderNote(j, m, o)))
 		}
 	}
 	if len(holders) == 0 {
@@ -878,10 +881,20 @@ func (q *Queue) poolCustodyWaitingReason(j *Job, m *Machine) string {
 	slices.Sort(holders)
 	waiting := strings.Join(slices.Compact(holders), ", ")
 	// Name the side that needs the pool alone (#2652): this job, or a holder.
-	if q.poolCustodyCandidateAlone(j, m) {
-		return "memory pool custody: this job needs its memory pool alone until it has a comparable memory measurement; waiting for " + waiting + " to release it"
+	// Exclusivity has several causes and the sizing keeps none of them, so
+	// the wording states the requirement and adds only what the history shows.
+	if candidateAlone {
+		return "memory pool custody: " + poolCustodyAloneWhy(j, m) + "; waiting for " + waiting + " to release it"
 	}
-	return "memory pool custody held alone by " + waiting
+	return "memory pool custody: waiting for " + waiting
+}
+
+func poolCustodyAloneWhy(j *Job, m *Machine) string {
+	why := "this job's sizing requires its memory pool alone"
+	if pressureStoppedBefore(j, j.Attempt+1) || legacyPoolPressureRetry(j, m) {
+		why += " (an earlier attempt was stopped for memory pressure)"
+	}
+	return why
 }
 
 // poolCustodyCandidateAlone mirrors the candidate side of poolCustodyConflicts.
@@ -891,6 +904,30 @@ func (q *Queue) poolCustodyCandidateAlone(j *Job, m *Machine) bool {
 		return pools.RAM.Alone || darwinFloorRAM(&pools)
 	}
 	return exclusiveRAM(pools) || pools.Card != nil && pools.Card.Alone
+}
+
+// poolCustodyHolderNote mirrors the holder side of poolCustodyConflicts for a
+// candidate that could share. On measured macOS an unreleased execution
+// without a matching sizing record conflicts because the queue can't tell
+// whether it needs the pool alone, not because it is known to.
+func (q *Queue) poolCustodyHolderNote(j *Job, m *Machine, o HostObligation) string {
+	const unknown = "no matching sizing record, so whether it needs the pool alone is unknown"
+	if memoryPools(j).MeasuredRAM && measuredDarwinMemory(m) {
+		r := o.Result
+		peer := q.s.Jobs[r.ID]
+		if peer == nil {
+			return unknown
+		}
+		for _, c := range peer.Copies {
+			if c.Attempt == r.Attempt && c.Machine == r.Machine && c.Session == r.Session {
+				return "holds the pool alone"
+			}
+		}
+		if r.Attempt != peer.Attempt || r.Machine != peer.Machine || r.Session != peer.Session {
+			return unknown
+		}
+	}
+	return "holds the pool alone"
 }
 
 func (q *Queue) poolCustodyAllows(j *Job, m *Machine) bool {
