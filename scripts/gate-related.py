@@ -77,6 +77,7 @@ INCIDENT_TESTS = {
                                         'native_isolation_refusal.go', 'worker.go'),  # #2597
     'memory_pools_test.go': ('memory_estimator.go', 'memory_expected.go', 'start_deadline.go'),  # #2599
     'launch_capacity_test.go': ('launch_capacity.go', 'start_deadline.go'),  # #2599
+    'checkpoint_stop_dev_test.go': ('queue.go',),  # #2637
 }
 for _consumer, _sources in INCIDENT_TESTS.items():
     for _source in _sources:
