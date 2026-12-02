@@ -120,6 +120,9 @@
         "output_delivery": {
           "type": "string"
         },
+        "pin": {
+          "$ref": "#/$defs/Pin"
+        },
         "portable": {
           "type": "boolean"
         },
@@ -5336,6 +5339,26 @@
       },
       "required": [
         "execution"
+      ],
+      "type": "object"
+    },
+    "Pin": {
+      "properties": {
+        "device": {
+          "type": "string"
+        },
+        "host": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        },
+        "target": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "reason"
       ],
       "type": "object"
     },

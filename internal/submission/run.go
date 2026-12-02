@@ -64,7 +64,7 @@ func Run(ctx context.Context, options Options, notices io.Writer) (*Receipt, err
 	root, p := options.Root, options.Entry
 	itemInputs, key := options.Inputs, options.Key
 	address, token := options.Address, options.Token
-	plan, err := authoring.PlanSubmission(ctx, root, p, options.Recipe, options.Args, itemInputs, options.Overrides, notices)
+	plan, err := authoring.PlanSubmission(ctx, root, p, options.Recipe, options.Args, itemInputs, options.Overrides)
 	if err != nil {
 		return nil, err
 	}

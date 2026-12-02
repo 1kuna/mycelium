@@ -93,8 +93,8 @@ advanced:
 | `start_window` / `start_by` | Production: 150 s | Production must start within this (at most 1 h), or by an absolute time |
 | `give_up_at` | None | Expire if still queued at this time |
 | `require_target` | `false` | Refuse submission unless a qualified target could ever fit it |
-| `allowed_machines`, `excluded_machines` | Any | Machine-name lists, for real hardware requirements only |
-| `requirement_reasons` | None | Why a minimum or restriction exists |
+| `pin` | None | `{host \| device \| target: X, reason: "architecture: …"}`: the one hard placement pin |
+| `requirement_reasons` | None | Why a resource minimum or required backend exists |
 | `resume_compatibility` | Same target | Targets whose checkpoints resume on each other |
 | `preemptible` | `false` | A non-resumable experiment that may restart from scratch to free a scarce host |
 | `isolation` | Unsandboxed | `ci` or `sandboxed` ([native isolation](native-isolation.md)) |

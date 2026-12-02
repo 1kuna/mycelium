@@ -25,18 +25,30 @@ type SelectedEntry struct {
 
 var advancedNoted sync.Map
 
-// FoldAdvanced applies the MY-54 advanced section to an authored spec
-// and notes deprecated top-level placement on stderr, once per source.
-// Top-level placement is accepted for one release.
+// FoldAdvanced applies the MY-54 advanced section to an authored spec, drops
+// host lists that only steer placement, and notes deprecated fields on stderr,
+// once per source. Both deprecations are accepted for one release.
 func FoldAdvanced(source string, s *myce.Spec) error {
+	var pin *myce.Pin
+	if s.Advanced != nil {
+		pin = s.Advanced.Pin
+	}
 	deprecated, err := s.FoldAdvanced()
 	if err != nil {
 		return err
 	}
+	notes := s.DropPlacementPreferences(pin)
+	if len(deprecated) == 0 && len(notes) == 0 {
+		return nil
+	}
+	if _, seen := advancedNoted.LoadOrStore(source, true); seen {
+		return nil
+	}
 	if len(deprecated) > 0 {
-		if _, seen := advancedNoted.LoadOrStore(source, true); !seen {
-			fmt.Fprintf(os.Stderr, "myce: %s: top-level %s is deprecated; move it under advanced: (accepted for one release, MY-54)\n", source, strings.Join(deprecated, ", "))
-		}
+		fmt.Fprintf(os.Stderr, "myce: %s: top-level %s is deprecated; move it under advanced: (accepted for one release, MY-54)\n", source, strings.Join(deprecated, ", "))
+	}
+	for _, note := range notes {
+		fmt.Fprintf(os.Stderr, "myce: %s: %s\n", source, note)
 	}
 	return nil
 }
@@ -45,12 +57,4 @@ func Digest(value any) string {
 	b, _ := json.Marshal(value)
 	h := sha256.Sum256(b)
 	return hex.EncodeToString(h[:])
-}
-
-func (p SelectedEntry) PlacementAdvisories() []string {
-	var variants []myce.ExtensionVariant
-	if p.Native != nil {
-		variants = p.Native.Variants
-	}
-	return myce.PlacementAdvisories(p.Spec, p.RequirementReasons, variants...)
 }

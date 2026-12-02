@@ -152,12 +152,21 @@ Submit every stage you know about now. See
 
 ## Placement restrictions
 
-`allowed_machines`, host exclusions, `targets` and `needs.gpu.devices` are
-preferences: Mycelium may still use another compatible worker. To make one a
-hard pin, set `advanced.requirement_reasons` with key `host`, `device`,
-`target` or `platform` and a value of `"architecture: WHY"` or
-`"data_residency: WHY"`. Waiting, urgency, a past incident or a familiar
-machine are not reasons. If a setting blocks placement, status and wait
+Mycelium chooses the machine. State what the work needs (`needs.platform`
+lists the backends it accepts) and let any fitting machine take it. When the
+work truly needs one machine, device or target, pin it, with the reason:
+
+```yaml
+advanced:
+  pin: {host: NAME, reason: "data_residency: the raw recordings may not leave this machine"}
+```
+
+A pin names exactly one of `host`, `device` or `target` (`os/arch/platform`,
+such as `linux/amd64/cuda`). The reason starts with `architecture:` or
+`data_residency:`. Waiting, urgency, a past incident or a familiar machine are
+not reasons. For one release the submitter still accepts the old forms: it
+drops `allowed_machines` and `excluded_machines` that have no reason, with a
+note, and keeps reasoned ones. If a setting blocks placement, status and wait
 show `placement_blocked` with the fix and a requeue command. Never set
 `MYCE_DEVICE` yourself.
 

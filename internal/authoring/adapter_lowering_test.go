@@ -96,15 +96,8 @@ func TestAdapterNativeRecipeBeforeResultWrapping(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if advice := p.PlacementAdvisories(); len(advice) != 1 || !strings.HasPrefix(advice[0], "Device pin") {
-		t.Fatal("lowered native device pin bypassed advice", advice)
-	}
 	if got := p.Native.Variants[0].Needs.GPU.Devices; len(got) != 1 || got[0] != "0" {
-		t.Fatal("advice changed native device restriction", got)
-	}
-	p.RequirementReasons = map[string]string{"device": "architecture: diagnostic requires this physical device"}
-	if advice := p.PlacementAdvisories(); len(advice) != 0 {
-		t.Fatal("native device exception ignored", advice)
+		t.Fatal("lowering changed native device restriction", got)
 	}
 	conflict := e
 	conflict.Targets = append(slices.Clone(e.Targets), myce.ExecutionTarget{OS: "darwin", Arch: "arm64", Platform: "metal"})

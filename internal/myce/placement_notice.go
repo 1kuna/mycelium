@@ -191,7 +191,7 @@ func (q *Queue) placementNoticeProbe(j *Job, m *Machine) (Job, []string, []strin
 	}
 	if !s.allowsMachine(m.ID) && s.ExtensionCheck == nil {
 		if !machineAllowed(s.AllowedMachines, m.ID) {
-			fix := "Add a qualified allowed worker if architecture or residency still requires this pin. Otherwise remove allowed_machines and requirement_reasons.host."
+			fix := "Pin a qualified worker if architecture or residency still requires one. Otherwise remove the host pin (advanced.pin, or allowed_machines with requirement_reasons.host)."
 			if field := workerLocalPlacementPath(*s); field != "" {
 				fix = field + " uses a worker-local absolute path. " + StagingFix + " Write outputs relative to the job's working directory. Remove allowed_machines after staging, or record the data residency reason if the files must stay there."
 			}

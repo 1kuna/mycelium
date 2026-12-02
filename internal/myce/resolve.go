@@ -113,7 +113,6 @@ func (q *Queue) ResolveContext(ctx context.Context, req ResolveRequest) (Resolve
 		"Read-only: no job, upload, build, reservation or placement change. Eligibility uses permanent capacity; current load decides when work starts. Submission revalidates everything.",
 	}}
 	q.resolveFileInputs(ctx, req, &r)
-	r.Notes = append(r.Notes, PlacementAdvisories(s, req.RequirementReasons)...)
 	if plainMemoryWork(s) && s.Needs.Memory == "auto" && s.ProfileMemory == "" {
 		r.Notes = append(r.Notes, "Auto memory learns from accepted samples of the same identity: project, name, exact command, environment and inputs. Changing a name, command argument or input can start a new identity; arbitrary arguments may change memory need. For comparable runs of one program with different items, use an adapter entry with a stable name/base command and pass item arguments after -- or files with --input. Leave memory_class omitted to share the entry's base memory class; use memory_class: per_item when item arguments or bytes change memory need. This is guidance, not a submission error.")
 	}
@@ -220,27 +219,18 @@ func (q *Queue) ResolveContext(ctx context.Context, req ResolveRequest) (Resolve
 			eligible++
 		}
 	}
-	if len(s.AllowedMachines) > 0 && !hardPlacementReason(s.RequirementReasons["host"]) {
-		targets := r.Targets
-		local := workerLocalPlacementPath(s) != ""
-		if local {
-			probe := *j
-			probe.Spec.AllowedMachines, probe.Spec.ExcludedMachines = nil, nil
-			targets = view.resolveTargets(&probe)
-		}
+	// An unreasoned host list binds only through a worker-local path.
+	if len(s.AllowedMachines) > 0 && !hardPlacementReason(s.RequirementReasons["host"]) && workerLocalPlacementPath(s) != "" {
+		probe := *j
+		probe.Spec.AllowedMachines, probe.Spec.ExcludedMachines = nil, nil
 		var extra []string
-		for _, t := range targets {
+		for _, t := range view.resolveTargets(&probe) {
 			if t.Eligible && !s.matchesHostPin(t.Machine) {
 				extra = append(extra, t.Machine)
 			}
 		}
 		if len(extra) > 0 {
-			extra = placementStrings(extra)
-			if local {
-				r.Findings = append(r.Findings, ResolveFinding{Field: "allowed_machines", Side: "submitter", Problem: "host pin limits a command with worker-local paths; staging would allow " + strings.Join(extra, ", "), Fix: StagingFix + " Write outputs relative to the job's working directory, then remove allowed_machines."})
-			} else {
-				r.Notes = append(r.Notes, "allowed_machines is a preference; eligible alternatives include "+strings.Join(extra, ", ")+".")
-			}
+			r.Findings = append(r.Findings, ResolveFinding{Field: "allowed_machines", Side: "submitter", Problem: "host pin limits a command with worker-local paths; staging would allow " + strings.Join(placementStrings(extra), ", "), Fix: StagingFix + " Write outputs relative to the job's working directory, then remove allowed_machines."})
 		}
 	}
 	if eligible == 0 && len(r.Targets) > 0 {

@@ -47,6 +47,10 @@ type Advanced struct {
 	MemoryLimitGB *float64   `json:"memory_limit_gb,omitempty" yaml:"memory_limit_gb,omitempty"`
 
 	// Placement exceptions. Mycelium places work; pins are situational (MY-31).
+	// Pin is the one way to require a machine. The host lists and
+	// requirement_reasons keys host, device and target are accepted for one
+	// release (single-path item 9).
+	Pin                *Pin              `json:"pin,omitempty" yaml:"pin,omitempty"`
 	AllowedMachines    []string          `json:"allowed_machines,omitempty" yaml:"allowed_machines,omitempty"`
 	ExcludedMachines   []string          `json:"excluded_machines,omitempty" yaml:"excluded_machines,omitempty"`
 	RequirementReasons map[string]string `json:"requirement_reasons,omitempty" yaml:"requirement_reasons,omitempty"`
@@ -84,9 +88,16 @@ func (s *Spec) FoldAdvanced() ([]string, error) {
 	}
 	t := reflect.TypeOf(Advanced{})
 	var deprecated []string
+	var pin *Pin
 	for i := range t.NumField() {
 		field := t.Field(i)
 		key := strings.Split(field.Tag.Get("json"), ",")[0]
+		if field.Name == "Pin" {
+			if nested.IsValid() {
+				pin = s.Advanced.Pin
+			}
+			continue
+		}
 		target := flat.FieldByName(field.Name)
 		if field.Name != "AllowCPUFallback" && field.Name != "ExclusiveDevice" && field.Name != "WorkerData" && field.Name != "CheckpointPolicy" && !target.IsZero() {
 			deprecated = append(deprecated, key)
@@ -104,6 +115,11 @@ func (s *Spec) FoldAdvanced() ([]string, error) {
 		target.Set(value)
 	}
 	s.Advanced = nil
+	if pin != nil {
+		if err := s.lowerPin(*pin); err != nil {
+			return nil, rejectFieldRule("job_placement_invalid", err)
+		}
+	}
 	return deprecated, nil
 }
 

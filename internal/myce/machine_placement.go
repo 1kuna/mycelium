@@ -483,9 +483,9 @@ type MachineReplacement struct {
 func (q *Queue) validateMachineNames(names []string) error {
 	for _, name := range names {
 		if m := q.s.Machines[name]; m != nil && m.Replacement != nil {
-			hint := fmt.Sprintf("machine %s was renamed; use allowed_machines: [%s]", name, m.Replacement.Machine)
+			hint := fmt.Sprintf("machine %s was renamed to %s", name, m.Replacement.Machine)
 			if m.Replacement.Device != "" {
-				hint += fmt.Sprintf(" plus needs.gpu.devices: [%q]", m.Replacement.Device)
+				hint += fmt.Sprintf(", device %q", m.Replacement.Device)
 			}
 			return &HTTPError{Status: 400, Code: "machine_renamed", Message: hint}
 		}
