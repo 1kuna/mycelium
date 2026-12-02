@@ -1,6 +1,8 @@
 package scenario
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"time"
 )
@@ -45,6 +47,7 @@ type Spec struct {
 	SizeHint        *SizeHint                `json:"size_hint,omitempty"`
 	Environment     *Environment             `json:"environment,omitempty"`
 	ModelSnapshots  map[string]ModelSnapshot `json:"model_snapshots,omitempty"`
+	SharedInputs    map[string]SharedInput   `json:"shared_inputs,omitempty"`
 	FanOut          *FanOut                  `json:"fan_out,omitempty"`
 	After           *PieceDependency         `json:"after,omitempty"`
 	Run             struct {
@@ -63,6 +66,26 @@ type Spec struct {
 			Required []string `json:"required,omitempty"`
 		} `json:"platform"`
 	} `json:"needs"`
+}
+
+// SharedInput is a read-only input a worker caches across jobs; here a
+// stored hash uploaded to the queue.
+type SharedInput struct {
+	SHA256    string `json:"sha256,omitempty"`
+	SizeBytes int64  `json:"size_bytes,omitempty"`
+}
+
+// cacheKey is the key a worker lists in cached_shared_inputs once it holds
+// the input: a hash of its content identity, never of where it came from.
+func (s SharedInput) cacheKey() string {
+	b, _ := json.Marshal(struct {
+		Ref      FileRef
+		Archive  string
+		Tree     bool
+		Manifest FileManifest
+	}{Ref: FileRef{SHA256: s.SHA256, SizeBytes: s.SizeBytes}})
+	h := sha256.Sum256(b)
+	return hex.EncodeToString(h[:])
 }
 
 type SizeHint struct {
@@ -198,6 +221,7 @@ type Machine struct {
 	MemoryShadow       *MemorySample      `json:"memory_shadow,omitempty"`
 	DiskVolumes        []DiskVolume       `json:"disk_volumes,omitempty"`
 	MemoryContainment  *MemoryContainment `json:"memory_containment,omitempty"`
+	CachedSharedInputs []string           `json:"cached_shared_inputs,omitempty"`
 }
 
 // MemoryContainment is the worker's kernel memory containment state.
@@ -385,8 +409,9 @@ type RuntimeCause struct {
 	Class     string `json:"class"`
 }
 type MemoryPeak struct {
-	HostGB  float64       `json:"host_gb"`
-	Learned *LearnedPeaks `json:"pool_peaks,omitempty"`
+	HostGB   float64       `json:"host_gb"`
+	DeviceGB float64       `json:"device_gb,omitempty"` // A previous-release worker's card peak.
+	Learned  *LearnedPeaks `json:"pool_peaks,omitempty"`
 }
 
 // LearnedPeaks is a complete run's peak per pool, which later runs size from.

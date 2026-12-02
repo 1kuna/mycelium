@@ -804,6 +804,7 @@ maintenance_resume.go	drainProjection
 maintenance_resume.go	drainStart
 maintenance_resume.go	drainingAttempts
 maintenance_resume.go	maintenanceResume
+measured_card.go	applyMeasuredCardRoom
 measured_card.go	cardReleaseCommitment
 measured_card.go	hasMeasuredXPU
 measured_card.go	measuredCardOffer
@@ -822,6 +823,7 @@ measured_ram.go	measuredLinuxRAM
 measured_ram.go	measuredRAMCommitment
 measured_ram.go	measuredRAMOffer
 measured_ram.go	sampledPoolAttempt
+measured_ram.go	unsampledRAMCommitment
 measured_ram.go	usesMeasuredRAM
 memory_admission.go	captureMemoryAdmissions
 memory_admission.go	hostMemoryLedger
@@ -978,6 +980,7 @@ memory_stop.go	usesAttemptStopForecast
 memory_stop_worker.go	cardStopKeep
 memory_stop_worker.go	darwinStopKeep
 memory_stop_worker.go	keepGB
+memory_stop_worker.go	linuxCPUStopKeep
 memory_stop_worker.go	qualifiedStopKeep
 memory_stop_worker.go	ramStopKeep
 memory_stop_worker.go	unifiedCUDAStopProbe
@@ -1538,10 +1541,15 @@ shared_host_yield.go	yieldSharedOwnerPressure
 shared_input_capacity.go	sharedInputCacheReason
 shared_input_capacity.go	sharedInputCapacityRefusal
 shared_input_capacity.go	sharedInputClaims
+shared_input_capacity.go	sharedInputRequired
 shared_input_recovery.go	registerSharedInputRecovery
+shared_inputs.go	bytes
+shared_inputs.go	key
+shared_inputs.go	ref
 shared_inputs.go	sharedInputsFit
 shared_inputs.go	sharedStoredFiles
 shared_inputs.go	submissionFiles
+shared_inputs.go	validate
 shared_inputs.go	validateSharedInputs
 shared_queue_rows.go	sharedTable
 staging_cause.go	bindStagingCause
@@ -1552,6 +1560,7 @@ start_deadline.go	absoluteStartBy
 start_deadline.go	findStartEligibleHosts
 start_deadline.go	initializeStartDeadline
 start_deadline.go	maintainStartDeadlines
+start_deadline.go	offLimitsReleaseWait
 start_deadline.go	pausedStartBudget
 start_deadline.go	productionStartWindow
 start_deadline.go	relativeStartPaused
@@ -1564,6 +1573,7 @@ start_deadline.go	startPlacementRejection
 start_deadline.go	startStatusBudget
 start_deadline.go	startupPending
 start_deadline.go	startupReleaseHold
+start_deadline.go	withdrawnOfferGivenUp
 start_refusal.go	clearStartRefusal
 start_refusal.go	recordedStartRefusal
 start_refusal.go	restartControlBeforeExecution

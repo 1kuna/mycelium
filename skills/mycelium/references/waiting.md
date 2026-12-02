@@ -70,7 +70,12 @@ never stopped. Order your own work with `after:` and the
 right class, not pauses or held-back submissions.
 
 Production must start within its start window (`start_window`, default 150 s,
-at most 1 h; or an absolute `start_by`). Infrastructure interruptions requeue
+at most 1 h; or an absolute `start_by`). Waiting for busy capacity, or for a
+host or card an operator turned off, pauses the window. That includes an offer
+withdrawn because its host or card was turned off, while its release is
+pending. This pause ends one hour after the withdrawal; if the host or card
+comes back sooner, the release gets a fresh window. `start_by` and `give_up_at`
+never pause, so either can still fail the job. Infrastructure interruptions requeue
 it at most twice; its own failures don't retry. A critical Mycelium update can
 still checkpoint and requeue it (MY-39).
 
