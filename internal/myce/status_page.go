@@ -142,17 +142,6 @@ func machineJobs(jobs []*Job, machine string) []*Job {
 	return out
 }
 
-func machineModels(slots []ModelSlot, machine string) []ModelSlot {
-	out := make([]ModelSlot, 0)
-	for _, slot := range slots {
-		if slot.Machine == machine {
-			out = append(out, slot)
-		}
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Model < out[j].Model })
-	return out
-}
-
 func failedJobs(jobs []*Job) []*Job {
 	out := make([]*Job, 0)
 	for _, job := range jobs {
@@ -216,13 +205,6 @@ func bytesLabel(n int64) string {
 	return fmt.Sprintf("%.1f %ciB", float64(n)/math.Pow(unit, float64(exp)), "KMGT"[exp-1])
 }
 
-func copyPercent(done, total int64) float64 {
-	if total <= 0 {
-		return 0
-	}
-	return math.Min(100, math.Max(0, float64(done)*100/float64(total)))
-}
-
 func displayState(state string) string {
 	if state == "" {
 		return "unknown"
@@ -245,7 +227,6 @@ var statusPage = template.Must(template.New("status").Funcs(template.FuncMap{
 	"jobAge":             JobAge,
 	"bytes":              bytesLabel,
 	"checkpointWarnings": checkpointWarnings,
-	"copyPercent":        copyPercent,
 	"displayState":       displayState,
 	"failedJobs":         failedJobs,
 	"list":               stringsList,
@@ -258,7 +239,6 @@ var statusPage = template.Must(template.New("status").Funcs(template.FuncMap{
 		}
 		return ""
 	},
-	"machineModels":      machineModels,
 	"recentFinishedJobs": recentFinishedJobs,
 }).Parse(`<!doctype html>
 <html lang="en">
@@ -296,14 +276,14 @@ var statusPage = template.Must(template.New("status").Funcs(template.FuncMap{
   <section aria-labelledby="fleet-title">
     <div class="section-head"><h2 id="fleet-title">Hyphae</h2><p>{{len .Machines}} in your mycelium</p></div>
     {{if .Machines}}<div class="fleet">
-    {{range .Machines}}{{$machine := .}}{{$jobs := machineJobs $.Jobs .ID}}{{$models := machineModels $.LoadedModels .ID}}
+    {{range .Machines}}{{$machine := .}}{{$jobs := machineJobs $.Jobs .ID}}
       <article class="card machine">
         <div class="card-head"><div class="identity"><h3>{{.ID}}</h3><div class="platform">{{if .GPU}}{{.GPU}}{{else}}platform unknown{{end}}{{if .Device}} · {{.Device}}{{end}}</div></div>
           <span class="badge {{if or .Disabled .Gone}}offline{{else if or .Leaving .AdmissionReason}}leaving{{end}}">{{hyphaAvailability .}}</span>
         </div>
         {{if .Replacement}}<div class="detail">Historical worker; replaced by {{.Replacement.Machine}} device {{.Replacement.Device}}</div>{{end}}
         {{if .LastResort}}<div class="detail">Last-resort placement: used when no ordinary host can admit the work</div>{{end}}
-        {{range .Devices}}<div class="detail"><div class="label">Device {{.ID}} · {{.Platform}}</div><div class="value">{{printf "%.1f" .FreeMemoryGB}} / {{printf "%.1f" .BudgetGB}} GiB free · {{len .Attempts}} batch attempts · {{len .Models}} engines · {{len .Releases}} outstanding releases{{if .Reason}} · {{.Reason}}{{end}}{{range .ExtensionReports}}<div>{{extensionStatus .}}</div>{{end}}</div></div>{{end}}
+        {{range .Devices}}<div class="detail"><div class="label">Device {{.ID}} · {{.Platform}}</div><div class="value">{{printf "%.1f" .FreeMemoryGB}} / {{printf "%.1f" .BudgetGB}} GiB free · {{len .Attempts}} batch attempts · {{len .Releases}} outstanding releases{{if .Reason}} · {{.Reason}}{{end}}{{range .ExtensionReports}}<div>{{extensionStatus .}}</div>{{end}}</div></div>{{end}}
         {{if .Devices}}<div class="detail"><div class="label">Shared CPU capacity</div><div class="value">{{.CPUInUseCores}} cores reserved · {{.FreeCPUCores}} unreserved · {{.EffectiveCPUCores}} admitted · CPU utilization unknown</div></div>{{end}}
         {{if eq .GPU "cpu"}}<div class="metrics" aria-label="CPU capacity">
           <div class="metric"><span class="label">Reserved</span><strong>{{.CPUInUseCores}} cores</strong></div>
@@ -325,13 +305,9 @@ var statusPage = template.Must(template.New("status").Funcs(template.FuncMap{
         {{if .MaxJobs}}<div class="detail"><div class="label">Job limit</div><div class="value">{{.MaxJobs}} simultaneous jobs per hypha</div></div>{{end}}
         {{if .InventoryReason}}<div class="alert bad">Device inventory: {{.InventoryReason}}</div>{{end}}
         {{if .MemoryError}}<div class="alert bad">Memory unavailable: {{.MemoryError}}</div>{{end}}
-		{{if .CacheError}}<div class="alert bad">Model cache unavailable: {{.CacheError}}</div>{{end}}
         <div class="detail"><div class="label">Current</div><div class="value">{{range $jobs}}<div><strong>{{.Spec.Name}}</strong> · {{jobState .}}{{if .Progress}} · progress {{.Progress}}{{end}}{{with jobAge . $.Now}} · {{.}}{{end}}</div>{{else}}<span class="empty-inline">Idle</span>{{end}}</div></div>
-		<div class="detail"><div class="label">Loaded</div><div class="value chips">{{range $models}}<span class="chip">{{.Model}} · {{displayState .State}} · {{.InFlight}} calls{{if .Error}} · {{.Error}}{{end}}</span>{{else}}<span class="empty-inline">None</span>{{end}}</div></div>
-        <div class="detail"><div class="label">Cached</div><div class="value chips">{{range .CachedModels}}<span class="chip">{{.}}</span>{{else}}<span class="empty-inline">None</span>{{end}}</div></div>
         <div class="detail"><div class="label">Environments</div><div class="value chips">{{range .Environments}}<span class="chip">{{.}}</span>{{else}}<span class="empty-inline">None ready</span>{{end}}</div></div>
-        {{if or .CopyReports .EnvironmentReports}}<div class="detail"><div class="label">Activity</div><div class="value progress-list">
-          {{range .CopyReports}}<div class="progress-row"><div class="progress-copy"><span>Copy {{.Model}} · {{displayState .State}}</span><span>{{bytes .Bytes}} / {{bytes .Total}}</span></div><progress max="100" value="{{printf "%.1f" (copyPercent .Bytes .Total)}}">{{printf "%.0f" (copyPercent .Bytes .Total)}}%</progress>{{if .Error}}<div class="muted">{{.Error}}</div>{{end}}</div>{{end}}
+        {{if .EnvironmentReports}}<div class="detail"><div class="label">Activity</div><div class="value progress-list">
           {{range .EnvironmentReports}}<div class="progress-row"><div class="progress-copy"><span>{{if eq .Kind "extension-setup"}}Extension preparation{{else}}Build{{end}} {{.Key}}</span><span>{{displayState .State}}{{if .BuildSeconds}} · {{printf "%.0f" .BuildSeconds}}s{{end}}</span></div>{{if .Error}}<div class="muted">{{.Error}}</div>{{end}}</div>{{end}}
         </div></div>{{end}}
       </article>

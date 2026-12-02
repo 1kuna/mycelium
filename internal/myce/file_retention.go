@@ -452,12 +452,6 @@ func (q *Queue) visitDurableFileReferences(pendingOnly bool, releasing map[strin
 		keepFiles(kind, r.Assets)
 		bundle(r.FilesRef)
 	}
-	model := func(kind string, m Model) {
-		keep(kind, m.Name, FileRef{SHA256: m.SHA256, SizeBytes: m.SizeBytes})
-		for _, f := range m.Files {
-			keep(kind, f.Path, FileRef{SHA256: f.SHA256, SizeBytes: f.SizeBytes})
-		}
-	}
 	extension := func(e Extension) {
 		keepFiles("extension_asset", e.Assets)
 		bundle(e.FilesRef)
@@ -597,14 +591,6 @@ func (q *Queue) visitDurableFileReferences(pendingOnly bool, releasing map[strin
 	for _, recipes := range q.environments.Environments {
 		for _, r := range recipes {
 			recipe("environment_asset", r)
-		}
-	}
-	for _, m := range q.models.Models {
-		model("model_catalog", m)
-	}
-	for _, slot := range q.s.ModelSlots {
-		if slot.EnvironmentRecipe != nil {
-			recipe("model_environment_asset", *slot.EnvironmentRecipe)
 		}
 	}
 }

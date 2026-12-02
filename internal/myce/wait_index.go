@@ -95,21 +95,8 @@ func (q *Queue) waitIndex() *waitStateIndex {
 		for id, j := range q.s.Jobs {
 			q.waitStates.set(id, j)
 		}
-		for id, c := range q.calls {
-			q.waitStates.set(id, waitCallJob(c))
-		}
 	}
 	return q.waitStates
-}
-func waitCallJob(c *ModelCall) *Job {
-	j := &Job{ID: c.ID, State: "queued", Spec: Spec{Project: c.Project, Class: c.Class, Priority: c.Priority}}
-	if c.Machine != "" {
-		j.State = "running"
-	}
-	if c.Error != "" {
-		j.State, j.Reason = "failed", c.Error
-	}
-	return j
 }
 func (s *waitStateIndex) set(id string, j *Job) {
 	old, exists := s.jobs[id]
@@ -149,7 +136,7 @@ func (s *waitStateIndex) set(id string, j *Job) {
 
 // Called under q.mu, before transaction records are discarded. Cold retained
 // history is never rescanned for each waiter or each commit.
-func (q *Queue) publishWaitStates(oldCalls map[string]*ModelCall) {
+func (q *Queue) publishWaitStates() {
 	if q.completionPending != nil {
 		for id := range q.records.jobs {
 			q.indexCompletionWebhook(id)
@@ -187,16 +174,6 @@ func (q *Queue) publishWaitStates(oldCalls map[string]*ModelCall) {
 		}
 		if r := q.s.Submissions[digest]; r != nil && r.JobID != "" {
 			s.setIntent(r.JobID, q.observationJob(r.JobID))
-		}
-	}
-
-	for id, c := range q.calls {
-		s.set(id, waitCallJob(c))
-	}
-	for id := range oldCalls {
-		if q.calls[id] == nil {
-			s.set(id, q.s.Jobs[id])
-			s.setIntent(id, q.observationJob(id))
 		}
 	}
 }

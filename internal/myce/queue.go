@@ -124,10 +124,9 @@ type state struct {
 	// Per adapter entry without targets (#853): recipe, proven and skipped types.
 	EntryCoverage map[string]entryCoverageRecord `json:"entry_coverage,omitempty"`
 
-	ModelSlots map[string]*ModelSlot `json:"model_slots,omitempty"`
-	Jobs       map[string]*Job       `json:"jobs"`
-	Machines   map[string]*Machine   `json:"machines"`
-	Front      int64                 `json:"front"`
+	Jobs     map[string]*Job     `json:"jobs"`
+	Machines map[string]*Machine `json:"machines"`
+	Front    int64               `json:"front"`
 }
 type Queue struct {
 	sharedWriter            *sharedQueueWriter // Set only for an active shared-queue proof turn.
@@ -145,7 +144,6 @@ type Queue struct {
 	publishedReads       atomic.Pointer[publishedReadIndex]
 	readWarm             readWarmer // Decodes new published records off q.mu.
 	readRoot             *readNode  // q.mu; immutable committed input generations.
-	readModels           *ModelConfig
 	readEnvironments     *EnvironmentCatalog
 	readRuntime          *observationState
 	readSamples          map[string]map[attemptKey]hostMemorySample
@@ -238,13 +236,10 @@ type Queue struct {
 	checkpointProbe func() bool // Availability seam; bounded real I/O is the default.
 	simulation      bool
 	simID           int64
-	uploadSpool     uploadSpool
 	logRetention    time.Duration
 	environments    EnvironmentCatalog
 
 	wake            chan struct{}
-	models          ModelConfig
-	calls           map[string]*ModelCall
 	lock            *os.File
 	borrowedLock    bool // The caller keeps holding the single-writer lock after Close.
 	mu              queueMutex
@@ -523,7 +518,7 @@ func openQueue(path, root string, clock Clock, shared *sharedQueueWriter, lock *
 			return nil, err
 		}
 	}
-	q := &Queue{sharedWriter: shared, startupReadWorkers: startupQueueReadWorkers, slimJobRecords: slimJobRecordsDefault, inputClaimRows: inputClaimRowsDefault, fileRetention: DefaultFileRetention, logRetention: DefaultLogRetention, uploadSpool: uploadSpool{limit: DefaultUploadSpoolBytes, defaultDir: path + ".uploads"}, productionInfrastructureRetries: DefaultProductionInfrastructureRetries, wake: make(chan struct{}), lock: lock, borrowedLock: borrowed, db: db, clock: clock, root: abs, s: state{Schema: persistedSchema, FairUsageVersion: 1, Jobs: map[string]*Job{}, Machines: map[string]*Machine{}}}
+	q := &Queue{sharedWriter: shared, startupReadWorkers: startupQueueReadWorkers, slimJobRecords: slimJobRecordsDefault, inputClaimRows: inputClaimRowsDefault, fileRetention: DefaultFileRetention, logRetention: DefaultLogRetention, productionInfrastructureRetries: DefaultProductionInfrastructureRetries, wake: make(chan struct{}), lock: lock, borrowedLock: borrowed, db: db, clock: clock, root: abs, s: state{Schema: persistedSchema, FairUsageVersion: 1, Jobs: map[string]*Job{}, Machines: map[string]*Machine{}}}
 	q.diskHost, _ = os.Hostname()
 	q.stateDirFindings = stateDirFindings
 	q.mu.control = &controlClock{clock: func() time.Time { return q.clock.Now() }, at: clock.Now()}
@@ -621,16 +616,6 @@ func openQueue(path, root string, clock Clock, shared *sharedQueueWriter, lock *
 		log.Printf("event=host_memory_budget_migrated host=%q policy=live", host)
 	}
 	q.traceStartup("load_initial_commit")
-	if err = q.ConfigureModels(ModelConfig{Idle: 10 * time.Minute, Wait: 5 * time.Minute}); err != nil {
-		db.Close()
-		return nil, err
-	}
-	if shared == nil || shared.spool == nil {
-		if err = q.ConfigureUploadSpool("", DefaultUploadSpoolBytes); err != nil {
-			db.Close()
-			return nil, err
-		}
-	}
 	q.traceStartup("load_defaults")
 	q.usageReader, err = openUsageReader(path)
 	if err != nil {
@@ -739,16 +724,6 @@ func (q *Queue) custodyLossTimeout(id string) time.Duration {
 			add(j.Spec.Priority)
 		}
 	}
-	for _, c := range q.calls {
-		if c.Machine == id && c.Error == "" {
-			add(c.Priority)
-		}
-	}
-	for _, slot := range q.s.ModelSlots {
-		if slot.Machine == id && (slot.State == "loading" || slot.InFlight > 0) {
-			add(slot.Priority)
-		}
-	}
 	if cache != nil {
 		if cache.lossTimeouts == nil {
 			cache.lossTimeouts = map[string]time.Duration{}
@@ -824,10 +799,6 @@ func (q *Queue) Close() error {
 		err = errors.Join(err, q.usageReader.Close())
 	}
 	err = errors.Join(err, q.db.Close())
-	if q.uploadSpool.lock != nil {
-		err = errors.Join(err, q.uploadSpool.lock.Close())
-		q.uploadSpool.lock = nil
-	}
 	if q.lock != nil && q.sharedWriter == nil && !q.borrowedLock {
 		err = errors.Join(err, syscall.Flock(int(q.lock.Fd()), syscall.LOCK_UN), q.lock.Close())
 	}
@@ -1452,11 +1423,6 @@ func (q *Queue) maintainGate(plan bool) {
 }
 
 func (q *Queue) gatePlanningMatters(attempt Spec) bool {
-	for _, c := range q.calls {
-		if c.Machine == "" && c.Error == "" {
-			return true
-		}
-	}
 	for _, j := range q.liveJobs() {
 		if j.State == "queued" && q.comparePriority(attempt, j.Spec) > 0 {
 			return true
@@ -1527,7 +1493,6 @@ func (q *Queue) maintainPass(plan bool) {
 			q.discontinueContactCadence(m.ID)
 			q.clearPreemptionPlacements(m.ID, m.Session)
 			delete(q.unreported, m.ID)
-			m.Models = nil
 			reason := queueRestartLossReason
 			if !restartExpired {
 				quiet := q.machineLossTimeout(m.ID)
@@ -1595,14 +1560,13 @@ func (q *Queue) maintainPass(plan bool) {
 	q.settleMaintenance()
 	q.refreshHostMemory()
 	if !plan {
-		q.maintainModelSlots()
 		q.settleMaintenance()
 		return
 	}
 	// Planning can scan the full waiting set. Keep the journal and the writer
 	// turn while releasing the physical mutex; only committed views read now.
 	_ = q.withoutQueueMutex(func() error {
-		q.maintainModels()
+		q.planBatchReleases()
 		return nil
 	})
 	q.settleMaintenance()
@@ -2305,27 +2269,11 @@ func (q *Queue) projectSnapshot(forStatus bool, budgets ...*requestBudgets) Snap
 	defer q.memoizeExtensionQualifications(nil)()
 	compact := q.observationSelection != nil && q.observationSelection.compact
 	detailMachines := !compact || q.observationSelection.detailMachines
-	out := Snapshot{EvidenceRetention: q.evidenceRetention, Efficiency: q.efficiencyView, HealthAlerts: append([]HealthAlert(nil), q.s.Health.Events...), FleetUpgrade: q.fleetUpgradeStatus(), QueueRelease: CurrentRelease(), Holds: []Hold{}, Jobs: []*Job{}, Machines: []*Machine{}, LoadedModels: []ModelSlot{}}
+	out := Snapshot{EvidenceRetention: q.evidenceRetention, Efficiency: q.efficiencyView, HealthAlerts: append([]HealthAlert(nil), q.s.Health.Events...), FleetUpgrade: q.fleetUpgradeStatus(), QueueRelease: CurrentRelease(), Holds: []Hold{}, Jobs: []*Job{}, Machines: []*Machine{}}
 	out.HealthAlertDelivery = q.healthAlertDelivery()
 	if compact {
 		out.FleetUpgrade = q.observationSelection.upgrade
 	}
-	for _, s := range q.s.ModelSlots {
-		copy := *s
-		model, _ := q.model(s.Model)
-		if detailMachines {
-			copy.Placement = q.modelPlacement(model)
-		} else {
-			copy.Placement = nil
-		}
-		if s.State == "ready" && s.InFlight == 0 {
-			copy.IdleSeconds = max(0, q.clock.Now().Sub(s.LastUsed).Seconds())
-		}
-		out.LoadedModels = append(out.LoadedModels, copy)
-	}
-	sort.Slice(out.LoadedModels, func(i, j int) bool {
-		return slotKey(out.LoadedModels[i].Machine, out.LoadedModels[i].Model) < slotKey(out.LoadedModels[j].Machine, out.LoadedModels[j].Model)
-	})
 	// Concurrent outages must remain visible; one probe cannot hide another.
 	warnings := []string{}
 	if q.networkQuiet {
@@ -2430,24 +2378,6 @@ func (q *Queue) projectSnapshot(forStatus bool, budgets ...*requestBudgets) Snap
 			out.Jobs = append(out.Jobs, q.projectJob(stored, placements[stored.ID], forStatus))
 		}
 	}
-	for _, c := range q.calls {
-		if q.observationSelection != nil && !q.observationSelection.ids[c.ID] {
-			continue
-		}
-		if compact {
-			copy := statusJobValue(compactStatusCall(c))
-			copy.Spec.Class = jobClass(copy.Spec)
-			copy.PriorityPolicy = q.priorityMatch(copy.Spec)
-			q.projectRuntime(&copy)
-			out.Jobs = append(out.Jobs, &copy)
-		} else {
-			call := q.projectCall(c)
-			if !forStatus && call.State == "queued" {
-				call.Reason = holdReason(placements[c.ID].hold)
-			}
-			out.Jobs = append(out.Jobs, call)
-		}
-	}
 	finishJobWork()
 	for _, m := range q.s.Machines {
 		copy := q.projectStatusMachine(m, !detailMachines)
@@ -2464,33 +2394,6 @@ func (q *Queue) projectSnapshot(forStatus bool, budgets ...*requestBudgets) Snap
 	sort.SliceStable(out.Jobs, func(i, k int) bool { return statusBefore(out.Jobs[i], out.Jobs[k]) })
 	sort.Slice(out.Machines, func(i, k int) bool { return out.Machines[i].ID < out.Machines[k].ID })
 	return out
-}
-
-func (q *Queue) projectCall(c *ModelCall) *Job {
-	call := q.callView(c)
-	switch {
-	case c.Error != "":
-		call.State, call.Reason = "failed", c.Error
-	case c.Machine != "":
-		call.State, call.Reason = "running", "model call in flight"
-	}
-	call.Spec.Class = jobClass(call.Spec)
-	call.PriorityPolicy = q.priorityMatch(call.Spec)
-	return call
-}
-
-// callView is a model call as the scheduler sizes it: the model's memory and
-// log policy on a queued job.
-func (q *Queue) callView(c *ModelCall) *Job {
-	call := callJob(c)
-	call.Spec.Name = "model call: " + c.Model
-	model, _ := q.model(c.Model)
-	call.Spec.Logs = model.Logs
-	call.Spec.Needs.MemoryGB = model.MemoryGB
-	call.Spec.Needs.HostMemoryGB = model.HostMemoryGB
-	call.Machine = c.Machine
-	call.State = "queued"
-	return call
 }
 
 func (q *Queue) AppendLog(l LogChunk, requestContexts ...context.Context) error {
@@ -3033,13 +2936,6 @@ func (q *Queue) assign(j *Job, m *Machine, scans ...*placementScan) Job {
 	}
 	if e := qualifiedExtension(selected, m); e != nil {
 		j.Extension = &ExtensionSelection{Name: e.Name, Version: e.Version, Digest: e.Digest}
-	}
-	j.ModelEnvironmentKey = ""
-	j.ModelEnvironmentNeedsSource = false
-	if model, ok := q.model(j.Spec.Needs.Model); ok {
-		recipe := q.environments.Environments[model.Environment][m.GPU]
-		j.ModelEnvironmentKey = recipe.Key
-		j.ModelEnvironmentNeedsSource = recipe.Binary != "" || recipe.BinaryRelative != ""
 	}
 	if (j.StartCapacityWaiting || q.launchCapacityPending(j) || j.Attempt == 0 && j.Spec.Priority == "production") && !absoluteStartBy(j) && j.Spec.StartBy != nil {
 		// First assignment establishes a route: give preparation the whole

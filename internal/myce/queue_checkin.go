@@ -72,6 +72,10 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 		return Reply{}, err
 	}
 	c.Machine.ToolInventory, c.Machine.toolInventory = nil, nil
+	c.Machine.retiredModelReports = retiredModelReports{}
+	for i := range c.Machine.Devices {
+		c.Machine.Devices[i].RetiredModels = nil
+	}
 	if machineTarget(&c.Machine).OS != "darwin" || c.Machine.DarwinDeveloperTools.reason() == "" {
 		c.Machine.DarwinDeveloperTools = ""
 	}
@@ -232,14 +236,6 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 			// later. Keep the gate of the later arrival.
 			m.HostRAMGate, m.hostRAMGateOrder, m.hostRAMGateSeen = old.HostRAMGate, old.hostRAMGateOrder, old.hostRAMGateSeen
 		}
-		if old != nil && m.ModelConfigHash == "" && q.catalogStale(old) {
-			return errors.New("worker model config does not match queue")
-		}
-		catalogStale := q.catalogStale(&m)
-		if catalogStale && (old == nil || hostID(old) != hostID(&m) || !q.maintenanceBlocked(hostID(&m)) ||
-			len(reports) != 0 || !modelReportsQuiescent(c.ModelReports) || hostPreparing(&m) || len(q.hostObligations(hostID(&m))) != 0) {
-			return errors.New("worker model config does not match queue")
-		}
 		if old != nil && old.Session != m.Session && q.retainWorkerHandover(old) {
 			return errors.New("planned worker takeover retains exact prior-session custody; recover that session before replacing it")
 		}
@@ -274,19 +270,8 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 			reply.CPUBudgetCores = &value
 		}
 		reply.HostMaintenance = q.s.HostMaintenance[hostID(&m)].Mode
-		if old != nil && old.Session != m.Session && !(c.Fresh && c.PreviousSession == old.Session) {
-			if h := q.s.Hosts[hostID(old)]; q.maintenanceKnown(hostID(old)) || old.HostMemoryBudgetGB > 0 || old.EffectiveHostMemoryBudgetGB > 0 || h != nil && h.Policy.ProductionHold {
-				for _, slot := range q.s.ModelSlots {
-					if slot.Machine == m.ID && slot.Session == old.Session {
-						return errors.New("previous model execution release unknown; prior-session cleanup required")
-					}
-				}
-			}
-		}
-		if !catalogStale {
-			q.reconcileHostReleases(c)
-			releaseStops = q.unheldCopyStops(c.Machine.ID, c.Machine.Session, reports)
-		}
+		q.reconcileHostReleases(c)
+		releaseStops = q.unheldCopyStops(c.Machine.ID, c.Machine.Session, reports)
 		if m.TotalMemoryGB == 0 {
 			m.TotalMemoryGB = m.FreeMemoryGB
 			if old != nil {
@@ -362,21 +347,6 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 			ownersAge = max(ownersAge, min(q.workerArrivalAllowanceFrom(&m, ownersAge), fleetProofMaxAge))
 		}
 		q.acceptContactPeriod(&m, c.period, c.contact)
-		if catalogStale {
-			// Keep installer custody evidence current. A drained worker with the
-			// previous catalog must not enter reconciliation or receive any plans.
-			m.ModelURL, m.AdmissionReason = "", "model_catalog_stale"
-			budget, _ := q.measuredHostMemoryBudget(&m, budget)
-			reply.HostMemoryBudget = &budget
-			reply.AdmissionBlocked, reply.Leave = true, m.Leaving
-			reply.FleetInstructionProtocol = fleetInstructionProtocol
-			reply.CustodianProtocol = custodianProtocol
-			q.s.LastWorkerContact = m.LastSeen
-			if m.Leaving && !c.Recovering {
-				m.Gone = true
-			}
-			return nil
-		}
 		idleQualification := q.recordExternalMemory(&m)
 		if m.memoryShadowOrder == healthReportOrder {
 			if !measuredDarwinMemory(&m) {
@@ -403,20 +373,9 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 		for _, d := range m.Devices {
 			delete(q.s.BatchReleases, m.ID+"/"+d.ID)
 		}
-		if m.ModelURL != "" && len(m.Models) != 0 {
-			_ = q.withoutQueueMutex(func() error {
-				q.filterModelHints(&m)
-				return nil
-			})
-
-		}
-		q.reconcileModels(&m, c.ModelReports)
 		if e := q.reconcileEnvironments(&m); e != nil {
 			return e
 		}
-		reservation := q.modelReservation(&m, c.ModelReports)
-		m.modelReservationDebtGB = max(0, reservation-m.FreeMemoryGB)
-		m.FreeMemoryGB = max(0, m.FreeMemoryGB-reservation)
 		q.withdrawUnavailable(&m)
 		q.acceptFaultEvidence(&m)
 		q.quarantineDeviceAttempts(&m)
@@ -467,18 +426,8 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 				return
 			}
 			if c.Recovering || q.workerSuspect(&m, q.clock.Now()) || workerMemoryHold(&m) != nil {
-				// Preserve retained engines and deliver their cleanup deadlines.
-				// A retention-only plan cannot start a missing engine: the worker
-				// starts only loading plans. New launch authorization also refuses
-				// suspect sessions, including cached preparation plans.
-				if !c.Recovering {
-					for _, slot := range q.modelPlan(m.ID) {
-						if slot.State == "loading" {
-							slot.State = "ready"
-						}
-						reply.ModelPlan = append(reply.ModelPlan, slot)
-					}
-				}
+				// New launch authorization also refuses suspect sessions,
+				// including cached preparation plans.
 				q.cancelUnofferedPreparations(&m, reply)
 				return
 			}
@@ -489,7 +438,6 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 			for _, target := range q.machineTargets(&m) {
 				reply.ExtensionQualificationPlan = append(reply.ExtensionQualificationPlan, q.extensionQualificationPlan(target)...)
 			}
-			reply.ModelPlan = q.modelPlan(m.ID)
 			q.cancelUnofferedPreparations(&m, reply)
 		}
 		defer func() {
@@ -569,15 +517,14 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 		if !m.Leaving && !c.Recovering && workerMemoryHold(&m) == nil {
 			q.checkinPlannerOffers(&m, &reply)
 		}
-		if m.Leaving && len(q.modelPlan(m.ID)) == 0 {
+		if m.Leaving {
 			q.touchMachine(m.ID)
 			m.Gone = true
-			m.Models = nil
 		}
 		q.settleMaintenance()
 		return nil
 	}, false, func() {
-		if q.sharedWriter != nil || len(reply.EnvironmentPlan) != 0 || len(reply.ModelPlan) != 0 ||
+		if q.sharedWriter != nil || len(reply.EnvironmentPlan) != 0 ||
 			slices.ContainsFunc(reply.Attempts, func(d AttemptDirective) bool { return d.Job != nil }) {
 			return
 		}

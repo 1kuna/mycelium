@@ -330,11 +330,11 @@ func extensionEnvironment(root string, e Extension, platform, device string) (ma
 	// to preparation, qualification and execution, without changing content identity.
 	out := map[string]string{"PYTHONDONTWRITEBYTECODE": "1", "MYCE_EXTENSION_DIR": folder, "MYCE_EXTENSION_CACHE": cache, "MYCE_DEVICE": ExtensionDevice(platform), "MYCE_PLATFORM": platform, "MYCE_DEVICES": device, "PATH": filepath.Join(cache, "venv", "bin") + string(os.PathListSeparator) + filepath.Join(cache, "bin") + string(os.PathListSeparator) + os.Getenv("PATH")}
 	if device != "" || platform == "cpu" {
-		model, err := WithModelDevice(Model{}, platform, device)
+		selection, err := deviceSelectionEnv(platform, device)
 		if err != nil {
 			return nil, err
 		}
-		for k, v := range model.DeviceEnv {
+		for k, v := range selection {
 			out[k] = v
 		}
 	}

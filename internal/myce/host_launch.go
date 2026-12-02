@@ -256,14 +256,6 @@ func (q *Queue) authorizeLaunchWithCustody(ctx context.Context, request workerLa
 			}
 			return nil
 		}
-		if l.Kind == "engine" {
-			s := q.s.ModelSlots[slotKey(l.Machine, l.Key, l.Device)]
-			if s == nil || s.Session != l.Session || s.Attempt != l.Attempt || s.State != "loading" || !q.reservationAllows(nil, allocationMachine(q.s.Machines[l.Machine], []string{l.Device})) || q.deviceAdmissionBlocked(allocationMachine(q.s.Machines[l.Machine], []string{l.Device})) {
-				reject("engine_custody")
-			} else {
-			}
-			return nil
-		}
 		p, ok := q.s.PreparationPlans[l.Attempt]
 		switch {
 		case !ok:
@@ -393,9 +385,6 @@ func (q *Queue) launchPlanningMatters(l HostLaunch) bool {
 	case "batch":
 		j := q.s.Jobs[l.Key]
 		return j != nil && q.gatePlanningMatters(j.Spec)
-	case "engine":
-		s := q.s.ModelSlots[slotKey(l.Machine, l.Key, l.Device)]
-		return s != nil && q.gatePlanningMatters(q.slotSpec(s))
 	}
 	p, ok := q.s.PreparationPlans[l.Attempt]
 	return ok && (p.Spec == nil || q.gatePlanningMatters(*p.Spec))
@@ -421,11 +410,7 @@ func (q *Queue) reconcilePreparationPlans(c Checkin) {
 				}
 			}
 		} else if l.Kind == "copy" {
-			for _, r := range c.Machine.CopyReports {
-				if r.Model == l.Key && r.Attempt == l.Attempt && (r.State == "ready" || r.State == "failed" || r.State == "paused") {
-					done = true
-				}
-			}
+			done = true // Catalog model copies were removed (MY-69).
 		} else if l.Kind == "benchmark" {
 			done = true // The onboarding benchmark is retired (MY-49).
 		}
@@ -529,11 +514,6 @@ func (q *Queue) untrackedPreparations(m *Machine) int {
 	count := 0
 	for _, r := range m.EnvironmentReports {
 		if r.State == "building" && !tracked("environment", r.Key, r.Attempt) {
-			count++
-		}
-	}
-	for _, r := range m.CopyReports {
-		if r.State == "copying" && !tracked("copy", r.Model, r.Attempt) {
 			count++
 		}
 	}

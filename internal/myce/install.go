@@ -196,9 +196,6 @@ type ServiceConfig struct {
 	Checkpoints            string    `json:"checkpoint_root"`
 	ModelRoot              string    `json:"model_root"`
 	SecretRoot             string    `json:"secret_root,omitempty"`
-	ModelCatalog           string    `json:"model_catalog"`
-	ModelListen            string    `json:"model_listen,omitempty"`
-	ModelAdvertise         string    `json:"model_advertise,omitempty"`
 	EnvironmentCatalog     string    `json:"environment_catalog"`
 	State                  string    `json:"state_dir"`
 	ModelCache             string    `json:"model_cache"`
@@ -773,6 +770,11 @@ func installWithFiles(ctx context.Context, c ServiceConfig, executable, token st
 	return err
 }
 
+// DefaultUploadSpoolBytes fills the saved upload_spool_bytes setting. The
+// model request spool it sized was removed (MY-69); the previous release's
+// installer still requires a positive value, so saved configs keep one.
+const DefaultUploadSpoolBytes int64 = 1<<53 - 1
+
 func ReadServiceConfig(path string) (ServiceConfig, error) {
 	c := ServiceConfig{ProductionInfrastructureRetries: DefaultProductionInfrastructureRetries, FileRetention: DefaultFileRetention, FileStoreBytes: 100 << 30, FileCacheBytes: 0}
 	b, e := os.ReadFile(path)
@@ -791,6 +793,9 @@ func ReadServiceConfig(path string) (ServiceConfig, error) {
 		DockerEndpoint      json.RawMessage `json:"docker_endpoint"`
 		ContainerRetention  json.RawMessage `json:"container_retention"`
 		OnboardingBenchmark json.RawMessage `json:"onboarding_benchmark"`
+		ModelCatalog        json.RawMessage `json:"model_catalog"`   // Removed (MY-69).
+		ModelListen         json.RawMessage `json:"model_listen"`    // Removed (MY-69).
+		ModelAdvertise      json.RawMessage `json:"model_advertise"` // Removed (MY-69).
 	}{ServiceConfig: &c}
 	e = decoder.Decode(&saved)
 	c.LegacyWorkerOptions = c.Role == "worker" && saved.OnboardingBenchmark != nil
@@ -907,12 +912,6 @@ func (c ServiceConfig) Args() []string {
 		args = []string{"join", "--memory-swap-max-bytes", strconv.FormatInt(c.MemorySwapMaxBytes, 10), "--name", c.Name, "--gpu", c.Detection.Platform, "--state-dir", c.State, "--checkpoint-root", c.Checkpoints, "--job-file-root", c.NAS, "--model-root", c.ModelRoot, "--model-cache", c.ModelCache, "--model-cache-bytes", strconv.FormatInt(c.ModelCacheBytes, 10), "--environment-root", c.EnvironmentRoot, "--environment-cache", c.EnvironmentCache, "--environment-cache-bytes", strconv.FormatInt(c.EnvironmentCacheBytes, 10)}
 	}
 	if c.Role == "worker" {
-		if c.ModelListen != "" {
-			args = append(args, "--model-listen", c.ModelListen)
-		}
-		if c.ModelAdvertise != "" {
-			args = append(args, "--model-advertise", c.ModelAdvertise)
-		}
 		if c.SecretRoot != "" {
 			args = append(args, "--secret-root", c.SecretRoot)
 		}
@@ -967,9 +966,6 @@ func (c ServiceConfig) Args() []string {
 		if c.Device != "" {
 			args = append(args, "--device", c.Device)
 		}
-	}
-	if c.ModelCatalog != "" {
-		args = append(args, "--model-config", c.ModelCatalog)
 	}
 	if c.EnvironmentCatalog != "" {
 		args = append(args, "--environment-config", c.EnvironmentCatalog)

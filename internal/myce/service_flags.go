@@ -33,9 +33,6 @@ func BindServiceFlags(f *flag.FlagSet, c *ServiceConfig) {
 		{"model-root", "model source root", &c.ModelRoot},
 		{"model-cache", "local model cache", &c.ModelCache},
 		{"model-cache-bytes", "local model cache bytes", &c.ModelCacheBytes},
-		{"model-config", "model catalog", &c.ModelCatalog},
-		{"model-listen", "worker model proxy listen address", &c.ModelListen},
-		{"model-advertise", "worker model proxy URL reachable by the queue", &c.ModelAdvertise},
 		{"environment-config", "environment catalog", &c.EnvironmentCatalog},
 		{"environment-root", "shared environment root", &c.EnvironmentRoot},
 		{"environment-cache", "local environment cache", &c.EnvironmentCache},
@@ -102,7 +99,7 @@ func BindServiceFlags(f *flag.FlagSet, c *ServiceConfig) {
 // written by earlier releases can still pass. Runtime commands accept and
 // ignore them for one release; the installer drops them when it compares or
 // rewrites a unit.
-var RetiredServiceFlags = []string{"output-delivery-root"}
+var RetiredServiceFlags = []string{"output-delivery-root", "model-config", "model-listen", "model-advertise"}
 
 // BindRetiredServiceFlags accepts each retired flag and discards its value.
 func BindRetiredServiceFlags(f *flag.FlagSet) {

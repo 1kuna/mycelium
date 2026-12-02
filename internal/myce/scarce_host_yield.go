@@ -244,11 +244,6 @@ func (q *Queue) yieldAlternative(v *Job, scarce string, reserved []planner.Start
 
 func (q *Queue) yieldHasTurnBeforeCalls(j *Job, m *Machine) bool {
 	work := []*Job{j}
-	for _, c := range q.calls {
-		if room, _ := q.callRoom(m, c); room != nil {
-			work = append(work, callJob(c))
-		}
-	}
 	return q.plannerCandidateTurn(work, nil).ID == j.ID
 }
 
@@ -304,7 +299,7 @@ func (q *Queue) scarceYieldPlan(d *Job, m *Machine) (*placementPlan, string) {
 	if len(yields) == 0 {
 		return nil, reason
 	}
-	p := q.roomPlanWithBatch(d, m, true, true, yields)
+	p := q.roomPlanWithBatch(d, m, yields)
 	if p == nil || !q.addDeviceTierStops(p, d) {
 		return nil, reason
 	}

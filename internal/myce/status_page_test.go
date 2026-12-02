@@ -21,18 +21,12 @@ func TestStatusPageRendersSnapshot(t *testing.T) {
 		TotalMemoryGB:      60, // 21.5 GiB in use.
 		FreeMemoryGB:       38.5,
 		ReservedMemoryGB:   4,
-		CachedModels:       []string{"qwen"},
-		CacheError:         "cache read failed",
 		Environments:       []string{"torch-cuda"},
-		CopyReports:        []CopyReport{{Model: "embed", State: "copying", Bytes: 50, Total: 100}},
 	}
 	snapshot := Snapshot{
 		Holds:    []Hold{scopedHold("host_disabled", "b70", "host b70 disabled by operator; operator action required", true)},
 		Jobs:     []*Job{job},
 		Machines: []*Machine{machine},
-		LoadedModels: []ModelSlot{
-			{Machine: "spark", Model: "qwen", State: "ready", InFlight: 2, Error: "load warning"},
-		},
 		Usage: UsageReport{
 			Projects: []ProjectUsage{{Name: "atlas", GPUHours: 9.5}},
 			Machines: []UsageSummary{{Name: "spark", BusyPercent: 72, IdleHours: 2}},
@@ -49,9 +43,8 @@ func TestStatusPageRendersSnapshot(t *testing.T) {
 	}
 	html := rendered.String()
 	for _, want := range []string{
-		"disabled by operator", "Mycelium", "spark", "cuda", "21.5", "38.5", "qwen", "torch-cuda",
+		"disabled by operator", "Mycelium", "spark", "cuda", "21.5", "38.5", "torch-cuda",
 		"memory ceiling not enforced on this host (requires Linux cgroup v2)", "Host ceiling budget", "5 GiB",
-		"2 calls", "load warning", "cache read failed",
 		"index backlog", "atlas is ahead of its fair share; verso goes first", "operator action required",
 		`<svg class="chart"`, `data-project="atlas"`, `setInterval(refresh, 5000)`,
 	} {

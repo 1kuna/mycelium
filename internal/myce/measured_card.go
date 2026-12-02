@@ -39,9 +39,9 @@ func (w Worker) boundCards() []MachineDevice {
 }
 
 // The worker's slack has already debited the remaining growth of attempts
-// represented in the sample. Subtract newer offers and unmeasured engines once.
+// represented in the sample. Subtract newer offers once.
 func (q *Queue) applyMeasuredCardRoom(m *Machine, d MachineDevice) {
-	m.FreeMemoryGB, m.modelReservationDebtGB = 0, 0
+	m.FreeMemoryGB, m.deviceReservationDebtGB = 0, 0
 	pool, now := memoryPoolReading(m, "card/"+d.ID), q.clock.Now()
 	if !q.freshMemoryPools(m, now) || !d.MemoryMeasured || m.MemoryError != "" ||
 		pool == nil || pool.SlackGB == nil || pool.FreeGB == nil {
@@ -60,20 +60,15 @@ func (q *Queue) applyMeasuredCardRoom(m *Machine, d MachineDevice) {
 			return
 		}
 	}
-	var unseen, engine float64
+	var unseen float64
 	for _, j := range q.liveJobs() {
 		if batchReservesCapacity(j) && batchOnTarget(j, m) &&
 			sampledPoolAttempt(m, name, Execution{ID: j.ID, Attempt: j.Attempt}, j.Session) == nil {
 			unseen += deviceShareGB(j)
 		}
 	}
-	for _, s := range q.s.ModelSlots {
-		if slotOnTarget(s, m) && slotReservesMemory(s) {
-			engine += q.slotMemory(s)
-		}
-	}
-	room := min(*pool.SlackGB-unseen-engine, d.BudgetGB-pool.CommitmentGB-unseen-engine)
-	m.FreeMemoryGB, m.modelReservationDebtGB = max(0, room), max(0, -room)
+	room := min(*pool.SlackGB-unseen, d.BudgetGB-pool.CommitmentGB-unseen)
+	m.FreeMemoryGB, m.deviceReservationDebtGB = max(0, room), max(0, -room)
 }
 
 func (q *Queue) cardReleaseCommitment(j *Job, m *Machine) float64 {

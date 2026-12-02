@@ -215,11 +215,6 @@ func (q *Queue) capReasonFor(j *Job, target *Machine) string {
 				count++
 			}
 		}
-		for _, c := range q.calls {
-			if c.ID != j.ID && c.Project == j.Spec.Project && c.Machine != "" && c.Error == "" {
-				count++
-			}
-		}
 		if count >= p.MaxConcurrent {
 			return fmt.Sprintf("%s has reached its concurrent work cap (%d)", j.Spec.Project, p.MaxConcurrent)
 		}
@@ -228,10 +223,6 @@ func (q *Queue) capReasonFor(j *Job, target *Machine) string {
 		return ""
 	}
 	need := j.Spec.Needs.MemoryGB
-	if j.Spec.Needs.Model != "" && need == 0 {
-		model, _ := q.model(j.Spec.Needs.Model)
-		need = model.MemoryGB
-	}
 	count := 0
 	used, total := 0.0, 0.0
 	for _, m := range q.plannerMachines() {
@@ -243,24 +234,6 @@ func (q *Queue) capReasonFor(j *Job, target *Machine) string {
 		if r.ID != j.ID && r.Spec.Project == j.Spec.Project && r.Spec.Priority == "experiment" && (r.State == "running" || r.State == "stopping") {
 			count++
 			used += r.Spec.Needs.MemoryGB
-		}
-	}
-	// Model calls consume their model reservation once per project/machine/model.
-	seen := map[string]bool{}
-	for _, c := range q.calls {
-		if c.Project == j.Spec.Project && c.Priority == "experiment" && c.Machine != "" && c.Error == "" {
-			if c.ID != j.ID {
-				count++
-			}
-			if j.Spec.Needs.MemoryGB == 0 && j.Spec.Needs.Model == c.Model && (target == nil || target.ID == c.Machine) {
-				need = 0
-			}
-			key := slotKey(c.Machine, c.Model, c.Device)
-			if !seen[key] {
-				model, _ := q.model(c.Model)
-				used += model.MemoryGB
-				seen[key] = true
-			}
 		}
 	}
 	if p.MaxConcurrentExperiments > 0 && count >= p.MaxConcurrentExperiments {
@@ -361,7 +334,7 @@ func (q *Queue) batchResourcesFitWithScan(j *Job, m *Machine, resources map[batc
 	return (room.ok) && (q.fitsResources(j, &room.machine, room.memory))
 }
 func (q *Queue) batchResourceProjection(j *Job, m *Machine) batchResourceRoom {
-	plan, yield := q.ordinaryRoomPlan(j, m, true)
+	plan, yield := q.ordinaryRoomPlan(j, m)
 	room := q.batchResourceProjectionWithPlan(j, m, plan)
 	room.tryYield = yield
 	return room
@@ -370,15 +343,15 @@ func (q *Queue) batchResourceProjection(j *Job, m *Machine) batchResourceRoom {
 func (q *Queue) batchResourceProjectionWithPlan(j *Job, m *Machine, plan *placementPlan) batchResourceRoom {
 	var projected Machine
 	if plan != nil {
-		projected = q.cpuAfterReleases(m, plan.jobs, plan.slots, plan.preparationCores)
+		projected = q.cpuAfterReleases(m, plan.jobs, plan.preparationCores)
 	} else {
 		// Future queue order still includes work behind an occupied command
 		// slot. Only roomPlan authorizes stops; this estimate cannot admit it.
-		jobs, slots, ok := q.hostReleases(m, j.Spec.Needs.MemoryGB, j.Spec.Needs.HostMemoryGB, j.Spec.Priority, cpuAdmissionSpec(j, m))
+		jobs, ok := q.hostReleases(m, j.Spec.Needs.MemoryGB, j.Spec.Needs.HostMemoryGB, j.Spec.Priority, cpuAdmissionSpec(j, m))
 		if !ok {
 			return batchResourceRoom{}
 		}
-		projected = q.cpuAfterReleases(m, jobs, slots, 0)
+		projected = q.cpuAfterReleases(m, jobs, 0)
 	}
 	memory := q.batchReclaimableGB(j, m)
 	if plan != nil && len(plan.yields) > 0 {
@@ -388,13 +361,8 @@ func (q *Queue) batchResourceProjectionWithPlan(j *Job, m *Machine, plan *placem
 				memory += deviceShareGB(v)
 			}
 		}
-		for _, slot := range plan.slots {
-			if slotOnTarget(slot, m) {
-				memory += q.slotMemory(slot)
-			}
-		}
 		// Each victim returns its ledger charge, as in every release plan.
-		room := q.hostRoomAfter(m, plan.jobs, nil)
+		room := q.hostRoomAfter(m, plan.jobs)
 		projected.FreeHostMemoryGB, projected.hostReservationDebtGB = max(0, room), max(0, -room)
 	}
 	return batchResourceRoom{machine: projected, memory: memory, ok: true, plan: plan}
@@ -438,9 +406,6 @@ func (q *Queue) waitReason(j *Job) string {
 }
 
 func (q *Queue) waitHold(j *Job) *Hold {
-	if c := q.calls[j.ID]; c != nil {
-		return q.callWait(c)
-	}
 	if h := q.jobHold(j); h != nil {
 		return h
 	}
@@ -505,12 +470,6 @@ func (q *Queue) validateProjectCapacity(j *Job) error {
 	if g := j.Spec.Needs.GPU; g != nil && g.Devices != nil {
 		return nil
 	} // Selected devices may return later.
-	if model, ok := q.model(j.Spec.Needs.Model); ok && j.Spec.Needs.MemoryGB == 0 {
-		copy := cloneJob(j)
-		copy.Spec.Needs.MemoryGB = model.MemoryGB
-		copy.Spec.Needs.Platform = Platform{Required: model.Platforms}
-		j = &copy
-	}
 	allowed := q.s.Policies[j.Spec.Project].AllowedMachines
 	if len(allowed) == 0 {
 		return nil
@@ -566,9 +525,6 @@ func (q *Queue) validateProjectCapacity(j *Job) error {
 				}
 			}
 			if !possible {
-				continue
-			}
-			if model, ok := q.model(j.Spec.Needs.Model); ok && !q.modelFitsMachine(model, target) {
 				continue
 			}
 			return nil

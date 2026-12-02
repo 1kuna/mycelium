@@ -13,7 +13,6 @@ type candidateSet struct {
 	q         *Queue
 	m         *Machine
 	jobs      []*Job
-	calls     map[string]*placementPlan
 	resources map[batchResourceKey]batchResourceRoom
 }
 
@@ -54,20 +53,6 @@ func (q *Queue) buildCandidates(m *Machine, scans ...*placementScan) *candidateS
 		if candidate != nil {
 			s.jobs = append(s.jobs, candidate)
 		}
-	}
-	for _, c := range q.calls {
-		room, _ := q.callRoom(m, c)
-		if room == nil {
-			continue
-		}
-		if s.calls == nil {
-			s.calls = make(map[string]*placementPlan)
-		}
-		s.calls[c.ID] = room
-		j := callJob(c)
-		j.State = "queued"
-		j.Spec.Name = "model call: " + c.Model
-		s.jobs = append(s.jobs, j)
 	}
 	return s
 }
@@ -129,14 +114,14 @@ func (q *Queue) cardsCanHold(m *Machine, d *Job) bool {
 
 func (s *candidateSet) batchPlan(j *Job) *placementPlan {
 	if len(s.q.s.PreparationPlans) != 0 {
-		return s.q.fleetStartPlan(j, s.q.roomPlan(j, s.m, true))
+		return s.q.fleetStartPlan(j, s.q.roomPlan(j, s.m))
 	}
 	key := resourceKey(j, s.m)
 	key.sharingRestriction = s.q.gpuSharingRestriction(j, s.m)
 	if room, ok := s.resources[key]; ok {
 		return s.q.fleetStartPlan(j, room.plan)
 	}
-	plan := s.q.roomPlan(j, s.m, true)
+	plan := s.q.roomPlan(j, s.m)
 	s.resources[key] = batchResourceRoom{plan: plan}
 	return s.q.fleetStartPlan(j, plan)
 }

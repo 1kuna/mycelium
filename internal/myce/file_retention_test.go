@@ -8,12 +8,6 @@ import (
 	"testing"
 )
 
-func retentionFixture(t *testing.T) (*Queue, *fakeClock, Client) {
-	t.Helper()
-	q, clock := fixture(t)
-	return q, clock, retentionClient(t, q)
-}
-
 func retentionClient(t *testing.T, q *Queue) Client {
 	t.Helper()
 	if err := q.ConfigureFileStore(t.TempDir(), 1<<20, true); err != nil {

@@ -17,11 +17,6 @@ func validateCurrentCheckin(c Checkin) error {
 	if (m.HostMemoryBudgetGB > 0 || strings.HasPrefix(m.MemoryEnforcement, "memory ceilings enforced")) && (!m.HostMemoryMeasured || m.HostMemoryError != "") {
 		return currentProtocolError("enforced host requires measured system RAM")
 	}
-	for _, r := range c.ModelReports {
-		if r.Name == "" || r.Attempt == "" {
-			return currentProtocolError("engine report requires model and attempt identity")
-		}
-	}
 	return nil
 }
 

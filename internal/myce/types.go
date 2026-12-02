@@ -270,6 +270,9 @@ func (s Spec) Validate() error {
 	if s.OutputDelivery != "" {
 		return reject("output_delivery_removed", nil)
 	}
+	if s.Needs.Model != "" {
+		return reject("model_endpoint_removed", nil)
+	}
 	if err := ValidateNativeIsolation(s.Isolation, s.Reason); err != nil {
 		return reject("job_execution_invalid", err)
 	}
@@ -594,10 +597,6 @@ type Job struct {
 	EligibleUnknownMachines []string  `json:"eligible_unknown_machines,omitempty"`
 	EligibleUnrestricted    bool      `json:"eligible_unrestricted,omitempty"`
 
-	// Freeze the selected model runtime recipe identity and source dependency.
-	ModelEnvironmentKey         string `json:"model_environment_key,omitempty"`
-	ModelEnvironmentNeedsSource bool   `json:"model_environment_needs_source,omitempty"`
-
 	CommandDiscovery          *CommandDiscovery                       `json:"command_discovery,omitempty"`
 	EntryCoverage             *EntryCoverage                          `json:"entry_coverage,omitempty"`
 	SidecarEnvironmentRecipes map[string]map[string]EnvironmentRecipe `json:"sidecar_environment_recipes,omitempty"`
@@ -678,6 +677,9 @@ type Job struct {
 	CheckpointInputExpiries []CheckpointInputExpiry `json:"checkpoint_input_expiries,omitempty"`
 }
 type Machine struct {
+	// Previous-release workers still report their catalog models (MY-69).
+	// Strict check-in decoding accepts these keys; check-in drops them.
+	retiredModelReports
 	AwakeAssertion    *bool               `json:"awake_assertion,omitempty"` // Last reported macOS lending assertion.
 	MemoryShadow      *MemoryShadowReport `json:"memory_shadow,omitempty"`
 	memoryShadowOrder uint64
@@ -754,7 +756,7 @@ type Machine struct {
 	HostMemoryDerivation        *HostMemoryDerivation `json:"host_memory_derivation,omitempty"`
 	EffectiveHostMemoryBudgetGB float64               `json:"effective_host_memory_budget_gb,omitempty"` // Deprecated in status (host_memory).
 	HostMemoryInUseGB           float64               `json:"host_memory_in_use_gb,omitempty"`           // Deprecated in status (host_memory.charged_gb).
-	modelReservationDebtGB      float64               // Reservation deficit hidden by clamping scheduler free GPU memory to zero.
+	deviceReservationDebtGB     float64               // Reservation deficit hidden by clamping scheduler free GPU memory to zero.
 	hostReservationDebtGB       float64               // Same deficit for the shared host allowance.
 	hostMemoryIdleBurstGB       float64
 	hostMemoryAllowanceActive   bool
@@ -778,23 +780,14 @@ type Machine struct {
 	EnvironmentReports          []EnvironmentReport `json:"environment_reports,omitempty"`
 	EnvironmentBuildSeconds     map[string]float64  `json:"environment_build_seconds,omitempty"`
 	EnvironmentBytes            map[string]uint64   `json:"environment_bytes,omitempty" jsonschema:"description=Allocated bytes of each ready environment at the end of its build; uncached builds of the same key charge the environment volume."`
-	ModelCopySeconds            map[string]float64  `json:"model_copy_seconds,omitempty"`
-	CopyReports                 []CopyReport        `json:"copy_reports,omitempty"`
-	CopyBytesPerSecond          float64             `json:"copy_bytes_per_second,omitempty"`
-	CachedModels                []string            `json:"cached_models,omitempty"`
-	CacheFreeBytes              int64               `json:"cache_free_bytes"`
-	CacheError                  string              `json:"cache_error,omitempty"`
 	MemoryError                 string              `json:"memory_error,omitempty"`
 	MemoryMeasured              bool                `json:"memory_measured,omitempty"`
-	ModelConfigHash             string              `json:"model_config_hash,omitempty"`
-	ModelURL                    string              `json:"model_url,omitempty"`
 	UnavailableRoots            []UnavailableRoot   `json:"unavailable_roots,omitempty"`
 	CheckpointUnavailable       bool                `json:"checkpoint_unavailable,omitempty"`
 	ID                          string              `json:"id"`
 	Session                     string              `json:"session"`
 	GPU                         string              `json:"gpu"`
 	FreeMemoryGB                float64             `json:"free_memory_gb"`
-	Models                      []string            `json:"models,omitempty"`
 	Environments                []string            `json:"environments,omitempty"`
 	LastSeen                    time.Time           `json:"last_seen"`
 	Leaving                     bool                `json:"leaving,omitempty"`
@@ -867,7 +860,7 @@ type Checkin struct {
 	Attempts                 []AttemptReport `json:"attempts,omitempty"`
 	Recovering               bool            `json:"recovering,omitempty"` // Reconcile custody without offering new work.
 	Started                  bool            `json:"started,omitempty"`
-	ModelReports             []ModelReport   `json:"model_reports,omitempty"`
+	RetiredModelReports      json.RawMessage `json:"model_reports,omitempty"` // Previous-release catalog engines (MY-69); ignored.
 	PreviousSession          string          `json:"previous_session,omitempty"`
 	Fresh                    bool            `json:"fresh,omitempty"`
 	Machine                  Machine         `json:"machine"`
@@ -910,7 +903,6 @@ type Reply struct {
 	AdmissionBlocked  bool                `json:"admission_blocked,omitempty"`
 	FilePlansDeferred bool                `json:"file_plans_deferred,omitempty"`
 	EnvironmentPlan   []EnvironmentRecipe `json:"environment_plan,omitempty"`
-	ModelPlan         []ModelSlot         `json:"model_plan,omitempty"`
 	Hold              bool                `json:"hold"`
 	CheckpointRoot    string              `json:"checkpoint_root"`
 	Job               *Job                `json:"job,omitempty"`
@@ -1039,13 +1031,12 @@ type Snapshot struct {
 	WorkCurves        []WorkObservation    `json:"work_curves"`
 	PriorityPolicy    PriorityPolicyRecord `json:"priority_policy"`
 	// Host and device fences, each one hold record.
-	Holds        []Hold      `json:"holds"`
-	Now          time.Time   `json:"now"`
-	Usage        UsageReport `json:"usage"`
-	LoadedModels []ModelSlot `json:"loaded_models"`
-	Warning      string      `json:"warning,omitempty"`
-	Jobs         []*Job      `json:"jobs"`
-	Machines     []*Machine  `json:"machines"`
+	Holds    []Hold      `json:"holds"`
+	Now      time.Time   `json:"now"`
+	Usage    UsageReport `json:"usage"`
+	Warning  string      `json:"warning,omitempty"`
+	Jobs     []*Job      `json:"jobs"`
+	Machines []*Machine  `json:"machines"`
 }
 
 // Ages describe observation only; they confer no scheduling or release authority.
@@ -1057,3 +1048,17 @@ type SnapshotFreshness struct {
 }
 
 func terminal(s string) bool { return s == "succeeded" || s == "failed" || s == "cancelled" }
+
+// retiredModelReports are the catalog-model keys a previous-release worker
+// sends in its machine report (MY-69). They are decoded and discarded.
+type retiredModelReports struct {
+	RetiredModelCopySeconds   json.RawMessage `json:"model_copy_seconds,omitempty"`
+	RetiredCopyReports        json.RawMessage `json:"copy_reports,omitempty"`
+	RetiredCopyBytesPerSecond json.RawMessage `json:"copy_bytes_per_second,omitempty"`
+	RetiredCachedModels       json.RawMessage `json:"cached_models,omitempty"`
+	RetiredCacheFreeBytes     json.RawMessage `json:"cache_free_bytes,omitempty"`
+	RetiredCacheError         json.RawMessage `json:"cache_error,omitempty"`
+	RetiredModelConfigHash    json.RawMessage `json:"model_config_hash,omitempty"`
+	RetiredModelURL           json.RawMessage `json:"model_url,omitempty"`
+	RetiredModels             json.RawMessage `json:"models,omitempty"`
+}

@@ -162,19 +162,3 @@ func TestJobEnvironmentAllowlistEnvironmentBuild(t *testing.T) {
 		}
 	}
 }
-
-func TestJobEnvironmentAllowlistModelServer(t *testing.T) {
-	setWorkerSession(t)
-	m := serverTestModel(t, "ready")
-	m.Env = map[string]string{"MODEL_ENV": "kept"}
-	_, _, _, list, err := serverCommand(m, 1234)
-	if err != nil {
-		t.Fatal(err)
-	}
-	env := map[string]string{}
-	for _, entry := range list {
-		k, v, _ := strings.Cut(entry, "=")
-		env[k] = v
-	}
-	requireJobEnv(t, "server", env, map[string]string{"MODEL_ENV": "kept", "CUDA_VISIBLE_DEVICES": "2"})
-}

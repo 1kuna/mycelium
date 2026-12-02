@@ -228,8 +228,8 @@ func (q *Queue) freezeContactView(v *Queue) {
 func (q *Queue) captureContactInputs(clock Clock) *Queue {
 	v := &Queue{clock: clock, simulation: q.simulation, lossTimeouts: q.lossTimeouts,
 		restartUntil: q.restartUntil, restartControlUntil: q.restartControlUntil, restartGraceDuration: q.restartGraceDuration, restartService: q.restartService,
-		s:     state{Jobs: map[string]*Job{}, Machines: map[string]*Machine{}, ModelSlots: map[string]*ModelSlot{}},
-		calls: map[string]*ModelCall{}, contacts: map[string]*workerContact{}}
+		s:        state{Jobs: map[string]*Job{}, Machines: map[string]*Machine{}},
+		contacts: map[string]*workerContact{}}
 	if q.mu.control != nil {
 		v.mu.control = &controlClock{clock: clock.Now, at: clock.Now(), opportunity: q.controlNow()}
 	}
@@ -237,12 +237,6 @@ func (q *Queue) captureContactInputs(clock Clock) *Queue {
 		if j.State == "running" || j.State == "stopping" {
 			v.s.Jobs[id] = &Job{Machine: j.Machine, State: j.State, Spec: Spec{Priority: j.Spec.Priority}}
 		}
-	}
-	for id, c := range q.calls {
-		v.calls[id] = &ModelCall{Machine: c.Machine, Error: c.Error, Priority: c.Priority}
-	}
-	for id, slot := range q.s.ModelSlots {
-		v.s.ModelSlots[id] = &ModelSlot{Machine: slot.Machine, State: slot.State, InFlight: slot.InFlight, Priority: slot.Priority}
 	}
 	q.contactMu.Lock()
 	defer q.contactMu.Unlock()

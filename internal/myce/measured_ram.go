@@ -100,22 +100,10 @@ func (q *Queue) applyMeasuredRAMRoom(m *Machine) {
 	// once. Unconfirmed releases never create free room.
 	keep := max(q.pooledKeep(m), pool.KeepGB)
 	linux := measuredLinuxRAM(m)
-	extra, residentModel := 0.0, 0.0
+	extra := 0.0
 	for _, o := range q.hostObligations(hostID(m)) {
 		r := o.Result
-		if o.Call != nil || o.Launch != nil || o.Preparation {
-			continue
-		}
-		if o.Engine != nil {
-			if slot := q.s.ModelSlots[slotKey(o.Engine.Machine, o.Engine.Model, o.Engine.Device)]; slot != nil {
-				model, _ := q.model(slot.Model)
-				need := hostNeed(slotMachine(q.s.Machines[slot.Machine], slot), model.MemoryGB, model.HostMemoryGB)
-				if slot.State == "loading" {
-					extra += need
-				} else {
-					residentModel += need
-				}
-			}
+		if o.Launch != nil || o.Preparation {
 			continue
 		}
 		if r.Machine == m.ID && sampledPoolAttempt(m, "ram", r.Execution, r.Session) != nil {
@@ -134,7 +122,7 @@ func (q *Queue) applyMeasuredRAMRoom(m *Machine) {
 			return
 		}
 	}
-	committed := pool.CommitmentGB + extra + residentModel
+	committed := pool.CommitmentGB + extra
 	room := *pool.SlackGB - (keep - pool.KeepGB) - extra
 	if m.hostMemoryAllowanceActive {
 		room = min(room, m.EffectiveHostMemoryBudgetGB-committed)

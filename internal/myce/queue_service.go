@@ -16,8 +16,8 @@ import (
 // QueueServiceConfig contains the foreground queue's startup settings.
 type QueueServiceConfig struct {
 	Address, Database, Checkpoints, Endpoint, Token                                 string
-	FileStore, UploadSpoolDir                                                       string
-	FileStoreBytes, FileStoreProductionReserve, UploadSpoolBytes                    int64
+	FileStore                                                                       string
+	FileStoreBytes, FileStoreProductionReserve                                      int64
 	IdentityDir, DiscoveryListen, DebugListen, HealthNotify                         string
 	ServiceConfigPath, HostConfigPath, ProjectConfigPath                            string
 	ReleaseManifest, ReleaseKey, ReleaseURL, ReleaseCA                              string
@@ -31,7 +31,6 @@ type QueueServiceConfig struct {
 	Probe        MachineProbe
 	HostPolicies map[string]HostPolicy
 	Environments EnvironmentCatalog
-	Models       ModelConfig
 }
 
 // Serve runs either the local queue or a shared member until shutdown.
@@ -45,9 +44,6 @@ func (c QueueServiceConfig) Serve(ctx context.Context, out, errOut io.Writer) er
 	startupPhase := queueStartupTrace(RealClock{}, log.Printf)
 	// Reject invalid admission limits before opening storage and starting
 	// background checkpoint preparation.
-	if c.UploadSpoolBytes == 0 || c.UploadSpoolBytes < -1 {
-		return errors.New("upload-spool-bytes must be positive or -1 for automatic capacity")
-	}
 	debugListener, debugServer, err := queueDebugListener(c.DebugListen)
 	if err != nil {
 		return err
@@ -60,7 +56,7 @@ func (c QueueServiceConfig) Serve(ctx context.Context, out, errOut io.Writer) er
 		return err
 	}
 
-	if err := PrepareStateRoots(QueueStateRoots(c.Database, c.UploadSpoolDir, c.FileStore, c.IdentityDir, c.Discovery)...); err != nil {
+	if err := PrepareStateRoots(QueueStateRoots(c.Database, c.FileStore, c.IdentityDir, c.Discovery)...); err != nil {
 		return err
 	}
 
@@ -136,21 +132,10 @@ func (c QueueServiceConfig) Serve(ctx context.Context, out, errOut io.Writer) er
 			return err
 		}
 		startupPhase("log_retention")
-		if !shared {
-			// A shared member owns one spool across all of its turns.
-			if err = q.ConfigureUploadSpool(c.UploadSpoolDir, c.UploadSpoolBytes); err != nil {
-				return err
-			}
-		}
-		startupPhase("upload_spool")
 		if err = q.ConfigureEnvironments(c.Environments); err != nil {
 			return err
 		}
 		startupPhase("environments")
-		if err = q.ConfigureModels(c.Models); err != nil {
-			return err
-		}
-		startupPhase("models")
 		if c.ProjectConfigPath != "" {
 			policies, e := ReadProjectPolicies(c.ProjectConfigPath)
 			if e != nil {
@@ -186,7 +171,7 @@ func (c QueueServiceConfig) Serve(ctx context.Context, out, errOut io.Writer) er
 		return serveSharedQueueMember(ctx, SharedQueueMemberConfig{
 			Postgres: c.SharedAuthority, PostgresPasswordFile: c.SharedAuthorityPasswordFile,
 			Database: c.Database, Checkpoints: c.Checkpoints, FileStore: c.FileStore, Token: c.Token, Clock: RealClock{},
-			Endpoint: c.Endpoint, FileStoreBytes: c.FileStoreBytes, UploadSpoolDir: c.UploadSpoolDir, UploadSpoolBytes: c.UploadSpoolBytes,
+			Endpoint: c.Endpoint, FileStoreBytes: c.FileStoreBytes,
 			Options:   queueOptions,
 			Configure: func(ctx context.Context, q *Queue) error { return configureQueue(ctx, q, true) },
 			// Members never seed an empty authority: cutover imports first.

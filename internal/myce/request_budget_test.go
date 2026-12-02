@@ -293,34 +293,3 @@ func TestRequestBudgetBatchAndNegotiatedDeadline(t *testing.T) {
 		t.Fatal("duration overflow accepted")
 	}
 }
-
-func TestRequestBudgetUploadPhysicalCommitments(t *testing.T) {
-	q, _ := fixture(t)
-	s := &q.uploadSpool
-	// Known lengths reserve unwritten bytes. This fake disk reading is adjusted
-	// after a write just as statfs would be; written bytes must not be charged twice.
-	free := int64(9 << 30)
-	s.free = func(string) (int64, error) { return free, nil }
-	s.defaultDir = "" // no control files in this synthetic filesystem
-	if err := s.reserve(9 << 30); err != nil {
-		t.Fatal("old generic 8 GiB ceiling remains", err)
-	}
-	if err := s.reserve(1); !errors.Is(err, errUploadSpoolFull) || !strings.Contains(err.Error(), "fitting bytes=0") {
-		t.Fatal(err)
-	}
-	s.mu.Lock()
-	s.written = 4 << 30
-	s.mu.Unlock()
-	free -= 4 << 30
-	if err := s.reserve(0); err != nil {
-		t.Fatal("written bytes charged twice", err)
-	}
-	s.release(9 << 30)
-	s.mu.Lock()
-	s.written = 0
-	s.mu.Unlock()
-	if err := s.reserve(5 << 30); err != nil {
-		t.Fatal("capacity not reusable", err)
-	}
-	s.release(5 << 30)
-}

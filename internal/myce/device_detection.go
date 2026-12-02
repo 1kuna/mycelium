@@ -79,12 +79,12 @@ func detectCUDAAccelerator(p MachineProbe, ctx context.Context, device MachineDe
 		// CUDA driver for the selected PCI device's integrated property.
 		run := p.Command
 		if p.CommandEnv != nil {
-			bound, bindErr := WithModelDevice(Model{}, "cuda", device.Selector)
+			bound, bindErr := deviceSelectionEnv("cuda", device.Selector)
 			if bindErr != nil {
 				return d, bindErr
 			}
 			run = func(ctx context.Context, name string, args ...string) ([]byte, error) {
-				return p.CommandEnv(ctx, bound.DeviceEnv, name, args...)
+				return p.CommandEnv(ctx, bound, name, args...)
 			}
 		}
 		b, propertyErr := run(ctx, "python3", "-c", cudaIntegratedAttribute, fact.address)
@@ -107,12 +107,12 @@ func detectXPUAccelerator(p MachineProbe, ctx context.Context, device MachineDev
 		// Compatibility memory telemetry only. Level Zero established identity.
 		run := p.Command
 		if p.CommandEnv != nil {
-			bound, err := WithModelDevice(Model{}, "xpu", device.Selector)
+			bound, err := deviceSelectionEnv("xpu", device.Selector)
 			if err != nil {
 				return d, err
 			}
 			run = func(ctx context.Context, name string, args ...string) ([]byte, error) {
-				return p.CommandEnv(ctx, bound.DeviceEnv, name, args...)
+				return p.CommandEnv(ctx, bound, name, args...)
 			}
 		}
 		if run != nil {

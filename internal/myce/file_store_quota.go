@@ -57,11 +57,11 @@ func (f *projectFileFacts) retain(ref FileRef, owner FileKeepingReference) {
 	}
 }
 
-// Bundles and resident model sources also keep content, but have historically
-// been accounted under registry/model custody, outside consumer admission.
+// Bundles also keep content, but have historically been accounted under
+// registry custody, outside consumer admission.
 func projectFileCharge(owner FileKeepingReference) bool {
 	return owner.Project != "" &&
-		owner.Kind != "resident_model" && owner.Kind != "extension_environment_bundle"
+		owner.Kind != "extension_environment_bundle"
 }
 
 // q.mu held. Inputs count at submission, results at completion.

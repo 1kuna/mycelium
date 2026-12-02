@@ -162,17 +162,12 @@ func (q *Queue) hostMemoryAllowanceSource(m *Machine) string {
 	return "worker_acknowledgement"
 }
 
-// hostRoomAfter is target m's signed room once jobs and slots release.
-func (q *Queue) hostRoomAfter(m *Machine, jobs []*Job, slots []*ModelSlot) float64 {
+// hostRoomAfter is target m's signed room once jobs release.
+func (q *Queue) hostRoomAfter(m *Machine, jobs []*Job) float64 {
 	room, released := m.FreeHostMemoryGB-m.hostReservationDebtGB, map[any]bool{}
 	for _, j := range jobs {
 		if !released[j] {
 			released[j], room = true, room+q.jobRelease(m, j)
-		}
-	}
-	for _, s := range slots {
-		if !released[s] {
-			released[s], room = true, room+q.slotRelease(m, s)
 		}
 	}
 	return room
@@ -198,22 +193,10 @@ func (q *Queue) jobRelease(m *Machine, j *Job) float64 {
 	return q.hostJobCharge(j)
 }
 
-func (q *Queue) slotRelease(m *Machine, s *ModelSlot) float64 {
-	owner := slotMachine(q.s.Machines[s.Machine], s)
-	if owner == nil || hostID(owner) != hostID(m) || !slotReservesMemory(s) {
-		return 0
-	}
-	if usesMeasuredRAM(m) && m.HostMemory == nil {
-		return 0
-	}
-	model, _ := q.model(s.Model)
-	return hostNeed(owner, model.MemoryGB, model.HostMemoryGB)
-}
-
-// afterReleases projects target m once jobs and slots release: CPU and RAM.
-func (q *Queue) afterReleases(m *Machine, jobs []*Job, slots []*ModelSlot) Machine {
-	projected := q.cpuAfterReleases(m, jobs, slots, 0)
-	room := q.hostRoomAfter(m, jobs, slots)
+// afterReleases projects target m once jobs release: CPU and RAM.
+func (q *Queue) afterReleases(m *Machine, jobs []*Job) Machine {
+	projected := q.cpuAfterReleases(m, jobs, 0)
+	room := q.hostRoomAfter(m, jobs)
 	projected.FreeHostMemoryGB, projected.hostReservationDebtGB = max(0, room), max(0, -room)
 	return projected
 }

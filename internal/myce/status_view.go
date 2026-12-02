@@ -541,16 +541,8 @@ func (q *Queue) projectCompactJob(stored *Job) *Job {
 
 // projectStatusJob projects a selected detail or history row. The captured
 // context owns the facts, and projection leaves the stored row intact.
-func (q *Queue) projectStatusJob(stored *Job, call *ModelCall, placement queuePlacement, receipt bool) *Job {
-	var j *Job
-	if call != nil {
-		j = q.projectCall(call)
-		if j.State == "queued" && placement.hold == nil {
-			placement.hold = q.callWait(call)
-		}
-	} else {
-		j = q.projectJob(stored, placement, true)
-	}
+func (q *Queue) projectStatusJob(stored *Job, placement queuePlacement, receipt bool) *Job {
+	j := q.projectJob(stored, placement, true)
 	if receipt && j.Resources == nil {
 		j.Resources = jobResources(j)
 	}
@@ -644,14 +636,7 @@ func (q *Queue) projectStatusMachine(m *Machine, compact bool) Machine {
 		copy.AdmissionReason = a.Reason
 	}
 	copy.ReservedMemoryGB, copy.MemoryUsedGB = 0, 0 // Used is total − free.
-	copy.ModelCopySeconds = map[string]float64{}
-	if !compact {
-		for _, model := range q.models.Models {
-			if q.modelFitsMachine(model, m) {
-				copy.ModelCopySeconds[model.Name] = q.loadSeconds(model.Name, m)
-			}
-		}
-	}
+	copy.retiredModelReports = retiredModelReports{}
 	return copy
 }
 

@@ -105,19 +105,14 @@ func TestMemoryAdmissionPreservesCancelledOwnerThroughDeadline(t *testing.T) {
 	}
 }
 
-func TestMemoryAdmissionNamesOrphanReleaseAndModelCustody(t *testing.T) {
+func TestMemoryAdmissionNamesOrphanRelease(t *testing.T) {
 	q, _, m := memoryAdmissionFixture(t)
-	q.models = ModelConfig{Models: []Model{{Name: "resident", MemoryGB: 2, HostMemoryGB: 5}}}
-	q.s.ModelSlots = map[string]*ModelSlot{"resident": {Model: "resident", Machine: m.ID, Session: m.Session, Attempt: "engine-1", State: "unloading"}}
 	q.s.HostReleases = map[string]HostRelease{"orphan": {Host: m.HostID, Job: "previous", Attempt: 3, Machine: m.ID, Session: "old-session", HostChargeGB: 4}}
 	ledger := q.hostMemoryLedger(&m)
-	if ledger.ReservedGB != 9 || ledger.GrowthGB != 9 || len(ledger.Owners) != 2 {
+	if ledger.ReservedGB != 4 || ledger.GrowthGB != 4 || len(ledger.Owners) != 1 {
 		t.Fatal("lost retained custody", ledger)
 	}
-	model, release := ledger.Owners[0], ledger.Owners[1]
-	if model.Kind != "model" || model.Model != "resident" || model.ModelAttempt != "engine-1" || model.State != "unloading" || model.ChargeGB != 5 {
-		t.Fatal("lost exact model owner", model)
-	}
+	release := ledger.Owners[0]
 	if release.Kind != "release" || release.Execution.ID != "previous" || release.Execution.Attempt != 3 || release.Session != "old-session" || release.ChargeGB != 4 {
 		t.Fatal("lost orphan release owner", release)
 	}

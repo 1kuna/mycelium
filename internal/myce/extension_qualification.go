@@ -293,9 +293,6 @@ func (q *Queue) structuralDemandPolicyIgnoringMaintenance(j *Job, m *Machine) bo
 	if q.sharedHostAdmissionRefusal(j, m) != "" || q.variantParityHold(j, m) != nil || !dependencyReady(j) || m.Recovering || cancelled(j) || availabilityBlocked(m) || !q.jobAllowsMachine(j, m.ID) {
 		return false
 	}
-	if model, ok := q.model(j.Spec.Needs.Model); ok && (!modelFenceAllows(model, m) || !q.projectAllows(model.Project, m.ID)) {
-		return false
-	}
 	return q.checkpointTargetAdmission(j, m) == nil
 }
 

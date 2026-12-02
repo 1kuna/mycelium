@@ -437,11 +437,6 @@ func (q *Queue) fleetProduction(host string) bool {
 			return true
 		}
 	}
-	for _, c := range q.calls {
-		if (c.Priority == "production" || c.Class == "production") && q.executionHost(c.Machine) == host {
-			return true
-		}
-	}
 	return false
 }
 func (q *Queue) fleetActiveHost() *fleetUpgradeHost {
@@ -506,13 +501,6 @@ func (q *Queue) fleetDrainTemporary(host string) bool {
 		}
 	}
 	return false
-}
-
-// The queue restart ends every model HTTP stream. Its worker can replace its
-// own binary first, including while the queue is still serving calls.
-func (q *Queue) fleetPausesCalls() bool {
-	h := q.fleetActiveHost()
-	return h != nil && h.Queue && !h.QueueDone && (h.WorkerDone || h.Machine == "")
 }
 
 // fleetSelectHost picks the next pending host: hosts idle now first, hosts
@@ -899,13 +887,6 @@ func (q *Queue) fleetDrain(u *fleetUpgrade, h *fleetUpgradeHost) bool {
 		}
 		return false
 	}
-	if q.fleetPausesCalls() && len(q.calls) > 0 {
-		h.Wait = "waiting for model calls and streams to finish"
-		if fleetUrgency(u.Urgency) == "normal" {
-			h.TakeoverWait = "queue process owns active model calls or streams"
-		}
-		return false
-	}
 	h.Wait, h.StepAt, h.HealthSince, h.HealthIdentity = "", q.clock.Now(), time.Time{}, ""
 	// The pre-update identity comes from a fresh proof only; a late one is
 	// captured once it arrives, before any instruction can be issued.
@@ -1034,7 +1015,7 @@ func (q *Queue) fleetInstructionWithRuntime(host, machine, session string, runti
 	ok := false
 	switch {
 	case machine == "@queue":
-		ok = h.Phase == "queue_update" && h.QueueBefore != nil && h.QueueBefore.Session == session && runtime != nil && q.fleetProofFresh(runtime.Proof) && runtime.Proof.Session == session && len(q.calls) == 0
+		ok = h.Phase == "queue_update" && h.QueueBefore != nil && h.QueueBefore.Session == session && runtime != nil && q.fleetProofFresh(runtime.Proof) && runtime.Proof.Session == session
 	case machine == h.Machine:
 		m := q.s.Machines[machine]
 		ok = h.Phase == "worker_update" && h.Failure == "" && h.Before != nil && h.Before.Session == session && m != nil && m.Session == session && q.fleetProofFresh(m.Fleet)

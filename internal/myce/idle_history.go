@@ -213,13 +213,6 @@ func (q *Queue) idleObservations(now time.Time) map[idleSeries]idleObservation {
 			demand = append(demand, j)
 		}
 	}
-	for _, c := range q.calls {
-		if c.Machine == "" && c.Error == "" {
-			j := callJob(c)
-			j.State = "queued"
-			demand = append(demand, j)
-		}
-	}
 	slices.SortFunc(demand, func(a, b *Job) int { return strings.Compare(a.ID, b.ID) })
 	result := make(map[idleSeries]idleObservation, len(q.s.Machines))
 	q.memoryPlanning = newMemoryPlanningCache()
@@ -293,10 +286,6 @@ func (q *Queue) idleCompatibility(j *Job, m *Machine, fresh bool) (string, strin
 		matched = true
 		if candidate.Spec.extensionJob() && !extensionCanRun(candidate, m) || q.variantParityHold(candidate, m) != nil {
 			unqualified = true
-			continue
-		}
-		if model, ok := q.model(candidate.Spec.Needs.Model); ok &&
-			(!modelFenceAllows(model, m) || !q.projectAllows(model.Project, m.ID)) {
 			continue
 		}
 		if !environmentCanRun(candidate, m) {

@@ -134,7 +134,7 @@ func (q *Queue) acquireReservation(request ReservationRequest) (Reservation, err
 	}
 	// Reuse permanent target/qualification/capacity validation, scoped to the
 	// selected physical components. Temporary occupancy and maintenance can drain.
-	view := &Queue{clock: q.clock, s: q.s, models: q.models}
+	view := &Queue{clock: q.clock, s: q.s}
 	view.s.Machines = map[string]*Machine{}
 	for _, m := range q.s.Machines {
 		for _, target := range q.machineTargets(m) {
@@ -317,10 +317,6 @@ func (q *Queue) reservationObligationMatches(r Reservation, p HostObligation) bo
 			return false
 		}
 		device = p.Launch.Device
-	case p.Engine != nil:
-		device = p.Engine.Device
-	case p.Call != nil:
-		device = p.Call.Device
 	case p.Preparation:
 		return true
 	default:

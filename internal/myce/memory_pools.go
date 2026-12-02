@@ -782,7 +782,7 @@ func (q *Queue) poolRAMStart(head *hostBackfillDemand, now time.Time) time.Time 
 		}
 		for _, o := range q.hostObligations(hostID(m)) {
 			r := o.Result
-			if !o.Preparation && o.Launch == nil && o.Engine == nil && o.Call == nil && !add(r.Execution, r.Machine, r.Session, 0) {
+			if !o.Preparation && o.Launch == nil && !add(r.Execution, r.Machine, r.Session, 0) {
 				return time.Time{}
 			}
 		}
@@ -866,8 +866,6 @@ func (q *Queue) poolCustodyWaitingReason(j *Job, m *Machine) string {
 			continue
 		}
 		switch {
-		case o.Engine != nil:
-			holders = append(holders, "model "+o.Engine.Model)
 		case o.Preparation:
 			holders = append(holders, "worker preparation")
 		default:
@@ -901,7 +899,7 @@ func darwinFloorRAM(p *MemoryPools) bool {
 }
 
 func (q *Queue) poolCustodyConflicts(j *Job, m *Machine, obligation HostObligation) bool {
-	if obligation.Result.ID == j.ID || obligation.Call != nil {
+	if obligation.Result.ID == j.ID {
 		return false
 	}
 	if obligation.Launch != nil && (!obligation.Launch.Started || obligation.Launch.Kind == "copy") {
@@ -912,7 +910,7 @@ func (q *Queue) poolCustodyConflicts(j *Job, m *Machine, obligation HostObligati
 		if pools.RAM.Alone || darwinFloorRAM(&pools) {
 			return true
 		}
-		if obligation.Engine != nil || obligation.Preparation {
+		if obligation.Preparation {
 			return false
 		}
 		r := obligation.Result
@@ -927,9 +925,6 @@ func (q *Queue) poolCustodyConflicts(j *Job, m *Machine, obligation HostObligati
 		}
 		return r.Attempt != peer.Attempt || r.Machine != peer.Machine || r.Session != peer.Session || darwinFloorRAM(peer.Memory)
 	}
-	if e := obligation.Engine; e != nil {
-		return exclusiveRAM(pools) || pools.Card != nil && pools.Card.Alone && e.Machine == m.ID && (e.Device == "" || slices.Contains(targetDevices(m), e.Device))
-	}
 	peer := q.s.Jobs[obligation.Result.ID]
 	return exclusiveRAM(pools) || peer != nil && (pooledMemory(peer) && exclusiveRAM(memoryPools(peer)) ||
 		pools.Card != nil && pools.Card.Alone && batchOnTarget(peer, m))
@@ -942,14 +937,6 @@ func (q *Queue) planPoolCustody(j *Job, m *Machine, plan *placementPlan) bool {
 		// The ordinary planner handles preparation releases and the final
 		// admission gate still checks their custody.
 		if obligation.Preparation || !q.poolCustodyConflicts(j, m, obligation) {
-			continue
-		}
-		if e := obligation.Engine; e != nil {
-			slot := q.s.ModelSlots[slotKey(e.Machine, e.Model, e.Device)]
-			if slot == nil || slot.Attempt != e.Attempt || slot.Session != e.Session || !q.slotReclaimableFor(slot, j.Spec) {
-				return false
-			}
-			plan.addSlot(slot)
 			continue
 		}
 		r := obligation.Result
@@ -1174,7 +1161,7 @@ func (q *Queue) workerRAMGateFor(j *Job, m *Machine) (worker *Machine, gate Host
 	gate = *worker.HostRAMGate
 	for _, o := range q.hostObligations(hostID(worker)) {
 		r := o.Result
-		if o.Launch != nil || o.Engine != nil || o.Call != nil || o.Preparation || r.ID == j.ID ||
+		if o.Launch != nil || o.Preparation || r.ID == j.ID ||
 			r.Machine != worker.ID || r.Session != worker.Session || worker.hostRAMGateSeen[attemptKey{r.ID, r.Attempt, r.Session}] {
 			continue
 		}
@@ -1231,7 +1218,7 @@ func checkMemoryPool(typical, available, keep, pending float64, known bool) erro
 	return &admissionError{detail}
 }
 
-func localPooledAdmission(w Worker, jobs []Job, next Job, models []ModelReport, preparationCores []int) error {
+func localPooledAdmission(w Worker, jobs []Job, next Job, preparationCores []int) error {
 	pools := memoryPools(&next)
 	nextTarget := localJobMachine(w, next)
 	darwin := pools.MeasuredRAM && machineTarget(&nextTarget).OS == "darwin"
@@ -1259,21 +1246,6 @@ func localPooledAdmission(w Worker, jobs []Job, next Job, models []ModelReport, 
 			return checkMemoryPool(pools.RAM.TypicalGB, 0, 0, pending, false)
 		}
 	}
-	for _, model := range models {
-		if model.State == "ready" || model.State == "loading" || model.State == "draining" {
-			cores++
-			if budget, ok := w.localModelBudget(model); ok {
-				charge := hostNeed(allocationMachine(&w.Machine, []string{model.Device}), budget.MemoryGB, budget.HostMemoryGB)
-				held += charge
-				if !pools.MeasuredRAM || model.State == "loading" {
-					pending += charge
-				}
-			}
-			if exclusiveRAM(pools) {
-				return checkMemoryPool(pools.RAM.TypicalGB, 0, 0, pending, false)
-			}
-		}
-	}
 	capacity, reason := cpuCapacity(&w.Machine)
 	if reason != "" || cores > capacity {
 		return refuseAdmission("aggregate_cpu_allowance", "cores", float64(cores), float64(capacity), reason != "")
@@ -1298,17 +1270,6 @@ func localPooledAdmission(w Worker, jobs []Job, next Job, models []ModelReport, 
 					used, held = used+commitment, held+pending
 				} else {
 					used += max(deviceShareGB(&j), sample.devicePeakGB)
-				}
-			}
-		}
-		for _, model := range models {
-			if model.Device == id && (model.State == "ready" || model.State == "loading" || model.State == "draining") {
-				if pools.Card.Alone {
-					return checkMemoryPool(pools.Card.TypicalGB, 0, 0, used, false)
-				}
-				if budget, ok := w.localModelBudget(model); ok {
-					used += budget.MemoryGB
-					held += budget.MemoryGB
 				}
 			}
 		}

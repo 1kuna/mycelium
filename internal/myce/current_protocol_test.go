@@ -30,7 +30,7 @@ func TestCurrentProtocolRejectsMissingIdentity(t *testing.T) {
 			}
 		}
 	}
-	for _, edit := range []func(*Checkin){func(c *Checkin) { c.Machine.Session = "" }, func(c *Checkin) { c.Machine.CapabilityProfile = nil }, func(c *Checkin) { c.ModelReports = []ModelReport{{Name: "model", State: "unloaded"}} }} {
+	for _, edit := range []func(*Checkin){func(c *Checkin) { c.Machine.Session = "" }, func(c *Checkin) { c.Machine.CapabilityProfile = nil }} {
 		c := Checkin{Machine: machine("current", "fake")}
 		edit(&c)
 		if _, err := q.Checkin(c); err == nil {
@@ -78,9 +78,6 @@ func TestCurrentProtocolRejectsMissingIdentity(t *testing.T) {
 
 func TestCurrentProtocolServerCompatibility(t *testing.T) {
 	q, _ := fixture(t)
-	if (&ModelPlacement{AllowedMachines: []string{"server"}, ProjectMachines: []string{"caller"}}).allows("server") {
-		t.Fatal("owner/caller intersection")
-	}
 	server := httptest.NewServer(API{q, "test"}.Handler())
 	defer server.Close()
 	var out json.RawMessage

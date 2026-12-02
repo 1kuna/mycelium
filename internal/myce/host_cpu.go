@@ -124,7 +124,7 @@ func (q *Queue) refreshHostCPU() {
 			baseline = min(baseline, *policy.CPUBudgetCores)
 			capacity = min(capacity, *policy.CPUBudgetCores)
 		}
-		used := q.hostCPUInUse(m, nil, nil, false)
+		used := q.hostCPUInUse(m, nil, false)
 		m.cpuLedger = true
 		m.cpuCapacityBeforeControl, m.ControlPlaneCPUCores = baseline, control
 		m.EffectiveCPUCores, m.CPUInUseCores = capacity, used
@@ -134,7 +134,7 @@ func (q *Queue) refreshHostCPU() {
 
 // Live admission and release projections share this ledger. Environment builds
 // run beside unrelated CPU commands and retain their own single core.
-func (q *Queue) hostCPUInUse(m *Machine, releasedJobs map[*Job]bool, releasedSlots map[*ModelSlot]bool, releasePreparation bool) int {
+func (q *Queue) hostCPUInUse(m *Machine, releasedJobs map[*Job]bool, releasePreparation bool) int {
 	used := 0
 	covered := map[string]bool{}
 	for _, j := range q.liveJobs() {
@@ -156,13 +156,6 @@ func (q *Queue) hostCPUInUse(m *Machine, releasedJobs map[*Job]bool, releasedSlo
 			continue
 		}
 		used += max(1, r.CPUCores) // Older receipts predate the one-core default.
-	}
-	for _, s := range q.s.ModelSlots {
-		owner := q.s.Machines[s.Machine]
-		if !releasedSlots[s] && owner != nil && hostID(owner) == hostID(m) && slotReservesMemory(s) {
-			used++ // One admitted core per GPU model residency, shared by its calls.
-			covered[s.Machine] = true
-		}
 	}
 	for _, p := range q.s.PreparationPlans {
 		owner := q.s.Machines[p.Machine]
@@ -270,16 +263,13 @@ func (q *Queue) batchCPUCeilingFits(j *Job, m *Machine, scans ...*placementScan)
 
 // Planning may credit only the exact releases chosen by the existing planner.
 // The live ledger stays charged until acknowledgement, including release debt.
-func (q *Queue) cpuAfterReleases(m *Machine, jobs []*Job, slots []*ModelSlot, preparationCores int) Machine {
+func (q *Queue) cpuAfterReleases(m *Machine, jobs []*Job, preparationCores int) Machine {
 	copy := *m
-	releasedJobs, releasedSlots := map[*Job]bool{}, map[*ModelSlot]bool{}
+	releasedJobs := map[*Job]bool{}
 	for _, j := range jobs {
 		releasedJobs[j] = true
 	}
-	for _, s := range slots {
-		releasedSlots[s] = true
-	}
-	copy.CPUInUseCores = max(0, q.hostCPUInUse(m, releasedJobs, releasedSlots, preparationCores > 0))
+	copy.CPUInUseCores = max(0, q.hostCPUInUse(m, releasedJobs, preparationCores > 0))
 	copy.FreeCPUCores = max(0, copy.EffectiveCPUCores-copy.CPUInUseCores)
 	return copy
 }
@@ -310,11 +300,6 @@ func cpuAllocationFits(m *Machine, cores int) bool {
 func (q *Queue) workerHasExecutionCPUReservation(m *Machine) bool {
 	for _, j := range q.liveJobs() {
 		if j.Machine == m.ID && !j.ReleaseConfirmed && (j.State == "running" || j.State == "stopping") {
-			return true
-		}
-	}
-	for _, s := range q.s.ModelSlots {
-		if s.Machine == m.ID && slotReservesMemory(s) {
 			return true
 		}
 	}

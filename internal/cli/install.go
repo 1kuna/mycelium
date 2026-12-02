@@ -69,7 +69,7 @@ func RunSetupWithInstaller(args []string, probe myce.MachineProbe, home string, 
 	} else {
 		f.StringVar(&v.Queue, "queue", "", "queue address, when it moved or can't be discovered")
 		f.StringVar(&v.NAS, "nas", "", "the fleet NAS mount, when more than one share is mounted or it isn't found")
-		f.StringVar(&v.ModelCatalog, "model-config", "", "model catalog the queue and workers share")
+		f.Func("model-config", "removed (MY-69)", func(string) error { return myce.RemovedModelEndpoint() })
 		f.StringVar(&v.EnvironmentCatalog, "environment-config", "", "environment catalog the queue and workers share")
 		if options.Role == "queue" {
 			f.StringVar(&v.Listen, "listen", "", "address the queue serves on (default 127.0.0.1:7331); which network sees it is your choice")

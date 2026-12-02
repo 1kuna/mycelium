@@ -70,13 +70,6 @@ func (q *Queue) accountFairHistory(from, now time.Time) {
 	for _, j := range q.liveJobs() {
 		observeWait(j)
 	}
-	for _, c := range q.calls {
-		if c.Machine == "" && c.Error == "" {
-			j := callJob(c)
-			j.State = "queued"
-			observeWait(j)
-		}
-	}
 	// One smallest-weight turn requires a complete weighted round. Counting
 	// project wait ages equally forgets too much of a high-weight project's
 	// service and makes the resulting share depend on the initial tie winner.

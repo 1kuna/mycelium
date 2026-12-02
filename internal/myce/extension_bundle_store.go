@@ -240,17 +240,12 @@ func replyHasFrozenFiles(reply *Reply) bool {
 			return true
 		}
 	}
-	for _, s := range reply.ModelPlan {
-		if s.EnvironmentRecipe != nil && s.EnvironmentRecipe.FilesRef != nil {
-			return true
-		}
-	}
 	return false
 }
 
 func deferSharedFileOffers(reply *Reply) {
 	reply.FilePlansDeferred = true
-	reply.EnvironmentPlan, reply.ModelPlan, reply.ExtensionQualificationPlan = nil, nil, nil
+	reply.EnvironmentPlan, reply.ExtensionQualificationPlan = nil, nil
 	attempts := reply.Attempts[:0]
 	for _, d := range reply.Attempts {
 		if d.Job == nil || !jobNeedsSharedFiles(d.Job) {
@@ -331,21 +326,6 @@ func (q *Queue) hydrateReply(reply *Reply, requestContexts ...context.Context) e
 	for i := range reply.Attempts {
 		hydrate(&reply.Attempts[i].Job)
 	}
-	models := reply.ModelPlan[:0]
-	for _, slot := range reply.ModelPlan {
-		if r := slot.EnvironmentRecipe; r != nil {
-			if err := store.hydrateRecipe(r); err != nil {
-				log.Printf("check-in model delivery deferred model=%s: %v", slot.Model, err)
-				if slot.State == "loading" {
-					continue
-				}
-				// Unload/control decisions do not need preparation bytes.
-				slot.EnvironmentRecipe = nil
-			}
-		}
-		models = append(models, slot)
-	}
-	reply.ModelPlan = models
 	if len(failedJobs) == 0 && len(failedPlans) == 0 {
 		return nil
 	}
@@ -445,13 +425,6 @@ func (q *Queue) frozenBundleFiles() (map[FileRef]bool, error) {
 			return nil, fmt.Errorf("verify keyed bundle: %w", err)
 		}
 	}
-	for _, slot := range q.s.ModelSlots {
-		if slot.EnvironmentRecipe != nil {
-			if err := recipe(slot.EnvironmentRecipe); err != nil {
-				return nil, err
-			}
-		}
-	}
 	return refs, nil
 }
 
@@ -529,11 +502,6 @@ func (q *Queue) bundleReferences(subset ...map[string]*Job) map[string]bool {
 	if len(subset) == 0 {
 		for _, r := range q.s.Submissions {
 			job(r.Job)
-		}
-	}
-	for _, slot := range q.s.ModelSlots {
-		if slot.EnvironmentRecipe != nil {
-			add(slot.EnvironmentRecipe.FilesRef)
 		}
 	}
 	return refs

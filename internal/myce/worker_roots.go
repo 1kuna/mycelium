@@ -32,7 +32,7 @@ type workerRootMonitor struct {
 
 // Published after actual cache discovery. Actor/engine Worker values share this
 // monitor, so a startup copy cannot erase newer verified readiness receipts.
-type workerStorageReadiness struct{ sharedInputs, models, environments []string }
+type workerStorageReadiness struct{ sharedInputs, environments []string }
 
 func (w Worker) configuredStoragePaths() map[string]string {
 	paths := map[string]string{"checkpoint": w.CheckpointRoot, "job-files": w.JobFileRoot, "model": w.ModelRoot, "model-cache": w.CacheRoot, "environment-source": w.EnvironmentSourceRoot, "environment": w.EnvironmentRoot, "file-cache": w.FileCacheRoot, "data": w.StateDir, "extension": w.ExtensionRoot}
@@ -70,7 +70,7 @@ func (w Worker) publishStorageReadiness(m Machine) {
 	if w.rootMonitor == nil {
 		return
 	}
-	r := &workerStorageReadiness{sharedInputs: slices.Clone(m.CachedSharedInputs), models: slices.Clone(m.CachedModels), environments: slices.Clone(m.Environments)}
+	r := &workerStorageReadiness{sharedInputs: slices.Clone(m.CachedSharedInputs), environments: slices.Clone(m.Environments)}
 	w.rootMonitor.mu.Lock()
 	w.rootMonitor.readiness = r
 	w.rootMonitor.mu.Unlock()
@@ -84,7 +84,6 @@ func (w Worker) storageMachine() Machine {
 		w.rootMonitor.mu.Unlock()
 		if r != nil {
 			m.CachedSharedInputs = r.sharedInputs
-			m.CachedModels = r.models
 			m.Environments = r.environments
 		}
 	}
@@ -269,57 +268,9 @@ func environmentRecipeNeedsSource(recipe EnvironmentRecipe, m *Machine) bool {
 	return (recipe.Binary != "" || recipe.BinaryRelative != "") && !slices.Contains(m.Environments, recipe.Key)
 }
 
-func storageRootReasonForModel(j *Job, m *Machine, model Model, recipe *EnvironmentRecipe) string {
-	copy := *m
-	copy.UnavailableRoots = nil
-	localModel := !model.DirectNAS && (model.FileStore || slices.Contains(m.CachedModels, model.Name) || slices.Contains(m.Models, model.Name))
-	if m.nasFree() && !slices.Contains(m.Capabilities, modelSourceCapability) && !localModel && (model.DirectNAS || !filepath.IsAbs(model.Path)) {
-		return (UnavailableRoot{Root: "model", Reason: noNASReason}).description()
-	}
-	for _, root := range m.UnavailableRoots {
-		if root.Root == "model" && localModel && len(j.Spec.ModelSnapshots) == 0 {
-			continue
-		}
-		if root.Root == "model-cache" && (model.DirectNAS || slices.Contains(m.Models, model.Name)) {
-			continue
-		}
-		copy.UnavailableRoots = append(copy.UnavailableRoots, root)
-	}
-	if reason := storageRootReason(j, &copy); reason != "" {
-		return reason
-	}
-	if model.Environment == "" {
-		return ""
-	}
-	key, needsSource := j.ModelEnvironmentKey, j.ModelEnvironmentNeedsSource
-	if recipe != nil {
-		key = recipe.Key
-		needsSource = needsSource || recipe.Binary != "" || recipe.BinaryRelative != ""
-	}
-	if m.nasFree() && !slices.Contains(m.Capabilities, environmentSourceCapability) && needsSource && !slices.Contains(m.Environments, key) {
-		return (UnavailableRoot{Root: "environment-source", Reason: noNASReason}).description()
-	}
-	for _, root := range copy.UnavailableRoots {
-		if root.Root == "environment" || root.Root == "environment-source" && needsSource && !slices.Contains(m.Environments, key) {
-			return fmt.Sprintf("%s: %s unavailable", root.Reason, root.Root)
-		}
-	}
-	return ""
-}
-
 func (q *Queue) storageRootReason(j *Job, m *Machine) string {
 	if m == nil {
 		return ""
-	}
-	if model, ok := q.model(j.Spec.Needs.Model); ok {
-		if j.State != "queued" && j.ModelEnvironmentKey != "" {
-			return storageRootReasonForModel(j, m, model, &EnvironmentRecipe{Key: j.ModelEnvironmentKey})
-		}
-		recipe, ok := q.environments.Environments[model.Environment][m.GPU]
-		if ok {
-			return storageRootReasonForModel(j, m, model, &recipe)
-		}
-		return storageRootReasonForModel(j, m, model, nil)
 	}
 	return storageRootReason(j, m)
 }
@@ -329,15 +280,6 @@ func (w Worker) storageRootReason(j *Job) string {
 	if w.storageHealth != nil {
 		machine.HostHealth = w.storageHealth.currentSnapshot()
 		applyHostMountHealth(w, &machine)
-	}
-	for _, model := range w.ModelConfig.Models {
-		if model.Name == j.Spec.Needs.Model {
-			var recipe *EnvironmentRecipe
-			if j.ModelEnvironmentKey != "" {
-				recipe = &EnvironmentRecipe{Key: j.ModelEnvironmentKey}
-			}
-			return storageRootReasonForModel(j, &machine, model, recipe)
-		}
 	}
 	return storageRootReason(j, &machine)
 }

@@ -154,22 +154,7 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 		report, e := a.Queue.usageSnapshot(a.Queue.clock.Now().Add(-d), r.Context())
 		respondOperation(w, report, e, "usage_unavailable")
 	})
-	mux.HandleFunc("/models/{name}/{path...}", a.modelCall)
-	mux.HandleFunc("/api/workers/resident/{id}/{path...}", func(w http.ResponseWriter, r *http.Request) {
-		respond(w, nil, retiredResidentError())
-	})
 	mux.HandleFunc("GET /api/workers/{id}/events", a.workerEvent)
-	mux.HandleFunc("POST /api/models/sync", func(w http.ResponseWriter, r *http.Request) {
-		respond(w, nil, &HTTPError{Status: http.StatusGone, Code: "model_sync_retired", Message: "stage verified weights under the model root and call the catalog model to load it on demand (docs/services.md)"})
-	})
-	for _, command := range []string{"pin", "unpin"} {
-		mux.HandleFunc("POST /api/models/"+command, func(w http.ResponseWriter, r *http.Request) {
-			respond(w, nil, &HTTPError{Status: http.StatusGone, Code: "model_pin_retired", Message: "call the catalog model to load it on demand and set idle_timeout for retention (docs/services.md)"})
-		})
-	}
-	for _, path := range []string{"/v1/chat/completions", "/v1/completions", "/v1/embeddings"} {
-		mux.HandleFunc("POST "+path, a.modelCall)
-	}
 	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
 		var s Snapshot
 		var err error
@@ -319,9 +304,6 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 			reply.Spec.Spec = j.Spec
 		}
 		respondOperation(w, reply, err, "status_unavailable")
-	})
-	mux.HandleFunc("GET /api/models/intervals", func(w http.ResponseWriter, r *http.Request) {
-		respond(w, nil, &HTTPError{Status: http.StatusGone, Code: "model_intervals_retired", Message: "read loaded_models from /api/status for current model state"})
 	})
 	mux.HandleFunc("GET /api/jobs/{id}/ledger", func(w http.ResponseWriter, r *http.Request) {
 		query := r.URL.Query()

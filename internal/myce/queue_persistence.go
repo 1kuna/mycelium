@@ -462,15 +462,9 @@ func durableMachine(m *Machine) *Machine {
 		d.HostHealth = nil
 	}
 	d.IOPressure, d.SharedHostPressure, d.MemoryObservation, d.Fleet = nil, nil, nil, nil
-	d.HostAvailableMemoryGB, d.FreeMemoryGB, d.MemoryUsedGB, d.CacheFreeBytes = 0, 0, 0, 0
-	d.SharedInputEvidence, d.SharedInputCache, d.CopyBytesPerSecond = nil, nil, 0
-	if d.CopyReports != nil {
-		// Failed copies stay durable for staging alerts; progress does not.
-		d.CopyReports = slices.Clone(d.CopyReports)
-		for i := range d.CopyReports {
-			d.CopyReports[i].Bytes, d.CopyReports[i].BytesPerSecond = 0, 0
-		}
-	}
+	d.HostAvailableMemoryGB, d.FreeMemoryGB, d.MemoryUsedGB = 0, 0, 0
+	d.SharedInputEvidence, d.SharedInputCache = nil, nil
+	d.retiredModelReports = retiredModelReports{}
 	if d.EnvironmentReports != nil {
 		// Workers list these from a map; store one order so it is not a change.
 		d.EnvironmentReports = slices.Clone(d.EnvironmentReports)

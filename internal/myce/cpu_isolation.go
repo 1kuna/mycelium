@@ -84,9 +84,9 @@ func verifyMetalSelectNone(probe MachineProbe) error {
 	return nil
 }
 func verifyCUDASelectNone(probe MachineProbe) error {
-	env, _ := WithModelDevice(Model{}, "cpu", "")
+	env, _ := deviceSelectionEnv("cpu", "")
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	b, err := probe.CommandEnv(ctx, env.DeviceEnv, "python3", "-c", `import ctypes as c; r=c.CDLL("libcudart.so"); n=c.c_int(); e=r.cudaGetDeviceCount(c.byref(n)); assert e in (0,100) and n.value==0; print("none")`)
+	b, err := probe.CommandEnv(ctx, env, "python3", "-c", `import ctypes as c; r=c.CDLL("libcudart.so"); n=c.c_int(); e=r.cudaGetDeviceCount(c.byref(n)); assert e in (0,100) and n.value==0; print("none")`)
 	cancel()
 	if err != nil || strings.TrimSpace(string(b)) != "none" {
 		return reject("cpu_accelerator_isolation_unavailable", errors.New("CUDA select-none runtime enumeration failed"))
@@ -94,9 +94,9 @@ func verifyCUDASelectNone(probe MachineProbe) error {
 	return nil
 }
 func verifyXPUSelectNone(probe MachineProbe) error {
-	env, _ := WithModelDevice(Model{}, "cpu", "")
+	env, _ := deviceSelectionEnv("cpu", "")
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	b, err := probe.CommandEnv(ctx, env.DeviceEnv, "sycl-ls")
+	b, err := probe.CommandEnv(ctx, env, "sycl-ls")
 	cancel()
 	if err != nil || strings.Contains(strings.ToLower(string(b)), "gpu") {
 		return reject("cpu_accelerator_isolation_unavailable", errors.New("XPU select-none runtime enumeration failed"))

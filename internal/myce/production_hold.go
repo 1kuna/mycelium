@@ -322,9 +322,6 @@ func (q *Queue) demandPolicyHold(j *Job, m *Machine) *Hold {
 	if cancelled(j) || !q.jobAllowsMachine(j, m.ID) {
 		return newHold("no_eligible_host", "")
 	}
-	if model, ok := q.model(j.Spec.Needs.Model); ok && (!modelFenceAllows(model, m) || !q.projectAllows(model.Project, m.ID)) {
-		return newHold("pinned_model", "")
-	}
 	if availabilityBlocked(m) {
 		return newHold("host_unavailable", HyphaAvailability(m))
 	}
@@ -341,24 +338,11 @@ func (q *Queue) demandPolicyHold(j *Job, m *Machine) *Hold {
 }
 
 // Host maintenance settles a preparation release only once no background
-// build or non-production model copy remains on the worker.
+// build remains on the worker.
 func (q *Queue) backgroundPreparing(m *Machine) bool {
 	for _, r := range m.EnvironmentReports {
 		if r.State == "building" {
 			return true
-		}
-	}
-	for _, r := range m.CopyReports {
-		if r.State == "copying" {
-			production := false
-			for _, s := range q.s.ModelSlots {
-				if s.Machine == m.ID && s.Model == r.Model && s.Priority == "production" {
-					production = true
-				}
-			}
-			if !production {
-				return true
-			}
 		}
 	}
 	return false

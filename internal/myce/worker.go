@@ -150,39 +150,33 @@ type Worker struct {
 	environmentCache      *EnvironmentCache
 	environmentSizeLimit  func(string) (int64, error) // Test seam for cache filesystem headroom.
 	environmentRun        func(context.Context, []string, string, []string, io.Writer, io.Writer) error
-	// Test seams for deterministic filesystem faults and audited fake engines.
-	beforeModelCopy      func(context.Context)
-	modelEngine          func(Model) Engine
-	CopyParallel         int
-	CacheRoot, ModelRoot string
+	CacheRoot, ModelRoot  string
 	// Operator-owned local runtime/model grants; never derived from run.env.
-	NativeReadRoots             []string
-	NativeExecuteRoots          []string
-	nativeMetricCgroups         []string // Trusted attempt-member cgroups only.
-	nativeSharedInputs          []string // Verified executable shared inputs, never authored paths.
-	nativeModelInputs           []string // Verified model data: reads only, including custom-code sources.
-	nativeEphemeral             bool
-	nativeCI                    bool // Current attempt declared isolation: ci (#1298).
-	CacheLimit                  int64
-	SecretRoot                  string
-	ModelConfig                 ModelConfig
-	ModelListen, ModelAdvertise string
-	Client                      Client
-	Machine                     Machine
-	Interval                    time.Duration
-	Clock                       Clock
-	StateDir                    string
-	CheckpointRoot              string
-	HostMemorySource            MemorySource
-	hostRawMemorySource         MemorySource
-	HostMemoryReserveGB         float64
-	MemorySource                MemorySource
-	MemoryMeasured              bool
-	FixedAcceleratorMemory      bool
-	batchMemory                 *atomic.Uint64
-	custodianIsolation          func(string) (string, error)        // Test seam for native manager membership only.
-	custodianAbsent             func(context.Context, string) error // Test seam for exact native manager absence.
-	custodianBirth              func(int) (string, error)           // Test seam for exact detached helper identity.
+	NativeReadRoots        []string
+	NativeExecuteRoots     []string
+	nativeMetricCgroups    []string // Trusted attempt-member cgroups only.
+	nativeSharedInputs     []string // Verified executable shared inputs, never authored paths.
+	nativeModelInputs      []string // Verified model data: reads only, including custom-code sources.
+	nativeEphemeral        bool
+	nativeCI               bool // Current attempt declared isolation: ci (#1298).
+	CacheLimit             int64
+	SecretRoot             string
+	Client                 Client
+	Machine                Machine
+	Interval               time.Duration
+	Clock                  Clock
+	StateDir               string
+	CheckpointRoot         string
+	HostMemorySource       MemorySource
+	hostRawMemorySource    MemorySource
+	HostMemoryReserveGB    float64
+	MemorySource           MemorySource
+	MemoryMeasured         bool
+	FixedAcceleratorMemory bool
+	batchMemory            *atomic.Uint64
+	custodianIsolation     func(string) (string, error)        // Test seam for native manager membership only.
+	custodianAbsent        func(context.Context, string) error // Test seam for exact native manager absence.
+	custodianBirth         func(int) (string, error)           // Test seam for exact detached helper identity.
 }
 type workerFinish struct {
 	result Result
@@ -1744,9 +1738,6 @@ func (w Worker) Run(stop context.Context) error {
 	w.fleet = w.newFleetRuntime()
 	// Startup may rotate an idle session after exact orphan recovery. The first
 	// queue checkin binds the recovered session before admission.
-	if err = validateModels(w.ModelConfig); err != nil {
-		return err
-	}
 	if w.MemorySource == nil {
 		w.MemorySource, _ = NewMemorySource("fake", w.Machine.FreeMemoryGB, 0)
 	}
@@ -1855,51 +1846,14 @@ func (w Worker) Run(stop context.Context) error {
 	if err != nil {
 		return err
 	}
-	// Payload policy protects the actual listener port, including a configured
-	// non-loopback alias and an ephemeral ModelListen port.
-	w.ModelListen = strings.TrimPrefix(rt.url, "http://")
 	rt.authorize = w.authorizeLaunchContext
-	modelAvailabilityDone := make(chan struct{})
-	go func() {
-		defer close(modelAvailabilityDone)
-		tick := time.NewTicker(100 * time.Millisecond)
-		defer tick.Stop()
-		for {
-			select {
-			case <-availabilityCtx.Done():
-				return
-			case <-tick.C:
-				rt.withdrawLocalAvailability()
-			}
-		}
-	}()
 	defer func() {
 		availabilityCancel()
-		<-modelAvailabilityDone
-
 		if e := rt.close(); e != nil {
-			log.Printf("model engine cleanup: %v", e)
+			log.Printf("device runtime cleanup: %v", e)
 		}
 	}()
 	rawMemory := w.MemorySource
-	// Native reports already include loaded allocations. Configured budgets need
-	// our own resident-model reservations deducted immediately before a start.
-	w.MemorySource = func(ctx context.Context) (float64, error) {
-		free, e := rawMemory(ctx)
-		reports, used := rt.report()
-		if w.MemoryMeasured {
-			used = 0
-			for _, report := range reports {
-				if report.State == "loading" {
-					if model, ok := w.localModelBudget(report); ok {
-						used += model.MemoryGB
-					}
-				}
-			}
-		}
-		free = max(0, free-used)
-		return free, e
-	}
 	probeCtx, cancel := context.WithTimeout(stop, 15*time.Second)
 	w.extensionFingerprint, _ = ExtensionFingerprint(probeCtx, w.Machine.GPU, w.Machine.Device)
 	cancel()

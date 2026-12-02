@@ -240,7 +240,7 @@ func (q *Queue) maintainEvidence(ctx context.Context) error {
 		data := q.persisted[key]
 		_, cold := q.coldRecords[key]
 		revision := q.fileReferenceRevision
-		open := len(q.records.live) > 0 || len(q.calls) > 0
+		open := len(q.records.live) > 0
 		id := strings.TrimPrefix(key, "work_observations/")
 		pinned := q.evidenceLearned[id]
 		hostCount := max(1, len(q.s.ExternalMemory))

@@ -29,7 +29,6 @@ type CompactStatus struct {
 	Holds         []Hold               `json:"holds,omitempty"`
 	Warning       string               `json:"warning,omitempty"`
 	Hyphas        []CompactHypha       `json:"hyphas"`
-	Models        []string             `json:"models,omitempty"`
 	Jobs          []CompactJob         `json:"jobs,omitempty"`
 	Paused        []CompactPaused      `json:"paused,omitempty"`
 	Detail        string               `json:"detail"`
@@ -49,7 +48,6 @@ type CompactLocal struct {
 type CompactHypha struct {
 	AwakeAssertion       *bool               `json:"awake_assertion,omitempty"`
 	MemoryShadow         *MemoryShadowReport `json:"memory_shadow,omitempty"`
-	ModelConfigHash      string              `json:"model_config_hash,omitempty"`
 	MemoryContainment    *MemoryContainment  `json:"memory_containment,omitempty"`
 	FleetProofIssue      FleetProofIssue     `json:"fleet_proof_issue,omitempty"`
 	ID                   string              `json:"id"`
@@ -64,7 +62,6 @@ type CompactHypha struct {
 	// Release is set only when it differs from the queue's, or is "unknown".
 	Release            string              `json:"release,omitempty"`
 	Preparing          []string            `json:"preparing,omitempty"`
-	Copying            []string            `json:"copying,omitempty"`
 	ResultPublications []ResultPublication `json:"result_publications,omitempty"`
 }
 type CompactJob struct {
@@ -157,7 +154,7 @@ func NewCompactStatus(s Snapshot) CompactStatus {
 		}
 	}
 	for _, m := range s.Machines {
-		h := CompactHypha{ID: m.ID, GPU: m.GPU, FreeMemoryGB: m.FreeMemoryGB, Availability: HyphaAvailability(m), Running: running[m.ID], ModelConfigHash: m.ModelConfigHash, FleetProofIssue: m.FleetProofIssue}
+		h := CompactHypha{ID: m.ID, GPU: m.GPU, FreeMemoryGB: m.FreeMemoryGB, Availability: HyphaAvailability(m), Running: running[m.ID], FleetProofIssue: m.FleetProofIssue}
 		if !m.Gone && !m.Suspect {
 			h.AwakeAssertion = m.AwakeAssertion
 			h.Availability += compactMountStatus(m)
@@ -184,13 +181,7 @@ func NewCompactStatus(s Snapshot) CompactStatus {
 				h.Preparing = append(h.Preparing, r.Key+": "+r.State)
 			}
 		}
-		for _, r := range m.CopyReports {
-			h.Copying = append(h.Copying, fmt.Sprintf("%s: %d/%d bytes", r.Model, r.Bytes, r.Total))
-		}
 		c.Hyphas = append(c.Hyphas, h)
-	}
-	for _, m := range s.LoadedModels {
-		c.Models = append(c.Models, strings.TrimSpace(fmt.Sprintf("model %s on %s: %s, calls in flight %d %s", m.Model, m.Machine, m.State, m.InFlight, m.Error)))
 	}
 	for _, j := range s.Jobs {
 		blocker := observeJobReason(j)
@@ -356,11 +347,7 @@ func (c CompactStatus) Lines(full bool) []string {
 		for _, p := range h.Preparing {
 			out = append(out, "  preparing "+p)
 		}
-		for _, p := range h.Copying {
-			out = append(out, "  copying "+p)
-		}
 	}
-	out = append(out, c.Models...)
 	if c.AlertDelivery != nil {
 		out = append(out, c.AlertDelivery.Summary())
 	}

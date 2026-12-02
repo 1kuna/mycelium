@@ -123,7 +123,7 @@ func (p *publishedReadIndex) diskDemandQueue(ctx context.Context, base *state, c
 	if err != nil {
 		return nil, err
 	}
-	return &Queue{clock: clock, s: s, calls: p.calls, models: *p.capture.models}, ctx.Err()
+	return &Queue{clock: clock, s: s}, ctx.Err()
 }
 
 // Check the registered worker and exact filesystem before exposing pressure.

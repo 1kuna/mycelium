@@ -43,26 +43,6 @@ func (q *Queue) targetActivity(t *Machine) (occupied bool, activity string) {
 		}
 	}
 	unknown := false
-	for _, slot := range q.s.ModelSlots {
-		if !slotOnTarget(slot, t) || !slotReservesMemory(slot) || slot.State == "unloaded" {
-			continue
-		}
-		occupied = true
-		if slot.Session != t.Session || slot.InFlight == 0 {
-			continue
-		}
-		started := 0
-		for _, call := range q.calls {
-			if call.Machine == slot.Machine && call.Session == slot.Session && call.Attempt == slot.Attempt && call.Model == slot.Model && call.StartedAt != nil {
-				if jobClass(callJob(call).Spec) == "production" {
-					return true, slotProduction
-				}
-				activity = slotRunning
-				started++
-			}
-		}
-		unknown = unknown || started < slot.InFlight
-	}
 	if unknown {
 		activity = ""
 	}

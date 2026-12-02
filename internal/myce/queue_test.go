@@ -282,7 +282,6 @@ func TestSuddenLossAndLateReturn(t *testing.T) {
 			s.Resumable = resumable
 			submit(t, q, s)
 			a := machine("one", "fake")
-			a.Models = []string{"loaded"}
 			old := check(t, q, a, nil).Job
 			c.Advance(59 * time.Second)
 			requireState(t, q, old.ID, "running")
@@ -291,7 +290,7 @@ func TestSuddenLossAndLateReturn(t *testing.T) {
 			requireState(t, q, old.ID, "queued")
 			snap, _ := q.Snapshot()
 			for _, lost := range snap.Machines {
-				if lost.ID == a.ID && (!lost.Gone || len(lost.Models) != 0) {
+				if lost.ID == a.ID && !lost.Gone {
 					t.Fatal("lost inventory not cleared")
 				}
 			}

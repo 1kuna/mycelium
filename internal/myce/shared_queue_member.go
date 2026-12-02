@@ -32,9 +32,7 @@ type SharedQueueMemberConfig struct {
 	// coordinates. It must be reachable from every member.
 	Endpoint string
 	// FileStoreBytes limits the shared file store (default 100 GiB).
-	FileStoreBytes   int64
-	UploadSpoolDir   string
-	UploadSpoolBytes int64
+	FileStoreBytes int64
 	// Options and Configure apply the installed queue settings to the queue
 	// each coordinator turn opens. Configure runs before the turn is routable.
 	Options   []QueueOption
@@ -67,7 +65,6 @@ type sharedQueueMember struct {
 
 	credentialFormatVerified bool // Member loop only.
 
-	spool *uploadSpool // Owned by the member across all coordinator turns.
 	// tus upload locks, in memory and also held across this member's turns
 	// (#2152). tusd's file lock needs hard links that keep one identity,
 	// which SMB shares lack, and trusts PIDs, which mean nothing on another
@@ -166,9 +163,6 @@ func OpenSharedQueueMember(ctx context.Context, cfg SharedQueueMemberConfig) (*S
 	if cfg.FileStoreBytes == 0 {
 		cfg.FileStoreBytes = 100 << 30
 	}
-	if cfg.UploadSpoolBytes == 0 {
-		cfg.UploadSpoolBytes = DefaultUploadSpoolBytes
-	}
 	if cfg.verifyBundles == nil {
 		cfg.verifyBundles = verifyFrozenBundleFiles
 	}
@@ -224,9 +218,6 @@ func (m *sharedQueueMember) Run(ctx context.Context) { m.run(ctx) }
 // Close releases the member's database handles and locks after Run returns.
 func (m *sharedQueueMember) Close() error {
 	m.closeIdle()
-	if m.spool != nil {
-		_ = m.spool.lock.Close()
-	}
 	return errors.Join(m.replica.Close(), m.authority.db.Close(), m.lock.Close())
 }
 
@@ -363,7 +354,6 @@ type sharedPromotionFailure string
 const (
 	promotionReplay sharedPromotionFailure = "replica_replay"
 	promotionHead   sharedPromotionFailure = "replica_sequence_mismatch"
-	promotionSpool  sharedPromotionFailure = "local_upload_spool"
 	promotionQueue  sharedPromotionFailure = "local_queue_startup"
 	promotionTurn   sharedPromotionFailure = "coordinator_turn"
 	promotionConfig sharedPromotionFailure = "queue_settings"
@@ -377,19 +367,12 @@ func (m *sharedQueueMember) promote(ctx context.Context, turn sharedQueueTurn) s
 		}
 		return promotionReplay
 	}
-	if m.spool == nil {
-		spool := &uploadSpool{defaultDir: m.cfg.Database + ".uploads"}
-		if err := spool.configure(m.cfg.UploadSpoolDir, m.cfg.UploadSpoolBytes); err != nil {
-			return promotionSpool
-		}
-		m.spool = spool
-	}
 	// Opening a large copy and applying settings can outlast one lease.
 	// Keep the turn, still unroutable, until the queue is ready to serve.
 	hold, stopHold := context.WithCancel(ctx)
 	held := make(chan error, 1)
 	go func() { held <- m.holdTurn(hold, turn) }()
-	writer := &sharedQueueWriter{authority: m.authority, turn: turn, sequence: turn.head, timeout: m.timeout, spool: m.spool}
+	writer := &sharedQueueWriter{authority: m.authority, turn: turn, sequence: turn.head, timeout: m.timeout}
 	options := append([]QueueOption{WithFileStore(m.cfg.FileStore, m.cfg.FileStoreBytes, true), withUploadLocks(m.uploads)}, m.cfg.Options...)
 	q, err := openQueue(m.cfg.Database, m.cfg.Checkpoints, m.cfg.Clock, writer, m.lock, options...)
 	if err != nil {

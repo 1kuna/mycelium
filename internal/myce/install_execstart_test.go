@@ -31,11 +31,10 @@ func TestInstallQueueExecStartOverride(t *testing.T) {
 			var want []string
 			switch tc {
 			case "hidden catalog and timing":
-				c.ModelCatalog = "/fixture/catalog.yaml"
 				c.ProductionLossTimeout = 5 * time.Second
 				c.DeadlineLossTimeout = 20 * time.Second
 				args = append(args, "--production-loss-timeout", "60s", "--deadline-loss-timeout", "60s", "--experiment-loss-timeout", "60s")
-				want = []string{"--deadline-loss-timeout", "--model-config", "--production-loss-timeout"}
+				want = []string{"--deadline-loss-timeout", "--production-loss-timeout"}
 			case "file store capacity conflict":
 				c.FileStoreBytes, c.FileStoreProductionReserve = 12, 6
 				want = []string{"--file-store-bytes", "--file-store-production-reserve"}

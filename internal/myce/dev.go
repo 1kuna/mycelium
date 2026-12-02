@@ -38,10 +38,9 @@ type DevConfig struct {
 	HostID                                string
 	ProjectPolicies                       map[string]ProjectPolicy
 	EnvironmentConfig                     EnvironmentCatalog
-	ModelConfig                           ModelConfig
 	Address, Database, Checkpoints, Token string
 	GPU                                   string
-	Environments, Models                  []string
+	Environments                          []string
 	CPUReserveCores, CPUBudgetCores       int
 	Workers                               int
 	MemoryGB                              float64
@@ -143,15 +142,6 @@ func startDev(c DevConfig, configureQueue func(*Queue)) (*Dev, error) {
 		q.Close()
 		return nil, err
 	}
-	if len(c.ModelConfig.Models) == 0 {
-		c.ModelConfig.Models = []Model{{Name: "dev-model", Engine: "fake", Path: "fake", MemoryGB: 1, Platforms: []string{c.GPU}}}
-	}
-	for _, m := range c.ModelConfig.Models {
-		if m.Engine != "fake" {
-			q.Close()
-			return nil, errors.New("dev requires fake model engines")
-		}
-	}
 	if err = q.ConfigureEnvironments(c.EnvironmentConfig); err != nil {
 		q.Close()
 		return nil, err
@@ -167,10 +157,6 @@ func startDev(c DevConfig, configureQueue func(*Queue)) (*Dev, error) {
 			q.Close()
 			return nil, err
 		}
-	}
-	if err = q.ConfigureModels(c.ModelConfig); err != nil {
-		q.Close()
-		return nil, err
 	}
 	// Mark the whole runtime before any worker can start a payload, including
 	// jobs submitted to an isolated queue from a different process.
@@ -229,7 +215,7 @@ func startDev(c DevConfig, configureQueue func(*Queue)) (*Dev, error) {
 		}
 	}()
 	for i := 0; i < c.Workers; i++ {
-		w := Worker{EnvironmentLimit: c.EnvironmentCacheLimit, environmentSizeLimit: c.environmentSizeLimit, sharedCPUDev: true, devEnvironmentSizing: true, SharedPressureSource: c.SharedPressureSource, CPUIsolationProbe: func(context.Context) error { return nil }, ExtensionRoot: c.ExtensionRoot, JobFileRoot: c.JobFileRoot, ModelRoot: c.ModelRoot, ModelHubURL: c.ModelHub, ModelConfig: c.ModelConfig, StateDir: filepath.Join(filepath.Dir(c.Database), "workers", fmt.Sprintf("fake-%d", i+1)), Client: d.client, Machine: Machine{CPUReserveCores: c.CPUReserveCores, CPUBudgetCores: c.CPUBudgetCores, HostMemoryMeasured: true, HostID: c.HostID, Device: "0", ID: fmt.Sprintf("fake-%d", i+1), GPU: c.GPU, FreeMemoryGB: c.MemoryGB, Environments: c.Environments, Models: c.Models}, Interval: c.Interval}
+		w := Worker{EnvironmentLimit: c.EnvironmentCacheLimit, environmentSizeLimit: c.environmentSizeLimit, sharedCPUDev: true, devEnvironmentSizing: true, SharedPressureSource: c.SharedPressureSource, CPUIsolationProbe: func(context.Context) error { return nil }, ExtensionRoot: c.ExtensionRoot, JobFileRoot: c.JobFileRoot, ModelRoot: c.ModelRoot, ModelHubURL: c.ModelHub, StateDir: filepath.Join(filepath.Dir(c.Database), "workers", fmt.Sprintf("fake-%d", i+1)), Client: d.client, Machine: Machine{CPUReserveCores: c.CPUReserveCores, CPUBudgetCores: c.CPUBudgetCores, HostMemoryMeasured: true, HostID: c.HostID, Device: "0", ID: fmt.Sprintf("fake-%d", i+1), GPU: c.GPU, FreeMemoryGB: c.MemoryGB, Environments: c.Environments}, Interval: c.Interval}
 		w.Client.devWorkerTrace = c.WorkerTrace
 		// Foreground Linux dev has no delegated cgroup. Reuse the sampled
 		// owned-session guard rather than admitting unknown work unguarded.

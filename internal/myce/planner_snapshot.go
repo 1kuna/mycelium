@@ -399,8 +399,7 @@ func (q *Queue) plannerJob(j *Job, reports []*Machine, targets map[string][]*Mac
 			}
 			e := pj.Estimates[m.ID]
 			e.Cached = e.Cached || affinity(candidate, target) > 0
-			e.ModelReady = e.ModelReady || modelLoaded(candidate, target)
-			setup := q.loadSeconds(candidate.Spec.Needs.Model, target) + environmentSeconds(candidate, target)
+			setup := environmentSeconds(candidate, target)
 			if setup > 0 && setup < float64(math.MaxInt64)/float64(time.Second) {
 				e.Setup = time.Duration(setup * float64(time.Second))
 			}
@@ -779,7 +778,7 @@ func (q *Queue) plannerLaunchWait(j *Job, m *Machine, scan *placementScan) plann
 		return planner.Reason{Kind: planner.StartingSoon, Pool: "cores", Code: "cpu_allowance",
 			Detail: reason}
 	}
-	if q.preemptionReleasesPending(j) || q.launchCapacityBlocked(j, m) || q.calls[j.ID] != nil {
+	if q.preemptionReleasesPending(j) || q.launchCapacityBlocked(j, m) {
 		return planner.Reason{Kind: planner.StartingSoon}
 	}
 	exclusiveBatch := !j.Spec.Needs.cpuOnly() || m.Devices == nil

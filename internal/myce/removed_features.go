@@ -16,6 +16,13 @@ func RemovedProductionLease() *HTTPError {
 
 const outputDeliveryRemoved = "output_delivery: async_nas was removed; outputs come back through the queue, fetched with myce result (docs/files.md)"
 
+const modelEndpointRemoved = "the /v1 and /models endpoints, the model catalog and needs.model were removed; run the model server as a native sidecar of a job that declares model_snapshots (docs/services.md)"
+
+// RemovedModelEndpoint refuses the catalog model endpoints and commands.
+func RemovedModelEndpoint() *HTTPError {
+	return &HTTPError{Status: http.StatusGone, Code: "model_endpoint_removed", Message: modelEndpointRemoved}
+}
+
 // RemovedOutputDelivery refuses the async_nas result reservation route.
 func RemovedOutputDelivery() *HTTPError {
 	return &HTTPError{Status: http.StatusGone, Code: "output_delivery_removed", Message: outputDeliveryRemoved}
@@ -46,4 +53,7 @@ func (a API) registerRemovedFeatures(mux *requestMux) {
 	mux.HandleFunc("POST /api/files/result", gone(RemovedOutputDelivery))
 	mux.HandleFunc("/api/credentials", gone(RemovedScopedCredential))
 	mux.HandleFunc("/api/credentials/{id}", gone(RemovedScopedCredential))
+	for _, path := range []string{"/v1/chat/completions", "/v1/completions", "/v1/embeddings", "/models/{name}/{path...}", "/api/models/{path...}", "/api/workers/resident/{id}/{path...}"} {
+		mux.HandleFunc(path, gone(RemovedModelEndpoint))
+	}
 }
