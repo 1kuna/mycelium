@@ -203,18 +203,12 @@ func (p *pass) release(j *Job, routes map[*room]*route, reasons map[*room]Reason
 			continue
 		}
 		var lower []*holder
-		sibling := false
 		for _, h := range r.holders {
-			_, onSetup := h.cards[setupID(rt)]
-			if rt.setup != nil && len(h.cards) > 0 && !onSetup {
-				sibling = true // The worker runs a device setup alone.
-			}
-			if !h.pass && h.tier > tier && (rt.setup == nil || onSetup || len(h.cards) == 0) {
+			// A device setup runs alone on the worker: it may stop work on its
+			// own card, never on a sibling card.
+			if _, onSetup := h.cards[setupID(rt)]; !h.pass && h.tier > tier && (rt.setup == nil || onSetup || len(h.cards) == 0) {
 				lower = append(lower, h)
 			}
-		}
-		if sibling {
-			continue
 		}
 		slices.SortFunc(lower, func(a, b *holder) int {
 			return cmp.Or(prefer(a.stopping, b.stopping), cmp.Compare(b.tier, a.tier), prefer(a.job.Resumable, b.job.Resumable),

@@ -35,6 +35,20 @@ func TestProductionPreparationReleasesOnlyItsNeeds(t *testing.T) {
 			t.Fatalf("%+v", got)
 		}
 	})
+	t.Run("a card demand stops card work, not newer CPU work (MY-50)", func(t *testing.T) {
+		m := builder(8)
+		m.Builder = false
+		m.Cards = []Card{{ID: "0", Backend: "cuda", Pool: Pool{Free: 0, Capacity: 8, Usage: map[AttemptKey]Usage{{"card", 1}: use(8)}}}}
+		onCard := cpuHolder("card", "q", 1, t0)
+		onCard.Needs.Backends = []string{"cuda"}
+		onCard.History = []Run{{Platform: "linux/amd64/cuda/discrete", RAM: 1, Card: 8, Took: time.Hour}}
+		onCard.Attempts[0].Platform, onCard.Attempts[0].Devices, onCard.Attempts[0].Card = "linux/amd64/cuda/discrete", []string{"0"}, 8
+		demand := Job{ID: "prod", Class: "production", Project: "p", Needs: Needs{Backends: []string{"cuda"}}, History: []Run{{Platform: "linux/amd64/cuda/discrete", RAM: 1, Card: 4}}}
+		got := place([]Machine{m}, onCard, cpuHolder("cpu", "q", 1, t0.Add(time.Minute)), demand)
+		if len(got.Stops) != 1 || got.Stops[0].Job != "card" {
+			t.Fatalf("%+v", got)
+		}
+	})
 	t.Run("a device setup needs its card and doesn't stop sibling-card work", func(t *testing.T) {
 		m := builder(8)
 		m.Cards = []Card{{ID: "0", Backend: "cuda", Pool: Pool{Free: 8, Capacity: 8}}, {ID: "1", Backend: "cuda", Pool: Pool{Free: 0, Capacity: 8}}}

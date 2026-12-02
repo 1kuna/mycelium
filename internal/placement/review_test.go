@@ -78,7 +78,9 @@ func TestReviewMemoryStops(t *testing.T) {
 	t.Run("unified CUDA keeps the forecast stop when owners take the spare room", func(t *testing.T) {
 		m := unified(6, map[AttemptKey]Usage{{"loan", 1}: use(80)})
 		m.RAM.Forecast = f64(-1)
-		if got := place([]Machine{m}, live("loan", "experiment", 80, t0, "0")); len(got.Stops) != 1 || got.Stops[0].Trigger != "attempt_forecast" {
+		loan := live("loan", "experiment", 80, t0, "0")
+		loan.History = []Run{{Platform: unifiedCUDA, RAM: 80}}
+		if got := place([]Machine{m}, loan); len(got.Stops) != 1 || got.Stops[0].Trigger != "attempt_forecast" {
 			t.Fatalf("%+v", got)
 		}
 	})
@@ -123,6 +125,16 @@ func TestReviewMemoryStops(t *testing.T) {
 		m.RAM.Usage[AttemptKey{"a", 1}] = use(18)
 		got := place([]Machine{m}, running("a", 10, 10, t0, xpuCard, "0"))
 		if len(got.Stops) != 1 || got.Stops[0].Pool != "ram" {
+			t.Fatalf("%+v", got)
+		}
+	})
+	t.Run("one stop per machine when two pools are short for different attempts", func(t *testing.T) {
+		m := xpuMachine(-1, nil, false, use(18))
+		m.RAM.Free = -1
+		m.RAM.Usage[AttemptKey{"b", 1}] = use(30)
+		b := running("b", 20, 1, t0, xpuCard)
+		b.History = []Run{{Platform: xpuCard, RAM: 20}}
+		if got := place([]Machine{m}, running("a", 1, 10, t0, xpuCard, "0"), b); len(got.Stops) != 1 {
 			t.Fatalf("%+v", got)
 		}
 	})
@@ -182,7 +194,9 @@ func TestForecastWithinExpectedSize(t *testing.T) {
 	// Unified CUDA keeps today's protection: the same 65/70 case stops.
 	m := unified(31, map[AttemptKey]Usage{{"a", 1}: use(65)})
 	m.RAM.Forecast = f64(-1)
-	if got := place([]Machine{m}, live("a", "experiment", 70, t0, "0")); len(got.Stops) != 1 {
+	lone := live("a", "experiment", 70, t0, "0")
+	lone.History = []Run{{Platform: unifiedCUDA, RAM: 70}}
+	if got := place([]Machine{m}, lone); len(got.Stops) != 1 {
 		t.Fatalf("unified CUDA: %+v", got)
 	}
 }
@@ -296,6 +310,11 @@ func TestReviewMoves(t *testing.T) {
 		peer := Machine{ID: "mac", OS: "darwin", Arch: "arm64", RAM: Pool{Free: 30, Capacity: 32}}
 		if got := place([]Machine{m, peer}, mover, waiter("batch", "experiment", 30)); len(got.Stops) != 0 {
 			t.Fatalf("%+v", got)
+		}
+		// Not even when one tier holds both.
+		one := Policy{Tiers: []Tier{{Name: "all", Selectors: []string{"*/*"}}}}
+		if got := Place(Snapshot{Machines: []Machine{m, peer}, Jobs: []Job{mover, waiter("batch", "experiment", 30)}, Policy: one}, at); len(got.Stops) != 0 {
+			t.Fatalf("one tier: %+v", got)
 		}
 	})
 }
