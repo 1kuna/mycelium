@@ -1,11 +1,12 @@
 package myce
 
 import (
+	"encoding/json"
 	"net/http"
 	"strings"
 )
 
-// Features removed under MY-69 (docs/single-path.md item 5). For one release
+// Features removed under MY-69 (docs/single-path.md items 5 and 16). For one release
 // a spec, route or command that still names one is refused with a typed error
 // that says what to use instead; delete this file the release after.
 
@@ -40,6 +41,25 @@ func removedScopedCredential(token string) bool {
 	return ok && len(encoded) == 43 && strings.Trim(encoded, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_") == ""
 }
 
+// RemovedFencedControl refuses the fenced job-control routes and fields.
+func RemovedFencedControl() *HTTPError {
+	return &HTTPError{Status: http.StatusGone, Code: "fenced_control_removed", Message: "fenced job control and control_generation were removed; use POST /api/jobs/JOB/pause and /resume with if_revision set to the job's pause_revision, and POST /api/jobs/cancel to cancel by key (docs/jobs.md)"}
+}
+
+// removedFencedControl catches control_generation on /pause and /resume with
+// any value, null included, before the request reaches the queue.
+type removedFencedControl struct {
+	ControlGeneration json.RawMessage `json:"control_generation"`
+}
+
+func (f removedFencedControl) refused(w http.ResponseWriter) bool {
+	if f.ControlGeneration == nil {
+		return false
+	}
+	respond(w, nil, RemovedFencedControl())
+	return true
+}
+
 func (a API) registerRemovedFeatures(mux *requestMux) {
 	gone := func(refusal func() *HTTPError) http.HandlerFunc {
 		return func(w http.ResponseWriter, _ *http.Request) {
@@ -51,6 +71,9 @@ func (a API) registerRemovedFeatures(mux *requestMux) {
 	mux.HandleFunc("/api/production-leases", gone(RemovedProductionLease))
 	mux.HandleFunc("/api/production-leases/{path...}", gone(RemovedProductionLease))
 	mux.HandleFunc("POST /api/files/result", gone(RemovedOutputDelivery))
+	for _, path := range []string{"POST /api/jobs/{id}/control/pause", "POST /api/jobs/{id}/control/resume", "POST /api/jobs/control/cancel-by-key"} {
+		mux.HandleFunc(path, gone(RemovedFencedControl))
+	}
 	mux.HandleFunc("/api/credentials", gone(RemovedScopedCredential))
 	mux.HandleFunc("/api/credentials/{id}", gone(RemovedScopedCredential))
 	for _, path := range []string{"/v1/chat/completions", "/v1/completions", "/v1/embeddings", "/models/{name}/{path...}", "/api/models/{path...}", "/api/workers/resident/{id}/{path...}"} {

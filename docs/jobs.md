@@ -203,22 +203,6 @@ with a retained checkpoint and exact evidence that main and sidecars never
 started. The next attempt uses the selected generation. Command failures
 remain terminal.
 
-### Fenced job control
-
-For automation, require `fenced_job_control` in `queue_capabilities`:
-
-- `POST /api/jobs/JOB/control/pause` with `project`, `reason`, `if_attempt`,
-  `control_generation` and optional `if_revision` (needs
-  `fenced_job_control_if_revision`).
-- `POST /api/jobs/JOB/control/resume` with `control_generation` and
-  `if_revision` (the current `pause_revision`, zero when absent).
-- `POST /api/jobs/control/cancel-by-key` with `project` and `submission_key`.
-
-Use rising generations per job; a pause and its resume may share one. A stale
-generation returns 409 `job_control_generation_conflict`, a stale revision 409
-`job_pause_revision_conflict`. After a lost reply, read `GET /api/jobs/JOB`
-for `control`, `pause_revision` and state before sending a new intent.
-
 ## Production start deadline
 
 Production must start within `start_window` (default 150 s, at most 1 h) or

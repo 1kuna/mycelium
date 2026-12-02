@@ -527,7 +527,6 @@ type Job struct {
 	Pause                  *JobPause                  `json:"pause,omitempty"`
 	YieldPause             *YieldPause                `json:"yield_pause,omitempty"`
 	PauseRevision          uint64                     `json:"pause_revision,omitempty"`
-	Control                *JobControl                `json:"control,omitempty"`
 	ExecutionRelease       string                     `json:"execution_release,omitempty"`
 	PayloadDiskWait        *payloadDiskWait           `json:"payload_disk_wait,omitempty"`
 	StorageEnvelope        *JobStorageEnvelope        `json:"storage_envelope,omitempty"`

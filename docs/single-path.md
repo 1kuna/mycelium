@@ -228,7 +228,8 @@ converter's `--profile` source stays for one release so projects can
 `/control/pause` and `/control/resume` routes, plus cancel-by-key. All
 counters are 0. *Keep:* one pause/resume route that takes an optional
 revision. *Consumers:* a program on the fenced routes switches path.
-**Recommend yes.**
+**Recommend yes.** *Done:* fenced control is removed; its routes and
+`control_generation` get 410 `fenced_control_removed` for one release.
 
 ## Checked and not duplicates
 

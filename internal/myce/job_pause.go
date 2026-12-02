@@ -162,6 +162,10 @@ func (q *Queue) resumeJob(j *Job) {
 	}
 }
 
+func directJobPause(j *Job) bool {
+	return j.State == "paused" && j.Pause != nil && j.Pause.Parent == ""
+}
+
 // A persisted pause remains authoritative even if a retry left a stale state label.
 func jobPaused(j *Job) bool {
 	return j.State == "paused" || j.Pause != nil
