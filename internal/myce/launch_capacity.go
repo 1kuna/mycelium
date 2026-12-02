@@ -178,7 +178,9 @@ func (q *Queue) queuedCapacityStatus(j *Job, scans ...*placementScan) (waiting, 
 	scan := q.placementScan(scans...)
 	for _, m := range scan.machines {
 		mode := q.s.HostMaintenance[hostID(m)].Mode
-		maintenance := mode == "drained" || mode == "disabled" && j.Spec.Priority == "production"
+		// Production waits for a host or card that is off (#2599).
+		off := mode == "disabled" || !j.Spec.Needs.cpuOnly() && q.deviceOff(m)
+		maintenance := mode == "drained" || off && j.Spec.Priority == "production"
 		if !q.jobAllowsMachine(j, m.ID) || !maintenance && (mode == "disabled" || m.Gone || m.Leaving) {
 			continue
 		}

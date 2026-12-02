@@ -224,10 +224,16 @@ func devStandaloneSmoke(t *testing.T, backend string) {
 	}
 	var maintenance myce.HostMaintenanceStatus
 	expected := time.Date(2030, 1, 2, 15, 0, 0, 0, time.UTC)
-	if err := client.Call(ctx, "POST", "/api/hosts/smoke-host/maintenance", myce.HostMaintenanceRequest{
-		Action: "drain", Reason: "scheduled service", ExpectedReturn: &expected,
-	}, &maintenance); err != nil {
-		t.Fatal(err)
+	host := func(args ...string) ([]byte, error) {
+		cmd := exec.CommandContext(ctx, binary, append(append([]string{"host"}, args...), "--queue", client.URL)...)
+		cmd.Dir, cmd.Env = root, env
+		return cmd.CombinedOutput()
+	}
+	if out, err := host("drain", "smoke-host"); err == nil || !strings.Contains(string(out), "host_control_removed") || !strings.Contains(string(out), "myce host off") {
+		t.Fatalf("removed host drain: %v %s", err, out)
+	}
+	if out, err := host("off", "smoke-host", "--reason", "scheduled service", "--expected-return", expected.Format(time.RFC3339)); err != nil {
+		t.Fatalf("host off: %v %s", err, out)
 	}
 	waitFor(func() bool {
 		return readReady(client.Call(ctx, "GET", "/api/hosts/smoke-host/maintenance", nil, &maintenance)) && maintenance.Quiescent
@@ -246,8 +252,33 @@ func devStandaloneSmoke(t *testing.T, backend string) {
 		return h.Kind == "needs_owner" && current.DiagnosticCode == "host_maintenance" && h.Owner == "operator" &&
 			strings.Contains(h.Reason, "scheduled service") && strings.Contains(h.Reason, expected.Format(time.RFC3339))
 	})
-	if err := client.Call(ctx, "POST", "/api/hosts/smoke-host/maintenance", myce.HostMaintenanceRequest{Action: "resume"}, &maintenance); err != nil {
-		t.Fatal(err)
+	if out, err := host("on", "smoke-host"); err != nil {
+		t.Fatalf("host on: %v %s", err, out)
+	}
+	for _, action := range []string{"off", "on"} {
+		if out, err := host(action, "smoke-host", "--device="); err == nil || !strings.Contains(string(out), "--device needs a device") {
+			t.Fatalf("empty --device on host %s: %v %s", action, err, out)
+		}
+	}
+	// The previous release's menu-bar app: Not now and Lend again keep working.
+	if out, err := host("drain", "smoke-host", "--reason", myce.MenuBarNotNowReason); err != nil || json.Unmarshal(out, &maintenance) != nil || maintenance.Policy.Mode != "drained" || maintenance.Policy.Reason != myce.MenuBarNotNowReason {
+		t.Fatalf("previous menu Not now: %v %s", err, out)
+	}
+	if out, err := host("resume", "smoke-host"); err != nil || json.Unmarshal(out, &maintenance) != nil || maintenance.Policy.Mode != "enabled" {
+		t.Fatalf("previous menu Lend again: %v %s", err, out)
+	}
+	if backend == "fake" {
+		// One card off and on through the same switch.
+		for _, action := range []string{"off", "on"} {
+			out, err := host(action, "smoke-host", "--device", "0")
+			var device myce.HostMaintenanceStatus
+			if err == nil {
+				err = json.Unmarshal(out, &device)
+			}
+			if err != nil || len(device.DeviceMaintenance) != 1 || device.DeviceMaintenance[0].Disabled != (action == "off") {
+				t.Fatalf("host %s --device: %v %s", action, err, out)
+			}
+		}
 	}
 	waitFor(func() bool {
 		current, err := client.GetJob(ctx, held.ID)

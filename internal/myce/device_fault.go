@@ -57,11 +57,6 @@ type deviceFault struct {
 	Event            string    `json:"event"`
 	RepeatedTeardown bool      `json:"repeated_teardown,omitempty"`
 }
-type deviceFaultClear struct {
-	Device string `json:"device"`
-	BootID string `json:"boot_id"`
-	Event  string `json:"event"`
-}
 
 func deviceFaultKey(d MachineDevice) string { return d.Platform + ":" + d.Identity }
 func deviceFaultReason(s string) bool {
@@ -148,8 +143,10 @@ func (w *Worker) applyDeviceQuarantine() {
 			d.UnsupportedOnDevice = slices.Clone(w.faults.Unsupported[deviceFaultKey(*d)])
 		}
 		d.RepeatedTeardownFault = w.faults.Devices[deviceFaultKey(*d)].RepeatedTeardown
+		d.Fault = nil
 		if fault := w.faults.Devices[deviceFaultKey(*d)]; fault.Reason != "" {
 			d.Reason, d.FreeMemoryGB = fault.Reason, 0
+			d.Fault = &FaultIdentity{Event: fault.Event, BootID: w.faults.BootID}
 			if h := w.faultRejected[deviceFaultKey(*d)]; !fault.RepeatedTeardown && h.event == fault.Event && h.failure != nil {
 				failure := *h.failure
 				failure.ObservedAt = h.at
@@ -341,27 +338,15 @@ func (w *Worker) refreshDeviceFaults(ctx context.Context, root *workerStore) err
 	if w.autoClearDeviceFaults(&next, health, snapshot, root.faultTiming.controlPeriod()) {
 		changed = true
 	}
-	// Consume clear requests only after observing the log. Seen hashes retain
-	// acknowledged historical faults so a restart/fallback cannot replay them.
-	var clears []string
-	for _, d := range w.Machine.Devices {
-		name := "clear-device-quarantine-" + d.ID + ".json"
-		data, err := os.ReadFile(filepath.Join(root.dir, name))
-		if errors.Is(err, os.ErrNotExist) {
-			continue
-		}
-		if err != nil {
-			return err
-		}
-		var clear deviceFaultClear
-		if err := decodeWorkerJSON(data, &clear); err != nil {
-			return err
-		}
-		if clear.Device == deviceFaultKey(d) && clear.BootID == next.BootID && clear.Event == next.Devices[clear.Device].Event {
-			delete(next.Devices, clear.Device)
+	// Apply the queue's clears only after observing the log, and only to the
+	// exact fault (event on this boot) the operator saw when turning the
+	// device on. Seen hashes retain acknowledged historical faults so a
+	// restart/fallback cannot replay them.
+	for _, c := range w.faultClears {
+		if fault, ok := next.Devices[c.Device]; ok && fault.Reason != "" && fault.Event == c.Fault.Event && next.BootID == c.Fault.BootID {
+			delete(next.Devices, c.Device)
 			changed = true
 		}
-		clears = append(clears, name)
 	}
 	if changed {
 		if err := saveWorkerJSON(root.dir, deviceFaultFile, next); err != nil {
@@ -380,49 +365,7 @@ func (w *Worker) refreshDeviceFaults(ctx context.Context, root *workerStore) err
 		}
 	}
 	w.faults = &next
-	for _, name := range clears {
-		if err := os.Remove(filepath.Join(root.dir, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return err
-		}
-	}
 	return nil
-}
-
-// RequestDeviceQuarantineClear queues a local maintenance request for this exact
-// device identity. The running worker remains the sole owner of quarantine state.
-func RequestDeviceQuarantineClear(stateDir, id string) error {
-	if stateDir == "" || !canonicalDeviceID(id) {
-		return errors.New("clear-quarantine requires state-dir and a numeric device ID")
-	}
-	data, err := os.ReadFile(filepath.Join(stateDir, "devices.json"))
-	if err != nil {
-		return errors.New("worker inventory unavailable")
-	}
-	var devices []MachineDevice
-	if err := decodeWorkerJSON(data, &devices); err != nil {
-		return err
-	}
-	if err := validateInventory(devices); err != nil {
-		return err
-	}
-	data, err = os.ReadFile(filepath.Join(stateDir, deviceFaultFile))
-	if err != nil {
-		return errors.New("device quarantine state unavailable")
-	}
-	var state deviceQuarantine
-	if err := decodeWorkerJSON(data, &state); err != nil {
-		return err
-	}
-	for _, d := range devices {
-		if d.ID == id {
-			fault := state.Devices[deviceFaultKey(d)]
-			if fault.Event == "" {
-				return errors.New("device is not quarantined")
-			}
-			return saveWorkerJSON(stateDir, "clear-device-quarantine-"+id+".json", deviceFaultClear{Device: deviceFaultKey(d), BootID: state.BootID, Event: fault.Event})
-		}
-	}
-	return errors.New("device ID is absent from worker inventory")
 }
 
 var kernelPCI = regexp.MustCompile(`(?i)\b(?:([0-9a-f]{4,8}):)?([0-9a-f]{2}):([0-9a-f]{2})(?:\.([0-7]))?\b`)

@@ -100,7 +100,7 @@ func (q *Queue) startupPending(j *Job) bool {
 
 func (q *Queue) startCapacityPaused(j *Job) bool {
 	return j.Spec.StartBy != nil && !absoluteStartBy(j) && !terminal(j.State) && !cancelled(j) &&
-		(q.launchCapacityPending(j) || j.State == "queued" && j.StartCapacityWaiting)
+		(q.launchCapacityPending(j) || j.StartCapacityWaiting && (j.State == "queued" || j.StartedAt == nil))
 }
 
 func (q *Queue) startWaitingReason(j *Job, scans ...*placementScan) string {

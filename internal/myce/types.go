@@ -897,19 +897,22 @@ type Reply struct {
 	CPUBudgetCores    *int                `json:"cpu_budget_cores,omitempty"`
 	PreparationStopAt *time.Time          `json:"preparation_stop_at,omitempty"`
 	HostMaintenance   string              `json:"host_maintenance,omitempty"`
-	HostMemoryBudget  *HostMemoryBudget   `json:"host_memory_budget,omitempty"`
-	FileCheckpoints   bool                `json:"file_checkpoints,omitempty"`
-	AdmissionBlocked  bool                `json:"admission_blocked,omitempty"`
-	FilePlansDeferred bool                `json:"file_plans_deferred,omitempty"`
-	EnvironmentPlan   []EnvironmentRecipe `json:"environment_plan,omitempty"`
-	Hold              bool                `json:"hold"`
-	CheckpointRoot    string              `json:"checkpoint_root"`
-	Job               *Job                `json:"job,omitempty"`
-	Stop              bool                `json:"stop"`
-	Kill              bool                `json:"kill"`
-	Leave             bool                `json:"leave"`
-	UserCancel        bool                `json:"user_cancel,omitempty"`
-	GraceSeconds      float64             `json:"grace_seconds"`
+	DeviceFaultClears []DeviceFaultClear  `json:"device_fault_clears,omitempty"`
+
+	DeviceFaultClearProtocol string              `json:"device_fault_clear_protocol,omitempty"`
+	HostMemoryBudget         *HostMemoryBudget   `json:"host_memory_budget,omitempty"`
+	FileCheckpoints          bool                `json:"file_checkpoints,omitempty"`
+	AdmissionBlocked         bool                `json:"admission_blocked,omitempty"`
+	FilePlansDeferred        bool                `json:"file_plans_deferred,omitempty"`
+	EnvironmentPlan          []EnvironmentRecipe `json:"environment_plan,omitempty"`
+	Hold                     bool                `json:"hold"`
+	CheckpointRoot           string              `json:"checkpoint_root"`
+	Job                      *Job                `json:"job,omitempty"`
+	Stop                     bool                `json:"stop"`
+	Kill                     bool                `json:"kill"`
+	Leave                    bool                `json:"leave"`
+	UserCancel               bool                `json:"user_cancel,omitempty"`
+	GraceSeconds             float64             `json:"grace_seconds"`
 
 	// Sent with fleetInstructionProtocol: true while a running upgrade has
 	// reached this worker's host. Without the protocol the worker polls.
@@ -1014,7 +1017,6 @@ type Snapshot struct {
 	JobsPage            *StatusJobsPage      `json:"jobs_page,omitempty"`
 	RequestLatencies    []RequestLatency     `json:"request_latencies,omitempty"`
 	Reservations        []Reservation        `json:"reservations,omitempty"`
-	ComponentExclusions []ComponentExclusion `json:"component_exclusions,omitempty"`
 	DeviceMaintenance   []DeviceMaintenance  `json:"device_maintenance,omitempty"`
 
 	HealthAlertDelivery *HealthAlertDelivery `json:"health_alert_delivery,omitempty"`

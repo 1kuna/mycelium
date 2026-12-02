@@ -3,6 +3,7 @@ package myce
 import (
 	"context"
 	"errors"
+	"slices"
 )
 
 const keyedAttemptProtocol = "keyed-attempt-v1"
@@ -56,6 +57,10 @@ func (w Worker) checkin(ctx context.Context, c Checkin) (Reply, error) {
 			c.Attempts[i].OwnerFrozen = false
 		}
 	}
+	faultSent := w.faultClearWire != nil && w.faultClearWire.Load() && slices.ContainsFunc(c.Machine.Devices, func(d MachineDevice) bool { return d.Fault != nil })
+	if !faultSent {
+		c.Machine.Devices = withoutDeviceFaults(c.Machine.Devices)
+	}
 	c = w.deviceTelemetryCheckin(c)
 	if w.toolReport != nil {
 		c = w.toolReport.checkin(c)
@@ -73,6 +78,12 @@ func (w Worker) checkin(ctx context.Context, c Checkin) (Reply, error) {
 		// The immediately preceding queue may know the RAM gate and inventory.
 		// Keep its legacy admission inputs when only the shadow field is new.
 		c.Machine.MemoryShadow, shadowSent = nil, false
+		err = w.Client.Call(ctx, "POST", "/api/workers/checkin", c, &reply)
+	}
+	if faultSent && requestDecodeRefused(err) {
+		// A strict predecessor queue (after a rollback) refuses the field.
+		w.faultClearWire.Store(false)
+		c.Machine.Devices = withoutDeviceFaults(c.Machine.Devices)
 		err = w.Client.Call(ctx, "POST", "/api/workers/checkin", c, &reply)
 	}
 	if ownerFreezeSent && requestDecodeRefused(err) {
@@ -134,6 +145,9 @@ func (w Worker) checkin(ctx context.Context, c Checkin) (Reply, error) {
 	}
 	if w.ownerFreezeWire != nil {
 		w.ownerFreezeWire.Store(reply.OwnerFreeze)
+	}
+	if w.faultClearWire != nil {
+		w.faultClearWire.Store(reply.DeviceFaultClearProtocol == deviceFaultClearProtocol)
 	}
 	// A lost/discarded assignment leaves no local custody to stop. Validate
 	// the whole reply first, then explicitly release only unheld own-session
@@ -212,4 +226,17 @@ func (k attemptKey) matches(e Execution) bool { return k.job == e.ID && k.attemp
 
 func attemptOffer(j *Job) AttemptDirective {
 	return AttemptDirective{Execution: Execution{ID: j.ID, Attempt: j.Attempt}, Session: j.Session, Job: j}
+}
+
+// withoutDeviceFaults copies devices without the quarantine identity, for a
+// queue that has not advertised deviceFaultClearProtocol.
+func withoutDeviceFaults(devices []MachineDevice) []MachineDevice {
+	if !slices.ContainsFunc(devices, func(d MachineDevice) bool { return d.Fault != nil }) {
+		return devices
+	}
+	out := slices.Clone(devices)
+	for i := range out {
+		out[i].Fault = nil
+	}
+	return out
 }

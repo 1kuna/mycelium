@@ -1526,6 +1526,7 @@ func (w Worker) runAttempts(stop context.Context, stopLocally context.CancelFunc
 					log.Printf("enrollment receipt unavailable; will retry")
 				}
 				w.compactNativeLaunch = reply.NativeLaunchProtocol == nativeLaunchProtocol
+				w.faultClears = reply.DeviceFaultClears
 				w.fleet.noteReply(reply)
 				w.inspectNASPaths(reply.NASPathChecks, root.state.CheckpointRoot)
 				if reply.SharedHost != nil {

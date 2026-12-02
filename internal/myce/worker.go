@@ -38,6 +38,7 @@ type Worker struct {
 	HostHealthSource     func(context.Context) (HostHealthReading, error)
 	diskBudgetWire       *workerDiskBudgetWire
 	ownerFreezeWire      *atomic.Bool
+	faultClearWire       *atomic.Bool      // The queue accepts MachineDevice.Fault.
 	toolReport           *workerToolReport // Serial check-in negotiation, shared by value copies.
 	nasInspection        *workerNASInspection
 	storageObserver      *storageObserver
@@ -73,7 +74,8 @@ type Worker struct {
 	faultRecovery           map[string]deviceRecoveryObservation
 	faultHealth             map[string]deviceHealthObservation
 	faultRejected           map[string]deviceHealthObservation
-	faultHealthAfter        time.Time // A monitoring gap invalidates older in-flight health readings.
+	faultClears             []DeviceFaultClear // From the latest check-in reply.
+	faultHealthAfter        time.Time          // A monitoring gap invalidates older in-flight health readings.
 	faultHealthDue          map[string]deviceHealthDue
 	InventoryProbe          func(context.Context) ([]MachineDevice, error)
 	CPUIsolationProbe       func(context.Context) error
@@ -1649,6 +1651,7 @@ func (w Worker) Run(stop context.Context) error {
 	w.controlLatency = &workerControlLatency{}
 	w.toolReport = &workerToolReport{}
 	w.ownerFreezeWire = &atomic.Bool{}
+	w.faultClearWire = &atomic.Bool{}
 	w.diskBudgetWire = &workerDiskBudgetWire{}
 	if w.rootMonitor == nil {
 		w.rootMonitor = &workerRootMonitor{expected: map[string]string{}}

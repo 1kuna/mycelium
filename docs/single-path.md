@@ -191,7 +191,12 @@ files, 2,800 lines. *Keep:* `myce leave` and `join` per machine ([MY-65](DECISIO
 one off-limits switch for a machine or device ([MY-57](DECISIONS.md#my-57)) that the operator or
 an automatic fault sets, with a probe that clears a fault by itself.
 *Consumers:* the operator's commands shrink to `leave`, `join`, `uninstall`
-and `host off|on`. **Recommend yes.**
+and `host off|on`. **Recommend yes.** *Done:* `host off|on [--device ID]` is
+the one switch; a driver fault sets the device switch and `host on --device`
+clears it through the worker's check-in. Drain, disable, resume, device
+disable|enable, `--stop`, exclusions and `device clear-quarantine` return
+`host_control_removed` for one release. `host budget`, `profile`, `role` and
+`placement` stay with items 2 and 9.
 
 **11. Checkpoint contracts.** *Paths:* `nas`, `local_first` (85 retained
 jobs) and `local_files`, plus legacy compatibility and migration

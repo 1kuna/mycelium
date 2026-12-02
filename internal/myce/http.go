@@ -118,7 +118,6 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 	a.registerRecoveredResults(mux)
 	a.registerHostMaintenance(mux)
 	a.registerDeviceMaintenance(mux)
-	a.registerComponentExclusions(mux)
 	a.registerPriorityPolicy(mux)
 	a.registerProjectParity(mux)
 	a.registerFiles(mux)

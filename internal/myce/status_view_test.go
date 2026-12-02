@@ -32,7 +32,7 @@ func TestStatusViewReadOnlyAndTokenProtected(t *testing.T) {
 	m := placementMachine("test-hypha", "unified", 16, 16, e)
 	m.ExtensionReports = []ExtensionReport{{Name: e.Name, Version: e.Version, Digest: e.Digest, Work: "kind:sample", Platform: "fake", Reason: "synthetic-private-secret /private/example"}}
 	m.LastSeen = c.Now()
-	if err := setMaintenance(t, q, hostID(&m), "disable"); err != nil {
+	if _, err := q.ChangeHostMaintenance(hostID(&m), HostMaintenanceRequest{Action: "disable"}); err != nil {
 		t.Fatal(err)
 	}
 	m.CapabilityProfile.Availability = &Availability{Reason: "synthetic-private-secret", CheckedAt: c.Now()}

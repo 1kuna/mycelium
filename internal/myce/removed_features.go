@@ -6,7 +6,7 @@ import (
 	"strings"
 )
 
-// Features removed under MY-69 (docs/single-path.md items 5, 13 and 16). For one release
+// Features removed under MY-69 (docs/single-path.md items 5, 10, 13 and 16). For one release
 // a spec, route or command that still names one is refused with a typed error
 // that says what to use instead; delete this file the release after.
 
@@ -68,6 +68,15 @@ func (f removedFencedControl) refused(w http.ResponseWriter) bool {
 	return true
 }
 
+const hostOff = "use myce host off HOST [--device ID] and myce host on HOST [--device ID]: running work finishes, unstarted offers are withdrawn and production waits for the host (docs/operations.md)"
+
+// RemovedHostControl refuses the host and device controls that myce host
+// off|on replaced: drain, disable, resume, device disable|enable, exclusions,
+// disable --stop and device clear-quarantine.
+func RemovedHostControl(what string) *HTTPError {
+	return &HTTPError{Status: http.StatusGone, Code: "host_control_removed", Message: what + " was removed; " + hostOff}
+}
+
 func (a API) registerRemovedFeatures(mux *requestMux) {
 	gone := func(refusal func() *HTTPError) http.HandlerFunc {
 		return func(w http.ResponseWriter, _ *http.Request) {
@@ -82,6 +91,8 @@ func (a API) registerRemovedFeatures(mux *requestMux) {
 	for _, path := range []string{"POST /api/jobs/{id}/control/pause", "POST /api/jobs/{id}/control/resume", "POST /api/jobs/control/cancel-by-key"} {
 		mux.HandleFunc(path, gone(RemovedFencedControl))
 	}
+	mux.HandleFunc("/api/exclusions", gone(func() *HTTPError { return RemovedHostControl("component exclusion") }))
+	mux.HandleFunc("/api/exclusions/{path...}", gone(func() *HTTPError { return RemovedHostControl("component exclusion") }))
 	mux.HandleFunc("/api/reservations", gone(RemovedReservation))
 	mux.HandleFunc("/api/reservations/{path...}", gone(RemovedReservation))
 	mux.HandleFunc("/api/credentials", gone(RemovedScopedCredential))

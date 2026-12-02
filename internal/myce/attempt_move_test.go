@@ -59,11 +59,6 @@ func TestMovePathCauses(t *testing.T) {
 			q.moveAttempt(j, moveOrder{cause: sharedHostPressureCause, why: "shared host memory pressure", asker: "owner",
 				stop: &PriorityPreemption{Cause: sharedHostPressureCause, Demand: "owner/one", Victim: j.ID}})
 		})},
-		{cause: maintenanceStopCause, grace: save, end: "queued", trigger: func(t *testing.T, q *Queue, _ *fakeClock, m Machine, _ *Job) {
-			if _, err := q.ChangeHostMaintenance(hostID(&m), HostMaintenanceRequest{Action: "disable", Stop: true}); err != nil {
-				t.Fatal(err)
-			}
-		}},
 		{cause: causeLeave, grace: save, end: "queued", trigger: func(t *testing.T, q *Queue, _ *fakeClock, m Machine, _ *Job) {
 			if err := q.Leave(m.ID, true); err != nil {
 				t.Fatal(err)

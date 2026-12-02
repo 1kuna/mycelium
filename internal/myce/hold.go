@@ -120,10 +120,10 @@ var holdKinds = map[string]holdKind{
 	// Host and device fences.
 	"unclassified":         {ownerOperator, "a host fence has no known classification", "an operator resolves it", "inspect the host fence"},
 	"startup_release":      {ownerQueue, "a failed production start still holds its resources", "the exact execution is released", "wait; nothing to do"},
-	"host_disabled":        {ownerOperator, "the host is disabled for maintenance", "an operator resumes the host", "myce host resume HOST when maintenance is done"},
+	"host_disabled":        {ownerOperator, "the host is off for maintenance", "an operator turns the host on", "myce host on HOST when maintenance is done"},
 	"reservation_active":   {ownerConsumer, "components are reserved for one job", "the bound job ends and its resources are released", "wait, or myce cancel JOB to end it early; new work asks for its machine alone with advanced.exclusive"},
-	"component_exclusion":  {ownerOperator, "components are excluded from placement", "an operator removes the exclusion", "myce exclude remove SELECTOR when the components should run work"},
-	"device_maintenance":   {ownerOperator, "a device is disabled by an operator", "an operator enables the device", "myce host device enable HOST DEVICE when it should run work"},
+	"device_maintenance":   {ownerOperator, "a device is off by an operator", "an operator turns the device on", "myce host on HOST --device DEVICE when it should run work"},
+	"component_exclusion":  {ownerOperator, "a stored exclusion from the previous release keeps new work off matching components", "an operator turns the host or card on", "myce host on HOST [--device ID] where the exclusion names a host or card"},
 	"host_unavailable":     {ownerQueue, "eligible hosts are unavailable", "an eligible host is available again", "wait; check host status if this persists"},
 	"execution_coverage":   {ownerConsumer, "no registered implementation covers an eligible target", "an implementation covers a supported target", "run myce portability and add an implementation for a supported target"},
 	"native_qualification": {ownerQueue, "the queue is qualifying the implementation on compatible hardware", "the native check passes, or fails the job with its action", "wait; nothing to do"},
@@ -160,7 +160,7 @@ func scopedHold(kind, scope, detail string, operator bool) Hold {
 }
 
 // Operator and consumer fences, from their own records, as hold rows.
-func operatorHolds(reservations []Reservation, exclusions []ComponentExclusion, devices []DeviceMaintenance) []Hold {
+func operatorHolds(reservations []Reservation, devices []DeviceMaintenance) []Hold {
 	var out []Hold
 	for _, r := range reservations {
 		if r.ReleasedAt != nil || r.ExpiredAt != nil {
@@ -175,16 +175,9 @@ func operatorHolds(reservations []Reservation, exclusions []ComponentExclusion, 
 		h.Next = strings.ReplaceAll(h.Next, "JOB", r.Job)
 		out = append(out, h)
 	}
-	for _, p := range exclusions {
-		if p.Active {
-			h := scopedHold("component_exclusion", p.Selector, fmt.Sprintf("set by %s since %s; reason=%q", p.SetBy, p.UpdatedAt.UTC().Format(time.RFC3339), p.Reason), true)
-			h.Next = strings.ReplaceAll(h.Next, "SELECTOR", p.Selector)
-			out = append(out, h)
-		}
-	}
 	for _, d := range devices {
 		if d.Disabled {
-			h := scopedHold("device_maintenance", d.Host+"/"+d.Identity, fmt.Sprintf("host %s device %s (%s): disabled by operator since %s; reason=%q", d.Host, d.Identity, d.Platform, d.UpdatedAt.UTC().Format(time.RFC3339), d.Reason), true)
+			h := scopedHold("device_maintenance", d.Host+"/"+d.Identity, fmt.Sprintf("host %s device %s (%s): off by operator since %s; reason=%q", d.Host, d.Identity, d.Platform, d.UpdatedAt.UTC().Format(time.RFC3339), d.Reason), true)
 			h.Next = strings.NewReplacer("HOST", d.Host, "DEVICE", d.Identity).Replace(h.Next)
 			out = append(out, h)
 		}

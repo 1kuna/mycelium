@@ -165,9 +165,6 @@ completion_webhook.go	CompletionTarget
 completion_webhook.go	notifyFinding
 completion_webhook.go	notifyStatus
 completion_webhook.go	publicCompletion
-component_exclusion.go	componentExcluded
-component_exclusion.go	componentExclusions
-component_exclusion.go	registerComponentExclusions
 control_clock.go	captureContactInputs
 control_clock.go	checkinPeriod
 control_clock.go	contactFresh
