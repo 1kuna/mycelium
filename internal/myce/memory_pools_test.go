@@ -217,3 +217,28 @@ func TestMemoryPoolUnifiedProductionUsesComparableCompletedPeak(t *testing.T) {
 	finish(t, q, next, true)
 	r5Start(t, q, r5Check(t, q, m, pool), b.ID)
 }
+
+func TestUnifiedBackfillKeepsHighestRankedRAMTurn(t *testing.T) {
+	q, _ := fixture(t)
+	m := sharedUnifiedMachine()
+	m.HostMemoryBudgetGB = 100
+	m.Capabilities = append(m.Capabilities, pooledMemoryCapability, sampledMemoryCapability)
+	m.HostAvailableMemoryGB = 60
+	target := m.Devices[0].machine(m)
+	high := sharedSpec("production", 0)
+	high.Needs.MinHostMemoryGB = 70
+	q.currentMemoryEvidence().observeExpected(pooledEvidenceKey(&Job{Spec: high}, &target), 70)
+	low := sharedSpec("experiment", 5)
+	low.Needs.MinHostMemoryGB = 5
+	head := submit(t, q, high)
+	small := submit(t, q, low)
+	pool := r5RAM(100, 60)
+	if got := assignedJob(r5Check(t, q, m, pool)); got != nil {
+		t.Fatalf("lower-ranked cold work took custody while the head could not fit: %+v", got)
+	}
+	m.HostAvailableMemoryGB = 100
+	next := r5Start(t, q, r5Check(t, q, m, r5RAM(100, 100)), head.ID)
+	if got := assignedJob(r5Check(t, q, m, r5RAM(100, 100), next)); got != nil {
+		t.Fatalf("exclusive backfill %s was offered beside the head; candidate %s", got.ID, small.ID)
+	}
+}

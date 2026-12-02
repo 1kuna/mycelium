@@ -58,9 +58,12 @@ myce run --entry report --out accepted
   A retained RAM peak sets a floor for later attempts on the same platform.
   On unified CUDA, comparable completed work also sets a floor for new
   production jobs.
-  macOS jobs sized at the floor and unified CUDA jobs without a comparable
-  measurement may wait for exclusive use of the memory pool. Declare a
-  minimum only when it is a hard requirement.
+  Unified CUDA retries can share when their own measured peak and the other
+  attempts' outstanding memory commitments fit the live pool. A first run
+  without a comparable measurement can share where the worker's immediate
+  pressure stop has been measured and qualified. Other unified CUDA first
+  runs and macOS jobs sized at the floor can need exclusive memory custody.
+  Declare a minimum only when it is a hard requirement.
 - Submit everything you know about now: `pieces:` for many items of one
   command, `after:` for later stages.
 

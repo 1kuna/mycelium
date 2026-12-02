@@ -235,6 +235,8 @@ func (q *Queue) resolvePooledSize(j *Job, m *Machine) pooledCandidateSize {
 	if m.UnifiedMemory {
 		pools.MinimumGB += n.MinDeviceMemoryGB
 	}
+	unified := !n.cpuOnly() && unifiedCUDA(m)
+	guardedProbe := unified && q.freshMemoryPools(m, q.clock.Now()) && ramStopKeep(m, "linux") > 0
 	learn := m.MemoryShadow != nil && m.MemoryShadow.stopForecast
 	if pools.MeasuredRAM {
 		reach, known := q.raiseReach(j, m, key, ramReach, ramKnown)
@@ -270,7 +272,12 @@ func (q *Queue) resolvePooledSize(j *Job, m *Machine) pooledCandidateSize {
 			seed = 0
 		}
 		pools.RAM = evidence.expected(key, seed, reach, known, xpuAutoRAM(j, key, max(1, len(m.groupMembers))))
-		if pools.RAM.Evidence.Level == "unknown" {
+		if guardedProbe && (pools.RAM.Evidence.Level == "unknown" || pools.RAM.Evidence.Level == "platform") {
+			// A worker with a qualified local pressure stop can learn beside
+			// other attempts. Their remaining growth and the measured reserve
+			// still have to fit at assignment and at the worker's final gate.
+			pools.RAM.TypicalGB, pools.RAM.ChargeGB = minimumHostMemoryGB, minimumHostMemoryGB
+		} else if pools.RAM.Evidence.Level == "unknown" {
 			pools.RAM.TypicalGB, pools.RAM.ChargeGB = cold, cold
 		}
 		pools.RAM.Alone = legacyPoolPressureRetry(j, m)
@@ -291,8 +298,10 @@ func (q *Queue) resolvePooledSize(j *Job, m *Machine) pooledCandidateSize {
 	}
 	pools.RAM.PriorPeakGB = q.priorAttemptRAMPeak(j, key.Platform)
 	pools.RAM.applyMinimum(pools.RAM.PriorPeakGB)
+	completedFloor := 0.0
 	if unifiedCUDAProduction(j, m) {
-		pools.RAM.applyMinimum(evidence.completedRAMFloor(key))
+		completedFloor = evidence.completedRAMFloor(key)
+		pools.RAM.applyMinimum(completedFloor)
 	}
 	if j.Spec.MemoryLimitGB != nil {
 		pools.LimitGB = *j.Spec.MemoryLimitGB
@@ -310,11 +319,9 @@ func (q *Queue) resolvePooledSize(j *Job, m *Machine) pooledCandidateSize {
 	if measuredDarwinMemory(m) && darwinFloorRAM(&pools) {
 		pools.RAM.Alone = true
 	}
-	if learn && !n.cpuOnly() && unifiedCUDA(m) && ramStopKeep(m, "linux") == 0 {
-		// A platform prior or authored hint is not a bound on this work.
-		// Device allocations escape Linux RAM containment on unified CUDA.
-		// Keep the existing exclusive pool custody until this work has a
-		// measured peak or the worker has qualified immediate stops.
+	if unified && (learn || m.Release != nil) && !guardedProbe && pools.RAM.PriorPeakGB == 0 && completedFloor == 0 {
+		// Without a qualified stop, only evidence from this job or a
+		// comparable workload can size a shared offer.
 		switch pools.RAM.Evidence.Level {
 		case "exact", "family":
 		default:
@@ -353,6 +360,12 @@ func (q *Queue) resolvePooledSize(j *Job, m *Machine) pooledCandidateSize {
 		size.card, size.cardGB, size.hasCard = card, card.ChargeGB*float64(count), true
 	}
 	return size
+}
+
+// Adjacent releases froze exclusive custody even for this job's own measured
+// peak. Keep its full charge and the live capacity fence when it shares.
+func exclusiveRAM(p MemoryPools) bool {
+	return p.RAM.Alone && !(p.Platform == "linux/cuda/unified" && p.RAM.PriorPeakGB > 0)
 }
 
 func unifiedCUDAProduction(j *Job, m *Machine) bool {
@@ -546,7 +559,7 @@ func (q *Queue) addPoolBackfillHeads(scan *placementScan, demands []*Job, live m
 		// Project room after holders finish, while keeping today's device eligibility.
 		capacity.InventoryProbe, capacity.MemoryError = m.InventoryProbe, m.MemoryError
 		capacity.FreeHostMemoryGB = q.sharedHostRoom(&capacity, q.poolAllowance(m), 0)
-		if terms := q.hostMemoryTerms(m); terms != nil {
+		if terms := q.hostMemoryTerms(m); terms != nil && !hostHasUnifiedCUDA(m) {
 			// The ledger already credits the measured part of current charges.
 			// A larger configured allowance cannot free other physical RAM.
 			capacity.FreeHostMemoryGB = min(capacity.FreeHostMemoryGB, terms.CapacityGB)
@@ -556,7 +569,8 @@ func (q *Queue) addPoolBackfillHeads(scan *placementScan, demands []*Job, live m
 				continue
 			}
 			for _, candidate := range q.memoryCandidates(j, m) {
-				if !pooledMemory(candidate) || !environmentReady(candidate, m) || q.capReasonFor(candidate, m) != "" || !q.fits(candidate, &capacity, capacity.FreeMemoryGB) {
+				if !pooledMemory(candidate) || !environmentReady(candidate, m) || q.capReasonFor(candidate, m) != "" ||
+					!q.poolBackfillHeadFits(candidate, &capacity) {
 					continue
 				}
 				if cpuDrain {
@@ -570,13 +584,13 @@ func (q *Queue) addPoolBackfillHeads(scan *placementScan, demands []*Job, live m
 						continue
 					}
 				}
-				if !cpuDrain && q.fits(candidate, m, m.FreeMemoryGB) && q.batchSlotFree(m, candidate) && q.poolCustodyAllows(candidate, m) && q.workerRAMGate(candidate, m) == nil {
+				if !cpuDrain && q.immediateProjectionFits(candidate, m, scan) && q.poolCustodyAllows(candidate, m) {
 					if first, ok := ready[j.ID]; !ok {
 						ready[j.ID] = host
 					} else if first != host {
 						ready[j.ID] = ""
 					}
-					if !candidate.Spec.Needs.cpuOnly() && q.immediateProjectionFits(candidate, m, scan) {
+					if !candidate.Spec.Needs.cpuOnly() || hostHasUnifiedCUDA(m) {
 						byHost[host] = append(byHost[host], &hostBackfillDemand{job: candidate, machine: m, pooled: true, readyCard: true})
 					}
 					continue
@@ -620,18 +634,31 @@ func (q *Queue) addPoolBackfillHeads(scan *placementScan, demands []*Job, live m
 	}
 }
 
+func (q *Queue) poolBackfillHeadFits(j *Job, capacity *Machine) bool {
+	if hostHasUnifiedCUDA(capacity) {
+		// The live RAM shortage may be the reason this job needs a turn.
+		// Keep the learned floor and structural checks in this projection.
+		copy, pools := *j, memoryPools(j)
+		pools.RAM.capacityAt(capacity.FreeHostMemoryGB, true)
+		copy.Memory = &pools
+		j = &copy
+	}
+	return q.fits(j, capacity, capacity.FreeMemoryGB)
+}
+
 func (q *Queue) poolBackfillFits(j *Job, m *Machine, head *hostBackfillDemand) bool {
-	pool := memoryPools(head.job).RAM
-	if pool.Alone {
+	headPools := memoryPools(head.job)
+	pool := headPools.RAM
+	if exclusiveRAM(headPools) {
 		return false
 	}
 	need := hostNeed(m, j.Spec.Needs.MemoryGB, j.Spec.Needs.HostMemoryGB)
 	if pooledMemory(j) {
-		pool := memoryPools(j).RAM
-		if pool.Alone {
+		pools := memoryPools(j)
+		if exclusiveRAM(pools) {
 			return false
 		}
-		need = pool.ChargeGB
+		need = pools.RAM.ChargeGB
 	}
 	if jobCPUCharge(j, m) > max(0, m.FreeCPUCores-jobCPUCharge(head.job, head.machine)) {
 		return q.finishesBeforePoolStart(j, m, head)
@@ -888,10 +915,10 @@ func (q *Queue) poolCustodyConflicts(j *Job, m *Machine, obligation HostObligati
 		return r.Attempt != peer.Attempt || r.Machine != peer.Machine || r.Session != peer.Session || darwinFloorRAM(peer.Memory)
 	}
 	if e := obligation.Engine; e != nil {
-		return pools.RAM.Alone || pools.Card != nil && pools.Card.Alone && e.Machine == m.ID && (e.Device == "" || slices.Contains(targetDevices(m), e.Device))
+		return exclusiveRAM(pools) || pools.Card != nil && pools.Card.Alone && e.Machine == m.ID && (e.Device == "" || slices.Contains(targetDevices(m), e.Device))
 	}
 	peer := q.s.Jobs[obligation.Result.ID]
-	return pools.RAM.Alone || peer != nil && (pooledMemory(peer) && memoryPools(peer).RAM.Alone ||
+	return exclusiveRAM(pools) || peer != nil && (pooledMemory(peer) && exclusiveRAM(memoryPools(peer)) ||
 		pools.Card != nil && pools.Card.Alone && batchOnTarget(peer, m))
 }
 
@@ -1214,8 +1241,8 @@ func localPooledAdmission(w Worker, jobs []Job, next Job, models []ModelReport, 
 			slices.ContainsFunc(attemptCards(next, w.Machine), func(id string) bool { return slices.Contains(attemptCards(j, w.Machine), id) }) {
 			return refuseAdmission("local_device_reservation", "slots", 1, 0, false)
 		}
-		if pools.RAM.Alone || darwin && (darwinFloorRAM(&pools) || darwinFloorRAM(j.Memory)) ||
-			!darwin && pooledMemory(&j) && memoryPools(&j).RAM.Alone {
+		if exclusiveRAM(pools) || darwin && (darwinFloorRAM(&pools) || darwinFloorRAM(j.Memory)) ||
+			!darwin && pooledMemory(&j) && exclusiveRAM(memoryPools(&j)) {
 			return checkMemoryPool(pools.RAM.TypicalGB, 0, 0, pending, false)
 		}
 	}
@@ -1229,7 +1256,7 @@ func localPooledAdmission(w Worker, jobs []Job, next Job, models []ModelReport, 
 					pending += charge
 				}
 			}
-			if pools.RAM.Alone {
+			if exclusiveRAM(pools) {
 				return checkMemoryPool(pools.RAM.TypicalGB, 0, 0, pending, false)
 			}
 		}
