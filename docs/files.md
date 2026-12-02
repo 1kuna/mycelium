@@ -113,10 +113,17 @@ checkpoints. A stale plan returns `file_release_stale`; make a new one. A
 `file_store_capacity` refusal names the limit and the bytes held by finished
 jobs.
 
-Worker scratch for a released, superseded attempt is collected promptly once
-it has no local custody or recovery obligations. A failed job's final attempt
-normally keeps its scratch for the configured file-retention window. An old
-folder with no verifiable attempt identity stays protected.
+Each machine runs one disk sweep. It collects worker scratch for a released,
+superseded or succeeded attempt promptly once it has no local custody or
+recovery obligations. A failed job's final attempt keeps its scratch for the
+file-retention window, unless the disk drops below its floor (about 40 GiB
+free) and removing caches can't restore it: then the sweep reclaims the
+oldest failures, by when they failed, asking the queue again just before
+each removal, and stops once the floor holds. Space for a waiting job or the
+queue's own store comes from caches only. Live and resumable attempts, local checkpoint jobs' scratch,
+`--file-retention 0` holds and unreleased files are never candidates. An old folder
+with no verifiable attempt identity stays protected. The queue's copies keep
+their full retention.
 
 ## Ephemeral worker data
 

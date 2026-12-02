@@ -104,7 +104,13 @@ files ([MY-47](DECISIONS.md#my-47)). *Use:* 5 worker records hold a hygiene repo
 sweep on each machine that frees the oldest disposable bytes (caches,
 environments, finished files) until the floor holds, and one queue pass for
 3-day retention. *Consumers:* `worker cache prune`, `worker env prune` and the
-cache-size flags go.
+cache-size flags go. *Done on workers:* one sweep (`disk_sweep.go`) replaced
+the hygiene collector, cache-floor trim, pressure reclaim, shared-host cache
+share, file-store compiler trim, queue disk-demand relief and both prune
+commands; retained failures now shrink under pressure once caches can't
+hold the floor. *Left:* the
+queue-side file-store quota, reserve and pressure, which `queue.go` calls,
+and per-cache admission limits with their install flags.
 
 **5. Four proposed removals.** Each is a spec promise, so each needs a yes.
 

@@ -34,7 +34,7 @@ type Worker struct {
 	cleanupFS            workerDataFS    // nil uses the real filesystem; tests inject unlink/sync faults.
 	ephemeralProbe       func() error    // test-only capability seam; production always probes the kernel.
 	storageHealth        *hostHealthMonitor
-	hygieneCollector     *workerHygieneCollector
+	diskSweep            *workerDiskSweep
 	HostHealthSource     func(context.Context) (HostHealthReading, error)
 	diskBudgetWire       *workerDiskBudgetWire
 	ownerFreezeWire      *atomic.Bool
@@ -1784,13 +1784,9 @@ func (w Worker) Run(stop context.Context) error {
 		return errors.New("log-retention must be positive")
 	}
 	retentionCtx, retentionCancel := context.WithCancel(stop)
-	type retentionRequest struct {
-		now   time.Time
-		share workerCacheShare
-	}
-	retentionRequests := make(chan retentionRequest, 1)
+	retentionRequests := make(chan time.Time, 1)
 	retentionDone := make(chan struct{})
-	w.hygieneCollector = &workerHygieneCollector{w: w}
+	w.diskSweep = &workerDiskSweep{w: w}
 	go func() {
 		defer close(retentionDone)
 		var lastRetentionErr string
@@ -1798,22 +1794,21 @@ func (w Worker) Run(stop context.Context) error {
 			select {
 			case <-retentionCtx.Done():
 				return
-			case request := <-retentionRequests:
-				w.hygieneCollector.collect(retentionCtx, request.share)
+			case now := <-retentionRequests:
 				// Repeat a persistent error only when it changes, not every minute.
-				if e := w.retainWorkerFiles(retentionCtx, s.dir, request.now); e == nil {
+				if e := w.diskSweep.run(retentionCtx, s.dir, now); e == nil {
 					lastRetentionErr = ""
 				} else if e.Error() != lastRetentionErr {
 					lastRetentionErr = e.Error()
-					log.Printf("worker retention: %v", e)
+					log.Printf("worker disk sweep: %v", e)
 				}
 			}
 		}
 	}()
 	defer func() { retentionCancel(); <-retentionDone }()
-	requestRetention := func(now time.Time, share workerCacheShare) {
+	requestRetention := func(now time.Time) {
 		select {
-		case retentionRequests <- retentionRequest{now: now, share: share}:
+		case retentionRequests <- now:
 		default:
 		}
 	}
@@ -1881,14 +1876,6 @@ func (w Worker) Run(stop context.Context) error {
 			log.Printf("model engine cleanup: %v", e)
 		}
 	}()
-	if w.SuperviseProcess {
-		closePrune, err := w.diskBudget.serveCachePrune(stop, s.dir)
-		if err != nil {
-			log.Printf("worker cache prune endpoint: %v", err)
-		} else {
-			defer closePrune()
-		}
-	}
 	rawMemory := w.MemorySource
 	// Native reports already include loaded allocations. Configured budgets need
 	// our own resident-model reservations deducted immediately before a start.

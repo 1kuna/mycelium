@@ -12,7 +12,7 @@ import (
 
 func (c *FileCache) copyTo(ctx context.Context, ref FileRef, dest string) error {
 	c.mu.Lock()
-	locks, key, err := c.collectionLockStorage()
+	locks, key, err := c.collectionLockPath()
 	c.mu.Unlock()
 	if err != nil {
 		return err

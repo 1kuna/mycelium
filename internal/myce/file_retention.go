@@ -238,12 +238,14 @@ func parseProjectFileRetention(v string) (time.Duration, error) {
 
 // Caller holds q.mu. A project's policy can only shorten the queue-wide window:
 // the project owns its own data, and the operator's window still bounds it.
+// Local checkpoint jobs keep at least the checkpoint grace, but a zero hold
+// stays zero: files are kept until explicitly released.
 func (q *Queue) jobFileRetention(j *Job) time.Duration {
 	r := q.fileRetention
 	if p, _ := parseProjectFileRetention(q.s.Policies[j.Spec.Project].FileRetention); p > 0 && (r == 0 || p < r) {
 		r = p
 	}
-	if j.Spec.localFirst() {
+	if r > 0 && j.Spec.localFirst() {
 		r = max(r, q.expiryGrace())
 	}
 	return r

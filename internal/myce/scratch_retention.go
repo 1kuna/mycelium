@@ -3,7 +3,6 @@ package myce
 import (
 	"context"
 	"errors"
-	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -28,6 +27,11 @@ type AttemptFilesDisposition struct {
 	Reclaim bool       `json:"reclaim"`
 	Reason  string     `json:"reason"`
 	Until   *time.Time `json:"until,omitempty"`
+	// RetainedSince is when the job finished, sent only when a positive
+	// file-retention window alone keeps the files. Only then may the
+	// worker's sweep reclaim them early to hold its disk floor, oldest
+	// first. A zero hold, checkpoint grace or an older queue never sends it.
+	RetainedSince *time.Time `json:"retained_since,omitempty"`
 }
 
 func (a API) registerAttemptFiles(mux *requestMux) {
@@ -138,6 +142,9 @@ func (q *Queue) attemptFilesDispositionWithReleaseCheck(r AttemptFilesRequest, r
 		if !j.Spec.localFirst() || !terminal(j.State) || releasePending(j) || checkpointMirrorsPending(j) || j.FinishedAt == nil {
 			return keep("checkpoint_custody")
 		}
+		if q.jobFileRetention(j) == 0 {
+			return keep("unique_unreleased") // A zero hold outlasts the checkpoint grace.
+		}
 		until := j.FinishedAt.Add(q.expiryGrace())
 		return AttemptFilesDisposition{Reclaim: !q.clock.Now().Before(until), Reason: "checkpoint_retention", Until: &until}
 	}
@@ -173,7 +180,14 @@ func (q *Queue) attemptFilesDispositionWithReleaseCheck(r AttemptFilesRequest, r
 		return keep("unique_unreleased")
 	}
 	until := j.FinishedAt.Add(retention)
-	return AttemptFilesDisposition{Reclaim: !q.clock.Now().Before(until), Reason: "file_retention", Until: &until}
+	d := AttemptFilesDisposition{Reclaim: !q.clock.Now().Before(until), Reason: "file_retention", Until: &until}
+	// Local checkpoint jobs get at least the checkpoint grace even under a
+	// zero hold; their scratch may hold the only save. Never shrink it.
+	if !j.Spec.localFirst() {
+		finished := *j.FinishedAt
+		d.RetainedSince = &finished
+	}
+	return d
 }
 
 // Allocated bytes are measured off the queue mutex and heartbeat path. As with
@@ -186,6 +200,7 @@ type AttemptFilesCollection struct {
 
 type attemptFilesCollector struct {
 	ctx         context.Context
+	dir         string
 	mountPoints func() ([]string, error)
 	resolve     func(string, int) (AttemptFilesDisposition, error)
 	checkpoint  func(string, int) (AttemptFilesDisposition, error)
@@ -194,6 +209,8 @@ type attemptFilesCollector struct {
 	batch  func([]Execution) ([]AttemptFilesDisposition, error)
 	known  map[attemptFolder]AttemptFilesDisposition
 	report AttemptFilesCollection
+	// Failed attempts' folders kept only by the file-retention window.
+	retained []diskBudgetCandidate
 }
 
 type attemptFolder struct {
@@ -232,8 +249,35 @@ func (c *attemptFilesCollector) record(dir cleanupDir, name, reason string) (int
 	return bytes, err
 }
 
-func (w Worker) retainWorkerFiles(ctx context.Context, dir string, now time.Time) error {
-	c := &attemptFilesCollector{ctx: ctx, report: AttemptFilesCollection{Reasons: map[string]int64{}}}
+// retainedCandidate lets the sweep shrink file retention when the disk is
+// below its floor: the folder is a finished, released attempt that only a
+// positive retention window keeps. Its age is when the job finished, so the
+// oldest failure goes first whatever its window.
+func (c *attemptFilesCollector) retainedCandidate(folder, id, name string, finished time.Time, bytes int64) diskBudgetCandidate {
+	return diskBudgetCandidate{path: filepath.Join(c.dir, folder, id, name), used: finished, bytes: uint64(max(0, bytes)),
+		evict: func(context.Context, diskCacheEviction) (bool, error) {
+			removed, err := removeRetainedAttemptFiles(c.dir, folder, id, name, c.mountPoints, func() (bool, error) {
+				d, err := c.fresh(id, name)
+				return err == nil && (d.Reclaim || d.Reason == "file_retention" && d.RetainedSince != nil), err
+			})
+			if removed {
+				c.report.Reasons["file_retention"] -= bytes
+				if err != nil {
+					c.report.Reasons["collection_failed"] += bytes
+				} else {
+					c.report.RetainedBytes -= bytes
+					c.report.ReclaimedBytes += bytes
+				}
+			}
+			return removed, err
+		}}
+}
+
+// retainWorkerFiles applies the queue's release and retention authority to
+// every attempt folder and returns the collector, whose retained folders the
+// sweep may still reclaim under disk pressure.
+func (w Worker) retainWorkerFiles(ctx context.Context, dir string, now time.Time) (*attemptFilesCollector, error) {
+	c := &attemptFilesCollector{ctx: ctx, dir: dir, report: AttemptFilesCollection{Reasons: map[string]int64{}}}
 	c.batch = func(attempts []Execution) ([]AttemptFilesDisposition, error) {
 		var reply AttemptFilesBatchReply
 		err := w.Client.Call(ctx, "POST", "/api/workers/attempt-files/batch", AttemptFilesBatchRequest{Machine: w.Machine.ID, Attempts: attempts}, &reply)
@@ -264,9 +308,27 @@ func (w Worker) retainWorkerFiles(ctx context.Context, dir string, now time.Time
 		return d, err
 	}
 	err := sweepWorkerFiles(dir, "", now, w.LogRetention, c, "job-files", "attempt-publication", "local-checkpoints")
-	w.hygieneCollector.recordScratch(c.report)
-	log.Printf("worker scratch retention: retained_bytes=%d reclaimed_bytes=%d retained_bytes_by_reason=%v", c.report.RetainedBytes, c.report.ReclaimedBytes, c.report.Reasons)
-	return err
+	slices.SortFunc(c.retained, func(a, b diskBudgetCandidate) int { return a.used.Compare(b.used) })
+	return c, err
+}
+
+// fresh asks the queue again about one folder immediately before a delete
+// that an earlier answer in this pass allowed. A policy or state change in
+// between (a new hold, a resume) then wins; any failure keeps the folder.
+func (c *attemptFilesCollector) fresh(job, name string) (AttemptFilesDisposition, error) {
+	keep := AttemptFilesDisposition{Reason: "queue_unavailable"}
+	attempt, ok := jobfiles.WorkerAttemptNumber(name)
+	if c == nil || c.batch == nil || !ok {
+		return keep, nil
+	}
+	answers, err := c.batch([]Execution{{ID: job, Attempt: attempt}})
+	if err == nil && len(answers) != 1 {
+		err = errors.New("attempt files batch reply does not match the request")
+	}
+	if err != nil {
+		return keep, err
+	}
+	return answers[0], nil
 }
 
 func (c *attemptFilesCollector) disposition(job, name string, checkpoint bool) (AttemptFilesDisposition, error) {

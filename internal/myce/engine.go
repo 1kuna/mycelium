@@ -578,7 +578,7 @@ func startModels(w Worker, dir string) (*modelRuntime, error) {
 	}
 	rt.cache.ValidateInventory(w.ModelConfig.Models)
 	if w.diskBudget != nil {
-		w.diskBudget.add(diskBudgetRoot{name: "models", path: root, candidates: rt.cache.budgetCandidates, cacheFloor: true})
+		w.diskBudget.add(diskBudgetRoot{name: "models", path: root, candidates: rt.cache.budgetCandidates})
 	}
 	if data, e := os.ReadFile(filepath.Join(dir, "copy-speed.json")); e == nil {
 		if e := decodeWorkerJSON(data, &rt.cache.speed); e != nil {

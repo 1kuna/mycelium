@@ -996,7 +996,7 @@ func firstDevice(j Job, m Machine) string {
 	return ""
 }
 
-func (w Worker) runAttempts(stop context.Context, stopLocally context.CancelFunc, root *workerStore, stores []*workerStore, rt *modelRuntime, environments *environmentRuntime, rawMemory MemorySource, requestRetention func(time.Time, workerCacheShare)) error {
+func (w Worker) runAttempts(stop context.Context, stopLocally context.CancelFunc, root *workerStore, stores []*workerStore, rt *modelRuntime, environments *environmentRuntime, rawMemory MemorySource, requestRetention func(time.Time)) error {
 	w.batchAdmission = rt.checkBatchLaunchMemory
 	w.hostChargesExcept = rt.hostChargesExcept
 	ctx, cancel := context.WithCancel(context.Background())
@@ -1153,8 +1153,8 @@ func (w Worker) runAttempts(stop context.Context, stopLocally context.CancelFunc
 	for {
 		now := w.Clock.Now()
 		if !now.Before(nextRetention) {
-			requestRetention(now, w.cacheShare())
-			nextRetention = now.Add(time.Minute)
+			requestRetention(now)
+			nextRetention = now.Add(diskSweepInterval)
 		}
 		select {
 		case <-stopCh:
@@ -1178,7 +1178,7 @@ func (w Worker) runAttempts(stop context.Context, stopLocally context.CancelFunc
 				}
 				// Use the existing serialized collector immediately after release;
 				// bulk deletion never blocks a command actor or machine heartbeat.
-				requestRetention(now, w.cacheShare())
+				requestRetention(now)
 				retry = workerRetry{}
 				continue
 			}
@@ -1253,7 +1253,7 @@ func (w Worker) runAttempts(stop context.Context, stopLocally context.CancelFunc
 			}
 			ctx := observeCtx
 			m := cloneMachine(&w.Machine)
-			m.HygieneCollection = w.hygieneCollector.snapshot()
+			m.HygieneCollection = w.diskSweep.snapshot()
 			if w.modelSnapshots != nil {
 				m.ModelSnapshots, m.ModelSnapshotBytes = w.modelIndex.report(w.modelSnapshots.readyKeys())
 			}
