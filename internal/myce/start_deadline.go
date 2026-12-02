@@ -100,7 +100,41 @@ func (q *Queue) startupPending(j *Job) bool {
 
 func (q *Queue) startCapacityPaused(j *Job) bool {
 	return j.Spec.StartBy != nil && !absoluteStartBy(j) && !terminal(j.State) && !cancelled(j) &&
-		(q.launchCapacityPending(j) || j.State == "queued" && j.StartCapacityWaiting)
+		(q.launchCapacityPending(j) || j.State == "queued" && j.StartCapacityWaiting || q.offLimitsReleaseWait(j, q.clock.Now()))
+}
+
+// offLimitsRoute reports whether an operator has taken j's current route off
+// limits: its host is disabled or drained, or its allocated card is disabled.
+func (q *Queue) offLimitsRoute(j *Job) bool {
+	m := allocationMachine(q.s.Machines[j.Machine], j.AllocatedDevices)
+	return m != nil && (q.maintenanceBlocked(hostID(m)) || !j.Spec.Needs.cpuOnly() && q.deviceAdmissionBlocked(m))
+}
+
+// offLimitsReleaseWait reports whether a withdrawn, never-started production
+// offer is waiting for its release on a route an operator took off limits.
+// Like a queued wait on that route, this is capacity waiting, not failed
+// startup. MaxProductionStartWindow from the stop request bounds a release
+// that never arrives; after it, the relative window binds again and the
+// start-deadline path fails the job and retains the release.
+func (q *Queue) offLimitsReleaseWait(j *Job, now time.Time) bool {
+	if j.State != "stopping" || j.StartedAt != nil || j.Spec.Priority != "production" || j.Spec.StartBy == nil || absoluteStartBy(j) || cancelled(j) {
+		return false
+	}
+	return withinReleaseWaitBound(j, now) && q.offLimitsRoute(j)
+}
+
+// withinReleaseWaitBound reports whether now is less than
+// MaxProductionStartWindow after the current attempt's stop request.
+func withinReleaseWaitBound(j *Job, now time.Time) bool {
+	c := currentAttemptCopy(j)
+	return c != nil && c.StopRequestedAt != nil && now.Before(c.StopRequestedAt.Add(MaxProductionStartWindow))
+}
+
+// withdrawnOfferGivenUp reports whether a withdrawn, never-started production
+// offer has reached give_up_at. Like a queued job, it has not started, so
+// give_up_at binds it whether or not its relative window is paused.
+func withdrawnOfferGivenUp(j *Job, now time.Time) bool {
+	return j.State == "stopping" && j.StartedAt == nil && j.Spec.Priority == "production" && !cancelled(j) && expired(j.Spec.GiveUpAt, now)
 }
 
 func (q *Queue) startWaitingReason(j *Job, scans ...*placementScan) string {
@@ -191,8 +225,23 @@ func (q *Queue) maintainStartDeadlines() {
 				j.Spec.StartBy = &deadline
 			}
 			j.StartCapacityWaiting = status.waiting
+		} else if j.State == "stopping" && j.StartedAt == nil {
+			waiting := q.offLimitsReleaseWait(j, now)
+			if j.StartCapacityWaiting != waiting {
+				q.touchJob(j.ID)
+				if j.StartCapacityWaiting && !q.offLimitsRoute(j) && j.Spec.StartBy != nil && withinReleaseWaitBound(j, now) {
+					// The route came back before the release arrived and within
+					// the pause bound. Give the release the relative budget
+					// again, as a queued wait gets. Past the bound, the expired
+					// window stands and the job fails below.
+					deadline := now.Add(startCapacityBudget(j))
+					j.Spec.StartBy = &deadline
+				}
+				j.StartCapacityWaiting = waiting
+			}
 		}
-		pending := q.startupPending(j)
+		giveUp := withdrawnOfferGivenUp(j, now)
+		pending := q.startupPending(j) || giveUp
 		executionExpired := false
 		if check := j.Spec.ExtensionCheck; check != nil && check.Timeout != "" && j.StartedAt != nil && !terminal(j.State) && !cancelled(j) {
 			timeout, _ := time.ParseDuration(check.Timeout) // validated at submission
@@ -204,7 +253,7 @@ func (q *Queue) maintainStartDeadlines() {
 		if pending && !executionExpired && j.State == "running" && absoluteStartBy(j) && recordedStartRefusal(j) != "" {
 			continue // The refusal report requeues it and restores the caller's remainder.
 		}
-		if !expired(j.Spec.StartBy, now) && !executionExpired {
+		if !expired(j.Spec.StartBy, now) && !executionExpired && !giveUp {
 			continue
 		}
 		q.touchJob(j.ID)
@@ -230,7 +279,11 @@ func (q *Queue) maintainStartDeadlines() {
 		}
 		outcome := attemptOutcome(j, Result{Interrupted: true})
 		j.State = "failed"
+		j.StartCapacityWaiting = false
 		j.Reason = "production start deadline exceeded: " + reason
+		if giveUp {
+			j.Reason = "give-up time reached: " + reason
+		}
 		if j.Spec.ExtensionCheck != nil {
 			j.Reason = "never started: " + reason
 			if executionExpired {
