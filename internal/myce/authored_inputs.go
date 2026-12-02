@@ -33,9 +33,6 @@ func LowerAuthoredInputs(spec *yaml.Node) ([]string, error) {
 	if spec == nil || spec.Kind != yaml.MappingNode {
 		return nil, nil // The strict decoder reports the real shape error.
 	}
-	if err := mergedInputs(spec); err != nil {
-		return nil, err
-	}
 	var retired []string
 	for _, name := range RetiredInputSpellings {
 		if yamlKey(spec, name) >= 0 {
@@ -177,35 +174,4 @@ func yamlMapping(spec *yaml.Node, key string) *yaml.Node {
 	}
 	spec.Content[at+1] = value
 	return value
-}
-
-// mergedInputs refuses object inputs that arrive through a YAML merge key:
-// lowering rewrites only the spec's own keys, and a silent half-lowering
-// would decode differently from what the author wrote.
-func mergedInputs(spec *yaml.Node) error {
-	at := yamlKey(spec, "<<")
-	if at < 0 {
-		return nil
-	}
-	sources := []*yaml.Node{spec.Content[at+1]}
-	if merged := yamlTarget(spec.Content[at+1]); merged != nil && merged.Kind == yaml.SequenceNode {
-		sources = merged.Content
-	}
-	for _, source := range sources {
-		source = yamlTarget(source)
-		key := yamlKey(source, "inputs")
-		if key < 0 {
-			continue
-		}
-		inputs := yamlTarget(source.Content[key+1])
-		if inputs == nil || inputs.Kind != yaml.MappingNode {
-			continue
-		}
-		for i := 1; i < len(inputs.Content); i += 2 {
-			if value := yamlTarget(inputs.Content[i]); value != nil && value.Kind == yaml.MappingNode {
-				return fmt.Errorf("inputs.%s arrives through a YAML merge key; declare data inputs on the spec itself", inputs.Content[i-1].Value)
-			}
-		}
-	}
-	return nil
 }
