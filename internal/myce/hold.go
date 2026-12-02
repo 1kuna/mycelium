@@ -109,7 +109,6 @@ var holdKinds = map[string]holdKind{
 	"pinned_model":                {ownerOperator, "a pinned model prevents production placement", "the pin is removed or the model is unloaded", "unpin the model if production should use that host"},
 	"disk_headroom":               {ownerQueue, "waiting for disk space on an eligible host", "enough local disk is free", "wait; free disk space on the host if this persists"},
 	"file_store_capacity":         {ownerQueue, "waiting for file-store capacity to retry outputs", "the file store reacquires the output reservation", "wait; nothing to do"},
-	"exclusive_host":              {ownerQueue, "waiting for a host to itself, or for a job that holds one alone", "the host empties, or the job holding it alone ends", "wait; nothing to do"},
 	"reservation":                 {ownerQueue, "waiting for a reservation on an eligible host to end", "the reservation is released or expires", "wait; nothing to do"},
 	checkpointInputExpiryDue:      {ownerConsumer, "a shared input's NAS checkpoint has reached its removal deadline", "the job is replaced with one using a durable input", checkpointInputReplacement},
 	"capability":                  {ownerConsumer, "no eligible host has a required capability", "a host with the capability is eligible", "drop the capability requirement, or add a capable host"},

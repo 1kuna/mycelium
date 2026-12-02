@@ -324,8 +324,6 @@ func (q *Queue) reservationPending(r Reservation) []string {
 	return pending
 }
 
-// reservationAllows is the job-bound hold check every admission path shares:
-// advanced.exclusive: host, then extension-check reservations.
 func (q *Queue) reservationAllows(j *Job, m *Machine) bool {
 	if m == nil && j != nil {
 		m = allocationMachine(q.s.Machines[j.Machine], j.AllocatedDevices)
@@ -334,9 +332,6 @@ func (q *Queue) reservationAllows(j *Job, m *Machine) bool {
 		// Missing inventory is not evidence of a reserved target. Other
 		// admission and recovery gates still own worker availability.
 		return true
-	}
-	if !q.exclusiveHostAllows(j, m) {
-		return false
 	}
 	if j != nil && j.Spec.Needs.cpuOnly() && m.Devices != nil && m.GPU != "cpu" && len(m.groupMembers) == 0 {
 		// A CPU job runs on the host's CPU view. The host record keeps card 0's

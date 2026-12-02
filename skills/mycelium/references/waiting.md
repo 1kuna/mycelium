@@ -76,11 +76,11 @@ able to start them. Production leases were removed; `myce fleet lease` returns
 
 ## A machine to itself
 
-For isolated validation, submit the job with `advanced: {exclusive: host}`
-(or `device` for one card), not a pause or higher class. Pin it to the host
-being qualified and the planner holds that host: work there drains, nothing
-new starts, and the job runs alone. `myce reserve` was removed and returns
-`reservation_removed`; `myce extension check --reserve` still works.
+For isolated validation of one card, submit the job with
+`advanced: {exclusive: device}` and a device pin, not a pause or higher
+class: it starts on a card nobody else holds, and nothing joins it. For a
+check that needs a whole host, use `myce extension check --reserve`.
+`myce reserve` was removed and returns `reservation_removed`.
 
 `myce efficiency` prints the fleet's idle GPU-hours with compatible work waiting,
 jobs with unjustified machine names, and measured non-production GPU busy share.

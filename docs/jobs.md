@@ -88,7 +88,7 @@ advanced:
 | `checkpoint` | Configured mode | `local_files` for the Python checkpoint helper |
 | `wall_time` | Unlimited | Per-attempt limit (Go duration) |
 | `allow_cpu_fallback` | `false` | GPU work may run on CPU when no GPU fits; it gets `MYCE_DEVICE=cpu` |
-| `exclusive` | None | `device` keeps each attempt's whole card; `host` keeps the whole host: the job starts only on a host nothing else holds, nothing runs beside it, and a job that can run on one host only (a pin) holds that host while it waits. Otherwise measured single-card work may share a card. `exclusive_device: true` still means `device` for one release |
+| `exclusive` | None | `device` keeps each attempt's whole card; otherwise measured single-card work may share. `exclusive_device: true` still means `device` for one release |
 | `memory_limit_gb` | None | Hard host RAM cap |
 | `start_window` / `start_by` | Production: 150 s | Production must start within this (at most 1 h), or by an absolute time |
 | `give_up_at` | None | Expire if still queued at this time |

@@ -212,7 +212,7 @@ func batchOnTarget(j *Job, m *Machine) bool {
 
 func sharesDevice(j *Job, platform string) bool {
 	n := j.Spec.Needs
-	if n.cpuOnly() || n.Model != "" || j.Spec.ExclusiveDevice || j.Spec.Exclusive == exclusiveHost {
+	if n.cpuOnly() || n.Model != "" || j.Spec.ExclusiveDevice {
 		return false
 	}
 	if !pooledMemory(j) {

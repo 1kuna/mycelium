@@ -22,11 +22,9 @@ type Advanced struct {
 	AllowCPUFallback bool `json:"allow_cpu_fallback,omitempty" yaml:"allow_cpu_fallback,omitempty"`
 	// Exclusive asks for the job's machine alone (single-path item 13).
 	// "device" keeps each attempt's whole accelerator card: no other attempt
-	// joins it, and it never joins a card another attempt holds. "host" keeps
-	// the whole host: the job starts only on a host nothing else holds, nothing
-	// is admitted beside it, and a job that can run on one host only holds
-	// that host while it waits. Default: measured single-card work may share
-	// a card (#538).
+	// joins it, and it never joins a card another attempt holds. Default:
+	// measured single-card work may share a card (#538). "host" waits for the
+	// placement rewrite (plan item 4), which owns rank order (MY-70).
 	Exclusive string `json:"exclusive,omitempty" yaml:"exclusive,omitempty"`
 	// ExclusiveDevice is the previous spelling of exclusive: device, accepted
 	// for one release.
@@ -100,17 +98,18 @@ func (s *Spec) foldAdvanced(extraReasons map[string]string) ([]string, error) {
 	t := reflect.TypeOf(Advanced{})
 	var deprecated []string
 	var pin *Pin
+	exclusive := ""
 	for i := range t.NumField() {
 		field := t.Field(i)
 		key := strings.Split(field.Tag.Get("json"), ",")[0]
-		if field.Name == "Pin" {
+		if field.Name == "Pin" || field.Name == "Exclusive" {
 			if nested.IsValid() {
-				pin = s.Advanced.Pin
+				pin, exclusive = s.Advanced.Pin, s.Advanced.Exclusive
 			}
 			continue
 		}
 		target := flat.FieldByName(field.Name)
-		if field.Name != "AllowCPUFallback" && field.Name != "Exclusive" && field.Name != "ExclusiveDevice" && field.Name != "WorkerData" && field.Name != "CheckpointPolicy" && !target.IsZero() {
+		if field.Name != "AllowCPUFallback" && field.Name != "ExclusiveDevice" && field.Name != "WorkerData" && field.Name != "CheckpointPolicy" && !target.IsZero() {
 			deprecated = append(deprecated, key)
 		}
 		if !nested.IsValid() {
@@ -126,8 +125,14 @@ func (s *Spec) foldAdvanced(extraReasons map[string]string) ([]string, error) {
 		target.Set(value)
 	}
 	s.Advanced = nil
-	if err := s.foldExclusive(); err != nil {
-		return nil, rejectFieldRule("job_spec_invalid", err)
+	switch exclusive {
+	case "":
+	case exclusiveDevice:
+		s.ExclusiveDevice = true // The one stored and wire form (#2197).
+	case "host":
+		return nil, rejectFieldRule("job_spec_invalid", errors.New("advanced.exclusive: host is not available yet; it comes with the placement rewrite (single-path item 4). Use exclusive: device with a device pin, or myce extension check --reserve for a check that needs its host"))
+	default:
+		return nil, rejectFieldRule("job_spec_invalid", errors.New("advanced.exclusive must be device"))
 	}
 	if pin != nil {
 		if err := s.lowerPin(*pin, extraReasons); err != nil {
@@ -147,41 +152,20 @@ func AdvancedStatus(s *Spec) *Advanced {
 	if logs == "keep" {
 		logs = "" // The default.
 	}
-	if s.CheckpointPolicy == "" && s.WorkerData == "" && !s.AllowCPUFallback && !s.ExclusiveDevice && s.Exclusive == "" && !s.Resumable && !s.Preemptible && s.Isolation == "" && s.Reason == "" && s.WallTime == "" && s.GiveUpAt == nil && s.ExpectedMinutes == 0 && s.StartBy == nil && s.StartWindow == "" && len(s.AllowedMachines) == 0 && len(s.ExcludedMachines) == 0 && !s.Portable && !s.RequireTarget && s.OutputDelivery == "" && logs == "" {
+	if s.CheckpointPolicy == "" && s.WorkerData == "" && !s.AllowCPUFallback && !s.ExclusiveDevice && !s.Resumable && !s.Preemptible && s.Isolation == "" && s.Reason == "" && s.WallTime == "" && s.GiveUpAt == nil && s.ExpectedMinutes == 0 && s.StartBy == nil && s.StartWindow == "" && len(s.AllowedMachines) == 0 && len(s.ExcludedMachines) == 0 && !s.Portable && !s.RequireTarget && s.OutputDelivery == "" && logs == "" {
 		return nil
 	}
 	return &Advanced{CheckpointPolicy: s.CheckpointPolicy, WorkerData: s.WorkerData, AllowCPUFallback: s.AllowCPUFallback, Exclusive: s.exclusive(), ExclusiveDevice: s.ExclusiveDevice, Resumable: s.Resumable, Preemptible: s.Preemptible, Isolation: s.Isolation, Reason: s.Reason, WallTime: s.WallTime, GiveUpAt: s.GiveUpAt, ExpectedMinutes: s.ExpectedMinutes, StartBy: s.StartBy, StartWindow: s.StartWindow, AllowedMachines: s.AllowedMachines, ExcludedMachines: s.ExcludedMachines, Portable: s.Portable, RequireTarget: s.RequireTarget, OutputDelivery: s.OutputDelivery, Logs: logs}
 }
 
-// foldExclusive keeps one release's wire form: exclusive: device travels and
-// is stored as exclusive_device, exactly as the previous release reads it, and
-// only host uses the new field. A previous-release queue refuses exclusive as
-// an unknown field rather than ignoring a whole-host request.
-func (s *Spec) foldExclusive() error {
-	switch s.Exclusive {
-	case "", exclusiveHost:
-	case exclusiveDevice:
-		s.Exclusive, s.ExclusiveDevice = "", true
-	default:
-		return fmt.Errorf("advanced.exclusive must be %s or %s", exclusiveDevice, exclusiveHost)
-	}
-	if s.Exclusive == exclusiveHost && s.ExclusiveDevice {
-		return errors.New("advanced.exclusive: host already keeps every card; drop exclusive_device")
-	}
-	return nil
-}
-
-const (
-	exclusiveDevice = "device"
-	exclusiveHost   = "host"
-)
+const exclusiveDevice = "device"
 
 // exclusive is the job's advanced.exclusive value, whichever spelling set it.
 func (s Spec) exclusive() string {
 	if s.ExclusiveDevice {
 		return exclusiveDevice
 	}
-	return s.Exclusive
+	return ""
 }
 
 // cpuFallback reports the MY-54 opt-in for plain GPU work. Extension work runs

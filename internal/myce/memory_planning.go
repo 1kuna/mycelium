@@ -16,9 +16,6 @@ type memoryPlanningCache struct {
 	startHosts      map[*Job][]string
 	productionGaps  map[productionGapKey]string
 	pooledSizes     map[pooledSizeKey]pooledCandidateSize
-	// Queued advanced.exclusive: host jobs.
-	exclusiveWaiters      []*Job
-	exclusiveWaitersKnown bool
 }
 
 type memoryComponentKey struct {

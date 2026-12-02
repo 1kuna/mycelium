@@ -648,18 +648,20 @@ components; `exclude list` and `exclude remove SELECTOR` manage them. A selector
 is `host=NAME`, `host=NAME;devices=0,1`, `host=NAME;kind=gpu`, `platform=xpu`
 or `kind=gpu`.
 
-To requalify a host alone, submit the validation job with its pin and
-`exclusive`:
+To requalify one card after a release, submit the validation job with a
+device pin and `exclusive: device`:
 
 ```yaml
 advanced:
-  exclusive: host        # or device: one card, others keep running
-  pin: {host: NAME, reason: "architecture: requalify NAME after the release"}
+  exclusive: device
+  pin: {device: DEVICE, reason: "architecture: requalify this card after the release"}
 ```
 
-The planner holds the pinned host for the job: work there drains, nothing new
-starts, and nothing runs beside the job until it ends. `myce reserve` and the
-reservation routes were removed (`reservation_removed`). A reservation opened
+It starts on that card once nothing else holds it, and nothing joins it while
+it runs; the host's other cards and CPU keep working. A check that needs the
+whole host uses `myce extension check --reserve` until whole-host exclusivity
+arrives with the placement rewrite (single-path item 4). `myce reserve` and
+the reservation routes were removed (`reservation_removed`). A reservation opened
 before the upgrade, or by `myce extension check --reserve`, shows as a
 `reservation_active` hold in `myce status` and ends with its job; cancel the
 job to end it early.
