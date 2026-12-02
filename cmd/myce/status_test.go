@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -29,10 +30,6 @@ func TestStatusJSONQueueCapabilities(t *testing.T) {
 	current := httptest.NewServer(myce.API{Queue: q, Token: "test-only"}.Handler())
 	defer current.Close()
 	older := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Query().Get("sections") != "" {
-			fmt.Fprint(w, `{"machines":[],"summary":{}}`)
-			return
-		}
 		fmt.Fprint(w, `{"hyphas":[]}`)
 	}))
 	defer older.Close()
@@ -52,7 +49,6 @@ func TestStatusJSONQueueCapabilities(t *testing.T) {
 		{name: "full", queue: current.URL, flags: []string{"--history"}, frozen: true, fenced: true},
 		{name: "legacy frozen windows", queue: frozenOnly.URL, frozen: true},
 		{name: "legacy compact", queue: older.URL},
-		{name: "legacy snapshot projection", queue: older.URL, flags: []string{"--sections", "machines"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			args := append([]string{"status", "--json", "--queue", tc.queue, "--token", "test-only"}, tc.flags...)
@@ -75,7 +71,7 @@ func TestStatusJSONQueueCapabilities(t *testing.T) {
 
 func TestStatusFullIDsAndOneBasedAttempts(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprint(w, `{"machines":[{"id":"sample-worker","disabled":"planned host maintenance"}],"jobs":[{"id":"12345678abcdef","state":"running","attempt":1,"spec":{"name":"work","priority":"production"}},{"id":"abcdefgh123456","state":"queued","attempt":0,"spec":{"name":"waiting","priority":"experiment"}}]}`)
+		fmt.Fprint(w, `{"hyphas":[{"id":"sample-worker","gpu":"cpu","free_memory_gb":0,"availability":"disabled by operator"}],"counts":{"running":1,"waiting":1},"jobs":[{"id":"12345678abcdef","name":"work","project":"p","state":"running","attempt":1,"command_started":true},{"id":"abcdefgh123456","name":"waiting","project":"p","state":"queued","command_started":false}]}`)
 	}))
 	defer server.Close()
 	saved := os.Stdout
@@ -228,5 +224,57 @@ func TestStatusReportsLocalHealthDuringQueueOutage(t *testing.T) {
 	line, err := bufio.NewReader(stdout).ReadString('\n')
 	if err != nil || !strings.HasPrefix(line, "health: worker service:") {
 		t.Fatalf("no local health finding before the queue answered: %q %v", line, err)
+	}
+}
+
+// The same previous-release queue responses print the same JSON as main did
+// before the client stopped projecting status. testdata/status-r6.72.1.json.gz
+// holds responses captured from `myce dev` on r6.72.1 (process names, user and
+// zone sanitized) and main's stdout for each flag set, replayed byte for byte.
+func TestStatusJSONMatchesMainForPreviousQueue(t *testing.T) {
+	file, err := os.Open(filepath.Join("testdata", "status-r6.72.1.json.gz"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	unzipped, err := gzip.NewReader(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fixture struct {
+		Responses map[string]string `json:"responses"`
+		Cases     map[string]struct {
+			Flags  []string `json:"flags"`
+			Stdout string   `json:"stdout"`
+		} `json:"cases"`
+	}
+	if err := json.NewDecoder(unzipped).Decode(&fixture); err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, ok := fixture.Responses[r.URL.RequestURI()]
+		if !ok {
+			t.Errorf("unrecorded request %s", r.URL.RequestURI())
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, body)
+	}))
+	defer server.Close()
+	if len(fixture.Cases) < 8 {
+		t.Fatalf("fixture has %d cases", len(fixture.Cases))
+	}
+	for name, tc := range fixture.Cases {
+		t.Run(name, func(t *testing.T) {
+			args := append([]string{"status", "--json", "--queue", server.URL, "--token", "test-only"}, tc.Flags...)
+			output, _, err := captureUsageOutput(t, args)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := strings.ReplaceAll(output, server.URL, "QUEUE_URL"); got != tc.Stdout {
+				t.Errorf("myce status --json %v differs from main\n got: %.600s\nwant: %.600s", tc.Flags, got, tc.Stdout)
+			}
+		})
 	}
 }

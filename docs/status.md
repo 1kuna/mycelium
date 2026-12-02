@@ -9,7 +9,8 @@
 
 - Default text: each machine (`hypha`) with its CPUs, memory, GPUs and
   state, then current jobs. A waiting job shows one hold: its reason and the
-  next action.
+  next action. The queue's web page at `/` shows the same lines from the same
+  document, plus seven-day usage charts when opened with `?sections=usage`.
 - `myce status JOB_ID` prints a single line with the state, reason and next
   action when available. `--history` prints retained job or fleet evidence
   as indented JSON. Selected sections also print JSON, with a text summary

@@ -439,7 +439,7 @@ def select(base):
 CANARIES = {
     'internal/statusdoc': ('TestStatusFieldsCurrent',),
     'internal/myce': ('TestScenario', 'TestStatusReadPlanningEquivalence',
-                      'TestStatusCompactRetainedEvidence', 'TestStatusPageRendersSnapshot',
+                      'TestStatusCompactRetainedEvidence', 'TestStatusPageRendersCompactStatus',
                       'TestPersistenceAndAssignmentRedelivery',
                       'TestEntryCoverageResourceFailuresKeepTypeEligible',
                       'TestInventoryObservationRestartAdmission',

@@ -169,27 +169,6 @@ func (q *Queue) invalidateTerminalStatus() {
 	}
 }
 
-func (q *Queue) cachedPublicSnapshot(contexts ...context.Context) (Snapshot, error) {
-	ctx, finishBudget, budgetErr := q.requestBudgets.projectionContext(requestContext(contexts))
-	if budgetErr != nil {
-		return Snapshot{}, budgetErr
-	}
-	defer finishBudget()
-	contexts = []context.Context{ctx}
-	data, err := q.cachedStatusJSON(contexts...)
-	if err != nil {
-		return Snapshot{}, err
-	}
-	allocation := projectionAllocation(ctx)
-	cost, err := jsonAllocationCost([]byte(data), reflect.TypeFor[*Snapshot](), allocation.limit-allocation.held)
-	if err != nil || !allocation.charge(cost) {
-		return Snapshot{}, projectionRefusal(allocation.limit - allocation.held)
-	}
-	var out Snapshot
-	err = json.Unmarshal([]byte(data), &out)
-	return out, err
-}
-
 func (q *Queue) cachedStatusJSON(contexts ...context.Context) (string, error) {
 	return q.cachedStatus(false, contexts...)
 }
@@ -285,7 +264,7 @@ func (q *Queue) cachedStatus(compact bool, contexts ...context.Context) (string,
 	if err != nil {
 		return "", err
 	}
-	view, err := json.Marshal(NewCompactStatus(s))
+	view, err := json.Marshal(newCompactStatus(s))
 	if err != nil {
 		return "", err
 	}

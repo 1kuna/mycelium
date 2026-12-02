@@ -106,9 +106,9 @@ func compactJobGroup(j *Job) string {
 	return "other"
 }
 
-// NewCompactStatus projects a default (summary) snapshot. Reasons are whole;
+// newCompactStatus projects a default (summary) snapshot. Reasons are whole;
 // the text view bounds them to one line.
-func NewCompactStatus(s Snapshot) CompactStatus {
+func newCompactStatus(s Snapshot) CompactStatus {
 	c := CompactStatus{Now: s.Now, QueueRelease: s.QueueRelease, RestartGrace: s.RestartGrace, Counts: map[string]int{}, Hyphas: []CompactHypha{}, Detail: compactStatusDetail, Freshness: s.Freshness}
 	c.QueueCapabilities = s.QueueCapabilities
 	c.QueueRuntime = s.QueueRuntime
@@ -211,15 +211,40 @@ func NewCompactStatus(s Snapshot) CompactStatus {
 }
 
 // Lines renders the text view: the same fields, reasons bounded to one line.
+// The status page shows these same lines in its layout.
 func (c CompactStatus) Lines(full bool) []string {
-	var out []string
+	out := append([]string{c.header()}, c.noticeLines()...)
+	for _, j := range c.Jobs {
+		out = append(out, j.lines(full, c.Now)...)
+	}
+	for _, p := range c.Paused {
+		out = append(out, p.lines()...)
+	}
+	if len(c.Jobs) == 0 && len(c.Paused) == 0 {
+		out = append(out, "No jobs yet.")
+	}
+	for _, h := range c.Hyphas {
+		out = append(out, "hypha "+h.ID+": "+h.summary())
+		for _, line := range h.details() {
+			out = append(out, "  "+line)
+		}
+	}
+	return append(out, c.footerLines()...)
+}
+
+func (c CompactStatus) header() string {
 	header := fmt.Sprintf("jobs: %d current / %d retained", c.Counts["running"]+c.Counts["waiting"]+c.Counts["paused"]+c.Counts["other"], c.RetainedJobs)
 	for _, group := range []string{"running", "waiting", "paused", "other"} {
 		if c.Counts[group] > 0 {
 			header += fmt.Sprintf(" · %d %s", c.Counts[group], group)
 		}
 	}
-	out = append(out, header+"; "+c.Detail)
+	return header + "; " + c.Detail
+}
+
+// noticeLines are the fleet-wide facts shown before the jobs.
+func (c CompactStatus) noticeLines() []string {
+	var out []string
 	if runtime := c.QueueRuntime; runtime != nil {
 		line := "queue runtime: " + runtime.State
 		if runtime.Session != "" {
@@ -264,90 +289,12 @@ func (c CompactStatus) Lines(full bool) []string {
 	if c.Warning != "" {
 		out = append(out, c.Warning)
 	}
-	for _, j := range c.Jobs {
-		id := ShortID(j.ID)
-		if full {
-			id = j.ID
-		}
-		// Derived from the encoded fields, so a decoded server view renders alike.
-		display := displayState(j.State)
-		if j.Attempt > 0 {
-			display += fmt.Sprintf(" · attempt %d", j.Attempt)
-		}
-		line := fmt.Sprintf("%s %s [%s/%s] %s", id, j.Name, j.Project, j.Class, display)
-		if j.Machine != "" {
-			line += " on " + j.Machine
-		}
-		if j.Since != nil && j.State == "queued" {
-			line += " waited " + elapsed(*j.Since, c.Now)
-		} else if j.Since != nil && (j.State == "running" || j.State == "stopping") {
-			line += " running for " + elapsed(*j.Since, c.Now)
-		}
-		findingIsReason := j.Finding != nil && j.Finding.What == j.Reason && j.Finding.Action == j.Next
-		if j.Reason != "" && !findingIsReason {
-			line += "; " + compactLine(j.Reason)
-		}
-		if j.Stall != nil {
-			line += "; " + j.Stall.String()
-		}
-		if j.SubmissionKey != "" {
-			line += fmt.Sprintf("; submission_key=%q", j.SubmissionKey)
-		}
-		out = append(out, line)
-		if j.PlacementNotice != nil {
-			out = append(out, "  placement notice: "+j.PlacementNotice.String())
-		} else if j.Next != "" && !findingIsReason {
-			// Never clipped: the one action for this wait.
-			out = append(out, "  next: "+j.Next)
-		}
-		if j.Finding != nil {
-			// Never clipped: the action is the part an agent needs.
-			out = append(out, "  "+j.Finding.Text())
-		}
-	}
-	for _, p := range c.Paused {
-		out = append(out, fmt.Sprintf("paused %d %s: %s", p.Count, p.Project, compactLine(p.Reason)))
-		if p.Next != "" {
-			out = append(out, "  next: "+p.Next)
-		}
-	}
-	if len(c.Jobs) == 0 && len(c.Paused) == 0 {
-		out = append(out, "No jobs yet.")
-	}
-	for _, h := range c.Hyphas {
-		line := fmt.Sprintf("hypha %s: %s, %.1f GiB free, %s", h.ID, h.GPU, h.FreeMemoryGB, h.Availability)
-		if h.HostRAMGB != nil {
-			line += fmt.Sprintf("; host RAM %.1f GiB for admission", *h.HostRAMGB)
-		}
-		if h.CPU != nil {
-			line += fmt.Sprintf("; CPU %d/%d cores free", *h.FreeCPU, *h.CPU)
-		}
-		if h.ControlPlaneCPUCores > 0 {
-			line += fmt.Sprintf("; control plane uses %.2f CPU cores", h.ControlPlaneCPUCores)
-		}
-		if h.Running > 0 {
-			line += fmt.Sprintf("; running %d", h.Running)
-		}
-		if h.Release != "" {
-			line += "; release " + h.Release
-		}
-		if h.FleetProofIssue != "" {
-			line += "; fleet runtime proof unavailable: " + string(h.FleetProofIssue)
-		}
-		out = append(out, line)
-		for _, shadow := range h.MemoryShadow.lines() {
-			out = append(out, "  "+shadow)
-		}
-		if h.MemoryContainment != nil {
-			out = append(out, "  "+h.MemoryContainment.String())
-		}
-		for _, p := range h.ResultPublications {
-			out = append(out, "  "+p.String())
-		}
-		for _, p := range h.Preparing {
-			out = append(out, "  preparing "+p)
-		}
-	}
+	return out
+}
+
+// footerLines are alert totals, the queue release and fleet upgrade progress.
+func (c CompactStatus) footerLines() []string {
+	var out []string
 	if c.AlertDelivery != nil {
 		out = append(out, c.AlertDelivery.Summary())
 	}
@@ -361,7 +308,96 @@ func (c CompactStatus) Lines(full bool) []string {
 	if c.QueueRelease.Version != "" {
 		out = append(out, fmt.Sprintf("queue release: %s (%s)", c.QueueRelease.Version, c.QueueRelease.Commit))
 	}
-	out = append(out, c.FleetUpgrade...)
+	return append(out, c.FleetUpgrade...)
+}
+
+// lines is the job's row and its indented next action, notice and finding.
+func (j CompactJob) lines(full bool, now time.Time) []string {
+	id := ShortID(j.ID)
+	if full {
+		id = j.ID
+	}
+	display := displayState(j.State)
+	if j.Attempt > 0 {
+		display += fmt.Sprintf(" · attempt %d", j.Attempt)
+	}
+	line := fmt.Sprintf("%s %s [%s/%s] %s", id, j.Name, j.Project, j.Class, display)
+	if j.Machine != "" {
+		line += " on " + j.Machine
+	}
+	if j.Since != nil && j.State == "queued" {
+		line += " waited " + elapsed(*j.Since, now)
+	} else if j.Since != nil && (j.State == "running" || j.State == "stopping") {
+		line += " running for " + elapsed(*j.Since, now)
+	}
+	findingIsReason := j.Finding != nil && j.Finding.What == j.Reason && j.Finding.Action == j.Next
+	if j.Reason != "" && !findingIsReason {
+		line += "; " + compactLine(j.Reason)
+	}
+	if j.Stall != nil {
+		line += "; " + j.Stall.String()
+	}
+	if j.SubmissionKey != "" {
+		line += fmt.Sprintf("; submission_key=%q", j.SubmissionKey)
+	}
+	out := []string{line}
+	if j.PlacementNotice != nil {
+		out = append(out, "  placement notice: "+j.PlacementNotice.String())
+	} else if j.Next != "" && !findingIsReason {
+		// Never clipped: the one action for this wait.
+		out = append(out, "  next: "+j.Next)
+	}
+	if j.Finding != nil {
+		// Never clipped: the action is the part an agent needs.
+		out = append(out, "  "+j.Finding.Text())
+	}
+	return out
+}
+
+func (p CompactPaused) lines() []string {
+	out := []string{fmt.Sprintf("paused %d %s: %s", p.Count, p.Project, compactLine(p.Reason))}
+	if p.Next != "" {
+		out = append(out, "  next: "+p.Next)
+	}
+	return out
+}
+
+// summary is the hypha's one line after its ID.
+func (h CompactHypha) summary() string {
+	line := fmt.Sprintf("%s, %.1f GiB free, %s", h.GPU, h.FreeMemoryGB, h.Availability)
+	if h.HostRAMGB != nil {
+		line += fmt.Sprintf("; host RAM %.1f GiB for admission", *h.HostRAMGB)
+	}
+	if h.CPU != nil {
+		line += fmt.Sprintf("; CPU %d/%d cores free", *h.FreeCPU, *h.CPU)
+	}
+	if h.ControlPlaneCPUCores > 0 {
+		line += fmt.Sprintf("; control plane uses %.2f CPU cores", h.ControlPlaneCPUCores)
+	}
+	if h.Running > 0 {
+		line += fmt.Sprintf("; running %d", h.Running)
+	}
+	if h.Release != "" {
+		line += "; release " + h.Release
+	}
+	if h.FleetProofIssue != "" {
+		line += "; fleet runtime proof unavailable: " + string(h.FleetProofIssue)
+	}
+	return line
+}
+
+// details are the hypha's memory, publication and preparation lines.
+func (h CompactHypha) details() []string {
+	out := h.MemoryShadow.lines()
+	if h.MemoryContainment != nil {
+		out = append(out, h.MemoryContainment.String())
+	}
+	for _, p := range h.ResultPublications {
+		out = append(out, p.String())
+	}
+	for _, p := range h.Preparing {
+		out = append(out, "preparing "+p)
+	}
 	return out
 }
 
