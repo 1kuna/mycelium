@@ -154,7 +154,7 @@ while True:
 	if paused.CheckpointTarget == nil || paused.CheckpointTarget.Generation != 3 || paused.Spec.localFiles() {
 		t.Fatal("legacy NAS generation 3 was not retained")
 	}
-	call(http.MethodPost, path+"/resume", ResumeJobRequest{IfRevision: &paused.PauseRevision}, nil)
+	call(http.MethodPost, path+"/resume", ResumeJobRequest{IfRevision: paused.PauseRevision}, nil)
 
 	var inFlight checkpointDirectRequest
 	select {

@@ -881,7 +881,7 @@ func (q *Queue) statusSnapshotOptions(options *statusOptions, contexts ...contex
 
 // The serving queue owns this list. Client projections only forward it.
 func (q *Queue) queueCapabilities() []string {
-	return []string{"paused_start_window_frozen", "fenced_job_control", "fenced_job_control_if_revision"}
+	return []string{"paused_start_window_frozen"}
 }
 
 func (q *Queue) statusSnapshotGeneration(options *statusOptions, contexts ...context.Context) (Snapshot, error) {

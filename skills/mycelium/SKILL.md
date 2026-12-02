@@ -216,7 +216,7 @@ job with a retained checkpoint when a confirmed infrastructure failure stopped
 it before main or sidecars started. It queues a new attempt under the same ID
 with the selected generation. Mycelium keeps the eligible failed job and
 checkpoint until you resume or cancel it.
-[Job control](references/control.md) covers yield, fenced automation and
+[Job control](references/control.md) covers yield, automated control and
 resize.
 
 ## Everything else

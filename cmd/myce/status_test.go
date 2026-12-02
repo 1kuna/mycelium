@@ -44,12 +44,11 @@ func TestStatusJSONQueueCapabilities(t *testing.T) {
 		name, queue string
 		flags       []string
 		frozen      bool
-		fenced      bool
 	}{
-		{name: "compact", queue: current.URL, frozen: true, fenced: true},
-		{name: "sections", queue: current.URL, flags: []string{"--sections", "machines"}, frozen: true, fenced: true},
-		{name: "idle", queue: current.URL, flags: []string{"--sections", "idle"}, frozen: true, fenced: true},
-		{name: "full", queue: current.URL, flags: []string{"--history"}, frozen: true, fenced: true},
+		{name: "compact", queue: current.URL, frozen: true},
+		{name: "sections", queue: current.URL, flags: []string{"--sections", "machines"}, frozen: true},
+		{name: "idle", queue: current.URL, flags: []string{"--sections", "idle"}, frozen: true},
+		{name: "full", queue: current.URL, flags: []string{"--history"}, frozen: true},
 		{name: "legacy frozen windows", queue: frozenOnly.URL, frozen: true},
 		{name: "legacy compact", queue: older.URL},
 		{name: "legacy snapshot projection", queue: older.URL, flags: []string{"--sections", "machines"}},
@@ -66,8 +65,8 @@ func TestStatusJSONQueueCapabilities(t *testing.T) {
 			if err := json.Unmarshal([]byte(output), &status); err != nil {
 				t.Fatal(err)
 			}
-			if slices.Contains(status.QueueCapabilities, "paused_start_window_frozen") != tc.frozen || slices.Contains(status.QueueCapabilities, "fenced_job_control") != tc.fenced {
-				t.Fatalf("queue_capabilities = %v, want frozen windows = %t and fenced controls = %t", status.QueueCapabilities, tc.frozen, tc.fenced)
+			if slices.Contains(status.QueueCapabilities, "paused_start_window_frozen") != tc.frozen {
+				t.Fatalf("queue_capabilities = %v, want frozen windows = %t", status.QueueCapabilities, tc.frozen)
 			}
 		})
 	}
