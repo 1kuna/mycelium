@@ -84,15 +84,11 @@ func jobFilesTransfer(client Client, downloadContext ...context.Context) jobfile
 
 func serveJobFileBlob(w http.ResponseWriter, r *http.Request, q *Queue, store jobfiles.Store, path string) {
 	hash, meta := strings.CutSuffix(path, "/metadata")
-	if err := q.authorizeScopedBlob(r.Context(), hash); err != nil {
-		respond(w, nil, err)
-		return
-	}
 	serveStoredJobFileBlob(w, r, q.files, store, hash, meta)
 }
 
 func serveStoredJobFileBlob(w http.ResponseWriter, r *http.Request, previous *FileStore, store jobfiles.Store, hash string, meta bool) {
-	refresh := r.Method == http.MethodHead && requestScope(r.Context()) == nil
+	refresh := r.Method == http.MethodHead
 	if refresh {
 		release, err := previous.publication.Protect(r.Context(), hash)
 		if err != nil {
@@ -120,7 +116,7 @@ func serveStoredJobFileBlob(w http.ResponseWriter, r *http.Request, previous *Fi
 	}
 	read := jobfiles.BlobRead{
 		Store: store, Hash: hash, Metadata: meta, Refresh: refresh,
-		Scoped: requestScope(r.Context()) != nil, Now: previous.clock.Now, Restore: previous.restoreMissing,
+		Now: previous.clock.Now, Restore: previous.restoreMissing,
 		Expired: func(ctx context.Context, hash string) bool {
 			return previous.expired != nil && previous.expired(hash, ctx)
 		},
@@ -383,11 +379,6 @@ func (a API) serveJobFilesBlob(w http.ResponseWriter, r *http.Request, path stri
 	q := a.Queue
 	if q.files == nil {
 		respond(w, nil, sharedFileStoreUnready())
-		return
-	}
-	if r.Method == http.MethodHead && requestScope(r.Context()) != nil &&
-		(r.Header.Get("X-Myce-Input-Claim") != "" || r.Header.Get("X-Myce-File-Attempt") != "" || r.Header.Get("X-Myce-Upload-Purpose") != "") {
-		respond(w, nil, queueScopeForbidden())
 		return
 	}
 	serveJobFileBlob(w, r, q, jobfiles.Store{Dir: q.files.root}, path)

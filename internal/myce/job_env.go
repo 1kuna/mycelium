@@ -97,18 +97,5 @@ func keepWithoutCredentials(env map[string]string, k, v string) {
 
 // Apply after authored and activation layers as well as to the worker's base.
 func jobEnvironmentValueAllowed(key, value string) bool {
-	if key == "MYCE_TOKEN" || key == "MYCE_PROJECT_TOKEN_FILE" {
-		return false
-	}
-	for {
-		start := strings.Index(value, scopedCredentialPrefix)
-		end := start + len(scopedCredentialPrefix) + scopedCredentialEncodedLength
-		if start < 0 || end > len(value) {
-			return true
-		}
-		if IsScopedQueueCredential(value[start:end]) {
-			return false
-		}
-		value = value[start+len(scopedCredentialPrefix):]
-	}
+	return key != "MYCE_TOKEN"
 }

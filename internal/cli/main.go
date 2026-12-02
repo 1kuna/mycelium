@@ -200,7 +200,7 @@ func RunWithJoiningDiscovery(args []string, probe myce.MachineProbe, joiningDisc
 	case "detect":
 		return detectCommand(ctx, options, probe)
 	case "credential":
-		return credentialCommand(ctx, options, os.Stdout)
+		return myce.RemovedScopedCredential()
 	case "notify":
 		return notifyCommand(ctx, options, os.Stdin, os.Stdout)
 	case "service":

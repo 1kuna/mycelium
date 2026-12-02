@@ -130,7 +130,6 @@ type state struct {
 	Front      int64                 `json:"front"`
 }
 type Queue struct {
-	scopedCredentials       scopedCredentialStore
 	sharedWriter            *sharedQueueWriter // Set only for an active shared-queue proof turn.
 	uploadLocks             tus.Locker         // A shared member's in-memory tus locks; nil uses lock files.
 	diskHost                string             // Physical hostname for co-located disk relief.
@@ -538,10 +537,6 @@ func openQueue(path, root string, clock Clock, shared *sharedQueueWriter, lock *
 		db.Close()
 		return nil, err
 	}
-	if err := q.scopedCredentials.load(q); err != nil {
-		db.Close()
-		return nil, fmt.Errorf("load queue credentials: %w", err)
-	}
 	if q.notifyReceivers, err = loadNotifyReceivers(db); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("load notify receivers: %w", err)
@@ -855,9 +850,6 @@ func (q *Queue) SubmitContext(ctx context.Context, s Spec) (*Job, error) {
 
 // committed runs with the accepted state under the writer lock.
 func (q *Queue) submitContext(ctx context.Context, s Spec, committed func()) (_ *Job, err error) {
-	if err := authorizeScopedSpec(ctx, s); err != nil {
-		return nil, err
-	}
 	target := CompletionTarget(ctx)
 	q.fileLifecycle.RLock()
 	defer q.fileLifecycle.RUnlock()

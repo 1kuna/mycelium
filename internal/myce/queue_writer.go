@@ -315,11 +315,6 @@ func (q *Queue) applyWriteGroup(pending []*writeRequest) (group []*writeRequest)
 				continue
 			}
 		}
-		// Revocation uses this same writer. A scoped operation queued before
-		// revocation cannot commit after it.
-		if r.err = credentialStillActive(r.ctx); r.err != nil {
-			continue
-		}
 		u, err := q.beginWriteMember()
 		if err != nil {
 			r.err = err

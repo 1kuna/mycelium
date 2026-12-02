@@ -282,11 +282,7 @@ func (a API) registerFiles(mux *requestMux) {
 		a.serveJobFilesUpload(w, r)
 		a.Queue.recordUploadService(r.Method, a.Queue.clock.Now().Sub(started))
 	})
-	mux.HandleScopedFunc("GET /api/files/blobs/{hash}", queueRead, func(w http.ResponseWriter, r *http.Request) {
-		if err := a.Queue.authorizeScopedBlob(r.Context(), r.PathValue("hash")); err != nil {
-			respond(w, nil, err)
-			return
-		}
+	mux.HandleFunc("GET /api/files/blobs/{hash}", func(w http.ResponseWriter, r *http.Request) {
 		a.serveJobFilesBlob(w, r, r.PathValue("hash"))
 	})
 	mux.HandleFunc("GET /api/files/blobs/{hash}/metadata", func(w http.ResponseWriter, r *http.Request) {
@@ -1076,8 +1072,6 @@ func fileTransferError(res *http.Response, message string, observed ...time.Time
 	}
 	delay := retryAfter(res.Header.Get("Retry-After"), now)
 	switch res.Header.Get("X-Myce-Error-Code") {
-	case scopedCoordinatorRequiredCode:
-		return scopedCoordinatorRequired()
 	case "file_blob_unavailable":
 		d := safeStagingCause(&StagingCause{Operation: res.Header.Get("X-Myce-Storage-Operation"), Error: res.Header.Get("X-Myce-Storage-Error"), Status: res.StatusCode})
 		if d != nil {

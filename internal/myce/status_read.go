@@ -752,9 +752,6 @@ func (q *Queue) jobSnapshotRead(id string, contexts ...context.Context) (*Job, *
 
 func (q *Queue) jobSnapshotReceipt(id string, contexts ...context.Context) (*Job, time.Time, bool, error) {
 	ctx := requestContext(contexts)
-	if requestScope(ctx) != nil {
-		return q.scopedJobSnapshot(ctx, id)
-	}
 	resolved, err := q.resolveReadJobID(ctx, id)
 	if err != nil {
 		return nil, time.Time{}, false, err

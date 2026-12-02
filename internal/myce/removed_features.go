@@ -1,6 +1,9 @@
 package myce
 
-import "net/http"
+import (
+	"net/http"
+	"strings"
+)
 
 // Features removed under MY-69 (docs/single-path.md item 5). For one release
 // a spec, route or command that still names one is refused with a typed error
@@ -18,11 +21,29 @@ func RemovedOutputDelivery() *HTTPError {
 	return &HTTPError{Status: http.StatusGone, Code: "output_delivery_removed", Message: outputDeliveryRemoved}
 }
 
+// RemovedScopedCredential refuses a project token from `myce credential issue`.
+func RemovedScopedCredential() *HTTPError {
+	return &HTTPError{Status: http.StatusUnauthorized, Code: "scoped_credential_removed", Message: "scoped project credentials were removed; use the fleet credential (myce status --json works with it)"}
+}
+
+// removedScopedCredential recognises the retired project token's shape
+// (myce_project_ and 43 base64url characters) so it gets a typed refusal.
+func removedScopedCredential(token string) bool {
+	encoded, ok := strings.CutPrefix(token, "myce_project_")
+	return ok && len(encoded) == 43 && strings.Trim(encoded, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_") == ""
+}
+
 func (a API) registerRemovedFeatures(mux *requestMux) {
 	gone := func(refusal func() *HTTPError) http.HandlerFunc {
-		return func(w http.ResponseWriter, _ *http.Request) { respond(w, nil, refusal()) }
+		return func(w http.ResponseWriter, _ *http.Request) {
+			e := refusal()
+			e.Status = http.StatusGone
+			respond(w, nil, e)
+		}
 	}
 	mux.HandleFunc("/api/production-leases", gone(RemovedProductionLease))
 	mux.HandleFunc("/api/production-leases/{path...}", gone(RemovedProductionLease))
 	mux.HandleFunc("POST /api/files/result", gone(RemovedOutputDelivery))
+	mux.HandleFunc("/api/credentials", gone(RemovedScopedCredential))
+	mux.HandleFunc("/api/credentials/{id}", gone(RemovedScopedCredential))
 }
