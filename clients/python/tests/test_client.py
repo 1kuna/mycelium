@@ -15,7 +15,8 @@ import unittest
 from unittest.mock import patch
 from urllib.error import HTTPError
 
-from mycelium import APIError, Checkpoint, Client, EntryFailedError, EntryInterrupted, EntryPreparationError, StopSignal
+from mycelium import (APIError, Checkpoint, Client, EntryFailedError, EntryInterrupted, EntryPreparationError,
+                      ScopedCredentialRemovedError, StopSignal)
 
 ROOT = Path(__file__).resolve().parents[3]
 
@@ -312,6 +313,19 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(len(chunks), 257)
         self.assertEqual(chunks[-1]["text"], "final")
         self.assertEqual(call.call_args_list[-1].args[1], "/api/jobs/test/logs?after=256")
+
+    def test_configured_project_token_is_refused(self):
+        project = "myce_project_" + "A" * 43
+        with patch.dict(os.environ, {"MYCE_PROJECT_TOKEN_FILE": "/fixture/project-token", "MYCE_TOKEN": "fleet"}):
+            for build in (lambda: Client(), lambda: Client(token="fleet"), lambda: Client.from_installed()):
+                with self.assertRaises(ScopedCredentialRemovedError) as caught:
+                    build()
+                self.assertEqual(caught.exception.code, "scoped_credential_removed")
+                self.assertIn("MYCE_PROJECT_TOKEN_FILE", str(caught.exception))
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("MYCE_PROJECT_TOKEN_FILE", None)
+            with self.assertRaises(ScopedCredentialRemovedError):
+                Client(token=project)
 
     def test_optional_imports_are_lazy(self):
         client = Client(token="test-only")

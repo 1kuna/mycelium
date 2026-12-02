@@ -431,37 +431,3 @@ func independentCacheSource(source string, victims ...string) bool {
 	}
 	return true
 }
-
-// retiredModelCacheCandidates offers every entry of the removed catalog model
-// cache (MY-69) for reclamation under disk pressure. Its copies came from the
-// model root, and nothing reads them now.
-func retiredModelCacheCandidates(root string) func(context.Context) (diskBudgetCandidateSet, error) {
-	return func(context.Context) (diskBudgetCandidateSet, error) {
-		entries, err := os.ReadDir(root)
-		if err != nil {
-			return diskBudgetCandidateSet{}, err
-		}
-		var out []diskBudgetCandidate
-		for _, entry := range entries {
-			info, err := entry.Info()
-			if err != nil {
-				continue
-			}
-			path := filepath.Join(root, entry.Name())
-			out = append(out, diskBudgetCandidate{path: path, used: info.ModTime(), class: transferDiskCache, tree: true, evict: func(ctx context.Context, _ diskCacheEviction) (bool, error) {
-				current, err := os.Lstat(path)
-				if err != nil || !os.SameFile(info, current) {
-					return false, err
-				}
-				if err := ctx.Err(); err != nil {
-					return false, err
-				}
-				if err := RemoveOwnedTree(path); err != nil {
-					return true, err // Removal may have freed part of the tree.
-				}
-				return true, nil
-			}})
-		}
-		return diskBudgetCandidateSet{entries: out}, nil
-	}
-}

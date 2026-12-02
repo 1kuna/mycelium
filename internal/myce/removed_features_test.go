@@ -3,6 +3,7 @@ package myce
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -89,5 +90,29 @@ func TestPreviousReleaseCheckinModelReportsDecode(t *testing.T) {
 	}
 	if m := q.s.Machines["w"]; m == nil || m.RetiredModelURL != nil {
 		t.Fatal("retired model report was retained", m)
+	}
+}
+
+// A client configured with a retired project token is refused rather than
+// silently falling back to fleet authority.
+func TestClientRefusesConfiguredProjectToken(t *testing.T) {
+	project := "myce_project_" + strings.Repeat("A", 43)
+	for name, setup := range map[string]func(){
+		"file":  func() { t.Setenv("MYCE_PROJECT_TOKEN_FILE", "/fixture/project-token") },
+		"token": func() {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			setup()
+			token := "fleet-token"
+			if name == "token" {
+				token = project
+			}
+			authority := ClientAuthority{}
+			_, err := authority.Client("http://127.0.0.1:1", token)
+			var refusal *HTTPError
+			if !errors.As(err, &refusal) || refusal.Code != "scoped_credential_removed" || !strings.Contains(refusal.Message, "MYCE_PROJECT_TOKEN_FILE") {
+				t.Fatalf("configured project token = %v, want scoped_credential_removed", err)
+			}
+		})
 	}
 }

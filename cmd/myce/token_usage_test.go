@@ -114,3 +114,13 @@ func captureCLIOutput(t *testing.T, command func() error) (string, string, error
 	}
 	return output[0], output[1], err
 }
+
+// install --model-config keeps its typed refusal; the flag package would
+// otherwise flatten it into a plain invalid-value error.
+func TestInstallModelConfigIsRefusedByName(t *testing.T) {
+	_, _, err := captureUsageOutput(t, []string{"install", "worker", "--model-config", "models.yaml"})
+	var removed *myce.HTTPError
+	if !errors.As(err, &removed) || removed.Code != "model_endpoint_removed" {
+		t.Fatalf("install --model-config = %v, want model_endpoint_removed", err)
+	}
+}

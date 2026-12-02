@@ -102,8 +102,10 @@ type fileStoreConfiguration struct {
 
 // Stored inputs and their results use the queue file store independently of
 // checkpoint mode. FileTransport continues to select file-store checkpoints.
+// A job accepted before NAS output delivery was removed (MY-69) still returns
+// its outputs through the queue store, as async_nas jobs always did.
 func (j Job) storedFileResults() bool {
-	if j.Spec.ephemeral() || j.FileTransport || len(jobInputFiles(&j))+len(j.Spec.ModelSnapshots) > 0 {
+	if j.Spec.ephemeral() || j.FileTransport || j.Spec.OutputDelivery != "" || len(jobInputFiles(&j))+len(j.Spec.ModelSnapshots) > 0 {
 		return true
 	}
 	for _, input := range j.Spec.SharedInputs {

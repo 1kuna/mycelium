@@ -40,6 +40,11 @@ func devSessionQueue() (queue, token string, ok bool) {
 }
 
 func (authority *ClientAuthority) resolve(address, token string) (Client, error) {
+	// A configured project token is refused rather than silently replaced by
+	// fleet authority, so its owner knows to switch (MY-69).
+	if os.Getenv("MYCE_PROJECT_TOKEN_FILE") != "" || removedScopedCredential(token) {
+		return Client{}, RemovedScopedCredentialConfigured()
+	}
 	config, joining := authority.Config, authority.Joining
 	explicitAddress := address != ""
 	if strings.Contains(address, ",") {

@@ -33,6 +33,12 @@ func RemovedScopedCredential() *HTTPError {
 	return &HTTPError{Status: http.StatusUnauthorized, Code: "scoped_credential_removed", Message: "scoped project credentials were removed; use the fleet credential (myce status --json works with it)"}
 }
 
+// RemovedScopedCredentialConfigured refuses a client configured with a
+// project token instead of falling back to fleet authority.
+func RemovedScopedCredentialConfigured() *HTTPError {
+	return &HTTPError{Status: http.StatusUnauthorized, Code: "scoped_credential_removed", Message: "scoped project credentials were removed; unset MYCE_PROJECT_TOKEN_FILE (or the project token) and use the fleet credential: MYCE_TOKEN or the installed authority"}
+}
+
 // removedScopedCredential recognises the retired project token's shape
 // (myce_project_ and 43 base64url characters) so it gets a typed refusal.
 func removedScopedCredential(token string) bool {
