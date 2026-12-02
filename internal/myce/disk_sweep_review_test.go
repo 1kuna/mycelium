@@ -220,6 +220,86 @@ func TestReviewSweepStorePressureAndStaging(t *testing.T) {
 	}
 }
 
+func TestSweepReclaimsRetiredEnvironments(t *testing.T) {
+	for _, retired := range []bool{false, true} {
+		name := "ready-prefix"
+		if retired {
+			name = "retired-prefix"
+		}
+		t.Run(name, func(t *testing.T) {
+			clock := &fakeClock{now: time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)}
+			cache := &EnvironmentCache{Root: t.TempDir(), Clock: clock, references: func(context.Context, string) (bool, error) {
+				return false, nil
+			}}
+			if err := cache.initStorage(); err != nil {
+				t.Fatal(err)
+			}
+			key := strings.Repeat("a", 64)
+			path := filepath.Join(cache.Root, key)
+			ready := filepath.Join(path, "ready.json")
+			if err := os.Mkdir(path, 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(ready, []byte(`{"state":"ready","key":"`+key+`"}`), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(path, "payload"), bytes.Repeat([]byte{1}, 8192), 0600); err != nil {
+				t.Fatal(err)
+			}
+			now := clock.Now()
+			if err := os.Chtimes(ready, now, now); err != nil {
+				t.Fatal(err)
+			}
+			if retired {
+				var err error
+				path, err = cache.retire(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			const total, target = uint64(1 << 40), uint64(40 << 30)
+			probe := func(string) (DiskReading, error) {
+				used, err := cache.DiskUsage()
+				return DiskReading{Volume: "fixture", TotalBytes: total, FreeBytes: target - uint64(used), BlockBytes: 4096}, err
+			}
+			budget := newWorkerDiskBudget(clock, probe)
+			budget.add(diskBudgetRoot{name: "environments", path: cache.Root, candidates: cache.budgetCandidates})
+			sweep := func() {
+				t.Helper()
+				if err := budget.free(t.Context(), "fixture", cache.Root, evictionRequest{target: target, whole: true}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			sweep()
+			reviewExists(t, path, true)
+			clock.Advance(environmentRecentWindow)
+			if retired {
+				lease, err := cache.lock(t.Context(), key+".use", syscall.LOCK_SH)
+				if err != nil {
+					t.Fatal(err)
+				}
+				sweep()
+				unlockEnvironment(lease)
+				reviewExists(t, path, true)
+				clock.Advance(diskSweepInterval)
+			}
+			before, err := probe(cache.Root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sweep()
+			after, err := probe(cache.Root)
+			if err != nil || after.FreeBytes <= before.FreeBytes {
+				t.Fatalf("pressure sweep did not reclaim environment blocks: free before=%d after=%d err=%v", before.FreeBytes, after.FreeBytes, err)
+			}
+			reviewExists(t, path, false)
+			if entries, err := os.ReadDir(filepath.Join(cache.Root, ".Trash")); err != nil || len(entries) != 0 {
+				t.Fatalf("retired environment remains after reclaim: %d entries, err=%v", len(entries), err)
+			}
+		})
+	}
+}
+
 func TestReviewSweepDevZeroRetentionLocalFiles(t *testing.T) {
 	root := t.TempDir()
 	state := filepath.Join(root, "workers", "fake-1")

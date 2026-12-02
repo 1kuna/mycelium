@@ -26,6 +26,8 @@ SUPPLEMENTAL_CONSUMERS = {
     'internal/myce/model_store.go': ('files_test.go',),
     'internal/myce/file_inventory.go': ('files_test.go',),
     'internal/myce/upload_paths.go': ('files_test.go',),
+    'internal/myce/environments.go': ('disk_sweep_review_test.go',),
+    'internal/myce/worker_disk_candidates.go': ('disk_sweep_review_test.go',),
     'internal/jobfiles/clone_darwin.go': ('blob_store_test.go',),
     'internal/jobfiles/clone_linux.go': ('blob_store_test.go',),
     'internal/jobfiles/clone_other.go': ('blob_store_test.go',),
