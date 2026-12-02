@@ -433,6 +433,7 @@ CANARIES = {
                       'TestPersistenceAndAssignmentRedelivery',
                       'TestEntryCoverageResourceFailuresKeepTypeEligible',
                       'TestInventoryObservationRestartAdmission',
+                      'TestHostMemoryAllowanceCountsResidentAttempt',
                       'TestScarceHostYieldAdvisoryDoesNotMaskMemoryRelease'),
     'cmd/myce': ('TestStatusFullIDsAndOneBasedAttempts',
                  'TestStatusJobShowsOneReasonLine',
