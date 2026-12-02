@@ -17,7 +17,7 @@ const (
 	cardUnknown         = "unknown"
 )
 
-// targetOccupied: an attempt or a loaded model holds this card or CPU pool.
+// targetOccupied: an attempt holds this card or CPU pool.
 func (q *Queue) targetActivity(t *Machine) (occupied bool, activity string) {
 	activity = slotIdle
 	for _, j := range q.liveJobs() {

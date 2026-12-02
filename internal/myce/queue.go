@@ -1408,10 +1408,10 @@ func (q *Queue) maintain() {
 }
 
 // An exact launch or Started gate needs every time and custody fence fresh.
-// The fleet-wide planning pass (model admission, release planning for the
-// waiting set, display reasons) is what grows with the waiting set (#2179),
-// and it changes a gate's outcome only by preempting the gate's own attempt
-// for strictly higher-tier demand, or by admitting a model call. Without such
+// The fleet-wide planning pass (release planning for the waiting set, display
+// reasons) is what grows with the waiting set (#2179), and it changes a gate's
+// outcome only by preempting the gate's own attempt for strictly higher-tier
+// demand. Without such
 // demand the gate runs fences only; its other planning lands at the next
 // check-in, tick or submission.
 func (q *Queue) maintainGate(plan bool) {

@@ -221,11 +221,16 @@ resize.
 
 ## Everything else
 
-- Classes, preemption and production leases:
+- Classes and preemption:
   [waiting](references/waiting.md#classes-and-preemption).
-- Scoped credentials for a project service:
-  [control](references/control.md#scoped-queue-credentials).
-- Card sharing, extension checks and model serving:
+- Removed (MY-69): production leases, the `/v1` model endpoint and model
+  catalog (`needs.model`), `output_delivery: async_nas` and scoped project
+  credentials. A call or spec that names one is refused with
+  `production_lease_removed`, `model_endpoint_removed`,
+  `output_delivery_removed` or `scoped_credential_removed`. Submit later stages
+  with `after:`, run model servers as sidecars, fetch outputs with
+  `myce result`, and use the fleet credential.
+- Card sharing and extension checks:
   [execution](references/execution.md).
 - Machines: `myce invite` prints one line to enroll a new machine; paste it on that machine.
   `myce leave` stops accepting new work and prompts if a running job cannot save.

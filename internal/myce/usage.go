@@ -75,12 +75,11 @@ type usageSample struct {
 // Attribute simultaneous work equally: one device never contributes more than
 // one GPU-second per second. Pins reserve memory, but are idle unless serving.
 func (q *Queue) deviceUsage(m *Machine) []usageSample {
-	return q.targetUsage(m, false)
+	return q.targetUsage(m)
 }
 
-// Physical recording includes model reservations/calls on a containing group.
-// Planner fairness continues to consume its original target views.
-func (q *Queue) targetUsage(m *Machine, physical bool) []usageSample {
+// Planner fairness and physical recording read the same target view.
+func (q *Queue) targetUsage(m *Machine) []usageSample {
 	rows := []usageSample{}
 	active, allocated := 0, 0
 	for _, j := range q.liveJobs() {
@@ -145,7 +144,7 @@ func (q *Queue) accountUsage(now time.Time) {
 		if !end.After(from) {
 			continue
 		}
-		rows := q.targetUsage(m, true)
+		rows := q.targetUsage(m)
 		for start := from; start.Before(end); {
 			stop := minTime(end, start.Truncate(time.Minute).Add(time.Minute))
 			seconds := stop.Sub(start).Seconds()

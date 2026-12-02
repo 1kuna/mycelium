@@ -143,9 +143,6 @@ func validateEphemeralExecution(s Spec) error {
 	if s.Needs.Network {
 		return errors.New("ephemeral commands currently require offline execution")
 	}
-	if s.Needs.Model != "" {
-		return errors.New("ephemeral worker data does not cover model servers: shared server memory and request spools are outside attempt cleanup")
-	}
 	if s.Run.Workdir != "" && s.Run.Workdir != "{work}" || s.Execution != nil && s.Execution.Main.Workdir != "" && s.Execution.Main.Workdir != "{work}" {
 		return errors.New("ephemeral worker data requires the managed {work} directory, including extension main and sidecars")
 	}

@@ -101,7 +101,6 @@ advanced:
 | `worker_data` | Normal | `ephemeral`: remove the attempt's data after acceptance (Linux) |
 | `portable` | `false` | The payload runs on every target its lock covers |
 | `disk` | Learned | Byte hints; `min_scratch_bytes` is a hard minimum |
-| `output_delivery` | Normal | `async_nas` ([files](files.md#complete-from-queue-storage-deliver-to-nas-later)) |
 | `keep_on_failure` | None | Files a failed attempt publishes |
 | `logs` | `keep` | `none` discards stdout and stderr |
 
@@ -233,19 +232,13 @@ the job (`host_cooldown`, recorded in `host_avoidance`); another eligible host
 can take it meanwhile, and after repeated stops placement prefers a ready
 alternative. A quarantined device still needs its own clearance.
 
-## Production leases
+## Production stages and drains
 
-Queued production jobs, including stages waiting on `after:`, are already
-protected from drains and upgrades. Open a lease only for production stages you
-can't submit ahead:
-
-```sh
-myce fleet lease open --project P --key RUN --for 4h --platform cuda --memory-gb 24
-myce fleet lease close --project P --key RUN
-```
-
-Reopen the same key to renew. A lease reserves no capacity and grants no
-priority.
+Queued production jobs, including stages waiting on `after:`, are protected
+from drains and upgrades: a planned drain keeps at least one host able to start
+each one. Submit later stages up front with `after:`. Production leases were
+removed (MY-69); `myce fleet lease` and the lease routes return
+`production_lease_removed`.
 
 ## Logs, ledger and waiting
 

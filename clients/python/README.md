@@ -1,10 +1,10 @@
 # Mycelium Python client
 
-Python 3.10+, no runtime dependencies (extras: `yaml`, `openai`).
+Python 3.10+, no runtime dependencies (extra: `yaml`).
 
 ```sh
-python -m pip install './clients/python[yaml,openai]'
-python -m pip install 'mycelium-client[yaml,openai] @ git+https://github.com/OWNER/mycelium.git@REF#subdirectory=clients/python'
+python -m pip install './clients/python[yaml]'
+python -m pip install 'mycelium-client[yaml] @ git+https://github.com/OWNER/mycelium.git@REF#subdirectory=clients/python'
 ```
 
 ## Run an adapter entry
@@ -69,9 +69,7 @@ never replayed.
 
 For several members of a shared queue, pass comma-separated origins as
 `MYCE_QUEUE` or the first argument
-([failover](../../docs/development.md#external-client-failover)). A project
-service can use a scoped credential through `MYCE_PROJECT_TOKEN_FILE`
-([scoped credentials](../../skills/mycelium/references/control.md#scoped-queue-credentials)).
+([failover](../../docs/development.md#external-client-failover)).
 
 ## Installed queue authority
 
@@ -79,16 +77,6 @@ service can use a scoped credential through `MYCE_PROJECT_TOKEN_FILE`
 pin without exporting them. It needs OpenSSL: macOS's `/usr/bin/python3` uses
 LibreSSL and raises `UnsupportedTLSRuntimeError`. Use Homebrew or python.org
 Python (`python3 -c 'import ssl; print(ssl.OPENSSL_VERSION)'`).
-
-## Standard OpenAI SDK
-
-```python
-with client.openai(project="atlas", priority="production") as sdk:
-    response = sdk.chat.completions.create(
-        model="my-model", messages=[{"role": "user", "content": "Hello"}])
-```
-
-It sets the `X-Myce-*` headers, a 600-second timeout and no automatic retries.
 
 ## Resumable commands
 
@@ -121,4 +109,4 @@ PYTHONPATH=clients/python/src python3 -m unittest discover -s clients/python/tes
 ```
 
 Tests build the Go CLI and run against a temporary `myce dev`. Without the
-extras, only `test_yaml` and `test_openai_sdk` skip.
+`yaml` extra, only `test_yaml` skips.

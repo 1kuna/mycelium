@@ -315,11 +315,9 @@ class ClientTests(unittest.TestCase):
 
     def test_optional_imports_are_lazy(self):
         client = Client(token="test-only")
-        with patch.dict(sys.modules, {"yaml": None, "openai": None}):
+        with patch.dict(sys.modules, {"yaml": None}):
             with self.assertRaisesRegex(ImportError, "yaml"):
                 client.submit_yaml("name: test")
-            with self.assertRaisesRegex(ImportError, "openai"):
-                client.openai(project="test")
 
 
 class LocalFirstCheckpointTests(unittest.TestCase):
@@ -933,23 +931,8 @@ entries:
         with self.assertRaises(ValueError):
             self.client.submit_yaml("- not-a-job")
 
-    def test_openai_sdk(self):
-        try:
-            import openai
-        except ImportError:
-            self.skipTest("install openai extra")
-        with self.client.openai(project="python-test", priority="production") as sdk:
-            embedding = sdk.embeddings.create(model="dev-model", input="hello")
-            self.assertTrue(embedding.data[0].embedding)
-            chat = sdk.chat.completions.create(model="dev-model", messages=[{"role": "user", "content": "hello"}])
-            self.assertTrue(chat.choices[0].message.content)
-            chunks = list(sdk.chat.completions.create(model="dev-model", messages=[{"role": "user", "content": "hello"}], stream=True))
-            self.assertTrue(chunks)
-        with self.assertRaises(ValueError):
-            self.client.openai(project="test", priority="deadline")
-
     def test_00_resumable_command_preempted_and_reloaded(self):
-        # Before SDK tests load a resident model: this job occupies all fake memory.
+        # This job occupies all fake memory.
         # Real runner, cooperative SIGTERM, attempt-specific checkpoint copy.
         script = self.root / "resumable.py"
         script.write_text('''import time, os

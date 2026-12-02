@@ -325,20 +325,13 @@ func proveDevJoiningWorkerReconnect(t *testing.T, ctx context.Context, root stri
 		t.Fatal(err)
 	}
 
-	// The ordinary worker must report the same catalog identity as dev's
-	// built-in fake model to be admitted by the real queue.
-	catalog := filepath.Join(root, "dev-models.yaml")
-	models := []byte("models:\n- name: dev-model\n  engine: fake\n  path: fake\n  memory_gb: 1\n  platforms: [fake]\n")
-	if err := os.WriteFile(catalog, models, 0600); err != nil {
-		t.Fatal(err)
-	}
 	const name = "joined-dev-worker"
 	var firstSession string
 	for _, extra := range [][]string{{"--queue", address}, nil} {
 		func() {
 			args := []string{"-test.run=^TestDevJoiningWorkerFixture$", "--", "join", "--name", name, "--joining-file", path,
 				"--state-dir", filepath.Join(root, "w"), "--gpu", "fake",
-				"--fake-memory-gb", "8", "--heartbeat", "50ms", "--model-config", catalog,
+				"--fake-memory-gb", "8", "--heartbeat", "50ms",
 				"--environment-cache-bytes", "1073741824"}
 			cmd := exec.CommandContext(ctx, os.Args[0], append(args, extra...)...)
 			cmd.Dir, cmd.Env = root, append(env, "MYCE_TEST_DEV_JOINING_WORKER=1", "MYCE_TEST_ROOT="+os.Getenv("MYCE_TEST_ROOT"))

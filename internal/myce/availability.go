@@ -280,7 +280,6 @@ func availabilityBlocked(m *Machine) bool {
 }
 
 // Limits are admission-only and shared by all resource workers on this host.
-// Ready idle model servers aren't jobs; in-flight model calls are.
 func (q *Queue) machineJobLimit(m *Machine) int {
 	limit := 0
 	host := hostID(m)

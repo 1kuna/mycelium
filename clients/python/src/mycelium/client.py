@@ -257,41 +257,6 @@ def _normalize(spec: Mapping[str, Any]) -> dict[str, Any]:
     return result
 
 
-def _openai_http_client(opener: Any) -> Any:
-    """Keep installed TLS pins and redirect policy on the SDK's HTTP path."""
-    import httpx
-
-    class Stream(httpx.SyncByteStream):
-        def __init__(self, response: Any):
-            self.response = response
-
-        def __iter__(self) -> Iterator[bytes]:
-            read = getattr(self.response, "read1", self.response.read)
-            while chunk := read(65536):
-                yield chunk
-
-        def close(self) -> None:
-            self.response.close()
-
-    class Transport(httpx.BaseTransport):
-        def handle_request(self, request: Any) -> Any:
-            outgoing = Request(str(request.url), data=request.read(),
-                               method=request.method, headers=dict(request.headers))
-            timeout = request.extensions.get("timeout", {}).get("read", 600)
-            try:
-                response = opener(outgoing, timeout=timeout)
-            except HTTPError as error:
-                response = error  # Preserve HTTP status and error/redirect bodies.
-            except (TimeoutError, socket.timeout) as error:
-                raise httpx.ReadTimeout("installed queue request timed out", request=request) from error
-            except (URLError, OSError) as error:
-                raise httpx.ConnectError("installed queue transport failed", request=request) from error
-            return httpx.Response(response.status, headers=list(response.headers.items()),
-                                  stream=Stream(response), request=request)
-
-    return httpx.Client(transport=Transport(), follow_redirects=False)
-
-
 class Client:
     """Connect using explicit settings or MYCE_QUEUE and MYCE_TOKEN."""
 
@@ -1352,34 +1317,3 @@ class Client:
                 continue
             pace.observe(self._clock.monotonic() - started, bool(chunks))
             self._pause(pace)
-
-    def openai(self, *, project: str, priority: str = "experiment",
-               deadline: str | None = None, **kwargs: Any) -> Any:
-        """Return the standard OpenAI SDK with queue routing headers.
-
-        Close the returned SDK client when done. Override its timeout via kwargs
-        for long model loads; the default here is ten minutes.
-        """
-        if not project or priority not in {"production", "deadline", "experiment"}:
-            raise ValueError("project and a valid priority are required")
-        if priority == "deadline" and not deadline:
-            raise ValueError("deadline priority requires a RFC3339 deadline")
-        try:
-            from openai import OpenAI
-        except ImportError:
-            raise ImportError("OpenAI helper requires mycelium-client[openai]") from None
-        headers = dict(kwargs.pop("default_headers", {}) or {})
-        headers.update({"X-Myce-Project": project, "X-Myce-Priority": priority})
-        if deadline:
-            headers["X-Myce-Deadline"] = deadline
-        kwargs.setdefault("timeout", 600)
-        kwargs.setdefault("max_retries", 0)  # do not silently replay model calls
-        if "http_client" not in kwargs:
-            if len(self._origins) > 1:
-                def open_endpoint(request, *, timeout):
-                    return self._open_endpoints(request, timeout=timeout, replay_safe=request.method in {"GET", "HEAD"})
-                kwargs["http_client"] = _openai_http_client(open_endpoint)
-            elif self._urlopen is not urlopen:
-                kwargs["http_client"] = _openai_http_client(self._urlopen)
-        return OpenAI(base_url=self.url + "/v1", api_key=self.token,
-                      default_headers=headers, **kwargs)

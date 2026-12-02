@@ -485,7 +485,7 @@ func setAttemptOOMScore(fs memoryFS, pid, score int) error {
 
 const oomPriorityUnavailable = "oom_priority_unavailable"
 
-// The systemd slice contains both the worker (including model engines) and
+// The systemd slice contains both the worker and
 // detached custodians in its jobs sub-slice. A service-only cap misses the latter.
 // Apply the existing queue allowance before consuming assignments, including
 // changes returned during rolling upgrades. systemd owns the slice controls;

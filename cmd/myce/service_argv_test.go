@@ -32,11 +32,11 @@ func TestInstalledServiceArgv(t *testing.T) {
 		"--environment-cache environment-cache --environment-cache-bytes 10000 "
 	cardWorker := strings.Fields(worker + "--file-cache-bytes 10000 --gpu-telemetry-helper /fixture/probe " +
 		"--daily-use=false --laptop=false --desktop=false --device-settings {} --log-retention 72h --host-id fixture " +
-		"--reserve-host-memory-gb 4 --heartbeat 1s --device 0 --model-config models.yaml")
+		"--reserve-host-memory-gb 4 --heartbeat 1s --device 0 --model-config models.yaml --environment-config environments.yaml")
 	multiDeviceWorker := strings.Fields(worker + "--model-listen :0 --model-advertise http://model.invalid --secret-root secrets " +
 		"--daily-use=false --laptop=false --desktop=false " + strings.Repeat("--native-read-root /fixture/input ", 14) +
 		"--log-retention 72h --host-memory-budget-measured --host-id fixture --reserve-host-memory-gb 4 " +
-		"--heartbeat 1s --require-memory-ceilings --model-config models.yaml")
+		"--heartbeat 1s --require-memory-ceilings --model-config models.yaml --environment-config environments.yaml")
 	binary := devTestBinary(t)
 	for _, tc := range []struct {
 		name, role string
@@ -88,9 +88,13 @@ func TestInstalledServiceArgv(t *testing.T) {
 				t.Fatal("service exposed credentials")
 			}
 			// The disposable config reaches validation before a listener or worker starts.
+			// Flags of features removed under MY-69 (--model-config, --model-listen,
+			// --model-advertise, --output-delivery-root) are accepted and ignored.
 			want := "heartbeat must be positive"
-			if len(tc.override) != 0 {
-				want = "open models.yaml: no such file or directory"
+			if tc.role == "queue" && len(tc.override) != 0 {
+				want = "open hosts.yaml: no such file or directory"
+			} else if len(tc.override) != 0 {
+				want = `environment_config: queue read "environments.yaml"`
 			}
 			if err == nil || !strings.Contains(string(output), want) {
 				t.Fatalf("installed service argv did not reach startup validation: %v\n%s", err, output)

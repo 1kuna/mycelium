@@ -34,10 +34,9 @@ accelerators as components (MY-06).
 
 1. **CPU and accelerator work share one queue.** Applications keep their own
    file watching, submission and publication.
-2. **The queue owns GPU work.** Apps submit commands or model calls rather than
-   keeping their own GPU processes between jobs. An idle model unloads after its
-   [idle interval](services.md#model-catalog-and-worker-setup) or when
-   higher-priority work needs the memory.
+2. **The queue owns GPU work.** Apps submit commands rather than keeping their
+   own GPU processes between jobs. A model server runs as a native sidecar of
+   the job that uses it ([services](services.md)).
 3. **Progress can move.** A job that saves progress continues on another
    compatible machine from its last accepted save. Results are attempt-specific,
    so stale executions are rejected, and output writes must be safe to repeat.
@@ -53,8 +52,7 @@ accelerators as components (MY-06).
 7. **One version of each feature** (MY-64). Duplicate ways of doing the same
    thing are removed; the web status page and npm environments stay.
 8. **One binary.** The queue survives restart with queued and running batch jobs
-   intact; workers wait and reconnect. In-flight model calls are not replayed;
-   callers retry them.
+   intact; workers wait and reconnect.
 
 All machines are on one local network. Workers use a configured queue address or
 authenticated joining; discovery finds addresses but grants no trust. Job data
@@ -128,7 +126,7 @@ ones; fairness is about admission, not interruption.
   may restart from scratch. Production waits for exact release, never for
   elapsed time. Planned stops spend no retries.
 - **Data stays where the project allows.** A project machine allow-list applies
-  at every priority and to model calls.
+  at every priority.
 
 The [scheduling guide](scheduling.md) covers the priority policy and API.
 
@@ -346,8 +344,8 @@ and [status](status.md).
 ## Files, checkpoints and inputs
 
 - **With or without a NAS.** The queue stores SHA-256-identified files and serves
-  resumable transfers. Explicit NAS roots stay supported for models, shared files
-  and checkpoint mirrors. One store is not a backup.
+  resumable transfers. Explicit NAS roots stay supported for model snapshots,
+  shared files and checkpoint mirrors. One store is not a backup.
 - **Inputs are processed from local disk** (MY-36). Every input is copied to the
   executing machine first, whatever its size; shared read-only inputs are cached
   and verified per machine.
@@ -387,12 +385,10 @@ and a production start window begins at readiness.
 
 ## Models and services
 
-Catalog models load on demand on a worker, verified by size and SHA-256 from a
-local cache, and unload after their idle interval. Jobs can call them through
-the queue's OpenAI-compatible endpoint; long-lived servers and shared server
-entries are supported. Streaming calls interrupted by preemption return a typed
-error and are never replayed. See [services](services.md) and
-[models](services.md).
+A job declares the model weights it needs as `model_snapshots` and runs its
+model server as a native sidecar, which lives and dies with the attempt. The
+queue-hosted model catalog and `/v1` endpoint were removed (MY-69). See
+[services](services.md).
 
 ## Host maintenance
 
@@ -418,8 +414,8 @@ reports show no known work or cleanup left. See the
   `myce release approve`. Workers fetch and verify it themselves; no SSH, no
   driver, OS or package changes. A failed health check stops it advancing. An
   explicit critical update may stop work to apply at once (MY-39).
-- **Open production work.** A project can hold an expiring lease that keeps at
-  least one host able to start its production work during planned drains.
+- **Open production work.** Planned drains keep at least one host able to start
+  each queued production stage, including stages waiting on `after:`.
 
 Procedure: [rolling fleet upgrades](operations.md#rolling-fleet-upgrades) and
 [fleet upgrades reference](reference/fleet-upgrades.md).
@@ -444,7 +440,7 @@ memory enforcement and reboots need separately authorized native acceptance. See
 
 ## Scope and later work
 
-Implemented: plain batch commands, queue-managed model calls and servers,
+Implemented: plain batch commands,
 software environments, fair sharing, memory ceilings, native sidecars,
 authenticated joining, personal-machine lending, qualified extensions, measured
 placement and verified file transport.

@@ -168,7 +168,7 @@ func compareQueueExecStart(c ServiceConfig, start string) error {
 		"upload-spool-bytes": strconv.FormatInt(DefaultUploadSpoolBytes, 10), "upload-spool-dir": "",
 		"restart-grace": RestartGrace.String(), "production-infrastructure-retries": strconv.Itoa(DefaultProductionInfrastructureRetries),
 		"production-loss-timeout": "0s", "deadline-loss-timeout": "0s", "experiment-loss-timeout": "0s",
-		"model-config": "", "environment-config": "", "project-config": "", "host-config": "",
+		"environment-config": "", "project-config": "", "host-config": "",
 		"discovery-listen": "", "discovery": "true",
 	}
 	parse := func(argv []string) (map[string]string, error) {

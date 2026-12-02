@@ -92,7 +92,7 @@ Install takes only what it can't measure:
 | `--shared-authority`, `--shared-authority-password-file` (queue) | A shared-queue member's PostgreSQL authority and its password file. |
 | `--file-store`, `--checkpoints` (queue) | The file store and checkpoint root a shared-queue cutover chose, which every member must use. |
 | `--db` (queue) | The database a shared-queue rollback restored into. |
-| `--model-config`, `--environment-config` | Where you keep the catalogs the queue and workers share. |
+| `--environment-config` | Where you keep the environment catalog the queue and workers share. |
 | `--instance NAME`, `--device SEL` (worker) | One Linux worker per card, and which card it owns. |
 | `--reserve-host-memory-gb GB` (worker) | Host memory the owner keeps for itself. |
 | `--memory-gb GB` (worker) | Memory of a card that can't report it. |
@@ -380,8 +380,7 @@ to both commands, using the publisher-signed manifest for the currently
 installed release. The install takes the local update lock, repeats the checks
 and handles stopping and starting the existing service. Check the replacement's fresh
 session, service health and signed release hash before resuming only your own
-drain. For a catalog transition, pass the matching `--model-config` on both
-commands and confirm the replacement reports the active catalog before resuming.
+drain.
 
 ## Queue backup, restore and relocation
 

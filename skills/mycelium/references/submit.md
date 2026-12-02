@@ -126,9 +126,9 @@ Gated or private repositories need the hub token as the worker's local secret
 found at install); never put a token in a job. Refusals: `model_snapshot_revision`, `model_snapshot_access`,
 `model_snapshot_mismatch`.
 
-Catalog models load on demand through `/v1` and unload after their idle
-timeout (default 10 minutes). From Python:
-`Client.from_installed().openai(project=PROJECT, priority="experiment")`.
+The queue-hosted model catalog and `/v1` endpoint were removed: run the
+model server as a sidecar of your job (`needs.model` is refused with
+`model_endpoint_removed`).
 
 ## Inputs
 
