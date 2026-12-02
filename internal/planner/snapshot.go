@@ -94,8 +94,11 @@ const (
 type Job struct {
 	ID, Project string
 	Tier        Tier
-	// Fairness orders projects at equal tier. Each new start increases the
-	// project's use for the rest of this plan. Lower values start first.
+	// Rank is the project's policy weight. Within a tier a higher rank always
+	// starts first (MY-70); equal ranks share by Fairness.
+	Rank float64
+	// Fairness orders projects at equal tier and rank. Each new start increases
+	// the project's use for the rest of this plan. Lower values start first.
 	Fairness          float64
 	QueuedAt          time.Time
 	Continuation      bool

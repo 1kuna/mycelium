@@ -43,3 +43,20 @@ func TestMaintenanceResumeKeepsItsTurnWithinTier(t *testing.T) {
 		}
 	}
 }
+
+// MY-70: within a tier a higher rank (project weight) starts first whatever
+// its recent use or age; equal ranks still share by fairness.
+func TestRankOrdersProjectsWithinTier(t *testing.T) {
+	high, low, peer := testJob("high", 1), testJob("low", 1), testJob("peer", 1)
+	high.Project, low.Project, peer.Project = "high", "low", "peer"
+	high.Rank, low.Rank, peer.Rank = 4, 1, 1
+	high.Fairness, high.QueuedAt = 10, time.Unix(3, 0)
+	low.Fairness, low.QueuedAt = 0, time.Unix(1, 0)
+	peer.Fairness, peer.QueuedAt = 1, time.Unix(0, 0)
+	if got, want := DemandOrder([]Job{low, peer, high}), []string{"high", "low", "peer"}; !slices.Equal(got, want) {
+		t.Fatalf("order %v, want %v", got, want)
+	}
+	if !Precedes(high, low) || Precedes(low, high) || !Precedes(low, peer) {
+		t.Fatal("pairwise order disagrees with rank, then fairness")
+	}
+}

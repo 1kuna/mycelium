@@ -59,8 +59,9 @@ a hold.
 Free capacity is used first. A higher tier can stop lower-tier work, which is
 requeued without a loss charge; resumable work saves first and loses little,
 other work starts over, so make long experiments resumable. Deadline stops
-only resumable work. Within a tier, jobs order by readiness, deadline and age,
-and projects share by recent use. Order your own work with `after:` and the
+only resumable work. Within a tier, a higher-weight project's jobs start first
+and lower-weight jobs use only room they can't; projects of equal weight share
+by recent use, then jobs order by readiness, deadline and age. Order your own work with `after:` and the
 right class, not pauses or held-back submissions.
 
 Production must start within its start window (`start_window`, default 150 s,

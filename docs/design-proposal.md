@@ -103,8 +103,9 @@ When a worker asks for work, the queue considers only jobs that fit that
 machine's free memory, devices and policy, then picks:
 
 1. the highest owner tier (default order: production, deadline, everything else);
-2. within the tier, the project furthest below its weighted fair share of recent
-   use (24-hour half-life);
+2. within the tier, the project with the higher policy weight (MY-70), and among
+   equal weights the project furthest below its fair share of recent use
+   (24-hour half-life);
 3. within the project, work whose earlier stages are complete before new root
    work, and a loaded or cached model before a cold one;
 4. then the earliest deadline and the longest wait.

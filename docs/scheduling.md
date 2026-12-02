@@ -84,9 +84,11 @@ outputs with your reference and succeeded only when they matched.
 
 ## Sharing GPUs and fairness
 
-Projects in one tier share by weight: each worker serves the eligible project
-furthest below its weighted share of recent use. A project alone can use the
-whole compatible pool. On a unified-memory GPU, a work family runs one attempt
+Within one tier a project's weight is its rank: a higher-weight project's job
+always starts first, and a lower-weight job starts only in room no waiting
+higher-weight job can use (MY-70). Projects of equal weight share: each worker
+serves the eligible one furthest below its share of recent use. A project alone
+can use the whole compatible pool. On a unified-memory GPU, a work family runs one attempt
 at a time once measured overlap lowers its throughput; measured single-card
 work on discrete cards can share a card ([execution](../skills/mycelium/references/execution.md)).
 New production offers on unified CUDA reserve at least the observed peak of
