@@ -24,11 +24,18 @@ import "time"
 // room is already promised. A job paused in the same request never triggers
 // one.
 //
-// Starvation guard: an attempt that follows a rank-reclaim move is not moved
-// by rank reclaim again until it has run as long as the attempt it lost, and
-// at least rankReclaimMinRun. With a sustained higher-weight backlog a job
-// that can run on only one host is still interrupted at most twice an hour,
-// and never more often than it runs.
+// Starvation guard: a job rank reclaim moved is not moved by rank reclaim
+// again until one of its later attempts has run as long as the attempt it
+// lost, and at least rankReclaimMinRun. Both lengths are on the queue's clock
+// (start acknowledgement to the move), the guard is stored on the job when it
+// is moved, and an unstarted offer counts as not yet run, so revoked offers,
+// uncharged refusals, restarts and worker clock skew can't shorten it. With a
+// sustained higher-weight backlog a job that can run on only one host is
+// still interrupted at most twice an hour, and never more often than it runs.
+//
+// XPU attempts are never victims: their planned stops wait for the payload
+// with no kill deadline (an XPU kernel has no provable safe point), so a
+// reclaim there could hold the host's single in-flight reclaim forever.
 
 // rankReclaimDemand reports whether j could reclaim anything at all: it is a
 // waiting finite job whose project outweighs some other project and whose
@@ -55,7 +62,8 @@ func (q *Queue) rankReclaimVictim(v, d *Job, host string) bool {
 	if v.State != "running" || cancelled(v) || !batchReservesCapacity(v) || !finiteYieldJob(v) || !v.Spec.Resumable ||
 		q.executionHost(v.Machine) != host || jobClass(v.Spec) == "production" ||
 		q.comparePriority(v.Spec, d.Spec) != 0 || q.weight(d.Spec.Project) <= q.weight(v.Spec.Project) ||
-		q.preemptionProtected(v.PreemptionCount, v.StartedAt) || q.rankReclaimProtected(v) {
+		q.preemptionProtected(v.PreemptionCount, v.StartedAt) || q.rankReclaimProtected(v) ||
+		xpuAttempt(q.s.Machines[v.Machine], v) {
 		return false
 	}
 	stored := d
@@ -73,35 +81,25 @@ const rankReclaimMinRun = 30 * time.Minute
 
 // rankReclaimProtected applies the starvation guard to v's current attempt.
 func (q *Queue) rankReclaimProtected(v *Job) bool {
-	if v.StartedAt == nil {
+	if v.ReclaimProtectedSeconds <= 0 {
 		return false
 	}
-	tier := q.priorityMatch(v.Spec).Index
-	for i := len(v.AttemptHistory) - 1; i >= 0; i-- {
-		h := v.AttemptHistory[i]
-		if h.Attempt >= v.Attempt {
-			continue
-		}
-		if h.PriorityStop == nil || h.PriorityStop.Cause != priorityPreemptionCause || h.PriorityStop.Policy.Index != tier {
-			return false // The previous attempt didn't end in a rank-reclaim move.
-		}
-		ran := time.Duration(0)
-		if start := attemptRunStart(h); !start.IsZero() && h.EndedAt.After(start) {
-			ran = h.EndedAt.Sub(start)
-		}
-		return q.clock.Now().Before(v.StartedAt.Add(max(rankReclaimMinRun, ran)))
+	if v.StartedAt == nil {
+		return true // An unstarted offer hasn't run any of its guard yet.
 	}
-	return false
+	run := time.Duration(min(v.ReclaimProtectedSeconds, maxSaveTransfer.Seconds()) * float64(time.Second))
+	return q.clock.Now().Before(v.StartedAt.Add(run))
 }
 
-func attemptRunStart(h AttemptOutcome) time.Time {
-	if h.LaunchTimings != nil && h.LaunchTimings.CommandStartAt != nil {
-		return *h.LaunchTimings.CommandStartAt
+// rankReclaimGuard is the run a moved job owes before rank reclaim may move
+// it again: the queue-clock length of the attempt it loses, at least
+// rankReclaimMinRun.
+func (q *Queue) rankReclaimGuard(v *Job) time.Duration {
+	ran := time.Duration(0)
+	if v.StartedAt != nil {
+		ran = max(0, q.clock.Now().Sub(*v.StartedAt))
 	}
-	if h.Placement != nil {
-		return h.Placement.AssignedAt
-	}
-	return time.Time{}
+	return max(rankReclaimMinRun, ran)
 }
 
 // rankReclaimInFlight reports a stopping attempt on host that a same-tier
@@ -172,6 +170,9 @@ func (q *Queue) stopForRankReclaim(v, d *Job) {
 	if !q.rankReclaimVictim(v, d, q.executionHost(v.Machine)) {
 		return
 	}
-	q.moveAttempt(v, moveOrder{cause: priorityPreemptionCause, why: "making room for a higher-ranked project's job " + d.ID,
-		stop: q.preemption(d, v.ID), demand: &d.Spec, asker: d.Spec.Priority})
+	guard := q.rankReclaimGuard(v)
+	if q.moveAttempt(v, moveOrder{cause: priorityPreemptionCause, why: "making room for a higher-ranked project's job " + d.ID,
+		stop: q.preemption(d, v.ID), demand: &d.Spec, asker: d.Spec.Priority}) {
+		v.ReclaimProtectedSeconds = guard.Seconds()
+	}
 }

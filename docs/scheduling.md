@@ -91,7 +91,8 @@ one production start window (150 s), and at least the victim's measured save
 and setup time, lower-weight resumable work of the same tier on the host it
 needs saves and moves, spending no retry; the higher-weight job takes the room
 and the moved job runs again on any eligible host. Only same-tier resumable work
-moves, and only as much as the room needs. Lower-weight work that can't save
+moves (never XPU work, whose stops can't be bounded), and only as much as the
+room needs. Lower-weight work that can't save
 finishes first. A moved job isn't moved this way again until it has run as
 long as the attempt it lost, and at least 30 minutes (MY-68). On a unified-memory GPU, a work family runs one attempt
 at a time once measured overlap lowers its throughput; measured single-card
