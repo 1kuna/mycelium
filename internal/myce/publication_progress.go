@@ -3,13 +3,14 @@ package myce
 import (
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"sync"
 	"time"
 )
 
 // One exact-attempt owner shares this with its asynchronous publication lane.
-// Count only server-confirmed blob bytes, once per digest, including dedup hits.
+// Count verified blobs and acknowledged tus offsets once per digest.
 // Never put local paths, blob digests, URLs or transport error text in reports.
 type publicationProgress struct {
 	timing    uploadTiming // Measured queue service shared by this result's files.
@@ -17,6 +18,7 @@ type publicationProgress struct {
 	sequence  uint64
 	active    map[uint64]publicationOperation
 	published map[string]int64
+	uploads   map[string]publicationUpload
 	bytes     int64
 	failure   string
 	workerPublicationTimings
@@ -28,19 +30,39 @@ type publicationOperation struct {
 	since time.Time
 }
 
-// ResultPublication is observation, never execution-release authority. Byte
-// counts are unique server-confirmed blobs observed by this worker process.
+type publicationUpload struct {
+	size, offset, startOffset int64
+	started, advanced         time.Time
+}
+
+// ResultPublication is observation, never execution-release authority.
 type ResultPublication struct {
 	Execution
-	PublishedBytes int64   `json:"published_bytes"`
-	Blocking       string  `json:"blocking"`
-	WaitingSeconds float64 `json:"waiting_seconds"`
-	LastError      string  `json:"last_error,omitempty"`
+	PublishedBytes int64                 `json:"published_bytes"`
+	Upload         *ResultUploadProgress `json:"upload,omitempty"`
+	Blocking       string                `json:"blocking"`
+	WaitingSeconds float64               `json:"waiting_seconds"`
+	LastError      string                `json:"last_error,omitempty"`
+}
+
+type ResultUploadProgress struct {
+	AcceptedBytes  int64   `json:"accepted_bytes"` // Includes published blobs and partial offsets.
+	IdleSeconds    float64 `json:"idle_seconds"`
+	BlobETASeconds float64 `json:"blob_eta_seconds,omitempty"` // One active blob's remaining transfer, excluding verification.
 }
 
 func (r ResultPublication) String() string {
-	return fmt.Sprintf("result publication %s attempt=%d: published_bytes=%d blocking=%s waiting=%.3fs last_error=%s", ShortID(r.ID), r.Attempt, r.PublishedBytes, r.Blocking, r.WaitingSeconds, r.LastError)
+	line := fmt.Sprintf("result publication %s attempt=%d: published_bytes=%d", ShortID(r.ID), r.Attempt, r.PublishedBytes)
+	if u := r.Upload; u != nil {
+		line += fmt.Sprintf(" accepted_bytes=%d upload_idle=%.3fs", u.AcceptedBytes, u.IdleSeconds)
+		if u.BlobETASeconds > 0 {
+			line += fmt.Sprintf(" blob_eta=%.0fs", math.Ceil(u.BlobETASeconds))
+		}
+	}
+	return line + fmt.Sprintf(" blocking=%s waiting=%.3fs last_error=%s", r.Blocking, r.WaitingSeconds, r.LastError)
 }
+
+const uploadStalled = "upload_stalled"
 
 func safeResultPublications(reports []ResultPublication) []ResultPublication {
 	out := make([]ResultPublication, 0, len(reports))
@@ -48,12 +70,12 @@ func safeResultPublications(reports []ResultPublication) []ResultPublication {
 		switch r.Blocking {
 		case "retry", "filesystem/checkpoint_publication", "filesystem/output_spool", "filesystem/output_path", "filesystem/output_validation", "filesystem/output_manifest",
 			"filesystem/storage_observation", "filesystem/failure_diagnostics",
-			"POST /api/workers/log", "POST /api/workers/log-batch", "POST /api/workers/complete", "GET /api/jobs/:id", "POST /api/files/result", "POST /api/files/preflight", "POST /api/files/checkpoint",
+			"POST /api/workers/log", "POST /api/workers/log-batch", "POST /api/workers/complete", "GET /api/jobs/:id", "POST /api/files/result", "POST /api/files/preflight", "POST /api/files/checkpoint", "POST /api/files/checkpoint/status",
 			"HEAD /api/files/blobs/:id", "POST /api/files/uploads/", "HEAD /api/files/uploads/:id", "PATCH /api/files/uploads/:id":
 		default:
 			r.Blocking = "publication"
 		}
-		if finalizationErrors[r.LastError] == "" && r.LastError != "queue_stalled" {
+		if finalizationErrors[r.LastError] == "" && r.LastError != "queue_stalled" && r.LastError != uploadStalled {
 			r.LastError = ""
 		}
 		out = append(out, r)
@@ -112,6 +134,30 @@ func (p *publicationProgress) confirm(ref FileRef) {
 	}
 	p.bytes += ref.SizeBytes - p.published[ref.SHA256]
 	p.published[ref.SHA256] = ref.SizeBytes
+	delete(p.uploads, ref.SHA256)
+	p.failure = ""
+}
+
+func (p *publicationProgress) acceptOffset(ref FileRef, offset int64, now time.Time) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if _, published := p.published[ref.SHA256]; published {
+		return
+	}
+	u, tracked := p.uploads[ref.SHA256]
+	switch {
+	case !tracked || offset < u.offset:
+		// A resumed prefix predates this sample. A reset session starts a new
+		// throughput sample and replaces the old offset.
+		u = publicationUpload{ref.SizeBytes, offset, offset, now, now}
+	case offset > u.offset:
+		u.offset, u.advanced = offset, now
+		p.failure = ""
+	}
+	if p.uploads == nil {
+		p.uploads = map[string]publicationUpload{}
+	}
+	p.uploads[ref.SHA256] = u
 }
 
 func (p *publicationProgress) failed(err error) {
@@ -122,6 +168,10 @@ func (p *publicationProgress) failed(err error) {
 	defer p.mu.Unlock()
 	p.failure = ""
 	if err != nil {
+		if errors.Is(err, errFileTransferStalled) {
+			p.failure = uploadStalled
+			return
+		}
 		var stalled *QueueStalledError
 		if errors.As(err, &stalled) {
 			p.failure = "queue_stalled"
@@ -145,6 +195,21 @@ func (p *publicationProgress) snapshot(j Job, now time.Time) *ResultPublication 
 		latest = max(latest, id)
 	}
 	r := &ResultPublication{Execution: Execution{ID: j.ID, Attempt: j.Attempt}, PublishedBytes: p.bytes, Blocking: "retry", LastError: p.failure}
+	if len(p.uploads) > 0 {
+		var advanced time.Time
+		r.Upload = &ResultUploadProgress{AcceptedBytes: p.bytes}
+		for _, u := range p.uploads {
+			r.Upload.AcceptedBytes += u.offset
+			if u.advanced.After(advanced) {
+				advanced = u.advanced
+			}
+			elapsed := now.Sub(u.started).Seconds()
+			if len(p.uploads) == 1 && p.failure == "" && u.offset < u.size && u.offset > u.startOffset && elapsed > 0 {
+				r.Upload.BlobETASeconds = elapsed * float64(u.size-u.offset) / float64(u.offset-u.startOffset)
+			}
+		}
+		r.Upload.IdleSeconds = max(0, now.Sub(advanced).Seconds())
+	}
 	if op, ok := p.active[latest]; ok {
 		r.Blocking, r.WaitingSeconds = op.name, max(0, now.Sub(op.since).Seconds())
 	}
