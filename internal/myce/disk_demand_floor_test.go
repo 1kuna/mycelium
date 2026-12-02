@@ -141,4 +141,12 @@ func TestFanOutParentShowsDiskHeadroom(t *testing.T) {
 	if demand := q.pendingDiskDemand(q.s.Machines[m.ID]); len(demand) != 1 || demand[0].Bytes != demandJobNeed {
 		t.Errorf("queue disk demand for the held parent = %+v, want %d bytes", demand, demandJobNeed)
 	}
+
+	// Naming the hold changes no placement: a host with room still takes the
+	// next piece, as before #2655.
+	roomy := machine("roomy", "xpu")
+	roomy.DiskVolumes = []DiskVolume{demandVolume(4*demandJobNeed+cacheFreeFloor(demandVolumeTotal), clock.Now())}
+	if got := check(t, q, roomy, nil).Job; got == nil || got.Batch == nil || got.Batch.Parent != parent.ID {
+		t.Fatalf("a host with room did not take the next piece: %+v", got)
+	}
 }

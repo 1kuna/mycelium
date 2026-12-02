@@ -341,6 +341,7 @@ func (q *Queue) plannerJob(j *Job, reports []*Machine, targets map[string][]*Mac
 		return pj
 	}
 	pj.AvoidUntil, pj.Estimates = make(map[string]time.Time), make(map[string]planner.Estimate)
+	var held planner.Reason // A route's hold reported without a variant to plan.
 	for _, m := range reports {
 		route := j
 		var commandRetry, unavailable bool
@@ -370,6 +371,7 @@ func (q *Queue) plannerJob(j *Job, reports []*Machine, targets map[string][]*Mac
 		for _, target := range targets[m.ID] {
 			candidate, wait := q.plannerCandidate(route, target, scan, nil)
 			if candidate == nil {
+				held = planner.EarlierWait(held, wait)
 				continue
 			}
 			v := plannerVariant(q, candidate, target)
@@ -432,7 +434,10 @@ func (q *Queue) plannerJob(j *Job, reports []*Machine, targets map[string][]*Mac
 	key := fairUsageKey(match.Tier, family, j.Spec.Project)
 	pj.Fairness = (decayed(q.s.FairUsage[key], q.clock.Now()) + float64(active[key])) / q.weight(j.Spec.Project)
 	if len(pj.Variants) == 0 {
-		pj.Blocker = q.enrolledRouteWait(j)
+		pj.Blocker = held
+		if pj.Blocker.Kind == "" {
+			pj.Blocker = q.enrolledRouteWait(j)
+		}
 		if pj.Blocker.Kind == "" && j.Spec.hardHostPin() && len(j.Spec.ExcludedMachines) > 0 {
 			pj.Blocker = planner.Reason{Kind: planner.CannotRun, Code: "excluded_machines",
 				Detail: "excluded machines: " + strings.Join(j.Spec.ExcludedMachines, ", ")}
@@ -548,22 +553,16 @@ func (q *Queue) plannerCandidate(j *Job, m *Machine, scan *placementScan, releas
 		return nil, planner.Reason{}
 	}
 	if j.Spec.childFanOut() {
-		// A held route names its hold, as a single job's does. Dropping it
-		// read as "can't run anywhere" on a host short of disk (#2655).
+		// A held route offers no piece but names its hold. Without it a parent
+		// short of disk read as "can't run anywhere" (#2655).
 		if policy != nil || !q.checkpointReady(j, m) {
-			var piece *Job
-			for candidate := range q.fanOutShapes(j, m, false) {
-				piece = fanOutBatch(j, candidate)
-				break
+			for range q.fanOutShapes(j, m, false) {
+				if policy != nil {
+					return nil, plannerPolicyReason(policy)
+				}
+				return nil, planner.Reason{Kind: planner.NeedsOwner, Code: "checkpoint_root", Detail: "waiting for NAS checkpoint storage"}
 			}
-			switch {
-			case piece == nil:
-				return nil, planner.Reason{}
-			case policy != nil:
-				return piece, plannerPolicyReason(policy)
-			default:
-				return piece, planner.Reason{Kind: planner.NeedsOwner, Code: "checkpoint_root", Detail: "waiting for NAS checkpoint storage"}
-			}
+			return nil, planner.Reason{}
 		}
 		var blocked *Job
 		var wait planner.Reason
