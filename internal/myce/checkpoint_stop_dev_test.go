@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -22,6 +23,11 @@ func TestDevLocalFilesStopExitsBeforeUploadAndResumesOnPeer(t *testing.T) {
 	var secondChunkCalls atomic.Int32
 	stallChunk := make(chan struct{})
 	resumeChunk := make(chan struct{})
+	unblockStall := sync.OnceFunc(func() { close(stallChunk) })
+	unblockResume := sync.OnceFunc(func() { close(resumeChunk) })
+	// Release intercepted requests before dev shutdown waits for publication.
+	defer unblockStall()
+	defer unblockResume()
 	d, err := startTestDev(t, DevConfig{
 		Address: "127.0.0.1:0", Database: filepath.Join(root, "queue.db"),
 		Checkpoints: nas, FileStore: filepath.Join(root, "file-store"), NASCheckpoints: true,
@@ -199,12 +205,12 @@ else:
 		moving = publication("")
 		return moving != nil && moving.BlobETASeconds > 0
 	})
-	close(stallChunk)
+	unblockStall()
 	await(t, func() bool {
 		stalled := publication(uploadStalled)
 		return stalled != nil && stalled.BlobETASeconds == 0 && stalled.IdleSeconds > moving.IdleSeconds
 	})
-	close(resumeChunk)
+	unblockResume()
 
 	await(t, func() bool {
 		j := read()
