@@ -27,6 +27,11 @@ type AttemptFilesDisposition struct {
 	Reclaim bool       `json:"reclaim"`
 	Reason  string     `json:"reason"`
 	Until   *time.Time `json:"until,omitempty"`
+	// RetainedSince is when the job finished, sent only when a positive
+	// file-retention window alone keeps the files. Only then may the
+	// worker's sweep reclaim them early to hold its disk floor, oldest
+	// first. A zero hold, checkpoint grace or an older queue never sends it.
+	RetainedSince *time.Time `json:"retained_since,omitempty"`
 }
 
 func (a API) registerAttemptFiles(mux *requestMux) {
@@ -172,7 +177,14 @@ func (q *Queue) attemptFilesDispositionWithReleaseCheck(r AttemptFilesRequest, r
 		return keep("unique_unreleased")
 	}
 	until := j.FinishedAt.Add(retention)
-	return AttemptFilesDisposition{Reclaim: !q.clock.Now().Before(until), Reason: "file_retention", Until: &until}
+	d := AttemptFilesDisposition{Reclaim: !q.clock.Now().Before(until), Reason: "file_retention", Until: &until}
+	// Local checkpoint jobs get at least the checkpoint grace even under a
+	// zero hold; their scratch may hold the only save. Never shrink it.
+	if !j.Spec.localFirst() {
+		finished := *j.FinishedAt
+		d.RetainedSince = &finished
+	}
+	return d
 }
 
 // Allocated bytes are measured off the queue mutex and heartbeat path. As with
@@ -235,10 +247,11 @@ func (c *attemptFilesCollector) record(dir cleanupDir, name, reason string) (int
 }
 
 // retainedCandidate lets the sweep shrink file retention when the disk is
-// tight: the folder is a finished, released attempt that only its retention
-// window keeps. Its age is the window's end, so the oldest go first.
-func (c *attemptFilesCollector) retainedCandidate(folder, id, name string, until time.Time, bytes int64) diskBudgetCandidate {
-	return diskBudgetCandidate{path: filepath.Join(c.dir, folder, id, name), used: until, bytes: uint64(max(0, bytes)),
+// below its floor: the folder is a finished, released attempt that only a
+// positive retention window keeps. Its age is when the job finished, so the
+// oldest failure goes first whatever its window.
+func (c *attemptFilesCollector) retainedCandidate(folder, id, name string, finished time.Time, bytes int64) diskBudgetCandidate {
+	return diskBudgetCandidate{path: filepath.Join(c.dir, folder, id, name), used: finished, bytes: uint64(max(0, bytes)),
 		evict: func(context.Context, diskCacheEviction) (bool, error) {
 			removed, err := removeRetainedAttemptFiles(c.dir, folder, id, name, c.mountPoints)
 			if removed {

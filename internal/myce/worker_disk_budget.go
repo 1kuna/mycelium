@@ -211,7 +211,7 @@ func (b *workerDiskBudget) reserve(ctx context.Context, root string, need uint64
 	}
 	// Reclaim may have to contact a cache's source to prove recoverability.
 	// Only the final local capacity measurement and reservation share the mutex.
-	if err := b.free(ctx, r.Volume, root, b.needTarget(r, need, floor), nil); err != nil {
+	if err := b.free(ctx, r.Volume, root, evictionRequest{target: b.sweepTarget(r, need), hard: b.hardTarget(r, need, floor), whole: true}); err != nil {
 		return nil, err
 	}
 	b.mu.Lock()
@@ -310,22 +310,35 @@ func (b *workerDiskBudget) sweepTarget(r DiskReading, need uint64) uint64 {
 	return target
 }
 
-// needTarget is the free space to make for a new need: the sweep target with
-// the need on top, and never less than the need above the hard floor.
-func (b *workerDiskBudget) needTarget(r DiskReading, need, floor uint64) uint64 {
+// hardTarget is the free space a new need requires above the hard floor.
+func (b *workerDiskBudget) hardTarget(r DiskReading, need, floor uint64) uint64 {
 	growth, reserved := b.diskCommitments(r.Volume)
-	hard := addDiskBytes(addDiskBytes(max(floor, b.admissionFloor(r, growth)), reserved), need)
-	return max(b.sweepTarget(r, need), hard)
+	return addDiskBytes(addDiskBytes(max(floor, b.admissionFloor(r, growth)), reserved), need)
 }
 
-// free is the one eviction pass. It removes disposable bytes on one volume
-// until it holds target free bytes: first (already ordered, oldest first),
-// then every cache on that volume, cheapest to rebuild first and least
-// recently used within a class. Each candidate rechecks its own locks,
+// evictionRequest is one eviction request on a volume.
+type evictionRequest struct {
+	// The first pass frees toward target, removing at most the measured
+	// shortfall because statfs may lag unlinks. Package-manager pruning has
+	// no size, so it never runs in this pass.
+	target uint64
+	// While free space is below hard, a second pass removes caches without
+	// the cap, package caches included. Zero, or more than the volume, skips it.
+	hard uint64
+	// Retained failures, oldest first, go ahead of the caches in the first
+	// pass. Only the floor sweep passes them.
+	first []diskBudgetCandidate
+	// A whole entry may supply the final increment past the cap.
+	whole bool
+}
+
+// free is the one eviction pass. It removes disposable bytes on one volume:
+// req.first, then every cache on that volume, cheapest to rebuild first and
+// least recently used within a class. Each candidate rechecks its own locks,
 // references and recoverability before removal; anything unknown stays. A
-// pass that cannot reach its target waits a minute before inventorying the
-// same volume's caches again for the same or a smaller target.
-func (b *workerDiskBudget) free(ctx context.Context, volume, path string, target uint64, first []diskBudgetCandidate) error {
+// first pass that cannot reach its target waits a minute before inventorying
+// the same volume's caches again for the same or a smaller target.
+func (b *workerDiskBudget) free(ctx context.Context, volume, path string, req evictionRequest) error {
 	r, err := b.probe(path)
 	if err != nil {
 		return err
@@ -333,8 +346,15 @@ func (b *workerDiskBudget) free(ctx context.Context, volume, path string, target
 	if r.Volume != volume || r.TotalBytes == 0 {
 		return errors.New("disk_headroom: filesystem measurement unavailable")
 	}
-	if r.FreeBytes >= target || target > r.TotalBytes {
-		return nil // An impossible need is refused, not paid for with every cache.
+	if req.hard > r.TotalBytes {
+		req.hard = 0 // An impossible need is refused, not paid for with every cache.
+	}
+	short := func(r DiskReading) (target, hard bool) {
+		return r.FreeBytes < min(req.target, r.TotalBytes), r.FreeBytes < req.hard
+	}
+	targetShort, hardShort := short(r)
+	if !targetShort && !hardShort {
+		return nil
 	}
 	b.mu.Lock()
 	if b.freeing == nil {
@@ -347,32 +367,45 @@ func (b *workerDiskBudget) free(ctx context.Context, volume, path string, target
 	}
 	missed := b.shortfall[volume]
 	b.mu.Unlock()
-	if len(first) == 0 && target <= missed.target && b.clock.Now().Before(missed.until) {
+	if len(req.first) == 0 && !hardShort && req.target <= missed.target && b.clock.Now().Before(missed.until) {
 		return nil
 	}
 	lane.Lock()
 	defer lane.Unlock()
 	r, err = b.probe(path)
-	if err != nil || r.Volume != volume || r.FreeBytes >= target {
+	if err != nil || r.Volume != volume {
 		return err
 	}
-	enough := func() (bool, error) {
-		d, err := b.probe(path)
-		return d.Volume != volume || d.FreeBytes >= target, err
+	if targetShort, hardShort = short(r); !targetShort && !hardShort {
+		return nil
+	}
+	reached := func(want uint64) func() (bool, error) {
+		return func() (bool, error) {
+			d, err := b.probe(path)
+			return d.Volume != volume || d.FreeBytes >= want, err
+		}
 	}
 	candidates, close := b.evictionCandidates(ctx, volume)
 	defer close()
 	sortDiskCandidates(candidates)
-	err = evictDiskCandidates(ctx, append(first, candidates...), enough, roundDiskShortfall(target-r.FreeBytes, r.BlockBytes))
-	ok, probeErr := enough()
-	b.mu.Lock()
-	if ok || probeErr != nil {
-		delete(b.shortfall, volume)
-	} else {
-		b.shortfall[volume] = diskShortfall{until: b.clock.Now().Add(diskSweepInterval), target: target}
+	if targetShort {
+		err = evictDiskCandidates(ctx, append(req.first, candidates...), reached(req.target), roundDiskShortfall(req.target-r.FreeBytes, r.BlockBytes), req.whole)
+		ok, probeErr := reached(req.target)()
+		b.mu.Lock()
+		if ok || probeErr != nil {
+			delete(b.shortfall, volume)
+		} else if req.whole { // Only a pass that may take any entry proves nothing more frees.
+			b.shortfall[volume] = diskShortfall{until: b.clock.Now().Add(diskSweepInterval), target: req.target}
+		}
+		b.mu.Unlock()
+		err = errors.Join(err, probeErr)
 	}
-	b.mu.Unlock()
-	return errors.Join(err, probeErr)
+	if req.hard > 0 {
+		if ok, probeErr := reached(req.hard)(); !ok && probeErr == nil {
+			err = errors.Join(err, evictDiskCandidates(ctx, candidates, reached(req.hard), 0, true))
+		}
+	}
+	return err
 }
 
 // evictionCandidates inventories a single volume and borrows any open cache
@@ -417,11 +450,12 @@ func sortDiskCandidates(candidates []diskBudgetCandidate) {
 	})
 }
 
-// Free space is rechecked between removals. The measured shortfall also caps
-// what one pass removes, because statfs may lag the unlinks on some
-// filesystems; a whole entry may supply the final increment. Package-manager
-// pruning has no size and doesn't count against the cap.
-func evictDiskCandidates(ctx context.Context, candidates []diskBudgetCandidate, enough func() (bool, error), limit uint64) error {
+// Free space is rechecked between removals. With a measured shortfall
+// (limit > 0) the pass removes at most that many allocated bytes, skips
+// package-manager pruning, which has no size, and takes an entry larger
+// than what remains only when wholeEntries allows the final increment.
+func evictDiskCandidates(ctx context.Context, candidates []diskBudgetCandidate, enough func() (bool, error), limit uint64, wholeEntries bool) error {
+	bounded := limit > 0
 	for _, candidate := range candidates {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -430,18 +464,23 @@ func evictDiskCandidates(ctx context.Context, candidates []diskBudgetCandidate, 
 			return err
 		}
 		bytes := candidate.bytes
-		if candidate.tree {
-			n, err := cacheEntryAllocation(ctx, candidate.path)
-			if err != nil {
+		if bounded {
+			if candidate.bulk {
 				continue
 			}
-			bytes = uint64(n)
-		}
-		if bytes == 0 && !candidate.bulk {
-			continue
+			if candidate.tree {
+				n, err := cacheEntryAllocation(ctx, candidate.path)
+				if err != nil {
+					continue
+				}
+				bytes = uint64(n)
+			}
+			if bytes == 0 || !wholeEntries && bytes > limit {
+				continue
+			}
 		}
 		removed, _ := candidate.evict(ctx, pressureEviction)
-		if removed && !candidate.bulk {
+		if bounded && removed {
 			limit -= min(bytes, limit)
 			if limit == 0 {
 				return nil

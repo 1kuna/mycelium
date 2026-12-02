@@ -267,8 +267,8 @@ func (root listedAttemptFiles) collectFile(id, name string, now time.Time, mount
 				return nil, release, c.mountError(measureErr)
 			}
 			if !d.Reclaim {
-				if d.Reason == "file_retention" && d.Until != nil && measureErr == nil && c != nil {
-					c.retained = append(c.retained, c.retainedCandidate(root.folder, id, name, *d.Until, bytes))
+				if d.Reason == "file_retention" && d.RetainedSince != nil && !root.checkpoint && measureErr == nil && c != nil {
+					c.retained = append(c.retained, c.retainedCandidate(root.folder, id, name, *d.RetainedSince, bytes))
 				}
 				return nil, release, errors.Join(err, c.mountError(measureErr), c.mountError(job.markUnclaimed(name, now)))
 			}

@@ -95,11 +95,22 @@ func (s *workerDiskSweep) run(ctx context.Context, dir string, now time.Time) er
 			if err != nil {
 				continue
 			}
-			var first []diskBudgetCandidate
+			// Only the floor may shrink retention. A waiting job or the queue's
+			// own store frees rebuildable caches alone.
+			var retained []diskBudgetCandidate
 			if volume == attempts.Volume {
-				first = scratch.retained
+				retained = scratch.retained
 			}
-			_ = b.free(ctx, volume, roots[0].path, max(b.needTarget(disk, need[volume], 0), store[volume]), first)
+			floor := func(target uint64) {
+				_ = b.free(ctx, volume, roots[0].path, evictionRequest{target: target, hard: b.hardTarget(disk, 0, 0), first: retained, whole: true})
+			}
+			floor(b.sweepTarget(disk, 0))
+			if n := need[volume]; n > 0 {
+				_ = b.free(ctx, volume, roots[0].path, evictionRequest{target: b.sweepTarget(disk, n), hard: b.hardTarget(disk, n, 0), whole: true})
+			}
+			if target := store[volume]; target > 0 {
+				_ = b.free(ctx, volume, roots[0].path, evictionRequest{target: target})
+			}
 			if !inventory {
 				continue
 			}
@@ -108,8 +119,7 @@ func (s *workerDiskSweep) run(ctx context.Context, dir string, now time.Time) er
 				continue
 			}
 			if current, err := b.probe(roots[0].path); err == nil && current.FreeBytes < v.FloorBytes {
-				// New foreign evidence raised the target: free for it now.
-				_ = b.free(ctx, volume, roots[0].path, v.FloorBytes, first)
+				floor(v.FloorBytes) // New foreign evidence raised the target: free for it now.
 			}
 			volumes = append(volumes, v)
 		}
