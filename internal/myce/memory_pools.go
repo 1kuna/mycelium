@@ -289,7 +289,7 @@ func (q *Queue) resolvePooledSize(j *Job, m *Machine) pooledCandidateSize {
 			pools.RAM.ChargeGB = max(pools.RAM.ChargeGB, room)
 		}
 	}
-	pools.RAM.PriorPeakGB = q.priorAttemptRAMPeak(j, key.Platform)
+	pools.RAM.PriorPeakGB = q.priorAttemptPoolPeak(j, key)
 	pools.RAM.applyMinimum(pools.RAM.PriorPeakGB)
 	completedFloor := 0.0
 	if unifiedCUDAProduction(j, m) {
@@ -349,6 +349,9 @@ func (q *Queue) resolvePooledSize(j *Job, m *Machine) pooledCandidateSize {
 			card.TypicalGB, card.ChargeGB = minimumHostMemoryGB, minimumHostMemoryGB
 		}
 		card.applyMinimum(n.MinDeviceMemoryGB / float64(count))
+		if key.Platform == "linux/xpu/discrete" && count == 1 {
+			card.PriorPeakGB = q.priorAttemptPoolPeak(j, key)
+		}
 		card.capacityAt(reach, known)
 		size.card, size.cardGB, size.hasCard = card, card.ChargeGB*float64(count), true
 	}
@@ -368,10 +371,20 @@ func unifiedCUDAProduction(j *Job, m *Machine) bool {
 // An interrupted or partially sampled attempt can establish what this job
 // already used. It cannot train the comparable-workload estimator or qualify
 // another job for shared custody.
-func (q *Queue) priorAttemptRAMPeak(j *Job, platform string) float64 {
+func (q *Queue) priorAttemptPoolPeak(j *Job, key memoryEvidenceKey) float64 {
 	var peak float64
 	for _, c := range j.Copies {
-		if c.StartedAt == nil || c.Memory == nil || !validRate(c.Memory.RAM.PeakGB) {
+		if c.StartedAt == nil || c.Memory == nil {
+			continue
+		}
+		pool := &c.Memory.RAM
+		if key.Pool == "card" {
+			if len(c.AllocatedDevices) > 1 {
+				continue // A group total cannot size one card.
+			}
+			pool = c.Memory.Card
+		}
+		if pool == nil || !validRate(pool.PeakGB) {
 			continue
 		}
 		observedPlatform := c.Memory.Platform
@@ -391,8 +404,8 @@ func (q *Queue) priorAttemptRAMPeak(j *Job, platform string) float64 {
 			}
 			observedPlatform = memoryPlatform(target, m.UnifiedMemory)
 		}
-		if observedPlatform == platform {
-			peak = max(peak, c.Memory.RAM.PeakGB)
+		if observedPlatform == key.Platform {
+			peak = max(peak, pool.PeakGB)
 		}
 	}
 	return peak

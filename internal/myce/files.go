@@ -302,6 +302,7 @@ func (a API) registerFiles(mux *requestMux) {
 	})
 	mux.HandleFunc("POST /api/files/checkpoint", a.checkpointHandler)
 	mux.HandleFunc("POST /api/files/checkpoint/status", a.checkpointGenerationStatus)
+	mux.HandleFunc("POST "+checkpointDirectEndpoint, a.checkpointDirect)
 	mux.HandleFunc("GET /api/files/checkpoint/resume/{hash}", a.checkpointGenerationDownload)
 }
 

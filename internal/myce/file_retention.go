@@ -181,7 +181,7 @@ func (q *Queue) expireDueFiles(need uint64) (expired uint64) {
 // Returns the manifest bytes of files newly expired by this call.
 func (q *Queue) expireJobFiles(id string, now time.Time) uint64 {
 	j := q.s.Jobs[id]
-	if j == nil || !terminal(j.State) || !hasJobFiles(j) {
+	if j == nil || !terminal(j.State) || !hasJobFiles(j) || recoverableFailedCheckpoint(j) {
 		return 0
 	}
 	if (deliveryPending(j) || checkpointMirrorsPending(j)) || j.Spec.localFirst() && attemptReleasePending(j) {
@@ -253,6 +253,9 @@ func (q *Queue) jobFileRetention(j *Job) time.Duration {
 
 // Caller holds q.mu. Zero means no deadline: retained until explicit release.
 func (q *Queue) fileExpiryDeadline(j *Job) time.Time {
+	if recoverableFailedCheckpoint(j) {
+		return time.Time{}
+	}
 	return q.jobFileRetentionDeadline(j)
 }
 

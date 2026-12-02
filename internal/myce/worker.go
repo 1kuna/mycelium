@@ -782,7 +782,7 @@ func (w Worker) startContext(ctx context.Context, s *workerStore, j Job) (starte
 	timing.enter(launchCheckpoint)
 	prepare := workerCheckpointPrepare
 	if j.FileTransport {
-		prepare = func(value Job) (string, error) { return w.prepareFileCheckpoint(value, s.dir) }
+		prepare = func(value Job) (string, error) { return w.prepareFileCheckpoint(ctx, value, s.dir) }
 	}
 	if j.CheckpointMigration {
 		// The bounded observation can return pending while migration still
@@ -803,9 +803,15 @@ func (w Worker) startContext(ctx context.Context, s *workerStore, j Job) (starte
 	} else if needsCheckpoint(&j) {
 		checkpoint, err = s.nasPrepare.runBounded(ctx, attemptCheckpoint(j), func() (string, error) {
 			path, err := prepare(j)
-			w.observeStorageError(err)
+			if !errors.Is(err, errCheckpointMigrationDeferred) {
+				w.observeStorageError(err)
+			}
 			return path, err
 		}, false)
+		deferredMigration := errors.Is(err, errCheckpointMigrationDeferred)
+		if deferredMigration {
+			err = nil
+		}
 		if err == nil {
 			err = ctx.Err()
 		}
@@ -818,13 +824,13 @@ func (w Worker) startContext(ctx context.Context, s *workerStore, j Job) (starte
 		// A still-running copy is preparation, not evidence of a failed NAS.
 		// The independent root probe fences actual storage stalls.
 		if err != nil {
-			return nil, s.checkpointPreparationError(err)
+			return nil, s.checkpointPreparationError(err, j.FileTransport || j.CheckpointMigration)
 		}
 		s.checkpointUnavailable = false
 		if j.CheckpointMigration {
 			j.LegacyCheckpointLayout = checkpointAppLayout(j)
 			j.Checkpoint = filepath.Dir(checkpoint)
-			j.Spec.CheckpointPolicy, j.FileTransport, j.CheckpointMigration = "local_files", true, false
+			j.Spec.CheckpointPolicy, j.FileTransport, j.CheckpointMigration = "local_files", true, deferredMigration
 			converted, err := readFileGeneration(checkpoint)
 			if err != nil {
 				return nil, err
@@ -838,14 +844,14 @@ func (w Worker) startContext(ctx context.Context, s *workerStore, j Job) (starte
 			// knowing the job's additive layout field. Recover it from the save.
 			saved, err := readTimedFileGeneration(checkpoint)
 			if err != nil {
-				return nil, s.checkpointPreparationError(err)
+				return nil, s.checkpointPreparationError(err, true)
 			}
 			j.LegacyCheckpointLayout = saved.Checkpoint.LegacyLayout
 		}
 		if j.LegacyCheckpointLayout != "" {
 			checkpoint, err = w.prepareCheckpointApp(ctx, j)
 			if err != nil {
-				return nil, s.checkpointPreparationError(err)
+				return nil, s.checkpointPreparationError(err, true)
 			}
 		}
 	} else {

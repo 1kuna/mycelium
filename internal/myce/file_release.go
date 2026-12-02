@@ -210,7 +210,8 @@ func (q *Queue) fileReleaseMetadata(selection FileReleaseSelection, includeRefer
 		if deliveryPending(j) || checkpointMirrorsPending(j) {
 			item.Blockers = append(item.Blockers, "pending_delivery")
 		}
-		if j.Spec.localFirst() && !j.FilesExpired && (j.FinishedAt == nil || q.clock.Now().Before(j.FinishedAt.Add(q.jobFileRetention(j)))) {
+		if recoverableFailedCheckpoint(j) ||
+			j.Spec.localFirst() && !j.FilesExpired && (j.FinishedAt == nil || q.clock.Now().Before(j.FinishedAt.Add(q.jobFileRetention(j)))) {
 			item.Blockers = append(item.Blockers, "checkpoint_retention")
 		}
 		if d := j.Delivery; d != nil {

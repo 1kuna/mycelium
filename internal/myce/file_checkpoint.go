@@ -6,7 +6,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"time"
 )
 
 type FileCheckpoint struct {
@@ -17,6 +16,7 @@ type checkpointPublication struct {
 	Result
 	Checkpoint FileCheckpoint `json:"checkpoint"`
 	Migration  bool           `json:"migration,omitempty"`
+	Direct     bool           `json:"-"` // Set by the NAS endpoint, never by the worker report.
 }
 
 func bestFileCheckpoint(j *Job) *FileCheckpoint {
@@ -108,7 +108,7 @@ func (w Worker) publishFileCheckpointContext(ctx context.Context, j Job, parent 
 	return w.publishLegacyFileCheckpoint(ctx, j, parent)
 }
 
-func (w Worker) prepareFileCheckpoint(j Job, stateDir string) (string, error) {
+func (w Worker) prepareFileCheckpoint(ctx context.Context, j Job, stateDir string) (string, error) {
 	if j.Spec.localFirst() && !modelRootLocalFilesystem(stateDir) {
 		return "", checkpointRefusal("checkpoint_storage_unsupported", "local_first requires a supported local worker-state filesystem; network and unknown filesystems are refused")
 	}
@@ -126,15 +126,6 @@ func (w Worker) prepareFileCheckpoint(j Job, stateDir string) (string, error) {
 		return "", err
 	}
 	defer RemoveOwnedTree(stage)
-	ctx := w.launchCtx
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if !j.Spec.localFiles() {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, 30*time.Second)
-		defer cancel()
-	}
 	if j.ResumeFiles != nil && j.Spec.localFiles() {
 		if err = w.restoreFileGeneration(ctx, j, stage); err != nil {
 			return "", err
@@ -146,6 +137,7 @@ func (w Worker) prepareFileCheckpoint(j Job, stateDir string) (string, error) {
 		if err = j.ResumeFiles.Files.Validate(); err != nil {
 			return "", err
 		}
+		ctx = context.WithValue(ctx, checkpointRestoreTransferKey{}, true)
 		for name, ref := range j.ResumeFiles.Files {
 			if err = w.fileCache.copyTo(ctx, ref, filepath.Join(stage, name)); err != nil {
 				return "", err

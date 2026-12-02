@@ -1388,6 +1388,9 @@ func (q *Queue) requeue(j *Job, why string, chargeInfrastructure bool) {
 			j.Copies[i].Recoverable = false
 		}
 		if chargeInfrastructure && j.InfrastructureRetries >= q.productionInfrastructureRetries {
+			if q.pauseExhaustedCheckpointRetry(j) {
+				return
+			}
 			j.State, j.Reason = "failed", "infrastructure_retries_exhausted"
 			j.StopAt = nil
 			now := q.clock.Now()
@@ -1426,6 +1429,9 @@ func (q *Queue) requeue(j *Job, why string, chargeInfrastructure bool) {
 	j.FinishedAt = nil
 	j.Reason = why
 	if chargeInfrastructure && j.Spec.Priority != "production" && j.Losses >= 3 {
+		if q.pauseExhaustedCheckpointRetry(j) {
+			return
+		}
 		j.State = "failed"
 		j.Reason = "failed after 3 infrastructure losses: " + why
 		return
@@ -1737,7 +1743,15 @@ func (q *Queue) CompleteContext(ctx context.Context, r Result) error {
 }
 
 func successfulLeaveResult(j *Job, r Result) bool {
-	return j.State == "stopping" && attemptMove(j) == moveLeave && r.Success && !r.Interrupted
+	return j.State == "stopping" && attemptMove(j) == moveLeave && r.Success && !r.Interrupted && !localFilesSignalBeforeExit(j, r)
+}
+
+// A local-files payload can save after TERM and exit zero. The worker's
+// signal and exit observations share a clock and identify that stopped attempt.
+func localFilesSignalBeforeExit(j *Job, r Result) bool {
+	t := r.StopTimeline
+	return j.Spec.localFiles() && t != nil && t.SignalSentAt != nil && t.ExitedAt != nil &&
+		!t.SignalSentAt.IsZero() && t.SignalSentAt.Before(*t.ExitedAt)
 }
 
 func completionStateAllowsVerification(j *Job, r Result, quotaFailure bool) bool {
@@ -2038,6 +2052,9 @@ func (q *Queue) complete(r Result, filesVerified bool, timings *PublicationTimin
 	if err != nil {
 		return err
 	}
+	if j.State == "stopping" && attemptMove(j) == moveLeave && r.Success && localFilesSignalBeforeExit(j, r) {
+		r.Success, r.Interrupted = false, true
+	}
 	r = classifyAttemptResourceFailure(j, r)
 	wallFailure := r.ExecutionCause != nil && r.ExecutionCause.Class == wallTimeLimit
 	wallFailure = (wallFailure || wallTimeStopped(j) && (r.Success || r.Interrupted)) && !r.OutOfMemory && !attemptDiskLimitFailure(r)
@@ -2148,6 +2165,8 @@ func (q *Queue) complete(r Result, filesVerified bool, timings *PublicationTimin
 		q.requeue(j, "requeued: "+j.ExecutionCause.String(), false)
 	} else if !r.Success && !oomFailure && q.restartControlBeforeExecution(r) {
 		q.requeue(j, "requeued: queue restart interrupted authorization before execution: "+j.ExecutionCause.String(), false)
+	} else if !r.Success && !oomFailure && checkpointPreparationInfrastructure(j) {
+		q.endAttempt(j, causeInterrupted, "checkpoint preparation interrupted: "+j.ExecutionCause.String())
 	} else if !r.Success && r.Interrupted && !oomFailure && startupDeviceOOMDriver(j.ExecutionCause) != "" {
 		q.endAttempt(j, startupDeviceOOM, startupDeviceOOM)
 	} else if !r.Success && !oomFailure && j.StartedAt == nil && j.ExecutionCause != nil && (j.ExecutionCause.Operation == "launch" && j.ExecutionCause.Class == launchRefused || r.Interrupted && j.ExecutionCause.Operation == "input_staging") {
@@ -2847,6 +2866,11 @@ func (q *Queue) reconcileAttemptReport(m *Machine, report *AttemptReport, progre
 			}
 		}
 	}
+	if j != nil && j.CheckpointMigration && !j.FileTransport {
+		// A worker's canonical staging directory is not the legacy NAS
+		// source. Only verified publication may advance the resume floor.
+		report.Progress = checkpointResumeFloor(j)
+	}
 	if j != nil && j.Spec.localFiles() && j.Attempt == report.Attempt {
 		// Preserve progress already accepted by local checkpoint custody.
 		report.Progress = max(report.Progress, j.Progress)
@@ -2855,7 +2879,7 @@ func (q *Queue) reconcileAttemptReport(m *Machine, report *AttemptReport, progre
 		j.LocalCheckpointGeneration = max(j.LocalCheckpointGeneration, report.LocalCheckpointGeneration)
 	}
 	if j != nil && !jobPaused(j) && j.YieldPause == nil && (j.State == "queued" || j.State == "running" || j.State == "stopping") && !cancelled(j) &&
-		(!j.Spec.localFiles() || j.Attempt == report.Attempt) &&
+		!j.CheckpointMigration && (!j.Spec.localFiles() || j.Attempt == report.Attempt) &&
 		!knownBelowCheckpointFloor(j, report.Progress) && (j.State == "queued" || j.Attempt != report.Attempt || j.Machine != m.ID || j.Session != m.Session) {
 		for _, copy := range j.Copies {
 			canRecover := q.machineRecoveryFits(m, j, copy)

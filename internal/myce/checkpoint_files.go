@@ -45,7 +45,7 @@ func (q *Queue) fileGenerationCopy(j *Job, p checkpointPublication) ([]string, b
 		(j.State != "running" && j.State != "stopping") {
 		return nil, false
 	}
-	if !j.Spec.localFiles() && (!p.Migration || !j.CheckpointMigration || j.StartedAt != nil || j.State != "running") {
+	if !j.Spec.localFiles() && (!p.Migration || !j.CheckpointMigration || !p.Direct && (j.StartedAt != nil || j.State != "running")) {
 		return nil, false
 	}
 	if m := q.s.Machines[p.Machine]; m == nil || m.Session != p.Session {
@@ -224,7 +224,7 @@ func (w Worker) restoreFileGeneration(ctx context.Context, j Job, stage string) 
 	}
 	defer release()
 	return jobfiles.RestoreGeneration(ctx, stage, jobFileGeneration(save), func(ctx context.Context, ref jobfiles.Ref, path string) error {
-		return w.Client.recoverInputTransfer(ctx, ref, "checkpoint_read", func(c Client) error {
+		return w.Client.retryCheckpointTransfer(ctx, func(c Client) error {
 			return c.downloadFile(ctx, ref, path, "/api/files/checkpoint/resume/"+ref.SHA256)
 		})
 	})

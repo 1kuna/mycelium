@@ -149,6 +149,10 @@ with StopSignal() as stop:
 - On a stop request, save and exit promptly. Mycelium uploads the final save
   after the command exits and resumes it on another machine. A sudden sleep
   or loss resumes from the last accepted save.
+- Workers with the shared checkpoint mount can publish generations directly
+  to the NAS when the queue file store lacks room. The queue verifies those
+  bytes before accepting the save. During a large legacy save's conversion,
+  the previous NAS generation remains the resume point until acceptance.
 - PyTorch: `checkpoint.save(state, format="torch", expected_bytes=N)` and
   `checkpoint.load(format="torch")`. This format can resume on another
   platform.
@@ -178,6 +182,9 @@ file. `upload_stalled` means the transfer timed out and is retrying.
 the next action when the queue has one. Read it once and follow the action.
 `--history` shows the retained evidence as JSON, including attempt history.
 `--json` alone gives the current job record. A missing field is unknown.
+Memory protection stops use the `memory_pressure` reason. In attempt history,
+`priority_stop.cause` identifies the stop, including on older records that
+store memory evidence under that field.
 
 - Keep the job and its key through every wait. A new submission only
   duplicates the work.
@@ -210,6 +217,11 @@ covers failed-attempt files, large outputs and asynchronous NAS copies.
 `myce pause JOB_ID --reason TEXT`, `myce resume JOB_ID` and
 `myce cancel --wait JOB_ID` keep the job ID. An owner pause survives worker loss and replacement. A saved
 memory-pressure pause from an older release requires an explicit resume.
+Use `myce resume JOB_ID` or Python `client.resume(job_id)` to reopen a failed
+job with a retained checkpoint when a confirmed infrastructure failure stopped
+it before main or sidecars started. It queues a new attempt under the same ID
+with the selected generation. Mycelium keeps the eligible failed job and
+checkpoint until you resume or cancel it.
 [Job control](references/control.md) covers yield, fenced automation and
 resize.
 

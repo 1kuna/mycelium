@@ -17,6 +17,12 @@ func (c *FileCache) copyTo(ctx context.Context, ref FileRef, dest string) error 
 	if err != nil {
 		return err
 	}
+	recoverTransfer := c.Client.recoverInputTransfer
+	if ctx.Value(checkpointRestoreTransferKey{}) != nil {
+		recoverTransfer = func(ctx context.Context, _ FileRef, _ string, read func(Client) error) error {
+			return c.Client.retryCheckpointTransfer(ctx, read)
+		}
+	}
 	dir, err := filepath.EvalSymlinks(c.Root)
 	if err != nil {
 		return err
@@ -33,12 +39,12 @@ func (c *FileCache) copyTo(ctx context.Context, ref FileRef, dest string) error 
 			return func(error) {}
 		},
 		Verify: func(ctx context.Context, ref jobfiles.Ref) error {
-			return c.Client.recoverInputTransfer(ctx, FileRef(ref), "cache_verify", func(one Client) error {
+			return recoverTransfer(ctx, FileRef(ref), "cache_verify", func(one Client) error {
 				return one.HasFile(ctx, FileRef(ref))
 			})
 		},
 		Download: func(ctx context.Context, ref jobfiles.Ref, dest string) error {
-			return c.Client.recoverInputTransfer(ctx, FileRef(ref), "cache_download", func(one Client) error {
+			return recoverTransfer(ctx, FileRef(ref), "cache_download", func(one Client) error {
 				return one.DownloadFile(ctx, FileRef(ref), dest)
 			})
 		},
@@ -144,29 +150,69 @@ func (w Worker) publishOutputFiles(ctx context.Context, j Job, parent string, st
 }
 
 func sendJobFileCheckpoint(ctx context.Context, w Worker, j Job, save FileCheckpoint, migration bool) error {
-	publication := checkpointPublication{
-		Result:     Result{Machine: w.Machine.ID, Session: j.Session, Execution: Execution{ID: j.ID, Attempt: j.Attempt}},
-		Checkpoint: save, Migration: migration,
-	}
+	publication := w.fileCheckpointPublication(j, save, migration)
+	path := attemptCheckpoint(j)
+	generation := jobFileGeneration(save)
 	transfer := jobfiles.CheckpointTransfer{
-		Dir: attemptCheckpoint(j), Attempt: jobfiles.Attempt{ID: j.ID, Attempt: j.Attempt, Machine: w.Machine.ID, Session: j.Session},
-		Status: func(ctx context.Context, _ jobfiles.Attempt, _ jobfiles.Generation, _ bool) (jobfiles.GenerationState, error) {
+		Dir: path,
+		Status: func(ctx context.Context) (jobfiles.GenerationState, error) {
 			var status jobfiles.GenerationState
-			err := w.Client.Call(ctx, http.MethodPost, "/api/files/checkpoint/status", publication, &status)
+			err := w.Client.retryCheckpointTransfer(ctx, func(c Client) error {
+				status = ""
+				return c.Call(ctx, http.MethodPost, "/api/files/checkpoint/status", publication, &status)
+			})
 			return status, err
 		},
-		Offer: func(ctx context.Context, _ jobfiles.Attempt, _ jobfiles.Generation, _ bool) error {
-			return w.Client.Call(ctx, http.MethodPost, "/api/files/checkpoint", publication, nil)
-		},
-		Send: func(ctx context.Context, file *os.File, ref jobfiles.Ref) error {
-			return w.Client.uploadFileReader(withFileStoreAttempt(ctx, j), file, ref, attemptOutputUploadPurpose)
+		Offer: func(ctx context.Context) error {
+			upload := func(ctx context.Context, f *os.File, ref jobfiles.Ref) error {
+				return w.Client.retryCheckpointTransfer(ctx, func(c Client) error {
+					return c.uploadFileReader(ctx, f, ref, attemptOutputUploadPurpose)
+				})
+			}
+			storeCtx := withFileStoreAttempt(ctx, j)
+			canUseNAS := len(save.Files) != 0 && w.directCheckpointRoot() != ""
+			var err error
+			if canUseNAS {
+				err = w.Client.retryCheckpointTransfer(storeCtx, func(c Client) error {
+					return c.PreflightFileStore(storeCtx, save.Files)
+				})
+			}
+			if err == nil && len(save.Files) != 0 {
+				err = jobfiles.SendGeneration(storeCtx, path, generation, upload)
+			}
+			var capacity *HTTPError
+			if canUseNAS && errors.As(err, &capacity) && capacity.Code == "file_store_capacity" {
+				if !migration {
+					return w.sendDirectCheckpoint(ctx, j, publication)
+				}
+				request := checkpointDirectRequest{checkpointPublication: publication, CheckOnly: true}
+				if _, err := w.Client.requestDirectCheckpoint(ctx, request); err != nil {
+					return err
+				}
+				return errCheckpointMigrationDeferred
+			}
+			if err != nil {
+				return err
+			}
+			// The queue checks the exact attempt and generation before
+			// committing. A duplicate offer returns the existing acceptance.
+			return w.Client.retryCheckpointTransfer(ctx, func(c Client) error {
+				return c.Call(ctx, http.MethodPost, "/api/files/checkpoint", publication, nil)
+			})
 		},
 	}
-	err := transfer.Publish(ctx, jobFileGeneration(save), migration)
+	err := transfer.Publish(ctx, generation, migration)
 	if errors.Is(err, jobfiles.ErrGenerationPending) {
 		return errCheckpointMirrorPending
 	}
 	return err
+}
+
+func (w Worker) fileCheckpointPublication(j Job, save FileCheckpoint, migration bool) checkpointPublication {
+	return checkpointPublication{
+		Result:     Result{Machine: w.Machine.ID, Session: j.Session, Execution: Execution{ID: j.ID, Attempt: j.Attempt}},
+		Checkpoint: save, Migration: migration,
+	}
 }
 
 func (w Worker) publishJobFileExtension(ctx context.Context, j Job, stateDir string) error {

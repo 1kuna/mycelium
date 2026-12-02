@@ -16,6 +16,8 @@ const checkpointMigrationCapability = "checkpoint_migration_v1"
 const implicitCheckpointLayout = "implicit"
 const legacyCheckpointFiles = "legacy"
 
+var errCheckpointMigrationDeferred = errors.New("checkpoint migration will publish to NAS after Started")
+
 func checkpointResumeRequested(j *Job) bool {
 	return j.PauseRevision > 0 || len(j.FileCheckpoints) > 0 || j.CheckpointTarget != nil
 }
@@ -122,10 +124,7 @@ func (w Worker) migrateLegacyCheckpoint(ctx context.Context, old Job, stateDir s
 	if save.Generation < 0 {
 		save = FileCheckpoint{}
 	}
-	if err := w.sendFileGeneration(ctx, local, save, true); err != nil {
-		return "", err
-	}
-	return dest, nil
+	return dest, w.sendFileGeneration(ctx, local, save, true)
 }
 
 func (w Worker) prepareMigratedCheckpoint(ctx context.Context, old, local Job, stateDir string) error {
@@ -147,7 +146,7 @@ func (w Worker) prepareMigratedCheckpoint(ctx context.Context, old, local Job, s
 		// The queue and the legacy attempt directory remain untouched.
 		source := old
 		source.Checkpoint = filepath.Join(stage, "source")
-		captured, err = w.prepareFileCheckpoint(source, stateDir)
+		captured, err = w.prepareFileCheckpoint(ctx, source, stateDir)
 		if err != nil {
 			return err
 		}
@@ -211,6 +210,17 @@ func (w Worker) publishCompatibleCheckpoint(ctx context.Context, j Job) (int64, 
 		return 0, err
 	}
 	current := FileCheckpoint{Generation: marker.Checkpoint.Number, Files: marker.Checkpoint.Files}
+	if j.CheckpointMigration {
+		// The compatibility view is writable, but the staged generation
+		// remains unchanged until the queue accepts this exact migration.
+		if _, err := os.Stat(filepath.Join(root, checkpointAck)); errors.Is(err, os.ErrNotExist) {
+			if err := w.sendDirectCheckpoint(ctx, j, w.fileCheckpointPublication(j, current, true)); err != nil {
+				return 0, err
+			}
+		} else if err != nil {
+			return 0, err
+		}
+	}
 	previousLegacy := current.Generation
 	if marker.Checkpoint.LegacyNumber != nil {
 		previousLegacy = *marker.Checkpoint.LegacyNumber
