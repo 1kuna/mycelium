@@ -171,10 +171,19 @@ func (w Worker) directCheckpointRoot() string {
 	return w.rootMonitor.paths["checkpoint"]
 }
 
+func (c Client) requestDirectCheckpoint(ctx context.Context, request checkpointDirectRequest) (checkpointDirectPlan, error) {
+	var plan checkpointDirectPlan
+	err := c.retryCheckpointTransfer(ctx, func(one Client) error {
+		plan = checkpointDirectPlan{}
+		return one.Call(ctx, http.MethodPost, checkpointDirectEndpoint, request, &plan)
+	})
+	return plan, err
+}
+
 func (w Worker) sendDirectCheckpoint(ctx context.Context, j Job, p checkpointPublication) error {
 	request := checkpointDirectRequest{checkpointPublication: p}
-	var plan checkpointDirectPlan
-	if err := w.Client.Call(ctx, http.MethodPost, checkpointDirectEndpoint, request, &plan); err != nil {
+	plan, err := w.Client.requestDirectCheckpoint(ctx, request)
+	if err != nil {
 		return err
 	}
 	if plan.State == jobfiles.GenerationPending {
@@ -185,7 +194,8 @@ func (w Worker) sendDirectCheckpoint(ctx context.Context, j Job, p checkpointPub
 			return err
 		}
 		request.Commit = true
-		if err := w.Client.Call(ctx, http.MethodPost, checkpointDirectEndpoint, request, &plan); err != nil {
+		plan, err = w.Client.requestDirectCheckpoint(ctx, request)
+		if err != nil {
 			return err
 		}
 	}

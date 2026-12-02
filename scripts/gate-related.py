@@ -77,6 +77,11 @@ INCIDENT_TESTS = {
                                         'native_isolation_refusal.go', 'worker.go'),  # #2597
     'memory_pools_test.go': ('memory_estimator.go', 'memory_expected.go', 'start_deadline.go'),  # #2599
     'launch_capacity_test.go': ('launch_capacity.go', 'start_deadline.go'),  # #2599
+    'checkpoint_restart_test.go': (
+        'attempt_outcome.go', 'checkpoint_files.go', 'checkpoint_launch.go', 'checkpoint_migration.go',
+        'checkpoint_ownership.go', 'checkpoint_recovery.go', 'checkpoint_transfer.go', 'diagnostics.go',
+        'file_checkpoint.go', 'file_release.go', 'file_retention.go', 'history_retention.go',
+        'job_pause.go', 'jobfiles_worker.go', 'queue.go', 'worker.go'),  # #2635
     'checkpoint_stop_dev_test.go': ('queue.go',),  # #2637
     'checkpoint_direct_test.go': ('checkpoint_direct.go', 'checkpoint_migration.go', 'checkpoint_progress.go',
                                   'checkpoint_local.go', 'checkpoint_files.go', 'jobfiles_adapter.go',

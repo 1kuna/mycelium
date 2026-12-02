@@ -247,7 +247,7 @@ var ErrGenerationPending = errors.New("file generation is waiting for durable NA
 // Publish uploads one immutable generation and waits for queue acceptance
 // before acknowledging it to the application. The caller supplies an attempt
 // whose local save is ready to publish under the running/stop protocol.
-func (x CheckpointTransfer) Publish(ctx context.Context, generation Generation, migration bool) error {
+func (x CheckpointTransfer) Publish(ctx context.Context, generation Generation) error {
 	state, err := x.Status(ctx)
 	if err != nil {
 		return err

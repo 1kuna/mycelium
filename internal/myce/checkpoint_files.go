@@ -224,7 +224,7 @@ func (w Worker) restoreFileGeneration(ctx context.Context, j Job, stage string) 
 	}
 	defer release()
 	return jobfiles.RestoreGeneration(ctx, stage, jobFileGeneration(save), func(ctx context.Context, ref jobfiles.Ref, path string) error {
-		return w.Client.recoverInputTransfer(ctx, ref, "checkpoint_read", func(c Client) error {
+		return w.Client.retryCheckpointTransfer(ctx, func(c Client) error {
 			return c.downloadFile(ctx, ref, path, "/api/files/checkpoint/resume/"+ref.SHA256)
 		})
 	})

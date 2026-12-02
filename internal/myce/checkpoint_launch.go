@@ -13,7 +13,7 @@ func retryableAttemptStart(err error) bool {
 		(errors.Is(err, errWorkerCheckpoint) || errors.Is(err, errWorkerUnavailable))
 }
 
-func (s *workerStore) checkpointPreparationError(err error) error {
+func (s *workerStore) checkpointPreparationError(err error, fileTransfer bool) error {
 	s.checkpointUnavailable = false
 	if errors.Is(err, context.Canceled) {
 		return err
@@ -21,6 +21,9 @@ func (s *workerStore) checkpointPreparationError(err error) error {
 	s.checkpointUnavailable = !errors.Is(err, errCheckpointIOPending) && !errors.Is(err, errCheckpointMirrorPending)
 	if s.checkpointUnavailable {
 		err = runtimeErrorFor("checkpoint", err)
+		if fileTransfer {
+			return err
+		}
 	}
 	return fmt.Errorf("%w: %w", errWorkerCheckpoint, err)
 }

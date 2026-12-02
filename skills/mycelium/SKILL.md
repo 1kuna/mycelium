@@ -208,6 +208,11 @@ covers failed-attempt files, large outputs and asynchronous NAS copies.
 `myce pause JOB_ID --reason TEXT`, `myce resume JOB_ID` and
 `myce cancel --wait JOB_ID` keep the job ID. An owner pause survives worker loss and replacement. A saved
 memory-pressure pause from an older release requires an explicit resume.
+Use `myce resume JOB_ID` or Python `client.resume(job_id)` to reopen a failed
+job with a retained checkpoint when a confirmed infrastructure failure stopped
+it before main or sidecars started. It queues a new attempt under the same ID
+with the selected generation. Mycelium keeps the eligible failed job and
+checkpoint until you resume or cancel it.
 [Job control](references/control.md) covers yield, fenced automation and
 resize.
 

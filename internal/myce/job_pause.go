@@ -90,13 +90,21 @@ func (q *Queue) changeJobPause(id string, request *PauseJobRequest, revision uin
 				q.maintainHostObligation(HostObligation{Result: resultIdentity(j)}, &deadline)
 			}
 		} else {
-			if j.State != "paused" || j.Pause == nil || j.Pause.Parent != "" || j.PauseRevision != revision {
-				return &HTTPError{Status: 409, Code: "job_pause_revision_conflict", Message: "resume requires the current pause revision; parent-owned children resume with their parent"}
-			}
-			if j.Pause.NativeIsolation {
+			switch {
+			case j.PauseRevision != revision:
+				return &HTTPError{Status: 409, Code: "job_pause_revision_conflict", Message: "resume requires the current revision"}
+			case recoverableFailedCheckpoint(j):
+				if q.jobOwnReleasePending(j) {
+					return &HTTPError{Status: 409, Code: "job_pause_conflict", Message: "resume requires the failed attempt to release its custody"}
+				}
+				q.reopenFailedCheckpoint(j)
+			case !directJobPause(j):
+				return &HTTPError{Status: 409, Code: "job_pause_revision_conflict", Message: "resume requires a direct pause or a recoverable failed checkpoint; parent-owned children resume with their parent"}
+			case j.Pause.NativeIsolation:
 				return &HTTPError{Status: 409, Code: "job_pause_conflict", Message: "native isolation waits for host recovery; the queue resumes the job automatically"}
+			default:
+				q.resumeJob(j)
 			}
-			q.resumeJob(j)
 		}
 		q.settleMaintenance()
 		copy := cloneJob(j)
