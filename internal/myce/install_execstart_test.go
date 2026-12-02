@@ -157,7 +157,7 @@ func TestInstallQueueExecStartOverride(t *testing.T) {
 func TestInstallQueueExecStartOverrideAfterReload(t *testing.T) {
 	f := newInstallMatrixFixture(t, "linux", "queue", 3)
 	path := filepath.Join(t.TempDir(), "override.conf")
-	body := "[Service]\nExecStart=\nExecStart=" + queueOverrideCommand(f.c, append(f.c.Args(), "--model-config", "/fixture/other.yaml")) + "\n"
+	body := "[Service]\nExecStart=\nExecStart=" + queueOverrideCommand(f.c, append(f.c.Args(), "--project-config", "/fixture/other.yaml")) + "\n"
 	if err := os.WriteFile(path, []byte(body), 0600); err != nil {
 		t.Fatal(err)
 	}

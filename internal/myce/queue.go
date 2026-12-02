@@ -2558,6 +2558,10 @@ func cloneJob(j *Job) Job {
 	out.planningCPUWork = j.planningCPUWork
 	out.gpuSharingRun = j.gpuSharingRun // Immutable and replaced on every change.
 	out.stallProgress = j.stallProgress
+	if j.mirror != nil {
+		mirror := *j.mirror // Its time pointers are replaced, never mutated.
+		out.mirror = &mirror
+	}
 	return out
 }
 func cloneMachine(m *Machine) Machine {
