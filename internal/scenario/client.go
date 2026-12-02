@@ -14,10 +14,14 @@ import (
 	"net/url"
 	"os"
 	"strconv"
+	"time"
 )
 
 const Token = "scenario"
 const uploadPath = "/api/files/uploads/"
+
+// checkinPeriod is the cadence every fixture worker advertises.
+const checkinPeriod = time.Second
 
 type Client struct {
 	URL   string
@@ -66,7 +70,7 @@ func (c Client) Call(ctx context.Context, method, path string, in, out any) erro
 	}
 	headers := map[string]string{"Content-Type": "application/json", "X-Myce-Start-Gate": "host-launch-v3"}
 	if path == "/api/workers/checkin" {
-		headers["X-Myce-Checkin-Period"] = "1s"
+		headers["X-Myce-Checkin-Period"] = checkinPeriod.String()
 		// A memory sample is current unless the fixture ages it.
 		age := "0s"
 		if c, ok := in.(Checkin); ok && c.Machine.MemoryShadow != nil {

@@ -441,9 +441,10 @@ func (suite suite) custody(t *testing.T) {
 			// Today's directive: a cooperative stop naming the card and its
 			// overage. A command that cannot save gets the session's control
 			// grace: one expected check-in plus one missed-arrival confirmation,
-			// learned from its cadence, so at least twice its longest gap.
+			// so at least twice the advertised period. The rest is learned from
+			// past gaps and decays, so it is not pinned here.
 			d, stop := f.memoryStop(reply, j)
-			if d.Kill || d.SaveAndExit || d.GraceSeconds < 2*calibrationGap.Seconds() || stop.DevicePool == nil || stop.DevicePool.Trigger != tc.trigger ||
+			if d.Kill || d.SaveAndExit || d.GraceSeconds < 2*checkinPeriod.Seconds() || stop.DevicePool == nil || stop.DevicePool.Trigger != tc.trigger ||
 				stop.Demand != "device/0" || stop.DevicePool.OverageGB != max(0, tc.used-expected) {
 				t.Fatalf("%s stop: %+v %s", tc.trigger, d, *d.PriorityStop)
 			}
