@@ -1198,7 +1198,7 @@ class Client:
         return self._call("POST", f"/api/jobs/{quote(job_id, safe='')}/pause", body)
 
     def resume(self, job_id: str) -> dict[str, Any]:
-        """Resume the current pause revision; a concurrent newer pause wins."""
+        """Resume a pause or an eligible infrastructure-failed checkpoint."""
         current = self.get(job_id)
         return self._call("POST", f"/api/jobs/{quote(job_id, safe='')}/resume", {
             "if_revision": current.get("pause_revision", 0),

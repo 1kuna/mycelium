@@ -86,6 +86,7 @@ func summarizeJob(q *Queue, j *Job) JobSummary {
 // and after: parents stay until they no longer hold anything.
 func (q *Queue) expiryBlocked(id string, j *Job, now time.Time) bool {
 	return j == nil || !terminal(j.State) || mutableJob(j) || j.Pause != nil || j.FinishedAt == nil ||
+		recoverableFailedCheckpoint(j) ||
 		now.Sub(*j.FinishedAt) < jobRecordRetention ||
 		j.Spec.ExtensionCheck != nil || // Native qualification reads the accepted check job.
 		hasJobFiles(j) && (!j.FilesExpired || j.FileReclamation == nil) ||

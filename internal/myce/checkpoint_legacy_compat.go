@@ -8,7 +8,6 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
-	"time"
 
 	"mycelium/internal/jobfiles"
 )
@@ -207,16 +206,18 @@ func (w Worker) publishLegacyFileCheckpoint(ctx context.Context, j Job, parent s
 		w.storageObserver.sample()
 		_ = RemoveOwnedTree(stage)
 	}()
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
 	ctx = withFileStoreAttempt(ctx, j)
 	for name, ref := range save.Files {
-		if err = w.Client.UploadFile(ctx, filepath.Join(stage, name), ref); err != nil {
+		if err = w.Client.retryCheckpointTransfer(ctx, func(c Client) error {
+			return c.UploadFile(ctx, filepath.Join(stage, name), ref)
+		}); err != nil {
 			return 0, err
 		}
 	}
 	p := checkpointPublication{Result: Result{Machine: w.Machine.ID, Session: j.Session, Execution: Execution{ID: j.ID, Attempt: j.Attempt}}, Checkpoint: save}
-	err = w.Client.Call(ctx, "POST", "/api/files/checkpoint", p, nil)
+	err = w.Client.retryCheckpointTransfer(ctx, func(c Client) error {
+		return c.Call(ctx, "POST", "/api/files/checkpoint", p, nil)
+	})
 	if err != nil {
 		return 0, err
 	}
