@@ -19,6 +19,8 @@ import tempfile
 
 REPO = Path(__file__).resolve().parents[1]
 PROBE = Path(__file__).with_name("release-replay.go.txt").resolve()
+LEGACY_CATALOG = PROBE.with_name("release-replay-legacy-catalog.go.txt")
+NO_CATALOG = PROBE.with_name("release-replay-no-catalog.go.txt")
 PUBLIC_REPO = "https://github.com/1kuna/mycelium.git"
 SEED_ID = "46bca2c07a15447b8e576f38be11cacc"
 SEED_WORKER = "00-queue-replay-worker"
@@ -67,10 +69,22 @@ def checkout(revision, target, scratch):
     return target
 
 
+def catalog_probe(package):
+    # r6.72 and earlier validate each worker's captured catalog fingerprint.
+    # Select by the queue source so either leg can use either protocol.
+    models = package / "models.go"
+    if models.is_file() and re.search(r"^func \(\w+ \*Queue\) ConfigureModels\(",
+                                     models.read_text(), re.MULTILINE):
+        return LEGACY_CATALOG
+    return NO_CATALOG
+
+
 def build(source, binary):
+    package = source / "internal/myce"
     overlay = binary.with_suffix(".json")
     overlay.write_text(json.dumps({"Replace": {
-        str(source / "internal/myce/zz_release_replay_test.go"): str(PROBE),
+        str(package / "zz_release_replay_test.go"): str(PROBE),
+        str(package / "zz_release_replay_catalog_test.go"): str(catalog_probe(package)),
     }}))
     env = {key: os.environ[key] for key in os.environ if not key.startswith("MYCE_")}
     env.update(CGO_ENABLED="0", GOWORK="off")
@@ -172,7 +186,7 @@ def run_leg(binary, work, at):
         # The queue's raw error stream stays out of the report. Allow only the
         # fixed probe diagnostics, never panic output or arbitrary log lines.
         diagnostics = re.findall(
-            r"release_replay_test\.go:\d+: (startup elapsed [0-9.]+s|"
+            r"release_replay(?:_catalog)?_test\.go:\d+: (startup elapsed [0-9.]+s|"
             r"startup could not verify frozen bundles in the private file store|"
             r"could not (?:open|close) the private queue(?: state)?|"
             r"could not read replay custody from status|could not configure the replay catalog fingerprint|"

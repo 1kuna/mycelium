@@ -100,7 +100,7 @@ func TestReleaseQueueReplay(t *testing.T) {
 	if err := client.Call(t.Context(), http.MethodGet, "/api/status?view=snapshot&sections=jobs,machines&detail=full&jobs=active", nil, &snapshot); err != nil {
 		t.Fatal("could not read replay custody from status")
 	}
-	reports, catalog, err := replayWorkerReports(snapshot, evidence.Machines, &proof)
+	reports, err := replayWorkerReports(snapshot, evidence.Machines, &proof)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -122,20 +122,13 @@ func TestReleaseQueueReplay(t *testing.T) {
 		m.CapabilityProfile.SystemMemoryBytes = 64 << 30
 		m.HostMemoryBudgetGB = 32
 		m.Devices = []MachineDevice{}
-		m.ModelConfigHash = catalog
 		reports = append([]Checkin{{Machine: m, AttemptProtocol: keyedAttemptProtocol, period: time.Second}}, reports...)
 	} else if !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("could not read the private offer fixture")
 	}
 	proof.Workers = len(reports)
-	// Configure only the reported catalog fingerprint. The fixture never
-	// imports site configuration or runs a model.
-	if catalog != "" {
-		begin := time.Now()
-		if err := q.ConfigureModels(ModelConfig{legacyHash: catalog}); err != nil {
-			t.Fatal("could not configure the replay catalog fingerprint")
-		}
-		proof.LoadNS += time.Since(begin).Nanoseconds()
+	if err := configureReplayCatalog(q, reports, seed.Worker, &proof); err != nil {
+		t.Fatal(err)
 	}
 	firstSweep := time.Now()
 	// Measure three full sweeps: reconciliation and two ordinary rounds.
@@ -272,13 +265,12 @@ func mixedReplayTraffic(t *testing.T, q *Queue, client Client, reports []Checkin
 
 // The DB restores custody and identity but intentionally drops volatile
 // measurements. Both legs use the same captured operator observations.
-func replayWorkerReports(snapshot Snapshot, evidence []Machine, proof *releaseReplayReport) ([]Checkin, string, error) {
+func replayWorkerReports(snapshot Snapshot, evidence []Machine, proof *releaseReplayReport) ([]Checkin, error) {
 	var reports []Checkin
-	var catalog string
 	observed := make(map[string]Machine, len(evidence))
 	for _, machine := range evidence {
 		if machine.ID == "" || observed[machine.ID].ID != "" {
-			return nil, "", errors.New("worker evidence does not match saved worker sessions")
+			return nil, errors.New("worker evidence does not match saved worker sessions")
 		}
 		observed[machine.ID] = machine
 	}
@@ -288,16 +280,10 @@ func replayWorkerReports(snapshot Snapshot, evidence []Machine, proof *releaseRe
 		}
 		m, ok := observed[saved.ID]
 		if !ok || m.Session != saved.Session {
-			return nil, "", errors.New("worker evidence does not match saved worker sessions")
+			return nil, errors.New("worker evidence does not match saved worker sessions")
 		}
 		if m.Gone || m.Suspect {
 			continue
-		}
-		if m.ModelConfigHash != "" {
-			if catalog != "" && catalog != m.ModelConfigHash {
-				return nil, "", errors.New("snapshot workers disagree on the model catalog")
-			}
-			catalog = m.ModelConfigHash
 		}
 		reports = append(reports, Checkin{Machine: m, Recovering: m.Recovering, AttemptProtocol: keyedAttemptProtocol, period: time.Second})
 	}
@@ -332,5 +318,5 @@ func replayWorkerReports(snapshot Snapshot, evidence []Machine, proof *releaseRe
 			return a.Attempt - b.Attempt
 		})
 	}
-	return reports, catalog, nil
+	return reports, nil
 }
