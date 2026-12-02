@@ -508,7 +508,7 @@ func (q *Queue) plannerCandidate(j *Job, m *Machine, scan *placementScan, releas
 	if !q.preemptionPlacementAllows(j, m) {
 		return nil, planner.Reason{}
 	}
-	if fence := scan.groupFences[m]; fence != nil && fence.ID != j.ID && q.comparePriority(j.Spec, fence.Spec) >= 0 {
+	if fence := scan.groupFences[m]; fence != nil && fence.ID != j.ID && !q.outranks(j.Spec, fence.Spec) {
 		return nil, planner.Reason{}
 	}
 	if afterRelease {
@@ -813,7 +813,7 @@ func (q *Queue) plannerLaunchWait(j *Job, m *Machine, scan *placementScan) plann
 		return planner.Reason{Kind: planner.StartingSoon, Code: "backfill_reservation",
 			Detail: "waiting for capacity reserved for job " + head.ID}
 	}
-	return planner.Reason{}
+	return q.cardHeadWait(j, m, scan)
 }
 
 func (q *Queue) canPrepareReleasedTurn(j *Job, m *Machine) bool {
