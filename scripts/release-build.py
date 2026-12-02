@@ -191,10 +191,10 @@ def fleet(version, commit, output, signing_key=None):
         raise ValueError('source commit mismatch')
     if run('git', 'status', '--porcelain', '--untracked-files=normal', capture=True).strip():
         raise ValueError('release source must be committed and clean')
-    # Resolve before submission, using the committed profile without rewriting it.
-    run('myce', 'spec', 'check', '--resolve', '.mycelium/profiles/release-build.yaml')
+    # Resolve before submission, using the committed entry without rewriting it.
+    run('myce', 'spec', 'check', '--resolve', '--entry', 'mycelium-release-build', '.mycelium/adapter.yaml')
     output.mkdir(parents=True, exist_ok=False)
-    receipt = json.loads(run('myce', 'run', '--profile', 'release-build', '--', version, commit, capture=True))
+    receipt = json.loads(run('myce', 'run', '--entry', 'mycelium-release-build', '--', version, commit, capture=True))
     write_json(output / 'linux-job.json', receipt)
     run('myce', 'wait', receipt['job_id'])
     run('myce', 'result', receipt['job_id'], '--out', str(output / 'linux'))

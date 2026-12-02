@@ -214,7 +214,7 @@ def select(base):
             continue
         if path.parent == pathlib.Path('internal/release'):
             packages.setdefault(pathlib.Path('internal/release'), set()).update((
-                'TestReleaseVerifiedAssemblySigning', 'TestReleaseBuildProfile', 'TestReleaseSignsDarwinBeforeManifest'))
+                'TestReleaseVerifiedAssemblySigning', 'TestReleaseBuildEntry', 'TestReleaseSignsDarwinBeforeManifest'))
             packages.setdefault(cli_directory, set()).update((
                 'TestReleaseBuildTargetsList',
                 'TestReleaseApproveUsesInstalledAuthorityWithoutReconfiguration',
@@ -277,15 +277,15 @@ def select(base):
             packages.setdefault(cli_directory, set()).update(('TestScenarioWorker', 'TestDevStandaloneSmoke'))
         if path.parent == pathlib.Path('internal/submission'):
             packages.setdefault(path.parent, set()).update((
-                'TestProfileStorageFailureCause', 'TestProfileStorageNamesAuthoredInput',
-                'TestProfileQueueFailurePersistsIntent', 'TestProfileSubmissionRejectionCause'))
+                'TestEntryStorageFailureCause', 'TestEntryStorageNamesAuthoredInput',
+                'TestEntryQueueFailurePersistsIntent', 'TestEntrySubmissionRejectionCause'))
             packages.setdefault(cli_directory, set()).add('TestScenarioWorker')
             continue
         if path.parent == pathlib.Path('internal/authoring'):
             packages.setdefault(path.parent, set()).update((
                 'TestAdapterQuality', 'TestAdapterDeclaredIsolation', 'TestWallTimeAdapterLowering',
                 'TestAdapterNativeRecipeBeforeResultWrapping', 'TestAdapterPlatformNarrowing',
-                'TestProfileRequirementReasonsResolveAndAdapterSchema', 'TestProfileOSOnlyPrebuiltError',
+                'TestEntryRequirementReasonsResolve', 'TestEntryOSOnlyPrebuiltError',
                 'TestSpecResolveRejectsEscapingInputMappings', 'TestProjectDoctorHolds',
                 'TestProjectDoctorReviewDiagnosticSecret'))
             packages.setdefault(cli_directory, set()).add('TestScenarioWorker')
@@ -371,7 +371,7 @@ def select(base):
         if path.parent == pathlib.Path('internal/myce') and not name.endswith('_test.go'):
             tests.add('TestWireSchemas')
         packages.setdefault(path.parent, set()).update(tests)
-    if any(name.startswith(('scripts/gate', '.mycelium/profiles/gate-')) for name in changed):
+    if any(name.startswith(('scripts/gate', '.mycelium/adapter.yaml')) for name in changed):
         packages.setdefault(pathlib.Path('cmd/myce'), set()).add('TestDevStandaloneSmoke')
     # Fixture paths are relative to the Go package's working directory. Match
     # direct literals in test bodies, including docs/examples-only changes.

@@ -180,7 +180,7 @@ Commit first. `scripts/gate-fleet-quick.sh [BASE]` runs quick on Linux and
 Darwin workers. Full runs as `myce run --entry mycelium-gate-full --out DIR`
 (or `mycelium-gate-full-darwin`). On failure, `myce result JOB --attempt N
 --out DIR` returns `kept/gate-failures.txt`. Ad-hoc tests:
-`myce run --profile go-test -- -race ./internal/myce -run '^TestName$'`.
+`myce run --entry mycelium-go-test -- -race ./internal/myce -run '^TestName$'`.
 
 ## Main CI and release gates
 

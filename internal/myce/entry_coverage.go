@@ -7,7 +7,7 @@ import (
 )
 
 // EntryCoverage is derived at submission for a non-production adapter or
-// profile entry that names no targets (#853, #1341). Such an entry runs on any
+// adapter entry that names no targets (#853, #1341). Such an entry runs on any
 // machine type its platform, Pixi lock and declared tools fit. A failure on a
 // type the recipe has never succeeded on can be a coverage finding: the queue skips
 // that type for the entry until its recipe changes, and requeues the job onto

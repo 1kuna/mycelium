@@ -217,21 +217,21 @@ func ValidateEntry(e Entry) error {
 	}
 	return nil
 }
-func SelectEntry(a Adapter, name string, platform ...string) (Profile, []byte, error) {
+func SelectEntry(a Adapter, name string, platform ...string) (SelectedEntry, []byte, error) {
 	if name == "" {
 		name = a.Default
 	}
 	if name == "" {
-		return Profile{}, nil, errors.New("this adapter has several entries and no default; name one with --entry")
+		return SelectedEntry{}, nil, errors.New("this adapter has several entries and no default; name one with --entry")
 	}
 	e, ok := a.Entries[name]
 	if !ok {
-		return Profile{}, nil, errors.New("entry does not exist")
+		return SelectedEntry{}, nil, errors.New("entry does not exist")
 	}
 	if len(e.Variants) == 0 && reflect.ValueOf(e.Needs).IsZero() {
 		e.Needs = DefaultNeeds()
 	}
-	p := Profile{Spec: e.Spec, Source: e.Source, Check: e.Checks.Result, MemoryClass: e.MemoryClass, Adapter: true}
+	p := SelectedEntry{Spec: e.Spec, Source: e.Source, Check: e.Checks.Result, MemoryClass: e.MemoryClass}
 	p.Project = a.Project
 	if p.Name == "" {
 		p.Name = name
@@ -299,7 +299,7 @@ func SelectEntry(a Adapter, name string, platform ...string) (Profile, []byte, e
 		p.Needs = myce.ResourceNeeds{}
 		p.Environment = myce.Environment{}
 		p.Check = nil
-	} else if n := &p.Needs; reflect.ValueOf(n.Platform).IsZero() && n.GPU == nil && n.Model == "" {
+	} else if n := &p.Needs; reflect.ValueOf(n.Platform).IsZero() && n.GPU == nil && n.Model == "" && n.MinDeviceMemoryGB == 0 {
 		n.Platform = DefaultNeeds().Platform
 	}
 	if err := lowerAdapterPieces(&p, e.Pieces); err != nil {

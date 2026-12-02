@@ -182,4 +182,67 @@ entries:
             - arch: arm64
               os: darwin
               platform: cpu
+    mycelium-release-build:
+        checks:
+            result:
+                - python3
+                - scripts/release-build.py
+                - check-linux
+                - release-linux
+        class: test
+        environment: mycelium-gate
+        needs:
+            cpu_cores: 2
+            platform: cpu
+        outputs:
+            release-linux/linux-build.json: results
+            release-linux/myce-linux-amd64: results
+            release-linux/myce-linux-arm64: results
+        run:
+            command:
+                - python3
+                - scripts/release-build.py
+                - linux
+            env:
+                GOMAXPROCS: "2"
+        targets:
+            - arch: amd64
+              os: linux
+              platform: cpu
+            - arch: arm64
+              os: linux
+              platform: cpu
+    mycelium-wide-reads-benchmark:
+        checks:
+            result:
+                - grep
+                - -qx
+                - PASS
+                - wide-reads-benchmark.txt
+        class: test
+        environment: mycelium-gate
+        needs:
+            cpu_cores: 2
+            memory_gb: 6
+            network: true
+            platform: cpu
+        outputs:
+            wide-reads-benchmark.txt: results
+        run:
+            command:
+                - bash
+                - -ec
+                - |
+                  go mod download
+                  go test ./internal/myce -run '^$' -bench '^BenchmarkStatusReadScale$' -benchtime=6x -count=1 > wide-reads-benchmark.txt 2>&1
+                  cat wide-reads-benchmark.txt
+            env:
+                GOMAXPROCS: "2"
+        targets:
+            - arch: amd64
+              os: linux
+              platform: cpu
+            - arch: arm64
+              os: linux
+              platform: cpu
 project: mycelium

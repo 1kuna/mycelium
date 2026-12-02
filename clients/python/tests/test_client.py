@@ -739,10 +739,10 @@ print('queue accepted local generation', flush=True)
             self.client.cancel(job)
             self.client.wait(job, timeout=30)
 
-    def test_detached_profile_uses_the_cli_waiter(self):
+    def test_detached_entry_uses_the_cli_waiter(self):
         home = self.root / "wake-home"
         project = home / "project"
-        for name in (".mycelium/profiles/quickstart.yaml", "examples/quickstart-input/hello.txt"):
+        for name in ("examples/quickstart.yaml", "examples/quickstart-input/hello.txt"):
             (project / name).parent.mkdir(parents=True, exist_ok=True)
             (project / name).write_bytes((ROOT / name).read_bytes())
         cli = home / "fake-harness-cli"
@@ -752,7 +752,7 @@ print('queue accepted local generation', flush=True)
                        "MYCE_QUEUE": self.client.url, "MYCE_TOKEN": "dev-token",
                        "T3CODE_THREAD_ID": "fixture-thread", "T3CODE_CLI_PATH": str(cli)}
         myce = self.root / "myce"
-        run = subprocess.run([myce, "run", "--profile", ".mycelium/profiles/quickstart.yaml",
+        run = subprocess.run([myce, "run", "--adapter", "examples/quickstart.yaml", "--entry", "quickstart",
                               "--key", "wake-wait"], cwd=project, env=environment,
                              capture_output=True, text=True, timeout=60)
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)

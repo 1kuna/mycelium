@@ -34,7 +34,7 @@ func retained(receipt *Receipt, code int, reason string) (*Receipt, error) {
 
 type Options struct {
 	Root           string
-	Profile        authoring.Profile
+	Entry          authoring.SelectedEntry
 	Recipe         []byte
 	Args           []string
 	Inputs         map[string]string
@@ -44,18 +44,13 @@ type Options struct {
 	Overrides      authoring.SubmissionOverrides
 }
 
-// RunSource loads the selected authoring source before preparing its durable intent.
-func RunSource(ctx context.Context, profile, adapter, entry string, options Options, notices io.Writer) (*Receipt, error) {
+// RunSource loads the selected adapter entry before preparing its durable intent.
+func RunSource(ctx context.Context, adapter, entry string, options Options, notices io.Writer) (*Receipt, error) {
 	var err error
-	if profile != "" {
-		options.Profile, options.Root, options.Recipe, err = authoring.ReadProfile(profile)
-	} else {
-		options.Profile, options.Root, options.Recipe, err = authoring.ReadAdapterEntry(adapter, entry, options.Overrides.Platform)
-	}
+	options.Entry, options.Root, options.Recipe, err = authoring.ReadAdapterEntry(adapter, entry, options.Overrides.Platform)
 	if err != nil {
-		var invalid *authoring.InvalidProfile
 		var platform *authoring.PlatformError
-		if errors.As(err, &invalid) || errors.As(err, &platform) {
+		if errors.As(err, &platform) {
 			return nil, refuse(64, err.Error())
 		}
 		return nil, err
@@ -66,21 +61,21 @@ func RunSource(ctx context.Context, profile, adapter, entry string, options Opti
 // Run reconciles the durable intent and returns the receipt after acceptance.
 // A typed failure can also return the receipt needed to resume later.
 func Run(ctx context.Context, options Options, notices io.Writer) (*Receipt, error) {
-	root, p := options.Root, options.Profile
+	root, p := options.Root, options.Entry
 	itemInputs, key := options.Inputs, options.Key
 	address, token := options.Address, options.Token
 	plan, err := authoring.PlanSubmission(ctx, root, p, options.Recipe, options.Args, itemInputs, options.Overrides, notices)
 	if err != nil {
 		return nil, err
 	}
-	p = plan.Profile
+	p = plan.Entry
 	receipts := filepath.Join(root, ".mycelium", "receipts")
 	if err = os.MkdirAll(receipts, 0700); err != nil {
 		return nil, err
 	}
-	// Serializing local profile preparation also protects identical generated keys.
+	// Serializing local preparation also protects identical generated keys.
 	// Concurrent submissions from one checkout wait their turn (#1383).
-	lock, err := WaitLock(ctx, filepath.Join(receipts, "submit.lock"), p.Deadline, profileHolderLabel(p, key), notices)
+	lock, err := WaitLock(ctx, filepath.Join(receipts, "submit.lock"), p.Deadline, holderLabel(p, key), notices)
 	if err != nil {
 		return nil, err
 	}
@@ -103,7 +98,7 @@ func Run(ctx context.Context, options Options, notices io.Writer) (*Receipt, err
 	var dir string
 	if key != "" {
 		if !regexp.MustCompile(`^[A-Za-z0-9._:-]{1,128}$`).MatchString(key) {
-			return nil, refuse(64, "profile_invalid: invalid submission key")
+			return nil, refuse(64, "entry_invalid: invalid submission key")
 		}
 		dir = filepath.Join(receipts, authoring.Digest([]string{p.Project, key}))
 		err = ReadJSON(filepath.Join(dir, "receipt.json"), &r)
@@ -111,7 +106,7 @@ func Run(ctx context.Context, options Options, notices io.Writer) (*Receipt, err
 			message := "submission_key_conflict: local intent differs; to recover this submission, repeat the original entry, arguments, inputs and overrides with the same --key"
 			if r.Spec.Supersedes != "" {
 				message += fmt.Sprintf(" and --supersedes %q from the saved receipt", r.Spec.Supersedes)
-			} else if plan.Profile.Supersedes != "" {
+			} else if plan.Entry.Supersedes != "" {
 				message += " without --supersedes, as in the saved receipt"
 			}
 			return nil, refuse(65, message+"; use a new --key to create another job")
@@ -180,15 +175,15 @@ func Run(ctx context.Context, options Options, notices io.Writer) (*Receipt, err
 		inputs := make(map[string]myce.StagedInput, len(r.Uploads))
 		for name, file := range r.Uploads {
 			inputs[name] = myce.StagedInput{
-				Path: filepath.Join(dir, file), Name: profileStorageInputName(name, p, itemInputs),
-				Ref: profileUploadRef(r.Spec, name), Shared: strings.HasPrefix(name, "shared/"),
+				Path: filepath.Join(dir, file), Name: storageInputName(name, p, itemInputs),
+				Ref: uploadRef(r.Spec, name), Shared: strings.HasPrefix(name, "shared/"),
 			}
 		}
-		progress, err := c.ImportStagedInputs(ctx, r.Spec, inputs, profileInputNames(r, p, itemInputs), func(progress myce.InputImportProgress, cause error, delay time.Duration) {
-			fmt.Fprintf(notices, "run: retrying input storage operation=%s input=%q %s; next attempt in %s; same intent retained\n", progress.Phase, redactProfileToken(progress.Input, c.Token), myce.ClientErrorCause(cause), delay)
+		progress, err := c.ImportStagedInputs(ctx, r.Spec, inputs, inputNames(r, p, itemInputs), func(progress myce.InputImportProgress, cause error, delay time.Duration) {
+			fmt.Fprintf(notices, "run: retrying input storage operation=%s input=%q %s; next attempt in %s; same intent retained\n", progress.Phase, redactToken(progress.Input, c.Token), myce.ClientErrorCause(cause), delay)
 		})
 		if err != nil {
-			return failProfileImport(&r, receiptPath, c.Token, progress, err)
+			return failImport(&r, receiptPath, c.Token, progress, err)
 		}
 		ctx = myce.WithFileStoreSubmission(ctx, r.Spec)
 		if r.ImportFailure != nil {
@@ -216,7 +211,7 @@ func Run(ctx context.Context, options Options, notices io.Writer) (*Receipt, err
 		if e != nil {
 			var h *myce.HTTPError
 			if errors.As(e, &h) && h.Code == "project_file_store_quota" {
-				r.RefusalCode, r.RefusalReason = h.Code, redactProfileToken(h.Message, c.Token)
+				r.RefusalCode, r.RefusalReason = h.Code, redactToken(h.Message, c.Token)
 				if err = save(receiptPath, r); err != nil {
 					return nil, err
 				}
@@ -295,7 +290,7 @@ func Run(ctx context.Context, options Options, notices io.Writer) (*Receipt, err
 	return &r, nil
 }
 
-func profileUploadRef(s myce.Spec, name string) myce.FileRef {
+func uploadRef(s myce.Spec, name string) myce.FileRef {
 	if s.PrepareSource {
 		return s.StoredInputFiles()[name]
 	}
@@ -305,9 +300,9 @@ func profileUploadRef(s myce.Spec, name string) myce.FileRef {
 	return s.Files[name]
 }
 
-// Receipt keys use hashed destinations for legacy profiles; report the authored
+// Receipt keys use hashed destinations for older receipts; report the authored
 // input name rather than its frozen local filename or opaque storage key.
-func profileStorageInputName(name string, p authoring.Profile, itemInputs map[string]string) string {
+func storageInputName(name string, p authoring.SelectedEntry, itemInputs map[string]string) string {
 	name = strings.TrimPrefix(name, "files/")
 	if name == ".myce-source.tar" {
 		return "source"
@@ -321,10 +316,10 @@ func profileStorageInputName(name string, p authoring.Profile, itemInputs map[st
 	}
 	return name
 }
-func profileInputNames(r Receipt, p authoring.Profile, itemInputs map[string]string) string {
+func inputNames(r Receipt, p authoring.SelectedEntry, itemInputs map[string]string) string {
 	names := make([]string, 0, len(r.Spec.StoredInputFiles()))
 	for name := range r.Spec.StoredInputFiles() {
-		names = append(names, profileStorageInputName(name, p, itemInputs))
+		names = append(names, storageInputName(name, p, itemInputs))
 	}
 	slices.Sort(names)
 	return strings.Join(names, ", ")

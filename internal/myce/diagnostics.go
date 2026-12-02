@@ -20,7 +20,7 @@ var rejectionMessages = map[string]string{
 	"recovery_conflict":                     "recovery key already identifies different evidence; use a new key to append another record",
 	"recovery_verification_failed":          "recovery bytes are missing or do not match SHA-256 and size",
 	"recovery_unknown":                      "recovered result not found",
-	"native_workdir_containment":            "native isolation requires workdir beneath {work}; stage source with inputs or a profile",
+	"native_workdir_containment":            "native isolation requires workdir beneath {work}; stage source with inputs or an adapter entry",
 	"shared_queue_control_retry":            "queue control is waiting for the current coordinator or worker contact; retry the request",
 	scopedCoordinatorRequiredCode:           "send scoped credential requests directly to the current queue coordinator",
 	"shared_file_store_unready":             "shared queue file storage is unavailable; retry the request",
@@ -70,7 +70,7 @@ var rejectionMessages = map[string]string{
 	"job_environment_invalid":               "environment must identify one configured environment or supported lock_file recipe",
 	"job_environment_platform_mismatch":     "job platform and environment recipes have no compatible execution platform",
 	"job_placement_invalid":                 "allowed_machines must satisfy the project's placement policy",
-	"job_profile_invalid":                   "profile_memory requires a profile and SHA-256 identity",
+	"job_profile_invalid":                   "profile_memory requires an entry submission and SHA-256 identity",
 	"job_diagnostics_invalid":               "diagnostics must name known checks with valid settings",
 	"job_capacity_invalid":                  "needs must fit the project's configured capacity",
 	"request_stale":                         "attempt or input custody is stale; refresh before retrying",
@@ -201,7 +201,7 @@ func (c RuntimeCause) String() string {
 		if d := safeInputStagingPathDiagnostic(c.PathDiagnostic); d != nil {
 			text += "; " + d.String()
 			if d.Cause == "missing" {
-				text += "; NAS paths are relative to worker --checkpoint-root; import existing bytes with profile local: or myce file put"
+				text += "; NAS paths are relative to worker --checkpoint-root; import existing bytes with an entry local: or myce file put"
 			}
 		}
 	}

@@ -35,8 +35,9 @@ myce run --entry report --out accepted
   `pixi.lock`. The entry sends committed `HEAD`. Ignore
   `.mycelium/receipts/` and your output folder; other untracked files refuse
   the run.
-- Convert existing profiles with `myce adapter convert`. Use
-  `myce extension init FOLDER` to scaffold a version 1 extension for the
+- Profiles are retired: `myce run --profile` refuses. Move them to entries
+  once, as [setup](setup-project.md#existing-project) says.
+- Use `myce extension init FOLDER` to scaffold a version 1 extension for the
   local OS and architecture. Set the app command, check and outputs in
   `extension.yaml`, then run `myce extension check` on the target worker.
 - Jobs write results as relative files in their directory and declare them
@@ -88,7 +89,7 @@ Jobs must not start containers, so run the work natively with a locked environme
 For an inline command, put Mycelium flags before `--` and command arguments
 after it. `myce run --detach -- COMMAND` prints the job ID for `myce wait`.
 
-The submitter resolves the selected adapter entry or compatibility profile
+The submitter resolves the selected adapter entry
 into a job spec and packages its source. Before submitting, check where it can run:
 
 ```sh

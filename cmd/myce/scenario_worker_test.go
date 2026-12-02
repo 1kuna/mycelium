@@ -323,18 +323,6 @@ func runWorkerCancelScenario(t *testing.T, ctx context.Context, client scenario.
 func runWorkerSourceScenario(t *testing.T, client scenario.Client, root string, runCLI func(string, ...string) ([]byte, error)) {
 	for _, tc := range []struct{ kind, document string }{
 		{
-			"profile",
-			fmt.Sprintf(`name: source-staging
-project: scenarios
-source: {directory: source}
-run: {command: [sh, run.sh]}
-inputs: {input.txt: fixture.txt}
-needs: {cpu_cores: 1, memory_gb: 1}
-targets: [{os: %s, arch: %s, platform: cpu}]
-outputs: {result.txt: results}
-`, runtime.GOOS, runtime.GOARCH),
-		},
-		{
 			"adapter",
 			fmt.Sprintf(`project: scenarios
 entries:
@@ -362,46 +350,44 @@ entries:
 					t.Fatal(err)
 				}
 			}
-			if tc.kind == "adapter" {
-				for _, args := range [][]string{
-					{"spec", "check", "--resolve", "--entry", "stage", "--json", "adapter.yaml"},
-					{"portability", "--adapter", "adapter.yaml", "--entry", "stage", "--json"},
-				} {
-					out, err := runCLI(client.URL, args...)
-					if err != nil || !json.Valid(out) {
-						t.Fatalf("%s did not return a JSON review: %v\n%s", args[0], err, out)
-					}
-				}
-				before, err := os.ReadFile(filepath.Join(root, "adapter.yaml"))
-				if err != nil {
-					t.Fatal(err)
-				}
-				upstream, err := url.Parse(client.URL)
-				if err != nil {
-					t.Fatal(err)
-				}
-				proxy := httputil.NewSingleHostReverseProxy(upstream)
-				readOnly := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-					if r.Method == http.MethodGet && r.URL.Path == "/api/ping" || r.Method == http.MethodPost && r.URL.Path == "/api/resolve" {
-						proxy.ServeHTTP(w, r)
-						return
-					}
-					t.Errorf("doctor sent an unexpected request: %s %s", r.Method, r.URL.Path)
-					http.Error(w, "expected read-only diagnosis", http.StatusBadRequest)
-				}))
-				defer readOnly.Close()
-				out, err := runCLI(readOnly.URL, "doctor", "--project", "--adapter", "adapter.yaml", "--json")
-				var report struct{ State string }
-				if err != nil || json.Unmarshal(out, &report) != nil || report.State != "ready" {
-					t.Fatalf("project doctor: %v\n%s", err, out)
-				}
-				after, err := os.ReadFile(filepath.Join(root, "adapter.yaml"))
-				if err != nil || string(before) != string(after) {
-					t.Fatal("doctor changed adapter", err)
+			for _, args := range [][]string{
+				{"spec", "check", "--resolve", "--entry", "stage", "--json", "adapter.yaml"},
+				{"portability", "--adapter", "adapter.yaml", "--entry", "stage", "--json"},
+			} {
+				out, err := runCLI(client.URL, args...)
+				if err != nil || !json.Valid(out) {
+					t.Fatalf("%s did not return a JSON review: %v\n%s", args[0], err, out)
 				}
 			}
+			before, err := os.ReadFile(filepath.Join(root, "adapter.yaml"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			upstream, err := url.Parse(client.URL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			proxy := httputil.NewSingleHostReverseProxy(upstream)
+			readOnly := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodGet && r.URL.Path == "/api/ping" || r.Method == http.MethodPost && r.URL.Path == "/api/resolve" {
+					proxy.ServeHTTP(w, r)
+					return
+				}
+				t.Errorf("doctor sent an unexpected request: %s %s", r.Method, r.URL.Path)
+				http.Error(w, "expected read-only diagnosis", http.StatusBadRequest)
+			}))
+			defer readOnly.Close()
+			out, err := runCLI(readOnly.URL, "doctor", "--project", "--adapter", "adapter.yaml", "--json")
+			var report struct{ State string }
+			if err != nil || json.Unmarshal(out, &report) != nil || report.State != "ready" {
+				t.Fatalf("project doctor: %v\n%s", err, out)
+			}
+			after, err := os.ReadFile(filepath.Join(root, "adapter.yaml"))
+			if err != nil || string(before) != string(after) {
+				t.Fatal("doctor changed adapter", err)
+			}
 			dest := filepath.Join(root, tc.kind+"-outputs")
-			out, err := runCLI(client.URL, "run", "--"+tc.kind, tc.kind+".yaml", "--wait", "--out", dest)
+			out, err = runCLI(client.URL, "run", "--adapter", "adapter.yaml", "--wait", "--out", dest)
 			if err != nil {
 				t.Fatalf("run %s: %v\n%s", tc.kind, err, out)
 			}

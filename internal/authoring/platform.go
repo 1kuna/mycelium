@@ -20,7 +20,7 @@ func (e *PlatformError) Error() string {
 
 // Narrow the lowered recipe so native variants and plain commands share the
 // same boundary. Explicit targets remain constraints, including their OS/arch.
-func narrowEntryPlatform(p *Profile, platform string) error {
+func narrowEntryPlatform(p *SelectedEntry, platform string) error {
 	allows := func(candidate string) bool {
 		if p.Native != nil {
 			return slices.ContainsFunc(p.Native.Variants, func(v myce.ExtensionVariant) bool { return v.Target.Platform == candidate })

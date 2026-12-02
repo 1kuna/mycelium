@@ -10,25 +10,25 @@ import (
 
 // ReadAdapterEntry selects the recipe and tracks the authored file separately
 // from its source snapshot.
-func ReadAdapterEntry(file, entry string, platform *string) (Profile, string, []byte, error) {
+func ReadAdapterEntry(file, entry string, platform *string) (SelectedEntry, string, []byte, error) {
 	root, err := os.Getwd()
 	if err != nil {
-		return Profile{}, "", nil, err
+		return SelectedEntry{}, "", nil, err
 	}
 	if file == "" {
 		file = filepath.Join(root, ".mycelium", "adapter.yaml")
 	}
 	abs, err := filepath.Abs(file)
 	if err != nil {
-		return Profile{}, "", nil, err
+		return SelectedEntry{}, "", nil, err
 	}
 	data, err := os.ReadFile(abs)
 	if err != nil {
-		return Profile{}, "", nil, submissionError(64, "adapter_invalid: cannot read adapter")
+		return SelectedEntry{}, "", nil, submissionError(64, "adapter_invalid: cannot read adapter")
 	}
 	a, err := DecodeAdapter(data)
 	if err != nil {
-		return Profile{}, "", nil, submissionError(64, "adapter_invalid: "+err.Error())
+		return SelectedEntry{}, "", nil, submissionError(64, "adapter_invalid: "+err.Error())
 	}
 	var platforms []string
 	if platform != nil {
@@ -40,7 +40,7 @@ func ReadAdapterEntry(file, entry string, platform *string) (Profile, string, []
 		if !errors.As(err, &invalidPlatform) {
 			err = submissionError(64, "adapter_invalid: "+err.Error())
 		}
-		return Profile{}, "", nil, err
+		return SelectedEntry{}, "", nil, err
 	}
 	if rel, err := filepath.Rel(root, abs); err == nil && jobfiles.PortablePath(rel) {
 		p.Source.AdapterFile = rel

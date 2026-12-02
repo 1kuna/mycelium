@@ -87,7 +87,7 @@ entries:
 
 func TestAdapterNativeRecipeBeforeResultWrapping(t *testing.T) {
 	e := Entry{Spec: myce.Spec{Run: myce.RunSpec{Command: []string{"echo", "work"}}, Needs: myce.ResourceNeeds{MemoryGB: 1, Platform: myce.Platform{Required: []string{"cuda"}}}, Targets: []myce.ExecutionTarget{{OS: "linux", Arch: "amd64", Platform: "cuda"}}}, Checks: Checks{Result: []string{"true"}, Qualification: []string{"echo", "qualification"}}, Baselines: map[string]myce.ExtensionBaseline{"extension:work": {}}}
-	lower := func(entry Entry) (Profile, error) {
+	lower := func(entry Entry) (SelectedEntry, error) {
 		p, _, err := SelectEntry(Adapter{Project: "fixture", Default: "work", Entries: map[string]Entry{"work": entry}}, "")
 		return p, err
 	}
@@ -127,22 +127,8 @@ func TestAdapterNativeRecipeBeforeResultWrapping(t *testing.T) {
 	}
 }
 
-func TestProfileRequirementReasonsResolveAndAdapterSchema(t *testing.T) {
-	root := t.TempDir()
-	dir := filepath.Join(root, ".mycelium", "profiles")
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		t.Fatal(err)
-	}
-	path := filepath.Join(dir, "work.yaml")
-	profile := `name: work
-project: example
-class: experiment
-source: {directory: source}
-run: {command: [echo, ok]}
-needs: {cpu_cores: 1, memory_gb: 1}
-targets: [{os: linux, arch: amd64, platform: cpu}]
-check: [true]
-`
+func TestEntryRequirementReasonsResolve(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "adapter.yaml")
 	for _, tc := range []struct {
 		name, value string
 		valid       bool
@@ -152,20 +138,15 @@ check: [true]
 		{"nested value", "{host: [invalid]}", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if err := os.WriteFile(path, []byte(profile+"requirement_reasons: "+tc.value+"\n"), 0600); err != nil {
-				t.Fatal(err)
-			}
-			p, _, _, err := ReadProfile(path)
 			adapter := strings.Replace(testCPUAdapter, "    source:", "    requirement_reasons: "+tc.value+"\n    source:", 1)
-			_, adapterErr := DecodeAdapter([]byte(adapter))
-			if (err == nil) != tc.valid || (adapterErr == nil) != tc.valid {
-				t.Fatalf("profile: %v; adapter: %v", err, adapterErr)
+			if _, err := DecodeAdapter([]byte(adapter)); (err == nil) != tc.valid {
+				t.Fatalf("adapter: %v", err)
 			}
 			if !tc.valid {
 				return
 			}
-			if p.RequirementReasons["host"] != "approved parity check" {
-				t.Fatal(p.RequirementReasons)
+			if err := os.WriteFile(path, []byte(adapter), 0600); err != nil {
+				t.Fatal(err)
 			}
 			request, _, err := ResolveInput(path, "", "", true)
 			if err != nil || request.RequirementReasons["host"] != "approved parity check" {

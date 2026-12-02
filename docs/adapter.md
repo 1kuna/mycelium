@@ -8,7 +8,7 @@ with `myce run --entry NAME`.
 | One installed command | `myce run -- CMD` |
 | Reusable project work | `myce init`, then `myce run --entry NAME --wait --out DIR` |
 | A spec built in code | `myce submit job.yaml` or Python `client.submit(spec)` ([jobs](jobs.md)) |
-| Existing profile | `myce run --profile NAME` |
+| A retired profile | [Move it to an entry](#move-profiles-to-entries) |
 | Native implementations per backend, qualified against a recorded baseline | An [extension](#write-an-extension) |
 
 ## Project instruction file
@@ -141,7 +141,7 @@ Rerunning the same command adopts the same job and fetches again. Exit codes
 | `1`–`255` | The command's own failing exit code |
 | `1` | Failed or cancelled without a command exit code |
 | `126` | Detached (Ctrl-C, SIGTERM, parent exit); the job continues |
-| `64` | Invalid flags, profile or source |
+| `64` | Invalid flags, entry or source |
 | `65` | Intent conflict or queue refusal |
 | `69` | Queue, upload or authority unavailable (including `input_import_failed`) |
 | `75` | Temporarily busy (for example `submission_busy`) |
@@ -166,12 +166,6 @@ myce init --resumable --entry train -- python train.py
 `--python 3.X`); `--lock` chooses when both exist. Repeat `--output` for files,
 folders or quoted globs. It never overwrites an existing adapter and never
 submits. See the [fresh-project journey](../skills/mycelium/setup-project.md#try-a-fresh-project-on-a-laptop).
-
-## Project profiles
-
-`myce run --profile NAME` reads `.mycelium/profiles/NAME.yaml`: ordinary job
-YAML plus `source` and `check`, submitted through the same receipt path. Convert
-profiles to entries with [`myce adapter convert`](#convert-profiles-and-extensions).
 
 ## Completion notification
 
@@ -299,18 +293,64 @@ outputs: {output.json: results}
 picks a qualified implementation and records its exact name, version and digest
 on every attempt. Production widening needs output parity on each target.
 
-## Convert profiles and extensions
+## Move profiles to entries
 
-```sh
-myce adapter convert --profile .mycelium/profiles/gate-full.yaml \
-  --out .mycelium/adapter.new.yaml            # prints a plan
-myce adapter convert --profile .mycelium/profiles/gate-full.yaml \
-  --out .mycelium/adapter.new.yaml --apply    # writes it
-```
+Profiles (`.mycelium/profiles/NAME.yaml`, `myce run --profile`) are retired
+([MY-22](DECISIONS.md#my-22)); `myce run --profile` now refuses with exit 64.
+Each project still holding profiles makes this one change, from the project
+root:
 
-`--profile` and `--extension DIR` repeat; extension-only conversion needs
-`--project`. Non-production targets are dropped (`--keep-targets` keeps them).
-Conversion never overwrites a file, switches callers or changes saved jobs.
+1. First, with the old CLI and the original profile, rerun any submission
+   whose outcome you don't know (`submission unconfirmed` or
+   `input_import_failed`) with its original key until it returns a job.
+   Conversion changes the default key, and reusing an old key from the same
+   checkout refuses with `submission_key_conflict` (exit 65), because the
+   local receipt holds the profile's intent.
+2. Convert every profile into one new file. The first command prints the
+   plan, the second writes it:
+
+   ```sh
+   myce adapter convert --profile .mycelium/profiles/a.yaml --profile .mycelium/profiles/b.yaml \
+     --out .mycelium/converted.yaml
+   myce adapter convert --profile .mycelium/profiles/a.yaml --profile .mycelium/profiles/b.yaml \
+     --out .mycelium/converted.yaml --apply
+   ```
+
+   Every field carries over, targets included, so each job places as it
+   did. Remove targets afterwards only where the job really runs anywhere
+   ([MY-26](DECISIONS.md#my-26)).
+3. Move the converted entries under `entries:` in `.mycelium/adapter.yaml`,
+   skipping any entry that file already has, then delete `converted.yaml` and
+   `.mycelium/profiles/`.
+4. Replace each caller:
+
+   | Before | After |
+   | --- | --- |
+   | `myce run --profile NAME ARGS` | `myce run --entry ENTRY ARGS` |
+   | `myce spec check --resolve .mycelium/profiles/NAME.yaml` | `myce spec check --resolve --entry ENTRY .mycelium/adapter.yaml` |
+   | `profile_*` refusal codes | `entry_*` (same meaning) |
+
+   `ENTRY` is the profile's `name:` lowercased. The conversion prints each
+   one. Arguments after `--`, `--input`, `--key`, `--class`, `--deadline`,
+   `--supersedes`, `--wait` and `--out` work the same.
+
+Job names and projects are unchanged, so learned memory and history carry
+over. After the switch, use new keys: a converted entry gets a new default
+key, and an old explicit `--key` refuses as in step 1. Queued and running jobs
+are not affected.
+
+**Generated profiles.** A tool that writes a profile file per run (YAML or
+JSON, anywhere on disk) and submits it with `myce run --profile FILE` should
+write an adapter file instead. Use the same fields, with `project` at the
+top, the job under `entries: {KEY: ...}`, and `check` renamed to
+`checks: {result: [...]}`. Submit it with `myce run --adapter FILE --entry KEY`
+from the same working directory as before, since relative paths resolve
+from there. Until the tool changes, `myce adapter convert --profile FILE --out
+FILE.adapter.yaml --apply` converts one generated file the same way.
+
+`myce adapter convert --extension DIR` turns an extension folder into an
+entry the same way. Extension-only conversion needs `--project`. Conversion
+never overwrites a file, switches callers or changes saved jobs.
 
 ## Debug a failed job
 

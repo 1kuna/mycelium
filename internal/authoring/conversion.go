@@ -26,7 +26,6 @@ type ConversionOptions struct {
 	Root, Project, Default, Output string
 	Sources                        []ConversionSource
 	Targets                        []myce.ExecutionTarget
-	KeepTargets                    bool
 }
 
 type Conversion struct {
@@ -43,7 +42,7 @@ func (e *ConversionRefused) Error() string {
 
 // ConvertAdapter plans a conversion of explicitly named authoring inputs.
 func ConvertAdapter(ctx context.Context, options ConversionOptions) (Conversion, error) {
-	root, output := options.Root, options.Output
+	root, output := filepath.Clean(options.Root), options.Output
 	project, def := options.Project, options.Default
 	sources, targets := slices.Clone(options.Sources), slices.Clone(options.Targets)
 	// Sort both sources and supplied legacy alternatives so flag order cannot
@@ -70,7 +69,7 @@ func ConvertAdapter(ctx context.Context, options ConversionOptions) (Conversion,
 		var sourceErrors []error
 		var notes []string
 		if source.Kind == "profile" {
-			name, sourceProject, entry, notes, sourceErrors = convertAdapterProfile(root, source.Path, options.KeepTargets)
+			name, sourceProject, entry, notes, sourceErrors = convertAdapterProfile(root, source.Path)
 		} else {
 			name, entry, sourceErrors = convertAdapterExtension(root, source.Path, targets, usedTargets)
 		}
@@ -193,19 +192,37 @@ func readConversionYAML(path string, value any) (map[string]any, error) {
 	return authored, err
 }
 
+// legacyProfile is the retired profile grammar, read only to convert it.
+// Delete it with the converter's --profile source once consumers converted.
+type legacyProfile struct {
+	myce.Spec   `yaml:",inline"`
+	Source      jobfiles.Source `yaml:"source"`
+	Check       []string        `yaml:"check"`
+	MemoryClass string          `yaml:"memory_class,omitempty"`
+}
+
 // convertAdapterProfile emits the minimal entry: fields equal to the adapter
 // defaults (name, class experiment, default needs, source git HEAD, no check)
-// are omitted, and non-production targets are dropped unless keepTargets.
-func convertAdapterProfile(root, path string, keepTargets bool) (string, string, map[string]any, []string, []error) {
-	var p Profile
+// are omitted. Targets are kept so the converted job places as before.
+func convertAdapterProfile(root, path string) (string, string, map[string]any, []string, []error) {
+	var p legacyProfile
 	entry, err := readConversionYAML(path, &p)
 	if err != nil {
 		return "", "", nil, nil, []error{err}
 	}
 	var problems []error
 	var notes []string
-	if !ValidName(p.Name) {
-		problems = append(problems, errors.New("profile name must be a valid entry name; no filename-derived name is guessed"))
+	// Fold advanced values as the old reader did, so every decision below
+	// sees the effective field; nestAdvancedKeys keeps that precedence.
+	nested := p.Spec.Advanced
+	if _, err := p.Spec.FoldAdvanced(); err != nil {
+		problems = append(problems, err)
+	}
+	// The entry key is the lowercased job name; an entry name: keeps the exact
+	// job name, so learned memory and status history carry over.
+	key := strings.ToLower(p.Name)
+	if !ValidName(key) {
+		problems = append(problems, errors.New("profile name must be a valid entry name once lowercased; no filename-derived name is guessed"))
 	}
 	if p.Project == "" || len(p.Run.Command) == 0 || p.Run.Command[0] == "" || len(p.Check) > 0 && p.Check[0] == "" {
 		problems = append(problems, errors.New("profile requires project and run.command (check, class, needs, targets and source are optional)"))
@@ -253,10 +270,19 @@ func convertAdapterProfile(root, path string, keepTargets bool) (string, string,
 				relocate(inputs, name)
 			}
 		}
+		if shared, ok := entry["shared_inputs"].(map[string]any); ok {
+			for _, input := range shared {
+				if input, ok := input.(map[string]any); ok {
+					relocate(input, "local")
+				}
+			}
+		}
 	}
 	delete(entry, "project")
 	delete(entry, "check")
-	delete(entry, "name") // The entry key is the job name.
+	if key == p.Name {
+		delete(entry, "name") // The entry key is the job name.
+	}
 	if len(p.Check) > 0 {
 		entry["checks"] = map[string]any{"result": p.Check}
 	}
@@ -271,27 +297,14 @@ func convertAdapterProfile(root, path string, keepTargets bool) (string, string,
 	} else if modes == 0 {
 		notes = append(notes, "no source -> git HEAD (adapter default)")
 	}
-	if len(p.Targets) > 0 && !keepTargets && !IsProduction(p.Spec) {
-		delete(entry, "targets")
-		var dropped []string
-		for _, t := range p.Targets {
-			dropped = append(dropped, t.OS+"/"+t.Arch+"/"+t.Platform)
-		}
-		notes = append(notes, "targets "+strings.Join(dropped, ", ")+" dropped: a non-production entry runs wherever its needs fit (--keep-targets pins them)")
-	}
-	nestAdvancedKeys(entry)
+	nestAdvancedKeys(entry, nested)
 	if err := validateConvertedEntry(entry); err != nil {
 		problems = append(problems, err)
 	}
 	if IsProduction(p.Spec) && len(p.Targets) == 0 && !myce.WantsCommandDiscovery(p.Spec) {
 		problems = append(problems, errors.New(ProductionTargetsRequired))
 	}
-	for _, target := range p.Targets {
-		if !ValidName(target.OS) || !ValidName(target.Arch) || !myce.ValidPlatform(target.Platform) {
-			problems = append(problems, errors.New("profile targets require exact OS/arch/platform; no targets are guessed"))
-		}
-	}
-	return p.Name, p.Project, entry, notes, problems
+	return key, p.Project, entry, notes, problems
 }
 
 func convertAdapterExtension(root, folder string, targets []myce.ExecutionTarget, used map[myce.ExecutionTarget]bool) (string, map[string]any, []error) {
@@ -375,7 +388,7 @@ func convertAdapterExtension(root, folder string, targets []myce.ExecutionTarget
 			delete(entry, field)
 		}
 	}
-	nestAdvancedKeys(entry)
+	nestAdvancedKeys(entry, nil)
 	if err := validateConvertedEntry(entry); err != nil {
 		problems = append(problems, err)
 	}
@@ -383,16 +396,23 @@ func convertAdapterExtension(root, folder string, targets []myce.ExecutionTarget
 }
 
 // Converted entries write settings with good defaults under advanced (MY-54).
-func nestAdvancedKeys(entry map[string]any) {
+// As in myce.Spec.FoldAdvanced, a set advanced value wins over the top-level
+// one (a conflicting pair was already refused), and a zero one yields to it.
+func nestAdvancedKeys(entry map[string]any, nested *myce.Advanced) {
 	advanced, _ := entry["advanced"].(map[string]any)
-	for _, key := range myce.AdvancedKeys() {
-		if value, ok := entry[key]; ok {
-			if advanced == nil {
-				advanced = map[string]any{}
-			}
-			advanced[key] = value
-			delete(entry, key)
+	for i, key := range myce.AdvancedKeys() {
+		value, ok := entry[key]
+		if !ok {
+			continue
 		}
+		delete(entry, key)
+		if nested != nil && !reflect.ValueOf(*nested).Field(i).IsZero() {
+			continue
+		}
+		if advanced == nil {
+			advanced = map[string]any{}
+		}
+		advanced[key] = value
 	}
 	if advanced != nil {
 		entry["advanced"] = advanced

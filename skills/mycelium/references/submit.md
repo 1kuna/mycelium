@@ -11,8 +11,6 @@ Detail for "Submit" in [the guide](../SKILL.md#1-submit).
   accelerator.
 - **Job file:** `myce submit FILE`, or Python `client.submit(spec)`, for specs
   you build in code.
-- **Compatibility profile:** `myce run --profile NAME`;
-  `myce adapter convert` turns profiles into entries.
 
 Put requirements, class, command and files at the top level of an entry or
 spec, and opt-ins under [`advanced`](https://github.com/1kuna/mycelium/blob/main/docs/jobs.md#advanced-settings).
