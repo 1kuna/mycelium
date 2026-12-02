@@ -152,8 +152,8 @@ func (w Worker) sampleHeartbeatHostMemory(ctx context.Context, m *Machine, guard
 	return gate
 }
 func (a *attemptSupervisor) update(w Worker, d AttemptDirective, connected, admissionBlocked bool) {
-	// Scarce-host yield is provisional until its delivery authorization. It
-	// may be withdrawn while the exact process continues running normally.
+	// A previous-release queue may withdraw a scarce-host yield until the
+	// worker asks to deliver it, while the process continues normally.
 	if d.Stop && (d.UserCancel || !scarceYieldStop(d.PriorityStop)) {
 		a.stopAdmission()
 	}
@@ -171,6 +171,8 @@ func (a *attemptSupervisor) update(w Worker, d AttemptDirective, connected, admi
 	}
 }
 
+// A previous-release queue authorizes a scarce-host stop just before delivery;
+// the current queue allows the exact attempt it is stopping.
 func (a *attemptSupervisor) authorizeYieldStop(ctx context.Context, w Worker) (bool, error) {
 	var authorization struct {
 		Allowed bool `json:"allowed"`
@@ -178,12 +180,13 @@ func (a *attemptSupervisor) authorizeYieldStop(ctx context.Context, w Worker) (b
 	identity := Result{Machine: w.Machine.ID, Session: a.job.Session, Execution: Execution{ID: a.job.ID, Attempt: a.job.Attempt}}
 	err := w.Client.Call(ctx, "POST", "/api/workers/yield-stop", identity, &authorization)
 	if err == nil && authorization.Allowed {
-		// Successful authorization is durable stop custody, before persistence
-		// or signal delivery can block. Reconnect never clears this latch.
+		// Authorization is durable stop custody, before persistence or signal
+		// delivery can block. Reconnect never clears this latch.
 		a.stopAdmission()
 	}
 	return err == nil && authorization.Allowed, err
 }
+
 func (a *attemptSupervisor) run(ctx context.Context) {
 	defer close(a.done)
 	a.mu.Lock()
@@ -226,7 +229,7 @@ func (a *attemptSupervisor) run(ctx context.Context) {
 				p.custodian.detach()
 				return
 			}
-			p.stop(initial.Clock.Now(), 0, true)
+			p.deliver(initial.Clock.Now(), workerStop{kill: true})
 			wake := time.NewTicker(10 * time.Millisecond)
 			defer wake.Stop()
 			var f workerFinish
@@ -438,7 +441,7 @@ func (a *attemptSupervisor) run(ctx context.Context) {
 					finish(err)
 					return
 				}
-				p.applyStop(now, time.Duration(max(0, d.GraceSeconds)*float64(time.Second)), d.Kill, d.UserCancel, d.SaveAndExit, d.MoveReason)
+				p.deliver(now, workerStop{grace: time.Duration(max(0, d.GraceSeconds) * float64(time.Second)), kill: d.Kill, userCancel: d.UserCancel, save: d.SaveAndExit, reason: d.MoveReason})
 			}
 		}
 		activeJob := a.job
@@ -573,7 +576,7 @@ func (a *attemptSupervisor) run(ctx context.Context) {
 			publicationStarted = w.Clock.Now()
 			var err error
 			resultReady := p == nil && s.state.Result != nil
-			move := resultReady && (d.MoveReason != "" || s.state.Result.ownerStopReason() != "" || scarceYieldStop(s.state.Result.PriorityStop))
+			move := resultReady && (d.MoveReason != "" || s.state.Result.ownerStopReason() != "")
 			finalFileGeneration := activeJob.Spec.localFiles() && !d.UserCancel
 			stopWithoutPublication := d.Stop && d.Kill && !move && !finalFileGeneration
 			var resultAcknowledged, discarded bool
@@ -735,7 +738,7 @@ func (a *attemptSupervisor) run(ctx context.Context) {
 				return
 			}
 			if stale(err) && p != nil {
-				p.stop(now, 0, true)
+				p.deliver(now, workerStop{kill: true})
 			}
 			if err != nil && !errors.Is(err, errCheckpointIOPending) {
 				a.publication.failed(err)

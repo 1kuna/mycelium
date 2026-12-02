@@ -351,11 +351,11 @@ func (q *Queue) withdrawUnavailable(m *Machine) {
 	for _, j := range q.liveJobs() {
 		if j.Machine == m.ID && j.Session == m.Session && j.State == "running" {
 			reason := "capacity unavailable"
-			move := moveUnavailable
+			cause := causeUnavailable
 			if a := machineAvailability(m); a != nil {
 				reason = a.Reason
 				if a.freezeForOwner() {
-					move = moveOwnerReturn
+					cause = causeOwnerReturn
 				}
 				// New workers own presence control independently of check-ins. Leave
 				// battery and thermal withdrawal in force for unfrozen attempts.
@@ -364,7 +364,7 @@ func (q *Queue) withdrawUnavailable(m *Machine) {
 					continue
 				}
 			}
-			q.requestMove(j, move, "hypha waiting: "+reason)
+			q.moveAttempt(j, moveOrder{cause: cause, why: "hypha waiting: " + reason})
 		}
 	}
 	// Pinning never overrides owner availability. In-flight calls fail/retry.

@@ -305,20 +305,7 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 		if old != nil && old.Session != m.Session && c.Fresh {
 			for _, j := range q.liveJobs() {
 				if j.Machine == m.ID && j.Session == old.Session && (j.State == "running" || j.State == "stopping") {
-					q.touchJob(j.ID)
-					if cancelled(j) {
-						q.finishCancellation(j)
-						continue
-					}
-					if q.launchCapacityPending(j) {
-						q.requeueLaunchCapacity(j)
-						continue
-					}
-					if j.State == "running" {
-						j.Losses++
-						q.chargeLoss(j)
-					}
-					q.retry(j, "worker restarted after cleaning old processes")
+					q.settleGone(j, causeRestart, "worker restarted after cleaning old processes")
 				}
 			}
 		}
@@ -518,7 +505,7 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 		if m.Leaving {
 			for _, j := range q.liveJobs() {
 				if j.Machine == m.ID && j.Session == m.Session && j.Spec.Resumable {
-					q.requestMove(j, moveLeave, "machine leaving")
+					q.moveAttempt(j, moveOrder{cause: causeLeave, why: "machine leaving"})
 				}
 			}
 		}

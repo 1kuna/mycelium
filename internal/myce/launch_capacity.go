@@ -104,10 +104,7 @@ func (q *Queue) waitLaunchCapacity(j *Job, r Result) {
 	if j.State == "queued" && r.ExecutionCause.Admission != nil && r.ExecutionCause.Admission.Subcheck == memoryWaitReason {
 		j.Reason = memoryWaitReason
 		j.StartCapacityWaiting = !absoluteStartBy(j)
-		if j.Starts > 0 {
-			j.Starts--
-			j.AdmissionRequeues++
-		}
+		refundStart(j)
 	}
 }
 

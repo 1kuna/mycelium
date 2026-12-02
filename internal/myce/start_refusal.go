@@ -60,18 +60,27 @@ func (q *Queue) requeueStartRefusal(j *Job) {
 	if caller {
 		j.Spec.StartBy = refusedStartBy(deadline, assigned, q.clock.Now())
 	}
-	if j.State != "queued" {
+	if !refundStart(j) {
 		return // Cancelled or failed by requeue: keep the recorded ending.
-	}
-	if j.Starts > 0 {
-		j.Starts--
-		j.AdmissionRequeues++
 	}
 	for i := range j.AttemptHistory {
 		if h := &j.AttemptHistory[i]; h.Attempt == attempt && h.Machine == machine && h.Session == session {
 			admissionRequeueOutcome(h)
 		}
 	}
+}
+
+// refundStart gives back the start of a requeued attempt that the queue's own
+// admission took back. It reports whether the job is queued again.
+func refundStart(j *Job) bool {
+	if j.State != "queued" {
+		return false
+	}
+	if j.Starts > 0 {
+		j.Starts--
+		j.AdmissionRequeues++
+	}
+	return true
 }
 
 func admissionRequeueOutcome(o *AttemptOutcome) {

@@ -202,6 +202,8 @@ func (w Worker) finishFileResultContext(ctx context.Context, j Job, result Resul
 	if err != nil && !stale(err) {
 		return result, err
 	}
+	// A previous-release queue resumes a scarce-host yield only from this
+	// reported final generation; the current queue does not read it.
 	if scarceYieldStop(result.PriorityStop) && j.Spec.Resumable && !result.ReleasePending {
 		if !j.FileTransport {
 			generation, err = checkpointProgress(attemptCheckpoint(j))

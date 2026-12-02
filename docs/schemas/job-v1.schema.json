@@ -6291,9 +6291,6 @@
         "generation": {
           "type": "integer"
         },
-        "hold": {
-          "type": "string"
-        },
         "machine": {
           "type": "string"
         },

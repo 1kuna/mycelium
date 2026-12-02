@@ -269,11 +269,25 @@ func (p *process) cancelStarting() {
 	}
 }
 
-func (p *process) stop(now time.Time, grace time.Duration, kill bool) {
-	p.stopDirective(now, grace, kill, false)
+// workerStop is one stop of a local process. Queue directives, local moves,
+// owner return, wall time and service shutdown all deliver through deliver.
+type workerStop struct {
+	grace      time.Duration
+	kill       bool
+	userCancel bool
+	save       bool       // ask a local_files job to save at its next safe point
+	reason     MoveReason // the move cause; "" without save is a plain stop
+	service    bool       // the worker service is shutting down, not this attempt
 }
-func (p *process) moveLocally(now time.Time, reason MoveReason, save bool) {
-	p.applyStop(now, p.localMoveGrace(), false, false, save, reason)
+
+func (p *process) deliver(now time.Time, s workerStop) {
+	if s.service && p.custodian != nil {
+		return // The service owns the connection, not this detached execution.
+	}
+	p.cancelStarting()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.deliverLocked(now, s)
 }
 
 func (p *process) localMoveGrace() time.Duration {
@@ -286,30 +300,40 @@ func (p *process) localMoveGrace() time.Duration {
 	return 0
 }
 
-func (p *process) applyStop(now time.Time, grace time.Duration, kill, userCancel, saveAndExit bool, reason MoveReason) {
-	if userCancel || reason == "" && !saveAndExit {
-		p.stopDirective(now, grace, kill, userCancel)
-		return
-	}
-	p.cancelStarting()
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.deliverMoveLocked(now, grace, kill, saveAndExit, reason)
-}
-
-func (p *process) deliverMoveLocked(now time.Time, grace time.Duration, kill, save bool, reason MoveReason) {
-	if p.userCancel {
-		return
-	}
+func (p *process) deliverLocked(now time.Time, s workerStop) {
 	if p.stopAdmission != nil {
 		p.stopAdmission()
 	}
-	if reason != "" {
-		p.moveReason = reason
+	grace, kill := s.grace, s.kill
+	if p.xpu && (s.userCancel || p.userCancel) {
+		// A cancel is not a stop group, so stopLocked's accelerator grace does
+		// not cover it. An XPU kernel has no safe point we can prove: give it
+		// the full stop grace from the first request, however short a later
+		// deadline is.
+		first := now
+		if !p.stopRequested.IsZero() {
+			first = p.stopRequested
+		}
+		grace = max(grace, first.Add(StopGrace).Sub(now))
+		kill = kill && grace <= 0
 	}
-	p.polite = p.polite || reason == moveUnavailable
+	if s.service || s.userCancel || s.reason == "" && !s.save {
+		p.shutdown = p.shutdown || s.service
+		p.userCancel = p.userCancel || s.userCancel
+		p.moveReason, p.moveSave = "", false
+		p.stopGroup = (s.service || p.job.ID != "") && !p.job.Spec.Needs.cpuOnly() && !p.userCancel
+		p.stopLocked(now, grace, kill && !s.service)
+		return
+	}
+	if p.userCancel {
+		return
+	}
+	if s.reason != "" {
+		p.moveReason = s.reason
+	}
+	p.polite = p.polite || s.reason == moveUnavailable
 	p.stopGroup = p.ownerStop == ownerPressureStop || p.job.ID != "" && !p.job.Spec.Needs.cpuOnly()
-	save = save && p.job.Spec.localFiles() && (p.custodian == nil || p.custodian.snapshot().SaveAndExit)
+	save := s.save && p.job.Spec.localFiles() && (p.custodian == nil || p.custodian.snapshot().SaveAndExit)
 	p.moveSave = save
 	if save {
 		kill = false
@@ -345,33 +369,6 @@ func (p *process) deliverMoveLocked(now time.Time, grace time.Duration, kill, sa
 	p.stopLocked(now, grace, kill)
 }
 
-func (p *process) stopService(now time.Time, grace time.Duration) {
-	if p.custodian != nil {
-		return // The service owns the connection, not this detached execution.
-	}
-	p.cancelStarting()
-	if p.stopAdmission != nil {
-		p.stopAdmission()
-	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.shutdown = true
-	p.moveReason, p.moveSave = "", false
-	p.stopGroup = !p.job.Spec.Needs.cpuOnly() && !p.userCancel
-	p.stopLocked(now, grace, false)
-}
-func (p *process) stopDirective(now time.Time, grace time.Duration, kill, userCancel bool) {
-	p.cancelStarting()
-	if p.stopAdmission != nil {
-		p.stopAdmission()
-	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.userCancel = p.userCancel || userCancel
-	p.moveReason, p.moveSave = "", false
-	p.stopGroup = p.job.ID != "" && !p.job.Spec.Needs.cpuOnly() && !p.userCancel
-	p.stopLocked(now, grace, kill)
-}
 func (p *process) enforceGrace(now time.Time) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -1424,7 +1421,7 @@ func (w Worker) startContext(ctx context.Context, s *workerStore, j Job) (starte
 			return p.saveOutcome(p.outcome)
 		}, func(exit *memberExit) { w.captureSignalEvidencePID(childPID, cmd.Dir, exit, true, signalScope) })
 		if !j.Spec.Needs.cpuOnly() {
-			p.stop(w.Clock.Now(), acceleratorStopGrace(w.AcceleratorStopGrace), false)
+			p.deliver(w.Clock.Now(), workerStop{grace: acceleratorStopGrace(w.AcceleratorStopGrace)})
 		}
 		p.waitStopGrace(w.Clock, cmd.Process.Pid, 0)
 		p.mu.Lock()

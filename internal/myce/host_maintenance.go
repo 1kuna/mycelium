@@ -148,20 +148,9 @@ func (q *Queue) maintenanceHold(host string) *Hold {
 	return h
 }
 
-func plannedMaintenanceStop(j *Job) bool {
-	return maintenanceStoppedCopy(j) != nil
-}
-
 func maintenanceStoppedCopy(j *Job) *Copy {
-	for i := range j.Copies {
-		c := &j.Copies[i]
-		if c.Attempt == j.Attempt && c.Machine == j.Machine && c.Session == j.Session {
-			switch c.StopCause {
-			case maintenanceStopCause, deviceMaintenanceStopCause, reservationStopCause:
-				return c
-			}
-			break
-		}
+	if c := currentAttemptCopy(j); c != nil && moveCauses[c.StopCause].operator {
+		return c
 	}
 	return nil
 }
@@ -379,10 +368,10 @@ func boundStop(at **time.Time, deadline time.Time) {
 }
 
 func (q *Queue) maintainHostObligation(p HostObligation, deadline *time.Time) {
-	q.maintainHostObligationFor(p, deadline, moveMaintenance)
+	q.maintainHostObligationFor(p, deadline, maintenanceStopCause)
 }
 
-func (q *Queue) maintainHostObligationFor(p HostObligation, deadline *time.Time, reason MoveReason) {
+func (q *Queue) maintainHostObligationFor(p HostObligation, deadline *time.Time, cause string) {
 	switch {
 	case p.Launch != nil && !p.Launch.Started:
 		delete(q.s.PreparationPlans, p.Launch.Attempt)
@@ -429,19 +418,9 @@ func (q *Queue) maintainHostObligationFor(p HostObligation, deadline *time.Time,
 			return
 		}
 		if !cancelled(j) && (deadline != nil || j.StartedAt == nil) {
-			q.stopBatchForMaintenance(j, maintenanceStopCause, reason)
+			q.moveAttempt(j, moveOrder{cause: cause, why: maintenanceStopCause})
 		}
 		q.retainRelease(j)
-	}
-}
-
-func (q *Queue) stopBatchForMaintenance(j *Job, cause string, reason MoveReason) {
-	if j.State != "running" {
-		return
-	}
-	q.requestMove(j, reason, cause)
-	if c := currentAttemptCopy(j); c != nil && c.StopCause == "" {
-		c.StopCause = cause
 	}
 }
 

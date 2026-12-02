@@ -227,7 +227,7 @@ func TestNativeIsolationLinuxWorkerSiblingAndControl(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		t.Cleanup(func() { p.stop(w.Clock.Now(), 0, true) })
+		t.Cleanup(func() { p.deliver(w.Clock.Now(), workerStop{kill: true}) })
 		return p, store
 	}
 	sibling, siblingStore := start([]string{"/bin/sh", "-c", `printf sibling >secret; printf sibling >"$TMPDIR/secret"; touch ready; while :; do sleep 0.05; done`}, nil)
@@ -243,7 +243,7 @@ func TestNativeIsolationLinuxWorkerSiblingAndControl(t *testing.T) {
 		return err == nil
 	})
 	defer func() {
-		sibling.stop(w.Clock.Now(), 0, true)
+		sibling.deliver(w.Clock.Now(), workerStop{kill: true})
 		select {
 		case finish := <-sibling.done:
 			if finish.err != nil || finish.result.ReleasePending {

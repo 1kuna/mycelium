@@ -201,7 +201,7 @@ func nativeStartWithListener(t *testing.T, spec Spec, platform string, probe fun
 	run := &nativeTestRun{p: p, w: w, s: store, q: q, j: j, dir: p.job.Spec.Run.Workdir, calls: calls}
 	t.Cleanup(func() {
 		if !run.finished {
-			p.stop(w.Clock.Now(), 0, true)
+			p.deliver(w.Clock.Now(), workerStop{kill: true})
 			select {
 			case <-p.done:
 			case <-time.After(testWaitTimeout):

@@ -72,12 +72,6 @@ func (a API) workerEvent(w http.ResponseWriter, r *http.Request) {
 			if e.MoveReason != "" {
 				e.Cursor += ":" + string(e.MoveReason)
 			}
-			if scarceYieldStop(e.PriorityStop) && !e.UserCancel {
-				j := q.s.Jobs[id]
-				if j != nil && yieldMatches(j) && !j.ScarceHostYield.Authorized {
-					return
-				}
-			}
 			if e.PriorityStop != nil {
 				e.Cursor += ":" + e.PriorityStop.Demand
 			}
@@ -211,14 +205,14 @@ func (c *processControl) apply() {
 	}
 	for key, p := range c.processes {
 		if !p.controlOwner(now, availability) && !availability.Available {
-			p.moveLocally(now, moveUnavailable, false)
+			p.deliver(now, workerStop{grace: p.localMoveGrace(), reason: moveUnavailable})
 		}
 		service := c.service || c.serviceStop != nil && c.serviceStop.Err() != nil
 		if c.leaving {
 			if service {
-				p.stopService(now, StopGrace)
+				p.deliver(now, workerStop{grace: StopGrace, service: true})
 			} else if p.job.Spec.Resumable || !p.job.Spec.Needs.cpuOnly() {
-				p.moveLocally(now, moveLeave, p.job.Spec.localFiles())
+				p.deliver(now, workerStop{grace: p.localMoveGrace(), reason: moveLeave, save: p.job.Spec.localFiles()})
 			}
 		}
 		if event, ok := c.pendingEvents[key]; ok {
@@ -230,7 +224,7 @@ func (c *processControl) apply() {
 			if err := p.recordPriorityStop(nil, event.PriorityStop); err != nil {
 				continue // Retry persistence before delivering the priority stop.
 			}
-			p.applyStop(now, max(0, event.deadline.Sub(now)), event.Kill || !now.Before(event.deadline), event.UserCancel, event.SaveAndExit, event.MoveReason)
+			p.deliver(now, workerStop{grace: max(0, event.deadline.Sub(now)), kill: event.Kill || !now.Before(event.deadline), userCancel: event.UserCancel, save: event.SaveAndExit, reason: event.MoveReason})
 		}
 		p.enforceGrace(now)
 	}

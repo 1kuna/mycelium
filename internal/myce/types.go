@@ -974,7 +974,7 @@ type Result struct {
 	ExecutionEvidence         *ExecutionEvidence   `json:"execution_evidence,omitempty"`
 	Resources                 *AttemptResources    `json:"resources,omitempty"`
 	SignalEvidence            *SignalEvidence      `json:"signal_evidence,omitempty"`
-	FinalCheckpointGeneration *int64               `json:"final_checkpoint_generation,omitempty"`
+	FinalCheckpointGeneration *int64               `json:"final_checkpoint_generation,omitempty"` // For previous-release queues; unread here.
 	PayloadDiskPressure       *PayloadDiskPressure `json:"payload_disk_pressure,omitempty"`
 	StoragePeak               *AttemptStoragePeak  `json:"storage_peak,omitempty"`
 	StagingTimings            *StagingTimings      `json:"staging_timings,omitempty"`

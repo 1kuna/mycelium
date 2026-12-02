@@ -8,7 +8,7 @@ import (
 )
 
 func TestProductionInfrastructureRetryLimit(t *testing.T) {
-	for _, mode := range []string{"interrupted", "lost", "worker-restart", "queue-restart", "leave", "operator", "polite"} {
+	for _, mode := range []string{"interrupted", "lost", "worker-restart", "queue-restart", "operator", "polite"} {
 		t.Run(mode, func(t *testing.T) {
 			q, clock := fixture(t)
 			m := machine("one", "fake")
@@ -58,19 +58,10 @@ func TestProductionInfrastructureRetryLimit(t *testing.T) {
 						t.Fatal(err)
 					}
 				default:
-					if mode == "leave" {
-						if err := q.Leave(m.ID, true); err != nil {
-							t.Fatal(err)
-						}
-					}
 					r := result(running, false)
 					r.Interrupted, r.OperatorStop, r.PoliteStop = true, mode == "operator", mode == "polite"
 					if err := q.Complete(r); err != nil {
 						t.Fatal(err)
-					}
-					// A leaving worker is replaced by a new session before its next pull.
-					if mode == "leave" {
-						m.ID, m.Session = fmt.Sprintf("leave-%d", attempt), fmt.Sprintf("leave-%d", attempt)
 					}
 				}
 				got := job(t, q, submitted.ID)
