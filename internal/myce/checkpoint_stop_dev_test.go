@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -18,6 +19,9 @@ func TestDevLocalFilesStopExitsBeforeUploadAndResumesOnPeer(t *testing.T) {
 	nas := filepath.Join(root, "checkpoints")
 	var clock Clock
 	var publicationObserved, uploadedWhileAlive atomic.Bool
+	var secondChunkCalls atomic.Int32
+	stallChunk := make(chan struct{})
+	resumeChunk := make(chan struct{})
 	d, err := startTestDev(t, DevConfig{
 		Address: "127.0.0.1:0", Database: filepath.Join(root, "queue.db"),
 		Checkpoints: nas, FileStore: filepath.Join(root, "file-store"), NASCheckpoints: true,
@@ -33,6 +37,23 @@ func TestDevLocalFilesStopExitsBeforeUploadAndResumesOnPeer(t *testing.T) {
 					pid, parseErr := strconv.Atoi(string(data))
 					if err == nil && parseErr == nil && syscall.Kill(pid, 0) == nil {
 						uploadedWhileAlive.Store(true)
+					}
+				}
+				if r.Method == http.MethodPatch && r.Header.Get("Upload-Offset") == strconv.Itoa(fileUploadChunkSize) {
+					switch secondChunkCalls.Add(1) {
+					case 1:
+						select {
+						case <-stallChunk:
+							return nil, errFileTransferStalled
+						case <-r.Context().Done():
+							return nil, r.Context().Err()
+						}
+					case 2:
+						select {
+						case <-resumeChunk:
+						case <-r.Context().Done():
+							return nil, r.Context().Err()
+						}
 					}
 				}
 				return http.DefaultTransport.RoundTrip(r)
@@ -106,7 +127,7 @@ saved = checkpoint.load_files()
 if int(os.environ["MYCE_ATTEMPT"]) > 1:
     assert saved is not None
 if saved is not None:
-    assert (saved / "state.bin").read_bytes() == b"final-save" * 250000
+    assert (saved / "state.bin").read_bytes() == b"final-save" * 1000000
     (root / "resumed").touch()
 else:
     with StopSignal() as stop:
@@ -116,8 +137,8 @@ else:
         (root / "stopping").touch()
         while not (root / "permit-save").exists():
             time.sleep(.01)
-        with checkpoint.save_files(expected_bytes=3 << 20) as folder:
-            (folder / "state.bin").write_bytes(b"final-save" * 250000)
+        with checkpoint.save_files(expected_bytes=10 << 20) as folder:
+            (folder / "state.bin").write_bytes(b"final-save" * 1000000)
         while not (root / "permit-exit").exists():
             time.sleep(.01)
 `, root}
@@ -152,6 +173,38 @@ else:
 		t.Fatalf("publication or replacement before exit: %+v", j)
 	}
 	writeGate(permitExit)
+
+	publication := func(lastError string) *ResultUploadProgress {
+		var status CompactStatus
+		call("GET", "/api/status", nil, &status)
+		for _, host := range status.Hyphas {
+			for _, p := range host.ResultPublications {
+				if p.ID != first.ID || p.Attempt != first.Attempt || p.LastError != lastError || p.Upload == nil {
+					continue
+				}
+				if p.PublishedBytes != 0 || p.Upload.AcceptedBytes != fileUploadChunkSize {
+					t.Fatalf("partial bytes were lost or mistaken for a verified blob: %+v (%+v)", p, p.Upload)
+				}
+				want := "accepted_bytes=" + strconv.Itoa(fileUploadChunkSize)
+				if !strings.Contains(strings.Join(status.Lines(false), "\n"), want) {
+					t.Fatalf("status text omitted %s", want)
+				}
+				return p.Upload
+			}
+		}
+		return nil
+	}
+	var moving *ResultUploadProgress
+	await(t, func() bool {
+		moving = publication("")
+		return moving != nil && moving.BlobETASeconds > 0
+	})
+	close(stallChunk)
+	await(t, func() bool {
+		stalled := publication(uploadStalled)
+		return stalled != nil && stalled.BlobETASeconds == 0 && stalled.IdleSeconds > moving.IdleSeconds
+	})
+	close(resumeChunk)
 
 	await(t, func() bool {
 		j := read()
