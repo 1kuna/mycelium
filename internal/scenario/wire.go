@@ -183,7 +183,8 @@ type Machine struct {
 	HostAvailableMemoryGB float64             `json:"host_available_memory_gb"`
 	FreeHostMemoryGB      float64             `json:"free_host_memory_gb"`
 	CapabilityProfile     *CapabilityProfile  `json:"capability_profile"`
-	Devices               []Device            `json:"devices,omitempty"`
+	// nil is a legacy worker; an empty list is a current worker without accelerators.
+	Devices               []Device            `json:"devices"`
 	HostMemoryBudgetGB    float64             `json:"host_memory_budget_gb,omitempty"`
 	MemoryObservation     *MemoryObservation  `json:"memory_observation,omitempty"`
 	MemoryShadow          *MemoryReport       `json:"memory_shadow,omitempty"`

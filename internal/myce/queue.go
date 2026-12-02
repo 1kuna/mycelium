@@ -268,9 +268,12 @@ type Queue struct {
 	restartUntil    time.Time
 	unreported      map[string]bool
 	networkQuiet    bool
-	lossTimeouts    [3]time.Duration
-	usageWrites     []usageSample
-	s               state
+	// rankReclaimPausing names a job a pause request is pausing, so the
+	// maintenance that request runs first can't reclaim room for it.
+	rankReclaimPausing string
+	lossTimeouts       [3]time.Duration
+	usageWrites        []usageSample
+	s                  state
 
 	jobSnapshotLRU   list.List // jobSnapshotsMu, most recent lookup first.
 	jobSnapshotBytes int       // jobSnapshotsMu, total encoded bytes held by the cache.

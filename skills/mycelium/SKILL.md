@@ -112,7 +112,8 @@ command.
 
 Any job that runs longer than a few minutes should save progress. A saving
 job can move when its machine's owner returns, the machine sleeps or leaves,
-or higher-priority work needs it, and loses at most one save interval.
+or higher-priority work (a higher tier, or a higher-weight project in its
+tier) needs it, and loses at most one save interval.
 
 ```sh
 myce init --resumable --entry train --output metrics.json -- python train.py
@@ -239,7 +240,7 @@ resize.
   or cleanup on the host.
   Owner writes use installed authority (`--config QUEUE_CONFIG` on the queue
   host); the [operations runbook](https://github.com/1kuna/mycelium/blob/main/docs/operations.md)
-  covers reservations, exclusions, queue policy, and publisher-side release signing.
+  covers exclusions, queue policy, and publisher-side release signing.
 - [Completion wakes](t3-binding.md) and the
   [Python client](https://github.com/1kuna/mycelium/blob/main/clients/python/README.md).
 

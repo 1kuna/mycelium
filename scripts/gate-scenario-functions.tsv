@@ -15,6 +15,7 @@ advanced.go	AdvancedStatus
 advanced.go	FoldAdvanced
 advanced.go	backendAllows
 advanced.go	cpuFallback
+advanced.go	exclusive
 advanced.go	foldAdvanced
 advanced.go	platformFits
 advanced.go	restoreCPUFallback
@@ -295,6 +296,7 @@ environments.go	checkinEnvironmentOffer
 environments.go	environmentCanRun
 environments.go	environmentKey
 environments.go	environmentLock
+environments.go	environmentOfferPrecedes
 environments.go	environmentPlatformsMatch
 environments.go	environmentPreparationAvailable
 environments.go	environmentReady
@@ -387,6 +389,7 @@ failure_artifacts.go	retainFinalizationSummary
 failure_artifacts.go	validateDiagnosticSpec
 fairness.go	allowsMachine
 fairness.go	batchReclaimableGB
+fairness.go	batchResourceKey
 fairness.go	batchResourceProjection
 fairness.go	batchResourceProjectionWithPlan
 fairness.go	batchResourcesFitWithScan
@@ -575,6 +578,7 @@ host_avoidance.go	avoidHost
 host_avoidance.go	hostCooldown
 host_avoidance.go	recordAttemptAvoidance
 host_avoidance.go	recordSharedHostStop
+host_backfill.go	backfillCandidates
 host_backfill.go	backfillFiniteExecution
 host_backfill.go	hostBackfillAllows
 host_backfill.go	hostBackfillBefore
@@ -627,6 +631,8 @@ host_maintenance.go	ChangeHostMaintenance
 host_maintenance.go	changeHostMaintenance
 host_maintenance.go	hostMaintenanceStatus
 host_maintenance.go	maintainHostMaintenance
+host_maintenance.go	maintainHostObligation
+host_maintenance.go	maintainHostObligationFor
 host_maintenance.go	maintenanceBlocked
 host_maintenance.go	maintenanceHold
 host_maintenance.go	registerHostMaintenance
@@ -663,6 +669,7 @@ host_role.go	role
 http.go	Handler
 http.go	decode
 http.go	handler
+http.go	knownServerRefusal
 http.go	publicErrorCode
 http.go	respond
 http.go	respondOperation
@@ -747,6 +754,7 @@ launch_refusal.go	Unwrap
 launch_refusal.go	logLaunchConflict
 launch_timings.go	retainLaunchTimings
 log_retention.go	pruneBatchLogs
+machine_kind.go	String
 machine_kind.go	exactKind
 machine_placement.go	allocationMachine
 machine_placement.go	allocationMachineCached
@@ -782,6 +790,9 @@ maintenance_relations.go	enqueueMaintenance
 maintenance_relations.go	maintenanceJob
 maintenance_relations.go	relationVersion
 maintenance_relations.go	settleMaintenance
+maintenance_resume.go	drainProjection
+maintenance_resume.go	drainStart
+maintenance_resume.go	drainingAttempts
 maintenance_resume.go	maintenanceResume
 measured_card.go	cardReleaseCommitment
 measured_card.go	hasMeasuredXPU
@@ -791,12 +802,16 @@ measured_card.go	measuredXPUGroup
 measured_host_memory.go	hostMemoryQuiescence
 measured_host_memory.go	idleMemoryBurst
 measured_host_memory.go	measuredHostMemoryBudget
+measured_ram.go	applyMeasuredRAMRoom
 measured_ram.go	attemptRAMCommitment
 measured_ram.go	dedicatedDarwinMemory
+measured_ram.go	expectedRAM
 measured_ram.go	freshMemoryPools
 measured_ram.go	measuredDarwinMemory
 measured_ram.go	measuredLinuxRAM
+measured_ram.go	measuredRAMCommitment
 measured_ram.go	measuredRAMOffer
+measured_ram.go	sampledPoolAttempt
 measured_ram.go	usesMeasuredRAM
 memory_admission.go	captureMemoryAdmissions
 memory_admission.go	hostMemoryLedger
@@ -878,6 +893,7 @@ memory_pools.go	addPoolBackfillHeads
 memory_pools.go	admissionMemoryHints
 memory_pools.go	applyPooledSize
 memory_pools.go	capacityWait
+memory_pools.go	darwinFloorRAM
 memory_pools.go	defaultMemory
 memory_pools.go	exclusiveRAM
 memory_pools.go	finishesBeforePoolStart
@@ -1038,10 +1054,13 @@ placement_plan.go	addDeviceTierStops
 placement_plan.go	addJob
 placement_plan.go	applyPlacement
 placement_plan.go	cardRoom
+placement_plan.go	movable
 placement_plan.go	ordinaryRoomPlan
+placement_plan.go	planCanStop
 placement_plan.go	planCardReleases
 placement_plan.go	releaseMoves
 placement_plan.go	roomPlan
+placement_plan.go	roomPlanWith
 placement_plan.go	roomPlanWithBatch
 placement_plan.go	unifiedReleaseDebtCredit
 placement_preferences.go	authoredBackends
@@ -1173,6 +1192,7 @@ profile_target.go	qualifiedTarget
 profile_target.go	qualifiedTargetMemory
 profile_target.go	qualifiedTargetSized
 profile_target.go	resourceShortfall
+profile_target.go	targetFitReason
 project_parity.go	checkPolicyParityUnchanged
 project_parity.go	convertPendingParity
 project_parity.go	convertedParity
@@ -1370,6 +1390,8 @@ queue_writer.go	updateTransaction
 queue_writer.go	updateTransactionMode
 queue_writer.go	updateUploadRequest
 queue_writer.go	withoutQueueMutex
+rank_reclaim.go	rankReclaimDemand
+rank_reclaim.go	rankReclaimPlan
 read_snapshot.go	Now
 read_snapshot.go	UnmarshalJSON
 read_snapshot.go	captureReadObservation
@@ -1449,7 +1471,6 @@ request_projection.go	rewind
 requirement_reasons.go	requirementConstraint
 requirement_reasons.go	requirementReasonStatus
 reservation.go	maintainReservations
-reservation.go	registerReservations
 reservation.go	reservationAllows
 reservation.go	reservations
 reservation.go	resultIdentity

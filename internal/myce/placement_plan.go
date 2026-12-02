@@ -12,6 +12,7 @@ import (
 // are useful capacity for planning, never authority to admit a replacement.
 type placementPlan struct {
 	yields           map[string]*ScarceHostYield
+	reclaim          map[string]bool // lower-ranked attempts rank reclaim may move
 	machine          *Machine
 	jobs             []*Job
 	obligations      map[string]HostObligation
@@ -22,6 +23,19 @@ type placementPlan struct {
 	preparationCores int
 	poolReclaim      bool
 	poolRecheck      bool
+}
+
+// movable reports a victim this plan may stop beyond ordinary tier preemption.
+func (p *placementPlan) movable(j *Job) bool { return p.yields[j.ID] != nil || p.reclaim[j.ID] }
+
+// canStop reports whether this plan may release v for demand. A rank reclaim
+// plan stops only its own same-tier resumable victims: it never widens the
+// ordinary lower-tier victim set.
+func (q *Queue) planCanStop(p *placementPlan, v *Job, demand Spec) bool {
+	if p.reclaim != nil {
+		return p.reclaim[v.ID]
+	}
+	return q.batchPreemptible(v, demand) || p.movable(v)
 }
 
 func (p *placementPlan) addJob(j *Job) {
@@ -91,7 +105,11 @@ func (q *Queue) applyPlacement(p *placementPlan, demand *Job, moves []planner.Mo
 			continue
 		}
 		if move.Destination == nil {
-			q.stopBatchFor(j, demand)
+			if p.reclaim[j.ID] && !q.batchPreemptible(j, demand.Spec) {
+				q.stopForRankReclaim(j, demand)
+			} else {
+				q.stopBatchFor(j, demand)
+			}
 		} else if y := p.yields[j.ID]; y != nil && y.Destination == move.Destination.Machine {
 			q.stopForScarceYield(j, demand, y)
 		}
@@ -136,6 +154,9 @@ func (q *Queue) roomPlan(j *Job, m *Machine) *placementPlan {
 	if yield {
 		best, _ = q.scarceYieldPlan(j, m)
 	}
+	if yield && best == nil {
+		best = q.rankReclaimPlan(j, m)
+	}
 	return best
 }
 
@@ -163,11 +184,16 @@ func (q *Queue) ordinaryRoomPlan(j *Job, m *Machine) (*placementPlan, bool) {
 	return best, best == nil
 }
 func (q *Queue) roomPlanWithBatch(j *Job, m *Machine, yieldPlans ...map[string]*ScarceHostYield) *placementPlan {
-	m = q.launchCapacityProjection(j, m)
-	p := &placementPlan{machine: m, preparations: true}
+	var yields map[string]*ScarceHostYield
 	if len(yieldPlans) > 0 {
-		p.yields = yieldPlans[0]
+		yields = yieldPlans[0]
 	}
+	return q.roomPlanWith(j, m, yields, nil)
+}
+
+func (q *Queue) roomPlanWith(j *Job, m *Machine, yields map[string]*ScarceHostYield, reclaim map[string]bool) *placementPlan {
+	m = q.launchCapacityProjection(j, m)
+	p := &placementPlan{machine: m, preparations: true, yields: yields, reclaim: reclaim}
 	if pooledMemory(j) && !q.planPoolCustody(j, m, p) {
 		return nil
 	}
@@ -187,7 +213,7 @@ func (q *Queue) roomPlanWithBatch(j *Job, m *Machine, yieldPlans ...map[string]*
 		}
 		p.preparationCores = max(1, l.CPUCores)
 		if l.PriorityStop == nil {
-			if l.Spec == nil || q.comparePriority(*l.Spec, j.Spec) <= 0 {
+			if p.reclaim != nil || l.Spec == nil || q.comparePriority(*l.Spec, j.Spec) <= 0 {
 				return nil
 			}
 			if owner := q.s.Jobs[l.Demand]; owner != nil && q.preemptionProtected(owner.PreemptionCount, l.StartedAt) {
@@ -225,7 +251,7 @@ func (q *Queue) roomPlanWithBatch(j *Job, m *Machine, yieldPlans ...map[string]*
 	for _, r := range p.jobs {
 		releasedJobs[r] = true
 	}
-	hostJobs, ok := q.hostReleasesWithVictims(&projected, need, host, cpuAdmissionSpec(j, m), releasedJobs, p.preparationCores > 0, pooledReclaim, func(v *Job) bool { return q.batchPreemptible(v, j.Spec) || p.yields[v.ID] != nil })
+	hostJobs, ok := q.hostReleasesWithVictims(&projected, need, host, cpuAdmissionSpec(j, m), releasedJobs, p.preparationCores > 0, pooledReclaim, func(v *Job) bool { return q.planCanStop(p, v, j.Spec) })
 	if !ok {
 		return nil
 	}
@@ -317,7 +343,7 @@ func (q *Queue) cardRoom(j *Job, m *Machine, need float64, shared bool, p *place
 		}
 		isolateTier := isolatesDeviceTiers(m) && !j.Spec.Needs.cpuOnly() && !r.Spec.Needs.cpuOnly() && q.comparePriority(r.Spec, j.Spec) != 0
 		mustRelease := isolateTier || sharingRestriction.conflicts(r, m)
-		if !q.batchPreemptible(r, j.Spec) && p.yields[r.ID] == nil {
+		if !q.planCanStop(p, r, j.Spec) {
 			if !shared || mustRelease {
 				return false
 			}

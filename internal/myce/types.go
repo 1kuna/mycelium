@@ -213,7 +213,7 @@ type Spec struct {
 	// AllowCPUFallback is the wire form of advanced.allow_cpu_fallback (MY-54).
 	WorkerData       string `json:"worker_data,omitempty" yaml:"-"`
 	AllowCPUFallback bool   `json:"allow_cpu_fallback,omitempty" yaml:"-"`
-	// ExclusiveDevice is the wire form of advanced.exclusive_device (#2197).
+	// ExclusiveDevice is the wire form of advanced.exclusive: device (#2197).
 	ExclusiveDevice bool `json:"exclusive_device,omitempty" yaml:"-"`
 	// Advanced is the authoring section for settings with good defaults.
 	// FoldAdvanced moves it onto the flat fields; stored specs never carry it.
@@ -576,6 +576,10 @@ type Job struct {
 	DiagnosticCode   string          `json:"diagnostic_code,omitempty"`
 	AllocatedDevices []string        `json:"allocated_devices,omitempty"`
 	PreemptionCount  int             `json:"preemption_count,omitempty"`
+	// ReclaimProtectedSeconds is the starvation guard a rank-reclaim move
+	// leaves (MY-70): rank reclaim won't move the job again until this long
+	// has passed on the queue's clock since it was last offered.
+	ReclaimProtectedSeconds float64 `json:"reclaim_protected_seconds,omitempty"`
 
 	ProductionBackoff map[string]ProductionBackoff `json:"production_backoff,omitempty"`
 

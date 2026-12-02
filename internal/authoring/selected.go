@@ -30,14 +30,18 @@ var advancedNoted sync.Map
 // still sent unchanged.
 func FoldAdvanced(source string, s *myce.Spec) error {
 	var pin *myce.Pin
+	exclusiveDevice := false
 	if s.Advanced != nil {
-		pin = s.Advanced.Pin
+		pin, exclusiveDevice = s.Advanced.Pin, s.Advanced.ExclusiveDevice
 	}
 	deprecated, err := s.FoldAdvanced()
 	if err != nil {
 		return err
 	}
 	notes := s.PlacementNotes(pin)
+	if exclusiveDevice {
+		notes = append(notes, "advanced.exclusive_device is deprecated; write advanced.exclusive: device (accepted for one release, single-path item 13).")
+	}
 	if len(deprecated) == 0 && len(notes) == 0 {
 		return nil
 	}

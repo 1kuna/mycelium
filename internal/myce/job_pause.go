@@ -49,7 +49,11 @@ func (q *Queue) ResumeJob(id string, revision uint64, contexts ...context.Contex
 func (q *Queue) changeJobPause(id string, request *PauseJobRequest, revision uint64, ctx context.Context) (*Job, error) {
 	var out *Job
 	err := q.updateRequest(ctx, func() error {
+		if request != nil {
+			q.rankReclaimPausing = id
+		}
 		q.maintain()
+		q.rankReclaimPausing = ""
 		j, err := q.findObservationJob(id)
 		if err != nil {
 			return err

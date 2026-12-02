@@ -60,7 +60,13 @@ Free capacity is used first. A higher tier can stop lower-tier work, which is
 requeued without a loss charge; resumable work saves first and loses little,
 other work starts over, so make long experiments resumable. Deadline stops
 only resumable work. Within a tier, jobs order by readiness, deadline and age,
-and projects share by recent use. Order your own work with `after:` and the
+and projects share by recent use and their policy weight. A job from a
+higher-weight project that has waited at least one production start window
+(150 s, longer when the move costs more) can move a lower-weight project's
+resumable work in the same tier; it saves, spends no retry and runs again
+elsewhere, and isn't moved this way again for as long as the attempt it lost
+had run (at least 30 minutes, at most 2 hours). Lower-weight work that can't save is
+never stopped. Order your own work with `after:` and the
 right class, not pauses or held-back submissions.
 
 Production must start within its start window (`start_window`, default 150 s,
@@ -74,11 +80,13 @@ Submit later stages with `after:` up front: drains and upgrades keep a host
 able to start them. Production leases were removed; `myce fleet lease` returns
 `production_lease_removed`.
 
-## Reservations
+## A machine to itself
 
-For isolated validation, use `myce extension check --reserve` or
-`myce reserve add SELECTOR --job JOB_ID --owner OWNER --reason TEXT`, not a
-pause or higher class. `myce reserve list` shows them.
+For isolated validation of one card, submit the job with
+`advanced: {exclusive: device}` and a device pin, not a pause or higher
+class: it starts on a card nobody else holds, and nothing joins it. For a
+check that needs a whole host, use `myce extension check --reserve`.
+`myce reserve` was removed and returns `reservation_removed`.
 
 `myce efficiency` prints the fleet's idle GPU-hours with compatible work waiting,
 jobs with unjustified machine names, and measured non-production GPU busy share.

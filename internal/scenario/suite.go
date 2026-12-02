@@ -57,6 +57,7 @@ func Run(t *testing.T, open Open) {
 		{"Pipeline", s.pipeline}, {"Restart", s.restart},
 		{"Placement", s.placement}, {"Waits", s.waits}, {"Memory", s.memory},
 		{"Files", s.files}, {"Efficiency", s.efficiency}, {"Admission", s.admission}, {"Custody", s.custody},
+		{"RankOrder", s.rankOrder}, {"RankPaths", s.rankPaths},
 	} {
 		t.Run(m.name, m.run)
 	}
@@ -96,6 +97,7 @@ type scenarioFleet struct {
 	advance func(time.Duration)
 	restart func()
 	now     func() time.Time
+	labels  map[string]string // job ID to a readable name, for failures
 }
 
 type fleetRole string

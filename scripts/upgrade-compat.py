@@ -301,7 +301,7 @@ def run(args):
             (tools / f"native-tool-{i:06d}").chmod(0o700)
         failures = []
         cases = [
-            ("reservation list across versions", lambda: reservation_lists(candidate, previous, scratch)),
+            ("removed reservation commands across versions", lambda: reservation_lists(candidate, previous, scratch)),
             ("candidate queue + previous worker", lambda: pairing("previous worker", candidate[0], previous[0], scratch / "old-worker", tools)),
             ("previous queue + candidate worker", lambda: pairing("previous queue", previous[0], candidate[0], scratch / "previous-queue", tools, allow_additive_retry=True)),
             # Workers upgrade first. Previous workers can check in for custody,
@@ -329,6 +329,8 @@ def run(args):
 
 
 def reservation_lists(candidate, previous, scratch):
+    # myce reserve was removed (single-path item 13). Either CLI gets the typed
+    # refusal, and records retained by the previous queue survive the upgrade.
     for name, queue, cli in (
         ("previous CLI with candidate queue", candidate, previous),
         ("candidate CLI with previous queue", previous, candidate),
@@ -338,15 +340,17 @@ def reservation_lists(candidate, previous, scratch):
             url = await_file(root / "url", child)
             env = {key: value for key, value in os.environ.items() if not key.startswith("MYCE_")}
             env.update(HOME=str(root / "home"), XDG_CONFIG_HOME=str(root / "home" / ".config"))
-
-            def ids(*flags):
-                output = command([str(cli[1]), "reserve", "list", "--queue", url,
-                                  "--token", "upgrade-fixture", *flags], env=env)
-                return [record["id"] for record in json.loads(output)]
-
-            assert ids() == ["current"], name
-            assert ids("--history") == ["current", "released"], name
-            assert ids("--id", "released") == ["released"], name
+            try:
+                command([str(cli[1]), "reserve", "list", "--queue", url, "--token", "upgrade-fixture"], env=env)
+            except RuntimeError as error:
+                assert "reservation_removed" in str(error), (name, str(error)[-600:])
+            else:
+                raise AssertionError(f"{name}: myce reserve list was not refused")
+            if queue is candidate:
+                request = urllib.request.Request(url + "/api/status?detail=full", headers={"Authorization": "Bearer upgrade-fixture"})
+                with urllib.request.urlopen(request, timeout=10) as response:
+                    retained = {r["id"] for r in json.load(response).get("reservations") or []}
+                assert {"current", "released"} <= retained, (name, retained)
             print(f"upgrade-compat: PASS {name}", flush=True)
 
 

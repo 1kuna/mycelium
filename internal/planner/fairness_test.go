@@ -16,18 +16,21 @@ func TestPlaceRotatesProjectsAfterEachStart(t *testing.T) {
 	priority.Tier = Production
 	priority.Fairness = 1000
 	priority.QueuedAt = time.Unix(3, 0)
-	s := Snapshot{Machines: []Machine{testHost("worker")}, Jobs: []Job{second, other, priority, first}}
+	// A higher-ranked project starts first within its tier despite more use and age (MY-70).
+	ranked := testJob("ranked", 1)
+	ranked.Project, ranked.Rank, ranked.Fairness, ranked.QueuedAt = "ranked", 4, 500, time.Unix(4, 0)
+	s := Snapshot{Machines: []Machine{testHost("worker")}, Jobs: []Job{second, other, ranked, priority, first}}
 	p := Place(s, &testClock{})
 	var started []string
 	for _, offer := range p.Starts {
 		started = append(started, offer.Job)
 	}
-	if want := []string{"priority", "first", "other", "second"}; !slices.Equal(started, want) {
+	if want := []string{"priority", "ranked", "first", "other"}; !slices.Equal(started, want) {
 		t.Fatalf("starts %v, want %v", started, want)
 	}
 
 	// A release-only pass removes demand without charging its project a start.
-	if got, want := DemandOrder(s.Jobs), []string{"priority", "first", "second", "other"}; !slices.Equal(got, want) {
+	if got, want := DemandOrder(s.Jobs), []string{"priority", "ranked", "first", "second", "other"}; !slices.Equal(got, want) {
 		t.Fatalf("release order %v, want %v", got, want)
 	}
 }

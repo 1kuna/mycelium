@@ -103,14 +103,19 @@ When a worker asks for work, the queue considers only jobs that fit that
 machine's free memory, devices and policy, then picks:
 
 1. the highest owner tier (default order: production, deadline, everything else);
-2. within the tier, the project furthest below its weighted fair share of recent
-   use (24-hour half-life);
+2. within the tier, the project with the higher policy weight (MY-68, MY-70),
+   then the project furthest below its fair share of recent use (24-hour
+   half-life);
 3. within the project, work whose earlier stages are complete before new root
    work, and a loaded or cached model before a cold one;
 4. then the earliest deadline and the longest wait.
 
 Work that doesn't fit never blocks backfill. Strict higher tiers may starve lower
-ones; fairness is about admission, not interruption.
+ones. Within a tier, fairness orders admission, and project weight (MY-68) can
+also interrupt: a higher-weight project's job that has waited at least one
+production start window, and at least what the move costs, moves lower-weight
+resumable work through the ordinary move path. Work that can't save is never
+stopped for it.
 
 - **Least valuable machine that fits** (MY-18). Among eligible machines, rare
   capability (large accelerator memory, a unique accelerator) is kept free for

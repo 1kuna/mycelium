@@ -67,8 +67,10 @@ func (c Client) Call(ctx context.Context, method, path string, in, out any) erro
 	headers := map[string]string{"Content-Type": "application/json", "X-Myce-Start-Gate": "host-launch-v3"}
 	if path == "/api/workers/checkin" {
 		headers["X-Myce-Checkin-Period"] = "1s"
+		// A memory sample is current when the check-in carries it, unless the
+		// scenario gives its age.
+		headers["X-Myce-Memory-Stop"], headers["X-Myce-Memory-Stop-Sample-Age"] = "memory-stop-v1", "0s"
 		if c, ok := in.(Checkin); ok && c.Machine.MemoryShadow != nil {
-			headers["X-Myce-Memory-Stop"] = "memory-stop-v1"
 			headers["X-Myce-Memory-Stop-Sample-Age"] = c.Machine.MemoryShadow.Age.String()
 		}
 	}

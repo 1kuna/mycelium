@@ -216,6 +216,19 @@ planner holds it ([MY-50](DECISIONS.md#my-50): nothing is reserved without a job
 release and check tooling sets the field instead of opening a reservation.
 **Recommend yes.**
 
+*Done, except whole hosts and extension checks.* `advanced.exclusive: device`
+is the one way to ask for a card alone; `exclusive_device: true` folds into
+it, stored and sent as `exclusive_device` exactly as before. `myce reserve`
+and `/api/reservations` return `reservation_removed`. `exclusive: host` is
+refused by name for now: whole-host exclusivity is new admission behaviour
+and lands with the plan-item-4 placement rewrite, which owns rank order
+(MY-70). Review of a first version found a waiting
+whole-host job starving behind lower-ranked work, a pinned waiter blocking
+its own `after:` producer, and a previous-release rollback dropping the
+intent. Reservation records, their admission check and their status stay for
+`extension check --reserve`, which also covers whole-host checks, until items
+4 and 7 land; then `reservation.go` goes.
+
 **14. Notifications and waiting.** Mostly done already: `--notify` goes
 through the queue's completion webhook ([#2573](https://github.com/1kuna/mycelium/pull/2573)), and wait observers are
 gone. *Left:* fleet health alerts reach the operator through a separate

@@ -8,9 +8,9 @@ what users can rely on.
 
 State the work, the platforms it supports, its environment and any hard
 minimum, never a host. Among eligible machines the queue follows owner tiers,
-then fair sharing, then readiness (environment and model already present),
-deadline and age, and picks the least valuable fit (MY-18). A job runs on any
-machine type its platform, lock and tools allow; `myce portability` and
+then project weight, then fair sharing, then readiness (environment and model
+already present), deadline and age, and picks the least valuable fit (MY-18).
+A job runs on any machine type its platform, lock and tools allow; `myce portability` and
 `myce spec check --resolve` show where ([portability](../skills/mycelium/references/portability.md)).
 
 Placement remembers each comparable job's last accepted duration and peak per
@@ -84,11 +84,21 @@ outputs with your reference and succeeded only when they matched.
 
 ## Sharing GPUs and fairness
 
-Projects in one tier share by weight: each worker serves the eligible project
-furthest below its weighted share of recent use. A project alone can use the
-whole compatible pool. On a unified-memory GPU, a work family runs one attempt
-at a time once measured overlap lowers its throughput; measured single-card
-work on discrete cards can share a card ([execution](../skills/mycelium/references/execution.md)).
+Within a tier, a project with a higher weight starts first; lower-weight work
+starts only in room no waiting higher-weight job can use (MY-70). Projects of
+equal weight share: each worker serves the eligible project furthest below its
+share of recent use. A project alone can use the whole compatible pool. When a
+higher-weight project's job has waited at least one production start window
+(150 s), and at least the victim's measured save and setup time, lower-weight
+resumable work of the same tier on the host it needs saves and moves, spending
+no retry; the higher-weight job takes the room and the moved job runs again on
+any eligible host. Only same-tier resumable work moves (never XPU work, whose
+stops can't be bounded), and only as much as the room needs. Lower-weight work
+that can't save finishes first. A moved job isn't moved this way again for as
+long as the attempt it lost had run, at least 30 minutes and at most 2 hours,
+counted from its next offer (MY-68, MY-70). On a unified-memory GPU, a work
+family runs one attempt at a time once measured overlap lowers its throughput;
+measured single-card work on discrete cards can share a card ([execution](../skills/mycelium/references/execution.md)).
 New production offers on unified CUDA reserve at least the observed peak of
 comparable completed work. A partial measurement can raise the reservation
 without qualifying the work for concurrent use of the card.

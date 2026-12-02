@@ -89,6 +89,9 @@
             "null"
           ]
         },
+        "exclusive": {
+          "type": "string"
+        },
         "exclusive_device": {
           "type": "boolean"
         },
@@ -3770,6 +3773,10 @@
           "type": "string",
           "x-contract": "diagnostic"
         },
+        "reclaim_protected_seconds": {
+          "type": "number",
+          "x-contract": "diagnostic"
+        },
         "recovered_results": {
           "description": "Append-only recovery-time evidence linked to exact failed executions. Never changes state, native outcome, ordinary output_refs or dependency eligibility. Metadata and original provenance survive history pruning; bytes expire at each record's expires_at.",
           "items": {
@@ -6529,7 +6536,7 @@
           "x-contract": "diagnostic"
         },
         "exclusive_device": {
-          "description": "Wire form of advanced.exclusive_device. Default false: measured single-card attempts may share a card. True keeps each attempt's whole card on any platform: no other attempt joins it and it never joins a held card. Queues older than this field refuse it as an unknown field.",
+          "description": "Wire form of advanced.exclusive: device. Default false: measured single-card attempts may share a card. True keeps each attempt's whole card on any platform: no other attempt joins it and it never joins a held card. Queues older than this field refuse it as an unknown field.",
           "type": "boolean",
           "x-contract": "diagnostic"
         },

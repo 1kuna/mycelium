@@ -38,7 +38,7 @@ func TestMemoryAdmissionPreservesCancelledOwnerThroughDeadline(t *testing.T) {
 	s.StartBy = &cutoff
 	// Non-resumable work remains resident. A reservation cannot grant its RAM.
 	queued := submit(t, q, s)
-	if _, err := q.CreateReservation(reservationRequest("validation", "host="+m.HostID, queued.ID)); err != nil {
+	if err := openReservation(q, "validation", "host="+m.HostID, queued.ID); err != nil {
 		t.Fatal(err)
 	}
 	if err := q.Cancel(run.ID); err != nil {
