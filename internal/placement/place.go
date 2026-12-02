@@ -387,6 +387,9 @@ func (p *pass) fit(j *Job, r *room) (*route, Reason) {
 	if m.Gone {
 		return rt, Reason{Kind: NeedsOwner, Code: "machine_off", Machine: m.ID, Detail: "the machine is off limits"}
 	}
+	if m.Silent {
+		return rt, Reason{Kind: WaitingForRoom, Code: "silent", Machine: m.ID, Detail: "the machine missed its check-in"}
+	}
 	if until := n.AvoidUntil[m.ID]; until.After(p.now) {
 		return rt, Reason{Kind: WaitingForRoom, Code: "host_cooldown", Machine: m.ID, Until: until, Detail: "it failed here; retries elsewhere first"}
 	}

@@ -23,8 +23,10 @@ func TestProductionPreparationReleasesOnlyItsNeeds(t *testing.T) {
 	}
 	prod := Job{ID: "prod", Class: "production", Project: "p", Environment: "recipe", Needs: Needs{Cores: 4}, History: []Run{{Platform: amdCPU, RAM: 1}}}
 	t.Run("a CPU build stops one core's worth, not the command's four", func(t *testing.T) {
+		// One victim is enough: the least excess wins, then job order (the
+		// queue's hostReleases).
 		got := place([]Machine{builder(4)}, cpuHolder("x", "q", 1, t0), cpuHolder("y", "q", 1, t0.Add(time.Second)), cpuHolder("w", "q", 2, t0), prod)
-		if len(got.Stops) != 1 || got.Stops[0].Cause != "priority" || got.Stops[0].Job != "y" {
+		if len(got.Stops) != 1 || got.Stops[0].Cause != "priority" || got.Stops[0].Job != "x" {
 			t.Fatalf("%+v", got)
 		}
 	})
@@ -118,7 +120,8 @@ func TestMovesNeedScarcityCheckpointsAndJointDestinations(t *testing.T) {
 		j.Attempts[0].Machine = "gpu"
 		return j
 	}
-	demand := Job{ID: "demand", Project: "p", QueuedAt: t0.Add(time.Second), Needs: Needs{Backends: []string{"cuda"}, Cores: 8},
+	demand := Job{ID: "demand", Project: "p", QueuedAt: t0.Add(time.Second),
+		Needs:   Needs{Backends: []string{"cuda"}, Cores: 8, Reasons: map[string]string{"backend:cuda": "the kernels are CUDA-only"}},
 		History: []Run{{Platform: "linux/amd64/cuda/discrete", RAM: 1, Card: 1, Took: time.Minute}}}
 	run := func(machines []Machine, jobs ...Job) Plan { return place(machines, append(jobs, demand)...) }
 	// The demand needs all eight cores: both savers move or neither does.
@@ -144,9 +147,15 @@ func TestMovesNeedScarcityCheckpointsAndJointDestinations(t *testing.T) {
 		t.Fatalf("a destination that needs preparation: %+v", got.Stops)
 	}
 	soft := demand
-	soft.Needs.Backends = []string{"any"}
+	soft.Needs.Backends, soft.Needs.Reasons = []string{"any"}, nil
 	if got := place([]Machine{gpu, peer("p1", 2)}, saver("s1"), saver("s2"), soft); len(got.Stops) != 0 {
 		t.Fatalf("moved for a demand without a hard requirement: %+v", got.Stops)
+	}
+	// A CUDA requirement with no recorded hard reason proves no scarcity.
+	unreasoned := demand
+	unreasoned.Needs.Reasons = nil
+	if got := place([]Machine{gpu, peer("p1", 2)}, saver("s1"), saver("s2"), unreasoned); len(got.Stops) != 0 {
+		t.Fatalf("moved for a requirement with no recorded reason: %+v", got.Stops)
 	}
 }
 

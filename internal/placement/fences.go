@@ -158,10 +158,10 @@ func (p *pass) tstar(r *room, need demand, since time.Time) time.Time {
 }
 
 // leaves reports whether a route, started now, leaves the need free in each
-// dimension the route uses, at time t in v. Dimensions the route doesn't
-// touch can't delay the head.
-func (p *pass) leaves(r *room, v view, rt *route, need demand, ram bool) bool {
-	cards := slices.ContainsFunc(rt.cards, func(c *cardRoom) bool { return slices.Contains(need.cardIDs, c.ID) })
+// dimension the route uses that is checked, in the projection v. Dimensions
+// the route doesn't touch can't delay the head.
+func (p *pass) leaves(r *room, v view, rt *route, need demand, ram, cards bool) bool {
+	cards = cards && slices.ContainsFunc(rt.cards, func(c *cardRoom) bool { return slices.Contains(need.cardIDs, c.ID) })
 	before := v.freeCards(r, need)
 	v.take(rt)
 	return (!ram || rt.prepare || v.ram >= need.ram) && (r.m.Cores == 0 || rt.cores == 0 || v.cores >= need.cores) &&
@@ -172,17 +172,19 @@ func (p *pass) leaves(r *room, v view, rt *route, need demand, ram bool) bool {
 // claim is kept whole once its stopping work releases. A head's room is
 // kept the queue's way (poolBackfillFits): work that ends before the head's
 // earliest start may start; otherwise RAM must fit the backfill budget, and
-// cores, slots and cards must leave the head's need free when it starts.
+// cores and slots must leave the head's need free when it starts. Its cards
+// are kept only once that start is known: a card it can't use until an
+// unknown time is concurrent room (MY-70), as the queue leaves it.
 func (p *pass) allows(f fence, j *Job, rt *route) bool {
 	switch {
 	case f.strict:
 		return false
 	case f.claim:
-		return p.leaves(rt.r, p.project(rt.r, p.now, time.Time{}, true), rt, f.need, true)
+		return p.leaves(rt.r, p.project(rt.r, p.now, time.Time{}, true), rt, f.need, true, true)
 	case p.endsBefore(j, rt, f.tstar):
 		return true
 	}
-	return p.budget(f, rt) && p.leaves(rt.r, p.project(rt.r, f.tstar, time.Time{}, false), rt, f.need, false)
+	return p.budget(f, rt) && p.leaves(rt.r, p.project(rt.r, f.tstar, time.Time{}, false), rt, f.need, false, f.tstar.Before(never))
 }
 
 // endsBefore is timed backfill (finishesBeforePoolStart): finite work with a

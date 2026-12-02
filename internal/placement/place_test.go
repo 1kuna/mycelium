@@ -124,7 +124,8 @@ func TestYieldMovesPortableWorkOffTheOnlyMachine(t *testing.T) {
 	h := []Run{{Platform: cpu, RAM: 1, Took: time.Hour}}
 	saver := Job{ID: "saver", Project: "p", Resumable: true, Saved: true, Resume: []string{"linux/amd64/cpu"}, Needs: Needs{Cores: 8}, History: h,
 		Attempts: []Attempt{{Number: 1, Machine: "gpu", Platform: cpu, Cores: 8, RAM: 1, Started: t0, Live: true}}}
-	demand := Job{ID: "demand", Project: "p", QueuedAt: t0.Add(time.Second), Needs: Needs{Backends: []string{"cuda"}},
+	demand := Job{ID: "demand", Project: "p", QueuedAt: t0.Add(time.Second),
+		Needs:   Needs{Backends: []string{"cuda"}, Reasons: map[string]string{"backend:cuda": "the kernels are CUDA-only"}},
 		History: []Run{{Platform: "linux/amd64/cuda/discrete", RAM: 1, Card: 1, Took: time.Minute}}}
 	p := Place(Snapshot{Machines: []Machine{gpu}, Jobs: []Job{saver, demand}}, fixed(t0.Add(time.Minute)))
 	if len(p.Stops) != 0 {

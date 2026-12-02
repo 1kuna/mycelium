@@ -19,11 +19,11 @@ var at = fixed(t0.Add(50 * time.Second))
 
 func use(fp float64) Usage { return Usage{Footprint: fp, HighWater: fp, Sampled: true} }
 
-// live is a running resumable CUDA attempt on machine "u" with expected size
-// e, started at start.
+// live is a running resumable CUDA attempt on machine "u" in its current
+// session, with expected size e, started at start.
 func live(id, class string, e float64, start time.Time, devices ...string) Job {
 	return Job{ID: id, Class: class, Project: "p", Resumable: true, Needs: Needs{Backends: []string{"cuda"}},
-		Attempts: []Attempt{{Number: 1, Machine: "u", Platform: unifiedCUDA, Devices: devices, Cores: 1, RAM: e, Card: e, Started: start, Live: true}}}
+		Attempts: []Attempt{{Number: 1, Machine: "u", Session: "s-u", Platform: unifiedCUDA, Devices: devices, Cores: 1, RAM: e, Card: e, Started: start, Live: true}}}
 }
 
 // waiter is a queued CUDA job measured at need on the unified host.
@@ -32,13 +32,13 @@ func waiter(id, class string, need float64) Job {
 		History: []Run{{Platform: unifiedCUDA, RAM: need, Took: time.Minute}}}
 }
 
-// unified is a 115 GiB unified-memory CUDA host.
+// unified is a unified-memory CUDA host with a 115 GiB allowance.
 func unified(free float64, usage map[AttemptKey]Usage) Machine {
 	if usage == nil {
 		usage = map[AttemptKey]Usage{}
 	}
 	return Machine{ID: "u", Session: "s-u", OS: "linux", Arch: "arm64", Cores: 16, Slots: 8,
-		RAM: Pool{Free: free, Capacity: 115, Usage: usage}, Cards: []Card{{ID: "0", Backend: "cuda", Unified: true}}}
+		RAM: Pool{Free: free, Allowance: 115, Capacity: 115, Usage: usage}, Cards: []Card{{ID: "0", Backend: "cuda", Unified: true}}}
 }
 
 func place(machines []Machine, jobs ...Job) Plan {
@@ -176,40 +176,41 @@ func TestReviewMemoryStops(t *testing.T) {
 	})
 }
 
-// Orchestrator decision 1: off unified CUDA and XPU, a forecast caused only
-// by an attempt's own load inside its expected size isn't a stop; owners'
-// growth that crosses keep still is.
-func TestForecastWithinExpectedSize(t *testing.T) {
-	cpu := func(free, growth float64) Machine {
-		return Machine{ID: "c", OS: "linux", Arch: "amd64", Cores: 8,
-			RAM: Pool{Free: free, Capacity: 115, Forecast: f64(-1), OwnersGrowth: growth, Usage: map[AttemptKey]Usage{{"a", 1}: use(65)}}}
+// A forecast crossing keep stops a victim as the queue does: the attempt's
+// own load inside its expected size is no exception, and the only eligible
+// victim is never suppressed (#2674 review).
+func TestForecastStopsAsTheQueueDoes(t *testing.T) {
+	cpu := func(free float64, usage map[AttemptKey]Usage) Machine {
+		return Machine{ID: "c", OS: "linux", Arch: "amd64", Cores: 8, RAM: Pool{Free: free, Capacity: 115, Forecast: f64(-1), Usage: usage}}
 	}
-	job := Job{ID: "a", Project: "p", Resumable: true, History: []Run{{Platform: "linux/amd64/cpu/host", RAM: 70}}, Attempts: []Attempt{{Number: 1, Machine: "c", Platform: "linux/amd64/cpu/host", Cores: 1, RAM: 70, Started: t0, Live: true}}}
-	if got := place([]Machine{cpu(31, 0)}, job); len(got.Stops) != 0 {
-		t.Fatalf("own load inside E stopped: %+v", got)
+	job := func(id, class string, e float64) Job {
+		return Job{ID: id, Class: class, Project: "p", Resumable: true, History: []Run{{Platform: amdCPU, RAM: e}},
+			Attempts: []Attempt{{Number: 1, Machine: "c", Platform: amdCPU, Cores: 1, RAM: e, Started: t0, Live: true}}}
 	}
-	if got := place([]Machine{cpu(6, 7)}, job); len(got.Stops) != 1 {
-		t.Fatalf("owners' growth crossing keep didn't stop: %+v", got)
+	if got := place([]Machine{cpu(31, map[AttemptKey]Usage{{"a", 1}: use(65)})}, job("a", "experiment", 70)); len(got.Stops) != 1 {
+		t.Fatalf("own load inside E: %+v", got)
 	}
-	// Unified CUDA keeps today's protection: the same 65/70 case stops.
-	m := unified(31, map[AttemptKey]Usage{{"a", 1}: use(65)})
-	m.RAM.Forecast = f64(-1)
-	lone := live("a", "experiment", 70, t0, "0")
-	lone.History = []Run{{Platform: unifiedCUDA, RAM: 70}}
-	if got := place([]Machine{m}, lone); len(got.Stops) != 1 {
-		t.Fatalf("unified CUDA: %+v", got)
+	// 6 GiB free, a 7 GiB predicted loss, and only 5 GiB of growth inside
+	// expectation: the batch attempt is the only victim and stops.
+	m := cpu(6, map[AttemptKey]Usage{{"batch", 1}: use(5), {"prod", 1}: use(53)})
+	if got := place([]Machine{m}, job("batch", "experiment", 10), job("prod", "production", 45)); len(got.Stops) != 1 || got.Stops[0].Job != "batch" {
+		t.Fatalf("the only eligible stop was suppressed: %+v", got)
 	}
 }
 
 func TestReviewBackfill(t *testing.T) {
-	t.Run("a later assignment doesn't move the head's window", func(t *testing.T) {
+	t.Run("a late holder over the head's surplus leaves backfill the projected room", func(t *testing.T) {
+		// late (48 GiB, admitted after the head waited) exceeds the head's
+		// 45 GiB surplus, so it must release before the head anyway: the
+		// budget is the room once it and the earlier holder release, 40 GiB
+		// (poolBackfillFits; the "oversized timed backfill" scenario).
 		m := unified(22, map[AttemptKey]Usage{{"original", 1}: use(40), {"late", 1}: use(48)})
 		original := live("original", "experiment", 40, t0)
 		original.History = []Run{{Platform: unifiedCUDA, RAM: 40, Took: time.Minute}}
 		late := live("late", "experiment", 48, t0.Add(10*time.Second))
 		late.History = []Run{{Platform: unifiedCUDA, RAM: 48, Took: 110 * time.Second}}
 		back := Job{ID: "back", Class: "experiment", Project: "p", QueuedAt: t0.Add(20 * time.Second), History: []Run{{Platform: armCPU, RAM: 10, Took: 20 * time.Second}}}
-		if got := place([]Machine{m}, original, waiter("head", "experiment", 70), late, back); len(got.Starts) != 0 {
+		if got := place([]Machine{m}, original, waiter("head", "experiment", 70), late, back); len(got.Starts) != 1 || got.Starts[0].Job != "back" {
 			t.Fatalf("%+v", got)
 		}
 	})

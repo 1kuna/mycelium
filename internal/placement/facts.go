@@ -69,6 +69,7 @@ type Machine struct {
 	Cores          int
 	Slots          int  // Concurrent attempts the worker accepts; zero means no limit.
 	Gone           bool // Departed, leaving or taken off-limits: no new work.
+	Silent         bool // Past its expected check-in: no new work until it reports again.
 	Dedicated      bool // No local user: a node that only runs Mycelium.
 	Builder        bool // Prepares environments for work that runs here.
 	Environments   []string

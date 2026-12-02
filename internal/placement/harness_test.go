@@ -85,6 +85,7 @@ type attempt struct {
 
 type machine struct {
 	Report    scenario.Machine
+	Seen      time.Time // Its last check-in.
 	Age       time.Duration
 	Preparing []placement.Preparation
 	Attempts  []scenario.AttemptReport
@@ -239,6 +240,9 @@ func (h *harness) view(j *job) scenario.Job {
 		}
 		if j.State == "succeeded" {
 			out.Machine = a.Machine
+		}
+		if a.Live && a.Stopping && a.StopCause == "memory" {
+			out.Reason = "memory_pressure"
 		}
 		if a.Released {
 			out.ReleaseConfirmed, out.Reason = true, "released; awaiting final result"
@@ -575,7 +579,7 @@ func (h *harness) checkin(r *http.Request) (any, error) {
 			}
 		}
 	}
-	m.Report, m.Age, m.Attempts = c.Machine, 0, c.Attempts
+	m.Report, m.Age, m.Attempts, m.Seen = c.Machine, 0, c.Attempts, now
 	if c.Machine.MemoryShadow != nil {
 		m.Age = c.Machine.MemoryShadow.Age
 		if v := r.Header.Get("X-Myce-Memory-Stop-Sample-Age"); v != "" {
@@ -771,6 +775,8 @@ func (h *harness) machine(m *machine) placement.Machine {
 	rep := m.Report
 	pm := placement.Machine{ID: rep.ID, Session: rep.Session, Slots: rep.MaxJobs, Builder: rep.EnvironmentBuilder, Environments: rep.Environments,
 		Preparing: m.Preparing, Gone: h.HostOff[rep.HostID], Cached: rep.CachedSharedInputs, LastMemoryStop: h.LastStop[rep.ID],
+		// One expected one-second check-in plus one missed-arrival confirmation.
+		Silent:         h.clock.Now().Sub(m.Seen) >= 2*time.Second,
 		MeasuredGroups: slices.Contains(rep.Capabilities, "measured_xpu_group_v1")}
 	if p := rep.CapabilityProfile; p != nil {
 		pm.OS, pm.Arch, pm.Cores = p.OS, p.Arch, p.LogicalCPUs
@@ -782,8 +788,7 @@ func (h *harness) machine(m *machine) placement.Machine {
 	measuredCard := linux && slices.Contains(rep.Capabilities, "measured_xpu_card_v1")
 	pm.RAM = placement.Pool{Free: rep.HostAvailableMemoryGB, Allowance: rep.HostMemoryBudgetGB, Capacity: rep.HostMemoryBudgetGB,
 		Measured: keep > 0 || linux, Usage: map[placement.AttemptKey]placement.Usage{},
-		Unknown:  !rep.HostMemoryMeasured || rep.MemoryShadow == nil && slices.Contains(rep.Capabilities, "sampled_memory_pool_v1"),
-		Declared: rep.MemoryShadow == nil}
+		Unknown: !rep.HostMemoryMeasured, Declared: rep.MemoryShadow == nil}
 	if pm.RAM.Capacity == 0 && rep.CapabilityProfile != nil {
 		pm.RAM.Capacity = float64(rep.CapabilityProfile.SystemMemoryBytes)/gib - keep
 	}
