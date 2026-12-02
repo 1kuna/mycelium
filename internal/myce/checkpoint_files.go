@@ -271,9 +271,15 @@ func (a API) checkpointGenerationDownload(w http.ResponseWriter, r *http.Request
 	serveAcceptedCheckpoint(w, r, store, rootPath, mirrorPath, destination, ref)
 }
 
-// A first local save has no timing evidence. Allow cooperative exit without
-// a force deadline. Final transfer has its own retry and custody protocol.
+// No worker-side force deadline: the detached custodian sets its own, and an
+// XPU kernel has no provable safe point. Final transfer has its own retry and
+// custody protocol.
 const checkpointExitGrace time.Duration = -1
+
+// A first local save has no timing evidence. It still ends (#2653): at 100 MB/s
+// a 41 GiB first save takes about 7 minutes, leaving as long again to reach a
+// safe point. Then KILL; the last accepted generation stays the resume point.
+const unmeasuredSaveExitGrace = 15 * time.Minute
 const saveAndExitCapability = "checkpoint_save_and_exit_v1"
 
 func (q *Queue) saveAndExit(j *Job) bool {

@@ -138,7 +138,10 @@ A resumable command must:
 2. Save complete generations atomically: write to a temporary name (anything
    ending in `.tmp` never counts), fsync, rename, then publish a small marker
    last.
-3. On SIGTERM, save at the next safe point and exit.
+3. On SIGTERM, save at the next safe point and exit. The worker allows the
+   measured save time plus one control window, or 15 minutes before the first
+   measured save, then kills the command; the last accepted save is kept and
+   the job is requeued without a retry charge. XPU attempts are not killed.
 
 ### Local file checkpoint generations
 
