@@ -31,6 +31,7 @@ func (q *Queue) stopShortMemoryPool(m *Machine, received time.Time, period time.
 	if now.Sub(at) >= 2*checkinPeriod(period) || !at.After(q.poolLastStop[host]) {
 		return
 	}
+	xpuHost := m.GPU == "xpu" || slices.ContainsFunc(m.Devices, func(d MachineDevice) bool { return d.Platform == "xpu" })
 	for _, pool := range report.Pools {
 		cardID, cardPool := strings.CutPrefix(pool.Name, "card/")
 		var card *Machine
@@ -46,6 +47,9 @@ func (q *Queue) stopShortMemoryPool(m *Machine, received time.Time, period time.
 		if trigger == "" || !usesAttemptStopForecast(m, pool.Name) {
 			continue
 		}
+		xpuForecast := trigger == "attempt_forecast" && xpuHost && (card == nil || card.GPU == "xpu")
+		ownerOnlyShortage := trigger == "attempt_forecast" && pool.Name == "ram" &&
+			*pool.ForecastFreeGB+max(0, pool.OwnersForecastGB-pool.OwnersGB) >= 0
 		if trigger == "attempt_forecast" && pool.Name == "ram" && q.dedicatedDarwinMemory(m) && len(pool.Attempts) == 1 {
 			// There is no co-resident workload to protect when the one
 			// sampled attempt is the only custodian. The native guard has
@@ -80,6 +84,13 @@ func (q *Queue) stopShortMemoryPool(m *Machine, received time.Time, period time.
 				if !j.Spec.Resumable {
 					continue
 				}
+			}
+			if xpuForecast &&
+				(ownerOnlyShortage || pool.FreeGB == nil || a.FootprintGB == nil ||
+					a.ExpectedGB <= minimumHostMemoryGB || *a.FootprintGB-a.ExpectedGB <= pool.KeepGB) {
+				// Adjacent workers can still report the cold admission charge.
+				// Actual reserve crossings use the ordinary victim policy.
+				continue
 			}
 			if !cancelled(j) && !plannedStop(j) {
 				o.candidates[Execution{ID: j.ID, Attempt: j.Attempt}] = shadowCandidate{q.priorityMatch(j.Spec).Index, j.Spec.Resumable, *j.StartedAt}

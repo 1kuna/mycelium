@@ -195,7 +195,7 @@ func (o *statusOptions) includes(section string) bool {
 // fan-out member manifests and evidence never enter the default capture.
 func compactStatusJob(j *Job) Job {
 	started := commandStarted(j)
-	reason := j.Reason
+	reason := statusStopReason(j)
 	if j.State == "queued" && reason != "" && j.SpecProjection == nil {
 		reason = statusWaitingText(j, reason)
 	}

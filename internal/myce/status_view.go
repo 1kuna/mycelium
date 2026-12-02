@@ -514,9 +514,20 @@ func projectReleasedJobReason(j *Job) {
 }
 
 func (q *Queue) projectStatusLifecycle(j *Job) {
+	j.Reason = statusStopReason(j)
 	j.Spec.Class = jobClass(j.Spec)
 	j.PriorityPolicy = q.priorityMatch(j.Spec)
 	q.projectRuntime(j)
+}
+
+func statusStopReason(j *Job) string {
+	if j.State == "stopping" && j.Reason == priorityPreemptionCause {
+		if c := currentAttemptCopy(j); c != nil &&
+			(c.StopCause == memoryPressureCause || c.PriorityStop != nil && c.PriorityStop.Cause == memoryPressureCause) {
+			return memoryPressureCause
+		}
+	}
+	return j.Reason
 }
 
 func (q *Queue) projectCompactJob(stored *Job) *Job {
