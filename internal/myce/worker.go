@@ -218,6 +218,7 @@ type process struct {
 	ownerStop          string
 	moveReason         MoveReason
 	moveSave           bool
+	saveDeadline       bool // the save grace is the queue's deadline (#2653)
 	xpu                bool
 	stopGroup          bool
 	userCancel         bool
@@ -269,9 +270,12 @@ type workerStop struct {
 	grace      time.Duration
 	kill       bool
 	userCancel bool
-	save       bool       // ask a local_files job to save at its next safe point
-	reason     MoveReason // the move cause; "" without save is a plain stop
-	service    bool       // the worker service is shutting down, not this attempt
+	save       bool // ask a local_files job to save at its next safe point
+	// saveDeadline: grace is the queue's save deadline (#2653); it replaces
+	// the worker's own measured or unbounded save grace.
+	saveDeadline bool
+	reason       MoveReason // the move cause; "" without save is a plain stop
+	service      bool       // the worker service is shutting down, not this attempt
 }
 
 func (p *process) deliver(now time.Time, s workerStop) {
@@ -331,19 +335,25 @@ func (p *process) deliverLocked(now time.Time, s workerStop) {
 	p.moveSave = save
 	if save {
 		kill = false
+		queueDeadline := s.saveDeadline && grace > 0
+		p.saveDeadline = p.saveDeadline || queueDeadline
 		if p.custodian == nil && !p.stopped {
 			measured, err := p.recordCheckpointStop()
 			if err != nil {
 				return // Retry before TERM so the final save cannot race publication.
 			}
-			grace = measured
-			if grace == 0 {
-				grace = measuredMoveGrace(&p.job)
+			if !queueDeadline {
+				grace = measured
+				if grace == 0 {
+					grace = measuredMoveGrace(&p.job)
+				}
 			}
 		}
 		// The first save has no measured cost yet. Let the checkpoint
 		// helper exit cooperatively; upload after exit is outside this grace.
-		if grace <= 0 || p.custodian != nil {
+		if queueDeadline {
+			// The queue's deadline already includes the acknowledgement turn.
+		} else if grace <= 0 || p.custodian != nil {
 			grace = checkpointExitGrace
 		} else {
 			// SaveSeconds measures local I/O. TERM still has to reach a safe

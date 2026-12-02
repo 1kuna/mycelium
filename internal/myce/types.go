@@ -437,6 +437,7 @@ type Copy struct {
 	// StoppedAt can also be set on release. These fields capture stop intent and save timing.
 	MoveReason            MoveReason          `json:"move_reason,omitempty"`
 	CheckpointSaveSeconds float64             `json:"checkpoint_save_seconds,omitempty"`
+	SaveStopSentAt        *time.Time          `json:"save_stop_sent_at,omitempty"` // first save-and-exit handed to the worker (#2653)
 	StopRequestedAt       *time.Time          `json:"stop_requested_at,omitempty"`
 	StopBackoffUntil      *time.Time          `json:"stop_backoff_until,omitempty"`
 	ProcessID             string              `json:"process_id,omitempty"`
@@ -943,16 +944,22 @@ type AttemptReport struct {
 // Job retains the ordinary job-v1 assignment shape and must match that key.
 type AttemptDirective struct {
 	Execution
-	Session      string              `json:"session"`
-	Job          *Job                `json:"job,omitempty"`
-	Hold         bool                `json:"hold,omitempty"`
-	Stop         bool                `json:"stop,omitempty"`
-	Kill         bool                `json:"kill,omitempty"`
-	UserCancel   bool                `json:"user_cancel,omitempty"`
-	GraceSeconds float64             `json:"grace_seconds,omitempty"`
-	SaveAndExit  bool                `json:"save_and_exit,omitempty"`
-	MoveReason   MoveReason          `json:"move_reason,omitempty"`
-	PriorityStop *PriorityPreemption `json:"priority_stop,omitempty"`
+	Session      string  `json:"session"`
+	Job          *Job    `json:"job,omitempty"`
+	Hold         bool    `json:"hold,omitempty"`
+	Stop         bool    `json:"stop,omitempty"`
+	Kill         bool    `json:"kill,omitempty"`
+	UserCancel   bool    `json:"user_cancel,omitempty"`
+	GraceSeconds float64 `json:"grace_seconds,omitempty"`
+	SaveAndExit  bool    `json:"save_and_exit,omitempty"`
+	// SaveDeadline marks GraceSeconds as the queue's save deadline, which a
+	// worker enforces instead of its own measurement (#2653).
+	SaveDeadline bool `json:"save_deadline,omitempty"`
+	// AbandonFinalSave lets a killed attempt confirm release without
+	// publishing its unaccepted final generation (#2653).
+	AbandonFinalSave bool                `json:"abandon_final_save,omitempty"`
+	MoveReason       MoveReason          `json:"move_reason,omitempty"`
+	PriorityStop     *PriorityPreemption `json:"priority_stop,omitempty"`
 }
 type Result struct {
 	ResolvedModelSnapshots     map[string]string           `json:"resolved_model_snapshots,omitempty"`

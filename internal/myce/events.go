@@ -22,6 +22,7 @@ type WorkerEvent struct {
 	StopAt       *time.Time `json:"stop_at,omitempty"`
 	deadline     time.Time
 	SaveAndExit  bool       `json:"save_and_exit,omitempty"`
+	SaveDeadline bool       `json:"save_deadline,omitempty"`
 	MoveReason   MoveReason `json:"move_reason,omitempty"`
 	UserCancel   bool       `json:"user_cancel,omitempty"`
 	GraceSeconds float64    `json:"grace_seconds"`
@@ -59,9 +60,18 @@ func (a API) workerEvent(w http.ResponseWriter, r *http.Request) {
 				if e.UserCancel {
 					e.Cursor += ":cancel"
 				}
-				if j.Attempt == attempt && j.Machine == machine && j.Session == session && q.saveAndExit(j) {
-					e.SaveAndExit, e.Kill = true, false
-					e.Cursor += ":save"
+				if j.Attempt == attempt && j.Machine == machine && j.Session == session {
+					switch phase, saveEnd := q.saveStop(j); phase {
+					case saveStopSaving:
+						e.SaveAndExit, e.Kill = true, false
+						e.Cursor += ":save"
+						if !saveEnd.IsZero() {
+							e.SaveDeadline, e.StopAt, e.GraceSeconds = true, &saveEnd, max(0, saveEnd.Sub(now).Seconds())
+						}
+					case saveStopKill, saveStopAbandon:
+						e.Kill = true
+						e.Cursor += ":kill"
+					}
 				}
 				for _, copy := range j.Copies {
 					if copy.Machine == machine && copy.Session == session && copy.Attempt == attempt {
@@ -224,7 +234,7 @@ func (c *processControl) apply() {
 			if err := p.recordPriorityStop(nil, event.PriorityStop); err != nil {
 				continue // Retry persistence before delivering the priority stop.
 			}
-			p.deliver(now, workerStop{grace: max(0, event.deadline.Sub(now)), kill: event.Kill || !now.Before(event.deadline), userCancel: event.UserCancel, save: event.SaveAndExit, reason: event.MoveReason})
+			p.deliver(now, workerStop{grace: max(0, event.deadline.Sub(now)), kill: event.Kill || !now.Before(event.deadline), userCancel: event.UserCancel, save: event.SaveAndExit, saveDeadline: event.SaveDeadline, reason: event.MoveReason})
 		}
 		p.enforceGrace(now)
 	}

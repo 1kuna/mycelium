@@ -441,7 +441,7 @@ func (a *attemptSupervisor) run(ctx context.Context) {
 					finish(err)
 					return
 				}
-				p.deliver(now, workerStop{grace: time.Duration(max(0, d.GraceSeconds) * float64(time.Second)), kill: d.Kill, userCancel: d.UserCancel, save: d.SaveAndExit, reason: d.MoveReason})
+				p.deliver(now, workerStop{grace: time.Duration(max(0, d.GraceSeconds) * float64(time.Second)), kill: d.Kill, userCancel: d.UserCancel, save: d.SaveAndExit, saveDeadline: d.SaveDeadline, reason: d.MoveReason})
 			}
 		}
 		activeJob := a.job
@@ -578,7 +578,10 @@ func (a *attemptSupervisor) run(ctx context.Context) {
 			resultReady := p == nil && s.state.Result != nil
 			move := resultReady && (d.MoveReason != "" || s.state.Result.ownerStopReason() != "")
 			finalFileGeneration := activeJob.Spec.localFiles() && !d.UserCancel
-			stopWithoutPublication := d.Stop && d.Kill && !move && !finalFileGeneration
+			// A killed move's final generation that outlived its publication
+			// window is abandoned (#2653): confirm the exact release, and the
+			// queue resumes from the last accepted save.
+			stopWithoutPublication := d.Stop && d.Kill && (!move && !finalFileGeneration || d.AbandonFinalSave)
 			var resultAcknowledged, discarded bool
 			if stopWithoutPublication {
 				if canRelease {

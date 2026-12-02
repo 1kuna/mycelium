@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"io/fs"
-	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -272,30 +271,37 @@ func (a API) checkpointGenerationDownload(w http.ResponseWriter, r *http.Request
 	serveAcceptedCheckpoint(w, r, store, rootPath, mirrorPath, destination, ref)
 }
 
-// A first local save has no timing evidence. The worker sets no force deadline
-// of its own; the queue ends the save at saveExitDeadline (#2653). Final
+// A first local save has no timing evidence. Without a queue save deadline
+// (an older queue), the worker sets no force deadline of its own. Final
 // transfer has its own retry and custody protocol.
 const checkpointExitGrace time.Duration = -1
 const saveAndExitCapability = "checkpoint_save_and_exit_v1"
 
 func (q *Queue) saveAndExit(j *Job) bool {
+	phase, _ := q.saveStop(j)
+	return phase == saveStopSaving
+}
+
+// saveAndExitAsked reports whether this stop asks the payload to save, before
+// the save's deadline is considered, and the machine running it.
+func (q *Queue) saveAndExitAsked(j *Job) (*Machine, bool) {
 	if j.State != "stopping" || !j.Spec.localFiles() || cancelled(j) || wallTimeStopped(j) {
-		return false
+		return nil, false
 	}
 	m := q.s.Machines[j.Machine]
-	if m == nil || m.Session != j.Session || !slices.Contains(m.Capabilities, saveAndExitCapability) || q.saveExitExpired(j, m) {
-		return false
+	if m == nil || m.Session != j.Session || !slices.Contains(m.Capabilities, saveAndExitCapability) {
+		return nil, false
 	}
 	switch attemptMove(j) {
 	case moveUnavailable, moveSleep:
-		return false
+		return nil, false
 	case "":
 		// A previous queue version may have persisted the stop before takeover.
 	default:
-		return true
+		return m, true
 	}
 	stop := priorityStop(j)
-	return m.Leaving && j.Reason == maintenanceStopCause || j.YieldPause != nil ||
+	return m, m.Leaving && j.Reason == maintenanceStopCause || j.YieldPause != nil ||
 		stop != nil && stop.Cause != sharedHostPressureCause ||
 		j.Reason == "machine leaving" || j.Reason == "hypha waiting: "+ownerIdleReason
 }
@@ -369,37 +375,139 @@ func mayPublishRunningGeneration(root, receipt string, save FileCheckpoint) (boo
 	return request == (checkpointAcknowledgement{localFilesProtocol, save.Generation, save.Files[generationMarker]}), nil
 }
 
-// A cooperative save has a deadline (#2653). Its bound is the job's measured
-// save time plus one control turn for the save's acknowledgement, and never
-// less than StopGrace, the bound every other planned stop already gets. After
-// it the stop is an ordinary bounded one: TERM, then KILL. The cause, and so
-// its retry accounting, is unchanged, and the newest accepted save stays the
-// resume point. An XPU kernel has no provable safe point, so its save keeps
-// waiting, as moveAttempt never shortens its deadline either.
-func (q *Queue) saveExitDeadline(j *Job) *time.Time {
-	c := currentAttemptCopy(j)
-	if c == nil || c.StopRequestedAt == nil {
-		return nil
+// A cooperative save has one deadline, the queue's (#2653). It counts from
+// the first time the queue hands the save to the attempt's worker session, so
+// a late delivery still gets the whole window and the payload's first signal
+// is always the save request (TERM), never KILL. The window is what the save
+// needs: writing the generation, the acknowledgement of the previous one (a
+// transfer of the same bytes), one control turn, and StopGrace as margin and
+// floor, the bound every other planned stop already gets. A worker that
+// knows the save_deadline field enforces exactly this deadline instead of its
+// own measurement. After it the stop kills. If the final publication then
+// stalls, the worker is told to abandon it once the time to transfer the
+// generation again plus StopGrace has passed: it confirms release, the newest
+// accepted save stays the resume point, and a late upload is fenced off as a
+// stale attempt. An XPU kernel has no provable safe point, so its save keeps
+// waiting, as moveAttempt never shortens its deadline either. The stop cause,
+// and so its retry accounting, never changes.
+type saveStopPhase uint8
+
+const (
+	saveStopNone    saveStopPhase = iota // no save is asked
+	saveStopSaving                       // the payload may save until the deadline
+	saveStopKill                         // the deadline passed: stop now
+	saveStopAbandon                      // the final publication had its time too
+)
+
+// maxSaveTransfer only keeps implausible measurements from overflowing
+// time.Duration arithmetic; real saves are far below it.
+const maxSaveTransfer = 24 * time.Hour
+
+func (q *Queue) saveStop(j *Job) (saveStopPhase, time.Time) {
+	m, asked := q.saveAndExitAsked(j)
+	if !asked {
+		return saveStopNone, time.Time{}
 	}
-	bound := StopGrace
-	if g := measuredMoveGrace(j); g > 0 {
-		bound = max(bound, min(g, math.MaxInt64-workerEventPollWindow)+workerEventPollWindow)
+	if xpuAttempt(m, j) {
+		return saveStopSaving, time.Time{}
 	}
-	deadline := c.StopRequestedAt.Add(bound)
-	return &deadline
+	now := q.clock.Now()
+	start := now
+	if c := currentAttemptCopy(j); c != nil && c.SaveStopSentAt != nil {
+		start = *c.SaveStopSentAt
+	}
+	transfer := q.saveTransfer(j)
+	deadline := start.Add(StopGrace + 2*transfer + workerEventPollWindow)
+	switch {
+	case now.Before(deadline):
+		return saveStopSaving, deadline
+	case now.Before(deadline.Add(transfer + StopGrace)):
+		return saveStopKill, deadline
+	}
+	return saveStopAbandon, deadline
 }
 
-func (q *Queue) saveExitExpired(j *Job, m *Machine) bool {
-	return !xpuAttempt(m, j) && expired(q.saveExitDeadline(j), q.clock.Now())
+// saveTransfer is the measured time to write the job's checkpoint. It uses
+// this job's newest save time, scaled to the size of its newest accepted
+// generation, or with no timing for this job, that size at the slowest save
+// rate measured on its host. Unknown is zero: the window is then StopGrace.
+func (q *Queue) saveTransfer(j *Job) time.Duration {
+	size := checkpointBytes(bestFileCheckpoint(j))
+	seconds := 0.0
+	for i := len(j.Copies) - 1; i >= 0 && seconds == 0; i-- {
+		c := j.Copies[i]
+		if saveDuration(c.CheckpointSaveSeconds) <= 0 {
+			continue
+		}
+		seconds = c.CheckpointSaveSeconds
+		if saved, ok := j.FileCheckpoints[c.Attempt]; ok {
+			if b := checkpointBytes(&saved); b > 0 && size > b {
+				seconds *= size / b
+			}
+		}
+	}
+	if seconds == 0 && size > 0 {
+		if rate := q.slowestSaveRate(q.executionHost(j.Machine)); rate > 0 {
+			seconds = size / rate
+		}
+	}
+	return min(saveDuration(min(seconds, maxSaveTransfer.Seconds())), maxSaveTransfer)
+}
+
+func checkpointBytes(c *FileCheckpoint) float64 {
+	if c == nil {
+		return 0
+	}
+	total := 0.0
+	for _, f := range c.Files {
+		total += float64(max(0, f.SizeBytes))
+	}
+	return total
+}
+
+// slowestSaveRate is the lowest bytes per second of any measured save whose
+// generation the queue accepted on this host.
+func (q *Queue) slowestSaveRate(host string) float64 {
+	rate := 0.0
+	for _, j := range q.s.Jobs {
+		for _, c := range j.Copies {
+			saved, ok := j.FileCheckpoints[c.Attempt]
+			if !ok || saveDuration(c.CheckpointSaveSeconds) <= 0 || q.executionHost(c.Machine) != host {
+				continue
+			}
+			if b := checkpointBytes(&saved); b > 0 {
+				if r := b / c.CheckpointSaveSeconds; rate == 0 || r < rate {
+					rate = r
+				}
+			}
+		}
+	}
+	return rate
 }
 
 func (q *Queue) stoppingAttemptDirective(j *Job) AttemptDirective {
-	saveAndExit := q.saveAndExit(j)
+	phase, deadline := q.saveStop(j)
 	now := q.clock.Now()
-	return AttemptDirective{
+	d := AttemptDirective{
 		Execution: Execution{ID: j.ID, Attempt: j.Attempt},
 		Session:   j.Session, Stop: true, UserCancel: cancelled(j), PriorityStop: priorityStop(j),
-		MoveReason: attemptMove(j), SaveAndExit: saveAndExit, Kill: !saveAndExit && expired(j.StopAt, now),
+		MoveReason: attemptMove(j), SaveAndExit: phase == saveStopSaving, Kill: phase == saveStopNone && expired(j.StopAt, now),
 		GraceSeconds: max(0, j.StopAt.Sub(now).Seconds()),
 	}
+	switch phase {
+	case saveStopSaving:
+		if !deadline.IsZero() {
+			d.SaveDeadline, d.GraceSeconds = true, deadline.Sub(now).Seconds()
+			if c := currentAttemptCopy(j); c != nil && c.SaveStopSentAt == nil {
+				if c = currentAttemptCopy(q.touchJob(j.ID)); c != nil {
+					c.SaveStopSentAt = &now
+				}
+			}
+		}
+	case saveStopKill:
+		d.Kill = true
+	case saveStopAbandon:
+		d.Kill, d.AbandonFinalSave = true, true
+	}
+	return d
 }
