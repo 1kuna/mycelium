@@ -146,7 +146,6 @@ func (e Environment) Key() string {
 }
 
 type Spec struct {
-	leaseStage bool // Internal placement policy used when projecting an explicit production lease.
 	// Supersedes explicitly replaces this same-project job for completion delivery.
 	Supersedes       string `json:"supersedes,omitempty" yaml:"supersedes,omitempty"`
 	CheckpointPolicy string `json:"checkpoint_policy,omitempty" yaml:"-"`

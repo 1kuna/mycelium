@@ -652,7 +652,6 @@ func (q *Queue) deferFleetRunningBatch(h *fleetUpgradeHost) bool {
 // Called from the normal queue transaction; only in-memory fences and custody
 // are inspected here. Hashing, signature checks and manager probes stay outside.
 func (q *Queue) maintainFleetUpgrade() {
-	q.pruneProductionLeases()
 	u := q.s.FleetUpgrade
 	if u == nil || u.State != "running" {
 		return

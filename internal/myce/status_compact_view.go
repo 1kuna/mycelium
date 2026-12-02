@@ -20,7 +20,6 @@ type CompactStatus struct {
 	RetainedJobs  int                  `json:"retained_jobs"`
 	Counts        map[string]int       `json:"counts"`
 	Alerts        []StatusAlertGroup   `json:"alert_groups,omitempty"`
-	Leases        []StatusLease        `json:"production_leases,omitempty"`
 	NotQuiescent  []StatusQuiescence   `json:"not_quiescent,omitempty"`
 	Notify        []StatusNotify       `json:"notify_failures,omitempty"`
 	Operator      []string             `json:"operator_findings,omitempty"`
@@ -118,7 +117,7 @@ func NewCompactStatus(s Snapshot) CompactStatus {
 	c.QueueCapabilities = s.QueueCapabilities
 	c.QueueRuntime = s.QueueRuntime
 	if s.Summary != nil {
-		c.RetainedJobs, c.Alerts, c.Leases, c.NotQuiescent, c.Notify, c.Operator = s.Summary.RetainedJobs, s.Summary.Alerts, s.Summary.Leases, s.Summary.NotQuiescent, s.Summary.Notify, s.Summary.Operator
+		c.RetainedJobs, c.Alerts, c.NotQuiescent, c.Notify, c.Operator = s.Summary.RetainedJobs, s.Summary.Alerts, s.Summary.NotQuiescent, s.Summary.Notify, s.Summary.Operator
 	}
 	if d := s.HealthAlertDelivery; d != nil && d.Pending > 0 {
 		c.AlertDelivery = d
@@ -249,13 +248,6 @@ func (c CompactStatus) Lines(full bool) []string {
 	}
 	for _, host := range slices.Sorted(maps.Keys(c.HostStates)) {
 		out = append(out, fmt.Sprintf("host %s: %s", host, c.HostStates[host]))
-	}
-	for _, l := range c.Leases {
-		hosts := "no host can start it"
-		if len(l.Hosts) > 0 {
-			hosts = "holds " + strings.Join(l.Hosts, ", ")
-		}
-		out = append(out, fmt.Sprintf("production lease %s/%s: expires %s; %s", l.Project, l.Key, l.ExpiresAt.UTC().Format(time.RFC3339), hosts))
 	}
 	for _, finding := range c.Operator {
 		out = append(out, "operator: "+finding)

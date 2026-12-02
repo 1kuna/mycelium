@@ -55,8 +55,6 @@ client.download_results(job["id"], "accepted")  # verified {name: path}
   `not_applicable`.
 - `client.pause(id, reason=...)`, `client.pause(id, project=..., reason=...,
   yield_=True)` for a running job, `client.resume(id)`.
-- `client.open_production_lease(project, key, "4h", [{"needs": {...}}])` and
-  `close_production_lease(project, key)` ([leases](../../docs/jobs.md#production-leases)).
 - `after:` edges work in `submit` dicts exactly as in YAML
   ([stages](../../docs/jobs.md#start-a-consumer-when-one-piece-is-accepted)).
 - `upload_file`, `submit_and_wait` (keyed, retried) and `download_result`

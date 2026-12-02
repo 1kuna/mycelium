@@ -317,19 +317,6 @@ class ClientTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "requires yield_"):
             client.pause("job", reason="capacity", confirm_restart=True)
 
-    def test_production_lease_requests(self):
-        client = Client(token="test-only")
-        stage = {"needs": {"memory_gb": 8, "platform": {"required": ["cuda"]}}}
-        with patch.object(client, "_call", return_value={"leases": [{"key": "run/1"}]}) as call:
-            client.open_production_lease("render", "run-1", "2h", [stage])
-            self.assertEqual(call.call_args.args, ("POST", "/api/production-leases",
-                             {"project": "render", "key": "run-1", "ttl": "2h", "stages": [stage]}))
-            client.close_production_lease("render", "run 1")
-            self.assertEqual(call.call_args.args, ("DELETE", "/api/production-leases/render/run%201"))
-            self.assertEqual(client.production_leases(), [{"key": "run/1"}])
-
-
-
     def test_log_pages_and_terminal_drain(self):
         client = Client(token="test-only")
         page = [{"seq": n, "attempt": 1, "text": str(n)} for n in range(1, 257)]

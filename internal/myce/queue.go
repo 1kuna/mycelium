@@ -70,7 +70,6 @@ type state struct {
 	WorkerPowerEpochs      map[string]workerPowerEpoch    `json:"worker_power_epochs,omitempty"`
 	HostInterruptions      map[string]hostInterruptions   `json:"host_interruptions,omitempty"`
 	FleetSuperseded        []fleetAbandoned               `json:"fleet_superseded,omitempty"`
-	ProductionLeases       map[string]ProductionLease     `json:"production_leases,omitempty"`
 
 	// Positive orphan eligibility, persisted with the existing queue state.
 	// Zero time means an input upload has not finished publication yet.

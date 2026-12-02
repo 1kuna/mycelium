@@ -80,33 +80,20 @@ type productionGapKey struct {
 	tier int
 }
 
-type productionLeaseGap struct {
-	reason  string
-	checked time.Time
-	expires time.Time
-}
-
 // #1299: lower-tier jobs preempted for a production stage were re-placed on the
 // same host in the seconds before the pipeline's next stage was placed, then
 // evicted again, churning memory while that stage prepared. A queued job that
 // production preempted on this host stays off it while outranking production
-// work that could start here is pending: a ready queued stage (until it is
-// command starts or its claim releases) or an open production lease (only
-// within one back-off interval of the preemption, so a lease never reserves a
-// host indefinitely). Other hosts are unaffected, so the job places elsewhere.
+// work that could start here is pending: a ready queued stage, until its
+// command starts or its claim releases. Other hosts are unaffected, so the job
+// places elsewhere.
 func (q *Queue) productionGapReason(j *Job, m *Machine, host string) string {
 	b, preempted := j.ProductionBackoff[host]
 	if !preempted || b.LastAt.IsZero() || j.State != "queued" {
 		return ""
 	}
 	key := productionGapKey{host: host, tier: q.priorityMatch(j.Spec).Index}
-	if reason := q.pendingProductionGap(key); reason != "" {
-		return reason
-	}
-	if len(q.s.ProductionLeases) == 0 || !q.clock.Now().Before(b.LastAt.Add(productionBackoffInterval(j, m))) {
-		return ""
-	}
-	return q.pendingProductionLeaseGap(key)
+	return q.pendingProductionGap(key)
 }
 
 func (q *Queue) pendingProductionGap(key productionGapKey) string {
@@ -151,36 +138,6 @@ func (q *Queue) findPendingProductionGap(key productionGapKey) string {
 		}
 	}
 	return ""
-}
-
-func (q *Queue) pendingProductionLeaseGap(key productionGapKey) string {
-	now := q.clock.Now()
-	cache := q.memoryPlanning
-	if cache == nil {
-		return q.findPendingProductionLeaseGap(key, now).reason
-	}
-	// Even during an immutable pass, a lease can expire. Recheck its cutoff
-	// before reusing a match, and recompute if the clock moved backward.
-	if gap, ok := cache.leaseGaps[key]; ok && !now.Before(gap.checked) && (gap.reason == "" || now.Before(gap.expires)) {
-		return gap.reason
-	}
-	gap := q.findPendingProductionLeaseGap(key, now)
-	if cache.leaseGaps == nil {
-		cache.leaseGaps = map[productionGapKey]productionLeaseGap{}
-	}
-	cache.leaseGaps[key] = gap
-	return gap.reason
-}
-
-func (q *Queue) findPendingProductionLeaseGap(key productionGapKey, now time.Time) productionLeaseGap {
-	for _, l := range q.openProductionLeasesAt(now) {
-		for _, stage := range l.stageJobs() {
-			if key.tier > q.priorityMatch(stage.Spec).Index && slices.Contains(q.startEligibleHosts(stage), key.host) {
-				return productionLeaseGap{reason: fmt.Sprintf("host %s: production lease %s pending after preemption; placing elsewhere", key.host, l.Key), checked: now, expires: l.ExpiresAt}
-			}
-		}
-	}
-	return productionLeaseGap{checked: now}
 }
 
 // productionAdmissionHold is the per-target production admission check. The
