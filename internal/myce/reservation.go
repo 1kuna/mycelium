@@ -1,14 +1,17 @@
 package myce
 
 import (
-	"context"
 	"errors"
-	"net/http"
-	"reflect"
 	"slices"
 	"strings"
 	"time"
 )
+
+// Reservations remain only for `myce extension check --reserve`, whose check
+// spec carries the reservation it opens (single-path item 13). Extensions
+// (item 7) are parked; when they land this file goes, and a job that needs its
+// machine alone uses advanced.exclusive. Records from the removed
+// `myce reserve` keep their planner fence until their job ends.
 
 // Bound lost bindings and never-ready admission fences, never execution custody.
 const MaxReservationLifetime = 24 * time.Hour
@@ -29,30 +32,6 @@ func reservationRefusal(message string) error {
 type ReservationRequest struct {
 	ReservationOptions
 	Job string `json:"job"`
-}
-
-// ValidationReservationSelector keeps a single-card qualification from draining
-// unrelated work when the caller names only its host. Whole-host validation is
-// still available explicitly; CPU checks and ordinary validation jobs retain
-// their authored selector. The queue resolves device names to stable identities.
-func ValidationReservationSelector(selector string, spec Spec, wholeHost bool) (string, error) {
-	p, devices, err := parseComponentSelector(selector)
-	if err != nil {
-		return "", err
-	}
-	if wholeHost {
-		if !p.wholeHost() || len(devices) != 0 {
-			return "", reservationRefusal("--whole-host requires a host-only selector")
-		}
-		return selector, nil
-	}
-	if !p.wholeHost() || len(devices) != 0 || spec.ExtensionCheck == nil || spec.Needs.cpuOnly() {
-		return selector, nil
-	}
-	if spec.Needs.GPU == nil || len(spec.Needs.GPU.Devices) != 1 {
-		return "", reservationRefusal("GPU qualification requires an explicit device selector; use --whole-host only for a check that needs the whole host")
-	}
-	return p.Selector + ";devices=" + spec.Needs.GPU.Devices[0], nil
 }
 
 type Reservation struct {
@@ -184,49 +163,10 @@ func reservationTargetsOverlap(a, b ComponentExclusion) bool {
 	return false
 }
 
-func (q *Queue) CreateReservation(request ReservationRequest, contexts ...context.Context) (Reservation, error) {
-	var out Reservation
-	err := q.updateRequest(requestContext(contexts), func() error {
-		var err error
-		out, err = q.acquireReservation(request)
-		if err != nil {
-			return err
-		}
-		q.maintain()
-		out = q.projectReservation(q.s.Reservations[out.ID])
-		return nil
-	})
-
-	return out, err
-}
-
 func (q *Queue) releaseReservation(r Reservation, reason string) {
 	now := q.clock.Now()
 	r.ReleasedAt, r.ReleaseReason, r.Revision = &now, reason, r.Revision+1
 	q.s.Reservations[r.ID] = r
-}
-
-// Conditional operator release changes only this admission record, never the
-// bound job or its cleanup evidence, exclusions, drains, or another reservation.
-func (q *Queue) ReleaseReservation(id string, revision uint64, reason string, contexts ...context.Context) (Reservation, error) {
-	var out Reservation
-	err := q.updateRequest(requestContext(contexts), func() error {
-		r, ok := q.s.Reservations[id]
-		if !ok || revision == 0 || r.Revision != revision {
-			return ErrStale
-		}
-		if strings.TrimSpace(reason) == "" {
-			return reservationRefusal("operator release reason required")
-		}
-		if r.ReleasedAt == nil {
-			q.releaseReservation(r, "operator release: "+reason)
-		}
-		q.maintain()
-		out = q.projectReservation(q.s.Reservations[id])
-		return nil
-	})
-
-	return out, err
 }
 
 const reservationStopCause = "validation_reservation_withdrawal"
@@ -384,6 +324,8 @@ func (q *Queue) reservationPending(r Reservation) []string {
 	return pending
 }
 
+// reservationAllows is the job-bound hold check every admission path shares:
+// advanced.exclusive: host, then extension-check reservations.
 func (q *Queue) reservationAllows(j *Job, m *Machine) bool {
 	if m == nil && j != nil {
 		m = allocationMachine(q.s.Machines[j.Machine], j.AllocatedDevices)
@@ -392,6 +334,9 @@ func (q *Queue) reservationAllows(j *Job, m *Machine) bool {
 		// Missing inventory is not evidence of a reserved target. Other
 		// admission and recovery gates still own worker availability.
 		return true
+	}
+	if !q.exclusiveHostAllows(j, m) {
+		return false
 	}
 	if j != nil && j.Spec.Needs.cpuOnly() && m.Devices != nil && m.GPU != "cpu" && len(m.groupMembers) == 0 {
 		// A CPU job runs on the host's CPU view. The host record keeps card 0's
@@ -442,7 +387,7 @@ func (q *Queue) projectReservation(r Reservation) Reservation {
 	}
 	if r.ExpiredAt != nil {
 		r.State = "expired"
-		r.Text = "reservation expired before ready; bound job remains queued; release explicitly before reserving again"
+		r.Text = "reservation expired before ready; bound job " + r.Job + " stays queued and will not start; cancel it and run the check again"
 		return r
 	}
 	if !q.clock.Now().Before(r.ExpiresAt) {
@@ -473,83 +418,4 @@ func (q *Queue) reservations() []Reservation {
 	}
 	slices.SortFunc(out, func(a, b Reservation) int { return strings.Compare(a.ID, b.ID) })
 	return out
-}
-
-func (q *Queue) Reservations(contexts ...context.Context) ([]Reservation, error) {
-	return q.listReservations(requestContext(contexts), false, "")
-}
-
-func (q *Queue) listReservations(ctx context.Context, unreleasedOnly bool, id string) ([]Reservation, error) {
-	unlock, err := requestObservationLock(ctx, &q.mu)
-	if err != nil {
-		return nil, err
-	}
-	out, err := q.projectReservations(ctx, unreleasedOnly, id)
-	unlock()
-	if err != nil {
-		return nil, err
-	}
-	slices.SortFunc(out, func(a, b Reservation) int { return strings.Compare(a.ID, b.ID) })
-	return out, ctx.Err()
-}
-
-// Read only the selected reservations and their in-memory custody evidence.
-// In particular, the default CLI list never copies released rows or job history.
-func (q *Queue) projectReservations(ctx context.Context, unreleasedOnly bool, id string) ([]Reservation, error) {
-	out := []Reservation{}
-	appendRecord := func(r Reservation) error {
-		if unreleasedOnly && !r.active() {
-			return nil
-		}
-		projected := q.projectReservation(r)
-		if err := chargeProjectionValue(ctx, projected); err != nil {
-			return err
-		}
-		out = append(out, copyObservationValue(reflect.ValueOf(projected)).Interface().(Reservation))
-		return nil
-	}
-	if id != "" {
-		if r, ok := q.s.Reservations[id]; ok {
-			if err := appendRecord(r); err != nil {
-				return nil, err
-			}
-		}
-		return out, nil
-	}
-	for _, r := range q.s.Reservations {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		if err := appendRecord(r); err != nil {
-			return nil, err
-		}
-	}
-	return out, nil
-}
-
-func (a API) registerReservations(mux *requestMux) {
-	mux.HandleFunc("GET /api/reservations", func(w http.ResponseWriter, r *http.Request) {
-		query := r.URL.Query()
-		out, err := a.Queue.listReservations(r.Context(), query.Get("view") == "unreleased", query.Get("id"))
-		respondOperation(w, out, err, "reservation_invalid")
-	})
-	mux.HandleFunc("POST /api/reservations", func(w http.ResponseWriter, r *http.Request) {
-		var request ReservationRequest
-		if !decode(w, r, &request) {
-			return
-		}
-		out, err := a.Queue.CreateReservation(request, r.Context())
-		respondOperation(w, out, err, "reservation_invalid")
-	})
-	mux.HandleFunc("POST /api/reservations/{id}/release", func(w http.ResponseWriter, r *http.Request) {
-		var request struct {
-			IfRevision uint64 `json:"if_revision"`
-			Reason     string `json:"reason"`
-		}
-		if !decode(w, r, &request) {
-			return
-		}
-		out, err := a.Queue.ReleaseReservation(r.PathValue("id"), request.IfRevision, request.Reason, r.Context())
-		respondOperation(w, out, err, "reservation_invalid")
-	})
 }

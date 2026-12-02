@@ -243,6 +243,9 @@ func (q *Queue) offerPolicyHold(j *Job, m *Machine) *Hold {
 	if j.CommandDiscovery != nil && !q.inventoryFresh(q.s.Machines[m.ID]) {
 		return newHold("host_unavailable", "waiting for a fresh worker inventory")
 	}
+	if !q.exclusiveHostAllows(j, m) {
+		return newHold("exclusive_host", "a job asked for this host alone")
+	}
 	if !q.yieldPlacementAllows(j, m) || !q.reservationAllows(j, m) {
 		return newHold("reservation", "capacity is reserved for another job")
 	}

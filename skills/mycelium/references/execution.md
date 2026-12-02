@@ -29,8 +29,8 @@ last; don't rename fresh folders over SMB.
 Measured single-card jobs can share a card. The queue learns a card charge
 from clean runs of the same entry, so submit comparable runs as items of one
 entry with their own `--key`. Set `memory_class: per_item` when items differ
-in size, or `advanced: {exclusive_device: true}` when a job needs the card to
-itself.
+in size, or `advanced: {exclusive: device}` when a job needs the card to
+itself (`exclusive: host` for the whole machine).
 
 ## Extension checks
 

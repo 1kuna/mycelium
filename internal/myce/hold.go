@@ -109,6 +109,7 @@ var holdKinds = map[string]holdKind{
 	"pinned_model":                {ownerOperator, "a pinned model prevents production placement", "the pin is removed or the model is unloaded", "unpin the model if production should use that host"},
 	"disk_headroom":               {ownerQueue, "waiting for disk space on an eligible host", "enough local disk is free", "wait; free disk space on the host if this persists"},
 	"file_store_capacity":         {ownerQueue, "waiting for file-store capacity to retry outputs", "the file store reacquires the output reservation", "wait; nothing to do"},
+	"exclusive_host":              {ownerQueue, "waiting for a host to itself, or for a job that holds one alone", "the host empties, or the job holding it alone ends", "wait; nothing to do"},
 	"reservation":                 {ownerQueue, "waiting for a reservation on an eligible host to end", "the reservation is released or expires", "wait; nothing to do"},
 	checkpointInputExpiryDue:      {ownerConsumer, "a shared input's NAS checkpoint has reached its removal deadline", "the job is replaced with one using a durable input", checkpointInputReplacement},
 	"capability":                  {ownerConsumer, "no eligible host has a required capability", "a host with the capability is eligible", "drop the capability requirement, or add a capable host"},
@@ -121,7 +122,7 @@ var holdKinds = map[string]holdKind{
 	"unclassified":         {ownerOperator, "a host fence has no known classification", "an operator resolves it", "inspect the host fence"},
 	"startup_release":      {ownerQueue, "a failed production start still holds its resources", "the exact execution is released", "wait; nothing to do"},
 	"host_disabled":        {ownerOperator, "the host is disabled for maintenance", "an operator resumes the host", "myce host resume HOST when maintenance is done"},
-	"reservation_active":   {ownerConsumer, "components are reserved for one job", "the reservation is released or expires", "myce reserve release ID when the reserved work is done"},
+	"reservation_active":   {ownerConsumer, "components are reserved for one job", "the bound job ends and its resources are released", "wait, or myce cancel JOB to end it early; new work asks for its machine alone with advanced.exclusive"},
 	"component_exclusion":  {ownerOperator, "components are excluded from placement", "an operator removes the exclusion", "myce exclude remove SELECTOR when the components should run work"},
 	"device_maintenance":   {ownerOperator, "a device is disabled by an operator", "an operator enables the device", "myce host device enable HOST DEVICE when it should run work"},
 	"host_unavailable":     {ownerQueue, "eligible hosts are unavailable", "an eligible host is available again", "wait; check host status if this persists"},
@@ -172,7 +173,7 @@ func operatorHolds(reservations []Reservation, exclusions []ComponentExclusion, 
 		}
 		expires := r.ExpiresAt
 		h.Expires = &expires
-		h.Next = strings.ReplaceAll(h.Next, "ID", r.ID)
+		h.Next = strings.ReplaceAll(h.Next, "JOB", r.Job)
 		out = append(out, h)
 	}
 	for _, p := range exclusions {

@@ -216,6 +216,14 @@ planner holds it ([MY-50](DECISIONS.md#my-50): nothing is reserved without a job
 release and check tooling sets the field instead of opening a reservation.
 **Recommend yes.**
 
+*Done, except extension checks.* `advanced.exclusive: device | host` is the
+one way to ask for a machine alone; `exclusive_device: true` folds into
+`device`, which travels as `exclusive_device` for one release so the previous
+release reads it. `myce reserve` and `/api/reservations` return
+`reservation_removed`. Reservation records, their admission check and their
+status stay only for `extension check --reserve` until item 7 lands; then
+`reservation.go` goes.
+
 **14. Notifications and waiting.** Mostly done already: `--notify` goes
 through the queue's completion webhook ([#2573](https://github.com/1kuna/mycelium/pull/2573)), and wait observers are
 gone. *Left:* fleet health alerts reach the operator through a separate

@@ -14,6 +14,8 @@ advanced.go	AdvancedStatus
 advanced.go	FoldAdvanced
 advanced.go	backendAllows
 advanced.go	cpuFallback
+advanced.go	exclusive
+advanced.go	foldExclusive
 advanced.go	platformFits
 advanced.go	restoreCPUFallback
 advanced.go	validateCPUFallback
@@ -303,6 +305,8 @@ evidence_budget.go	maintainEvidence
 evidence_budget.go	noteEvidenceRecord
 evidence_budget.go	queueRetentionCapacity
 evidence_budget.go	replaceEvidenceBytes
+exclusive.go	exclusiveHostAllows
+exclusive.go	exclusiveHostWaiters
 execution.go	AsksForDocker
 execution.go	lowerExecution
 execution.go	validate
@@ -1335,7 +1339,6 @@ request_projection.go	rewind
 requirement_reasons.go	requirementConstraint
 requirement_reasons.go	requirementReasonStatus
 reservation.go	maintainReservations
-reservation.go	registerReservations
 reservation.go	reservationAllows
 reservation.go	reservations
 reservation.go	resultIdentity

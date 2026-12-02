@@ -31,7 +31,7 @@ func TestCommandUsageDoesNotExposeSecrets(t *testing.T) {
 		"file put", "file get", "model fetch", "model sync", "fleet lease", "credential issue",
 		"extension add", "extension list", "extension setup", "extension check",
 		"host drain", "host disable", "host resume", "host status", "host budget",
-		"exclude add", "exclude remove", "exclude list",
+		"exclude add", "exclude remove", "exclude list", "reserve add",
 	}
 	for _, command := range commands {
 		for _, option := range []string{"-h", "--help", "--unknown-flag"} {
@@ -44,7 +44,7 @@ func TestCommandUsageDoesNotExposeSecrets(t *testing.T) {
 					}
 				}
 				// Removed under MY-69: refused by name, whatever the flags.
-				if code := map[string]string{"model": "model_endpoint_removed", "fleet": "production_lease_removed", "credential": "scoped_credential_removed"}[args[0]]; code != "" {
+				if code := map[string]string{"model": "model_endpoint_removed", "fleet": "production_lease_removed", "credential": "scoped_credential_removed", "reserve": "reservation_removed"}[args[0]]; code != "" {
 					var removed *myce.HTTPError
 					if !errors.As(err, &removed) || removed.Code != code {
 						t.Fatalf("expected %s, got %v", code, err)

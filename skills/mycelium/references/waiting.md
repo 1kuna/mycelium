@@ -74,11 +74,13 @@ Submit later stages with `after:` up front: drains and upgrades keep a host
 able to start them. Production leases were removed; `myce fleet lease` returns
 `production_lease_removed`.
 
-## Reservations
+## A machine to itself
 
-For isolated validation, use `myce extension check --reserve` or
-`myce reserve add SELECTOR --job JOB_ID --owner OWNER --reason TEXT`, not a
-pause or higher class. `myce reserve list` shows them.
+For isolated validation, submit the job with `advanced: {exclusive: host}`
+(or `device` for one card), not a pause or higher class. Pin it to the host
+being qualified and the planner holds that host: work there drains, nothing
+new starts, and the job runs alone. `myce reserve` was removed and returns
+`reservation_removed`; `myce extension check --reserve` still works.
 
 `myce efficiency` prints the fleet's idle GPU-hours with compatible work waiting,
 jobs with unjustified machine names, and measured non-production GPU busy share.
