@@ -62,6 +62,8 @@ func TestScopedQueueCredentialsRouteInventory(t *testing.T) {
 		"POST /api/jobs/{id}/pause":            queueControl, "POST /api/jobs/{id}/resume": queueControl,
 		"POST /api/jobs/{id}/control/pause": queueControl, "POST /api/jobs/{id}/control/resume": queueControl,
 		"GET /api/files/blobs/{hash}": queueRead,
+		// A project registers and rotates only its own completion receiver.
+		"PUT /api/notify/receivers/{project}/{name}": queueControl,
 	}
 	methodless := map[string][]string{
 		"/api/invites/redeem":                  {"POST", "GET"},
@@ -227,9 +229,6 @@ func TestScopedQueueCredentialsProjectAndCapabilities(t *testing.T) {
 		page.Jobs[0].ID != first.ID && page.Jobs[0].ID != newest.ID {
 		t.Fatal("scoped status cursor skipped or crossed the project boundary")
 	}
-	_, err = read.WaitBatchCollected(ctx, []string{first.ID}, nil, 0)
-	requireScopeStatus(t, err, http.StatusForbidden)
-	requireScopeStatus(t, read.Call(ctx, http.MethodPost, "/api/wait", WaitRequest{IDs: []string{first.ID}, Collect: true}, nil), http.StatusForbidden)
 	requireScopeStatus(t, read.Call(ctx, http.MethodPost, "/api/wait", WaitRequest{IDs: []string{first.ID, second.ID}}, nil), http.StatusForbidden)
 	requireScopeStatus(t, read.Call(ctx, http.MethodPost, jobPath+"/cancel", nil, nil), http.StatusForbidden)
 	requireScopeStatus(t, control.Call(ctx, http.MethodGet, jobPath, nil, nil), http.StatusForbidden)

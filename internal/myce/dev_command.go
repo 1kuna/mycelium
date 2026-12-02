@@ -40,8 +40,7 @@ func DevCommandSession(ctx context.Context, args []string, in io.Reader, out, er
 	token := rand.Text()
 	d, err := StartDev(DevConfig{Address: "127.0.0.1:0", Database: filepath.Join(root, "queue.db"),
 		Checkpoints: filepath.Join(root, "checkpoints"), FileStore: filepath.Join(root, "files"),
-		CompletionWebhooksPath: os.Getenv("MYCE_COMPLETION_WEBHOOKS"),
-		Token:                  token, GPU: "fake", Workers: 2, MemoryGB: 8})
+		Token: token, GPU: "fake", Workers: 2, MemoryGB: 8})
 	if err != nil {
 		return errors.Join(err, RemoveOwnedTree(root))
 	}

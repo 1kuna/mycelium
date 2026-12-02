@@ -39,7 +39,7 @@ func (c Client) FetchJobResultWithRetry(ctx context.Context, id, out string, att
 	}, retry)
 }
 
-// FetchJobResult verifies and retrieves the selected result set, then collects completion.
+// FetchJobResult verifies and retrieves the selected result set.
 func (c Client) FetchJobResult(ctx context.Context, id, out string, attempt int, recovered string, notice func(id, state string)) error {
 	failure := func(err error) error {
 		code := "result_download_failed"
@@ -120,9 +120,6 @@ func (c Client) FetchJobResult(ctx context.Context, id, out string, attempt int,
 		if err != nil {
 			return failure(err)
 		}
-	}
-	if err := c.CollectCompletion(ctx, j); err != nil {
-		return failure(err)
 	}
 	return nil
 }

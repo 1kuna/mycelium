@@ -477,8 +477,11 @@ type Job struct {
 	stagedModelSnapshots   map[string]string
 	legacyModelSource      *checkpointCopySource
 
-	OwnerFrozen       bool               `json:"owner_frozen,omitempty"`
+	OwnerFrozen bool `json:"owner_frozen,omitempty"`
+	// Completion is stored with the job; replies carry only Notify, so
+	// clients that predate the queue webhook find no claim protocol.
 	Completion        *CompletionState   `json:"completion,omitempty"`
+	Notify            *NotifyStatus      `json:"notify,omitempty"`
 	WorkerDataCleanup *WorkerDataCleanup `json:"worker_data_cleanup,omitempty"`
 
 	StartCapacityWaiting bool           `json:"start_capacity_waiting,omitempty"`

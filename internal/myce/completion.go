@@ -1,36 +1,23 @@
 package myce
 
 import (
-	"context"
-	"net/http"
-	"net/url"
 	"time"
 )
 
-// Opt in through a header so previous queues keep accepting batch-v1 JSON.
-const completionCollectHeader = "X-Myce-Collect-Completion"
-
-// CompletionState is persisted with the job in the queue's SQLite transaction.
-// DeliveryID is frozen before invoking a receiver: interrupted delivery always
-// reuses it, including from a different local receipt or observer process.
+// CompletionState is the queue-owned completion webhook binding of one job,
+// persisted with the job in the queue's SQLite transaction. DeliveryID is
+// frozen before the receiver is contacted, so an interrupted delivery always
+// reuses it. It never leaves the queue: replies carry the Notify view instead.
 type CompletionState struct {
-	CollectedAt     *time.Time `json:"collected_at,omitempty"`
 	SupersededBy    string     `json:"superseded_by,omitempty"`
 	DeliveryID      string     `json:"delivery_id,omitempty"`
 	DeliveredAt     *time.Time `json:"delivered_at,omitempty"`
-	PlacementClaim  string     `json:"placement_claim,omitempty"`
 	WebhookTarget   string     `json:"webhook_target,omitempty"`
 	WebhookFailures int        `json:"webhook_failures,omitempty"`
 	WebhookRetryAt  *time.Time `json:"webhook_retry_at,omitempty"`
-}
-
-type CompletionRequest struct {
-	Operation  string `json:"operation"`
-	DeliveryID string `json:"delivery_id,omitempty"`
-}
-type CompletionReply struct {
-	Allowed    bool   `json:"allowed"`
-	DeliveryID string `json:"delivery_id,omitempty"`
+	// WebhookError is the last failure class (notifyError* constants). It
+	// holds no receiver URL, response body or transport text.
+	WebhookError string `json:"webhook_error,omitempty"`
 }
 
 func completionState(j *Job) *CompletionState {
@@ -62,8 +49,9 @@ func (q *Queue) completionJob(id string) (*Job, error) {
 	return j, nil
 }
 
-// Only an explicit replacement link is authority to suppress a different job.
-// Same-key submissions are immutable replays, never implicit replacements.
+// Only an explicit replacement link is authority to suppress a different job's
+// completion webhook. Same-key submissions are immutable replays, never
+// implicit replacements.
 func (q *Queue) supersedeCompletion(replacement *Job) error {
 	if replacement.Spec.Supersedes == "" {
 		return nil
@@ -77,123 +65,4 @@ func (q *Queue) supersedeCompletion(replacement *Job) error {
 	}
 	completionState(old).SupersededBy = replacement.ID
 	return nil
-}
-
-func (q *Queue) collectCompletions(ctx context.Context, states []WaitState) error {
-	ids := []string{}
-	for _, state := range states {
-		if terminal(state.State) {
-			ids = append(ids, state.ID)
-		}
-	}
-	if len(ids) == 0 {
-		return nil
-	}
-	return q.updateRequest(ctx, func() error {
-		for _, id := range ids {
-
-			if q.calls[id] != nil {
-				continue
-			}
-			j, err := q.completionJob(id)
-			if err != nil {
-				return err
-			}
-			q.collectCompletion(j)
-		}
-		return nil
-	})
-
-}
-func (q *Queue) collectCompletion(j *Job) {
-	if !terminal(j.State) {
-		return
-	}
-	state := completionState(j)
-	if state.CollectedAt == nil {
-		now := q.clock.Now()
-		state.CollectedAt = &now
-	}
-}
-
-func (q *Queue) ChangeCompletion(ctx context.Context, id string, request CompletionRequest) (CompletionReply, error) {
-	var out CompletionReply
-	err := q.updateRequest(ctx, func() error {
-		j, err := q.completionJob(id)
-		if err != nil {
-			return err
-		}
-		switch request.Operation {
-		case "collect":
-			if !terminal(j.State) {
-				return &HTTPError{Status: 409, Code: "job_not_terminal", Message: "result is not terminal"}
-			}
-			q.collectCompletion(j)
-		case "claim_placement":
-			if request.DeliveryID == "" {
-				return &HTTPError{Status: 400, Code: "completion_invalid", Message: "delivery_id is required"}
-			}
-			if j.State == "queued" && !cancelled(j) && j.PlacementNotice != nil {
-				state := completionState(j)
-				if state.SupersededBy == "" {
-					if state.PlacementClaim == "" {
-						state.PlacementClaim = request.DeliveryID
-					}
-					out.Allowed = state.PlacementClaim == request.DeliveryID
-				}
-			}
-		case "claim", "delivered":
-			if request.DeliveryID == "" {
-				return &HTTPError{Status: 400, Code: "completion_invalid", Message: "delivery_id is required"}
-			}
-			state := completionState(j)
-			if state.WebhookTarget != "" {
-				return &HTTPError{Status: 409, Code: "completion_conflict", Message: "completion delivery is owned by the queue"}
-			}
-			if request.Operation == "delivered" {
-				if state.DeliveryID != request.DeliveryID {
-					return &HTTPError{Status: 409, Code: "completion_conflict", Message: "delivery_id does not match the claimed completion"}
-				}
-				if state.DeliveredAt == nil {
-					now := q.clock.Now()
-					state.DeliveredAt = &now
-				}
-			} else if terminal(j.State) && !cancelled(j) && state.CollectedAt == nil && state.SupersededBy == "" && state.DeliveredAt == nil {
-				claimCompletionID(state, request.DeliveryID)
-				out.Allowed = true
-			}
-			out.DeliveryID = state.DeliveryID
-		default:
-			return &HTTPError{Status: 400, Code: "completion_invalid", Message: "unknown completion operation"}
-		}
-		return nil
-	})
-
-	return out, err
-}
-
-func (a API) registerCompletions(mux *requestMux) {
-	mux.HandleFunc("POST /api/jobs/{id}/completion", func(w http.ResponseWriter, r *http.Request) {
-		var request CompletionRequest
-		if !decode(w, r, &request) {
-			return
-		}
-		reply, err := a.Queue.ChangeCompletion(r.Context(), r.PathValue("id"), request)
-		respondOperation(w, reply, err, "completion_unavailable")
-	})
-}
-func (c Client) ChangeCompletion(ctx context.Context, id string, request CompletionRequest) (CompletionReply, error) {
-	var reply CompletionReply
-	err := c.Call(ctx, "POST", "/api/jobs/"+url.PathEscape(id)+"/completion", request, &reply)
-	return reply, err
-}
-
-// Older queues omit completion. Current queues advertise even an empty state
-// on Job replies, so failures to persist collection never silently lose a wake.
-func (c Client) CollectCompletion(ctx context.Context, j *Job) error {
-	if IsScopedQueueCredential(c.Token) || j == nil || j.Completion == nil || !terminal(j.State) {
-		return nil
-	}
-	_, err := c.ChangeCompletion(ctx, j.ID, CompletionRequest{Operation: "collect"})
-	return err
 }

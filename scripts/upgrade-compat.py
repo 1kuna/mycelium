@@ -537,16 +537,29 @@ def queue_rollback(candidate, previous, scratch):
             ).fetchone()
         return count
 
+    receiver = ("fixture/orch", json.dumps({"url": "https://receiver.invalid/hook", "registered_at": "2026-12-01T00:00:00Z", "version": 1}))
+
+    def receiver_rows():
+        with sqlite3.connect(database) as db:
+            exists, = db.execute("SELECT count(*) FROM sqlite_master WHERE name='notify_receivers'").fetchone()
+            return db.execute("SELECT id, data FROM notify_receivers").fetchall() if exists else None
+
     phase(previous, "queue-rollback-claim")
     assert claim_rows() == 1, "predecessor fixture must write keyed claim storage"
     phase(candidate, "queue-rollback-seed")
     assert claim_rows() == 1, "candidate did not preserve the predecessor claim"
+    # A receiver registered on the candidate, as its own table row.
+    assert receiver_rows() == [], "candidate did not create the receiver table"
+    with sqlite3.connect(database) as db:
+        db.execute("INSERT INTO notify_receivers(id, data) VALUES(?, ?)", receiver)
     phase(previous, "queue-rollback-previous")
     assert claim_rows() == 2, "previous release did not write into the keyed claim layout"
+    assert receiver_rows() == [receiver], "previous release dropped a receiver registration"
     phase(candidate, "queue-rollback-open")
     assert claim_rows() == 2, "re-upgrade lost a claim row"
+    assert receiver_rows() == [receiver], "re-upgrade lost a receiver registration"
     print("upgrade-compat: PASS previous claim -> candidate reopen -> exact previous read/write -> "
-          "current reopen; decisions, pending custody and both claims intact", flush=True)
+          "current reopen; decisions, pending custody, both claims and receiver registrations intact", flush=True)
 
 
 def inspect_queue(binary, root):

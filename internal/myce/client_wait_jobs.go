@@ -21,7 +21,7 @@ type WaitObserver struct {
 	State func(state WaitState, stateChanged, detailChanged, newPlacementNotice bool) error
 }
 
-// WaitJobs observes revisions and asks the queue to collect terminal jobs.
+// WaitJobs observes revisions until each job is terminal.
 // The same route handles all pending IDs, including on the previous release.
 func (conn Client) WaitJobs(ctx context.Context, reopen func() (Client, error), ids []string, timeout time.Duration, observe WaitObserver) error {
 	defer func() { conn.closeWaitConnection() }()
@@ -64,7 +64,7 @@ func (conn Client) WaitJobs(ctx context.Context, reopen func() (Client, error), 
 		if !deadline.IsZero() {
 			request, cancel = context.WithTimeout(ctx, deadline.Sub(start))
 		}
-		reply, err := conn.WithoutRetries().WaitBatchCollected(request, ids, after, seconds)
+		reply, err := conn.WithoutRetries().WaitBatch(request, ids, after, seconds)
 		expired := errors.Is(request.Err(), context.DeadlineExceeded)
 		cancel()
 		if err := waitBound(ctx, clock.Now(), deadline); err != nil {

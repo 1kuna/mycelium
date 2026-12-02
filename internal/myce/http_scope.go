@@ -169,7 +169,13 @@ func (q *Queue) scopedStatus(w http.ResponseWriter, r *http.Request, options sta
 		for id := range selection.ids {
 			j := q.s.Jobs[id]
 			jobs = append(jobs, &Job{ID: id, State: j.State, Queued: j.Queued,
-				Spec: Spec{Project: j.Spec.Project, Name: j.Spec.Name}})
+				Spec: Spec{Project: j.Spec.Project, Name: j.Spec.Name}, Notify: notifyStatus(j), Finding: notifyFinding(j)})
+		}
+	}
+	var notify []StatusNotify
+	for _, n := range q.notifyFailures() {
+		if n.Project == scope.project {
+			notify = append(notify, n)
 		}
 	}
 	unlock()
@@ -185,7 +191,8 @@ func (q *Queue) scopedStatus(w http.ResponseWriter, r *http.Request, options sta
 		Now      time.Time       `json:"now"`
 		Jobs     []*Job          `json:"jobs"`
 		JobsPage projectJobsPage `json:"jobs_page"`
-	}{now, jobs, projectJobsPage{NextBefore: selection.page.NextBefore}}
+		Notify   []StatusNotify  `json:"notify_failures,omitempty"`
+	}{now, jobs, projectJobsPage{NextBefore: selection.page.NextBefore}, notify}
 	if err := chargeProjectionValue(ctx, reply); err != nil {
 		respond(w, nil, err)
 		return

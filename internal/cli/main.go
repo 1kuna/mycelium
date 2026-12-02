@@ -201,6 +201,8 @@ func RunWithJoiningDiscovery(args []string, probe myce.MachineProbe, joiningDisc
 		return detectCommand(ctx, options, probe)
 	case "credential":
 		return credentialCommand(ctx, options, os.Stdout)
+	case "notify":
+		return notifyCommand(ctx, options, os.Stdin, os.Stdout)
 	case "service":
 		return serviceCommand(options)
 	case "init":
@@ -251,7 +253,9 @@ func runtimeCommand(args []string, probe myce.MachineProbe, joiningDiscovery myc
 	f.BoolVar(&node.SharedQueueProof, "shared-queue-proof", false, "opt in to the loopback PostgreSQL laptop proof (queue or join)")
 	f.BoolVar(&queue.CommitUnderLock, "queue-commit-under-lock", false, "temporarily commit queue state under the lock")
 	f.StringVar(&queue.HealthNotify, "health-notify", os.Getenv("MYCE_HEALTH_NOTIFY"), "queue health notifier executable (--check and JSON stdin)")
-	f.StringVar(&queue.CompletionWebhooksPath, "completion-webhooks", os.Getenv("MYCE_COMPLETION_WEBHOOKS"), "private queue completion webhook registration file")
+	f.StringVar(&queue.NotifyAllow, "notify-allow", os.Getenv("MYCE_NOTIFY_ALLOW"), "private hosts, addresses or CIDR ranges project completion receivers may use (comma-separated; default public addresses only)")
+	// Retired: a unit that still passes it must keep starting the queue.
+	f.StringVar(&queue.RetiredCompletionWebhooks, "completion-webhooks", os.Getenv("MYCE_COMPLETION_WEBHOOKS"), "")
 	f.DurationVar(&queue.HealthStorageDelay, "health-storage-delay", myce.DefaultHealthStorageDelay, "storage unavailability duration before health alert")
 	f.DurationVar(&queue.CheckpointExpiryGrace, "checkpoint-expiry-grace", myce.DefaultCheckpointExpiryGrace, "legacy NAS checkpoint ownership reporting grace")
 	f.DurationVar(&queue.FileRetention, "file-retention", myce.DefaultFileRetention, "terminal job input/result retention, default 72h (0 retains until explicit release)")
@@ -284,6 +288,9 @@ func runtimeCommand(args []string, probe myce.MachineProbe, joiningDiscovery myc
 	f = runtimeFlags(f)
 	if err := f.Parse(args[1:]); err != nil {
 		return err
+	}
+	if queue.RetiredCompletionWebhooks != "" {
+		fmt.Fprintln(os.Stderr, "--completion-webhooks is retired and its file is no longer read; each project registers its receiver with myce notify set")
 	}
 	if args[0] == "join" {
 		if f.NArg() != 0 {

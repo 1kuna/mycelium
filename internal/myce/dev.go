@@ -30,7 +30,6 @@ type DevConfig struct {
 	FileStoreLimit                  int64
 	FileStoreProductionReserve      int64
 	FileRetention                   time.Duration // Zero retains until release; the CLI passes its flag.
-	CompletionWebhooksPath          string
 	NASCheckpoints                  bool
 	ExtensionRoot, JobFileRoot      string
 	ModelRoot                       string // Optional shared model root; its hub/ folder serves model_snapshots.
@@ -128,16 +127,12 @@ func startDev(c DevConfig, configureQueue func(*Queue)) (*Dev, error) {
 	if limit == 0 {
 		limit = 100 << 30
 	}
-	q, err := Open(c.Database, c.Checkpoints, clock, WithCheckpointShards(), WithFileStoreProductionReserve(c.FileStoreProductionReserve), WithOutputDeliveryRoot(c.OutputDeliveryRoot), WithFileStore(c.FileStore, limit, c.FileStore != "" && !c.NASCheckpoints))
+	q, err := Open(c.Database, c.Checkpoints, clock, WithLoopbackReceivers(), WithCheckpointShards(), WithFileStoreProductionReserve(c.FileStoreProductionReserve), WithOutputDeliveryRoot(c.OutputDeliveryRoot), WithFileStore(c.FileStore, limit, c.FileStore != "" && !c.NASCheckpoints))
 	if err != nil {
 		return nil, err
 	}
 	if configureQueue != nil {
 		configureQueue(q)
-	}
-	if err = q.ConfigureCompletionWebhooks(c.CompletionWebhooksPath); err != nil {
-		q.Close()
-		return nil, err
 	}
 	if c.ProductionInfrastructureRetries != nil {
 		if err = q.SetProductionInfrastructureRetries(*c.ProductionInfrastructureRetries); err != nil {

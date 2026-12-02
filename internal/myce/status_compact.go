@@ -17,7 +17,35 @@ type StatusSummary struct {
 	Alerts       []StatusAlertGroup `json:"alert_groups"`
 	Leases       []StatusLease      `json:"production_leases,omitempty"`
 	NotQuiescent []StatusQuiescence `json:"not_quiescent,omitempty"`
-	Diagnostics  string             `json:"diagnostics"`
+	Notify       []StatusNotify     `json:"notify_failures,omitempty"`
+	// Operator findings about receiver setup and private queue state.
+	Operator    []string `json:"operator_findings,omitempty"`
+	Diagnostics string   `json:"diagnostics"`
+}
+
+// StatusNotify is one terminal job whose completion notification is failing
+// or failed, for its owner. It names the receiver, never its URL.
+type StatusNotify struct {
+	JobID   string      `json:"job_id"`
+	Project string      `json:"project"`
+	Target  string      `json:"target"`
+	Finding *JobFinding `json:"finding"`
+}
+
+// Called under q.mu. The index holds only undelivered webhook jobs.
+func (q *Queue) notifyFailures() []StatusNotify {
+	var out []StatusNotify
+	for id := range q.completionPending {
+		j := q.observationJob(id)
+		if j == nil {
+			continue
+		}
+		if f := notifyFinding(j); f != nil {
+			out = append(out, StatusNotify{JobID: j.ID, Project: j.Spec.Project, Target: j.Completion.WebhookTarget, Finding: f})
+		}
+	}
+	slices.SortFunc(out, func(a, b StatusNotify) int { return strings.Compare(a.JobID, b.JobID) })
+	return out
 }
 
 // StatusQuiescence explains one host that a drain, disable or running fleet
@@ -392,7 +420,7 @@ func (q *Queue) compactStatusObservation(o *statusOptions, ctx context.Context) 
 			return nil, nil, nil, err
 		}
 		delivery := index.capture.delivery
-		return source.compactStatusView(o, ctx, index.capture.retained, &delivery)
+		return source.compactStatusView(o, ctx, index.capture.retained, &delivery, index.capture.notify, q.operatorFindings())
 	}
 	// Before the first commit (or with unpublished imported records) copy
 	// the same small inputs from the live queue under q.mu.
@@ -404,12 +432,12 @@ func (q *Queue) compactStatusObservation(o *statusOptions, ctx context.Context) 
 		return nil, nil, nil, err
 	}
 	defer unlock()
-	return q.compactStatusView(o, ctx, len(q.s.Jobs)+len(q.calls), q.healthAlertDelivery())
+	return q.compactStatusView(o, ctx, len(q.s.Jobs)+len(q.calls), q.healthAlertDelivery(), q.notifyFailures(), q.operatorFindings())
 }
 
 // compactStatusView copies the summary inputs from q: either the live queue
 // under q.mu or a private detached source built from a publication.
-func (q *Queue) compactStatusView(o *statusOptions, ctx context.Context, retained int, delivery *HealthAlertDelivery) (*Queue, *StatusSummary, *HealthAlertDelivery, error) {
+func (q *Queue) compactStatusView(o *statusOptions, ctx context.Context, retained int, delivery *HealthAlertDelivery, notify []StatusNotify, operator []string) (*Queue, *StatusSummary, *HealthAlertDelivery, error) {
 	v := &Queue{clock: q.detachedClock(q.clock.Now()), nasAvailable: q.nasAvailable, simulation: q.simulation,
 		networkQuiet: q.networkQuiet, root: q.root, detachedRead: true}
 	q.captureContactInputs(v.clock).freezeContactView(v)
@@ -497,6 +525,12 @@ func (q *Queue) compactStatusView(o *statusOptions, ctx context.Context, retaine
 			summary.Leases = append(summary.Leases, StatusLease{Project: l.Project, Key: l.Key, ExpiresAt: l.ExpiresAt, Hosts: q.productionLeaseHosts(l)})
 		}
 		summary.NotQuiescent = q.notQuiescentHosts()
+		summary.Operator = operator
+		for _, n := range notify {
+			if o.project == "" || n.Project == o.project {
+				summary.Notify = append(summary.Notify, n)
+			}
+		}
 	}
 	selection.page.Total, selection.page.Returned = len(selection.ids), len(selection.ids)
 	inputs := observationState{State: s, Models: q.models, Calls: q.calls, Unreported: q.unreported}

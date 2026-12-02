@@ -169,18 +169,68 @@ submits. See the [fresh-project journey](../skills/mycelium/setup-project.md#try
 
 ## Completion notification
 
-Submit with `myce run --entry NAME --notify TARGET` (or `MYCE_NOTIFY`) and
-keep the returned job ID. The target must be registered for the job's project.
-The queue posts the terminal event and retries receiver failures with the same
-`delivery_id`. See the [T3 binding guide](../skills/mycelium/t3-binding.md).
-Fetch verified outputs with `myce result JOB_ID --out DIR`.
+The queue's completion webhook is the one notification path. A project
+registers its receiver once, then submits with
+`myce run --entry NAME --notify TARGET` (or `MYCE_NOTIFY`) and keeps the
+returned job ID. The queue posts the terminal event and retries receiver
+failures with the same `delivery_id`. See the
+[T3 binding guide](../skills/mycelium/t3-binding.md). Fetch verified outputs
+with `myce result JOB_ID --out DIR`.
 
-The queue operator supplies `--completion-webhooks FILE` or
-`MYCE_COMPLETION_WEBHOOKS` pointing to a private JSON file, nested by project
-and target name, with one HTTPS bearer URL per target. Use mode `0600` or
-`0400`. For a shared queue, provision the same bindings on eligible
-coordinator hosts. Use a new name when changing the receiving thread, and
-keep the old binding while its jobs can still complete.
+```sh
+myce notify set TARGET --project PROJECT < receiver-url-file
+```
+
+The URL is read from stdin and is a secret: the queue stores it in queue
+state, accepts it only after a canary POST (`"status": "canary"`) gets a 2xx
+answer, and never returns, logs or renders it. Running the command again
+with the same name rotates the URL and redelivers that receiver's failed
+notifications with their original `delivery_id`. A project credential with
+`control` can register only its own project's receivers.
+
+Receivers must be HTTPS at a public address. The queue checks every canary
+and delivery when it connects, against the address DNS returned, and refuses
+loopback, link-local (including cloud metadata), private, carrier-grade NAT
+and other special-use ranges; it uses no proxy and follows no redirects. A
+refused delivery fails with `receiver_destination_denied`. `myce dev` allows
+loopback. To let projects use a receiver on a private network, the operator
+starts the queue with `--notify-allow` (or `MYCE_NOTIFY_ALLOW`), a
+comma-separated list of host names, addresses and CIDR ranges, for example
+`--notify-allow 192.168.1.0/24,receiver.internal`. Plain HTTP carries the URL
+and payload in cleartext, so it goes only to an allowed address that isn't
+public; the check repeats on every canary and delivery against the address
+actually dialed, so an allowed name that later resolves to a public address
+gets nothing. T3 scheduled-task webhooks use a public HTTPS relay and need no
+allowance.
+
+A failing delivery shows on the job as `notify` (state `retrying` or, after
+five attempts, `failed`) and as a `notify_retrying` or `notify_failed`
+finding, and `myce status` lists it under `notify_failures` until the owner
+fixes the receiver. A job whose target was never registered fails the same
+way with `receiver_not_registered`.
+
+Clients from before the queue webhook ran a local notifier executable from
+`--notify PATH`. The queue still accepts their submissions and `/api/wait`
+calls; it no longer offers the claim protocol, so such a client runs its
+notifier itself after it sees the job finish, without queue deduplication or
+placement-blocked alerts. Switch those projects to a registered receiver.
+`--completion-webhooks` is retired: the queue never reads the file, and while
+the file exists `myce status` lists an operator finding (`operator_findings`)
+until the file and the flag are removed.
+
+Receiver URLs are credentials. They live in the queue database's own
+`notify_receivers` table, which the previous release leaves alone, so a
+downgrade and re-upgrade keeps them. Every SQLite file the queue opens for
+queue state (the database, its `-wal`, `-shm` and `-journal` files,
+shared-queue replicas, and cutover and rollback staging) is owner-only; the
+queue tightens existing files on open. Its directory must be private too: the
+queue refuses to start when other users can write the database directory or
+its `.uploads`, `.files` or `.joining` roots, and lists an operator finding
+when they can read them. Backups and copies carry the same secrets
+([backups](operations.md#queue-backup-restore-and-relocation)). In a shared
+queue the full URL travels in the PostgreSQL change and snapshot payloads, so
+restrict grants on that database, treat its backups as credentials, and keep
+statement and parameter logging off for the queue's role.
 
 ## Queue health notification
 
