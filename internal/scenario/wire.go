@@ -159,7 +159,30 @@ type Machine struct {
 	HostAvailableMemoryGB float64             `json:"host_available_memory_gb"`
 	FreeHostMemoryGB      float64             `json:"free_host_memory_gb"`
 	CapabilityProfile     *CapabilityProfile  `json:"capability_profile"`
-	Devices               []Device            `json:"devices,omitempty"`
+	MemoryObservation     *MemoryObservation  `json:"memory_observation,omitempty"`
+	MemoryShadow          *MemorySample       `json:"memory_shadow,omitempty"`
+	// nil is a legacy worker; an empty list is a current worker without accelerators.
+	Devices []Device `json:"devices"`
+}
+
+// MemoryObservation is the worker's whole-host RAM reading.
+type MemoryObservation struct {
+	TotalGB float64 `json:"total_gb"`
+	UsedGB  float64 `json:"used_gb"`
+}
+
+// MemorySample is the worker's sampled memory pools, sent with the
+// memory-stop headers on check-in.
+type MemorySample struct {
+	Pools []MemoryPool `json:"pools"`
+}
+type MemoryPool struct {
+	Name         string   `json:"pool"`
+	CapacityGB   float64  `json:"capacity_gb"`
+	KeepGB       float64  `json:"keep_gb"`
+	FreeGB       *float64 `json:"free_gb,omitempty"`
+	SlackGB      *float64 `json:"slack_gb,omitempty"`
+	CommitmentGB float64  `json:"commitment_gb"`
 }
 type EnvironmentReport struct {
 	Key         string `json:"key"`
@@ -177,6 +200,8 @@ type Device struct {
 	TotalMemoryGB float64 `json:"total_memory_gb"`
 	BudgetGB      float64 `json:"budget_gb"`
 	FreeMemoryGB  float64 `json:"free_memory_gb"`
+	Measured      bool    `json:"memory_measured,omitempty"`
+	Unified       bool    `json:"unified_memory,omitempty"`
 }
 type RunningRelease struct {
 	Version string `json:"version"`
@@ -257,6 +282,15 @@ type RuntimeCause struct {
 }
 type MemoryPeak struct {
 	HostGB float64 `json:"host_gb"`
+	// Learned is the worker's complete sampled peak per memory pool.
+	Learned *LearnedPeaks `json:"pool_peaks,omitempty"`
+}
+type LearnedPeaks struct {
+	RAM LearnedPeak `json:"ram"`
+}
+type LearnedPeak struct {
+	PeakGB   float64 `json:"peak_gb"`
+	Complete bool    `json:"complete"`
 }
 
 type FileRef struct {

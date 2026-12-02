@@ -578,13 +578,34 @@ func (q *Queue) checkinEnvironmentOffer(m *Machine) environmentOffer {
 		if offer := q.productionEnvironmentOffer(m); offer.recipe.Key != "" {
 			return offer
 		}
+		// The worker's CPU and device views share one build turn. A started
+		// build is redelivered as is; otherwise the turn goes to the demand
+		// first in planner order (tier, then rank), whichever view it needs.
+		var best environmentOffer
 		for _, target := range q.machineTargets(m) {
-			if offer := q.environmentRoute(target); offer.recipe.Key != "" {
+			offer := q.environmentRoute(target)
+			if offer.recipe.Key == "" {
+				continue
+			}
+			if offer.recipe.Launch != nil {
 				return offer
 			}
+			if best.recipe.Key == "" || q.environmentOfferPrecedes(offer, best) {
+				best = offer
+			}
 		}
+		return best
 	}
 	return environmentOffer{}
+}
+
+func (q *Queue) environmentOfferPrecedes(a, b environmentOffer) bool {
+	if a.demand == nil || b.demand == nil {
+		return a.demand != nil
+	}
+	first, second := q.plannerOrder(a.demand), q.plannerOrder(b.demand)
+	first.Warm, second.Warm = affinity(a.demand, a.target) > 0, affinity(b.demand, b.target) > 0
+	return planner.Precedes(first, second)
 }
 
 func (q *Queue) environmentRoute(m *Machine) environmentOffer {

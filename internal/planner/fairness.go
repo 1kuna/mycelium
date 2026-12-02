@@ -73,8 +73,10 @@ func compareProjectJobs(a, b Job) int {
 		cmp.Compare(b.Front, a.Front), prefer(a.Warm, b.Warm), a.QueuedAt.Compare(b.QueuedAt), cmp.Compare(a.ID, b.ID))
 }
 
+// compareQueueHeads orders projects: tier, then rank (MY-70). A released or
+// maintenance turn breaks ties only within the same tier and rank.
 func compareQueueHeads(a, b Job, aStarts, bStarts int) int {
-	return cmp.Or(cmp.Compare(b.Tier, a.Tier),
+	return cmp.Or(cmp.Compare(b.Tier, a.Tier), cmp.Compare(b.Rank, a.Rank),
 		prefer(a.ReleasedTurn, b.ReleasedTurn), compareMaintenanceResumes(a, b),
 		cmp.Compare(a.Fairness+float64(aStarts), b.Fairness+float64(bStarts)), prefer(a.Warm, b.Warm),
 		a.QueuedAt.Compare(b.QueuedAt), cmp.Compare(a.ID, b.ID))
