@@ -56,11 +56,6 @@ func hostFitFailure(m *Machine, gpu, host float64) string {
 func (q *Queue) refreshHostMemory() {
 	// Only committed scheduling passes grow durable reservations; detached
 	// observation views compute the same charge without mutating source jobs.
-	if q.records != nil && q.records.updating {
-		for machine := range q.s.Machines {
-			q.retainHostMemoryCharges(machine, q.clock.Now())
-		}
-	}
 	q.refreshHostCPU()
 	q.memoryLedgerGeneration++
 	q.hostMemoryLedgers = make(map[string]*HostMemoryLedger, len(q.s.Machines))
@@ -448,31 +443,12 @@ func (s hostMemorySample) identifiedHostForecast(now time.Time) (float64, bool) 
 	return s.hostForecast(now), true
 }
 
-// Durable exact-attempt demand and replaceable forecast survive restart without
-// preserving resident credit. Nil ObservedGB means a pre-provenance opaque floor:
-// it cannot safely be attributed to forecast, so it remains conservative.
-type AttemptHostMemoryCharge struct {
-	Execution
-	Session    string   `json:"session"`
-	GiB        float64  `json:"gib"`
-	ObservedGB *float64 `json:"observed_gb,omitempty"`
-	SampleID   int64    `json:"sample_id,omitempty"`
-}
-
-func retainedHostCharge(j *Job) float64 {
-	if c := j.HostMemoryCharge; c != nil && c.ID == j.ID && c.Attempt == j.Attempt && c.Session == j.Session {
-		return c.GiB
-	}
-	return 0
-}
-
-func (q *Queue) retainHostMemoryCharges(machine string, now time.Time) {
+// retainAttemptPeaks keeps each live attempt's sampled high-water on the job,
+// so a lost attempt still floors its retry (#2591).
+func (q *Queue) retainAttemptPeaks(machine string) {
 	m := q.s.Machines[machine]
-	if measuredDarwinMemory(m) {
-		return
-	}
 	for _, j := range q.liveJobs() {
-		if j.Machine != machine || !batchReservesCapacity(j) || j.Memory == nil || j.Memory.MeasuredRAM {
+		if j.Machine != machine || !batchReservesCapacity(j) || j.Memory == nil {
 			continue
 		}
 		sample := q.hostMemorySamples[machine][jobKey(*j)]
@@ -494,7 +470,7 @@ func (q *Queue) hostJobCharge(j *Job) float64 {
 func (q *Queue) hostJobChargeGrowth(j *Job) (charge, growth float64) {
 	m := q.planningAllocationMachine(q.s.Machines[j.Machine], j.AllocatedDevices)
 	sample, now := q.hostMemorySamples[j.Machine][jobKey(*j)], q.clock.Now()
-	return attemptRAMCommitment(j, m, sample, now, hostNeed(m, j.Spec.Needs.MemoryGB, j.Spec.Needs.HostMemoryGB))
+	return measuredRAMCommitment(j, m, sample, now)
 }
 func (q *Queue) poolReleaseOverage(j *Job) float64 {
 	sample := q.hostMemorySamples[j.Machine][jobKey(*j)]

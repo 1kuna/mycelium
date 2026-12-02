@@ -390,12 +390,8 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 		respondOperation(w, j, err, "job_resume_invalid")
 	})
 	mux.HandleFunc("POST /api/jobs/resize", func(w http.ResponseWriter, r *http.Request) {
-		var request ResizeJobsRequest
-		if !decode(w, r, &request) {
-			return
-		}
-		receipt, err := a.Queue.ResizeJobs(r.Context(), request)
-		respondOperation(w, receipt, err, "job_resize_failed")
+		// Kept for one release so older CLIs get the finding, not a 404.
+		respondOperation(w, ResizeJobsReceipt{Jobs: []string{}, Finding: ResizeIgnoredFinding()}, nil, "job_resize_failed")
 	})
 	mux.HandleFunc("POST /api/jobs/{id}/cancel", func(w http.ResponseWriter, r *http.Request) {
 		ack, err := a.Queue.CancelJob(r.PathValue("id"), r.Context())

@@ -98,6 +98,7 @@ func TestMemoryCeilingWorkerOOMIsCommandFailure(t *testing.T) {
 	j := recoveryJob(t, []string{"sh", "-c", "exit 137"})
 	j.Spec.Resumable = false
 	j.Spec.Needs.HostMemoryGB = 5
+	j.Memory = &MemoryPools{RAM: memoryPoolEstimate{TypicalGB: 5, ChargeGB: 5}, LimitGB: 5, MeasuredRAM: true}
 	limit := 5.0
 	j.Spec.MemoryLimitGB = &limit
 	w = workerWithPreparedCheckpoint(t, w, s, j)
@@ -160,6 +161,7 @@ func TestMemoryCeilingFinalLiveRAMGate(t *testing.T) {
 	j := recoveryJob(t, []string{"true"})
 	j.Spec.Resumable = false
 	j.Spec.Needs.HostMemoryGB = 5
+	j.Memory = &MemoryPools{RAM: memoryPoolEstimate{TypicalGB: 5, ChargeGB: 5}, MeasuredRAM: true}
 	if p, err := startAfterFixtureInputs(t, w, s, j); err == nil || p != nil || !strings.Contains(err.Error(), memoryWaitReason) {
 		t.Fatalf("preparation stale RAM admitted: %v %v", p, err)
 	}
@@ -187,6 +189,7 @@ func TestMemoryCeilingAttachFailureNeverRunsPayload(t *testing.T) {
 	marker := filepath.Join(s.dir, "job-files", j.ID, "1", "started")
 	j.Spec.Resumable = false
 	j.Spec.Needs.HostMemoryGB = 5
+	j.Memory = &MemoryPools{RAM: memoryPoolEstimate{TypicalGB: 5, ChargeGB: 5}, MeasuredRAM: true}
 	if p, err := startAfterFixtureInputs(t, w, s, j); err == nil || p != nil {
 		t.Fatalf("attach refusal ignored: %v %v", p, err)
 	}

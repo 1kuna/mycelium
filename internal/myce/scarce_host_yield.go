@@ -207,10 +207,6 @@ func (q *Queue) yieldPlacementAllows(j *Job, m *Machine) bool {
 // Project a resume alongside waiting work, with the current source excluded.
 // Prior destinations debit this plan only. They do not reserve queue capacity.
 func (q *Queue) yieldAlternative(v *Job, scarce string, reserved []planner.Start) (*Machine, planner.Start) {
-	previous := q.memoryAdmissionCapture
-	q.memoryAdmissionCapture = nil
-	defer func() { q.memoryAdmissionCapture = previous }()
-
 	copy := *v
 	copy.State, copy.Machine, copy.Session, copy.StartedAt = "queued", "", "", nil
 	copy.MemoryEnvelope, copy.PreemptionPlacement, copy.ScarceHostYield = nil, nil, nil

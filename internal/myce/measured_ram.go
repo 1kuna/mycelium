@@ -29,14 +29,12 @@ func usesMeasuredRAM(m *Machine) bool {
 	return measuredDarwinMemory(m) || measuredLinuxRAM(m)
 }
 
-func measuredRAMOffer(m *Machine, n ResourceNeeds) bool {
-	return measuredDarwinMemory(m) || n.cpuOnly() && measuredLinuxRAM(m) ||
-		!n.cpuOnly() && measuredXPUCard(m) && (len(m.groupMembers) == 0 || measuredXPUGroup(m))
-}
-
+// expectedRAM is an attempt's E. An offer from the adjacent release can
+// carry a charge above its typical figure; honor the larger.
 func expectedRAM(j *Job, m *Machine) float64 {
 	if pooledMemory(j) {
-		return max(memoryPools(j).RAM.TypicalGB, minimumHostMemoryGB)
+		ram := memoryPools(j).RAM
+		return max(ram.TypicalGB, ram.ChargeGB, minimumHostMemoryGB)
 	}
 	return max(minimumHostMemoryGB, hostNeed(m, j.Spec.Needs.MemoryGB, j.Spec.Needs.HostMemoryGB))
 }
@@ -49,21 +47,19 @@ func measuredRAMCommitment(j *Job, m *Machine, s hostMemorySample, now time.Time
 		footprint = s.gb
 	}
 	commitment = max(expectedRAM(j, m), s.peakGB, footprint)
+	if pooledMemory(j) {
+		// The attempt's durable high-water survives a queue restart that
+		// loses its samples; count it until fresh footprints replace it.
+		commitment = max(commitment, memoryPools(j).RAM.PeakGB)
+	}
 	if s.freshAt(now) {
 		return commitment, commitment - footprint
 	}
 	return commitment, commitment
 }
 
-func attemptRAMCommitment(j *Job, m *Machine, s hostMemorySample, now time.Time, legacyNeed float64) (commitment, hold float64) {
-	if pooledMemory(j) && memoryPools(j).MeasuredRAM {
-		return measuredRAMCommitment(j, m, s, now)
-	}
-	return pooledHostCharge(j, m, s, now, legacyNeed)
-}
-
 func (q *Queue) unsampledRAMCommitment(j *Job, owner *Machine) float64 {
-	commitment, _ := attemptRAMCommitment(j, owner, hostMemorySample{}, q.clock.Now(), hostNeed(owner, j.Spec.Needs.MemoryGB, j.Spec.Needs.HostMemoryGB))
+	commitment, _ := measuredRAMCommitment(j, owner, hostMemorySample{}, q.clock.Now())
 	return commitment
 }
 

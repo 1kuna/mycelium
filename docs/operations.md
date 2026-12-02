@@ -679,9 +679,6 @@ projects:
     max_added_file_bytes_24h: 2147483648   # 2 GiB added per rolling 24 h
 ```
 
-To correct a queued job's host RAM charge:
-`myce job resize --project NAME --host-memory-gb GIB --by WHO --reason TEXT JOB_ID...`.
-
 ### File store
 
 The queue's file store defaults to 100 GiB. Change its size, and protect part

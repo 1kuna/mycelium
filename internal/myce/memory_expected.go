@@ -3,7 +3,6 @@ package myce
 import (
 	"fmt"
 	"slices"
-	"strings"
 	"time"
 )
 
@@ -27,10 +26,6 @@ type memoryStopSample struct {
 func (k memoryEvidenceKey) v2() memoryEvidenceKey {
 	k.Platform = memoryV2Prefix + k.Platform
 	return k
-}
-
-func learnsExpectedRAM(k memoryEvidenceKey) bool {
-	return !strings.HasSuffix(k.Platform, "linux/cuda/unified") || unifiedStopAttributionQualified
 }
 
 func (q *Queue) currentMemoryEvidence() *memoryEvidence {
@@ -78,11 +73,6 @@ func (e *memoryEvidence) observeExpectedInput(key memoryEvidenceKey, peak float6
 	exact := e.exact[key]
 	familyKey := key.familyKey()
 	family := e.family[familyKey]
-	if len(exact.Peaks) == 0 {
-		platform := key.platformKey()
-		e.first[platform] = appendMemoryValue(e.first[platform], peak, memoryRatioWindow)
-		e.write(memoryEvidenceRowKey{kind: "first", key: platform}, e.first[platform])
-	}
 	exact.Peaks = appendMemoryValue(exact.Peaks, peak, memoryPeakWindow)
 	if input != "" || len(exact.CardInputs) > 0 {
 		exact.CardInputs = appendMemoryValue(exact.CardInputs, input, memoryPeakWindow)
@@ -179,7 +169,7 @@ func (s memoryEvidenceSeries) cardSizeBand(seconds float64) (float64, int) {
 }
 
 func (e *memoryEvidence) expectedXPUCard(j *Job, key memoryEvidenceKey, ref WorkReference, reach, raiseReach float64, raiseKnown bool) memoryPoolEstimate {
-	card := e.expected(key, 0, raiseReach, raiseKnown, false)
+	card := e.expected(key, raiseReach, raiseKnown, false)
 	exact := e.exact[key.v2()]
 	input := xpuCardInput(j)
 	if input != "" {
@@ -197,14 +187,7 @@ func (e *memoryEvidence) expectedXPUCard(j *Job, key memoryEvidenceKey, ref Work
 			return card
 		}
 	}
-	card.Alone = true
-	if card.RetryFloorGB > 0 {
-		card.ChargeGB = max(card.ChargeGB, reach)
-	} else {
-		card.ChargeGB = reach
-		card.Evidence = memoryEstimateEvidence{Level: "unknown"}
-	}
-	card.TypicalGB = card.ChargeGB
+	// An uncovered input keeps the work's measured window or raise.
 	return card
 }
 
@@ -262,9 +245,9 @@ func (e *memoryEvidence) raiseExpected(key memoryEvidenceKey, peak, expected flo
 	e.write(memoryEvidenceRowKey{kind: "exact", key: key}, exact)
 }
 
-func (e *memoryEvidence) expected(key memoryEvidenceKey, hint, reach float64, known, useHighWater bool) memoryPoolEstimate {
+func (e *memoryEvidence) expected(key memoryEvidenceKey, reach float64, known, useHighWater bool) memoryPoolEstimate {
 	key = key.v2()
-	exact, family, first := e.exact[key], e.family[key.familyKey()], e.first[key.platformKey()]
+	exact, family := e.exact[key], e.family[key.familyKey()]
 	p := memoryPoolEstimate{Learned: true}
 	switch {
 	case len(exact.Peaks) > 0:
@@ -276,17 +259,17 @@ func (e *memoryEvidence) expected(key memoryEvidenceKey, hint, reach float64, kn
 	case useHighWater && family.HighWater > 0:
 		p.ChargeGB, p.Evidence.Level = family.HighWater, "family"
 	case key.Pool == "card":
+		// An unmeasured job keeps the card to itself until a run measures it.
 		p.ChargeGB, p.Evidence.Level = reach, "unknown"
-		p.Alone = true // Preserve the existing missing-device-evidence custody.
-	case validRate(hint):
-		p.ChargeGB, p.Evidence.Level = hint, "hint"
-	case len(first) > 0:
-		p.ChargeGB, p.Evidence = memoryMedian(first), memoryEstimateEvidence{Level: "platform", Runs: len(first)}
+		p.Alone = true
 	case exact.Raise != nil:
 		// With no comparable run, the stopped attempt supplies the
 		// estimate below. Do not replace it with the whole reachable pool.
 	default:
-		p.ChargeGB, p.Evidence.Level = reach, "unknown"
+		// MY-60: with nothing measured the first run starts at its floor on
+		// free memory. The stop reserve covers its growth; a stop records
+		// its size.
+		p.ChargeGB, p.Evidence.Level = minimumHostMemoryGB, "unknown"
 	}
 	if exact.Raise != nil {
 		prior := max(exact.Raise.PeakGB, exact.Raise.ExpectedGB)
@@ -347,7 +330,12 @@ func (q *Queue) memoryReach(m *Machine, pool string) (reach, ownersPeak float64,
 }
 
 func (p *memoryPoolEstimate) capacityAt(reach float64, known bool) {
-	p.CapacityWait = p.Learned && known && (p.ChargeGB > reach || p.RetryFloorGB > 0 && p.RetryFloorGB >= reach)
+	p.CapacityWait = known && p.capacityWaitAt(reach)
+}
+
+// A pool that can't hold E, or can't improve on the raise's prior attempt.
+func (p memoryPoolEstimate) capacityWaitAt(reach float64) bool {
+	return p.ChargeGB > reach || p.RetryFloorGB > 0 && p.RetryFloorGB >= reach
 }
 
 func memoryCapacityReason(name string, estimate memoryPoolEstimate, reach, owners float64) string {
@@ -440,7 +428,6 @@ func (q *Queue) recordPoolEvidence(j *Job, r Result) bool {
 		return false
 	}
 	if !pooledMemory(j) {
-		q.recordLegacyPoolEvidence(j, r)
 		return false
 	}
 	m := allocationMachine(q.s.Machines[j.Machine], j.AllocatedDevices)
@@ -465,12 +452,12 @@ func (q *Queue) recordPoolEvidence(j *Job, r Result) bool {
 		if unifiedCUDAProduction(j, m) {
 			q.stagedMemoryEvidence().observeCompletedRAM(key, memoryPools(j).RAM.PeakGB)
 		}
-		if peak := p.Learned.RAM.acceptedGB(); pools.RAM.Learned && peak != nil {
+		if peak := p.Learned.RAM.acceptedGB(); peak != nil {
 			q.stagedMemoryEvidence().observeExpected(key, *peak)
 		}
 		// A run that never exercised the XPU can have complete zero coverage.
 		// It cannot establish how much card memory this work needs.
-		if peak := p.Learned.Card.acceptedGB(); pools.Card != nil && pools.Card.Learned && peak != nil &&
+		if peak := p.Learned.Card.acceptedGB(); pools.Card != nil && peak != nil &&
 			(key.Platform != "linux/xpu/discrete" || *peak > 0) {
 			cardKey := key
 			cardKey.Pool = "card"
@@ -492,9 +479,6 @@ func (q *Queue) recordPoolEvidence(j *Job, r Result) bool {
 		if len(exact.Peaks) == 0 && peak > exact.HighWater {
 			q.stagedMemoryEvidence().observeHighWater(key, peak)
 		}
-	}
-	if !pools.RAM.Learned {
-		q.recordLegacyPoolEvidence(j, r)
 	}
 	return false
 }
@@ -518,8 +502,7 @@ func (q *Queue) learnMemoryStop(j *Job, r Result, m *Machine, key memoryEvidence
 	if pool == "card" {
 		estimate = pools.Card
 	}
-	if estimate == nil || !estimate.Learned || sample == nil && !kernelKill {
-		q.recordLegacyPoolEvidence(j, r)
+	if estimate == nil || sample == nil && !kernelKill {
 		return false
 	}
 	// The caller still fails a kill proven to be at the job's own explicit limit.
@@ -573,14 +556,10 @@ func (q *Queue) retryMemoryStop(j *Job, learned bool) {
 		measured = time.Duration(max(stop.MemoryPool.SampleSeconds, stop.MemoryPool.GraceSeconds) * float64(time.Second))
 	}
 
-	if learned {
-		if wallTimeStopped(j) || yieldMatches(j) {
-			q.retry(j, j.Reason)
-		} else {
-			q.requeue(j, memoryPressureCause, false)
-		}
+	if learned && (wallTimeStopped(j) || yieldMatches(j)) {
+		q.retry(j, j.Reason)
 	} else {
-		q.requeueLegacyMemoryPressure(j)
+		q.requeue(j, memoryPressureCause, false)
 	}
 	if j.State == "queued" && m != nil {
 		q.avoidHost(j, m, memoryPressureCause, measured)

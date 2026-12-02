@@ -39,15 +39,6 @@ func jobResources(j *Job) []ResourceBasis {
 	value := func(v float64) *float64 { return &v }
 	host := ResourceBasis{Dimension: "host_memory_gb", Basis: "unknown"}
 	device := ResourceBasis{Dimension: "device_memory_gb", Basis: "unknown"}
-	hostHint, deviceHint := admissionMemoryHints(j)
-	if hostHint > 0 {
-		host.Declared = value(hostHint)
-		host.Note = "declared RAM is a placement hint; admission uses measured room and workload evidence"
-	}
-	if deviceHint > 0 {
-		device.Declared = value(deviceHint)
-		device.Note = "declared device memory is a placement hint; admission uses measured room and workload evidence"
-	}
 	if e != nil {
 		basis := cmp.Or(e.Basis, "unknown")
 		host.Used, host.Basis = value(e.HostGB), basis

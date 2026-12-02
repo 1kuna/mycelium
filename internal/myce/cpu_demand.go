@@ -79,9 +79,8 @@ func (q *Queue) cpuDemandKey(j *Job, m *Machine) *ObservationKey {
 		return nil
 	}
 	needs := j.Spec.Needs
-	if j.MemoryFallback != nil {
-		needs.HostMemoryGB, needs.MemoryGB = j.MemoryFallback.HostMemoryGB, j.MemoryFallback.MemoryGB
-	}
+	// Needs carry the resolved E once assigned; keep the key independent of it.
+	needs.HostMemoryGB, needs.MemoryGB = 0, 0
 	key, _ := referenceObservationKey(Extension{}, m, WorkReference{}, "cpu-demand:"+work, needs, nil, nil, "cpu", m.ExtensionFingerprint)
 	key.RepeatedWork = work
 	key.Environment = environmentKey(j, m)

@@ -1,12 +1,17 @@
 package myce
 
 import (
-	"context"
-	"path/filepath"
 	"slices"
 	"testing"
 	"time"
 )
+
+// hardCPUSpec states its RAM as a hard floor, the one declared size left.
+func hardCPUSpec(cores int, ram float64) Spec {
+	s := cpuSpec(cores, 0)
+	s.Needs.Memory, s.Needs.MinHostMemoryGB = "auto", ram
+	return s
+}
 
 func TestMemoryPoolReplayBackfill(t *testing.T) {
 	for _, tc := range []struct {
@@ -15,7 +20,7 @@ func TestMemoryPoolReplayBackfill(t *testing.T) {
 		accelerator, sameCard  bool
 	}{
 		{"787", 96, 56, 52, 1, false, false},
-		{"1966", 24, 6, 16, 2, true, true},
+		{"1966", 24, 6, 19, 2, true, true},
 		{"1717", 16, 11, 9, 8, true, false},
 	} {
 		t.Run(tc.issue, func(t *testing.T) {
@@ -31,11 +36,11 @@ func TestMemoryPoolReplayBackfill(t *testing.T) {
 			gpuSpec := func(host float64) Spec {
 				s := spec("experiment")
 				s.Needs.Platform = Platform{Required: []string{"cuda"}}
-				s.Needs.MemoryGB, s.Needs.HostMemoryGB = 4, host
+				s.Needs.MinDeviceMemoryGB, s.Needs.MinHostMemoryGB = 4, host
 				return s
 			}
 			machineCheck(t, q, m)
-			s := cpuSpec(1, tc.holder)
+			s := hardCPUSpec(1, tc.holder)
 			if tc.sameCard {
 				s = gpuSpec(tc.holder)
 			}
@@ -45,20 +50,17 @@ func TestMemoryPoolReplayBackfill(t *testing.T) {
 				t.Fatal("holder was not assigned")
 			}
 			clock.Advance(time.Second)
-			s = cpuSpec(1, tc.head)
+			s = hardCPUSpec(1, tc.head)
 			if tc.accelerator {
 				s = gpuSpec(tc.head)
 			}
 			s.Needs.MinHostMemoryGB = tc.head
-			if tc.accelerator && !tc.sameCard {
-				s.Needs.MinDeviceMemoryGB = s.Needs.MemoryGB
-			}
 			head := submit(t, q, s)
 			if got := assignedJob(machineCheck(t, q, m, first)); got != nil {
 				t.Fatal("head bypassed its current blocker", got.ID)
 			}
 			clock.Advance(time.Second)
-			small := submit(t, q, cpuSpec(1, tc.cpu))
+			small := submit(t, q, hardCPUSpec(1, tc.cpu))
 			admitted := assignedJob(machineCheck(t, q, m, first))
 			if tc.issue == "1717" {
 				if admitted != nil {
@@ -74,7 +76,7 @@ func TestMemoryPoolReplayBackfill(t *testing.T) {
 				t.Fatalf("surplus did not admit the expected small job: %+v", admitted)
 			}
 			if tc.sameCard {
-				large := submit(t, q, cpuSpec(1, 7))
+				large := submit(t, q, hardCPUSpec(1, 7))
 				if got := assignedJob(machineCheck(t, q, m, first, admitted)); got != nil && got.ID == large.ID {
 					t.Fatal("backfill exceeded the head's surplus")
 				}
@@ -88,93 +90,6 @@ func TestMemoryPoolReplayBackfill(t *testing.T) {
 				t.Fatalf("head did not start on release: %+v, %s", got, job(t, q, head.ID).Reason)
 			}
 		})
-	}
-}
-
-func TestMemoryPoolMixedFleetKeepsRunningEnvelope(t *testing.T) {
-	path, root := filepath.Join(t.TempDir(), "queue.db"), t.TempDir()
-	clock := &fakeClock{now: time.Date(2026, 10, 8, 0, 0, 0, 0, time.UTC)}
-	q, err := Open(path, root, clock)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { q.Close() }()
-	legacy := machine("legacy", "cpu")
-	legacy.HostMemoryMeasured, legacy.HostAvailableMemoryGB, legacy.HostMemoryBudgetGB = true, 24, 24
-	pooled := machine("pooled", "cpu")
-	pooled.HostMemoryMeasured, pooled.HostAvailableMemoryGB, pooled.HostMemoryBudgetGB = true, 24, 24
-	pooled.Capabilities = append(pooled.Capabilities, pooledMemoryCapability)
-	pooled.Release = &RunningRelease{Version: "candidate"}
-	pooled.MemoryContainment = &MemoryContainment{State: "available"}
-	s := cpuSpec(1, 4)
-	s.AllowedMachines = []string{legacy.ID}
-	old := submit(t, q, s)
-	a := assignedJob(machineCheck(t, q, legacy))
-	if a == nil || a.ID != old.ID {
-		t.Fatal("could not seed running custody")
-	}
-	envelope := &JobMemoryEnvelope{Basis: "declared", HostGB: 4, LimitHostGB: 4}
-	a.Memory, a.MemoryEnvelope = nil, envelope
-	if err := q.update(func() error {
-		running := q.touchJob(a.ID)
-		running.Memory, running.MemoryEnvelope = nil, envelope
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-	r := result(a, true)
-	if err := q.Started(r); err != nil {
-		t.Fatal(err)
-	}
-	s.AllowedMachines = []string{pooled.ID}
-	current := submit(t, q, s)
-	b := assignedJob(machineCheck(t, q, pooled))
-	if b == nil || b.ID != current.ID || b.Memory == nil || b.Memory.RAM.ChargeGB != 4 {
-		t.Fatal("pooled worker did not receive an estimate")
-	}
-	q.Close()
-	q, err = Open(path, root, clock)
-	if err != nil {
-		t.Fatal(err)
-	}
-	legacy.Release = &RunningRelease{Version: "v3.1.0-rc.20261123.s087r6.35"}
-	submit(t, q, cpuSpec(1, 2))
-	reply := machineCheck(t, q, legacy, a)
-	if assignedJob(reply) != nil || workerMemoryHold(&legacy).Kind != workerMemoryReleaseReason {
-		t.Fatal("previous-release worker received new work")
-	}
-	uncontained := pooled
-	uncontained.MemoryContainment = nil
-	if hold := workerMemoryHold(&uncontained); hold == nil || hold.Kind != workerMemoryContainmentReason {
-		t.Fatalf("uncontained Linux worker did not receive a typed refusal: %+v", hold)
-	}
-	stored := job(t, q, old.ID)
-	if stored.State != "running" || stored.Attempt != a.Attempt || stored.Session != a.Session || stored.Memory != nil || stored.MemoryEnvelope == nil || stored.MemoryEnvelope.HostGB != 4 {
-		t.Fatalf("restart rewrote a running legacy envelope: %+v", stored)
-	}
-	peak := 2.4
-	r.MemoryPeak = &AttemptMemoryPeak{HostGB: &peak}
-	if err := q.Complete(r); err != nil {
-		t.Fatal(err)
-	}
-	if got := job(t, q, old.ID); got.State != "succeeded" {
-		t.Fatalf("legacy result was not accepted: %s", got.State)
-	}
-	evidence, err := readMemoryEvidence(q.db)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := evidence.exact[pooledEvidenceKey(a, &legacy)].Peaks; len(got) != 1 || got[0] != peak {
-		t.Fatalf("legacy completion was not projected durably: %v", got)
-	}
-	w := Worker{Machine: pooled, Clock: clock, HostMemorySource: func(context.Context) (float64, error) { return 24, nil }}
-	offered := *a
-	w.acceptMemoryOffer(&offered)
-	if offered.Memory.RAM.ChargeGB != 4 || offered.Memory.LimitGB != 0 {
-		t.Fatalf("old envelope was not interpreted as a soft estimate: %+v", offered.Memory)
-	}
-	if err := localAttemptAdmission(w, nil, offered); err != nil {
-		t.Fatal(err)
 	}
 }
 

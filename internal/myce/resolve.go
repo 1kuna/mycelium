@@ -98,9 +98,7 @@ func (q *Queue) ResolveContext(ctx context.Context, req ResolveRequest) (Resolve
 		}
 		return ResolveReport{}, &HTTPError{Status: 400, Code: "job_files_invalid", Message: err.Error()}
 	}
-	if err := view.defaultMemory(&s); err != nil {
-		return ResolveReport{}, specRejection(err)
-	}
+	declaredMemory := ignoreDeclaredMemory(&s)
 	if err := normalizeResources(&s); err != nil {
 		return ResolveReport{}, specRejection(err)
 	}
@@ -113,6 +111,10 @@ func (q *Queue) ResolveContext(ctx context.Context, req ResolveRequest) (Resolve
 		"Read-only: no job, upload, build, reservation or placement change. Eligibility uses permanent capacity; current load decides when work starts. Submission revalidates everything.",
 	}}
 	q.resolveFileInputs(ctx, req, &r)
+	if declaredMemory {
+		f := memoryDeclarationFinding()
+		r.Findings = append(r.Findings, ResolveFinding{Field: declaredMemoryField, Side: "submitter", Problem: f.What, Fix: f.Action})
+	}
 	r.Notes = append(r.Notes, PlacementAdvisories(s, req.RequirementReasons)...)
 	if plainMemoryWork(s) && s.Needs.Memory == "auto" && s.ProfileMemory == "" {
 		r.Notes = append(r.Notes, "Auto memory learns from accepted samples of the same identity: project, name, exact command, environment and inputs. Changing a name, command argument or input can start a new identity; arbitrary arguments may change memory need. For comparable runs of one program with different items, use an adapter entry with a stable name/base command and pass item arguments after -- or files with --input. Leave memory_class omitted to share the entry's base memory class; use memory_class: per_item when item arguments or bytes change memory need. This is guidance, not a submission error.")

@@ -15,7 +15,7 @@ func TestScarceHostYieldAdvisoryDoesNotMaskMemoryRelease(t *testing.T) {
 	machineCheck(t, q, m)
 	holderSpec := spec("experiment")
 	holderSpec.Resumable = false
-	holderSpec.Needs.HostMemoryGB = 12
+	holderSpec.Needs.MinHostMemoryGB = 12
 	holder := submit(t, q, holderSpec)
 	running := assignedJob(machineCheck(t, q, m))
 	if running == nil || running.ID != holder.ID {
@@ -28,7 +28,7 @@ func TestScarceHostYieldAdvisoryDoesNotMaskMemoryRelease(t *testing.T) {
 	clock.Advance(time.Second)
 	machineCheck(t, q, m, running)
 
-	demandSpec := cpuSpec(1, 0)
+	demandSpec := hardCPUSpec(1, 0)
 	demandSpec.Needs.Memory = "auto"
 	demandSpec.AllowedMachines = []string{m.ID}
 	demandSpec.RequirementReasons = map[string]string{"host": "input is local to this host"}
@@ -36,9 +36,6 @@ func TestScarceHostYieldAdvisoryDoesNotMaskMemoryRelease(t *testing.T) {
 	blocked, err := q.jobSnapshot(demand.ID, context.Background())
 	if err != nil {
 		t.Fatal(err)
-	}
-	if blocked.LastMemoryAdmission == nil || blocked.LastMemoryAdmission.Ledger.FreeGB != 0 {
-		t.Fatal("missing live RAM refusal", blocked.LastMemoryAdmission)
 	}
 	if blocked.YieldPlan == nil || len(blocked.YieldPlan.Victims) != 0 {
 		t.Fatal("expected yield advice without a relocation", blocked.YieldPlan)

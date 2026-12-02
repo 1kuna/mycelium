@@ -55,9 +55,6 @@ func candidateCostFixture(t testing.TB) (*Queue, []Machine) {
 			t.Fatal(err)
 		}
 		j := &Job{ID: id, Spec: s, State: "queued", Queued: clock.Now().Add(time.Duration(i) * time.Millisecond)}
-		if !s.Needs.cpuOnly() {
-			j.MemoryFallback = &SizeHint{MemoryGB: 4, HostMemoryGB: 4}
-		}
 		q.s.Jobs[id] = j
 	}
 	q.s.WorkObservations = map[string]WorkObservation{}

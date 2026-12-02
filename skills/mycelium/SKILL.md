@@ -55,16 +55,15 @@ myce run --entry report --out accepted
 - Use `--class` (default `experiment`) and, for a real deadline,
   `--deadline RFC3339`.
 - Leave sizes out. Mycelium learns memory and cores from each job's own
-  runs. On measured-memory routes a first run starts at its minimum.
-  A retained RAM peak sets a floor for later attempts on the same platform.
-  On unified CUDA, comparable completed work also sets a floor for new
-  production jobs.
-  Unified CUDA retries can share when their own measured peak and the other
-  attempts' outstanding memory commitments fit the live pool. A first run
-  without a comparable measurement can share where the worker's immediate
-  pressure stop has been measured and qualified. Other unified CUDA first
-  runs and macOS jobs sized at the floor can need exclusive memory custody.
-  Declare a minimum only when it is a hard requirement.
+  runs. A first run starts on free memory at its minimum. A macOS host
+  starts one never-measured job at a time, and on unified-memory CUDA a
+  never-measured job runs alone. If memory runs short, Mycelium stops a job,
+  records the size it reached and requeues it, so the retry gets that much
+  room on whichever machine has it. `host_memory_gb`, `memory_gb` and
+  `size_hint` no longer affect placement; a job that sets them gets the
+  finding `memory_declaration_ignored`. `myce job resize` is a no-op that
+  prints `job_resize_ignored`. Declare `min_host_memory_gb` or
+  `min_device_memory_gb` only for a hard requirement.
 - Submit everything you know about now: `pieces:` for many items of one
   command, `after:` for later stages.
 

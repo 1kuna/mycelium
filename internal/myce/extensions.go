@@ -554,9 +554,6 @@ func extensionCandidates(j *Job, m *Machine, qualified, piece bool) ([]*Job, str
 			if j.Spec.Needs.Memory != "" {
 				copy.Spec.Needs.Memory = j.Spec.Needs.Memory
 			}
-			if copy.Spec.Needs.Memory == "auto" && copy.MemoryFallback == nil {
-				copy.MemoryFallback = &SizeHint{MemoryGB: j.Spec.SizeHint.MemoryGB, HostMemoryGB: j.Spec.SizeHint.HostMemoryGB}
-			}
 			floor, caller := v.Needs.GPU, j.Spec.Needs.GPU
 			if caller != nil {
 				selection := *caller

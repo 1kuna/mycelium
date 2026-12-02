@@ -15,23 +15,32 @@ machine type its platform, lock and tools allow; `myce portability` and
 
 Placement remembers each comparable job's last accepted duration and peak per
 target and can prefer a faster ready machine. A job no single card holds gets
-several cards on one host from its `memory_gb`. A hard requirement that only
+several cards on one host from its learned card memory or
+`min_device_memory_gb`. A hard requirement that only
 one host meets can move portable work off that host
 ([scarce-host yield](design-proposal.md#scarce-host-yield)).
 
 ## Unified host RAM admission and pressure
 
-Memory is admitted on measured use. A first run starts from its hint or the
-host's measured room; later comparable runs are charged what they used plus
-measured spread and growth (MY-31). A typed `host_memory_gb` (or CPU
-`memory_gb`) is an enforced limit (a cgroup ceiling on Linux, an RSS guard on
-macOS), not a reservation. The worker rechecks physical free memory at launch.
-When a host runs short, the lowest-tier job lending memory yields through the
-normal save path (`memory_overcommit_yield`) before the host runs out. CPU is
-admitted the same way: comparable runs are charged their measured average
-cores. Status shows each job's charge, limit and basis
-([status](status.md)); [memory v2](design-memory-v2.md) is the design being
-built.
+One rule sizes every job ([MY-60](DECISIONS.md#my-60),
+[MY-63](DECISIONS.md#my-63)). A job's expected peak (E) is the largest clean
+peak of its last 20 runs, raised after a memory stop. With none, it starts at
+its minimum. A retry never starts below the peak its earlier attempt reached,
+and on unified CUDA a production job never starts below comparable completed
+work. A job starts when E fits the memory the worker measures free, less the
+host's one reserve and what running jobs may still grow into. A macOS host
+starts one unmeasured job at a time: the next waits until the previous one has
+reported a memory sample. On unified CUDA, which has no qualified fast stop
+yet, an unmeasured first run holds the pool alone; work with a comparable
+measurement or a measured floor shares it, and the highest-ranked waiter keeps
+its backfill reservation. Broader sharing there waits for a qualified stop
+([#2468](https://github.com/1kuna/mycelium/issues/2468)). When a pool runs short, the worker or queue stops a
+job, saving it if it can, records the size it reached and requeues it to any
+machine that fits. Declared `host_memory_gb`, `memory_gb`
+and `size_hint` are ignored, and `myce job resize` is a no-op that prints the
+finding `job_resize_ignored`; `memory_limit_gb` stays an opt-in kill limit.
+CPU is admitted the same way: comparable runs are charged their measured
+average cores. Status shows each job's E, limit and basis ([status](status.md)).
 
 ## Owner priority policy
 

@@ -216,7 +216,7 @@ func (s *workerMemoryShadow) sample(w Worker, m *Machine, raw float64, jobs []Jo
 		ram := &report.Pools[0]
 		if measuredLinux {
 			sample := w.hostMemorySamples[jobKey(j)]
-			commitment, hold := attemptRAMCommitment(&j, &local, sample, at, hostNeed(&local, j.Spec.Needs.MemoryGB, j.Spec.Needs.HostMemoryGB))
+			commitment, hold := measuredRAMCommitment(&j, &local, sample, at)
 			a.CommitmentGB, a.HoldGB = &commitment, &hold
 			ram.CommitmentGB += commitment
 			ram.HeldGB += hold
@@ -297,7 +297,7 @@ func shadowRAMLendable(m *Machine, pools *MemoryPools, platform string, a Memory
 	}
 	ram := pools.RAM
 	peak := max(a.HighWaterGB, *a.FootprintGB)
-	return ram.Learned && !ram.Alone && ram.Evidence.Level == "exact" && ram.Evidence.Runs > 0 &&
+	return ram.Learned && ram.Evidence.Level == "exact" && ram.Evidence.Runs > 0 &&
 		pools.MinimumGB <= peak && peak < ram.TypicalGB
 }
 
@@ -316,6 +316,11 @@ func shadowAttempt(j Job, expected float64, reading shadowMemoryReading, at time
 	return a
 }
 
+// stopExpectedCard is the card E a stop compares with. It comes from a
+// measured peak, a raise or a declared floor, and is never the cold admission
+// floor. An unmeasured XPU's E is unknown (0): only a measured physical
+// reserve crossing stops it (#2643). Another unmeasured card's E is the whole
+// card, so it holds the card until a run measures it.
 func stopExpectedCard(j Job, platform string, capacity float64) float64 {
 	if platform == "xpu" {
 		floor := max(j.Spec.Needs.MinDeviceMemoryGB, j.DeviceMemoryFloorGB) / float64(max(1, len(j.AllocatedDevices)))
@@ -326,14 +331,14 @@ func stopExpectedCard(j Job, platform string, capacity float64) float64 {
 				floor = max(floor, card.TypicalGB)
 			}
 		}
-		// A cold admission charge is not an expected device footprint.
 		if floor <= minimumHostMemoryGB {
 			return 0
 		}
 		return floor
 	}
 	if pooledMemory(&j) {
-		if card := memoryPools(&j).Card; card != nil && card.Learned {
+		if card := memoryPools(&j).Card; card != nil && card.Learned &&
+			(card.Evidence.Level != "unknown" || card.RetryFloorGB > 0 || card.ChargeGB > minimumHostMemoryGB) {
 			return card.ChargeGB
 		}
 	}

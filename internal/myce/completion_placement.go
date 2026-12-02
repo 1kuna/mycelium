@@ -160,7 +160,7 @@ func (q *Queue) fasterMeasuredLane(j *Job, m *Machine, scan *placementScan) *Mac
 			continue
 		}
 		candidate := q.memoryCandidate(j, fast)
-		if q.launchCapacityBlocked(candidate, fast) || q.workerRAMGate(candidate, fast) != nil ||
+		if q.launchCapacityBlocked(candidate, fast) ||
 			q.preparationActive(fast) || q.preparationStopping(fast) ||
 			!q.poolCustodyAllows(candidate, fast) ||
 			q.capReasonFor(candidate, fast) != "" {

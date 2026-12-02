@@ -18,7 +18,8 @@ func ResolveFindingHold(findings []ResolveFinding) *Hold {
 	var primary *ResolveFinding
 	for i := range findings {
 		f := &findings[i]
-		if f.Field == "source" || strings.HasPrefix(f.Field, "run.command[") || strings.HasPrefix(f.Field, "args[") || f.Field == "allowed_machines" && strings.Contains(f.Problem, "host pin limits") {
+		if f.Field == "source" || strings.HasPrefix(f.Field, "run.command[") || strings.HasPrefix(f.Field, "args[") || f.Field == "allowed_machines" && strings.Contains(f.Problem, "host pin limits") ||
+			f.Field == declaredMemoryField {
 			continue
 		}
 		primary = f

@@ -14,7 +14,7 @@ func TestUnifiedProductionPreemptsDeadlineHostMemory(t *testing.T) {
 	check(t, q, m, nil)
 	deadline := spec("deadline")
 	deadline.Project, deadline.Resumable = "editor", false
-	deadline.Needs.MemoryGB, deadline.Needs.HostMemoryGB, deadline.Needs.CPUCores = 64, 8, 2
+	deadline.Needs.MinDeviceMemoryGB, deadline.Needs.MinHostMemoryGB, deadline.Needs.CPUCores = 64, 8, 2
 	deadline.AllowedMachines = []string{m.ID}
 	victim := submit(t, q, deadline)
 	run := check(t, q, m, nil).Job
@@ -30,7 +30,7 @@ func TestUnifiedProductionPreemptsDeadlineHostMemory(t *testing.T) {
 	check(t, q, m, run)
 	prod := spec("production")
 	prod.Project, prod.Resumable = "naming", false
-	prod.Needs.MemoryGB, prod.Needs.HostMemoryGB, prod.Needs.CPUCores = 27.9, 25.5, 4
+	prod.Needs.MinDeviceMemoryGB, prod.Needs.MinHostMemoryGB, prod.Needs.CPUCores = 27.9, 25.5, 4
 	prod.Needs.MinDeviceMemoryGB, prod.Needs.MinHostMemoryGB = 27.9, 25.5
 	prod.AllowedMachines = []string{m.ID}
 	demand := submit(t, q, prod)

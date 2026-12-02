@@ -958,7 +958,7 @@ with StopSignal() as stop:
 print(f"saved {n}; attempt {attempt}; stop_requested={stop.requested}", flush=True)
 ''')
         spec = self.spec([sys.executable, str(script)], resumable=True)
-        spec["needs"]["memory_gb"] = 64
+        spec["needs"]["min_device_memory_gb"] = 64
         spec["run"]["env"] = {"PYTHONPATH": str(ROOT / "clients/python/src")}
         job = self.client.submit(spec)
         production = None
@@ -973,7 +973,7 @@ print(f"saved {n}; attempt {attempt}; stop_requested={stop.requested}", flush=Tr
                     self.fail("resumable job did not announce a positive checkpoint")
                 time.sleep(.05)
             urgent = self.spec([sys.executable, "-c", "print('production')"], priority="production")
-            urgent["needs"]["memory_gb"] = 64
+            urgent["needs"]["min_device_memory_gb"] = 64
             production = self.client.submit(urgent)
             self.assertEqual(self.client.wait(production["id"], timeout=20)["state"], "succeeded")
             result = self.client.wait(job["id"], timeout=20)

@@ -329,38 +329,6 @@
       ],
       "type": "object"
     },
-    "AttemptHostMemoryCharge": {
-      "properties": {
-        "attempt": {
-          "type": "integer"
-        },
-        "gib": {
-          "type": "number"
-        },
-        "id": {
-          "type": "string"
-        },
-        "observed_gb": {
-          "type": "number"
-        },
-        "progress": {
-          "type": "integer"
-        },
-        "sample_id": {
-          "type": "integer"
-        },
-        "session": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "id",
-        "attempt",
-        "session",
-        "gib"
-      ],
-      "type": "object"
-    },
     "AttemptIO": {
       "properties": {
         "pressure": {
@@ -3012,126 +2980,6 @@
       ],
       "type": "object"
     },
-    "HostMemoryLedger": {
-      "properties": {
-        "allowance_gb": {
-          "type": "number"
-        },
-        "available_gb": {
-          "type": "number"
-        },
-        "available_known": {
-          "type": "boolean"
-        },
-        "capacity_gb": {
-          "type": "number"
-        },
-        "captured_at": {
-          "format": "date-time",
-          "type": "string"
-        },
-        "debt_gb": {
-          "type": "number"
-        },
-        "free_gb": {
-          "type": "number"
-        },
-        "growth_gb": {
-          "type": "number"
-        },
-        "margin_gb": {
-          "type": "number"
-        },
-        "observed_at": {
-          "format": "date-time",
-          "type": "string"
-        },
-        "owners": {
-          "items": {
-            "$ref": "#/$defs/HostMemoryOwner"
-          },
-          "type": [
-            "array",
-            "null"
-          ]
-        },
-        "owners_hold_gb": {
-          "type": "number"
-        },
-        "owners_peak_gb": {
-          "type": "number"
-        },
-        "owners_window": {
-          "$ref": "#/$defs/RAMOwnersStatus"
-        },
-        "physical_gb": {
-          "type": "number"
-        },
-        "raw_available_gb": {
-          "type": "number"
-        },
-        "reserved_gb": {
-          "type": "number"
-        },
-        "signed_room_gb": {
-          "type": "number"
-        }
-      },
-      "required": [
-        "captured_at",
-        "observed_at",
-        "available_known",
-        "available_gb",
-        "capacity_gb",
-        "allowance_gb",
-        "reserved_gb",
-        "growth_gb",
-        "signed_room_gb",
-        "debt_gb",
-        "free_gb",
-        "owners"
-      ],
-      "type": "object"
-    },
-    "HostMemoryOwner": {
-      "properties": {
-        "charge_gb": {
-          "type": "number"
-        },
-        "execution": {
-          "$ref": "#/$defs/Execution"
-        },
-        "growth_gb": {
-          "type": "number"
-        },
-        "kind": {
-          "type": "string"
-        },
-        "machine": {
-          "type": "string"
-        },
-        "model": {
-          "type": "string"
-        },
-        "model_attempt": {
-          "type": "string"
-        },
-        "session": {
-          "type": "string"
-        },
-        "state": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "kind",
-        "machine",
-        "session",
-        "charge_gb",
-        "growth_gb"
-      ],
-      "type": "object"
-    },
     "HostMemorySampling": {
       "properties": {
         "complete": {
@@ -3520,14 +3368,6 @@
           ],
           "x-contract": "diagnostic"
         },
-        "host_memory_charge": {
-          "$ref": "#/$defs/AttemptHostMemoryCharge",
-          "x-contract": "diagnostic"
-        },
-        "host_memory_override_gb": {
-          "type": "number",
-          "x-contract": "diagnostic"
-        },
         "id": {
           "minLength": 1,
           "type": "string",
@@ -3551,11 +3391,6 @@
         },
         "last_health_alert_attempt": {
           "type": "integer",
-          "x-contract": "diagnostic"
-        },
-        "last_memory_admission": {
-          "$ref": "#/$defs/MemoryAdmissionSnapshot",
-          "description": "Last changed blocking host-memory target comparison in this waiting episode, retained through startup failure and restart. Canonical exact-owner charges, growth and reservation pending state; historical diagnostic, not live usage or proof RAM is the only blocker. Absence is unknown. A retry clears it.",
           "x-contract": "diagnostic"
         },
         "last_stop_outcome": {
@@ -3637,12 +3472,12 @@
           "type": "number",
           "x-contract": "diagnostic"
         },
-        "memory_envelope": {
-          "$ref": "#/$defs/JobMemoryEnvelope",
+        "memory_declaration_ignored": {
+          "type": "boolean",
           "x-contract": "diagnostic"
         },
-        "memory_fallback": {
-          "$ref": "#/$defs/SizeHint",
+        "memory_envelope": {
+          "$ref": "#/$defs/JobMemoryEnvelope",
           "x-contract": "diagnostic"
         },
         "memory_oom_floor": {
@@ -4487,113 +4322,6 @@
       "required": [
         "binary",
         "library"
-      ],
-      "type": "object"
-    },
-    "MemoryAdmissionReservation": {
-      "properties": {
-        "id": {
-          "type": "string"
-        },
-        "job": {
-          "type": "string"
-        },
-        "pending": {
-          "items": {
-            "type": "string"
-          },
-          "type": [
-            "array",
-            "null"
-          ]
-        },
-        "pending_known": {
-          "type": "boolean"
-        },
-        "pending_observed_at": {
-          "format": "date-time",
-          "type": "string"
-        },
-        "ready_at": {
-          "format": "date-time",
-          "type": "string"
-        },
-        "state": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "id",
-        "job",
-        "state",
-        "pending_known",
-        "pending"
-      ],
-      "type": "object"
-    },
-    "MemoryAdmissionSnapshot": {
-      "properties": {
-        "attempt": {
-          "type": "integer"
-        },
-        "captured_at": {
-          "format": "date-time",
-          "type": "string"
-        },
-        "device": {
-          "type": "string"
-        },
-        "drift_reserve_gb": {
-          "type": "number"
-        },
-        "envelope": {
-          "$ref": "#/$defs/JobMemoryEnvelope"
-        },
-        "host": {
-          "type": "string"
-        },
-        "ledger": {
-          "$ref": "#/$defs/HostMemoryLedger"
-        },
-        "machine": {
-          "type": "string"
-        },
-        "reason": {
-          "type": "string"
-        },
-        "reservations": {
-          "items": {
-            "$ref": "#/$defs/MemoryAdmissionReservation"
-          },
-          "type": [
-            "array",
-            "null"
-          ]
-        },
-        "session": {
-          "type": "string"
-        },
-        "target": {
-          "$ref": "#/$defs/ExecutionTarget"
-        },
-        "waiting_since": {
-          "format": "date-time",
-          "type": "string"
-        }
-      },
-      "required": [
-        "captured_at",
-        "waiting_since",
-        "attempt",
-        "machine",
-        "session",
-        "host",
-        "target",
-        "envelope",
-        "drift_reserve_gb",
-        "reason",
-        "ledger",
-        "reservations"
       ],
       "type": "object"
     },
@@ -5795,28 +5523,6 @@
         "value",
         "reference_value",
         "margin_of_error"
-      ],
-      "type": "object"
-    },
-    "RAMOwnersStatus": {
-      "properties": {
-        "below_peak_seconds": {
-          "type": "number"
-        },
-        "source": {
-          "type": "string"
-        },
-        "state": {
-          "type": "string"
-        },
-        "window_seconds": {
-          "type": "number"
-        }
-      },
-      "required": [
-        "state",
-        "window_seconds",
-        "below_peak_seconds"
       ],
       "type": "object"
     },
