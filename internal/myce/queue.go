@@ -1729,6 +1729,16 @@ func (q *Queue) CompleteContext(ctx context.Context, r Result) error {
 	return q.completeContext(ctx, r, nil)
 }
 
+func successfulLeaveResult(j *Job, r Result) bool {
+	return j.State == "stopping" && attemptMove(j) == moveLeave && r.Success && !r.Interrupted
+}
+
+func completionStateAllowsVerification(j *Job, r Result, quotaFailure bool) bool {
+	return j.State == "running" ||
+		j.State == "stopping" && (quotaFailure || plannedPriorityStop(j) || wallTimeStopped(j)) ||
+		successfulLeaveResult(j, r) || wallTimeDiagnosticsAllowed(j, r)
+}
+
 func (q *Queue) completeContext(ctx context.Context, r Result, worker *workerPublicationTimings) error {
 	started := q.clock.Now()
 	timings := PublicationTimings{Worker: worker}
@@ -1750,7 +1760,7 @@ func (q *Queue) completeContext(ctx context.Context, r Result, worker *workerPub
 	readCheckFailure := err == nil && !terminal(j.State) && automaticExtensionCheck(j) != nil && !r.Success && !r.ReleaseOnly
 	// A quota failure remains terminal when a stop races it. Verify its opt-in
 	// diagnostics in either live state, with the same identity fences as outputs.
-	verify := err == nil && !(r.Success && wallTimeExpired(j, q.clock.Now())) && j.storedFileResults() && (j.State == "running" || j.State == "stopping" && (quotaFailure || plannedPriorityStop(j) || wallTimeStopped(j)) || wallTimeDiagnosticsAllowed(j, r)) && !cancelled(j) && (r.Success && !r.Interrupted || !r.Success && r.Diagnostics != nil && j.Spec.capturesFailure()) && !r.ReleaseOnly
+	verify := err == nil && !(r.Success && wallTimeExpired(j, q.clock.Now())) && j.storedFileResults() && completionStateAllowsVerification(j, r, quotaFailure) && !cancelled(j) && (r.Success && !r.Interrupted || !r.Success && r.Diagnostics != nil && j.Spec.capturesFailure()) && !r.ReleaseOnly
 	var finalPath string
 	if err == nil && j != nil && (j.State == "running" || j.State == "stopping") && j.Spec.Resumable && !j.FileTransport && !r.ReleasePending && missingCheckpointFloor(j, r) == nil {
 		finalPath = attemptCheckpoint(*j)
@@ -1849,7 +1859,7 @@ func (q *Queue) completeContext(ctx context.Context, r Result, worker *workerPub
 			q.maintainStartDeadlines()
 			j, err := q.wallTimeVerificationJob(r)
 			m := q.s.Machines[r.Machine]
-			if err != nil || !(j.State == "running" || j.State == "stopping" && (quotaFailure || plannedPriorityStop(j) || wallTimeStopped(j)) || wallTimeDiagnosticsAllowed(j, r)) || cancelled(j) || m == nil || m.Session != r.Session ||
+			if err != nil || !completionStateAllowsVerification(j, r, quotaFailure) || cancelled(j) || m == nil || m.Session != r.Session ||
 				q.executionHost(r.Machine) != host || !maps.Equal(j.Spec.Outputs, outputs) {
 				return ErrStale
 			}
@@ -1941,20 +1951,22 @@ func (q *Queue) complete(r Result, filesVerified bool, checkFailure NativeCheckF
 					// A release can settle a pressure stop before its result.
 					r = classifyAttemptResourceFailure(j, r)
 					learned := q.recordPoolEvidence(j, r)
+					// A success receipt during leave still owes its verified outputs.
+					awaitFinal := stopCause(j).awaitFinal || j.storedFileResults() && successfulLeaveResult(j, r)
 					if r.OutOfMemory && pooledMemory(j) && memoryPools(j).LimitGB > 0 {
 						j.State, j.Reason = "failed", "command exceeded explicit memory limit"
 						now := q.clock.Now()
 						j.FinishedAt = &now
 					} else if learned || j.Reason == memoryPressureCause {
 						q.retryMemoryStop(j, learned)
-					} else if !stopCause(j).awaitFinal {
+					} else if !awaitFinal {
 						q.retry(j, j.Reason)
 					}
 				}
 			}
 			retainAttemptStopTimeline(j, r, timeline)
 		}
-		if j := q.s.Jobs[r.ID]; j != nil && j.storedFileResults() && j.State == "running" && j.Attempt == r.Attempt && j.Machine == r.Machine && j.Session == r.Session && r.Success && !r.Interrupted {
+		if j := q.s.Jobs[r.ID]; j != nil && j.storedFileResults() && (j.State == "running" || successfulLeaveResult(j, r)) && j.Attempt == r.Attempt && j.Machine == r.Machine && j.Session == r.Session && r.Success && !r.Interrupted {
 			// Stored outputs can follow a release in either checkpoint mode.
 			// This successful attempt has no resource to reclaim after release.
 			// Settle time/custody and relations now. Check-in and tick still
@@ -2106,7 +2118,7 @@ func (q *Queue) complete(r Result, filesVerified bool, checkFailure NativeCheckF
 	} else if !cancelled(j) && !oomFailure && !diskFailure && !wallFailure && automaticExtensionCheck(j) == nil && confirmedNativeIsolationRefusal(j, r) {
 		q.recordNativeIsolationRefusal(j, r)
 		q.requeue(j, "requeued after a host refused native isolation setup", false)
-	} else if cancelled(j) || j.State == "stopping" && (!r.Success || !plannedPriorityStop(j)) && !oomFailure && !stageFailure && !diskFailure && !wallFailure && !wallTimeStopped(j) && !launchCapacityRefusal(r) && !poolPressure && !payloadDiskInterrupted(r) {
+	} else if cancelled(j) || j.State == "stopping" && !(r.Success && plannedPriorityStop(j) || successfulLeaveResult(j, r)) && !oomFailure && !stageFailure && !diskFailure && !wallFailure && !wallTimeStopped(j) && !launchCapacityRefusal(r) && !poolPressure && !payloadDiskInterrupted(r) {
 		if cancelled(j) {
 			q.finishCancellation(j)
 		} else {
@@ -2237,9 +2249,8 @@ func (q *Queue) complete(r Result, filesVerified bool, checkFailure NativeCheckF
 				j.Delivery = &OutputDelivery{State: "pending", Execution: r.Execution, Machine: r.Machine, Session: r.Session, DestinationID: deliveryRootID(q.deliveryRoot), ManifestSHA256: deliveryDigest(*j), PendingAt: now, Bytes: manifestDiskBytes(r.OutputRefs)}
 			}
 		}
-		// A verified completion supersedes a prior retryable publication failure.
-		// Keep unrelated success annotations, such as frozen isolation policy.
-		if strings.HasPrefix(j.Reason, "finalization pending:") {
+		// A verified completion supersedes pending publication and leave notices.
+		if strings.HasPrefix(j.Reason, "finalization pending:") || j.Reason == "machine leaving" && successfulLeaveResult(j, r) {
 			j.Reason = ""
 		}
 		q.recordHostRun(j, q.clock.Now(), false)

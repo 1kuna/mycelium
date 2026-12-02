@@ -312,7 +312,10 @@ func (c *EnvironmentCache) budgetCandidates(ctx context.Context) (diskBudgetCand
 	if err != nil {
 		return diskBudgetCandidateSet{}, err
 	}
-	var out []diskBudgetCandidate
+	out, err := c.retiredBudgetCandidates(ctx)
+	if err != nil {
+		return diskBudgetCandidateSet{}, err
+	}
 	for _, entry := range entries {
 		key := entry.Key
 		ready := filepath.Join(c.Root, key, "ready.json")
@@ -380,6 +383,40 @@ func (c *EnvironmentCache) budgetCandidates(ctx context.Context) (diskBudgetCand
 		return true, nil
 	}})
 	return diskBudgetCandidateSet{entries: out}, nil
+}
+
+func (c *EnvironmentCache) retiredBudgetCandidates(ctx context.Context) ([]diskBudgetCandidate, error) {
+	root := filepath.Join(c.Root, ".Trash")
+	entries, err := os.ReadDir(root)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var out []diskBudgetCandidate
+	for _, entry := range entries {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		key := retiredEnvironmentKey(entry.Name())
+		path := filepath.Join(root, entry.Name())
+		if key == "" || !entry.IsDir() || c.recent(path) {
+			continue
+		}
+		out = append(out, diskBudgetCandidate{path: path, tree: true, evict: func(ctx context.Context, mode diskCacheEviction) (bool, error) {
+			gate, err := mode.lock(c, "admission")
+			if err != nil || gate == nil {
+				return false, err
+			}
+			defer gate()
+			if err := ctx.Err(); err != nil {
+				return false, err
+			}
+			return c.purgeRetiredPath(path, key)
+		}})
+	}
+	return out, nil
 }
 
 func (c *ModelCache) budgetCandidates(ctx context.Context) (diskBudgetCandidateSet, error) {
