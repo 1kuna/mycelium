@@ -43,6 +43,7 @@ func fileWorkerRecord(data []byte) (jobfiles.WorkerRecord, error) {
 
 type listedAttemptFiles struct {
 	dir        cleanupDir
+	folder     string
 	jobs       []listedJobFiles
 	checkpoint bool
 }
@@ -174,7 +175,7 @@ func listAttemptFiles(anchor cleanupDir, folder string, mounts []string) (listed
 		files.Close()
 		return listedAttemptFiles{}, err
 	}
-	root := listedAttemptFiles{dir: files, checkpoint: folder == "local-checkpoints"}
+	root := listedAttemptFiles{dir: files, folder: folder, checkpoint: folder == "local-checkpoints"}
 	var result error
 	for _, job := range jobs {
 		if !job.IsDir() {
@@ -266,6 +267,9 @@ func (root listedAttemptFiles) collectFile(id, name string, now time.Time, mount
 				return nil, release, c.mountError(measureErr)
 			}
 			if !d.Reclaim {
+				if d.Reason == "file_retention" && d.Until != nil && measureErr == nil && c != nil {
+					c.retained = append(c.retained, c.retainedCandidate(root.folder, id, name, *d.Until, bytes))
+				}
 				return nil, release, errors.Join(err, c.mountError(measureErr), c.mountError(job.markUnclaimed(name, now)))
 			}
 			return func() error {
@@ -286,6 +290,58 @@ func (root listedAttemptFiles) collectFile(id, name string, now time.Time, mount
 			}, release, nil
 		},
 	}
+}
+
+// removeRetainedAttemptFiles reopens one retained attempt folder from the
+// worker directory with the sweep's mount fences, rereads local custody, and
+// removes the folder only if no live attempt has claimed it since.
+func removeRetainedAttemptFiles(dir, folder, id, name string, readMounts func() ([]string, error)) (bool, error) {
+	worker, err := os.Open(dir)
+	if err != nil {
+		return false, err
+	}
+	defer worker.Close()
+	anchor, err := cleanupAnchor(worker)
+	if err != nil {
+		return false, err
+	}
+	if readMounts == nil {
+		readMounts = cleanupMountPoints
+	}
+	mounts, err := readMounts()
+	if err != nil {
+		return false, err
+	}
+	if err := anchor.checkMounts(folder, mounts, false); err != nil {
+		return false, err
+	}
+	files, err := anchor.openChild(folder)
+	if err != nil {
+		return false, err
+	}
+	defer files.Close()
+	if err := files.checkMounts(id, mounts, false); err != nil {
+		return false, err
+	}
+	job, err := files.openChild(id)
+	if err != nil {
+		return false, err
+	}
+	defer job.Close()
+	if err := job.checkMounts(name, mounts, true); err != nil {
+		return false, err
+	}
+	var stat unix.Stat_t
+	if err := unix.Fstatat(int(job.Fd()), name, &stat, unix.AT_SYMLINK_NOFOLLOW); errors.Is(err, os.ErrNotExist) {
+		return false, nil // Already gone: nothing to reclaim or count.
+	} else if err != nil {
+		return false, err
+	}
+	custody, err := readWorkerFileCustody(dir)
+	if err != nil || custody.Protects(id, name) {
+		return false, err
+	}
+	return true, job.removeChild(name)
 }
 
 func claimWorkerLog(ctx context.Context, path string, cutoff time.Time) (func() error, func(), error) {

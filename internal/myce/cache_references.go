@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"net/http"
-	"net/url"
 )
 
 type cacheReferenceRequest struct {
@@ -123,53 +122,6 @@ func (q *Queue) pendingDiskDemand(m *Machine) []workerDiskDemand {
 		}
 	}
 	return out
-}
-
-func (w Worker) reclaimPendingDisk(ctx context.Context) {
-	if w.diskBudget == nil {
-		return
-	}
-	var compilerVolume string
-	var writeSlack uint64
-	path := "/api/workers/disk-demand"
-	if w.compilerCache != nil {
-		if disk, err := w.diskBudget.probe(w.compilerCache.cache.Root); err == nil && disk.Volume != "" {
-			compilerVolume = disk.Volume
-			writeSlack = w.diskBudget.measureFileStoreWrites(disk)
-			path += "?" + url.Values{"compiler_volume": {diskVolumeID(hostID(&w.Machine), compilerVolume)}}.Encode()
-		}
-	}
-	var demands []workerDiskDemand
-	if err := w.Client.Call(ctx, "POST", path, workerDiskDemandRequest{Machine: w.Machine.ID, Session: w.Machine.Session}, &demands); err != nil {
-		return
-	}
-	paths := map[string]string{"data": w.diskBudget.inventoryDir}
-	if w.fileCache != nil {
-		paths["file-cache"] = w.fileCache.Root
-	}
-	if w.environmentCache != nil {
-		paths["environment"] = w.environmentCache.Root
-	}
-	for _, root := range w.diskBudget.rootSnapshot() {
-		if root.name == "models" {
-			paths["model-cache"] = root.path
-		}
-	}
-	for _, demand := range demands {
-		if demand.FileStore != nil && compilerVolume != "" {
-			w.diskBudget.trimForFileStore(ctx, w.compilerCache, compilerVolume, *demand.FileStore, writeSlack)
-			continue
-		}
-		for _, role := range demand.Roots {
-			if path := paths[role]; path != "" {
-				release, err := w.diskBudget.reserve(ctx, path, demand.Bytes, 0)
-				if err == nil {
-					release()
-				}
-				break
-			}
-		}
-	}
 }
 
 func (q *Queue) cacheReferenced(ctx context.Context, r cacheReferenceRequest) bool {

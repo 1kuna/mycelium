@@ -3,7 +3,6 @@ package myce
 import (
 	"context"
 	"errors"
-	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -186,6 +185,7 @@ type AttemptFilesCollection struct {
 
 type attemptFilesCollector struct {
 	ctx         context.Context
+	dir         string
 	mountPoints func() ([]string, error)
 	resolve     func(string, int) (AttemptFilesDisposition, error)
 	checkpoint  func(string, int) (AttemptFilesDisposition, error)
@@ -194,6 +194,8 @@ type attemptFilesCollector struct {
 	batch  func([]Execution) ([]AttemptFilesDisposition, error)
 	known  map[attemptFolder]AttemptFilesDisposition
 	report AttemptFilesCollection
+	// Failed attempts' folders kept only by the file-retention window.
+	retained []diskBudgetCandidate
 }
 
 type attemptFolder struct {
@@ -232,8 +234,31 @@ func (c *attemptFilesCollector) record(dir cleanupDir, name, reason string) (int
 	return bytes, err
 }
 
-func (w Worker) retainWorkerFiles(ctx context.Context, dir string, now time.Time) error {
-	c := &attemptFilesCollector{ctx: ctx, report: AttemptFilesCollection{Reasons: map[string]int64{}}}
+// retainedCandidate lets the sweep shrink file retention when the disk is
+// tight: the folder is a finished, released attempt that only its retention
+// window keeps. Its age is the window's end, so the oldest go first.
+func (c *attemptFilesCollector) retainedCandidate(folder, id, name string, until time.Time, bytes int64) diskBudgetCandidate {
+	return diskBudgetCandidate{path: filepath.Join(c.dir, folder, id, name), used: until, bytes: uint64(max(0, bytes)),
+		evict: func(context.Context, diskCacheEviction) (bool, error) {
+			removed, err := removeRetainedAttemptFiles(c.dir, folder, id, name, c.mountPoints)
+			if removed {
+				c.report.Reasons["file_retention"] -= bytes
+				if err != nil {
+					c.report.Reasons["collection_failed"] += bytes
+				} else {
+					c.report.RetainedBytes -= bytes
+					c.report.ReclaimedBytes += bytes
+				}
+			}
+			return removed, err
+		}}
+}
+
+// retainWorkerFiles applies the queue's release and retention authority to
+// every attempt folder and returns the collector, whose retained folders the
+// sweep may still reclaim under disk pressure.
+func (w Worker) retainWorkerFiles(ctx context.Context, dir string, now time.Time) (*attemptFilesCollector, error) {
+	c := &attemptFilesCollector{ctx: ctx, dir: dir, report: AttemptFilesCollection{Reasons: map[string]int64{}}}
 	c.batch = func(attempts []Execution) ([]AttemptFilesDisposition, error) {
 		var reply AttemptFilesBatchReply
 		err := w.Client.Call(ctx, "POST", "/api/workers/attempt-files/batch", AttemptFilesBatchRequest{Machine: w.Machine.ID, Attempts: attempts}, &reply)
@@ -264,9 +289,8 @@ func (w Worker) retainWorkerFiles(ctx context.Context, dir string, now time.Time
 		return d, err
 	}
 	err := sweepWorkerFiles(dir, "", now, w.LogRetention, c, "job-files", "attempt-publication", "local-checkpoints")
-	w.hygieneCollector.recordScratch(c.report)
-	log.Printf("worker scratch retention: retained_bytes=%d reclaimed_bytes=%d retained_bytes_by_reason=%v", c.report.RetainedBytes, c.report.ReclaimedBytes, c.report.Reasons)
-	return err
+	slices.SortFunc(c.retained, func(a, b diskBudgetCandidate) int { return a.used.Compare(b.used) })
+	return c, err
 }
 
 func (c *attemptFilesCollector) disposition(job, name string, checkpoint bool) (AttemptFilesDisposition, error) {

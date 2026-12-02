@@ -3,11 +3,14 @@ package myce
 import (
 	"context"
 	"errors"
+	"log"
+	"math/bits"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
-	"strings"
+	"sort"
 	"sync"
 	"syscall"
 	"time"
@@ -23,6 +26,8 @@ type CacheCollection struct {
 	Error     string `json:"error,omitempty"`
 }
 
+// The sweep's report on each check-in. FileCache and Environments are no longer
+// filled; they stay for the previous release's strict decoder (MY-42).
 type WorkerHygieneCollection struct {
 	DiskBudget             []DiskBudgetVolume      `json:"disk_budget,omitempty"`
 	Scratch                *AttemptFilesCollection `json:"scratch,omitempty"`
@@ -35,84 +40,215 @@ type WorkerHygieneCollection struct {
 	StagingError           string                  `json:"staging_error,omitempty"`
 }
 
-type workerHygieneCollector struct {
-	mu             sync.Mutex
-	w              Worker
-	report         WorkerHygieneCollection
-	nextPressureAt time.Time // Only accessed by the serialized retention lane.
+// One sweep per machine (MY-47, MY-58). It runs on the worker's serialized
+// retention lane, never a heartbeat or queue transaction: after each release
+// and at least every diskSweepInterval. In order it
+//
+//  1. applies the queue's release and retention authority to every attempt
+//     folder, reclaiming released, superseded and expired ones at once;
+//  2. removes installer staging that a finished or newer update left;
+//  3. frees each volume to its target (sweepTarget plus any disk the queue
+//     asks for), reclaiming retained failure folders oldest first and then
+//     the caches, cheapest to rebuild first;
+//  4. at a measured cadence, inventories what Mycelium owns per volume.
+//
+// Writers that need space call the same eviction pass (workerDiskBudget.free)
+// through admission.
+type workerDiskSweep struct {
+	mu     sync.Mutex
+	w      Worker
+	report WorkerHygieneCollection
 }
 
-const workerHygieneMinInterval = time.Minute
+const diskSweepInterval = time.Minute
 
-func (c *workerHygieneCollector) snapshot() *WorkerHygieneCollection {
-	if c == nil {
+func (s *workerDiskSweep) snapshot() *WorkerHygieneCollection {
+	if s == nil {
 		return nil
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	r := c.report
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	r := s.report
 	return &r
 }
 
-// Called only by the existing serialized retention lane, never a heartbeat or
-// queue transaction. Releases can request retention more often than a minute;
-// expensive inventory uses at most the existing minute cadence and 10% duty.
-func (c *workerHygieneCollector) collect(ctx context.Context, cacheShare workerCacheShare) {
-	started := c.w.Clock.Now()
-	c.mu.Lock()
-	due := !started.Before(c.report.NextAt)
-	c.mu.Unlock()
-	if !due {
-		if !started.Before(c.nextPressureAt) {
-			c.w.reclaimPendingDisk(ctx)
-			c.w.diskBudget.reclaimPressure(ctx)
-			ended := c.w.Clock.Now()
-			c.nextPressureAt = ended.Add(max(workerHygieneMinInterval, ended.Sub(started)*10))
+func (s *workerDiskSweep) run(ctx context.Context, dir string, now time.Time) error {
+	w, b := s.w, s.w.diskBudget
+	started := w.Clock.Now()
+	s.mu.Lock()
+	r := s.report
+	s.mu.Unlock()
+	scratch, retainErr := w.retainWorkerFiles(ctx, dir, now)
+	var stagingError string
+	if w.ServiceConfig != nil {
+		if err := collectFailedFleetStaging(ctx, *w.ServiceConfig, fleetCommand); err != nil {
+			stagingError = "installer_staging_retained"
 		}
-		return
 	}
-	r := WorkerHygieneCollection{At: started}
-	c.w.reclaimPendingDisk(ctx)
-	r.DiskBudget = c.w.diskBudget.collect(ctx)
-	c.w.diskBudget.collectCacheBudget(c.w.storageIOContext(ctx), cacheShare)
-	if c.w.compilerCache != nil && c.w.compilerCache.external.Load() {
+	if b != nil {
+		need, store := w.queueDiskDemand(ctx)
+		attempts, _ := b.probe(dir)
+		inventory := !started.Before(r.NextAt)
+		var volumes []DiskBudgetVolume
+		for volume, roots := range b.volumes() {
+			disk, err := b.probe(roots[0].path)
+			if err != nil {
+				continue
+			}
+			var first []diskBudgetCandidate
+			if volume == attempts.Volume {
+				first = scratch.retained
+			}
+			_ = b.free(ctx, volume, roots[0].path, max(b.needTarget(disk, need[volume], 0), store[volume]), first)
+			if !inventory {
+				continue
+			}
+			v, ok := b.inventory(ctx, volume, roots, disk.FreeBytes)
+			if !ok {
+				continue
+			}
+			if current, err := b.probe(roots[0].path); err == nil && current.FreeBytes < v.FloorBytes {
+				// New foreign evidence raised the target: free for it now.
+				_ = b.free(ctx, volume, roots[0].path, v.FloorBytes, first)
+			}
+			volumes = append(volumes, v)
+		}
+		if inventory {
+			r = s.inventory(ctx, volumes)
+			r.NextAt = w.Clock.Now().Add(max(diskSweepInterval, w.Clock.Now().Sub(started)*10))
+		}
+	}
+	r.StagingError = stagingError
+	if scratch != nil {
+		r.Scratch = &scratch.report
+		log.Printf("worker disk sweep: retained_bytes=%d reclaimed_bytes=%d retained_bytes_by_reason=%v", scratch.report.RetainedBytes, scratch.report.ReclaimedBytes, scratch.report.Reasons)
+	}
+	s.mu.Lock()
+	s.report = r
+	s.mu.Unlock()
+	return retainErr
+}
+
+// The measured part of the sweep: per-volume ownership, compiler cache
+// warnings and the local inventory file. A sweep that takes long backs off
+// tenfold, so inventory uses at most 10% of the lane.
+func (s *workerDiskSweep) inventory(ctx context.Context, volumes []DiskBudgetVolume) WorkerHygieneCollection {
+	w, b := s.w, s.w.diskBudget
+	r := WorkerHygieneCollection{At: w.Clock.Now()}
+	sort.Slice(volumes, func(i, j int) bool { return volumes[i].ID < volumes[j].ID })
+	r.DiskBudget = volumes
+	if w.compilerCache != nil && w.compilerCache.external.Load() {
 		r.CompilerWarning = "external_compiler_cache_unmanaged"
 	}
-	if c.w.compilerCache != nil {
-		if bytes, err := c.w.compilerCache.externalUsage(ctx); err == nil && bytes > 0 {
+	if w.compilerCache != nil {
+		if bytes, err := w.compilerCache.externalUsage(ctx); err == nil && bytes > 0 {
 			r.UnmanagedCompilerBytes = bytes
 			r.CompilerWarning = "external_compiler_cache_unmanaged"
 		}
 	}
-	// Refresh while idle as well as at admission: freeing unrelated disk must
-	// wake cache-blocked placement without a worker restart or a new attempt.
-	if c.w.sharedInputs != nil {
-		c.w.sharedInputs.refreshCapacity()
+	// Freeing unrelated disk must wake cache-blocked placement without a
+	// worker restart or a new attempt.
+	if w.sharedInputs != nil {
+		w.sharedInputs.refreshCapacity()
 	}
-	if c.w.fileCache != nil {
-		r.FileCache = c.w.fileCache.collect(ctx)
+	if b.inventoryDir != "" {
+		type localRoot struct {
+			Name string `json:"role"`
+			Path string `json:"path"`
+		}
+		inventory := struct {
+			Volumes []DiskBudgetVolume `json:"volumes"`
+			Roots   []localRoot        `json:"roots"`
+		}{Volumes: volumes}
+		for _, root := range b.rootSnapshot() {
+			inventory.Roots = append(inventory.Roots, localRoot{root.name, root.path})
+		}
+		_ = saveWorkerJSON(b.inventoryDir, "disk-inventory.json", inventory)
 	}
-	if c.w.environmentCache != nil {
-		r.Environments = c.w.environmentCache.collectBudget(ctx, func(ctx context.Context, key string) (bool, error) {
-			var state struct {
-				Referenced bool `json:"referenced"`
-			}
-			err := c.w.Client.Call(ctx, "GET", "/api/environments/"+key+"/reference", nil, &state)
-			return state.Referenced, err
-		})
-	}
-	if c.w.ServiceConfig != nil {
-		if err := collectFailedFleetStaging(ctx, *c.w.ServiceConfig, fleetCommand); err != nil {
-			r.StagingError = "installer_staging_retained"
+	return r
+}
+
+// queueDiskDemand asks the queue what this machine's disk holds back: the
+// smallest waiting job each volume can't admit, and the queue's own file
+// store when it shares a volume with this worker. need is extra free space on
+// top of a volume's target; store is the free space the queue store's volume
+// must reach.
+func (w Worker) queueDiskDemand(ctx context.Context) (need, store map[string]uint64) {
+	b := w.diskBudget
+	need, store = map[string]uint64{}, map[string]uint64{}
+	path := "/api/workers/disk-demand"
+	var storeVolume string
+	var writeSlack uint64
+	if w.compilerCache != nil {
+		if disk, err := b.probe(w.compilerCache.cache.Root); err == nil && disk.Volume != "" {
+			storeVolume = disk.Volume
+			writeSlack = b.measureFileStoreWrites(disk)
+			path += "?" + url.Values{"compiler_volume": {diskVolumeID(hostID(&w.Machine), storeVolume)}}.Encode()
 		}
 	}
-	// A measured expensive sweep backs off instead of continuously scanning a
-	// large cache. The tenfold period budgets at most 10% of time for hygiene.
-	r.NextAt = c.w.Clock.Now().Add(max(workerHygieneMinInterval, c.w.Clock.Now().Sub(started)*10))
-	c.nextPressureAt = c.w.Clock.Now().Add(workerHygieneMinInterval)
-	c.mu.Lock()
-	c.report = r
-	c.mu.Unlock()
+	var demands []workerDiskDemand
+	if err := w.Client.Call(ctx, "POST", path, workerDiskDemandRequest{Machine: w.Machine.ID, Session: w.Machine.Session}, &demands); err != nil {
+		return need, store
+	}
+	paths := map[string]string{"data": b.inventoryDir}
+	if w.fileCache != nil {
+		paths["file-cache"] = w.fileCache.Root
+	}
+	if w.environmentCache != nil {
+		paths["environment"] = w.environmentCache.Root
+	}
+	for _, root := range b.rootSnapshot() {
+		if root.name == "models" {
+			paths["model-cache"] = root.path
+		}
+	}
+	for _, demand := range demands {
+		if p := demand.FileStore; p != nil && storeVolume != "" && p.ShortfallBytes > 0 {
+			disk, err := b.probe(w.compilerCache.cache.Root)
+			if err != nil || disk.Volume != storeVolume || p.TargetFreeBytes > disk.TotalBytes {
+				continue
+			}
+			target := p.TargetFreeBytes
+			if p.BlockedWrite {
+				target += min(writeSlack, disk.TotalBytes-target)
+			}
+			store[storeVolume] = max(store[storeVolume], target)
+			continue
+		}
+		for _, role := range demand.Roots {
+			if root := paths[role]; root != "" {
+				if disk, err := b.probe(root); err == nil {
+					need[disk.Volume] = max(need[disk.Volume], demand.Bytes)
+				}
+				break
+			}
+		}
+	}
+	return need, store
+}
+
+type fileStoreDiskSample struct {
+	at   time.Time
+	disk DiskReading
+}
+
+// Net free-space loss measures concurrent allocations on the queue store's
+// volume, including writers outside the store. Project that rate over one
+// sweep interval. Short samples cannot magnify a one-off burst.
+func (b *workerDiskBudget) measureFileStoreWrites(disk DiskReading) uint64 {
+	now := b.clock.Now()
+	b.mu.Lock()
+	old := b.fileStoreSample
+	b.fileStoreSample = fileStoreDiskSample{now, disk}
+	b.mu.Unlock()
+	elapsed := now.Sub(old.at)
+	if old.disk.Volume != disk.Volume || old.disk.TotalBytes != disk.TotalBytes ||
+		elapsed <= 0 || disk.FreeBytes >= old.disk.FreeBytes {
+		return 0
+	}
+	hi, lo := bits.Mul64(old.disk.FreeBytes-disk.FreeBytes, uint64(diskSweepInterval))
+	slack, _ := bits.Div64(hi, lo, uint64(max(diskSweepInterval, elapsed)))
+	return slack
 }
 
 func (w Worker) environmentReferenced(ctx context.Context, key string) (bool, error) {
@@ -123,24 +259,9 @@ func (w Worker) environmentReferenced(ctx context.Context, key string) (bool, er
 	return state.Referenced, err
 }
 
-func (c *workerHygieneCollector) recordScratch(report AttemptFilesCollection) {
-	if c == nil {
-		return
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.report.Scratch = &report
-}
-
-func (c *FileCache) collectionLockStorage() (*EnvironmentCache, string, error) {
-	return c.collectionLockPath(true)
-}
-
-func (c *FileCache) collectionLockPath(create bool) (*EnvironmentCache, string, error) {
-	if create {
-		if err := PrepareStateRoots(c.Root); err != nil {
-			return nil, "", err
-		}
+func (c *FileCache) collectionLockPath() (*EnvironmentCache, string, error) {
+	if err := PrepareStateRoots(c.Root); err != nil {
+		return nil, "", err
 	}
 	root, err := filepath.EvalSymlinks(c.Root)
 	if err != nil {
@@ -152,205 +273,15 @@ func (c *FileCache) collectionLockPath(create bool) (*EnvironmentCache, string, 
 	}
 	parent := filepath.Dir(root)
 	locks := filepath.Join(parent, "locks")
-	if create {
-		if err := os.MkdirAll(locks, 0700); err != nil {
-			return nil, "", err
-		}
-	}
-	info, err := os.Lstat(locks)
-	if err == nil && !info.IsDir() {
-		return nil, "", errors.New("cache lock root is not a real directory")
-	}
-	if err != nil && (create || !os.IsNotExist(err)) {
+	if err := os.MkdirAll(locks, 0700); err != nil {
 		return nil, "", err
 	}
+	if info, err := os.Lstat(locks); err != nil {
+		return nil, "", err
+	} else if !info.IsDir() {
+		return nil, "", errors.New("cache lock root is not a real directory")
+	}
 	return &EnvironmentCache{Root: parent}, "file-cache-" + identityHash(root), nil
-}
-
-func (c *FileCache) collect(ctx context.Context) (r CacheCollection) {
-	lockRoot, key, err := c.collectionLockStorage()
-	if err != nil {
-		r.Error = "file_cache_collect_failed"
-		return r
-	}
-	// A predecessor may still hold the all-cache fence. Compatibility is
-	// checked again under each eviction's own lock after any queue lookup.
-	release, err := budgetEviction.lockKind(lockRoot, key, syscall.LOCK_SH)
-	if err != nil {
-		r.Error = "file_cache_collect_failed"
-		return r
-	}
-	if release == nil {
-		r.Busy = true
-		return r
-	}
-	release()
-	candidates, r, err := c.cacheCandidates(ctx, true)
-	if err != nil {
-		r.Error = "file_cache_collect_failed"
-		return r
-	}
-	explicit := c.Limit
-	if c.automatic {
-		explicit = 0
-	}
-	r.Limit, _, err = inputCacheBudget(c.Root, r.Bytes, explicit, c.diskProbe, c.budget.foreignHeadroom(c.Root))
-	if err != nil {
-		r.Error = "file_cache_collect_failed"
-		return r
-	}
-	sortDiskCandidates(candidates.entries, false)
-	for _, entry := range candidates.entries {
-		if r.Bytes <= r.Limit {
-			break
-		}
-		removed, err := entry.evict(ctx, budgetEviction)
-		switch {
-		case errors.Is(err, errFileCacheReferences):
-			r.Error = "file_cache_references_unavailable"
-		case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
-			r.Error = "file_cache_collect_interrupted"
-		case errors.Is(err, errFileCacheChanged):
-			r.Error = "file_cache_collect_changed"
-		case err != nil && !os.IsNotExist(err):
-			r.Error = "file_cache_collect_failed"
-		}
-		if r.Error != "" {
-			return r
-		}
-		if removed {
-			r.Bytes -= entry.logicalBytes
-			r.Reclaimed += entry.logicalBytes
-		}
-	}
-	r.Protected = r.Protected || r.Bytes > r.Limit
-	return r
-}
-
-// Inventory and reference requests never hold admission. Each candidate keeps
-// its existing use/build fences; only the final atomic retirement tries admission.
-func (c *EnvironmentCache) collectBudget(ctx context.Context, references func(context.Context, string) (bool, error)) (r CacheCollection) {
-	if err := c.init(); err != nil {
-		r.Error = "environment_collect_failed"
-		return r
-	}
-	r.Limit = c.Limit
-	var err error
-	r.Bytes, err = c.collectionUsage(ctx)
-	if err != nil {
-		r.Error = "environment_collect_failed"
-		return r
-	}
-	if r.Bytes <= r.Limit {
-		return r
-	}
-	if references == nil {
-		r.Error = "environment_references_unavailable"
-		return r
-	}
-	candidates, err := c.evictionCandidates("")
-	if err != nil {
-		r.Error = "environment_collect_failed"
-		return r
-	}
-	before := r.Bytes
-	changed, estimatedEnough := false, false
-	defer func() {
-		if changed {
-			after, err := c.collectionUsage(ctx)
-			if err != nil {
-				r.Error = "environment_collect_interrupted"
-				return
-			}
-			r.Bytes, r.Reclaimed = after, max(0, before-after)
-		}
-		if r.Bytes > r.Limit {
-			if estimatedEnough {
-				r.Pending = true
-			} else {
-				r.Protected = true
-			}
-		}
-	}()
-	for _, v := range candidates {
-		if r.Bytes <= r.Limit {
-			estimatedEnough = true
-			break
-		}
-		if ctx.Err() != nil {
-			r.Error = "environment_collect_interrupted"
-			return r
-		}
-		if !c.ready(v.Key) {
-			r.Protected = true
-			continue
-		}
-		// Per-prefix allocated bytes can overestimate the saving when prefixes share
-		// inodes. Stop conservatively, then recount the union once after the batch;
-		// any residual budget work waits for the next measured sweep. This avoids
-		// traversing every remaining environment after each individual eviction.
-		size, err := collectionAllocatedBytes(ctx, filepath.Join(c.Root, v.Key))
-		if err != nil {
-			r.Error = "environment_collect_failed"
-			return r
-		}
-		var admission *os.File
-		removed, err := c.evict(v.Key, "automatic_budget", func() (bool, error) {
-			if !c.ready(v.Key) {
-				return false, nil
-			}
-			referenced, err := references(ctx, v.Key)
-			if err != nil || referenced {
-				return false, err
-			}
-			if err := ctx.Err(); err != nil {
-				return false, err
-			}
-			admission, err = c.tryLock("admission")
-			if err == nil && admission == nil {
-				r.Busy = true
-			}
-			return admission != nil, err
-		})
-		unlockEnvironment(admission)
-		if err != nil {
-			r.Error = "environment_references_unavailable"
-			return r
-		}
-		if !removed {
-			r.Protected = true
-			continue
-		}
-		changed = true
-		if _, err = c.purgeRetiredKey(v.Key); err != nil {
-			r.Error = "environment_collect_failed"
-			return r
-		}
-		r.Bytes = max(0, r.Bytes-size)
-	}
-	if r.Bytes <= r.Limit {
-		estimatedEnough = true
-	}
-	return r
-}
-
-// Preserve the existing budget's allocated-block/inode union, with cancellation
-// between metadata operations. Downloads retain their separate cache policy.
-func (c *EnvironmentCache) collectionUsage(ctx context.Context) (int64, error) {
-	entries, err := os.ReadDir(c.Root)
-	if err != nil {
-		return 0, err
-	}
-	paths := []string{filepath.Join(c.Root, ".Trash")}
-	for _, d := range entries {
-		if err := ctx.Err(); err != nil {
-			return 0, err
-		}
-		if d.IsDir() && (len(d.Name()) == 64 || strings.HasSuffix(d.Name(), ".partial")) {
-			paths = append(paths, filepath.Join(c.Root, d.Name()))
-		}
-	}
-	return collectionAllocatedBytes(ctx, paths...)
 }
 
 type collectionDeviceKey struct{}

@@ -270,7 +270,7 @@ func (c *SharedInputCache) commitBundleReservation(ctx context.Context, path str
 	if err != nil {
 		return err
 	}
-	sortDiskCandidates(candidates.entries, false)
+	sortDiskCandidates(candidates.entries)
 	for _, candidate := range candidates.entries {
 		if err := ctx.Err(); err != nil {
 			return err

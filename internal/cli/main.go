@@ -99,8 +99,6 @@ func RunWithJoiningDiscovery(args []string, probe myce.MachineProbe, joiningDisc
 	switch name {
 	case "status", "pause", "resume", "wait", "submit", "cancel", "leave", "usage", "efficiency", "ledger", "logs", "policy", "reserve", "exclude", "host", "run", "result", "job":
 		interruptible = true
-	case "worker":
-		interruptible = len(options) > 0 && options[0] == "cache"
 	case "dev":
 		interruptible = len(options) > 0 && options[0] == "--"
 	case "queue":
@@ -184,11 +182,6 @@ func RunWithJoiningDiscovery(args []string, probe myce.MachineProbe, joiningDisc
 		return adapterCommand(ctx, options, os.Stdout, os.Stderr)
 	case "extension":
 		return extensionCommand(options)
-	case "worker":
-		if interruptible {
-			return workerCacheCommand(ctx, options[1:], os.Stdout)
-		}
-		return workerEnvCommand(ctx, options, os.Stdout)
 	case "device":
 		return deviceCommand(options, os.Stdout)
 	case "resolve-custodian-startup":

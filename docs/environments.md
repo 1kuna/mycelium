@@ -97,8 +97,8 @@ workers build environments for waiting jobs ahead of time.
 
 A build failure that isn't transient excludes only that worker, target and
 recipe; the job stays queued and runs elsewhere. Status names the failed build
-and its log. Changing the recipe clears the exclusion. On a worker,
-`myce worker env prune` lists unused environments and `--apply` removes them.
+and its log. Changing the recipe clears the exclusion. Each worker's disk
+sweep removes the oldest unreferenced environments when its disk is tight.
 
 ## Command environment and native library precedence
 

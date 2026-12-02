@@ -619,7 +619,7 @@ func (w *Worker) initAttemptRuntime(stop context.Context, s *workerStore) error 
 	if err := w.compilerCache.cache.initStorage(); err != nil {
 		return err
 	}
-	w.diskBudget.add(diskBudgetRoot{name: "compiler", path: w.compilerCache.cache.Root, candidates: w.compilerCache.budgetCandidates, pruneCandidates: w.compilerCache.pruneCandidates, cacheFloor: true})
+	w.diskBudget.add(diskBudgetRoot{name: "compiler", path: w.compilerCache.cache.Root, candidates: w.compilerCache.budgetCandidates})
 	if err := w.initFileTransfers(stop, s); err != nil {
 		return err
 	}
@@ -632,7 +632,7 @@ func (w *Worker) initAttemptRuntime(stop context.Context, s *workerStore) error 
 	if err := w.environmentCache.initStorage(); err != nil {
 		return err
 	}
-	w.diskBudget.add(diskBudgetRoot{name: "environments", path: w.EnvironmentRoot, candidates: w.environmentCache.budgetCandidates, cacheFloor: true})
+	w.diskBudget.add(diskBudgetRoot{name: "environments", path: w.EnvironmentRoot, candidates: w.environmentCache.budgetCandidates})
 	return nil
 }
 
