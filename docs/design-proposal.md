@@ -385,7 +385,7 @@ and a production start window begins at readiness.
 
 ## Models and services
 
-A job declares the model weights it needs as `model_snapshots` and runs its
+A job declares the model weights it needs as a `hub` entry in `inputs` and runs its
 model server as a native sidecar, which lives and dies with the attempt. The
 queue-hosted model catalog and `/v1` endpoint were removed (MY-69). See
 [services](services.md).

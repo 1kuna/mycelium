@@ -2,7 +2,7 @@
 
 A job runs its helper processes, model servers included, as **native
 sidecars** that live and die with its attempt. Model weights come in through
-`model_snapshots` ([files](files.md#inputs)).
+a `hub` entry in `inputs` ([files](files.md#inputs)).
 
 The queue-hosted model catalog, its `/v1` and `/models/NAME` endpoints, the
 `myce model` commands and `needs.model` were removed (MY-69). For one release a
@@ -43,7 +43,7 @@ same stack natively:
 - **Software:** a pinned `requirements.txt` or `uv.lock` for the target
   platform (for example `uv pip compile --python-platform
   aarch64-manylinux_2_28 --python-version 3.12`).
-- **Weights:** `model_snapshots` at an exact commit, read through
+- **Weights:** a `hub` input at an exact commit, read through
   `MYCE_MODEL_<NAME>`; never pre-download ([files](files.md#inputs)).
 - **Server:** the server as a sidecar the main command calls.
 - **Isolation:** leave it a plain unsandboxed job; vLLM uses Unix sockets,
@@ -63,8 +63,8 @@ entries:
           env: {HF_HUB_OFFLINE: '1', VLLM_NO_USAGE_STATS: '1', MAX_JOBS: '4'}  # MAX_JOBS = cpu_cores
           memory_gb: 10
     environment: {lock_file: env/requirements.txt, python: '3.12'}
-    model_snapshots:
-      llm: {repo: OWNER/NAME, revision: FULL_COMMIT}
+    inputs:
+      llm: {hub: OWNER/NAME, revision: FULL_COMMIT}
     needs: {platform: cuda, cpu_cores: 4, memory_gb: MEASURED_GPU_GIB, host_memory_gb: MEASURED_HOST_GIB}
 ```
 

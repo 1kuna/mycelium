@@ -140,6 +140,15 @@ step, one verification. *Consumers:* `shared_inputs` and `model_snapshots`
 become `inputs` entries. The submitter rewrites the old spellings for one
 release, and `myce adapter convert` rewrites files. **Recommend yes.** The
 plan's "4 of 13,256" for snapshots was a first read. The census found 530.
+*Done:* authors write one `inputs` map (a path, or an object with `local`,
+`nas`, `hub` or a stored digest); the old spellings work for one release with
+an `input_spelling_retired` note, and `myce adapter convert --inputs FILE`
+rewrites them. The submitter lowers entries onto the current wire fields,
+because workers upgrade before the queue. *Left, after that release:* collapse
+the wire fields into the map, then one worker cache (moving existing snapshot
+cache entries rather than refetching them), one staging step and one
+verification, deleting the shared-input custody, recovery, trace and capacity
+code, the separate model cache and the second upload path.
 
 **7. Extensions, qualification, parity.** *Paths:* adapter entries with an
 environment lock (10,120 jobs), and extensions (2,422 jobs from one consumer)

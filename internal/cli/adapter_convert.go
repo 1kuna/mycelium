@@ -18,7 +18,7 @@ import (
 // recipe, migrates a report, or changes a saved operation's frozen identity.
 func adapterCommand(ctx context.Context, args []string, out, errOut io.Writer) error {
 	if len(args) == 0 || args[0] != "convert" {
-		return errors.New("usage: myce adapter convert --profile PATH | --extension DIR [--project NAME] [--target OS/ARCH/PLATFORM] [--default ENTRY] [--out PATH] [--apply]")
+		return errors.New("usage: myce adapter convert --profile PATH | --extension DIR [--project NAME] [--target OS/ARCH/PLATFORM] [--default ENTRY] [--out PATH] [--apply]\n       myce adapter convert --inputs FILE [--out PATH] [--apply]")
 	}
 	f := flag.NewFlagSet("adapter convert", flag.ContinueOnError)
 	f.SetOutput(errOut)
@@ -32,6 +32,7 @@ func adapterCommand(ctx context.Context, args []string, out, errOut io.Writer) e
 			return nil
 		})
 	}
+	inputs := f.String("inputs", "", "job spec or adapter whose shared_inputs and model_snapshots move into inputs")
 	project := f.String("project", "", "project for extension-only conversion; must match profiles")
 	def := f.String("default", "", "default entry (otherwise first name in sorted order)")
 	path := f.String("out", "", "reviewed new output path; no write without --apply")
@@ -52,17 +53,26 @@ func adapterCommand(ctx context.Context, args []string, out, errOut io.Writer) e
 	if err := f.Parse(args[1:]); err != nil {
 		return err
 	}
-	if f.NArg() != 0 || len(sources) == 0 || *apply && *path == "" {
-		return errors.New("conversion requires explicit --profile/--extension sources; --apply requires --out PATH")
+	if f.NArg() != 0 || (len(sources) == 0) == (*inputs == "") || *apply && *path == "" {
+		return errors.New("conversion requires explicit --profile/--extension sources or one --inputs file; --apply requires --out PATH")
 	}
-	root, err := os.Getwd()
-	if err != nil {
-		return err
+	var plan authoring.Conversion
+	var err error
+	if *inputs != "" {
+		if len(targets) > 0 || *project != "" || *def != "" {
+			return errors.New("--inputs rewrites one file; --project, --target and --default belong to profile and extension conversion")
+		}
+		plan, err = authoring.ConvertInputs(*inputs)
+	} else {
+		var root string
+		if root, err = os.Getwd(); err != nil {
+			return err
+		}
+		plan, err = authoring.ConvertAdapter(ctx, authoring.ConversionOptions{
+			Root: root, Sources: sources, Targets: targets, Project: *project,
+			Default: *def, Output: *path,
+		})
 	}
-	plan, err := authoring.ConvertAdapter(ctx, authoring.ConversionOptions{
-		Root: root, Sources: sources, Targets: targets, Project: *project,
-		Default: *def, Output: *path,
-	})
 	if err != nil {
 		var refused *authoring.ConversionRefused
 		if errors.As(err, &refused) {
@@ -75,7 +85,9 @@ func adapterCommand(ctx context.Context, args []string, out, errOut io.Writer) e
 	for _, line := range plan.Notes {
 		fmt.Fprintln(errOut, line)
 	}
-	fmt.Fprintf(errOut, "Project: %s; default entry: %s. Review source roots, caller inputs and the YAML before apply. Existing profiles/extensions, queued jobs, keys, receipts and checkpoints are unchanged.\n", plan.Project, plan.Default)
+	if *inputs == "" {
+		fmt.Fprintf(errOut, "Project: %s; default entry: %s. Review source roots, caller inputs and the YAML before apply. Existing profiles/extensions, queued jobs, keys, receipts and checkpoints are unchanged.\n", plan.Project, plan.Default)
+	}
 	if _, err = out.Write(plan.YAML); err != nil {
 		return err
 	}

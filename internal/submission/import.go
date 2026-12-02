@@ -36,7 +36,7 @@ func failImport(r *Receipt, receiptPath, token string, progress myce.InputImport
 		failure.NextStep += "; an earlier submission is still unconfirmed"
 	}
 	if progress.Shared {
-		failure.NextStep += "; to bypass queue upload, use an immutable NAS copy with shared_inputs.NAME.nas relative to the worker's checkpoint root, verified sha256 and size_bytes; changing the entry requires a new key after reconciling any unconfirmed submission"
+		failure.NextStep += "; to bypass queue upload, use an immutable NAS copy declared as inputs.NAME: {nas: PATH, sha256, size_bytes}, with PATH relative to the worker's checkpoint root, verified sha256 and size_bytes; changing the entry requires a new key after reconciling any unconfirmed submission"
 	}
 	r.ImportFailure = failure
 

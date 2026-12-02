@@ -30,20 +30,54 @@ func ReadJobSpec(path string) (myce.Spec, error) {
 		return s, err
 	}
 	defer file.Close()
-	d := yaml.NewDecoder(io.LimitReader(file, 1<<20))
-	d.KnownFields(true)
-	if err := d.Decode(&s); err != nil {
+	data, err := io.ReadAll(io.LimitReader(file, 1<<20))
+	if err != nil {
 		return s, err
 	}
-	var extra any
-	if d.Decode(&extra) != io.EOF {
-		return s, errors.New("expected one YAML job")
+	var retired []string
+	err = decodeAuthored(data, &s, "expected one YAML job", func(document *yaml.Node) (err error) {
+		retired, err = myce.LowerAuthoredInputs(document)
+		return err
+	})
+	if err != nil {
+		return s, err
 	}
+	for name, input := range s.SharedInputs {
+		if input.Local != "" {
+			return s, fmt.Errorf("inputs.%s: local uploads come from adapter entries (myce run); in a job spec upload it with myce file put and declare its sha256 and size_bytes", name)
+		}
+	}
+	noteRetiredInputs(path, shellQuote(path), retired)
 	if err := FoldAdvanced(path, &s); err != nil {
 		return s, err
 	}
 	s.AuthoringOrigin = myce.OriginJobSpec
 	return s, nil
+}
+
+// decodeAuthored strictly decodes one YAML document after lower rewrites its
+// authored-only forms. Strictness applies to the rewritten document, so an
+// unknown field is still refused wherever it appears.
+func decodeAuthored(data []byte, value any, many string, lower func(*yaml.Node) error) error {
+	d := yaml.NewDecoder(bytes.NewReader(data))
+	var document yaml.Node
+	if err := d.Decode(&document); err != nil {
+		return err
+	}
+	var extra any
+	if d.Decode(&extra) != io.EOF {
+		return errors.New(many)
+	}
+	if err := lower(&document); err != nil {
+		return err
+	}
+	lowered, err := yaml.Marshal(&document)
+	if err != nil {
+		return err
+	}
+	strict := yaml.NewDecoder(bytes.NewReader(lowered))
+	strict.KnownFields(true)
+	return strict.Decode(value)
 }
 
 type SubmitterFindings struct {
@@ -70,7 +104,7 @@ func placeholderRef(name string, size int64) myce.FileRef {
 }
 
 // ResolveInput reads a job spec, or for --resolve an adapter entry,
-// and checks submitter-side paths; declared local shared input hashes are verified.
+// and checks submitter-side paths; declared local input hashes are verified.
 func ResolveInput(path, filesFrom, entry string, live bool, platform ...string) (myce.ResolveRequest, SubmitterFindings, error) {
 	var found SubmitterFindings
 	s, err := ReadJobSpec(path)
@@ -129,18 +163,18 @@ func ResolveInput(path, filesFrom, entry string, live bool, platform ...string) 
 		}
 		info, err := os.Stat(local)
 		if err != nil {
-			found.missing("shared_inputs."+name+".local", "", "Create the file, or reference an already imported sha256/size or NAS location.", myce.PathReadError("shared_inputs."+name+".local", "submitter", input.Local, "project-root", "", err))
+			found.missing("inputs."+name+".local", "", "Create the file, or reference an already imported sha256/size or NAS location.", myce.PathReadError("inputs."+name+".local", "submitter", input.Local, "project-root", "", err))
 			info = nil
 		}
 		if info != nil && input.SizeBytes != 0 && input.SizeBytes != info.Size() {
-			found.missing("shared_inputs."+name+".size_bytes", "shared input "+name+": size differs", "Correct size_bytes to match the local file.", nil)
+			found.missing("inputs."+name+".size_bytes", "input "+name+": size differs", "Correct size_bytes to match the local file.", nil)
 		}
 		if info != nil && input.SHA256 != "" {
 			ref, hashErr := myce.IdentifyFile(local)
 			if hashErr != nil {
-				found.missing("shared_inputs."+name+".local", "cannot identify shared input "+name, "Make the local file readable.", nil)
+				found.missing("inputs."+name+".local", "cannot identify input "+name, "Make the local file readable.", nil)
 			} else if input.SHA256 != ref.SHA256 {
-				found.missing("shared_inputs."+name+".sha256", "shared input "+name+": sha256 differs", "Correct sha256 to match the local file.", nil)
+				found.missing("inputs."+name+".sha256", "input "+name+": sha256 differs", "Correct sha256 to match the local file.", nil)
 			}
 		}
 		if input.SHA256 == "" {
@@ -273,7 +307,7 @@ func sourceBundleFinding(root string, src jobfiles.Source) (*myce.ResolveFinding
 		}
 		names = append(names, fmt.Sprintf("%s (%d MiB)", m.name, m.size>>20))
 	}
-	return &myce.ResolveFinding{Field: "source", Side: "submitter", Problem: fmt.Sprintf("source is %d MiB and %d%% of it is large members: %s. Each source change repacks them into a new archive, so the store cannot deduplicate them.", total>>20, large*100/total, strings.Join(names, ", ")), Fix: "Move each large unchanging member out of the source into shared_inputs (`myce file put PATH` or a `local:` import, then reference its sha256) and read it through $MYCE_INPUT_NAME. A Git source can be narrowed with source.paths; a directory source always archives every regular file in it."}, total
+	return &myce.ResolveFinding{Field: "source", Side: "submitter", Problem: fmt.Sprintf("source is %d MiB and %d%% of it is large members: %s. Each source change repacks them into a new archive, so the store cannot deduplicate them.", total>>20, large*100/total, strings.Join(names, ", ")), Fix: "Move each large unchanging member out of the source into an inputs entry (`NAME: {local: PATH}`, or `myce file put PATH` and then `NAME: {sha256: ..., size_bytes: ...}`) and read it through $MYCE_INPUT_NAME. A Git source can be narrowed with source.paths; a directory source always archives every regular file in it."}, total
 }
 
 // ResolveLive merges submitter-side metadata with the queue's current review.

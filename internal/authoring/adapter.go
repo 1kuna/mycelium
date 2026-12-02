@@ -2,7 +2,6 @@ package authoring
 
 import (
 	"archive/tar"
-	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -72,14 +71,14 @@ func DecodeAdapter(data []byte) (Adapter, error) {
 	if len(data) > 1<<20 {
 		return a, errors.New("adapter exceeds 1 MiB")
 	}
-	d := yaml.NewDecoder(bytes.NewReader(data))
-	d.KnownFields(true)
-	if err := d.Decode(&a); err != nil {
+	var document yaml.Node
+	retired := map[string][]string{}
+	err := decodeAuthored(data, &a, "expected one YAML adapter", func(n *yaml.Node) error {
+		document = *n
+		return lowerEntryInputs(&document, retired)
+	})
+	if err != nil {
 		return a, err
-	}
-	var extra any
-	if d.Decode(&extra) != io.EOF {
-		return a, errors.New("expected one YAML adapter")
 	}
 	if a.Schema == 0 {
 		a.Schema = 1 // schema defaults to the only version.
@@ -94,10 +93,6 @@ func DecodeAdapter(data []byte) (Adapter, error) {
 	}
 	if _, ok := a.Entries[a.Default]; a.Default != "" && !ok {
 		return a, errors.New("default must name an entry")
-	}
-	var document yaml.Node
-	if err := yaml.Unmarshal(data, &document); err != nil {
-		return a, err
 	}
 	var entriesNode *yaml.Node
 	for i := 0; i < len(document.Content[0].Content); i += 2 {
@@ -131,6 +126,7 @@ func DecodeAdapter(data []byte) (Adapter, error) {
 		if !adapterName.MatchString(name) {
 			return a, fmt.Errorf("invalid entry name %q", name)
 		}
+		noteRetiredInputs("adapter entry "+name, "ADAPTER_PATH", retired[name])
 		if err := FoldAdvanced("adapter entry "+name, &e.Spec); err != nil {
 			return a, fmt.Errorf("entry %s: %w", name, err)
 		}
@@ -144,6 +140,42 @@ func DecodeAdapter(data []byte) (Adapter, error) {
 	}
 	return a, nil
 }
+
+// lowerEntryInputs lowers each entry's authored inputs. An entry node that
+// several entries alias is lowered once; each of them reports its spellings.
+func lowerEntryInputs(document *yaml.Node, retired map[string][]string) error {
+	root := document
+	if root.Kind == yaml.DocumentNode && len(root.Content) == 1 {
+		root = root.Content[0]
+	}
+	var entries *yaml.Node
+	for i := 0; root.Kind == yaml.MappingNode && i+1 < len(root.Content); i += 2 {
+		if root.Content[i].Value == "entries" {
+			entries = root.Content[i+1]
+		}
+	}
+	if entries == nil || entries.Kind != yaml.MappingNode {
+		return nil
+	}
+	lowered := map[*yaml.Node][]string{}
+	for i := 0; i+1 < len(entries.Content); i += 2 {
+		node := entries.Content[i+1]
+		for node.Kind == yaml.AliasNode {
+			node = node.Alias
+		}
+		spellings, done := lowered[node]
+		if !done {
+			var err error
+			if spellings, err = myce.LowerAuthoredInputs(node); err != nil {
+				return fmt.Errorf("entry %s: %w", entries.Content[i].Value, err)
+			}
+			lowered[node] = spellings
+		}
+		retired[entries.Content[i].Value] = spellings
+	}
+	return nil
+}
+
 func ValidateEntry(e Entry) error {
 	s := e.Spec
 	if err := myce.ValidateNativeIsolation(s.Isolation, s.Reason); err != nil {
