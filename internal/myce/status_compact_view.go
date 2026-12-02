@@ -13,27 +13,28 @@ import (
 // hypha and alerts grouped by kind. Full job and machine objects stay behind
 // view=snapshot, sections, job pages, detail=full and per-job reads.
 type CompactStatus struct {
-	Now           time.Time            `json:"now"`
-	QueueRelease  RunningRelease       `json:"queue_release"`
-	QueueRuntime  *QueueRuntimeStatus  `json:"queue_runtime,omitempty"`
-	RestartGrace  *RestartGraceStatus  `json:"restart_grace,omitempty"`
-	RetainedJobs  int                  `json:"retained_jobs"`
-	Counts        map[string]int       `json:"counts"`
-	Alerts        []StatusAlertGroup   `json:"alert_groups,omitempty"`
-	Leases        []StatusLease        `json:"production_leases,omitempty"`
-	NotQuiescent  []StatusQuiescence   `json:"not_quiescent,omitempty"`
-	Notify        []StatusNotify       `json:"notify_failures,omitempty"`
-	AlertDelivery *HealthAlertDelivery `json:"health_alert_delivery,omitempty"`
-	FleetUpgrade  []string             `json:"fleet_upgrade,omitempty"`
-	HostStates    map[string]string    `json:"host_states,omitempty"`
-	Holds         []Hold               `json:"holds,omitempty"`
-	Warning       string               `json:"warning,omitempty"`
-	Hyphas        []CompactHypha       `json:"hyphas"`
-	Models        []string             `json:"models,omitempty"`
-	Jobs          []CompactJob         `json:"jobs,omitempty"`
-	Paused        []CompactPaused      `json:"paused,omitempty"`
-	Detail        string               `json:"detail"`
-	Freshness     *SnapshotFreshness   `json:"freshness,omitempty"`
+	Now            time.Time            `json:"now"`
+	QueueRelease   RunningRelease       `json:"queue_release"`
+	QueueRuntime   *QueueRuntimeStatus  `json:"queue_runtime,omitempty"`
+	RestartGrace   *RestartGraceStatus  `json:"restart_grace,omitempty"`
+	RetainedJobs   int                  `json:"retained_jobs"`
+	Counts         map[string]int       `json:"counts"`
+	Alerts         []StatusAlertGroup   `json:"alert_groups,omitempty"`
+	Leases         []StatusLease        `json:"production_leases,omitempty"`
+	NotQuiescent   []StatusQuiescence   `json:"not_quiescent,omitempty"`
+	Notify         []StatusNotify       `json:"notify_failures,omitempty"`
+	NotifyOperator string               `json:"notify_operator,omitempty"`
+	AlertDelivery  *HealthAlertDelivery `json:"health_alert_delivery,omitempty"`
+	FleetUpgrade   []string             `json:"fleet_upgrade,omitempty"`
+	HostStates     map[string]string    `json:"host_states,omitempty"`
+	Holds          []Hold               `json:"holds,omitempty"`
+	Warning        string               `json:"warning,omitempty"`
+	Hyphas         []CompactHypha       `json:"hyphas"`
+	Models         []string             `json:"models,omitempty"`
+	Jobs           []CompactJob         `json:"jobs,omitempty"`
+	Paused         []CompactPaused      `json:"paused,omitempty"`
+	Detail         string               `json:"detail"`
+	Freshness      *SnapshotFreshness   `json:"freshness,omitempty"`
 
 	QueueCapabilities []string `json:"queue_capabilities,omitempty"`
 	// Local is filled by the CLI on this machine, never by the queue.
@@ -117,7 +118,7 @@ func NewCompactStatus(s Snapshot) CompactStatus {
 	c.QueueCapabilities = s.QueueCapabilities
 	c.QueueRuntime = s.QueueRuntime
 	if s.Summary != nil {
-		c.RetainedJobs, c.Alerts, c.Leases, c.NotQuiescent, c.Notify = s.Summary.RetainedJobs, s.Summary.Alerts, s.Summary.Leases, s.Summary.NotQuiescent, s.Summary.Notify
+		c.RetainedJobs, c.Alerts, c.Leases, c.NotQuiescent, c.Notify, c.NotifyOperator = s.Summary.RetainedJobs, s.Summary.Alerts, s.Summary.Leases, s.Summary.NotQuiescent, s.Summary.Notify, s.Summary.NotifyOperator
 	}
 	if d := s.HealthAlertDelivery; d != nil && d.Pending > 0 {
 		c.AlertDelivery = d
@@ -255,6 +256,9 @@ func (c CompactStatus) Lines(full bool) []string {
 			hosts = "holds " + strings.Join(l.Hosts, ", ")
 		}
 		out = append(out, fmt.Sprintf("production lease %s/%s: expires %s; %s", l.Project, l.Key, l.ExpiresAt.UTC().Format(time.RFC3339), hosts))
+	}
+	if c.NotifyOperator != "" {
+		out = append(out, "operator: "+c.NotifyOperator)
 	}
 	for _, n := range c.Notify {
 		out = append(out, fmt.Sprintf("notify %s job %s (%s): %s", n.Target, ShortID(n.JobID), n.Project, n.Finding.Text()))

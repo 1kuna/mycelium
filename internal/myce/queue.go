@@ -10,8 +10,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log"
 	"maps"
+	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -195,6 +197,9 @@ type Queue struct {
 	healthStoreProbe                checkpointAvailability
 	healthNotifier                  string
 	completionPending               map[string]struct{} // Terminal jobs with an undelivered queue webhook, protected by q.mu.
+	notifyDestinations              NotifyDestinations  // Immutable after Open.
+	retiredWebhooks                 string              // Retired --completion-webhooks path; never read.
+	retiredWebhooksPresent          atomic.Bool
 	healthStorageDelay              time.Duration
 	fleetRuntimeMu                  sync.Mutex // Runtime observation and committed instruction eligibility.
 	fleetQueue                      *fleetQueueRuntime
@@ -365,7 +370,46 @@ func lockQueueDatabase(path string) (*os.File, error) {
 	return lock, nil
 }
 
+// Queue databases hold credentials (project receiver URLs, credential
+// digests), so the database and its -wal, -shm and -journal files are owner
+// only. SQLite gives new sidecar files the database file's mode.
+func privateQueueFiles(dsn string) error {
+	path := dsn
+	if u, err := url.Parse(dsn); err == nil && u.Scheme == "file" {
+		path = u.Path
+	}
+	if path == "" || path == ":memory:" {
+		return nil
+	}
+	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0600)
+	if err != nil {
+		return err
+	}
+	if err = f.Close(); err != nil {
+		return err
+	}
+	if path, err = filepath.EvalSymlinks(path); err != nil {
+		return err
+	}
+	for _, file := range []string{path, path + "-wal", path + "-shm", path + "-journal"} {
+		info, err := os.Stat(file)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err == nil && info.Mode().Perm()&0077 != 0 {
+			err = os.Chmod(file, info.Mode().Perm()&0700)
+		}
+		if err != nil {
+			return fmt.Errorf("make queue database files private: %w", err)
+		}
+	}
+	return nil
+}
+
 func openQueueSQLite(path string) (*sql.DB, error) {
+	if err := privateQueueFiles(path); err != nil {
+		return nil, err
+	}
 	db, err := sql.Open("sqlite", path)
 	if err != nil {
 		return nil, err
@@ -376,6 +420,11 @@ func openQueueSQLite(path string) (*sql.DB, error) {
 		return nil, err
 	}
 	if _, err := db.Exec(scopedCredentialsSchema); err != nil {
+		db.Close()
+		return nil, err
+	}
+	// WAL mode has now created its sidecars; confirm they stayed private.
+	if err := privateQueueFiles(path); err != nil {
 		db.Close()
 		return nil, err
 	}

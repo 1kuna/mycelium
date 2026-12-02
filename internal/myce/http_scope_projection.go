@@ -71,6 +71,8 @@ func (q *Queue) scopedJobReceipt(ctx context.Context, id string) (*Job, error) {
 		code := *cause.ExitCode
 		out.ExecutionCause = &RuntimeCause{Class: "command_exit", ExitCode: &code}
 	}
+	// The owning project's own delivery state and finding; never the URL.
+	out.Notify, out.Finding = notifyStatus(j), notifyFinding(j)
 	for _, attempt := range j.AttemptHistory {
 		out.AttemptHistory = append(out.AttemptHistory, AttemptOutcome{Attempt: attempt.Attempt, EndedAt: attempt.EndedAt, State: attempt.State})
 	}

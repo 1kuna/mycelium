@@ -185,9 +185,20 @@ The URL is read from stdin and is a secret: the queue stores it in queue
 state, accepts it only after a canary POST (`"status": "canary"`) gets a 2xx
 answer, and never returns, logs or renders it. Running the command again
 with the same name rotates the URL and redelivers that receiver's failed
-notifications with their original `delivery_id`. Receivers must be HTTPS;
-plain HTTP is accepted only on loopback for laptop tests. A project
-credential with `control` can register only its own project's receivers.
+notifications with their original `delivery_id`. A project credential with
+`control` can register only its own project's receivers.
+
+Receivers must be HTTPS at a public address. The queue checks every canary
+and delivery when it connects, against the address DNS returned, and refuses
+loopback, link-local (including cloud metadata), private, carrier-grade NAT
+and other special-use ranges; it uses no proxy and follows no redirects. A
+refused delivery fails with `receiver_destination_denied`. `myce dev` allows
+loopback. To let projects use a receiver on a private network, the operator
+starts the queue with `--notify-allow` (or `MYCE_NOTIFY_ALLOW`), a
+comma-separated list of host names, addresses and CIDR ranges, for example
+`--notify-allow 192.168.1.0/24,receiver.internal`. Plain HTTP is accepted only
+to those allowed hosts and addresses. T3 scheduled-task webhooks use a public
+HTTPS relay and need no allowance.
 
 A failing delivery shows on the job as `notify` (state `retrying` or, after
 five attempts, `failed`) and as a `notify_retrying` or `notify_failed`
@@ -200,7 +211,14 @@ Clients from before the queue webhook ran a local notifier executable from
 calls; it no longer offers the claim protocol, so such a client runs its
 notifier itself after it sees the job finish, without queue deduplication or
 placement-blocked alerts. Switch those projects to a registered receiver.
-`--completion-webhooks` is retired; the queue ignores it with a notice.
+`--completion-webhooks` is retired: the queue never reads the file, and while
+the file exists `myce status` shows an operator finding (`notify_operator`)
+until the file and the flag are removed.
+
+Receiver URLs are credentials. They live in the queue's state, so the queue
+database and its `-wal` and `-shm` files are owner-only (the queue tightens
+existing files on start), and shared-queue replicas, the shared PostgreSQL
+authority and every backup or copy of them carry the same secrets.
 
 ## Queue health notification
 

@@ -4,11 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
-	"net"
 	"net/http"
-	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
@@ -31,6 +30,7 @@ const (
 const (
 	notifyErrorUnregistered = "receiver_not_registered"
 	notifyErrorUnreachable  = "receiver_unreachable"
+	notifyErrorDenied       = "receiver_destination_denied"
 	notifyErrorStatusPrefix = "receiver_http_"
 )
 
@@ -105,9 +105,11 @@ func (q *Queue) readyCompletionWebhook(id string, now time.Time) (*Job, time.Tim
 	return j, time.Time{}
 }
 
-func (q *Queue) claimCompletionWebhook(ctx context.Context, id string) (completionWebhookEvent, string, error) {
+// claimCompletionWebhook freezes the delivery ID and returns the receiver
+// registration it targets. Version 0 means none is registered.
+func (q *Queue) claimCompletionWebhook(ctx context.Context, id string) (completionWebhookEvent, notifyReceiver, error) {
 	var event completionWebhookEvent
-	var receiver string
+	var receiver notifyReceiver
 	err := q.updateRequest(ctx, func() error {
 		if j, _ := q.readyCompletionWebhook(id, q.clock.Now()); j == nil {
 			return nil
@@ -118,21 +120,23 @@ func (q *Queue) claimCompletionWebhook(ctx context.Context, id string) (completi
 		}
 		deliveryID := claimCompletionID(j.Completion, "job-completion/"+id)
 		event = completionWebhookEvent{deliveryID, j.ID, j.Spec.SubmissionKey, j.State, maps.Clone(j.OutputRefs)}
-		receiver = q.s.NotifyReceivers[notifyReceiverID(j.Spec.Project, j.Completion.WebhookTarget)].URL
+		receiver = q.s.NotifyReceivers[notifyReceiverID(j.Spec.Project, j.Completion.WebhookTarget)]
 		return nil
 	})
 	return event, receiver, err
 }
 
-// failure is "" on success, else a notifyError* class.
-func (q *Queue) recordCompletionWebhook(ctx context.Context, event completionWebhookEvent, failure string) error {
+// failure is "" on success, else a notifyError* class. An outcome from a
+// registration the owner has since replaced is dropped: the same delivery ID
+// goes to the current receiver instead.
+func (q *Queue) recordCompletionWebhook(ctx context.Context, event completionWebhookEvent, version uint64, failure string) error {
 	return q.updateRequest(ctx, func() error {
 		j, err := q.completionJob(event.JobID)
 		if err != nil {
 			return err
 		}
 		c := j.Completion
-		if !webhookPending(j) || c.DeliveryID != event.ID {
+		if !webhookPending(j) || c.DeliveryID != event.ID || q.s.NotifyReceivers[notifyReceiverID(j.Spec.Project, c.WebhookTarget)].Version != version {
 			return nil
 		}
 		now := q.clock.Now()
@@ -151,17 +155,10 @@ func (q *Queue) recordCompletionWebhook(ctx context.Context, event completionWeb
 	})
 }
 
-func completionWebhookClient() *http.Client {
-	return &http.Client{
-		Timeout:       completionWebhookTimeout,
-		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-	}
-}
-
 // runCompletionWebhooks contacts receivers outside q.mu and the writer turn:
 // claims and outcomes are separate short transactions around each POST.
 func (q *Queue) runCompletionWebhooks(ctx context.Context) {
-	client := completionWebhookClient()
+	client := q.notifyDestinations.client()
 	q.mu.Lock()
 	q.buildCompletionIndex()
 	q.mu.Unlock()
@@ -212,13 +209,13 @@ func (q *Queue) deliverCompletionWebhook(ctx context.Context, client *http.Clien
 		return err
 	}
 	failure := notifyErrorUnregistered
-	if receiver != "" {
-		failure = postCompletionWebhook(ctx, client, receiver, event)
+	if receiver.URL != "" {
+		failure = postCompletionWebhook(ctx, client, receiver.URL, event)
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return q.recordCompletionWebhook(ctx, event, failure)
+	return q.recordCompletionWebhook(ctx, event, receiver.Version, failure)
 }
 
 // postCompletionWebhook returns "" when the receiver answered 2xx.
@@ -234,6 +231,9 @@ func postCompletionWebhook(ctx context.Context, client *http.Client, receiver st
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("User-Agent", "Mycelium-Notifier/1.0")
 	res, err := client.Do(req)
+	if errors.Is(err, errNotifyDestinationDenied) {
+		return notifyErrorDenied
+	}
 	if err != nil {
 		// Transport errors can contain the bearer URL. No receiver response
 		// body, URL, or transport error belongs in logs or queue status.
@@ -244,24 +244,6 @@ func postCompletionWebhook(ctx context.Context, client *http.Client, receiver st
 		return ""
 	}
 	return notifyErrorStatusPrefix + strconv.Itoa(res.StatusCode)
-}
-
-// validNotifyReceiverURL accepts HTTPS, and plain HTTP only on loopback so a
-// laptop can test against a local receiver. No credentials or fragments.
-func validNotifyReceiverURL(raw string) bool {
-	u, err := url.Parse(raw)
-	if err != nil || u.Hostname() == "" || u.User != nil || u.Fragment != "" || len(raw) > 2048 {
-		return false
-	}
-	switch u.Scheme {
-	case "https":
-		return true
-	case "http":
-		host := u.Hostname()
-		ip := net.ParseIP(host)
-		return host == "localhost" || ip != nil && ip.IsLoopback()
-	}
-	return false
 }
 
 // NotifyStatus is the public delivery view of a job's completion webhook.
@@ -298,6 +280,19 @@ func notifyStatus(j *Job) *NotifyStatus {
 	return out
 }
 
+// NotifyTarget reads a job reply's receiver name from either queue shape:
+// notify.target, or completion.webhook_target from the release that
+// introduced the queue webhook.
+func (j *Job) NotifyTarget() string {
+	if j.Notify != nil {
+		return j.Notify.Target
+	}
+	if j.Completion != nil {
+		return j.Completion.WebhookTarget
+	}
+	return ""
+}
+
 // publicCompletion replaces the stored binding with its public view on a
 // reply copy. A delivery finding fills an otherwise empty finding slot.
 func publicCompletion(j *Job) {
@@ -312,6 +307,9 @@ func publicCompletion(j *Job) {
 func notifySaw(failure string) string {
 	if code, ok := strings.CutPrefix(failure, notifyErrorStatusPrefix); ok {
 		return "the receiver answered HTTP " + code
+	}
+	if failure == notifyErrorDenied {
+		return "the receiver resolves to a private or local address the queue operator hasn't allowed (--notify-allow)"
 	}
 	return "the receiver could not be reached"
 }

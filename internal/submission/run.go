@@ -274,7 +274,7 @@ func Run(ctx context.Context, options Options, notices io.Writer) (*Receipt, err
 		if err != nil {
 			return retained(&r, 69, "queue_unavailable: retained job unavailable; receipt retained")
 		}
-		if target := myce.CompletionTarget(ctx); target != "" && (current.Notify == nil || current.Notify.Target != target) {
+		if target := myce.CompletionTarget(ctx); target != "" && current.NotifyTarget() != target {
 			return retained(&r, 65, "completion_target_conflict: this submission key already belongs to a different completion binding")
 		}
 		if r.Status != current.State || r.FilesExpired != current.FilesExpired {

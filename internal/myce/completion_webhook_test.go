@@ -3,9 +3,13 @@ package myce
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -48,6 +52,7 @@ func httpCode(err error) string {
 // finding on the job and in status until the owner re-registers.
 func TestNotifyReceiverRegistrationDeliveryAndFinding(t *testing.T) {
 	q, clock := fixture(t)
+	q.notifyDestinations.loopback = true // as in myce dev; the default denies it
 	receiver := &fakeReceiver{status: http.StatusInternalServerError}
 	server := httptest.NewServer(receiver)
 	defer server.Close()
@@ -93,7 +98,7 @@ func TestNotifyReceiverRegistrationDeliveryAndFinding(t *testing.T) {
 	q.mu.Lock()
 	q.buildCompletionIndex()
 	q.mu.Unlock()
-	client := completionWebhookClient()
+	client := q.notifyDestinations.client()
 	if err := q.deliverCompletionWebhook(ctx, client, j.ID); err != nil {
 		t.Fatal(err)
 	}
@@ -135,6 +140,22 @@ func TestNotifyReceiverRegistrationDeliveryAndFinding(t *testing.T) {
 	if !strings.Contains(strings.Join(status.Lines(false), "\n"), "notify orch job") {
 		t.Fatal("status text omits the finding")
 	}
+	// The owning project's scoped reader sees its own delivery state.
+	read, err := q.issueScopedCredential(ctx, QueueCredentialRequest{Project: "test", Capabilities: []string{"read"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	scoped := Client{URL: api.URL, Token: read.Token}
+	if own, err := scoped.GetJob(ctx, j.ID); err != nil || own.Notify == nil || own.Notify.State != "failed" || own.Finding == nil || own.Finding.Code != "notify_failed" {
+		t.Fatal("scoped job read hides delivery failure", own, err)
+	}
+	var page struct {
+		Jobs   []Job          `json:"jobs"`
+		Notify []StatusNotify `json:"notify_failures"`
+	}
+	if err := scoped.Call(ctx, http.MethodGet, "/api/status?jobs=all", nil, &page); err != nil || len(page.Notify) != 1 || page.Notify[0].JobID != j.ID {
+		t.Fatal("scoped status hides delivery failure", page.Notify, err)
+	}
 
 	// Rotation after a fix redelivers what the receiver missed, same ID.
 	receiver.set(http.StatusAccepted)
@@ -152,5 +173,203 @@ func TestNotifyReceiverRegistrationDeliveryAndFinding(t *testing.T) {
 	// The retired claim protocol answers nothing an old observer can act on.
 	if err := c.Call(ctx, http.MethodPost, "/api/jobs/"+j.ID+"/completion", map[string]string{"operation": "claim", "delivery_id": "x"}, nil); err == nil {
 		t.Fatal("claim route still served")
+	}
+}
+
+func notifyFixture(t *testing.T) (*Queue, *fakeReceiver, string) {
+	t.Helper()
+	q, _ := fixture(t)
+	q.notifyDestinations.loopback = true
+	receiver := &fakeReceiver{status: http.StatusOK}
+	server := httptest.NewServer(receiver)
+	t.Cleanup(server.Close)
+	if _, err := q.RegisterNotifyReceiver(t.Context(), "test", "orch", NotifyReceiverRequest{URL: server.URL}); err != nil {
+		t.Fatal(err)
+	}
+	return q, receiver, server.URL
+}
+
+func notifiedJob(t *testing.T, q *Queue, s Spec) *Job {
+	t.Helper()
+	j, err := q.submitContext(WithCompletionTarget(t.Context(), "orch"), s, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return j
+}
+
+// Outcomes are fenced on the receiver registration, and a superseded job's
+// completion is never sent.
+func TestNotifyRotationFenceAndSupersede(t *testing.T) {
+	q, receiver, url := notifyFixture(t)
+	ctx := t.Context()
+	j := notifiedJob(t, q, spec("experiment"))
+	cancelAck(t, q, j.ID)
+	q.mu.Lock()
+	q.buildCompletionIndex()
+	q.mu.Unlock()
+	event, before, err := q.claimCompletionWebhook(ctx, j.ID)
+	if err != nil || event.ID == "" || before.Version != 1 {
+		t.Fatal("claim", event, before.Version, err)
+	}
+	if _, err := q.RegisterNotifyReceiver(ctx, "test", "orch", NotifyReceiverRequest{URL: url}); err != nil {
+		t.Fatal(err)
+	}
+	if err := q.recordCompletionWebhook(ctx, event, before.Version, notifyErrorUnreachable); err != nil {
+		t.Fatal(err)
+	}
+	if n := notifyStatus(q.retainedJob(j.ID)); n.State != "pending" || n.Failures != 0 {
+		t.Fatal("a replaced registration's failure was charged", n)
+	}
+	if err := q.recordCompletionWebhook(ctx, event, before.Version+1, ""); err != nil {
+		t.Fatal(err)
+	}
+	if n := notifyStatus(q.retainedJob(j.ID)); n.State != "delivered" {
+		t.Fatal("current registration's outcome dropped", n)
+	}
+
+	old := notifiedJob(t, q, spec("experiment"))
+	replacement := spec("experiment")
+	replacement.SubmissionKey, replacement.Supersedes = "retry", old.ID
+	notifiedJob(t, q, replacement)
+	cancelAck(t, q, old.ID)
+	q.mu.Lock()
+	q.buildCompletionIndex()
+	q.mu.Unlock()
+	sent := len(receiver.events)
+	if err := q.deliverCompletionWebhook(ctx, q.notifyDestinations.client(), old.ID); err != nil {
+		t.Fatal(err)
+	}
+	if len(receiver.events) != sent || notifyStatus(q.retainedJob(old.ID)).State != "superseded" {
+		t.Fatal("superseded completion was delivered", notifyStatus(q.retainedJob(old.ID)))
+	}
+}
+
+// Receivers are checked at connect time against the resolved address:
+// public only, unless the operator allows a host or range.
+func TestNotifyDestinationPolicy(t *testing.T) {
+	var none NotifyDestinations
+	for addr, want := range map[string]bool{
+		"8.8.8.8": true, "2606:4700::1111": true,
+		"127.0.0.1": false, "10.1.2.3": false, "172.16.0.1": false, "192.168.1.5": false,
+		"169.254.169.254": false, "100.64.0.1": false, "0.0.0.0": false, "::1": false,
+		"fe80::1": false, "fd00::1": false, "::ffff:10.0.0.1": false, "::ffff:127.0.0.1": false,
+		"64:ff9b::a00:1": false, "2002:a00:1::": false,
+	} {
+		if got := none.allows("receiver.example", netip.MustParseAddr(addr)); got != want {
+			t.Errorf("default policy allows %s = %v, want %v", addr, got, want)
+		}
+	}
+	allow, err := ParseNotifyDestinations(" 192.168.1.0/24, nas.internal ,10.0.0.7")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !allow.allows("x", netip.MustParseAddr("192.168.1.5")) || !allow.allows("x", netip.MustParseAddr("10.0.0.7")) ||
+		allow.allows("x", netip.MustParseAddr("10.0.0.8")) || !allow.allows("NAS.internal", netip.MustParseAddr("10.9.9.9")) {
+		t.Fatal("operator allow-list", allow)
+	}
+	if _, err := ParseNotifyDestinations("10.0.0.0/33"); err == nil {
+		t.Fatal("invalid range accepted")
+	}
+
+	q, _ := fixture(t)
+	receiver := &fakeReceiver{status: http.StatusOK}
+	server := httptest.NewServer(receiver)
+	defer server.Close()
+	port := server.URL[strings.LastIndex(server.URL, ":"):]
+	ctx := t.Context()
+	// A name that resolves to loopback is refused when connecting, and the
+	// metadata address never sees a request.
+	for _, target := range []string{"https://localhost" + port + "/hook", "https://169.254.169.254/latest", "http://127.0.0.1" + port} {
+		_, err := q.RegisterNotifyReceiver(ctx, "test", "orch", NotifyReceiverRequest{URL: target})
+		if code := httpCode(err); code != "notify_canary_failed" && code != "notify_receiver_invalid" {
+			t.Fatal("private destination accepted", target, err)
+		}
+	}
+	if len(receiver.events) != 0 {
+		t.Fatal("a denied destination was contacted")
+	}
+	if _, err := q.RegisterNotifyReceiver(ctx, "test", "orch", NotifyReceiverRequest{URL: "https://localhost" + port}); !strings.Contains(fmt.Sprint(err), "--notify-allow") {
+		t.Fatal("denial does not name the operator setting", err)
+	}
+	// The operator allows the range: plain HTTP to it works.
+	q.notifyDestinations, _ = ParseNotifyDestinations("127.0.0.0/8")
+	if _, err := q.RegisterNotifyReceiver(ctx, "test", "orch", NotifyReceiverRequest{URL: server.URL}); err != nil || len(receiver.events) != 1 {
+		t.Fatal("operator-allowed receiver refused", err)
+	}
+	// Deliveries are checked too: without the allowance the attempt fails
+	// with a finding that names the setting.
+	q.notifyDestinations = NotifyDestinations{}
+	j := notifiedJob(t, q, spec("experiment"))
+	cancelAck(t, q, j.ID)
+	q.mu.Lock()
+	q.buildCompletionIndex()
+	q.mu.Unlock()
+	if err := q.deliverCompletionWebhook(ctx, q.notifyDestinations.client(), j.ID); err != nil {
+		t.Fatal(err)
+	}
+	if f := notifyFinding(q.retainedJob(j.ID)); len(receiver.events) != 1 || f == nil || !strings.Contains(f.What, "--notify-allow") {
+		t.Fatal("private delivery not refused", f)
+	}
+}
+
+// Receiver URLs live in the queue database, so it and its sidecars are owner
+// only even when they already existed with broader modes.
+func TestQueueDatabaseFilesArePrivate(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "state")
+	if err := os.Mkdir(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "queue.db")
+	clock := &fakeClock{now: time.Date(2026, 10, 8, 12, 0, 0, 0, time.UTC)}
+	q, err := Open(path, t.TempDir(), clock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q.Close()
+	// As an older release under umask 022 left them.
+	if err := os.Chmod(path, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path+"-wal", nil, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if q, err = Open(path, t.TempDir(), clock); err != nil {
+		t.Fatal(err)
+	}
+	defer q.Close()
+	for _, file := range []string{path, path + "-wal", path + "-shm"} {
+		info, err := os.Stat(file)
+		if err != nil || info.Mode().Perm() != 0600 {
+			t.Fatalf("%s is not owner-only: %v %v", filepath.Base(file), info.Mode(), err)
+		}
+	}
+}
+
+// The retired operator file stays an operator finding until it is removed,
+// and the queue never opens it.
+func TestRetiredWebhookFileFinding(t *testing.T) {
+	q, _ := fixture(t)
+	path := filepath.Join(t.TempDir(), "webhooks.json")
+	if err := os.WriteFile(path, nil, 0); err != nil { // unreadable: an open would fail
+		t.Fatal(err)
+	}
+	q.retiredWebhooks = path
+	q.checkRetiredCompletionWebhooks()
+	api := httptest.NewServer(API{Queue: q, Token: "test"}.Handler())
+	defer api.Close()
+	var status CompactStatus
+	if err := (Client{URL: api.URL, Token: "test"}).Call(t.Context(), http.MethodGet, "/api/status", nil, &status); err != nil || status.NotifyOperator != retiredWebhooksFinding {
+		t.Fatal("operator finding missing", status.NotifyOperator, err)
+	}
+	if !strings.Contains(strings.Join(status.Lines(false), "\n"), "operator: the retired --completion-webhooks") {
+		t.Fatal("status text omits the operator finding")
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	q.checkRetiredCompletionWebhooks()
+	if q.retiredWebhooksStatus() != "" {
+		t.Fatal("finding outlived the file")
 	}
 }

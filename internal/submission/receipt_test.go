@@ -36,7 +36,7 @@ func TestRetrySupersedingSubmission(t *testing.T) {
 		t.Fatal(err)
 	}
 	state := t.TempDir()
-	q, err := myce.Open(filepath.Join(state, "queue.db"), filepath.Join(state, "checkpoints"), myce.RealClock{})
+	q, err := myce.Open(filepath.Join(state, "queue.db"), filepath.Join(state, "checkpoints"), myce.RealClock{}, myce.WithLoopbackReceivers())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -54,10 +54,19 @@ func TestRetrySupersedingSubmission(t *testing.T) {
 	}
 	server := httptest.NewServer(myce.API{Queue: q, Token: "fixture"}.Handler())
 	defer server.Close()
+	// Accepts the registration canary. Delivery suppression of superseded
+	// jobs is covered where the delivery path runs (internal/myce).
+	receiver := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	defer receiver.Close()
+	client := myce.Client{URL: server.URL, Token: "fixture"}
+	if _, err := client.RegisterNotifyReceiver(t.Context(), p.Project, "orch", receiver.URL); err != nil {
+		t.Fatal(err)
+	}
+	notifyCtx := myce.WithCompletionTarget(t.Context(), "orch")
 	options := Options{Root: root, Entry: p, Recipe: recipe, Key: "original", Address: server.URL, Token: "fixture"}
 	run := func() *Receipt {
 		t.Helper()
-		r, err := Run(t.Context(), options, io.Discard)
+		r, err := Run(notifyCtx, options, io.Discard)
 		if err != nil || r.JobID == "" {
 			t.Fatalf("run failed: %v", err)
 		}
@@ -84,7 +93,7 @@ func TestRetrySupersedingSubmission(t *testing.T) {
 		t.Fatal(err)
 	}
 	options.Overrides.Supersedes = nil
-	_, err = Run(t.Context(), options, io.Discard)
+	_, err = Run(notifyCtx, options, io.Discard)
 	if refusalCode(err) != 65 || !strings.Contains(err.Error(), `--supersedes "`+original.JobID+`"`) {
 		t.Fatalf("conflict must identify the saved supersedes value: %v", err)
 	}
@@ -98,10 +107,9 @@ func TestRetrySupersedingSubmission(t *testing.T) {
 	if retry.JobID == replacement.JobID || retry.Spec.Supersedes != replacement.JobID || retry.Status != "queued" || run().JobID != retry.JobID {
 		t.Fatalf("new key must create one linked retry: %+v", retry)
 	}
-	client := myce.Client{URL: server.URL, Token: "fixture"}
 	failed, err := client.GetJob(t.Context(), replacement.JobID)
-	if err != nil || failed.Completion == nil || failed.Completion.SupersededBy != retry.JobID {
-		t.Fatalf("retry must supersede the failed completion: %+v %v", failed, err)
+	if err != nil || failed.Notify == nil || failed.Notify.State != "superseded" || failed.Completion != nil {
+		t.Fatalf("retry must supersede the failed completion: %+v %v", failed.Notify, err)
 	}
 }
 

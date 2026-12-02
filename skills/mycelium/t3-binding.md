@@ -14,7 +14,9 @@ myce notify set ORCHESTRATOR_TARGET --project PROJECT < receiver-url-file
 ```
 
 The queue POSTs a canary (`"status": "canary"`) and registers the receiver
-only when it answers 2xx, so expect one canary wake. The reply names the
+only when it answers 2xx, so expect one canary wake. The receiver must be a
+public HTTPS address, as T3's webhooks are; a private one needs the queue
+operator's `--notify-allow`. The reply names the
 receiver and never echoes the URL. Run the same command to rotate the URL;
 the queue then redelivers any notification that receiver missed.
 

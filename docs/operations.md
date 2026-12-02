@@ -393,6 +393,8 @@ availability. Keep the database on a local filesystem, not a network share.
 
 Use the installer, service manager, a verified stopped-state backup and SQLite
 integrity checking. There is no `myce backup` or `myce restore` command.
+The database holds project receiver URLs and credential digests: keep backups,
+copies and shared-queue replicas owner-only, like other credentials.
 Rehearse on an isolated queue fixture before an authorized cutover. Measure disk
 headroom, transfer and verification time, and restore/rejoin time for the actual
 roots; derive downtime and recovery expectations from that rehearsal.
