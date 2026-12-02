@@ -28,6 +28,16 @@ def report(load, checkins=(5, 7, 10), jobs=None, offer_round=None):
 
 
 class ReplayGate(unittest.TestCase):
+    def test_catalog_probe_follows_queue_source(self):
+        with tempfile.TemporaryDirectory() as d:
+            package = Path(d)
+            self.assertEqual(gate.catalog_probe(package), gate.NO_CATALOG)
+            models = package / "models.go"
+            models.write_text("package myce\n")
+            self.assertEqual(gate.catalog_probe(package), gate.NO_CATALOG)
+            models.write_text("package myce\nfunc (q *Queue) ConfigureModels(c ModelConfig) error { return nil }\n")
+            self.assertEqual(gate.catalog_probe(package), gate.LEGACY_CATALOG)
+
     def verdict(self, old, new, *, queue_core=False):
         output = io.StringIO()
         passed = gate.compare(old, new, output, queue_core=queue_core)
@@ -126,16 +136,17 @@ class ReplayGate(unittest.TestCase):
             db = root / "snapshot.db"
             db.write_bytes(b"original")
             workers = root / "workers.json"
-            workers.write_bytes(b'{"machines":[]}')
+            evidence = b'{"machines":[{"model_config_hash":"captured"}]}'
+            workers.write_bytes(evidence)
             a, b = root / "deployed", root / "candidate"
             gate.prepare_run(db, None, a, workers=workers)
             gate.prepare_run(db, None, b, workers=workers)
             (a / "queue.db").write_bytes(b"modified")
             (a / "workers.json").write_bytes(b"modified")
             self.assertEqual((b / "queue.db").read_bytes(), b"original")
-            self.assertEqual((b / "workers.json").read_bytes(), b'{"machines":[]}')
+            self.assertEqual((b / "workers.json").read_bytes(), evidence)
             self.assertEqual(db.read_bytes(), b"original")
-            self.assertEqual(workers.read_bytes(), b'{"machines":[]}')
+            self.assertEqual(workers.read_bytes(), evidence)
 
 
 if __name__ == "__main__":

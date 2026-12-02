@@ -1,0 +1,5 @@
+package myce
+
+func configureReplayCatalog(*Queue, []Checkin, string, *releaseReplayReport) error {
+	return nil
+}
