@@ -227,38 +227,26 @@ func TestPinLowersToTheReasonedForm(t *testing.T) {
 	}
 }
 
-// The submitter drops host lists that only steer, and keeps every list that
-// binds on main, so a hard requirement is never lost.
-func TestSubmitterDropsOnlyHostPreferences(t *testing.T) {
-	for _, c := range []struct {
-		name  string
-		shape func(*Spec)
-		kept  bool
-		note  string
-	}{
-		{"preference", func(s *Spec) { s.AllowedMachines, s.ExcludedMachines = []string{"b"}, []string{"a"} }, false, "dropped allowed_machines"},
-		{"reasoned", func(s *Spec) {
-			s.AllowedMachines = []string{"b", "c"}
-			s.RequirementReasons = map[string]string{"host": steeringReason}
-		}, true, "accepted for one release"},
-		{"worker-local", func(s *Spec) { s.AllowedMachines, s.Run.Workdir = []string{"b"}, "/srv/data" }, true, "worker-local path"},
-		{"pin", pinOf(Pin{Host: "b"}), true, ""},
-	} {
-		s := spec("experiment")
-		c.shape(&s)
-		var pin *Pin
-		if s.Advanced != nil {
-			pin = s.Advanced.Pin
+// Resolve answers for a pinned spec as submission would: the pin's reason
+// survives reasons the caller sends separately, so only the pin is eligible.
+func TestResolveKeepsPinReason(t *testing.T) {
+	q, _ := fixture(t)
+	for _, id := range []string{"a", "b"} {
+		check(t, q, machine(id, "fake", "host-"+id), nil)
+	}
+	s := spec("experiment")
+	pinOf(Pin{Host: "b"})(&s)
+	r, err := q.Resolve(ResolveRequest{Spec: s, RequirementReasons: map[string]string{"min_cpu_cores": "architecture: fixture"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var eligible []string
+	for _, target := range r.Targets {
+		if target.Eligible {
+			eligible = append(eligible, target.Machine)
 		}
-		if _, err := s.FoldAdvanced(); err != nil {
-			t.Fatal(c.name, err)
-		}
-		notes := s.DropPlacementPreferences(pin)
-		if kept := len(s.AllowedMachines) > 0; kept != c.kept {
-			t.Errorf("%s: kept host list = %v", c.name, kept)
-		}
-		if c.note == "" && len(notes) > 0 || c.note != "" && (len(notes) != 1 || !strings.Contains(notes[0], c.note)) {
-			t.Errorf("%s: notes %q", c.name, notes)
-		}
+	}
+	if strings.Join(eligible, ",") != "b" {
+		t.Fatalf("resolve eligible %v, want only the pinned machine", eligible)
 	}
 }

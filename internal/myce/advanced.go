@@ -47,9 +47,9 @@ type Advanced struct {
 	MemoryLimitGB *float64   `json:"memory_limit_gb,omitempty" yaml:"memory_limit_gb,omitempty"`
 
 	// Placement exceptions. Mycelium places work; pins are situational (MY-31).
-	// Pin is the one way to require a machine. The host lists and
-	// requirement_reasons keys host, device and target are accepted for one
-	// release (single-path item 9).
+	// Pin is the one way to require a machine. The host lists and the
+	// requirement_reasons keys host, device and target are deprecated and still
+	// sent unchanged (single-path item 9, stage 1).
 	Pin                *Pin              `json:"pin,omitempty" yaml:"pin,omitempty"`
 	AllowedMachines    []string          `json:"allowed_machines,omitempty" yaml:"allowed_machines,omitempty"`
 	ExcludedMachines   []string          `json:"excluded_machines,omitempty" yaml:"excluded_machines,omitempty"`

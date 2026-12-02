@@ -254,7 +254,48 @@ def _normalize(spec: Mapping[str, Any]) -> dict[str, Any]:
         needs["platform"] = {"any": True}
     if isinstance(result.get("environment"), str):
         result["environment"] = {"name": result["environment"]}
+    _lower_pin(result)
     return result
+
+
+def _lower_pin(spec: dict[str, Any]) -> None:
+    """Send advanced.pin in the form every queue release reads, as the CLI does.
+
+    The pin becomes the host list, device selector or target it names plus its
+    reason, which is exactly the hard pin a previous-release queue enforces.
+    A pin the queue would refuse is sent unchanged so the queue says why.
+    """
+    advanced = spec.get("advanced")
+    pin = advanced.get("pin") if isinstance(advanced, dict) else None
+    if not isinstance(pin, Mapping):
+        return
+    named = [key for key in ("host", "device", "target") if pin.get(key)]
+    reason = str(pin.get("reason", ""))
+    category, colon, detail = reason.strip().partition(":")
+    if len(named) != 1 or not colon or not detail.strip() or category not in ("architecture", "data_residency"):
+        return
+    key, value = named[0], str(pin[named[0]])
+    gpu = (spec.get("needs") or {}).get("gpu") or {}
+    target = value.split("/")
+    # requirement_reasons may sit at top level, under advanced, or both.
+    holders = [place for place in (advanced, spec) if place.get("requirement_reasons")] or [advanced]
+    if (key == "host" and any(place.get(field) for place in (advanced, spec) for field in ("allowed_machines", "excluded_machines"))
+            or key == "device" and gpu.get("devices")
+            or key == "target" and (spec.get("targets") or len(target) > 3 or not target[0])
+            or any(place.get("requirement_reasons", {}).get(key, reason) != reason for place in holders)):
+        return
+    del advanced["pin"]
+    for place in holders:
+        place["requirement_reasons"] = {**(place.get("requirement_reasons") or {}), key: reason}
+    if key == "host":
+        advanced["allowed_machines"] = [value]
+    elif key == "device":
+        spec.setdefault("needs", {})["gpu"] = {**gpu, "devices": [value]}
+    else:
+        os_name, arch, platform = (target + ["", ""])[:3]
+        spec["targets"] = [{"os": os_name, "arch": arch, "platform": platform}]
+    if not advanced:
+        del spec["advanced"]
 
 
 class Client:

@@ -75,14 +75,15 @@ func (s *Spec) lowerPin(p Pin) error {
 	return nil
 }
 
-// DropPlacementPreferences is the submitter's half of the one-release window
-// for host lists. The queue already places a job without a hard reason on any
-// fitting machine (#2474), so an unreasoned host list only steers; the
-// submitter drops it. Lists that bind today (a reason, a worker-local path, an
-// exact-machine check) are sent unchanged. pin is the authored pin FoldAdvanced
-// already lowered, so its own fields draw no note. Notes name the field, never
-// machine names or reason text, because they can be copied into public reports.
-func (s *Spec) DropPlacementPreferences(pin *Pin) []string {
+// PlacementNotes names the deprecated placement fields an authored spec
+// still uses, with their advanced.pin replacement. It never changes the spec:
+// for this release the submitter sends host lists exactly as main does, so a
+// job's arguments, worker-local paths and default submission key are
+// unchanged. Dropping unreasoned lists waits until consumers have moved
+// (single-path item 9, stage 2). pin is the authored pin FoldAdvanced already
+// lowered, so its own fields draw no note. Notes name fields, never machine
+// names or reason text, because they can be copied into public reports.
+func (s *Spec) PlacementNotes(pin *Pin) []string {
 	if pin == nil {
 		pin = &Pin{}
 	}
@@ -91,21 +92,32 @@ func (s *Spec) DropPlacementPreferences(pin *Pin) []string {
 	}
 	var notes []string
 	if len(s.AllowedMachines)+len(s.ExcludedMachines) > 0 && pin.Host == "" {
-		switch {
-		case !s.hardHostPin():
-			s.AllowedMachines, s.ExcludedMachines = nil, nil
-			notes = append(notes, "dropped allowed_machines and excluded_machines: without a reason a host list is only a preference, and Mycelium chooses the machine. To require one machine, set "+pinExample+".")
-		case workerLocalPlacementPath(*s) != "":
-			notes = append(notes, "a worker-local path holds this job to its listed machines. "+StagingFix+" Then remove allowed_machines.")
-		default:
-			notes = append(notes, "allowed_machines, excluded_machines and requirement_reasons.host are accepted for one release; write a hard host pin as "+pinExample+".")
-		}
+		notes = append(notes, "allowed_machines and excluded_machines are deprecated. Without a reason they only steer placement, and Mycelium may choose another machine; to require one machine, set "+pinExample+".")
 	}
 	for _, key := range []string{"device", "target"} {
 		pinned := key == "device" && pin.Device != "" || key == "target" && pin.Target != ""
 		if !pinned && hardPlacementReason(s.RequirementReasons[key]) {
-			notes = append(notes, "requirement_reasons."+key+" is accepted for one release; write it as advanced.pin: {"+key+": ..., reason: ...}.")
+			notes = append(notes, "requirement_reasons."+key+" is deprecated; write it as advanced.pin: {"+key+": ..., reason: ...}.")
 		}
 	}
 	return notes
+}
+
+// foldRequestPin lowers an authored pin in a read-only resolve or portability
+// request, as submission does, and keeps its reason beside any requirement
+// reasons the caller supplied separately.
+func foldRequestPin(s *Spec, reasons map[string]string) (map[string]string, error) {
+	if _, err := s.FoldAdvanced(); err != nil {
+		return nil, specRejection(err)
+	}
+	if reasons == nil {
+		return s.RequirementReasons, nil
+	}
+	merged := maps.Clone(reasons)
+	for key, reason := range s.RequirementReasons {
+		if _, ok := merged[key]; !ok {
+			merged[key] = reason
+		}
+	}
+	return merged, nil
 }

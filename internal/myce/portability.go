@@ -104,8 +104,13 @@ type PortabilityHost struct {
 // lock parsing, qualification and planner checks all happen after q.mu releases.
 func (q *Queue) Portability(req PortabilityRequest, contexts ...context.Context) (PortabilityReport, error) {
 	ctx := requestContext(contexts)
-	if req.RequirementReasons == nil && req.Spec != nil {
-		req.RequirementReasons = req.Spec.RequirementReasons
+	if req.Spec != nil {
+		s := *req.Spec
+		reasons, err := foldRequestPin(&s, req.RequirementReasons)
+		if err != nil {
+			return PortabilityReport{}, err
+		}
+		req.Spec, req.RequirementReasons = &s, reasons
 	}
 	if req.Extension != "" && (req.Recipe != nil || req.Spec != nil) || req.Recipe != nil && req.Spec != nil {
 		return PortabilityReport{}, errors.New("choose extension, recipe or spec")

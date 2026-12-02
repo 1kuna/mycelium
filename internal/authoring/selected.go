@@ -25,9 +25,9 @@ type SelectedEntry struct {
 
 var advancedNoted sync.Map
 
-// FoldAdvanced applies the MY-54 advanced section to an authored spec, drops
-// host lists that only steer placement, and notes deprecated fields on stderr,
-// once per source. Both deprecations are accepted for one release.
+// FoldAdvanced applies the MY-54 advanced section to an authored spec and
+// notes deprecated fields on stderr, once per source. Deprecated fields are
+// still sent unchanged.
 func FoldAdvanced(source string, s *myce.Spec) error {
 	var pin *myce.Pin
 	if s.Advanced != nil {
@@ -37,7 +37,7 @@ func FoldAdvanced(source string, s *myce.Spec) error {
 	if err != nil {
 		return err
 	}
-	notes := s.DropPlacementPreferences(pin)
+	notes := s.PlacementNotes(pin)
 	if len(deprecated) == 0 && len(notes) == 0 {
 		return nil
 	}
