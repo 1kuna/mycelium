@@ -231,10 +231,10 @@ backup behind [#2479](https://github.com/1kuna/mycelium/pull/2479): 2,136 comple
 | Request, evidence and observation budgets | 2,800 | Bound the cost of stored derived state | Go when that state is computed |
 | Host hygiene collection | 2,200 | Serves the disk floor ([MY-58](DECISIONS.md#my-58)) | One sweep that holds the floor |
 | Model snapshots | 900 | 4 of 13,256 jobs in a first read | Census, then the maintainer |
-| Output delivery to NAS paths | 1,300 | 6 of 13,256 | Census, then the maintainer |
-| Reservations, production leases | 1,000 | Unmeasured; [MY-50](DECISIONS.md#my-50) says nothing is hard-reserved | Census, then the maintainer |
-| Catalog models and the model endpoint | Part of 6,400 shared with services | Unmeasured; always-on services are used ([MY-45](DECISIONS.md#my-45)) | Census, then the maintainer |
-| Scoped credentials | 800 | Unmeasured | Census, then the maintainer |
+| Output delivery to NAS paths | 1,300 | 6 of 13,256 | Removed, #2645 (MY-69) |
+| Reservations, production leases | 1,000 | Leases 0 in census | Leases removed, #2645; reservations are single-path item 13 (MY-69) |
+| Catalog models and the model endpoint | Part of 6,400 shared with services | 0 `/v1` requests in census | Removed, #2645 (MY-69) |
+| Scoped credentials | 800 | 0 issued | Removed, #2645 (MY-69) |
 
 The first six are duplicates or internals and go under MY-64. The last five
 remove something the [spec](design-proposal.md) promises, so they are the maintainer's

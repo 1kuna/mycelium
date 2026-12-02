@@ -293,8 +293,8 @@ same attempt keeps its number, session and start time across both switches.
   Leave that folder in place: a delivery that no member can match to its root
   fails with `NAS destination configuration missing or changed`.
 - [Preserve one complete generation](operations.md#preserve-one-complete-generation). The
-  commands do not move the joining identity, configuration, model catalog or
-  the per-host idle history beside the database.
+  commands do not move the joining identity, configuration or the per-host
+  idle history beside the database.
 - [Install the members](#install-the-members) before the cutover. They wait,
   so they can be installed while the single queue still serves.
 
@@ -374,8 +374,7 @@ returns 503.
 2. Run `myce queue cutover --verify-only --db COPY_DIR/queue.db --checkpoints
    CHECKPOINT_ROOT --file-store FILE_STORE`. It hashes every retained input,
    result, file-store checkpoint, pending delivery and frozen bundle that the
-   database references. It skips the configured model catalog, whose bytes are
-   not in the store.
+   database references.
 
 Expected output:
 
@@ -465,11 +464,10 @@ Do this before taking the original host down for maintenance.
    `event=shared_queue_maintenance_failed reason=...`. To return
    to the single queue, use [Roll back](#roll-back).
 
-Before issuing project-scoped credentials on a shared queue, update every
-member to a release that recognizes the credential replication format. The
-first issuance activates that format permanently for the shared authority,
-including when every credential has been revoked. Older members cannot
-rebuild from a snapshot in the new format or take the coordinator turn.
+Scoped credentials were removed (MY-69). If a previous-release member already
+issued one, the credential format fence stays until that release is gone:
+older members cannot rebuild from a snapshot in that format or take the
+coordinator turn.
 If reverting to an older release after issuance, use the current binary to
 restore the single-queue database via the rollback below. Older binaries
 can open that database and leave the credential rows intact. Scoped clients
