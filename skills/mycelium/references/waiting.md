@@ -64,8 +64,8 @@ and projects share by recent use and their policy weight. A job from a
 higher-weight project that has waited at least one production start window
 (150 s, longer when the move costs more) can move a lower-weight project's
 resumable work in the same tier; it saves, spends no retry and runs again
-elsewhere, and isn't moved this way again until it has run as long as the
-attempt it lost (at least 30 minutes). Lower-weight work that can't save is
+elsewhere, and isn't moved this way again for as long as the attempt it lost
+had run (at least 30 minutes, at most 2 hours). Lower-weight work that can't save is
 never stopped. Order your own work with `after:` and the
 right class, not pauses or held-back submissions.
 

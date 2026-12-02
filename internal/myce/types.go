@@ -577,8 +577,8 @@ type Job struct {
 	AllocatedDevices []string        `json:"allocated_devices,omitempty"`
 	PreemptionCount  int             `json:"preemption_count,omitempty"`
 	// ReclaimProtectedSeconds is the starvation guard a rank-reclaim move
-	// leaves (MY-70): rank reclaim won't move the job again until an attempt
-	// has run this long on the queue's clock.
+	// leaves (MY-70): rank reclaim won't move the job again until this long
+	// has passed on the queue's clock since it was last offered.
 	ReclaimProtectedSeconds float64 `json:"reclaim_protected_seconds,omitempty"`
 
 	ProductionBackoff map[string]ProductionBackoff `json:"production_backoff,omitempty"`

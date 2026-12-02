@@ -25,13 +25,13 @@ import "time"
 // one.
 //
 // Starvation guard: a job rank reclaim moved is not moved by rank reclaim
-// again until one of its later attempts has run as long as the attempt it
-// lost, and at least rankReclaimMinRun. Both lengths are on the queue's clock
-// (start acknowledgement to the move), the guard is stored on the job when it
-// is moved, and an unstarted offer counts as not yet run, so revoked offers,
-// uncharged refusals, restarts and worker clock skew can't shorten it. With a
-// sustained higher-weight backlog a job that can run on only one host is
-// still interrupted at most twice an hour, and never more often than it runs.
+// again until its guard has passed since it was last offered: the queue-clock
+// length of the attempt it lost (start acknowledgement to the move), at least
+// rankReclaimMinRun and at most rankReclaimMaxGuard. The guard is stored on the
+// job when it is moved and counts on the queue's clock from each offer or
+// re-offer, so revoked offers, uncharged refusals, restarts and worker clock
+// skew can't shorten it, and an offer that never starts can't hold it forever.
+// Rank moves don't count toward production preemption's repeat-stop window.
 //
 // XPU attempts are never victims: their planned stops wait for the payload
 // with no kill deadline (an XPU kernel has no provable safe point), so a
@@ -79,27 +79,30 @@ func (q *Queue) rankReclaimVictim(v, d *Job, host string) bool {
 // share of its time even under a sustained higher-weight backlog.
 const rankReclaimMinRun = 30 * time.Minute
 
+// rankReclaimMaxGuard caps the guard. Protecting a lower-ranked job for as
+// long as a very long lost attempt would make a higher-ranked waiter wait that
+// long too, against MY-70; two hours bounds that wait while still limiting a
+// moved job to a few rank interruptions a day (orchestrator's call, #2660).
+const rankReclaimMaxGuard = 2 * time.Hour
+
 // rankReclaimProtected applies the starvation guard to v's current attempt.
 func (q *Queue) rankReclaimProtected(v *Job) bool {
-	if v.ReclaimProtectedSeconds <= 0 {
+	if v.ReclaimProtectedSeconds <= 0 || v.AssignedAt == nil {
 		return false
 	}
-	if v.StartedAt == nil {
-		return true // An unstarted offer hasn't run any of its guard yet.
-	}
-	run := time.Duration(min(v.ReclaimProtectedSeconds, maxSaveTransfer.Seconds()) * float64(time.Second))
-	return q.clock.Now().Before(v.StartedAt.Add(run))
+	guard := time.Duration(min(v.ReclaimProtectedSeconds, rankReclaimMaxGuard.Seconds()) * float64(time.Second))
+	return q.clock.Now().Before(v.AssignedAt.Add(guard))
 }
 
-// rankReclaimGuard is the run a moved job owes before rank reclaim may move
-// it again: the queue-clock length of the attempt it loses, at least
-// rankReclaimMinRun.
+// rankReclaimGuard is the protection a moved job earns: the queue-clock
+// length of the attempt it loses, between rankReclaimMinRun and
+// rankReclaimMaxGuard.
 func (q *Queue) rankReclaimGuard(v *Job) time.Duration {
 	ran := time.Duration(0)
 	if v.StartedAt != nil {
 		ran = max(0, q.clock.Now().Sub(*v.StartedAt))
 	}
-	return max(rankReclaimMinRun, ran)
+	return min(rankReclaimMaxGuard, max(rankReclaimMinRun, ran))
 }
 
 // rankReclaimInFlight reports a stopping attempt on host that a same-tier
@@ -172,7 +175,7 @@ func (q *Queue) stopForRankReclaim(v, d *Job) {
 	}
 	guard := q.rankReclaimGuard(v)
 	if q.moveAttempt(v, moveOrder{cause: priorityPreemptionCause, why: "making room for a higher-ranked project's job " + d.ID,
-		stop: q.preemption(d, v.ID), demand: &d.Spec, asker: d.Spec.Priority}) {
+		stop: q.preemption(d, v.ID), demand: &d.Spec, asker: d.Spec.Priority, rank: true}) {
 		v.ReclaimProtectedSeconds = guard.Seconds()
 	}
 }
