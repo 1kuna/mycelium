@@ -1,7 +1,9 @@
 package myce
 
 import (
+	"context"
 	"errors"
+	"sync"
 	"testing"
 	"time"
 )
@@ -195,6 +197,105 @@ func startedProduction(t *testing.T, q *Queue, m Machine, s Spec) *Job {
 		t.Fatal(err)
 	}
 	return run
+}
+
+func TestMovePathLeaveAcceptsIndependentSuccess(t *testing.T) {
+	for _, mode := range []string{"plain", "stored", "leave-during-verification", "release-before-publication"} {
+		t.Run(mode, func(t *testing.T) {
+			q, _ := fixture(t)
+			m := machine("one", "fake")
+			s := spec("production")
+			var refs FileManifest
+			if mode != "plain" {
+				if err := q.ConfigureFileStore(t.TempDir(), 1<<20, true); err != nil {
+					t.Fatal(err)
+				}
+				client := deliveryClient(t, q)
+				_, input := retentionUpload(t, client, "source input")
+				_, output := retentionUpload(t, client, "complete output")
+				s.Files = FileManifest{"source": input}
+				s.Outputs = map[string]string{"answer.txt": "results"}
+				refs = FileManifest{"answer.txt": output}
+			}
+			run := startedProduction(t, q, m, s)
+			if run.storedFileResults() != (refs != nil) {
+				t.Fatal("fixture did not select the expected output transport")
+			}
+			r := result(run, true)
+			r.OutputRefs = refs
+			leave := func(ctx context.Context) {
+				t.Helper()
+				if err := q.Leave(m.ID, true, ctx); err != nil {
+					t.Fatal(err)
+				}
+				if got := job(t, q, run.ID); got.State != "stopping" {
+					t.Fatalf("leave did not request a stop: %s", got.State)
+				}
+			}
+			if mode == "leave-during-verification" {
+				verifying, resume := make(chan struct{}), make(chan struct{})
+				resumeVerification := sync.OnceFunc(func() { close(resume) })
+				q.files.syncDir = func(string) error {
+					close(verifying)
+					<-resume
+					return nil
+				}
+				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+				defer cancel()
+				done := make(chan struct{})
+				var completionErr error
+				go func() {
+					defer close(done)
+					completionErr = q.CompleteContext(ctx, r)
+				}()
+				defer func() {
+					resumeVerification()
+					<-done
+				}()
+				select {
+				case <-verifying:
+				case <-ctx.Done():
+					t.Fatal("completion did not reach output verification")
+				}
+				leave(ctx)
+				resumeVerification()
+				<-done
+				if completionErr != nil {
+					t.Error("verified completion was refused:", completionErr)
+				}
+			} else {
+				leave(t.Context())
+				if mode == "stored" {
+					_, absent := policyInput(t, "output never uploaded")
+					bad := r
+					bad.OutputRefs = FileManifest{"answer.txt": absent}
+					if err := q.Complete(bad); err == nil {
+						t.Fatal("completion accepted an unavailable output during leave")
+					}
+				}
+				if mode == "release-before-publication" {
+					release := r
+					release.ReleaseOnly, release.OutputRefs = true, nil
+					if err := q.Complete(release); err != nil {
+						t.Fatal(err)
+					}
+					if got := job(t, q, run.ID); got.State != "stopping" || !got.ReleaseConfirmed {
+						t.Errorf("early release discarded pending success: state=%s released=%t", got.State, got.ReleaseConfirmed)
+					}
+				}
+				if err := q.Complete(r); err != nil {
+					t.Error("completion was refused:", err)
+				}
+			}
+			got := job(t, q, run.ID)
+			if got.State != "succeeded" || got.Reason != "" || got.InfrastructureRetries != 0 || got.Losses != 0 || got.Attempt != run.Attempt || !got.ReleaseConfirmed {
+				t.Fatalf("leave discarded success: state=%s reason=%q retries=%d losses=%d attempt=%d released=%t", got.State, got.Reason, got.InfrastructureRetries, got.Losses, got.Attempt, got.ReleaseConfirmed)
+			}
+			if refs != nil && got.OutputRefs["answer.txt"] != refs["answer.txt"] {
+				t.Fatal("accepted result is missing its verified output")
+			}
+		})
+	}
 }
 
 // The previous queue recorded a leave only as what it told the worker. Its

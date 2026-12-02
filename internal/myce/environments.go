@@ -875,38 +875,49 @@ func (c *EnvironmentCache) purgeRetiredKey(onlyKey string) (int64, error) {
 		return 0, err
 	}
 	for _, d := range entries {
-		_, key, ok := strings.Cut(d.Name(), "-")
-		key = strings.TrimSuffix(key, ".partial")
-		if onlyKey != "" && key != onlyKey {
+		key := retiredEnvironmentKey(d.Name())
+		if key == "" || onlyKey != "" && key != onlyKey {
 			continue
 		}
-		if !ok || (FileRef{SHA256: key}).Validate() != nil {
-			continue
-		}
-		use, err := c.tryLock(key + ".use")
-		if err != nil {
-			return 0, err
-		}
-		if use == nil {
-			continue
-		}
-		build, err := c.tryLock(key + ".build")
-		if err == nil && build != nil {
-			path := filepath.Join(root, d.Name())
-			// Old interrupted builds may still have a recorded child to reap.
-			if !c.recent(path) {
-				if err = c.cleanupBuild(path); err == nil {
-					err = removeOwnedTreeBelow(c.Root, path)
-				}
-			}
-		}
-		unlockEnvironment(build)
-		unlockEnvironment(use)
-		if err != nil {
+		if _, err := c.purgeRetiredPath(filepath.Join(root, d.Name()), key); err != nil {
 			return 0, err
 		}
 	}
 	return environmentSize(root)
+}
+
+func retiredEnvironmentKey(name string) string {
+	_, key, ok := strings.Cut(name, "-")
+	key = strings.TrimSuffix(key, ".partial")
+	if !ok || (FileRef{SHA256: key}).Validate() != nil {
+		return ""
+	}
+	return key
+}
+
+// purgeRetiredPath runs under admission and rechecks the build and use fences.
+func (c *EnvironmentCache) purgeRetiredPath(path, key string) (bool, error) {
+	use, err := c.tryLock(key + ".use")
+	if err != nil || use == nil {
+		return false, err
+	}
+	defer unlockEnvironment(use)
+	build, err := c.tryLock(key + ".build")
+	if err != nil || build == nil {
+		return false, err
+	}
+	defer unlockEnvironment(build)
+	if _, err := os.Lstat(path); err != nil || c.recent(path) {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	// Old interrupted builds may still have a recorded child to reap.
+	if err := c.cleanupBuild(path); err != nil {
+		return false, err
+	}
+	return true, removeOwnedTreeBelow(c.Root, path)
 }
 
 func (c *EnvironmentCache) purgeReleased() {
