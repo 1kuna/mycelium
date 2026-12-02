@@ -93,26 +93,24 @@ func TestPreviousReleaseCheckinModelReportsDecode(t *testing.T) {
 	}
 }
 
-// A client configured with a retired project token is refused rather than
-// silently falling back to fleet authority.
-func TestClientRefusesConfiguredProjectToken(t *testing.T) {
+// A client configured with a retired project credential file is refused by
+// every resolver rather than silently falling back to fleet authority. A
+// token's shape alone is never refused.
+func TestClientRefusesConfiguredProjectCredential(t *testing.T) {
 	project := "myce_project_" + strings.Repeat("A", 43)
-	for name, setup := range map[string]func(){
-		"file":  func() { t.Setenv("MYCE_PROJECT_TOKEN_FILE", "/fixture/project-token") },
-		"token": func() {},
+	authority := ClientAuthority{}
+	if c, err := authority.Client("http://127.0.0.1:1", project); err != nil || c.Token != project {
+		t.Fatalf("fleet token shaped like a project token refused: %v", err)
+	}
+	t.Setenv("MYCE_PROJECT_TOKEN_FILE", "/fixture/project-token")
+	for name, resolve := range map[string]func() error{
+		"client":     func() error { _, err := authority.Client("http://127.0.0.1:1", "fleet"); return err },
+		"owner":      func() error { _, err := authority.OwnerClient("http://127.0.0.1:1", "fleet"); return err },
+		"foreground": func() error { _, err := ForegroundWorkerClient("http://127.0.0.1:1", "fleet", "", true); return err },
 	} {
-		t.Run(name, func(t *testing.T) {
-			setup()
-			token := "fleet-token"
-			if name == "token" {
-				token = project
-			}
-			authority := ClientAuthority{}
-			_, err := authority.Client("http://127.0.0.1:1", token)
-			var refusal *HTTPError
-			if !errors.As(err, &refusal) || refusal.Code != "scoped_credential_removed" || !strings.Contains(refusal.Message, "MYCE_PROJECT_TOKEN_FILE") {
-				t.Fatalf("configured project token = %v, want scoped_credential_removed", err)
-			}
-		})
+		var refusal *HTTPError
+		if err := resolve(); !errors.As(err, &refusal) || refusal.Code != "scoped_credential_removed" || !strings.Contains(refusal.Message, "MYCE_PROJECT_TOKEN_FILE") {
+			t.Errorf("%s resolver with a configured project file = %v, want scoped_credential_removed", name, err)
+		}
 	}
 }

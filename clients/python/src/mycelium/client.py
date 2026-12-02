@@ -53,13 +53,14 @@ class ScopedCredentialRemovedError(ValueError):
 
     def __init__(self) -> None:
         super().__init__("scoped_credential_removed: scoped project credentials were removed; unset "
-                         "MYCE_PROJECT_TOKEN_FILE (or the project token) and use the fleet credential: "
-                         "MYCE_TOKEN or Client.from_installed()")
+                         "MYCE_PROJECT_TOKEN_FILE and use the fleet credential: MYCE_TOKEN or "
+                         "Client.from_installed()")
 
 
-def _refuse_project_token(token: str | None) -> None:
-    # Refuse rather than silently fall back to fleet authority (MY-69).
-    if os.environ.get("MYCE_PROJECT_TOKEN_FILE") or (token and token.startswith("myce_project_")):
+def _refuse_project_credential() -> None:
+    # Refuse rather than silently fall back to fleet authority (MY-69). A
+    # token's shape is never the reason: a fleet token may look like anything.
+    if os.environ.get("MYCE_PROJECT_TOKEN_FILE"):
         raise ScopedCredentialRemovedError()
 
 
@@ -280,7 +281,7 @@ class Client:
     def __init__(self, url: str | None = None, token: str | None = None,
                  *, timeout: float | None = None, poll_interval: float | None = None,
                  transfer_timeout: float | None = None):
-        _refuse_project_token(token if token is not None else os.environ.get("MYCE_TOKEN"))
+        _refuse_project_credential()
         address = url or os.environ.get("MYCE_QUEUE", "http://127.0.0.1:7331")
         self._origins = ([part.strip().rstrip("/") for part in address.split(",")]
                          if "," in address else [address.rstrip("/")])
@@ -329,7 +330,7 @@ class Client:
         Inside `myce dev -- COMMAND`, the dev session's queue outranks the
         installed authority, and no installed file or fleet token is read.
         """
-        _refuse_project_token(None)
+        _refuse_project_credential()
         if (config is None and os.environ.get("MYCE_DEV_SESSION_ROOT")
                 and os.environ.get("MYCE_QUEUE") and os.environ.get("MYCE_TOKEN")):
             return cls(timeout=timeout, poll_interval=poll_interval, transfer_timeout=transfer_timeout)

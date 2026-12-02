@@ -324,8 +324,9 @@ class ClientTests(unittest.TestCase):
                 self.assertIn("MYCE_PROJECT_TOKEN_FILE", str(caught.exception))
         with patch.dict(os.environ, {}, clear=False):
             os.environ.pop("MYCE_PROJECT_TOKEN_FILE", None)
-            with self.assertRaises(ScopedCredentialRemovedError):
-                Client(token=project)
+            # An operator-chosen fleet token may look like a project token.
+            for token in (project, "myce_project_short"):
+                self.assertEqual(Client(token=token).token, token)
 
     def test_optional_imports_are_lazy(self):
         client = Client(token="test-only")

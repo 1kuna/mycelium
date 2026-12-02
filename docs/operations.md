@@ -292,6 +292,24 @@ Use `--urgency critical` only when an authorized fix requires the interruption
 fallback. A critical upgrade first tries live takeover. Restore only operator
 maintenance you created.
 
+### Upgrading past the NAS output delivery removal
+
+The release that removes NAS output delivery (MY-69) changes how a job that
+still has `output_delivery` publishes its results. Before rolling it out, check
+the status history for unfinished jobs with `output_delivery` set:
+
+- **None:** upgrade in the usual order.
+- **Some:** let them finish under the previous release first, or update the
+  queue host before the workers that may run them.
+
+Mixed versions behave differently in each direction:
+
+- **Previous-release worker, this queue:** the worker's reservation is refused
+  with `output_delivery_removed`. It keeps the frozen result on disk, and a
+  worker on this release publishes it to the queue store after the upgrade.
+- **This worker, previous-release queue:** the previous queue refuses the
+  completion with `worker_complete_invalid`, because no reservation was made.
+
 ### Preserve accepted work evidence across a release
 
 Compare complete `myce status --history --json` snapshots, or follow all
