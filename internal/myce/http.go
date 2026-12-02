@@ -156,8 +156,9 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 	})
 	mux.HandleFunc("GET /api/workers/{id}/events", a.workerEvent)
 	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
-		// Every page view is the default status document. A usage request adds
-		// the seven-day charts; it never replaces the document or its counts.
+		// Every page view is the default status document, with its counts and
+		// notices. A query adds the seven-day charts, or job rows from another
+		// selection such as jobs=recent; it never replaces the document.
 		var view statusPageView
 		options, err := parseStatusOptions(r.URL.Query())
 		if err == nil {
@@ -166,10 +167,17 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 				err = json.Unmarshal([]byte(data), &view.CompactStatus)
 			}
 		}
-		if err == nil && len(r.URL.Query()) != 0 && options.includes("usage") {
+		usage := len(r.URL.Query()) != 0 && options.includes("usage")
+		if err == nil && (usage || options.jobs != "active") {
 			var s Snapshot
-			if s, err = a.Queue.publicStatusSnapshot(&statusOptions{jobs: "active", sections: []string{"usage"}}, r.Context()); err == nil {
-				view.Usage = s.Usage
+			if s, err = a.Queue.publicStatusSnapshot(&options, r.Context()); err == nil {
+				if usage {
+					view.Usage = s.Usage
+				}
+				if options.jobs != "active" {
+					rows := newCompactStatus(s)
+					view.Jobs, view.Paused = rows.Jobs, rows.Paused
+				}
 			}
 		}
 		if err != nil {
