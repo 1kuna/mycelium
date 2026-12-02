@@ -130,9 +130,10 @@ func (r *room) hold(j *Job, a *Attempt, tier int, now time.Time) {
 	if h.start.IsZero() {
 		h.start = a.Started
 	}
-	// Solitary custody: a first accelerator run on unified memory can't be
-	// sized beside anything, so nothing joins it until it is measured.
-	h.alone = strings.HasSuffix(a.Platform, "/unified") && cold(j, a.Platform)
+	// Solitary custody: a first run on unified memory, or one started at its
+	// floor on a measured Mac, can't be sized beside anything, so nothing
+	// joins it until it is measured.
+	h.alone = cold(j, a.Platform) && (strings.HasSuffix(a.Platform, "/unified") || a.Measured && r.m.OS == "darwin")
 	if cold(j, a.Platform) {
 		// A first run holds all the room it took (R6), but its expected size
 		// is only its declared floor: that's what overage is measured from.

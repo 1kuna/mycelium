@@ -346,7 +346,6 @@ func (p *pass) fit(j *Job, r *room) (*route, Reason) {
 	}
 	rt.platform = m.platform(rt.backend, rt.unified)
 	rt.size = expectedSize(j, rt.platform)
-	rt.alone = n.Exclusive == "host" || rt.unified && cold(j, rt.platform)
 	if m.Cores > 0 && rt.cores > m.Cores {
 		return nil, cannot("cores", m.ID, "needs more cores than it has")
 	}
@@ -378,6 +377,9 @@ func (p *pass) fit(j *Job, r *room) (*route, Reason) {
 	} else {
 		rt.measured = m.RAM.Measured && (rt.backend == "cpu" || m.OS == "darwin")
 	}
+	// A first run on unified memory, or at its floor on a measured Mac, holds
+	// the machine alone until it is measured (the queue's pool custody).
+	rt.alone = n.Exclusive == "host" || cold(j, rt.platform) && (rt.unified || rt.measured && m.OS == "darwin")
 	if j.Environment != "" && !slices.Contains(m.Environments, j.Environment) {
 		if !m.Builder {
 			return nil, cannot("environment", m.ID, "can't prepare its environment")

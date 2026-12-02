@@ -285,3 +285,21 @@ func TestFairShareChargesStartsPerFamily(t *testing.T) {
 		t.Fatalf("%+v", got.Starts)
 	}
 }
+
+// On a measured Mac a first run starts at its floor and holds the pool
+// alone until it is measured (darwinFloorRAM).
+func TestMeasuredMacFloorRunHoldsThePoolAlone(t *testing.T) {
+	const mac = "darwin/arm64/cpu/host"
+	m := Machine{ID: "m", OS: "darwin", Arch: "arm64", Cores: 8, RAM: Pool{Free: 20, Capacity: 24, Measured: true, Usage: map[AttemptKey]Usage{}}}
+	known := Job{ID: "known", Project: "p", QueuedAt: t0, History: []Run{{Platform: mac, RAM: 2}}}
+	cold := Job{ID: "cold", Project: "p", QueuedAt: t0.Add(time.Second)}
+	got := place([]Machine{m}, known, cold)
+	if len(got.Starts) != 1 || got.Starts[0].Job != "known" || got.Waiting["cold"].Code != "solitary" {
+		t.Fatalf("cold beside a holder: %+v", got)
+	}
+	holder := cold
+	holder.Attempts = []Attempt{{Number: 1, Machine: "m", Platform: mac, Cores: 1, RAM: minimumRAM, Measured: true, Started: t0, Live: true}}
+	if got := place([]Machine{m}, holder, known); len(got.Starts) != 0 || got.Waiting["known"].Code != "solitary" {
+		t.Fatalf("beside a floor-sized holder: %+v", got)
+	}
+}
