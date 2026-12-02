@@ -32,6 +32,7 @@ type Conversion struct {
 	YAML             []byte
 	Notes            []string
 	Project, Default string
+	original         []byte // ConvertInputs: the bytes the rewrite was planned from.
 }
 
 type ConversionRefused struct{ Problems []error }
@@ -429,7 +430,7 @@ func validateConvertedEntry(entry map[string]any) error {
 	}
 	var converted Entry
 	err = decodeAuthored(data, &converted, "expected one entry", func(n *yaml.Node) error {
-		_, err := myce.LowerAuthoredInputs(n)
+		_, err := myce.LowerAuthoredInputs(documentRoot(n))
 		return err
 	})
 	if err != nil {

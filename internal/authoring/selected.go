@@ -51,7 +51,7 @@ func noteRetiredInputs(source, file string, retired []string) {
 		return
 	}
 	if _, seen := retiredInputsNoted.LoadOrStore(source, true); !seen {
-		fmt.Fprintf(os.Stderr, "myce: %s: input_spelling_retired: %s entries now go in inputs (accepted for one release); rewrite with: myce adapter convert --inputs %s\n", source, strings.Join(retired, " and "), file)
+		fmt.Fprintf(os.Stderr, "myce: %s: input_spelling_retired: %s entries now go in inputs (accepted for one release); review, then rewrite in place with: myce adapter convert --inputs %s --apply\n", source, strings.Join(retired, " and "), file)
 	}
 }
 

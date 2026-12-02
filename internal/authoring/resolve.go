@@ -36,7 +36,7 @@ func ReadJobSpec(path string) (myce.Spec, error) {
 	}
 	var retired []string
 	err = decodeAuthored(data, &s, "expected one YAML job", func(document *yaml.Node) (err error) {
-		retired, err = myce.LowerAuthoredInputs(document)
+		retired, err = myce.LowerAuthoredInputs(documentRoot(document))
 		return err
 	})
 	if err != nil {
@@ -56,8 +56,10 @@ func ReadJobSpec(path string) (myce.Spec, error) {
 }
 
 // decodeAuthored strictly decodes one YAML document after lower rewrites its
-// authored-only forms. Strictness applies to the rewritten document, so an
-// unknown field is still refused wherever it appears.
+// authored-only forms. yaml.v3 decodes the original first, so duplicate keys,
+// excessive aliasing and bad merges are refused exactly as before; lower then
+// sees a copy with aliases and merge keys expanded the way yaml.v3 applies
+// them, and the strict decoder still refuses unknown fields wherever they are.
 func decodeAuthored(data []byte, value any, many string, lower func(*yaml.Node) error) error {
 	d := yaml.NewDecoder(bytes.NewReader(data))
 	var document yaml.Node
@@ -68,16 +70,32 @@ func decodeAuthored(data []byte, value any, many string, lower func(*yaml.Node) 
 	if d.Decode(&extra) != io.EOF {
 		return errors.New(many)
 	}
-	if err := lower(&document); err != nil {
+	var probe any
+	if err := document.Decode(&probe); err != nil {
 		return err
 	}
-	lowered, err := yaml.Marshal(&document)
+	expanded, err := myce.ExpandYAML(&document)
+	if err != nil {
+		return err
+	}
+	if err := lower(expanded); err != nil {
+		return err
+	}
+	lowered, err := yaml.Marshal(expanded)
 	if err != nil {
 		return err
 	}
 	strict := yaml.NewDecoder(bytes.NewReader(lowered))
 	strict.KnownFields(true)
 	return strict.Decode(value)
+}
+
+// documentRoot is the top mapping (or other node) of a parsed document.
+func documentRoot(n *yaml.Node) *yaml.Node {
+	if n.Kind == yaml.DocumentNode && len(n.Content) == 1 {
+		return n.Content[0]
+	}
+	return n
 }
 
 type SubmitterFindings struct {

@@ -46,8 +46,9 @@ attempt folders; no shared mount is required. The store is **not a backup**.
     `model_snapshot_mismatch`.
 
   `shared_inputs` and `model_snapshots` are the old spellings of these
-  entries and work for one release. `myce adapter convert --inputs FILE`
-  rewrites a job spec or adapter without changing its variables or key.
+  entries and work for one release. `myce adapter convert --inputs FILE
+  --apply` rewrites the job spec or adapter in place, so its variables,
+  default key and job id stay the same.
 
 Uploads resume after an interruption and finish only when the queue has
 verified size and SHA-256. If a submission's upload stops, the receipt records

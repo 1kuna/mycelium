@@ -140,24 +140,42 @@ inputs:
   config.json: config.json                     # a file, copied into the work folder
   corpus: {nas: datasets/corpus.tar.gz, sha256: SHA256, size_bytes: 123,
            archive: tar.gz, unpacked_bytes: 456}  # read in place: $MYCE_INPUT_CORPUS
-  table: {local: data/table.parquet}           # uploaded once, read in place
+  table: {local: data/table.parquet}           # adapter entries only: uploaded, read in place
   llm: {hub: OWNER/NAME, revision: FULL_COMMIT} # $MYCE_MODEL_LLM
 ```
 
 A plain path (and `--input DEST=PATH`) uploads that file from the project
 root and copies it to `DEST` in the work folder. An object is data the job
-reads in place through `$MYCE_INPUT_NAME`, so its name uses letters, digits
-and underscores. It names one source: `local` (uploaded), `nas` (an immutable
-copy relative to the checkpoint root, with `sha256` and `size_bytes`), `hub`,
-or only `sha256` and `size_bytes` for bytes already in the file store. The
+reads in place, so its name uses letters, digits and underscores. It names
+one source:
+
+- `local`: a project file uploaded with the job. Adapter entries only; in a
+  job spec, `myce file put` it and declare its `sha256` and `size_bytes`.
+- `nas`: an immutable copy relative to the checkpoint root, with `sha256` and
+  `size_bytes`.
+- only `sha256` and `size_bytes`: bytes already in the file store.
+- `hub`: a model snapshot, read through `$MYCE_MODEL_NAME`. Every other
+  source is read through `$MYCE_INPUT_NAME`.
+ The
 worker verifies every byte and stages it on local disk. It needs headroom for
 a download and its expansion together; if staging reports insufficient space,
 reduce the input or ask the host operator to free disk.
 
 `shared_inputs` and `model_snapshots` are the old spellings. They still work
-for one release with an `input_spelling_retired` note;
-`myce adapter convert --inputs FILE` rewrites a job spec or adapter (add
-`--out NEW --apply` to write it). The job keeps the same variables and key.
+for one release with an `input_spelling_retired` note. Convert the file the
+job is submitted from, where it is:
+
+```sh
+myce adapter convert --inputs .mycelium/adapter.yaml          # review the rewrite
+myce adapter convert --inputs .mycelium/adapter.yaml --apply  # rewrite it in place
+```
+
+The rewrite keeps comments and anchors (it refuses, with the reason, what
+it can't keep), and saves the previous version in the system temporary
+folder. The job keeps the same variables, default key and job id. Don't
+write the converted copy to a new path beside the old one: inside the source
+directory the old file becomes payload, which changes the key and starts a
+second job.
 
 ## Pieces and stages
 

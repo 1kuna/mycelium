@@ -71,11 +71,9 @@ func DecodeAdapter(data []byte) (Adapter, error) {
 	if len(data) > 1<<20 {
 		return a, errors.New("adapter exceeds 1 MiB")
 	}
-	var document yaml.Node
 	retired := map[string][]string{}
 	err := decodeAuthored(data, &a, "expected one YAML adapter", func(n *yaml.Node) error {
-		document = *n
-		return lowerEntryInputs(&document, retired)
+		return lowerEntryInputs(n, retired)
 	})
 	if err != nil {
 		return a, err
@@ -93,6 +91,11 @@ func DecodeAdapter(data []byte) (Adapter, error) {
 	}
 	if _, ok := a.Entries[a.Default]; a.Default != "" && !ok {
 		return a, errors.New("default must name an entry")
+	}
+	// Field-presence checks read the author's own keys, not merged ones.
+	var document yaml.Node
+	if err := yaml.Unmarshal(data, &document); err != nil {
+		return a, err
 	}
 	var entriesNode *yaml.Node
 	for i := 0; i < len(document.Content[0].Content); i += 2 {
@@ -141,35 +144,23 @@ func DecodeAdapter(data []byte) (Adapter, error) {
 	return a, nil
 }
 
-// lowerEntryInputs lowers each entry's authored inputs. An entry node that
-// several entries alias is lowered once; each of them reports its spellings.
+// lowerEntryInputs lowers each entry of an expanded adapter document.
 func lowerEntryInputs(document *yaml.Node, retired map[string][]string) error {
-	root := document
-	if root.Kind == yaml.DocumentNode && len(root.Content) == 1 {
-		root = root.Content[0]
-	}
-	var entries *yaml.Node
+	root := documentRoot(document)
+	at := -1
 	for i := 0; root.Kind == yaml.MappingNode && i+1 < len(root.Content); i += 2 {
 		if root.Content[i].Value == "entries" {
-			entries = root.Content[i+1]
+			at = i
 		}
 	}
-	if entries == nil || entries.Kind != yaml.MappingNode {
+	if at < 0 || root.Content[at+1].Kind != yaml.MappingNode {
 		return nil
 	}
-	lowered := map[*yaml.Node][]string{}
+	entries := root.Content[at+1]
 	for i := 0; i+1 < len(entries.Content); i += 2 {
-		node := entries.Content[i+1]
-		for node.Kind == yaml.AliasNode {
-			node = node.Alias
-		}
-		spellings, done := lowered[node]
-		if !done {
-			var err error
-			if spellings, err = myce.LowerAuthoredInputs(node); err != nil {
-				return fmt.Errorf("entry %s: %w", entries.Content[i].Value, err)
-			}
-			lowered[node] = spellings
+		spellings, err := myce.LowerAuthoredInputs(entries.Content[i+1])
+		if err != nil {
+			return fmt.Errorf("entry %s: %w", entries.Content[i].Value, err)
 		}
 		retired[entries.Content[i].Value] = spellings
 	}

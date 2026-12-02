@@ -142,8 +142,8 @@ release, and `myce adapter convert` rewrites files. **Recommend yes.** The
 plan's "4 of 13,256" for snapshots was a first read. The census found 530.
 *Done:* authors write one `inputs` map (a path, or an object with `local`,
 `nas`, `hub` or a stored digest); the old spellings work for one release with
-an `input_spelling_retired` note, and `myce adapter convert --inputs FILE`
-rewrites them. The submitter lowers entries onto the current wire fields,
+an `input_spelling_retired` note, and `myce adapter convert --inputs FILE
+--apply` rewrites them in place. The submitter lowers entries onto the current wire fields,
 because workers upgrade before the queue. *Left, after that release:* collapse
 the wire fields into the map, then one worker cache (moving existing snapshot
 cache entries rather than refetching them), one staging step and one

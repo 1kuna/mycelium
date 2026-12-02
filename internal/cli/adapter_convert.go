@@ -18,7 +18,7 @@ import (
 // recipe, migrates a report, or changes a saved operation's frozen identity.
 func adapterCommand(ctx context.Context, args []string, out, errOut io.Writer) error {
 	if len(args) == 0 || args[0] != "convert" {
-		return errors.New("usage: myce adapter convert --profile PATH | --extension DIR [--project NAME] [--target OS/ARCH/PLATFORM] [--default ENTRY] [--out PATH] [--apply]\n       myce adapter convert --inputs FILE [--out PATH] [--apply]")
+		return errors.New("usage: myce adapter convert --profile PATH | --extension DIR [--project NAME] [--target OS/ARCH/PLATFORM] [--default ENTRY] [--out PATH] [--apply]\n       myce adapter convert --inputs FILE [--apply]")
 	}
 	f := flag.NewFlagSet("adapter convert", flag.ContinueOnError)
 	f.SetOutput(errOut)
@@ -53,14 +53,17 @@ func adapterCommand(ctx context.Context, args []string, out, errOut io.Writer) e
 	if err := f.Parse(args[1:]); err != nil {
 		return err
 	}
-	if f.NArg() != 0 || (len(sources) == 0) == (*inputs == "") || *apply && *path == "" {
+	if f.NArg() != 0 || (len(sources) == 0) == (*inputs == "") || *apply && *path == "" && *inputs == "" {
 		return errors.New("conversion requires explicit --profile/--extension sources or one --inputs file; --apply requires --out PATH")
 	}
 	var plan authoring.Conversion
 	var err error
 	if *inputs != "" {
-		if len(targets) > 0 || *project != "" || *def != "" {
-			return errors.New("--inputs rewrites one file; --project, --target and --default belong to profile and extension conversion")
+		if len(targets) > 0 || *project != "" || *def != "" || *path != "" {
+			// A converted copy beside the original inside the source tree would
+			// make the old file payload, change the default key and start a
+			// second job; rewriting the file the job is run from keeps both.
+			return errors.New("--inputs rewrites FILE in place with --apply so its default key and job stay the same; --out, --project, --target and --default belong to profile and extension conversion")
 		}
 		plan, err = authoring.ConvertInputs(*inputs)
 	} else {
@@ -90,6 +93,20 @@ func adapterCommand(ctx context.Context, args []string, out, errOut io.Writer) e
 	}
 	if _, err = out.Write(plan.YAML); err != nil {
 		return err
+	}
+	if *inputs != "" {
+		if !*apply {
+			fmt.Fprintf(errOut, "Plan: rewrite %s in place; no files written. Repeat with --apply after review.\n", *inputs)
+			return nil
+		}
+		backup, err := plan.ApplyInPlace(*inputs)
+		if err != nil {
+			return err
+		}
+		if backup != "" {
+			fmt.Fprintf(errOut, "Rewrote %s in place; previous version saved at %s. Its default key and job are unchanged.\n", *inputs, backup)
+		}
+		return nil
 	}
 	if !*apply {
 		if *path != "" {
