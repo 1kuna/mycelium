@@ -43,8 +43,14 @@ the same job. Exit the shell to remove the dev queue; your files remain.
 
 ## Existing project
 
-1. Convert compatibility profiles with `myce adapter convert --profile PATH
-   --out .mycelium/adapter.new.yaml` (a plan), then again with `--apply`.
+1. If `.mycelium/profiles/` exists, move every profile to an entry:
+   `myce adapter convert --profile PATH ... --out .mycelium/converted.yaml`
+   prints a plan, and `--apply` writes it. Move the entries under `entries:` in
+   `.mycelium/adapter.yaml`, then delete the converted file and the profiles.
+   Replace `myce run --profile NAME` with `myce run --entry ENTRY` (the
+   profile's name, lowercased). Arguments and flags stay the same. A
+   converted entry gets a new default key, so recover any unconfirmed
+   profile submission first. See [move profiles to entries](https://github.com/1kuna/mycelium/blob/main/docs/adapter.md#move-profiles-to-entries).
 2. Prove one real run: `myce run --entry NAME --wait --out DIR`, then apply
    your project's own result check.
 3. Switch callers to that command, or Python `client.run_entry`, and delete

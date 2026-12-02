@@ -99,7 +99,7 @@ func (c *resolveNASCache) resolve(req ResolveRequest, report *ResolveReport) {
 			}
 			target.NASInputs = append(target.NASInputs, evidence)
 			if evidence.State == "missing" {
-				report.Findings = append(report.Findings, ResolveFinding{Field: "shared_inputs." + name + ".nas", Side: "worker", Problem: fmt.Sprintf("%s reports the path missing under its checkpoint root (existence only; bytes unverified)", target.Machine), Fix: "Correct the checkpoint-root-relative path, or import with profile local: or myce file put and omit nas."})
+				report.Findings = append(report.Findings, ResolveFinding{Field: "shared_inputs." + name + ".nas", Side: "worker", Problem: fmt.Sprintf("%s reports the path missing under its checkpoint root (existence only; bytes unverified)", target.Machine), Fix: "Correct the checkpoint-root-relative path, or import with an entry local: or myce file put and omit nas."})
 				if !target.cachedInputs[input.key()] {
 					target.Eligible = false
 					target.Reason = "blocked: worker reports missing NAS shared input " + name

@@ -120,7 +120,7 @@ type state struct {
 	UsageAt          time.Time            `json:"usage_at,omitempty"`
 	Preemptions      []Preemption         `json:"preemptions,omitempty"`
 
-	// Per adapter/profile entry without targets (#853): recipe, proven and skipped types.
+	// Per adapter entry without targets (#853): recipe, proven and skipped types.
 	EntryCoverage map[string]entryCoverageRecord `json:"entry_coverage,omitempty"`
 
 	ModelSlots map[string]*ModelSlot `json:"model_slots,omitempty"`

@@ -18,7 +18,7 @@ import (
 // recipe, migrates a report, or changes a saved operation's frozen identity.
 func adapterCommand(ctx context.Context, args []string, out, errOut io.Writer) error {
 	if len(args) == 0 || args[0] != "convert" {
-		return errors.New("usage: myce adapter convert --profile PATH | --extension DIR [--project NAME] [--target OS/ARCH/PLATFORM] [--default ENTRY] [--keep-targets] [--out PATH] [--apply]")
+		return errors.New("usage: myce adapter convert --profile PATH | --extension DIR [--project NAME] [--target OS/ARCH/PLATFORM] [--default ENTRY] [--out PATH] [--apply]")
 	}
 	f := flag.NewFlagSet("adapter convert", flag.ContinueOnError)
 	f.SetOutput(errOut)
@@ -36,7 +36,6 @@ func adapterCommand(ctx context.Context, args []string, out, errOut io.Writer) e
 	def := f.String("default", "", "default entry (otherwise first name in sorted order)")
 	path := f.String("out", "", "reviewed new output path; no write without --apply")
 	apply := f.Bool("apply", false, "create --out exclusively; never overwrite")
-	keepTargets := f.Bool("keep-targets", false, "keep non-production profile targets (dropped by default)")
 	var targets []myce.ExecutionTarget
 	f.Func("target", "explicit legacy target OS/ARCH/PLATFORM (repeatable)", func(value string) error {
 		parts := strings.Split(value, "/")
@@ -62,7 +61,7 @@ func adapterCommand(ctx context.Context, args []string, out, errOut io.Writer) e
 	}
 	plan, err := authoring.ConvertAdapter(ctx, authoring.ConversionOptions{
 		Root: root, Sources: sources, Targets: targets, Project: *project,
-		Default: *def, Output: *path, KeepTargets: *keepTargets,
+		Default: *def, Output: *path,
 	})
 	if err != nil {
 		var refused *authoring.ConversionRefused

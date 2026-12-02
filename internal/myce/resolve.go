@@ -68,7 +68,7 @@ type ResolveFinding struct {
 
 // StagingFix is the managed-transport alternative to reading local paths or
 // pinning a job to the host that holds its data.
-const StagingFix = "Stage it through managed transport: small private files as `inputs: {NAME: RELATIVE_PATH}` submitted with `myce submit --files-from DIR` (the command reads NAME in its working folder); large immutable data with `myce file put PATH`, then `shared_inputs: {NAME: {sha256: HASH, size_bytes: N}}` (or `{nas: RELATIVE, sha256: HASH, size_bytes: N}` for NAS data) read through $MYCE_INPUT_NAME; code through a profile source snapshot."
+const StagingFix = "Stage it through managed transport: small private files as `inputs: {NAME: RELATIVE_PATH}` submitted with `myce submit --files-from DIR` (the command reads NAME in its working folder); large immutable data with `myce file put PATH`, then `shared_inputs: {NAME: {sha256: HASH, size_bytes: N}}` (or `{nas: RELATIVE, sha256: HASH, size_bytes: N}` for NAS data) read through $MYCE_INPUT_NAME; code through an adapter entry source snapshot."
 
 // Resolve snapshots the queue, then reads environment recipes and evaluates
 // targets outside q.mu with the same fit checks submission uses.
@@ -118,7 +118,7 @@ func (q *Queue) ResolveContext(ctx context.Context, req ResolveRequest) (Resolve
 	q.resolveFileInputs(ctx, req, &r)
 	r.Notes = append(r.Notes, PlacementAdvisories(s, req.RequirementReasons)...)
 	if plainMemoryWork(s) && s.Needs.Memory == "auto" && s.ProfileMemory == "" {
-		r.Notes = append(r.Notes, "Auto memory learns from accepted samples of the same identity: project, name, exact command, environment and inputs. Changing a name, command argument or input can start a new identity; arbitrary arguments may change memory need. For comparable runs of one program with different items, use an adapter entry or execution profile with a stable name/base command and pass item arguments after -- or files with --input. Leave memory_class omitted to share the profile's base memory class; use memory_class: per_item when item arguments or bytes change memory need. This is guidance, not a submission error.")
+		r.Notes = append(r.Notes, "Auto memory learns from accepted samples of the same identity: project, name, exact command, environment and inputs. Changing a name, command argument or input can start a new identity; arbitrary arguments may change memory need. For comparable runs of one program with different items, use an adapter entry with a stable name/base command and pass item arguments after -- or files with --input. Leave memory_class omitted to share the entry's base memory class; use memory_class: per_item when item arguments or bytes change memory need. This is guidance, not a submission error.")
 	}
 	if err := view.validateMachineNames(s.AllowedMachines); err != nil {
 		r.Findings = append(r.Findings, ResolveFinding{Field: "allowed_machines", Side: "submitter", Problem: err.Error(), Fix: "Use the current machine name, or omit allowed_machines and declare needs."})
@@ -142,7 +142,7 @@ func (q *Queue) ResolveContext(ctx context.Context, req ResolveRequest) (Resolve
 	}
 	if len(nasInputs) > 0 {
 		slices.Sort(nasInputs)
-		r.Notes = append(r.Notes, strings.Join(nasInputs, ", ")+": worker NAS reads are unverified. Paths are relative to each worker's --checkpoint-root; without --inspect-nas, resolve does not check their existence or bytes. For data elsewhere, use profile local: or myce file put PATH and a shared input with sha256 and size_bytes, without nas.")
+		r.Notes = append(r.Notes, strings.Join(nasInputs, ", ")+": worker NAS reads are unverified. Paths are relative to each worker's --checkpoint-root; without --inspect-nas, resolve does not check their existence or bytes. For data elsewhere, use an entry local: or myce file put PATH and a shared input with sha256 and size_bytes, without nas.")
 	}
 	if _, err := view.modelLimits(s); err != nil {
 		r.Findings = append(r.Findings, ResolveFinding{Field: "model_snapshots", Side: "queue", Problem: err.Error(), Fix: "This queue has explicit models.sources restrictions; declare a repository matching those restrictions."})

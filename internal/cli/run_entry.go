@@ -14,7 +14,7 @@ import (
 
 func (a CLI) runAuthored(ctx context.Context, req runEntry) (resultErr error) {
 	authority := myce.ClientAuthority{Config: req.Config, Joining: req.Joining}
-	receipt, err := submission.RunSource(ctx, req.Profile, req.Adapter, req.Entry, submission.Options{
+	receipt, err := submission.RunSource(ctx, req.Adapter, req.Entry, submission.Options{
 		Args: req.Args, Inputs: req.Inputs, Key: req.Key,
 		Authority: authority, Address: req.Address, Token: req.Token,
 		Overrides: authoring.SubmissionOverrides{

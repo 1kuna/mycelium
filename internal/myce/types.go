@@ -120,7 +120,7 @@ type Environment struct {
 	Python    string   `json:"python,omitempty" yaml:"python,omitempty"`
 	Platforms []string `json:"platforms,omitempty" yaml:"platforms,omitempty"`
 	// Files carries a submitter-uploaded lock and its companions by basename
-	// (myce run --profile with a relative lock_file). The queue freezes these
+	// (myce run --entry with a relative lock_file). The queue freezes these
 	// bytes instead of reading lock_file from its own filesystem.
 	Files map[string][]byte `json:"files,omitempty" yaml:"-"`
 }
@@ -283,7 +283,7 @@ func (s Spec) Validate() error {
 		}
 	}
 	if s.ProfileMemory != "" && (!profileMemoryWork(s) || (FileRef{SHA256: s.ProfileMemory}).Validate() != nil) {
-		return reject("job_profile_invalid", errors.New("profile_memory requires a profile and SHA-256 identity"))
+		return reject("job_profile_invalid", errors.New("profile_memory requires an entry submission and SHA-256 identity"))
 	}
 	if err := validateDiagnosticSpec(s); err != nil {
 		return reject("job_diagnostics_invalid", err)

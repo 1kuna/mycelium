@@ -17,7 +17,7 @@ environment: {backend: npm, lock_file: package-lock.json}         # npm (with pa
 ```
 
 The file name must be exactly one of those. A **relative** path, with
-`myce run --entry` or `--profile`, is read from the project root and uploaded
+`myce run --entry`, is read from the project root and uploaded
 with its companion; the queue freezes both into the job. An **absolute** path
 is read by the queue at that path. Each file is limited to 1 MiB. Optional
 `platforms: [cpu, cuda]` limits which platforms the environment serves.

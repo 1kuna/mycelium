@@ -16,7 +16,7 @@ import (
 
 type runEntry struct {
 	Authority
-	Profile, Adapter, Entry, Key, OutDir  string
+	Adapter, Entry, Key, OutDir           string
 	Args                                  []string
 	Inputs                                map[string]string
 	Platform, Supersedes, Class, Deadline *string
@@ -36,7 +36,7 @@ func (a CLI) run(ctx context.Context, args []string) (resultErr error) {
 	deadline := f.String("deadline", "", "RFC3339 deadline (required for deadline priority/class)")
 	name := f.String("name", "", "job name (default: command basename)")
 	detach := f.Bool("detach", false, "print job ID and return without waiting")
-	wait := f.Bool("wait", false, "with an adapter entry or profile: wait, stream logs and return the command's exit code (125: Mycelium/run failure; 126: detached, job continues)")
+	wait := f.Bool("wait", false, "with an adapter entry: wait, stream logs and return the command's exit code (125: Mycelium/run failure; 126: detached, job continues)")
 	outDir := f.String("out", "", "download verified outputs into DIR after success; implies --wait")
 	var outputs []string
 	f.Func("output", "inline command output NAME to return with --out (repeatable)", func(value string) error {
@@ -45,12 +45,12 @@ func (a CLI) run(ctx context.Context, args []string) (resultErr error) {
 	})
 	adapter := f.String("adapter", "", "project adapter YAML (default: .mycelium/adapter.yaml)")
 	entry := f.String("entry", "", "named adapter entry (default: adapter default)")
-	profile := f.String("profile", "", "project execution profile name or YAML path (returns a JSON receipt)")
+	profile := f.String("profile", "", "removed; convert profiles to adapter entries (see myce adapter convert)")
 	supersedes := f.String("supersedes", "", "replace this same-project job for completion notification (does not cancel execution)")
 	key := f.String("key", "", "submission key (entries default to content-derived; reuse to recover)")
 	notify := f.String("notify", os.Getenv("MYCE_NOTIFY"), "completion webhook target registered for this project")
 	var inputFlags []string
-	f.Func("input", "per-submission file DEST=PATH (repeatable; requires --profile or an adapter entry)", func(value string) error {
+	f.Func("input", "per-submission file DEST=PATH (repeatable; requires an adapter entry)", func(value string) error {
 		inputFlags = append(inputFlags, value)
 		return nil
 	})
@@ -75,19 +75,23 @@ func (a CLI) run(ctx context.Context, args []string) (resultErr error) {
 	for _, value := range inputFlags {
 		dest, local, ok := strings.Cut(value, "=")
 		if !ok || !jobfiles.SourceInputName(dest) || local == "" {
-			return failure(64, "profile_input_invalid: expected a clean DEST=PATH")
+			return failure(64, "entry_input_invalid: expected a clean DEST=PATH")
 		}
 		if _, exists := itemInputs[dest]; exists {
-			return failure(64, "profile_input_invalid: duplicate destination")
+			return failure(64, "entry_input_invalid: duplicate destination")
 		}
 		itemInputs[dest] = local
 	}
-	if *profile != "" && (*adapter != "" || *entry != "") {
-		return errors.New("choose profile or adapter")
+	if *profile != "" {
+		path := *profile
+		if !strings.ContainsAny(path, "/\\") && !strings.HasSuffix(path, ".yaml") && !strings.HasSuffix(path, ".yml") {
+			path = ".mycelium/profiles/" + path + ".yaml"
+		}
+		return failure(64, "profiles were removed: convert once with `myce adapter convert --profile "+path+" --out FILE --apply`, move its entries into .mycelium/adapter.yaml, then run `myce run --entry NAME` with the same arguments and flags")
 	}
-	if *profile != "" || *adapter != "" || *entry != "" || f.NArg() == 0 {
+	if *adapter != "" || *entry != "" || f.NArg() == 0 {
 		entryArgs := runEntry{
-			Profile: *profile, Adapter: *adapter, Entry: *entry, Args: f.Args(),
+			Adapter: *adapter, Entry: *entry, Args: f.Args(),
 			Inputs: itemInputs, Key: *key, OutDir: *outDir, Wait: waitMode,
 			Notify:    *notify,
 			Authority: *auth,
@@ -96,11 +100,7 @@ func (a CLI) run(ctx context.Context, args []string) (resultErr error) {
 		f.Visit(func(v *flag.Flag) {
 			switch v.Name {
 			case "platform":
-				if *profile != "" {
-					unsupported = v.Name
-				} else {
-					entryArgs.Platform = entryPlatform
-				}
+				entryArgs.Platform = entryPlatform
 			case "supersedes":
 				entryArgs.Supersedes = supersedes
 			case "class":
@@ -112,7 +112,7 @@ func (a CLI) run(ctx context.Context, args []string) (resultErr error) {
 			}
 		})
 		if unsupported != "" {
-			return fmt.Errorf("--%s is not supported with a profile or adapter", unsupported)
+			return fmt.Errorf("--%s is not supported with an adapter entry", unsupported)
 		}
 		return a.runAuthored(ctx, entryArgs)
 	}
@@ -122,7 +122,7 @@ func (a CLI) run(ctx context.Context, args []string) (resultErr error) {
 		return errors.New("--platform requires an adapter entry")
 	}
 	if len(itemInputs) > 0 {
-		return errors.New("--input requires --profile or an adapter entry")
+		return errors.New("--input requires an adapter entry")
 	}
 	if (*outDir == "") != (len(outputs) == 0) {
 		return failure(64, "--out and --output go together: myce run --out DIR --output NAME -- <command>")

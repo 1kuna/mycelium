@@ -6,7 +6,7 @@ set -eu
 ./myce run --mem 128M -- sh -c 'test -z "${MYCE_TOKEN:-}" && printf "hello from CPU\n"'
 
 # Fake GPU inventory exercises placement; the shell command still runs locally.
-receipt=$(./myce run --profile quickstart --key "quickstart-$$-$(date +%s)")
+receipt=$(./myce run --adapter examples/quickstart.yaml --entry quickstart --key "quickstart-$$-$(date +%s)")
 job=$(printf '%s\n' "$receipt" | sed -n 's/.*"job_id":"\([a-f0-9]*\)".*/\1/p')
 test -n "$job"
 printf 'Submitted fake-GPU job %s\n' "$job"

@@ -21,7 +21,7 @@ type Piece struct {
 // lowerAdapterPieces maps plain-entry pieces onto the queue's fan-out record.
 // Per-piece inputs become ordinary profile inputs under the reserved piece
 // prefix, so they are identified, frozen and uploaded with the entry's inputs.
-func lowerAdapterPieces(p *Profile, pieces []Piece) error {
+func lowerAdapterPieces(p *SelectedEntry, pieces []Piece) error {
 	if len(pieces) == 0 {
 		return nil
 	}

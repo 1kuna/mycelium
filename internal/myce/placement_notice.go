@@ -126,9 +126,7 @@ func placementRequeue(j *Job) string {
 	id := "'" + strings.ReplaceAll(j.ID, "'", "'\"'\"'") + "'"
 	command := `myce submit "$MYCE_JOB_FILE"`
 	switch j.Spec.Origin() {
-	case OriginProfile:
-		command = `myce run --profile "$MYCE_PROFILE" --key ` + id + "-placement"
-	case OriginAdapter:
+	case OriginProfile, OriginAdapter:
 		command = `myce run --adapter "$MYCE_ADAPTER" --entry "$MYCE_ENTRY" --key ` + id + "-placement"
 	}
 	return "myce cancel --wait " + id + " && " + command

@@ -80,7 +80,7 @@ const submitLockWait = 30 * time.Minute
 // has no cancellable blocking form.
 const submitLockPoll = 50 * time.Millisecond
 
-func profileHolderLabel(p authoring.Profile, key string) string {
+func holderLabel(p authoring.SelectedEntry, key string) string {
 	label := "myce run pid " + strconv.Itoa(os.Getpid())
 	if p.Name != "" {
 		label += " (" + p.Name

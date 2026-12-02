@@ -219,6 +219,9 @@ an executable.
 3,125 from adapter entries. [MY-22](DECISIONS.md#my-22) already rules one kind of file. *Keep:*
 entries. *Consumers:* the projects still on profiles run `myce adapter
 convert` once; after that release, profile loading and the converter go.
+*Status:* profile loading and `myce run --profile` are removed. The
+converter's `--profile` source stays for one release so projects can
+[move](adapter.md#move-profiles-to-entries), then goes.
 
 **16. Two job-control route sets.** `/pause` and `/resume` beside the fenced
 `/control/pause` and `/control/resume` routes, plus cancel-by-key. All

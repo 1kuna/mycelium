@@ -205,7 +205,7 @@ func plainMemoryWork(s Spec) bool {
 	return profileMemoryWork(s) || !s.extensionJob() && s.Needs.Memory == "auto" && s.Name != "" && s.Project != ""
 }
 
-// run --profile already supplies its YAML name, project, target requirement and
+// myce run --entry already supplies its YAML name, project, target requirement and
 // reserved source manifest entry.
 func profileMemoryWork(s Spec) bool {
 	_, source := s.Files[".myce-source.tar"]

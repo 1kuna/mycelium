@@ -102,11 +102,11 @@ class ReleaseBuildTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'version/commit mismatch'):
             r.metadata(path, 'v3.1.1', COMMIT, ('linux', 'arm64', '0'))
 
-    def test_fleet_cli_submits_literal_arguments_and_collects_profile_paths(self):
+    def test_fleet_cli_submits_literal_arguments_and_collects_entry_paths(self):
         linux, _ = self.fixtures()
         def fleet_tools(*args, **kwargs):
             if args[:2] == ('myce', 'run'):
-                self.assertEqual(args, ('myce', 'run', '--profile', 'release-build', '--', VERSION, COMMIT))
+                self.assertEqual(args, ('myce', 'run', '--entry', 'mycelium-release-build', '--', VERSION, COMMIT))
                 return json.dumps({'job_id': 'fake-job'})
             if args[:2] == ('myce', 'result'):
                 shutil.copytree(linux, Path(args[-1]) / 'release-linux')
@@ -156,7 +156,7 @@ class ReleaseBuildTest(unittest.TestCase):
         self.assertFalse((self.root / 'out').exists())
         self.assertFalse(any('manifest' in args for args, _ in self.calls))
 
-    def test_profile_check_verifies_linux_receipt(self):
+    def test_entry_check_verifies_linux_receipt(self):
         linux, _ = self.fixtures()
         r.check_linux(linux)
         (linux / 'myce-linux-arm64').write_bytes(b'changed')

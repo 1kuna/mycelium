@@ -54,7 +54,7 @@ func TestRetrySupersedingSubmission(t *testing.T) {
 	}
 	server := httptest.NewServer(myce.API{Queue: q, Token: "fixture"}.Handler())
 	defer server.Close()
-	options := Options{Root: root, Profile: p, Recipe: recipe, Key: "original", Address: server.URL, Token: "fixture"}
+	options := Options{Root: root, Entry: p, Recipe: recipe, Key: "original", Address: server.URL, Token: "fixture"}
 	run := func() *Receipt {
 		t.Helper()
 		r, err := Run(t.Context(), options, io.Discard)
@@ -105,42 +105,24 @@ func TestRetrySupersedingSubmission(t *testing.T) {
 	}
 }
 
-func TestProfileQueueFailurePersistsIntent(t *testing.T) {
+func TestEntryQueueFailurePersistsIntent(t *testing.T) {
 	root := submissionFixtureRoot(t)
 	if err := os.Mkdir(filepath.Join(root, "source"), 0700); err != nil {
 		t.Fatal(err)
 	}
-	profile := `name: fixture
-project: test
-class: experiment
-source: {directory: source}
-run: {command: [false]}
-needs: {cpu_cores: 1, memory_gb: 1}
-targets: [{os: linux, arch: amd64, platform: cpu}]
-check: [true]
-`
-	dir := filepath.Join(root, ".mycelium", "profiles")
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		t.Fatal(err)
-	}
-	path := filepath.Join(dir, "fixture.yaml")
-	if err := os.WriteFile(path, []byte(profile), 0600); err != nil {
-		t.Fatal(err)
-	}
-	p, callerRoot, recipe, err := authoring.ReadProfile(path)
+	a, err := authoring.DecodeAdapter([]byte(storageAdapterYAML()))
 	if err != nil {
 		t.Fatal(err)
 	}
-	rootInfo, rootErr := os.Stat(root)
-	callerInfo, callerErr := os.Stat(callerRoot)
-	if rootErr != nil || callerErr != nil || !os.SameFile(rootInfo, callerInfo) {
-		t.Fatalf("profile resolved outside its fixture root: %v %v", rootErr, callerErr)
+	p, recipe, err := authoring.SelectEntry(a, "work")
+	if err != nil {
+		t.Fatal(err)
 	}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		io.WriteString(w, `{"code":"file_store_unavailable"}`)
 	}))
-	options := Options{Root: root, Profile: p, Recipe: recipe, Key: "stable", Token: "fixture", Address: server.URL}
+	options := Options{Root: root, Entry: p, Recipe: recipe, Key: "stable", Token: "fixture", Address: server.URL}
 	defer server.Close()
 	receipts := filepath.Join(root, ".mycelium", "receipts")
 	abandoned := filepath.Join(receipts, ".prepare-abandoned")
@@ -172,7 +154,7 @@ check: [true]
 		t.Fatal("lost intent", receipt)
 	}
 	var saved Receipt
-	if err = ReadJSON(filepath.Join(root, ".mycelium", "receipts", authoring.Digest([]string{"test", "stable"}), "receipt.json"), &saved); err != nil || len(saved.Spec.Run.Command) == 0 {
+	if err = ReadJSON(filepath.Join(root, ".mycelium", "receipts", authoring.Digest([]string{p.Project, "stable"}), "receipt.json"), &saved); err != nil || len(saved.Spec.Run.Command) == 0 {
 		t.Fatal("intent not persisted", err)
 	}
 	if _, err = os.Stat(abandoned); !os.IsNotExist(err) {
@@ -193,7 +175,7 @@ check: [true]
 	}
 }
 
-func TestProfileSubmissionRejectionCause(t *testing.T) {
+func TestEntrySubmissionRejectionCause(t *testing.T) {
 	root := submissionFixtureRoot(t)
 	if err := os.Mkdir(filepath.Join(root, "source"), 0700); err != nil {
 		t.Fatal(err)
@@ -231,7 +213,7 @@ func TestProfileSubmissionRejectionCause(t *testing.T) {
 	}
 	var diagnostics bytes.Buffer
 	receipt, err := Run(t.Context(), Options{
-		Root: root, Profile: p, Recipe: frozen, Key: "rejected", Address: server.URL, Token: "rejection-token",
+		Root: root, Entry: p, Recipe: frozen, Key: "rejected", Address: server.URL, Token: "rejection-token",
 	}, &diagnostics)
 	want := "after.job must be a full producer job ID in the same project"
 	if refusalCode(err) != 65 || !strings.Contains(err.Error(), "submission_rejected: job_files_invalid: "+want) || receipt == nil {

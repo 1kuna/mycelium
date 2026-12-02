@@ -69,7 +69,7 @@ func placeholderRef(name string, size int64) myce.FileRef {
 	return myce.FileRef{SHA256: hex.EncodeToString(sum[:]), SizeBytes: size}
 }
 
-// ResolveInput reads a job spec, or for --resolve a profile or adapter entry,
+// ResolveInput reads a job spec, or for --resolve an adapter entry,
 // and checks submitter-side paths; declared local shared input hashes are verified.
 func ResolveInput(path, filesFrom, entry string, live bool, platform ...string) (myce.ResolveRequest, SubmitterFindings, error) {
 	var found SubmitterFindings
@@ -92,22 +92,18 @@ func ResolveInput(path, filesFrom, entry string, live bool, platform ...string) 
 		return myce.ResolveRequest{}, found, err
 	}
 	specErr := err
-	p, root, _, err := ReadProfile(path)
-	if err == nil && len(platform) > 0 {
-		return myce.ResolveRequest{}, found, errors.New("--platform requires an adapter entry")
+	data, readErr := os.ReadFile(path)
+	a, adapterErr := DecodeAdapter(data)
+	if readErr != nil || adapterErr != nil {
+		return myce.ResolveRequest{}, found, specErr
 	}
+	p, _, err := SelectEntry(a, entry, platform...)
 	if err != nil {
-		data, readErr := os.ReadFile(path)
-		a, adapterErr := DecodeAdapter(data)
-		if readErr != nil || adapterErr != nil {
-			return myce.ResolveRequest{}, found, specErr
-		}
-		if p, _, err = SelectEntry(a, entry, platform...); err != nil {
-			return myce.ResolveRequest{}, found, err
-		}
-		if root, err = os.Getwd(); err != nil {
-			return myce.ResolveRequest{}, found, err
-		}
+		return myce.ResolveRequest{}, found, err
+	}
+	root, err := os.Getwd()
+	if err != nil {
+		return myce.ResolveRequest{}, found, err
 	}
 	InspectSourceLinkage(root, p.Source, &found)
 	if p.Native != nil {
@@ -164,7 +160,7 @@ func ResolveInput(path, filesFrom, entry string, live bool, platform ...string) 
 	if finding != nil {
 		found.Findings = append(found.Findings, *finding)
 	}
-	// Profiles always ship their source as the frozen archive submit attaches.
+	// Entries always ship their source as the frozen archive submit attaches.
 	if p.Files == nil {
 		p.Files = myce.FileManifest{}
 	}
@@ -277,7 +273,7 @@ func sourceBundleFinding(root string, src jobfiles.Source) (*myce.ResolveFinding
 		}
 		names = append(names, fmt.Sprintf("%s (%d MiB)", m.name, m.size>>20))
 	}
-	return &myce.ResolveFinding{Field: "source", Side: "submitter", Problem: fmt.Sprintf("source is %d MiB and %d%% of it is large members: %s. Each source change repacks them into a new archive, so the store cannot deduplicate them.", total>>20, large*100/total, strings.Join(names, ", ")), Fix: "Move each large unchanging member out of the source into shared_inputs (`myce file put PATH` or a profile `local:` import, then reference its sha256) and read it through $MYCE_INPUT_NAME. A Git source can be narrowed with source.paths; a directory source always archives every regular file in it."}, total
+	return &myce.ResolveFinding{Field: "source", Side: "submitter", Problem: fmt.Sprintf("source is %d MiB and %d%% of it is large members: %s. Each source change repacks them into a new archive, so the store cannot deduplicate them.", total>>20, large*100/total, strings.Join(names, ", ")), Fix: "Move each large unchanging member out of the source into shared_inputs (`myce file put PATH` or a `local:` import, then reference its sha256) and read it through $MYCE_INPUT_NAME. A Git source can be narrowed with source.paths; a directory source always archives every regular file in it."}, total
 }
 
 // ResolveLive merges submitter-side metadata with the queue's current review.

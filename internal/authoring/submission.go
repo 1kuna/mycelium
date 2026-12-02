@@ -35,8 +35,8 @@ func submissionError(code int, message string) error {
 
 // SubmissionPlan carries authored intent and the references used to freeze it.
 type SubmissionPlan struct {
-	Profile Profile
-	Intent  string
+	Entry  SelectedEntry
+	Intent string
 
 	root                                        string
 	args                                        []string
@@ -47,7 +47,7 @@ type SubmissionPlan struct {
 
 // PlanSubmission identifies the parts of an intent that must be compared even
 // when a previous preparation already holds a frozen snapshot.
-func PlanSubmission(ctx context.Context, root string, p Profile, data []byte, args []string, itemInputs map[string]string, override SubmissionOverrides, notices io.Writer) (SubmissionPlan, error) {
+func PlanSubmission(ctx context.Context, root string, p SelectedEntry, data []byte, args []string, itemInputs map[string]string, override SubmissionOverrides, notices io.Writer) (SubmissionPlan, error) {
 	if override.Supersedes != nil {
 		p.Supersedes = *override.Supersedes
 	}
@@ -75,7 +75,7 @@ func PlanSubmission(ctx context.Context, root string, p Profile, data []byte, ar
 		p.Deadline = &d
 	}
 	if p.Native == nil && len(p.Targets) == 0 && !myce.WantsCommandDiscovery(p.Spec) && IsProduction(p.Spec) {
-		return SubmissionPlan{}, submissionError(64, "profile_invalid: "+ProductionTargetsRequired)
+		return SubmissionPlan{}, submissionError(64, "entry_invalid: "+ProductionTargetsRequired)
 	}
 	for _, advice := range p.PlacementAdvisories() {
 		fmt.Fprintln(notices, "placement advisory: "+advice)
@@ -85,21 +85,22 @@ func PlanSubmission(ctx context.Context, root string, p Profile, data []byte, ar
 	for dest, local := range itemInputs {
 		authored := local
 		if !jobfiles.SourceInputName(dest) || local == "" {
-			return SubmissionPlan{}, submissionError(64, "profile_input_invalid: invalid per-submission input")
+			return SubmissionPlan{}, submissionError(64, "entry_input_invalid: invalid per-submission input")
 		}
 		if _, exists := p.Inputs[dest]; exists {
-			return SubmissionPlan{}, submissionError(64, "profile_input_invalid: destination overlaps a profile input")
+			return SubmissionPlan{}, submissionError(64, "entry_input_invalid: destination overlaps an entry input")
 		}
 		if !filepath.IsAbs(local) {
 			local = filepath.Join(root, local)
 		}
 		itemRefs[dest], err = identifySubmissionFile(ctx, local)
 		if err != nil {
-			return SubmissionPlan{}, submissionError(64, "profile_input_invalid: "+myce.PathReadError("inputs."+dest, "submitter", authored, "project-root", "", err).Error())
+			return SubmissionPlan{}, submissionError(64, "entry_input_invalid: "+myce.PathReadError("inputs."+dest, "submitter", authored, "project-root", "", err).Error())
 		}
 	}
-	// A profile declares its inputs as local file mappings; they lower to the
+	// An entry declares its inputs as local file mappings; they lower to the
 	// existing immutable files manifest. Outputs retain their ordinary job names.
+	// The "Profile" field name is part of every existing default key; keep it.
 	intent := Digest(struct {
 		Profile string
 		Args    []string
@@ -116,7 +117,7 @@ func PlanSubmission(ctx context.Context, root string, p Profile, data []byte, ar
 	// Uploaded lock bytes are intent: an in-place edit is a new submission, and
 	// reusing an explicit key with changed bytes conflicts.
 	if err = AttachEnvironmentLock(&p.Spec, root); err != nil {
-		return SubmissionPlan{}, submissionError(64, "profile_input_invalid: "+err.Error())
+		return SubmissionPlan{}, submissionError(64, "entry_input_invalid: "+err.Error())
 	}
 	if len(p.Environment.Files) > 0 {
 		intent = Digest(struct {
@@ -134,31 +135,31 @@ func PlanSubmission(ctx context.Context, root string, p Profile, data []byte, ar
 
 	p.Inputs = maps.Clone(p.Inputs)
 	p.SharedInputs = maps.Clone(p.SharedInputs)
-	return SubmissionPlan{Profile: p, Intent: intent, root: root, args: args, itemInputs: itemInputs, itemRefs: itemRefs}, nil
+	return SubmissionPlan{Entry: p, Intent: intent, root: root, args: args, itemInputs: itemInputs, itemRefs: itemRefs}, nil
 }
 
 // Identify snapshots source and input identities and derives the default key.
 func (plan *SubmissionPlan) Identify(ctx context.Context, key string) (string, error) {
-	p, root, itemInputs, itemRefs := &plan.Profile, plan.root, plan.itemInputs, plan.itemRefs
+	p, root, itemInputs, itemRefs := &plan.Entry, plan.root, plan.itemInputs, plan.itemRefs
 	var err error
 	inputRefs := myce.FileManifest{}
 	commonRefs := myce.FileManifest{}
 	sharedRefs := myce.FileManifest{}
 	p.Source, plan.sourceIdentity, err = jobfiles.IdentifySource(ctx, root, p.Source)
 	if err != nil {
-		return "", submissionError(64, "profile_source_invalid: source unavailable or dirty HEAD; commit it or declare allow_dirty")
+		return "", submissionError(64, "entry_source_invalid: source unavailable or dirty HEAD; commit it or declare allow_dirty")
 	}
 	for dest, local := range p.Inputs {
 		authored := local
 		if !jobfiles.SourceInputName(dest) {
-			return "", submissionError(64, "profile_invalid: invalid input name")
+			return "", submissionError(64, "entry_invalid: invalid input name")
 		}
 		if !filepath.IsAbs(local) {
 			local = filepath.Join(root, local)
 		}
 		inputRefs[dest], err = identifySubmissionFile(ctx, local)
 		if err != nil {
-			return "", submissionError(64, "profile_input_invalid: "+myce.PathReadError("inputs."+dest, "submitter", authored, "project-root", "", err).Error())
+			return "", submissionError(64, "entry_input_invalid: "+myce.PathReadError("inputs."+dest, "submitter", authored, "project-root", "", err).Error())
 		}
 	}
 	for dest, ref := range inputRefs {
@@ -177,14 +178,14 @@ func (plan *SubmissionPlan) Identify(ctx context.Context, key string) (string, e
 	for name := range inputRefs {
 		for parent := filepath.Dir(name); parent != "."; parent = filepath.Dir(parent) {
 			if _, exists := inputRefs[parent]; exists {
-				return "", submissionError(64, "profile_input_invalid: input destinations overlap")
+				return "", submissionError(64, "entry_input_invalid: input destinations overlap")
 			}
 		}
 	}
 	for name, input := range p.SharedInputs {
 		if input.Local != "" {
 			if input.NAS != "" || len(input.Manifest) > 0 {
-				return "", submissionError(64, "profile_input_invalid: local shared input cannot also use NAS")
+				return "", submissionError(64, "entry_input_invalid: local shared input cannot also use NAS")
 			}
 			local := input.Local
 			if !filepath.IsAbs(local) {
@@ -192,13 +193,13 @@ func (plan *SubmissionPlan) Identify(ctx context.Context, key string) (string, e
 			}
 			ref, e := identifySubmissionFile(ctx, local)
 			if e != nil {
-				return "", submissionError(64, "profile_input_invalid: cannot identify shared input")
+				return "", submissionError(64, "entry_input_invalid: cannot identify shared input")
 			}
 			if input.SHA256 != "" && input.SHA256 != ref.SHA256 {
-				return "", submissionError(64, "profile_input_invalid: shared input "+name+": sha256 differs")
+				return "", submissionError(64, "entry_input_invalid: shared input "+name+": sha256 differs")
 			}
 			if input.SizeBytes != 0 && input.SizeBytes != ref.SizeBytes {
-				return "", submissionError(64, "profile_input_invalid: shared input "+name+": size differs")
+				return "", submissionError(64, "entry_input_invalid: shared input "+name+": size differs")
 			}
 			input.SHA256, input.SizeBytes = ref.SHA256, ref.SizeBytes
 			p.SharedInputs[name] = input
@@ -206,6 +207,7 @@ func (plan *SubmissionPlan) Identify(ctx context.Context, key string) (string, e
 		}
 	}
 	if key == "" {
+		// The prefix is historical; existing default keys depend on it.
 		key = "profile-" + Digest(struct {
 			Intent, Source string
 			Inputs         myce.FileManifest
@@ -230,30 +232,27 @@ type FrozenSubmission struct {
 // Freeze writes verified upload bytes into a private staging directory owned by
 // the caller. The caller publishes the directory together with its receipt.
 func (plan SubmissionPlan) Freeze(ctx context.Context, stage, key string) (FrozenSubmission, error) {
-	p, root, args := plan.Profile, plan.root, plan.args
+	p, root, args := plan.Entry, plan.root, plan.args
 	source := filepath.Join(stage, "source.tar")
 	ref, err := jobfiles.FreezeSource(ctx, root, p.Source, source)
 	if err != nil {
-		return FrozenSubmission{}, submissionError(64, "profile_source_invalid: cannot snapshot declared source")
+		return FrozenSubmission{}, submissionError(64, "entry_source_invalid: cannot snapshot declared source")
 	}
 	_, afterIdentity, err := jobfiles.IdentifySource(ctx, root, p.Source)
 	if err != nil || afterIdentity != plan.sourceIdentity {
-		return FrozenSubmission{}, submissionError(65, "profile_source_changed: source changed while freezing")
+		return FrozenSubmission{}, submissionError(65, "entry_source_changed: source changed while freezing")
 	}
 	s := p.Spec
 	s.SharedInputs = maps.Clone(s.SharedInputs)
-	s.AuthoringOrigin = myce.OriginProfile
-	if p.Adapter {
-		s.AuthoringOrigin = myce.OriginAdapter
-	}
+	s.AuthoringOrigin = myce.OriginAdapter
 	s.RequireTarget = p.Native == nil
 	s.Files = myce.FileManifest{".myce-source.tar": myce.FileRef(ref)}
-	// All newly frozen profiles prepare source and input overlays on the worker
+	// Every frozen entry prepares source and input overlays on the worker
 	// before prelaunch. Existing receipts retain their frozen wire spec.
 	uploads := map[string]string{"files/.myce-source.tar": "source.tar"}
 	for dest, local := range p.Inputs {
 		if !jobfiles.PortablePath(dest) || dest == ".myce-source.tar" {
-			return FrozenSubmission{}, submissionError(64, "profile_invalid: invalid input name")
+			return FrozenSubmission{}, submissionError(64, "entry_invalid: invalid input name")
 		}
 		if !filepath.IsAbs(local) {
 			local = filepath.Join(root, local)
@@ -335,10 +334,10 @@ func (plan SubmissionPlan) Freeze(ctx context.Context, stage, key string) (Froze
 
 	s.SubmissionKey = key
 	if err := myce.ValidateTargetPortability(s); err != nil {
-		return FrozenSubmission{}, submissionError(64, "profile_invalid: "+err.Error())
+		return FrozenSubmission{}, submissionError(64, "entry_invalid: "+err.Error())
 	}
 	if err = s.Validate(); err != nil {
-		return FrozenSubmission{}, submissionError(64, "profile_invalid: "+err.Error())
+		return FrozenSubmission{}, submissionError(64, "entry_invalid: "+err.Error())
 	}
 	return FrozenSubmission{Spec: s, Uploads: uploads, Extension: p.Native}, nil
 }
@@ -351,7 +350,7 @@ func identifySubmissionFile(ctx context.Context, path string) (myce.FileRef, err
 func freezeSubmissionFile(ctx context.Context, path, dest string, ref myce.FileRef, label string) error {
 	if err := jobfiles.FreezePath(ctx, path, dest, jobfiles.Ref(ref)); err != nil {
 		if errors.Is(err, jobfiles.ErrIntegrity) {
-			return submissionError(65, "profile_input_changed: "+label+" changed while freezing")
+			return submissionError(65, "entry_input_changed: "+label+" changed while freezing")
 		}
 		return err
 	}

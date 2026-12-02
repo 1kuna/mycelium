@@ -13,13 +13,13 @@ import (
 )
 
 func specCommand(args []string, out, errOut io.Writer) error {
-	const usage = "usage: myce spec check [--resolve [--files-from DIR] [--inspect-nas] [--entry NAME] [--platform P] [--json]] FILE|PROFILE"
+	const usage = "usage: myce spec check [--resolve [--files-from DIR] [--inspect-nas] [--entry NAME] [--platform P] [--json]] FILE|ADAPTER"
 	const scope = "Checks static validity only (YAML or JSON); does not check live eligibility, admission or qualification."
 	help := func() {
 		fmt.Fprintln(errOut, usage)
 		fmt.Fprintln(errOut, scope)
 		fmt.Fprintln(errOut, "Offline: no fleet authority, network requests, uploads or fleet changes.")
-		fmt.Fprintln(errOut, "--resolve (job spec, profile or adapter): asks the queue, read-only, which targets can run it and names each missing input or environment with its side and fix. Nothing is submitted, uploaded, built or reserved; submit revalidates.")
+		fmt.Fprintln(errOut, "--resolve (job spec or adapter): asks the queue, read-only, which targets can run it and names each missing input or environment with its side and fix. Nothing is submitted, uploaded, built or reserved; submit revalidates.")
 		fmt.Fprintln(errOut, "Exit codes: 0 valid (or help; with --resolve, at least one eligible target); 1 invalid, unreadable or no eligible target; 2 usage error.")
 	}
 	if len(args) == 1 && (args[0] == "--help" || args[0] == "-h") {
