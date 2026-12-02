@@ -49,7 +49,7 @@ func normalizeResources(s *Spec) error {
 	if n.MinCPUCores < 0 {
 		return reject("job_capacity_invalid", errors.New("needs.min_cpu_cores must be nonnegative"))
 	}
-	if !s.extensionJob() && !n.Platform.Any && len(n.Platform.Required)+len(n.Platform.Preferred) == 0 {
+	if !s.hasVariants() && !n.Platform.Any && len(n.Platform.Required)+len(n.Platform.Preferred) == 0 {
 		switch {
 		case n.CPUCores > 0:
 			// An authored legacy core count without a platform denotes CPU

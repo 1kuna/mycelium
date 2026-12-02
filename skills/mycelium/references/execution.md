@@ -32,13 +32,6 @@ entry with their own `--key`. Set `memory_class: per_item` when items differ
 in size, or `advanced: {exclusive_device: true}` when a job needs the card to
 itself.
 
-## Extension checks
-
-`myce extension check --gpu PLATFORM --device N --digest SHA256 NAME@VERSION`
-runs an exact-digest check on the worker. From elsewhere, submit the useful
-job with `extension: NAME@VERSION` and `extension_digest`; the queue checks the
-target first. Put generated files in `MYCE_EXTENSION_CACHE`.
-
 ## Ephemeral worker data
 
 `advanced: {worker_data: ephemeral}` keeps an offline, non-resumable job's

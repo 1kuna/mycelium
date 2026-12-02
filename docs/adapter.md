@@ -9,7 +9,8 @@ with `myce run --entry NAME`.
 | Reusable project work | `myce init`, then `myce run --entry NAME --wait --out DIR` |
 | A spec built in code | `myce submit job.yaml` or Python `client.submit(spec)` ([jobs](jobs.md)) |
 | A retired profile | [Move it to an entry](#move-profiles-to-entries) |
-| Native implementations per backend, qualified against a recorded baseline | An [extension](#write-an-extension) |
+| Native software with a recipe per backend (CUDA, XPU, Metal, CPU) | An entry with [variants](#entries-with-variants) |
+| A retired extension | [Move it to an entry](#move-extensions-to-entries) |
 
 ## Project instruction file
 
@@ -76,52 +77,10 @@ restriction in `advanced.requirement_reasons`.
 ### Probe a software capability instead of pinning a host
 
 `needs.tools` checks that executables exist (and that `xcodebuild` and `xcrun`
-work, on supporting workers). For anything deeper, such as a library, SDK or
-rendering path, add a qualification check and a recorded baseline to the
-entry; workers where the check fails stay unqualified for it:
-
-```yaml
-entries:
-  app-build:
-    targets: [{os: darwin, arch: arm64, platform: cpu}]
-    needs: {platform: cpu, tools: [xcodebuild, xcrun]}
-    run: {command: [sh, build.sh]}
-    checks:
-      qualification: [sh, '{extension}/scripts/check-xcode.sh']
-    baselines:
-      extension:app-build:
-        input: probes/xcode.input
-        output: probes/xcode.ok
-        measure: exact
-        native: Full Xcode and the iOS Simulator SDK are usable
-        variation: Exact marker after developer-tool and SDK checks pass
-```
-
-```sh
-# scripts/check-xcode.sh
-set -eu
-xcodebuild -version
-sdk="$(xcrun --sdk iphonesimulator --show-sdk-path)"
-test -n "$sdk" && test -d "$sdk"
-printf 'xcode-ios-simulator-ok\n' > "$MYCE_CHECK_OUTPUT"
-```
-
-`probes/xcode.ok` holds `xcode-ios-simulator-ok` and a newline; the input can
-be empty.
-
-#### Report a qualification error
-
-A failing check can print one JSON object on its own log line (at most 512
-bytes, near the end) before exiting nonzero:
-
-```json
-{"code":"native_stage_failed","exception_type":"ModuleNotFoundError","missing_module":"example.renderer"}
-```
-
-`code` is required: lowercase, at most 64 characters, starting with a letter.
-`exception_type` and `missing_module` are optional dotted identifiers. The
-useful job's status then names the check job and these fields. Fix, register a
-new version, and resubmit with a new key.
+work, on supporting workers); machines without them are skipped. For anything
+deeper, such as a library, SDK or rendering path, let the entry's own first
+run on that machine type fail fast: the [coverage finding](#entries-without-targets)
+then keeps the entry off that type until its recipe changes.
 
 ## Run, wait and fetch in one command
 
@@ -242,106 +201,77 @@ its closing appends `/closed`; failures retry the same ID, so deduplicate.
 an alert. Status `health_alerts` lists open and recent problems. The hook gets
 no fleet token.
 
-## Write an extension
+## Entries with variants
 
-An extension teaches Mycelium a **kind of work** or **program type** with one
-native implementation per target, each qualified against a recorded baseline
-before it gets real work. `myce extension init FOLDER` writes a version 1
-skeleton for the local OS and architecture. Use `--name` and `--gpu` to set
-its name and backend. Edit the generated `extension.yaml` to describe the
-app's command, check and outputs.
-
-```yaml
-name: example
-version: '1'
-purpose: Describe the useful work in one sentence.
-platforms: [metal, cuda, xpu]
-kinds: [example-work]
-memory_gb: 2
-host_memory_gb: 1
-setup: [python3, setup.py]
-run: [python3, '{extension}/run.py']
-check: [python3, check.py]
-notes: |
-  Prerequisites, model identity and limitations.
-```
-
-Or compose per-target variants, each with its own environment, command and
-check:
+An entry with `variants` carries one complete recipe per backend: its exact
+target, environments, resource needs, command (with optional sidecars) and
+optional `setup`. The queue runs the variant whose target matches a machine,
+so the same entry runs on CUDA, XPU, Metal or CPU machines with no other
+change ([MY-22](DECISIONS.md#my-22), [MY-27](DECISIONS.md#my-27)).
 
 ```yaml
-variants:
-  - target: {os: linux, arch: amd64, platform: cuda}
-    environments:
-      app: {backend: uv, python: '3.11', lock_file: gpu/requirements.txt}
-    needs: {memory: auto}
-    execution:
-      main:
-        environment: app
-        command: ['{env.app.python}', '{extension}/existing_gpu_app.py']
-    check: [sh, check.sh]
+project: example
+entries:
+  render:
+    source: {directory: tools/render}
+    inputs: {input.json: data/input.json}
+    outputs: {result.json: results}
+    variants:
+      - target: {os: linux, arch: amd64, platform: cuda}
+        environments:
+          app: {backend: uv, python: '3.12', lock_file: env/cuda/requirements.txt}
+        needs: {cpu_cores: 2, memory: auto}
+        setup: ['{env.app.python}', '{source}/fetch_model.py', '{cache}']
+        execution:
+          main:
+            command: ['{env.app.python}', '{source}/run.py', input.json, result.json]
+            environment: app
+            env: {MODEL_DIR: '{cache}/model'}
+      - target: {os: darwin, arch: arm64, platform: metal}
+        environments:
+          app: {backend: uv, python: '3.12', lock_file: env/metal/requirements.txt}
+        needs: {cpu_cores: 2, memory: auto}
+        execution:
+          main:
+            command: ['{env.app.python}', '{source}/run.py', input.json, result.json]
+            environment: app
 ```
 
-- Only regular files, small enough for the queue's memory; models and packages
-  download in `setup` into `MYCE_EXTENSION_CACHE`, once per worker and version.
-- Scripts get `MYCE_EXTENSION_DIR`, `MYCE_EXTENSION_CACHE`, `MYCE_DEVICE`,
-  `MYCE_PLATFORM` and `MYCE_WORK`; argv expands `{extension}`, `{cache}`,
-  `{work}`, `{env.NAME.python}` and `{assets.NAME}` without a shell.
-- New registrations are sandboxed; `isolation: unsandboxed` needs a public
-  `reason`.
-- Editing files means a new version.
+- The source travels as job files, like any entry. `{source}` is its folder in
+  the attempt; `{env.NAME.python}` and `{env.NAME.root}` name a prepared
+  environment; `{cache}` is a per-machine folder that keeps its contents
+  between runs of the same source.
+- Each environment's lock file lives in the source. Machines build it once and
+  reuse it; production preparation takes a core ahead of lower tiers.
+- `setup` runs once per machine, source and environment, before the first
+  command, with `{cache}` writable. Use it for downloads and one-time installs.
+- Commands get `MYCE_SOURCE_DIR`, `MYCE_CACHE_DIR`, `MYCE_DEVICE`,
+  `MYCE_PLATFORM` and `MYCE_WORK` (`extension:NAME`). Arguments after `--` are
+  appended to the main command; `checks.result` wraps it as for plain entries.
+- A variant entry runs sandboxed unless it declares `isolation: unsandboxed`
+  with a `reason` ([native isolation](native-isolation.md)).
+- A variant's `reference: {input_shape, unit, units}` names the work its
+  `workload` declarations measure, so learned memory and duration compare
+  like with like.
 
-### Bundle a native baseline
+## Production on a new machine kind
 
-Record inputs **and actual outputs** on hardware that runs the work natively,
-with allowances from measured variation:
-
-```yaml
-baselines:
-  kind:example-work:
-    input: baseline/input.json
-    output: baseline/native-output.json
-    measure: numeric
-    absolute: 0
-    relative: 0
-    native: Describe the native backend, software, model and precision.
-    variation: Describe the repeated measurements supporting these allowances.
-```
-
-`platform_baselines.PLATFORM.KEY` records a different baseline per backend.
-Never fabricate a baseline or widen an allowance to pass.
-
-## Install and qualify
-
-On the worker, with its queue running:
+Production runs where the project has approved the machine kind for the
+entry's work, `extension:NAME` (MY-19, MY-51). Run the entry as an experiment
+on a machine of the new kind, compare its outputs with your reference, then
+approve that kind:
 
 ```sh
-myce extension add ./extensions/example
-myce extension check --gpu xpu --device 0 example@1     # --gpu cpu without --device for CPU
-myce extension list --gpu xpu --device 0
+myce run --entry render --class experiment --wait --out check-output
+# compare check-output with the reference by your project's criteria
+myce parity add --project example --work extension:render --evidence JOB_ID
+myce parity list --project example
 ```
 
-`add` registers the frozen folder (identical re-adds are no-ops). `check` runs
-setup and the qualification check through the worker; `--timeout` (default 10
-minutes) bounds each check's execution, and a check gets an hour to start. A
-check that never started leaves the earlier result unchanged. On failure the
-CLI prints the check log path; fix, bump the version, add and check again.
-`myce portability --extension NAME@VERSION` lists uncovered targets.
-
-Jobs then name the work, not a command:
-
-```yaml
-name: useful-work
-project: demo
-kind: example-work
-args: [--input, input.json, --output, output.json]
-inputs: {input.json: inputs/input.json}
-outputs: {output.json: results}
-```
-
-(or `program: {type: pytorch-script, file: train.py, args: [...]}`). Mycelium
-picks a qualified implementation and records its exact name, version and digest
-on every attempt. Production widening needs output parity on each target.
+With an approval list, production runs only on the listed kinds and status
+shows `production_parity_kind` elsewhere. An entry with more than one variant
+needs an approval before production runs on any kind (`production_parity`).
+An entry with one variant and no list runs where that variant matches.
 
 ## Move profiles to entries
 
@@ -398,14 +328,58 @@ from the same working directory as before, since relative paths resolve
 from there. Until the tool changes, `myce adapter convert --profile FILE --out
 FILE.adapter.yaml --apply` converts one generated file the same way.
 
-`myce adapter convert --extension DIR` turns an extension folder into an
-entry the same way. Extension-only conversion needs `--project`. Conversion
-never overwrites a file, switches callers or changes saved jobs.
+Conversion never overwrites a file, switches callers or changes saved jobs.
+
+## Move extensions to entries
+
+Extensions are retired ([MY-69](DECISIONS.md#my-69)): `myce extension` no
+longer exists and the queue registers nothing. For one release, a job that
+names an already registered extension (`extension: NAME@VERSION`, or the
+Python client's `run`) still runs: the queue translates it into the entry job
+that registration describes, keeping its environments, learned memory and
+production approvals. A registration without exact OS/arch/platform variants,
+one with `assets`, and any `kind`, `program` or `extension_check` selector
+are refused with `extension_retired` and the convert command. Convert each
+extension once, from the project root:
+
+1. Convert the folder. The first command prints the plan, the second writes
+   it:
+
+   ```sh
+   myce adapter convert --extension path/to/extension --project PROJECT --out .mycelium/converted.yaml
+   myce adapter convert --extension path/to/extension --project PROJECT --out .mycelium/converted.yaml --apply
+   ```
+
+   The entry key is the extension's name, so its work identity stays
+   `extension:NAME` and existing production approvals keep applying.
+   Variants, environments, setup, isolation and outputs carry over; `{extension}`
+   becomes `{source}`; `check`, `baselines` and `quality` are dropped, since
+   production parity replaces per-machine qualification. A legacy extension
+   without variants needs `--target OS/ARCH/PLATFORM` for each backend.
+2. Move the entry under `entries:` in `.mycelium/adapter.yaml` and delete
+   `converted.yaml`. Keep the extension folder as the entry's `source`, or move
+   it and update `source.directory`.
+3. Replace each caller:
+
+   | Before | After |
+   | --- | --- |
+   | `myce extension add DIR` then a job with `extension: NAME@VERSION` | `myce run --entry NAME` (new source versions need no registration) |
+   | Python `client.run("NAME@VERSION", inputs=..., ...)` | Python `client.run_entry("NAME", ...)` |
+   | `myce extension check` | an experiment run, then `myce parity add` ([parity](#production-on-a-new-machine-kind)) |
+   | job `inputs`, `args`, `workload`, `fan_out` | the same fields on the entry or its caller |
+
+4. Check `myce parity list --project PROJECT` still shows the
+   `extension:NAME` kinds production needs, then run one experiment through the
+   entry on each production kind before the next production window.
+
+A converted entry's source digest is new, so its learned memory starts from
+its first runs, as a new extension version always did. Queued and running jobs
+are not affected.
 
 ## Debug a failed job
 
 `myce status`, then `myce logs ID` (`--follow` for live output; any unique
-prefix of at least 8 characters works). Common causes: editing files under a
-frozen version, an unpaired lock, absolute input paths, fixed ports, a bare
+prefix of at least 8 characters works). Common causes: an
+unpaired lock, absolute input paths, fixed ports, a bare
 `python3` instead of `{env.NAME.python}`, or changing a spec under an existing
 key. Never weaken a check to get green.

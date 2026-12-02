@@ -1,13 +1,14 @@
 package myce
 
 const (
-	OriginUnknown        = "unknown"
-	OriginProfile        = "profile"
-	OriginAdapter        = "adapter"
-	OriginJobSpec        = "job_spec"
-	OriginAPI            = "api"
-	OriginPython         = "python"
-	OriginCommand        = "command"
+	OriginUnknown = "unknown"
+	OriginProfile = "profile"
+	OriginAdapter = "adapter"
+	OriginJobSpec = "job_spec"
+	OriginAPI     = "api"
+	OriginPython  = "python"
+	OriginCommand = "command"
+	// Historical labels on previous-release jobs.
 	OriginExtension      = "extension"
 	OriginExtensionCheck = "extension_check"
 	OriginFanOutChild    = "fan_out_child"
@@ -26,9 +27,6 @@ func (s Spec) Origin() string {
 }
 
 func submittedOrigin(s Spec) string {
-	if s.ExtensionCheck != nil {
-		return OriginExtensionCheck
-	}
 	if s.AuthoringOrigin == "" {
 		return OriginAPI
 	}

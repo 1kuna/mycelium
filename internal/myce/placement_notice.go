@@ -22,7 +22,6 @@ type recipeAlert struct {
 }
 
 func (q *Queue) placementDiagnostics(snapshot planner.Snapshot, plan planner.Plan, scan *placementScan) map[string]placementReceipt {
-	defer q.memoizeExtensionQualifications(nil)()
 	readable := false
 	for _, m := range scan.machines {
 		if m.Replacement != nil || q.maintenanceBlocked(hostID(m)) {
@@ -133,7 +132,7 @@ func placementRequeue(j *Job) string {
 }
 
 func canHavePlacementNotice(j *Job) bool {
-	if j.PlacementNotice != nil || j.Spec.ExtensionCheck != nil || j.Spec.Origin() == OriginFanOutChild ||
+	if j.PlacementNotice != nil || j.Spec.Origin() == OriginFanOutChild ||
 		!dependencyReady(j) || j.Attempt > 0 && !j.ReleaseConfirmed || fanOutDispatchedHold(j) != nil {
 		return false
 	}
@@ -151,7 +150,7 @@ func (q *Queue) placementNotice(j *Job, scan *placementScan) *PlacementNotice {
 	for _, m := range scan.machines {
 		if !scan.live[m.ID] || m.Gone || m.Leaving || m.Disabled != "" ||
 			q.maintenanceBlocked(hostID(m)) || j.Spec.Needs.cpuOnly() && m.GPU != "cpu" ||
-			!j.Spec.Needs.cpuOnly() && !j.Spec.extensionJob() && m.GPU == "cpu" && !j.Spec.cpuFallback() {
+			!j.Spec.Needs.cpuOnly() && !j.Spec.hasVariants() && m.GPU == "cpu" && !j.Spec.cpuFallback() {
 			continue
 		}
 		probe, settings, fixes := q.placementNoticeProbe(j, m)
@@ -189,7 +188,7 @@ func (q *Queue) placementNoticeProbe(j *Job, m *Machine) (Job, []string, []strin
 		settings = append(settings, setting)
 		fixes = append(fixes, fix)
 	}
-	if !s.allowsMachine(m.ID) && s.ExtensionCheck == nil {
+	if !s.allowsMachine(m.ID) {
 		if !machineAllowed(s.AllowedMachines, m.ID) {
 			fix := "Add a qualified allowed worker if architecture or residency still requires this pin. Otherwise remove allowed_machines and requirement_reasons.host."
 			if field := workerLocalPlacementPath(*s); field != "" {
@@ -207,7 +206,7 @@ func (q *Queue) placementNoticeProbe(j *Job, m *Machine) (Job, []string, []strin
 		add("targets", "Verify the full workload on "+label+" before adding that target. For a real restriction, provide an idle worker on a permitted target.")
 		s.Targets = nil
 	}
-	if !extensionBackendAllowed(j, m.GPU) || !s.extensionJob() && !s.platformFits(m.GPU) {
+	if !variantBackendAllowed(j, m.GPU) || !s.hasVariants() && !s.platformFits(m.GPU) {
 		add("needs.platform", "Qualify a "+m.GPU+" implementation and add that backend, or provide an idle worker with the required backend.")
 		s.Needs.Platform = Platform{Required: []string{m.GPU}}
 		// Only this diagnostic probe may set aside the backend reason.

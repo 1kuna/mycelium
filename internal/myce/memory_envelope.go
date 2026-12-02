@@ -349,7 +349,7 @@ func mergeMemoryPeaks(old, next *AttemptMemoryPeak) *AttemptMemoryPeak {
 
 // Size qualified target copies in dispatch order, leaving the queued job intact.
 func (q *Queue) memoryCandidates(j *Job, m *Machine) []*Job {
-	candidates := extensionJobs(j, m, true)
+	candidates := variantJobs(j, m)
 	for i, candidate := range candidates {
 		if candidate.State == "running" || candidate.State == "stopping" {
 			continue
@@ -384,14 +384,15 @@ func (q *Queue) memoryCandidateOwned(j *Job, m *Machine) *Job {
 	return q.applyPooledSize(j, m, q.resolvePooledSize(j, m))
 }
 
-func memoryConfiguration(needs ResourceNeeds, args []string, program *Program) string {
+func memoryConfiguration(needs ResourceNeeds, args []string) string {
 	needs.Memory, needs.MemoryGB, needs.HostMemoryGB = "", 0, 0
 	needs.Platform, needs.GPU = Platform{}, nil
+	// Program stays null so learned memory keeps its identity (retired program jobs).
 	return identityHash(struct {
 		Needs   ResourceNeeds
 		Args    []string
-		Program *Program
-	}{needs, args, program})
+		Program *struct{}
+	}{needs, args, nil})
 }
 
 // RAM and VRAM have independent locality: sibling cards share the host pool,

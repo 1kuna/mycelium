@@ -87,7 +87,7 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 		respond(w, map[string]bool{"referenced": a.Queue.environmentReferenced(r.Context(), key)}, nil)
 	})
 	mux.HandleFunc("GET /api/portability", func(w http.ResponseWriter, r *http.Request) {
-		report, err := a.Queue.Portability(PortabilityRequest{Extension: r.URL.Query().Get("extension"), Project: r.URL.Query().Get("project")}, r.Context())
+		report, err := a.Queue.Portability(PortabilityRequest{Project: r.URL.Query().Get("project")}, r.Context())
 		respondOperation(w, report, err, "portability_invalid")
 	})
 	mux.HandleFunc("POST /api/portability", func(w http.ResponseWriter, r *http.Request) {
@@ -130,22 +130,10 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 		respond(w, owners, err)
 	})
 	a.registerAttemptFiles(mux)
+	// Previous-release clients registering an extension get the convert command.
 	mux.HandleFunc("POST /api/extensions", func(w http.ResponseWriter, r *http.Request) {
-		var e Extension
-		if !decode(w, r, &e) {
-			return
-		}
-		if err := a.Queue.AddExtension(e, r.Context()); err != nil {
-			respondOperation(w, nil, err, "extension_invalid")
-			return
-		}
-		respond(w, ExtensionRegistration{OK: true, Warnings: a.Queue.extensionRegistrationWarnings(e, r.Context())}, nil)
+		respond(w, nil, extensionRetired("", "", "nothing registers extensions any more"))
 	})
-	mux.HandleFunc("GET /api/extensions/{digest}", func(w http.ResponseWriter, r *http.Request) {
-		e, err := a.Queue.extensionByDigest(r.PathValue("digest"), r.Context())
-		respondOperation(w, e, err, "extension_unknown")
-	})
-	mux.HandleFunc("GET /api/extensions", func(w http.ResponseWriter, r *http.Request) { respond(w, a.Queue.Extensions(r.Context()), nil) })
 	mux.HandleFunc("GET /api/usage", func(w http.ResponseWriter, r *http.Request) {
 		d, e := time.ParseDuration(r.URL.Query().Get("since"))
 		if e != nil || d <= 0 {
@@ -1040,7 +1028,7 @@ func requestDecodeRefused(err error) bool {
 
 // These POSTs change nothing, or replay identically (an extension registration
 // is keyed by its digest), so overload refusals retry under Retry-After.
-var replaySafePost = map[string]bool{"/api/resolve": true, "/api/files/preflight": true, "/api/extensions": true}
+var replaySafePost = map[string]bool{"/api/resolve": true, "/api/files/preflight": true}
 
 func (c Client) callOnce(ctx context.Context, method, path string, in, out any) error {
 	return c.queueRequestClient().callOnceShared(ctx, method, path, in, out, "")
@@ -1246,7 +1234,7 @@ func (c Client) callOnceShared(ctx context.Context, method, path string, in, out
 			// These endpoints return their own sanitized validation reasons.
 			specificValidation := method == http.MethodPost && (path == "/api/jobs" || path == completionSubmitPath || path == "/api/resolve" ||
 				body.Code == "file_release_invalid" && (path == "/api/files/release/plan" || path == "/api/files/release/apply" || path == "/api/files/release/claim"))
-			if message := rejectionMessages[body.Code]; message != "" && body.Code != "extension_version_conflict" && body.Code != "policy_revision_conflict" && body.Code != "shared_input_cache_capacity" && !specificValidation {
+			if message := rejectionMessages[body.Code]; message != "" && body.Code != "extension_retired" && body.Code != "policy_revision_conflict" && body.Code != "shared_input_cache_capacity" && !specificValidation {
 				e.Message = message
 			}
 		}

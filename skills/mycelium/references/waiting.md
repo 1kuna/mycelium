@@ -84,7 +84,7 @@ capacity. Python: `client.open_production_lease(...)` and
 
 ## Reservations
 
-For isolated validation, use `myce extension check --reserve` or
+For isolated validation, use
 `myce reserve add SELECTOR --job JOB_ID --owner OWNER --reason TEXT`, not a
 pause or higher class. `myce reserve list` shows them.
 

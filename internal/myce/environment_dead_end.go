@@ -5,7 +5,7 @@ package myce
 // temporary admission pressure are not negative evidence. This uses the same
 // frozen variants and environment identities as preparation, without live room.
 func (q *Queue) environmentDeadEnd(j *Job) string {
-	if j.Spec.Environment.Key() == "" && len(j.EnvironmentRecipes) == 0 && len(j.Extensions) == 0 && j.CommandDiscovery == nil {
+	if j.Spec.Environment.Key() == "" && len(j.EnvironmentRecipes) == 0 && len(j.Spec.Variants) == 0 && j.CommandDiscovery == nil {
 		return ""
 	}
 	for _, id := range j.Spec.AllowedMachines {
@@ -26,12 +26,8 @@ func (q *Queue) environmentDeadEnd(j *Job) string {
 			return ""
 		}
 		for _, m := range q.placementTargets(owner) {
-			for _, candidate := range extensionJobs(j, m, false) {
+			for _, candidate := range variantJobs(j, m) {
 				probe := *candidate
-				if len(probe.Extensions) > 0 {
-					// Only the native check may use unqualified frozen files.
-					probe.Spec.ExtensionCheck = &ExtensionCheckRequest{Work: j.Spec.workType()}
-				}
 				if !memorySizingTargetShapeFits(&probe, m) || probe.Spec.Needs.cpuOnly() != (m.GPU == "cpu") {
 					continue
 				}
@@ -63,9 +59,9 @@ func (q *Queue) environmentDeadEnd(j *Job) string {
 			}
 		}
 	}
-	// Extension coverage already distinguishes absent devices from unsupported
+	// Variant coverage already distinguishes absent devices from unsupported
 	// targets. Do not turn that unknown-inventory wait into a preparation failure.
-	if !known || j.Spec.extensionJob() && !compatible {
+	if !known || j.Spec.hasVariants() && !compatible {
 		return ""
 	}
 	if failed {

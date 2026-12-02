@@ -20,9 +20,9 @@ type Workload struct {
 	Units      float64 `json:"units" yaml:"units"`
 }
 
-func (w Workload) valid() bool { return extensionName.MatchString(w.InputShape) && validRate(w.Units) }
+func (w Workload) valid() bool { return workName.MatchString(w.InputShape) && validRate(w.Units) }
 func (r WorkReference) valid() bool {
-	return (Workload{InputShape: r.InputShape, Units: r.Units}).valid() && extensionName.MatchString(r.Unit)
+	return (Workload{InputShape: r.InputShape, Units: r.Units}).valid() && workName.MatchString(r.Unit)
 }
 
 // ObservationKey contains no private input paths or application-specific data.
@@ -131,7 +131,7 @@ type WorkTiming struct {
 func validRate(v float64) bool { return v > 0 && !math.IsNaN(v) && !math.IsInf(v, 0) }
 
 func plainCommandWork(s Spec) bool {
-	return !s.extensionJob() && s.Workload == nil && len(s.Run.Command) > 0
+	return !s.hasVariants() && s.Workload == nil && len(s.Run.Command) > 0
 }
 
 func (q *Queue) workObservationKey(j *Job) (*ObservationKey, string) {
@@ -145,7 +145,7 @@ func (q *Queue) workObservationKey(j *Job) (*ObservationKey, string) {
 		serial.Batch = nil
 		return q.workObservationKey(&serial)
 	}
-	if j.Spec.ExtensionCheck != nil && j.Spec.Needs.Memory != "auto" || j.Spec.ExtensionCheck == nil && j.Spec.Workload == nil && !plainCommandWork(j.Spec) {
+	if j.Spec.Workload == nil && !plainCommandWork(j.Spec) {
 		return nil, "workload/reference metadata unavailable"
 	}
 	if j.Spec.Resumable && j.Attempt > 1 {
@@ -176,40 +176,31 @@ func (q *Queue) workObservationKey(j *Job) (*ObservationKey, string) {
 		return nil, "owner availability withdrawn"
 	}
 	if plainCommandWork(j.Spec) {
-		key, reason := referenceObservationKey(Extension{}, m, WorkReference{}, profileMemoryIdentity(j), j.Spec.Needs, j.Spec.Args, j.Spec.Program, component, hardware)
+		key, reason := referenceObservationKey("", nil, m, WorkReference{}, profileMemoryIdentity(j), j.Spec.Needs, j.Spec.Args, component, hardware)
 		key.Environment = environmentKey(j, m)
 		return key, reason
 	}
-	e := qualifiedExtension(j, m)
-	if e == nil || m.ExtensionFingerprint == "" {
-		return nil, "qualified reference unavailable"
-	}
-	v := e.variant(machineTarget(m))
-	if v == nil {
+	v := jobVariant(j, m)
+	if v == nil || m.ExtensionFingerprint == "" {
 		return nil, "variant reference unavailable"
 	}
-	ref, ok := v.References[j.Spec.workType()]
-	if !ok || j.Spec.ExtensionCheck == nil && ref.InputShape != j.Spec.Workload.InputShape {
+	if v.Reference == nil || v.Reference.InputShape != j.Spec.Workload.InputShape {
 		return nil, "input shape has no matching reference"
 	}
-	key, reason := referenceObservationKey(*e, m, ref, j.Spec.workType(), j.Spec.Needs, j.Spec.Args, j.Spec.Program, component, hardware)
-	if key != nil {
-		key.Check = j.Spec.ExtensionCheck != nil
-	}
-	return key, reason
+	return referenceObservationKey(variantDigest(j.Spec), v, m, *v.Reference, j.Spec.workType(), j.Spec.Needs, j.Spec.Args, component, hardware)
 }
 
 // Plain auto-memory commands are comparable by project, name, run, environment
 // and inputs, so an omitted memory figure can be learned (#585).
 func plainMemoryWork(s Spec) bool {
-	return profileMemoryWork(s) || !s.extensionJob() && s.Needs.Memory == "auto" && s.Name != "" && s.Project != ""
+	return profileMemoryWork(s) || !s.hasVariants() && s.Needs.Memory == "auto" && s.Name != "" && s.Project != ""
 }
 
 // myce run --entry already supplies its YAML name, project, target requirement and
 // reserved source manifest entry.
 func profileMemoryWork(s Spec) bool {
 	_, source := s.Files[".myce-source.tar"]
-	return !s.extensionJob() && s.RequireTarget && source && s.Name != "" && s.Project != ""
+	return !s.hasVariants() && s.RequireTarget && source && s.Name != "" && s.Project != ""
 }
 
 func profileMemoryIdentity(j *Job) string {
@@ -219,7 +210,7 @@ func profileMemoryIdentity(j *Job) string {
 func profileMemoryIdentityForConfiguration(j *Job, configuration string) string {
 	if configuration == "" {
 		s := j.Spec
-		configuration = memoryConfiguration(s.Needs, s.Args, s.Program)
+		configuration = memoryConfiguration(s.Needs, s.Args)
 	}
 	if j.planningMemoryIdentity != "" && j.planningMemoryConfiguration == configuration {
 		return j.planningMemoryIdentity
@@ -231,11 +222,11 @@ func profileMemoryIdentityForConfiguration(j *Job, configuration string) string 
 // identity outside that mutex, preserving the existing keys for learned work.
 func (j *Job) preparePlanningIdentities() {
 	j.planningCPUWork = cpuWorkIdentity(j)
-	if j.Spec.extensionJob() || j.Spec.FanOut != nil || len(j.Spec.Files) == 0 || j.Spec.ProfileMemory != "" {
+	if j.Spec.hasVariants() || j.Spec.FanOut != nil || len(j.Spec.Files) == 0 || j.Spec.ProfileMemory != "" {
 		return
 	}
 	s := j.Spec
-	configuration := memoryConfiguration(s.Needs, s.Args, s.Program)
+	configuration := memoryConfiguration(s.Needs, s.Args)
 	j.planningMemoryIdentity = plainMemoryIdentity(j, configuration)
 	j.planningMemoryConfiguration = configuration
 }
@@ -264,7 +255,7 @@ func plainMemoryIdentity(j *Job, configuration string) string {
 	}{s.Project, s.Name, configuration, s.Run, s.Environment, j.EnvironmentRecipes, inputs})
 }
 
-func referenceObservationKey(e Extension, m *Machine, ref WorkReference, work string, needs ResourceNeeds, args []string, program *Program, component, hardware string) (*ObservationKey, string) {
+func referenceObservationKey(digest string, v *Variant, m *Machine, ref WorkReference, work string, needs ResourceNeeds, args []string, component, hardware string) (*ObservationKey, string) {
 	power, mode := "", ""
 	if p := m.CapabilityProfile; p != nil && p.Availability != nil {
 		power, mode = p.Availability.Signals.Power, p.Availability.Mode
@@ -281,18 +272,18 @@ func referenceObservationKey(e Extension, m *Machine, ref WorkReference, work st
 		Arguments                                     string
 	}{needs, m.CPUReserveCores, m.configuredCPUAllowance(), m.EffectiveHostMemoryBudgetGB, m.TotalMemoryGB, m.ReservedMemoryGB, power, mode, identityHash(struct {
 		Args    []string
-		Program *Program
-	}{args, program})})
-	return &ObservationKey{Work: work, ExtensionDigest: e.Digest, Target: machineTarget(m), Reference: ref,
+		Program *struct{} // Retired program jobs; null keeps learned identities.
+	}{args, nil})})
+	return &ObservationKey{Work: work, ExtensionDigest: digest, Target: machineTarget(m), Reference: ref,
 		Host: hostID(m), Component: component, Hardware: hardware, Fingerprint: m.ExtensionFingerprint,
-		Environment: extensionEnvironmentIdentity(e, m), Allowance: observationAllowance(m), Configuration: configuration, Concurrency: 1, BatchSize: 1}, ""
+		Environment: variantEnvironmentIdentity(v), Allowance: observationAllowance(m), Configuration: configuration, Concurrency: 1, BatchSize: 1}, ""
 }
 
 func (q *Queue) beginWorkTiming(j *Job) {
 	if j != nil && q.s.Jobs[j.ID] == j {
 		q.touchJob(j.ID)
 	}
-	if j.Spec.Workload == nil && !plainCommandWork(j.Spec) && !(j.Spec.ExtensionCheck != nil && j.Spec.Needs.Memory == "auto") {
+	if j.Spec.Workload == nil && !plainCommandWork(j.Spec) {
 		return
 	}
 	placement := ""
@@ -301,7 +292,7 @@ func (q *Queue) beginWorkTiming(j *Job) {
 	}
 	key, reason := q.workObservationKey(j)
 	j.Timing = &WorkTiming{Execution: Execution{ID: j.ID, Attempt: j.Attempt}, Machine: j.Machine, Session: j.Session, Key: key, Reason: reason, PlacementReason: placement}
-	if key == nil || reason != "" || j.Spec.ExtensionCheck != nil {
+	if key == nil || reason != "" {
 		return
 	}
 	if seconds, ok := q.lastAcceptedSeconds(key); ok {
@@ -364,7 +355,7 @@ func (q *Queue) putWorkObservation(id string, point WorkObservation) {
 func (q *Queue) recordWorkObservation(j *Job, r Result, _ ...any) {
 	t := j.Timing
 	if t == nil || t.Key == nil || j.StartedAt == nil || r.ReleasePending ||
-		j.State != "running" || r.Interrupted || r.OutOfMemory || r.Forced || j.Spec.ExtensionCheck != nil {
+		j.State != "running" || r.Interrupted || r.OutOfMemory || r.Forced {
 		return
 	}
 	q.validateWorkTiming(j)

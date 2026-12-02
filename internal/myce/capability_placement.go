@@ -46,7 +46,7 @@ func capabilityUnavailableReason(m *Machine) string {
 }
 
 func capabilityFits(j *Job, m *Machine) bool {
-	if !j.Spec.extensionJob() && !j.Spec.Needs.cpuOnly() {
+	if !j.Spec.hasVariants() && !j.Spec.Needs.cpuOnly() {
 		return true
 	}
 	accelerator, system, ok := jobCapabilityCapacity(j, m)

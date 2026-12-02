@@ -94,13 +94,9 @@ func nativeSidecarCount(j *Job, m *Machine) int {
 	if len(j.Spec.Run.Sidecars) > 0 {
 		return len(j.Spec.Run.Sidecars)
 	}
-	if m != nil && j.Extension != nil {
-		for _, e := range j.Extensions {
-			if e.Digest == j.Extension.Digest {
-				if v := e.variant(machineTarget(m)); v != nil {
-					return len(v.Execution.Sidecars)
-				}
-			}
+	if m != nil {
+		if v := jobVariant(j, m); v != nil {
+			return len(v.Execution.Sidecars)
 		}
 	}
 	return 0
@@ -473,12 +469,6 @@ func (w Worker) startNativeGroup(s *workerStore, j Job, reservation nativeLaunch
 				r = finalizationResult(r, "log_persistence", "", persist, true)
 				zero := 0
 				r.ExecutionCause.Finalization.CommandExitCode = &zero
-			}
-		}
-		if j.Spec.Program != nil {
-			main := g.members[len(g.members)-1]
-			if main.cmd != nil {
-				collectProgramUsage(&r, main.cmd.ProcessState, programUsageFile(g.dir, identity))
 			}
 		}
 		// Control delivery can record a priority stop while cleanup drains the

@@ -3,6 +3,7 @@ package myce
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"syscall"
 	"testing"
 )
@@ -13,7 +14,7 @@ import (
 func TestQueueCatalogRollbackAndRestart(t *testing.T) {
 	q, clock := fixture(t)
 	peak := 3.0
-	e := fakeExtension(t)
+	e := Extension{Name: "example", Version: "1", Digest: strings.Repeat("d", 64), Run: []string{"run"}}
 	if err := q.update(func() error {
 		q.touchCatalog("work_observations/curve")
 		q.touchCatalog("extensions/example")

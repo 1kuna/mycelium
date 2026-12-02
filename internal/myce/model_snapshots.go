@@ -122,7 +122,7 @@ func validateModelSnapshots(s Spec) error {
 	if len(s.ModelSnapshots) == 0 {
 		return nil
 	}
-	if s.extensionJob() {
+	if s.hasVariants() {
 		return errors.New("model snapshots require a plain batch command")
 	}
 	for name, m := range s.ModelSnapshots {

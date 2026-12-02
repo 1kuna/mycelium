@@ -45,7 +45,7 @@ type entryCoverageRecord struct {
 // still run without targets but do not learn coverage: a requeue there would
 // restart the whole parent rather than one attempt.
 func deriveEntryCoverage(s Spec, recipes map[string]EnvironmentRecipe, discovery *CommandDiscovery) *EntryCoverage {
-	if s.extensionJob() || !s.RequireTarget || len(s.Targets) > 0 || discovery != nil || s.ProfileMemory == "" || s.Name == "" || s.FanOut != nil ||
+	if s.hasVariants() || !s.RequireTarget || len(s.Targets) > 0 || discovery != nil || s.ProfileMemory == "" || s.Name == "" || s.FanOut != nil ||
 		s.AuthoringOrigin != OriginAdapter && s.AuthoringOrigin != OriginProfile {
 		return nil
 	}

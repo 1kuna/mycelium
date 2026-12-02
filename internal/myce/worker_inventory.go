@@ -2,6 +2,7 @@ package myce
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"math"
 	"os"
@@ -29,7 +30,7 @@ type MachineDevice struct {
 	Models                []ModelSlot        `json:"models,omitempty"`
 	Releases              []HostRelease      `json:"releases,omitempty"`
 	ExtensionFingerprint  string             `json:"extension_fingerprint,omitempty"`
-	ExtensionReports      []ExtensionReport  `json:"extension_reports,omitempty"`
+	ExtensionReports      []json.RawMessage  `json:"extension_reports,omitempty"` // Previous-release workers; ignored.
 	ID                    string             `json:"id"`
 	Platform              string             `json:"platform"`
 	Identity              string             `json:"identity"`

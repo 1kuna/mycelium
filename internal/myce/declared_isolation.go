@@ -35,35 +35,15 @@ func ValidateNativeIsolation(mode, reason string) error {
 	return nil
 }
 
-func (e Extension) unsandboxedReason() string {
-	if e.Isolation == "unsandboxed" {
-		return e.Reason
-	}
-	if e.Isolation == "" && !e.SandboxDefault {
-		return legacyIsolationReason
-	}
-	return ""
-}
-
-// Frozen registrations, never a caller's job override, own extension policy.
-// Placement evaluates one candidate; queued status may describe alternatives.
 func nativeUnsandboxedReasons(j *Job) []string {
 	if j.Spec.ephemeral() {
 		return nil
 	}
 	var reasons []string
-	if j.Spec.extensionJob() {
-		for _, e := range j.Extensions {
-			if j.State != "queued" && j.Extension != nil && j.Extension.Digest != e.Digest {
-				continue
-			}
-			if reason := e.unsandboxedReason(); reason != "" {
-				reasons = append(reasons, reason)
-			}
-		}
-	} else if j.Spec.Isolation == "unsandboxed" {
+	if j.Spec.Isolation == "unsandboxed" {
 		reasons = append(reasons, j.Spec.Reason)
-	} else if j.Spec.Isolation == "" {
+	} else if j.Spec.Isolation == "" && !j.Spec.hasVariants() {
+		// Entry variants keep the sandboxed default extensions had.
 		reasons = append(reasons, plainNativeIsolationReason)
 	}
 	slices.Sort(reasons)
@@ -72,31 +52,15 @@ func nativeUnsandboxedReasons(j *Job) []string {
 
 func nativeUnsandboxed(j *Job) bool { return len(nativeUnsandboxedReasons(j)) > 0 }
 
-// Placement evaluates every queued candidate registration; a started attempt
-// follows its selected one.
 func nativeCIRequired(j *Job) bool {
-	if j.Spec.ephemeral() {
-		return true
-	}
-	if !j.Spec.extensionJob() {
-		return j.Spec.Isolation == nativeIsolationCI
-	}
-	for _, e := range j.Extensions {
-		if j.State != "queued" && j.Extension != nil && j.Extension.Digest != e.Digest {
-			continue
-		}
-		if e.Isolation == nativeIsolationCI {
-			return true
-		}
-	}
-	return false
+	return j.Spec.ephemeral() || j.Spec.Isolation == nativeIsolationCI
 }
 
 func jobNativeIsolationStatus(j *Job) string {
-	// Observation projection removes the executable and frozen registrations.
-	// Its retained diagnostic is authoritative even when empty (sandboxed);
+	// Observation projection removes the executable and variants. Its
+	// retained diagnostic is authoritative even when empty (sandboxed);
 	// absence of a redacted declaration is not a plain-native default.
-	if len(j.Spec.Run.Command) == 0 && j.Spec.Execution == nil && len(j.Extensions) == 0 {
+	if len(j.Spec.Run.Command) == 0 && j.Spec.Execution == nil && len(j.Spec.Variants) == 0 {
 		return j.Isolation
 	}
 	if reasons := nativeUnsandboxedReasons(j); len(reasons) > 0 {

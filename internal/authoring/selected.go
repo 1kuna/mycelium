@@ -14,13 +14,12 @@ import (
 )
 
 // SelectedEntry is one adapter entry lowered for resolve and submission:
-// the header's project applied, defaults filled and a native recipe built.
+// the header's project applied, defaults filled and its variants built.
 type SelectedEntry struct {
 	myce.Spec
 	Source      jobfiles.Source
 	Check       []string
 	MemoryClass string
-	Native      *myce.Extension
 }
 
 var advancedNoted sync.Map
@@ -48,9 +47,5 @@ func Digest(value any) string {
 }
 
 func (p SelectedEntry) PlacementAdvisories() []string {
-	var variants []myce.ExtensionVariant
-	if p.Native != nil {
-		variants = p.Native.Variants
-	}
-	return myce.PlacementAdvisories(p.Spec, p.RequirementReasons, variants...)
+	return myce.PlacementAdvisories(p.Spec, p.RequirementReasons)
 }

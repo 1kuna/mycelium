@@ -64,13 +64,13 @@ func validateYieldContract(s Spec) error {
 	if !s.Resumable && !s.Preemptible {
 		return errors.New("resume_compatibility requires resumable or preemptible work")
 	}
-	if !extensionName.MatchString(r.CheckpointFormat) || !extensionName.MatchString(r.ResultContract) || len(r.Targets) == 0 {
+	if !workName.MatchString(r.CheckpointFormat) || !workName.MatchString(r.ResultContract) || len(r.Targets) == 0 {
 		return errors.New("resume_compatibility requires checkpoint_format, result_contract and proven exact targets")
 	}
 	seen := map[ExecutionTarget]bool{}
 	for _, p := range r.Targets {
 		t := p.Target
-		if !extensionName.MatchString(t.OS) || !extensionName.MatchString(t.Arch) || !validGPU(t.Platform) || seen[t] || strings.TrimSpace(p.Environment) == "" || !extensionName.MatchString(p.ResultCheck) {
+		if !workName.MatchString(t.OS) || !workName.MatchString(t.Arch) || !validGPU(t.Platform) || seen[t] || strings.TrimSpace(p.Environment) == "" || !workName.MatchString(p.ResultCheck) {
 			return errors.New("resume targets require unique exact OS/arch/platform, environment identity (none or qualified for native recipes), and a result_check evidence identifier")
 		}
 		seen[t] = true
@@ -79,7 +79,7 @@ func validateYieldContract(s Spec) error {
 }
 
 func finiteYieldJob(j *Job) bool {
-	return j.Spec.Needs.Model == "" && j.Spec.FanOut == nil && j.Batch == nil && j.Spec.ExtensionCheck == nil
+	return j.Spec.Needs.Model == "" && j.Spec.FanOut == nil && j.Batch == nil
 }
 func (q *Queue) yieldContractMatches(j *Job, m *Machine) bool {
 	if j.Spec.Needs.cpuOnly() {
@@ -90,7 +90,7 @@ func (q *Queue) yieldContractMatches(j *Job, m *Machine) bool {
 		return false
 	}
 	environment := environmentKey(j, m)
-	if j.Spec.extensionJob() {
+	if j.Spec.hasVariants() {
 		environment = "qualified"
 	} else if environment == "" {
 		environment = "none"
@@ -112,11 +112,6 @@ func (q *Queue) scarceDemandHost(j *Job) (string, string) {
 		return "", ""
 	}
 	reasons := j.Spec.RequirementReasons
-	for _, e := range j.Extensions {
-		if len(reasons) == 0 {
-			reasons = e.RequirementReasons
-		}
-	}
 	var os, arch []string
 	hard := false
 	for k, v := range reasons {
@@ -253,7 +248,7 @@ func (q *Queue) yieldHasTurnBeforeCalls(j *Job, m *Machine) bool {
 }
 
 func (q *Queue) scarceYieldPlan(d *Job, m *Machine) (*placementPlan, string) {
-	if !finiteYieldJob(d) || len(d.Spec.RequirementReasons) == 0 && len(d.Extensions) == 0 {
+	if !finiteYieldJob(d) || len(d.Spec.RequirementReasons) == 0 {
 		return nil, ""
 	}
 	host, why := q.scarceDemandHost(d)

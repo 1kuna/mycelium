@@ -181,7 +181,7 @@ func RunWithJoiningDiscovery(args []string, probe myce.MachineProbe, joiningDisc
 	case "adapter":
 		return adapterCommand(ctx, options, os.Stdout, os.Stderr)
 	case "extension":
-		return extensionCommand(options)
+		return errors.New("myce extension is retired: adapter entries with variants replace extensions (MY-22); convert each folder once with myce adapter convert --extension DIR --project PROJECT --out .mycelium/converted.yaml --apply, then run it with myce run --entry NAME (docs/adapter.md#move-extensions-to-entries)")
 	case "device":
 		return deviceCommand(options, os.Stdout)
 	case "resolve-custodian-startup":
@@ -262,8 +262,8 @@ func runtimeCommand(args []string, probe myce.MachineProbe, joiningDiscovery myc
 	f.StringVar(&w.FileCacheRoot, "file-cache", "", "local reproducible file cache folder")
 	f.StringVar(&queue.Checkpoints, "checkpoints", "./checkpoints", "queue NAS checkpoint root")
 	f.StringVar(&w.CheckpointRoot, "checkpoint-root", env("MYCE_CHECKPOINT_ROOT", ""), "worker-local NAS root (may differ from queue mount path)")
-	f.StringVar(&node.ExtensionRoot, "extension-root", "", "local extension library/cache (opt in)")
-	f.StringVar(&node.JobFileRoot, "job-file-root", "", "local shared-storage root for extension job inputs/outputs")
+	f.StringVar(&node.ExtensionRoot, "extension-root", "", "variant setup cache root (default: worker state)")
+	f.StringVar(&node.JobFileRoot, "job-file-root", "", "local shared-storage root for NAS job inputs/outputs")
 	f.Var((*myce.NativeRootPaths)(&w.NativeReadRoots), "native-read-root", "operator-granted native read-only root (absolute; repeat; empty clears)")
 	f.Var((*myce.NativeRootPaths)(&w.NativeExecuteRoots), "native-exec-root", "operator-granted native read/execute root (absolute; repeat; empty clears)")
 	f.IntVar(&w.CopyParallel, "model-copy-parallel", 1, "maximum concurrent NAS copies per worker")

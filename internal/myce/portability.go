@@ -14,13 +14,11 @@ import (
 	"mycelium/internal/planner"
 )
 
-// PortabilityRequest is advice input, never a registration or submission.
-// Extension metadata may be incomplete: missing build inputs are reportable gaps.
+// PortabilityRequest is advice input, never a submission. An entry's variants
+// may be incomplete: missing build inputs are reportable gaps.
 type PortabilityRequest struct {
 	SourceUnverified   bool              `json:"source_unverified,omitempty"`
 	Project            string            `json:"project,omitempty"`
-	Extension          string            `json:"extension,omitempty"`
-	Recipe             *Extension        `json:"recipe,omitempty"`
 	Spec               *Spec             `json:"spec,omitempty"`
 	RequirementReasons map[string]string `json:"requirement_reasons,omitempty"`
 }
@@ -72,15 +70,9 @@ type PortabilityEnvironment struct {
 	LockCoverage  string   `json:"lock_coverage"`
 	MissingInputs []string `json:"missing_inputs,omitempty"`
 }
-type PortabilityWork struct {
-	Work    string `json:"work"`
-	State   string `json:"state"`
-	CheckID string `json:"check_id,omitempty"`
-}
 type PortabilityHost struct {
 	SharedHost *SharedHostProfile `json:"shared_host,omitempty"`
 	Work       string             `json:"work,omitempty"`
-	WorkChecks []PortabilityWork  `json:"work_checks,omitempty"`
 	// Opaque ordinal avoids disclosing arbitrary host identifiers/paths.
 	Host                    string            `json:"host"`
 	LastSeen                time.Time         `json:"last_seen"`
@@ -93,10 +85,6 @@ type PortabilityHost struct {
 	Prepared                string            `json:"prepared"`
 	Builds                  map[string]string `json:"builds"`
 	Qualification           string            `json:"qualification"`
-	Fingerprint             string            `json:"fingerprint,omitempty"`
-	EnvironmentIdentity     string            `json:"environment_identity,omitempty"`
-	CheckDigest             string            `json:"check_digest,omitempty"`
-	CheckID                 string            `json:"check_id,omitempty"`
 	Admission               string            `json:"admission"`
 }
 
@@ -107,9 +95,6 @@ func (q *Queue) Portability(req PortabilityRequest, contexts ...context.Context)
 	if req.RequirementReasons == nil && req.Spec != nil {
 		req.RequirementReasons = req.Spec.RequirementReasons
 	}
-	if req.Extension != "" && (req.Recipe != nil || req.Spec != nil) || req.Recipe != nil && req.Spec != nil {
-		return PortabilityReport{}, errors.New("choose extension, recipe or spec")
-	}
 	// Same hypothetical-placement question as resolve: borrow retained history
 	// from the committed generation. The full status capture copied and charged
 	// every retained execution and was refused with projection_capacity_exceeded
@@ -118,34 +103,6 @@ func (q *Queue) Portability(req PortabilityRequest, contexts ...context.Context)
 	if err != nil {
 		return PortabilityReport{}, err
 	}
-	if req.Extension != "" {
-		e, ok := view.s.Extensions[req.Extension]
-		if !ok {
-			return PortabilityReport{}, errors.New("extension requires a registered name@version")
-		}
-		// Hydrate the exact captured registration, not a later queue generation.
-		if err := lockUploadContext(ctx, q.fileLifecycle.RLock, q.fileLifecycle.RUnlock); err != nil {
-			return PortabilityReport{}, err
-		}
-		err = q.files.hydrateExtension(&e)
-		q.fileLifecycle.RUnlock()
-		if err != nil {
-			return PortabilityReport{}, errors.New("extension inputs unavailable")
-		}
-		req.Recipe = &e
-	}
-	if req.Recipe != nil {
-		copy := *req.Recipe
-		// Caller-authored metadata is not a frozen queue identity, even if the
-		// caller supplies a digest that happens to match a registration.
-		if req.Extension == "" {
-			copy.Digest = ""
-		}
-		req.Recipe = &copy
-		if len(req.RequirementReasons) == 0 {
-			req.RequirementReasons = copy.RequirementReasons
-		}
-	}
 	if err := ctx.Err(); err != nil {
 		return PortabilityReport{}, err
 	}
@@ -153,7 +110,7 @@ func (q *Queue) Portability(req PortabilityRequest, contexts ...context.Context)
 }
 
 func safePortabilityID(s string) string {
-	if extensionName.MatchString(s) {
+	if workName.MatchString(s) {
 		return s
 	}
 	return "unknown"
@@ -179,7 +136,7 @@ func lockPlatform(t ExecutionTarget) string {
 
 func (q *Queue) portability(req PortabilityRequest) PortabilityReport {
 	sets := map[string]map[string]EnvironmentRecipe{}
-	if req.Spec != nil && !req.Spec.extensionJob() {
+	if req.Spec != nil && !req.Spec.hasVariants() {
 		s := cloneJob(&Job{Spec: *req.Spec}).Spec
 		if normalizeResources(&s) == nil && lowerExecution(&s) == nil {
 			req.Spec = &s
@@ -210,8 +167,6 @@ func (q *Queue) portabilityWithRecipes(req PortabilityRequest, sets map[string]m
 	}}
 	if req.Spec != nil {
 		report.Notes = append(report.Notes, PlacementAdvisories(*req.Spec, req.RequirementReasons)...)
-	} else if req.Recipe != nil {
-		report.Notes = append(report.Notes, PlacementAdvisories(Spec{}, req.RequirementReasons, req.Recipe.Variants...)...)
 	}
 	rows := map[ExecutionTarget]*PortabilityTarget{}
 	row := func(t ExecutionTarget) *PortabilityTarget {
@@ -235,24 +190,17 @@ func (q *Queue) portabilityWithRecipes(req PortabilityRequest, sets map[string]m
 			discovery = &CommandDiscovery{}
 		}
 	}
-	e := req.Recipe
-	if e != nil && e.Digest == "" {
-		report.Notes = append(report.Notes, "Local authored metadata has no frozen registration digest; preparation, qualification and admission remain unknown. Use --extension name@version for registered evidence.")
-	}
-	if e != nil {
-		for _, v := range e.Variants {
+	variants := req.Spec != nil && req.Spec.hasVariants()
+	if variants {
+		for _, v := range req.Spec.Variants {
 			r := row(v.Target)
 			r.Declared = true
-			r.VariantDigest = identityHash(struct {
-				Variant ExtensionVariant
-				Digest  string
-				Files   map[string][]byte
-			}{v, e.Digest, e.Files})
+			r.VariantDigest = identityHash(v)
 			needs := portabilityResources(v.Needs)
 			r.Needs = &needs
 			for _, name := range sortedPortabilityKeys(v.Environments) {
-				environment := portabilityEnvironment(name, v.Environments[name], e.Files, v.Target)
-				if req.SourceUnverified && e.Digest == "" {
+				environment := portabilityEnvironment(name, v.Environments[name], nil, v.Target)
+				if req.SourceUnverified {
 					environment.Inputs, environment.LockCoverage = "unknown: selected source not inspected", "unknown: selected source not inspected"
 					environment.MissingInputs = nil
 				}
@@ -297,7 +245,7 @@ func (q *Queue) portabilityWithRecipes(req PortabilityRequest, sets map[string]m
 		}
 		report.Requirements = append(report.Requirements, PortabilityRequirement{safe, source, reason})
 	}
-	if req.Spec != nil && !req.Spec.extensionJob() {
+	if req.Spec != nil && !req.Spec.hasVariants() {
 		for _, recipes := range sets {
 			for platform, recipe := range recipes {
 				for _, target := range environmentLockCoverage(recipe, nil, platform).Targets {
@@ -318,7 +266,7 @@ func (q *Queue) portabilityWithRecipes(req PortabilityRequest, sets map[string]m
 			targets = append(targets, cpuMachineView(m))
 		}
 		for _, target := range targets {
-			if req.Spec != nil && !req.Spec.extensionJob() && req.Spec.Needs.cpuOnly() && target.GPU != "cpu" {
+			if req.Spec != nil && !req.Spec.hasVariants() && req.Spec.Needs.cpuOnly() && target.GPU != "cpu" {
 				continue
 			}
 			r := row(machineTarget(target))
@@ -343,74 +291,30 @@ func (q *Queue) portabilityWithRecipes(req PortabilityRequest, sets map[string]m
 				anyStale = true
 			}
 			var j *Job
-			if e != nil {
-				v := e.variant(machineTarget(target))
-				declared := v != nil || len(e.Variants) == 0 && slices.Contains(e.Platforms, target.GPU)
-				if declared {
+			if variants {
+				if v := req.Spec.variant(machineTarget(target)); v != nil {
 					r.Declared = true
-					if v == nil {
-						r.VariantDigest = identityHash(e)
-					}
-					selected := Spec{Extension: extensionKey(*e), ExtensionDigest: e.Digest, Project: req.Project, Class: e.DefaultClass, Resumable: e.Resumable}
-					if len(e.Variants) == 0 {
-						if len(e.Kinds) > 0 {
-							selected.Kind = e.Kinds[0]
-						} else if len(e.ProgramTypes) > 0 {
-							selected.Program = &Program{Type: e.ProgramTypes[0]}
-						}
-					}
-					h.Work = portabilityWorkID(selected.workType())
-					h.Prepared = "not prepared"
-					h.Qualification = "not qualified"
-					h.Fingerprint = portabilityHash(target.ExtensionFingerprint)
-					h.EnvironmentIdentity = extensionEnvironmentIdentity(*e, target)
-					h.CheckDigest = extensionCheckIdentity(*e, target)
-					for _, work := range extensionWorks(*e) {
-						status := PortabilityWork{Work: portabilityWorkID(work), State: "not qualified"}
-						if e.Digest == "" {
-							status.State = "unknown: frozen registration required"
-						} else {
-							for _, er := range target.ExtensionReports {
-								if er.Work == work && extensionQualificationReason(*e, er, target) == "" {
-									status.State = "qualified"
-									status.CheckID = portabilityHash(er.CheckID)
-									break
-								}
-							}
-						}
-						h.WorkChecks = append(h.WorkChecks, status)
-					}
-
-					for _, er := range target.ExtensionReports {
-						if er.Digest != e.Digest || er.Platform != target.GPU {
-							continue
-						}
-						if er.Setup && (len(e.Variants) == 0 || matchingExtensionReport(*e, target, er)) {
-							h.Prepared = "prepared"
-						}
-						if er.Work == selected.workType() && extensionQualificationReason(*e, er, target) == "" && e.Digest != "" {
-							h.Qualification = "qualified"
-							h.CheckID = portabilityHash(er.CheckID)
-						}
-					}
+					j = &Job{ID: "portability", State: "queued", Spec: *req.Spec}
+					h.Work = portabilityWorkID(j.Spec.workType())
+					h.Prepared = "prepared"
 					for _, env := range r.Environments {
 						h.Builds[env.Name] = "not built"
 						if slices.Contains(target.Environments, env.Key) && env.Key != "" {
 							h.Builds[env.Name] = "ready"
 						}
 						for _, b := range target.EnvironmentReports {
-							if b.Key == env.Key && env.Key != "" {
+							if b.Key == env.Key && env.Key != "" && h.Builds[env.Name] != "ready" {
 								h.Builds[env.Name] = portabilityBuildState(b.State)
 							}
 						}
-					}
-					for _, b := range target.EnvironmentReports {
-						if b.Key == extensionPreparationKey(*e, target) {
-							h.Builds["preparation"] = portabilityBuildState(b.State)
+						if h.Builds[env.Name] != "ready" {
+							h.Prepared = "prepare-needed"
 						}
 					}
-					s := selected
-					j = &Job{ID: "portability", State: "queued", Spec: s, Extensions: []Extension{*e}}
+					h.Qualification = "parity: production allowed on this kind"
+					if q.variantParityReason(j, target) != "" {
+						h.Qualification = "parity: production needs a parity approval for this kind"
+					}
 				} else {
 					h.Qualification = "missing variant"
 					h.Admission = "missing variant"
@@ -456,24 +360,19 @@ func (q *Queue) portabilityWithRecipes(req PortabilityRequest, sets map[string]m
 				} else {
 					wait := q.plannerTargetWait(j, target, scan)
 					switch {
-					case wait.Kind == "" && e != nil && req.Project == "":
+					case wait.Kind == "" && variants && req.Spec.Project == "":
 						h.Admission = "unknown: project policy not selected"
 					case wait.Kind == "":
 						h.Admission = "can admit now"
 					case wait.Code == string(predicateSharedHostPressure):
 						h.Admission = "temporarily unavailable: " + strings.TrimPrefix(wait.Detail, "shared host temporarily unavailable: ")
-					case wait.Kind == planner.Preparing && e == nil && q.preparationAvailable(target, false):
+					case wait.Kind == planner.Preparing && q.preparationAvailable(target, false):
 						h.Admission = "can admit after environment preparation"
 					default:
 						// The portability report labels hosts anonymously.
 						h.Admission = "blocked: " + string(wait.Kind)
 					}
 				}
-			}
-			if e != nil && e.Digest == "" && r.Declared {
-				h.Prepared = "unknown: authored metadata only"
-				h.Qualification = "unknown: frozen registration required"
-				h.Admission = "unknown: frozen registration required"
 			}
 			if h.Freshness != "fresh" {
 				h.Admission = "unknown: inventory " + h.Freshness
@@ -495,7 +394,7 @@ func (q *Queue) portabilityWithRecipes(req PortabilityRequest, sets map[string]m
 		report.Inventory = "stale or unknown"
 	}
 	for _, r := range rows {
-		if req.Spec != nil && !req.Spec.extensionJob() {
+		if req.Spec != nil && !req.Spec.hasVariants() {
 			commandPortabilityTarget(r, *req.Spec, sets)
 			if discovery != nil {
 				r.AuthoredEligibility = "excluded: outside discovered member-lock/runtime intersection"
@@ -517,7 +416,7 @@ func (q *Queue) portabilityWithRecipes(req PortabilityRequest, sets map[string]m
 		if r.Runtime != "supported" {
 			r.Actions = append(r.Actions, r.Runtime+"; a software variant cannot supply the missing Mycelium runtime.")
 		}
-		if e != nil && !r.Declared {
+		if variants && !r.Declared {
 			r.Actions = append(r.Actions, "Investigate an exact variant with its own resources, implementation and checks; preserve genuine authored hard requirements. Missing coverage alone does not prove one.")
 		}
 		platform := lockPlatform(r.Target)
@@ -529,7 +428,7 @@ func (q *Queue) portabilityWithRecipes(req PortabilityRequest, sets map[string]m
 		}
 		for _, env := range r.Environments {
 			if env.Inputs == "unknown: selected source not inspected" {
-				r.Actions = append(r.Actions, "Inspect the selected Git/snapshot source or query a registered frozen extension; working-tree lock files do not establish selected-source coverage.")
+				r.Actions = append(r.Actions, "Inspect the selected Git/snapshot source; working-tree lock files do not establish selected-source coverage.")
 			} else if env.Inputs != "present" {
 				r.Actions = append(r.Actions, "Supply missing manifest/lock/build inputs for environment "+env.Name+"; lock coverage is "+env.LockCoverage+".")
 			}
@@ -543,11 +442,11 @@ func (q *Queue) portabilityWithRecipes(req PortabilityRequest, sets map[string]m
 		}
 		r.Actions = append(r.Actions, "Use MYCE_DEVICE and assigned visibility; select application device "+device+", never a fixed GPU index.", "Use portable OS/path APIs; replace target-specific shell, library and filesystem assumptions; verify native wheels and build toolchain for "+r.Target.OS+"/"+r.Target.Arch+".")
 		if r.Target.Platform == "cpu" {
-			r.Actions = append(r.Actions, "Use an explicit CPU implementation with its own resource needs and CPU checks; never silently run GPU qualification on CPU.")
+			r.Actions = append(r.Actions, "Use an explicit CPU variant with its own resource needs and result checks; never silently run GPU work on CPU.")
 		} else {
-			r.Actions = append(r.Actions, "Investigate a CPU alternative where feasible; GPU qualification must exercise "+r.Target.Platform+", never silently fall back to CPU.")
+			r.Actions = append(r.Actions, "Investigate a CPU alternative where feasible; a "+r.Target.Platform+" variant runs on "+r.Target.Platform+", never silently on CPU.")
 		}
-		r.Actions = append(r.Actions, "Prepare environments through the existing operator catalog or bundled variant mechanism, then qualify each native variant against its recorded baseline. Plain commands retain result checks.")
+		r.Actions = append(r.Actions, "Prepare environments through the operator catalog or the entry's variant environments. Before production on a new machine kind, compare its outputs with the reference and approve the kind with myce parity add (MY-19). Result checks still decide each job.")
 		report.Targets = append(report.Targets, *r)
 	}
 	slices.SortFunc(report.Targets, func(a, b PortabilityTarget) int { return strings.Compare(targetLabel(a.Target), targetLabel(b.Target)) })
@@ -566,8 +465,7 @@ func portabilityWorkID(work string) string {
 	if !ok {
 		return "unknown"
 	}
-	switch kind {
-	case "extension", "kind", "program":
+	if kind == "extension" {
 		return kind + ":" + safePortabilityID(name)
 	}
 	return "unknown"
@@ -694,14 +592,8 @@ func WritePortability(dest io.Writer, r PortabilityReport, asJSON bool) error {
 			if h.Work != "" {
 				fmt.Fprintf(&out, "    admission work: %s\n", h.Work)
 			}
-			for _, work := range h.WorkChecks {
-				fmt.Fprintf(&out, "    check %s: %s id=%s\n", work.Work, work.State, work.CheckID)
-			}
 			for _, name := range sortedPortabilityKeys(h.Builds) {
 				fmt.Fprintf(&out, "    build %s: %s\n", name, h.Builds[name])
-			}
-			if h.EnvironmentIdentity != "" {
-				fmt.Fprintf(&out, "    qualification identity: fingerprint=%s environment=%s check=%s id=%s\n", h.Fingerprint, h.EnvironmentIdentity, h.CheckDigest, h.CheckID)
 			}
 		}
 		for _, action := range t.Actions {

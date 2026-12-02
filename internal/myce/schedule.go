@@ -6,7 +6,7 @@ import (
 )
 
 func (q *Queue) fits(j *Job, m *Machine, memory float64) bool {
-	for _, candidate := range extensionJobs(j, m, true) {
+	for _, candidate := range variantJobs(j, m) {
 		if hostFits(m, candidate.Spec.Needs.MemoryGB, candidate.Spec.Needs.HostMemoryGB) && q.fitsResources(candidate, m, memory) {
 			return true
 		}
@@ -14,7 +14,7 @@ func (q *Queue) fits(j *Job, m *Machine, memory float64) bool {
 	return false
 }
 func (q *Queue) fitsWithoutHostMemory(j *Job, m *Machine, memory float64) bool {
-	for _, candidate := range extensionJobs(j, m, true) {
+	for _, candidate := range variantJobs(j, m) {
 		if q.fitsResources(candidate, m, memory) {
 			return true
 		}
@@ -60,7 +60,7 @@ func fitsTargetResourcesChecked(j *Job, m *Machine, memory float64, report *targ
 		report.check(!cancelled(j), "cancelled") &&
 		report.check(!availabilityBlocked(m), "availability") &&
 		report.check(capabilityFits(j, m), "hardware capacity") &&
-		report.check(extensionCanRun(j, m), "extension") &&
+		report.check(variantCanRun(j, m), "extension") &&
 		report.check(j.Spec.Needs.cpuOnly() || inventoryWaitingReason(m) == "", "device inventory") &&
 		report.check(j.Spec.Needs.cpuOnly() || m.MemoryError == "", "GPU memory telemetry") &&
 		report.check(!m.Gone, "gone") && report.check(!m.Leaving, "leaving") &&
@@ -75,7 +75,7 @@ func fitsTargetResourcesChecked(j *Job, m *Machine, memory float64, report *targ
 // Spread across cards only work that no single card of the host can hold.
 // Model-server and extension-check jobs keep one card.
 func groupFits(j *Job, m *Machine) bool {
-	return len(m.groupMembers) == 0 || !j.Spec.Needs.cpuOnly() && j.Spec.Needs.MemoryGB > m.groupFloorGB && j.Spec.Needs.Model == "" && j.Spec.ExtensionCheck == nil
+	return len(m.groupMembers) == 0 || !j.Spec.Needs.cpuOnly() && j.Spec.Needs.MemoryGB > m.groupFloorGB && j.Spec.Needs.Model == ""
 }
 
 func affinity(j *Job, m *Machine) int {

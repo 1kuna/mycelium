@@ -36,20 +36,6 @@ func initializeStartDeadline(j *Job, since time.Time) {
 	if relativeStartPaused(j) {
 		return
 	}
-	if j.Spec.ExtensionCheck != nil && j.Spec.ExtensionCheck.Timeout != "" {
-		// Reuse the startup fence without promoting qualification to production.
-		// One hour bounds unavailable-route/preparation waits at the existing
-		// maximum start window. Capacity waiting pauses this startup budget,
-		// independently of the execution budget.
-		if j.Spec.StartBy == nil {
-			j.StartWindow = MaxProductionStartWindow
-			deadline := since.Add(j.StartWindow)
-			j.Spec.StartBy = &deadline
-		} else if j.StartWindow == 0 {
-			j.StartWindow = j.Spec.StartBy.Sub(j.Queued)
-		}
-		return
-	}
 	if j.Spec.Priority != "production" {
 		return
 	}
@@ -117,7 +103,7 @@ func (q *Queue) startWaitingReason(j *Job, scans ...*placementScan) string {
 		}
 		// A matching platform alone does not qualify an extension or satisfy
 		// its OS/architecture target. Explain only routes dispatch can use.
-		if !jobTargetMatches(j, m) || len(extensionJobs(j, m, true)) == 0 {
+		if !jobTargetMatches(j, m) || len(variantJobs(j, m)) == 0 {
 			continue
 		}
 		host := hostID(m)
@@ -192,19 +178,13 @@ func (q *Queue) maintainStartDeadlines() {
 			}
 			j.StartCapacityWaiting = status.waiting
 		}
-		pending := q.startupPending(j)
-		executionExpired := false
-		if check := j.Spec.ExtensionCheck; check != nil && check.Timeout != "" && j.StartedAt != nil && !terminal(j.State) && !cancelled(j) {
-			timeout, _ := time.ParseDuration(check.Timeout) // validated at submission
-			executionExpired = !now.Before(j.StartedAt.Add(timeout))
-		}
-		if !pending && !executionExpired {
+		if !q.startupPending(j) {
 			continue
 		}
-		if pending && !executionExpired && j.State == "running" && absoluteStartBy(j) && recordedStartRefusal(j) != "" {
+		if j.State == "running" && absoluteStartBy(j) && recordedStartRefusal(j) != "" {
 			continue // The refusal report requeues it and restores the caller's remainder.
 		}
-		if !expired(j.Spec.StartBy, now) && !executionExpired {
+		if !expired(j.Spec.StartBy, now) {
 			continue
 		}
 		q.touchJob(j.ID)
@@ -231,23 +211,14 @@ func (q *Queue) maintainStartDeadlines() {
 		outcome := attemptOutcome(j, Result{Interrupted: true})
 		j.State = "failed"
 		j.Reason = "production start deadline exceeded: " + reason
-		if j.Spec.ExtensionCheck != nil {
-			j.Reason = "never started: " + reason
-			if executionExpired {
-				j.Reason = "check execution timeout exceeded"
-			}
-		}
 		j.FinishedAt = &now
 		for i := range j.Copies {
 			j.Copies[i].Recoverable = false
 		}
-		outcome.lossAlert = !executionExpired && expired(j.Spec.StartBy, now)
+		outcome.lossAlert = expired(j.Spec.StartBy, now)
 		// Public receipts deliberately redact internal placement detail. Keep
 		// one queue-local diagnostic even when no attempt was ever assigned.
 		event := "production_start_failed"
-		if j.Spec.ExtensionCheck != nil {
-			event = "extension_check_timeout"
-		}
 		log.Printf("event=%s job=%s attempt=%d reason=%q", event, j.ID, j.Attempt, j.Reason)
 		q.recordAttemptOutcome(j, outcome)
 	}

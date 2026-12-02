@@ -88,7 +88,7 @@ func (q *Queue) checkinPlannerOffers(m *Machine, reply *Reply) {
 			reply.EnvironmentPlan = q.issueEnvironmentOffer(q.jobEnvironmentRoute(o.job, o.target))
 			return
 		}
-		if q.offerExtensionPreparationBeforeAssignment(m, o.target, o.job, reply) {
+		if q.offerProductionPreparationBeforeAssignment(m, o.target, o.job, reply) {
 			return
 		}
 		out := q.assign(o.job, o.target)
@@ -465,7 +465,7 @@ func (q *Queue) enrolledRouteWait(j *Job) planner.Reason {
 			targets = append(targets, cpuMachineView(m))
 		}
 		for _, target := range targets {
-			for _, candidate := range extensionJobs(j, target, false) {
+			for _, candidate := range variantJobs(j, target) {
 				if !memorySizingTargetShapeFits(candidate, target) || candidate.Spec.Needs.cpuOnly() != (target.GPU == "cpu") {
 					continue
 				}
@@ -520,7 +520,7 @@ func (q *Queue) plannerCandidate(j *Job, m *Machine, scan *placementScan, releas
 			return nil, planner.Reason{}
 		}
 	}
-	if !afterRelease && !j.Spec.extensionJob() && !j.Spec.cpuFallback() &&
+	if !afterRelease && !j.Spec.hasVariants() && !j.Spec.cpuFallback() &&
 		(!memorySizingTargetShapeFits(j, m) || j.Spec.Needs.cpuOnly() && m.GPU != "cpu") {
 		return nil, planner.Reason{}
 	}
@@ -569,28 +569,7 @@ func (q *Queue) plannerCandidate(j *Job, m *Machine, scan *placementScan, releas
 	}
 	var blocked *Job
 	var wait planner.Reason
-	variants := extensionJobs(j, m, true)
-	if !afterRelease && len(variants) == 0 && j.Spec.extensionJob() && j.Spec.ExtensionCheck == nil {
-		for _, candidate := range extensionJobs(j, m, false) {
-			if !memorySizingTargetShapeFits(candidate, m) {
-				continue
-			}
-			// An existing qualification keeps its identity while the worker is
-			// busy. Its own wait explains the capacity needed to start it.
-			if policy == nil || policy.Kind == "host_unavailable" {
-				if h, _, active := q.nativeCheckProgress(candidate, m, false); h != nil && (policy == nil || active) {
-					r := plannerPolicyReason(h)
-					if active {
-						r.Kind = planner.Preparing
-					}
-					return candidate, r
-				}
-			}
-			if policy != nil {
-				return candidate, plannerPolicyReason(policy)
-			}
-		}
-	}
+	variants := variantJobs(j, m)
 	for i, candidate := range variants {
 		if !memorySizingTargetShapeFits(candidate, m) || !toolsFit(candidate, m) {
 			continue
@@ -619,7 +598,7 @@ func (q *Queue) plannerCandidate(j *Job, m *Machine, scan *placementScan, releas
 			}
 			continue
 		}
-		if j.Spec.extensionJob() || candidate.CPUFallbackFrom != nil {
+		if j.Spec.hasVariants() || candidate.CPUFallbackFrom != nil {
 			policy = q.offerPolicyHold(candidate, m)
 		}
 		if policy != nil {
@@ -725,7 +704,7 @@ func (q *Queue) plannerLaunchWait(j *Job, m *Machine, scan *placementScan) plann
 	if q.preparationActive(m) || q.preparationStopping(m) {
 		return q.preparationWait(nil, m)
 	}
-	if !capabilityFits(j, m) || !environmentCanRun(j, m) || !extensionCanRun(j, m) {
+	if !capabilityFits(j, m) || !environmentCanRun(j, m) || !variantCanRun(j, m) {
 		return planner.Reason{Kind: planner.CannotRun}
 	}
 	if why := hostFitFailure(m, j.Spec.Needs.MemoryGB, j.Spec.Needs.HostMemoryGB); why != "" {
@@ -846,8 +825,8 @@ func (q *Queue) preparationWait(j *Job, m *Machine) planner.Reason {
 			return plannerPolicyReason(staleInventoryHold())
 		}
 		key = environmentKey(j, m)
-		if e := qualifiedExtension(j, m); e != nil {
-			key = extensionPreparationKey(*e, m)
+		if r, ok := pendingVariantRecipe(j, m); ok {
+			key = r.Key
 		}
 		r.Code, r.Detail = "unprepared", "no builder has started"
 		if !q.environmentPreparationAvailable(m) {

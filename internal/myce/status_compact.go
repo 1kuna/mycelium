@@ -229,9 +229,9 @@ func compactStatusJob(j *Job) Job {
 	}
 	return Job{ID: j.ID, State: j.State, Attempt: j.Attempt, Machine: j.Machine, Session: j.Session, CommandStarted: &started,
 		Copies: compactStatusCopies(j.Copies), OwnerFrozen: j.OwnerFrozen,
-		Spec: Spec{Workload: j.Spec.Workload, ExtensionCheck: compactStatusCheck(j.Spec.ExtensionCheck), Logs: j.Spec.Logs, AuthoringOrigin: j.Spec.Origin(), RequirementReasons: j.Spec.RequirementReasons, AllowedMachines: j.Spec.AllowedMachines, ExcludedMachines: j.Spec.ExcludedMachines, Name: j.Spec.Name, Project: j.Spec.Project, SubmissionKey: j.Spec.SubmissionKey, Class: j.Spec.Class, Priority: j.Spec.Priority,
+		Spec: Spec{Workload: j.Spec.Workload, Logs: j.Spec.Logs, AuthoringOrigin: j.Spec.Origin(), RequirementReasons: j.Spec.RequirementReasons, AllowedMachines: j.Spec.AllowedMachines, ExcludedMachines: j.Spec.ExcludedMachines, Name: j.Spec.Name, Project: j.Spec.Project, SubmissionKey: j.Spec.SubmissionKey, Class: j.Spec.Class, Priority: j.Spec.Priority,
 			Deadline: j.Spec.Deadline, StartWindow: j.Spec.StartWindow, Resumable: j.Spec.Resumable, Preemptible: j.Spec.Preemptible, Needs: j.Spec.Needs, StartBy: j.Spec.StartBy,
-			Program: compactStatusProgram(j.Spec.Program), Kind: j.Spec.Kind, WallTime: j.Spec.WallTime},
+			Work: j.Spec.Work, WallTime: j.Spec.WallTime},
 		Queued: j.Queued, AssignedAt: j.AssignedAt, StartedAt: j.StartedAt, FinishedAt: j.FinishedAt,
 		WaitingSince: j.WaitingSince, Starts: j.Starts, AdmissionRequeues: j.AdmissionRequeues, Losses: j.Losses, PreemptionCount: j.PreemptionCount,
 		AllocatedDevices: j.AllocatedDevices, PlacementNotice: j.PlacementNotice, Hold: j.Hold, Finding: j.Finding, StartCapacityWaiting: j.StartCapacityWaiting, Delivery: j.Delivery, Reason: reason, DiagnosticCode: j.DiagnosticCode, Pause: j.Pause, CancelledAt: j.CancelledAt,
@@ -275,18 +275,6 @@ func compactStatusCopies(copies []Copy) []Copy {
 		}
 	}
 	return out
-}
-func compactStatusCheck(c *ExtensionCheckRequest) *ExtensionCheckRequest {
-	if c == nil {
-		return nil
-	}
-	return &ExtensionCheckRequest{Work: c.Work, Timeout: c.Timeout}
-}
-func compactStatusProgram(p *Program) *Program {
-	if p == nil {
-		return nil
-	}
-	return &Program{Type: p.Type}
 }
 func compactStatusMachine(m *Machine) Machine {
 	// Preserve current capacity/availability fields and the latest health sample

@@ -8,36 +8,16 @@ import (
 )
 
 func (q *Queue) productionPreparationRoute(j *Job, m *Machine) environmentOffer {
-	if j == nil || j.State != "queued" || j.Spec.Priority != "production" || j.Pause != nil || j.Spec.ExtensionCheck != nil ||
+	if j == nil || j.State != "queued" || j.Spec.Priority != "production" || j.Pause != nil ||
 		!m.EnvironmentBuilder || !q.hostLaunchAllowed(m, m.Session) || q.s.HostMaintenance[hostID(m)].SharedHost != nil ||
 		!q.placementAllowed(j, m) || !q.preemptionPlacementAllows(j, m) || !jobTargetMatches(j, m) ||
 		!q.checkpointReady(j, m) || q.environmentFailureBlocked(j, m) {
 		return environmentOffer{}
 	}
-	if j.Spec.extensionJob() && qualifiedExtension(j, m) != nil && environmentReady(j, m) {
-		return environmentOffer{}
-	}
-	if r := q.pendingExtensionPreparation(j, m); r.Key != "" {
-		for _, candidate := range extensionJobs(j, m, false) {
-			e := candidate.Extensions[0]
-			if e.Digest != r.Preparation.Digest {
-				continue
-			}
-			view, ok := e.forMachine(m)
-			_, baseline := view.baseline(j.Spec.workType(), m.GPU)
-			if ok && len(view.Check) != 0 && baseline {
-				return environmentOffer{target: m, demand: j, recipe: r}
-			}
-		}
-	}
 	if q.buildsAhead(j, m) {
 		return q.jobEnvironmentRoute(j, m)
 	}
 	return environmentOffer{}
-}
-
-func (o environmentOffer) needsPreparationDevice() bool {
-	return o.recipe.Preparation != nil && o.recipe.Platform != "cpu"
 }
 
 func (q *Queue) hasProductionHold(m *Machine) bool {
@@ -46,8 +26,8 @@ func (q *Queue) hasProductionHold(m *Machine) bool {
 }
 
 // Select a single release route for a cold production demand. A builder needs
-// its own core and, for accelerator setup, the device turn. Using the command's
-// resource vector here can stop work whose capacity the build does not need.
+// its own core, never the device. Using the command's resource vector here can
+// stop work whose capacity the build does not need.
 func (q *Queue) makeProductionPreparationRoom() {
 	if len(q.s.Hosts) == 0 || !q.sharedFilesReady() {
 		return
@@ -56,7 +36,7 @@ func (q *Queue) makeProductionPreparationRoom() {
 	var order []planner.Job
 	for _, j := range q.liveJobs() {
 		if j.State == "queued" && j.Spec.Priority == "production" &&
-			(j.Spec.extensionJob() || len(j.EnvironmentRecipes) != 0 || j.CommandDiscovery != nil) {
+			(j.Spec.hasVariants() || len(j.EnvironmentRecipes) != 0 || j.CommandDiscovery != nil) {
 			jobs[j.ID] = j
 			order = append(order, q.plannerOrder(j))
 		}
@@ -92,7 +72,7 @@ func (q *Queue) makeProductionPreparationRoom() {
 				continue
 			}
 			if q.preparationInProgress(offer) ||
-				q.preparationAvailable(m, offer.needsPreparationDevice()) && !q.preparationActive(m) {
+				q.preparationAvailable(m, false) && !q.preparationActive(m) {
 				routes = nil
 				break // This demand already has a free builder.
 			}
@@ -145,26 +125,8 @@ func (q *Queue) preparationReleasePlan(offer environmentOffer) *placementPlan {
 		if !batchReservesCapacity(j) {
 			continue
 		}
-		if offer.needsPreparationDevice() && j.Machine == m.ID && !j.Spec.Needs.cpuOnly() {
-			// The worker runs setup alone. A device hold cannot stop work on
-			// a sibling card to satisfy that worker-wide exclusion.
-			if !batchOnTarget(j, m) || !q.batchPreemptible(j, demand.Spec) {
-				return nil
-			}
-			p.addJob(j)
-			continue
-		}
 		if j.Machine == m.ID && q.batchPreemptible(j, demand.Spec) {
 			coreHolders = append(coreHolders, j)
-		}
-	}
-	if offer.needsPreparationDevice() {
-		for _, r := range q.s.HostReleases {
-			if r.Machine == m.ID && !r.CPUOnly && !slices.ContainsFunc(p.jobs, func(j *Job) bool {
-				return j.ID == r.Job && j.Attempt == r.Attempt && j.Session == r.Session
-			}) {
-				return nil
-			}
 		}
 	}
 
@@ -212,7 +174,7 @@ func (q *Queue) productionEnvironmentOffer(m *Machine) environmentOffer {
 		}
 		for _, target := range targets {
 			offer := q.productionPreparationRoute(j, target)
-			if offer.recipe.Key != "" && q.preparationAvailable(target, offer.needsPreparationDevice()) {
+			if offer.recipe.Key != "" && q.preparationAvailable(target, false) {
 				best = offer
 				break
 			}
@@ -230,4 +192,16 @@ func (q *Queue) preparationInProgress(offer environmentOffer) bool {
 		}
 	}
 	return false
+}
+
+// A cold production build that a lower-tier assignment would starve of its
+// core takes the check-in first (#2612). Only the selected route launches.
+func (q *Queue) offerProductionPreparationBeforeAssignment(m, target *Machine, next *Job, reply *Reply) bool {
+	offer := q.productionEnvironmentOffer(m)
+	if offer.demand == nil || q.comparePriority(next.Spec, offer.demand.Spec) <= 0 ||
+		cpuAllocationFits(target, 1+jobCPUCharge(next, target)) {
+		return false
+	}
+	reply.EnvironmentPlan = q.issueEnvironmentOffer(offer)
+	return len(reply.EnvironmentPlan) != 0
 }

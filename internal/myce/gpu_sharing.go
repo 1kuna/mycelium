@@ -18,7 +18,7 @@ type gpuSharingKey struct {
 
 func sharingKey(j *Job, m *Machine) (gpuSharingKey, bool) {
 	if m == nil || !m.UnifiedMemory || m.Device == "" || j.Spec.Needs.cpuOnly() || j.Spec.Needs.Model != "" ||
-		j.Spec.ExtensionCheck != nil || len(j.AllocatedDevices) > 1 || j.Batch != nil && (j.Batch.Concurrency != 1 || len(j.Batch.Pieces) != 1) {
+		len(j.AllocatedDevices) > 1 || j.Batch != nil && (j.Batch.Concurrency != 1 || len(j.Batch.Pieces) != 1) {
 		return gpuSharingKey{}, false
 	}
 	k := gpuSharingKey{Host: hostID(m), Target: machineTarget(m), Project: j.Spec.Project}
@@ -31,15 +31,8 @@ func sharingKey(j *Job, m *Machine) (gpuSharingKey, bool) {
 	if k.Device == "" {
 		return gpuSharingKey{}, false
 	}
-	if j.Spec.extensionJob() {
-		switch {
-		case j.Extension != nil:
-			k.Extension = j.Extension.Digest
-		case len(j.Extensions) == 1:
-			k.Extension = j.Extensions[0].Digest
-		default:
-			return gpuSharingKey{}, false
-		}
+	if j.Spec.hasVariants() {
+		k.Extension = variantDigest(j.Spec)
 		k.Work = j.Spec.workType()
 	} else {
 		k.Name = j.Spec.Name

@@ -6,12 +6,9 @@ import (
 )
 
 const (
-	nativeFailureReason = "the recorded native check failed"
-	nativeFailureSource = "matching native qualification report"
-	nativeFailureAction = "inspect the recorded native check failure before changing the implementation"
-	darwinToolsReason   = "the job requires Darwin developer tools; SDK availability requires native qualification"
-	darwinToolsSource   = "authored Darwin targets and xcodebuild requirement"
-	darwinToolsAction   = "qualify the required SDK on a Darwin target"
+	darwinToolsReason = "the job requires Darwin developer tools"
+	darwinToolsSource = "authored Darwin targets and xcodebuild requirement"
+	darwinToolsAction = "join a Darwin machine with full Xcode and the required SDK"
 )
 
 type darwinDeveloperToolIssue string
@@ -34,19 +31,6 @@ func (e darwinDeveloperToolIssue) reason() string {
 	}
 }
 
-// Use the check's frozen recipe to look up the same inventory that gates
-// launch. A native PATH observation explains the host toolchain only.
-func darwinQualificationTools(candidate *Job, m *Machine) (reason, observed string) {
-	if machineTarget(m).OS != "darwin" || !slices.Contains(candidate.Spec.Needs.Tools, "xcodebuild") {
-		return "", ""
-	}
-	probe := nativeQualificationProbe(candidate)
-	if !slices.Contains(missingTools(&probe, m), "xcodebuild") {
-		return "", ""
-	}
-	return "tools_missing: the worker does not report usable xcodebuild", m.DarwinDeveloperTools.reason()
-}
-
 // The existing hold reason reaches resolve, job receipts and compact status,
 // including their JSON views. Keep the source with the one next action there.
 func holdSource(h *Hold, source string) *Hold {
@@ -59,17 +43,12 @@ func darwinDeveloperToolsRequired(j *Job) bool {
 		!slices.ContainsFunc(j.Spec.Targets, func(t ExecutionTarget) bool { return t.OS != "darwin" }) {
 		return true
 	}
-	if len(j.Extensions) == 0 {
+	if len(j.Spec.Variants) == 0 {
 		return false
 	}
-	for _, e := range j.Extensions {
-		if len(e.Variants) == 0 {
+	for _, v := range j.Spec.Variants {
+		if v.Target.OS != "darwin" || !slices.Contains(v.Needs.Tools, "xcodebuild") && !slices.Contains(j.Spec.Needs.Tools, "xcodebuild") {
 			return false
-		}
-		for _, v := range e.Variants {
-			if v.Target.OS != "darwin" || !slices.Contains(v.Needs.Tools, "xcodebuild") && !slices.Contains(j.Spec.Needs.Tools, "xcodebuild") {
-				return false
-			}
 		}
 	}
 	return true
@@ -87,7 +66,7 @@ const commandLockTargets = "selected_member_lock_targets"
 // selected immutable member locks. Derive it before submission moves lock
 // bytes to the file store. Status consumes only the compact placement intent.
 func frozenCommandLockCoverage(s Spec, main map[string]EnvironmentRecipe, sides map[string]map[string]EnvironmentRecipe) ([]ExecutionTarget, bool) {
-	if s.extensionJob() || !s.Needs.cpuOnly() || len(s.Targets) == 0 || s.Environment.Key() == "" {
+	if s.hasVariants() || !s.Needs.cpuOnly() || len(s.Targets) == 0 || s.Environment.Key() == "" {
 		return nil, false
 	}
 	member := func(recipes map[string]EnvironmentRecipe) ([]ExecutionTarget, bool) {

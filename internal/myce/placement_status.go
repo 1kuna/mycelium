@@ -87,9 +87,6 @@ func submissionPlacementIntent(s Spec, j *Job) *PlacementIntent {
 		p.DeviceConstraint = "selector"
 		p.Scope = "host_device_restriction"
 	}
-	if s.extensionJob() {
-		p.Qualification = "required"
-	}
 	p.Environment = PlacementCoverage{Origin: "submission", State: "not_required"}
 	sets := []map[string]EnvironmentRecipe{}
 	if s.Environment.Key() != "" {
@@ -126,10 +123,10 @@ func submissionPlacementIntent(s Spec, j *Job) *PlacementIntent {
 		p.Environment = PlacementCoverage{Origin: "selected_immutable_member_locks", State: "targets", Targets: placementTargets(j.CommandDiscovery.Targets), Platforms: []string{"cpu"}}
 		p.Parity = "not_accepted_for_automatic_production"
 	}
-	if s.extensionJob() {
-		p.Environment = PlacementCoverage{Origin: "extension_snapshot", State: "unknown"}
-		for _, e := range j.Extensions {
-			for _, v := range e.Variants {
+	if s.hasVariants() {
+		p.Environment = PlacementCoverage{Origin: "entry_variants", State: "unknown"}
+		{
+			for _, v := range s.Variants {
 				p.Environment.Targets = append(p.Environment.Targets, v.Target)
 				if v.Needs.GPU != nil && len(v.Needs.GPU.Devices) > 0 {
 					p.RecipeDeviceTargets = append(p.RecipeDeviceTargets, v.Target)
@@ -172,12 +169,9 @@ func (q *Queue) recordPlacementDecision(j *Job, m *Machine, relaxed []string) {
 				limited = append(limited, "authored_device")
 			}
 		}
-		if j.Extension != nil {
-			for _, e := range j.Extensions {
-				if e.Digest != j.Extension.Digest {
-					continue
-				}
-				if v := e.variant(machineTarget(m)); v != nil && v.Needs.GPU != nil && len(v.Needs.GPU.Devices) > 0 {
+		{
+			{
+				if v := jobVariant(j, m); v != nil && v.Needs.GPU != nil && len(v.Needs.GPU.Devices) > 0 {
 					if deviceChoice == "scheduler" {
 						deviceChoice = "authored_recipe_selector"
 					}
@@ -191,9 +185,6 @@ func (q *Queue) recordPlacementDecision(j *Job, m *Machine, relaxed []string) {
 		}
 		if intent.Environment.State != "not_required" {
 			limited = append(limited, "environment_coverage")
-		}
-		if intent.Qualification == "required" {
-			limited = append(limited, "qualification")
 		}
 	}
 	if len(q.s.Policies[j.Spec.Project].AllowedMachines) > 0 {

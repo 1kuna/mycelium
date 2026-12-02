@@ -274,11 +274,10 @@ func (q *Queue) applyWriteGroup(pending []*writeRequest) (group []*writeRequest)
 			q.nasAvailable = r.available
 		}
 		q.maintenance = &queueMaintenance{}
-		done := q.memoizeExtensionQualifications(nil)
 		if !r.observationOnly {
 			q.accountUsage(q.clock.Now())
 		}
-		return done
+		return func() {}
 	}
 	if q.simulation {
 		for _, r := range pending {
@@ -357,7 +356,6 @@ func (q *Queue) applyWriteGroup(pending []*writeRequest) (group []*writeRequest)
 		return
 	}
 	q.installWriteGroup(g)
-	defer q.memoizeExtensionQualifications(nil)()
 	err := error(nil)
 	if !observationOnly {
 		// Derive diagnostics from this group's journal. The writer turn keeps

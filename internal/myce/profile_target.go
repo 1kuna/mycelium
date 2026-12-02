@@ -70,7 +70,7 @@ func (q *Queue) targetFitReason(dimension string, j *Job, m *Machine) string {
 		// environment lock paths, command arguments or recipe contents.
 		parts := []string{t.OS, t.Arch, t.Platform}
 		for i, p := range parts {
-			if !extensionName.MatchString(p) {
+			if !workName.MatchString(p) {
 				parts[i] = "unknown"
 			}
 		}
@@ -192,7 +192,7 @@ func (q *Queue) targetFitReason(dimension string, j *Job, m *Machine) string {
 				platform = "unknown"
 			}
 			return "environment has no recipe for platform " + platform
-		} else if !extensionName.MatchString(key) {
+		} else if !workName.MatchString(key) {
 			key = "private recipe"
 		}
 		return fmt.Sprintf("environment recipe %q unavailable for %s (installed=false, builder=%t)", key, formatTarget(target), m.EnvironmentBuilder)
@@ -207,72 +207,11 @@ func (q *Queue) targetFitReason(dimension string, j *Job, m *Machine) string {
 		return "memory envelope unavailable within target allowance: " + j.MemoryEnvelope.Refusal
 	case "memory_capacity":
 		return "memory_capacity: estimated memory exceeds the target's pool capacity"
-	case "extension":
-		return "no qualified extension variant for " + formatTarget(target)
+	case "variant":
+		return "no variant for " + formatTarget(target)
 	default:
 		return dimension + " prevents execution"
 	}
-}
-
-// Use the normal demand policy and the check's resource fit on the detached
-// capacity view. Preparation may still be needed before an offer is possible.
-func (q *Queue) nativeQualificationRefusal(candidate *Job, m *Machine) string {
-	live := q.s.Machines[m.ID]
-	if m.Replacement != nil || !q.hostLaunchAllowed(live, m.Session) || q.deviceAdmissionBlocked(m) ||
-		!q.reservationAllows(nil, m) {
-		return "worker or device admission is closed for native qualification"
-	}
-	if !memorySizingTargetFits(candidate, m) || !q.structuralDemandPolicy(candidate, m) || q.diskHeadroomReason(candidate, m) != "" {
-		return "job requirements or admission policy prevent native qualification on this target"
-	}
-	if candidate.Spec.Resumable && !candidate.Extensions[0].Resumable {
-		return "the variant does not support the job's resumability requirement"
-	}
-	probe := nativeQualificationProbe(candidate)
-	check := q.memoryCandidate(&probe, m)
-	var fit targetFit
-	q.fitsResourcesChecked(check, m, m.TotalMemoryGB, &fit)
-	failure := hostFitFailure(m, check.Spec.Needs.MemoryGB, check.Spec.Needs.HostMemoryGB)
-	fit.check(failure == "", failure)
-	if fit.first != "" {
-		return "native qualification blocked: " + q.targetFitReason(fit.first, check, m)
-	}
-	if !environmentReady(check, m) && (!m.EnvironmentBuilder || q.environmentFailureBlocked(check, m)) {
-		return "extension preparation is unavailable on this target"
-	}
-	return ""
-}
-
-const submitToQualify = "submit the job without require_target to request native qualification"
-
-func (q *Queue) resolveQualification(j *Job, m *Machine) (state, reason string) {
-	state, reason = "unavailable", "no compatible variant for "+targetLabel(portabilityTarget(jobTargetOn(j, m)))
-	if len(m.groupMembers) != 0 {
-		return "unavailable", "card groups require a qualified variant on every card; see the individual device targets"
-	}
-	for _, candidate := range extensionJobs(j, m, false) {
-		if len(candidate.Extensions) != 1 {
-			continue
-		}
-		if !memorySizingTargetFits(candidate, m) || !q.structuralDemandPolicyIgnoringMaintenance(candidate, m) {
-			if state == "unavailable" {
-				reason = "job requirements or admission policy prevent native qualification on this target"
-			}
-			continue
-		}
-		h, blocked, active := q.nativeCheckProgress(candidate, m, true)
-		switch {
-		case active:
-			return "qualifying", h.Reason
-		case !blocked && h.Next == submitToQualify:
-			state, reason = "submit_to_qualify", h.Reason+"; "+h.Next
-		case !blocked:
-			return "qualifying", h.Reason
-		case state == "unavailable":
-			reason = h.Reason
-		}
-	}
-	return state, reason
 }
 
 func logicalCPUs(m *Machine) int {
@@ -383,7 +322,7 @@ func (q *Queue) evaluateTargetsMemory(j *Job, sizeMemory bool, visit func(fit ta
 			// Observation identity must see the same available target copy,
 			// including when the live owner is temporarily unavailable.
 			capacity.s.Machines = map[string]*Machine{copy.ID: &copy}
-			candidates, refusal := extensionJobsWithRefusal(j, &copy, true)
+			candidates, refusal := variantCandidates(j, &copy, false)
 			if len(candidates) == 0 {
 				fit := targetFit{key: targetKey(&copy)}
 				fit.check(false, refusal)
@@ -396,12 +335,10 @@ func (q *Queue) evaluateTargetsMemory(j *Job, sizeMemory bool, visit func(fit ta
 					candidate = capacity.memoryCandidate(candidate, &copy)
 				} else {
 					candidate = memoryIntent(candidate)
-					if e := qualifiedExtension(candidate, &copy); e != nil {
-						if v := e.variant(machineTarget(&copy)); v != nil {
-							candidate.Spec.Needs.HostMemoryGB = max(candidate.Spec.Needs.HostMemoryGB, v.Execution.Main.MemoryGB)
-							for _, side := range v.Execution.Sidecars {
-								candidate.Spec.Needs.HostMemoryGB = max(candidate.Spec.Needs.HostMemoryGB, side.MemoryGB)
-							}
+					if v := jobVariant(candidate, &copy); v != nil {
+						candidate.Spec.Needs.HostMemoryGB = max(candidate.Spec.Needs.HostMemoryGB, v.Execution.Main.MemoryGB)
+						for _, side := range v.Execution.Sidecars {
+							candidate.Spec.Needs.HostMemoryGB = max(candidate.Spec.Needs.HostMemoryGB, side.MemoryGB)
 						}
 					}
 				}

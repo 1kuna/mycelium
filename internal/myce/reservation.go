@@ -46,13 +46,7 @@ func ValidationReservationSelector(selector string, spec Spec, wholeHost bool) (
 		}
 		return selector, nil
 	}
-	if !p.wholeHost() || len(devices) != 0 || spec.ExtensionCheck == nil || spec.Needs.cpuOnly() {
-		return selector, nil
-	}
-	if spec.Needs.GPU == nil || len(spec.Needs.GPU.Devices) != 1 {
-		return "", reservationRefusal("GPU qualification requires an explicit device selector; use --whole-host only for a check that needs the whole host")
-	}
-	return p.Selector + ";devices=" + spec.Needs.GPU.Devices[0], nil
+	return selector, nil
 }
 
 type Reservation struct {

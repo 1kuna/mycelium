@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -246,10 +247,7 @@ func TestSharedQueueMemberHungStorePromotion(t *testing.T) {
 	dir := t.TempDir()
 	old := startProofMember(t, dir, "old", "127.0.0.1:0", pg.dsn)
 	first := proofLeader(t, a, old, 0)
-	extension := fakeExtension(t)
-	proofEventually(t, "initial file store", func() bool {
-		return old.client.Call(t.Context(), http.MethodPost, "/api/extensions", extension, nil) == nil
-	})
+	bundle := proofFrozenBundle(t, old.client)
 	old.stop(t, syscall.SIGTERM)
 	// Store reads open non-blocking and refuse non-regular files, so no local
 	// file can hang them. The survivor's verification hook stands in for a
@@ -284,7 +282,7 @@ func TestSharedQueueMemberHungStorePromotion(t *testing.T) {
 			t.Fatal("assigned file-dependent work before the backing was ready")
 		}
 	}
-	proofUnavailable(t, survivor.client.Call(t.Context(), http.MethodGet, "/api/files/blobs/"+extension.Digest, nil, nil))
+	proofUnavailable(t, survivor.client.Call(t.Context(), http.MethodGet, "/api/files/blobs/"+bundle, nil, nil))
 
 	// Verify renewal over the lease window while still blocking verification.
 	proofEventually(t, "renewal during the blocked read", func() bool {
@@ -440,11 +438,8 @@ func TestSharedQueueMemberRepromotesWithBlockedRequest(t *testing.T) {
 	dir := t.TempDir()
 	member := startProofMember(t, dir, "survivor", "127.0.0.1:0", pg.dsn)
 	first := proofLeader(t, a, member, 0)
-	extension := fakeExtension(t)
-	proofEventually(t, "initial file store", func() bool {
-		return member.client.Call(t.Context(), http.MethodPost, "/api/extensions", extension, nil) == nil
-	})
-	path := filepath.Join(dir, "files", "blobs", extension.Digest)
+	bundle := proofFrozenBundle(t, member.client)
+	path := filepath.Join(dir, "files", "blobs", bundle)
 	payload, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
@@ -455,15 +450,15 @@ func TestSharedQueueMemberRepromotesWithBlockedRequest(t *testing.T) {
 	if err := syscall.Mkfifo(path, 0600); err != nil {
 		t.Fatal(err)
 	}
-	// The real extension request owns its old queue admission until the
-	// retained bundle read finishes, even after its socket is closed.
+	// The real blob request owns its old queue admission until the retained
+	// bundle read finishes, even after its socket is closed.
 	client := member.client
 	client.HTTP = http.DefaultClient
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
-		done <- client.Call(ctx, http.MethodGet, "/api/extensions/"+extension.Digest, nil, nil)
+		done <- client.Call(ctx, http.MethodGet, "/api/files/blobs/"+bundle, nil, nil)
 	}()
 	var fifo *os.File
 	proofEventually(t, "old request to open blocked bundle", func() bool {
@@ -1011,4 +1006,20 @@ func TestSharedQueueMemberReplacesItsOrphanedTurn(t *testing.T) {
 			}
 		})
 	}
+}
+
+// proofFrozenBundle submits a job with an inline lock, so the store holds one
+// frozen environment bundle every startup verifies, and returns its digest.
+func proofFrozenBundle(t *testing.T, c Client) string {
+	t.Helper()
+	files := map[string][]byte{"uv.lock": []byte("version = 1\n"), "pyproject.toml": []byte("[project]\nname = 'fixture'\n")}
+	s := proofSpec("frozen-bundle")
+	s.Environment = Environment{Backend: "uv", LockFile: "uv.lock", Python: "3.12", Platforms: []string{"cpu"}, Files: files}
+	proofEventually(t, "initial file store", func() bool { return c.Call(t.Context(), http.MethodPost, "/api/jobs", s, nil) == nil })
+	b, err := json.Marshal(files)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
 }

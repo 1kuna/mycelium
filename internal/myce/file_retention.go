@@ -561,8 +561,11 @@ func (q *Queue) visitDurableFileReferences(pendingOnly bool, releasing map[strin
 				keepFiles("resume_checkpoint", j.ResumeFiles.Files)
 			}
 		}
-		for _, e := range j.Extensions {
-			extension(e)
+		bundle(j.Spec.SourceBundle)
+		for _, v := range j.Spec.Variants {
+			for _, r := range v.Environments {
+				recipe("environment_asset", r)
+			}
 		}
 		for _, r := range j.EnvironmentRecipes {
 			recipe("environment_asset", r)

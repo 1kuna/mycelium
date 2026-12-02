@@ -116,9 +116,9 @@ the operator's uv index, mirror and concurrency settings (`UV_INDEX`,
 `UV_DEFAULT_INDEX`, `UV_EXTRA_INDEX_URL`, `UV_LINK_MODE` and similar), but never
 uv credentials, and drop any index setting containing `@`.
 
-## Extension preparation and pixi
+## Variant environments and pixi
 
-Extension variants declare named `environments` with the same recipe forms and
-use them through `{env.NAME.python}` or `{env.NAME.root}`. Preparation runs
-through the worker before the qualification check
-([adapter](adapter.md#write-an-extension)).
+Entry variants declare named `environments` with the same recipe forms and
+use them through `{env.NAME.python}` or `{env.NAME.root}`. Each lock file is
+read from the entry's source; machines build each environment once, ahead of
+the first command ([adapter](adapter.md#entries-with-variants)).

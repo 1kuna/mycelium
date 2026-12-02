@@ -449,7 +449,7 @@ func (q *Queue) captureStatusObservation(id string, options *statusOptions, cont
 	// Once a batch execution has started, only policy and host identities are
 	// needed for its eligibility summary. Queued/startup work and calls still
 	// need the active diagnostic context, but never the fleet projection.
-	minimal := selected != nil && q.calls[id] == nil && (terminal(selected.State) || selected.State != "queued" && selected.StartedAt != nil && !jobHasVariants(selected))
+	minimal := selected != nil && q.calls[id] == nil && (terminal(selected.State) || selected.State != "queued" && selected.StartedAt != nil && !selected.Spec.hasVariants())
 	if !minimal {
 		v.memoryEvidence, v.hostMemoryLedgers = q.memoryEvidence, q.hostMemoryLedgers
 		// Shared-device diagnostics use the same fresh attempt evidence as
@@ -514,9 +514,6 @@ func (q *Queue) captureStatusObservation(id string, options *statusOptions, cont
 				if r.Job != nil && q.s.Jobs[r.JobID] == nil && mutableJob(r.Job) {
 					s.Submissions[key] = r
 				}
-			}
-			for key, r := range q.qualificationReportInputs() {
-				s.Submissions[key] = r
 			}
 		}
 		if id == "" {

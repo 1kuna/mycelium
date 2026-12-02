@@ -3,9 +3,6 @@ package authoring
 import (
 	"strings"
 	"testing"
-
-	"gopkg.in/yaml.v3"
-	"mycelium/internal/myce"
 )
 
 const testCPUAdapter = `schema: 1
@@ -44,19 +41,16 @@ func TestAdapterDeclaredIsolation(t *testing.T) {
 	if err != nil || flatErr != nil || string(frozenNested) != string(frozenFlat) {
 		t.Fatal("advanced and top-level placement froze differently", err, flatErr)
 	}
-	// Exercise native entry conversion and the actual extension author schema.
+	// A flat native recipe lowers to variants; the entry keeps its isolation.
+	// Retired registration fields are ignored for one release.
 	e := a.Entries["work"]
+	e.Setup = []string{"true"}
 	e.Version, e.Purpose = "1", "native isolation fixture"
 	e.Checks.Qualification = []string{"sh", "check.sh"}
-	e.Baselines = map[string]myce.ExtensionBaseline{"extension:work": {Input: "baseline", Output: "baseline", Measure: "exact", Native: "synthetic", Variation: "exact"}}
 	a.Entries["work"] = e
 	p, _, err = SelectEntry(a, "work")
-	if err != nil || p.Native == nil || p.Native.Isolation != "unsandboxed" || p.Native.Reason != reason || p.Isolation != "" || p.Reason != "" {
-		t.Fatal("native registration lost ownership of isolation", p, err)
-	}
-	b, err := yaml.Marshal(p.Native)
-	if err != nil || !strings.Contains(string(b), "isolation: unsandboxed") || !strings.Contains(string(b), "reason: "+reason) || strings.Contains(string(b), "sandbox_default") {
-		t.Fatal("native authored schema lost isolation or exposed registration metadata", string(b), err)
+	if err != nil || len(p.Variants) == 0 || p.Work != "work" || p.Isolation != "unsandboxed" || p.Reason != reason || len(p.Variants[0].Setup) != 1 {
+		t.Fatal("variant entry lost its isolation", p, err)
 	}
 	for _, bad := range []string{
 		strings.Replace(data, "unsandboxed", "invalid", 1),

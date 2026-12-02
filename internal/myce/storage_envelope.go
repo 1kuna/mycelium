@@ -144,13 +144,13 @@ func (q *Queue) storageKey(j *Job, m *Machine) *StorageKey {
 	if s.Workload != nil {
 		key.Shape = s.Workload.InputShape
 	}
-	if s.extensionJob() {
-		e := qualifiedExtension(j, m)
-		if e == nil || e.variant(machineTarget(m)) == nil {
+	if s.hasVariants() {
+		v := jobVariant(j, m)
+		if v == nil {
 			return nil
 		}
-		key.Recipe, key.Source = e.Digest, e.Digest
-		key.Environment = extensionEnvironmentIdentity(*e, m)
+		key.Recipe, key.Source = variantDigest(s), variantDigest(s)
+		key.Environment = variantEnvironmentIdentity(v)
 	} else {
 		source, ok := s.Files[".myce-source.tar"]
 		if s.Name == "" || s.Project == "" || ok && source.Validate() != nil ||
@@ -173,18 +173,12 @@ func (q *Queue) storageKey(j *Job, m *Machine) *StorageKey {
 			key.Source = identityHash(jobInputFiles(j))
 		}
 	}
-	// Program bytes must not be confused with similarly sized input data.
+	// Retired program jobs: zero values keep learned identities.
 	programSource := FileRef{}
-	if s.Program != nil {
-		programSource = s.Files[s.Program.File]
-		if programSource.Validate() != nil {
-			return nil
-		}
-	}
 	key.Configuration = identityHash(struct {
 		Project                  string
 		Args                     []string
-		Program                  *Program
+		Program                  *struct{}
 		ProgramSource            FileRef
 		Configuration            string
 		Env                      map[string]string
@@ -196,7 +190,7 @@ func (q *Queue) storageKey(j *Job, m *Machine) *StorageKey {
 		Diagnostics              *DiagnosticSpec
 		Models                   map[string]ModelSnapshot `json:"models,omitempty"`
 		WorkerData               string                   `json:"worker_data,omitempty"`
-	}{s.Project, s.Args, s.Program, programSource, memoryConfiguration(s.Needs, nil, nil), s.Run.Env, s.Outputs, s.Inputs, s.SharedInputs, s.OutputDelivery, s.Resumable, j.FileTransport, s.Diagnostics, s.ModelSnapshots, s.WorkerData})
+	}{s.Project, s.Args, nil, programSource, memoryConfiguration(s.Needs, nil), s.Run.Env, s.Outputs, s.Inputs, s.SharedInputs, s.OutputDelivery, s.Resumable, j.FileTransport, s.Diagnostics, s.ModelSnapshots, s.WorkerData})
 
 	shape := map[string]int64{}
 	for name, ref := range jobInputFiles(j) {

@@ -312,8 +312,8 @@ func (q *Queue) preparationShared(m *Machine, demand *Job, l *HostLaunch) bool {
 	if model, ok := q.model(demand.Spec.Needs.Model); ok && model.Environment != "" {
 		key = q.environments.Environments[model.Environment][m.GPU].Key
 	}
-	if e := qualifiedExtension(demand, m); e != nil {
-		key = extensionPreparationKey(*e, m)
+	if r, ok := pendingVariantRecipe(demand, m); ok {
+		key = r.Key
 	}
 	return l.Kind == "environment" && l.PreparationMemoryGB == 0 && l.Key == key
 }

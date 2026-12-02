@@ -379,7 +379,7 @@ func deviceAllowed(j *Job, m *Machine) bool {
 		return m.GPU == "cpu"
 	}
 	g := j.Spec.Needs.GPU
-	return g == nil || !j.Spec.extensionJob() && !hardDevicePin(j.Spec) || matchesDevices(g.Devices, m)
+	return g == nil || !j.Spec.hasVariants() && !hardDevicePin(j.Spec) || matchesDevices(g.Devices, m)
 }
 
 // Use the component's memory layout when charging the one host pool. Several

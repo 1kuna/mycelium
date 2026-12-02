@@ -77,7 +77,7 @@ func sharedHostRefusal(j *Job, m *Machine) string {
 	switch {
 	case !j.Spec.Needs.cpuOnly():
 		return "shared host admits CPU-only work; this job requests an accelerator"
-	case j.Spec.extensionJob():
+	case j.Spec.hasVariants():
 		return "shared host admits plain commands only, not extension work"
 	case !environmentReady(j, m):
 		if r := sharedHostEnvironmentRecipe(j, m); r.Key == "" {
@@ -110,7 +110,7 @@ func sharedHostEnvironmentRecipe(j *Job, m *Machine) EnvironmentRecipe {
 }
 
 func sharedEnvironmentRecipeFits(r EnvironmentRecipe) bool {
-	return r.Key != "" && r.Platform == "cpu" && r.Preparation == nil && r.Binary == "" && r.BinaryRelative == "" &&
+	return r.Key != "" && r.Platform == "cpu" && r.Binary == "" && r.BinaryRelative == "" &&
 		r.LockFile != "" && (r.Backend == "pixi" || r.Backend == "uv" || r.Backend == "")
 }
 

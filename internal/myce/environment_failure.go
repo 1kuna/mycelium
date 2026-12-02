@@ -268,11 +268,16 @@ func environmentFailureKeys(j *Job, m *Machine) []string {
 		}
 		return keys
 	}
-	key := environmentKey(j, m)
-	if e := qualifiedExtension(j, m); e != nil {
-		key = extensionPreparationKey(*e, m)
+	if j.Spec.hasVariants() {
+		keys := []string{}
+		for _, r := range variantEnvironmentRecipes(j, m) {
+			if !slices.Contains(m.Environments, r.Key) {
+				keys = append(keys, r.Key)
+			}
+		}
+		return keys
 	}
-	return []string{key}
+	return []string{environmentKey(j, m)}
 }
 
 func (q *Queue) environmentReportBlocked(r EnvironmentReport) bool {

@@ -70,8 +70,9 @@ func publicStatusValue(s Snapshot) Snapshot {
 		if a := machineAvailability(m); a != nil && !a.Available {
 			a.Reason = safeAvailabilityReason(a.Reason)
 		}
-		for i := range m.ExtensionReports {
-			m.ExtensionReports[i].Reason = extensionReportDiagnostic(m.ExtensionReports[i].Reason)
+		m.ExtensionReports = nil
+		for i := range m.Devices {
+			m.Devices[i].ExtensionReports = nil
 		}
 		for i, name := range m.Environments {
 			m.Environments[i] = statusEnvironmentName(name)
@@ -220,10 +221,6 @@ func statusJobValue(job *Job) Job {
 				j.Reason += "; last: " + j.ExecutionCause.String()
 			}
 			j.Reason += "; next: resubmit with a new submission key"
-		case j.Spec.ExtensionCheck != nil && strings.HasPrefix(j.Reason, "never started: "):
-			j.Reason = "never started: " + extensionCheckAdmissionReason(strings.TrimPrefix(j.Reason, "never started: "))
-		case j.Spec.ExtensionCheck != nil && j.Reason == "check execution timeout exceeded":
-			// Fixed queue-owned execution timeout, with no worker error suffix.
 		case j.ExecutionCause != nil && j.ExecutionCause.Operation == "launch" && j.ExecutionCause.Class == "host_unavailable" && strings.HasPrefix(j.Reason, "production cannot start: no eligible host is enabled;"):
 			j.Reason = "production cannot start: no eligible host is enabled"
 		case j.ExecutionCause != nil && j.ExecutionCause.Operation == "launch" && j.ExecutionCause.Class == "host_unavailable" && strings.HasPrefix(j.Reason, "production start deadline exceeded:"):
@@ -253,31 +250,6 @@ func statusJobValue(job *Job) Job {
 	return *j
 }
 
-// A failed check keeps its admission category on the supported job API. Raw
-// placement/preparation details can contain worker errors and private paths.
-func extensionCheckAdmissionReason(reason string) string {
-	switch {
-	case strings.Contains(reason, "RAM"):
-		return "waiting for host RAM"
-	case strings.Contains(reason, "production hold"):
-		return "waiting for production hold to end"
-	case strings.Contains(reason, "maintenance"), strings.Contains(reason, "disabled by operator"):
-		return "waiting for host maintenance to end"
-	case strings.Contains(reason, "cleanup"), strings.Contains(reason, "release"), strings.Contains(reason, "work to stop"):
-		return "waiting for resource release"
-	case strings.Contains(reason, "environment"), strings.Contains(reason, "command start"):
-		return "waiting for environment or command preparation"
-	case strings.Contains(reason, "disk_headroom"), strings.Contains(reason, "disk space"):
-		return "waiting for disk space"
-	case strings.Contains(reason, "checkpoint"), strings.Contains(reason, "NAS"):
-		return "waiting for checkpoint storage"
-	case strings.Contains(reason, "worker"), strings.Contains(reason, "machine"):
-		return "waiting for an available worker"
-	default:
-		return "waiting for admission or command preparation"
-	}
-}
-
 // Omit execution payload from captures that need only identity and lifecycle
 // diagnostics. Keep raw diagnostic inputs until the final redaction pass:
 // sanitizing an already-sanitized reason can erase the established wording.
@@ -297,13 +269,7 @@ func statusJobInputs(job *Job) Job {
 	if j.SpecProjection == nil {
 		j.Advanced = AdvancedStatus(&job.Spec)
 	}
-	spec := Spec{Logs: j.Spec.Logs, AllowedMachines: j.Spec.AllowedMachines, ExcludedMachines: j.Spec.ExcludedMachines, Name: j.Spec.Name, Project: j.Spec.Project, SubmissionKey: j.Spec.SubmissionKey, Priority: j.Spec.Priority, Class: j.Spec.Class, Kind: j.Spec.Kind, Resumable: j.Spec.Resumable, Preemptible: j.Spec.Preemptible, Deadline: j.Spec.Deadline, StartBy: j.Spec.StartBy, StartWindow: j.Spec.StartWindow}
-	if j.Spec.Program != nil {
-		spec.Program = &Program{Type: j.Spec.Program.Type}
-	}
-	if j.Spec.ExtensionCheck != nil {
-		spec.ExtensionCheck = &ExtensionCheckRequest{Work: j.Spec.ExtensionCheck.Work, Timeout: j.Spec.ExtensionCheck.Timeout}
-	}
+	spec := Spec{Logs: j.Spec.Logs, AllowedMachines: j.Spec.AllowedMachines, ExcludedMachines: j.Spec.ExcludedMachines, Name: j.Spec.Name, Project: j.Spec.Project, SubmissionKey: j.Spec.SubmissionKey, Priority: j.Spec.Priority, Class: j.Spec.Class, Work: j.Spec.Work, Resumable: j.Spec.Resumable, Preemptible: j.Spec.Preemptible, Deadline: j.Spec.Deadline, StartBy: j.Spec.StartBy, StartWindow: j.Spec.StartWindow}
 	spec.AuthoringOrigin = j.Spec.Origin()
 	spec.Workload = j.Spec.Workload
 	spec.Needs = j.Spec.Needs
@@ -312,14 +278,12 @@ func statusJobInputs(job *Job) Job {
 	// second redaction pass. Empty wire placeholders still omit original values.
 	j.SpecProjection = &SpecProjection{Projected: true, Omitted: []string{
 		"after", "args", "diagnostics", "disk", "environment", "execution",
-		"expected_minutes", "extension", "extension_check.automatic",
-		"extension_check.directory", "extension_check.reserve", "extension_digest",
-		"fan_out", "files", "give_up_at", "inputs", "isolation",
+		"expected_minutes", "extension", "fan_out", "files", "give_up_at", "inputs", "isolation",
 		"output_delivery", "output_destination", "output_retention", "outputs", "prepare_source", "profile_memory",
-		"program.args", "program.file", "reason", "require_target", "requirement_reasons", "resident", "resume_compatibility", "run",
-		"shared_inputs", "size_hint", "targets",
+		"reason", "require_target", "requirement_reasons", "resident", "resume_compatibility", "run",
+		"shared_inputs", "size_hint", "source_bundle", "targets", "variant_digest", "variants",
 	}}
-	j.Extensions = nil
+	j.SourceFiles, j.LegacyExtensions, j.LegacyExtension = nil, nil, nil
 	j.ModelEnvironmentKey = ""
 	j.ModelEnvironmentNeedsSource = false
 	j.EnvironmentRecipes = nil

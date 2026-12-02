@@ -98,10 +98,6 @@ func failedJobFinding(j *Job, raw string) *JobFinding {
 		}
 	}
 	if j.DiagnosticCode == deadEndWait {
-		if len(j.NativeCheckFailures) != 0 {
-			evidence, action := nativeCheckFailureText(j.NativeCheckFailures)
-			return &JobFinding{deadEndWait, findingOwnerJob, "The implementation's native qualification check failed: " + evidence + "; source: " + nativeFailureSource, action}
-		}
 		return deadEndFinding(raw)
 	}
 	cause := j.ExecutionCause
@@ -172,16 +168,8 @@ func deadEndFinding(raw string) *JobFinding {
 	switch {
 	case strings.HasPrefix(raw, "dead end: "+strings.ToLower(darwinToolsReason)), strings.HasPrefix(raw, strings.ToLower(darwinToolsReason)):
 		what, action = darwinToolsReason+"; source: "+darwinToolsSource, darwinToolsAction
-	case strings.Contains(raw, "no registered implementation"):
-		what, action = "No registered implementation matches a known host.", "register a variant for a compatible target, then resubmit."
-	case strings.Contains(raw, "declares no native check"), strings.Contains(raw, "declares no native qualification check"):
-		what, action = "The implementation declares no native qualification check.", "add a check command and baseline, register a new version, then resubmit."
-	case strings.Contains(raw, "declares no native baseline"), strings.Contains(raw, "declares no native qualification baseline"):
-		what, action = "The implementation declares no native qualification baseline.", "add the required baseline, register a new version, then resubmit."
-	case strings.Contains(raw, "no known host can fit the native check"):
-		what, action = "No known host can fit the native check's resource requirements.", "reduce its resource requirements or provide a capable host, then resubmit."
-	case strings.Contains(raw, "the native check"), strings.Contains(raw, "native qualification check failed"), strings.HasPrefix(raw, nativeFailureReason):
-		what, action = nativeFailureReason+"; source: "+nativeFailureSource, nativeFailureAction
+	case strings.Contains(raw, "no variant matches a known host"):
+		what, action = "No variant matches a known host.", "add a variant for one of the offered targets, then resubmit."
 	case strings.Contains(raw, "environment preparation failed"):
 		what, action = "Environment preparation failed on every compatible builder.", "fix the environment recipe or repair a builder, then resubmit."
 	case strings.Contains(raw, "no host can size"), strings.Contains(raw, "out of memory"), strings.Contains(raw, "no known host can fit"):

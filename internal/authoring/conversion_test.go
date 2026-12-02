@@ -6,6 +6,8 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
+	"strings"
 	"testing"
 
 	"gopkg.in/yaml.v3"
@@ -194,9 +196,9 @@ outputs: {result.txt: results}
 				t.Fatalf("lowered spec changed:\n got %s\nwant %s", gotSpec, wantSpec)
 			}
 			if !reflect.DeepEqual(selected.Source, want.Source) || !reflect.DeepEqual(selected.Check, want.Check) ||
-				selected.MemoryClass != want.MemoryClass || selected.Native != nil {
-				t.Fatalf("lowered recipe changed: source=%+v check=%v memory_class=%q native=%v",
-					selected.Source, selected.Check, selected.MemoryClass, selected.Native != nil)
+				selected.MemoryClass != want.MemoryClass || len(selected.Variants) != 0 {
+				t.Fatalf("lowered recipe changed: source=%+v check=%v memory_class=%q variants=%d",
+					selected.Source, selected.Check, selected.MemoryClass, len(selected.Variants))
 			}
 
 			if selected.Environment.LockFile != "env/requirements.txt" {
@@ -299,5 +301,75 @@ outputs: {result.txt: results}
 	if e.Source.Directory != "other/payload" || e.Inputs["plan.json"] != "other/plans/plan.json" ||
 		e.SharedInputs["data"].Local != "other/data/blob.bin" || e.Environment.LockFile != "other/env/requirements.txt" {
 		t.Fatalf("paths not relocated: source=%q inputs=%v shared=%q lock=%q", e.Source.Directory, e.Inputs, e.SharedInputs["data"].Local, e.Environment.LockFile)
+	}
+}
+
+// An extension folder converts to an entry whose key is the extension's name,
+// so its work identity and production approvals carry over unchanged.
+func TestConvertExtensionFolderToVariantEntry(t *testing.T) {
+	root := t.TempDir()
+	folder := filepath.Join(root, "ext")
+	files := map[string]string{
+		"extension.yaml": `name: render
+version: '306.4.8'
+purpose: Render pieces
+isolation: unsandboxed
+reason: needs host fonts
+default_class: experiment
+outputs: [result.json]
+variants:
+  - target: {os: linux, arch: amd64, platform: cpu}
+    references:
+      extension:render: {input_shape: page, unit: pages, units: 1}
+    environments:
+      app: {backend: uv, python: '3.12', lock_file: env/requirements.txt}
+    needs: {cpu_cores: 2, memory_gb: 2, host_memory_gb: 2}
+    execution:
+      main:
+        command: ['{env.app.python}', '{extension}/runtime.py', render]
+        environment: app
+        env: {FONT_ROOT: '{cache}/fonts'}
+    setup: ['{env.app.python}', '{extension}/setup.py', '{cache}']
+    check: ['{env.app.python}', '{extension}/check.py']
+    baselines:
+      extension:render: {input: in.json, output: out.sha256, measure: exact, native: fixture, variation: exact}
+`,
+		"runtime.py": "", "setup.py": "", "check.py": "", "in.json": "{}", "out.sha256": "x", "env/requirements.txt": "pip==24.0\n",
+	}
+	for name, body := range files {
+		path := filepath.Join(folder, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	plan, err := ConvertAdapter(t.Context(), ConversionOptions{Root: root, Project: "consumer", Sources: []ConversionSource{{Kind: "extension", Path: folder}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := DecodeAdapter(plan.YAML)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, _, err := SelectEntry(a, "render")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Work != "render" || len(p.Variants) != 1 || p.Isolation != "unsandboxed" || p.Class != "experiment" || p.Outputs["result.json"] != "results" {
+		t.Fatalf("converted entry lost identity or policy: %+v", p.Spec)
+	}
+	v := p.Variants[0]
+	if v.Reference == nil || v.Reference.InputShape != "page" || v.Environments["app"].LockFile != "env/requirements.txt" {
+		t.Fatal("variant lost its reference or environment", v)
+	}
+	if !slices.Equal(v.Execution.Main.Command, []string{"{env.app.python}", "{source}/runtime.py", "render"}) || v.Execution.Main.Env["FONT_ROOT"] != "{cache}/fonts" || !slices.Equal(v.Setup, []string{"{env.app.python}", "{source}/setup.py", "{cache}"}) {
+		t.Fatal("placeholders not converted", v.Execution.Main, v.Setup)
+	}
+	for _, retired := range []string{"baselines", "check:", "version", "purpose"} {
+		if strings.Contains(string(plan.YAML), retired) {
+			t.Errorf("converted adapter keeps retired %s:\n%s", retired, plan.YAML)
+		}
 	}
 }

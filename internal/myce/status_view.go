@@ -229,25 +229,6 @@ func CapabilityProfileLines(m *Machine) []string {
 	}
 	return lines
 }
-func ExtensionStatus(r ExtensionReport) string {
-	work := "kind of work"
-	name := strings.TrimPrefix(r.Work, "kind:")
-	if strings.HasPrefix(r.Work, "program:") {
-		work = "program"
-		name = strings.TrimPrefix(r.Work, "program:")
-	}
-	state := "qualified"
-	if !r.Qualified {
-		state = "not qualified; setup and check required"
-		if r.CheckState != "" {
-			state = "not qualified; native check " + r.CheckState
-		}
-		if reason := extensionReportDiagnostic(r.Reason); reason != "" && (r.CheckState == "" || reason != "setup and check required") {
-			state = "not qualified; " + reason
-		}
-	}
-	return fmt.Sprintf("%s@%s · %s %s · %s", r.Name, r.Version, work, name, state)
-}
 
 // JobReason is the job's one current reason and its next action, as default
 // status, wait and run print it. JobReasonDetail adds the evidence.
@@ -391,17 +372,8 @@ func (r jobStatusReason) text(detail bool) string {
 }
 
 func JobWork(j *Job) string {
-	if j.Spec.ExtensionCheck != nil {
-		return "checking extension: " + j.Spec.Extension + " (" + j.Spec.ExtensionCheck.Work + ")"
-	}
-	if j.Spec.Extension != "" {
-		return "extension: " + j.Spec.Extension
-	}
-	if j.Spec.Kind != "" {
-		return "kind of work: " + j.Spec.Kind
-	}
-	if j.Spec.Program != nil {
-		return "program: " + j.Spec.Program.Type
+	if j.Spec.Work != "" {
+		return "work: " + j.Spec.Work
 	}
 	return "program"
 }
@@ -435,12 +407,6 @@ func statusWaitingText(j *Job, reason string) string {
 		prefix += requeue
 		reason = strings.TrimPrefix(reason, legacyRequeue)
 	}
-	if strings.HasPrefix(reason, "waiting for an extension for ") {
-		return prefix + "no extension is installed for this " + statusWorkType(j)
-	}
-	if strings.HasPrefix(reason, "waiting for a qualified extension for ") {
-		return prefix + "no hypha has a qualified extension for this " + statusWorkType(j)
-	}
 	// Environment keys may be absolute lock-file paths. Never display them.
 	if key := j.Spec.Environment.Key(); key != "" {
 		reason = strings.ReplaceAll(reason, key, "required software")
@@ -463,13 +429,6 @@ var statusWaitWords = strings.NewReplacer(
 	"GPU memory share cap", "accelerator memory share limit",
 	"telemetry unavailable", "memory readings unavailable",
 )
-
-func statusWorkType(j *Job) string {
-	if j.Spec.Program != nil {
-		return "program"
-	}
-	return "kind of work"
-}
 
 func (q *Queue) projectJob(stored *Job, placement queuePlacement, forStatus bool) *Job {
 	value := *stored
@@ -566,7 +525,6 @@ func (q *Queue) projectJobDiagnostics(j *Job, wait *Hold, forStatus, jobReply bo
 	}
 	if forStatus {
 		q.statusEligibility(j)
-		q.projectVariantEligibility(j)
 		if j.State == "paused" {
 			j.Hold = pauseHold(j)
 		}

@@ -117,20 +117,6 @@ func TestRequestBudgetCachedPeerAndUnavailableRefusals(t *testing.T) {
 	}
 }
 
-func TestRequestBudgetGrowingFolderUsesActualBytes(t *testing.T) {
-	folder := t.TempDir()
-	for _, name := range []string{"a", "b"} {
-		if err := os.WriteFile(filepath.Join(folder, name), []byte("x"), 0600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	reads := 0
-	_, err := readExtensionFolder(folder, 100, func(_ string, remaining int64) ([]byte, error) { reads++; return make([]byte, remaining), nil }, nil)
-	if err == nil || reads != 1 {
-		t.Fatal("second growing file exceeded aggregate allowance", reads, err)
-	}
-}
-
 func TestRequestBudgetSpoolMeasurementWriteFence(t *testing.T) {
 	dir := t.TempDir()
 	control := filepath.Join(dir, "control")

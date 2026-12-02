@@ -24,7 +24,7 @@ func parityCommand(ctx context.Context, args []string, out io.Writer) error {
 	f := flag.NewFlagSet("parity "+args[0], flag.ContinueOnError)
 	authority := bindAuthority(f)
 	project := f.String("project", "", "project that owns the production work")
-	work := f.String("work", "", "exact work identity: kind:<name>, program:<type> or extension:<name>")
+	work := f.String("work", "", "exact work identity: extension:<entry name> (the entry with variants)")
 	kind := f.String("kind", "", "kind of machine: OS, architecture and/or platform, e.g. cuda, mac or linux/amd64/cuda; add defaults to the kind the evidence ran as")
 	// Previous-release scripts (MY-42): the queue converts a host to its kind
 	// and warns. Removed next release.

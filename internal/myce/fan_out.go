@@ -46,10 +46,10 @@ func validateFanOut(s Spec) error {
 	if f == nil {
 		return nil
 	}
-	if !s.extensionJob() {
+	if !s.hasVariants() {
 		return validatePlainFanOut(s)
 	}
-	if !s.extensionJob() || s.ExtensionCheck != nil || s.Program != nil || s.Workload == nil || !s.Workload.valid() || len(f.Pieces) == 0 || len(f.Pieces) > 256 || f.MaxConcurrency < 1 || f.MaxConcurrency > 64 {
+	if !s.hasVariants() || s.Workload == nil || !s.Workload.valid() || len(f.Pieces) == 0 || len(f.Pieces) > 256 || f.MaxConcurrency < 1 || f.MaxConcurrency > 64 {
 		return errors.New("fan_out requires extension work, a homogeneous workload, 1..256 pieces and max_concurrency in 1..64; programs and checks are unsupported")
 	}
 	seen := map[string]bool{}
@@ -66,7 +66,7 @@ func validateFanOut(s Spec) error {
 		}
 	}
 	for _, p := range f.Pieces {
-		if !extensionName.MatchString(p.Key) || p.Key == "." || p.Key == ".." || seen[p.Key] {
+		if !workName.MatchString(p.Key) || p.Key == "." || p.Key == ".." || seen[p.Key] {
 			return errors.New("fan_out piece keys must be unique clean names")
 		}
 		seen[p.Key] = true
@@ -97,8 +97,8 @@ func validatePlainFanOut(s Spec) error {
 	if f.MaxConcurrency != 0 || f.ShareXPU {
 		return errors.New("plain-command pieces are ordinary jobs; omit max_concurrency and share_xpu")
 	}
-	if s.After != nil || s.Run.Workdir != "" || s.Kind != "" || s.Program != nil || s.Workload != nil || s.ExtensionCheck != nil || len(s.Inputs) > 0 {
-		return errors.New("plain-command pieces cannot combine with after, workdir, kind/program, workload, checks or NAS inputs")
+	if s.After != nil || s.Run.Workdir != "" || s.hasVariants() || s.Workload != nil || len(s.Inputs) > 0 {
+		return errors.New("plain-command pieces cannot combine with after, workdir, variants, workload, checks or NAS inputs")
 	}
 	return validatePieceFiles(s)
 }
@@ -109,7 +109,7 @@ func validatePieceFiles(s Spec) error {
 	f := s.FanOut
 	keys := map[string]bool{}
 	for _, p := range f.Pieces {
-		if !extensionName.MatchString(p.Key) || p.Key == "." || p.Key == ".." || keys[p.Key] {
+		if !workName.MatchString(p.Key) || p.Key == "." || p.Key == ".." || keys[p.Key] {
 			return errors.New("piece keys must be unique clean names")
 		}
 		keys[p.Key] = true
@@ -161,7 +161,7 @@ func plainPieceFiles(files FileManifest, key string) FileManifest {
 // ordinary job in the submit transaction, so the parent is fully dispatched
 // (Next == len) and never holds a slot, like an admitted extension fan-out.
 func (q *Queue) materializePlainPieces(parent *Job) {
-	if !parent.Spec.childFanOut() || parent.Spec.extensionJob() || parent.FanOut == nil || parent.FanOut.Next > 0 {
+	if !parent.Spec.childFanOut() || parent.Spec.hasVariants() || parent.FanOut == nil || parent.FanOut.Next > 0 {
 		return
 	}
 	q.touchJob(parent.ID)
@@ -229,7 +229,7 @@ func (q *Queue) fanOutPieces(j *Job, m *Machine) func(func(*Job) bool) {
 		}
 		// Each piece is an ordinary serial job: reuse ordinary eligibility and
 		// release planning.
-		candidates, _ := extensionCandidates(j, m, true, true)
+		candidates, _ := variantCandidates(j, m, true)
 		for _, candidate := range candidates {
 			candidate.Spec.Args = append(slices.Clone(candidate.Spec.Args), j.Spec.FanOut.Pieces[j.FanOut.Next].Args...)
 			if !yield(q.memoryCandidateOwned(candidate, m)) {
@@ -301,7 +301,7 @@ func (q *Queue) maintainFanOutJob(parent *Job) {
 	}
 	// Plain pieces are independent inputs: one failure lets the others settle,
 	// then the parent fails naming them. Extension waves keep failing fast.
-	plain := !parent.Spec.extensionJob()
+	plain := !parent.Spec.hasVariants()
 	failed, pending := false, false
 	var failedKeys []string
 	for _, id := range parent.FanOut.Children {

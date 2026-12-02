@@ -79,19 +79,16 @@ func validateWorkerData(s Spec) error {
 	if !s.ephemeral() {
 		return errors.New("advanced.worker_data must be ephemeral or omitted")
 	}
-	if !s.extensionJob() && s.SizeHint != (SizeHint{}) {
+	if !s.hasVariants() && s.SizeHint != (SizeHint{}) {
 		return errors.New("ephemeral plain commands use needs, not extension size_hint")
 	}
 	if s.Resumable || s.ResumeCompatibility != nil {
 		return errors.New("ephemeral worker data does not support resumable jobs or resume compatibility")
 	}
-	if s.Program != nil || s.ExtensionCheck != nil {
-		return errors.New("ephemeral worker data does not cover program usage files or extension-check publication")
-	}
 	if s.OutputDelivery != "" || s.Diagnostics != nil || len(s.KeepOnFailure) != 0 {
 		return errors.New("ephemeral worker data does not cover alternate output delivery, diagnostics or keep_on_failure")
 	}
-	if !s.extensionJob() && len(s.Args) != 0 {
+	if !s.hasVariants() && len(s.Args) != 0 {
 		return errors.New("ephemeral plain commands put arguments in run.command")
 	}
 	if s.Isolation != "" && s.Isolation != nativeIsolationCI {
@@ -152,19 +149,17 @@ func validateEphemeralExecution(s Spec) error {
 	return nil
 }
 
-func validateEphemeralExtensions(s Spec, extensions []Extension) error {
+func validateEphemeralVariants(s Spec) error {
 	if !s.ephemeral() {
 		return nil
 	}
-	for _, e := range extensions {
-		for _, v := range e.Variants {
-			candidate := s
-			candidate.Needs = v.Needs
-			candidate.Run = RunSpec{}
-			candidate.Execution = &v.Execution
-			if err := validateEphemeralExecution(candidate); err != nil {
-				return fmt.Errorf("extension %s: %w", extensionKey(e), err)
-			}
+	for _, v := range s.Variants {
+		candidate := s
+		candidate.Needs = v.Needs
+		candidate.Run = RunSpec{}
+		candidate.Execution = &v.Execution
+		if err := validateEphemeralExecution(candidate); err != nil {
+			return fmt.Errorf("variant %s: %w", targetLabel(v.Target), err)
 		}
 	}
 	return nil

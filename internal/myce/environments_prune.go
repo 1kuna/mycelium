@@ -150,25 +150,10 @@ func (q *Queue) environmentReferenced(ctx context.Context, key string) bool {
 				}
 			}
 		}
-		for _, e := range j.Extensions {
-			// Setup/assets have their own prepared prefix in this same cache.
-			// Derive its key from inventory only, without running the planner.
-			for _, m := range q.s.Machines {
-				if extensionPreparationKey(e, m) == key || extensionPreparationKey(e, cpuMachineView(m)) == key {
+		for _, v := range j.Spec.Variants {
+			for _, r := range v.Environments {
+				if r.Key == key {
 					return true
-				}
-				for _, d := range m.Devices {
-					target := d.machine(*m)
-					if extensionPreparationKey(e, &target) == key {
-						return true
-					}
-				}
-			}
-			for _, v := range e.Variants {
-				for _, r := range v.Environments {
-					if r.Key == key {
-						return true
-					}
 				}
 			}
 		}

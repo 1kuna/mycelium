@@ -72,11 +72,11 @@ entries:
 	// selected variant's exact OS/architecture and authored execution.
 	e = Entry{Variants: []Variant{}}
 	for _, platform := range []string{"cpu", "metal"} {
-		e.Variants = append(e.Variants, Variant{Target: myce.ExecutionTarget{OS: "darwin", Arch: "arm64", Platform: platform}, Execution: myce.ExecutionSpec{Main: myce.ExecutionMember{Command: []string{"true"}}}, Baselines: map[string]myce.ExtensionBaseline{"extension:work": {}}})
+		e.Variants = append(e.Variants, Variant{Target: myce.ExecutionTarget{OS: "darwin", Arch: "arm64", Platform: platform}, Execution: myce.ExecutionSpec{Main: myce.ExecutionMember{Command: []string{"true"}}}})
 	}
 	a.Entries["work"] = e
 	native, _, err := SelectEntry(a, "work", "metal")
-	if err != nil || len(native.Native.Variants) != 1 || native.Native.Variants[0].Target.Platform != "metal" || len(native.Targets) != 1 {
+	if err != nil || len(native.Variants) != 1 || native.Variants[0].Target != (myce.ExecutionTarget{OS: "darwin", Arch: "arm64", Platform: "metal"}) || len(native.Targets) != 0 {
 		t.Fatalf("native narrowing: %+v %v", native, err)
 	}
 	_, _, err = SelectEntry(a, "work", "cuda")
@@ -86,7 +86,7 @@ entries:
 }
 
 func TestAdapterNativeRecipeBeforeResultWrapping(t *testing.T) {
-	e := Entry{Spec: myce.Spec{Run: myce.RunSpec{Command: []string{"echo", "work"}}, Needs: myce.ResourceNeeds{MemoryGB: 1, Platform: myce.Platform{Required: []string{"cuda"}}}, Targets: []myce.ExecutionTarget{{OS: "linux", Arch: "amd64", Platform: "cuda"}}}, Checks: Checks{Result: []string{"true"}, Qualification: []string{"echo", "qualification"}}, Baselines: map[string]myce.ExtensionBaseline{"extension:work": {}}}
+	e := Entry{Spec: myce.Spec{Run: myce.RunSpec{Command: []string{"echo", "work"}}, Needs: myce.ResourceNeeds{MemoryGB: 1, Platform: myce.Platform{Required: []string{"cuda"}}}, Targets: []myce.ExecutionTarget{{OS: "linux", Arch: "amd64", Platform: "cuda"}}}, Checks: Checks{Result: []string{"true"}}, Setup: []string{"true"}}
 	lower := func(entry Entry) (SelectedEntry, error) {
 		p, _, err := SelectEntry(Adapter{Project: "fixture", Default: "work", Entries: map[string]Entry{"work": entry}}, "")
 		return p, err
@@ -99,7 +99,7 @@ func TestAdapterNativeRecipeBeforeResultWrapping(t *testing.T) {
 	if advice := p.PlacementAdvisories(); len(advice) != 1 || !strings.HasPrefix(advice[0], "Device pin") {
 		t.Fatal("lowered native device pin bypassed advice", advice)
 	}
-	if got := p.Native.Variants[0].Needs.GPU.Devices; len(got) != 1 || got[0] != "0" {
+	if got := p.Variants[0].Needs.GPU.Devices; len(got) != 1 || got[0] != "0" {
 		t.Fatal("advice changed native device restriction", got)
 	}
 	p.RequirementReasons = map[string]string{"device": "architecture: diagnostic requires this physical device"}
@@ -111,7 +111,7 @@ func TestAdapterNativeRecipeBeforeResultWrapping(t *testing.T) {
 	if _, err := lower(conflict); err == nil {
 		t.Fatal("native lowering widened required platforms")
 	}
-	v := Entry{Variants: []Variant{{Target: e.Targets[0], Needs: myce.ResourceNeeds{MemoryGB: 1}, Checks: e.Checks, Baselines: e.Baselines}}}
+	v := Entry{Variants: []Variant{{Target: e.Targets[0], Needs: myce.ResourceNeeds{MemoryGB: 1}, Checks: e.Checks}}}
 	if _, err := lower(v); err == nil {
 		t.Fatal("result check manufactured a missing native main command")
 	}

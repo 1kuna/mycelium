@@ -34,7 +34,11 @@ func workerCapabilityHold(s Spec, m *Machine) *Hold {
 	if h := workerMemoryHold(m); h != nil {
 		return h
 	}
-	if capability := missingModelSnapshotCapability(s, m); capability != "" {
+	capability := missingModelSnapshotCapability(s, m)
+	if s.hasVariants() && !contains(m.Capabilities, entryVariantsCapability) {
+		capability = entryVariantsCapability // A previous-release worker cannot run variants.
+	}
+	if capability != "" {
 		return &Hold{Kind: "worker_capability_pending", Owner: ownerOperator, Reason: "waiting for a worker capability",
 			Detail: capability, Clears: "a compatible worker reports the required capability",
 			Next: "upgrade or configure an eligible worker"}

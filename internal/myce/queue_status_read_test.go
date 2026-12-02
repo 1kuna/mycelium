@@ -19,13 +19,14 @@ func retainedStatusQueue(t testing.TB) *Queue {
 	}
 	t.Cleanup(func() { q.Close() })
 	// Approximately 37 MB JSON, matching retained jobs, keyed answers and registry
-	// at the incident. Public status has no reason to copy frozen extension files.
+	// at the incident. Public status has no reason to copy frozen variant source.
 	e := Extension{Name: "retained", Files: map[string][]byte{"fixture": make([]byte, 45<<10)}}
+	source := map[string][]byte{"fixture": make([]byte, 45<<10)}
 	q.s.Submissions = map[string]*submissionRecord{}
 	q.s.Extensions = map[string]Extension{"retained": e}
 	for i := 0; i < 300; i++ {
 		id := fmt.Sprintf("retained-%03d", i)
-		j := &Job{ID: id, State: "succeeded", Queued: clock.Now(), Spec: Spec{Name: "retained", Project: "fixture", Needs: ResourceNeeds{Platform: Platform{Any: true}}}, Extensions: []Extension{e}}
+		j := &Job{ID: id, State: "succeeded", Queued: clock.Now(), Spec: Spec{Name: "retained", Project: "fixture", Needs: ResourceNeeds{Platform: Platform{Any: true}}}, SourceFiles: source}
 		q.s.Jobs[id] = j
 		q.s.Submissions[id] = &submissionRecord{Kind: submissionBinding, JobID: id, Job: j}
 	}
@@ -49,7 +50,7 @@ func TestQueueStatusReadsDoNotWriteRetainedHistory(t *testing.T) {
 		t.Fatal("status mutated durable state")
 	}
 	for _, j := range s.Jobs {
-		if len(j.Extensions) > 0 {
+		if len(j.SourceFiles) > 0 {
 			t.Fatal("private retained payload in status")
 		}
 	}

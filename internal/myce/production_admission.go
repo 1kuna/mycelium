@@ -20,7 +20,7 @@ func measuredSetupSeconds(j *Job, m *Machine, cold bool) (float64, bool) {
 		m = cpuMachineView(m)
 	}
 	keys := map[string]bool{}
-	for _, r := range extensionEnvironmentRecipes(j, m) {
+	for _, r := range variantEnvironmentRecipes(j, m) {
 		keys[r.Key] = true
 	}
 	if k := environmentKey(j, m); k != "" {
@@ -212,7 +212,7 @@ func (q *Queue) productionAdmissionHold(j *Job, m *Machine) *Hold {
 		// Forecast only a qualified recipe that can actually run on this host.
 		// Parity-held demand must not withhold another project's preparation.
 		eligible := false
-		for _, candidate := range extensionJobs(demand, m, true) {
+		for _, candidate := range variantJobs(demand, m) {
 			if q.variantParityReason(candidate, m) == "" && q.fitsResources(candidate, m, m.TotalMemoryGB) {
 				eligible = true
 				break

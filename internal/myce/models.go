@@ -830,7 +830,7 @@ func (q *Queue) modelPlan(machine string) []ModelSlot {
 func (q *Queue) addCall(c *ModelCall, requestContexts ...context.Context) error {
 	requestCtx := requestContext(requestContexts)
 
-	if c.FanOut != "" && (!extensionName.MatchString(c.FanOut) || c.Workload == nil || !c.Workload.valid()) {
+	if c.FanOut != "" && (!workName.MatchString(c.FanOut) || c.Workload == nil || !c.Workload.valid()) {
 		return errors.New("declared calls require a group, input shape and positive work units")
 	}
 	if err := validateProjectIdentifier(c.Project); err != nil {

@@ -48,9 +48,6 @@ func ShortID(id string) string {
 }
 func JobState(j *Job) string {
 	state := displayState(j.State)
-	if j.Spec.ExtensionCheck != nil {
-		state = "internal extension check · " + state
-	}
 	if j.Attempt > 0 {
 		state += fmt.Sprintf(" · attempt %d", j.Attempt)
 	}
@@ -236,7 +233,6 @@ var statusPage = template.Must(template.New("status").Funcs(template.FuncMap{
 	"statusTiers": statusTiers, "activeTierJobs": activeTierJobs, "activeJobs": activeJobs,
 	"hyphaAvailability":  HyphaAvailability,
 	"profileLines":       CapabilityProfileLines,
-	"extensionStatus":    ExtensionStatus,
 	"jobWork":            JobWork,
 	"jobTiming":          JobTiming,
 	"jobReason":          JobReasonDetail,
@@ -303,7 +299,7 @@ var statusPage = template.Must(template.New("status").Funcs(template.FuncMap{
         </div>
         {{if .Replacement}}<div class="detail">Historical worker; replaced by {{.Replacement.Machine}} device {{.Replacement.Device}}</div>{{end}}
         {{if .LastResort}}<div class="detail">Last-resort placement: used when no ordinary host can admit the work</div>{{end}}
-        {{range .Devices}}<div class="detail"><div class="label">Device {{.ID}} · {{.Platform}}</div><div class="value">{{printf "%.1f" .FreeMemoryGB}} / {{printf "%.1f" .BudgetGB}} GiB free · {{len .Attempts}} batch attempts · {{len .Models}} engines · {{len .Releases}} outstanding releases{{if .Reason}} · {{.Reason}}{{end}}{{range .ExtensionReports}}<div>{{extensionStatus .}}</div>{{end}}</div></div>{{end}}
+        {{range .Devices}}<div class="detail"><div class="label">Device {{.ID}} · {{.Platform}}</div><div class="value">{{printf "%.1f" .FreeMemoryGB}} / {{printf "%.1f" .BudgetGB}} GiB free · {{len .Attempts}} batch attempts · {{len .Models}} engines · {{len .Releases}} outstanding releases{{if .Reason}} · {{.Reason}}{{end}}</div></div>{{end}}
         {{if .Devices}}<div class="detail"><div class="label">Shared CPU capacity</div><div class="value">{{.CPUInUseCores}} cores reserved · {{.FreeCPUCores}} unreserved · {{.EffectiveCPUCores}} admitted · CPU utilization unknown</div></div>{{end}}
         {{if eq .GPU "cpu"}}<div class="metrics" aria-label="CPU capacity">
           <div class="metric"><span class="label">Reserved</span><strong>{{.CPUInUseCores}} cores</strong></div>
@@ -321,7 +317,6 @@ var statusPage = template.Must(template.New("status").Funcs(template.FuncMap{
         {{if or .MemoryEnforcement .HostMemoryBudgetGB}}<div class="detail"><div class="label">RAM ceiling</div><div class="value">{{.MemoryEnforcement}}{{if and .HostMemoryBudgetGB (not .EffectiveHostMemoryBudgetGB)}}<div>Host ceiling budget (last reported): {{printf "%g" .HostMemoryBudgetGB}} GiB</div>{{end}}{{if .HostMemoryBudgetStatus}}<div>{{.HostMemoryBudgetStatus}}</div>{{end}}</div></div>{{end}}
         <div class="detail"><div class="label">Capability profile</div><div class="value">{{range profileLines .}}<div>{{.}}</div>{{end}}</div></div>
         <div class="detail"><div class="label">Availability</div><div class="value">{{hyphaAvailability .}}</div></div>
-        <div class="detail"><div class="label">Extensions</div><div class="value">{{range .ExtensionReports}}<div>{{extensionStatus .}}</div>{{else}}<span class="empty-inline">No qualification reported</span>{{end}}</div></div>
         {{if .MaxJobs}}<div class="detail"><div class="label">Job limit</div><div class="value">{{.MaxJobs}} simultaneous jobs per hypha</div></div>{{end}}
         {{if .InventoryReason}}<div class="alert bad">Device inventory: {{.InventoryReason}}</div>{{end}}
         {{if .MemoryError}}<div class="alert bad">Memory unavailable: {{.MemoryError}}</div>{{end}}
@@ -345,7 +340,7 @@ var statusPage = template.Must(template.New("status").Funcs(template.FuncMap{
     <div class="queue">
     {{range $tier := statusTiers .}}{{$priority := $tier.Name}}{{$jobs := activeTierJobs $.Jobs $priority}}
       <div class="card priority"><div class="priority-head"><h3>{{$priority}}</h3><span class="count">{{len $jobs}} active</span></div>
-      {{range $jobs}}<div class="job"><div><div class="job-name">{{.Spec.Name}}</div><div class="muted">{{jobWork .}}</div><div class="muted">{{jobTiming .}}</div><div class="muted">authoring origin: {{.Spec.Origin}}</div><div class="muted">{{.Spec.Project}}/{{.Spec.Class}} · tier {{.PriorityPolicy.Tier}} · {{.PriorityPolicy.Selector}} · revision {{.PriorityPolicy.Revision}}</div><code title="{{.ID}}">{{shortID .ID}}</code></div><div><div class="state">{{jobState .}}</div>{{with jobAge . $.Now}}<div class="muted">{{.}}</div>{{end}}</div><div class="machine-cell">{{if .Machine}}{{.Machine}}{{else}}Unassigned{{end}}</div><div class="reason {{if .Reason}}important{{end}}">{{jobReason .}}{{with .RequirementReasons}}<details><summary>Requirement reasons (raw text omitted)</summary>{{range .}}<div>{{.Summary}}</div>{{end}}</details>{{end}}{{if .VariantEligibility}}<details><summary>Variant eligibility by host</summary>{{range .VariantEligibility}}<div>{{.Summary}}</div>{{end}}</details>{{end}}{{range .VariantAdvice}}<div>{{.}}</div>{{end}}</div></div>
+      {{range $jobs}}<div class="job"><div><div class="job-name">{{.Spec.Name}}</div><div class="muted">{{jobWork .}}</div><div class="muted">{{jobTiming .}}</div><div class="muted">authoring origin: {{.Spec.Origin}}</div><div class="muted">{{.Spec.Project}}/{{.Spec.Class}} · tier {{.PriorityPolicy.Tier}} · {{.PriorityPolicy.Selector}} · revision {{.PriorityPolicy.Revision}}</div><code title="{{.ID}}">{{shortID .ID}}</code></div><div><div class="state">{{jobState .}}</div>{{with jobAge . $.Now}}<div class="muted">{{.}}</div>{{end}}</div><div class="machine-cell">{{if .Machine}}{{.Machine}}{{else}}Unassigned{{end}}</div><div class="reason {{if .Reason}}important{{end}}">{{jobReason .}}{{with .RequirementReasons}}<details><summary>Requirement reasons (raw text omitted)</summary>{{range .}}<div>{{.Summary}}</div>{{end}}</details>{{end}}</div></div>
       {{else}}<div class="job"><span class="muted">No {{$priority}} work.</span></div>{{end}}</div>
     {{end}}
 	{{$finished := recentFinishedJobs .Jobs}}{{if $finished}}<div class="card priority"><div class="priority-head"><h3>Recent outcomes</h3><span class="count">{{len $finished}} shown</span></div>

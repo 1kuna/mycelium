@@ -277,7 +277,7 @@ func (q *Queue) capReasonFor(j *Job, target *Machine) string {
 // for each multi-card host. A declared plain need is final; learned and
 // extension needs are resolved for this target first.
 func (q *Queue) mayNeedCards(j *Job, m *Machine) bool {
-	if !j.Spec.extensionJob() && j.Spec.Needs.Memory != "auto" {
+	if !j.Spec.hasVariants() && j.Spec.Needs.Memory != "auto" {
 		_, hint := admissionMemoryHints(j)
 		if j.Spec.Needs.MinDeviceMemoryGB <= m.groupFloorGB && (hint <= m.groupFloorGB || hint > m.TotalMemoryGB) {
 			return false
@@ -313,7 +313,7 @@ type batchResourceRoom struct {
 
 func resourceKey(j *Job, target ...*Machine) batchResourceKey {
 	id := ""
-	if len(j.LaunchCapacityWait) > 0 || len(j.Spec.RequirementReasons) > 0 || len(j.Extensions) > 0 {
+	if len(j.LaunchCapacityWait) > 0 || len(j.Spec.RequirementReasons) > 0 || len(j.Spec.Variants) > 0 {
 		id = j.ID
 	}
 	cores := frozenCPUCharge(j)
@@ -538,7 +538,7 @@ func (q *Queue) validateProjectCapacity(j *Job) error {
 			copy.FreeCPUCores = copy.EffectiveCPUCores
 			copy.CPUCapacityReason = "" // Acknowledgement affects dispatch only.
 			possible := false
-			for _, candidate := range extensionJobs(j, &copy, false) {
+			for _, candidate := range variantJobs(j, &copy) {
 				value := *candidate
 				if candidate.Spec.Needs.Model == "" {
 					// These are intent checks over the project's allowed
@@ -555,8 +555,7 @@ func (q *Queue) validateProjectCapacity(j *Job) error {
 				if reasons := nativeUnsandboxedReasons(candidate); len(reasons) > 0 {
 					value.Spec.Isolation, value.Spec.Reason = "unsandboxed", reasons[0]
 				}
-				value.Spec.Kind, value.Spec.Program = "", nil
-				value.Spec.Extension, value.Spec.ExtensionDigest, value.Spec.ExtensionCheck = "", "", nil
+				value.Spec.Variants, value.Spec.SourceBundle = nil, nil
 				var fit targetFit
 				q.fitsResourcesChecked(&value, &copy, copy.TotalMemoryGB, &fit)
 				unknownCacheOnly := copy.SharedInputCache == nil && fit.failures == 1 && fit.first == "shared input cache"

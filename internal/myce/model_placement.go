@@ -86,7 +86,7 @@ func (q *Queue) workerBatchIdleExcept(m *Machine, own *HostRelease) bool {
 
 func (q *Queue) preferPreparationTarget(j *Job, a, b *Machine, stable bool, scan *placementScan) bool {
 	values := q.placementValues(scan)
-	extension := j.Spec.extensionJob()
+	extension := j.Spec.hasVariants()
 	knownHost := plannerHostValue(values[hostID(a)]).Known || plannerHostValue(values[hostID(b)]).Known
 	route := func(m *Machine) planner.PreparationRoute {
 		r := planner.PreparationRoute{Host: plannerHostValue(values[hostID(m)]), NativeCPU: j.Spec.Needs.cpuOnly() && m.GPU == "cpu",
