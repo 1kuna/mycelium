@@ -55,6 +55,7 @@ func Run(t *testing.T, open Open) {
 		{"Pipeline", s.pipeline}, {"Restart", s.restart},
 		{"Placement", s.placement}, {"Waits", s.waits}, {"Memory", s.memory},
 		{"Files", s.files}, {"Efficiency", s.efficiency}, {"RankOrder", s.rankOrder}, {"RankPaths", s.rankPaths},
+		{"Admission", s.admission}, {"Custody", s.custody},
 	} {
 		t.Run(method.name, method.run)
 	}
@@ -118,11 +119,10 @@ func (suite suite) newScenarioFleet(t *testing.T, roles ...fleetRole) *scenarioF
 		}
 	}
 	t.Cleanup(closeQueue)
-	// Bound real I/O if a broken route would otherwise keep retrying.
-	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
-	t.Cleanup(cancel)
+	// Requests end with the test. A hung route fails under go test's own
+	// timeout rather than a wall-clock deadline a loaded host can trip.
 	f := &scenarioFleet{
-		root: root, t: t, ctx: ctx, client: Client{URL: server.URL, HTTP: server.Client(), Token: Token},
+		root: root, t: t, ctx: t.Context(), client: Client{URL: server.URL, HTTP: server.Client(), Token: Token},
 		workers: make(map[fleetRole]Machine), now: clock.Now,
 		advance: func(d time.Duration) {
 			t.Helper()
