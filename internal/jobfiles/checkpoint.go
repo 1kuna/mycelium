@@ -157,12 +157,12 @@ func (view GenerationView) State(next Generation, migration bool) (GenerationSta
 
 // VerifyGeneration checks the marker and each referenced file before the
 // queue's acceptance transaction. Open returns only digest-verified bytes.
-func VerifyGeneration(ctx context.Context, expected Generation, open func(context.Context, Ref) (*os.File, error)) (float64, error) {
+func VerifyGeneration(ctx context.Context, expected Generation, open func(context.Context, string, Ref) (*os.File, error)) (float64, error) {
 	markerRef, ok := expected.Files[GenerationMarker]
 	if !ok || markerRef.SizeBytes > maxMarkerBytes {
 		return 0, ErrGenerationInvalid
 	}
-	f, err := open(ctx, markerRef)
+	f, err := open(ctx, GenerationMarker, markerRef)
 	if err != nil {
 		return 0, err
 	}
@@ -181,7 +181,7 @@ func VerifyGeneration(ctx context.Context, expected Generation, open func(contex
 		if name == GenerationMarker {
 			continue
 		}
-		f, err := open(ctx, ref)
+		f, err := open(ctx, name, ref)
 		if err != nil {
 			return 0, err
 		}
@@ -237,11 +237,9 @@ func syncGenerationDirectories(ctx context.Context, root *os.Root, files Manifes
 }
 
 type CheckpointTransfer struct {
-	Dir     string
-	Attempt Attempt
-	Status  func(context.Context, Attempt, Generation, bool) (GenerationState, error)
-	Offer   func(context.Context, Attempt, Generation, bool) error
-	Send    func(context.Context, *os.File, Ref) error
+	Dir    string
+	Status func(context.Context) (GenerationState, error)
+	Offer  func(context.Context) error
 }
 
 var ErrGenerationPending = errors.New("file generation is waiting for durable NAS delivery")
@@ -249,22 +247,16 @@ var ErrGenerationPending = errors.New("file generation is waiting for durable NA
 // Publish uploads one immutable generation and waits for queue acceptance
 // before acknowledging it to the application. The caller supplies an attempt
 // whose local save is ready to publish under the running/stop protocol.
-func (x CheckpointTransfer) Publish(ctx context.Context, generation Generation, migration bool) error {
-	probe := func() (GenerationState, error) {
-		return x.Status(ctx, x.Attempt, generation, migration)
-	}
-	state, err := probe()
+func (x CheckpointTransfer) Publish(ctx context.Context, generation Generation) error {
+	state, err := x.Status(ctx)
 	if err != nil {
 		return err
 	}
 	if state == GenerationUpload {
-		if err := x.send(ctx, generation); err != nil {
+		if err := x.Offer(ctx); err != nil {
 			return err
 		}
-		if err := x.Offer(ctx, x.Attempt, generation, migration); err != nil {
-			return err
-		}
-		state, err = probe()
+		state, err = x.Status(ctx)
 		if err != nil {
 			return err
 		}
@@ -282,11 +274,11 @@ func (x CheckpointTransfer) Publish(ctx context.Context, generation Generation, 
 	}
 }
 
-func (x CheckpointTransfer) send(ctx context.Context, generation Generation) error {
+func SendGeneration(ctx context.Context, dir string, generation Generation, send func(context.Context, *os.File, Ref) error) error {
 	if _, err := ValidateManifest(generation.Files); err != nil {
 		return err
 	}
-	root, err := os.OpenRoot(x.Dir)
+	root, err := os.OpenRoot(dir)
 	if err != nil {
 		return err
 	}
@@ -297,7 +289,7 @@ func (x CheckpointTransfer) send(ctx context.Context, generation Generation) err
 		if err != nil {
 			return err
 		}
-		if err := errors.Join(x.Send(ctx, f, ref), f.Close()); err != nil {
+		if err := errors.Join(send(ctx, f, ref), f.Close()); err != nil {
 			return err
 		}
 	}

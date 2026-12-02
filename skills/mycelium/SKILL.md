@@ -142,6 +142,10 @@ with StopSignal() as stop:
 - On a stop request, save and exit promptly. Mycelium uploads the final save
   after the command exits and resumes it on another machine. A sudden sleep
   or loss resumes from the last accepted save.
+- Workers with the shared checkpoint mount can publish generations directly
+  to the NAS when the queue file store lacks room. The queue verifies those
+  bytes before accepting the save. During a large legacy save's conversion,
+  the previous NAS generation remains the resume point until acceptance.
 - PyTorch: `checkpoint.save(state, format="torch", expected_bytes=N)` and
   `checkpoint.load(format="torch")`. This format can resume on another
   platform.

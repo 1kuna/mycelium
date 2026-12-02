@@ -927,6 +927,8 @@ func scanCheckpointProgressContext(ctx context.Context, dir string, jobRoot bool
 					if json.Unmarshal(data, &save) != nil {
 						save = nil
 					}
+				} else if info.Size() > 1<<20 {
+					return nil // A live metadata scan skips large JSON payloads.
 				} else if err := readCheckpointJSON(path, &save); err != nil {
 					// Other JSON payloads need not use the generation format.
 					var syntax *json.SyntaxError

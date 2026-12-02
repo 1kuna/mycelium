@@ -168,11 +168,13 @@ if checkpoint.due():
         save_training_state(folder)
 ```
 
-Saves land on local disk; the worker uploads each generation to the queue
-store (and mirrors it to the NAS when configured) and acknowledges it before
-the next save may publish. The queue keeps the current resume generation in
-its file store. An older generation whose local copy was collected can be
-restored from its verified mirror. `due()` uses the measured save time and the host's
+Saves land on local disk. The worker normally uploads each generation to the
+queue store and mirrors it to the NAS when configured. If the generation
+exceeds the file store's available capacity, a worker with the shared
+checkpoint mount can publish it there directly. The worker acknowledges a
+save only after the queue verifies its durable copy. A later attempt can
+restore from the verified NAS copy, including when the generation bypassed
+the queue store. `due()` uses the measured save time and the host's
 measured interruption rate (`MYCE_CHECKPOINT_INTERRUPTION_SECONDS`) to pick
 the interval. A planned stop uploads the final save after the command exits;
 a sudden loss resumes from the newest accepted save. `save(value)` and
@@ -194,8 +196,11 @@ of at most 1 MiB per generation. A writer other than the Python helper must:
 
 During a rolling upgrade, a running legacy command keeps its checkpoint
 writer. On its next resume on an upgraded worker, Mycelium verifies the
-legacy save and publishes it as a local-files generation before launching
-the command. The command keeps the checkpoint directory layout it expects.
+legacy save and launches the command with the checkpoint directory layout it
+expects. A conversion that fits in the queue store publishes before launch.
+If it exceeds the store's available capacity, the command starts from verified
+local staging and the conversion publishes to the NAS after startup. The
+previous NAS save remains the resume point until publication is accepted.
 
 ### Where a resume runs
 
