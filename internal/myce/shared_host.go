@@ -78,7 +78,7 @@ func sharedHostRefusal(j *Job, m *Machine) string {
 	case !j.Spec.Needs.cpuOnly():
 		return "shared host admits CPU-only work; this job requests an accelerator"
 	case j.Spec.hasVariants():
-		return "shared host admits plain commands only, not extension work"
+		return "shared host admits plain commands only, not entries with variants"
 	case !environmentReady(j, m):
 		if r := sharedHostEnvironmentRecipe(j, m); r.Key == "" {
 			return "shared host can only prepare a plain CPU command's locked pixi or uv environment"

@@ -32,7 +32,6 @@ const maxEnvironmentInput = 1 << 20
 // destination is substituted in binary build arguments; no implicit shell.
 type EnvironmentRecipe struct {
 	FilesRef       *FileRef `json:"files_ref,omitempty" yaml:"-"`
-	prepare        func(context.Context, string, io.Writer) error
 	readyOnly      bool
 	Launch         *HostLaunch       `json:"launch,omitempty" yaml:"-"`
 	Assets         FileManifest      `json:"assets,omitempty" yaml:"-"`
@@ -1428,9 +1427,6 @@ func (c *EnvironmentCache) ensure(ctx context.Context, r EnvironmentRecipe) (ens
 		}
 		bindEnvironment(buildEnv, partial)
 		e = run(buildCtx, argv, partial, cleanExtensionEnv(buildEnv), output, output)
-	}
-	if e == nil && r.prepare != nil {
-		e = r.prepare(buildCtx, partial, output)
 	}
 	stopMonitor()
 	e = errors.Join(e, budgetErr)

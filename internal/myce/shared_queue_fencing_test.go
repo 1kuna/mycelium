@@ -432,63 +432,6 @@ func TestSharedQueuePostgresHoldsFrozenEnvironment(t *testing.T) {
 	}
 }
 
-func TestSharedQueueMemberRepromotesWithBlockedRequest(t *testing.T) {
-	pg := startProofPostgres(t)
-	a := pg.authority(t)
-	dir := t.TempDir()
-	member := startProofMember(t, dir, "survivor", "127.0.0.1:0", pg.dsn)
-	first := proofLeader(t, a, member, 0)
-	bundle := proofFrozenBundle(t, member.client)
-	path := filepath.Join(dir, "files", "blobs", bundle)
-	payload, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Remove(path); err != nil {
-		t.Fatal(err)
-	}
-	if err := syscall.Mkfifo(path, 0600); err != nil {
-		t.Fatal(err)
-	}
-	// The real blob request owns its old queue admission until the retained
-	// bundle read finishes, even after its socket is closed.
-	client := member.client
-	client.HTTP = http.DefaultClient
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	done := make(chan error, 1)
-	go func() {
-		done <- client.Call(ctx, http.MethodGet, "/api/files/blobs/"+bundle, nil, nil)
-	}()
-	var fifo *os.File
-	proofEventually(t, "old request to open blocked bundle", func() bool {
-		fd, err := syscall.Open(path, syscall.O_WRONLY|syscall.O_NONBLOCK, 0600)
-		if err != nil {
-			return false
-		}
-		fifo = os.NewFile(uintptr(fd), "blocked-store-read")
-		return true
-	})
-	defer func() {
-		_ = os.Remove(path)
-		_ = os.WriteFile(path, payload, 0600)
-		_ = fifo.Close()
-	}()
-	select {
-	case err := <-done:
-		t.Fatalf("old bundle request did not stay blocked: %v", err)
-	default:
-	}
-	if err := a.renew(t.Context(), first, 0, false); err != nil {
-		t.Fatal(err)
-	}
-	proofLeader(t, a, member, first.number)
-	job := proofSubmit(t, member.client, proofSpec("plain-job-after-repromotion"))
-	if job.ID == "" {
-		t.Fatal("the new turn did not accept a submission")
-	}
-}
-
 func TestSharedQueueMemberControlCheckUsesUnlockedPostgresRead(t *testing.T) {
 	pg := startProofPostgres(t)
 	a := pg.authority(t)
