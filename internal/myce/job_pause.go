@@ -18,13 +18,19 @@ type JobPause struct {
 	Until          *time.Time `json:"until,omitempty"`
 	Parent         string     `json:"parent,omitempty"`
 }
+
+// PauseJobRequest holds queued work or, with yield, stops a running attempt
+// through a save. A positive ControlGeneration fences the write for
+// automation (see JobControl); IfRevision optionally pins the pause revision.
 type PauseJobRequest struct {
-	Reason         string     `json:"reason"`
-	Until          *time.Time `json:"until,omitempty"`
-	Project        string     `json:"project,omitempty"`
-	Yield          bool       `json:"yield,omitempty"`
-	ConfirmRestart bool       `json:"confirm_restart,omitempty"`
-	IfAttempt      *int       `json:"if_attempt,omitempty"`
+	Reason            string     `json:"reason"`
+	Until             *time.Time `json:"until,omitempty"`
+	Project           string     `json:"project,omitempty"`
+	Yield             bool       `json:"yield,omitempty"`
+	ConfirmRestart    bool       `json:"confirm_restart,omitempty"`
+	IfAttempt         *int       `json:"if_attempt,omitempty"`
+	IfRevision        *uint64    `json:"if_revision,omitempty"`
+	ControlGeneration uint64     `json:"control_generation,omitempty"`
 }
 
 // YieldPause retains owner intent without claiming execution has been released.
@@ -33,20 +39,132 @@ type YieldPause struct {
 	Execution
 	Pause JobPause `json:"pause"`
 }
+
+// ResumeJobRequest names the current pause revision; zero when absent.
 type ResumeJobRequest struct {
-	IfRevision uint64 `json:"if_revision"`
+	IfRevision        uint64 `json:"if_revision"`
+	ControlGeneration uint64 `json:"control_generation,omitempty"`
 }
 
-func (q *Queue) PauseJob(id string, request PauseJobRequest, contexts ...context.Context) (*Job, error) {
-	if strings.TrimSpace(request.Reason) == "" {
+// JobControl records the last fenced write. Unfenced and parent-owned
+// transitions can advance Job.PauseRevision without forgetting the generation.
+type JobControl struct {
+	Generation uint64 `json:"generation"`
+	Action     string `json:"action"`
+	Revision   uint64 `json:"revision"`
+}
+
+func (q *Queue) PauseJob(ctx context.Context, id string, request PauseJobRequest) (*Job, error) {
+	generation := request.ControlGeneration
+	switch {
+	case strings.TrimSpace(request.Reason) == "":
 		return nil, &HTTPError{Status: 400, Code: "job_pause_invalid", Message: "pause requires a reason"}
+	case generation > 0 && (strings.TrimSpace(request.Project) == "" || request.IfAttempt == nil || *request.IfAttempt < 0):
+		return nil, &HTTPError{Status: 400, Code: "job_pause_invalid", Message: "a fenced pause requires project and if_attempt"}
+	case generation > 0 && request.Yield:
+		return nil, &HTTPError{Status: 400, Code: "job_pause_invalid", Message: "yield is not fenced; send it without control_generation"}
 	}
-	return q.changeJobPause(id, &request, 0, requestContext(contexts))
+	return q.controlJob(ctx, id, generation, func(j *Job) error {
+		if request.Project != "" && request.Project != j.Spec.Project {
+			return &HTTPError{Status: 403, Code: "job_project_mismatch", Message: "job belongs to another project"}
+		}
+		if request.Yield && (request.Project == "" || request.IfAttempt == nil) {
+			return &HTTPError{Status: 400, Code: "job_pause_invalid", Message: "yield requires project and if_attempt"}
+		}
+		if request.IfAttempt != nil && *request.IfAttempt != j.Attempt {
+			return ErrStale
+		}
+		if done, err := fencedReplay(j, generation, "pause", func(c JobControl) bool {
+			return c.Revision == j.PauseRevision && directJobPause(j) && j.Pause.Reason == request.Reason &&
+				(request.IfRevision == nil || *request.IfRevision == c.Revision-1)
+		}); done {
+			return err
+		}
+		if request.IfRevision != nil && *request.IfRevision != j.PauseRevision {
+			return &HTTPError{Status: 409, Code: "job_pause_revision_conflict", Message: "pause requires the current pause revision"}
+		}
+		// A fenced pause may replace a direct hold's reason; an owner pause may not.
+		if j.State != "queued" && !(generation > 0 && directJobPause(j)) && !(request.Yield && (j.State == "running" || j.State == "stopping" && j.YieldPause != nil)) {
+			return &HTTPError{Status: 409, Code: "job_pause_conflict", Message: "only queued jobs can pause; assigned or running attempts cannot be paused"}
+		}
+		if request.Until != nil && !request.Until.After(q.clock.Now()) {
+			return &HTTPError{Status: 400, Code: "job_pause_invalid", Message: "until must be a future absolute time"}
+		}
+		pause := JobPause{Reason: request.Reason, Until: request.Until}
+		if !request.Yield || j.State == "queued" {
+			q.pauseJob(j, pause)
+		} else {
+			if !j.Spec.Resumable && !request.ConfirmRestart {
+				return &HTTPError{Status: 409, Code: "job_yield_confirmation_required", Message: "non-resumable work loses progress; confirm_restart is required"}
+			}
+			q.touchJob(j.ID)
+			if pause.Until != nil {
+				until := *pause.Until
+				pause.Until = &until
+			}
+			j.YieldPause = &YieldPause{Execution: Execution{ID: j.ID, Attempt: j.Attempt}, Pause: pause}
+			deadline := q.clock.Now().Add(StopGrace)
+			q.maintainHostObligation(HostObligation{Result: resultIdentity(j)}, &deadline)
+		}
+		if generation > 0 {
+			j.Control = &JobControl{Generation: generation, Action: "pause", Revision: j.PauseRevision}
+		}
+		return nil
+	})
 }
-func (q *Queue) ResumeJob(id string, revision uint64, contexts ...context.Context) (*Job, error) {
-	return q.changeJobPause(id, nil, revision, requestContext(contexts))
+
+func (q *Queue) ResumeJob(ctx context.Context, id string, request ResumeJobRequest) (*Job, error) {
+	generation, revision := request.ControlGeneration, request.IfRevision
+	return q.controlJob(ctx, id, generation, func(j *Job) error {
+		if done, err := fencedReplay(j, generation, "resume", func(c JobControl) bool {
+			return c.Revision == j.PauseRevision && revision == c.Revision-1
+		}); done {
+			return err
+		}
+		switch {
+		case j.PauseRevision != revision:
+			return &HTTPError{Status: 409, Code: "job_pause_revision_conflict", Message: "resume requires the current revision"}
+		case recoverableFailedCheckpoint(j):
+			if q.jobOwnReleasePending(j) {
+				return &HTTPError{Status: 409, Code: "job_pause_conflict", Message: "resume requires the failed attempt to release its custody"}
+			}
+			q.reopenFailedCheckpoint(j)
+		case directJobPause(j) && j.Pause.NativeIsolation:
+			return &HTTPError{Status: 409, Code: "job_pause_conflict", Message: "native isolation waits for host recovery; the queue resumes the job automatically"}
+		case directJobPause(j):
+			q.resumeJob(j)
+		case generation > 0 && j.State == "queued":
+			// Seal the generation without restarting a runnable job's start window.
+			q.touchJob(j.ID)
+			j.PauseRevision++
+		default:
+			return &HTTPError{Status: 409, Code: "job_pause_revision_conflict", Message: "resume requires a direct pause or a recoverable failed checkpoint; parent-owned children resume with their parent"}
+		}
+		if generation > 0 {
+			j.Control = &JobControl{Generation: generation, Action: "resume", Revision: j.PauseRevision}
+		}
+		return nil
+	})
 }
-func (q *Queue) changeJobPause(id string, request *PauseJobRequest, revision uint64, ctx context.Context) (*Job, error) {
+
+// fencedReplay settles a generation that was already used. Repeating the
+// recorded write succeeds without change, and a resume may reuse its pause's
+// generation; anything else at or below the last generation conflicts.
+func fencedReplay(j *Job, generation uint64, action string, same func(JobControl) bool) (bool, error) {
+	c := j.Control
+	switch {
+	case generation == 0 || c == nil || generation > c.Generation:
+		return false, nil
+	case generation == c.Generation && c.Action == action && same(*c):
+		return true, nil
+	case generation == c.Generation && c.Action == "pause" && action == "resume":
+		return false, nil
+	default:
+		return true, &HTTPError{Status: 409, Code: "job_control_generation_conflict", Message: "control generation has already been used or superseded; read the current job"}
+	}
+}
+
+func (q *Queue) controlJob(ctx context.Context, id string, generation uint64, change func(*Job) error) (*Job, error) {
 	var out *Job
 	err := q.updateRequest(ctx, func() error {
 		q.maintain()
@@ -54,66 +172,24 @@ func (q *Queue) changeJobPause(id string, request *PauseJobRequest, revision uin
 		if err != nil {
 			return err
 		}
-		if q.s.Jobs[j.ID] == nil {
-			return &HTTPError{Status: 409, Code: "job_pause_conflict", Message: "only queued batch jobs can pause"}
+		if generation > 0 && cancelled(j) {
+			return &HTTPError{Status: 409, Code: "job_control_cancelled", Message: "cancellation excludes further job controls"}
 		}
-		if request != nil {
-			if request.Project != "" && request.Project != j.Spec.Project {
-				return &HTTPError{Status: 403, Code: "job_project_mismatch", Message: "job belongs to another project"}
-			}
-			if request.Yield && (request.Project == "" || request.IfAttempt == nil) {
-				return &HTTPError{Status: 400, Code: "job_pause_invalid", Message: "yield requires project and if_attempt"}
-			}
-			if request.IfAttempt != nil && *request.IfAttempt != j.Attempt {
-				return ErrStale
-			}
-			if j.State != "queued" && !(request.Yield && (j.State == "running" || j.State == "stopping" && j.YieldPause != nil)) {
-				return &HTTPError{Status: 409, Code: "job_pause_conflict", Message: "only queued jobs can pause; assigned or running attempts cannot be paused"}
-			}
-			if request.Until != nil && !request.Until.After(q.clock.Now()) {
-				return &HTTPError{Status: 400, Code: "job_pause_invalid", Message: "until must be a future absolute time"}
-			}
-			pause := JobPause{Reason: request.Reason, Until: request.Until}
-			if j.State == "queued" {
-				q.pauseJob(j, pause)
-			} else {
-				if !j.Spec.Resumable && !request.ConfirmRestart {
-					return &HTTPError{Status: 409, Code: "job_yield_confirmation_required", Message: "non-resumable work loses progress; confirm_restart is required"}
-				}
-				q.touchJob(j.ID)
-				if pause.Until != nil {
-					until := *pause.Until
-					pause.Until = &until
-				}
-				j.YieldPause = &YieldPause{Execution: Execution{ID: j.ID, Attempt: j.Attempt}, Pause: pause}
-				deadline := q.clock.Now().Add(StopGrace)
-				q.maintainHostObligation(HostObligation{Result: resultIdentity(j)}, &deadline)
-			}
-		} else {
-			switch {
-			case j.PauseRevision != revision:
-				return &HTTPError{Status: 409, Code: "job_pause_revision_conflict", Message: "resume requires the current revision"}
-			case recoverableFailedCheckpoint(j):
-				if q.jobOwnReleasePending(j) {
-					return &HTTPError{Status: 409, Code: "job_pause_conflict", Message: "resume requires the failed attempt to release its custody"}
-				}
-				q.reopenFailedCheckpoint(j)
-			case !directJobPause(j):
-				return &HTTPError{Status: 409, Code: "job_pause_revision_conflict", Message: "resume requires a direct pause or a recoverable failed checkpoint; parent-owned children resume with their parent"}
-			case j.Pause.NativeIsolation:
-				return &HTTPError{Status: 409, Code: "job_pause_conflict", Message: "native isolation waits for host recovery; the queue resumes the job automatically"}
-			default:
-				q.resumeJob(j)
-			}
+		if err := change(j); err != nil {
+			return err
 		}
 		q.settleMaintenance()
 		copy := cloneJob(j)
 		out = &copy
 		return nil
 	})
-
 	return out, err
 }
+
+func directJobPause(j *Job) bool {
+	return j.State == "paused" && j.Pause != nil && j.Pause.Parent == ""
+}
+
 func (q *Queue) pauseJob(j *Job, pause JobPause) {
 	q.touchJob(j.ID)
 	// Detach caller timestamps before retaining them in mutable state.

@@ -205,19 +205,25 @@ remain terminal.
 
 ### Fenced job control
 
-For automation, require `fenced_job_control` in `queue_capabilities`:
+Automation adds a positive `control_generation` to the same pause and resume
+routes; require `fenced_job_control` in `queue_capabilities`:
 
-- `POST /api/jobs/JOB/control/pause` with `project`, `reason`, `if_attempt`,
-  `control_generation` and optional `if_revision` (needs
-  `fenced_job_control_if_revision`).
-- `POST /api/jobs/JOB/control/resume` with `control_generation` and
-  `if_revision` (the current `pause_revision`, zero when absent).
-- `POST /api/jobs/control/cancel-by-key` with `project` and `submission_key`.
+- `POST /api/jobs/JOB/pause` with `project`, `reason`, `if_attempt`,
+  `control_generation` and optional `if_revision`. A fenced pause may replace
+  a direct hold's reason; it can't yield.
+- `POST /api/jobs/JOB/resume` with `control_generation` and `if_revision`
+  (the current `pause_revision`, zero when absent). On runnable work it only
+  seals the generation.
 
-Use rising generations per job; a pause and its resume may share one. A stale
+Use rising generations per job; a pause and its resume may share one, and a
+verbatim retry of the last write succeeds without a second change. A stale
 generation returns 409 `job_control_generation_conflict`, a stale revision 409
-`job_pause_revision_conflict`. After a lost reply, read `GET /api/jobs/JOB`
-for `control`, `pause_revision` and state before sending a new intent.
+`job_pause_revision_conflict`, a cancelled job 409 `job_control_cancelled`.
+After a lost reply, read `GET /api/jobs/JOB` for `control`, `pause_revision`
+and state before sending a new intent. A previous-release queue takes these
+bodies only at `/api/jobs/JOB/control/pause` and `/control/resume`; this
+release still serves those paths, and `/api/jobs/control/cancel-by-key`, for
+its callers.
 
 ## Production start deadline
 

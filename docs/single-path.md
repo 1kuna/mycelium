@@ -228,7 +228,9 @@ converter's `--profile` source stays for one release so projects can
 `/control/pause` and `/control/resume` routes, plus cancel-by-key. All
 counters are 0. *Keep:* one pause/resume route that takes an optional
 revision. *Consumers:* a program on the fenced routes switches path.
-**Recommend yes.**
+**Recommend yes.** *Done:* `/pause` and `/resume` take the fence; the
+`/control` paths and cancel-by-key are served by the same code for one
+release, then removed.
 
 ## Checked and not duplicates
 

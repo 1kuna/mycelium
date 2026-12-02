@@ -357,38 +357,24 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 	}
 	mux.HandleFunc("POST /api/jobs", submitJob)
 	mux.HandleFunc("POST "+completionSubmitPath, submitJob)
-	mux.HandleFunc("POST /api/jobs/{id}/pause", func(w http.ResponseWriter, r *http.Request) {
+	pauseJob := func(w http.ResponseWriter, r *http.Request) {
 		var request PauseJobRequest
 		if !decode(w, r, &request) {
 			return
 		}
-		j, err := a.Queue.PauseJob(r.PathValue("id"), request, r.Context())
+		j, err := a.Queue.PauseJob(r.Context(), r.PathValue("id"), request)
 		respondOperation(w, j, err, "job_pause_invalid")
-	})
-	mux.HandleFunc("POST /api/jobs/{id}/resume", func(w http.ResponseWriter, r *http.Request) {
+	}
+	resumeJob := func(w http.ResponseWriter, r *http.Request) {
 		var request ResumeJobRequest
 		if !decode(w, r, &request) {
 			return
 		}
-		j, err := a.Queue.ResumeJob(r.PathValue("id"), request.IfRevision, r.Context())
+		j, err := a.Queue.ResumeJob(r.Context(), r.PathValue("id"), request)
 		respondOperation(w, j, err, "job_resume_invalid")
-	})
-	mux.HandleFunc("POST /api/jobs/{id}/control/pause", func(w http.ResponseWriter, r *http.Request) {
-		var request FencedPauseRequest
-		if !decode(w, r, &request) {
-			return
-		}
-		j, err := a.Queue.FencedPause(r.Context(), r.PathValue("id"), request)
-		respondOperation(w, j, err, "job_pause_invalid")
-	})
-	mux.HandleFunc("POST /api/jobs/{id}/control/resume", func(w http.ResponseWriter, r *http.Request) {
-		var request FencedResumeRequest
-		if !decode(w, r, &request) {
-			return
-		}
-		j, err := a.Queue.FencedResume(r.Context(), r.PathValue("id"), request)
-		respondOperation(w, j, err, "job_resume_invalid")
-	})
+	}
+	mux.HandleFunc("POST /api/jobs/{id}/pause", pauseJob)
+	mux.HandleFunc("POST /api/jobs/{id}/resume", resumeJob)
 	mux.HandleFunc("POST /api/jobs/resize", func(w http.ResponseWriter, r *http.Request) {
 		var request ResizeJobsRequest
 		if !decode(w, r, &request) {
@@ -418,6 +404,10 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 		respondOperation(w, ack, err, "job_cancel_invalid")
 	}
 	mux.HandleFunc("POST /api/jobs/cancel", cancelSubmission)
+	// The previous release's fenced routes (docs/single-path.md item 16).
+	// Remove them in the release after this one.
+	mux.HandleFunc("POST /api/jobs/{id}/control/pause", pauseJob)
+	mux.HandleFunc("POST /api/jobs/{id}/control/resume", resumeJob)
 	mux.HandleFunc("POST /api/jobs/control/cancel-by-key", cancelSubmission)
 	mux.HandleFunc("GET /api/jobs/{id}/logs", func(w http.ResponseWriter, r *http.Request) {
 		after, err := strconv.ParseInt(r.URL.Query().Get("after"), 10, 64)

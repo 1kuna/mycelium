@@ -15,9 +15,9 @@ Every command keeps the job's ID and key.
 
 Pausing is for real stops; to order work, use `after:`.
 
-For automated control, use the
-[fenced routes](https://github.com/1kuna/mycelium/blob/main/docs/jobs.md#fenced-job-control)
-(capability `fenced_job_control`) with exact job IDs, a rising
-`control_generation` and the job's current `pause_revision`. After a lost
-reply, read the job before sending a new intent.
+For automated control, add
+[fencing](https://github.com/1kuna/mycelium/blob/main/docs/jobs.md#fenced-job-control)
+to the same pause and resume routes (capability `fenced_job_control`): exact
+job IDs, a rising `control_generation` and the job's current `pause_revision`.
+After a lost reply, read the job before sending a new intent.
 
