@@ -201,7 +201,7 @@ func sendJobFileCheckpoint(ctx context.Context, w Worker, j Job, save FileCheckp
 			})
 		},
 	}
-	err := transfer.Publish(ctx, generation)
+	err := transfer.Publish(ctx, generation, migration)
 	if errors.Is(err, jobfiles.ErrGenerationPending) {
 		return errCheckpointMirrorPending
 	}
