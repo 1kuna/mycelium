@@ -141,7 +141,9 @@ with StopSignal() as stop:
 - `checkpoint.due()` decides when to save from the measured save time and
   how often this machine gets interrupted. Check it after each bounded unit.
 - On a stop request, save and exit promptly. Mycelium uploads the final save
-  after the command exits and resumes it on another machine. A sudden sleep
+  after the command exits and resumes it on another machine. A command still
+  running past its measured save time (15 minutes before its first measured
+  save) is killed and resumes from its last accepted save. A sudden sleep
   or loss resumes from the last accepted save.
 - Workers with the shared checkpoint mount can publish generations directly
   to the NAS when the queue file store lacks room. The queue verifies those

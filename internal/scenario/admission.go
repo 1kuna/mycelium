@@ -19,9 +19,12 @@ const (
 	unifiedIdleFree  = 96
 )
 
-func (f *scenarioFleet) joinUnifiedCUDA() {
+func (f *scenarioFleet) joinUnifiedCUDA() { f.joinUnifiedCUDAAs(unifiedCUDA) }
+
+// joinUnifiedCUDAAs joins another host of the same kind under role.
+func (f *scenarioFleet) joinUnifiedCUDAAs(role fleetRole) {
 	f.t.Helper()
-	id := string(unifiedCUDA)
+	id := string(role)
 	m := Machine{
 		ID: id, HostID: id, Session: "session-" + id, GPU: "cuda", CPUIsolation: "select-none",
 		Capabilities: []string{"native_isolation_landlock", localFilesProtocol, saveAndExitCapability,
@@ -33,8 +36,8 @@ func (f *scenarioFleet) joinUnifiedCUDA() {
 		Devices: []Device{{ID: "0", Platform: "cuda", Identity: "synthetic-unified", Selector: "0", MemoryMode: "unified",
 			ReserveGB: unifiedReserveGB, TotalMemoryGB: 56, BudgetGB: 40, FreeMemoryGB: 40, Unified: true, Measured: true}},
 	}
-	f.workers[unifiedCUDA] = m
-	f.memory(unifiedCUDA, unifiedIdleFree, 0)
+	f.workers[role] = m
+	f.memory(role, unifiedIdleFree, 0)
 }
 
 func gib(v float64) *float64 { return &v }
@@ -45,6 +48,7 @@ type running struct {
 	job       *Job
 	footprint *float64
 	expected  float64
+	device    float64 // The CUDA part of a split cgroup and device reading.
 }
 
 func run(j *Job, footprint float64) running { return running{job: j, footprint: &footprint} }
@@ -58,6 +62,20 @@ func (f *scenarioFleet) memory(role fleetRole, free, forecast float64, attempts 
 
 func (f *scenarioFleet) memoryAged(role fleetRole, free, forecast float64, age time.Duration, attempts ...running) Reply {
 	f.t.Helper()
+	return f.memoryReport(role, hostReport{free: free, forecast: forecast, age: age}, attempts...)
+}
+
+// hostReport is one unified-host check-in: the scalar free reading, and the
+// sampled pool, which a worker may send late or from an older sample.
+type hostReport struct {
+	free, forecast float64
+	poolFree       *float64 // The pool's own free reading when it disagrees.
+	age            time.Duration
+}
+
+func (f *scenarioFleet) memoryReport(role fleetRole, r hostReport, attempts ...running) Reply {
+	f.t.Helper()
+	free := r.free
 	m := f.workers[role]
 	m.HostAvailableMemoryGB = free
 	m.MemoryObservation = &MemoryObservation{TotalGB: unifiedTotalGB, UsedGB: unifiedTotalGB - free - unifiedReserveGB, ReserveGB: unifiedReserveGB}
@@ -67,9 +85,13 @@ func (f *scenarioFleet) memoryAged(role fleetRole, free, forecast float64, age t
 		// before it has sampled its reserve.
 		pool.FreeGB, pool.KeepGB = gib(free), 0
 	}
-	if forecast != 0 {
-		pool.ForecastFreeGB = gib(forecast)
+	if r.poolFree != nil {
+		pool.FreeGB = gib(*r.poolFree - unifiedReserveGB)
 	}
+	if r.forecast != 0 {
+		pool.ForecastFreeGB = gib(r.forecast)
+	}
+	age := r.age
 	c := Checkin{Machine: m, AttemptProtocol: keyedAttemptProtocol}
 	complete := true
 	for i, a := range attempts {
@@ -87,13 +109,16 @@ func (f *scenarioFleet) memoryAged(role fleetRole, free, forecast float64, age t
 			pool.HeldGB += hold
 			pool.CommitmentGB += commitment
 			report.Memory = &CurrentHostMemory{SampleID: f.now().UnixNano(), NonreclaimableGB: fp, FootprintGB: gib(fp)}
+			if a.device > 0 {
+				report.Memory.NonreclaimableGB, report.Memory.DeviceGB = fp-a.device, gib(a.device)
+			}
 		}
 		c.Attempts = append(c.Attempts, report)
 	}
 	if complete && pool.FreeGB != nil {
 		pool.SlackGB = gib(*pool.FreeGB - pool.HeldGB)
 	}
-	c.Machine.MemoryShadow = &MemoryReport{Pools: []MemoryPool{pool}, ReactionSeconds: 11, Age: age}
+	c.Machine.MemoryShadow = &MemorySample{Pools: []MemoryPool{pool}, ReactionSeconds: 11, Age: age}
 	var reply Reply
 	f.call("/api/workers/checkin", c, &reply)
 	return reply
@@ -126,7 +151,7 @@ func (f *scenarioFleet) launchOffer(role fleetRole, id string, reply Reply) *Job
 func (f *scenarioFleet) noOffers(reply Reply, why string) {
 	f.t.Helper()
 	if jobs := offered(reply); len(jobs) != 0 {
-		f.t.Fatalf("%s: offered %s", why, jobs[0].ID)
+		f.t.Fatalf("%s: offered %s with memory %s", why, jobs[0].ID, jobs[0].Memory)
 	}
 }
 
@@ -137,6 +162,21 @@ func (f *scenarioFleet) directive(reply Reply, j *Job) *AttemptDirective {
 		}
 	}
 	return nil
+}
+
+// memoryStop is the stop directive for j and its memory evidence. It fails
+// unless j got a cooperative memory-pool stop.
+func (f *scenarioFleet) memoryStop(reply Reply, j *Job) (AttemptDirective, MemoryStop) {
+	f.t.Helper()
+	d := f.directive(reply, j)
+	var stop MemoryStop
+	if d == nil || !d.Stop || d.MoveReason != "memory_pool_pressure" || d.PriorityStop == nil {
+		f.t.Fatalf("no memory-pool stop for %s: %+v", j.ID, reply.Attempts)
+	}
+	if err := json.Unmarshal(*d.PriorityStop, &stop); err != nil || stop.Cause != "memory_pressure" || stop.Victim != j.ID {
+		f.t.Fatalf("memory stop evidence for %s: %s (%v)", j.ID, *d.PriorityStop, err)
+	}
+	return *d, stop
 }
 
 func (f *scenarioFleet) noStop(reply Reply, why string) {
@@ -177,12 +217,22 @@ func productionJob(s Spec) Spec {
 // peak, so later comparable jobs are sized from a measurement.
 func (f *scenarioFleet) learn(role fleetRole, s Spec, peak float64, took time.Duration) {
 	f.t.Helper()
-	j := f.launchOffer(role, f.submit(s).ID, f.memory(role, unifiedIdleFree, 0))
+	f.learned(f.launchOffer(role, f.submit(s).ID, f.memory(role, unifiedIdleFree, 0)), role, peak, took)
+}
+
+// learnOn is learn for a role that checks in without sampled pools.
+func (f *scenarioFleet) learnOn(role fleetRole, s Spec, peak float64, took time.Duration) {
+	f.t.Helper()
+	f.learned(f.start(role, f.submit(s).ID), role, peak, took)
+}
+
+func (f *scenarioFleet) learned(j *Job, role fleetRole, peak float64, took time.Duration) {
+	f.t.Helper()
 	f.advance(took)
 	result := scenarioResult(j)
 	result.Success = true
 	result.OutputRefs = FileManifest{"result.txt": f.upload("result\n")}
-	result.MemoryPeak = &MemoryPeak{HostGB: peak, Learned: &LearnedPeak{RAM: PoolPeak{PeakGB: peak, Complete: true}}}
+	result.MemoryPeak = &MemoryPeak{HostGB: peak, Learned: &LearnedPeaks{RAM: LearnedPeak{PeakGB: peak, Complete: true}}}
 	f.call("/api/workers/complete", result, nil)
 	f.expect(j.ID, "succeeded", role)
 }
@@ -223,12 +273,14 @@ func (suite suite) admission(t *testing.T) {
 		first, second := memoryJob("first", 5, true), memoryJob("second", 5, true)
 		f.learn(unifiedCUDA, first, 5, time.Minute)
 		f.learn(unifiedCUDA, second, 5, time.Minute)
-		a, b := f.submit(first), f.submit(second)
+		a := f.submit(first)
+		f.advance(time.Second)
+		b := f.submit(second)
 		reply := f.memory(unifiedCUDA, unifiedIdleFree, 0)
-		holder := f.launchOffer(unifiedCUDA, a.ID, reply)
-		if len(offered(reply)) == 1 {
-			reply = f.memory(unifiedCUDA, 91, 0, run(holder, 5))
+		if jobs := offered(reply); len(jobs) != 2 || jobs[0].ID != a.ID || jobs[1].ID != b.ID {
+			t.Fatalf("measured work: want both offers, oldest first, in one check-in; got %d", len(jobs))
 		}
+		holder := f.launchOffer(unifiedCUDA, a.ID, reply)
 		joiner := f.launchOffer(unifiedCUDA, b.ID, reply)
 		f.succeed(holder, unifiedCUDA)
 		f.succeed(joiner, unifiedCUDA)
@@ -276,7 +328,7 @@ func (suite suite) admission(t *testing.T) {
 		f.advance(time.Second)
 		b := f.launchOffer(unifiedCUDA, f.submit(second).ID, f.memory(unifiedCUDA, 91, 0, run(a, 5)))
 		f.advance(time.Second)
-		reply := f.memory(unifiedCUDA, 40, 36-8.06*11, running{job: a, footprint: gib(14), expected: 5}, running{job: b, footprint: gib(50), expected: 5})
+		reply := f.memory(unifiedCUDA, 40, 36-8.06*11, running{job: a, footprint: gib(5), expected: 5}, running{job: b, footprint: gib(50), expected: 5})
 		d := f.directive(reply, b)
 		if d == nil || !d.Stop || d.Kill || d.GraceSeconds <= 40/8.06 {
 			t.Fatalf("the growing joiner did not get a graceful stop: %+v", reply.Attempts)
@@ -292,8 +344,45 @@ func (suite suite) admission(t *testing.T) {
 		a := f.launchOffer(unifiedCUDA, f.submit(memoryJob("lone-70g", 70, true)).ID, f.memory(unifiedCUDA, unifiedIdleFree, 0))
 		f.advance(time.Second)
 		reply := f.memory(unifiedCUDA, 35, -1, running{job: a, footprint: gib(65), expected: 70})
-		if d := f.directive(reply, a); d != nil && d.Kill && !d.SaveAndExit && d.GraceSeconds == 0 {
-			t.Fatalf("zero-grace kill of a lone attempt inside its expectation: %+v", d)
+		// Today's outcome: a saving stop with the 10 s grace, never a kill.
+		d, stop := f.memoryStop(reply, a)
+		if d.Kill || !d.SaveAndExit || d.GraceSeconds != 10 || stop.MemoryPool == nil || stop.MemoryPool.Trigger != "attempt_forecast" ||
+			stop.MemorySample == nil || stop.MemorySample.ExpectedGB != 70 || stop.MemorySample.PeakGB != 65 {
+			t.Fatalf("lone attempt inside its expectation: %+v %s", d, *d.PriorityStop)
+		}
+	})
+
+	t.Run("a stale pool forecast does not stop what a fresh one would", func(t *testing.T) {
+		f := unified(t)
+		a := f.launchOffer(unifiedCUDA, f.submit(memoryJob("lone-70g", 70, true)).ID, f.memory(unifiedCUDA, unifiedIdleFree, 0))
+		f.advance(5 * time.Second)
+		lone := running{job: a, footprint: gib(65), expected: 70}
+		// Check-ins are 1 s apart, so a 3 s old sample is stale.
+		f.noStop(f.memoryAged(unifiedCUDA, 35, -1, 3*time.Second, lone), "stale pool forecast")
+		f.expect(a.ID, "running", unifiedCUDA)
+		f.advance(time.Second)
+		f.memoryStop(f.memory(unifiedCUDA, 35, -1, lone), a)
+	})
+
+	t.Run("on the unified host the newest attempt stops first, before tier and overage", func(t *testing.T) {
+		f := unified(t)
+		older, newer := memoryJob("older", 5, true), memoryJob("newer", 5, true)
+		newer.Project = "urgent"
+		f.learn(unifiedCUDA, older, 5, time.Minute)
+		f.learn(unifiedCUDA, newer, 5, time.Minute)
+		a := f.launchOffer(unifiedCUDA, f.submit(older).ID, f.memory(unifiedCUDA, unifiedIdleFree, 0))
+		f.advance(time.Second)
+		c := f.launchOffer(unifiedCUDA, f.submit(newer).ID, f.memory(unifiedCUDA, 91, 0, run(a, 5)))
+		// Rank the newer attempt's project above the older one's while both run.
+		f.setPolicy(map[string]any{"version": 1, "tiers": []map[string]any{
+			{"name": "first", "selectors": []string{"urgent/*"}}, {"name": "second", "selectors": []string{"*/*"}}}})
+		f.advance(time.Second)
+		// The older, lower-tier attempt has the larger overage. Tier and
+		// overage would both pick it.
+		reply := f.memory(unifiedCUDA, 30, -20, running{job: a, footprint: gib(40), expected: 5}, running{job: c, footprint: gib(7), expected: 5})
+		f.memoryStop(reply, c)
+		if d := f.directive(reply, a); d != nil && d.Stop {
+			t.Fatalf("stopped the older attempt too: %+v", reply.Attempts)
 		}
 	})
 
@@ -306,18 +395,145 @@ func (suite suite) admission(t *testing.T) {
 		f.expect(head.ID, "queued", "")
 	})
 
-	t.Run("a short backfill that ends before the holder starts now", func(t *testing.T) {
+	// The 48 GiB backfill fits the 56 GiB reading but not beside the head's
+	// 70 GiB, so only its learned duration can admit it.
+	timedBackfill := func(t *testing.T, took time.Duration) (*scenarioFleet, *Job, *Job, Reply) {
 		f := unified(t)
-		holder, head, short := memoryJob("holder", 40, false), memoryJob("head-70g", 70, false), cpuMemoryJob("short-backfill", 5)
+		holder, head, backfill := memoryJob("holder", 40, false), memoryJob("head-70g", 70, false), cpuMemoryJob("timed-backfill", 48)
 		f.learn(unifiedCUDA, holder, 40, time.Minute)
 		f.learn(unifiedCUDA, head, 70, time.Minute)
-		f.learn(unifiedCUDA, short, 5, 2*time.Second)
+		f.learn(unifiedCUDA, backfill, 48, took)
 		h := f.launchOffer(unifiedCUDA, f.submit(holder).ID, f.memory(unifiedCUDA, unifiedIdleFree, 0))
 		f.advance(time.Second)
 		f.submit(head)
 		f.advance(time.Second)
-		backfill := f.submit(short)
-		f.launchOffer(unifiedCUDA, backfill.ID, f.memory(unifiedCUDA, 56, 0, run(h, 40)))
+		b := f.submit(backfill)
+		return f, h, b, f.memory(unifiedCUDA, 56, 0, run(h, 40))
+	}
+	t.Run("a short backfill that ends before the holder starts now", func(t *testing.T) {
+		_, _, b, reply := timedBackfill(t, 2*time.Second)
+		if jobs := offered(reply); len(jobs) != 1 || jobs[0].ID != b.ID {
+			t.Fatalf("2 s backfill inside a 58 s window: %d offers", len(jobs))
+		}
+	})
+	t.Run("a backfill that would outlast the holder waits", func(t *testing.T) {
+		f, _, _, reply := timedBackfill(t, 70*time.Second)
+		f.noOffers(reply, "70 s backfill in a 58 s window")
+	})
+
+	// backfillHost runs a 40 GiB holder for a minute behind a waiting 70 GiB
+	// head, after learning each extra spec's size and duration.
+	type learned struct {
+		spec Spec
+		gb   float64
+		took time.Duration
+	}
+	backfillHost := func(t *testing.T, extra ...learned) (*scenarioFleet, *Job) {
+		f := unified(t)
+		holder, head := memoryJob("holder", 40, false), memoryJob("head-70g", 70, false)
+		f.learn(unifiedCUDA, holder, 40, time.Minute)
+		f.learn(unifiedCUDA, head, 70, time.Minute)
+		for _, e := range extra {
+			f.learn(unifiedCUDA, e.spec, e.gb, e.took)
+		}
+		h := f.launchOffer(unifiedCUDA, f.submit(holder).ID, f.memory(unifiedCUDA, unifiedIdleFree, 0))
+		f.advance(time.Second)
+		f.submit(head)
+		f.advance(time.Second)
+		return f, h
+	}
+
+	t.Run("a backfill admitted after the head does not extend its window", func(t *testing.T) {
+		long, timed := cpuMemoryJob("long-backfill", 30), cpuMemoryJob("timed-backfill", 20)
+		f, h := backfillHost(t, learned{long, 30, 300 * time.Second}, learned{timed, 20, 100 * time.Second})
+		first := f.launchOffer(unifiedCUDA, f.submit(long).ID, f.memory(unifiedCUDA, 56, 0, run(h, 40)))
+		f.advance(time.Second)
+		// 20 GiB beside the head's 70 GiB and the 30 GiB backfill exceeds the
+		// allowance, and 100 s outlasts the holder. Crediting the 300 s
+		// backfill's release would stretch the head's window to admit it.
+		f.submit(timed)
+		f.noOffers(f.memory(unifiedCUDA, 26, 0, run(h, 40), run(first, 30)), "a 100 s backfill in the holder's 58 s window")
+	})
+
+	t.Run("an oversized timed backfill leaves later backfill the head's surplus", func(t *testing.T) {
+		timed, small := cpuMemoryJob("timed-48g", 48), cpuMemoryJob("small-long", 5)
+		f, h := backfillHost(t, learned{timed, 48, 2 * time.Second}, learned{small, 5, 300 * time.Second})
+		first := f.launchOffer(unifiedCUDA, f.submit(timed).ID, f.memory(unifiedCUDA, 56, 0, run(h, 40)))
+		f.advance(time.Second)
+		// The 48 GiB backfill exceeds the head's 45 GiB surplus, so it must
+		// release before the head anyway; 5 GiB fits beside the head.
+		second := f.submit(small)
+		f.launchOffer(unifiedCUDA, second.ID, f.memory(unifiedCUDA, 8, 0, run(h, 40), run(first, 48)))
+	})
+
+	t.Run("a backfill growing past the head's surplus earns no budget for the next", func(t *testing.T) {
+		grower, small := cpuMemoryJob("grower", 20), cpuMemoryJob("one-gib", 1)
+		for _, tc := range []struct {
+			footprint float64
+			offered   bool
+		}{{44, true}, {46, false}} {
+			t.Run(fmt.Sprintf("at %g GiB", tc.footprint), func(t *testing.T) {
+				f, h := backfillHost(t, learned{grower, 20, 300 * time.Second}, learned{small, 1, 300 * time.Second})
+				first := f.launchOffer(unifiedCUDA, f.submit(grower).ID, f.memory(unifiedCUDA, 56, 0, run(h, 40)))
+				f.advance(time.Second)
+				f.memory(unifiedCUDA, 56-tc.footprint, 0, run(h, 40), run(first, tc.footprint))
+				f.advance(time.Second)
+				next := f.submit(small)
+				reply := f.memory(unifiedCUDA, 56-tc.footprint, 0, run(h, 40), run(first, tc.footprint))
+				if !tc.offered {
+					f.noOffers(reply, "1 GiB beside a backfill grown past the 45 GiB surplus")
+					return
+				}
+				f.launchOffer(unifiedCUDA, next.ID, reply)
+			})
+		}
+	})
+
+	t.Run("a timed CUDA backfill shares the head's card only inside the window", func(t *testing.T) {
+		for _, tc := range []struct {
+			took    time.Duration
+			offered bool
+		}{{2 * time.Second, true}, {70 * time.Second, false}} {
+			t.Run(tc.took.String(), func(t *testing.T) {
+				backfill := memoryJob("cuda-backfill", 48, false)
+				f, h := backfillHost(t, learned{backfill, 48, tc.took})
+				b := f.submit(backfill)
+				reply := f.memory(unifiedCUDA, 56, 0, run(h, 40))
+				if !tc.offered {
+					f.noOffers(reply, "a 70 s CUDA backfill in a 58 s window")
+					return
+				}
+				f.launchOffer(unifiedCUDA, b.ID, reply)
+			})
+		}
+	})
+
+	t.Run("a head that fits an idle peer does not fence this host", func(t *testing.T) {
+		const peer fleetRole = "peer-unified"
+		long := cpuMemoryJob("long-backfill", 48)
+		f := unified(t)
+		holder, head := memoryJob("holder", 40, false), memoryJob("head-70g", 70, false)
+		f.learn(unifiedCUDA, holder, 40, time.Minute)
+		f.learn(unifiedCUDA, head, 70, time.Minute)
+		f.learn(unifiedCUDA, long, 48, 70*time.Second)
+		h := f.launchOffer(unifiedCUDA, f.submit(holder).ID, f.memory(unifiedCUDA, unifiedIdleFree, 0))
+		f.advance(time.Second)
+		f.joinUnifiedCUDAAs(peer)
+		waiting, b := f.submit(head), f.submit(long)
+		f.launchOffer(unifiedCUDA, b.ID, f.memory(unifiedCUDA, 56, 0, run(h, 40)))
+		f.launchOffer(peer, waiting.ID, f.memory(peer, unifiedIdleFree, 0))
+	})
+
+	t.Run("a head that can never fit does not fence the host", func(t *testing.T) {
+		f := unified(t)
+		head := f.submit(memoryJob("head-130g", 130, false))
+		f.advance(time.Second)
+		fits := f.submit(cpuMemoryJob("fits-now", 5))
+		f.launchOffer(unifiedCUDA, fits.ID, f.memory(unifiedCUDA, unifiedIdleFree, 0))
+		if j := f.expect(head.ID, "queued", ""); j.Hold == nil || j.Hold.Kind != "needs_you" ||
+			j.Reason != "needs you: RAM needs 130.000 GiB (typical 130.000 GiB); host allowance 115.000 GiB" {
+			t.Fatalf("a head above the host allowance: %q %+v", j.Reason, j.Hold)
+		}
 	})
 
 	t.Run("a same-tier backfill does not take the head's release", func(t *testing.T) {
@@ -348,7 +564,9 @@ func (suite suite) admission(t *testing.T) {
 		a := f.launchOffer(unifiedCUDA, f.submit(holder).ID, f.memory(unifiedCUDA, unifiedIdleFree, 0))
 		f.advance(time.Second)
 		b := f.submit(joiner)
-		f.launchOffer(unifiedCUDA, b.ID, f.memoryAged(unifiedCUDA, 91, 0, 3*time.Second, run(a, 5)))
+		// The 3 s old pool (1 s check-ins) says 2 GiB free; the host's own
+		// reading says 87 GiB. The unified route admits from the host reading.
+		f.launchOffer(unifiedCUDA, b.ID, f.memoryReport(unifiedCUDA, hostReport{free: 91, poolFree: gib(6), age: 3 * time.Second}, run(a, 5)))
 	})
 
 	t.Run("a retained high-water survives a queue restart", func(t *testing.T) {
@@ -367,22 +585,69 @@ func (suite suite) admission(t *testing.T) {
 		f.noOffers(f.memory(unifiedCUDA, 91, 0, run(a, 5)), "70 GiB joiner beside a 35 GiB high-water at a 5 GiB sample")
 	})
 
+	// The 40 GiB holder reports the #2625 split reading: 1 GiB in its cgroup
+	// and 20 GiB on the CUDA device. The cold CPU job is charged the 55 GiB
+	// reading less the holder's remaining growth.
 	for _, holder := range []struct {
-		expected, footprint float64
-	}{{70, 45}, {40, 21}} {
+		expected, footprint, device, charge float64
+	}{{70, 45, 0, 30}, {40, 21, 20, 36}} {
 		t.Run(fmt.Sprintf("one cold CPU job at a time beside a %g GiB protected holder", holder.expected), func(t *testing.T) {
 			f := unified(t)
 			protected := productionJob(memoryJob("protected-measured", holder.expected, false))
 			f.learn(unifiedCUDA, protected, holder.expected, time.Minute)
 			a := f.launchOffer(unifiedCUDA, f.submit(protected).ID, f.memory(unifiedCUDA, unifiedIdleFree, 0))
 			f.advance(time.Second)
+			resident := running{job: a, footprint: gib(holder.footprint), device: holder.device}
 			first := f.submit(cpuMemoryJob("first-cold", 0))
-			b := f.launchOffer(unifiedCUDA, first.ID, f.memory(unifiedCUDA, 55, 0, run(a, holder.footprint)))
+			b := f.launchOffer(unifiedCUDA, first.ID, f.memory(unifiedCUDA, 55, 0, resident))
+			var memory struct {
+				RAM struct {
+					ChargeGB float64 `json:"charge_gb"`
+				} `json:"ram"`
+			}
+			if err := json.Unmarshal(b.Memory, &memory); err != nil || memory.RAM.ChargeGB != holder.charge {
+				t.Fatalf("cold CPU beside the holder: charge %s, want %g GiB", b.Memory, holder.charge)
+			}
 			f.advance(time.Second)
-			f.submit(cpuMemoryJob("second-cold", 0))
-			f.noOffers(f.memory(unifiedCUDA, 55, 0, run(a, holder.footprint), unsampled(b)), "second cold CPU before the first has a footprint")
+			second := f.submit(cpuMemoryJob("second-cold", 0))
+			f.noOffers(f.memory(unifiedCUDA, 55, 0, resident, unsampled(b)), "second cold CPU on the same reading, before the first has a footprint")
+			f.advance(time.Second)
+			// The fence is the first one's charge, not its missing footprint: a
+			// reading with room for the second admits it before that footprint.
+			f.launchOffer(unifiedCUDA, second.ID, f.memory(unifiedCUDA, 55+holder.charge-5, 0, resident, unsampled(b)))
 		})
 	}
+
+	t.Run("a cold job waits for a measured holder to release the unified host", func(t *testing.T) {
+		f := unified(t)
+		measured := memoryJob("measured", 5, true)
+		f.learn(unifiedCUDA, measured, 5, time.Minute)
+		a := f.launchOffer(unifiedCUDA, f.submit(measured).ID, f.memory(unifiedCUDA, unifiedIdleFree, 0))
+		f.advance(time.Second)
+		cold := f.submit(memoryJob("cold", 5, true))
+		f.noOffers(f.memory(unifiedCUDA, 91, 0, run(a, 5)), "cold job beside a measured 5 GiB holder")
+		want := "waiting for memory: memory pool custody: this job's sizing requires its memory pool alone; waiting for job " + a.ID + " attempt 1 to release it"
+		if j := f.expect(cold.ID, "queued", ""); j.Reason != want || j.Hold == nil || j.Hold.Kind != "memory_wait" {
+			t.Fatalf("cold waiter explanation: %q %+v", j.Reason, j.Hold)
+		}
+		f.succeed(a, unifiedCUDA)
+		f.advance(time.Second)
+		f.launchOffer(unifiedCUDA, cold.ID, f.memory(unifiedCUDA, unifiedIdleFree, 0))
+	})
+
+	t.Run("a measured job names the cold holder that has the unified host alone", func(t *testing.T) {
+		f := unified(t)
+		measured := memoryJob("measured", 5, true)
+		f.learn(unifiedCUDA, measured, 5, time.Minute)
+		a := f.launchOffer(unifiedCUDA, f.submit(memoryJob("cold", 5, true)).ID, f.memory(unifiedCUDA, unifiedIdleFree, 0))
+		f.advance(time.Second)
+		waiting := f.submit(measured)
+		f.noOffers(f.memory(unifiedCUDA, 80, 0, run(a, 12)), "measured job beside a cold holder")
+		want := "waiting for memory: memory pool custody: waiting for job " + a.ID + " attempt 1 (holds the pool alone)"
+		if j := f.expect(waiting.ID, "queued", ""); j.Reason != want {
+			t.Fatalf("measured waiter explanation: %q %+v", j.Reason, j.Hold)
+		}
+	})
 
 	t.Run("an invalid or retired size declaration is refused at submit", func(t *testing.T) {
 		f := unified(t)
@@ -427,11 +692,33 @@ func (suite suite) admission(t *testing.T) {
 		retry := f.launchOffer(unifiedCUDA, a.ID, f.memory(unifiedCUDA, unifiedIdleFree, 0))
 		var memory struct {
 			RAM struct {
-				ChargeGB float64 `json:"charge_gb"`
+				ChargeGB    float64 `json:"charge_gb"`
+				PriorPeakGB float64 `json:"prior_peak_gb"`
 			} `json:"ram"`
 		}
-		if err := json.Unmarshal(retry.Memory, &memory); err != nil || retry.Attempt != a.Attempt+1 || memory.RAM.ChargeGB < 26 {
+		if err := json.Unmarshal(retry.Memory, &memory); err != nil || retry.Attempt != a.Attempt+1 || memory.RAM.PriorPeakGB != 26 || memory.RAM.ChargeGB < 26 {
 			t.Fatalf("the retry forgot the lost attempt's 26 GiB peak: attempt %d, %s", retry.Attempt, retry.Memory)
 		}
+	})
+
+	// A cold retry is charged the live room, so only the fit boundary shows
+	// whether the lost attempt's peak still sizes it.
+	t.Run("a lost attempt's peak is the retry's fit boundary", func(t *testing.T) {
+		f := unified(t)
+		a := f.launchOffer(unifiedCUDA, f.submit(memoryJob("lost", 5, true)).ID, f.memory(unifiedCUDA, unifiedIdleFree, 0))
+		f.advance(time.Second)
+		f.memory(unifiedCUDA, 70, 0, run(a, 26))
+		f.advance(10 * time.Minute)
+		f.restart()
+		m := f.workers[unifiedCUDA]
+		previous := m.Session
+		m.Session = "session-after-loss"
+		f.workers[unifiedCUDA] = m
+		f.call("/api/workers/checkin", Checkin{Machine: m, Fresh: true, PreviousSession: previous, AttemptProtocol: keyedAttemptProtocol}, nil)
+		f.expect(a.ID, "queued", "")
+		// Today a cold retry is charged the raw free reading, floored at the peak.
+		f.noOffers(f.memory(unifiedCUDA, 25, 0), "26 GiB retry with 25 GiB free")
+		f.advance(time.Second)
+		f.launchOffer(unifiedCUDA, a.ID, f.memory(unifiedCUDA, 27, 0))
 	})
 }

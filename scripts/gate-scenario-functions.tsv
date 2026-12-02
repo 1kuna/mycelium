@@ -15,8 +15,10 @@ advanced.go	AdvancedStatus
 advanced.go	FoldAdvanced
 advanced.go	backendAllows
 advanced.go	cpuFallback
+advanced.go	cpuFallbackCandidate
 advanced.go	exclusive
 advanced.go	foldAdvanced
+advanced.go	gpuTargetFits
 advanced.go	platformFits
 advanced.go	restoreCPUFallback
 advanced.go	validateCPUFallback
@@ -76,7 +78,9 @@ batch_room.go	targetDevice
 batch_room.go	workerBatchIdle
 batch_room.go	workerBatchIdleExcept
 batch_room.go	workerIdle
+cache_references.go	pendingDiskDemand
 cache_references.go	registerCacheReferences
+cache_references.go	workerDiskDemand
 cancellation.go	CancelJob
 cancellation.go	attemptReleasePending
 cancellation.go	cancelJob
@@ -163,6 +167,7 @@ command_started.go	projectCommandStarted
 compatibility_hold.go	frozenCommandLockCoverage
 compatibility_hold.go	reason
 completion.go	supersedeCompletion
+completion_placement.go	comparableBacklog
 completion_placement.go	completionOn
 completion_placement.go	estimateCompletion
 completion_placement.go	fasterMeasuredLane
@@ -209,6 +214,7 @@ current_protocol.go	validateCurrentCheckin
 deadline_guidance.go	deadlineGuidance
 declared_isolation.go	ValidateNativeIsolation
 declared_isolation.go	jobNativeIsolationStatus
+declared_isolation.go	nativeCIRequired
 declared_isolation.go	nativeUnsandboxed
 declared_isolation.go	nativeUnsandboxedReasons
 dev_clock.go	registerDevClock
@@ -248,6 +254,7 @@ disk_headroom.go	diskHintsFit
 disk_headroom.go	diskInputCacheBytes
 disk_headroom.go	diskInputOutput
 disk_headroom.go	diskVolumeDemand
+disk_headroom.go	diskVolumeNeed
 disk_headroom.go	diskVolumeReason
 disk_headroom.go	diskWork
 disk_headroom.go	environmentSizesKnown
@@ -501,6 +508,8 @@ file_store_reserve.go	fileStoreSubmissionRequest
 file_store_reserve.go	fileStoreWriteClass
 file_store_reserve.go	fileUploadAdmission
 file_store_reserve.go	nonProductionFileStoreFree
+file_store_worker_pressure.go	diskDemandBase
+file_store_worker_pressure.go	diskDemandQueue
 files.go	ConfigureFileStore
 files.go	blob
 files.go	controlStorageFiles
@@ -605,6 +614,7 @@ host_health_delivery.go	beginHostHealthPreparation
 host_health_delivery.go	finishHostHealthPreparation
 host_health_delivery.go	freezeHostHealthDelivery
 host_health_delivery.go	hostHealthEvidenceValid
+host_hygiene.go	absHealth
 host_hygiene.go	hostHealthEvidenceValid
 host_hygiene.go	hostHygieneReason
 host_hygiene.go	hostHygieneReasonAt
@@ -866,6 +876,7 @@ memory_expected.go	completedRAMFloor
 memory_expected.go	currentMemoryEvidence
 memory_expected.go	expected
 memory_expected.go	learnsExpectedRAM
+memory_expected.go	memoryCapacityReason
 memory_expected.go	memoryPoolReading
 memory_expected.go	memoryReach
 memory_expected.go	needsXPUCardInputEvidence
@@ -914,6 +925,7 @@ memory_pools.go	poolCustodyAllows
 memory_pools.go	poolCustodyAloneWhy
 memory_pools.go	poolCustodyCandidateAlone
 memory_pools.go	poolCustodyConflicts
+memory_pools.go	poolCustodyHolderNote
 memory_pools.go	poolCustodyWaitingReason
 memory_pools.go	poolHolderEnd
 memory_pools.go	poolRAMStart
@@ -983,6 +995,7 @@ native_environment.go	resolveSidecarEnvironments
 native_group.go	nativeSidecarCount
 native_isolation_refusal.go	confirmedNativeIsolationRefusal
 native_isolation_retry.go	nativeIsolationHostHold
+native_network.go	nativeBoundaryReported
 native_network.go	nativeNetworkFits
 native_network.go	nativeNetworkRequired
 notify_receivers.go	loadNotifyReceivers
@@ -1456,6 +1469,7 @@ request_budget.go	waitDuration
 request_budget.go	withRequestBudget
 request_health.go	add
 request_health.go	applyRequestHealth
+request_health.go	band
 request_health.go	high
 request_health.go	recordClient
 request_health.go	recordRequest
@@ -1671,6 +1685,7 @@ value_placement.go	placementLiveness
 value_placement.go	placementScan
 value_placement.go	placementValues
 value_placement.go	plannerHostValue
+value_placement.go	planningMachines
 value_placement.go	recordValuePlacement
 value_placement.go	valueReason
 variant_status.go	jobHasVariants

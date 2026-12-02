@@ -75,6 +75,7 @@ type attempt struct {
 	Session  string
 	StopAt   time.Time
 	Save     bool
+	Evidence json.RawMessage // A memory stop's evidence, in the queue's wire form.
 	Launched bool
 	Released bool // The worker released its resources; the result is still to come.
 }
@@ -252,10 +253,11 @@ func (h *harness) status(id string) (any, error) {
 		reason := placement.Place(h.snapshot(), h.clock).Waiting[id]
 		out.Reason = reason.String()
 		out.Hold = &struct {
-			Kind  string `json:"kind"`
-			Owner string `json:"owner"`
-			Next  string `json:"next"`
-		}{Kind: reason.Code, Owner: reason.Owner(), Next: reason.Next()}
+			Kind   string `json:"kind"`
+			Owner  string `json:"owner"`
+			Next   string `json:"next"`
+			Detail string `json:"detail"`
+		}{Kind: reason.Code, Owner: reason.Owner(), Next: reason.Next(), Detail: reason.Detail}
 	}
 	return out, nil
 }
@@ -513,6 +515,21 @@ func (h *harness) complete(r *http.Request) (any, error) {
 }
 
 // workKey names the same work: project, name, command and declared needs.
+// memoryEvidence is a memory stop as the queue's directive names it.
+func memoryEvidence(s placement.Stop, m *machine) json.RawMessage {
+	e := map[string]any{"cause": "memory_pressure", "victim": s.Job,
+		"memory_sample": map[string]float64{"expected_gb": s.Expected, "peak_gb": s.Peak}}
+	if card, ok := strings.CutPrefix(s.Pool, "card/"); ok {
+		e["demand"] = "device/" + card
+		e["device_pool"] = map[string]any{"free_gb": s.Free + s.Keep, "overage_gb": s.Overshoot, "trigger": s.Trigger}
+	} else {
+		e["demand"] = "host/" + m.Report.HostID
+		e["memory_pool"] = map[string]any{"available_gb": s.Free + s.Keep, "reserve_gb": s.Keep, "grace_seconds": s.Grace.Seconds(), "trigger": s.Trigger}
+	}
+	data, _ := json.Marshal(e)
+	return data
+}
+
 func workKey(s scenario.Spec) string {
 	needs, _ := json.Marshal(s.Needs)
 	return strings.Join(append([]string{s.Project, s.Name, string(needs)}, s.Run.Command...), "\x00")
@@ -626,9 +643,12 @@ func (h *harness) checkin(r *http.Request) (any, error) {
 		}
 		a := j.Attempts[n-1]
 		stop, _ := json.Marshal(map[string]string{"cause": a.StopCause, "demand": a.StopFor, "victim": j.ID})
-		raw := json.RawMessage(stop)
+		raw, why := json.RawMessage(stop), ""
+		if a.Evidence != nil {
+			raw, why = a.Evidence, "memory_pool_pressure"
+		}
 		reply.Attempts = append(reply.Attempts, scenario.AttemptDirective{Execution: scenario.Execution{ID: j.ID, Attempt: a.Number},
-			Stop: true, Kill: !now.Before(a.StopAt), GraceSeconds: max(0, a.StopAt.Sub(now).Seconds()), SaveAndExit: a.Save, PriorityStop: &raw})
+			Stop: true, Kill: !now.Before(a.StopAt), GraceSeconds: max(0, a.StopAt.Sub(now).Seconds()), SaveAndExit: a.Save, PriorityStop: &raw, MoveReason: why})
 	}
 	return reply, nil
 }
@@ -641,6 +661,9 @@ func (h *harness) stops(plan placement.Plan) {
 			continue
 		}
 		a.Stopping, a.StopCause, a.StopFor, a.StopAt, a.Save = true, s.Cause, s.For, h.clock.Now().Add(s.Grace), s.Save
+		if s.Cause == "memory" {
+			a.Evidence = memoryEvidence(s, h.Machines[s.Machine])
+		}
 		switch s.Cause {
 		case "rank":
 			j.Guard = s.Guard // Rank moves never count as production preemptions.
@@ -732,7 +755,7 @@ func (h *harness) machine(m *machine) placement.Machine {
 	stale := m.Age > time.Second
 	pool := func(dst *placement.Pool, p scenario.MemoryPool, keep float64) {
 		dst.Capacity, dst.Stale, dst.Keep, dst.Pressure = p.CapacityGB, stale, max(keep, p.KeepGB), p.PressureWarning
-		dst.OwnersGrowth = max(0, p.OwnersForecastGB-p.OwnersGB)
+		dst.OwnersGrowth = max(0, p.OwnersForecast-p.OwnersGB)
 		if p.FreeGB != nil && !stale {
 			dst.Free, dst.Forecast = *p.FreeGB, p.ForecastFreeGB
 		} else {
@@ -741,9 +764,14 @@ func (h *harness) machine(m *machine) placement.Machine {
 		// The queue's own keep, when larger than the worker's, comes out of
 		// the room the sample reports.
 		dst.Free -= max(0, keep-p.KeepGB)
+		// The pool sample names each attempt's use there; one without a
+		// footprint isn't sampled yet.
 		for _, a := range p.Attempts {
+			key := placement.AttemptKey{Job: a.ID, Attempt: a.Attempt}
 			if a.FootprintGB != nil {
-				dst.Usage[placement.AttemptKey{Job: a.ID, Attempt: a.Attempt}] = placement.Usage{Footprint: *a.FootprintGB, HighWater: max(a.HighWaterGB, *a.FootprintGB), Sampled: true}
+				dst.Usage[key] = placement.Usage{Footprint: *a.FootprintGB, HighWater: max(a.HighWaterGB, *a.FootprintGB), Expected: a.ExpectedGB, Sampled: true}
+			} else {
+				delete(dst.Usage, key)
 			}
 		}
 	}

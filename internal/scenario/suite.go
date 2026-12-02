@@ -50,27 +50,28 @@ type method struct {
 // Run checks the same consumer and worker HTTP journeys against any backend.
 func Run(t *testing.T, open Open) {
 	s := suite{open: open}
-	for _, m := range []method{
+	for _, method := range []method{
 		{"Submit", s.submit}, {"RunAnywhere", s.runAnywhere}, {"Wait", s.wait},
 		{"Results", s.results}, {"Cancel", s.cancel}, {"Leave", s.leave},
 		{"Production", s.production}, {"SaveAndMove", s.saveAndMove},
 		{"Pipeline", s.pipeline}, {"Restart", s.restart},
 		{"Placement", s.placement}, {"Waits", s.waits}, {"Memory", s.memory},
-		{"Files", s.files}, {"Efficiency", s.efficiency}, {"Admission", s.admission}, {"Custody", s.custody},
-		{"RankOrder", s.rankOrder}, {"RankPaths", s.rankPaths},
+		{"Files", s.files}, {"Efficiency", s.efficiency}, {"RankOrder", s.rankOrder}, {"RankPaths", s.rankPaths},
+		{"Admission", s.admission}, {"Custody", s.custody},
 	} {
-		t.Run(m.name, m.run)
+		t.Run(method.name, method.run)
 	}
 }
 
 // RunPlacement checks the placement, memory and custody promises the planner
-// rewrite keeps (plan item 4), plus whole-host exclusivity, which only the
-// rewrite implements until its swap.
+// rewrite keeps (plan item 4). Exclusive and RankBypass run only here until
+// the swap: main refuses whole-host exclusivity, and fails the two #2677
+// rank cases.
 func RunPlacement(t *testing.T, open Open) {
 	s := suite{open: open}
 	for _, m := range []method{{"Admission", s.admission}, {"Custody", s.custody}, {"Exclusive", s.exclusive},
 		{"RunAnywhere", s.runAnywhere}, {"Memory", s.memory}, {"Production", s.production}, {"Placement", s.placement}, {"Waits", s.waits},
-		{"RankOrder", s.rankOrder}, {"RankPaths", s.rankPaths}} {
+		{"RankOrder", s.rankOrder}, {"RankPaths", s.rankPaths}, {"RankBypass", s.rankBypass}} {
 		t.Run(m.name, m.run)
 	}
 }
@@ -133,11 +134,10 @@ func (suite suite) newScenarioFleet(t *testing.T, roles ...fleetRole) *scenarioF
 		}
 	}
 	t.Cleanup(closeQueue)
-	// Bound real I/O if a broken route would otherwise keep retrying.
-	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
-	t.Cleanup(cancel)
+	// Requests end with the test. A hung route fails under go test's own
+	// timeout rather than a wall-clock deadline a loaded host can trip.
 	f := &scenarioFleet{
-		root: root, t: t, ctx: ctx, client: Client{URL: server.URL, HTTP: server.Client(), Token: Token},
+		root: root, t: t, ctx: t.Context(), client: Client{URL: server.URL, HTTP: server.Client(), Token: Token},
 		workers: make(map[fleetRole]Machine), now: clock.Now,
 		advance: func(d time.Duration) {
 			t.Helper()

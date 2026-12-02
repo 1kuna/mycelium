@@ -341,10 +341,13 @@ func (p *process) deliverLocked(now time.Time, s workerStop) {
 				grace = measuredMoveGrace(&p.job)
 			}
 		}
-		// The first save has no measured cost yet. Let the checkpoint
-		// helper exit cooperatively; upload after exit is outside this grace.
-		if grace <= 0 || p.custodian != nil {
+		// The detached custodian bounds its own payload. A first save has no
+		// measured cost yet, so it gets a default sized for a large checkpoint
+		// (#2653); upload after exit is outside this grace.
+		if p.custodian != nil {
 			grace = checkpointExitGrace
+		} else if grace <= 0 {
+			grace = unmeasuredSaveExitGrace
 		} else {
 			// SaveSeconds measures local I/O. TERM still has to reach a safe
 			// boundary, and the preceding save's ack can arrive on a separate

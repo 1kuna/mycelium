@@ -20,15 +20,18 @@ type pool struct {
 
 func (pl pool) use(h *holder) (footprint, expected float64, sampled, on bool) {
 	key := AttemptKey{h.job.ID, h.attempt}
-	if pl.card == nil {
-		u, ok := pl.Usage[key]
-		return h.footprint, h.expected, ok && u.Sampled, true
-	}
-	if _, ok := h.cards[pl.card.ID]; !ok {
-		return 0, 0, false, false
-	}
 	u, ok := pl.Usage[key]
-	return u.Footprint, h.job.live().Card, ok && u.Sampled, true
+	footprint, expected = h.footprint, h.expected
+	if pl.card != nil {
+		if _, held := h.cards[pl.card.ID]; !held {
+			return 0, 0, false, false
+		}
+		footprint, expected = u.Footprint, h.job.live().Card
+	}
+	if u.Expected > 0 {
+		expected = u.Expected
+	}
+	return footprint, expected, ok && u.Sampled, true
 }
 
 // trigger is what makes the pool short, if anything: the OS's pressure
@@ -80,7 +83,9 @@ func (p *pass) memoryStops(plan *Plan) {
 			if !ok {
 				continue
 			}
-			s := Stop{Cause: "memory", Pool: pl.name, Trigger: trigger, Free: pl.Free, Overshoot: max(0, v.footprint-v.expected)}
+			u := pl.Usage[AttemptKey{v.h.job.ID, v.h.attempt}]
+			s := Stop{Cause: "memory", Pool: pl.name, Trigger: trigger, Free: pl.Free, Keep: pl.Keep, Expected: v.expected,
+				Peak: max(u.HighWater, v.footprint), Overshoot: max(0, v.footprint-v.expected)}
 			if pl.Forecast != nil {
 				s.Forecast, s.ForecastUsed = *pl.Forecast, true
 			}
@@ -133,14 +138,15 @@ func (p *pass) victim(r *room, pl pool, trigger string) (victim, bool) {
 	var candidates []victim
 	for _, h := range r.holders {
 		fp, e, sampled, on := pl.use(h)
-		if !on || h.pass || h.stopping || h.job.Class == "production" && (!h.job.Resumable || production < 2) {
+		// Only a sampled footprint can show which attempt to stop.
+		if !on || !sampled || h.pass || h.stopping || h.job.Class == "production" && (!h.job.Resumable || production < 2) {
 			continue
 		}
 		if forecast {
 			switch {
 			case xpu:
 				ownerOnly := pl.card == nil && *pl.Forecast+pl.OwnersGrowth >= 0
-				if ownerOnly || !sampled || e <= minimumRAM || fp-e <= pl.Keep {
+				if ownerOnly || e <= minimumRAM || fp-e <= pl.Keep {
 					continue
 				}
 			case unifiedCUDA:

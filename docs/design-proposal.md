@@ -165,7 +165,8 @@ critical maintenance.
 - A saving job is asked to save and exit. Its grace is its own measured save
   time. The worker allows a control window to reach the payload's safe boundary
   and observe the previous save's acknowledgement. A local-file attempt with no
-  timing sample can exit cooperatively. The worker publishes the final save
+  timing sample gets a default sized for a large first save, then is killed and
+  resumes from its last accepted save; XPU attempts stay cooperative. The worker publishes the final save
   after the process exits, and the next machine resumes from the newest accepted
   save.
 - Non-saving CPU work stops at once and restarts elsewhere.

@@ -35,6 +35,7 @@ type Spec struct {
 	AuthoringOrigin string                   `json:"authoring_origin,omitempty"`
 	ProfileMemory   string                   `json:"profile_memory,omitempty"`
 	RequireTarget   bool                     `json:"require_target,omitempty"`
+	ExclusiveDevice bool                     `json:"exclusive_device,omitempty"`
 	AllowedMachines []string                 `json:"allowed_machines,omitempty"`
 	GiveUpAt        *time.Time               `json:"give_up_at,omitempty"`
 	Targets         []ExecutionTarget        `json:"targets,omitempty"`
@@ -93,8 +94,11 @@ type ExecutionTarget struct {
 
 type Advanced struct {
 	Pin              *Pin       `json:"pin,omitempty"`
-	Disk             *DiskNeeds `json:"disk,omitempty"`
 	Exclusive        string     `json:"exclusive,omitempty"`
+	AllowCPUFallback bool       `json:"allow_cpu_fallback,omitempty"`
+	Isolation        string     `json:"isolation,omitempty"`
+	ExclusiveDevice  bool       `json:"exclusive_device,omitempty"`
+	Disk             *DiskNeeds `json:"disk,omitempty"`
 	OutputDelivery   string     `json:"output_delivery,omitempty"`
 	Resumable        bool       `json:"resumable,omitempty"`
 	CheckpointPolicy string     `json:"checkpoint,omitempty"`
@@ -151,14 +155,18 @@ type Job struct {
 		Execution Execution    `json:"execution"`
 		Files     FileManifest `json:"files"`
 	} `json:"dependency"`
+	FanOut *struct {
+		Children []string `json:"children"`
+	} `json:"fan_out"`
 	Batch *struct {
 		Parent string        `json:"parent"`
 		Pieces []FanOutPiece `json:"pieces"`
 	} `json:"batch"`
 	Hold *struct {
-		Kind  string `json:"kind"`
-		Owner string `json:"owner"`
-		Next  string `json:"next"`
+		Kind   string `json:"kind"`
+		Owner  string `json:"owner"`
+		Next   string `json:"next"`
+		Detail string `json:"detail"`
 	} `json:"hold"`
 }
 
@@ -184,11 +192,17 @@ type Machine struct {
 	FreeHostMemoryGB      float64             `json:"free_host_memory_gb"`
 	CapabilityProfile     *CapabilityProfile  `json:"capability_profile"`
 	// nil is a legacy worker; an empty list is a current worker without accelerators.
-	Devices               []Device            `json:"devices"`
-	HostMemoryBudgetGB    float64             `json:"host_memory_budget_gb,omitempty"`
-	MemoryObservation     *MemoryObservation  `json:"memory_observation,omitempty"`
-	MemoryShadow          *MemoryReport       `json:"memory_shadow,omitempty"`
-	DiskVolumes           []DiskVolume        `json:"disk_volumes,omitempty"`
+	Devices            []Device           `json:"devices"`
+	HostMemoryBudgetGB float64            `json:"host_memory_budget_gb,omitempty"`
+	MemoryObservation  *MemoryObservation `json:"memory_observation,omitempty"`
+	MemoryShadow       *MemorySample      `json:"memory_shadow,omitempty"`
+	DiskVolumes        []DiskVolume       `json:"disk_volumes,omitempty"`
+	MemoryContainment  *MemoryContainment `json:"memory_containment,omitempty"`
+}
+
+// MemoryContainment is the worker's kernel memory containment state.
+type MemoryContainment struct {
+	State string `json:"state"`
 }
 
 // MemoryObservation is the worker's simultaneous physical RAM reading.
@@ -198,28 +212,28 @@ type MemoryObservation struct {
 	ReserveGB float64 `json:"reserve_gb,omitempty"`
 }
 
-// MemoryReport is the worker's sampled memory pools and their attempts.
-type MemoryReport struct {
+// MemorySample is the worker's sampled memory pools and their attempts, sent
+// with the memory-stop headers on check-in.
+type MemorySample struct {
 	Pools           []MemoryPool  `json:"pools"`
 	ReactionSeconds float64       `json:"reaction_seconds"`
 	Age             time.Duration `json:"-"` // Sample age when sent.
 }
 
 type MemoryPool struct {
-	Name           string          `json:"pool"`
-	CapacityGB     float64         `json:"capacity_gb"`
-	KeepGB         float64         `json:"keep_gb"`
-	FreeGB         *float64        `json:"free_gb,omitempty"`
-	FootprintGB    float64         `json:"footprint_gb"`
-	HeldGB         float64         `json:"held_gb"`
-	CommitmentGB   float64         `json:"commitment_gb"`
-	SlackGB        *float64        `json:"slack_gb,omitempty"`
-	ForecastFreeGB *float64        `json:"forecast_free_gb,omitempty"`
-	OwnersGB       float64         `json:"owners_gb"`
-	// OwnersForecastGB is what the forecast expects unassigned memory to be.
-	OwnersForecastGB float64 `json:"owners_forecast_gb,omitempty"`
-	PressureWarning  bool    `json:"pressure_warning,omitempty"`
-	Attempts       []MemoryAttempt `json:"attempts,omitempty"`
+	Name            string          `json:"pool"`
+	CapacityGB      float64         `json:"capacity_gb"`
+	KeepGB          float64         `json:"keep_gb"`
+	FreeGB          *float64        `json:"free_gb,omitempty"`
+	FootprintGB     float64         `json:"footprint_gb"`
+	HeldGB          float64         `json:"held_gb"`
+	CommitmentGB    float64         `json:"commitment_gb"`
+	SlackGB         *float64        `json:"slack_gb,omitempty"`
+	ForecastFreeGB  *float64        `json:"forecast_free_gb,omitempty"`
+	OwnersGB        float64         `json:"owners_gb"`
+	OwnersForecast  float64         `json:"owners_forecast_gb,omitempty"`
+	PressureWarning bool            `json:"pressure_warning,omitempty"`
+	Attempts        []MemoryAttempt `json:"attempts,omitempty"`
 }
 
 type MemoryAttempt struct {
@@ -318,7 +332,30 @@ type AttemptDirective struct {
 	UserCancel   bool             `json:"user_cancel"`
 	GraceSeconds float64          `json:"grace_seconds"`
 	SaveAndExit  bool             `json:"save_and_exit"`
+	MoveReason   string           `json:"move_reason"`
 	PriorityStop *json.RawMessage `json:"priority_stop"`
+}
+
+// MemoryStop is the documented memory evidence a memory-pool stop carries.
+type MemoryStop struct {
+	Cause        string `json:"cause"`
+	Demand       string `json:"demand"`
+	Victim       string `json:"victim"`
+	MemorySample *struct {
+		ExpectedGB float64 `json:"expected_gb"`
+		PeakGB     float64 `json:"peak_gb"`
+	} `json:"memory_sample"`
+	MemoryPool *struct {
+		AvailableGB  float64 `json:"available_gb"`
+		ReserveGB    float64 `json:"reserve_gb"`
+		GraceSeconds float64 `json:"grace_seconds"`
+		Trigger      string  `json:"trigger"`
+	} `json:"memory_pool"`
+	DevicePool *struct {
+		FreeGB    float64 `json:"free_gb"`
+		OverageGB float64 `json:"overage_gb"`
+		Trigger   string  `json:"trigger"`
+	} `json:"device_pool"`
 }
 type HostLaunch struct {
 	Kind    string `json:"kind"`
@@ -348,17 +385,17 @@ type RuntimeCause struct {
 	Class     string `json:"class"`
 }
 type MemoryPeak struct {
-	HostGB  float64      `json:"host_gb"`
-	Learned *LearnedPeak `json:"pool_peaks,omitempty"`
+	HostGB  float64       `json:"host_gb"`
+	Learned *LearnedPeaks `json:"pool_peaks,omitempty"`
 }
 
-// LearnedPeak is a complete run's peak per pool, which later runs size from.
+// LearnedPeaks is a complete run's peak per pool, which later runs size from.
+type LearnedPeaks struct {
+	RAM  LearnedPeak `json:"ram"`
+	Card LearnedPeak `json:"card"`
+}
+
 type LearnedPeak struct {
-	RAM  PoolPeak `json:"ram"`
-	Card PoolPeak `json:"card"`
-}
-
-type PoolPeak struct {
 	PeakGB   float64 `json:"peak_gb"`
 	Complete bool    `json:"complete"`
 }

@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"slices"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 )
@@ -49,6 +50,19 @@ func (f *scenarioFleet) cards(uses ...cardUse) Reply { return f.cardsWith(nil, u
 // cardsWith also reports a sampled card pool.
 func (f *scenarioFleet) cardsWith(card *MemoryPool, uses ...cardUse) Reply {
 	f.t.Helper()
+	return f.cardsReport(cardReport{card: card}, uses...)
+}
+
+// cardReport is a card-host check-in's sampled pools: an optional card pool,
+// an optional replacement for the RAM pool, and the sample's age.
+type cardReport struct {
+	card, ram *MemoryPool
+	age       time.Duration
+}
+
+func (f *scenarioFleet) cardsReport(r cardReport, uses ...cardUse) Reply {
+	f.t.Helper()
+	card := r.card
 	m := f.workers[cardHost]
 	m.Devices = slices.Clone(m.Devices)
 	c := Checkin{Machine: m, AttemptProtocol: keyedAttemptProtocol}
@@ -68,7 +82,10 @@ func (f *scenarioFleet) cardsWith(card *MemoryPool, uses ...cardUse) Reply {
 		pool.CommitmentGB++
 	}
 	pool.SlackGB = pool.FreeGB
-	c.Machine.MemoryShadow = &MemoryReport{Pools: []MemoryPool{pool}, ReactionSeconds: 11}
+	if r.ram != nil {
+		pool = *r.ram
+	}
+	c.Machine.MemoryShadow = &MemorySample{Pools: []MemoryPool{pool}, ReactionSeconds: 11, Age: r.age}
 	if card != nil {
 		c.Machine.MemoryShadow.Pools = append(c.Machine.MemoryShadow.Pools, *card)
 	}
@@ -118,7 +135,11 @@ func (suite suite) custody(t *testing.T) {
 				t.Fatalf("cold work did not take the card one at a time: %d offers", len(jobs))
 			}
 			holder := f.launchOffer(cardHost, a.ID, reply)
-			f.noOffers(f.cards(cardUse{holder, 0.5}), "second cold job on a held card")
+			// Sampled footprints don't release the card; completion does.
+			for range 3 {
+				f.noOffers(f.cards(cardUse{holder, 0.5}), "second cold job on a held card")
+				f.advance(20 * time.Second)
+			}
 			f.succeed(holder, cardHost)
 			f.launchOffer(cardHost, b.ID, f.cards())
 		})
@@ -139,6 +160,104 @@ func (suite suite) custody(t *testing.T) {
 		f.launchOffer(cardHost, joiner.ID, f.cards())
 	})
 
+	// #2664: advanced.exclusive: device and both exclusive_device spellings
+	// keep a measured card to one job; the control shows the card is shared.
+	// Each step names the job a check-in offers, "-" for none.
+	deviceTrace := func(t *testing.T, mark func(*Spec)) string {
+		f := suite.newScenarioFleet(t)
+		f.joinCardsSized("cuda", 1, 32)
+		var trace []string
+		var running []*Job
+		named := func(name string, exclusive bool) Spec {
+			s := cardJob("cuda", 0)
+			s.Name = "card-sharing" // One name keeps one memory-evidence identity.
+			s.SubmissionKey = name
+			if exclusive {
+				mark(&s)
+			}
+			return s
+		}
+		names := map[string]string{}
+		submit := func(name string, exclusive bool) { names[f.submit(named(name, exclusive)).ID] = name }
+		offer := func() {
+			f.advance(time.Second)
+			uses := make([]cardUse, len(running))
+			for i, j := range running {
+				uses[i] = cardUse{j, 2}
+			}
+			jobs := offered(f.cards(uses...))
+			if len(jobs) == 0 {
+				trace = append(trace, "-")
+				return
+			}
+			trace = append(trace, names[jobs[0].ID])
+			running = append(running, f.launch(cardHost, jobs[0]))
+		}
+		finishAll := func() {
+			f.advance(time.Second)
+			for _, j := range running {
+				done := scenarioResult(j)
+				done.Success, done.OutputRefs = true, FileManifest{"result.txt": f.upload("result\n")}
+				done.MemoryPeak = &MemoryPeak{HostGB: 1, Learned: &LearnedPeaks{RAM: LearnedPeak{PeakGB: 1, Complete: true}, Card: LearnedPeak{PeakGB: 2, Complete: true}}}
+				f.call("/api/workers/complete", done, nil)
+			}
+			running = nil
+		}
+		submit("calibration", false) // One complete run measures the card.
+		offer()
+		finishAll()
+		submit("holder", false)
+		offer()
+		f.advance(time.Second)
+		submit("exclusive", true)
+		f.advance(time.Second)
+		submit("sharer", false)
+		offer()
+		offer()
+		finishAll()
+		offer()
+		f.advance(time.Second)
+		submit("late", false)
+		offer()
+		finishAll()
+		offer()
+		return strings.Join(trace, " ")
+	}
+	t.Run("an exclusive device job keeps its card in every spelling", func(t *testing.T) {
+		const shared, exclusive = "calibration holder exclusive sharer - late -", "calibration holder sharer - exclusive - late"
+		if got := deviceTrace(t, func(*Spec) {}); got != shared {
+			t.Errorf("control: offers %q, want %q", got, shared)
+		}
+		for name, mark := range map[string]func(*Spec){
+			"wire exclusive_device":     func(s *Spec) { s.ExclusiveDevice = true },
+			"advanced exclusive_device": func(s *Spec) { s.Advanced = &Advanced{ExclusiveDevice: true} },
+			"advanced exclusive device": func(s *Spec) { s.Advanced = &Advanced{Exclusive: "device"} },
+		} {
+			if got := deviceTrace(t, mark); got != exclusive {
+				t.Errorf("%s: offers %q, want %q", name, got, exclusive)
+			}
+		}
+	})
+
+	t.Run("a learned card peak above the card's capacity needs the submitter", func(t *testing.T) {
+		f := suite.newScenarioFleet(t)
+		f.joinCards("xpu", 1)
+		s := cardJob("xpu", 0)
+		first := f.launchOffer(cardHost, f.submit(s).ID, f.cards())
+		f.advance(time.Minute)
+		done := scenarioResult(first)
+		done.Success, done.OutputRefs = true, FileManifest{"result.txt": f.upload("result\n")}
+		done.MemoryPeak = &MemoryPeak{HostGB: 1, Learned: &LearnedPeaks{RAM: LearnedPeak{PeakGB: 1, Complete: true}, Card: LearnedPeak{PeakGB: 20, Complete: true}}}
+		f.call("/api/workers/complete", done, nil)
+		j := f.submit(s)
+		f.noOffers(f.cards(), "a 20 GiB learned peak on an 8 GiB card")
+		got := f.expect(j.ID, "queued", "")
+		if got.DiagnosticCode != "memory_capacity" || got.Hold == nil || got.Hold.Kind != "needs_you" ||
+			got.Reason != "needs you: card needs 20.000 GiB; measured peak or previous E 0.000 GiB, owners' peak 0.000 GiB, reach 8.000 GiB" {
+			t.Fatalf("learned peak above the card: %s %q %+v", got.DiagnosticCode, got.Reason, got.Hold)
+		}
+	})
+
 	t.Run("a quarantined card takes no work", func(t *testing.T) {
 		f := suite.newScenarioFleet(t)
 		f.joinCards("xpu", 2)
@@ -155,13 +274,30 @@ func (suite suite) custody(t *testing.T) {
 		f.noOffers(f.cards(cardUse{j, 1}), "a two-card job with one card quarantined")
 	})
 
+	// The #2643 cases: a card attempt sized from a 25 GiB learned peak on a
+	// 32 GiB XPU card with a 6 GiB reserve. A forecast stop needs a fresh
+	// measured footprint beyond the expectation plus the reserve; an actual
+	// reserve crossing stops whatever the forecast.
+	const placeholder = 1.0 / (1 << 14) // The 64 KiB cold admission charge.
 	for _, tc := range []struct {
-		name       string
-		used, free float64
-		stop       bool
+		name                 string
+		used, free, forecast float64
+		expected             float64 // The attempt's reported expectation; 0 is the learned 25 GiB.
+		noFootprint, noFree  bool
+		age                  time.Duration
+		ownerGrowth          bool // A RAM shortage that only the owner's growth explains.
+		trigger              string
 	}{
 		{name: "a measured card attempt inside its expectation keeps running", used: 9, free: 7},
-		{name: "a card below its reserve stops its attempt", used: 9, free: -1, stop: true},
+		{name: "a card below its reserve stops its attempt", used: 9, free: -1, trigger: "below_reserve"},
+		{name: "a card forecast inside the expectation does not stop", used: 9, free: 7, forecast: -2},
+		{name: "a card forecast beyond expectation and reserve stops", used: 18, free: 7, forecast: -2, expected: 10, trigger: "attempt_forecast"},
+		{name: "a card overage inside the reserve does not stop", used: 13, free: 7, forecast: -2, expected: 10},
+		{name: "a 64 KiB placeholder expectation is not an overage", used: 13, free: 19, forecast: -2, expected: placeholder},
+		{name: "a card forecast without a free reading does not stop", used: 18, free: 7, forecast: -2, expected: 10, noFree: true},
+		{name: "a card below its reserve does not stop an attempt without a footprint", used: 9, free: -1, noFootprint: true},
+		{name: "a stale card forecast does not stop", used: 18, free: 7, forecast: -2, expected: 10, age: 3 * time.Second},
+		{name: "owner-only RAM growth does not stop an XPU attempt", used: 13, free: 37, forecast: -2, expected: 5, ownerGrowth: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := suite.newScenarioFleet(t)
@@ -171,23 +307,51 @@ func (suite suite) custody(t *testing.T) {
 			f.advance(time.Minute)
 			done := scenarioResult(first)
 			done.Success, done.OutputRefs = true, FileManifest{"result.txt": f.upload("result\n")}
-			done.MemoryPeak = &MemoryPeak{HostGB: 1, Learned: &LearnedPeak{RAM: PoolPeak{PeakGB: 1, Complete: true}, Card: PoolPeak{PeakGB: 25, Complete: true}}}
+			done.MemoryPeak = &MemoryPeak{HostGB: 1, Learned: &LearnedPeaks{RAM: LearnedPeak{PeakGB: 1, Complete: true}, Card: LearnedPeak{PeakGB: 25, Complete: true}}}
 			f.call("/api/workers/complete", done, nil)
 			j := f.launchOffer(cardHost, f.submit(s).ID, f.cards())
 			f.advance(time.Second)
 			const keep = 6
-			commitment, hold := max(25, tc.used), max(25, tc.used)-tc.used
-			card := MemoryPool{Name: "card/0", CapacityGB: 32, KeepGB: keep, FreeGB: gib(tc.free), FootprintGB: tc.used, HeldGB: hold, CommitmentGB: commitment,
-				Attempts: []MemoryAttempt{{ID: j.ID, Attempt: j.Attempt, ExpectedGB: 25, FootprintGB: gib(tc.used), HighWaterGB: tc.used, HoldGB: &hold, CommitmentGB: &commitment}}}
-			reply := f.cardsWith(&card, cardUse{j, tc.used})
-			if d := f.directive(reply, j); tc.stop != (d != nil && d.Stop) {
-				t.Fatalf("stop = %v, want %v: %+v", d != nil && d.Stop, tc.stop, reply.Attempts)
+			expected := tc.expected
+			if expected == 0 {
+				expected = 25
 			}
-			want := "running"
-			if tc.stop {
-				want = "stopping"
+			commitment, hold := max(expected, tc.used), max(expected, tc.used)-tc.used
+			attempt := MemoryAttempt{ID: j.ID, Attempt: j.Attempt, ExpectedGB: expected, FootprintGB: gib(tc.used), HighWaterGB: tc.used, HoldGB: &hold, CommitmentGB: &commitment}
+			if tc.noFootprint {
+				attempt.FootprintGB, attempt.HoldGB, attempt.CommitmentGB = nil, nil, nil
 			}
-			f.expect(j.ID, want, cardHost)
+			pool := MemoryPool{Name: "card/0", CapacityGB: 32, KeepGB: keep, FreeGB: gib(tc.free), FootprintGB: tc.used, HeldGB: hold, CommitmentGB: commitment,
+				Attempts: []MemoryAttempt{attempt}}
+			if tc.noFree {
+				pool.FreeGB = nil
+			}
+			if tc.forecast != 0 {
+				pool.ForecastFreeGB = gib(tc.forecast)
+			}
+			report := cardReport{card: &pool, age: tc.age}
+			if tc.ownerGrowth {
+				// RAM forecast -2 GiB, all of it the owner growing 10 -> 13 GiB.
+				ram := pool
+				ram.Name, ram.CapacityGB, ram.OwnersGB, ram.OwnersForecast = "ram", 64, 10, 13
+				report = cardReport{ram: &ram}
+			}
+			reply := f.cardsReport(report, cardUse{j, tc.used})
+			if tc.trigger == "" {
+				f.noStop(reply, "card attempt")
+				f.expect(j.ID, "running", cardHost)
+				return
+			}
+			// Today's directive: a cooperative stop with the ordinary grace for
+			// a command that cannot save, naming the card and its overage.
+			d, stop := f.memoryStop(reply, j)
+			if d.Kill || d.SaveAndExit || d.GraceSeconds != 201.625 || stop.DevicePool == nil || stop.DevicePool.Trigger != tc.trigger ||
+				stop.Demand != "device/0" || stop.DevicePool.OverageGB != max(0, tc.used-expected) {
+				t.Fatalf("%s stop: %+v %s", tc.trigger, d, *d.PriorityStop)
+			}
+			if j := f.expect(j.ID, "stopping", cardHost); j.Reason != "memory_pressure" {
+				t.Fatalf("stopping reason %q", j.Reason)
+			}
 		})
 	}
 
@@ -294,6 +458,144 @@ func (suite suite) custody(t *testing.T) {
 		f.succeed(f.start(largeGPU, j.ID), largeGPU)
 	})
 
+	t.Run("a fan-out stage short of disk names the headroom and moves to room", func(t *testing.T) {
+		const peer fleetRole = "roomy-accelerator"
+		f := suite.newScenarioFleet(t, largeGPU)
+		const total, need = uint64(1 << 40), uint64(6 << 30)
+		floor := min(uint64(40<<30), total/4)
+		volume := func(role fleetRole, free uint64) {
+			m := f.workers[role]
+			m.DiskVolumes = []DiskVolume{{ID: "data-volume", Roots: []string{"data"}, TotalBytes: total, FreeBytes: free,
+				PayloadFloorBytes: floor, SampledAt: f.now()}}
+			f.workers[role] = m
+		}
+		short := floor + need - 512<<20
+		volume(largeGPU, short)
+		s := cardJob("xpu", 0)
+		s.Class = "production"
+		s.Advanced = &Advanced{Disk: &DiskNeeds{MinScratchBytes: need}}
+		s.FanOut = &FanOut{Pieces: []FanOutPiece{{Key: "a"}, {Key: "b"}}}
+		parent := f.submit(s)
+		f.noOffer(largeGPU)
+		// The need is the scratch floor plus the 7-byte staged source input.
+		staged := need + uint64(len("source\n"))
+		// Submit dispatches the pieces, so each piece carries the disk hold.
+		dispatched := f.expect(parent.ID, "queued", "")
+		if dispatched.FanOut == nil || len(dispatched.FanOut.Children) != 2 || dispatched.DiagnosticCode != "fan_out_dispatched" {
+			t.Fatalf("fan-out parent status: %s %+v", dispatched.DiagnosticCode, dispatched.FanOut)
+		}
+		for _, id := range dispatched.FanOut.Children {
+			got := f.expect(id, "queued", "")
+			if got.DiagnosticCode != "disk_headroom" || got.Hold == nil {
+				t.Fatalf("fan-out piece status: %s %+v", got.DiagnosticCode, got.Hold)
+			}
+			for _, want := range []string{"free=" + strconv.FormatUint(short, 10), "floor=" + strconv.FormatUint(floor, 10), "need=" + strconv.FormatUint(staged, 10)} {
+				if !strings.Contains(got.Hold.Detail, want) {
+					t.Fatalf("hold detail %q lacks %s", got.Hold.Detail, want)
+				}
+			}
+		}
+		// The blocked worker is told how much to reclaim.
+		var demand []struct {
+			Roots []string `json:"roots"`
+			Bytes uint64   `json:"bytes"`
+		}
+		f.call("/api/workers/disk-demand", map[string]string{"machine": string(largeGPU), "session": f.workers[largeGPU].Session}, &demand)
+		if len(demand) != 1 || demand[0].Bytes != staged || !slices.Equal(demand[0].Roots, []string{"data"}) {
+			t.Fatalf("disk demand for the blocked worker: %+v", demand)
+		}
+		// A peer with room takes a piece; the blocked worker takes the next
+		// once it has reclaimed space.
+		m := f.workers[largeGPU]
+		m.ID, m.HostID, m.Session = string(peer), string(peer), "session-"+string(peer)
+		f.workers[peer] = m
+		volume(peer, floor+4*need)
+		if j := f.start(peer, ""); j.Batch == nil || j.Batch.Parent != parent.ID {
+			t.Fatalf("the roomy peer did not take a piece: %+v", j.Batch)
+		}
+		f.advance(time.Second)
+		volume(largeGPU, floor+4*need)
+		if j := f.start(largeGPU, ""); j.Batch == nil || j.Batch.Parent != parent.ID {
+			t.Fatalf("the worker did not take a piece after reclaiming: %+v", j.Batch)
+		}
+	})
+
+	t.Run("accelerator work with a CPU fallback prefers a card and falls back to CPU", func(t *testing.T) {
+		fallback := func() Spec {
+			s := scenarioAccelerator()
+			s.Advanced = &Advanced{AllowCPUFallback: true}
+			return s
+		}
+		f := suite.newScenarioFleet(t, cpuNode)
+		alone := f.submit(fallback())
+		f.succeed(f.start(cpuNode, alone.ID), cpuNode)
+		f.join(smallGPU)
+		f.advance(time.Second)
+		j := f.submit(fallback())
+		f.noOffer(cpuNode)
+		f.succeed(f.start(smallGPU, j.ID), smallGPU)
+	})
+	t.Run("ci isolation runs only on a worker that offers it", func(t *testing.T) {
+		f := suite.newScenarioFleet(t, cpuNode, peerCPU)
+		m := f.workers[peerCPU]
+		m.Capabilities = append(slices.Clone(m.Capabilities), "native_isolation_ci")
+		f.workers[peerCPU] = m
+		f.check(peerCPU)
+		s := scenarioJob()
+		s.Advanced = &Advanced{Isolation: "ci"}
+		j := f.submit(s)
+		f.noOffer(cpuNode)
+		f.succeed(f.start(peerCPU, j.ID), peerCPU)
+	})
+
+	t.Run("measured speed places work on the faster idle host", func(t *testing.T) {
+		const fast fleetRole = "zz-fast-cpu" // Sorts after the slow host.
+		f := suite.newScenarioFleet(t, cpuNode)
+		s := scenarioJob()
+		s.Name = "timed"
+		f.learnOn(cpuNode, s, 1, 100*time.Second)
+		f.advance(5 * time.Second)
+		m := f.workers[cpuNode]
+		m.ID, m.HostID, m.Session = string(fast), string(fast), "session-"+string(fast)
+		profile := *m.CapabilityProfile
+		profile.OS, profile.Arch = "darwin", "arm64"
+		m.CapabilityProfile = &profile
+		f.workers[fast] = m
+		f.learnOn(fast, s, 1, 10*time.Second)
+		f.check(cpuNode)
+		f.check(fast)
+		j := f.submit(s)
+		f.noOffer(cpuNode)
+		f.succeed(f.start(fast, j.ID), fast)
+	})
+
+	t.Run("one-card jobs fill distinct cards without extra starts", func(t *testing.T) {
+		f := suite.newScenarioFleet(t)
+		f.joinCards("xpu", 2)
+		s := cardJob("xpu", 0.75*cardGB)
+		a := f.submit(s)
+		f.advance(time.Second)
+		b := f.submit(s)
+		f.advance(time.Second)
+		third := f.submit(s)
+		// Today one cold card job starts per check-in, each on its own card.
+		reply := f.cards()
+		if jobs := offered(reply); len(jobs) != 1 || jobs[0].ID != a.ID {
+			t.Fatalf("first check-in: want one offer for the oldest, got %d", len(jobs))
+		}
+		first := f.launchOffer(cardHost, a.ID, reply)
+		reply = f.cards(cardUse{first, 6})
+		if jobs := offered(reply); len(jobs) != 1 || jobs[0].ID != b.ID {
+			t.Fatalf("second check-in: want one offer for the next, got %d", len(jobs))
+		}
+		second := f.launchOffer(cardHost, b.ID, reply)
+		if len(first.AllocatedDevices) != 1 || len(second.AllocatedDevices) != 1 || first.AllocatedDevices[0] == second.AllocatedDevices[0] {
+			t.Fatalf("one-card jobs share a card: %v %v", first.AllocatedDevices, second.AllocatedDevices)
+		}
+		f.noOffers(f.cards(cardUse{first, 6}, cardUse{second, 6}), "a third one-card job with both cards held")
+		f.expect(third.ID, "queued", "")
+	})
+
 	pinned := func(p Pin) Spec {
 		s := scenarioJob()
 		p.Reason = "data_residency: the recordings stay on this machine"
@@ -331,7 +633,7 @@ func (suite suite) custody(t *testing.T) {
 	})
 
 	t.Run("a heavier project's work starts first at equal use", func(t *testing.T) {
-		f := suite.newScenarioFleet(t, cpuNode)
+		f := suite.newScenarioFleet(t, cpuNode, peerCPU)
 		f.setPolicy(map[string]any{"version": 1, "tiers": defaultTiers(),
 			"projects": map[string]any{"heavy": map[string]any{"weight": 4}, "light": map[string]any{"weight": 1}}})
 		job := func(project string) Spec {
@@ -339,11 +641,14 @@ func (suite suite) custody(t *testing.T) {
 			s.Project = project
 			return s
 		}
-		for _, project := range []string{"heavy", "light"} {
-			j := f.start(cpuNode, f.submit(job(project)).ID)
-			f.advance(time.Minute)
-			f.succeed(j, cpuNode)
-		}
+		// Both projects run the same minute side by side, so their usage
+		// histories match and only the weight separates them.
+		h := f.start(cpuNode, f.submit(job("heavy")).ID)
+		l := f.start(peerCPU, f.submit(job("light")).ID)
+		f.advance(time.Second)
+		f.succeed(h, cpuNode)
+		f.succeed(l, peerCPU)
+		f.leave(peerCPU, false)
 		light := f.submit(job("light"))
 		f.advance(time.Second)
 		heavy := f.submit(job("heavy"))
@@ -359,6 +664,38 @@ func (suite suite) custody(t *testing.T) {
 		low := f.submit(scenarioJob())
 		f.succeed(f.start(cpuNode, low.ID), cpuNode)
 		f.expect(waiting.ID, "queued", "")
+	})
+
+	// Rank orders starts (MY-70): both compatible jobs start in one check-in,
+	// the higher-ranked first, though the lower-ranked one is older.
+	t.Run("two compatible jobs both start, the higher-ranked first", func(t *testing.T) {
+		f := suite.newScenarioFleet(t)
+		f.joinUnifiedCUDA()
+		lowSpec, highSpec := cpuMemoryJob("low", 5), productionJob(memoryJob("high", 5, true))
+		f.learn(unifiedCUDA, lowSpec, 5, time.Minute)
+		f.learn(unifiedCUDA, highSpec, 5, time.Minute)
+		low := f.submit(lowSpec)
+		f.advance(time.Second)
+		high := f.submit(highSpec)
+		reply := f.memory(unifiedCUDA, unifiedIdleFree, 0)
+		if jobs := offered(reply); len(jobs) != 2 || jobs[0].ID != high.ID || jobs[1].ID != low.ID {
+			t.Fatalf("two compatible jobs: want the higher-ranked then the lower-ranked offer, got %d", len(jobs))
+		}
+	})
+
+	t.Run("a ready continuation starts before an older fresh root in its project", func(t *testing.T) {
+		f := suite.newScenarioFleet(t, cpuNode)
+		producer := f.start(cpuNode, f.submit(scenarioJob()).ID)
+		f.advance(time.Second)
+		root := f.submit(scenarioJob())
+		f.advance(time.Second)
+		next := scenarioJob()
+		next.After = &PieceDependency{Job: producer.ID, Outputs: map[string]string{"upstream.txt": "result.txt"}}
+		consumer := f.submit(next)
+		f.succeed(producer, cpuNode)
+		f.advance(time.Second)
+		f.succeed(f.start(cpuNode, consumer.ID), cpuNode)
+		f.succeed(f.start(cpuNode, root.ID), cpuNode)
 	})
 	t.Run("a project at its concurrency limit leaves room for others", func(t *testing.T) {
 		f := suite.newScenarioFleet(t, cpuNode, peerCPU)

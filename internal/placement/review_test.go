@@ -99,7 +99,8 @@ func TestReviewMemoryStops(t *testing.T) {
 		// its size. A negative overage must not pick it.
 		m := Machine{ID: "c", OS: "linux", Arch: "amd64", Cores: 8, RAM: Pool{Free: -1, Capacity: 64, Usage: map[AttemptKey]Usage{{"old", 1}: use(19), {"new", 1}: use(10)}}}
 		mk := func(id string, start time.Time) Job {
-			return Job{ID: id, Project: "p", Resumable: true, Attempts: []Attempt{{Number: 1, Machine: "c", Platform: "linux/amd64/cpu/host", Cores: 1, RAM: 20, Started: start, Live: true}}}
+			return Job{ID: id, Project: "p", Resumable: true, History: []Run{{Platform: "linux/amd64/cpu/host", RAM: 20}},
+				Attempts: []Attempt{{Number: 1, Machine: "c", Platform: "linux/amd64/cpu/host", Cores: 1, RAM: 20, Started: start, Live: true}}}
 		}
 		got := place([]Machine{m}, mk("old", t0), mk("new", t0.Add(time.Second)))
 		if len(got.Stops) != 1 || got.Stops[0].Job != "new" {
@@ -134,11 +135,13 @@ func TestReviewMemoryStops(t *testing.T) {
 	t.Run("XPU owners-only RAM forecast stops nothing", func(t *testing.T) {
 		m := xpuMachine(30, nil, false, use(1))
 		m.RAM = Pool{Free: 3, Capacity: 64, Forecast: f64(-1), OwnersGrowth: 5, Usage: map[AttemptKey]Usage{{"a", 1}: use(40)}}
-		if got := place([]Machine{m}, running("a", 10, 1, t0, xpuCard, "0")); len(got.Stops) != 0 {
+		a := running("a", 10, 1, t0, xpuCard, "0")
+		a.History = []Run{{Platform: xpuCard, RAM: 10, Card: 1}}
+		if got := place([]Machine{m}, a); len(got.Stops) != 0 {
 			t.Fatalf("%+v", got)
 		}
 		m.RAM.OwnersGrowth = 0
-		if got := place([]Machine{m}, running("a", 10, 1, t0, xpuCard, "0")); len(got.Stops) != 1 {
+		if got := place([]Machine{m}, a); len(got.Stops) != 1 {
 			t.Fatalf("attempt growth: %+v", got)
 		}
 	})
@@ -169,7 +172,7 @@ func TestForecastWithinExpectedSize(t *testing.T) {
 		return Machine{ID: "c", OS: "linux", Arch: "amd64", Cores: 8,
 			RAM: Pool{Free: free, Capacity: 115, Forecast: f64(-1), OwnersGrowth: growth, Usage: map[AttemptKey]Usage{{"a", 1}: use(65)}}}
 	}
-	job := Job{ID: "a", Project: "p", Resumable: true, Attempts: []Attempt{{Number: 1, Machine: "c", Platform: "linux/amd64/cpu/host", Cores: 1, RAM: 70, Started: t0, Live: true}}}
+	job := Job{ID: "a", Project: "p", Resumable: true, History: []Run{{Platform: "linux/amd64/cpu/host", RAM: 70}}, Attempts: []Attempt{{Number: 1, Machine: "c", Platform: "linux/amd64/cpu/host", Cores: 1, RAM: 70, Started: t0, Live: true}}}
 	if got := place([]Machine{cpu(31, 0)}, job); len(got.Stops) != 0 {
 		t.Fatalf("own load inside E stopped: %+v", got)
 	}

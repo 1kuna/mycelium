@@ -45,7 +45,7 @@ func (suite suite) exclusive(t *testing.T) {
 			f.advance(time.Minute)
 			done := scenarioResult(j)
 			done.Success, done.OutputRefs = true, FileManifest{"result.txt": f.upload("result\n")}
-			done.MemoryPeak = &MemoryPeak{HostGB: 1, Learned: &LearnedPeak{RAM: PoolPeak{PeakGB: 1, Complete: true}}}
+			done.MemoryPeak = &MemoryPeak{HostGB: 1, Learned: &LearnedPeaks{RAM: LearnedPeak{PeakGB: 1, Complete: true}}}
 			f.call("/api/workers/complete", done, nil)
 		}
 		return f

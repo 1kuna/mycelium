@@ -92,10 +92,11 @@ type Pool struct {
 }
 
 // Usage is one attempt's sample in a pool. An attempt absent from the map is
-// not in the sample yet.
+// not in the sample yet. Expected is the expected size the worker reports
+// for it there, when it reports one.
 type Usage struct {
-	Footprint, HighWater float64
-	Sampled              bool
+	Footprint, HighWater, Expected float64
+	Sampled                        bool
 }
 
 type AttemptKey struct {

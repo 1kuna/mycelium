@@ -90,6 +90,11 @@ func (r *room) hold(j *Job, a *Attempt, tier int, now time.Time) {
 	// Solitary custody: a first accelerator run on unified memory can't be
 	// sized beside anything, so nothing joins it until it is measured.
 	h.alone = strings.HasSuffix(a.Platform, "/unified") && cold(j, a.Platform)
+	if cold(j, a.Platform) {
+		// A first run holds all the room it took (R6), but its expected size
+		// is only its declared floor: that's what overage is measured from.
+		h.expected = max(j.Needs.MinRAM, minimumRAM)
+	}
 	h.footprint = use.Footprint
 	h.ram = max(a.RAM, a.HighWaterRAM, use.HighWater, use.Footprint)
 	r.ram -= h.ram - h.footprint

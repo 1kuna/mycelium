@@ -80,7 +80,7 @@ func rankUnifiedHost(role fleetRole, platform, osName string, capabilities ...st
 	free := ram
 	m.FreeMemoryGB, m.TotalMemoryGB, m.MemoryMeasured, m.UnifiedMemory = ram, ram, true, true
 	m.MemoryObservation = &MemoryObservation{TotalGB: ram}
-	m.MemoryShadow = &MemoryReport{Pools: []MemoryPool{{Name: "ram", CapacityGB: ram, FreeGB: &free, SlackGB: &free}}}
+	m.MemoryShadow = &MemorySample{Pools: []MemoryPool{{Name: "ram", CapacityGB: ram, FreeGB: &free, SlackGB: &free}}}
 	m.Devices = []Device{{ID: "0", Platform: platform, Identity: "fixture-" + platform + "-0", Fingerprint: "fixture-runtime", Selector: "0",
 		MemoryMode: "unified", TotalMemoryGB: ram, BudgetGB: ram, FreeMemoryGB: ram, Measured: true, Unified: true}}
 	return m
@@ -189,7 +189,7 @@ func (f *scenarioFleet) rankFleet(h rankHost) {
 		result := scenarioResult(running[0])
 		result.Success = true
 		result.OutputRefs = FileManifest{"result.txt": f.upload("result\n")}
-		result.MemoryPeak = &MemoryPeak{HostGB: h.peakGB, Learned: &LearnedPeak{RAM: PoolPeak{PeakGB: h.peakGB, Complete: true}}}
+		result.MemoryPeak = &MemoryPeak{HostGB: h.peakGB, Learned: &LearnedPeaks{RAM: LearnedPeak{PeakGB: h.peakGB, Complete: true}}}
 		f.call("/api/workers/complete", result, nil)
 		f.expect(j.ID, "succeeded", h.role)
 	}

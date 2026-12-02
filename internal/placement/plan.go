@@ -75,6 +75,9 @@ type Stop struct {
 	Save         bool
 	Grace        time.Duration
 	Need, Free   float64
+	Keep         float64 // The short pool's reserve.
+	Expected     float64 // The victim's expected size in that pool.
+	Peak         float64 // The victim's sampled peak there.
 	Overshoot    float64
 	Forecast     float64
 	ForecastUsed bool

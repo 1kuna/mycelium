@@ -80,7 +80,7 @@ func Place(s Snapshot, clock Clock) Plan {
 		}
 	}
 	tierByName := make(map[string]int)
-	for i := len(s.Policy.Tiers); i >= 0; i-- {
+	for i := range max(len(s.Policy.Tiers), 1) + 1 {
 		tierByName[s.Policy.tierName(i)] = i
 	}
 	for _, sv := range s.Service {
