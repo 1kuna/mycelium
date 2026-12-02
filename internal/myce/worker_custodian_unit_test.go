@@ -59,13 +59,13 @@ func TestCustodianReportsCompletedCheckpointPreparationFailure(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	// A timed-out observation may still have a live writer and must retry.
-	pending := s.checkpointPreparationError(errCheckpointIOPending)
+	pending := s.checkpointPreparationError(errCheckpointIOPending, true)
 	if r := custodianStartFailure(s, j, pending, cancel); r != nil || ctx.Err() != nil {
 		t.Fatalf("pending checkpoint was finalized: %+v, %v", r, ctx.Err())
 	}
 	writer := &checkpointIOResult[string]{done: make(chan struct{})}
 	s.nasPrepare.pending = writer
-	failure := s.checkpointPreparationError(os.ErrPermission)
+	failure := s.checkpointPreparationError(os.ErrPermission, true)
 	if !errors.Is(failure, os.ErrPermission) {
 		t.Fatalf("checkpoint failure lost its cause: %v", failure)
 	}

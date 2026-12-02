@@ -62,7 +62,7 @@ func TestWorkerSleepFencesAttemptsAndResumesAcceptedFiles(t *testing.T) {
 	}
 	next.Checkpoint = filepath.Join(t.TempDir(), "resume")
 	reader := localWorker(t, q, *next)
-	restored, err := reader.prepareFileCheckpoint(*next, t.TempDir())
+	restored, err := reader.prepareFileCheckpoint(t.Context(), *next, t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}

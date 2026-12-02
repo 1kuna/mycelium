@@ -105,7 +105,7 @@ func TestLocalFilesQueueStoreAndLateMirrorFence(t *testing.T) {
 				return
 			}
 			next.Checkpoint = t.TempDir()
-			restored, err := localWorker(t, q, *next).prepareFileCheckpoint(*next, t.TempDir())
+			restored, err := localWorker(t, q, *next).prepareFileCheckpoint(t.Context(), *next, t.TempDir())
 			if err != nil {
 				t.Fatal(err)
 			}

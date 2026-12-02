@@ -199,6 +199,11 @@ its pieces. HTTP: `POST /api/jobs/JOB/pause` and `/resume` with
 `client.pause(job_id, project=..., reason=..., yield_=True)` and
 `client.resume(job_id)`.
 
+The same resume command and route reopen settled, infrastructure-failed jobs
+with a retained checkpoint and exact evidence that main and sidecars never
+started. The next attempt uses the selected generation. Command failures
+remain terminal.
+
 ### Fenced job control
 
 For automation, require `fenced_job_control` in `queue_capabilities`:

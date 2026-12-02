@@ -233,6 +233,10 @@ func startFailureOutcome(owner Result, err error) Result {
 	// that main never ran makes this a withdrawn launch, not a command failure.
 	// Missing/restored evidence must not manufacture that proof.
 	e, c := safeExecutionEvidence(owner.ExecutionEvidence, owner.Attempt), owner.ExecutionCause
+	if !owner.OutOfMemory && e != nil && e.Main == executionNotStarted && e.Sidecars == executionNotStarted &&
+		c != nil && c.Operation == "checkpoint" && (c.Class == checkpointQueueUnavailable || c.Class == "file_store_capacity") {
+		owner.Interrupted = true
+	}
 	if errors.Is(err, context.Canceled) && !owner.OutOfMemory && e != nil && e.Main == executionNotStarted && c != nil && c.Operation == "launch" {
 		switch c.Class {
 		case "cancelled", launchRefused, launchFailed, environmentFailed:
