@@ -339,20 +339,6 @@ func priorityDemand(priority string, identity []Spec) Spec {
 	}
 	return Spec{Priority: priority}
 }
-func (q *Queue) slotSpec(s *ModelSlot) Spec {
-	best := Spec{Project: s.Project, Priority: s.Priority, Class: s.Class}
-	found := false
-	for _, c := range q.calls {
-		if c.Model == s.Model && c.Machine == s.Machine && c.Session == s.Session && c.Attempt == s.Attempt && c.Error == "" {
-			candidate := callJob(c).Spec
-			if !found || q.comparePriority(candidate, best) < 0 {
-				best = candidate
-				found = true
-			}
-		}
-	}
-	return best
-}
 
 // ApplyPriorityPolicyFile reads the desired policy and applies it under the
 // caller's observed revision.

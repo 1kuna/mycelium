@@ -60,12 +60,6 @@ type Advanced struct {
 	Diagnostics    *DiagnosticSpec `json:"diagnostics,omitempty" yaml:"diagnostics,omitempty"`
 }
 
-// Fields whose old top-level placement is accepted for one release (MY-54).
-// allow_cpu_fallback and exclusive_device are new and exist only under advanced.
-func retiredResidentError() error {
-	return &HTTPError{Status: 400, Code: "job_resident_retired", Message: "advanced.resident was retired; call the catalog model through /v1 or start a native sidecar (docs/services.md)"}
-}
-
 func advancedKeys() []string {
 	t := reflect.TypeOf(Advanced{})
 	keys := make([]string, 0, t.NumField())
@@ -160,8 +154,6 @@ func validateCPUFallback(s Spec) error {
 	switch {
 	case s.hasVariants():
 		return errors.New("advanced.allow_cpu_fallback applies to plain commands; extension work runs on CPU through a declared cpu variant")
-	case s.Needs.Model != "":
-		return errors.New("advanced.allow_cpu_fallback cannot accompany needs.model, which runs on a GPU model server")
 	case s.Needs.MinDeviceMemoryGB > 0:
 		return errors.New("advanced.allow_cpu_fallback cannot accompany a hard device memory minimum")
 	case s.Needs.GPU != nil && s.Needs.GPU.Devices != nil:
@@ -176,7 +168,7 @@ func cpuFallbackCandidate(j *Job, m *Machine) *Job {
 	copy := *j
 	authored := j.Spec.Needs
 	copy.CPUFallbackFrom = &authored
-	copy.Spec.Needs.Model, copy.Spec.Needs.GPU = "", nil
+	copy.Spec.Needs.GPU = nil
 	copy.Spec.Needs.Platform = Platform{Required: []string{"cpu"}}
 	if normalizeResources(&copy.Spec) != nil {
 		return nil

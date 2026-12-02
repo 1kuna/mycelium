@@ -6,8 +6,6 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -114,46 +112,6 @@ func TestRequestBudgetCachedPeerAndUnavailableRefusals(t *testing.T) {
 	w := request(false)
 	if w.Code != 503 || !strings.Contains(w.Body.String(), "request_capacity_unavailable") || !strings.Contains(w.Body.String(), "fitting bytes=0") || strings.Contains(w.Body.String(), "private") {
 		t.Fatal("capacity refusal lost or unsanitized", w.Code, w.Body.String())
-	}
-}
-
-func TestRequestBudgetSpoolMeasurementWriteFence(t *testing.T) {
-	dir := t.TempDir()
-	control := filepath.Join(dir, "control")
-	if err := os.WriteFile(control, make([]byte, 64), 0600); err != nil {
-		t.Fatal(err)
-	}
-	s := uploadSpool{dir: dir, defaultDir: control + ".uploads", limit: -1, free: func(string) (int64, error) { return 1024, nil }}
-	if err := s.reserve(960); err != nil {
-		t.Fatal(err)
-	}
-	file, err := os.CreateTemp(dir, "payload")
-	if err != nil {
-		t.Fatal(err)
-	}
-	f := &spooledModelRequest{File: file, spool: &s, held: 960, maxBytes: 960}
-	defer f.Close()
-	entered, release := make(chan struct{}), make(chan struct{})
-	s.free = func(string) (int64, error) { close(entered); <-release; return 1024, nil }
-	admitted := make(chan error, 1)
-	go func() { admitted <- s.reserve(960) }()
-	<-entered
-	written := make(chan error, 1)
-	go func() { _, err := f.Write(make([]byte, 960)); written <- err }()
-	// Sampling must own the accounting fence until admission is decided.
-	if s.mu.TryLock() {
-		s.mu.Unlock()
-		close(release)
-		<-admitted
-		<-written
-		t.Fatal("free-space sample was not fenced against write credit")
-	}
-	close(release)
-	if err := <-admitted; !errors.Is(err, errUploadSpoolFull) {
-		t.Fatal("stale free space admitted a second upload", err)
-	}
-	if err := <-written; err != nil {
-		t.Fatal(err)
 	}
 }
 

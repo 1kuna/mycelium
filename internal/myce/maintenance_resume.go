@@ -21,7 +21,7 @@ func maintenanceResume(j *Job) bool {
 // expected to finish (wall_time bound, else the last accepted duration of
 // the same work), or nil when one it needs has neither.
 func (q *Queue) drainProjection(m *Machine, release []*Job) Machine {
-	projected := q.afterReleases(m, release, nil)
+	projected := q.afterReleases(m, release)
 	projected.FreeHostMemoryGB = min(q.qualificationCapacity(m).FreeHostMemoryGB, projected.FreeHostMemoryGB)
 	for _, j := range release {
 		if !j.Spec.Needs.cpuOnly() && batchOnTarget(j, m) {

@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
-	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -76,15 +75,11 @@ type usageSample struct {
 // Attribute simultaneous work equally: one device never contributes more than
 // one GPU-second per second. Pins reserve memory, but are idle unless serving.
 func (q *Queue) deviceUsage(m *Machine) []usageSample {
-	return q.targetUsage(m, false)
+	return q.targetUsage(m)
 }
 
-// Physical recording includes model reservations/calls on a containing group.
-// Planner fairness continues to consume its original target views.
-func (q *Queue) targetUsage(m *Machine, physical bool) []usageSample {
-	onDevice := func(device string) bool {
-		return device == m.Device || physical && slices.Contains(strings.Split(device, ","), m.Device)
-	}
+// Planner fairness and physical recording read the same target view.
+func (q *Queue) targetUsage(m *Machine) []usageSample {
 	rows := []usageSample{}
 	active, allocated := 0, 0
 	for _, j := range q.liveJobs() {
@@ -103,46 +98,10 @@ func (q *Queue) targetUsage(m *Machine, physical bool) []usageSample {
 			}
 		}
 	}
-	seen := map[string]bool{}
-	for _, c := range q.calls {
-		if c.Machine == m.ID && (m.Devices == nil || onDevice(c.Device) && m.GPU != "cpu") && c.Error == "" {
-			key := fairUsageKey(q.priorityMatch(callJob(c).Spec).Tier, c.Project, c.Model)
-			if seen[key] {
-				continue
-			}
-			model, _ := q.model(c.Model)
-			rows = append(rows, usageSample{FairAllocation: fairAllocationKey(m, "model:"+c.Model, c.Attempt), Project: c.Project, Model: c.Model, Memory: model.MemoryGB, Busy: 1, Fair: 1, Tier: q.priorityMatch(callJob(c).Spec).Tier, Family: "gpu"})
-			active++
-			allocated++
-			seen[key] = true
-		}
-	}
 	if active > 0 {
 		for i := range rows {
 			rows[i].Busy /= float64(active)
 			rows[i].Observed = rows[i].Busy
-		}
-	}
-	for _, slot := range q.s.ModelSlots {
-		if (slotOnTarget(slot, m) || physical && slot.Machine == m.ID && m.GPU != "cpu" && onDevice(slot.Device)) && slot.State != "unloaded" {
-			found := false
-			for _, r := range rows {
-				if r.Model == slot.Model {
-					found = true
-				}
-			}
-			if !found {
-				model, _ := q.model(slot.Model)
-				row := usageSample{Project: model.Project, Model: slot.Model, Memory: model.MemoryGB}
-				if slot.State == "loading" {
-					row.Project = slot.Project
-					row.Tier = q.priorityMatch(q.slotSpec(slot)).Tier
-					row.Family, row.Fair = "gpu", 1
-					row.FairAllocation = fairAllocationKey(m, "model:"+slot.Model, slot.Attempt)
-					allocated++
-				}
-				rows = append(rows, row)
-			}
 		}
 	}
 	if active == 0 && m.GPU != "cpu" {
@@ -185,7 +144,7 @@ func (q *Queue) accountUsage(now time.Time) {
 		if !end.After(from) {
 			continue
 		}
-		rows := q.targetUsage(m, true)
+		rows := q.targetUsage(m)
 		for start := from; start.Before(end); {
 			stop := minTime(end, start.Truncate(time.Minute).Add(time.Minute))
 			seconds := stop.Sub(start).Seconds()

@@ -919,7 +919,7 @@ func newAttemptStore(root *workerStore, j Job) (*workerStore, error) {
 	return s, s.save()
 }
 
-func localEnvironmentPreparationFits(w Worker, jobs []Job, models []ModelSlot, cpuOnly bool) bool {
+func localEnvironmentPreparationFits(w Worker, jobs []Job, cpuOnly bool) bool {
 	if w.Machine.SharedHost != nil && (!cpuOnly || len(jobs) != 0 || runtime.GOOS == "linux" && !w.sharedCPUDev && w.sharedExecutionCeilings == nil) {
 		return false
 	}
@@ -931,18 +931,10 @@ func localEnvironmentPreparationFits(w Worker, jobs []Job, models []ModelSlot, c
 		}
 		used += frozenCPUCharge(&j)
 	}
-	for _, s := range models {
-		if s.State == "loading" || s.InFlight > 0 {
-			return false
-		}
-		if slotReservesMemory(&s) {
-			used++
-		}
-	}
 	return why == "" && used <= cores
 }
 
-func localAttemptAdmission(w Worker, jobs []Job, next Job, models []ModelReport, preparationCores ...int) error {
+func localAttemptAdmission(w Worker, jobs []Job, next Job, preparationCores ...int) error {
 	w.acceptMemoryOffer(&next)
 	if reason := w.storageRootReason(&next); reason != "" {
 		return errors.New(reason)
@@ -961,7 +953,7 @@ func localAttemptAdmission(w Worker, jobs []Job, next Job, models []ModelReport,
 			return errors.New("shared host environment builder still holds the host allowance")
 		}
 	}
-	return localPooledAdmission(w, jobs, next, models, preparationCores)
+	return localPooledAdmission(w, jobs, next, preparationCores)
 }
 
 func localJobHostNeed(w Worker, j Job) float64 {
@@ -1022,9 +1014,8 @@ func (w Worker) runAttempts(stop context.Context, stopLocally context.CancelFunc
 		stopObservations := context.AfterFunc(w.serviceStop, cancelObservations)
 		defer stopObservations()
 	}
-	// Worker.Run starts the shared health owner before model/launch capture.
+	// Worker.Run starts the shared health owner before launch capture.
 	health := w.storageHealth
-	var err error
 	var ioProbe checkpointIO[*IOPressure]
 	source := w.SharedPressureSource
 	if source == nil {
@@ -1398,14 +1389,6 @@ func (w Worker) runAttempts(stop context.Context, stopLocally context.CancelFunc
 			m.DarwinDeveloperTools = xcodeIssue
 			m.EnvironmentBuilder = true
 			m.EnvironmentReports, m.EnvironmentBuildSeconds, m.EnvironmentBytes = envReports, envTimes, envBytes
-			// A command worker can join a queue that also serves models.
-			// Advertise a proxy and catalog identity only for configured models.
-			if len(w.ModelConfig.Models) != 0 {
-				if !recovering {
-					m.ModelURL = rt.url
-				}
-				m.ModelConfigHash = modelConfigHash(w.ModelConfig)
-			}
 			m.Capabilities = append(slices.Clone(w.Machine.Capabilities), "logs_none", "shared_inputs_v1", "extension_shared_inputs_v1", entryVariantsCapability, "nas_inspection_v1", scarceHostYieldCapability, localFirstProtocol, localFilesProtocol, saveAndExitCapability)
 			// A substituted legacy checkpoint preparer cannot convert and
 			// publish a generation through the migration protocol.
@@ -1450,19 +1433,6 @@ func (w Worker) runAttempts(stop context.Context, stopLocally context.CancelFunc
 			if w.processMemory != nil && w.processMemory.OwnedFootprint != nil && backendFor(w.Machine.GPU).processFootprint {
 				m.Capabilities = append(m.Capabilities, metalFootprintGuardCapability)
 			}
-			modelReports, _ := rt.report()
-			for _, r := range modelReports {
-				if r.State == "failed" {
-					m.CacheError = r.Error
-				}
-			}
-			if rt.cache != nil {
-				m.CachedModels, m.CacheFreeBytes, err = rt.cache.Report(w.ModelConfig.Models)
-				m.CopyReports, m.CopyBytesPerSecond = rt.copyTelemetry()
-				if err != nil {
-					m.CacheError = "cache report failed"
-				}
-			}
 			w.publishStorageReadiness(m)
 			rt.mu.Lock()
 			rt.memoryMachine, rt.session = w.Machine, w.Machine.Session
@@ -1474,7 +1444,7 @@ func (w Worker) runAttempts(stop context.Context, stopLocally context.CancelFunc
 			ramGate := w.sampleHeartbeatMemory(ctx, &m, reports, actors)
 			shadowAt := w.Clock.Now()
 			if m.MemoryObservation != nil {
-				m.MemoryObservation.Quiescent = !m.MemoryObservation.AttributionUnknown && !recovering && !leaving && len(actors) == 0 && modelReportsQuiescent(modelReports) && environments.cores() == 0 && !hostPreparing(&m)
+				m.MemoryObservation.Quiescent = !m.MemoryObservation.AttributionUnknown && !recovering && !leaving && len(actors) == 0 && environments.cores() == 0 && !hostPreparing(&m)
 			}
 			rt.mu.Lock()
 			w.hostMemorySamples = updateHostMemorySamples(reports, shadowAt, rt.batchHostMemorySamples)
@@ -1515,7 +1485,7 @@ func (w Worker) runAttempts(stop context.Context, stopLocally context.CancelFunc
 			w.Machine.SharedHostPressure = m.SharedHostPressure
 			m.AwakeAssertion = w.awake.report()
 			heartbeatStarted := w.Clock.Now()
-			reply, err := w.checkin(observeCtx, Checkin{NASPathReports: w.nasPathReports(), Machine: m, powerEpoch: powerEpoch, fleetProofIssue: w.fleet.proofIssue(), ephemeralRefusal: refusal, Attempts: reports, Recovering: recovering, Fresh: fresh, PreviousSession: root.state.PreviousSession, ModelReports: modelReports})
+			reply, err := w.checkin(observeCtx, Checkin{NASPathReports: w.nasPathReports(), Machine: m, powerEpoch: powerEpoch, fleetProofIssue: w.fleet.proofIssue(), ephemeralRefusal: refusal, Attempts: reports, Recovering: recovering, Fresh: fresh, PreviousSession: root.state.PreviousSession})
 			if powerEpoch != w.power.snapshot() {
 				continue // This reply describes inventory and offers from before a power transition.
 			}
@@ -1634,7 +1604,7 @@ func (w Worker) runAttempts(stop context.Context, stopLocally context.CancelFunc
 						} else if hold := workerMemoryHold(&admissionWorker.Machine); hold != nil {
 							e = refuseAdmission(hold.Kind, "controllers", 1, 0, true)
 						} else {
-							e = localAttemptAdmission(admissionWorker, activeJobs(), j, modelReports, environments.cores())
+							e = localAttemptAdmission(admissionWorker, activeJobs(), j, environments.cores())
 						}
 						if e != nil {
 							e = s.startFailure(j, launchRefused, e)
@@ -1670,7 +1640,7 @@ func (w Worker) runAttempts(stop context.Context, stopLocally context.CancelFunc
 				// An environment build never touches the device, so it runs
 				// beside device work like a CPU-scoped build (#1486).
 				cpuPreparation := len(reply.EnvironmentPlan) > 0
-				environmentBusy := unavailable || !localEnvironmentPreparationFits(w, activeJobs(), reply.ModelPlan, cpuPreparation)
+				environmentBusy := unavailable || !localEnvironmentPreparationFits(w, activeJobs(), cpuPreparation)
 				for i := range reply.EnvironmentPlan {
 					r := &reply.EnvironmentPlan[i]
 					if r.BinaryRelative != "" && w.EnvironmentSourceRoot != "" {
@@ -1687,7 +1657,7 @@ func (w Worker) runAttempts(stop context.Context, stopLocally context.CancelFunc
 				environments.mu.Unlock()
 				environments.sync(reply.EnvironmentPlan, environmentBusy, keep && w.Machine.SharedHost == nil)
 				// A result can finish while check-in is in flight. Refresh the
-				// same exact local reservations before applying a new engine load.
+				// same exact local reservations for launch admission.
 				currentJobs := activeJobs()
 				rt.mu.Lock()
 				rt.batchJobs = currentJobs
@@ -1695,9 +1665,6 @@ func (w Worker) runAttempts(stop context.Context, stopLocally context.CancelFunc
 				rt.admissionBlocked = reply.AdmissionBlocked
 				rt.publishHostLedgerLocked()
 				rt.mu.Unlock()
-				if !reply.FilePlansDeferred || leaving {
-					rt.sync(reply.ModelPlan)
-				}
 				if leaving && !leaveSent {
 					err = w.Client.Call(observeCtx, "POST", "/api/workers/"+m.ID+"/leave", map[string]bool{"now": false}, nil)
 					leaveSent = err == nil
@@ -1706,10 +1673,7 @@ func (w Worker) runAttempts(stop context.Context, stopLocally context.CancelFunc
 					contact := w.Clock.Now()
 					leaveContact.Store(&contact)
 				}
-				modelCleanupPending := reply.FilePlansDeferred && slices.ContainsFunc(modelReports, func(m ModelReport) bool {
-					return m.State != "unloaded" && m.State != "failed"
-				})
-				if err == nil && leaving && len(actors) == 0 && !recovering && len(reply.ModelPlan) == 0 && !modelCleanupPending {
+				if err == nil && leaving && len(actors) == 0 && !recovering {
 					return nil
 				}
 			}
@@ -1753,16 +1717,4 @@ func (w Worker) runAttempts(stop context.Context, stopLocally context.CancelFunc
 		case <-tick.C:
 		}
 	}
-}
-
-func (w Worker) localModelBudget(r ModelReport) (Model, bool) {
-	if r.resourcesMeasured {
-		return Model{Name: r.Name, MemoryGB: r.memoryGB, HostMemoryGB: r.hostMemoryGB, Device: r.Device}, true
-	}
-	for _, m := range w.ModelConfig.Models {
-		if m.Name == r.Name {
-			return m, true
-		}
-	}
-	return Model{}, false
 }

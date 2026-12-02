@@ -211,7 +211,7 @@ work and must survive their own restarts, see
 | One reusable instruction file per project | [Adapter](adapter.md) |
 | Software environments prepared on each machine | [Environments](environments.md) |
 | Input and output files, checkpoints | [Files](files.md) |
-| Model calls, model servers and helper processes | [Services](services.md) |
+| Model servers and helper processes | [Services](services.md) |
 | Priority, fairness and placement | [Scheduling](scheduling.md) |
 | Install as services, add machines, upgrade, recover | [Operations](operations.md) |
 | Checkpoint retention | [Resumable jobs](files.md#resumable-jobs) |
@@ -223,6 +223,6 @@ work and must survive their own restarts, see
 | Qualifying a NAS to hold the shared queue database | [NAS qualification](shared-queue-nas-qualification.md) |
 
 For Python, install `./clients/python` into your project's Python 3.10+
-environment. The optional `[yaml,openai]` extras add YAML job files and
-OpenAI-style model calls; submitting a plain dict needs neither. See the
+environment. The optional `[yaml]` extra adds YAML job files; submitting a
+plain dict doesn't need it. See the
 [package API](../clients/python/README.md).

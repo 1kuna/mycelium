@@ -32,9 +32,7 @@ type SharedQueueMemberConfig struct {
 	// coordinates. It must be reachable from every member.
 	Endpoint string
 	// FileStoreBytes limits the shared file store (default 100 GiB).
-	FileStoreBytes   int64
-	UploadSpoolDir   string
-	UploadSpoolBytes int64
+	FileStoreBytes int64
 	// Options and Configure apply the installed queue settings to the queue
 	// each coordinator turn opens. Configure runs before the turn is routable.
 	Options   []QueueOption
@@ -67,7 +65,6 @@ type sharedQueueMember struct {
 
 	credentialFormatVerified bool // Member loop only.
 
-	spool *uploadSpool // Owned by the member across all coordinator turns.
 	// tus upload locks, in memory and also held across this member's turns
 	// (#2152). tusd's file lock needs hard links that keep one identity,
 	// which SMB shares lack, and trusts PIDs, which mean nothing on another
@@ -166,9 +163,6 @@ func OpenSharedQueueMember(ctx context.Context, cfg SharedQueueMemberConfig) (*S
 	if cfg.FileStoreBytes == 0 {
 		cfg.FileStoreBytes = 100 << 30
 	}
-	if cfg.UploadSpoolBytes == 0 {
-		cfg.UploadSpoolBytes = DefaultUploadSpoolBytes
-	}
 	if cfg.verifyBundles == nil {
 		cfg.verifyBundles = verifyFrozenBundleFiles
 	}
@@ -224,9 +218,6 @@ func (m *sharedQueueMember) Run(ctx context.Context) { m.run(ctx) }
 // Close releases the member's database handles and locks after Run returns.
 func (m *sharedQueueMember) Close() error {
 	m.closeIdle()
-	if m.spool != nil {
-		_ = m.spool.lock.Close()
-	}
 	return errors.Join(m.replica.Close(), m.authority.db.Close(), m.lock.Close())
 }
 
@@ -363,7 +354,6 @@ type sharedPromotionFailure string
 const (
 	promotionReplay sharedPromotionFailure = "replica_replay"
 	promotionHead   sharedPromotionFailure = "replica_sequence_mismatch"
-	promotionSpool  sharedPromotionFailure = "local_upload_spool"
 	promotionQueue  sharedPromotionFailure = "local_queue_startup"
 	promotionTurn   sharedPromotionFailure = "coordinator_turn"
 	promotionConfig sharedPromotionFailure = "queue_settings"
@@ -377,19 +367,12 @@ func (m *sharedQueueMember) promote(ctx context.Context, turn sharedQueueTurn) s
 		}
 		return promotionReplay
 	}
-	if m.spool == nil {
-		spool := &uploadSpool{defaultDir: m.cfg.Database + ".uploads"}
-		if err := spool.configure(m.cfg.UploadSpoolDir, m.cfg.UploadSpoolBytes); err != nil {
-			return promotionSpool
-		}
-		m.spool = spool
-	}
 	// Opening a large copy and applying settings can outlast one lease.
 	// Keep the turn, still unroutable, until the queue is ready to serve.
 	hold, stopHold := context.WithCancel(ctx)
 	held := make(chan error, 1)
 	go func() { held <- m.holdTurn(hold, turn) }()
-	writer := &sharedQueueWriter{authority: m.authority, turn: turn, sequence: turn.head, timeout: m.timeout, spool: m.spool}
+	writer := &sharedQueueWriter{authority: m.authority, turn: turn, sequence: turn.head, timeout: m.timeout}
 	options := append([]QueueOption{WithFileStore(m.cfg.FileStore, m.cfg.FileStoreBytes, true), withUploadLocks(m.uploads)}, m.cfg.Options...)
 	q, err := openQueue(m.cfg.Database, m.cfg.Checkpoints, m.cfg.Clock, writer, m.lock, options...)
 	if err != nil {
@@ -625,13 +608,12 @@ func (m *sharedQueueMember) release(turn sharedQueueTurn) {
 }
 
 const (
-	sharedTurnPath                = "/api/shared-queue/turn"
-	sharedReplicaPath             = "/api/shared-queue/status"
-	sharedTurnHeader              = "X-Myce-Shared-Turn"
-	sharedVerifyHeader            = "X-Myce-Shared-Turn-Protocol"
-	sharedControlProtocol         = "3"
-	sharedProxyHeader             = "X-Myce-Shared-Forward"
-	scopedCoordinatorRequiredCode = "scoped_coordinator_required"
+	sharedTurnPath        = "/api/shared-queue/turn"
+	sharedReplicaPath     = "/api/shared-queue/status"
+	sharedTurnHeader      = "X-Myce-Shared-Turn"
+	sharedVerifyHeader    = "X-Myce-Shared-Turn-Protocol"
+	sharedControlProtocol = "3"
+	sharedProxyHeader     = "X-Myce-Shared-Forward"
 )
 
 func sharedQueueControlRetry() error {
@@ -660,35 +642,17 @@ func sharedWorkerControl(path string) (proposal, mutation bool) {
 }
 
 func (m *sharedQueueMember) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	owner := fleetQueueAuthorized(r, m.cfg.Token)
-	var turn sharedQueueTurn
-	var err error
-	if owner {
-		if r.Method == http.MethodGet && r.URL.Path == sharedReplicaPath {
-			m.serveReplica(w, r)
-			return
-		}
-		closeCancelledConnection(w, r)
-		turn, err = m.current(r.Context())
-	} else {
+	if err := authenticateQueueRequest(r, m.cfg.Token); err != nil {
 		w.Header().Set("Cache-Control", "no-store")
-		token, scoped := scopedBearer(r)
-		if !scoped {
-			respond(w, nil, queueAuthenticationRequired())
-			return
-		}
-		if err := m.authenticateScopedCoordinator(token); err != nil {
-			respond(w, nil, err)
-			return
-		}
-		if r.URL.Path == sharedReplicaPath || r.URL.Path == sharedTurnPath ||
-			r.Header.Get(sharedProxyHeader) != "" || r.Header.Get(sharedTurnHeader) != "" {
-			respond(w, nil, queueScopeForbidden())
-			return
-		}
-		closeCancelledConnection(w, r)
-		turn, err = m.current(r.Context())
+		respond(w, nil, err)
+		return
 	}
+	if r.Method == http.MethodGet && r.URL.Path == sharedReplicaPath {
+		m.serveReplica(w, r)
+		return
+	}
+	closeCancelledConnection(w, r)
+	turn, err := m.current(r.Context())
 	if err != nil || !turn.ready {
 		reason := "turn_not_ready"
 		if r.Context().Err() != nil {
@@ -700,7 +664,6 @@ func (m *sharedQueueMember) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	proposal, mutation := sharedWorkerControl(r.URL.Path)
-	proposal, mutation = owner && proposal, owner && mutation
 	confirm := r.Method == http.MethodPost && r.URL.Path == sharedTurnPath
 	if (proposal || mutation || confirm) && r.Header.Get(sharedVerifyHeader) != sharedControlProtocol {
 		// Advertise the protocol so a worker can switch after a cutover.
@@ -725,10 +688,6 @@ func (m *sharedQueueMember) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if turn.owner != m.owner {
-		if !owner {
-			respond(w, nil, scopedCoordinatorRequired())
-			return
-		}
 		m.forward(w, r, turn)
 		return
 	}
@@ -765,7 +724,7 @@ func (m *sharedQueueMember) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	files := strings.HasPrefix(r.URL.Path, "/api/files/") && r.URL.Path != "/api/files/config"
 	extensions := r.URL.Path == "/api/extensions" && r.Method == http.MethodPost || strings.HasPrefix(r.URL.Path, "/api/extensions/")
-	if owner && (files || extensions) {
+	if files || extensions {
 		l.queue.mu.RLock()
 		ready := l.queue.sharedFilesReady()
 		l.queue.mu.RUnlock()
@@ -775,31 +734,6 @@ func (m *sharedQueueMember) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	l.api.ServeHTTP(w, r)
-}
-
-func (m *sharedQueueMember) authenticateScopedCoordinator(token string) error {
-	m.mu.Lock()
-	leader := m.leader
-	m.mu.Unlock()
-	// Followers have no live credential store. They can reject without
-	// borrowing an authority connection or forwarding the credential.
-	if leader == nil || leader.writer.disabled.Load() {
-		return scopedCoordinatorRequired()
-	}
-	scope := leader.queue.scopedCredentials.authenticate(token)
-	if scope == nil {
-		return queueAuthenticationRequired()
-	}
-	select {
-	case <-scope.revoked:
-		return queueAuthenticationRequired()
-	default:
-		return nil
-	}
-}
-
-func scopedCoordinatorRequired() *HTTPError {
-	return &HTTPError{Status: http.StatusServiceUnavailable, Code: scopedCoordinatorRequiredCode, Message: rejectionMessages[scopedCoordinatorRequiredCode]}
 }
 
 func (m *sharedQueueMember) forward(w http.ResponseWriter, r *http.Request, turn sharedQueueTurn) {

@@ -88,7 +88,7 @@ func RunSetup(signals context.Context, options SetupOptions, probe MachineProbe,
 	} else if c, err = planFreshInstall(ctx, options, probe, home, lookup); err != nil {
 		return err
 	}
-	for _, p := range []*string{&values.NAS, &values.ModelCatalog, &values.EnvironmentCatalog, &values.SharedAuthorityPasswordFile, &values.FileStore, &values.Checkpoints, &values.DB} {
+	for _, p := range []*string{&values.NAS, &values.EnvironmentCatalog, &values.SharedAuthorityPasswordFile, &values.FileStore, &values.Checkpoints, &values.DB} {
 		if *p != "" {
 			if *p, err = filepath.Abs(*p); err != nil {
 				return err
@@ -115,7 +115,6 @@ func RunSetup(signals context.Context, options SetupOptions, probe MachineProbe,
 		"db":                             func() { c.DB = values.DB },
 		"file-store-bytes":               func() { c.FileStoreBytes = values.FileStoreBytes },
 		"file-store-production-reserve":  func() { c.FileStoreProductionReserve = values.FileStoreProductionReserve },
-		"model-config":                   func() { c.ModelCatalog = values.ModelCatalog },
 		"environment-config": func() {
 			c.EnvironmentCatalog = values.EnvironmentCatalog
 			if installed == nil && c.EnvironmentCatalog != "" {

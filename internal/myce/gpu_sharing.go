@@ -163,11 +163,6 @@ func (q *Queue) gpuSharingCompetingCustody(m *Machine) bool {
 			return true
 		}
 	}
-	for _, slot := range q.s.ModelSlots {
-		if slotOnTarget(slot, m) && slotReservesMemory(slot) {
-			return true
-		}
-	}
 	return false
 }
 

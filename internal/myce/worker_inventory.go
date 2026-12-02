@@ -27,7 +27,7 @@ type MachineDevice struct {
 	pciFact               *pciAccelerator    // Physical facts from the shared probe.
 	pciAddress            string             // Local probe fact; never part of the queue protocol.
 	Attempts              []Execution        `json:"attempts,omitempty"`
-	Models                []ModelSlot        `json:"models,omitempty"`
+	RetiredModels         json.RawMessage    `json:"models,omitempty"` // Previous-release catalog engines (MY-69); ignored.
 	Releases              []HostRelease      `json:"releases,omitempty"`
 	ExtensionFingerprint  string             `json:"extension_fingerprint,omitempty"`
 	ExtensionReports      []json.RawMessage  `json:"extension_reports,omitempty"` // Previous-release workers; ignored.
@@ -646,8 +646,7 @@ func (w Worker) deviceEnvironment() (map[string]string, error) {
 	if w.DeviceBinding != "" {
 		selector = w.DeviceBinding
 	}
-	m, err := WithModelDevice(Model{}, w.Machine.GPU, selector)
-	return m.DeviceEnv, err
+	return deviceSelectionEnv(w.Machine.GPU, selector)
 }
 
 // Preserve IDs by identity. A changed XPU ordinal is withheld, never followed.

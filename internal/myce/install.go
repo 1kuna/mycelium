@@ -136,8 +136,6 @@ type ServiceConfig struct {
 
 	FileStoreBytes             int64 `json:"file_store_bytes"`
 	FileStoreProductionReserve int64 `json:"file_store_production_reserve"`
-	// Saved beside the config so the previous release's strict decoder can still start.
-	OutputDeliveryRoot string `json:"-"`
 
 	Version int `json:"version"`
 
@@ -198,9 +196,6 @@ type ServiceConfig struct {
 	Checkpoints            string    `json:"checkpoint_root"`
 	ModelRoot              string    `json:"model_root"`
 	SecretRoot             string    `json:"secret_root,omitempty"`
-	ModelCatalog           string    `json:"model_catalog"`
-	ModelListen            string    `json:"model_listen,omitempty"`
-	ModelAdvertise         string    `json:"model_advertise,omitempty"`
 	EnvironmentCatalog     string    `json:"environment_catalog"`
 	State                  string    `json:"state_dir"`
 	ModelCache             string    `json:"model_cache"`
@@ -372,9 +367,6 @@ func (c ServiceConfig) ServiceText() string {
 		return "[Unit]\nDescription=Mycelium " + c.Role + "\nAfter=network-online.target\n\n[Service]\n" + "ExecStart=:" + unitQuote(c.Binary) + " service --config " + unitQuote(c.Config) + " --" + argv + "\n" + settings + stopSettings + "Restart=on-failure\nRestartSec=3\nUMask=0077\n\n[Install]\nWantedBy=default.target\n"
 	}
 	vals := []string{c.Binary, "service", "--config", c.Config}
-	if c.Role == "queue" && c.OutputDeliveryRoot != "" {
-		vals = append(append(vals, "--"), c.Args()...)
-	}
 	args := ""
 	for _, v := range vals {
 		args += "<string>" + html.EscapeString(v) + "</string>"
@@ -778,6 +770,11 @@ func installWithFiles(ctx context.Context, c ServiceConfig, executable, token st
 	return err
 }
 
+// DefaultUploadSpoolBytes fills the saved upload_spool_bytes setting. The
+// model request spool it sized was removed (MY-69); the previous release's
+// installer still requires a positive value, so saved configs keep one.
+const DefaultUploadSpoolBytes int64 = 1<<53 - 1
+
 func ReadServiceConfig(path string) (ServiceConfig, error) {
 	c := ServiceConfig{ProductionInfrastructureRetries: DefaultProductionInfrastructureRetries, FileRetention: DefaultFileRetention, FileStoreBytes: 100 << 30, FileCacheBytes: 0}
 	b, e := os.ReadFile(path)
@@ -796,6 +793,9 @@ func ReadServiceConfig(path string) (ServiceConfig, error) {
 		DockerEndpoint      json.RawMessage `json:"docker_endpoint"`
 		ContainerRetention  json.RawMessage `json:"container_retention"`
 		OnboardingBenchmark json.RawMessage `json:"onboarding_benchmark"`
+		ModelCatalog        json.RawMessage `json:"model_catalog"`   // Removed (MY-69).
+		ModelListen         json.RawMessage `json:"model_listen"`    // Removed (MY-69).
+		ModelAdvertise      json.RawMessage `json:"model_advertise"` // Removed (MY-69).
 	}{ServiceConfig: &c}
 	e = decoder.Decode(&saved)
 	c.LegacyWorkerOptions = c.Role == "worker" && saved.OnboardingBenchmark != nil
@@ -807,17 +807,6 @@ func ReadServiceConfig(path string) (ServiceConfig, error) {
 	}
 	if e == nil && (c.Version < 0 || c.Version > 1) {
 		return c, errors.New("unsupported installed config version")
-	}
-	if e == nil && c.Role == "queue" {
-		b, err := os.ReadFile(queueOutputDeliverySettings(path))
-		switch {
-		case err == nil:
-			if json.Unmarshal(b, &c.OutputDeliveryRoot) != nil {
-				return c, errors.New("invalid saved output-delivery root")
-			}
-		case !errors.Is(err, os.ErrNotExist):
-			return c, err
-		}
 	}
 	return c, e
 }
@@ -923,12 +912,6 @@ func (c ServiceConfig) Args() []string {
 		args = []string{"join", "--memory-swap-max-bytes", strconv.FormatInt(c.MemorySwapMaxBytes, 10), "--name", c.Name, "--gpu", c.Detection.Platform, "--state-dir", c.State, "--checkpoint-root", c.Checkpoints, "--job-file-root", c.NAS, "--model-root", c.ModelRoot, "--model-cache", c.ModelCache, "--model-cache-bytes", strconv.FormatInt(c.ModelCacheBytes, 10), "--environment-root", c.EnvironmentRoot, "--environment-cache", c.EnvironmentCache, "--environment-cache-bytes", strconv.FormatInt(c.EnvironmentCacheBytes, 10)}
 	}
 	if c.Role == "worker" {
-		if c.ModelListen != "" {
-			args = append(args, "--model-listen", c.ModelListen)
-		}
-		if c.ModelAdvertise != "" {
-			args = append(args, "--model-advertise", c.ModelAdvertise)
-		}
 		if c.SecretRoot != "" {
 			args = append(args, "--secret-root", c.SecretRoot)
 		}
@@ -960,7 +943,7 @@ func (c ServiceConfig) Args() []string {
 		// Always rendered: a saved zero means retain until release, not the default.
 		args = append(args, "--file-retention", c.FileRetention.String())
 		args = append(args, "--file-store-bytes", strconv.FormatInt(c.FileStoreBytes, 10), "--file-store-production-reserve", strconv.FormatInt(c.FileStoreProductionReserve, 10))
-		for _, v := range [][2]string{{"--project-config", c.ProjectConfig}, {"--host-config", c.HostConfig}, {"--upload-spool-dir", c.UploadSpoolDir}, {"--file-store", c.FileStore}, {"--output-delivery-root", c.OutputDeliveryRoot}} {
+		for _, v := range [][2]string{{"--project-config", c.ProjectConfig}, {"--host-config", c.HostConfig}, {"--upload-spool-dir", c.UploadSpoolDir}, {"--file-store", c.FileStore}} {
 			if v[1] != "" {
 				args = append(args, v[0], v[1])
 			}
@@ -983,9 +966,6 @@ func (c ServiceConfig) Args() []string {
 		if c.Device != "" {
 			args = append(args, "--device", c.Device)
 		}
-	}
-	if c.ModelCatalog != "" {
-		args = append(args, "--model-config", c.ModelCatalog)
 	}
 	if c.EnvironmentCatalog != "" {
 		args = append(args, "--environment-config", c.EnvironmentCatalog)

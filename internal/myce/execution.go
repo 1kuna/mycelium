@@ -60,7 +60,7 @@ type ResourceNeeds struct {
 	MinDeviceMemoryGB float64       `json:"min_device_memory_gb,omitempty" yaml:"min_device_memory_gb,omitempty"`
 	MinCPUCores       int           `json:"min_cpu_cores,omitempty" yaml:"min_cpu_cores,omitempty"`
 	Platform          Platform      `json:"platform" yaml:"platform"`
-	Model             string        `json:"model,omitempty" yaml:"model,omitempty"`
+	Model             string        `json:"model,omitempty" yaml:"model,omitempty"` // Removed catalog model (MY-69); refused at submission for one release.
 }
 
 type ExecutionSpec struct {

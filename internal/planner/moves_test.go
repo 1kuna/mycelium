@@ -43,18 +43,3 @@ func TestCardReleaseUsesFewestExactStops(t *testing.T) {
 		t.Fatalf("pending stop should supply identical room: %+v", p)
 	}
 }
-
-func TestCardReleaseKeepsActiveCallsWhenAnotherSlotFits(t *testing.T) {
-	active := ReleaseCandidate{Move: Move{Slot: "active"}, MemoryGB: 6, ActiveCalls: true}
-	idle := ReleaseCandidate{Move: Move{Slot: "idle"}, MemoryGB: 4}
-	request := CardRelease{RequiredGB: 4, Candidates: []ReleaseCandidate{active, idle}}
-	p := Place(Snapshot{CardRelease: &request}, &testClock{})
-	if len(p.Moves) != 1 || p.Moves[0].Slot != idle.Slot {
-		t.Fatalf("idle slot covers the release: %+v", p)
-	}
-	request.RequiredGB = 6
-	p = Place(Snapshot{CardRelease: &request}, &testClock{})
-	if len(p.Moves) != 1 || p.Moves[0].Slot != active.Slot {
-		t.Fatalf("one active slot covers the release: %+v", p)
-	}
-}

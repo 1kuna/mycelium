@@ -163,9 +163,6 @@ func (q *Queue) attemptFilesDispositionWithReleaseCheck(r AttemptFilesRequest, r
 		}
 		return AttemptFilesDisposition{Reclaim: true, Reason: "superseded_attempt"}
 	}
-	if deliveryPending(j) {
-		return keep("pending_delivery")
-	}
 	if j.Attempt == r.Attempt && j.Machine == r.Machine && j.State == "succeeded" {
 		return AttemptFilesDisposition{Reclaim: true, Reason: "accepted_result"}
 	}

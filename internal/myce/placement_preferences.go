@@ -16,7 +16,7 @@ func hardPlacementReason(reason string) bool {
 
 func (s Spec) hardHostPin() bool {
 	// Exact-machine system probes must run on the machine being tested.
-	return s.leaseStage || hardPlacementReason(s.RequirementReasons["host"]) ||
+	return hardPlacementReason(s.RequirementReasons["host"]) ||
 		s.Name == fleetStartProbeName && s.Project == "mycelium" && s.Class == "maintenance" ||
 		len(s.AllowedMachines)+len(s.ExcludedMachines) > 0 && workerLocalPlacementPath(s) != ""
 }

@@ -71,11 +71,11 @@ func (w Worker) prepareVariantExecution(j *Job) (map[string]string, error) {
 	}
 	env := map[string]string{"PYTHONDONTWRITEBYTECODE": "1", "MYCE_DEVICE": ExtensionDevice(w.Machine.GPU), "MYCE_PLATFORM": w.Machine.GPU, "MYCE_DEVICES": w.Machine.Device, "MYCE_WORK": j.Spec.workType()}
 	if w.Machine.Device != "" || w.Machine.GPU == "cpu" {
-		model, err := WithModelDevice(Model{}, w.Machine.GPU, w.Machine.Device)
+		selection, err := deviceSelectionEnv(w.Machine.GPU, w.Machine.Device)
 		if err != nil {
 			return nil, err
 		}
-		for k, v := range model.DeviceEnv {
+		for k, v := range selection {
 			env[k] = v
 		}
 	}

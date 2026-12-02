@@ -19,11 +19,11 @@ type NodeRuntime struct {
 	Dev      DevConfig
 
 	SharedQueueProof                        bool
-	EnvironmentFile, ModelFile              string
+	EnvironmentFile                         string
 	GPU, HostID, ExtensionRoot, JobFileRoot string
-	Heartbeat, ModelIdle, ModelWait         time.Duration
+	Heartbeat                               time.Duration
 	EnvironmentLimit                        int64
-	Environments, Models                    []string
+	Environments                            []string
 }
 
 func (opts NodeRuntime) Start(ctx context.Context, command string, positionals int, explicit map[string]bool, out, notice io.Writer) error {
@@ -117,16 +117,6 @@ func (opts NodeRuntime) Start(ctx context.Context, command string, positionals i
 		}
 	}
 
-	mc, err := ReadModels(opts.ModelFile)
-	if err != nil {
-		return err
-	}
-	if opts.ModelIdle > 0 {
-		mc.Idle = opts.ModelIdle
-	}
-	if opts.ModelWait > 0 {
-		mc.Wait = opts.ModelWait
-	}
 	hosts, err := ReadHostPolicies(queue.HostConfigPath)
 	if err != nil {
 		return err
@@ -150,11 +140,11 @@ func (opts NodeRuntime) Start(ctx context.Context, command string, positionals i
 		if err != nil {
 			return err
 		}
-		dev.HostPolicies, dev.EnvironmentConfig, dev.ModelConfig = hosts, ec, mc
+		dev.HostPolicies, dev.EnvironmentConfig = hosts, ec
 		dev.Address, dev.Database, dev.Checkpoints, dev.Token = queue.Address, queue.Database, queue.Checkpoints, queue.Token
-		dev.GPU, dev.HostID, dev.Environments, dev.Models = opts.GPU, opts.HostID, opts.Environments, opts.Models
+		dev.GPU, dev.HostID, dev.Environments = opts.GPU, opts.HostID, opts.Environments
 		dev.FileStore, dev.FileStoreLimit, dev.FileStoreProductionReserve = queue.FileStore, queue.FileStoreBytes, queue.FileStoreProductionReserve
-		dev.FileRetention, dev.NASCheckpoints, dev.OutputDeliveryRoot = queue.FileRetention, explicit["checkpoints"], queue.OutputDeliveryRoot
+		dev.FileRetention, dev.NASCheckpoints = queue.FileRetention, explicit["checkpoints"]
 		dev.ExtensionRoot, dev.JobFileRoot, dev.EnvironmentCacheLimit = opts.ExtensionRoot, opts.JobFileRoot, opts.EnvironmentLimit
 		dev.ProductionInfrastructureRetries, dev.Interval = &queue.ProductionRetries, opts.Heartbeat
 		return dev.Serve(ctx, out)
@@ -163,13 +153,13 @@ func (opts NodeRuntime) Start(ctx context.Context, command string, positionals i
 			return errors.New("queue accepts flags only")
 		}
 		queue.NASConfigured = explicit["checkpoints"]
-		queue.HostPolicies, queue.Environments, queue.Models = hosts, ec, mc
+		queue.HostPolicies, queue.Environments = hosts, ec
 		return queue.Serve(ctx, out, notice)
 	case "join":
 		worker.Invitation, worker.QueueAddressExplicit, worker.ExplicitGPUOptions = invitation, explicit["queue"], explicit
 		w.ExtensionRoot, w.JobFileRoot, w.EnvironmentLimit = opts.ExtensionRoot, opts.JobFileRoot, opts.EnvironmentLimit
-		w.LogRetention, w.SuperviseProcess, w.Interval, w.ModelConfig, w.Client = queue.LogRetention, true, opts.Heartbeat, mc, client
-		m.HostID, m.GPU, m.Environments, m.Models = opts.HostID, opts.GPU, opts.Environments, opts.Models
+		w.LogRetention, w.SuperviseProcess, w.Interval, w.Client = queue.LogRetention, true, opts.Heartbeat, client
+		m.HostID, m.GPU, m.Environments = opts.HostID, opts.GPU, opts.Environments
 		return worker.Run(ctx, out, notice)
 	default:
 		return fmt.Errorf("unknown command %q", command)
@@ -185,8 +175,8 @@ func RuntimeServiceDefaults() ServiceConfig {
 	}
 	return ServiceConfig{
 		Name: host, HostID: host, Queue: queue, JoiningFile: os.Getenv("MYCE_JOINING_FILE"),
-		Listen: "127.0.0.1:7331", DB: "myce-state/myce.db", ModelListen: "127.0.0.1:0",
-		LogRetention: DefaultLogRetention, UploadSpoolBytes: DefaultUploadSpoolBytes,
+		Listen: "127.0.0.1:7331", DB: "myce-state/myce.db",
+		LogRetention:   DefaultLogRetention,
 		FileStoreBytes: 100 << 30, ModelCacheBytes: 100 << 30, Heartbeat: time.Second,
 		Detection: Detection{MemoryMode: "auto"}, ProductionInfrastructureRetries: DefaultProductionInfrastructureRetries,
 		RestartGrace: RestartGrace,
@@ -206,10 +196,7 @@ func (opts *NodeRuntime) applyServiceSettings() {
 	queue.Database = c.DB
 	queue.SharedAuthority = c.SharedAuthority
 	queue.SharedAuthorityPasswordFile = c.SharedAuthorityPasswordFile
-	queue.UploadSpoolDir = c.UploadSpoolDir
 	queue.LogRetention = c.LogRetention
-	queue.UploadSpoolBytes = c.UploadSpoolBytes
-	queue.OutputDeliveryRoot = c.OutputDeliveryRoot
 	queue.FileStore = c.FileStore
 	queue.FileStoreProductionReserve = c.FileStoreProductionReserve
 	queue.FileStoreBytes = c.FileStoreBytes
@@ -245,9 +232,6 @@ func (opts *NodeRuntime) applyServiceSettings() {
 	w.EnvironmentSourceRoot = c.EnvironmentRoot
 	w.EnvironmentRoot = c.EnvironmentCache
 	opts.EnvironmentLimit = c.EnvironmentCacheBytes
-	opts.ModelFile = c.ModelCatalog
-	w.ModelListen = c.ModelListen
-	w.ModelAdvertise = c.ModelAdvertise
 	w.Enrollment = c.Enrollment
 	w.DailyUse = c.DailyUse
 	w.Laptop = c.Laptop

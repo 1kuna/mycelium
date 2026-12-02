@@ -19,8 +19,7 @@ type PhysicalStorageStatus struct {
 	SampledAt            time.Time            `json:"sampled_at"`
 	DiskFreeBytes        uint64               `json:"disk_free_bytes"`
 	RemainingUploadBytes uint64               `json:"remaining_upload_bytes"`
-	ReservedOutputBytes  uint64               `json:"reserved_output_bytes"`
-	UncommittedBytes     uint64               `json:"uncommitted_bytes" jsonschema:"description=Upper bound only: physical free minus remaining tus lengths and known output commitments. Excludes unqualified control expansion and worker backing; not usable for protected admission."`
+	UncommittedBytes     uint64               `json:"uncommitted_bytes" jsonschema:"description=Upper bound only: physical free minus remaining tus lengths. Excludes unqualified control expansion and worker backing; not usable for protected admission."`
 	ProtectedFreeBytes   uint64               `json:"protected_free_bytes"`
 	Control              ControlStorageStatus `json:"control"`
 	UploadMetadataBytes  uint64               `json:"upload_metadata_bytes"`
@@ -73,8 +72,7 @@ func storageAllocation(ctx context.Context, path string, optional bool, seen map
 
 func (s *FileStore) physicalStorageStatus(ctx context.Context, status FileStoreStatus, payloads map[string]storedPayload, now time.Time) *PhysicalStorageStatus {
 	v := &PhysicalStorageStatus{Mode: "shadow", SampledAt: now, DiskFreeBytes: status.DiskFreeBytes,
-		ReservedOutputBytes: status.ReservedOutputBytes,
-		Qualification:       "unqualified: native write denial, control expansion/reserves, worker custody backing and write confinement require proof"}
+		Qualification: "unqualified: native write denial, control expansion/reserves, worker custody backing and write confinement require proof"}
 	if status.Error != "" {
 		v.Error = "physical storage accounting unavailable"
 		return v
@@ -82,8 +80,7 @@ func (s *FileStore) physicalStorageStatus(ctx context.Context, status FileStoreS
 	for _, p := range payloads {
 		v.RemainingUploadBytes = addDiskBytes(v.RemainingUploadBytes, p.Size-p.Written)
 	}
-	remaining := addDiskBytes(v.RemainingUploadBytes, v.ReservedOutputBytes)
-	v.UncommittedBytes = v.DiskFreeBytes - min(v.DiskFreeBytes, remaining)
+	v.UncommittedBytes = v.DiskFreeBytes - min(v.DiskFreeBytes, v.RemainingUploadBytes)
 	// A fixed set of SQLite files, and metadata for uploads already inventoried
 	// by capacity(). No directory traversal or hashing, and no q.mu held here.
 	seen := map[[2]uint64]bool{}

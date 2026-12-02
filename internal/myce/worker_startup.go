@@ -86,9 +86,6 @@ func (s WorkerStartup) Run(ctx context.Context, out, errOut io.Writer) error {
 	if w.Interval <= 0 {
 		return errors.New("heartbeat must be positive")
 	}
-	if w.CopyParallel < 1 {
-		return errors.New("model-copy-parallel must be positive")
-	}
 	if s.Invitation != nil {
 		explicit := ""
 		if s.QueueAddressExplicit {

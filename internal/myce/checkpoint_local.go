@@ -140,7 +140,7 @@ func checkpointMirrorJob(j *Job, m *CheckpointMirror) *Job {
 	for name := range m.Checkpoint.Files {
 		outputs[name] = m.Prefix
 	}
-	return &Job{ID: j.ID, Attempt: m.Delivery.Attempt, Machine: m.Delivery.Machine, Session: m.Delivery.Session, State: "succeeded", Spec: Spec{OutputDelivery: asyncNAS, Outputs: outputs}, OutputRefs: m.Checkpoint.Files, Delivery: m.Delivery}
+	return &Job{ID: j.ID, Attempt: m.Delivery.Attempt, Machine: m.Delivery.Machine, Session: m.Delivery.Session, State: "succeeded", Spec: Spec{Outputs: outputs}, OutputRefs: m.Checkpoint.Files, mirror: m.Delivery}
 }
 func checkpointMirrorsPending(j *Job) bool {
 	for _, m := range j.CheckpointMirrors {
@@ -153,9 +153,6 @@ func checkpointMirrorsPending(j *Job) bool {
 func (q *Queue) deliveryJobs() []*Job {
 	var jobs []*Job
 	for _, j := range q.liveJobs() {
-		if deliveryPending(j) {
-			jobs = append(jobs, j)
-		}
 		for _, m := range j.CheckpointMirrors {
 			if m.Delivery.State != "verified" {
 				jobs = append(jobs, checkpointMirrorJob(j, m))
@@ -170,10 +167,10 @@ func (q *Queue) deliveryView(snapshot *Job, touch bool) *Job {
 	if touch {
 		j = q.touchJob(snapshot.ID)
 	}
-	if j == nil || !isCheckpointMirror(snapshot.Delivery) {
+	if j == nil || !isCheckpointMirror(snapshot.mirror) {
 		return j
 	}
-	key := checkpointMirrorKey(snapshot.Attempt, snapshot.Delivery.Generation)
+	key := checkpointMirrorKey(snapshot.Attempt, snapshot.mirror.Generation)
 	m := j.CheckpointMirrors[key]
 	if m == nil {
 		return nil
@@ -181,10 +178,10 @@ func (q *Queue) deliveryView(snapshot *Job, touch bool) *Job {
 	return checkpointMirrorJob(j, m)
 }
 func (q *Queue) deliveryPath(j *Job) string {
-	if isCheckpointMirror(j.Delivery) {
+	if isCheckpointMirror(j.mirror) {
 		return q.root
 	}
-	return q.deliveryRoot
+	return ""
 }
 
 func localFirstProgress(root string) (int64, error) {

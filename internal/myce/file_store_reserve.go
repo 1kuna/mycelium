@@ -105,27 +105,26 @@ func (q *Queue) checkFileStoreAttempt(ctx context.Context) error {
 	_, err = q.fileStoreAttemptJob(ctx, false)
 	return err
 }
-func (q *Queue) nonProductionFileStoreFree(status FileStoreStatus, productionReserved uint64) uint64 {
+func (q *Queue) nonProductionFileStoreFree(status FileStoreStatus) uint64 {
 	reserve := uint64(q.fileStoreProductionReserve)
-	uncommitted := reserve - min(reserve, productionReserved)
-	return status.FreeBytes - min(status.FreeBytes, uncommitted)
+	return status.FreeBytes - min(status.FreeBytes, reserve)
 }
 
-// Production output commitments back the reserve; only its uncommitted
-// remainder is withheld. Disk inventory always precedes this metadata check.
-func (q *Queue) fileStoreReserveRefusal(status FileStoreStatus, need, growth, productionReserved uint64, production bool) error {
+// Non-production writes leave the production reserve free. Disk inventory
+// always precedes this metadata check.
+func (q *Queue) fileStoreReserveRefusal(status FileStoreStatus, need, growth uint64, production bool) error {
 	if err := fileStoreRefusal(status, need); err != nil {
 		if h, ok := err.(*HTTPError); ok && h.Code == "file_store_capacity" {
-			h.Cause = q.capacityCause(status, fileCapacityBacking, need, growth, productionReserved, production)
+			h.Cause = q.capacityCause(status, fileCapacityBacking, need, growth, production)
 		}
 		return err
 	}
 	if growth == 0 || production {
 		return nil
 	}
-	available := q.nonProductionFileStoreFree(status, productionReserved)
+	available := q.nonProductionFileStoreFree(status)
 	if need > available {
-		cause := q.capacityCause(status, fileCapacityProduction, need, growth, productionReserved, production)
+		cause := q.capacityCause(status, fileCapacityProduction, need, growth, production)
 		cause.FileCapacity.AvailableBytes = available
 		return &HTTPError{Cause: cause, Status: http.StatusInsufficientStorage, Code: "file_store_capacity", Message: fmt.Sprintf("queue-file-store: need=%d bytes non_production_free=%d bytes free=%d bytes; production reserve=%d bytes (--file-store-production-reserve) withholds the rest; production and unidentified legacy writes may use the reserve%s", need, available, status.FreeBytes, q.fileStoreProductionReserve, status.capacityBound())}
 	}
@@ -155,28 +154,7 @@ func (q *Queue) fileStoreWriteClass(ctx context.Context, files FileManifest, gro
 		}
 		return production, true, nil
 	}
-	// Old async workers declare their exact identities before uploading them.
-	// Known experiment identities cannot fall through to the legacy exception.
-	allKnown := len(files) > 0
-	for _, ref := range files {
-		known, prod := false, false
-		for _, j := range q.liveJobs() {
-			if terminal(j.State) || cancelled(j) || j.OutputAdmissionPending {
-				continue
-			}
-			for _, pending := range j.PendingOutputRefs {
-				if pending == ref {
-					known = true
-					prod = prod || q.priorityMatch(j.Spec).Tier == "production"
-				}
-			}
-		}
-		if known && !prod {
-			return false, true, nil
-		}
-		allKnown = allKnown && known
-	}
-	return true, allKnown, nil
+	return true, false, nil
 }
 
 // Return only the unidentified portion admitted across the production floor.
@@ -204,8 +182,7 @@ func (q *Queue) admitFileUpload(ctx context.Context, status FileStoreStatus, pro
 // Caller holds q.mu; all work here is queue metadata and in-memory accounting.
 func (q *Queue) fileUploadAdmission(ctx context.Context, status FileStoreStatus, projected map[string]storedPayload, files FileManifest, need, growth uint64) (uint64, error) {
 	production, identified, classErr := q.fileStoreWriteClass(ctx, files, growth)
-	reserved := q.outputReservationsFor(projected, "", true)
-	refusal := q.fileStoreAdmissionRefusal(ctx, status, projected, need, growth, reserved, production)
+	refusal := q.fileStoreAdmissionRefusal(ctx, status, projected, need, growth, production)
 	if h, ok := refusal.(*HTTPError); ok && h.Cause != nil {
 		h.Cause.FileCapacity.Identified = &identified
 	}
@@ -222,7 +199,7 @@ func (q *Queue) fileUploadAdmission(ctx context.Context, status FileStoreStatus,
 	}
 	var ordinary uint64
 	if !identified {
-		available := q.nonProductionFileStoreFree(status, reserved)
+		available := q.nonProductionFileStoreFree(status)
 		ordinary = min(growth, need-min(need, available))
 	}
 	if classErr != nil {
@@ -240,7 +217,7 @@ func (q *Queue) admitFileCreation(ctx context.Context, view *fileCapacitySnapsho
 	status, payloads := view.current()
 	growth := uint64(ref.SizeBytes) - min(uint64(ref.SizeBytes), payloads[ref.SHA256].Size)
 	payloads[ref.SHA256] = storedPayload{Size: uint64(ref.SizeBytes)}
-	need := addDiskBytes(growth, q.outputReservations(payloads, ""))
+	need := growth
 	files := FileManifest{"upload": ref}
 	ordinary, err := q.fileUploadAdmission(ctx, status, payloads, files, need, growth)
 	if err == nil {
@@ -258,18 +235,18 @@ func (q *Queue) admitFileCreation(ctx context.Context, view *fileCapacitySnapsho
 
 // Use the same combined reserve pools for upload, submit and retry admission.
 // The inventory is detached; caller holds q.mu only for metadata checks.
-func (q *Queue) fileStoreAdmissionRefusal(ctx context.Context, status FileStoreStatus, payloads map[string]storedPayload, need, growth, productionReserved uint64, production bool) error {
-	if err := q.fileStoreReserveRefusal(status, need, growth, productionReserved, production); err != nil {
+func (q *Queue) fileStoreAdmissionRefusal(ctx context.Context, status FileStoreStatus, payloads map[string]storedPayload, need, growth uint64, production bool) error {
+	if err := q.fileStoreReserveRefusal(status, need, growth, production); err != nil {
 		return bindCapacityContext(ctx, err)
 	}
 	original := status
 	if !production {
-		status.FreeBytes = q.nonProductionFileStoreFree(status, productionReserved)
+		status.FreeBytes = q.nonProductionFileStoreFree(status)
 	}
 	err := q.projectFileReservationRefusal(ctx, status, payloads, need, growth)
 	if h, ok := err.(*HTTPError); ok && h.Cause != nil {
 		e := h.Cause.FileCapacity
-		base := q.capacityCause(original, fileCapacityProject, need, growth, productionReserved, production).FileCapacity
+		base := q.capacityCause(original, fileCapacityProject, need, growth, production).FileCapacity
 		base.ProjectWithheldBytes, base.AvailableBytes = e.ProjectWithheldBytes, e.AvailableBytes
 		h.Cause.FileCapacity = base
 	}

@@ -114,32 +114,32 @@ func (q *Queue) refreshHostMemory() {
 
 // Plan releases first. Never credit stopping/draining work as free until its
 // acknowledgement arrives. GPU releases are local; RAM releases may be on any
-// card on the same physical host. Pins and failed unloads remain protected.
-func (q *Queue) hostReleases(m *Machine, gpu, host float64, priority string, identity ...Spec) ([]*Job, []*ModelSlot, bool) {
+// card on the same physical host.
+func (q *Queue) hostReleases(m *Machine, gpu, host float64, priority string, identity ...Spec) ([]*Job, bool) {
 	demand := priorityDemand(priority, identity)
-	return q.hostReleasesWithVictims(m, gpu, host, demand, nil, nil, false, nil, func(j *Job) bool { return q.batchPreemptible(j, demand) })
+	return q.hostReleasesWithVictims(m, gpu, host, demand, nil, false, nil, func(j *Job) bool { return q.batchPreemptible(j, demand) })
 }
 
 // hostReleasesWithVictims plans the releases that make room for a demand on
 // m's host: RAM through hostRoomAfter, cores through cpuAfterReleases. The
 // caller's already planned releases are credited the same way, once.
-func (q *Queue) hostReleasesWithVictims(m *Machine, gpu, host float64, demand Spec, releasedJobs map[*Job]bool, releasedSlots map[*ModelSlot]bool, releasePreparation bool, pooledReclaim *placementPlan, canStop func(*Job) bool) ([]*Job, []*ModelSlot, bool) {
+func (q *Queue) hostReleasesWithVictims(m *Machine, gpu, host float64, demand Spec, releasedJobs map[*Job]bool, releasePreparation bool, pooledReclaim *placementPlan, canStop func(*Job) bool) ([]*Job, bool) {
 	// Preserve the worker's admission facts. The planner may project release
 	// capacity but can't authorize an offer until the exact release arrives.
 	if host == 0 && (strings.HasPrefix(m.MemoryEnforcement, "memory ceilings enforced") || m.HostMemoryBudgetGB > 0 || m.EffectiveHostMemoryBudgetGB > 0) {
-		return nil, nil, false
+		return nil, false
 	}
 	if host > 0 && (!m.HostMemoryMeasured || m.HostMemoryError != "") {
-		return nil, nil, false
+		return nil, false
 	}
 	cores := demand.Needs.cores()
 	if !m.cpuLedger && !cpuAllocationFits(m, cores) ||
 		m.cpuLedger && (m.CapabilityProfile == nil || m.CapabilityProfile.LogicalCPUs <= 0 || m.CPUCapacityReason != "" || cores > m.EffectiveCPUCores) {
-		return nil, nil, false
+		return nil, false
 	}
 	room := m.FreeHostMemoryGB - m.hostReservationDebtGB
 	h := planner.HostRelease{FreeGB: room, RAMCapacityGB: m.HostAvailableMemoryGB, CoreCapacity: m.EffectiveCPUCores,
-		AlreadyReleasing: len(releasedJobs)+len(releasedSlots) > 0}
+		AlreadyReleasing: len(releasedJobs) > 0}
 	if m.cpuLedger {
 		h.CoreDeficit = max(0, m.CPUInUseCores+cores-m.EffectiveCPUCores)
 	}
@@ -152,11 +152,8 @@ func (q *Queue) hostReleasesWithVictims(m *Machine, gpu, host float64, demand Sp
 	for j := range releasedJobs {
 		h.FreeGB += q.jobRelease(m, j)
 	}
-	for s := range releasedSlots {
-		h.FreeGB += q.slotRelease(m, s)
-	}
 	if (host == 0 || h.FreeGB >= h.NeedGB) && h.CoreDeficit == 0 {
-		return nil, nil, true
+		return nil, true
 	}
 	h.PoolReclaim = pooledReclaim != nil && h.FreeGB < h.NeedGB
 
@@ -168,7 +165,7 @@ func (q *Queue) hostReleasesWithVictims(m *Machine, gpu, host float64, demand Sp
 			h.BuildHandBack[p.Machine] = 0
 		}
 	}
-	jobs, slots := make(map[string]*Job), make(map[string]*ModelSlot)
+	jobs := make(map[string]*Job)
 	for _, j := range q.liveJobs() {
 		owner := q.planningAllocationMachine(q.s.Machines[j.Machine], j.AllocatedDevices)
 		if releasedJobs[j] || j.ReleaseConfirmed || owner == nil || hostID(owner) != hostID(m) || j.State != "running" && j.State != "stopping" {
@@ -191,23 +188,6 @@ func (q *Queue) hostReleasesWithVictims(m *Machine, gpu, host float64, demand Sp
 		h.Candidates = append(h.Candidates, v)
 		jobs[v.ID] = j
 	}
-	for _, s := range q.s.ModelSlots {
-		owner := slotMachine(q.s.Machines[s.Machine], s)
-		if releasedSlots[s] || !slotReservesMemory(s) || owner == nil || hostID(owner) != hostID(m) {
-			continue
-		}
-		if count, tracked := h.BuildHandBack[s.Machine]; tracked {
-			h.BuildHandBack[s.Machine] = count + 1
-		}
-		if owner.Gone || !q.slotReclaimableFor(s, demand) {
-			continue
-		}
-		v := planner.HostReleaseCandidate{ID: "slot/" + slotKey(s.Machine, s.Model, s.Device), Machine: s.Machine,
-			Tier: planner.Tier(-q.priorityMatch(q.slotSpec(s)).Index), RAM: q.slotRelease(m, s), Cores: 1, Calls: s.InFlight, Engine: true,
-			Stopping: s.State == "draining" || s.State == "unloading"}
-		h.Candidates = append(h.Candidates, v)
-		slots[v.ID] = s
-	}
 	if h.PoolReclaim {
 		if ledger := q.hostMemoryLedgers[m.ID]; ledger != nil && ledger.AvailableKnown {
 			reclaimable := h.FreeGB - room
@@ -220,32 +200,21 @@ func (q *Queue) hostReleasesWithVictims(m *Machine, gpu, host float64, demand Sp
 	}
 	result := planner.Place(planner.Snapshot{HostRelease: &h}, q.clock).HostRelease
 	if result == nil {
-		return nil, nil, false
+		return nil, false
 	}
 	if h.PoolReclaim {
 		pooledReclaim.poolReclaim, pooledReclaim.poolRecheck = true, result.Recheck
 	}
 	var chosenJobs []*Job
-	var chosenSlots []*ModelSlot
 	for _, id := range result.Stops {
-		if j := jobs[id]; j != nil {
-			chosenJobs = append(chosenJobs, j)
-		} else {
-			chosenSlots = append(chosenSlots, slots[id])
-		}
+		chosenJobs = append(chosenJobs, jobs[id])
 	}
-	return chosenJobs, chosenSlots, true
+	return chosenJobs, true
 }
 
 func (q *Queue) reclaimableGPUMemory(m *Machine, priority string, identity ...Spec) float64 {
 	demand := priorityDemand(priority, identity)
 	room := m.FreeMemoryGB
-	for _, s := range q.s.ModelSlots {
-		if slotOnTarget(s, m) && q.slotReclaimableFor(s, demand) {
-			model, _ := q.model(s.Model)
-			room += model.MemoryGB
-		}
-	}
 	for _, j := range q.liveJobs() {
 		if batchOnTarget(j, m) && q.batchPreemptible(j, demand) {
 			room += deviceShareGB(j)

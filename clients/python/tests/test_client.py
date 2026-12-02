@@ -195,21 +195,6 @@ class ClientTests(unittest.TestCase):
             with self.assertRaises(http.client.IncompleteRead):
                 client.wait("job")
 
-    def test_scoped_coordinator_refusal_is_not_retried(self):
-        client = Client(token="fixture")
-        code = "scoped_coordinator_required"
-        for method in ("GET", "HEAD"):
-            with self.subTest(method=method):
-                body = json.dumps({"code": code, "error": "use the coordinator"}).encode() if method == "GET" else b""
-                response = HTTPError("http://queue/api/status", 503, "Service Unavailable",
-                                     {"X-Myce-Error-Code": code}, Reply(body))
-                with patch.object(client, "_urlopen", side_effect=response) as opened, patch(
-                        "mycelium.client.time.sleep", side_effect=AssertionError("follower refusal was retried")):
-                    with self.assertRaises(APIError) as caught:
-                        client._call(method, "/api/status")
-                self.assertEqual((caught.exception.status, caught.exception.code), (503, code))
-                opened.assert_called_once()
-
     def test_installed_libressl_requires_openssl(self):
         with patch("ssl.OPENSSL_VERSION", "LibreSSL 2.8.3"):
             with patch("mycelium.installed.installed_authority") as authority:
@@ -317,19 +302,6 @@ class ClientTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "requires yield_"):
             client.pause("job", reason="capacity", confirm_restart=True)
 
-    def test_production_lease_requests(self):
-        client = Client(token="test-only")
-        stage = {"needs": {"memory_gb": 8, "platform": {"required": ["cuda"]}}}
-        with patch.object(client, "_call", return_value={"leases": [{"key": "run/1"}]}) as call:
-            client.open_production_lease("render", "run-1", "2h", [stage])
-            self.assertEqual(call.call_args.args, ("POST", "/api/production-leases",
-                             {"project": "render", "key": "run-1", "ttl": "2h", "stages": [stage]}))
-            client.close_production_lease("render", "run 1")
-            self.assertEqual(call.call_args.args, ("DELETE", "/api/production-leases/render/run%201"))
-            self.assertEqual(client.production_leases(), [{"key": "run/1"}])
-
-
-
     def test_log_pages_and_terminal_drain(self):
         client = Client(token="test-only")
         page = [{"seq": n, "attempt": 1, "text": str(n)} for n in range(1, 257)]
@@ -343,11 +315,9 @@ class ClientTests(unittest.TestCase):
 
     def test_optional_imports_are_lazy(self):
         client = Client(token="test-only")
-        with patch.dict(sys.modules, {"yaml": None, "openai": None}):
+        with patch.dict(sys.modules, {"yaml": None}):
             with self.assertRaisesRegex(ImportError, "yaml"):
                 client.submit_yaml("name: test")
-            with self.assertRaisesRegex(ImportError, "openai"):
-                client.openai(project="test")
 
 
 class LocalFirstCheckpointTests(unittest.TestCase):
@@ -947,91 +917,6 @@ entries:
             Client(self.client.url, "wrong").status()
         self.assertEqual(caught.exception.status, 401)
 
-    def test_scoped_credential_file_cli_and_python(self):
-        with tempfile.TemporaryDirectory(dir=self.root) as directory:
-            home = Path(directory)
-            path = home / "credential"
-            binary = self.root / "myce"
-            owner = {**os.environ, "HOME": directory, "MYCE_QUEUE": self.client.url,
-                     "MYCE_TOKEN": "dev-token"}
-            for name in ("MYCE_PROJECT_TOKEN_FILE", "MYCE_JOINING_FILE", "MYCE_DEV_SESSION_ROOT"):
-                owner.pop(name, None)
-
-            def cli(args, authority):
-                return subprocess.run([str(binary), *args], capture_output=True,
-                                      text=True, timeout=15, env=authority)
-
-            issue = cli(["credential", "issue", "--project", "alpha",
-                         "--capabilities", "read,control", "--out", str(path)], owner)
-            self.assertEqual(issue.returncode, 0, "credential issuance failed")
-            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
-            token = path.read_text().strip()
-            self.assertTrue(token and token not in issue.stdout + issue.stderr,
-                            "credential leaked in issuance output")
-            receipt = json.loads(issue.stdout)
-            self.assertEqual(set(receipt), {"id"})
-            service = {**owner, "MYCE_PROJECT_TOKEN_FILE": str(path)}
-            service.pop("MYCE_TOKEN")
-            with patch.dict(os.environ, service, clear=True):
-                scoped = Client(poll_interval=0.05)
-            command = [sys.executable, "-c", "print('never')"]
-            own_spec = self.spec(command, project="alpha", allowed_machines=["absent"])
-            with self.assertRaises(APIError) as caught:
-                scoped.submit(own_spec)
-            self.assertEqual(caught.exception.status, 403)
-            own = self.client.submit(own_spec)
-            other = self.client.submit(self.spec(command, project="bravo", allowed_machines=["absent"]))
-            self.addCleanup(self.client.cancel, other["id"])
-            status = cli(["status", "--json"], service)
-            self.assertEqual(status.returncode, 0, status.stderr)
-            snapshot = json.loads(status.stdout)
-            self.assertEqual(set(snapshot), {"now", "jobs", "jobs_page"})
-            self.assertEqual(snapshot["jobs_page"], {})
-            self.assertEqual([job["id"] for job in snapshot["jobs"]], [own["id"]])
-            with self.assertRaises(APIError) as caught:
-                scoped.cancel(other["id"])
-            self.assertEqual(caught.exception.status, 403)
-            pause = cli(["pause", own["id"], "--reason", "fixture hold"], service)
-            self.assertEqual(pause.returncode, 0, pause.stderr)
-            receipt_fields = {"id", "state", "pause_revision"}
-            paused = json.loads(pause.stdout)
-            self.assertEqual(set(paused), receipt_fields)
-            self.assertEqual(paused["state"], "paused")
-            resume = cli(["resume", own["id"]], service)
-            self.assertEqual(resume.returncode, 0, resume.stderr)
-            resumed = json.loads(resume.stdout)
-            self.assertEqual(set(resumed), receipt_fields)
-            self.assertEqual(resumed["state"], "queued")
-            result = cli(["cancel", "--wait", own["id"]], service)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(scoped.get(own["id"])["state"], "cancelled")
-            with self.assertRaises(APIError) as caught:
-                scoped.wait(own["id"], timeout=5)
-            self.assertEqual((caught.exception.status, caught.exception.code), (403, "credential_scope_forbidden"))
-            seed = home / "input"
-            seed.write_bytes(b"project-owned input")
-            ref = self.client.upload_file(seed, project="alpha")
-            output = self.client.submit(self.spec(
-                [sys.executable, "-c", "open('empty.txt', 'w').close()"],
-                project="alpha", files={"input": ref}, outputs={"empty.txt": "results"}))
-            self.assertEqual(self.client.wait(output["id"], timeout=15)["state"], "succeeded")
-            finished = scoped.get(output["id"])
-            self.assertEqual(finished["state"], "succeeded", finished.get("reason"))
-            files = scoped.download_results(finished, home / "python-output")
-            self.assertEqual(files["empty.txt"].read_bytes(), b"")
-            download = cli(["result", output["id"], "--out", str(home / "cli-output")], service)
-            self.assertEqual(download.returncode, 0, download.stderr)
-            self.assertEqual((home / "cli-output" / "empty.txt").read_bytes(), b"")
-            revoked = cli(["credential", "revoke", receipt["id"]], owner)
-            self.assertEqual(revoked.returncode, 0, revoked.stderr)
-            with self.assertRaises(APIError) as caught:
-                scoped.status()
-            self.assertEqual(caught.exception.status, 401)
-            self.assertEqual(self.client.get(other["id"])["state"], "queued")
-            path.chmod(0o644)
-            with patch.dict(os.environ, service, clear=True), self.assertRaises(ValueError):
-                Client()
-
     def test_yaml(self):
         try:
             import yaml
@@ -1046,23 +931,8 @@ entries:
         with self.assertRaises(ValueError):
             self.client.submit_yaml("- not-a-job")
 
-    def test_openai_sdk(self):
-        try:
-            import openai
-        except ImportError:
-            self.skipTest("install openai extra")
-        with self.client.openai(project="python-test", priority="production") as sdk:
-            embedding = sdk.embeddings.create(model="dev-model", input="hello")
-            self.assertTrue(embedding.data[0].embedding)
-            chat = sdk.chat.completions.create(model="dev-model", messages=[{"role": "user", "content": "hello"}])
-            self.assertTrue(chat.choices[0].message.content)
-            chunks = list(sdk.chat.completions.create(model="dev-model", messages=[{"role": "user", "content": "hello"}], stream=True))
-            self.assertTrue(chunks)
-        with self.assertRaises(ValueError):
-            self.client.openai(project="test", priority="deadline")
-
     def test_00_resumable_command_preempted_and_reloaded(self):
-        # Before SDK tests load a resident model: this job occupies all fake memory.
+        # This job occupies all fake memory.
         # Real runner, cooperative SIGTERM, attempt-specific checkpoint copy.
         script = self.root / "resumable.py"
         script.write_text('''import time, os

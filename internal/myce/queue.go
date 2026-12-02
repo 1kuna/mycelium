@@ -70,7 +70,6 @@ type state struct {
 	WorkerPowerEpochs      map[string]workerPowerEpoch    `json:"worker_power_epochs,omitempty"`
 	HostInterruptions      map[string]hostInterruptions   `json:"host_interruptions,omitempty"`
 	FleetSuperseded        []fleetAbandoned               `json:"fleet_superseded,omitempty"`
-	ProductionLeases       map[string]ProductionLease     `json:"production_leases,omitempty"`
 
 	// Positive orphan eligibility, persisted with the existing queue state.
 	// Zero time means an input upload has not finished publication yet.
@@ -125,16 +124,14 @@ type state struct {
 	// Per adapter entry without targets (#853): recipe, proven and skipped types.
 	EntryCoverage map[string]entryCoverageRecord `json:"entry_coverage,omitempty"`
 
-	ModelSlots map[string]*ModelSlot `json:"model_slots,omitempty"`
-	Jobs       map[string]*Job       `json:"jobs"`
-	Machines   map[string]*Machine   `json:"machines"`
-	Front      int64                 `json:"front"`
+	Jobs     map[string]*Job     `json:"jobs"`
+	Machines map[string]*Machine `json:"machines"`
+	Front    int64               `json:"front"`
 }
 type Queue struct {
 	// Live previous-release jobs translated at load, settled at startup.
 	legacyTranslated        []string
 	legacyFailures          map[string]string
-	scopedCredentials       scopedCredentialStore
 	sharedWriter            *sharedQueueWriter // Set only for an active shared-queue proof turn.
 	uploadLocks             tus.Locker         // A shared member's in-memory tus locks; nil uses lock files.
 	diskHost                string             // Physical hostname for co-located disk relief.
@@ -150,7 +147,6 @@ type Queue struct {
 	publishedReads       atomic.Pointer[publishedReadIndex]
 	readWarm             readWarmer // Decodes new published records off q.mu.
 	readRoot             *readNode  // q.mu; immutable committed input generations.
-	readModels           *ModelConfig
 	readEnvironments     *EnvironmentCatalog
 	readRuntime          *observationState
 	readSamples          map[string]map[attemptKey]hostMemorySample
@@ -177,7 +173,6 @@ type Queue struct {
 	// Qualification removes occupancy, but retains diagnostic history/inventory.
 	// Only detached observation views set this page selection.
 	observationSelection *statusSelection
-	deliveryRoot         string
 	deliveryMu           sync.Mutex
 	deliveryActive       *deliveryOperation                          // q.mu; one outstanding NAS publication per root.
 	deliveryPublish      func(Job, *FileStore, string, func()) error // Test seam; set before use.
@@ -244,13 +239,10 @@ type Queue struct {
 	checkpointProbe func() bool // Availability seam; bounded real I/O is the default.
 	simulation      bool
 	simID           int64
-	uploadSpool     uploadSpool
 	logRetention    time.Duration
 	environments    EnvironmentCatalog
 
 	wake            chan struct{}
-	models          ModelConfig
-	calls           map[string]*ModelCall
 	lock            *os.File
 	borrowedLock    bool // The caller keeps holding the single-writer lock after Close.
 	mu              queueMutex
@@ -529,7 +521,7 @@ func openQueue(path, root string, clock Clock, shared *sharedQueueWriter, lock *
 			return nil, err
 		}
 	}
-	q := &Queue{sharedWriter: shared, startupReadWorkers: startupQueueReadWorkers, slimJobRecords: slimJobRecordsDefault, inputClaimRows: inputClaimRowsDefault, fileRetention: DefaultFileRetention, logRetention: DefaultLogRetention, uploadSpool: uploadSpool{limit: DefaultUploadSpoolBytes, defaultDir: path + ".uploads"}, productionInfrastructureRetries: DefaultProductionInfrastructureRetries, wake: make(chan struct{}), lock: lock, borrowedLock: borrowed, db: db, clock: clock, root: abs, s: state{Schema: persistedSchema, FairUsageVersion: 1, Jobs: map[string]*Job{}, Machines: map[string]*Machine{}}}
+	q := &Queue{sharedWriter: shared, startupReadWorkers: startupQueueReadWorkers, slimJobRecords: slimJobRecordsDefault, inputClaimRows: inputClaimRowsDefault, fileRetention: DefaultFileRetention, logRetention: DefaultLogRetention, productionInfrastructureRetries: DefaultProductionInfrastructureRetries, wake: make(chan struct{}), lock: lock, borrowedLock: borrowed, db: db, clock: clock, root: abs, s: state{Schema: persistedSchema, FairUsageVersion: 1, Jobs: map[string]*Job{}, Machines: map[string]*Machine{}}}
 	q.diskHost, _ = os.Hostname()
 	q.stateDirFindings = stateDirFindings
 	q.mu.control = &controlClock{clock: func() time.Time { return q.clock.Now() }, at: clock.Now()}
@@ -539,20 +531,9 @@ func openQueue(path, root string, clock Clock, shared *sharedQueueWriter, lock *
 	for _, option := range options {
 		option(q)
 	}
-	if q.deliveryRoot != "" {
-		q.deliveryRoot, err = filepath.Abs(q.deliveryRoot)
-		if err != nil {
-			db.Close()
-			return nil, err
-		}
-	}
 	if err = db.QueryRow("PRAGMA page_size").Scan(&q.persistencePageBytes); err != nil {
 		db.Close()
 		return nil, err
-	}
-	if err := q.scopedCredentials.load(q); err != nil {
-		db.Close()
-		return nil, fmt.Errorf("load queue credentials: %w", err)
 	}
 	if q.notifyReceivers, err = loadNotifyReceivers(db); err != nil {
 		db.Close()
@@ -640,16 +621,6 @@ func openQueue(path, root string, clock Clock, shared *sharedQueueWriter, lock *
 		log.Printf("event=host_memory_budget_migrated host=%q policy=live", host)
 	}
 	q.traceStartup("load_initial_commit")
-	if err = q.ConfigureModels(ModelConfig{Idle: 10 * time.Minute, Wait: 5 * time.Minute}); err != nil {
-		db.Close()
-		return nil, err
-	}
-	if shared == nil || shared.spool == nil {
-		if err = q.ConfigureUploadSpool("", DefaultUploadSpoolBytes); err != nil {
-			db.Close()
-			return nil, err
-		}
-	}
 	q.traceStartup("load_defaults")
 	q.usageReader, err = openUsageReader(path)
 	if err != nil {
@@ -758,16 +729,6 @@ func (q *Queue) custodyLossTimeout(id string) time.Duration {
 			add(j.Spec.Priority)
 		}
 	}
-	for _, c := range q.calls {
-		if c.Machine == id && c.Error == "" {
-			add(c.Priority)
-		}
-	}
-	for _, slot := range q.s.ModelSlots {
-		if slot.Machine == id && (slot.State == "loading" || slot.InFlight > 0) {
-			add(slot.Priority)
-		}
-	}
 	if cache != nil {
 		if cache.lossTimeouts == nil {
 			cache.lossTimeouts = map[string]time.Duration{}
@@ -789,7 +750,7 @@ func (q *Queue) sharedFilesReady() bool {
 func (q *Queue) sharedFileHold(j *Job) bool { return !q.sharedFilesReady() && jobNeedsSharedFiles(j) }
 
 func jobNeedsSharedFiles(j *Job) bool {
-	return needsCheckpoint(j) || j.Spec.ephemeral() || j.Spec.OutputDelivery == asyncNAS ||
+	return needsCheckpoint(j) || j.Spec.ephemeral() ||
 		len(j.Spec.Files)+len(j.Spec.SharedInputs)+len(j.Spec.ModelSnapshots) != 0 || j.Spec.hasVariants() ||
 		j.storedFileResults() && len(j.Spec.Outputs) != 0 || jobHasFrozenFiles(j)
 }
@@ -843,10 +804,6 @@ func (q *Queue) Close() error {
 		err = errors.Join(err, q.usageReader.Close())
 	}
 	err = errors.Join(err, q.db.Close())
-	if q.uploadSpool.lock != nil {
-		err = errors.Join(err, q.uploadSpool.lock.Close())
-		q.uploadSpool.lock = nil
-	}
 	if q.lock != nil && q.sharedWriter == nil && !q.borrowedLock {
 		err = errors.Join(err, syscall.Flock(int(q.lock.Fd()), syscall.LOCK_UN), q.lock.Close())
 	}
@@ -869,9 +826,6 @@ func (q *Queue) SubmitContext(ctx context.Context, s Spec) (*Job, error) {
 
 // committed runs with the accepted state under the writer lock.
 func (q *Queue) submitContext(ctx context.Context, s Spec, committed func()) (_ *Job, err error) {
-	if err := authorizeScopedSpec(ctx, s); err != nil {
-		return nil, err
-	}
 	target := CompletionTarget(ctx)
 	q.fileLifecycle.RLock()
 	defer q.fileLifecycle.RUnlock()
@@ -977,7 +931,7 @@ func (q *Queue) submitContext(ctx context.Context, s Spec, committed func()) (_ 
 	var frozenLock *EnvironmentLock
 	var sidecarRecipes map[string]map[string]EnvironmentRecipe
 	var recipeErr error
-	requiresStore := len(files) > 0 || s.OutputDelivery == asyncNAS
+	requiresStore := len(files) > 0
 	var discovery *CommandDiscovery
 	var entryCoverage *EntryCoverage
 	var lockTargets []ExecutionTarget
@@ -1025,11 +979,6 @@ func (q *Queue) submitContext(ctx context.Context, s Spec, committed func()) (_ 
 				recipeErr = store.freezeRecipes(v.Environments, verified, ctx)
 			}
 		}
-	}
-	var resultView *fileCapacitySnapshot
-	if s.OutputDelivery == asyncNAS && !replay && ready && store != nil {
-		resultView = store.snapshotCapacity(ctx)
-		defer resultView.release()
 	}
 
 	var out Job
@@ -1132,28 +1081,6 @@ func (q *Queue) submitContext(ctx context.Context, s Spec, committed func()) (_ 
 					refusals[ephemeralRequirements] = true
 				}
 				return rejectFieldRule("job_worker_data_unsupported", errors.New("no permitted worker advertises "+s.ephemeralRequiredCapability()+": "+strings.Join(slices.Sorted(maps.Keys(refusals)), "; ")))
-			}
-		}
-		if s.OutputDelivery == asyncNAS {
-			if q.deliveryRoot == "" {
-				return &HTTPError{Status: 409, Code: "output_delivery_unavailable", Message: "async_nas requires queue --output-delivery-root"}
-			}
-			if store == nil {
-				return &HTTPError{Status: 503, Code: "file_store_unavailable", Message: "queue-file-store is not configured"}
-			}
-			if err := q.withoutQueueMutex(func() error {
-				var capacity FileStoreStatus
-				var payloads map[string]storedPayload
-				if resultView != nil {
-					store.mu.Lock()
-					capacity, payloads = resultView.current()
-					store.mu.Unlock()
-				}
-				need := addDiskBytes(q.outputReservations(payloads, ""), s.Disk.OutputBytes)
-				protected := q.outputReservationsFor(payloads, "", true)
-				return q.fileStoreAdmissionRefusal(WithFileStoreSubmission(ctx, s), capacity, payloads, need, s.Disk.OutputBytes, protected, q.priorityMatch(s).Tier == "production")
-			}); err != nil {
-				return err
 			}
 		}
 		if e := q.validateJobExclusions(s); e != nil {
@@ -1369,8 +1296,6 @@ func (q *Queue) requeue(j *Job, why string, chargeInfrastructure bool) {
 	}
 	// Read the stop cause while the attempt identity still names it.
 	maintenance := plannedMaintenanceStop(j)
-	j.PendingOutputRefs = nil
-	j.OutputAdmissionPending = j.Spec.OutputDelivery == asyncNAS
 	// Snapshot identity before requeue clears it, including loss without a result.
 	outcome := attemptOutcome(j, Result{Interrupted: true, PoliteStop: historyPlannedStop(j), PriorityStop: priorityStop(j)})
 	outcome.lossAlert = chargeInfrastructure && workerLossReason(why)
@@ -1492,10 +1417,10 @@ func (q *Queue) maintain() {
 }
 
 // An exact launch or Started gate needs every time and custody fence fresh.
-// The fleet-wide planning pass (model admission, release planning for the
-// waiting set, display reasons) is what grows with the waiting set (#2179),
-// and it changes a gate's outcome only by preempting the gate's own attempt
-// for strictly higher-tier demand, or by admitting a model call. Without such
+// The fleet-wide planning pass (release planning for the waiting set, display
+// reasons) is what grows with the waiting set (#2179), and it changes a gate's
+// outcome only by preempting the gate's own attempt for strictly higher-tier
+// demand. Without such
 // demand the gate runs fences only; its other planning lands at the next
 // check-in, tick or submission.
 func (q *Queue) maintainGate(plan bool) {
@@ -1507,11 +1432,6 @@ func (q *Queue) maintainGate(plan bool) {
 }
 
 func (q *Queue) gatePlanningMatters(attempt Spec) bool {
-	for _, c := range q.calls {
-		if c.Machine == "" && c.Error == "" {
-			return true
-		}
-	}
 	for _, j := range q.liveJobs() {
 		if j.State == "queued" && q.comparePriority(attempt, j.Spec) > 0 {
 			return true
@@ -1580,7 +1500,6 @@ func (q *Queue) maintainPass(plan bool) {
 			q.discontinueContactCadence(m.ID)
 			q.clearPreemptionPlacements(m.ID, m.Session)
 			delete(q.unreported, m.ID)
-			m.Models = nil
 			reason := queueRestartLossReason
 			if !restartExpired {
 				quiet := q.machineLossTimeout(m.ID)
@@ -1648,14 +1567,13 @@ func (q *Queue) maintainPass(plan bool) {
 	q.settleMaintenance()
 	q.refreshHostMemory()
 	if !plan {
-		q.maintainModelSlots()
 		q.settleMaintenance()
 		return
 	}
 	// Planning can scan the full waiting set. Keep the journal and the writer
 	// turn while releasing the physical mutex; only committed views read now.
 	_ = q.withoutQueueMutex(func() error {
-		q.maintainModels()
+		q.planBatchReleases()
 		return nil
 	})
 	q.settleMaintenance()
@@ -1722,7 +1640,7 @@ func (q *Queue) TickContext(requestContexts ...context.Context) error {
 	if q.sharedWriter != nil && !fileAvailable {
 		return errors.Join(evidenceErr, q.sweepQueueFiles(requestCtx, false))
 	}
-	return errors.Join(evidenceErr, q.advanceOutputDelivery(requestCtx), q.sweepQueueFiles(requestCtx, true), q.admitOutputRetries(requestCtx))
+	return errors.Join(evidenceErr, q.advanceOutputDelivery(requestCtx), q.sweepQueueFiles(requestCtx, true))
 }
 func (q *Queue) current(r Result) (*Job, error) {
 	j := q.touchJob(r.ID)
@@ -1794,10 +1712,6 @@ func (q *Queue) completeContext(ctx context.Context, r Result, worker *workerPub
 		host = q.executionHost(r.Machine)
 		verify = q.s.Machines[r.Machine] != nil && q.s.Machines[r.Machine].Session == r.Session
 		if verify {
-			if j.Spec.OutputDelivery == asyncNAS && r.Success && !maps.Equal(j.PendingOutputRefs, r.OutputRefs) {
-				unlockRequest()
-				return errors.New("async_nas requires the reserved immutable output manifest")
-			}
 			outputs, keep = maps.Clone(j.Spec.Outputs), slices.Clone(j.Spec.KeepOnFailure)
 			store, storeReady, sharedStore = q.files, q.sharedFilesReady(), q.sharedWriter != nil
 			r.OutputRefs = maps.Clone(r.OutputRefs)
@@ -2250,10 +2164,6 @@ func (q *Queue) complete(r Result, filesVerified bool, timings *PublicationTimin
 			}
 			j.OutputRefs = r.OutputRefs
 			j.OutputFiles = nil
-			if j.Spec.OutputDelivery == asyncNAS {
-				now := q.clock.Now()
-				j.Delivery = &OutputDelivery{State: "pending", Execution: r.Execution, Machine: r.Machine, Session: r.Session, DestinationID: deliveryRootID(q.deliveryRoot), ManifestSHA256: deliveryDigest(*j), PendingAt: now, Bytes: manifestDiskBytes(r.OutputRefs)}
-			}
 		}
 		// A verified completion supersedes pending publication and leave notices.
 		if strings.HasPrefix(j.Reason, "finalization pending:") || j.Reason == "machine leaving" && successfulLeaveResult(j, r) {
@@ -2342,27 +2252,11 @@ func (q *Queue) snapshot(forStatus bool, contexts ...context.Context) (Snapshot,
 func (q *Queue) projectSnapshot(forStatus bool, budgets ...*requestBudgets) Snapshot {
 	compact := q.observationSelection != nil && q.observationSelection.compact
 	detailMachines := !compact || q.observationSelection.detailMachines
-	out := Snapshot{EvidenceRetention: q.evidenceRetention, Efficiency: q.efficiencyView, HealthAlerts: append([]HealthAlert(nil), q.s.Health.Events...), FleetUpgrade: q.fleetUpgradeStatus(), QueueRelease: CurrentRelease(), Holds: []Hold{}, Jobs: []*Job{}, Machines: []*Machine{}, LoadedModels: []ModelSlot{}}
+	out := Snapshot{EvidenceRetention: q.evidenceRetention, Efficiency: q.efficiencyView, HealthAlerts: append([]HealthAlert(nil), q.s.Health.Events...), FleetUpgrade: q.fleetUpgradeStatus(), QueueRelease: CurrentRelease(), Holds: []Hold{}, Jobs: []*Job{}, Machines: []*Machine{}}
 	out.HealthAlertDelivery = q.healthAlertDelivery()
 	if compact {
 		out.FleetUpgrade = q.observationSelection.upgrade
 	}
-	for _, s := range q.s.ModelSlots {
-		copy := *s
-		model, _ := q.model(s.Model)
-		if detailMachines {
-			copy.Placement = q.modelPlacement(model)
-		} else {
-			copy.Placement = nil
-		}
-		if s.State == "ready" && s.InFlight == 0 {
-			copy.IdleSeconds = max(0, q.clock.Now().Sub(s.LastUsed).Seconds())
-		}
-		out.LoadedModels = append(out.LoadedModels, copy)
-	}
-	sort.Slice(out.LoadedModels, func(i, j int) bool {
-		return slotKey(out.LoadedModels[i].Machine, out.LoadedModels[i].Model) < slotKey(out.LoadedModels[j].Machine, out.LoadedModels[j].Model)
-	})
 	// Concurrent outages must remain visible; one probe cannot hide another.
 	warnings := []string{}
 	if q.networkQuiet {
@@ -2467,24 +2361,6 @@ func (q *Queue) projectSnapshot(forStatus bool, budgets ...*requestBudgets) Snap
 			out.Jobs = append(out.Jobs, q.projectJob(stored, placements[stored.ID], forStatus))
 		}
 	}
-	for _, c := range q.calls {
-		if q.observationSelection != nil && !q.observationSelection.ids[c.ID] {
-			continue
-		}
-		if compact {
-			copy := statusJobValue(compactStatusCall(c))
-			copy.Spec.Class = jobClass(copy.Spec)
-			copy.PriorityPolicy = q.priorityMatch(copy.Spec)
-			q.projectRuntime(&copy)
-			out.Jobs = append(out.Jobs, &copy)
-		} else {
-			call := q.projectCall(c)
-			if !forStatus && call.State == "queued" {
-				call.Reason = holdReason(placements[c.ID].hold)
-			}
-			out.Jobs = append(out.Jobs, call)
-		}
-	}
 	finishJobWork()
 	for _, m := range q.s.Machines {
 		copy := q.projectStatusMachine(m, !detailMachines)
@@ -2501,33 +2377,6 @@ func (q *Queue) projectSnapshot(forStatus bool, budgets ...*requestBudgets) Snap
 	sort.SliceStable(out.Jobs, func(i, k int) bool { return statusBefore(out.Jobs[i], out.Jobs[k]) })
 	sort.Slice(out.Machines, func(i, k int) bool { return out.Machines[i].ID < out.Machines[k].ID })
 	return out
-}
-
-func (q *Queue) projectCall(c *ModelCall) *Job {
-	call := q.callView(c)
-	switch {
-	case c.Error != "":
-		call.State, call.Reason = "failed", c.Error
-	case c.Machine != "":
-		call.State, call.Reason = "running", "model call in flight"
-	}
-	call.Spec.Class = jobClass(call.Spec)
-	call.PriorityPolicy = q.priorityMatch(call.Spec)
-	return call
-}
-
-// callView is a model call as the scheduler sizes it: the model's memory and
-// log policy on a queued job.
-func (q *Queue) callView(c *ModelCall) *Job {
-	call := callJob(c)
-	call.Spec.Name = "model call: " + c.Model
-	model, _ := q.model(c.Model)
-	call.Spec.Logs = model.Logs
-	call.Spec.Needs.MemoryGB = model.MemoryGB
-	call.Spec.Needs.HostMemoryGB = model.HostMemoryGB
-	call.Machine = c.Machine
-	call.State = "queued"
-	return call
 }
 
 func (q *Queue) AppendLog(l LogChunk, requestContexts ...context.Context) error {
@@ -2692,6 +2541,10 @@ func cloneJob(j *Job) Job {
 	out.planningCPUWork = j.planningCPUWork
 	out.gpuSharingRun = j.gpuSharingRun // Immutable and replaced on every change.
 	out.stallProgress = j.stallProgress
+	if j.mirror != nil {
+		mirror := *j.mirror // Its time pointers are replaced, never mutated.
+		out.mirror = &mirror
+	}
 	return out
 }
 func cloneMachine(m *Machine) Machine {
@@ -3080,13 +2933,6 @@ func (q *Queue) assign(j *Job, m *Machine, scans ...*placementScan) Job {
 		t := v.Target
 		j.Variant = &t
 	}
-	j.ModelEnvironmentKey = ""
-	j.ModelEnvironmentNeedsSource = false
-	if model, ok := q.model(j.Spec.Needs.Model); ok {
-		recipe := q.environments.Environments[model.Environment][m.GPU]
-		j.ModelEnvironmentKey = recipe.Key
-		j.ModelEnvironmentNeedsSource = recipe.Binary != "" || recipe.BinaryRelative != ""
-	}
 	if (j.StartCapacityWaiting || q.launchCapacityPending(j) || j.Attempt == 0 && j.Spec.Priority == "production") && !absoluteStartBy(j) && j.Spec.StartBy != nil {
 		// First assignment establishes a route: give preparation the whole
 		// relative budget. Unstarted retries retain their existing cutoff.
@@ -3131,7 +2977,6 @@ func (q *Queue) assign(j *Job, m *Machine, scans ...*placementScan) Job {
 		contains(m.Capabilities, checkpointMigrationCapability)
 	if j.storedFileResults() {
 		j.OutputRefs = nil
-		j.PendingOutputRefs = nil
 	}
 	if j.FileTransport {
 		j.ResumeFiles = bestFileCheckpoint(j)

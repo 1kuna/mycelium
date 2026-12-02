@@ -73,19 +73,13 @@ func fitsTargetResourcesChecked(j *Job, m *Machine, memory float64, report *targ
 }
 
 // Spread across cards only work that no single card of the host can hold.
-// Model-server and extension-check jobs keep one card.
+// Extension-check jobs keep one card.
 func groupFits(j *Job, m *Machine) bool {
-	return len(m.groupMembers) == 0 || !j.Spec.Needs.cpuOnly() && j.Spec.Needs.MemoryGB > m.groupFloorGB && j.Spec.Needs.Model == ""
+	return len(m.groupMembers) == 0 || !j.Spec.Needs.cpuOnly() && j.Spec.Needs.MemoryGB > m.groupFloorGB
 }
 
 func affinity(j *Job, m *Machine) int {
 	n := 0
-	if j.Spec.Needs.Model != "" && slices.Contains(m.Models, j.Spec.Needs.Model) {
-		n++
-	}
-	if j.Spec.Needs.Model != "" && !slices.Contains(m.Models, j.Spec.Needs.Model) && slices.Contains(m.CachedModels, j.Spec.Needs.Model) {
-		n++
-	}
 	if j.Spec.Environment.Key() != "" && environmentReady(j, m) {
 		n++
 	}
@@ -111,7 +105,3 @@ func affinity(j *Job, m *Machine) int {
 	return n
 }
 func expired(t *time.Time, now time.Time) bool { return t != nil && !now.Before(*t) }
-
-func modelLoaded(j *Job, m *Machine) bool {
-	return j.Spec.Needs.Model != "" && slices.Contains(m.Models, j.Spec.Needs.Model)
-}

@@ -512,11 +512,6 @@ func (q *Queue) preparationAvailable(m *Machine, deviceExclusive bool) bool {
 			return false
 		}
 	}
-	for _, s := range q.s.ModelSlots {
-		if s.Machine == m.ID && (s.State == "loading" || s.InFlight > 0) {
-			return false
-		}
-	}
 	for _, p := range q.s.PreparationPlans {
 		if p.Machine == m.ID && p.Session == m.Session && p.Kind == "environment" && p.Started {
 			return m.CPUCapacityReason == "" && cpuKeepsReservation(m)

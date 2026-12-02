@@ -30,7 +30,10 @@
         "job_platform_invalid",
         "job_docker_retired",
         "job_resident_retired",
-        "model_intervals_retired",
+        "model_endpoint_removed",
+        "output_delivery_removed",
+        "production_lease_removed",
+        "scoped_credential_removed",
         "job_environment_invalid",
         "job_environment_platform_mismatch",
         "job_placement_invalid",
@@ -92,8 +95,7 @@
         "file_release_invalid",
         "file_release_stale",
         "file_release_protected",
-        "diagnostics_unknown",
-        "output_delivery_unavailable"
+        "diagnostics_unknown"
       ]
     },
     "job_id": {

@@ -68,9 +68,6 @@ func (q *Queue) fleetAdoptionReason(h *fleetUpgradeHost) string {
 		return "worker cannot prove detached attempt readiness"
 	}
 	for _, p := range q.hostObligations(h.Host) {
-		if p.Engine != nil || p.Call != nil {
-			return "model engine must drain before worker replacement"
-		}
 		if p.Launch != nil && !p.Launch.Started {
 			continue // AuthorizeLaunch fences the still-unstarted offer at cutover.
 		}

@@ -78,13 +78,6 @@ func TestNotifyReceiverRegistrationDeliveryAndFinding(t *testing.T) {
 	}
 
 	receiver.set(http.StatusOK)
-	other, err := q.issueScopedCredential(ctx, QueueCredentialRequest{Project: "other", Capabilities: []string{"control"}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := (Client{URL: api.URL, Token: other.Token}).RegisterNotifyReceiver(ctx, "test", "orch", secret); httpCode(err) != "credential_scope_forbidden" {
-		t.Fatal("another project registered this project's receiver", err)
-	}
 	receipt, err := c.RegisterNotifyReceiver(ctx, "test", "orch", secret)
 	if err != nil || receipt.Canary != "delivered" || receipt.Name != "orch" {
 		t.Fatal("registration", receipt, err)
@@ -140,23 +133,6 @@ func TestNotifyReceiverRegistrationDeliveryAndFinding(t *testing.T) {
 	if !strings.Contains(strings.Join(status.Lines(false), "\n"), "notify orch job") {
 		t.Fatal("status text omits the finding")
 	}
-	// The owning project's scoped reader sees its own delivery state.
-	read, err := q.issueScopedCredential(ctx, QueueCredentialRequest{Project: "test", Capabilities: []string{"read"}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	scoped := Client{URL: api.URL, Token: read.Token}
-	if own, err := scoped.GetJob(ctx, j.ID); err != nil || own.Notify == nil || own.Notify.State != "failed" || own.Finding == nil || own.Finding.Code != "notify_failed" {
-		t.Fatal("scoped job read hides delivery failure", own, err)
-	}
-	var page struct {
-		Jobs   []Job          `json:"jobs"`
-		Notify []StatusNotify `json:"notify_failures"`
-	}
-	if err := scoped.Call(ctx, http.MethodGet, "/api/status?jobs=all", nil, &page); err != nil || len(page.Notify) != 1 || page.Notify[0].JobID != j.ID {
-		t.Fatal("scoped status hides delivery failure", page.Notify, err)
-	}
-
 	// Rotation after a fix redelivers what the receiver missed, same ID.
 	receiver.set(http.StatusAccepted)
 	receipt, err = c.RegisterNotifyReceiver(ctx, "test", "orch", secret)

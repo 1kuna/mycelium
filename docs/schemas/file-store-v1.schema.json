@@ -74,9 +74,6 @@
         "production_reserve_bytes": {
           "type": "integer"
         },
-        "reserved_output_bytes": {
-          "type": "integer"
-        },
         "projects": {
           "items": {
             "$ref": "#/$defs/ProjectFileStoreUsage"
@@ -156,12 +153,9 @@
         "remaining_upload_bytes": {
           "type": "integer"
         },
-        "reserved_output_bytes": {
-          "type": "integer"
-        },
         "uncommitted_bytes": {
           "type": "integer",
-          "description": "Upper bound only: physical free minus remaining tus lengths and known output commitments. Excludes unqualified control expansion and worker backing; not usable for protected admission."
+          "description": "Upper bound only: physical free minus remaining tus lengths. Excludes unqualified control expansion and worker backing; not usable for protected admission."
         },
         "protected_free_bytes": {
           "type": "integer"
@@ -185,7 +179,6 @@
         "sampled_at",
         "disk_free_bytes",
         "remaining_upload_bytes",
-        "reserved_output_bytes",
         "uncommitted_bytes",
         "protected_free_bytes",
         "control",
@@ -202,9 +195,6 @@
           "type": "integer"
         },
         "added_bytes_24h": {
-          "type": "integer"
-        },
-        "reserved_output_bytes": {
           "type": "integer"
         },
         "max_retained_file_bytes": {

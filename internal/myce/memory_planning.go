@@ -15,7 +15,6 @@ type memoryPlanningCache struct {
 	startTargets    []*Machine
 	startHosts      map[*Job][]string
 	productionGaps  map[productionGapKey]string
-	leaseGaps       map[productionGapKey]productionLeaseGap
 	pooledSizes     map[pooledSizeKey]pooledCandidateSize
 }
 

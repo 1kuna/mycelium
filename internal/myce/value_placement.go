@@ -207,16 +207,6 @@ func (q *Queue) placementLiveness(scan *placementScan) map[string]bool {
 			add(j.Machine, j.Spec.Priority)
 		}
 	}
-	for _, c := range q.calls {
-		if c.Machine != "" && c.Error == "" {
-			add(c.Machine, c.Priority)
-		}
-	}
-	for _, s := range q.s.ModelSlots {
-		if s.State == "loading" || s.InFlight > 0 {
-			add(s.Machine, s.Priority)
-		}
-	}
 	scan.live = map[string]bool{}
 	now := q.clock.Now()
 	for _, m := range scan.machines {
@@ -241,7 +231,6 @@ func (q *Queue) immediateProjectionFits(j *Job, m *Machine, scan *placementScan)
 		(q.batchSlotFree(m, j)) &&
 		(!q.preparationActive(m)) &&
 		(!q.preparationStopping(m)) &&
-		(q.calls[j.ID] == nil) &&
 		(q.fits(j, m, m.FreeMemoryGB))
 }
 

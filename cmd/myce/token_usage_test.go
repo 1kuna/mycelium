@@ -28,7 +28,7 @@ func TestCommandUsageDoesNotExposeSecrets(t *testing.T) {
 		"queue", "join", "leave", "submit", "run", "usage", "status", "logs", "cancel", "dev",
 		"disable", "enable", "detect", "service", "wait", "job resize",
 		"invite", "install worker", "install queue", "uninstall",
-		"file put", "file get", "model fetch", "model approve-local", "model sync", "model pin", "model unpin",
+		"file put", "file get", "model fetch", "model sync", "fleet lease", "credential issue",
 		"extension add",
 		"host drain", "host disable", "host resume", "host status", "host budget",
 		"exclude add", "exclude remove", "exclude list",
@@ -43,10 +43,11 @@ func TestCommandUsageDoesNotExposeSecrets(t *testing.T) {
 						t.Fatal("credential exposed in command output")
 					}
 				}
-				if strings.HasPrefix(command, "model ") {
-					var retired *myce.HTTPError
-					if !errors.As(err, &retired) || !strings.HasSuffix(retired.Code, "_retired") {
-						t.Fatalf("expected model retirement diagnostic, got %T", err)
+				// Removed under MY-69: refused by name, whatever the flags.
+				if code := map[string]string{"model": "model_endpoint_removed", "fleet": "production_lease_removed", "credential": "scoped_credential_removed"}[args[0]]; code != "" {
+					var removed *myce.HTTPError
+					if !errors.As(err, &removed) || removed.Code != code {
+						t.Fatalf("expected %s, got %v", code, err)
 					}
 					return
 				}
@@ -112,4 +113,14 @@ func captureCLIOutput(t *testing.T, command func() error) (string, string, error
 		output[i] = string(data)
 	}
 	return output[0], output[1], err
+}
+
+// install --model-config keeps its typed refusal; the flag package would
+// otherwise flatten it into a plain invalid-value error.
+func TestInstallModelConfigIsRefusedByName(t *testing.T) {
+	_, _, err := captureUsageOutput(t, []string{"install", "worker", "--model-config", "models.yaml"})
+	var removed *myce.HTTPError
+	if !errors.As(err, &removed) || removed.Code != "model_endpoint_removed" {
+		t.Fatalf("install --model-config = %v, want model_endpoint_removed", err)
+	}
 }

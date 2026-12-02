@@ -20,7 +20,6 @@ type CompactStatus struct {
 	RetainedJobs  int                  `json:"retained_jobs"`
 	Counts        map[string]int       `json:"counts"`
 	Alerts        []StatusAlertGroup   `json:"alert_groups,omitempty"`
-	Leases        []StatusLease        `json:"production_leases,omitempty"`
 	NotQuiescent  []StatusQuiescence   `json:"not_quiescent,omitempty"`
 	Notify        []StatusNotify       `json:"notify_failures,omitempty"`
 	Operator      []string             `json:"operator_findings,omitempty"`
@@ -30,7 +29,6 @@ type CompactStatus struct {
 	Holds         []Hold               `json:"holds,omitempty"`
 	Warning       string               `json:"warning,omitempty"`
 	Hyphas        []CompactHypha       `json:"hyphas"`
-	Models        []string             `json:"models,omitempty"`
 	Jobs          []CompactJob         `json:"jobs,omitempty"`
 	Paused        []CompactPaused      `json:"paused,omitempty"`
 	Detail        string               `json:"detail"`
@@ -50,7 +48,6 @@ type CompactLocal struct {
 type CompactHypha struct {
 	AwakeAssertion       *bool               `json:"awake_assertion,omitempty"`
 	MemoryShadow         *MemoryShadowReport `json:"memory_shadow,omitempty"`
-	ModelConfigHash      string              `json:"model_config_hash,omitempty"`
 	MemoryContainment    *MemoryContainment  `json:"memory_containment,omitempty"`
 	FleetProofIssue      FleetProofIssue     `json:"fleet_proof_issue,omitempty"`
 	ID                   string              `json:"id"`
@@ -65,7 +62,6 @@ type CompactHypha struct {
 	// Release is set only when it differs from the queue's, or is "unknown".
 	Release            string              `json:"release,omitempty"`
 	Preparing          []string            `json:"preparing,omitempty"`
-	Copying            []string            `json:"copying,omitempty"`
 	ResultPublications []ResultPublication `json:"result_publications,omitempty"`
 }
 type CompactJob struct {
@@ -82,8 +78,7 @@ type CompactJob struct {
 	Stall           *AttemptStall    `json:"stall,omitempty"`
 	PlacementNotice *PlacementNotice `json:"placement_notice,omitempty"`
 	// Next is the waiting or paused job's one next action, from its hold.
-	Next     string `json:"next,omitempty"`
-	Delivery string `json:"delivery,omitempty"`
+	Next string `json:"next,omitempty"`
 	// CommandStarted is false only when no attempt's command began.
 	CommandStarted bool `json:"command_started"`
 	// Finding is the failed or requeued job's plain-language cause and action.
@@ -118,7 +113,7 @@ func NewCompactStatus(s Snapshot) CompactStatus {
 	c.QueueCapabilities = s.QueueCapabilities
 	c.QueueRuntime = s.QueueRuntime
 	if s.Summary != nil {
-		c.RetainedJobs, c.Alerts, c.Leases, c.NotQuiescent, c.Notify, c.Operator = s.Summary.RetainedJobs, s.Summary.Alerts, s.Summary.Leases, s.Summary.NotQuiescent, s.Summary.Notify, s.Summary.Operator
+		c.RetainedJobs, c.Alerts, c.NotQuiescent, c.Notify, c.Operator = s.Summary.RetainedJobs, s.Summary.Alerts, s.Summary.NotQuiescent, s.Summary.Notify, s.Summary.Operator
 	}
 	if d := s.HealthAlertDelivery; d != nil && d.Pending > 0 {
 		c.AlertDelivery = d
@@ -159,7 +154,7 @@ func NewCompactStatus(s Snapshot) CompactStatus {
 		}
 	}
 	for _, m := range s.Machines {
-		h := CompactHypha{ID: m.ID, GPU: m.GPU, FreeMemoryGB: m.FreeMemoryGB, Availability: HyphaAvailability(m), Running: running[m.ID], ModelConfigHash: m.ModelConfigHash, FleetProofIssue: m.FleetProofIssue}
+		h := CompactHypha{ID: m.ID, GPU: m.GPU, FreeMemoryGB: m.FreeMemoryGB, Availability: HyphaAvailability(m), Running: running[m.ID], FleetProofIssue: m.FleetProofIssue}
 		if !m.Gone && !m.Suspect {
 			h.AwakeAssertion = m.AwakeAssertion
 			h.Availability += compactMountStatus(m)
@@ -186,13 +181,7 @@ func NewCompactStatus(s Snapshot) CompactStatus {
 				h.Preparing = append(h.Preparing, r.Key+": "+r.State)
 			}
 		}
-		for _, r := range m.CopyReports {
-			h.Copying = append(h.Copying, fmt.Sprintf("%s: %d/%d bytes", r.Model, r.Bytes, r.Total))
-		}
 		c.Hyphas = append(c.Hyphas, h)
-	}
-	for _, m := range s.LoadedModels {
-		c.Models = append(c.Models, strings.TrimSpace(fmt.Sprintf("model %s on %s: %s, calls in flight %d %s", m.Model, m.Machine, m.State, m.InFlight, m.Error)))
 	}
 	for _, j := range s.Jobs {
 		blocker := observeJobReason(j)
@@ -215,9 +204,6 @@ func NewCompactStatus(s Snapshot) CompactStatus {
 			row.PlacementNotice = j.PlacementNotice
 		}
 		row.Since = statusJobSince(j)
-		if d := j.Delivery; d != nil {
-			row.Delivery = strings.TrimSpace(fmt.Sprintf("attempt=%d: %s bytes=%d attempts=%d %s", d.Attempt, d.State, d.Bytes, d.Attempts, d.Cause))
-		}
 		c.Jobs = append(c.Jobs, row)
 	}
 	slices.SortStableFunc(c.Paused, func(a, b CompactPaused) int { return b.Count - a.Count })
@@ -249,13 +235,6 @@ func (c CompactStatus) Lines(full bool) []string {
 	}
 	for _, host := range slices.Sorted(maps.Keys(c.HostStates)) {
 		out = append(out, fmt.Sprintf("host %s: %s", host, c.HostStates[host]))
-	}
-	for _, l := range c.Leases {
-		hosts := "no host can start it"
-		if len(l.Hosts) > 0 {
-			hosts = "holds " + strings.Join(l.Hosts, ", ")
-		}
-		out = append(out, fmt.Sprintf("production lease %s/%s: expires %s; %s", l.Project, l.Key, l.ExpiresAt.UTC().Format(time.RFC3339), hosts))
 	}
 	for _, finding := range c.Operator {
 		out = append(out, "operator: "+finding)
@@ -325,9 +304,6 @@ func (c CompactStatus) Lines(full bool) []string {
 			// Never clipped: the action is the part an agent needs.
 			out = append(out, "  "+j.Finding.Text())
 		}
-		if j.Delivery != "" {
-			out = append(out, "  delivery "+j.Delivery)
-		}
 	}
 	for _, p := range c.Paused {
 		out = append(out, fmt.Sprintf("paused %d %s: %s", p.Count, p.Project, compactLine(p.Reason)))
@@ -371,11 +347,7 @@ func (c CompactStatus) Lines(full bool) []string {
 		for _, p := range h.Preparing {
 			out = append(out, "  preparing "+p)
 		}
-		for _, p := range h.Copying {
-			out = append(out, "  copying "+p)
-		}
 	}
-	out = append(out, c.Models...)
 	if c.AlertDelivery != nil {
 		out = append(out, c.AlertDelivery.Summary())
 	}

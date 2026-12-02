@@ -288,9 +288,6 @@ func diskVolumeDemand(j *Job, v DiskVolume, work diskWork, machines ...*Machine)
 	input, output := diskInputOutput(j, work.useHints)
 	output = max(output, work.output)
 	spool := uint64(0)
-	if j.Spec.OutputDelivery == asyncNAS {
-		spool = max(output, work.spool) // Immutable unaccepted spool beside the work files.
-	}
 	// File generations always live on the worker data volume. The legacy
 	// local-first estimate switches volumes only during a NAS outage.
 	localCheckpoint := j.Spec.localFiles() || j.Spec.localFirst() && len(machines) > 0 && machines[0] != nil && storageRootUnavailable(machines[0], "nas")
@@ -379,9 +376,6 @@ func diskHeadroomReason(j *Job, m *Machine) string {
 	return diskHeadroomReasonWith(j, m, declaredDiskWork(j))
 }
 func diskHeadroomReasonWith(j *Job, m *Machine, work diskWork) string {
-	if j.OutputAdmissionPending {
-		return outputRetryHold
-	}
 	if m == nil {
 		return ""
 	}
@@ -423,9 +417,6 @@ func (q *Queue) currentDiskVolume(v DiskVolume, receivedAt time.Time) DiskVolume
 func (q *Queue) diskHeadroomReason(j *Job, m *Machine) string {
 	if q == nil {
 		return diskHeadroomReason(j, m)
-	}
-	if j.OutputAdmissionPending {
-		return outputRetryHold
 	}
 	if m == nil || len(m.DiskVolumes) == 0 {
 		return ""
@@ -470,26 +461,6 @@ func (q *Queue) startDiskFloorReason(j *Job, m *Machine) string {
 	return ""
 }
 
-// Model loads only write a cache copy when verified files are not present.
-// Calls to ready/loading slots and restarts with cached/local files write none.
-func (q *Queue) modelLoadDiskHeadroomReason(model Model, m *Machine) string {
-	if model.DirectNAS || slices.Contains(m.CachedModels, model.Name) {
-		return ""
-	}
-	if slot := q.s.ModelSlots[targetSlotKey(m, model.Name)]; slot != nil && slot.Session == m.Session && (slot.State == "ready" || slot.State == "loading") {
-		return ""
-	}
-	for _, v := range m.DiskVolumes {
-		if slices.Contains(v.Roots, "model-cache") {
-			v = q.currentDiskVolume(v, m.DiskReceivedAt)
-			if reason := diskVolumeReason(m, v, uint64(max(0, model.SizeBytes))); reason != "" {
-				return reason
-			}
-		}
-	}
-	return ""
-}
-
 // Capacity preserves measured totals while removing transient use and errors.
 func diskCapacityVolumes(volumes []DiskVolume) []DiskVolume {
 	out := []DiskVolume{}
@@ -525,9 +496,6 @@ func (q *Queue) diskCapacityRefusal(j *Job) string {
 
 // Disk and output-storage space that holds this job, on host when one is named.
 func (q *Queue) diskWait(j *Job, host string, scans ...*placementScan) *Hold {
-	if j.OutputAdmissionPending {
-		return newHold("file_store_capacity", outputRetryHold)
-	}
 	if !q.hasDiskReports(host) {
 		return nil
 	}
@@ -539,13 +507,7 @@ func (q *Queue) diskWait(j *Job, host string, scans ...*placementScan) *Hold {
 		if !jobTargetMatches(j, m) || !deviceAllowed(j, m) || !j.Spec.platformFits(m.GPU) {
 			continue
 		}
-		reason := ""
-		if call := q.calls[j.ID]; call != nil {
-			model, _ := q.model(call.Model)
-			reason = q.modelLoadDiskHeadroomReason(model, m)
-		} else {
-			reason = q.diskHeadroomReason(j, m)
-		}
+		reason := q.diskHeadroomReason(j, m)
 		if reason != "" {
 			reasons = append(reasons, reason)
 		} else {

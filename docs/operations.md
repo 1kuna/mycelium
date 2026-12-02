@@ -92,7 +92,7 @@ Install takes only what it can't measure:
 | `--shared-authority`, `--shared-authority-password-file` (queue) | A shared-queue member's PostgreSQL authority and its password file. |
 | `--file-store`, `--checkpoints` (queue) | The file store and checkpoint root a shared-queue cutover chose, which every member must use. |
 | `--db` (queue) | The database a shared-queue rollback restored into. |
-| `--model-config`, `--environment-config` | Where you keep the catalogs the queue and workers share. |
+| `--environment-config` | Where you keep the environment catalog the queue and workers share. |
 | `--instance NAME`, `--device SEL` (worker) | One Linux worker per card, and which card it owns. |
 | `--reserve-host-memory-gb GB` (worker) | Host memory the owner keeps for itself. |
 | `--memory-gb GB` (worker) | Memory of a card that can't report it. |
@@ -292,6 +292,28 @@ Use `--urgency critical` only when an authorized fix requires the interruption
 fallback. A critical upgrade first tries live takeover. Restore only operator
 maintenance you created.
 
+### Upgrading past the NAS output delivery removal
+
+The release that removes NAS output delivery (MY-69) changes how a job that
+still has `output_delivery` publishes its results. Before rolling it out, check
+the status history for unfinished jobs with `output_delivery` set:
+
+- **None:** upgrade in the usual order.
+- **Some:** let them finish under the previous release first, or update the
+  queue host before the workers that may run them.
+
+Mixed versions behave differently in each direction:
+
+- **Previous-release worker, this queue:** the worker's reservation is refused
+  with `output_delivery_removed`. It keeps the frozen result on disk, and a
+  worker on this release publishes it to the queue store after the upgrade.
+- **This worker, previous-release queue:** the previous queue refuses the
+  completion with `worker_complete_invalid`, because no reservation was made.
+- **Upload already acknowledged before the upgrade:** this release no longer
+  holds pending outputs, so the queue may collect that copy. The worker still
+  has the frozen bytes in the attempt's result folder, and an operator can
+  recover them from there by hand.
+
 ### Preserve accepted work evidence across a release
 
 Compare complete `myce status --history --json` snapshots, or follow all
@@ -380,8 +402,7 @@ to both commands, using the publisher-signed manifest for the currently
 installed release. The install takes the local update lock, repeats the checks
 and handles stopping and starting the existing service. Check the replacement's fresh
 session, service health and signed release hash before resuming only your own
-drain. For a catalog transition, pass the matching `--model-config` on both
-commands and confirm the replacement reports the active catalog before resuming.
+drain.
 
 ## Queue backup, restore and relocation
 

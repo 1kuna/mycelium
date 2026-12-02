@@ -259,7 +259,6 @@ type sharedQueueWriter struct {
 	appended     atomic.Int64 // Change payload bytes committed, for compaction.
 	disabled     atomic.Bool
 	storageFault atomic.Bool
-	spool        *uploadSpool
 }
 
 func (w *sharedQueueWriter) apply(ctx context.Context, db *sql.DB, batch *queueWriteBatch, observe func(string, []any)) error {

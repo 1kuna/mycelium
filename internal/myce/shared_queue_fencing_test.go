@@ -383,7 +383,7 @@ func TestSharedQueuePostgresHoldsFrozenEnvironment(t *testing.T) {
 			done := make(chan error, 1)
 			go func() {
 				reply, err := q.CheckinKeyedContext(ctx, checkin)
-				if err == nil && (len(reply.Attempts) != 0 || len(reply.EnvironmentPlan) != 0 || len(reply.ModelPlan) != 0) {
+				if err == nil && (len(reply.Attempts) != 0 || len(reply.EnvironmentPlan) != 0) {
 					err = fmt.Errorf("unavailable backing conferred a job or plan")
 				}
 				done <- err

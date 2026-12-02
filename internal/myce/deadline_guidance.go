@@ -61,7 +61,7 @@ func (q *Queue) deadlineGuidance(j *Job) *DeadlineGuidance {
 			// this demand. Test fit after its exact release, as placement does,
 			// rather than hiding the blocker when current capacity is full.
 			if !fitsCurrent {
-				projected := q.afterReleases(m, []*Job{r}, nil)
+				projected := q.afterReleases(m, []*Job{r})
 				if !q.fits(j, &projected, max(m.TotalMemoryGB, m.FreeMemoryGB+r.Spec.Needs.MemoryGB)) {
 					continue
 				}

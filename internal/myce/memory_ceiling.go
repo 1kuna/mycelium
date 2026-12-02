@@ -410,14 +410,6 @@ func attemptOOMScore(j Job) int {
 	return 1000
 }
 
-func modelOOMScore(s ModelSlot) int {
-	j := Job{Spec: Spec{Class: s.Class, Priority: s.Priority}}
-	if s.PriorityPolicy != nil {
-		j.PriorityPolicy = *s.PriorityPolicy
-	}
-	return attemptOOMScore(j)
-}
-
 func (a *memoryAttempt) updateOOMScore(score int) error {
 	if a == nil || a.oomScore == score {
 		return nil
@@ -493,7 +485,7 @@ func setAttemptOOMScore(fs memoryFS, pid, score int) error {
 
 const oomPriorityUnavailable = "oom_priority_unavailable"
 
-// The systemd slice contains both the worker (including model engines) and
+// The systemd slice contains both the worker and
 // detached custodians in its jobs sub-slice. A service-only cap misses the latter.
 // Apply the existing queue allowance before consuming assignments, including
 // changes returned during rolling upgrades. systemd owns the slice controls;
@@ -716,19 +708,6 @@ func (a *memoryAttempt) stop(clock Clock) error {
 		}
 		<-tick.C
 	}
-}
-func (w Worker) ceilingBytes(gpu, host float64) (int64, error) {
-	if host == 0 {
-		if w.RequireMemoryCeilings || w.Machine.HostMemoryBudgetGB > 0 {
-			return 0, errors.New("worker requires positive host_memory_gb")
-		}
-		return 0, nil
-	}
-	bytes, err := memoryBytes(hostNeed(&w.Machine, gpu, host))
-	if err != nil || w.MemorySwapMaxBytes < 0 || w.MemorySwapMaxBytes > math.MaxInt64-bytes {
-		return 0, errors.New("invalid memory ceiling or swap limit")
-	}
-	return bytes, nil
 }
 
 // Only a canonical numeric ceiling message may pass the public privacy boundary.

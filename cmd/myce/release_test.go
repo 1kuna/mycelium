@@ -97,7 +97,7 @@ func TestReleaseApproveUsesInstalledAuthorityWithoutReconfiguration(t *testing.T
 	if err = myce.WriteInvitation(joining, myce.Invitation{Version: 1, Fingerprint: hex.EncodeToString(hash[:]), Token: "fixture-authority", Address: server.URL}); err != nil {
 		t.Fatal(err)
 	}
-	saved, _ := json.Marshal(myce.ServiceConfig{Role: "queue", JoiningFile: joining, DB: "queue.db", EnvironmentCatalog: "environments.yaml", ModelCatalog: "models.yaml", Listen: "127.0.0.1:7331", CPUQuota: "80%"})
+	saved, _ := json.Marshal(myce.ServiceConfig{Role: "queue", JoiningFile: joining, DB: "queue.db", EnvironmentCatalog: "environments.yaml", Listen: "127.0.0.1:7331", CPUQuota: "80%"})
 	keyDER, err := x509.MarshalPKIXPublicKey(pub)
 	if err != nil {
 		t.Fatal(err)

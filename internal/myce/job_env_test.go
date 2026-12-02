@@ -21,8 +21,6 @@ var workerSessionEnv = map[string]string{
 	"MYCE_QUEUE":               "http://fleet.invalid:7331",
 	"MYCE_JOINING_FILE":        "/private/joining.json",
 	"MYCE_TOKEN":               "must-not-inherit",
-	"MYCE_PROJECT_TOKEN_FILE":  "/private/scoped-credential",
-	"LC_SCOPED_CREDENTIAL":     scopedCredentialPrefix + strings.Repeat("A", 43),
 }
 
 func setWorkerSession(t *testing.T) {
@@ -70,7 +68,6 @@ func TestJobEnvironmentAllowlistBatchCommand(t *testing.T) {
 	s.Run.Sidecars = nil
 	s.Run.Command = []string{"sh", "-c", `env > "$NATIVE_TEST_DIR/plain.env" && cd "$TMPDIR" && pwd -P > "$NATIVE_TEST_DIR/tmp.real"`}
 	s.Run.Env["RUN_ENV"] = "kept"
-	s.Run.Env["AUTHORED_QUEUE_CREDENTIAL"] = "Bearer " + workerSessionEnv["LC_SCOPED_CREDENTIAL"]
 	// The job's own thread setting wins, even above its allotment off a shared host.
 	s.Run.Env["OMP_NUM_THREADS"] = "3"
 	s.Needs.CPUCores = 2
@@ -80,9 +77,6 @@ func TestJobEnvironmentAllowlistBatchCommand(t *testing.T) {
 		t.Fatal(result)
 	}
 	env := parseEnvDump(t, filepath.Join(r.dir, "plain.env"))
-	if _, found := env["AUTHORED_QUEUE_CREDENTIAL"]; found {
-		t.Fatal("batch payload received an authored scoped credential")
-	}
 	requireJobEnv(t, "batch", env, map[string]string{"RUN_ENV": "kept", "MYCE_JOB_ID": r.j.ID, "MYCE_ATTEMPT": "1", "MYCE_CHECKPOINT_DIR": "*", "MYCE_PROCESS_ID": "*", "MYCE_PLATFORM": "cpu-fake", "MYCE_MACHINE": "native",
 		"MYCE_CPUS": "2", "OMP_NUM_THREADS": "3", "MKL_NUM_THREADS": "2", "GOMAXPROCS": "2", "MYCE_SCRATCH_DIR": "*"})
 	// TMPDIR may be a short alias; it must resolve to the attempt's own folder.
@@ -99,24 +93,16 @@ func TestJobEnvironmentAllowlistNativeGroup(t *testing.T) {
 	// Shell members report exactly what the worker passed; the Go helper re-isolates HOME.
 	s.Run.Command = []string{"sh", "-c", `while [ ! -e "$NATIVE_TEST_DIR/side.env" ]; do sleep 0.05; done; env > "$NATIVE_TEST_DIR/main.env"`}
 	s.Run.Env["RUN_ENV"] = "kept"
-	s.Run.Env["AUTHORED_QUEUE_CREDENTIAL"] = "Bearer " + workerSessionEnv["LC_SCOPED_CREDENTIAL"]
 	// An authored name on main must not let helpers fall back to the worker's value.
 	s.Run.Env["DISPLAY"] = ":authored"
 	s.Run.Sidecars[0].Command = []string{"sh", "-c", `env > "$NATIVE_TEST_DIR/side.env.partial" && mv "$NATIVE_TEST_DIR/side.env.partial" "$NATIVE_TEST_DIR/side.env"; exec sleep 60`}
 	s.Run.Sidecars[0].Readiness = nil
 	s.Run.Sidecars[0].Env["RAYON_NUM_THREADS"] = "5"
-	s.Run.Sidecars[0].Env["AUTHORED_QUEUE_CREDENTIAL"] = "Bearer " + workerSessionEnv["LC_SCOPED_CREDENTIAL"]
 	r := nativeStart(t, s, "fake")
 	if result := nativeFinish(t, r); !result.Success {
 		t.Fatal(result)
 	}
 	main, side := parseEnvDump(t, filepath.Join(r.dir, "main.env")), parseEnvDump(t, filepath.Join(r.dir, "side.env"))
-	for _, payload := range []string{"main.env", "side.env"} {
-		if _, found := parseEnvDump(t, filepath.Join(r.dir, payload))["AUTHORED_QUEUE_CREDENTIAL"]; found {
-			t.Fatal("native group payload received an authored scoped credential")
-		}
-	}
-
 	requireJobEnv(t, "main", main, map[string]string{"RUN_ENV": "kept", "DISPLAY": ":authored", "MYCE_JOB_ID": r.j.ID, "MYCE_ATTEMPT": "1", "MYCE_CHECKPOINT_DIR": "*", "MYCE_SIDECAR_HELPER_URL": "*", "MYCE_CPUS": "1", "RAYON_NUM_THREADS": "1"}, "DISPLAY")
 	requireJobEnv(t, "sidecar", side, map[string]string{"NATIVE_TEST_MODE": "side", "MYCE_JOB_ID": r.j.ID, "MYCE_SIDECAR_PORT": "*", "MYCE_CPUS": "1", "OMP_NUM_THREADS": "1", "RAYON_NUM_THREADS": "5"})
 }
@@ -178,20 +164,4 @@ func TestJobEnvironmentAllowlistEnvironmentBuild(t *testing.T) {
 			t.Errorf("build inherited worker %s", k)
 		}
 	}
-}
-
-func TestJobEnvironmentAllowlistModelServer(t *testing.T) {
-	setWorkerSession(t)
-	m := serverTestModel(t, "ready")
-	m.Env = map[string]string{"MODEL_ENV": "kept"}
-	_, _, _, list, err := serverCommand(m, 1234)
-	if err != nil {
-		t.Fatal(err)
-	}
-	env := map[string]string{}
-	for _, entry := range list {
-		k, v, _ := strings.Cut(entry, "=")
-		env[k] = v
-	}
-	requireJobEnv(t, "server", env, map[string]string{"MODEL_ENV": "kept", "CUDA_VISIBLE_DEVICES": "2"})
 }

@@ -15,7 +15,6 @@ import (
 type StatusSummary struct {
 	RetainedJobs int                `json:"retained_jobs"`
 	Alerts       []StatusAlertGroup `json:"alert_groups"`
-	Leases       []StatusLease      `json:"production_leases,omitempty"`
 	NotQuiescent []StatusQuiescence `json:"not_quiescent,omitempty"`
 	Notify       []StatusNotify     `json:"notify_failures,omitempty"`
 	// Operator findings about receiver setup and private queue state.
@@ -109,7 +108,7 @@ func (q *Queue) notQuiescentHosts() []StatusQuiescence {
 		for _, n := range []struct {
 			count int
 			what  string
-		}{{st.Calls, "model calls"}, {st.Sidecars, "sidecars"}, {st.Preparations, "preparations"}} {
+		}{{st.Sidecars, "sidecars"}, {st.Preparations, "preparations"}} {
 			if n.count > 0 {
 				row.Other = append(row.Other, fmt.Sprintf("%d %s", n.count, n.what))
 			}
@@ -120,16 +119,6 @@ func (q *Queue) notQuiescentHosts() []StatusQuiescence {
 		out = append(out, row)
 	}
 	return out
-}
-
-// StatusLease is one open production lease (#1009): its project and key,
-// expiry, and the hosts able to start a declared stage, which planned drains
-// and fleet upgrades keep at least one of enabled until it closes or expires.
-type StatusLease struct {
-	Project   string    `json:"project"`
-	Key       string    `json:"key"`
-	ExpiresAt time.Time `json:"expires_at"`
-	Hosts     []string  `json:"hosts"`
 }
 
 // StatusAlertGroup folds active conditions of one kind into one row: the same
@@ -234,7 +223,7 @@ func compactStatusJob(j *Job) Job {
 			Work: j.Spec.Work, WallTime: j.Spec.WallTime},
 		Queued: j.Queued, AssignedAt: j.AssignedAt, StartedAt: j.StartedAt, FinishedAt: j.FinishedAt,
 		WaitingSince: j.WaitingSince, Starts: j.Starts, AdmissionRequeues: j.AdmissionRequeues, Losses: j.Losses, PreemptionCount: j.PreemptionCount,
-		AllocatedDevices: j.AllocatedDevices, PlacementNotice: j.PlacementNotice, Hold: j.Hold, Finding: j.Finding, StartCapacityWaiting: j.StartCapacityWaiting, Delivery: j.Delivery, Reason: reason, DiagnosticCode: j.DiagnosticCode, Pause: j.Pause, CancelledAt: j.CancelledAt,
+		AllocatedDevices: j.AllocatedDevices, PlacementNotice: j.PlacementNotice, Hold: j.Hold, Finding: j.Finding, StartCapacityWaiting: j.StartCapacityWaiting, Reason: reason, DiagnosticCode: j.DiagnosticCode, Pause: j.Pause, CancelledAt: j.CancelledAt,
 		ReleaseConfirmed: j.ReleaseConfirmed, LastStopOutcome: j.LastStopOutcome, StopAt: j.StopAt,
 		PriorityPolicy: j.PriorityPolicy, QueueOrder: j.QueueOrder, ApplicationProgress: j.ApplicationProgress,
 		ExecutionCause: j.ExecutionCause, CleanupCause: j.CleanupCause,
@@ -284,7 +273,7 @@ func compactStatusMachine(m *Machine) Machine {
 	c.HygieneCollection, c.ExternalMemory, c.MemoryObservation = nil, nil, nil
 	c.CachedSharedInputs, c.SharedInputEvidence, c.SharedInputCache = nil, nil, nil
 	c.ModelSnapshots, c.ModelSnapshotBytes = nil, nil
-	c.ExtensionReports, c.EnvironmentReports, c.CopyReports = nil, nil, nil
+	c.ExtensionReports, c.EnvironmentReports = nil, nil
 	for _, r := range m.EnvironmentReports {
 		if r.State == "failed" || r.State == "uploading" || r.State == "retry" {
 			copy := r
@@ -294,18 +283,14 @@ func compactStatusMachine(m *Machine) Machine {
 			c.EnvironmentReports = append(c.EnvironmentReports, EnvironmentReport{Key: r.Key, State: r.State, Attempt: r.Attempt, Kind: r.Kind})
 		}
 	}
-	for _, r := range m.CopyReports {
-		if r.State == "copying" {
-			c.CopyReports = append(c.CopyReports, CopyReport{Model: r.Model, State: r.State, Attempt: r.Attempt, Bytes: r.Bytes, Total: r.Total})
-		}
-	}
-	c.EnvironmentBuildSeconds, c.EnvironmentBytes, c.ModelCopySeconds = nil, nil, nil
-	c.Environments, c.CachedModels, c.Models = nil, nil, nil
+	c.EnvironmentBuildSeconds, c.EnvironmentBytes = nil, nil
+	c.Environments = nil
+	c.retiredModelReports = retiredModelReports{}
 	c.Devices = slices.Clone(c.Devices)
 	for i := range c.Devices {
 		d := &c.Devices[i]
 		d.FaultEvidence = nil
-		d.ExtensionReports, d.Models, d.Releases, d.Attempts = nil, nil, nil, nil
+		d.ExtensionReports, d.RetiredModels, d.Releases, d.Attempts = nil, nil, nil, nil
 	}
 	if c.HostHealth != nil {
 		h := *c.HostHealth
@@ -316,20 +301,6 @@ func compactStatusMachine(m *Machine) Machine {
 		c.HostHealth = &h
 	}
 	return c
-}
-
-func compactStatusCall(c *ModelCall) *Job {
-	j := callJob(c)
-	j.Spec.Name = "model call: " + c.Model
-	j.Machine, j.Session, j.StopAt = c.Machine, c.Session, c.StopAt
-	j.State, j.Reason = "queued", "waiting for model "+c.Model+" on an eligible worker"
-	if c.Machine != "" {
-		j.State, j.Reason = "running", "model call in flight"
-	}
-	if c.Error != "" {
-		j.State, j.Reason = "failed", "model call failed"
-	}
-	return j
 }
 
 // compactInputs takes only the immutable records used to describe current
@@ -420,7 +391,7 @@ func (q *Queue) compactStatusObservation(o *statusOptions, ctx context.Context) 
 		return nil, nil, nil, err
 	}
 	defer unlock()
-	return q.compactStatusView(o, ctx, len(q.s.Jobs)+len(q.calls), q.healthAlertDelivery(), q.notifyFailures(), q.operatorFindings())
+	return q.compactStatusView(o, ctx, len(q.s.Jobs), q.healthAlertDelivery(), q.notifyFailures(), q.operatorFindings())
 }
 
 // compactStatusView copies the summary inputs from q: either the live queue
@@ -433,7 +404,7 @@ func (q *Queue) compactStatusView(o *statusOptions, ctx context.Context, retaine
 		HostReleases: q.s.HostReleases, HostMaintenance: q.s.HostMaintenance, DeviceMaintenance: q.s.DeviceMaintenance,
 		Policies: q.s.Policies, PriorityPolicy: q.s.PriorityPolicy,
 		ComponentExclusions: map[string]ComponentExclusion{}, Reservations: map[string]Reservation{},
-		ModelSlots: q.s.ModelSlots, PreparationPlans: q.s.PreparationPlans}
+		PreparationPlans: q.s.PreparationPlans}
 	detailMachines := o.machinesOnly()
 	if detailMachines {
 		s.FleetUpgrade, s.WorkerHandovers = q.s.FleetUpgrade, q.s.WorkerHandovers
@@ -478,12 +449,6 @@ func (q *Queue) compactStatusView(o *statusOptions, ctx context.Context, retaine
 		}
 		selection.ids[id] = true
 	}
-	for id, c := range q.calls {
-		if o.project != "" && c.Project != o.project || !o.since.IsZero() && c.Queued.Before(o.since) {
-			continue
-		}
-		selection.ids[id] = true
-	}
 	for id, m := range q.s.Machines {
 		if detailMachines {
 			s.Machines[id] = m
@@ -509,9 +474,6 @@ func (q *Queue) compactStatusView(o *statusOptions, ctx context.Context, retaine
 	var summary *StatusSummary
 	if !detailMachines {
 		summary = &StatusSummary{RetainedJobs: retained, Alerts: statusAlertGroups(q.s.Health.Conditions), Diagnostics: "summary; use sections or detail=full; job reasons are last committed, not a new placement plan"}
-		for _, l := range q.openProductionLeases() {
-			summary.Leases = append(summary.Leases, StatusLease{Project: l.Project, Key: l.Key, ExpiresAt: l.ExpiresAt, Hosts: q.productionLeaseHosts(l)})
-		}
 		summary.NotQuiescent = q.notQuiescentHosts()
 		summary.Operator = operator
 		for _, n := range notify {
@@ -521,16 +483,16 @@ func (q *Queue) compactStatusView(o *statusOptions, ctx context.Context, retaine
 		}
 	}
 	selection.page.Total, selection.page.Returned = len(selection.ids), len(selection.ids)
-	inputs := observationState{State: s, Models: q.models, Calls: q.calls, Unreported: q.unreported}
+	inputs := observationState{State: s, Unreported: q.unreported}
 	if err := chargeProjectionValue(ctx, inputs); err != nil {
 		return nil, nil, nil, err
 	}
 	detached := copyObservation(inputs)
-	v.s, v.models, v.calls, v.unreported = detached.State, detached.Models, detached.Calls, detached.Unreported
+	v.s, v.unreported = detached.State, detached.Unreported
 	for id, m := range v.s.Machines {
 		original := s.Machines[id]
 		m.cpuLedger = original.cpuLedger
-		m.modelReservationDebtGB, m.hostReservationDebtGB = original.modelReservationDebtGB, original.hostReservationDebtGB
+		m.deviceReservationDebtGB, m.hostReservationDebtGB = original.deviceReservationDebtGB, original.hostReservationDebtGB
 		if detailMachines {
 			m.toolInventory = original.toolInventory
 			m.cpuCapacityBeforeControl = original.cpuCapacityBeforeControl

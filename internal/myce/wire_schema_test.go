@@ -66,9 +66,9 @@ func generatedJobSchema(t *testing.T) []byte {
 		for _, property := range properties {
 			property.(map[string]any)["x-contract"] = "diagnostic"
 		}
-		stable := []string{"id", "spec", "spec_projection", "state", "attempt", "machine", "session", "release_confirmed", "execution_release", "finished_at", "queued", "pause", "pause_revision", "control", "cancelled_at", "infrastructure_retries", "dependency", "cancellation", "cancellation_scope", "command_started", "ledger", "delivery", "recovered_results"}
+		stable := []string{"id", "spec", "spec_projection", "state", "attempt", "machine", "session", "release_confirmed", "execution_release", "finished_at", "queued", "pause", "pause_revision", "control", "cancelled_at", "infrastructure_retries", "dependency", "cancellation", "cancellation_scope", "command_started", "ledger", "recovered_results"}
 		if definition == "Spec" {
-			stable = []string{"project", "submission_key", "after", "output_delivery"}
+			stable = []string{"project", "submission_key", "after"}
 		}
 		for _, name := range stable {
 			properties[name].(map[string]any)["x-contract"] = "stable"
@@ -103,6 +103,7 @@ func generatedJobSchema(t *testing.T) []byte {
 	specProperties := defs["Spec"].(map[string]any)["properties"].(map[string]any)
 	specProperties["files"].(map[string]any)["description"] = "SHA-256/size-addressed inputs, staged into the attempt's work folder. Cannot mix NAS inputs or a caller workdir."
 	specProperties["outputs"].(map[string]any)["description"] = "Declared relative output names to relative publication prefixes. Only verified current-attempt outputs become output_refs after all writers settle."
+	specProperties["output_delivery"].(map[string]any)["description"] = "Removed with NAS output delivery (MY-69). Refused at submission with output_delivery_removed; fetch outputs with myce result."
 	runProperties := defs["RunSpec"].(map[string]any)["properties"].(map[string]any)
 	runProperties["docker"].(map[string]any)["description"] = "Retired with managed Docker (MY-49). Refused at submission, as are docker_network, docker_memory_gb, docker_memory_swap and docker_sidecars; run the work natively with an environment and native sidecars."
 	specProperties["start_window"].(map[string]any)["description"] = "Optional production relative start duration (Go duration string), greater than zero and at most 1h. Defaults to 150s; explicit start_by takes precedence."

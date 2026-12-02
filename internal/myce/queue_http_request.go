@@ -191,11 +191,10 @@ func (q *Queue) measureRequests(next http.Handler, registered map[string]struct{
 type requestMux struct {
 	*http.ServeMux
 	patterns map[string]struct{}
-	scoped   map[string]queueCapability
 }
 
 func newRequestMux() *requestMux {
-	return &requestMux{ServeMux: http.NewServeMux(), patterns: make(map[string]struct{}), scoped: make(map[string]queueCapability)}
+	return &requestMux{ServeMux: http.NewServeMux(), patterns: make(map[string]struct{})}
 }
 func (m *requestMux) HandleFunc(pattern string, handler func(http.ResponseWriter, *http.Request)) {
 	m.ServeMux.HandleFunc(pattern, handler)

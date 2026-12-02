@@ -159,7 +159,7 @@ func RunWithJoiningDiscovery(args []string, probe myce.MachineProbe, joiningDisc
 	case "gpu-telemetry-client":
 		return gpuTelemetryClientCommand(ctx, options, os.Stdout)
 	case "resident":
-		return &myce.HTTPError{Code: "job_resident_retired", Message: "call a catalog model through /v1 or start a native sidecar (docs/services.md)"}
+		return &myce.HTTPError{Code: "job_resident_retired", Message: "start a native sidecar (docs/services.md)"}
 	case "fleet":
 		return fleetCommand(ctx, options, os.Stdout)
 	case "fleet-apply":
@@ -200,7 +200,7 @@ func RunWithJoiningDiscovery(args []string, probe myce.MachineProbe, joiningDisc
 	case "detect":
 		return detectCommand(ctx, options, probe)
 	case "credential":
-		return credentialCommand(ctx, options, os.Stdout)
+		return myce.RemovedScopedCredential()
 	case "notify":
 		return notifyCommand(ctx, options, os.Stdin, os.Stdout)
 	case "service":
@@ -208,7 +208,7 @@ func RunWithJoiningDiscovery(args []string, probe myce.MachineProbe, joiningDisc
 	case "init":
 		return initCommand(options, os.Stdout, os.Stderr)
 	case "model":
-		return modelCommand(options)
+		return myce.RemovedModelEndpoint()
 	case "dev":
 		if interruptible {
 			return myce.DevCommandSession(ctx, options[1:], os.Stdin, os.Stdout, os.Stderr)
@@ -266,12 +266,12 @@ func runtimeCommand(args []string, probe myce.MachineProbe, joiningDiscovery myc
 	f.StringVar(&node.JobFileRoot, "job-file-root", "", "local shared-storage root for NAS job inputs/outputs")
 	f.Var((*myce.NativeRootPaths)(&w.NativeReadRoots), "native-read-root", "operator-granted native read-only root (absolute; repeat; empty clears)")
 	f.Var((*myce.NativeRootPaths)(&w.NativeExecuteRoots), "native-exec-root", "operator-granted native read/execute root (absolute; repeat; empty clears)")
-	f.IntVar(&w.CopyParallel, "model-copy-parallel", 1, "maximum concurrent NAS copies per worker")
+	f.Int("model-copy-parallel", 1, "retired (MY-69); ignored")
 	f.StringVar(&worker.DeviceSettings, "device-settings", "", "saved per-device selector/capacity settings (JSON)")
 	environments := f.String("environments", "", "comma-separated ready environment names or lock-file paths")
-	models := f.String("models", "", "comma-separated already loaded model names")
-	f.DurationVar(&node.ModelIdle, "model-idle", 0, "override model idle timeout")
-	f.DurationVar(&node.ModelWait, "model-wait", 0, "override maximum model wait")
+	f.String("models", "", "retired (MY-69); ignored")
+	f.Duration("model-idle", 0, "retired (MY-69); ignored")
+	f.Duration("model-wait", 0, "retired (MY-69); ignored")
 	f.IntVar(&m.MaxJobs, "max-jobs", 0, "optional maximum simultaneous jobs/calls per physical host (0 means unlimited)")
 	f.IntVar(&dev.Workers, "workers", 2, "fake workers in dev mode")
 	f.Float64Var(&dev.MemoryGB, "fake-memory-gb", 0, "simulated memory per fake worker in GiB")
@@ -285,6 +285,7 @@ func runtimeCommand(args []string, probe myce.MachineProbe, joiningDiscovery myc
 		})
 	}
 	myce.BindServiceFlags(f, &settings)
+	myce.BindRetiredServiceFlags(f)
 	f = runtimeFlags(f)
 	if err := f.Parse(args[1:]); err != nil {
 		return err
@@ -305,7 +306,7 @@ func runtimeCommand(args []string, probe myce.MachineProbe, joiningDiscovery myc
 	explicit := map[string]bool{}
 	f.Visit(func(option *flag.Flag) { explicit[option.Name] = true })
 	node.Settings = settings
-	node.Environments, node.Models = split(*environments), split(*models)
+	node.Environments = split(*environments)
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	return node.Start(ctx, args[0], f.NArg(), explicit, os.Stdout, os.Stderr)

@@ -131,11 +131,9 @@ type writeUndo struct {
 	inputClaims    map[string]struct{}
 	referenceAdds  map[string]bool
 	contacts       *contactTransaction
-	calls          map[string]*ModelCall
 	unreported     map[string]bool
 	networkQuiet   bool
 	restartService restartServiceWindow
-	models         ModelConfig
 	environments   EnvironmentCatalog
 	environmentRev uint64
 	memoryEvidence *memoryEvidence
@@ -151,13 +149,9 @@ func (q *Queue) beginWriteMember() (*writeUndo, error) {
 	// never reach it, so each member starts its own copy-on-write state.
 	q.records.editingInputClaims, q.records.inputClaims, q.records.referenceAdds = false, nil, nil
 	u := &writeUndo{records: old, networkQuiet: q.networkQuiet, restartService: q.restartService,
-		models: q.models, environments: q.environments, environmentRev: q.environmentRevision,
-		calls: make(map[string]*ModelCall, len(q.calls)), unreported: maps.Clone(q.unreported),
-		contacts: &contactTransaction{}}
-	for id, c := range q.calls {
-		copy := *c
-		u.calls[id] = &copy
-	}
+		environments: q.environments, environmentRev: q.environmentRevision,
+		unreported: maps.Clone(q.unreported),
+		contacts:   &contactTransaction{}}
 	if q.memoryEvidencePending != nil {
 		u.memoryEvidence = q.memoryEvidencePending
 		q.memoryEvidencePending = q.memoryEvidencePending.restage()
@@ -168,8 +162,8 @@ func (q *Queue) beginWriteMember() (*writeUndo, error) {
 
 // Restore everything this undo saved, then close the record journal.
 func (q *Queue) rollbackWrite(u *writeUndo) {
-	q.models, q.environments, q.environmentRevision = u.models, u.environments, u.environmentRev
-	q.calls, q.unreported = u.calls, u.unreported
+	q.environments, q.environmentRevision = u.environments, u.environmentRev
+	q.unreported = u.unreported
 	q.networkQuiet, q.restartService = u.networkQuiet, u.restartService
 	q.memoryEvidencePending = u.memoryEvidence
 	q.rollbackContacts(u.contacts)
@@ -314,11 +308,6 @@ func (q *Queue) applyWriteGroup(pending []*writeRequest) (group []*writeRequest)
 				continue
 			}
 		}
-		// Revocation uses this same writer. A scoped operation queued before
-		// revocation cannot commit after it.
-		if r.err = credentialStillActive(r.ctx); r.err != nil {
-			continue
-		}
 		u, err := q.beginWriteMember()
 		if err != nil {
 			r.err = err
@@ -390,8 +379,7 @@ func (q *Queue) applyWriteGroup(pending []*writeRequest) (group []*writeRequest)
 		close(q.wake)
 		q.wake = make(chan struct{})
 	}
-	q.publishWaitStates(g.calls)
-	q.invalidateCallSnapshots(g.calls)
+	q.publishWaitStates()
 	q.invalidateReleaseSnapshots(g.records.base.HostReleases)
 	q.invalidateTerminalStatus()
 	// Freeze contact while the group's active-job index is still selected.

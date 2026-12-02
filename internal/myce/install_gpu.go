@@ -208,11 +208,11 @@ func DetectServiceHardware(ctx context.Context, c ServiceConfig, p MachineProbe,
 // lets an unrelated NVIDIA tool replace that selected runtime's diagnosis.
 func xpuServiceProbe(p MachineProbe, selector string) (MachineProbe, error) {
 	if selector != "" {
-		bound, err := WithModelDevice(Model{}, "xpu", selector)
+		bound, err := deviceSelectionEnv("xpu", selector)
 		if err != nil {
 			return p, err
 		}
-		for key, value := range bound.DeviceEnv {
+		for key, value := range bound {
 			if err := os.Setenv(key, value); err != nil {
 				return p, err
 			}

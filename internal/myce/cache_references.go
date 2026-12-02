@@ -7,10 +7,9 @@ import (
 )
 
 type cacheReferenceRequest struct {
-	FileSHA       string         `json:"file_sha256,omitempty"`
-	Key           string         `json:"key,omitempty"`
-	Model         *ModelSnapshot `json:"model,omitempty"`
-	ResidentModel string         `json:"resident_model,omitempty"`
+	FileSHA string         `json:"file_sha256,omitempty"`
+	Key     string         `json:"key,omitempty"`
+	Model   *ModelSnapshot `json:"model,omitempty"`
 }
 
 type workerDiskDemandRequest struct {
@@ -45,7 +44,7 @@ func (a API) registerCacheReferences(mux *requestMux) {
 			return
 		}
 		if request.FileSHA != "" {
-			if request.Key != "" || request.Model != nil || request.ResidentModel != "" || (FileRef{SHA256: request.FileSHA}).Validate() != nil {
+			if request.Key != "" || request.Model != nil || (FileRef{SHA256: request.FileSHA}).Validate() != nil {
 				respond(w, nil, errors.New("invalid file cache reference"))
 				return
 			}
@@ -53,12 +52,7 @@ func (a API) registerCacheReferences(mux *requestMux) {
 			respond(w, map[string]bool{"referenced": referenced}, err)
 			return
 		}
-		if request.ResidentModel != "" {
-			if request.Key != "" || request.Model != nil {
-				respond(w, nil, errors.New("resident model reference cannot include a shared cache key or snapshot"))
-				return
-			}
-		} else if (FileRef{SHA256: request.Key}).Validate() != nil {
+		if (FileRef{SHA256: request.Key}).Validate() != nil {
 			respond(w, nil, errors.New("invalid cache key"))
 			return
 		}
@@ -103,16 +97,6 @@ func (q *Queue) pendingDiskDemand(m *Machine) []workerDiskDemand {
 				continue
 			}
 			need, relevant := q.diskVolumeNeed(j, volume, m)
-			if call := q.calls[j.ID]; call != nil {
-				if model, ok := q.model(call.Model); ok && !model.DirectNAS {
-					for _, role := range volume.Roots {
-						if role == "model-cache" {
-							need = addDiskBytes(need, uint64(max(0, model.SizeBytes)))
-							relevant = true
-						}
-					}
-				}
-			}
 			if relevant && need > 0 && need <= volume.TotalBytes-floor && (volume.FreeBytes < floor || need > volume.FreeBytes-floor) && (smallest == 0 || need < smallest) {
 				smallest = need
 			}
@@ -132,26 +116,10 @@ func (q *Queue) cacheReferenced(ctx context.Context, r cacheReferenceRequest) bo
 		held[release.Job] = true
 	}
 	for _, plan := range q.s.PreparationPlans {
-		if r.ResidentModel != "" && plan.Kind == "copy" && plan.Key == r.ResidentModel {
-			return true
-		}
 		held[plan.Demand] = true
-	}
-	if r.ResidentModel != "" {
-		for _, call := range q.calls {
-			if call.Model == r.ResidentModel {
-				return true
-			}
-		}
 	}
 	for _, job := range q.s.Jobs {
 		if !mutableJob(job) && !held[job.ID] {
-			continue
-		}
-		if r.ResidentModel != "" {
-			if job.Spec.Needs.Model == r.ResidentModel {
-				return true
-			}
 			continue
 		}
 		for _, input := range job.Spec.SharedInputs {
@@ -168,20 +136,6 @@ func (q *Queue) cacheReferenced(ctx context.Context, r cacheReferenceRequest) bo
 		}
 	}
 	return false
-}
-
-func (c Client) residentModelReferenced(ctx context.Context, name string) (bool, error) {
-	var state struct {
-		Referenced *bool `json:"referenced"`
-	}
-	// Older queues reject the new field. Preserve the copy on any refusal.
-	if err := c.Call(ctx, "POST", "/api/workers/cache-reference", cacheReferenceRequest{ResidentModel: name}, &state); err != nil {
-		return false, err
-	}
-	if state.Referenced == nil {
-		return false, errors.New("resident model references unavailable")
-	}
-	return *state.Referenced, nil
 }
 
 func (c *SharedInputCache) queueReferenced(ctx context.Context, key string, recovery *sharedRecoverySource) (bool, error) {
@@ -212,7 +166,7 @@ func (q *Queue) workerFileCacheReferenced(ctx context.Context, hash string) (boo
 		return false, err
 	}
 	view := Queue{
-		s: state, models: *capture.models, environments: *capture.environments,
+		s: state, environments: *capture.environments,
 		clock: observationClock{q.clock.Now()}, fileRetention: capture.source.fileRetention,
 	}
 	var referenced bool
