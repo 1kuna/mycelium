@@ -2875,6 +2875,11 @@ func (q *Queue) reconcileAttemptReport(m *Machine, report *AttemptReport, progre
 			}
 		}
 	}
+	if j != nil && j.CheckpointMigration && !j.FileTransport {
+		// A worker's canonical staging directory is not the legacy NAS
+		// source. Only verified publication may advance the resume floor.
+		report.Progress = checkpointResumeFloor(j)
+	}
 	if j != nil && j.Spec.localFiles() && j.Attempt == report.Attempt {
 		// Preserve progress already accepted by local checkpoint custody.
 		report.Progress = max(report.Progress, j.Progress)
@@ -2883,7 +2888,7 @@ func (q *Queue) reconcileAttemptReport(m *Machine, report *AttemptReport, progre
 		j.LocalCheckpointGeneration = max(j.LocalCheckpointGeneration, report.LocalCheckpointGeneration)
 	}
 	if j != nil && !jobPaused(j) && j.YieldPause == nil && (j.State == "queued" || j.State == "running" || j.State == "stopping") && !cancelled(j) &&
-		(!j.Spec.localFiles() || j.Attempt == report.Attempt) &&
+		!j.CheckpointMigration && (!j.Spec.localFiles() || j.Attempt == report.Attempt) &&
 		!knownBelowCheckpointFloor(j, report.Progress) && (j.State == "queued" || j.Attempt != report.Attempt || j.Machine != m.ID || j.Session != m.Session) {
 		for _, copy := range j.Copies {
 			canRecover := q.machineRecoveryFits(m, j, copy)

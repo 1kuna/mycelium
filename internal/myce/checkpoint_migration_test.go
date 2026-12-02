@@ -181,6 +181,12 @@ else:
 			if !storedMigration.Spec.localFiles() || storedMigration.LegacyCheckpointLayout != policy || migrated.Attempt <= paused.Attempt {
 				t.Fatalf("no migrated attempt: policy %q, layout %q, attempt %d", storedMigration.Spec.CheckpointPolicy, storedMigration.LegacyCheckpointLayout, migrated.Attempt)
 			}
+			if storedMigration.ResumeFiles == nil {
+				t.Fatal("small migration did not select its accepted generation")
+			}
+			if err := dev.Queue.files.verify(ctx, storedMigration.ResumeFiles.Files[generationMarker]); err != nil {
+				t.Fatalf("small migration did not use the queue store: %v", err)
+			}
 			predecessor := machine("previous-worker", "fake")
 			predecessor.Capabilities = []string{localFilesProtocol}
 			dev.Queue.mu.RLock()

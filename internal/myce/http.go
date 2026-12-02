@@ -779,7 +779,7 @@ func publicErrorCode(code string) bool {
 // unavailability). Any other 5xx is an internal failure whose message may
 // carry private causes, so it stays request_failed (#593 follow-up).
 func knownServerRefusal(code string) bool {
-	return code == "request_capacity_unavailable" || code == "projection_capacity_exceeded" || rejectionMessages[code] != "" || fileStoreRefusalCode(code)
+	return code == "request_capacity_unavailable" || code == "projection_capacity_exceeded" || code == "checkpoint_mirror_unavailable" || rejectionMessages[code] != "" || fileStoreRefusalCode(code)
 }
 
 func respond(w http.ResponseWriter, v any, err error) {
@@ -1400,7 +1400,7 @@ func stale(err error) bool {
 // Checkpoint publication is a worker report too; GET event streams also bind
 // to the current worker protocol. Authentication always runs before this gate.
 func workerProtocolEndpoint(path string) bool {
-	return strings.HasPrefix(path, "/api/workers/") || path == "/api/files/checkpoint" || path == "/api/files/checkpoint/status"
+	return strings.HasPrefix(path, "/api/workers/") || path == "/api/files/checkpoint" || path == "/api/files/checkpoint/status" || path == checkpointDirectEndpoint
 }
 
 func respondOperation(w http.ResponseWriter, v any, err error, code string) {

@@ -799,9 +799,15 @@ func (w Worker) startContext(ctx context.Context, s *workerStore, j Job) (starte
 	} else if needsCheckpoint(&j) {
 		checkpoint, err = s.nasPrepare.runBounded(ctx, attemptCheckpoint(j), func() (string, error) {
 			path, err := prepare(j)
-			w.observeStorageError(err)
+			if !errors.Is(err, errCheckpointMigrationDeferred) {
+				w.observeStorageError(err)
+			}
 			return path, err
 		}, false)
+		deferredMigration := errors.Is(err, errCheckpointMigrationDeferred)
+		if deferredMigration {
+			err = nil
+		}
 		if err == nil {
 			err = ctx.Err()
 		}
@@ -820,7 +826,7 @@ func (w Worker) startContext(ctx context.Context, s *workerStore, j Job) (starte
 		if j.CheckpointMigration {
 			j.LegacyCheckpointLayout = checkpointAppLayout(j)
 			j.Checkpoint = filepath.Dir(checkpoint)
-			j.Spec.CheckpointPolicy, j.FileTransport, j.CheckpointMigration = "local_files", true, false
+			j.Spec.CheckpointPolicy, j.FileTransport, j.CheckpointMigration = "local_files", true, deferredMigration
 			converted, err := readFileGeneration(checkpoint)
 			if err != nil {
 				return nil, err

@@ -17,6 +17,7 @@ type checkpointPublication struct {
 	Result
 	Checkpoint FileCheckpoint `json:"checkpoint"`
 	Migration  bool           `json:"migration,omitempty"`
+	Direct     bool           `json:"-"` // Set by the NAS endpoint, never by the worker report.
 }
 
 func bestFileCheckpoint(j *Job) *FileCheckpoint {

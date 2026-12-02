@@ -204,7 +204,9 @@ func (q *Queue) publishJobFileGeneration(ctx context.Context, store *FileStore, 
 			return err
 		}
 		defer release()
-		seconds, err = jobfiles.VerifyGeneration(ctx, jobFileGeneration(p.Checkpoint), store.openVerifiedBlob)
+		seconds, err = jobfiles.VerifyGeneration(ctx, jobFileGeneration(p.Checkpoint), func(ctx context.Context, _ string, ref jobfiles.Ref) (*os.File, error) {
+			return store.openVerifiedBlob(ctx, ref)
+		})
 		if err != nil {
 			return err
 		}
