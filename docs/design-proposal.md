@@ -110,7 +110,11 @@ machine's free memory, devices and policy, then picks:
 4. then the earliest deadline and the longest wait.
 
 Work that doesn't fit never blocks backfill. Strict higher tiers may starve lower
-ones; fairness is about admission, not interruption.
+ones. Within a tier, fairness orders admission, and project weight (MY-68) can
+also interrupt: a higher-weight project's job that has waited at least one
+production start window, and at least what the move costs, moves lower-weight
+resumable work through the ordinary move path. Work that can't save is never
+stopped for it.
 
 - **Least valuable machine that fits** (MY-18). Among eligible machines, rare
   capability (large accelerator memory, a unique accelerator) is kept free for

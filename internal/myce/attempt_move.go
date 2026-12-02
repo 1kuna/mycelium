@@ -195,6 +195,7 @@ type moveOrder struct {
 	stop   *PriorityPreemption
 	demand *Spec
 	asker  string
+	rank   bool // a same-tier rank move: it doesn't count toward tiered repeat-stop protection
 }
 
 // moveAttempt asks a running attempt to save and stop. The stop is intent,
@@ -236,7 +237,7 @@ func (q *Queue) moveAttempt(j *Job, o moveOrder) bool {
 			q.s.Preemptions = append(q.s.Preemptions, Preemption{At: now, Job: j.ID, Project: j.Spec.Project, For: o.asker})
 		}
 	}
-	if row.tiered {
+	if row.tiered && !o.rank {
 		j.PreemptionCount++
 	}
 	at := now.Add(q.moveGrace(j, row.grace))

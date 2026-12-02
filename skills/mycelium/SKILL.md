@@ -112,7 +112,8 @@ command.
 
 Any job that runs longer than a few minutes should save progress. A saving
 job can move when its machine's owner returns, the machine sleeps or leaves,
-or higher-priority work needs it, and loses at most one save interval.
+or higher-priority work (a higher tier, or a higher-weight project in its
+tier) needs it, and loses at most one save interval.
 
 ```sh
 myce init --resumable --entry train --output metrics.json -- python train.py

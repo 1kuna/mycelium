@@ -298,12 +298,22 @@ func resourceKey(j *Job, target ...*Machine) batchResourceKey {
 	return batchResourceKey{j.Spec.Project, j.Spec.Class, j.Spec.Priority, id, j.Spec.Needs.MemoryGB, j.Spec.Needs.HostMemoryGB, cores, sharesDevice(j, platform), pooledMemory(j) && exclusiveRAM(memoryPools(j)), gpuSharingKey{}}
 }
 
+// batchResourceKey keys the shared release projection. Scarce-host yield and
+// rank reclaim belong to one exact demand, so such a demand keeps its identity.
+func (q *Queue) batchResourceKey(j *Job, m *Machine) batchResourceKey {
+	key := resourceKey(j, m)
+	key.sharingRestriction = q.gpuSharingRestriction(j, m)
+	if key.yieldDemand == "" && q.rankReclaimDemand(j) {
+		key.yieldDemand = j.ID
+	}
+	return key
+}
+
 func (q *Queue) batchResourcesFitWithScan(j *Job, m *Machine, resources map[batchResourceKey]batchResourceRoom) bool {
 	if !(q.variantParityHold(j, m) == nil) {
 		return false
 	}
-	key := resourceKey(j, m)
-	key.sharingRestriction = q.gpuSharingRestriction(j, m)
+	key := q.batchResourceKey(j, m)
 	room, found := resources[key]
 	if !found {
 		// #740 made every annotated/extension job miss the whole resource
@@ -324,6 +334,8 @@ func (q *Queue) batchResourcesFitWithScan(j *Job, m *Machine, resources map[batc
 		}
 		if room.tryYield && key.yieldDemand != "" {
 			if plan, _ := q.scarceYieldPlan(j, m); plan != nil {
+				room = q.batchResourceProjectionWithPlan(j, m, plan)
+			} else if plan := q.rankReclaimPlan(j, m); plan != nil {
 				room = q.batchResourceProjectionWithPlan(j, m, plan)
 			}
 		}
@@ -354,7 +366,7 @@ func (q *Queue) batchResourceProjectionWithPlan(j *Job, m *Machine, plan *placem
 		projected = q.cpuAfterReleases(m, jobs, 0)
 	}
 	memory := q.batchReclaimableGB(j, m)
-	if plan != nil && len(plan.yields) > 0 {
+	if plan != nil && (len(plan.yields) > 0 || len(plan.reclaim) > 0) {
 		memory = m.FreeMemoryGB
 		for _, v := range plan.jobs {
 			if batchOnTarget(v, m) {

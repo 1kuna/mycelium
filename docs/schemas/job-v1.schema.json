@@ -3773,6 +3773,10 @@
           "type": "string",
           "x-contract": "diagnostic"
         },
+        "reclaim_protected_seconds": {
+          "type": "number",
+          "x-contract": "diagnostic"
+        },
         "recovered_results": {
           "description": "Append-only recovery-time evidence linked to exact failed executions. Never changes state, native outcome, ordinary output_refs or dependency eligibility. Metadata and original provenance survive history pruning; bytes expire at each record's expires_at.",
           "items": {
