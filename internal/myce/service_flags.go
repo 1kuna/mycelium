@@ -33,9 +33,6 @@ func BindServiceFlags(f *flag.FlagSet, c *ServiceConfig) {
 		{"model-root", "model source root", &c.ModelRoot},
 		{"model-cache", "local model cache", &c.ModelCache},
 		{"model-cache-bytes", "local model cache bytes", &c.ModelCacheBytes},
-		{"model-config", "model catalog", &c.ModelCatalog},
-		{"model-listen", "worker model proxy listen address", &c.ModelListen},
-		{"model-advertise", "worker model proxy URL reachable by the queue", &c.ModelAdvertise},
 		{"environment-config", "environment catalog", &c.EnvironmentCatalog},
 		{"environment-root", "shared environment root", &c.EnvironmentRoot},
 		{"environment-cache", "local environment cache", &c.EnvironmentCache},
@@ -68,7 +65,6 @@ func BindServiceFlags(f *flag.FlagSet, c *ServiceConfig) {
 		{"file-store-production-reserve", "file store bytes reserved for production", &c.FileStoreProductionReserve},
 		{"upload-spool-dir", "local upload spool", &c.UploadSpoolDir},
 		{"upload-spool-bytes", "upload spool bytes (-1: measured free disk)", &c.UploadSpoolBytes},
-		{"output-delivery-root", "NAS destination for async_nas outputs", &c.OutputDeliveryRoot},
 		{"project-config", "project policy YAML", &c.ProjectConfig},
 		{"host-config", "host policy YAML", &c.HostConfig},
 		{"restart-grace", "queue restart recovery grace", &c.RestartGrace},
@@ -95,6 +91,21 @@ func BindServiceFlags(f *flag.FlagSet, c *ServiceConfig) {
 			f.Float64Var(p, s.name, *p, s.usage)
 		case *time.Duration:
 			f.DurationVar(p, s.name, *p, s.usage)
+		}
+	}
+}
+
+// RetiredServiceFlags are flags of features removed under MY-69 that units
+// written by earlier releases can still pass. Runtime commands accept and
+// ignore them for one release; the installer drops them when it compares or
+// rewrites a unit.
+var RetiredServiceFlags = []string{"output-delivery-root", "model-config", "model-listen", "model-advertise"}
+
+// BindRetiredServiceFlags accepts each retired flag and discards its value.
+func BindRetiredServiceFlags(f *flag.FlagSet) {
+	for _, name := range RetiredServiceFlags {
+		if f.Lookup(name) == nil {
+			f.String(name, "", "retired (MY-69); ignored")
 		}
 	}
 }

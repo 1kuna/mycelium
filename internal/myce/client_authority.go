@@ -2,12 +2,10 @@ package myce
 
 import (
 	"errors"
-	"io"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 )
 
 // ClientAuthority resolves queue access and retains private configuration paths.
@@ -42,21 +40,6 @@ func devSessionQueue() (queue, token string, ok bool) {
 }
 
 func (authority *ClientAuthority) resolve(address, token string) (Client, error) {
-	if path := os.Getenv("MYCE_PROJECT_TOKEN_FILE"); path != "" {
-		var err error
-		token, err = readScopedCredentialFile(path)
-		if err != nil {
-			return Client{}, err
-		}
-	}
-	if IsScopedQueueCredential(token) {
-		// An explicitly scoped client must never fall back to an installed
-		// joining file, which carries fleet authority.
-		if address == "" {
-			return Client{}, errors.New("set MYCE_QUEUE when using a scoped queue credential")
-		}
-		return directQueueClient(address, token)
-	}
 	config, joining := authority.Config, authority.Joining
 	explicitAddress := address != ""
 	if strings.Contains(address, ",") {
@@ -188,25 +171,6 @@ func (authority *ClientAuthority) OwnerClient(address, token string) (Client, er
 		return Client{}, &HTTPError{Status: 403, Code: "owner_authority_unpinned", Message: "HTTPS owner authority requires installed certificate trust; restore the pinned installation"}
 	}
 	return client, nil
-}
-
-func readScopedCredentialFile(path string) (string, error) {
-	invalid := errors.New("cannot read scoped queue credential from a private regular MYCE_PROJECT_TOKEN_FILE")
-	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
-	if err != nil {
-		return "", invalid
-	}
-	defer file.Close()
-	info, err := file.Stat()
-	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 || info.Size() > 256 {
-		return "", invalid
-	}
-	data, err := io.ReadAll(io.LimitReader(file, 256))
-	token := strings.TrimSpace(string(data))
-	if err != nil || !IsScopedQueueCredential(token) {
-		return "", invalid
-	}
-	return token, nil
 }
 
 // ForegroundWorkerClient uses the authority the operator supplied to a

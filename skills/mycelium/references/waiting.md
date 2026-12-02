@@ -68,19 +68,11 @@ at most 1 h; or an absolute `start_by`). Infrastructure interruptions requeue
 it at most twice; its own failures don't retry. A critical Mycelium update can
 still checkpoint and requeue it (MY-39).
 
-## Production leases
+## Later production stages
 
 Submit later stages with `after:` up front: drains and upgrades keep a host
-able to start them. Open a lease only for stages you can't submit ahead:
-
-```sh
-myce fleet lease open --project P --key RUN --for 4h --platform cuda --memory-gb 24
-myce fleet lease close --project P --key RUN
-```
-
-Reopen the same key to renew. A lease grants no priority and reserves no
-capacity. Python: `client.open_production_lease(...)` and
-`close_production_lease(...)`.
+able to start them. Production leases were removed; `myce fleet lease` returns
+`production_lease_removed`.
 
 ## Reservations
 

@@ -75,23 +75,11 @@ with `myce result JOB_ID --attempt N --out DIR`. The job stays failed.
 rerunning anything. The job's failure stays recorded, and recovered results
 never satisfy `after:` or `wait`.
 
-## Complete from queue storage, deliver to NAS later
+## Outputs come back through the queue
 
-For outputs that must land on the NAS, the queue operator sets
-`--output-delivery-root PATH` (on `myce queue` or `myce dev`; an installed
-queue keeps the one it saved). Check `queue_capabilities` in `myce status --json` for
-`async_nas_output_delivery_configured`, then:
-
-```yaml
-output_delivery: async_nas
-outputs: {answer.json: results}
-disk: {output_bytes: 10485760}
-```
-
-The job succeeds once the queue has the outputs; the NAS copy follows in the
-background, so a NAS stall delays delivery instead of failing the job. Use the
-NAS copy only after `delivery.state: verified`. Don't write to the NAS from job
-code.
+Fetch outputs with `myce result` (or `--out DIR`). NAS output delivery was
+removed (MY-69): a spec with `output_delivery` is refused with
+`output_delivery_removed`, and the queue ignores `--output-delivery-root`.
 
 ## See and release project file holdings
 

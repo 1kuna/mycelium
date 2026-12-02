@@ -25,7 +25,7 @@ func (q *Queue) jobFileRetentionDeadline(j *Job) time.Time {
 	retention := jobfiles.Retention{
 		Age: q.jobFileRetention(j), FinishedAt: j.FinishedAt, Finished: terminal(j.State),
 		HasFiles: hasJobFiles(j), Expired: j.FilesExpired,
-		PendingCopy: deliveryPending(j) || checkpointMirrorsPending(j),
+		PendingCopy: checkpointMirrorsPending(j),
 		PendingExit: j.Spec.localFirst() && attemptReleasePending(j),
 	}
 	return retention.Deadline(q.clock.Now())
@@ -84,15 +84,11 @@ func jobFilesTransfer(client Client, downloadContext ...context.Context) jobfile
 
 func serveJobFileBlob(w http.ResponseWriter, r *http.Request, q *Queue, store jobfiles.Store, path string) {
 	hash, meta := strings.CutSuffix(path, "/metadata")
-	if err := q.authorizeScopedBlob(r.Context(), hash); err != nil {
-		respond(w, nil, err)
-		return
-	}
 	serveStoredJobFileBlob(w, r, q.files, store, hash, meta)
 }
 
 func serveStoredJobFileBlob(w http.ResponseWriter, r *http.Request, previous *FileStore, store jobfiles.Store, hash string, meta bool) {
-	refresh := r.Method == http.MethodHead && requestScope(r.Context()) == nil
+	refresh := r.Method == http.MethodHead
 	if refresh {
 		release, err := previous.publication.Protect(r.Context(), hash)
 		if err != nil {
@@ -120,7 +116,7 @@ func serveStoredJobFileBlob(w http.ResponseWriter, r *http.Request, previous *Fi
 	}
 	read := jobfiles.BlobRead{
 		Store: store, Hash: hash, Metadata: meta, Refresh: refresh,
-		Scoped: requestScope(r.Context()) != nil, Now: previous.clock.Now, Restore: previous.restoreMissing,
+		Now: previous.clock.Now, Restore: previous.restoreMissing,
 		Expired: func(ctx context.Context, hash string) bool {
 			return previous.expired != nil && previous.expired(hash, ctx)
 		},
@@ -240,7 +236,7 @@ func jobFileGeneration(save FileCheckpoint) jobfiles.Generation {
 }
 
 func publishJobFileMirror(j Job, dest string, open func(context.Context, jobfiles.Ref) (*os.File, error), progress func()) error {
-	if j.Delivery != nil && deliveryDigest(j) != j.Delivery.ManifestSHA256 {
+	if j.mirror != nil && deliveryDigest(j) != j.mirror.ManifestSHA256 {
 		return ErrStale
 	}
 	root, err := os.OpenRoot(dest)
@@ -248,14 +244,14 @@ func publishJobFileMirror(j Job, dest string, open func(context.Context, jobfile
 		return err
 	}
 	defer root.Close()
-	if j.Delivery != nil {
-		if err := checkDeliveryDestination(root, dest, j.Delivery.DestinationID); err != nil {
+	if j.mirror != nil {
+		if err := checkDeliveryDestination(root, dest, j.mirror.DestinationID); err != nil {
 			return err
 		}
 	}
 	groups := map[string]FileManifest{}
-	resume := j.Delivery != nil && j.Delivery.Kind == localFilesProtocol
-	policy := asyncNAS + "/1"
+	resume := j.mirror != nil && j.mirror.Kind == localFilesProtocol
+	policy := mirrorPolicy
 	if resume {
 		policy = localFilesProtocol
 		groups[j.Spec.Outputs[generationMarker]] = j.OutputRefs
@@ -276,12 +272,12 @@ func publishJobFileMirror(j Job, dest string, open func(context.Context, jobfile
 		files := groups[prefix]
 		var receipt []byte
 		receiptName := ""
-		if j.Delivery != nil {
+		if j.mirror != nil {
 			receiptName = deliveryReceiptName
 			receipt, err = json.Marshal(deliveryReceipt{
-				DestinationID: j.Delivery.DestinationID, Execution: j.Delivery.Execution,
+				DestinationID: j.mirror.DestinationID, Execution: j.mirror.Execution,
 				Machine: j.Machine, Session: j.Session, Policy: policy,
-				ManifestSHA256: j.Delivery.ManifestSHA256, Files: files,
+				ManifestSHA256: j.mirror.ManifestSHA256, Files: files,
 			})
 			if err != nil {
 				return err
@@ -296,7 +292,7 @@ func publishJobFileMirror(j Job, dest string, open func(context.Context, jobfile
 		}
 		if err := mirror.Publish(context.Background(), root); err != nil {
 			var failed *jobfiles.ResultTransferError
-			if j.Delivery == nil && errors.As(err, &failed) {
+			if j.mirror == nil && errors.As(err, &failed) {
 				name, _ := outputDeclarationFor(j.Spec.Outputs, failed.Name)
 				return finalizationErrorFor("output_publication", name, err)
 			}
@@ -383,11 +379,6 @@ func (a API) serveJobFilesBlob(w http.ResponseWriter, r *http.Request, path stri
 	q := a.Queue
 	if q.files == nil {
 		respond(w, nil, sharedFileStoreUnready())
-		return
-	}
-	if r.Method == http.MethodHead && requestScope(r.Context()) != nil &&
-		(r.Header.Get("X-Myce-Input-Claim") != "" || r.Header.Get("X-Myce-File-Attempt") != "" || r.Header.Get("X-Myce-Upload-Purpose") != "") {
-		respond(w, nil, queueScopeForbidden())
 		return
 	}
 	serveJobFileBlob(w, r, q, jobfiles.Store{Dir: q.files.root}, path)

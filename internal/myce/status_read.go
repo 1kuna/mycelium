@@ -108,27 +108,6 @@ func (q *Queue) trimJobSnapshots() {
 	}
 }
 
-// Calls are ephemeral rather than persisted job records. Match their existing
-// transaction rollback boundary, and invalidate only committed changes.
-func (q *Queue) invalidateCallSnapshots(old map[string]*ModelCall) {
-	changed := false
-	for id, before := range old {
-		if !reflect.DeepEqual(before, q.calls[id]) {
-			q.invalidateJobSnapshot(id)
-			changed = true
-		}
-	}
-	for id := range q.calls {
-		if old[id] == nil {
-			q.invalidateJobSnapshot(id)
-			changed = true
-		}
-	}
-	if changed {
-		q.invalidateDependentSnapshots()
-	}
-}
-
 // Host obligations can arrive and clear without changing a job or copy.
 func (q *Queue) invalidateReleaseSnapshots(old map[string]HostRelease) {
 	changed := false
@@ -346,9 +325,7 @@ func (c observationClock) Now() time.Time { return c.at }
 
 type observationState struct {
 	State        state
-	Models       ModelConfig
 	Environments EnvironmentCatalog
-	Calls        map[string]*ModelCall
 	Unreported   map[string]bool
 }
 
@@ -362,7 +339,7 @@ type observationMachineLedger struct {
 	toolInventory             *toolInventory
 	cpuLedger                 bool
 	cpuCapacityBeforeControl  int
-	modelReservationDebtGB    float64
+	deviceReservationDebtGB   float64
 	hostReservationDebtGB     float64
 	hostMemoryIdleBurstGB     float64
 	hostMemoryAllowanceActive bool
@@ -447,9 +424,9 @@ func (q *Queue) captureStatusObservation(id string, options *statusOptions, cont
 		}
 	}
 	// Once a batch execution has started, only policy and host identities are
-	// needed for its eligibility summary. Queued/startup work and calls still
-	// need the active diagnostic context, but never the fleet projection.
-	minimal := selected != nil && q.calls[id] == nil && (terminal(selected.State) || selected.State != "queued" && selected.StartedAt != nil && !jobHasVariants(selected))
+	// needed for its eligibility summary. Queued/startup work still needs the
+	// active diagnostic context, but never the fleet projection.
+	minimal := selected != nil && (terminal(selected.State) || selected.State != "queued" && selected.StartedAt != nil && !jobHasVariants(selected))
 	if !minimal {
 		v.memoryEvidence, v.hostMemoryLedgers = q.memoryEvidence, q.hostMemoryLedgers
 		// Shared-device diagnostics use the same fresh attempt evidence as
@@ -557,7 +534,7 @@ func (q *Queue) captureStatusObservation(id string, options *statusOptions, cont
 			noteCancellation(key)
 		}
 	}
-	if selected != nil && q.calls[id] == nil {
+	if selected != nil {
 		if _, captured := cancellations[id]; !captured {
 			cancellations[id] = cancellationInputs(selected)
 		}
@@ -588,16 +565,16 @@ func (q *Queue) captureStatusObservation(id string, options *statusOptions, cont
 			s.Submissions[key] = &copy
 		}
 	}
-	inputs := observationState{State: s, Models: q.models, Environments: q.environments, Calls: q.calls, Unreported: q.unreported}
+	inputs := observationState{State: s, Environments: q.environments, Unreported: q.unreported}
 	if minimal {
-		inputs.Models, inputs.Environments, inputs.Calls, inputs.Unreported = ModelConfig{}, EnvironmentCatalog{}, nil, nil
+		inputs.Environments, inputs.Unreported = EnvironmentCatalog{}, nil
 	}
 	machineLedgers := make(map[string]observationMachineLedger, len(s.Machines))
 	for key, m := range s.Machines {
 		machineLedgers[key] = observationMachineLedger{healthDelivery: q.freezeHostHealthDelivery(m),
 			toolInventory: m.toolInventory, cpuLedger: m.cpuLedger, cpuCapacityBeforeControl: m.cpuCapacityBeforeControl,
 			memoryShadow: m.MemoryShadow, ramOwners: m.ramOwners,
-			modelReservationDebtGB: m.modelReservationDebtGB, hostReservationDebtGB: m.hostReservationDebtGB,
+			deviceReservationDebtGB: m.deviceReservationDebtGB, hostReservationDebtGB: m.hostReservationDebtGB,
 		}
 	}
 	// Simulator dependency barriers also affect the shared diagnostic planner.
@@ -702,12 +679,12 @@ func (q *Queue) captureStatusObservation(id string, options *statusOptions, cont
 		m.cpuLedger = ledger.cpuLedger
 		m.cpuCapacityBeforeControl = ledger.cpuCapacityBeforeControl
 		m.MemoryShadow, m.ramOwners = ledger.memoryShadow, ledger.ramOwners
-		m.modelReservationDebtGB, m.hostReservationDebtGB = ledger.modelReservationDebtGB, ledger.hostReservationDebtGB
+		m.deviceReservationDebtGB, m.hostReservationDebtGB = ledger.deviceReservationDebtGB, ledger.hostReservationDebtGB
 	}
 	for key := range gatherWait {
 		detached.State.Jobs[key].simGatherWait = true
 	}
-	v.s, v.models, v.environments, v.calls, v.unreported = detached.State, detached.Models, detached.Environments, detached.Calls, detached.Unreported
+	v.s, v.environments, v.unreported = detached.State, detached.Environments, detached.Unreported
 	return v, files, nil
 }
 
@@ -717,19 +694,11 @@ func (q *Queue) findObservationJob(id string) (*Job, error) {
 	if j := q.s.Jobs[id]; j != nil {
 		return j, nil
 	}
-	if c := q.calls[id]; c != nil {
-		return callJob(c), nil
-	}
 	var matches []*Job
 	if len(id) >= 8 {
 		for key, j := range q.s.Jobs {
 			if strings.HasPrefix(key, id) {
 				matches = append(matches, j)
-			}
-		}
-		for key, c := range q.calls {
-			if strings.HasPrefix(key, id) {
-				matches = append(matches, callJob(c))
 			}
 		}
 	}
@@ -752,9 +721,6 @@ func (q *Queue) jobSnapshotRead(id string, contexts ...context.Context) (*Job, *
 
 func (q *Queue) jobSnapshotReceipt(id string, contexts ...context.Context) (*Job, time.Time, bool, error) {
 	ctx := requestContext(contexts)
-	if requestScope(ctx) != nil {
-		return q.scopedJobSnapshot(ctx, id)
-	}
 	resolved, err := q.resolveReadJobID(ctx, id)
 	if err != nil {
 		return nil, time.Time{}, false, err
@@ -874,7 +840,7 @@ func (q *Queue) jobSnapshotCapture(id string, contexts ...context.Context) (*Job
 		v.initStatusPlanning()
 		wait = v.waitHold(j)
 	}
-	j = v.projectStatusJob(j, v.calls[j.ID], queuePlacement{hold: wait}, true)
+	j = v.projectStatusJob(j, queuePlacement{hold: wait}, true)
 	j.DeadlineGuidance = v.deadlineGuidance(j)
 	return j, readCommitted(v.clock), nil
 }
@@ -915,11 +881,7 @@ func (q *Queue) statusSnapshotOptions(options *statusOptions, contexts ...contex
 
 // The serving queue owns this list. Client projections only forward it.
 func (q *Queue) queueCapabilities() []string {
-	capabilities := []string{"paused_start_window_frozen", "fenced_job_control", "fenced_job_control_if_revision"}
-	if q.deliveryRoot != "" {
-		capabilities = append(capabilities, "async_nas_output_delivery_configured")
-	}
-	return capabilities
+	return []string{"paused_start_window_frozen", "fenced_job_control", "fenced_job_control_if_revision"}
 }
 
 func (q *Queue) statusSnapshotGeneration(options *statusOptions, contexts ...context.Context) (Snapshot, error) {

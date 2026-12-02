@@ -38,11 +38,6 @@ func (q *Queue) queueProjection() map[string]queuePlacement {
 	for id, reason := range plan.Waiting {
 		rows[id] = queuePlacement{hold: plannerHold(reason)}
 	}
-	for id, c := range q.calls {
-		if c.Machine == "" && c.Error == "" {
-			rows[id] = queuePlacement{hold: q.callWait(c)}
-		}
-	}
 	return rows
 }
 
@@ -87,18 +82,6 @@ func (q *Queue) plannerTargetWait(j *Job, m *Machine, scan *placementScan) plann
 	work.Variants = []planner.Variant{plannerVariant(q, candidate, m)}
 	snapshot := planner.Snapshot{Machines: []planner.Machine{q.plannerMachine(m)}, Jobs: []planner.Job{work}}
 	return planner.Place(snapshot, q.clock).Waiting[j.ID]
-}
-
-func (q *Queue) callWait(c *ModelCall) *Hold {
-	wait := planner.Reason{Kind: planner.CannotRun, Code: "model_placement", Detail: "waiting for an eligible worker for model " + c.Model}
-	for _, target := range q.plannerMachines() {
-		_, observed := q.callRoom(target, c)
-		if observed.Kind != planner.CannotRun {
-			observed.Machine = target.ID
-			wait = planner.EarlierWait(wait, observed)
-		}
-	}
-	return plannerHold(wait)
 }
 
 func plannerHold(r planner.Reason) *Hold {

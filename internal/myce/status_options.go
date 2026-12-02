@@ -136,9 +136,6 @@ func (q *Queue) selectStatusJobs(o statusOptions) (*statusSelection, error) {
 	for _, j := range q.s.Jobs {
 		add(j)
 	}
-	for _, c := range q.calls {
-		add(callJob(c))
-	}
 	sort.Slice(jobs, func(i, j int) bool { return historyBefore(jobs[i], jobs[j]) })
 	start := 0
 	if o.before != "" {

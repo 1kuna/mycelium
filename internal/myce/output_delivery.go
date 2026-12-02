@@ -15,16 +15,15 @@ import (
 	"time"
 )
 
-const asyncNAS = "async_nas"
+// mirrorPolicy names local-first checkpoint mirrors in their digests and
+// receipts. It keeps the value the retired async_nas output delivery used, so
+// mirrors recorded by earlier releases still verify.
+const mirrorPolicy = "async_nas/1"
 const deliveryReceiptName = ".myce-delivery.json"
 
 // Avoid retry storms against a failing destination; costs at most a minute
 // after recovery. Outstanding syscalls keep their slot regardless of elapsed time.
 const deliveryRetryDelay = time.Minute
-
-// WithOutputDeliveryRoot selects the queue's NAS output destination independently
-// of checkpoint mode. An empty root disables new asynchronous delivery tasks.
-func WithOutputDeliveryRoot(root string) QueueOption { return func(q *Queue) { q.deliveryRoot = root } }
 
 // A delivery records its destination as deliveryRootID, a hash of the
 // recording host's path to the root. Shared-queue members mount one share at
@@ -85,7 +84,7 @@ func checkDeliveryDestination(root *os.Root, path, recorded string) error {
 // publishes one itself. Its filesystem I/O runs outside q.mu.
 func (q *Queue) registerDeliveryDestinations() error {
 	q.mu.RLock()
-	roots := []string{q.deliveryRoot}
+	var roots []string
 	if !q.fileCheckpoints && !q.simulation {
 		roots = append(roots, q.root)
 	}
@@ -143,38 +142,12 @@ type deliveryOperation struct {
 	observed uint64
 }
 
-func deliveryPending(j *Job) bool {
-	return j != nil && j.Delivery != nil && j.Delivery.State != "verified"
-}
-
-func validateOutputDelivery(s Spec) error {
-	if s.OutputDelivery == "" {
-		return nil
-	}
-	if s.OutputDelivery != asyncNAS {
-		return errors.New("output_delivery must be async_nas")
-	}
-	if len(s.Outputs) == 0 || s.Disk == nil || s.Disk.OutputBytes == 0 {
-		return errors.New("async_nas requires outputs and positive disk.output_bytes")
-	}
-	// Fan-out aggregation has its own result ownership, not a single execution.
-	if s.FanOut != nil {
-		return errors.New("async_nas requires individual tasks")
-	}
-	for name, prefix := range s.Outputs {
-		if !validOutputDeclaration(name) || !safeRelative(prefix) || (strings.Split(name, "/")[0] == deliveryReceiptName || strings.Split(name, "/")[0] == ".myce-result-spool") || strings.Split(prefix, "/")[0] == deliveryAliases {
-			return errors.New("async_nas requires relative output names/prefixes without the receipt name")
-		}
-	}
-	return nil
-}
-
 func deliveryDigest(j Job) string {
 	data, _ := json.Marshal(struct {
 		Policy       string
 		Files        FileManifest
 		Destinations map[string]string
-	}{asyncNAS + "/1", j.OutputRefs, j.Spec.Outputs})
+	}{mirrorPolicy, j.OutputRefs, j.Spec.Outputs})
 	sum := sha256.Sum256(data)
 	return hex.EncodeToString(sum[:])
 }
@@ -183,15 +156,15 @@ func sameDelivery(current *Job, snapshot Job) bool {
 	return current != nil && current.State == "succeeded" &&
 		current.ID == snapshot.ID && current.Attempt == snapshot.Attempt &&
 		current.Machine == snapshot.Machine && current.Session == snapshot.Session &&
-		current.Delivery != nil && snapshot.Delivery != nil &&
-		current.Delivery.Execution.ID == current.ID && current.Delivery.Execution.Attempt == current.Attempt &&
-		current.Delivery.Execution == snapshot.Delivery.Execution &&
-		current.Delivery.VerificationRound == snapshot.Delivery.VerificationRound &&
-		current.Delivery.Kind == snapshot.Delivery.Kind && current.Delivery.Generation == snapshot.Delivery.Generation &&
-		current.Delivery.Machine == snapshot.Machine && current.Delivery.Session == snapshot.Session &&
-		current.Delivery.ManifestSHA256 == snapshot.Delivery.ManifestSHA256 &&
-		current.Delivery.DestinationID == snapshot.Delivery.DestinationID &&
-		deliveryDigest(*current) == snapshot.Delivery.ManifestSHA256
+		current.mirror != nil && snapshot.mirror != nil &&
+		current.mirror.Execution.ID == current.ID && current.mirror.Execution.Attempt == current.Attempt &&
+		current.mirror.Execution == snapshot.mirror.Execution &&
+		current.mirror.VerificationRound == snapshot.mirror.VerificationRound &&
+		current.mirror.Kind == snapshot.mirror.Kind && current.mirror.Generation == snapshot.mirror.Generation &&
+		current.mirror.Machine == snapshot.Machine && current.mirror.Session == snapshot.Session &&
+		current.mirror.ManifestSHA256 == snapshot.mirror.ManifestSHA256 &&
+		current.mirror.DestinationID == snapshot.mirror.DestinationID &&
+		deliveryDigest(*current) == snapshot.mirror.ManifestSHA256
 }
 
 // Tick only starts/observes background work. NAS I/O never owns a queue lock,
@@ -204,7 +177,7 @@ func (q *Queue) advanceOutputDelivery(ctx context.Context) error {
 	eligible := active != nil
 	if !eligible {
 		for _, j := range q.deliveryJobs() {
-			if deliveryPending(j) && !q.clock.Now().Before(j.Delivery.NextAttemptAt) {
+			if !q.clock.Now().Before(j.mirror.NextAttemptAt) {
 				eligible = true
 				break
 			}
@@ -223,22 +196,22 @@ func (q *Queue) advanceOutputDelivery(ctx context.Context) error {
 					return nil
 				}
 				now := q.clock.Now()
-				j.Delivery.LastProgressAt = &now
+				j.mirror.LastProgressAt = &now
 				if errors.Is(publishErr, errDeliveryDestination) {
-					j.Delivery.State, j.Delivery.Cause = "failed", "NAS destination configuration missing or changed; restore the original output-delivery-root"
-					j.Delivery.NextAttemptAt = now.Add(deliveryRetryDelay)
+					j.mirror.State, j.mirror.Cause = "failed", "NAS destination configuration missing or changed; restore the original checkpoint root"
+					j.mirror.NextAttemptAt = now.Add(deliveryRetryDelay)
 				} else if publishErr != nil {
-					j.Delivery.State, j.Delivery.Cause = "failed", "NAS publication or receipt verification failed; source files retained"
-					j.Delivery.NextAttemptAt = now.Add(deliveryRetryDelay)
+					j.mirror.State, j.mirror.Cause = "failed", "NAS publication or receipt verification failed; source files retained"
+					j.mirror.NextAttemptAt = now.Add(deliveryRetryDelay)
 				} else {
-					j.Delivery.State, j.Delivery.Cause = "verified", ""
-					j.Delivery.VerifiedAt = &now
-					j.Delivery.NextAttemptAt = time.Time{}
-					if j.Delivery.Kind == localFilesProtocol {
+					j.mirror.State, j.mirror.Cause = "verified", ""
+					j.mirror.VerifiedAt = &now
+					j.mirror.NextAttemptAt = time.Time{}
+					if j.mirror.Kind == localFilesProtocol {
 						job := q.s.Jobs[j.ID]
 						p := checkpointPublication{
-							Result:     Result{Execution: j.Delivery.Execution, Machine: j.Machine, Session: j.Session},
-							Checkpoint: FileCheckpoint{Generation: j.Delivery.Generation, Files: j.OutputRefs},
+							Result:     Result{Execution: j.mirror.Execution, Machine: j.Machine, Session: j.Session},
+							Checkpoint: FileCheckpoint{Generation: j.mirror.Generation, Files: j.OutputRefs},
 							Migration:  job.CheckpointMigration,
 						}
 						q.recordFileGeneration(job, p)
@@ -265,10 +238,10 @@ func (q *Queue) advanceOutputDelivery(ctx context.Context) error {
 				if progress != active.observed {
 					j = q.touchDelivery(j)
 					now := q.clock.Now()
-					j.Delivery.LastProgressAt, j.Delivery.Cause = &now, ""
-				} else if j.Delivery.Cause == "" && j.Delivery.LastProgressAt != nil && q.clock.Now().Sub(*j.Delivery.LastProgressAt) >= checkpointAvailabilityStallBudget {
+					j.mirror.LastProgressAt, j.mirror.Cause = &now, ""
+				} else if j.mirror.Cause == "" && j.mirror.LastProgressAt != nil && q.clock.Now().Sub(*j.mirror.LastProgressAt) >= checkpointAvailabilityStallBudget {
 					j = q.touchDelivery(j)
-					j.Delivery.Cause = "NAS publication stalled; outstanding operation retained"
+					j.mirror.Cause = "NAS publication stalled; outstanding operation retained"
 				}
 				return nil
 			})
@@ -284,12 +257,12 @@ func (q *Queue) advanceOutputDelivery(ctx context.Context) error {
 
 		jobs := []*Job{}
 		for _, j := range q.deliveryJobs() {
-			if deliveryPending(j) && !q.clock.Now().Before(j.Delivery.NextAttemptAt) {
+			if !q.clock.Now().Before(j.mirror.NextAttemptAt) {
 				jobs = append(jobs, j)
 			}
 		}
 		slices.SortFunc(jobs, func(a, b *Job) int {
-			if c := a.Delivery.PendingAt.Compare(b.Delivery.PendingAt); c != 0 {
+			if c := a.mirror.PendingAt.Compare(b.mirror.PendingAt); c != 0 {
 				return c
 			}
 			return strings.Compare(a.ID, b.ID)
@@ -298,17 +271,17 @@ func (q *Queue) advanceOutputDelivery(ctx context.Context) error {
 
 			if q.deliveryPath(candidate) == "" {
 				j := q.touchDelivery(candidate)
-				j.Delivery.State, j.Delivery.Cause = "failed", "NAS destination configuration missing or changed; restore the original output-delivery-root"
+				j.mirror.State, j.mirror.Cause = "failed", "NAS destination configuration missing or changed; restore the original checkpoint root"
 				continue
 			}
-			if candidate.State != "succeeded" || candidate.Attempt != candidate.Delivery.Attempt || candidate.ID != candidate.Delivery.ID || candidate.Machine != candidate.Delivery.Machine || candidate.Session != candidate.Delivery.Session || deliveryDigest(*candidate) != candidate.Delivery.ManifestSHA256 {
+			if candidate.State != "succeeded" || candidate.Attempt != candidate.mirror.Attempt || candidate.ID != candidate.mirror.ID || candidate.Machine != candidate.mirror.Machine || candidate.Session != candidate.mirror.Session || deliveryDigest(*candidate) != candidate.mirror.ManifestSHA256 {
 				continue
 			}
 			j := q.touchDelivery(candidate)
 			now := q.clock.Now()
-			j.Delivery.State, j.Delivery.Cause = "publishing", ""
-			j.Delivery.LastAttemptAt, j.Delivery.LastProgressAt = &now, &now
-			j.Delivery.Attempts++
+			j.mirror.State, j.mirror.Cause = "publishing", ""
+			j.mirror.LastAttemptAt, j.mirror.LastProgressAt = &now, &now
+			j.mirror.Attempts++
 			next = &deliveryOperation{job: cloneJob(j), done: make(chan error, 1)}
 			break
 		}

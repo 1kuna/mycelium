@@ -2,15 +2,11 @@ package myce
 
 import "path/filepath"
 
-// QueueStateRoots enumerates the queue startup roots before any writes. The
-// implicit upload spool is used by Open even when a separate spool is configured.
+// QueueStateRoots enumerates the queue startup roots before any writes.
 // Defaults are resolved here so install and startup cannot omit an implicit root.
-func QueueStateRoots(database, uploads, files, joining string, discovery bool) []string {
+func QueueStateRoots(database, files, joining string, discovery bool) []string {
 	if database == "" {
-		return []string{uploads, files, joining}
-	}
-	if uploads == "" {
-		uploads = database + ".uploads"
+		return []string{files, joining}
 	}
 	if files == "" {
 		files = database + ".files"
@@ -18,5 +14,5 @@ func QueueStateRoots(database, uploads, files, joining string, discovery bool) [
 	if discovery && joining == "" {
 		joining = database + ".joining"
 	}
-	return []string{filepath.Dir(database), database + ".uploads", uploads, files, joining}
+	return []string{filepath.Dir(database), files, joining}
 }

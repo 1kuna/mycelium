@@ -43,7 +43,6 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 		observationClock = observationClocks[0]
 	}
 	observationLimit := newObservationLimit(observationClock, a.Queue)
-	a.registerQueueCredentials(mux)
 	a.registerWait(mux)
 	waitStates := a.Queue.waitIndex()
 	nas := a.Queue.resolveNASInspections()
@@ -113,8 +112,8 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 	a.registerEnrollmentRelease(mux)
 	a.registerEnrollment(mux)
 	a.registerFleetUpgrade(mux)
+	a.registerRemovedFeatures(mux)
 	a.registerDevClock(mux)
-	mux.HandleFunc("POST /api/files/result", a.deliveryResultHandler)
 	a.registerNotifyReceivers(mux)
 	a.registerRecoveredResults(mux)
 	a.registerHostMaintenance(mux)
@@ -155,22 +154,7 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 		report, e := a.Queue.usageSnapshot(a.Queue.clock.Now().Add(-d), r.Context())
 		respondOperation(w, report, e, "usage_unavailable")
 	})
-	mux.HandleFunc("/models/{name}/{path...}", a.modelCall)
-	mux.HandleFunc("/api/workers/resident/{id}/{path...}", func(w http.ResponseWriter, r *http.Request) {
-		respond(w, nil, retiredResidentError())
-	})
 	mux.HandleFunc("GET /api/workers/{id}/events", a.workerEvent)
-	mux.HandleFunc("POST /api/models/sync", func(w http.ResponseWriter, r *http.Request) {
-		respond(w, nil, &HTTPError{Status: http.StatusGone, Code: "model_sync_retired", Message: "stage verified weights under the model root and call the catalog model to load it on demand (docs/services.md)"})
-	})
-	for _, command := range []string{"pin", "unpin"} {
-		mux.HandleFunc("POST /api/models/"+command, func(w http.ResponseWriter, r *http.Request) {
-			respond(w, nil, &HTTPError{Status: http.StatusGone, Code: "model_pin_retired", Message: "call the catalog model to load it on demand and set idle_timeout for retention (docs/services.md)"})
-		})
-	}
-	for _, path := range []string{"/v1/chat/completions", "/v1/completions", "/v1/embeddings"} {
-		mux.HandleFunc("POST "+path, a.modelCall)
-	}
 	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
 		var s Snapshot
 		var err error
@@ -191,7 +175,7 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 		w.Header().Set("Cache-Control", "no-store")
 		_ = statusPage.Execute(w, s)
 	})
-	mux.HandleScopedFunc("GET /api/status", queueRead, func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("GET /api/status", func(w http.ResponseWriter, r *http.Request) {
 		options, err := parseStatusOptions(r.URL.Query())
 		if err != nil {
 			respond(w, nil, err)
@@ -204,10 +188,6 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 		view := query.Get("view")
 		if view != "" && view != "snapshot" {
 			respond(w, nil, reject("status_query_invalid", nil))
-			return
-		}
-		if requestScope(r.Context()) != nil {
-			a.Queue.scopedStatus(w, r, options)
 			return
 		}
 		// Explicit peer byte ceilings retain the bounded, buffered contract.
@@ -276,10 +256,8 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 		respondOperation(w, s, err, "status_unavailable")
 	})
 	const jobDetailPattern = "GET /api/jobs/{id}"
-	a.handleScopedJob(mux, jobDetailPattern, queueRead, func(w http.ResponseWriter, r *http.Request) {
-		if requestScope(r.Context()) == nil {
-			w.Header().Set("X-Myce-Wait", "batch-v1")
-		}
+	mux.HandleFunc(jobDetailPattern, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Myce-Wait", "batch-v1")
 		var j *Job
 		var freshness *SnapshotFreshness
 		var err error
@@ -326,9 +304,6 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 			reply.Spec.Spec = j.Spec
 		}
 		respondOperation(w, reply, err, "status_unavailable")
-	})
-	mux.HandleFunc("GET /api/models/intervals", func(w http.ResponseWriter, r *http.Request) {
-		respond(w, nil, &HTTPError{Status: http.StatusGone, Code: "model_intervals_retired", Message: "read loaded_models from /api/status for current model state"})
 	})
 	mux.HandleFunc("GET /api/jobs/{id}/ledger", func(w http.ResponseWriter, r *http.Request) {
 		query := r.URL.Query()
@@ -382,47 +357,37 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 	}
 	mux.HandleFunc("POST /api/jobs", submitJob)
 	mux.HandleFunc("POST "+completionSubmitPath, submitJob)
-	a.handleScopedJob(mux, "POST /api/jobs/{id}/pause", queueControl, func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("POST /api/jobs/{id}/pause", func(w http.ResponseWriter, r *http.Request) {
 		var request PauseJobRequest
 		if !decode(w, r, &request) {
 			return
 		}
-		if request.Project != "" {
-			if err := authorizeScopedProject(r.Context(), request.Project); err != nil {
-				respond(w, nil, err)
-				return
-			}
-		}
 		j, err := a.Queue.PauseJob(r.PathValue("id"), request, r.Context())
-		respondJobControl(w, r, j, err, "job_pause_invalid")
+		respondOperation(w, j, err, "job_pause_invalid")
 	})
-	a.handleScopedJob(mux, "POST /api/jobs/{id}/resume", queueControl, func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("POST /api/jobs/{id}/resume", func(w http.ResponseWriter, r *http.Request) {
 		var request ResumeJobRequest
 		if !decode(w, r, &request) {
 			return
 		}
 		j, err := a.Queue.ResumeJob(r.PathValue("id"), request.IfRevision, r.Context())
-		respondJobControl(w, r, j, err, "job_resume_invalid")
+		respondOperation(w, j, err, "job_resume_invalid")
 	})
-	a.handleScopedJob(mux, "POST /api/jobs/{id}/control/pause", queueControl, func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("POST /api/jobs/{id}/control/pause", func(w http.ResponseWriter, r *http.Request) {
 		var request FencedPauseRequest
 		if !decode(w, r, &request) {
 			return
 		}
-		if err := authorizeScopedProject(r.Context(), request.Project); err != nil {
-			respond(w, nil, err)
-			return
-		}
 		j, err := a.Queue.FencedPause(r.Context(), r.PathValue("id"), request)
-		respondJobControl(w, r, j, err, "job_pause_invalid")
+		respondOperation(w, j, err, "job_pause_invalid")
 	})
-	a.handleScopedJob(mux, "POST /api/jobs/{id}/control/resume", queueControl, func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("POST /api/jobs/{id}/control/resume", func(w http.ResponseWriter, r *http.Request) {
 		var request FencedResumeRequest
 		if !decode(w, r, &request) {
 			return
 		}
 		j, err := a.Queue.FencedResume(r.Context(), r.PathValue("id"), request)
-		respondJobControl(w, r, j, err, "job_resume_invalid")
+		respondOperation(w, j, err, "job_resume_invalid")
 	})
 	mux.HandleFunc("POST /api/jobs/resize", func(w http.ResponseWriter, r *http.Request) {
 		var request ResizeJobsRequest
@@ -432,7 +397,7 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 		receipt, err := a.Queue.ResizeJobs(r.Context(), request)
 		respondOperation(w, receipt, err, "job_resize_failed")
 	})
-	a.handleScopedJob(mux, "POST /api/jobs/{id}/cancel", queueControl, func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("POST /api/jobs/{id}/cancel", func(w http.ResponseWriter, r *http.Request) {
 		ack, err := a.Queue.CancelJob(r.PathValue("id"), r.Context())
 		respondOperation(w, ack, err, "job_cancel_invalid")
 	})
@@ -444,10 +409,6 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 		if !decode(w, r, &request) {
 			return
 		}
-		if err := authorizeScopedProject(r.Context(), request.Project); err != nil {
-			respond(w, nil, err)
-			return
-		}
 		var key string
 		if err := json.Unmarshal(request.SubmissionKey, &key); err != nil {
 			respond(w, nil, validateSubmissionKey(""))
@@ -456,8 +417,8 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 		ack, err := a.Queue.CancelSubmission(request.Project, key, r.Context())
 		respondOperation(w, ack, err, "job_cancel_invalid")
 	}
-	mux.HandleScopedFunc("POST /api/jobs/cancel", queueControl, cancelSubmission)
-	mux.HandleScopedFunc("POST /api/jobs/control/cancel-by-key", queueControl, cancelSubmission)
+	mux.HandleFunc("POST /api/jobs/cancel", cancelSubmission)
+	mux.HandleFunc("POST /api/jobs/control/cancel-by-key", cancelSubmission)
 	mux.HandleFunc("GET /api/jobs/{id}/logs", func(w http.ResponseWriter, r *http.Request) {
 		after, err := strconv.ParseInt(r.URL.Query().Get("after"), 10, 64)
 		if r.URL.Query().Get("after") == "" {
@@ -642,37 +603,16 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 	return a.Queue.shutdownRequests(a.Queue.measureRequests(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, r.Pattern = mux.Handler(r)
 		if r.URL.Path == "/api/invites/redeem" {
-			if _, candidate := scopedBearer(r); candidate && !fleetQueueAuthorized(r, a.Token) {
-				w.Header().Set("Cache-Control", "no-store")
-				_, err := a.authenticateQueueRequest(r, 0)
-				respond(w, nil, err)
-				return
-			}
 			a.redeemInvite(w, r, joiningPin)
 			return
 		}
-		grant := mux.scoped[r.Pattern]
-		// Refuse the fleet-only wait view before admission consults job priority.
-		if r.Pattern == jobDetailPattern && r.URL.Query().Get("view") == "wait" {
-			grant = 0
-		}
-		var authErr error
-		r, authErr = a.authenticateQueueRequest(r, grant)
-		if authErr != nil {
-			if _, scoped := scopedBearer(r); scoped {
-				w.Header().Set("Cache-Control", "no-store")
-			}
-			if r.URL.Path == "/" && requestScope(r.Context()) == nil {
+		if authErr := authenticateQueueRequest(r, a.Token); authErr != nil {
+			if r.URL.Path == "/" {
 				w.Header().Set("WWW-Authenticate", `Basic realm="Mycelium", charset="UTF-8"`)
 			}
 			logFleetAuthorizationDecision(r, nil, authErr)
 			respond(w, nil, authErr)
 			return
-		}
-		if scope := requestScope(r.Context()); scope != nil {
-			var finish func()
-			w, r, finish = fenceScopedResponse(w, r, scope)
-			defer finish()
 		}
 		if workerProtocolEndpoint(r.URL.Path) && (r.Method == http.MethodPost || r.Method == http.MethodGet) && r.Header.Get("X-Myce-Start-Gate") != startGateProtocol {
 			w.Header().Set("Content-Type", "application/json")
@@ -813,11 +753,7 @@ func respond(w http.ResponseWriter, v any, err error) {
 		}
 		var apiError *HTTPError
 		var observation *observationRefusal
-		_, scoped := w.(*scopedResponse)
 		if errors.As(err, &apiError) && publicErrorCode(apiError.Code) && (apiError.Status < 500 || knownServerRefusal(apiError.Code)) {
-			if apiError.Code == scopedCoordinatorRequiredCode {
-				w.Header().Set("X-Myce-Error-Code", apiError.Code)
-			}
 			if apiError.RetryAfter > 0 {
 				w.Header().Set("Retry-After", strconv.FormatInt(max(1, int64(math.Ceil(apiError.RetryAfter.Seconds()))), 10))
 			}
@@ -827,14 +763,6 @@ func respond(w http.ResponseWriter, v any, err error) {
 			message := apiError.Message
 			if message == "" {
 				message = rejectionMessages[apiError.Code]
-			}
-			if scoped {
-				switch apiError.Code {
-				case "request_too_large":
-					message = "request exceeds current queue capacity"
-				case "request_capacity_unavailable", "projection_capacity_exceeded":
-					message = "current queue capacity could not serve the request"
-				}
 			}
 			body = map[string]any{"error": message, "code": apiError.Code}
 			if apiError.Code == "file_store_capacity" {
@@ -846,7 +774,7 @@ func respond(w http.ResponseWriter, v any, err error) {
 			}
 			if apiError.Code == "client_rate_limited" {
 				body["code_alias"] = "observation_shed_control_pressure"
-				if observation = apiError.observation; observation != nil && !scoped {
+				if observation = apiError.observation; observation != nil {
 					body["route"] = observation.route
 					body["client_kind"] = observation.clientKind
 					body["lock_wait_ns"] = observation.lockWait.Nanoseconds()
@@ -1018,7 +946,7 @@ func (c Client) Call(ctx context.Context, method, path string, in, out any) erro
 		_, streaming := out.(io.Writer)
 		// Never replay a response whose bytes have already reached a caller.
 		broken := !streaming && !errors.As(err, &stalled) && !IsTLSIdentityError(err) && (errors.As(err, &transport) || errors.Is(err, io.ErrUnexpectedEOF))
-		overload := errors.As(err, &api) && api.Code != scopedCoordinatorRequiredCode && (api.Status == 429 || api.Status == 503)
+		overload := errors.As(err, &api) && (api.Status == 429 || api.Status == 503)
 		if c.singleAttempt || !safe || (!broken && !overload) {
 			if last != nil && ctx.Err() != nil {
 				return &clientRetryStopped{last, ctx.Err()}
@@ -1228,9 +1156,6 @@ func (c Client) callOnceShared(ctx context.Context, method, path string, in, out
 	}
 	if res.StatusCode >= 300 {
 		e := &HTTPError{Status: res.StatusCode, RetryAfter: retryAfter(res.Header.Get("Retry-After"), c.clock().Now()), Message: "request failed"}
-		if code := res.Header.Get("X-Myce-Error-Code"); code == scopedCoordinatorRequiredCode {
-			e.Code, e.Message = code, rejectionMessages[code]
-		}
 		var body struct {
 			Cause           *RuntimeCause   `json:"cause"`
 			PathDiagnostic  *PathDiagnostic `json:"path_diagnostic"`

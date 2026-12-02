@@ -121,11 +121,6 @@ func (q *Queue) preparationReleasePlan(offer environmentOffer) *placementPlan {
 	if q.preparationStopping(m) || m.CPUCapacityReason != "" {
 		return nil
 	}
-	for _, s := range q.s.ModelSlots {
-		if s.Machine == m.ID && (s.State == "loading" || s.InFlight > 0) {
-			return nil
-		}
-	}
 
 	p := &placementPlan{machine: m}
 	for _, l := range q.s.PreparationPlans {
@@ -170,7 +165,7 @@ func (q *Queue) preparationReleasePlan(offer environmentOffer) *placementPlan {
 
 	// Reuse the exact CPU ledger, including any separately charged launches.
 	coreFits := func() bool {
-		projected := q.cpuAfterReleases(m, p.jobs, nil, 0)
+		projected := q.cpuAfterReleases(m, p.jobs, 0)
 		if p.environment != nil {
 			projected.FreeCPUCores = max(0, projected.EffectiveCPUCores-projected.CPUInUseCores+p.environment.CPUCores)
 		}

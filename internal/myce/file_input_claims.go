@@ -244,21 +244,6 @@ func (q *Queue) inputClaimContext(ctx context.Context, ref FileRef, allocate boo
 	if ctx.Value(fileStoreOrdinaryKey{}) != nil {
 		required = false
 	}
-	// Legacy async workers declare immutable output identities before transfer.
-	// Keep this completed-output route outside input quota/claim admission.
-	if id == "" && required {
-		for _, j := range q.liveJobs() {
-			if terminal(j.State) || cancelled(j) || j.OutputAdmissionPending {
-				continue
-			}
-			for _, pending := range j.PendingOutputRefs {
-				if pending.SHA256 == ref.SHA256 && (ref.SizeBytes == -1 || pending == ref) {
-					required = false
-					declaredOutput = true
-				}
-			}
-		}
-	}
 	q.mu.RUnlock()
 	if id == "" {
 		if required {
@@ -604,17 +589,6 @@ func (q *Queue) projectFileReservationRefusal(ctx context.Context, status FileSt
 					covered[hash] = min(size, p.Size)
 				}
 			}
-			used = addDiskBytes(used, l.reserved)
-		}
-		// Exact missing output identities already consume the global need.
-		// Count them against their owner's entitlement even before allocation.
-		for _, j := range jobs {
-			if terminal(j.State) || cancelled(j) || j.OutputAdmissionPending || j.Spec.OutputDelivery != asyncNAS {
-				continue
-			}
-			for _, ref := range j.PendingOutputRefs {
-				covered[ref.SHA256] = max(covered[ref.SHA256], uint64(ref.SizeBytes))
-			}
 		}
 		for _, size := range covered {
 			used = addDiskBytes(used, size)
@@ -623,7 +597,7 @@ func (q *Queue) projectFileReservationRefusal(ctx context.Context, status FileSt
 	}
 	available := status.FreeBytes - min(status.FreeBytes, withheld)
 	if need > available {
-		cause := q.capacityCause(status, fileCapacityProject, need, growth, 0, false)
+		cause := q.capacityCause(status, fileCapacityProject, need, growth, false)
 		cause.FileCapacity.AvailableBytes, cause.FileCapacity.ProjectWithheldBytes = available, withheld
 		return &HTTPError{Cause: cause, Status: http.StatusInsufficientStorage, Code: "file_store_capacity", Message: fmt.Sprintf("queue-file-store: need=%d bytes available=%d bytes; other projects' reserved_file_bytes=%d protect capacity; release collected results or reduce new input bytes", need, available, withheld)}
 	}

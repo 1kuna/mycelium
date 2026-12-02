@@ -45,17 +45,17 @@ func (q *Queue) captureResolveSnapshot() *resolveSnapshot {
 	for key, m := range q.s.Machines {
 		snapshot.ledgers[key] = observationMachineLedger{healthDelivery: q.freezeHostHealthDelivery(m),
 			toolInventory: m.toolInventory, cpuLedger: m.cpuLedger,
-			memoryShadow:           m.MemoryShadow,
-			modelReservationDebtGB: m.modelReservationDebtGB, hostReservationDebtGB: m.hostReservationDebtGB}
+			memoryShadow:            m.MemoryShadow,
+			deviceReservationDebtGB: m.deviceReservationDebtGB, hostReservationDebtGB: m.hostReservationDebtGB}
 	}
 	q.freezeContactView(v)
 	if q.simulation {
 		// Simulators bypass persistence and own no immutable record generation.
-		owned := copyObservation(observationState{State: q.s, Models: q.models, Environments: q.environments, Calls: q.calls, Unreported: q.unreported})
-		v.s, v.models, v.environments, v.calls, v.unreported = owned.State, owned.Models, owned.Environments, owned.Calls, owned.Unreported
+		owned := copyObservation(observationState{State: q.s, Environments: q.environments, Unreported: q.unreported})
+		v.s, v.environments, v.unreported = owned.State, owned.Environments, owned.Unreported
 	} else {
-		v.models, v.environments = *q.readModels, *q.readEnvironments
-		v.calls, v.unreported = q.readRuntime.Calls, q.readRuntime.Unreported
+		v.environments = *q.readEnvironments
+		v.unreported = q.readRuntime.Unreported
 	}
 	return snapshot
 }
@@ -114,7 +114,7 @@ func (s *resolveSnapshot) planner(ctx context.Context) (*Queue, error) {
 		}
 		m.toolInventory, m.cpuLedger = l.toolInventory, l.cpuLedger
 		m.MemoryShadow = l.memoryShadow // Preserve the negotiated sizing protocol, as status does.
-		m.modelReservationDebtGB, m.hostReservationDebtGB = l.modelReservationDebtGB, l.hostReservationDebtGB
+		m.deviceReservationDebtGB, m.hostReservationDebtGB = l.deviceReservationDebtGB, l.hostReservationDebtGB
 	}
 	// Catalog construction copies each curve and builds private lookup maps
 	// and slices even when immutable decoding is warm. Reserve the full curve
@@ -156,13 +156,13 @@ func (q *Queue) captureResolveView(ctx context.Context) (*Queue, error) {
 		// a registered environment or model. Small; charged before copying.
 		// Check-ins can update machines (contact, inventory) without a commit,
 		// and eligibility depends on them. Machines are few; copy them live.
-		config := observationState{State: state{Machines: q.s.Machines}, Models: q.models, Environments: q.environments, Unreported: q.unreported}
+		config := observationState{State: state{Machines: q.s.Machines}, Environments: q.environments, Unreported: q.unreported}
 		if err := chargeProjectionValue(ctx, config); err != nil {
 			unlock()
 			return nil, err
 		}
 		owned := copyObservation(config)
-		snapshot.view.models, snapshot.view.environments, snapshot.view.unreported = owned.Models, owned.Environments, owned.Unreported
+		snapshot.view.environments, snapshot.view.unreported = owned.Environments, owned.Unreported
 		snapshot.machines = owned.State.Machines
 		if snapshot.machines == nil {
 			snapshot.machines = map[string]*Machine{}

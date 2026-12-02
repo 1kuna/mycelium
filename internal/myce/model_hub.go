@@ -221,7 +221,7 @@ func (w Worker) modelHub() (*modelHub, error) {
 	hub := &modelHub{endpoint: u, client: http.DefaultClient}
 	if w.SecretRoot != "" {
 		if _, err := os.Lstat(filepath.Join(w.SecretRoot, modelHubSecret)); err == nil {
-			secrets, err := readModelSecrets(w.SecretRoot, map[string]string{"token": modelHubSecret}, w.Client.Token)
+			secrets, err := readLocalSecrets(w.SecretRoot, map[string]string{"token": modelHubSecret}, w.Client.Token)
 			if err != nil {
 				return nil, err
 			}

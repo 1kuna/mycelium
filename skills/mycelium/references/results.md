@@ -18,12 +18,11 @@ Don't exit 0 just to return logs. Declare
 a failed attempt publishes them as `kept/NAME`, fetched with
 `myce result JOB_ID --attempt N --out DIR`.
 
-## Copy outputs to the NAS
+## Outputs on the NAS
 
-If `myce status --json` lists `async_nas_output_delivery_configured` in
-`queue_capabilities`, set `output_delivery: async_nas`. The queue delivers to
-the NAS in the background; use the NAS copy only after
-`delivery.state: verified`. Don't write to the NAS from job code.
+Outputs come back only through the queue: fetch them with `myce result`.
+`output_delivery: async_nas` was removed and is refused with
+`output_delivery_removed`. Don't write to the NAS from job code.
 
 ## Retention and release
 

@@ -67,7 +67,7 @@ func (q *Queue) sharedInputBlobRecoverable(ctx context.Context, ref FileRef) boo
 		return false
 	}
 	view := Queue{
-		s: state, models: *capture.models, environments: *capture.environments,
+		s: state, environments: *capture.environments,
 		clock: observationClock{q.clock.Now()}, fileRetention: capture.source.fileRetention,
 	}
 	var flags fileReferenceFlags
@@ -89,7 +89,7 @@ func (q *Queue) sharedInputBlobRecoverable(ctx context.Context, ref FileRef) boo
 	defer unlock()
 	latest := q.publishedReads.Load().capture
 	return ctx.Err() == nil && latest.generation == capture.generation && latest.source.files == store &&
-		latest.models == capture.models && latest.environments == capture.environments
+		latest.environments == capture.environments
 }
 
 func (c Client) verifySharedInputBlob(ctx context.Context, ref FileRef) error {

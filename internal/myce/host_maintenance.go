@@ -70,7 +70,6 @@ type HostMaintenanceStatus struct {
 
 	Workers         []MaintenanceWorker  `json:"workers"`
 	Attempts        []MaintenanceAttempt `json:"attempts"`
-	Calls           int                  `json:"calls"`
 	Preparations    int                  `json:"preparations"`
 	Sidecars        int                  `json:"sidecars"`
 	PendingReleases []HostRelease        `json:"pending_releases"`
@@ -89,10 +88,6 @@ type HostMaintenanceStatus struct {
 // Use the capability list to carry this advisory through older queues.
 const containerSocketIsolationUnavailable = "native_isolation_container_sockets_unavailable"
 
-func (q *Queue) maintenanceKnown(host string) bool {
-	_, ok := q.s.HostMaintenance[host]
-	return ok
-}
 func (q *Queue) maintenanceBlocked(host string) bool {
 	mode := q.s.HostMaintenance[host].Mode
 	return mode == "drained" || mode == "disabled"
@@ -273,14 +268,6 @@ func (q *Queue) hostMaintenanceStatus(host string) HostMaintenanceStatus {
 	}
 	obligations := q.hostObligations(host)
 	for _, obligation := range obligations {
-		if obligation.Call != nil {
-			out.Calls++
-			continue
-		}
-		if obligation.Engine != nil {
-			out.Sidecars++
-			continue
-		}
 		if obligation.Launch != nil {
 			out.Preparations++
 			continue
@@ -375,30 +362,6 @@ func (q *Queue) maintainHostObligationFor(p HostObligation, deadline *time.Time,
 	switch {
 	case p.Launch != nil && !p.Launch.Started:
 		delete(q.s.PreparationPlans, p.Launch.Attempt)
-	case p.Call != nil:
-		c := q.obligationCall(p.Call)
-		if c == nil || deadline == nil {
-			return
-		}
-		boundStop(&c.StopAt, *deadline)
-		if expired(c.StopAt, q.clock.Now()) && c.Error == "" {
-			c.Error = maintenanceStopCause
-		}
-	case p.Engine != nil:
-		e := p.Engine
-		s := q.s.ModelSlots[slotKey(e.Machine, e.Model, e.Device)]
-		if s == nil || s.Session != e.Session || s.Attempt != e.Attempt {
-			return
-		}
-		if s.State != "failed" && s.State != "unloading" && s.State != "unload_failed" && (s.State != "loading" || deadline != nil) {
-			s.State = "draining"
-		}
-		if deadline != nil {
-			boundStop(&s.StopAt, *deadline)
-			if expired(s.StopAt, q.clock.Now()) && s.State == "draining" {
-				s.State = "unloading"
-			}
-		}
 	case p.Preparation:
 		if deadline == nil {
 			return
@@ -484,11 +447,6 @@ func (q *Queue) changeHostMaintenance(host string, request HostMaintenanceReques
 	case "disable":
 		policy.Mode = "disabled"
 	case "resume":
-		for _, m := range q.s.Machines {
-			if hostID(m) == host && !m.Gone && m.Replacement == nil && q.catalogStale(m) {
-				return errors.New("worker model config does not match queue; install the active catalog before resuming this host")
-			}
-		}
 		q.cancelHostMemoryRebase(host)
 		policy.Mode = "enabled"
 	case "budget":

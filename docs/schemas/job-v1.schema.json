@@ -2647,14 +2647,8 @@
           "format": "date-time",
           "type": "string"
         },
-        "output_commitment_bytes": {
-          "type": "integer"
-        },
         "production": {
           "type": "boolean"
-        },
-        "production_committed_bytes": {
-          "type": "integer"
         },
         "production_reserve_bytes": {
           "type": "integer"
@@ -2693,9 +2687,7 @@
         "growth_bytes",
         "available_bytes",
         "free_bytes",
-        "output_commitment_bytes",
         "production_reserve_bytes",
-        "production_committed_bytes",
         "production_withheld_bytes",
         "project_withheld_bytes"
       ],
@@ -3363,10 +3355,6 @@
           "$ref": "#/$defs/DeadlineGuidance",
           "x-contract": "diagnostic"
         },
-        "delivery": {
-          "$ref": "#/$defs/OutputDelivery",
-          "x-contract": "stable"
-        },
         "dependency": {
           "$ref": "#/$defs/PieceBinding",
           "x-contract": "stable"
@@ -3661,14 +3649,6 @@
           "$ref": "#/$defs/SizeHint",
           "x-contract": "diagnostic"
         },
-        "model_environment_key": {
-          "type": "string",
-          "x-contract": "diagnostic"
-        },
-        "model_environment_needs_source": {
-          "type": "boolean",
-          "x-contract": "diagnostic"
-        },
         "model_limits": {
           "$ref": "#/$defs/ModelLimits",
           "x-contract": "diagnostic"
@@ -3706,10 +3686,6 @@
           "type": "integer",
           "x-contract": "diagnostic"
         },
-        "output_admission_pending": {
-          "type": "boolean",
-          "x-contract": "diagnostic"
-        },
         "output_files": {
           "additionalProperties": {
             "type": "string"
@@ -3722,10 +3698,6 @@
         },
         "output_refs": {
           "$ref": "#/$defs/FileManifest",
-          "x-contract": "diagnostic"
-        },
-        "output_reservation_bytes": {
-          "type": "integer",
           "x-contract": "diagnostic"
         },
         "owner_frozen": {
@@ -3742,10 +3714,6 @@
         },
         "payload_disk_wait": {
           "$ref": "#/$defs/payloadDiskWait",
-          "x-contract": "diagnostic"
-        },
-        "pending_output_refs": {
-          "$ref": "#/$defs/FileManifest",
           "x-contract": "diagnostic"
         },
         "placement": {
@@ -6659,8 +6627,9 @@
           "x-contract": "diagnostic"
         },
         "output_delivery": {
+          "description": "Removed with NAS output delivery (MY-69). Refused at submission with output_delivery_removed; fetch outputs with myce result.",
           "type": "string",
-          "x-contract": "stable"
+          "x-contract": "diagnostic"
         },
         "outputs": {
           "additionalProperties": {

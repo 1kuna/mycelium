@@ -334,7 +334,7 @@ func (p *placement) compareRoutes(j Job, a, b route) int {
 		cmp.Compare(scarcity(x.Machine, a.choice), scarcity(y.Machine, b.choice)),
 		cmp.Compare(x.InterruptionRisk, y.InterruptionRisk),
 		compareRuntime(ax.Runtime, bx.Runtime), prefer(ax.Cached, bx.Cached),
-		prefer(ax.ModelReady, bx.ModelReady), cmp.Compare(ax.Setup, bx.Setup),
+		cmp.Compare(ax.Setup, bx.Setup),
 		prefer(!x.OwnerPresent, !y.OwnerPresent),
 		cmp.Compare(x.RAM.Total, y.RAM.Total),
 		cmp.Compare(x.ID, y.ID))

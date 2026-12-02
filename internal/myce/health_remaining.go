@@ -55,7 +55,7 @@ func (q *Queue) detectRemainingHealth() {
 		}
 		// Actual copy/staging refusals, never cache occupancy or mere coldness.
 		transferRefused := m.FileTransferError != "" && m.FileTransferError != inputTransferRecoveringReason
-		observe("cache/"+m.ID, !intentional && (m.CacheError != "" || transferRefused || slices.ContainsFunc(m.CopyReports, func(r CopyReport) bool { return r.State == "failed" })), HealthAlert{Kind: "staging_cache_refused", Host: hostID(m), Reason: "worker_transfer_refused"})
+		observe("cache/"+m.ID, !intentional && transferRefused, HealthAlert{Kind: "staging_cache_refused", Host: hostID(m), Reason: "worker_transfer_refused"})
 	}
 	for _, j := range q.liveJobs() {
 		if terminal(j.State) || cancelled(j) {

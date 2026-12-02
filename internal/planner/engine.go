@@ -25,15 +25,13 @@ func CompareHostValue(a, b HostValue) int {
 	return cmp.Or(slices.Compare(a.Scarcity, b.Scarcity), cmp.Compare(a.RAMGB, b.RAMGB))
 }
 
-// ReleaseRoute is an engine or batch route after exact release obligations
-// have been projected. Completion is supplied for batch routes.
+// ReleaseRoute is a batch route after exact release obligations have been
+// projected.
 type ReleaseRoute struct {
 	ID, Machine        string
 	Host               HostValue
 	RecheckRAM         bool
 	Stops, Disruptions int
-	Readiness          int // Ready, loading, then cold.
-	TransferSeconds    float64
 	Completion         *Completion
 	Moves              []Move
 }
@@ -77,7 +75,6 @@ type PreparationRoute struct {
 	Affinity   int
 	Preferred  bool
 	Completion Completion
-	ModelReady bool
 	Setup      float64
 }
 
@@ -90,7 +87,7 @@ func PreferPreparation(a, b PreparationRoute, stable bool) bool {
 	if rank, known := CompareCompletion(a.Completion, b.Completion, stable); known {
 		return rank < 0
 	}
-	if rank := cmp.Or(prefer(a.ModelReady, b.ModelReady), cmp.Compare(a.Setup, b.Setup)); rank != 0 {
+	if rank := cmp.Compare(a.Setup, b.Setup); rank != 0 {
 		return rank < 0
 	}
 	if !stable {
@@ -112,7 +109,7 @@ func chooseReleaseRoute(routes []ReleaseRoute) ReleaseRoute {
 	return slices.MinFunc(routes, func(a, b ReleaseRoute) int {
 		order := cmp.Or(prefer(!a.RecheckRAM, !b.RecheckRAM),
 			cmp.Compare(a.Stops, b.Stops), cmp.Compare(a.Disruptions, b.Disruptions),
-			cmp.Compare(a.Readiness, b.Readiness), CompareHostValue(a.Host, b.Host))
+			CompareHostValue(a.Host, b.Host))
 		if order != 0 {
 			return order
 		}
@@ -120,7 +117,6 @@ func chooseReleaseRoute(routes []ReleaseRoute) ReleaseRoute {
 			rank, _ := CompareCompletion(*a.Completion, *b.Completion, true)
 			return rank
 		}
-		return cmp.Or(cmp.Compare(a.TransferSeconds, b.TransferSeconds),
-			cmp.Compare(a.Machine, b.Machine), cmp.Compare(a.ID, b.ID))
+		return cmp.Or(cmp.Compare(a.Machine, b.Machine), cmp.Compare(a.ID, b.ID))
 	})
 }

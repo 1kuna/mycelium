@@ -94,14 +94,6 @@ func (q *Queue) hostMemoryLedger(m *Machine) *HostMemoryLedger {
 		}
 		add(HostMemoryOwner{Kind: "release", Execution: &Execution{ID: r.Job, Attempt: r.Attempt}, Machine: r.Machine, Session: r.Session, State: "release_pending", ChargeGB: r.HostChargeGB, GrowthGB: r.HostChargeGB})
 	}
-	for _, s := range q.s.ModelSlots {
-		owner := slotMachine(q.s.Machines[s.Machine], s)
-		if owner != nil && slotReservesMemory(s) && hostID(owner) == hostID(m) {
-			model, _ := q.model(s.Model)
-			need := hostNeed(owner, model.MemoryGB, model.HostMemoryGB)
-			add(HostMemoryOwner{Kind: "model", Model: s.Model, ModelAttempt: s.Attempt, Machine: s.Machine, Session: s.Session, State: s.State, ChargeGB: need, GrowthGB: need})
-		}
-	}
 	slices.SortFunc(l.Owners, func(a, b HostMemoryOwner) int {
 		x, y := Execution{}, Execution{}
 		if a.Execution != nil {

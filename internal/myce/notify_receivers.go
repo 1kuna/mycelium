@@ -76,9 +76,6 @@ func (q *Queue) RegisterNotifyReceiver(ctx context.Context, project, name string
 	if !q.notifyDestinations.validURL(request.URL) {
 		return NotifyReceiverReceipt{}, &HTTPError{Status: 400, Code: "notify_receiver_invalid", Message: "the receiver URL must be HTTPS (plain HTTP only to an operator-allowed host) without credentials or a fragment"}
 	}
-	if err := authorizeScopedProject(ctx, project); err != nil {
-		return NotifyReceiverReceipt{}, err
-	}
 	canary := completionWebhookEvent{ID: "receiver-canary/" + ID(), State: "canary"}
 	if failure := q.notifyDestinations.post(ctx, request.URL, canary); failure != "" {
 		return NotifyReceiverReceipt{}, &HTTPError{Status: 422, Code: "notify_canary_failed", Message: "canary delivery failed: " + notifySaw(failure) + "; the receiver was not registered"}
@@ -157,7 +154,7 @@ func (q *Queue) operatorFindings() []string {
 }
 
 func (a API) registerNotifyReceivers(mux *requestMux) {
-	mux.HandleScopedFunc("PUT /api/notify/receivers/{project}/{name}", queueControl, func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("PUT /api/notify/receivers/{project}/{name}", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		var request NotifyReceiverRequest
 		if !decode(w, r, &request) {

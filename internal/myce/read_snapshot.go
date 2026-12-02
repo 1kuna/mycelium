@@ -388,23 +388,14 @@ func (q *Queue) publishReadRecordChanges(next map[string][]byte, stateRecord *re
 }
 
 // Configuration is replaced by its setters; compare with detached copies so
-// unchanged commits reuse it. Calls and unreported contacts are small ephemeral
-// control records and are frozen once per commit, rather than once per reader.
+// unchanged commits reuse it. Unreported contacts are small ephemeral control
+// records and are frozen once per commit, rather than once per reader.
 func (q *Queue) publishReadRuntime() {
-	if q.models.registered() != nil {
-		if q.readModels == nil || q.readModels.registration != q.models.registration || q.readModels.Idle != q.models.Idle || q.readModels.Wait != q.models.Wait {
-			value := q.models
-			q.readModels = &value
-		}
-	} else if q.readModels == nil || !reflect.DeepEqual(*q.readModels, q.models) {
-		value := copyObservationValue(reflect.ValueOf(q.models)).Interface().(ModelConfig)
-		q.readModels = &value
-	}
 	if q.readEnvironments == nil || !reflect.DeepEqual(*q.readEnvironments, q.environments) {
 		value := copyObservationValue(reflect.ValueOf(q.environments)).Interface().(EnvironmentCatalog)
 		q.readEnvironments = &value
 	}
-	value := copyObservation(observationState{Calls: q.calls, Unreported: q.unreported})
+	value := copyObservation(observationState{Unreported: q.unreported})
 	q.readRuntime = &value
 	q.readGeneration = &readGeneration{root: q.readRoot}
 	q.readSamples = make(map[string]map[attemptKey]hostMemorySample, len(q.hostMemorySamples))
@@ -414,7 +405,7 @@ func (q *Queue) publishReadRuntime() {
 	// The terminal revision is read after invalidateTerminalStatus and stored
 	// with the capture, so a status cache entry built from this publication
 	// can never claim a later terminal fence it does not contain.
-	published := &publishedReadIndex{root: q.readRoot, calls: value.Calls, capture: q.freezeReadCapture(), terminal: q.statusCache.terminalRevision.Load()}
+	published := &publishedReadIndex{root: q.readRoot, capture: q.freezeReadCapture(), terminal: q.statusCache.terminalRevision.Load()}
 	// Cache lookups/removal and capture publication share this short fence.
 	// Projection and metadata copying remain outside it; unchanged commits keep
 	// their entries. An in-flight old response may finish but cannot repopulate
@@ -518,7 +509,6 @@ func (q *Queue) republishContact() {
 // must not queue behind the writer merely to resolve the same job again.
 type publishedReadIndex struct {
 	root     *readNode
-	calls    map[string]*ModelCall
 	capture  *committedReadCapture
 	terminal uint64 // statusCache.terminalRevision at publication
 }
@@ -892,20 +882,19 @@ type readFreshness struct {
 }
 type committedReadCapture struct {
 	generation    *readGeneration
-	models        *ModelConfig
 	environments  *EnvironmentCatalog
 	runtime       *observationState
 	source        *Queue
 	contactInputs *Queue // Immutable scalar inputs; derive contact diagnostics off-lock.
 	ledgers       map[string]observationMachineLedger
 	fresh         map[string]readFreshness
-	retained      int                 // jobs plus calls, for the compact summary
+	retained      int                 // retained jobs, for the compact summary
 	delivery      HealthAlertDelivery // counts over retained health events
 	notify        []StatusNotify      // failing completion notifications
 }
 
 func (q *Queue) freezeReadCapture() *committedReadCapture {
-	generation, models, environments, runtime := q.readGeneration, q.readModels, q.readEnvironments, q.readRuntime
+	generation, environments, runtime := q.readGeneration, q.readEnvironments, q.readRuntime
 	source := &Queue{clock: observationClock{q.clock.Now()}, nasAvailable: q.nasAvailable, evidenceRetention: q.evidenceRetention, efficiencyView: q.efficiencyView,
 		simulation: q.simulation, lossTimeouts: q.lossTimeouts, productionInfrastructureRetries: q.productionInfrastructureRetries,
 		networkQuiet: q.networkQuiet, root: q.root, files: q.files, fileCheckpoints: q.fileCheckpoints, diskHost: q.diskHost, controlCPU: q.controlCPU, fileRetention: q.fileRetention, hostMemorySamples: q.readSamples, memoryEvidence: q.memoryEvidence, detachedRead: true}
@@ -926,13 +915,13 @@ func (q *Queue) freezeReadCapture() *committedReadCapture {
 		ledgers[key] = observationMachineLedger{healthDelivery: q.freezeHostHealthDelivery(m),
 			toolInventory: m.toolInventory, cpuLedger: m.cpuLedger, cpuCapacityBeforeControl: m.cpuCapacityBeforeControl,
 			memoryShadow: m.MemoryShadow, ramOwners: m.ramOwners,
-			modelReservationDebtGB: m.modelReservationDebtGB, hostReservationDebtGB: m.hostReservationDebtGB, hostMemoryIdleBurstGB: m.hostMemoryIdleBurstGB,
+			deviceReservationDebtGB: m.deviceReservationDebtGB, hostReservationDebtGB: m.hostReservationDebtGB, hostMemoryIdleBurstGB: m.hostMemoryIdleBurstGB,
 			hostMemoryAllowanceActive: m.hostMemoryAllowanceActive, hostRAMGateSeen: m.hostRAMGateSeen}
 		fresh[key] = readFreshness{m.LastSeen, q.unreported[key]}
 	}
-	return &committedReadCapture{generation: generation, models: models, environments: environments, runtime: runtime, source: source,
+	return &committedReadCapture{generation: generation, environments: environments, runtime: runtime, source: source,
 		contactInputs: q.captureContactInputs(source.clock), ledgers: ledgers, fresh: fresh,
-		retained: len(q.s.Jobs) + len(q.calls), delivery: *q.healthAlertDelivery(), notify: q.notifyFailures()}
+		retained: len(q.s.Jobs), delivery: *q.healthAlertDelivery(), notify: q.notifyFailures()}
 }
 
 // Reference walks, cancellation, capacity scans and recursive copying run on
@@ -999,7 +988,7 @@ func (capture *committedReadCapture) statusContactInputs(q *Queue, at time.Time)
 	base := capture.contactInputs
 	v := &Queue{clock: observationClock{at}, simulation: base.simulation, lossTimeouts: base.lossTimeouts,
 		restartUntil: base.restartUntil, restartControlUntil: base.restartControlUntil, restartGraceDuration: base.restartGraceDuration, restartService: base.restartService,
-		s: base.s, calls: base.calls, contacts: make(map[string]*workerContact, len(base.s.Machines))}
+		s: base.s, contacts: make(map[string]*workerContact, len(base.s.Machines))}
 	if base.mu.control != nil {
 		v.mu.control = &controlClock{clock: v.clock.Now, at: at, opportunity: q.controlNow()}
 	}
@@ -1089,14 +1078,14 @@ func (capture *committedReadCapture) detachedQueue(ctx context.Context, readAt t
 	if contact.mu.control != nil {
 		source.mu.control = &controlClock{clock: source.clock.Now, at: source.clock.Now(), opportunity: contact.controlNow()}
 	}
-	generation, models, environments, runtime := capture.generation, capture.models, capture.environments, capture.runtime
+	generation, environments := capture.generation, capture.environments
 	ledgers, fresh := capture.ledgers, capture.fresh
 	var err error
 	source.s, source.records, err = load(generation)
 	if err != nil {
 		return nil, err
 	}
-	source.models, source.environments, source.calls = *models, *environments, runtime.Calls
+	source.environments = *environments
 	source.unreported = make(map[string]bool, len(fresh))
 	source.s.Machines = maps.Clone(source.s.Machines)
 	for key, m := range source.s.Machines {
@@ -1115,7 +1104,7 @@ func (capture *committedReadCapture) detachedQueue(ctx context.Context, readAt t
 		copy.cpuLedger = l.cpuLedger
 		copy.cpuCapacityBeforeControl = l.cpuCapacityBeforeControl
 		copy.MemoryShadow, copy.ramOwners = l.memoryShadow, l.ramOwners
-		copy.modelReservationDebtGB = l.modelReservationDebtGB
+		copy.deviceReservationDebtGB = l.deviceReservationDebtGB
 		copy.hostReservationDebtGB = l.hostReservationDebtGB
 		copy.hostMemoryIdleBurstGB, copy.hostMemoryAllowanceActive = l.hostMemoryIdleBurstGB, l.hostMemoryAllowanceActive
 		copy.hostRAMGateSeen = l.hostRAMGateSeen
@@ -1128,7 +1117,7 @@ func (capture *committedReadCapture) detachedQueue(ctx context.Context, readAt t
 // fences still recheck the resolved exact ID before publishing a receipt.
 func (q *Queue) resolveReadJobID(ctx context.Context, id string) (string, error) {
 	if index := q.publishedReads.Load(); index != nil {
-		resolved, err := resolveReadIndex(ctx, index.root, index.calls, id)
+		resolved, err := resolveReadIndex(ctx, index.root, id)
 		// Offline import/test callers can install unpublished jobs. Preserve
 		// that path only while the writer is free; an unknown or ambiguous ID
 		// is answered from committed state rather than waiting for a writer.
@@ -1143,7 +1132,7 @@ func (q *Queue) resolveReadJobID(ctx context.Context, id string) (string, error)
 	if err != nil {
 		return "", err
 	}
-	root, runtime := q.readRoot, q.readRuntime
+	root := q.readRoot
 	imported := q.records != nil && q.records.jobCount != len(q.s.Jobs)
 	if root == nil || imported {
 		j, e := q.findObservationJob(id)
@@ -1154,18 +1143,11 @@ func (q *Queue) resolveReadJobID(ctx context.Context, id string) (string, error)
 		return j.ID, nil
 	}
 	unlock()
-	var calls map[string]*ModelCall
-	if runtime != nil {
-		calls = runtime.Calls
-	}
-	return resolveReadIndex(ctx, root, calls, id)
+	return resolveReadIndex(ctx, root, id)
 }
 
-func resolveReadIndex(ctx context.Context, root *readNode, calls map[string]*ModelCall, id string) (string, error) {
+func resolveReadIndex(ctx context.Context, root *readNode, id string) (string, error) {
 	if readGet(root, "jobs/"+id) != nil {
-		return id, nil
-	}
-	if calls[id] != nil {
 		return id, nil
 	}
 	var matches []*Job
@@ -1187,13 +1169,6 @@ func resolveReadIndex(ctx context.Context, root *readNode, calls map[string]*Mod
 			}
 		}
 		visit(root)
-		if calls != nil {
-			for key := range calls {
-				if strings.HasPrefix(key, id) {
-					matches = append(matches, &Job{ID: key})
-				}
-			}
-		}
 	}
 	j, err := FindJob(matches, id)
 	if err != nil {

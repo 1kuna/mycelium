@@ -97,20 +97,6 @@ func (c *EnvironmentCache) evictWithMode(key, reason string, mode diskCacheEvict
 func (q *Queue) environmentReferenced(ctx context.Context, key string) bool {
 	unlock := requestReadLock(ctx, &q.mu)
 	defer unlock()
-	for _, slot := range q.s.ModelSlots {
-		if slot.EnvironmentRecipe != nil && slot.EnvironmentRecipe.Key == key {
-			return true
-		}
-	}
-	for _, call := range q.calls {
-		if model, ok := q.model(call.Model); ok {
-			for _, recipe := range q.environments.Environments[model.Environment] {
-				if recipe.Key == key {
-					return true
-				}
-			}
-		}
-	}
 	held := map[string]bool{}
 	for _, r := range q.s.HostReleases {
 		held[r.Job] = true

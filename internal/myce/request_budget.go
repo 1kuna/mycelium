@@ -226,12 +226,10 @@ func (q *Queue) withRequestBudget(w http.ResponseWriter, r *http.Request) (*http
 		r = r.WithContext(context.WithValue(r.Context(), peerResponseBudgetKey{}, peer))
 	}
 	allocation := &requestAllocation{budgets: &q.requestBudgets, limit: n}
-	if requestScope(r.Context()) == nil {
-		w.Header().Set("X-Myce-Request-Budgets", requestBudgetProtocol)
-		// Growing input and decoder buffers each need up to two copies; token and
-		// decoded strings need another two. These are representation costs.
-		w.Header().Set("X-Myce-Max-Body-Bytes", strconv.FormatInt(n/6, 10))
-	}
+	w.Header().Set("X-Myce-Request-Budgets", requestBudgetProtocol)
+	// Growing input and decoder buffers each need up to two copies; token and
+	// decoded strings need another two. These are representation costs.
+	w.Header().Set("X-Myce-Max-Body-Bytes", strconv.FormatInt(n/6, 10))
 	r = r.WithContext(context.WithValue(r.Context(), requestBudgetKey{}, allocation))
 	return r, allocation.close, nil
 }

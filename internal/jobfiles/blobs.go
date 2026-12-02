@@ -16,7 +16,6 @@ type BlobRead struct {
 	Hash         string
 	Metadata     bool
 	Refresh      bool
-	Scoped       bool
 	Now          func() time.Time
 	Restore      func(string)
 	Expired      func(context.Context, string) bool
@@ -99,9 +98,7 @@ func (b BlobRead) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	w.Header().Set("ETag", `"`+b.Hash+`"`)
-	if !b.Scoped {
-		w.Header().Set("Cache-Control", "private, immutable")
-	}
+	w.Header().Set("Cache-Control", "private, immutable")
 	http.ServeContent(w, r, b.Hash, time.Time{}, f)
 }
 

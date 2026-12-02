@@ -3,7 +3,6 @@ package myce
 import (
 	"maps"
 	"slices"
-	"sort"
 
 	"mycelium/internal/planner"
 )
@@ -15,8 +14,6 @@ type placementPlan struct {
 	yields           map[string]*ScarceHostYield
 	machine          *Machine
 	jobs             []*Job
-	slots            []*ModelSlot
-	calls            []HostObligation
 	obligations      map[string]HostObligation
 	stops            int
 	cost             int
@@ -27,9 +24,6 @@ type placementPlan struct {
 	poolRecheck      bool
 }
 
-func (p *placementPlan) cheaper(other *placementPlan) bool {
-	return other == nil || p.stops < other.stops || p.stops == other.stops && p.cost < other.cost
-}
 func (p *placementPlan) addJob(j *Job) {
 	for _, old := range p.jobs {
 		if old == j {
@@ -40,20 +34,6 @@ func (p *placementPlan) addJob(j *Job) {
 	if j.State == "running" {
 		p.stops++
 		if !j.Spec.Resumable {
-			p.cost++
-		}
-	}
-}
-func (p *placementPlan) addSlot(s *ModelSlot) {
-	for _, old := range p.slots {
-		if old == s {
-			return
-		}
-	}
-	p.slots = append(p.slots, s)
-	if s.State != "draining" && s.State != "unloading" {
-		p.stops++
-		if s.InFlight > 0 {
 			p.cost++
 		}
 	}
@@ -74,12 +54,6 @@ func (q *Queue) releaseMoves(p *placementPlan, demand string) []planner.Move {
 		key := obligationKey(o)
 		p.obligations[key] = o
 		moves = append(moves, planner.Move{Slot: key, From: machine, ForJob: demand})
-	}
-	for _, s := range p.slots {
-		add(HostObligation{Engine: &HostEngineExecution{Machine: s.Machine, Session: s.Session, Model: s.Model, Device: s.Device, Attempt: s.Attempt}}, s.Machine)
-	}
-	for _, c := range p.calls {
-		add(c, c.Call.Machine)
 	}
 	if p.environment != nil {
 		add(HostObligation{Launch: p.environment}, p.environment.Machine)
@@ -152,64 +126,13 @@ func (q *Queue) addDeviceTierStops(p *placementPlan, demand *Job) bool {
 		}
 		p.addJob(r)
 	}
-	for _, s := range q.s.ModelSlots {
-		if !slotOnTarget(s, m) || !slotReservesMemory(s) || s.Model == demand.Spec.Needs.Model || q.comparePriority(q.slotSpec(s), demand.Spec) == 0 {
-			continue
-		}
-		if !q.slotReclaimableFor(s, demand.Spec) {
-			return false
-		}
-		p.addSlot(s)
-	}
 	return true
 }
 
-// Calls reclaim only the required request slots, preserving the ready engine
-// and pin intent. The slot remains occupied until finishCall acknowledges it.
-func (q *Queue) callSlotPlan(m *Machine, c *ModelCall, s *ModelSlot, limit int) *placementPlan {
-	p := &placementPlan{machine: m}
-	if limit == 0 || s.InFlight < limit {
-		return p
-	}
-	var victims []HostObligation
-	for _, o := range q.hostObligations(hostID(m)) {
-		if o.Call == nil {
-			continue
-		}
-		v := q.obligationCall(o.Call)
-		if v != nil && v.Machine == m.ID && v.Session == s.Session && v.Attempt == s.Attempt && v.Model == s.Model && q.comparePriority(callJob(v).Spec, callJob(c).Spec) > 0 {
-			victims = append(victims, o)
-		}
-	}
-	sort.Slice(victims, func(i, j int) bool {
-		a, b := q.obligationCall(victims[i].Call), q.obligationCall(victims[j].Call)
-		if (a.PriorityStop != nil) != (b.PriorityStop != nil) {
-			return a.PriorityStop != nil
-		}
-		if n := q.comparePriority(callJob(a).Spec, callJob(b).Spec); n != 0 {
-			return n > 0
-		}
-		return a.ID < b.ID
-	})
-	need := s.InFlight - limit + 1
-	if len(victims) < need {
-		return nil
-	}
-	for _, o := range victims[:need] {
-		p.calls = append(p.calls, o)
-		if q.obligationCall(o.Call).PriorityStop == nil {
-			p.stops++
-			p.cost++
-		}
-	}
-	return p
-}
-
-// roomPlan is shared by batches (including native groups and environment
-// demands), model loads and pins. A batch needs the worker's command slot;
-// engines can coexist with a batch when the resource vector has room.
-func (q *Queue) roomPlan(j *Job, m *Machine, batch bool) *placementPlan {
-	best, yield := q.ordinaryRoomPlan(j, m, batch)
+// roomPlan is shared by batches, including native groups and environment
+// demands. A batch needs the worker's command slot.
+func (q *Queue) roomPlan(j *Job, m *Machine) *placementPlan {
+	best, yield := q.ordinaryRoomPlan(j, m)
 	if yield {
 		best, _ = q.scarceYieldPlan(j, m)
 	}
@@ -219,50 +142,36 @@ func (q *Queue) roomPlan(j *Job, m *Machine, batch bool) *placementPlan {
 // Ordinary release decisions depend on the resource vector and tier. Scarce
 // yield decisions also belong to the exact demand, so keep that fallback out
 // of the shared projection used by an immutable candidate pass.
-func (q *Queue) ordinaryRoomPlan(j *Job, m *Machine, batch bool) (*placementPlan, bool) {
+func (q *Queue) ordinaryRoomPlan(j *Job, m *Machine) (*placementPlan, bool) {
 	if m.Recovering {
 		return nil, false
 	}
-	if batch {
-		for _, r := range q.s.HostReleases {
-			if !q.batchReleaseOnTarget(r, m) {
-				continue
-			}
-			current := q.s.Jobs[r.Job]
-			if current == nil || current.Machine != r.Machine || current.Session != r.Session || current.Attempt != r.Attempt || (current.State != "running" && current.State != "stopping") {
-				// No live attempt can be preempted to release this slot.
-				return nil, false
-			}
+	for _, r := range q.s.HostReleases {
+		if !q.batchReleaseOnTarget(r, m) {
+			continue
+		}
+		current := q.s.Jobs[r.Job]
+		if current == nil || current.Machine != r.Machine || current.Session != r.Session || current.Attempt != r.Attempt || (current.State != "running" && current.State != "stopping") {
+			// No live attempt can be preempted to release this slot.
+			return nil, false
 		}
 	}
-	best := q.roomPlanWithBatch(j, m, batch, batch)
-	if !batch {
-		if p := q.roomPlanWithBatch(j, m, false, true); p != nil && p.cheaper(best) {
-			best = p
-		}
-	}
+	best := q.roomPlanWithBatch(j, m)
 	if best != nil && !q.addDeviceTierStops(best, j) {
 		return nil, false
 	}
-	return best, best == nil && batch
+	return best, best == nil
 }
-func (q *Queue) roomPlanWithBatch(j *Job, m *Machine, batch, releaseBatch bool, yieldPlans ...map[string]*ScarceHostYield) *placementPlan {
+func (q *Queue) roomPlanWithBatch(j *Job, m *Machine, yieldPlans ...map[string]*ScarceHostYield) *placementPlan {
 	m = q.launchCapacityProjection(j, m)
 	p := &placementPlan{machine: m, preparations: true}
 	if len(yieldPlans) > 0 {
 		p.yields = yieldPlans[0]
 	}
-	if batch && pooledMemory(j) && !q.planPoolCustody(j, m, p) {
+	if pooledMemory(j) && !q.planPoolCustody(j, m, p) {
 		return nil
 	}
 	need, host := j.Spec.Needs.MemoryGB, j.Spec.Needs.HostMemoryGB
-	if !batch {
-		model, ok := q.model(j.Spec.Needs.Model)
-		if !ok || q.modelLoadDiskHeadroomReason(model, m) != "" {
-			return nil
-		}
-		need, host = model.MemoryGB, model.HostMemoryGB
-	}
 	// Only preparation launches participate here. Enumerating every retained
 	// execution copies the entire backlog for each candidate's resource check.
 	for _, launch := range q.s.PreparationPlans {
@@ -294,43 +203,34 @@ func (q *Queue) roomPlanWithBatch(j *Job, m *Machine, batch, releaseBatch bool, 
 		cards, share = m.groupMembers, need/float64(len(m.groupMembers))
 	}
 	// Only a single-card demand shares; a group keeps every card it takes.
-	shared := false
-	if batch {
-		// Tier-isolated cards forbid mixed tiers; planning still preserves equal-tier
-		// co-tenants while requiring every lower tier's exact release below.
-		_, shared = q.deviceCoTenants(m, j, !isolatesDeviceTiers(m))
-	}
+	// Tier-isolated cards forbid mixed tiers; planning still preserves equal-tier
+	// co-tenants while requiring every lower tier's exact release below.
+	_, shared := q.deviceCoTenants(m, j, !isolatesDeviceTiers(m))
 	for _, card := range cards {
-		if !q.cardRoom(j, card, share, batch, releaseBatch, shared, p) {
+		if !q.cardRoom(j, card, share, shared, p) {
 			return nil
 		}
 	}
 	// Mandatory/local releases already provide RAM as well as GPU memory;
 	// the host-wide plan credits them once before asking for more.
-	projected := q.cpuAfterReleases(m, p.jobs, p.slots, p.preparationCores)
+	projected := q.cpuAfterReleases(m, p.jobs, p.preparationCores)
 	var pooledReclaim *placementPlan
 	unifiedHost := m.UnifiedMemory || m.CapabilityProfile != nil && m.CapabilityProfile.MemoryLayout == "unified"
-	if batch && pooledMemory(j) && workerUsesMemoryPools(m) && unifiedHost && jobClass(j.Spec) == "production" {
+	if pooledMemory(j) && workerUsesMemoryPools(m) && unifiedHost && jobClass(j.Spec) == "production" {
 		pooledReclaim = p
 	} else if jobClass(j.Spec) == "production" {
 		projected.hostReservationDebtGB -= q.unifiedReleaseDebtCredit(m, p.jobs)
 	}
-	releasedJobs, releasedSlots := map[*Job]bool{}, map[*ModelSlot]bool{}
+	releasedJobs := map[*Job]bool{}
 	for _, r := range p.jobs {
 		releasedJobs[r] = true
 	}
-	for _, s := range p.slots {
-		releasedSlots[s] = true
-	}
-	hostJobs, hostSlots, ok := q.hostReleasesWithVictims(&projected, need, host, cpuAdmissionSpec(j, m), releasedJobs, releasedSlots, p.preparationCores > 0, pooledReclaim, func(v *Job) bool { return q.batchPreemptible(v, j.Spec) || p.yields[v.ID] != nil })
+	hostJobs, ok := q.hostReleasesWithVictims(&projected, need, host, cpuAdmissionSpec(j, m), releasedJobs, p.preparationCores > 0, pooledReclaim, func(v *Job) bool { return q.batchPreemptible(v, j.Spec) || p.yields[v.ID] != nil })
 	if !ok {
 		return nil
 	}
 	for _, r := range hostJobs {
 		p.addJob(r)
-	}
-	for _, s := range hostSlots {
-		p.addSlot(s)
 	}
 	return p
 }
@@ -372,8 +272,6 @@ func (q *Queue) unifiedReleaseDebtCredit(m *Machine, jobs []*Job) float64 {
 	return min(debt, credit)
 }
 
-func (q *Queue) slotMemory(s *ModelSlot) float64 { model, _ := q.model(s.Model); return model.MemoryGB }
-
 func (q *Queue) planCardReleases(demand *Job, m *Machine, victims []*Job, room, need float64, p *placementPlan) float64 {
 	if room >= need || len(victims) == 0 {
 		return room
@@ -396,21 +294,18 @@ func (q *Queue) planCardReleases(demand *Job, m *Machine, victims []*Job, room, 
 	return room
 }
 
-// cardRoom adds the batch and engine releases one card needs to p.
-func (q *Queue) cardRoom(j *Job, m *Machine, need float64, batch, releaseBatch, shared bool, p *placementPlan) bool {
+// cardRoom adds the batch releases one card needs to p.
+func (q *Queue) cardRoom(j *Job, m *Machine, need float64, shared bool, p *placementPlan) bool {
 	if measuredXPUCard(m) && m.MemoryError != "" {
 		return false
 	}
-	room := m.FreeMemoryGB - m.modelReservationDebtGB
+	room := m.FreeMemoryGB - m.deviceReservationDebtGB
 	if r, ok := q.s.BatchReleases[batchReleaseKey(m)]; !measuredXPUCard(m) && ok && r.Session == m.Session && q.clock.Now().Before(r.Until) {
 		room += r.MemoryGB
 	}
 	// Co-tenants already hold their charge in room. Only exclusive work needs
 	// every holder released; sharing stops the fewest that free enough.
-	var sharingRestriction gpuSharingKey
-	if batch {
-		sharingRestriction = q.gpuSharingRestriction(j, m)
-	}
+	sharingRestriction := q.gpuSharingRestriction(j, m)
 	var victims []*Job
 	for _, r := range q.liveJobs() {
 		if !batchOnTarget(r, m) || !batchReservesCapacity(r) {
@@ -423,58 +318,18 @@ func (q *Queue) cardRoom(j *Job, m *Machine, need float64, batch, releaseBatch, 
 		isolateTier := isolatesDeviceTiers(m) && !j.Spec.Needs.cpuOnly() && !r.Spec.Needs.cpuOnly() && q.comparePriority(r.Spec, j.Spec) != 0
 		mustRelease := isolateTier || sharingRestriction.conflicts(r, m)
 		if !q.batchPreemptible(r, j.Spec) && p.yields[r.ID] == nil {
-			if batch && !shared || mustRelease {
+			if !shared || mustRelease {
 				return false
 			}
 			continue
 		}
 		if shared && !mustRelease {
 			victims = append(victims, r)
-		} else if releaseBatch || mustRelease {
+		} else {
 			p.addJob(r)
 			room += q.cardReleaseCommitment(r, m)
 		}
 	}
-	var slots []*ModelSlot
-	for _, s := range q.s.ModelSlots {
-		if slotOnTarget(s, m) && slices.Contains(p.slots, s) {
-			room += q.slotMemory(s)
-			continue
-		}
-		if slotOnTarget(s, m) && slotReservesMemory(s) && isolatesDeviceTiers(m) && !j.Spec.Needs.cpuOnly() && (batch || s.Model != j.Spec.Needs.Model) && q.comparePriority(q.slotSpec(s), j.Spec) != 0 {
-			if !q.slotReclaimableFor(s, j.Spec) {
-				return false
-			}
-			p.addSlot(s)
-			room += q.slotMemory(s)
-			continue
-		}
-		if !slotOnTarget(s, m) || !q.slotReclaimableFor(s, j.Spec) {
-			continue
-		}
-		if s.State == "draining" {
-			room += q.slotMemory(s)
-		} else {
-			slots = append(slots, s)
-		}
-	}
 	room = q.planCardReleases(j, m, victims, room, need, p)
-	if room >= need {
-		return true
-	}
-	release := planner.CardRelease{FreeGB: room, RequiredGB: need}
-	byID := make(map[string]*ModelSlot, len(slots))
-	for _, s := range slots {
-		id := slotKey(s.Machine, s.Model, s.Device)
-		byID[id] = s
-		release.Candidates = append(release.Candidates, planner.ReleaseCandidate{
-			Move: planner.Move{Slot: id, From: s.Machine, ForJob: j.ID}, MemoryGB: q.slotMemory(s), ActiveCalls: s.InFlight != 0,
-		})
-	}
-	for _, stop := range planner.Place(planner.Snapshot{CardRelease: &release}, q.clock).Moves {
-		slot := byID[stop.Slot]
-		p.addSlot(slot)
-		room += q.slotMemory(slot)
-	}
 	return room >= need
 }

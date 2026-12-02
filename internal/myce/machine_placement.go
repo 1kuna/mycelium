@@ -15,7 +15,7 @@ func cpuMachineView(m *Machine) *Machine {
 	cpu.GPU, cpu.Device, cpu.ExtensionFingerprint = "cpu", "", m.CPUExtensionFingerprint
 	cpu.FreeMemoryGB, cpu.TotalMemoryGB, cpu.ReservedMemoryGB = 0, 0, 0
 	cpu.UnifiedMemory, cpu.MemoryError = false, ""
-	cpu.modelReservationDebtGB = 0
+	cpu.deviceReservationDebtGB = 0
 	return &cpu
 }
 
@@ -31,7 +31,6 @@ func (q *Queue) machineTargets(m *Machine) []*Machine {
 	out := []*Machine{cpuMachineView(m)}
 	for _, d := range m.Devices {
 		target := d.machine(*m)
-		target.Models = nil
 		reserved := 0.0
 		measured := measuredXPUCard(&target)
 		for _, j := range q.liveJobs() {
@@ -44,11 +43,6 @@ func (q *Queue) machineTargets(m *Machine) []*Machine {
 		}
 		if measured {
 			q.applyMeasuredCardRoom(&target, d)
-			for _, slot := range q.s.ModelSlots {
-				if slotOnTarget(slot, &target) && slot.State == "ready" {
-					target.Models = append(target.Models, slot.Model)
-				}
-			}
 			out = append(out, &target)
 			continue
 		}
@@ -62,17 +56,7 @@ func (q *Queue) machineTargets(m *Machine) []*Machine {
 			}
 			reserved += r.MemoryGB
 		}
-		for _, slot := range q.s.ModelSlots {
-			if slotOnTarget(slot, &target) {
-				if slotReservesMemory(slot) {
-					reserved += q.slotMemory(slot)
-				}
-				if slot.State == "ready" {
-					target.Models = append(target.Models, slot.Model)
-				}
-			}
-		}
-		target.modelReservationDebtGB = max(0, reserved-d.BudgetGB)
+		target.deviceReservationDebtGB = max(0, reserved-d.BudgetGB)
 		target.FreeMemoryGB = max(0, min(target.FreeMemoryGB, d.BudgetGB-reserved))
 		out = append(out, &target)
 	}
@@ -168,11 +152,11 @@ func groupView(members []*Machine) *Machine {
 	g := *members[0]
 	g.group = make([]string, len(members))
 	free, total := math.Inf(1), math.Inf(1)
-	g.modelReservationDebtGB, g.batchTenants = 0, 0
+	g.deviceReservationDebtGB, g.batchTenants = 0, 0
 	for i, m := range members {
 		g.group[i] = m.Device
 		free, total = min(free, m.FreeMemoryGB), min(total, m.TotalMemoryGB)
-		g.modelReservationDebtGB += m.modelReservationDebtGB
+		g.deviceReservationDebtGB += m.deviceReservationDebtGB
 		g.batchTenants += m.batchTenants
 		if g.MemoryError == "" {
 			g.MemoryError = m.MemoryError
@@ -180,7 +164,7 @@ func groupView(members []*Machine) *Machine {
 	}
 	slices.SortFunc(g.group, func(a, b string) int { return cmp.Or(cmp.Compare(len(a), len(b)), strings.Compare(a, b)) })
 	n := float64(len(members))
-	g.groupMembers, g.Device, g.Models = slices.Clone(members), strings.Join(g.group, ","), nil
+	g.groupMembers, g.Device = slices.Clone(members), strings.Join(g.group, ",")
 	g.FreeMemoryGB, g.TotalMemoryGB = n*free, n*total
 	return &g
 }
@@ -292,7 +276,7 @@ func (q *Queue) deviceCoTenants(m *Machine, demand *Job, joining bool) (int, boo
 }
 
 func (q *Queue) batchSlotFree(m *Machine, demand *Job) bool {
-	if !q.deviceTiersSettled(m, demand, false) {
+	if !q.deviceTiersSettled(m, demand) {
 		return false
 	}
 	if q.workerBatchIdle(m) {
@@ -302,9 +286,8 @@ func (q *Queue) batchSlotFree(m *Machine, demand *Job) bool {
 	return ok && q.cardSettled(m) && !m.Gone && !m.Leaving && !q.unreported[m.ID] && !q.gpuSharingBlocked(demand, m)
 }
 
-// Tier isolation covers both batch and engine custody. An engine demand may
-// reuse its own model, but cannot start beside other different-tier holders.
-func (q *Queue) deviceTiersSettled(m *Machine, demand *Job, engine bool) bool {
+// Tier isolation: a demand cannot start beside different-tier holders.
+func (q *Queue) deviceTiersSettled(m *Machine, demand *Job) bool {
 	if !isolatesDeviceTiers(m) || demand.Spec.Needs.cpuOnly() {
 		return true
 	}
@@ -319,17 +302,6 @@ func (q *Queue) deviceTiersSettled(m *Machine, demand *Job, engine bool) bool {
 		}
 		if j := q.s.Jobs[r.Job]; j == nil || q.comparePriority(j.Spec, demand.Spec) != 0 {
 			return false
-		}
-	}
-	cards := []*Machine{m}
-	if len(m.groupMembers) > 0 {
-		cards = m.groupMembers
-	}
-	for _, card := range cards {
-		for _, s := range q.s.ModelSlots {
-			if slotOnTarget(s, card) && slotReservesMemory(s) && (!engine || s.Model != demand.Spec.Needs.Model) && q.comparePriority(q.slotSpec(s), demand.Spec) != 0 {
-				return false
-			}
 		}
 	}
 	return true
@@ -484,9 +456,8 @@ func (q *Queue) checkinMachineAttempts(m *Machine, reports []AttemptReport, prog
 		for _, j := range q.liveJobs() {
 			active = active || j.Machine == m.ID && j.Session == m.Session && (j.State == "running" || j.State == "stopping") && !j.ReleaseConfirmed
 		}
-		if !active && len(q.modelPlan(m.ID)) == 0 {
+		if !active {
 			m.Gone = true
-			m.Models = nil
 		}
 		return
 	}
@@ -525,7 +496,7 @@ func (q *Queue) validateMachineNames(names []string) error {
 func (q *Queue) machineDeviceStatus(copy, m *Machine) {
 	for i := range copy.Devices {
 		d := &copy.Devices[i]
-		d.Attempts, d.Models, d.Releases = nil, nil, nil
+		d.Attempts, d.RetiredModels, d.Releases = nil, nil, nil
 		for _, target := range q.machineTargets(m) {
 			if target.Device == d.ID {
 				d.FreeMemoryGB = target.FreeMemoryGB
@@ -538,11 +509,6 @@ func (q *Queue) machineDeviceStatus(copy, m *Machine) {
 			}
 		}
 		slices.SortFunc(d.Attempts, func(a, b Execution) int { return strings.Compare(a.ID, b.ID) })
-		for _, slot := range q.s.ModelSlots {
-			if slot.Machine == m.ID && slot.Device == d.ID {
-				d.Models = append(d.Models, *slot)
-			}
-		}
 		for _, r := range q.s.HostReleases {
 			if r.Machine == m.ID && r.onDevice(d.ID) {
 				d.Releases = append(d.Releases, r)
@@ -584,7 +550,7 @@ func (q *Queue) machineRecoveryFits(m *Machine, j *Job, copy Copy) bool {
 			own := HostRelease{Job: j.ID, Machine: m.ID, Session: copy.Session, Attempt: copy.Attempt}
 			_, shared := q.deviceCoTenants(target, j, false)
 			shared = shared && !target.Gone && !target.Leaving && !q.unreported[target.ID]
-			return (q.workerBatchIdleExcept(target, &own) || shared) && target.CPUCapacityReason == "" && cpuKeepsReservation(target) && target.hostReservationDebtGB == 0 && target.modelReservationDebtGB == 0 && target.MemoryError == "" && deviceAllowed(j, target)
+			return (q.workerBatchIdleExcept(target, &own) || shared) && target.CPUCapacityReason == "" && cpuKeepsReservation(target) && target.hostReservationDebtGB == 0 && target.deviceReservationDebtGB == 0 && target.MemoryError == "" && deviceAllowed(j, target)
 		}
 	}
 	return false

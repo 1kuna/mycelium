@@ -207,12 +207,6 @@ func (m *availabilityMonitor) snapshot() Availability {
 	}
 	return a
 }
-func (m *availabilityMonitor) workContext() context.Context {
-	m.snapshot() // cancel stale work before handing out its context
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.work
-}
 
 // refresh never waits for the OS; the original probe start stamps the fact.
 func (m *availabilityMonitor) refresh(ctx context.Context, source OwnerSignalSource) {
@@ -286,7 +280,6 @@ func availabilityBlocked(m *Machine) bool {
 }
 
 // Limits are admission-only and shared by all resource workers on this host.
-// Ready idle model servers aren't jobs; in-flight model calls are.
 func (q *Queue) machineJobLimit(m *Machine) int {
 	limit := 0
 	host := hostID(m)
@@ -334,11 +327,6 @@ func (q *Queue) machineCapacityReason(m *Machine) string {
 			count++
 		}
 	}
-	for _, c := range q.calls {
-		if c.Machine != "" && q.s.Machines[c.Machine] != nil && hostID(q.s.Machines[c.Machine]) == host {
-			count++
-		}
-	}
 	if count >= limit {
 		return fmt.Sprintf("maximum simultaneous jobs reached (%d)", limit)
 	}
@@ -365,18 +353,6 @@ func (q *Queue) withdrawUnavailable(m *Machine) {
 				}
 			}
 			q.moveAttempt(j, moveOrder{cause: cause, why: "hypha waiting: " + reason})
-		}
-	}
-	// Pinning never overrides owner availability. In-flight calls fail/retry.
-	for _, c := range q.calls {
-		if c.Machine == m.ID && c.Session == m.Session {
-			c.Error = "hypha availability withdrawn"
-		}
-	}
-	for _, slot := range q.s.ModelSlots {
-		if slot.Machine == m.ID {
-			slot.State = "draining"
-			slot.InFlight = 0
 		}
 	}
 }

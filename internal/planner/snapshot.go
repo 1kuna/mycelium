@@ -123,10 +123,9 @@ type Requirement struct {
 }
 
 type Estimate struct {
-	Runtime    time.Duration // Measured runtime, when known.
-	Setup      time.Duration // Model transfer and environment preparation.
-	Cached     bool
-	ModelReady bool
+	Runtime time.Duration // Measured runtime, when known.
+	Setup   time.Duration // Environment preparation.
+	Cached  bool
 }
 
 type Variant struct {
@@ -201,7 +200,6 @@ type ReleaseCandidate struct {
 	MemoryGB            float64
 	Tier                Tier
 	Stopping, Resumable bool
-	ActiveCalls         bool
 }
 
 type Move struct {

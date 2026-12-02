@@ -189,11 +189,7 @@ func cardReleases(c CardRelease) []Move {
 	}
 	victims := slices.Clone(c.Candidates)
 	slices.SortFunc(victims, func(a, b ReleaseCandidate) int {
-		if a.Slot != "" && b.Slot != "" {
-			return cmp.Or(prefer(!a.ActiveCalls, !b.ActiveCalls), cmp.Compare(b.MemoryGB, a.MemoryGB),
-				cmp.Compare(a.Slot, b.Slot))
-		}
-		return cmp.Or(prefer(a.Slot == "", b.Slot == ""), prefer(a.Stopping, b.Stopping), prefer(a.Resumable, b.Resumable),
+		return cmp.Or(prefer(a.Stopping, b.Stopping), prefer(a.Resumable, b.Resumable),
 			cmp.Compare(a.Tier, b.Tier), cmp.Compare(a.MemoryGB, b.MemoryGB), cmp.Compare(a.Job, b.Job))
 	})
 	var moves []Move

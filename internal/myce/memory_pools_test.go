@@ -173,7 +173,7 @@ func TestMemoryPoolMixedFleetKeepsRunningEnvelope(t *testing.T) {
 	if offered.Memory.RAM.ChargeGB != 4 || offered.Memory.LimitGB != 0 {
 		t.Fatalf("old envelope was not interpreted as a soft estimate: %+v", offered.Memory)
 	}
-	if err := localAttemptAdmission(w, nil, offered, nil); err != nil {
+	if err := localAttemptAdmission(w, nil, offered); err != nil {
 		t.Fatal(err)
 	}
 }

@@ -65,12 +65,6 @@ func (q *Queue) retainPlacementReleases(p *placementPlan, demand *Job) {
 	for _, j := range p.jobs {
 		add(HostObligation{Result: resultIdentity(j)})
 	}
-	for _, s := range p.slots {
-		add(HostObligation{Engine: &HostEngineExecution{Machine: s.Machine, Session: s.Session, Model: s.Model, Device: s.Device, Attempt: s.Attempt}})
-	}
-	for _, c := range p.calls {
-		add(c)
-	}
 	if p.environment != nil {
 		add(HostObligation{Launch: p.environment})
 	}
@@ -189,40 +183,6 @@ func (q *Queue) stopBatchFor(j *Job, demand *Job) {
 // sidecars belong to the batch obligation and stop under its exact-attempt gate.
 func (q *Queue) preemptObligation(p HostObligation, demand *Job) {
 	switch {
-	case p.Call != nil:
-		c := q.obligationCall(p.Call)
-		if c == nil || q.comparePriority(callJob(c).Spec, demand.Spec) <= 0 {
-			return
-		}
-		c.PriorityStop = q.preemption(demand, c.ID)
-		now := q.clock.Now()
-		boundStop(&c.StopAt, now)
-		c.Error = priorityPreemptionCause
-	case p.Engine != nil:
-		e := p.Engine
-		s := q.s.ModelSlots[slotKey(e.Machine, e.Model, e.Device)]
-		if s == nil || s.Session != e.Session || s.Attempt != e.Attempt || !q.slotReclaimableFor(s, demand.Spec) {
-			return
-		}
-		if s.State == "unloading" {
-			return
-		} // Never rewrite retained cleanup.
-		// Idle same-tier cache eviction is not priority preemption.
-		if q.comparePriority(q.slotSpec(s), demand.Spec) > 0 {
-			q.recordEnginePreemption(s, demand)
-			now := q.clock.Now()
-			boundStop(&s.StopAt, now)
-			for _, other := range q.hostObligations(q.executionHost(e.Machine)) {
-				if other.Call != nil && other.Call.Machine == e.Machine && other.Call.Model == e.Model && other.Call.Attempt == e.Attempt {
-					q.preemptObligation(other, demand)
-				}
-			}
-		}
-		loading := s.State == "loading"
-		s.State = "draining"
-		if loading && expired(s.StopAt, q.clock.Now()) {
-			s.State = "unloading"
-		}
 	case p.Launch != nil:
 		l, ok := q.s.PreparationPlans[p.Launch.Attempt]
 		if !ok || l.Spec == nil || q.comparePriority(*l.Spec, demand.Spec) <= 0 {
@@ -248,16 +208,6 @@ func (q *Queue) preemptObligation(p HostObligation, demand *Job) {
 			q.stopBatchFor(j, demand)
 		}
 	}
-}
-func (q *Queue) recordEnginePreemption(s *ModelSlot, demand *Job) {
-	if s.PriorityStop == nil {
-		for _, c := range q.calls {
-			if c.Model == s.Model && c.Machine == "" && c.Error == "" {
-				c.PreemptionCount++
-			}
-		}
-	}
-	s.PriorityStop = q.preemption(demand, obligationKey(HostObligation{Engine: &HostEngineExecution{Machine: s.Machine, Session: s.Session, Model: s.Model, Device: s.Device, Attempt: s.Attempt}}))
 }
 func (q *Queue) applyPreparationRelease(m *Machine, o HostObligation, demand *Job) {
 	l, ok := q.s.PreparationPlans[o.Launch.Attempt]
@@ -292,26 +242,8 @@ func (q *Queue) preparationActive(m *Machine) bool {
 	return false
 }
 
-// History belongs to a still-waiting load request, so cleanup
-// cannot erase the runtime floor when a fresh engine attempt is made.
-func (q *Queue) initEnginePreemption(s *ModelSlot) {
-	now := q.clock.Now()
-	s.RunSince = &now
-	for _, c := range q.calls {
-		if c.Model == s.Model && c.Project == s.Project && c.Machine == "" {
-			s.PreemptionCount = max(s.PreemptionCount, c.PreemptionCount)
-		}
-	}
-}
-
 func (q *Queue) preparationShared(m *Machine, demand *Job, l *HostLaunch) bool {
-	if l.Kind == "copy" {
-		return demand.Spec.Needs.Model != "" && l.Key == demand.Spec.Needs.Model
-	}
 	key := environmentKey(demand, m)
-	if model, ok := q.model(demand.Spec.Needs.Model); ok && model.Environment != "" {
-		key = q.environments.Environments[model.Environment][m.GPU].Key
-	}
 	if e := qualifiedExtension(demand, m); e != nil {
 		key = extensionPreparationKey(*e, m)
 	}

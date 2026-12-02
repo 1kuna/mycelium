@@ -41,19 +41,16 @@ type FileReleaseFile struct {
 }
 
 type FileReleaseJob struct {
-	ID                 string                      `json:"id"`
-	Project            string                      `json:"project"`
-	State              string                      `json:"state"`
-	Release            string                      `json:"release"`
-	CustodySHA256      string                      `json:"custody_sha256"`
-	FilesExpired       bool                        `json:"files_expired"`
-	ExpiresAt          *time.Time                  `json:"expires_at,omitempty"`
-	Files              []FileReleaseFile           `json:"files"`
-	Blockers           []string                    `json:"blockers"`
-	CustodyBlockers    []FileReleaseCustodyBlocker `json:"custody_blockers,omitempty"`
-	DeliveryState      string                      `json:"delivery_state,omitempty"`
-	DeliveryManifest   string                      `json:"delivery_manifest,omitempty"`
-	DeliveryVerifiedAt *time.Time                  `json:"delivery_verified_at,omitempty"`
+	ID              string                      `json:"id"`
+	Project         string                      `json:"project"`
+	State           string                      `json:"state"`
+	Release         string                      `json:"release"`
+	CustodySHA256   string                      `json:"custody_sha256"`
+	FilesExpired    bool                        `json:"files_expired"`
+	ExpiresAt       *time.Time                  `json:"expires_at,omitempty"`
+	Files           []FileReleaseFile           `json:"files"`
+	Blockers        []string                    `json:"blockers"`
+	CustodyBlockers []FileReleaseCustodyBlocker `json:"custody_blockers,omitempty"`
 }
 
 type FileReleaseBlob struct {
@@ -207,26 +204,12 @@ func (q *Queue) fileReleaseMetadata(selection FileReleaseSelection, includeRefer
 			item.Blockers = append(item.Blockers, "physical_custody")
 			item.CustodyBlockers = q.fileReleaseCustodyBlockers(j, selection.Project)
 		}
-		if deliveryPending(j) || checkpointMirrorsPending(j) {
+		if checkpointMirrorsPending(j) {
 			item.Blockers = append(item.Blockers, "pending_delivery")
 		}
 		if recoverableFailedCheckpoint(j) ||
 			j.Spec.localFirst() && !j.FilesExpired && (j.FinishedAt == nil || q.clock.Now().Before(j.FinishedAt.Add(q.jobFileRetention(j)))) {
 			item.Blockers = append(item.Blockers, "checkpoint_retention")
-		}
-		if d := j.Delivery; d != nil {
-			item.DeliveryState, item.DeliveryManifest = d.State, d.ManifestSHA256
-			if d.VerifiedAt != nil {
-				at := *d.VerifiedAt
-				item.DeliveryVerifiedAt = &at
-			}
-			// Required preservation uses the queue's supported verified delivery evidence,
-			// bound to the exact accepted execution and manifest, never an owner assertion.
-			if d.State == "verified" && (d.VerifiedAt == nil || j.Spec.OutputDelivery != asyncNAS || d.Execution != (Execution{ID: j.ID, Attempt: j.Attempt}) || !sameDelivery(j, *j)) {
-				item.Blockers = append(item.Blockers, "delivery_evidence_mismatch")
-			}
-		} else if j.Spec.OutputDelivery != "" && len(j.OutputRefs) > 0 {
-			item.Blockers = append(item.Blockers, "delivery_evidence_missing")
 		}
 		add := func(kind string, files FileManifest) {
 			for name, ref := range files {

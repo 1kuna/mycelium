@@ -19,29 +19,27 @@ type fileCapacityRequestKey struct{}
 // Only aggregate operands are retained: no project identities or entitlements.
 // Nil measurements are unknown, whereas a measured zero is explicit.
 type FileCapacityEvidence struct {
-	Bound                    string    `json:"bound,omitempty"`
-	StoreLimitBytes          *uint64   `json:"store_limit_bytes,omitempty"`
-	StoredBytes              *uint64   `json:"stored_bytes,omitempty"`
-	ObservedAt               time.Time `json:"observed_at"`
-	JobID                    string    `json:"job_id,omitempty"`
-	Attempt                  int       `json:"attempt"`
-	RequestID                string    `json:"request_id"`
-	Production               bool      `json:"production"`
-	Identified               *bool     `json:"identified,omitempty"`
-	NeedBytes                uint64    `json:"need_bytes"`
-	GrowthBytes              uint64    `json:"growth_bytes"`
-	AvailableBytes           uint64    `json:"available_bytes"`
-	FreeBytes                uint64    `json:"free_bytes"`
-	OutputCommitmentBytes    uint64    `json:"output_commitment_bytes"`
-	UploadCommitmentBytes    *uint64   `json:"upload_commitment_bytes,omitempty"`
-	StoreFreeBytes           *uint64   `json:"store_free_bytes,omitempty"`
-	VolumeFreeBytes          *uint64   `json:"volume_free_bytes,omitempty"`
-	DiskFreeBytes            *uint64   `json:"disk_free_bytes,omitempty"`
-	DiskFloorBytes           *uint64   `json:"disk_floor_bytes,omitempty"`
-	ProductionReserveBytes   uint64    `json:"production_reserve_bytes"`
-	ProductionCommittedBytes uint64    `json:"production_committed_bytes"`
-	ProductionWithheldBytes  uint64    `json:"production_withheld_bytes"`
-	ProjectWithheldBytes     uint64    `json:"project_withheld_bytes"`
+	Bound                   string    `json:"bound,omitempty"`
+	StoreLimitBytes         *uint64   `json:"store_limit_bytes,omitempty"`
+	StoredBytes             *uint64   `json:"stored_bytes,omitempty"`
+	ObservedAt              time.Time `json:"observed_at"`
+	JobID                   string    `json:"job_id,omitempty"`
+	Attempt                 int       `json:"attempt"`
+	RequestID               string    `json:"request_id"`
+	Production              bool      `json:"production"`
+	Identified              *bool     `json:"identified,omitempty"`
+	NeedBytes               uint64    `json:"need_bytes"`
+	GrowthBytes             uint64    `json:"growth_bytes"`
+	AvailableBytes          uint64    `json:"available_bytes"`
+	FreeBytes               uint64    `json:"free_bytes"`
+	UploadCommitmentBytes   *uint64   `json:"upload_commitment_bytes,omitempty"`
+	StoreFreeBytes          *uint64   `json:"store_free_bytes,omitempty"`
+	VolumeFreeBytes         *uint64   `json:"volume_free_bytes,omitempty"`
+	DiskFreeBytes           *uint64   `json:"disk_free_bytes,omitempty"`
+	DiskFloorBytes          *uint64   `json:"disk_floor_bytes,omitempty"`
+	ProductionReserveBytes  uint64    `json:"production_reserve_bytes"`
+	ProductionWithheldBytes uint64    `json:"production_withheld_bytes"`
+	ProjectWithheldBytes    uint64    `json:"project_withheld_bytes"`
 }
 
 func capacityPredicate(p string) bool {
@@ -72,10 +70,10 @@ func safeFileCapacity(c *RuntimeCause) *FileCapacityEvidence {
 	return &e
 }
 
-func (q *Queue) capacityCause(status FileStoreStatus, predicate string, need, growth, committed uint64, production bool) *RuntimeCause {
-	e := &FileCapacityEvidence{ObservedAt: q.clock.Now(), RequestID: ID(), Production: production, NeedBytes: need, GrowthBytes: growth, AvailableBytes: status.FreeBytes, FreeBytes: status.FreeBytes, OutputCommitmentBytes: need - min(need, growth), ProductionReserveBytes: uint64(q.fileStoreProductionReserve), ProductionCommittedBytes: committed}
+func (q *Queue) capacityCause(status FileStoreStatus, predicate string, need, growth uint64, production bool) *RuntimeCause {
+	e := &FileCapacityEvidence{ObservedAt: q.clock.Now(), RequestID: ID(), Production: production, NeedBytes: need, GrowthBytes: growth, AvailableBytes: status.FreeBytes, FreeBytes: status.FreeBytes, ProductionReserveBytes: uint64(q.fileStoreProductionReserve)}
 	if !production {
-		e.ProductionWithheldBytes = e.ProductionReserveBytes - min(e.ProductionReserveBytes, committed)
+		e.ProductionWithheldBytes = e.ProductionReserveBytes
 	}
 	if status.diskTotal > 0 {
 		limit, used := status.LimitBytes, status.UsedBytes
@@ -115,5 +113,5 @@ func capacityText(c *RuntimeCause) string {
 	if e == nil {
 		return ""
 	}
-	return fmt.Sprintf("; %s need=%d growth=%d available=%d free=%d output_commitments=%d production_reserve=%d production_committed=%d production_withheld=%d project_withheld=%d", c.Predicate, e.NeedBytes, e.GrowthBytes, e.AvailableBytes, e.FreeBytes, e.OutputCommitmentBytes, e.ProductionReserveBytes, e.ProductionCommittedBytes, e.ProductionWithheldBytes, e.ProjectWithheldBytes)
+	return fmt.Sprintf("; %s need=%d growth=%d available=%d free=%d production_reserve=%d production_withheld=%d project_withheld=%d", c.Predicate, e.NeedBytes, e.GrowthBytes, e.AvailableBytes, e.FreeBytes, e.ProductionReserveBytes, e.ProductionWithheldBytes, e.ProjectWithheldBytes)
 }

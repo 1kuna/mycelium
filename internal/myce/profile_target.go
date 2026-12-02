@@ -351,7 +351,7 @@ func (q *Queue) evaluateTargetsMemory(j *Job, sizeMemory bool, visit func(fit ta
 	evidence := *q.currentMemoryEvidence()
 	evidence.owners = nil
 	capacity := Queue{clock: q.clock, s: q.s, memoryEvidence: &evidence, memoryPlanning: newMemoryPlanningCache()}
-	capacity.s.Jobs, capacity.s.ModelSlots, capacity.s.HostReleases = nil, nil, nil
+	capacity.s.Jobs, capacity.s.HostReleases = nil, nil
 	for _, m := range q.s.Machines {
 		if !q.jobAllowsMachine(j, m.ID) {
 			fit := targetFit{excluded: true, key: targetKey(m)}
@@ -425,7 +425,7 @@ func (q *Queue) qualificationCapacity(target *Machine) Machine {
 	// All other referenced inventory remains read-only for this planning pass.
 	copy := *target
 	copy.sharedInputClaims = nil
-	copy.modelReservationDebtGB, copy.hostReservationDebtGB = 0, 0
+	copy.deviceReservationDebtGB, copy.hostReservationDebtGB = 0, 0
 	copy.batchTenants = 0
 	if target.CapabilityProfile != nil {
 		profile := *target.CapabilityProfile

@@ -123,7 +123,7 @@ func (p *publishedReadIndex) diskDemandQueue(ctx context.Context, base *state, c
 	if err != nil {
 		return nil, err
 	}
-	return &Queue{clock: clock, s: s, calls: p.calls, models: *p.capture.models}, ctx.Err()
+	return &Queue{clock: clock, s: s}, ctx.Err()
 }
 
 // Check the registered worker and exact filesystem before exposing pressure.
@@ -201,8 +201,7 @@ func (q *Queue) localFileStorePressure(ctx context.Context, machine, session, vo
 // On an immutable queue view, use the same reservation accounting as upload
 // admission. Tus lengths are present in payloads.
 func (q *Queue) storeNeedWithReserve(payloads map[string]storedPayload, growth uint64, exclude string, reserve uint64) uint64 {
-	reserved := q.outputReservationsFor(payloads, exclude, true)
-	return addDiskBytes(addDiskBytes(growth, q.outputReservations(payloads, exclude)), reserve-min(reserve, reserved))
+	return addDiskBytes(growth, reserve)
 }
 
 func (q *Queue) blockedFileStoreWriteStillOrdinary(ctx context.Context, demand *blockedFileStoreWrite, growth uint64) bool {

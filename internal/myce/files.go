@@ -58,7 +58,6 @@ type FileStore struct {
 	checkAttempt                func(context.Context) error
 	productionReserve           uint64
 	admit                       func(context.Context, FileStoreStatus, map[string]storedPayload, FileManifest, uint64, uint64) (uint64, error)
-	reservedOutputs             func(map[string]storedPayload, ...context.Context) uint64
 	diskProbe                   func(string) (DiskReading, error)
 	controlFiles                controlStorageFiles
 	root                        string
@@ -103,8 +102,10 @@ type fileStoreConfiguration struct {
 
 // Stored inputs and their results use the queue file store independently of
 // checkpoint mode. FileTransport continues to select file-store checkpoints.
+// A job accepted before NAS output delivery was removed (MY-69) still returns
+// its outputs through the queue store, as async_nas jobs always did.
 func (j Job) storedFileResults() bool {
-	if j.Spec.ephemeral() || j.Spec.OutputDelivery == asyncNAS || j.FileTransport || len(jobInputFiles(&j))+len(j.Spec.ModelSnapshots) > 0 {
+	if j.Spec.ephemeral() || j.FileTransport || j.Spec.OutputDelivery != "" || len(jobInputFiles(&j))+len(j.Spec.ModelSnapshots) > 0 {
 		return true
 	}
 	for _, input := range j.Spec.SharedInputs {
@@ -139,7 +140,7 @@ func (q *Queue) prepareFileStore(root string, limit int64, reserve uint64, contr
 	if _, err = jobfiles.OpenStore(root); err != nil {
 		return nil, err
 	}
-	s := &FileStore{inputClaim: q.inputClaimContext, checkAttempt: q.checkFileStoreAttempt, productionReserve: reserve, admit: q.admitFileUpload, admitCreation: q.admitFileCreation, explainRefusal: q.explainFileStoreRefusal, reservedOutputs: q.reservedOutputBytes, root: root, limit: limit, syncDir: syncWorkerDir, expired: q.expiredBlob, lifecycle: &q.fileLifecycle, clock: q.clock, recordUpload: q.recordFileUpload, publishUpload: q.publishFileUpload, recordBundle: q.recordBundleUpload}
+	s := &FileStore{inputClaim: q.inputClaimContext, checkAttempt: q.checkFileStoreAttempt, productionReserve: reserve, admit: q.admitFileUpload, admitCreation: q.admitFileCreation, explainRefusal: q.explainFileStoreRefusal, root: root, limit: limit, syncDir: syncWorkerDir, expired: q.expiredBlob, lifecycle: &q.fileLifecycle, clock: q.clock, recordUpload: q.recordFileUpload, publishUpload: q.publishFileUpload, recordBundle: q.recordBundleUpload}
 	s.controlFiles = controlFiles
 	if q.sharedWriter != nil {
 		s.inventory = &fileInventory{dirty: map[string]bool{}}
@@ -179,13 +180,6 @@ func (q *Queue) ConfigureFileStore(root string, limit int64, checkpoints bool) e
 	defer q.mu.Unlock()
 	if q.files != nil && q.files.root != root && len(q.bundleReferences()) > 0 {
 		return errors.New("bundle storage already bound; select the file store with WithFileStore when opening the queue")
-	}
-	if q.files != nil && q.files.root != root {
-		for _, j := range q.s.Jobs {
-			if deliveryPending(j) || j.Spec.OutputDelivery == asyncNAS && !terminal(j.State) {
-				return errors.New("asynchronous output custody binds the file store; keep its root unchanged")
-			}
-		}
 	}
 	q.files = s
 	q.fileCheckpoints = checkpoints
@@ -290,11 +284,7 @@ func (a API) registerFiles(mux *requestMux) {
 		a.serveJobFilesUpload(w, r)
 		a.Queue.recordUploadService(r.Method, a.Queue.clock.Now().Sub(started))
 	})
-	mux.HandleScopedFunc("GET /api/files/blobs/{hash}", queueRead, func(w http.ResponseWriter, r *http.Request) {
-		if err := a.Queue.authorizeScopedBlob(r.Context(), r.PathValue("hash")); err != nil {
-			respond(w, nil, err)
-			return
-		}
+	mux.HandleFunc("GET /api/files/blobs/{hash}", func(w http.ResponseWriter, r *http.Request) {
 		a.serveJobFilesBlob(w, r, r.PathValue("hash"))
 	})
 	mux.HandleFunc("GET /api/files/blobs/{hash}/metadata", func(w http.ResponseWriter, r *http.Request) {
@@ -1084,8 +1074,6 @@ func fileTransferError(res *http.Response, message string, observed ...time.Time
 	}
 	delay := retryAfter(res.Header.Get("Retry-After"), now)
 	switch res.Header.Get("X-Myce-Error-Code") {
-	case scopedCoordinatorRequiredCode:
-		return scopedCoordinatorRequired()
 	case "file_blob_unavailable":
 		d := safeStagingCause(&StagingCause{Operation: res.Header.Get("X-Myce-Storage-Operation"), Error: res.Header.Get("X-Myce-Storage-Error"), Status: res.StatusCode})
 		if d != nil {

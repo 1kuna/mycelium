@@ -101,7 +101,7 @@ func (a CLI) status(ctx context.Context, args []string) error {
 			query.Set("limit", fmt.Sprint(*limit))
 		}
 	})
-	if *asJSON && (*history || myce.IsScopedQueueCredential(c.Token)) {
+	if *asJSON && *history {
 		return c.StreamStatus(ctx, query, a.Out)
 	}
 	view, err := c.ReadStatusView(ctx, query, *asJSON, *history, compactEvidence)

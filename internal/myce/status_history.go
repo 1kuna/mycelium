@@ -33,7 +33,6 @@ func (q *Queue) serveStatusHistory(w http.ResponseWriter, r *http.Request, optio
 	placements := v.queueProjection()
 	type row struct {
 		job                     *Job
-		call                    *ModelCall
 		priority, active, order int
 	}
 	allocation := projectionAllocation(ctx)
@@ -42,31 +41,21 @@ func (q *Queue) serveStatusHistory(w http.ResponseWriter, r *http.Request, optio
 		return
 	}
 	rows := make([]row, 0, len(selection.ids))
-	add := func(j *Job, c *ModelCall) {
+	add := func(j *Job) {
 		if !selection.ids[j.ID] {
 			return
 		}
 		active := 2
 		state := j.State
-		if c != nil {
-			if c.Error != "" {
-				state = "failed"
-			} else if c.Machine != "" {
-				state = "running"
-			}
-		}
 		if state == "running" || state == "stopping" {
 			active = 0
 		} else if state == "queued" {
 			active = 1
 		}
-		rows = append(rows, row{j, c, v.priorityMatch(j.Spec).Index, active, placements[j.ID].order})
+		rows = append(rows, row{j, v.priorityMatch(j.Spec).Index, active, placements[j.ID].order})
 	}
 	for _, j := range v.s.Jobs {
-		add(j, nil)
-	}
-	for _, c := range v.calls {
-		add(v.callView(c), c)
+		add(j)
 	}
 	slices.SortFunc(rows, func(a, b row) int {
 		if n := cmp.Compare(a.priority, b.priority); n != 0 {
@@ -152,10 +141,10 @@ func (q *Queue) serveStatusHistory(w http.ResponseWriter, r *http.Request, optio
 			panic(http.ErrAbortHandler)
 		}
 		job := *row.job
-		if original := selection.custody.s.Jobs[job.ID]; row.call == nil && original != nil {
+		if original := selection.custody.s.Jobs[job.ID]; original != nil {
 			selection.custody.projectCancellation(&job, original)
 		}
-		j := v.projectStatusJob(&job, row.call, placements[job.ID], false)
+		j := v.projectStatusJob(&job, placements[job.ID], false)
 		encoded, encodeErr := json.Marshal(j)
 		if encodeErr != nil {
 			panic(http.ErrAbortHandler)

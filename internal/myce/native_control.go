@@ -1,7 +1,6 @@
 package myce
 
 import (
-	"net"
 	"net/url"
 	"slices"
 )
@@ -23,9 +22,6 @@ func (w Worker) nativeControlPorts() []string {
 				ports = append(ports, port)
 			}
 		}
-	}
-	if _, port, err := net.SplitHostPort(w.ModelListen); err == nil && port != "0" && !slices.Contains(ports, port) {
-		ports = append(ports, port)
 	}
 	return ports
 }

@@ -21,22 +21,3 @@ For automated control, use the
 `control_generation` and the job's current `pause_revision`. After a lost
 reply, read the job before sending a new intent.
 
-## Scoped queue credentials
-
-An always-on service gets only what it needs in one project. The fleet owner
-runs:
-
-```sh
-myce credential issue --project PROJECT --capabilities read,control --out PRIVATE_FILE
-```
-
-The service sets `MYCE_QUEUE` and `MYCE_PROJECT_TOKEN_FILE` in its private
-environment. Capabilities:
-
-- `read`: job status and detail, accepted result downloads.
-- `control`: hold, pause, resume, cancel (add `read` to check revisions).
-
-Everything else (submitting, uploads, logs, waits) needs fleet-owner
-authority. Revoke with `myce credential revoke ID`; to rotate, issue a new
-file, switch, then revoke the old one. Keep credentials out of specs, logs and
-arguments.

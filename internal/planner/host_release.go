@@ -23,8 +23,7 @@ type HostReleaseCandidate struct {
 	ID, Machine  string
 	Tier         Tier
 	RAM, Overage float64
-	Cores, Calls int
-	Engine       bool
+	Cores        int
 	Stopping     bool
 	Resumable    bool
 	Started      time.Time
@@ -103,13 +102,9 @@ func hostReleases(h HostRelease) *HostReleasePlan {
 	if best.ID != "" {
 		return &HostReleasePlan{Stops: []string{best.ID}}
 	}
-	// Release residency before commands. Later picks can make earlier ones
-	// redundant, so prune in reverse order.
+	// Later picks can make earlier ones redundant, so prune in reverse order.
 	slices.SortFunc(victims, func(a, b HostReleaseCandidate) int {
-		if a.Engine && b.Engine {
-			return cmp.Or(cmp.Compare(a.Calls, b.Calls), cmp.Compare(a.ID, b.ID))
-		}
-		return cmp.Or(prefer(a.Engine, b.Engine), cmp.Compare(a.Tier, b.Tier), cmp.Compare(a.ID, b.ID))
+		return cmp.Or(cmp.Compare(a.Tier, b.Tier), cmp.Compare(a.ID, b.ID))
 	})
 	var chosen []HostReleaseCandidate
 	for _, v := range victims {
@@ -142,9 +137,6 @@ func compareReleaseTier(a, b HostReleaseCandidate) int {
 func comparePoolRelease(a, b HostReleaseCandidate) int {
 	if byTier := cmp.Compare(a.Tier, b.Tier); byTier != 0 {
 		return byTier
-	}
-	if a.Engine || b.Engine {
-		return cmp.Or(prefer(!a.Engine, !b.Engine), cmp.Compare(a.Calls, b.Calls), cmp.Compare(a.ID, b.ID))
 	}
 	return cmp.Or(cmp.Compare(b.Overage, a.Overage), prefer(a.Resumable, b.Resumable),
 		prefer(a.Started.IsZero(), b.Started.IsZero()), b.Started.Compare(a.Started), cmp.Compare(a.ID, b.ID))

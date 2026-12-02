@@ -446,7 +446,7 @@ func (a *sharedQueueAuthority) restore(ctx context.Context, path string, head in
 
 // verifySharedFileReferences opens the queue database once to read every
 // retained file reference, then hashes the store's bytes outside any lock.
-// Worker-local custody and the configured model catalog are not store bytes.
+// Worker-local custody is not store bytes.
 func verifySharedFileReferences(ctx context.Context, cfg SharedQueueMigration, lock *os.File) (SharedFileReport, error) {
 	var report SharedFileReport
 	q, err := openQueue(cfg.Database, cfg.Checkpoints, cfg.Clock, nil, lock, WithFileStore(cfg.FileStore, 100<<30, true))

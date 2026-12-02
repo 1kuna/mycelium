@@ -303,12 +303,6 @@ func (q *Queue) startEligibleHosts(j *Job) []string {
 }
 
 func (q *Queue) findStartEligibleHosts(j *Job) []string {
-	if model, ok := q.model(j.Spec.Needs.Model); ok && j.Spec.Needs.MemoryGB == 0 {
-		copy := *j
-		copy.Spec.Needs.MemoryGB = model.MemoryGB
-		copy.Spec.Needs.Platform = Platform{Required: model.Platforms}
-		j = &copy
-	}
 	var hosts []string
 	for _, m := range q.startEligibilityTargets() {
 		if !q.projectAllows(j.Spec.Project, m.ID) || !j.Spec.allowsMachine(m.ID) || !jobBackendAllows(j, m.GPU) {

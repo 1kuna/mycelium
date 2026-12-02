@@ -34,15 +34,6 @@ func (q *Queue) maintainFleetCriticalStops(h *fleetUpgradeHost) bool {
 		h.CriticalStopAt = &deadline
 	}
 	obligations := q.hostObligations(h.Host)
-	if h.Queue && !h.QueueDone {
-		// The queue owns every model HTTP stream, including remote engines.
-		// Other hosts' batch work is outside a queue-only stop's scope.
-		for _, c := range q.calls {
-			if q.executionHost(c.Machine) != h.Host {
-				obligations = append(obligations, HostObligation{Call: &HostCallExecution{HostEngineExecution: HostEngineExecution{Machine: c.Machine, Session: c.Session, Model: c.Model, Device: c.Device, Attempt: c.Attempt}, ID: c.ID}})
-			}
-		}
-	}
 	seen := map[string]bool{}
 	for _, request := range h.StopRequests {
 		seen[obligationKey(request.Obligation)] = true

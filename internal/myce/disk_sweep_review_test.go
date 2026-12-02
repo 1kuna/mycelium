@@ -38,7 +38,7 @@ func reviewExists(t *testing.T, path string, want bool) {
 }
 
 func TestReviewSweepCustodyTransitions(t *testing.T) {
-	for _, name := range []string{"late-release", "late-local-claim", "resumed-next-attempt", "checkpoint-upload", "pending-delivery", "zero-retention-ordinary", "zero-retention-local-files"} {
+	for _, name := range []string{"late-release", "late-local-claim", "resumed-next-attempt", "checkpoint-upload", "zero-retention-ordinary", "zero-retention-local-files"} {
 		t.Run(name, func(t *testing.T) {
 			q, clock := fixture(t)
 			dir := t.TempDir()
@@ -49,9 +49,6 @@ func TestReviewSweepCustodyTransitions(t *testing.T) {
 			}
 			if name == "checkpoint-upload" {
 				j.State, j.ReleaseConfirmed, j.Spec.Resumable, j.Spec.CheckpointPolicy = "running", false, true, "local_files"
-			}
-			if name == "pending-delivery" {
-				j.Delivery = &OutputDelivery{State: "pending"}
 			}
 			if strings.HasPrefix(name, "zero-retention") {
 				q.fileRetention = 0

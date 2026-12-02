@@ -4,10 +4,9 @@ package myce
 // ownership survives an unhealthy update and operation rerun; a timeout is not
 // permission to duplicate still-running non-resumable work on another host.
 type workerHandover struct {
-	Session  string                `json:"session"`
-	PID      int                   `json:"pid"`
-	Attempts []Execution           `json:"attempts"`
-	Models   []HostEngineExecution `json:"models,omitempty"`
+	Session  string      `json:"session"`
+	PID      int         `json:"pid"`
+	Attempts []Execution `json:"attempts"`
 }
 
 func (q *Queue) beginWorkerHandover(h *fleetUpgradeHost) {
@@ -17,18 +16,14 @@ func (q *Queue) beginWorkerHandover(h *fleetUpgradeHost) {
 	}
 	v := workerHandover{Session: m.Session, PID: m.Fleet.PID}
 	for _, o := range q.hostObligations(h.Host) {
-		if o.Engine != nil {
-			v.Models = append(v.Models, *o.Engine)
-			continue
-		}
-		if o.Call != nil || o.Launch != nil {
-			// Calls share the engine owner. Only unstarted offers can pass
-			// preparation proof, and they have no custody to transfer.
+		if o.Launch != nil {
+			// Only unstarted offers can pass preparation proof, and they
+			// have no custody to transfer.
 			continue
 		}
 		v.Attempts = append(v.Attempts, Execution{ID: o.Result.ID, Attempt: o.Result.Attempt})
 	}
-	if len(v.Attempts) == 0 && len(v.Models) == 0 {
+	if len(v.Attempts) == 0 {
 		return
 	}
 	if q.s.WorkerHandovers == nil {
@@ -65,14 +60,6 @@ func (q *Queue) retainWorkerHandover(m *Machine) bool {
 						adopted = false
 					}
 				}
-			}
-		}
-	}
-	for _, e := range v.Models {
-		for _, o := range q.hostObligations(hostID(m)) {
-			if o.Engine != nil && *o.Engine == e {
-				pending = true
-				adopted = false
 			}
 		}
 	}

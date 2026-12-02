@@ -59,7 +59,7 @@ func (q *Queue) workerSleeping(ctx context.Context, notice workerSleepNotice) er
 		}
 		q.setWorkerPowerEpoch(m.ID, notice.Epoch)
 		q.touchMachine(m.ID)
-		m.Gone, m.Models, m.AdmissionReason = true, nil, workerSleepingReason
+		m.Gone, m.AdmissionReason = true, workerSleepingReason
 		delete(q.unreported, m.ID)
 		q.discontinueContactCadence(m.ID)
 		q.clearPreemptionPlacements(m.ID, m.Session)
@@ -81,16 +81,6 @@ func (q *Queue) workerSleeping(ctx context.Context, notice workerSleepNotice) er
 			}
 			q.moveAttempt(j, moveOrder{cause: causeSleep, why: workerSleepingReason})
 			q.settleGone(j, causeSleep, workerSleepingReason)
-		}
-		for _, call := range q.calls {
-			if call.Machine == m.ID && call.Session == m.Session && call.Error == "" {
-				call.Error = workerSleepingReason
-			}
-		}
-		for _, slot := range q.s.ModelSlots {
-			if slot.Machine == m.ID && slot.Session == m.Session && (slot.State == "loading" || slot.State == "ready") {
-				slot.State = "draining"
-			}
 		}
 		return nil
 	})

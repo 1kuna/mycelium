@@ -52,10 +52,6 @@ func (q *Queue) publicStatusSnapshot(options *statusOptions, contexts ...context
 }
 
 func publicStatusValue(s Snapshot) Snapshot {
-	for i := range s.LoadedModels {
-		s.LoadedModels[i].EnvironmentRecipe = nil
-		s.LoadedModels[i].Error = ceilingDiagnostic(s.LoadedModels[i].Error, "model load or unload failed")
-	}
 	for _, m := range s.Machines {
 		m.InventoryProbe = safeInventoryObservation(m.InventoryProbe)
 		publicWorkerCollection(m)
@@ -113,10 +109,6 @@ func publicStatusValue(s Snapshot) Snapshot {
 		}
 		m.FaultMonitorError = diagnostic(m.FaultMonitorError, "kernel log not readable")
 		m.ResultPublications = safeResultPublications(m.ResultPublications)
-		m.CacheError = diagnostic(m.CacheError, "cache operation failed")
-		for i := range m.CopyReports {
-			m.CopyReports[i].Error = diagnostic(m.CopyReports[i].Error, "model copy failed")
-		}
 		for i := range m.EnvironmentReports {
 			m.EnvironmentReports[i].Error = diagnostic(m.EnvironmentReports[i].Error, "environment build failed")
 			m.EnvironmentReports[i].Log = ""
@@ -320,8 +312,6 @@ func statusJobInputs(job *Job) Job {
 		"shared_inputs", "size_hint", "targets",
 	}}
 	j.Extensions = nil
-	j.ModelEnvironmentKey = ""
-	j.ModelEnvironmentNeedsSource = false
 	j.EnvironmentRecipes = nil
 	j.SidecarEnvironmentRecipes = nil
 	// Single-job replies restore this compact identity; lists stay small.

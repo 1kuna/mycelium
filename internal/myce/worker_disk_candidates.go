@@ -418,67 +418,6 @@ func (c *EnvironmentCache) retiredBudgetCandidates(ctx context.Context) ([]diskB
 	}
 	return out, nil
 }
-
-func (c *ModelCache) budgetCandidates(ctx context.Context) (diskBudgetCandidateSet, error) {
-	entries, err := os.ReadDir(c.Root)
-	if err != nil {
-		return diskBudgetCandidateSet{}, err
-	}
-	var out []diskBudgetCandidate
-	for _, entry := range entries {
-		key := strings.TrimSuffix(entry.Name(), ".partial")
-		m, ok := c.knownModels.Load(key)
-		if !ok {
-			continue
-		}
-		info, err := entry.Info()
-		if err != nil {
-			continue
-		}
-		path := filepath.Join(c.Root, entry.Name())
-		out = append(out, diskBudgetCandidate{path: path, used: info.ModTime(), class: transferDiskCache, tree: true, evict: func(ctx context.Context, mode diskCacheEviction) (bool, error) {
-			release := c.claimEviction(key)
-			if release == nil {
-				return false, nil
-			}
-			defer release()
-			if mode != pressureEviction && c.references == nil {
-				return false, errors.New("model references unavailable")
-			}
-			model := m.(Model)
-			if err := c.proveModelSource(ctx, model, path); err != nil {
-				return false, err
-			}
-			current, err := os.Lstat(path)
-			if err != nil {
-				return false, err
-			}
-			if !os.SameFile(info, current) || !current.ModTime().Equal(info.ModTime()) {
-				return false, nil
-			}
-			if c.references != nil {
-				referenced, err := c.references(ctx, model.Name)
-				if err != nil || referenced {
-					return false, err
-				}
-			}
-			if err := ctx.Err(); err != nil {
-				return false, err
-			}
-			if c.Protected != nil && c.Protected(key) {
-				return false, nil
-			}
-			if err = RemoveOwnedTree(path); err != nil {
-				return true, err // Removal may have freed part of the tree.
-			}
-			c.verified.Delete(key)
-			c.progress.Delete(key)
-			return true, nil
-		}})
-	}
-	return diskBudgetCandidateSet{entries: out}, nil
-}
-
 func independentCacheSource(source string, victims ...string) bool {
 	resolved, err := filepath.EvalSymlinks(source)
 	if err != nil {
