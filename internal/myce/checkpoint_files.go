@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io/fs"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -271,8 +272,9 @@ func (a API) checkpointGenerationDownload(w http.ResponseWriter, r *http.Request
 	serveAcceptedCheckpoint(w, r, store, rootPath, mirrorPath, destination, ref)
 }
 
-// A first local save has no timing evidence. Allow cooperative exit without
-// a force deadline. Final transfer has its own retry and custody protocol.
+// A first local save has no timing evidence. The worker sets no force deadline
+// of its own; the queue ends the save at saveExitDeadline (#2653). Final
+// transfer has its own retry and custody protocol.
 const checkpointExitGrace time.Duration = -1
 const saveAndExitCapability = "checkpoint_save_and_exit_v1"
 
@@ -281,7 +283,7 @@ func (q *Queue) saveAndExit(j *Job) bool {
 		return false
 	}
 	m := q.s.Machines[j.Machine]
-	if m == nil || m.Session != j.Session || !slices.Contains(m.Capabilities, saveAndExitCapability) {
+	if m == nil || m.Session != j.Session || !slices.Contains(m.Capabilities, saveAndExitCapability) || q.saveExitExpired(j, m) {
 		return false
 	}
 	switch attemptMove(j) {
@@ -365,6 +367,30 @@ func mayPublishRunningGeneration(root, receipt string, save FileCheckpoint) (boo
 		return false, err
 	}
 	return request == (checkpointAcknowledgement{localFilesProtocol, save.Generation, save.Files[generationMarker]}), nil
+}
+
+// A cooperative save has a deadline (#2653). Its bound is the job's measured
+// save time plus one control turn for the save's acknowledgement, and never
+// less than StopGrace, the bound every other planned stop already gets. After
+// it the stop is an ordinary bounded one: TERM, then KILL. The cause, and so
+// its retry accounting, is unchanged, and the newest accepted save stays the
+// resume point. An XPU kernel has no provable safe point, so its save keeps
+// waiting, as moveAttempt never shortens its deadline either.
+func (q *Queue) saveExitDeadline(j *Job) *time.Time {
+	c := currentAttemptCopy(j)
+	if c == nil || c.StopRequestedAt == nil {
+		return nil
+	}
+	bound := StopGrace
+	if g := measuredMoveGrace(j); g > 0 {
+		bound = max(bound, min(g, math.MaxInt64-workerEventPollWindow)+workerEventPollWindow)
+	}
+	deadline := c.StopRequestedAt.Add(bound)
+	return &deadline
+}
+
+func (q *Queue) saveExitExpired(j *Job, m *Machine) bool {
+	return !xpuAttempt(m, j) && expired(q.saveExitDeadline(j), q.clock.Now())
 }
 
 func (q *Queue) stoppingAttemptDirective(j *Job) AttemptDirective {
