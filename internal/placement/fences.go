@@ -269,9 +269,9 @@ func setupID(rt *route) string {
 // release plans production's claim on lower tiers (MY-56, memory v2 R2) on
 // the machine needing the fewest new stops. A preparation needs one core, or
 // for a device setup its card; unrelated CPU and sibling-card work keeps
-// running (MY-30, MY-50). Attempts already stopping for this job, or for no
-// waiting job, count as released; one stopping for another waiting job is
-// that job's room. Nothing starts until the stops confirm.
+// running (MY-30, MY-50). Attempts already stopping count as released, and a
+// higher-ranked job's claim on that room still holds, so its release is
+// never spent twice. Nothing starts until the stops confirm.
 func (p *pass) release(j *Job, routes map[*room]*route, reasons map[*room]Reason, plan *Plan) *room {
 	if j.Class != "production" {
 		return nil
@@ -291,7 +291,7 @@ func (p *pass) release(j *Job, routes map[*room]*route, reasons map[*room]Reason
 			_, onSetup := h.cards[setupID(rt)]
 			switch {
 			case h.pass || h.tier <= tier && h.stopFor != j.ID || rt.setup != nil && !onSetup && len(h.cards) > 0:
-			case h.stopping && (h.stopFor == j.ID || h.stopFor == "" || !p.waiting[h.stopFor]):
+			case h.stopping:
 				credit = append(credit, h)
 			case !h.stopping:
 				lower = append(lower, h)

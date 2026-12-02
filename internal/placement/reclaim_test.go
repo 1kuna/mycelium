@@ -226,3 +226,55 @@ func TestReclaimedGroupDoesNotOutrankHigherRank(t *testing.T) {
 		t.Fatalf("%+v", got)
 	}
 }
+
+// The queue's eligibility facts for rank reclaim (#2660): a recorded wait,
+// finite work on both sides, repeated production stops, and the guard an
+// attempt with no start acknowledgement earns.
+func TestRankReclaimEligibility(t *testing.T) {
+	policy := Policy{Projects: map[string]Project{"high": {Weight: 4}, "low": {Weight: 1}}}
+	now := t0.Add(time.Hour)
+	plan := func(victim, demand Job) Plan {
+		usage := map[AttemptKey]Usage{{victim.ID, 1}: use(26)}
+		return Place(Snapshot{Machines: fiveHosts(116-26-30, usage), Jobs: []Job{victim, demand}, Policy: policy}, fixed(now))
+	}
+	low := func() Job { return onCUDA(cudaJob("low", "low", 26, true), t0.Add(-time.Hour)) }
+	high := func() Job { return cudaJob("high", "high", 70, true) }
+	t.Run("an attempt never started earns the floor", func(t *testing.T) {
+		v := low()
+		v.Attempts[0].Started = time.Time{}
+		if got := plan(v, high()); len(got.Stops) != 1 || got.Stops[0].Guard != reclaimMinGuard {
+			t.Fatalf("%+v", got.Stops)
+		}
+	})
+	t.Run("a wait with no recorded start reclaims nothing", func(t *testing.T) {
+		d := high()
+		d.QueuedAt, d.WaitingSince = time.Time{}, time.Time{}
+		if got := plan(low(), d); len(got.Stops) != 0 {
+			t.Fatalf("%+v", got.Stops)
+		}
+	})
+	t.Run("work with no end of its own is neither demand nor victim", func(t *testing.T) {
+		d := high()
+		d.Unbounded = true
+		if got := plan(low(), d); len(got.Stops) != 0 {
+			t.Fatalf("unbounded demand: %+v", got.Stops)
+		}
+		v := low()
+		v.Unbounded = true
+		if got := plan(v, high()); len(got.Stops) != 0 {
+			t.Fatalf("unbounded victim: %+v", got.Stops)
+		}
+	})
+	t.Run("work stopped twice by production is protected right after its start", func(t *testing.T) {
+		v := low()
+		v.PreemptionCount = 2
+		v.Attempts[0].Started = now.Add(-5 * time.Second)
+		if got := plan(v, high()); len(got.Stops) != 0 {
+			t.Fatalf("inside the stop grace: %+v", got.Stops)
+		}
+		v.Attempts[0].Started = now.Add(-stopGrace)
+		if got := plan(v, high()); len(got.Stops) != 1 {
+			t.Fatalf("after the stop grace: %+v", got.Stops)
+		}
+	})
+}
