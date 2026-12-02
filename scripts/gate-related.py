@@ -249,12 +249,14 @@ def select(base):
                 'TestReleaseApproveUsesInstalledAuthorityWithoutReconfiguration',
                 'TestReleaseVersionRefusesWrongArtifactProtocolOrTarget'))
             continue
-        if name in ('internal/myce/install_workflow.go', 'internal/myce/installed_service.go',
-                    'internal/myce/enrollment_workflow.go'):
+        if name in ('internal/myce/install.go', 'internal/myce/install_preserve.go',
+                    'internal/myce/install_worker_argv.go', 'internal/myce/install_workflow.go',
+                    'internal/myce/installed_service.go', 'internal/myce/enrollment_workflow.go'):
             packages.setdefault(cli_directory, set()).update(('TestInstalledServiceArgv', 'TestInstallDryRunLeavesMachineAlone'))
             packages.setdefault(pathlib.Path('internal/myce'), set()).update((
                 'TestInstallQueueExecStartOverride', 'TestInstallSnapshotPublicationRollback',
-                'TestInstallRepairsJoiningAddressWithSavedPin', 'TestEnrollmentReleaseSignedUpdatePreservesCatalogs'))
+                'TestInstallRefusesWorkerArgvOnlySettings', 'TestInstallRepairsJoiningAddressWithSavedPin',
+                'TestEnrollmentReleaseSignedUpdatePreservesCatalogs'))
             continue
         if name in ('internal/myce/queue_service.go', 'internal/myce/queue_service_shared.go',
                     'internal/myce/queue_startup.go', 'internal/myce/worker_startup.go',

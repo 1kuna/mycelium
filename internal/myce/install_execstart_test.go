@@ -220,3 +220,44 @@ func TestInstallRefusesForeignWorkerUnit(t *testing.T) {
 		})
 	}
 }
+
+func TestInstallRefusesWorkerArgvOnlySettings(t *testing.T) {
+	for _, platform := range []string{"linux", "darwin"} {
+		t.Run(platform, func(t *testing.T) {
+			f := newInstallMatrixFixture(t, platform, "worker", 2)
+			c := f.c
+			c.Device = "fixture-selector"
+			c.FileCacheBytes = 123456789
+			body := c.ServiceText()
+			if platform == "darwin" {
+				body = strings.Replace(body, "</array>", "<string>--</string><string>join</string>"+
+					"<string>--file-cache-bytes=123456789</string><string>--device</string><string>fixture-selector</string>"+
+					"<string>--file-cache</string><string>/fixture/cache</string></array>", 1)
+			} else {
+				body = strings.Replace(body, "\nEnvironmentFile=", " --file-cache /fixture/cache\nEnvironmentFile=", 1)
+			}
+			if err := os.WriteFile(c.Service, []byte(body), f.modes[c.Service]); err != nil {
+				t.Fatal(err)
+			}
+			f.files[c.Service] = []byte(body)
+			f.cached[filepath.Base(c.Service)] = []byte(body)
+			f.manager.cached[filepath.Base(c.Service)] = []byte(body)
+
+			published := false
+			err := installWithFiles(context.Background(), f.c, f.source, "synthetic-fixture", f.manager.run, installFiles{
+				publication: func(string, []byte, os.FileMode, bool) error {
+					published = true
+					return errors.New("unexpected publication")
+				},
+			})
+			if err == nil || !strings.Contains(err.Error(), "--device, --file-cache, --file-cache-bytes") || published {
+				t.Fatal("reinstall must identify argv-only options before publication")
+			}
+			if strings.Contains(err.Error(), "fixture-selector") || strings.Contains(err.Error(), "123456789") ||
+				strings.Contains(err.Error(), "/fixture/cache") {
+				t.Fatal("the refusal exposed argument values")
+			}
+			f.assertRestored(t)
+		})
+	}
+}

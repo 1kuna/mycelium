@@ -233,7 +233,7 @@ func ForegroundWorkerClient(address, token, joining string, addressExplicit bool
 func (authority ClientAuthority) StatusLocal(address string) *CompactLocal {
 	local := &CompactLocal{}
 	if !strings.Contains(address, ",") {
-		local.Queue = strings.TrimRight(address, "/")
+		local.Queue = strings.TrimRight(queueDisplayURL(address), "/")
 	}
 	if authority.Config != "" {
 		if config, err := ReadServiceConfig(authority.Config); err == nil && config.Role == "worker" {
@@ -241,4 +241,16 @@ func (authority ClientAuthority) StatusLocal(address string) *CompactLocal {
 		}
 	}
 	return local
+}
+
+// queueDisplayURL strips private URL components from a display copy.
+func queueDisplayURL(address string) string {
+	u, err := url.Parse(address)
+	if err != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") {
+		return ""
+	}
+	u.User = nil
+	u.RawQuery, u.Fragment, u.RawFragment = "", "", ""
+	u.ForceQuery = false
+	return u.String()
 }

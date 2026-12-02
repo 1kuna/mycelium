@@ -491,6 +491,10 @@ myce install worker --config WORKER_CONFIG --queue NEW_QUEUE_ORIGIN --dry-run
 myce install worker --config WORKER_CONFIG --queue NEW_QUEUE_ORIGIN
 ```
 
+If the installer reports `worker_unit_argv`, keep the incumbent unit and
+reconcile the named settings with the saved worker configuration before
+retrying. The installer refuses the rewrite before it publishes the new unit.
+
 A pinned worker repairs its saved joining address with the saved certificate
 pin, so pass the new HTTPS joining origin. Discovery can also locate the
 preserved identity during a running worker's reconnect or on restart. A queue
