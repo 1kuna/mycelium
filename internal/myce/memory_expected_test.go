@@ -59,8 +59,8 @@ func TestMemoryExpectedRetryKeepsPriorAttemptPeak(t *testing.T) {
 			peer := m
 			peer.ID, peer.HostID, peer.Session = "peer", "peer-host", "peer-session"
 			second := r5Start(t, q, r5Check(t, q, peer, pool), j.ID)
-			if ram := second.Memory.RAM; second.Attempt != first.Attempt+1 || ram.ChargeGB != 26 || ram.PriorPeakGB != 26 || ram.Evidence.Level != "platform" || !ram.Alone {
-				t.Fatalf("retry needs its own measured floor with exclusive custody: %+v", ram)
+			if ram := second.Memory.RAM; second.Attempt != first.Attempt+1 || ram.ChargeGB != 26 || ram.PriorPeakGB != 26 || ram.Evidence.Level != "platform" || ram.Alone {
+				t.Fatalf("retry needs its own measured floor and can share the pool: %+v", ram)
 			}
 			unrelated := submit(t, q, sharedSpec("experiment", 9))
 			other := r5Start(t, q, r5Check(t, q, m, pool), unrelated.ID)

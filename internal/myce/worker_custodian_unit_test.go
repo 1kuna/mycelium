@@ -53,6 +53,40 @@ func TestCustodianRejectsUnprovedIdentity(t *testing.T) {
 	}
 }
 
+func TestCustodianReportsCompletedCheckpointPreparationFailure(t *testing.T) {
+	j := Job{ID: ID(), Attempt: 2, Machine: "worker", Session: "session"}
+	s := &workerStore{}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	// A timed-out observation may still have a live writer and must retry.
+	pending := s.checkpointPreparationError(errCheckpointIOPending)
+	if r := custodianStartFailure(s, j, pending, cancel); r != nil || ctx.Err() != nil {
+		t.Fatalf("pending checkpoint was finalized: %+v, %v", r, ctx.Err())
+	}
+	writer := &checkpointIOResult[string]{done: make(chan struct{})}
+	s.nasPrepare.pending = writer
+	failure := s.checkpointPreparationError(os.ErrPermission)
+	if !errors.Is(failure, os.ErrPermission) {
+		t.Fatalf("checkpoint failure lost its cause: %v", failure)
+	}
+	failure = &executionEvidenceError{failure, unstartedExecution(j.Attempt)}
+	result := make(chan *Result, 1)
+	go func() { result <- custodianStartFailure(s, j, failure, cancel) }()
+	<-ctx.Done()
+	select {
+	case r := <-result:
+		t.Fatalf("result escaped live checkpoint writer: %+v", r)
+	default:
+	}
+	close(writer.done)
+	r := <-result
+	if !attemptRecordFor(&j, j.Machine).ownsResult(r) || r.ReleasePending || r.Interrupted ||
+		r.ExecutionCause == nil || r.ExecutionCause.Operation != "checkpoint" ||
+		r.ExecutionEvidence == nil || r.ExecutionEvidence.Main != executionNotStarted {
+		t.Fatalf("completed checkpoint failure did not report exact releasable result: %+v", r)
+	}
+}
+
 func TestCustodianFinalGateRequiresExactRequest(t *testing.T) {
 	dir := t.TempDir()
 	g := &attemptCustodian{dir: dir, id: ID()}

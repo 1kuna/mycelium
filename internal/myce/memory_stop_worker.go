@@ -50,10 +50,14 @@ func ramStopKeep(m *Machine, goos string) float64 {
 		return 0
 	}
 	if hostHasUnifiedCUDA(m) {
-		if unifiedStopAttributionQualified {
-			return qualifiedStopKeep(shadowLinuxUnified+"/ram", deviceMemorySamplePeriod+attemptMemorySamplePeriod)
+		probe := unifiedCUDAStopProbe()
+		if m.MemoryShadow != nil {
+			rate := m.MemoryShadow.FastestGrowth[shadowLinuxUnified+"/ram"]
+			if validRate(rate) {
+				probe.fastestGBPerSecond = max(probe.fastestGBPerSecond, rate)
+			}
 		}
-		return 0
+		return probe.keepGB()
 	}
 	keep := 0.0
 	for _, d := range m.Devices {
@@ -65,6 +69,14 @@ func ramStopKeep(m *Machine, goos string) float64 {
 		keep = qualifiedStopKeep(shadowLinuxDiscrete+"/"+m.GPU+"/ram", deviceMemorySamplePeriod+attemptMemorySamplePeriod)
 	}
 	return keep
+}
+
+func unifiedCUDAStopProbe() memoryStopProbe {
+	probe := memoryStopProbes[shadowLinuxUnified+"/ram"]
+	if !unifiedStopAttributionQualified || probe.detection < deviceMemorySamplePeriod+attemptMemorySamplePeriod {
+		return memoryStopProbe{}
+	}
+	return probe
 }
 
 // The p95 of completed attempts' peak footprint increments divided by the
@@ -109,9 +121,9 @@ func cardStopKeep(platform string) float64 {
 // free memory. The result uses the same durable receipt and exact process
 // identity checks as the explicit kill limit.
 type immediateMemoryStop struct {
-	pool           string
-	keep, expected float64
-	free           MemorySource
+	pool                     string
+	keep, expected, reaction float64
+	free                     MemorySource
 }
 
 func (s immediateMemoryStop) sample(ctx context.Context, clock Clock, attempt *process, reading shadowMemoryReading) bool {
@@ -123,7 +135,7 @@ func (s immediateMemoryStop) sample(ctx context.Context, clock Clock, attempt *p
 		return false
 	}
 	free, err := s.free(ctx)
-	if err != nil || !validMemoryValue(free) || free >= s.keep || ctx.Err() != nil ||
+	if err != nil || !validMemoryValue(free) || free >= max(s.keep, reading.Fastest*s.reaction) || ctx.Err() != nil ||
 		!reading.fresh(clock.Now(), s.samplePeriod()) {
 		return false
 	}
@@ -147,6 +159,7 @@ func (s immediateMemoryStop) samplePeriod() time.Duration {
 
 func (w Worker) immediateRAMStop(j Job) immediateMemoryStop {
 	term := ramStopKeep(&w.Machine, runtime.GOOS)
+	var reaction float64
 	measured := pooledMemory(&j) && memoryPools(&j).MeasuredRAM
 	switch {
 	case runtime.GOOS == "linux" && j.Spec.Needs.cpuOnly():
@@ -158,6 +171,9 @@ func (w Worker) immediateRAMStop(j Job) immediateMemoryStop {
 		term = qualifiedStopKeep(shadowLinuxDiscrete+"/xpu/ram", deviceMemorySamplePeriod+attemptMemorySamplePeriod)
 	case runtime.GOOS == "darwin" && measured:
 		term = darwinStopKeep(&w.Machine)
+	case runtime.GOOS == "linux" && unifiedCUDA(&w.Machine):
+		probe := unifiedCUDAStopProbe()
+		reaction = (probe.detection + probe.killToFree).Seconds()
 	}
 	if term == 0 || !w.supportsMemoryStops() {
 		return immediateMemoryStop{}
@@ -167,7 +183,7 @@ func (w Worker) immediateRAMStop(j Job) immediateMemoryStop {
 		keep = max(keep, w.Machine.SharedHost.InteractiveReserveGB)
 	}
 	keep = max(keep, term, memoryPools(&j).KeepGB)
-	return immediateMemoryStop{pool: "ram", keep: keep, expected: stopExpectedRAM(j, &w.Machine), free: w.hostRawMemorySource}
+	return immediateMemoryStop{pool: "ram", keep: keep, expected: stopExpectedRAM(j, &w.Machine), reaction: reaction, free: w.hostRawMemorySource}
 }
 
 func (w Worker) cardStopReserve(d MachineDevice) float64 {
