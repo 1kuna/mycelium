@@ -992,6 +992,7 @@ func (c Client) uploadFileReader(ctx context.Context, f io.ReadSeeker, ref FileR
 		if err == nil || c.singleAttempt || !retryTransient(err) {
 			return err
 		}
+		c.publication.failed(err)
 		// Accepted chunks are progress, not the cost of the request that failed.
 		since := started
 		if progress := c.uploadTiming.lastRetryProgress(); progress.After(since) {
@@ -1011,6 +1012,11 @@ func (c Client) uploadFileAttempt(ctx context.Context, f io.ReadSeeker, ref File
 
 func (c Client) sendFileAttempt(ctx context.Context, f io.ReadSeeker, ref FileRef, purpose string, small bool) error {
 	var options jobfiles.UploadOption
+	if c.publication != nil {
+		options.Acknowledge = func(offset int64) {
+			c.publication.acceptOffset(ref, offset, c.clock().Now())
+		}
+	}
 	if report, ok := ctx.Value(jobInputUploadProgressKey{}).(func(JobInputUploadProgress)); ok && report != nil {
 		options.Progress = func(progress jobfiles.UploadProgress) { report(JobInputUploadProgress(progress)) }
 	}
