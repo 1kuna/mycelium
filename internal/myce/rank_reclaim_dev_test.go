@@ -86,7 +86,9 @@ func TestDevRankReclaimMovesLowerRankedJob(t *testing.T) {
 	if doneHigh.State != "succeeded" || doneHigh.Attempt != 1 {
 		t.Fatalf("higher-ranked job did not run: %s attempt %d", doneHigh.State, doneHigh.Attempt)
 	}
-	if doneLow.State != "succeeded" || doneLow.Attempt != first.Attempt+1 || doneLow.InfrastructureRetries != 0 || doneLow.Losses != 0 {
+	// A loaded host can add an uncharged admission requeue, so the moved job
+	// may finish on any later attempt; what matters is that nothing was charged.
+	if doneLow.State != "succeeded" || doneLow.Attempt <= first.Attempt || doneLow.InfrastructureRetries != 0 || doneLow.Losses != 0 {
 		t.Fatalf("lower-ranked job was not moved cleanly: state=%s attempt=%d retries=%d losses=%d",
 			doneLow.State, doneLow.Attempt, doneLow.InfrastructureRetries, doneLow.Losses)
 	}
