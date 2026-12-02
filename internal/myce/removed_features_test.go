@@ -38,6 +38,9 @@ func TestRemovedFeaturesAreRefusedByName(t *testing.T) {
 		{"POST", "/v1/embeddings", "model_endpoint_removed"},
 		{"POST", "/models/speech/transcribe", "model_endpoint_removed"},
 		{"POST", "/api/models/sync", "model_endpoint_removed"},
+		{"GET", "/api/exclusions", "host_control_removed"},
+		{"GET", "/api/exclusions/resolve", "host_control_removed"},
+		{"POST", "/api/exclusions", "host_control_removed"},
 	} {
 		if status, code := call(tc.method, tc.path, "test"); status != http.StatusGone || code != tc.code {
 			t.Errorf("%s %s = %d %s, want 410 %s", tc.method, tc.path, status, code, tc.code)

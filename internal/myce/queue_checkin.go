@@ -400,6 +400,7 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 			// AdmissionBlocked also holds existing supervisors' result replay.
 			// Recovery gates new offers/planning separately so saved results drain.
 			reply.AdmissionBlocked = availabilityBlocked(&m) || m.HostMemoryBudgetStatus() != "" || q.maintenanceBlocked(hostID(&m))
+			reply.DeviceFaultClears = q.deviceFaultClears(&m)
 			for _, p := range q.hostObligations(hostID(&m)) {
 				if p.Preparation && p.Result.Machine == m.ID && p.Result.Session == m.Session {
 					if r, ok := q.s.HostReleases[releaseKey(HostRelease{Job: p.Result.ID, Machine: m.ID, Session: m.Session})]; ok && !r.Until.IsZero() {

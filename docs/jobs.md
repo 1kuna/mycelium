@@ -219,8 +219,8 @@ alternative. A quarantined device still needs its own clearance.
 ## Production stages and drains
 
 Queued production jobs, including stages waiting on `after:`, are protected
-from drains and upgrades: a planned drain keeps at least one host able to start
-each one. Submit later stages up front with `after:`. Production leases were
+from upgrades: an upgrade drain keeps at least one host able to start each one.
+A host an operator turns off makes production wait, never fail. Submit later stages up front with `after:`. Production leases were
 removed (MY-69); `myce fleet lease` and the lease routes return
 `production_lease_removed`.
 

@@ -26,7 +26,7 @@ A machine running agents or interactive tools can also be a worker. Measure its
 external-memory history and owner bursts, then use the [shared-host profile](#shared-interactive-hosts)
 with positive CPU/RAM allowances. Keep ordinary fitting machines first; permit
 light native CPU work inside the shared host's limits. Do not clear an existing
-drain to make a setup appear ready. Hard CPU shares and pressure yielding require
+host off or drain to make a setup appear ready. Hard CPU shares and pressure yielding require
 the separate qualification described there.
 
 ### 1. Check prerequisites on every machine
@@ -156,7 +156,7 @@ On the hub, with the credential loaded (`set -a; . ~/.config/myce/fleet.env; set
 Every machine should appear with its GPUs, CPU and memory. A machine reporting
 `ready` takes work now. `polite_waiting` means it's waiting for its user to step
 away, which is also a success. `disabled` or `drained` means someone paused it
-(`myce host resume HOST` turns it back on). See [status fields](status.md).
+(`myce host on HOST` turns it back on). See [status fields](status.md).
 
 ### 6. Run a first job
 
@@ -384,7 +384,7 @@ role files. Follow the queue maintenance procedures before removing a queue.
 ## Recover a worker missing fleet runtime proof
 
 Use the verified signed candidate and the worker's exact saved config. Run
-`myce host drain HOST --wait` or preserve the existing drain or disable.
+`myce host off HOST --wait` or preserve the host's existing off or drain.
 Confirm `myce host status HOST` shows a fresh worker and `quiescent: true`.
 Keep admission closed throughout the install and coordinate with the owner of
 any existing drain or rollout.
@@ -591,9 +591,11 @@ The single SQLite queue stays authoritative until stage 3 of the
   address. Faults within a second of a job stopping count as teardown; three
   teardown incidents on one card within an hour also quarantine it. Status shows
   `device_fault_*` health, or `fault_monitor_error` when the journal is
-  unreadable (add the account to `systemd-journal`). After the driver or card is
-  repaired, clear it on that host with
-  `myce device clear-quarantine --state-dir WORKER_STATE --device ID`.
+  unreadable (add the account to `systemd-journal`). The worker's health probe
+  clears an ordinary fault by itself. Three teardown faults in an hour need an
+  operator: after the driver or card is repaired, run
+  `myce host on HOST --device ID`, which clears the faults the card had
+  reported, or reboot the host.
 - **Wait interrupted:** use the job ID from the saved receipt to run
   `myce wait JOB_ID` again. Its stdout contains terminal job states by default.
   `--json` streams queue observations, and `myce status JOB_ID --history`
@@ -625,30 +627,27 @@ queue host. Status shows the result of each.
 
 ```sh
 myce host status HOST [--wait]
-myce host drain HOST [--wait] [--timeout 30s]     # finish running work, take no more
-myce host disable HOST [--stop] [--wait]          # take no more; --stop requeues running work
-myce host resume HOST                             # undo drain or disable
+myce host off HOST [--reason TEXT] [--wait]       # take no new work; running work finishes
+myce host off HOST --device ID [--reason TEXT]    # one card off; the others keep serving
+myce host on HOST [--device ID]                   # turn it back on; also clears a card's fault quarantine
 myce host budget HOST --cpu-budget-cores N --memory-budget-gb GIB   # --dry-run to preview
 myce host placement HOST --last-resort=true|false # use only when nothing else fits
 myce host role HOST --role node|services|interactive
-myce host device disable HOST DEVICE --reason TEXT
-myce host device enable HOST DEVICE
 ```
 
-Production waits when its eligible hosts are disabled. Explicit start and
-give-up deadlines still apply. Resume only maintenance you created. Change a
-budget while the host is drained. With `--wait`, host maintenance reports whether the queue has
-confirmed that the host is quiescent. A timeout leaves custody as recorded by
-the queue.
+Off withdraws offers that have not started and never stops a running attempt;
+cancel or pause a job to stop it. Production waits when its eligible hosts are
+off. Explicit start and give-up deadlines still apply. Turn on only what you
+turned off. Change a budget while the host is off. With `--wait`, off reports
+whether the queue has confirmed that the host is quiescent. A timeout leaves
+custody as recorded by the queue. `myce host drain|disable|resume`,
+`myce host device`, `myce exclude` and `myce device clear-quarantine` were
+removed (MY-69) and return `host_control_removed` for one release.
 
-### Exclusions and reservations
+### Reservations
 
-`myce exclude add SELECTOR --reason TEXT` keeps new work off matching
-components; `exclude list` and `exclude remove SELECTOR` manage them. A selector
-is `host=NAME`, `host=NAME;devices=0,1`, `host=NAME;kind=gpu`, `platform=xpu`
-or `kind=gpu`.
-
-To give a validation job exclusive use of a host or devices:
+To give a validation job exclusive use of a host or devices (a selector is
+`host=NAME` or `host=NAME;devices=0,1`):
 
 ```sh
 myce reserve add 'host=NAME;devices=0' --job JOB_ID --owner OWNER --reason TEXT --max-lifetime 2h
@@ -718,14 +717,14 @@ qualify it.
 
 A machine people also use can lend spare capacity. Read its external-memory
 history in [status](status.md), measure the extra RAM a representative owner
-burst needs (there is no default; leave the host drained until you have it),
+burst needs (there is no default; leave the host off until you have it),
 then:
 
 ```sh
-myce host drain HOST --wait
+myce host off HOST --wait
 myce host budget HOST --cpu-budget-cores LIGHT_CORES --memory-budget-gb ALLOWANCE_GIB
 myce host profile HOST --shared=true --interactive-reserve-gb BURST_GIB
-myce host resume HOST
+myce host on HOST
 ```
 
 The profile makes the host last-resort. When the owner's memory or CPU

@@ -97,7 +97,7 @@ func RunWithJoiningDiscovery(args []string, probe myce.MachineProbe, joiningDisc
 	ctx := context.Background()
 	interruptible := false
 	switch name {
-	case "status", "pause", "resume", "wait", "submit", "cancel", "leave", "usage", "efficiency", "ledger", "logs", "policy", "reserve", "exclude", "host", "run", "result", "job":
+	case "status", "pause", "resume", "wait", "submit", "cancel", "leave", "usage", "efficiency", "ledger", "logs", "policy", "reserve", "host", "run", "result", "job":
 		interruptible = true
 	case "dev":
 		interruptible = len(options) > 0 && options[0] == "--"
@@ -143,7 +143,7 @@ func RunWithJoiningDiscovery(args []string, probe myce.MachineProbe, joiningDisc
 	case "reserve":
 		return a.reserve(ctx, options)
 	case "exclude":
-		return a.exclude(ctx, options)
+		return myce.RemovedHostControl("myce exclude")
 	case "host":
 		return a.host(ctx, options)
 	case "run":
@@ -183,13 +183,13 @@ func RunWithJoiningDiscovery(args []string, probe myce.MachineProbe, joiningDisc
 	case "extension":
 		return extensionCommand(options)
 	case "device":
-		return deviceCommand(options, os.Stdout)
+		return myce.RemovedHostControl("myce device clear-quarantine")
 	case "resolve-custodian-startup":
 		return resolveCustodianStartupCommand(options)
 	case "resolve-native":
 		return resolveNativeCommand(options)
 	case "disable", "enable":
-		return errors.New("retired host control; use myce host drain|disable|resume HOST")
+		return myce.RemovedHostControl("myce " + name)
 	case "doctor":
 		if !myce.HasSetupFlag(options, "--project") {
 			return errors.New("myce doctor checks a project: myce doctor --project; myce status reports this machine's health")

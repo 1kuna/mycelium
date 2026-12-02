@@ -89,9 +89,8 @@ type state struct {
 	LastWorkerContact time.Time `json:"last_worker_contact,omitempty"`
 	NetworkRecoveryAt time.Time `json:"network_recovery_at,omitempty"`
 
-	Reservations        map[string]Reservation                  `json:"reservations,omitempty"`
-	ComponentExclusions map[string]ComponentExclusion           `json:"component_exclusions,omitempty"`
-	DeviceMaintenance   map[string]map[string]DeviceMaintenance `json:"device_maintenance,omitempty"`
+	Reservations      map[string]Reservation                  `json:"reservations,omitempty"`
+	DeviceMaintenance map[string]map[string]DeviceMaintenance `json:"device_maintenance,omitempty"`
 
 	Schema           int                        `json:"schema_version"`
 	PreparationPlans map[string]HostLaunch      `json:"preparation_plans,omitempty"`
@@ -2347,9 +2346,8 @@ func (q *Queue) projectSnapshot(forStatus bool, budgets ...*requestBudgets) Snap
 	} else {
 		out.Admissions = q.hostAdmissions()
 	}
-	out.ComponentExclusions = q.componentExclusions()
 	out.Reservations = q.reservations()
-	out.Holds = append(out.Holds, operatorHolds(out.Reservations, out.ComponentExclusions, out.DeviceMaintenance)...)
+	out.Holds = append(out.Holds, operatorHolds(out.Reservations, out.DeviceMaintenance)...)
 	sortHolds(out.Holds)
 	out.PriorityPolicy = q.priorityPolicyRecord()
 	var placements map[string]queuePlacement

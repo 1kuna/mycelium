@@ -897,6 +897,7 @@ type Reply struct {
 	CPUBudgetCores    *int                `json:"cpu_budget_cores,omitempty"`
 	PreparationStopAt *time.Time          `json:"preparation_stop_at,omitempty"`
 	HostMaintenance   string              `json:"host_maintenance,omitempty"`
+	DeviceFaultClears []DeviceFaultClear  `json:"device_fault_clears,omitempty"`
 	HostMemoryBudget  *HostMemoryBudget   `json:"host_memory_budget,omitempty"`
 	FileCheckpoints   bool                `json:"file_checkpoints,omitempty"`
 	AdmissionBlocked  bool                `json:"admission_blocked,omitempty"`
@@ -1014,7 +1015,6 @@ type Snapshot struct {
 	JobsPage            *StatusJobsPage      `json:"jobs_page,omitempty"`
 	RequestLatencies    []RequestLatency     `json:"request_latencies,omitempty"`
 	Reservations        []Reservation        `json:"reservations,omitempty"`
-	ComponentExclusions []ComponentExclusion `json:"component_exclusions,omitempty"`
 	DeviceMaintenance   []DeviceMaintenance  `json:"device_maintenance,omitempty"`
 
 	HealthAlertDelivery *HealthAlertDelivery `json:"health_alert_delivery,omitempty"`

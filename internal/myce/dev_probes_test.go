@@ -95,7 +95,7 @@ func TestDevProbeQueueRestart(t *testing.T) {
 	if err := d.Client().WithoutRetries().Call(ctx, "GET", "/api/status", nil, nil); err == nil {
 		t.Fatal("queue outage not exercised")
 	}
-	if err := d.Client().Call(ctx, "POST", "/api/hosts/dev-host/maintenance", HostMaintenanceRequest{Action: "disable", Stop: true}, nil); err == nil {
+	if err := d.Client().Call(ctx, "POST", "/api/hosts/dev-host/maintenance", HostMaintenanceRequest{Action: "disable"}, nil); err == nil {
 		t.Fatal("offline maintenance succeeded")
 	}
 	clock := d.Queue.clock
@@ -118,7 +118,7 @@ func TestDevProbeQueueRestart(t *testing.T) {
 	d.wg.Add(2)
 	go func() { defer d.wg.Done(); _ = d.server.Serve(listener) }()
 	go func() { defer d.wg.Done(); _ = q.Run(queueCtx) }()
-	if _, err := q.ChangeHostMaintenance("dev-host", HostMaintenanceRequest{Action: "drain"}); err != nil {
+	if _, err := q.ChangeHostMaintenance("dev-host", HostMaintenanceRequest{Action: "disable"}); err != nil {
 		t.Fatal(err)
 	}
 	ack, err := d.Client().CancelSubmission(ctx, consumer.project, consumer.key)

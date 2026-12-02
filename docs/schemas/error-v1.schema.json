@@ -35,6 +35,7 @@
         "production_lease_removed",
         "scoped_credential_removed",
         "fenced_control_removed",
+        "host_control_removed",
         "job_environment_invalid",
         "job_environment_platform_mismatch",
         "job_placement_invalid",

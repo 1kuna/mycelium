@@ -1,7 +1,7 @@
 import Foundation
 
 /// Reads this Mac's lending state through `myce`, and runs Not now and Lend
-/// again through the supported host drain and resume commands.
+/// again through `myce host off` and `myce host on`.
 public struct LendingReader: Sendable {
     public var cli: MyceCLI?
     /// An explicit host (MYCE_MENUBAR_HOST or the `host` default), else nil.
@@ -40,9 +40,9 @@ public struct LendingReader: Sendable {
         let output: MyceCLI.Output
         switch action {
         case .notNow:
-            output = await cli.run(["host", "drain", host, "--reason", LendingMapper.notNowReason])
+            output = await cli.run(["host", "off", host, "--reason", LendingMapper.notNowReason])
         case .lendAgain:
-            output = await cli.run(["host", "resume", host])
+            output = await cli.run(["host", "on", host])
         }
         return output.status == 0 ? nil : output.message
     }

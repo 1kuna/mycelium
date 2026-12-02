@@ -81,3 +81,34 @@ func (c Client) PreviewHostBudget(ctx context.Context, host string) (HostBudgetS
 	}
 	return suggestion, nil
 }
+
+// SwitchDevice turns one accelerator off or on, fenced on the device record's
+// revision. The device resolves to its stable identity, never an ordinal.
+func (c Client) SwitchDevice(ctx context.Context, host, device string, off bool, reason string) (HostMaintenanceStatus, error) {
+	path := "/api/hosts/" + url.PathEscape(host)
+	var status HostMaintenanceStatus
+	readCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	err := c.Call(readCtx, http.MethodGet, path+"/maintenance", nil, &status)
+	cancel()
+	if err != nil {
+		return status, err
+	}
+	d, err := status.ResolveDevice(device)
+	if err != nil {
+		return status, err
+	}
+	var revision uint64
+	for _, p := range status.DeviceMaintenance {
+		if p.Platform == d.Platform && p.Identity == d.Identity {
+			revision = p.Revision
+		}
+	}
+	request := DeviceMaintenanceRequest{Action: "enable", Platform: d.Platform, Identity: d.Identity, IfRevision: &revision}
+	if off {
+		request.Action, request.Reason = "disable", reason
+	}
+	writeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	err = c.Call(writeCtx, http.MethodPost, path+"/devices/maintenance", request, &status)
+	return status, err
+}

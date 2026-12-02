@@ -8,16 +8,29 @@ import (
 	"time"
 )
 
-// DeviceMaintenance is queue-owned admission policy, independent of worker
-// ordinals, sessions and health. Enabled records retain the revision fence.
+// DeviceMaintenance is one accelerator's off-limits switch, keyed by stable
+// identity, never a worker ordinal or session. The operator sets Disabled; a
+// driver fault quarantine on the worker is the switch's other setter, and its
+// health probe clears it. Turning the device on also clears that fault:
+// ClearFaults names the fault events the device had reported then, which the
+// queue tells the worker to release. Enabled records retain the revision fence.
 type DeviceMaintenance struct {
-	Host      string    `json:"host"`
-	Platform  string    `json:"platform"`
-	Identity  string    `json:"identity"`
-	Disabled  bool      `json:"disabled"`
-	Reason    string    `json:"reason,omitempty"`
-	UpdatedAt time.Time `json:"updated_at"`
-	Revision  uint64    `json:"revision"`
+	Host        string    `json:"host"`
+	Platform    string    `json:"platform"`
+	Identity    string    `json:"identity"`
+	Disabled    bool      `json:"disabled"`
+	Reason      string    `json:"reason,omitempty"`
+	ClearFaults []string  `json:"clear_faults,omitempty"`
+	UpdatedAt   time.Time `json:"updated_at"`
+	Revision    uint64    `json:"revision"`
+}
+
+// DeviceFaultClear asks a worker to release a device's fault quarantine. It
+// applies only while one of these events is the current quarantine, so a
+// fault that arrives after the operator's command stays in force.
+type DeviceFaultClear struct {
+	Device string   `json:"device"` // platform:identity
+	Events []string `json:"events"`
 }
 
 type DeviceMaintenanceRequest struct {
@@ -96,7 +109,24 @@ func (q *Queue) ChangeDeviceMaintenance(host string, r DeviceMaintenanceRequest)
 		if policy.Revision != *r.IfRevision {
 			return ErrStale
 		}
-		policy = DeviceMaintenance{Host: host, Platform: r.Platform, Identity: r.Identity, Disabled: r.Action == "disable", Reason: strings.TrimSpace(r.Reason), UpdatedAt: q.clock.Now(), Revision: policy.Revision + 1}
+		var clearFaults []string
+		if r.Action == "enable" {
+			for _, m := range q.s.Machines {
+				if hostID(m) != host || m.Replacement != nil {
+					continue
+				}
+				for _, d := range m.Devices {
+					if d.Platform == r.Platform && d.Identity == r.Identity && deviceFaultReason(d.Reason) {
+						for _, e := range d.FaultEvidence {
+							if e != nil && !slices.Contains(clearFaults, e.Event) {
+								clearFaults = append(clearFaults, e.Event)
+							}
+						}
+					}
+				}
+			}
+		}
+		policy = DeviceMaintenance{Host: host, Platform: r.Platform, Identity: r.Identity, Disabled: r.Action == "disable", Reason: strings.TrimSpace(r.Reason), ClearFaults: clearFaults, UpdatedAt: q.clock.Now(), Revision: policy.Revision + 1}
 		if q.s.DeviceMaintenance == nil {
 			q.s.DeviceMaintenance = map[string]map[string]DeviceMaintenance{}
 		}
@@ -118,12 +148,28 @@ func (q *Queue) deviceAdmissionBlocked(m *Machine) bool {
 	if len(m.groupMembers) > 0 {
 		return slices.ContainsFunc(m.groupMembers, q.deviceAdmissionBlocked)
 	}
+	// A shared interactive host lends CPU and RAM only.
+	if q.s.HostMaintenance[hostID(m)].SharedHost != nil {
+		return true
+	}
 	for _, d := range m.Devices {
 		if d.ID == m.Device && d.Platform == m.GPU {
-			return q.s.DeviceMaintenance[hostID(m)][deviceMaintenanceKey(d.Platform, d.Identity)].Disabled || q.componentExcluded(m, d.Platform, d.Identity)
+			return q.s.DeviceMaintenance[hostID(m)][deviceMaintenanceKey(d.Platform, d.Identity)].Disabled
 		}
 	}
-	return q.componentExcluded(m, m.GPU, "")
+	return false
+}
+
+// deviceFaultClears lists the fault quarantines on m an operator turned on.
+func (q *Queue) deviceFaultClears(m *Machine) []DeviceFaultClear {
+	var out []DeviceFaultClear
+	for _, d := range m.Devices {
+		policy := q.s.DeviceMaintenance[hostID(m)][deviceMaintenanceKey(d.Platform, d.Identity)]
+		if deviceFaultReason(d.Reason) && len(policy.ClearFaults) > 0 {
+			out = append(out, DeviceFaultClear{Device: deviceFaultKey(d), Events: slices.Clone(policy.ClearFaults)})
+		}
+	}
+	return out
 }
 
 const deviceMaintenanceStopCause = "planned_device_maintenance"

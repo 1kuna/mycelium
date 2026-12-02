@@ -22,7 +22,6 @@ type HostMaintenance struct {
 	Reason         string             `json:"reason,omitempty"`
 	ExpectedReturn time.Time          `json:"expected_return,omitzero"`
 	CPUBudgetCores *int               `json:"cpu_budget_cores,omitempty"`
-	StopAt         *time.Time         `json:"stop_at,omitempty"`
 	Mode           string             `json:"mode"`
 	MemoryBudget   *HostMemoryBudget  `json:"memory_budget,omitempty"`
 	Role           string             `json:"role,omitempty"`
@@ -30,20 +29,21 @@ type HostMaintenance struct {
 }
 
 type HostMaintenanceRequest struct {
-	SharedHost           *SharedHostProfile `json:"shared_host,omitempty"`
-	LastResort           *bool              `json:"last_resort,omitempty"`
-	DrainOwner           string             `json:"drain_owner,omitempty"`
-	Reason               string             `json:"reason,omitempty"`
-	ExpectedReturn       *time.Time         `json:"expected_return,omitempty"`
-	IfDrainOwner         string             `json:"if_drain_owner,omitempty"`
-	IfMode               string             `json:"if_mode,omitempty"`
-	IfUpdatedAt          *time.Time         `json:"if_updated_at,omitempty"`
-	CPUBudgetCores       *int               `json:"cpu_budget_cores,omitempty"`
-	Action               string             `json:"action"`
-	Stop                 bool               `json:"stop,omitempty"`
-	MemoryBudgetGB       *float64           `json:"memory_budget_gb,omitempty"`
-	MemoryBudgetMeasured *bool              `json:"memory_budget_measured,omitempty"`
-	Role                 *string            `json:"role,omitempty"`
+	SharedHost     *SharedHostProfile `json:"shared_host,omitempty"`
+	LastResort     *bool              `json:"last_resort,omitempty"`
+	DrainOwner     string             `json:"drain_owner,omitempty"`
+	Reason         string             `json:"reason,omitempty"`
+	ExpectedReturn *time.Time         `json:"expected_return,omitempty"`
+	IfDrainOwner   string             `json:"if_drain_owner,omitempty"`
+	IfMode         string             `json:"if_mode,omitempty"`
+	IfUpdatedAt    *time.Time         `json:"if_updated_at,omitempty"`
+	CPUBudgetCores *int               `json:"cpu_budget_cores,omitempty"`
+	Action         string             `json:"action"`
+	// Stop is the previous release's disable --stop, refused for one release.
+	Stop                 bool     `json:"stop,omitempty"`
+	MemoryBudgetGB       *float64 `json:"memory_budget_gb,omitempty"`
+	MemoryBudgetMeasured *bool    `json:"memory_budget_measured,omitempty"`
+	Role                 *string  `json:"role,omitempty"`
 }
 
 type MaintenanceWorker struct {
@@ -75,8 +75,8 @@ type HostMaintenanceStatus struct {
 	PendingReleases []HostRelease        `json:"pending_releases"`
 	MemoryInUseGB   float64              `json:"memory_in_use_gb"`
 	MemoryDebtGB    float64              `json:"memory_debt_gb"`
-	// ProductionBlocker names open production work a planned drain of this
-	// enabled host would strand; drain is refused while it is set.
+	// ProductionBlocker names open production work a fleet upgrade's drain of
+	// this enabled host would strand; the upgrade waits while it is set.
 	ProductionBlocker string   `json:"production_blocker,omitempty"`
 	Findings          []string `json:"findings,omitempty"`
 	// Healthy retains the legacy all-workers/all-devices health contract.
@@ -103,14 +103,9 @@ func (q *Queue) maintenanceHold(host string) *Hold {
 	if policy.Mode == "drained" {
 		h.Reason = "waiting for drained host " + host + " to return from maintenance"
 	}
-	h.Next = "operator: run myce host resume " + host + " when maintenance is done"
+	h.Next = "operator: run myce host on " + host + " when maintenance is done"
 	reason := policy.Reason
-	if selector, ok := strings.CutPrefix(policy.DrainOwner, "exclusion:"); ok {
-		h.Reason += " (component exclusion " + selector + ")"
-		h.Clears = "an operator removes the exclusion"
-		h.Next = "operator: run myce exclude remove " + selector + " when maintenance is done"
-		reason = q.s.ComponentExclusions[selector].Reason
-	} else if policy.DrainOwner != "" {
+	if policy.DrainOwner != "" {
 		operation, state := "", ""
 		if u := q.s.FleetUpgrade; u != nil {
 			operation, state = u.Operation, u.State
@@ -233,10 +228,6 @@ func (q *Queue) hostMaintenanceStatus(host string) HostMaintenanceStatus {
 		out.Policy.Mode = "enabled"
 	}
 	out.Policy.SharedHost = cloneSharedHost(out.Policy.SharedHost)
-	if out.Policy.StopAt != nil {
-		deadline := *out.Policy.StopAt
-		out.Policy.StopAt = &deadline
-	}
 	if out.Policy.CPUBudgetCores != nil {
 		value := *out.Policy.CPUBudgetCores
 		out.Policy.CPUBudgetCores = &value
@@ -336,13 +327,15 @@ func (a API) registerHostMaintenance(mux *requestMux) {
 
 // Admission, stop and wait share hostObligations. Each adapter below uses the
 // work kind's existing stop channel; a deadline never discharges its custody.
+// Taking a host off withdraws unstarted offers and preparation plans only;
+// running attempts keep their contract.
 func (q *Queue) maintainHostMaintenance() {
-	for host, policy := range q.s.HostMaintenance {
+	for host := range q.s.HostMaintenance {
 		if !q.maintenanceBlocked(host) {
 			continue
 		}
 		for _, p := range q.hostObligations(host) {
-			q.maintainHostObligation(p, policy.StopAt)
+			q.maintainHostObligation(p, nil)
 		}
 	}
 }
@@ -403,8 +396,13 @@ func (q *Queue) changeHostMaintenance(host string, request HostMaintenanceReques
 		q.s.HostMaintenance = map[string]HostMaintenance{}
 	}
 	policy := q.s.HostMaintenance[host]
-	if request.Action == "resume" && q.s.ComponentExclusions["host="+host].Active {
-		return errors.New("remove the host exclusion before resuming this host")
+	// One release: the previous release's operator drain and disable --stop
+	// get a typed refusal. Fleet upgrades and installs drain with an owner.
+	if request.Action == "drain" && request.DrainOwner == "" {
+		return RemovedHostControl("operator host drain")
+	}
+	if request.Stop {
+		return RemovedHostControl("host disable --stop")
 	}
 	if request.IfUpdatedAt != nil && !policy.UpdatedAt.Equal(*request.IfUpdatedAt) || request.IfMode != "" && policy.Mode != request.IfMode || request.IfDrainOwner != "" && policy.DrainOwner != request.IfDrainOwner {
 		return ErrStale
@@ -434,14 +432,8 @@ func (q *Queue) changeHostMaintenance(host string, request HostMaintenanceReques
 	}
 	switch request.Action {
 	case "drain":
-		// A planned operator drain never strands open production work; disable
-		// remains the explicit out-of-service action. A fleet upgrade (drain
-		// owner) applies the same predicate itself, waiting unless critical.
-		if policy.Mode == "enabled" && request.DrainOwner == "" {
-			if reason := q.productionDrainBlocker(host); reason != "" {
-				return &HTTPError{Status: http.StatusConflict, Code: "production_work_open", Message: "drain would strand open production work: " + reason + "; wait for it to close or expire, or use host disable to take the host out of service now"}
-			}
-		}
+		// Only an owned drain reaches here. A fleet upgrade applies
+		// productionDrainBlocker itself, waiting unless critical.
 		policy.Mode = "drained"
 		policy.DrainOwner = request.DrainOwner
 	case "disable":
@@ -451,7 +443,7 @@ func (q *Queue) changeHostMaintenance(host string, request HostMaintenanceReques
 		policy.Mode = "enabled"
 	case "budget":
 	case "rebase-memory":
-		if request.Stop || request.SharedHost != nil || request.LastResort != nil || request.Role != nil || request.MemoryBudgetGB != nil || request.MemoryBudgetMeasured != nil || request.CPUBudgetCores != nil {
+		if request.SharedHost != nil || request.LastResort != nil || request.Role != nil || request.MemoryBudgetGB != nil || request.MemoryBudgetMeasured != nil || request.CPUBudgetCores != nil {
 			return errors.New("rebase-memory cannot be combined with policy edits")
 		}
 		return q.requestHostMemoryRebase(host)
@@ -524,9 +516,6 @@ func (q *Queue) changeHostMaintenance(host string, request HostMaintenanceReques
 		}
 		policy.LastResort = *request.LastResort
 	}
-	if request.Stop && request.Action != "disable" {
-		return errors.New("--stop requires disable")
-	}
 	if request.Action == "budget" && request.MemoryBudgetGB == nil && request.MemoryBudgetMeasured == nil && request.CPUBudgetCores == nil {
 		return errors.New("budget requires RAM GiB or CPU cores")
 	}
@@ -571,13 +560,6 @@ func (q *Queue) changeHostMaintenance(host string, request HostMaintenanceReques
 	if policy.SharedHost != nil && policy.MemoryBudget != nil && !policy.MemoryBudget.Measured {
 		q.cancelHostMemoryRebase(host)
 	}
-	if request.Action == "resume" || request.Action == "drain" {
-		policy.StopAt = nil
-	}
-	if request.Stop && policy.StopAt == nil {
-		deadline := q.clock.Now().Add(StopGrace)
-		policy.StopAt = &deadline
-	}
 	// Preserve the drain receipt's timestamp as well as its owner so its
 	// conditional resume remains valid after a placement or allowance edit.
 	if !preservesDrain {
@@ -603,7 +585,7 @@ func (s HostMaintenanceStatus) DegradedReasons() []string {
 			}
 			clear := "clears when the worker's next device probe reports it healthy"
 			if deviceFaultReason(d.Reason) || d.RepeatedTeardownFault {
-				clear = "quarantined; after repair clear it on the host with `myce device clear-quarantine --state-dir DIR --device " + d.ID + "`, or reboot (a new boot clears it)"
+				clear = "quarantined; the health probe clears it, or after repair run `myce host on " + s.Host + " --device " + d.ID + "`, or reboot (a new boot clears it)"
 			}
 			out = append(out, "worker "+m.ID+" fresh; device "+d.ID+" ("+d.Platform+" "+d.Identity+"): "+d.Reason+"; "+clear)
 		}

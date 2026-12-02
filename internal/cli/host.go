@@ -13,30 +13,28 @@ import (
 
 func (a CLI) host(ctx context.Context, args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: myce host device|drain|disable|resume|status|budget|rebase-memory|placement|profile|role|clear-isolation")
+		return errors.New("usage: myce host off|on|status|budget|rebase-memory|placement|profile|role|clear-isolation")
 	}
 	action := args[0]
-	if action == "device" {
-		return a.hostDevice(ctx, args[1:])
+	switch action {
+	case "off", "on":
+		return a.hostSwitch(ctx, action, args[1:])
+	case "drain", "disable", "resume":
+		return myce.RemovedHostControl("myce host " + action)
+	case "device":
+		return myce.RemovedHostControl("myce host device")
 	}
 	f, authority := a.flags("host " + action)
 	request := myce.HostMaintenanceRequest{Action: action}
 	var wait, dryRun, shared, lastResort, measured bool
-	var expectedReturn, role string
+	var role string
 	var reserve, budget float64
 	var cores int
 	timeout := 30 * time.Second
 	switch action {
-	case "drain", "disable", "status":
+	case "status":
 		f.BoolVar(&wait, "wait", false, "wait for fresh workers and zero known work/cleanup")
 		f.DurationVar(&timeout, "timeout", timeout, "bounded wait; timeout never releases custody")
-		if action != "status" {
-			f.StringVar(&request.Reason, "reason", "", "maintenance reason shown to affected jobs")
-			f.StringVar(&expectedReturn, "expected-return", "", "recorded return time (RFC3339)")
-		}
-		if action == "disable" {
-			f.BoolVar(&request.Stop, "stop", false, "disable and stop exact current attempts")
-		}
 	case "budget":
 		f.IntVar(&cores, "cpu-budget-cores", 0, "queue-owned logical CPU allowance; zero uses detected capacity minus reserve")
 		f.Float64Var(&budget, "memory-budget-gb", 0, "manual RAM cap or shared-host allowance")
@@ -61,13 +59,6 @@ func (a CLI) host(ctx context.Context, args []string) error {
 	}
 	if timeout <= 0 {
 		return errors.New("timeout must be positive")
-	}
-	if expectedReturn != "" {
-		expected, err := time.Parse(time.RFC3339, expectedReturn)
-		if err != nil {
-			return errors.New("--expected-return requires an RFC3339 timestamp")
-		}
-		request.ExpectedReturn = &expected
 	}
 	selected := map[string]bool{}
 	f.Visit(func(v *flag.Flag) { selected[v.Name] = true })
@@ -132,6 +123,73 @@ func (a CLI) host(ctx context.Context, args []string) error {
 	}
 	if action == "status" && !wait && !status.Healthy {
 		err = hostStatusError(*status)
+	}
+	if encodeErr := json.NewEncoder(a.Out).Encode(status); encodeErr != nil {
+		return encodeErr
+	}
+	return err
+}
+
+// hostSwitch sets or clears the one off-limits switch for a machine, or with
+// --device for one of its accelerators. Off withdraws unstarted offers and
+// never stops running work; production waits for the host. On a device that
+// a driver fault quarantined, on also clears the fault.
+func (a CLI) hostSwitch(ctx context.Context, action string, args []string) error {
+	usage := errors.New("usage: myce host off HOST [--device ID] [--reason TEXT] [--expected-return RFC3339] [--wait] | on HOST [--device ID]")
+	f, authority := a.flags("host " + action)
+	var device, reason, expectedReturn string
+	var wait bool
+	timeout := 30 * time.Second
+	f.StringVar(&device, "device", "", "one accelerator by displayed ID or stable identity; the rest of the host keeps serving")
+	if action == "off" {
+		f.StringVar(&reason, "reason", "", "reason shown to affected jobs")
+		f.StringVar(&expectedReturn, "expected-return", "", "recorded return time (RFC3339); machine only")
+		f.BoolVar(&wait, "wait", false, "wait until the host's running work and cleanup have finished; machine only")
+		f.DurationVar(&timeout, "timeout", timeout, "bounded wait; timeout never releases custody")
+	}
+	if err := ParseFlags(f, args); err != nil {
+		return err
+	}
+	if f.NArg() != 1 {
+		return usage
+	}
+	if device != "" && (expectedReturn != "" || wait) {
+		return errors.New("--expected-return and --wait apply to a whole machine, not --device")
+	}
+	if timeout <= 0 {
+		return errors.New("timeout must be positive")
+	}
+	request := myce.HostMaintenanceRequest{Action: "resume"}
+	if action == "off" {
+		request = myce.HostMaintenanceRequest{Action: "disable", Reason: reason}
+	}
+	if expectedReturn != "" {
+		expected, err := time.Parse(time.RFC3339, expectedReturn)
+		if err != nil {
+			return errors.New("--expected-return requires an RFC3339 timestamp")
+		}
+		request.ExpectedReturn = &expected
+	}
+	authority.Owner = true
+	c, err := a.connect(*authority)
+	if err != nil {
+		return err
+	}
+	defer c.close()
+	host := f.Arg(0)
+	if device != "" {
+		status, err := c.SwitchDevice(ctx, host, device, action == "off", reason)
+		if err != nil {
+			return err
+		}
+		return json.NewEncoder(a.Out).Encode(status)
+	}
+	if !wait {
+		timeout = 0
+	}
+	status, err := c.ObserveHostMaintenance(ctx, host, &request, timeout)
+	if status == nil {
+		return err
 	}
 	if encodeErr := json.NewEncoder(a.Out).Encode(status); encodeErr != nil {
 		return encodeErr

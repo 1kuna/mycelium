@@ -70,8 +70,8 @@ still checkpoint and requeue it (MY-39).
 
 ## Later production stages
 
-Submit later stages with `after:` up front: drains and upgrades keep a host
-able to start them. Production leases were removed; `myce fleet lease` returns
+Submit later stages with `after:` up front: upgrades keep a host able to start
+them, and a host that is off makes them wait. Production leases were removed; `myce fleet lease` returns
 `production_lease_removed`.
 
 ## Reservations

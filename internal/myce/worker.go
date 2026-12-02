@@ -73,7 +73,8 @@ type Worker struct {
 	faultRecovery           map[string]deviceRecoveryObservation
 	faultHealth             map[string]deviceHealthObservation
 	faultRejected           map[string]deviceHealthObservation
-	faultHealthAfter        time.Time // A monitoring gap invalidates older in-flight health readings.
+	faultClears             []DeviceFaultClear // From the latest check-in reply.
+	faultHealthAfter        time.Time          // A monitoring gap invalidates older in-flight health readings.
 	faultHealthDue          map[string]deviceHealthDue
 	InventoryProbe          func(context.Context) ([]MachineDevice, error)
 	CPUIsolationProbe       func(context.Context) error

@@ -141,9 +141,11 @@ struct MappingTests {
         #expect(LendingMapper.summary(fleet: fleet, host: try Fixture.host(), hostSource: .installed).jobs.isEmpty)
     }
 
-    @Test func notNowIsTheMenusOwnDrain() throws {
+    @Test(arguments: ["disabled", "drained"])
+    func notNowIsTheMenusOwnPause(mode: String) throws {
+        // `host off` sets disabled; the previous release's menu drained.
         var host = try Fixture.host("host-drained-operator")
-        host.policy.reason = LendingMapper.notNowReason
+        host.policy = .init(mode: mode, reason: LendingMapper.notNowReason)
         let s = LendingMapper.summary(fleet: try Fixture.fleet(), host: host, hostSource: .installed)
         #expect(s.state == .notNow(finishing: 1))
         #expect(s.toggle == .lendAgain)
@@ -156,11 +158,13 @@ struct MappingTests {
         #expect(s.toggle == nil)
     }
 
-    @Test func disabledHostIsHeldByFleet() throws {
+    @Test func hostOffForAnotherReasonIsHeldByFleet() throws {
         var host = try Fixture.host()
-        host.policy = .init(mode: "disabled", reason: LendingMapper.notNowReason)
-        // Only the menu's own *drain* is Not now; a disable is never undone here.
-        #expect(LendingMapper.summary(fleet: try Fixture.fleet(), host: host, hostSource: .installed).state == .heldByFleet(reason: LendingMapper.notNowReason))
+        host.policy = .init(mode: "disabled", reason: "card swap")
+        // Only the menu's own pause is Not now; someone else's host off is never undone here.
+        let s = LendingMapper.summary(fleet: try Fixture.fleet(), host: host, hostSource: .installed)
+        #expect(s.state == .heldByFleet(reason: "card swap"))
+        #expect(s.toggle == nil)
     }
 
     @Test(arguments: [("on battery", RestReason.battery), ("external power required", .battery), ("power source unavailable", .battery),

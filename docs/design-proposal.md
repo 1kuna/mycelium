@@ -392,12 +392,15 @@ queue-hosted model catalog and `/v1` endpoint were removed (MY-69). See
 
 ## Host maintenance
 
-`myce host drain`, `disable [--stop]`, `resume` and `status [--wait]` are the
-operator's tools. Queue maintenance is the only host admission authority: it
-survives restart and rejoin and blocks new placement across the host. Drain
-lets started work finish; `disable --stop` also stops it through the move path.
-Worker binary upgrades never need either (MY-55). `status --wait` succeeds only when fresh worker
-reports show no known work or cleanup left. See the
+`myce host off HOST [--device ID]`, `myce host on HOST [--device ID]` and
+`myce host status HOST [--wait]` are the operator's tools, beside `myce leave`,
+`join` and `uninstall` per machine (MY-65, MY-69). Off is one switch for a
+machine or one accelerator: it survives restart and rejoin, withdraws unstarted
+offers and never stops started work, and production waits for the host. A
+driver fault quarantine sets the same device switch and its health probe clears
+it; `host on --device` also clears it. Worker binary upgrades never need it
+(MY-55). `status --wait` succeeds only when fresh worker reports show no known
+work or cleanup left. See the
 [runbook](operations.md#day-to-day-controls) and
 [queue maintenance reference](operations.md#hosts-and-devices).
 
@@ -414,7 +417,7 @@ reports show no known work or cleanup left. See the
   `myce release approve`. Workers fetch and verify it themselves; no SSH, no
   driver, OS or package changes. A failed health check stops it advancing. An
   explicit critical update may stop work to apply at once (MY-39).
-- **Open production work.** Planned drains keep at least one host able to start
+- **Open production work.** Upgrade drains keep at least one host able to start
   each queued production stage, including stages waiting on `after:`.
 
 Procedure: [rolling fleet upgrades](operations.md#rolling-fleet-upgrades) and

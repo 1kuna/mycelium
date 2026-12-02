@@ -102,8 +102,8 @@ public struct LendingSummary: Equatable, Sendable {
 }
 
 public enum LendingMapper {
-    /// The drain reason the menu writes, so it only ever resumes its own pause
-    /// and leaves an operator's drain or disable alone.
+    /// The reason the menu writes with `host off`, so it only ever turns on
+    /// its own pause and leaves a host someone else turned off alone.
     public static let notNowReason = "owner chose Not now in the menu bar"
 
     /// Maps the two CLI readings to what the owner sees. `host` is nil when
@@ -135,7 +135,8 @@ public enum LendingMapper {
             return summary
         }
         if host.policy.mode != "enabled" {
-            if host.policy.mode == "drained", host.policy.reason == notNowReason {
+            // A Mac paused by the previous release's menu is drained, not off.
+            if host.policy.mode == "disabled" || host.policy.mode == "drained", host.policy.reason == notNowReason {
                 summary.state = .notNow(finishing: active)
             } else {
                 summary.state = .heldByFleet(reason: host.policy.reason?.nonEmpty)
