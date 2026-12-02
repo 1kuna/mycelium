@@ -147,8 +147,11 @@ func (g *nativeGroup) stopLocked(now time.Time, grace time.Duration, kill bool) 
 	if grace >= 0 && (p.stopAt == nil || deadline.Before(*p.stopAt) || cancelChanged) {
 		p.stopAt = &deadline
 		g.custody.StopAt = &deadline
+		// A cooperative save keeps its in-memory deadline when persistence
+		// fails: TERM below still asks for the save and enforceGrace kills
+		// at stopAt, so the payload is never killed before it is asked.
 		if err := saveWorkerJSON(g.dir, "attempt-"+g.identity+".json", g.custody); err != nil &&
-			!(kill && p.outcome.RSSLimit.pool() != "") {
+			!(kill && p.outcome.RSSLimit.pool() != "") && !(p.moveSave && !kill) {
 			// Failed stop persistence cannot authorize additional execution.
 			if p.stopGroup {
 				g.signalLocked(nil, syscall.SIGTERM)

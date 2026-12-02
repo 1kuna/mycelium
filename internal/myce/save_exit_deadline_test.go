@@ -1,6 +1,7 @@
 package myce
 
 import (
+	"context"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -168,5 +169,50 @@ func TestKilledSaveRequeuesFromLastAcceptedGeneration(t *testing.T) {
 	}
 	if next := check(t, q, m, nil).Job; next == nil || next.ID != demand.ID {
 		t.Fatalf("waiting job did not start after the kill: %+v", next)
+	}
+}
+
+// A grouped CPU save whose stop deadline cannot be persisted still gets TERM
+// first and keeps the deadline in memory; KILL waits for that deadline.
+func TestUnmeasuredNativeSaveKeepsTermWhenDeadlineWriteFails(t *testing.T) {
+	cmd, term, exited := savePayload(t, false)
+	clock := &fakeClock{now: time.Now()}
+	dir := t.TempDir()
+	identity := ID()
+	// Block only the atomic custody write; the stop receipt stays writable.
+	if err := os.Mkdir(filepath.Join(dir, "attempt-"+identity+".json.tmp"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	birth, err := processBirth(cmd.Process.Pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := spec("experiment")
+	s.CheckpointPolicy = "local_files"
+	s.Needs.Platform = Platform{Required: []string{"cpu"}}
+	p := &process{clock: clock, checkpointStopDir: dir, job: Job{ID: ID(), Attempt: 1, Spec: s, Checkpoint: filepath.Join(dir, "checkpoint")}}
+	member := &nativeMember{PID: cmd.Process.Pid, Birth: birth, Name: "main"}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	p.native = &nativeGroup{p: p, main: member, supervisor: cmd, members: []*nativeMember{member}, worker: Worker{Clock: clock}, dir: dir, identity: identity, ctx: ctx, cancel: cancel}
+	first := clock.Now()
+	p.deliver(first, workerStop{save: true, reason: movePreemption})
+	if p.killed {
+		t.Fatalf("killed at hand-off before TERM, signals=%v", p.outcome.Signals)
+	}
+	if p.stopAt == nil || !p.stopAt.Equal(first.Add(unmeasuredSaveExitGrace)) {
+		t.Fatalf("in-memory deadline %v, want %v", p.stopAt, first.Add(unmeasuredSaveExitGrace))
+	}
+	await(t, func() bool { _, err := os.Stat(term); return err == nil })
+	p.enforceGrace(first.Add(unmeasuredSaveExitGrace - time.Second))
+	if p.killed || cmd.Process.Signal(syscall.Signal(0)) != nil {
+		t.Fatal("killed before the deadline")
+	}
+	p.enforceGrace(first.Add(unmeasuredSaveExitGrace))
+	if !p.killed {
+		t.Fatal("not killed at the deadline")
+	}
+	if exit, ok := exited().(*exec.ExitError); !ok || exit.Sys().(syscall.WaitStatus).Signal() != syscall.SIGKILL {
+		t.Fatal("payload not ended by SIGKILL")
 	}
 }
