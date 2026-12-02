@@ -124,10 +124,12 @@ type immediateMemoryStop struct {
 	pool                     string
 	keep, expected, reaction float64
 	free                     MemorySource
+	protectCold              bool
 }
 
 func (s immediateMemoryStop) sample(ctx context.Context, clock Clock, attempt *process, reading shadowMemoryReading) bool {
-	if s.free == nil || !validRate(s.expected) || !reading.fresh(clock.Now(), s.samplePeriod()) || reading.GB <= s.expected {
+	if s.free == nil || !(validRate(s.expected) || s.protectCold && s.expected == 0) ||
+		!reading.fresh(clock.Now(), s.samplePeriod()) || reading.GB <= s.expected {
 		return false
 	}
 	roots := attempt.rssRoots()
@@ -217,7 +219,9 @@ func (w Worker) immediateCardStop(j Job, d MachineDevice) immediateMemoryStop {
 	if err != nil {
 		return immediateMemoryStop{}
 	}
-	return immediateMemoryStop{pool: "card", keep: d.ReserveMemoryGB + term, expected: stopExpectedCard(j, d.TotalMemoryGB), free: free}
+	// A measured physical reserve crossing still protects a cold XPU.
+	return immediateMemoryStop{pool: "card", keep: d.ReserveMemoryGB + term, expected: stopExpectedCard(j, d.Platform, d.TotalMemoryGB),
+		free: free, protectCold: d.Platform == "xpu"}
 }
 
 func (w Worker) supportsMemoryStops() bool {

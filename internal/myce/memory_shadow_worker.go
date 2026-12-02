@@ -236,7 +236,7 @@ func (s *workerMemoryShadow) sample(w Worker, m *Machine, raw float64, jobs []Jo
 					card = readings.Cards[id]
 				}
 				p := &report.Pools[index]
-				p.Attempts = append(p.Attempts, shadowAttempt(j, stopExpectedCard(j, p.CapacityGB), card, at, deviceMemorySamplePeriod))
+				p.Attempts = append(p.Attempts, shadowAttempt(j, stopExpectedCard(j, local.GPU, p.CapacityGB), card, at, deviceMemorySamplePeriod))
 				if !card.At.IsZero() || card.Fastest > 0 {
 					s.fastest[label+"/card"] = max(s.fastest[label+"/card"], card.Fastest)
 				}
@@ -316,7 +316,22 @@ func shadowAttempt(j Job, expected float64, reading shadowMemoryReading, at time
 	return a
 }
 
-func stopExpectedCard(j Job, capacity float64) float64 {
+func stopExpectedCard(j Job, platform string, capacity float64) float64 {
+	if platform == "xpu" {
+		floor := max(j.Spec.Needs.MinDeviceMemoryGB, j.DeviceMemoryFloorGB) / float64(max(1, len(j.AllocatedDevices)))
+		if j.Memory != nil && j.Memory.Card != nil {
+			card := j.Memory.Card
+			floor = max(floor, card.PriorPeakGB)
+			if card.Learned && (card.Evidence.Runs > 0 || card.Evidence.Level == "raised") {
+				floor = max(floor, card.TypicalGB)
+			}
+		}
+		// A cold admission charge is not an expected device footprint.
+		if floor <= minimumHostMemoryGB {
+			return 0
+		}
+		return floor
+	}
 	if pooledMemory(&j) {
 		if card := memoryPools(&j).Card; card != nil && card.Learned {
 			return card.ChargeGB
