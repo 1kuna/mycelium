@@ -4,12 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"maps"
 	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -111,7 +113,8 @@ func TestRetiredSelectorsGetTheConvertCommand(t *testing.T) {
 		"kind":    {Name: "k", Project: "consumer", Kind: "sample"},
 		"unknown": {Name: "u", Project: "consumer", Extension: "missing@1"},
 		"flat":    {Name: "f", Project: "consumer", Extension: "flat@1"},
-		"check":   {Name: "c", Project: "consumer", Extension: "flat@1", ExtensionCheck: map[string]any{"work": "kind:sample"}},
+		"check":   {Name: "c", Project: "consumer", Extension: "flat@1", ExtensionCheck: &retiredCheck{Work: "kind:sample"}},
+		"program": {Name: "p", Project: "consumer", Program: &retiredProgram{Type: "python", File: "main.py"}},
 	} {
 		_, err := q.Submit(s)
 		var h *HTTPError
@@ -316,7 +319,9 @@ func variantWorker(id string, upgraded bool) Machine {
 // that a previous-release worker cannot run is released without spending an
 // infrastructure retry, never replayed to it, and waits for an upgraded worker.
 func TestOldWorkerOfferReleasesWithoutRetryCharge(t *testing.T) {
-	for _, path := range []string{"replay", "refusal"} {
+	// Previous-release CPU workers report devices: [] and take the device
+	// check-in branch; GPU-less fixtures without devices take the other one.
+	for _, path := range []string{"replay", "inventory replay", "held report", "launch", "refusal"} {
 		t.Run(path, func(t *testing.T) {
 			q, _ := fixture(t)
 			legacyRegistration(t, q, "render", "2", cpuVariant(t, q))
@@ -337,15 +342,38 @@ func TestOldWorkerOfferReleasesWithoutRetryCharge(t *testing.T) {
 			}); err != nil {
 				t.Fatal(err)
 			}
-			if path == "replay" {
-				reply := machineCheck(t, q, old)
+			if path != "replay" {
+				old.Devices = []MachineDevice{}
+			}
+			stopped := func(reply Reply) {
+				t.Helper()
 				for _, a := range reply.Attempts {
 					if a.ID == id && (a.Job != nil || !a.Stop) {
-						t.Fatalf("translated offer replayed to a previous-release worker: %+v", a)
+						t.Fatalf("translated offer handed to a previous-release worker: %+v", a)
 					}
 				}
+				if q.s.Jobs[id].State != "stopping" {
+					t.Fatalf("unstarted attempt kept on a previous-release worker: %s", q.s.Jobs[id].State)
+				}
+			}
+			switch path {
+			case "replay", "inventory replay":
+				stopped(machineCheck(t, q, old))
 				finishInterrupted(t, q, offered)
-			} else {
+			case "held report":
+				reply, err := q.Checkin(Checkin{Machine: old, AttemptProtocol: keyedAttemptProtocol, Attempts: []AttemptReport{{Execution: Execution{ID: id, Attempt: offered.Attempt}, Session: offered.Session}}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				stopped(reply)
+				finishInterrupted(t, q, offered)
+			case "launch":
+				if err := q.AuthorizeLaunch(HostLaunch{Machine: old.ID, Session: old.Session, Kind: "batch", Key: id, Attempt: fmt.Sprint(offered.Attempt)}); err == nil {
+					t.Fatal("previous-release worker passed the launch gate for a translated job")
+				}
+				stopped(Reply{})
+				finishInterrupted(t, q, offered)
+			default:
 				r := result(offered, false)
 				r.Interrupted, r.ExtensionUnavailable = true, true
 				if err := q.Complete(r); err != nil {
@@ -366,6 +394,27 @@ func TestOldWorkerOfferReleasesWithoutRetryCharge(t *testing.T) {
 	}
 }
 
+// A previous-release worker that already started its attempt keeps it.
+func TestOldWorkerStartedAttemptStays(t *testing.T) {
+	q, _ := fixture(t)
+	legacyRegistration(t, q, "render", "2", cpuVariant(t, q))
+	id := submit(t, q, Spec{Name: "page", Project: "consumer", Class: "production", Priority: "production", Extension: "render@2"}).ID
+	upgraded := variantWorker("worker", true)
+	offered := assignedJob(machineCheck(t, q, upgraded))
+	if offered == nil || offered.ID != id {
+		t.Fatal("no offer")
+	}
+	old := variantWorker("worker", false)
+	old.Session, old.Devices = upgraded.Session, []MachineDevice{}
+	reply, err := q.Checkin(Checkin{Machine: old, AttemptProtocol: keyedAttemptProtocol, Attempts: []AttemptReport{{Execution: Execution{ID: id, Attempt: offered.Attempt}, Session: offered.Session, Started: true}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(reply.Attempts) != 1 || reply.Attempts[0].Stop || q.s.Jobs[id].State != "running" {
+		t.Fatalf("started attempt lost its worker: %+v %s", reply.Attempts, q.s.Jobs[id].State)
+	}
+}
+
 // Review round 1, finding 2: an identical keyed submission from a previous
 // release fingerprints to the same bytes, so a lost-ack replay returns the
 // committed job. The hashes were computed by the previous release.
@@ -374,6 +423,9 @@ func TestLegacySubmissionFingerprintIsStable(t *testing.T) {
 	for want, s := range map[string]Spec{
 		"7d378faf79772a0122983c10b9c83df0fb97c589299c13b1672da7c8a9db304b": {Name: "queued", Project: "review", Priority: "production", Extension: "review-render@1", SubmissionKey: "queued", Workload: &Workload{InputShape: "page", Units: 1}},
 		"5864b4c2ca398b383cd737688c1bf5e35089f7edcf0d0b52e1c9e98514911f09": {Name: "piece", Project: "consumer", Class: "production", Extension: "render@2", ExtensionDigest: "abc", Args: []string{"--x"}, Inputs: map[string]string{"a": "b"}, Files: FileManifest{"in": {SHA256: "aa", SizeBytes: 1}}, StartBy: &d, FanOut: &FanOut{Pieces: []FanOutPiece{{Key: "k", Args: []string{"1"}}}, MaxConcurrency: 2}},
+		// Round 2: retired selectors keep their previous shapes and order.
+		"c64b66835babeaf51e06fb8e5af2372994df385bb9003d4ea0d76c24bbaa5c77": {Name: "old-program", Project: "review", Priority: "experiment", Files: FileManifest{"main.py": {SHA256: "aa", SizeBytes: 1}}, SubmissionKey: "old-program", Program: &retiredProgram{Type: "python", File: "main.py", Args: []string{"hello"}}},
+		"68de8c969943127fb5f0f86ff2c8dc62ed9fd66f1e1843c96cb381b1ee921031": {Name: "old-check", Project: "review", Priority: "experiment", SubmissionKey: "old-check", Extension: "review-render@1", ExtensionDigest: "abc", AllowedMachines: []string{"m1"}, ExtensionCheck: &retiredCheck{Work: "extension:review-render", Directory: "/fixture", Timeout: "5s", Reserve: &ReservationOptions{ID: "r", Selector: "s", Owner: "o", Reason: "x", MaxLifetime: "1h"}}},
 	} {
 		if got, err := submissionFingerprint(s); err != nil || got != want {
 			t.Errorf("fingerprint changed for %s: %s (%v)", s.Name, got, err)
@@ -391,19 +443,24 @@ func TestLegacySubmissionFingerprintIsStable(t *testing.T) {
 
 // Review round 1, finding 4: a translated registration's setup that the
 // previous release already completed on this machine does not run again.
+// Round 2: that receipt counts only while the cache it filled survives; after
+// the disk sweep frees the cache, setup runs again and refills it.
 func TestPreviousSetupReceiptSkipsSetup(t *testing.T) {
 	setWorkerSession(t)
-	source, cache, environments := t.TempDir(), t.TempDir(), t.TempDir()
-	w := Worker{Machine: Machine{GPU: "cpu", ExtensionFingerprint: "fixture", CapabilityProfile: &CapabilityProfile{OS: runtime.GOOS, Arch: runtime.GOARCH}}, environmentCache: &EnvironmentCache{Root: environments}}
+	root, source, environments := t.TempDir(), t.TempDir(), t.TempDir()
+	w := Worker{Machine: Machine{GPU: "cpu", ExtensionFingerprint: "fixture", CapabilityProfile: &CapabilityProfile{OS: runtime.GOOS, Arch: runtime.GOARCH}}, ExtensionRoot: root, environmentCache: &EnvironmentCache{Root: environments}}
 	j := Job{Spec: Spec{Work: "render", Extension: "render@2", VariantDigest: strings.Repeat("d", 64), SourceBundle: &FileRef{SHA256: strings.Repeat("d", 64), SizeBytes: 1},
-		Variants: []Variant{{Target: localTarget("cpu"), Execution: ExecutionSpec{Main: ExecutionMember{Command: []string{"true"}}}, Setup: []string{"sh", "-c", `echo run >> "$1"`, "setup", "{cache}/runs"}}}}}
+		Variants: []Variant{{Target: localTarget("cpu"), Execution: ExecutionSpec{Main: ExecutionMember{Command: []string{"true"}}}, Setup: []string{"sh", "-c", `echo run >> "$1"; echo ready > "$2"`, "setup", "{cache}/runs", "{cache}/required"}}}}}
 	key := legacySetupKey(j.Spec, &w.Machine)
-	if err := os.MkdirAll(filepath.Join(environments, key), 0700); err != nil {
-		t.Fatal(err)
-	}
+	cache := variantCache(root, j.Spec, "cpu")
 	ready, _ := json.Marshal(EnvironmentReport{Key: key, State: "ready"})
-	if err := os.WriteFile(filepath.Join(environments, key, "ready.json"), ready, 0600); err != nil {
-		t.Fatal(err)
+	for file, content := range map[string][]byte{filepath.Join(environments, key, "ready.json"): ready, filepath.Join(cache, "required"): []byte("ready\n")} {
+		if err := os.MkdirAll(filepath.Dir(file), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(file, content, 0600); err != nil {
+			t.Fatal(err)
+		}
 	}
 	env := map[string]string{"MYCE_SOURCE_DIR": source, "MYCE_CACHE_DIR": cache}
 	if err := w.runVariantSetup(context.Background(), &j, env); err != nil {
@@ -411,5 +468,23 @@ func TestPreviousSetupReceiptSkipsSetup(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(cache, "runs")); !os.IsNotExist(err) {
 		t.Fatal("completed setup ran again after upgrade", err)
+	}
+	candidates, err := variantCacheCandidates(root)(t.Context())
+	if err != nil || len(candidates.entries) != 1 {
+		t.Fatal("expected one sweepable cache", len(candidates.entries), err)
+	}
+	if evicted, err := candidates.entries[0].evict(context.Background(), diskCacheEviction(0)); !evicted || err != nil {
+		t.Fatal("sweep", evicted, err)
+	}
+	release, err := lockVariantCache(cache, syscall.LOCK_SH) // the next launch recreates it
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	if err := w.runVariantSetup(context.Background(), &j, env); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(cache, "required")); err != nil {
+		t.Fatal("setup skipped after its cache was evicted", err)
 	}
 }

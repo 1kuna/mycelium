@@ -30,6 +30,19 @@ func variantsSupported(j *Job, m *Machine) bool {
 	return !j.Spec.hasVariants() || m != nil && contains(m.Capabilities, entryVariantsCapability)
 }
 
+// releaseOldWorkerAttempt releases an unstarted variant attempt held by a
+// previous-release worker without a retry charge, so the job waits for an
+// upgraded worker. Every path that hands an attempt to a worker (assignment
+// replay, attempt reports, launch) calls it; started attempts stay put.
+// Delete with extension_legacy.go.
+func (q *Queue) releaseOldWorkerAttempt(j *Job, m *Machine) bool {
+	if j.StartedAt != nil || j.State != "running" || j.ReleaseConfirmed || variantsSupported(j, m) {
+		return false
+	}
+	q.moveAttempt(j, moveOrder{cause: causeOldWorker, why: variantWorkerPending})
+	return true
+}
+
 // ExecutionTarget is an exact variant target, or a job target that may omit
 // arch/platform to declare portable requirements. Platform is the accelerator
 // backend (or cpu), not an OS package set.

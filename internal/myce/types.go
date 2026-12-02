@@ -183,7 +183,7 @@ type Spec struct {
 	// selectors where the previous release declared them (extension_legacy.go).
 	Files   FileManifest    `json:"files,omitempty" yaml:"files,omitempty"`
 	Kind    string          `json:"kind,omitempty" yaml:"kind,omitempty"`
-	Program retiredSelector `json:"program,omitempty" yaml:"program,omitempty"`
+	Program *retiredProgram `json:"program,omitempty" yaml:"program,omitempty"`
 
 	Args          []string          `json:"args,omitempty" yaml:"args,omitempty"`
 	SizeHint      SizeHint          `json:"size_hint,omitempty" yaml:"size_hint,omitempty"`
@@ -201,9 +201,9 @@ type Spec struct {
 	Execution     *ExecutionSpec    `json:"execution,omitempty" yaml:"execution,omitempty"`
 	// Retired extension selectors, accepted on the wire for one release so old
 	// callers are translated or get the convert command.
-	Extension       string          `json:"extension,omitempty" yaml:"extension,omitempty"`
-	ExtensionDigest string          `json:"extension_digest,omitempty" yaml:"extension_digest,omitempty"`
-	ExtensionCheck  retiredSelector `json:"extension_check,omitempty" yaml:"extension_check,omitempty"`
+	Extension       string        `json:"extension,omitempty" yaml:"extension,omitempty"`
+	ExtensionDigest string        `json:"extension_digest,omitempty" yaml:"extension_digest,omitempty"`
+	ExtensionCheck  *retiredCheck `json:"extension_check,omitempty" yaml:"extension_check,omitempty"`
 	// Variants are an adapter entry's per-backend recipes (MY-22); Work names
 	// the entry's work for parity approvals and learned needs.
 	Variants []Variant `json:"variants,omitempty" yaml:"-"`

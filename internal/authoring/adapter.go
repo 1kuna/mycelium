@@ -163,7 +163,7 @@ func ValidateEntry(e Entry) error {
 	if len(e.Assets) > 0 {
 		return errors.New("assets are retired with extensions; declare large files as inputs (docs/adapter.md#move-extensions-to-entries)")
 	}
-	if s.Project != "" || s.SubmissionKey != "" || s.Extension != "" || s.ExtensionDigest != "" || len(s.ExtensionCheck) > 0 || s.RequireTarget || len(s.Files) > 0 || len(s.Variants) > 0 || s.Work != "" {
+	if s.Project != "" || s.SubmissionKey != "" || s.Extension != "" || s.ExtensionDigest != "" || s.ExtensionCheck != nil || s.RequireTarget || len(s.Files) > 0 || len(s.Variants) > 0 || s.Work != "" {
 		return errors.New("project belongs to the header; persisted selectors/files/keys are not author fields")
 	}
 	if e.MemoryClass != "" && e.MemoryClass != "per_item" {
@@ -213,7 +213,7 @@ func ValidateEntry(e Entry) error {
 			}
 		}
 	}
-	if s.Kind != "" || len(s.Program) > 0 {
+	if s.Kind != "" || s.Program != nil {
 		return errors.New("kind/program selectors are retired with extensions; name the entry instead")
 	}
 	for dest, local := range s.Inputs {

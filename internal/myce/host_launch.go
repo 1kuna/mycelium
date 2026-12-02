@@ -233,6 +233,8 @@ func (q *Queue) authorizeLaunchWithCustody(ctx context.Context, request workerLa
 				reject("job_state")
 			case j.ReleaseConfirmed:
 				reject("execution_released")
+			case q.releaseOldWorkerAttempt(j, m):
+				reject("variant_worker_pending")
 			default:
 				predicate := q.startPlacementRejection(j)
 				if predicate == startStorageProbePending {

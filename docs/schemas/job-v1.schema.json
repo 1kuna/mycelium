@@ -5634,6 +5634,33 @@
       ],
       "type": "object"
     },
+    "ReservationOptions": {
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "max_lifetime": {
+          "type": "string"
+        },
+        "owner": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        },
+        "selector": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "selector",
+        "owner",
+        "reason",
+        "max_lifetime"
+      ],
+      "type": "object"
+    },
     "ResourceBasis": {
       "properties": {
         "basis": {
@@ -6206,7 +6233,7 @@
           "x-contract": "diagnostic"
         },
         "extension_check": {
-          "$ref": "#/$defs/retiredSelector",
+          "$ref": "#/$defs/retiredCheck",
           "x-contract": "diagnostic"
         },
         "extension_digest": {
@@ -6323,7 +6350,7 @@
           "x-contract": "diagnostic"
         },
         "program": {
-          "$ref": "#/$defs/retiredSelector",
+          "$ref": "#/$defs/retiredProgram",
           "x-contract": "diagnostic"
         },
         "project": {
@@ -7229,7 +7256,50 @@
       ],
       "type": "object"
     },
-    "retiredSelector": {
+    "retiredCheck": {
+      "properties": {
+        "automatic": true,
+        "directory": {
+          "type": "string"
+        },
+        "reserve": {
+          "$ref": "#/$defs/ReservationOptions"
+        },
+        "timeout": {
+          "type": "string"
+        },
+        "work": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "work",
+        "directory"
+      ],
+      "type": "object"
+    },
+    "retiredProgram": {
+      "properties": {
+        "args": {
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "file": {
+          "type": "string"
+        },
+        "type": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "file"
+      ],
       "type": "object"
     },
     "workerPublicationTimings": {

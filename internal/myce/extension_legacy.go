@@ -76,12 +76,26 @@ type legacyVariant struct {
 // legacySelector reports a job that still names a registration. A translated
 // job keeps Extension (name@version) only to find its previous cache.
 func legacySelector(s Spec) bool {
-	return (s.Extension != "" || s.ExtensionDigest != "") && len(s.Variants) == 0 || s.Kind != "" || len(s.Program) > 0 || len(s.ExtensionCheck) > 0
+	return (s.Extension != "" || s.ExtensionDigest != "") && len(s.Variants) == 0 || s.Kind != "" || s.Program != nil || s.ExtensionCheck != nil
 }
 
-// retiredSelector holds a retired program or extension_check object only so
-// the submission can be refused with the convert command.
-type retiredSelector map[string]any
+// retiredProgram and retiredCheck hold a retired program or extension_check
+// object only so the submission can be refused with the convert command. They
+// keep the previous release's fields and order, which are part of a keyed
+// submission's fingerprint.
+type retiredProgram struct {
+	Type string   `json:"type" yaml:"type"`
+	File string   `json:"file" yaml:"file"`
+	Args []string `json:"args,omitempty" yaml:"args,omitempty"`
+}
+
+type retiredCheck struct {
+	Reserve   *ReservationOptions `json:"reserve,omitempty" yaml:"reserve,omitempty"`
+	Work      string              `json:"work" yaml:"work"`
+	Directory string              `json:"directory" yaml:"directory"`
+	Timeout   string              `json:"timeout,omitempty" yaml:"timeout,omitempty"`
+	Automatic json.RawMessage     `json:"automatic,omitempty" yaml:"-"`
+}
 
 type legacySelection struct {
 	Name    string `json:"name"`
@@ -125,9 +139,9 @@ func (q *Queue) translateLegacyExtension(s *Spec) (*Extension, error) {
 	}
 	name, _, _ := strings.Cut(s.Extension, "@")
 	switch {
-	case s.Kind != "" || len(s.Program) > 0:
+	case s.Kind != "" || s.Program != nil:
 		return nil, extensionRetired(s.Project, name, "kind and program selectors no longer pick an implementation")
-	case len(s.ExtensionCheck) > 0:
+	case s.ExtensionCheck != nil:
 		return nil, extensionRetired(s.Project, name, "per-host qualification checks are replaced by production parity (myce parity add)")
 	case s.Variants != nil || s.Work != "":
 		return nil, extensionRetired(s.Project, name, "a job names an extension or carries variants, not both")
@@ -257,7 +271,7 @@ func (q *Queue) translateStoredJobs() {
 		spec := j.Spec
 		var err error
 		switch {
-		case source != nil && spec.Kind == "" && len(spec.Program) == 0 && len(spec.ExtensionCheck) == 0:
+		case source != nil && spec.Kind == "" && spec.Program == nil && spec.ExtensionCheck == nil:
 			err = translateFromRegistration(&spec, *source)
 		default:
 			_, err = q.translateLegacyExtension(&spec)

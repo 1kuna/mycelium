@@ -2929,6 +2929,9 @@ func (q *Queue) reconcileAttemptReport(m *Machine, report *AttemptReport, progre
 		reply.Kill = true
 		return reply
 	}
+	if !report.Started && q.releaseOldWorkerAttempt(j, m) {
+		return q.stoppingAttemptDirective(j)
+	}
 	if !j.FileTransport && j.Spec.ResumeCompatibility != nil && report.Progress > 0 {
 		// Worker-local publication evidence; final yield still verifies the
 		// durable save at the stop/finalization event, never on status.

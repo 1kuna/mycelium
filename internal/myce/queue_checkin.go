@@ -561,11 +561,7 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 				if jobPaused(j) || c.Recovering || q.maintenanceBlocked(hostID(&m)) || !workerDataFits(j.Spec, &m) || !sharedInputsFit(j.Spec, &m) || !q.checkpointReady(j, &m) {
 					return nil
 				}
-				if j.StartedAt == nil && !variantsSupported(j, &m) {
-					// A previous-release worker cannot run a translated job: release
-					// the unstarted offer without a retry charge and wait for an
-					// upgraded worker, instead of replaying it.
-					q.moveAttempt(j, moveOrder{cause: causeOldWorker, why: variantWorkerPending})
+				if q.releaseOldWorkerAttempt(j, &m) {
 					reply.Attempts = append(reply.Attempts, q.stoppingAttemptDirective(j))
 					return nil
 				}
