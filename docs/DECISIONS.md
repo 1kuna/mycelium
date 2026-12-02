@@ -80,7 +80,7 @@ The [approved design](design-proposal.md) is the product spec. This file holds o
 </details>
 
 ### 4. Automatic and smart, with no arbitrary limits
-<a id="my-34"></a><a id="my-44"></a><a id="my-58"></a><a id="my-59"></a><a id="my-60"></a><a id="my-61"></a><a id="my-62"></a><a id="my-63"></a><a id="my-65"></a>
+<a id="my-34"></a><a id="my-44"></a><a id="my-58"></a><a id="my-59"></a><a id="my-60"></a><a id="my-61"></a><a id="my-62"></a><a id="my-63"></a><a id="my-65"></a><a id="my-69"></a>
 
 - Mycelium is fully unmanaged, automatic and smart. Bugs are fixed as they come. (MY-30)
 - No arbitrary fixed limits. Limits are smart and dynamic, derived from the running system, because Mycelium must work for any system and workload. (MY-34)
@@ -92,6 +92,7 @@ The [approved design](design-proposal.md) is the product spec. This file holds o
 - The agents' workstation accepts test jobs within a small allowance. (MY-62)
 - Mycelium uses the memory a machine actually has free, as any app would, with no fixed per-machine ceiling. The agents' workstation slice (MY-45, MY-62) and the CUDA node's 4 GB reserve (MY-48) stay. (MY-63)
 - Machines join and leave seamlessly per the [seamless-membership design](design-seamless-membership.md). When the owner returns, a lent machine's jobs freeze; those that can save move and continue elsewhere, the rest stay frozen. A plugged-in lending machine stays awake. Mycelium gets a menu-bar icon. (MY-65)
+- Collapse duplicate paths to the one docs/single-path.md names: one status reason and renderer; the measured-memory rule only (declared sizes and `job resize` go); remove production leases, the `/v1` model endpoint and catalog, NAS output delivery and scoped credentials; one `inputs` map (shared inputs and model snapshots fold in); adapter entries with variants for extensions; accepted backends plus one reasoned pin; `leave` plus one off-limits switch; `local_files` checkpoints; `myce result` with 3-day retention; reservations as a job asking for its machine alone; one pause/resume. (MY-69)
 
 <details><summary>Sources</summary>
 
@@ -105,6 +106,7 @@ The [approved design](design-proposal.md) is the product spec. This file holds o
 - MY-62, 2026-11-28: “uhh if we can allocate some small amount of space i guess the agents mac can accept test jobs”.
 - MY-63, 2026-11-29: “i dont like this fixed ceiling that we keep assigning to machines icl. like why cant mycelium use what the machine supports just as any app would be able to?”
 - MY-65, 2026-11-29: “yes for all but 4. i think menu bar icon should be something we add for mycelium definitely.”
+- MY-69, 2026-12-01, on the docs/single-path.md list (items 1, 2, 5, 6, 7, 9–13, 16): “i think i approve them all”.
 
 </details>
 
