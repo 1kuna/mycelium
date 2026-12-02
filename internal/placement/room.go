@@ -21,7 +21,7 @@ type room struct {
 	hasDisk   bool
 	cards     []*cardRoom
 	holders   []*holder
-	preparing map[string]bool
+	preparing map[string]bool // The worker's one build turn, by environment.
 	fences    []fence
 }
 
@@ -37,14 +37,19 @@ type holder struct {
 	job       *Job
 	tier      int
 	attempt   int
+	session   string
 	cores     int
 	ram       float64 // Commitment: the larger of its expected size and high-water (R1).
 	footprint float64
 	expected  float64
-	cards     map[string]float64
-	end       time.Time // Expected end; zero when unknown or already overrun.
+	cards     map[string]float64 // Commitment per card.
+	cardUse   map[string]float64 // Footprint per card.
+	start     time.Time          // When it was offered.
+	end       time.Time          // Expected end; zero when unknown or already overrun.
 	whole     bool
+	alone     bool // Cold on unified memory: it holds the machine alone.
 	stopping  bool
+	stopCause string
 	stopFor   string
 	pass      bool
 }
@@ -59,19 +64,32 @@ func newRoom(m *Machine) *room {
 		r.disk, r.hasDisk = m.Disks[0].Free-m.Disks[0].Floor, true
 	}
 	for _, p := range m.Preparing {
-		r.cores -= p.Cores
-		r.slots--
+		r.cores -= max(1, p.Cores)
 		r.preparing[p.Environment] = true
 	}
 	return r
+}
+
+// cold reports work with no measured size on this platform: no clean run and
+// no earlier attempt's peak.
+func cold(j *Job, platform string) bool {
+	s := expectedSize(j, platform)
+	return !s.ramKnown && s.prior == 0
 }
 
 // hold debits one live attempt from the room.
 func (r *room) hold(j *Job, a *Attempt, tier int, now time.Time) {
 	key := AttemptKey{j.ID, a.Number}
 	use := r.m.RAM.Usage[key]
-	h := &holder{job: j, tier: tier, attempt: a.Number, cores: a.Cores, expected: a.RAM, whole: j.Needs.Exclusive == "host",
-		stopping: a.Stopping, stopFor: a.StopFor, cards: make(map[string]float64)}
+	h := &holder{job: j, tier: tier, attempt: a.Number, session: a.Session, cores: a.Cores, expected: a.RAM, whole: j.Needs.Exclusive == "host",
+		stopping: a.Stopping, stopCause: a.StopCause, stopFor: a.StopFor, start: a.Offered,
+		cards: make(map[string]float64), cardUse: make(map[string]float64)}
+	if h.start.IsZero() {
+		h.start = a.Started
+	}
+	// Solitary custody: a first accelerator run on unified memory can't be
+	// sized beside anything, so nothing joins it until it is measured.
+	h.alone = strings.HasSuffix(a.Platform, "/unified") && cold(j, a.Platform)
 	h.footprint = use.Footprint
 	h.ram = max(a.RAM, a.HighWaterRAM, use.HighWater, use.Footprint)
 	r.ram -= h.ram - h.footprint
@@ -84,7 +102,7 @@ func (r *room) hold(j *Job, a *Attempt, tier int, now time.Time) {
 		c.slack -= commit - u.Footprint
 		c.holders++
 		c.exclusive = c.exclusive || j.Needs.Exclusive == "device"
-		h.cards[c.ID] = commit
+		h.cards[c.ID], h.cardUse[c.ID] = commit, u.Footprint
 	}
 	if took, ok := expectedDuration(j, a.Platform); ok && a.Started.Add(took).After(now) {
 		h.end = a.Started.Add(took)
@@ -117,11 +135,23 @@ func (r *room) reach() float64 {
 
 func (r *room) whole() *holder {
 	for _, h := range r.holders {
-		if h.whole {
+		if h.whole || h.alone {
 			return h
 		}
 	}
 	return nil
+}
+
+// devices reports whether any holder uses a card other than keep.
+func (r *room) devices(keep string) bool {
+	return slices.ContainsFunc(r.holders, func(h *holder) bool {
+		for id := range h.cards {
+			if id != keep {
+				return true
+			}
+		}
+		return false
+	})
 }
 
 func (r *room) value() float64 {
@@ -130,6 +160,27 @@ func (r *room) value() float64 {
 		v += 1000 + c.Capacity
 	}
 	return v + r.m.RAM.Capacity
+}
+
+// save snapshots the room's counters; the returned function restores them.
+// Tentative reservations (a move's destination) use it to roll back.
+func (r *room) save() func() {
+	ram, cores, slots, disk, n := r.ram, r.cores, r.slots, r.disk, len(r.holders)
+	type card struct {
+		slack     float64
+		holders   int
+		exclusive bool
+	}
+	cards := make([]card, len(r.cards))
+	for i, c := range r.cards {
+		cards[i] = card{c.slack, c.holders, c.exclusive}
+	}
+	return func() {
+		r.ram, r.cores, r.slots, r.disk, r.holders = ram, cores, slots, disk, r.holders[:n]
+		for i, c := range r.cards {
+			c.slack, c.holders, c.exclusive = cards[i].slack, cards[i].holders, cards[i].exclusive
+		}
+	}
 }
 
 func (m *Machine) platform(backend string, unified bool) string {
@@ -171,19 +222,30 @@ func expectedSize(j *Job, platform string) size {
 		}
 		s.durationKnow = true
 	}
+	// A stop over the expected size raises the next one (R5); a stop within
+	// it measured the owners, not the job. A later clean run of this job
+	// replaces the raise with what it measured.
+	var raise, raiseCard float64
 	for _, a := range j.Attempts {
 		if a.Live || a.Platform != platform {
 			continue
 		}
 		s.prior = max(s.prior, a.HighWaterRAM)
-		// A stop over the expected size raises the next one (R5); a stop
-		// within it measured the owners, not the job.
-		if a.Ended == "memory" && a.HighWaterRAM > a.RAM {
-			s.ram, s.ramKnown = max(s.ram, 2*max(a.HighWaterRAM, a.RAM)), true
+		switch {
+		case a.Ended == "succeeded":
+			raise, raiseCard = 0, 0
+		case a.Ended == "memory" && a.HighWaterRAM > a.RAM:
+			raise = max(raise, 2*max(a.HighWaterRAM, a.RAM))
 		}
 		if a.Ended == "memory" && a.HighWaterCard > a.Card && a.Card > 0 {
-			s.card, s.cardKnown = max(s.card, 2*max(a.HighWaterCard, a.Card)), true
+			raiseCard = max(raiseCard, 2*max(a.HighWaterCard, a.Card))
 		}
+	}
+	if raise > 0 {
+		s.ram, s.ramKnown = max(s.ram, raise), true
+	}
+	if raiseCard > 0 {
+		s.card, s.cardKnown = max(s.card, raiseCard), true
 	}
 	if s.ramKnown {
 		s.ram = max(s.ram, s.prior)

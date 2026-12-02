@@ -8,10 +8,36 @@ import (
 // Plan is what the queue applies: starts, preparations and stops, and one
 // reason for every waiting job without a start.
 type Plan struct {
+	Revision uint64 // The snapshot's queue revision.
 	Starts   []Start
 	Prepares []Prepare
 	Stops    []Stop
 	Waiting  map[string]Reason
+}
+
+// Fence is what applying one action must still find true. The adapter
+// rechecks it under the queue lock and drops the action when it fails, then
+// plans again rather than repairing the action:
+//   - the queue revision is the one the plan was made at, so no fact the
+//     plan read has changed;
+//   - the worker session still holds the machine, so a restarted worker
+//     never receives an offer made to its previous process;
+//   - for a stop, the job's live attempt is still Attempt, so a stale stop
+//     never reaches the retry;
+//   - a start or preparation that waits on a release starts only once the
+//     release is confirmed (the plan never offers one before it).
+type Fence struct {
+	Revision         uint64
+	Machine, Session string
+	Job              string
+	Attempt          int // The attempt a stop ends; zero for a start or preparation.
+}
+
+// Holds reports whether the fence still matches the queue's current
+// revision, the machine's current session, and the job's live attempt
+// (zero when none).
+func (f Fence) Holds(revision uint64, session string, attempt int) bool {
+	return f.Revision == revision && f.Session == session && f.Attempt == attempt
 }
 
 // Start assigns a job to a machine. RAM and Card are its expected sizes
@@ -23,12 +49,14 @@ type Start struct {
 	Cores                  int
 	RAM, Card, PriorPeak   float64
 	Measured               bool // RAM is a measurement, not a first-run estimate.
+	Fence                  Fence
 }
 
 // Prepare builds a job's environment on the machine it will run on.
 type Prepare struct {
 	Job, Machine, Environment string
 	Cores                     int
+	Fence                     Fence
 }
 
 // Stop ends a running attempt. Save asks resumable work to save first.
@@ -36,14 +64,26 @@ type Stop struct {
 	Job          string
 	Attempt      int
 	Machine      string
-	Cause        string // "memory" or "priority"
-	Pool, For    string // The short pool, or the demand a release serves.
+	// Cause is "memory", "priority" (a higher tier's release), "rank" (rank
+	// reclaim, #2660) or "move" (MY-26). Only "priority" counts toward
+	// production's repeated-stop protection.
+	Cause     string
+	Pool, For string // The short pool, or the demand a release serves.
+	// Trigger is what made the pool short: "host_pressure", "below_reserve"
+	// or "attempt_forecast".
+	Trigger      string
 	Save         bool
 	Grace        time.Duration
 	Need, Free   float64
 	Overshoot    float64
 	Forecast     float64
 	ForecastUsed bool
+	// Destination is where a moved job resumes, chosen jointly with the
+	// plan's other moves (MY-26).
+	Destination string
+	// Guard is the rank-reclaim protection the moved job earns (#2660).
+	Guard time.Duration
+	Fence Fence
 }
 
 // Wait is the kind of a reason, the one line status shows.

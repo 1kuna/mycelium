@@ -122,7 +122,7 @@ func TestYieldMovesPortableWorkOffTheOnlyMachine(t *testing.T) {
 		Cards: []Card{{ID: "0", Backend: "cuda", Pool: Pool{Free: 8, Capacity: 8, Usage: map[AttemptKey]Usage{}}}}}
 	peer := Machine{ID: "peer", OS: "linux", Arch: "amd64", Cores: 8, RAM: Pool{Free: 64, Capacity: 64, Usage: map[AttemptKey]Usage{}}}
 	h := []Run{{Platform: cpu, RAM: 1, Took: time.Hour}}
-	saver := Job{ID: "saver", Project: "p", Resumable: true, Needs: Needs{Cores: 8}, History: h,
+	saver := Job{ID: "saver", Project: "p", Resumable: true, Saved: true, Resume: []string{"linux/amd64/cpu"}, Needs: Needs{Cores: 8}, History: h,
 		Attempts: []Attempt{{Number: 1, Machine: "gpu", Platform: cpu, Cores: 8, RAM: 1, Started: t0, Live: true}}}
 	demand := Job{ID: "demand", Project: "p", QueuedAt: t0.Add(time.Second), Needs: Needs{Backends: []string{"cuda"}},
 		History: []Run{{Platform: "linux/amd64/cuda/discrete", RAM: 1, Card: 1, Took: time.Minute}}}

@@ -8,7 +8,10 @@
 // Quantities are GiB.
 package placement
 
-import "time"
+import (
+	"path"
+	"time"
+)
 
 // Clock is the queue's injected clock. Place reads it once.
 type Clock interface{ Now() time.Time }
@@ -16,7 +19,21 @@ type Clock interface{ Now() time.Time }
 type Snapshot struct {
 	Machines []Machine
 	Jobs     []Job // Live jobs: queued, paused, waiting upstream, running and stopping.
+	Service  []Service
 	Policy   Policy
+	// Revision is the queue revision the facts were read at. Every action in
+	// the plan carries it (see Fence).
+	Revision uint64
+}
+
+// Service is one project's recent service in one tier and resource family,
+// as stored: Seconds at At, halving every HalfLife. Zero HalfLife has not
+// learned its horizon yet and does not decay.
+type Service struct {
+	Tier, Family, Project string
+	Seconds               float64
+	At                    time.Time
+	HalfLife              time.Duration
 }
 
 type Policy struct {
@@ -38,9 +55,11 @@ type Project struct {
 // Machine is one worker's latest report plus the queue's facts about it.
 type Machine struct {
 	ID, OS, Arch string
+	Session      string // The worker session that reported; starts and stops are fenced by it.
 	Cores        int
 	Slots        int  // Concurrent attempts the worker accepts; zero means no limit.
 	Gone         bool // Departed, leaving or taken off-limits: no new work.
+	Dedicated    bool // No local user: a node that only runs Mycelium.
 	Builder      bool // Prepares environments for work that runs here.
 	Environments []string
 	Preparing    []Preparation // Issued preparations not yet reported prepared.
@@ -50,18 +69,26 @@ type Machine struct {
 	Disks        []Disk // The first volume guards admission.
 }
 
-// Pool is one memory pool's latest sample. Free is above keep: negative means
+// Pool is one memory pool's latest sample. Free is above Keep: negative means
 // the pool is inside its keep.
 type Pool struct {
 	Free     float64
+	Keep     float64  // The reserve Free is measured above.
 	Capacity float64  // The allowance: the most this pool holds for jobs.
 	Forecast *float64 // Free one reaction time ahead, when the worker forecasts.
+	// OwnersGrowth is how much the forecast expects memory nobody assigned
+	// (the machine's own users and the OS) to grow in that time.
+	OwnersGrowth float64
+	Pressure     bool // The OS reports memory pressure.
 	// Stale is a sample older than one check-in. The caller fills Free from
 	// the host's fresh reading; a stale sample stops nothing.
 	Stale bool
 	// Unknown is a pool with no reading at all; it admits nothing.
 	Unknown bool
-	Usage   map[AttemptKey]Usage
+	// Declared is a worker that does not sample attempts: each job is
+	// charged its declared size (or its measured one) for its whole run.
+	Declared bool
+	Usage    map[AttemptKey]Usage
 }
 
 // Usage is one attempt's sample in a pool. An attempt absent from the map is
@@ -99,20 +126,43 @@ type Preparation struct {
 type Job struct {
 	ID, Project, Class string
 	QueuedAt           time.Time
-	Paused             bool
-	NeedsYou           string // A problem only the submitter can fix.
-	Upstream           string // An unfinished prerequisite.
-	Continuation       bool   // Its earlier stages are done (stage ordering).
-	Resumable          bool
-	Environment        string // Key of the environment it runs in; empty for none.
-	Needs              Needs
-	History            []Run     // Clean runs of the same work, oldest first.
-	Attempts           []Attempt // This job's attempts, oldest first.
+	// WaitingSince is when it last started waiting; zero means QueuedAt.
+	WaitingSince      time.Time
+	Paused            bool
+	NeedsYou          string // A problem only the submitter can fix.
+	Upstream          string // An unfinished prerequisite.
+	Continuation      bool   // Its earlier stages are done (stage ordering).
+	Released          bool   // Stops made for it have all released: its turn among equal ranks.
+	MaintenanceResume bool   // Mycelium stopped it for its own maintenance.
+	Resumable         bool
+	Environment       string // Key of the environment it runs in; empty for none.
+	// SetupOnDevice is an environment whose preparation runs on the job's
+	// accelerator, not just a core.
+	SetupOnDevice bool
+	Needs         Needs
+	History       []Run     // Clean runs of the same work, oldest first.
+	Attempts      []Attempt // This job's attempts, oldest first.
+	// Guard is the rank-reclaim protection it earned when rank reclaim last
+	// moved it, counted from its current attempt's offer (#2660).
+	Guard time.Duration
+	// MoveCost is its measured save plus cold setup time: what moving it costs.
+	MoveCost time.Duration
+	// Saved is a verified portable checkpoint of the live attempt, and Resume
+	// the platforms ("os/arch/backend") that checkpoint is proven to resume
+	// on (resume_compatibility). A MY-26 move needs both.
+	Saved  bool
+	Resume []string
+	// Yield keeps a moved job off the machine it left while the demand it
+	// moved for still waits (MY-26).
+	Yield *Yield
 }
+
+type Yield struct{ Demand, Machine string }
 
 type Needs struct {
 	Backends   []string // Accepted accelerator backends; "any" accepts every one. Empty is CPU work.
 	Cores      int      // Zero means one.
+	HostRAM    float64  // Declared host memory: the charge on a Declared pool.
 	MinRAM     float64  // Hard floors the submitter declared.
 	MinCard    float64
 	CardHint   float64 // Declared card memory: only a hint for how many cards.
@@ -140,17 +190,20 @@ type Run struct {
 // Attempt facts. RAM and Card are the expected sizes it was started with.
 type Attempt struct {
 	Number                      int
-	Machine, Platform           string
+	Machine, Platform, Session  string
 	Devices                     []string
 	Cores                       int
 	RAM, Card                   float64
 	HighWaterRAM, HighWaterCard float64
+	Offered                     time.Time // When the queue offered it; zero means Started.
 	Started                     time.Time
 	Live                        bool // Running or stopping: it holds its resources until release.
 	Stopping                    bool
-	StopCause                   string // "memory" for a memory stop, "priority" for a release.
+	StopCause                   string // A Stop's Cause.
 	StopFor                     string // The demand a release serves.
-	Ended                       string // "memory" for a memory stop, "lost" for a lost attempt.
+	// Ended is how a finished attempt ended: "memory" for a memory stop,
+	// "lost", "succeeded", or a Stop's Cause.
+	Ended string
 }
 
 func (j *Job) live() *Attempt {
@@ -158,4 +211,52 @@ func (j *Job) live() *Attempt {
 		return &j.Attempts[n-1]
 	}
 	return nil
+}
+
+func (j *Job) waitingSince() time.Time {
+	if j.WaitingSince.IsZero() {
+		return j.QueuedAt
+	}
+	return j.WaitingSince
+}
+
+// Family is the job's fair-share resource family: accelerator time can't be
+// traded for CPU time.
+func (j *Job) Family() string {
+	if len(j.Needs.Backends) > 0 {
+		return "accelerator"
+	}
+	return "cpu"
+}
+
+// Tier names the first policy tier whose selector matches the job.
+func (p Policy) Tier(project, class string) string {
+	return p.tierName(p.tierIndex(project, class))
+}
+
+func (p Policy) tierIndex(project, class string) int {
+	if len(p.Tiers) == 0 {
+		if class == "production" {
+			return 0
+		}
+		return 1
+	}
+	for i, t := range p.Tiers {
+		for _, sel := range t.Selectors {
+			if ok, _ := path.Match(sel, project+"/"+class); ok {
+				return i
+			}
+		}
+	}
+	return len(p.Tiers)
+}
+
+func (p Policy) tierName(i int) string {
+	switch {
+	case i < len(p.Tiers):
+		return p.Tiers[i].Name
+	case len(p.Tiers) == 0 && i == 0:
+		return "production"
+	}
+	return "default"
 }

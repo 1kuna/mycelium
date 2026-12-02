@@ -216,6 +216,9 @@ type MemoryPool struct {
 	SlackGB        *float64        `json:"slack_gb,omitempty"`
 	ForecastFreeGB *float64        `json:"forecast_free_gb,omitempty"`
 	OwnersGB       float64         `json:"owners_gb"`
+	// OwnersForecastGB is what the forecast expects unassigned memory to be.
+	OwnersForecastGB float64 `json:"owners_forecast_gb,omitempty"`
+	PressureWarning  bool    `json:"pressure_warning,omitempty"`
 	Attempts       []MemoryAttempt `json:"attempts,omitempty"`
 }
 

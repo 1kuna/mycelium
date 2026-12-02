@@ -45,6 +45,7 @@ type facts struct {
 	Disabled  map[string]string // host/identity -> reason
 	DeviceRev uint64
 	HostOff   map[string]bool
+	Service   []placement.Service
 }
 
 type job struct {
@@ -52,12 +53,16 @@ type job struct {
 	Spec     scenario.Spec
 	State    string
 	Queued   time.Time
+	Waiting  time.Time // When it last started waiting.
 	Paused   bool
 	PauseRev uint64
 	Rev      uint64
 	Outputs  scenario.FileManifest
 	Attempts []attempt
 	Avoid    map[string][]avoidance
+	Guard    time.Duration    // Rank-reclaim protection, stored when rank reclaim moves it.
+	Yield    *placement.Yield // A MY-26 move keeps it off the machine it left.
+	Resume   bool             // Mycelium stopped it for its own maintenance.
 }
 
 type avoidance struct {
@@ -192,7 +197,7 @@ func (h *harness) submit(r *http.Request) (any, error) {
 		}
 	}
 	h.Seq++
-	j := &job{ID: fmt.Sprintf("%032x", h.Seq), Spec: s, State: "queued", Queued: h.clock.Now(), Rev: 1}
+	j := &job{ID: fmt.Sprintf("%032x", h.Seq), Spec: s, State: "queued", Queued: h.clock.Now(), Waiting: h.clock.Now(), Rev: 1}
 	h.Jobs[j.ID] = j
 	h.stops(placement.Place(h.snapshot(), h.clock))
 	return h.view(j), nil
@@ -339,11 +344,31 @@ func (h *harness) maintenance(r *http.Request) (any, error) {
 }
 
 func (h *harness) hostMaintenance(r *http.Request) (any, error) {
-	var in struct{ Action string }
+	var in struct {
+		Action string
+		Stop   bool
+	}
 	if err := decode(r, &in); err != nil {
 		return nil, err
 	}
-	h.HostOff[r.PathValue("host")] = in.Action == "disable"
+	host := r.PathValue("host")
+	h.HostOff[host] = in.Action == "disable"
+	if in.Action == "disable" && in.Stop {
+		// Mycelium's own maintenance stops what runs there; the work resumes
+		// afterwards in its rank's turn.
+		for _, j := range h.Jobs {
+			n := len(j.Attempts)
+			if n == 0 || !j.Attempts[n-1].Live || j.Attempts[n-1].Stopping {
+				continue
+			}
+			if m := h.Machines[j.Attempts[n-1].Machine]; m != nil && m.Report.HostID == host {
+				a := &j.Attempts[n-1]
+				a.Stopping, a.StopCause, a.StopAt, a.Save = true, "maintenance", h.clock.Now().Add(10*time.Second), j.Spec.Advanced != nil && j.Spec.Advanced.Resumable
+				j.State, j.Resume = "stopping", true
+				j.Rev++
+			}
+		}
+	}
 	return nil, nil
 }
 
@@ -446,6 +471,12 @@ func (h *harness) complete(r *http.Request) (any, error) {
 	}
 	now := h.clock.Now()
 	a.Live = false
+	if in.Success || in.ReleaseOnly || a.Stopping {
+		// Recent service by tier and resource family is the fair-share fact.
+		pj := h.job(j)
+		h.Service = append(h.Service, placement.Service{Tier: h.policy().Tier(pj.Project, pj.Class), Family: pj.Family(), Project: pj.Project,
+			Seconds: now.Sub(a.Started).Seconds(), At: now})
+	}
 	switch {
 	case in.ReleaseOnly:
 		a.Released = true
@@ -464,7 +495,7 @@ func (h *harness) complete(r *http.Request) (any, error) {
 		}
 	case a.Stopping:
 		// A confirmed release requeues the work without charging it.
-		j.State, a.Ended = "queued", a.StopCause
+		j.State, a.Ended, j.Waiting = "queued", a.StopCause, now
 	case in.ExecutionCause != nil && in.ExecutionCause.Class == "command_exit":
 		// A failed command retries elsewhere first, avoiding this machine
 		// for as long as the attempt ran (the queue's existing rule).
@@ -472,7 +503,7 @@ func (h *harness) complete(r *http.Request) (any, error) {
 			j.Avoid = map[string][]avoidance{}
 		}
 		j.Avoid[a.Machine] = append(j.Avoid[a.Machine], avoidance{Cause: "command_exit", Until: now.Add(max(time.Second, now.Sub(a.Started)))})
-		j.State = "queued"
+		j.State, j.Waiting = "queued", now
 	default:
 		j.State = "failed"
 	}
@@ -481,8 +512,10 @@ func (h *harness) complete(r *http.Request) (any, error) {
 	return nil, nil
 }
 
+// workKey names the same work: project, name, command and declared needs.
 func workKey(s scenario.Spec) string {
-	return strings.Join(append([]string{s.Project, s.Name}, s.Run.Command...), "\x00")
+	needs, _ := json.Marshal(s.Needs)
+	return strings.Join(append([]string{s.Project, s.Name, string(needs)}, s.Run.Command...), "\x00")
 }
 
 func (h *harness) checkin(r *http.Request) (any, error) {
@@ -501,7 +534,7 @@ func (h *harness) checkin(r *http.Request) (any, error) {
 		// A fresh worker process lost every attempt of its previous session.
 		for _, j := range h.Jobs {
 			if n := len(j.Attempts); n > 0 && j.Attempts[n-1].Live && j.Attempts[n-1].Machine == id && j.Attempts[n-1].Session != c.Machine.Session {
-				j.Attempts[n-1].Live, j.Attempts[n-1].Ended, j.State = false, "lost", "queued"
+				j.Attempts[n-1].Live, j.Attempts[n-1].Ended, j.State, j.Waiting = false, "lost", "queued", now
 				j.Rev++
 			}
 		}
@@ -561,8 +594,12 @@ func (h *harness) checkin(r *http.Request) (any, error) {
 			continue
 		}
 		j := h.Jobs[s.Job]
+		if !s.Fence.Holds(plan.Revision, c.Machine.Session, 0) {
+			continue
+		}
 		a := attempt{Session: c.Machine.Session, Attempt: placement.Attempt{Number: len(j.Attempts) + 1, Machine: id, Platform: s.Platform,
-			Devices: s.Devices, Cores: s.Cores, RAM: s.RAM, Card: s.Card, Started: now, Live: true}}
+			Session: c.Machine.Session, Devices: s.Devices, Cores: s.Cores, RAM: s.RAM, Card: s.Card, Offered: now, Started: now, Live: true}}
+		j.Resume = false
 		j.Attempts = append(j.Attempts, a)
 		j.State = "running"
 		j.Rev++
@@ -574,6 +611,9 @@ func (h *harness) checkin(r *http.Request) (any, error) {
 			continue
 		}
 		m.Preparing = append(m.Preparing, placement.Preparation{Environment: p.Environment, Job: p.Job, Cores: p.Cores})
+	}
+	// Re-deliver every preparation until the worker reports it prepared.
+	for _, p := range m.Preparing {
 		reply.EnvironmentPlan = append(reply.EnvironmentPlan, struct {
 			Key    string              `json:"key"`
 			Launch scenario.HostLaunch `json:"launch"`
@@ -597,15 +637,22 @@ func (h *harness) stops(plan placement.Plan) {
 	for _, s := range plan.Stops {
 		j := h.Jobs[s.Job]
 		a := &j.Attempts[len(j.Attempts)-1]
+		if !a.Live || !s.Fence.Holds(plan.Revision, a.Session, a.Number) {
+			continue
+		}
 		a.Stopping, a.StopCause, a.StopFor, a.StopAt, a.Save = true, s.Cause, s.For, h.clock.Now().Add(s.Grace), s.Save
+		switch s.Cause {
+		case "rank":
+			j.Guard = s.Guard // Rank moves never count as production preemptions.
+		case "move":
+			j.Yield = &placement.Yield{Demand: s.For, Machine: s.Machine}
+		}
 		j.State = "stopping"
 		j.Rev++
 	}
 }
 
-// snapshot turns the stored facts into the planner's input.
-func (h *harness) snapshot() placement.Snapshot {
-	var s placement.Snapshot
+func (h *harness) policy() placement.Policy {
 	var policy struct {
 		Tiers []struct {
 			Name      string   `json:"name"`
@@ -617,13 +664,21 @@ func (h *harness) snapshot() placement.Snapshot {
 		} `json:"projects"`
 	}
 	_ = json.Unmarshal(h.Policy, &policy)
+	var out placement.Policy
 	for _, t := range policy.Tiers {
-		s.Policy.Tiers = append(s.Policy.Tiers, placement.Tier{Name: t.Name, Selectors: t.Selectors})
+		out.Tiers = append(out.Tiers, placement.Tier{Name: t.Name, Selectors: t.Selectors})
 	}
-	s.Policy.Projects = map[string]placement.Project{}
+	out.Projects = map[string]placement.Project{}
 	for name, p := range policy.Projects {
-		s.Policy.Projects[name] = placement.Project{Weight: p.Weight, MaxConcurrent: p.MaxConcurrent}
+		out.Projects[name] = placement.Project{Weight: p.Weight, MaxConcurrent: p.MaxConcurrent}
 	}
+	return out
+}
+
+// snapshot turns the stored facts into the planner's input. The harness
+// serializes every request, so its sequence number is the queue revision.
+func (h *harness) snapshot() placement.Snapshot {
+	s := placement.Snapshot{Policy: h.policy(), Service: h.Service, Revision: uint64(h.Seq)}
 	ids := make([]string, 0, len(h.Machines))
 	for id := range h.Machines {
 		ids = append(ids, id)
@@ -651,13 +706,14 @@ const gib = 1 << 30
 
 func (h *harness) machine(m *machine) placement.Machine {
 	rep := m.Report
-	pm := placement.Machine{ID: rep.ID, Slots: rep.MaxJobs, Builder: rep.EnvironmentBuilder, Environments: rep.Environments,
+	pm := placement.Machine{ID: rep.ID, Session: rep.Session, Slots: rep.MaxJobs, Builder: rep.EnvironmentBuilder, Environments: rep.Environments,
 		Preparing: m.Preparing, Gone: h.HostOff[rep.HostID]}
 	if p := rep.CapabilityProfile; p != nil {
 		pm.OS, pm.Arch, pm.Cores = p.OS, p.Arch, p.LogicalCPUs
 	}
 	pm.RAM = placement.Pool{Free: rep.HostAvailableMemoryGB, Capacity: rep.HostMemoryBudgetGB, Usage: map[placement.AttemptKey]placement.Usage{},
-		Unknown: !rep.HostMemoryMeasured || rep.MemoryShadow == nil && slices.Contains(rep.Capabilities, "sampled_memory_pool_v1")}
+		Unknown:  !rep.HostMemoryMeasured || rep.MemoryShadow == nil && slices.Contains(rep.Capabilities, "sampled_memory_pool_v1"),
+		Declared: rep.MemoryShadow == nil}
 	if pm.RAM.Capacity == 0 && rep.CapabilityProfile != nil {
 		pm.RAM.Capacity = float64(rep.CapabilityProfile.SystemMemoryBytes) / gib
 	}
@@ -674,13 +730,17 @@ func (h *harness) machine(m *machine) placement.Machine {
 	}
 	// The worker's check-in period is one second; an older sample is stale.
 	stale := m.Age > time.Second
-	pool := func(dst *placement.Pool, p scenario.MemoryPool) {
-		dst.Capacity, dst.Stale = p.CapacityGB, stale
+	pool := func(dst *placement.Pool, p scenario.MemoryPool, keep float64) {
+		dst.Capacity, dst.Stale, dst.Keep, dst.Pressure = p.CapacityGB, stale, max(keep, p.KeepGB), p.PressureWarning
+		dst.OwnersGrowth = max(0, p.OwnersForecastGB-p.OwnersGB)
 		if p.FreeGB != nil && !stale {
 			dst.Free, dst.Forecast = *p.FreeGB, p.ForecastFreeGB
 		} else {
 			dst.Free -= p.KeepGB
 		}
+		// The queue's own keep, when larger than the worker's, comes out of
+		// the room the sample reports.
+		dst.Free -= max(0, keep-p.KeepGB)
 		for _, a := range p.Attempts {
 			if a.FootprintGB != nil {
 				dst.Usage[placement.AttemptKey{Job: a.ID, Attempt: a.Attempt}] = placement.Usage{Footprint: *a.FootprintGB, HighWater: max(a.HighWaterGB, *a.FootprintGB), Sampled: true}
@@ -688,7 +748,7 @@ func (h *harness) machine(m *machine) placement.Machine {
 		}
 	}
 	if p, ok := pools["ram"]; ok {
-		pool(&pm.RAM, p)
+		pool(&pm.RAM, p, darwinKeep(rep))
 	}
 	devices := rep.Devices
 	if len(devices) == 0 && rep.GPU != "" && rep.GPU != "cpu" {
@@ -710,7 +770,7 @@ func (h *harness) machine(m *machine) placement.Machine {
 			}
 		}
 		if p, ok := pools["card/"+d.ID]; ok {
-			pool(&c.Pool, p)
+			pool(&c.Pool, p, 0)
 		}
 		pm.Cards = append(pm.Cards, c)
 	}
@@ -720,9 +780,22 @@ func (h *harness) machine(m *machine) placement.Machine {
 	return pm
 }
 
+// darwinKeep is the queue's keep for a Mac with measured memory: its
+// measured fastest growth over one sample period plus the measured 918 ms
+// stop-to-free time (the queue's darwinStopKeep).
+func darwinKeep(rep scenario.Machine) float64 {
+	p := rep.CapabilityProfile
+	if p == nil || p.OS != "darwin" || !slices.Contains(rep.Capabilities, "measured_darwin_memory_v1") || p.SystemMemoryBytes%gib != 0 {
+		return 0
+	}
+	rate := map[uint64]float64{16: 5.40, 24: 4.10, 64: 11.61}[p.SystemMemoryBytes/gib]
+	return rate * (0.2 + 0.918)
+}
+
 func (h *harness) job(j *job) placement.Job {
 	s := j.Spec
-	pj := placement.Job{ID: j.ID, Project: s.Project, Class: s.Class, QueuedAt: j.Queued, Paused: j.Paused, History: h.History[workKey(s)]}
+	pj := placement.Job{ID: j.ID, Project: s.Project, Class: s.Class, QueuedAt: j.Queued, WaitingSince: j.Waiting, Paused: j.Paused,
+		History: h.History[workKey(s)], Guard: j.Guard, Yield: j.Yield, MaintenanceResume: j.Resume && j.State == "queued"}
 	if pj.Class == "" {
 		pj.Class = "experiment"
 	}
@@ -733,7 +806,7 @@ func (h *harness) job(j *job) placement.Job {
 	case s.Needs.Platform.Any:
 		n.Backends = []string{"any"}
 	}
-	n.Cores, n.MinRAM, n.MinCard, n.CardHint = s.Needs.CPUCores, s.Needs.MinHostMemoryGB, s.Needs.MinDeviceMemoryGB, s.Needs.MemoryGB
+	n.Cores, n.HostRAM, n.MinRAM, n.MinCard, n.CardHint = s.Needs.CPUCores, s.Needs.HostMemoryGB, s.Needs.MinHostMemoryGB, s.Needs.MinDeviceMemoryGB, s.Needs.MemoryGB
 	for _, t := range s.Targets {
 		n.Targets = append(n.Targets, placement.Target{OS: t.OS, Arch: t.Arch})
 	}
@@ -759,7 +832,23 @@ func (h *harness) job(j *job) placement.Job {
 		}
 	}
 	for _, a := range j.Attempts {
-		pj.Attempts = append(pj.Attempts, a.Attempt)
+		pa := a.Attempt
+		pa.Session = a.Session
+		pj.Attempts = append(pj.Attempts, pa)
+	}
+	// Stops made for it that have all released give it the next turn among
+	// equal ranks.
+	if j.State == "queued" {
+		for _, other := range h.Jobs {
+			if n := len(other.Attempts); n > 0 && other.Attempts[n-1].StopFor == j.ID {
+				if a := other.Attempts[n-1]; a.Live {
+					pj.Released = false
+					break
+				} else if a.Ended != "" {
+					pj.Released = true
+				}
+			}
+		}
 	}
 	for machine, spans := range j.Avoid {
 		for _, s := range spans {
