@@ -53,7 +53,8 @@ func (q *Queue) fileGenerationCopy(j *Job, p checkpointPublication) ([]string, b
 	}
 	for _, copy := range j.Copies {
 		if copy.Attempt == p.Attempt && copy.Machine == p.Machine && copy.Session == p.Session {
-			return copy.AllocatedDevices, true
+			// An abandoned save is fenced: no later commit from it lands (#2653).
+			return copy.AllocatedDevices, !copy.SaveAbandoned
 		}
 	}
 	return nil, false
@@ -375,21 +376,28 @@ func mayPublishRunningGeneration(root, receipt string, save FileCheckpoint) (boo
 	return request == (checkpointAcknowledgement{localFilesProtocol, save.Generation, save.Files[generationMarker]}), nil
 }
 
-// A cooperative save has one deadline, the queue's (#2653). It counts from
-// the first time the queue hands the save to the attempt's worker session, so
-// a late delivery still gets the whole window and the payload's first signal
-// is always the save request (TERM), never KILL. The window is what the save
-// needs: writing the generation, the acknowledgement of the previous one (a
-// transfer of the same bytes), one control turn, and StopGrace as margin and
-// floor, the bound every other planned stop already gets. A worker that
-// knows the save_deadline field enforces exactly this deadline instead of its
-// own measurement. After it the stop kills. If the final publication then
-// stalls, the worker is told to abandon it once the time to transfer the
-// generation again plus StopGrace has passed: it confirms release, the newest
-// accepted save stays the resume point, and a late upload is fenced off as a
-// stale attempt. An XPU kernel has no provable safe point, so its save keeps
-// waiting, as moveAttempt never shortens its deadline either. The stop cause,
-// and so its retry accounting, never changes.
+// A cooperative save has one deadline, the queue's (#2653): an absolute
+// queue-clock time fixed once on the attempt's copy and never recomputed or
+// extended, not even by a later save measurement. It is fixed when the worker
+// has the save: when the queue delivers it on the worker's event stream, or
+// when the worker echoes the deadline it holds in a check-in. A check-in reply
+// alone can be lost, so until one of those happens every reply offers a full
+// window from now; the payload's first signal is therefore always the save
+// request (TERM), never KILL. Every path (check-in, event, custodian control,
+// local leave) then carries that one value, and a worker enforces it in place
+// of its own measured timer. The window is what the save needs: writing the
+// generation, the acknowledgement of the previous one (a transfer of the same
+// bytes), one control turn, and StopGrace as margin and floor.
+//
+// After the deadline the stop kills. Abandonment, fixed at the same moment as
+// the deadline plus the time to transfer the generation again plus StopGrace,
+// is a fence: the attempt's copy accepts no further checkpoint commit on any
+// path, its release requeues the job at once from the last accepted save
+// (even a scarce-host yield, which otherwise waits for its final save), and
+// the worker confirms release without waiting on publication. An XPU kernel
+// has no provable safe point, so its save keeps waiting, as moveAttempt never
+// shortens its deadline either. The stop cause, and so its retry accounting,
+// never changes.
 type saveStopPhase uint8
 
 const (
@@ -403,6 +411,8 @@ const (
 // time.Duration arithmetic; real saves are far below it.
 const maxSaveTransfer = 24 * time.Hour
 
+// saveStop reports the stop's phase and its deadline: the fixed one, or with
+// none fixed yet, the full window a delivery made now would get.
 func (q *Queue) saveStop(j *Job) (saveStopPhase, time.Time) {
 	m, asked := q.saveAndExitAsked(j)
 	if !asked {
@@ -412,19 +422,46 @@ func (q *Queue) saveStop(j *Job) (saveStopPhase, time.Time) {
 		return saveStopSaving, time.Time{}
 	}
 	now := q.clock.Now()
-	start := now
-	if c := currentAttemptCopy(j); c != nil && c.SaveStopSentAt != nil {
-		start = *c.SaveStopSentAt
+	c := currentAttemptCopy(j)
+	if c == nil || c.SaveDeadline == nil {
+		return saveStopSaving, now.Add(q.saveWindow(j))
 	}
-	transfer := q.saveTransfer(j)
-	deadline := start.Add(StopGrace + 2*transfer + workerEventPollWindow)
 	switch {
-	case now.Before(deadline):
-		return saveStopSaving, deadline
-	case now.Before(deadline.Add(transfer + StopGrace)):
-		return saveStopKill, deadline
+	case c.SaveAbandoned || c.SaveAbandonAt != nil && !now.Before(*c.SaveAbandonAt):
+		return saveStopAbandon, *c.SaveDeadline
+	case !now.Before(*c.SaveDeadline):
+		return saveStopKill, *c.SaveDeadline
 	}
-	return saveStopAbandon, deadline
+	return saveStopSaving, *c.SaveDeadline
+}
+
+func (q *Queue) saveWindow(j *Job) time.Duration {
+	return StopGrace + 2*q.saveTransfer(j) + workerEventPollWindow
+}
+
+// fixSaveDeadline fixes the attempt's save deadline once, no later than a full
+// window from now. It reports whether it changed the copy.
+func (q *Queue) fixSaveDeadline(j *Job, deadline time.Time) bool {
+	phase, offered := q.saveStop(j)
+	c := currentAttemptCopy(j)
+	if phase != saveStopSaving || offered.IsZero() || c == nil || c.SaveDeadline != nil {
+		return false
+	}
+	deadline = minTime(deadline, offered)
+	abandon := deadline.Add(q.saveTransfer(j) + StopGrace)
+	c = currentAttemptCopy(q.touchJob(j.ID))
+	c.SaveDeadline, c.SaveAbandonAt = &deadline, &abandon
+	return true
+}
+
+// saveAbandoned reports the abandonment fence on one execution's copy.
+func saveAbandoned(j *Job, attempt int, machine, session string) bool {
+	for _, c := range j.Copies {
+		if c.Attempt == attempt && c.Machine == machine && c.Session == session {
+			return c.SaveAbandoned
+		}
+	}
+	return false
 }
 
 // saveTransfer is the measured time to write the job's checkpoint. It uses
@@ -497,17 +534,15 @@ func (q *Queue) stoppingAttemptDirective(j *Job) AttemptDirective {
 	switch phase {
 	case saveStopSaving:
 		if !deadline.IsZero() {
-			d.SaveDeadline, d.GraceSeconds = true, deadline.Sub(now).Seconds()
-			if c := currentAttemptCopy(j); c != nil && c.SaveStopSentAt == nil {
-				if c = currentAttemptCopy(q.touchJob(j.ID)); c != nil {
-					c.SaveStopSentAt = &now
-				}
-			}
+			d.SaveDeadline, d.GraceSeconds = &deadline, deadline.Sub(now).Seconds()
 		}
 	case saveStopKill:
 		d.Kill = true
 	case saveStopAbandon:
 		d.Kill, d.AbandonFinalSave = true, true
+		if c := currentAttemptCopy(j); c != nil && !c.SaveAbandoned {
+			currentAttemptCopy(q.touchJob(j.ID)).SaveAbandoned = true
+		}
 	}
 	return d
 }

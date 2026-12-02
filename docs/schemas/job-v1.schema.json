@@ -1346,7 +1346,14 @@
           "format": "date-time",
           "type": "string"
         },
-        "save_stop_sent_at": {
+        "save_abandon_at": {
+          "format": "date-time",
+          "type": "string"
+        },
+        "save_abandoned": {
+          "type": "boolean"
+        },
+        "save_deadline": {
           "format": "date-time",
           "type": "string"
         },

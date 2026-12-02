@@ -218,7 +218,7 @@ type process struct {
 	ownerStop          string
 	moveReason         MoveReason
 	moveSave           bool
-	saveDeadline       bool // the save grace is the queue's deadline (#2653)
+	saveDeadline       *time.Time // the queue's save deadline, once received (#2653)
 	xpu                bool
 	stopGroup          bool
 	userCancel         bool
@@ -271,9 +271,9 @@ type workerStop struct {
 	kill       bool
 	userCancel bool
 	save       bool // ask a local_files job to save at its next safe point
-	// saveDeadline: grace is the queue's save deadline (#2653); it replaces
+	// saveDeadline is the queue's absolute save deadline (#2653); it replaces
 	// the worker's own measured or unbounded save grace.
-	saveDeadline bool
+	saveDeadline *time.Time
 	reason       MoveReason // the move cause; "" without save is a plain stop
 	service      bool       // the worker service is shutting down, not this attempt
 }
@@ -335,14 +335,16 @@ func (p *process) deliverLocked(now time.Time, s workerStop) {
 	p.moveSave = save
 	if save {
 		kill = false
-		queueDeadline := s.saveDeadline && grace > 0
-		p.saveDeadline = p.saveDeadline || queueDeadline
+		if s.saveDeadline != nil && p.saveDeadline == nil {
+			deadline := *s.saveDeadline
+			p.saveDeadline = &deadline
+		}
 		if p.custodian == nil && !p.stopped {
 			measured, err := p.recordCheckpointStop()
 			if err != nil {
 				return // Retry before TERM so the final save cannot race publication.
 			}
-			if !queueDeadline {
+			if p.saveDeadline == nil {
 				grace = measured
 				if grace == 0 {
 					grace = measuredMoveGrace(&p.job)
@@ -351,8 +353,14 @@ func (p *process) deliverLocked(now time.Time, s workerStop) {
 		}
 		// The first save has no measured cost yet. Let the checkpoint
 		// helper exit cooperatively; upload after exit is outside this grace.
-		if queueDeadline {
-			// The queue's deadline already includes the acknowledgement turn.
+		if p.saveDeadline != nil {
+			// The queue's fixed deadline is the only one. It replaces any
+			// local timer already installed, such as a local leave's.
+			grace = max(0, p.saveDeadline.Sub(now))
+			if p.stopped {
+				p.replaceSaveDeadlineLocked(now, grace)
+				return
+			}
 		} else if grace <= 0 || p.custodian != nil {
 			grace = checkpointExitGrace
 		} else {
@@ -371,6 +379,33 @@ func (p *process) deliverLocked(now time.Time, s workerStop) {
 		grace, kill = checkpointExitGrace, false
 	}
 	p.stopLocked(now, grace, kill)
+}
+
+// replaceSaveDeadlineLocked installs the queue's save deadline on a payload
+// that already has its save request, in place of a local timer.
+func (p *process) replaceSaveDeadlineLocked(now time.Time, grace time.Duration) {
+	if p.custodian != nil {
+		p.custodian.stopLocked(p, now, grace, false)
+		return
+	}
+	deadline := now.Add(grace)
+	if p.saveStopIntent != nil && !p.job.Spec.Needs.cpuOnly() {
+		_ = p.saveStopIntent(&deadline, p.userCancel)
+	}
+	if p.stopped && !p.killed {
+		p.stopAt = &deadline
+	}
+}
+
+// queueSaveDeadline is the save deadline this worker holds, echoed to the queue.
+func (p *process) queueSaveDeadline() *time.Time {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.saveDeadline == nil {
+		return nil
+	}
+	deadline := *p.saveDeadline
+	return &deadline
 }
 
 func (p *process) enforceGrace(now time.Time) {

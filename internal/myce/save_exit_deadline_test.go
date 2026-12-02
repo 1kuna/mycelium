@@ -1,6 +1,7 @@
 package myce
 
 import (
+	"slices"
 	"testing"
 	"time"
 )
@@ -50,10 +51,38 @@ func saveStopFixture(t *testing.T, edit func(q *Queue, live *Job)) (*Queue, *fak
 
 func requireSaving(t *testing.T, d *AttemptDirective, remaining time.Duration) {
 	t.Helper()
-	if d == nil || !d.Stop || !d.SaveAndExit || d.Kill || !d.SaveDeadline ||
+	if d == nil || !d.Stop || !d.SaveAndExit || d.Kill || d.SaveDeadline == nil ||
 		time.Duration(d.GraceSeconds*float64(time.Second)) != remaining {
 		t.Fatalf("want a save with %s left on the queue deadline, got %+v", remaining, d)
 	}
+}
+
+// saveWorker models a current worker's check-ins for one stopping attempt:
+// it holds the first save deadline it receives and echoes it back.
+type saveWorker struct {
+	q    *Queue
+	m    Machine
+	run  *Job
+	held *time.Time
+}
+
+func (w *saveWorker) check(t *testing.T) *AttemptDirective {
+	t.Helper()
+	gb := deviceShareGB(w.run)
+	c := Checkin{Machine: w.m, period: time.Second, AttemptProtocol: keyedAttemptProtocol}
+	c.Machine.Devices = slices.Clone(w.m.Devices)
+	c.Attempts = []AttemptReport{{Execution: Execution{ID: w.run.ID, Attempt: w.run.Attempt}, Session: w.run.Session,
+		Started: true, CurrentHostMemory: &CurrentHostMemory{DeviceGB: &gb}, SaveDeadline: w.held}}
+	r, err := w.q.Checkin(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := attemptDirective(r, w.run)
+	if d != nil && d.SaveDeadline != nil && w.held == nil {
+		held := *d.SaveDeadline
+		w.held = &held
+	}
+	return d
 }
 
 func requireKill(t *testing.T, d *AttemptDirective, abandon bool) {
@@ -79,10 +108,11 @@ func requeuedFromLastSave(t *testing.T, q *Queue, m Machine, run, demand *Job) {
 }
 
 // #2653: a local-files payload that ignores save-and-exit is killed once the
-// queue's save deadline passes. Before the deadline, and for a payload that
-// exits in time, the outcome is main's. Without measurements the window is
-// StopGrace plus one control turn; a measured save adds its write and the
-// previous generation's acknowledgement (a transfer of the same bytes).
+// queue's fixed save deadline passes. Before the deadline, and for a payload
+// that exits in time, the outcome is main's. Without measurements the window
+// is StopGrace plus one control turn; a measured save adds its write and the
+// previous generation's acknowledgement (a transfer of the same bytes). A save
+// measurement arriving mid-stop never moves the fixed deadline.
 func TestSaveAndExitDeadline(t *testing.T) {
 	for _, mode := range []string{"ignores-save", "saves-in-time", "measured-save"} {
 		t.Run(mode, func(t *testing.T) {
@@ -95,12 +125,20 @@ func TestSaveAndExitDeadline(t *testing.T) {
 			if mode == "measured-save" {
 				window = StopGrace + 2*300*time.Second + workerEventPollWindow
 			}
-			requireSaving(t, attemptDirective(machineCheck(t, q, m, run), run), window)
+			w := &saveWorker{q: q, m: m, run: run}
+			requireSaving(t, w.check(t), window)
+			requireSaving(t, w.check(t), window) // The echo fixes it.
+			if err := q.update(func() error {
+				currentAttemptCopy(q.touchJob(run.ID)).CheckpointSaveSeconds = 3000
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
 			clock.Advance(window - time.Second)
-			requireSaving(t, attemptDirective(machineCheck(t, q, m, run), run), time.Second)
+			requireSaving(t, w.check(t), time.Second)
 			if mode != "saves-in-time" {
 				clock.Advance(time.Second)
-				requireKill(t, attemptDirective(machineCheck(t, q, m, run), run), false)
+				requireKill(t, w.check(t), false)
 				if got := job(t, q, run.ID); got.State != "stopping" || got.ReleaseConfirmed {
 					t.Fatalf("escalation is a stop request, not release: %s", got.State)
 				}
@@ -111,23 +149,20 @@ func TestSaveAndExitDeadline(t *testing.T) {
 	}
 }
 
-// Review finding 2: the window counts from when the queue first hands the
-// save to the worker, so a stop whose delivery was delayed past the old
-// deadline still starts with the save request, never with KILL.
-func TestSaveDeadlineCountsFromDelivery(t *testing.T) {
+// Review finding 2: the deadline is fixed only once the worker has the save.
+// A check-in reply can be lost, so until the worker echoes it every reply
+// offers a full window from now and the first signal is never KILL.
+func TestSaveDeadlineFixedOnlyWhenHeld(t *testing.T) {
 	q, clock, m, run, _ := saveStopFixture(t, nil)
 	window := StopGrace + workerEventPollWindow
-	// The production demand's check-in from another machine requests the
-	// stop; the running worker is out of touch for ten minutes.
-	other := machine("two", "fake")
-	other.FreeMemoryGB = 0
-	check(t, q, other, nil)
+	requireSaving(t, attemptDirective(machineCheck(t, q, m, run), run), window) // Reply lost.
 	clock.Advance(10 * time.Minute)
-	requireSaving(t, attemptDirective(machineCheck(t, q, m, run), run), window)
+	w := &saveWorker{q: q, m: m, run: run}
+	requireSaving(t, w.check(t), window)
 	clock.Advance(window - time.Second)
-	requireSaving(t, attemptDirective(machineCheck(t, q, m, run), run), time.Second)
+	requireSaving(t, w.check(t), time.Second)
 	clock.Advance(time.Second)
-	requireKill(t, attemptDirective(machineCheck(t, q, m, run), run), false)
+	requireKill(t, w.check(t), false)
 }
 
 // Review finding 1: the first save of a 41 GiB checkpoint, with no timing for
@@ -147,11 +182,12 @@ func TestSaveDeadlineSizesLargeFirstSave(t *testing.T) {
 	if window <= 5*time.Minute {
 		t.Fatalf("fixture window %s does not exceed the floor meaningfully", window)
 	}
-	requireSaving(t, attemptDirective(machineCheck(t, q, m, run), run), window)
+	w := &saveWorker{q: q, m: m, run: run}
+	requireSaving(t, w.check(t), window)
 	clock.Advance(window - time.Second)
-	requireSaving(t, attemptDirective(machineCheck(t, q, m, run), run), time.Second)
+	requireSaving(t, w.check(t), time.Second)
 	clock.Advance(time.Second)
-	requireKill(t, attemptDirective(machineCheck(t, q, m, run), run), false)
+	requireKill(t, w.check(t), false)
 }
 
 // Review finding 3: after the kill, a final publication that stalls gets the
@@ -161,13 +197,17 @@ func TestSaveDeadlineSizesLargeFirstSave(t *testing.T) {
 func TestSaveDeadlineAbandonsStalledPublication(t *testing.T) {
 	q, clock, m, run, demand := saveStopFixture(t, nil)
 	window := StopGrace + workerEventPollWindow
-	requireSaving(t, attemptDirective(machineCheck(t, q, m, run), run), window)
+	w := &saveWorker{q: q, m: m, run: run}
+	requireSaving(t, w.check(t), window)
 	clock.Advance(window)
-	requireKill(t, attemptDirective(machineCheck(t, q, m, run), run), false)
+	requireKill(t, w.check(t), false)
 	clock.Advance(StopGrace - time.Second)
-	requireKill(t, attemptDirective(machineCheck(t, q, m, run), run), false)
+	requireKill(t, w.check(t), false)
 	clock.Advance(time.Second)
-	requireKill(t, attemptDirective(machineCheck(t, q, m, run), run), true)
+	requireKill(t, w.check(t), true)
+	if got := job(t, q, run.ID); !saveAbandoned(got, run.Attempt, run.Machine, run.Session) {
+		t.Fatal("abandonment did not fence the attempt")
+	}
 	release := result(run, false)
 	release.ReleaseOnly = true
 	if err := q.Complete(release); err != nil {
@@ -199,7 +239,12 @@ func TestWorkerSaveUsesQueueDeadline(t *testing.T) {
 				deadlines = append(deadlines, *at)
 				return nil
 			}}
-		p.deliver(now, workerStop{grace: 120 * time.Second, save: true, saveDeadline: queueDeadline, reason: movePreemption})
+		var deadline *time.Time
+		if queueDeadline {
+			at := now.Add(120 * time.Second)
+			deadline = &at
+		}
+		p.deliver(now, workerStop{grace: 120 * time.Second, save: true, saveDeadline: deadline, reason: movePreemption})
 		want := now.Add(120 * time.Second)
 		if !queueDeadline {
 			want = now.Add(3*time.Second + workerEventPollWindow)
@@ -209,12 +254,18 @@ func TestWorkerSaveUsesQueueDeadline(t *testing.T) {
 		}
 	}
 	var control custodianControl
-	control.requestStop(now.Add(120*time.Second), false, false, true, true, nil, movePreemption)
-	if !control.SaveAndExit || !control.SaveDeadline {
-		t.Fatalf("custodian control lost the queue's save deadline: %+v", control)
+	control.requestStop(now.Add(8*time.Second), false, false, true, nil, nil, moveLeave) // a local leave timer
+	queue := now.Add(120 * time.Second)
+	control.requestStop(now.Add(time.Second), false, false, true, &queue, nil, movePreemption)
+	if !control.SaveAndExit || control.SaveDeadline == nil || !control.StopAt.Equal(queue) {
+		t.Fatalf("the queue's save deadline did not replace the local timer: %+v", control)
 	}
-	control.requestStop(now.Add(time.Second), true, false, false, false, nil, movePreemption)
-	if control.SaveAndExit || control.SaveDeadline || !control.Kill {
+	control.requestStop(now.Add(8*time.Second), false, false, true, nil, nil, moveLeave)
+	if !control.StopAt.Equal(queue) {
+		t.Fatalf("a later local timer moved the queue's deadline to %s", control.StopAt)
+	}
+	control.requestStop(now.Add(time.Second), true, false, false, nil, nil, movePreemption)
+	if control.SaveAndExit || control.SaveDeadline != nil || !control.Kill {
 		t.Fatalf("a kill did not supersede the save: %+v", control)
 	}
 }

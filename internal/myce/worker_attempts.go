@@ -477,6 +477,9 @@ func (a *attemptSupervisor) run(ctx context.Context) {
 			s.state.Result = &r
 		}
 		report := AttemptReport{Execution: Execution{ID: a.job.ID, Attempt: a.job.Attempt}, Session: a.job.Session, Started: p != nil && p.started()}
+		if p != nil {
+			report.SaveDeadline = p.queueSaveDeadline() // Fixes the queue's deadline to the one held here (#2653).
+		}
 
 		if report.Started {
 			report.OwnerFrozen = p.frozenForOwner()
@@ -572,7 +575,10 @@ func (a *attemptSupervisor) run(ctx context.Context) {
 			wait()
 			continue
 		}
-		if connected && !d.Hold && !now.Before(publicationRetryAt) {
+		// An abandoned final save releases at once, whatever publication
+		// backoff is pending (#2653).
+		abandon := d.Stop && d.Kill && d.AbandonFinalSave
+		if connected && !d.Hold && (!now.Before(publicationRetryAt) || abandon) {
 			publicationStarted = w.Clock.Now()
 			var err error
 			resultReady := p == nil && s.state.Result != nil

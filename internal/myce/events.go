@@ -22,7 +22,7 @@ type WorkerEvent struct {
 	StopAt       *time.Time `json:"stop_at,omitempty"`
 	deadline     time.Time
 	SaveAndExit  bool       `json:"save_and_exit,omitempty"`
-	SaveDeadline bool       `json:"save_deadline,omitempty"`
+	SaveDeadline *time.Time `json:"save_deadline,omitempty"`
 	MoveReason   MoveReason `json:"move_reason,omitempty"`
 	UserCancel   bool       `json:"user_cancel,omitempty"`
 	GraceSeconds float64    `json:"grace_seconds"`
@@ -30,6 +30,28 @@ type WorkerEvent struct {
 }
 
 const workerEventPollWindow = 5 * time.Second
+
+// fixDeliveredSaveDeadlines fixes the deadline of each save these events
+// deliver, to exactly the value they carry.
+func (q *Queue) fixDeliveredSaveDeadlines(ctx context.Context, events []WorkerEvent) error {
+	var pending []WorkerEvent
+	for _, e := range events {
+		if e.SaveDeadline != nil {
+			pending = append(pending, e)
+		}
+	}
+	if len(pending) == 0 {
+		return nil
+	}
+	return q.updateRequest(ctx, func() error {
+		for _, e := range pending {
+			if j := q.s.Jobs[e.ID]; j != nil && j.Attempt == e.Attempt && j.Session == e.Session {
+				q.fixSaveDeadline(j, *e.SaveDeadline)
+			}
+		}
+		return nil
+	})
+}
 
 func workerStopEventJob(j *Job) bool {
 	return j.StopAt != nil && (j.State == "stopping" || terminal(j.State) && !j.ReleaseConfirmed)
@@ -66,7 +88,7 @@ func (a API) workerEvent(w http.ResponseWriter, r *http.Request) {
 						e.SaveAndExit, e.Kill = true, false
 						e.Cursor += ":save"
 						if !saveEnd.IsZero() {
-							e.SaveDeadline, e.StopAt, e.GraceSeconds = true, &saveEnd, max(0, saveEnd.Sub(now).Seconds())
+							e.SaveDeadline, e.StopAt, e.GraceSeconds = &saveEnd, &saveEnd, max(0, saveEnd.Sub(now).Seconds())
 						}
 					case saveStopKill, saveStopAbandon:
 						e.Kill = true
@@ -121,6 +143,11 @@ func (a API) workerEvent(w http.ResponseWriter, r *http.Request) {
 		}
 		requestUnlock1()
 		if event.Cursor != "" && event.Cursor != after {
+			// Delivering a save on the event stream fixes its deadline (#2653).
+			if err := q.fixDeliveredSaveDeadlines(r.Context(), event.Events); err != nil {
+				respond(w, nil, err)
+				return
+			}
 			if request, ok := r.Context().Value(devWorkerRequestKey{}).(devWorkerRequest); ok {
 				request.trace.record(request.id, fmt.Sprintf("poll returning stop attempt=%d deadline=%s kill=%t", event.Attempt, event.StopAt, event.Kill))
 			}

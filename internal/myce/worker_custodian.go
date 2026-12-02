@@ -136,7 +136,7 @@ type custodianControl struct {
 	StopAt       *time.Time          `json:"stop_at,omitempty"`
 	Kill         bool                `json:"kill,omitempty"`
 	SaveAndExit  bool                `json:"save_and_exit,omitempty"`
-	SaveDeadline bool                `json:"save_deadline,omitempty"` // StopAt is the queue's save deadline (#2653)
+	SaveDeadline *time.Time          `json:"save_deadline,omitempty"` // the queue's fixed save deadline (#2653)
 	UserCancel   bool                `json:"user_cancel,omitempty"`
 	PriorityStop *PriorityPreemption `json:"priority_stop,omitempty"`
 }
@@ -150,11 +150,28 @@ func attemptControl(dir, id string, key attemptKey) (custodianControl, bool) {
 	return expected, false
 }
 
-func (c *custodianControl) requestStop(deadline time.Time, kill, userCancel, saveAndExit, saveDeadline bool, priority *PriorityPreemption, reason MoveReason) {
-	// An explicit bounded or forced stop supersedes a cooperative stop.
-	if c.StopAt == nil || c.SaveAndExit && !saveAndExit || c.SaveAndExit == saveAndExit && deadline.Before(*c.StopAt) {
-		c.SaveAndExit, c.SaveDeadline = saveAndExit, saveAndExit && saveDeadline
-		c.StopAt = &deadline
+func (c *custodianControl) requestStop(deadline time.Time, kill, userCancel, saveAndExit bool, saveDeadline *time.Time, priority *PriorityPreemption, reason MoveReason) {
+	replace := func(at time.Time, queue *time.Time) {
+		c.SaveAndExit, c.SaveDeadline, c.StopAt = saveAndExit, nil, &at
+		if saveAndExit && queue != nil {
+			fixed := *queue
+			c.SaveDeadline = &fixed
+		}
+	}
+	switch {
+	case c.StopAt == nil, c.SaveAndExit && !saveAndExit:
+		// An explicit bounded or forced stop supersedes a cooperative stop.
+		if saveAndExit && saveDeadline != nil {
+			deadline = *saveDeadline
+		}
+		replace(deadline, saveDeadline)
+	case saveAndExit && saveDeadline != nil && c.SaveDeadline == nil:
+		// The queue's save deadline replaces a local timer (#2653).
+		replace(*saveDeadline, saveDeadline)
+	case saveAndExit && c.SaveDeadline != nil:
+		// Nothing local shortens or extends the queue's fixed deadline.
+	case c.SaveAndExit == saveAndExit && deadline.Before(*c.StopAt):
+		replace(deadline, nil)
 	}
 	c.Kill, c.UserCancel = c.Kill || kill, c.UserCancel || userCancel
 	c.PriorityStop, c.MoveReason = priority, reason
