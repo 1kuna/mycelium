@@ -40,10 +40,11 @@ type YieldPause struct {
 	Pause JobPause `json:"pause"`
 }
 
-// ResumeJobRequest names the current pause revision; zero when absent.
+// ResumeJobRequest names the current pause revision. An unfenced resume
+// reads an absent revision as zero; a fenced one must send it.
 type ResumeJobRequest struct {
-	IfRevision        uint64 `json:"if_revision"`
-	ControlGeneration uint64 `json:"control_generation,omitempty"`
+	IfRevision        *uint64 `json:"if_revision"`
+	ControlGeneration uint64  `json:"control_generation,omitempty"`
 }
 
 // JobControl records the last fenced write. Unfenced and parent-owned
@@ -60,9 +61,10 @@ func (q *Queue) PauseJob(ctx context.Context, id string, request PauseJobRequest
 	case strings.TrimSpace(request.Reason) == "":
 		return nil, &HTTPError{Status: 400, Code: "job_pause_invalid", Message: "pause requires a reason"}
 	case generation > 0 && (strings.TrimSpace(request.Project) == "" || request.IfAttempt == nil || *request.IfAttempt < 0):
-		return nil, &HTTPError{Status: 400, Code: "job_pause_invalid", Message: "a fenced pause requires project and if_attempt"}
-	case generation > 0 && request.Yield:
-		return nil, &HTTPError{Status: 400, Code: "job_pause_invalid", Message: "yield is not fenced; send it without control_generation"}
+		return nil, fencedPauseInvalid()
+	case generation > 0 && (request.Until != nil || request.Yield || request.ConfirmRestart):
+		// A replay could not tell a changed deadline or yield from the recorded write.
+		return nil, &HTTPError{Status: 400, Code: "job_pause_invalid", Message: "a fenced pause takes no until, yield or confirm_restart"}
 	}
 	return q.controlJob(ctx, id, generation, func(j *Job) error {
 		if request.Project != "" && request.Project != j.Spec.Project {
@@ -114,7 +116,12 @@ func (q *Queue) PauseJob(ctx context.Context, id string, request PauseJobRequest
 }
 
 func (q *Queue) ResumeJob(ctx context.Context, id string, request ResumeJobRequest) (*Job, error) {
-	generation, revision := request.ControlGeneration, request.IfRevision
+	generation, revision := request.ControlGeneration, uint64(0)
+	if request.IfRevision != nil {
+		revision = *request.IfRevision
+	} else if generation > 0 {
+		return nil, fencedResumeInvalid()
+	}
 	return q.controlJob(ctx, id, generation, func(j *Job) error {
 		if done, err := fencedReplay(j, generation, "resume", func(c JobControl) bool {
 			return c.Revision == j.PauseRevision && revision == c.Revision-1
@@ -164,16 +171,30 @@ func fencedReplay(j *Job, generation uint64, action string, same func(JobControl
 	}
 }
 
+func fencedPauseInvalid() *HTTPError {
+	return &HTTPError{Status: 400, Code: "job_pause_invalid", Message: "fenced pause requires project, reason, if_attempt and a positive control_generation"}
+}
+
+func fencedResumeInvalid() *HTTPError {
+	return &HTTPError{Status: 400, Code: "job_resume_invalid", Message: "fenced resume requires if_revision and a positive control_generation"}
+}
+
+// controlJob applies one control under the queue lock. Fenced writes name the
+// exact job ID; owner commands may use a unique prefix.
 func (q *Queue) controlJob(ctx context.Context, id string, generation uint64, change func(*Job) error) (*Job, error) {
 	var out *Job
 	err := q.updateRequest(ctx, func() error {
 		q.maintain()
 		j, err := q.findObservationJob(id)
-		if err != nil {
+		if generation > 0 {
+			if j = q.s.Jobs[id]; j == nil {
+				return &HTTPError{Status: 404, Code: "job_unknown", Message: "job is unknown; use its exact ID", JobID: id}
+			}
+			if cancelled(j) {
+				return &HTTPError{Status: 409, Code: "job_control_cancelled", Message: "cancellation excludes further job controls"}
+			}
+		} else if err != nil {
 			return err
-		}
-		if generation > 0 && cancelled(j) {
-			return &HTTPError{Status: 409, Code: "job_control_cancelled", Message: "cancellation excludes further job controls"}
 		}
 		if err := change(j); err != nil {
 			return err

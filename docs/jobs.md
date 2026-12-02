@@ -210,10 +210,12 @@ routes; require `fenced_job_control` in `queue_capabilities`:
 
 - `POST /api/jobs/JOB/pause` with `project`, `reason`, `if_attempt`,
   `control_generation` and optional `if_revision`. A fenced pause may replace
-  a direct hold's reason; it can't yield.
-- `POST /api/jobs/JOB/resume` with `control_generation` and `if_revision`
-  (the current `pause_revision`, zero when absent). On runnable work it only
-  seals the generation.
+  a direct hold's reason; it takes no `until` and can't yield.
+- `POST /api/jobs/JOB/resume` with `control_generation` and an explicit
+  `if_revision` (the current `pause_revision`; send 0 when the job shows
+  none). On runnable work it only seals the generation.
+
+Fenced writes take the exact job ID, not a prefix.
 
 Use rising generations per job; a pause and its resume may share one, and a
 verbatim retry of the last write succeeds without a second change. A stale

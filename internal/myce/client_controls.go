@@ -90,7 +90,7 @@ func (c Client) SetJobPause(ctx context.Context, id string, request *PauseJobReq
 		id = job.ID
 		if request == nil {
 			action = "resume"
-			body = ResumeJobRequest{IfRevision: job.PauseRevision}
+			body = ResumeJobRequest{IfRevision: &job.PauseRevision}
 		} else {
 			exact := *request
 			exact.IfAttempt = &job.Attempt

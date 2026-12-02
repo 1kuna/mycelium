@@ -166,7 +166,7 @@ else:
 			}
 			resume := func(paused Job) {
 				t.Helper()
-				if err := client.Call(ctx, http.MethodPost, path+"/resume", ResumeJobRequest{IfRevision: paused.PauseRevision}, nil); err != nil {
+				if err := client.Call(ctx, http.MethodPost, path+"/resume", ResumeJobRequest{IfRevision: &paused.PauseRevision}, nil); err != nil {
 					t.Fatal(err)
 				}
 			}

@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 )
@@ -20,6 +21,8 @@ func pauseForTest(t *testing.T, q *Queue, id string, until *time.Time) *Job {
 	}
 	return j
 }
+func revision(n uint64) *uint64 { return &n }
+
 func pauseError(t *testing.T, err error, code string) {
 	t.Helper()
 	var api *HTTPError
@@ -48,9 +51,9 @@ func TestJobPauseHTTPAuthorizationAndErrors(t *testing.T) {
 		t.Fatalf("lost pause validation error: %v", err)
 	}
 	paused := pauseForTest(t, q, j.ID, nil)
-	err = client.Call(context.Background(), "POST", "/api/jobs/"+j.ID+"/resume", ResumeJobRequest{IfRevision: paused.PauseRevision + 1}, nil)
+	err = client.Call(context.Background(), "POST", "/api/jobs/"+j.ID+"/resume", ResumeJobRequest{IfRevision: revision(paused.PauseRevision + 1)}, nil)
 	pauseError(t, err, "job_pause_revision_conflict")
-	if _, err := q.ResumeJob(context.Background(), j.ID, ResumeJobRequest{IfRevision: paused.PauseRevision}); err != nil {
+	if _, err := q.ResumeJob(context.Background(), j.ID, ResumeJobRequest{IfRevision: &paused.PauseRevision}); err != nil {
 		t.Fatal(err)
 	}
 	assigned := check(t, q, machine("review-worker", "fake"), nil).Job
@@ -106,7 +109,7 @@ func TestJobPauseResumeReopen(t *testing.T) {
 	if got := check(t, q, machine("one", "fake"), nil).Job; got == nil || got.ID != next.ID {
 		t.Fatal("paused job remained runnable", got)
 	}
-	resumed, err := q.ResumeJob(context.Background(), first.ID, ResumeJobRequest{IfRevision: paused.PauseRevision})
+	resumed, err := q.ResumeJob(context.Background(), first.ID, ResumeJobRequest{IfRevision: &paused.PauseRevision})
 	if err != nil || resumed.State != "queued" || resumed.Pause != nil || resumed.Queued != first.Queued || resumed.WaitingSince != first.WaitingSince || resumed.Front != first.Front {
 		t.Fatal("resume lost position", resumed, err)
 	}
@@ -184,7 +187,7 @@ func TestJobPauseExpiryStaleResumeAndCancel(t *testing.T) {
 		t.Fatal("expiry did not resume")
 	}
 	second := pauseForTest(t, q, j.ID, nil)
-	_, err := q.ResumeJob(context.Background(), j.ID, ResumeJobRequest{IfRevision: first.PauseRevision})
+	_, err := q.ResumeJob(context.Background(), j.ID, ResumeJobRequest{IfRevision: &first.PauseRevision})
 	pauseError(t, err, "job_pause_revision_conflict")
 	if got := job(t, q, j.ID); got.State != "paused" || got.PauseRevision != second.PauseRevision {
 		t.Fatal("stale resume cleared newer pause", got)
@@ -196,7 +199,7 @@ func TestJobPauseExpiryStaleResumeAndCancel(t *testing.T) {
 	if got := job(t, q, j.ID); got.State != "cancelled" || !cancelled(got) {
 		t.Fatal("paused cancellation lost", got)
 	}
-	_, err = q.ResumeJob(context.Background(), j.ID, ResumeJobRequest{IfRevision: second.PauseRevision})
+	_, err = q.ResumeJob(context.Background(), j.ID, ResumeJobRequest{IfRevision: &second.PauseRevision})
 	pauseError(t, err, "job_pause_revision_conflict")
 }
 
@@ -267,7 +270,7 @@ func TestJobPauseAfterLossSurvivesWorkerReturn(t *testing.T) {
 	if err := q.Complete(released); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := q.ResumeJob(context.Background(), run.ID, ResumeJobRequest{IfRevision: paused.PauseRevision}); err != nil {
+	if _, err := q.ResumeJob(context.Background(), run.ID, ResumeJobRequest{IfRevision: &paused.PauseRevision}); err != nil {
 		t.Fatal(err)
 	}
 	if next := check(t, q, worker, nil).Job; next == nil || next.ID != run.ID || next.Attempt <= run.Attempt {
@@ -313,25 +316,73 @@ func TestJobPauseFencedGenerations(t *testing.T) {
 	request.IfRevision = &stale
 	_, err = call("pause", request)
 	pauseError(t, err, "job_pause_revision_conflict")
-	_, err = call("pause", PauseJobRequest{Project: s.Project, Reason: "y", IfAttempt: &attempt, Yield: true, ControlGeneration: 4})
-	var api *HTTPError
-	if !errors.As(err, &api) || api.Status != 400 || api.Code != "job_pause_invalid" {
-		t.Fatalf("fenced yield accepted: %v", err)
-	}
 	// A resume may share its pause's generation; its replay is also a no-op.
 	for _, path := range []string{"resume", "control/resume"} {
-		got, err := call(path, ResumeJobRequest{IfRevision: 1, ControlGeneration: 3})
+		got, err := call(path, ResumeJobRequest{IfRevision: revision(1), ControlGeneration: 3})
 		if err != nil || got.State != "queued" || got.PauseRevision != 2 || *got.Control != (JobControl{Generation: 3, Action: "resume", Revision: 2}) {
 			t.Fatalf("%s: %+v %v", path, got, err)
 		}
 	}
 	// Resuming runnable work seals the generation without touching its window.
-	if got, err := call("resume", ResumeJobRequest{IfRevision: 2, ControlGeneration: 5}); err != nil || got.State != "queued" || got.PauseRevision != 3 {
+	if got, err := call("resume", ResumeJobRequest{IfRevision: revision(2), ControlGeneration: 5}); err != nil || got.State != "queued" || got.PauseRevision != 3 {
 		t.Fatalf("seal: %+v %v", got, err)
 	}
 	if err := client.Call(t.Context(), "POST", "/api/jobs/control/cancel-by-key", CancelSubmissionRequest{Project: s.Project, SubmissionKey: s.SubmissionKey}, nil); err != nil {
 		t.Fatal(err)
 	}
-	_, err = call("resume", ResumeJobRequest{IfRevision: 3, ControlGeneration: 6})
+	_, err = call("resume", ResumeJobRequest{IfRevision: revision(3), ControlGeneration: 6})
 	pauseError(t, err, "job_control_cancelled")
+}
+
+// Fenced requests keep the previous release's validation: each request below
+// was refused with 400 or 404 there and must not change the job here.
+func TestJobPauseFencedRefusals(t *testing.T) {
+	q, clock := fixture(t)
+	server := httptest.NewServer(API{Queue: q, Token: "test"}.Handler())
+	defer server.Close()
+	client := Client{URL: server.URL, Token: "test"}
+	s := spec("experiment")
+	j := submit(t, q, s)
+	attempt := 0
+	hold := PauseJobRequest{Project: s.Project, Reason: "hold", IfAttempt: &attempt, ControlGeneration: 7}
+	if err := client.Call(t.Context(), "POST", "/api/jobs/"+j.ID+"/pause", hold, nil); err != nil {
+		t.Fatal(err)
+	}
+	until := clock.Now().Add(time.Hour)
+	timed := hold
+	timed.Until = &until
+	yield := hold
+	yield.Yield, yield.ConfirmRestart = true, true
+	unfenced := hold
+	unfenced.ControlGeneration = 0
+	for _, tc := range []struct {
+		name, path string
+		body       any
+		status     int
+	}{
+		{"control pause without generation", "control/pause", unfenced, 400},
+		{"control pause with omitted generation", "control/pause", map[string]any{"project": s.Project, "reason": "hold", "if_attempt": 0}, 400},
+		{"control resume with generation 0", "control/resume", ResumeJobRequest{IfRevision: revision(1)}, 400},
+		{"fenced resume without if_revision", "resume", map[string]any{"control_generation": 8}, 400},
+		{"fenced resume with null if_revision", "resume", map[string]any{"control_generation": 8, "if_revision": nil}, 400},
+		{"control resume without if_revision", "control/resume", map[string]any{"control_generation": 8}, 400},
+		{"same-generation pause with a later until", "pause", timed, 400},
+		{"fenced pause with until", "control/pause", PauseJobRequest{Project: s.Project, Reason: "timed", IfAttempt: &attempt, ControlGeneration: 8, Until: &until}, 400},
+		{"fenced yield", "pause", yield, 400},
+		{"fenced pause by ID prefix", "prefix:pause", PauseJobRequest{Project: s.Project, Reason: "hold", IfAttempt: &attempt, ControlGeneration: 8}, 404},
+		{"fenced resume by ID prefix", "prefix:resume", ResumeJobRequest{IfRevision: revision(1), ControlGeneration: 8}, 404},
+	} {
+		id, path := j.ID, tc.path
+		if rest, ok := strings.CutPrefix(path, "prefix:"); ok {
+			id, path = j.ID[:8], rest
+		}
+		err := client.Call(t.Context(), "POST", "/api/jobs/"+id+"/"+path, tc.body, nil)
+		var api *HTTPError
+		if !errors.As(err, &api) || api.Status != tc.status {
+			t.Fatalf("%s: want %d, got %v", tc.name, tc.status, err)
+		}
+		if got := job(t, q, j.ID); got.State != "paused" || got.PauseRevision != 1 || got.Pause.Until != nil || *got.Control != (JobControl{Generation: 7, Action: "pause", Revision: 1}) {
+			t.Fatalf("%s changed the hold: %+v %+v", tc.name, got.Pause, got.Control)
+		}
+	}
 }

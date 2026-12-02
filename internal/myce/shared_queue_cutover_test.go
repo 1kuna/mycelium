@@ -205,7 +205,7 @@ while :; do sleep 0.05; done`, "resume", phase}
 		t.Fatal(err)
 	}
 	held := proofJobState(t, c, job.ID, func(j *Job) bool { return j.State == "paused" })
-	if err := c.Call(ctx, http.MethodPost, "/api/jobs/"+job.ID+"/resume", ResumeJobRequest{IfRevision: held.PauseRevision}, nil); err != nil {
+	if err := c.Call(ctx, http.MethodPost, "/api/jobs/"+job.ID+"/resume", ResumeJobRequest{IfRevision: &held.PauseRevision}, nil); err != nil {
 		t.Fatal(err)
 	}
 	done, err = c.Wait(ctx, job.ID)
