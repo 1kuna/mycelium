@@ -1286,38 +1286,6 @@
       ],
       "type": "object"
     },
-    "CompletionState": {
-      "properties": {
-        "collected_at": {
-          "format": "date-time",
-          "type": "string"
-        },
-        "delivered_at": {
-          "format": "date-time",
-          "type": "string"
-        },
-        "delivery_id": {
-          "type": "string"
-        },
-        "placement_claim": {
-          "type": "string"
-        },
-        "superseded_by": {
-          "type": "string"
-        },
-        "webhook_failures": {
-          "type": "integer"
-        },
-        "webhook_retry_at": {
-          "format": "date-time",
-          "type": "string"
-        },
-        "webhook_target": {
-          "type": "string"
-        }
-      },
-      "type": "object"
-    },
     "Copy": {
       "properties": {
         "allocated_devices": {
@@ -3363,10 +3331,6 @@
           "type": "boolean",
           "x-contract": "stable"
         },
-        "completion": {
-          "$ref": "#/$defs/CompletionState",
-          "x-contract": "diagnostic"
-        },
         "control": {
           "$ref": "#/$defs/JobControl",
           "description": "Last committed fenced operation. Compare its revision with the current pause_revision to reconcile a retry. Omitted before the first fenced operation.",
@@ -3727,6 +3691,11 @@
             "object",
             "null"
           ],
+          "x-contract": "diagnostic"
+        },
+        "notify": {
+          "$ref": "#/$defs/NotifyStatus",
+          "description": "Completion webhook delivery for a job submitted with --notify: the registered receiver name and delivery state, never its URL. A failing or failed delivery also sets finding when no other finding applies.",
           "x-contract": "diagnostic"
         },
         "oom_capacity": {
@@ -5087,6 +5056,35 @@
       "required": [
         "name",
         "command"
+      ],
+      "type": "object"
+    },
+    "NotifyStatus": {
+      "properties": {
+        "delivered_at": {
+          "format": "date-time",
+          "type": "string"
+        },
+        "error": {
+          "type": "string"
+        },
+        "failures": {
+          "type": "integer"
+        },
+        "retry_at": {
+          "format": "date-time",
+          "type": "string"
+        },
+        "state": {
+          "type": "string"
+        },
+        "target": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "target",
+        "state"
       ],
       "type": "object"
     },

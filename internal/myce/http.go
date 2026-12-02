@@ -115,7 +115,7 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 	a.registerFleetUpgrade(mux)
 	a.registerDevClock(mux)
 	mux.HandleFunc("POST /api/files/result", a.deliveryResultHandler)
-	a.registerCompletions(mux)
+	a.registerNotifyReceivers(mux)
 	a.registerRecoveredResults(mux)
 	a.registerHostMaintenance(mux)
 	a.registerDeviceMaintenance(mux)
@@ -319,15 +319,10 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 		// Freshness is the age of the committed state this receipt projects.
 		reply := struct {
 			*Job
-			Spec       replySpec          `json:"spec"`
-			Completion *CompletionState   `json:"completion"`
-			Freshness  *SnapshotFreshness `json:"freshness,omitempty"`
+			Spec      replySpec          `json:"spec"`
+			Freshness *SnapshotFreshness `json:"freshness,omitempty"`
 		}{Job: j, Freshness: freshness}
 		if j != nil {
-			reply.Completion = j.Completion
-			if reply.Completion == nil {
-				reply.Completion = &CompletionState{}
-			}
 			reply.Spec.Spec = j.Spec
 		}
 		respondOperation(w, reply, err, "status_unavailable")
@@ -381,6 +376,7 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 		j, err := a.Queue.submitWithDeadlineGuidance(ctx, request.Spec)
 		if j != nil {
 			j.LedgerEntries = nil
+			publicCompletion(j)
 		}
 		respondOperation(w, j, err, "job_submit_failed")
 	}
@@ -1110,9 +1106,6 @@ func (c Client) callOnceShared(ctx context.Context, method, path string, in, out
 	fileStoreSubmissionHeaders(ctx, req)
 	if path == completionSubmitPath {
 		req.Header.Set(completionTargetHeader, CompletionTarget(ctx))
-	}
-	if wait, ok := in.(WaitRequest); ok && wait.Collect {
-		req.Header.Set(completionCollectHeader, "1")
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("User-Agent", "myce/"+BuildVersion)

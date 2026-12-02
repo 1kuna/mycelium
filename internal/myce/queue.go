@@ -69,6 +69,8 @@ type state struct {
 	HostInterruptions      map[string]hostInterruptions   `json:"host_interruptions,omitempty"`
 	FleetSuperseded        []fleetAbandoned               `json:"fleet_superseded,omitempty"`
 	ProductionLeases       map[string]ProductionLease     `json:"production_leases,omitempty"`
+	// Project completion receivers by project/name. URLs are secrets.
+	NotifyReceivers map[string]notifyReceiver `json:"notify_receivers,omitempty"`
 
 	// Positive orphan eligibility, persisted with the existing queue state.
 	// Zero time means an input upload has not finished publication yet.
@@ -192,8 +194,7 @@ type Queue struct {
 	requestHealthAt                 time.Time
 	healthStoreProbe                checkpointAvailability
 	healthNotifier                  string
-	completionWebhooks              map[string]map[string]string // Immutable operator configuration, never stored in a job.
-	completionPending               map[string]struct{}          // Terminal jobs with a pending queue webhook, protected by q.mu.
+	completionPending               map[string]struct{} // Terminal jobs with an undelivered queue webhook, protected by q.mu.
 	healthStorageDelay              time.Duration
 	fleetRuntimeMu                  sync.Mutex // Runtime observation and committed instruction eligibility.
 	fleetQueue                      *fleetQueueRuntime
@@ -936,8 +937,8 @@ func (q *Queue) submitContext(ctx context.Context, s Spec, committed func()) (_ 
 			out.SubmissionReused = true
 			return nil
 		}
-		if target != "" && q.completionWebhooks[s.Project][target] == "" {
-			return &HTTPError{Status: 400, Code: "completion_target_unknown", Message: "completion target is not registered for the submitting project"}
+		if _, ok := q.s.NotifyReceivers[notifyReceiverID(s.Project, target)]; target != "" && !ok {
+			return &HTTPError{Status: 400, Code: "completion_target_unknown", Message: "no receiver with this name is registered for the submitting project; register one with myce notify set"}
 		}
 		if s.StartBy != nil && s.StartBy.Before(q.clock.Now()) {
 			return rejectFieldRule("job_deadline_invalid", errors.New("start_by is already past"))

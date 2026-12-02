@@ -22,6 +22,7 @@ type CompactStatus struct {
 	Alerts        []StatusAlertGroup   `json:"alert_groups,omitempty"`
 	Leases        []StatusLease        `json:"production_leases,omitempty"`
 	NotQuiescent  []StatusQuiescence   `json:"not_quiescent,omitempty"`
+	Notify        []StatusNotify       `json:"notify_failures,omitempty"`
 	AlertDelivery *HealthAlertDelivery `json:"health_alert_delivery,omitempty"`
 	FleetUpgrade  []string             `json:"fleet_upgrade,omitempty"`
 	HostStates    map[string]string    `json:"host_states,omitempty"`
@@ -116,7 +117,7 @@ func NewCompactStatus(s Snapshot) CompactStatus {
 	c.QueueCapabilities = s.QueueCapabilities
 	c.QueueRuntime = s.QueueRuntime
 	if s.Summary != nil {
-		c.RetainedJobs, c.Alerts, c.Leases, c.NotQuiescent = s.Summary.RetainedJobs, s.Summary.Alerts, s.Summary.Leases, s.Summary.NotQuiescent
+		c.RetainedJobs, c.Alerts, c.Leases, c.NotQuiescent, c.Notify = s.Summary.RetainedJobs, s.Summary.Alerts, s.Summary.Leases, s.Summary.NotQuiescent, s.Summary.Notify
 	}
 	if d := s.HealthAlertDelivery; d != nil && d.Pending > 0 {
 		c.AlertDelivery = d
@@ -254,6 +255,9 @@ func (c CompactStatus) Lines(full bool) []string {
 			hosts = "holds " + strings.Join(l.Hosts, ", ")
 		}
 		out = append(out, fmt.Sprintf("production lease %s/%s: expires %s; %s", l.Project, l.Key, l.ExpiresAt.UTC().Format(time.RFC3339), hosts))
+	}
+	for _, n := range c.Notify {
+		out = append(out, fmt.Sprintf("notify %s job %s (%s): %s", n.Target, ShortID(n.JobID), n.Project, n.Finding.Text()))
 	}
 	for _, h := range c.NotQuiescent {
 		var parts []string

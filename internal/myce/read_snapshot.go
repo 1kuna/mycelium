@@ -901,6 +901,7 @@ type committedReadCapture struct {
 	fresh         map[string]readFreshness
 	retained      int                 // jobs plus calls, for the compact summary
 	delivery      HealthAlertDelivery // counts over retained health events
+	notify        []StatusNotify      // failing completion notifications
 }
 
 func (q *Queue) freezeReadCapture() *committedReadCapture {
@@ -931,7 +932,7 @@ func (q *Queue) freezeReadCapture() *committedReadCapture {
 	}
 	return &committedReadCapture{generation: generation, models: models, environments: environments, runtime: runtime, source: source,
 		contactInputs: q.captureContactInputs(source.clock), ledgers: ledgers, fresh: fresh,
-		retained: len(q.s.Jobs) + len(q.calls), delivery: *q.healthAlertDelivery()}
+		retained: len(q.s.Jobs) + len(q.calls), delivery: *q.healthAlertDelivery(), notify: q.notifyFailures()}
 }
 
 // Reference walks, cancellation, capacity scans and recursive copying run on

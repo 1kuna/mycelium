@@ -20,7 +20,6 @@ type QueueServiceConfig struct {
 	FileStoreBytes, FileStoreProductionReserve, UploadSpoolBytes                    int64
 	IdentityDir, DiscoveryListen, DebugListen, HealthNotify                         string
 	ServiceConfigPath, HostConfigPath, ProjectConfigPath                            string
-	CompletionWebhooksPath                                                          string
 	ReleaseManifest, ReleaseKey, ReleaseURL, ReleaseCA                              string
 	SharedAuthority, SharedAuthorityPasswordFile                                    string
 	Discovery, NASConfigured, AllowReleaseDowngrade, CommitUnderLock                bool
@@ -74,9 +73,6 @@ func (c QueueServiceConfig) Serve(ctx context.Context, out, errOut io.Writer) er
 	// The single queue applies these settings once. A shared member
 	// applies them to the queue that each of its coordinator turns opens.
 	configureQueue := func(ctx context.Context, q *Queue, shared bool) (err error) {
-		if err = q.ConfigureCompletionWebhooks(c.CompletionWebhooksPath); err != nil {
-			return err
-		}
 		if err = q.ConfigureHealthNotifier(ctx, c.HealthNotify); err != nil {
 			return err
 		}

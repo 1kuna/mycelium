@@ -23,7 +23,7 @@ class BatchWaitTests(unittest.TestCase):
                         body = json.loads(request.data)
                         self.assertEqual(body["ids"], ids)
                         self.assertNotIn("collect", body)  # Previous queues reject unknown JSON fields.
-                        self.assertEqual(request.get_header("X-myce-collect-completion"), "1")
+                        self.assertIsNone(request.get_header("X-myce-collect-completion"))
                         self.assertEqual(body["after"], {} if not batches else dict.fromkeys(ids, 1))
                         batches.append(body)
                         state = "succeeded" if len(batches) == 6 else "running"

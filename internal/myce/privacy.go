@@ -204,6 +204,7 @@ func statusJobValue(job *Job) Job {
 	j.ExecutionCause = safeRuntimeCause(j.ExecutionCause)
 	j.CleanupCause = safeRuntimeCause(j.CleanupCause)
 	j.Finding = jobFinding(j)
+	publicCompletion(j)
 	if strings.HasPrefix(j.Reason, "hypha waiting: ") {
 		j.Reason = "hypha waiting: " + availabilityWords(strings.TrimPrefix(j.Reason, "hypha waiting: "))
 	}

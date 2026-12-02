@@ -169,18 +169,38 @@ submits. See the [fresh-project journey](../skills/mycelium/setup-project.md#try
 
 ## Completion notification
 
-Submit with `myce run --entry NAME --notify TARGET` (or `MYCE_NOTIFY`) and
-keep the returned job ID. The target must be registered for the job's project.
-The queue posts the terminal event and retries receiver failures with the same
-`delivery_id`. See the [T3 binding guide](../skills/mycelium/t3-binding.md).
-Fetch verified outputs with `myce result JOB_ID --out DIR`.
+The queue's completion webhook is the one notification path. A project
+registers its receiver once, then submits with
+`myce run --entry NAME --notify TARGET` (or `MYCE_NOTIFY`) and keeps the
+returned job ID. The queue posts the terminal event and retries receiver
+failures with the same `delivery_id`. See the
+[T3 binding guide](../skills/mycelium/t3-binding.md). Fetch verified outputs
+with `myce result JOB_ID --out DIR`.
 
-The queue operator supplies `--completion-webhooks FILE` or
-`MYCE_COMPLETION_WEBHOOKS` pointing to a private JSON file, nested by project
-and target name, with one HTTPS bearer URL per target. Use mode `0600` or
-`0400`. For a shared queue, provision the same bindings on eligible
-coordinator hosts. Use a new name when changing the receiving thread, and
-keep the old binding while its jobs can still complete.
+```sh
+myce notify set TARGET --project PROJECT < receiver-url-file
+```
+
+The URL is read from stdin and is a secret: the queue stores it in queue
+state, accepts it only after a canary POST (`"status": "canary"`) gets a 2xx
+answer, and never returns, logs or renders it. Running the command again
+with the same name rotates the URL and redelivers that receiver's failed
+notifications with their original `delivery_id`. Receivers must be HTTPS;
+plain HTTP is accepted only on loopback for laptop tests. A project
+credential with `control` can register only its own project's receivers.
+
+A failing delivery shows on the job as `notify` (state `retrying` or, after
+five attempts, `failed`) and as a `notify_retrying` or `notify_failed`
+finding, and `myce status` lists it under `notify_failures` until the owner
+fixes the receiver. A job whose target was never registered fails the same
+way with `receiver_not_registered`.
+
+Clients from before the queue webhook ran a local notifier executable from
+`--notify PATH`. The queue still accepts their submissions and `/api/wait`
+calls; it no longer offers the claim protocol, so such a client runs its
+notifier itself after it sees the job finish, without queue deduplication or
+placement-blocked alerts. Switch those projects to a registered receiver.
+`--completion-webhooks` is retired; the queue ignores it with a notice.
 
 ## Queue health notification
 

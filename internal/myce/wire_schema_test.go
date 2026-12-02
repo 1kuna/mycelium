@@ -79,6 +79,10 @@ func generatedJobSchema(t *testing.T) []byte {
 	binding["execution"].(map[string]any)["description"] = "Immutable producing child job ID and accepted attempt for a selected-piece edge; zero value for a whole-parent edge."
 	binding["executions"].(map[string]any)["description"] = "Whole-parent edge: accepted producing executions keyed by mapped producer piece. Immutable across retry and restart."
 	job := defs["Job"].(map[string]any)["properties"].(map[string]any)
+	// The stored webhook binding never leaves the queue; replies carry notify.
+	delete(job, "completion")
+	delete(defs, "CompletionState")
+	job["notify"].(map[string]any)["description"] = "Completion webhook delivery for a job submitted with --notify: the registered receiver name and delivery state, never its URL. A failing or failed delivery also sets finding when no other finding applies."
 	release := job["execution_release"].(map[string]any)
 	release["enum"] = []string{"pending", "confirmed", "not_applicable"}
 	release["description"] = "Single-job read of aggregate execution and stage custody. Pending means custody remains, confirmed means an attempted scope has cleared, and not_applicable means there is no pending custody or recorded attempt."
