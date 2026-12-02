@@ -7,9 +7,10 @@ import (
 
 // Work that Mycelium itself stopped (planned host or device maintenance, a
 // rollout drain or a critical update) was already running ahead of everything
-// still queued. It keeps that place within its tier: it ranks ahead of the
-// tier's other queued work, ahead of the fair turn too, and resumes among
-// themselves age from first submission. Higher tiers still outrank it.
+// still queued. It keeps that place among equal ranks of its tier: it goes
+// ahead of their other queued work, ahead of the fair turn too, and resumes
+// among themselves age from first submission. Higher tiers and higher-ranked
+// projects still outrank it (MY-70).
 func maintenanceResume(j *Job) bool {
 	return j.MaintenanceResume != nil && j.State == "queued"
 }

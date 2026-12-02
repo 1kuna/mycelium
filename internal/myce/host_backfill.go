@@ -161,10 +161,12 @@ func (q *Queue) hostBackfillFences(scan *placementScan) map[string]*hostBackfill
 
 // Host RAM is shared by CPU and device views. Apply accelerator-first backfill
 // ordering consistently on both, including CPU maintenance resumes. Resume
-// promotion must not refill the RAM a queued accelerator needs. Tiers and an
-// already selected preemption release retain their existing precedence.
+// promotion must not refill the RAM a queued accelerator needs. Tiers, project
+// rank (MY-70) and an already selected preemption release retain their
+// existing precedence: accelerator-first applies only between equal ranks.
 func (q *Queue) hostBackfillBefore(a, b *Job, m *Machine) bool {
-	if q.comparePriority(a.Spec, b.Spec) == 0 && (a.PreemptionPlacement != nil) == (b.PreemptionPlacement != nil) && a.Spec.Needs.cpuOnly() != b.Spec.Needs.cpuOnly() {
+	if q.comparePriority(a.Spec, b.Spec) == 0 && q.weight(a.Spec.Project) == q.weight(b.Spec.Project) &&
+		(a.PreemptionPlacement != nil) == (b.PreemptionPlacement != nil) && a.Spec.Needs.cpuOnly() != b.Spec.Needs.cpuOnly() {
 		return !a.Spec.Needs.cpuOnly()
 	}
 	return q.plannerPrecedes(a, b, m)

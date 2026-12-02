@@ -347,3 +347,76 @@ func (suite suite) rankOrder(t *testing.T) {
 		})
 	}
 }
+
+func rankHostNamed(name string) rankHost {
+	for _, h := range rankHosts() {
+		if h.name == name {
+			return h
+		}
+	}
+	panic("no rank host " + name)
+}
+
+// rankPaths covers placement paths outside the planner's offer order that
+// must still follow rank: host backfill heads, preparation turns and resumes
+// after Mycelium's own maintenance.
+func (suite suite) rankPaths(t *testing.T) {
+	t.Run("accelerator backfill preference does not outrank a higher-ranked CPU job", func(t *testing.T) {
+		// On a unified-memory CUDA host, accelerator work goes first only
+		// between equal ranks. A lower-ranked CUDA job taking one core would
+		// keep a ready higher-ranked job that needs every core waiting.
+		h := rankHostNamed("unified-memory CUDA")
+		f := suite.newScenarioFleet(t)
+		f.rankFleet(h)
+		low := f.rankJobs(h.unit, rankLow, "cuda-low", 1)
+		high := f.rankJobs(rankCPU(16), rankHigh, "all-cores-high", 1)
+		running := f.fill(h.role)
+		f.expectRunning(h.role, running, high...)
+		f.finishAll(h.role, running)
+		f.expectRunning(h.role, f.fill(h.role), low...)
+	})
+	t.Run("preparation follows rank across a worker's targets", func(t *testing.T) {
+		// A worker has one build turn shared by its CPU and card views. It
+		// goes to the higher-ranked demand whichever view that demand needs.
+		h := rankHostNamed("discrete CUDA")
+		f := suite.newScenarioFleet(t)
+		builder := h.machine()
+		builder.EnvironmentBuilder = true
+		f.workers[h.role] = builder
+		f.check(h.role)
+		f.setWeights(map[string]float64{rankHigh: 4, rankLow: 1})
+		cold := func(spec Spec, label, pin string) *Job {
+			spec.Environment = &Environment{Backend: "uv", LockFile: "requirements.txt", Python: "3.12",
+				Files: map[string][]byte{"requirements.txt": []byte(pin + "\n")}}
+			return f.rankJob(spec, label)
+		}
+		low := cold(rankCPU(4)(rankLow), "cpu-low", "fixture-low==1.0.0")
+		f.advance(time.Second)
+		high := cold(h.unit(rankHigh), "card-high", "fixture-high==1.0.0")
+		reply := f.check(h.role)
+		if len(reply.EnvironmentPlan) != 1 || reply.EnvironmentPlan[0].Launch.Demand != high.ID {
+			t.Fatalf("expected the higher-ranked demand's preparation, got %+v (low %s, high %s)", reply.EnvironmentPlan, low.ID, high.ID)
+		}
+	})
+	t.Run("a maintenance resume does not outrank higher-ranked work", func(t *testing.T) {
+		// Work Mycelium stopped for its own maintenance keeps its place
+		// among equal ranks, not ahead of a higher-ranked waiting job.
+		h := rankHostNamed("CPU only")
+		f := suite.newScenarioFleet(t)
+		f.rankFleet(h)
+		resumed := f.rankJobs(h.wide, rankLow, "resumed-low", 1)
+		running := f.fill(h.role)
+		f.expectRunning(h.role, running, resumed...)
+		path := "/api/hosts/" + string(h.role) + "/maintenance"
+		f.call(path, map[string]any{"action": "disable", "stop": true}, nil)
+		f.stop(running[0], h.role)
+		f.call("/api/workers/complete", scenarioResult(running[0]), nil)
+		f.expect(resumed[0].ID, "queued", "")
+		high := f.rankJobs(h.wide, rankHigh, "high", 1)
+		f.call(path, map[string]any{"action": "resume"}, nil)
+		running = f.fill(h.role)
+		f.expectRunning(h.role, running, high...)
+		f.finishAll(h.role, running)
+		f.expectRunning(h.role, f.fill(h.role), resumed...)
+	})
+}
