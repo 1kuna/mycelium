@@ -45,7 +45,7 @@ func (q *Queue) fileGenerationCopy(j *Job, p checkpointPublication) ([]string, b
 		(j.State != "running" && j.State != "stopping") {
 		return nil, false
 	}
-	if !j.Spec.localFiles() && (!p.Migration || !j.CheckpointMigration || j.StartedAt != nil || j.State != "running") {
+	if !j.Spec.localFiles() && (!p.Migration || !j.CheckpointMigration || !p.Direct && (j.StartedAt != nil || j.State != "running")) {
 		return nil, false
 	}
 	if m := q.s.Machines[p.Machine]; m == nil || m.Session != p.Session {

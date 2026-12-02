@@ -656,7 +656,7 @@ func (a *attemptSupervisor) run(ctx context.Context) {
 							}
 						}
 					}
-				} else if activeJob.FileTransport && report.Progress > s.fileGeneration {
+				} else if activeJob.FileTransport && report.Started && (report.Progress > s.fileGeneration || activeJob.CheckpointMigration && s.fileGeneration == 0) {
 					value := *s.state.Job
 					published, e := s.fileProgress.run(attemptCheckpoint(value), func() (int64, error) {
 						return w.publishRunningFileCheckpoint(ioCtx, value, s.dir)

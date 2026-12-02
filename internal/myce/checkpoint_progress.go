@@ -1,9 +1,11 @@
 package myce
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -145,6 +147,23 @@ func (s *workerStore) checkpointReport(w Worker, j Job, recovery, final bool) (i
 		view := checkpointAppDirectory(j)
 		return s.nasProgress.run(view, func() (int64, error) { return localFirstProgress(view) })
 	}
+	if j.LegacyCheckpointLayout == implicitCheckpointLayout && !final {
+		// The legacy writer advances its own view. The canonical marker
+		// advances only when publication captures that view.
+		view := checkpointAppDirectory(j)
+		return s.nasProgress.read(w.Clock, w.Interval, view, func() (int64, error) {
+			legacy, err := scanCheckpointProgressContext(context.Background(), view, false, filepath.WalkDir, true)
+			if err != nil {
+				return legacy, err
+			}
+			marker, err := readTimedFileGeneration(path)
+			next := marker.Checkpoint.Number
+			if previous := marker.Checkpoint.LegacyNumber; previous != nil && legacy > *previous && next < math.MaxInt64 {
+				next = max(legacy, next+1)
+			}
+			return next, err
+		})
+	}
 	if j.Spec.localFiles() {
 		return s.nasProgress.run(path, func() (int64, error) {
 			save, err := readFileGeneration(path)
@@ -155,7 +174,7 @@ func (s *workerStore) checkpointReport(w Worker, j Job, recovery, final bool) (i
 		return s.nasProgress.run(path, func() (int64, error) { return localFirstProgress(path) })
 	}
 	if j.FileTransport { // Local disk; retain existing portable capture behavior.
-		return s.nasProgress.read(w.Clock, w.Interval, path)
+		return s.nasProgress.read(w.Clock, w.Interval, path, func() (int64, error) { return checkpointProgress(path) })
 	}
 	if !recovery && !final {
 		if save := s.nasProgress.localSignal(checkpointSignalFile(s.dir, j)); save != nil {
@@ -175,7 +194,7 @@ func (s *workerStore) checkpointReport(w Worker, j Job, recovery, final bool) (i
 	})
 }
 
-func (n *checkpointProgressReader) read(clock Clock, period time.Duration, path string) (int64, error) {
+func (n *checkpointProgressReader) read(clock Clock, period time.Duration, path string, scan func() (int64, error)) (int64, error) {
 	n.readMu.Lock()
 	defer n.readMu.Unlock()
 	now := clock.Now()
@@ -197,11 +216,10 @@ func (n *checkpointProgressReader) read(clock Clock, period time.Duration, path 
 	if !exists || !observation.pending {
 		observation.until = now.Add(period)
 	}
-	scan := n.scan
-	if scan == nil {
-		scan = checkpointProgress
+	if n.scan != nil {
+		scan = func() (int64, error) { return n.scan(path) }
 	}
-	value, err := n.run(path, func() (int64, error) { return scan(path) })
+	value, err := n.run(path, scan)
 	observation.pending = errors.Is(err, errCheckpointIOPending)
 	if !observation.pending {
 		observation.value, observation.err = value, err

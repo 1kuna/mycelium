@@ -75,8 +75,8 @@ func writeCheckpointAck(root, protocol string, save FileCheckpoint) error {
 	return jobfiles.WriteGenerationAck(root, protocol, jobFileGeneration(save))
 }
 
-// CheckpointMirror retains accepted-generation custody independently of compute
-// and later attempts. The output publisher owns all NAS syscalls and receipts.
+// CheckpointMirror retains NAS custody independently of compute and later
+// attempts. The queue accepts the generation after its NAS copy verifies.
 type CheckpointMirror struct {
 	Checkpoint FileCheckpoint  `json:"checkpoint"`
 	Delivery   *OutputDelivery `json:"delivery"`
@@ -94,14 +94,29 @@ func (q *Queue) acceptCheckpointMirror(j *Job, p checkpointPublication) error {
 		}
 		return nil
 	}
-	rel, err := filepath.Rel(q.root, j.Checkpoint)
-	if err != nil || !safeRelative(filepath.ToSlash(rel)) {
-		return ErrStale
+	m, err := q.newCheckpointMirror(j, p)
+	if err != nil {
+		return err
 	}
-	prefix := filepath.ToSlash(filepath.Join(rel, "local-first", strconv.FormatInt(p.Checkpoint.Generation, 10)))
 	if j.CheckpointMirrors == nil {
 		j.CheckpointMirrors = map[string]*CheckpointMirror{}
 	}
+	j.CheckpointMirrors[key] = m
+	return nil
+}
+
+func (q *Queue) newCheckpointMirror(j *Job, p checkpointPublication) (*CheckpointMirror, error) {
+	rel, err := filepath.Rel(q.root, j.Checkpoint)
+	if err != nil || !safeRelative(filepath.ToSlash(rel)) {
+		return nil, ErrStale
+	}
+	storage := "local-first"
+	if p.Direct {
+		// Legacy discovery skips output at the job root. An unaccepted NAS
+		// publication must never be selected as a legacy resume source.
+		storage = "output/.myce-checkpoints"
+	}
+	prefix := filepath.ToSlash(filepath.Join(rel, storage, strconv.FormatInt(p.Checkpoint.Generation, 10)))
 	protocol := j.Spec.checkpointProtocol()
 	if p.Migration {
 		protocol = localFilesProtocol
@@ -112,8 +127,7 @@ func (q *Queue) acceptCheckpointMirror(j *Job, p checkpointPublication) error {
 	}
 	view := checkpointMirrorJob(j, m)
 	m.Delivery.ManifestSHA256 = deliveryDigest(*view)
-	j.CheckpointMirrors[key] = m
-	return nil
+	return m, nil
 }
 func checkpointMirrorKey(attempt int, generation int64) string {
 	return strconv.Itoa(attempt) + "-" + strconv.FormatInt(generation, 10)
