@@ -17,11 +17,24 @@ func maintenanceMachines() (Machine, Machine) {
 	return a, b
 }
 
+// Host off never stops started work, so a planned stop of the started attempt
+// comes from a critical upgrade's deadline on the host's obligations.
 func maintenanceChange(t *testing.T, q *Queue, action string, stop bool) HostMaintenanceStatus {
 	t.Helper()
-	status, err := q.ChangeHostMaintenance("host", HostMaintenanceRequest{Action: action, Stop: stop})
+	status, err := q.ChangeHostMaintenance("host", HostMaintenanceRequest{Action: action})
 	if err != nil {
 		t.Fatal(err)
+	}
+	if stop {
+		if err := q.update(func() error {
+			deadline := q.clock.Now().Add(StopGrace)
+			for _, p := range q.hostObligations("host") {
+				q.maintainHostObligationFor(p, &deadline, causeUpgrade)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
 	}
 	return status
 }

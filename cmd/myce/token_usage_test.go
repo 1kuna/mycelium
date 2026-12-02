@@ -30,9 +30,12 @@ func TestCommandUsageDoesNotExposeSecrets(t *testing.T) {
 		"invite", "install worker", "install queue", "uninstall",
 		"file put", "file get", "model fetch", "model sync", "fleet lease", "credential issue",
 		"extension add", "extension list", "extension setup", "extension check",
-		"host drain", "host disable", "host resume", "host status", "host budget",
-		"exclude add", "exclude remove", "exclude list",
+		"host off", "host on", "host status", "host budget",
+		"host drain", "host disable", "host resume", "host device disable",
+		"exclude add", "exclude remove", "exclude list", "device clear-quarantine",
 	}
+	removedHostControl := map[string]bool{"disable": true, "enable": true, "host drain": true, "host disable": true, "host resume": true,
+		"host device disable": true, "exclude add": true, "exclude remove": true, "exclude list": true, "device clear-quarantine": true}
 	for _, command := range commands {
 		for _, option := range []string{"-h", "--help", "--unknown-flag"} {
 			t.Run(command+"/"+option, func(t *testing.T) {
@@ -44,7 +47,11 @@ func TestCommandUsageDoesNotExposeSecrets(t *testing.T) {
 					}
 				}
 				// Removed under MY-69: refused by name, whatever the flags.
-				if code := map[string]string{"model": "model_endpoint_removed", "fleet": "production_lease_removed", "credential": "scoped_credential_removed"}[args[0]]; code != "" {
+				code := map[string]string{"model": "model_endpoint_removed", "fleet": "production_lease_removed", "credential": "scoped_credential_removed"}[args[0]]
+				if removedHostControl[command] {
+					code = "host_control_removed"
+				}
+				if code != "" {
 					var removed *myce.HTTPError
 					if !errors.As(err, &removed) || removed.Code != code {
 						t.Fatalf("expected %s, got %v", code, err)
@@ -52,18 +59,13 @@ func TestCommandUsageDoesNotExposeSecrets(t *testing.T) {
 					return
 				}
 				waitHelp := command == "wait" && option != "--unknown-flag"
-				retired := command == "disable" || command == "enable"
 				if err == nil && !waitHelp {
 					t.Fatal("expected help or flag error")
 				}
-				if option != "--unknown-flag" && !waitHelp && !retired && !errors.Is(err, flag.ErrHelp) {
+				if option != "--unknown-flag" && !waitHelp && !errors.Is(err, flag.ErrHelp) {
 					t.Fatalf("expected ErrHelp, got %T", err)
 				}
-				if retired {
-					if !strings.Contains(stdout+stderr, "retired host control; use myce host drain|disable|resume HOST") {
-						t.Fatal("missing retired-command diagnostic")
-					}
-				} else if !strings.Contains(stdout+stderr, "Usage of ") && !strings.Contains(stdout+stderr, "Usage: myce wait ") {
+				if !strings.Contains(stdout+stderr, "Usage of ") && !strings.Contains(stdout+stderr, "Usage: myce wait ") {
 					t.Fatal("command did not render flag usage")
 				}
 			})
