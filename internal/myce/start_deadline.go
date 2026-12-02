@@ -347,9 +347,6 @@ func (q *Queue) startPlacementRejection(j *Job) string {
 	if j.StartedAt == nil && q.sharedFileHold(j) {
 		return "checkpoint_store_unavailable"
 	}
-	if j.StartedAt == nil && measuredDarwinMemory(m) && !q.poolCustodyAllows(j, m) {
-		return "memory_pool_custody"
-	}
 	if j.StartedAt == nil && !j.Spec.Needs.cpuOnly() && q.deviceAdmissionBlocked(allocationMachine(m, j.AllocatedDevices)) {
 		return "device_disabled"
 	}

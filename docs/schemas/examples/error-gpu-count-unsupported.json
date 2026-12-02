@@ -1,4 +1,4 @@
 {
   "code": "gpu_count_unsupported",
-  "error": "an explicit GPU count above one is unsupported; a job's memory_gb decides its cards, and model servers use one card"
+  "error": "an explicit GPU count above one is unsupported; a job's measured card memory or min_device_memory_gb decides its cards"
 }

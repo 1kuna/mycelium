@@ -179,7 +179,6 @@ type Queue struct {
 	hostMemorySamples      map[string]map[attemptKey]hostMemorySample
 	hostMemoryLedgers      map[string]*HostMemoryLedger // Immutable after each refresh; shared by diagnostics.
 	memoryLedgerGeneration uint64
-	memoryAdmissionCapture *memoryAdmissionCapture // Only a writer's existing planning pass records comparisons.
 
 	// Built once on a read-only cancellation projection, never on the live queue.
 	cancellationMembersByParent map[string][]*Job
@@ -295,7 +294,6 @@ type Queue struct {
 	memoryEvidence        *memoryEvidence      // Immutable committed estimates and calibration.
 	memoryEvidencePending *memoryEvidence      // Staged with the result transaction.
 	poolLastStop          map[string]time.Time
-	memoryShadow          shadowQueueMonitor
 }
 
 func (q *Queue) capturedRead(id string) {
@@ -896,6 +894,8 @@ func (q *Queue) submitContext(ctx context.Context, s Spec, committed func()) (_ 
 	// Use the same execution adapter as the transaction, on an owned copy.
 	// Validation errors are handled below in their existing order; key replay
 	// and cancellation still win over all preparation failures.
+	// The fingerprint above keeps the submitted figures, so a replay matches.
+	declaredMemory := ignoreDeclaredMemory(&s)
 	prepared := cloneJob(&Job{Spec: s}).Spec
 	normalizationErr := normalizeResources(&prepared)
 	var executionErr error
@@ -907,11 +907,7 @@ func (q *Queue) submitContext(ctx context.Context, s Spec, committed func()) (_ 
 	// and live policy/custody fences still win over preparation failures.
 	var plainValidationErr error
 	if !s.extensionJob() {
-		validation := s
-		if validation.memoryOmitted() {
-			validation.Needs.Memory = "auto"
-		}
-		plainValidationErr = validation.Validate()
+		plainValidationErr = s.Validate()
 	}
 	var recipes map[string]EnvironmentRecipe
 	var frozenLock *EnvironmentLock
@@ -1002,9 +998,6 @@ func (q *Queue) submitContext(ctx context.Context, s Spec, committed func()) (_ 
 		}
 		if q.files != store || q.environmentRevision != environmentRevision {
 			return ErrStale
-		}
-		if err := q.defaultMemory(&s); err != nil {
-			return specRejection(err)
 		}
 		submitted := s
 		extensions, e := q.resolveExtensions(&s)
@@ -1121,7 +1114,7 @@ func (q *Queue) submitContext(ctx context.Context, s Spec, committed func()) (_ 
 		} else {
 			id = ID()
 		}
-		j := &Job{EntryCoverage: entryCoverage, CommandDiscovery: discovery, PriorityPolicy: q.priorityMatch(s), FileTransport: q.fileCheckpoints || s.localFirst(), Extensions: extensions, SidecarEnvironmentRecipes: sidecarRecipes, EnvironmentRecipes: recipes, ID: id, Spec: s, State: "queued", Queued: q.clock.Now(), WaitingSince: q.clock.Now(), Checkpoint: q.checkpointPath(id)}
+		j := &Job{MemoryDeclarationIgnored: declaredMemory, EntryCoverage: entryCoverage, CommandDiscovery: discovery, PriorityPolicy: q.priorityMatch(s), FileTransport: q.fileCheckpoints || s.localFirst(), Extensions: extensions, SidecarEnvironmentRecipes: sidecarRecipes, EnvironmentRecipes: recipes, ID: id, Spec: s, State: "queued", Queued: q.clock.Now(), WaitingSince: q.clock.Now(), Checkpoint: q.checkpointPath(id)}
 		if target != "" {
 			j.Completion = &CompletionState{WebhookTarget: target}
 		}
@@ -1150,13 +1143,6 @@ func (q *Queue) submitContext(ctx context.Context, s Spec, committed func()) (_ 
 		}
 		if s.ExtensionCheck != nil && s.ExtensionCheck.Timeout != "" {
 			initializeStartDeadline(j, j.Queued)
-		}
-		if submitted.Needs.Memory == "auto" {
-			// Capture only submitter hints, before recipe defaults can mask an
-			// undeclared first run. A non-nil empty hint explicitly means none.
-			hintSpec := submitted
-			_ = normalizeResources(&hintSpec) // submitted.Validate already checked it.
-			j.MemoryFallback = &SizeHint{MemoryGB: max(hintSpec.Needs.MemoryGB, submitted.SizeHint.MemoryGB), HostMemoryGB: max(hintSpec.Needs.HostMemoryGB, submitted.SizeHint.HostMemoryGB)}
 		}
 		if err := q.sharedInputCapacityRefusal(j); err != nil {
 			return err
@@ -1329,8 +1315,9 @@ func (q *Queue) requeue(j *Job, why string, chargeInfrastructure bool) {
 	j.Machine = ""
 	j.CPUDemand = nil
 	j.StorageEnvelope = nil
-	if pooledMemory(j) && j.MemoryFallback != nil {
-		j.Spec.Needs.HostMemoryGB, j.Spec.Needs.MemoryGB = j.MemoryFallback.HostMemoryGB, j.MemoryFallback.MemoryGB
+	if pooledMemory(j) {
+		// These carried the attempt's resolved E. The next attempt sizes anew.
+		j.Spec.Needs.HostMemoryGB, j.Spec.Needs.MemoryGB = 0, 0
 	}
 	j.Memory = nil
 	j.MemoryEnvelope = nil // Re-resolve variants and live sizing for every retry.
@@ -1352,14 +1339,10 @@ func (q *Queue) requeue(j *Job, why string, chargeInfrastructure bool) {
 		j.Reason = "failed after 3 infrastructure losses: " + why
 		return
 	}
-	j.LastMemoryAdmission = nil // Only an actual new wait episode clears the previous decision.
 	j.WaitingSince = q.clock.Now()
 	q.s.Front++
 	j.Front = q.s.Front
 	restoreCPUFallback(j)
-	if j.HostMemoryOverrideGB > 0 {
-		j.Spec.Needs.HostMemoryGB = j.HostMemoryOverrideGB
-	}
 	j.State = "queued"
 	if maintenance {
 		now := q.clock.Now()
@@ -1448,7 +1431,6 @@ func (q *Queue) maintainPass(plan bool) {
 	q.beginMaintenance()
 	q.maintenance.planned = plan
 	q.expireInventoryObservations()
-	defer q.captureMemoryAdmissions()()
 	q.maintainWallTimeLimits()
 	q.maintainFleetUpgrade()
 	q.maintainFileExpiry()
@@ -2905,9 +2887,6 @@ func (q *Queue) workerHasOtherAttempt(machine, session, job string, attempt int)
 // assign persists the exact target before delivering it through either wire form.
 func (q *Queue) assign(j *Job, m *Machine, scans ...*placementScan) Job {
 	_, relaxed := placementPreferences(q.touchJob(j.ID), m)
-	if !memoryHintsFit(j, m) {
-		relaxed = append(relaxed, "memory hints")
-	}
 	if !q.diskHintsFit(j, m) {
 		relaxed = append(relaxed, "disk hints")
 	}
@@ -2933,7 +2912,7 @@ func (q *Queue) assign(j *Job, m *Machine, scans ...*placementScan) Job {
 	j.Spec.Needs = selected.Spec.Needs
 	j.CPUDemand = selected.CPUDemand
 	j.CPUFallbackFrom = selected.CPUFallbackFrom
-	j.MemoryEnvelope, j.MemoryFallback = selected.MemoryEnvelope, selected.MemoryFallback
+	j.MemoryEnvelope = selected.MemoryEnvelope
 	j.Memory = selected.Memory
 	if selected.Batch != nil {
 		j.Batch = selected.Batch

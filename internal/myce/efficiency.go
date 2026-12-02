@@ -14,8 +14,6 @@ type EfficiencyReport struct {
 	Metrics      *EfficiencyMetrics    `json:"metrics,omitempty"`
 	Restrictions []ProjectRestrictions `json:"restrictions"`
 	Utilization  *UtilizationReport    `json:"utilization,omitempty"`
-	MemoryShadow []memoryShadowHost    `json:"memory_shadow,omitempty"`
-	ShadowWeek   *MemoryShadowWeek     `json:"memory_shadow_week,omitempty"`
 }
 
 // ProjectRestrictions carries the per-project count, including when a new CLI
@@ -48,10 +46,7 @@ func (q *Queue) prepareEfficiencyDiagnostics(ctx context.Context) (*efficiencyDi
 	if err != nil {
 		return nil, err
 	}
-	r := &EfficiencyReport{At: at, ShadowWeek: q.memoryShadow.week(at)}
-	if r.ShadowWeek != nil {
-		v.observeCurrentMemoryStops(r.ShadowWeek)
-	}
+	r := &EfficiencyReport{At: at}
 	pins := make(map[string]int)
 	for _, j := range v.s.Jobs {
 		if len(j.Spec.AllowedMachines)+len(j.Spec.ExcludedMachines) > 0 && !j.Spec.hardHostPin() {
@@ -60,12 +55,6 @@ func (q *Queue) prepareEfficiencyDiagnostics(ctx context.Context) (*efficiencyDi
 	}
 	for _, project := range slices.Sorted(maps.Keys(pins)) {
 		r.Restrictions = append(r.Restrictions, ProjectRestrictions{Project: project, UnjustifiedHostPins: pins[project]})
-	}
-	for _, id := range slices.Sorted(maps.Keys(v.s.Machines)) {
-		m := v.s.Machines[id]
-		if m.MemoryShadow != nil && !m.Gone && !v.unreported[id] && !v.workerSuspect(m, at) {
-			r.MemoryShadow = append(r.MemoryShadow, memoryShadowHost{Worker: id, Report: m.MemoryShadow})
-		}
 	}
 	snapshot, scan := v.buildPlacement(v.plannerReports(), make(map[plannerRoute]plannerOffer))
 	plan := planner.Place(snapshot, v.clock)

@@ -247,15 +247,8 @@ func (q *Queue) capReasonFor(j *Job, target *Machine) string {
 
 // A card group takes only work no single card holds. Decide that before the
 // costly placement checks, which every queued job would otherwise pay again
-// for each multi-card host. A declared plain need is final; learned and
-// extension needs are resolved for this target first.
+// for each multi-card host. Needs are resolved for this target first.
 func (q *Queue) mayNeedCards(j *Job, m *Machine) bool {
-	if !j.Spec.extensionJob() && j.Spec.Needs.Memory != "auto" {
-		_, hint := admissionMemoryHints(j)
-		if j.Spec.Needs.MinDeviceMemoryGB <= m.groupFloorGB && (hint <= m.groupFloorGB || hint > m.TotalMemoryGB) {
-			return false
-		}
-	}
 	for _, c := range q.memoryCandidates(j, m) {
 		if groupFits(c, m) && (c.MemoryEnvelope == nil || c.MemoryEnvelope.Refusal == "") {
 			return true

@@ -25,18 +25,15 @@ func TestProductionPauseHostResourcesAndResume(t *testing.T) {
 		t.Run(dimension, func(t *testing.T) {
 			q, clock := fixture(t)
 			m := productionPauseMachine()
-			low := cpuSpec(1, 16)
+			low := hardCPUSpec(1, 16)
 			low.Resumable = true
 			high := spec("production")
-			high.Needs.HostMemoryGB = 10.6
-			if dimension == "memory" {
-				high.Needs.MinHostMemoryGB = high.Needs.HostMemoryGB
-			}
+			high.Needs.MinHostMemoryGB = 10.6
 			if dimension == "cpu" {
-				low.Needs.CPUCores, low.Needs.MemoryGB = 8, 1
+				low.Needs.CPUCores, low.Needs.MinHostMemoryGB = 8, 1
 			} else if dimension == "device" {
 				low = spec("experiment")
-				low.Needs.HostMemoryGB, low.Needs.MemoryGB = 1, 30
+				low.Needs.MinHostMemoryGB, low.Needs.MinDeviceMemoryGB = 1, 30
 			}
 			victim := submit(t, q, low)
 			run := assignedJob(machineCheck(t, q, m))
@@ -111,18 +108,18 @@ func TestProductionPauseFencesBackfill(t *testing.T) {
 		t.Run(dimension, func(t *testing.T) {
 			q, clock := fixture(t)
 			m := productionPauseMachine()
-			low := cpuSpec(1, 16)
+			low := hardCPUSpec(1, 16)
 			high := spec("production")
-			high.Needs.HostMemoryGB = 10.6
+			high.Needs.MinHostMemoryGB = 10.6
 			if dimension == "memory" {
-				high.Needs.HostMemoryGB, high.Needs.MinHostMemoryGB = 20, 20
+				high.Needs.MinHostMemoryGB = 20
 			}
 			if dimension == "cpu" {
-				low.Needs.CPUCores, low.Needs.MemoryGB = 7, 1
+				low.Needs.CPUCores, low.Needs.MinHostMemoryGB = 7, 1
 				high.Needs.CPUCores = 2
 			} else if dimension == "device" {
 				low = spec("experiment")
-				low.Needs.HostMemoryGB = 16
+				low.Needs.MinHostMemoryGB = 16
 				high.Needs.GPU = &GPUSelection{Devices: []string{"0"}}
 				high.RequirementReasons = map[string]string{"device": "architecture: exercise the selected physical test target"}
 			}
@@ -144,15 +141,17 @@ func TestProductionPauseFencesBackfill(t *testing.T) {
 			if current.State != "running" || priorityStop(current) != nil || current.StopAt != nil {
 				t.Fatal("priority ignored minimum-runtime protection", current.State)
 			}
-			later := cpuSpec(1, 1)
+			later := hardCPUSpec(1, 1)
 			if dimension == "memory" {
 				// The 16 GiB holder leaves 8 GiB free now, but the
 				// 20 GiB demand leaves only 4 GiB for safe backfill.
-				later = cpuSpec(1, 6)
+				later = hardCPUSpec(1, 6)
 				later.Needs.MinHostMemoryGB = 6
 			} else if dimension == "device" {
+				// Device work shares cards. Backfill still can't take RAM past
+				// the surplus production keeps once the holder releases.
 				later = spec("experiment")
-				later.Needs.HostMemoryGB = 1
+				later.Needs.MinHostMemoryGB = 24 - high.Needs.MinHostMemoryGB + 1
 			}
 			backfill := submit(t, q, later)
 			if got := assignedJob(machineCheck(t, q, m, run)); got != nil {

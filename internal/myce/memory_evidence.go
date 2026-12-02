@@ -1,7 +1,6 @@
 package myce
 
 import (
-	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -10,42 +9,6 @@ import (
 	"slices"
 	"strings"
 )
-
-// Legacy retained observations contain maxima, not the individual samples
-// that produced them. Project each row once. Component availability, driver
-// identity and resource policy are irrelevant to the new evidence key.
-func projectMemoryEvidence(points map[string]WorkObservation) []memoryEvidencePoint {
-	var out []memoryEvidencePoint
-	for _, p := range points {
-		key, ok := legacyMemoryEvidenceKey(p)
-		if !ok || p.MemoryPeak == nil {
-			continue
-		}
-		limited := legacyWorkloadLimited(p.MemoryPeak)
-		if limited || !p.MemoryRecordedAt.IsZero() && !p.MemoryPeak.constrained() {
-			out = appendProjectedMemoryPeaks(out, key, memoryEvidencePoint{At: p.MemoryRecordedAt, Limited: limited}, p.MemoryPeak)
-		}
-	}
-	slices.SortFunc(out, func(a, b memoryEvidencePoint) int {
-		return cmp.Or(a.At.Compare(b.At), cmp.Compare(a.Key.Platform, b.Key.Platform), cmp.Compare(a.Key.Pool, b.Key.Pool), cmp.Compare(a.Key.Family, b.Key.Family), cmp.Compare(a.Key.Exact, b.Key.Exact), cmp.Compare(a.Peak, b.Peak))
-	})
-	return out
-}
-
-func legacyMemoryEvidenceKey(p WorkObservation) (memoryEvidenceKey, bool) {
-	if p.MemoryFamily == "" || p.MemoryConfiguration == "" || p.Key.Target.OS == "" || p.Key.Target.Platform == "" {
-		return memoryEvidenceKey{}, false
-	}
-	return memoryEvidenceKey{
-		Platform: memoryPlatform(p.Key.Target, p.MemoryLayout == "unified"),
-		Family:   p.MemoryFamily,
-		Exact:    memoryEvidenceExact(p.Key, p.MemoryConfiguration),
-	}, true
-}
-
-func legacyWorkloadLimited(p *AttemptMemoryPeak) bool {
-	return pooledSampleLimited(p) || p.Events != nil && p.Events.High > 0
-}
 
 func memoryEvidenceExact(k ObservationKey, configuration string) string {
 	return identityHash(struct {
@@ -67,30 +30,6 @@ func memoryPlatform(target ExecutionTarget, unified bool) string {
 	return target.OS + "/" + target.Platform + "/" + layout
 }
 
-func appendProjectedMemoryPeaks(out []memoryEvidencePoint, key memoryEvidenceKey, p memoryEvidencePoint, peak *AttemptMemoryPeak) []memoryEvidencePoint {
-	key.Pool = "ram"
-	p.Peak = memoryValue(peak.HostGB)
-	if strings.HasSuffix(key.Platform, "/unified") && peak.DeviceSource != ownedFootprintSource {
-		p.Peak += memoryValue(peak.DeviceGB)
-	}
-	p.Peak = max(p.Peak, memoryValue(peak.CombinedHostGB))
-	if validRate(p.Peak) {
-		p.Key = key
-		out = append(out, p)
-	}
-	incompleteXPU := key.Platform == "linux/xpu/discrete" && peak.DeviceSampling != nil && !peak.DeviceSampling.Complete
-	// Known incomplete coverage can establish a lower bound after a stop,
-	// but cannot teach a clean peak, even through the legacy estimator.
-	if strings.HasSuffix(key.Platform, "/discrete") && (p.Limited || !incompleteXPU) {
-		key.Pool, p.Peak = "card", memoryValue(peak.DeviceGB)
-		if validRate(p.Peak) {
-			p.Key = key
-			out = append(out, p)
-		}
-	}
-	return out
-}
-
 func memoryValue(v *float64) float64 {
 	if v == nil || !validMemoryValue(*v) {
 		return 0
@@ -109,9 +48,8 @@ const gpuSharingSchema = `CREATE TABLE IF NOT EXISTS gpu_sharing_evidence (
 	key TEXT PRIMARY KEY, data BLOB NOT NULL)`
 
 type memoryEvidenceRowKey struct {
-	kind  string
-	key   memoryEvidenceKey
-	ratio memoryRatioKey
+	kind string
+	key  memoryEvidenceKey
 }
 
 func (e *memoryEvidence) write(key memoryEvidenceRowKey, value any) {
@@ -136,11 +74,7 @@ func (e *memoryEvidence) prepareWrite(batch *queueWriteBatch) error {
 				ON CONFLICT(kind,key) DO UPDATE SET data=excluded.data`, ownersRowPrefix+row.key.Family+"/"+row.key.Pool, data)
 			continue
 		}
-		var key any = row.key
-		if row.kind == "ratio" {
-			key = row.ratio
-		}
-		encodedKey, err := json.Marshal(key)
+		encodedKey, err := json.Marshal(row.key)
 		if err != nil {
 			return err
 		}
@@ -190,14 +124,10 @@ func (w queueSQLiteWriter) loadMemoryEvidence(s state) (*memoryEvidence, error) 
 	if !errors.Is(err, sql.ErrNoRows) {
 		return nil, err
 	}
+	// A new queue has no evidence. The markers keep the adjacent release
+	// from projecting its legacy history onto it.
 	evidence = newMemoryEvidence().stage()
-	for _, point := range projectMemoryEvidence(s.WorkObservations) {
-		evidence.observe(point)
-	}
 	var batch queueWriteBatch
-	if err := evidence.prepareWrite(&batch); err != nil {
-		return nil, err
-	}
 	batch.add(`INSERT INTO memory_evidence(kind,key,data) VALUES ('projection','v1','true'), ('projection','v2','true'), ('projection','v3','true')`)
 	if err := w.apply(context.Background(), &batch); err != nil {
 		return nil, err
@@ -345,15 +275,8 @@ func (e *memoryEvidence) readMemoryEvidenceRow(kind, key string, data []byte) er
 		}
 		return decodeQueueRecord(e.owners, memoryEvidenceKey{Family: host, Pool: pool}, data)
 	}
-	if kind == "feedback" {
-		return json.Unmarshal(data, &e.feedback)
-	}
-	if kind == "ratio" {
-		var id memoryRatioKey
-		if err := json.Unmarshal([]byte(key), &id); err != nil {
-			return err
-		}
-		return decodeQueueRecord(e.ratios, id, data)
+	if kind == "feedback" || kind == "ratio" || kind == "first" {
+		return nil // Rows of the removed charge model, kept for the adjacent release.
 	}
 	var id memoryEvidenceKey
 	if err := json.Unmarshal([]byte(key), &id); err != nil {
@@ -363,17 +286,7 @@ func (e *memoryEvidence) readMemoryEvidenceRow(kind, key string, data []byte) er
 	case "exact":
 		return decodeQueueRecord(e.exact, id, data)
 	case "family":
-		if err := decodeQueueRecord(e.family, id, data); err != nil {
-			return err
-		}
-		work := id.workKey()
-		if e.foreign[work] == nil {
-			e.foreign[work] = map[string]bool{}
-		}
-		e.foreign[work][id.Platform] = true
-		return nil
-	case "first":
-		return decodeQueueRecord(e.first, id, data)
+		return decodeQueueRecord(e.family, id, data)
 	default:
 		return errors.New("unknown memory evidence row")
 	}

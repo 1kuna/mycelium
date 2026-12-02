@@ -46,7 +46,6 @@ type attemptSupervisor struct {
 	admissionBlocked bool
 	// Confirmed local cleanup; independent of result delivery.
 	admissionReleased atomic.Bool
-	nativeStartupRAM  *nativeStartupMemory // Exact first member's reading, under admissionMu.
 	publication       *publicationProgress
 }
 
@@ -935,7 +934,6 @@ func localEnvironmentPreparationFits(w Worker, jobs []Job, cpuOnly bool) bool {
 }
 
 func localAttemptAdmission(w Worker, jobs []Job, next Job, preparationCores ...int) error {
-	w.acceptMemoryOffer(&next)
 	if reason := w.storageRootReason(&next); reason != "" {
 		return errors.New(reason)
 	}
@@ -954,11 +952,6 @@ func localAttemptAdmission(w Worker, jobs []Job, next Job, preparationCores ...i
 		}
 	}
 	return localPooledAdmission(w, jobs, next, preparationCores)
-}
-
-func localJobHostNeed(w Worker, j Job) float64 {
-	m := localJobMachine(w, j)
-	return hostNeed(&m, j.Spec.Needs.MemoryGB, j.Spec.Needs.HostMemoryGB)
 }
 
 func localJobMachine(w Worker, j Job) Machine {
@@ -1587,7 +1580,6 @@ func (w Worker) runAttempts(stop context.Context, stopLocally context.CancelFunc
 					key := attemptKey{d.ID, d.Attempt, d.Session}
 					if d.Job != nil {
 						j := *d.Job
-						admissionWorker.acceptMemoryOffer(&j)
 						j.LaunchTimings = &LaunchTimings{AssignmentReceivedAt: received, ObservedAt: received, CurrentPhase: launchDispatch}
 						if !j.Spec.Needs.cpuOnly() && len(j.AllocatedDevices) == 0 {
 							j.AllocatedDevices = []string{firstDevice(j, w.Machine)}

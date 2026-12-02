@@ -255,8 +255,19 @@ type RuntimeCause struct {
 	Operation string `json:"operation"`
 	Class     string `json:"class"`
 }
+
+// MemoryPeak is a completed attempt's measured footprint, as workers report
+// it: the RAM pool's peak with complete sampling coverage.
 type MemoryPeak struct {
-	HostGB float64 `json:"host_gb"`
+	HostGB    float64   `json:"host_gb"`
+	PoolPeaks PoolPeaks `json:"pool_peaks"`
+}
+type PoolPeaks struct {
+	RAM PoolPeak `json:"ram"`
+}
+type PoolPeak struct {
+	PeakGB   float64 `json:"peak_gb"`
+	Complete bool    `json:"complete"`
 }
 
 type FileRef struct {

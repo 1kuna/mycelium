@@ -620,16 +620,6 @@ func (q *Queue) plannerCandidate(j *Job, m *Machine, scan *placementScan, releas
 			policy = q.offerPolicyHold(candidate, m)
 		}
 		if policy != nil {
-			// The named reservation still owns its wait. Keep the measured
-			// comparison with its draining owners for startup expiry evidence.
-			if policy.Kind == "reservation" && q.memoryAdmissionCapture != nil {
-				for _, r := range q.s.Reservations {
-					if r.Job == j.ID && r.active() && r.Target.matchesTarget(m) {
-						candidate = q.sizeQualifiedCandidate(j, candidate, m, i)
-						break
-					}
-				}
-			}
 			if policy.Kind == hostAvoidanceHold {
 				sized := q.sizeQualifiedCandidate(j, candidate, m, i)
 				if room := q.plannerPoolCapacity(sized, m); room.Kind != "" {
@@ -691,10 +681,15 @@ func plannerPolicyReason(h *Hold) planner.Reason {
 
 func (q *Queue) plannerLaunchWait(j *Job, m *Machine, scan *placementScan) planner.Reason {
 	for _, copy := range j.Copies {
-		if copy.ProcessID != "" && !copy.ReleaseConfirmed && q.executionHost(copy.Machine) == hostID(m) {
+		// Any unreleased copy fences its host for the next attempt, as the
+		// offer does, even one that never reported a process.
+		if !copy.ReleaseConfirmed && q.executionHost(copy.Machine) == hostID(m) {
 			return planner.Reason{Kind: planner.StartingSoon, Code: "attempt_release",
 				Detail: "waiting for exact release of the previous execution on this host"}
 		}
+	}
+	if why := q.darwinColdWait(j, m); why != "" {
+		return planner.Reason{Kind: planner.StartingSoon, Code: "memory_cold_start", Detail: why}
 	}
 	if j.Spec.Needs.cpuOnly() && cpuIsolationDiagnostic(m.CPUIsolation) == cpuIsolationUnavailable {
 		return planner.Reason{Kind: planner.NeedsOwner, Code: cpuIsolationUnavailable,
@@ -749,12 +744,6 @@ func (q *Queue) plannerLaunchWait(j *Job, m *Machine, scan *placementScan) plann
 	}
 	if !q.poolCustodyAllows(j, m) {
 		return planner.Reason{Kind: planner.WaitingForMemory, Code: "memory_pool_custody", Detail: q.poolCustodyWaitingReason(j, m)}
-	}
-	if q.workerRAMGate(j, m) != nil {
-		if room := q.plannerPoolCapacity(j, m); room.Kind != "" {
-			return room
-		}
-		return planner.Reason{Kind: planner.WaitingForMemory, Pool: "ram"}
 	}
 	if m.FreeMemoryGB < j.Spec.Needs.MemoryGB {
 		if room := q.plannerPoolCapacity(j, m); room.Kind != "" {
@@ -886,7 +875,7 @@ func plannerVariant(q *Queue, j *Job, m *Machine) planner.Variant {
 	target := machineTarget(m)
 	v := planner.Variant{ID: target.Platform + "/" + m.Device, Machine: m.ID, OS: target.OS, Arch: target.Arch,
 		Backend: target.Platform, Cores: j.Spec.Needs.cores(), DiskBytes: make(map[string]int64), Preparing: !environmentReady(j, m),
-		Fallback: j.CPUFallbackFrom != nil && m.GPU == "cpu", HintsFit: memoryHintsFit(j, m) && q.diskHintsFit(j, m)}
+		Fallback: j.CPUFallbackFrom != nil && m.GPU == "cpu", HintsFit: q.diskHintsFit(j, m)}
 	if m.GPU != "cpu" {
 		v.Devices = 1
 		v.DeviceIDs = []string{m.Device}

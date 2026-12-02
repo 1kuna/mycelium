@@ -171,7 +171,12 @@ func TestMovePathCauses(t *testing.T) {
 			// attempt runs elsewhere: it is refused and commits no outcome. A
 			// cancelled job takes it only as a release receipt.
 			if tc.end == "queued" {
-				if next := check(t, q, machine("two", "fake"), nil).Job; next == nil || next.ID != run.ID || next.Attempt == run.Attempt {
+				// The retry may take either free machine, including the first.
+				next := check(t, q, machine("two", "fake"), nil).Job
+				if next == nil {
+					next = check(t, q, m, nil).Job
+				}
+				if next == nil || next.ID != run.ID || next.Attempt == run.Attempt {
 					t.Fatalf("no next attempt: %+v", next)
 				}
 			}

@@ -171,7 +171,7 @@ func (rt *modelRuntime) publishHostLedgerLocked() {
 		}
 		owner := allocationMachine(&rt.memoryMachine, j.AllocatedDevices)
 		sample := rt.batchHostMemorySamples[jobKey(j)]
-		c, p := attemptRAMCommitment(&j, owner, sample, now, hostNeed(owner, j.Spec.Needs.MemoryGB, j.Spec.Needs.HostMemoryGB))
+		c, p := measuredRAMCommitment(&j, owner, sample, now)
 		l.cores += frozenCPUCharge(&j)
 		l.charge, l.pending, l.attempts[jobKey(j)] = l.charge+c, l.pending+p, [2]float64{c, p}
 	}
@@ -191,11 +191,6 @@ func (rt *modelRuntime) hostChargesExcept(key attemptKey) (charge, pending float
 
 // Queue authorization can outlast preparation or any sensor read. Revalidate
 // the exact local reservation after those reads and before releasing a batch.
-
-type nativeStartupMemory struct {
-	physicalRoomGB float64
-	residentGB     float64
-}
 
 func (rt *modelRuntime) checkBatchLaunchMemory(ctx context.Context, launch HostLaunch) error {
 	attempt, err := strconv.Atoi(launch.Attempt)
@@ -217,45 +212,14 @@ func (rt *modelRuntime) checkBatchLaunchMemory(ctx context.Context, launch HostL
 		return fmt.Errorf("%w: batch admission custody changed", errWorkerMemory)
 	}
 	job := actor.job
-	if !pooledMemory(&job) {
-		Worker{Machine: rt.memoryMachine}.acceptMemoryOffer(&job)
-	}
 	pools := memoryPools(&job)
-	if pools.MeasuredRAM && machineTarget(&rt.memoryMachine).OS == "darwin" {
-		for peerKey, peer := range rt.batchSupervisors {
-			if peerKey != key && !peer.admissionReleased.Load() && (darwinFloorRAM(&pools) || darwinFloorRAM(peer.job.Memory)) {
-				return checkMemoryPool(pools.launchRAMGB(), 0, pools.KeepGB, 0, false)
-			}
-		}
-	}
 	if ledger := rt.hostLedger.Load(); ledger != nil {
 		if capacity, reason := cpuCapacity(&rt.memoryMachine); reason == "" && ledger.cores > capacity {
 			return refuseAdmission("aggregate_cpu_allowance", "cores", float64(ledger.cores), float64(capacity), false)
 		}
 	}
 	held, pending := rt.hostChargesExcept(key)
-	gate := HostRAMGate{RawGB: free, HeldGB: held, PendingGB: pending}
-	refusal := gate.check(&rt.memoryMachine, pools, known)
-	if pools.MeasuredRAM {
-		return refusal
-	}
-	resident := launch.NativeResidentGB
-	measured := resident != nil && validMemoryValue(*resident)
-	room := gate.physicalRoom(pools.KeepGB)
-	if launch.NativeStartup == "first_member" {
-		actor.nativeStartupRAM = nil
-		if refusal == nil && measured {
-			actor.nativeStartupRAM = &nativeStartupMemory{physicalRoomGB: room, residentGB: *resident}
-		}
-	}
-	if d, ok := refusal.(*admissionError); ok && known && measured && launch.NativeStartup == "continuation" &&
-		actor.nativeStartupRAM != nil && d.detail.Required > room {
-		// Charge only startup growth supported by both the exact cgroup
-		// and the decline in physical room after pending peer growth.
-		first := actor.nativeStartupRAM
-		d.detail.StartupGB = max(0, min(first.physicalRoomGB-room, *resident-first.residentGB))
-	}
-	return refusal
+	return HostRAMGate{RawGB: free, HeldGB: held, PendingGB: pending}.check(&rt.memoryMachine, pools, known)
 }
 
 func (rt *modelRuntime) close() error {

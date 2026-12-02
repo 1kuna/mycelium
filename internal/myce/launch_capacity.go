@@ -45,9 +45,6 @@ func (q *Queue) launchCapacityEvidence(j *Job, m *Machine) string {
 	if m.CapabilityProfile != nil {
 		parts = append(parts, fmt.Sprint(m.CapabilityProfile.LogicalCPUs))
 	}
-	if gate := m.HostRAMGate; gate != nil {
-		parts = append(parts, fmt.Sprintf("ram-gate/%g/%g/%g", gate.RawGB, gate.HeldGB, gate.PendingGB))
-	}
 	for _, o := range q.hostObligations(hostID(m)) {
 		if o.Result.ID == j.ID {
 			continue
@@ -67,8 +64,7 @@ func (q *Queue) recordLaunchCapacityWait(j *Job, r Result) {
 		q.touchJob(j.ID)
 	}
 	m := allocationMachine(q.s.Machines[j.Machine], j.AllocatedDevices)
-	if pooledMemory(j) && memoryPools(j).MeasuredRAM && r.ExecutionCause != nil &&
-		r.ExecutionCause.Admission != nil && r.ExecutionCause.Admission.Subcheck == memoryWaitReason {
+	if r.ExecutionCause != nil && r.ExecutionCause.Admission != nil && r.ExecutionCause.Admission.Subcheck == memoryWaitReason {
 		// The launch read is newer than the offer's check-in. Reopen the
 		// route on the next worker sample, without retaining a startup charge.
 		if worker := q.s.Machines[j.Machine]; worker != nil && worker.Session == j.Session {
@@ -134,14 +130,9 @@ func (q *Queue) launchCapacityBlocked(j *Job, m *Machine) bool {
 	if !ok {
 		return false
 	}
-	if measuredRAMOffer(m, j.Spec.Needs) && h.Admission != nil && h.Admission.Subcheck == memoryWaitReason {
+	if h.Admission != nil && h.Admission.Subcheck == memoryWaitReason {
+		// The next worker sample decides; its slack already holds the room.
 		return false
-	}
-	if worker := q.s.Machines[m.ID]; worker != nil && worker.HostRAMGate != nil && h.Admission != nil &&
-		h.Admission.Subcheck == memoryWaitReason && h.Session == m.Session && worker.Session == m.Session {
-		// Only a RAM read taken after the worker released the refused attempt
-		// can reopen the route. Placement still requires the full demand to fit.
-		return !hostRAMGateAfter(worker, j)
 	}
 	if h.Evidence == "" {
 		// Refused before the first post-restart report. Only a committed
@@ -193,7 +184,7 @@ func (q *Queue) queuedCapacityStatus(j *Job, scans ...*placementScan) (waiting, 
 			if !q.fitsResources(c, &room, room.TotalMemoryGB) {
 				continue
 			}
-			if maintenance || !hostFits(m, c.Spec.Needs.MemoryGB, c.Spec.Needs.HostMemoryGB) || !cpuFits(c, m) || !q.batchSlotFree(m, c) || m.FreeMemoryGB < c.Spec.Needs.MemoryGB || !q.poolCustodyAllows(c, m) || q.workerRAMGate(c, m) != nil {
+			if maintenance || !hostFits(m, c.Spec.Needs.MemoryGB, c.Spec.Needs.HostMemoryGB) || !cpuFits(c, m) || !q.batchSlotFree(m, c) || m.FreeMemoryGB < c.Spec.Needs.MemoryGB || !q.poolCustodyAllows(c, m) {
 				waiting = true
 			} else if pooledMemory(c) && !q.hostBackfillAllows(c, m, q.hostBackfillFences(scan)[hostID(m)]) {
 				waiting = true
@@ -210,19 +201,13 @@ func (q *Queue) queuedCapacityStatus(j *Job, scans ...*placementScan) (waiting, 
 // planner chooses lower tiers; same-tier work remains protected. Exact releases
 // and a changed capacity snapshot are still required by dispatch.
 func (q *Queue) launchCapacityProjection(j *Job, m *Machine) *Machine {
-	if short := q.workerRAMShortfall(j, m); short > 0 {
-		// The worker's gate refuses before any offer, so its shortfall stands
-		// in for the refusal detail an older worker would have returned.
-		return withHostRoom(m, hostNeed(m, j.Spec.Needs.MemoryGB, j.Spec.Needs.HostMemoryGB)-short)
-	}
 	h, ok := j.LaunchCapacityWait[targetKey(m)]
 	if !ok || h.Evidence != q.launchCapacityEvidence(j, m) || h.Admission == nil {
 		return m
 	}
 	d := h.Admission
-	if d.Subcheck == memoryWaitReason && m.HostRAMGate != nil {
-		// The current gate supersedes the refusal's reading, whose room can
-		// include measured native startup loss. That loss never reclaims.
+	if d.Subcheck == memoryWaitReason {
+		// The current worker sample supersedes the refusal's reading.
 		return m
 	}
 	if d.Unavailable || d.Available == nil || d.Required+d.HeldGB+d.KeepGB <= *d.Available {
@@ -230,7 +215,7 @@ func (q *Queue) launchCapacityProjection(j *Job, m *Machine) *Machine {
 	}
 	deficit := d.Required + d.HeldGB + d.KeepGB - *d.Available
 	switch d.Subcheck {
-	case memoryWaitReason, "live_host_ram", "live_host_growth", "aggregate_host_allowance", "configured_host_allowance":
+	case "live_host_ram", "live_host_growth", "aggregate_host_allowance", "configured_host_allowance":
 		return withHostRoom(m, hostNeed(m, j.Spec.Needs.MemoryGB, j.Spec.Needs.HostMemoryGB)-deficit)
 	case "aggregate_cpu_allowance":
 		copy := *m

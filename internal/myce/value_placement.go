@@ -225,7 +225,6 @@ func (q *Queue) placementLiveness(scan *placementScan) map[string]bool {
 
 func (q *Queue) immediateProjectionFits(j *Job, m *Machine, scan *placementScan) bool {
 	return (!q.launchCapacityBlocked(j, m)) &&
-		(q.workerRAMGate(j, m) == nil) &&
 		(!q.preemptionReleasesPending(j)) &&
 		(scan.live[m.ID]) &&
 		(q.batchSlotFree(m, j)) &&

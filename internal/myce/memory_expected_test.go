@@ -22,8 +22,10 @@ func TestMemoryExpectedRetryKeepsPriorAttemptPeak(t *testing.T) {
 
 			j := submit(t, q, sharedSpec("experiment", 8))
 			first := r5Start(t, q, r5Check(t, q, m, pool), j.ID)
-			if ram := first.Memory.RAM; ram.ChargeGB != 7.71 || ram.Evidence.Level != "platform" || !ram.Alone {
-				t.Fatalf("expected exclusive placement on the platform prior: %+v", ram)
+			// Another work's peak is no estimate for this one. An
+			// unmeasured unified CUDA first run holds the pool alone (#2623).
+			if ram := first.Memory.RAM; ram.Evidence.Level != "unknown" || !ram.Alone {
+				t.Fatalf("expected an exclusive unmeasured first run: %+v", ram)
 			}
 			r := result(first, false)
 			r.Interrupted = true
@@ -59,12 +61,12 @@ func TestMemoryExpectedRetryKeepsPriorAttemptPeak(t *testing.T) {
 			peer := m
 			peer.ID, peer.HostID, peer.Session = "peer", "peer-host", "peer-session"
 			second := r5Start(t, q, r5Check(t, q, peer, pool), j.ID)
-			if ram := second.Memory.RAM; second.Attempt != first.Attempt+1 || ram.ChargeGB != 26 || ram.PriorPeakGB != 26 || ram.Evidence.Level != "platform" || ram.Alone {
+			if ram := second.Memory.RAM; second.Attempt != first.Attempt+1 || ram.ChargeGB != 26 || ram.PriorPeakGB != 26 || ram.Alone {
 				t.Fatalf("retry needs its own measured floor and can share the pool: %+v", ram)
 			}
 			unrelated := submit(t, q, sharedSpec("experiment", 9))
 			other := r5Start(t, q, r5Check(t, q, m, pool), unrelated.ID)
-			if ram := other.Memory.RAM; ram.ChargeGB != 7.71 || ram.PriorPeakGB != 0 {
+			if ram := other.Memory.RAM; !ram.Alone || ram.PriorPeakGB != 0 {
 				t.Fatalf("one job's partial sample changed another job's estimate: %+v", ram)
 			}
 		})

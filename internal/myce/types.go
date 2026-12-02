@@ -354,13 +354,13 @@ func (s Spec) Validate() error {
 		}
 		return rejectIf("job_program_invalid", validateExtensionJob(s))
 	}
-	if s.Kind == "" && !s.ephemeral() && (len(s.Inputs)+len(s.Args) > 0 || (len(s.Outputs) > 0 && len(s.Files) == 0 && !sharedReaders(s) && s.After == nil && s.OutputDelivery == "") || s.SizeHint.MemoryGB != 0 || s.SizeHint.HostMemoryGB != 0) {
-		return reject("job_program_invalid", errors.New("inputs, outputs, args and size_hint require a kind/program job"))
+	if s.Kind == "" && !s.ephemeral() && (len(s.Inputs)+len(s.Args) > 0 || (len(s.Outputs) > 0 && len(s.Files) == 0 && !sharedReaders(s) && s.After == nil && s.OutputDelivery == "")) {
+		return reject("job_program_invalid", errors.New("inputs, outputs and args require a kind/program job"))
 	}
 	// A missing figure is estimated by the queue, not a
 	// static error: the CLI cannot see that local policy (#585).
 	if !validMemoryValue(s.Needs.MemoryGB) {
-		return reject("job_memory_invalid", errors.New(declareMemory))
+		return reject("job_memory_invalid", errors.New("needs.memory_gb must be finite and nonnegative"))
 	}
 	if !validMemoryValue(s.Needs.HostMemoryGB) {
 		return reject("job_memory_invalid", errors.New("needs.host_memory_gb must be finite and nonnegative"))
@@ -601,8 +601,6 @@ type Job struct {
 	EntryCoverage             *EntryCoverage                          `json:"entry_coverage,omitempty"`
 	SidecarEnvironmentRecipes map[string]map[string]EnvironmentRecipe `json:"sidecar_environment_recipes,omitempty"`
 
-	HostMemoryCharge *AttemptHostMemoryCharge `json:"host_memory_charge,omitempty"`
-
 	// Mean time between interruptions on the assigned worker's physical host.
 	CheckpointInterruptionSeconds float64 `json:"checkpoint_interruption_seconds,omitempty"`
 
@@ -618,11 +616,9 @@ type Job struct {
 	OutputRefs                FileManifest                 `json:"output_refs,omitempty"`
 	MemoryEnvelope            *JobMemoryEnvelope           `json:"memory_envelope,omitempty"`
 	Memory                    *MemoryPools                 `json:"memory,omitempty"`
-	LastMemoryAdmission       *MemoryAdmissionSnapshot     `json:"last_memory_admission,omitempty"`
 	MemoryAttempts            []AttemptMemoryFacts         `json:"memory_attempts,omitempty"`
 	MemoryAttemptsDropped     int                          `json:"memory_attempts_dropped,omitempty"`
-	MemoryFallback            *SizeHint                    `json:"memory_fallback,omitempty"`
-	HostMemoryOverrideGB      float64                      `json:"host_memory_override_gb,omitempty"`
+	MemoryDeclarationIgnored  bool                         `json:"memory_declaration_ignored,omitempty"`
 	MemoryOOMFloor            *SizeHint                    `json:"memory_oom_floor,omitempty"`
 	MemoryCensoredOOMGrowthGB *float64                     `json:"memory_censored_oom_growth_gb,omitempty"`
 	DeviceMemoryFloorGB       float64                      `json:"device_memory_floor_gb,omitempty"`

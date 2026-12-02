@@ -9,7 +9,10 @@ import (
 	"time"
 )
 
-func TestMeasuredDarwinColdAttemptsKeepExactRAMCustody(t *testing.T) {
+// #2625 review 4: a macOS host takes one unmeasured job at a time. The next
+// starts once the previous one has a memory sample; measured work co-runs on
+// free memory. The worker's launch check still keeps the stop reserve.
+func TestMeasuredDarwinColdAttemptsStartOneAtATime(t *testing.T) {
 	q, clock := fixture(t)
 	m := darwinRAMFixture(24)
 	m.GPU = "metal"
@@ -22,109 +25,64 @@ func TestMeasuredDarwinColdAttemptsKeepExactRAMCustody(t *testing.T) {
 	pool := r5RAM(24-keep, m.HostAvailableMemoryGB-keep)
 	pool.KeepGB = keep
 	r5Check(t, q, m, pool)
-	jobs := make(map[string]*Job)
-	for i := range 3 {
+	metal := func(name string) Spec {
 		s := cpuSpec(1, 0)
-		s.Name, s.Needs.Memory = fmt.Sprintf("cold-%d", i), "auto"
+		s.Name, s.Needs.Memory = name, "auto"
 		s.Needs.Platform = Platform{Required: []string{"metal"}}
-		j := submit(t, q, s)
-		jobs[j.ID] = j
+		return s
+	}
+	for i := range 3 {
+		submit(t, q, metal(fmt.Sprintf("cold-%d", i)))
 		clock.Advance(time.Millisecond)
 	}
 	reply := r5Check(t, q, m, pool)
-	first := assignedJob(reply)
-	if len(reply.Attempts) != 1 || first == nil || len(first.AllocatedDevices) != 1 || !first.Memory.RAM.Alone ||
-		first.Memory.RAM.ChargeGB != minimumHostMemoryGB {
-		t.Fatalf("expected one exclusive floor-sized offer among three: %+v", reply.Attempts)
+	if len(reply.Attempts) != 1 {
+		t.Fatalf("expected one unmeasured start per pull: %+v", reply.Attempts)
 	}
-	if err := q.Started(result(first, false)); err != nil {
-		t.Fatal(err)
+	first := *reply.Attempts[0].Job
+	if first.Memory.RAM.ChargeGB != minimumHostMemoryGB {
+		t.Fatalf("cold attempt was not sized at its floor: %+v", first.Memory.RAM)
 	}
-	delete(jobs, first.ID)
-	pool.FreeGB = shadowGB(m.HostAvailableMemoryGB - keep - 4.34)
-	pool.Attempts = []MemoryShadowAttempt{{ID: first.ID, Attempt: first.Attempt, FootprintGB: shadowGB(4.34), ExpectedGB: minimumHostMemoryGB}}
-	clock.Advance(time.Second)
-	if got := assignedJob(r5Check(t, q, m, pool, first)); got != nil {
-		t.Fatalf("offered a second cold attempt beside a running peer: %s", got.ID)
-	}
-	pending := result(first, true)
-	pending.ReleasePending = true
-	if err := q.Complete(pending); err != nil {
+	if err := q.Started(result(&first, false)); err != nil {
 		t.Fatal(err)
 	}
 	clock.Advance(time.Second)
-	if got := assignedJob(r5Check(t, q, m, pool)); got != nil {
-		t.Fatalf("a sampled but unreleased peer lost custody: %s", got.ID)
+	if got := assignedJob(r5Check(t, q, m, pool, &first)); got != nil {
+		t.Fatalf("second unmeasured job %s started before the first had a sample", got.ID)
 	}
-	pending.ReleaseOnly, pending.ReleasePending = true, false
-	if err := q.Complete(pending); err != nil {
-		t.Fatal(err)
-	}
-	pool.Attempts, pool.FreeGB = nil, shadowGB(m.HostAvailableMemoryGB-keep)
+	sampled := pool
+	sampled.Attempts = []MemoryShadowAttempt{{ID: first.ID, Attempt: first.Attempt, ExpectedGB: minimumHostMemoryGB, FootprintGB: shadowGB(2), HighWaterGB: 2}}
 	clock.Advance(time.Second)
-	second := assignedJob(r5Check(t, q, m, pool))
-	if second == nil || jobs[second.ID] == nil {
-		t.Fatalf("exact release did not allow the next probe: %+v", second)
+	second := assignedJob(r5Check(t, q, m, sampled, &first))
+	if second == nil || second.ID == first.ID {
+		t.Fatalf("the next unmeasured job did not start after a sample: %+v", second)
 	}
 
-	// Use pre-upgrade floor offers to exercise the worker's final launch
-	// gate independently of the queue refusing co-admission.
-	legacy := *first
-	legacyPools := *first.Memory
-	legacyPools.RAM.Alone = false
-	legacy.Memory = &legacyPools
-	legacy.State = "stopping"
-	older := &attemptSupervisor{job: legacy}
-	older.stopping.Store(true)
-	third := *second
-	third.ID = "third-fixture"
-	thirdPeer := &attemptSupervisor{job: third}
+	// Measured work isn't limited: two runs with comparable peaks start together.
+	q2, clock2 := fixture(t)
+	r5Check(t, q2, m, pool)
+	for i := range 2 {
+		s := metal(fmt.Sprintf("measured-%d", i))
+		target := m.Devices[0].machine(m)
+		q2.currentMemoryEvidence().observeExpected(pooledEvidenceKey(&Job{Spec: s}, &target), 1)
+		submit(t, q2, s)
+		clock2.Advance(time.Millisecond)
+	}
+	if got := r5Check(t, q2, m, pool).Attempts; len(got) != 2 {
+		t.Fatalf("measured jobs did not co-run: %d offers, first %+v", len(got), got[0].Job.Memory.RAM)
+	}
+
 	free := m.HostAvailableMemoryGB
 	rt := &modelRuntime{machine: m.ID, memoryMachine: m, poolHostMemorySource: func(context.Context) (float64, error) {
 		return free, nil
-	}, batchSupervisors: map[attemptKey]*attemptSupervisor{
-		jobKey(legacy): older, jobKey(*second): {job: *second}, jobKey(third): thirdPeer,
-	}}
+	}, batchSupervisors: map[attemptKey]*attemptSupervisor{jobKey(first): {job: first}, jobKey(*second): {job: *second}}}
 	launch := HostLaunch{Machine: m.ID, Session: m.Session, Kind: "batch", Key: second.ID, Attempt: fmt.Sprint(second.Attempt)}
-	if err := rt.checkBatchLaunchMemory(t.Context(), launch); err == nil {
-		t.Fatal("launch admitted three overlapping probes")
-	}
-	thirdPeer.admissionReleased.Store(true)
-	if err := rt.checkBatchLaunchMemory(t.Context(), launch); err == nil {
-		t.Fatal("launch ignored an unreleased old floor attempt")
-	}
-	older.admissionReleased.Store(true)
 	if err := rt.checkBatchLaunchMemory(t.Context(), launch); err != nil {
 		t.Fatal(err)
 	}
 	free = second.Memory.KeepGB
 	if err := rt.checkBatchLaunchMemory(t.Context(), launch); err == nil {
-		t.Fatal("exclusive launch bypassed physical headroom")
-	}
-
-	if err := q.Started(result(second, false)); err != nil {
-		t.Fatal(err)
-	}
-	r5Clean(t, q, second, memoryRunPool{PeakGB: 4.64, Complete: true}, memoryRunPool{})
-	delete(jobs, second.ID)
-	clock.Advance(time.Second)
-	last := assignedJob(r5Check(t, q, m, pool))
-	if last == nil || jobs[last.ID] == nil || !last.Memory.RAM.Alone {
-		t.Fatalf("expected the last cold probe: %+v", last)
-	}
-	if err := q.Started(result(last, false)); err != nil {
-		t.Fatal(err)
-	}
-	r5Clean(t, q, last, memoryRunPool{PeakGB: 5.72, Complete: true}, memoryRunPool{})
-	for _, run := range []*Job{second, last} {
-		s := cpuSpec(1, 0)
-		s.Name, s.Needs.Memory = run.Spec.Name, "auto"
-		s.Needs.Platform = Platform{Required: []string{"metal"}}
-		submit(t, q, s)
-	}
-	clock.Advance(time.Second)
-	if got := r5Check(t, q, m, pool).Attempts; len(got) != 2 {
-		t.Fatalf("comparable measurements did not let both attempts share: %+v", got)
+		t.Fatal("launch bypassed the stop reserve")
 	}
 }
 

@@ -59,23 +59,8 @@ func (a *memoryAttempt) peak() *AttemptMemoryPeak {
 	if peak.HostGB == nil && peak.CgroupGB == nil && peak.SwapGB == nil && peak.Events == nil {
 		return nil
 	}
-	if a.availableAtLaunch != nil {
-		if available, ok := a.hostAvailable(); ok {
-			combined := max(memoryValue(peak.CombinedHostGB), memoryValue(peak.HostGB), *a.availableAtLaunch-available)
-			peak.CombinedHostGB = &combined
-		}
-	}
 	peak.Constrained = pooledSampleLimited(peak)
 	return peak
-}
-
-func (a *memoryAttempt) hostAvailable() (float64, bool) {
-	data, err := a.fs.ReadFile("/proc/meminfo")
-	if err != nil {
-		return 0, false
-	}
-	available, err := parseMemAvailable(data)
-	return available, err == nil
 }
 
 func memoryCounters(b []byte) map[string]uint64 {

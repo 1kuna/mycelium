@@ -89,7 +89,6 @@ func generatedJobSchema(t *testing.T) []byte {
 	job["control"].(map[string]any)["description"] = "Last committed fenced operation. Compare its revision with the current pause_revision to reconcile a retry. Omitted before the first fenced operation."
 	control := defs["JobControl"].(map[string]any)["properties"].(map[string]any)
 	control["action"].(map[string]any)["enum"] = []string{"pause", "resume"}
-	job["last_memory_admission"].(map[string]any)["description"] = "Last changed blocking host-memory target comparison in this waiting episode, retained through startup failure and restart. Canonical exact-owner charges, growth and reservation pending state; historical diagnostic, not live usage or proof RAM is the only blocker. Absence is unknown. A retry clears it."
 	job["recovered_results"].(map[string]any)["description"] = "Append-only recovery-time evidence linked to exact failed executions. Never changes state, native outcome, ordinary output_refs or dependency eligibility. Metadata and original provenance survive history pruning; bytes expire at each record's expires_at."
 	recovered := defs["RecoveredResult"].(map[string]any)["properties"].(map[string]any)
 	recovered["kind"].(map[string]any)["const"] = "recovered"

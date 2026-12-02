@@ -530,7 +530,6 @@ type stagedInputs struct {
 }
 
 func (w Worker) startContext(ctx context.Context, s *workerStore, j Job) (startedProcess *process, startErr error) {
-	w.acceptMemoryOffer(&j)
 	timing := s.launchRecorder(w.Clock)
 	w.launchTiming = timing
 	timing.enter(launchStaging)
@@ -732,7 +731,7 @@ func (w Worker) startContext(ctx context.Context, s *workerStore, j Job) (starte
 	}
 	if pooledMemory(&j) {
 		pools := memoryPools(&j)
-		if card := pools.Card; measuredCardOffer(pools, w.Machine.GPU) {
+		if card := pools.Card; measuredCardOffer(pools, w.Machine.GPU) && len(w.boundCards()) > 0 && readsCardFree(w.boundCards()[0]) {
 			cards := w.boundCards()
 			if len(cards) == 0 {
 				return nil, s.recordMemoryWait(j, checkMemoryPool(card.TypicalGB, 0, 0, 0, false))
@@ -969,11 +968,6 @@ func (w Worker) startContext(ctx context.Context, s *workerStore, j Job) (starte
 	if memoryAttempt != nil {
 		ceilingBytes = memoryAttempt.bytes
 		memoryAttempt.oomScore = attemptOOMScore(j)
-		if !j.Spec.Needs.cpuOnly() && memoryPools(&j).RAM.Alone {
-			if available, ok := memoryAttempt.hostAvailable(); ok {
-				memoryAttempt.availableAtLaunch = &available
-			}
-		}
 	}
 	started := false
 	defer func() {
@@ -1869,7 +1863,6 @@ func (w Worker) String() string {
 }
 
 func (w Worker) checkJobRAM(ctx context.Context, j Job) error {
-	w.acceptMemoryOffer(&j)
 	return w.checkJobRAMWithReservations(ctx, j, 0, 0)
 }
 

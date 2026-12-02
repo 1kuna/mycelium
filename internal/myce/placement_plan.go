@@ -262,12 +262,9 @@ func (q *Queue) unifiedReleaseDebtCredit(m *Machine, jobs []*Job) float64 {
 		if !sample.deviceAt.IsZero() && now.Sub(sample.deviceAt) < deviceMemorySampleFreshFor {
 			continue
 		}
-		device := max(j.Spec.Needs.MemoryGB, j.Spec.SizeHint.MemoryGB)
-		if j.MemoryFallback != nil {
-			device = max(device, j.MemoryFallback.MemoryGB)
-		}
+		// Any of its pending growth may already be resident as device memory.
 		_, growth := q.hostJobChargeGrowth(j)
-		credit += min(growth, device)
+		credit += growth
 	}
 	return min(debt, credit)
 }

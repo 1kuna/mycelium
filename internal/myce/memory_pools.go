@@ -14,43 +14,30 @@ const sampledMemoryCapability = "sampled_memory_pool_v1"
 // MemoryPools is the resolved memory contract for one assignment. A unified
 // machine accounts for accelerator allocations in RAM and has no Card pool.
 type MemoryPools struct {
-	RAM         memoryPoolEstimate  `json:"ram"`
-	Card        *memoryPoolEstimate `json:"card,omitempty"`
-	Platform    string              `json:"platform,omitempty"`
-	KeepGB      float64             `json:"keep_gb"`
-	LimitGB     float64             `json:"limit_gb,omitempty"`
-	MinimumGB   float64             `json:"minimum_gb,omitempty"`
-	MeasuredRAM bool                `json:"measured_ram,omitempty"`
+	RAM       memoryPoolEstimate  `json:"ram"`
+	Card      *memoryPoolEstimate `json:"card,omitempty"`
+	Platform  string              `json:"platform,omitempty"`
+	KeepGB    float64             `json:"keep_gb"`
+	LimitGB   float64             `json:"limit_gb,omitempty"`
+	MinimumGB float64             `json:"minimum_gb,omitempty"`
+	// Always true. The adjacent release's workers read it to apply the
+	// measured rule; nothing in this release branches on it.
+	MeasuredRAM bool `json:"measured_ram,omitempty"`
 }
 
 func (p MemoryPools) capacityWait() bool {
 	return p.RAM.CapacityWait || p.Card != nil && p.Card.CapacityWait
 }
 
-func (p MemoryPools) launchRAMGB() float64 {
-	if p.MeasuredRAM {
-		return p.RAM.TypicalGB
-	}
-	if p.RAM.Learned && p.RAM.Evidence.Level == "unknown" {
-		// R6 reserves the entire sampled reach for the first run. With no
-		// measured or typed demand, the hand-off only needs startup room
-		// above keep and pending growth. The ledger still holds the reach.
-		return max(p.MinimumGB, p.RAM.PriorPeakGB, min(p.RAM.TypicalGB, minimumHostMemoryGB))
-	}
-	return p.RAM.TypicalGB
-}
-
 func pooledMemory(j *Job) bool {
-	return j.Memory != nil || j.MemoryEnvelope != nil && j.MemoryEnvelope.Basis == pooledMemoryCapability
+	return j.Memory != nil
 }
 
 func memoryPools(j *Job) MemoryPools {
 	if j.Memory != nil {
 		return *j.Memory
 	}
-	// The adjacent queue preserves the envelope if it rewrites a job carrying
-	// new fields. A new worker can still honor that attempt's containment.
-	return MemoryPools{RAM: memoryPoolEstimate{TypicalGB: j.MemoryEnvelope.HostGB, ChargeGB: j.MemoryEnvelope.HostGB}, LimitGB: j.MemoryEnvelope.LimitHostGB}
+	return MemoryPools{}
 }
 
 func (j *Job) restorePoolCustody(copy Copy) {
@@ -99,35 +86,6 @@ func workerMemoryHold(m *Machine) *Hold {
 		return nil
 	}
 	return newHold(workerMemoryContainmentReason, "worker must confirm its memory slice policy before receiving new work")
-}
-
-// The r6.35 queue supplies an envelope. Keep its figures as estimates for
-// newly offered work. Existing worker stores keep the cgroups they started in.
-func (w Worker) acceptMemoryOffer(j *Job) {
-	if j.Memory != nil {
-		return
-	}
-	if pooledMemory(j) {
-		pools := memoryPools(j)
-		j.Memory = &pools
-		return
-	}
-	m := localJobMachine(w, *j)
-	n := j.Spec.Needs
-	host, device := hostNeed(&m, n.MemoryGB, n.HostMemoryGB), n.MemoryGB
-	if e := j.MemoryEnvelope; e != nil {
-		host, device = max(host, e.HostGB), max(device, e.DeviceGB)
-	}
-	pools := MemoryPools{RAM: memoryPoolEstimate{TypicalGB: host, ChargeGB: host}, KeepGB: w.HostMemoryReserveGB}
-	if j.Spec.MemoryLimitGB != nil {
-		pools.LimitGB = *j.Spec.MemoryLimitGB
-	}
-	if !n.cpuOnly() && !m.UnifiedMemory {
-		perCard := device / float64(max(1, len(j.AllocatedDevices)))
-		card := memoryPoolEstimate{TypicalGB: perCard, ChargeGB: perCard}
-		pools.Card = &card
-	}
-	j.Memory = &pools
 }
 
 func pooledEvidenceKey(j *Job, m *Machine) memoryEvidenceKey {
@@ -215,117 +173,60 @@ func (q *Queue) resolvePooledSize(j *Job, m *Machine) pooledCandidateSize {
 		extension = qualifiedExtension(j, m)
 	}
 	key, ref := pooledEvidenceKeyForExtension(j, m, extension)
-	hostHint, deviceHint := admissionMemoryHints(j)
-	if !n.cpuOnly() && m.UnifiedMemory {
-		hostHint += deviceHint
-	}
 	evidence := q.currentMemoryEvidence()
 	ramReach, _, ramKnown := q.memoryReach(m, "ram")
-	pools := MemoryPools{Platform: key.Platform, KeepGB: q.pooledKeep(m), MinimumGB: n.MinHostMemoryGB, MeasuredRAM: measuredRAMOffer(m, n)}
+	pools := MemoryPools{Platform: key.Platform, KeepGB: q.pooledKeep(m), MinimumGB: n.MinHostMemoryGB, MeasuredRAM: true}
+	// The worker lowers the native members against the resolved E, so the
+	// biggest member cap must fit it.
+	pools.MinimumGB = max(pools.MinimumGB, memberCapGB(j.Spec.Run.MemoryGB, j.Spec.Run.Sidecars, j.Spec.Execution))
 	if extension != nil {
 		if v := extension.variant(machineTarget(m)); v != nil {
-			// The worker lowers this frozen variant against the resolved
-			// reservation. Its biggest member cap must fit that envelope.
-			pools.MinimumGB = max(pools.MinimumGB, v.Execution.Main.MemoryGB)
-			for _, sidecar := range v.Execution.Sidecars {
-				pools.MinimumGB = max(pools.MinimumGB, sidecar.MemoryGB)
-			}
+			pools.MinimumGB = max(pools.MinimumGB, memberCapGB(0, nil, &v.Execution))
 		}
 	}
 	if m.UnifiedMemory {
 		pools.MinimumGB += n.MinDeviceMemoryGB
 	}
-	unified := !n.cpuOnly() && unifiedCUDA(m)
-	guardedProbe := unified && q.freshMemoryPools(m, q.clock.Now()) && ramStopKeep(m, "linux") > 0
-	learn := m.MemoryShadow != nil && m.MemoryShadow.stopForecast
-	if pools.MeasuredRAM {
-		reach, known := q.raiseReach(j, m, key, ramReach, ramKnown)
-		pools.RAM = evidence.expected(key, 0, reach, known, false)
-		switch pools.RAM.Evidence.Level {
-		case "unknown", "platform":
-			pools.RAM = memoryPoolEstimate{TypicalGB: minimumHostMemoryGB, ChargeGB: minimumHostMemoryGB, Learned: true,
-				Evidence: memoryEstimateEvidence{Level: "unknown"}}
-		}
-	} else if learn && learnsExpectedRAM(key) {
-		reach, known := q.raiseReach(j, m, key, ramReach, ramKnown)
-		// A cold start without a platform sample holds live room. Keep a
-		// smaller estimate when there is no sample to replace it, but never
-		// make the declaration a prerequisite for starting exploration.
-		cold := reach
-		if ramKnown && m.HostMemoryMeasured && m.HostMemoryError == "" {
-			cold = min(cold, m.FreeHostMemoryGB)
-		}
-		seed := 0.0
-		if hostHint <= cold && len(evidence.first[key.v2().platformKey()]) == 0 {
-			seed = hostHint
-		}
-		for _, c := range j.Copies {
-			stop := c.PriorityStop
-			if c.Attempt == j.Attempt && c.Machine == m.ID && stop != nil && stop.MemoryPool != nil &&
-				stop.MemorySample != nil && stop.MemorySample.PeakGB <= stop.MemorySample.ExpectedGB {
-				// A within-estimate stop measured the other owners on this
-				// host. Recomputing a smaller cold charge would undo that hold.
-				seed = max(seed, stop.MemorySample.ExpectedGB)
-			}
-		}
-		if evidence.exact[key.v2()].Raise != nil {
-			seed = 0
-		}
-		pools.RAM = evidence.expected(key, seed, reach, known, xpuAutoRAM(j, key, max(1, len(m.groupMembers))))
-		if guardedProbe && (pools.RAM.Evidence.Level == "unknown" || pools.RAM.Evidence.Level == "platform") {
-			// A worker with a qualified local pressure stop can learn beside
-			// other attempts. Their remaining growth and the measured reserve
-			// still have to fit at assignment and at the worker's final gate.
-			pools.RAM.TypicalGB, pools.RAM.ChargeGB = minimumHostMemoryGB, minimumHostMemoryGB
-		} else if pools.RAM.Evidence.Level == "unknown" {
-			pools.RAM.TypicalGB, pools.RAM.ChargeGB = cold, cold
-		}
-		pools.RAM.Alone = legacyPoolPressureRetry(j, m)
-	} else {
-		seed := max(hostHint, pools.MinimumGB)
-		if m.HostMemoryMeasured && m.HostMemoryError == "" && seed > m.FreeHostMemoryGB {
-			seed = pools.MinimumGB
-		}
-		pools.RAM = q.legacyRAMSize(j, m, evidence, key, seed)
-		if seed == 0 && hostHint > 0 && pools.RAM.Evidence.Level == "unknown" {
-			// Unsampled workers use the existing cold custody path. Reserve
-			// the measured room while probing instead of installing a cap
-			// based on a guess that was already above it.
-			room := max(0, m.FreeHostMemoryGB)
-			pools.RAM.TypicalGB = max(pools.RAM.TypicalGB, room)
-			pools.RAM.ChargeGB = max(pools.RAM.ChargeGB, room)
-		}
-	}
+	// MY-60: E is the largest clean peak of this work, or a raise after a
+	// stop. Without one, the first run starts at its floor.
+	reach, known := q.raiseReach(j, m, key, ramReach, ramKnown)
+	pools.RAM = evidence.expected(key, reach, known, xpuAutoRAM(j, key, max(1, len(m.groupMembers))))
+	// A prior attempt's measured peak floors its retry (#2591).
 	pools.RAM.PriorPeakGB = q.priorAttemptPoolPeak(j, key)
-	pools.RAM.applyMinimum(pools.RAM.PriorPeakGB)
-	completedFloor := 0.0
+	measuredFloor := pools.RAM.PriorPeakGB
 	if unifiedCUDAProduction(j, m) {
-		completedFloor = evidence.completedRAMFloor(key)
-		pools.RAM.applyMinimum(completedFloor)
+		// Unified CUDA production inherits comparable completed peaks (#2599).
+		measuredFloor = max(measuredFloor, evidence.completedRAMFloor(key))
 	}
+	pools.RAM.applyMinimum(measuredFloor)
 	if j.Spec.MemoryLimitGB != nil {
 		pools.LimitGB = *j.Spec.MemoryLimitGB
-		if !pools.RAM.Learned || n.cpuOnly() && strings.HasPrefix(key.Platform, "linux/") {
+		if n.cpuOnly() && strings.HasPrefix(key.Platform, "linux/") {
+			// The kernel contains this job at its limit, so E never needs more.
 			pools.RAM.TypicalGB = min(pools.RAM.TypicalGB, pools.LimitGB)
 			pools.RAM.ChargeGB = min(pools.RAM.ChargeGB, pools.LimitGB)
 			pools.RAM.PriorPeakGB = min(pools.RAM.PriorPeakGB, pools.LimitGB)
 		}
 	}
-	if gb := j.HostMemoryOverrideGB; gb > 0 {
-		pools.LimitGB = gb
-		pools.RAM = memoryPoolEstimate{TypicalGB: gb, ChargeGB: gb, Learned: pools.RAM.Learned}
-	}
 	pools.RAM.applyMinimum(pools.MinimumGB)
-	if measuredDarwinMemory(m) && darwinFloorRAM(&pools) {
-		pools.RAM.Alone = true
-	}
-	if unified && (learn || m.Release != nil) && !guardedProbe && pools.RAM.PriorPeakGB == 0 && completedFloor == 0 {
-		// Without a qualified stop, only evidence from this job or a
-		// comparable workload can size a shared offer.
+	if !n.cpuOnly() && unifiedCUDA(m) && (m.MemoryShadow != nil && m.MemoryShadow.stopForecast || m.Release != nil) &&
+		ramStopKeep(m, "linux") == 0 && !validRate(measuredFloor) {
+		// #2623: unified CUDA has no qualified fast stop yet (#2468). Only
+		// this job's own or a comparable workload's measurement sizes a
+		// shared offer; an unmeasured first run holds the pool alone.
 		switch pools.RAM.Evidence.Level {
 		case "exact", "family":
 		default:
 			pools.RAM.Alone = true
+			if pools.RAM.Evidence.Level == "unknown" && ramKnown {
+				cold := ramReach
+				if m.HostMemoryMeasured && m.HostMemoryError == "" {
+					cold = min(cold, m.FreeHostMemoryGB)
+				}
+				// Custody and accounting hold the pool; the launch check
+				// asks only for the job's floor (TypicalGB).
+				pools.RAM.ChargeGB = max(pools.RAM.ChargeGB, cold)
+			}
 		}
 	}
 	pools.RAM.capacityAt(ramReach, ramKnown)
@@ -334,25 +235,16 @@ func (q *Queue) resolvePooledSize(j *Job, m *Machine) pooledCandidateSize {
 		key.Pool = "card"
 		count := max(1, len(m.groupMembers))
 		reach, known := q.cardMemoryReach(m)
+		raiseReach, raiseKnown := q.raiseReach(j, m, key, reach, known)
 		var card memoryPoolEstimate
-		switch {
-		case !learn || count > 1 && !pools.MeasuredRAM:
-			seed := deviceHint / float64(count)
-			if known && seed > min(reach, m.FreeMemoryGB/float64(count)) {
-				seed = min(reach, m.FreeMemoryGB/float64(count))
-			}
-			card = evidence.estimate(key, max(seed, n.MinDeviceMemoryGB/float64(count)), evidence.confidence())
-			fitPoolCharge(&card, m.TotalMemoryGB/float64(count), evidence.exact[key].Lower)
-		default:
-			raiseReach, raiseKnown := q.raiseReach(j, m, key, reach, known)
-			if needsXPUCardInputEvidence(j, key) {
-				card = evidence.expectedXPUCard(j, key, ref, reach, raiseReach, raiseKnown)
-			} else {
-				card = evidence.expected(key, 0, raiseReach, raiseKnown, false)
-			}
+		if needsXPUCardInputEvidence(j, key) {
+			card = evidence.expectedXPUCard(j, key, ref, reach, raiseReach, raiseKnown)
+		} else {
+			card = evidence.expected(key, raiseReach, raiseKnown, false)
 		}
-		if pools.MeasuredRAM && card.Evidence.Level == "unknown" && card.RetryFloorGB == 0 {
-			// Start a cold card attempt at its floor while it owns the card.
+		if card.Evidence.Level == "unknown" && card.RetryFloorGB == 0 && measuredXPUCard(m) {
+			// The device-wide free reading governs launch. Start a cold
+			// attempt at its floor while it owns the card.
 			card.TypicalGB, card.ChargeGB = minimumHostMemoryGB, minimumHostMemoryGB
 		}
 		card.applyMinimum(n.MinDeviceMemoryGB / float64(count))
@@ -363,6 +255,20 @@ func (q *Queue) resolvePooledSize(j *Job, m *Machine) pooledCandidateSize {
 		size.card, size.cardGB, size.hasCard = card, card.ChargeGB*float64(count), true
 	}
 	return size
+}
+
+func memberCapGB(main float64, sidecars []NativeSidecar, e *ExecutionSpec) float64 {
+	gb := main
+	for _, side := range sidecars {
+		gb = max(gb, side.MemoryGB)
+	}
+	if e != nil {
+		gb = max(gb, e.Main.MemoryGB)
+		for _, side := range e.Sidecars {
+			gb = max(gb, side.MemoryGB)
+		}
+	}
+	return gb
 }
 
 // Adjacent releases froze exclusive custody even for this job's own measured
@@ -418,72 +324,8 @@ func (q *Queue) priorAttemptPoolPeak(j *Job, key memoryEvidenceKey) float64 {
 	return peak
 }
 
-func admissionMemoryHints(j *Job) (host, device float64) {
-	n := j.Spec.Needs
-	host, device = n.HostMemoryGB, n.MemoryGB
-	if j.Memory != nil && j.MemoryFallback != nil {
-		host, device = j.MemoryFallback.HostMemoryGB, j.MemoryFallback.MemoryGB
-	}
-	host = max(host, j.Spec.SizeHint.HostMemoryGB)
-	device = max(device, j.Spec.SizeHint.MemoryGB)
-	if n.cpuOnly() {
-		return max(host, device), 0
-	}
-	return host, device
-}
-
-func memoryHintApplies(p memoryPoolEstimate) bool {
-	switch p.Evidence.Level {
-	case "hint", "unknown", "platform":
-		return true
-	}
-	return false
-}
-
-func memoryHintsFit(j *Job, m *Machine) bool {
-	host, device := admissionMemoryHints(j)
-	if !pooledMemory(j) || host == 0 && device == 0 {
-		return true
-	}
-	p := memoryPools(j)
-	if !p.MeasuredRAM && memoryHintApplies(p.RAM) {
-		if m.UnifiedMemory {
-			host += device
-		}
-		if host > 0 && (!m.HostMemoryMeasured || m.HostMemoryError != "" || host > m.FreeHostMemoryGB) {
-			return false
-		}
-	}
-	return p.Card == nil || measuredCardOffer(p, m.GPU) || !memoryHintApplies(*p.Card) || device <= m.FreeMemoryGB
-}
-
-// Preserve legacy sizing and its retry floor for assignments without
-// negotiated memory v2 sampling.
-func (q *Queue) legacyRAMSize(j *Job, m *Machine, e *memoryEvidence, key memoryEvidenceKey, hint float64) memoryPoolEstimate {
-	p := e.estimate(key, hint, e.confidence())
-	if !j.Spec.Needs.cpuOnly() && p.Alone {
-		prior := e.first[key.platformKey()]
-		if len(prior) == 0 {
-			prior = e.first[memoryEvidenceKey{Platform: memoryPlatform(ExecutionTarget{OS: machineTarget(m).OS, Platform: "cpu"}, false), Pool: "ram"}]
-		}
-		if p.TypicalGB == 0 && len(prior) > 0 {
-			p = memoryPoolEstimate{TypicalGB: memoryMedian(prior), ChargeGB: slices.Max(prior),
-				Evidence: memoryEstimateEvidence{Level: "platform", Runs: len(prior)}}
-		}
-		p.Alone = false
-		p.TypicalGB = max(p.TypicalGB, minimumHostMemoryGB)
-		p.ChargeGB = max(p.ChargeGB, p.TypicalGB)
-	}
-	p.Alone = p.Alone || pressureStoppedBefore(j, j.Attempt+1)
-	fitPoolCharge(&p, q.poolAllowance(m), e.exact[key].Lower)
-	return p
-}
-
 func (q *Queue) applyPooledSize(j *Job, m *Machine, size pooledCandidateSize) *Job {
 	n, pools := j.Spec.Needs, size.pools
-	if j.MemoryFallback == nil {
-		j.MemoryFallback = &SizeHint{HostMemoryGB: n.HostMemoryGB, MemoryGB: n.MemoryGB}
-	}
 	if size.hasCard {
 		pools.Card = &size.card
 	}
@@ -494,20 +336,7 @@ func (q *Queue) applyPooledSize(j *Job, m *Machine, size pooledCandidateSize) *J
 	j.MemoryEnvelope = &JobMemoryEnvelope{Machine: m.ID, Device: m.Device, Basis: pooledMemoryCapability,
 		Source: "memory pool estimate", HostGB: pools.RAM.ChargeGB, DeviceGB: n.MemoryGB, LimitHostGB: pools.LimitGB}
 	j.CPUDemand = q.cpuDemandFor(j, m)
-	if !pools.MeasuredRAM {
-		q.observeMemoryAdmission(j, m)
-	}
 	return j
-}
-
-// A cautious estimate above the entire pool would strand work even after all
-// holders release. Use the typical estimate on that target, preserving the
-// retry floor from measured shortages and the ordinary live-room check.
-func fitPoolCharge(estimate *memoryPoolEstimate, allowance, lower float64) {
-	floor := max(estimate.TypicalGB, 2*lower)
-	if allowance > 0 && estimate.ChargeGB > allowance && floor <= allowance {
-		estimate.ChargeGB = floor
-	}
 }
 
 func (q *Queue) pooledBaseKeep(m *Machine) float64 {
@@ -838,22 +667,12 @@ func (q *Queue) poolHolderEnd(j *Job, now time.Time) time.Time {
 
 func (q *Queue) poolCapacityFailure(j *Job, m *Machine) string {
 	pools := memoryPools(j)
-	allowance := q.poolAllowance(m)
-	if pools.RAM.Learned {
-		if reach, owners, known := q.memoryReach(m, "ram"); known &&
-			(pools.RAM.ChargeGB > reach || pools.RAM.RetryFloorGB > 0 && pools.RAM.RetryFloorGB >= reach) {
-			return memoryCapacityReason("RAM", pools.RAM, reach, owners)
-		}
-	} else if (allowance > 0 || m.HostMemoryBudgetMeasured) && j.Spec.Needs.HostMemoryGB > allowance {
-		return fmt.Sprintf("RAM needs %.3f GiB (typical %.3f GiB); host allowance %.3f GiB", j.Spec.Needs.HostMemoryGB, pools.RAM.TypicalGB, allowance)
+	if reach, owners, known := q.memoryReach(m, "ram"); known && pools.RAM.capacityWaitAt(reach) {
+		return memoryCapacityReason("RAM", pools.RAM, reach, owners)
 	}
 	if p := pools.Card; p != nil {
-		reach, known := q.cardMemoryReach(m)
-		if p.Learned && known && (p.ChargeGB > reach || p.RetryFloorGB > 0 && p.RetryFloorGB >= reach) {
+		if reach, known := q.cardMemoryReach(m); known && p.capacityWaitAt(reach) {
 			return memoryCapacityReason("card", *p, reach, 0)
-		}
-		if m.TotalMemoryGB > 0 && j.Spec.Needs.MemoryGB > m.TotalMemoryGB {
-			return fmt.Sprintf("card needs %.3f GiB (typical %.3f GiB); card allowance %.3f GiB", p.ChargeGB, p.TypicalGB, reach)
 		}
 	}
 	return ""
@@ -891,13 +710,6 @@ func (q *Queue) poolCustodyAllows(j *Job, m *Machine) bool {
 	return true
 }
 
-// Offers from before the exclusivity rule may still hold the floor without
-// having set Alone. Use the frozen sizing evidence until that attempt releases.
-func darwinFloorRAM(p *MemoryPools) bool {
-	return p != nil && p.MeasuredRAM && p.RAM.ChargeGB == minimumHostMemoryGB &&
-		(p.RAM.Evidence.Level == "unknown" || p.RAM.Evidence.Level == "platform")
-}
-
 func (q *Queue) poolCustodyConflicts(j *Job, m *Machine, obligation HostObligation) bool {
 	if obligation.Result.ID == j.ID {
 		return false
@@ -906,25 +718,6 @@ func (q *Queue) poolCustodyConflicts(j *Job, m *Machine, obligation HostObligati
 		return false // A preparation offer or background copy holds no execution pool.
 	}
 	pools := memoryPools(j)
-	if pools.MeasuredRAM && measuredDarwinMemory(m) {
-		if pools.RAM.Alone || darwinFloorRAM(&pools) {
-			return true
-		}
-		if obligation.Preparation {
-			return false
-		}
-		r := obligation.Result
-		peer := q.s.Jobs[r.ID]
-		if peer == nil {
-			return true // No frozen sizing for this unreleased execution.
-		}
-		for _, c := range peer.Copies {
-			if c.Attempt == r.Attempt && c.Machine == r.Machine && c.Session == r.Session {
-				return darwinFloorRAM(c.Memory)
-			}
-		}
-		return r.Attempt != peer.Attempt || r.Machine != peer.Machine || r.Session != peer.Session || darwinFloorRAM(peer.Memory)
-	}
 	peer := q.s.Jobs[obligation.Result.ID]
 	return exclusiveRAM(pools) || peer != nil && (pooledMemory(peer) && exclusiveRAM(memoryPools(peer)) ||
 		pools.Card != nil && pools.Card.Alone && batchOnTarget(peer, m))
@@ -960,23 +753,6 @@ func pooledFootprint(sample hostMemorySample, unified bool) float64 {
 	return sample.gb
 }
 
-func pooledHostCharge(j *Job, m *Machine, sample hostMemorySample, now time.Time, charge float64) (held, pending float64) {
-	if pooledMemory(j) {
-		charge = memoryPools(j).RAM.ChargeGB
-	} else if j.MemoryEnvelope != nil {
-		charge = j.MemoryEnvelope.HostGB
-	}
-	current := pooledFootprint(sample, unifiedCUDA(m))
-	held = max(charge, sample.peakGB, current, retainedHostCharge(j))
-	if j.Memory != nil {
-		held = max(held, j.Memory.RAM.PeakGB)
-	}
-	if !sample.freshAt(now) {
-		current = 0
-	}
-	return held, max(0, held-current)
-}
-
 func retainPoolPeaks(j *Job, host, device float64) {
 	if j.Memory == nil {
 		return
@@ -1000,52 +776,6 @@ func retainPoolPeaks(j *Job, host, device float64) {
 	j.Memory = &p
 }
 
-func (q *Queue) recordLegacyPoolEvidence(j *Job, r Result) {
-	pressure := j.Reason == memoryPressureCause || r.ExecutionCause != nil && r.ExecutionCause.Class == memoryPressureCause
-	if q.memoryEvidence == nil || r.ReleaseOnly || r.MemoryPeak == nil || j.StartedAt == nil || !r.Success && !r.OutOfMemory && !pressure {
-		return
-	}
-	m := allocationMachine(q.s.Machines[j.Machine], j.AllocatedDevices)
-	if m == nil {
-		return
-	}
-	key := pooledEvidenceKey(j, m)
-	limited := r.OutOfMemory || pressure || pooledSampleLimited(r.MemoryPeak)
-	points := appendProjectedMemoryPeaks(nil, key, memoryEvidencePoint{At: q.clock.Now(), Limited: limited}, r.MemoryPeak)
-	if j.Memory != nil {
-		for _, point := range points {
-			if point.Key.Pool == "ram" {
-				retainPoolPeaks(j, point.Peak, 0)
-			} else {
-				retainPoolPeaks(j, 0, point.Peak)
-			}
-		}
-	}
-	if len(points) == 0 {
-		return
-	}
-	evidence := q.stagedMemoryEvidence()
-	for _, point := range points {
-		if point.Key.Pool == "card" && m.MemoryShadow != nil && m.MemoryShadow.stopForecast {
-			continue
-		}
-		if pooledMemory(j) {
-			pools := memoryPools(j)
-			estimate := pools.RAM
-			if point.Key.Pool == "card" && pools.Card != nil {
-				estimate = *pools.Card
-			}
-			if point.Key.Pool == "ram" {
-				evidence.observeFeedback(estimate.ChargeGB, point.Peak, pressure || r.OutOfMemory, r.Success && !limited)
-			}
-			if pressure && point.Peak <= estimate.ChargeGB {
-				continue // A bystander stop provides no new estimate.
-			}
-		}
-		evidence.observe(point)
-	}
-}
-
 func (q *Queue) stagedMemoryEvidence() *memoryEvidence {
 	if q.simulation {
 		return q.memoryEvidence
@@ -1061,49 +791,8 @@ func pooledSampleLimited(p *AttemptMemoryPeak) bool {
 	return memoryValue(p.SwapGB) > 0 || p.Pressure != nil && p.Pressure.CgroupSwapOutPages > 0 || e != nil && (e.Max > 0 || e.OOM > 0 || e.OOMKill > 0 || e.OOMGroupKill > 0)
 }
 
-func (q *Queue) requeueLegacyMemoryPressure(j *Job) {
-	e := q.memoryEvidencePending
-	if e == nil {
-		e = q.memoryEvidence
-	}
-	var routes int
-	var largestLowerBound float64
-	if e != nil {
-		for _, m := range q.plannerMachines() {
-			if !q.jobAllowsMachine(j, m.ID) || !memorySizingTargetFits(j, m) || !toolsFit(j, m) || !nativeNetworkFits(j, m) {
-				continue
-			}
-			key := pooledEvidenceKey(j, m)
-			lower := e.exact[key].Lower
-			allowance := q.poolAllowance(m)
-			if workerMemoryHold(m) != nil {
-				continue
-			}
-			card := key
-			card.Pool = "card"
-			cardLower := 0.0
-			if !j.Spec.Needs.cpuOnly() && !m.UnifiedMemory {
-				cardLower = e.exact[card].Lower
-			}
-			if (allowance <= 0 || 2*lower <= allowance) && (cardLower == 0 || 2*cardLower <= m.TotalMemoryGB) {
-				q.requeue(j, memoryPressureCause, false)
-				return
-			}
-			routes++
-			largestLowerBound = max(largestLowerBound, lower, cardLower)
-		}
-	}
-	if routes == 0 {
-		q.requeue(j, memoryPressureCause, false)
-		return
-	}
-	j.State, j.DiagnosticCode = "failed", "memory_capacity"
-	j.Reason = fmt.Sprintf("memory_capacity: %.3f GiB measured under memory pressure, and the retry charge exceeds every eligible memory pool", largestLowerBound)
-}
-
-// HostRAMGate pairs the physical read with the worker's competing custody at
-// that read. The queue adds its assignments that the gate's check-in did not
-// report, and keeps its independent ledger and exact-release checks.
+// HostRAMGate pairs the worker's physical read with its competing custody at
+// that read. The worker's launch check runs R1 on it.
 type HostRAMGate struct {
 	RawGB       float64 `json:"raw_gb"`
 	HeldGB      float64 `json:"held_gb"`
@@ -1115,6 +804,8 @@ func (s HostRAMGate) valid() bool {
 	return validMemoryValue(s.RawGB) && validMemoryValue(s.HeldGB) && validMemoryValue(s.PendingGB) && s.PendingGB <= s.HeldGB
 }
 
+// The agents' workstation slice (MY-45, MY-62) bounds commitments as well as
+// live RAM.
 func (s HostRAMGate) available(m *Machine, keep float64) float64 {
 	if budget := m.HostMemoryBudgetGB; budget > 0 || m.HostMemoryBudgetMeasured {
 		return min(s.RawGB, budget-max(0, s.HeldGB-s.PendingGB)+keep)
@@ -1123,88 +814,7 @@ func (s HostRAMGate) available(m *Machine, keep float64) float64 {
 }
 
 func (s HostRAMGate) check(m *Machine, pools MemoryPools, known bool) error {
-	return checkMemoryPool(pools.launchRAMGB(), s.available(m, pools.KeepGB), pools.KeepGB, s.PendingGB, known)
-}
-
-func (s HostRAMGate) physicalRoom(keep float64) float64 {
-	return s.RawGB - keep - s.PendingGB
-}
-
-// hostRAMGateAfter reports whether the worker's gate was read after it held any
-// attempt of j: the check-in's attempt snapshot precedes its RAM probe, and an
-// attempt leaves that snapshot only after the queue acknowledged its result.
-// An earlier gate can carry j's own charge or predate j's refusal.
-func hostRAMGateAfter(worker *Machine, j *Job) bool {
-	if worker == nil || worker.HostRAMGate == nil || worker.hostRAMGateSeen == nil {
-		return false // Unknown after a queue restart until the next check-in.
-	}
-	for key := range worker.hostRAMGateSeen {
-		if key.job == j.ID {
-			return false
-		}
-	}
-	return true
-}
-
-// workerRAMGateFor is the worker's latest gate for a pooled job, plus the
-// queue's assignments on that worker that the gate's check-in did not report.
-func (q *Queue) workerRAMGateFor(j *Job, m *Machine) (worker *Machine, gate HostRAMGate, known, ok bool) {
-	if !pooledMemory(j) || memoryPools(j).MeasuredRAM {
-		return nil, gate, false, false
-	}
-	worker = q.s.Machines[m.ID]
-	if worker == nil || worker.Session != m.Session || !hostRAMGateAfter(worker, j) {
-		// Older workers remain subject to the ordinary queue ledger. A gate
-		// read while the worker held j is fenced by launchCapacityBlocked.
-		return nil, gate, false, false
-	}
-	gate = *worker.HostRAMGate
-	for _, o := range q.hostObligations(hostID(worker)) {
-		r := o.Result
-		if o.Launch != nil || o.Preparation || r.ID == j.ID ||
-			r.Machine != worker.ID || r.Session != worker.Session || worker.hostRAMGateSeen[attemptKey{r.ID, r.Attempt, r.Session}] {
-			continue
-		}
-		peer := q.s.Jobs[r.ID]
-		if peer == nil || peer.Attempt != r.Attempt || !batchReservesCapacity(peer) {
-			continue
-		}
-		// Nothing of an unreported attempt is resident in the gate's reading.
-		owner := allocationMachine(worker, peer.AllocatedDevices)
-		held, pending := pooledHostCharge(peer, owner, hostMemorySample{}, q.clock.Now(), hostNeed(owner, peer.Spec.Needs.MemoryGB, peer.Spec.Needs.HostMemoryGB))
-		gate.HeldGB, gate.PendingGB = gate.HeldGB+held, gate.PendingGB+pending
-	}
-	known = worker.HostMemoryMeasured && worker.HostMemoryError == "" && !gate.Unavailable
-	return worker, gate, known, true
-}
-
-// workerRAMShortfall is how far the gate is short of the job's full demand,
-// for release planning. The measured startup repeat is excluded: it delays a
-// re-offer but never stops other work.
-func (q *Queue) workerRAMShortfall(j *Job, m *Machine) float64 {
-	worker, gate, known, ok := q.workerRAMGateFor(j, m)
-	if !ok || !known {
-		return 0
-	}
-	pools := memoryPools(j)
-	return max(0, pools.launchRAMGB()+pools.KeepGB+gate.PendingGB-gate.available(worker, pools.KeepGB))
-}
-
-func (q *Queue) workerRAMGate(j *Job, m *Machine) error {
-	worker, gate, known, ok := q.workerRAMGateFor(j, m)
-	if !ok {
-		return nil
-	}
-	pools := memoryPools(j)
-	if err := gate.check(worker, pools, known); err != nil {
-		return err
-	}
-	if wait := j.LaunchCapacityWait[targetKey(m)]; wait.Session == m.Session && wait.Admission != nil && wait.Admission.StartupGB > 0 {
-		// Repeat the full launch requirement after budgeting for the measured
-		// native startup loss. The allowance already charges the full attempt.
-		return checkMemoryPool(pools.launchRAMGB()+wait.Admission.StartupGB, gate.RawGB, pools.KeepGB, gate.PendingGB, known)
-	}
-	return nil
+	return checkMemoryPool(pools.RAM.TypicalGB, s.available(m, pools.KeepGB), pools.KeepGB, s.PendingGB, known)
 }
 
 func checkMemoryPool(typical, available, keep, pending float64, known bool) error {
@@ -1221,7 +831,6 @@ func checkMemoryPool(typical, available, keep, pending float64, known bool) erro
 func localPooledAdmission(w Worker, jobs []Job, next Job, preparationCores []int) error {
 	pools := memoryPools(&next)
 	nextTarget := localJobMachine(w, next)
-	darwin := pools.MeasuredRAM && machineTarget(&nextTarget).OS == "darwin"
 	cores := frozenCPUCharge(&next)
 	for _, n := range preparationCores {
 		cores += n
@@ -1234,15 +843,14 @@ func localPooledAdmission(w Worker, jobs []Job, next Job, preparationCores []int
 		cores += frozenCPUCharge(&j)
 		owner := allocationMachine(&w.Machine, j.AllocatedDevices)
 		sample, now := w.hostMemorySamples[jobKey(j)], w.Clock.Now()
-		charge, growth := attemptRAMCommitment(&j, owner, sample, now, localJobHostNeed(w, j))
+		charge, growth := measuredRAMCommitment(&j, owner, sample, now)
 		held += charge
 		pending += growth
 		if !next.Spec.Needs.cpuOnly() && !j.Spec.Needs.cpuOnly() && (!sharesDevice(&next, nextTarget.GPU) || !sharesDevice(&j, owner.GPU)) &&
 			slices.ContainsFunc(attemptCards(next, w.Machine), func(id string) bool { return slices.Contains(attemptCards(j, w.Machine), id) }) {
 			return refuseAdmission("local_device_reservation", "slots", 1, 0, false)
 		}
-		if exclusiveRAM(pools) || darwin && (darwinFloorRAM(&pools) || darwinFloorRAM(j.Memory)) ||
-			!darwin && pooledMemory(&j) && exclusiveRAM(memoryPools(&j)) {
+		if exclusiveRAM(pools) || pooledMemory(&j) && exclusiveRAM(memoryPools(&j)) {
 			return checkMemoryPool(pools.RAM.TypicalGB, 0, 0, pending, false)
 		}
 	}
@@ -1261,7 +869,8 @@ func localPooledAdmission(w Worker, jobs []Job, next Job, preparationCores []int
 	}
 	for _, id := range attemptCards(next, w.Machine) {
 		var used, held float64
-		measured := measuredCardOffer(pools, nextTarget.GPU)
+		index := slices.IndexFunc(w.Machine.Devices, func(d MachineDevice) bool { return d.ID == id })
+		measured := measuredCardOffer(pools, nextTarget.GPU) && index >= 0 && readsCardFree(w.Machine.Devices[index])
 		for _, j := range jobs {
 			if !j.ReleaseConfirmed && !j.Spec.Needs.cpuOnly() && slices.Contains(attemptCards(j, w.Machine), id) {
 				sample := w.hostMemorySamples[jobKey(j)]
@@ -1273,7 +882,6 @@ func localPooledAdmission(w Worker, jobs []Job, next Job, preparationCores []int
 				}
 			}
 		}
-		index := slices.IndexFunc(w.Machine.Devices, func(d MachineDevice) bool { return d.ID == id })
 		if index < 0 {
 			return checkMemoryPool(pools.Card.TypicalGB, 0, 0, used, false)
 		}
@@ -1309,26 +917,46 @@ func memoryIntent(j *Job) *Job {
 	return &copy
 }
 
-const declareMemory = "declare positive memory_gb (host RAM for CPU work, GPU memory otherwise)"
+const declaredMemoryIgnored = "memory_declaration_ignored"
 
-// A plain job that states no usable memory figure, judged on normalized needs
-// as Validate does. Partial figures stay hints, as with an explicit auto.
-func (s Spec) memoryOmitted() bool {
-	if normalizeResources(&s) != nil {
-		return false // Submission reports the invalid field itself.
+// The advisory names the first declared field; it never blocks placement.
+const declaredMemoryField = "needs.host_memory_gb"
+
+// MY-69: declared sizes no longer affect placement. For one release accept
+// needs.host_memory_gb, needs.memory_gb and size_hint, drop them, and say so
+// in a typed finding. needs.min_* and memory_limit_gb still apply.
+func ignoreDeclaredMemory(s *Spec) bool {
+	n := &s.Needs
+	if !validMemoryValue(n.HostMemoryGB) || !validMemoryValue(n.MemoryGB) || !validMemoryValue(s.SizeHint.HostMemoryGB) || !validMemoryValue(s.SizeHint.MemoryGB) {
+		return false // Validation rejects the invalid figure, as before.
 	}
-	n := s.Needs
-	return !s.extensionJob() && n.Memory == "" && (!n.cpuOnly() && n.MemoryGB <= 0 || n.cpuOnly() && n.HostMemoryGB <= 0)
+	ignored := n.HostMemoryGB != 0 || n.MemoryGB != 0 || s.SizeHint.HostMemoryGB != 0 || s.SizeHint.MemoryGB != 0
+	n.HostMemoryGB, n.MemoryGB, s.SizeHint = 0, 0, SizeHint{}
+	if !s.extensionJob() && n.Memory == "" {
+		n.Memory = "auto"
+	}
+	return ignored
 }
 
-// Omitted memory means auto: agents state needs, Mycelium learns footprints.
-func (q *Queue) defaultMemory(s *Spec) error {
-	if !s.memoryOmitted() {
-		return nil
-	}
+const resizeIgnored = "job_resize_ignored"
 
-	s.Needs.Memory = "auto"
-	return nil
+// ResizeJobsReceipt answers `myce job resize`, kept for one release as a
+// no-op. No job is changed.
+type ResizeJobsReceipt struct {
+	Jobs    []string    `json:"jobs"`
+	Finding *JobFinding `json:"finding"`
+}
+
+func ResizeIgnoredFinding() *JobFinding {
+	return &JobFinding{resizeIgnored, findingOwnerJob,
+		"myce job resize no longer changes anything. Each job is sized from its own measured peaks, and a retry never starts below the peak its earlier attempt reached.",
+		"drop the resize. Use needs.min_host_memory_gb with a requirement reason only for a hard floor."}
+}
+
+func memoryDeclarationFinding() *JobFinding {
+	return &JobFinding{declaredMemoryIgnored, findingOwnerJob,
+		"The job declared host_memory_gb, memory_gb or size_hint. Declared sizes no longer affect placement; Mycelium sizes each job from its measured peaks.",
+		"remove the declared size. Use needs.min_host_memory_gb or min_device_memory_gb with a requirement reason for a hard floor."}
 }
 
 // Plain jobs share memory evidence by project and name, extension jobs by

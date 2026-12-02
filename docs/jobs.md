@@ -64,8 +64,10 @@ myce spec check --resolve --entry NAME .mycelium/adapter.yaml
 
 Platforms are `cuda`, `xpu`, `metal`, `cpu` and `fake` (laptop tests). A
 preference allows other platforms, so the command must support them.
-On measured-memory routes, a first run starts at its minimum. Mycelium
-learns the memory it needs from measured attempts.
+A first run starts on free memory at its minimum. Mycelium learns the memory
+a job needs from its measured attempts. `host_memory_gb`, `memory_gb` and
+`size_hint` are accepted for one release and ignored, with the finding
+`memory_declaration_ignored`.
 
 ### Advanced settings
 

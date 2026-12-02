@@ -25,8 +25,8 @@ func TestProfileTargetSampledMemoryCapacityAgreesWithResolve(t *testing.T) {
 			// worker still reports its old measured ceiling until it acks.
 			m.CapabilityProfile.SystemMemoryBytes = 47 << 30
 			m.HostAvailableMemoryGB = 4
-			s := cpuSpec(2, 6)
-			s.Needs.MinHostMemoryGB = tc.minimum
+			s := cpuSpec(2, 0)
+			s.Needs.Memory, s.Needs.MinHostMemoryGB = "auto", tc.minimum
 			s.RequireTarget = true
 			s.Targets = []ExecutionTarget{{OS: "linux", Arch: "amd64", Platform: "cpu"}}
 			if tc.learned > 0 {

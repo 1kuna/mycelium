@@ -30,34 +30,3 @@ type DevicePoolStop struct {
 	OverageGB      float64   `json:"overage_gb"`
 	Trigger        string    `json:"trigger"`
 }
-
-// A memory_pressure stop shows the job's charge did not protect the pool
-// beside its peers. Later attempts run alone on the pool rather than restart
-// at the same charge beside the same contention (#2091). A clean completion
-// ends the job; its exact peak sizes later runs of the workload as usual.
-func pressureStoppedBefore(j *Job, attempt int) bool {
-	for _, h := range j.AttemptHistory {
-		if h.Attempt < attempt && (h.PriorityStop != nil && h.PriorityStop.Cause == memoryPressureCause ||
-			h.ExecutionCause != nil && h.ExecutionCause.Class == memoryPressureCause) {
-			return true
-		}
-	}
-	return false
-}
-
-// Keep exclusive-retry custody for legacy XPU card stops and RAM pools
-// where the attempt stop forecast is unavailable.
-func legacyPoolPressureRetry(j *Job, m *Machine) bool {
-	for _, h := range j.AttemptHistory {
-		stop := h.PriorityStop
-		if stop == nil || stop.Cause != memoryPressureCause {
-			continue
-		}
-		legacyXPUCard := stop.DevicePool != nil && m.GPU == "xpu" &&
-			(stop.MemorySample == nil || len(m.groupMembers) > 1)
-		if legacyXPUCard || stop.MemoryPool != nil && !usesAttemptStopForecast(m, "ram") {
-			return true
-		}
-	}
-	return false
-}

@@ -25,7 +25,13 @@ func hasMeasuredXPU(m *Machine) bool {
 }
 
 func measuredCardOffer(p MemoryPools, platform string) bool {
-	return platform == "xpu" && p.MeasuredRAM && p.Card != nil
+	return platform == "xpu" && p.Card != nil
+}
+
+// readsCardFree reports whether this worker reads the card's device-wide
+// free memory. Without it, launch checks the card's own memory source.
+func readsCardFree(d MachineDevice) bool {
+	return workerMachineProbe().XeFreeMemory != nil && d.pciAddress != ""
 }
 
 func (w Worker) boundCards() []MachineDevice {
