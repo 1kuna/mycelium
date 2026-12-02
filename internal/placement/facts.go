@@ -4,8 +4,10 @@
 // derived value (expected sizes, free room, rank, fair share, fences) is
 // computed here when asked and never stored.
 //
-// Memory follows the memory v2 design (docs/design-memory-v2.md, MY-60).
-// Quantities are GiB.
+// Admission, sizing and room arithmetic are the queue's: the two-arm host
+// room, the route that decides how a first run is sized, hard floors and the
+// backfill budget follow main's rules, cited where each is applied. The
+// planner's own work is ordering and selection. Quantities are GiB.
 package placement
 
 import (
@@ -56,33 +58,60 @@ type Project struct {
 type Machine struct {
 	ID, OS, Arch string
 	Session      string // The worker session that reported; starts and stops are fenced by it.
-	Cores        int
-	Slots        int  // Concurrent attempts the worker accepts; zero means no limit.
-	Gone         bool // Departed, leaving or taken off-limits: no new work.
-	Dedicated    bool // No local user: a node that only runs Mycelium.
-	Builder      bool // Prepares environments for work that runs here.
-	Environments []string
-	Preparing    []Preparation // Issued preparations not yet reported prepared.
-	Isolation    []string
-	RAM          Pool
-	Cards        []Card
-	Disks        []Disk // The first volume guards admission.
+	// MeasuredGroups is a worker that sizes a multi-card group from its
+	// per-card measurements (measured_xpu_group_v1); elsewhere a group's
+	// sizing is frozen at its declaration and the group never shares a card.
+	MeasuredGroups bool
+	// LastMemoryStop is when the queue last stopped an attempt here for
+	// memory. A sample taken at or before it stops nothing more: one stop
+	// per sample.
+	LastMemoryStop time.Time
+	Cores          int
+	Slots          int  // Concurrent attempts the worker accepts; zero means no limit.
+	Gone           bool // Departed, leaving or taken off-limits: no new work.
+	Dedicated      bool // No local user: a node that only runs Mycelium.
+	Builder        bool // Prepares environments for work that runs here.
+	Environments   []string
+	Preparing      []Preparation // Issued preparations not yet reported prepared.
+	Isolation      []string
+	Cached         []string // Shared inputs it holds warm, by cache key.
+	RAM            Pool
+	Cards          []Card
+	Disks          []Disk // The first volume guards admission.
 }
 
-// Pool is one memory pool's latest sample. Free is above Keep: negative means
-// the pool is inside its keep.
+// Pool is one memory pool: the worker's latest sample, which memory stops
+// read, and the reading admission spends.
+//
+// Admission reads the sample's Free on a Measured route and Reading
+// everywhere else (the queue's applyMeasuredRAMRoom and hostMemoryRoom).
 type Pool struct {
-	Free     float64
+	// Reading is the host's own free memory less its margin: the lower of
+	// its available reading and its raw free memory less the margin (the
+	// queue's hostLiveCapacity). Nil when the worker sends none; then the
+	// sample's Free admits.
+	Reading *float64
+	// Measured is a route whose admission spends the worker's sample:
+	// measured Darwin or Linux RAM, or a measured XPU card. A stale sample
+	// admits nothing there.
+	Measured bool
+	// Allowance is the enforced allowance charges are held within; zero
+	// when none is in force, and then only the live reading bounds room.
+	Allowance float64
+	// Capacity is the most the pool can ever hold for jobs: the allowance,
+	// else the physical total less keep (the queue's poolAllowance).
+	Capacity float64
+	Free     float64  // The sample's free memory above Keep; negative is inside it.
 	Keep     float64  // The reserve Free is measured above.
-	Capacity float64  // The allowance: the most this pool holds for jobs.
 	Forecast *float64 // Free one reaction time ahead, when the worker forecasts.
 	// OwnersGrowth is how much the forecast expects memory nobody assigned
 	// (the machine's own users and the OS) to grow in that time.
 	OwnersGrowth float64
 	Pressure     bool // The OS reports memory pressure.
-	// Stale is a sample older than one check-in. The caller fills Free from
-	// the host's fresh reading; a stale sample stops nothing.
-	Stale bool
+	// Stale is a sample older than one check-in: it stops nothing, and on a
+	// Measured route it admits nothing.
+	Stale     bool
+	SampledAt time.Time // When the sample was taken.
 	// Unknown is a pool with no reading at all; it admits nothing.
 	Unknown bool
 	// Declared is a worker that does not sample attempts: each job is
@@ -92,8 +121,9 @@ type Pool struct {
 }
 
 // Usage is one attempt's sample in a pool. An attempt absent from the map is
-// not in the sample yet. Expected is the expected size the worker reports
-// for it there, when it reports one.
+// not in the sample; one listed without a footprint is in it but not
+// Sampled. Expected is the expected size the worker reports for it there,
+// when it reports one.
 type Usage struct {
 	Footprint, HighWater, Expected float64
 	Sampled                        bool
@@ -122,6 +152,7 @@ type Disk struct {
 type Preparation struct {
 	Environment, Job string
 	Cores            int
+	Device           string // The card a device setup runs on; empty for a build on a core.
 }
 
 type Job struct {
@@ -136,7 +167,15 @@ type Job struct {
 	Released          bool   // Stops made for it have all released: its turn among equal ranks.
 	MaintenanceResume bool   // Mycelium stopped it for its own maintenance.
 	Resumable         bool
-	Environment       string // Key of the environment it runs in; empty for none.
+	// Unbounded is work with no end of its own (a served model, a fan-out
+	// parent): it is never timed backfill and never a rank-reclaim demand or
+	// victim (the queue's finiteYieldJob).
+	Unbounded bool
+	// PreemptionCount is how many times production preemption has stopped
+	// it; two or more protect its new attempt briefly from further stops.
+	PreemptionCount int
+	SharedInputs    []string // Cache keys of the shared inputs it reads.
+	Environment     string   // Key of the environment it runs in; empty for none.
 	// SetupOnDevice is an environment whose preparation runs on the job's
 	// accelerator, not just a core.
 	SetupOnDevice bool
@@ -161,13 +200,17 @@ type Job struct {
 type Yield struct{ Demand, Machine string }
 
 type Needs struct {
-	Backends   []string // Accepted accelerator backends; "any" accepts every one. Empty is CPU work.
-	Cores      int      // Zero means one.
-	HostRAM    float64  // Declared host memory: the charge on a Declared pool.
-	MinRAM     float64  // Hard floors the submitter declared.
-	MinCard    float64
-	CardHint   float64 // Declared card memory: only a hint for how many cards.
-	Targets    []Target
+	Backends []string // Accepted accelerator backends; "any" accepts every one. Empty is CPU work.
+	Cores    int      // Zero means one.
+	HostRAM  float64  // Declared host memory: the charge on a Declared pool.
+	MinRAM   float64  // Hard floors the submitter declared.
+	MinCard  float64
+	CardHint float64 // Declared card memory: only a hint for how many cards.
+	Targets  []Target
+	// Reasons are the hard reasons the submitter recorded, by requirement:
+	// "host", "device", "backend:<name>", "os:<name>" or "arch:<name>". A
+	// MY-26 move needs one (the queue's scarceDemandHost).
+	Reasons    map[string]string
 	Pin        Pin
 	Exclusive  string // "", "device" or "host".
 	Scratch    float64
@@ -188,7 +231,7 @@ type Run struct {
 	Took      time.Duration
 }
 
-// Attempt facts. RAM and Card are the expected sizes it was started with.
+// Attempt facts. RAM and Card are the charges it was started with.
 type Attempt struct {
 	Number                      int
 	Machine, Platform, Session  string
@@ -196,9 +239,10 @@ type Attempt struct {
 	Cores                       int
 	RAM, Card                   float64
 	HighWaterRAM, HighWaterCard float64
+	Measured                    bool      // Offered from a measured pool (a Start's Measured).
 	Offered                     time.Time // When the queue offered it; zero means Started.
-	Started                     time.Time
-	Live                        bool // Running or stopping: it holds its resources until release.
+	Started                     time.Time // The worker's start acknowledgement; zero before it.
+	Live                        bool      // Running or stopping: it holds its resources until release.
 	Stopping                    bool
 	StopCause                   string // A Stop's Cause.
 	StopFor                     string // The demand a release serves.

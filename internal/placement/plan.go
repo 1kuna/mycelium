@@ -20,8 +20,9 @@ type Plan struct {
 // plans again rather than repairing the action:
 //   - the queue revision is the one the plan was made at, so no fact the
 //     plan read has changed;
-//   - the worker session still holds the machine, so a restarted worker
-//     never receives an offer made to its previous process;
+//   - the worker session the plan saw still holds the machine, so a
+//     restarted worker never receives an offer or stop made to its previous
+//     process;
 //   - for a stop, the job's live attempt is still Attempt, so a stale stop
 //     never reaches the retry;
 //   - a start or preparation that waits on a release starts only once the
@@ -34,28 +35,31 @@ type Fence struct {
 }
 
 // Holds reports whether the fence still matches the queue's current
-// revision, the machine's current session, and the job's live attempt
-// (zero when none).
+// revision, the machine's current session, and the attempt the action
+// names (zero for a start or preparation).
 func (f Fence) Holds(revision uint64, session string, attempt int) bool {
 	return f.Revision == revision && f.Session == session && f.Attempt == attempt
 }
 
-// Start assigns a job to a machine. RAM and Card are its expected sizes
-// (Card per device); PriorPeak is the largest high-water of its earlier
-// attempts there.
+// Start assigns a job to a machine. RAM and Card are its charges (Card per
+// device); PriorPeak is the largest high-water of its earlier attempts there.
 type Start struct {
 	Job, Machine, Platform string
 	Devices                []string
 	Cores                  int
 	RAM, Card, PriorPeak   float64
-	Measured               bool // RAM is a measurement, not a first-run estimate.
-	Fence                  Fence
+	// Measured is an offer spent from a measured pool (the queue's
+	// MemoryPools.MeasuredRAM): a first run starts at its floor there.
+	Measured bool
+	Fence    Fence
 }
 
-// Prepare builds a job's environment on the machine it will run on.
+// Prepare builds a job's environment on the machine it will run on. A
+// device setup names its card, which it holds until it reports prepared.
 type Prepare struct {
 	Job, Machine, Environment string
 	Cores                     int
+	Device                    string
 	Fence                     Fence
 }
 

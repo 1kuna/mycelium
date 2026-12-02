@@ -12,9 +12,14 @@ const window = 20
 
 // room is one machine's unclaimed capacity during a pass. Starts debit it at
 // once; a stop credits nothing until its release.
+//
+// RAM is the queue's two-arm room (hostMemoryRoom): the live arm is the
+// admission reading less every holder's unspent growth, the allowance arm,
+// when an allowance is in force, the allowance less every holder's charge.
 type room struct {
 	m         *Machine
-	ram       float64 // Slack: free less every holder's hold (R1).
+	ram       float64 // The live arm.
+	known     bool    // The admission reading exists, and is fresh on a measured route.
 	cores     int     // Free cores; ignored when the machine reports none.
 	slots     int     // Free slots; ignored when the machine has no limit.
 	disk      float64 // Free above the floor on the guarding volume.
@@ -22,14 +27,16 @@ type room struct {
 	cards     []*cardRoom
 	holders   []*holder
 	preparing map[string]bool // The worker's one build turn, by environment.
+	setup     string          // The card a device setup holds: no other accelerator work starts beside it.
 	fences    []fence
 }
 
 type cardRoom struct {
 	*Card
 	slack     float64
+	known     bool
 	holders   int
-	exclusive bool
+	exclusive bool // Held whole: nothing joins it.
 }
 
 // holder is a live attempt, or a start made earlier in this pass.
@@ -39,12 +46,14 @@ type holder struct {
 	attempt   int
 	session   string
 	cores     int
-	ram       float64 // Commitment: the larger of its expected size and high-water (R1).
+	charge    float64 // The charge it started with, frozen.
+	ram       float64 // Commitment: the larger of its charge and high-water (R1).
 	footprint float64
 	expected  float64
 	cards     map[string]float64 // Commitment per card.
 	cardUse   map[string]float64 // Footprint per card.
 	start     time.Time          // When it was offered.
+	started   time.Time          // Its start acknowledgement; zero before it.
 	end       time.Time          // Expected end; zero when unknown or already overrun.
 	whole     bool
 	alone     bool // Cold on unified memory: it holds the machine alone.
@@ -54,11 +63,25 @@ type holder struct {
 	pass      bool
 }
 
+// admits is the pool's admission reading: the sample on a measured route,
+// where a stale sample admits nothing, and the host's own reading elsewhere.
+func (pl *Pool) admits() (float64, bool) {
+	switch {
+	case pl.Unknown || pl.Measured && pl.Stale:
+		return 0, false
+	case !pl.Measured && pl.Reading != nil:
+		return *pl.Reading, true
+	}
+	return pl.Free, true
+}
+
 func newRoom(m *Machine) *room {
-	r := &room{m: m, ram: m.RAM.Free, preparing: make(map[string]bool), cores: m.Cores, slots: m.Slots}
+	r := &room{m: m, preparing: make(map[string]bool), cores: m.Cores, slots: m.Slots}
+	r.ram, r.known = m.RAM.admits()
 	for i := range m.Cards {
-		c := &m.Cards[i]
-		r.cards = append(r.cards, &cardRoom{Card: c, slack: c.Free})
+		c := &cardRoom{Card: &m.Cards[i]}
+		c.slack, c.known = c.admits()
+		r.cards = append(r.cards, c)
 	}
 	if len(m.Disks) > 0 {
 		r.disk, r.hasDisk = m.Disks[0].Free-m.Disks[0].Floor, true
@@ -66,8 +89,23 @@ func newRoom(m *Machine) *room {
 	for _, p := range m.Preparing {
 		r.cores -= max(1, p.Cores)
 		r.preparing[p.Environment] = true
+		if p.Device != "" {
+			r.reserveSetup(p.Device)
+		}
 	}
 	return r
+}
+
+// reserveSetup gives a device setup its card, whole, and the worker's
+// accelerator lane until it reports prepared.
+func (r *room) reserveSetup(id string) {
+	r.setup = id
+	for _, c := range r.cards {
+		if c.ID == id {
+			c.holders++
+			c.exclusive = true
+		}
+	}
 }
 
 // cold reports work with no measured size on this platform: no clean run and
@@ -77,13 +115,18 @@ func cold(j *Job, platform string) bool {
 	return !s.ramKnown && s.prior == 0
 }
 
-// hold debits one live attempt from the room.
+// hold debits one live attempt from the room. Only the current worker
+// session's sample can describe an attempt.
 func (r *room) hold(j *Job, a *Attempt, tier int, now time.Time) {
 	key := AttemptKey{j.ID, a.Number}
-	use := r.m.RAM.Usage[key]
-	h := &holder{job: j, tier: tier, attempt: a.Number, session: a.Session, cores: a.Cores, expected: a.RAM, whole: j.Needs.Exclusive == "host",
-		stopping: a.Stopping, stopCause: a.StopCause, stopFor: a.StopFor, start: a.Offered,
-		cards: make(map[string]float64), cardUse: make(map[string]float64)}
+	current := a.Session == r.m.Session
+	var use Usage
+	if current {
+		use = r.m.RAM.Usage[key]
+	}
+	h := &holder{job: j, tier: tier, attempt: a.Number, session: a.Session, cores: a.Cores, charge: a.RAM, expected: a.RAM,
+		whole: j.Needs.Exclusive == "host", stopping: a.Stopping, stopCause: a.StopCause, stopFor: a.StopFor,
+		start: a.Offered, started: a.Started, cards: make(map[string]float64), cardUse: make(map[string]float64)}
 	if h.start.IsZero() {
 		h.start = a.Started
 	}
@@ -98,21 +141,33 @@ func (r *room) hold(j *Job, a *Attempt, tier int, now time.Time) {
 	h.footprint = use.Footprint
 	h.ram = max(a.RAM, a.HighWaterRAM, use.HighWater, use.Footprint)
 	r.ram -= h.ram - h.footprint
+	whole := holdsCardsWhole(j, a.Platform, len(a.Devices), a.Measured)
 	for _, c := range r.cards {
 		if !slices.Contains(a.Devices, c.ID) || c.Unified {
 			continue
 		}
-		u := c.Usage[key]
+		var u Usage
+		if current {
+			u = c.Usage[key]
+		}
 		commit := max(a.Card, a.HighWaterCard, u.HighWater, u.Footprint)
 		c.slack -= commit - u.Footprint
 		c.holders++
-		c.exclusive = c.exclusive || j.Needs.Exclusive == "device"
+		c.exclusive = c.exclusive || whole
 		h.cards[c.ID], h.cardUse[c.ID] = commit, u.Footprint
 	}
-	if took, ok := expectedDuration(j, a.Platform); ok && a.Started.Add(took).After(now) {
+	// Only a started attempt's measured duration ends it (poolHolderEnd).
+	if took, ok := expectedDuration(j, a.Platform); ok && !a.Started.IsZero() && a.Started.Add(took).After(now) {
 		h.end = a.Started.Add(took)
 	}
 	r.debit(h)
+}
+
+// holdsCardsWhole is the queue's card custody (sharesDevice): a
+// device-exclusive job, a first run with no card size, and a multi-card group
+// not offered from measurements each hold their cards alone.
+func holdsCardsWhole(j *Job, platform string, cards int, measured bool) bool {
+	return j.Needs.Exclusive == "device" || !expectedSize(j, platform).cardKnown || cards > 1 && !measured
 }
 
 func (r *room) debit(h *holder) {
@@ -121,21 +176,30 @@ func (r *room) debit(h *holder) {
 	r.holders = append(r.holders, h)
 }
 
-func (r *room) capped() float64 {
-	committed := 0.0
+func (r *room) committed() float64 {
+	c := 0.0
 	for _, h := range r.holders {
-		committed += h.ram
+		c += h.ram
 	}
-	return min(r.ram, r.m.RAM.Capacity-committed)
+	return c
 }
 
-// reach is the RAM slack with nothing running.
-func (r *room) reach() float64 {
-	s := r.ram
-	for _, h := range r.holders {
-		s += h.ram
+// capped is the RAM room now: the live arm, within the allowance arm when an
+// allowance is in force.
+func (r *room) capped() float64 {
+	if a := r.m.RAM.Allowance; a > 0 {
+		return min(r.ram, a-r.committed())
 	}
-	return min(s, r.m.RAM.Capacity)
+	return r.ram
+}
+
+// reach is the RAM room with nothing running.
+func (r *room) reach() float64 {
+	s := r.ram + r.committed()
+	if a := r.m.RAM.Allowance; a > 0 {
+		return min(s, a)
+	}
+	return s
 }
 
 func (r *room) whole() *holder {
@@ -159,12 +223,17 @@ func (r *room) devices(keep string) bool {
 	})
 }
 
-func (r *room) value() float64 {
+// scarcity is the machine's value for keeping it free (MY-18): its cards,
+// and one more for a CPU route on a machine that has cards.
+func (r *room) scarcity(cpu bool) float64 {
 	v := 0.0
 	for _, c := range r.m.Cards {
 		v += 1000 + c.Capacity
 	}
-	return v + r.m.RAM.Capacity
+	if cpu && len(r.m.Cards) > 0 {
+		v++
+	}
+	return v
 }
 
 // save snapshots the room's counters; the returned function restores them.
@@ -212,20 +281,23 @@ type size struct {
 func expectedSize(j *Job, platform string) size {
 	var s size
 	runs := 0
-	for i := len(j.History) - 1; i >= 0 && runs < window; i-- {
+	for i := len(j.History) - 1; i >= 0; i-- {
 		r := j.History[i]
 		if r.Platform != platform {
 			continue
 		}
-		runs++
+		// The duration is the last measured one (the queue's
+		// lastAcceptedSeconds); a run without one teaches none.
+		if !s.durationKnow && r.Took > 0 {
+			s.duration, s.durationKnow = r.Took, true
+		}
+		if runs++; runs > window {
+			continue
+		}
 		s.ram, s.ramKnown = max(s.ram, r.RAM), true
 		if r.Card > 0 {
 			s.card, s.cardKnown = max(s.card, r.Card), true
 		}
-		if r.Took > s.duration {
-			s.duration = r.Took
-		}
-		s.durationKnow = true
 	}
 	// A stop over the expected size raises the next one (R5); a stop within
 	// it measured the owners, not the job. A later clean run of this job

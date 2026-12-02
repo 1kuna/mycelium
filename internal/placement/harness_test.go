@@ -35,6 +35,8 @@ type harness struct {
 
 type facts struct {
 	Seq       int
+	Rev       uint64               // The queue revision: every placement fact change moves it.
+	LastStop  map[string]time.Time // When each machine last had a memory stop.
 	Jobs      map[string]*job
 	Machines  map[string]*machine
 	History   map[string][]placement.Run
@@ -63,6 +65,7 @@ type job struct {
 	Guard    time.Duration    // Rank-reclaim protection, stored when rank reclaim moves it.
 	Yield    *placement.Yield // A MY-26 move keeps it off the machine it left.
 	Resume   bool             // Mycelium stopped it for its own maintenance.
+	Stopped  int              // Production preemptions.
 }
 
 type avoidance struct {
@@ -95,7 +98,7 @@ type upload struct {
 func openHarness(root string, clock *scenario.Clock) (scenario.Backend, error) {
 	h := &harness{path: filepath.Join(root, "facts.json"), clock: clock}
 	h.facts = facts{Jobs: map[string]*job{}, Machines: map[string]*machine{}, History: map[string][]placement.Run{},
-		Blobs: map[string][]byte{}, Uploads: map[string]upload{}, Disabled: map[string]string{}, HostOff: map[string]bool{}}
+		Blobs: map[string][]byte{}, Uploads: map[string]upload{}, Disabled: map[string]string{}, HostOff: map[string]bool{}, LastStop: map[string]time.Time{}}
 	if data, err := os.ReadFile(h.path); err == nil {
 		if err := json.Unmarshal(data, &h.facts); err != nil {
 			return scenario.Backend{}, err
@@ -107,6 +110,9 @@ func openHarness(root string, clock *scenario.Clock) (scenario.Backend, error) {
 	route := func(pattern string, f func(*http.Request) (any, error)) {
 		mux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
 			h.mu.Lock()
+			if r.Method != http.MethodGet && r.Method != http.MethodHead {
+				h.Rev++
+			}
 			out, err := f(r)
 			if err == nil {
 				err = h.save()
@@ -155,7 +161,8 @@ func openHarness(root string, clock *scenario.Clock) (scenario.Backend, error) {
 	tick := func() error {
 		h.mu.Lock()
 		defer h.mu.Unlock()
-		h.stops(placement.Place(h.snapshot(), h.clock))
+		h.Rev++
+		h.apply(placement.Place(h.snapshot(), h.clock), "")
 		return h.save()
 	}
 	return scenario.Backend{Handler: mux, Tick: tick, Close: func() error { return nil }}, nil
@@ -200,7 +207,7 @@ func (h *harness) submit(r *http.Request) (any, error) {
 	h.Seq++
 	j := &job{ID: fmt.Sprintf("%032x", h.Seq), Spec: s, State: "queued", Queued: h.clock.Now(), Waiting: h.clock.Now(), Rev: 1}
 	h.Jobs[j.ID] = j
-	h.stops(placement.Place(h.snapshot(), h.clock))
+	h.apply(placement.Place(h.snapshot(), h.clock), "")
 	return h.view(j), nil
 }
 
@@ -224,6 +231,9 @@ func (h *harness) view(j *job) scenario.Job {
 			memory := map[string]any{"ram": map[string]any{"charge_gb": a.RAM, "prior_peak_gb": prior}}
 			if a.Card > 0 {
 				memory["card"] = map[string]any{"charge_gb": a.Card}
+			}
+			if a.Measured {
+				memory["measured_ram"] = true
 			}
 			out.Memory, _ = json.Marshal(memory)
 		}
@@ -473,11 +483,15 @@ func (h *harness) complete(r *http.Request) (any, error) {
 	}
 	now := h.clock.Now()
 	a.Live = false
+	ran := a.Started
+	if ran.IsZero() {
+		ran = a.Offered
+	}
 	if in.Success || in.ReleaseOnly || a.Stopping {
 		// Recent service by tier and resource family is the fair-share fact.
 		pj := h.job(j)
 		h.Service = append(h.Service, placement.Service{Tier: h.policy().Tier(pj.Project, pj.Class), Family: pj.Family(), Project: pj.Project,
-			Seconds: now.Sub(a.Started).Seconds(), At: now})
+			Seconds: now.Sub(ran).Seconds(), At: now})
 	}
 	switch {
 	case in.ReleaseOnly:
@@ -485,12 +499,17 @@ func (h *harness) complete(r *http.Request) (any, error) {
 	case in.Success:
 		j.State, j.Outputs, a.Released = "succeeded", in.OutputRefs, false
 		if p := in.MemoryPeak; p != nil && (p.Learned != nil && p.Learned.RAM.Complete || p.Learned == nil && p.HostGB > 0) {
-			run := placement.Run{Platform: a.Platform, RAM: p.HostGB, Took: now.Sub(a.Started)}
-			if p.Learned != nil {
+			run := placement.Run{Platform: a.Platform, RAM: p.HostGB, Took: now.Sub(ran)}
+			switch {
+			case p.Learned != nil:
 				run.RAM = p.Learned.RAM.PeakGB
 				if p.Learned.Card.Complete {
 					run.Card = p.Learned.Card.PeakGB
 				}
+			case len(a.Devices) == 1:
+				// A previous-release worker's card peak; a group's total
+				// can't size one card.
+				run.Card = p.DeviceGB
 			}
 			key := workKey(j.Spec)
 			h.History[key] = append(h.History[key], run)
@@ -504,7 +523,7 @@ func (h *harness) complete(r *http.Request) (any, error) {
 		if j.Avoid == nil {
 			j.Avoid = map[string][]avoidance{}
 		}
-		j.Avoid[a.Machine] = append(j.Avoid[a.Machine], avoidance{Cause: "command_exit", Until: now.Add(max(time.Second, now.Sub(a.Started)))})
+		j.Avoid[a.Machine] = append(j.Avoid[a.Machine], avoidance{Cause: "command_exit", Until: now.Add(max(time.Second, now.Sub(ran)))})
 		j.State, j.Waiting = "queued", now
 	default:
 		j.State = "failed"
@@ -604,31 +623,7 @@ func (h *harness) checkin(r *http.Request) (any, error) {
 			reply.Attempts = append(reply.Attempts, scenario.AttemptDirective{Execution: scenario.Execution{ID: j.ID, Attempt: a.Number}, Job: &out})
 		}
 	}
-	plan := placement.Place(h.snapshot(), h.clock)
-	h.stops(plan)
-	for _, s := range plan.Starts {
-		if s.Machine != id {
-			continue
-		}
-		j := h.Jobs[s.Job]
-		if !s.Fence.Holds(plan.Revision, c.Machine.Session, 0) {
-			continue
-		}
-		a := attempt{Session: c.Machine.Session, Attempt: placement.Attempt{Number: len(j.Attempts) + 1, Machine: id, Platform: s.Platform,
-			Session: c.Machine.Session, Devices: s.Devices, Cores: s.Cores, RAM: s.RAM, Card: s.Card, Offered: now, Started: now, Live: true}}
-		j.Resume = false
-		j.Attempts = append(j.Attempts, a)
-		j.State = "running"
-		j.Rev++
-		out := h.view(j)
-		reply.Attempts = append(reply.Attempts, scenario.AttemptDirective{Execution: scenario.Execution{ID: j.ID, Attempt: a.Number}, Job: &out})
-	}
-	for _, p := range plan.Prepares {
-		if p.Machine != id {
-			continue
-		}
-		m.Preparing = append(m.Preparing, placement.Preparation{Environment: p.Environment, Job: p.Job, Cores: p.Cores})
-	}
+	reply.Attempts = append(reply.Attempts, h.apply(placement.Place(h.snapshot(), h.clock), id)...)
 	// Re-deliver every preparation until the worker reports it prepared.
 	for _, p := range m.Preparing {
 		reply.EnvironmentPlan = append(reply.EnvironmentPlan, struct {
@@ -653,18 +648,37 @@ func (h *harness) checkin(r *http.Request) (any, error) {
 	return reply, nil
 }
 
-func (h *harness) stops(plan placement.Plan) {
+// session is the worker session that holds a machine now.
+func (h *harness) session(id string) string {
+	if m := h.Machines[id]; m != nil {
+		return m.Report.Session
+	}
+	return ""
+}
+
+// apply carries out a plan as the queue adapter does: each action only while
+// its fence holds, against the revision and worker sessions now, and then
+// the revision moves on. Stops apply on any machine; starts and
+// preparations only for the worker checking in, whose new offers it returns.
+func (h *harness) apply(plan placement.Plan, worker string) []scenario.AttemptDirective {
+	rev, now := h.Rev, h.clock.Now()
+	defer func() { h.Rev++ }()
 	for _, s := range plan.Stops {
 		j := h.Jobs[s.Job]
-		a := &j.Attempts[len(j.Attempts)-1]
-		if !a.Live || !s.Fence.Holds(plan.Revision, a.Session, a.Number) {
+		if j == nil || len(j.Attempts) == 0 {
 			continue
 		}
-		a.Stopping, a.StopCause, a.StopFor, a.StopAt, a.Save = true, s.Cause, s.For, h.clock.Now().Add(s.Grace), s.Save
-		if s.Cause == "memory" {
-			a.Evidence = memoryEvidence(s, h.Machines[s.Machine])
+		a := &j.Attempts[len(j.Attempts)-1]
+		if !a.Live || !s.Fence.Holds(rev, h.session(s.Machine), a.Number) {
+			continue
 		}
+		a.Stopping, a.StopCause, a.StopFor, a.StopAt, a.Save = true, s.Cause, s.For, now.Add(s.Grace), s.Save
 		switch s.Cause {
+		case "memory":
+			a.Evidence = memoryEvidence(s, h.Machines[s.Machine])
+			h.LastStop[s.Machine] = now
+		case "priority":
+			j.Stopped++
 		case "rank":
 			j.Guard = s.Guard // Rank moves never count as production preemptions.
 		case "move":
@@ -673,6 +687,32 @@ func (h *harness) stops(plan placement.Plan) {
 		j.State = "stopping"
 		j.Rev++
 	}
+	var offers []scenario.AttemptDirective
+	if worker == "" {
+		return offers
+	}
+	session := h.session(worker)
+	for _, s := range plan.Starts {
+		j := h.Jobs[s.Job]
+		if s.Machine != worker || j == nil || !s.Fence.Holds(rev, session, 0) {
+			continue
+		}
+		a := attempt{Session: session, Attempt: placement.Attempt{Number: len(j.Attempts) + 1, Machine: worker, Platform: s.Platform,
+			Session: session, Devices: s.Devices, Cores: s.Cores, RAM: s.RAM, Card: s.Card, Measured: s.Measured, Offered: now, Live: true}}
+		j.Resume = false
+		j.Attempts = append(j.Attempts, a)
+		j.State = "running"
+		j.Rev++
+		out := h.view(j)
+		offers = append(offers, scenario.AttemptDirective{Execution: scenario.Execution{ID: j.ID, Attempt: a.Number}, Job: &out})
+	}
+	m := h.Machines[worker]
+	for _, p := range plan.Prepares {
+		if p.Machine == worker && m != nil && p.Fence.Holds(rev, session, 0) {
+			m.Preparing = append(m.Preparing, placement.Preparation{Environment: p.Environment, Job: p.Job, Cores: p.Cores, Device: p.Device})
+		}
+	}
+	return offers
 }
 
 func (h *harness) policy() placement.Policy {
@@ -698,10 +738,10 @@ func (h *harness) policy() placement.Policy {
 	return out
 }
 
-// snapshot turns the stored facts into the planner's input. The harness
-// serializes every request, so its sequence number is the queue revision.
+// snapshot turns the stored facts into the planner's input at the current
+// revision.
 func (h *harness) snapshot() placement.Snapshot {
-	s := placement.Snapshot{Policy: h.policy(), Service: h.Service, Revision: uint64(h.Seq)}
+	s := placement.Snapshot{Policy: h.policy(), Service: h.Service, Revision: h.Rev}
 	ids := make([]string, 0, len(h.Machines))
 	for id := range h.Machines {
 		ids = append(ids, id)
@@ -730,15 +770,39 @@ const gib = 1 << 30
 func (h *harness) machine(m *machine) placement.Machine {
 	rep := m.Report
 	pm := placement.Machine{ID: rep.ID, Session: rep.Session, Slots: rep.MaxJobs, Builder: rep.EnvironmentBuilder, Environments: rep.Environments,
-		Preparing: m.Preparing, Gone: h.HostOff[rep.HostID]}
+		Preparing: m.Preparing, Gone: h.HostOff[rep.HostID], Cached: rep.CachedSharedInputs, LastMemoryStop: h.LastStop[rep.ID],
+		MeasuredGroups: slices.Contains(rep.Capabilities, "measured_xpu_group_v1")}
 	if p := rep.CapabilityProfile; p != nil {
 		pm.OS, pm.Arch, pm.Cores = p.OS, p.Arch, p.LogicalCPUs
 	}
-	pm.RAM = placement.Pool{Free: rep.HostAvailableMemoryGB, Capacity: rep.HostMemoryBudgetGB, Usage: map[placement.AttemptKey]placement.Usage{},
+	// The measured routes (usesMeasuredRAM, hasMeasuredXPU).
+	linux := pm.OS == "linux" && rep.MemoryContainment != nil && rep.MemoryContainment.State == "available" &&
+		slices.Contains(rep.Capabilities, "measured_linux_ram_v1")
+	keep := darwinKeep(rep)
+	measuredCard := linux && slices.Contains(rep.Capabilities, "measured_xpu_card_v1")
+	pm.RAM = placement.Pool{Free: rep.HostAvailableMemoryGB, Allowance: rep.HostMemoryBudgetGB, Capacity: rep.HostMemoryBudgetGB,
+		Measured: keep > 0 || linux, Usage: map[placement.AttemptKey]placement.Usage{},
 		Unknown:  !rep.HostMemoryMeasured || rep.MemoryShadow == nil && slices.Contains(rep.Capabilities, "sampled_memory_pool_v1"),
 		Declared: rep.MemoryShadow == nil}
 	if pm.RAM.Capacity == 0 && rep.CapabilityProfile != nil {
-		pm.RAM.Capacity = float64(rep.CapabilityProfile.SystemMemoryBytes) / gib
+		pm.RAM.Capacity = float64(rep.CapabilityProfile.SystemMemoryBytes)/gib - keep
+	}
+	devices := rep.Devices
+	if len(devices) == 0 && rep.GPU != "" && rep.GPU != "cpu" {
+		devices = []scenario.Device{{ID: "0", Platform: rep.GPU, Unified: rep.UnifiedMemory, TotalMemoryGB: rep.TotalMemoryGB, FreeMemoryGB: rep.FreeMemoryGB}}
+	}
+	if !pm.RAM.Measured {
+		// The host's own reading (hostReading): the available reading, within
+		// the raw free memory less its margin when the worker sends one. A
+		// unified CUDA host admits only from that physical reading.
+		reading, o := rep.HostAvailableMemoryGB, rep.MemoryObservation
+		unified := slices.ContainsFunc(devices, func(d scenario.Device) bool { return d.Platform == "cuda" && (d.Unified || d.MemoryMode == "unified") })
+		if o != nil && o.TotalGB > 0 {
+			reading = min(reading, o.TotalGB-o.UsedGB-max(keep, o.ReserveGB))
+		} else if unified {
+			pm.RAM.Unknown = true
+		}
+		pm.RAM.Reading = &reading
 	}
 	for _, a := range m.Attempts {
 		if u := a.Memory; u != nil && u.FootprintGB != nil {
@@ -752,11 +816,12 @@ func (h *harness) machine(m *machine) placement.Machine {
 		}
 	}
 	// The worker's check-in period is one second; an older sample is stale.
-	stale := m.Age > time.Second
+	stale, sampled := m.Age > time.Second, h.clock.Now().Add(-m.Age)
 	pool := func(dst *placement.Pool, p scenario.MemoryPool, keep float64) {
-		dst.Capacity, dst.Stale, dst.Keep, dst.Pressure = p.CapacityGB, stale, max(keep, p.KeepGB), p.PressureWarning
+		dst.Stale, dst.SampledAt, dst.Keep, dst.Pressure = stale, sampled, max(keep, p.KeepGB), p.PressureWarning
+		dst.Capacity = max(dst.Capacity, p.CapacityGB)
 		dst.OwnersGrowth = max(0, p.OwnersForecast-p.OwnersGB)
-		if p.FreeGB != nil && !stale {
+		if p.FreeGB != nil {
 			dst.Free, dst.Forecast = *p.FreeGB, p.ForecastFreeGB
 		} else {
 			dst.Free -= p.KeepGB
@@ -767,20 +832,17 @@ func (h *harness) machine(m *machine) placement.Machine {
 		// The pool sample names each attempt's use there; one without a
 		// footprint isn't sampled yet.
 		for _, a := range p.Attempts {
-			key := placement.AttemptKey{Job: a.ID, Attempt: a.Attempt}
+			u := placement.Usage{Expected: a.ExpectedGB}
 			if a.FootprintGB != nil {
-				dst.Usage[key] = placement.Usage{Footprint: *a.FootprintGB, HighWater: max(a.HighWaterGB, *a.FootprintGB), Expected: a.ExpectedGB, Sampled: true}
-			} else {
-				delete(dst.Usage, key)
+				u.Footprint, u.HighWater, u.Sampled = *a.FootprintGB, max(a.HighWaterGB, *a.FootprintGB), true
 			}
+			dst.Usage[placement.AttemptKey{Job: a.ID, Attempt: a.Attempt}] = u
 		}
 	}
 	if p, ok := pools["ram"]; ok {
-		pool(&pm.RAM, p, darwinKeep(rep))
-	}
-	devices := rep.Devices
-	if len(devices) == 0 && rep.GPU != "" && rep.GPU != "cpu" {
-		devices = []scenario.Device{{ID: "0", Platform: rep.GPU, Unified: rep.UnifiedMemory, TotalMemoryGB: rep.TotalMemoryGB, FreeMemoryGB: rep.FreeMemoryGB}}
+		pool(&pm.RAM, p, keep)
+	} else if pm.RAM.Measured {
+		pm.RAM.Unknown = true
 	}
 	for _, d := range devices {
 		c := placement.Card{ID: d.ID, Backend: d.Platform, Unified: d.Unified || d.MemoryMode == "unified", OffReason: d.Reason}
@@ -788,7 +850,9 @@ func (h *harness) machine(m *machine) placement.Machine {
 			c.OffReason = reason
 		}
 		c.Off = c.OffReason != ""
-		c.Pool = placement.Pool{Free: d.FreeMemoryGB - d.ReserveGB, Capacity: d.BudgetGB, Usage: map[placement.AttemptKey]placement.Usage{}}
+		reading := d.FreeMemoryGB - d.ReserveGB
+		c.Pool = placement.Pool{Free: reading, Reading: &reading, Capacity: d.BudgetGB, Measured: measuredCard && d.Platform == "xpu" && !c.Unified,
+			Usage: map[placement.AttemptKey]placement.Usage{}}
 		if c.Capacity == 0 {
 			c.Capacity = d.TotalMemoryGB
 		}
@@ -799,6 +863,8 @@ func (h *harness) machine(m *machine) placement.Machine {
 		}
 		if p, ok := pools["card/"+d.ID]; ok {
 			pool(&c.Pool, p, 0)
+		} else if c.Measured {
+			c.Unknown = true // A measured card admits only from its sample.
 		}
 		pm.Cards = append(pm.Cards, c)
 	}
@@ -823,7 +889,7 @@ func darwinKeep(rep scenario.Machine) float64 {
 func (h *harness) job(j *job) placement.Job {
 	s := j.Spec
 	pj := placement.Job{ID: j.ID, Project: s.Project, Class: s.Class, QueuedAt: j.Queued, WaitingSince: j.Waiting, Paused: j.Paused,
-		History: h.History[workKey(s)], Guard: j.Guard, Yield: j.Yield, MaintenanceResume: j.Resume && j.State == "queued"}
+		History: h.History[workKey(s)], Guard: j.Guard, Yield: j.Yield, MaintenanceResume: j.Resume && j.State == "queued", PreemptionCount: j.Stopped}
 	if pj.Class == "" {
 		pj.Class = "experiment"
 	}
@@ -835,12 +901,24 @@ func (h *harness) job(j *job) placement.Job {
 		n.Backends = []string{"any"}
 	}
 	n.Cores, n.HostRAM, n.MinRAM, n.MinCard, n.CardHint = s.Needs.CPUCores, s.Needs.HostMemoryGB, s.Needs.MinHostMemoryGB, s.Needs.MinDeviceMemoryGB, s.Needs.MemoryGB
+	n.Reasons = s.RequirementReasons
+	if s.ExclusiveDevice {
+		n.Exclusive = "device"
+	}
+	for _, in := range s.SharedInputs {
+		pj.SharedInputs = append(pj.SharedInputs, cacheKey(in))
+	}
+	slices.Sort(pj.SharedInputs)
 	for _, t := range s.Targets {
 		n.Targets = append(n.Targets, placement.Target{OS: t.OS, Arch: t.Arch})
 	}
 	if a := s.Advanced; a != nil {
 		pj.Resumable = a.Resumable
-		n.Exclusive = a.Exclusive
+		if a.Exclusive != "" {
+			n.Exclusive = a.Exclusive
+		} else if a.ExclusiveDevice {
+			n.Exclusive = "device"
+		}
 		if a.Pin != nil {
 			n.Pin = placement.Pin{Machine: a.Pin.Host, Device: a.Pin.Device, Target: a.Pin.Target}
 		}
@@ -889,6 +967,19 @@ func (h *harness) job(j *job) placement.Job {
 		}
 	}
 	return pj
+}
+
+// cacheKey is the key a worker lists once it holds a shared input: a hash of
+// its content identity.
+func cacheKey(in scenario.SharedInput) string {
+	b, _ := json.Marshal(struct {
+		Ref      scenario.FileRef
+		Archive  string
+		Tree     bool
+		Manifest scenario.FileManifest
+	}{Ref: scenario.FileRef{SHA256: in.SHA256, SizeBytes: in.SizeBytes}})
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
 }
 
 func mustBase64(v string) []byte {
