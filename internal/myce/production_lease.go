@@ -203,7 +203,7 @@ func (q *Queue) productionLeaseHosts(l ProductionLease) []string {
 func (q *Queue) productionDrainBlocker(host string) string {
 	for _, d := range q.productionDemands() {
 		eligible := q.startEligibleHosts(d.job)
-		if !slices.Contains(eligible, host) {
+		if !slices.Contains(eligible, host) || !q.variantsHostSupported(d.job, host) {
 			continue
 		}
 		other := false

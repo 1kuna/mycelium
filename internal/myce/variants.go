@@ -42,7 +42,29 @@ func (q *Queue) releaseOldWorkerAttempt(j *Job, m *Machine) bool {
 	// upgrade_drain: a planned, uncharged stop the previous release also knows,
 	// so a queue-only rollback before the release settles charges nothing.
 	q.moveAttempt(j, moveOrder{cause: causeUpgrade, why: variantWorkerPending})
+	if j.Spec.StartBy != nil && !absoluteStartBy(j) && j.StartWindow > 0 {
+		// The revoked offer was not a failed start; the requeue gets a full
+		// relative window. A caller's absolute start_by still binds.
+		deadline := q.clock.Now().Add(j.StartWindow)
+		j.Spec.StartBy = &deadline
+		j.StartCapacityBudget = nil
+	}
 	return true
+}
+
+// variantsHostSupported reports whether any worker on host can run j's shape.
+// Upgrading a host that cannot is what unblocks j, so a fleet drain never waits
+// for it there.
+func (q *Queue) variantsHostSupported(j *Job, host string) bool {
+	if !j.Spec.hasVariants() {
+		return true
+	}
+	for _, m := range q.s.Machines {
+		if hostID(m) == host && !m.Gone && variantsSupported(j, m) {
+			return true
+		}
+	}
+	return false
 }
 
 // ExecutionTarget is an exact variant target, or a job target that may omit

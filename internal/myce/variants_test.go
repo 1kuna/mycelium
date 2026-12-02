@@ -4,6 +4,9 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
@@ -318,7 +321,7 @@ func TestOldWorkerOfferReleasesWithoutRetryCharge(t *testing.T) {
 	// check-in branch; GPU-less fixtures without devices take the other one.
 	for _, path := range []string{"replay", "inventory replay", "held report", "launch", "started", "native custody", "refusal"} {
 		t.Run(path, func(t *testing.T) {
-			q, _ := fixture(t)
+			q, clock := fixture(t)
 			legacyRegistration(t, q, "render", "2", cpuVariant(t, q))
 			id := submit(t, q, Spec{Name: "page", Project: "consumer", Class: "production", Priority: "production", Extension: "render@2"}).ID
 			upgraded := variantWorker("worker", true)
@@ -326,6 +329,7 @@ func TestOldWorkerOfferReleasesWithoutRetryCharge(t *testing.T) {
 			if offered == nil || offered.ID != id {
 				t.Fatal("no offer")
 			}
+			clock.Advance(q.s.Jobs[id].StartWindow - time.Second) // most of the first window spent
 			// The same worker comes back on the previous release (an upgrade
 			// rollback of the worker, or an offer stored before the upgrade).
 			old := variantWorker("worker", false)
@@ -355,6 +359,10 @@ func TestOldWorkerOfferReleasesWithoutRetryCharge(t *testing.T) {
 				// release settles requeues the job instead of failing it.
 				if c := currentAttemptCopy(q.s.Jobs[id]); c == nil || c.StopCause != causeUpgrade {
 					t.Fatalf("release recorded a stop cause the previous release would charge: %+v", c)
+				}
+				// A revoked offer is not a failed start: a full window again.
+				if j := q.s.Jobs[id]; !j.Spec.StartBy.Equal(clock.Now().Add(j.StartWindow)) {
+					t.Fatalf("revoked offer kept the spent start window: %v", j.Spec.StartBy.Sub(clock.Now()))
 				}
 			}
 			switch path {
@@ -403,6 +411,150 @@ func TestOldWorkerOfferReleasesWithoutRetryCharge(t *testing.T) {
 				t.Fatal("upgraded worker did not get the requeued job")
 			}
 		})
+	}
+}
+
+// Review round 4: while only previous-release workers could run it, a
+// translated production job waits for an upgraded worker without spending its
+// relative start window. A caller's absolute start_by still binds.
+func TestCapabilityPendingKeepsStartWindow(t *testing.T) {
+	for _, absolute := range []bool{false, true} {
+		t.Run(fmt.Sprint("absolute=", absolute), func(t *testing.T) {
+			q, clock := fixture(t)
+			legacyRegistration(t, q, "render", "2", cpuVariant(t, q))
+			old := variantWorker("worker", false)
+			old.Devices = []MachineDevice{}
+			machineCheck(t, q, old)
+			s := Spec{Name: "render", Project: "consumer", Priority: "production", Extension: "render@2"}
+			if absolute {
+				at := clock.Now().Add(ProductionStartTimeout)
+				s.StartBy = &at
+			}
+			id := submit(t, q, s).ID
+			if offer := assignedJob(machineCheck(t, q, old)); offer != nil {
+				t.Fatal("previous-release worker got a variant offer")
+			}
+			clock.Advance(q.s.Jobs[id].Spec.StartBy.Sub(clock.Now()) + time.Second)
+			machineCheck(t, q, old)
+			if absolute {
+				if j := job(t, q, id); j.State != "failed" {
+					t.Fatalf("absolute start_by did not bind: %s", j.State)
+				}
+				return
+			}
+			if j := job(t, q, id); j.State != "queued" {
+				t.Fatalf("capability wait spent the start window: %s %q", j.State, j.Reason)
+			}
+			upgraded := variantWorker("worker", true)
+			upgraded.Devices = []MachineDevice{}
+			if offer := assignedJob(machineCheck(t, q, upgraded)); offer == nil || offer.ID != id {
+				t.Fatal("upgraded worker did not get the waiting job")
+			}
+		})
+	}
+}
+
+// Review round 4: a fleet upgrade does not wait on production work that only
+// waits for this host's upgrade.
+func TestFleetUpgradeSkipsCapabilityPendingJob(t *testing.T) {
+	q, clock, _ := fleetFixture(t, "queue")
+	legacyRegistration(t, q, "render", "2", cpuVariant(t, q))
+	old := variantWorker("worker", false)
+	old.Devices = []MachineDevice{}
+	old.Fleet = fleetTestProof(clock, old.Session, 200, false)
+	machineCheck(t, q, old)
+	id := submit(t, q, Spec{Name: "render", Project: "consumer", Priority: "production", Extension: "render@2"}).ID
+	if blocker := q.productionDrainBlocker(old.HostID); blocker != "" {
+		t.Fatalf("capability-pending job blocks the drain: %s", blocker)
+	}
+	if _, err := q.StartFleetUpgrade(FleetUpgradeRequest{Host: old.HostID}); err != nil {
+		t.Fatal(err)
+	}
+	fleetTick(t, q)
+	q.mu.Lock()
+	for _, h := range q.s.FleetUpgrade.Hosts {
+		if h.Host == old.HostID && strings.Contains(h.Wait, "open production work") {
+			t.Errorf("upgrade waits on the job that waits for it: %q", h.Wait)
+		}
+	}
+	q.mu.Unlock()
+	clock.Advance(job(t, q, id).Spec.StartBy.Sub(clock.Now()) + time.Second)
+	old.Fleet = fleetTestProof(clock, old.Session, 200, false)
+	machineCheck(t, q, old)
+	if j := job(t, q, id); j.State != "queued" {
+		t.Fatalf("job failed while the upgrade was pending: %s %q", j.State, j.Reason)
+	}
+}
+
+// A partial sweep removes the setup marker before any output, so setup runs
+// again rather than vouching for output the sweep already removed.
+func TestPartialCacheSweepRerunsSetup(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("an immutable file (chflags) makes the sweep stop partway")
+	}
+	setWorkerSession(t)
+	source := t.TempDir()
+	j := Job{Spec: Spec{Work: "render", Variants: []Variant{{Target: localTarget("cpu"), Execution: ExecutionSpec{Main: ExecutionMember{Command: []string{"true"}}},
+		Setup: []string{"sh", "-ec", `echo run >> "$1"; for i in $(seq 32); do [ -e "$2-$i" ] || echo kept > "$2-$i"; done`, "setup", "{source}/runs", "{cache}/out"}}}}}
+	runs := filepath.Join(source, "runs") // outside the swept cache
+	// The sweep removes entries in directory order. Jam it on an output that
+	// comes before the marker, so only marker-first removal drops the marker.
+	var w Worker
+	var root, cache, kept string
+	var env map[string]string
+	for range 8 {
+		_ = os.Remove(runs)
+		root = t.TempDir()
+		w = Worker{Machine: variantWorker("worker", true), ExtensionRoot: root}
+		cache = variantCache(root, j.Spec, "cpu")
+		if err := os.MkdirAll(cache, 0700); err != nil {
+			t.Fatal(err)
+		}
+		env = map[string]string{"MYCE_SOURCE_DIR": source, "MYCE_CACHE_DIR": cache}
+		if err := w.runVariantSetup(t.Context(), &j, env); err != nil {
+			t.Fatal(err)
+		}
+		dir, err := os.Open(cache)
+		if err != nil {
+			t.Fatal(err)
+		}
+		names, err := dir.Readdirnames(-1)
+		dir.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, name := range names {
+			if strings.HasPrefix(name, ".setup-") {
+				break
+			}
+			if strings.HasPrefix(name, "out-") {
+				kept = filepath.Join(cache, name)
+				break
+			}
+		}
+		if kept != "" {
+			break
+		}
+	}
+	if kept == "" {
+		t.Fatal("directory order put the marker before every output in every try")
+	}
+	if out, err := exec.Command("/usr/bin/chflags", "uchg", kept).CombinedOutput(); err != nil {
+		t.Fatal(err, string(out))
+	}
+	t.Cleanup(func() { _ = exec.Command("/usr/bin/chflags", "nouchg", kept).Run() })
+	candidates, err := variantCacheCandidates(root)(t.Context())
+	if err != nil || len(candidates.entries) != 1 {
+		t.Fatal("expected one sweepable cache", err)
+	}
+	if _, err := candidates.entries[0].evict(t.Context(), diskCacheEviction(0)); err == nil {
+		t.Fatal("expected the sweep to stop partway")
+	}
+	if err := w.runVariantSetup(t.Context(), &j, env); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(runs); err != nil || string(got) != "run\nrun\n" {
+		t.Fatalf("setup did not run again after a partial sweep: %q %v", got, err)
 	}
 }
 

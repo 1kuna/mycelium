@@ -193,7 +193,9 @@ func (q *Queue) queuedCapacityStatus(j *Job, scans ...*placementScan) (waiting, 
 			if !q.fitsResources(c, &room, room.TotalMemoryGB) {
 				continue
 			}
-			if maintenance || !hostFits(m, c.Spec.Needs.MemoryGB, c.Spec.Needs.HostMemoryGB) || !cpuFits(c, m) || !q.batchSlotFree(m, c) || m.FreeMemoryGB < c.Spec.Needs.MemoryGB || !q.poolCustodyAllows(c, m) || q.workerRAMGate(c, m) != nil {
+			// A previous-release worker waits for its upgrade like maintenance:
+			// infrastructure, not failed startup (one release).
+			if maintenance || !variantsSupported(j, m) || !hostFits(m, c.Spec.Needs.MemoryGB, c.Spec.Needs.HostMemoryGB) || !cpuFits(c, m) || !q.batchSlotFree(m, c) || m.FreeMemoryGB < c.Spec.Needs.MemoryGB || !q.poolCustodyAllows(c, m) || q.workerRAMGate(c, m) != nil {
 				waiting = true
 			} else if pooledMemory(c) && !q.hostBackfillAllows(c, m, q.hostBackfillFences(scan)[hostID(m)]) {
 				waiting = true

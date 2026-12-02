@@ -219,6 +219,14 @@ func variantCacheCandidates(root string) func(context.Context) (diskBudgetCandid
 					return false, nil
 				}
 				defer release()
+				// Drop setup markers first: a sweep that stops partway must not
+				// leave a marker vouching for output it already removed.
+				markers, _ := filepath.Glob(filepath.Join(dir, ".setup-*"))
+				for _, marker := range markers {
+					if err := os.Remove(marker); err != nil {
+						return false, err
+					}
+				}
 				return true, errors.Join(ctx.Err(), removeOwnedTreeBelow(root, dir))
 			}})
 		}
