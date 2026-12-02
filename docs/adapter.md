@@ -196,9 +196,12 @@ refused delivery fails with `receiver_destination_denied`. `myce dev` allows
 loopback. To let projects use a receiver on a private network, the operator
 starts the queue with `--notify-allow` (or `MYCE_NOTIFY_ALLOW`), a
 comma-separated list of host names, addresses and CIDR ranges, for example
-`--notify-allow 192.168.1.0/24,receiver.internal`. Plain HTTP is accepted only
-to those allowed hosts and addresses. T3 scheduled-task webhooks use a public
-HTTPS relay and need no allowance.
+`--notify-allow 192.168.1.0/24,receiver.internal`. Plain HTTP carries the URL
+and payload in cleartext, so it goes only to an allowed address that isn't
+public; the check repeats on every canary and delivery against the address
+actually dialed, so an allowed name that later resolves to a public address
+gets nothing. T3 scheduled-task webhooks use a public HTTPS relay and need no
+allowance.
 
 A failing delivery shows on the job as `notify` (state `retrying` or, after
 five attempts, `failed`) and as a `notify_retrying` or `notify_failed`
@@ -212,13 +215,22 @@ calls; it no longer offers the claim protocol, so such a client runs its
 notifier itself after it sees the job finish, without queue deduplication or
 placement-blocked alerts. Switch those projects to a registered receiver.
 `--completion-webhooks` is retired: the queue never reads the file, and while
-the file exists `myce status` shows an operator finding (`notify_operator`)
+the file exists `myce status` lists an operator finding (`operator_findings`)
 until the file and the flag are removed.
 
-Receiver URLs are credentials. They live in the queue's state, so the queue
-database and its `-wal` and `-shm` files are owner-only (the queue tightens
-existing files on start), and shared-queue replicas, the shared PostgreSQL
-authority and every backup or copy of them carry the same secrets.
+Receiver URLs are credentials. They live in the queue database's own
+`notify_receivers` table, which the previous release leaves alone, so a
+downgrade and re-upgrade keeps them. Every SQLite file the queue opens for
+queue state (the database, its `-wal`, `-shm` and `-journal` files,
+shared-queue replicas, and cutover and rollback staging) is owner-only; the
+queue tightens existing files on open. Its directory must be private too: the
+queue refuses to start when other users can write the database directory or
+its `.uploads`, `.files` or `.joining` roots, and lists an operator finding
+when they can read them. Backups and copies carry the same secrets
+([backups](operations.md#queue-backup-restore-and-relocation)). In a shared
+queue the full URL travels in the PostgreSQL change and snapshot payloads, so
+restrict grants on that database, treat its backups as credentials, and keep
+statement and parameter logging off for the queue's role.
 
 ## Queue health notification
 

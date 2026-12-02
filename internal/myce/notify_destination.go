@@ -2,6 +2,7 @@ package myce
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"net"
@@ -38,7 +39,8 @@ func ParseNotifyDestinations(value string) (NotifyDestinations, error) {
 			d.prefixes = append(d.prefixes, prefix.Masked())
 		default:
 			if ip, err := netip.ParseAddr(item); err == nil {
-				d.prefixes = append(d.prefixes, netip.PrefixFrom(ip.Unmap(), ip.Unmap().BitLen()))
+				ip = checkedAddress(ip)
+				d.prefixes = append(d.prefixes, netip.PrefixFrom(ip, ip.BitLen()))
 				continue
 			}
 			if strings.ContainsAny(item, ":@ ") {
@@ -75,8 +77,12 @@ var nonPublicPrefixes = func() []netip.Prefix {
 	return out
 }()
 
+// checkedAddress is the form every range check uses: IPv4 unmapped from IPv6
+// and no zone, since Prefix.Contains is false for any zoned address.
+func checkedAddress(a netip.Addr) netip.Addr { return a.Unmap().WithZone("") }
+
 func publicAddress(a netip.Addr) bool {
-	a = a.Unmap()
+	a = checkedAddress(a)
 	if !a.IsGlobalUnicast() || a.IsPrivate() {
 		return false
 	}
@@ -88,9 +94,11 @@ func publicAddress(a netip.Addr) bool {
 	return true
 }
 
-func (d NotifyDestinations) allows(host string, a netip.Addr) bool {
-	a = a.Unmap()
-	if publicAddress(a) || d.loopback && a.IsLoopback() || d.hosts[strings.ToLower(host)] {
+// allowsPrivate reports whether the operator (or `myce dev`) allowed this
+// host or address; a public address is not enough for that.
+func (d NotifyDestinations) allowsPrivate(host string, a netip.Addr) bool {
+	a = checkedAddress(a)
+	if d.loopback && a.IsLoopback() || d.hosts[strings.ToLower(host)] {
 		return true
 	}
 	for _, p := range d.prefixes {
@@ -101,11 +109,22 @@ func (d NotifyDestinations) allows(host string, a netip.Addr) bool {
 	return false
 }
 
+// allows is the policy for a connection that will carry TLS.
+func (d NotifyDestinations) allows(host string, a netip.Addr) bool {
+	return publicAddress(a) || d.allowsPrivate(host, a)
+}
+
+// allowsPlain is the policy for plain HTTP: the bearer URL and payload travel
+// in cleartext, so only to an allowed address that isn't public.
+func (d NotifyDestinations) allowsPlain(host string, a netip.Addr) bool {
+	return !publicAddress(a) && d.allowsPrivate(host, a)
+}
+
 var errNotifyDestinationDenied = errors.New("receiver destination is not allowed")
 
-// dial resolves once and connects only to an allowed address, so a later DNS
-// answer can't move the connection somewhere the check didn't see.
-func (d NotifyDestinations) dial(ctx context.Context, network, addr string) (net.Conn, error) {
+// dial resolves once and connects only to an address that passes policy, so
+// a later DNS answer can't move the connection somewhere the check didn't see.
+func (d NotifyDestinations) dial(ctx context.Context, network, addr string, policy func(string, netip.Addr) bool) (net.Conn, error) {
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
 		return nil, err
@@ -119,10 +138,11 @@ func (d NotifyDestinations) dial(ctx context.Context, network, addr string) (net
 	dialer := net.Dialer{Timeout: completionWebhookTimeout}
 	err = errNotifyDestinationDenied
 	for _, a := range addrs {
-		if !d.allows(host, a) {
+		if !policy(host, a) {
 			continue
 		}
 		var conn net.Conn
+		// Dial keeps the zone a link-local address needs; checks drop it.
 		if conn, err = dialer.DialContext(ctx, network, net.JoinHostPort(a.Unmap().String(), port)); err == nil {
 			return conn, nil
 		}
@@ -130,12 +150,36 @@ func (d NotifyDestinations) dial(ctx context.Context, network, addr string) (net
 	return nil, err
 }
 
-// client sends canaries and deliveries. No proxy: the connect-time check must
-// see the receiver's own address. No redirects and no reused connections.
+// dialTLS is the only way an https receiver is reached: the address passes
+// allows, then TLS verifies the receiver's name.
+func (d NotifyDestinations) dialTLS(ctx context.Context, network, addr string) (net.Conn, error) {
+	raw, err := d.dial(ctx, network, addr, d.allows)
+	if err != nil {
+		return nil, err
+	}
+	host, _, _ := net.SplitHostPort(addr)
+	conn := tls.Client(raw, &tls.Config{ServerName: host, MinVersion: tls.VersionTLS12, NextProtos: []string{"http/1.1"}})
+	if err := conn.HandshakeContext(ctx); err != nil {
+		raw.Close()
+		return nil, err
+	}
+	return conn, nil
+}
+
+// client sends canaries and deliveries; every URL the queue dials for a
+// project goes through it. Plain HTTP dials pass allowsPlain and HTTPS dials
+// pass allows, each against the address actually dialed, every time. No
+// proxy, no redirects and no reused connections.
 func (d NotifyDestinations) client() *http.Client {
 	return &http.Client{
-		Timeout:       completionWebhookTimeout,
-		Transport:     &http.Transport{DialContext: d.dial, DisableKeepAlives: true, TLSHandshakeTimeout: completionWebhookTimeout},
+		Timeout: completionWebhookTimeout,
+		Transport: &http.Transport{
+			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				return d.dial(ctx, network, addr, d.allowsPlain)
+			},
+			DialTLSContext:    d.dialTLS,
+			DisableKeepAlives: true,
+		},
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
 }
@@ -157,7 +201,7 @@ func (d NotifyDestinations) validURL(raw string) bool {
 			return true
 		}
 		ip, err := netip.ParseAddr(host)
-		return err == nil && !publicAddress(ip) && d.allows(host, ip)
+		return err == nil && d.allowsPlain(host, ip)
 	}
 	return false
 }

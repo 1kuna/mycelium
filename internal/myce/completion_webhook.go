@@ -120,7 +120,7 @@ func (q *Queue) claimCompletionWebhook(ctx context.Context, id string) (completi
 		}
 		deliveryID := claimCompletionID(j.Completion, "job-completion/"+id)
 		event = completionWebhookEvent{deliveryID, j.ID, j.Spec.SubmissionKey, j.State, maps.Clone(j.OutputRefs)}
-		receiver = q.s.NotifyReceivers[notifyReceiverID(j.Spec.Project, j.Completion.WebhookTarget)]
+		receiver = q.notifyReceivers[notifyReceiverID(j.Spec.Project, j.Completion.WebhookTarget)]
 		return nil
 	})
 	return event, receiver, err
@@ -136,7 +136,7 @@ func (q *Queue) recordCompletionWebhook(ctx context.Context, event completionWeb
 			return err
 		}
 		c := j.Completion
-		if !webhookPending(j) || c.DeliveryID != event.ID || q.s.NotifyReceivers[notifyReceiverID(j.Spec.Project, c.WebhookTarget)].Version != version {
+		if !webhookPending(j) || c.DeliveryID != event.ID || q.notifyReceivers[notifyReceiverID(j.Spec.Project, c.WebhookTarget)].Version != version {
 			return nil
 		}
 		now := q.clock.Now()
@@ -158,7 +158,6 @@ func (q *Queue) recordCompletionWebhook(ctx context.Context, event completionWeb
 // runCompletionWebhooks contacts receivers outside q.mu and the writer turn:
 // claims and outcomes are separate short transactions around each POST.
 func (q *Queue) runCompletionWebhooks(ctx context.Context) {
-	client := q.notifyDestinations.client()
 	q.mu.Lock()
 	q.buildCompletionIndex()
 	q.mu.Unlock()
@@ -181,7 +180,7 @@ func (q *Queue) runCompletionWebhooks(ctx context.Context) {
 		q.mu.RUnlock()
 		// If persistence or leadership failed, wait for the next queue
 		// publication. A frozen claim can safely be retried by its successor.
-		if id != "" && q.deliverCompletionWebhook(ctx, client, id) == nil {
+		if id != "" && q.deliverCompletionWebhook(ctx, id) == nil {
 			continue
 		}
 		if ctx.Err() != nil {
@@ -203,14 +202,14 @@ func (q *Queue) runCompletionWebhooks(ctx context.Context) {
 }
 
 // deliverCompletionWebhook makes one due delivery attempt for job id.
-func (q *Queue) deliverCompletionWebhook(ctx context.Context, client *http.Client, id string) error {
+func (q *Queue) deliverCompletionWebhook(ctx context.Context, id string) error {
 	event, receiver, err := q.claimCompletionWebhook(ctx, id)
 	if err != nil || event.ID == "" {
 		return err
 	}
 	failure := notifyErrorUnregistered
 	if receiver.URL != "" {
-		failure = postCompletionWebhook(ctx, client, receiver.URL, event)
+		failure = q.notifyDestinations.post(ctx, receiver.URL, event)
 	}
 	if err := ctx.Err(); err != nil {
 		return err
@@ -218,8 +217,14 @@ func (q *Queue) deliverCompletionWebhook(ctx context.Context, client *http.Clien
 	return q.recordCompletionWebhook(ctx, event, receiver.Version, failure)
 }
 
-// postCompletionWebhook returns "" when the receiver answered 2xx.
-func postCompletionWebhook(ctx context.Context, client *http.Client, receiver string, event completionWebhookEvent) string {
+// post sends one canary or delivery and returns "" when the receiver answered
+// 2xx. The URL rules are re-checked on every send, and the dialers check the
+// address actually used.
+func (d NotifyDestinations) post(ctx context.Context, receiver string, event completionWebhookEvent) string {
+	if !d.validURL(receiver) {
+		return notifyErrorDenied
+	}
+	client := d.client()
 	body, err := json.Marshal(event)
 	if err != nil {
 		return notifyErrorUnreachable

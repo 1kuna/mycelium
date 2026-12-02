@@ -78,6 +78,7 @@ var sharedQueueTables = map[string]sharedQueueTable{
 	"usage_samples":            sharedTable("at span machine device project job model", "busy idle pinned memory_seconds observed"),
 	"memory_evidence":          sharedTable("kind key", "data"),
 	"gpu_sharing_evidence":     sharedTable("key", "data"),
+	"notify_receivers":         sharedTable("id", "data"),
 }
 
 func captureSharedRows(ctx context.Context, tx *sql.Tx, batch *queueWriteBatch, observe func(string, []any)) (sharedQueueRows, error) {

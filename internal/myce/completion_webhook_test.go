@@ -10,6 +10,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -98,8 +99,7 @@ func TestNotifyReceiverRegistrationDeliveryAndFinding(t *testing.T) {
 	q.mu.Lock()
 	q.buildCompletionIndex()
 	q.mu.Unlock()
-	client := q.notifyDestinations.client()
-	if err := q.deliverCompletionWebhook(ctx, client, j.ID); err != nil {
+	if err := q.deliverCompletionWebhook(ctx, j.ID); err != nil {
 		t.Fatal(err)
 	}
 	deliveryID := receiver.last()["delivery_id"]
@@ -121,7 +121,7 @@ func TestNotifyReceiverRegistrationDeliveryAndFinding(t *testing.T) {
 	}
 	for range completionWebhookAttempts {
 		clock.Advance(time.Hour)
-		if err := q.deliverCompletionWebhook(ctx, client, j.ID); err != nil {
+		if err := q.deliverCompletionWebhook(ctx, j.ID); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -163,7 +163,7 @@ func TestNotifyReceiverRegistrationDeliveryAndFinding(t *testing.T) {
 	if err != nil || receipt.Redelivering != 1 {
 		t.Fatal("rotation", receipt, err)
 	}
-	if err := q.deliverCompletionWebhook(ctx, client, j.ID); err != nil {
+	if err := q.deliverCompletionWebhook(ctx, j.ID); err != nil {
 		t.Fatal(err)
 	}
 	got, _ = c.GetJob(ctx, j.ID)
@@ -237,7 +237,7 @@ func TestNotifyRotationFenceAndSupersede(t *testing.T) {
 	q.buildCompletionIndex()
 	q.mu.Unlock()
 	sent := len(receiver.events)
-	if err := q.deliverCompletionWebhook(ctx, q.notifyDestinations.client(), old.ID); err != nil {
+	if err := q.deliverCompletionWebhook(ctx, old.ID); err != nil {
 		t.Fatal(err)
 	}
 	if len(receiver.events) != sent || notifyStatus(q.retainedJob(old.ID)).State != "superseded" {
@@ -255,6 +255,8 @@ func TestNotifyDestinationPolicy(t *testing.T) {
 		"169.254.169.254": false, "100.64.0.1": false, "0.0.0.0": false, "::1": false,
 		"fe80::1": false, "fd00::1": false, "::ffff:10.0.0.1": false, "::ffff:127.0.0.1": false,
 		"64:ff9b::a00:1": false, "2002:a00:1::": false,
+		// A zone must not hide an address from the special-use ranges.
+		"64:ff9b::a00:1%eth0": false, "2002:a00:1::%x": false, "fe80::1%en0": false, "fd00::1%en0": false,
 	} {
 		if got := none.allows("receiver.example", netip.MustParseAddr(addr)); got != want {
 			t.Errorf("default policy allows %s = %v, want %v", addr, got, want)
@@ -270,6 +272,17 @@ func TestNotifyDestinationPolicy(t *testing.T) {
 	}
 	if _, err := ParseNotifyDestinations("10.0.0.0/33"); err == nil {
 		t.Fatal("invalid range accepted")
+	}
+	// Cleartext needs an allowed address that isn't public, whatever the
+	// name: an allowed HTTP host that now resolves publicly gets nothing.
+	plain, _ := ParseNotifyDestinations("receiver.internal,8.8.8.0/24,fd00::/8")
+	for addr, want := range map[string]bool{"10.0.0.1": true, "8.8.8.8": false, "fd00::1%en0": true} {
+		if got := plain.allowsPlain("receiver.internal", netip.MustParseAddr(addr)); got != want {
+			t.Errorf("plain HTTP to receiver.internal at %s = %v, want %v", addr, got, want)
+		}
+	}
+	if plain.validURL("http://8.8.8.8/hook") || plain.post(t.Context(), "http://8.8.8.8/hook", completionWebhookEvent{}) != notifyErrorDenied {
+		t.Fatal("cleartext to a public address allowed")
 	}
 
 	q, _ := fixture(t)
@@ -305,7 +318,7 @@ func TestNotifyDestinationPolicy(t *testing.T) {
 	q.mu.Lock()
 	q.buildCompletionIndex()
 	q.mu.Unlock()
-	if err := q.deliverCompletionWebhook(ctx, q.notifyDestinations.client(), j.ID); err != nil {
+	if err := q.deliverCompletionWebhook(ctx, j.ID); err != nil {
 		t.Fatal(err)
 	}
 	if f := notifyFinding(q.retainedJob(j.ID)); len(receiver.events) != 1 || f == nil || !strings.Contains(f.What, "--notify-allow") {
@@ -359,8 +372,8 @@ func TestRetiredWebhookFileFinding(t *testing.T) {
 	api := httptest.NewServer(API{Queue: q, Token: "test"}.Handler())
 	defer api.Close()
 	var status CompactStatus
-	if err := (Client{URL: api.URL, Token: "test"}).Call(t.Context(), http.MethodGet, "/api/status", nil, &status); err != nil || status.NotifyOperator != retiredWebhooksFinding {
-		t.Fatal("operator finding missing", status.NotifyOperator, err)
+	if err := (Client{URL: api.URL, Token: "test"}).Call(t.Context(), http.MethodGet, "/api/status", nil, &status); err != nil || !slices.Contains(status.Operator, retiredWebhooksFinding) {
+		t.Fatal("operator finding missing", status.Operator, err)
 	}
 	if !strings.Contains(strings.Join(status.Lines(false), "\n"), "operator: the retired --completion-webhooks") {
 		t.Fatal("status text omits the operator finding")
@@ -369,7 +382,63 @@ func TestRetiredWebhookFileFinding(t *testing.T) {
 		t.Fatal(err)
 	}
 	q.checkRetiredCompletionWebhooks()
-	if q.retiredWebhooksStatus() != "" {
+	if slices.Contains(q.operatorFindings(), retiredWebhooksFinding) {
 		t.Fatal("finding outlived the file")
+	}
+}
+
+// Registrations live in their own table, so they survive a reopen and a
+// previous release rewriting queue_state (scripts/upgrade-compat.py checks
+// the real previous binary).
+func TestNotifyReceiversSurviveReopen(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "queue.db")
+	clock := &fakeClock{now: time.Date(2026, 10, 8, 12, 0, 0, 0, time.UTC)}
+	q, err := Open(path, t.TempDir(), clock, WithLoopbackReceivers())
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(&fakeReceiver{status: http.StatusOK})
+	defer server.Close()
+	if _, err := q.RegisterNotifyReceiver(t.Context(), "test", "orch", NotifyReceiverRequest{URL: server.URL}); err != nil {
+		t.Fatal(err)
+	}
+	q.Close()
+	if q, err = Open(path, t.TempDir(), clock); err != nil {
+		t.Fatal(err)
+	}
+	defer q.Close()
+	if r := q.notifyReceivers[notifyReceiverID("test", "orch")]; r.URL != server.URL || r.Version != 1 {
+		t.Fatal("registration lost on reopen", r.Version)
+	}
+}
+
+// Owner-only files mean nothing in a directory others can write.
+func TestQueueStateDirectoryMustBePrivate(t *testing.T) {
+	clock := &fakeClock{now: time.Date(2026, 10, 8, 12, 0, 0, 0, time.UTC)}
+	writable := filepath.Join(t.TempDir(), "shared")
+	if err := os.Mkdir(writable, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(writable, 0770); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Open(filepath.Join(writable, "queue.db"), t.TempDir(), clock); err == nil || !strings.Contains(err.Error(), "writable by other users") {
+		t.Fatal("group-writable state directory accepted", err)
+	}
+	readable := filepath.Join(t.TempDir(), "readable")
+	if err := os.Mkdir(readable, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(readable, 0750); err != nil {
+		t.Fatal(err)
+	}
+	q, err := Open(filepath.Join(readable, "queue.db"), t.TempDir(), clock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer q.Close()
+	if findings := q.operatorFindings(); len(findings) != 1 || !strings.Contains(findings[0], "readable by other users") {
+		t.Fatal("readable state directory not reported", findings)
 	}
 }

@@ -2,14 +2,18 @@ package myce
 
 import (
 	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"time"
 )
 
 // notifyReceiver is a project's registered completion receiver. URL is a
-// secret: it stays in queue state and is never returned, logged or rendered.
+// secret: it is never returned, logged or rendered.
 type notifyReceiver struct {
 	URL          string    `json:"url"`
 	RegisteredAt time.Time `json:"registered_at"`
@@ -18,6 +22,33 @@ type notifyReceiver struct {
 }
 
 func notifyReceiverID(project, name string) string { return project + "/" + name }
+
+// Receivers have their own table, outside queue_state: the previous release
+// rewrites queue_state without fields it doesn't know, but leaves this table
+// alone, so a downgrade and re-upgrade keeps every registration.
+const notifyReceiversSchema = `CREATE TABLE IF NOT EXISTS notify_receivers (id TEXT PRIMARY KEY, data BLOB NOT NULL)`
+
+func loadNotifyReceivers(db *sql.DB) (map[string]notifyReceiver, error) {
+	rows, err := db.Query(`SELECT id,data FROM notify_receivers`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]notifyReceiver{}
+	for rows.Next() {
+		var id string
+		var data []byte
+		var r notifyReceiver
+		if err := rows.Scan(&id, &data); err != nil {
+			return nil, err
+		}
+		if err := json.Unmarshal(data, &r); err != nil {
+			return nil, errors.New("invalid stored notify receiver")
+		}
+		out[id] = r
+	}
+	return out, rows.Err()
+}
 
 // NotifyReceiverRequest registers or rotates a receiver. The URL travels only
 // in this request body.
@@ -49,19 +80,36 @@ func (q *Queue) RegisterNotifyReceiver(ctx context.Context, project, name string
 		return NotifyReceiverReceipt{}, err
 	}
 	canary := completionWebhookEvent{ID: "receiver-canary/" + ID(), State: "canary"}
-	if failure := postCompletionWebhook(ctx, q.notifyDestinations.client(), request.URL, canary); failure != "" {
+	if failure := q.notifyDestinations.post(ctx, request.URL, canary); failure != "" {
 		return NotifyReceiverReceipt{}, &HTTPError{Status: 422, Code: "notify_canary_failed", Message: "canary delivery failed: " + notifySaw(failure) + "; the receiver was not registered"}
 	}
 	out := NotifyReceiverReceipt{Project: project, Name: name, Canary: "delivered"}
-	err := q.updateRequest(ctx, func() error {
-		now := q.clock.Now()
-		if q.s.NotifyReceivers == nil {
-			q.s.NotifyReceivers = map[string]notifyReceiver{}
+	if err := lockUploadContext(ctx, q.mu.Lock, q.mu.Unlock); err != nil {
+		return NotifyReceiverReceipt{}, err
+	}
+	id := notifyReceiverID(project, name)
+	next := notifyReceiver{URL: request.URL, RegisteredAt: q.clock.Now(), Version: q.notifyReceivers[id].Version + 1}
+	data, err := json.Marshal(next)
+	if err == nil {
+		var batch queueWriteBatch
+		batch.add("INSERT INTO notify_receivers(id,data) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data", id, data)
+		err = q.commitRows(ctx, &batch, false)
+	}
+	if err == nil {
+		if q.notifyReceivers == nil {
+			q.notifyReceivers = map[string]notifyReceiver{}
 		}
-		id := notifyReceiverID(project, name)
-		q.s.NotifyReceivers[id] = notifyReceiver{URL: request.URL, RegisteredAt: now, Version: q.s.NotifyReceivers[id].Version + 1}
-		out.RegisteredAt = now
-		// The owner fixed the receiver: deliver what it missed, with the same IDs.
+		q.notifyReceivers[id] = next
+	}
+	q.mu.Unlock()
+	if err != nil {
+		return NotifyReceiverReceipt{}, err
+	}
+	out.RegisteredAt = next.RegisteredAt
+	// The owner fixed the receiver: deliver what it missed, with the same IDs.
+	// A failure here leaves the registration in place; registering again
+	// repeats this idempotent step.
+	err = q.updateRequest(ctx, func() error {
 		for id := range q.completionPending {
 			j := q.retainedJob(id)
 			if j == nil || j.Completion == nil || j.Spec.Project != project || j.Completion.WebhookTarget != name || j.Completion.WebhookFailures == 0 {
@@ -98,11 +146,14 @@ func (q *Queue) checkRetiredCompletionWebhooks() {
 	}
 }
 
-func (q *Queue) retiredWebhooksStatus() string {
+// operatorFindings reads only immutable startup findings and an atomic flag,
+// so status can call it without q.mu.
+func (q *Queue) operatorFindings() []string {
+	out := slices.Clone(q.stateDirFindings)
 	if q.retiredWebhooksPresent.Load() {
-		return retiredWebhooksFinding
+		out = append(out, retiredWebhooksFinding)
 	}
-	return ""
+	return out
 }
 
 func (a API) registerNotifyReceivers(mux *requestMux) {
