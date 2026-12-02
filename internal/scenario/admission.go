@@ -586,11 +586,13 @@ func (suite suite) admission(t *testing.T) {
 	})
 
 	// The 40 GiB holder reports the #2625 split reading: 1 GiB in its cgroup
-	// and 20 GiB on the CUDA device. The cold CPU job is charged the 55 GiB
-	// reading less the holder's remaining growth.
+	// and 20 GiB on the CUDA device. With 55 GiB physically free, 51 GiB is
+	// allocatable above the 4 GiB reserve, and the cold CPU job is charged
+	// that less the holder's remaining growth: 25 or 19 GiB.
+	const allocatable = 51
 	for _, holder := range []struct {
 		expected, footprint, device, charge float64
-	}{{70, 45, 0, 30}, {40, 21, 20, 36}} {
+	}{{70, 45, 0, 26}, {40, 21, 20, 32}} {
 		t.Run(fmt.Sprintf("one cold CPU job at a time beside a %g GiB protected holder", holder.expected), func(t *testing.T) {
 			f := unified(t)
 			protected := productionJob(memoryJob("protected-measured", holder.expected, false))
@@ -599,7 +601,7 @@ func (suite suite) admission(t *testing.T) {
 			f.advance(time.Second)
 			resident := running{job: a, footprint: gib(holder.footprint), device: holder.device}
 			first := f.submit(cpuMemoryJob("first-cold", 0))
-			b := f.launchOffer(unifiedCUDA, first.ID, f.memory(unifiedCUDA, 55, 0, resident))
+			b := f.launchOffer(unifiedCUDA, first.ID, f.memory(unifiedCUDA, allocatable, 0, resident))
 			var memory struct {
 				RAM struct {
 					ChargeGB float64 `json:"charge_gb"`
@@ -610,11 +612,12 @@ func (suite suite) admission(t *testing.T) {
 			}
 			f.advance(time.Second)
 			second := f.submit(cpuMemoryJob("second-cold", 0))
-			f.noOffers(f.memory(unifiedCUDA, 55, 0, resident, unsampled(b)), "second cold CPU on the same reading, before the first has a footprint")
+			f.noOffers(f.memory(unifiedCUDA, allocatable, 0, resident, unsampled(b)), "second cold CPU on the same reading, before the first has a footprint")
 			f.advance(time.Second)
 			// The fence is the first one's charge, not its missing footprint: a
 			// reading with room for the second admits it before that footprint.
-			f.launchOffer(unifiedCUDA, second.ID, f.memory(unifiedCUDA, 55+holder.charge-5, 0, resident, unsampled(b)))
+			// 60 GiB allocatable beside the 45 GiB holder fills 109 of 119 GiB.
+			f.launchOffer(unifiedCUDA, second.ID, f.memory(unifiedCUDA, 60, 0, resident, unsampled(b)))
 		})
 	}
 

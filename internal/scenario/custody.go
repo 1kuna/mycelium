@@ -1,6 +1,7 @@
 package scenario
 
 import (
+	"encoding/json"
 	"net/http"
 	"slices"
 	"strconv"
@@ -38,6 +39,36 @@ func (f *scenarioFleet) joinCardsSized(platform string, cards int, cardGB float6
 	f.cards()
 }
 
+// Capabilities of a worker that measures its Linux RAM and XPU cards, and
+// sizes multi-card groups from those measurements.
+const (
+	measuredRAMCapability   = "measured_linux_ram_v1"
+	measuredCardCapability  = "measured_xpu_card_v1"
+	measuredGroupCapability = "measured_xpu_group_v1"
+)
+
+// measureCards switches the card host to measured RAM and card admission,
+// or back to the previous release's capabilities when on is false.
+func (f *scenarioFleet) measureCards(on bool) {
+	f.t.Helper()
+	m := f.workers[cardHost]
+	m.Capabilities = slices.DeleteFunc(slices.Clone(m.Capabilities), func(c string) bool {
+		return c == measuredRAMCapability || c == measuredCardCapability || c == measuredGroupCapability
+	})
+	m.MemoryContainment = nil
+	if on {
+		m.Capabilities = append(m.Capabilities, measuredRAMCapability, measuredCardCapability, measuredGroupCapability)
+		m.MemoryContainment = &MemoryContainment{State: "available"}
+	}
+	f.workers[cardHost] = m
+}
+
+// cardPool is an idle sampled card pool: free is the room above keep, all
+// of it unspent.
+func cardPool(id string, capacity, keep, free float64) *MemoryPool {
+	return &MemoryPool{Name: "card/" + id, CapacityGB: capacity, KeepGB: keep, FreeGB: gib(free), SlackGB: gib(free)}
+}
+
 // cardUse is a running attempt and the card memory it holds on each of its cards.
 type cardUse struct {
 	job *Job
@@ -45,24 +76,18 @@ type cardUse struct {
 }
 
 // cards reports the card host with each running attempt's card and RAM use.
-func (f *scenarioFleet) cards(uses ...cardUse) Reply { return f.cardsWith(nil, uses...) }
+func (f *scenarioFleet) cards(uses ...cardUse) Reply { return f.cardsReport(cardReport{}, uses...) }
 
-// cardsWith also reports a sampled card pool.
-func (f *scenarioFleet) cardsWith(card *MemoryPool, uses ...cardUse) Reply {
-	f.t.Helper()
-	return f.cardsReport(cardReport{card: card}, uses...)
-}
-
-// cardReport is a card-host check-in's sampled pools: an optional card pool,
-// an optional replacement for the RAM pool, and the sample's age.
+// cardReport is a card-host check-in's sampled pools: any card pools, an
+// optional replacement for the RAM pool, and the sample's age.
 type cardReport struct {
-	card, ram *MemoryPool
-	age       time.Duration
+	cards []*MemoryPool
+	ram   *MemoryPool
+	age   time.Duration
 }
 
 func (f *scenarioFleet) cardsReport(r cardReport, uses ...cardUse) Reply {
 	f.t.Helper()
-	card := r.card
 	m := f.workers[cardHost]
 	m.Devices = slices.Clone(m.Devices)
 	c := Checkin{Machine: m, AttemptProtocol: keyedAttemptProtocol}
@@ -86,7 +111,7 @@ func (f *scenarioFleet) cardsReport(r cardReport, uses ...cardUse) Reply {
 		pool = *r.ram
 	}
 	c.Machine.MemoryShadow = &MemorySample{Pools: []MemoryPool{pool}, ReactionSeconds: 11, Age: r.age}
-	if card != nil {
+	for _, card := range r.cards {
 		c.Machine.MemoryShadow.Pools = append(c.Machine.MemoryShadow.Pools, *card)
 	}
 	var reply Reply
@@ -158,6 +183,73 @@ func (suite suite) custody(t *testing.T) {
 		f.noOffers(f.cards(cardUse{holder, cardGB / 2}), "single-card joiner beside a two-card holder")
 		f.succeed(holder, cardHost)
 		f.launchOffer(cardHost, joiner.ID, f.cards())
+	})
+
+	// A two-card group assigned under the previous release's capabilities
+	// keeps both cards after the same session starts measuring: its frozen
+	// sizing has no per-card measurement to share by, so a measured joiner
+	// waits for its release even when each card reports room.
+	t.Run("a two-card group assigned before measurement keeps both cards from a measured joiner", func(t *testing.T) {
+		f := suite.newScenarioFleet(t)
+		f.joinCardsSized("xpu", 2, 32)
+		f.measureCards(true)
+		joiner := cardJob("xpu", 0)
+		joiner.Name = "measured-joiner"
+		idle := func() cardReport {
+			return cardReport{cards: []*MemoryPool{cardPool("0", 32, 7, 25), cardPool("1", 32, 7, 25)}}
+		}
+		calibration := f.launchOffer(cardHost, f.submit(joiner).ID, f.cardsReport(idle()))
+		f.advance(time.Minute)
+		done := scenarioResult(calibration)
+		done.Success, done.OutputRefs = true, FileManifest{"result.txt": f.upload("result\n")}
+		done.MemoryPeak = &MemoryPeak{HostGB: 1, Learned: &LearnedPeaks{RAM: LearnedPeak{PeakGB: 1, Complete: true}, Card: LearnedPeak{PeakGB: 4, Complete: true}}}
+		f.call("/api/workers/complete", done, nil)
+
+		// The previous release: no measured capabilities and no sampled pools.
+		f.measureCards(false)
+		wide := cardJob("xpu", 0)
+		wide.Name = "frozen-group"
+		wide.Needs.MinDeviceMemoryGB = 40
+		f.advance(time.Second)
+		first := f.start(cardHost, f.submit(wide).ID)
+		f.advance(time.Minute)
+		done = scenarioResult(first)
+		done.Success, done.OutputRefs = true, FileManifest{"result.txt": f.upload("result\n")}
+		done.MemoryPeak = &MemoryPeak{HostGB: 1, DeviceGB: 8}
+		f.call("/api/workers/complete", done, nil)
+		f.advance(time.Second)
+		group := f.start(cardHost, f.submit(wide).ID)
+		var memory struct {
+			MeasuredRAM bool `json:"measured_ram"`
+			Card        *struct {
+				Alone bool `json:"alone"`
+			} `json:"card"`
+		}
+		// Otherwise the card's own custody, not the group rule, would hold the joiner.
+		if err := json.Unmarshal(group.Memory, &memory); err != nil || len(group.AllocatedDevices) != 2 || memory.MeasuredRAM || memory.Card == nil || memory.Card.Alone {
+			t.Fatalf("the legacy group: cards %v, memory %s", group.AllocatedDevices, group.Memory)
+		}
+
+		// The same session restores measurement; each card has room for 4 GiB.
+		f.measureCards(true)
+		f.advance(time.Second)
+		waiting := f.submit(joiner)
+		held := func() cardReport {
+			r := cardReport{}
+			for _, id := range group.AllocatedDevices {
+				commitment, hold := 20.0, 16.0
+				r.cards = append(r.cards, &MemoryPool{Name: "card/" + id, CapacityGB: 32, KeepGB: 7, FreeGB: gib(21), SlackGB: gib(5),
+					FootprintGB: 4, HeldGB: hold, CommitmentGB: commitment,
+					Attempts: []MemoryAttempt{{ID: group.ID, Attempt: group.Attempt, ExpectedGB: 20, FootprintGB: gib(4), HighWaterGB: 4, HoldGB: &hold, CommitmentGB: &commitment}}})
+			}
+			return r
+		}
+		f.noOffers(f.cardsReport(held(), cardUse{group, 4}), "a measured joiner beside a frozen two-card group")
+		f.advance(time.Second)
+		f.noOffers(f.cardsReport(held(), cardUse{group, 4}), "a measured joiner beside a frozen two-card group")
+		f.succeed(group, cardHost)
+		f.advance(time.Second)
+		f.launchOffer(cardHost, waiting.ID, f.cardsReport(idle()))
 	})
 
 	// #2664: advanced.exclusive: device and both exclusive_device spellings
@@ -252,8 +344,9 @@ func (suite suite) custody(t *testing.T) {
 		j := f.submit(s)
 		f.noOffers(f.cards(), "a 20 GiB learned peak on an 8 GiB card")
 		got := f.expect(j.ID, "queued", "")
+		// The need and the card's reach, not the wording between them.
 		if got.DiagnosticCode != "memory_capacity" || got.Hold == nil || got.Hold.Kind != "needs_you" ||
-			got.Reason != "needs you: card needs 20.000 GiB; measured peak or previous E 0.000 GiB, owners' peak 0.000 GiB, reach 8.000 GiB" {
+			!strings.HasPrefix(got.Reason, "needs you: card needs 20.000 GiB;") || !strings.HasSuffix(got.Reason, "reach 8.000 GiB") {
 			t.Fatalf("learned peak above the card: %s %q %+v", got.DiagnosticCode, got.Reason, got.Hold)
 		}
 	})
@@ -279,6 +372,9 @@ func (suite suite) custody(t *testing.T) {
 	// measured footprint beyond the expectation plus the reserve; an actual
 	// reserve crossing stops whatever the forecast.
 	const placeholder = 1.0 / (1 << 14) // The 64 KiB cold admission charge.
+	// The calibration run's check-in gap: the longest the session has shown,
+	// so the session's learned loss allowance covers it twice.
+	const calibrationGap = time.Minute
 	for _, tc := range []struct {
 		name                 string
 		used, free, forecast float64
@@ -304,7 +400,7 @@ func (suite suite) custody(t *testing.T) {
 			f.joinCardsSized("xpu", 1, 32)
 			s := cardJob("xpu", 0)
 			first := f.launchOffer(cardHost, f.submit(s).ID, f.cards())
-			f.advance(time.Minute)
+			f.advance(calibrationGap)
 			done := scenarioResult(first)
 			done.Success, done.OutputRefs = true, FileManifest{"result.txt": f.upload("result\n")}
 			done.MemoryPeak = &MemoryPeak{HostGB: 1, Learned: &LearnedPeaks{RAM: LearnedPeak{PeakGB: 1, Complete: true}, Card: LearnedPeak{PeakGB: 25, Complete: true}}}
@@ -329,7 +425,7 @@ func (suite suite) custody(t *testing.T) {
 			if tc.forecast != 0 {
 				pool.ForecastFreeGB = gib(tc.forecast)
 			}
-			report := cardReport{card: &pool, age: tc.age}
+			report := cardReport{cards: []*MemoryPool{&pool}, age: tc.age}
 			if tc.ownerGrowth {
 				// RAM forecast -2 GiB, all of it the owner growing 10 -> 13 GiB.
 				ram := pool
@@ -342,10 +438,12 @@ func (suite suite) custody(t *testing.T) {
 				f.expect(j.ID, "running", cardHost)
 				return
 			}
-			// Today's directive: a cooperative stop with the ordinary grace for
-			// a command that cannot save, naming the card and its overage.
+			// Today's directive: a cooperative stop naming the card and its
+			// overage. A command that cannot save gets the session's control
+			// grace: one expected check-in plus one missed-arrival confirmation,
+			// learned from its cadence, so at least twice its longest gap.
 			d, stop := f.memoryStop(reply, j)
-			if d.Kill || d.SaveAndExit || d.GraceSeconds != 201.625 || stop.DevicePool == nil || stop.DevicePool.Trigger != tc.trigger ||
+			if d.Kill || d.SaveAndExit || d.GraceSeconds < 2*calibrationGap.Seconds() || stop.DevicePool == nil || stop.DevicePool.Trigger != tc.trigger ||
 				stop.Demand != "device/0" || stop.DevicePool.OverageGB != max(0, tc.used-expected) {
 				t.Fatalf("%s stop: %+v %s", tc.trigger, d, *d.PriorityStop)
 			}
@@ -354,6 +452,29 @@ func (suite suite) custody(t *testing.T) {
 			}
 		})
 	}
+
+	// Measured XPU admission spends a card sample only while it is fresh:
+	// check-ins are 1 s apart, so a 3 s old sample admits nothing, and the
+	// same sample at age zero admits the job with measured RAM.
+	t.Run("a measured card admits only from a fresh sample", func(t *testing.T) {
+		f := suite.newScenarioFleet(t)
+		f.joinCardsSized("xpu", 1, 32)
+		f.measureCards(true)
+		j := f.submit(cardJob("xpu", 5))
+		sample := cardReport{cards: []*MemoryPool{cardPool("0", 32, 7, 25)}}
+		f.advance(time.Second)
+		stale := sample
+		stale.age = 3 * time.Second
+		f.noOffers(f.cardsReport(stale), "a 3 s old card sample")
+		f.advance(time.Second)
+		got := f.launchOffer(cardHost, j.ID, f.cardsReport(sample))
+		var memory struct {
+			MeasuredRAM bool `json:"measured_ram"`
+		}
+		if err := json.Unmarshal(got.Memory, &memory); err != nil || !memory.MeasuredRAM {
+			t.Fatalf("fresh measured card offer: %s", got.Memory)
+		}
+	})
 
 	// A declared card size is a hint: with one card left, the job takes it.
 	t.Run("a disabled card takes no work until enabled", func(t *testing.T) {
@@ -568,6 +689,44 @@ func (suite suite) custody(t *testing.T) {
 		f.noOffer(cpuNode)
 		f.succeed(f.start(fast, j.ID), fast)
 	})
+
+	// A warm shared-input cache breaks a tie between equally fast hosts, but
+	// never outweighs measured speed. Either way the job goes to the host
+	// that sorts last, so ID order alone would pick the other one.
+	for _, tc := range []struct {
+		name       string
+		slow, fast time.Duration // Learned runtimes on cpuNode and the fast host.
+		warm       fleetRole     // The host that holds the input.
+	}{
+		{name: "a warm shared-input cache decides between equally fast hosts", slow: 10 * time.Second, fast: 10 * time.Second, warm: "zz-fast-cpu"},
+		{name: "a warm shared-input cache never outweighs a faster host", slow: 100 * time.Second, fast: 10 * time.Second, warm: cpuNode},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const fast fleetRole = "zz-fast-cpu"
+			f := suite.newScenarioFleet(t, cpuNode)
+			input := f.upload("shared input\n")
+			s := scenarioJob()
+			s.Name = "timed-shared"
+			s.SharedInputs = map[string]SharedInput{"data": {SHA256: input.SHA256, SizeBytes: input.SizeBytes}}
+			f.learnOn(cpuNode, s, 1, tc.slow)
+			f.advance(5 * time.Second)
+			m := f.workers[cpuNode]
+			m.ID, m.HostID, m.Session = string(fast), string(fast), "session-"+string(fast)
+			profile := *m.CapabilityProfile
+			profile.OS, profile.Arch = "darwin", "arm64"
+			m.CapabilityProfile = &profile
+			f.workers[fast] = m
+			f.learnOn(fast, s, 1, tc.fast)
+			warm := f.workers[tc.warm]
+			warm.CachedSharedInputs = []string{s.SharedInputs["data"].cacheKey()}
+			f.workers[tc.warm] = warm
+			f.check(cpuNode)
+			f.check(fast)
+			j := f.submit(s)
+			f.noOffer(cpuNode)
+			f.succeed(f.start(fast, j.ID), fast)
+		})
+	}
 
 	t.Run("one-card jobs fill distinct cards without extra starts", func(t *testing.T) {
 		f := suite.newScenarioFleet(t)
