@@ -18,10 +18,13 @@ go test -race -count=1 ./internal/myce -run '^TestName$'
 changed tests and their consumers (against the merge base with `origin/main`;
 `quick BASE` widens it), plus fixed canaries for status docs, planning, restart
 and wait outcomes. Changes under `skills/` or `clients/python/` run the
-consumer examples against a real `myce dev`. Module edits and unmapped Go
-files need full. A core file with no related test is mapped only when
-`TestScenario` runs every function the change touches, from
-`scripts/gate-scenario-functions.tsv`. Regenerate that list with
+consumer examples against a real `myce dev`. When the usual mappings miss a
+Go file, quick looks for tests in its package that reference declarations in
+the file, including private helpers. If there are no references, it runs the
+package's tests. An unmapped core edit can also select `TestScenario` when
+`scripts/gate-scenario-functions.tsv` lists every function it touches.
+Quick requires full for root module edits or when it finds no related tests.
+Regenerate the scenario coverage list with
 `python3 scripts/gate-related.py --scenario-functions` after adding scenarios.
 
 **Full** runs every Go package under the race detector, the Python client
