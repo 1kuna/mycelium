@@ -94,7 +94,10 @@ stays, and the fix's sources map to it in `scripts/gate-related.py`
   `TestJobPauseAfterLossSurvivesWorkerReturn`), unified CUDA charge floors,
   startup OOM requeue and measured-peak floors (`TestStartupDeviceOOM*`,
   `TestMemoryExpectedRetryKeepsPriorAttemptPeak`), container refusal and OOM
-  evidence, model RAM reclaim, cold macOS RAM custody and sampled memory waits.
+  evidence, model RAM reclaim, cold macOS RAM custody and sampled memory waits,
+  disk sweeps that free what placement requires (`TestSweepReclaimsWhatPlacementRequires`,
+  `TestFanOutParentShowsDiskHeadroom`) and the gate's bounded Go cache
+  (`scripts/test-go-test-profile.py`).
 - Adjacent releases: `TestWireSchemas`, `TestJobRepliesSatisfyPinnedConsumerSchemas`,
   `TestCurrentProtocol*`, `TestFleetUpgradeLiveTakeover`, plus `upgrade-compat.py`.
 
