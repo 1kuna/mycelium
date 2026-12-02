@@ -1,17 +1,12 @@
 package myce
 
 import (
-	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
-	"os"
-	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 )
@@ -321,7 +316,7 @@ func variantWorker(id string, upgraded bool) Machine {
 func TestOldWorkerOfferReleasesWithoutRetryCharge(t *testing.T) {
 	// Previous-release CPU workers report devices: [] and take the device
 	// check-in branch; GPU-less fixtures without devices take the other one.
-	for _, path := range []string{"replay", "inventory replay", "held report", "launch", "refusal"} {
+	for _, path := range []string{"replay", "inventory replay", "held report", "launch", "started", "native custody", "refusal"} {
 		t.Run(path, func(t *testing.T) {
 			q, _ := fixture(t)
 			legacyRegistration(t, q, "render", "2", cpuVariant(t, q))
@@ -352,8 +347,14 @@ func TestOldWorkerOfferReleasesWithoutRetryCharge(t *testing.T) {
 						t.Fatalf("translated offer handed to a previous-release worker: %+v", a)
 					}
 				}
-				if q.s.Jobs[id].State != "stopping" {
+				if q.s.Jobs[id].State != "stopping" || q.s.Jobs[id].StartedAt != nil {
 					t.Fatalf("unstarted attempt kept on a previous-release worker: %s", q.s.Jobs[id].State)
+				}
+				// upgrade_drain is a planned stop the previous release also
+				// charges nothing for, so a queue-only rollback before the
+				// release settles requeues the job instead of failing it.
+				if c := currentAttemptCopy(q.s.Jobs[id]); c == nil || c.StopCause != causeUpgrade {
+					t.Fatalf("release recorded a stop cause the previous release would charge: %+v", c)
 				}
 			}
 			switch path {
@@ -370,6 +371,17 @@ func TestOldWorkerOfferReleasesWithoutRetryCharge(t *testing.T) {
 			case "launch":
 				if err := q.AuthorizeLaunch(HostLaunch{Machine: old.ID, Session: old.Session, Kind: "batch", Key: id, Attempt: fmt.Sprint(offered.Attempt)}); err == nil {
 					t.Fatal("previous-release worker passed the launch gate for a translated job")
+				}
+				stopped(Reply{})
+				finishInterrupted(t, q, offered)
+			case "started", "native custody":
+				r := Result{Execution: Execution{ID: id, Attempt: offered.Attempt}, Machine: old.ID, Session: offered.Session}
+				err := q.Started(r)
+				if path == "native custody" {
+					err = q.NativeCustody(nativeLaunchCustody{ProcessID: "p", CustodyID: "c", Phase: "reserved"}.report(r))
+				}
+				if err == nil {
+					t.Fatalf("previous-release worker passed %s for a translated job", path)
 				}
 				stopped(Reply{})
 				finishInterrupted(t, q, offered)
@@ -438,53 +450,5 @@ func TestLegacySubmissionFingerprintIsStable(t *testing.T) {
 	again := submit(t, q, s)
 	if again.ID != first.ID || !again.SubmissionReused {
 		t.Fatal("identical keyed submission did not replay", again.ID, first.ID)
-	}
-}
-
-// Review round 1, finding 4: a translated registration's setup that the
-// previous release already completed on this machine does not run again.
-// Round 2: that receipt counts only while the cache it filled survives; after
-// the disk sweep frees the cache, setup runs again and refills it.
-func TestPreviousSetupReceiptSkipsSetup(t *testing.T) {
-	setWorkerSession(t)
-	root, source, environments := t.TempDir(), t.TempDir(), t.TempDir()
-	w := Worker{Machine: Machine{GPU: "cpu", ExtensionFingerprint: "fixture", CapabilityProfile: &CapabilityProfile{OS: runtime.GOOS, Arch: runtime.GOARCH}}, ExtensionRoot: root, environmentCache: &EnvironmentCache{Root: environments}}
-	j := Job{Spec: Spec{Work: "render", Extension: "render@2", VariantDigest: strings.Repeat("d", 64), SourceBundle: &FileRef{SHA256: strings.Repeat("d", 64), SizeBytes: 1},
-		Variants: []Variant{{Target: localTarget("cpu"), Execution: ExecutionSpec{Main: ExecutionMember{Command: []string{"true"}}}, Setup: []string{"sh", "-c", `echo run >> "$1"; echo ready > "$2"`, "setup", "{cache}/runs", "{cache}/required"}}}}}
-	key := legacySetupKey(j.Spec, &w.Machine)
-	cache := variantCache(root, j.Spec, "cpu")
-	ready, _ := json.Marshal(EnvironmentReport{Key: key, State: "ready"})
-	for file, content := range map[string][]byte{filepath.Join(environments, key, "ready.json"): ready, filepath.Join(cache, "required"): []byte("ready\n")} {
-		if err := os.MkdirAll(filepath.Dir(file), 0700); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(file, content, 0600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	env := map[string]string{"MYCE_SOURCE_DIR": source, "MYCE_CACHE_DIR": cache}
-	if err := w.runVariantSetup(context.Background(), &j, env); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := os.Stat(filepath.Join(cache, "runs")); !os.IsNotExist(err) {
-		t.Fatal("completed setup ran again after upgrade", err)
-	}
-	candidates, err := variantCacheCandidates(root)(t.Context())
-	if err != nil || len(candidates.entries) != 1 {
-		t.Fatal("expected one sweepable cache", len(candidates.entries), err)
-	}
-	if evicted, err := candidates.entries[0].evict(context.Background(), diskCacheEviction(0)); !evicted || err != nil {
-		t.Fatal("sweep", evicted, err)
-	}
-	release, err := lockVariantCache(cache, syscall.LOCK_SH) // the next launch recreates it
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer release()
-	if err := w.runVariantSetup(context.Background(), &j, env); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := os.Stat(filepath.Join(cache, "required")); err != nil {
-		t.Fatal("setup skipped after its cache was evicted", err)
 	}
 }

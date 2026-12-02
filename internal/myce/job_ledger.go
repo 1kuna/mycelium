@@ -275,6 +275,10 @@ func (q *Queue) NativeCustody(r NativeCustodyReport, requestContexts ...context.
 			if j.State != "running" || cancelled(j) || j.ReleaseConfirmed {
 				return ErrStale
 			}
+			if q.releaseOldWorkerAttempt(j, q.s.Machines[r.Machine]) {
+				refused = ErrStale
+				return nil
+			}
 			if q.workerAwaitingLaunchCheckin(q.s.Machines[r.Machine], r.Session, true) {
 				return sharedQueueControlRetry()
 			}

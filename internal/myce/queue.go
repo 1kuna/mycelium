@@ -2781,6 +2781,10 @@ func (q *Queue) startedWithCustody(ctx context.Context, request workerStartedReq
 			return nil
 		}
 		m := q.s.Machines[r.Machine]
+		if q.releaseOldWorkerAttempt(j, m) {
+			rejected = ErrStale
+			return nil
+		}
 		if q.workerAwaitingLaunchCheckin(m, r.Session, true) {
 			return sharedQueueControlRetry()
 		}

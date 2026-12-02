@@ -39,7 +39,9 @@ func (q *Queue) releaseOldWorkerAttempt(j *Job, m *Machine) bool {
 	if j.StartedAt != nil || j.State != "running" || j.ReleaseConfirmed || variantsSupported(j, m) {
 		return false
 	}
-	q.moveAttempt(j, moveOrder{cause: causeOldWorker, why: variantWorkerPending})
+	// upgrade_drain: a planned, uncharged stop the previous release also knows,
+	// so a queue-only rollback before the release settles charges nothing.
+	q.moveAttempt(j, moveOrder{cause: causeUpgrade, why: variantWorkerPending})
 	return true
 }
 

@@ -341,7 +341,7 @@ keep working where they can translate:
 - A job that names a registered version (`extension: NAME@VERSION`, or the
   Python client's `run`) runs as the entry job that registration describes,
   keeping its environments, setup cache, learned memory and production
-  approvals.
+  approvals. Its `setup` runs once more on each machine after the upgrade.
 - Refused with `extension_retired` and the convert command: a registration
   without exact variants or with `assets`, any `kind`, `program` or
   `extension_check` selector, and `myce extension check|list|init`. Production
