@@ -83,6 +83,7 @@ type moveCause struct {
 	lost        bool // a failure took the execution: a running attempt is charged a loss
 	fence       moveFence
 	awaitResult bool // a launch-capacity refusal can still report; hold instead of requeueing
+	released    bool // the replacing worker session already confirmed the old one's cleanup
 }
 
 var moveCauses = map[string]moveCause{
@@ -103,7 +104,7 @@ var moveCauses = map[string]moveCause{
 	causeAssignment:            {grace: graceStop},
 	causeDeviceFault:           {lost: true, fence: fenceAll, awaitResult: true},
 	causeWorkerLoss:            {lost: true, fence: fenceKeepRunning, awaitResult: true},
-	causeRestart:               {lost: true},
+	causeRestart:               {lost: true, released: true},
 	causeInterrupted:           {lost: true},
 	startupDeviceOOM:           {retry: retryFree},
 }
@@ -261,7 +262,9 @@ func (q *Queue) settleGone(j *Job, cause, why string) {
 		// Fence this copy now. Its charge remains until its own release arrives.
 		j.StopAt = &now
 	}
-	q.retainRelease(j)
+	if !row.released {
+		q.retainRelease(j)
+	}
 	switch {
 	case cancelled(j):
 		q.finishCancellation(j)
