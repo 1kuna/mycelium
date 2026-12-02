@@ -74,11 +74,13 @@ Submit later stages with `after:` up front: upgrades keep a host able to start
 them, and a host that is off makes them wait. Production leases were removed; `myce fleet lease` returns
 `production_lease_removed`.
 
-## Reservations
+## A machine to itself
 
-For isolated validation, use `myce extension check --reserve` or
-`myce reserve add SELECTOR --job JOB_ID --owner OWNER --reason TEXT`, not a
-pause or higher class. `myce reserve list` shows them.
+For isolated validation of one card, submit the job with
+`advanced: {exclusive: device}` and a device pin, not a pause or higher
+class: it starts on a card nobody else holds, and nothing joins it. For a
+check that needs a whole host, use `myce extension check --reserve`.
+`myce reserve` was removed and returns `reservation_removed`.
 
 `myce efficiency` prints the fleet's idle GPU-hours with compatible work waiting,
 jobs with unjustified machine names, and measured non-production GPU busy share.

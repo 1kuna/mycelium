@@ -6,7 +6,7 @@ import (
 	"strings"
 )
 
-// Features removed under MY-69 (docs/single-path.md items 5, 10 and 16). For one release
+// Features removed under MY-69 (docs/single-path.md items 5, 10, 13 and 16). For one release
 // a spec, route or command that still names one is refused with a typed error
 // that says what to use instead; delete this file the release after.
 
@@ -39,6 +39,14 @@ func RemovedScopedCredential() *HTTPError {
 func removedScopedCredential(token string) bool {
 	encoded, ok := strings.CutPrefix(token, "myce_project_")
 	return ok && len(encoded) == 43 && strings.Trim(encoded, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_") == ""
+}
+
+const reservationRemoved = "myce reserve and the reservation routes were removed; a job asks for its machine alone with advanced.exclusive: device or host, and the planner holds it (docs/jobs.md). Open reservations show in myce status and end with their job"
+
+// RemovedReservation refuses `myce reserve` and the reservation routes.
+// Reservations that extension check --reserve opens keep working.
+func RemovedReservation() *HTTPError {
+	return &HTTPError{Status: http.StatusGone, Code: "reservation_removed", Message: reservationRemoved}
 }
 
 // RemovedFencedControl refuses the fenced job-control routes and fields.
@@ -85,6 +93,8 @@ func (a API) registerRemovedFeatures(mux *requestMux) {
 	}
 	mux.HandleFunc("/api/exclusions", gone(func() *HTTPError { return RemovedHostControl("component exclusion") }))
 	mux.HandleFunc("/api/exclusions/{path...}", gone(func() *HTTPError { return RemovedHostControl("component exclusion") }))
+	mux.HandleFunc("/api/reservations", gone(RemovedReservation))
+	mux.HandleFunc("/api/reservations/{path...}", gone(RemovedReservation))
 	mux.HandleFunc("/api/credentials", gone(RemovedScopedCredential))
 	mux.HandleFunc("/api/credentials/{id}", gone(RemovedScopedCredential))
 	for _, path := range []string{"/v1/chat/completions", "/v1/completions", "/v1/embeddings", "/models/{name}/{path...}", "/api/models/{path...}", "/api/workers/resident/{id}/{path...}"} {

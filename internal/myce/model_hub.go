@@ -239,6 +239,9 @@ func loopbackHost(host string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
+// url escapes each path segment exactly once. Path holds the raw names and
+// RawPath their escaped form; setting only Path to escaped text made String()
+// escape it again (#2667).
 func (h *modelHub) url(parts ...string) string {
 	u := *h.endpoint
 	escaped := make([]string, len(parts))
@@ -249,7 +252,8 @@ func (h *modelHub) url(parts ...string) string {
 		}
 		escaped[i] = strings.Join(segments, "/")
 	}
-	u.Path = strings.TrimRight(u.Path, "/") + "/" + strings.Join(escaped, "/")
+	u.RawPath = strings.TrimRight(h.endpoint.EscapedPath(), "/") + "/" + strings.Join(escaped, "/")
+	u.Path = strings.TrimRight(u.Path, "/") + "/" + strings.Join(parts, "/")
 	return u.String()
 }
 

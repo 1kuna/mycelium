@@ -67,6 +67,7 @@ var rejectionMessages = map[string]string{
 	"job_docker_retired":                    "managed Docker was retired; use a native environment and native sidecars (docs/services.md)",
 	"output_delivery_removed":               outputDeliveryRemoved,
 	"model_endpoint_removed":                modelEndpointRemoved,
+	"reservation_removed":                   reservationRemoved,
 	jobContainerEscape:                      nativeContainerGuidance,
 	"job_environment_invalid":               "environment must identify one configured environment or supported lock_file recipe",
 	"job_environment_platform_mismatch":     "job platform and environment recipes have no compatible execution platform",

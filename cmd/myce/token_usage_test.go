@@ -32,7 +32,7 @@ func TestCommandUsageDoesNotExposeSecrets(t *testing.T) {
 		"extension add", "extension list", "extension setup", "extension check",
 		"host off", "host on", "host status", "host budget",
 		"host drain", "host disable", "host resume", "host device disable",
-		"exclude add", "exclude remove", "exclude list", "device clear-quarantine",
+		"exclude add", "exclude remove", "exclude list", "device clear-quarantine", "reserve add",
 	}
 	removedHostControl := map[string]bool{"disable": true, "enable": true, "host drain": true, "host disable": true, "host resume": true,
 		"host device disable": true, "exclude add": true, "exclude remove": true, "exclude list": true, "device clear-quarantine": true}
@@ -47,7 +47,7 @@ func TestCommandUsageDoesNotExposeSecrets(t *testing.T) {
 					}
 				}
 				// Removed under MY-69: refused by name, whatever the flags.
-				code := map[string]string{"model": "model_endpoint_removed", "fleet": "production_lease_removed", "credential": "scoped_credential_removed"}[args[0]]
+				code := map[string]string{"model": "model_endpoint_removed", "fleet": "production_lease_removed", "credential": "scoped_credential_removed", "reserve": "reservation_removed"}[args[0]]
 				if removedHostControl[command] {
 					code = "host_control_removed"
 				}

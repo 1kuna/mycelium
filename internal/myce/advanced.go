@@ -20,9 +20,14 @@ type Advanced struct {
 	// AllowCPUFallback lets GPU work run on a CPU target when no GPU target
 	// fits it at placement time. Default false: GPU work waits for a GPU.
 	AllowCPUFallback bool `json:"allow_cpu_fallback,omitempty" yaml:"allow_cpu_fallback,omitempty"`
-	// ExclusiveDevice keeps each attempt's whole accelerator card: no other
-	// attempt joins it, and it never joins a card another attempt holds.
-	// Default false: measured single-card work may share a card (#538).
+	// Exclusive asks for the job's machine alone (single-path item 13).
+	// "device" keeps each attempt's whole accelerator card: no other attempt
+	// joins it, and it never joins a card another attempt holds. Default:
+	// measured single-card work may share a card (#538). "host" waits for the
+	// placement rewrite (plan item 4), which owns rank order (MY-70).
+	Exclusive string `json:"exclusive,omitempty" yaml:"exclusive,omitempty"`
+	// ExclusiveDevice is the previous spelling of exclusive: device, accepted
+	// for one release.
 	ExclusiveDevice bool `json:"exclusive_device,omitempty" yaml:"exclusive_device,omitempty"`
 
 	// Resume and preemption.
@@ -93,12 +98,13 @@ func (s *Spec) foldAdvanced(extraReasons map[string]string) ([]string, error) {
 	t := reflect.TypeOf(Advanced{})
 	var deprecated []string
 	var pin *Pin
+	exclusive := ""
 	for i := range t.NumField() {
 		field := t.Field(i)
 		key := strings.Split(field.Tag.Get("json"), ",")[0]
-		if field.Name == "Pin" {
+		if field.Name == "Pin" || field.Name == "Exclusive" {
 			if nested.IsValid() {
-				pin = s.Advanced.Pin
+				pin, exclusive = s.Advanced.Pin, s.Advanced.Exclusive
 			}
 			continue
 		}
@@ -119,6 +125,15 @@ func (s *Spec) foldAdvanced(extraReasons map[string]string) ([]string, error) {
 		target.Set(value)
 	}
 	s.Advanced = nil
+	switch exclusive {
+	case "":
+	case exclusiveDevice:
+		s.ExclusiveDevice = true // The one stored and wire form (#2197).
+	case "host":
+		return nil, rejectFieldRule("job_spec_invalid", errors.New("advanced.exclusive: host is not available yet; it comes with the placement rewrite (single-path item 4). Use exclusive: device with a device pin, or myce extension check --reserve for a check that needs its host"))
+	default:
+		return nil, rejectFieldRule("job_spec_invalid", errors.New("advanced.exclusive must be device"))
+	}
 	if pin != nil {
 		if err := s.lowerPin(*pin, extraReasons); err != nil {
 			return nil, rejectFieldRule("job_placement_invalid", err)
@@ -140,7 +155,17 @@ func AdvancedStatus(s *Spec) *Advanced {
 	if s.CheckpointPolicy == "" && s.WorkerData == "" && !s.AllowCPUFallback && !s.ExclusiveDevice && !s.Resumable && !s.Preemptible && s.Isolation == "" && s.Reason == "" && s.WallTime == "" && s.GiveUpAt == nil && s.ExpectedMinutes == 0 && s.StartBy == nil && s.StartWindow == "" && len(s.AllowedMachines) == 0 && len(s.ExcludedMachines) == 0 && !s.Portable && !s.RequireTarget && s.OutputDelivery == "" && logs == "" {
 		return nil
 	}
-	return &Advanced{CheckpointPolicy: s.CheckpointPolicy, WorkerData: s.WorkerData, AllowCPUFallback: s.AllowCPUFallback, ExclusiveDevice: s.ExclusiveDevice, Resumable: s.Resumable, Preemptible: s.Preemptible, Isolation: s.Isolation, Reason: s.Reason, WallTime: s.WallTime, GiveUpAt: s.GiveUpAt, ExpectedMinutes: s.ExpectedMinutes, StartBy: s.StartBy, StartWindow: s.StartWindow, AllowedMachines: s.AllowedMachines, ExcludedMachines: s.ExcludedMachines, Portable: s.Portable, RequireTarget: s.RequireTarget, OutputDelivery: s.OutputDelivery, Logs: logs}
+	return &Advanced{CheckpointPolicy: s.CheckpointPolicy, WorkerData: s.WorkerData, AllowCPUFallback: s.AllowCPUFallback, Exclusive: s.exclusive(), ExclusiveDevice: s.ExclusiveDevice, Resumable: s.Resumable, Preemptible: s.Preemptible, Isolation: s.Isolation, Reason: s.Reason, WallTime: s.WallTime, GiveUpAt: s.GiveUpAt, ExpectedMinutes: s.ExpectedMinutes, StartBy: s.StartBy, StartWindow: s.StartWindow, AllowedMachines: s.AllowedMachines, ExcludedMachines: s.ExcludedMachines, Portable: s.Portable, RequireTarget: s.RequireTarget, OutputDelivery: s.OutputDelivery, Logs: logs}
+}
+
+const exclusiveDevice = "device"
+
+// exclusive is the job's advanced.exclusive value, whichever spelling set it.
+func (s Spec) exclusive() string {
+	if s.ExclusiveDevice {
+		return exclusiveDevice
+	}
+	return ""
 }
 
 // cpuFallback reports the MY-54 opt-in for plain GPU work. Extension work runs

@@ -657,19 +657,25 @@ previous release stay enforced for one release and show as
 `myce host on HOST --device ID` takes a card off a card list. A fleet-wide
 kind or platform exclusion names no host or card, so it stays this release.
 
-### Reservations
+### Whole-machine validation
 
-To give a validation job exclusive use of a host or devices (a selector is
-`host=NAME` or `host=NAME;devices=0,1`):
+To requalify one card after a release, submit the validation job with a
+device pin and `exclusive: device`:
 
-```sh
-myce reserve add 'host=NAME;devices=0' --job JOB_ID --owner OWNER --reason TEXT --max-lifetime 2h
-myce reserve add 'host=NAME' --whole-host --job JOB_ID --owner OWNER --reason TEXT
-myce reserve list [--id ID]
-myce reserve release ID --if-revision N --reason TEXT
+```yaml
+advanced:
+  exclusive: device
+  pin: {device: DEVICE, reason: "architecture: requalify this card after the release"}
 ```
 
-Use the revision from `myce reserve list --id ID` when releasing a reservation.
+It starts on that card once nothing else holds it, and nothing joins it while
+it runs; the host's other cards and CPU keep working. A check that needs the
+whole host uses `myce extension check --reserve` until whole-host exclusivity
+arrives with the placement rewrite (single-path item 4). `myce reserve` and
+the reservation routes were removed (`reservation_removed`). A reservation opened
+before the upgrade, or by `myce extension check --reserve`, shows as a
+`reservation_active` hold in `myce status` and ends with its job; cancel the
+job to end it early.
 
 ### Project policy
 

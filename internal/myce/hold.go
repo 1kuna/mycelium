@@ -121,7 +121,7 @@ var holdKinds = map[string]holdKind{
 	"unclassified":         {ownerOperator, "a host fence has no known classification", "an operator resolves it", "inspect the host fence"},
 	"startup_release":      {ownerQueue, "a failed production start still holds its resources", "the exact execution is released", "wait; nothing to do"},
 	"host_disabled":        {ownerOperator, "the host is off for maintenance", "an operator turns the host on", "myce host on HOST when maintenance is done"},
-	"reservation_active":   {ownerConsumer, "components are reserved for one job", "the reservation is released or expires", "myce reserve release ID when the reserved work is done"},
+	"reservation_active":   {ownerConsumer, "components are reserved for one job", "the bound job ends and its resources are released", "wait, or myce cancel JOB to end it early; new work asks for its machine alone with advanced.exclusive"},
 	"device_maintenance":   {ownerOperator, "a device is off by an operator", "an operator turns the device on", "myce host on HOST --device DEVICE when it should run work"},
 	"component_exclusion":  {ownerOperator, "a stored exclusion from the previous release keeps new work off matching components", "an operator turns the host or card on", "myce host on HOST [--device ID] where the exclusion names a host or card"},
 	"host_unavailable":     {ownerQueue, "eligible hosts are unavailable", "an eligible host is available again", "wait; check host status if this persists"},
@@ -172,7 +172,7 @@ func operatorHolds(reservations []Reservation, devices []DeviceMaintenance) []Ho
 		}
 		expires := r.ExpiresAt
 		h.Expires = &expires
-		h.Next = strings.ReplaceAll(h.Next, "ID", r.ID)
+		h.Next = strings.ReplaceAll(h.Next, "JOB", r.Job)
 		out = append(out, h)
 	}
 	for _, d := range devices {

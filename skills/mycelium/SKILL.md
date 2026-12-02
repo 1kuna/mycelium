@@ -239,8 +239,8 @@ resize.
   or cleanup on the host.
   Owner writes use installed authority (`--config QUEUE_CONFIG` on the queue
   host); the [operations runbook](https://github.com/1kuna/mycelium/blob/main/docs/operations.md)
-  covers taking a host or card off (`myce host off|on`), reservations, queue
-  policy, and publisher-side release signing.
+  covers taking a host or card off (`myce host off|on`), queue policy, and
+  publisher-side release signing.
 - [Completion wakes](t3-binding.md) and the
   [Python client](https://github.com/1kuna/mycelium/blob/main/clients/python/README.md).
 

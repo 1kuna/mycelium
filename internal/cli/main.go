@@ -97,7 +97,7 @@ func RunWithJoiningDiscovery(args []string, probe myce.MachineProbe, joiningDisc
 	ctx := context.Background()
 	interruptible := false
 	switch name {
-	case "status", "pause", "resume", "wait", "submit", "cancel", "leave", "usage", "efficiency", "ledger", "logs", "policy", "reserve", "host", "run", "result", "job":
+	case "status", "pause", "resume", "wait", "submit", "cancel", "leave", "usage", "efficiency", "ledger", "logs", "policy", "host", "run", "result", "job":
 		interruptible = true
 	case "dev":
 		interruptible = len(options) > 0 && options[0] == "--"
@@ -140,8 +140,6 @@ func RunWithJoiningDiscovery(args []string, probe myce.MachineProbe, joiningDisc
 		return a.logs(ctx, options)
 	case "policy":
 		return a.policy(ctx, options)
-	case "reserve":
-		return a.reserve(ctx, options)
 	case "exclude":
 		return myce.RemovedHostControl("myce exclude")
 	case "host":
@@ -201,6 +199,8 @@ func RunWithJoiningDiscovery(args []string, probe myce.MachineProbe, joiningDisc
 		return detectCommand(ctx, options, probe)
 	case "credential":
 		return myce.RemovedScopedCredential()
+	case "reserve":
+		return myce.RemovedReservation()
 	case "notify":
 		return notifyCommand(ctx, options, os.Stdin, os.Stdout)
 	case "service":
