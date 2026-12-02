@@ -86,7 +86,12 @@ outputs with your reference and succeeded only when they matched.
 
 Projects in one tier share by weight: each worker serves the eligible project
 furthest below its weighted share of recent use. A project alone can use the
-whole compatible pool. On a unified-memory GPU, a work family runs one attempt
+whole compatible pool. When a higher-weight project's job has waited at least
+one production start window (150 s), and at least the victim's measured save
+and setup time, lower-weight resumable work of the same tier on the host it
+needs saves and moves, spending no retry; the higher-weight job takes the room
+and the moved job runs again on any eligible host. Lower-weight work that
+can't save finishes first (MY-68). On a unified-memory GPU, a work family runs one attempt
 at a time once measured overlap lowers its throughput; measured single-card
 work on discrete cards can share a card ([execution](../skills/mycelium/references/execution.md)).
 New production offers on unified CUDA reserve at least the observed peak of

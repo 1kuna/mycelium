@@ -60,7 +60,11 @@ Free capacity is used first. A higher tier can stop lower-tier work, which is
 requeued without a loss charge; resumable work saves first and loses little,
 other work starts over, so make long experiments resumable. Deadline stops
 only resumable work. Within a tier, jobs order by readiness, deadline and age,
-and projects share by recent use. Order your own work with `after:` and the
+and projects share by recent use and their policy weight. A job from a
+higher-weight project that has waited at least one production start window
+(150 s, longer when the move costs more) can move a lower-weight project's
+resumable work in the same tier; it saves, spends no retry and runs again
+elsewhere. Lower-weight work that can't save is never stopped. Order your own work with `after:` and the
 right class, not pauses or held-back submissions.
 
 Production must start within its start window (`start_window`, default 150 s,
