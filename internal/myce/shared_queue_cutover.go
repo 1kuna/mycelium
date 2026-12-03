@@ -479,7 +479,7 @@ func verifySharedFileReferences(ctx context.Context, cfg SharedQueueMigration, l
 		}
 		report.Checked++
 		report.Bytes += ref.SizeBytes
-		err := store.verify(ctx, ref)
+		err := store.Verify(ctx, ref) // A cutover audits every byte.
 		if err == nil {
 			continue
 		}

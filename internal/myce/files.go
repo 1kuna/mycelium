@@ -57,6 +57,9 @@ type FileStore struct {
 	diskProbe         func(string) (DiskReading, error)
 	// Stored bytes as of the last sweep walk, plus what was placed since.
 	stored atomic.Uint64
+	// When the next sweep may walk the store; sweepFileStore owns both.
+	sweepAt   time.Time
+	sweepCost time.Duration
 	// The latest write the disk floor refused, for a worker sharing the volume.
 	blocked atomic.Pointer[blockedFileStoreWrite]
 }
@@ -117,9 +120,7 @@ func (q *Queue) prepareFileStore(root string, limit int64, reserve uint64) (*Fil
 	if s.locks == nil {
 		s.locks = filelocker.New(filepath.Join(root, "uploads"))
 	}
-	stored, _, err := store.Usage()
-	s.stored.Store(stored)
-	return s, err
+	return s, nil
 }
 
 // withUploadLocks gives a shared member's turn the member's upload locks.
@@ -184,7 +185,7 @@ type FileStoreStatus struct {
 // capacity reads the volume now; stored bytes come from the last sweep's walk.
 func (s *FileStore) capacity() FileStoreStatus {
 	status := FileStoreStatus{Store: "queue-file-store", LimitBytes: uint64(s.limit), ProductionReserveBytes: s.productionReserve, UsedBytes: s.stored.Load()}
-	_, pending, err := s.Usage()
+	pending, err := s.Pending()
 	disk, diskErr := s.diskProbe(s.root)
 	if err = errors.Join(err, diskErr); err != nil || disk.TotalBytes == 0 {
 		status.Error = "file store capacity unavailable"

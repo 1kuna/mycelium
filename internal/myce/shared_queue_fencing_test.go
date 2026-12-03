@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -438,50 +440,37 @@ func TestSharedQueueMemberRepromotesWithBlockedRequest(t *testing.T) {
 	dir := t.TempDir()
 	member := startProofMember(t, dir, "survivor", "127.0.0.1:0", pg.dsn)
 	first := proofLeader(t, a, member, 0)
-	extension := fakeExtension(t)
+	// An upload that stops part way through its body keeps its request inside
+	// the store, as a stalled client or a slow disk would.
+	data := []byte("bytes of an upload that never finishes")
+	ref := FileRef{SHA256: fmt.Sprintf("%x", sha256.Sum256(data)), SizeBytes: int64(len(data))}
+	meta := "sha256 " + base64.StdEncoding.EncodeToString([]byte(ref.SHA256))
 	proofEventually(t, "initial file store", func() bool {
-		return member.client.Call(t.Context(), http.MethodPost, "/api/extensions", extension, nil) == nil
-	})
-	path := filepath.Join(dir, "files", "blobs", extension.Digest)
-	payload, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Remove(path); err != nil {
-		t.Fatal(err)
-	}
-	if err := syscall.Mkfifo(path, 0600); err != nil {
-		t.Fatal(err)
-	}
-	// The real extension request owns its old queue admission until the
-	// retained bundle read finishes, even after its socket is closed.
-	client := member.client
-	client.HTTP = http.DefaultClient
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	done := make(chan error, 1)
-	go func() {
-		done <- client.Call(ctx, http.MethodGet, "/api/extensions/"+extension.Digest, nil, nil)
-	}()
-	var fifo *os.File
-	proofEventually(t, "old request to open blocked bundle", func() bool {
-		fd, err := syscall.Open(path, syscall.O_WRONLY|syscall.O_NONBLOCK, 0600)
+		req, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, member.client.URL+"/api/files/uploads/", nil)
+		req.Header.Set("Authorization", "Bearer "+member.client.Token)
+		req.Header.Set("Tus-Resumable", "1.0.0")
+		req.Header.Set("Upload-Length", strconv.Itoa(len(data)))
+		req.Header.Set("Upload-Metadata", meta)
+		res, err := http.DefaultClient.Do(req)
 		if err != nil {
 			return false
 		}
-		fifo = os.NewFile(uintptr(fd), "blocked-store-read")
-		return true
+		res.Body.Close()
+		return res.StatusCode == http.StatusCreated
 	})
-	defer func() {
-		_ = os.Remove(path)
-		_ = os.WriteFile(path, payload, 0600)
-		_ = fifo.Close()
-	}()
-	select {
-	case err := <-done:
-		t.Fatalf("old bundle request did not stay blocked: %v", err)
-	default:
+	address := strings.TrimPrefix(member.client.URL, "http://")
+	conn, err := net.Dial("tcp", address)
+	if err != nil {
+		t.Fatal(err)
 	}
+	defer conn.Close()
+	fmt.Fprintf(conn, "PATCH /api/files/uploads/%s HTTP/1.1\r\nHost: %s\r\nAuthorization: Bearer %s\r\nTus-Resumable: 1.0.0\r\n"+
+		"Content-Type: application/offset+octet-stream\r\nUpload-Offset: 0\r\nContent-Length: %d\r\n\r\n%s",
+		ref.SHA256, address, member.client.Token, len(data), data[:len(data)/2])
+	proofEventually(t, "old request to hold the upload", func() bool {
+		info, err := os.Stat(filepath.Join(dir, "files", "uploads", ref.SHA256))
+		return err == nil && info.Size() > 0
+	})
 	if err := a.renew(t.Context(), first, 0, false); err != nil {
 		t.Fatal(err)
 	}

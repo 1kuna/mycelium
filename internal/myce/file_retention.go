@@ -464,21 +464,29 @@ func (q *Queue) sweepQueueFiles(ctx context.Context, filesAvailable bool) error 
 // reference walk runs under a read lock; the store's I/O runs outside q.mu,
 // and each candidate is checked again against references committed since.
 // In a shared queue only the current turn holder sweeps.
+//
+// A sweep walks the whole store, which took 80–93 s on a network share
+// (#2144). Retention is measured in days, so the sweep runs at most 1% of the
+// time: the next one waits 100 times the last one's measured walk.
 func (q *Queue) sweepFileStore(ctx context.Context) error {
 	if !q.fileCollection.TryLock() {
 		return nil
 	}
 	defer q.fileCollection.Unlock()
-	if !q.sharedTurnCurrent(ctx) {
-		return nil
-	}
 	q.mu.RLock()
 	store, retention := q.files, q.fileRetention
-	kept, revision := q.keptFiles(), q.fileReferenceRevision
 	q.mu.RUnlock()
-	if store == nil {
+	if store == nil || q.clock.Now().Before(store.sweepAt) || !q.sharedTurnCurrent(ctx) {
 		return nil
 	}
+	started := q.clock.Now()
+	defer func() {
+		store.sweepCost = q.clock.Now().Sub(started)
+		store.sweepAt = q.clock.Now().Add(100 * store.sweepCost)
+	}()
+	q.mu.RLock()
+	kept, revision := q.keptFiles(), q.fileReferenceRevision
+	q.mu.RUnlock()
 	live := func(hash string) bool {
 		q.mu.RLock()
 		defer q.mu.RUnlock()
@@ -487,9 +495,11 @@ func (q *Queue) sweepFileStore(ctx context.Context) error {
 		}
 		return kept[hash]
 	}
-	_, err := store.Sweep(ctx, retention, live)
+	_, stored, err := store.Sweep(ctx, retention, live)
 	if err != nil {
 		log.Printf("file retention deferred error=%q; retrying next tick", err)
+	} else {
+		store.stored.Store(stored)
 	}
 	// The previous release's claim records keep nothing now; they drain once
 	// retention has passed since their issue.
@@ -504,10 +514,6 @@ func (q *Queue) sweepFileStore(ctx context.Context) error {
 		if err := q.updateRequest(ctx, func() error { q.forgetFileInputClaims("", cutoff); return nil }); err != nil && !errors.Is(err, errSharedTurn) {
 			log.Printf("file claim expiry deferred error=%q", err)
 		}
-	}
-	stored, _, usageErr := store.Usage()
-	if usageErr == nil {
-		store.stored.Store(stored)
 	}
 	return nil
 }

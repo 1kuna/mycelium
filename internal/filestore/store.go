@@ -96,6 +96,21 @@ func (s *Store) Has(ref Ref) error {
 	return f.Close()
 }
 
+// Verify reads a stored blob end to end and checks it is still the bytes its
+// name says: an audit, for when the disk itself is in doubt.
+func (s *Store) Verify(ctx context.Context, ref Ref) error {
+	f, err := s.Open(ref)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	actual, err := Copy(ctx, io.Discard, f, ref.SizeBytes)
+	if err == nil && actual != ref {
+		err = ErrIntegrity
+	}
+	return err
+}
+
 // Touch restarts a blob's retention window: someone is about to reference it.
 func (s *Store) Touch(hash string) error {
 	now := s.Now()
@@ -151,18 +166,14 @@ type Blob struct {
 	Modified time.Time
 }
 
-// Usage walks the store: the bytes of stored blobs, and the declared bytes
-// of unfinished uploads, which their writers will still add.
-func (s *Store) Usage() (stored, pending uint64, err error) {
-	err = s.walk("blobs", func(b Blob) { stored += uint64(b.Size) })
-	if err != nil {
-		return 0, 0, err
-	}
+// Pending is the bytes unfinished uploads have declared but not yet written.
+// It reads only the uploads folder.
+func (s *Store) Pending() (pending uint64, err error) {
 	uploads, err := s.uploads()
 	for _, u := range uploads {
 		pending += uint64(max(0, u.Size-u.Offset))
 	}
-	return stored, pending, err
+	return pending, err
 }
 
 func (s *Store) walk(dir string, visit func(Blob)) error {
@@ -192,19 +203,23 @@ func (s *Store) walk(dir string, visit func(Blob)) error {
 // blob goes to trash first, and comes back if a reference or a touch arrived
 // while it moved; only then is it unlinked. live is asked again for each
 // candidate, so a reference committed during the sweep keeps its bytes.
-func (s *Store) Sweep(ctx context.Context, keep time.Duration, live func(hash string) bool) (freed uint64, err error) {
-	if keep <= 0 {
-		return 0, nil // Retention zero keeps every file until it is referenced and released.
-	}
-	cutoff := s.Now().Add(-keep)
+// stored is the bytes of the blobs that remain. Retention zero frees nothing.
+func (s *Store) Sweep(ctx context.Context, keep time.Duration, live func(hash string) bool) (freed, stored uint64, err error) {
 	var blobs, trash []Blob
 	if err := errors.Join(s.walk("blobs", func(b Blob) { blobs = append(blobs, b) }),
 		s.walk("trash", func(b Blob) { trash = append(trash, b) })); err != nil {
-		return 0, err
+		return 0, 0, err
 	}
 	for _, b := range blobs {
+		stored += uint64(b.Size)
+	}
+	if keep <= 0 {
+		return 0, stored, nil
+	}
+	cutoff := s.Now().Add(-keep)
+	for _, b := range blobs {
 		if ctx.Err() != nil {
-			return freed, ctx.Err()
+			return freed, stored, ctx.Err()
 		}
 		if b.Modified.After(cutoff) || live(b.Hash) {
 			continue
@@ -219,6 +234,7 @@ func (s *Store) Sweep(ctx context.Context, keep time.Duration, live func(hash st
 		}
 		if os.Remove(gone) == nil {
 			freed += uint64(b.Size)
+			stored -= uint64(b.Size)
 		}
 	}
 	// A previous sweep or release interrupted between its two steps.
@@ -241,5 +257,5 @@ func (s *Store) Sweep(ctx context.Context, keep time.Duration, live func(hash st
 			freed += uint64(u.Offset)
 		}
 	}
-	return freed, errors.Join(err, s.syncDir("blobs"), s.syncDir("trash"), s.syncDir("uploads"))
+	return freed, stored, errors.Join(err, s.syncDir("blobs"), s.syncDir("trash"), s.syncDir("uploads"))
 }

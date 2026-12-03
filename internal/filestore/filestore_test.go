@@ -113,18 +113,18 @@ func TestSendDownloadAndSweep(t *testing.T) {
 	f.age(t, f.store.BlobPath(ref.SHA256))
 	f.age(t, f.store.BlobPath(empty.SHA256))
 	f.advance(72*time.Hour - time.Second)
-	if _, err := f.store.Sweep(ctx, 72*time.Hour, isLive); err != nil || f.store.Has(empty) != nil {
+	if _, _, err := f.store.Sweep(ctx, 72*time.Hour, isLive); err != nil || f.store.Has(empty) != nil {
 		t.Fatal("an unreferenced file went inside its window", err)
 	}
 	f.advance(2 * time.Second)
-	if _, err := f.store.Sweep(ctx, 72*time.Hour, isLive); err != nil {
+	if _, _, err := f.store.Sweep(ctx, 72*time.Hour, isLive); err != nil {
 		t.Fatal(err)
 	}
 	if f.store.Has(empty) == nil || f.store.Has(ref) != nil {
 		t.Fatal("the sweep kept an expired file or freed a live one")
 	}
 	delete(live, ref.SHA256)
-	if _, err := f.store.Sweep(ctx, 72*time.Hour, isLive); err != nil || f.store.Has(ref) == nil {
+	if _, _, err := f.store.Sweep(ctx, 72*time.Hour, isLive); err != nil || f.store.Has(ref) == nil {
 		t.Fatal("a released file outlived its window", err)
 	}
 }
@@ -172,7 +172,7 @@ func TestUnfinishedUploadResumesAndExpires(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.advance(73 * time.Hour)
-	if _, err := f.store.Sweep(ctx, 72*time.Hour, func(string) bool { return true }); err != nil {
+	if _, _, err := f.store.Sweep(ctx, 72*time.Hour, func(string) bool { return true }); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := f.store.readUpload(abandoned.SHA256); !errors.Is(err, os.ErrNotExist) {
