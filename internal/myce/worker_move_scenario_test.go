@@ -462,11 +462,12 @@ func (c *skewClock) Advance(d time.Duration) { c.skew.Add(int64(d)) }
 
 // A foreground worker restart keeps exact custody: the restarted worker opens
 // the same session and publishes what the stopped attempt left, nothing the
-// attempt started survives the restart, and the job continues from its last
-// accepted save. Today the stop asks the job to save while publication has
-// already stopped, so a save that waits for its previous generation's
-// acceptance runs into the stop grace and the job is charged a loss; this
-// scenario records that cost rather than promising it away.
+// attempt started survives the restart, and the job continues from the save
+// the stop asked for: that save never waits on the stopping worker to publish
+// the one before it, so the attempt saves and exits instead of being killed in
+// the grace. The worker still reports a restart stop as an interruption whose
+// cause it does not confirm, and the queue charges that as a loss; the worker
+// rewrite (plan item 7b) owns that report, so this scenario records it.
 func TestScenarioWorkerRestartAdoptsAttempt(t *testing.T) {
 	f := newMoveFleet(t)
 	f.owner["fake-1"].Store(true) // both dev machines busy: the job lands on the restarting worker
@@ -521,12 +522,21 @@ func TestScenarioWorkerRestartAdoptsAttempt(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if finished.State != "succeeded" || finished.Attempt <= first.Attempt || finished.InfrastructureRetries != 0 {
-		t.Fatalf("job did not continue after the restart: %s attempt %d retries=%d (%s)", finished.State, finished.Attempt, finished.InfrastructureRetries, finished.Reason)
+	var history []string
+	for _, o := range finished.AttemptHistory {
+		history = append(history, fmt.Sprintf("#%d %s %s", o.Attempt, o.Machine, o.Reason))
 	}
-	_, _, from := f.started(finished.Attempt)
-	if from == 0 {
-		t.Fatal("the job restarted from nothing after an accepted save")
+	if finished.State != "succeeded" || finished.Attempt <= first.Attempt || finished.InfrastructureRetries != 0 {
+		t.Fatalf("job did not continue after the restart: %s attempt %d retries=%d (%s); history %q", finished.State, finished.Attempt, finished.InfrastructureRetries, finished.Reason, history)
+	}
+	for _, o := range finished.AttemptHistory {
+		if o.Attempt == first.Attempt && strings.Contains(o.Reason, "command_exit") {
+			t.Fatalf("the stopped attempt was killed before its save finished; history %q", history)
+		}
+	}
+	asked, _ := f.read("asked-" + strconv.Itoa(first.Attempt))
+	if _, _, from := f.started(finished.Attempt); asked == "" || strconv.Itoa(from) != asked {
+		t.Fatalf("the job resumed from %d, not the save the stop asked for (%q)", from, asked)
 	}
 	released := false
 	for _, c := range finished.Copies {

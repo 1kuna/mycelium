@@ -261,15 +261,19 @@ class Checkpoint:
 
     @contextmanager
     def save_files(self, *, expected_bytes: int) -> Iterator[Path]:
-        """Write files in the yielded directory, then publish a local completion marker."""
+        """Write files in the yielded directory, then publish a local completion marker.
+
+        A save never waits for the queue to accept the one before it: each
+        generation has its own folder, the worker publishes the newest and
+        retires only older ones, so a final save after a stop is published
+        once the process has exited, whoever publishes it.
+        """
         if self.protocol != _FILES_PROTOCOL:
             raise CheckpointError("checkpoint_protocol_unsupported", "save_files requires the local_files policy")
         if type(expected_bytes) is not int or expected_bytes < 0:
             raise ValueError("expected_bytes must be a nonnegative integer")
         with self._writer():
             prior = self._file_generation()
-            if prior:
-                self._wait_accepted(*prior)
             started = time.monotonic()
             generation = (prior[0] if prior else 0) + 1
             if generation >= 2**63:
