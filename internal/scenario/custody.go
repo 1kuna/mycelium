@@ -20,13 +20,8 @@ func (f *scenarioFleet) joinCards(platform string, cards int) {
 }
 
 func (f *scenarioFleet) joinCardsSized(platform string, cards int, cardGB float64) {
-	f.joinCardsAt(cardHost, platform, cards, cardGB)
-}
-
-// joinCardsAt joins a card host with the given role.
-func (f *scenarioFleet) joinCardsAt(role fleetRole, platform string, cards int, cardGB float64) {
 	f.t.Helper()
-	id := string(role)
+	id := string(cardHost)
 	m := Machine{
 		ID: id, HostID: id, Session: "session-" + id, GPU: platform, CPUIsolation: "select-none",
 		Capabilities: []string{"native_isolation_landlock", localFilesProtocol, saveAndExitCapability,
@@ -40,8 +35,8 @@ func (f *scenarioFleet) joinCardsAt(role fleetRole, platform string, cards int, 
 		m.Devices = append(m.Devices, Device{ID: n, Platform: platform, Identity: "card-" + n, Fingerprint: "fixture", Selector: n,
 			MemoryMode: "measured", TotalMemoryGB: cardGB, BudgetGB: cardGB, FreeMemoryGB: cardGB, Measured: true})
 	}
-	f.workers[role] = m
-	f.cardsAt(role, cardReport{})
+	f.workers[cardHost] = m
+	f.cards()
 }
 
 // Capabilities of a worker that measures its Linux RAM and XPU cards, and
@@ -93,13 +88,7 @@ type cardReport struct {
 
 func (f *scenarioFleet) cardsReport(r cardReport, uses ...cardUse) Reply {
 	f.t.Helper()
-	return f.cardsAt(cardHost, r, uses...)
-}
-
-// cardsAt reports the card host with the given role.
-func (f *scenarioFleet) cardsAt(role fleetRole, r cardReport, uses ...cardUse) Reply {
-	f.t.Helper()
-	m := f.workers[role]
+	m := f.workers[cardHost]
 	m.Devices = slices.Clone(m.Devices)
 	c := Checkin{Machine: m, AttemptProtocol: keyedAttemptProtocol}
 	pool := MemoryPool{Name: "ram", CapacityGB: 64, FreeGB: gib(64 - float64(len(uses)))}

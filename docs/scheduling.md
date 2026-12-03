@@ -85,14 +85,7 @@ outputs with your reference and succeeded only when they matched.
 ## Sharing GPUs and fairness
 
 Within a tier, a project with a higher weight starts first; lower-weight work
-starts only in room no waiting higher-weight job can use (MY-70). When a
-higher-weight job can start nowhere now and waits for a card whose holders have
-recorded run times, lower-weight work uses that card only if it should finish
-before the waiting job can start there or fits beside it; otherwise it takes
-another card or waits with `waiting for card N capacity reserved for job ID`.
-Waiting jobs claim cards in rank order, one card each. A holder that outruns
-its recorded time no longer gives a release time, so nothing is reserved
-behind it. Projects of
+starts only in room no waiting higher-weight job can use (MY-70). Projects of
 equal weight share: each worker serves the eligible project furthest below its
 share of recent use. A project alone can use the whole compatible pool. When a
 higher-weight project's job has waited at least one production start window

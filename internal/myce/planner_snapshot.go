@@ -813,7 +813,7 @@ func (q *Queue) plannerLaunchWait(j *Job, m *Machine, scan *placementScan) plann
 		return planner.Reason{Kind: planner.StartingSoon, Code: "backfill_reservation",
 			Detail: "waiting for capacity reserved for job " + head.ID}
 	}
-	return q.cardHeadWait(j, m, scan)
+	return planner.Reason{}
 }
 
 func (q *Queue) canPrepareReleasedTurn(j *Job, m *Machine) bool {

@@ -156,7 +156,6 @@ type placementScan struct {
 
 	memory          *memoryPlanningCache
 	hostBackfill    map[string]*hostBackfillDemand
-	cardHeads       map[string]*cardHead
 	unreleasableCPU map[batchCPUKey]int
 	completion      *completionScan
 	// Placement policy can use retained storage evidence. Reuse each CPU
