@@ -37,8 +37,8 @@ func verifySubmissionInputs(ctx context.Context, store *FileStore, manifest File
 	}
 }
 
-// The lifecycle fence held by SubmitContext protects verified bytes through
-// commit; live-job references then protect them under ordinary retention.
+// The client touched each blob when it confirmed it, and once the job commits
+// its reference keeps the bytes.
 func verifySubmissionManifest(ctx context.Context, store *FileStore, manifest FileManifest) error {
 	if err := ctx.Err(); err != nil {
 		return err

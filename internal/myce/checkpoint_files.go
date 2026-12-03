@@ -21,12 +21,28 @@ func generationDirectory(generation int64) string {
 }
 
 func readFileGeneration(root string) (FileCheckpoint, error) {
-	marker, err := readTimedFileGeneration(root)
+	return fileGeneration(readTimedFileGeneration(root))
+}
+
+// sendingFileGeneration picks the newest generation for publication; every
+// path that sends a generation reads it this way (jobfiles.SendingMarker).
+func sendingFileGeneration(root string) (FileCheckpoint, error) {
+	return fileGeneration(sendingTimedFileGeneration(root))
+}
+
+func fileGeneration(marker jobfiles.Marker, err error) (FileCheckpoint, error) {
 	return FileCheckpoint{Generation: marker.Checkpoint.Number, Files: marker.Checkpoint.Files}, err
 }
 
 func readTimedFileGeneration(root string) (jobfiles.Marker, error) {
-	marker, err := jobfiles.ReadMarker(root)
+	return timedFileGeneration(jobfiles.ReadMarker(root))
+}
+
+func sendingTimedFileGeneration(root string) (jobfiles.Marker, error) {
+	return timedFileGeneration(jobfiles.SendingMarker(root))
+}
+
+func timedFileGeneration(marker jobfiles.Marker, err error) (jobfiles.Marker, error) {
 	if errors.Is(err, os.ErrNotExist) {
 		marker.Checkpoint.Number = -1
 		return marker, nil
@@ -112,7 +128,7 @@ func (w Worker) publishFileGeneration(ctx context.Context, j Job) (int64, error)
 
 func (w Worker) publishFileGenerationWithStopReceipt(ctx context.Context, j Job, receipt string) (int64, error) {
 	path := attemptCheckpoint(j)
-	save, err := readFileGeneration(path)
+	save, err := sendingFileGeneration(path)
 	if err != nil || save.Generation <= 0 {
 		return 0, err
 	}
@@ -184,7 +200,7 @@ func disposableFileGeneration(ctx context.Context, path string, save FileCheckpo
 		if entry.IsDir() && (name == "." || name == dir || strings.HasPrefix(name, dir+"/")) {
 			return nil
 		}
-		if entry.Type().IsRegular() && (name == checkpointAck || name == checkpointAwait || name == ".myce-writer.lock") {
+		if entry.Type().IsRegular() && (name == checkpointAck || name == checkpointAwait || name == jobfiles.GenerationSending || name == ".myce-writer.lock") {
 			return nil
 		}
 		ref, ok := save.Files[name]

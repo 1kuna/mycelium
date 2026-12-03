@@ -378,28 +378,12 @@ func TestSharedQueuePostgresHoldsFrozenEnvironment(t *testing.T) {
 				q.sharedWriter.storageFault.Store(true)
 			}
 
-			// An exclusive file-lifecycle holder must not gate control while storage is unavailable.
-			q.fileLifecycle.Lock()
-			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
-			defer cancel()
-			done := make(chan error, 1)
-			go func() {
-				reply, err := q.CheckinKeyedContext(ctx, checkin)
-				if err == nil && (len(reply.Attempts) != 0 || len(reply.EnvironmentPlan) != 0) {
-					err = fmt.Errorf("unavailable backing conferred a job or plan")
-				}
-				done <- err
-			}()
-			select {
-			case err = <-done:
-				q.fileLifecycle.Unlock()
-			case <-ctx.Done():
-				q.fileLifecycle.Unlock()
-				<-done
-				t.Fatal("check-in waited on a blocked file lifecycle")
-			}
+			reply, err = q.CheckinKeyed(checkin)
 			if err != nil {
 				t.Fatal(err)
+			}
+			if len(reply.Attempts) != 0 || len(reply.EnvironmentPlan) != 0 {
+				t.Fatal("unavailable backing conferred a job or plan")
 			}
 			if !slices.Contains(q.s.Machines[m.ID].Environments, plan.Key) {
 				t.Fatal("fixture did not report the cached environment as ready")

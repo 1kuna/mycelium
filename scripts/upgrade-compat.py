@@ -23,9 +23,9 @@ import urllib.parse
 REPO = Path(__file__).resolve().parent.parent
 # MY-42: exercise the exact adjacent release used during rolling upgrades.
 # Advance this pair together at each release.
-PREVIOUS = "acd7d6c5e9087976b5afa4d15d2d2b0f059cc2ee"
-OLD_VERSION = "v3.1.0-rc.20261129.s100r6.68"
-VERSION = "v3.1.0-rc.20261130.s100r6.69"
+PREVIOUS = "0b579b2623cfb4666f68420ed43b2381e9c2a784"
+OLD_VERSION = "v3.1.0-rc.20261202.s100r6.72.1"
+VERSION = "v3.1.0-rc.20261203.s100r6.73"
 FIXTURE = REPO / "scripts/testdata/upgrade_compat_test.go.txt"
 FIXTURE_SUPPORT = "queue_state_fixture_test.go"
 # Top-level source the build needs; `skills` is the consumer skill embedded in

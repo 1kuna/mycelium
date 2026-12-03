@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -36,7 +37,7 @@ func newFixture(t *testing.T) *fixture {
 	respond := func(w http.ResponseWriter, err error) { http.Error(w, err.Error(), http.StatusForbidden) }
 	allow := func(*http.Request, Ref) error { return nil }
 	uploads := Uploads{Store: store, Locks: filelocker.New(filepath.Join(store.Root, "uploads")), Authorize: allow, Admit: allow,
-		Placed: func(*http.Request, Ref, bool, http.Header) error { return nil }, Error: respond}
+		Placed: func(*http.Request, Ref, bool) (http.Header, error) { return nil, nil }, Error: respond}
 	blobs := Blobs{Store: store, Head: allow, Error: respond, Gone: func(*http.Request, string) bool { return false }}
 	mux := http.NewServeMux()
 	mux.Handle(UploadPath, uploads)
@@ -205,4 +206,34 @@ func (c *cutReader) Seek(offset int64, whence int) (int64, error) {
 
 func declared(ref Ref) tus.FileInfo {
 	return tus.FileInfo{ID: ref.SHA256, Size: ref.SizeBytes, MetaData: map[string]string{"sha256": ref.SHA256}}
+}
+
+// A placement that renamed the bytes to their blob but stopped before clearing
+// the upload record finishes when the client resumes at the full offset.
+func TestPlacedUploadRecordClearsOnResume(t *testing.T) {
+	f := newFixture(t)
+	data := []byte("placed before the crash")
+	ref := RefOf(data)
+	if err := f.store.createUpload(declared(ref)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(f.store.uploadPath(ref.SHA256), data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(f.store.uploadPath(ref.SHA256), f.store.BlobPath(ref.SHA256)); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := f.transfer.Request(t.Context(), http.MethodPatch, UploadPath+ref.SHA256, http.NoBody, map[string]string{
+		"Tus-Resumable": tusVersion, "Content-Type": tusContent, "Upload-Offset": strconv.Itoa(len(data)),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent || resp.Header.Get("Upload-Offset") != strconv.Itoa(len(data)) {
+		t.Fatalf("resume of a placed upload = %s offset=%s", resp.Status, resp.Header.Get("Upload-Offset"))
+	}
+	if _, err := f.store.readUpload(ref.SHA256); !errors.Is(err, os.ErrNotExist) || f.store.Has(ref) != nil {
+		t.Fatal("the placed upload kept its record or lost its blob:", err)
+	}
 }

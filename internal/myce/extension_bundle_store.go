@@ -14,7 +14,6 @@ import (
 
 // Bundle maps use the same canonical JSON as Extension.Digest. The existing
 // file store owns immutable bytes; queue transactions carry only FileRefs.
-// Callers hold fileLifecycle.RLock from publication through reference commit.
 func (s *FileStore) freezeFiles(files *map[string][]byte, ref **FileRef, digest string, verified map[FileRef]bool, contexts ...context.Context) error {
 	if len(*files) == 0 {
 		return nil
@@ -31,8 +30,8 @@ func (s *FileStore) freezeFiles(files *map[string][]byte, ref **FileRef, digest 
 	if *ref != nil && **ref != next {
 		return errors.New("bundle reference mismatch")
 	}
-	// Submission holds the publication fence. Verify every authored copy's
-	// digest above, but repeat disk durability only once per blob.
+	// Verify every authored copy's digest above, but repeat disk durability
+	// only once per blob.
 	if verified[next] {
 		*files, *ref = nil, &next
 		return nil
@@ -49,8 +48,12 @@ func (s *FileStore) freezeFiles(files *map[string][]byte, ref **FileRef, digest 
 	defer lock.Unlock()
 	if s.Has(next) == nil {
 		err = s.Touch(next.SHA256)
-	} else if err = s.Put(requestContext(contexts), next, bytes.NewReader(data)); err == nil {
-		s.stored.Add(uint64(next.SizeBytes))
+	} else if err = s.admit(requestContext(contexts), uint64(next.SizeBytes), false); err == nil {
+		// Bundles come with submissions and extension registrations, which
+		// may not use the production share.
+		if err = s.Put(requestContext(contexts), next, bytes.NewReader(data)); err == nil {
+			s.stored.Add(uint64(next.SizeBytes))
+		}
 	}
 	if err != nil {
 		return err
@@ -225,10 +228,6 @@ func deferSharedFileOffers(reply *Reply) {
 func (q *Queue) hydrateReply(reply *Reply, requestContexts ...context.Context) error {
 	requestCtx := requestContext(requestContexts)
 
-	if q.sharedWriter == nil {
-		q.fileLifecycle.RLock()
-		defer q.fileLifecycle.RUnlock()
-	}
 	requestUnlock1 := requestReadLock(requestCtx, &q.mu)
 	store, ready := q.files, q.sharedFilesReady()
 	// Plans can share maps or recipe pointers with frozen state. Own the whole
@@ -249,20 +248,6 @@ func (q *Queue) hydrateReply(reply *Reply, requestContexts ...context.Context) e
 			return nil
 		}
 		if !replyHasFrozenFiles(reply) {
-			return nil
-		}
-		// An exclusive file-lifecycle holder cannot stall control. Undelivered offers keep
-		// their exact custody and can be offered again on a later check-in.
-		if !q.fileLifecycle.TryRLock() {
-			deferSharedFileOffers(reply)
-			return nil
-		}
-		defer q.fileLifecycle.RUnlock()
-		unlock := requestReadLock(requestCtx, &q.mu)
-		store, ready = q.files, q.sharedFilesReady()
-		unlock()
-		if !ready {
-			deferSharedFileOffers(reply)
 			return nil
 		}
 	}
@@ -396,8 +381,6 @@ func (q *Queue) frozenBundleFiles() (map[FileRef]bool, error) {
 }
 
 func (q *Queue) verifyBundleFiles() error {
-	q.fileLifecycle.RLock()
-	defer q.fileLifecycle.RUnlock()
 	q.mu.RLock()
 	refs, err := q.frozenBundleFiles()
 	store := q.files
@@ -418,8 +401,7 @@ func verifyFrozenBundleFiles(ctx context.Context, store *FileStore, refs map[Fil
 }
 
 // q.mu held. Retained history and keyed answers own bundles independently of
-// result-file expiry. Both P3-2 sweep passes recheck this set at their revision
-// fence before unlinking; publication holds the matching lifecycle read lock.
+// result-file expiry. The sweep asks again for each candidate it frees.
 func (q *Queue) bundleReferences(subset ...map[string]*Job) map[string]bool {
 	refs := map[string]bool{}
 	add := func(ref *FileRef) {

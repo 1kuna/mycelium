@@ -392,8 +392,6 @@ func uncachedExtensionQualificationReason(e Extension, r ExtensionReport, m *Mac
 func (q *Queue) extensionByDigest(digest string, requestContexts ...context.Context) (Extension, error) {
 	requestCtx := requestContext(requestContexts)
 
-	q.fileLifecycle.RLock()
-	defer q.fileLifecycle.RUnlock()
 	requestUnlock1 := requestReadLock(requestCtx, &q.mu)
 	for _, e := range q.s.Extensions {
 		if e.Digest == digest {

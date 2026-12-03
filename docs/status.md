@@ -325,7 +325,7 @@ maps link to their element types; timestamps are JSON time strings.
 | <a id="fields-productionbackoff"></a>**ProductionBackoff** | `last_at`: timestamp; `until?`: timestamp |
 | <a id="fields-productionstart"></a>**ProductionStart** | `at`: timestamp; `job`: string; `seconds`: number |
 | <a id="fields-program"></a>**Program** | `type`: string; `file`: string; `args?`: array of string |
-| <a id="fields-projectpolicy"></a>**ProjectPolicy** | `default_call_priority?`: string; `allowed_machines?`: array of string; `production_parity_hosts?`: map of array of string; `max_concurrent?`: number; `weight`: number; `max_concurrent_experiments`: number; `max_memory_share`: number; `max_retained_file_bytes?`: number; `max_added_file_bytes_24h?`: number; `reserved_file_bytes?`: number; `file_retention?`: string |
+| <a id="fields-projectpolicy"></a>**ProjectPolicy** | `default_call_priority?`: string; `allowed_machines?`: array of string; `production_parity_hosts?`: map of array of string; `max_concurrent?`: number; `weight`: number; `max_concurrent_experiments`: number; `max_memory_share`: number; `file_retention?`: string |
 | <a id="fields-projectrestrictions"></a>**ProjectRestrictions** | `project`: string; `unjustified_host_pins`: number |
 | <a id="fields-projectusage"></a>**ProjectUsage** | `name`: string; `gpu_hours`: number; `pinned_hours`: number |
 | <a id="fields-publicationtimings"></a>**PublicationTimings** | `worker?`: [workerPublicationTimings](#fields-workerpublicationtimings); `verification_seconds?`: number; `completion_queue_seconds`: number; `release_to_accept_seconds?`: number |

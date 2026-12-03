@@ -205,8 +205,7 @@ type Queue struct {
 
 	fileReferenceRevision      uint64
 	environmentRevision        uint64
-	fileLifecycle              sync.RWMutex // Reference publication versus collection; acquire before q.mu.
-	fileCollection             sync.Mutex   // One job-file collection pass at a time; never held by requests.
+	fileCollection             sync.Mutex // One job-file collection pass at a time; never held by requests.
 	fileRetention              time.Duration
 	fileCollectionDeferred     bool // q.mu; warn once per contiguous deferred streak.
 	files                      *FileStore
@@ -823,8 +822,6 @@ func (q *Queue) SubmitContext(ctx context.Context, s Spec) (*Job, error) {
 // committed runs with the accepted state under the writer lock.
 func (q *Queue) submitContext(ctx context.Context, s Spec, committed func()) (_ *Job, err error) {
 	target := CompletionTarget(ctx)
-	q.fileLifecycle.RLock()
-	defer q.fileLifecycle.RUnlock()
 	defer func() {
 		if err == nil {
 			return
@@ -1206,8 +1203,8 @@ func (q *Queue) submitContext(ctx context.Context, s Spec, committed func()) (_ 
 	}
 	err = q.updateTransaction(ctx, commit, false, committed)
 	if err == nil && (q.sharedWriter == nil || ready && !q.sharedWriter.storageFault.Load()) {
-		// Submit holds the publication fence through delivery. A replay
-		// can return its committed identity during a shared-store outage.
+		// A replay can return its committed identity during a shared-store
+		// outage.
 		err = store.hydrateJob(&out)
 	}
 	return &out, err
@@ -1644,8 +1641,6 @@ func completionStateAllowsVerification(j *Job, r Result, quotaFailure bool) bool
 func (q *Queue) completeContext(ctx context.Context, r Result, worker *workerPublicationTimings) error {
 	started := q.clock.Now()
 	timings := PublicationTimings{Worker: worker}
-	q.fileLifecycle.RLock()
-	defer q.fileLifecycle.RUnlock()
 	// Retain validated admission evidence durably before unlocking for bulk
 	// diagnostic verification. Maintenance during that I/O must see the wait.
 	if launchCapacityRefusal(r) && !r.ReleaseOnly {

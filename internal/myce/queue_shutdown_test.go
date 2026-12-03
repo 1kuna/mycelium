@@ -225,25 +225,3 @@ func TestQueueShutdownCancelsPortability(t *testing.T) {
 		})
 	}
 }
-
-func TestQueueShutdownCancelsFileStatus(t *testing.T) {
-	q, _ := fixture(t)
-	if err := q.ConfigureFileStore(t.TempDir(), 1<<20, true); err != nil {
-		t.Fatal(err)
-	}
-	view := q.captureFileStoreStatus()
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	q.fileLifecycle.Lock()
-	done := make(chan struct{})
-	go func() { defer close(done); _ = view.status(ctx) }()
-	cancel()
-	select {
-	case <-done:
-		q.fileLifecycle.Unlock()
-	case <-time.After(testWaitTimeout):
-		q.fileLifecycle.Unlock()
-		<-done
-		t.Fatal("file status retained its lifecycle lock wait after cancellation")
-	}
-}

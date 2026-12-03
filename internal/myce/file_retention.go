@@ -495,11 +495,12 @@ func (q *Queue) sweepFileStore(ctx context.Context) error {
 		}
 		return kept[hash]
 	}
-	_, stored, err := store.Sweep(ctx, retention, live)
+	err := store.recount(func() (uint64, error) {
+		_, stored, err := store.Sweep(ctx, retention, live)
+		return stored, err
+	})
 	if err != nil {
 		log.Printf("file retention deferred error=%q; retrying next tick", err)
-	} else {
-		store.stored.Store(stored)
 	}
 	// The previous release's claim records keep nothing now; they drain once
 	// retention has passed since their issue.

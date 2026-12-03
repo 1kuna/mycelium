@@ -1,6 +1,7 @@
 package filestore
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding"
@@ -11,6 +12,7 @@ import (
 	"errors"
 	"hash"
 	"io"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -42,8 +44,9 @@ type Uploads struct {
 	Authorize func(*http.Request, Ref) error
 	// Admit refuses a new upload the store has no room for.
 	Admit func(*http.Request, Ref) error
-	// Placed runs after verified bytes reach the store; it may add headers.
-	Placed func(*http.Request, Ref, bool, http.Header) error
+	// Placed runs after verified bytes reach the store and returns headers
+	// for the response.
+	Placed func(*http.Request, Ref, bool) (http.Header, error)
 	Error  func(http.ResponseWriter, error)
 }
 
@@ -89,6 +92,19 @@ func (u Uploads) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		defer lock.Unlock()
+		// A release request cancels ctx, but cancellation can't wake a body
+		// read already blocked on a silent sender. Cut that read, and give up
+		// the lock only after the cut has run.
+		interrupted := make(chan struct{})
+		stop := context.AfterFunc(ctx, func() {
+			defer close(interrupted)
+			_ = http.NewResponseController(w).SetReadDeadline(time.Now())
+		})
+		defer func() {
+			if !stop() {
+				<-interrupted
+			}
+		}()
 		r = r.WithContext(ctx)
 	}
 	if r.Method == http.MethodPost {
@@ -161,10 +177,16 @@ func (u Uploads) create(w http.ResponseWriter, r *http.Request, info tus.FileInf
 	if u.Store.Has(ref) == nil {
 		// The bytes are already here: refresh their window and tell the
 		// client nothing about offsets, so it confirms the blob before use.
-		if err := errors.Join(u.Store.Touch(ref.SHA256), u.Placed(r, ref, false, w.Header())); err != nil {
+		err := u.Store.Touch(ref.SHA256)
+		var headers http.Header
+		if err == nil {
+			headers, err = u.Placed(r, ref, false)
+		}
+		if err != nil {
 			u.Error(w, err)
 			return
 		}
+		maps.Copy(w.Header(), headers)
 		w.WriteHeader(http.StatusCreated)
 		return
 	}
@@ -215,21 +237,23 @@ func (u Uploads) write(w http.ResponseWriter, r *http.Request, info tus.FileInfo
 	}
 	if end == info.Size {
 		ref := uploadRef(info)
-		var fresh bool
+		// The work runs beside the 102 responses, so it builds its headers
+		// apart from the response's.
+		var headers http.Header
 		err := finalize(w, r, func() error {
-			if hex.EncodeToString(h.Sum(nil)) != ref.SHA256 {
+			if h != nil && hex.EncodeToString(h.Sum(nil)) != ref.SHA256 {
 				u.Store.clearUpload(ref.SHA256)
 				return ErrIntegrity
 			}
-			var err error
-			if fresh, err = u.Store.placeUpload(ref); err != nil {
+			fresh, err := u.Store.placeUpload(ref)
+			if err != nil {
 				return err
 			}
-			if err := u.Placed(r, ref, fresh, w.Header()); err != nil {
+			if headers, err = u.Placed(r, ref, fresh); err != nil {
 				return err
 			}
 			if !fresh {
-				w.Header().Del(VerifiedUploadHeader)
+				headers.Del(VerifiedUploadHeader)
 			}
 			return nil
 		})
@@ -241,6 +265,7 @@ func (u Uploads) write(w http.ResponseWriter, r *http.Request, info tus.FileInfo
 			u.Error(w, err)
 			return
 		}
+		maps.Copy(w.Header(), headers)
 	}
 	w.Header().Set("Upload-Offset", strconv.FormatInt(end, 10))
 	w.WriteHeader(status)
@@ -390,6 +415,15 @@ func writeRecord(path string, data []byte, durable bool) error {
 func (s *Store) appendUpload(ctx context.Context, info tus.FileInfo, body io.Reader) (int64, hash.Hash, error) {
 	path := s.uploadPath(info.ID)
 	f, err := os.OpenFile(path, os.O_RDWR|syscall.O_NOFOLLOW, 0)
+	if errors.Is(err, os.ErrNotExist) && info.Offset == info.Size {
+		// placeUpload renamed the verified bytes to their blob and stopped
+		// before clearing the record (readUpload checked the blob's size).
+		// A nil digest says the bytes were already verified.
+		if _, err := io.ReadFull(body, make([]byte, 1)); err != io.EOF {
+			return info.Offset, nil, cmp.Or(err, errExcessUpload)
+		}
+		return info.Offset, nil, nil
+	}
 	if err != nil {
 		return info.Offset, nil, err
 	}
@@ -482,23 +516,16 @@ func saveDigest(path string, h hash.Hash, size int64) {
 }
 
 // placeUpload moves verified upload bytes to their blob name. fresh is false
-// when the blob was already there.
+// when the blob was already there. The caller holds the digest lock, and any
+// bytes already under the name are these same bytes.
 func (s *Store) placeUpload(ref Ref) (fresh bool, err error) {
-	path, dest := s.uploadPath(ref.SHA256), s.BlobPath(ref.SHA256)
-	switch err = os.Link(path, dest); {
-	case err == nil:
-		fresh = true
-	case errors.Is(err, os.ErrExist):
-	case errors.Is(err, syscall.EOPNOTSUPP), errors.Is(err, syscall.EPERM), errors.Is(err, syscall.ENOTSUP):
-		// Some network mounts have no hard links. The digest lock is held.
-		if _, err = os.Lstat(dest); errors.Is(err, os.ErrNotExist) {
-			err = os.Rename(path, dest)
-			fresh = err == nil
-		}
-		if err != nil {
+	dest := s.BlobPath(ref.SHA256)
+	if _, err = os.Lstat(dest); errors.Is(err, os.ErrNotExist) {
+		if err = os.Rename(s.uploadPath(ref.SHA256), dest); err != nil {
 			return false, err
 		}
-	default:
+		fresh = true
+	} else if err != nil {
 		return false, err
 	}
 	if err := errors.Join(s.Touch(ref.SHA256), s.syncDir("blobs")); err != nil {

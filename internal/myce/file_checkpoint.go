@@ -82,8 +82,6 @@ func (q *Queue) publishCheckpoint(ctx context.Context, p checkpointPublication) 
 	if p.Migration || localFiles {
 		return q.publishJobFileGeneration(ctx, store, p)
 	}
-	q.fileLifecycle.RLock()
-	defer q.fileLifecycle.RUnlock()
 	return q.publishLegacyCheckpoint(ctx, p, localFirst)
 }
 

@@ -525,8 +525,6 @@ func (m *sharedQueueMember) prepareStorageOnce(ctx context.Context, q *Queue) *F
 	if err != nil || m.cfg.verifyBundles(ctx, store, refs) != nil {
 		return nil
 	}
-	q.fileLifecycle.Lock()
-	defer q.fileLifecycle.Unlock()
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if ctx.Err() != nil || q.stopping.Load() {

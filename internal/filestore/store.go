@@ -259,3 +259,9 @@ func (s *Store) Sweep(ctx context.Context, keep time.Duration, live func(hash st
 	}
 	return freed, stored, errors.Join(err, s.syncDir("blobs"), s.syncDir("trash"), s.syncDir("uploads"))
 }
+
+// Stored is the bytes of the blobs in the store, from one walk.
+func (s *Store) Stored() (stored uint64, err error) {
+	err = s.walk("blobs", func(b Blob) { stored += uint64(b.Size) })
+	return stored, err
+}

@@ -153,8 +153,11 @@ save only after the queue verifies its durable copy. A later attempt can
 restore from the verified NAS copy, including when the generation bypassed
 the queue store. `due()` uses the measured save time and the host's
 measured interruption rate (`MYCE_CHECKPOINT_INTERRUPTION_SECONDS`) to pick
-the interval. A planned stop uploads the final save after the command exits;
-a sudden loss resumes from the newest accepted save. `save(value)` and
+the interval. A save never waits for the previous one's upload. The worker
+publishes the newest save, and the folder keeps only the newest save, the
+newest accepted one and the one being uploaded, so a slow or unreachable
+queue doesn't fill the disk. A planned stop uploads the final save after the
+command exits; a sudden loss resumes from the newest accepted save. `save(value)` and
 `load()` handle JSON; `format="torch"` handles PyTorch state that resumes on
 another platform.
 

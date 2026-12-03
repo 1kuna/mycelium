@@ -117,7 +117,7 @@ func (w Worker) migrateLegacyCheckpoint(ctx context.Context, old Job, stateDir s
 	} else if !info.IsDir() {
 		return "", errors.New("invalid migrated checkpoint directory")
 	}
-	save, err := readFileGeneration(dest)
+	save, err := sendingFileGeneration(dest)
 	if err != nil {
 		return "", err
 	}
@@ -212,7 +212,7 @@ func (w Worker) publishCompatibleCheckpoint(ctx context.Context, j Job) (int64, 
 	} else if err != nil {
 		return 0, err
 	}
-	marker, err := readTimedFileGeneration(root)
+	marker, err := sendingTimedFileGeneration(root)
 	if err != nil {
 		return 0, err
 	}

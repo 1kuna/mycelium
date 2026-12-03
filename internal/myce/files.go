@@ -7,11 +7,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -55,8 +57,12 @@ type FileStore struct {
 	productionReserve uint64
 	locks             tus.Locker
 	diskProbe         func(string) (DiskReading, error)
-	// Stored bytes as of the last sweep walk, plus what was placed since.
-	stored atomic.Uint64
+	// The bytes in blobs/. A walk counts them when the store opens and each
+	// sweep's walk corrects the count; placements add to it in between.
+	// counted closes after the first walk that succeeds.
+	stored      atomic.Uint64
+	counted     chan struct{}
+	countedOnce sync.Once
 	// When the next sweep may walk the store; sweepFileStore owns both.
 	sweepAt   time.Time
 	sweepCost time.Duration
@@ -116,11 +122,33 @@ func (q *Queue) prepareFileStore(root string, limit int64, reserve uint64) (*Fil
 	if err != nil {
 		return nil, err
 	}
-	s := &FileStore{Store: store, root: root, limit: limit, productionReserve: reserve, locks: q.uploadLocks, diskProbe: workerDiskProbe}
+	s := &FileStore{Store: store, root: root, limit: limit, productionReserve: reserve, locks: q.uploadLocks, diskProbe: workerDiskProbe, counted: make(chan struct{})}
 	if s.locks == nil {
 		s.locks = filelocker.New(filepath.Join(root, "uploads"))
 	}
+	// The walk can take a minute on a network share (#2144), so it runs
+	// beside startup; admission waits for it, and a failed walk leaves the
+	// count to the first sweep.
+	go func() {
+		if err := s.recount(s.Stored); err != nil {
+			log.Printf("file store count deferred to the sweep error=%q", err)
+		}
+	}()
 	return s, nil
+}
+
+// recount replaces the stored count with walk's total plus what was placed
+// while it walked. A placement the walk also saw stays counted twice until
+// the next walk, which errs toward refusing.
+func (s *FileStore) recount(walk func() (uint64, error)) error {
+	before := s.stored.Load()
+	walked, err := walk()
+	if err != nil {
+		return err
+	}
+	s.stored.Add(walked - before) // Wraps for a shrinking count; the sum is still right.
+	s.countedOnce.Do(func() { close(s.counted) })
+	return nil
 }
 
 // withUploadLocks gives a shared member's turn the member's upload locks.
@@ -182,9 +210,15 @@ type FileStoreStatus struct {
 	volumeFree             uint64 // What the disk floor alone leaves.
 }
 
-// capacity reads the volume now; stored bytes come from the last sweep's walk.
+// capacity reads the volume now; stored bytes come from the running count.
 func (s *FileStore) capacity() FileStoreStatus {
 	status := FileStoreStatus{Store: "queue-file-store", LimitBytes: uint64(s.limit), ProductionReserveBytes: s.productionReserve, UsedBytes: s.stored.Load()}
+	select {
+	case <-s.counted:
+	default:
+		status.Error = "file store capacity unavailable: stored bytes not yet counted"
+		return status
+	}
 	pending, err := s.Pending()
 	disk, diskErr := s.diskProbe(s.root)
 	if err = errors.Join(err, diskErr); err != nil || disk.TotalBytes == 0 {
@@ -212,9 +246,7 @@ func (v fileStoreObservation) status(context.Context) *FileStoreStatus {
 	return &status
 }
 
-// admitFileWrite refuses need new bytes the store can't hold: past its limit,
-// or below the disk floor (MY-58). Production writes may use the production
-// share; writes that name a non-production job or submission may not.
+// admitFileWrite refuses need new bytes the store can't hold for this request.
 func (q *Queue) admitFileWrite(r *http.Request, need uint64) error {
 	if need == 0 {
 		return nil
@@ -226,7 +258,22 @@ func (q *Queue) admitFileWrite(r *http.Request, need uint64) error {
 	if store == nil {
 		return sharedFileStoreUnready()
 	}
-	status := store.capacity()
+	return store.admit(r.Context(), need, production)
+}
+
+// admit refuses need new bytes past the store's limit or below the disk floor
+// (MY-58). Production writes may use the production share; others may not.
+// It first waits for the count of stored bytes, one walk after startup.
+func (s *FileStore) admit(ctx context.Context, need uint64, production bool) error {
+	if need == 0 {
+		return nil
+	}
+	select {
+	case <-s.counted:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	status := s.capacity()
 	if status.Error != "" {
 		return &HTTPError{Status: http.StatusServiceUnavailable, Code: "file_store_unavailable", Message: "queue-file-store capacity unavailable; retry when storage is healthy"}
 	}
@@ -236,7 +283,7 @@ func (q *Queue) admitFileWrite(r *http.Request, need uint64) error {
 	}
 	if need > free {
 		if need > status.volumeFree {
-			store.blocked.Store(&blockedFileStoreWrite{q.clock.Now(), need})
+			s.blocked.Store(&blockedFileStoreWrite{s.Now(), need})
 		}
 		return &HTTPError{Status: http.StatusInsufficientStorage, Code: "file_store_capacity", Message: fmt.Sprintf(
 			"queue-file-store: need=%d bytes free=%d bytes used=%d bytes disk_free=%d bytes floor=%d bytes production_reserve=%d bytes; files nothing references go when retention ends, or raise --file-store-bytes or free space on the queue volume",
@@ -355,15 +402,15 @@ func (a API) serveUploads(w http.ResponseWriter, r *http.Request) {
 		Store: store.Store, Locks: store.locks,
 		Authorize: func(r *http.Request, _ filestore.Ref) error { return q.checkFileStoreAttempt(r.Context()) },
 		Admit:     func(r *http.Request, ref filestore.Ref) error { return q.admitFileWrite(r, uint64(ref.SizeBytes)) },
-		Placed: func(r *http.Request, ref filestore.Ref, fresh bool, header http.Header) error {
+		Placed: func(r *http.Request, ref filestore.Ref, fresh bool) (http.Header, error) {
 			if fresh {
 				store.stored.Add(uint64(ref.SizeBytes))
 			}
 			// A fresh input placed for a submission is verified for its client.
 			if declaredUploadPurpose(r) == jobInputUploadPurpose && r.Context().Value(fileStoreAttemptKey{}) == nil {
-				header.Set(filestore.VerifiedUploadHeader, ref.SHA256)
+				return http.Header{filestore.VerifiedUploadHeader: {ref.SHA256}}, nil
 			}
-			return nil
+			return nil, nil
 		},
 		Error: respondError,
 	}.ServeHTTP(w, r)

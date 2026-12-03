@@ -7,6 +7,7 @@ import json
 import math
 import os
 from pathlib import Path
+import shutil
 import signal
 import stat
 import sys
@@ -242,6 +243,30 @@ class Checkpoint:
             raise CheckpointError("checkpoint_generation_invalid", "invalid file checkpoint generation")
         return generation, marker
 
+    def _retire_superseded(self, newest: int) -> None:
+        # The worker records the marker it is sending; without that record
+        # (it is picking one, or predates the record) every save stays.
+        try:
+            sending = json.loads((self.directory / ".myce-sending.json").read_bytes())["myce_checkpoint"]["generation"]
+        except FileNotFoundError:
+            return
+        keep = {newest, sending}
+        try:
+            ack = json.loads((self.directory / ".myce-accepted.json").read_bytes())
+            if ack.get("protocol") == self.protocol:
+                keep.add(ack.get("generation"))
+        except FileNotFoundError:
+            pass
+        for entry in self.directory.iterdir():
+            number = entry.name.removeprefix("generation-")
+            if number == entry.name or not (number.isascii() and number.isdigit()) or entry.name != f"generation-{int(number)}":
+                continue
+            if int(number) < newest and int(number) not in keep and entry.is_dir() and not entry.is_symlink():
+                try:
+                    shutil.rmtree(entry)
+                except FileNotFoundError:
+                    pass  # The worker retired it after an acceptance.
+
     def _file_capacity(self, needed: int) -> None:
         fs = os.statvfs(self.directory)
         total = fs.f_blocks * fs.f_frsize
@@ -264,9 +289,11 @@ class Checkpoint:
         """Write files in the yielded directory, then publish a local completion marker.
 
         A save never waits for the queue to accept the one before it: each
-        generation has its own folder, the worker publishes the newest and
-        retires only older ones, so a final save after a stop is published
-        once the process has exited, whoever publishes it.
+        generation has its own folder and the worker publishes the newest, so
+        a final save after a stop is published once the process has exited,
+        whoever publishes it. Before each save, saves nothing needs go: only
+        the newest, the newest the queue accepted and the one the worker is
+        sending stay.
         """
         if self.protocol != _FILES_PROTOCOL:
             raise CheckpointError("checkpoint_protocol_unsupported", "save_files requires the local_files policy")
@@ -274,6 +301,8 @@ class Checkpoint:
             raise ValueError("expected_bytes must be a nonnegative integer")
         with self._writer():
             prior = self._file_generation()
+            if prior:
+                self._retire_superseded(prior[0])
             started = time.monotonic()
             generation = (prior[0] if prior else 0) + 1
             if generation >= 2**63:
