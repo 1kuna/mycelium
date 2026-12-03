@@ -145,7 +145,12 @@ func (q *Queue) maintainDeviceMaintenance() {
 				c.StopCause = deviceMaintenanceStopCause
 			}
 		}
-		q.stop(j, deviceMaintenanceStopCause)
+		q.applyMove(j, moveRequest{
+			reason: moveMaintenance,
+			detail: deviceMaintenanceStopCause,
+			grace:  StopGrace,
+			forced: true,
+		})
 		q.retainRelease(j)
 	}
 }

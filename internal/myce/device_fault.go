@@ -626,6 +626,7 @@ func (q *Queue) quarantineDeviceAttempts(m *Machine) {
 		}
 		j.Losses++
 		q.chargeLoss(j)
+		q.noteMove(j, moveDeviceFault)
 		for i := range j.Copies {
 			j.Copies[i].Recoverable = false
 		}

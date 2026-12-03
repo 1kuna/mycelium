@@ -318,6 +318,7 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 						j.Losses++
 						q.chargeLoss(j)
 					}
+					q.noteMove(j, moveWorkerLoss)
 					q.retry(j, "worker restarted after cleaning old processes")
 				}
 			}

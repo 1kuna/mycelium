@@ -1357,10 +1357,6 @@ func (q *Queue) requeue(j *Job, why string, chargeInfrastructure bool) {
 	}
 	j.CheckpointInputExpiries = q.checkpointInputExpiries(j.Spec)
 }
-func (q *Queue) stop(j *Job, why string) {
-	q.beginStop(j, why, StopGrace)
-}
-
 func (q *Queue) beginStop(j *Job, why string, grace time.Duration) {
 	q.touchJob(j.ID)
 	if j.State != "running" {
@@ -1534,6 +1530,7 @@ func (q *Queue) maintainPass(plan bool) {
 							j.Losses++
 							q.chargeLoss(j)
 						}
+						q.noteMove(j, moveWorkerLoss)
 						reason := queueRestartLossReason
 						if !restartExpired {
 							quiet := q.machineLossTimeout(m.ID)
@@ -2118,6 +2115,7 @@ func (q *Queue) complete(r Result, filesVerified bool, checkFailure NativeCheckF
 	} else if !r.Success && !oomFailure && q.restartControlBeforeExecution(r) {
 		q.requeue(j, "requeued: queue restart interrupted authorization before execution: "+j.ExecutionCause.String(), false)
 	} else if !r.Success && r.Interrupted && !oomFailure && startupDeviceOOMDriver(j.ExecutionCause) != "" {
+		q.noteMove(j, moveStartupOOM)
 		q.requeue(j, startupDeviceOOM, false)
 	} else if !r.Success && automaticExtensionCheck(j) != nil {
 		j.State, j.Reason = "failed", "native check failed: "+r.Error
