@@ -20,24 +20,35 @@ attempt folders; no shared mount is required. The store is **not a backup**.
   `myce file put FILE` prints that identity; `myce file get --size-bytes N
   SHA256 DEST` downloads one. `myce submit --files-from DIR job.yaml` uploads
   a spec's mapped inputs for you.
-- **Shared inputs:** for large reusable data, keep an immutable copy on the
-  NAS and declare it, so it isn't uploaded:
+- **Data read in place:** an `inputs` value that is an object is staged once
+  per worker, verified, and read in place through `$MYCE_INPUT_NAME`. Its name
+  uses letters, digits and underscores, and it names one source:
 
   ```yaml
-  shared_inputs:
+  inputs:
     corpus: {nas: datasets/corpus-v3.tar.gz, sha256: SHA256, size_bytes: 123456789,
              archive: tar.gz, unpacked_bytes: 456789012}
+    table: {local: data/table.parquet}
+    stored: {sha256: SHA256, size_bytes: 1234}
+    llm: {hub: OWNER/NAME, revision: FULL_40_CHARACTER_COMMIT}
   ```
 
-  The path is relative to the worker's checkpoint root. Each worker verifies
-  the bytes, stages them on local disk and gives the command
-  `$MYCE_INPUT_CORPUS`. A large tree can use `manifest_file`. A missing source
-  fails before launch with `input_staging: not_found`.
-- **Model snapshots:** `model_snapshots` names a hub `repo` and full
-  40-character `revision`. The assigned worker downloads, verifies and caches
-  it, shared between jobs on that host; hosts that hold it are preferred.
-  Gated repositories need the worker-local secret `hf_token`. Errors:
-  `model_snapshot_revision`, `model_snapshot_access`, `model_snapshot_mismatch`.
+  - `nas`: an immutable copy relative to the worker's checkpoint root, so it
+    isn't uploaded. A large tree can use `manifest_file`. A missing source
+    fails before launch with `input_staging: not_found`.
+  - `local`: a project file uploaded with the job (adapter entries).
+  - neither: bytes already in the file store (`myce file put`).
+  - `hub`: a model snapshot at a full commit, optionally narrowed with
+    `files`, read through `$MYCE_MODEL_NAME`. The assigned worker downloads,
+    verifies and caches it for every job on that host; hosts that hold it are
+    preferred. Gated repositories need the worker-local secret `hf_token`.
+    Errors: `model_snapshot_revision`, `model_snapshot_access`,
+    `model_snapshot_mismatch`.
+
+  `shared_inputs` and `model_snapshots` are the old spellings of these
+  entries and work for one release. `myce adapter convert --inputs FILE
+  --apply` rewrites the job spec or adapter in place, so its variables,
+  default key and job id stay the same.
 
 Uploads resume after an interruption and finish only when the queue has
 verified size and SHA-256. If a submission's upload stops, the receipt records

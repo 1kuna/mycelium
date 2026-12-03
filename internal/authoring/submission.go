@@ -180,7 +180,7 @@ func (plan *SubmissionPlan) Identify(ctx context.Context, key string) (string, e
 	for name, input := range p.SharedInputs {
 		if input.Local != "" {
 			if input.NAS != "" || len(input.Manifest) > 0 {
-				return "", submissionError(64, "entry_input_invalid: local shared input cannot also use NAS")
+				return "", submissionError(64, "entry_input_invalid: input "+name+": choose local or nas, not both")
 			}
 			local := input.Local
 			if !filepath.IsAbs(local) {
@@ -188,13 +188,13 @@ func (plan *SubmissionPlan) Identify(ctx context.Context, key string) (string, e
 			}
 			ref, e := identifySubmissionFile(ctx, local)
 			if e != nil {
-				return "", submissionError(64, "entry_input_invalid: cannot identify shared input")
+				return "", submissionError(64, "entry_input_invalid: cannot identify input "+name)
 			}
 			if input.SHA256 != "" && input.SHA256 != ref.SHA256 {
-				return "", submissionError(64, "entry_input_invalid: shared input "+name+": sha256 differs")
+				return "", submissionError(64, "entry_input_invalid: input "+name+": sha256 differs")
 			}
 			if input.SizeBytes != 0 && input.SizeBytes != ref.SizeBytes {
-				return "", submissionError(64, "entry_input_invalid: shared input "+name+": size differs")
+				return "", submissionError(64, "entry_input_invalid: input "+name+": size differs")
 			}
 			input.SHA256, input.SizeBytes = ref.SHA256, ref.SizeBytes
 			p.SharedInputs[name] = input
@@ -269,7 +269,7 @@ func (plan SubmissionPlan) Freeze(ctx context.Context, stage, key string) (Froze
 			local = filepath.Join(root, local)
 		}
 		frozen := filepath.Join(stage, "shared-"+Digest(name))
-		if err = freezeSubmissionFile(ctx, local, frozen, plan.sharedRefs[name], "shared input"); err != nil {
+		if err = freezeSubmissionFile(ctx, local, frozen, plan.sharedRefs[name], "input "+name); err != nil {
 			return FrozenSubmission{}, err
 		}
 		input.Local = ""

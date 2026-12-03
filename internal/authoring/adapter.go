@@ -2,7 +2,6 @@ package authoring
 
 import (
 	"archive/tar"
-	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -72,14 +71,12 @@ func DecodeAdapter(data []byte) (Adapter, error) {
 	if len(data) > 1<<20 {
 		return a, errors.New("adapter exceeds 1 MiB")
 	}
-	d := yaml.NewDecoder(bytes.NewReader(data))
-	d.KnownFields(true)
-	if err := d.Decode(&a); err != nil {
+	retired := map[string][]string{}
+	err := decodeAuthored(data, &a, "expected one YAML adapter", func(n *yaml.Node) error {
+		return lowerEntryInputs(n, retired)
+	})
+	if err != nil {
 		return a, err
-	}
-	var extra any
-	if d.Decode(&extra) != io.EOF {
-		return a, errors.New("expected one YAML adapter")
 	}
 	if a.Schema == 0 {
 		a.Schema = 1 // schema defaults to the only version.
@@ -95,6 +92,7 @@ func DecodeAdapter(data []byte) (Adapter, error) {
 	if _, ok := a.Entries[a.Default]; a.Default != "" && !ok {
 		return a, errors.New("default must name an entry")
 	}
+	// Field-presence checks read the author's own keys, not merged ones.
 	var document yaml.Node
 	if err := yaml.Unmarshal(data, &document); err != nil {
 		return a, err
@@ -131,6 +129,7 @@ func DecodeAdapter(data []byte) (Adapter, error) {
 		if !adapterName.MatchString(name) {
 			return a, fmt.Errorf("invalid entry name %q", name)
 		}
+		noteRetiredInputs("adapter entry "+name, "ADAPTER_PATH", retired[name])
 		if err := FoldAdvanced("adapter entry "+name, &e.Spec); err != nil {
 			return a, fmt.Errorf("entry %s: %w", name, err)
 		}
@@ -144,6 +143,30 @@ func DecodeAdapter(data []byte) (Adapter, error) {
 	}
 	return a, nil
 }
+
+// lowerEntryInputs lowers each entry of an expanded adapter document.
+func lowerEntryInputs(document *yaml.Node, retired map[string][]string) error {
+	root := documentRoot(document)
+	at := -1
+	for i := 0; root.Kind == yaml.MappingNode && i+1 < len(root.Content); i += 2 {
+		if root.Content[i].Value == "entries" {
+			at = i
+		}
+	}
+	if at < 0 || root.Content[at+1].Kind != yaml.MappingNode {
+		return nil
+	}
+	entries := root.Content[at+1]
+	for i := 0; i+1 < len(entries.Content); i += 2 {
+		spellings, err := myce.LowerAuthoredInputs(entries.Content[i+1])
+		if err != nil {
+			return fmt.Errorf("entry %s: %w", entries.Content[i].Value, err)
+		}
+		retired[entries.Content[i].Value] = spellings
+	}
+	return nil
+}
+
 func ValidateEntry(e Entry) error {
 	s := e.Spec
 	if err := myce.ValidateNativeIsolation(s.Isolation, s.Reason); err != nil {

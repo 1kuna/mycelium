@@ -32,6 +32,7 @@ type Conversion struct {
 	YAML             []byte
 	Notes            []string
 	Project, Default string
+	original         []byte // ConvertInputs: the bytes the rewrite was planned from.
 }
 
 type ConversionRefused struct{ Problems []error }
@@ -278,6 +279,9 @@ func convertAdapterProfile(root, path string) (string, string, map[string]any, [
 			}
 		}
 	}
+	if err := raiseRetiredInputMap(entry); err != nil {
+		problems = append(problems, err)
+	}
 	delete(entry, "project")
 	delete(entry, "check")
 	if key == p.Name {
@@ -425,9 +429,11 @@ func validateConvertedEntry(entry map[string]any) error {
 		return err
 	}
 	var converted Entry
-	d := yaml.NewDecoder(bytes.NewReader(data))
-	d.KnownFields(true)
-	if err := d.Decode(&converted); err != nil {
+	err = decodeAuthored(data, &converted, "expected one entry", func(n *yaml.Node) error {
+		_, err := myce.LowerAuthoredInputs(documentRoot(n))
+		return err
+	})
+	if err != nil {
 		return err
 	}
 	if _, err := converted.FoldAdvanced(); err != nil {
@@ -507,4 +513,34 @@ func missingConversionBytes(folder string, e myce.Extension) []error {
 		}
 	}
 	return problems
+}
+
+// raiseRetiredInputMap writes a converted entry's data inputs in the one
+// inputs map (single-path item 6), as `myce adapter convert --inputs` does.
+func raiseRetiredInputMap(entry map[string]any) error {
+	for _, field := range myce.RetiredInputSpellings {
+		old, ok := entry[field].(map[string]any)
+		if !ok {
+			continue
+		}
+		inputs, _ := entry["inputs"].(map[string]any)
+		if inputs == nil {
+			inputs = map[string]any{}
+		}
+		for name, value := range old {
+			if _, exists := inputs[name]; exists {
+				return fmt.Errorf("%s.%s collides with inputs.%s; rename one before converting", field, name, name)
+			}
+			if spec, ok := value.(map[string]any); ok && field == "model_snapshots" {
+				if repo, ok := spec["repo"]; ok {
+					delete(spec, "repo")
+					spec["hub"] = repo
+				}
+			}
+			inputs[name] = value
+		}
+		entry["inputs"] = inputs
+		delete(entry, field)
+	}
+	return nil
 }

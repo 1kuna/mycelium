@@ -135,7 +135,7 @@ func DiagnoseProject(ctx context.Context, adapter, entry string, authority func(
 	for _, name := range slices.Sorted(maps.Keys(p.SharedInputs)) {
 		input := p.SharedInputs[name]
 		if input.Local != "" && !projectFileReadable(root, input.Local) {
-			add("dependencies: shared_inputs."+name, "blocked", "consumer", "make the declared local shared input readable before run")
+			add("dependencies: inputs."+name, "blocked", "consumer", "make the declared local input readable before run")
 		}
 	}
 	request, local, err := ResolveInput(adapter, "", entry, true)
@@ -166,7 +166,7 @@ func DiagnoseProject(ctx context.Context, adapter, entry string, authority func(
 		if errors.As(err, &h) {
 			switch {
 			case h.Code == "shared_input_cache_capacity":
-				add("dependencies: shared input cache", "blocked", "consumer", "reduce simultaneous shared-input bytes, or ask the queue owner for matching worker cache capacity; do not retry unchanged inputs")
+				add("dependencies: input cache", "blocked", "consumer", "reduce simultaneous input bytes, or ask the queue owner for matching worker cache capacity; do not retry unchanged inputs")
 				checks[len(checks)-1].Evidence = h.Message
 			case h.PathDiagnostic != nil:
 				owner := "consumer"
@@ -205,7 +205,7 @@ func DiagnoseProject(ctx context.Context, adapter, entry string, authority func(
 	for _, name := range slices.Sorted(maps.Keys(request.Spec.SharedInputs)) {
 		input := request.Spec.SharedInputs[name]
 		if input.NAS != "" {
-			add("dependencies: shared_inputs."+name+".nas", "blocked", "storage owner", "verify worker readability and immutable bytes at the declared NAS path, or stage through managed file transport; doctor does not inspect worker NAS")
+			add("dependencies: inputs."+name+".nas", "blocked", "storage owner", "verify worker readability and immutable bytes at the declared NAS path, or stage through managed file transport; doctor does not inspect worker NAS")
 		}
 	}
 	for _, input := range report.FileInputs {

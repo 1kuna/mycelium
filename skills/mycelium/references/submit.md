@@ -103,7 +103,7 @@ npm projects use `environment: {backend: npm, lock_file: package-lock.json}`.
 `myce status JOB --json` shows the frozen lock's digests as `environment_lock`.
 
 Mycelium doesn't run container images (`job_docker_retired`). Lock the image's
-Python stack instead, declare weights as `model_snapshots`, and run a server
+Python stack instead, declare weights as a `hub` input, and run a server
 as a native sidecar; see [a model server in a native job](https://github.com/1kuna/mycelium/blob/main/docs/services.md#a-model-server-in-a-native-job-instead-of-a-container-image).
 
 ## Isolation
@@ -118,9 +118,10 @@ enforced boundary. See [native isolation](https://github.com/1kuna/mycelium/blob
 
 ## Models
 
-Declare the snapshot (`repo` and a full 40-character `revision`) under
-`model_snapshots` and submit. Never pre-download it. The worker that gets the
-job fetches and verifies it, and hosts that already hold it are preferred.
+Declare the snapshot as an input, `NAME: {hub: OWNER/NAME, revision:
+FULL_COMMIT}` (optionally `files: [...]`), and read it through
+`$MYCE_MODEL_NAME`. Never pre-download it. The worker that gets the job
+fetches and verifies it, and hosts that already hold it are preferred.
 Gated or private repositories need the hub token as the worker's local secret
 `hf_token` (a mode-0600 file in the worker's `~/.config/myce/secrets` folder,
 found at install); never put a token in a job. Refusals: `model_snapshot_revision`, `model_snapshot_access`,
@@ -132,14 +133,49 @@ model server as a sidecar of your job (`needs.model` is refused with
 
 ## Inputs
 
-`inputs: {DEST: local/path}` and `--input DEST=PATH` upload files from the
-project root, frozen and verified with the job. For large reusable data, put
-an immutable copy on the NAS and declare `shared_inputs.NAME` with `nas`
-(relative to the checkpoint root), `sha256` and `size_bytes`; the worker
-verifies it, stages it locally and sets `$MYCE_INPUT_NAME`. Archives add
-`archive: tar.gz` and `unpacked_bytes`. The worker needs local disk headroom
-for the download and its expansion together. If staging reports insufficient
-space, reduce the input size or ask the host operator to free disk space.
+Everything a job reads goes in one `inputs` map:
+
+```yaml
+inputs:
+  config.json: config.json                     # a file, copied into the work folder
+  corpus: {nas: datasets/corpus.tar.gz, sha256: SHA256, size_bytes: 123,
+           archive: tar.gz, unpacked_bytes: 456}  # read in place: $MYCE_INPUT_CORPUS
+  table: {local: data/table.parquet}           # adapter entries only: uploaded, read in place
+  llm: {hub: OWNER/NAME, revision: FULL_COMMIT} # $MYCE_MODEL_LLM
+```
+
+A plain path (and `--input DEST=PATH`) uploads that file from the project
+root and copies it to `DEST` in the work folder. An object is data the job
+reads in place, so its name uses letters, digits and underscores. It names
+one source:
+
+- `local`: a project file uploaded with the job. Adapter entries only; in a
+  job spec, `myce file put` it and declare its `sha256` and `size_bytes`.
+- `nas`: an immutable copy relative to the checkpoint root, with `sha256` and
+  `size_bytes`.
+- only `sha256` and `size_bytes`: bytes already in the file store.
+- `hub`: a model snapshot, read through `$MYCE_MODEL_NAME`. Every other
+  source is read through `$MYCE_INPUT_NAME`.
+ The
+worker verifies every byte and stages it on local disk. It needs headroom for
+a download and its expansion together; if staging reports insufficient space,
+reduce the input or ask the host operator to free disk.
+
+`shared_inputs` and `model_snapshots` are the old spellings. They still work
+for one release with an `input_spelling_retired` note. Convert the file the
+job is submitted from, where it is:
+
+```sh
+myce adapter convert --inputs .mycelium/adapter.yaml          # review the rewrite
+myce adapter convert --inputs .mycelium/adapter.yaml --apply  # rewrite it in place
+```
+
+The rewrite keeps comments and anchors (it refuses, with the reason, what
+it can't keep), and saves the previous version in the system temporary
+folder. The job keeps the same variables, default key and job id. Don't
+write the converted copy to a new path beside the old one: inside the source
+directory the old file becomes payload, which changes the key and starts a
+second job.
 
 ## Pieces and stages
 

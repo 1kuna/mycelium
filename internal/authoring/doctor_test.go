@@ -46,7 +46,7 @@ func TestProjectDoctorHolds(t *testing.T) {
 			body, _ := os.ReadFile(".mycelium/adapter.yaml")
 			want := "queue owner"
 			if scenario == "NAS unverified" {
-				body = []byte(strings.Replace(string(body), "    run:", "    shared_inputs: {data: {nas: data.bin, sha256: '"+strings.Repeat("a", 64)+"', size_bytes: 3}}\n    run:", 1))
+				body = []byte(strings.Replace(string(body), "    run:", "    inputs: {data: {nas: data.bin, sha256: '"+strings.Repeat("a", 64)+"', size_bytes: 3}}\n    run:", 1))
 				want = "storage owner"
 			}
 			if scenario == "failed preparation" {

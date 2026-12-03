@@ -57,6 +57,20 @@ func FoldAdvanced(source string, s *myce.Spec) error {
 	return nil
 }
 
+var retiredInputsNoted sync.Map
+
+// noteRetiredInputs reports the old input spellings once per source. They
+// are accepted for one release (single-path item 6).
+func noteRetiredInputs(source, file string, retired []string) {
+	// file is shell-ready: a quoted path or a placeholder the author fills in.
+	if len(retired) == 0 {
+		return
+	}
+	if _, seen := retiredInputsNoted.LoadOrStore(source, true); !seen {
+		fmt.Fprintf(os.Stderr, "myce: %s: input_spelling_retired: %s entries now go in inputs (accepted for one release); review, then rewrite in place with: myce adapter convert --inputs %s --apply\n", source, strings.Join(retired, " and "), file)
+	}
+}
+
 func Digest(value any) string {
 	b, _ := json.Marshal(value)
 	h := sha256.Sum256(b)

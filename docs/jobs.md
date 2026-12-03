@@ -58,7 +58,7 @@ myce spec check --resolve --entry NAME .mycelium/adapter.yaml
 | `needs.network` | `false` | Allow outbound network ([isolation](native-isolation.md)) |
 | `environment` | None | Catalog name or `{backend, lock_file, python}` ([environments](environments.md)) |
 | `targets` | Any | Exact `{os, arch, platform}` alternatives |
-| `inputs`, `shared_inputs`, `model_snapshots` | None | Files the job reads ([files](files.md)) |
+| `inputs` | None | Files and data the job reads: local, NAS, stored or hub ([files](files.md#inputs)) |
 | `outputs` | None | Files, folders or globs to return |
 | `pieces`, `after` | None | [Pieces](#plain-command-pieces) and [stages](#start-a-consumer-when-one-piece-is-accepted) |
 
