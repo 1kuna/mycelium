@@ -205,6 +205,13 @@ func (w Worker) prepareMigratedCheckpoint(ctx context.Context, old, local Job, s
 
 func (w Worker) publishCompatibleCheckpoint(ctx context.Context, j Job) (int64, error) {
 	root, view := attemptCheckpoint(j), checkpointAppDirectory(j)
+	// Preparation creates the writer's view before launch. Without it the
+	// command never ran and wrote nothing to convert (#2685).
+	if _, err := os.Lstat(view); errors.Is(err, os.ErrNotExist) {
+		return w.publishFileGeneration(ctx, j)
+	} else if err != nil {
+		return 0, err
+	}
 	marker, err := readTimedFileGeneration(root)
 	if err != nil {
 		return 0, err
