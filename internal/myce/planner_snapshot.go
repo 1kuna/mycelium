@@ -508,7 +508,7 @@ func (q *Queue) plannerCandidate(j *Job, m *Machine, scan *placementScan, releas
 	if !q.preemptionPlacementAllows(j, m) {
 		return nil, planner.Reason{}
 	}
-	if fence := scan.groupFences[m]; fence != nil && fence.ID != j.ID && q.comparePriority(j.Spec, fence.Spec) >= 0 {
+	if fence := scan.groupFences[m]; fence != nil && fence.ID != j.ID && !q.outranks(j.Spec, fence.Spec) {
 		return nil, planner.Reason{}
 	}
 	if afterRelease {
