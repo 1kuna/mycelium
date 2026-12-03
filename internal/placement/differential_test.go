@@ -1,77 +1,54 @@
 package placement_test
 
 import (
+	"bytes"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
 	"log"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"mycelium/internal/myce"
+	"mycelium/internal/placement"
 	"mycelium/internal/scenario"
 )
 
-// The differential test runs one seeded script against the current queue
-// (internal/myce, the reference) and the planner harness, and compares their
-// decisions step by step: offers with host, card and size, stops with their
-// victim, cause and session, job states and, with -differential.holds, who
-// acts next on each waiting job. Every divergence is a planner bug or a
-// census entry (testdata/census.tsv) that explains it.
+// The differential test judges the planner by the rulings (MY-71), not by
+// matching the old scheduler. Each seeded script runs on the planner harness,
+// where every plan must pass placement.CheckPlan, and, in a sweep, on the
+// current queue (internal/myce) as well, where the same rank property judges
+// its offers through a mirror of its state. Both runs measure fill
+// (scenario.Fill) from the simulated machines' ground truth.
 //
-// The quick gate runs the fixed fast seeds. A sweep:
+// The quick gate runs the property checks on the fixed fast seeds. A sweep
+// adds the old scheduler and compares fill:
 //
 //	go test ./internal/placement -run TestDifferential -differential.seeds=2000
 //
 // A failing seed prints its script; replay it with -differential.replay=FILE.
 var (
-	diffSeeds  = flag.Int("differential.seeds", 0, "seeds to sweep (0 runs the fixed fast seeds)")
+	diffSeeds  = flag.Int("differential.seeds", 0, "seeds to sweep against the old scheduler (0 runs the fast property seeds)")
 	diffFrom   = flag.Int64("differential.from", 1, "first seed of a sweep")
 	diffSteps  = flag.Int("differential.steps", 60, "generated steps per seed")
 	diffReplay = flag.String("differential.replay", "", "replay a script file a failing seed printed")
-	diffHolds  = flag.Bool("differential.holds", false, "also compare who acts next on waiting jobs")
-	diffQuiet  = flag.Bool("differential.summary", false, "report divergence classes without failing")
-	diffTrace  = flag.Bool("differential.trace", false, "log both traces up to a divergence")
+	diffTrace  = flag.Bool("differential.trace", false, "log both runs' decisions when replaying")
+	diffReport = flag.String("differential.report", "", "write per-seed sweep results to this TSV file")
+	diffOld    = flag.Bool("differential.old", true, "compare a sweep with the old scheduler")
 )
 
-// fastSeeds is the quick gate's fixed sample.
-var fastSeeds = []int64{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}
-
-type known struct {
-	step  int
-	class string
-}
-
-// readBaseline reads the fast seeds' recorded first divergences.
-func readBaseline(t *testing.T) map[int64]known {
-	data, err := os.ReadFile(filepath.Join("testdata", "differential_baseline.tsv"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	out := map[int64]known{}
-	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n")[1:] {
-		var seed int64
-		var k known
-		f := strings.Split(line, "\t")
-		if len(f) != 3 {
-			t.Fatalf("baseline row %q", line)
-		}
-		if _, err := fmt.Sscan(f[0], &seed); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := fmt.Sscan(f[1], &k.step); err != nil {
-			t.Fatal(err)
-		}
-		k.class = f[2]
-		out[seed] = k
-	}
-	return out
-}
+// fastSeeds is the quick gate's fixed property sample.
+var fastSeeds = []int64{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24}
 
 // openReference opens the current queue the way its own scenario test does,
 // and reads its worker freshness classification for the harness.
@@ -98,238 +75,434 @@ func openReference(root string, clock *scenario.Clock, hosts []string) (scenario
 	return scenario.Backend{Handler: myce.API{Queue: queue, Token: scenario.Token}.Handler(), Tick: queue.Tick, Close: queue.Close}, suspect, nil
 }
 
-// divergence is the first step where the planner decided differently.
-type divergence struct {
-	seed      int64
-	step      int
-	op        string
-	reference []string
-	candidate []string
-	class     string
-	explained string // The census row that explains it, if any.
+// outcome is one seed on both backends.
+type outcome struct {
+	seed       int64
+	plans      int
+	violations []placement.Violation // The planner's.
+	oldRank    []placement.Violation // The old scheduler's offers.
+	oldOffers  int
+	planner    scenario.Fill
+	old        scenario.Fill
+	idle       map[string]int // The planner's idle units by the waiting reason of the work that fit them.
 }
 
-func (d divergence) String() string {
-	return fmt.Sprintf("seed %d step %d (%s), class %s\n  main:    %q\n  planner: %q", d.seed, d.step, d.op, d.class, d.reference, d.candidate)
-}
-
-// differ replays the script against both and returns the first divergence.
-func differ(t *testing.T, s scenario.Script, holds bool) (*divergence, error) {
-	hosts := make([]string, len(s.Machines))
-	for i, m := range s.Machines {
-		hosts[i] = m.ID
-	}
-	var suspect func() map[string]bool
-	ref, err := scenario.Replay(t.Context(), t.TempDir(), func(root string, clock *scenario.Clock) (scenario.Backend, error) {
-		b, read, err := openReference(root, clock, hosts)
-		suspect = read
-		return b, err
-	}, s, scenario.ReplayOptions{ReadSuspect: func() map[string]bool { return suspect() }, Holds: holds})
-	if err != nil {
-		return nil, fmt.Errorf("main: %w", err)
-	}
+// runSeed replays one script on the planner harness, and with compare on
+// the old scheduler first.
+func runSeed(t *testing.T, s scenario.Script, compare bool) (outcome, scenario.Trace, scenario.Trace, error) {
+	out := outcome{seed: s.Seed, idle: map[string]int{}}
+	var ref scenario.Trace
+	var opts scenario.ReplayOptions
 	var mu sync.Mutex
 	current := map[string]bool{}
-	cand, err := scenario.Replay(t.Context(), t.TempDir(), func(root string, clock *scenario.Clock) (scenario.Backend, error) {
-		return openHarnessWith(root, clock, func() map[string]bool {
+	if compare {
+		hosts := make([]string, len(s.Machines))
+		for i, m := range s.Machines {
+			hosts[i] = m.ID
+		}
+		var suspect func() map[string]bool
+		mir := &mirror{}
+		var err error
+		ref, err = scenario.Replay(t.Context(), t.TempDir(), func(root string, clock *scenario.Clock) (scenario.Backend, error) {
+			b, read, err := openReference(root, clock, hosts)
+			suspect = read
+			mir.h, _ = newHarness("", clock)
+			mir.h.suspect = func() map[string]bool { return mir.suspect }
+			return b, err
+		}, s, scenario.ReplayOptions{ReadSuspect: func() map[string]bool {
+			mir.suspect = suspect()
+			return mir.suspect
+		}, Observe: mir.observe})
+		if err != nil {
+			return out, ref, scenario.Trace{}, fmt.Errorf("old scheduler: %w", err)
+		}
+		out.oldRank, out.oldOffers, out.old = mir.violations, mir.offers, ref.Fill
+		opts = scenario.ReplayOptions{Reference: &ref, UseSuspect: func(m map[string]bool) {
 			mu.Lock()
 			defer mu.Unlock()
-			return current
-		})
-	}, s, scenario.ReplayOptions{Reference: &ref, Holds: holds, UseSuspect: func(m map[string]bool) {
-		mu.Lock()
-		defer mu.Unlock()
-		current = m
-	}})
-	if err != nil {
-		return nil, fmt.Errorf("planner: %w", err)
+			current = m
+		}}
 	}
-	if *diffTrace {
-		for i, st := range ref.Steps {
-			var got []string
-			if i < len(cand.Steps) {
-				got = cand.Steps[i].Events
-			}
-			step := s.Steps[i]
-			desc := step.Op + " " + step.Label + " " + step.Machine
-			if step.Job != nil {
-				desc += fmt.Sprintf(" %+v", *step.Job)
-			}
-			t.Logf("%3d %s\n      main:    %q\n      planner: %q", i, desc, st.Events, got)
-			if !slices.Equal(st.Events, got) {
-				break
+	var h *harness
+	opts.Idle = func(machine, unit string, jobs []string) {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		code := placement.Place(h.snapshot(), h.clock).Waiting[jobs[0]].Code
+		if code == "" {
+			code = "startable"
+		}
+		out.idle[code]++
+	}
+	cand, err := scenario.Replay(t.Context(), "", func(_ string, clock *scenario.Clock) (scenario.Backend, error) {
+		h, _ = newHarness("", clock)
+		if compare {
+			h.suspect = func() map[string]bool {
+				mu.Lock()
+				defer mu.Unlock()
+				return current
 			}
 		}
-		for _, m := range s.Machines {
-			t.Logf("machine %+v", m)
-		}
-	}
-	for i := range ref.Steps {
-		var got []string
-		if i < len(cand.Steps) {
-			got = cand.Steps[i].Events
-		}
-		if !slices.Equal(ref.Steps[i].Events, got) {
-			d := &divergence{seed: s.Seed, step: i, op: s.Steps[i].Op, reference: ref.Steps[i].Events, candidate: got}
-			d.class = classify(d.reference, d.candidate)
-			d.explained = explain(s, d)
-			return d, nil
-		}
-	}
-	return nil, nil
-}
-
-// classify names a divergence by the first event the two sides disagree on,
-// and for an offer to the same job, by the field that differs.
-func classify(ref, cand []string) string {
-	only := func(a, b []string) []string {
-		var out []string
-		for _, e := range a {
-			if !slices.Contains(b, e) {
-				out = append(out, e)
-			}
-		}
-		return out
-	}
-	kind := func(e string) string { return strings.Fields(e)[0] }
-	r, c := only(ref, cand), only(cand, ref)
-	switch {
-	case len(r) > 0 && len(c) > 0 && kind(r[0]) == "offer" && kind(c[0]) == "offer":
-		a, b := strings.Fields(r[0]), strings.Fields(c[0])
-		if a[1] != b[1] {
-			return "offer to another job"
-		}
-		names := []string{"", "", "", "machine", "devices"}
-		for i := 3; i < min(len(a), len(b)); i++ {
-			if a[i] != b[i] {
-				if i < len(names) {
-					return "offer " + names[i] + " differs"
+		h.check = func(snap placement.Snapshot, plan placement.Plan) {
+			out.plans++
+			found := placement.CheckPlan(snap, plan, clock)
+			if len(found) > 0 && *diffTrace {
+				t.Logf("at %s:\n%s", clock.Now().Format("15:04:05.000"), placement.Describe(snap, plan, clock))
+				for _, v := range found {
+					t.Logf("  %s", v)
 				}
-				return "offer " + strings.SplitN(a[i], "=", 2)[0] + " differs"
 			}
+			out.violations = append(out.violations, found...)
 		}
-		return "offer size fields differ"
-	case len(r) > 0 && len(c) > 0 && kind(r[0]) == kind(c[0]):
-		return kind(r[0]) + " differs"
-	case len(r) > 0:
-		return kind(r[0]) + " only on main"
-	case len(c) > 0:
-		return kind(c[0]) + " only on planner"
+		return h.backend(), nil
+	}, s, opts)
+	if err != nil {
+		return out, ref, cand, fmt.Errorf("planner: %w", err)
 	}
-	return "order"
+	out.planner = cand.Fill
+	return out, ref, cand, nil
 }
-
-// explain returns the census row that accounts for a divergence, if one does.
-func explain(s scenario.Script, d *divergence) string {
-	for _, e := range explanations {
-		if e.match(s, d) {
-			return e.row
-		}
-	}
-	return ""
-}
-
-// explanation ties a census row to the divergences it accounts for.
-type explanation struct {
-	row   string
-	match func(scenario.Script, *divergence) bool
-}
-
-var explanations = []explanation{}
 
 func TestDifferential(t *testing.T) {
-	// The reference queue logs every slow request; the trace is the evidence.
+	// The reference queue logs every slow request; the results are the evidence.
 	log.SetOutput(io.Discard)
 	t.Cleanup(func() { log.SetOutput(os.Stderr) })
 	if *diffReplay != "" {
-		data, err := os.ReadFile(*diffReplay)
+		var s scenario.Script
+		if seed, ok := strings.CutPrefix(*diffReplay, "seed:"); ok {
+			n, err := strconv.ParseInt(seed, 10, 64)
+			if err != nil {
+				t.Fatal(err)
+			}
+			s = scenario.GenerateScript(n, *diffSteps)
+		} else {
+			data, err := os.ReadFile(*diffReplay)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if s, err = scenario.ParseScript(data); err != nil {
+				t.Fatal(err)
+			}
+		}
+		o, ref, cand, err := runSeed(t, s, *diffOld)
 		if err != nil {
 			t.Fatal(err)
 		}
-		s, err := scenario.ParseScript(data)
-		if err != nil {
-			t.Fatal(err)
+		if *diffTrace {
+			for _, m := range s.Machines {
+				t.Logf("machine %+v", m)
+			}
+			for i, step := range s.Steps {
+				desc := step.Op + " " + step.Label + " " + step.Machine
+				if step.Job != nil {
+					desc += fmt.Sprintf(" %+v", *step.Job)
+				}
+				var old []string
+				if i < len(ref.Steps) {
+					old = ref.Steps[i].Events
+				}
+				t.Logf("%3d %s\n      old:     %q\n      planner: %q", i, desc, old, cand.Steps[i].Events)
+			}
 		}
-		d, err := differ(t, s, *diffHolds)
-		if err != nil {
-			t.Fatal(err)
+		t.Logf("fill: planner %+v, old %+v; planner idle by reason %v", o.planner, o.old, o.idle)
+		for _, v := range o.oldRank {
+			t.Logf("old scheduler: %s", v)
 		}
-		if d != nil {
-			t.Fatalf("%s\nexplained by: %q", d, d.explained)
+		for _, v := range o.violations {
+			t.Errorf("planner: %s", v)
 		}
 		return
 	}
+	compare := *diffSeeds > 0 && *diffOld
 	seeds := fastSeeds
-	// The fast seeds ratchet against testdata/differential_baseline.tsv:
-	// each known divergence may move later or vanish, never earlier, and a
-	// matching seed may not start to diverge.
-	baseline := readBaseline(t)
-	fast := *diffSeeds == 0
-	if !fast {
+	if *diffSeeds > 0 {
 		seeds = nil
 		for i := range *diffSeeds {
 			seeds = append(seeds, *diffFrom+int64(i))
 		}
 	}
 	var mu sync.Mutex
-	matched, total := 0, 0
-	classes := map[string][]int64{}
-	explained := map[string][]int64{}
+	var results []outcome
 	t.Run("seeds", func(t *testing.T) {
 		for _, seed := range seeds {
 			t.Run(fmt.Sprint(seed), func(t *testing.T) {
 				t.Parallel()
 				s := scenario.GenerateScript(seed, *diffSteps)
-				d, err := differ(t, s, *diffHolds)
+				o, _, _, err := runSeed(t, s, compare)
 				if err != nil {
 					t.Fatal(err)
 				}
 				mu.Lock()
-				defer mu.Unlock()
-				total += len(s.Steps)
-				if d == nil {
-					matched += len(s.Steps)
-					if _, known := baseline[seed]; fast && known {
-						t.Logf("seed %d now matches main: remove it from the baseline", seed)
+				results = append(results, o)
+				mu.Unlock()
+				if len(o.violations) > 0 {
+					var lines []string
+					for _, v := range o.violations[:min(len(o.violations), 5)] {
+						lines = append(lines, v.String())
 					}
-					return
-				}
-				matched += d.step
-				if b, known := baseline[seed]; fast && known && d.step >= b.step {
-					t.Logf("known divergence (baseline step %d, class %s): %s", b.step, b.class, d)
-					classes[d.class] = append(classes[d.class], seed)
-					return
-				}
-				if d.explained != "" {
-					explained[d.explained] = append(explained[d.explained], seed)
-					return
-				}
-				classes[d.class] = append(classes[d.class], seed)
-				switch {
-				case *diffTrace:
-					t.Errorf("%s", d)
-				case !*diffQuiet:
-					t.Errorf("%s\nreplay: save this script and run -differential.replay=FILE\n%s", d, s.JSON())
+					t.Errorf("seed %d: %d property violations in %d plans:\n  %s\nreplay: save this script and run -differential.replay=FILE\n%s",
+						seed, len(o.violations), o.plans, strings.Join(lines, "\n  "), s.JSON())
 				}
 			})
 		}
 	})
-	report := func(title string, m map[string][]int64) {
-		keys := make([]string, 0, len(m))
-		total := 0
-		for k, v := range m {
-			keys = append(keys, k)
-			total += len(v)
-		}
-		sort.Strings(keys)
-		t.Logf("%s: %d of %d seeds", title, total, len(seeds))
-		for _, k := range keys {
-			v := m[k]
-			slices.Sort(v)
-			t.Logf("  %-40s %4d  e.g. seeds %v", k, len(v), v[:min(len(v), 8)])
+	slices.SortFunc(results, func(a, b outcome) int { return int(a.seed - b.seed) })
+	summarize(t, results, compare)
+}
+
+type delta struct {
+	seed int64
+	d    int
+}
+
+// summarize reports the property results, and in a sweep the fill
+// comparison and the old scheduler's rank violations.
+func summarize(t *testing.T, results []outcome, compare bool) {
+	plans, violations := 0, map[string]int{}
+	for _, o := range results {
+		plans += o.plans
+		for _, v := range o.violations {
+			violations[v.Property]++
 		}
 	}
-	t.Logf("steps matched before the first divergence: %d of %d", matched, total)
-	report("unexplained divergences", classes)
-	report("explained by the census", explained)
+	t.Logf("properties: %d seeds, %d plans checked, violations by property %v", len(results), plans, violations)
+	if !compare {
+		return
+	}
+	var planner, old scenario.Fill
+	oldRank, oldOffers, oldSeeds := 0, 0, 0
+	losses, wins, ties := 0, 0, 0
+	idle, lossIdle := map[string]int{}, map[string]int{}
+	var deltas []delta
+	add := func(sum *scenario.Fill, f scenario.Fill) {
+		sum.Idle, sum.Used, sum.Waiting, sum.Done = sum.Idle+f.Idle, sum.Used+f.Used, sum.Waiting+f.Waiting, sum.Done+f.Done
+	}
+	for _, o := range results {
+		add(&planner, o.planner)
+		add(&old, o.old)
+		oldRank += len(o.oldRank)
+		oldOffers += o.oldOffers
+		if len(o.oldRank) > 0 {
+			oldSeeds++
+		}
+		d := o.planner.Idle - o.old.Idle
+		deltas = append(deltas, delta{o.seed, d})
+		for k, v := range o.idle {
+			idle[k] += v
+		}
+		switch {
+		case d > 0:
+			losses++
+			for k, v := range o.idle {
+				lossIdle[k] += v
+			}
+		case d < 0:
+			wins++
+		default:
+			ties++
+		}
+	}
+	t.Logf("fill, planner: idle %d unit-s, used %d attempt-s, waiting %d job-s, done %d", planner.Idle, planner.Used, planner.Waiting, planner.Done)
+	t.Logf("fill, old:     idle %d unit-s, used %d attempt-s, waiting %d job-s, done %d", old.Idle, old.Used, old.Waiting, old.Done)
+	t.Logf("per seed idle (planner - old): %d seeds less idle, %d equal, %d more idle", wins, ties, losses)
+	slices.SortFunc(deltas, func(a, b delta) int { return b.d - a.d })
+	var worst []string
+	for _, d := range deltas[:min(len(deltas), 12)] {
+		if d.d > 0 {
+			worst = append(worst, fmt.Sprintf("%d(+%d)", d.seed, d.d))
+		}
+	}
+	t.Logf("worst seeds: %s", strings.Join(worst, " "))
+	t.Logf("distribution of idle deltas: %s", histogram(deltas))
+	t.Logf("planner idle by waiting reason, all seeds: %s", sorted(idle))
+	t.Logf("planner idle by waiting reason, seeds it lost: %s", sorted(lossIdle))
+	t.Logf("old scheduler rank violations: %d across %d of %d seeds, in %d offers", oldRank, oldSeeds, len(results), oldOffers)
+	if *diffReport != "" {
+		var b strings.Builder
+		b.WriteString("seed\tplanner_idle\told_idle\tplanner_used\told_used\tplanner_waiting\told_waiting\tplanner_done\told_done\told_rank\tplanner_violations\tidle_reasons\n")
+		for _, o := range results {
+			fmt.Fprintf(&b, "%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%s\n", o.seed, o.planner.Idle, o.old.Idle, o.planner.Used, o.old.Used,
+				o.planner.Waiting, o.old.Waiting, o.planner.Done, o.old.Done, len(o.oldRank), len(o.violations), sorted(o.idle))
+		}
+		if err := os.WriteFile(*diffReport, []byte(b.String()), 0o644); err != nil {
+			t.Error(err)
+		}
+	}
+	if planner.Idle > old.Idle {
+		t.Errorf("the planner left %d unit-seconds idle beside compatible work, the old scheduler %d", planner.Idle, old.Idle)
+	}
+}
+
+func histogram(deltas []delta) string {
+	buckets := []struct {
+		name   string
+		lo, hi int
+	}{{"<-20", -1 << 30, -21}, {"-20..-6", -20, -6}, {"-5..-1", -5, -1}, {"0", 0, 0}, {"1..5", 1, 5}, {"6..20", 6, 20}, {">20", 21, 1 << 30}}
+	counts := make([]int, len(buckets))
+	for _, d := range deltas {
+		for i, b := range buckets {
+			if d.d >= b.lo && d.d <= b.hi {
+				counts[i]++
+			}
+		}
+	}
+	var parts []string
+	for i, b := range buckets {
+		parts = append(parts, b.name+":"+strconv.Itoa(counts[i]))
+	}
+	return strings.Join(parts, " ")
+}
+
+func sorted(m map[string]int) string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Slice(keys, func(i, j int) bool { return m[keys[i]] > m[keys[j]] || m[keys[i]] == m[keys[j]] && keys[i] < keys[j] })
+	var parts []string
+	for _, k := range keys {
+		parts = append(parts, fmt.Sprintf("%s=%d", k, m[k]))
+	}
+	return strings.Join(parts, " ")
+}
+
+// mirror follows the old scheduler through the replay's own requests and
+// its replies, so its offers can be judged by the planner's rank property
+// against the same facts the planner reads.
+type mirror struct {
+	h          *harness
+	suspect    map[string]bool
+	violations []placement.Violation
+	offers     int
+}
+
+func (m *mirror) observe(path string, request, reply any) {
+	h := m.h
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.Rev++
+	now := h.clock.Now()
+	switch {
+	case path == "/api/policy":
+		data, _ := json.Marshal(request.(map[string]any)["policy"])
+		h.Policy = data
+	case path == "/api/jobs":
+		j := reply.(*scenario.Job)
+		h.Jobs[j.ID] = &job{ID: j.ID, Spec: request.(scenario.Spec), State: j.State, Queued: now, Waiting: now, Rev: 1}
+	case path == "/api/workers/checkin":
+		m.checkin(request.(scenario.Checkin), reply.(*scenario.Reply))
+	case path == "/api/workers/launch" || path == "/api/workers/started" || path == "/api/workers/complete":
+		body, _ := json.Marshal(request)
+		handle := map[string]func(*http.Request) (any, error){"/api/workers/launch": h.launch, "/api/workers/started": h.started, "/api/workers/complete": h.complete}[path]
+		_, _ = handle(httptest.NewRequest(http.MethodPost, path, bytes.NewReader(body)))
+	case strings.HasSuffix(path, "/maintenance"):
+		host := strings.TrimSuffix(strings.TrimPrefix(path, "/api/hosts/"), "/maintenance")
+		h.HostOff[host] = request.(map[string]string)["action"] == "disable"
+	case path == "/api/wait":
+		// The old scheduler's own state changes (a lost attempt requeued, a
+		// result recorded) reach the mirror here.
+		for _, w := range reply.(*scenario.WaitReply).Jobs {
+			j := h.Jobs[w.ID]
+			if j == nil || j.State == w.State {
+				continue
+			}
+			if n := len(j.Attempts); n > 0 && j.Attempts[n-1].Live && w.State != "running" && w.State != "stopping" {
+				j.Attempts[n-1].Live, j.Attempts[n-1].Ended = false, "lost"
+				j.Waiting = now
+			}
+			j.State = w.State
+		}
+	}
+}
+
+// checkin records the worker's report, judges the old scheduler's new
+// offers against the facts before them, then adopts its decisions.
+func (m *mirror) checkin(c scenario.Checkin, reply *scenario.Reply) {
+	h := m.h
+	h.report(c, "", "")
+	now := h.clock.Now()
+	var starts []placement.Start
+	type adopt struct {
+		j *job
+		a attempt
+	}
+	var adopted []adopt
+	for _, d := range reply.Attempts {
+		j := h.Jobs[d.ID]
+		if j == nil {
+			continue
+		}
+		n := len(j.Attempts)
+		current := n > 0 && j.Attempts[n-1].Live && j.Attempts[n-1].Number == d.Attempt
+		switch {
+		case d.Job != nil && !current:
+			st := offerStart(j, d.Job, c.Machine)
+			starts = append(starts, st)
+			adopted = append(adopted, adopt{j, attempt{Session: d.Job.Session, Attempt: placement.Attempt{Number: d.Attempt, Machine: st.Machine,
+				Platform: st.Platform, Session: d.Job.Session, Devices: st.Devices, Cores: st.Cores, RAM: st.RAM, Card: st.Card,
+				Measured: st.Measured, Offered: now, Live: true}}})
+		case d.Job == nil && current && (d.Stop || d.Kill || d.PriorityStop != nil) && !j.Attempts[n-1].Stopping:
+			a := &j.Attempts[n-1]
+			var stop struct {
+				Cause  string `json:"cause"`
+				Demand string `json:"demand"`
+			}
+			if d.PriorityStop != nil {
+				_ = json.Unmarshal(*d.PriorityStop, &stop)
+			}
+			cause := map[string]string{"priority_preemption": "priority", "memory_pressure": "memory", "scarce_host_yield": "move"}[stop.Cause]
+			if d.MoveReason == "memory_pool_pressure" {
+				cause = "memory"
+			}
+			if cause == "" {
+				cause = stop.Cause
+			}
+			a.Stopping, a.StopCause, a.StopFor, a.StopAt, a.Save = true, cause, stop.Demand, now.Add(10*time.Second), d.SaveAndExit
+			if cause == "priority" {
+				j.Stopped++
+			}
+			j.State = "stopping"
+		}
+	}
+	if len(starts) > 0 {
+		m.offers += len(starts)
+		m.violations = append(m.violations, placement.CheckRank(h.snapshot(), starts, nil, h.clock)...)
+	}
+	for _, a := range adopted {
+		a.j.Attempts = append(a.j.Attempts, a.a)
+		a.j.State = "running"
+	}
+}
+
+// offerStart is an old scheduler's offer as a planner start.
+func offerStart(j *job, offer *scenario.Job, report scenario.Machine) placement.Start {
+	var memory struct {
+		RAM struct {
+			Charge float64 `json:"charge_gb"`
+		} `json:"ram"`
+		Card *struct {
+			Charge float64 `json:"charge_gb"`
+		} `json:"card"`
+		Measured bool `json:"measured_ram"`
+	}
+	_ = json.Unmarshal(offer.Memory, &memory)
+	st := placement.Start{Job: j.ID, Machine: offer.Machine, Devices: offer.AllocatedDevices, Cores: max(1, j.Spec.Needs.CPUCores),
+		RAM: memory.RAM.Charge, Measured: memory.Measured}
+	if memory.Card != nil {
+		st.Card = memory.Card.Charge
+	}
+	osName, arch := "linux", "amd64"
+	if p := report.CapabilityProfile; p != nil {
+		osName, arch = p.OS, p.Arch
+	}
+	backend, layout := "cpu", "host"
+	for _, d := range report.Devices {
+		if len(st.Devices) > 0 && d.ID == st.Devices[0] {
+			backend, layout = d.Platform, "discrete"
+			if d.Unified || d.MemoryMode == "unified" {
+				layout = "unified"
+			}
+		}
+	}
+	st.Platform = osName + "/" + arch + "/" + backend + "/" + layout
+	return st
 }

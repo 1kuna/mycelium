@@ -207,8 +207,8 @@ func TestRankReclaimGuardAndVictims(t *testing.T) {
 
 // #2677: a group that reclaimed both cards holds no claim over a
 // higher-ranked job once the cards are free; rank orders that start. The
-// card the group can't use until the higher-ranked job ends is concurrent
-// room (MY-70), as the queue leaves it (RankOrder, discrete CUDA).
+// card the group needs once the higher-ranked job ends stays the group's,
+// not the lower-ranked work it reclaimed (MY-70, as #2680's RankBypass case).
 func TestReclaimedGroupDoesNotOutrankHigherRank(t *testing.T) {
 	const cuda = "linux/amd64/cuda/discrete"
 	m := Machine{ID: "g", OS: "linux", Arch: "amd64", Cores: 8, RAM: Pool{Free: 60, Capacity: 64},
@@ -222,7 +222,7 @@ func TestReclaimedGroupDoesNotOutrankHigherRank(t *testing.T) {
 			History: []Run{{Platform: cuda, RAM: 1, Took: 2 * time.Hour}}, Attempts: []Attempt{{Number: 1, Machine: "g", Platform: cuda, RAM: 1, Ended: "rank", StopFor: "group"}}})
 	}
 	got := Place(Snapshot{Machines: []Machine{m}, Jobs: append(released, group, high), Policy: policy}, fixed(t0.Add(time.Hour)))
-	if len(got.Starts) != 2 || got.Starts[0].Job != "high" || got.Starts[1].Job != "h0" || got.Waiting["group"].Kind != WaitingForRoom {
+	if len(got.Starts) != 1 || got.Starts[0].Job != "high" || got.Waiting["group"].Kind != WaitingForRoom || got.Waiting["h0"].Code != "ranked_ahead" {
 		t.Fatalf("%+v", got)
 	}
 }

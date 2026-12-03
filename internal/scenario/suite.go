@@ -40,7 +40,14 @@ func (c *Clock) Advance(d time.Duration) {
 }
 
 type Open func(root string, clock *Clock) (Backend, error)
-type suite struct{ open Open }
+
+// suite runs on one backend. planner marks the replacement planner, whose
+// intentional differences from the old scheduler (MY-71) a few cases assert
+// instead, each naming the property it keeps.
+type suite struct {
+	open    Open
+	planner bool
+}
 
 type method struct {
 	name string
@@ -67,7 +74,7 @@ func Run(t *testing.T, open Open) {
 // rewrite keeps (plan item 4). Exclusive runs only here until the swap: main
 // refuses whole-host exclusivity.
 func RunPlacement(t *testing.T, open Open) {
-	s := suite{open: open}
+	s := suite{open: open, planner: true}
 	for _, m := range []method{{"Admission", s.admission}, {"Custody", s.custody}, {"Exclusive", s.exclusive},
 		{"RunAnywhere", s.runAnywhere}, {"Memory", s.memory}, {"Production", s.production}, {"Placement", s.placement}, {"Waits", s.waits},
 		{"RankOrder", s.rankOrder}, {"RankPaths", s.rankPaths}, {"RankBypass", s.rankBypass}} {

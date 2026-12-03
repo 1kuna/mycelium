@@ -214,17 +214,22 @@ func TestReviewBackfill(t *testing.T) {
 			t.Fatalf("%+v", got)
 		}
 	})
-	t.Run("a late holder's room isn't lent to a backfill", func(t *testing.T) {
-		// The head's window leaves out work admitted after it started
-		// waiting, but a backfill still sees that work at its full charge:
-		// 52 free less late's 28 still to grow is 24, so a 10 GiB backfill
-		// would leave 14 of the head's 60, not 62.
+	t.Run("a backfill that leaves the head its room at its start runs", func(t *testing.T) {
+		// MY-71: the queue's ledger refused this (52 free less late's 28
+		// still to grow is 24, and its budget left the 60 GiB head 14). The
+		// head's start is late's measured end; then 72 GiB is free, so a
+		// 10 GiB backfill still running leaves it 62: room for both (MY-70).
 		m := unified(52, map[AttemptKey]Usage{{"late", 1}: use(20)})
 		late := live("late", "experiment", 48, t0.Add(10*time.Second))
 		late.History = []Run{{Platform: unifiedCUDA, RAM: 48, Took: time.Hour}}
 		back := Job{ID: "back", Class: "experiment", Project: "p", QueuedAt: t0.Add(20 * time.Second), History: []Run{{Platform: armCPU, RAM: 10, Took: time.Hour}}}
 		got := place([]Machine{m}, waiter("head", "experiment", 60), late, back)
-		if len(got.Starts) != 0 || got.Waiting["back"].Code != "ranked_ahead" {
+		if len(got.Starts) != 1 || got.Starts[0].Job != "back" {
+			t.Fatalf("%+v", got)
+		}
+		// 20 GiB would leave it 52: that waits.
+		back.History[0].RAM = 20
+		if got := place([]Machine{m}, waiter("head", "experiment", 60), late, back); len(got.Starts) != 0 || got.Waiting["back"].Code != "ranked_ahead" {
 			t.Fatalf("%+v", got)
 		}
 	})

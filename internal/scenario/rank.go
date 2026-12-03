@@ -314,7 +314,10 @@ func (suite suite) rankOrder(t *testing.T) {
 				f.expectRunning(h.role, running, holder...)
 				wide := f.rankJobs(h.wide, rankHigh, "wide-high", 1)
 				low := f.rankJobs(h.unit, rankLow, "low", h.slots)
-				if !h.holdsRoom {
+				// MY-71: the planner keeps the room on every host, as the
+				// rank property asks (MY-70): the wide job waits only for the
+				// holder, not for lower-ranked work begun after it.
+				if !h.holdsRoom && !suite.planner {
 					// The free slot goes to lower-ranked work and the wide job keeps waiting.
 					f.expectRunning(h.role, f.fill(h.role, running...), append(holder, low[0])...)
 					f.expect(wide[0].ID, "queued", "")

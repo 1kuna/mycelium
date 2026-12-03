@@ -8,27 +8,37 @@ import (
 )
 
 // fence keeps a waiting job's room on one machine from lower-ranked starts
-// (MY-70). One waiting head holds a machine, as in the queue
-// (addPoolBackfillHeads). A claim keeps room a release, move or reclaim is
+// (MY-70). Heads are made in rank order, several to a machine, and each
+// head's start counts the room the heads above it will take, so two heads
+// never count one release. A claim keeps room a release, move or reclaim is
 // freeing for its job.
 type fence struct {
 	job    *Job
 	strict bool      // Nothing lower-ranked starts beside it.
 	claim  bool      // Room being freed for it now.
-	since  time.Time // When it started waiting: work admitted from then on is outside its window.
-	tstar  time.Time // Its earliest start, in that window.
-	need   demand
+	since  time.Time // When it began waiting.
+	// at is its earliest start behind the heads that outrank it; late, when
+	// later, its start behind every head above it, equal ranks included, which
+	// fair share and age may still reorder. Either is never when it is the
+	// release of work with no known end.
+	at, late time.Time
+	need     demand
+	cards    []string // The cards it will take at its start.
+	held     int      // The machine's holders when it was made: the work it waits for.
 }
 
 type demand struct {
 	ram          float64 // What it needs free.
-	charge       float64 // What it will be charged: the backfill budget's head.
+	cold         bool    // A first run charged all the room it finds.
 	cores, slots int
+	tier         int
 	cards        int
 	cardE        float64
 	wholeCards   bool     // Each card free of holders: a first card run or a device-exclusive job.
 	cardIDs      []string // The cards it may use; a pinned waiter's card isn't helped by another.
 	whole        bool     // It needs the machine to itself.
+	duration     time.Duration
+	durationKnow bool
 }
 
 func (p *pass) demand(j *Job, rt *route) demand {
@@ -39,7 +49,7 @@ func (p *pass) demand(j *Job, rt *route) demand {
 		}
 		return d
 	}
-	d := demand{cores: rt.cores, slots: 1, whole: rt.alone}
+	d := demand{cores: rt.cores, slots: 1, tier: p.tiers[j.ID], whole: rt.alone, duration: rt.size.duration, durationKnow: rt.size.durationKnow}
 	switch {
 	case rt.size.ramKnown:
 		d.ram = max(rt.size.ram, j.Needs.MinRAM)
@@ -50,10 +60,8 @@ func (p *pass) demand(j *Job, rt *route) demand {
 	default:
 		// A first run needs its floor free and is charged all the room it
 		// finds (the queue's cold charge).
-		d.ram = max(j.Needs.MinRAM, rt.size.prior, minimumRAM)
-		d.charge = max(d.ram, rt.r.capped())
+		d.ram, d.cold = max(j.Needs.MinRAM, rt.size.prior, minimumRAM), true
 	}
-	d.charge = max(d.charge, d.ram)
 	if !rt.unified && rt.backend != "cpu" {
 		d.cards, d.cardE, d.wholeCards = rt.cardN, max(rt.size.card, rt.cardMin), !rt.size.cardKnown || j.Needs.Exclusive == "device"
 		for _, c := range rt.usable {
@@ -64,148 +72,205 @@ func (p *pass) demand(j *Job, rt *route) demand {
 }
 
 // view is a machine projected to a time: what is free once work has
-// released.
+// released, less what the heads above have taken.
 type view struct {
 	ram          float64
 	cores, slots int
 	cardSlack    map[string]float64
 	cardHolders  map[string]int
+	cardWhole    map[string]int // Holders that have the card to themselves, or are stopping on it.
+	cardTiers    map[string][]int
 	busy         bool // Some holder still runs.
+	taken        bool // A holder or a head above has the machine to itself.
 }
 
-// project is the machine at time t. For RAM it is the queue's release
-// forecast (poolRAMStart): a holder admitted at or after since is left out
-// of the window, others release at their known ends, and stopping work is
-// credited only when releasing (a claim's own stops). For cores, slots and
-// cards stopping work has released. A zero since leaves every holder in the
-// window.
-func (p *pass) project(r *room, t, since time.Time, releasing bool) view {
-	v := view{ram: r.capped(), cores: r.cores, slots: r.slots, cardSlack: make(map[string]float64), cardHolders: make(map[string]int)}
+// project is the machine at time t, as the heads above the given fence
+// index will have it. A holder releases at its measured end; with releasing,
+// so does work stopping now (a claim's own stops). At never, the unknown
+// moment the work the head waits for releases, that work has released: the
+// first held holders that rank at or above the head or began by the time it
+// began waiting. So has every earlier attempt with a measured end, while
+// lower-ranked backfill begun beside the head still runs. Each head above
+// (with outranking, only those that outrank the head) takes its need from
+// its own start on.
+func (p *pass) project(r *room, t time.Time, head *Job, releasing, outranking bool, above, held int) view {
+	v := view{ram: r.capped(), cores: r.cores, slots: r.slots, cardSlack: make(map[string]float64, len(r.cards)),
+		cardHolders: make(map[string]int, len(r.cards)), cardWhole: make(map[string]int, len(r.cards)), cardTiers: make(map[string][]int, len(r.cards))}
 	for _, c := range r.cards {
 		v.cardSlack[c.ID], v.cardHolders[c.ID] = c.slack, c.holders
-	}
-	for _, h := range r.holders {
-		late := !since.IsZero() && !h.start.Before(since)
-		ended := !h.end.IsZero() && !h.end.After(t)
-		if late || ended && !h.stopping || releasing && h.stopping {
-			v.ram += h.ram
+		if c.ID == r.setup {
+			v.cardWhole[c.ID]++
 		}
-		if !late && !ended && !h.stopping {
+	}
+	for i, h := range r.holders {
+		known := !h.end.IsZero()
+		released := known && !h.end.After(t) || releasing && h.stopping
+		if t.Equal(never) {
+			released = known && !h.pass || i < held && !h.job.Unbounded && (h.pass || !p.outranks(head, h.job) || !h.start.After(head.waitingSince()))
+		}
+		if !released {
 			v.busy = true
+			v.taken = v.taken || h.whole || h.alone
+			for id := range h.cards {
+				if h.exclusive || h.stopping {
+					v.cardWhole[id]++
+				}
+				v.cardTiers[id] = append(v.cardTiers[id], h.tier)
+			}
 			continue
 		}
+		v.ram += h.ram
 		v.cores, v.slots = v.cores+h.cores, v.slots+1
 		for id, e := range h.cards {
 			v.cardSlack[id] += e
 			v.cardHolders[id]--
 		}
 	}
+	for _, f := range r.fences[:above] {
+		if !f.claim && !f.at.After(t) && (!outranking || p.outranks(f.job, head)) {
+			v.add(r, f)
+		}
+	}
 	return v
 }
 
-// take subtracts a route from a projection.
-func (v *view) take(rt *route) {
+// add takes a head's need from the projection.
+func (v *view) add(r *room, f fence) {
+	v.busy = true
+	v.taken = v.taken || f.need.whole
+	v.ram -= f.need.ram
+	if f.need.cold {
+		v.ram = min(v.ram, 0)
+	}
+	v.cores, v.slots = v.cores-f.need.cores, v.slots-f.need.slots
+	for _, id := range f.cards {
+		v.cardHolders[id]++
+		v.cardSlack[id] -= f.need.cardE
+		v.cardTiers[id] = append(v.cardTiers[id], f.need.tier)
+		if f.need.wholeCards {
+			v.cardWhole[id]++
+		}
+	}
+}
+
+// occupy subtracts a route from a projection.
+func (p *pass) occupy(v *view, j *Job, rt *route) {
 	v.busy = true
 	v.ram, v.cores = v.ram-rt.ram, v.cores-rt.cores
 	if !rt.prepare {
 		v.slots--
 	}
+	whole := holdsCardsWhole(j, rt.platform, len(rt.cards), rt.measured)
 	for _, c := range rt.cards {
 		if !c.Unified {
 			v.cardSlack[c.ID] -= rt.cardE
 			v.cardHolders[c.ID]++
+			v.cardTiers[c.ID] = append(v.cardTiers[c.ID], p.tiers[j.ID])
+			if whole {
+				v.cardWhole[c.ID]++
+			}
 		}
 	}
 }
 
-// freeCards counts the cards the demand may use that are free for it.
-func (v view) freeCards(r *room, need demand) int {
-	n := 0
+// freeCards lists the cards the demand may use that are free for it, in ID
+// order.
+func (v view) freeCards(r *room, need demand) []string {
+	var out []string
 	for _, c := range r.cards {
-		if !c.Off && !c.exclusive && slices.Contains(need.cardIDs, c.ID) &&
-			(need.wholeCards && v.cardHolders[c.ID] == 0 || !need.wholeCards && v.cardSlack[c.ID] >= need.cardE) {
-			n++
+		// Tier isolation (isolatesTiers): nothing joins a different tier there.
+		mixed := isolatesTiers(c.Backend) && slices.ContainsFunc(v.cardTiers[c.ID], func(t int) bool { return t != need.tier })
+		if !c.Off && !mixed && v.cardWhole[c.ID] == 0 && slices.Contains(need.cardIDs, c.ID) &&
+			(!need.wholeCards || v.cardHolders[c.ID] == 0 && v.cardSlack[c.ID] > 0) && v.cardSlack[c.ID] >= need.cardE {
+			out = append(out, c.ID)
 		}
 	}
-	return n
+	return out
 }
 
 // fits reports whether the demand fits the projection.
 func (v view) fits(r *room, need demand) bool {
+	if v.taken {
+		return false
+	}
 	if need.whole {
 		return !v.busy
 	}
-	return v.ram >= need.ram && (r.m.Cores == 0 || v.cores >= need.cores) && (r.m.Slots == 0 || v.slots >= need.slots) &&
-		v.freeCards(r, need) >= need.cards
+	return v.ram >= need.ram && (!need.cold || v.ram > 0) && (r.m.Cores == 0 || v.cores >= need.cores) && (r.m.Slots == 0 || v.slots >= need.slots) &&
+		len(v.freeCards(r, need)) >= need.cards
 }
 
-// tstar is the earliest time the head's need fits on the machine, in its
-// original window.
-func (p *pass) tstar(r *room, need demand, since time.Time) time.Time {
-	ends := []time.Time{p.now}
+// earliest is the soonest a head fits on the machine below the heads already
+// there (with outranking, those that outrank it), and the cards it takes
+// then: now, a holder's measured end, or the release of the work it waits
+// for, and never before from. Started then, it must leave each of those
+// heads its need as it arrives. It reports false when it can't fit even
+// then.
+func (p *pass) earliest(r *room, need demand, head *Job, outranking bool, from time.Time) (time.Time, []string, bool) {
+	from = later(from, p.now)
+	moments := []time.Time{from}
 	for _, h := range r.holders {
-		if !h.end.IsZero() && (since.IsZero() || h.start.Before(since)) {
-			ends = append(ends, h.end)
+		if h.end.After(from) {
+			moments = append(moments, h.end)
 		}
 	}
-	slices.SortFunc(ends, func(a, b time.Time) int { return a.Compare(b) })
-	for _, t := range ends {
-		if p.project(r, t, since, false).fits(r, need) {
-			return t
+	slices.SortFunc(moments, func(a, b time.Time) int { return a.Compare(b) })
+	moments = append(slices.Compact(moments), never)
+	for _, t := range moments {
+		v := p.project(r, t, head, false, outranking, len(r.fences), len(r.holders))
+		if !v.fits(r, need) {
+			continue
+		}
+		own := fence{need: need, cards: v.freeCards(r, need)[:need.cards]}
+		ok := true
+		for i, f := range r.fences {
+			// Started then, it must leave each head above that arrives while it
+			// still runs that head's need.
+			if !f.claim && f.at.After(t) && (!outranking || p.outranks(f.job, head)) && (!need.durationKnow || t.Equal(never) || f.at.Before(t.Add(need.duration))) {
+				w := p.project(r, f.at, f.job, false, outranking, i, f.held)
+				w.add(r, own)
+				if !w.fits(r, f.need) {
+					ok = false
+					break
+				}
+			}
+		}
+		if ok {
+			return t, own.cards, true
 		}
 	}
-	return never
+	return time.Time{}, nil, false
 }
 
-// leaves reports whether a route, started now, leaves the need free in each
-// dimension the route uses that is checked, in the projection v. Dimensions
-// the route doesn't touch can't delay the head.
-func (p *pass) leaves(r *room, v view, rt *route, need demand, ram, cards bool) bool {
-	cards = cards && slices.ContainsFunc(rt.cards, func(c *cardRoom) bool { return slices.Contains(need.cardIDs, c.ID) })
-	before := v.freeCards(r, need)
-	v.take(rt)
-	return (!ram || rt.prepare || v.ram >= need.ram) && (r.m.Cores == 0 || rt.cores == 0 || v.cores >= need.cores) &&
-		(r.m.Slots == 0 || rt.prepare || v.slots >= need.slots) && (!cards || v.freeCards(r, need) >= min(before, need.cards))
-}
-
-// allows reports whether a lower-ranked route may start past a fence. A
-// claim is kept whole once its stopping work releases. A head's room is
-// kept the queue's way (poolBackfillFits): work that ends before the head's
-// earliest start may start; otherwise RAM must fit the backfill budget, and
-// cores and slots must leave the head's need free when it starts.
-//
-// Its cards are kept once its start is known. With no known end, a held
-// card a higher-ranked head needs is still not spare room (MY-70; Sol,
-// round 3): joining it would keep the head waiting the moment its holder
-// releases, so that is checked with the holders projected released. Equal
-// ranks share it as the queue does. An idle card is concurrent room, so
-// group work waits while disjoint work runs, and a flexible job takes an
-// idle sibling first (see view).
-func (p *pass) allows(f fence, j *Job, rt *route) bool {
+// allows reports whether a lower-ranked route may start past a fence (MY-70).
+// A claim is kept whole once its stopping work releases. A head's room is
+// kept from its start on, at each of its two starts: work that ends before
+// then may start; otherwise, running then, it must leave the head's need
+// free beside the heads above. A first run on a measured pool, charged only
+// its floor, can't show that for memory.
+func (p *pass) allows(i int, j *Job, rt *route) bool {
+	r := rt.r
+	f := r.fences[i]
 	switch {
 	case f.strict:
 		return false
 	case f.claim:
-		return p.leaves(rt.r, p.project(rt.r, p.now, time.Time{}, true), rt, f.need, true, true)
-	case p.endsBefore(j, rt, f.tstar):
-		return true
+		v := p.project(r, p.now, f.job, true, false, 0, 0)
+		p.occupy(&v, j, rt)
+		return v.fits(r, f.need)
 	}
-	v := p.project(rt.r, f.tstar, time.Time{}, false)
-	cards := f.tstar.Before(never)
-	if !cards && p.outranks(f.job, j) && slices.ContainsFunc(rt.cards, func(c *cardRoom) bool { return c.holders > 0 && slices.Contains(f.need.cardIDs, c.ID) }) {
-		// It joins a held card the head needs: project those holders
-		// released, as they must be before the head starts.
-		cards = true
-		for _, h := range rt.r.holders {
-			if h.end.IsZero() && !h.stopping && !h.pass {
-				for id, e := range h.cards {
-					v.cardSlack[id] += e
-					v.cardHolders[id]--
-				}
-			}
+	keeps := func(t time.Time, outranking bool) bool {
+		if !t.Equal(never) && p.endsBefore(j, rt, t) {
+			return true
 		}
+		if rt.measured && !rt.size.ramKnown && f.need.ram > minimumRAM {
+			return false
+		}
+		v := p.project(r, t, f.job, false, outranking, i, f.held)
+		p.occupy(&v, j, rt)
+		return v.fits(r, f.need)
 	}
-	return p.budget(f, rt) && p.leaves(rt.r, v, rt, f.need, false, cards)
+	return keeps(f.at, true) && (f.late.IsZero() || f.late.Equal(f.at) || keeps(f.late, false))
 }
 
 // outranks is MY-70's rank: a higher tier, or the same tier and a higher
@@ -215,76 +280,69 @@ func (p *pass) outranks(a, b *Job) bool {
 	return ta < tb || ta == tb && p.weight(a.Project) > p.weight(b.Project)
 }
 
-// endsBefore is timed backfill (finishesBeforePoolStart): finite work with a
-// measured duration that ends by the head's start. A resumed job's remaining
-// time isn't known.
+// endsBefore is timed backfill: finite work with a measured duration that
+// ends by the head's start. A resumed job's remaining time isn't known.
 func (p *pass) endsBefore(j *Job, rt *route, t time.Time) bool {
 	return !rt.prepare && !j.Unbounded && !(j.Resumable && len(j.Attempts) > 0) && rt.size.durationKnow &&
-		t.After(p.now) && t.Before(never) && !p.now.Add(rt.size.duration).After(t)
+		t.After(p.now) && !p.now.Add(rt.size.duration).After(t)
 }
 
-// budget is the queue's RAM backfill budget beside a waiting head: the
-// allowance less the head's charge and every holder admitted after the head
-// started waiting, at its commitment so growth earns no budget. A late
-// holder whose own charge exceeded the head's surplus must release before the
-// head anyway; then the budget is also bounded by the surplus and by the
-// room projected once it and the earlier holders release. A measured route
-// has no such ledger: there only timed backfill passes.
-func (p *pass) budget(f fence, rt *route) bool {
-	r := rt.r
-	if rt.prepare {
-		return true
+// fence makes the waiting job a head on the machine, and with the backend,
+// where it would start soonest behind the heads that outrank it; among equal
+// starts, where it also fits behind every head above it, soonest, then the
+// route it would take.
+func (p *pass) fence(j *Job) {
+	type option struct {
+		rt        *route
+		need      demand
+		at, late  time.Time
+		cards     []string
+		lateCards []string
+		behind    bool // It fits behind every head above.
 	}
-	if r.m.RAM.Measured || !r.known {
-		return false
-	}
-	allowance := r.m.RAM.Capacity
-	surplus := allowance - f.need.charge
-	budget, projected := surplus, r.capped()-f.need.charge
-	oversized := false
-	for _, h := range r.holders {
-		before := h.start.Before(f.since)
-		over := !before && allowance > 0 && h.charge > surplus
-		if before || over {
-			oversized = oversized || over
-			projected += h.ram
-			continue
-		}
-		budget -= h.ram
-	}
-	if oversized {
-		budget = min(budget, surplus, projected)
-	}
-	return rt.ram <= budget
-}
-
-// fence makes the waiting job the head on the machine where it would start
-// soonest, among machines no higher-ranked head holds.
-func (p *pass) fence(j *Job, routes map[*room]*route, reasons map[*room]Reason) {
-	var best *room
-	var bestT time.Time
-	var bestNeed demand
+	var best *option
 	for _, r := range p.rooms {
-		rt, reason := routes[r], reasons[r]
-		if rt == nil || len(r.fences) > 0 || !freedByStops(reason) && reason.Code != "ranked_ahead" {
-			continue
-		}
-		need := p.demand(j, rt)
-		t := p.tstar(r, need, j.waitingSince())
-		if best == nil || cmp.Or(t.Compare(bestT), cmp.Compare(len(r.holders), len(best.holders)), cmp.Compare(r.m.ID, best.m.ID)) < 0 {
-			best, bestT, bestNeed = r, t, need
+		rts, whys, _ := p.views(j, r)
+		for i, rt := range rts {
+			// A cooldown ends at a known time; it waits from then.
+			var from time.Time
+			switch {
+			case rt == nil:
+				continue
+			case whys[i].Code == "host_cooldown":
+				from = whys[i].Until
+			case !freedByStops(whys[i]) && whys[i].Code != "ranked_ahead":
+				continue
+			}
+			o := option{rt: rt, need: p.demand(j, rt)}
+			var ok bool
+			if o.at, o.cards, ok = p.earliest(r, o.need, j, true, from); !ok {
+				continue
+			}
+			o.late, o.lateCards, o.behind = p.earliest(r, o.need, j, false, from)
+			if best == nil || cmp.Or(o.at.Compare(best.at), prefer(o.behind, best.behind), cmp.Compare(o.late.Sub(o.at), best.late.Sub(best.at))) < 0 ||
+				o.at.Equal(best.at) && o.behind == best.behind && o.late.Sub(o.at) == best.late.Sub(best.at) && p.better(j, rt, best.rt) {
+				best = &o
+			}
 		}
 	}
-	if best != nil {
-		best.fences = append(best.fences, fence{job: j, strict: bestNeed.whole, since: j.waitingSince(), tstar: bestT, need: bestNeed})
+	if best == nil {
+		return
 	}
+	r := best.rt.r
+	f := fence{job: j, strict: best.need.whole, since: j.waitingSince(), at: best.at, need: best.need, cards: best.cards, held: len(r.holders)}
+	if best.behind && best.late.After(best.at) {
+		f.late, f.cards = best.late, best.lateCards
+	}
+	r.fences = append(r.fences, f)
 }
 
 // claim keeps a machine for a job that released, moved or reclaimed room
 // there: lower-ranked work may start beside it only if it leaves the job's
 // own need free once the stopping work has released (MY-30, MY-50).
 func (p *pass) claim(j *Job, r *room, rt *route) {
-	r.fences = append(r.fences, fence{job: j, strict: j.Needs.Exclusive == "host", claim: true, tstar: p.now, need: p.demand(j, rt)})
+	need := p.demand(j, rt)
+	r.fences = append(r.fences, fence{job: j, strict: need.whole, claim: true, at: p.now, need: need})
 }
 
 func setupID(rt *route) string {
@@ -690,4 +748,11 @@ func (p *pass) without(j *Job, r *room, gone []*holder) Reason {
 	}
 	_, reason := p.fit(j, trial)
 	return reason
+}
+
+func later(a, b time.Time) time.Time {
+	if a.After(b) {
+		return a
+	}
+	return b
 }

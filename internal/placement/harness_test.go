@@ -17,6 +17,8 @@ import (
 	"sync"
 	"time"
 
+	"gopkg.in/yaml.v3"
+
 	"mycelium/internal/placement"
 	"mycelium/internal/scenario"
 )
@@ -35,6 +37,8 @@ type harness struct {
 	// differential test supplies the current queue's; without it the fixture
 	// classifies from each worker's advertised check-in period.
 	suspect func() map[string]bool
+	// check, when set, sees every plan with the snapshot it was made from.
+	check func(placement.Snapshot, placement.Plan)
 	facts
 }
 
@@ -55,6 +59,18 @@ type facts struct {
 	DeviceRev uint64
 	HostOff   map[string]bool
 	Service   []placement.Service
+	// Extensions are the registered extensions by the job kind they run.
+	Extensions map[string]extension
+}
+
+// extension is what placement reads from a registered extension: its card
+// setup runs on the worker before its first job there.
+type extension struct {
+	Name      string   `yaml:"name"`
+	Platforms []string `yaml:"platforms"`
+	Kinds     []string `yaml:"kinds"`
+	CardGB    float64  `yaml:"memory_gb"`
+	HostGB    float64  `yaml:"host_memory_gb"`
 }
 
 type job struct {
@@ -109,17 +125,34 @@ func openHarness(root string, clock *scenario.Clock) (scenario.Backend, error) {
 }
 
 func openHarnessWith(root string, clock *scenario.Clock, suspect func() map[string]bool) (scenario.Backend, error) {
-	h := &harness{path: filepath.Join(root, "facts.json"), clock: clock, suspect: suspect}
-	h.facts = facts{Jobs: map[string]*job{}, Machines: map[string]*machine{}, History: map[string][]placement.Run{},
-		Family: map[string][]placement.Run{}, First: map[string][]float64{},
-		Blobs: map[string][]byte{}, Uploads: map[string]upload{}, Disabled: map[string]string{}, HostOff: map[string]bool{}, LastStop: map[string]time.Time{}}
-	if data, err := os.ReadFile(h.path); err == nil {
-		if err := json.Unmarshal(data, &h.facts); err != nil {
-			return scenario.Backend{}, err
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
+	h, err := newHarness(filepath.Join(root, "facts.json"), clock)
+	if err != nil {
 		return scenario.Backend{}, err
 	}
+	h.suspect = suspect
+	return h.backend(), nil
+}
+
+// newHarness opens the facts at path; an empty path keeps them in memory.
+func newHarness(path string, clock *scenario.Clock) (*harness, error) {
+	h := &harness{path: path, clock: clock}
+	h.facts = facts{Jobs: map[string]*job{}, Machines: map[string]*machine{}, History: map[string][]placement.Run{},
+		Family: map[string][]placement.Run{}, First: map[string][]float64{}, Extensions: map[string]extension{},
+		Blobs: map[string][]byte{}, Uploads: map[string]upload{}, Disabled: map[string]string{}, HostOff: map[string]bool{}, LastStop: map[string]time.Time{}}
+	if path == "" {
+		return h, nil
+	}
+	if data, err := os.ReadFile(h.path); err == nil {
+		if err := json.Unmarshal(data, &h.facts); err != nil {
+			return nil, err
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	return h, nil
+}
+
+func (h *harness) backend() scenario.Backend {
 	mux := http.NewServeMux()
 	route := func(pattern string, f func(*http.Request) (any, error)) {
 		mux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
@@ -172,14 +205,42 @@ func openHarnessWith(root string, clock *scenario.Clock, suspect func() map[stri
 	route("GET /api/files/blobs/{sha}", h.blob)
 	route("POST /api/files/uploads/", h.createUpload)
 	route("PATCH /api/files/uploads/{id}", h.patchUpload)
+	route("POST /api/extensions", h.registerExtension)
 	tick := func() error {
 		h.mu.Lock()
 		defer h.mu.Unlock()
 		h.Rev++
-		h.apply(placement.Place(h.snapshot(), h.clock), "")
+		h.apply(h.plan(), "")
 		return h.save()
 	}
-	return scenario.Backend{Handler: mux, Tick: tick, Close: func() error { return nil }}, nil
+	return scenario.Backend{Handler: mux, Tick: tick, Close: func() error { return nil }}
+}
+
+// plan asks the planner, and shows the plan to the checker.
+func (h *harness) plan() placement.Plan {
+	s := h.snapshot()
+	p := placement.Place(s, h.clock)
+	if h.check != nil {
+		h.check(s, p)
+	}
+	return p
+}
+
+func (h *harness) registerExtension(r *http.Request) (any, error) {
+	var in struct {
+		Files map[string][]byte `json:"files"`
+	}
+	if err := decode(r, &in); err != nil {
+		return nil, err
+	}
+	var e extension
+	if err := yaml.Unmarshal(in.Files["extension.yaml"], &e); err != nil {
+		return nil, err
+	}
+	for _, kind := range e.Kinds {
+		h.Extensions[kind] = e
+	}
+	return map[string]any{}, nil
 }
 
 type httpStatus int
@@ -193,6 +254,9 @@ type rawReply struct {
 }
 
 func (h *harness) save() error {
+	if h.path == "" {
+		return nil
+	}
 	data, err := json.Marshal(h.facts)
 	if err != nil {
 		return err
@@ -221,7 +285,7 @@ func (h *harness) submit(r *http.Request) (any, error) {
 	h.Seq++
 	j := &job{ID: fmt.Sprintf("%032x", h.Seq), Spec: s, State: "queued", Queued: h.clock.Now(), Waiting: h.clock.Now(), Rev: 1}
 	h.Jobs[j.ID] = j
-	h.apply(placement.Place(h.snapshot(), h.clock), "")
+	h.apply(h.plan(), "")
 	return h.view(j), nil
 }
 
@@ -587,8 +651,52 @@ func (h *harness) checkin(r *http.Request) (any, error) {
 	if err := decode(r, &c); err != nil {
 		return nil, err
 	}
-	now := h.clock.Now()
-	id := c.Machine.ID
+	h.report(c, r.Header.Get("X-Myce-Checkin-Period"), r.Header.Get("X-Myce-Memory-Stop-Sample-Age"))
+	now, id := h.clock.Now(), c.Machine.ID
+	m := h.Machines[id]
+	var reply scenario.Reply
+	// Re-deliver an assignment whose offer the worker never acted on.
+	for _, j := range h.Jobs {
+		n := len(j.Attempts)
+		if n == 0 {
+			continue
+		}
+		a := j.Attempts[n-1]
+		if a.Live && !a.Launched && !a.Stopping && a.Machine == id && a.Session == c.Machine.Session &&
+			!slices.ContainsFunc(c.Attempts, func(r scenario.AttemptReport) bool { return r.ID == j.ID }) {
+			out := h.view(j)
+			reply.Attempts = append(reply.Attempts, scenario.AttemptDirective{Execution: scenario.Execution{ID: j.ID, Attempt: a.Number}, Job: &out})
+		}
+	}
+	reply.Attempts = append(reply.Attempts, h.apply(h.plan(), id)...)
+	// Re-deliver every preparation until the worker reports it prepared.
+	for _, p := range m.Preparing {
+		reply.EnvironmentPlan = append(reply.EnvironmentPlan, struct {
+			Key    string              `json:"key"`
+			Launch scenario.HostLaunch `json:"launch"`
+		}{p.Environment, scenario.HostLaunch{Kind: "environment", Key: p.Environment, Attempt: "1", Machine: id, Session: c.Machine.Session, Demand: p.Job}})
+	}
+	for _, j := range h.Jobs {
+		n := len(j.Attempts)
+		if n == 0 || !j.Attempts[n-1].Live || !j.Attempts[n-1].Stopping || j.Attempts[n-1].Machine != id {
+			continue
+		}
+		a := j.Attempts[n-1]
+		stop, _ := json.Marshal(map[string]string{"cause": a.StopCause, "demand": a.StopFor, "victim": j.ID})
+		raw, why := json.RawMessage(stop), ""
+		if a.Evidence != nil {
+			raw, why = a.Evidence, "memory_pool_pressure"
+		}
+		reply.Attempts = append(reply.Attempts, scenario.AttemptDirective{Execution: scenario.Execution{ID: j.ID, Attempt: a.Number},
+			Stop: true, Kill: !now.Before(a.StopAt), GraceSeconds: max(0, a.StopAt.Sub(now).Seconds()), SaveAndExit: a.Save, PriorityStop: &raw, MoveReason: why})
+	}
+	return reply, nil
+}
+
+// report records a check-in's facts: the worker's report, its attempts'
+// high-waters, and what a fresh worker process lost.
+func (h *harness) report(c scenario.Checkin, period, age string) {
+	now, id := h.clock.Now(), c.Machine.ID
 	m := h.Machines[id]
 	if m == nil {
 		m = &machine{}
@@ -604,11 +712,11 @@ func (h *harness) checkin(r *http.Request) (any, error) {
 		}
 	}
 	m.Report, m.Age, m.Attempts, m.Seen = c.Machine, 0, c.Attempts, now
-	m.Period, _ = time.ParseDuration(r.Header.Get("X-Myce-Checkin-Period"))
+	m.Period, _ = time.ParseDuration(period)
 	if c.Machine.MemoryShadow != nil {
 		m.Age = c.Machine.MemoryShadow.Age
-		if v := r.Header.Get("X-Myce-Memory-Stop-Sample-Age"); v != "" {
-			m.Age, _ = time.ParseDuration(v)
+		if age != "" {
+			m.Age, _ = time.ParseDuration(age)
 		}
 	}
 	m.Preparing = slices.DeleteFunc(m.Preparing, func(p placement.Preparation) bool {
@@ -638,43 +746,6 @@ func (h *harness) checkin(r *http.Request) (any, error) {
 			}
 		}
 	}
-	var reply scenario.Reply
-	// Re-deliver an assignment whose offer the worker never acted on.
-	for _, j := range h.Jobs {
-		n := len(j.Attempts)
-		if n == 0 {
-			continue
-		}
-		a := j.Attempts[n-1]
-		if a.Live && !a.Launched && !a.Stopping && a.Machine == id && a.Session == c.Machine.Session &&
-			!slices.ContainsFunc(c.Attempts, func(r scenario.AttemptReport) bool { return r.ID == j.ID }) {
-			out := h.view(j)
-			reply.Attempts = append(reply.Attempts, scenario.AttemptDirective{Execution: scenario.Execution{ID: j.ID, Attempt: a.Number}, Job: &out})
-		}
-	}
-	reply.Attempts = append(reply.Attempts, h.apply(placement.Place(h.snapshot(), h.clock), id)...)
-	// Re-deliver every preparation until the worker reports it prepared.
-	for _, p := range m.Preparing {
-		reply.EnvironmentPlan = append(reply.EnvironmentPlan, struct {
-			Key    string              `json:"key"`
-			Launch scenario.HostLaunch `json:"launch"`
-		}{p.Environment, scenario.HostLaunch{Kind: "environment", Key: p.Environment, Attempt: "1", Machine: id, Session: c.Machine.Session, Demand: p.Job}})
-	}
-	for _, j := range h.Jobs {
-		n := len(j.Attempts)
-		if n == 0 || !j.Attempts[n-1].Live || !j.Attempts[n-1].Stopping || j.Attempts[n-1].Machine != id {
-			continue
-		}
-		a := j.Attempts[n-1]
-		stop, _ := json.Marshal(map[string]string{"cause": a.StopCause, "demand": a.StopFor, "victim": j.ID})
-		raw, why := json.RawMessage(stop), ""
-		if a.Evidence != nil {
-			raw, why = a.Evidence, "memory_pool_pressure"
-		}
-		reply.Attempts = append(reply.Attempts, scenario.AttemptDirective{Execution: scenario.Execution{ID: j.ID, Attempt: a.Number},
-			Stop: true, Kill: !now.Before(a.StopAt), GraceSeconds: max(0, a.StopAt.Sub(now).Seconds()), SaveAndExit: a.Save, PriorityStop: &raw, MoveReason: why})
-	}
-	return reply, nil
 }
 
 // session is the worker session that holds a machine now.
@@ -815,8 +886,7 @@ func (h *harness) machine(m *machine) placement.Machine {
 	rep := m.Report
 	pm := placement.Machine{ID: rep.ID, Session: rep.Session, Slots: rep.MaxJobs, Builder: rep.EnvironmentBuilder, Environments: rep.Environments,
 		Preparing: m.Preparing, Disabled: h.HostOff[rep.HostID], Cached: rep.CachedSharedInputs, LastMemoryStop: h.LastStop[rep.ID],
-		// One expected one-second check-in plus one missed-arrival confirmation.
-		Silent:         h.clock.Now().Sub(m.Seen) >= 2*time.Second,
+		Silent:         h.silent(m),
 		MeasuredGroups: slices.Contains(rep.Capabilities, "measured_xpu_group_v1")}
 	if p := rep.CapabilityProfile; p != nil {
 		pm.OS, pm.Arch, pm.Cores, pm.MemoryTotal = p.OS, p.Arch, p.LogicalCPUs, float64(p.SystemMemoryBytes)/gib
@@ -979,6 +1049,11 @@ func (h *harness) job(j *job) placement.Job {
 		data, _ := json.Marshal(s.Environment)
 		sum := sha256.Sum256(data)
 		pj.Environment = hex.EncodeToString(sum[:8])
+	}
+	if e, ok := h.Extensions[s.Kind]; ok {
+		// An extension's card setup runs on the worker before its first job.
+		pj.Environment, pj.SetupOnDevice = "extension/"+e.Name, true
+		n.Backends, n.CardHint, n.HostRAM = e.Platforms, max(n.CardHint, e.CardGB), max(n.HostRAM, e.HostGB)
 	}
 	if s.After != nil {
 		pj.Continuation = true

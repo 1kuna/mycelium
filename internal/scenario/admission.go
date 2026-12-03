@@ -446,6 +446,18 @@ func (suite suite) admission(t *testing.T) {
 	t.Run("a backfill admitted after the head does not extend its window", func(t *testing.T) {
 		long, timed := cpuMemoryJob("long-backfill", 30), cpuMemoryJob("timed-backfill", 20)
 		f, h := backfillHost(t, learned{long, 30, 300 * time.Second}, learned{timed, 20, 100 * time.Second})
+		if suite.planner {
+			// MY-71: the planner judges a backfill by the room at the head's
+			// start, not by the allowance. 30 GiB would leave the 70 GiB head
+			// 66 of the 96 GiB the holder's release frees, so it waits (MY-70);
+			// 20 GiB leaves 76, room for both, so it starts.
+			f.submit(long)
+			f.noOffers(f.memory(unifiedCUDA, 56, 0, run(h, 40)), "a 30 GiB backfill that would delay the head")
+			f.advance(time.Second)
+			next := f.submit(timed)
+			f.launchOffer(unifiedCUDA, next.ID, f.memory(unifiedCUDA, 56, 0, run(h, 40)))
+			return
+		}
 		first := f.launchOffer(unifiedCUDA, f.submit(long).ID, f.memory(unifiedCUDA, 56, 0, run(h, 40)))
 		f.advance(time.Second)
 		// 20 GiB beside the head's 70 GiB and the 30 GiB backfill exceeds the
@@ -480,7 +492,11 @@ func (suite suite) admission(t *testing.T) {
 				f.advance(time.Second)
 				next := f.submit(small)
 				reply := f.memory(unifiedCUDA, 56-tc.footprint, 0, run(h, 40), run(first, tc.footprint))
-				if !tc.offered {
+				// MY-71: past the head's surplus the grower already keeps the
+				// head waiting until it ends; 1 GiB beside it then leaves the
+				// head its 70 GiB, so the planner starts it (MY-70: room for
+				// both).
+				if !tc.offered && !suite.planner {
 					f.noOffers(reply, "1 GiB beside a backfill grown past the 45 GiB surplus")
 					return
 				}

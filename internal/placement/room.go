@@ -58,6 +58,7 @@ type holder struct {
 	started   time.Time          // Its start acknowledgement; zero before it.
 	end       time.Time          // Expected end; zero when unknown or already overrun.
 	whole     bool
+	exclusive bool // It has its cards to itself.
 	alone     bool // Cold on unified memory: it holds the machine alone.
 	stopping  bool
 	stopCause string
@@ -85,6 +86,8 @@ func newRoom(m *Machine) *room {
 		c.slack, c.known = c.admits()
 		r.cards = append(r.cards, c)
 	}
+	// Card order is the cards' IDs, never the inventory's.
+	slices.SortFunc(r.cards, func(a, b *cardRoom) int { return strings.Compare(a.ID, b.ID) })
 	if len(m.Disks) > 0 {
 		r.disk, r.hasDisk = m.Disks[0].Free-m.Disks[0].Floor, true
 	}
@@ -161,6 +164,7 @@ func (r *room) hold(j *Job, a *Attempt, tier int, now time.Time) {
 			c.stopping++
 		}
 		c.exclusive = c.exclusive || whole
+		h.exclusive = whole
 		h.cards[c.ID], h.cardUse[c.ID] = commit, u.Footprint
 	}
 	// Only a started attempt's measured duration ends it (poolHolderEnd).

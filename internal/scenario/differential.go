@@ -221,10 +221,12 @@ func GenerateScript(seed int64, steps int) Script {
 	return s
 }
 
-// Trace is the decisions one backend made, step by step, in a form both
-// backends share: jobs by label, sizes rounded, causes normalized.
+// Trace is what one backend did with a script: its decisions step by step,
+// the submissions it refused, and how well it filled the machines.
 type Trace struct {
-	Steps []StepTrace
+	Steps   []StepTrace
+	Refused map[string]bool // Labels of submissions the backend refused.
+	Fill    Fill
 }
 
 type StepTrace struct {
@@ -232,7 +234,21 @@ type StepTrace struct {
 	Suspect map[string]bool // The reference's worker freshness after the step's tick.
 }
 
-// ReplayOptions connects a replay to facts only the reference can supply.
+// Fill measures, from the simulator's ground truth, how full a backend kept
+// the machines while work waited (MY-71: "fills machines at least as well as
+// the old scheduler"). A unit is one card, or a machine's cores for CPU work.
+// Each beat, on each machine that checked in and isn't off limits:
+//   - Idle counts the units with room now, by the work's true peaks, cores
+//     and the worker's slots, for queued work compatible with them;
+//   - Used counts the attempts running on units some compatible queued work
+//     waited for;
+//   - Waiting counts queued jobs; Done counts jobs that succeeded.
+type Fill struct {
+	Idle, Used, Waiting, Done int
+}
+
+// ReplayOptions connects a replay to facts only the reference can supply,
+// and to observers.
 type ReplayOptions struct {
 	// ReadSuspect reads the reference's own worker freshness classification
 	// after each beat's tick.
@@ -240,8 +256,13 @@ type ReplayOptions struct {
 	// UseSuspect hands a candidate the reference's classification for the
 	// same beat, so it plans from the same adapter fact.
 	UseSuspect func(map[string]bool)
-	Reference  *Trace
-	Holds      bool // Also compare who acts next on each waiting job.
+	// Reference is the reference's run of the same script: submissions it
+	// refused are refused here too (submit validation is the queue core's).
+	Reference *Trace
+	// Observe sees every accepted request and the backend's reply.
+	Observe func(path string, request, reply any)
+	// Idle names, for each idle unit, the queued jobs whose work fits it.
+	Idle func(machine, unit string, jobs []string)
 }
 
 type simAttempt struct {
@@ -259,8 +280,10 @@ type simMachine struct {
 	sessions int
 	silent   int
 	stale    int
+	off      bool   // Disabled by the operator.
 	fresh    string // The previous session, when the next check-in is a fresh process.
 	running  []*simAttempt
+	checked  bool // It checked in this beat.
 }
 
 type replay struct {
@@ -275,12 +298,14 @@ type replay struct {
 	machines []*simMachine
 	events   []string
 	states   map[string]string
+	refused  map[string]bool
+	fill     Fill
 	beat     time.Time
 	source   FileRef
 	result   FileRef
 }
 
-// Replay runs a script against one backend and returns its decisions. A
+// Replay runs a script against one backend and returns what it did. A
 // request the backend refuses is a decision too; only transport errors fail.
 func Replay(ctx context.Context, root string, open Open, s Script, opts ReplayOptions) (Trace, error) {
 	clock := &Clock{now: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}
@@ -294,7 +319,7 @@ func Replay(ctx context.Context, root string, open Open, s Script, opts ReplayOp
 		_ = backend.Close()
 	}()
 	r := &replay{ctx: ctx, client: Client{URL: server.URL, HTTP: server.Client(), Token: Token}, backend: backend, clock: clock, opts: opts,
-		ids: map[string]string{}, labels: map[string]string{}, works: map[string]ScriptJob{}, states: map[string]string{}, beat: clock.Now()}
+		ids: map[string]string{}, labels: map[string]string{}, works: map[string]ScriptJob{}, states: map[string]string{}, refused: map[string]bool{}, beat: clock.Now()}
 	for _, m := range s.Machines {
 		r.machines = append(r.machines, &simMachine{ScriptMachine: m, session: m.ID + "-s1", sessions: 1})
 	}
@@ -317,11 +342,23 @@ func Replay(ctx context.Context, root string, open Open, s Script, opts ReplayOp
 		slices.Sort(r.events)
 		st.Events = r.events
 		trace.Steps = append(trace.Steps, st)
-		if ref := opts.Reference; ref != nil && (i >= len(ref.Steps) || !slices.Equal(ref.Steps[i].Events, st.Events)) {
-			break // Everything after a divergence follows from it.
+	}
+	for _, state := range r.states {
+		if state == "succeeded" {
+			r.fill.Done++
 		}
 	}
+	trace.Refused, trace.Fill = r.refused, r.fill
 	return trace, nil
+}
+
+// call sends one request and shows it to the observer when it's accepted.
+func (r *replay) call(method, path string, in, out any) error {
+	err := r.client.Call(r.ctx, method, path, in, out)
+	if err == nil && r.opts.Observe != nil {
+		r.opts.Observe(path, in, out)
+	}
+	return err
 }
 
 func (r *replay) policy(weights map[string]float64) error {
@@ -336,7 +373,7 @@ func (r *replay) policy(weights map[string]float64) error {
 		projects[p] = map[string]float64{"weight": w}
 	}
 	policy := map[string]any{"version": 1, "tiers": defaultTiers(), "projects": projects}
-	return r.client.Call(r.ctx, http.MethodPut, "/api/policy", map[string]any{"expected_revision": current.Revision, "policy": policy}, nil)
+	return r.call(http.MethodPut, "/api/policy", map[string]any{"expected_revision": current.Revision, "policy": policy}, nil)
 }
 
 func (r *replay) machine(id string) *simMachine {
@@ -358,12 +395,10 @@ func (r *replay) step(i int, step ScriptStep, st *StepTrace) error {
 	case "submit":
 		// Submit validation is the queue core's, not placement's: a job the
 		// reference refuses is refused on both sides.
-		if ref := r.opts.Reference; ref != nil && i < len(ref.Steps) {
-			refused := "submit " + step.Label + " refused"
-			if j := slices.IndexFunc(ref.Steps[i].Events, func(e string) bool { return strings.HasPrefix(e, refused) }); j >= 0 {
-				r.events = append(r.events, ref.Steps[i].Events[j])
-				return nil
-			}
+		if ref := r.opts.Reference; ref != nil && ref.Refused[step.Label] {
+			r.refused[step.Label] = true
+			r.event("submit %s refused by the reference", step.Label)
+			return nil
 		}
 		return r.submit(step.Label, *step.Job)
 	case "silence":
@@ -374,8 +409,10 @@ func (r *replay) step(i int, step ScriptStep, st *StepTrace) error {
 		m.Owners = step.GB
 	case "disable", "enable":
 		action := map[string]string{"disable": "disable", "enable": "resume"}[step.Op]
-		if err := r.client.Call(r.ctx, http.MethodPost, "/api/hosts/"+m.ID+"/maintenance", map[string]string{"action": action}, nil); err != nil {
+		if err := r.call(http.MethodPost, "/api/hosts/"+m.ID+"/maintenance", map[string]string{"action": action}, nil); err != nil {
 			r.event("%s %s refused: %s", step.Op, m.ID, status(err))
+		} else {
+			m.off = step.Op == "disable"
 		}
 	case "restart":
 		m.fresh = m.session
@@ -395,6 +432,7 @@ func (r *replay) step(i int, step ScriptStep, st *StepTrace) error {
 			r.opts.UseSuspect(r.opts.Reference.Steps[i].Suspect)
 		}
 		for _, m := range r.machines {
+			m.checked = m.silent == 0
 			if m.silent > 0 {
 				m.silent--
 				continue
@@ -403,7 +441,10 @@ func (r *replay) step(i int, step ScriptStep, st *StepTrace) error {
 				return err
 			}
 		}
-		return r.snapshot()
+		if err := r.snapshot(); err != nil {
+			return err
+		}
+		r.measure()
 	}
 	return nil
 }
@@ -439,8 +480,9 @@ func (r *replay) submit(label string, w ScriptJob) error {
 	}
 	// Distinct submission times order equal ranks before any job ID can.
 	r.clock.Advance(time.Millisecond)
-	j, err := r.client.Submit(r.ctx, s)
-	if err != nil {
+	var j Job
+	if err := r.call(http.MethodPost, "/api/jobs", s, &j); err != nil {
+		r.refused[label] = true
 		r.event("submit %s refused: %s", label, status(err))
 		return nil
 	}
@@ -602,7 +644,7 @@ func (r *replay) checkin(m *simMachine) error {
 			kept = append(kept, a)
 			continue
 		}
-		if err := r.client.Call(r.ctx, http.MethodPost, "/api/workers/complete", res, nil); err != nil {
+		if err := r.call(http.MethodPost, "/api/workers/complete", res, nil); err != nil {
 			r.event("complete %s#%d refused: %s", a.label, a.job.Attempt, status(err))
 		}
 	}
@@ -628,7 +670,7 @@ func (r *replay) checkin(m *simMachine) error {
 		c.Attempts = append(c.Attempts, rep)
 	}
 	var reply Reply
-	if err := r.client.Call(r.ctx, http.MethodPost, "/api/workers/checkin", c, &reply); err != nil {
+	if err := r.call(http.MethodPost, "/api/workers/checkin", c, &reply); err != nil {
 		r.event("checkin %s refused: %s", m.ID, status(err))
 		return nil
 	}
@@ -716,19 +758,18 @@ func (r *replay) offer(m *simMachine, label string, j *Job) {
 	slices.Sort(devices)
 	r.event("offer %s#%d on %s devices=%v %s", label, j.Attempt, j.Machine, devices, sizes)
 	launch := HostLaunch{Kind: "batch", Key: j.ID, Attempt: strconv.Itoa(j.Attempt), Machine: j.Machine, Session: j.Session}
-	if err := r.client.Call(r.ctx, http.MethodPost, "/api/workers/launch", launch, nil); err != nil {
+	if err := r.call(http.MethodPost, "/api/workers/launch", launch, nil); err != nil {
 		r.event("launch %s#%d refused: %s", label, j.Attempt, status(err))
 		return
 	}
-	if err := r.client.Call(r.ctx, http.MethodPost, "/api/workers/started", scenarioResult(j), nil); err != nil {
+	if err := r.call(http.MethodPost, "/api/workers/started", scenarioResult(j), nil); err != nil {
 		r.event("started %s#%d refused: %s", label, j.Attempt, status(err))
 		return
 	}
 	m.running = append(m.running, &simAttempt{job: j, label: label, work: r.works[label], started: r.clock.Now()})
 }
 
-// snapshot records each job's state change, and, when asked, who acts next
-// on each waiting job.
+// snapshot records each job's state change.
 func (r *replay) snapshot() error {
 	labels := make([]string, 0, len(r.ids))
 	for l := range r.ids {
@@ -742,8 +783,8 @@ func (r *replay) snapshot() error {
 	if len(ids) == 0 {
 		return nil
 	}
-	reply, err := r.client.WaitBatch(r.ctx, ids, nil, 0)
-	if err != nil {
+	var reply WaitReply
+	if err := r.call(http.MethodPost, "/api/wait", WaitRequest{IDs: ids}, &reply); err != nil {
 		return err
 	}
 	for _, w := range reply.Jobs {
@@ -752,23 +793,88 @@ func (r *replay) snapshot() error {
 			r.event("state %s %s -> %s", l, r.states[l], w.State)
 			r.states[l] = w.State
 		}
-		if r.opts.Holds && w.State == "queued" {
-			j, err := r.client.GetJobForStatus(r.ctx, w.ID)
-			if err != nil {
-				return err
+	}
+	return nil
+}
+
+// measure adds one beat to the fill (see Fill), from what the simulated
+// machines really hold.
+func (r *replay) measure() {
+	var queued []string
+	for l, state := range r.states {
+		if state == "queued" {
+			queued = append(queued, l)
+		}
+	}
+	slices.Sort(queued)
+	r.fill.Waiting += len(queued)
+	if len(queued) == 0 {
+		return
+	}
+	for _, m := range r.machines {
+		if !m.checked || m.off {
+			continue
+		}
+		cores, ram, slots := m.Cores, m.RAM-m.Owners-m.keep(), m.Slots-len(m.running)
+		cardUse, cardHolders := map[string]float64{}, map[string]int{}
+		units := map[string]int{} // Attempts per unit: "cpu" or a card ID.
+		for _, a := range m.running {
+			cores -= max(1, a.work.Cores)
+			ram -= a.work.PeakRAM
+			if len(a.job.AllocatedDevices) == 0 {
+				units["cpu"]++
 			}
-			owner := ""
-			if j.Hold != nil {
-				owner = map[string]string{"queue": "mycelium", "operator": "machine owner", "consumer": "you"}[j.Hold.Owner]
-				if owner == "" {
-					owner = j.Hold.Owner
+			for _, d := range a.job.AllocatedDevices {
+				units[d]++
+				cardHolders[d]++
+				if !m.unified() {
+					cardUse[d] += a.work.PeakCard
 				}
 			}
-			if key := "hold:" + l; r.states[key] != owner {
-				r.event("hold %s %s -> %s", l, r.states[key], owner)
-				r.states[key] = owner
+		}
+		compatible, fits := map[string]bool{}, map[string][]string{}
+		for _, l := range queued {
+			w := r.works[l]
+			if w.PinHost != "" && w.PinHost != m.ID || w.MinHostGB > m.RAM-m.keep() {
+				continue
+			}
+			room := cores >= max(1, w.Cores) && (m.Slots == 0 || slots > 0) && ram >= max(w.PeakRAM, w.MinHostGB)
+			if w.Backend == "" {
+				compatible["cpu"] = true
+				if room {
+					fits["cpu"] = append(fits["cpu"], l)
+				}
+				continue
+			}
+			for i, c := range m.Cards {
+				id := strconv.Itoa(i)
+				if w.Backend != "any" && w.Backend != c.Backend || w.PinDevice != "" && w.PinDevice != id ||
+					!m.unified() && max(w.PeakCard, w.MinCardGB) > c.GB {
+					continue
+				}
+				compatible[id] = true
+				if room && (m.unified() || c.GB-cardUse[id] >= max(w.PeakCard, w.MinCardGB) && (!w.ExclusiveDevice || cardHolders[id] == 0)) {
+					fits[id] = append(fits[id], l)
+				}
+			}
+		}
+		for unit := range compatible {
+			r.fill.Used += units[unit]
+		}
+		units2 := make([]string, 0, len(fits))
+		for unit := range fits {
+			units2 = append(units2, unit)
+		}
+		slices.Sort(units2)
+		for _, unit := range units2 {
+			r.fill.Idle++
+			if r.opts.Idle != nil {
+				ids := make([]string, len(fits[unit]))
+				for i, l := range fits[unit] {
+					ids[i] = r.ids[l]
+				}
+				r.opts.Idle(m.ID, unit, ids)
 			}
 		}
 	}
-	return nil
 }
