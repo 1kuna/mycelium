@@ -325,15 +325,8 @@ func (suite suite) custody(t *testing.T) {
 			"advanced exclusive_device": func(s *Spec) { s.Advanced = &Advanced{ExclusiveDevice: true} },
 			"advanced exclusive device": func(s *Spec) { s.Advanced = &Advanced{Exclusive: "device"} },
 		} {
-			want := exclusive
-			if suite.planner {
-				// MY-71: the waiting exclusive job's card is kept from work
-				// queued after it, as any waiting head's room is, so it starts
-				// when the holder leaves; the card stays its own while it runs.
-				want = "calibration holder - - exclusive - sharer"
-			}
-			if got := deviceTrace(t, mark); got != want {
-				t.Errorf("%s: offers %q, want %q", name, got, want)
+			if got := deviceTrace(t, mark); got != exclusive {
+				t.Errorf("%s: offers %q, want %q", name, got, exclusive)
 			}
 		}
 	})

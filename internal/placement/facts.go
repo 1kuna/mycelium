@@ -227,7 +227,10 @@ type Needs struct {
 
 type Target struct{ OS, Arch string }
 
-// Pin is the one reasoned hard placement requirement.
+// Pin is the one reasoned hard placement requirement. Its reason is recorded
+// in Needs.Reasons under "host", "device" or "target", as the queue lowers
+// it; a part with no recorded reason still binds placement but proves no
+// scarcity for a move.
 type Pin struct{ Machine, Device, Target string }
 
 // Run is one clean completed run: the peak per pool and how long it took.

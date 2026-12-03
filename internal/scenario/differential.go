@@ -329,6 +329,9 @@ type simAttempt struct {
 	started time.Time
 	stop    bool
 	save    bool
+	// Custody it was offered with, from this run's own record of what has
+	// been measured: its cards whole, or the machine alone.
+	whole, alone bool
 }
 
 type simMachine struct {
@@ -360,6 +363,9 @@ type replay struct {
 	beat     time.Time
 	source   FileRef
 	result   FileRef
+	// measured is what this run has learned from clean runs, by work, sizing
+	// platform and card count: "ram" or "card" (the fill counter's custody).
+	measured map[string]bool
 }
 
 // Replay runs a script against one backend and returns what it did. A
@@ -376,7 +382,8 @@ func Replay(ctx context.Context, root string, open Open, s Script, opts ReplayOp
 		_ = backend.Close()
 	}()
 	r := &replay{ctx: ctx, client: Client{URL: server.URL, HTTP: server.Client(), Token: Token}, backend: backend, clock: clock, opts: opts,
-		ids: map[string]string{}, labels: map[string]string{}, works: map[string]ScriptJob{}, states: map[string]string{}, refused: map[string]bool{}, beat: clock.Now()}
+		ids: map[string]string{}, labels: map[string]string{}, works: map[string]ScriptJob{}, states: map[string]string{}, refused: map[string]bool{}, beat: clock.Now(),
+		measured: map[string]bool{}}
 	for _, m := range s.Machines {
 		r.machines = append(r.machines, &simMachine{ScriptMachine: m, session: m.ID + "-s1", sessions: 1})
 	}
@@ -696,6 +703,10 @@ func (r *replay) checkin(m *simMachine) error {
 			res.Interrupted, res.PoliteStop = true, a.save
 		case now.Sub(a.started) >= time.Duration(a.work.Seconds)*time.Second:
 			res.Success, res.OutputRefs = true, FileManifest{"result.txt": r.result}
+			r.measured[m.sizing(a.work, a.job.AllocatedDevices, "ram")] = true
+			if a.work.PeakCard > 0 && len(a.job.AllocatedDevices) > 0 && !m.unified() {
+				r.measured[m.sizing(a.work, a.job.AllocatedDevices, "card")] = true
+			}
 			res.MemoryPeak = &MemoryPeak{HostGB: a.work.PeakRAM, Learned: &LearnedPeaks{RAM: LearnedPeak{PeakGB: a.work.PeakRAM, Complete: true}}}
 			if a.work.PeakCard > 0 && len(a.job.AllocatedDevices) > 0 && !m.unified() {
 				res.MemoryPeak.Learned.Card = LearnedPeak{PeakGB: a.work.PeakCard, Complete: true}
@@ -826,7 +837,63 @@ func (r *replay) offer(m *simMachine, label string, j *Job) {
 		r.event("started %s#%d refused: %s", label, j.Attempt, status(err))
 		return
 	}
-	m.running = append(m.running, &simAttempt{job: j, label: label, work: r.works[label], started: r.clock.Now()})
+	w := r.works[label]
+	whole, alone := r.custody(m, w, j.AllocatedDevices)
+	m.running = append(m.running, &simAttempt{job: j, label: label, work: w, started: r.clock.Now(), whole: whole, alone: alone})
+}
+
+// sizing keys what a clean run teaches: the work, the machine's OS, the
+// backend and memory layout it ran on, and its card count.
+func (m *simMachine) sizing(w ScriptJob, devices []string, pool string) string {
+	osName, backend, layout := "linux", "cpu", "host"
+	if m.Kind == "mac" {
+		osName = "darwin"
+	}
+	if len(devices) > 0 {
+		backend, layout = m.card(devices[0]).Backend, "discrete"
+		if m.unified() {
+			layout = "unified"
+		}
+	}
+	return strings.Join([]string{w.Project, w.Work, osName, backend, layout, strconv.Itoa(len(devices)), pool}, "/")
+}
+
+func (m *simMachine) card(id string) ScriptCard {
+	i, _ := strconv.Atoi(id)
+	if i < len(m.Cards) {
+		return m.Cards[i]
+	}
+	return ScriptCard{}
+}
+
+// custody is the custody a start of the work on these devices takes, from
+// this run's own measurements: its cards whole when it is device-exclusive,
+// has no measured card size there, or is a group not offered from
+// measurements; the machine alone when it is a first CUDA run on unified
+// memory, or a first run at the floor on a Mac.
+func (r *replay) custody(m *simMachine, w ScriptJob, devices []string) (whole, alone bool) {
+	if len(devices) > 0 && !m.unified() {
+		whole = w.ExclusiveDevice || !r.measured[m.sizing(w, devices, "card")] || len(devices) > 1 && !m.Measured
+	}
+	cold := !r.measured[m.sizing(w, devices, "ram")]
+	switch m.Kind {
+	case "unified-cuda":
+		alone = cold && len(devices) > 0
+	case "mac":
+		floor := w.MinHostGB
+		if len(devices) > 0 {
+			floor += w.MinCardGB
+		}
+		alone = cold && floor == 0
+	}
+	return whole, alone
+}
+
+func tier(w ScriptJob) int {
+	if w.Class == "production" {
+		return 0
+	}
+	return 1
 }
 
 // snapshot records each job's state change.
@@ -858,7 +925,10 @@ func (r *replay) snapshot() error {
 }
 
 // measure adds one beat to the fill (see Fill), from what the simulated
-// machines really hold.
+// machines really hold. A queued job fits a unit only on a legal route: its
+// floors (on unified memory the card floor too), a card group when one card
+// is below its card floor, the custody each running attempt holds and the
+// job would take, and tier isolation on CUDA and XPU cards.
 func (r *replay) measure() {
 	var queued []string
 	for l, state := range r.states {
@@ -876,17 +946,21 @@ func (r *replay) measure() {
 			continue
 		}
 		cores, ram, slots := m.Cores, m.RAM-m.Owners-m.keep(), m.Slots-len(m.running)
-		cardUse, cardHolders := map[string]float64{}, map[string]int{}
+		cardUse, holders, whole, tiers := map[string]float64{}, map[string]int{}, map[string]bool{}, map[string][]int{}
 		units := map[string]int{} // Attempts per unit: "cpu" or a card ID.
+		alone := false
 		for _, a := range m.running {
 			cores -= max(1, a.work.Cores)
 			ram -= a.work.PeakRAM
+			alone = alone || a.alone
 			if len(a.job.AllocatedDevices) == 0 {
 				units["cpu"]++
 			}
 			for _, d := range a.job.AllocatedDevices {
 				units[d]++
-				cardHolders[d]++
+				holders[d]++
+				whole[d] = whole[d] || a.whole
+				tiers[d] = append(tiers[d], tier(a.work))
 				if !m.unified() {
 					cardUse[d] += a.work.PeakCard
 				}
@@ -895,45 +969,86 @@ func (r *replay) measure() {
 		compatible, fits := map[string]bool{}, map[string][]string{}
 		for _, l := range queued {
 			w := r.works[l]
-			if w.PinHost != "" && w.PinHost != m.ID || w.MinHostGB > m.RAM-m.keep() {
+			floor := w.MinHostGB
+			if m.unified() && w.Backend != "" {
+				floor += w.MinCardGB // One pool holds both.
+			}
+			if w.PinHost != "" && w.PinHost != m.ID || floor > m.RAM-m.keep() {
 				continue
 			}
-			room := cores >= max(1, w.Cores) && (m.Slots == 0 || slots > 0) && ram >= max(w.PeakRAM, w.MinHostGB)
+			room := !alone && cores >= max(1, w.Cores) && (m.Slots == 0 || slots > 0) && ram >= max(w.PeakRAM, floor)
 			if w.Backend == "" {
 				compatible["cpu"] = true
-				if room {
+				if _, solo := r.custody(m, w, nil); room && (!solo || len(m.running) == 0) {
 					fits["cpu"] = append(fits["cpu"], l)
 				}
 				continue
 			}
+			var cards []string
 			for i, c := range m.Cards {
-				id := strconv.Itoa(i)
-				if w.Backend != "any" && w.Backend != c.Backend || w.PinDevice != "" && w.PinDevice != id ||
-					!m.unified() && max(w.PeakCard, w.MinCardGB) > c.GB {
+				if id := strconv.Itoa(i); (w.Backend == "any" || w.Backend == c.Backend) && (w.PinDevice == "" || w.PinDevice == id) {
+					cards = append(cards, id)
+				}
+			}
+			if m.unified() {
+				for _, id := range cards {
+					compatible[id] = true
+					if _, solo := r.custody(m, w, []string{id}); room && (!solo || len(m.running) == 0) {
+						fits[id] = append(fits[id], l)
+					}
+				}
+				continue
+			}
+			// The fewest cards of one backend whose equal shares meet the card
+			// floor; a device pin takes its one card.
+			byBackend := map[string][]string{}
+			for _, id := range cards {
+				byBackend[m.card(id).Backend] = append(byBackend[m.card(id).Backend], id)
+			}
+			for _, ids := range byBackend {
+				gb := m.card(ids[0]).GB
+				k := 1
+				for w.PinDevice == "" && w.MinCardGB > float64(k)*gb && k < len(ids) {
+					k++
+				}
+				share := max(w.PeakCard, w.MinCardGB/float64(k))
+				if share > gb {
 					continue
 				}
-				compatible[id] = true
-				if room && (m.unified() || c.GB-cardUse[id] >= max(w.PeakCard, w.MinCardGB) && (!w.ExclusiveDevice || cardHolders[id] == 0)) {
-					fits[id] = append(fits[id], l)
+				for _, id := range ids {
+					compatible[id] = true
+				}
+				takesWhole, _ := r.custody(m, w, ids[:k])
+				var free []string
+				for _, id := range ids {
+					mixed := (m.card(id).Backend == "cuda" || m.card(id).Backend == "xpu") && slices.ContainsFunc(tiers[id], func(t int) bool { return t != tier(w) })
+					if !whole[id] && !mixed && gb-cardUse[id] >= share && (!takesWhole || holders[id] == 0) {
+						free = append(free, id)
+					}
+				}
+				if room && len(free) >= k {
+					for _, id := range free {
+						fits[id] = append(fits[id], l)
+					}
 				}
 			}
 		}
 		for unit := range compatible {
 			r.fill.Used += units[unit]
 		}
-		units2 := make([]string, 0, len(fits))
+		ids := make([]string, 0, len(fits))
 		for unit := range fits {
-			units2 = append(units2, unit)
+			ids = append(ids, unit)
 		}
-		slices.Sort(units2)
-		for _, unit := range units2 {
+		slices.Sort(ids)
+		for _, unit := range ids {
 			r.fill.Idle++
 			if r.opts.Idle != nil {
-				ids := make([]string, len(fits[unit]))
+				jobs := make([]string, len(fits[unit]))
 				for i, l := range fits[unit] {
-					ids[i] = r.ids[l]
+					jobs[i] = r.ids[l]
 				}
-				r.opts.Idle(m.ID, unit, ids)
+				r.opts.Idle(m.ID, unit, jobs)
 			}
 		}
 	}

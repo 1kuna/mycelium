@@ -45,10 +45,14 @@ var (
 	diffTrace  = flag.Bool("differential.trace", false, "log both runs' decisions when replaying")
 	diffReport = flag.String("differential.report", "", "write per-seed sweep results to this TSV file")
 	diffOld    = flag.Bool("differential.old", true, "compare a sweep with the old scheduler")
+	diffFresh  = flag.Bool("differential.ownfresh", false, "plan from the harness's own worker freshness, not the old queue's")
 )
 
-// fastSeeds is the quick gate's fixed property sample.
-var fastSeeds = []int64{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24}
+// fastSeeds is the quick gate's fixed property sample: the first 24 seeds,
+// then seeds whose traces found a planner defect, each kept as its
+// regression (#2674, Sol's first MY-71 review).
+var fastSeeds = []int64{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
+	96, 352, 541, 714, 776, 1549, 1693, 4101, 8755, 9538, 9778, 10932, 11122, 11371, 11629}
 
 // openReference opens the current queue the way its own scenario test does,
 // and reads its worker freshness classification for the harness.
@@ -85,6 +89,7 @@ type outcome struct {
 	planner    scenario.Fill
 	old        scenario.Fill
 	idle       map[string]int // The planner's idle units by the waiting reason of the work that fit them.
+	refused    int            // Submissions the old queue refused, which the planner run skips too.
 	diverged   string         // Where the two runs first decided differently (firstDivergence).
 }
 
@@ -117,7 +122,7 @@ func runSeed(t *testing.T, s scenario.Script, compare bool) (outcome, scenario.T
 		if err != nil {
 			return out, ref, scenario.Trace{}, fmt.Errorf("old scheduler: %w", err)
 		}
-		out.oldRank, out.oldOffers, out.old = mir.violations, mir.offers, ref.Fill
+		out.oldRank, out.oldOffers, out.old, out.refused = mir.violations, mir.offers, ref.Fill, len(ref.Refused)
 		opts = scenario.ReplayOptions{Reference: &ref, UseSuspect: func(m map[string]bool) {
 			mu.Lock()
 			defer mu.Unlock()
@@ -136,7 +141,7 @@ func runSeed(t *testing.T, s scenario.Script, compare bool) (outcome, scenario.T
 	}
 	cand, err := scenario.Replay(t.Context(), "", func(_ string, clock *scenario.Clock) (scenario.Backend, error) {
 		h, _ = newHarness("", clock)
-		if compare {
+		if compare && !*diffFresh {
 			h.suspect = func() map[string]bool {
 				mu.Lock()
 				defer mu.Unlock()
@@ -343,7 +348,7 @@ func summarize(t *testing.T, results []outcome, compare bool) {
 		return
 	}
 	var planner, old scenario.Fill
-	oldRank, oldOffers, oldSeeds := 0, 0, 0
+	oldRank, oldOffers, oldSeeds, refused, refusedSeeds := 0, 0, 0, 0, 0
 	losses, wins, ties := 0, 0, 0
 	idle, lossIdle := map[string]int{}, map[string]int{}
 	lossClass, lossByClass := map[string]int{}, map[string]int{}
@@ -356,6 +361,10 @@ func summarize(t *testing.T, results []outcome, compare bool) {
 		add(&old, o.old)
 		oldRank += len(o.oldRank)
 		oldOffers += o.oldOffers
+		refused += o.refused
+		if o.refused > 0 {
+			refusedSeeds++
+		}
 		if len(o.oldRank) > 0 {
 			oldSeeds++
 		}
@@ -395,6 +404,7 @@ func summarize(t *testing.T, results []outcome, compare bool) {
 	t.Logf("seeds it lost, by first divergence: %s", sorted(lossClass))
 	t.Logf("idle it lost, by first divergence: %s", sorted(lossByClass))
 	t.Logf("old scheduler rank violations: %d across %d of %d seeds, in %d offers", oldRank, oldSeeds, len(results), oldOffers)
+	t.Logf("submissions the old queue refused (skipped by both runs): %d in %d seeds", refused, refusedSeeds)
 	if *diffReport != "" {
 		var b strings.Builder
 		b.WriteString("seed\tplanner_idle\told_idle\tplanner_used\told_used\tplanner_waiting\told_waiting\tplanner_done\told_done\told_rank\tplanner_violations\tfirst_divergence\tidle_reasons\n")

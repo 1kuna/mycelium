@@ -589,6 +589,14 @@ func (p *pass) view(j *Job, rt *route) (*route, Reason) {
 	return rt, Reason{Kind: WaitingForRoom, Code: "ranked_ahead", Machine: m.ID, Detail: "kept for higher-ranked " + r.fences[blocked].job.ID}
 }
 
+// equalGuard is how long an equal rank's head waits before its cards, not
+// only its RAM, cores and slots, are kept from work of equal rank queued
+// after it: one stop grace, the time the queue already gives running work to
+// make way. Until then equal ranks may fill the cards it waits for (no
+// ruling orders equal ranks, and the queue keeps them only RAM and cores);
+// after it, a wide head waits at most its blockers' runs plus that.
+const equalGuard = stopGrace
+
 // hintsFit is the queue's memoryHintsFit: a declared size that sizes the
 // route (no measurement yet) fits what is free there now.
 func (p *pass) hintsFit(j *Job, rt *route) bool {

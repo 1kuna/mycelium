@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -1046,6 +1047,17 @@ func (h *harness) job(j *job) placement.Job {
 		}
 		if a.Pin != nil {
 			n.Pin = placement.Pin{Machine: a.Pin.Host, Device: a.Pin.Device, Target: a.Pin.Target}
+			// The queue lowers a pin's reason into the recorded reasons, under
+			// the part it pins (lowerPin).
+			n.Reasons = maps.Clone(n.Reasons)
+			if n.Reasons == nil {
+				n.Reasons = map[string]string{}
+			}
+			for key, part := range map[string]string{"host": a.Pin.Host, "device": a.Pin.Device, "target": a.Pin.Target} {
+				if part != "" {
+					n.Reasons[key] = a.Pin.Reason
+				}
+			}
 		}
 		if a.Disk != nil {
 			n.Scratch = float64(a.Disk.MinScratchBytes) / gib

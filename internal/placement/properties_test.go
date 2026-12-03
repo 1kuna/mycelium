@@ -100,6 +100,16 @@ func (c *checker) memory(p Plan) {
 		if n := len(st.Devices); n > 0 && !strings.HasSuffix(st.Platform, "/unified") && st.Card*float64(n)+eps < j.Needs.MinCard {
 			c.fail("memory", "MY-60", "%s starts with %.3g GiB per card under its %.3g GiB card floor", st.Job, st.Card, j.Needs.MinCard)
 		}
+		// A learned size is the charge (R5): the latest clean run of this work
+		// on the platform and card count bounds it from below.
+		if run, ok := lastRun(j, st.Platform, len(st.Devices)); ok {
+			if st.RAM+eps < run.RAM {
+				c.fail("memory", "MY-60", "%s starts with %.3g GiB RAM, under its learned %.3g", st.Job, st.RAM, run.RAM)
+			}
+			if run.Card > 0 && len(st.Devices) > 0 && !strings.HasSuffix(st.Platform, "/unified") && st.Card+eps < run.Card {
+				c.fail("memory", "MY-60", "%s starts with %.3g GiB per card, under its learned %.3g", st.Job, st.Card, run.Card)
+			}
+		}
 	}
 	for id, starts := range byMachine {
 		m := c.machines[id]
@@ -108,7 +118,7 @@ func (c *checker) memory(p Plan) {
 			continue
 		}
 		live := c.live(id)
-		reading, ok := m.RAM.admits()
+		reading, ok := admission(&m.RAM)
 		if !ok {
 			c.fail("memory", "MY-60", "%d starts on %s with no fresh memory reading", len(starts), id)
 			continue
@@ -164,7 +174,7 @@ func (c *checker) memory(p Plan) {
 			if card.Off {
 				c.fail("memory", "MY-60", "%s card %s is out but takes %d starts", id, card.ID, len(on))
 			}
-			free, ok := card.admits()
+			free, ok := admission(&card.Pool)
 			if !ok {
 				c.fail("memory", "MY-60", "%s card %s has no fresh reading", id, card.ID)
 				continue
@@ -180,8 +190,12 @@ func (c *checker) memory(p Plan) {
 			}
 			spent := 0.0
 			for _, st := range on {
-				if st.Card >= card.Capacity && card.Capacity > 0 {
-					// A first run takes the card whole: custody of an idle card.
+				if card.Capacity > 0 && st.Card > card.Capacity+eps {
+					c.fail("memory", "MY-60", "%s card %s: %s is charged %.4g GiB on a %.4g GiB card", id, card.ID, st.Job, st.Card, card.Capacity)
+				}
+				if run, ok := lastRun(c.jobs[st.Job], st.Platform, len(st.Devices)); card.Capacity > 0 && st.Card >= card.Capacity-eps && !(ok && run.Card > 0) {
+					// A first run takes the card whole: custody of an idle card,
+					// not a size.
 					if held > 0 || len(on) > 1 || free <= 0 {
 						c.fail("memory", "MY-60", "%s card %s: %s takes it whole beside %d holders and %d starts", id, card.ID, st.Job, held, len(on)-1)
 					}
@@ -194,6 +208,42 @@ func (c *checker) memory(p Plan) {
 			}
 		}
 	}
+}
+
+// admission is the reading a pool admits from, kept apart from the planner's
+// own: a pool with no reading, or a measured one whose sample is stale,
+// admits nothing; a measured pool admits its sample's free memory, any other
+// the host's own reading when it sends one.
+func admission(pl *Pool) (float64, bool) {
+	switch {
+	case pl.Unknown:
+		return 0, false
+	case pl.Measured && pl.Stale:
+		return 0, false
+	case pl.Measured || pl.Reading == nil:
+		return pl.Free, true
+	}
+	return *pl.Reading, true
+}
+
+// lastRun is the latest clean run of the job's own work on a platform's OS,
+// backend and memory layout, at its card count, with its RAM peak.
+func lastRun(j *Job, platform string, cards int) (Run, bool) {
+	if j == nil {
+		return Run{}, false
+	}
+	key := func(p string) string {
+		if f := strings.Split(p, "/"); len(f) == 4 {
+			return f[0] + "/" + f[2] + "/" + f[3]
+		}
+		return p
+	}
+	for i := len(j.History) - 1; i >= 0; i-- {
+		if r := j.History[i]; key(r.Platform) == key(platform) && max(1, r.Cards) == max(1, cards) {
+			return r, true
+		}
+	}
+	return Run{}, false
 }
 
 // usage is an attempt's sample in a pool; only the worker's current session
@@ -209,12 +259,15 @@ func (c *checker) usage(m *Machine, pl *Pool, a *Attempt) Usage {
 	return pl.Usage[AttemptKey{j.ID, a.Number}]
 }
 
-// production (MY-50, MY-56, MY-59): production is never stopped for
+// production (MY-26, MY-50, MY-56, MY-59): production is never stopped for
 // lower-tier work, a release stops only lower tiers, a rank reclaim or a
-// move never takes production for batch work, work production has stopped
-// twice keeps its stop grace, a memory stop takes production only beside
-// another started production attempt and only when it can resume, and no
-// lower-tier work joins a card a higher tier holds.
+// move never takes production for batch work, a move serves a recorded hard
+// requirement and moves saved portable work to a machine it resumes on, work
+// production has stopped twice keeps its stop grace, a memory stop takes
+// production only beside another started production attempt in the same
+// pool and only when it can resume, on CUDA and XPU no work joins a card
+// another tier holds, and production that lower tiers keep waiting gets
+// their room.
 func (c *checker) production(p Plan) {
 	tier := func(j *Job) int { return c.s.Policy.tierIndex(j.Project, j.Class) }
 	for _, st := range p.Stops {
@@ -237,16 +290,21 @@ func (c *checker) production(p Plan) {
 			if d == nil || v.Class == "production" && d.Class != "production" || tier(v) < tier(d) {
 				c.fail("production", "MY-50", "move stops %s (%s) for %s", st.Job, v.Class, st.For)
 			}
+			c.move(st, v, d)
 		case "memory":
-			if v.Class == "production" {
+			if v.Class == "production" && a != nil {
+				// The cohort is the started production attempts in the short
+				// pool: the RAM pool holds every attempt on the machine, a
+				// card's pool only those on that card.
+				card, onCard := strings.CutPrefix(st.Pool, "card/")
 				cohort := 0
 				for _, o := range c.live(st.Machine) {
-					if j := c.owner(o); j != nil && j.Class == "production" && !o.Started.IsZero() {
+					if j := c.owner(o); j != nil && j.Class == "production" && !o.Started.IsZero() && (!onCard || slices.Contains(o.Devices, card)) {
 						cohort++
 					}
 				}
 				if !v.Resumable || cohort < 2 {
-					c.fail("production", "MY-59", "memory stop takes production %s (resumable %t, %d started production attempts)", st.Job, v.Resumable, cohort)
+					c.fail("production", "MY-59", "memory stop takes production %s from %s (resumable %t, %d started production attempts there)", st.Job, st.Pool, v.Resumable, cohort)
 				}
 			}
 		}
@@ -265,6 +323,16 @@ func (c *checker) production(p Plan) {
 			}
 		}
 	}
+	backend := func(machine, card string) string {
+		if m := c.machines[machine]; m != nil {
+			for _, k := range m.Cards {
+				if k.ID == card {
+					return k.Backend
+				}
+			}
+		}
+		return ""
+	}
 	for _, st := range p.Starts {
 		j := c.jobs[st.Job]
 		if j == nil || strings.HasSuffix(st.Platform, "/unified") {
@@ -272,12 +340,160 @@ func (c *checker) production(p Plan) {
 		}
 		for _, d := range st.Devices {
 			k := key{st.Machine, d}
-			if slices.ContainsFunc(tiers[k], func(t int) bool { return t < tier(j) }) {
-				c.fail("production", "MY-50", "%s (tier %d) joins a higher tier's card %s/%s", st.Job, tier(j), st.Machine, d)
+			isolates := backend(st.Machine, d) == "cuda" || backend(st.Machine, d) == "xpu"
+			if slices.ContainsFunc(tiers[k], func(t int) bool { return t < tier(j) || isolates && t != tier(j) }) {
+				c.fail("production", "MY-50", "%s (tier %d) joins card %s/%s held by tiers %v", st.Job, tier(j), st.Machine, d, tiers[k])
 			}
 			tiers[k] = append(tiers[k], tier(j))
 		}
 	}
+	c.progress(p)
+}
+
+// move is MY-26's move legality: the demand records a hard reason for a
+// requirement, and the mover is resumable with a verified checkpoint proven
+// on its destination, another available machine.
+func (c *checker) move(st Stop, v, d *Job) {
+	if d != nil && !slices.ContainsFunc(slices.Collect(maps.Keys(d.Needs.Reasons)), func(k string) bool {
+		hard := k == "host" || k == "device" || strings.HasPrefix(k, "backend:") || strings.HasPrefix(k, "os:") || strings.HasPrefix(k, "arch:")
+		return hard && strings.TrimSpace(d.Needs.Reasons[k]) != ""
+	}) {
+		c.fail("production", "MY-26", "move stops %s for %s, which records no hard reason", st.Job, st.For)
+	}
+	dest := c.machines[st.Destination]
+	switch {
+	case !v.Resumable || !v.Saved:
+		c.fail("production", "MY-26", "move stops %s with no verified checkpoint", st.Job)
+	case dest == nil || dest.ID == st.Machine || dest.Gone || dest.Silent || dest.Disabled:
+		c.fail("production", "MY-26", "move stops %s with no available destination (%q)", st.Job, st.Destination)
+	case !slices.ContainsFunc(v.Resume, func(r string) bool { return strings.HasPrefix(r+"/", dest.OS+"/"+dest.Arch+"/") }):
+		c.fail("production", "MY-26", "move stops %s for %s, where its checkpoint isn't proven", st.Job, dest.ID)
+	}
+}
+
+// progress (MY-56: "pause other projects or move them to other machines when
+// [production] needs to run so we don't spend time waiting"): a waiting
+// production job H the plan doesn't start must have room on its way. Stops
+// release in order: the work stopping now and this plan's other stops, then
+// this plan's stops for H. After each, Place starts what it can, and what it
+// starts for work that doesn't rank below H stays. H must start at one of
+// those steps, or else releasing every lower-tier attempt on a machine H can
+// run on, other than those inside their repeat-stop grace, must still not
+// start it.
+func (c *checker) progress(p Plan) {
+	tier := func(j *Job) int { return c.s.Policy.tierIndex(j.Project, j.Class) }
+	weight := func(j *Job) float64 {
+		if w := c.s.Policy.Projects[j.Project].Weight; w > 0 {
+			return w
+		}
+		return 1
+	}
+	below := func(a, b *Job) bool { return tier(a) > tier(b) || tier(a) == tier(b) && weight(a) < weight(b) }
+	acted := map[string]bool{}
+	for _, st := range p.Starts {
+		acted[st.Job] = true
+	}
+	for _, pr := range p.Prepares {
+		acted[pr.Job] = true
+	}
+	stopFor := map[string]string{}
+	for _, st := range p.Stops {
+		stopFor[st.Job] = st.For
+	}
+	none := func(*Job) bool { return false }
+	// without is the snapshot once the chosen attempts have released.
+	without := func(s Snapshot, gone func(j *Job, a *Attempt) bool) Snapshot {
+		out := project(s, nil, nil, nil, nil, c.now, c.now, false, time.Time{}, none)
+		machines := map[string]*Machine{}
+		for k := range out.Machines {
+			machines[out.Machines[k].ID] = &out.Machines[k]
+		}
+		out.Jobs = slices.DeleteFunc(out.Jobs, func(j Job) bool {
+			a := j.live()
+			if a == nil || machines[a.Machine] == nil || !gone(&j, a) {
+				return false
+			}
+			if m := machines[a.Machine]; a.Session == m.Session {
+				release(&m.RAM, AttemptKey{j.ID, a.Number})
+				for k := range m.Cards {
+					if slices.Contains(a.Devices, m.Cards[k].ID) {
+						release(&m.Cards[k].Pool, AttemptKey{j.ID, a.Number})
+					}
+				}
+			}
+			return true
+		})
+		return out
+	}
+	// step releases the chosen attempts and reports whether H starts, and the
+	// snapshot with the starts for work not below H in place.
+	step := func(s Snapshot, h *Job, gone func(j *Job, a *Attempt) bool) (bool, Snapshot) {
+		s = without(s, gone)
+		plan := Place(s, fixed(c.now))
+		if acts(plan, h.ID) {
+			return true, s
+		}
+		var kept []Start
+		for _, st := range plan.Starts {
+			if j := c.jobs[st.Job]; j != nil && !below(j, h) {
+				kept = append(kept, st)
+			}
+		}
+		return false, project(s, kept, nil, nil, nil, c.now, c.now, false, time.Time{}, none)
+	}
+	planned := project(c.s, p.Starts, p.Prepares, nil, nil, c.now, c.now, false, time.Time{}, none)
+	for i := range c.s.Jobs {
+		h := &c.s.Jobs[i]
+		if h.Class != "production" || acted[h.ID] || h.live() != nil || h.Paused || h.NeedsYou != "" || h.Upstream != "" {
+			continue
+		}
+		started, s := step(planned, h, func(j *Job, a *Attempt) bool {
+			by, stopped := stopFor[j.ID]
+			return a.Stopping || stopped && by != h.ID
+		})
+		if !started {
+			started, s = step(s, h, func(j *Job, _ *Attempt) bool { return stopFor[j.ID] == h.ID })
+		}
+		if started {
+			continue
+		}
+		if started, _ = step(s, h, func(j *Job, a *Attempt) bool {
+			protected := j.PreemptionCount >= 2 && !a.Started.IsZero() && c.now.Before(a.Started.Add(stopGrace))
+			return tier(j) > tier(h) && !protected && runsOn(h, c.machines[a.Machine])
+		}); started {
+			c.fail("production", "MY-56", "production %s waits while lower-tier work holds room it could start in, and nothing releasing frees it", h.ID)
+		}
+	}
+}
+
+// runsOn reports whether the machine could ever run the job: its pin and
+// targets allow it, and it has a card the job accepts, for accelerator work.
+func runsOn(j *Job, m *Machine) bool {
+	n := j.Needs
+	switch {
+	case m == nil || n.Pin.Machine != "" && n.Pin.Machine != m.ID || n.Pin.Target != "" && n.Pin.Target != m.OS+"/"+m.Arch:
+		return false
+	case len(n.Targets) > 0 && !slices.ContainsFunc(n.Targets, func(t Target) bool { return (t.OS == "" || t.OS == m.OS) && (t.Arch == "" || t.Arch == m.Arch) }):
+		return false
+	case len(n.Backends) == 0:
+		return true
+	}
+	return slices.ContainsFunc(m.Cards, func(c Card) bool {
+		return !c.Off && (n.Pin.Device == "" || n.Pin.Device == c.ID) && (slices.Contains(n.Backends, "any") || slices.Contains(n.Backends, c.Backend))
+	})
+}
+
+// release returns an attempt's resident footprint to a pool.
+func release(pl *Pool, key AttemptKey) {
+	u, ok := pl.Usage[key]
+	if !ok {
+		return
+	}
+	pl.Free += u.Footprint
+	if pl.Reading != nil {
+		*pl.Reading += u.Footprint
+	}
+	delete(pl.Usage, key)
 }
 
 // fencing: every stop names its victim's own session and attempt, nothing
@@ -477,6 +693,12 @@ func CheckRank(s Snapshot, starts []Start, prepares []Prepare, clock Clock) []Vi
 				}
 			}
 		}
+		// A machine H is cooling down on becomes eligible at a known time.
+		for _, until := range h.Needs.AvoidUntil {
+			if until.After(now) {
+				moments = append(moments, until)
+			}
+		}
 		slices.SortFunc(moments, func(a, b time.Time) int { return a.Compare(b) })
 		moments = slices.Compact(moments)
 		since := h.waitingSince()
@@ -542,12 +764,13 @@ func attemptEnd(j *Job, a *Attempt, now time.Time) (time.Time, bool) {
 }
 
 // project is the snapshot at moment t for the rank check. Attempts whose
-// measured end has come release what they hold. The starts run as attempts
-// begun now and leave once their measured duration has passed, and the
-// preparations hold their build turn. An eventual projection is the unknown
-// moment the work H waits for releases: every attempt that ranks at or
-// above H, began by since or has a measured end has released, and so have
-// the starts and preparations ahead of H, while those behind it still run.
+// measured end has come release what they hold. The starts run
+// as attempts begun now and leave once their measured duration has passed,
+// and the preparations hold their build turn. An eventual projection is the
+// unknown moment the work H waits for releases: every attempt that ranks at
+// or above H, began by since, has a measured end or is stopping has
+// released, and so have the starts and preparations ahead of H, while those
+// behind it still run.
 func project(s Snapshot, ahead []Start, aheadPrep []Prepare, behind []Start, behindPrep []Prepare, now, t time.Time, eventual bool,
 	since time.Time, waitedFor func(*Job) bool) Snapshot {
 	out := s
@@ -565,17 +788,6 @@ func project(s Snapshot, ahead []Start, aheadPrep []Prepare, behind []Start, beh
 		m.Preparing = slices.Clone(m.Preparing)
 		machines[m.ID] = m
 	}
-	credit := func(pl *Pool, key AttemptKey) {
-		u, ok := pl.Usage[key]
-		if !ok {
-			return
-		}
-		pl.Free += u.Footprint
-		if pl.Reading != nil {
-			*pl.Reading += u.Footprint
-		}
-		delete(pl.Usage, key)
-	}
 	out.Jobs = make([]Job, 0, len(s.Jobs))
 	for i := range s.Jobs {
 		j := s.Jobs[i]
@@ -589,14 +801,14 @@ func project(s Snapshot, ahead []Start, aheadPrep []Prepare, behind []Start, beh
 		if start.IsZero() {
 			start = a.Started
 		}
-		released := known && !end.After(t) || eventual && (known || !j.Unbounded && (!start.After(since) || waitedFor(&j)))
+		released := known && !end.After(t) || eventual && (known || a.Stopping || !j.Unbounded && (!start.After(since) || waitedFor(&j)))
 		if m := machines[a.Machine]; released && m != nil {
 			if a.Session == m.Session {
 				key := AttemptKey{j.ID, a.Number}
-				credit(&m.RAM, key)
+				release(&m.RAM, key)
 				for k := range m.Cards {
 					if slices.Contains(a.Devices, m.Cards[k].ID) {
-						credit(&m.Cards[k].Pool, key)
+						release(&m.Cards[k].Pool, key)
 					}
 				}
 			}
