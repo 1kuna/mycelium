@@ -236,8 +236,8 @@ func (a API) checkpointGenerationDownload(w http.ResponseWriter, r *http.Request
 		respond(w, nil, err)
 		return
 	}
-	owner, ok := r.Context().Value(fileStoreAttemptKey{}).(fileStoreAttempt)
-	if !ok || owner.Recovery {
+	_, ok := r.Context().Value(fileStoreAttemptKey{}).(fileStoreAttempt)
+	if !ok {
 		respond(w, nil, ErrStale)
 		return
 	}

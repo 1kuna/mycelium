@@ -358,9 +358,6 @@ func (q *Queue) applyWriteGroup(pending []*writeRequest) (group []*writeRequest)
 		if q.stopping.Load() {
 			err = queueStopping()
 		}
-		if err == nil {
-			q.releaseFileUploadMarkers()
-		}
 	}
 	if err == nil && audit != nil {
 		err = audit()

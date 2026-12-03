@@ -9,13 +9,28 @@ import (
 	"syscall"
 )
 
+// DownloadHooks let a caller measure and trace each phase of an input copy.
+type DownloadHooks struct {
+	Stage  func(string) func(error)
+	Offset func(int64)
+	Read   func(io.Reader) io.Reader
+	Write  func(io.Writer) io.Writer
+	Sync   func(func() error) error
+}
+
+func (h DownloadHooks) stage(name string) func(error) {
+	if h.Stage != nil {
+		return h.Stage(name)
+	}
+	return func(error) {}
+}
+
 type InputOptions struct {
 	Hooks              DownloadHooks
 	Original           os.FileInfo
 	ResumeUnidentified bool
 	Admit              func(int64) error
 	TryClone           bool
-	Buffer             []byte
 }
 
 // CopyInput imports a confined regular source into worker-local custody. The
@@ -117,7 +132,7 @@ func CopyInput(ctx context.Context, source *os.File, dest string, expected *Ref,
 	if h.Write != nil {
 		dst = h.Write(dst)
 	}
-	ref, err := ResumeCopy(ctx, dst, src, size, io.NewSectionReader(f, 0, offset), offset, input.Buffer)
+	ref, err := ResumeCopy(ctx, dst, src, size, io.NewSectionReader(f, 0, offset), offset)
 	finish(err)
 	finish = h.stage("sync")
 	sync := f.Sync

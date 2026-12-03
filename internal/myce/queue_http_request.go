@@ -163,7 +163,6 @@ func (q *Queue) measureRequests(next http.Handler, registered map[string]struct{
 		if requestID == "" {
 			requestID = ID()
 		}
-		r = r.WithContext(context.WithValue(r.Context(), fileCapacityRequestKey{}, requestID))
 		response := &requestResponse{ResponseWriter: w}
 		defer func() {
 			duration := time.Since(started)

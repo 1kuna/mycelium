@@ -18,8 +18,6 @@ import (
 	"syscall"
 	"testing"
 	"time"
-
-	"mycelium/internal/jobfiles"
 )
 
 func TestSharedQueueMemberReconcilesReleaseBeforeReplacement(t *testing.T) {
@@ -871,7 +869,7 @@ func proofSharedQueueReclaimRestoresLateMove(t *testing.T, store string) {
 	if err := a.renew(ctx, first, time.Minute, true); err != nil {
 		t.Fatal(err)
 	}
-	// Both uploads are past retention and publication grace.
+	// Both files are past retention.
 	at := clock.Now().Add(-2 * DefaultFileRetention)
 	write := func(content string) FileRef {
 		body := []byte(content)
@@ -885,37 +883,8 @@ func proofSharedQueueReclaimRestoresLateMove(t *testing.T, store string) {
 		return ref
 	}
 	unreferenced, kept := write("unreferenced shared bytes"), write("shared custody fixture")
-	if err := old.update(func() error {
-		old.s.JobInputUploads = map[string]time.Time{unreferenced.SHA256: at, kept.SHA256: at}
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-	moving, land := make(chan struct{}), make(chan struct{})
-	old.files.beforeTrash = func(entry string) {
-		if strings.HasPrefix(filepath.Base(entry), kept.SHA256) {
-			close(moving)
-			<-land
-		}
-	}
-	done := make(chan error, 1)
-	go func() { done <- old.reclaimJobFilesContext(context.Background(), true) }()
-	defer func() {
-		select {
-		case <-land:
-		default:
-			close(land)
-		}
-	}()
-	select {
-	case <-moving:
-	case err := <-done:
-		t.Fatalf("collector exited before moving eligible bytes: %v", err)
-	case <-time.After(10 * time.Second):
-		t.Fatal("collector did not reach the move")
-	}
-	// The old turn ends while its move is stalled, and the successor commits
-	// a reference to the bytes the move is about to hide.
+	// The old turn ends, and the successor commits a reference to bytes the
+	// old turn's sweep had already judged unreferenced.
 	if err := a.renew(ctx, first, 0, false); err != nil {
 		t.Fatal(err)
 	}
@@ -928,24 +897,24 @@ func proofSharedQueueReclaimRestoresLateMove(t *testing.T, store string) {
 	if _, err := next.Submit(s); err != nil {
 		t.Fatal(err)
 	}
-	close(land)
-	if err := <-done; err != nil {
+	// The stale sweep's move lands late; it only hides the bytes.
+	if err := os.Rename(old.files.blob(kept), filepath.Join(old.files.root, "trash", kept.SHA256+".late")); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Stat(next.files.blob(kept)); !os.IsNotExist(err) {
-		t.Fatalf("the late move did not land: %v", err)
+	if err := old.sweepFileStore(ctx); err != nil {
+		t.Fatal(err)
 	}
 	if err := next.files.verify(ctx, kept); err != nil {
 		t.Fatalf("a reader did not restore the committed input: %v", err)
 	}
-	if err := next.reclaimJobFilesContext(ctx, true); err != nil {
+	if err := next.sweepFileStore(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(next.files.blob(unreferenced)); !os.IsNotExist(err) {
 		t.Fatalf("unreferenced bytes were not purged: %v", err)
 	}
-	if entries, err := (jobfiles.Store{Dir: next.files.root}).TrashEntries(); err != nil || len(entries) != 0 {
-		t.Fatalf("trash entries remain: %v %v", entries, err)
+	if entries, _ := filepath.Glob(filepath.Join(next.files.root, "trash", "*")); len(entries) != 0 {
+		t.Fatalf("trash entries remain: %v", entries)
 	}
 	if err := next.files.verify(ctx, kept); err != nil {
 		t.Fatalf("the committed input lost its bytes: %v", err)

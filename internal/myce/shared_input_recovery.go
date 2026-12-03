@@ -71,14 +71,12 @@ func (q *Queue) sharedInputBlobRecoverable(ctx context.Context, ref FileRef) boo
 		clock: observationClock{q.clock.Now()}, fileRetention: capture.source.fileRetention,
 	}
 	var flags fileReferenceFlags
-	view.visitDurableFileReferences(true, nil, func(file FileRef, state fileReferenceFlags, owner FileKeepingReference) {
+	view.visitFileReferences(func(file FileRef, state fileReferenceFlags, owner FileKeepingReference) {
 		if file.SHA256 == ref.SHA256 {
 			flags |= state
 		}
 	})
-	_, marked := view.jobUploadMarker(ref.SHA256)
-	_, bundle := state.BundleUploads[ref.SHA256]
-	if flags&fileExpired != 0 || (marked || bundle) && flags&fileKept == 0 {
+	if flags&fileExpired != 0 {
 		return false
 	}
 	after, err := os.Lstat(path)
@@ -98,11 +96,15 @@ func (c Client) verifySharedInputBlob(ctx context.Context, ref FileRef) error {
 	}
 	path := sharedInputBlobRecoveryPath + "?hash=" + ref.SHA256 + "&size=" + strconv.FormatInt(ref.SizeBytes, 10)
 	c.singleAttempt = true
-	response, err := c.fileRequest(ctx, http.MethodHead, path, nil, nil, ref.SizeBytes)
+	response, err := c.fileRequest(ctx, http.MethodHead, path, nil, nil)
 	if err != nil {
 		return err
 	}
-	return fileResponse(response, http.StatusNoContent, c.clock().Now())
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusNoContent {
+		return fileTransferError(response, "file transfer failed", c.clock().Now())
+	}
+	return nil
 }
 
 // Retained declarations provide candidate locators, never deletion authority.

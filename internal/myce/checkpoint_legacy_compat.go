@@ -33,8 +33,7 @@ func (q *Queue) publishLegacyCheckpoint(ctx context.Context, p checkpointPublica
 			if ref.SizeBytes > 1<<20 {
 				return errors.New("checkpoint JSON metadata exceeds 1 MiB")
 			}
-			q.files.restoreMissing(ref.SHA256)
-			data, err := os.ReadFile(q.files.blob(ref))
+			data, err := readStoredFile(q.files, ref)
 			if err != nil {
 				return err
 			}
@@ -115,8 +114,7 @@ func verifyLocalFirstStore(store *FileStore, save FileCheckpoint) error {
 	if !ok || ref.SizeBytes > 1<<20 {
 		return checkpointRefusal("checkpoint_generation_invalid", "generation manifest missing")
 	}
-	store.restoreMissing(ref.SHA256)
-	data, err := os.ReadFile(store.blob(ref))
+	data, err := readStoredFile(store, ref)
 	if err != nil {
 		return err
 	}
@@ -134,8 +132,7 @@ func verifyLocalFirstStore(store *FileStore, save FileCheckpoint) error {
 		if name == generationMarker {
 			continue
 		}
-		store.restoreMissing(ref.SHA256)
-		data, err = os.ReadFile(store.blob(ref))
+		data, err = readStoredFile(store, ref)
 		if err != nil {
 			return err
 		}

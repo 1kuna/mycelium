@@ -3,133 +3,31 @@ package jobfiles
 import (
 	"context"
 	"crypto/rand"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"io"
 	"os"
 	"path/filepath"
-	"strings"
-	"syscall"
+
+	"mycelium/internal/filestore"
 )
 
 // FileRef identifies bytes independently of their name or owner.
-type FileRef struct {
-	SHA256    string `json:"sha256" yaml:"sha256"`
-	SizeBytes int64  `json:"size_bytes" yaml:"size_bytes"`
-}
+type FileRef = filestore.Ref
 
 type Ref = FileRef
 
-var ErrIntegrity = errors.New("file does not match its SHA-256 and size")
-var errNotRegular = errors.New("file must be regular")
+var ErrIntegrity = filestore.ErrIntegrity
+var errNotRegular = filestore.ErrNotRegular
 
-func (r FileRef) Validate() error {
-	hash, err := hex.DecodeString(r.SHA256)
-	if err != nil || len(hash) != sha256.Size || r.SHA256 != strings.ToLower(r.SHA256) || r.SizeBytes < 0 {
-		return errors.New("file requires lowercase SHA-256 and nonnegative size")
-	}
-	return nil
-}
+var (
+	OpenRegular = filestore.OpenRegular
+	Copy        = filestore.Copy
+	ResumeCopy  = filestore.ResumeCopy
+)
 
-// OpenRegular opens a regular file below a trusted root without following
-// symlinks in its path. The inode check also rejects a concurrent replacement.
-func OpenRegular(root *os.Root, name string) (*os.File, error) {
-	if !filepath.IsLocal(name) || name == "." || filepath.Clean(name) != name {
-		return nil, errors.New("file requires a clean relative name")
-	}
-	for parent := filepath.Dir(name); parent != "."; parent = filepath.Dir(parent) {
-		st, err := root.Lstat(parent)
-		if err != nil {
-			return nil, err
-		}
-		if !st.IsDir() {
-			return nil, errors.New("file ancestor is not a directory")
-		}
-	}
-	st, err := root.Lstat(name)
-	if err != nil {
-		return nil, err
-	}
-	if !st.Mode().IsRegular() {
-		return nil, errNotRegular
-	}
-	f, err := root.OpenFile(name, os.O_RDONLY|syscall.O_NONBLOCK, 0)
-	if err != nil {
-		return nil, err
-	}
-	opened, err := f.Stat()
-	if err != nil || !os.SameFile(st, opened) || st.Size() != opened.Size() {
-		return nil, errors.Join(errors.New("file changed while opening"), err, f.Close())
-	}
-	return f, nil
-}
-
-// Copy hashes the bytes it writes and checks cancellation between reads. It
-// reads at most one byte beyond size and never writes that byte.
-func Copy(ctx context.Context, dst io.Writer, src io.Reader, size int64) (Ref, error) {
-	return ResumeCopy(ctx, dst, src, size, nil, 0)
-}
-
-// ResumeCopy verifies the retained prefix together with the new bytes. The
-// caller positions src and dst at offset and supplies a reader at prefix zero.
-func ResumeCopy(ctx context.Context, dst io.Writer, src io.Reader, size int64, prefix io.Reader, offset int64, buffers ...[]byte) (Ref, error) {
-	if offset < 0 || offset > size || offset > 0 && prefix == nil {
-		return Ref{}, ErrIntegrity
-	}
-	h := sha256.New()
-	if offset > 0 {
-		if _, err := io.CopyN(h, cancelReader{ctx, prefix}, offset); err != nil {
-			return Ref{}, err
-		}
-	}
-	remaining := size - offset
-	reader := cancelReader{ctx, src}
-	var buf []byte
-	if len(buffers) != 0 && len(buffers[0]) != 0 {
-		buf = buffers[0]
-	}
-	n, err := io.CopyBuffer(io.MultiWriter(dst, h), io.LimitReader(reader, remaining), buf)
-	if err != nil {
-		return Ref{}, err
-	}
-	if n != remaining {
-		return Ref{}, errors.Join(ErrIntegrity, io.ErrUnexpectedEOF)
-	}
-	var next [1]byte
-	if _, err := io.ReadFull(reader, next[:]); err != io.EOF {
-		if err == nil {
-			err = ErrIntegrity
-		}
-		return Ref{}, err
-	}
-	return Ref{SHA256: hex.EncodeToString(h.Sum(nil)), SizeBytes: size}, ctx.Err()
-}
-
-type cancelReader struct {
-	ctx context.Context
-	src io.Reader
-}
-
-type copyProgressKey struct{}
-
-// WithCopyProgress reports successful reads to the owner of a long copy or
-// verification. Its existing context still controls cancellation.
+// WithCopyProgress reports successful reads to the owner of a long copy.
 func WithCopyProgress(ctx context.Context, progress func()) context.Context {
-	return context.WithValue(ctx, copyProgressKey{}, progress)
-}
-
-func (r cancelReader) Read(p []byte) (int, error) {
-	if err := r.ctx.Err(); err != nil {
-		return 0, err
-	}
-	n, err := r.src.Read(p)
-	if n > 0 {
-		if progress, ok := r.ctx.Value(copyProgressKey{}).(func()); ok {
-			progress()
-		}
-	}
-	return n, err
+	return filestore.WithProgress(ctx, progress)
 }
 
 // blobStore keeps blobs directly in Dir. The owner controls directory lifetime,

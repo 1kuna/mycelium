@@ -3,6 +3,8 @@ package myce
 import (
 	"context"
 	"fmt"
+	"strings"
+	"unicode"
 )
 
 type ResizeJobsRequest struct {
@@ -88,4 +90,8 @@ func (q *Queue) ResizeJobs(ctx context.Context, req ResizeJobsRequest) (ResizeJo
 		return ResizeJobsReceipt{}, err
 	}
 	return receipt, nil
+}
+
+func recoveryText(s string) bool {
+	return strings.TrimSpace(s) != "" && !strings.ContainsFunc(s, unicode.IsControl)
 }

@@ -13,7 +13,6 @@ import (
 // Count verified blobs and acknowledged tus offsets once per digest.
 // Never put local paths, blob digests, URLs or transport error text in reports.
 type publicationProgress struct {
-	timing    uploadTiming // Measured queue service shared by this result's files.
 	mu        sync.Mutex
 	sequence  uint64
 	active    map[uint64]publicationOperation
@@ -23,6 +22,7 @@ type publicationProgress struct {
 	failure   string
 	workerPublicationTimings
 	ready, uploadStart, uploadEnd time.Time
+	accepted                      time.Time // Last upload bytes the queue accepted.
 }
 
 type publicationOperation struct {
@@ -120,7 +120,9 @@ func (p *publicationProgress) uploadProgress() time.Time {
 	if p == nil {
 		return time.Time{}
 	}
-	return p.timing.lastProgress()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.accepted
 }
 
 func (p *publicationProgress) confirm(ref FileRef) {
@@ -139,6 +141,9 @@ func (p *publicationProgress) confirm(ref FileRef) {
 }
 
 func (p *publicationProgress) acceptOffset(ref FileRef, offset int64, now time.Time) {
+	if p == nil {
+		return
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if _, published := p.published[ref.SHA256]; published {
@@ -153,6 +158,7 @@ func (p *publicationProgress) acceptOffset(ref FileRef, offset int64, now time.T
 	case offset > u.offset:
 		u.offset, u.advanced = offset, now
 		p.failure = ""
+		p.accepted = now
 	}
 	if p.uploads == nil {
 		p.uploads = map[string]publicationUpload{}

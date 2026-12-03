@@ -42,6 +42,9 @@ func RefOf(data []byte) Ref {
 	return Ref{SHA256: hex.EncodeToString(sum[:]), SizeBytes: int64(len(data))}
 }
 
+// ValidName reports a clean, portable relative file name.
+func ValidName(name string) bool { return relativeName(name) }
+
 func relativeName(name string) bool {
 	return name != "" && name != "." && name != ".." && !path.IsAbs(name) &&
 		path.Clean(name) == name && !strings.HasPrefix(name, "../") && !strings.ContainsAny(name, "\\\x00:")

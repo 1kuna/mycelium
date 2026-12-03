@@ -176,7 +176,6 @@ func (c RuntimeCause) String() string {
 		return jobContainerEscape + ": " + nativeContainerGuidance
 	}
 	text := c.Operation + ": " + c.Class
-	text += capacityText(&c)
 	if e := safeCheckpointStorage(c.CheckpointStorage); c.Operation == "checkpoint" && e != nil {
 		text += "; " + e.String()
 	}
@@ -358,9 +357,6 @@ func safeRuntimeCause(c *RuntimeCause) *RuntimeCause {
 	if c.Operation == "outputs" && safeFinalization(c.Finalization) != nil {
 		classes[c.Finalization.Error] = true
 	}
-	if c.Operation == "outputs" && safeFileCapacity(c) != nil {
-		classes["http_error"] = true
-	}
 	classes["host_unavailable"] = c.Operation == "launch"
 	classes[jobContainerEscape] = c.Operation == "launch"
 	classes[errNativeNamespaceAnchor.Error()] = c.Operation == "launch"
@@ -428,9 +424,6 @@ func safeRuntimeCause(c *RuntimeCause) *RuntimeCause {
 	out.FileCapacity = nil
 	out.Predicate, out.Reason = "", ""
 	out.LaunchRefusal = ""
-	if e := safeFileCapacity(c); e != nil && c.Operation == "outputs" && (c.Class == "http_error" || c.Class == "limit_exceeded") {
-		out.FileCapacity, out.Predicate = e, c.Predicate
-	}
 	if reason := launchPredicateMessages[c.Predicate]; reason != "" {
 		out.Predicate, out.Reason = c.Predicate, reason
 	}

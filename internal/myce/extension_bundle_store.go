@@ -8,11 +8,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
-	"os"
-	"path/filepath"
-
-	"mycelium/internal/jobfiles"
 )
 
 // Bundle maps use the same canonical JSON as Extension.Digest. The existing
@@ -40,16 +37,9 @@ func (s *FileStore) freezeFiles(files *map[string][]byte, ref **FileRef, digest 
 		*files, *ref = nil, &next
 		return nil
 	}
-	// Share tus's per-identity fence: an existing PATCH must not complete
-	// import promotion between our missing check and eligibility enrollment.
-	// Creation precedes the identity lock, matching tus POST-with-upload order.
-	// Neither lock holds q.mu; an active transfer can still finish publication.
-	finish, err := s.beginCreation(requestContext(contexts), next.SHA256)
-	if err != nil {
-		return err
-	}
-	defer finish()
-	lock, err := s.uploadLocker.NewLock(next.SHA256)
+	// Hold the digest's upload lock so a concurrent upload of the same bytes
+	// cannot interleave. Neither lock holds q.mu.
+	lock, err := s.locks.NewLock(next.SHA256)
 	if err != nil {
 		return err
 	}
@@ -57,39 +47,12 @@ func (s *FileStore) freezeFiles(files *map[string][]byte, ref **FileRef, digest 
 		return err
 	}
 	defer lock.Unlock()
-	err = s.verify(context.Background(), next)
-	missing := os.IsNotExist(err)
-	if err != nil {
-		ctx := context.WithValue(requestContext(contexts), fileStoreOrdinaryKey{}, true)
-		view := s.snapshotCapacity(ctx)
-		_, e := s.admitCreation(ctx, view, next)
-		view.release()
-		if e != nil {
-			return e
-		}
-	}
-	if s.recordBundle != nil {
-		if e := s.recordBundle(next.SHA256, missing, requestContext(contexts)); e != nil {
-			return e
-		}
+	if s.Has(next) == nil {
+		err = s.Touch(next.SHA256)
+	} else if err = s.Put(requestContext(contexts), next, bytes.NewReader(data)); err == nil {
+		s.stored.Add(uint64(next.SizeBytes))
 	}
 	if err != nil {
-		s.uploadFilesMu.Lock()
-		defer s.uploadFilesMu.Unlock()
-		blobs := jobfiles.Store{Dir: s.root}
-		if err := blobs.Put(requestContext(contexts), jobfiles.Ref(next), bytes.NewReader(data)); err != nil {
-			return err
-		}
-		s.changed(next.SHA256) // Inside the fence, like the allocation.
-		s.noteAllocation(next.SHA256, uint64(next.SizeBytes))
-	}
-	if err = s.verify(context.Background(), next); err != nil {
-		return err
-	}
-	if err = s.refreshBlob(s.blob(next)); err != nil {
-		return err
-	}
-	if err = s.syncDir(filepath.Join(s.root, "blobs")); err != nil {
 		return err
 	}
 	if verified != nil {
@@ -133,8 +96,12 @@ func (s *FileStore) hydrateFiles(files *map[string][]byte, ref *FileRef) error {
 	if err := ref.Validate(); err != nil {
 		return err
 	}
-	s.restoreMissing(ref.SHA256)
-	data, err := os.ReadFile(s.blob(*ref))
+	f, err := s.Open(*ref)
+	if err != nil {
+		return err
+	}
+	data, err := io.ReadAll(f)
+	f.Close()
 	if err != nil {
 		return err
 	}

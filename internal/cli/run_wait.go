@@ -85,7 +85,7 @@ func (a CLI) FollowRunJob(ctx context.Context, c myce.Client, j *myce.Job, proje
 			fmt.Fprintf(a.Err, "%s declared no outputs; nothing to fetch\n", j.ID)
 			return nil
 		}
-		if err = RetryResult(ctx, c, j.ID, outDir, 0, "", a.Err); err != nil {
+		if err = RetryResult(ctx, c, j.ID, outDir, 0, a.Err); err != nil {
 			if ctx.Err() != nil {
 				return DetachRunJob(id, project, key)
 			}

@@ -401,7 +401,8 @@ func (s *Store) appendUpload(ctx context.Context, info tus.FileInfo, body io.Rea
 	if err != nil {
 		return info.Offset, nil, err
 	}
-	src := contextReader{ctx, body}
+	// The body's reads are network progress, not reads of stored bytes.
+	src := contextReader{context.WithValue(ctx, progressKey{}, nil), body}
 	remaining := info.Size - info.Offset
 	n, readErr := io.Copy(io.MultiWriter(io.NewOffsetWriter(f, info.Offset), h), io.LimitReader(src, remaining))
 	if readErr == nil && n == remaining {
