@@ -97,6 +97,7 @@ func TestFanOutParentShowsDiskHeadroom(t *testing.T) {
 	q, clock := fixture(t)
 	parent := &Job{ID: "stage", State: "queued", Spec: demandStage(), Queued: clock.Now(), WaitingSince: clock.Now(), FanOut: &FanOutProgress{}}
 	parent.Spec.FanOut = &FanOut{Pieces: []FanOutPiece{{Key: "a"}, {Key: "b"}}}
+	parent.Completion = &CompletionState{WebhookTarget: "orch"}
 	if err := q.update(func() error { q.putJob(parent.ID, parent); return nil }); err != nil {
 		t.Fatal(err)
 	}
@@ -146,7 +147,14 @@ func TestFanOutParentShowsDiskHeadroom(t *testing.T) {
 	// next piece, as before #2655.
 	roomy := machine("roomy", "xpu")
 	roomy.DiskVolumes = []DiskVolume{demandVolume(4*demandJobNeed+cacheFreeFloor(demandVolumeTotal), clock.Now())}
-	if got := check(t, q, roomy, nil).Job; got == nil || got.Batch == nil || got.Batch.Parent != parent.ID {
-		t.Fatalf("a host with room did not take the next piece: %+v", got)
+	child := check(t, q, roomy, nil).Job
+	if child == nil || child.Batch == nil || child.Batch.Parent != parent.ID {
+		t.Fatalf("a host with room did not take the next piece: %+v", child)
+	}
+	q.mu.RLock()
+	binding := q.s.Jobs[child.ID].Completion
+	q.mu.RUnlock()
+	if binding != nil {
+		t.Fatal("piece created at assignment inherited the parent receiver")
 	}
 }

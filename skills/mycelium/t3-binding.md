@@ -30,8 +30,10 @@ A name that isn't registered for the project is refused at submission.
 
 ## On a wake
 
-The queue posts each terminal job event and T3 wakes the bound thread. The
-event carries `delivery_id`, `job_id`, `key`, `status` and
+T3 wakes the bound thread once per submitted job. For a job with pieces, the
+queue sends only the parent job's final status after its pieces settle.
+Individual pieces and intermediate attempts never wake the thread.
+The event carries `delivery_id`, `job_id`, `key`, `status` and
 `result_reference`. Deduplicate on `delivery_id` and fetch verified output
 with `myce result JOB_ID --out DIR`. Keep the same target and key on a
 replay.

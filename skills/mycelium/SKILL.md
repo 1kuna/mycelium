@@ -163,8 +163,9 @@ has the rest. Checkpoints hold job progress only, not results or caches.
 
 Submit with `--notify` to your orchestrator's notifier and hand back with the job IDs. Workers never wait on, tail or re-check a running job.
 
-The queue sends completion to the receiver your project registered with
-`myce notify set` ([T3 webhook binding](t3-binding.md)). [Waiting](references/waiting.md#wait)
+The queue sends one completion event per submitted job, after its pieces
+settle, to the receiver your project registered with `myce notify set`
+([T3 webhook binding](t3-binding.md)). [Waiting](references/waiting.md#wait)
 covers interactive use and stalled calls.
 
 ## 5. Status and holds
