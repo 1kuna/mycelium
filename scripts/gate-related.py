@@ -88,6 +88,12 @@ INCIDENT_TESTS = {
                                   'jobfiles_worker.go', 'queue.go', 'worker.go', 'worker_attempts.go',
                                   'worker_recovery.go'),  # #2636
 }
+# Real workers move, refuse, restart and end attempts in these scenarios
+# (plan item 7b); the worker's launch and stop sources select them.
+INCIDENT_TESTS['worker_move_scenario_test.go'] = (
+    'attempt_move.go', 'availability.go', 'events.go', 'owner_freeze.go', 'process_tree.go',
+    'worker.go', 'worker_attempts.go', 'worker_custodian.go', 'worker_recovery.go',
+    'worker_restart.go', 'worker_sleep.go')
 for _consumer, _sources in INCIDENT_TESTS.items():
     for _source in _sources:
         _key = f'internal/myce/{_source}'
