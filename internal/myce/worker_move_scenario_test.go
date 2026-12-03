@@ -25,7 +25,9 @@ const moveSaveEvery = 20 // counter steps between the job's own periodic saves
 // moveJobScript counts, saves every moveSaveEvery steps and saves again when
 // asked to stop. Each attempt records its PID, the counter it resumed from and
 // the counter when it was asked to stop. A background child shares its
-// session, so an orphan after the attempt ends is observable.
+// session, so an orphan after the attempt ends is observable. Attempt numbers
+// say nothing about moves: a launch the queue refuses before the command runs
+// (stale owner evidence on a loaded host, say) still takes a number.
 var moveJobScript = `
 import os
 import subprocess
@@ -41,8 +43,8 @@ assert "MYCE_TOKEN" not in os.environ
 checkpoint = Checkpoint()
 saved = checkpoint.load_files()
 n = int((saved / "n").read_text()) if saved is not None else 0
-if attempt != "1":
-    target = n + 5  # a moved job finishes soon after it resumes
+if saved is not None:
+    target = n + 5  # a moved job finishes soon after it resumes from its save
 child = subprocess.Popen(["sleep", "600"])
 (root / ("child-" + attempt)).write_text(str(child.pid))
 (root / ("start-" + attempt)).write_text("%d %d" % (os.getpid(), n))
@@ -344,9 +346,9 @@ func TestScenarioWorkerMove(t *testing.T) {
 		t.Run(tc.cause, func(t *testing.T) {
 			f := newMoveFleet(t)
 			j := f.submitMoving(1 << 30)
+			f.saved(j.ID)
 			first := f.running(j.ID, "fake-1")
 			pid, child, _ := f.started(first.Attempt)
-			f.saved(j.ID)
 			f.peerReturns()
 			tc.trigger(f, first)
 			f.finished(first, pid, child, 0, false)
@@ -361,9 +363,9 @@ func TestScenarioWorkerMove(t *testing.T) {
 func TestScenarioWorkerMoveOwnerReturn(t *testing.T) {
 	f := newMoveFleet(t)
 	j := f.submitMoving(1 << 30)
+	f.saved(j.ID)
 	first := f.running(j.ID, "fake-1")
 	pid, child, _ := f.started(first.Attempt)
-	f.saved(j.ID)
 	f.peerReturns()
 	touched := time.Now()
 	f.owner["fake-1"].Store(true)
@@ -379,9 +381,9 @@ func TestScenarioWorkerMoveOwnerReturn(t *testing.T) {
 func TestScenarioWorkerMoveSleep(t *testing.T) {
 	f := newMoveFleet(t)
 	j := f.submitMoving(1 << 30)
+	f.saved(j.ID)
 	first := f.running(j.ID, "fake-1")
 	pid, child, _ := f.started(first.Attempt)
-	f.saved(j.ID)
 	f.peerReturns()
 	f.mu.Lock()
 	notify := f.sleep["fake-1"]
@@ -411,12 +413,14 @@ func TestScenarioWorkerLaunchRefusalReleases(t *testing.T) {
 	})
 	j := f.submitMoving(5)
 	var refused Job
+	var attempt int
 	await(t, func() bool {
 		refused = f.job(j.ID)
 		for _, o := range refused.AttemptHistory {
 			if o.Machine == "fake-1" && o.ExecutionCause != nil && o.ExecutionCause.Operation == "launch" {
 				for _, c := range refused.Copies {
 					if c.Attempt == o.Attempt && c.Machine == "fake-1" && c.ReleaseConfirmed {
+						attempt = o.Attempt
 						return true
 					}
 				}
@@ -424,7 +428,7 @@ func TestScenarioWorkerLaunchRefusalReleases(t *testing.T) {
 		}
 		return false
 	})
-	if _, ok := f.read("start-1"); ok || refused.Losses != 0 {
+	if _, ok := f.read("start-" + strconv.Itoa(attempt)); ok || refused.Losses != 0 {
 		t.Fatalf("a refused launch ran or charged the job: losses=%d", refused.Losses)
 	}
 	refuse.Store(false)
@@ -442,8 +446,8 @@ func TestScenarioWorkerLaunchRefusalReleases(t *testing.T) {
 func TestScenarioWorkerEndLeavesNoOrphans(t *testing.T) {
 	f := newMoveFleet(t)
 	j := f.submitMoving(1 << 30)
-	f.running(j.ID, "fake-1")
-	pid, child, _ := f.started(1)
+	first := f.running(j.ID, "fake-1")
+	pid, child, _ := f.started(first.Attempt)
 	if err := f.d.Queue.Cancel(j.ID); err != nil {
 		t.Fatal(err)
 	}
@@ -492,9 +496,9 @@ func TestScenarioWorkerRestartAdoptsAttempt(t *testing.T) {
 	restart, restarting := context.WithCancel(context.Background())
 	stop, done := laptop(restart)
 	j := f.submitMoving(1 << 30)
+	f.saved(j.ID)
 	first := f.running(j.ID, "laptop")
 	pid, child, _ := f.started(first.Attempt)
-	f.saved(j.ID)
 	restarting()
 	var runErr error
 	await(t, func() bool {
