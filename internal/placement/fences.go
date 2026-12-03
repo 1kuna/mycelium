@@ -24,6 +24,10 @@ type fence struct {
 	need     demand
 	cards    []string // The cards it will take at its start.
 	held     int      // The machine's holders when it was made: the work it waits for.
+	// stuck: it fits behind the heads above it only once one of them ends,
+	// so it takes no room in another head's forecast (seed 349: two heads on
+	// one card held whole both took the cores at the unknown moment).
+	stuck bool
 }
 
 type demand struct {
@@ -106,9 +110,9 @@ type view struct {
 // its need. At never, the unknown moment the work the head waits for
 // releases, that work has released: the first held holders that rank at or
 // above the head or began by the time it began waiting. So has every earlier
-// attempt with a measured end, while lower-ranked backfill begun beside the
-// head still runs. Each head above (with outranking, only those that outrank
-// the head) takes its need from its own start on.
+// attempt with a measured end and all work stopping, while lower-ranked
+// backfill begun beside the head still runs. Each head above (with outranking, only those that outrank
+// the head) takes its need from its own start on (fence.start).
 func (p *pass) project(r *room, t time.Time, head *Job, releasing, outranking bool, above, held int) view {
 	releasing = releasing || !t.Before(p.now.Add(stopGrace))
 	v := view{ram: r.capped(), cores: r.cores, slots: r.slots, cardSlack: make(map[string]float64, len(r.cards)),
@@ -125,7 +129,7 @@ func (p *pass) project(r *room, t time.Time, head *Job, releasing, outranking bo
 		known := !h.end.IsZero()
 		released := known && !h.end.After(t) || releasing && h.stopping
 		if t.Equal(never) {
-			released = known && !h.pass || i < held && !h.job.Unbounded && (h.pass || !p.outranks(head, h.job) || !h.start.After(head.waitingSince()))
+			released = known && !h.pass || h.stopping || i < held && !h.job.Unbounded && (h.pass || !p.outranks(head, h.job) || !h.start.After(head.waitingSince()))
 		}
 		if !released {
 			v.busy = true
@@ -153,11 +157,34 @@ func (p *pass) project(r *room, t time.Time, head *Job, releasing, outranking bo
 		case f.claim && releasing && f.job != head:
 			claimed[f.job] = true
 			v.add(r, f)
-		case !f.claim && !claimed[f.job] && !f.at.After(t) && (!outranking || p.outranks(f.job, head)):
+		case !f.claim && !f.stuck && !claimed[f.job] && !f.start().After(t) && !f.ended(t) && (!outranking || p.outranks(f.job, head)):
 			v.add(r, f)
 		}
 	}
 	return v
+}
+
+// start is when a head takes its room in another head's forecast: behind
+// every head above it, equal ranks included, when that is known (seed 12516:
+// equal-rank heads forecast at their own earliest starts all took the same
+// cores at once), or else its earliest start.
+func (f fence) start() time.Time {
+	if !f.late.IsZero() {
+		return f.late
+	}
+	return f.at
+}
+
+// ended reports whether a head started at a known moment with a measured run
+// has finished by t, as a holder with a measured end has: by then, or at
+// never (seed 12516: heads above a first run that needs the machine alone
+// kept it forever, so it had no head and lower work started past it).
+func (f fence) ended(t time.Time) bool {
+	start := f.start()
+	if !f.need.durationKnow || start.Equal(never) {
+		return false
+	}
+	return t.Equal(never) || !start.Add(f.need.duration).After(t)
 }
 
 // add takes a head's need from the projection.
@@ -264,9 +291,11 @@ func (p *pass) earliest(r *room, need demand, head *Job, outranking bool, from t
 		ok := true
 		for i, f := range r.fences {
 			// Started then, it must leave each head above that arrives while it
-			// still runs that head's need.
-			if !f.claim && f.at.After(t) && (!outranking || p.outranks(f.job, head)) && (!need.durationKnow || t.Equal(never) || f.at.Before(t.Add(need.duration))) {
-				w := p.project(r, f.at, f.job, false, outranking, i, f.held)
+			// still runs that head's need. A head waiting on a release with no
+			// known moment may arrive at any time (seed 349).
+			at := f.start()
+			if !f.claim && !f.stuck && at.After(t) && (!outranking || p.outranks(f.job, head)) && (!need.durationKnow || t.Equal(never) || at.Equal(never) || at.Before(t.Add(need.duration))) {
+				w := p.project(r, at, f.job, false, outranking, i, f.held)
 				w.add(r, own)
 				if !w.fits(r, f.need) {
 					ok = false
@@ -313,6 +342,16 @@ func (p *pass) allows(i int, j *Job, rt *route) bool {
 		}
 		v := p.project(r, t, f.job, false, outranking, i, f.held)
 		p.occupy(&v, j, rt)
+		// Claims made after the head passed it, and run beside it once
+		// their stops have released: lower work leaves it its need beside
+		// them too (seed 8508).
+		if !t.Before(p.now.Add(stopGrace)) {
+			for _, c := range r.fences[i+1:] {
+				if c.claim && c.job != j {
+					v.add(r, c)
+				}
+			}
+		}
 		if !v.fits(r, f.need) {
 			return false
 		}
@@ -325,7 +364,10 @@ func (p *pass) allows(i int, j *Job, rt *route) bool {
 		}
 		return true
 	}
-	return keeps(f.at, true) && (f.late.IsZero() || f.late.Equal(f.at) || keeps(f.late, false))
+	// Behind every head above, equal ranks included, it starts at its later
+	// start, or at its earliest when that is the same (seed 4537: equal heads
+	// each kept their own room but not all of theirs together).
+	return keeps(f.at, true) && (f.stuck || keeps(f.start(), false))
 }
 
 // outranks is MY-70's rank: a higher tier, or the same tier and a higher
@@ -376,7 +418,7 @@ func (p *pass) fence(j *Job) {
 			}
 			o.late, o.lateCards, o.behind = p.earliest(r, o.need, j, false, from)
 			if best == nil || cmp.Or(o.at.Compare(best.at), prefer(o.behind, best.behind), cmp.Compare(o.late.Sub(o.at), best.late.Sub(best.at))) < 0 ||
-				o.at.Equal(best.at) && o.behind == best.behind && o.late.Sub(o.at) == best.late.Sub(best.at) && p.better(j, rt, best.rt) {
+				o.at.Equal(best.at) && o.behind == best.behind && o.late.Sub(o.at) == best.late.Sub(best.at) && p.better(j, rt, best.rt, true) {
 				best = &o
 			}
 		}
@@ -385,7 +427,7 @@ func (p *pass) fence(j *Job) {
 		return
 	}
 	r := best.rt.r
-	f := fence{job: j, strict: best.need.whole, at: best.at, need: best.need, cards: best.cards, held: len(r.holders)}
+	f := fence{job: j, strict: best.need.whole, at: best.at, need: best.need, cards: best.cards, held: len(r.holders), stuck: !best.behind}
 	if best.behind && best.late.After(best.at) {
 		f.late, f.cards = best.late, best.lateCards
 	}
@@ -460,7 +502,48 @@ func (p *pass) release(j *Job, routes map[*room]*route, reasons map[*room]Reason
 		p.stop(plan, best, h, Stop{Cause: "priority", For: j.ID})
 	}
 	p.claim(j, best, rt)
+	p.prune(best, plan)
 	return best
+}
+
+// prune drops a release made earlier in this pass on the machine that a
+// later one made redundant: every claim there still fits without it (seed
+// 4588: production stopped 1 GiB for its own need, then the next claim
+// stopped 10 GiB that covered both).
+func (p *pass) prune(r *room, plan *Plan) {
+	for k := len(plan.Stops) - 1; k >= 0; k-- {
+		st := plan.Stops[k]
+		if st.Cause != "priority" || st.Machine != r.m.ID {
+			continue
+		}
+		i := slices.IndexFunc(r.holders, func(h *holder) bool { return h.job.ID == st.Job && h.attempt == st.Attempt })
+		if i < 0 {
+			continue
+		}
+		h := r.holders[i]
+		h.stopping, h.stopCause, h.stopFor = false, "", ""
+		needed := false
+		for _, f := range r.fences {
+			if !f.claim {
+				continue
+			}
+			var gone []*holder
+			for _, g := range r.holders {
+				if g.stopping && !g.pass {
+					gone = append(gone, g)
+				}
+			}
+			if p.without(f.job, r, gone).Kind != "" {
+				needed = true
+				break
+			}
+		}
+		if needed {
+			h.stopping, h.stopCause, h.stopFor = true, st.Cause, st.For
+			continue
+		}
+		plan.Stops = slices.Delete(plan.Stops, k, k+1)
+	}
 }
 
 // choose is the queue's release selection (hostReleases) over the credited
@@ -655,7 +738,7 @@ func (p *pass) destination(h *holder, from *room) *route {
 		if r == from {
 			continue
 		}
-		if rt, reason := p.fit(&c, r); reason.Kind == "" && !rt.prepare && resumes(c.Resume, rt.platform) && (best == nil || p.better(&c, rt, best)) {
+		if rt, reason := p.fit(&c, r); reason.Kind == "" && !rt.prepare && resumes(c.Resume, rt.platform) && (best == nil || p.better(&c, rt, best, false)) {
 			best = rt
 		}
 	}
@@ -782,8 +865,10 @@ func (p *pass) stop(plan *Plan, r *room, h *holder, s Stop) {
 }
 
 // stoppable reports whether stopping attempts on the machine could clear the
-// job's wait there: it waits for room, or is kept only by claims made before
-// it, which stops can make room beside. A wait for another head stays.
+// job's wait there: it waits for room, or is kept by claims or heads above
+// it, which stops can make room beside (seed 8508: production kept only by an
+// equal-rank head's room starts once lower-tier work releases enough for
+// both). Which stops, if any, do is the release's choice.
 func (p *pass) stoppable(j *Job, r *room, reason Reason) bool {
 	if freedByStops(reason) {
 		return true
@@ -792,7 +877,7 @@ func (p *pass) stoppable(j *Job, r *room, reason Reason) bool {
 		return false
 	}
 	w := p.without(j, r, nil)
-	return w.Code == "ranked_ahead" || freedByStops(w)
+	return w.Kind == "" || w.Code == "ranked_ahead" || freedByStops(w)
 }
 
 // freedByStops reports whether stopping attempts there could clear the wait.
@@ -869,7 +954,75 @@ func (p *pass) freed(j *Job, r *room, gone []*holder) (*route, Reason) {
 			trial.reserve(f, charges[i])
 		}
 	}
-	return p.fit(j, trial)
+	rt, why := p.fit(j, trial)
+	if rt == nil || why.Kind != "" {
+		return rt, why
+	}
+	if f, ok := p.passes(j, r, rt, gone); !ok {
+		return rt, Reason{Kind: WaitingForRoom, Code: "ranked_ahead", Machine: r.m.ID, Detail: "kept for higher-ranked " + f.job.ID}
+	}
+	return rt, Reason{}
+}
+
+// claims reports whether the job has claimed room on any machine this pass.
+func (p *pass) claims(j *Job) bool {
+	return slices.ContainsFunc(p.rooms, func(r *room) bool {
+		return slices.ContainsFunc(r.fences, func(f fence) bool { return f.claim && f.job == j })
+	})
+}
+
+// passes reports whether the job, started on the route once the given
+// holders release at their stops' deadline, leaves each head above it on the
+// machine its need, as the pass after those stops checks when it starts the
+// job (seeds 1076, 8508). The heads were forecast with the holders running,
+// so each is forecast again with them stopping (seed 2499), behind the heads
+// above it, and checked from the deadline on: a head that starts sooner runs
+// beside the job from then. It returns the head it doesn't pass.
+func (p *pass) passes(j *Job, r *room, rt *route, gone []*holder) (fence, bool) {
+	for _, h := range gone {
+		if !h.stopping {
+			h.stopping = true
+			defer func() { h.stopping = false }()
+		}
+	}
+	deadline := p.now.Add(stopGrace)
+	there := *rt
+	there.r = r
+	// It starts at the deadline, not now: whether it ends before a head's
+	// start counts from then (seed 8550), so allows sees it running.
+	there.size.durationKnow = false
+	ends := func(t time.Time) bool {
+		return rt.size.durationKnow && !j.Unbounded && !(j.Resumable && len(j.Attempts) > 0) && !t.Equal(never) && !deadline.Add(rt.size.duration).After(t)
+	}
+	fences := r.fences
+	defer func() { r.fences = fences }()
+	for i, f := range fences {
+		// A job that claimed room starts in it once its stops release; the
+		// trial room already holds a claim here (seeds 305, 9355).
+		if f.claim || f.job == j || p.claims(f.job) {
+			continue
+		}
+		r.fences = fences[:i]
+		at, _, ok := p.earliest(r, f.need, f.job, true, time.Time{})
+		if !ok {
+			continue // It can't start here even then.
+		}
+		late, _, behind := p.earliest(r, f.need, f.job, false, time.Time{})
+		g := f
+		g.at, g.late, g.stuck = later(at, deadline), time.Time{}, !behind
+		if behind && late.After(at) {
+			g.late = later(late, deadline)
+		}
+		if ends(g.at) && (g.late.IsZero() || ends(g.late)) {
+			continue // It has ended by then.
+		}
+		r.fences = slices.Clone(fences)
+		r.fences[i] = g
+		if !p.allows(i, j, &there) {
+			return f, false
+		}
+	}
+	return fence{}, true
 }
 
 // reserve debits a claim's need from the room, as the start it will be, and

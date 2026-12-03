@@ -485,6 +485,17 @@ func TestPropertiesCatchIllegalStopsAndStarts(t *testing.T) {
 		bad:   func(Snapshot) Plan { return Plan{Stops: []Stop{stop("v", "b", "rank", "d")}} },
 		want:  check{"rank", "MY-70"},
 	}, {
+		name: "a rank stop inside the victim's starvation guard",
+		snap: func() Snapshot {
+			s := rank("low", "w4")
+			s.Jobs[0].Guard = 30 * time.Minute
+			return s
+		}(),
+		legal: rank("low", "w4"),
+		clock: late,
+		bad:   func(Snapshot) Plan { return Plan{Stops: []Stop{stop("v", "b", "rank", "d")}} },
+		want:  check{"rank", "MY-70"},
+	}, {
 		name: "three releases for a one-core need",
 		snap: func() Snapshot {
 			m := oneCore

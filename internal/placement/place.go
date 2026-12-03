@@ -202,7 +202,7 @@ func (p *pass) place(j *Job, plan *Plan) {
 		rt, reason := p.fit(j, r)
 		routes[r], reasons[r] = rt, reason
 		if reason.Kind == "" {
-			if (!capped || rt.prepare) && (best == nil || p.better(j, rt, best)) {
+			if (!capped || rt.prepare) && (best == nil || p.better(j, rt, best, false)) {
 				best = rt
 			}
 		} else if why.Kind == "" || weight(reason.Kind) > weight(why.Kind) {
@@ -250,10 +250,14 @@ func weight(k Wait) int {
 }
 
 // better is the queue's route order (compareRoutes) over the facts the
-// snapshot carries: the least scarce machine (MY-18, projectScarcity), a
+// snapshot carries: declared sizes that fit now, fewer jobs that can open
+// only there (C80), the least scarce machine (MY-18, projectScarcity), a
 // CPU route off a machine with cards, the measured faster route, a warm
 // shared-input cache, no preparation, the smaller machine, then its ID.
-func (p *pass) better(j *Job, a, b *route) bool {
+// For a start later (a head), the first two describe only the room now, so
+// the order starts from scarcity (seed 4845: a head steered off the machine
+// by this pass's openings was kept where Place didn't start it).
+func (p *pass) better(j *Job, a, b *route, later bool) bool {
 	runtime := func(rt *route) time.Duration {
 		if rt.size.durationKnow {
 			return rt.size.duration
@@ -268,7 +272,11 @@ func (p *pass) better(j *Job, a, b *route) bool {
 		return v
 	}
 	ra, rb := runtime(a), runtime(b)
-	return cmp.Or(prefer(a.hintsFit, b.hintsFit), cmp.Compare(p.openings[a.r.m.ID], p.openings[b.r.m.ID]), cmp.Compare(scarcity(a), scarcity(b)),
+	now := 0
+	if !later {
+		now = cmp.Or(prefer(a.hintsFit, b.hintsFit), cmp.Compare(p.openings[a.r.m.ID], p.openings[b.r.m.ID]))
+	}
+	return cmp.Or(now, cmp.Compare(scarcity(a), scarcity(b)),
 		prefer(ra > 0, rb > 0), cmp.Compare(ra, rb), prefer(warm(j, a.r.m), warm(j, b.r.m)),
 		prefer(!a.prepare, !b.prepare), cmp.Compare(a.r.m.MemoryTotal, b.r.m.MemoryTotal), cmp.Compare(a.r.m.ID, b.r.m.ID)) < 0
 }

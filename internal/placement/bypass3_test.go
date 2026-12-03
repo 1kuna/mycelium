@@ -88,12 +88,14 @@ func TestBypass3(t *testing.T) {
 		}
 	})
 	t.Run("two heads take two releases in rank order", func(t *testing.T) {
-		// #2680 round 1, finding 3: weight 4 takes card 0 at 60 s, so weight
-		// 3 needs card 1 at 120 s; a 180 s backfill there would delay it.
+		// #2680 round 1, finding 3: weight 4 takes card 0 at 60 s and runs
+		// past 120 s, so weight 3 needs card 1 at 120 s; a 180 s backfill
+		// there would delay it. (A weight 4 run ending at 120 s frees card 0
+		// for weight 3 then, and the backfill may run.)
 		m := xpuHost("h", 4, 4)
 		h0, h1 := runningOn(&m, "h0", "0", 4, time.Minute), runningOn(&m, "h1", "1", 4, 2*time.Minute)
 		back := queued("back", "low", 3, 3*time.Minute, "1")
-		jobs := []Job{h0, h1, queued("w4", "w4", 6, time.Minute, ""), queued("w3", "w3", 6, time.Minute, ""), back}
+		jobs := []Job{h0, h1, queued("w4", "w4", 6, 2*time.Minute, ""), queued("w3", "w3", 6, time.Minute, ""), back}
 		if got := plan(t, []Machine{m}, jobs...); len(got.Starts) != 0 {
 			t.Fatalf("a backfill took weight 3's release: %+v", got.Starts)
 		}

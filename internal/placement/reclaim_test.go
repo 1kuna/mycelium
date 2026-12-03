@@ -194,14 +194,21 @@ func TestRankReclaimGuardAndVictims(t *testing.T) {
 		}
 	})
 	t.Run("XPU work is never a victim", func(t *testing.T) {
-		m := Machine{ID: "x", OS: "linux", Arch: "amd64", Cores: 8, RAM: Pool{Free: 60, Capacity: 64},
-			Cards: []Card{{ID: "0", Backend: "xpu", Pool: Pool{Free: 0, Capacity: 16, Usage: map[AttemptKey]Usage{{"low", 1}: use(16)}}}}}
-		v := running("low", 1, 16, t0, xpuCard, "0")
-		v.Project = "low"
-		v.History = []Run{{Platform: xpuCard, RAM: 1, Card: 16, Took: time.Hour}}
-		d := Job{ID: "high", Project: "high", Needs: Needs{Backends: []string{"xpu"}}, History: []Run{{Platform: xpuCard, RAM: 1, Card: 16}}}
-		if got := Place(Snapshot{Machines: []Machine{m}, Jobs: []Job{v, d}, Policy: policy}, fixed(t0.Add(time.Hour))); len(got.Stops) != 0 {
-			t.Fatalf("%+v", got.Stops)
+		// The CUDA control reclaims, so only the backend keeps the XPU
+		// victim (an XPU stop has no safe kill deadline).
+		for _, backend := range []string{"cuda", "xpu"} {
+			platform := "linux/amd64/" + backend + "/discrete"
+			m := Machine{ID: "x", OS: "linux", Arch: "amd64", Cores: 8, RAM: Pool{Free: 60, Capacity: 64},
+				Cards: []Card{{ID: "0", Backend: backend, Pool: Pool{Free: 0, Capacity: 16, Usage: map[AttemptKey]Usage{{"low", 1}: use(16)}}}}}
+			v := running("low", 1, 16, t0, platform, "0")
+			v.Project, v.Needs.Backends = "low", []string{backend}
+			v.History = []Run{{Platform: platform, RAM: 1, Card: 16, Took: time.Hour}}
+			d := Job{ID: "high", Project: "high", QueuedAt: t0, Needs: Needs{Backends: []string{backend}},
+				History: []Run{{Platform: platform, RAM: 1, Card: 16, Took: time.Minute}}}
+			got := Place(Snapshot{Machines: []Machine{m}, Jobs: []Job{v, d}, Policy: policy}, fixed(t0.Add(time.Hour)))
+			if want := map[string]int{"cuda": 1, "xpu": 0}[backend]; len(got.Stops) != want {
+				t.Fatalf("%s: %+v", backend, got.Stops)
+			}
 		}
 	})
 }
