@@ -243,7 +243,7 @@ func (w Worker) copyDirectCheckpoint(ctx context.Context, j Job, p checkpointPub
 		Path: final, Stage: filepath.Join(filepath.Dir(final), ".delivery-"+filepath.Base(final)),
 		ReceiptName: deliveryReceiptName, Receipt: receipt, Files: p.Checkpoint.Files, Resume: true,
 		Open: func(_ context.Context, ref jobfiles.Ref) (*os.File, error) {
-			return openGenerationFile(local, names[ref], ref)
+			return openGenerationFile(local, jobfiles.SentName(names[ref]), ref)
 		},
 		SyncDir: syncDeliveryDirectory,
 	}

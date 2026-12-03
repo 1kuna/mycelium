@@ -27,7 +27,7 @@ func TestLegacyCheckpointInFlightCannotPublishAfterMigration(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	verified, resume := make(chan struct{}), make(chan struct{})
-	q.files.syncDir = func(string) error {
+	q.files.SyncDir = func(string) error {
 		close(verified)
 		select {
 		case <-resume:

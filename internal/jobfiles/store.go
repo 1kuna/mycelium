@@ -2,39 +2,34 @@
 package jobfiles
 
 import (
+	"mycelium/internal/filestore"
+
 	"context"
 	"crypto/rand"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"io"
 	"os"
 	"path/filepath"
-	"time"
 )
 
-type FileManifest map[string]FileRef
+type FileManifest = filestore.Manifest
 
 type Manifest = FileManifest
 
-func refForBytes(data []byte) Ref {
-	sum := sha256.Sum256(data)
-	return Ref{SHA256: hex.EncodeToString(sum[:]), SizeBytes: int64(len(data))}
+var ValidateManifest = filestore.ValidateManifest
+
+func relativeName(name string) bool {
+	_, err := ValidateManifest(Manifest{name: {SHA256: zeroDigest}})
+	return err == nil
 }
 
-// Store uses the queue's existing blobs and uploads directories. The same
-// verified blob operations also work on a worker's flat cache directory.
+const zeroDigest = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+func refForBytes(data []byte) Ref { return filestore.RefOf(data) }
+
+// Store is a worker's local copy of verified blobs under Dir/blobs.
 type Store struct {
 	Dir string
-}
-
-func OpenStore(root string) (Store, error) {
-	for _, dir := range []string{"blobs", "uploads", "trash"} {
-		if err := os.MkdirAll(filepath.Join(root, dir), 0700); err != nil {
-			return Store{}, err
-		}
-	}
-	return Store{Dir: root}, nil
 }
 
 func (s Store) blobs() blobStore {
@@ -45,39 +40,12 @@ func (s Store) Open(ctx context.Context, ref Ref) (*os.File, error) {
 	return s.blobs().Open(ctx, ref)
 }
 
-func (s Store) Put(ctx context.Context, ref Ref, src io.Reader) error {
-	return s.blobs().Put(ctx, ref, src)
-}
-
-func (s Store) openBlob(hash string) (*os.File, error) {
-	if err := (Ref{SHA256: hash}).Validate(); err != nil {
-		return nil, err
-	}
-	root, err := os.OpenRoot(s.blobs().Dir)
-	if err != nil {
-		return nil, err
-	}
-	defer root.Close()
-	return OpenRegular(root, hash)
-}
-
 func syncDir(root *os.Root, path string) error {
 	dir, err := root.Open(path)
 	if err != nil {
 		return err
 	}
 	return errors.Join(dir.Sync(), dir.Close())
-}
-
-func touch(root *os.Root, path string, at time.Time) error {
-	if err := root.Chtimes(path, at, at); err != nil {
-		return err
-	}
-	f, err := root.Open(path)
-	if err != nil {
-		return err
-	}
-	return errors.Join(f.Sync(), f.Close())
 }
 
 func writeRecord(root *os.Root, path string, data []byte) error {

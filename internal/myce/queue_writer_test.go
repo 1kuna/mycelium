@@ -506,28 +506,6 @@ func TestWriteGroupCancelledHistorySweepWritesNothing(t *testing.T) {
 	}
 }
 
-// An upload request cancelled while an earlier member of its group runs
-// answers cancelled and commits nothing.
-func TestWriteGroupSkipsUploadCancelledBeforeItsTurn(t *testing.T) {
-	q, clock := fixture(t)
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	claim := FileInputClaim{ID: "cancelled", Project: "test", At: clock.Now()}
-	errs := enqueueTogether(t, q,
-		func() error { return q.update(func() error { cancel(); return nil }) },
-		func() error {
-			return q.updateUploadRequest(ctx, func() error { q.editInputClaims(claim.ID)[claim.ID] = claim; return nil })
-		},
-	)
-	if errs[0] != nil || !errors.Is(errs[1], context.Canceled) {
-		t.Fatalf("errors = %v, want the upload cancelled", errs)
-	}
-	q = reopenQueue(t, q, clock)
-	if got, ok := q.s.FileInputClaims[claim.ID]; ok {
-		t.Fatalf("cancelled upload claim survived reopening: %+v", got)
-	}
-}
-
 // A later member's placement sees an exclusive-sharing restriction an
 // earlier member of its group learned.
 func TestWriteGroupMemberSeesEarlierLearnedSharing(t *testing.T) {

@@ -298,8 +298,6 @@ func environmentLock(recipes map[string]EnvironmentRecipe) *EnvironmentLock {
 }
 
 func (q *Queue) ConfigureEnvironments(c EnvironmentCatalog) error {
-	q.fileLifecycle.RLock()
-	defer q.fileLifecycle.RUnlock()
 	return q.update(func() error {
 		q.environmentRevision++
 		q.environments = c

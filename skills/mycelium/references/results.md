@@ -24,16 +24,9 @@ Outputs come back only through the queue: fetch them with `myce result`.
 `output_delivery: async_nas` was removed and is refused with
 `output_delivery_removed`. Don't write to the NAS from job code.
 
-## Retention and release
+## Retention
 
 Finished jobs' files are kept 72 hours by default, then return
 `result_expired`. Download what you need in that window. For large outputs,
 write to your project's own storage inside the job and return a small
-path/size/SHA-256 receipt. To free space early:
-
-```sh
-myce file holdings --project P
-myce file release plan --project P JOB_ID... > release-plan.json
-# review, then apply: irreversible
-myce file release apply --accept-expiry release-plan.json
-```
+path/size/SHA-256 receipt.

@@ -6,13 +6,26 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"path/filepath"
 	"strconv"
 	"testing"
 	"time"
 )
+
+// blobStatus reads a blob's metadata without refreshing its age.
+func (f *scenarioFleet) blobStatus(ref FileRef) int {
+	f.t.Helper()
+	response, err := f.client.request(f.ctx, http.MethodGet, "/api/files/blobs/"+ref.SHA256+"/metadata", nil, nil)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	response.Body.Close()
+	return response.StatusCode
+}
 
 func (suite suite) files(t *testing.T) {
 	t.Run("upload resumes at durable offset after queue restart", func(t *testing.T) {
@@ -62,6 +75,113 @@ func (suite suite) files(t *testing.T) {
 		}
 	})
 
+	// Property: a worker copies each input from verified store bytes (MY-36).
+	t.Run("a worker receives each input as the exact uploaded bytes", func(t *testing.T) {
+		f := suite.newScenarioFleet(t, cpuNode)
+		const data = "input bytes the job reads"
+		s := scenarioJob()
+		s.Files = FileManifest{"data/input.txt": f.put(data, "job-input")}
+		j := f.offer(cpuNode, f.submit(s).ID)
+		ref, ok := j.Spec.Files["data/input.txt"]
+		if !ok {
+			t.Fatal("the offered attempt did not list its input")
+		}
+		path := filepath.Join(t.TempDir(), "input.txt")
+		if err := f.client.DownloadFile(f.ctx, ref, path); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := os.ReadFile(path); err != nil || string(got) != data {
+			t.Fatalf("input = %q (%v), want %q", got, err, data)
+		}
+		f.succeed(f.launch(cpuNode, j), cpuNode)
+	})
+
+	// Property: the store holds only bytes that match their digest.
+	t.Run("an upload whose bytes don't match its digest never becomes a file", func(t *testing.T) {
+		f := suite.newScenarioFleet(t)
+		claimed, sent := []byte("the declared bytes"), []byte("different payload!")
+		ref := fileRef(claimed)
+		response, err := f.client.request(f.ctx, http.MethodPost, uploadPath, nil, map[string]string{
+			"Tus-Resumable": "1.0.0", "Upload-Length": strconv.Itoa(len(claimed)),
+			"Upload-Metadata": "sha256 " + base64.StdEncoding.EncodeToString([]byte(ref.SHA256)),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		response.Body.Close()
+		location, err := url.Parse(response.Header.Get("Location"))
+		if response.StatusCode != http.StatusCreated || err != nil {
+			t.Fatalf("create upload: HTTP %d (%v)", response.StatusCode, err)
+		}
+		response, err = f.client.request(f.ctx, http.MethodPatch, location.RequestURI(), bytes.NewReader(sent), map[string]string{
+			"Tus-Resumable": "1.0.0", "Upload-Offset": "0", "Content-Type": "application/offset+octet-stream",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		response.Body.Close()
+		if response.StatusCode < 400 {
+			t.Fatalf("mismatched bytes were accepted: HTTP %d", response.StatusCode)
+		}
+		if f.blobStatus(ref) != http.StatusNotFound {
+			t.Fatal("mismatched bytes became a stored file")
+		}
+	})
+
+	// Property: a transfer that stopped part way resumes from the bytes the
+	// reader already holds, and the server proves they are the same file.
+	t.Run("an interrupted download resumes from the bytes already held", func(t *testing.T) {
+		f := suite.newScenarioFleet(t)
+		data := []byte("0123456789abcdefghijklmnopqrstuvwxyz")
+		ref := f.upload(string(data))
+		const held = 10
+		response, err := f.client.request(f.ctx, http.MethodGet, "/api/files/blobs/"+ref.SHA256, nil, map[string]string{
+			"Range": "bytes=" + strconv.Itoa(held) + "-", "If-Range": `"` + ref.SHA256 + `"`,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer response.Body.Close()
+		tail, err := io.ReadAll(response.Body)
+		want := fmt.Sprintf("bytes %d-%d/%d", held, len(data)-1, len(data))
+		if err != nil || response.StatusCode != http.StatusPartialContent || response.Header.Get("Content-Range") != want ||
+			response.Header.Get("ETag") != `"`+ref.SHA256+`"` || !bytes.Equal(tail, data[held:]) {
+			t.Fatalf("resume = HTTP %d %q %q (%v)", response.StatusCode, response.Header.Get("Content-Range"), tail, err)
+		}
+	})
+
+	// Property: retention owns store space (MY-47): bytes nothing references
+	// are reclaimed once the retention window has passed since their upload.
+	t.Run("an upload nothing references is reclaimed after the retention window", func(t *testing.T) {
+		f := suite.newScenarioFleet(t)
+		ref := f.put("abandoned input", "job-input")
+		f.advance(72*time.Hour - time.Minute)
+		if f.blobStatus(ref) != http.StatusOK {
+			t.Fatal("an unreferenced upload went before its retention window ended")
+		}
+		f.advance(2 * time.Minute)
+		if status := f.blobStatus(ref); status != http.StatusNotFound && status != http.StatusGone {
+			t.Fatalf("an unreferenced upload outlived its retention window: HTTP %d", status)
+		}
+	})
+
+	// Property: a live job keeps its inputs, however long it waits.
+	t.Run("a waiting job keeps its inputs past the retention window", func(t *testing.T) {
+		f := suite.newScenarioFleet(t)
+		const data = "input of a long wait"
+		s := scenarioJob()
+		s.Files = FileManifest{"input.txt": f.put(data, "job-input")}
+		id := f.submit(s).ID
+		f.advance(96 * time.Hour)
+		f.join(cpuNode)
+		j := f.offer(cpuNode, id)
+		path := filepath.Join(t.TempDir(), "input.txt")
+		if err := f.client.DownloadFile(f.ctx, j.Spec.Files["input.txt"], path); err != nil {
+			t.Fatal("a waiting job lost its input:", err)
+		}
+		f.succeed(f.launch(cpuNode, j), cpuNode)
+	})
+
 	t.Run("removed NAS output delivery is refused by name", func(t *testing.T) {
 		f := suite.newScenarioFleet(t, cpuNode)
 		spec := scenarioJob()
@@ -88,6 +208,12 @@ func (suite suite) files(t *testing.T) {
 		f.advance(time.Second)
 		if !f.expect(j.ID, "succeeded", cpuNode).FilesExpired {
 			t.Fatal("finished files did not expire at three days")
+		}
+		// Property: a consumer is told the result expired, not that it never was.
+		err := f.client.DownloadResult(f.ctx, j.ID, "result.txt", filepath.Join(t.TempDir(), "expired"))
+		var expired *HTTPError
+		if !errors.As(err, &expired) || expired.Status != http.StatusGone || expired.Code != "result_expired" {
+			t.Fatalf("download after expiry = %v, want HTTP 410 result_expired", err)
 		}
 		f.restart()
 		if !f.expect(j.ID, "succeeded", cpuNode).FilesExpired {

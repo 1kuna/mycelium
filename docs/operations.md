@@ -668,8 +668,8 @@ job to end it early.
 
 ### Project policy
 
-Project weights, file retention, file-store quotas and production holds live
-in the queue's live policy:
+Project weights, file retention and production holds live in the queue's live
+policy:
 
 ```sh
 myce policy get --yaml --config QUEUE_CONFIG > policy.yaml
@@ -681,9 +681,7 @@ myce policy set policy.yaml --if-revision N --config QUEUE_CONFIG
 projects:
   example:
     weight: 1
-    file_retention: 72h                    # finished jobs release files after 3 days
-    max_retained_file_bytes: 21474836480   # 20 GiB held at once
-    max_added_file_bytes_24h: 2147483648   # 2 GiB added per rolling 24 h
+    file_retention: 72h   # finished jobs release files after 3 days
 ```
 
 To correct a queued job's host RAM charge:
@@ -697,14 +695,6 @@ of it for production work, with byte counts:
 ```sh
 myce install queue --config QUEUE_CONFIG --file-store-bytes 214748364800 \
   --file-store-production-reserve 17179869184 --dry-run   # then without --dry-run
-```
-
-A project owner can release finished jobs' files early. The plan is read-only;
-apply is irreversible for exactly the planned jobs:
-
-```sh
-myce file release plan --project NAME JOB_ID... > release-plan.json
-myce file release apply --accept-expiry release-plan.json
 ```
 
 Use `myce env list` and `myce env get NAME` to inspect the environment

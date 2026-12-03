@@ -129,12 +129,7 @@ func (q *Queue) Portability(req PortabilityRequest, contexts ...context.Context)
 			return PortabilityReport{}, errors.New("extension requires a registered name@version")
 		}
 		// Hydrate the exact captured registration, not a later queue generation.
-		if err := lockUploadContext(ctx, q.fileLifecycle.RLock, q.fileLifecycle.RUnlock); err != nil {
-			return PortabilityReport{}, err
-		}
-		err = q.files.hydrateExtension(&e)
-		q.fileLifecycle.RUnlock()
-		if err != nil {
+		if err := q.files.hydrateExtension(&e); err != nil {
 			return PortabilityReport{}, errors.New("extension inputs unavailable")
 		}
 		req.Recipe = &e

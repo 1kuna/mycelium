@@ -218,7 +218,7 @@ func (q *Queue) rebuildRecords() {
 			q.records.removed[r.JobID] = r.Job
 		}
 	}
-	_, _, q.records.references = q.collectDurableFileReferences(false, nil, nil)
+	q.records.references = q.collectDurableFileReferences(nil)
 }
 func (q *Queue) liveJobs() map[string]*Job {
 	if q.observationLive != nil {
@@ -490,17 +490,4 @@ func (q *Queue) indexTouchedRecords() {
 			}
 		}
 	}
-}
-
-func (q *Queue) touchedJobs() map[string]*Job {
-	out := map[string]*Job{}
-	for id := range q.records.jobs {
-		out[id] = q.s.Jobs[id]
-	}
-	for id := range q.records.submissions {
-		if r := q.s.Submissions[id]; r != nil && r.Job != nil {
-			out[r.JobID] = r.Job
-		}
-	}
-	return out
 }

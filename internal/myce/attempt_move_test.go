@@ -243,7 +243,7 @@ func TestMovePathLeaveAcceptsIndependentSuccess(t *testing.T) {
 			if mode == "leave-during-verification" {
 				verifying, resume := make(chan struct{}), make(chan struct{})
 				resumeVerification := sync.OnceFunc(func() { close(resume) })
-				q.files.syncDir = func(string) error {
+				q.files.SyncDir = func(string) error {
 					close(verifying)
 					<-resume
 					return nil

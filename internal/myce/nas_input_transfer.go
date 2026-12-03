@@ -3,6 +3,7 @@ package myce
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -58,7 +59,7 @@ func copyNASInput(ctx context.Context, client Client, source, target string, exp
 			return err
 		}
 		defer in.Close()
-		hooks := jobFilesTransfer(client, ctx).DownloadHooks
+		hooks := sharedInputHooks(ctx)
 		hooks.Read = func(io.Reader) io.Reader { return sharedInputReader{ctx, nasInputReader{in, read}, "source"} }
 		opts := jobfiles.InputOptions{
 			Hooks: hooks, Original: original, ResumeUnidentified: resume, TryClone: read == nil,
@@ -77,4 +78,53 @@ func copyNASInput(ctx context.Context, client Client, source, target string, exp
 		}
 		return tracedSharedCopyError(ctx, err)
 	})
+}
+
+// sharedInputHooks measure and trace each phase of one input copy.
+func sharedInputHooks(ctx context.Context) jobfiles.DownloadHooks {
+	return jobfiles.DownloadHooks{
+		Stage: func(stage string) func(error) {
+			switch stage {
+			case "read":
+				traceSharedInput(ctx, stage, "cache")
+				return stagingMeasure(ctx, stageDownload)
+			case "sync":
+				traceSharedInput(ctx, stage, "cache")
+				return stagingMeasure(ctx, stageCachePublish)
+			case "verify":
+				traceSharedInput(ctx, stage, "cache")
+				return stagingMeasure(ctx, stageVerify)
+			default:
+				traceSharedInput(ctx, stage, "cache")
+				return func(error) {}
+			}
+		},
+		Offset: func(offset int64) {
+			if trace, ok := ctx.Value(sharedInputTraceKey{}).(*sharedInputTrace); ok {
+				trace.mu.Lock()
+				trace.detail.BytesCopied = offset
+				trace.mu.Unlock()
+			}
+		},
+		Write: func(out io.Writer) io.Writer { return localInputWriter{sharedInputWriter{ctx, out}} },
+		Sync: func(sync func() error) error {
+			if err := syncSharedInput(ctx, sync); err != nil {
+				return errors.Join(errFileTransferLocal, tracedSharedError(ctx, err))
+			}
+			return nil
+		},
+	}
+}
+
+type localInputWriter struct{ io.Writer }
+
+func (w localInputWriter) Write(p []byte) (int, error) {
+	n, err := w.Writer.Write(p)
+	if err == nil && n != len(p) {
+		err = io.ErrShortWrite
+	}
+	if err != nil {
+		err = fmt.Errorf("%w: %w", errFileTransferLocal, err)
+	}
+	return n, err
 }

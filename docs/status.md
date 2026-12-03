@@ -97,14 +97,10 @@ and publication evidence. Use the idle status view for observed slot blockers.
 
 ## File-store capacity refusals
 
-HTTP 507 `file_store_capacity` carries a `cause` whose `predicate` names the
-binding limit: `file_store_backing` (the store allowance or disk),
-`file_store_production_reserve` (space protected for production) or
-`file_store_project_reservation` (other projects' reserved inputs), with the
-needed and available bytes at refusal time. Those are historical figures, not
-a fresh reading. Free space by releasing finished results
-([files](files.md#see-and-release-project-file-holdings)); a new submission
-key frees nothing.
+HTTP 507 `file_store_capacity` names the bytes needed and free at refusal
+time, against `--file-store-bytes` and the disk floor. Finished results free
+their space when their retention ends ([files](files.md#how-long-files-stay));
+a new submission key frees nothing.
 
 ## Generated field inventory
 
@@ -164,7 +160,6 @@ maps link to their element types; timestamps are JSON time strings.
 | <a id="fields-compactstatus"></a>**CompactStatus** | `now`: timestamp; `queue_release`: [RunningRelease](#fields-runningrelease); `queue_runtime?`: [QueueRuntimeStatus](#fields-queueruntimestatus); `restart_grace?`: [RestartGraceStatus](#fields-restartgracestatus); `retained_jobs`: number; `counts`: map of number; `alert_groups?`: array of [StatusAlertGroup](#fields-statusalertgroup); `not_quiescent?`: array of [StatusQuiescence](#fields-statusquiescence); `notify_failures?`: array of [StatusNotify](#fields-statusnotify); `operator_findings?`: array of string; `health_alert_delivery?`: [HealthAlertDelivery](#fields-healthalertdelivery); `fleet_upgrade?`: array of string; `host_states?`: map of string; `holds?`: array of [Hold](#fields-hold); `warning?`: string; `hyphas`: array of [CompactHypha](#fields-compacthypha); `jobs?`: array of [CompactJob](#fields-compactjob); `paused?`: array of [CompactPaused](#fields-compactpaused); `detail`: string; `freshness?`: [SnapshotFreshness](#fields-snapshotfreshness); `queue_capabilities?`: array of string; `local?`: [CompactLocal](#fields-compactlocal) |
 | <a id="fields-completionstate"></a>**CompletionState** | `superseded_by?`: string; `delivery_id?`: string; `delivered_at?`: string; `webhook_target?`: string; `webhook_failures?`: number; `webhook_retry_at?`: string; `webhook_error?`: string |
 | <a id="fields-componentexclusion"></a>**ComponentExclusion** | `selector`: string; `reason`: string; `set_by`: string; `updated_at`: timestamp; `revision`: number; `active`: boolean; `host?`: string; `kind?`: string; `platform?`: string; `devices?`: array of [ExclusionDevice](#fields-exclusiondevice) |
-| <a id="fields-controlstoragestatus"></a>**ControlStorageStatus** | `database_bytes`: number; `wal_bytes`: number; `shared_bytes`: number; `allocated_bytes`: number |
 | <a id="fields-copy"></a>**Copy** | `cpu_demand?`: [JobCPUDemand](#fields-jobcpudemand); `memory?`: [MemoryPools](#fields-memorypools); `liveness?`: [AttemptLiveness](#fields-attemptliveness); `started_at?`: string; `stopped_at?`: string; `released_at?`: string; `move_reason?`: string; `checkpoint_save_seconds?`: number; `stop_requested_at?`: string; `stop_backoff_until?`: string; `process_id?`: string; `allocated_devices?`: array of string; `priority_stop?`: [PriorityPreemption](#fields-prioritypreemption); `stop_cause?`: string; `extension?`: [ExtensionSelection](#fields-extensionselection); `loss_charged?`: boolean; `recoverable`: boolean; `machine`: string; `session`: string; `attempt`: number; `progress`: number; `release_confirmed?`: boolean; `release_reason?`: string |
 | <a id="fields-coveragefinding"></a>**CoverageFinding** | `target`: [ExecutionTarget](#fields-executiontarget); `job`: string; `attempt`: number; `at`: timestamp; `action`: string |
 | <a id="fields-dailyusage"></a>**DailyUsage** | `date`: string; `project?`: string; `machine?`: string; `gpu_hours`: number; `busy_percent?`: number |
@@ -214,10 +209,9 @@ maps link to their element types; timestamps are JSON time strings.
 | <a id="fields-faultlibrary"></a>**FaultLibrary** | `name`: string; `address`: string; `offset`: string; `device`: string; `inode`: string |
 | <a id="fields-filecapacityevidence"></a>**FileCapacityEvidence** | `bound?`: string; `store_limit_bytes?`: number; `stored_bytes?`: number; `observed_at`: timestamp; `job_id?`: string; `attempt`: number; `request_id`: string; `production`: boolean; `identified?`: boolean; `need_bytes`: number; `growth_bytes`: number; `available_bytes`: number; `free_bytes`: number; `upload_commitment_bytes?`: number; `store_free_bytes?`: number; `volume_free_bytes?`: number; `disk_free_bytes?`: number; `disk_floor_bytes?`: number; `production_reserve_bytes`: number; `production_withheld_bytes`: number; `project_withheld_bytes`: number |
 | <a id="fields-filecheckpoint"></a>**FileCheckpoint** | `generation`: number; `files`: map of [FileRef](#fields-fileref) |
-| <a id="fields-filecollectionstatus"></a>**FileCollectionStatus** | `passes`: number; `yielded_passes`: number; `deferred_passes`: number; `reclaimed_blobs`: number; `reclaimed_bytes`: number; `pending_candidates`: number; `last_reclaim_at?`: string |
 | <a id="fields-filereclamation"></a>**FileReclamation** | `pending?`: array of string; `legacy_checkpoints_expired?`: boolean |
 | <a id="fields-fileref"></a>**FileRef** | `sha256`: string; `size_bytes`: number |
-| <a id="fields-filestorestatus"></a>**FileStoreStatus** | `physical?`: [PhysicalStorageStatus](#fields-physicalstoragestatus); `unidentified_writes_may_use_reserve`: boolean; `unidentified_reserve_admitted_bytes`: number; `production_reserve_bytes`: number; `projects?`: array of [ProjectFileStoreUsage](#fields-projectfilestoreusage); `store`: string; `used_bytes`: number; `free_bytes`: number; `reclaimable_bytes`: number; `pending_collection_bytes`: number; `unreferenced_published_bytes`: number; `open_upload_bytes`: number; `held_published_bytes`: number; `collection?`: [FileCollectionStatus](#fields-filecollectionstatus); `limit_bytes`: number; `disk_free_bytes`: number; `floor_bytes`: number; `error?`: string |
+| <a id="fields-filestorestatus"></a>**FileStoreStatus** | `store`: string; `used_bytes`: number; `open_upload_bytes`: number; `free_bytes`: number; `limit_bytes`: number; `production_reserve_bytes`: number; `disk_free_bytes`: number; `floor_bytes`: number; `error?`: string |
 | <a id="fields-finalizationdetail"></a>**FinalizationDetail** | `step`: string; `output?`: string; `destination?`: string; `error`: string; `http_status?`: number; `command_exit_code?`: number |
 | <a id="fields-fleethoststatus"></a>**FleetHostStatus** | `authorization_cause?`: string; `outcome?`: string; `deferred_reason?`: string; `storage_warning?`: [StoragePreflightFailure](#fields-storagepreflightfailure); `planned_stops?`: array of [FleetPlannedStop](#fields-fleetplannedstop); `storage_failure?`: [StoragePreflightFailure](#fields-storagepreflightfailure); `stop_requests?`: array of [FleetStopRequest](#fields-fleetstoprequest); `host`: string; `phase`: string; `wait?`: string; `takeover_wait?`: string; `failure?`: string; `failure_code?`: string; `progress_at`: timestamp |
 | <a id="fields-fleetplannedstop"></a>**FleetPlannedStop** | `obligation`: [HostObligation](#fields-hostobligation); `stop_after`: timestamp; `reason`: string |
@@ -309,7 +303,6 @@ maps link to their element types; timestamps are JSON time strings.
 | <a id="fields-ownersignals"></a>**OwnerSignals** | `gpu_heat?`: string; `heat_coverage?`: string; `idle_seconds`: number; `idle_known`: boolean; `laptop`: boolean; `power`: string; `heat`: string |
 | <a id="fields-pathdiagnostic"></a>**PathDiagnostic** | `field`: string; `side`: string; `path`: string; `resolution_base`: string; `cause`: string; `companion?`: string |
 | <a id="fields-payloaddiskpressure"></a>**PayloadDiskPressure** | `volume`: string; `free_bytes`: number; `total_bytes`: number; `allocation_unit`: number |
-| <a id="fields-physicalstoragestatus"></a>**PhysicalStorageStatus** | `mode`: string; `sampled_at`: timestamp; `disk_free_bytes`: number; `remaining_upload_bytes`: number; `uncommitted_bytes`: number; `protected_free_bytes`: number; `control`: [ControlStorageStatus](#fields-controlstoragestatus); `upload_metadata_bytes`: number; `qualification`: string; `error?`: string |
 | <a id="fields-piecebinding"></a>**PieceBinding** | `job`: string; `piece`: string; `state`: string; `execution`: [Execution](#fields-execution); `executions?`: map of [Execution](#fields-execution); `ready_at?`: string; `files?`: map of [FileRef](#fields-fileref); `inputs?`: map of string |
 | <a id="fields-piecedependency"></a>**PieceDependency** | `job`: string; `piece?`: string; `outputs`: map of string |
 | <a id="fields-pieceresult"></a>**PieceResult** | `execution`: [Execution](#fields-execution); `output_refs?`: map of [FileRef](#fields-fileref); `output_files?`: map of string |
@@ -332,8 +325,7 @@ maps link to their element types; timestamps are JSON time strings.
 | <a id="fields-productionbackoff"></a>**ProductionBackoff** | `last_at`: timestamp; `until?`: timestamp |
 | <a id="fields-productionstart"></a>**ProductionStart** | `at`: timestamp; `job`: string; `seconds`: number |
 | <a id="fields-program"></a>**Program** | `type`: string; `file`: string; `args?`: array of string |
-| <a id="fields-projectfilestoreusage"></a>**ProjectFileStoreUsage** | `project`: string; `retained_bytes`: number; `added_bytes_24h`: number; `max_retained_file_bytes?`: number; `max_added_file_bytes_24h?`: number; `reserved_file_bytes?`: number; `refusal?`: string |
-| <a id="fields-projectpolicy"></a>**ProjectPolicy** | `default_call_priority?`: string; `allowed_machines?`: array of string; `production_parity_hosts?`: map of array of string; `max_concurrent?`: number; `weight`: number; `max_concurrent_experiments`: number; `max_memory_share`: number; `max_retained_file_bytes?`: number; `max_added_file_bytes_24h?`: number; `reserved_file_bytes?`: number; `file_retention?`: string |
+| <a id="fields-projectpolicy"></a>**ProjectPolicy** | `default_call_priority?`: string; `allowed_machines?`: array of string; `production_parity_hosts?`: map of array of string; `max_concurrent?`: number; `weight`: number; `max_concurrent_experiments`: number; `max_memory_share`: number; `file_retention?`: string |
 | <a id="fields-projectrestrictions"></a>**ProjectRestrictions** | `project`: string; `unjustified_host_pins`: number |
 | <a id="fields-projectusage"></a>**ProjectUsage** | `name`: string; `gpu_hours`: number; `pinned_hours`: number |
 | <a id="fields-publicationtimings"></a>**PublicationTimings** | `worker?`: [workerPublicationTimings](#fields-workerpublicationtimings); `verification_seconds?`: number; `completion_queue_seconds`: number; `release_to_accept_seconds?`: number |

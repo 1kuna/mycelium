@@ -9,7 +9,6 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -339,7 +338,7 @@ func TestResumeHistoricalCheckpointPreparationFailure(t *testing.T) {
 				t.Fatal(err)
 			}
 			if localFiles {
-				if err := q.reclaimJobFilesContext(t.Context(), true); err != nil {
+				if err := q.sweepFileStore(t.Context()); err != nil {
 					t.Fatal(err)
 				}
 				for _, ref := range save.Files {
@@ -354,10 +353,6 @@ func TestResumeHistoricalCheckpointPreparationFailure(t *testing.T) {
 			}
 			if _, ok := checkpointExpirable(q.root, failed); ok {
 				t.Fatal("recoverable NAS checkpoint could be moved to purge")
-			}
-			plan, err := q.PlanFileRelease(t.Context(), FileReleaseSelection{Project: failed.Spec.Project, Jobs: []string{j.ID}, IncludeCheckpoints: true})
-			if err != nil || len(plan.Jobs) != 1 || !slices.Contains(plan.Jobs[0].Blockers, "checkpoint_retention") {
-				t.Fatalf("explicit release could reclaim the selected checkpoint: %+v, %v", plan.Jobs, err)
 			}
 			if err := client.SetJobPause(t.Context(), j.ID, nil, io.Discard); err != nil {
 				t.Fatal(err)

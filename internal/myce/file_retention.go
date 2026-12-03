@@ -5,132 +5,167 @@ import (
 	"errors"
 	"log"
 	"maps"
-	"os"
-	"path/filepath"
-	"slices"
 	"time"
 
 	"mycelium/internal/jobfiles"
 )
 
 // Finished jobs' files are kept for 3 days, then reclaimed (MY-47). An explicit
-// zero retains unique file bytes until explicit release.
+// zero keeps every file.
 const DefaultFileRetention = jobfiles.FinishedFilesRetention
 
-// Publication/reference lifecycle locks and revision fences, rather than an
-// elapsed grace, protect concurrent writes. Unclaimed unique bytes stay pinned
-// in automatic mode; an explicit retention policy supplies any orphan deadline.
-// Bound filesystem work while draining a large expiry backlog so maintenance
-// remains responsive. Durable per-job progress avoids repeating completed work.
-// One atomic reference/record is the indivisible reclamation unit. Yield the
-// control lock between units rather than guessing a fleet-wide batch size.
-const fileReclaimBatch = 1
-
-// Stored on the existing job record, not a separate blob index. A non-nil value
-// with no pending hashes means this job's input/result reclamation is complete.
+// Stored on job records by the previous release's collector. Kept so either
+// release reads the other's records; this release no longer writes it.
 type FileReclamation struct {
 	Pending                  []string `json:"pending,omitempty"`
 	LegacyCheckpointsExpired bool     `json:"legacy_checkpoints_expired,omitempty"`
 }
 
-const attemptOutputUploadPurpose = "attempt-output"
-const jobInputUploadPurpose = "job-input"
-const fileImportUploadPurpose = "import"
+// FileInputClaim is the previous release's per-upload record, still read
+// from the queue database. This release issues no stored claims.
+type FileInputClaim struct {
+	ID           string    `json:"id"`
+	Project      string    `json:"project"`
+	Class        string    `json:"class,omitempty"`
+	File         FileRef   `json:"file"`
+	At           time.Time `json:"at"`
+	LastIssuedAt time.Time `json:"last_issued_at,omitzero"`
+	Allocated    bool      `json:"allocated,omitempty"`
+	SettledAt    time.Time `json:"settled_at,omitempty"`
+	Released     bool      `json:"released,omitempty"`
+}
 
-func uploadKind(purpose string) jobfiles.UploadKind {
-	switch purpose {
-	case jobInputUploadPurpose:
-		return jobfiles.InputUpload
-	case attemptOutputUploadPurpose:
-		return jobfiles.OutputUpload
-	default:
-		return jobfiles.ImportUpload
+func (c FileInputClaim) lastIssuance() time.Time {
+	if c.LastIssuedAt.After(c.At) {
+		return c.LastIssuedAt
 	}
+	return c.At
 }
 
-func (q *Queue) recordBundleUpload(hash string, created bool, contexts ...context.Context) error {
-	return q.changeUploadMarks(requestContext(contexts), hash, func(m jobfiles.UploadMarks) jobfiles.UploadMarks {
-		return m.Record(jobfiles.BundleUpload, created, q.clock.Now())
-	})
-}
-
-func (q *Queue) recordFileUpload(hash, purpose string, created bool, contexts ...context.Context) error {
-	return q.changeUploadMarks(requestContext(contexts), hash, func(m jobfiles.UploadMarks) jobfiles.UploadMarks {
-		return m.Record(uploadKind(purpose), created, q.clock.Now())
-	})
-}
-
-func (q *Queue) publishFileUpload(ctx context.Context, hash, purpose string) error {
-	return q.changeUploadMarks(ctx, hash, func(m jobfiles.UploadMarks) jobfiles.UploadMarks {
-		return m.Publish(uploadKind(purpose), q.clock.Now())
-	})
-}
-
-func (q *Queue) changeUploadMarks(ctx context.Context, hash string, transition func(jobfiles.UploadMarks) jobfiles.UploadMarks) error {
-	unlock, err := q.lockUploadRead(ctx)
-	if err != nil {
-		return err
+// Install a new claim map. The undo journal and committed read view keep
+// their own immutable generation.
+func (q *Queue) replaceInputClaims(claims map[string]FileInputClaim, changed ...string) {
+	q.s.FileInputClaims = claims
+	if q.records != nil && q.records.updating {
+		q.records.editingInputClaims = true
 	}
-	prior := q.uploadMarks(hash)
-	changed := transition(prior) != prior
-	unlock()
-	if !changed {
-		return nil
-	}
-	return q.updateUploadRequest(ctx, func() error {
-		next := transition(q.uploadMarks(hash))
-		setUploadMark(&q.s.JobInputUploads, hash, next.Input)
-		setUploadMark(&q.s.AttemptOutputUploads, hash, next.Output)
-		setUploadMark(&q.s.BundleUploads, hash, next.Bundle)
-		return nil
-	})
-
-}
-
-func (q *Queue) uploadMarks(hash string) jobfiles.UploadMarks {
-	at, input := q.s.JobInputUploads[hash]
-	outputAt, output := q.s.AttemptOutputUploads[hash]
-	bundleAt, bundle := q.s.BundleUploads[hash]
-	return jobfiles.UploadMarks{
-		Input:  jobfiles.UploadMark{At: at, Owned: input},
-		Output: jobfiles.UploadMark{At: outputAt, Owned: output},
-		Bundle: jobfiles.UploadMark{At: bundleAt, Owned: bundle},
-	}
-}
-
-func setUploadMark(owners *map[string]time.Time, hash string, mark jobfiles.UploadMark) {
-	if !mark.Owned {
-		delete(*owners, hash)
+	q.fileInputClaimsJSON = nil
+	q.fileInputClaimsRevision++
+	if !q.inputClaimRows || q.records == nil || !q.records.updating || len(changed) == 0 {
 		return
 	}
-	if *owners == nil {
-		*owners = map[string]time.Time{}
+	if q.records.inputClaims == nil {
+		q.records.inputClaims = make(map[string]struct{}, len(changed))
 	}
-	(*owners)[hash] = mark.At
+	for _, id := range changed {
+		q.records.inputClaims[id] = struct{}{}
+	}
 }
 
-// Called before the transaction commits a job/reference. Durable references
-// take over published blob retention. An interrupted upload keeps its zero
-// marker until publication or cleanup, including across a failed unlink.
-func (q *Queue) releaseFileUploadMarkers() {
-	if len(q.s.JobInputUploads) == 0 {
-		return
+// Clone once on the first edit so other transactions can borrow the
+// original map for rollback.
+func (q *Queue) editInputClaims(id string) map[string]FileInputClaim {
+	if q.records == nil || !q.records.updating || !q.records.editingInputClaims {
+		claims := maps.Clone(q.s.FileInputClaims)
+		if claims == nil {
+			claims = map[string]FileInputClaim{}
+		}
+		q.replaceInputClaims(claims, id)
+	} else {
+		q.replaceInputClaims(q.s.FileInputClaims, id)
 	}
-	_, _, referenced := q.collectDurableFileReferences(false, nil, nil, q.touchedJobs())
-	q.records.referenceAdds = referenced
-	for hash, at := range q.s.JobInputUploads {
-		if !at.IsZero() && (referenced[hash] || q.records.references[hash]) {
-			delete(q.s.JobInputUploads, hash)
+	return q.s.FileInputClaims
+}
+
+func (q *Queue) forgetFileInputClaims(hash string, before time.Time) {
+	for id, claim := range q.s.FileInputClaims {
+		if (hash == "" || claim.File.SHA256 == hash) && !claim.lastIssuance().After(before) {
+			delete(q.editInputClaims(id), id)
 		}
 	}
+}
+
+// The previous release's publication-grace record, kept in queue state.
+type filePublicationSample struct {
+	At    time.Time     `json:"at"`
+	Delay time.Duration `json:"delay"`
+}
+
+type filePublicationTimings struct {
+	MeasuredSince time.Time               `json:"measured_since"`
+	LegacyGrace   time.Duration           `json:"legacy_grace"`
+	Peaks         []filePublicationSample `json:"peaks"`
+}
+
+// RecoveredResult is a previous release's recovered-result record, kept on job
+// records so either release reads the other's state. Nothing keeps its files.
+type RecoveredResult struct {
+	RecoveryRequest
+	ResultID       string    `json:"result_id"`
+	Kind           string    `json:"kind"`
+	RecoveredBy    string    `json:"recovered_by"`
+	RecoveredAt    time.Time `json:"recovered_at"`
+	ExpiresAt      time.Time `json:"expires_at"`
+	ManifestSHA256 string    `json:"manifest_sha256"`
+}
+
+type RecoveryRequest struct {
+	Execution
+	Machine     string         `json:"machine"`
+	Session     string         `json:"session"`
+	Key         string         `json:"key"`
+	RequestedBy string         `json:"requested_by"`
+	Source      RecoverySource `json:"source"`
+	Reason      string         `json:"reason"`
+	Files       FileManifest   `json:"files"`
+}
+
+type RecoverySource struct {
+	Kind     string `json:"kind"`
+	Location string `json:"location"`
+}
+
+// FileCapacityEvidence is what a previous-release worker may still attach to
+// an output failure. The queue accepts it and keeps none of it.
+type FileCapacityEvidence struct {
+	Bound                   string    `json:"bound,omitempty"`
+	StoreLimitBytes         *uint64   `json:"store_limit_bytes,omitempty"`
+	StoredBytes             *uint64   `json:"stored_bytes,omitempty"`
+	ObservedAt              time.Time `json:"observed_at"`
+	JobID                   string    `json:"job_id,omitempty"`
+	Attempt                 int       `json:"attempt"`
+	RequestID               string    `json:"request_id"`
+	Production              bool      `json:"production"`
+	Identified              *bool     `json:"identified,omitempty"`
+	NeedBytes               uint64    `json:"need_bytes"`
+	GrowthBytes             uint64    `json:"growth_bytes"`
+	AvailableBytes          uint64    `json:"available_bytes"`
+	FreeBytes               uint64    `json:"free_bytes"`
+	UploadCommitmentBytes   *uint64   `json:"upload_commitment_bytes,omitempty"`
+	StoreFreeBytes          *uint64   `json:"store_free_bytes,omitempty"`
+	VolumeFreeBytes         *uint64   `json:"volume_free_bytes,omitempty"`
+	DiskFreeBytes           *uint64   `json:"disk_free_bytes,omitempty"`
+	DiskFloorBytes          *uint64   `json:"disk_floor_bytes,omitempty"`
+	ProductionReserveBytes  uint64    `json:"production_reserve_bytes"`
+	ProductionWithheldBytes uint64    `json:"production_withheld_bytes"`
+	ProjectWithheldBytes    uint64    `json:"project_withheld_bytes"`
+}
+
+// One expiry per pass keeps equal-deadline waves from holding q.mu.
+const fileReclaimBatch = 1
+
+// FileKeepingReference names what keeps a stored file.
+type FileKeepingReference struct {
+	Kind    string `json:"kind"`
+	JobID   string `json:"job_id,omitempty"`
+	Project string `json:"project,omitempty"`
+	Name    string `json:"name,omitempty"`
 }
 
 func (q *Queue) ConfigureFileRetention(age time.Duration) error {
 	if age < 0 {
 		return errors.New("file-retention must be nonnegative")
 	}
-	q.fileLifecycle.RLock()
-	defer q.fileLifecycle.RUnlock()
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	q.fileRetention = age
@@ -152,49 +187,32 @@ func isResultExpired(err error) bool {
 
 // Called in the ordinary queue transaction. Expiry is durable, including keyed
 // answers; increasing retention later cannot restore deleted bytes.
-func (q *Queue) maintainFileExpiry() { q.expireDueFiles(0) }
-
-// Caller is inside a queue transaction. An ordinary pass expires one due record
-// (fileReclaimBatch). A capacity-refused write passes the bytes it needs: due
-// records keep expiring until their manifests cover that need or none remain.
-// Only records whose retention deadline has already passed are expired, so this
-// does now what later ordinary passes would do; it never widens what expires.
-func (q *Queue) expireDueFiles(need uint64) (expired uint64) {
+func (q *Queue) maintainFileExpiry() {
 	now := q.clock.Now()
 	if q.records == nil {
 		q.rebuildRecords()
 	}
-	for {
-		ids := q.records.files.due(now)
-		if len(ids) == 0 {
-			return expired
-		}
-		for _, id := range ids {
-			expired = addDiskBytes(expired, q.expireJobFiles(id, now))
-		}
-		if expired >= need {
-			return expired
-		}
+	for _, id := range q.records.files.due(now) {
+		q.expireJobFiles(id, now)
 	}
 }
 
-// Returns the manifest bytes of files newly expired by this call.
-func (q *Queue) expireJobFiles(id string, now time.Time) uint64 {
+func (q *Queue) expireJobFiles(id string, now time.Time) {
 	j := q.s.Jobs[id]
 	if j == nil || !terminal(j.State) || !hasJobFiles(j) || recoverableFailedCheckpoint(j) {
-		return 0
+		return
 	}
 	if checkpointMirrorsPending(j) || j.Spec.localFirst() && attemptReleasePending(j) {
-		return 0
+		return
 	}
 	retention := q.jobFileRetention(j)
 	if retention == 0 {
-		return 0
+		return
 	}
 	if j.FinishedAt != nil && now.Before(j.FinishedAt.Add(retention)) {
 		// A policy change can leave an early index entry; keep the real deadline.
 		q.records.files.set(id, j.FinishedAt.Add(retention))
-		return 0
+		return
 	}
 	j = q.touchJob(id)
 	// Some historical terminal paths did not stamp FinishedAt. Start their
@@ -203,25 +221,7 @@ func (q *Queue) expireJobFiles(id string, now time.Time) uint64 {
 		ended := now
 		j.FinishedAt = &ended
 	}
-	newly := !j.FilesExpired && !now.Before(j.FinishedAt.Add(retention))
-	if newly {
-		j.FilesExpired = true
-	}
-	enrollFileReclamation(j)
-	if !newly {
-		return 0
-	}
-	var bytes uint64
-	seen := map[string]bool{}
-	for _, files := range jobFileManifests(j) {
-		for _, ref := range files {
-			if !seen[ref.SHA256] {
-				seen[ref.SHA256] = true
-				bytes = addDiskBytes(bytes, uint64(ref.SizeBytes))
-			}
-		}
-	}
-	return bytes
+	j.FilesExpired = !now.Before(j.FinishedAt.Add(retention))
 }
 
 // Validates a project's optional file_retention policy.
@@ -236,10 +236,8 @@ func parseProjectFileRetention(v string) (time.Duration, error) {
 	return d, nil
 }
 
-// Caller holds q.mu. A project's policy can only shorten the queue-wide window:
-// the project owns its own data, and the operator's window still bounds it.
-// Local checkpoint jobs keep at least the checkpoint grace, but a zero hold
-// stays zero: files are kept until explicitly released.
+// Caller holds q.mu. A project's policy can only shorten the queue-wide window.
+// Local checkpoint jobs keep at least the checkpoint grace.
 func (q *Queue) jobFileRetention(j *Job) time.Duration {
 	r := q.fileRetention
 	if p, _ := parseProjectFileRetention(q.s.Policies[j.Spec.Project].FileRetention); p > 0 && (r == 0 || p < r) {
@@ -251,12 +249,20 @@ func (q *Queue) jobFileRetention(j *Job) time.Duration {
 	return r
 }
 
-// Caller holds q.mu. Zero means no deadline: retained until explicit release.
+// Caller holds q.mu. Zero means no deadline.
 func (q *Queue) fileExpiryDeadline(j *Job) time.Time {
 	if recoverableFailedCheckpoint(j) {
 		return time.Time{}
 	}
 	return q.jobFileRetentionDeadline(j)
+}
+
+func (q *Queue) jobFileRetentionDeadline(j *Job) time.Time {
+	return jobfiles.Retention{
+		Age: q.jobFileRetention(j), FinishedAt: j.FinishedAt, Finished: terminal(j.State),
+		HasFiles: hasJobFiles(j), Expired: j.FilesExpired, PendingCopy: checkpointMirrorsPending(j),
+		PendingExit: j.Spec.localFirst() && attemptReleasePending(j),
+	}.Deadline(q.clock.Now())
 }
 
 // Runs under q.mu after a committed project-policy change. Re-derives expiry
@@ -267,17 +273,10 @@ func (q *Queue) reindexProjectFileDeadlines(previous map[string]ProjectPolicy) {
 	}
 	changed := map[string]bool{}
 	for name, p := range q.s.Policies {
-		if previous[name].FileRetention != p.FileRetention {
-			changed[name] = true
-		}
+		changed[name] = changed[name] || previous[name].FileRetention != p.FileRetention
 	}
 	for name, p := range previous {
-		if q.s.Policies[name].FileRetention != p.FileRetention {
-			changed[name] = true
-		}
-	}
-	if len(changed) == 0 {
-		return
+		changed[name] = changed[name] || q.s.Policies[name].FileRetention != p.FileRetention
 	}
 	for id, j := range q.s.Jobs {
 		if j != nil && changed[j.Spec.Project] {
@@ -286,62 +285,13 @@ func (q *Queue) reindexProjectFileDeadlines(previous map[string]ProjectPolicy) {
 	}
 }
 
-func enrollFileReclamation(j *Job) {
-	if j.FilesExpired && j.FileReclamation == nil {
-		j.FileReclamation = &FileReclamation{}
-		seen := map[string]bool{}
-		for _, files := range jobFileManifests(j) {
-			for _, ref := range files {
-				if !seen[ref.SHA256] {
-					j.FileReclamation.Pending = append(j.FileReclamation.Pending, ref.SHA256)
-					seen[ref.SHA256] = true
-				}
-			}
+func hasJobFiles(j *Job) bool {
+	for _, files := range jobFileManifests(j) {
+		if len(files) > 0 {
+			return true
 		}
 	}
-}
-
-func visitLegacyCheckpointFiles(j *Job, visit func(string, FileManifest)) {
-	if j.Spec.localFirst() {
-		return
-	}
-	for _, save := range j.FileCheckpoints {
-		visit("checkpoint", save.Files)
-	}
-	if j.ResumeFiles != nil {
-		visit("resume_checkpoint", j.ResumeFiles.Files)
-	}
-}
-
-// Explicit terminal-job release may enroll legacy HTTP checkpoint files.
-// Clone because the release planner projects expiry from a shallow job copy.
-func enrollLegacyCheckpointReclamation(j *Job) {
-	if j.Spec.localFirst() || j.FileReclamation.LegacyCheckpointsExpired {
-		return
-	}
-	pending := slices.Clone(j.FileReclamation.Pending)
-	seen := make(map[string]bool, len(pending))
-	for _, hash := range pending {
-		seen[hash] = true
-	}
-	visitLegacyCheckpointFiles(j, func(_ string, files FileManifest) {
-		for _, ref := range files {
-			if !seen[ref.SHA256] {
-				seen[ref.SHA256] = true
-				pending = append(pending, ref.SHA256)
-			}
-		}
-	})
-	j.FileReclamation = &FileReclamation{Pending: pending, LegacyCheckpointsExpired: true}
-}
-
-// The storage pressure diagnostic reports keepers without building digest sets.
-func (q *Queue) collectFileReferences(pendingOnly bool, releasing map[string]fileReleaseScope, report func(FileRef, FileKeepingReference)) {
-	q.visitFileReferences(pendingOnly, releasing, func(ref FileRef, flags fileReferenceFlags, owner FileKeepingReference) {
-		if flags&fileKept != 0 {
-			report(ref, owner)
-		}
-	})
+	return false
 }
 
 type fileReferenceFlags uint8
@@ -352,112 +302,37 @@ const (
 	fileKept
 )
 
-type fileDigestReferences struct {
-	flags   fileReferenceFlags
-	keepers map[FileKeepingReference]uint64
-}
-
-type fileReferenceView map[string]fileDigestReferences
-
-func (v fileReferenceView) note(ref FileRef, flags fileReferenceFlags, owner FileKeepingReference, names bool) {
-	hash := ref.SHA256
-	entry := v[hash]
-	entry.flags |= flags
-	if names && flags&fileKept != 0 {
-		if entry.keepers == nil {
-			entry.keepers = map[FileKeepingReference]uint64{}
-		}
-		entry.keepers[owner] = max(entry.keepers[owner], uint64(ref.SizeBytes))
-	}
-	v[hash] = entry
-}
-
-func (r fileDigestReferences) collectionEligible() bool {
-	return r.flags&(fileExpired|fileKept) == fileExpired
-}
-
-// q.mu held. Claims protect published blobs without granting durable
-// custody over interrupted uploads or retiring their cleanup markers.
-func (q *Queue) visitFileReferences(pendingOnly bool, releasing map[string]fileReleaseScope, note func(FileRef, fileReferenceFlags, FileKeepingReference)) {
-	q.visitDurableFileReferences(pendingOnly, releasing, note)
-	q.visitFileInputClaimKeepers(func(claim FileInputClaim, owner FileKeepingReference) {
-		note(claim.File, fileKept|fileReferenced, owner)
-	})
-}
-
-// q.mu held. With no filter the collector needs only the retention flags;
-// a selected release also captures the keeper identities for its preview.
-func (q *Queue) captureFileReferences(pendingOnly bool, releasing map[string]fileReleaseScope, hashes map[string]bool, keepers bool) fileReferenceView {
-	view := make(fileReferenceView, len(hashes))
-	q.visitFileReferences(pendingOnly, releasing, func(ref FileRef, flags fileReferenceFlags, owner FileKeepingReference) {
-		if hashes == nil || hashes[ref.SHA256] {
-			view.note(ref, flags, owner, keepers)
-		}
-	})
-	return view
-}
-
-// A claim protects a published blob but does not retire a cleanup marker or
-// give an interrupted transfer durable job or catalog custody.
-func (q *Queue) collectDurableFileReferences(pendingOnly bool, releasing map[string]fileReleaseScope, report func(FileRef, FileKeepingReference), subset ...map[string]*Job) (expired, keep, referenced map[string]bool) {
-	expired, keep, referenced = map[string]bool{}, map[string]bool{}, map[string]bool{}
-	q.visitDurableFileReferences(pendingOnly, releasing, func(ref FileRef, flags fileReferenceFlags, owner FileKeepingReference) {
-		hash := ref.SHA256
-		if flags&fileExpired != 0 {
-			expired[hash] = true
-		}
-		if flags&fileReferenced != 0 {
-			referenced[hash] = true
-		}
-		if flags&fileKept != 0 {
-			keep[hash] = true
-			if report != nil {
-				report(ref, owner)
-			}
-		}
-	}, subset...)
-	return expired, keep, referenced
-}
-
-// q.mu held. This walk only reads committed identities. Callers can bound
-// retained facts by digest or project before inspecting the store.
-func (q *Queue) visitDurableFileReferences(pendingOnly bool, releasing map[string]fileReleaseScope, note func(FileRef, fileReferenceFlags, FileKeepingReference), subset ...map[string]*Job) {
-	if len(subset) == 0 {
-		for hash := range q.s.RetiredJobFiles {
-			note(FileRef{SHA256: hash}, fileExpired|fileReferenced, FileKeepingReference{})
-		}
-	}
+// q.mu held. Each digest a record names is reported with fileKept while its
+// record still needs it, or fileExpired once its retention has ended.
+func (q *Queue) visitFileReferences(note func(FileRef, fileReferenceFlags, FileKeepingReference), subset ...map[string]*Job) {
 	owner := FileKeepingReference{}
-	keep := func(kind, name string, ref FileRef) {
-		r := owner
-		r.Kind, r.Name = kind, name
-		note(ref, fileKept|fileReferenced, r)
-	}
-	keepFiles := func(kind string, files FileManifest) {
+	keep := func(kind string, files FileManifest) {
 		for name, ref := range files {
-			keep(kind, name, ref)
+			r := owner
+			r.Kind, r.Name = kind, name
+			note(ref, fileKept|fileReferenced, r)
 		}
 	}
-	add := func(flags fileReferenceFlags, files FileManifest) {
+	expire := func(files FileManifest) {
 		for _, ref := range files {
-			note(ref, flags, FileKeepingReference{})
+			note(ref, fileExpired|fileReferenced, FileKeepingReference{})
 		}
 	}
 	bundle := func(ref *FileRef) {
 		if ref != nil {
-			keep("extension_environment_bundle", "bundle", *ref)
+			keep("extension_environment_bundle", FileManifest{"bundle": *ref})
 		}
 	}
-	recipe := func(kind string, r EnvironmentRecipe) {
-		keepFiles(kind, r.Assets)
+	recipe := func(r EnvironmentRecipe) {
+		keep("environment_asset", r.Assets)
 		bundle(r.FilesRef)
 	}
 	extension := func(e Extension) {
-		keepFiles("extension_asset", e.Assets)
+		keep("extension_asset", e.Assets)
 		bundle(e.FilesRef)
 		for _, v := range e.Variants {
 			for _, r := range v.Environments {
-				recipe("environment_asset", r)
+				recipe(r)
 			}
 		}
 	}
@@ -466,104 +341,48 @@ func (q *Queue) visitDurableFileReferences(pendingOnly bool, releasing map[strin
 		if j == nil {
 			return
 		}
-		if scope, ok := releasing[j.ID]; ok {
-			// Project exactly the enrollment that apply would perform without
-			// re-enrolling historical manifests after completed reclamation.
-			planned := *j
-			planned.FilesExpired = true
-			enrollFileReclamation(&planned)
-			if scope.checkpoints {
-				enrollLegacyCheckpointReclamation(&planned)
-			}
-			j = &planned
-		}
 		owner = FileKeepingReference{JobID: j.ID, Project: j.Spec.Project}
-		deliveryProtected := checkpointMirrorsPending(j)
-		protected := deliveryProtected
-		if terminal(j.State) && j.FilesExpired {
+		mirroring := checkpointMirrorsPending(j)
+		if mirroring || j.Spec.localFirst() && attemptReleasePending(j) {
+			keep("pending_delivery", j.OutputRefs)
+		}
+		expired := terminal(j.State) && j.FilesExpired && !mirroring
+		if expired {
 			if custody == nil {
 				custody = q.cancellationObservation()
 			}
-			protected = protected || custody.jobReleasePending(j)
-		}
-		expired := terminal(j.State) && j.FilesExpired && !protected
-		// Recoveries have their own retention deadline, even after the
-		// original job's ordinary files have expired.
-		for _, r := range j.RecoveredResults {
-			if r.ExpiresAt.IsZero() || q.clock.Now().Before(r.ExpiresAt) {
-				keepFiles("recovered_result", r.Files)
-			} else {
-				add(fileReferenced|fileExpired, r.Files)
-			}
-		}
-		if deliveryProtected || j.Spec.localFirst() && attemptReleasePending(j) {
-			keepFiles("pending_delivery", j.OutputRefs)
-		}
-		if j.FileReclamation != nil {
-			flags := fileReferenced
-			if expired {
-				flags |= fileExpired
-			}
-			for _, hash := range j.FileReclamation.Pending {
-				note(FileRef{SHA256: hash}, flags, FileKeepingReference{})
-			}
+			expired = !custody.jobReleasePending(j)
 		}
 		if expired {
-			visitJobFileManifests(j, func(kind string, files FileManifest) {
-				// Retained identities must never become pre-submit orphans.
-				// Pending enrollment owns checkpoint and dependency expiry.
-				var flags fileReferenceFlags
-				switch kind {
-				case "input", "shared_input", "result", "diagnostic", "fan_out_result":
-					flags = fileReferenced
-				}
-				if !pendingOnly {
-					flags |= fileExpired
-				}
-				if flags != 0 {
-					add(flags, files)
-				}
-			})
+			visitJobFileManifests(j, func(_ string, files FileManifest) { expire(files) })
 		} else {
-			visitJobFileManifests(j, keepFiles)
+			visitJobFileManifests(j, keep)
 		}
-		legacyCheckpointsExpired := j.FileReclamation != nil && j.FileReclamation.LegacyCheckpointsExpired
-		if legacyCheckpointsExpired {
-			visitLegacyCheckpointFiles(j, func(_ string, files FileManifest) {
-				add(fileReferenced, files)
-				if !pendingOnly && terminal(j.State) && !protected {
-					add(fileExpired, files)
-				}
-			})
-		}
-		checkpointsExpired := j.Spec.localFirst() && j.FilesExpired || legacyCheckpointsExpired
-		if j.Spec.localFiles() {
-			for _, mirror := range j.CheckpointMirrors {
-				if mirror.Delivery.State == "verified" {
-					add(fileReferenced|fileExpired, mirror.Checkpoint.Files)
-				}
+		for _, mirror := range j.CheckpointMirrors {
+			if mirror.Delivery.State == "verified" && j.Spec.localFiles() {
+				expire(mirror.Checkpoint.Files)
 			}
 		}
-		if !checkpointsExpired {
-			bestAttempt, _ := bestFileCheckpointAttempt(j)
-			for attempt, save := range j.FileCheckpoints {
-				if attempt == bestAttempt || !j.Spec.localFiles() || verifiedFileGenerationMirror(j, save) == nil {
-					keepFiles("checkpoint", save.Files)
-				}
+		bestAttempt, _ := bestFileCheckpointAttempt(j)
+		for attempt, save := range j.FileCheckpoints {
+			if expired {
+				expire(save.Files)
+			} else if attempt == bestAttempt || !j.Spec.localFiles() || verifiedFileGenerationMirror(j, save) == nil {
+				keep("checkpoint", save.Files)
 			}
-			if j.ResumeFiles != nil {
-				keepFiles("resume_checkpoint", j.ResumeFiles.Files)
-			}
+		}
+		if j.ResumeFiles != nil && !expired {
+			keep("resume_checkpoint", j.ResumeFiles.Files)
 		}
 		for _, e := range j.Extensions {
 			extension(e)
 		}
 		for _, r := range j.EnvironmentRecipes {
-			recipe("environment_asset", r)
+			recipe(r)
 		}
 		for _, recipes := range j.SidecarEnvironmentRecipes {
 			for _, r := range recipes {
-				recipe("environment_asset", r)
+				recipe(r)
 			}
 		}
 	}
@@ -574,14 +393,13 @@ func (q *Queue) visitDurableFileReferences(pendingOnly bool, releasing map[strin
 	for _, j := range jobs {
 		job(j)
 	}
-	if len(subset) == 0 {
-		for _, record := range q.s.Submissions {
-			// Pruned answers retain the submitted spec for replay, never file
-			// custody. The history transaction transfers pending collection to
-			// RetiredJobFiles before storing the skeletal answer.
-			if record.Job != nil && !record.FileCustodyPruned && jobs[record.Job.ID] == nil {
-				job(record.Job)
-			}
+	if len(subset) > 0 {
+		return
+	}
+	for _, record := range q.s.Submissions {
+		// A pruned answer keeps its spec for replay, never its files.
+		if record.Job != nil && !record.FileCustodyPruned && jobs[record.Job.ID] == nil {
+			job(record.Job)
 		}
 	}
 	owner = FileKeepingReference{}
@@ -590,22 +408,46 @@ func (q *Queue) visitDurableFileReferences(pendingOnly bool, releasing map[strin
 	}
 	for _, recipes := range q.environments.Environments {
 		for _, r := range recipes {
-			recipe("environment_asset", r)
+			recipe(r)
 		}
 	}
 }
 
-func (q *Queue) expiredBlob(hash string, requestContexts ...context.Context) bool {
-	requestCtx := requestContext(requestContexts)
-	unlockRequest := requestReadLock(requestCtx, &q.mu)
-	defer unlockRequest()
-	var refs fileDigestReferences
-	q.visitFileReferences(false, nil, func(ref FileRef, flags fileReferenceFlags, _ FileKeepingReference) {
-		if ref.SHA256 == hash {
-			refs.flags |= flags
+// q.mu held. referenced holds every digest a record names.
+func (q *Queue) collectDurableFileReferences(report func(FileRef, FileKeepingReference), subset ...map[string]*Job) (referenced map[string]bool) {
+	referenced = map[string]bool{}
+	q.visitFileReferences(func(ref FileRef, flags fileReferenceFlags, owner FileKeepingReference) {
+		referenced[ref.SHA256] = true
+		if flags&fileKept != 0 && report != nil {
+			report(ref, owner)
+		}
+	}, subset...)
+	return referenced
+}
+
+// keptFiles is the set of digests some record still needs, read under q.mu.
+func (q *Queue) keptFiles() map[string]bool {
+	kept := map[string]bool{}
+	q.visitFileReferences(func(ref FileRef, flags fileReferenceFlags, _ FileKeepingReference) {
+		if flags&fileKept != 0 {
+			kept[ref.SHA256] = true
 		}
 	})
-	return refs.collectionEligible()
+	return kept
+}
+
+// expiredBlob reports a digest that only expired records name: a reader
+// gets result_expired rather than not found.
+func (q *Queue) expiredBlob(hash string) bool {
+	q.mu.RLock()
+	defer q.mu.RUnlock()
+	var flags fileReferenceFlags
+	q.visitFileReferences(func(ref FileRef, f fileReferenceFlags, _ FileKeepingReference) {
+		if ref.SHA256 == hash {
+			flags |= f
+		}
+	})
+	return flags&(fileExpired|fileKept) == fileExpired
 }
 
 // Both real ticks and fast-forwarded dev time use this order so a job row
@@ -613,24 +455,68 @@ func (q *Queue) expiredBlob(hash string, requestContexts ...context.Context) boo
 func (q *Queue) sweepQueueFiles(ctx context.Context, filesAvailable bool) error {
 	err := q.pruneBatchLogs(ctx)
 	if filesAvailable {
-		err = errors.Join(err, q.reclaimJobFilesContext(ctx, true))
+		err = errors.Join(err, q.sweepFileStore(ctx))
 	}
 	return errors.Join(err, q.pruneJobHistory(ctx))
 }
 
-// Tick snapshots candidates and moves each to a unique trash name, then
-// verifies custody before purging that name (file_trash.go). No exclusive
-// publication fence is held across a store syscall, and nothing here holds
-// q.mu for filesystem access. Only positively marked job-input uploads can be
-// orphans. In shared mode only the current turn holder purges.
-func (q *Queue) reclaimJobFilesContext(requestCtx context.Context, discoverLegacy bool) error {
+// sweepFileStore frees stored bytes nothing keeps once retention allows. The
+// reference walk runs under a read lock; the store's I/O runs outside q.mu,
+// and each candidate is checked again against references committed since.
+// In a shared queue only the current turn holder sweeps.
+//
+// A sweep walks the whole store, which took 80–93 s on a network share
+// (#2144). Retention is measured in days, so the sweep runs at most 1% of the
+// time: the next one waits 100 times the last one's measured walk.
+func (q *Queue) sweepFileStore(ctx context.Context) error {
 	if !q.fileCollection.TryLock() {
 		return nil
 	}
 	defer q.fileCollection.Unlock()
-	interrupted := q.collectInterruptedUploads(requestCtx, discoverLegacy)
-	_, published := q.collectPublishedFiles(requestCtx, 0)
-	return errors.Join(interrupted, published)
+	q.mu.RLock()
+	store, retention := q.files, q.fileRetention
+	q.mu.RUnlock()
+	if store == nil || q.clock.Now().Before(store.sweepAt) || !q.sharedTurnCurrent(ctx) {
+		return nil
+	}
+	started := q.clock.Now()
+	defer func() {
+		store.sweepCost = q.clock.Now().Sub(started)
+		store.sweepAt = q.clock.Now().Add(100 * store.sweepCost)
+	}()
+	q.mu.RLock()
+	kept, revision := q.keptFiles(), q.fileReferenceRevision
+	q.mu.RUnlock()
+	live := func(hash string) bool {
+		q.mu.RLock()
+		defer q.mu.RUnlock()
+		if q.fileReferenceRevision != revision {
+			kept, revision = q.keptFiles(), q.fileReferenceRevision
+		}
+		return kept[hash]
+	}
+	err := store.recount(func() (uint64, error) {
+		_, stored, err := store.Sweep(ctx, retention, live)
+		return stored, err
+	})
+	if err != nil {
+		log.Printf("file retention deferred error=%q; retrying next tick", err)
+	}
+	// The previous release's claim records keep nothing now; they drain once
+	// retention has passed since their issue.
+	q.mu.RLock()
+	stale := false
+	cutoff := q.clock.Now().Add(-retention)
+	for _, claim := range q.s.FileInputClaims {
+		stale = stale || !claim.lastIssuance().After(cutoff)
+	}
+	q.mu.RUnlock()
+	if stale && retention > 0 {
+		if err := q.updateRequest(ctx, func() error { q.forgetFileInputClaims("", cutoff); return nil }); err != nil && !errors.Is(err, errSharedTurn) {
+			log.Printf("file claim expiry deferred error=%q", err)
+		}
+	}
+	return nil
 }
 
 // sharedTurnCurrent reports whether this queue still holds the routable shared
@@ -648,318 +534,3 @@ func (q *Queue) sharedTurnCurrent(ctx context.Context) bool {
 	t, err := w.authority.current(call)
 	return err == nil && t.ready && sameSharedTurn(t, w.turn) && !w.disabled.Load()
 }
-
-// Each pass snapshots candidates under a short read lock, then works in
-// batches. A batch moves eligible blobs to unique trash names, checks that no
-// publication was in flight and the turn is current, rechecks custody under a
-// short q.mu read lock, and then purges or restores each entry. Entries left
-// by an interrupted pass or a late move are verified the same way. One commit
-// transaction ends the pass. Measured control pressure ends the pass after its
-// first batch rather than before it, so collection always progresses (#1375).
-// With need zero an idle queue keeps draining; a capacity-refused write passes
-// its need instead, and collection of already authorized bytes continues until
-// it frees that many.
-func (q *Queue) reclaimPublishedFilesUntil(requestCtx context.Context, need uint64) (freed uint64, _ error) {
-	if !q.fileCollection.TryLock() {
-		return 0, nil
-	}
-	defer q.fileCollection.Unlock()
-	return q.collectPublishedFiles(requestCtx, need)
-}
-
-func (q *Queue) collectPublishedFiles(requestCtx context.Context, need uint64) (freed uint64, _ error) {
-	unlock := requestReadLock(requestCtx, &q.mu)
-	store := q.files
-	if store == nil {
-		unlock()
-		return 0, nil
-	}
-	refs := q.captureFileReferences(true, nil, nil, false)
-	revision := q.fileReferenceRevision
-	age := q.filePublicationAge(q.clock.Now())
-	claimCutoff := age.now.Add(-q.s.PublicationHorizon)
-	markers, bundles := q.jobUploadMarkers(), maps.Clone(q.s.BundleUploads)
-	unlock()
-
-	type candidate struct {
-		ref            jobfiles.Ref
-		trash          string
-		upload, bundle bool
-	}
-	current := jobfiles.Store{Dir: store.root}
-	leftovers, err := current.TrashEntries()
-	if err != nil {
-		return 0, err
-	}
-	orphanCutoff := age.now.Add(-age.retention)
-	orphans := map[string]time.Time{}
-	plan := func(ref jobfiles.Ref, trash string) (candidate, bool) {
-		hash := ref.SHA256
-		c := candidate{ref: ref, trash: trash}
-		if age.retention > 0 && refs[hash].flags&fileReferenced == 0 {
-			if mark := markers[hash]; !mark.IsZero() && !mark.After(orphanCutoff) {
-				c.upload = true
-				orphans[hash] = mark
-			} else if at, ok := bundles[hash]; ok && !at.After(orphanCutoff) {
-				c.bundle = true
-			}
-		}
-		return c, c.upload || c.bundle || trash != "" || refs[hash].collectionEligible()
-	}
-	items := []candidate{}
-	candidates := make(map[string]bool, len(refs))
-	for hash, ref := range refs {
-		if ref.collectionEligible() {
-			candidates[hash] = true
-		}
-	}
-	if age.retention > 0 {
-		for hash, at := range markers {
-			if !at.IsZero() && !at.After(orphanCutoff) && refs[hash].flags&fileReferenced == 0 {
-				candidates[hash] = true
-			}
-		}
-		for hash, at := range bundles {
-			if !at.After(orphanCutoff) && refs[hash].flags&fileReferenced == 0 {
-				candidates[hash] = true
-			}
-		}
-	}
-	inTrash, gone := map[string]bool{}, map[string]bool{}
-	for _, hash := range leftovers {
-		inTrash[hash] = true
-	}
-	for hash := range candidates {
-		if requestCtx.Err() != nil {
-			return 0, requestCtx.Err()
-		}
-		ref := FileRef{SHA256: hash}
-		if ref.Validate() != nil {
-			continue
-		}
-		if st, err := os.Lstat(store.blob(ref)); err == nil {
-			ref.SizeBytes = st.Size()
-			if entry, ok := plan(jobfiles.Ref(ref), ""); ok {
-				items = append(items, entry)
-			}
-		} else if errors.Is(err, os.ErrNotExist) {
-			// A predecessor can finish the local unlink before losing its
-			// turn to record the receipt. Live trash still needs custody.
-			if !inTrash[hash] {
-				plan(jobfiles.Ref{SHA256: hash}, "")
-				gone[hash] = true
-			}
-		} else {
-			log.Printf("file retention deferred hash=%s error=%q; retrying next tick", hash, err)
-		}
-	}
-	for path, hash := range leftovers {
-		if st, err := os.Lstat(path); err == nil {
-			entry, _ := plan(jobfiles.Ref{SHA256: hash, SizeBytes: st.Size()}, filepath.Base(path))
-			items = append(items, entry)
-		}
-	}
-	deferred, yielded := false, false
-	var reclaimedBlobs uint64
-	busy := errors.New("file publication is in progress")
-	held := errors.New("digest publication is in progress")
-	collector := jobfiles.Collection{
-		Store:      current,
-		BeforeMove: store.beforeTrash,
-		Retired: func(ref jobfiles.Ref) {
-			store.changed(ref.SHA256)
-			gone[ref.SHA256] = true
-			reclaimedBlobs++
-		},
-	}
-	batch := fileCollectionBatch(len(refs) + len(markers) + len(bundles) + len(leftovers))
-	for i, entry := range items {
-		if requestCtx.Err() != nil || need > 0 && freed >= need {
-			break
-		}
-		if i >= batch && i%batch == 0 && need == 0 && q.fileReclaimUnderPressure() {
-			yielded = true
-			break
-		}
-		collector.Claim = func(ctx context.Context, ref jobfiles.Ref) (func(context.Context, os.FileInfo) (bool, error), func(), error) {
-			if !q.fileLifecycle.TryLock() {
-				return nil, nil, busy
-			}
-			q.fileLifecycle.Unlock()
-			release := store.publication.TryRetire(ref.SHA256)
-			if release == nil {
-				return nil, nil, held
-			}
-			return func(ctx context.Context, st os.FileInfo) (bool, error) {
-				if !q.fileLifecycle.TryLock() {
-					return false, busy
-				}
-				q.fileLifecycle.Unlock()
-				if !q.sharedTurnCurrent(ctx) {
-					return false, busy
-				}
-				unlock := requestReadLock(ctx, &q.mu)
-				defer unlock()
-				if revision != q.fileReferenceRevision {
-					refs = q.captureFileReferences(true, nil, nil, false)
-					revision = q.fileReferenceRevision
-					age = q.filePublicationAge(q.clock.Now())
-				}
-				hash := ref.SHA256
-				r := refs[hash]
-				removed := r.collectionEligible()
-				if entry.upload {
-					at, marked := q.jobUploadMarker(hash)
-					removed = marked && at.Equal(orphans[hash]) && r.flags&fileReferenced == 0
-				} else if entry.bundle {
-					at, marked := q.s.BundleUploads[hash]
-					removed = marked && at.Equal(bundles[hash]) && r.flags&fileReferenced == 0
-				}
-				bundleTime, tracked := q.s.BundleUploads[hash]
-				expired := r.flags&fileExpired != 0
-				return q.files == store && removed && (!tracked || expired || !bundleTime.After(orphanCutoff)) &&
-					age.payloadEligible(st, entry.upload || tracked, expired), nil
-			}, release, nil
-		}
-		var released uint64
-		if entry.trash == "" {
-			released, err = collector.Retire(requestCtx, entry.ref)
-		} else {
-			released, err = collector.Finish(requestCtx, jobfiles.TrashEntry{Name: entry.trash, Ref: entry.ref})
-		}
-		if errors.Is(err, busy) {
-			deferred = true
-			break
-		}
-		if errors.Is(err, held) {
-			deferred = true
-			continue
-		}
-		if err != nil {
-			log.Printf("file retention deferred hash=%s error=%q; retrying next tick", entry.ref.SHA256, err)
-			continue
-		}
-		freed = addDiskBytes(freed, released)
-	}
-	store.noteCollection(q.clock.Now(), reclaimedBlobs, freed, deferred, yielded, max(0, len(items)-int(reclaimedBlobs)))
-	unlock = requestLock(requestCtx, &q.mu)
-	warn := deferred && !q.fileCollectionDeferred
-	q.fileCollectionDeferred = deferred
-	unlock()
-	if warn {
-		log.Printf("file retention deferred: publication or reference verification in progress; retrying next tick")
-	}
-	if len(gone) == 0 {
-		return 0, nil
-	}
-	err = q.updateRequest(requestCtx, func() error {
-		if q.files != store {
-			return nil
-		}
-		for hash := range gone {
-			q.forgetFileInputClaims(hash, claimCutoff)
-			delete(q.s.RetiredJobFiles, hash)
-
-			if at, ok := orphans[hash]; ok {
-				if q.s.JobInputUploads[hash].Equal(at) {
-					delete(q.s.JobInputUploads, hash)
-				}
-				if q.s.AttemptOutputUploads[hash].Equal(at) {
-					delete(q.s.AttemptOutputUploads, hash)
-				}
-			}
-			if q.s.BundleUploads[hash].Equal(bundles[hash]) {
-				delete(q.s.BundleUploads, hash)
-			}
-		}
-		removed := func(hash string) bool { return gone[hash] }
-		mark := func(j *Job) {
-			if j != nil && j.FileReclamation != nil && slices.ContainsFunc(j.FileReclamation.Pending, removed) {
-				q.touchJob(j.ID)
-				j.FileReclamation.Pending = slices.DeleteFunc(j.FileReclamation.Pending, removed)
-			}
-		}
-		for _, j := range q.s.Jobs {
-			mark(j)
-		}
-		for _, record := range q.s.Submissions {
-			mark(record.Job)
-		}
-		return nil
-	})
-
-	if errors.Is(err, errSharedTurn) {
-		// Physical retirement already passed the exact-turn fence. The
-		// successor can settle its receipts from the remaining local names.
-		err = nil
-	}
-	return freed, err
-}
-
-// The planner and collector must agree on both publication grace and the
-// longer blob-age rule for positively marked orphan uploads. Expired/released
-// bundles keep publication grace but no second retention window from upload.
-// Other expired job files use the grace capped at the queue's file retention.
-func (a filePublicationAge) payloadEligible(st os.FileInfo, marked, expired bool) bool {
-	if !marked {
-		return !a.protects(st.ModTime(), true)
-	}
-	return !a.protects(st.ModTime(), false) && st.Mode().IsRegular() && (expired || !st.ModTime().After(a.now.Add(-a.retention)))
-}
-
-func hasJobFiles(j *Job) bool {
-	for _, files := range jobFileManifests(j) {
-		if len(files) > 0 {
-			return true
-		}
-	}
-	return false
-}
-
-type filePublicationAge struct {
-	now, measuredSince        time.Time
-	retention, legacy, recent time.Duration
-}
-
-// Caller holds q.mu. A first settlement after upgrade establishes the clock
-// boundary for new evidence. Earlier publications retain their previous grace.
-func (q *Queue) filePublicationAge(now time.Time) filePublicationAge {
-	age := filePublicationAge{now: now, retention: q.fileRetention, legacy: q.s.PublicationHorizon}
-	if timing := q.s.PublicationTimings; timing != nil && len(timing.Peaks) > 0 {
-		age.measuredSince, age.legacy = timing.MeasuredSince, timing.LegacyGrace
-		age.recent = timing.Peaks[len(timing.Peaks)-1].Delay
-		for _, sample := range timing.Peaks {
-			if sample.recent(now, q.fileRetention) {
-				age.recent = max(age.recent, sample.Delay)
-			}
-		}
-	}
-	return age
-}
-
-func (a filePublicationAge) grace(modified time.Time) time.Duration {
-	grace := a.legacy
-	if !a.measuredSince.IsZero() && modified.After(a.measuredSince) {
-		grace = a.recent
-	}
-	return grace
-}
-
-func (a filePublicationAge) protects(modified time.Time, expiredJobFile bool) bool {
-	grace := a.grace(modified)
-	if expiredJobFile && a.retention > 0 {
-		grace = min(grace, a.retention)
-	}
-	return modified.After(a.now.Add(-grace))
-}
-
-// Measured control pressure: a control request has waited on q.mu longer than
-// one mean uncontended hold. Collection yields after a batch, never before one.
-func (q *Queue) fileReclaimUnderPressure() bool { busy, _ := q.evidencePressure(); return busy }
-
-// One batch costs one fence hold, one q.mu recheck and its share of the pass's
-// commit. The recheck already walks every reference, upload marker and bundle
-// record under q.mu (n of them), as does the snapshot; a batch of at most n
-// candidates therefore keeps the pass's locked work within a constant factor of
-// the zero-reclaim pass the queue already runs every tick, whatever the backlog.
-func fileCollectionBatch(n int) int { return max(1, n) }
