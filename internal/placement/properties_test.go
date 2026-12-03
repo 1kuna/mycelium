@@ -455,13 +455,17 @@ func (c *checker) reclaim(st Stop, v, d *Job) {
 // needed (MY-50: priority covers only what production needs; MY-70: work
 // that can run concurrently does; MY-26 and #2660: only as many move as the
 // room needs): every stop made for a demand, a release, rank reclaim or move,
-// is on a machine the demand can run on, and none is redundant. Other
-// demands' claims come first, once all the work already stopping has
-// released (a first run's claim is charged all the room it then finds): with
-// the demand held back, that work and this plan's stops for other demands
-// release, and what Place then starts for work not below the demand stays.
-// The demand must then not start with all of its new stops, or any one of
-// them, left running.
+// is on a machine the demand can run on, and none is redundant. The claims
+// of demands served before it come first, once all the work already stopping
+// has released (a first run's claim is charged all the room it then finds):
+// with the demand held back, that work and this plan's stops for those
+// demands release, and what Place then starts for work not below the demand
+// stays. The demand must then not start with all of its new stops, or any
+// one of them, left running. Demands are served in the order their stops
+// appear in the plan, rank first. A later demand's stops don't count against
+// an earlier one: they were made because the earlier claim took its room,
+// and the earlier demand's choice of machine follows MY-18 (the least
+// valuable machine that fits), not the room a later release would free.
 func (c *checker) needed(p Plan) {
 	byDemand := map[string][]Stop{}
 	var demands []string
@@ -473,9 +477,12 @@ func (c *checker) needed(p Plan) {
 			byDemand[st.For] = append(byDemand[st.For], st)
 		}
 	}
-	stopFor := map[string]string{}
+	stopFor, served := map[string]string{}, map[string]int{}
 	for _, st := range p.Stops {
 		stopFor[st.Job] = st.For
+	}
+	for i, id := range demands {
+		served[id] = i
 	}
 	planned := project(c.s, p.Starts, p.Prepares, nil, nil, c.now, c.now, false, time.Time{}, func(*Job) bool { return false })
 	for _, id := range demands {
@@ -494,7 +501,8 @@ func (c *checker) needed(p Plan) {
 		held.Jobs[i].Paused = true
 		_, s := c.step(held, d, func(j *Job, a *Attempt) bool {
 			by, stopped := stopFor[j.ID]
-			return a.Stopping || stopped && by != id
+			turn, claim := served[by]
+			return a.Stopping || stopped && by != id && (!claim || turn < served[id])
 		})
 		s.Jobs[slices.IndexFunc(s.Jobs, func(j Job) bool { return j.ID == id })].Paused = false
 		if started, _ := c.step(s, d, func(*Job, *Attempt) bool { return false }); started {

@@ -51,10 +51,10 @@ var (
 )
 
 // fastSeeds is the quick gate's fixed property sample: the first 24 seeds,
-// then seeds whose traces found a planner defect, each kept as its
+// then seeds whose traces found a planner or checker defect, each kept as its
 // regression (#2674, Sol's first MY-71 review).
 var fastSeeds = []int64{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
-	96, 352, 541, 714, 776, 1549, 1693, 4101, 8755, 9538, 9778, 10932, 11122, 11371, 11629}
+	96, 352, 541, 714, 776, 1138, 1549, 1693, 4101, 8755, 9538, 9778, 10932, 11122, 11371, 11629}
 
 // openReference opens the current queue the way its own scenario test does,
 // and reads its worker freshness classification for the harness.

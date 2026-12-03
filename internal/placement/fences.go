@@ -668,8 +668,9 @@ func (p *pass) destination(h *holder, from *room) *route {
 // finite resumable work, which saves and moves. Production and XPU work are
 // never victims (an XPU stop has no safe kill deadline), nor is work inside
 // its starvation guard or just restarted after repeated production stops.
-// Only as many move as the room needs, and one reclaim per machine is in
-// flight at a time.
+// Only as many move as the room needs, one reclaim per machine is in flight
+// at a time, and a demand whose reclaim is releasing room it needs waits for
+// that release rather than taking another machine's work too.
 const (
 	reclaimWait     = 150 * time.Second // The queue's ProductionStartTimeout.
 	reclaimMinGuard = 30 * time.Minute  // At most two rank interruptions an hour.
@@ -702,7 +703,7 @@ func (p *pass) reclaim(j *Job, routes map[*room]*route, reasons map[*room]Reason
 				victims = append(victims, h)
 			}
 		}
-		if promised || len(victims) == 0 {
+		if promised || len(credit)+len(victims) == 0 {
 			continue
 		}
 		slices.SortFunc(victims, func(a, b *holder) int { return cmp.Or(b.start.Compare(a.start), cmp.Compare(a.job.ID, b.job.ID)) })

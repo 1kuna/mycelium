@@ -5,6 +5,7 @@ package placement
 // Macs, so only the CUDA host can run the waiter.
 
 import (
+	"slices"
 	"testing"
 	"time"
 )
@@ -277,4 +278,40 @@ func TestRankReclaimEligibility(t *testing.T) {
 			t.Fatalf("after the stop grace: %+v", got.Stops)
 		}
 	})
+}
+
+// Seed 758: a demand whose rank reclaim is already releasing on one machine
+// waits for it. Each check-in plans again, and a later pass that skipped
+// the machine with no new victim stopped work on every other machine too.
+func TestRankReclaimWaitsForItsStopsElsewhere(t *testing.T) {
+	policy := Policy{Projects: map[string]Project{"high": {Weight: 4}, "low": {Weight: 1}}}
+	now := fixed(t0.Add(time.Hour))
+	m := func(id string) Machine {
+		return Machine{ID: id, Session: "s-" + id, OS: "linux", Arch: "amd64", Cores: 1, RAM: Pool{Free: 60, Capacity: 64}}
+	}
+	holder := func(id, machine string) Job {
+		j := cpuHolder(id, "low", 1, t0)
+		j.Attempts[0].Machine, j.Attempts[0].Session = machine, "s-"+machine
+		return j
+	}
+	high := cpuJob("high", "high", "", 1, 1, time.Minute)
+	high.WaitingSince = t0
+	s := Snapshot{Machines: []Machine{m("a"), m("b")}, Jobs: []Job{holder("low-a", "a"), holder("low-b", "b"), high}, Policy: policy}
+	first := Place(s, now)
+	if len(first.Stops) != 1 || first.Stops[0].Cause != "rank" {
+		t.Fatalf("first pass: %+v", first.Stops)
+	}
+	if v := violations(s, first, now); len(v) > 0 {
+		t.Errorf("first pass: %v", v)
+	}
+	i := slices.IndexFunc(s.Jobs, func(j Job) bool { return j.ID == first.Stops[0].Job })
+	a := &s.Jobs[i].Attempts[0]
+	a.Stopping, a.StopCause, a.StopFor = true, "rank", "high"
+	again := Place(s, now)
+	if len(again.Stops) != 0 {
+		t.Fatalf("a second reclaim while the first releases: %+v", again.Stops)
+	}
+	if v := violations(s, again, now); len(v) > 0 {
+		t.Errorf("second pass: %v", v)
+	}
 }
