@@ -94,6 +94,10 @@ func migrateWorkerUnitArgv(c ServiceConfig, unit []byte) (ServiceConfig, error) 
 			c.CPUBudgetCores = actual.CPUBudgetCores
 		case "reserve-memory-gb":
 			c.Detection.ReserveGB = actual.Detection.ReserveGB
+		case "memory-gb", "memory-mode":
+			// A fixed GPU memory budget or mode is a ceiling MY-63 replaced
+			// with measured memory: the installer detects both again.
+			c.Detection.MemoryGB, c.Detection.MemoryMode = 0, ""
 		case "reserve-host-memory-gb":
 			c.ReserveHostMemoryGB = actual.ReserveHostMemoryGB
 		case "daily-use":
@@ -132,7 +136,7 @@ func migrateWorkerUnitArgv(c ServiceConfig, unit []byte) (ServiceConfig, error) 
 			if json.Unmarshal([]byte(*deviceSettings), &devices) == nil && slices.Equal(devices, c.MachineDevices) {
 				return
 			}
-		case "host-memory-budget-gb", "host-memory-budget-measured", "memory-ceiling-slack-gb", "require-memory-ceilings", "model-listen", "model-advertise":
+		case "host-memory-budget-gb", "host-memory-budget-measured", "memory-ceiling-slack-gb", "require-memory-ceilings", "model-listen", "model-advertise", "memory-gb", "memory-mode":
 			return
 		case "reserve-cpu-cores", "cpu-budget-cores", "reserve-memory-gb", "reserve-host-memory-gb", "daily-use", "laptop", "desktop":
 			return

@@ -12,11 +12,14 @@ import (
 func TestInstallMigratesLegacyWorkerArgvSettings(t *testing.T) {
 	f := newInstallMatrixFixture(t, "linux", "worker", 2)
 	c := f.c
+	detected := c.Detection
 	legacyArgs := append([]string{}, c.Args()...)
 	legacyArgs = append(legacyArgs,
 		"--reserve-cpu-cores", "2",
 		"--cpu-budget-cores", "8",
 		"--reserve-memory-gb", "1.5",
+		"--memory-gb", "7",
+		"--memory-mode", "unified",
 		"--reserve-host-memory-gb", "4",
 		"--host-memory-budget-gb", "24",
 		"--host-memory-budget-measured",
@@ -49,6 +52,9 @@ func TestInstallMigratesLegacyWorkerArgvSettings(t *testing.T) {
 	}
 	if saved.CPUReserveCores != 2 || saved.CPUBudgetCores != 8 || saved.Detection.ReserveGB != 1.5 || saved.ReserveHostMemoryGB != 4 || !saved.DailyUse || !saved.Laptop || saved.Desktop {
 		t.Fatalf("live argv settings were not migrated: %+v", saved)
+	}
+	if saved.Detection.MemoryGB != detected.MemoryGB || saved.Detection.MemoryMode != detected.MemoryMode {
+		t.Fatalf("a retired fixed GPU memory setting replaced detection: saved %+v, detected %+v", saved.Detection, detected)
 	}
 	if saved.HostMemoryBudgetGB != 0 || saved.HostMemoryBudgetMeasured || saved.MemoryCeilingSlackGB != 0 || saved.RequireMemoryCeilings {
 		t.Fatalf("retired memory ceilings survived migration: %+v", saved)
