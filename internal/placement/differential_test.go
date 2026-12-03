@@ -48,6 +48,7 @@ var (
 	diffReport = flag.String("differential.report", "", "write per-seed sweep results to this TSV file")
 	diffOld    = flag.Bool("differential.old", true, "compare a sweep with the old scheduler")
 	diffFresh  = flag.Bool("differential.ownfresh", false, "plan from the harness's own worker freshness, not the old queue's")
+	diffLong   = flag.Bool("differential.long", true, "give a sweep's seeds the generator's long phase (the old scheduler replays it slowly)")
 )
 
 // fastSeeds is the quick gate's fixed property sample: the first 24 seeds,
@@ -311,7 +312,7 @@ func TestDifferential(t *testing.T) {
 		for _, seed := range seeds {
 			t.Run(fmt.Sprint(seed), func(t *testing.T) {
 				t.Parallel()
-				s := scenario.GenerateScript(seed, *diffSteps, *diffSeeds > 0)
+				s := scenario.GenerateScript(seed, *diffSteps, *diffSeeds > 0 && *diffLong)
 				o, _, _, err := runSeed(t, s, compare)
 				if err != nil {
 					t.Fatal(err)
