@@ -296,6 +296,9 @@ type Queue struct {
 	memoryEvidence        *memoryEvidence      // Immutable committed estimates and calibration.
 	memoryEvidencePending *memoryEvidence      // Staged with the result transaction.
 	poolLastStop          map[string]time.Time
+	// placementRev moves with every write turn: a plan applies only at the
+	// revision its snapshot read (q.mu).
+	placementRev uint64
 	memoryShadow          shadowQueueMonitor
 }
 
@@ -1533,10 +1536,10 @@ func (q *Queue) maintainPass(plan bool) {
 	}
 	// Planning can scan the full waiting set. Keep the journal and the writer
 	// turn while releasing the physical mutex; only committed views read now.
-	_ = q.withoutQueueMutex(func() error {
-		q.planBatchReleases()
-		return nil
-	})
+	if !q.networkQuiet {
+		plan, _ := q.planPlacement()
+		q.applyStops(plan)
+	}
 	q.settleMaintenance()
 }
 

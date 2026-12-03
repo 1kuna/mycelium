@@ -379,9 +379,6 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 		q.withdrawUnavailable(&m)
 		q.acceptFaultEvidence(&m)
 		q.quarantineDeviceAttempts(&m)
-		if m.memoryShadowOrder == healthReportOrder {
-			q.stopShortMemoryPool(&m, memoryReceivedAt, c.period)
-		}
 		q.observeRestartService(c.contact)
 		// Reservation accounting and offers share a writer's comparisons.
 		// A detached status projection does not persist admission evidence.
@@ -433,7 +430,7 @@ func (q *Queue) processCheckinContext(ctx context.Context, c Checkin, healthRepo
 			}
 			boundPreparationStops()
 			if len(reply.EnvironmentPlan) == 0 {
-				reply.EnvironmentPlan = q.issueEnvironmentOffer(q.checkinEnvironmentOffer(&m))
+				reply.EnvironmentPlan = q.redeliverPreparation(&m)
 			}
 			for _, target := range q.machineTargets(&m) {
 				reply.ExtensionQualificationPlan = append(reply.ExtensionQualificationPlan, q.extensionQualificationPlan(target)...)

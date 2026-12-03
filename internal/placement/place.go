@@ -276,7 +276,7 @@ func (p *pass) better(j *Job, a, b *route, later bool) bool {
 	if !later {
 		now = cmp.Or(prefer(a.hintsFit, b.hintsFit), cmp.Compare(p.openings[a.r.m.ID], p.openings[b.r.m.ID]))
 	}
-	return cmp.Or(now, cmp.Compare(scarcity(a), scarcity(b)),
+	return cmp.Or(prefer(!a.fallback, !b.fallback), now, cmp.Compare(scarcity(a), scarcity(b)),
 		prefer(ra > 0, rb > 0), cmp.Compare(ra, rb), prefer(warm(j, a.r.m), warm(j, b.r.m)),
 		prefer(!a.prepare, !b.prepare), cmp.Compare(a.r.m.MemoryTotal, b.r.m.MemoryTotal), cmp.Compare(a.r.m.ID, b.r.m.ID)) < 0
 }
@@ -379,6 +379,7 @@ type route struct {
 	setup    *cardRoom // The card a device setup runs on.
 	alone    bool      // It needs the machine to itself.
 	hintsFit bool      // Its declared sizes fit what is free there now.
+	fallback bool      // GPU work's opted-in CPU route: taken only when no card route starts.
 }
 
 // fit is the best route the job has on the machine. Each card backend is its
@@ -416,6 +417,9 @@ func (p *pass) fit(j *Job, r *room) (*route, Reason) {
 // or why the machine can never run the job.
 func (p *pass) views(j *Job, r *room) ([]*route, []Reason, Reason) {
 	m, n := r.m, j.Needs
+	if why, barred := j.Barred[m.ID]; barred {
+		return nil, nil, why
+	}
 	switch {
 	case n.Pin.Machine != "" && n.Pin.Machine != m.ID:
 		return nil, nil, cannot("pin", m.ID, "pinned to "+n.Pin.Machine)
@@ -444,13 +448,16 @@ func (p *pass) views(j *Job, r *room) ([]*route, []Reason, Reason) {
 			}
 			by[c.Backend].usable = append(by[c.Backend].usable, c)
 		}
+		slices.SortFunc(bases, func(a, b *route) int { return cmp.Compare(a.backend, b.backend) })
+		if slices.Contains(n.Backends, "cpu") {
+			bases = append(bases, &route{r: r, backend: "cpu", fallback: true})
+		}
 		switch {
 		case len(bases) == 0 && off == nil:
 			return nil, nil, cannot("backend", m.ID, "no accepted accelerator")
 		case len(bases) == 0:
 			return nil, nil, Reason{Kind: NeedsOwner, Code: "card_off", Machine: m.ID, Detail: "card " + off.ID + " is out: " + off.OffReason}
 		}
-		slices.SortFunc(bases, func(a, b *route) int { return cmp.Compare(a.backend, b.backend) })
 	}
 	rts, whys := make([]*route, len(bases)), make([]Reason, len(bases))
 	for i, base := range bases {
@@ -468,7 +475,7 @@ func variantBefore(a, b *route) bool {
 		}
 		return out
 	}
-	return cmp.Or(cmp.Compare(len(a.cards), len(b.cards)), slices.Compare(ids(a), ids(b))) < 0
+	return cmp.Or(prefer(!a.fallback, !b.fallback), cmp.Compare(len(a.cards), len(b.cards)), slices.Compare(ids(a), ids(b))) < 0
 }
 
 // view fills one backend's route: its shape and hard limits, then whether it
@@ -506,7 +513,8 @@ func (p *pass) view(j *Job, rt *route) (*route, Reason) {
 		// size is a hint, so with no card big enough the job still takes one
 		// (the queue offers the single card when no group fits the hint).
 		if n.MinCard > physical || !groups && (n.MinCard > largest || known(rt.size.card, rt.size.cardKnown) > largest) {
-			return nil, cannot("card_capacity", m.ID, "its cards are too small")
+			need := max(n.MinCard, known(rt.size.card, rt.size.cardKnown))
+			return nil, cannot("card_capacity", m.ID, "needs "+trim(need)+" GiB of card memory, the largest card holds "+trim(largest))
 		}
 		rt.measured = rt.usable[0].Measured
 	} else {

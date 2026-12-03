@@ -202,12 +202,19 @@ type Job struct {
 	// Yield keeps a moved job off the machine it left while the demand it
 	// moved for still waits (MY-26).
 	Yield *Yield
+	// Barred are the machines the queue rules out for it, with why, from facts
+	// the planner doesn't model: a worker capability, an extension variant,
+	// storage, or a previous attempt's process there not yet released.
+	Barred map[string]Reason
 }
 
 type Yield struct{ Demand, Machine string }
 
 type Needs struct {
-	Backends []string // Accepted accelerator backends; "any" accepts every one. Empty is CPU work.
+	// Accepted accelerator backends; "any" accepts every one. Empty is CPU
+	// work. "cpu" beside accelerator backends is GPU work's opted-in CPU
+	// fallback (MY-54): it runs on a core only when no card route starts now.
+	Backends []string
 	Cores    int      // Zero means one.
 	HostRAM  float64  // Declared host memory: the charge on a Declared pool.
 	MinRAM   float64  // Hard floors the submitter declared.

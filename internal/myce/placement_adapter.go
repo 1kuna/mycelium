@@ -1,0 +1,1125 @@
+package myce
+
+import (
+	"cmp"
+	"encoding/json"
+	"maps"
+	"math"
+	"slices"
+	"strings"
+	"time"
+
+	"mycelium/internal/placement"
+)
+
+// The queue's side of the placement planner (plan item 4). The queue reads
+// its stored facts into a snapshot under q.mu, internal/placement plans
+// outside the lock, and the queue applies the plan back under q.mu, action by
+// action, only while each action's fence still holds. Item 6's queue core
+// replaces this adapter.
+
+// placementFacts is one snapshot plus the waits the queue decides itself:
+// jobs a queue-core blocker keeps out of placement altogether.
+type placementFacts struct {
+	snapshot placement.Snapshot
+	waits    map[string]placement.Reason
+	// cold marks the jobs whose size on a sizing platform and card count is
+	// unlearned: the worker gives such a first run only startup room.
+	runs map[string]map[sizingKey]bool
+}
+
+type sizingKey struct {
+	platform string
+	cards    int
+}
+
+// placementSnapshot reads the planner's facts. The caller holds q.mu or owns a
+// detached view.
+func (q *Queue) placementSnapshot() placementFacts {
+	now := q.clock.Now()
+	f := placementFacts{waits: map[string]placement.Reason{}, runs: map[string]map[sizingKey]bool{}}
+	s := &f.snapshot
+	s.Revision = q.placementRev
+	s.Policy = q.placementPolicy()
+	machines := slices.Collect(maps.Values(q.s.Machines))
+	slices.SortFunc(machines, func(a, b *Machine) int { return strings.Compare(a.ID, b.ID) })
+	machines = slices.DeleteFunc(machines, func(m *Machine) bool { return m.Gone })
+	for _, m := range machines {
+		s.Machines = append(s.Machines, q.placementMachine(m, now))
+	}
+	views := placementViews(s.Machines)
+	released := q.releasedDemands()
+	evidence := q.currentMemoryEvidence()
+	jobs := slices.Collect(maps.Values(q.liveJobs()))
+	slices.SortFunc(jobs, func(a, b *Job) int { return strings.Compare(a.ID, b.ID) })
+	ready := map[string][]string{}
+	for _, j := range jobs {
+		if j.State != "queued" && j.State != "paused" && !batchReservesCapacity(j) {
+			continue
+		}
+		if j.State == "queued" || j.State == "paused" {
+			if why, held := q.queueWait(j); held {
+				f.waits[j.ID] = why
+				continue
+			}
+		}
+		pj := q.placementJob(j, machines, released[j.ID], now)
+		pj.History, pj.FamilyRuns, f.runs[j.ID] = q.learnedRuns(j, machines, views, evidence)
+		if pj.Environment != "" {
+			for _, m := range machines {
+				if q.environmentReadyOn(j, m) {
+					ready[m.ID] = append(ready[m.ID], pj.Environment)
+				}
+			}
+		}
+		s.Jobs = append(s.Jobs, pj)
+	}
+	for i := range s.Machines {
+		s.Machines[i].Environments = ready[s.Machines[i].ID]
+	}
+	s.Service = q.placementService(now)
+	s.FirstRuns = map[string][]float64{}
+	for key, peaks := range evidence.first {
+		if key.Pool == "ram" {
+			platform := strings.TrimPrefix(key.Platform, memoryV2Prefix)
+			s.FirstRuns[platform] = append(s.FirstRuns[platform], peaks...)
+		}
+	}
+	return f
+}
+
+func (q *Queue) placementPolicy() placement.Policy {
+	p := q.effectivePriorityPolicy()
+	out := placement.Policy{Projects: map[string]placement.Project{}}
+	for _, t := range p.Tiers {
+		out.Tiers = append(out.Tiers, placement.Tier{Name: t.Name, Selectors: slices.Clone(t.Selectors)})
+	}
+	for name, v := range q.s.Policies {
+		out.Projects[name] = placement.Project{Weight: v.Weight, MaxConcurrent: v.MaxConcurrent}
+	}
+	return out
+}
+
+// placementService is each project's recent service by tier and resource
+// family: the fair-share fact.
+func (q *Queue) placementService(now time.Time) []placement.Service {
+	var out []placement.Service
+	for key, u := range q.s.FairUsage {
+		var parts [3]string
+		if err := json.Unmarshal([]byte(key), &parts); err != nil {
+			continue
+		}
+		family := "cpu"
+		if parts[1] == "gpu" {
+			family = "accelerator"
+		}
+		out = append(out, placement.Service{Tier: parts[0], Family: family, Project: parts[2], Seconds: decayed(u, now), At: now})
+	}
+	slices.SortFunc(out, func(a, b placement.Service) int {
+		return cmp.Or(strings.Compare(a.Tier, b.Tier), strings.Compare(a.Family, b.Family), strings.Compare(a.Project, b.Project))
+	})
+	return out
+}
+
+// placementMachine is one worker's latest report and the queue's facts about
+// it, in the planner's terms.
+func (q *Queue) placementMachine(m *Machine, now time.Time) placement.Machine {
+	t := machineTarget(m)
+	host := hostID(m)
+	policy := q.s.HostMaintenance[host]
+	pm := placement.Machine{ID: m.ID, OS: t.OS, Arch: t.Arch, Session: m.Session,
+		MeasuredGroups: slices.Contains(m.Capabilities, measuredXPUGroupCapability),
+		LastMemoryStop: q.poolLastStop[host],
+		Slots:          q.machineJobLimit(m),
+		Gone:           m.Leaving || m.Replacement != nil,
+		Disabled: q.maintenanceBlocked(host) || m.Recovering || availabilityBlocked(m) || workerMemoryHold(m) != nil ||
+			q.machineCapacityReason(m) != "" || q.startupReleaseHold(host).Kind != "",
+		Silent:    q.unreported[m.ID] || q.workerSuspect(m, now),
+		Dedicated: !ownerGated(m),
+		Builder:   m.EnvironmentBuilder && policy.SharedHost == nil && q.sharedFilesReady(),
+		Cached:    slices.Clone(m.CachedSharedInputs),
+	}
+	pm.Cores, _ = cpuCapacity(m)
+	if b := policy.CPUBudgetCores; b != nil && *b > 0 {
+		pm.Cores = min(pm.Cores, *b)
+	}
+	for _, l := range q.s.PreparationPlans {
+		if l.Kind != "environment" || l.Machine != m.ID || l.Session != m.Session {
+			continue
+		}
+		p := placement.Preparation{Environment: environmentToken(l.Demand), Job: l.Demand, Cores: max(1, l.CPUCores), Device: l.Device}
+		if !l.Started && l.PriorityStop == nil || l.Started {
+			pm.Preparing = append(pm.Preparing, p)
+		}
+	}
+	physical := 0.0
+	if m.CapabilityProfile != nil {
+		physical = float64(m.CapabilityProfile.SystemMemoryBytes) / (1 << 30)
+	}
+	if o := m.MemoryObservation; validHostMemoryObservation(o) {
+		physical = o.TotalGB
+	}
+	pm.MemoryTotal = max(physical, m.HostAvailableMemoryGB)
+	pm.RAM = q.placementRAM(m, now)
+	devices := m.Devices
+	if devices == nil && m.GPU != "" && m.GPU != "cpu" {
+		devices = []MachineDevice{{ID: legacyCard, Platform: m.GPU, UnifiedMemory: m.UnifiedMemory, FreeMemoryGB: m.FreeMemoryGB,
+			TotalMemoryGB: m.TotalMemoryGB, BudgetGB: m.TotalMemoryGB, MemoryMeasured: m.MemoryMeasured, Reason: m.MemoryError}}
+	}
+	measuredCard := hasMeasuredXPU(m)
+	for _, d := range devices {
+		view := d.machine(*m)
+		c := placement.Card{ID: d.ID, Backend: d.Platform, Unified: d.UnifiedMemory, OffReason: d.Reason}
+		if why := inventoryWaitingReason(&view); why != "" {
+			c.OffReason = why
+		}
+		if m.Devices != nil && q.deviceAdmissionBlocked(&view) {
+			c.OffReason = "turned off by the operator"
+		}
+		c.Off = c.OffReason != ""
+		reading := min(d.FreeMemoryGB, max(d.BudgetGB, d.FreeMemoryGB)) - d.ReserveMemoryGB
+		capacity := d.BudgetGB
+		if capacity == 0 {
+			capacity = d.TotalMemoryGB
+		}
+		c.Pool = placement.Pool{Free: reading, Reading: &reading, Capacity: capacity,
+			Measured: measuredCard && d.Platform == "xpu" && !d.UnifiedMemory, Usage: map[placement.AttemptKey]placement.Usage{}}
+		if !d.MemoryMeasured && d.FreeMemoryGB <= 0 && !c.Measured {
+			c.Unknown = true
+		}
+		for key, sample := range q.hostMemorySamples[m.ID] {
+			if sample.devicePeakGB > 0 && key.session == m.Session && slices.Contains(q.attemptDevices(key.job, key.attempt), d.ID) {
+				c.Usage[placement.AttemptKey{Job: key.job, Attempt: key.attempt}] = placement.Usage{Footprint: sample.devicePeakGB, HighWater: sample.devicePeakGB, Sampled: true}
+			}
+		}
+		if p := memoryPoolReading(m, "card/"+d.ID); p != nil {
+			q.placementSample(&c.Pool, m, p, 0, now)
+		} else if c.Measured {
+			c.Unknown = true // A measured card admits only from its sample.
+		}
+		pm.Cards = append(pm.Cards, c)
+	}
+	return pm
+}
+
+// attemptDevices are the cards a job's current attempt holds.
+func (q *Queue) attemptDevices(job string, attempt int) []string {
+	if j := q.s.Jobs[job]; j != nil && j.Attempt == attempt {
+		if len(j.AllocatedDevices) == 0 {
+			return []string{legacyCard}
+		}
+		return j.AllocatedDevices
+	}
+	return nil
+}
+
+// legacyCard names the one card of a worker that reports no device list.
+const legacyCard = "0"
+
+func (q *Queue) placementRAM(m *Machine, now time.Time) placement.Pool {
+	keep := q.pooledKeep(m)
+	pool := placement.Pool{Measured: usesMeasuredRAM(m), Allowance: m.HostMemoryBudgetGB, Capacity: q.poolAllowance(m),
+		Keep: keep, Declared: m.MemoryShadow == nil, Usage: map[placement.AttemptKey]placement.Usage{},
+		Unknown: !m.HostMemoryMeasured || m.HostMemoryError != ""}
+	if !pool.Measured {
+		// The host's own reading: its available memory within its raw free
+		// memory less the margin, from the worker sharing the host that is
+		// shortest of it.
+		live := q.hostLiveCapacity(m)
+		if live.known {
+			reading := live.capacity
+			pool.Reading = &reading
+		} else {
+			pool.Unknown = true
+		}
+	}
+	for key, sample := range q.hostMemorySamples[m.ID] {
+		if key.session == m.Session && (sample.footprintGB > 0 || sample.peakGB > 0) {
+			pool.Usage[placement.AttemptKey{Job: key.job, Attempt: key.attempt}] = placement.Usage{Footprint: sample.footprintGB,
+				HighWater: max(sample.peakGB, sample.footprintGB), Sampled: true}
+		}
+	}
+	if p := memoryPoolReading(m, "ram"); p != nil {
+		q.placementSample(&pool, m, p, keep, now)
+	} else if pool.Measured {
+		pool.Unknown = true
+	}
+	return pool
+}
+
+// placementSample reads a worker's pool sample: free room above the keep,
+// the forecast, pressure and each attempt's use there.
+func (q *Queue) placementSample(dst *placement.Pool, m *Machine, p *MemoryShadowPool, keep float64, now time.Time) {
+	dst.Stale = !q.freshMemoryPools(m, now)
+	dst.SampledAt = m.MemoryShadow.sampledAt
+	dst.Keep, dst.Pressure = max(keep, p.KeepGB), p.PressureWarning
+	dst.Capacity = max(dst.Capacity, p.CapacityGB)
+	dst.OwnersGrowth = max(0, p.OwnersForecastGB-p.OwnersGB)
+	if p.FreeGB != nil {
+		dst.Free, dst.Forecast = *p.FreeGB, p.ForecastFreeGB
+	} else {
+		dst.Free -= p.KeepGB
+	}
+	// The queue's own keep, when larger than the worker's, comes out of the
+	// room the sample reports.
+	dst.Free -= max(0, keep-p.KeepGB)
+	for _, a := range p.Attempts {
+		u := placement.Usage{Expected: a.ExpectedGB}
+		if a.FootprintGB != nil {
+			u.Footprint, u.HighWater, u.Sampled = *a.FootprintGB, max(a.HighWaterGB, *a.FootprintGB), true
+		}
+		dst.Usage[placement.AttemptKey{Job: a.ID, Attempt: a.Attempt}] = u
+	}
+}
+
+// environmentToken names a job's environment for the planner. A key is
+// specific to each machine's platform, so the planner compares the job's own
+// token: the machines where it is ready list it.
+func environmentToken(job string) string { return "env/" + job }
+
+// queueWait is the wait of a job a queue-core blocker keeps out of placement.
+func (q *Queue) queueWait(j *Job) (placement.Reason, bool) {
+	switch {
+	case cancelled(j):
+		return placement.Reason{Kind: placement.CannotRun, Code: "cancelled", Detail: "the job is cancelled"}, true
+	case jobPaused(j):
+		return placement.Reason{}, false
+	}
+	if h := q.checkpointInputHold(j); h != nil {
+		return holdWait(h), true
+	}
+	if h := q.fanOutCapHold(j); h != nil {
+		return placement.Reason{Kind: placement.WaitingUpstream, Code: h.Kind, Detail: h.Reason}, true
+	}
+	if h := fanOutDispatchedHold(j); h != nil {
+		return placement.Reason{Kind: placement.WaitingUpstream, Code: h.Kind, Detail: h.Reason}, true
+	}
+	if needsNASCheckpoint(j) && !q.checkpointsAvailable() {
+		return placement.Reason{Kind: placement.NeedsOwner, Code: "checkpoint_root", Detail: "queue NAS checkpoint storage is unavailable"}, true
+	}
+	if q.sharedFileHold(j) {
+		return placement.Reason{Kind: placement.NeedsOwner, Code: "file_store_capacity", Detail: "waiting for file store capacity"}, true
+	}
+	return placement.Reason{}, false
+}
+
+// holdWait carries a queue-core hold in the planner's vocabulary.
+func holdWait(h *Hold) placement.Reason {
+	r := placement.Reason{Kind: placement.NeedsOwner, Code: h.Kind, Detail: strings.TrimSpace(strings.Trim(h.Reason+": "+h.Detail, ": "))}
+	if h.Expires != nil {
+		r.Until = *h.Expires
+	}
+	switch h.Kind {
+	case "upstream", "fan_out_dispatched", "fan_out_cap":
+		r.Kind = placement.WaitingUpstream
+	case "reservation", hostAvoidanceHold, checkpointTargetHold, "startup_release", "production_admission", "attempt_release":
+		r.Kind = placement.StartingSoon
+	case "capability", "production_parity", productionParityHostHold, checkpointInputExpiryDue,
+		"deterministically_failed", "no_buildable_worker":
+		r.Kind = placement.NeedsYou
+	case "native_qualification", "building", "waiting_for_builder", "unprepared":
+		r.Kind = placement.Preparing
+	case "no_eligible_host", "pinned_model", "host_requirement":
+		r.Kind = placement.CannotRun
+	}
+	return r
+}
+
+// releasedDemands reports, for each demand some stop was made for, whether
+// every such stop has released: its turn among equal ranks.
+func (q *Queue) releasedDemands() map[string]bool {
+	out := map[string]bool{}
+	pending := map[string]bool{}
+	for _, j := range q.liveJobs() {
+		if stop := priorityStop(j); stop != nil && j.State == "stopping" && stop.Demand != "" {
+			pending[stop.Demand] = true
+		}
+		if n := len(j.AttemptHistory); n > 0 {
+			if stop := j.AttemptHistory[n-1].PriorityStop; stop != nil && stop.Demand != "" {
+				out[stop.Demand] = true
+			}
+		}
+	}
+	for d := range pending {
+		out[d] = false
+	}
+	return out
+}
+
+func (q *Queue) placementJob(j *Job, machines []*Machine, released bool, now time.Time) placement.Job {
+	s := j.Spec
+	pj := placement.Job{ID: j.ID, Project: s.Project, Class: jobClass(s), QueuedAt: j.Queued, WaitingSince: j.WaitingSince,
+		Paused: jobPaused(j), Continuation: j.Dependency != nil || s.After != nil, Released: released && j.State == "queued",
+		MaintenanceResume: j.MaintenanceResume != nil && j.State == "queued", Resumable: s.Resumable,
+		Unbounded: !finiteYieldJob(j), PreemptionCount: j.PreemptionCount}
+	if !dependencyReady(j) {
+		pj.Upstream = "its upstream job"
+		if s.After != nil {
+			pj.Upstream = s.After.Job
+		}
+	}
+	for _, input := range s.SharedInputs {
+		pj.SharedInputs = append(pj.SharedInputs, input.key())
+	}
+	slices.Sort(pj.SharedInputs)
+	if j.ReclaimProtectedSeconds > 0 {
+		pj.Guard = time.Duration(min(j.ReclaimProtectedSeconds, rankReclaimMaxGuard.Seconds()) * float64(time.Second))
+	}
+	pj.MoveCost = measuredMoveGrace(j)
+	if y := j.ScarceHostYield; y != nil && y.Demand != "" {
+		pj.Yield = &placement.Yield{Demand: y.Demand, Machine: y.Machine}
+	}
+	n := &pj.Needs
+	switch {
+	case s.cpuFallback():
+		n.Backends = append(slices.Clone(s.Needs.Platform.Required), "cpu")
+		if len(s.Needs.Platform.Required) == 0 {
+			n.Backends = []string{"any", "cpu"}
+		}
+	case s.Needs.cpuOnly():
+	case len(s.Needs.Platform.Required) > 0:
+		n.Backends = slices.Clone(s.Needs.Platform.Required)
+	default:
+		n.Backends = []string{"any"}
+	}
+	n.Cores = max(s.Needs.cores(), frozenCPUCharge(j))
+	n.HostRAM, n.MinRAM, n.MinCard, n.CardHint = s.Needs.HostMemoryGB, s.Needs.MinHostMemoryGB, s.Needs.MinDeviceMemoryGB, s.Needs.MemoryGB
+	if s.Needs.cpuOnly() {
+		n.CardHint, n.MinCard = 0, 0
+	}
+	n.Reasons = maps.Clone(s.RequirementReasons)
+	for _, t := range s.Targets {
+		n.Targets = append(n.Targets, placement.Target{OS: t.OS, Arch: t.Arch})
+	}
+	if s.ExclusiveDevice {
+		n.Exclusive = "device"
+	}
+	// One reasoned pin: a hard host requirement naming one machine, and a
+	// hard device requirement naming one card.
+	if s.hardHostPin() && len(s.AllowedMachines) == 1 && len(s.ExcludedMachines) == 0 {
+		n.Pin.Machine = s.AllowedMachines[0]
+	}
+	if g := s.Needs.GPU; g != nil && hardDevicePin(s) && len(g.Devices) == 1 {
+		n.Pin.Device = g.Devices[0]
+	}
+	for host, spans := range j.HostAvoidance {
+		for _, a := range spans {
+			if !a.Until.After(now) {
+				continue
+			}
+			for _, m := range machines {
+				if hostID(m) != host {
+					continue
+				}
+				if n.AvoidUntil == nil {
+					n.AvoidUntil = map[string]time.Time{}
+				}
+				if a.Until.After(n.AvoidUntil[m.ID]) {
+					n.AvoidUntil[m.ID] = a.Until
+				}
+			}
+		}
+	}
+	if j.State == "queued" || j.State == "paused" {
+		if environmentNeeded(j) {
+			pj.Environment, pj.SetupOnDevice = environmentToken(j.ID), s.extensionJob() && !s.Needs.cpuOnly()
+		}
+		pj.Barred = map[string]placement.Reason{}
+		for _, m := range machines {
+			if why, barred := q.placementBar(j, m); barred {
+				pj.Barred[m.ID] = why
+			}
+		}
+	}
+	pj.Attempts = q.earlierAttempts(j)
+	if batchReservesCapacity(j) {
+		pj.Attempts = append(pj.Attempts, q.liveAttempt(j))
+		pj.Saved, pj.Resume = q.portableSave(j)
+	}
+	return pj
+}
+
+// environmentReadyOn reports a job whose environment is ready on some view of
+// the machine: built, and for extension work qualified there.
+func (q *Queue) environmentReadyOn(j *Job, m *Machine) bool {
+	for _, view := range q.barViews(j, m) {
+		if j.Spec.extensionJob() && qualifiedExtension(j, view) == nil {
+			continue
+		}
+		if environmentReady(j, view) {
+			return true
+		}
+	}
+	return false
+}
+
+// earlierAttempts are the job's finished attempts that ran: their charges,
+// the peaks they reached and how they ended. A retry is sized from them.
+func (q *Queue) earlierAttempts(j *Job) []placement.Attempt {
+	var out []placement.Attempt
+	for _, c := range j.Copies {
+		if c.StartedAt == nil || c.Memory == nil || c.Attempt == j.Attempt && batchReservesCapacity(j) {
+			continue
+		}
+		platform := c.Memory.Platform
+		if p := strings.Split(platform, "/"); len(p) == 3 {
+			platform = p[0] + "/-/" + p[1] + "/" + p[2]
+		}
+		a := placement.Attempt{Number: c.Attempt, Machine: c.Machine, Session: c.Session, Platform: platform, Devices: slices.Clone(c.AllocatedDevices),
+			RAM: c.Memory.RAM.ChargeGB, HighWaterRAM: c.Memory.RAM.PeakGB, Started: *c.StartedAt, Ended: "lost"}
+		if card := c.Memory.Card; card != nil && len(c.AllocatedDevices) <= 1 {
+			a.Card, a.HighWaterCard = card.ChargeGB, card.PeakGB
+		}
+		if c.StopCause == memoryPressureCause || c.PriorityStop != nil && c.PriorityStop.Cause == memoryPressureCause {
+			a.Ended = "memory"
+		}
+		out = append(out, a)
+	}
+	slices.SortFunc(out, func(a, b placement.Attempt) int { return cmp.Compare(a.Number, b.Number) })
+	return out
+}
+
+// portableSave is a verified checkpoint of the live attempt and the
+// platforms ("os/arch/backend") its resume compatibility proves it resumes
+// on: what a MY-26 move needs.
+func (q *Queue) portableSave(j *Job) (bool, []string) {
+	r := j.Spec.ResumeCompatibility
+	if !j.Spec.Resumable || r == nil || !finiteYieldJob(j) {
+		return false, nil
+	}
+	generation := j.YieldGeneration
+	if j.FileTransport {
+		generation = 0
+		if save, ok := j.FileCheckpoints[j.Attempt]; ok {
+			generation = save.Generation
+		}
+	}
+	if generation <= 0 {
+		return false, nil
+	}
+	var resume []string
+	for _, t := range r.Targets {
+		resume = append(resume, t.Target.OS+"/"+t.Target.Arch+"/"+t.Target.Platform)
+	}
+	return true, resume
+}
+
+// environmentNeeded reports a job that runs in a prepared environment.
+func environmentNeeded(j *Job) bool {
+	return j.Spec.Environment.Key() != "" || len(j.EnvironmentRecipes) > 0 || j.CommandDiscovery != nil || j.Spec.extensionJob()
+}
+
+// liveAttempt is the job's current execution, which holds its resources until
+// the worker confirms release.
+func (q *Queue) liveAttempt(j *Job) placement.Attempt {
+	owner := q.s.Machines[j.Machine]
+	a := placement.Attempt{Number: j.Attempt, Machine: j.Machine, Session: j.Session, Live: true, Stopping: j.State == "stopping"}
+	if owner != nil {
+		view := allocationMachine(owner, j.AllocatedDevices)
+		if j.Spec.Needs.cpuOnly() && owner.Devices != nil {
+			view = cpuMachineView(owner)
+		}
+		a.Platform = placementPlatform(view)
+		a.Cores = jobCPUCharge(j, owner)
+		if owner.Devices == nil && !j.Spec.Needs.cpuOnly() && owner.GPU != "cpu" {
+			a.Devices = []string{legacyCard}
+		}
+	}
+	if a.Devices == nil {
+		a.Devices = slices.Clone(j.AllocatedDevices)
+	}
+	if pooledMemory(j) {
+		p := memoryPools(j)
+		a.RAM, a.Measured = p.RAM.ChargeGB, p.MeasuredRAM
+		if p.Card != nil {
+			a.Card = p.Card.ChargeGB
+		}
+	} else if owner != nil {
+		a.RAM, a.Card = hostNeed(owner, j.Spec.Needs.MemoryGB, j.Spec.Needs.HostMemoryGB), deviceShareGB(j)
+	}
+	if sample, ok := q.hostMemorySamples[j.Machine][jobKey(*j)]; ok {
+		a.HighWaterRAM, a.HighWaterCard = sample.peakGB, sample.devicePeakGB
+	}
+	if pooledMemory(j) {
+		// Retained peaks survive a queue restart (retainHostMemoryCharges).
+		p := memoryPools(j)
+		a.HighWaterRAM = max(a.HighWaterRAM, p.RAM.PeakGB)
+		if p.Card != nil {
+			a.HighWaterCard = max(a.HighWaterCard, p.Card.PeakGB)
+		}
+	}
+	if j.AssignedAt != nil {
+		a.Offered = *j.AssignedAt
+	}
+	if j.StartedAt != nil {
+		a.Started = *j.StartedAt
+	}
+	if stop := priorityStop(j); stop != nil && j.State == "stopping" {
+		a.StopFor = stop.Demand
+		switch {
+		case stop.Cause == memoryPressureCause:
+			a.StopCause = "memory"
+		case stop.Cause == scarceHostYieldCause:
+			a.StopCause = "move"
+		case stop.Cause == priorityPreemptionCause && stop.Policy.Index == q.priorityMatch(j.Spec).Index:
+			a.StopCause = "rank"
+		case stop.Cause == priorityPreemptionCause:
+			a.StopCause = "priority"
+		}
+	} else if j.State == "stopping" {
+		a.StopCause = "maintenance"
+	}
+	return a
+}
+
+// placementPlatform is a target view's platform in the planner's form:
+// OS, architecture, backend and memory layout.
+func placementPlatform(m *Machine) string {
+	t := machineTarget(m)
+	layout := "discrete"
+	switch {
+	case t.Platform == "cpu":
+		layout = "host"
+	case m.UnifiedMemory:
+		layout = "unified"
+	}
+	return strings.Join([]string{t.OS, t.Arch, t.Platform, layout}, "/")
+}
+
+// placementViews is each sizing view the machines offer: platform and the
+// card counts a group can take there.
+func placementViews(machines []placement.Machine) map[string]placementView {
+	out := map[string]placementView{}
+	for _, m := range machines {
+		out[m.ID] = placementView{}
+	}
+	return out
+}
+
+type placementView struct{}
+
+// learnedRuns are the job's clean runs as the queue's evidence records them:
+// its exact work's peaks and its family's, per sizing platform and card count,
+// with the last measured duration there. A size the evidence raised after a
+// memory stop is one more run at the raised size.
+func (q *Queue) learnedRuns(j *Job, machines []*Machine, _ map[string]placementView, evidence *memoryEvidence) (history, family []placement.Run, cold map[sizingKey]bool) {
+	cold = map[sizingKey]bool{}
+	seen := map[sizingKey]bool{}
+	for _, m := range machines {
+		for _, view := range q.sizingViews(j, m) {
+			platform := placementPlatform(view)
+			k := sizingKey{platform: sizingPlatform(platform), cards: max(1, len(view.groupMembers))}
+			if seen[k] {
+				continue
+			}
+			seen[k] = true
+			var extension *Extension
+			if j.Spec.extensionJob() {
+				extension = qualifiedExtension(j, view)
+			}
+			key, _ := pooledEvidenceKeyForExtension(j, view, extension)
+			card := key
+			card.Pool = "card"
+			took := time.Duration(0)
+			if e, ok := q.estimateCompletion(j, view); ok && e.seconds > 0 && e.seconds < float64(math.MaxInt64)/float64(time.Second) {
+				took = time.Duration(e.seconds * float64(time.Second))
+			}
+			// A sampling worker's runs are learned under the v2 keys; a
+			// worker that doesn't sample attempts records its peaks under
+			// the earlier keys.
+			series := func(store map[memoryEvidenceKey]memoryEvidenceSeries, k memoryEvidenceKey) memoryEvidenceSeries {
+				if v := store[k.v2()]; len(v.Peaks) > 0 || v.Raise != nil {
+					return v
+				}
+				return store[k]
+			}
+			exact := series(evidence.exact, key)
+			runs := evidenceRuns(platform, k.cards, exact.Peaks, series(evidence.exact, card).Peaks, took)
+			if r := exact.Raise; r != nil {
+				runs = append(runs, placement.Run{Platform: platform, Cards: k.cards, RAM: 2 * max(r.PeakGB, r.ExpectedGB)})
+			}
+			history = append(history, runs...)
+			fam := evidenceRuns(platform, k.cards, series(evidence.family, key.familyKey()).Peaks, series(evidence.family, card.familyKey()).Peaks, 0)
+			family = append(family, fam...)
+			cold[k] = len(runs)+len(fam) == 0
+		}
+	}
+	return history, family, cold
+}
+
+// evidenceRuns pairs a series' RAM and card peaks, newest last, as runs.
+func evidenceRuns(platform string, cards int, ram, card []float64, took time.Duration) []placement.Run {
+	var out []placement.Run
+	for i, peak := range ram {
+		r := placement.Run{Platform: platform, Cards: cards, RAM: peak}
+		if k := len(card) - len(ram) + i; k >= 0 && k < len(card) {
+			r.Card = card[k]
+		}
+		out = append(out, r)
+	}
+	if n := len(out); n > 0 {
+		out[n-1].Took = took
+	}
+	return out
+}
+
+func sizingPlatform(platform string) string {
+	if p := strings.Split(platform, "/"); len(p) == 4 {
+		return p[0] + "/" + p[2] + "/" + p[3]
+	}
+	return platform
+}
+
+// sizingViews are the target views a job could size on: the CPU view for CPU
+// work (and opted-in fallback), each card, and each group of cards.
+func (q *Queue) sizingViews(j *Job, m *Machine) []*Machine {
+	var out []*Machine
+	if j.Spec.Needs.cpuOnly() || j.Spec.cpuFallback() {
+		if m.Devices == nil && m.GPU == "cpu" {
+			out = append(out, m)
+		} else {
+			out = append(out, cpuMachineView(m))
+		}
+	}
+	if j.Spec.Needs.cpuOnly() {
+		return out
+	}
+	if m.Devices == nil {
+		if m.GPU != "" && m.GPU != "cpu" {
+			out = append(out, m)
+		}
+		return out
+	}
+	byBackend := map[string][]string{}
+	for _, d := range m.Devices {
+		byBackend[d.Platform] = append(byBackend[d.Platform], d.ID)
+		if len(byBackend[d.Platform]) == 1 {
+			out = append(out, allocationMachine(m, []string{d.ID}))
+		}
+	}
+	for _, ids := range byBackend {
+		for k := 2; k <= len(ids); k++ {
+			out = append(out, allocationMachine(m, ids[:k]))
+		}
+	}
+	return out
+}
+
+// barViews are the target views a job could start on: the CPU view for CPU
+// work and opted-in fallback, and each card.
+func (q *Queue) barViews(j *Job, m *Machine) []*Machine {
+	var out []*Machine
+	if j.Spec.Needs.cpuOnly() || j.Spec.cpuFallback() {
+		if m.Devices == nil && m.GPU == "cpu" {
+			out = append(out, m)
+		} else {
+			out = append(out, cpuMachineView(m))
+		}
+	}
+	if j.Spec.Needs.cpuOnly() {
+		return out
+	}
+	if m.Devices == nil {
+		if m.GPU != "" && m.GPU != "cpu" {
+			out = append(out, m)
+		}
+		return out
+	}
+	for _, d := range m.Devices {
+		out = append(out, allocationMachine(m, []string{d.ID}))
+	}
+	return out
+}
+
+// placementBar is why the queue rules a machine out for a waiting job, from
+// facts the planner doesn't model: the worker's capabilities, its storage and
+// disk, an extension's qualified variants, a previous attempt's unreleased
+// process there, and the job's own host requirements.
+func (q *Queue) placementBar(j *Job, m *Machine) (placement.Reason, bool) {
+	bar := func(kind placement.Wait, code, detail string) (placement.Reason, bool) {
+		return placement.Reason{Kind: kind, Code: code, Machine: m.ID, Detail: detail}, true
+	}
+	if m.Gone || m.Replacement != nil {
+		return placement.Reason{}, false
+	}
+	if !q.jobAllowsMachine(j, m.ID) || !q.entryCoverageFits(j, m) {
+		return bar(placement.CannotRun, "host_requirement", "its host requirement rules this machine out")
+	}
+	for _, c := range j.Copies {
+		if c.ProcessID != "" && !c.ReleaseConfirmed && q.executionHost(c.Machine) == hostID(m) && c.Attempt != j.Attempt {
+			return bar(placement.StartingSoon, "attempt_release", "waiting for the previous attempt here to release")
+		}
+	}
+	if j.CommandDiscovery != nil && !q.inventoryFresh(m) {
+		return bar(placement.StartingSoon, "host_unavailable", "waiting for a fresh worker inventory")
+	}
+	if !q.reservationAllows(j, m) {
+		return bar(placement.WaitingForRoom, "reservation", "capacity here is reserved for another job")
+	}
+	var why placement.Reason
+	for _, view := range q.barViews(j, m) {
+		r, barred := q.viewBar(j, view)
+		if !barred {
+			return placement.Reason{}, false
+		}
+		if why.Kind == "" {
+			why = r
+		}
+	}
+	if why.Kind == "" {
+		return placement.Reason{}, false // No view: the planner's own backend check says why.
+	}
+	return why, true
+}
+
+// viewBar checks one target view of a machine.
+func (q *Queue) viewBar(j *Job, m *Machine) (placement.Reason, bool) {
+	hold := func(h *Hold) (placement.Reason, bool) {
+		r := holdWait(h)
+		r.Machine = m.ID
+		return r, true
+	}
+	candidates := []*Job{j}
+	switch {
+	case j.Spec.extensionJob():
+		candidates = extensionJobs(j, m, false)
+		if len(candidates) == 0 {
+			return placement.Reason{Kind: placement.CannotRun, Code: "extension_variant", Machine: m.ID, Detail: "no qualified variant of its extension runs here"}, true
+		}
+	case m.GPU == "cpu" && !j.Spec.Needs.cpuOnly():
+		if c := cpuFallbackCandidate(j, m); c != nil {
+			candidates = []*Job{c}
+		}
+	}
+	c := candidates[0]
+	if h := workerCapabilityHold(c.Spec, m); h != nil {
+		return hold(h)
+	}
+	if h, _ := q.sharedHostAdmissionHold(c, m); h != nil {
+		return hold(h)
+	}
+	if h := nativeIsolationHostHold(c, m); h != nil {
+		return hold(h)
+	}
+	if h := q.variantParityHold(c, m); h != nil {
+		return hold(h)
+	}
+	if why := q.storageRootReason(c, m); why != "" {
+		return hold(newHold("storage_root", why))
+	}
+	if why := q.diskHeadroomReason(c, m); why != "" {
+		return placement.Reason{Kind: placement.NeedsOwner, Code: "disk_headroom", Machine: m.ID, Detail: why}, true
+	}
+	if h := q.checkpointTargetAdmission(c, m); h != nil {
+		return hold(h)
+	}
+	if h := q.productionAdmissionHold(c, m); h != nil {
+		return hold(h)
+	}
+	// The worker refused a launch here for want of live room: the route
+	// waits for a reading taken after that release (launchCapacityBlocked),
+	// and its own RAM gate must hold the earlier attempt's charge.
+	if q.launchCapacityBlocked(c, m) || q.workerRAMGate(c, m) != nil {
+		return placement.Reason{Kind: placement.WaitingForRoom, Code: "launch_refused", Machine: m.ID, Detail: "the worker refused a launch here for want of free memory; waiting for a new reading"}, true
+	}
+	if !q.checkpointReady(c, m) {
+		return placement.Reason{Kind: placement.NeedsOwner, Code: "checkpoint_root", Machine: m.ID, Detail: "waiting for NAS checkpoint storage"}, true
+	}
+	if !sharedInputsFit(c.Spec, m) || !toolsFit(c, m) || !nativeNetworkFits(c, m) || !workerDataFits(c.Spec, m) {
+		return placement.Reason{Kind: placement.NeedsOwner, Code: "worker_capability", Machine: m.ID, Detail: "the worker lacks a tool, capability or network isolation it needs"}, true
+	}
+	if c.Spec.Needs.cpuOnly() && cpuIsolationDiagnostic(m.CPUIsolation) == cpuIsolationUnavailable {
+		return placement.Reason{Kind: placement.NeedsOwner, Code: cpuIsolationUnavailable, Machine: m.ID, Detail: cpuTargetReason(m)}, true
+	}
+	if why := sharedInputCacheReason(c.Spec, m, false); why != "" {
+		return placement.Reason{Kind: placement.NeedsOwner, Code: "shared_input_cache", Machine: m.ID, Detail: why}, true
+	}
+	if r := q.blockedEnvironmentReport(c, m); r != nil {
+		return failedPreparation(c, r, m.ID), true
+	}
+	// Readiness (a built environment, a qualified extension) is the
+	// planner's preparation; only what can never change bars the machine.
+	if !capabilityFits(c, m) || !memorySizingTargetShapeFits(c, m) || !npmNodeLayersAllow(c, m) ||
+		c.CommandDiscovery != nil && !commandDiscoveryAllows(c, m) {
+		return placement.Reason{Kind: placement.CannotRun, Code: "target", Machine: m.ID, Detail: "it can't run on this machine's platform"}, true
+	}
+	return placement.Reason{}, false
+}
+
+func failedPreparation(j *Job, r *EnvironmentReport, machine string) placement.Reason {
+	reason := placement.Reason{Kind: placement.NeedsYou, Code: "deterministically_failed", Machine: machine,
+		Detail: environmentFailureReason(*r, j.Spec.Logs != "none")}
+	if environmentFailureKind(*r) == "transient" {
+		reason.Kind, reason.Code = placement.Preparing, "waiting_for_builder"
+		if r.RetryAt != nil {
+			reason.Until = *r.RetryAt
+		}
+	}
+	return reason
+}
+
+// planPlacement plans from a snapshot taken under q.mu, with the physical
+// lock released while the planner runs. The writer turn stays held, so the
+// facts can't change before the plan is applied; the fences still say so.
+func (q *Queue) planPlacement() (placement.Plan, placementFacts) {
+	facts := q.placementSnapshot()
+	var plan placement.Plan
+	_ = q.withoutQueueMutex(func() error {
+		plan = placement.Place(facts.snapshot, q.clock)
+		return nil
+	})
+	for id, why := range facts.waits {
+		plan.Waiting[id] = why
+	}
+	return plan, facts
+}
+
+// applyStops carries out the plan's stops on any machine, each only while its
+// fence holds: the revision the plan was made at, and the victim's live
+// attempt under its own session.
+func (q *Queue) applyStops(plan placement.Plan) {
+	now := q.clock.Now()
+	for _, s := range plan.Stops {
+		j := q.s.Jobs[s.Job]
+		if j == nil || j.State != "running" || !s.Fence.Holds(q.placementRev, j.Session, j.Attempt) || j.Machine != s.Machine {
+			continue
+		}
+		m := q.s.Machines[j.Machine]
+		if m == nil {
+			continue
+		}
+		switch s.Cause {
+		case "memory":
+			q.applyMemoryStop(j, m, s, now)
+		case "priority":
+			d := q.s.Jobs[s.For]
+			if d == nil {
+				continue
+			}
+			if q.moveAttempt(j, moveOrder{cause: priorityPreemptionCause, why: "making room for " + d.Spec.Priority + " job",
+				stop: q.preemption(d, j.ID), demand: &d.Spec, asker: d.Spec.Priority}) {
+				q.recordProductionBackoff(j, allocationMachine(m, j.AllocatedDevices), d)
+			}
+		case "rank":
+			d := q.s.Jobs[s.For]
+			if d == nil {
+				continue
+			}
+			if q.moveAttempt(j, moveOrder{cause: priorityPreemptionCause, why: "making room for a higher-ranked project's job " + d.ID,
+				stop: q.preemption(d, j.ID), demand: &d.Spec, asker: d.Spec.Priority, rank: true}) {
+				j.ReclaimProtectedSeconds = s.Guard.Seconds()
+			}
+		case "move":
+			d := q.s.Jobs[s.For]
+			if d == nil {
+				continue
+			}
+			stop := q.preemption(d, j.ID)
+			stop.Cause = scarceHostYieldCause
+			y := &ScarceHostYield{Cause: scarceHostYieldCause, Demand: d.ID, Victim: j.ID, Attempt: j.Attempt, Machine: j.Machine,
+				Session: j.Session, Destination: s.Destination, Authorized: true, FinalReceived: true}
+			if dest := q.s.Machines[s.Destination]; dest != nil {
+				y.DestinationTarget = machineTarget(dest)
+			}
+			if q.moveAttempt(j, moveOrder{cause: scarceHostYieldCause, why: "scarce_host_yield: save and move for " + d.ID + "; alternative " + s.Destination,
+				stop: stop, demand: &d.Spec, asker: d.Spec.Priority}) {
+				j.ScarceHostYield = y
+			}
+		}
+	}
+}
+
+// applyMemoryStop stops an attempt for a short pool and records the sample
+// that justified it; the planner takes one stop per sample.
+func (q *Queue) applyMemoryStop(j *Job, m *Machine, s placement.Stop, now time.Time) {
+	host := hostID(m)
+	stop := PriorityPreemption{Demand: "host/" + host, MemorySample: &memoryStopSample{ExpectedGB: s.Expected, PeakGB: s.Peak}}
+	at := now
+	if m.MemoryShadow != nil && !m.MemoryShadow.sampledAt.IsZero() {
+		at = m.MemoryShadow.sampledAt
+	}
+	if card, ok := strings.CutPrefix(s.Pool, "card/"); ok {
+		stop.Demand = "device/" + card
+		p := memoryPoolReading(m, s.Pool)
+		budget, used := 0.0, 0.0
+		if p != nil {
+			budget, used = p.CapacityGB, p.FootprintGB
+		}
+		stop.DevicePool = &DevicePoolStop{ObservedAt: at, BudgetGB: budget, UsedGB: used, FreeGB: s.Free + s.Keep,
+			MemoryMeasured: true, Trigger: s.Trigger, OverageGB: s.Overshoot}
+	} else {
+		grace := q.preemptionGrace().Seconds()
+		r := &MemoryPoolStop{ObservedAt: at, AvailableGB: s.Free + s.Keep, ReserveGB: s.Keep, GraceSeconds: grace, Trigger: s.Trigger}
+		if m.MemoryShadow != nil {
+			r.SampleSeconds = max(0, m.MemoryShadow.ReactionSeconds-grace)
+		}
+		if s.ForecastUsed {
+			r.GraceLossGB = max(0, s.Free-s.Forecast)
+		}
+		if s.Trigger == "host_pressure" {
+			r.HostPressure = 2 // The report carries only the warning bit.
+		}
+		if p := memoryPoolReading(m, "ram"); p != nil {
+			stop.MemorySample.OwnersGB = p.OwnersGB
+			stop.MemorySample.OwnersPeakGB = max(p.OwnersGB, p.OwnersForecastGB)
+		}
+		stop.MemoryPool = r
+	}
+	stop.Cause, stop.Victim, stop.Policy = memoryPressureCause, j.ID, q.priorityMatch(j.Spec)
+	if q.moveAttempt(j, moveOrder{cause: memoryPressureCause, why: memoryPressureCause, stop: &stop, asker: "memory pool"}) {
+		if q.poolLastStop == nil {
+			q.poolLastStop = map[string]time.Time{}
+		}
+		q.poolLastStop[host] = now
+	}
+}
+
+// applyOffers carries out the plan's starts and preparations for the worker
+// checking in, each only while its fence holds: the plan's revision and the
+// worker session the plan saw. It reports whether it offered anything.
+func (q *Queue) applyOffers(plan placement.Plan, facts placementFacts, m *Machine, reply *Reply) {
+	for _, p := range plan.Prepares {
+		if p.Machine != m.ID || !p.Fence.Holds(q.placementRev, m.Session, 0) || len(reply.EnvironmentPlan) > 0 {
+			continue
+		}
+		j := q.s.Jobs[p.Job]
+		if j == nil || j.State != "queued" || jobPaused(j) {
+			continue
+		}
+		target := q.startView(j, m, nil, p.Device)
+		if j.Spec.extensionJob() {
+			if r := q.pendingExtensionPreparation(j, target); r.Key != "" {
+				reply.EnvironmentPlan = q.issueEnvironmentOffer(environmentOffer{target: target, demand: j, recipe: r})
+				continue
+			}
+		}
+		reply.EnvironmentPlan = q.issueEnvironmentOffer(q.jobEnvironmentRoute(j, target))
+	}
+	for _, s := range plan.Starts {
+		if s.Machine != m.ID || !s.Fence.Holds(q.placementRev, m.Session, 0) {
+			continue
+		}
+		j := q.s.Jobs[s.Job]
+		if j == nil || j.State != "queued" || jobPaused(j) {
+			continue
+		}
+		target := q.startView(j, m, s.Devices, "")
+		candidate := q.startCandidate(j, target)
+		if candidate == nil {
+			continue
+		}
+		candidate.Memory = q.startMemory(candidate, target, s, facts.runs[j.ID][sizingKey{sizingPlatform(s.Platform), max(1, len(s.Devices))}])
+		out := q.assign(candidate, target)
+		reply.Attempts = append(reply.Attempts, attemptOffer(&out))
+		// Restart reconciliation hasn't restored the peers' attempts yet: one
+		// offer per check-in until every worker has reported.
+		if len(q.unreported) > 0 {
+			return
+		}
+	}
+}
+
+// startView is the target view a start or preparation runs on: the CPU view,
+// one card, or a group of cards.
+func (q *Queue) startView(j *Job, m *Machine, devices []string, device string) *Machine {
+	if device != "" {
+		devices = []string{device}
+	}
+	if len(devices) == 0 {
+		if m.Devices == nil {
+			if j.Spec.Needs.cpuOnly() && m.GPU != "cpu" {
+				return cpuMachineView(m)
+			}
+			return m
+		}
+		return cpuMachineView(m)
+	}
+	if m.Devices == nil {
+		return m
+	}
+	return allocationMachine(m, devices)
+}
+
+// startCandidate is the job as it runs on the target: an extension's
+// qualified variant, the next piece of a fan-out, or GPU work lowered to its
+// opted-in CPU fallback.
+func (q *Queue) startCandidate(j *Job, target *Machine) *Job {
+	if j.Spec.childFanOut() {
+		for candidate := range q.fanOutPieces(j, target) {
+			return fanOutBatch(j, candidate)
+		}
+		return nil
+	}
+	candidate := j
+	switch {
+	case j.Spec.extensionJob():
+		variants := extensionJobs(j, target, true)
+		if len(variants) == 0 {
+			return nil
+		}
+		candidate = variants[0]
+	case target.GPU == "cpu" && !j.Spec.Needs.cpuOnly():
+		if candidate = cpuFallbackCandidate(j, target); candidate == nil {
+			return nil
+		}
+	default:
+		copy := *j
+		candidate = &copy
+	}
+	return candidate
+}
+
+// startMemory is the start's memory contract the worker launches with: the
+// planner's charges, and for a first run the worker's startup room only.
+func (q *Queue) startMemory(j *Job, target *Machine, s placement.Start, cold bool) *MemoryPools {
+	n := j.Spec.Needs
+	key, _ := pooledEvidenceReference(j, target)
+	// The queue learns a run's peak as a clean run when the worker samples
+	// its attempts; otherwise it keeps the earlier peak record.
+	learned := s.Measured || target.MemoryShadow != nil && target.MemoryShadow.stopForecast && learnsExpectedRAM(key)
+	pools := &MemoryPools{Platform: key.Platform, KeepGB: q.pooledKeep(target), MinimumGB: n.MinHostMemoryGB, MeasuredRAM: s.Measured,
+		RAM: memoryPoolEstimate{TypicalGB: s.RAM, ChargeGB: s.RAM, PriorPeakGB: s.PriorPeak, Learned: learned, Evidence: memoryEstimateEvidence{Level: "exact"}}}
+	if target.UnifiedMemory {
+		pools.MinimumGB += n.MinDeviceMemoryGB
+	}
+	if j.Spec.MemoryLimitGB != nil {
+		pools.LimitGB = *j.Spec.MemoryLimitGB
+	}
+	if cold {
+		pools.RAM.Evidence.Level = "unknown"
+	}
+	if len(s.Devices) > 0 && !target.UnifiedMemory && target.GPU != "cpu" {
+		card := memoryPoolEstimate{TypicalGB: s.Card, ChargeGB: s.Card, Learned: learned, Evidence: memoryEstimateEvidence{Level: "exact"}}
+		if cold {
+			card.Evidence.Level = "unknown"
+		}
+		pools.Card = &card
+	}
+	return pools
+}
+
+// redeliverPreparation re-sends the worker's one issued build until it
+// reports the environment prepared or releases it.
+func (q *Queue) redeliverPreparation(m *Machine) []EnvironmentRecipe {
+	ids := slices.Sorted(maps.Keys(q.s.PreparationPlans))
+	for _, started := range []bool{true, false} {
+		for _, id := range ids {
+			l := q.s.PreparationPlans[id]
+			if l.Kind != "environment" || l.Machine != m.ID || l.Session != m.Session || l.Started != started {
+				continue
+			}
+			j := q.s.Jobs[l.Demand]
+			if j == nil {
+				continue
+			}
+			target := q.startView(j, m, nil, l.Device)
+			if started {
+				return q.issueEnvironmentOffer(q.startedEnvironmentRoute(target, l))
+			}
+			if j.State == "queued" && !jobPaused(j) {
+				return q.issueEnvironmentOffer(q.jobEnvironmentRoute(j, target))
+			}
+		}
+	}
+	return nil
+}

@@ -35,71 +35,9 @@ func (q *Queue) checkinPlannerOffers(m *Machine, reply *Reply) {
 	if q.networkQuiet {
 		return
 	}
-	offers := make(map[plannerRoute]plannerOffer)
-	var plan planner.Plan
-	var projected *placementScan
-	// The current report belongs to the transaction's journal. Preserve its
-	// exclusive turn while projecting and leave offer mutation to the lock.
-	_ = q.withoutQueueMutex(func() error {
-		var snapshot planner.Snapshot
-		snapshot, projected = q.buildPlacement(q.plannerReports(), offers)
-		plan = planner.Place(snapshot, q.clock)
-		return nil
-	})
-
-	assigned := false
-	for _, start := range plan.Starts {
-		if start.Machine != m.ID {
-			continue
-		}
-		o, ok := offers[plannerRoute{start.Job, start.Machine, start.Variant}]
-		job := q.s.Jobs[start.Job]
-		if !ok || job == nil || job.State != "queued" || jobPaused(job) || job.PauseRevision != o.job.PauseRevision {
-			continue
-		}
-		if assigned {
-			// The plan accounts for shared resources. The live queue still
-			// fences launches on project limits, exact release and card sharing.
-			key, gpu := targetKey(o.target), o.target.GPU
-			targets := q.placementTargets(m)
-			index := slices.IndexFunc(targets, func(target *Machine) bool {
-				return target.GPU == gpu && targetKey(target) == key
-			})
-			if index == -1 {
-				continue
-			}
-			o.target = targets[index]
-			scan := q.placementScan()
-			if q.offerPolicyHold(o.job, o.target) != nil || q.plannerLaunchWait(o.job, o.target, scan).Kind != "" {
-				continue
-			}
-			if o.target.GPU == "cpu" && len(projected.measuredRoutes) > 1 {
-				// Earlier offers changed this backlog and only this host's
-				// capacity. Keep the other hosts' eligible routes and refresh
-				// the completion comparison against the remaining work.
-				measured := &placementScan{machines: projected.machines, live: projected.live,
-					measuredRoutes: projected.measuredRoutes, hostBackfill: scan.hostBackfill}
-				if q.fasterMeasuredLane(o.job, o.target, measured) != nil {
-					continue
-				}
-			}
-		}
-		if o.prepare {
-			reply.EnvironmentPlan = q.issueEnvironmentOffer(q.jobEnvironmentRoute(o.job, o.target))
-			return
-		}
-		if q.offerExtensionPreparationBeforeAssignment(m, o.target, o.job, reply) {
-			return
-		}
-		out := q.assign(o.job, o.target)
-		reply.Attempts = append(reply.Attempts, attemptOffer(&out))
-		// During restart reconciliation, peer routes have not been restored.
-		// Bound early reservations until the planner sees the reporting fleet.
-		if len(q.unreported) > 0 {
-			return
-		}
-		assigned = true
-	}
+	plan, facts := q.planPlacement()
+	q.applyStops(plan)
+	q.applyOffers(plan, facts, m, reply)
 }
 
 // projectPlacement gives the background planner one committed generation and

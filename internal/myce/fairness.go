@@ -12,7 +12,7 @@ import (
 	"strings"
 	"time"
 
-	"mycelium/internal/planner"
+	"mycelium/internal/placement"
 
 	"gopkg.in/yaml.v3"
 )
@@ -416,7 +416,7 @@ func (q *Queue) waitHold(j *Job) *Hold {
 	if h := q.jobHold(j); h != nil {
 		return h
 	}
-	return plannerHold(planner.Reason{Kind: planner.StartingSoon})
+	return plannerHold(placement.Reason{Kind: placement.StartingSoon})
 }
 
 func machineAllowed(allowed []string, machine string) bool {
