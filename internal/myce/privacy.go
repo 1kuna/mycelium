@@ -15,7 +15,6 @@ func diagnostic(value, message string) string {
 	return message
 }
 
-
 func deviceReasonDiagnostic(reason string) string {
 	if deviceFaultReason(reason) {
 		return reason

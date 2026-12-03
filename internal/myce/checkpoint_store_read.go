@@ -6,7 +6,6 @@ import (
 	"os"
 	"path/filepath"
 	"time"
-
 )
 
 // A verified local copy is the normal resume source. Releases that discarded
