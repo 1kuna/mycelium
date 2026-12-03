@@ -51,7 +51,7 @@ The [approved design](design-proposal.md) is the product spec. This file holds o
 </details>
 
 ### 3. Mycelium owns placement
-<a id="my-31"></a><a id="my-07"></a><a id="my-18"></a><a id="my-19"></a><a id="my-30"></a><a id="my-50"></a><a id="my-51"></a><a id="my-56"></a><a id="my-68"></a><a id="my-70"></a>
+<a id="my-31"></a><a id="my-07"></a><a id="my-18"></a><a id="my-19"></a><a id="my-30"></a><a id="my-50"></a><a id="my-51"></a><a id="my-56"></a><a id="my-68"></a><a id="my-70"></a><a id="my-71"></a>
 
 - Telemetry is integral. Mycelium alone decides which machine runs work, which and how many devices it uses, and when work moves, and improves from its own measurements. Host and device pins are an optional, situational feature. (MY-31)
 - Place work on the least valuable machine that fits; keep scarce machines for work only they can do. (MY-18) When work can run only on a scarce machine, portable work there moves elsewhere through checkpoint/requeue. (MY-26)
@@ -65,6 +65,7 @@ The [approved design](design-proposal.md) is the product spec. This file holds o
 - Production approval names what the work needs or is compatible with (Mac, CUDA, Arm, x86), never a specific machine. (MY-51)
 - The robotics consumer's work ranks above the social-media consumer's; the queue policy weights it higher (revision 108). (MY-68)
 - Any work that can run concurrently does. A lower-ranked job never starts ahead of a higher-ranked one unless there's spare concurrent room and no higher-ranked work is left waiting for it. (MY-70)
+- The replacement planner is judged by these rulings, not by matching the old scheduler decision for decision: it ships when it keeps rank order, stays within measured memory, protects production and fills machines at least as well as the old scheduler on a replay of production state. Where it decides differently and passes those checks, the difference is accepted. (MY-71)
 
 <details><summary>Sources</summary>
 
@@ -78,6 +79,7 @@ The [approved design](design-proposal.md) is the product spec. This file holds o
 - MY-51, 2026-11-12: “something like just naming what it needs. mac, cuda, arm, x86, whatever. … definitely not naming specific boxes absolutely not.”
 - MY-68, 2026-12-01, relayed by the robotics orchestrator: “your work takes priority over [the social-media consumer]'s stuff so set your jobs higher than it”. Applied as project weight 4 versus 1 in queue policy revision 108; other projects unchanged.
 - MY-70, 2026-12-02, asked whether rank should move running lower-ranked work: “if any work can run concurrently than it does. lower ranked tasks do not run before higher ranked ones unless concurrent space is available and no other higher ranked tasks are remaining.” Read with MY-26 (portable work on a scarce machine moves elsewhere through checkpoint/requeue): resumable lower-ranked same-tier work yields to waiting higher-ranked work, with a starvation guard (orchestrator's reading; implemented in #2660).
+- MY-71, 2026-12-02, asked to choose between (A) shrinking the old scheduler in place with exact behaviour, and (B) judging the new planner by the rulings (rank, measured memory, production protection, fill at least as well as the old scheduler on a production-state replay) and accepting intentional differences: “B then”. Asked after an exact-parity attempt diverged on 85% of 2,000 generated scenarios (#2467, #2674).
 
 </details>
 

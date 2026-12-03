@@ -56,7 +56,7 @@ func Run(t *testing.T, open Open) {
 		{"Production", s.production}, {"SaveAndMove", s.saveAndMove},
 		{"Pipeline", s.pipeline}, {"Restart", s.restart},
 		{"Placement", s.placement}, {"Waits", s.waits}, {"Memory", s.memory},
-		{"Files", s.files}, {"Efficiency", s.efficiency}, {"RankOrder", s.rankOrder}, {"RankPaths", s.rankPaths},
+		{"Files", s.files}, {"Efficiency", s.efficiency}, {"RankOrder", s.rankOrder}, {"RankPaths", s.rankPaths}, {"RankBypass", s.rankBypass},
 		{"Admission", s.admission}, {"Custody", s.custody},
 	} {
 		t.Run(method.name, method.run)
@@ -64,9 +64,8 @@ func Run(t *testing.T, open Open) {
 }
 
 // RunPlacement checks the placement, memory and custody promises the planner
-// rewrite keeps (plan item 4). Exclusive and RankBypass run only here until
-// the swap: main refuses whole-host exclusivity, and fails the two #2677
-// rank cases.
+// rewrite keeps (plan item 4). Exclusive runs only here until the swap: main
+// refuses whole-host exclusivity.
 func RunPlacement(t *testing.T, open Open) {
 	s := suite{open: open}
 	for _, m := range []method{{"Admission", s.admission}, {"Custody", s.custody}, {"Exclusive", s.exclusive},

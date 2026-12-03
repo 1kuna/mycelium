@@ -57,9 +57,11 @@ func (q *Queue) buildCandidates(m *Machine, scans ...*placementScan) *candidateS
 	return s
 }
 
-// A card stopped for a waiting multi-card demand stays withheld from equal and
-// lower tiers until that demand starts. Otherwise the first card freed is
-// backfilled and the demand never sees all its cards free at once.
+// A card stopped for a waiting multi-card demand stays withheld until that
+// demand starts from all work that does not outrank it, equal rank included.
+// Otherwise the first card freed is backfilled and the demand never sees all
+// its cards free at once. Only work that outranks the demand starts first
+// (MY-70).
 func (q *Queue) groupDemandFence(m *Machine) *Job {
 	limit := m.TotalMemoryGB
 	if len(m.groupMembers) > 0 {
@@ -75,7 +77,7 @@ func (q *Queue) groupDemandFence(m *Machine) *Job {
 			if c.PriorityStop == nil || c.Attempt != victim.Attempt || c.Machine != m.ID || !slices.ContainsFunc(targetDevices(m), func(id string) bool { return slices.Contains(c.AllocatedDevices, id) }) {
 				continue
 			}
-			if d := q.s.Jobs[c.PriorityStop.Demand]; d != nil && d.State == "queued" && d.Spec.Needs.MemoryGB > limit && (fence == nil || q.comparePriority(d.Spec, fence.Spec) < 0) && q.cardsCanHold(m, d) {
+			if d := q.s.Jobs[c.PriorityStop.Demand]; d != nil && d.State == "queued" && d.Spec.Needs.MemoryGB > limit && (fence == nil || q.outranks(d.Spec, fence.Spec)) && q.cardsCanHold(m, d) {
 				fence = d
 			}
 		}

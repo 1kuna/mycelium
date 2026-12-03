@@ -693,8 +693,9 @@ func (q *Queue) startedEnvironmentRoute(m *Machine, l HostLaunch) environmentOff
 }
 
 // Preparation can use an idle build core while execution memory is occupied.
-// Accelerator setup needs the full device turn. Project its competing demands
-// together with ordinary builds, then issue only the planner's selection.
+// Accelerator setup needs the full device turn. It goes ahead of ordinary
+// builds unless a build's demand outranks it (MY-70); among each kind the
+// planner's selection wins.
 func (q *Queue) backgroundEnvironmentRoute(m *Machine, deviceAvailable bool) environmentOffer {
 	var setup, builds []planner.Job
 	offers := make(map[string]environmentOffer)
@@ -711,10 +712,12 @@ func (q *Queue) backgroundEnvironmentRoute(m *Machine, deviceAvailable bool) env
 			offers[j.ID] = q.jobEnvironmentRoute(j, m)
 		}
 	}
-	if len(setup) != 0 {
-		builds = setup
+	turn := planner.Place(planner.Snapshot{Demands: setup}, q.clock).Turn
+	if build := planner.Place(planner.Snapshot{Demands: builds}, q.clock).Turn; turn == "" ||
+		build != "" && q.outranks(offers[build].demand.Spec, offers[turn].demand.Spec) {
+		turn = build
 	}
-	return offers[planner.Place(planner.Snapshot{Demands: builds}, q.clock).Turn]
+	return offers[turn]
 }
 
 func (q *Queue) buildsAhead(j *Job, m *Machine) bool {

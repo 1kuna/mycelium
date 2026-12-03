@@ -32,6 +32,7 @@ type Spec struct {
 
 	Name            string                   `json:"name"`
 	Project         string                   `json:"project"`
+	Kind            string                   `json:"kind,omitempty"`
 	SubmissionKey   string                   `json:"submission_key,omitempty"`
 	Class           string                   `json:"class,omitempty"`
 	AuthoringOrigin string                   `json:"authoring_origin,omitempty"`

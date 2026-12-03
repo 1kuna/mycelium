@@ -1,8 +1,6 @@
 package scenario
 
 import (
-	"encoding/json"
-	"net/http"
 	"slices"
 	"sort"
 	"strconv"
@@ -149,26 +147,11 @@ func rankHosts() []rankHost {
 
 func (f *scenarioFleet) setWeights(weights map[string]float64) {
 	f.t.Helper()
-	var current struct {
-		Revision uint64 `json:"revision"`
-		Policy   struct {
-			Version int             `json:"version"`
-			Tiers   json.RawMessage `json:"tiers"`
-		} `json:"policy"`
-	}
-	if err := f.client.Call(f.ctx, http.MethodGet, "/api/policy", nil, &current); err != nil {
-		f.t.Fatal(err)
-	}
 	projects := map[string]map[string]float64{}
 	for name, w := range weights {
 		projects[name] = map[string]float64{"weight": w}
 	}
-	body := map[string]any{"expected_revision": current.Revision, "policy": map[string]any{
-		"version": current.Policy.Version, "tiers": current.Policy.Tiers, "projects": projects,
-	}}
-	if err := f.client.Call(f.ctx, http.MethodPut, "/api/policy", body, nil); err != nil {
-		f.t.Fatal(err)
-	}
+	f.setProjects(projects)
 }
 
 func (f *scenarioFleet) rankFleet(h rankHost) {

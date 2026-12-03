@@ -178,11 +178,22 @@ func (q *Queue) priorityMatch(s Spec) PriorityMatch {
 	return PriorityMatch{p.Tiers[i].Name, i, "*/*", q.policyRevision()}
 }
 
-// comparePriority is the only scheduling rank comparator. Reliability and
-// loss-timeout classification deliberately remain independent legacy semantics.
+// comparePriority is the scheduling tier comparator; outranks adds project
+// weight within a tier. Reliability and loss-timeout classification
+// deliberately remain independent legacy semantics.
 func (q *Queue) comparePriority(a, b Spec) int {
 	return q.priorityMatch(a).Index - q.priorityMatch(b).Index
 }
+
+// outranks reports whether a starts ahead of b by start order alone: a higher
+// tier, or the same tier and a higher project weight (MY-70).
+func (q *Queue) outranks(a, b Spec) bool {
+	if c := q.comparePriority(a, b); c != 0 {
+		return c < 0
+	}
+	return q.weight(a.Project) > q.weight(b.Project)
+}
+
 func (q *Queue) PriorityPolicy(requestContexts ...context.Context) PriorityPolicyRecord {
 	requestCtx := requestContext(requestContexts)
 

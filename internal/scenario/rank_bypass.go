@@ -7,17 +7,17 @@ import (
 	"time"
 )
 
-// rankBypass holds the rank cases from #2677. Main fails the first: a
-// lower-ranked preparation takes the build turn from a higher-ranked build
-// ahead. The second passes on main with one card; main's bypass needs its
-// multi-card group fence, which these HTTP fixtures can't express, so the
-// planner's two-card case is TestReclaimedGroupDoesNotOutrankHigherRank.
-// Run adds them when #2677 is fixed.
+// rankBypass holds the start-order cases from #2677 and the planner review
+// that followed it (MY-70): paths outside the planner's offer order that let
+// lower-ranked work take capacity a ready higher-ranked job needs. Each case
+// also keeps the concurrency MY-70 promises: work that fits elsewhere, or
+// ends before the higher-ranked job's turn, still starts.
 func (suite suite) rankBypass(t *testing.T) {
-	t.Run("a capped higher-ranked job's build ahead takes the build turn", func(t *testing.T) {
+	t.Run("a lower-ranked extension setup does not take a higher-ranked build turn", func(t *testing.T) {
 		// The higher-ranked project already runs its limit elsewhere. Its
-		// next job's environment still builds ahead, and that build takes
-		// the worker's one build turn before a lower-ranked one.
+		// next job's environment still builds ahead on the card, and that
+		// build takes the worker's one build turn before a lower-ranked
+		// extension's card setup.
 		h := rankHostNamed("discrete CUDA")
 		f := suite.newScenarioFleet(t)
 		const peer fleetRole = "rank-peer"
@@ -26,6 +26,7 @@ func (suite suite) rankBypass(t *testing.T) {
 		f.workers[peer] = peerMachine
 		f.check(peer)
 		f.setProjects(map[string]map[string]float64{rankHigh: {"weight": 4, "max_concurrent": 1}, rankLow: {"weight": 1}})
+		f.call("/api/extensions", map[string]any{"files": rankExtensionFiles("cuda")}, nil)
 		first := f.rankJob(rankCPU(4)(rankHigh), "high-running")
 		running := f.fill(peer)
 		f.expectRunning(peer, running, first)
@@ -33,22 +34,39 @@ func (suite suite) rankBypass(t *testing.T) {
 		builder := h.machine()
 		builder.EnvironmentBuilder = true
 		f.workers[h.role] = builder
-		cold := func(spec Spec, label, pin string) *Job {
-			spec.Environment = &Environment{Backend: "uv", LockFile: "requirements.txt", Python: "3.12",
-				Files: map[string][]byte{"requirements.txt": []byte(pin + "\n")}}
-			return f.rankJob(spec, label)
-		}
-		high := cold(rankCPU(4)(rankHigh), "high-ahead", "fixture-high==1.0.0")
-		low := cold(rankCPU(4)(rankLow), "low", "fixture-low==1.0.0")
+		f.check(h.role)
+		spec := h.unit(rankHigh)
+		spec.Environment = &Environment{Backend: "uv", LockFile: "requirements.txt", Python: "3.12",
+			Files: map[string][]byte{"requirements.txt": []byte("fixture-high==1.0.0\n")}}
+		high := f.rankJob(spec, "high-ahead")
+		f.advance(time.Second)
+		low := f.rankJob(Spec{Name: "cold extension", Project: rankLow, Kind: "sample"}, "low-extension")
 		reply := f.check(h.role)
 		if len(reply.EnvironmentPlan) != 1 || reply.EnvironmentPlan[0].Launch.Demand != high.ID {
-			t.Fatalf("expected only the higher-ranked build ahead, got %+v (high %s, low %s)", reply.EnvironmentPlan, high.ID, low.ID)
+			t.Fatalf("expected the weight-4 build ahead, got %+v (high %s, low extension %s)", reply.EnvironmentPlan, high.ID, low.ID)
 		}
 	})
-	t.Run("a released reclaim doesn't outrank a higher-ranked job", func(t *testing.T) {
-		// A weight-2 job reclaims a card from weight-1 work. A weight-4 job
-		// arrives before the card releases; once it does, the weight-4 job
-		// starts there first.
+	t.Run("an extension setup still takes the build turn no higher-ranked demand wants", func(t *testing.T) {
+		// Control for the case above: with no higher-ranked build waiting,
+		// the setup keeps the turn.
+		h := rankHostNamed("discrete CUDA")
+		f := suite.newScenarioFleet(t)
+		builder := h.machine()
+		builder.EnvironmentBuilder = true
+		f.workers[h.role] = builder
+		f.check(h.role)
+		f.setWeights(map[string]float64{rankHigh: 4, rankLow: 1})
+		f.call("/api/extensions", map[string]any{"files": rankExtensionFiles("cuda")}, nil)
+		low := f.rankJob(Spec{Name: "cold extension", Project: rankLow, Kind: "sample"}, "low-extension")
+		reply := f.check(h.role)
+		if len(reply.EnvironmentPlan) != 1 || reply.EnvironmentPlan[0].Launch.Demand != low.ID {
+			t.Fatalf("expected the extension setup, got %+v (low extension %s)", reply.EnvironmentPlan, low.ID)
+		}
+	})
+	t.Run("a released multi-card reclaim does not outrank a higher-ranked single-card job", func(t *testing.T) {
+		// A weight-2 job that needs both cards reclaims them from weight-1
+		// work. A weight-4 single-card job arrives before the cards release;
+		// once both have, the weight-4 job starts first.
 		h := rankHostNamed("discrete CUDA")
 		f := suite.newScenarioFleet(t)
 		f.workers[h.role] = h.machine()
@@ -62,36 +80,58 @@ func (suite suite) rankBypass(t *testing.T) {
 		holders := f.rankJobs(resumable, "rank-holder", "holder", 2)
 		running := f.fill(h.role)
 		f.expectRunning(h.role, running, holders...)
-		group := f.rankJob(h.unit("rank-group"), "group")
+		group := f.rankJob(h.wide("rank-group"), "group")
 		f.advance(150*time.Second + time.Second)
 		reply := f.check(h.role, running...)
-		var stopped []*Job
 		for _, j := range running {
-			if d := f.directive(reply, j); d != nil && d.Stop {
-				stopped = append(stopped, j)
+			if d := f.directive(reply, j); d == nil || !d.Stop {
+				t.Fatalf("want a rank-reclaim stop on every card for the group, got %+v", reply.Attempts)
 			}
-		}
-		if len(stopped) != 1 {
-			t.Fatalf("want one rank-reclaim stop for the group, got %d: %+v", len(stopped), reply.Attempts)
 		}
 		high := f.rankJob(h.unit(rankHigh), "high")
-		f.call("/api/workers/complete", scenarioResult(stopped[0]), nil)
-		var kept []*Job
 		for _, j := range running {
-			if j.ID != stopped[0].ID {
-				kept = append(kept, j)
-			}
+			// Each holder saves and leaves; it is queued again.
+			stopped := scenarioResult(j)
+			stopped.Interrupted = true
+			f.call("/api/workers/complete", stopped, nil)
+			f.expect(j.ID, "queued", "")
 		}
-		var offered []*Job
-		for _, d := range f.check(h.role, kept...).Attempts {
-			if d.Job != nil {
-				offered = append(offered, d.Job)
-			}
-		}
-		if len(offered) != 1 || offered[0].ID != high.ID {
-			t.Fatalf("expected only the weight-4 job %s after the exact release, got %v (group %s)", high.ID, f.rankLabels(offered), group.ID)
-		}
+		running = f.fill(h.role)
+		f.expectRunning(h.role, running, high)
+		f.expect(group.ID, "queued", "")
+		// The group's other card stays withheld from the weight-1 holders
+		// it reclaimed; it starts once the weight-4 job finishes.
+		f.finishAll(h.role, running)
+		f.expectRunning(h.role, f.fill(h.role), group)
 	})
+}
+
+// rankExtensionFiles is a minimal extension bundle for one platform whose
+// card setup is still pending on every worker.
+func rankExtensionFiles(platform string) map[string][]byte {
+	return map[string][]byte{
+		"extension.yaml": []byte(`name: sample
+version: '1'
+purpose: Test real commands with fake resources.
+platforms: [` + platform + `]
+kinds: [sample]
+memory_gb: 1
+host_memory_gb: 0.1
+run: [sh, '{extension}/run.sh']
+check: [sh, check.sh]
+baselines:
+  kind:sample:
+    input: baseline/input
+    output: baseline/output
+    measure: exact
+    native: fixture output, not hardware qualification
+    variation: fixture output is exact
+`),
+		"check.sh":        []byte("cat \"$MYCE_CHECK_INPUT\" > \"$MYCE_CHECK_OUTPUT\"\n"),
+		"run.sh":          []byte("cat input > output\n"),
+		"baseline/input":  []byte("[1,2]\n"),
+		"baseline/output": []byte("[1,2]\n"),
+	}
 }
 
 // setProjects replaces the policy's project settings, keeping its tiers.
