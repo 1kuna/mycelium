@@ -7,7 +7,10 @@ A field your queue doesn't return is unknown, not false.
 
 Submit with `--notify` to your orchestrator's notifier and hand back with the job IDs. Workers never wait on, tail or re-check a running job.
 
-The queue sends the event to the [bound orchestrator thread](../t3-binding.md).
+The [bound orchestrator thread](../t3-binding.md) gets one completion wake
+per submitted job. For a job with pieces, only the parent wakes the thread
+after its pieces settle. Individual pieces and intermediate attempts never
+wake the thread.
 A `notify_retrying` or `notify_failed` finding means the receiver isn't
 taking deliveries; its action says how to re-register it.
 For interactive use, `myce wait JOB_A JOB_B` follows up to 256 jobs. Python uses `client.wait(id)`
