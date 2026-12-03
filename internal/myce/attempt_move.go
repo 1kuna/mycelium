@@ -22,7 +22,48 @@ const (
 	moveUnavailable    MoveReason = "availability_withdrawn"
 	moveMaintenance    MoveReason = "maintenance"
 	movePoolPressure   MoveReason = "memory_pool_pressure"
+	moveDeviceFault    MoveReason = "device_fault"
+	moveOperatorCancel MoveReason = "operator_cancel"
+	moveStartupOOM     MoveReason = "startup_device_oom"
+	moveWorkerLoss     MoveReason = "worker_loss"
+	moveWallTime       MoveReason = "wall_time_limit"
 )
+
+type movePolicy struct {
+	chargeInfrastructure bool
+	recoverable          bool
+	preserveRecoverable  bool
+}
+
+func policyForMove(reason MoveReason) movePolicy {
+	switch reason {
+	case moveDeviceFault:
+		return movePolicy{chargeInfrastructure: true}
+	case moveWorkerLoss:
+		return movePolicy{chargeInfrastructure: true, preserveRecoverable: true}
+	case moveStartupOOM:
+		return movePolicy{recoverable: false}
+	case moveWallTime:
+		return movePolicy{recoverable: false}
+	default:
+		return movePolicy{chargeInfrastructure: true}
+	}
+}
+
+func (q *Queue) markMove(j *Job, reason MoveReason) {
+	if c := currentAttemptCopy(j); c != nil {
+		c.MoveReason = reason
+		policy := policyForMove(reason)
+		if !policy.preserveRecoverable {
+			c.Recoverable = policy.recoverable
+		}
+	}
+}
+
+func (q *Queue) retryMove(j *Job, reason MoveReason, why string) {
+	q.markMove(j, reason)
+	q.retry(j, why)
+}
 
 func attemptMove(j *Job) MoveReason {
 	if c := currentAttemptCopy(j); c != nil {
@@ -49,6 +90,9 @@ func measuredMoveGrace(j *Job) time.Duration {
 }
 
 func (q *Queue) moveGrace(j *Job, reason MoveReason) time.Duration {
+	if reason == moveOperatorCancel || reason == moveWallTime {
+		return StopGrace
+	}
 	if reason == moveSleep {
 		return 0 // The OS is taking this host away; use the last accepted save.
 	}
@@ -74,10 +118,7 @@ func (q *Queue) requestMove(j *Job, reason MoveReason, detail string) {
 	} else if reason != moveSleep || j.State != "stopping" {
 		return
 	}
-	if c := currentAttemptCopy(j); c != nil {
-		c.MoveReason = reason
-		c.Recoverable = false
-	}
+	q.markMove(j, reason)
 	if reason == moveSleep {
 		q.finishSleepingAttempt(j)
 	}

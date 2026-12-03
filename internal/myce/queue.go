@@ -1241,7 +1241,11 @@ func (q *Queue) retry(j *Job, why string) {
 		j.Reason = "scarce_host_yield: " + j.ScarceHostYield.Hold
 		return
 	}
-	q.requeue(j, why, !plannedStop(j))
+	chargeInfrastructure := !plannedStop(j)
+	if reason := attemptMove(j); reason != "" && chargeInfrastructure {
+		chargeInfrastructure = policyForMove(reason).chargeInfrastructure
+	}
+	q.requeue(j, why, chargeInfrastructure)
 }
 
 // Admission refusal and planned stops do not spend infrastructure retry budgets.
@@ -1357,10 +1361,6 @@ func (q *Queue) requeue(j *Job, why string, chargeInfrastructure bool) {
 	}
 	j.CheckpointInputExpiries = q.checkpointInputExpiries(j.Spec)
 }
-func (q *Queue) stop(j *Job, why string) {
-	q.beginStop(j, why, StopGrace)
-}
-
 func (q *Queue) beginStop(j *Job, why string, grace time.Duration) {
 	q.touchJob(j.ID)
 	if j.State != "running" {
@@ -1542,7 +1542,7 @@ func (q *Queue) maintainPass(plan bool) {
 							}
 							reason = fmt.Sprintf("machine quiet for %s", quiet)
 						}
-						q.retry(j, reason)
+						q.retryMove(j, moveWorkerLoss, reason)
 					}
 				}
 			}
@@ -2118,7 +2118,7 @@ func (q *Queue) complete(r Result, filesVerified bool, checkFailure NativeCheckF
 	} else if !r.Success && !oomFailure && q.restartControlBeforeExecution(r) {
 		q.requeue(j, "requeued: queue restart interrupted authorization before execution: "+j.ExecutionCause.String(), false)
 	} else if !r.Success && r.Interrupted && !oomFailure && startupDeviceOOMDriver(j.ExecutionCause) != "" {
-		q.requeue(j, startupDeviceOOM, false)
+		q.retryMove(j, moveStartupOOM, startupDeviceOOM)
 	} else if !r.Success && automaticExtensionCheck(j) != nil {
 		j.State, j.Reason = "failed", "native check failed: "+r.Error
 		if checkFailure.JobID != "" {
@@ -2199,7 +2199,7 @@ func (q *Queue) complete(r Result, filesVerified bool, checkFailure NativeCheckF
 		}
 		q.retry(j, "requeued: hypha availability withdrawn")
 	} else if r.Interrupted && r.OperatorStop {
-		q.retry(j, "requeued: stopped by operator")
+		q.retryMove(j, moveOperatorCancel, "requeued: stopped by operator")
 		j.RequeuedByOperator = true
 	} else if r.Interrupted {
 		j.Losses++

@@ -636,7 +636,7 @@ func (q *Queue) quarantineDeviceAttempts(m *Machine) {
 			}
 		}
 		attempt := j.Attempt
-		q.requeue(j, "accelerator driver fault; device quarantined", true)
+		q.retryMove(j, moveDeviceFault, "accelerator driver fault; device quarantined")
 		if j.State == "queued" {
 			q.avoidHost(j, m, "accelerator driver fault", 0)
 		}
