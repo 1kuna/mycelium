@@ -51,15 +51,15 @@ func (p *pass) demand(j *Job, rt *route) demand {
 	d := demand{cores: rt.cores, slots: 1, tier: p.tiers[j.ID], whole: rt.alone, duration: rt.size.duration, durationKnow: rt.size.durationKnow}
 	switch {
 	case rt.size.ramKnown:
-		d.ram = max(rt.size.ram, j.Needs.MinRAM)
+		d.ram = max(rt.size.ram, rt.minRAM)
 	case rt.measured:
-		d.ram = max(j.Needs.MinRAM, rt.size.prior, minimumRAM)
+		d.ram = max(rt.minRAM, rt.size.prior, minimumRAM)
 	case rt.r.m.RAM.Declared:
 		d.ram = declared(j, rt)
 	default:
 		// A first run needs its floor free and is charged all the room it
 		// finds (the queue's cold charge).
-		d.ram, d.cold = max(j.Needs.MinRAM, rt.size.prior, minimumRAM), true
+		d.ram, d.cold = max(rt.minRAM, rt.size.prior, minimumRAM), true
 	}
 	if !rt.unified && rt.backend != "cpu" {
 		d.cards, d.cardE, d.wholeCards = rt.cardN, max(rt.size.card, rt.cardMin), !rt.size.cardKnown || j.Needs.Exclusive == "device"

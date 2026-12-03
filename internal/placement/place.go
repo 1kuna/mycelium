@@ -366,6 +366,7 @@ type route struct {
 	cardE    float64
 	cardN    int
 	cardMin  float64     // The declared card floor, per card.
+	minRAM   float64     // The declared RAM floor; on unified memory the card floor too.
 	measured bool        // It spends a measured pool (the queue's measuredRAMOffer).
 	usable   []*cardRoom // Cards it may use here.
 	cards    []*cardRoom
@@ -472,10 +473,14 @@ func (p *pass) view(j *Job, rt *route) (*route, Reason) {
 	rt.cores = max(1, n.Cores)
 	rt.platform = m.platform(rt.backend, rt.unified)
 	rt.size = expectedSize(j, rt.platform, 1)
+	rt.minRAM = n.MinRAM
+	if rt.unified {
+		rt.minRAM += n.MinCard // One pool holds both (the queue's MinimumGB).
+	}
 	if m.Cores > 0 && rt.cores > m.Cores {
 		return nil, cannot("cores", m.ID, "needs more cores than it has")
 	}
-	if need := max(n.MinRAM, known(rt.size.ram, rt.size.ramKnown)); need > m.RAM.Capacity {
+	if need := max(rt.minRAM, known(rt.size.ram, rt.size.ramKnown)); need > m.RAM.Capacity {
 		return nil, cannot("memory_capacity", m.ID, "needs "+trim(need)+" GiB, the pool holds "+trim(m.RAM.Capacity))
 	}
 	if !rt.unified && len(rt.usable) > 0 {
@@ -512,7 +517,7 @@ func (p *pass) view(j *Job, rt *route) (*route, Reason) {
 	// or a measured Mac offer at the 64 KiB floor, holds the pool alone; a
 	// hard floor or a prior peak sizes it beside others.
 	rt.alone = n.Exclusive == "host" || rt.backend == "cuda" && rt.unified && !rt.size.ramKnown && rt.size.prior == 0 ||
-		rt.measured && m.OS == "darwin" && !rt.size.ramKnown && max(n.MinRAM, rt.size.prior) <= minimumRAM
+		rt.measured && m.OS == "darwin" && !rt.size.ramKnown && max(rt.minRAM, rt.size.prior) <= minimumRAM
 	if !rt.unified && len(rt.usable) > 0 {
 		// The card count a waiting job's fence keeps: one card unless a hard
 		// floor needs a group (a declared size is only a hint, and the job
@@ -677,7 +682,7 @@ func (p *pass) room(j *Job, rt *route) ([][]*cardRoom, Reason) {
 	switch {
 	case rt.size.ramKnown:
 		// A declared floor beats a learned size (applyMinimum).
-		need := max(rt.size.ram, n.MinRAM)
+		need := max(rt.size.ram, rt.minRAM)
 		if slack < need {
 			return nil, waitFor("memory", m.ID, need, slack, "GiB")
 		}
@@ -685,7 +690,7 @@ func (p *pass) room(j *Job, rt *route) ([][]*cardRoom, Reason) {
 	case rt.measured:
 		// A first run on a measured route starts at its floor; the worker's
 		// samples and stops hold the rest (memory v2 R6, measured offer).
-		need := max(n.MinRAM, rt.size.prior, minimumRAM)
+		need := max(rt.minRAM, rt.size.prior, minimumRAM)
 		if slack < need {
 			return nil, waitFor("memory", m.ID, need, slack, "GiB")
 		}
@@ -707,7 +712,7 @@ func (p *pass) room(j *Job, rt *route) ([][]*cardRoom, Reason) {
 			hint += n.CardHint
 		}
 		first := p.first[sizing(rt.platform)]
-		need := max(n.MinRAM, rt.size.prior)
+		need := max(rt.minRAM, rt.size.prior)
 		switch {
 		case hint > 0 && hint <= slack && len(first) == 0:
 			need = max(need, hint)
@@ -866,7 +871,7 @@ func (p *pass) build(j *Job, rt *route) Reason {
 
 // declared is the charge on a pool whose worker doesn't sample attempts.
 func declared(j *Job, rt *route) float64 {
-	need := max(j.Needs.HostRAM, j.Needs.MinRAM, rt.size.prior, minimumRAM)
+	need := max(j.Needs.HostRAM, rt.minRAM, rt.size.prior, minimumRAM)
 	if rt.unified {
 		need += j.Needs.CardHint
 	}

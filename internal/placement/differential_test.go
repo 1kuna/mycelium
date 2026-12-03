@@ -85,6 +85,7 @@ type outcome struct {
 	planner    scenario.Fill
 	old        scenario.Fill
 	idle       map[string]int // The planner's idle units by the waiting reason of the work that fit them.
+	diverged   string         // Where the two runs first decided differently (firstDivergence).
 }
 
 // runSeed replays one script on the planner harness, and with compare on
@@ -159,7 +160,80 @@ func runSeed(t *testing.T, s scenario.Script, compare bool) (outcome, scenario.T
 		return out, ref, cand, fmt.Errorf("planner: %w", err)
 	}
 	out.planner = cand.Fill
+	if compare {
+		out.diverged = firstDivergence(s, ref, cand)
+	}
 	return out, ref, cand, nil
+}
+
+// firstDivergence classifies the first step where the two runs offered
+// differently: the same job on another route or size, work of equal rank
+// chosen in another order, higher- or lower-ranked work first, or work only
+// one side started.
+func firstDivergence(s scenario.Script, ref, cand scenario.Trace) string {
+	works := map[string]scenario.ScriptJob{}
+	for _, st := range s.Steps {
+		if st.Job != nil {
+			works[st.Label] = *st.Job
+		}
+	}
+	rank := func(label string) (int, float64) {
+		w := works[label]
+		tier := 1
+		if w.Class == "production" {
+			tier = 0
+		}
+		weight := s.Weights[w.Project]
+		if weight == 0 {
+			weight = 1
+		}
+		return tier, weight
+	}
+	offers := func(events []string) map[string]string {
+		out := map[string]string{}
+		for _, e := range events {
+			if f := strings.Fields(e); len(f) > 2 && f[0] == "offer" {
+				label, _, _ := strings.Cut(f[1], "#")
+				out[label] = strings.Join(f[2:], " ")
+			}
+		}
+		return out
+	}
+	for i := range min(len(ref.Steps), len(cand.Steps)) {
+		a, b := offers(ref.Steps[i].Events), offers(cand.Steps[i].Events)
+		var oldOnly, plOnly []string
+		for l, route := range a {
+			if other, ok := b[l]; ok && other != route {
+				return "same job, another route or size"
+			} else if !ok {
+				oldOnly = append(oldOnly, l)
+			}
+		}
+		for l := range b {
+			if _, ok := a[l]; !ok {
+				plOnly = append(plOnly, l)
+			}
+		}
+		slices.Sort(oldOnly)
+		slices.Sort(plOnly)
+		switch {
+		case len(oldOnly) > 0 && len(plOnly) > 0:
+			ot, ow := rank(oldOnly[0])
+			pt, pw := rank(plOnly[0])
+			switch {
+			case ot == pt && ow == pw:
+				return "equal ranks in another order"
+			case pt < ot || pt == ot && pw > ow:
+				return "planner started higher-ranked work"
+			}
+			return "planner started lower-ranked work"
+		case len(oldOnly) > 0:
+			return "old started work the planner held"
+		case len(plOnly) > 0:
+			return "planner started work the old held"
+		}
+	}
+	return "no difference in offers"
 }
 
 func TestDifferential(t *testing.T) {
@@ -272,6 +346,7 @@ func summarize(t *testing.T, results []outcome, compare bool) {
 	oldRank, oldOffers, oldSeeds := 0, 0, 0
 	losses, wins, ties := 0, 0, 0
 	idle, lossIdle := map[string]int{}, map[string]int{}
+	lossClass, lossByClass := map[string]int{}, map[string]int{}
 	var deltas []delta
 	add := func(sum *scenario.Fill, f scenario.Fill) {
 		sum.Idle, sum.Used, sum.Waiting, sum.Done = sum.Idle+f.Idle, sum.Used+f.Used, sum.Waiting+f.Waiting, sum.Done+f.Done
@@ -292,6 +367,8 @@ func summarize(t *testing.T, results []outcome, compare bool) {
 		switch {
 		case d > 0:
 			losses++
+			lossClass[o.diverged]++
+			lossByClass[o.diverged] += d
 			for k, v := range o.idle {
 				lossIdle[k] += v
 			}
@@ -315,13 +392,15 @@ func summarize(t *testing.T, results []outcome, compare bool) {
 	t.Logf("distribution of idle deltas: %s", histogram(deltas))
 	t.Logf("planner idle by waiting reason, all seeds: %s", sorted(idle))
 	t.Logf("planner idle by waiting reason, seeds it lost: %s", sorted(lossIdle))
+	t.Logf("seeds it lost, by first divergence: %s", sorted(lossClass))
+	t.Logf("idle it lost, by first divergence: %s", sorted(lossByClass))
 	t.Logf("old scheduler rank violations: %d across %d of %d seeds, in %d offers", oldRank, oldSeeds, len(results), oldOffers)
 	if *diffReport != "" {
 		var b strings.Builder
-		b.WriteString("seed\tplanner_idle\told_idle\tplanner_used\told_used\tplanner_waiting\told_waiting\tplanner_done\told_done\told_rank\tplanner_violations\tidle_reasons\n")
+		b.WriteString("seed\tplanner_idle\told_idle\tplanner_used\told_used\tplanner_waiting\told_waiting\tplanner_done\told_done\told_rank\tplanner_violations\tfirst_divergence\tidle_reasons\n")
 		for _, o := range results {
-			fmt.Fprintf(&b, "%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%s\n", o.seed, o.planner.Idle, o.old.Idle, o.planner.Used, o.old.Used,
-				o.planner.Waiting, o.old.Waiting, o.planner.Done, o.old.Done, len(o.oldRank), len(o.violations), sorted(o.idle))
+			fmt.Fprintf(&b, "%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%d\t%s\t%s\n", o.seed, o.planner.Idle, o.old.Idle, o.planner.Used, o.old.Used,
+				o.planner.Waiting, o.old.Waiting, o.planner.Done, o.old.Done, len(o.oldRank), len(o.violations), o.diverged, sorted(o.idle))
 		}
 		if err := os.WriteFile(*diffReport, []byte(b.String()), 0o644); err != nil {
 			t.Error(err)

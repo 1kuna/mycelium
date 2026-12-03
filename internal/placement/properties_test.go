@@ -90,8 +90,12 @@ func (c *checker) memory(p Plan) {
 		if j == nil {
 			continue
 		}
-		if st.RAM+eps < j.Needs.MinRAM {
-			c.fail("memory", "MY-60", "%s starts with %.3g GiB under its %.3g GiB floor", st.Job, st.RAM, j.Needs.MinRAM)
+		floor := j.Needs.MinRAM
+		if strings.HasSuffix(st.Platform, "/unified") {
+			floor += j.Needs.MinCard // One pool holds both.
+		}
+		if st.RAM+eps < floor {
+			c.fail("memory", "MY-60", "%s starts with %.3g GiB under its %.3g GiB floor", st.Job, st.RAM, floor)
 		}
 		if n := len(st.Devices); n > 0 && !strings.HasSuffix(st.Platform, "/unified") && st.Card*float64(n)+eps < j.Needs.MinCard {
 			c.fail("memory", "MY-60", "%s starts with %.3g GiB per card under its %.3g GiB card floor", st.Job, st.Card, j.Needs.MinCard)

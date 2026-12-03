@@ -592,8 +592,14 @@ func (h *harness) complete(r *http.Request) (any, error) {
 				// can't size one card.
 				run.Card = p.DeviceGB
 			}
-			key := workKey(j.Spec)
+			// The run sizes the same work, its family, and, as the work's first
+			// clean run on this sizing platform, R6's platform median.
+			key, platform := workKey(j.Spec), sizingPlatform(a.Platform)
+			if !slices.ContainsFunc(h.History[key], func(r placement.Run) bool { return sizingPlatform(r.Platform) == platform }) {
+				h.First[platform] = append(h.First[platform], run.RAM)
+			}
 			h.History[key] = append(h.History[key], run)
+			h.Family[familyKey(j.Spec)] = append(h.Family[familyKey(j.Spec)], run)
 		}
 	case a.Stopping:
 		// A confirmed release requeues the work without charging it.
