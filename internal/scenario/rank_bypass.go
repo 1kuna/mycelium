@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -234,13 +235,182 @@ func (suite suite) rankBypass(t *testing.T) {
 		f.succeed(holder, cardHost)
 		f.launchOffer(cardHost, head.ID, f.cards(cardUse{started, 2}))
 	})
+	t.Run("a higher-ranked job that can start on an idle peer reserves nothing here", func(t *testing.T) {
+		// The card holds a measured 4 GiB job for 60 s. A weight-4 6 GiB job
+		// fits the idle peer card now, so the weight-1 60 s job pinned to
+		// this host starts beside the holder, and the peer takes the head.
+		f := suite.newScenarioFleet(t)
+		f.joinCards("xpu", 1)
+		f.setWeights(map[string]float64{rankHigh: 4, rankLow: 1})
+		holderSpec, backfillSpec := cardJob("xpu", 0), cardJob("xpu", 0)
+		holderSpec.Name, holderSpec.Project = "holder", rankLow
+		backfillSpec.Name, backfillSpec.Project = "backfill", rankLow
+		backfillSpec.Advanced = &Advanced{Pin: &Pin{Host: string(cardHost), Reason: "data_residency: the fixture's data is on this host"}}
+		f.cardLearn(holderSpec, 4, time.Minute)
+		f.cardLearn(backfillSpec, 3, time.Minute)
+		holder := f.launchOffer(cardHost, f.rankJob(holderSpec, "holder").ID, f.cards())
+		const peer fleetRole = "card-peer"
+		f.joinCardsAt(peer, "xpu", 1, cardGB)
+		f.advance(time.Second)
+		headSpec := cardJob("xpu", 6)
+		headSpec.Name, headSpec.Project = "head", rankHigh
+		head := f.rankJob(headSpec, "head")
+		backfill := f.rankJob(backfillSpec, "backfill")
+		f.launchOffer(cardHost, backfill.ID, f.cards(cardUse{holder, 4}))
+		f.launchOffer(peer, head.ID, f.cardsAt(peer, cardReport{}))
+	})
+	t.Run("a higher-ranked job that can start on another card of the host reserves nothing", func(t *testing.T) {
+		// One host with a busy XPU card and an idle CUDA card. A weight-4
+		// 6 GiB job for any platform takes the CUDA card, and the weight-1
+		// 60 s XPU job starts beside the XPU holder in the same check-in.
+		f := suite.newScenarioFleet(t)
+		f.joinCards("xpu", 2)
+		m := f.workers[cardHost]
+		m.Devices[1].Platform, m.Devices[1].Identity = "cuda", "cuda-card-1"
+		m.CapabilityProfile.Accelerators = append(m.CapabilityProfile.Accelerators, AcceleratorProfile{Type: "cuda", MemoryBytes: uint64(cardGB) << 30})
+		f.workers[cardHost] = m
+		f.cards()
+		f.setWeights(map[string]float64{rankHigh: 4, rankLow: 1})
+		holderSpec, backfillSpec := cardJob("xpu", 0), cardJob("xpu", 0)
+		holderSpec.Name, holderSpec.Project = "holder", rankLow
+		backfillSpec.Name, backfillSpec.Project = "backfill", rankLow
+		f.cardLearn(holderSpec, 4, time.Minute)
+		f.cardLearn(backfillSpec, 3, time.Minute)
+		holder := f.launchOffer(cardHost, f.rankJob(holderSpec, "holder").ID, f.cards())
+		// The head learns its 6 GiB peak on the CUDA card while the XPU
+		// card is busy.
+		headSpec := scenarioAccelerator()
+		headSpec.Name, headSpec.Project = "head", rankHigh
+		f.cardLearn(headSpec, 6, time.Second, cardUse{holder, 4})
+		head := f.rankJob(headSpec, "head")
+		backfill := f.rankJob(backfillSpec, "backfill")
+		reply := f.cards(cardUse{holder, 4})
+		if j := f.launchOffer(cardHost, head.ID, reply); !slices.Equal(j.AllocatedDevices, []string{"1"}) {
+			t.Fatalf("the head started on %v", j.AllocatedDevices)
+		}
+		if j := f.launchOffer(cardHost, backfill.ID, reply); !slices.Equal(j.AllocatedDevices, []string{"0"}) {
+			t.Fatalf("the backfill started on %v", j.AllocatedDevices)
+		}
+	})
+	t.Run("a device-exclusive head reserves its card only from the release it can use", func(t *testing.T) {
+		// The card holds measured 4 GiB/30 s and 1 GiB/120 s jobs. A
+		// weight-4 6 GiB job that needs the card alone can start only once
+		// both release, at 120 s, so a weight-1 60 s job queued at 1 s
+		// still fits before it and starts now.
+		f := suite.newScenarioFleet(t)
+		f.joinCards("xpu", 1)
+		f.setWeights(map[string]float64{rankHigh: 4, rankLow: 1})
+		measured := func(name, project string) Spec {
+			s := cardJob("xpu", 0)
+			s.Name, s.Project = name, project
+			return s
+		}
+		firstSpec, secondSpec, headSpec, backfillSpec := measured("first", rankLow), measured("second", rankLow), measured("head", rankHigh), measured("backfill", rankLow)
+		headSpec.Advanced = &Advanced{Exclusive: "device"}
+		f.cardLearn(firstSpec, 4, 30*time.Second)
+		f.cardLearn(secondSpec, 1, 2*time.Minute)
+		f.cardLearn(headSpec, 6, time.Minute)
+		f.cardLearn(backfillSpec, 3, time.Minute)
+		first := f.launchOffer(cardHost, f.rankJob(firstSpec, "first").ID, f.cards())
+		second := f.launchOffer(cardHost, f.rankJob(secondSpec, "second").ID, f.cards(cardUse{first, 4}))
+		f.advance(time.Second)
+		head := f.rankJob(headSpec, "head")
+		backfill := f.rankJob(backfillSpec, "backfill")
+		started := f.launchOffer(cardHost, backfill.ID, f.cards(cardUse{first, 4}, cardUse{second, 1}))
+		f.advance(29 * time.Second)
+		f.succeed(first, cardHost)
+		f.noOffers(f.cards(cardUse{second, 1}, cardUse{started, 3}), "the exclusive head waits for the 1 GiB holder")
+		f.advance(31 * time.Second)
+		f.succeed(started, cardHost)
+		f.advance(time.Minute)
+		f.succeed(second, cardHost)
+		f.launchOffer(cardHost, head.ID, f.cards())
+	})
+	t.Run("an overrun release stops reserving the card", func(t *testing.T) {
+		// The card holds a measured 4 GiB job with a 30 s record. A weight-4
+		// 6 GiB job waits for it. At 25 s a weight-1 10 s job would outlast
+		// that release, so it waits for the head. At 31 s the holder has
+		// outrun its record: nothing says when the card frees, and the
+		// backfill starts beside it.
+		f := suite.newScenarioFleet(t)
+		f.joinCards("xpu", 1)
+		f.setWeights(map[string]float64{rankHigh: 4, rankLow: 1})
+		holderSpec, backfillSpec := cardJob("xpu", 0), cardJob("xpu", 0)
+		holderSpec.Name, holderSpec.Project = "holder", rankLow
+		backfillSpec.Name, backfillSpec.Project = "backfill", rankLow
+		f.cardLearn(holderSpec, 4, 30*time.Second)
+		f.cardLearn(backfillSpec, 3, 10*time.Second)
+		holder := f.launchOffer(cardHost, f.rankJob(holderSpec, "holder").ID, f.cards())
+		f.advance(time.Second)
+		headSpec := cardJob("xpu", 6)
+		headSpec.Name, headSpec.Project = "head", rankHigh
+		head := f.rankJob(headSpec, "head")
+		f.advance(24 * time.Second)
+		backfill := f.rankJob(backfillSpec, "backfill")
+		f.noOffers(f.cards(cardUse{holder, 4}), "a 10 s backfill at 25 s outlasts the 30 s release")
+		if j := f.expect(backfill.ID, "queued", ""); j.DiagnosticCode != "backfill_reservation" || !strings.Contains(j.Reason, head.ID) {
+			t.Fatalf("the backfill's wait names no reservation for the head: %q %q", j.DiagnosticCode, j.Reason)
+		}
+		f.advance(6 * time.Second)
+		started := f.launchOffer(cardHost, backfill.ID, f.cards(cardUse{holder, 4}))
+		f.advance(10 * time.Second)
+		f.succeed(started, cardHost)
+		f.succeed(holder, cardHost)
+		f.launchOffer(cardHost, head.ID, f.cards())
+	})
+	t.Run("waiting heads take cards in rank order, one card each", func(t *testing.T) {
+		// Card 0 holds a measured 4 GiB job for 60 s, card 1 one for 120 s.
+		// Weight-4 and weight-3 6 GiB jobs can use either card: weight 4
+		// takes card 0 and weight 3 card 1. A weight-1 3 min job pinned to
+		// card 1 would delay weight 3, so it waits.
+		f := suite.newScenarioFleet(t)
+		f.joinCards("xpu", 2)
+		const rankMid = "rank-mid"
+		f.setWeights(map[string]float64{rankHigh: 4, rankMid: 3, rankLow: 1})
+		pinned := func(name, pin string) Spec {
+			s := cardJob("xpu", 0)
+			s.Name, s.Project = name, rankLow
+			s.Advanced = &Advanced{Pin: &Pin{Device: pin, Reason: "data_residency: the fixture's data is on this card"}}
+			return s
+		}
+		short, long, backfillSpec := pinned("short-holder", "0"), pinned("long-holder", "1"), pinned("backfill", "1")
+		f.cardLearn(short, 4, time.Minute)
+		f.cardLearn(long, 4, 2*time.Minute)
+		f.cardLearn(backfillSpec, 3, 3*time.Minute)
+		first := f.launchOffer(cardHost, f.rankJob(short, "short-holder").ID, f.cards())
+		second := f.launchOffer(cardHost, f.rankJob(long, "long-holder").ID, f.cards(cardUse{first, 4}))
+		f.advance(time.Second)
+		head := func(name, project string) *Job {
+			s := cardJob("xpu", 6)
+			s.Name, s.Project = name, project
+			return f.rankJob(s, name)
+		}
+		high, mid := head("high", rankHigh), head("mid", rankMid)
+		backfill := f.rankJob(backfillSpec, "backfill")
+		f.noOffers(f.cards(cardUse{first, 4}, cardUse{second, 4}), "the weight-1 job would hold card 1 past its release")
+		if j := f.expect(backfill.ID, "queued", ""); j.DiagnosticCode != "backfill_reservation" || !strings.Contains(j.Reason, mid.ID) {
+			t.Fatalf("the backfill's wait names no reservation for the weight-3 job: %q %q", j.DiagnosticCode, j.Reason)
+		}
+		f.advance(time.Minute - time.Second)
+		f.succeed(first, cardHost)
+		top := f.launchOffer(cardHost, high.ID, f.cards(cardUse{second, 4}))
+		if !slices.Equal(top.AllocatedDevices, []string{"0"}) {
+			t.Fatalf("the weight-4 job started on %v", top.AllocatedDevices)
+		}
+		f.advance(time.Minute)
+		f.succeed(second, cardHost)
+		if j := f.launchOffer(cardHost, mid.ID, f.cards(cardUse{top, 6})); !slices.Equal(j.AllocatedDevices, []string{"1"}) {
+			t.Fatalf("the weight-3 job started on %v", j.AllocatedDevices)
+		}
+	})
 }
 
-// cardLearn runs one complete attempt of s on the card host, so later runs
-// size from its card peak and know its duration on the card it used.
-func (f *scenarioFleet) cardLearn(s Spec, cardPeak float64, took time.Duration) {
+// cardLearn runs one complete attempt of s on the card host beside any
+// running attempts, so later runs size from its card peak and know its
+// duration on the card it used.
+func (f *scenarioFleet) cardLearn(s Spec, cardPeak float64, took time.Duration, running ...cardUse) {
 	f.t.Helper()
-	j := f.launchOffer(cardHost, f.submit(s).ID, f.cards())
+	j := f.launchOffer(cardHost, f.submit(s).ID, f.cards(running...))
 	f.advance(took)
 	done := scenarioResult(j)
 	done.Success, done.OutputRefs = true, FileManifest{"result.txt": f.upload("result\n")}

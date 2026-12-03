@@ -9,65 +9,74 @@ import (
 	"mycelium/internal/planner"
 )
 
-// A card's head is the highest-ranked job waiting for that card: it fits
-// none of its host's cards now, and this card is the first to fit it once
-// holders with recorded durations release. Lower-ranked work that would
-// still hold the card then, without leaving the head its room, takes another
-// card or waits. Work that ends first or fits beside the head still starts
-// (MY-70). With no known release there is no start to protect, and placement
-// is unchanged.
+// A card's head is a queued job that can start on no target now and would
+// start first on this card once its holders release it. Heads take cards in
+// rank order, one card each. Lower-ranked work that would still hold the card
+// at the head's start, without leaving the head its room, takes another card
+// or waits. Work that ends first or fits beside the head still starts (MY-70).
+//
+// A release is known only from a holder's recorded duration, and only until
+// the holder outruns it: after that nothing says when the card frees. Such a
+// holder, like one with no recorded duration, never releases in the forecast.
+// A head that needs it gone has no known start and reserves nothing.
 type cardHead struct {
 	job   *Job      // sized for this card
-	start time.Time // when the head is expected to fit
+	start time.Time // when the head is expected to start
 	room  Machine   // the card at start
 }
 
-// cardForecast is one card after each recorded release: rooms[i] is the card
-// once its holders up to i release, at ends[i].
+// cardRelease is a card after one known release: its room and the holders
+// still on it.
+type cardRelease struct {
+	at        time.Time
+	room      Machine
+	remaining []*Job
+}
+
 type cardForecast struct {
-	card  *Machine
-	rooms []Machine
-	ends  []time.Time
+	card     *Machine
+	releases []cardRelease
 }
 
 func (q *Queue) cardHeadFor(m *Machine, scan *placementScan) *cardHead {
-	key := targetKey(m)
-	if h, ok := scan.cardHeads[key]; ok {
-		return h
-	}
 	if scan.cardHeads == nil {
-		scan.cardHeads = make(map[string]*cardHead)
+		scan.cardHeads = q.findCardHeads(scan)
 	}
-	scan.cardHeads[key] = nil
-	for k, h := range q.findCardHeads(m) {
-		scan.cardHeads[k] = h
-	}
-	return scan.cardHeads[key]
+	return scan.cardHeads[targetKey(m)]
 }
 
 func discreteCard(m *Machine) bool {
 	return m.GPU != "cpu" && m.Devices != nil && m.Device != "" && !m.UnifiedMemory && len(m.groupMembers) == 0
 }
 
-// findCardHeads settles the heads of every discrete card on m's host that
-// shares m's backend.
-func (q *Queue) findCardHeads(m *Machine) map[string]*cardHead {
-	owner := q.s.Machines[m.ID]
-	if owner == nil || !discreteCard(m) {
-		return nil
+// findCardHeads settles every discrete card's head across the fleet.
+func (q *Queue) findCardHeads(scan *placementScan) map[string]*cardHead {
+	heads := map[string]*cardHead{}
+	now := q.clock.Now()
+	live := q.placementLiveness(scan)
+	holders := map[string][]*Job{}
+	for _, j := range q.liveJobs() {
+		if batchReservesCapacity(j) && !j.Spec.Needs.cpuOnly() {
+			holders[j.Machine] = append(holders[j.Machine], j)
+		}
 	}
-	var cards []*Machine
-	forecasts := map[string]*cardForecast{}
-	for _, card := range q.machineTargets(owner) {
-		if discreteCard(card) && card.GPU == m.GPU {
-			cards = append(cards, card)
-			if f := q.cardForecast(card); f != nil {
-				forecasts[targetKey(card)] = f
+	var cards []*cardForecast
+	for _, m := range scan.machines {
+		if live[m.ID] && discreteCard(m) {
+			if f := q.cardForecast(m, holders[m.ID], now); f != nil {
+				cards = append(cards, f)
 			}
 		}
 	}
-	if len(forecasts) == 0 {
-		return nil
+	if len(cards) == 0 {
+		return heads
+	}
+	if q.memoryPlanning == nil {
+		if scan.memory == nil {
+			scan.memory = newMemoryPlanningCache()
+		}
+		q.memoryPlanning = scan.memory
+		defer func() { q.memoryPlanning = nil }()
 	}
 	var waiting []*Job
 	for _, j := range q.liveJobs() {
@@ -75,103 +84,117 @@ func (q *Queue) findCardHeads(m *Machine) map[string]*cardHead {
 			waiting = append(waiting, j)
 		}
 	}
-	// Highest rank first. Equal ranks keep their planner order below.
+	// Highest rank first, so each card goes to the highest-ranked job that
+	// would start on it first. Equal ranks keep a stable order.
 	slices.SortFunc(waiting, func(a, b *Job) int {
 		return cmp.Or(q.comparePriority(a.Spec, b.Spec), cmp.Compare(q.weight(b.Spec.Project), q.weight(a.Spec.Project)), cmp.Compare(a.ID, b.ID))
 	})
-	heads := map[string]*cardHead{}
 	for _, j := range waiting {
-		settled := true
-		for key := range forecasts {
-			if h := heads[key]; h == nil || !q.outranks(h.job.Spec, j.Spec) {
-				settled = false
-			}
-		}
-		if settled {
+		if len(heads) == len(cards) {
 			break
 		}
-		key, h := q.firstCardFor(j, cards, forecasts)
-		if h == nil {
-			continue
-		}
-		card := forecasts[key].card
-		if current := heads[key]; current == nil || !q.outranks(current.job.Spec, h.job.Spec) && q.plannerPrecedes(h.job, current.job, card) {
+		key, h := q.firstCardFor(j, cards, heads)
+		if h != nil && !q.startsNow(j, scan) {
 			heads[key] = h
 		}
 	}
 	return heads
 }
 
-func (q *Queue) cardForecast(card *Machine) *cardForecast {
-	now := q.clock.Now()
-	type holder struct {
+func (q *Queue) cardForecast(card *Machine, hostHolders []*Job, now time.Time) *cardForecast {
+	type timed struct {
 		j   *Job
 		end time.Time
 	}
-	var holders []holder
-	for _, j := range q.liveJobs() {
-		if !batchReservesCapacity(j) || !batchOnTarget(j, card) {
+	var ends []timed
+	var stay []*Job
+	for _, j := range hostHolders {
+		if !batchOnTarget(j, card) {
 			continue
 		}
-		// A holder without a recorded duration never releases in this
-		// forecast; heads it keeps waiting have no known start.
-		if end := q.poolHolderEnd(j, now); !end.IsZero() {
-			if end.Before(now) {
-				end = now
-			}
-			holders = append(holders, holder{j, end})
+		if end := q.poolHolderEnd(j, now); end.After(now) {
+			ends = append(ends, timed{j, end})
+		} else {
+			stay = append(stay, j) // No recorded duration, or overrun it.
 		}
 	}
-	if len(holders) == 0 {
+	if len(ends) == 0 {
 		return nil
 	}
-	slices.SortStableFunc(holders, func(a, b holder) int { return a.end.Compare(b.end) })
+	slices.SortStableFunc(ends, func(a, b timed) int { return a.end.Compare(b.end) })
 	f := &cardForecast{card: card}
-	released := make([]*Job, 0, len(holders))
-	for _, h := range holders {
-		released = append(released, h.j)
-		f.rooms, f.ends = append(f.rooms, q.drainProjection(card, released)), append(f.ends, h.end)
+	released := make([]*Job, 0, len(ends))
+	for i, e := range ends {
+		released = append(released, e.j)
+		remaining := slices.Clone(stay)
+		for _, later := range ends[i+1:] {
+			remaining = append(remaining, later.j)
+		}
+		f.releases = append(f.releases, cardRelease{at: e.end, room: q.drainProjection(card, released), remaining: remaining})
 	}
 	return f
 }
 
-// firstCardFor returns the card j would start on first when it fits none of
-// them now, if a recorded release decides it and j could start then.
-func (q *Queue) firstCardFor(j *Job, cards []*Machine, forecasts map[string]*cardForecast) (string, *cardHead) {
+// firstCardFor returns the unclaimed card j would start on first, once a
+// known release leaves it room and custody j can join.
+func (q *Queue) firstCardFor(j *Job, cards []*cardForecast, heads map[string]*cardHead) (string, *cardHead) {
 	var key string
 	var first *cardHead
-	for _, card := range cards {
-		if !q.placementAllowed(j, card) || !deviceAllowed(j, card) {
+	for _, f := range cards {
+		card := f.card
+		if heads[targetKey(card)] != nil || !q.placementAllowed(j, card) || !q.preemptionPlacementAllows(j, card) ||
+			!deviceAllowed(j, card) || !q.checkpointReady(j, card) {
 			continue
 		}
-		f := forecasts[targetKey(card)]
 		for _, c := range q.memoryCandidates(j, card) {
-			if q.fits(c, card, card.FreeMemoryGB) {
-				return "", nil // It starts now.
-			}
-			if f == nil {
+			if !environmentReady(c, card) || q.capReasonFor(c, card) != "" {
 				continue
 			}
-			for i := range f.rooms {
-				if first != nil && !f.ends[i].Before(first.start) {
+			for _, r := range f.releases {
+				if first != nil && !r.at.Before(first.start) {
 					break
 				}
-				if q.fits(c, &f.rooms[i], f.rooms[i].FreeMemoryGB) {
-					key, first = targetKey(card), &cardHead{job: c, start: f.ends[i], room: f.rooms[i]}
+				if q.fits(c, &r.room, r.room.FreeMemoryGB) && q.joinsCardHolders(c, card, r.remaining) {
+					key, first = targetKey(card), &cardHead{job: c, start: r.at, room: r.room}
 					break
 				}
 			}
 		}
 	}
-	if first == nil {
-		return "", nil
-	}
-	card := forecasts[key].card
-	if !environmentReady(first.job, card) || q.capReasonFor(first.job, card) != "" || !q.checkpointReady(first.job, card) ||
-		q.offerPolicyHold(first.job, card) != nil {
-		return "", nil
-	}
 	return key, first
+}
+
+// startsNow reports whether j has a target it could be offered on now.
+func (q *Queue) startsNow(j *Job, scan *placementScan) bool {
+	for _, m := range scan.machines {
+		if !q.placementAllowed(j, m) || !q.preemptionPlacementAllows(j, m) || !q.checkpointReady(j, m) {
+			continue
+		}
+		for _, c := range q.memoryCandidates(j, m) {
+			if environmentReady(c, m) && q.capReasonFor(c, m) == "" && q.immediateProjectionFits(c, m, scan) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// joinsCardHolders applies the co-tenant rules of deviceCoTenants to the
+// holders still on the card after a release.
+func (q *Queue) joinsCardHolders(j *Job, card *Machine, holders []*Job) bool {
+	if len(holders) == 0 {
+		return true
+	}
+	if !sharesDevice(j, card.GPU) {
+		return false
+	}
+	for _, h := range holders {
+		tier := q.comparePriority(h.Spec, j.Spec)
+		if !sharesDevice(h, card.GPU) || tier < 0 || isolatesDeviceTiers(card) && tier != 0 {
+			return false
+		}
+	}
+	return true
 }
 
 // cardHeadWait is the wait for lower-ranked candidate j on target m, which
