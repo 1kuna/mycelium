@@ -343,9 +343,10 @@ def reservation_lists(candidate, previous, scratch):
             try:
                 command([str(cli[1]), "reserve", "list", "--queue", url, "--token", "upgrade-fixture"], env=env)
             except RuntimeError as error:
-                assert "reservation_removed" in str(error), (name, str(error)[-600:])
+                message = str(error).lower()
+                assert "unknown command" in message or "route_unknown" in message, (name, str(error)[-600:])
             else:
-                raise AssertionError(f"{name}: myce reserve list was not refused")
+                raise AssertionError(f"{name}: myce reserve list was not rejected generically")
             if queue is candidate:
                 request = urllib.request.Request(url + "/api/status?detail=full", headers={"Authorization": "Bearer upgrade-fixture"})
                 with urllib.request.urlopen(request, timeout=10) as response:

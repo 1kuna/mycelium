@@ -112,7 +112,6 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 	a.registerEnrollmentRelease(mux)
 	a.registerEnrollment(mux)
 	a.registerFleetUpgrade(mux)
-	a.registerRemovedFeatures(mux)
 	a.registerDevClock(mux)
 	a.registerNotifyReceivers(mux)
 	a.registerHostMaintenance(mux)
@@ -370,9 +369,8 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 	mux.HandleFunc("POST /api/jobs/{id}/pause", func(w http.ResponseWriter, r *http.Request) {
 		var request struct {
 			PauseJobRequest
-			removedFencedControl
 		}
-		if !decode(w, r, &request) || request.refused(w) {
+		if !decode(w, r, &request) {
 			return
 		}
 		j, err := a.Queue.PauseJob(r.PathValue("id"), request.PauseJobRequest, r.Context())
@@ -381,9 +379,8 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 	mux.HandleFunc("POST /api/jobs/{id}/resume", func(w http.ResponseWriter, r *http.Request) {
 		var request struct {
 			ResumeJobRequest
-			removedFencedControl
 		}
-		if !decode(w, r, &request) || request.refused(w) {
+		if !decode(w, r, &request) {
 			return
 		}
 		j, err := a.Queue.ResumeJob(r.PathValue("id"), request.IfRevision, r.Context())
@@ -599,6 +596,15 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 	})
 	return a.Queue.shutdownRequests(a.Queue.measureRequests(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, r.Pattern = mux.Handler(r)
+		if response, ok := w.(*requestResponse); ok {
+			response.rejected = func(code, field string) {
+				route := r.Pattern
+				if route == "" {
+					route = r.Method + " " + r.URL.Path
+				}
+				a.Queue.recordRejectedRequest(route, code, field)
+			}
+		}
 		if r.URL.Path == "/api/invites/redeem" {
 			a.redeemInvite(w, r, joiningPin)
 			return
@@ -744,6 +750,10 @@ func respond(w http.ResponseWriter, v any, err error) {
 			code = rule.code
 		}
 		body := map[string]any{"error": rejectionMessages[code], "code": code}
+		field := errorField(err)
+		if field != "" {
+			body["field"] = field
+		}
 		var launchConflict *batchLaunchConflict
 		if errors.As(err, &launchConflict) {
 			body["cause"] = safeRuntimeCause(&RuntimeCause{Operation: "start_authorization", Class: "admission_changed", Predicate: "launch_authorization", LaunchRefusal: launchConflict.boundary})
@@ -801,10 +811,29 @@ func respond(w http.ResponseWriter, v any, err error) {
 			log.Printf("API rejection status=%d code=%s", status, body["code"])
 		}
 		w.WriteHeader(status)
+		if status >= 400 && status < 500 {
+			if recorder, ok := w.(interface{ recordRejection(string, string) }); ok {
+				recorder.recordRejection(fmt.Sprint(body["code"]), field)
+			}
+		}
 		_ = json.NewEncoder(w).Encode(body)
 		return
 	}
 	_ = json.NewEncoder(w).Encode(v)
+}
+
+func errorField(err error) string {
+	const marker = `unknown field "`
+	s := err.Error()
+	i := strings.Index(s, marker)
+	if i < 0 {
+		return ""
+	}
+	s = s[i+len(marker):]
+	if j := strings.IndexByte(s, '"'); j >= 0 {
+		return s[:j]
+	}
+	return ""
 }
 func (q *Queue) Run(ctx context.Context) error {
 	q.readWarm.enable(&q.publishedReads)

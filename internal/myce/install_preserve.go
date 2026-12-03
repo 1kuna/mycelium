@@ -208,9 +208,6 @@ func compareQueueExecStart(c ServiceConfig, start string) error {
 			}
 			delete(values, "service-config")
 		}
-		for _, name := range RetiredServiceFlags {
-			delete(values, name)
-		}
 		// The runtime's own flag types canonicalize 60s/1m0s and numeric spellings.
 		f := flag.NewFlagSet("queue-override", flag.ContinueOnError)
 		var config ServiceConfig

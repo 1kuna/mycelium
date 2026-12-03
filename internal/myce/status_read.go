@@ -882,6 +882,7 @@ func (q *Queue) statusSnapshotGeneration(options *statusOptions, contexts ...con
 		}
 		out := v.projectSnapshot(true)
 		out.QueueCapabilities = q.queueCapabilities()
+		out.RejectedRequests = q.rejectedRequests.snapshot()
 		out.Machines = dropReplacedStatusMachines(out.Machines)
 		out.Summary, out.HealthAlertDelivery = summary, delivery
 		out.Freshness = q.snapshotFreshness(readCommitted(v.clock), false)
@@ -913,6 +914,7 @@ func (q *Queue) statusSnapshotGeneration(options *statusOptions, contexts ...con
 	out := v.projectSnapshot(true, &q.requestBudgets)
 	out.QueueCapabilities = q.queueCapabilities()
 	out.RequestLatencies = q.requestLatencies.snapshot()
+	out.RejectedRequests = q.rejectedRequests.snapshot()
 	if options.includes("usage") {
 		out.Usage, err = v.readUsage(q.usageReader, out.Now.Add(-7*24*time.Hour), ctx)
 	}

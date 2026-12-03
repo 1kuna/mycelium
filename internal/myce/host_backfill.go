@@ -39,7 +39,7 @@ type hostBackfillDemand struct {
 // cannot fit beside CPU holders yet (#1717). Parents describe demand; they
 // never own execution capacity.
 func backfillFiniteExecution(j *Job) bool {
-	return j.Spec.Needs.Model == "" && !j.Spec.childFanOut()
+	return !j.Spec.childFanOut()
 }
 
 func (q *Queue) backfillCandidates(j *Job, m, projected *Machine, resources map[batchResourceKey]batchResourceRoom) []*Job {

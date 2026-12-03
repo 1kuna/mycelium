@@ -85,8 +85,7 @@ still checkpoint and requeue it (MY-39).
 ## Later production stages
 
 Submit later stages with `after:` up front: drains and upgrades keep a host
-able to start them. Production leases were removed; `myce fleet lease` returns
-`production_lease_removed`.
+able to start them. Removed commands receive the generic unknown-command error.
 
 ## A machine to itself
 
@@ -94,7 +93,7 @@ For isolated validation of one card, submit the job with
 `advanced: {exclusive: device}` and a device pin, not a pause or higher
 class: it starts on a card nobody else holds, and nothing joins it. For a
 check that needs a whole host, use `myce extension check --reserve`.
-`myce reserve` was removed and returns `reservation_removed`.
+`myce reserve` is an unknown command.
 
 `myce efficiency` prints the fleet's idle GPU-hours with compatible work waiting,
 jobs with unjustified machine names, and measured non-production GPU busy share.

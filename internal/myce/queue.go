@@ -184,6 +184,7 @@ type Queue struct {
 
 	requestLatencies                requestLatencies
 	requestHealth                   requestHealth
+	rejectedRequests                rejectedRequests
 	requestHealthAt                 time.Time
 	healthStoreProbe                checkpointAvailability
 	healthNotifier                  string

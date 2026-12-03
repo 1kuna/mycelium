@@ -17,7 +17,7 @@ type gpuSharingKey struct {
 }
 
 func sharingKey(j *Job, m *Machine) (gpuSharingKey, bool) {
-	if m == nil || !m.UnifiedMemory || m.Device == "" || j.Spec.Needs.cpuOnly() || j.Spec.Needs.Model != "" ||
+	if m == nil || !m.UnifiedMemory || m.Device == "" || j.Spec.Needs.cpuOnly() ||
 		j.Spec.ExtensionCheck != nil || len(j.AllocatedDevices) > 1 || j.Batch != nil && (j.Batch.Concurrency != 1 || len(j.Batch.Pieces) != 1) {
 		return gpuSharingKey{}, false
 	}

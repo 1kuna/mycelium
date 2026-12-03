@@ -102,8 +102,8 @@ A stale lock, or one from an older Pixi, is refused with
 npm projects use `environment: {backend: npm, lock_file: package-lock.json}`.
 `myce status JOB --json` shows the frozen lock's digests as `environment_lock`.
 
-Mycelium doesn't run container images (`job_docker_retired`). Lock the image's
-Python stack instead, declare weights as `model_snapshots`, and run a server
+Mycelium doesn't run container images. Lock the image's Python stack instead,
+declare weights as `model_snapshots`, and run a server
 as a native sidecar; see [a model server in a native job](https://github.com/1kuna/mycelium/blob/main/docs/services.md#a-model-server-in-a-native-job-instead-of-a-container-image).
 
 ## Isolation
@@ -126,9 +126,9 @@ Gated or private repositories need the hub token as the worker's local secret
 found at install); never put a token in a job. Refusals: `model_snapshot_revision`, `model_snapshot_access`,
 `model_snapshot_mismatch`.
 
-The queue-hosted model catalog and `/v1` endpoint were removed: run the
-model server as a sidecar of your job (`needs.model` is refused with
-`model_endpoint_removed`).
+The queue-hosted model catalog and `/v1` endpoint were removed. Input naming
+the old catalog receives the generic unknown-field or unknown-route error. Run
+the model server as a sidecar of your job.
 
 ## Inputs
 

@@ -28,13 +28,6 @@
         "job_program_invalid",
         "job_memory_invalid",
         "job_platform_invalid",
-        "job_docker_retired",
-        "job_resident_retired",
-        "model_endpoint_removed",
-        "output_delivery_removed",
-        "production_lease_removed",
-        "scoped_credential_removed",
-        "fenced_control_removed",
         "job_environment_invalid",
         "job_environment_platform_mismatch",
         "job_placement_invalid",
@@ -56,8 +49,6 @@
         "usage_invalid",
         "usage_unavailable",
         "status_unavailable",
-        "model_sync_retired",
-        "model_pin_retired",
         "job_submit_failed",
         "job_cancel_invalid",
         "job_pause_invalid",
@@ -96,6 +87,10 @@
         "file_release_protected",
         "diagnostics_unknown"
       ]
+    },
+    "field": {
+      "type": "string",
+      "minLength": 1
     },
     "job_id": {
       "type": "string",

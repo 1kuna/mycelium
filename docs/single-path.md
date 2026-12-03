@@ -227,7 +227,7 @@ release and check tooling sets the field instead of opening a reservation.
 *Done, except whole hosts and extension checks.* `advanced.exclusive: device`
 is the one way to ask for a card alone; `exclusive_device: true` folds into
 it, stored and sent as `exclusive_device` exactly as before. `myce reserve`
-and `/api/reservations` return `reservation_removed`. `exclusive: host` is
+and `/api/reservations` receive generic unknown-command or unknown-route errors. `exclusive: host` is
 refused by name for now: whole-host exclusivity is new admission behaviour
 and lands with the plan-item-4 placement rewrite, which owns rank order
 (MY-70). Review of a first version found a waiting
@@ -260,7 +260,7 @@ converter's `--profile` source stays for one release so projects can
 counters are 0. *Keep:* one pause/resume route that takes an optional
 revision. *Consumers:* a program on the fenced routes switches path.
 **Recommend yes.** *Done:* fenced control is removed; its routes and
-`control_generation` get 410 `fenced_control_removed` for one release.
+`control_generation` receives the generic unknown-field error.
 
 ## Checked and not duplicates
 

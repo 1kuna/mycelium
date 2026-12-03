@@ -47,8 +47,8 @@ accelerators as components (MY-06).
 5. **One machine is one hypha.** One worker owns the machine and shares its CPU
    and RAM once ([one machine, one worker](#one-machine-one-worker)).
 6. **Plain native commands.** Native processes, environments and sidecars are
-   the one runtime. Docker is not required, and a request for managed Docker is
-   refused at submission (MY-13, MY-49).
+   the one runtime. Docker is not required. Managed Docker input receives the
+   generic unknown-field error (MY-13, MY-49).
 7. **One version of each feature** (MY-64). Duplicate ways of doing the same
    thing are removed; the web status page and npm environments stay.
 8. **One binary.** The queue survives restart with queued and running batch jobs

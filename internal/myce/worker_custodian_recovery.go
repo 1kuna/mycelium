@@ -128,7 +128,7 @@ func (w Worker) recoverPriorBootCustodian(parent *workerStore, dir string, v cus
 	if err := readCustodianJSON(dir, custodianName(id, "request"), &req); err != nil {
 		return err
 	}
-	if !req.unstartedFor(id, a) || !validAttemptIdentity(req.State.Identity) || req.State.Job.Spec.Run.AsksForDocker() {
+	if !req.unstartedFor(id, a) || !validAttemptIdentity(req.State.Identity) {
 		return errors.New("prior-boot custodian request identity unconfirmed")
 	}
 	// The helper replaces the request's identity when entering launch. The
@@ -185,7 +185,7 @@ func (w Worker) recoverPriorBootCustodian(parent *workerStore, dir string, v cus
 }
 
 func priorBootCustodianState(s workerState, spool, boot, scope string) bool {
-	if s.Job.Spec.Run.AsksForDocker() || s.Preparation != "" || s.PID < 0 {
+	if s.Preparation != "" || s.PID < 0 {
 		return false
 	}
 	if s.Cgroup != "" && (filepath.Clean(s.Cgroup) != s.Cgroup || !strings.HasPrefix(s.Cgroup, scope+"/")) {

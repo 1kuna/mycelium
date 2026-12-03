@@ -22,9 +22,9 @@ func TestInstalledServiceArgv(t *testing.T) {
 	queue := strings.Fields("queue --listen :0 --db fixture.db --checkpoints checkpoints --queue http://queue.invalid " +
 		"--service-config CONFIG --log-retention 72h --file-retention 72h --file-store-bytes 10000 " +
 		"--file-store-production-reserve 0 --project-config projects.yaml --host-config hosts.yaml --upload-spool-dir spool " +
-		"--file-store files --output-delivery-root outputs --upload-spool-bytes 10000 --restart-grace 1m " +
+		"--file-store files --upload-spool-bytes 10000 --restart-grace 1m " +
 		"--production-infrastructure-retries 2 --production-loss-timeout 0s --deadline-loss-timeout 0s " +
-		"--experiment-loss-timeout 0s --model-config models.yaml --environment-config environments.yaml")
+		"--experiment-loss-timeout 0s --environment-config environments.yaml")
 	worker := "join --reserve-cpu-cores 2 --cpu-budget-cores 8 --host-memory-budget-gb 16 " +
 		"--memory-ceiling-slack-gb 0 --memory-swap-max-bytes 0 --name fixture --gpu fake --memory-mode fixed " +
 		"--memory-gb 8 --reserve-memory-gb 0 --state-dir state --checkpoint-root checkpoints --job-file-root files " +
@@ -32,11 +32,11 @@ func TestInstalledServiceArgv(t *testing.T) {
 		"--environment-cache environment-cache --environment-cache-bytes 10000 "
 	cardWorker := strings.Fields(worker + "--file-cache-bytes 10000 --gpu-telemetry-helper /fixture/probe " +
 		"--daily-use=false --laptop=false --desktop=false --device-settings {} --log-retention 72h --host-id fixture " +
-		"--reserve-host-memory-gb 4 --heartbeat 1s --device 0 --model-config models.yaml --environment-config environments.yaml")
-	multiDeviceWorker := strings.Fields(worker + "--model-listen :0 --model-advertise http://model.invalid --secret-root secrets " +
+		"--reserve-host-memory-gb 4 --heartbeat 1s --device 0 --environment-config environments.yaml")
+	multiDeviceWorker := strings.Fields(worker + "--secret-root secrets " +
 		"--daily-use=false --laptop=false --desktop=false " + strings.Repeat("--native-read-root /fixture/input ", 14) +
 		"--log-retention 72h --host-memory-budget-measured --host-id fixture --reserve-host-memory-gb 4 " +
-		"--heartbeat 1s --require-memory-ceilings --model-config models.yaml --environment-config environments.yaml")
+		"--heartbeat 1s --require-memory-ceilings --environment-config environments.yaml")
 	binary := devTestBinary(t)
 	for _, tc := range []struct {
 		name, role string
@@ -88,8 +88,6 @@ func TestInstalledServiceArgv(t *testing.T) {
 				t.Fatal("service exposed credentials")
 			}
 			// The disposable config reaches validation before a listener or worker starts.
-			// Flags of features removed under MY-69 (--model-config, --model-listen,
-			// --model-advertise, --output-delivery-root) are accepted and ignored.
 			want := "heartbeat must be positive"
 			if tc.role == "queue" && len(tc.override) != 0 {
 				want = "open hosts.yaml: no such file or directory"
