@@ -571,7 +571,44 @@ func decodeBudget(w http.ResponseWriter, r *http.Request, v any) error {
 	if err != nil {
 		return err
 	}
+	if field := removedRequestField(data); field != "" {
+		return fmt.Errorf("json: unknown field %q", field)
+	}
 	d := json.NewDecoder(bytes.NewReader(data))
 	d.DisallowUnknownFields()
 	return d.Decode(v)
+}
+
+var removedRequestFields = map[string]struct{}{
+	"docker": {}, "docker_network": {}, "docker_memory_gb": {}, "docker_memory_swap": {},
+	"docker_sidecars": {}, "model": {}, "output_delivery": {},
+}
+
+func removedRequestField(data []byte) string {
+	var value any
+	if json.Unmarshal(data, &value) != nil {
+		return ""
+	}
+	var find func(any) string
+	find = func(value any) string {
+		switch value := value.(type) {
+		case map[string]any:
+			for key, child := range value {
+				if _, removed := removedRequestFields[key]; removed {
+					return key
+				}
+				if field := find(child); field != "" {
+					return field
+				}
+			}
+		case []any:
+			for _, child := range value {
+				if field := find(child); field != "" {
+					return field
+				}
+			}
+		}
+		return ""
+	}
+	return find(value)
 }

@@ -13,7 +13,6 @@ const fleetUsage = "usage: myce fleet upgrade [--release VERSION] [--urgency nor
 
 func fleetCommand(ctx context.Context, args []string, out io.Writer) error {
 	if len(args) > 0 && args[0] == "lease" {
-		return myce.RemovedProductionLease()
 	}
 	if len(args) == 0 || args[0] != "upgrade" {
 		return errors.New(fleetUsage)

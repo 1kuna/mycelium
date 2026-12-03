@@ -13,26 +13,27 @@ import (
 // hypha and alerts grouped by kind. Full job and machine objects stay behind
 // view=snapshot, sections, job pages, detail=full and per-job reads.
 type CompactStatus struct {
-	Now           time.Time            `json:"now"`
-	QueueRelease  RunningRelease       `json:"queue_release"`
-	QueueRuntime  *QueueRuntimeStatus  `json:"queue_runtime,omitempty"`
-	RestartGrace  *RestartGraceStatus  `json:"restart_grace,omitempty"`
-	RetainedJobs  int                  `json:"retained_jobs"`
-	Counts        map[string]int       `json:"counts"`
-	Alerts        []StatusAlertGroup   `json:"alert_groups,omitempty"`
-	NotQuiescent  []StatusQuiescence   `json:"not_quiescent,omitempty"`
-	Notify        []StatusNotify       `json:"notify_failures,omitempty"`
-	Operator      []string             `json:"operator_findings,omitempty"`
-	AlertDelivery *HealthAlertDelivery `json:"health_alert_delivery,omitempty"`
-	FleetUpgrade  []string             `json:"fleet_upgrade,omitempty"`
-	HostStates    map[string]string    `json:"host_states,omitempty"`
-	Holds         []Hold               `json:"holds,omitempty"`
-	Warning       string               `json:"warning,omitempty"`
-	Hyphas        []CompactHypha       `json:"hyphas"`
-	Jobs          []CompactJob         `json:"jobs,omitempty"`
-	Paused        []CompactPaused      `json:"paused,omitempty"`
-	Detail        string               `json:"detail"`
-	Freshness     *SnapshotFreshness   `json:"freshness,omitempty"`
+	Now              time.Time            `json:"now"`
+	QueueRelease     RunningRelease       `json:"queue_release"`
+	QueueRuntime     *QueueRuntimeStatus  `json:"queue_runtime,omitempty"`
+	RestartGrace     *RestartGraceStatus  `json:"restart_grace,omitempty"`
+	RetainedJobs     int                  `json:"retained_jobs"`
+	Counts           map[string]int       `json:"counts"`
+	Alerts           []StatusAlertGroup   `json:"alert_groups,omitempty"`
+	NotQuiescent     []StatusQuiescence   `json:"not_quiescent,omitempty"`
+	Notify           []StatusNotify       `json:"notify_failures,omitempty"`
+	Operator         []string             `json:"operator_findings,omitempty"`
+	AlertDelivery    *HealthAlertDelivery `json:"health_alert_delivery,omitempty"`
+	FleetUpgrade     []string             `json:"fleet_upgrade,omitempty"`
+	HostStates       map[string]string    `json:"host_states,omitempty"`
+	Holds            []Hold               `json:"holds,omitempty"`
+	Warning          string               `json:"warning,omitempty"`
+	Hyphas           []CompactHypha       `json:"hyphas"`
+	Jobs             []CompactJob         `json:"jobs,omitempty"`
+	Paused           []CompactPaused      `json:"paused,omitempty"`
+	Detail           string               `json:"detail"`
+	Freshness        *SnapshotFreshness   `json:"freshness,omitempty"`
+	RejectedRequests []RejectedRequest    `json:"rejected_requests,omitempty"`
 
 	QueueCapabilities []string `json:"queue_capabilities,omitempty"`
 	// Local is filled by the CLI on this machine, never by the queue.
@@ -109,7 +110,7 @@ func compactJobGroup(j *Job) string {
 // newCompactStatus projects a default (summary) snapshot. Reasons are whole;
 // the text view bounds them to one line.
 func newCompactStatus(s Snapshot) CompactStatus {
-	c := CompactStatus{Now: s.Now, QueueRelease: s.QueueRelease, RestartGrace: s.RestartGrace, Counts: map[string]int{}, Hyphas: []CompactHypha{}, Detail: compactStatusDetail, Freshness: s.Freshness}
+	c := CompactStatus{Now: s.Now, QueueRelease: s.QueueRelease, RestartGrace: s.RestartGrace, Counts: map[string]int{}, Hyphas: []CompactHypha{}, Detail: compactStatusDetail, Freshness: s.Freshness, RejectedRequests: s.RejectedRequests}
 	c.QueueCapabilities = s.QueueCapabilities
 	c.QueueRuntime = s.QueueRuntime
 	if s.Summary != nil {
@@ -263,6 +264,9 @@ func (c CompactStatus) noticeLines() []string {
 	}
 	for _, finding := range c.Operator {
 		out = append(out, "operator: "+finding)
+	}
+	if len(c.RejectedRequests) > 0 {
+		out = append(out, fmt.Sprintf("rejected requests: %d kinds; detail: myce status --json", len(c.RejectedRequests)))
 	}
 	for _, n := range c.Notify {
 		out = append(out, fmt.Sprintf("notify %s job %s (%s): %s", n.Target, ShortID(n.JobID), n.Project, n.Finding.Text()))

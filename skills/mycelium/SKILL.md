@@ -226,13 +226,10 @@ resize.
 
 - Classes and preemption:
   [waiting](references/waiting.md#classes-and-preemption).
-- Removed (MY-69): production leases, the `/v1` model endpoint and model
-  catalog (`needs.model`), `output_delivery: async_nas` and scoped project
-  credentials. A call or spec that names one is refused with
-  `production_lease_removed`, `model_endpoint_removed`,
-  `output_delivery_removed` or `scoped_credential_removed`. Submit later stages
-  with `after:`, run model servers as sidecars, fetch outputs with
-  `myce result`, and use the fleet credential.
+- Removed features are ordinary unknown routes, fields, commands or flags and
+  receive the generic error for that input. Submit later stages with `after:`,
+  run model servers as sidecars, fetch outputs with `myce result`, and use the
+  fleet credential.
 - Card sharing and extension checks:
   [execution](references/execution.md).
 - Machines: `myce invite` prints one line to enroll a new machine; paste it on that machine.

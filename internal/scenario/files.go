@@ -182,19 +182,6 @@ func (suite suite) files(t *testing.T) {
 		f.succeed(f.launch(cpuNode, j), cpuNode)
 	})
 
-	t.Run("removed NAS output delivery is refused by name", func(t *testing.T) {
-		f := suite.newScenarioFleet(t, cpuNode)
-		spec := scenarioJob()
-		spec.Advanced = &Advanced{OutputDelivery: "async_nas"}
-		spec.Outputs = map[string]string{"result.txt": "results"}
-		_, err := f.requestSubmit(spec)
-		f.expectRefusal(err, http.StatusBadRequest)
-		var refusal *HTTPError
-		if !errors.As(err, &refusal) || refusal.Code != "output_delivery_removed" {
-			t.Fatalf("refusal = %v, want output_delivery_removed", err)
-		}
-	})
-
 	t.Run("finished files stay available for three days", func(t *testing.T) {
 		f := suite.newScenarioFleet(t, cpuNode)
 		j := f.start(cpuNode, f.submit(scenarioJob()).ID)

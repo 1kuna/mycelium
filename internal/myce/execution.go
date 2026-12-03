@@ -23,24 +23,11 @@ type RunSpec struct {
 	Env      map[string]string `json:"env,omitempty" yaml:"env,omitempty"`
 	Sidecars []NativeSidecar   `json:"sidecars,omitempty" yaml:"sidecars,omitempty"`
 
-	// Managed Docker was retired on 2026-11-12 (MY-49). These fields are decoded
-	// only so a request that still asks for Docker gets a clear refusal instead
-	// of running its image name as a native command, and so retained records
-	// keep loading and displaying (MY-42). Keep the refusal even after those
-	// records expire: silently executing an image name natively is unsafe.
 	Docker           bool     `json:"docker,omitempty" yaml:"docker,omitempty"`
 	DockerNetwork    string   `json:"docker_network,omitempty" yaml:"docker_network,omitempty"`
 	DockerMemoryGB   float64  `json:"docker_memory_gb,omitempty" yaml:"docker_memory_gb,omitempty"`
 	DockerMemorySwap *float64 `json:"docker_memory_swap,omitempty" yaml:"docker_memory_swap,omitempty"`
 	DockerSidecars   []any    `json:"docker_sidecars,omitempty" yaml:"docker_sidecars,omitempty"`
-}
-
-// ErrDockerRetired is the one refusal for a request that still asks for Docker.
-var ErrDockerRetired = errors.New("managed Docker was retired (MY-49); run the work as a native job, using an environment for its software and native sidecars for services; see docs/services.md, \"A model server in a native job instead of a container image\"")
-
-// AsksForDocker reports a request that still uses the retired Docker fields.
-func (r RunSpec) AsksForDocker() bool {
-	return r.Docker || r.DockerNetwork != "" || r.DockerMemoryGB != 0 || r.DockerMemorySwap != nil || len(r.DockerSidecars) > 0
 }
 
 type GPUSelection struct {
@@ -60,7 +47,7 @@ type ResourceNeeds struct {
 	MinDeviceMemoryGB float64       `json:"min_device_memory_gb,omitempty" yaml:"min_device_memory_gb,omitempty"`
 	MinCPUCores       int           `json:"min_cpu_cores,omitempty" yaml:"min_cpu_cores,omitempty"`
 	Platform          Platform      `json:"platform" yaml:"platform"`
-	Model             string        `json:"model,omitempty" yaml:"model,omitempty"` // Removed catalog model (MY-69); refused at submission for one release.
+	Model             string        `json:"model,omitempty" yaml:"model,omitempty"`
 }
 
 type ExecutionSpec struct {
@@ -140,9 +127,6 @@ func deviceSelectorEnvironment(name string) bool {
 func lowerExecution(s *Spec) error {
 	if s.Execution == nil {
 		if len(s.Run.Sidecars) > 0 || s.Run.MemoryGB != 0 {
-			if s.Run.AsksForDocker() {
-				return ErrDockerRetired
-			}
 			if err := (ExecutionSpec{Main: ExecutionMember{Command: s.Run.Command, Env: s.Run.Env, MemoryGB: s.Run.MemoryGB}, Sidecars: s.Run.Sidecars}).validate(); err != nil {
 				return err
 			}

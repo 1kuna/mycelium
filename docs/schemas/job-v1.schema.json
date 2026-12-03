@@ -6118,7 +6118,7 @@
           ]
         },
         "docker": {
-          "description": "Retired with managed Docker (MY-49). Refused at submission, as are docker_network, docker_memory_gb, docker_memory_swap and docker_sidecars; run the work natively with an environment and native sidecars.",
+          "description": "Retired with managed Docker (MY-49). Docker fields receive the generic unknown-field error; run the work natively with an environment and native sidecars.",
           "type": "boolean"
         },
         "docker_memory_gb": {
@@ -6629,7 +6629,7 @@
           "x-contract": "diagnostic"
         },
         "output_delivery": {
-          "description": "Removed with NAS output delivery (MY-69). Refused at submission with output_delivery_removed; fetch outputs with myce result.",
+          "description": "Removed with NAS output delivery (MY-69). Unknown fields receive the generic decoding error; fetch outputs with myce result.",
           "type": "string",
           "x-contract": "diagnostic"
         },

@@ -9,8 +9,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-
-	"mycelium/internal/myce"
 )
 
 func TestCommandUsageDoesNotExposeSecrets(t *testing.T) {
@@ -26,12 +24,12 @@ func TestCommandUsageDoesNotExposeSecrets(t *testing.T) {
 	// Include every command and nested action, including commands sharing a FlagSet.
 	commands := []string{
 		"queue", "join", "leave", "submit", "run", "usage", "status", "logs", "cancel", "dev",
-		"disable", "enable", "detect", "service", "wait", "job resize",
+		"detect", "service", "wait", "job resize",
 		"invite", "install worker", "install queue", "uninstall",
-		"file put", "file get", "model fetch", "model sync", "fleet lease", "credential issue",
+		"file put", "file get",
 		"extension add", "extension list", "extension setup", "extension check",
 		"host drain", "host disable", "host resume", "host status", "host budget",
-		"exclude add", "exclude remove", "exclude list", "reserve add",
+		"exclude add", "exclude remove", "exclude list",
 	}
 	for _, command := range commands {
 		for _, option := range []string{"-h", "--help", "--unknown-flag"} {
@@ -43,27 +41,14 @@ func TestCommandUsageDoesNotExposeSecrets(t *testing.T) {
 						t.Fatal("credential exposed in command output")
 					}
 				}
-				// Removed under MY-69: refused by name, whatever the flags.
-				if code := map[string]string{"model": "model_endpoint_removed", "fleet": "production_lease_removed", "credential": "scoped_credential_removed", "reserve": "reservation_removed"}[args[0]]; code != "" {
-					var removed *myce.HTTPError
-					if !errors.As(err, &removed) || removed.Code != code {
-						t.Fatalf("expected %s, got %v", code, err)
-					}
-					return
-				}
 				waitHelp := command == "wait" && option != "--unknown-flag"
-				retired := command == "disable" || command == "enable"
 				if err == nil && !waitHelp {
 					t.Fatal("expected help or flag error")
 				}
-				if option != "--unknown-flag" && !waitHelp && !retired && !errors.Is(err, flag.ErrHelp) {
+				if option != "--unknown-flag" && !waitHelp && !errors.Is(err, flag.ErrHelp) {
 					t.Fatalf("expected ErrHelp, got %T", err)
 				}
-				if retired {
-					if !strings.Contains(stdout+stderr, "retired host control; use myce host drain|disable|resume HOST") {
-						t.Fatal("missing retired-command diagnostic")
-					}
-				} else if !strings.Contains(stdout+stderr, "Usage of ") && !strings.Contains(stdout+stderr, "Usage: myce wait ") {
+				if !strings.Contains(stdout+stderr, "Usage of ") && !strings.Contains(stdout+stderr, "Usage: myce wait ") {
 					t.Fatal("command did not render flag usage")
 				}
 			})
@@ -113,14 +98,4 @@ func captureCLIOutput(t *testing.T, command func() error) (string, string, error
 		output[i] = string(data)
 	}
 	return output[0], output[1], err
-}
-
-// install --model-config keeps its typed refusal; the flag package would
-// otherwise flatten it into a plain invalid-value error.
-func TestInstallModelConfigIsRefusedByName(t *testing.T) {
-	_, _, err := captureUsageOutput(t, []string{"install", "worker", "--model-config", "models.yaml"})
-	var removed *myce.HTTPError
-	if !errors.As(err, &removed) || removed.Code != "model_endpoint_removed" {
-		t.Fatalf("install --model-config = %v, want model_endpoint_removed", err)
-	}
 }

@@ -156,7 +156,7 @@ type Spec struct {
 	RequirementReasons map[string]string `json:"requirement_reasons,omitempty" yaml:"requirement_reasons,omitempty"`
 
 	Portable       bool                   `json:"portable,omitempty" yaml:"portable,omitempty"`
-	OutputDelivery string                 `json:"output_delivery,omitempty" yaml:"output_delivery,omitempty"` // Removed (MY-69); refused at submission for one release.
+	OutputDelivery string                 `json:"output_delivery,omitempty" yaml:"output_delivery,omitempty"`
 	Isolation      string                 `json:"isolation,omitempty" yaml:"isolation,omitempty"`
 	Reason         string                 `json:"reason,omitempty" yaml:"reason,omitempty"`
 	SharedInputs   map[string]SharedInput `json:"shared_inputs,omitempty" yaml:"shared_inputs,omitempty"`
@@ -221,9 +221,6 @@ type Spec struct {
 }
 
 func (s Spec) Validate() error {
-	if s.Run.AsksForDocker() {
-		return reject("job_docker_retired", ErrDockerRetired)
-	}
 	if s.AuthoringOrigin != "" && s.Origin() != s.AuthoringOrigin {
 		return reject("job_execution_invalid", errors.New("authoring_origin must be a supported reader label"))
 	}
@@ -266,12 +263,6 @@ func (s Spec) Validate() error {
 	}
 	if err := validateLocalFirst(s); err != nil {
 		return err
-	}
-	if s.OutputDelivery != "" {
-		return reject("output_delivery_removed", nil)
-	}
-	if s.Needs.Model != "" {
-		return reject("model_endpoint_removed", nil)
 	}
 	if err := ValidateNativeIsolation(s.Isolation, s.Reason); err != nil {
 		return reject("job_execution_invalid", err)
@@ -1017,6 +1008,7 @@ type Snapshot struct {
 	StorageObservations []StorageObservation `json:"storage_observations,omitempty"`
 	JobsPage            *StatusJobsPage      `json:"jobs_page,omitempty"`
 	RequestLatencies    []RequestLatency     `json:"request_latencies,omitempty"`
+	RejectedRequests    []RejectedRequest    `json:"rejected_requests,omitempty"`
 	Reservations        []Reservation        `json:"reservations,omitempty"`
 	ComponentExclusions []ComponentExclusion `json:"component_exclusions,omitempty"`
 	DeviceMaintenance   []DeviceMaintenance  `json:"device_maintenance,omitempty"`

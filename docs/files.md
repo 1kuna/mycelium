@@ -71,8 +71,8 @@ with `myce result JOB_ID --attempt N --out DIR`. The job stays failed.
 ## Outputs come back through the queue
 
 Fetch outputs with `myce result` (or `--out DIR`). NAS output delivery was
-removed (MY-69): a spec with `output_delivery` is refused with
-`output_delivery_removed`, and the queue ignores `--output-delivery-root`.
+removed (MY-69). An `output_delivery` field or `--output-delivery-root` flag
+receives the generic unknown-input error.
 
 ## How long files stay
 

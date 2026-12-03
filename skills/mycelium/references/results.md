@@ -21,8 +21,8 @@ a failed attempt publishes them as `kept/NAME`, fetched with
 ## Outputs on the NAS
 
 Outputs come back only through the queue: fetch them with `myce result`.
-`output_delivery: async_nas` was removed and is refused with
-`output_delivery_removed`. Don't write to the NAS from job code.
+Unknown output delivery fields receive the generic unknown-field error. Don't
+write to the NAS from job code.
 
 ## Retention
 

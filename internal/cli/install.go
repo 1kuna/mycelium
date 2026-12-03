@@ -63,14 +63,12 @@ func RunSetupWithInstaller(args []string, probe myce.MachineProbe, home string, 
 	v := &options.Values
 	f.StringVar(&options.Config, "config", "", "existing installation's config, when it isn't in the default place")
 	f.BoolVar(&options.DryRun, "dry-run", false, "check and print the plan without changing anything")
-	modelConfig := false
 	var enrollment myce.EnrollmentOptions
 	if options.Action == "uninstall" {
 		f.BoolVar(&options.UninstallNow, "now", false, "stop and restart non-resumable jobs elsewhere instead of waiting for them")
 	} else {
 		f.StringVar(&v.Queue, "queue", "", "queue address, when it moved or can't be discovered")
 		f.StringVar(&v.NAS, "nas", "", "the fleet NAS mount, when more than one share is mounted or it isn't found")
-		f.Func("model-config", "removed (MY-69)", func(string) error { modelConfig = true; return nil })
 		f.StringVar(&v.EnvironmentCatalog, "environment-config", "", "environment catalog the queue and workers share")
 		if options.Role == "queue" {
 			f.StringVar(&v.Listen, "listen", "", "address the queue serves on (default 127.0.0.1:7331); which network sees it is your choice")
@@ -103,9 +101,6 @@ func RunSetupWithInstaller(args []string, probe myce.MachineProbe, home string, 
 	}
 	if err := f.Parse(flags); err != nil {
 		return err
-	}
-	if modelConfig {
-		return myce.RemovedModelEndpoint() // Typed, not flattened by the flag package.
 	}
 	if f.NArg() != 0 {
 		return errors.New("unexpected setup arguments")

@@ -342,7 +342,6 @@ evidence_budget.go	noteEvidenceRecord
 evidence_budget.go	queueRetentionCapacity
 evidence_budget.go	replaceEvidenceBytes
 evidence_budget.go	set
-execution.go	AsksForDocker
 execution.go	lowerExecution
 execution.go	validate
 execution.go	validateMemberEnv
@@ -1434,8 +1433,6 @@ read_snapshot.go	statusContactInputs
 read_snapshot.go	statusRevision
 read_snapshot.go	unpublishedRecords
 release.go	CurrentRelease
-removed_features.go	refused
-removed_features.go	registerRemovedFeatures
 request_budget.go	budgetFields
 request_budget.go	capacity
 request_budget.go	charge

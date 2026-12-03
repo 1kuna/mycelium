@@ -5,9 +5,8 @@ sidecars** that live and die with its attempt. Model weights come in through
 `model_snapshots` ([files](files.md#inputs)).
 
 The queue-hosted model catalog, its `/v1` and `/models/NAME` endpoints, the
-`myce model` commands and `needs.model` were removed (MY-69). For one release a
-request or spec that still names one is refused with `model_endpoint_removed`;
-`advanced.resident` and `myce resident` return `job_resident_retired`. Run the
+`myce model` commands and `needs.model` were removed (MY-69). Input that still
+names one receives the generic unknown-route, field or command error. Run the
 server as a sidecar instead, as below.
 
 ## Native job sidecars
