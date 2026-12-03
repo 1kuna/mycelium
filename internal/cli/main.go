@@ -200,10 +200,12 @@ func RunWithJoiningDiscovery(args []string, probe myce.MachineProbe, joiningDisc
 		return resolveNativeCommand(options)
 	case "disable", "enable":
 		return errors.New("retired host control; use myce host drain|disable|resume HOST")
-	case "doctor", "install", "uninstall":
-		if name == "doctor" && myce.HasSetupFlag(options, "--project") {
+	case "doctor":
+		if myce.HasSetupFlag(options, "--project") {
 			return projectDoctor(ctx, options, os.Stdout, os.Stderr)
 		}
+		return doctorCommand(options)
+	case "install", "uninstall":
 		return setupCommand(args)
 	case "detect":
 		return detectCommand(ctx, options, probe)
@@ -293,23 +295,52 @@ func runtimeCommand(args []string, probe myce.MachineProbe, joiningDiscovery myc
 	if err := f.Parse(args[1:]); err != nil {
 		return err
 	}
+	explicit := map[string]bool{}
+	f.Visit(func(option *flag.Flag) { explicit[option.Name] = true })
 	if args[0] == "join" {
 		if f.NArg() != 0 {
 			return errors.New("join accepts flags only")
 		}
-		config, err := loadJoinSettings(f, queue.ServiceConfigPath, settings.Name, os.Stderr)
+		joinName := settings.Name
+		if queue.ServiceConfigPath != "" {
+			joinName = ""
+		}
+		config, err := loadJoinSettings(f, queue.ServiceConfigPath, joinName, os.Stderr)
 		if err != nil {
 			return err
 		}
 		w.ServiceConfig = config
+		if config != nil {
+			if onlyServiceConfig(explicit) {
+				settings = *config
+			} else {
+				settings = myce.OverlayRuntimeServiceConfig(*config, settings, explicit)
+			}
+		}
+	} else if queue.ServiceConfigPath != "" && onlyServiceConfig(explicit) {
+		config, err := myce.ReadServiceConfig(queue.ServiceConfigPath)
+		if err != nil {
+			return err
+		}
+		if config.Role != "queue" {
+			return errors.New("installed service configuration is not a queue")
+		}
+		settings = config
 	}
-	explicit := map[string]bool{}
-	f.Visit(func(option *flag.Flag) { explicit[option.Name] = true })
 	node.Settings = settings
 	node.Environments, node.Models = split(*environments), split(*models)
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	return node.Start(ctx, args[0], f.NArg(), explicit, os.Stdout, os.Stderr)
+}
+
+func onlyServiceConfig(explicit map[string]bool) bool {
+	for name := range explicit {
+		if name != "service-config" && name != "attempt-custodian" {
+			return false
+		}
+	}
+	return explicit["service-config"]
 }
 
 func detectCommand(ctx context.Context, args []string, probe myce.MachineProbe) error {

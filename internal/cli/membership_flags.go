@@ -97,7 +97,7 @@ func loadJoinSettings(f *flag.FlagSet, config, name string, notice io.Writer) (*
 	if err != nil {
 		return nil, err
 	}
-	if c.Role != "worker" || c.Name != name {
+	if c.Role != "worker" || name != "" && c.Name != name {
 		return nil, fmt.Errorf("installed worker identity mismatch")
 	}
 	// Explicit values in older service files still take precedence.

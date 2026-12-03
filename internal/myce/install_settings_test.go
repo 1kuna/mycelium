@@ -51,7 +51,7 @@ func TestSecretRootInstallConfig(t *testing.T) {
 			if err != nil || !reflect.DeepEqual(saved, c) {
 				t.Fatalf("saved secret root changed configuration: %v", err)
 			}
-			unchanged, err := overlay(saved, "--heartbeat=19s")
+			unchanged, err := overlay(saved, "--gpu=fake")
 			if err != nil || unchanged.SecretRoot != root {
 				t.Fatal("unrelated override discarded saved secret root", err)
 			}
@@ -60,8 +60,11 @@ func TestSecretRootInstallConfig(t *testing.T) {
 			if i < 0 || i+1 >= len(args) || args[i+1] != root {
 				t.Fatal("worker args omitted or split secret root")
 			}
-			if platform == "linux" && !strings.Contains(saved.ServiceText(), unitQuote("--secret-root")+" "+unitQuote(root)) {
-				t.Fatal("systemd unit omitted secret root")
+			if platform == "linux" && strings.Contains(saved.ServiceText(), unitQuote("--secret-root")) {
+				t.Fatal("systemd unit copied saved runtime settings into ExecStart")
+			}
+			if !reflect.DeepEqual(saved.ServiceArgs(), []string{"join"}) {
+				t.Fatal("installed service lost its minimal runtime command")
 			}
 			// launchd invokes service --config; service reads saved.Args().
 			if platform == "darwin" && !strings.Contains(saved.ServiceText(), "<string>service</string><string>--config</string><string>"+saved.Config+"</string>") {

@@ -7,7 +7,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"log"
 	"os"
 	"path/filepath"
 	"slices"
@@ -17,13 +16,25 @@ import (
 	"time"
 )
 
-// InstallFlags uses the same table as parsing, overlay and validation.
+// InstallFlags exposes the saved runtime values needed to parse legacy service
+// argv. New installs bind only InstallSettings.
 func (c ServiceConfig) InstallFlags() map[string]string {
 	f := flag.NewFlagSet("saved-install", flag.ContinueOnError)
-	RegisterInstallFlags(f, &c)
+	RegisterRuntimeServiceFlags(f, &c)
 	out := map[string]string{}
 	f.VisitAll(func(v *flag.Flag) { out[v.Name] = v.Value.String() })
 	return out
+}
+
+// OverlayRuntimeServiceConfig keeps explicitly supplied settings from a
+// legacy service argv while taking all omitted settings from the saved config.
+func OverlayRuntimeServiceConfig(base, values ServiceConfig, explicit map[string]bool) ServiceConfig {
+	for _, setting := range runtimeSettings() {
+		if setting.Flag != "" && explicit[setting.Flag] {
+			setting.copy(&base, values)
+		}
+	}
+	return base
 }
 
 func ValidateInstallIdentity(old, next ServiceConfig) error {
@@ -117,7 +128,7 @@ type InstallExecStartOverrideError struct {
 }
 
 func (e *InstallExecStartOverrideError) Error() string {
-	return "queue_execstart_override: effective ExecStart hides or differs from generated settings: " + strings.Join(e.Flags, ", ") + "; preserve the override and resolve before activation, or use --save-settings-only to prepare retirement without activation"
+	return "queue_execstart_override: effective ExecStart hides or differs from generated settings: " + strings.Join(e.Flags, ", ") + "; preserve the override and resolve it before activation"
 }
 func (e *InstallExecStartOverrideError) Unwrap() error { return ErrQueueExecStartOverride }
 
@@ -215,7 +226,7 @@ func compareQueueExecStart(c ServiceConfig, start string) error {
 		// the runtime flags; Set canonicalizes 60s/1m0s and numeric spellings.
 		f := flag.NewFlagSet("queue-override", flag.ContinueOnError)
 		var config ServiceConfig
-		RegisterInstallFlags(f, &config)
+		RegisterRuntimeServiceFlags(f, &config)
 		f.Bool("discovery", true, "")
 		for name, value := range values {
 			if v := f.Lookup(name); v != nil {
@@ -250,31 +261,6 @@ func compareQueueExecStart(c ServiceConfig, start string) error {
 		sort.Strings(differing)
 		return refuse(differing...)
 	}
-	return nil
-}
-
-// Preparation publishes only settings and the base unit. It never changes the
-// binary, credentials or manager state, including on failure.
-func saveQueueInstallSettings(ctx context.Context, c ServiceConfig, tx *installTransaction) (result error) {
-	defer func() {
-		if result != nil {
-			result = errors.Join(result, tx.restoreFiles())
-		}
-	}()
-	data, err := json.MarshalIndent(c, "", "  ")
-	if err != nil {
-		return err
-	}
-	if err = tx.put(c.Config, data, 0600); err != nil {
-		return err
-	}
-	if err = tx.putServiceDefinition(c); err != nil {
-		return err
-	}
-	if err := tx.pruneBackups(); err != nil {
-		log.Printf("install backup retention: %v", err)
-	}
-	log.Print("queue settings and generated unit saved only; service NOT reloaded or activated; the existing ExecStart override remains effective until retired")
 	return nil
 }
 

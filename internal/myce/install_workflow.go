@@ -52,9 +52,6 @@ func RunSetup(signals context.Context, options SetupOptions, probe MachineProbe,
 		}
 		c, e := ReadServiceConfig(config)
 		if e != nil {
-			if action == "doctor" && errors.Is(e, os.ErrNotExist) {
-				return fmt.Errorf("no install found; run myce install first (or use --config for an existing installation): %w", e)
-			}
 			return e
 		}
 		if action == "uninstall" {
@@ -66,26 +63,7 @@ func RunSetup(signals context.Context, options SetupOptions, probe MachineProbe,
 			fmt.Fprintf(out, "Move %s and %s to recoverable Trash.\n", c.Service, filepath.Dir(c.Config))
 			return Uninstall(ctx, c, dry, uninstallNow, probe.Command)
 		}
-		token := os.Getenv("MYCE_TOKEN")
-		if token == "" {
-			token, e = ReadServiceToken(c)
-			if e != nil {
-				return e
-			}
-		}
-		failed := false
-		for _, check := range Doctor(ctx, c, LocalDoctorProbeWithMachine(token, probe)) {
-			state := "OK"
-			if !check.OK {
-				state = "FAIL"
-				failed = true
-			}
-			fmt.Fprintf(out, "%s %s: %s\n", state, check.Name, check.Detail)
-		}
-		if failed {
-			return errors.New("doctor found problems")
-		}
-		return nil
+		return errors.New("installation health is reported by myce status")
 	}
 	// Locate the saved configuration before detection or applying fresh-install
 	// defaults. Flag presence, rather than its value, defines the upgrade overlay.
@@ -351,19 +329,19 @@ func RunSetup(signals context.Context, options SetupOptions, probe MachineProbe,
 	fmt.Fprintf(out, "Queue: %s\nNAS: %s\nCheckpoint root: %s\nFile/shared-input cache: %s\nModel cache: %s (%d bytes)\nEnvironment cache: %s (%d bytes)\nConfig: %s\nBoot service: %s\n", c.Queue, c.NAS, c.Checkpoints, fileCacheDescription, c.ModelCache, c.ModelCacheBytes, c.EnvironmentCache, c.EnvironmentCacheBytes, c.Config, c.Service)
 	if d.OS == "linux" && role == "queue" {
 		if probe.Command == nil {
-			fmt.Fprintln(out, "cannot inspect user lingering: command probe missing; run myce doctor.")
+			fmt.Fprintln(out, "cannot inspect user lingering: command probe missing; inspect myce status health findings.")
 		} else {
 			uid := fmt.Sprint(os.Getuid())
 			b, err := probe.Command(context.Background(), "loginctl", "show-user", uid, "--property=Linger", "--value")
 			switch {
 			case err != nil:
-				fmt.Fprintf(out, "cannot inspect user lingering: %v; run myce doctor.\n", err)
+				fmt.Fprintf(out, "cannot inspect user lingering: %v; inspect myce status health findings.\n", err)
 			case strings.TrimSpace(string(b)) == "yes":
 				fmt.Fprintln(out, "User lingering enabled: starts at boot and survives logout.")
 			case strings.TrimSpace(string(b)) == "no":
 				fmt.Fprintf(out, "Starts at login; for boot without login and after logout, an administrator must run loginctl enable-linger %s.\n", uid)
 			default:
-				fmt.Fprintln(out, "cannot inspect user lingering: unexpected loginctl result; run myce doctor.")
+				fmt.Fprintln(out, "cannot inspect user lingering: unexpected loginctl result; inspect myce status health findings.")
 			}
 		}
 	}
@@ -408,7 +386,7 @@ func RunSetup(signals context.Context, options SetupOptions, probe MachineProbe,
 		}
 		fmt.Fprintln(out, WorkerMemoryDelegationStatus(statusCtx, c, probe.Command))
 	}
-	fmt.Fprintln(out, "Installed. Run myce doctor to verify prerequisites.")
+	fmt.Fprintln(out, "Installed. Run myce status to review queue and machine health.")
 	return nil
 }
 

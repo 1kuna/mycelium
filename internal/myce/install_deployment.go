@@ -212,7 +212,7 @@ func (c ServiceConfig) ValidateInstall() error {
 	if _, err := deviceAllowance(c.Device); err != nil {
 		return err
 	}
-	for _, setting := range InstallSettings() {
+	for _, setting := range runtimeSettings() {
 		if setting.validate != nil {
 			if err := setting.validate(c); err != nil {
 				name := setting.Flag

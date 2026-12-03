@@ -142,20 +142,14 @@ func installName(v string) error {
 	return nil
 }
 
-// InstallSettings includes aliases as separate rows. The overlay rejects two
+// RuntimeSettings includes aliases as separate rows. The overlay rejects two
 // explicit aliases for one field, so table order can never define precedence.
-func InstallSettings() []InstallSetting {
+func runtimeSettings() []InstallSetting {
 	return []InstallSetting{
 		// Invocation evidence only: no flag, persistence or configuration authority.
 		{Field: "storageWarning"},
 		// The worker reinstall command owns this per-invocation evidence path.
 		{Field: "InstalledReleaseManifest"},
-		installContext(installSetting("save-settings-only", "SaveSettingsOnly", "save existing Linux queue config and generated unit without reload or activation (override retirement)", func(c *ServiceConfig) *bool { return &c.SaveSettingsOnly }, installAny[bool]), func(c ServiceConfig) error {
-			if c.SaveSettingsOnly && (c.Role != "queue" || c.Detection.OS != "linux") {
-				return errors.New("--save-settings-only requires a Linux queue")
-			}
-			return nil
-		}),
 		installSetting("daily-use", "DailyUse", "wait for owner inactivity and safe power/heat", func(c *ServiceConfig) *bool { return &c.DailyUse }, installAny[bool]),
 		installContext(installSetting("laptop", "Laptop", "require external power", func(c *ServiceConfig) *bool { return &c.Laptop }, installAny[bool]), func(c ServiceConfig) error {
 			if c.Laptop && c.Desktop {
@@ -366,18 +360,63 @@ func InstallSettings() []InstallSetting {
 	}
 }
 
+// InstallSettings contains only values an installation cannot measure or
+// recover from its saved configuration. Runtime tuning stays in
+// runtimeSettings and is loaded by service --config.
+func InstallSettings() []InstallSetting {
+	return []InstallSetting{
+		installSetting("allow-deviceless", "AllowDeviceless", "allow CPU/fake test worker", func(c *ServiceConfig) *bool { return &c.AllowDeviceless }, installAny[bool]),
+		installSetting("device", "Device", "physical GPU selector", func(c *ServiceConfig) *string { return &c.Device }, installAny[string]),
+		installEnvironmentFileSetting(),
+		installContext(installSetting("gpu", "Detection.Platform", "GPU platform override", func(c *ServiceConfig) *string { return &c.Detection.Platform }, installAny[string]), func(c ServiceConfig) error {
+			if c.Role == "worker" && !validGPU(c.Detection.Platform) {
+				return errors.New("worker GPU platform required")
+			}
+			return nil
+		}),
+		installPath("joining-file", "JoiningFile", "private joining invitation", func(c *ServiceConfig) *string { return &c.JoiningFile }, false),
+		installSetting("listen", "Listen", "queue bind address", func(c *ServiceConfig) *string { return &c.Listen }, installName),
+		installSetting("name", "Name", "stable worker name", func(c *ServiceConfig) *string { return &c.Name }, installName),
+		installNASSetting(),
+		installSetting("queue", "Queue", "queue address", func(c *ServiceConfig) *string { return &c.Queue }, func(v string) error {
+			u, e := url.Parse(v)
+			if e != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+				return errors.New("must be an HTTP URL")
+			}
+			return nil
+		}),
+		installSetting("reserve-host-memory-gb", "ReserveHostMemoryGB", "host RAM reserve", func(c *ServiceConfig) *float64 { return &c.ReserveHostMemoryGB }, installNonnegative),
+		installSetting("reserve-memory-gb", "Detection.ReserveGB", "discrete GPU memory reserve", func(c *ServiceConfig) *float64 { return &c.Detection.ReserveGB }, installNonnegative),
+		installSetting("secret-root", "SecretRoot", "worker-local named secrets directory (absolute; empty clears)", func(c *ServiceConfig) *string { return &c.SecretRoot }, func(p string) error {
+			if p != "" && (!filepath.IsAbs(p) || strings.ContainsAny(p, "\x00\n\r")) {
+				return errors.New("secret root must be absolute and single-line")
+			}
+			return nil
+		}),
+		installStateSetting(),
+	}
+}
+
 func RegisterInstallFlags(f *flag.FlagSet, values *ServiceConfig) {
-	bindInstallSettings(f, values, false)
+	for _, setting := range InstallSettings() {
+		setting.bind(f, values)
+	}
 }
 
 // BindRuntimeServiceFlags shares stored setting names and types with foreground
 // startup. Startup-only bindings already in the flag set take precedence.
 func BindRuntimeServiceFlags(f *flag.FlagSet, values *ServiceConfig) {
-	bindInstallSettings(f, values, true)
+	bindRuntimeSettings(f, values, true)
 }
 
-func bindInstallSettings(f *flag.FlagSet, values *ServiceConfig, reuse bool) {
-	for _, setting := range InstallSettings() {
+// RegisterRuntimeServiceFlags binds the complete legacy/runtime surface for
+// compatibility parsing and saved-config migration.
+func RegisterRuntimeServiceFlags(f *flag.FlagSet, values *ServiceConfig) {
+	bindRuntimeSettings(f, values, false)
+}
+
+func bindRuntimeSettings(f *flag.FlagSet, values *ServiceConfig, reuse bool) {
+	for _, setting := range runtimeSettings() {
 		if setting.Flag != "" && (!reuse || f.Lookup(setting.Flag) == nil) {
 			setting.bind(f, values)
 		}
@@ -533,7 +572,7 @@ func installEnvironmentCatalogSetting() InstallSetting {
 	return s
 }
 func FreshInstallDefaults(c *ServiceConfig, values ServiceConfig) error {
-	for _, s := range InstallSettings() {
+	for _, s := range runtimeSettings() {
 		if s.fresh != nil {
 			if err := s.fresh(c, values); err != nil {
 				return err

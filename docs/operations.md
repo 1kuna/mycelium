@@ -11,171 +11,71 @@ private. Use installed authority for operator commands.
 
 ## Install and upgrade
 
-### 0. Ask the user
+Installation measures the local OS, architecture, hardware, service manager,
+network mounts, GPU access, storage and user-session readiness. The saved
+config is the authority for later service starts and upgrades. Use explicit
+flags only for values the machine cannot observe, such as a queue address,
+NAS mount or hardware selector.
 
-1. Which computer is the **hub**? Pick one that stays on, running Linux or an
-   Apple Silicon Mac. It keeps the job list and can also run jobs.
-2. Which other computers should join, and how can you reach each one (a terminal
-   on it, SSH, or the user pasting commands)?
-3. Where is the shared network drive (NAS) mounted on the hub for the queue
-   installation below?
+### Install the queue
 
-### Shared orchestration hosts
-
-A machine running agents or interactive tools can also be a worker. Measure its
-external-memory history and owner bursts, then use the [shared-host profile](#shared-interactive-hosts)
-with positive CPU/RAM allowances. Keep ordinary fitting machines first; permit
-light native CPU work inside the shared host's limits. Do not clear an existing
-drain to make a setup appear ready. Hard CPU shares and pressure yielding require
-the separate qualification described there.
-
-### 1. Check prerequisites on every machine
-
-- **OS:** Linux on x86-64 or ARM64, or macOS on Apple Silicon.
-- **Network:** the same local network, with the hub reachable from the others.
-- **Shared drive:** mount the NAS on the hub if using the installed queue below.
-  Workers automatically use a matching mount when available. A worker without
-  one can still join and take jobs that can run without it. For a worker that
-  needs direct access to the drive, mount it through the OS and use `--nas PATH`
-  if automatic discovery cannot select it.
-- **GPU drivers already working:** for Nvidia, `nvidia-smi` lists the card. For
-  Intel GPUs on Linux, the Level Zero/oneAPI runtime is installed. Apple GPUs
-  need nothing. CPU-only machines are fine.
-- **Native Python builds on Linux:** provide a C compiler for jobs that build
-  C extensions at runtime. For jobs that use the distro Python, install the
-  matching development headers (on Ubuntu and Debian, `python3-dev` for the
-  distro's default `python3`). Mycelium's uv and requirements environments
-  supply their own Python headers.
-- **Hub only:** Git and Go 1.25.6 or newer (`go version`) to build `myce`.
-
-### 2. Install the hub
-
-On the hub, from a checkout of this repository:
+Build the binary on the queue host, provision the private fleet environment,
+and run the installer. The preview runs the same read-only checks as the
+activation transaction.
 
 ```sh
 go build -o myce ./cmd/myce
+./myce install queue --listen HUB_ADDRESS:7331 --queue http://HUB_ADDRESS:7331 --nas NAS_PATH --dry-run
+./myce install queue --listen HUB_ADDRESS:7331 --queue http://HUB_ADDRESS:7331 --nas NAS_PATH
 ```
 
-Find the hub's local network address (HUB_IP, for example from `ip -4 addr` or
-`ipconfig getifaddr en0`). Then create the private fleet credential without
-displaying it:
+The installer validates storage, effective systemd `ExecStart` including
+ drop-ins, service identity, GPU access where applicable, bounded rollback and
+post-reload readiness before it publishes the service. On Linux, a missing
+user linger capability is reported as an administrator action. Review the
+result with `myce status`, whose health findings include the checks formerly
+shown by the installation doctor.
 
-```sh
-mkdir -p ~/.config/myce && umask 077
-printf 'MYCE_TOKEN=%s\nMYCE_QUEUE=http://HUB_IP:7331\n' "$(openssl rand -hex 32)" \
-  > ~/.config/myce/fleet.env
-chmod 600 ~/.config/myce/fleet.env
-```
+<a id="4-add-each-other-machine"></a>
 
-Install the hub service, which listens on the local network, so other machines can reach it:
+### 4. Add each other machine with one pasted line
 
-```sh
-./myce install queue --listen HUB_IP:7331 --queue http://HUB_IP:7331 --nas NAS_PATH --dry-run
-./myce install queue --listen HUB_IP:7331 --queue http://HUB_IP:7331 --nas NAS_PATH
-```
-
-Both install commands act on the local machine. The dry run checks prerequisites
-and prints the installation plan. Then run `./myce doctor` to check prerequisites. On Linux, if the installer
-reports `lingering_permission_required`, ask the user to run
-`sudo loginctl enable-linger USER` once, then repeat the install.
-
-### 3. Create the first invitation
-
-Load the credential into the environment without printing it, then write a
-private invitation file. This bootstraps the first worker without requiring a
-signed release; later workers can use the one-time invitations in step 4:
-
-```sh
-set -a; . ~/.config/myce/fleet.env; set +a
-./myce invite --identity-dir ~/.local/share/mycelium/queue/state/myce.db.joining \
-  --private-file --out invitation.json
-```
-
-The identity directory is the hub database path (shown in the
-`install queue` plan) plus `.joining`. `invitation.json` contains the fleet
-token: keep it mode `0600`, move it only by private means such as `scp`, and
-delete every copy once installs are done.
-
-Install a worker on the hub with it, so the hub also runs jobs.
-
-```sh
-./myce install worker --joining-file invitation.json --nas NAS_PATH --dry-run
-./myce install worker --joining-file invitation.json --nas NAS_PATH
-```
-
-The new worker finds the hub on the local network by itself. If it can't (for
-example, across subnets), see [network and discovery](#network-and-discovery).
-
-### 4. Add each other machine
-
-**Option A: one pasted line.** On the hub, or any machine that has joined, run:
+From an installed queue or worker, run `myce invite`. It prints one complete,
+one-time command. Paste that command on the new machine.
 
 ```sh
 ./myce invite
 ```
 
-It prints one line. Run that exact line in a terminal on the new machine. It
-downloads and verifies `myce`, installs the worker and waits until the hub sees
-it. Paste it as printed. A battery or laptop chassis enables personal-machine
-mode, which lends when the machine is idle, plugged in and cool. A worker
-without a NAS can take regular jobs and use the queue's file store. The line has a one-time ticket that expires after 15 minutes
-(`--expires` allows up to 1h). It needs no Go or Git on the new machine, and it
-never contains the fleet token. If it fails with `release_unavailable`, the hub
-has no approved signed release. Either set one up with the user
-([publish and approve a release](#publish-and-approve-an-onboarding-release)), or use option B.
+The command downloads the approved release, verifies the pinned authority,
+detects the machine, installs or upgrades the managed worker, and waits for
+its first health observation. It contains no fleet credential. A worker may
+join without a NAS when queue file transport can serve its jobs.
 
-The pasted command redeems the pinned invitation and activates the managed
-service on that machine.
+A private invitation file remains supported for recovery when no signed release
+is available. The normal path is the one pasted command, and a worker's saved
+config is kept across upgrades. Existing explicit settings such as a file-cache
+size are read from that config. The installer no longer asks for them again.
 
-**Option B: copy the invitation file.** This option needs no release. Copy
-`invitation.json` and a `myce` binary for the new machine privately. Build the
-binary on that machine, or cross-build it on the hub, for example
-`GOOS=linux GOARCH=amd64 go build -o myce ./cmd/myce`. Build a Mac binary on a
-Mac. On the new machine:
-
-```sh
-./myce install worker --joining-file invitation.json --dry-run
-./myce install worker --joining-file invitation.json
-rm invitation.json   # the installer keeps its own private copy
-```
-
-### 5. Verify
-
-On the hub, with the credential loaded as in step 3:
+### Verify and upgrade
 
 ```sh
 ./myce status
+./myce fleet upgrade
 ```
 
-Every machine should appear with its GPUs, CPU and memory. A machine reporting
-`ready` takes work now. `polite_waiting` means it's waiting for its user to step
-away, which is also a success. `disabled` or `drained` means someone paused it
-(`myce host resume HOST` turns it back on). See [status fields](status.md).
+`fleet upgrade` performs the same managed takeover for each host. It preserves
+running attempts, recovers a persisted enrollment drain after interruption,
+checks the effective unit identity before publication and after reload, and
+uses bounded waits for rollback and readiness. Existing service units that
+carry explicit argv remain accepted through the compatibility parser. New
+service units carry only `service --config`, which removes the duplicated
+settings surface.
 
-### 6. Run a first job
-
-```sh
-./myce run -- echo hello
-./myce run --gpu cuda -- nvidia-smi
-```
-
-The first command runs on any free machine and prints `hello`. The second needs
-an Nvidia GPU. Use `--gpu xpu` for Intel or `--gpu metal` for Apple, with a
-command that exists there. `run` waits and streams the output. Add `--detach` to
-get a job ID instead, then use `myce wait ID` and `myce logs ID`.
-Use `myce logs ID --after SEQ` to resume from a recorded sequence. For
-verified inline outputs, put `--out DIR --output NAME` before the command's
-`--` separator.
-
-Use a supported client with plain `myce run`; installed older clients need an
-explicit upgrade through the normal installer. See [jobs](jobs.md) for submit YAML.
-
-### 7. Report back to the user
-
-List each machine, its hardware and its state from `myce status`, plus the
-output of the test jobs. Say where the credential file lives, but not its
-contents. Mention anything you skipped or had to change. Point them to
-[day-to-day controls](#day-to-day-controls) for upkeep.
+Use `myce uninstall` to remove a worker. It closes admission, preserves or
+releases work according to the ordinary leave rules, retires the worker, and
+moves its local service artifacts to recoverable Trash. Installation health is
+part of `myce status`, so there is no separate installed-service doctor.
 
 ## Publish and approve an onboarding release
 

@@ -49,7 +49,10 @@ func RunInstalledService(path, custodian string, override []string, start func([
 	if e = os.Setenv("MYCE_TOKEN", token); e != nil {
 		return e
 	}
-	args := c.Args()
+	// New service units carry only the config path. The saved config is the
+	// runtime authority, while the override path below keeps older units with
+	// explicit argv working through managed takeover.
+	args := c.ServiceArgs()
 	if len(override) > 0 {
 		args = append([]string(nil), override...)
 	}

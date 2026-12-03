@@ -54,8 +54,8 @@ func setupCommandWithInstallerTimeout(args []string, probe myce.MachineProbe, ho
 		args = args[1:]
 	}
 	var e error
-	if len(args) == 0 || (args[0] != "install" && args[0] != "uninstall" && args[0] != "doctor") {
-		return errors.New("usage: myce install|uninstall|doctor")
+	if len(args) == 0 || (args[0] != "install" && args[0] != "uninstall") {
+		return errors.New("usage: myce install|uninstall")
 	}
 	action := args[0]
 	role := "worker"
@@ -82,20 +82,10 @@ func setupCommandWithInstallerTimeout(args []string, probe myce.MachineProbe, ho
 		}
 	}
 	f := flag.NewFlagSet(command, flag.ContinueOnError)
-	if action == "doctor" {
-		f.Usage = func() {
-			fmt.Fprintln(f.Output(), "Usage of doctor:")
-			fmt.Fprintln(f.Output(), "Consumer diagnosis (read-only): myce doctor --project [--adapter FILE] [--entry NAME] [--json]")
-			fmt.Fprintln(f.Output(), "Installation diagnosis: myce doctor [options] (installed config)")
-			f.PrintDefaults()
-		}
-	}
 	root := f.String("root", "", "installation root")
 	var instance, installedReleaseManifest string
 	var dry, redetect, uninstallNow bool
-	if action != "doctor" {
-		f.BoolVar(&dry, "dry-run", false, "print the plan without applying it")
-	}
+	f.BoolVar(&dry, "dry-run", false, "print the plan without applying it")
 	if action == "uninstall" {
 		f.BoolVar(&uninstallNow, "now", false, "stop and restart non-resumable jobs elsewhere instead of waiting for them")
 	}
@@ -160,25 +150,31 @@ func requireEnrollment(value string) error {
 	return nil
 }
 
+func doctorCommand(args []string) error {
+	f := flag.NewFlagSet("doctor", flag.ContinueOnError)
+	if err := f.Parse(args); err != nil {
+		return err
+	}
+	if f.NArg() != 0 {
+		return errors.New("doctor accepts flags only")
+	}
+	return errors.New("installation health is reported by myce status")
+}
+
 func installFlags(source *flag.FlagSet, role string, operator bool) *flag.FlagSet {
-	common := "config dry-run environment-config environment-file io-weight log-retention model-config name nas queue require-mounted-nas root state-dir "
-	visible := common
+	// Hardware, identity and authority are the only install-time choices that
+	// cannot be measured or recovered from the saved config. Runtime tuning
+	// stays in the config and is read by service --config on every start.
+	visible := "config dry-run nas queue listen name gpu device allow-deviceless reserve-host-memory-gb " +
+		"environment-file secret-root state-dir root"
 	hidden := "force local-disable-receipts"
 	if role == "worker" {
-		visible += "allow-deviceless checkpoint-root device environment-cache environment-cache-bytes environment-root fake-memory-gb " +
-			"file-cache-bytes gpu gpu-telemetry-helper heartbeat host-id installed-release-manifest instance joining-file " +
-			"model-advertise model-cache model-cache-bytes model-listen model-root native-read-root native-exec-root redetect secret-root"
-		hidden += " enrollment memory-swap-max-bytes"
+		visible += " instance installed-release-manifest joining-file redetect"
 		if operator {
-			visible += " reserve-memory-gb reserve-host-memory-gb"
+			visible += " reserve-memory-gb"
 		} else {
 			hidden += " reserve-memory-gb"
 		}
-	} else {
-		visible += "checkpoints cpu-quota db deadline-loss-timeout discovery-listen experiment-loss-timeout file-retention file-store " +
-			"file-store-bytes file-store-production-reserve host-config listen memory-max nice no-new-privileges output-delivery-root " +
-			"private-devices production-infrastructure-retries production-loss-timeout project-config restart-grace " +
-			"save-settings-only shared-authority shared-authority-password-file tasks-max upload-spool-bytes upload-spool-dir"
 	}
 	visibleNames, hiddenNames := strings.Fields(visible), strings.Fields(hidden)
 	flags := filteredFlags(source, func(name string) bool {

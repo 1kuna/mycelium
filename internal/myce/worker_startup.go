@@ -45,8 +45,8 @@ func (s WorkerStartup) Run(ctx context.Context, out, errOut io.Writer) error {
 	w.DeviceBinding = strings.TrimSpace(strings.Split(gpu.device, ",")[0])
 	// Inventory reports probe failures. A failure must not prevent CPU startup.
 	machine.UnifiedMemory, _ = s.Probe.DetectUnifiedMemory(ctx, gpu.platform, w.DeviceBinding, gpu.mode)
-	if s.DeviceSettings != "" {
-		if err := json.Unmarshal([]byte(s.DeviceSettings), &w.DeviceSettings); err != nil {
+	if value := strings.TrimSpace(s.DeviceSettings); value != "" && value != "{}" {
+		if err := json.Unmarshal([]byte(value), &w.DeviceSettings); err != nil {
 			return err
 		}
 	} else if w.ServiceConfig != nil {
