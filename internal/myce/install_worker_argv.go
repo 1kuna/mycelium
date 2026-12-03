@@ -94,6 +94,8 @@ func migrateWorkerUnitArgv(c ServiceConfig, unit []byte) (ServiceConfig, error) 
 			c.CPUBudgetCores = actual.CPUBudgetCores
 		case "reserve-memory-gb":
 			c.Detection.ReserveGB = actual.Detection.ReserveGB
+		case "reserve-host-memory-gb":
+			c.ReserveHostMemoryGB = actual.ReserveHostMemoryGB
 		case "daily-use":
 			c.DailyUse = actual.DailyUse
 		case "laptop":
@@ -132,7 +134,7 @@ func migrateWorkerUnitArgv(c ServiceConfig, unit []byte) (ServiceConfig, error) 
 			}
 		case "host-memory-budget-gb", "host-memory-budget-measured", "memory-ceiling-slack-gb", "require-memory-ceilings", "model-listen", "model-advertise":
 			return
-		case "reserve-cpu-cores", "cpu-budget-cores", "reserve-memory-gb", "daily-use", "laptop", "desktop":
+		case "reserve-cpu-cores", "cpu-budget-cores", "reserve-memory-gb", "reserve-host-memory-gb", "daily-use", "laptop", "desktop":
 			return
 		default:
 			if expected, ok := saved[v.Name]; ok && v.Value.String() == expected {
@@ -163,6 +165,9 @@ func mergeLegacyWorkerSettings(c, installed, legacy ServiceConfig) ServiceConfig
 	}
 	if c.Detection.ReserveGB == installed.Detection.ReserveGB {
 		c.Detection.ReserveGB = legacy.Detection.ReserveGB
+	}
+	if c.ReserveHostMemoryGB == installed.ReserveHostMemoryGB {
+		c.ReserveHostMemoryGB = legacy.ReserveHostMemoryGB
 	}
 	if c.DailyUse == installed.DailyUse {
 		c.DailyUse = legacy.DailyUse
