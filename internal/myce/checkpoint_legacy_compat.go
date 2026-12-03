@@ -153,6 +153,11 @@ func verifyLocalFirstStore(store *FileStore, save FileCheckpoint) error {
 }
 
 func captureLegacyCheckpoint(ctx context.Context, root, parent, layout string, observers ...*storageObserver) (string, FileCheckpoint, error) {
+	// The worker-local attempt folder exists from preparation onward. Without
+	// it the command never ran and has nothing to publish (#2685).
+	if _, err := os.Lstat(root); errors.Is(err, os.ErrNotExist) {
+		return "", FileCheckpoint{Generation: -1}, nil
+	}
 	generation, err := jobfiles.ReadLegacy(ctx, root, layout, false)
 	if errors.Is(err, os.ErrNotExist) && layout == jobfiles.LegacyLocalFirst {
 		// A missing or torn marker cannot authorize a legacy directory scan.
