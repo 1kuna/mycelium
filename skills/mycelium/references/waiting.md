@@ -20,6 +20,10 @@ the job keeps running.
   `Retry-After` on 429.
 After a completion event, fetch and check accepted outputs.
 
+If the queue cannot deliver a completion event, the completed job exposes a
+`finding` while delivery retries, and an exhausted finding after the bounded
+retry budget. Repair the registered target before the next submission.
+
 ## Holds
 
 A waiting job carries one placement reason in `hold`. Follow `hold.next`.

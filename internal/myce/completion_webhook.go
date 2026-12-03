@@ -24,6 +24,20 @@ const (
 
 type completionTargetKey struct{}
 
+// NotificationReceiverRequest registers or rotates one project-owned receiver.
+// The URL is accepted only for the canary and is never returned or projected.
+type NotificationReceiverRequest struct {
+	Project string `json:"project,omitempty"`
+	Name    string `json:"name"`
+	URL     string `json:"url"`
+}
+
+type NotificationReceiverReply struct {
+	Project    string    `json:"project"`
+	Name       string    `json:"name"`
+	VerifiedAt time.Time `json:"verified_at"`
+}
+
 func WithCompletionTarget(ctx context.Context, target string) context.Context {
 	return context.WithValue(ctx, completionTargetKey{}, target)
 }
@@ -36,6 +50,23 @@ func CompletionTarget(ctx context.Context) string {
 var completionTargetPattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$`)
 
 func ValidCompletionTarget(name string) bool { return completionTargetPattern.MatchString(name) }
+
+func validNotificationReceiver(project, name, raw string) bool {
+	if project == "" || !ValidCompletionTarget(name) {
+		return false
+	}
+	u, err := url.Parse(raw)
+	return err == nil && u.Scheme == "https" && u.Hostname() != "" && u.User == nil && u.Fragment == ""
+}
+
+func (q *Queue) notificationTarget(project, name string) string {
+	if q.s.NotificationReceivers != nil {
+		if targets := q.s.NotificationReceivers[project]; targets != nil && targets[name] != "" {
+			return targets[name]
+		}
+	}
+	return q.completionWebhooks[project][name]
+}
 
 // ConfigureCompletionWebhooks runs at queue startup. The operator keeps this
 // file with other private service credentials. Only aliases enter job records.
@@ -62,15 +93,28 @@ func (q *Queue) ConfigureCompletionWebhooks(path string) error {
 			return errors.New("completion webhook registration requires a project")
 		}
 		for name, raw := range aliases {
-			u, err := url.Parse(raw)
-			if !ValidCompletionTarget(name) || err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.Fragment != "" {
+			if !validNotificationReceiver(project, name, raw) {
 				return errors.New("completion webhook registration requires a target name and HTTPS URL")
 			}
 		}
 	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	if q.completionPending == nil {
+		q.completionPending = make(map[string]struct{})
+	}
 	q.completionWebhooks = targets
+	for project, aliases := range q.s.NotificationReceivers {
+		if q.completionWebhooks[project] == nil {
+			q.completionWebhooks[project] = map[string]string{}
+		}
+		for name, raw := range aliases {
+			q.completionWebhooks[project][name] = raw
+		}
+	}
+	if q.notificationTarget("queue", "health") != "" {
+		q.s.Health.DeliveryConfigured = true
+	}
 	q.completionPending = make(map[string]struct{})
 	for id := range q.s.Jobs {
 		q.indexCompletionWebhook(id)
@@ -81,6 +125,80 @@ func (q *Queue) ConfigureCompletionWebhooks(path string) error {
 		}
 	}
 	return nil
+}
+
+func postNotificationWebhook(ctx context.Context, client *http.Client, receiver string, payload any) bool {
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return false
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, receiver, bytes.NewReader(body))
+	if err != nil {
+		return false
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("User-Agent", "Mycelium-Notifier/1.0")
+	res, err := client.Do(req)
+	if err != nil {
+		return false
+	}
+	res.Body.Close()
+	return res.StatusCode >= 200 && res.StatusCode < 300
+}
+
+func (q *Queue) notificationHTTPClient() *http.Client {
+	if q.notificationClient != nil {
+		return q.notificationClient()
+	}
+	return &http.Client{Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+}
+
+// RegisterNotificationReceiver verifies a project receiver before committing
+// its secret to queue state. A rotation takes effect only after the new URL
+// answers the canary, so a bad replacement cannot strand notifications.
+func (q *Queue) RegisterNotificationReceiver(ctx context.Context, request NotificationReceiverRequest) (NotificationReceiverReply, error) {
+	if !validNotificationReceiver(request.Project, request.Name, request.URL) {
+		return NotificationReceiverReply{}, &HTTPError{Status: http.StatusBadRequest, Code: "notification_receiver_invalid", Message: "a project, target name and HTTPS URL are required"}
+	}
+	client := q.notificationHTTPClient()
+	canary := map[string]string{"delivery_id": "canary/" + ID(), "status": "canary"}
+	canaryCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	delivered := postNotificationWebhook(canaryCtx, client, request.URL, canary)
+	cancel()
+	if !delivered {
+		return NotificationReceiverReply{}, &HTTPError{Status: http.StatusBadGateway, Code: "notification_receiver_unavailable", Message: "the notification receiver did not accept the canary"}
+	}
+	verifiedAt := q.clock.Now()
+	err := q.updateRequest(ctx, func() error {
+		if q.s.NotificationReceivers == nil {
+			q.s.NotificationReceivers = map[string]map[string]string{}
+		}
+		if q.s.NotificationReceivers[request.Project] == nil {
+			q.s.NotificationReceivers[request.Project] = map[string]string{}
+		}
+		q.s.NotificationReceivers[request.Project][request.Name] = request.URL
+		if request.Project == "queue" && request.Name == "health" {
+			q.s.Health.DeliveryConfigured = true
+		}
+		if q.completionWebhooks == nil {
+			q.completionWebhooks = map[string]map[string]string{}
+		}
+		if q.completionPending == nil {
+			q.completionPending = make(map[string]struct{})
+		}
+		if q.completionWebhooks[request.Project] == nil {
+			q.completionWebhooks[request.Project] = map[string]string{}
+		}
+		q.completionWebhooks[request.Project][request.Name] = request.URL
+		for id := range q.s.Jobs {
+			q.indexCompletionWebhook(id)
+		}
+		return nil
+	})
+	if err != nil {
+		return NotificationReceiverReply{}, err
+	}
+	return NotificationReceiverReply{Project: request.Project, Name: request.Name, VerifiedAt: verifiedAt}, nil
 }
 
 func webhookPending(j *Job) bool {
@@ -112,7 +230,7 @@ func (q *Queue) readyCompletionWebhook(id string, now time.Time) (*Job, string) 
 	if !webhookPending(j) || j.Completion.WebhookRetryAt != nil && now.Before(*j.Completion.WebhookRetryAt) {
 		return nil, ""
 	}
-	target := q.completionWebhooks[j.Spec.Project][j.Completion.WebhookTarget]
+	target := q.notificationTarget(j.Spec.Project, j.Completion.WebhookTarget)
 	if target == "" {
 		return nil, ""
 	}
@@ -161,19 +279,14 @@ func (q *Queue) recordCompletionWebhook(ctx context.Context, event completionWeb
 				c.WebhookRetryAt = &next
 			}
 		}
+		q.invalidateJobSnapshot(event.JobID)
 		return nil
 	})
 
 }
 
 func (q *Queue) runCompletionWebhooks(ctx context.Context) {
-	if len(q.completionWebhooks) == 0 {
-		return
-	}
-	client := &http.Client{
-		Timeout:       10 * time.Second, // A stalled receiver cannot hold delivery or shutdown indefinitely.
-		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-	}
+	client := q.notificationHTTPClient()
 	for ctx.Err() == nil {
 		q.mu.RLock()
 		wake := q.wake
@@ -210,22 +323,5 @@ func (q *Queue) runCompletionWebhooks(ctx context.Context) {
 }
 
 func postCompletionWebhook(ctx context.Context, client *http.Client, receiver string, event completionWebhookEvent) bool {
-	body, err := json.Marshal(event)
-	if err != nil {
-		return false
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, receiver, bytes.NewReader(body))
-	if err != nil {
-		return false
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("User-Agent", "Mycelium-Notifier/1.0")
-	res, err := client.Do(req)
-	if err != nil {
-		// Transport errors can contain the bearer URL. No receiver response
-		// body, URL, or transport error belongs in logs or queue status.
-		return false
-	}
-	res.Body.Close()
-	return res.StatusCode >= 200 && res.StatusCode < 300
+	return postNotificationWebhook(ctx, client, receiver, event)
 }

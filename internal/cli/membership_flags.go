@@ -45,7 +45,7 @@ func runtimeFlags(source *flag.FlagSet) *flag.FlagSet {
 	case "queue":
 		visible = "allow-downgrade checkpoints db debug-listen deadline-loss-timeout discovery discovery-listen " +
 			"environment-config experiment-loss-timeout file-retention file-store file-store-bytes file-store-production-reserve " +
-			"health-notify completion-webhooks health-storage-delay checkpoint-expiry-grace host-config identity-dir listen log-retention " +
+			"completion-webhooks health-storage-delay checkpoint-expiry-grace host-config identity-dir listen log-retention " +
 			"model-config model-idle model-wait output-delivery-root production-infrastructure-retries " +
 			"production-loss-timeout project-config queue release-ca release-key release-manifest release-url restart-grace " +
 			"shared-authority shared-authority-password-file token upload-spool-bytes upload-spool-dir"

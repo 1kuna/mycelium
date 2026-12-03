@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"log"
 	"maps"
+	"net/http"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -61,14 +62,17 @@ type state struct {
 	ExternalMemory         map[string]*externalMemoryRing `json:"external_memory,omitempty"`
 	AttemptOutputUploads   map[string]time.Time           `json:"attempt_output_uploads,omitempty"`
 	Health                 healthAlerts                   `json:"health_alerts,omitempty"`
-	FleetUpgrade           *fleetUpgrade                  `json:"fleet_upgrade,omitempty"`
-	WorkerHandovers        map[string]workerHandover      `json:"worker_handovers,omitempty"`
-	WorkerRestarts         map[string]workerRestart       `json:"worker_restarts,omitempty"`
-	WorkerRemovals         map[string]workerRemoval       `json:"worker_removals,omitempty"`
-	WorkerPowerEpochs      map[string]workerPowerEpoch    `json:"worker_power_epochs,omitempty"`
-	HostInterruptions      map[string]hostInterruptions   `json:"host_interruptions,omitempty"`
-	FleetSuperseded        []fleetAbandoned               `json:"fleet_superseded,omitempty"`
-	ProductionLeases       map[string]ProductionLease     `json:"production_leases,omitempty"`
+	// Private project receiver URLs stay in queue state and never enter jobs
+	// or status projections.
+	NotificationReceivers map[string]map[string]string `json:"notification_receivers,omitempty"`
+	FleetUpgrade          *fleetUpgrade                `json:"fleet_upgrade,omitempty"`
+	WorkerHandovers       map[string]workerHandover    `json:"worker_handovers,omitempty"`
+	WorkerRestarts        map[string]workerRestart     `json:"worker_restarts,omitempty"`
+	WorkerRemovals        map[string]workerRemoval     `json:"worker_removals,omitempty"`
+	WorkerPowerEpochs     map[string]workerPowerEpoch  `json:"worker_power_epochs,omitempty"`
+	HostInterruptions     map[string]hostInterruptions `json:"host_interruptions,omitempty"`
+	FleetSuperseded       []fleetAbandoned             `json:"fleet_superseded,omitempty"`
+	ProductionLeases      map[string]ProductionLease   `json:"production_leases,omitempty"`
 
 	// Positive orphan eligibility, persisted with the existing queue state.
 	// Zero time means an input upload has not finished publication yet.
@@ -191,9 +195,9 @@ type Queue struct {
 	requestHealth                   requestHealth
 	requestHealthAt                 time.Time
 	healthStoreProbe                checkpointAvailability
-	healthNotifier                  string
 	completionWebhooks              map[string]map[string]string // Immutable operator configuration, never stored in a job.
 	completionPending               map[string]struct{}          // Terminal jobs with a pending queue webhook, protected by q.mu.
+	notificationClient              func() *http.Client          // Test seam; production uses the default transport.
 	healthStorageDelay              time.Duration
 	fleetRuntimeMu                  sync.Mutex // Runtime observation and committed instruction eligibility.
 	fleetQueue                      *fleetQueueRuntime
@@ -439,7 +443,7 @@ func openQueue(path, root string, clock Clock, shared *sharedQueueWriter, lock *
 			return nil, err
 		}
 	}
-	q := &Queue{sharedWriter: shared, startupReadWorkers: startupQueueReadWorkers, slimJobRecords: slimJobRecordsDefault, inputClaimRows: inputClaimRowsDefault, fileRetention: DefaultFileRetention, logRetention: DefaultLogRetention, uploadSpool: uploadSpool{limit: DefaultUploadSpoolBytes, defaultDir: path + ".uploads"}, productionInfrastructureRetries: DefaultProductionInfrastructureRetries, wake: make(chan struct{}), lock: lock, borrowedLock: borrowed, db: db, clock: clock, root: abs, s: state{Schema: persistedSchema, FairUsageVersion: 1, Jobs: map[string]*Job{}, Machines: map[string]*Machine{}}}
+	q := &Queue{sharedWriter: shared, startupReadWorkers: startupQueueReadWorkers, slimJobRecords: slimJobRecordsDefault, inputClaimRows: inputClaimRowsDefault, fileRetention: DefaultFileRetention, logRetention: DefaultLogRetention, uploadSpool: uploadSpool{limit: DefaultUploadSpoolBytes, defaultDir: path + ".uploads"}, productionInfrastructureRetries: DefaultProductionInfrastructureRetries, wake: make(chan struct{}), completionPending: map[string]struct{}{}, lock: lock, borrowedLock: borrowed, db: db, clock: clock, root: abs, s: state{Schema: persistedSchema, FairUsageVersion: 1, Jobs: map[string]*Job{}, Machines: map[string]*Machine{}}}
 	q.diskHost, _ = os.Hostname()
 	q.mu.control = &controlClock{clock: func() time.Time { return q.clock.Now() }, at: clock.Now()}
 	q.healthStoreProbe.timeout = heartbeatFilesystemBudget
@@ -936,7 +940,7 @@ func (q *Queue) submitContext(ctx context.Context, s Spec, committed func()) (_ 
 			out.SubmissionReused = true
 			return nil
 		}
-		if target != "" && q.completionWebhooks[s.Project][target] == "" {
+		if target != "" && q.notificationTarget(s.Project, target) == "" {
 			return &HTTPError{Status: 400, Code: "completion_target_unknown", Message: "completion target is not registered for the submitting project"}
 		}
 		if s.StartBy != nil && s.StartBy.Before(q.clock.Now()) {

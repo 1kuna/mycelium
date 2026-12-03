@@ -205,15 +205,13 @@ planner holds it ([MY-50](DECISIONS.md#my-50): nothing is reserved without a job
 release and check tooling sets the field instead of opening a reservation.
 **Recommend yes.**
 
-**14. Notifications and waiting.** Mostly done already: `--notify` goes
-through the queue's completion webhook ([#2573](https://github.com/1kuna/mycelium/pull/2573)), and wait observers are
-gone. *Left:* fleet health alerts reach the operator through a separate
-installed executable (`--health-notify`; 1,489 alerts retained), and the
-client still paces adaptive polling (`client_adaptive.go`, 610 lines) beside
-the queue's `/api/wait` long poll (4,897 requests). *Keep:* one webhook
-binding for job events and fleet alerts, and `/api/wait` for interactive
-waits. *Consumers:* none. The queue config names a webhook target instead of
-an executable.
+**14. Notifications and waiting.** `--notify` goes through the queue's
+completion webhook ([#2573](https://github.com/1kuna/mycelium/pull/2573)), and
+wait observers are gone. Fleet health alerts now use the same registered
+webhook binding through the reserved `queue/health` target. `/api/wait` remains
+the blocking interface for interactive waits. Older clients whose `--notify`
+flag starts a local notifier keep their local behavior and remain accepted by
+the queue until they migrate to a registered target name.
 
 **15. Profiles beside adapter entries.** 3,284 full jobs came from profiles,
 3,125 from adapter entries. [MY-22](DECISIONS.md#my-22) already rules one kind of file. *Keep:*

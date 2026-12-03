@@ -158,6 +158,13 @@ The queue sends completion through the orchestrator's
 [T3 webhook binding](t3-binding.md). [Waiting](references/waiting.md#wait)
 covers interactive use and stalled calls.
 
+The queue also sends fleet health openings and closings through the registered
+`queue/health` receiver. Register or rotate receivers with the queue API. A
+canary must succeed before a URL is stored, and receiver URLs never belong in
+job or status output. A delivery failure appears as an owner-facing finding on
+the completed job while retries remain, and becomes exhausted after the queue's
+bounded retry budget.
+
 ## 5. Status and holds
 
 When a result or checkpoint is uploading, the worker's row in `myce status`

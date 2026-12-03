@@ -46,8 +46,8 @@ keeps running.
 when degraded (fresh, consistent workers with explained faulty components) and
 1 when worker evidence is missing, stale or inconsistent. Device faults,
 mounts, memory pressure and the shared-host profile appear here and in
-`myce status`. Host problems open `health_alerts`, which a queue
-`--health-notify` hook receives ([adapter](adapter.md#queue-health-notification)).
+`myce status`. Host problems open `health_alerts`, which the registered
+`queue/health` notification receiver receives ([adapter](adapter.md#queue-health-notification)).
 
 ## Queue runtime
 
@@ -228,8 +228,8 @@ maps link to their element types; timestamps are JSON time strings.
 | <a id="fields-foreignservice"></a>**ForeignService** | `service`: string; `user?`: string; `processes`: number; `cpu_percent`: number; `rss_bytes`: number; `gpu_bytes?`: number; `age_seconds?`: number |
 | <a id="fields-gpuhostmemory"></a>**GPUHostMemory** | `source?`: string; `pinned_gb?`: number; `physical_gb?`: number; `sibling_adjusted?`: boolean; `driver_gb`: number; `host_drop_gb`: number; `outside_gb`: number |
 | <a id="fields-gpuselection"></a>**GPUSelection** | `devices?`: array of string; `count?`: number |
-| <a id="fields-healthalert"></a>**HealthAlert** | `recovery?`: [AlertRecovery](#fields-alertrecovery); `machine?`: string; `client_kind?`: string; `project?`: string; `reason?`: string; `recipients?`: array of string; `delivery_id`: string; `kind`: string; `store?`: string; `host?`: string; `device?`: string; `reservation?`: string; `job_id?`: string; `attempt?`: number; `at`: timestamp; `delivered`: boolean; `mount?`: [HostMountHealth](#fields-hostmounthealth); `stall?`: [AttemptStall](#fields-attemptstall); `state?`: string; `first_at?`: string; `last_at?`: string; `closed_at?`: string; `count?`: number; `closed_delivered?`: boolean; `opening_attempted?`: boolean; `closing_attempted?`: boolean |
-| <a id="fields-healthalertdelivery"></a>**HealthAlertDelivery** | `configured`: boolean; `pending`: number |
+| <a id="fields-healthalert"></a>**HealthAlert** | `recovery?`: [AlertRecovery](#fields-alertrecovery); `machine?`: string; `client_kind?`: string; `project?`: string; `reason?`: string; `recipients?`: array of string; `delivery_id`: string; `kind`: string; `store?`: string; `host?`: string; `device?`: string; `reservation?`: string; `job_id?`: string; `attempt?`: number; `at`: timestamp; `delivered`: boolean; `mount?`: [HostMountHealth](#fields-hostmounthealth); `stall?`: [AttemptStall](#fields-attemptstall); `state?`: string; `first_at?`: string; `last_at?`: string; `closed_at?`: string; `count?`: number; `closed_delivered?`: boolean; `opening_attempted?`: boolean; `closing_attempted?`: boolean; `delivery_failures?`: number; `delivery_retry_at?`: string |
+| <a id="fields-healthalertdelivery"></a>**HealthAlertDelivery** | `configured`: boolean; `pending`: number; `failed?`: number |
 | <a id="fields-hold"></a>**Hold** | `kind`: string; `scope?`: string; `owner`: string; `reason`: string; `clears`: string; `expires?`: string; `next`: string; `detail?`: string; `portability?`: [PortabilityHint](#fields-portabilityhint); `target_limit?`: [HoldTargetLimit](#fields-holdtargetlimit); `runs_now_on?`: string |
 | <a id="fields-holdtargetlimit"></a>**HoldTargetLimit** | `reason`: string; `owner`: string; `next`: string |
 | <a id="fields-hostadmissions"></a>**HostAdmissions** | `host`: string; `current?`: map of number; `recent`: map of number; `declared_with_evidence?`: number |

@@ -61,6 +61,7 @@ func TestScopedQueueCredentialsRouteInventory(t *testing.T) {
 		"POST /api/jobs/control/cancel-by-key": queueControl,
 		"POST /api/jobs/{id}/pause":            queueControl, "POST /api/jobs/{id}/resume": queueControl,
 		"POST /api/jobs/{id}/control/pause": queueControl, "POST /api/jobs/{id}/control/resume": queueControl,
+		"POST /api/notifications":     queueControl,
 		"GET /api/files/blobs/{hash}": queueRead,
 	}
 	methodless := map[string][]string{

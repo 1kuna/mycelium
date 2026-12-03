@@ -1,13 +1,8 @@
 package myce
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
-	"log"
-	"os"
-	"os/exec"
 	"slices"
 	"strings"
 	"time"
@@ -48,8 +43,10 @@ type HealthAlert struct {
 	Count           int        `json:"count,omitempty"`
 	ClosedDelivered bool       `json:"closed_delivered,omitempty"`
 	// Attempts retain receiver custody across ambiguous hook exits and restarts.
-	OpeningAttempted bool `json:"opening_attempted,omitempty"`
-	ClosingAttempted bool `json:"closing_attempted,omitempty"`
+	OpeningAttempted bool       `json:"opening_attempted,omitempty"`
+	ClosingAttempted bool       `json:"closing_attempted,omitempty"`
+	DeliveryFailures int        `json:"delivery_failures,omitempty"`
+	DeliveryRetryAt  *time.Time `json:"delivery_retry_at,omitempty"`
 }
 
 // HealthAlertRetention bounds closed records, matching finished-job file
@@ -64,10 +61,11 @@ func healthAlertKey(e HealthAlert) string {
 }
 
 type healthDelivery struct {
-	alert   HealthAlert
-	key     string
-	episode string
-	closing bool
+	alert    HealthAlert
+	key      string
+	episode  string
+	receiver string
+	closing  bool
 }
 
 // healthNotifyKinds are the host-level problems the notifier receives (MY-49):
@@ -81,6 +79,18 @@ var healthNotifyKinds = []string{
 }
 
 func healthAlertNotifies(e HealthAlert) bool { return slices.Contains(healthNotifyKinds, e.Kind) }
+
+// healthNotificationTarget is called while q.mu protects receiver state.
+// Queue-level health alerts use the reserved queue/health binding. A project
+// alert may use its project's health binding first.
+func (q *Queue) healthNotificationTarget(project string) string {
+	if project != "" {
+		if target := q.notificationTarget(project, "health"); target != "" {
+			return target
+		}
+	}
+	return q.notificationTarget("queue", "health")
+}
 
 // pendingHealthDeliveries sends openings and closings of host-level problems
 // only. Untouched closed history is status-only. An ambiguous opening must
@@ -97,12 +107,20 @@ func (q *Queue) pendingHealthDeliveries() []healthDelivery {
 		if !healthAlertNotifies(r) {
 			continue
 		}
-		d := healthDelivery{alert: r, episode: r.DeliveryID}
+		receiver := q.healthNotificationTarget(r.Project)
+		if receiver == "" {
+			continue
+		}
+		d := healthDelivery{alert: r, episode: r.DeliveryID, receiver: receiver}
 		switch {
+		case r.DeliveryFailures >= completionWebhookAttempts:
+			continue
+		case r.DeliveryRetryAt != nil && q.clock.Now().Before(*r.DeliveryRetryAt):
+			continue
 		case r.ClosingAttempted:
 			d.closing = true
 			d.alert.State, d.alert.DeliveryID = "closed", r.DeliveryID+"/closed"
-		case !r.Delivered && (r.State == "open" || r.OpeningAttempted):
+		case !r.Delivered && (r.State == "" || r.State == "open" || r.State == "closed" || r.OpeningAttempted):
 			d.alert.State, d.alert.ClosedAt = "open", nil
 		case !bad[healthAlertKey(r)] && r.State == "closed" && r.Delivered && !r.ClosedDelivered && r.ClosedAt != nil && q.clock.Now().Sub(*r.ClosedAt) >= q.healthRecoverySustain(r):
 			d.closing = true
@@ -140,6 +158,7 @@ type healthAlerts struct {
 type HealthAlertDelivery struct {
 	Configured bool `json:"configured"`
 	Pending    int  `json:"pending"`
+	Failed     int  `json:"failed,omitempty"`
 }
 
 func (d HealthAlertDelivery) Summary() string {
@@ -147,14 +166,22 @@ func (d HealthAlertDelivery) Summary() string {
 	if d.Configured {
 		configuration = "health notifier is configured"
 	}
-	return fmt.Sprintf("Health notifications: %s; %d alert openings or closings have no delivery acknowledgement.", configuration, d.Pending)
+	return fmt.Sprintf("Health notifications: %s; %d alert openings or closings are pending and %d are exhausted.", configuration, d.Pending, d.Failed)
 }
 
 func (q *Queue) healthAlertDelivery() *HealthAlertDelivery {
 	d := &HealthAlertDelivery{Configured: q.s.Health.DeliveryConfigured}
 	for _, e := range q.s.Health.Events {
-		if healthAlertNotifies(e) && ((!e.Delivered && (e.State == "" || e.State == "open" || e.OpeningAttempted)) || (!e.ClosedDelivered && (e.Delivered || e.ClosingAttempted))) {
-			d.Pending++
+		if !healthAlertNotifies(e) {
+			continue
+		}
+		pending := (!e.Delivered && (e.State == "" || e.State == "open" || e.State == "closed" || e.OpeningAttempted)) || (!e.ClosedDelivered && (e.Delivered || e.ClosingAttempted))
+		if pending {
+			if e.DeliveryFailures >= completionWebhookAttempts {
+				d.Failed++
+			} else {
+				d.Pending++
+			}
 		}
 	}
 	return d
@@ -227,11 +254,13 @@ func (q *Queue) recordHealthAlert(e HealthAlert, point bool) string {
 		r := events[i]
 		n.FirstAt, n.Count = r.FirstAt, r.Count+1
 		n.OpeningAttempted, n.ClosingAttempted = r.OpeningAttempted, r.ClosingAttempted
+		n.DeliveryFailures, n.DeliveryRetryAt = r.DeliveryFailures, r.DeliveryRetryAt
 		if r.ClosingAttempted {
 			n.ClosedAt = r.ClosedAt
 		}
 		if r.State == "closed" && (r.ClosedDelivered || (!r.Delivered && !r.OpeningAttempted)) {
 			n.DeliveryID, n.At, n.OpeningAttempted = ID(), now, false
+			n.DeliveryFailures, n.DeliveryRetryAt = 0, nil
 			n.Recovery = q.recoverHealthAlert(n)
 		} else {
 			n.DeliveryID, n.At, n.Delivered = r.DeliveryID, r.At, r.Delivered
@@ -458,57 +487,16 @@ func (q *Queue) alertAttemptLoss(j *Job, outcome AttemptOutcome) {
 	q.appendHealthAlert(HealthAlert{Kind: "production_attempt_lost", Host: host, JobID: j.ID, Attempt: outcome.Attempt})
 }
 
-// ConfigureHealthNotifier validates the operator's local executable. It reuses
-// completion notification's --check/JSON contract, but is queue-scoped.
-func (q *Queue) ConfigureHealthNotifier(ctx context.Context, hook string) error {
-	if hook == "" {
-		q.mu.Lock()
-		q.healthNotifier = ""
-		q.mu.Unlock()
-		return q.update(func() error {
-			q.s.Health.DeliveryConfigured = false
-			return nil
-		})
-	}
-	resolved, err := exec.LookPath(hook)
-	if err != nil {
-		return err
-	}
-	checkCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(checkCtx, resolved, "--check")
-	cmd.Env = healthNotifierEnv()
-	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("health notifier check failed: %w", err)
-	}
-	q.mu.Lock()
-	q.healthNotifier = resolved
-	q.mu.Unlock()
-	return q.update(func() error { q.s.Health.DeliveryConfigured = true; return nil })
-}
-func healthNotifierEnv() []string {
-	return slices.DeleteFunc(os.Environ(), func(s string) bool { return strings.HasPrefix(s, "MYCE_TOKEN=") })
-}
-func (q *Queue) runHealthNotifier(ctx context.Context) {
+func (q *Queue) runHealthWebhooks(ctx context.Context) {
+	client := q.notificationHTTPClient()
 	for {
 		q.mu.RLock()
-		hook, wake := q.healthNotifier, q.wake
-		var pending []healthDelivery
-		if hook != "" {
-			pending = q.pendingHealthDeliveries()
-		}
+		wake := q.wake
+		pending := q.pendingHealthDeliveries()
 		q.mu.RUnlock()
-		if hook == "" {
-			return
-		}
-		failed := false
 		for _, delivery := range pending {
-			// Recheck after pacing or earlier hooks: an untouched problem may
-			// have recovered while delivery was unavailable. Persist custody
-			// before invoking the receiver, including ambiguous hook exits.
 			current, ok, err := q.beginHealthDelivery(ctx, delivery)
 			if err != nil {
-				failed = true
 				break
 			}
 			if !ok {
@@ -516,53 +504,45 @@ func (q *Queue) runHealthNotifier(ctx context.Context) {
 			}
 			delivery = current
 			e := delivery.alert
-			data, _ := json.Marshal(e)
-			// Bound a wedged local hook so health delivery cannot strand shutdown.
 			sendCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-			cmd := exec.CommandContext(sendCtx, hook)
-			cmd.Env, cmd.Stdin = healthNotifierEnv(), bytes.NewReader(data)
-			err = cmd.Run()
+			delivered := current.receiver != "" && postNotificationWebhook(sendCtx, client, current.receiver, e)
 			cancel()
 			if ctx.Err() != nil {
 				return
 			}
-			if err != nil {
-				log.Printf("health notifier delivery failed: %s", e.DeliveryID)
-				failed = true
-				break
+			if !delivered {
+				if err := q.recordHealthDeliveryFailure(ctx, delivery); err != nil {
+					return
+				}
+				continue
 			}
-			err = q.ackHealthDelivery(ctx, delivery)
-			if err != nil {
-				failed = true
-				break
-			}
-			// A burst of distinct incidents cannot flood the operator's receiver.
-			// This is transport pacing; detectors still run only on queue mutations.
-			timer := time.NewTimer(time.Second)
-			select {
-			case <-ctx.Done():
-				timer.Stop()
+			if err := q.ackHealthDelivery(ctx, delivery); err != nil {
 				return
-			case <-timer.C:
 			}
 		}
-		if failed {
-			// Delivery retry, not health polling. Preserve the same delivery identity.
-			timer := time.NewTimer(time.Minute)
-			select {
-			case <-ctx.Done():
-				timer.Stop()
-				return
-			case <-timer.C:
-			}
-		} else {
-			select {
-			case <-ctx.Done():
-				return
-			case <-wake:
-			}
+		select {
+		case <-ctx.Done():
+			return
+		case <-wake:
 		}
 	}
+}
+
+func (q *Queue) recordHealthDeliveryFailure(ctx context.Context, d healthDelivery) error {
+	return q.updateRequest(ctx, func() error {
+		for i := range q.s.Health.Events {
+			r := &q.s.Health.Events[i]
+			if r.State == "" || r.DeliveryID != d.episode || healthAlertKey(*r) != d.key {
+				continue
+			}
+			r.DeliveryFailures++
+			next := q.clock.Now().Add((5 * time.Second) << min(r.DeliveryFailures-1, 4))
+			r.DeliveryRetryAt = &next
+			q.healthEventChanged(i)
+			return nil
+		}
+		return nil
+	})
 }
 
 // ackHealthDelivery marks one opening or closing delivered on the current record.
@@ -581,6 +561,7 @@ func (q *Queue) ackHealthDelivery(ctx context.Context, d healthDelivery) error {
 		if d.closing {
 			r.ClosingAttempted = false
 		}
+		r.DeliveryFailures, r.DeliveryRetryAt = 0, nil
 		switch {
 		case !d.closing:
 			r.Delivered = true

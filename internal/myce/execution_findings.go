@@ -43,6 +43,9 @@ func (f *JobFinding) Text() string {
 // causes are sanitized but before the public reason is redacted. The reason is
 // matched only against fixed queue-owned strings; no worker text is copied.
 func jobFinding(j *Job) *JobFinding {
+	if f := completionDeliveryFinding(j); f != nil {
+		return f
+	}
 	switch j.State {
 	case "failed":
 		return failedJobFinding(j, j.Reason)
@@ -78,6 +81,25 @@ func jobFinding(j *Job) *JobFinding {
 		}
 	}
 	return nil
+}
+
+func completionDeliveryFinding(j *Job) *JobFinding {
+	c := j.Completion
+	if c == nil || c.WebhookTarget == "" || c.DeliveredAt != nil || c.WebhookFailures == 0 || !terminal(j.State) {
+		return nil
+	}
+	if c.WebhookFailures >= completionWebhookAttempts {
+		return &JobFinding{"completion_notification_exhausted", findingOwnerMycelium,
+			fmt.Sprintf("Mycelium completed the job, but its notification receiver rejected delivery after %d attempts.", c.WebhookFailures),
+			"fetch the result with the job ID, then repair the registered receiver before the next submission."}
+	}
+	suffix := "attempt"
+	if c.WebhookFailures != 1 {
+		suffix += "s"
+	}
+	return &JobFinding{"completion_notification_retrying", findingOwnerMycelium,
+		fmt.Sprintf("Mycelium completed the job, but its notification receiver has rejected delivery (%d %s).", c.WebhookFailures, suffix),
+		"none needed; Mycelium retries the notification automatically."}
 }
 
 // terminalJobFinding serves the wait index, which publishes scalar states under

@@ -16,3 +16,8 @@ event carries `delivery_id`, `job_id`, `key`, `status` and
 `result_reference`. Deduplicate on `delivery_id` and fetch verified output
 with `myce result JOB_ID --out DIR`. Preserve the same target and key on
 a replay. Use an updated CLI and queue that support named targets.
+
+Register or rotate the target through `POST /api/notifications`. The queue
+delivers a canary before storing the receiver URL, and a failed rotation keeps
+the previous receiver. The reserved `queue/health` target receives fleet
+health alerts through this same queue-owned path.

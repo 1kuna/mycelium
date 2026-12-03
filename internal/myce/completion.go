@@ -173,6 +173,24 @@ func (q *Queue) ChangeCompletion(ctx context.Context, id string, request Complet
 }
 
 func (a API) registerCompletions(mux *requestMux) {
+	mux.HandleScopedFunc("POST /api/notifications", queueControl, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		var request NotificationReceiverRequest
+		if !decode(w, r, &request) {
+			return
+		}
+		if scope := requestScope(r.Context()); scope != nil {
+			if request.Project == "" {
+				request.Project = scope.project
+			}
+			if err := authorizeScopedProject(r.Context(), request.Project); err != nil {
+				respond(w, nil, err)
+				return
+			}
+		}
+		reply, err := a.Queue.RegisterNotificationReceiver(r.Context(), request)
+		respond(w, reply, err)
+	})
 	mux.HandleFunc("POST /api/jobs/{id}/completion", func(w http.ResponseWriter, r *http.Request) {
 		var request CompletionRequest
 		if !decode(w, r, &request) {
@@ -185,6 +203,12 @@ func (a API) registerCompletions(mux *requestMux) {
 func (c Client) ChangeCompletion(ctx context.Context, id string, request CompletionRequest) (CompletionReply, error) {
 	var reply CompletionReply
 	err := c.Call(ctx, "POST", "/api/jobs/"+url.PathEscape(id)+"/completion", request, &reply)
+	return reply, err
+}
+
+func (c Client) RegisterNotificationReceiver(ctx context.Context, request NotificationReceiverRequest) (NotificationReceiverReply, error) {
+	var reply NotificationReceiverReply
+	err := c.Call(ctx, "POST", "/api/notifications", request, &reply)
 	return reply, err
 }
 

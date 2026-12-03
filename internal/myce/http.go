@@ -372,11 +372,9 @@ func (a API) serveMux(mux *requestMux, joiningPin string, observationClocks ...C
 		ctx := r.Context()
 		if r.URL.Path == completionSubmitPath {
 			target := r.Header.Get(completionTargetHeader)
-			if !ValidCompletionTarget(target) {
-				respondOperation(w, nil, &HTTPError{Status: 400, Code: "completion_target_invalid", Message: "notify requires a registered target name"}, "")
-				return
+			if ValidCompletionTarget(target) {
+				ctx = WithCompletionTarget(ctx, target)
 			}
-			ctx = WithCompletionTarget(ctx, target)
 		}
 		j, err := a.Queue.submitWithDeadlineGuidance(ctx, request.Spec)
 		if j != nil {
@@ -891,7 +889,7 @@ func (q *Queue) Run(ctx context.Context) error {
 	runtimeDone := make(chan struct{})
 	go func() { defer close(runtimeDone); q.runFleetQueueRuntime(runtimeCtx) }()
 	healthDone := make(chan struct{})
-	go func() { defer close(healthDone); q.runHealthNotifier(runtimeCtx) }()
+	go func() { defer close(healthDone); q.runHealthWebhooks(runtimeCtx) }()
 	webhookDone := make(chan struct{})
 	go func() { defer close(webhookDone); q.runCompletionWebhooks(runtimeCtx) }()
 	defer func() { stopRuntime(); <-webhookDone }()
